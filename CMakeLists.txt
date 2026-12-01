@@ -313,6 +313,7 @@ set(CORE_SOURCES
     src/core/mlperf_logging.c
     src/core/hevc.c
     src/core/content_store.c
+    src/core/train_schedule.c
 )
 
 if(ENABLE_ONNX)
