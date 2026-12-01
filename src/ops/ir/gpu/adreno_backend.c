@@ -1,4 +1,5 @@
 #include "ops/ir/gpu/adreno_backend.h"
+#include "ops/ir/gpu/cstyle.h"
 #include "ops/ir/internal.h"
 #include "core/logging.h"
 #include <stdlib.h>
@@ -400,53 +401,36 @@ void cml_adreno_backend_free(CMLAdrenoBackend* backend) {
  * @return (const char*)
  */
 static const char* adreno_unary_expr(UOpType t) {
+    const char* shared = cml_cstyle_unary_expr(t);
+    if (shared)
+        return shared;
     switch (t) {
-    case UOP_NEG:
-        return "-a";
-    case UOP_EXP:
-        return "exp(a)";
-    case UOP_LOG:
-        return "log(a)";
-    case UOP_SQRT:
-        return "sqrt(a)";
-    case UOP_ABS:
-        return "fabs(a)";
-    case UOP_SIN:
-        return "sin(a)";
-    case UOP_COS:
-        return "cos(a)";
-    /* fmax is IEEE maxNum and returns the non-NaN operand, so it would
-     * erase NaN; the flipped compare keeps it at no cost. */
     case UOP_RELU:
-        return "(a < 0.0f ? 0.0f : a)";
+        return "(a[idx] < 0.0f ? 0.0f : a[idx])";
     case UOP_SIGMOID:
-        return "1.0f/(1.0f+exp(-a))";
+        return "1.0f/(1.0f+exp(-a[idx]))";
     case UOP_TANH:
-        return "tanh(a)";
+        return "tanh(a[idx])";
     default:
         return NULL;
     }
 }
 
 /**
- * OpenCL C expression for an elementwise binary op (operands `a`,`b`), or NULL.
+ * OpenCL C expression for an elementwise binary op over a[idx],b[idx], or NULL.
+ * Shares the C-like op table with Metal via cstyle; only NaN-propagating MAX,
+ * which cstyle omits (it would change Metal's bespoke max), stays local.
  * @param t (UOpType)
  * @return (const char*)
  */
 static const char* adreno_binary_expr(UOpType t) {
+    const char* shared = cml_cstyle_binary_expr(t);
+    if (shared)
+        return shared;
     switch (t) {
-    case UOP_ADD:
-        return "a + b";
-    case UOP_SUB:
-        return "a - b";
-    case UOP_MUL:
-        return "a * b";
-    case UOP_DIV:
-        return "a / b";
     case UOP_MAX:
-        return "((a != a) || (b != b)) ? (a + b) : fmax(a, b)";
-    case UOP_POW:
-        return "pow(a, b)";
+        return "((a[idx] != a[idx]) || (b[idx] != b[idx])) ? (a[idx] + b[idx]) : fmax(a[idx], "
+               "b[idx])";
     default:
         return NULL;
     }
@@ -500,16 +484,16 @@ static int adreno_dispatch_elementwise(CMLAdrenoBackend* backend, struct IRNode*
     snprintf(kname, sizeof(kname), "ew_%d", idx);
     if (nin == 1) {
         snprintf(src, sizeof(src),
-                 "__kernel void %s(__global float* out, __global const float* in, uint n){\n"
-                 "  uint gid = get_global_id(0);\n"
-                 "  if (gid < n) { float a = in[gid]; out[gid] = %s; }\n}\n",
+                 "__kernel void %s(__global float* out, __global const float* a, uint n){\n"
+                 "  uint idx = get_global_id(0);\n"
+                 "  if (idx < n) out[idx] = %s;\n}\n",
                  kname, expr);
     } else {
         snprintf(src, sizeof(src),
-                 "__kernel void %s(__global float* out, __global const float* in0, __global const "
-                 "float* in1, uint n){\n"
-                 "  uint gid = get_global_id(0);\n"
-                 "  if (gid < n) { float a = in0[gid]; float b = in1[gid]; out[gid] = %s; }\n}\n",
+                 "__kernel void %s(__global float* out, __global const float* a, __global const "
+                 "float* b, uint n){\n"
+                 "  uint idx = get_global_id(0);\n"
+                 "  if (idx < n) out[idx] = %s;\n}\n",
                  kname, expr);
     }
 

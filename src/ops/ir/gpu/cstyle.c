@@ -14,7 +14,7 @@ const char* cml_cstyle_binary_expr(UOpType type) {
     case UOP_MUL:
         return "a[idx] * b[idx]";
     case UOP_DIV:
-        return "a[idx] / (b[idx] + 1e-8f)";
+        return "a[idx] / b[idx]";
     case UOP_POW:
         return "pow(a[idx], b[idx])";
     case UOP_CMPLT:
@@ -22,7 +22,7 @@ const char* cml_cstyle_binary_expr(UOpType type) {
     case UOP_MOD:
         return "fmod(a[idx], b[idx])";
     case UOP_IDIV:
-        return "floor(a[idx] / (b[idx] + 1e-8f))";
+        return "floor(a[idx] / b[idx])";
     default:
         return (const char*)0;
     }
@@ -40,11 +40,11 @@ const char* cml_cstyle_unary_expr(UOpType type) {
     case UOP_EXP:
         return "exp(a[idx])";
     case UOP_LOG:
-        return "log(a[idx] + 1e-8f)";
+        return "log(a[idx])";
     case UOP_SQRT:
-        return "sqrt(fabs(a[idx]))";
+        return "sqrt(a[idx])";
     case UOP_RECIP:
-        return "1.0f / (a[idx] + 1e-8f)";
+        return "1.0f / a[idx]";
     case UOP_ABS:
         return "fabs(a[idx])";
     case UOP_SIN:

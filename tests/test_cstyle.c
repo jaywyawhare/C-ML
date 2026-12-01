@@ -14,6 +14,11 @@ static void test_binary_exprs(void) {
     /* comparison uses a C-style cast valid in both OpenCL C and Metal C++ */
     REQUIRE(strstr(cml_cstyle_binary_expr(UOP_CMPLT), "(float)(") != NULL);
     REQUIRE(cml_cstyle_binary_expr(UOP_MATMUL) == NULL); /* not an elementwise body */
+    /* DIV/IDIV are raw (no epsilon guard): GPU must match the validated CPU
+     * reference (execution.c: a / b, floorf(a / b)), not diverge from it. */
+    REQUIRE(strcmp(cml_cstyle_binary_expr(UOP_DIV), "a[idx] / b[idx]") == 0);
+    REQUIRE(strstr(cml_cstyle_binary_expr(UOP_DIV), "1e-8") == NULL);
+    REQUIRE(strstr(cml_cstyle_binary_expr(UOP_IDIV), "1e-8") == NULL);
     printf(" PASS\n");
 }
 
@@ -24,6 +29,11 @@ static void test_unary_exprs(void) {
     REQUIRE(strstr(cml_cstyle_unary_expr(UOP_ABS), "fabs(") != NULL);
     REQUIRE(strstr(cml_cstyle_unary_expr(UOP_SQRT), "sqrt(") != NULL);
     REQUIRE(cml_cstyle_unary_expr(UOP_ADD) == NULL); /* not unary */
+    /* LOG/SQRT/RECIP are raw: match the validated CPU reference (logf, sqrtf,
+     * 1.0f/a), not epsilon-guarded variants that diverge from it. */
+    REQUIRE(strcmp(cml_cstyle_unary_expr(UOP_LOG), "log(a[idx])") == 0);
+    REQUIRE(strcmp(cml_cstyle_unary_expr(UOP_SQRT), "sqrt(a[idx])") == 0);
+    REQUIRE(strcmp(cml_cstyle_unary_expr(UOP_RECIP), "1.0f / a[idx]") == 0);
     printf(" PASS\n");
 }
 
