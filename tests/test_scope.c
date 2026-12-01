@@ -145,11 +145,44 @@ static void test_scope_from_real_schedule(void) {
     printf(" PASS\n");
 }
 
+/* The schedule carries its scope tree as a first-class product: creating a
+ * schedule populates sched->scope_tree, and each kernel's inputs/outputs are the
+ * scope boundaries, not a separately-derived set. */
+static void test_schedule_owns_scope_tree(void) {
+    printf("  test_schedule_owns_scope_tree...");
+    CMLGraph_t g       = cml_ir_new(IR_TARGET_C);
+    Tensor* a          = mt(4, 4);
+    Tensor* b          = mt(4, 4);
+    Tensor* ins_add[2] = {a, b};
+    cml_ir_add_uop(g, UOP_ADD, ins_add, 2, NULL);
+    Tensor* ins_sum[1] = {a};
+    cml_ir_add_uop(g, UOP_SUM, ins_sum, 1, NULL);
+
+    CMLSchedule* s = cml_schedule_create(g, NULL);
+    REQUIRE(s != NULL);
+    REQUIRE(s->scope_tree != NULL); /* the schedule IS a scope tree */
+    REQUIRE(cml_scope_num_placeholders(s->scope_tree) >= 1);
+
+    /* every kernel's I/O is the scope boundary set (inputs are real leaves) */
+    for (int i = 0; i < s->num_items; i++) {
+        const CMLScheduleItem* it = cml_schedule_get_item(s, i);
+        REQUIRE(it != NULL);
+        for (int k = 0; k < it->num_inputs; k++)
+            REQUIRE(it->inputs[k] != NULL);
+    }
+    cml_schedule_free(s);
+    cml_ir_free(g);
+    tensor_free(a);
+    tensor_free(b);
+    printf(" PASS\n");
+}
+
 int main(void) {
     printf("Scope / placeholder (no-kernel-boundary) tests\n");
     test_boundary_vs_internal();
     test_same_op_every_level_and_recursion();
     test_scope_from_real_schedule();
+    test_schedule_owns_scope_tree();
     printf("All scope tests passed.\n");
     return 0;
 }

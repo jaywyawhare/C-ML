@@ -60,6 +60,12 @@ typedef struct CMLSchedule {
 
     int** dependencies; /* dependencies[i] = list of item indices that item i depends on */
     int* dep_counts;
+
+    /* The schedule as a scope tree: the program is the root scope, each kernel a
+     * child scope, boundaries expressed as placeholders. The same object the
+     * kernel-boundary computation is built on, kept as a first-class product so
+     * the schedule and its scopes are one representation, not two. */
+    struct CMLScope* scope_tree;
 } CMLSchedule;
 
 typedef enum {

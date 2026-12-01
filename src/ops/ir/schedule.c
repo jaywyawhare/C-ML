@@ -289,49 +289,55 @@ static void compute_item_io(CMLScheduleItem* item) {
     if (!item || item->num_ops == 0)
         return;
 
-    int out_cap       = item->num_ops;
-    Tensor** produced = cml_calloc((size_t)out_cap, sizeof(Tensor*));
-    int num_produced  = 0;
-    if (!produced)
-        return;
-
-    for (int i = 0; i < item->num_ops; i++) {
-        struct IRNode* nd = item->ops[i];
-        if (nd && nd->output) {
-            produced[num_produced++] = nd->output;
-        }
-    }
-
-    /* A kernel is a scope: its external inputs are the input placeholders the
-     * generic scope mechanism assigns (node inputs not produced inside). The
-     * scheduler shares that one buffer-to-placeholder operation rather than
-     * re-deriving boundaries by hand. */
+    /* A kernel IS a scope. Both boundaries come from the one generic
+     * buffer-to-placeholder operation: input placeholders are the external
+     * inputs, output placeholders are the buffers produced here but consumed
+     * elsewhere (or final results) -- exactly the set other scopes depend on.
+     * There is no separate hand-rolled boundary computation any more. */
     CMLScope* sc = cml_scope_create(item->ops, item->num_ops);
     if (!sc || cml_scope_placeholderize(sc) != 0) {
         cml_scope_free(sc);
-        cml_free(produced);
         return;
     }
-    int np          = cml_scope_num_placeholders(sc);
-    Tensor** ext_in = cml_calloc((size_t)(np > 0 ? np : 1), sizeof(Tensor*));
-    int num_ext     = 0;
-    if (!ext_in) {
+    int np = cml_scope_num_placeholders(sc);
+
+    Tensor** ext_in  = cml_calloc((size_t)(np > 0 ? np : 1), sizeof(Tensor*));
+    Tensor** ext_out = cml_calloc((size_t)(np > 0 ? np : 1), sizeof(Tensor*));
+    if (!ext_in || !ext_out) {
+        cml_free(ext_in);
+        cml_free(ext_out);
         cml_scope_free(sc);
-        cml_free(produced);
         return;
     }
+    int num_in = 0, num_out = 0;
     for (int i = 0; i < np; i++) {
         const CMLPlaceholder* p = cml_scope_placeholder(sc, i);
-        if (p && p->is_input && p->buffer)
-            ext_in[num_ext++] = p->buffer;
+        if (!p || !p->buffer)
+            continue;
+        if (p->is_input)
+            ext_in[num_in++] = p->buffer;
+        else
+            ext_out[num_out++] = p->buffer;
     }
     cml_scope_free(sc);
 
-    item->inputs     = ext_in;
-    item->num_inputs = num_ext;
+    item->inputs      = ext_in;
+    item->num_inputs  = num_in;
+    item->outputs     = ext_out;
+    item->num_outputs = num_out;
 
-    item->outputs     = produced;
-    item->num_outputs = num_produced;
+    /* A scope with no boundary output (everything it makes is consumed inside)
+     * still needs a representative output for device placement: use its last
+     * node's result. */
+    if (num_out == 0) {
+        for (int i = item->num_ops - 1; i >= 0; i--) {
+            if (item->ops[i] && item->ops[i]->output) {
+                ext_out[0]        = item->ops[i]->output;
+                item->num_outputs = 1;
+                break;
+            }
+        }
+    }
 }
 
 /**
@@ -698,6 +704,9 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
 
     build_dependencies(sched);
 
+    /* Materialize the schedule as a scope tree (program root + kernel children). */
+    sched->scope_tree = cml_scope_from_schedule(sched);
+
     sched->total_ops     = total_ops;
     sched->total_kernels = sched->num_items;
     sched->fusion_ratio =
@@ -876,5 +885,6 @@ void cml_schedule_free(CMLSchedule* sched) {
         cml_free(sched->dependencies);
     }
     cml_free(sched->dep_counts);
+    cml_scope_free(sched->scope_tree);
     cml_free(sched);
 }
