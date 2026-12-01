@@ -11,3 +11,9 @@ if ! "$root/scripts/format.sh" check --staged; then
     echo "pre-commit: run 'scripts/format.sh fix' then 'git add -u' and commit again." >&2
     exit 1
 fi
+
+if ! "$root/scripts/check_sovereign.sh"; then
+    echo >&2
+    echo "pre-commit: the portable core gained a third-party dependency (see above)." >&2
+    exit 1
+fi
