@@ -15,6 +15,7 @@
 #endif
 #include <CL/cl.h>
 #include "alloc/cml_allocator.h"
+#include "ops/ir/gpu/lds_tiling.h"
 #endif
 
 static pthread_mutex_t g_opencl_lock;
@@ -176,12 +177,13 @@ static const char* g_kernels_src =
     "    out[0] = s;\n"
     "}\n";
 
-static cl_kernel g_k_add     = NULL;
-static cl_kernel g_k_mul     = NULL;
-static cl_kernel g_k_relu    = NULL;
-static cl_kernel g_k_sigmoid = NULL;
-static cl_kernel g_k_matmul  = NULL;
-static cl_kernel g_k_sum     = NULL;
+static cl_kernel g_k_add          = NULL;
+static cl_kernel g_k_mul          = NULL;
+static cl_kernel g_k_relu         = NULL;
+static cl_kernel g_k_sigmoid      = NULL;
+static cl_kernel g_k_matmul       = NULL;
+static cl_kernel g_k_matmul_tiled = NULL;
+static cl_kernel g_k_sum          = NULL;
 
 /**
  * Run a unary or binary element-wise kernel on the GPU: upload inputs, enqueue,
@@ -311,15 +313,27 @@ static void opencl_matmul(const void* a, const void* b, void* out, int m, int n,
     cl_mem buf_out =
         gpu_pool_alloc(g_context, CL_MEM_WRITE_ONLY, (size_t)(m * n) * sizeof(float), NULL, &err);
 
-    clSetKernelArg(g_k_matmul, 0, sizeof(cl_mem), &buf_a);
-    clSetKernelArg(g_k_matmul, 1, sizeof(cl_mem), &buf_b);
-    clSetKernelArg(g_k_matmul, 2, sizeof(cl_mem), &buf_out);
-    clSetKernelArg(g_k_matmul, 3, sizeof(int), &m);
-    clSetKernelArg(g_k_matmul, 4, sizeof(int), &n);
-    clSetKernelArg(g_k_matmul, 5, sizeof(int), &k);
+    /* The LDS-tiled kernel needs the global size padded up to whole 16x16
+     * workgroups; its in-kernel bounds checks zero-fill the ragged edge. Opt in
+     * with CML_CL_TILED while the tiled path is validated on real devices. */
+    bool tiled     = g_k_matmul_tiled && getenv("CML_CL_TILED");
+    cl_kernel kern = tiled ? g_k_matmul_tiled : g_k_matmul;
+    clSetKernelArg(kern, 0, sizeof(cl_mem), &buf_a);
+    clSetKernelArg(kern, 1, sizeof(cl_mem), &buf_b);
+    clSetKernelArg(kern, 2, sizeof(cl_mem), &buf_out);
+    clSetKernelArg(kern, 3, sizeof(int), &m);
+    clSetKernelArg(kern, 4, sizeof(int), &n);
+    clSetKernelArg(kern, 5, sizeof(int), &k);
 
-    size_t global_size[2] = {(size_t)m, (size_t)n};
-    clEnqueueNDRangeKernel(g_queue, g_k_matmul, 2, NULL, global_size, NULL, 0, NULL, NULL);
+    if (tiled) {
+        const size_t T        = CML_LDS_TILE;
+        size_t local_size[2]  = {T, T};
+        size_t global_size[2] = {((size_t)m + T - 1) / T * T, ((size_t)n + T - 1) / T * T};
+        clEnqueueNDRangeKernel(g_queue, kern, 2, NULL, global_size, local_size, 0, NULL, NULL);
+    } else {
+        size_t global_size[2] = {(size_t)m, (size_t)n};
+        clEnqueueNDRangeKernel(g_queue, kern, 2, NULL, global_size, NULL, 0, NULL, NULL);
+    }
     clEnqueueReadBuffer(g_queue, buf_out, CL_TRUE, 0, (size_t)(m * n) * sizeof(float), out, 0, NULL,
                         NULL);
 
@@ -465,8 +479,11 @@ int opencl_backend_init(void) {
         return -1;
     }
 
-    size_t src_len = strlen(g_kernels_src);
-    g_program      = clCreateProgramWithSource(g_context, 1, &g_kernels_src, &src_len, &err);
+    /* Build the base kernels plus the LDS-tiled matmul as a second source, so a
+     * shared-memory-tiled path is available on the device alongside the naive one. */
+    const char* srcs[2] = {g_kernels_src, cml_lds_tiled_matmul_source()};
+    size_t src_lens[2]  = {strlen(srcs[0]), strlen(srcs[1])};
+    g_program           = clCreateProgramWithSource(g_context, 2, srcs, src_lens, &err);
     if (err != CL_SUCCESS) {
         LOG_ERROR("OpenCL: failed to create program");
         opencl_backend_cleanup();
@@ -484,12 +501,13 @@ int opencl_backend_init(void) {
         return -1;
     }
 
-    g_k_add     = clCreateKernel(g_program, "cl_add", &err);
-    g_k_mul     = clCreateKernel(g_program, "cl_mul", &err);
-    g_k_relu    = clCreateKernel(g_program, "cl_relu", &err);
-    g_k_sigmoid = clCreateKernel(g_program, "cl_sigmoid", &err);
-    g_k_matmul  = clCreateKernel(g_program, "cl_matmul", &err);
-    g_k_sum     = clCreateKernel(g_program, "cl_sum", &err);
+    g_k_add          = clCreateKernel(g_program, "cl_add", &err);
+    g_k_mul          = clCreateKernel(g_program, "cl_mul", &err);
+    g_k_relu         = clCreateKernel(g_program, "cl_relu", &err);
+    g_k_sigmoid      = clCreateKernel(g_program, "cl_sigmoid", &err);
+    g_k_matmul       = clCreateKernel(g_program, "cl_matmul", &err);
+    g_k_matmul_tiled = clCreateKernel(g_program, "cl_matmul_tiled", &err);
+    g_k_sum          = clCreateKernel(g_program, "cl_sum", &err);
 
     g_initialized = true;
     LOG_INFO("OpenCL backend initialized");
@@ -517,6 +535,8 @@ void opencl_backend_cleanup(void) {
         clReleaseKernel(g_k_sigmoid);
     if (g_k_matmul)
         clReleaseKernel(g_k_matmul);
+    if (g_k_matmul_tiled)
+        clReleaseKernel(g_k_matmul_tiled);
     if (g_k_sum)
         clReleaseKernel(g_k_sum);
     if (g_program)
