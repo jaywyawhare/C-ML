@@ -2798,6 +2798,70 @@ static int try_rangeify_movement(struct IRNode* node) {
     return 1;
 }
 
+/* Elementwise-unary f32 execution handler table: each op is one row (its SIMD
+ * kernel + the scalar fallback for broadcast), dispatched by try_unary_act
+ * instead of a per-op switch case. */
+typedef void (*SimdUnaryFn)(const float*, float*, size_t);
+typedef float (*ScalarUnaryFn)(float);
+typedef struct {
+    int op;
+    SimdUnaryFn simd;
+    ScalarUnaryFn scalar;
+} UnaryActEntry;
+
+static float ua_neg(float x) { return -x; }
+static float ua_exp(float x) { return expf(x); }
+static float ua_log(float x) { return logf(x); }
+static float ua_sqrt(float x) { return sqrtf(x); }
+static float ua_abs(float x) { return fabsf(x); }
+static float ua_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+static float ua_tanh(float x) { return tanhf(x); }
+static float ua_sin(float x) { return sinf(x); }
+static float ua_cos(float x) { return cosf(x); }
+static float ua_tan(float x) { return tanf(x); }
+static float ua_recip(float x) { return (x != 0.0f) ? (1.0f / x) : 0.0f; }
+
+static const UnaryActEntry UNARY_ACTS[] = {
+    {UOP_NEG, simd_neg_f32_parallel, ua_neg},
+    {UOP_EXP, simd_exp_f32_parallel, ua_exp},
+    {UOP_LOG, simd_log_f32_parallel, ua_log},
+    {UOP_SQRT, simd_sqrt_f32_parallel, ua_sqrt},
+    {UOP_ABS, simd_abs_f32_parallel, ua_abs},
+    {UOP_SIGMOID, simd_sigmoid_f32_parallel, ua_sigmoid},
+    {UOP_TANH, simd_tanh_f32_parallel, ua_tanh},
+    {UOP_SIN, simd_sin_f32_parallel, ua_sin},
+    {UOP_COS, simd_cos_f32_parallel, ua_cos},
+    {UOP_TAN, simd_tan_f32_parallel, ua_tan},
+    {UOP_RECIP, simd_recip_f32, ua_recip},
+    {0, NULL, NULL},
+};
+
+/**
+ * @brief Execute an elementwise-unary f32 op via the handler table.
+ * @param node struct IRNode*
+ * @param out Tensor*
+ * @param out_data float*
+ * @param in1_data const float*
+ * @param in1_numel size_t
+ * @return int
+ */
+static int try_unary_act(struct IRNode* node, Tensor* out, float* out_data, const float* in1_data,
+                         size_t in1_numel) {
+    for (const UnaryActEntry* e = UNARY_ACTS; e->simd; e++) {
+        if (e->op != (int)node->type)
+            continue;
+        if (!in1_data)
+            return 0;
+        if (in1_numel == out->numel)
+            e->simd(in1_data, out_data, out->numel);
+        else
+            for (size_t i = 0; i < out->numel; i++)
+                out_data[i] = e->scalar(in1_data[i % in1_numel]);
+        return 1;
+    }
+    return 0;
+}
+
 int cpu_execute_node(struct IRNode* node) {
     if (!node || !node->output) {
         return -1;
@@ -3110,36 +3174,21 @@ not_empty_reduction:;
         }
         break;
 
-/* Elementwise unary f32 op: exact-size runs the SIMD kernel, broadcast falls
- * back to a modulo-indexed scalar loop. `expr` computes one output from `_x`. */
-#define UNARY_ACT(OP, SIMD_FN, expr)                                                               \
-    case OP:                                                                                       \
-        if (!in1_data)                                                                             \
-            return -1;                                                                             \
-        if (in1_numel == out->numel) {                                                             \
-            SIMD_FN(in1_data, out_data, out->numel);                                               \
-        } else {                                                                                   \
-            for (size_t i = 0; i < out->numel; i++) {                                              \
-                float _x    = in1_data[i % in1_numel];                                             \
-                out_data[i] = (expr);                                                              \
-            }                                                                                      \
-        }                                                                                          \
+    /* Elementwise-unary f32 ops dispatch through the UNARY_ACTS handler table. */
+    case UOP_NEG:
+    case UOP_EXP:
+    case UOP_LOG:
+    case UOP_SQRT:
+    case UOP_ABS:
+    case UOP_SIGMOID:
+    case UOP_TANH:
+    case UOP_SIN:
+    case UOP_COS:
+    case UOP_TAN:
+    case UOP_RECIP:
+        if (!try_unary_act(node, out, out_data, in1_data, in1_numel))
+            return -1;
         break;
-
-        /* Exact-size elementwise unaries route through the threadpool-parallel
-         * variants (threshold-gated inside; broadcast still takes the scalar path). */
-        UNARY_ACT(UOP_NEG, simd_neg_f32_parallel, -_x)
-        UNARY_ACT(UOP_EXP, simd_exp_f32_parallel, expf(_x))
-        UNARY_ACT(UOP_LOG, simd_log_f32_parallel, logf(_x))
-        UNARY_ACT(UOP_SQRT, simd_sqrt_f32_parallel, sqrtf(_x))
-        UNARY_ACT(UOP_ABS, simd_abs_f32_parallel, fabsf(_x))
-        UNARY_ACT(UOP_SIGMOID, simd_sigmoid_f32_parallel, 1.0f / (1.0f + expf(-_x)))
-        UNARY_ACT(UOP_TANH, simd_tanh_f32_parallel, tanhf(_x))
-        UNARY_ACT(UOP_SIN, simd_sin_f32_parallel, sinf(_x))
-        UNARY_ACT(UOP_COS, simd_cos_f32_parallel, cosf(_x))
-        UNARY_ACT(UOP_TAN, simd_tan_f32_parallel, tanf(_x))
-        UNARY_ACT(UOP_RECIP, simd_recip_f32, (_x != 0.0f) ? (1.0f / _x) : 0.0f)
-#undef UNARY_ACT
 
     case UOP_POW:
         if (!in1_data || !in2_data)
