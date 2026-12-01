@@ -29,6 +29,21 @@ static void test_winograd_applicable_false(void) {
     printf(" PASS\n");
 }
 
+static void test_winograd_beneficial(void) {
+    printf("  test_winograd_beneficial...");
+    /* large conv with ample channels and spatial work: Winograd wins */
+    REQUIRE(winograd_beneficial(64, 64, 32, 32) == true);
+    REQUIRE(winograd_beneficial(16, 16, 16, 16) == true);
+    /* too few channels to amortise the weight transform */
+    REQUIRE(winograd_beneficial(2, 64, 32, 32) == false);
+    REQUIRE(winograd_beneficial(64, 2, 32, 32) == false);
+    /* spatial too small for even one tile */
+    REQUIRE(winograd_beneficial(64, 64, 3, 3) == false);
+    /* total arithmetic below the amortisation floor */
+    REQUIRE(winograd_beneficial(4, 4, 4, 4) == false);
+    printf(" PASS\n");
+}
+
 static void test_select_variant(void) {
     printf("  test_select_variant...");
 
@@ -123,6 +138,7 @@ int main(void) {
 
     test_winograd_applicable_true();
     test_winograd_applicable_false();
+    test_winograd_beneficial();
     test_select_variant();
     test_winograd_conv2d_basic();
 

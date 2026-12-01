@@ -217,6 +217,28 @@ bool winograd_applicable(int kernel_h, int kernel_w, int stride_h, int stride_w,
  * @param width (int)
  * @return (WinogradConfig)
  */
+/**
+ * Cost heuristic for Winograd vs direct conv on a given shape. F(2,3) needs ~16
+ * multiplies per 2x2 output tile vs 36 for direct, a 2.25x arithmetic win, but
+ * pays input/weight/output transforms whose cost scales with channels. It wins
+ * once there is enough work to amortise those transforms: at least a few
+ * channels each way, a spatial size that yields several tiles, and total
+ * arithmetic past a floor. Tiny or thin convs fall back to direct.
+ * @param in_channels (int)
+ * @param out_channels (int)
+ * @param height (int)
+ * @param width (int)
+ * @return (bool)
+ */
+bool winograd_beneficial(int in_channels, int out_channels, int height, int width) {
+    if (in_channels < 4 || out_channels < 4)
+        return false; /* too few channels to amortise the weight transform */
+    if (height < 4 || width < 4)
+        return false; /* fewer than a tile's worth of spatial work */
+    long work = (long)in_channels * out_channels * height * width;
+    return work >= 4096; /* enough total arithmetic to beat the transform cost */
+}
+
 WinogradConfig winograd_select_variant(int height, int width) {
     WinogradConfig cfg;
     cfg.kernel_size = 3;

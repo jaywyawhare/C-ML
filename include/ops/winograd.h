@@ -28,6 +28,21 @@ typedef struct {
 bool winograd_applicable(int kernel_h, int kernel_w, int stride_h, int stride_w, int dilation_h,
                          int dilation_w);
 
+/**
+ * Cost heuristic: among applicable 3x3/stride-1 convs, is Winograd actually
+ * faster than direct for this shape? Winograd trades fewer multiplies for
+ * input/weight/output transform overhead, so it only wins once there are enough
+ * channels and spatial tiles to amortise the transforms; for tiny convs direct
+ * is faster. "Applicable" is necessary but not sufficient -- auto mode gates on
+ * this, while the WINO flag still forces the choice either way.
+ * @param in_channels (int)
+ * @param out_channels (int)
+ * @param height (int)
+ * @param width (int)
+ * @return (bool)
+ */
+bool winograd_beneficial(int in_channels, int out_channels, int height, int width);
+
 WinogradConfig winograd_select_variant(int height, int width);
 
 /**

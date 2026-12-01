@@ -445,7 +445,8 @@ Tensor* uop_conv2d(Tensor* input, Tensor* weight, Tensor* bias, Conv2DParams* pa
     params_copy->groups         = params ? params->groups : 1;
 
     params_copy->use_winograd =
-        winograd_applicable(kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w);
+        winograd_applicable(kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w) &&
+        winograd_beneficial(in_channels, out_channels, in_height, in_width);
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir) {
