@@ -342,9 +342,53 @@ static void vjp_matmul(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     gm_accum(m, b, uop_matmul(ad_transpose(a, a->ndim), g));
 }
 
+/** @brief d(e^a) = e^a = out. */
+static void vjp_exp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    gm_accum(m, a, uop_mul(g, nd->output));
+}
+/** @brief d(log a) = 1/a. */
+static void vjp_log(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_recip(a)));
+}
+/** @brief d(sqrt a) = 0.5/out. */
+static void vjp_sqrt(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* out = nd->output;
+    gm_accum(m, a, uop_mul(g, uop_mul(uop_fill(out->shape, out->ndim, 0.5f), uop_recip(out))));
+}
+/** @brief d(1/a) = -out². */
+static void vjp_recip(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* out = nd->output;
+    gm_accum(m, a, uop_mul(g, uop_neg(uop_mul(out, out))));
+}
+/** @brief d(|a|) = sign(a). */
+static void vjp_abs(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_sign(a)));
+}
+/** @brief d(sin a) = cos a. */
+static void vjp_sin(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_cos(a)));
+}
+/** @brief d(cos a) = -sin a. */
+static void vjp_cos(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_neg(uop_mul(g, uop_sin(a))));
+}
+
 static const CMLVjpFn VJP[UOP_COUNT] = {
-    [UOP_ADD] = vjp_add, [UOP_SUB] = vjp_sub, [UOP_MUL] = vjp_mul,
-    [UOP_MAX] = vjp_max, [UOP_NEG] = vjp_neg, [UOP_MATMUL] = vjp_matmul,
+    [UOP_ADD] = vjp_add,   [UOP_SUB] = vjp_sub,       [UOP_MUL] = vjp_mul, [UOP_MAX] = vjp_max,
+    [UOP_NEG] = vjp_neg,   [UOP_MATMUL] = vjp_matmul, [UOP_EXP] = vjp_exp, [UOP_LOG] = vjp_log,
+    [UOP_SQRT] = vjp_sqrt, [UOP_RECIP] = vjp_recip,   [UOP_ABS] = vjp_abs, [UOP_SIN] = vjp_sin,
+    [UOP_COS] = vjp_cos,
 };
 
 /**
@@ -1011,19 +1055,6 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
                 gm_accum(&map, a, dx);
             break;
         }
-        case UOP_EXP: /* d/dx e^x = out */
-            gm_accum(&map, a, uop_mul(g, out));
-            break;
-        case UOP_LOG: /* 1/x */
-            gm_accum(&map, a, uop_mul(g, uop_recip(a)));
-            break;
-        case UOP_RECIP: /* -1/x² = -out² */
-            gm_accum(&map, a, uop_mul(g, uop_neg(uop_mul(out, out))));
-            break;
-        case UOP_SQRT: /* 0.5/sqrt(x) = 0.5/out */
-            gm_accum(&map, a,
-                     uop_mul(g, uop_mul(uop_fill(out->shape, out->ndim, 0.5f), uop_recip(out))));
-            break;
         /* ── Inverse trig / hyperbolic, erf, saturating activations ────────
          * These had rules in the eager backward but not here, and this is the
          * path tensor_backward takes -- so a model using any of them trained
@@ -1147,14 +1178,8 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
         case UOP_SQUARE:
             gm_accum(&map, a, uop_mul(g, uop_mul(ad_k(a, 2.0f), a)));
             break;
-        case UOP_COS:
-            gm_accum(&map, a, uop_neg(uop_mul(g, uop_sin(a))));
-            break;
         case UOP_TAN: /* 1 + tan² = sec² = 1 + out² */
             gm_accum(&map, a, uop_mul(g, uop_add(ad_k(a, 1.0f), uop_square(out))));
-            break;
-        case UOP_ABS:
-            gm_accum(&map, a, uop_mul(g, uop_sign(a)));
             break;
         case UOP_RELU: {
             Tensor* zero = ad_k(a, 0.0f);
@@ -1449,9 +1474,6 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
             /* A restride is a relayout of the same elements. */
             if (a->numel == out->numel)
                 gm_accum(&map, a, ad_reshape(g, a->shape, a->ndim));
-            break;
-        case UOP_SIN:
-            gm_accum(&map, a, uop_mul(g, uop_cos(a)));
             break;
         case UOP_POW: { /* out=aᵇ: da=g·b·out/a, db=g·out·ln(a) */
             gm_accum(
