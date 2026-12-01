@@ -59,6 +59,27 @@ int cml_rangeify(CMLGraph_t graph);
  */
 int cml_rangeify_exec_movement(struct IRNode* node);
 
+typedef enum {
+    RG_SUMMAND_CONST,  /* summand is the constant arg          */
+    RG_SUMMAND_LINEAR, /* summand is the loop index i          */
+    RG_SUMMAND_GATE,   /* summand is 1 when lo_g <= i < hi_g    */
+} RangeSummandKind;
+
+/**
+ * Closed-form sum of a simple summand over the range [start, end) -- the
+ * reduce-collapse ("arange elimination") that replaces an explicit reduction
+ * loop with its symbolic result. Returns 1 and writes *out when collapsible.
+ * @param start int64_t
+ * @param end int64_t
+ * @param kind RangeSummandKind
+ * @param arg int64_t - constant value (CONST), or gate lo (GATE)
+ * @param arg2 int64_t - gate hi (GATE), ignored otherwise
+ * @param out int64_t*
+ * @return int
+ */
+int cml_range_sum_collapse(int64_t start, int64_t end, RangeSummandKind kind, int64_t arg,
+                           int64_t arg2, int64_t* out);
+
 #ifdef __cplusplus
 }
 #endif

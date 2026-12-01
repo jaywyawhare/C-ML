@@ -494,6 +494,42 @@ int cml_rangeify_exec_movement(struct IRNode* node) {
 }
 
 /**
+ * Closed-form sum of a simple summand over [start, end) (reduce-collapse).
+ * @param start (int64_t)
+ * @param end (int64_t)
+ * @param kind (RangeSummandKind)
+ * @param arg (int64_t)
+ * @param arg2 (int64_t)
+ * @param out (int64_t*)
+ * @return (int)
+ */
+int cml_range_sum_collapse(int64_t start, int64_t end, RangeSummandKind kind, int64_t arg,
+                           int64_t arg2, int64_t* out) {
+    if (!out || end < start)
+        return 0;
+    int64_t n = end - start;
+    switch (kind) {
+    case RG_SUMMAND_CONST:
+        *out = n * arg; /* sum of a constant */
+        return 1;
+    case RG_SUMMAND_LINEAR: {
+        /* sum_{i=start}^{end-1} i = n*(start+end-1)/2 */
+        *out = n * (start + end - 1) / 2;
+        return 1;
+    }
+    case RG_SUMMAND_GATE: {
+        /* count of i in [start,end) with arg <= i < arg2 */
+        int64_t lo = start > arg ? start : arg;
+        int64_t hi = end < arg2 ? end : arg2;
+        *out       = hi > lo ? hi - lo : 0;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/**
  * Rangeify pass: build range programs for each elementwise/reduction node to
  * expose explicit loop structure. Returns the number of nodes converted.
  * @param graph (CMLGraph_t)

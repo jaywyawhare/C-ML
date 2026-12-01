@@ -4,6 +4,7 @@
  * arithmetic reproduces each movement without a ShapeTracker. */
 #include "cml.h"
 #include "tensor/tensor.h"
+#include "ops/ir/rangeify.h"
 #include "test_harness.h"
 #include <stdlib.h>
 
@@ -87,6 +88,39 @@ static int test_pad_constant(void) {
     return ok;
 }
 
+static int64_t brute_sum(int64_t lo, int64_t hi, RangeSummandKind k, int64_t a, int64_t a2) {
+    int64_t s = 0;
+    for (int64_t i = lo; i < hi; i++) {
+        if (k == RG_SUMMAND_CONST)
+            s += a;
+        else if (k == RG_SUMMAND_LINEAR)
+            s += i;
+        else
+            s += (i >= a && i < a2) ? 1 : 0;
+    }
+    return s;
+}
+
+static int test_reduce_collapse(void) {
+    struct {
+        int64_t lo, hi, a, a2;
+        RangeSummandKind k;
+    } cases[] = {
+        {0, 10, 3, 0, RG_SUMMAND_CONST},   {2, 9, 0, 0, RG_SUMMAND_LINEAR},
+        {0, 100, 0, 0, RG_SUMMAND_LINEAR}, {0, 20, 5, 12, RG_SUMMAND_GATE},
+        {3, 15, 0, 8, RG_SUMMAND_GATE},    {0, 7, 10, 20, RG_SUMMAND_GATE},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int64_t got  = -1;
+        int ok       = cml_range_sum_collapse(cases[i].lo, cases[i].hi, cases[i].k, cases[i].a,
+                                              cases[i].a2, &got);
+        int64_t want = brute_sum(cases[i].lo, cases[i].hi, cases[i].k, cases[i].a, cases[i].a2);
+        if (!ok || got != want)
+            return 0;
+    }
+    return 1;
+}
+
 int main(void) {
     setenv("CML_RANGEIFY", "1", 1);
     cml_init();
@@ -94,6 +128,7 @@ int main(void) {
     TEST(permute_flip);
     TEST(shrink_reshape);
     TEST(pad_constant);
+    TEST(reduce_collapse);
     cml_cleanup();
     return TEST_SUMMARY();
 }
