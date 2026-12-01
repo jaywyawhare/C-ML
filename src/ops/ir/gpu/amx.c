@@ -37,6 +37,100 @@ bool cml_amx_available(void) {
  * @param ldc (int)
  * @return (int)
  */
+#if defined(__APPLE__) && defined(__aarch64__)
+/* Real Apple AMX (corsix/amx encodings), validated on M-series hardware: the
+ * matmul runs on the AMX FMA32 instruction with the Z accumulator resident
+ * across K (AMX_SET zeroes Z, FMA32 accumulates, one STZ sweep writes it back). */
+#define AMX_OP_GPR(op, gpr)                                                                        \
+    __asm__ volatile(".word (0x201000 + (" #op                                                     \
+                     " << 5) + 0%0 - ((0%0 >> 4) * 6))" ::"r"((uint64_t)(gpr))                     \
+                     : "memory")
+#define AMX_OP_IMM5(op, imm5) __asm__ volatile(".word (0x201000 + (" #op " << 5) + %0)" ::"i"(imm5))
+#define AMX_LDX(p) AMX_OP_GPR(0, p)
+#define AMX_LDY(p) AMX_OP_GPR(1, p)
+#define AMX_STZ(p) AMX_OP_GPR(5, p)
+#define AMX_FMA32(p) AMX_OP_GPR(12, p)
+#define AMX_SET() AMX_OP_IMM5(17, 0)
+#define AMX_CLR() AMX_OP_IMM5(17, 1)
+#define AMX_PTR(reg, ptr) (((uint64_t)(reg) << 56) | (uint64_t)(uintptr_t)(ptr))
+/* FMA32 operand: bit 63 = matrix(0)/vector(1), bits 20-25 = Z row, bits 10-18 =
+ * X byte offset, bits 0-8 = Y byte offset. Matrix mode: output row indexed by Y,
+ * column by X; for f32 the 16 rows land at every 4th Z register. */
+#define AMX_FMA32_MATRIX(xoff, yoff, zrow)                                                         \
+    (((uint64_t)(zrow) & 0x3F) << 20 | ((uint64_t)(xoff) & 0x1FF) << 10 |                          \
+     ((uint64_t)(yoff) & 0x1FF))
+#define AMX_ZROW_STRIDE 4
+
+/**
+ * Compute one 16x16 output tile on the AMX unit, Z resident across ksteps.
+ * @param at (const float*) packed A columns, at[k*16+i] = A[row i, col k]
+ * @param bt (const float*) packed B rows, bt[k*16+j] = B[row k, col j]
+ * @param ctile (float*)
+ * @param ksteps (int)
+ * @return (void)
+ */
+static void amx_tile_16x16(const float* at, const float* bt, float* ctile, int ksteps) {
+    AMX_SET();
+    for (int k = 0; k < ksteps; k++) {
+        AMX_LDX(AMX_PTR(0, bt + (size_t)k * 16)); /* B row -> output columns */
+        AMX_LDY(AMX_PTR(0, at + (size_t)k * 16)); /* A column -> output rows */
+        AMX_FMA32(AMX_FMA32_MATRIX(0, 0, 0));
+    }
+    for (int i = 0; i < 16; i++)
+        AMX_STZ(AMX_PTR(i * AMX_ZROW_STRIDE, ctile + (size_t)i * 16));
+    AMX_CLR();
+}
+
+/**
+ * Real-AMX f32 matmul: pack each 16x16 output tile's A columns and B rows
+ * (zero-padded at the edges) and run the resident-Z AMX kernel.
+ * @return (int)
+ */
+static int amx_matmul_apple(const float* A, const float* B, float* C, int M, int N, int K, int lda,
+                            int ldb, int ldc) {
+    const int T = 16;
+    int ktiles  = (K + T - 1) / T;
+    float* atk  = (float*)malloc((size_t)ktiles * T * 16 * sizeof(float));
+    float* btk  = (float*)malloc((size_t)ktiles * T * 16 * sizeof(float));
+    float* ct   = (float*)malloc((size_t)16 * 16 * sizeof(float));
+    if (!atk || !btk || !ct) {
+        free(atk);
+        free(btk);
+        free(ct);
+        return -1;
+    }
+    for (int br = 0; br < M; br += T) {
+        for (int bc = 0; bc < N; bc += T) {
+            memset(atk, 0, (size_t)ktiles * T * 16 * sizeof(float));
+            memset(btk, 0, (size_t)ktiles * T * 16 * sizeof(float));
+            for (int kt = 0; kt < ktiles; kt++)
+                for (int kk = 0; kk < T; kk++) {
+                    int kcol = kt * T + kk;
+                    if (kcol >= K)
+                        continue;
+                    for (int i = 0; i < T; i++)
+                        if (br + i < M)
+                            atk[((size_t)(kt * T + kk)) * 16 + i] =
+                                A[(size_t)(br + i) * lda + kcol];
+                    for (int j = 0; j < T; j++)
+                        if (bc + j < N)
+                            btk[((size_t)(kt * T + kk)) * 16 + j] = B[(size_t)kcol * ldb + bc + j];
+                }
+            amx_tile_16x16(atk, btk, ct, ktiles * T);
+            for (int i = 0; i < T; i++)
+                if (br + i < M)
+                    for (int j = 0; j < T; j++)
+                        if (bc + j < N)
+                            C[(size_t)(br + i) * ldc + bc + j] = ct[i * 16 + j];
+        }
+    }
+    free(atk);
+    free(btk);
+    free(ct);
+    return 0;
+}
+#endif
+
 int cml_amx_matmul_f32(const float* A, const float* B, float* C, int M, int N, int K, int lda,
                        int ldb, int ldc) {
     if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0)
@@ -59,6 +153,11 @@ int cml_amx_matmul_f32(const float* A, const float* B, float* C, int M, int N, i
     if (!resident)
         return -1;
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* Real AMX instructions (validated on M-series hardware). */
+    return amx_matmul_apple(A, B, C, M, N, K, lda, ldb, ldc);
+#else
+    /* Elsewhere the same Z-resident schedule executes in software. */
     for (int br = 0; br < M; br += T) {
         for (int bc = 0; bc < N; bc += T) {
             float Z[16][16]; /* the resident accumulator tile (LDZ once) */
@@ -97,6 +196,7 @@ int cml_amx_matmul_f32(const float* A, const float* B, float* C, int M, int N, i
         }
     }
     return 0;
+#endif
 }
 
 /**
