@@ -299,6 +299,54 @@ static Tensor* unbroadcast(Tensor* g, const int* tshape, int tndim) {
     return g;
 }
 
+/* Vector-Jacobian product for one op: accumulate each input's gradient from the
+ * output gradient g. The derivative of an op is defined once here as a table
+ * entry rather than a switch case, so the reverse pass dispatches through VJP[]
+ * and new ops register by adding a row. */
+typedef void (*CMLVjpFn)(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b);
+
+/** @brief d(a+b): grad flows unchanged to both. */
+static void vjp_add(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    gm_accum(m, a, unbroadcast(g, a->shape, a->ndim));
+    gm_accum(m, b, unbroadcast(g, b->shape, b->ndim));
+}
+/** @brief d(a-b): +g to a, -g to b. */
+static void vjp_sub(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    gm_accum(m, a, unbroadcast(g, a->shape, a->ndim));
+    gm_accum(m, b, unbroadcast(uop_neg(g), b->shape, b->ndim));
+}
+/** @brief d(a*b): g*b to a, g*a to b. */
+static void vjp_mul(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    gm_accum(m, a, unbroadcast(uop_mul(g, b), a->shape, a->ndim));
+    gm_accum(m, b, unbroadcast(uop_mul(g, a), b->shape, b->ndim));
+}
+/** @brief d(max(a,b)): grad flows to the larger operand (ties to a). */
+static void vjp_max(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    gm_accum(m, a, unbroadcast(uop_mul(g, uop_cmpge(a, b)), a->shape, a->ndim));
+    gm_accum(m, b, unbroadcast(uop_mul(g, uop_cmplt(a, b)), b->shape, b->ndim));
+}
+/** @brief d(-a): -g. */
+static void vjp_neg(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_neg(g));
+}
+/** @brief d(A@B): dA = g@Bᵀ, dB = Aᵀ@g (last two axes transposed). */
+static void vjp_matmul(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    gm_accum(m, a, uop_matmul(g, ad_transpose(b, b->ndim)));
+    gm_accum(m, b, uop_matmul(ad_transpose(a, a->ndim), g));
+}
+
+static const CMLVjpFn VJP[UOP_COUNT] = {
+    [UOP_ADD] = vjp_add, [UOP_SUB] = vjp_sub, [UOP_MUL] = vjp_mul,
+    [UOP_MAX] = vjp_max, [UOP_NEG] = vjp_neg, [UOP_MATMUL] = vjp_matmul,
+};
+
 /**
  * ── the reverse pass ───────────────────────────────────────────────────
  * @param ir (CMLGraph_t)
@@ -363,29 +411,13 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
         Tensor* a = nd->num_inputs > 0 ? nd->inputs[0] : NULL;
         Tensor* b = nd->num_inputs > 1 ? nd->inputs[1] : NULL;
 
+        /* Table-dispatched VJP: the op's derivative is a registered rule. */
+        if ((int)nd->type >= 0 && (int)nd->type < UOP_COUNT && VJP[nd->type]) {
+            VJP[nd->type](&map, nd, g, a, b);
+            continue;
+        }
+
         switch (nd->type) {
-        case UOP_ADD:
-            gm_accum(&map, a, unbroadcast(g, a->shape, a->ndim));
-            gm_accum(&map, b, unbroadcast(g, b->shape, b->ndim));
-            break;
-        case UOP_MUL:
-            gm_accum(&map, a, unbroadcast(uop_mul(g, b), a->shape, a->ndim));
-            gm_accum(&map, b, unbroadcast(uop_mul(g, a), b->shape, b->ndim));
-            break;
-        case UOP_MAX: {
-            /* grad flows to the larger operand (ties → a) */
-            Tensor* ma = uop_cmpge(a, b); /* 1 where a>=b */
-            Tensor* mb = uop_cmplt(a, b); /* 1 where a< b */
-            gm_accum(&map, a, unbroadcast(uop_mul(g, ma), a->shape, a->ndim));
-            gm_accum(&map, b, unbroadcast(uop_mul(g, mb), b->shape, b->ndim));
-            break;
-        }
-        case UOP_MATMUL: {
-            /* C=A@B: dA = dC @ Bᵀ, dB = Aᵀ @ dC (batched: transpose last two) */
-            gm_accum(&map, a, uop_matmul(g, ad_transpose(b, b->ndim)));
-            gm_accum(&map, b, uop_matmul(ad_transpose(a, a->ndim), g));
-            break;
-        }
         case UOP_SPMM: {
             /* C = A_coo @ B ([M,K] sparse COO times [K,N] dense), expressed
              * with the primitive gather/mul/sum/scatter_add uops:
@@ -1107,10 +1139,6 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
          * intervening decompose pass (re-lowering backward nodes corrupts
          * them), so the composites that actually occur inside first-order
          * backward subgraphs need their own rules here. */
-        case UOP_SUB:
-            gm_accum(&map, a, unbroadcast(g, a->shape, a->ndim));
-            gm_accum(&map, b, unbroadcast(uop_neg(g), b->shape, b->ndim));
-            break;
         case UOP_DIV:
             /* out = a/b: da = g/b, db = -g·out/b */
             gm_accum(&map, a, unbroadcast(uop_div(g, b), a->shape, a->ndim));
@@ -1424,9 +1452,6 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
             break;
         case UOP_SIN:
             gm_accum(&map, a, uop_mul(g, uop_cos(a)));
-            break;
-        case UOP_NEG:
-            gm_accum(&map, a, uop_neg(g));
             break;
         case UOP_POW: { /* out=aᵇ: da=g·b·out/a, db=g·out·ln(a) */
             gm_accum(
