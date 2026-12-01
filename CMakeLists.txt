@@ -552,7 +552,7 @@ set(SYMBOLIC_SOURCES
     src/symbolic/divandmod.c
 )
 
-set(OPTIM_SOURCES src/optim.c src/optim/lr_scheduler.c)
+set(OPTIM_SOURCES src/optim.c src/optim/lr_scheduler.c src/optim_fused.c)
 
 set(TORCH_SOURCES
     src/torch/torch_c.c
