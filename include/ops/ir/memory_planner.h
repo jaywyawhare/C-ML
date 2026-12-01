@@ -22,6 +22,13 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
 void cml_memory_plan_free(CMLMemoryPlan* plan);
 void cml_memory_plan_print(const CMLMemoryPlan* plan);
 
+/* Serialize the plan as the viz memory graph: one rectangle per buffer
+ * (offset..offset+size over its [first_use,last_use] lifetime), the reuse slot,
+ * peak_memory, and a per-timestep live-bytes curve whose maximum is the peak.
+ * This is the data the viz "memory graph" view renders. Returns a JSON string
+ * the caller frees with cml_free, or NULL. */
+char* cml_memory_plan_export_json(const CMLMemoryPlan* plan);
+
 #ifdef __cplusplus
 }
 #endif

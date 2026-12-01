@@ -322,3 +322,67 @@ void cml_memory_plan_print(const CMLMemoryPlan* plan) {
     }
     printf("\n");
 }
+
+/**
+ * Serialize the plan as the viz memory graph: a rectangle per buffer plus a
+ * per-timestep live-bytes curve whose maximum equals peak_memory. The caller
+ * frees the returned JSON.
+ * @param plan (const CMLMemoryPlan*)
+ * @return (char*)
+ */
+char* cml_memory_plan_export_json(const CMLMemoryPlan* plan) {
+    if (!plan)
+        return NULL;
+
+    int last_t = 0;
+    for (int i = 0; i < plan->num_buffers; i++)
+        if (plan->buffer_last_use[i] > last_t)
+            last_t = plan->buffer_last_use[i];
+    int nsteps = last_t + 1;
+
+    /* Per-timestep live bytes, counting each physical slot once (a reused buffer
+     * shares its owner's slot), so the curve's peak matches peak_memory. */
+    size_t* live = (size_t*)cml_calloc((size_t)nsteps, sizeof(size_t));
+    if (!live)
+        return NULL;
+    for (int t = 0; t < nsteps; t++) {
+        for (int i = 0; i < plan->num_buffers; i++) {
+            if (plan->buffer_reuse_map[i] >= 0)
+                continue; /* counted under its slot owner */
+            size_t end    = plan->buffer_offsets[i] + plan->buffer_sizes[i];
+            int live_here = 0;
+            for (int j = 0; j < plan->num_buffers; j++) {
+                int owner = plan->buffer_reuse_map[j] >= 0 ? plan->buffer_reuse_map[j] : j;
+                if (owner == i && plan->buffer_first_use[j] <= t && t <= plan->buffer_last_use[j]) {
+                    live_here = 1;
+                    break;
+                }
+            }
+            if (live_here && end > live[t])
+                live[t] = end;
+        }
+    }
+
+    size_t cap = 256 + (size_t)plan->num_buffers * 160 + (size_t)nsteps * 24;
+    char* out  = (char*)cml_malloc(cap);
+    if (!out) {
+        cml_free(live);
+        return NULL;
+    }
+    int o = snprintf(out, cap,
+                     "{\"peak_memory\":%zu,\"total_memory\":%zu,\"saved_memory\":%zu,\"buffers\":[",
+                     plan->peak_memory, plan->total_memory, plan->saved_memory);
+    for (int i = 0; i < plan->num_buffers; i++)
+        o += snprintf(out + o, cap - (size_t)o,
+                      "%s{\"id\":%d,\"size\":%zu,\"offset\":%zu,\"first_use\":%d,\"last_use\":%d,"
+                      "\"reuses\":%d}",
+                      i ? "," : "", i, plan->buffer_sizes[i], plan->buffer_offsets[i],
+                      plan->buffer_first_use[i], plan->buffer_last_use[i],
+                      plan->buffer_reuse_map[i]);
+    o += snprintf(out + o, cap - (size_t)o, "],\"live_bytes\":[");
+    for (int t = 0; t < nsteps; t++)
+        o += snprintf(out + o, cap - (size_t)o, "%s%zu", t ? "," : "", live[t]);
+    snprintf(out + o, cap - (size_t)o, "]}");
+    cml_free(live);
+    return out;
+}
