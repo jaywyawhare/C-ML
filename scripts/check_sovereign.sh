@@ -50,4 +50,36 @@ if [ "$violations" -gt 0 ]; then
     echo "Put any backend-specific dependency behind a *_backend file or src/ops/ir/{gpu,llvm}/." >&2
     exit 1
 fi
+
+# Link-time runtime dependency surface: the built library may only NEED libc/libm
+# and the sanctioned optional backends. Any other NEEDED entry is a new runtime
+# dependency pulled into the whole library, which this guard exists to stop. Only
+# checked when a build exists (readelf is Linux/ELF); skipped otherwise.
+# Anchored at the end so a permitted prefix can't wave through a forbidden
+# library (libcuda must not admit libcudnn, the hand-tuned conv lib tinygrad
+# refuses); ld-linux is a prefix since its soname carries the arch.
+allowed_needed='^ld-linux|^(libc|libm|libdl|librt|libpthread|libgcc_s|libstdc\+\+|'
+allowed_needed+='libLLVM|libOpenCL|liburing|libgomp|libvulkan|libcuda|libcudart|'
+allowed_needed+='libamdhip64|libOpenGL|libnuma|libz|libMetal|libFoundation)$'
+lib=""
+for cand in build/lib/libcml.so build/lib/libcml.so.* ; do
+    [ -f "$cand" ] && lib="$cand" && break
+done
+if [ -n "$lib" ] && command -v readelf >/dev/null 2>&1; then
+    bad_dep=0
+    while read -r dep; do
+        base="${dep%%.so*}"
+        if ! printf '%s' "$base" | grep -Eq "$allowed_needed"; then
+            echo "SOVEREIGN VIOLATION: $lib links a new runtime dependency: $dep" >&2
+            bad_dep=$((bad_dep + 1))
+        fi
+    done < <(readelf -d "$lib" 2>/dev/null | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p')
+    if [ "$bad_dep" -gt 0 ]; then
+        echo >&2
+        echo "A new library was linked into the whole of libcml. Gate it behind an" >&2
+        echo "optional backend, or add it to the allowlist in scripts/check_sovereign.sh." >&2
+        exit 1
+    fi
+    echo "sovereign check: link deps clean ($lib)"
+fi
 echo "sovereign check: clean ($(printf '%s\n' "${core[@]}" | grep -c . ) portable core files, 0 forbidden deps)"
