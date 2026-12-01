@@ -1,6 +1,7 @@
 #include "ops/ir/gpu/metal_backend.h"
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
+#include "ops/ir/gpu/cstyle.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
 
@@ -42,38 +43,6 @@ static void buf_appendf(char** buf, size_t* cap, size_t* len,
 }
 
 
-static const char* msl_binary_expr(UOpType type) {
-    switch (type) {
-    case UOP_ADD:   return "a[idx] + b[idx]";
-    case UOP_SUB:   return "a[idx] - b[idx]";
-    case UOP_MUL:   return "a[idx] * b[idx]";
-    case UOP_DIV:   return "a[idx] / (b[idx] + 1e-8f)";
-    case UOP_POW:   return "pow(a[idx], b[idx])";
-    case UOP_CMPLT: return "float(a[idx] < b[idx])";
-    case UOP_MOD:   return "fmod(a[idx], b[idx])";
-    case UOP_IDIV:  return "floor(a[idx] / (b[idx] + 1e-8f))";
-    default:        return NULL;
-    }
-}
-
-static const char* msl_unary_expr(UOpType type) {
-    switch (type) {
-    case UOP_NEG:     return "-a[idx]";
-    case UOP_EXP:     return "exp(a[idx])";
-    case UOP_LOG:     return "log(a[idx] + 1e-8f)";
-    case UOP_SQRT:    return "sqrt(fabs(a[idx]))";
-    case UOP_RECIP:   return "1.0f / (a[idx] + 1e-8f)";
-    case UOP_ABS:     return "fabs(a[idx])";
-    case UOP_SIN:     return "sin(a[idx])";
-    case UOP_COS:     return "cos(a[idx])";
-    case UOP_TAN:     return "tan(a[idx])";
-    case UOP_FLOOR:   return "floor(a[idx])";
-    case UOP_CEIL:    return "ceil(a[idx])";
-    default:          return NULL;
-    }
-}
-
-
 char* cml_metal_generate_msl(struct IRNode* node) {
     if (!node) { LOG_ERROR("metal_codegen: NULL node"); return NULL; }
 
@@ -89,7 +58,7 @@ char* cml_metal_generate_msl(struct IRNode* node) {
 
     UOpType type = node->type;
 
-    const char* bin_expr = msl_binary_expr(type);
+    const char* bin_expr = cml_cstyle_binary_expr(type);
     if (bin_expr) {
         buf_appendf(&buf, &cap, &len,
             "kernel void cml_kernel(\n"
@@ -105,7 +74,7 @@ char* cml_metal_generate_msl(struct IRNode* node) {
         return buf;
     }
 
-    const char* un_expr = msl_unary_expr(type);
+    const char* un_expr = cml_cstyle_unary_expr(type);
     if (un_expr) {
         buf_appendf(&buf, &cap, &len,
             "kernel void cml_kernel(\n"

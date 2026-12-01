@@ -1,0 +1,36 @@
+/* Shared cstyle renderer op-expression table: the C-like kernel bodies the
+ * Metal/OpenCL/CUDA backends share must be present for the core elementwise ops
+ * and use builtins valid across those languages (so one table serves all). */
+#include "ops/ir/gpu/cstyle.h"
+#include "test_require.h"
+#include <stdio.h>
+#include <string.h>
+
+static void test_binary_exprs(void) {
+    printf("  test_binary_exprs...");
+    REQUIRE(strcmp(cml_cstyle_binary_expr(UOP_ADD), "a[idx] + b[idx]") == 0);
+    REQUIRE(strcmp(cml_cstyle_binary_expr(UOP_MUL), "a[idx] * b[idx]") == 0);
+    REQUIRE(strstr(cml_cstyle_binary_expr(UOP_POW), "pow(") != NULL);
+    /* comparison uses a C-style cast valid in both OpenCL C and Metal C++ */
+    REQUIRE(strstr(cml_cstyle_binary_expr(UOP_CMPLT), "(float)(") != NULL);
+    REQUIRE(cml_cstyle_binary_expr(UOP_MATMUL) == NULL); /* not an elementwise body */
+    printf(" PASS\n");
+}
+
+static void test_unary_exprs(void) {
+    printf("  test_unary_exprs...");
+    REQUIRE(strcmp(cml_cstyle_unary_expr(UOP_NEG), "-a[idx]") == 0);
+    REQUIRE(strstr(cml_cstyle_unary_expr(UOP_EXP), "exp(a[idx])") != NULL);
+    REQUIRE(strstr(cml_cstyle_unary_expr(UOP_ABS), "fabs(") != NULL);
+    REQUIRE(strstr(cml_cstyle_unary_expr(UOP_SQRT), "sqrt(") != NULL);
+    REQUIRE(cml_cstyle_unary_expr(UOP_ADD) == NULL); /* not unary */
+    printf(" PASS\n");
+}
+
+int main(void) {
+    printf("Shared cstyle renderer expression table tests\n");
+    test_binary_exprs();
+    test_unary_exprs();
+    printf("All cstyle tests passed.\n");
+    return 0;
+}
