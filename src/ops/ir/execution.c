@@ -3497,10 +3497,13 @@ not_empty_reduction:;
                 if (use_blas && cml_blas_sgemm(blas, ap, bp, op_, M, N, K, 1.0f, 0.0f) == 0)
                     continue;
 
-                /* No BLAS: on AMX hardware the Z-resident AMX matmul is the
-                 * default; everywhere else the shared-memory-tiled matmul (the
-                 * same TILE x TILE staging the OpenCL LDS kernel uses). */
-                if (cml_amx_available() && cml_amx_matmul_f32(ap, bp, op_, M, N, K, K, N, N) == 0)
+                /* No BLAS: the matmul runs through the AMX Z-resident schedule by
+                 * default -- the accumulator tile stays live across K, the form
+                 * the spill elision produces -- on AMX silicon via real AMX
+                 * instructions, elsewhere the same schedule in software. The
+                 * shared-memory-tiled kernel is the fallback if that path rejects
+                 * the shape. */
+                if (cml_amx_matmul_f32(ap, bp, op_, M, N, K, K, N, N) == 0)
                     continue;
                 cml_lds_tiled_matmul_ref(ap, bp, op_, M, N, K, CML_LDS_TILE);
             }
