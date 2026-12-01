@@ -465,16 +465,76 @@ static void vjp_exp2(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     gm_accum(m, a, uop_mul(g, uop_mul(nd->output, ad_k(a, 0.6931471805599453f))));
 }
 
+/** @brief d(sigmoid a) = out·(1-out). */
+static void vjp_sigmoid(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* out = nd->output;
+    gm_accum(m, a, uop_mul(g, uop_mul(out, uop_sub(ad_k(a, 1.0f), out))));
+}
+/** @brief d(tanh a) = 1-out². */
+static void vjp_tanh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* out = nd->output;
+    gm_accum(m, a, uop_mul(g, uop_sub(ad_k(a, 1.0f), uop_square(out))));
+}
+/** @brief d(rsqrt a) = -½·out³. */
+static void vjp_rsqrt(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* out = nd->output;
+    gm_accum(m, a, uop_neg(uop_mul(g, uop_mul(ad_k(a, 0.5f), uop_mul(out, uop_mul(out, out))))));
+}
+/** @brief d(a²) = 2a. */
+static void vjp_square(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_mul(ad_k(a, 2.0f), a)));
+}
+/** @brief d(tan a) = 1+out². */
+static void vjp_tan(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* out = nd->output;
+    gm_accum(m, a, uop_mul(g, uop_add(ad_k(a, 1.0f), uop_square(out))));
+}
+/** @brief d(softplus a) = sigmoid(a). */
+static void vjp_softplus(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_sigmoid(a)));
+}
+/** @brief d(softsign a) = 1/(1+|a|)². */
+static void vjp_softsign(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_recip(uop_square(uop_add(ad_k(a, 1.0f), uop_abs(a))))));
+}
+/** @brief d(logsigmoid a) = sigmoid(-a). */
+static void vjp_logsigmoid(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_sigmoid(uop_neg(a))));
+}
+/** @brief d(floor/ceil/round/sign) = 0. */
+static void vjp_zero(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)g;
+    (void)b;
+    gm_accum(m, a, ad_k(a, 0.0f));
+}
+
 static const CMLVjpFn VJP[UOP_COUNT] = {
-    [UOP_ADD] = vjp_add,     [UOP_SUB] = vjp_sub,     [UOP_MUL] = vjp_mul,
-    [UOP_MAX] = vjp_max,     [UOP_NEG] = vjp_neg,     [UOP_MATMUL] = vjp_matmul,
-    [UOP_EXP] = vjp_exp,     [UOP_LOG] = vjp_log,     [UOP_SQRT] = vjp_sqrt,
-    [UOP_RECIP] = vjp_recip, [UOP_ABS] = vjp_abs,     [UOP_SIN] = vjp_sin,
-    [UOP_COS] = vjp_cos,     [UOP_ASIN] = vjp_asin,   [UOP_ACOS] = vjp_acos,
-    [UOP_ATAN] = vjp_atan,   [UOP_ASINH] = vjp_asinh, [UOP_ACOSH] = vjp_acosh,
-    [UOP_ATANH] = vjp_atanh, [UOP_ERF] = vjp_erf,     [UOP_SINH] = vjp_sinh,
-    [UOP_COSH] = vjp_cosh,   [UOP_LOG2] = vjp_log2,   [UOP_LOG10] = vjp_log10,
-    [UOP_EXP2] = vjp_exp2,
+    [UOP_ADD] = vjp_add,           [UOP_SUB] = vjp_sub,           [UOP_MUL] = vjp_mul,
+    [UOP_MAX] = vjp_max,           [UOP_NEG] = vjp_neg,           [UOP_MATMUL] = vjp_matmul,
+    [UOP_EXP] = vjp_exp,           [UOP_LOG] = vjp_log,           [UOP_SQRT] = vjp_sqrt,
+    [UOP_RECIP] = vjp_recip,       [UOP_ABS] = vjp_abs,           [UOP_SIN] = vjp_sin,
+    [UOP_COS] = vjp_cos,           [UOP_ASIN] = vjp_asin,         [UOP_ACOS] = vjp_acos,
+    [UOP_ATAN] = vjp_atan,         [UOP_ASINH] = vjp_asinh,       [UOP_ACOSH] = vjp_acosh,
+    [UOP_ATANH] = vjp_atanh,       [UOP_ERF] = vjp_erf,           [UOP_SINH] = vjp_sinh,
+    [UOP_COSH] = vjp_cosh,         [UOP_LOG2] = vjp_log2,         [UOP_LOG10] = vjp_log10,
+    [UOP_EXP2] = vjp_exp2,         [UOP_SIGMOID] = vjp_sigmoid,   [UOP_TANH] = vjp_tanh,
+    [UOP_RSQRT] = vjp_rsqrt,       [UOP_SQUARE] = vjp_square,     [UOP_TAN] = vjp_tan,
+    [UOP_SOFTPLUS] = vjp_softplus, [UOP_SOFTSIGN] = vjp_softsign, [UOP_LOGSIGMOID] = vjp_logsigmoid,
+    [UOP_FLOOR] = vjp_zero,        [UOP_CEIL] = vjp_zero,         [UOP_ROUND] = vjp_zero,
+    [UOP_SIGN] = vjp_zero,
 };
 
 /**
@@ -1183,26 +1243,10 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
             gm_accum(&map, a, uop_mul(g, d));
             break;
         }
-        case UOP_SOFTPLUS: /* sigmoid(x) */
-            gm_accum(&map, a, uop_mul(g, uop_sigmoid(a)));
-            break;
-        case UOP_SOFTSIGN: /* 1/(1+|x|)² */
-            gm_accum(&map, a,
-                     uop_mul(g, uop_recip(uop_square(uop_add(ad_k(a, 1.0f), uop_abs(a))))));
-            break;
-        case UOP_LOGSIGMOID: /* 1 - sigmoid(x) = sigmoid(-x) */
-            gm_accum(&map, a, uop_mul(g, uop_sigmoid(uop_neg(a))));
-            break;
         /* Derivative is zero almost everywhere. Emitting *zeros* rather than
          * nothing matters: returning no gradient leaves the upstream chain
          * unwritten, so every parameter feeding a rounded value silently stops
          * training. This terminates the chain instead of breaking it. */
-        case UOP_FLOOR:
-        case UOP_CEIL:
-        case UOP_ROUND:
-        case UOP_SIGN:
-            gm_accum(&map, a, ad_k(a, 0.0f));
-            break;
         /* ── Composite ops as direct VJPs ─────────────────────────────── */
         /* VJP emission itself produces composites (a sigmoid inside
          * quick-gelu's derivative, a SUB inside a mask expression, …).
@@ -1215,27 +1259,11 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
             gm_accum(&map, a, unbroadcast(uop_div(g, b), a->shape, a->ndim));
             gm_accum(&map, b, unbroadcast(uop_neg(uop_div(uop_mul(g, out), b)), b->shape, b->ndim));
             break;
-        case UOP_SQUARE:
-            gm_accum(&map, a, uop_mul(g, uop_mul(ad_k(a, 2.0f), a)));
-            break;
-        case UOP_TAN: /* 1 + tan² = sec² = 1 + out² */
-            gm_accum(&map, a, uop_mul(g, uop_add(ad_k(a, 1.0f), uop_square(out))));
-            break;
         case UOP_RELU: {
             Tensor* zero = ad_k(a, 0.0f);
             gm_accum(&map, a, uop_mul(g, uop_cmpge(a, zero)));
             break;
         }
-        case UOP_SIGMOID: /* out·(1-out) */
-            gm_accum(&map, a, uop_mul(g, uop_mul(out, uop_sub(ad_k(a, 1.0f), out))));
-            break;
-        case UOP_TANH: /* 1-out² */
-            gm_accum(&map, a, uop_mul(g, uop_sub(ad_k(a, 1.0f), uop_square(out))));
-            break;
-        case UOP_RSQRT: /* -½·out³ */
-            gm_accum(&map, a,
-                     uop_neg(uop_mul(g, uop_mul(ad_k(a, 0.5f), uop_mul(out, uop_mul(out, out))))));
-            break;
         case UOP_MINIMUM: {
             Tensor* ma = uop_cmple(a, b); /* 1 where a<=b */
             Tensor* mb = uop_cmpgt(a, b); /* 1 where a>b */
