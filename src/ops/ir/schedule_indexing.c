@@ -434,6 +434,57 @@ SymExpr* schedule_sym_index(const STSymView* v, const LoopVar* loop_vars, int nu
 }
 
 /**
+ * Index map expressed over a single flat output index variable "i" instead of
+ * per-dimension loop vars: idx_k = (i / suffix_k) mod shape_k is substituted so
+ * the result maps one fused-loop counter to a base offset (and validity). This
+ * is the form a fused kernel renders into buf[<expr>] to read a movement input
+ * straight from its base, no intermediate buffer. Caller frees the map.
+ * @param st (const ShapeTracker*)
+ * @return (IndexMap*)
+ */
+IndexMap* schedule_flat_index_map(const ShapeTracker* st) {
+    if (!st)
+        return NULL;
+    int fd        = shape_tracker_ndim(st);
+    const int* fs = shape_tracker_shape(st);
+    if (fd <= 0 || !fs)
+        return NULL;
+
+    int64_t total = 1;
+    for (int i = 0; i < fd; ++i)
+        total *= fs[i];
+    SymExpr* iv = sym_var("i", 0, total - 1);
+    if (!iv)
+        return NULL;
+
+    LoopVar* vars = cml_malloc((size_t)fd * sizeof(LoopVar));
+    if (!vars) {
+        sym_expr_release(iv);
+        return NULL;
+    }
+    int64_t suffix = 1;
+    int64_t suf[64];
+    for (int k = fd - 1; k >= 0 && k < 64; --k) {
+        suf[k] = suffix;
+        suffix *= fs[k];
+    }
+    for (int k = 0; k < fd; ++k) {
+        SymExpr* q    = sym_floordiv_const(iv, suf[k]);
+        vars[k].expr  = sym_mod_pos_const(q, (int64_t)fs[k]);
+        vars[k].begin = 0;
+        vars[k].end   = fs[k];
+        sym_expr_release(q);
+    }
+
+    IndexMap* im = schedule_build_index_map_simplified(st, vars, fd);
+    for (int k = 0; k < fd; ++k)
+        sym_expr_release(vars[k].expr);
+    cml_free(vars);
+    sym_expr_release(iv);
+    return im;
+}
+
+/**
  * Debug-print an IndexMap's flat/valid expressions and variable count to stderr.
  * @param im (const IndexMap*)
  * @return (void)

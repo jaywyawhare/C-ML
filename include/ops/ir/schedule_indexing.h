@@ -41,6 +41,8 @@ int index_map_to_c(const IndexMap* im, const char* const* var_names, int num_var
 
 IndexMap* index_map_compose(const IndexMap* outer, const IndexMap* inner);
 
+IndexMap* schedule_flat_index_map(const ShapeTracker* st);
+
 void index_map_print(const IndexMap* im);
 
 /* Symbolic-shape view: dimension sizes (and therefore strides and offset) are
