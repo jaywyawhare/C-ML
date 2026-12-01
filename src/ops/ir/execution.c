@@ -906,28 +906,9 @@ static inline int _detect_broadcast_2d(Tensor* a, Tensor* b, Tensor* out, size_t
 
 /* Fast broadcast binary op for 2D: [R,C] op [1,C] (row broadcast) - each row is a
  * full-length SIMD op against the shared [C] operand. */
-#define BROADCAST_ROW_SIMD(simd_fn)                                                                \
-    do {                                                                                           \
-        for (size_t r = 0; r < rows; r++)                                                          \
-            simd_fn(in1_data + r * cols, in2_data, out_data + r * cols, cols);                     \
-    } while (0)
-
 /* Fast broadcast binary op for 2D: [R,C] +/- [R,1] via SIMD scalar add (sgn=+1
  * for add, -1 for sub, since sub has no dedicated scalar kernel). */
-#define BROADCAST_COL_ADDSCALAR(sgn)                                                               \
-    do {                                                                                           \
-        for (size_t r = 0; r < rows; r++)                                                          \
-            simd_add_scalar_f32(in1_data + r * cols, (sgn) * in2_data[r], out_data + r * cols,     \
-                                cols);                                                             \
-    } while (0)
-
 /* Fast broadcast binary op for 2D: [R,C] * [R,1] via SIMD scalar multiply. */
-#define BROADCAST_COL_MULSCALAR()                                                                  \
-    do {                                                                                           \
-        for (size_t r = 0; r < rows; r++)                                                          \
-            simd_mul_scalar_f32(in1_data + r * cols, in2_data[r], out_data + r * cols, cols);      \
-    } while (0)
-
 /* -------------------------------------------------------------------------
  * Non-float32 elementwise binary compute.
  *
@@ -2862,6 +2843,83 @@ static int try_unary_act(struct IRNode* node, Tensor* out, float* out_data, cons
     return 0;
 }
 
+/* Elementwise-binary f32 handler table: each op carries its exact-size parallel
+ * kernel, its per-row SIMD kernel, its op-specific column-broadcast, and its
+ * scalar fallback, so try_binary_act dispatches through rows instead of a
+ * per-op switch while keeping every broadcast fast path. */
+typedef void (*SimdBinFn)(const float*, const float*, float*, size_t);
+typedef void (*ColBcastFn)(const float*, const float*, float*, size_t, size_t);
+typedef float (*ScalarBinFn)(float, float);
+
+static void col_add(const float* a, const float* b, float* o, size_t rows, size_t cols) {
+    for (size_t r = 0; r < rows; r++)
+        simd_add_scalar_f32(a + r * cols, b[r], o + r * cols, cols);
+}
+static void col_sub(const float* a, const float* b, float* o, size_t rows, size_t cols) {
+    for (size_t r = 0; r < rows; r++)
+        simd_add_scalar_f32(a + r * cols, -b[r], o + r * cols, cols);
+}
+static void col_mul(const float* a, const float* b, float* o, size_t rows, size_t cols) {
+    for (size_t r = 0; r < rows; r++)
+        simd_mul_scalar_f32(a + r * cols, b[r], o + r * cols, cols);
+}
+static float ba_add(float x, float y) { return x + y; }
+static float ba_sub(float x, float y) { return x - y; }
+static float ba_mul(float x, float y) { return x * y; }
+
+typedef struct {
+    int op;
+    SimdBinFn par;
+    SimdBinFn row;
+    ColBcastFn col;
+    ScalarBinFn scalar;
+} BinaryActEntry;
+
+static const BinaryActEntry BINARY_ACTS[] = {
+    {UOP_ADD, simd_add_f32_parallel, simd_add_f32, col_add, ba_add},
+    {UOP_SUB, simd_sub_f32_parallel, simd_sub_f32, col_sub, ba_sub},
+    {UOP_MUL, simd_mul_f32_parallel, simd_mul_f32, col_mul, ba_mul},
+    {0, NULL, NULL, NULL, NULL},
+};
+
+/**
+ * @brief Execute an elementwise-binary f32 op via the handler table.
+ * @param node struct IRNode*
+ * @param out Tensor*
+ * @param out_data float*
+ * @param in1_data const float*
+ * @param in2_data const float*
+ * @param in1_numel size_t
+ * @param in2_numel size_t
+ * @return int
+ */
+static int try_binary_act(struct IRNode* node, Tensor* out, float* out_data, const float* in1_data,
+                          const float* in2_data, size_t in1_numel, size_t in2_numel) {
+    for (const BinaryActEntry* e = BINARY_ACTS; e->par; e++) {
+        if (e->op != (int)node->type)
+            continue;
+        if (!in1_data || !in2_data)
+            return 0;
+        if (in1_numel == in2_numel && in1_numel == out->numel) {
+            e->par(in1_data, in2_data, out_data, out->numel);
+            return 1;
+        }
+        size_t rows, cols;
+        int bcast = _detect_broadcast_2d(node->inputs[0], node->inputs[1], out, &rows, &cols);
+        if (bcast == 1)
+            for (size_t r = 0; r < rows; r++)
+                e->row(in1_data + r * cols, in2_data, out_data + r * cols, cols);
+        else if (bcast == 2)
+            e->col(in1_data, in2_data, out_data, rows, cols);
+        else
+            for (size_t i = 0; i < out->numel; i++)
+                out_data[i] = e->scalar(in1_data[_broadcast_idx(node->inputs[0], out, i)],
+                                        in2_data[_broadcast_idx(node->inputs[1], out, i)]);
+        return 1;
+    }
+    return 0;
+}
+
 int cpu_execute_node(struct IRNode* node) {
     if (!node || !node->output) {
         return -1;
@@ -3127,38 +3185,13 @@ not_empty_reduction:;
     }
 
     switch (node->type) {
-/* Elementwise binary f32 op with 2-D broadcast fast paths: exact-size runs the
- * parallel SIMD kernel; row/col broadcasts run ROW/COL; otherwise a generic
- * modulo-indexed scalar loop applies `op`. */
-#define BINARY_BCAST(OP, PAR_FN, ROW, COL, op)                                                     \
-    case OP:                                                                                       \
-        if (!in1_data || !in2_data)                                                                \
-            return -1;                                                                             \
-        if (in1_numel == in2_numel && in1_numel == out->numel) {                                   \
-            PAR_FN(in1_data, in2_data, out_data, out->numel);                                      \
-        } else {                                                                                   \
-            size_t rows, cols;                                                                     \
-            int bcast = _detect_broadcast_2d(node->inputs[0], node->inputs[1], out, &rows, &cols); \
-            if (bcast == 1) {                                                                      \
-                ROW;                                                                               \
-            } else if (bcast == 2) {                                                               \
-                COL;                                                                               \
-            } else                                                                                 \
-                for (size_t i = 0; i < out->numel; i++) {                                          \
-                    size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);                          \
-                    size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);                          \
-                    out_data[i] = in1_data[i1] op in2_data[i2];                                    \
-                }                                                                                  \
-        }                                                                                          \
+    /* Elementwise-binary f32 ops dispatch through the BINARY_ACTS handler table. */
+    case UOP_ADD:
+    case UOP_SUB:
+    case UOP_MUL:
+        if (!try_binary_act(node, out, out_data, in1_data, in2_data, in1_numel, in2_numel))
+            return -1;
         break;
-
-        BINARY_BCAST(UOP_ADD, simd_add_f32_parallel, BROADCAST_ROW_SIMD(simd_add_f32),
-                     BROADCAST_COL_ADDSCALAR(1.0f), +)
-        BINARY_BCAST(UOP_SUB, simd_sub_f32_parallel, BROADCAST_ROW_SIMD(simd_sub_f32),
-                     BROADCAST_COL_ADDSCALAR(-1.0f), -)
-        BINARY_BCAST(UOP_MUL, simd_mul_f32_parallel, BROADCAST_ROW_SIMD(simd_mul_f32),
-                     BROADCAST_COL_MULSCALAR(), *)
-#undef BINARY_BCAST
 
     case UOP_DIV:
         if (!in1_data || !in2_data)
