@@ -164,6 +164,13 @@ void cml_ir_fuse_set_allow_grad(int on) { g_fe_allow_grad = on ? 1 : 0; }
  * the CML_ST_FUSE path engaged. */
 long cml_st_fuse_hits = 0;
 
+/* Opt-in (CML_ST_FUSE_REPORT): print the fusion hit count when any program that
+ * links the library exits, whether or not it called cml_init. */
+__attribute__((destructor)) static void cml_st_fuse_report(void) {
+    if (getenv("CML_ST_FUSE_REPORT"))
+        fprintf(stderr, "[CML_ST_FUSE_REPORT] movement-fusion hits: %ld\n", cml_st_fuse_hits);
+}
+
 /** True for the pure-view movement ops the ShapeTracker can fuse. */
 static int is_movement_uop_fe(int type) {
     return type == UOP_RESHAPE || type == UOP_PERMUTE || type == UOP_EXPAND || type == UOP_SHRINK ||
