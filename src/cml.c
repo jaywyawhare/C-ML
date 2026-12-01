@@ -456,12 +456,20 @@ static DType cml_default_float_from_env(void) {
  * reference-counted and idempotent. Returns 0 on success, -1 on error.
  * @return (int)
  */
+extern long cml_st_fuse_hits;
+static void cml_report_st_fuse_hits(void) {
+    fprintf(stderr, "[CML_ST_FUSE_REPORT] movement-fusion hits: %ld\n", cml_st_fuse_hits);
+}
+
 int cml_init(void) {
     if (g_cml_initialized) {
         g_cml_init_count++;
         LOG_DEBUG("C-ML library already initialized, reference count: %d", g_cml_init_count);
         return 0;
     }
+
+    if (getenv("CML_ST_FUSE_REPORT"))
+        atexit(cml_report_st_fuse_hits);
 
     LOG_INFO("Initializing C-ML Library");
 
