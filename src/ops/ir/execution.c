@@ -5,6 +5,7 @@
 #include "ops/ir/execution_typed.h"
 #include "tensor/dtype_access.h"
 #include "tensor/shape_tracker.h"
+#include "ops/ir/gpu/lds_tiling.h"
 
 /* Upper bound on the naive-matmul block size (stack accumulator width). */
 #define CML_MATMUL_MAX_BLOCK 256
@@ -3453,6 +3454,18 @@ not_empty_reduction:;
 
             CMLBlasContext* blas = get_blas_context();
             bool use_blas        = blas && blas->initialized;
+
+            /* Shared-memory-tiled matmul path (CML_TILED_MATMUL): the same
+             * blocking the OpenCL LDS kernel uses. When requested it takes
+             * precedence over BLAS so the tiling can be exercised and validated
+             * on the full suite; the default path is unchanged. */
+            if (getenv("CML_TILED_MATMUL")) {
+                for (int bi = 0; bi < batch; bi++)
+                    cml_lds_tiled_matmul_ref(in1_data + (size_t)bi * (a_bcast ? 0 : a_slice),
+                                             in2_data + (size_t)bi * (b_bcast ? 0 : b_slice),
+                                             out_data + (size_t)bi * mn, M, N, K, CML_LDS_TILE);
+                break;
+            }
 
             if (use_blas && batch == 1 && !a_bcast && !b_bcast) {
                 /* Fuse a trailing transpose of a 2-D B into sgemm. */
