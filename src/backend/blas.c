@@ -221,6 +221,11 @@ static void tune_blas_threading(CMLBlasContext* ctx) {
  * @return (CMLBlasContext*)
  */
 CMLBlasContext* cml_blas_init(void) {
+    /* CML_NO_BLAS forces the built-in (tiled) matmul path, skipping any external
+     * BLAS. Lets the dependency-free compute path be exercised directly. */
+    if (getenv("CML_NO_BLAS"))
+        return NULL;
+
     CMLBlasContext* ctx = cml_calloc(1, sizeof(CMLBlasContext));
     if (!ctx) {
         LOG_ERROR("Failed to allocate BLAS context");

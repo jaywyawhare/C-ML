@@ -3496,32 +3496,10 @@ not_empty_reduction:;
                 if (use_blas && cml_blas_sgemm(blas, ap, bp, op_, M, N, K, 1.0f, 0.0f) == 0)
                     continue;
 
-                memset(op_, 0, mn * sizeof(float));
-                int BLOCK = 32;
-                for (int m0 = 0; m0 < M; m0 += BLOCK) {
-                    for (int n0 = 0; n0 < N; n0 += BLOCK) {
-                        for (int k0 = 0; k0 < K; k0 += BLOCK) {
-                            int m_end = (m0 + BLOCK < M) ? m0 + BLOCK : M;
-                            int n_end = (n0 + BLOCK < N) ? n0 + BLOCK : N;
-                            int k_end = (k0 + BLOCK < K) ? k0 + BLOCK : K;
-
-                            for (int m = m0; m < m_end; m++) {
-                                float acc[CML_MATMUL_MAX_BLOCK];
-                                int n_len = n_end - n0;
-                                for (int n = 0; n < n_len; n++)
-                                    acc[n] = 0.0f;
-                                for (int k = k0; k < k_end; k++) {
-                                    float a_mk = ap[m * K + k];
-                                    for (int n = 0; n < n_len; n++) {
-                                        acc[n] += a_mk * bp[k * N + n0 + n];
-                                    }
-                                }
-                                for (int n = 0; n < n_len; n++)
-                                    op_[m * N + n0 + n] += acc[n];
-                            }
-                        }
-                    }
-                }
+                /* No BLAS: the shared-memory-tiled matmul is the default fallback
+                 * (the same TILE x TILE staging the OpenCL LDS kernel uses), not a
+                 * hand-rolled blocked loop. */
+                cml_lds_tiled_matmul_ref(ap, bp, op_, M, N, K, CML_LDS_TILE);
             }
             break;
         }
