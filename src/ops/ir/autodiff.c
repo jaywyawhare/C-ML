@@ -522,6 +522,35 @@ static void vjp_zero(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     gm_accum(m, a, ad_k(a, 0.0f));
 }
 
+/** @brief d(roll): shift the gradient back by the inverse shift. */
+static void vjp_roll(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    RollParams* rp = (RollParams*)nd->params;
+    gm_accum(m, a, uop_roll(g, rp ? -rp->shift : 0, rp ? rp->dim : 0));
+}
+
+/** @brief d(flip): flip is its own inverse. */
+static void vjp_flip(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    FlipParams* fp = (FlipParams*)nd->params;
+    gm_accum(m, a, uop_flip(g, fp ? fp->dim : 0));
+}
+
+/** @brief d(flatten/unflatten): pure relayout, grad reshaped back to the input. */
+static void vjp_reshape_like(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
+}
+
+/** @brief d(masked_fill): filled positions are constants, grad passes elsewhere. */
+static void vjp_masked_fill(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    if (nd->num_inputs >= 2 && b)
+        gm_accum(m, a, uop_mul(g, uop_sub(ad_k(g, 1.0f), b)));
+    else
+        gm_accum(m, a, g);
+}
+
 /* pm_gradient: each op's derivative is a rewrite rule dispatched through the
  * shared pattern matcher, not an array index. A rule pairs an op pattern
  * (matched via cml_pattern_match) with the VJP emitter above; the reverse pass
@@ -598,6 +627,11 @@ static void grad_pm_build(void) {
     grad_rule_register(UOP_CEIL, vjp_zero);
     grad_rule_register(UOP_ROUND, vjp_zero);
     grad_rule_register(UOP_SIGN, vjp_zero);
+    grad_rule_register(UOP_ROLL, vjp_roll);
+    grad_rule_register(UOP_FLIP, vjp_flip);
+    grad_rule_register(UOP_FLATTEN, vjp_reshape_like);
+    grad_rule_register(UOP_UNFLATTEN, vjp_reshape_like);
+    grad_rule_register(UOP_MASKED_FILL, vjp_masked_fill);
     g_grad_pm_ready = true;
 }
 
@@ -1309,26 +1343,7 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         gm_accum(m, a, nd->type == UOP_TRIU ? uop_triu(g, k) : uop_tril(g, k));
         break;
     }
-    case UOP_ROLL: { /* shift the gradient back */
-        RollParams* rp = (RollParams*)nd->params;
-        gm_accum(m, a, uop_roll(g, rp ? -rp->shift : 0, rp ? rp->dim : 0));
-        break;
-    }
-    case UOP_FLIP: { /* flip is its own inverse */
-        FlipParams* fp = (FlipParams*)nd->params;
-        gm_accum(m, a, uop_flip(g, fp ? fp->dim : 0));
-        break;
-    }
-    case UOP_UNFLATTEN: /* pure relayout */
-    case UOP_FLATTEN:
-        gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
-        break;
-    case UOP_MASKED_FILL: /* filled positions are constants */
-        if (nd->num_inputs >= 2 && b)
-            gm_accum(m, a, uop_mul(g, uop_sub(ad_k(g, 1.0f), b)));
-        else
-            gm_accum(m, a, g);
-        break;
+    /* ROLL, FLIP, FLATTEN, UNFLATTEN, MASKED_FILL now dispatch through pm_gradient. */
     /* ── Reductions ───────────────────────────────────────────────── */
     case UOP_PROD: { /* d/dx_i prod = prod / x_i */
         /* out and g are reduced; reshape to the keepdim shape before
