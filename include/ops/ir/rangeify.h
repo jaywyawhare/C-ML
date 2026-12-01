@@ -21,6 +21,8 @@ typedef struct {
     int num_ranges;
     int range_ids[8];
     size_t strides[8];
+    int64_t sstrides[8]; /* signed strides for movement (flip/shrink) */
+    int64_t offset;      /* base offset into the indexed buffer */
 } IndexInfo;
 
 typedef struct RangeNode {
@@ -47,6 +49,15 @@ int range_program_add_index(RangeProgram* prog, int* range_ids, size_t* strides,
 void range_program_print(const RangeProgram* prog);
 
 int cml_rangeify(CMLGraph_t graph);
+
+/**
+ * Execute a movement node via a RANGE-indexed loop over the output, gathering
+ * from a contiguous float32 input. Returns 1 if it handled the node (result
+ * written to node->output->data), 0 otherwise.
+ * @param node struct IRNode*
+ * @return int
+ */
+int cml_rangeify_exec_movement(struct IRNode* node);
 
 #ifdef __cplusplus
 }

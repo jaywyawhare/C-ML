@@ -7,6 +7,7 @@
 #include "tensor/shape_tracker.h"
 #include "ops/ir/gpu/lds_tiling.h"
 #include "ops/ir/gpu/amx.h"
+#include "ops/ir/rangeify.h"
 
 /* Upper bound on the naive-matmul block size (stack accumulator width). */
 #define CML_MATMUL_MAX_BLOCK 256
@@ -2860,6 +2861,31 @@ static int try_st_exec_movement(struct IRNode* node) {
     return ok;
 }
 
+/**
+ * @brief Execute a movement node via the RANGE-indexed executor (CML_RANGEIFY).
+ * @param node struct IRNode*
+ * @return int
+ */
+static int try_rangeify_movement(struct IRNode* node) {
+    if (!getenv("CML_RANGEIFY") || !is_movement_uop_exec(node->type))
+        return 0;
+    Tensor* in  = node->num_inputs >= 1 && node->inputs ? node->inputs[0] : NULL;
+    Tensor* out = node->output;
+    if (!in || !out || in->dtype != DTYPE_FLOAT32 || out->dtype != DTYPE_FLOAT32)
+        return 0;
+    if (!in->data || !in->is_contiguous || in->storage_offset != 0 || in->ndim <= 0)
+        return 0;
+    const float* in_data = (const float*)in->data;
+    if (!unview_output(out, in_data)) /* detach the aliasing output buffer */
+        return 0;
+    if (!cml_rangeify_exec_movement(node))
+        return 0;
+    tensor_storage_drop_if_detached(out);
+    node->is_executed = true;
+    out->is_executed  = true;
+    return 1;
+}
+
 int cpu_execute_node(struct IRNode* node) {
     if (!node || !node->output) {
         return -1;
@@ -2970,6 +2996,9 @@ int cpu_execute_node(struct IRNode* node) {
         return 0;
     }
 not_empty_reduction:;
+
+    if (try_rangeify_movement(node))
+        return 0;
 
     if (try_st_exec_movement(node))
         return 0;

@@ -1,11 +1,15 @@
 #include "ops/ir/rangeify.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/schedule.h"
+#include "ops/uops.h"
+#include "tensor/tensor.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include "alloc/cml_allocator.h"
+
+#define RG_MAXDIM 8
 
 /**
  * Allocate an empty range program (linked list of RANGE/INDEX nodes).
@@ -226,6 +230,215 @@ static RangeProgram* rangeify_node(struct IRNode* node) {
 
     cml_free(out_strides);
     return prog;
+}
+
+/**
+ * Add an INDEX node carrying signed strides and a base offset (for movement).
+ * @param prog (RangeProgram*)
+ * @param range_ids (const int*)
+ * @param sstrides (const int64_t*)
+ * @param offset (int64_t)
+ * @param num_ranges (int)
+ * @return (int)
+ */
+static int range_program_add_index_signed(RangeProgram* prog, const int* range_ids,
+                                          const int64_t* sstrides, int64_t offset, int num_ranges) {
+    if (!prog || !range_ids || !sstrides || num_ranges <= 0 || num_ranges > RG_MAXDIM)
+        return -1;
+    RangeNode* node = alloc_node(prog, UOP_INDEX);
+    if (!node)
+        return -1;
+    node->index.num_ranges = num_ranges;
+    node->index.offset     = offset;
+    for (int i = 0; i < num_ranges; i++) {
+        node->index.range_ids[i] = range_ids[i];
+        node->index.sstrides[i]  = sstrides[i];
+        node->index.strides[i]   = 0;
+    }
+    return node->id;
+}
+
+/**
+ * Contiguous (row-major) strides of a shape into out (caller-sized, RG_MAXDIM).
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @param out (int64_t*)
+ * @return (void)
+ */
+static void contig_strides64(const int* shape, int ndim, int64_t* out) {
+    int64_t s = 1;
+    for (int i = ndim - 1; i >= 0; i--) {
+        out[i] = s;
+        s *= (int64_t)shape[i];
+    }
+}
+
+/**
+ * Compute a movement node's input strides/offset over the output ranges, for a
+ * contiguous base input. Returns 1 if the op is covered, 0 otherwise.
+ * @param node (struct IRNode*)
+ * @param sstrides (int64_t*)
+ * @param offset (int64_t*)
+ * @return (int)
+ */
+static int rangeify_movement_strides(struct IRNode* node, int64_t* sstrides, int64_t* offset) {
+    Tensor* in = node->inputs ? node->inputs[0] : NULL;
+    if (!in || in->ndim <= 0 || in->ndim > RG_MAXDIM)
+        return 0;
+    int ond = node->output_ndim;
+    if (ond <= 0 || ond > RG_MAXDIM)
+        return 0;
+
+    int64_t ics[RG_MAXDIM];
+    contig_strides64(in->shape, in->ndim, ics);
+    *offset = 0;
+
+    switch (node->type) {
+    case UOP_RESHAPE: {
+        int64_t ocs[RG_MAXDIM];
+        contig_strides64(node->output_shape, ond, ocs);
+        for (int d = 0; d < ond; d++)
+            sstrides[d] = ocs[d]; /* contiguous reshape: flat reinterpret */
+        return 1;
+    }
+    case UOP_EXPAND: {
+        int off = ond - in->ndim; /* numpy broadcasting aligns on the right */
+        for (int d = 0; d < ond; d++) {
+            int id = d - off;
+            if (id < 0)
+                sstrides[d] = 0; /* new leading dim: broadcast */
+            else
+                sstrides[d] = (in->shape[id] == 1 && node->output_shape[d] > 1) ? 0 : ics[id];
+        }
+        return 1;
+    }
+    case UOP_PERMUTE: {
+        PermuteParams* p = (PermuteParams*)node->params;
+        if (!p || p->num_dims != ond)
+            return 0;
+        for (int d = 0; d < ond; d++) {
+            if (p->perm[d] < 0 || p->perm[d] >= in->ndim)
+                return 0;
+            sstrides[d] = ics[p->perm[d]];
+        }
+        return 1;
+    }
+    case UOP_FLIP: {
+        FlipParams* p = (FlipParams*)node->params;
+        if (!p || p->dim < 0 || p->dim >= ond || p->dim >= in->ndim)
+            return 0;
+        for (int d = 0; d < ond; d++)
+            sstrides[d] = ics[d];
+        sstrides[p->dim] = -ics[p->dim];
+        *offset          = (int64_t)(in->shape[p->dim] - 1) * ics[p->dim];
+        return 1;
+    }
+    case UOP_SHRINK: {
+        ShrinkParams* p = (ShrinkParams*)node->params;
+        if (!p || p->num_dims != ond)
+            return 0;
+        for (int d = 0; d < ond; d++) {
+            sstrides[d] = ics[d];
+            *offset += (int64_t)p->starts[d] * ics[d];
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/**
+ * Walk a range program, gathering in[input-index] into out[output-index] over
+ * the Cartesian product of its RANGE extents.
+ * @param prog (const RangeProgram*)
+ * @param in (const float*)
+ * @param out (float*)
+ * @return (int)
+ */
+static int range_program_execute_gather(const RangeProgram* prog, const float* in, float* out) {
+    int extents[RG_MAXDIM];
+    int nr                   = 0;
+    const IndexInfo* out_idx = NULL;
+    const IndexInfo* in_idx  = NULL;
+    for (RangeNode* n = prog->head; n; n = n->next) {
+        if (n->type == UOP_RANGE) {
+            if (nr >= RG_MAXDIM)
+                return 0;
+            extents[nr++] = n->range.end - n->range.start;
+        } else if (!out_idx) {
+            out_idx = &n->index;
+        } else {
+            in_idx = &n->index;
+        }
+    }
+    if (!out_idx || !in_idx || nr == 0)
+        return 0;
+
+    int coord[RG_MAXDIM] = {0};
+    int64_t total        = 1;
+    for (int d = 0; d < nr; d++)
+        total *= extents[d];
+
+    for (int64_t it = 0; it < total; it++) {
+        int64_t out_flat = 0, in_flat = in_idx->offset;
+        for (int d = 0; d < nr; d++) {
+            out_flat += (int64_t)coord[d] * (int64_t)out_idx->strides[d];
+            in_flat += (int64_t)coord[d] * in_idx->sstrides[d];
+        }
+        out[out_flat] = in[in_flat];
+        for (int d = nr - 1; d >= 0; d--) {
+            if (++coord[d] < extents[d])
+                break;
+            coord[d] = 0;
+        }
+    }
+    return 1;
+}
+
+/**
+ * Execute a movement node via a RANGE-indexed loop over the output, gathering
+ * from a contiguous float32 input. Returns 1 if handled, 0 otherwise.
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+int cml_rangeify_exec_movement(struct IRNode* node) {
+    if (!node || !node->output_shape || node->output_ndim <= 0 || node->num_inputs != 1)
+        return 0;
+    Tensor* in  = node->inputs ? node->inputs[0] : NULL;
+    Tensor* out = node->output;
+    if (!in || !out || in->dtype != DTYPE_FLOAT32 || out->dtype != DTYPE_FLOAT32)
+        return 0;
+    if (!in->data || !in->is_contiguous || in->storage_offset != 0 || !out->data)
+        return 0;
+
+    int64_t sstrides[RG_MAXDIM], offset = 0;
+    if (!rangeify_movement_strides(node, sstrides, &offset))
+        return 0;
+
+    int ond            = node->output_ndim;
+    RangeProgram* prog = range_program_create();
+    if (!prog)
+        return 0;
+    int range_ids[RG_MAXDIM];
+    for (int d = 0; d < ond; d++) {
+        range_ids[d] = range_program_add_range(prog, 0, node->output_shape[d], 1, d);
+        if (range_ids[d] < 0) {
+            range_program_free(prog);
+            return 0;
+        }
+    }
+    int64_t ocs[RG_MAXDIM];
+    contig_strides64(node->output_shape, ond, ocs);
+    size_t ocs_u[RG_MAXDIM];
+    for (int d = 0; d < ond; d++)
+        ocs_u[d] = (size_t)ocs[d];
+    range_program_add_index(prog, range_ids, ocs_u, ond);
+    range_program_add_index_signed(prog, range_ids, sstrides, offset, ond);
+
+    int ok = range_program_execute_gather(prog, (const float*)in->data, (float*)out->data);
+    range_program_free(prog);
+    return ok;
 }
 
 /**
