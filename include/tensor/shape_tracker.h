@@ -38,6 +38,8 @@ STView* st_view_from_shape(const int* shape, int ndim);
 bool st_view_is_contiguous(const STView* v);
 
 ShapeTracker* shape_tracker_create(const int* shape, int ndim);
+ShapeTracker* shape_tracker_from_strided(const int* shape, const int64_t* strides, int64_t offset,
+                                         int ndim);
 ShapeTracker* shape_tracker_copy(const ShapeTracker* st);
 void shape_tracker_free(ShapeTracker* st);
 
@@ -60,6 +62,8 @@ int shape_tracker_stride(ShapeTracker* st, const int64_t* strides);
 int shape_tracker_flip(ShapeTracker* st, const bool* flip_dims);
 
 int shape_tracker_simplify(ShapeTracker* st);
+
+int shape_tracker_gather(const ShapeTracker* st, const float* base, float* out);
 
 bool shape_tracker_is_contiguous(const ShapeTracker* st);
 

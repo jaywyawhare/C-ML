@@ -173,6 +173,40 @@ ShapeTracker* shape_tracker_create(const int* shape, int ndim) {
 }
 
 /**
+ * Create a tracker seeded with a single strided view (shape, strides, offset),
+ * so an existing non-contiguous tensor layout can be tracked and composed with
+ * further movement ops. NULL on bad args or OOM.
+ * @param shape (const int*)
+ * @param strides (const int64_t*)
+ * @param offset (int64_t)
+ * @param ndim (int)
+ * @return (ShapeTracker*)
+ */
+ShapeTracker* shape_tracker_from_strided(const int* shape, const int64_t* strides, int64_t offset,
+                                         int ndim) {
+    if (!shape || !strides || ndim <= 0)
+        return NULL;
+    ShapeTracker* st = cml_calloc(1, sizeof(ShapeTracker));
+    if (!st)
+        return NULL;
+    st->views = cml_malloc(ST_INIT_CAPACITY * sizeof(STView*));
+    if (!st->views) {
+        cml_free(st);
+        return NULL;
+    }
+    st->views_capacity = ST_INIT_CAPACITY;
+    STView* v          = st_view_create(shape, strides, offset, NULL, NULL, ndim);
+    if (!v) {
+        cml_free(st->views);
+        cml_free(st);
+        return NULL;
+    }
+    st->views[0]  = v;
+    st->num_views = 1;
+    return st;
+}
+
+/**
  * Deep-copy a tracker and every view in its stack. NULL on OOM.
  * @param src (const ShapeTracker*)
  * @return (ShapeTracker*)
@@ -636,6 +670,12 @@ int shape_tracker_flip(ShapeTracker* st, const bool* flip_dims) {
             continue;
         top->offset += top->strides[i] * (top->shape[i] - 1);
         top->strides[i] = -top->strides[i];
+        if (top->has_mask) {
+            int64_t nb         = top->shape[i] - top->mask_end[i];
+            int64_t ne         = top->shape[i] - top->mask_begin[i];
+            top->mask_begin[i] = nb;
+            top->mask_end[i]   = ne;
+        }
     }
     return 0;
 }
@@ -666,6 +706,79 @@ int shape_tracker_simplify(ShapeTracker* st) {
         }
     }
     return collapsed;
+}
+
+/**
+ * Concrete memory offset for one output coordinate by composing the whole view
+ * stack with integer div/mod, mirroring the symbolic index path. Sets *valid to
+ * 0 when any view's mask excludes the coordinate.
+ * @param st (const ShapeTracker*)
+ * @param coord (const int64_t*)
+ * @param valid (int*)
+ * @return (int64_t)
+ */
+static int64_t st_concrete_offset(const ShapeTracker* st, const int64_t* coord, int* valid) {
+    int nv            = st->num_views;
+    const STView* top = st->views[nv - 1];
+    int64_t flat      = top->offset;
+    int v             = 1;
+    for (int i = 0; i < top->ndim; ++i)
+        flat += coord[i] * top->strides[i];
+    if (top->has_mask)
+        for (int i = 0; i < top->ndim; ++i)
+            if (coord[i] < top->mask_begin[i] || coord[i] >= top->mask_end[i])
+                v = 0;
+
+    for (int k = nv - 2; k >= 0; --k) {
+        const STView* vw = st->views[k];
+        int64_t suffix   = 1;
+        int64_t f        = vw->offset;
+        for (int i = vw->ndim - 1; i >= 0; --i) {
+            int64_t a = (flat / suffix) % vw->shape[i];
+            f += a * vw->strides[i];
+            if (vw->has_mask && (a < vw->mask_begin[i] || a >= vw->mask_end[i]))
+                v = 0;
+            suffix *= vw->shape[i];
+        }
+        flat = f;
+    }
+    *valid = v;
+    return flat;
+}
+
+/**
+ * Gather `base` through the tracker into row-major `out`: out[i] is the base
+ * element the i-th output coordinate maps to, or 0 where a mask excludes it.
+ * Returns 0 on success, -1 on bad args or OOM.
+ * @param st (const ShapeTracker*)
+ * @param base (const float*)
+ * @param out (float*)
+ * @return (int)
+ */
+int shape_tracker_gather(const ShapeTracker* st, const float* base, float* out) {
+    if (!st || !base || !out || st->num_views <= 0)
+        return -1;
+    const STView* top = st->views[st->num_views - 1];
+    int ndim          = top->ndim;
+    int64_t total     = 1;
+    for (int i = 0; i < ndim; ++i)
+        total *= top->shape[i];
+
+    int64_t* coord = cml_malloc((size_t)ndim * sizeof(int64_t));
+    if (!coord)
+        return -1;
+    for (int64_t lin = 0; lin < total; ++lin) {
+        int64_t rem = lin;
+        for (int i = ndim - 1; i >= 0; --i) {
+            coord[i] = rem % top->shape[i];
+            rem /= top->shape[i];
+        }
+        int valid   = 1;
+        int64_t off = st_concrete_offset(st, coord, &valid);
+        out[lin]    = valid ? base[off] : 0.0f;
+    }
+    cml_free(coord);
+    return 0;
 }
 
 /**
