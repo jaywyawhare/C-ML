@@ -59,9 +59,6 @@ int shape_tracker_stride(ShapeTracker* st, const int64_t* strides);
 
 int shape_tracker_flip(ShapeTracker* st, const bool* flip_dims);
 
-int shape_tracker_index_expr(const ShapeTracker* st, const char* const* loop_vars, char* out_buf,
-                             size_t out_size, char* valid_buf, size_t valid_size);
-
 int shape_tracker_simplify(ShapeTracker* st);
 
 bool shape_tracker_is_contiguous(const ShapeTracker* st);

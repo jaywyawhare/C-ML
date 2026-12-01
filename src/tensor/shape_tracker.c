@@ -281,8 +281,93 @@ int64_t shape_tracker_numel(const ShapeTracker* st) {
 }
 
 /**
- * Reshape the top view (numel must be preserved): rewrites it in place when
- * contiguous, else pushes a fresh view. Returns 0 on success, -1 on error.
+ * Try to express reshaping (old_shape, old_strides) to new_shape as a single
+ * strided view, tinygrad-style: collapse old dims into maximal contiguous runs,
+ * then lay new dims onto those runs (a new dim may split a run but never span
+ * two). Returns malloc'd strides on success, NULL when it needs a stacked view.
+ * @param os (const int*)
+ * @param ost (const int64_t*)
+ * @param ond (int)
+ * @param ns (const int*)
+ * @param nnd (int)
+ * @return (int64_t*)
+ */
+static int64_t* view_reshape_strides(const int* os, const int64_t* ost, int ond, const int* ns,
+                                     int nnd) {
+    int64_t* run_sz = cml_malloc((size_t)(ond + 1) * sizeof(int64_t));
+    int64_t* run_st = cml_malloc((size_t)(ond + 1) * sizeof(int64_t));
+    int64_t* out    = cml_malloc((size_t)nnd * sizeof(int64_t));
+    int* block      = cml_malloc((size_t)nnd * sizeof(int));
+    if (!run_sz || !run_st || !out || !block) {
+        cml_free(run_sz);
+        cml_free(run_st);
+        cml_free(out);
+        cml_free(block);
+        return NULL;
+    }
+
+    int nr = 0;
+    for (int i = 0; i < ond; ++i) {
+        if (os[i] == 1)
+            continue;
+        if (nr > 0 && run_st[nr - 1] == ost[i] * (int64_t)os[i]) {
+            run_sz[nr - 1] *= os[i];
+            run_st[nr - 1] = ost[i];
+        } else {
+            run_sz[nr]   = os[i];
+            run_st[nr++] = ost[i];
+        }
+    }
+
+    int d  = 0;
+    int ok = 1;
+    for (int r = 0; r < nr && ok; ++r) {
+        int64_t need = run_sz[r], acc = 1;
+        int nb = 0;
+        while (d < nnd && ns[d] == 1)
+            out[d++] = 0;
+        while (d < nnd && acc < need) {
+            if (ns[d] == 1) {
+                out[d++] = 0;
+                continue;
+            }
+            acc *= ns[d];
+            block[nb++] = d++;
+            if (acc > need) {
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok || acc != need) {
+            ok = 0;
+            break;
+        }
+        int64_t suf = run_st[r];
+        for (int b = nb - 1; b >= 0; --b) {
+            out[block[b]] = suf;
+            suf *= ns[block[b]];
+        }
+    }
+    while (ok && d < nnd) {
+        if (ns[d] != 1)
+            ok = 0;
+        else
+            out[d++] = 0;
+    }
+
+    cml_free(run_sz);
+    cml_free(run_st);
+    cml_free(block);
+    if (!ok) {
+        cml_free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/**
+ * Reshape the top view (numel must be preserved): rewrites it in place when it
+ * can be one strided view, else pushes a stacked view. Returns 0, -1 on error.
  * @param st (ShapeTracker*)
  * @param new_shape (const int*)
  * @param new_ndim (int)
@@ -316,6 +401,20 @@ int shape_tracker_reshape(ShapeTracker* st, const int* new_shape, int new_ndim) 
             stride *= new_shape[i];
         }
         top->ndim = new_ndim;
+        return 0;
+    }
+
+    int64_t* merged = top->has_mask ? NULL
+                                    : view_reshape_strides(top->shape, top->strides, top->ndim,
+                                                           new_shape, new_ndim);
+    if (merged) {
+        cml_free(top->shape);
+        cml_free(top->strides);
+        top->shape   = dup_int(new_shape, new_ndim);
+        top->strides = merged;
+        top->ndim    = new_ndim;
+        if (!top->shape)
+            return -1;
         return 0;
     }
 
@@ -537,68 +636,6 @@ int shape_tracker_flip(ShapeTracker* st, const bool* flip_dims) {
             continue;
         top->offset += top->strides[i] * (top->shape[i] - 1);
         top->strides[i] = -top->strides[i];
-    }
-    return 0;
-}
-
-/**
- * Render the current view's flat-index formula over `loop_vars` into `out_buf`,
- * and, if requested, the mask's bounds predicate into `valid_buf` ("1" when
- * unmasked). Returns 0 on success, -1 on bad args.
- * @param st (const ShapeTracker*)
- * @param loop_vars (const char* const*)
- * @param out_buf (char*)
- * @param out_size (size_t)
- * @param valid_buf (char*)
- * @param valid_size (size_t)
- * @return (int)
- */
-int shape_tracker_index_expr(const ShapeTracker* st, const char* const* loop_vars, char* out_buf,
-                             size_t out_size, char* valid_buf, size_t valid_size) {
-    if (!st || !loop_vars || !out_buf || out_size == 0)
-        return -1;
-    STView* v = st_top(st);
-    if (!v)
-        return -1;
-
-    char tmp[4096] = {0};
-    int pos        = 0;
-    pos += snprintf(tmp + pos, sizeof(tmp) - (size_t)pos, "%lld", (long long)v->offset);
-    for (int i = 0; i < v->ndim; ++i) {
-        if (v->strides[i] == 0)
-            continue;
-        if (v->strides[i] == 1)
-            pos += snprintf(tmp + pos, sizeof(tmp) - (size_t)pos, " + %s", loop_vars[i]);
-        else
-            pos += snprintf(tmp + pos, sizeof(tmp) - (size_t)pos, " + %s*%lld", loop_vars[i],
-                            (long long)v->strides[i]);
-    }
-    snprintf(out_buf, out_size, "%s", tmp);
-
-    if (valid_buf && valid_size > 0) {
-        if (!v->has_mask) {
-            snprintf(valid_buf, valid_size, "1");
-        } else {
-            char vtmp[4096] = {0};
-            int vpos        = 0;
-            bool first      = true;
-            for (int i = 0; i < v->ndim; ++i) {
-                if (v->mask_begin[i] == 0 && v->mask_end[i] == v->shape[i])
-                    continue;
-                if (!first)
-                    vpos += snprintf(vtmp + vpos, sizeof(vtmp) - (size_t)vpos, " && ");
-                if (v->mask_begin[i] != 0)
-                    vpos += snprintf(vtmp + vpos, sizeof(vtmp) - (size_t)vpos, "%s >= %lld",
-                                     loop_vars[i], (long long)v->mask_begin[i]);
-                if (v->mask_begin[i] != 0 && v->mask_end[i] != v->shape[i])
-                    vpos += snprintf(vtmp + vpos, sizeof(vtmp) - (size_t)vpos, " && ");
-                if (v->mask_end[i] != v->shape[i])
-                    vpos += snprintf(vtmp + vpos, sizeof(vtmp) - (size_t)vpos, "%s < %lld",
-                                     loop_vars[i], (long long)v->mask_end[i]);
-                first = false;
-            }
-            snprintf(valid_buf, valid_size, "%s", first ? "1" : vtmp);
-        }
     }
     return 0;
 }
