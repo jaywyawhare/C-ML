@@ -5,6 +5,7 @@
  */
 
 #include "ops/ir/gpu/opencl_ir_backend.h"
+#include "ops/ir/gpu/cstyle.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/ir.h"
 #include "ops/uops.h"
@@ -237,9 +238,8 @@ static const char* g_ocl_kernel_src =
     "    if (i < n) out[i] = a[sa ? (i % sa) : i] / b[sb ? (i % sb) : i];\n"
     "}\n"
 
-    "__kernel void ew_neg(__global const float* x, __global float* out, int n) {\n"
-    "    int i = get_global_id(0); if (i < n) out[i] = -x[i];\n"
-    "}\n"
+    /* ew_neg/ew_exp/ew_log/ew_sqrt_k are generated at build time from the shared
+     * cstyle op table (same-shape unary ops), appended to this source. */
     "__kernel void ew_relu(__global const float* x, __global float* out, int n) {\n"
     "    int i = get_global_id(0);\n"
     "    /* `x < 0 ? 0 : x`, not `x > 0 ? x : 0`: an ordered compare is false for\n"
@@ -252,16 +252,6 @@ static const char* g_ocl_kernel_src =
     "__kernel void ew_tanh_k(__global const float* x, __global float* out, int n) {\n"
     "    int i = get_global_id(0); if (i < n) out[i] = tanh(x[i]);\n"
     "}\n"
-    "__kernel void ew_exp(__global const float* x, __global float* out, int n) {\n"
-    "    int i = get_global_id(0); if (i < n) out[i] = exp(x[i]);\n"
-    "}\n"
-    "__kernel void ew_log(__global const float* x, __global float* out, int n) {\n"
-    "    int i = get_global_id(0); if (i < n) out[i] = log(x[i]);\n"
-    "}\n"
-    "__kernel void ew_sqrt_k(__global const float* x, __global float* out, int n) {\n"
-    "    int i = get_global_id(0); if (i < n) out[i] = sqrt(x[i]);\n"
-    "}\n"
-
     "__kernel void ew_fill(__global float* out, float val, int n) {\n"
     "    int i = get_global_id(0); if (i < n) out[i] = val;\n"
     "}\n"
@@ -1065,9 +1055,36 @@ int cml_opencl_ir_backend_init(CMLOpenCLIRBackend* b) {
         return -1;
     }
 
-    const char* src = g_ocl_kernel_src;
-    size_t len      = strlen(src);
-    b->program      = clCreateProgramWithSource(b->context, 1, &src, &len, &err);
+    /* Append the shared-cstyle unary kernels (same-shape neg/exp/log/sqrt): their
+     * op expressions come from the one cstyle op table, as Metal and Adreno do.
+     * The broadcast binary kernels above stay bespoke -- cstyle's same-shape
+     * `a[idx]` body cannot express their on-device `a[sa?(i%sa):i]` indexing. */
+    size_t base = strlen(g_ocl_kernel_src);
+    char* full  = cml_malloc(base + 1024);
+    if (!full)
+        return -1;
+    memcpy(full, g_ocl_kernel_src, base);
+    int w =
+        snprintf(full + base, 1024,
+                 "__kernel void ew_neg(__global const float* a, __global float* out, int n){\n"
+                 "  int idx=get_global_id(0); if(idx<n) out[idx]=%s;\n}\n"
+                 "__kernel void ew_exp(__global const float* a, __global float* out, int n){\n"
+                 "  int idx=get_global_id(0); if(idx<n) out[idx]=%s;\n}\n"
+                 "__kernel void ew_log(__global const float* a, __global float* out, int n){\n"
+                 "  int idx=get_global_id(0); if(idx<n) out[idx]=%s;\n}\n"
+                 "__kernel void ew_sqrt_k(__global const float* a, __global float* out, int n){\n"
+                 "  int idx=get_global_id(0); if(idx<n) out[idx]=%s;\n}\n",
+                 cml_cstyle_unary_expr(UOP_NEG), cml_cstyle_unary_expr(UOP_EXP),
+                 cml_cstyle_unary_expr(UOP_LOG), cml_cstyle_unary_expr(UOP_SQRT));
+    if (w <= 0 || (size_t)w >= 1024) {
+        cml_free(full);
+        return -1;
+    }
+    const char* src = full;
+    size_t len      = strlen(full);
+    /* clCreateProgramWithSource copies the source, so `full` can be freed after. */
+    b->program = clCreateProgramWithSource(b->context, 1, &src, &len, &err);
+    cml_free(full);
     if (err != CL_SUCCESS) {
         LOG_ERROR("clCreateProgramWithSource failed: %d", err);
         return -1;
