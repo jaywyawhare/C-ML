@@ -2,6 +2,7 @@
 #define CML_OPS_IR_GPU_CSTYLE_H
 
 #include "ops/uops.h"
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,30 @@ const char* cml_cstyle_binary_expr(UOpType type);
  * @return const char*
  */
 const char* cml_cstyle_unary_expr(UOpType type);
+
+/**
+ * @brief Apply a binary op to two operand EXPRESSIONS (any indexing), into @p out.
+ * The single source of the C-like op table: a backend passes whatever operand
+ * strings it indexes with (e.g. OpenCL's broadcast `a[sa?(i%sa):i]`), so the
+ * op mapping is shared without baking in a fixed `[idx]` access.
+ * @param type UOpType binary op
+ * @param a const char* left operand expression
+ * @param b const char* right operand expression
+ * @param out char* destination buffer
+ * @param cap size_t buffer capacity
+ * @return int chars written (>0), or <=0 if unsupported or truncated
+ */
+int cml_cstyle_binary_apply(UOpType type, const char* a, const char* b, char* out, size_t cap);
+
+/**
+ * @brief Apply a unary op to one operand EXPRESSION (any indexing), into @p out.
+ * @param type UOpType unary op
+ * @param a const char* operand expression
+ * @param out char* destination buffer
+ * @param cap size_t buffer capacity
+ * @return int chars written (>0), or <=0 if unsupported or truncated
+ */
+int cml_cstyle_unary_apply(UOpType type, const char* a, char* out, size_t cap);
 
 #ifdef __cplusplus
 }

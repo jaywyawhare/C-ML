@@ -213,33 +213,10 @@ static const char* g_ocl_kernel_src =
     "    }\n"
     "}\n"
 
-    "__kernel void ew_add(__global const float* a, int sa,\n"
-    "                     __global const float* b, int sb,\n"
-    "                     __global float* out, int n) {\n"
-    "    int i = get_global_id(0);\n"
-    "    if (i < n) out[i] = a[sa ? (i % sa) : i] + b[sb ? (i % sb) : i];\n"
-    "}\n"
-    "__kernel void ew_sub(__global const float* a, int sa,\n"
-    "                     __global const float* b, int sb,\n"
-    "                     __global float* out, int n) {\n"
-    "    int i = get_global_id(0);\n"
-    "    if (i < n) out[i] = a[sa ? (i % sa) : i] - b[sb ? (i % sb) : i];\n"
-    "}\n"
-    "__kernel void ew_mul(__global const float* a, int sa,\n"
-    "                     __global const float* b, int sb,\n"
-    "                     __global float* out, int n) {\n"
-    "    int i = get_global_id(0);\n"
-    "    if (i < n) out[i] = a[sa ? (i % sa) : i] * b[sb ? (i % sb) : i];\n"
-    "}\n"
-    "__kernel void ew_div(__global const float* a, int sa,\n"
-    "                     __global const float* b, int sb,\n"
-    "                     __global float* out, int n) {\n"
-    "    int i = get_global_id(0);\n"
-    "    if (i < n) out[i] = a[sa ? (i % sa) : i] / b[sb ? (i % sb) : i];\n"
-    "}\n"
-
-    /* ew_neg/ew_exp/ew_log/ew_sqrt_k are generated at build time from the shared
-     * cstyle op table (same-shape unary ops), appended to this source. */
+    /* ew_add/sub/mul/div (broadcast binary) and ew_neg/exp/log/sqrt_k (unary) are
+     * generated at build time from the shared cstyle op table, appended to this
+     * source. The binary kernels keep on-device broadcast by passing cstyle the
+     * broadcast operand expressions a[sa?(i%sa):i]/b[sb?(i%sb):i]. */
     "__kernel void ew_relu(__global const float* x, __global float* out, int n) {\n"
     "    int i = get_global_id(0);\n"
     "    /* `x < 0 ? 0 : x`, not `x > 0 ? x : 0`: an ordered compare is false for\n"
@@ -1055,28 +1032,49 @@ int cml_opencl_ir_backend_init(CMLOpenCLIRBackend* b) {
         return -1;
     }
 
-    /* Append the shared-cstyle unary kernels (same-shape neg/exp/log/sqrt): their
-     * op expressions come from the one cstyle op table, as Metal and Adreno do.
-     * The broadcast binary kernels above stay bespoke -- cstyle's same-shape
-     * `a[idx]` body cannot express their on-device `a[sa?(i%sa):i]` indexing. */
+    /* Generate the elementwise kernels from the one shared cstyle op table (as
+     * Metal and Adreno do). The binary kernels keep on-device broadcast by
+     * passing cstyle the broadcast operand expressions, proving cstyle CAN serve
+     * the broadcast model once it is operand-parameterized rather than baking a
+     * fixed `[idx]` access. */
+    const char* A2 = "a[sa ? (i % sa) : i]";
+    const char* B2 = "b[sb ? (i % sb) : i]";
+    char e_add[96], e_sub[96], e_mul[96], e_div[96];
+    char e_neg[64], e_exp[64], e_log[64], e_sqrt[64];
+    if (!cml_cstyle_binary_apply(UOP_ADD, A2, B2, e_add, sizeof(e_add)) ||
+        !cml_cstyle_binary_apply(UOP_SUB, A2, B2, e_sub, sizeof(e_sub)) ||
+        !cml_cstyle_binary_apply(UOP_MUL, A2, B2, e_mul, sizeof(e_mul)) ||
+        !cml_cstyle_binary_apply(UOP_DIV, A2, B2, e_div, sizeof(e_div)) ||
+        !cml_cstyle_unary_apply(UOP_NEG, "a[idx]", e_neg, sizeof(e_neg)) ||
+        !cml_cstyle_unary_apply(UOP_EXP, "a[idx]", e_exp, sizeof(e_exp)) ||
+        !cml_cstyle_unary_apply(UOP_LOG, "a[idx]", e_log, sizeof(e_log)) ||
+        !cml_cstyle_unary_apply(UOP_SQRT, "a[idx]", e_sqrt, sizeof(e_sqrt)))
+        return -1;
     size_t base = strlen(g_ocl_kernel_src);
-    char* full  = cml_malloc(base + 1024);
+    char* full  = cml_malloc(base + 2048);
     if (!full)
         return -1;
     memcpy(full, g_ocl_kernel_src, base);
-    int w =
-        snprintf(full + base, 1024,
-                 "__kernel void ew_neg(__global const float* a, __global float* out, int n){\n"
-                 "  int idx=get_global_id(0); if(idx<n) out[idx]=%s;\n}\n"
-                 "__kernel void ew_exp(__global const float* a, __global float* out, int n){\n"
-                 "  int idx=get_global_id(0); if(idx<n) out[idx]=%s;\n}\n"
-                 "__kernel void ew_log(__global const float* a, __global float* out, int n){\n"
-                 "  int idx=get_global_id(0); if(idx<n) out[idx]=%s;\n}\n"
-                 "__kernel void ew_sqrt_k(__global const float* a, __global float* out, int n){\n"
-                 "  int idx=get_global_id(0); if(idx<n) out[idx]=%s;\n}\n",
-                 cml_cstyle_unary_expr(UOP_NEG), cml_cstyle_unary_expr(UOP_EXP),
-                 cml_cstyle_unary_expr(UOP_LOG), cml_cstyle_unary_expr(UOP_SQRT));
-    if (w <= 0 || (size_t)w >= 1024) {
+    int w = snprintf(
+        full + base, 2048,
+        "__kernel void ew_add(__global const float* a, int sa, __global const float* b, int sb, "
+        "__global float* out, int n){ int i=get_global_id(0); if(i<n) out[i]=%s; }\n"
+        "__kernel void ew_sub(__global const float* a, int sa, __global const float* b, int sb, "
+        "__global float* out, int n){ int i=get_global_id(0); if(i<n) out[i]=%s; }\n"
+        "__kernel void ew_mul(__global const float* a, int sa, __global const float* b, int sb, "
+        "__global float* out, int n){ int i=get_global_id(0); if(i<n) out[i]=%s; }\n"
+        "__kernel void ew_div(__global const float* a, int sa, __global const float* b, int sb, "
+        "__global float* out, int n){ int i=get_global_id(0); if(i<n) out[i]=%s; }\n"
+        "__kernel void ew_neg(__global const float* a, __global float* out, int n){ int "
+        "idx=get_global_id(0); if(idx<n) out[idx]=%s; }\n"
+        "__kernel void ew_exp(__global const float* a, __global float* out, int n){ int "
+        "idx=get_global_id(0); if(idx<n) out[idx]=%s; }\n"
+        "__kernel void ew_log(__global const float* a, __global float* out, int n){ int "
+        "idx=get_global_id(0); if(idx<n) out[idx]=%s; }\n"
+        "__kernel void ew_sqrt_k(__global const float* a, __global float* out, int n){ int "
+        "idx=get_global_id(0); if(idx<n) out[idx]=%s; }\n",
+        e_add, e_sub, e_mul, e_div, e_neg, e_exp, e_log, e_sqrt);
+    if (w <= 0 || (size_t)w >= 2048) {
         cml_free(full);
         return -1;
     }
