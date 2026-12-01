@@ -494,6 +494,127 @@ int cml_rangeify_exec_movement(struct IRNode* node) {
 }
 
 /**
+ * Invert one movement op: given a coordinate in the op's OUTPUT space, write the
+ * coordinate in its INPUT space. Returns 1 on success, 0 if unsupported/masked.
+ * @param op (struct IRNode*)
+ * @param oc (const int*)
+ * @param in_coord (int*)
+ * @return (int)
+ */
+static int invert_movement_coord(struct IRNode* op, const int* oc, int* in_coord) {
+    Tensor* in    = op->inputs[0];
+    int ond       = op->output_ndim;
+    const int* os = op->output_shape;
+    int ind       = in->ndim;
+
+    switch (op->type) {
+    case UOP_RESHAPE: {
+        int64_t ocs[RG_MAXDIM];
+        contig_strides64(os, ond, ocs);
+        int64_t flat = 0;
+        for (int d = 0; d < ond; d++)
+            flat += (int64_t)oc[d] * ocs[d];
+        int64_t ics[RG_MAXDIM];
+        contig_strides64(in->shape, ind, ics);
+        for (int d = 0; d < ind; d++)
+            in_coord[d] = (int)((flat / ics[d]) % in->shape[d]);
+        return 1;
+    }
+    case UOP_PERMUTE: {
+        PermuteParams* p = (PermuteParams*)op->params;
+        if (!p || p->num_dims != ond)
+            return 0;
+        for (int d = 0; d < ond; d++) {
+            if (p->perm[d] < 0 || p->perm[d] >= ind)
+                return 0;
+            in_coord[p->perm[d]] = oc[d];
+        }
+        return 1;
+    }
+    case UOP_EXPAND: {
+        int off = ond - ind;
+        for (int d = 0; d < ond; d++) {
+            int id = d - off;
+            if (id < 0)
+                continue; /* broadcast leading dim: no input coord */
+            in_coord[id] = (in->shape[id] == 1 && os[d] > 1) ? 0 : oc[d];
+        }
+        return 1;
+    }
+    case UOP_FLIP: {
+        FlipParams* p = (FlipParams*)op->params;
+        if (!p || p->dim < 0 || p->dim >= ond || p->dim >= ind)
+            return 0;
+        for (int d = 0; d < ind; d++)
+            in_coord[d] = oc[d];
+        in_coord[p->dim] = in->shape[p->dim] - 1 - oc[p->dim];
+        return 1;
+    }
+    case UOP_SHRINK: {
+        ShrinkParams* p = (ShrinkParams*)op->params;
+        if (!p || p->num_dims != ond)
+            return 0;
+        for (int d = 0; d < ond; d++)
+            in_coord[d] = oc[d] + p->starts[d];
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/**
+ * Per-element base offsets for a movement chain (chain[0] outermost, chain[nc-1]
+ * closest to the contiguous base), computed by inverting each op's coordinate
+ * map -- the ShapeTracker-free replacement for shape_tracker_offsets. Returns 1
+ * on success. offsets must hold prod(out_shape) entries.
+ * @param chain (struct IRNode**)
+ * @param nc (int)
+ * @param base (struct Tensor*)
+ * @param out_shape (const int*)
+ * @param out_ndim (int)
+ * @param offsets (int64_t*)
+ * @return (int)
+ */
+int cml_rangeify_chain_offsets(struct IRNode** chain, int nc, struct Tensor* base,
+                               const int* out_shape, int out_ndim, int64_t* offsets) {
+    if (!chain || nc <= 0 || !base || !out_shape || out_ndim <= 0 || out_ndim > RG_MAXDIM ||
+        !offsets || base->ndim > RG_MAXDIM)
+        return 0;
+    int64_t bcs[RG_MAXDIM];
+    contig_strides64(base->shape, base->ndim, bcs);
+
+    int64_t total = 1;
+    for (int d = 0; d < out_ndim; d++)
+        total *= out_shape[d];
+
+    int coord[RG_MAXDIM] = {0};
+    for (int64_t k = 0; k < total; k++) {
+        int cur[RG_MAXDIM];
+        memcpy(cur, coord, sizeof(int) * (size_t)out_ndim);
+        for (int i = 0; i < nc; i++) {
+            int nxt[RG_MAXDIM] = {0};
+            if (!invert_movement_coord(chain[i], cur, nxt))
+                return 0;
+            memcpy(cur, nxt, sizeof(int) * (size_t)RG_MAXDIM);
+        }
+        int64_t off = 0;
+        for (int d = 0; d < base->ndim; d++) {
+            if (cur[d] < 0 || cur[d] >= base->shape[d])
+                return 0;
+            off += (int64_t)cur[d] * bcs[d];
+        }
+        offsets[k] = off;
+        for (int d = out_ndim - 1; d >= 0; d--) {
+            if (++coord[d] < out_shape[d])
+                break;
+            coord[d] = 0;
+        }
+    }
+    return 1;
+}
+
+/**
  * Closed-form sum of a simple summand over [start, end) (reduce-collapse).
  * @param start (int64_t)
  * @param end (int64_t)

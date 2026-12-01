@@ -17,7 +17,7 @@
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "tensor/tensor.h"
-#include "tensor/shape_tracker.h"
+#include "ops/ir/rangeify.h"
 #include "core/logging.h"
 #include "core/cml_flags.h"
 #include <stdio.h>
@@ -188,48 +188,6 @@ static int fe_st_fuse_enabled(void) {
     return e;
 }
 
-/** Apply one movement node's op to a tracker. 1 on success, 0 if unsupported. */
-static int fe_apply_movement(ShapeTracker* st, struct IRNode* mv) {
-    int nd = shape_tracker_ndim(st);
-    if (nd <= 0 || nd > FE_ST_MAXDIM)
-        return 0;
-    switch (mv->type) {
-    case UOP_RESHAPE: {
-        ShapeParams* p = (ShapeParams*)mv->params;
-        return p && shape_tracker_reshape(st, p->new_shape, p->new_ndim) == 0;
-    }
-    case UOP_PERMUTE: {
-        PermuteParams* p = (PermuteParams*)mv->params;
-        return p && p->num_dims == nd && shape_tracker_permute(st, p->perm) == 0;
-    }
-    case UOP_EXPAND: {
-        ShapeParams* p = (ShapeParams*)mv->params;
-        return p && shape_tracker_expand(st, p->new_shape, p->new_ndim) == 0;
-    }
-    case UOP_SHRINK: {
-        ShrinkParams* p = (ShrinkParams*)mv->params;
-        if (!p || p->num_dims != nd)
-            return 0;
-        int64_t b[FE_ST_MAXDIM], e[FE_ST_MAXDIM];
-        for (int i = 0; i < nd; ++i) {
-            b[i] = p->starts[i];
-            e[i] = p->ends[i];
-        }
-        return shape_tracker_shrink(st, b, e) == 0;
-    }
-    case UOP_FLIP: {
-        FlipParams* p = (FlipParams*)mv->params;
-        if (!p || p->dim < 0 || p->dim >= nd)
-            return 0;
-        bool fl[FE_ST_MAXDIM] = {0};
-        fl[p->dim]            = true;
-        return shape_tracker_flip(st, fl) == 0;
-    }
-    default:
-        return 0;
-    }
-}
-
 /**
  * If `in` is the output of a single pure-view movement op over a contiguous
  * float32 base, build the per-output-element base offset map and return the base
@@ -264,29 +222,21 @@ static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out
         return 0;
     }
 
-    ShapeTracker* st = shape_tracker_create(base->shape, base->ndim);
-    if (!st)
+    struct IRNode* in_node = (struct IRNode*)in->ir_node;
+    int64_t onum_chk       = 1;
+    for (int d = 0; d < in_node->output_ndim; d++)
+        onum_chk *= in_node->output_shape[d];
+    if (onum_chk != onumel)
         return 0;
-    /* chain[0] is outermost (= in), chain[nc-1] closest to base; apply base-first. */
-    int ok = 1;
-    for (int i = nc - 1; i >= 0 && ok; --i)
-        ok = fe_apply_movement(st, chain[i]);
-    if (!ok || shape_tracker_numel(st) != onumel) {
-        shape_tracker_free(st);
-        return 0;
-    }
     int64_t* idx = cml_malloc((size_t)onumel * sizeof(int64_t));
-    if (!idx || shape_tracker_offsets(st, idx) != 0) {
+    if (!idx)
+        return 0;
+    /* ShapeTracker-free per-element offsets by inverting the movement chain. */
+    if (!cml_rangeify_chain_offsets(chain, nc, base, in_node->output_shape, in_node->output_ndim,
+                                    idx)) {
         cml_free(idx);
-        shape_tracker_free(st);
         return 0;
     }
-    shape_tracker_free(st);
-    for (int64_t i = 0; i < onumel; ++i)
-        if (idx[i] < 0 || idx[i] >= (int64_t)base->numel) { /* masked or out of range */
-            cml_free(idx);
-            return 0;
-        }
     *base_out = base;
     *idx_out  = idx;
     for (int i = 0; i < nc; ++i)

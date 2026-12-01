@@ -80,6 +80,21 @@ typedef enum {
 int cml_range_sum_collapse(int64_t start, int64_t end, RangeSummandKind kind, int64_t arg,
                            int64_t arg2, int64_t* out);
 
+struct Tensor;
+/**
+ * Per-element base offsets for a movement chain, ShapeTracker-free (replaces
+ * shape_tracker_offsets). Returns 1 on success; offsets holds prod(out_shape).
+ * @param chain struct IRNode**
+ * @param nc int
+ * @param base struct Tensor*
+ * @param out_shape const int*
+ * @param out_ndim int
+ * @param offsets int64_t*
+ * @return int
+ */
+int cml_rangeify_chain_offsets(struct IRNode** chain, int nc, struct Tensor* base,
+                               const int* out_shape, int out_ndim, int64_t* offsets);
+
 #ifdef __cplusplus
 }
 #endif
