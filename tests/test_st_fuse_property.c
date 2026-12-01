@@ -154,11 +154,81 @@ static int test_fusion_random(void) {
     return 1;
 }
 
+/* Apply a chain of TWO movement ops, then relu(.)+relu(.) through the fuser, and
+ * compare to the same chain materialized by the ordinary kernel. The whole
+ * 2-movement chain must fuse into one base read. */
+static Tensor* chain2(const float* d, const int* shp, int nd, int which) {
+    Tensor* x  = cml_tensor(d, shp, nd, NULL);
+    Tensor* m1 = NULL;
+    switch (which) {
+    case 0:
+        m1 = cml_transpose(x, 0, 1);
+        break; /* then flip */
+    case 1:
+        m1 = cml_flip(x, 0);
+        break; /* then transpose */
+    default:
+        m1 = tensor_narrow(x, 1, 1, shp[1] - 1);
+        break; /* then flip */
+    }
+    tensor_free(x);
+    Tensor* m2 = NULL;
+    switch (which) {
+    case 0:
+        m2 = cml_flip(m1, 1);
+        break;
+    case 1:
+        m2 = cml_transpose(m1, 0, 1);
+        break;
+    default:
+        m2 = cml_flip(m1, 0);
+        break;
+    }
+    tensor_free(m1);
+    return m2;
+}
+
+static int test_chain_fusion(void) {
+    float d[24];
+    for (int i = 0; i < 24; i++)
+        d[i] = (float)(i - 11) * 0.5f;
+    int shp[2] = {4, 6};
+    for (int which = 0; which < 3; which++) {
+        cml_reset_ir_context();
+        Tensor* mvf = chain2(d, shp, 2, which);
+        size_t on   = mvf->numel;
+        long h0     = cml_st_fuse_hits;
+        Tensor* a   = cml_relu(mvf);
+        Tensor* y   = cml_add(a, a);
+        float got[24];
+        for (size_t i = 0; i < on; i++)
+            got[i] = tensor_get_float(y, i);
+        int fired = cml_st_fuse_hits > h0;
+        tensor_free(a);
+        tensor_free(y);
+        tensor_free(mvf);
+
+        Tensor* mvr = chain2(d, shp, 2, which);
+        int ok      = (mvr && mvr->numel == on && fired);
+        for (size_t i = 0; ok && i < on; i++) {
+            float v = tensor_get_float(mvr, i);
+            float r = 2.0f * (v > 0.0f ? v : 0.0f);
+            if (got[i] != r)
+                ok = 0;
+        }
+        tensor_free(mvr);
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
 int main(void) {
     setenv("CML_ST_FUSE", "1", 1); /* exercise fusion regardless of the ambient setting */
     cml_init();
     printf("=== movement fusion property test ===\n");
     TEST(fusion_random);
+    TEST(chain_fusion);
     printf("  total fusion hits: %ld\n", cml_st_fuse_hits);
     cml_cleanup();
     return TEST_SUMMARY();

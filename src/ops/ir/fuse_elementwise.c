@@ -234,22 +234,37 @@ static int fe_apply_movement(ShapeTracker* st, struct IRNode* mv) {
  * @param idx_out (int64_t**)
  * @return (int)
  */
-static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out,
-                                   int64_t** idx_out) {
+#define FE_ST_MAXCHAIN 8
+static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out, int64_t** idx_out,
+                                   struct IRNode** chain_out, int* nchain_out) {
     if (!fe_st_fuse_enabled() || !in || !in->ir_node)
         return 0;
-    struct IRNode* mv = (struct IRNode*)in->ir_node;
-    if (!is_movement_uop_fe(mv->type) || !mv->inputs || mv->num_inputs < 1)
+
+    /* Walk the movement chain from `in` down to the first non-movement tensor. */
+    struct IRNode* chain[FE_ST_MAXCHAIN];
+    int nc       = 0;
+    Tensor* base = in;
+    while (base && base->ir_node && is_movement_uop_fe(((struct IRNode*)base->ir_node)->type) &&
+           nc < FE_ST_MAXCHAIN) {
+        struct IRNode* mv = (struct IRNode*)base->ir_node;
+        if (!mv->inputs || mv->num_inputs < 1 || !mv->inputs[0])
+            return 0;
+        chain[nc++] = mv;
+        base        = mv->inputs[0];
+    }
+    if (nc == 0 || !base || !base->shape || base->dtype != DTYPE_FLOAT32 || !base->is_contiguous ||
+        base->storage_offset != 0 || base->ndim <= 0 || base->ndim > FE_ST_MAXDIM) {
         return 0;
-    Tensor* base = mv->inputs[0];
-    if (!base || !base->shape || base->dtype != DTYPE_FLOAT32 || !base->is_contiguous ||
-        base->storage_offset != 0 || base->ndim <= 0 || base->ndim > FE_ST_MAXDIM)
-        return 0;
+    }
 
     ShapeTracker* st = shape_tracker_create(base->shape, base->ndim);
     if (!st)
         return 0;
-    if (!fe_apply_movement(st, mv) || shape_tracker_numel(st) != onumel) {
+    /* chain[0] is outermost (= in), chain[nc-1] closest to base; apply base-first. */
+    int ok = 1;
+    for (int i = nc - 1; i >= 0 && ok; --i)
+        ok = fe_apply_movement(st, chain[i]);
+    if (!ok || shape_tracker_numel(st) != onumel) {
         shape_tracker_free(st);
         return 0;
     }
@@ -267,6 +282,9 @@ static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out
         }
     *base_out = base;
     *idx_out  = idx;
+    for (int i = 0; i < nc; ++i)
+        chain_out[i] = chain[i];
+    *nchain_out = nc;
     return 1;
 }
 
@@ -545,11 +563,12 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
         int ndead = 0;
         if (fe_st_fuse_enabled()) {
             for (int e = 0; e < num_ext; e++) {
-                Tensor* mv_out         = fnode->inputs[e];
-                struct IRNode* mv_prod = (mv_out ? (struct IRNode*)mv_out->ir_node : NULL);
-                Tensor* base           = NULL;
-                int64_t* idx           = NULL;
-                if (fe_build_movement_index(mv_out, (int64_t)onumel, &base, &idx)) {
+                Tensor* base = NULL;
+                int64_t* idx = NULL;
+                struct IRNode* chain[FE_ST_MAXCHAIN];
+                int nchain = 0;
+                if (fe_build_movement_index(fnode->inputs[e], (int64_t)onumel, &base, &idx, chain,
+                                            &nchain)) {
                     if (!fp->in_index) {
                         fp->in_index = cml_calloc((size_t)num_ext, sizeof(int64_t*));
                         fp->num_in   = num_ext;
@@ -558,9 +577,15 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
                         fnode->inputs[e] = base;
                         fp->in_index[e]  = idx;
                         cml_st_fuse_hits++;
-                        int mvid = mv_prod ? find_idx(nodes, n, mv_prod) : -1;
-                        if (mvid >= 0 && use[mvid] == 1 && ndead < 32)
-                            dead_mv[ndead++] = mv_prod;
+                        /* Only drop a lone single-use movement. Removing chain
+                         * intermediates is unsafe (a later backward VJP can still
+                         * read one), so for a multi-op chain we compose the index
+                         * but leave the chain materialized. */
+                        if (nchain == 1) {
+                            int mvid = find_idx(nodes, n, chain[0]);
+                            if (mvid >= 0 && use[mvid] == 1 && ndead < 32)
+                                dead_mv[ndead++] = chain[0];
+                        }
                     } else {
                         cml_free(idx);
                     }
