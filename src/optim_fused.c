@@ -81,7 +81,6 @@ int cml_fused_adam_step(CMLFusedAdam* opt) {
     if (!opt)
         return -1;
 
-    /* Gather: copy each parameter's grad into the contiguous flat grad buffer. */
     for (int s = 0; s < opt->nslots; s++) {
         Tensor* t    = opt->slots[s].param;
         Tensor* grad = tensor_get_grad(t);
@@ -97,9 +96,6 @@ int cml_fused_adam_step(CMLFusedAdam* opt) {
     const float bc1 = 1.0f - powf(b1, (float)opt->step);
     const float bc2 = 1.0f - powf(b2, (float)opt->step);
 
-    /* The single fused update pass over the whole concatenated moment state.
-     * This loop is the fused optimizer: one vectorizable sweep, and any flat
-     * range [a,b) is an independent shard. */
     for (size_t k = 0; k < opt->total; k++) {
         float g      = opt->gbuf[k];
         float m      = b1 * opt->m[k] + (1.0f - b1) * g;
@@ -111,7 +107,6 @@ int cml_fused_adam_step(CMLFusedAdam* opt) {
         opt->gbuf[k] = opt->lr * mhat / (sqrtf(vhat) + eps);
     }
 
-    /* Scatter: apply decoupled weight decay (AdamW) then the update in place. */
     const float wd = opt->weight_decay;
     for (int s = 0; s < opt->nslots; s++) {
         Tensor* t   = opt->slots[s].param;

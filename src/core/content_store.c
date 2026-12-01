@@ -1,5 +1,6 @@
 #include "core/content_store.h"
 #include "alloc/cml_allocator.h"
+#include "ops/ir/internal.h"
 #include <string.h>
 
 #define CAS_MAXDIM 16
@@ -22,23 +23,16 @@ struct CMLContentStore {
 };
 
 /**
- * @brief Hash a byte range into a 128-bit content key (two mixed FNV-1a lanes).
- * @param data const void*
- * @param bytes size_t
- * @return CMLCasKey
+ * @brief Hash a byte range into a 128-bit content key (two FNV-1a lanes).
+ * @param data const void* - bytes to hash
+ * @param bytes size_t - length
+ * @return CMLCasKey - 128-bit key
  */
 CMLCasKey cml_cas_hash_bytes(const void* data, size_t bytes) {
-    const uint8_t* p = (const uint8_t*)data;
-    uint64_t hi      = 1469598103934665603ULL;
-    uint64_t lo      = 1099511628211ULL ^ (uint64_t)bytes;
-    for (size_t i = 0; i < bytes; i++) {
-        hi = (hi ^ p[i]) * 1099511628211ULL;
-        lo = (lo ^ ((uint64_t)p[i] + i)) * 1099511628211ULL;
-        lo ^= lo >> 29;
-    }
-    hi ^= hi >> 32;
-    lo ^= lo >> 32;
-    CMLCasKey k = {hi, lo};
+    CMLCasKey k;
+    k.hi = cml_fnv1a_bytes(CML_FNV_OFFSET_BASIS, data, bytes);
+    k.lo = cml_fnv1a_bytes(cml_fnv1a_bytes(CML_FNV_OFFSET_BASIS ^ (uint64_t)bytes, data, bytes),
+                           &bytes, sizeof(bytes));
     return k;
 }
 

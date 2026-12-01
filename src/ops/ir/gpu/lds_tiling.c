@@ -64,7 +64,6 @@ void cml_lds_tiled_matmul_ref(const float* A, const float* B, float* C, int M, i
         for (int bc = 0; bc < N; bc += tile) {
             int ntiles = (K + tile - 1) / tile;
             for (int t = 0; t < ntiles; t++) {
-                /* stage one tile of A and B (zero-filled past the edges) */
                 for (int lr = 0; lr < tile; lr++)
                     for (int lc = 0; lc < tile; lc++) {
                         int row    = br + lr;
@@ -74,7 +73,6 @@ void cml_lds_tiled_matmul_ref(const float* A, const float* B, float* C, int M, i
                         As[lr][lc] = (row < M && a_col < K) ? A[(size_t)row * K + a_col] : 0.0f;
                         Bs[lr][lc] = (b_row < K && col < N) ? B[(size_t)b_row * N + col] : 0.0f;
                     }
-                /* accumulate this K-block from the staged tiles */
                 for (int lr = 0; lr < tile; lr++) {
                     int row = br + lr;
                     if (row >= M)
