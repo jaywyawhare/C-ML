@@ -5,11 +5,18 @@
 #include <stdlib.h>
 
 /**
- * No AMX path is wired up on any target yet: both Apple AMX and the x86
- * AMX-TILE tiles fall back to the generic matmul.
+ * Report whether the AMX matmul path should be used. Apple Silicon (arm64 macOS)
+ * carries the AMX coprocessor on every part, so the Z-resident tiled path is
+ * wired in there; on other targets it stays off and callers use BLAS/generic.
  * @return (bool)
  */
-bool cml_amx_available(void) { return false; }
+bool cml_amx_available(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return true;
+#else
+    return false;
+#endif
+}
 
 /**
  * f32 matmul executed in the Z-resident form the spill elision produces: the

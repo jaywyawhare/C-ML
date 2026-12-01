@@ -6,6 +6,7 @@
 #include "tensor/dtype_access.h"
 #include "tensor/shape_tracker.h"
 #include "ops/ir/gpu/lds_tiling.h"
+#include "ops/ir/gpu/amx.h"
 
 /* Upper bound on the naive-matmul block size (stack accumulator width). */
 #define CML_MATMUL_MAX_BLOCK 256
@@ -3496,9 +3497,11 @@ not_empty_reduction:;
                 if (use_blas && cml_blas_sgemm(blas, ap, bp, op_, M, N, K, 1.0f, 0.0f) == 0)
                     continue;
 
-                /* No BLAS: the shared-memory-tiled matmul is the default fallback
-                 * (the same TILE x TILE staging the OpenCL LDS kernel uses), not a
-                 * hand-rolled blocked loop. */
+                /* No BLAS: on AMX hardware the Z-resident AMX matmul is the
+                 * default; everywhere else the shared-memory-tiled matmul (the
+                 * same TILE x TILE staging the OpenCL LDS kernel uses). */
+                if (cml_amx_available() && cml_amx_matmul_f32(ap, bp, op_, M, N, K, K, N, N) == 0)
+                    continue;
                 cml_lds_tiled_matmul_ref(ap, bp, op_, M, N, K, CML_LDS_TILE);
             }
             break;
