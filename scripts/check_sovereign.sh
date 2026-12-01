@@ -35,6 +35,25 @@ for f in "${core[@]}"; do
     fi
 done
 
+# Build-spec surface: a forbidden math/runtime library must not be requested by
+# the build either (find_package/find_library/pkg_check/link), which would pull
+# the dependency in before a single include or NEEDED entry appears. Sanctioned
+# optional backends (LLVM, CUDA, HIP/ROCm, OpenCL, Vulkan, Metal, io_uring) are
+# allowed; hand-tuned math libraries are not.
+build_forbidden='[Bb][Ll][Aa][Ss]|BLAS|mkl|MKL|cuDNN|CUDNN|cudnn|[Cc]utlass|CUTLASS|[Ee]igen|EIGEN|[Oo]pen[Bb]las|OpenBLAS|[Nn]ccl|NCCL|oneDNN|onednn|DNNL'
+if [ -f CMakeLists.txt ]; then
+    spec_hits="$(grep -nE 'find_package|find_library|pkg_check_modules|target_link_libraries' CMakeLists.txt |
+        grep -E "$build_forbidden" || true)"
+    if [ -n "$spec_hits" ]; then
+        echo "SOVEREIGN VIOLATION: CMakeLists requests a forbidden dependency:" >&2
+        echo "$spec_hits" >&2
+        echo >&2
+        echo "The build must not depend on a hand-tuned math library (BLAS/MKL/cuDNN/...)." >&2
+        exit 1
+    fi
+    echo "sovereign check: build spec clean (no forbidden dependency requested)"
+fi
+
 echo "core subsystem line counts (portable path):"
 for d in tensor ops nn core autograd backend optim; do
     if [ -d "src/$d" ]; then
