@@ -1,4 +1,5 @@
 #include "ops/ir/schedule.h"
+#include "ops/ir/scope.h"
 #include "ops/ir/internal.h"
 #include "core/logging.h"
 #include <stdlib.h>
@@ -301,55 +302,30 @@ static void compute_item_io(CMLScheduleItem* item) {
         }
     }
 
-    int in_cap      = 8;
-    Tensor** ext_in = cml_calloc((size_t)in_cap, sizeof(Tensor*));
-    int num_ext     = 0;
-    if (!ext_in) {
+    /* A kernel is a scope: its external inputs are the input placeholders the
+     * generic scope mechanism assigns (node inputs not produced inside). The
+     * scheduler shares that one buffer-to-placeholder operation rather than
+     * re-deriving boundaries by hand. */
+    CMLScope* sc = cml_scope_create(item->ops, item->num_ops);
+    if (!sc || cml_scope_placeholderize(sc) != 0) {
+        cml_scope_free(sc);
         cml_free(produced);
         return;
     }
-
-    for (int i = 0; i < item->num_ops; i++) {
-        struct IRNode* nd = item->ops[i];
-        if (!nd)
-            continue;
-        for (int j = 0; j < nd->num_inputs; j++) {
-            Tensor* t = nd->inputs ? nd->inputs[j] : NULL;
-            if (!t)
-                continue;
-
-            bool local = false;
-            for (int k = 0; k < num_produced; k++) {
-                if (produced[k] == t) {
-                    local = true;
-                    break;
-                }
-            }
-            if (local)
-                continue;
-
-            bool dup = false;
-            for (int k = 0; k < num_ext; k++) {
-                if (ext_in[k] == t) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup)
-                continue;
-            if (num_ext >= in_cap) {
-                in_cap *= 2;
-                Tensor** tmp = cml_realloc(ext_in, (size_t)in_cap * sizeof(Tensor*));
-                if (!tmp) {
-                    cml_free(produced);
-                    cml_free(ext_in);
-                    return;
-                }
-                ext_in = tmp;
-            }
-            ext_in[num_ext++] = t;
-        }
+    int np          = cml_scope_num_placeholders(sc);
+    Tensor** ext_in = cml_calloc((size_t)(np > 0 ? np : 1), sizeof(Tensor*));
+    int num_ext     = 0;
+    if (!ext_in) {
+        cml_scope_free(sc);
+        cml_free(produced);
+        return;
     }
+    for (int i = 0; i < np; i++) {
+        const CMLPlaceholder* p = cml_scope_placeholder(sc, i);
+        if (p && p->is_input && p->buffer)
+            ext_in[num_ext++] = p->buffer;
+    }
+    cml_scope_free(sc);
 
     item->inputs     = ext_in;
     item->num_inputs = num_ext;
