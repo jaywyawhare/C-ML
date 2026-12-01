@@ -158,11 +158,18 @@ static int test_am_defines(void) {
 }
 
 /**
- * No AMX matmul is wired up on any target (the kernels return -1), so it must
- * never be advertised: tc_opt would route matmuls to the stub.
+ * AMX availability must match the hardware: true on Apple Silicon (arm64 macOS),
+ * where cml_amx_matmul_f32 runs real AMX instructions, false everywhere else so
+ * tc_opt does not route matmuls to an unavailable unit.
  * @return (int)
  */
-static int test_amx_availability(void) { return !cml_amx_available(); }
+static int test_amx_availability(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return cml_amx_available();
+#else
+    return !cml_amx_available();
+#endif
+}
 
 static int test_amx_null_args(void) {
     int ret = cml_amx_matmul_f32(NULL, NULL, NULL, 0, 0, 0, 0, 0, 0);
