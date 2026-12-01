@@ -397,6 +397,55 @@ static int range_program_execute_gather(const RangeProgram* prog, const float* i
 }
 
 /**
+ * Execute a constant PAD via a RANGE loop with a validity guard: coords inside
+ * the original region gather the input, coords in the padding take the fill
+ * value (the Invalid-poison pattern). Returns 1 if handled, 0 otherwise.
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int rangeify_exec_pad(struct IRNode* node) {
+    PadParams* p = (PadParams*)node->params;
+    Tensor* in   = node->inputs[0];
+    Tensor* out  = node->output;
+    int ond      = node->output_ndim;
+    if (!p || p->mode != PAD_CONSTANT || p->num_dims != ond || in->ndim != ond || ond > RG_MAXDIM)
+        return 0;
+
+    int64_t ics[RG_MAXDIM];
+    contig_strides64(in->shape, in->ndim, ics);
+    int before[RG_MAXDIM];
+    for (int d = 0; d < ond; d++)
+        before[d] = p->pad_widths[2 * d];
+
+    const float* ind     = (const float*)in->data;
+    float* outd          = (float*)out->data;
+    int coord[RG_MAXDIM] = {0};
+    int64_t total        = 1;
+    for (int d = 0; d < ond; d++)
+        total *= node->output_shape[d];
+
+    for (int64_t it = 0; it < total; it++) {
+        int valid       = 1;
+        int64_t in_flat = 0;
+        for (int d = 0; d < ond; d++) {
+            int ic = coord[d] - before[d];
+            if (ic < 0 || ic >= in->shape[d]) {
+                valid = 0;
+                break;
+            }
+            in_flat += (int64_t)ic * ics[d];
+        }
+        outd[it] = valid ? ind[in_flat] : p->value;
+        for (int d = ond - 1; d >= 0; d--) {
+            if (++coord[d] < node->output_shape[d])
+                break;
+            coord[d] = 0;
+        }
+    }
+    return 1;
+}
+
+/**
  * Execute a movement node via a RANGE-indexed loop over the output, gathering
  * from a contiguous float32 input. Returns 1 if handled, 0 otherwise.
  * @param node (struct IRNode*)
@@ -411,6 +460,9 @@ int cml_rangeify_exec_movement(struct IRNode* node) {
         return 0;
     if (!in->data || !in->is_contiguous || in->storage_offset != 0 || !out->data)
         return 0;
+
+    if (node->type == UOP_PAD)
+        return rangeify_exec_pad(node);
 
     int64_t sstrides[RG_MAXDIM], offset = 0;
     if (!rangeify_movement_strides(node, sstrides, &offset))

@@ -2867,7 +2867,7 @@ static int try_st_exec_movement(struct IRNode* node) {
  * @return int
  */
 static int try_rangeify_movement(struct IRNode* node) {
-    if (!getenv("CML_RANGEIFY") || !is_movement_uop_exec(node->type))
+    if (!getenv("CML_RANGEIFY") || (!is_movement_uop_exec(node->type) && node->type != UOP_PAD))
         return 0;
     Tensor* in  = node->num_inputs >= 1 && node->inputs ? node->inputs[0] : NULL;
     Tensor* out = node->output;
