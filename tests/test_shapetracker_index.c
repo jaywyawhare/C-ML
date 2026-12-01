@@ -497,6 +497,85 @@ static int test_from_strided_gather(void) {
     return ok;
 }
 
+/* The flat-index map (offset as a function of one loop counter i, the form a
+ * fused kernel renders into buf[<expr>]) must agree with the concrete gather. */
+static int test_flat_index_map(void) {
+    for (int trial = 0; trial < 200; ++trial) {
+        int ndim = rng_int(1, 3);
+        int shape[MAXD];
+        for (int i = 0; i < ndim; ++i)
+            shape[i] = (rng_int(0, 4) == 0) ? 1 : rng_int(2, 4);
+        ShapeTracker* st = shape_tracker_create(shape, ndim);
+        int steps        = rng_int(1, 4);
+        for (int s = 0; s < steps; ++s)
+            apply_random_op(st);
+
+        IndexMap* im = schedule_flat_index_map(st);
+        if (!im) {
+            shape_tracker_free(st);
+            return 0;
+        }
+        int fd        = shape_tracker_ndim(st);
+        const int* fs = shape_tracker_shape(st);
+        int64_t total = 1;
+        for (int i = 0; i < fd; ++i)
+            total *= fs[i];
+
+        const char* names[1] = {"i"};
+        int64_t max_off      = 0;
+        for (int64_t lin = 0; lin < total; ++lin) {
+            int64_t off = 0, valid = 1;
+            sym_eval(im->flat_index, names, &lin, 1, &off);
+            if (im->valid)
+                sym_eval(im->valid, names, &lin, 1, &valid);
+            if (valid > 0 && off > max_off)
+                max_off = off;
+        }
+        int64_t nbase = max_off + 1;
+        float* base   = malloc((size_t)nbase * sizeof(float));
+        for (int64_t i = 0; i < nbase; ++i)
+            base[i] = (float)(i + 1); /* value = offset+1, so 0 marks masked-out */
+        float* got = malloc((size_t)total * sizeof(float));
+        shape_tracker_gather(st, base, got);
+
+        int ok = 1;
+        for (int64_t lin = 0; lin < total && ok; ++lin) {
+            int64_t off = 0, valid = 1;
+            sym_eval(im->flat_index, names, &lin, 1, &off);
+            if (im->valid)
+                sym_eval(im->valid, names, &lin, 1, &valid);
+            float expect = (valid > 0) ? (float)(off + 1) : 0.0f;
+            if (got[lin] != expect)
+                ok = 0;
+        }
+
+        free(base);
+        free(got);
+        index_map_free(im);
+        shape_tracker_free(st);
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+/* The flat-index map renders to a C expression over `i`, the string a fused
+ * kernel would splice into buf[...]. For a transpose it must be a real, non-empty
+ * expression that references the loop counter. */
+static int test_flat_index_renders_c(void) {
+    int shp[2]       = {2, 3};
+    ShapeTracker* st = shape_tracker_create(shp, 2);
+    int perm[2]      = {1, 0};
+    shape_tracker_permute(st, perm);
+    IndexMap* im  = schedule_flat_index_map(st);
+    char buf[256] = {0};
+    int r         = sym_expr_to_string(im->flat_index, buf, sizeof(buf));
+    int ok        = r >= 0 && buf[0] != 0 && strstr(buf, "i") != NULL;
+    index_map_free(im);
+    shape_tracker_free(st);
+    return ok;
+}
+
 int main(void) {
     cml_init();
     printf("=== ShapeTracker index composition ===\n");
@@ -505,6 +584,8 @@ int main(void) {
     TEST(symbolic_shape);
     TEST(from_strided_gather);
     TEST(gather_matches_symbolic);
+    TEST(flat_index_map);
+    TEST(flat_index_renders_c);
     TEST(random_chains);
     cml_cleanup();
     return TEST_SUMMARY();
