@@ -20,7 +20,8 @@ extern "C" {
 #define CML_REWRITE_DEFAULT_MAX_ITER 16
 
 typedef enum {
-    CML_PAT_OP,      /* match a specific UOpType */
+    CML_PAT_OP,      /* match a specific UOpType, recursing into every input */
+    CML_PAT_OP_ANY,  /* match a specific UOpType, ignoring inputs (sources optional) */
     CML_PAT_CAPTURE, /* capture any single node by name */
     CML_PAT_ANY,     /* match anything (wildcard) */
     CML_PAT_CONST,   /* match a UOP_FILL whose value equals const_val */
@@ -61,6 +62,12 @@ typedef struct {
 } CMLRewriteRegistry;
 
 CMLPatternNode* cml_pattern_op(UOpType type, CMLPatternNode** inputs, int num_inputs);
+/**
+ * Match any node of @p type regardless of its inputs (tinygrad UPat with optional sources).
+ * @param type (UOpType)
+ * @return (CMLPatternNode*)
+ */
+CMLPatternNode* cml_pattern_op_any(UOpType type);
 CMLPatternNode* cml_pattern_capture(const char* name);
 CMLPatternNode* cml_pattern_any(void);
 /**

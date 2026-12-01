@@ -82,6 +82,36 @@ static void test_pattern_builder_const(void) {
     printf(" PASS\n");
 }
 
+static void test_pattern_op_any(void) {
+    printf("  test_pattern_op_any...");
+
+    CMLPatternNode* p = cml_pattern_op_any(UOP_MUL);
+    REQUIRE(p != NULL);
+    REQUIRE(p->kind == CML_PAT_OP_ANY);
+    REQUIRE(p->op_type == UOP_MUL);
+    REQUIRE(p->num_inputs == 0);
+
+    /* Matches a node by op-type regardless of its inputs (sources optional):
+     * a MUL with two inputs and no producers in the graph still matches, which
+     * is what pm_gradient dispatch relies on for ops fed by leaf parameters. */
+    struct IRNode mul;
+    memset(&mul, 0, sizeof(mul));
+    mul.type       = UOP_MUL;
+    mul.num_inputs = 2;
+    CMLMatchResult mr;
+    memset(&mr, 0, sizeof(mr));
+    REQUIRE(cml_pattern_match(NULL, p, &mul, &mr) == true);
+
+    struct IRNode add;
+    memset(&add, 0, sizeof(add));
+    add.type       = UOP_ADD;
+    add.num_inputs = 2;
+    REQUIRE(cml_pattern_match(NULL, p, &add, &mr) == false);
+
+    cml_pattern_free(p);
+    printf(" PASS\n");
+}
+
 static void test_pattern_with_inputs(void) {
     printf("  test_pattern_with_inputs...");
 
@@ -165,6 +195,7 @@ int main(void) {
     test_pattern_builder_capture();
     test_pattern_builder_any();
     test_pattern_builder_const();
+    test_pattern_op_any();
     test_pattern_with_inputs();
     test_registry_create_free();
     test_builtin_rules();

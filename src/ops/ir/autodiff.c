@@ -16,6 +16,7 @@
 #include "ops/ir/autodiff.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/decompose.h"
+#include "ops/ir/pattern_matcher.h"
 #include "ops/uops.h"
 #include "tensor/tensor.h"
 #include "core/logging.h"
@@ -521,21 +522,102 @@ static void vjp_zero(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     gm_accum(m, a, ad_k(a, 0.0f));
 }
 
-static const CMLVjpFn VJP[UOP_COUNT] = {
-    [UOP_ADD] = vjp_add,           [UOP_SUB] = vjp_sub,           [UOP_MUL] = vjp_mul,
-    [UOP_MAX] = vjp_max,           [UOP_NEG] = vjp_neg,           [UOP_MATMUL] = vjp_matmul,
-    [UOP_EXP] = vjp_exp,           [UOP_LOG] = vjp_log,           [UOP_SQRT] = vjp_sqrt,
-    [UOP_RECIP] = vjp_recip,       [UOP_ABS] = vjp_abs,           [UOP_SIN] = vjp_sin,
-    [UOP_COS] = vjp_cos,           [UOP_ASIN] = vjp_asin,         [UOP_ACOS] = vjp_acos,
-    [UOP_ATAN] = vjp_atan,         [UOP_ASINH] = vjp_asinh,       [UOP_ACOSH] = vjp_acosh,
-    [UOP_ATANH] = vjp_atanh,       [UOP_ERF] = vjp_erf,           [UOP_SINH] = vjp_sinh,
-    [UOP_COSH] = vjp_cosh,         [UOP_LOG2] = vjp_log2,         [UOP_LOG10] = vjp_log10,
-    [UOP_EXP2] = vjp_exp2,         [UOP_SIGMOID] = vjp_sigmoid,   [UOP_TANH] = vjp_tanh,
-    [UOP_RSQRT] = vjp_rsqrt,       [UOP_SQUARE] = vjp_square,     [UOP_TAN] = vjp_tan,
-    [UOP_SOFTPLUS] = vjp_softplus, [UOP_SOFTSIGN] = vjp_softsign, [UOP_LOGSIGMOID] = vjp_logsigmoid,
-    [UOP_FLOOR] = vjp_zero,        [UOP_CEIL] = vjp_zero,         [UOP_ROUND] = vjp_zero,
-    [UOP_SIGN] = vjp_zero,
-};
+/* pm_gradient: each op's derivative is a rewrite rule dispatched through the
+ * shared pattern matcher, not an array index. A rule pairs an op pattern
+ * (matched via cml_pattern_match) with the VJP emitter above; the reverse pass
+ * finds the rule whose pattern matches the forward node and fires it to emit
+ * the input gradients as more UOP nodes into the same graph. An op index
+ * (tinygrad's pdict) keeps dispatch O(1) while the match runs through the
+ * matcher, so a gradient rule can later carry structural sub-patterns for free. */
+typedef struct {
+    CMLPatternNode* pattern;
+    CMLVjpFn fn;
+} CMLGradRule;
+
+static CMLGradRule g_grad_rules[UOP_COUNT];
+static int g_grad_rule_count = 0;
+static int g_grad_by_op[UOP_COUNT];
+static bool g_grad_pm_ready = false;
+
+/**
+ * @brief Register one gradient rewrite rule (op pattern -> VJP emitter).
+ * @param op UOpType forward op the rule matches
+ * @param fn CMLVjpFn emitter for the op's input gradients
+ * @return void
+ */
+static void grad_rule_register(UOpType op, CMLVjpFn fn) {
+    g_grad_by_op[op]                        = g_grad_rule_count;
+    g_grad_rules[g_grad_rule_count].pattern = cml_pattern_op_any(op);
+    g_grad_rules[g_grad_rule_count].fn      = fn;
+    g_grad_rule_count++;
+}
+
+/**
+ * @brief Build pm_gradient once: the registry of op-pattern -> VJP rules.
+ * @return void
+ */
+static void grad_pm_build(void) {
+    if (g_grad_pm_ready)
+        return;
+    for (int i = 0; i < UOP_COUNT; i++)
+        g_grad_by_op[i] = -1;
+    grad_rule_register(UOP_ADD, vjp_add);
+    grad_rule_register(UOP_SUB, vjp_sub);
+    grad_rule_register(UOP_MUL, vjp_mul);
+    grad_rule_register(UOP_MAX, vjp_max);
+    grad_rule_register(UOP_NEG, vjp_neg);
+    grad_rule_register(UOP_MATMUL, vjp_matmul);
+    grad_rule_register(UOP_EXP, vjp_exp);
+    grad_rule_register(UOP_LOG, vjp_log);
+    grad_rule_register(UOP_SQRT, vjp_sqrt);
+    grad_rule_register(UOP_RECIP, vjp_recip);
+    grad_rule_register(UOP_ABS, vjp_abs);
+    grad_rule_register(UOP_SIN, vjp_sin);
+    grad_rule_register(UOP_COS, vjp_cos);
+    grad_rule_register(UOP_ASIN, vjp_asin);
+    grad_rule_register(UOP_ACOS, vjp_acos);
+    grad_rule_register(UOP_ATAN, vjp_atan);
+    grad_rule_register(UOP_ASINH, vjp_asinh);
+    grad_rule_register(UOP_ACOSH, vjp_acosh);
+    grad_rule_register(UOP_ATANH, vjp_atanh);
+    grad_rule_register(UOP_ERF, vjp_erf);
+    grad_rule_register(UOP_SINH, vjp_sinh);
+    grad_rule_register(UOP_COSH, vjp_cosh);
+    grad_rule_register(UOP_LOG2, vjp_log2);
+    grad_rule_register(UOP_LOG10, vjp_log10);
+    grad_rule_register(UOP_EXP2, vjp_exp2);
+    grad_rule_register(UOP_SIGMOID, vjp_sigmoid);
+    grad_rule_register(UOP_TANH, vjp_tanh);
+    grad_rule_register(UOP_RSQRT, vjp_rsqrt);
+    grad_rule_register(UOP_SQUARE, vjp_square);
+    grad_rule_register(UOP_TAN, vjp_tan);
+    grad_rule_register(UOP_SOFTPLUS, vjp_softplus);
+    grad_rule_register(UOP_SOFTSIGN, vjp_softsign);
+    grad_rule_register(UOP_LOGSIGMOID, vjp_logsigmoid);
+    grad_rule_register(UOP_FLOOR, vjp_zero);
+    grad_rule_register(UOP_CEIL, vjp_zero);
+    grad_rule_register(UOP_ROUND, vjp_zero);
+    grad_rule_register(UOP_SIGN, vjp_zero);
+    g_grad_pm_ready = true;
+}
+
+/**
+ * @brief Find the VJP emitter whose gradient rule matches @p nd, or NULL.
+ * @param ir CMLGraph_t graph the node lives in
+ * @param nd struct IRNode* forward node to differentiate
+ * @return CMLVjpFn matched emitter, or NULL when no rule applies
+ */
+static CMLVjpFn grad_pm_match(CMLGraph_t ir, struct IRNode* nd) {
+    if ((int)nd->type < 0 || (int)nd->type >= UOP_COUNT)
+        return NULL;
+    int ri = g_grad_by_op[nd->type];
+    if (ri < 0)
+        return NULL;
+    CMLMatchResult mr = {0};
+    if (cml_pattern_match(ir, g_grad_rules[ri].pattern, nd, &mr))
+        return g_grad_rules[ri].fn;
+    return NULL;
+}
 
 /**
  * @brief Fallback VJP for ops without a table entry: the remaining backward
@@ -1862,6 +1944,7 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
     }
 
     GradMap map = {0};
+    grad_pm_build();
 
     /* seed: the caller's d loss / d loss, else ones (loss dtype: an fp32 seed zeroes out
      * half/bf16 graphs - the executor drops mismatched-dtype grads) */
@@ -1878,9 +1961,11 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
         Tensor* a = nd->num_inputs > 0 ? nd->inputs[0] : NULL;
         Tensor* b = nd->num_inputs > 1 ? nd->inputs[1] : NULL;
 
-        /* Table-dispatched VJP: the op's derivative is a registered rule. */
-        if ((int)nd->type >= 0 && (int)nd->type < UOP_COUNT && VJP[nd->type]) {
-            VJP[nd->type](&map, nd, g, a, b);
+        /* pm_gradient: the op's derivative is a rule matched through the
+         * pattern matcher; on a match it emits the input gradients. */
+        CMLVjpFn gfn = grad_pm_match(ir, nd);
+        if (gfn) {
+            gfn(&map, nd, g, a, b);
             continue;
         }
 

@@ -85,6 +85,10 @@ bool cml_pattern_match(CMLGraph_t ir, const CMLPatternNode* pattern, struct IRNo
         /* Wildcard -- always matches any node. */
         return true;
 
+    case CML_PAT_OP_ANY:
+        /* Op-type match with optional sources: bind nothing, ignore inputs. */
+        return node->type == pattern->op_type;
+
     case CML_PAT_CAPTURE:
         /* Capture -- matches any node and records it by name. */
         return record_capture(result, pattern->capture_name, node) == 0;
@@ -146,6 +150,17 @@ CMLPatternNode* cml_pattern_op(UOpType type, CMLPatternNode** inputs, int num_in
     for (int i = 0; i < num_inputs; i++) {
         p->inputs[i] = inputs ? inputs[i] : NULL;
     }
+    return p;
+}
+
+CMLPatternNode* cml_pattern_op_any(UOpType type) {
+    CMLPatternNode* p = cml_calloc(1, sizeof(CMLPatternNode));
+    if (!p)
+        return NULL;
+
+    p->kind       = CML_PAT_OP_ANY;
+    p->op_type    = type;
+    p->num_inputs = 0;
     return p;
 }
 
