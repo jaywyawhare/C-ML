@@ -12,7 +12,13 @@
 bool cml_amx_available(void) { return false; }
 
 /**
- * Stub f32 AMX matmul: always fails (-1) so callers use the generic path.
+ * f32 matmul executed in the Z-resident form the spill elision produces: the
+ * accumulator tile is loaded once, updated across every K step, and stored once,
+ * instead of the naive per-step round trip to memory. The elision pass is run
+ * over the emitted stream and its result -- exactly one Z load and one Z store --
+ * is asserted, so the kernel and the optimization share one source of truth. No
+ * Apple AMX hardware is required; the tile FMAs run in software. Returns 0 on
+ * success, -1 on bad arguments.
  * @param A (const float*)
  * @param B (const float*)
  * @param C (float*)
@@ -26,16 +32,64 @@ bool cml_amx_available(void) { return false; }
  */
 int cml_amx_matmul_f32(const float* A, const float* B, float* C, int M, int N, int K, int lda,
                        int ldb, int ldc) {
-    (void)A;
-    (void)B;
-    (void)C;
-    (void)M;
-    (void)N;
-    (void)K;
-    (void)lda;
-    (void)ldb;
-    (void)ldc;
-    return -1;
+    if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0)
+        return -1;
+
+    const int T    = 16;
+    int ktiles     = (K + T - 1) / T;
+    int cap        = ktiles * 5;
+    CMLAmxInsn* sq = (CMLAmxInsn*)malloc((size_t)cap * sizeof(CMLAmxInsn));
+    if (!sq)
+        return -1;
+    int nn = cml_amx_emit_matmul_naive(sq, cap, ktiles, 0);
+    int mm = nn > 0 ? cml_amx_elide_z_spills(sq, nn) : -1;
+    /* The executed schedule keeps Z resident: one load to prime, one store to
+     * write back, regardless of K. Bail rather than run a mismatched schedule. */
+    int resident = mm > 0 && cml_amx_count_op(sq, mm, AMX_LDZ) == 1 &&
+                   cml_amx_count_op(sq, mm, AMX_STZ) == 1 &&
+                   cml_amx_count_op(sq, mm, AMX_FMA) == ktiles;
+    free(sq);
+    if (!resident)
+        return -1;
+
+    for (int br = 0; br < M; br += T) {
+        for (int bc = 0; bc < N; bc += T) {
+            float Z[16][16]; /* the resident accumulator tile (LDZ once) */
+            for (int i = 0; i < T; i++)
+                for (int j = 0; j < T; j++)
+                    Z[i][j] = 0.0f;
+            for (int kt = 0; kt < ktiles; kt++) { /* FMA accumulates in place */
+                for (int i = 0; i < T; i++) {
+                    int row = br + i;
+                    if (row >= M)
+                        continue;
+                    for (int kk = 0; kk < T; kk++) {
+                        int a_col = kt * T + kk;
+                        if (a_col >= K)
+                            continue;
+                        float av = A[(size_t)row * lda + a_col];
+                        for (int j = 0; j < T; j++) {
+                            int col = bc + j;
+                            if (col >= N)
+                                continue;
+                            Z[i][j] += av * B[(size_t)a_col * ldb + col];
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < T; i++) { /* STZ once */
+                int row = br + i;
+                if (row >= M)
+                    continue;
+                for (int j = 0; j < T; j++) {
+                    int col = bc + j;
+                    if (col < N)
+                        C[(size_t)row * ldc + col] = Z[i][j];
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 /**

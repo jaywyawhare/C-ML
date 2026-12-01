@@ -7,6 +7,7 @@
 #include "ops/ir/gpu/amx.h"
 #include "test_require.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 static void test_naive_spills_every_step(void) {
     printf("  test_naive_spills_every_step...");
@@ -65,12 +66,61 @@ static void test_distinct_tiles_not_cancelled(void) {
     printf(" PASS\n");
 }
 
+/* The real matmul entry point now computes (not returns -1), in the Z-resident
+ * form the elision produces, and must equal a naive matmul for any shape. */
+static void naive_mm(const float* A, const float* B, float* C, int M, int N, int K) {
+    for (int r = 0; r < M; r++)
+        for (int c = 0; c < N; c++) {
+            float s = 0.0f;
+            for (int i = 0; i < K; i++)
+                s += A[r * K + i] * B[i * N + c];
+            C[r * N + c] = s;
+        }
+}
+
+static int mm_shape(int M, int N, int K) {
+    float* A  = malloc((size_t)M * K * sizeof(float));
+    float* B  = malloc((size_t)K * N * sizeof(float));
+    float* C0 = malloc((size_t)M * N * sizeof(float));
+    float* C1 = malloc((size_t)M * N * sizeof(float));
+    for (int i = 0; i < M * K; i++)
+        A[i] = (float)((i * 3) % 17 - 8) * 0.1f;
+    for (int i = 0; i < K * N; i++)
+        B[i] = (float)((i * 5) % 13 - 6) * 0.2f;
+    naive_mm(A, B, C0, M, N, K);
+    int rc = cml_amx_matmul_f32(A, B, C1, M, N, K, K, N, N);
+    int ok = (rc == 0);
+    for (int i = 0; ok && i < M * N; i++) {
+        float d = C0[i] - C1[i];
+        if (d < 0)
+            d = -d;
+        if (d > 1e-3f)
+            ok = 0;
+    }
+    free(A);
+    free(B);
+    free(C0);
+    free(C1);
+    return ok;
+}
+
+static void test_matmul_matches_naive(void) {
+    printf("  test_matmul_matches_naive...");
+    REQUIRE(mm_shape(16, 16, 16));
+    REQUIRE(mm_shape(32, 48, 64));
+    REQUIRE(mm_shape(17, 13, 20)); /* ragged, not tile multiples */
+    REQUIRE(mm_shape(1, 1, 40));
+    REQUIRE(mm_shape(40, 7, 5));
+    printf(" PASS\n");
+}
+
 int main(void) {
     printf("AMX schedule / Z-spill elision tests\n");
     test_naive_spills_every_step();
     test_elision_keeps_accumulator_resident();
     test_scales_with_k();
     test_distinct_tiles_not_cancelled();
+    test_matmul_matches_naive();
     printf("All AMX schedule tests passed.\n");
     return 0;
 }
