@@ -697,6 +697,78 @@ static void vjp_shrink(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     }
 }
 
+/** @brief d(hard_sigmoid): slope 1/6 on (-3, 3), else 0. */
+static void vjp_hard_sigmoid(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a,
+             uop_mul(uop_mul(g, ad_k(a, 1.0f / 6.0f)),
+                     uop_mul(uop_cmpgt(a, ad_k(a, -3.0f)), uop_cmplt(a, ad_k(a, 3.0f)))));
+}
+
+/** @brief d(hard_tanh): 1 on (-1, 1), else 0. */
+static void vjp_hard_tanh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_mul(uop_cmpgt(a, ad_k(a, -1.0f)), uop_cmplt(a, ad_k(a, 1.0f)))));
+}
+
+/** @brief d(relu6): 1 on (0, 6), else 0. */
+static void vjp_relu6(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_mul(uop_cmpgt(a, ad_k(a, 0.0f)), uop_cmplt(a, ad_k(a, 6.0f)))));
+}
+
+/** @brief d(quick_gelu): x*s(1.702x) derivative s + 1.702*x*s*(1-s). */
+static void vjp_quick_gelu(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    Tensor* sg = uop_sigmoid(uop_mul(a, ad_k(a, 1.702f)));
+    Tensor* d =
+        uop_add(sg, uop_mul(uop_mul(ad_k(a, 1.702f), a), uop_mul(sg, uop_sub(ad_k(a, 1.0f), sg))));
+    gm_accum(m, a, uop_mul(g, d));
+}
+
+/** @brief d(leaky_relu): 1 if x>0, else slope. */
+static void vjp_leaky_relu(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    ClampParams* cp = (ClampParams*)nd->params;
+    float slope     = cp ? cp->min_val : 0.01f;
+    Tensor* pos     = uop_cmpgt(a, ad_k(a, 0.0f));
+    Tensor* neg     = uop_sub(ad_k(a, 1.0f), pos);
+    Tensor* d       = uop_add(pos, uop_mul(neg, ad_k(a, slope)));
+    gm_accum(m, a, uop_mul(g, d));
+}
+
+/** @brief d(a/b): da = g/b, db = -g*out/b (kept for double-backward subgraphs). */
+static void vjp_div(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    gm_accum(m, a, unbroadcast(uop_div(g, b), a->shape, a->ndim));
+    gm_accum(m, b, unbroadcast(uop_neg(uop_div(uop_mul(g, nd->output), b)), b->shape, b->ndim));
+}
+
+/** @brief d(relu): grad passes where x >= 0. */
+static void vjp_relu(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_cmpge(a, ad_k(a, 0.0f))));
+}
+
+/** @brief d(minimum): grad to whichever operand is the smaller. */
+static void vjp_minimum(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    gm_accum(m, a, unbroadcast(uop_mul(g, uop_cmple(a, b)), a->shape, a->ndim));
+    gm_accum(m, b, unbroadcast(uop_mul(g, uop_cmpgt(a, b)), b->shape, b->ndim));
+}
+
+/** @brief d(triu/tril): masked entries contributed nothing. */
+static void vjp_tri(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    TriParams* tp = (TriParams*)nd->params;
+    int k         = tp ? tp->diagonal : 0;
+    gm_accum(m, a, nd->type == UOP_TRIU ? uop_triu(g, k) : uop_tril(g, k));
+}
+
 /* pm_gradient: each op's derivative is a rewrite rule dispatched through the
  * shared pattern matcher, not an array index. A rule pairs an op pattern
  * (matched via cml_pattern_match) with the VJP emitter above; the reverse pass
@@ -791,6 +863,16 @@ static void grad_pm_build(void) {
     grad_rule_register(UOP_LERP, vjp_lerp);
     grad_rule_register(UOP_PAD, vjp_pad);
     grad_rule_register(UOP_SHRINK, vjp_shrink);
+    grad_rule_register(UOP_HARD_SIGMOID, vjp_hard_sigmoid);
+    grad_rule_register(UOP_HARD_TANH, vjp_hard_tanh);
+    grad_rule_register(UOP_RELU6, vjp_relu6);
+    grad_rule_register(UOP_QUICK_GELU, vjp_quick_gelu);
+    grad_rule_register(UOP_LEAKY_RELU, vjp_leaky_relu);
+    grad_rule_register(UOP_DIV, vjp_div);
+    grad_rule_register(UOP_RELU, vjp_relu);
+    grad_rule_register(UOP_MINIMUM, vjp_minimum);
+    grad_rule_register(UOP_TRIU, vjp_tri);
+    grad_rule_register(UOP_TRIL, vjp_tri);
     g_grad_pm_ready = true;
 }
 
@@ -1434,74 +1516,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
      * the eager versions: asin/acos at |x|=1 and acosh at x=1 have an
      * infinite derivative, and clamping after would already have produced
      * an inf to propagate. */
-    /* Saturating activations: the derivative is a constant inside the
-     * linear band and zero outside it, so the mask is built from the
-     * comparisons rather than from the (already clamped) output. */
-    case UOP_HARD_SIGMOID: /* 1/6 on (-3, 3), else 0 */
-        gm_accum(m, a,
-                 uop_mul(uop_mul(g, ad_k(a, 1.0f / 6.0f)),
-                         uop_mul(uop_cmpgt(a, ad_k(a, -3.0f)), uop_cmplt(a, ad_k(a, 3.0f)))));
-        break;
-    case UOP_HARD_TANH: /* 1 on (-1, 1), else 0 */
-        gm_accum(m, a,
-                 uop_mul(g, uop_mul(uop_cmpgt(a, ad_k(a, -1.0f)), uop_cmplt(a, ad_k(a, 1.0f)))));
-        break;
-    case UOP_RELU6: /* 1 on (0, 6), else 0 */
-        gm_accum(m, a,
-                 uop_mul(g, uop_mul(uop_cmpgt(a, ad_k(a, 0.0f)), uop_cmplt(a, ad_k(a, 6.0f)))));
-        break;
-    case UOP_QUICK_GELU: { /* x·s(1.702x): s + 1.702·x·s·(1-s) */
-        Tensor* sg = uop_sigmoid(uop_mul(a, ad_k(a, 1.702f)));
-        Tensor* d  = uop_add(
-            sg, uop_mul(uop_mul(ad_k(a, 1.702f), a), uop_mul(sg, uop_sub(ad_k(a, 1.0f), sg))));
-        gm_accum(m, a, uop_mul(g, d));
-        break;
-    }
-    case UOP_LEAKY_RELU: { /* 1 if x>0, else slope */
-        ClampParams* cp = (ClampParams*)nd->params;
-        float slope     = cp ? cp->min_val : 0.01f;
-        Tensor* pos     = uop_cmpgt(a, ad_k(a, 0.0f)); /* 1 where x>0 */
-        Tensor* neg     = uop_sub(ad_k(a, 1.0f), pos); /* 1 where x<=0 */
-        Tensor* d       = uop_add(pos, uop_mul(neg, ad_k(a, slope)));
-        gm_accum(m, a, uop_mul(g, d));
-        break;
-    }
-    /* Derivative is zero almost everywhere. Emitting *zeros* rather than
-     * nothing matters: returning no gradient leaves the upstream chain
-     * unwritten, so every parameter feeding a rounded value silently stops
-     * training. This terminates the chain instead of breaking it. */
-    /* ── Composite ops as direct VJPs ─────────────────────────────── */
-    /* VJP emission itself produces composites (a sigmoid inside
-     * quick-gelu's derivative, a SUB inside a mask expression, …).
-     * Under double-backward those nodes are differentiated WITHOUT an
-     * intervening decompose pass (re-lowering backward nodes corrupts
-     * them), so the composites that actually occur inside first-order
-     * backward subgraphs need their own rules here. */
-    case UOP_DIV:
-        /* out = a/b: da = g/b, db = -g·out/b */
-        gm_accum(m, a, unbroadcast(uop_div(g, b), a->shape, a->ndim));
-        gm_accum(m, b, unbroadcast(uop_neg(uop_div(uop_mul(g, out), b)), b->shape, b->ndim));
-        break;
-    case UOP_RELU: {
-        Tensor* zero = ad_k(a, 0.0f);
-        gm_accum(m, a, uop_mul(g, uop_cmpge(a, zero)));
-        break;
-    }
-    case UOP_MINIMUM: {
-        Tensor* ma = uop_cmple(a, b); /* 1 where a<=b */
-        Tensor* mb = uop_cmpgt(a, b); /* 1 where a>b */
-        gm_accum(m, a, unbroadcast(uop_mul(g, ma), a->shape, a->ndim));
-        gm_accum(m, b, unbroadcast(uop_mul(g, mb), b->shape, b->ndim));
-        break;
-    }
-    /* ── Structural / masking ops ─────────────────────────────────── */
-    case UOP_TRIU:
-    case UOP_TRIL: { /* masked entries contributed nothing */
-        TriParams* tp = (TriParams*)nd->params;
-        int k         = tp ? tp->diagonal : 0;
-        gm_accum(m, a, nd->type == UOP_TRIU ? uop_triu(g, k) : uop_tril(g, k));
-        break;
-    }
     /* ROLL, FLIP, FLATTEN, UNFLATTEN, MASKED_FILL now dispatch through pm_gradient. */
     /* ── Reductions ───────────────────────────────────────────────── */
     case UOP_PROD: { /* d/dx_i prod = prod / x_i */
