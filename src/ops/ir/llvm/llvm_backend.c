@@ -2202,7 +2202,12 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         s0 = (int64_t)out->numel;
         s1 = (int64_t)inp->shape[inp->ndim - 1];
     } else if (type == UOP_PERMUTE) {
-        if (node->num_inputs < 1 || !node->inputs[0]->data || node->inputs[0]->ndim != 2)
+        /* build_permute_2d always transposes, so only take the JIT path for the
+         * real 2D transpose [1,0]. Identity and any other permute fall back to
+         * the general CPU kernel, which honors the permutation. */
+        PermuteParams* _pp = (PermuteParams*)node->params;
+        if (node->num_inputs < 1 || !node->inputs[0]->data || node->inputs[0]->ndim != 2 || !_pp ||
+            !_pp->perm || _pp->num_dims != 2 || _pp->perm[0] != 1 || _pp->perm[1] != 0)
             return cpu_execute_node(node);
         s0 = (int64_t)node->inputs[0]->shape[0];
         s1 = (int64_t)node->inputs[0]->shape[1];

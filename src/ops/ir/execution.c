@@ -3485,17 +3485,25 @@ not_empty_reduction:;
             break;
         }
         float* in_data_perm = (float*)in->data;
+        PermuteParams* pp   = (PermuteParams*)node->params;
 
-        // 2D transpose fast path (cache-blocked SIMD).
-        if (in->ndim == 2) {
-            simd_transpose_f32(in_data_perm, out_data, in->shape[0], in->shape[1]);
-            break;
+        // 2D fast path: [1,0] is a transpose (cache-blocked SIMD); [0,1] is the
+        // identity, a plain copy. The transpose kernel ignores perm, so it must
+        // only run for the real transpose, not for an identity permute.
+        if (in->ndim == 2 && pp && pp->perm) {
+            if (pp->perm[0] == 1 && pp->perm[1] == 0) {
+                simd_transpose_f32(in_data_perm, out_data, in->shape[0], in->shape[1]);
+                break;
+            }
+            if (pp->perm[0] == 0 && pp->perm[1] == 1) {
+                memcpy(out_data, in_data_perm, out->numel * sizeof(float));
+                break;
+            }
         }
 
         // General N-D permute: out_shape[i] = in_shape[perm[i]], so for each
         // output element, in_coord[perm[i]] = out_coord[i].
-        PermuteParams* pp = (PermuteParams*)node->params;
-        int nd            = in->ndim;
+        int nd = in->ndim;
         if (!pp || !pp->perm || nd > 16) {
             LOG_WARNING("CPU fallback: UOP_PERMUTE bad params (ndim=%d)", nd);
             for (size_t i = 0; i < out->numel; i++)
