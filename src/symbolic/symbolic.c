@@ -454,6 +454,16 @@ SymExpr* sym_simplify(SymExpr* e) {
     }
     out->binop.left  = left; // already retained via sym_simplify
     out->binop.right = right;
+
+    // General bound-collapse: a single-point interval is a constant.
+    int64_t lo = sym_expr_min(out), hi = sym_expr_max(out);
+    if (lo == hi && lo != INT64_MIN && lo != INT64_MAX) {
+        SymExpr* folded = sym_const(lo);
+        if (folded) {
+            sym_expr_release(out);
+            return folded;
+        }
+    }
     return out;
 }
 

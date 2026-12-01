@@ -420,6 +420,25 @@ static void test_simplify_mod_one(void) {
     PASS();
 }
 
+static void test_simplify_bound_collapse(void) {
+    TEST(simplify_bound_collapse);
+    /* n is pinned to a single value [7,7]; n*2 has interval [14,14] so the whole
+     * expression collapses to the constant 14 even though neither child is a
+     * constant node. */
+    SymExpr* n   = sym_var("n", 7, 7);
+    SymExpr* two = sym_const(2);
+    SymExpr* e   = sym_mul(n, two);
+    SymExpr* s   = sym_simplify(e);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(s->type, SYM_CONST);
+    ASSERT_EQ(s->const_val, 14);
+    sym_expr_release(n);
+    sym_expr_release(two);
+    sym_expr_release(e);
+    sym_expr_release(s);
+    PASS();
+}
+
 static void test_simplify_nested(void) {
     TEST(simplify_nested);
     // (x + 0) * 1 should simplify to x
@@ -633,6 +652,7 @@ int main(void) {
     test_simplify_mul_zero();
     test_simplify_div_one();
     test_simplify_mod_one();
+    test_simplify_bound_collapse();
     test_simplify_nested();
 
     test_to_string();
