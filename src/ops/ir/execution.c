@@ -2866,6 +2866,7 @@ static void col_mul(const float* a, const float* b, float* o, size_t rows, size_
 static float ba_add(float x, float y) { return x + y; }
 static float ba_sub(float x, float y) { return x - y; }
 static float ba_mul(float x, float y) { return x * y; }
+static float ba_div(float x, float y) { return x / y; }
 
 typedef struct {
     int op;
@@ -2879,6 +2880,7 @@ static const BinaryActEntry BINARY_ACTS[] = {
     {UOP_ADD, simd_add_f32_parallel, simd_add_f32, col_add, ba_add},
     {UOP_SUB, simd_sub_f32_parallel, simd_sub_f32, col_sub, ba_sub},
     {UOP_MUL, simd_mul_f32_parallel, simd_mul_f32, col_mul, ba_mul},
+    {UOP_DIV, simd_div_f32_parallel, NULL, NULL, ba_div}, /* no 2-D broadcast fast path */
     {0, NULL, NULL, NULL, NULL},
 };
 
@@ -2905,7 +2907,9 @@ static int try_binary_act(struct IRNode* node, Tensor* out, float* out_data, con
             return 1;
         }
         size_t rows, cols;
-        int bcast = _detect_broadcast_2d(node->inputs[0], node->inputs[1], out, &rows, &cols);
+        int bcast = (e->row && e->col)
+                        ? _detect_broadcast_2d(node->inputs[0], node->inputs[1], out, &rows, &cols)
+                        : 0;
         if (bcast == 1)
             for (size_t r = 0; r < rows; r++)
                 e->row(in1_data + r * cols, in2_data, out_data + r * cols, cols);
@@ -3189,22 +3193,9 @@ not_empty_reduction:;
     case UOP_ADD:
     case UOP_SUB:
     case UOP_MUL:
+    case UOP_DIV:
         if (!try_binary_act(node, out, out_data, in1_data, in2_data, in1_numel, in2_numel))
             return -1;
-        break;
-
-    case UOP_DIV:
-        if (!in1_data || !in2_data)
-            return -1;
-        if (in1_numel == in2_numel && in1_numel == out->numel) {
-            simd_div_f32_parallel(in1_data, in2_data, out_data, out->numel);
-        } else {
-            for (size_t i = 0; i < out->numel; i++) {
-                size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-                size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-                out_data[i] = in1_data[i1] / in2_data[i2];
-            }
-        }
         break;
 
     /* Elementwise-unary f32 ops dispatch through the UNARY_ACTS handler table. */
