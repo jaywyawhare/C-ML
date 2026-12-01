@@ -6575,9 +6575,115 @@ void cml_cpu_execute_cache_reset(void) {
     g_cpu_exec_last_plan = NULL;
 }
 
+/* Lowered execution program: the ordered list of steps to run. Building it is
+ * the LOWER phase; cml_run_program is the RUN phase -- CPU execution is now
+ * explicitly lower-then-run rather than an inline graph walk. Each step is a
+ * node for now; kernel-descriptor lowering (a compiled kernel per step) attaches
+ * to this structure in later increments without touching the run loop's shape. */
+typedef struct {
+    struct IRNode** steps;
+    size_t num_steps;
+} CMLExecProgram;
+
+/**
+ * @brief Free a lowered program's step array.
+ * @param p CMLExecProgram* program to release
+ * @return void
+ */
+static void exec_program_free(CMLExecProgram* p) {
+    if (p && p->steps)
+        cml_free(p->steps);
+    if (p) {
+        p->steps     = NULL;
+        p->num_steps = 0;
+    }
+}
+
+/**
+ * @brief LOWER: collect the graph's nodes into an ordered execution program.
+ * @param ir CMLGraph_t decomposed graph
+ * @param out CMLExecProgram* program to fill
+ * @return int 0 on success, -1 on allocation failure
+ */
+static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
+    size_t n = 0;
+    for (struct IRNode* p = ir->head; p; p = p->next)
+        n++;
+    out->steps     = n ? (struct IRNode**)cml_malloc(n * sizeof(struct IRNode*)) : NULL;
+    out->num_steps = 0;
+    if (n && !out->steps)
+        return -1;
+    for (struct IRNode* p = ir->head; p; p = p->next)
+        out->steps[out->num_steps++] = p;
+    return 0;
+}
+
+/**
+ * @brief RUN: execute each step of a lowered program (Vulkan/JIT/CPU dispatch).
+ * @param prog const CMLExecProgram* lowered program
+ * @return int 0 (per-node failures are logged, matching the interpreter)
+ */
+static int cml_run_program(const CMLExecProgram* prog) {
+#ifdef CML_HAS_LLVM_BACKEND
+    /* Default path: JIT each node (shape-specialized SIMD), interpreter fallback. */
+    CMLLLVMBackend* jit = cml_ir_use_jit() ? cml_get_llvm_backend() : NULL;
+#endif
+    for (size_t i = 0; i < prog->num_steps; i++) {
+        struct IRNode* node = prog->steps[i];
+
+        // Skip nodes that have already been executed and still have valid output
+        if (node->is_executed && node->output && node->output->is_executed)
+            continue;
+
+        // Skip nodes whose output tensor has been freed (output == NULL)
+        if (!node->output)
+            continue;
+
+        /* Flamegraph: bracket this node's dispatch at fused-kernel granularity
+         * (a fused chain is a single node here). Opt-in via FLAMEGRAPH, PROFILE or
+         * VIZ; the check is a few flag-registry reads, so the off-path cost is ~nil.
+         * GPU-path nodes take their own `continue` above and aren't timed in this slice. */
+        const int _flame       = cml_flame_enabled();
+        const double _flame_t0 = _flame ? cml_monotonic_ms() : 0.0;
+
+        int _rc;
+#ifdef CML_HAS_VULKAN
+        /* GPU path (opt-in): dispatch supported nodes to Vulkan; on any miss
+         * (unsupported op/dtype or no device) fall through to JIT/CPU. */
+        if (cml_ir_use_vulkan()) {
+            CMLVulkanBackend* vk = cml_vulkan_get_backend();
+            if (vk && cml_vulkan_execute_node(vk, node) == 0) {
+                node->is_executed         = true;
+                node->output->is_executed = true;
+                g_total_nodes_executed++;
+                continue;
+            }
+        }
+#endif
+#ifdef CML_HAS_LLVM_BACKEND
+        if (jit) {
+            _rc = cml_llvm_execute_node(jit, node);
+            if (_rc != 0)
+                _rc = cpu_execute_node(node); /* interpreter fallback */
+        } else {
+            _rc = cpu_execute_node(node);
+        }
+#else
+        _rc = cpu_execute_node(node);
+#endif
+        if (_rc != 0) {
+            LOG_WARNING("CPU fallback: failed to execute node");
+        }
+        if (_flame)
+            cml_flame_record(node, cml_monotonic_ms() - _flame_t0);
+        g_total_nodes_executed++;
+    }
+    return 0;
+}
+
 // Non-static to allow use from dispatch layer
 /**
- * CPU interpreter driver: decompose, reuse cached per-graph buffers, and execute every node.
+ * CPU driver: decompose, reuse cached per-graph buffers, then lower-then-run.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -6633,67 +6739,12 @@ int cpu_execute_ir(CMLGraph_t ir) {
         }
     }
 
-#ifdef CML_HAS_LLVM_BACKEND
-    /* Default path: JIT each node (shape-specialized SIMD), interpreter fallback. */
-    CMLLLVMBackend* jit = cml_ir_use_jit() ? cml_get_llvm_backend() : NULL;
-#endif
-
-    struct IRNode* node = ir->head;
-    while (node) {
-        // Skip nodes that have already been executed and still have valid output
-        if (node->is_executed && node->output && node->output->is_executed) {
-            node = node->next;
-            continue;
-        }
-
-        // Skip nodes whose output tensor has been freed (output == NULL)
-        if (!node->output) {
-            node = node->next;
-            continue;
-        }
-
-        /* Flamegraph: bracket this node's dispatch at fused-kernel granularity
-         * (a fused chain is a single node here). Opt-in via FLAMEGRAPH, PROFILE or
-         * VIZ; the check is a few flag-registry reads, so the off-path cost is ~nil.
-         * GPU-path nodes take their own `continue` above and aren't timed in this slice. */
-        const int _flame       = cml_flame_enabled();
-        const double _flame_t0 = _flame ? cml_monotonic_ms() : 0.0;
-
-        int _rc;
-#ifdef CML_HAS_VULKAN
-        /* GPU path (opt-in): dispatch supported nodes to Vulkan; on any miss
-         * (unsupported op/dtype or no device) fall through to JIT/CPU. */
-        if (cml_ir_use_vulkan()) {
-            CMLVulkanBackend* vk = cml_vulkan_get_backend();
-            if (vk && cml_vulkan_execute_node(vk, node) == 0) {
-                node->is_executed         = true;
-                node->output->is_executed = true;
-                g_total_nodes_executed++;
-                node = node->next;
-                continue;
-            }
-        }
-#endif
-#ifdef CML_HAS_LLVM_BACKEND
-        if (jit) {
-            _rc = cml_llvm_execute_node(jit, node);
-            if (_rc != 0)
-                _rc = cpu_execute_node(node); /* interpreter fallback */
-        } else {
-            _rc = cpu_execute_node(node);
-        }
-#else
-        _rc = cpu_execute_node(node);
-#endif
-        if (_rc != 0) {
-            LOG_WARNING("CPU fallback: failed to execute node");
-        }
-        if (_flame)
-            cml_flame_record(node, cml_monotonic_ms() - _flame_t0);
-        g_total_nodes_executed++;
-
-        node = node->next;
-    }
+    /* Lower-then-run: build the ordered execution program, then run it. */
+    CMLExecProgram prog = {0};
+    if (cml_lower_to_program(ir, &prog) != 0)
+        return -1;
+    cml_run_program(&prog);
+    exec_program_free(&prog);
 
     /* Cache miss (or invalidated plan): create plan and cache it */
     if (cache && (!plan || !plan->valid)) {
