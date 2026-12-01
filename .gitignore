@@ -170,6 +170,7 @@ data/
 graph.json
 graph_*.json
 kernels.json
+rewrites.json
 model_architecture.json
 training.json
 flamegraph.json
