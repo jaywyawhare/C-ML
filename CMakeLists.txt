@@ -434,6 +434,7 @@ endif()
 
 list(APPEND OPS_SOURCES src/ops/ir/gpu/webgpu_backend.c)
 list(APPEND OPS_SOURCES src/ops/ir/gpu/lds_tiling.c)
+list(APPEND OPS_SOURCES src/ops/ir/scope.c)
 
 list(APPEND OPS_SOURCES
     src/ops/ir/gpu/vulkan_backend.c
