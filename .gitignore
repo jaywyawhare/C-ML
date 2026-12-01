@@ -188,3 +188,6 @@ python/cml/viz/static/assets/**
 # Python egg and build artifacts (specific to python/ directory)
 python/*.egg-info/
 python/*.egg
+
+# Per-machine speed-tracking history (scripts/speed_track.sh)
+benchmarks/speed_history.jsonl
