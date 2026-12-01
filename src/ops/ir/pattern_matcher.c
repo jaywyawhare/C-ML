@@ -357,6 +357,7 @@ int cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iterations
     /* Fallback: linear matching */
     int max_iter       = (max_iterations > 0) ? max_iterations : CML_REWRITE_DEFAULT_MAX_ITER;
     int total_rewrites = 0;
+    bool converged     = false;
 
     for (int iter = 0; iter < max_iter; iter++) {
         int rewrites_this_pass = 0;
@@ -388,9 +389,15 @@ int cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iterations
         total_rewrites += rewrites_this_pass;
 
         if (rewrites_this_pass == 0) {
+            converged = true;
             break;
         }
     }
+
+    if (!converged)
+        LOG_WARNING("rewrite stalled: no fixed point after %d iterations (%d rewrites); rule set "
+                    "may be oscillating",
+                    max_iter, total_rewrites);
 
     return total_rewrites;
 }
