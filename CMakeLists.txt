@@ -461,7 +461,6 @@ list(APPEND OPS_SOURCES src/ops/ir/spec.c src/ops/ir/late_passes.c)
 list(APPEND OPS_SOURCES
     src/ops/ir/validate.c
     src/ops/ir/viz_server.c
-    src/ops/ir/schedule_indexing.c
     src/ops/ir/schedule_multi.c
     src/ops/ir/schedule_allreduce.c
 )
@@ -485,7 +484,6 @@ set(TENSOR_SOURCES
     src/tensor/image_dtype.c
     src/tensor/shard.c
     src/tensor/tensor_hash.c
-    src/tensor/shape_tracker.c
     src/tensor/dtype_vec.c
     src/tensor/realize.c
     src/tensor/complex.c
