@@ -769,6 +769,84 @@ static void vjp_tri(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
     gm_accum(m, a, nd->type == UOP_TRIU ? uop_triu(g, k) : uop_tril(g, k));
 }
 
+/** @brief d(sum): broadcast the gradient back to the reduced input's shape. */
+static void vjp_sum(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    ReduceParams* rp = (ReduceParams*)nd->params;
+    int ks[16];
+    for (int d = 0; d < a->ndim; d++)
+        ks[d] = a->shape[d];
+    if (rp && rp->dims && rp->num_dims > 0)
+        for (int k = 0; k < rp->num_dims; k++) {
+            int d = rp->dims[k];
+            if (d < 0)
+                d += a->ndim;
+            if (d >= 0 && d < a->ndim)
+                ks[d] = 1;
+        }
+    else
+        for (int d = 0; d < a->ndim; d++)
+            ks[d] = 1;
+    Tensor* gk = ad_reshape(g, ks, a->ndim);
+    gm_accum(m, a, ad_expand(gk, a->shape, a->ndim));
+}
+
+/** @brief d(permute): apply the inverse permutation to the gradient. */
+static void vjp_permute(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    PermuteParams* pp = (PermuteParams*)nd->params;
+    int inv[16];
+    if (pp && pp->perm) {
+        for (int d = 0; d < pp->num_dims; d++)
+            inv[pp->perm[d]] = d;
+        gm_accum(m, a, ad_permute(g, inv, pp->num_dims));
+    }
+}
+
+/** @brief d(expand): sum the broadcast copies back to the input shape. */
+static void vjp_expand(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, unbroadcast(g, a->shape, a->ndim));
+}
+
+/** @brief d(unfold): dX = fold(g), scattering windows back. */
+static void vjp_unfold(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    UnfoldParams* up = (UnfoldParams*)nd->params;
+    if (up)
+        gm_accum(m, a, uop_fold(g, up->kernel_size, up->stride, a->shape[a->ndim - 1]));
+}
+
+/** @brief d(fold): dX = unfold(g), the adjoint. */
+static void vjp_fold(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    FoldParams* fp = (FoldParams*)nd->params;
+    if (fp)
+        gm_accum(m, a, uop_unfold(g, fp->kernel_size, fp->stride));
+}
+
+/** @brief d(im2col): dX = col2im(g), scattering windows back. */
+static void vjp_im2col(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Im2colParams* ip = (Im2colParams*)nd->params;
+    if (ip && a->ndim == 4) {
+        Col2imParams cp = {ip->kh, ip->kw, ip->sh,      ip->sw,      ip->ph,     ip->pw,
+                           ip->dh, ip->dw, a->shape[1], a->shape[2], a->shape[3]};
+        gm_accum(m, a, uop_col2im(g, &cp));
+    }
+}
+
+/** @brief d(col2im): dX = im2col(g), the adjoint. */
+static void vjp_col2im(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Col2imParams* cp = (Col2imParams*)nd->params;
+    if (cp) {
+        Im2colParams ip = {cp->kh, cp->kw, cp->sh, cp->sw, cp->ph, cp->pw, cp->dh, cp->dw};
+        gm_accum(m, a, uop_im2col(g, &ip));
+    }
+}
+
 /* pm_gradient: each op's derivative is a rewrite rule dispatched through the
  * shared pattern matcher, not an array index. A rule pairs an op pattern
  * (matched via cml_pattern_match) with the VJP emitter above; the reverse pass
@@ -873,6 +951,14 @@ static void grad_pm_build(void) {
     grad_rule_register(UOP_MINIMUM, vjp_minimum);
     grad_rule_register(UOP_TRIU, vjp_tri);
     grad_rule_register(UOP_TRIL, vjp_tri);
+    grad_rule_register(UOP_SUM, vjp_sum);
+    grad_rule_register(UOP_RESHAPE, vjp_reshape_like);
+    grad_rule_register(UOP_PERMUTE, vjp_permute);
+    grad_rule_register(UOP_EXPAND, vjp_expand);
+    grad_rule_register(UOP_UNFOLD, vjp_unfold);
+    grad_rule_register(UOP_FOLD, vjp_fold);
+    grad_rule_register(UOP_IM2COL, vjp_im2col);
+    grad_rule_register(UOP_COL2IM, vjp_col2im);
     g_grad_pm_ready = true;
 }
 
@@ -1301,72 +1387,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         }
         if (dx)
             gm_accum(m, a, dx);
-        break;
-    }
-    case UOP_SUM: {
-        /* dX = broadcast(dOut) back to X's shape (via keepdim reshape) */
-        ReduceParams* rp = (ReduceParams*)nd->params;
-        int ks[16];
-        for (int d = 0; d < a->ndim; d++)
-            ks[d] = a->shape[d];
-        if (rp && rp->dims && rp->num_dims > 0)
-            for (int k = 0; k < rp->num_dims; k++) {
-                int d = rp->dims[k];
-                if (d < 0)
-                    d += a->ndim;
-                if (d >= 0 && d < a->ndim)
-                    ks[d] = 1;
-            }
-        else
-            for (int d = 0; d < a->ndim; d++)
-                ks[d] = 1;
-        Tensor* gk = ad_reshape(g, ks, a->ndim); /* to keepdim shape */
-        gm_accum(m, a, ad_expand(gk, a->shape, a->ndim));
-        break;
-    }
-    case UOP_RESHAPE:
-        gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
-        break;
-    case UOP_PERMUTE: {
-        PermuteParams* pp = (PermuteParams*)nd->params;
-        int inv[16];
-        if (pp && pp->perm) {
-            for (int d = 0; d < pp->num_dims; d++)
-                inv[pp->perm[d]] = d;
-            gm_accum(m, a, ad_permute(g, inv, pp->num_dims));
-        }
-        break;
-    }
-    case UOP_EXPAND:
-        gm_accum(m, a, unbroadcast(g, a->shape, a->ndim));
-        break;
-    case UOP_UNFOLD: { /* dX = fold(g) - scatter windows back */
-        UnfoldParams* up = (UnfoldParams*)nd->params;
-        if (up)
-            gm_accum(m, a, uop_fold(g, up->kernel_size, up->stride, a->shape[a->ndim - 1]));
-        break;
-    }
-    case UOP_FOLD: { /* dX = unfold(g) - the adjoint */
-        FoldParams* fp = (FoldParams*)nd->params;
-        if (fp)
-            gm_accum(m, a, uop_unfold(g, fp->kernel_size, fp->stride));
-        break;
-    }
-    case UOP_IM2COL: { /* dX = col2im(g) - scatter windows back */
-        Im2colParams* ip = (Im2colParams*)nd->params;
-        if (ip && a->ndim == 4) {
-            Col2imParams cp = {ip->kh, ip->kw, ip->sh,      ip->sw,      ip->ph,     ip->pw,
-                               ip->dh, ip->dw, a->shape[1], a->shape[2], a->shape[3]};
-            gm_accum(m, a, uop_col2im(g, &cp));
-        }
-        break;
-    }
-    case UOP_COL2IM: { /* dX = im2col(g) - the adjoint */
-        Col2imParams* cp = (Col2imParams*)nd->params;
-        if (cp) {
-            Im2colParams ip = {cp->kh, cp->kw, cp->sh, cp->sw, cp->ph, cp->pw, cp->dh, cp->dw};
-            gm_accum(m, a, uop_im2col(g, &ip));
-        }
         break;
     }
     case UOP_GATHER: { /* dInput = scatter_add(idx, g); idx no grad */
