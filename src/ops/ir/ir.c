@@ -1407,6 +1407,22 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
         return -1;
     }
 
+    /* Canonicalize commutative operand order so a+b and b+a intern to one node.
+     * Safe only for truly symmetric elementwise ops (add/mul): the result,
+     * broadcast shape, and per-input gradients are order-independent. The sort
+     * key is the producer node's pointer (leaf tensors by their own pointer). */
+    if ((type == UOP_ADD || type == UOP_MUL) && num_inputs == 2 && inputs[0] && inputs[1]) {
+        const void* k0 =
+            inputs[0]->ir_node ? (const void*)inputs[0]->ir_node : (const void*)inputs[0];
+        const void* k1 =
+            inputs[1]->ir_node ? (const void*)inputs[1]->ir_node : (const void*)inputs[1];
+        if ((uintptr_t)k1 < (uintptr_t)k0) {
+            Tensor* tmp = inputs[0];
+            inputs[0]   = inputs[1];
+            inputs[1]   = tmp;
+        }
+    }
+
     if (ir->intern_table && num_inputs >= 0) {
         /* CSE: parameterized movement/reduce ops intern when their params
            serialize (cml_node_params_serialize); other param ops and zero-input

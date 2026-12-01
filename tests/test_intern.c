@@ -248,6 +248,23 @@ static int test_param_cse_dedup(void) {
     return ok;
 }
 
+static int test_commutative_cse(void) {
+    cml_reset_ir_context();
+    float d1[4] = {1, 2, 3, 4}, d2[4] = {5, 6, 7, 8};
+    int sh[1]  = {4};
+    Tensor* a  = cml_tensor(d1, sh, 1, NULL);
+    Tensor* b  = cml_tensor(d2, sh, 1, NULL);
+    Tensor* ab = cml_add(a, b);
+    Tensor* ba = cml_add(b, a); /* canonicalized -> same node as a+b */
+    int ok     = ab && ba && ab->ir_node && ab->ir_node == ba->ir_node;
+    tensor_free(ab);
+    tensor_free(ba);
+    tensor_free(a);
+    tensor_free(b);
+    cml_reset_ir_context();
+    return ok;
+}
+
 int main(void) {
     printf("test_intern\n\n");
 
@@ -265,6 +282,7 @@ int main(void) {
     TEST(node_has_hash);
     TEST(ref_count_on_graph_free);
     TEST(param_cse_dedup);
+    TEST(commutative_cse);
 
     return TEST_SUMMARY();
 }
