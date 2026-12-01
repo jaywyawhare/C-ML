@@ -170,11 +170,14 @@ static int is_movement_uop_fe(int type) {
            type == UOP_FLIP;
 }
 
-/** Whether CML_ST_FUSE routes a movement input through the ShapeTracker. */
+/** Whether to route a movement input through the ShapeTracker. On by default;
+ * opt out with CML_ST_FUSE=0. */
 static int fe_st_fuse_enabled(void) {
     static int e = -1;
-    if (e < 0)
-        e = getenv("CML_ST_FUSE") ? 1 : 0;
+    if (e < 0) {
+        const char* v = getenv("CML_ST_FUSE");
+        e             = (v && v[0] == '0') ? 0 : 1;
+    }
     return e;
 }
 
