@@ -2047,6 +2047,10 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         if (!fp || fp->num_steps <= 0 || fp->num_steps > 256 || node->num_inputs < 0 ||
             node->num_inputs > 32)
             return cpu_execute_node(node);
+        /* Movement-fused inputs (in_index) are gathered by the interpreter kernel;
+         * this JIT codegen reads inputs contiguously, so defer to the interpreter. */
+        if (fp->in_index)
+            return cpu_execute_node(node);
         int64_t in_numel[32];
         for (int k = 0; k < node->num_inputs; k++) {
             Tensor* it = node->inputs[k];

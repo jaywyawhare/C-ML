@@ -732,6 +732,11 @@ void cml_ir_free_node_params(struct IRNode* node) {
             cml_free(p->b);
             cml_free(p->c);
             cml_free(p->konst);
+            if (p->in_index) {
+                for (int i = 0; i < p->num_in; i++)
+                    cml_free(p->in_index[i]);
+                cml_free(p->in_index);
+            }
             cml_free(p);
         }
         break;

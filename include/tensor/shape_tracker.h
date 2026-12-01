@@ -65,6 +65,8 @@ int shape_tracker_simplify(ShapeTracker* st);
 
 int shape_tracker_gather(const ShapeTracker* st, const float* base, float* out);
 
+int shape_tracker_offsets(const ShapeTracker* st, int64_t* out);
+
 bool shape_tracker_is_contiguous(const ShapeTracker* st);
 
 void shape_tracker_print(const ShapeTracker* st);

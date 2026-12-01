@@ -1632,11 +1632,25 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
  */
 static inline const float* fused_operand_block(int ref, const float* const* ind,
                                                const size_t* innum, const float* tmp, size_t i0,
-                                               int bs, float* splat) {
+                                               int bs, float* splat, int64_t* const* in_index) {
     if (ref == FUSED_UNUSED_REF)
         return NULL;
     if (ref < 0)
         return tmp + (size_t)(-ref - 1) * FE_BLK;
+    /* Movement-fused input: gather the base through the precomputed offset map
+     * so this kernel reads the movement's view without it being materialized. */
+    if (in_index && in_index[ref]) {
+        const float* b     = ind[ref];
+        const int64_t* idx = in_index[ref];
+        if (!b) {
+            for (int j = 0; j < bs; j++)
+                splat[j] = 0.0f;
+            return splat;
+        }
+        for (int j = 0; j < bs; j++)
+            splat[j] = b[idx[i0 + (size_t)j]];
+        return splat;
+    }
     const float* d = ind[ref];
     size_t n       = innum[ref];
     if (!d || n == 0) {
@@ -6378,9 +6392,12 @@ not_empty_reduction:;
         for (size_t i0 = 0; i0 < total; i0 += FE_BLK) {
             int bs = (int)((total - i0) < FE_BLK ? (total - i0) : (size_t)FE_BLK);
             for (int s = 0; s < ns; s++) {
-                const float* pa = fused_operand_block(fp->a[s], ind, innum, tmp, i0, bs, sa);
-                const float* pb = fused_operand_block(fp->b[s], ind, innum, tmp, i0, bs, sb);
-                const float* pc = fused_operand_block(fp->c[s], ind, innum, tmp, i0, bs, sc);
+                const float* pa =
+                    fused_operand_block(fp->a[s], ind, innum, tmp, i0, bs, sa, fp->in_index);
+                const float* pb =
+                    fused_operand_block(fp->b[s], ind, innum, tmp, i0, bs, sb, fp->in_index);
+                const float* pc =
+                    fused_operand_block(fp->c[s], ind, innum, tmp, i0, bs, sc, fp->in_index);
                 /* last step writes straight to the output; earlier steps to tmp */
                 float* dst = (s == ns - 1) ? (out_data + i0) : (tmp + (size_t)s * FE_BLK);
                 fused_eval_block(fp->op[s], pa, pb, pc, fp->konst[s], dst, bs);

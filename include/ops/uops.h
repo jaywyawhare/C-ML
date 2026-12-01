@@ -1170,6 +1170,13 @@ typedef struct {
     int* b;       // second operand ref (binary), or unused
     int* c;       // third operand ref (WHERE=cond,then,else -> a,b,c), or unused
     float* konst; // constant per step (FILL); ignored otherwise
+    /* Movement fusion (CML_ST_FUSE): when external input k is a single movement
+     * op (permute/reshape/expand/shrink/flip) over a contiguous base, inputs[k]
+     * is replaced by that base and in_index[k] holds the per-output-element base
+     * offset so the kernel reads the movement input without materializing it.
+     * in_index is NULL (or in_index[k] NULL) for a normal contiguous input. */
+    int num_in;
+    int64_t** in_index;
 } FusedElementwiseParams;
 
 /* Matmul epilogue fusion: a FusedElementwiseParams stored on a UOP_MATMUL node's

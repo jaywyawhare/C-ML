@@ -17,6 +17,7 @@
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "tensor/tensor.h"
+#include "tensor/shape_tracker.h"
 #include "core/logging.h"
 #include "core/cml_flags.h"
 #include <stdio.h>
@@ -156,6 +157,115 @@ static __thread int g_fe_allow_grad = 0;
  * @return (void)
  */
 void cml_ir_fuse_set_allow_grad(int on) { g_fe_allow_grad = on ? 1 : 0; }
+
+#define FE_ST_MAXDIM 16
+
+/* Count of movement inputs fused into an elementwise kernel; lets tests confirm
+ * the CML_ST_FUSE path engaged. */
+long cml_st_fuse_hits = 0;
+
+/** True for the pure-view movement ops the ShapeTracker can fuse. */
+static int is_movement_uop_fe(int type) {
+    return type == UOP_RESHAPE || type == UOP_PERMUTE || type == UOP_EXPAND || type == UOP_SHRINK ||
+           type == UOP_FLIP;
+}
+
+/** Whether CML_ST_FUSE routes a movement input through the ShapeTracker. */
+static int fe_st_fuse_enabled(void) {
+    static int e = -1;
+    if (e < 0)
+        e = getenv("CML_ST_FUSE") ? 1 : 0;
+    return e;
+}
+
+/** Apply one movement node's op to a tracker. 1 on success, 0 if unsupported. */
+static int fe_apply_movement(ShapeTracker* st, struct IRNode* mv) {
+    int nd = shape_tracker_ndim(st);
+    if (nd <= 0 || nd > FE_ST_MAXDIM)
+        return 0;
+    switch (mv->type) {
+    case UOP_RESHAPE: {
+        ShapeParams* p = (ShapeParams*)mv->params;
+        return p && shape_tracker_reshape(st, p->new_shape, p->new_ndim) == 0;
+    }
+    case UOP_PERMUTE: {
+        PermuteParams* p = (PermuteParams*)mv->params;
+        return p && p->num_dims == nd && shape_tracker_permute(st, p->perm) == 0;
+    }
+    case UOP_EXPAND: {
+        ShapeParams* p = (ShapeParams*)mv->params;
+        return p && shape_tracker_expand(st, p->new_shape, p->new_ndim) == 0;
+    }
+    case UOP_SHRINK: {
+        ShrinkParams* p = (ShrinkParams*)mv->params;
+        if (!p || p->num_dims != nd)
+            return 0;
+        int64_t b[FE_ST_MAXDIM], e[FE_ST_MAXDIM];
+        for (int i = 0; i < nd; ++i) {
+            b[i] = p->starts[i];
+            e[i] = p->ends[i];
+        }
+        return shape_tracker_shrink(st, b, e) == 0;
+    }
+    case UOP_FLIP: {
+        FlipParams* p = (FlipParams*)mv->params;
+        if (!p || p->dim < 0 || p->dim >= nd)
+            return 0;
+        bool fl[FE_ST_MAXDIM] = {0};
+        fl[p->dim]            = true;
+        return shape_tracker_flip(st, fl) == 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+/**
+ * If `in` is the output of a single pure-view movement op over a contiguous
+ * float32 base, build the per-output-element base offset map and return the base
+ * so a fused kernel can read the movement input without materializing it. Masked
+ * movements (pad) and non-contiguous bases are declined. Returns 1 on success.
+ * @param in (Tensor*)
+ * @param onumel (int64_t)
+ * @param base_out (Tensor**)
+ * @param idx_out (int64_t**)
+ * @return (int)
+ */
+static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out,
+                                   int64_t** idx_out) {
+    if (!fe_st_fuse_enabled() || !in || !in->ir_node)
+        return 0;
+    struct IRNode* mv = (struct IRNode*)in->ir_node;
+    if (!is_movement_uop_fe(mv->type) || !mv->inputs || mv->num_inputs < 1)
+        return 0;
+    Tensor* base = mv->inputs[0];
+    if (!base || !base->shape || base->dtype != DTYPE_FLOAT32 || !base->is_contiguous ||
+        base->storage_offset != 0 || base->ndim <= 0 || base->ndim > FE_ST_MAXDIM)
+        return 0;
+
+    ShapeTracker* st = shape_tracker_create(base->shape, base->ndim);
+    if (!st)
+        return 0;
+    if (!fe_apply_movement(st, mv) || shape_tracker_numel(st) != onumel) {
+        shape_tracker_free(st);
+        return 0;
+    }
+    int64_t* idx = cml_malloc((size_t)onumel * sizeof(int64_t));
+    if (!idx || shape_tracker_offsets(st, idx) != 0) {
+        cml_free(idx);
+        shape_tracker_free(st);
+        return 0;
+    }
+    shape_tracker_free(st);
+    for (int64_t i = 0; i < onumel; ++i)
+        if (idx[i] < 0 || idx[i] >= (int64_t)base->numel) { /* masked or out of range */
+            cml_free(idx);
+            return 0;
+        }
+    *base_out = base;
+    *idx_out  = idx;
+    return 1;
+}
 
 /**
  * Collapse maximal single-use, same-shape f32 elementwise trees into UOP_FUSED_ELEMENTWISE
@@ -385,6 +495,8 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
         fp->b         = bb;
         fp->c         = cc;
         fp->konst     = kk;
+        fp->num_in    = 0;
+        fp->in_index  = NULL;
 
         /* Create the fused node (not yet linked) with external inputs. */
         struct IRNode* fnode = cml_calloc(1, sizeof(struct IRNode));
@@ -420,6 +532,37 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
             fnode->inputs[e] = ext[e];
             if (fnode->input_names && ext_name[e])
                 fnode->input_names[e] = cml_strdup(ext_name[e]);
+        }
+        /* Movement fusion: redirect any external input that is a single movement
+         * op over a contiguous base to that base, reading it through a per-element
+         * offset map so the movement never materializes for this kernel. A fused
+         * movement whose output is single-use (consumed only by this group) is
+         * then dead and removed with the members below. */
+        struct IRNode* dead_mv[32];
+        int ndead = 0;
+        if (fe_st_fuse_enabled()) {
+            for (int e = 0; e < num_ext; e++) {
+                Tensor* mv_out         = fnode->inputs[e];
+                struct IRNode* mv_prod = (mv_out ? (struct IRNode*)mv_out->ir_node : NULL);
+                Tensor* base           = NULL;
+                int64_t* idx           = NULL;
+                if (fe_build_movement_index(mv_out, (int64_t)onumel, &base, &idx)) {
+                    if (!fp->in_index) {
+                        fp->in_index = cml_calloc((size_t)num_ext, sizeof(int64_t*));
+                        fp->num_in   = num_ext;
+                    }
+                    if (fp->in_index) {
+                        fnode->inputs[e] = base;
+                        fp->in_index[e]  = idx;
+                        cml_st_fuse_hits++;
+                        int mvid = mv_prod ? find_idx(nodes, n, mv_prod) : -1;
+                        if (mvid >= 0 && use[mvid] == 1 && ndead < 32)
+                            dead_mv[ndead++] = mv_prod;
+                    } else {
+                        cml_free(idx);
+                    }
+                }
+            }
         }
         /* fnode stands in for root, so consumers that name root now name fnode. */
         fnode->output_name = root->output_name;
@@ -464,6 +607,11 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
             int is_member = 0;
             for (int s = 0; s < m; s++)
                 if (members[s] == cnode) {
+                    is_member = 1;
+                    break;
+                }
+            for (int s = 0; !is_member && s < ndead; s++)
+                if (dead_mv[s] == cnode) {
                     is_member = 1;
                     break;
                 }
@@ -607,6 +755,8 @@ int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
         if (!ep)
             continue;
         ep->num_steps = ns;
+        ep->num_in    = 0;
+        ep->in_index  = NULL;
         ep->op        = cml_malloc((size_t)ns * sizeof(UOpType));
         ep->a         = cml_malloc((size_t)ns * sizeof(int));
         ep->b         = cml_malloc((size_t)ns * sizeof(int));

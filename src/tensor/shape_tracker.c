@@ -782,6 +782,41 @@ int shape_tracker_gather(const ShapeTracker* st, const float* base, float* out) 
 }
 
 /**
+ * Fill `out` with the base memory offset each output coordinate maps to, in
+ * row-major order (-1 where a mask excludes it). This is the per-element index a
+ * fused kernel uses to read a movement input straight from its base. Returns 0
+ * on success, -1 on bad args or OOM.
+ * @param st (const ShapeTracker*)
+ * @param out (int64_t*)
+ * @return (int)
+ */
+int shape_tracker_offsets(const ShapeTracker* st, int64_t* out) {
+    if (!st || !out || st->num_views <= 0)
+        return -1;
+    const STView* top = st->views[st->num_views - 1];
+    int ndim          = top->ndim;
+    int64_t total     = 1;
+    for (int i = 0; i < ndim; ++i)
+        total *= top->shape[i];
+
+    int64_t* coord = cml_malloc((size_t)ndim * sizeof(int64_t));
+    if (!coord)
+        return -1;
+    for (int64_t lin = 0; lin < total; ++lin) {
+        int64_t rem = lin;
+        for (int i = ndim - 1; i >= 0; --i) {
+            coord[i] = rem % top->shape[i];
+            rem /= top->shape[i];
+        }
+        int valid   = 1;
+        int64_t off = st_concrete_offset(st, coord, &valid);
+        out[lin]    = valid ? off : -1;
+    }
+    cml_free(coord);
+    return 0;
+}
+
+/**
  * True only if every view in the stack is contiguous.
  * @param st (const ShapeTracker*)
  * @return (bool)
