@@ -312,6 +312,7 @@ set(CORE_SOURCES
     src/core/threefry.c
     src/core/mlperf_logging.c
     src/core/hevc.c
+    src/core/content_store.c
 )
 
 if(ENABLE_ONNX)
