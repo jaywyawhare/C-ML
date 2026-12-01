@@ -847,6 +847,309 @@ static void vjp_col2im(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     }
 }
 
+/** @brief d(gather): dInput = scatter_add(idx, g); index carries no gradient. */
+static void vjp_gather(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    GatherParams* gp = (GatherParams*)nd->params;
+    int dim          = gp ? gp->dim : -1;
+    if (dim < 0)
+        dim += a->ndim;
+    if (dim >= 0 && dim < a->ndim && nd->num_inputs > 1) {
+        Tensor* idx = nd->inputs[1];
+        int rshape[16];
+        size_t want = 1;
+        if (a->ndim <= 16) {
+            for (int i = 0; i < a->ndim; i++)
+                rshape[i] = a->shape[i];
+            rshape[dim] = 1;
+            for (int i = 0; i < a->ndim; i++)
+                want *= (size_t)rshape[i];
+        }
+        if (a->ndim <= 16 && g->numel == want && idx->numel == want) {
+            Tensor* g2 = ad_reshape(g, rshape, a->ndim);
+            gm_accum(m, a, uop_scatter_add(idx, g2, dim, a->shape[dim]));
+        } else {
+            gm_accum(m, a, uop_scatter_add(idx, g, dim, a->shape[dim]));
+        }
+    }
+}
+
+/** @brief d(stack): each input is slice t along the stack dim. */
+static void vjp_stack(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)a;
+    (void)b;
+    Tensor* out     = nd->output;
+    StackParams* sp = (StackParams*)nd->params;
+    int sd          = sp ? sp->dim : 0;
+    if (sd < 0)
+        sd += out->ndim;
+    for (int t = 0; t < nd->num_inputs; t++) {
+        Tensor* inp = nd->inputs[t];
+        if (!inp)
+            continue;
+        int st[16], en[16];
+        for (int d = 0; d < out->ndim; d++) {
+            st[d] = 0;
+            en[d] = out->shape[d];
+        }
+        st[sd]     = t;
+        en[sd]     = t + 1;
+        Tensor* sl = uop_shrink(g, st, en, out->ndim);
+        gm_accum(m, inp, ad_reshape(sl, inp->shape, inp->ndim));
+    }
+}
+
+/** @brief d(cat): each input is a contiguous span of the gradient. */
+static void vjp_cat(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)a;
+    (void)b;
+    Tensor* out   = nd->output;
+    CatParams* cp = (CatParams*)nd->params;
+    int cd        = cp ? cp->dim : 0;
+    if (cd < 0)
+        cd += out->ndim;
+    int off = 0;
+    for (int t = 0; t < nd->num_inputs; t++) {
+        Tensor* inp = nd->inputs[t];
+        if (!inp)
+            continue;
+        int sz = inp->shape[cd];
+        int st[16], en[16];
+        for (int d = 0; d < out->ndim; d++) {
+            st[d] = 0;
+            en[d] = out->shape[d];
+        }
+        st[cd] = off;
+        en[cd] = off + sz;
+        gm_accum(m, inp, uop_shrink(g, st, en, out->ndim));
+        off += sz;
+    }
+}
+
+/** @brief d(slice): scatter the gradient back to the sliced positions. */
+static void vjp_slice(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    SliceParams* sp = (SliceParams*)nd->params;
+    int ndim        = a->ndim;
+    if (!sp || !sp->start || !sp->end || ndim > 16)
+        return;
+    Tensor* dx = g;
+    for (int d = 0; d < ndim && dx; d++) {
+        int L = a->shape[d];
+        int s = sp->start[d];
+        if (s < 0)
+            s += L;
+        s     = s < 0 ? 0 : (s > L ? L : s);
+        int k = sp->step ? sp->step[d] : 1;
+        int n = dx->shape[d];
+        if (k > 1 && n > 0) {
+            int sh[17], pw[34] = {0};
+            for (int i = 0, j = 0; i < ndim; i++) {
+                sh[j++] = dx->shape[i];
+                if (i == d)
+                    sh[j++] = 1;
+            }
+            pw[2 * (d + 1) + 1] = k - 1;
+            dx                  = uop_pad(uop_reshape_to(dx, sh, ndim + 1), pw, ndim + 1, 0.0f);
+            if (!dx)
+                break;
+            int merged[16];
+            for (int i = 0; i < ndim; i++)
+                merged[i] = dx->shape[i < d ? i : i + 1];
+            merged[d] = n * k;
+            dx        = uop_reshape_to(dx, merged, ndim);
+            if (!dx)
+                break;
+        }
+        int len = dx->shape[d];
+        if (s + len > L) {
+            int st[16] = {0}, en[16];
+            for (int i = 0; i < ndim; i++)
+                en[i] = dx->shape[i];
+            en[d] = L - s;
+            len   = L - s;
+            dx    = uop_shrink(dx, st, en, ndim);
+            if (!dx)
+                break;
+        }
+        int pw[32]    = {0};
+        pw[2 * d]     = s;
+        pw[2 * d + 1] = L - s - len;
+        dx            = uop_pad(dx, pw, ndim, 0.0f);
+    }
+    if (dx)
+        gm_accum(m, a, dx);
+}
+
+/** @brief d(prod): d/dx_i prod = prod / x_i (reduced, broadcast back). */
+static void vjp_prod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* out      = nd->output;
+    ReduceParams* rp = (ReduceParams*)nd->params;
+    int ks[16];
+    for (int d = 0; d < a->ndim; d++)
+        ks[d] = a->shape[d];
+    if (rp && rp->dims && rp->num_dims > 0)
+        for (int k = 0; k < rp->num_dims; k++) {
+            int d = rp->dims[k];
+            if (d < 0)
+                d += a->ndim;
+            if (d >= 0 && d < a->ndim)
+                ks[d] = 1;
+        }
+    else
+        for (int d = 0; d < a->ndim; d++)
+            ks[d] = 1;
+    Tensor* ob = ad_expand(ad_reshape(out, ks, a->ndim), a->shape, a->ndim);
+    Tensor* gb = ad_expand(ad_reshape(g, ks, a->ndim), a->shape, a->ndim);
+    if (ob && gb)
+        gm_accum(m, a, uop_mul(gb, uop_div(ob, a)));
+}
+
+/** @brief d(logsumexp): softmax(x) = e^(x - out). */
+static void vjp_logsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* ob = ad_expand(nd->output, a->shape, a->ndim);
+    Tensor* gb = ad_expand(g, a->shape, a->ndim);
+    if (ob && gb)
+        gm_accum(m, a, uop_mul(gb, uop_exp(uop_sub(a, ob))));
+}
+
+/** @brief d(scatter): dst keeps unwritten positions, src picks up written ones. */
+static void vjp_scatter(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    if (nd->num_inputs >= 3) {
+        Tensor* idx       = nd->inputs[1];
+        Tensor* src       = nd->inputs[2];
+        ScatterParams* sp = (ScatterParams*)nd->params;
+        int dim           = sp ? sp->dim : 0;
+        if (dim < 0)
+            dim += a->ndim;
+        if (idx && src) {
+            gm_accum(m, src, uop_gather(g, idx, dim));
+            gm_accum(m, a, uop_scatter(g, dim, idx, ad_k(src, 0.0f)));
+        }
+    }
+}
+
+/** @brief d(sort): route each gradient back through the recomputed permutation. */
+static void vjp_sort(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    SortParams* sp = (SortParams*)nd->params;
+    int dim        = sp ? sp->dim : 0;
+    if (dim < 0)
+        dim += a->ndim;
+    if (dim >= 0 && dim < a->ndim) {
+        Tensor* perm = uop_argsort(a, dim, sp ? sp->descending : false);
+        if (perm)
+            gm_accum(m, a, uop_scatter_add(perm, g, dim, a->shape[dim]));
+    }
+}
+
+/** @brief d(topk): scatter the k winners' gradients back to their positions. */
+static void vjp_topk(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    TopkParams* tp = (TopkParams*)nd->params;
+    int dim        = tp ? tp->dim : 0;
+    if (dim < 0)
+        dim += a->ndim;
+    int k = tp ? tp->k : 0;
+    if (tp && dim >= 0 && dim < a->ndim && k > 0 && k <= a->shape[dim] && a->ndim <= 16) {
+        Tensor* order = uop_argsort(a, dim, tp->largest);
+        if (order) {
+            int st[16], en[16];
+            for (int d = 0; d < a->ndim; d++) {
+                st[d] = 0;
+                en[d] = a->shape[d];
+            }
+            en[dim]     = k;
+            Tensor* idx = uop_shrink(order, st, en, a->ndim);
+            if (idx)
+                gm_accum(m, a, uop_scatter_add(idx, g, dim, a->shape[dim]));
+        }
+    }
+}
+
+/** @brief d(scatter_add): out[index[i]] += src[i]; index carries no gradient. */
+static void vjp_scatter_add(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)a;
+    (void)b;
+    if (nd->num_inputs >= 2) {
+        Tensor* idx          = nd->inputs[0];
+        Tensor* src          = nd->inputs[1];
+        ScatterAddParams* sp = (ScatterAddParams*)nd->params;
+        int dim              = sp ? sp->dim : 0;
+        if (dim < 0 && src)
+            dim += src->ndim;
+        if (idx && src)
+            gm_accum(m, src, uop_gather(g, idx, dim));
+    }
+}
+
+/** @brief d(masked_select): scatter selected gradients back via cumsum positions. */
+static void vjp_masked_select(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    if (nd->num_inputs >= 2 && b) {
+        int flat[1] = {(int)a->numel};
+        Tensor* bf  = ad_reshape(b, flat, 1);
+        Tensor* pos = uop_sub(uop_cumsum(bf, 0), ad_k(bf, 1.0f));
+        pos         = uop_max(pos, ad_k(bf, 0.0f));
+        Tensor* gg  = uop_gather(g, pos, 0);
+        if (gg)
+            gm_accum(m, a, ad_reshape(uop_mul(gg, bf), a->shape, a->ndim));
+    }
+}
+
+/** @brief d(stride): a restride is a relayout of the same elements. */
+static void vjp_stride(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    if (a->numel == nd->output->numel)
+        gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
+}
+
+/** @brief d(pow): out=a^b; da = g*b*out/a, db = g*out*ln(a). */
+static void vjp_pow(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    Tensor* out = nd->output;
+    gm_accum(m, a,
+             unbroadcast(uop_mul(uop_mul(uop_mul(g, b), out), uop_recip(a)), a->shape, a->ndim));
+    gm_accum(m, b, unbroadcast(uop_mul(uop_mul(g, out), uop_log(a)), b->shape, b->ndim));
+}
+
+/** @brief d(where): inputs [cond,a,b]; gradient flows only to a and b. */
+static void vjp_where(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)a;
+    (void)b;
+    Tensor* cond = nd->inputs[0];
+    Tensor *ta = nd->inputs[1], *tb = nd->inputs[2];
+    Tensor* one   = uop_fill(cond->shape, cond->ndim, 1.0f);
+    Tensor* ncond = uop_sub(one, cond);
+    gm_accum(m, ta, unbroadcast(uop_mul(g, cond), ta->shape, ta->ndim));
+    gm_accum(m, tb, unbroadcast(uop_mul(g, ncond), tb->shape, tb->ndim));
+}
+
+/** @brief d(max_reduce): gradient flows to the max position(s). */
+static void vjp_max_reduce(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    ReduceParams* rp = (ReduceParams*)nd->params;
+    int ks[16];
+    for (int d = 0; d < a->ndim; d++)
+        ks[d] = a->shape[d];
+    if (rp && rp->dims && rp->num_dims > 0)
+        for (int k = 0; k < rp->num_dims; k++) {
+            int d = rp->dims[k];
+            if (d < 0)
+                d += a->ndim;
+            if (d >= 0 && d < a->ndim)
+                ks[d] = 1;
+        }
+    else
+        for (int d = 0; d < a->ndim; d++)
+            ks[d] = 1;
+    Tensor* ge   = ad_expand(ad_reshape(g, ks, a->ndim), a->shape, a->ndim);
+    Tensor* oe   = ad_expand(ad_reshape(nd->output, ks, a->ndim), a->shape, a->ndim);
+    Tensor* mask = uop_cmpge(a, oe);
+    gm_accum(m, a, uop_mul(ge, mask));
+}
+
 /* pm_gradient: each op's derivative is a rewrite rule dispatched through the
  * shared pattern matcher, not an array index. A rule pairs an op pattern
  * (matched via cml_pattern_match) with the VJP emitter above; the reverse pass
@@ -959,6 +1262,21 @@ static void grad_pm_build(void) {
     grad_rule_register(UOP_FOLD, vjp_fold);
     grad_rule_register(UOP_IM2COL, vjp_im2col);
     grad_rule_register(UOP_COL2IM, vjp_col2im);
+    grad_rule_register(UOP_GATHER, vjp_gather);
+    grad_rule_register(UOP_STACK, vjp_stack);
+    grad_rule_register(UOP_CAT, vjp_cat);
+    grad_rule_register(UOP_SLICE, vjp_slice);
+    grad_rule_register(UOP_PROD, vjp_prod);
+    grad_rule_register(UOP_LOGSUMEXP, vjp_logsumexp);
+    grad_rule_register(UOP_SCATTER, vjp_scatter);
+    grad_rule_register(UOP_SORT, vjp_sort);
+    grad_rule_register(UOP_TOPK, vjp_topk);
+    grad_rule_register(UOP_SCATTER_ADD, vjp_scatter_add);
+    grad_rule_register(UOP_MASKED_SELECT, vjp_masked_select);
+    grad_rule_register(UOP_STRIDE, vjp_stride);
+    grad_rule_register(UOP_POW, vjp_pow);
+    grad_rule_register(UOP_WHERE, vjp_where);
+    grad_rule_register(UOP_MAX_REDUCE, vjp_max_reduce);
     g_grad_pm_ready = true;
 }
 
@@ -1389,144 +1707,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
             gm_accum(m, a, dx);
         break;
     }
-    case UOP_GATHER: { /* dInput = scatter_add(idx, g); idx no grad */
-        GatherParams* gp = (GatherParams*)nd->params;
-        int dim          = gp ? gp->dim : -1;
-        if (dim < 0)
-            dim += a->ndim;
-        if (dim >= 0 && dim < a->ndim && nd->num_inputs > 1) {
-            Tensor* idx = nd->inputs[1];
-            /* NumPy-style gather with a 1-D index collapses the gathered dim,
-             * so g and idx have rank a->ndim-1. scatter_add is same-rank, so
-             * reshape both to a's shape with a size-1 slot at `dim` - the
-             * scatter then expands that slot back to a->shape[dim]. (This is
-             * the cross-entropy path: a=[N,C], dim=1, g/idx=[N] -> [N,1].)
-             * When g already matches a's rank (same-rank gather), fall through
-             * to the direct scatter. */
-            int rshape[16];
-            size_t want = 1;
-            if (a->ndim <= 16) {
-                for (int i = 0; i < a->ndim; i++)
-                    rshape[i] = a->shape[i];
-                rshape[dim] = 1;
-                for (int i = 0; i < a->ndim; i++)
-                    want *= (size_t)rshape[i];
-            }
-            if (a->ndim <= 16 && g->numel == want && idx->numel == want) {
-                /* Reshape only the gradient: scatter_add's rank check is
-                 * against src(=g), and its execution reads idx linearly, so
-                 * the 1-D index can be passed as-is (no extra reshape node on
-                 * the integer index tensor). */
-                Tensor* g2 = ad_reshape(g, rshape, a->ndim);
-                gm_accum(m, a, uop_scatter_add(idx, g2, dim, a->shape[dim]));
-            } else {
-                gm_accum(m, a, uop_scatter_add(idx, g, dim, a->shape[dim]));
-            }
-        }
-        break;
-    }
-    case UOP_STACK: { /* each input is slice t along stack dim */
-        StackParams* sp = (StackParams*)nd->params;
-        int sd          = sp ? sp->dim : 0;
-        if (sd < 0)
-            sd += out->ndim;
-        for (int t = 0; t < nd->num_inputs; t++) {
-            Tensor* inp = nd->inputs[t];
-            if (!inp)
-                continue;
-            int st[16], en[16];
-            for (int d = 0; d < out->ndim; d++) {
-                st[d] = 0;
-                en[d] = out->shape[d];
-            }
-            st[sd]     = t;
-            en[sd]     = t + 1;
-            Tensor* sl = uop_shrink(g, st, en, out->ndim); /* [.., 1, ..] */
-            gm_accum(m, inp, ad_reshape(sl, inp->shape, inp->ndim));
-        }
-        break;
-    }
-    case UOP_CAT: { /* each input is a contiguous span */
-        CatParams* cp = (CatParams*)nd->params;
-        int cd        = cp ? cp->dim : 0;
-        if (cd < 0)
-            cd += out->ndim;
-        int off = 0;
-        for (int t = 0; t < nd->num_inputs; t++) {
-            Tensor* inp = nd->inputs[t];
-            if (!inp)
-                continue;
-            int sz = inp->shape[cd];
-            int st[16], en[16];
-            for (int d = 0; d < out->ndim; d++) {
-                st[d] = 0;
-                en[d] = out->shape[d];
-            }
-            st[cd] = off;
-            en[cd] = off + sz;
-            gm_accum(m, inp, uop_shrink(g, st, en, out->ndim));
-            off += sz;
-        }
-        break;
-    }
-    case UOP_SLICE: { /* dX: g scattered back to the sliced positions */
-        /* Axis by axis: a step k spreads g's elements k apart (interleave
-         * k-1 zeros: reshape [.., n, ..] -> [.., n, 1, ..], pad the new
-         * axis to k, merge to [.., n*k, ..]), then the result is shifted to
-         * `start` and trimmed or zero-filled to the input length. The old
-         * rule handled only step 1, so stepped slices got no gradient. */
-        SliceParams* sp = (SliceParams*)nd->params;
-        int ndim        = a->ndim;
-        if (!sp || !sp->start || !sp->end || ndim > 16)
-            break;
-        Tensor* dx = g;
-        for (int d = 0; d < ndim && dx; d++) {
-            int L = a->shape[d];
-            int s = sp->start[d];
-            if (s < 0)
-                s += L;
-            s     = s < 0 ? 0 : (s > L ? L : s);
-            int k = sp->step ? sp->step[d] : 1;
-            int n = dx->shape[d];
-            if (k > 1 && n > 0) {
-                int sh[17], pw[34] = {0};
-                for (int i = 0, j = 0; i < ndim; i++) {
-                    sh[j++] = dx->shape[i];
-                    if (i == d)
-                        sh[j++] = 1;
-                }
-                pw[2 * (d + 1) + 1] = k - 1;
-                dx                  = uop_pad(uop_reshape_to(dx, sh, ndim + 1), pw, ndim + 1, 0.0f);
-                if (!dx)
-                    break;
-                int merged[16];
-                for (int i = 0; i < ndim; i++)
-                    merged[i] = dx->shape[i < d ? i : i + 1];
-                merged[d] = n * k;
-                dx        = uop_reshape_to(dx, merged, ndim);
-                if (!dx)
-                    break;
-            }
-            int len = dx->shape[d];
-            if (s + len > L) {
-                int st[16] = {0}, en[16];
-                for (int i = 0; i < ndim; i++)
-                    en[i] = dx->shape[i];
-                en[d] = L - s;
-                len   = L - s;
-                dx    = uop_shrink(dx, st, en, ndim);
-                if (!dx)
-                    break;
-            }
-            int pw[32]    = {0};
-            pw[2 * d]     = s;
-            pw[2 * d + 1] = L - s - len;
-            dx            = uop_pad(dx, pw, ndim, 0.0f);
-        }
-        if (dx)
-            gm_accum(m, a, dx);
-        break;
-    }
     /* ── Inverse trig / hyperbolic, erf, saturating activations ────────
      * These had rules in the eager backward but not here, and this is the
      * path tensor_backward takes -- so a model using any of them trained
@@ -1538,171 +1718,9 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
      * an inf to propagate. */
     /* ROLL, FLIP, FLATTEN, UNFLATTEN, MASKED_FILL now dispatch through pm_gradient. */
     /* ── Reductions ───────────────────────────────────────────────── */
-    case UOP_PROD: { /* d/dx_i prod = prod / x_i */
-        /* out and g are reduced; reshape to the keepdim shape before
-         * broadcasting back, or a non-keepdim reduce (e.g. [3,4]->[3])
-         * fails to right-align onto [3,4] (see UOP_SUM). */
-        ReduceParams* rp = (ReduceParams*)nd->params;
-        int ks[16];
-        for (int d = 0; d < a->ndim; d++)
-            ks[d] = a->shape[d];
-        if (rp && rp->dims && rp->num_dims > 0)
-            for (int k = 0; k < rp->num_dims; k++) {
-                int d = rp->dims[k];
-                if (d < 0)
-                    d += a->ndim;
-                if (d >= 0 && d < a->ndim)
-                    ks[d] = 1;
-            }
-        else
-            for (int d = 0; d < a->ndim; d++)
-                ks[d] = 1;
-        Tensor* ob = ad_expand(ad_reshape(out, ks, a->ndim), a->shape, a->ndim);
-        Tensor* gb = ad_expand(ad_reshape(g, ks, a->ndim), a->shape, a->ndim);
-        if (ob && gb)
-            gm_accum(m, a, uop_mul(gb, uop_div(ob, a)));
-        break;
-    }
-    case UOP_LOGSUMEXP: { /* softmax(x) = e^(x - out) */
-        Tensor* ob = ad_expand(out, a->shape, a->ndim);
-        Tensor* gb = ad_expand(g, a->shape, a->ndim);
-        if (ob && gb)
-            gm_accum(m, a, uop_mul(gb, uop_exp(uop_sub(a, ob))));
-        break;
-    }
     /* ── Scatter: the destination keeps everything it was not overwritten
      * at, and the source picks up the gradient at the positions it wrote. */
-    case UOP_SCATTER: {
-        if (nd->num_inputs >= 3) {
-            Tensor* idx       = nd->inputs[1];
-            Tensor* src       = nd->inputs[2];
-            ScatterParams* sp = (ScatterParams*)nd->params;
-            int dim           = sp ? sp->dim : 0;
-            if (dim < 0)
-                dim += a->ndim;
-            if (idx && src) {
-                gm_accum(m, src, uop_gather(g, idx, dim));
-                gm_accum(m, a, uop_scatter(g, dim, idx, ad_k(src, 0.0f)));
-            }
-        }
-        break;
-    }
     /* ── Permutations: send each output back where it came from ───── */
-    case UOP_SORT: {
-        /* sorted[i] = a[perm[i]], so the gradient of a[perm[i]] is g[i].
-         * The node keeps only (dim, descending), not the permutation, so it
-         * is recomputed -- sorting is deterministic, so recomputing gives
-         * the same perm the forward used. */
-        SortParams* sp = (SortParams*)nd->params;
-        int dim        = sp ? sp->dim : 0;
-        if (dim < 0)
-            dim += a->ndim;
-        if (dim >= 0 && dim < a->ndim) {
-            Tensor* perm = uop_argsort(a, dim, sp ? sp->descending : false);
-            if (perm)
-                gm_accum(m, a, uop_scatter_add(perm, g, dim, a->shape[dim]));
-        }
-        break;
-    }
-    case UOP_TOPK: {
-        /* Same idea, restricted to the k winners: the first k of the full
-         * ordering are exactly the indices topk returned. */
-        TopkParams* tp = (TopkParams*)nd->params;
-        int dim        = tp ? tp->dim : 0;
-        if (dim < 0)
-            dim += a->ndim;
-        int k = tp ? tp->k : 0;
-        if (tp && dim >= 0 && dim < a->ndim && k > 0 && k <= a->shape[dim] && a->ndim <= 16) {
-            Tensor* order = uop_argsort(a, dim, tp->largest);
-            if (order) {
-                int st[16], en[16];
-                for (int d = 0; d < a->ndim; d++) {
-                    st[d] = 0;
-                    en[d] = a->shape[d];
-                }
-                en[dim]     = k;
-                Tensor* idx = uop_shrink(order, st, en, a->ndim);
-                if (idx)
-                    gm_accum(m, a, uop_scatter_add(idx, g, dim, a->shape[dim]));
-            }
-        }
-        break;
-    }
-    case UOP_SCATTER_ADD: {
-        /* out[index[i]] += src[i]; index carries no gradient. */
-        if (nd->num_inputs >= 2) {
-            Tensor* idx          = nd->inputs[0];
-            Tensor* src          = nd->inputs[1];
-            ScatterAddParams* sp = (ScatterAddParams*)nd->params;
-            int dim              = sp ? sp->dim : 0;
-            if (dim < 0 && src)
-                dim += src->ndim;
-            if (idx && src)
-                gm_accum(m, src, uop_gather(g, idx, dim));
-        }
-        break;
-    }
-    case UOP_MASKED_SELECT: {
-        /* out is the selected elements (over the flattened input) in order,
-         * so the j-th selected element takes g[j]. flat cumsum(mask)-1 is
-         * that j; clamp to 0 for leading-unselected positions (they gather a
-         * dummy index but the mask multiply discards it), then reshape the
-         * scattered grad back to the input's shape. gather needs 1-D indices,
-         * so this must run on the flattened mask, not an N-D one. */
-        if (nd->num_inputs >= 2 && b) {
-            int flat[1] = {(int)a->numel};
-            Tensor* bf  = ad_reshape(b, flat, 1);
-            Tensor* pos = uop_sub(uop_cumsum(bf, 0), ad_k(bf, 1.0f));
-            pos         = uop_max(pos, ad_k(bf, 0.0f)); /* clamp index >= 0 */
-            Tensor* gg  = uop_gather(g, pos, 0);
-            if (gg)
-                gm_accum(m, a, ad_reshape(uop_mul(gg, bf), a->shape, a->ndim));
-        }
-        break;
-    }
-    case UOP_STRIDE:
-        /* A restride is a relayout of the same elements. */
-        if (a->numel == out->numel)
-            gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
-        break;
-    case UOP_POW: { /* out=aᵇ: da=g·b·out/a, db=g·out·ln(a) */
-        gm_accum(
-            m, a,
-            unbroadcast(uop_mul(uop_mul(uop_mul(g, b), out), uop_recip(a)), a->shape, a->ndim));
-        gm_accum(m, b, unbroadcast(uop_mul(uop_mul(g, out), uop_log(a)), b->shape, b->ndim));
-        break;
-    }
-    case UOP_WHERE: { /* inputs [cond,a,b]; grad only to a,b */
-        Tensor* cond = nd->inputs[0];
-        Tensor *ta = nd->inputs[1], *tb = nd->inputs[2];
-        Tensor* one   = uop_fill(cond->shape, cond->ndim, 1.0f);
-        Tensor* ncond = uop_sub(one, cond);
-        gm_accum(m, ta, unbroadcast(uop_mul(g, cond), ta->shape, ta->ndim));
-        gm_accum(m, tb, unbroadcast(uop_mul(g, ncond), tb->shape, tb->ndim));
-        break;
-    }
-    case UOP_MAX_REDUCE: { /* grad to the max position(s) */
-        ReduceParams* rp = (ReduceParams*)nd->params;
-        int ks[16];
-        for (int d = 0; d < a->ndim; d++)
-            ks[d] = a->shape[d];
-        if (rp && rp->dims && rp->num_dims > 0)
-            for (int k = 0; k < rp->num_dims; k++) {
-                int d = rp->dims[k];
-                if (d < 0)
-                    d += a->ndim;
-                if (d >= 0 && d < a->ndim)
-                    ks[d] = 1;
-            }
-        else
-            for (int d = 0; d < a->ndim; d++)
-                ks[d] = 1;
-        Tensor* ge   = ad_expand(ad_reshape(g, ks, a->ndim), a->shape, a->ndim);
-        Tensor* oe   = ad_expand(ad_reshape(out, ks, a->ndim), a->shape, a->ndim);
-        Tensor* mask = uop_cmpge(a, oe); /* 1 at max positions */
-        gm_accum(m, a, uop_mul(ge, mask));
-        break;
-    }
     /* no gradient: constants and boolean-producing ops */
     case UOP_FILL:
     case UOP_CONST:
