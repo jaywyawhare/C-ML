@@ -2924,6 +2924,9 @@ static int try_binary_act(struct IRNode* node, Tensor* out, float* out_data, con
     return 0;
 }
 
+static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float* in1_data,
+                        float* in2_data, size_t in1_numel, size_t in2_numel);
+
 int cpu_execute_node(struct IRNode* node) {
     if (!node || !node->output) {
         return -1;
@@ -3188,6 +3191,22 @@ not_empty_reduction:;
         return -1;
     }
 
+    return exec_default(node, out, out_data, in1_data, in2_data, in1_numel, in2_numel);
+}
+
+/**
+ * @brief Interpreter fallback dispatch: runs one op by type when no table handler applies.
+ * @param node struct IRNode* op node to execute
+ * @param out Tensor* output tensor
+ * @param out_data float* output f32 buffer (NULL for non-f32 outputs)
+ * @param in1_data float* first input f32 buffer (NULL if absent)
+ * @param in2_data float* second input f32 buffer (NULL if absent)
+ * @param in1_numel size_t first input element count
+ * @param in2_numel size_t second input element count
+ * @return int 0 on success, -1 on failure
+ */
+static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float* in1_data,
+                        float* in2_data, size_t in1_numel, size_t in2_numel) {
     switch (node->type) {
     /* Elementwise-binary f32 ops dispatch through the BINARY_ACTS handler table. */
     case UOP_ADD:
