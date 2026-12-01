@@ -43,6 +43,21 @@ IndexMap* index_map_compose(const IndexMap* outer, const IndexMap* inner);
 
 void index_map_print(const IndexMap* im);
 
+/* Symbolic-shape view: dimension sizes (and therefore strides and offset) are
+ * symbolic expressions, for variable seq/batch extents in a JIT. The concrete
+ * ShapeTracker path above is unaffected; this is additive groundwork. */
+typedef struct STSymView {
+    SymExpr** shape;
+    SymExpr** strides;
+    SymExpr* offset;
+    int ndim;
+} STSymView;
+
+STSymView* st_sym_view_contiguous(SymExpr* const* shape, int ndim);
+void st_sym_view_free(STSymView* v);
+
+SymExpr* schedule_sym_index(const STSymView* v, const LoopVar* loop_vars, int num_vars);
+
 #ifdef __cplusplus
 }
 #endif

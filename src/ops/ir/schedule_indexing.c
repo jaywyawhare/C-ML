@@ -1,5 +1,6 @@
 #include "ops/ir/schedule_indexing.h"
 #include "core/logging.h"
+#include "symbolic/divandmod.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -96,19 +97,20 @@ void loop_vars_free(LoopVar* vars, int n) {
 }
 
 /**
- * Symbolic flat offset for a view: offset + sum(idx_i * stride_i) over its dims.
+ * Symbolic flat offset for a view from explicit per-dim index expressions:
+ * offset + sum(idx_i * stride_i). The idx exprs are borrowed, not consumed.
  * @param v (const STView*)
- * @param vars (const LoopVar*)
- * @param nvars (int)
+ * @param idx (SymExpr* const*)
+ * @param n (int)
  * @return (SymExpr*)
  */
-static SymExpr* view_flat_index(const STView* v, const LoopVar* vars, int nvars) {
+static SymExpr* view_flat_index_e(const STView* v, SymExpr* const* idx, int n) {
     SymExpr* acc = sym_const((int64_t)v->offset);
-    for (int i = 0; i < v->ndim && i < nvars; ++i) {
+    for (int i = 0; i < v->ndim && i < n; ++i) {
         if (v->strides[i] == 0)
             continue;
         SymExpr* stride = sym_const(v->strides[i]);
-        SymExpr* term   = sym_mul(vars[i].expr, stride);
+        SymExpr* term   = sym_mul(idx[i], stride);
         sym_expr_release(stride);
         SymExpr* new_acc = sym_add(acc, term);
         sym_expr_release(acc);
@@ -119,33 +121,35 @@ static SymExpr* view_flat_index(const STView* v, const LoopVar* vars, int nvars)
 }
 
 /**
- * Symbolic validity mask for a masked view: min of per-axis in-bounds guards, or NULL.
+ * Symbolic validity mask for a masked view from explicit per-dim index
+ * expressions: min of per-axis in-bounds guards, or NULL. idx is borrowed.
  * @param v (const STView*)
- * @param vars (const LoopVar*)
- * @param nvars (int)
+ * @param idx (SymExpr* const*)
+ * @param n (int)
  * @return (SymExpr*)
  */
-static SymExpr* view_valid_expr(const STView* v, const LoopVar* vars, int nvars) {
+static SymExpr* view_valid_e(const STView* v, SymExpr* const* idx, int n) {
     if (!v->has_mask)
         return NULL;
     SymExpr* acc = NULL;
-    for (int i = 0; i < v->ndim && i < nvars; ++i) {
+    for (int i = 0; i < v->ndim && i < n; ++i) {
         if (v->mask_begin[i] == 0 && v->mask_end[i] == (int64_t)v->shape[i])
             continue;
 
         SymExpr* cond = NULL;
         if (v->mask_begin[i] > 0) {
-            SymExpr* begin = sym_const(v->mask_begin[i]);
-
-            SymExpr* diff = sym_add(vars[i].expr, sym_mul(sym_const(-1), begin));
-            sym_expr_release(begin);
-
+            /* In-bounds iff idx >= begin. Encode as max(idx - begin + 1, 0) so
+             * the value is 0 (falsy) only below begin and positive from begin
+             * up; the plain idx - begin form wrongly reads begin itself as 0. */
+            SymExpr* shift = sym_const(1 - v->mask_begin[i]);
+            SymExpr* diff  = sym_add(idx[i], shift);
+            sym_expr_release(shift);
             cond = sym_max_expr(diff, sym_const(0));
             sym_expr_release(diff);
         }
         if (v->mask_end[i] < (int64_t)v->shape[i]) {
             SymExpr* end  = sym_const(v->mask_end[i]);
-            SymExpr* diff = sym_add(end, sym_mul(sym_const(-1), vars[i].expr));
+            SymExpr* diff = sym_add(end, sym_mul(sym_const(-1), idx[i]));
             sym_expr_release(end);
             SymExpr* guard = sym_max_expr(diff, sym_const(0));
             sym_expr_release(diff);
@@ -173,23 +177,93 @@ static SymExpr* view_valid_expr(const STView* v, const LoopVar* vars, int nvars)
 }
 
 /**
- * Build the index map for a ShapeTracker's final view from the given loop vars.
+ * Unflatten a scalar flat index into per-dim index expressions over `shape`
+ * (row-major): idx_i = (flat / prod(shape[i+1:])) mod shape[i]. The caller owns
+ * every returned expr and the array. Returns NULL on OOM.
+ * @param flat (SymExpr*)
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @return (SymExpr**)
+ */
+static SymExpr** unflatten_index(SymExpr* flat, const int* shape, int ndim) {
+    SymExpr** idx = cml_malloc((size_t)ndim * sizeof(SymExpr*));
+    if (!idx)
+        return NULL;
+    int64_t suffix = 1;
+    for (int i = ndim - 1; i >= 0; --i) {
+        SymExpr* q = (suffix == 1) ? flat : sym_floordiv_const(flat, suffix);
+        if (suffix == 1)
+            sym_expr_retain(q);
+        idx[i] = sym_mod_pos_const(q, (int64_t)shape[i]);
+        sym_expr_release(q);
+        suffix *= shape[i];
+    }
+    return idx;
+}
+
+/**
+ * Build the index map for a ShapeTracker by composing its entire view stack.
+ * The loop vars index the outermost (top) view; each lower view re-splits the
+ * running flat index via div/mod over its shape (tinygrad views_to_indexed).
+ * The result maps an output coordinate to one memory offset and one validity.
  * @param st (const ShapeTracker*)
  * @param loop_vars (const LoopVar*)
  * @param num_vars (int)
  * @return (IndexMap*)
  */
 IndexMap* schedule_build_index_map(const ShapeTracker* st, const LoopVar* loop_vars, int num_vars) {
-    if (!st || !loop_vars || num_vars <= 0)
-        return NULL;
-    const STView* v = st->views[st->num_views - 1];
-    if (!v)
+    if (!st || !loop_vars || num_vars <= 0 || st->num_views <= 0)
         return NULL;
 
-    SymExpr* flat  = view_flat_index(v, loop_vars, num_vars);
-    SymExpr* valid = view_valid_expr(v, loop_vars, num_vars);
-    IndexMap* im   = index_map_create(flat, valid, num_vars);
-    sym_expr_release(flat);
+    int nv            = st->num_views;
+    const STView* top = st->views[nv - 1];
+    if (!top)
+        return NULL;
+
+    SymExpr** tidx = cml_malloc((size_t)top->ndim * sizeof(SymExpr*));
+    if (!tidx)
+        return NULL;
+    for (int i = 0; i < top->ndim; ++i)
+        tidx[i] = (i < num_vars) ? loop_vars[i].expr : sym_const(0);
+
+    SymExpr* acc   = view_flat_index_e(top, tidx, top->ndim);
+    SymExpr* valid = view_valid_e(top, tidx, top->ndim);
+    for (int i = 0; i < top->ndim; ++i)
+        if (i >= num_vars)
+            sym_expr_release(tidx[i]);
+    cml_free(tidx);
+
+    for (int k = nv - 2; k >= 0; --k) {
+        const STView* v = st->views[k];
+        SymExpr** vidx  = unflatten_index(acc, v->shape, v->ndim);
+        if (!vidx) {
+            sym_expr_release(acc);
+            if (valid)
+                sym_expr_release(valid);
+            return NULL;
+        }
+        SymExpr* vflat  = view_flat_index_e(v, vidx, v->ndim);
+        SymExpr* vvalid = view_valid_e(v, vidx, v->ndim);
+        for (int i = 0; i < v->ndim; ++i)
+            sym_expr_release(vidx[i]);
+        cml_free(vidx);
+
+        sym_expr_release(acc);
+        acc = vflat;
+        if (vvalid) {
+            if (valid) {
+                SymExpr* both = sym_min_expr(valid, vvalid);
+                sym_expr_release(valid);
+                sym_expr_release(vvalid);
+                valid = both;
+            } else {
+                valid = vvalid;
+            }
+        }
+    }
+
+    IndexMap* im = index_map_create(acc, valid, num_vars);
+    sym_expr_release(acc);
     if (valid)
         sym_expr_release(valid);
     return im;
@@ -276,6 +350,87 @@ IndexMap* index_map_compose(const IndexMap* outer, const IndexMap* inner) {
     if (valid)
         sym_expr_release(valid);
     return im;
+}
+
+/**
+ * Build a row-major contiguous symbolic view: strides[i] = product of the
+ * symbolic sizes to its right, offset 0. The shape exprs are retained, not
+ * consumed. Returns NULL on OOM.
+ * @param shape (SymExpr* const*)
+ * @param ndim (int)
+ * @return (STSymView*)
+ */
+STSymView* st_sym_view_contiguous(SymExpr* const* shape, int ndim) {
+    if (!shape || ndim <= 0)
+        return NULL;
+    STSymView* v = cml_calloc(1, sizeof(STSymView));
+    if (!v)
+        return NULL;
+    v->ndim    = ndim;
+    v->offset  = sym_const(0);
+    v->shape   = cml_malloc((size_t)ndim * sizeof(SymExpr*));
+    v->strides = cml_malloc((size_t)ndim * sizeof(SymExpr*));
+    if (!v->offset || !v->shape || !v->strides) {
+        st_sym_view_free(v);
+        return NULL;
+    }
+    for (int i = 0; i < ndim; ++i) {
+        v->shape[i] = shape[i];
+        sym_expr_retain(shape[i]);
+    }
+    SymExpr* acc = sym_const(1);
+    for (int i = ndim - 1; i >= 0; --i) {
+        v->strides[i] = acc;
+        sym_expr_retain(acc);
+        SymExpr* next = sym_mul(acc, shape[i]);
+        sym_expr_release(acc);
+        acc = next;
+    }
+    sym_expr_release(acc);
+    return v;
+}
+
+/**
+ * Release a symbolic view and every expression it retains.
+ * @param v (STSymView*)
+ * @return (void)
+ */
+void st_sym_view_free(STSymView* v) {
+    if (!v)
+        return;
+    if (v->shape)
+        for (int i = 0; i < v->ndim; ++i)
+            sym_expr_release(v->shape[i]);
+    if (v->strides)
+        for (int i = 0; i < v->ndim; ++i)
+            sym_expr_release(v->strides[i]);
+    sym_expr_release(v->offset);
+    cml_free(v->shape);
+    cml_free(v->strides);
+    cml_free(v);
+}
+
+/**
+ * Symbolic flat offset for a symbolic view: offset + sum(idx_i * stride_i),
+ * where strides may themselves be symbolic. Caller owns the result.
+ * @param v (const STSymView*)
+ * @param loop_vars (const LoopVar*)
+ * @param num_vars (int)
+ * @return (SymExpr*)
+ */
+SymExpr* schedule_sym_index(const STSymView* v, const LoopVar* loop_vars, int num_vars) {
+    if (!v || !loop_vars || num_vars <= 0)
+        return NULL;
+    SymExpr* acc = v->offset;
+    sym_expr_retain(acc);
+    for (int i = 0; i < v->ndim && i < num_vars; ++i) {
+        SymExpr* term    = sym_mul(loop_vars[i].expr, v->strides[i]);
+        SymExpr* new_acc = sym_add(acc, term);
+        sym_expr_release(acc);
+        sym_expr_release(term);
+        acc = new_acc;
+    }
+    return acc;
 }
 
 /**
