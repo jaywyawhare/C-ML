@@ -140,66 +140,69 @@ static void gen_reshape(int64_t n, int* out, int* out_ndim) {
     *out_ndim = d;
 }
 
+/* Apply one random movement op (permute/reshape/flip/pad/shrink) to the top
+ * view, exercising both the single-view and stacked-view paths. */
+static void apply_random_op(ShapeTracker* st) {
+    int cur_ndim   = shape_tracker_ndim(st);
+    const int* cur = shape_tracker_shape(st);
+    int op         = rng_int(0, 4);
+    if (op == 0) { /* permute */
+        int perm[MAXD];
+        for (int i = 0; i < cur_ndim; ++i)
+            perm[i] = i;
+        for (int i = cur_ndim - 1; i > 0; --i) {
+            int j   = rng_int(0, i);
+            int t   = perm[i];
+            perm[i] = perm[j];
+            perm[j] = t;
+        }
+        shape_tracker_permute(st, perm);
+    } else if (op == 1) { /* reshape */
+        int64_t n = 1;
+        for (int i = 0; i < cur_ndim; ++i)
+            n *= cur[i];
+        int ns[MAXD], nnd;
+        gen_reshape(n, ns, &nnd);
+        shape_tracker_reshape(st, ns, nnd);
+    } else if (op == 2) { /* flip */
+        bool fl[MAXD];
+        for (int i = 0; i < cur_ndim; ++i)
+            fl[i] = rng_int(0, 1);
+        shape_tracker_flip(st, fl);
+    } else if (op == 3) { /* pad */
+        int64_t bef[MAXD], aft[MAXD];
+        for (int i = 0; i < cur_ndim; ++i) {
+            bef[i] = rng_int(0, 1);
+            aft[i] = rng_int(0, 1);
+        }
+        shape_tracker_pad(st, bef, aft);
+    } else { /* shrink */
+        int64_t beg[MAXD], end[MAXD];
+        for (int i = 0; i < cur_ndim; ++i) {
+            int ext = cur[i];
+            int b   = rng_int(0, ext - 1);
+            int e   = rng_int(b + 1, ext);
+            beg[i]  = b;
+            end[i]  = e;
+        }
+        shape_tracker_shrink(st, beg, end);
+    }
+}
+
 /* Build a random movement chain and check composition after every op. */
 static int test_random_chains(void) {
     for (int trial = 0; trial < 300; ++trial) {
         int ndim = rng_int(1, 3);
         int shape[MAXD];
-        int64_t numel = 1;
-        for (int i = 0; i < ndim; ++i) {
+        for (int i = 0; i < ndim; ++i)
             shape[i] = (rng_int(0, 4) == 0) ? 1 : rng_int(2, 4);
-            numel *= shape[i];
-        }
         ShapeTracker* st = shape_tracker_create(shape, ndim);
         if (!st)
             return 0;
 
         int steps = rng_int(1, 4);
         for (int s = 0; s < steps; ++s) {
-            int cur_ndim   = shape_tracker_ndim(st);
-            const int* cur = shape_tracker_shape(st);
-            int op         = rng_int(0, 4);
-            if (op == 0) { /* permute */
-                int perm[MAXD];
-                for (int i = 0; i < cur_ndim; ++i)
-                    perm[i] = i;
-                for (int i = cur_ndim - 1; i > 0; --i) {
-                    int j   = rng_int(0, i);
-                    int t   = perm[i];
-                    perm[i] = perm[j];
-                    perm[j] = t;
-                }
-                shape_tracker_permute(st, perm);
-            } else if (op == 1) { /* reshape */
-                int64_t n = 1;
-                for (int i = 0; i < cur_ndim; ++i)
-                    n *= cur[i];
-                int ns[MAXD], nnd;
-                gen_reshape(n, ns, &nnd);
-                shape_tracker_reshape(st, ns, nnd);
-            } else if (op == 2) { /* flip */
-                bool fl[MAXD];
-                for (int i = 0; i < cur_ndim; ++i)
-                    fl[i] = rng_int(0, 1);
-                shape_tracker_flip(st, fl);
-            } else if (op == 3) { /* pad */
-                int64_t bef[MAXD], aft[MAXD];
-                for (int i = 0; i < cur_ndim; ++i) {
-                    bef[i] = rng_int(0, 1);
-                    aft[i] = rng_int(0, 1);
-                }
-                shape_tracker_pad(st, bef, aft);
-            } else { /* shrink */
-                int64_t beg[MAXD], end[MAXD];
-                for (int i = 0; i < cur_ndim; ++i) {
-                    int ext = cur[i];
-                    int b   = rng_int(0, ext - 1);
-                    int e   = rng_int(b + 1, ext);
-                    beg[i]  = b;
-                    end[i]  = e;
-                }
-                shape_tracker_shrink(st, beg, end);
-            }
+            apply_random_op(st);
             if (!check_against_ref(st)) {
                 shape_tracker_print(st);
                 shape_tracker_free(st);
@@ -374,12 +377,134 @@ static int test_symbolic_shape(void) {
     return ok;
 }
 
+/* Cross-check shape_tracker_gather (concrete composition) against the symbolic
+ * index map (schedule_build_index_map, validated independently by the oracle
+ * above). With base[k] = k the gathered value equals the mapped offset, so for
+ * every output coordinate gather must equal the symbolically evaluated offset
+ * where valid, and 0 where the mask excludes it. This ties the concrete gather
+ * the scheduler will use to the already-proven symbolic path. */
+static int test_gather_matches_symbolic(void) {
+    for (int trial = 0; trial < 300; ++trial) {
+        int ndim = rng_int(1, 3);
+        int shape[MAXD];
+        for (int i = 0; i < ndim; ++i)
+            shape[i] = (rng_int(0, 4) == 0) ? 1 : rng_int(2, 4);
+
+        ShapeTracker* st = shape_tracker_create(shape, ndim);
+        int steps        = rng_int(1, 4);
+        for (int s = 0; s < steps; ++s)
+            apply_random_op(st);
+
+        int fd        = shape_tracker_ndim(st);
+        const int* fs = shape_tracker_shape(st);
+        LoopVar* vars = loop_vars_create(fs, fd);
+        IndexMap* im  = schedule_build_index_map_simplified(st, vars, fd);
+        const char* names[MAXD];
+        char nb[MAXD][16];
+        for (int i = 0; i < fd; ++i) {
+            snprintf(nb[i], sizeof(nb[i]), "idx%d", i);
+            names[i] = nb[i];
+        }
+        int64_t total = 1;
+        for (int i = 0; i < fd; ++i)
+            total *= fs[i];
+
+        /* First pass: the symbolic offsets (independently validated) tell us the
+         * largest base index any valid coordinate reaches, so base covers it. */
+        int ok = (im != NULL);
+        int64_t coord[MAXD], max_off = 0;
+        for (int64_t lin = 0; lin < total && ok; ++lin) {
+            int64_t rem = lin;
+            for (int i = fd - 1; i >= 0; --i) {
+                coord[i] = rem % fs[i];
+                rem /= fs[i];
+            }
+            int64_t off = 0, valid = 1;
+            sym_eval(im->flat_index, names, coord, fd, &off);
+            if (im->valid)
+                sym_eval(im->valid, names, coord, fd, &valid);
+            if (valid > 0 && off > max_off)
+                max_off = off;
+        }
+
+        int64_t nbase = max_off + 1;
+        float* base   = malloc((size_t)nbase * sizeof(float));
+        for (int64_t i = 0; i < nbase; ++i)
+            base[i] = (float)i;
+        float* got = malloc((size_t)total * sizeof(float));
+        shape_tracker_gather(st, base, got);
+
+        for (int64_t lin = 0; lin < total && ok; ++lin) {
+            int64_t rem = lin;
+            for (int i = fd - 1; i >= 0; --i) {
+                coord[i] = rem % fs[i];
+                rem /= fs[i];
+            }
+            int64_t off = 0, valid = 1;
+            sym_eval(im->flat_index, names, coord, fd, &off);
+            if (im->valid)
+                sym_eval(im->valid, names, coord, fd, &valid);
+            float expect = (valid > 0) ? (float)off : 0.0f;
+            if (got[lin] != expect)
+                ok = 0;
+        }
+
+        free(got);
+        free(base);
+        index_map_free(im);
+        loop_vars_free(vars, fd);
+        shape_tracker_free(st);
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+/* shape_tracker_from_strided tracks an existing non-contiguous layout. Gathering
+ * a transposed view, an offset sub-block, and a strided-then-reshaped view over a
+ * contiguous base must read exactly the referenced elements. */
+static int test_from_strided_gather(void) {
+    float base[6] = {0, 1, 2, 3, 4, 5};
+
+    int shp_t[2]     = {3, 2};
+    int64_t str_t[2] = {1, 3}; /* transpose of a row-major [2,3] */
+    ShapeTracker* a  = shape_tracker_from_strided(shp_t, str_t, 0, 2);
+    float got_t[6];
+    shape_tracker_gather(a, base, got_t);
+    float exp_t[6] = {0, 3, 1, 4, 2, 5};
+    int ok         = 1;
+    for (int i = 0; i < 6; i++)
+        ok &= got_t[i] == exp_t[i];
+    shape_tracker_free(a);
+
+    int shp_s[2]     = {2, 2};
+    int64_t str_s[2] = {3, 1}; /* a 2x2 sub-block starting at offset 1 */
+    ShapeTracker* b  = shape_tracker_from_strided(shp_s, str_s, 1, 2);
+    float got_s[4];
+    shape_tracker_gather(b, base, got_s);
+    float exp_s[4] = {1, 2, 4, 5};
+    for (int i = 0; i < 4; i++)
+        ok &= got_s[i] == exp_s[i];
+    /* compose a reshape on top of the strided view, then gather */
+    int r[1] = {4};
+    shape_tracker_reshape(b, r, 1);
+    float got_r[4];
+    shape_tracker_gather(b, base, got_r);
+    for (int i = 0; i < 4; i++)
+        ok &= got_r[i] == exp_s[i];
+    shape_tracker_free(b);
+
+    return ok;
+}
+
 int main(void) {
     cml_init();
     printf("=== ShapeTracker index composition ===\n");
     TEST(permute_reshape_oracle);
     TEST(merge_keeps_single_view);
     TEST(symbolic_shape);
+    TEST(from_strided_gather);
+    TEST(gather_matches_symbolic);
     TEST(random_chains);
     cml_cleanup();
     return TEST_SUMMARY();
