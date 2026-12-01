@@ -551,6 +551,152 @@ static void vjp_masked_fill(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a,
         gm_accum(m, a, g);
 }
 
+/** @brief d(trace): only the diagonal contributes. */
+static void vjp_trace(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    Tensor* eye = uop_eye_op(a->shape[a->ndim - 2], a->dtype, a->device);
+    Tensor* gb  = ad_expand(g, a->shape, a->ndim);
+    if (eye && gb)
+        gm_accum(m, a, uop_mul(gb, eye));
+}
+
+/** @brief d(cumsum): each x_i feeds every later output. */
+static void vjp_cumsum(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    CumsumParams* cp = (CumsumParams*)nd->params;
+    gm_accum(m, a, ad_revcumsum(g, cp ? cp->dim : 0));
+}
+
+/** @brief d(cumprod): revcum(g*out)/x. */
+static void vjp_cumprod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    CumsumParams* cp = (CumsumParams*)nd->params;
+    Tensor* r        = ad_revcumsum(uop_mul(g, nd->output), cp ? cp->dim : 0);
+    if (r)
+        gm_accum(m, a, uop_div(r, a));
+}
+
+/** @brief d(logcumsumexp): e^x_i * revcum(g*e^-out). */
+static void vjp_logcumsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    CumsumParams* cp = (CumsumParams*)nd->params;
+    Tensor* r        = ad_revcumsum(uop_mul(g, uop_exp(uop_neg(nd->output))), cp ? cp->dim : 0);
+    if (r)
+        gm_accum(m, a, uop_mul(uop_exp(a), r));
+}
+
+/** @brief d(cummax/cummin): grad to positions where input equals output. */
+static void vjp_cummax_min(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_cmpeq(a, nd->output)));
+}
+
+/** @brief d(tile): fold the repeated copies back together. */
+static void vjp_tile(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* out    = nd->output;
+    TileParams* tp = (TileParams*)nd->params;
+    if (tp && tp->repeats && a->ndim <= 8 && a->ndim == out->ndim) {
+        int vs[16], sd[8], nsd = 0;
+        for (int d = 0; d < a->ndim; d++) {
+            vs[2 * d]     = tp->repeats[d];
+            vs[2 * d + 1] = a->shape[d];
+            if (tp->repeats[d] > 1)
+                sd[nsd++] = 2 * d;
+        }
+        Tensor* v = ad_reshape(g, vs, a->ndim * 2);
+        Tensor* r = nsd ? ad_sum_axes(v, sd, nsd) : v;
+        if (r)
+            gm_accum(m, a, ad_reshape(r, a->shape, a->ndim));
+    }
+}
+
+/** @brief d(repeat_interleave): sum the reps copies along the repeated axis. */
+static void vjp_repeat_interleave(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    RepeatInterleaveParams* rp = (RepeatInterleaveParams*)nd->params;
+    int reps                   = rp && rp->repeats > 0 ? rp->repeats : 1;
+    int dim                    = rp ? rp->dim : 0;
+    if (dim < 0)
+        dim += a->ndim;
+    if (reps > 1 && dim >= 0 && dim < a->ndim && a->ndim < 8) {
+        int vs[16], k = 0;
+        for (int d = 0; d < a->ndim; d++) {
+            vs[k++] = a->shape[d];
+            if (d == dim)
+                vs[k++] = reps;
+        }
+        int sd[1] = {dim + 1};
+        Tensor* v = ad_reshape(g, vs, k);
+        Tensor* r = ad_sum_axes(v, sd, 1);
+        if (r)
+            gm_accum(m, a, ad_reshape(r, a->shape, a->ndim));
+    } else {
+        gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
+    }
+}
+
+/** @brief d(diag): diag and diagonal are each other's gradient. */
+static void vjp_diag(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    DiagParams* dp = (DiagParams*)nd->params;
+    int off        = dp ? dp->offset : 0;
+    if (a->ndim == 1)
+        gm_accum(m, a, uop_diagonal(g, off, 0, 1));
+    else
+        gm_accum(m, a, uop_diag(g, off));
+}
+
+/** @brief d(diagonal): the adjoint is diag back into a matrix. */
+static void vjp_diagonal(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    DiagParams* dp = (DiagParams*)nd->params;
+    int off        = dp ? dp->offset : 0;
+    if (a->ndim == 2)
+        gm_accum(m, a, uop_diag(g, off));
+}
+
+/** @brief d(lerp): a + t*(b-a); grads to a, b and the weight t. */
+static void vjp_lerp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    Tensor* t = (nd->num_inputs >= 3) ? nd->inputs[2] : NULL;
+    if (t) {
+        gm_accum(m, a, unbroadcast(uop_mul(g, uop_sub(ad_k(g, 1.0f), t)), a->shape, a->ndim));
+        if (b)
+            gm_accum(m, b, unbroadcast(uop_mul(g, t), b->shape, b->ndim));
+        if (b)
+            gm_accum(m, t, unbroadcast(uop_mul(g, uop_sub(b, a)), t->shape, t->ndim));
+    }
+}
+
+/** @brief d(pad): dX = shrink(g) to the interior. */
+static void vjp_pad(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    PadParams* pp = (PadParams*)nd->params;
+    if (pp && pp->pad_widths) {
+        int st[16], en[16];
+        for (int d = 0; d < a->ndim; d++) {
+            st[d] = pp->pad_widths[2 * d];
+            en[d] = st[d] + a->shape[d];
+        }
+        gm_accum(m, a, uop_shrink(g, st, en, a->ndim));
+    }
+}
+
+/** @brief d(shrink): dX = pad(g) back to full. */
+static void vjp_shrink(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    ShrinkParams* sp = (ShrinkParams*)nd->params;
+    if (sp && sp->starts && sp->ends) {
+        int pw[32];
+        for (int d = 0; d < a->ndim; d++) {
+            pw[2 * d]     = sp->starts[d];
+            pw[2 * d + 1] = a->shape[d] - sp->ends[d];
+        }
+        gm_accum(m, a, uop_pad(g, pw, a->ndim, 0.0f));
+    }
+}
+
 /* pm_gradient: each op's derivative is a rewrite rule dispatched through the
  * shared pattern matcher, not an array index. A rule pairs an op pattern
  * (matched via cml_pattern_match) with the VJP emitter above; the reverse pass
@@ -632,6 +778,19 @@ static void grad_pm_build(void) {
     grad_rule_register(UOP_FLATTEN, vjp_reshape_like);
     grad_rule_register(UOP_UNFLATTEN, vjp_reshape_like);
     grad_rule_register(UOP_MASKED_FILL, vjp_masked_fill);
+    grad_rule_register(UOP_TRACE, vjp_trace);
+    grad_rule_register(UOP_CUMSUM, vjp_cumsum);
+    grad_rule_register(UOP_CUMPROD, vjp_cumprod);
+    grad_rule_register(UOP_LOGCUMSUMEXP, vjp_logcumsumexp);
+    grad_rule_register(UOP_CUMMAX, vjp_cummax_min);
+    grad_rule_register(UOP_CUMMIN, vjp_cummax_min);
+    grad_rule_register(UOP_TILE, vjp_tile);
+    grad_rule_register(UOP_REPEAT_INTERLEAVE, vjp_repeat_interleave);
+    grad_rule_register(UOP_DIAG, vjp_diag);
+    grad_rule_register(UOP_DIAGONAL, vjp_diagonal);
+    grad_rule_register(UOP_LERP, vjp_lerp);
+    grad_rule_register(UOP_PAD, vjp_pad);
+    grad_rule_register(UOP_SHRINK, vjp_shrink);
     g_grad_pm_ready = true;
 }
 
@@ -1377,121 +1536,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
             gm_accum(m, a, uop_mul(gb, uop_exp(uop_sub(a, ob))));
         break;
     }
-    case UOP_TRACE: { /* only the diagonal contributes */
-        Tensor* eye = uop_eye_op(a->shape[a->ndim - 2], a->dtype, a->device);
-        Tensor* gb  = ad_expand(g, a->shape, a->ndim);
-        if (eye && gb)
-            gm_accum(m, a, uop_mul(gb, eye));
-        break;
-    }
-    /* ── Cumulative ops ───────────────────────────────────────────── */
-    case UOP_CUMSUM: { /* each x_i feeds every later output */
-        CumsumParams* cp = (CumsumParams*)nd->params;
-        gm_accum(m, a, ad_revcumsum(g, cp ? cp->dim : 0));
-        break;
-    }
-    case UOP_CUMPROD: { /* revcum(g·out)/x */
-        CumsumParams* cp = (CumsumParams*)nd->params;
-        Tensor* r        = ad_revcumsum(uop_mul(g, out), cp ? cp->dim : 0);
-        if (r)
-            gm_accum(m, a, uop_div(r, a));
-        break;
-    }
-    case UOP_LOGCUMSUMEXP: { /* e^x_i · revcum(g·e^-out) */
-        CumsumParams* cp = (CumsumParams*)nd->params;
-        Tensor* r        = ad_revcumsum(uop_mul(g, uop_exp(uop_neg(out))), cp ? cp->dim : 0);
-        if (r)
-            gm_accum(m, a, uop_mul(uop_exp(a), r));
-        break;
-    }
-    case UOP_CUMMAX:
-    case UOP_CUMMIN: {
-        /* The running extremum is carried by whichever element set it, so
-         * the gradient goes to the positions where input equals output.
-         * On a tie this spreads across the tied positions instead of
-         * picking the first, because the op does not surface its indices. */
-        CumsumParams* cp = (CumsumParams*)nd->params;
-        (void)cp;
-        gm_accum(m, a, uop_mul(g, uop_cmpeq(a, out)));
-        break;
-    }
-    /* ── Repetition: fold the copies back together ────────────────── */
-    case UOP_TILE: {
-        /* Exact rather than the eager rule's flat `i % numel` fold, which
-         * only lands correctly when the repeats sit on the leading axis.
-         * out[i0,i1,..] = in[i0 % s0, i1 % s1, ..], so viewing the gradient
-         * as [r0,s0,r1,s1,..] puts every copy of an element on the even
-         * axes; summing those is the fold, whatever the layout. */
-        TileParams* tp = (TileParams*)nd->params;
-        if (tp && tp->repeats && a->ndim <= 8 && a->ndim == out->ndim) {
-            int vs[16], sd[8], nsd = 0;
-            for (int d = 0; d < a->ndim; d++) {
-                vs[2 * d]     = tp->repeats[d];
-                vs[2 * d + 1] = a->shape[d];
-                if (tp->repeats[d] > 1)
-                    sd[nsd++] = 2 * d;
-            }
-            Tensor* v = ad_reshape(g, vs, a->ndim * 2);
-            Tensor* r = nsd ? ad_sum_axes(v, sd, nsd) : v;
-            if (r)
-                gm_accum(m, a, ad_reshape(r, a->shape, a->ndim));
-        }
-        break;
-    }
-    case UOP_REPEAT_INTERLEAVE: {
-        /* Each element became `reps` adjacent copies along `dim`, so that
-         * axis views as [size, reps] and the gradient sums over reps. */
-        RepeatInterleaveParams* rp = (RepeatInterleaveParams*)nd->params;
-        int reps                   = rp && rp->repeats > 0 ? rp->repeats : 1;
-        int dim                    = rp ? rp->dim : 0;
-        if (dim < 0)
-            dim += a->ndim;
-        if (reps > 1 && dim >= 0 && dim < a->ndim && a->ndim < 8) {
-            int vs[16], k = 0;
-            for (int d = 0; d < a->ndim; d++) {
-                vs[k++] = a->shape[d];
-                if (d == dim)
-                    vs[k++] = reps;
-            }
-            int sd[1] = {dim + 1};
-            Tensor* v = ad_reshape(g, vs, k);
-            Tensor* r = ad_sum_axes(v, sd, 1);
-            if (r)
-                gm_accum(m, a, ad_reshape(r, a->shape, a->ndim));
-        } else {
-            gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
-        }
-        break;
-    }
-    /* ── Diagonals: diag and diagonal are each other's gradient ────── */
-    case UOP_DIAG: {
-        DiagParams* dp = (DiagParams*)nd->params;
-        int off        = dp ? dp->offset : 0;
-        if (a->ndim == 1)
-            gm_accum(m, a, uop_diagonal(g, off, 0, 1)); /* 1-D -> matrix */
-        else
-            gm_accum(m, a, uop_diag(g, off)); /* matrix -> 1-D */
-        break;
-    }
-    case UOP_DIAGONAL: {
-        DiagParams* dp = (DiagParams*)nd->params;
-        int off        = dp ? dp->offset : 0;
-        if (a->ndim == 2)
-            gm_accum(m, a, uop_diag(g, off));
-        break;
-    }
-    /* ── Interpolation ────────────────────────────────────────────── */
-    case UOP_LERP: { /* a + t·(b-a) */
-        Tensor* t = (nd->num_inputs >= 3) ? nd->inputs[2] : NULL;
-        if (t) {
-            gm_accum(m, a, unbroadcast(uop_mul(g, uop_sub(ad_k(g, 1.0f), t)), a->shape, a->ndim));
-            if (b)
-                gm_accum(m, b, unbroadcast(uop_mul(g, t), b->shape, b->ndim));
-            if (b)
-                gm_accum(m, t, unbroadcast(uop_mul(g, uop_sub(b, a)), t->shape, t->ndim));
-        }
-        break;
-    }
     /* ── Scatter: the destination keeps everything it was not overwritten
      * at, and the source picks up the gradient at the positions it wrote. */
     case UOP_SCATTER: {
@@ -1623,30 +1667,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         Tensor* oe   = ad_expand(ad_reshape(out, ks, a->ndim), a->shape, a->ndim);
         Tensor* mask = uop_cmpge(a, oe); /* 1 at max positions */
         gm_accum(m, a, uop_mul(ge, mask));
-        break;
-    }
-    case UOP_PAD: { /* dX = shrink(g) to the interior */
-        PadParams* pp = (PadParams*)nd->params;
-        if (pp && pp->pad_widths) {
-            int st[16], en[16];
-            for (int d = 0; d < a->ndim; d++) {
-                st[d] = pp->pad_widths[2 * d];
-                en[d] = st[d] + a->shape[d];
-            }
-            gm_accum(m, a, uop_shrink(g, st, en, a->ndim));
-        }
-        break;
-    }
-    case UOP_SHRINK: { /* dX = pad(g) back to full */
-        ShrinkParams* sp = (ShrinkParams*)nd->params;
-        if (sp && sp->starts && sp->ends) {
-            int pw[32];
-            for (int d = 0; d < a->ndim; d++) {
-                pw[2 * d]     = sp->starts[d];
-                pw[2 * d + 1] = a->shape[d] - sp->ends[d];
-            }
-            gm_accum(m, a, uop_pad(g, pw, a->ndim, 0.0f));
-        }
         break;
     }
     /* no gradient: constants and boolean-producing ops */
