@@ -1,6 +1,7 @@
 /* Rewrites composite ops into ~28 primitives so backends handle a minimal set. */
 
 #include "ops/ir/decompose.h"
+#include "ops/ir/pattern_matcher.h"
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "tensor/tensor.h"
@@ -3341,8 +3342,139 @@ static int decompose_conv_transpose3d(CMLGraph_t ir, struct IRNode* node) {
  * @param start (struct IRNode*)
  * @return (int)
  */
+/* pm_lower: op lowering as graph rewrites. Each composite op's decomposition is
+ * a rule matched through the shared pattern matcher (mirroring pm_gradient in
+ * autodiff.c); on a match the decompose fn EMITS the lowered primitive IR into
+ * the graph. The rule table replaces the dispatch switch. Op-indexed (tinygrad
+ * pdict) for O(1) dispatch while the match runs through cml_pattern_match. A
+ * rule may carry a guard predicate (tinygrad UPat's condition) so lowering can
+ * be declined per node -- SIGN keeps itself intact when a gradient is wanted. */
+typedef int (*CMLDecomposeFn)(CMLGraph_t ir, struct IRNode* node);
+typedef bool (*CMLLowerGuardFn)(const struct IRNode* node);
+
+typedef struct {
+    CMLPatternNode* pattern;
+    CMLDecomposeFn fn;
+    CMLLowerGuardFn guard;
+} CMLLowerRule;
+
+static CMLLowerRule g_lower_rules[UOP_COUNT];
+static int g_lower_rule_count = 0;
+static int g_lower_by_op[UOP_COUNT];
+static bool g_lower_pm_ready = false;
+
+/**
+ * @brief SIGN lowers to comparisons that carry no gradient, so keep it intact
+ * when a gradient is wanted (its VJP emits the correct zeros-almost-everywhere).
+ * @param node const struct IRNode* candidate sign node
+ * @return bool true if the node may be lowered (no gradient needed)
+ */
+static bool lower_guard_sign(const struct IRNode* node) { return !node->requires_grad; }
+
+/**
+ * @brief Register one lowering rewrite rule (op pattern -> decompose emitter).
+ * @param op UOpType composite op the rule matches
+ * @param fn CMLDecomposeFn emitter that lowers the op to primitive IR
+ * @return void
+ */
+static void lower_rule_register(UOpType op, CMLDecomposeFn fn) {
+    g_lower_by_op[op]                         = g_lower_rule_count;
+    g_lower_rules[g_lower_rule_count].pattern = cml_pattern_op_any(op);
+    g_lower_rules[g_lower_rule_count].fn      = fn;
+    g_lower_rules[g_lower_rule_count].guard   = NULL;
+    g_lower_rule_count++;
+}
+
+/**
+ * @brief Build pm_lower once: the registry of op-pattern -> decompose rules.
+ * @return void
+ */
+static void lower_pm_build(void) {
+    if (g_lower_pm_ready)
+        return;
+    for (int i = 0; i < UOP_COUNT; i++)
+        g_lower_by_op[i] = -1;
+    lower_rule_register(UOP_NEG, decompose_neg);
+    lower_rule_register(UOP_SUB, decompose_sub);
+    lower_rule_register(UOP_DIV, decompose_div);
+    lower_rule_register(UOP_FLATTEN, decompose_flatten);
+    lower_rule_register(UOP_RELU, decompose_relu);
+    lower_rule_register(UOP_RELU6, decompose_relu6);
+    lower_rule_register(UOP_SILU, decompose_silu);
+    lower_rule_register(UOP_GELU, decompose_gelu);
+    lower_rule_register(UOP_HARDSWISH, decompose_hardswish);
+    lower_rule_register(UOP_MISH, decompose_mish);
+    lower_rule_register(UOP_SIGMOID, decompose_sigmoid);
+    lower_rule_register(UOP_TANH, decompose_tanh);
+    lower_rule_register(UOP_SQUARE, decompose_square);
+    lower_rule_register(UOP_RSQRT, decompose_rsqrt);
+    lower_rule_register(UOP_ABS, decompose_abs);
+    lower_rule_register(UOP_CMPEQ, decompose_cmpeq);
+    lower_rule_register(UOP_CMPNE, decompose_cmpne);
+    lower_rule_register(UOP_CMPLE, decompose_cmple);
+    lower_rule_register(UOP_CMPGT, decompose_cmpgt);
+    lower_rule_register(UOP_CMPGE, decompose_cmpge);
+    lower_rule_register(UOP_MINIMUM, decompose_minimum);
+    lower_rule_register(UOP_COS, decompose_cos);
+    lower_rule_register(UOP_TAN, decompose_tan);
+    lower_rule_register(UOP_LOG2, decompose_log2);
+    lower_rule_register(UOP_EXP2, decompose_exp2);
+    lower_rule_register(UOP_LOG10, decompose_log10);
+    lower_rule_register(UOP_LOGADDEXP, decompose_logaddexp);
+    lower_rule_register(UOP_MOD, decompose_mod);
+    lower_rule_register(UOP_IDIV, decompose_idiv);
+    lower_rule_register(UOP_COPYSIGN, decompose_copysign);
+    lower_rule_register(UOP_SIGN, decompose_sign);
+    lower_rule_register(UOP_SINH, decompose_sinh);
+    lower_rule_register(UOP_COSH, decompose_cosh);
+    lower_rule_register(UOP_ATANH, decompose_atanh);
+    lower_rule_register(UOP_MAXPOOL2D, decompose_maxpool2d);
+    lower_rule_register(UOP_AVGPOOL2D, decompose_avgpool2d);
+    lower_rule_register(UOP_CONV2D, decompose_conv2d);
+    lower_rule_register(UOP_CONV3D, decompose_conv3d);
+    lower_rule_register(UOP_CONV_TRANSPOSE2D, decompose_conv_transpose2d);
+    lower_rule_register(UOP_CONV_TRANSPOSE3D, decompose_conv_transpose3d);
+    lower_rule_register(UOP_MEAN, decompose_mean);
+    lower_rule_register(UOP_VAR, decompose_var);
+    lower_rule_register(UOP_STD, decompose_std);
+    lower_rule_register(UOP_MIN_REDUCE, decompose_min_reduce);
+    lower_rule_register(UOP_LOGICAL_NOT, decompose_logical_not);
+    lower_rule_register(UOP_LOGICAL_AND, decompose_logical_and);
+    lower_rule_register(UOP_LOGICAL_OR, decompose_logical_or);
+    lower_rule_register(UOP_CLAMP, decompose_clamp);
+    lower_rule_register(UOP_ELU, decompose_elu);
+    lower_rule_register(UOP_SELU, decompose_selu);
+    lower_rule_register(UOP_CELU, decompose_celu);
+    lower_rule_register(UOP_SOFTSIGN, decompose_softsign);
+    lower_rule_register(UOP_SOFTPLUS, decompose_softplus);
+    lower_rule_register(UOP_LOGSIGMOID, decompose_logsigmoid);
+    lower_rule_register(UOP_ERFC, decompose_erfc);
+    g_lower_rules[g_lower_by_op[UOP_SIGN]].guard = lower_guard_sign;
+    g_lower_pm_ready                             = true;
+}
+
+/**
+ * @brief Find the decompose emitter whose lowering rule matches @p node, or NULL.
+ * @param ir CMLGraph_t graph the node lives in
+ * @param node struct IRNode* node to lower
+ * @return CMLDecomposeFn matched emitter, or NULL when no rule applies
+ */
+static CMLDecomposeFn lower_pm_match(CMLGraph_t ir, struct IRNode* node) {
+    if ((int)node->type < 0 || (int)node->type >= UOP_COUNT)
+        return NULL;
+    int ri = g_lower_by_op[node->type];
+    if (ri < 0)
+        return NULL;
+    const CMLLowerRule* rule = &g_lower_rules[ri];
+    CMLMatchResult mr        = {0};
+    if (cml_pattern_match(ir, rule->pattern, node, &mr) && (!rule->guard || rule->guard(node)))
+        return rule->fn;
+    return NULL;
+}
+
 static int decompose_scan(CMLGraph_t ir, struct IRNode* start) {
     LOG_DEBUG("Running IR decomposition pass");
+    lower_pm_build();
 
     /* Fixpoint: some rules EMIT other composite ops (e.g. VAR→…→SUB, softsign
      * →DIV, sigmoid→NEG). Inserted nodes aren't revisited within one scan, so
@@ -3366,245 +3498,10 @@ static int decompose_scan(CMLGraph_t ir, struct IRNode* start) {
 
             g_lowering_src = node;
 
-            switch (node->type) {
-            case UOP_NEG:
-                result     = decompose_neg(ir, node);
+            CMLDecomposeFn dfn = lower_pm_match(ir, node);
+            if (dfn) {
+                result     = dfn(ir, node);
                 decomposed = true;
-                break;
-            case UOP_SUB:
-                result     = decompose_sub(ir, node);
-                decomposed = true;
-                break;
-            case UOP_DIV:
-                result     = decompose_div(ir, node);
-                decomposed = true;
-                break;
-            case UOP_FLATTEN:
-                result     = decompose_flatten(ir, node);
-                decomposed = true;
-                break;
-            case UOP_RELU:
-                result     = decompose_relu(ir, node);
-                decomposed = true;
-                break;
-            case UOP_RELU6:
-                result     = decompose_relu6(ir, node);
-                decomposed = true;
-                break;
-            case UOP_SILU:
-                result     = decompose_silu(ir, node);
-                decomposed = true;
-                break;
-            case UOP_GELU:
-                result     = decompose_gelu(ir, node);
-                decomposed = true;
-                break;
-            case UOP_HARDSWISH:
-                result     = decompose_hardswish(ir, node);
-                decomposed = true;
-                break;
-            case UOP_MISH:
-                result     = decompose_mish(ir, node);
-                decomposed = true;
-                break;
-            case UOP_SIGMOID:
-                result     = decompose_sigmoid(ir, node);
-                decomposed = true;
-                break;
-            case UOP_TANH:
-                result     = decompose_tanh(ir, node);
-                decomposed = true;
-                break;
-            case UOP_SQUARE:
-                result     = decompose_square(ir, node);
-                decomposed = true;
-                break;
-            case UOP_RSQRT:
-                result     = decompose_rsqrt(ir, node);
-                decomposed = true;
-                break;
-            case UOP_ABS:
-                result     = decompose_abs(ir, node);
-                decomposed = true;
-                break;
-
-            case UOP_CMPEQ:
-                result     = decompose_cmpeq(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CMPNE:
-                result     = decompose_cmpne(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CMPLE:
-                result     = decompose_cmple(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CMPGT:
-                result     = decompose_cmpgt(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CMPGE:
-                result     = decompose_cmpge(ir, node);
-                decomposed = true;
-                break;
-            case UOP_MINIMUM:
-                result     = decompose_minimum(ir, node);
-                decomposed = true;
-                break;
-
-            case UOP_COS:
-                result     = decompose_cos(ir, node);
-                decomposed = true;
-                break;
-            case UOP_TAN:
-                result     = decompose_tan(ir, node);
-                decomposed = true;
-                break;
-            case UOP_LOG2:
-                result     = decompose_log2(ir, node);
-                decomposed = true;
-                break;
-            case UOP_EXP2:
-                result     = decompose_exp2(ir, node);
-                decomposed = true;
-                break;
-            case UOP_LOG10:
-                result     = decompose_log10(ir, node);
-                decomposed = true;
-                break;
-            case UOP_LOGADDEXP:
-                result     = decompose_logaddexp(ir, node);
-                decomposed = true;
-                break;
-            case UOP_MOD:
-                result     = decompose_mod(ir, node);
-                decomposed = true;
-                break;
-            case UOP_IDIV:
-                result     = decompose_idiv(ir, node);
-                decomposed = true;
-                break;
-            case UOP_COPYSIGN:
-                result     = decompose_copysign(ir, node);
-                decomposed = true;
-                break;
-            case UOP_SIGN:
-                /* Keep sign() intact when a gradient is wanted. Lowered, it becomes
-                 * (x>0)-(x<0), and comparisons carry no gradient -- so the chain
-                 * ends there and everything upstream of a sign() silently stops
-                 * training. Left whole, the autodiff rule emits the zeros that its
-                 * derivative (zero almost everywhere) actually is. The executor has
-                 * a direct SIGN kernel, so nothing is lost by not lowering it. */
-                if (node->requires_grad) {
-                    decomposed = false;
-                    break;
-                }
-                result     = decompose_sign(ir, node);
-                decomposed = true;
-                break;
-            case UOP_SINH:
-                result     = decompose_sinh(ir, node);
-                decomposed = true;
-                break;
-            case UOP_COSH:
-                result     = decompose_cosh(ir, node);
-                decomposed = true;
-                break;
-            case UOP_ATANH:
-                result     = decompose_atanh(ir, node);
-                decomposed = true;
-                break;
-
-            case UOP_MAXPOOL2D:
-                result     = decompose_maxpool2d(ir, node);
-                decomposed = true;
-                break;
-            case UOP_AVGPOOL2D:
-                result     = decompose_avgpool2d(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CONV2D:
-                result     = decompose_conv2d(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CONV3D:
-                result     = decompose_conv3d(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CONV_TRANSPOSE2D:
-                result     = decompose_conv_transpose2d(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CONV_TRANSPOSE3D:
-                result     = decompose_conv_transpose3d(ir, node);
-                decomposed = true;
-                break;
-
-            case UOP_MEAN:
-                result     = decompose_mean(ir, node);
-                decomposed = true;
-                break;
-            case UOP_VAR:
-                result     = decompose_var(ir, node);
-                decomposed = true;
-                break;
-            case UOP_STD:
-                result     = decompose_std(ir, node);
-                decomposed = true;
-                break;
-            case UOP_MIN_REDUCE:
-                result     = decompose_min_reduce(ir, node);
-                decomposed = true;
-                break;
-
-            case UOP_LOGICAL_NOT:
-                result     = decompose_logical_not(ir, node);
-                decomposed = true;
-                break;
-            case UOP_LOGICAL_AND:
-                result     = decompose_logical_and(ir, node);
-                decomposed = true;
-                break;
-            case UOP_LOGICAL_OR:
-                result     = decompose_logical_or(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CLAMP:
-                result     = decompose_clamp(ir, node);
-                decomposed = true;
-                break;
-            case UOP_ELU:
-                result     = decompose_elu(ir, node);
-                decomposed = true;
-                break;
-            case UOP_SELU:
-                result     = decompose_selu(ir, node);
-                decomposed = true;
-                break;
-            case UOP_CELU:
-                result     = decompose_celu(ir, node);
-                decomposed = true;
-                break;
-            case UOP_SOFTSIGN:
-                result     = decompose_softsign(ir, node);
-                decomposed = true;
-                break;
-            case UOP_SOFTPLUS:
-                result     = decompose_softplus(ir, node);
-                decomposed = true;
-                break;
-            case UOP_LOGSIGMOID:
-                result     = decompose_logsigmoid(ir, node);
-                decomposed = true;
-                break;
-            case UOP_ERFC:
-                result     = decompose_erfc(ir, node);
-                decomposed = true;
-                break;
-
-            default:
-                break;
             }
 
             if (result != 0 && decomposed)
