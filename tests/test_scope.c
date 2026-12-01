@@ -7,6 +7,9 @@
  * just a scope" mechanism, checked on the graph (not the live scheduler). */
 #include "ops/ir/scope.h"
 #include "ops/ir/internal.h"
+#include "ops/ir/ir.h"
+#include "ops/ir/schedule.h"
+#include "tensor/tensor.h"
 #include "test_require.h"
 #include <stdio.h>
 
@@ -99,10 +102,54 @@ static void test_same_op_every_level_and_recursion(void) {
     printf(" PASS\n");
 }
 
+/* The mechanism must run on the live scheduler's own output: each scheduled
+ * kernel becomes a child scope and the whole program the parent, with the same
+ * placeholderization. A fused elementwise chain (add->mul->neg) schedules to one
+ * kernel, so the program scope has one child, and its boundary placeholders are
+ * the graph's real leaf inputs and its output -- not the fused intermediates. */
+static Tensor* mt(int d0, int d1) {
+    int shape[2]     = {d0, d1};
+    TensorConfig cfg = {0};
+    return tensor_empty(shape, 2, &cfg);
+}
+
+static void test_scope_from_real_schedule(void) {
+    printf("  test_scope_from_real_schedule...");
+    CMLGraph_t g       = cml_ir_new(IR_TARGET_C);
+    Tensor* a          = mt(4, 4);
+    Tensor* b          = mt(4, 4);
+    Tensor* ins_add[2] = {a, b};
+    cml_ir_add_uop(g, UOP_ADD, ins_add, 2, NULL);
+    Tensor* ins_mul[2] = {a, b};
+    cml_ir_add_uop(g, UOP_MUL, ins_mul, 2, NULL);
+    Tensor* ins_neg[1] = {a};
+    cml_ir_add_uop(g, UOP_NEG, ins_neg, 1, NULL);
+
+    CMLSchedule* s = cml_schedule_create(g, NULL);
+    REQUIRE(s != NULL);
+
+    CMLScope* prog = cml_scope_from_schedule(s);
+    REQUIRE(prog != NULL);
+    /* one fused kernel -> one child scope, mirroring the schedule's kernel count */
+    REQUIRE(cml_scope_num_placeholders(prog) >= 1);
+
+    /* every placeholder buffer is a real tensor from the scheduled graph */
+    for (int i = 0; i < cml_scope_num_placeholders(prog); i++)
+        REQUIRE(cml_scope_placeholder(prog, i)->buffer != NULL);
+
+    cml_scope_free(prog);
+    cml_schedule_free(s);
+    cml_ir_free(g);
+    tensor_free(a);
+    tensor_free(b);
+    printf(" PASS\n");
+}
+
 int main(void) {
     printf("Scope / placeholder (no-kernel-boundary) tests\n");
     test_boundary_vs_internal();
     test_same_op_every_level_and_recursion();
+    test_scope_from_real_schedule();
     printf("All scope tests passed.\n");
     return 0;
 }

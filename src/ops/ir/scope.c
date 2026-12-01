@@ -1,10 +1,12 @@
 #include "ops/ir/scope.h"
 #include "ops/ir/internal.h"
+#include "ops/ir/schedule.h"
 #include "alloc/cml_allocator.h"
 
 struct CMLScope {
     struct IRNode** nodes;
     int num_nodes;
+    struct IRNode** owned_nodes; /* non-NULL when the scope owns its node array */
     CMLPlaceholder* placeholders;
     int num_placeholders;
     int placeholder_cap;
@@ -196,5 +198,61 @@ void cml_scope_free(CMLScope* scope) {
         cml_scope_free(scope->children[c]);
     cml_free(scope->children);
     cml_free(scope->placeholders);
+    cml_free(scope->owned_nodes);
     cml_free(scope);
+}
+
+/**
+ * Build the scope tree of a real schedule: the whole program is the parent
+ * scope, each scheduled kernel is a child scope over its ops, and the one
+ * placeholder mechanism is run over the tree. This applies "a kernel is just a
+ * scope" to the live scheduler's own output rather than to synthetic nodes.
+ * @param sched (const CMLSchedule*)
+ * @return (CMLScope*)
+ */
+CMLScope* cml_scope_from_schedule(const CMLSchedule* sched) {
+    if (!sched)
+        return NULL;
+
+    int total = 0;
+    for (int i = 0; i < sched->num_items; i++)
+        if (sched->items[i])
+            total += sched->items[i]->num_ops;
+
+    struct IRNode** all =
+        (struct IRNode**)cml_calloc((size_t)(total > 0 ? total : 1), sizeof(struct IRNode*));
+    if (!all)
+        return NULL;
+    int w = 0;
+    for (int i = 0; i < sched->num_items; i++) {
+        CMLScheduleItem* it = sched->items[i];
+        if (!it)
+            continue;
+        for (int o = 0; o < it->num_ops; o++)
+            all[w++] = it->ops[o];
+    }
+
+    CMLScope* parent = cml_scope_create(all, w);
+    if (!parent) {
+        cml_free(all);
+        return NULL;
+    }
+    parent->owned_nodes = all; /* freed with the scope */
+
+    for (int i = 0; i < sched->num_items; i++) {
+        CMLScheduleItem* it = sched->items[i];
+        if (!it || it->num_ops <= 0)
+            continue;
+        CMLScope* child = cml_scope_create(it->ops, it->num_ops);
+        if (!child || cml_scope_add_child(parent, child) != 0) {
+            cml_scope_free(child);
+            cml_scope_free(parent);
+            return NULL;
+        }
+    }
+    if (cml_scope_placeholderize(parent) != 0) {
+        cml_scope_free(parent);
+        return NULL;
+    }
+    return parent;
 }

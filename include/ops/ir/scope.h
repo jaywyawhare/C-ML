@@ -9,6 +9,7 @@ extern "C" {
 
 struct IRNode;
 struct Tensor;
+struct CMLSchedule;
 
 /* Scopes instead of kernels.
  *
@@ -75,6 +76,13 @@ const CMLPlaceholder* cml_scope_placeholder(const CMLScope* scope, int i);
  * @return int
  */
 int cml_scope_num_inputs(const CMLScope* scope);
+
+/**
+ * @brief Build the scope tree of a real schedule (program parent, kernel children).
+ * @param sched const struct CMLSchedule*
+ * @return CMLScope*
+ */
+CMLScope* cml_scope_from_schedule(const struct CMLSchedule* sched);
 
 /**
  * @brief Free a scope and, recursively, its children.
