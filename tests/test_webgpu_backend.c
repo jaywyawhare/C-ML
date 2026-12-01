@@ -32,6 +32,44 @@ static void test_wgsl_generate_add(void) {
     printf("PASS\n");
 }
 
+/* WGSL is a non-C renderer: its op expressions use WGSL-only syntax that is
+ * INVALID C, so it cannot share the cstyle (C-expression) op table. This
+ * validates each such op renders its WGSL form, which doubles as the concrete
+ * demonstration that a cstyle migration would emit broken shaders. */
+static void test_wgsl_is_not_c(void) {
+    printf("  test_wgsl_is_not_c...");
+    struct IRNode node;
+
+    /* CMPLT: WGSL has no C cast -- uses select(), not (float)(...). */
+    memset(&node, 0, sizeof(node));
+    node.type  = UOP_CMPLT;
+    char* wgsl = cml_wgsl_generate(&node);
+    REQUIRE(wgsl != NULL);
+    REQUIRE(strstr(wgsl, "select(") != NULL);
+    REQUIRE(strstr(wgsl, "(float)") == NULL); /* the cstyle form is invalid WGSL */
+    cml_free(wgsl);
+
+    /* ABS: WGSL uses abs(), not C's fabs(). */
+    memset(&node, 0, sizeof(node));
+    node.type = UOP_ABS;
+    wgsl      = cml_wgsl_generate(&node);
+    REQUIRE(wgsl != NULL);
+    REQUIRE(strstr(wgsl, "abs(a[idx])") != NULL);
+    REQUIRE(strstr(wgsl, "fabs(") == NULL);
+    cml_free(wgsl);
+
+    /* f32 storage type and no C `1.0f` literal suffix. */
+    memset(&node, 0, sizeof(node));
+    node.type = UOP_RECIP;
+    wgsl      = cml_wgsl_generate(&node);
+    REQUIRE(wgsl != NULL);
+    REQUIRE(strstr(wgsl, "array<f32>") != NULL);
+    REQUIRE(strstr(wgsl, "1.0f") == NULL); /* WGSL f32 literal is 1.0, not 1.0f */
+    cml_free(wgsl);
+
+    printf("PASS\n");
+}
+
 static void test_wgsl_generate_mul(void) {
     printf("  test_wgsl_generate_mul...");
 
@@ -108,6 +146,7 @@ int main(void) {
 
     /* WGSL codegen tests do not require a WebGPU device */
     test_wgsl_generate_add();
+    test_wgsl_is_not_c();
     test_wgsl_generate_mul();
     test_wgsl_generate_exp();
     test_webgpu_availability();
