@@ -4,6 +4,7 @@
 #include "ops/ir/internal.h"
 #include "ops/ir/execution_typed.h"
 #include "tensor/dtype_access.h"
+#include "tensor/shape_tracker.h"
 
 /* Upper bound on the naive-matmul block size (stack accumulator width). */
 #define CML_MATMUL_MAX_BLOCK 256
@@ -2760,6 +2761,103 @@ static float* unview_output(Tensor* out, const float* in_data) {
  * @param node (struct IRNode*)
  * @return (int)
  */
+#define ST_EXEC_MAXDIM 16
+
+/**
+ * @brief Report whether a uop is a pure movement op.
+ * @param type int
+ * @return int
+ */
+static int is_movement_uop_exec(int type) {
+    return type == UOP_RESHAPE || type == UOP_PERMUTE || type == UOP_EXPAND || type == UOP_SHRINK ||
+           type == UOP_FLIP;
+}
+
+/**
+ * @brief Apply a single movement node's op to a ShapeTracker.
+ * @param st ShapeTracker*
+ * @param mv struct IRNode*
+ * @return int
+ */
+static int st_exec_apply_movement(ShapeTracker* st, struct IRNode* mv) {
+    int nd = shape_tracker_ndim(st);
+    if (nd <= 0 || nd > ST_EXEC_MAXDIM)
+        return 0;
+    switch (mv->type) {
+    case UOP_RESHAPE: {
+        ShapeParams* p = (ShapeParams*)mv->params;
+        return p && shape_tracker_reshape(st, p->new_shape, p->new_ndim) == 0;
+    }
+    case UOP_PERMUTE: {
+        PermuteParams* p = (PermuteParams*)mv->params;
+        return p && p->num_dims == nd && shape_tracker_permute(st, p->perm) == 0;
+    }
+    case UOP_EXPAND: {
+        ShapeParams* p = (ShapeParams*)mv->params;
+        return p && shape_tracker_expand(st, p->new_shape, p->new_ndim) == 0;
+    }
+    case UOP_SHRINK: {
+        ShrinkParams* p = (ShrinkParams*)mv->params;
+        if (!p || p->num_dims != nd)
+            return 0;
+        int64_t b[ST_EXEC_MAXDIM], e[ST_EXEC_MAXDIM];
+        for (int i = 0; i < nd; ++i) {
+            b[i] = p->starts[i];
+            e[i] = p->ends[i];
+        }
+        return shape_tracker_shrink(st, b, e) == 0;
+    }
+    case UOP_FLIP: {
+        FlipParams* p = (FlipParams*)mv->params;
+        if (!p || p->dim < 0 || p->dim >= nd)
+            return 0;
+        bool fl[ST_EXEC_MAXDIM] = {0};
+        fl[p->dim]              = true;
+        return shape_tracker_flip(st, fl) == 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+/**
+ * @brief Execute a movement node by gathering its input through a ShapeTracker.
+ * @param node struct IRNode*
+ * @return int
+ */
+static int try_st_exec_movement(struct IRNode* node) {
+    if (!getenv("CML_ST_EXEC") || !is_movement_uop_exec(node->type))
+        return 0;
+    Tensor* in  = node->num_inputs >= 1 && node->inputs ? node->inputs[0] : NULL;
+    Tensor* out = node->output;
+    if (!in || !out || in->dtype != DTYPE_FLOAT32 || out->dtype != DTYPE_FLOAT32)
+        return 0;
+    if (!in->data || !in->is_contiguous || in->storage_offset != 0 || in->ndim <= 0 ||
+        in->ndim > ST_EXEC_MAXDIM)
+        return 0;
+    ShapeTracker* st = shape_tracker_create(in->shape, in->ndim);
+    if (!st)
+        return 0;
+    const float* in_data = (const float*)in->data;
+    int ok               = st_exec_apply_movement(st, node);
+    if (ok && shape_tracker_numel(st) == (int64_t)out->numel) {
+        /* The output arrives as a strided view aliasing the input; detach it
+         * into its own contiguous buffer before gathering, exactly as the
+         * movement kernels do. */
+        float* out_buf = unview_output(out, in_data);
+        ok             = out_buf && shape_tracker_gather(st, in_data, out_buf) == 0;
+    } else {
+        ok = 0;
+    }
+    shape_tracker_free(st);
+    if (ok) {
+        tensor_storage_drop_if_detached(out);
+        node->is_executed = true;
+        out->is_executed  = true;
+    }
+    return ok;
+}
+
 int cpu_execute_node(struct IRNode* node) {
     if (!node || !node->output) {
         return -1;
@@ -2870,6 +2968,9 @@ int cpu_execute_node(struct IRNode* node) {
         return 0;
     }
 not_empty_reduction:;
+
+    if (try_st_exec_movement(node))
+        return 0;
 
     /* Multi-dtype fast exit: any elementwise binary op that touches a non-f32
      * tensor (output or either input) is computed in a native C type, casting
