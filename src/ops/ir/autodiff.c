@@ -384,11 +384,97 @@ static void vjp_cos(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
     gm_accum(m, a, uop_neg(uop_mul(g, uop_sin(a))));
 }
 
+/** @brief d(asin a) = 1/sqrt(1-a²). */
+static void vjp_asin(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(
+        m, a,
+        uop_mul(g, uop_rsqrt(uop_max(uop_sub(ad_k(a, 1.0f), uop_square(a)), ad_k(a, 1e-12f)))));
+}
+/** @brief d(acos a) = -1/sqrt(1-a²). */
+static void vjp_acos(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a,
+             uop_neg(uop_mul(
+                 g, uop_rsqrt(uop_max(uop_sub(ad_k(a, 1.0f), uop_square(a)), ad_k(a, 1e-12f))))));
+}
+/** @brief d(atan a) = 1/(1+a²). */
+static void vjp_atan(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_recip(uop_add(ad_k(a, 1.0f), uop_square(a)))));
+}
+/** @brief d(asinh a) = 1/sqrt(a²+1). */
+static void vjp_asinh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_rsqrt(uop_add(uop_square(a), ad_k(a, 1.0f)))));
+}
+/** @brief d(acosh a) = 1/sqrt(a²-1). */
+static void vjp_acosh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(
+        m, a,
+        uop_mul(g, uop_rsqrt(uop_max(uop_sub(uop_square(a), ad_k(a, 1.0f)), ad_k(a, 1e-12f)))));
+}
+/** @brief d(atanh a) = 1/(1-a²). */
+static void vjp_atanh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(
+        m, a,
+        uop_mul(g, uop_recip(uop_max(uop_sub(ad_k(a, 1.0f), uop_square(a)), ad_k(a, 1e-12f)))));
+}
+/** @brief d(erf a) = 2/sqrt(pi)·e^(-a²). */
+static void vjp_erf(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a,
+             uop_mul(g, uop_mul(ad_k(a, 1.1283791670955126f), uop_exp(uop_neg(uop_square(a))))));
+}
+/** @brief d(sinh a) = cosh a. */
+static void vjp_sinh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_cosh(a)));
+}
+/** @brief d(cosh a) = sinh a. */
+static void vjp_cosh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_sinh(a)));
+}
+/** @brief d(log2 a) = 1/(a·ln2). */
+static void vjp_log2(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_recip(uop_mul(a, ad_k(a, 0.6931471805599453f)))));
+}
+/** @brief d(log10 a) = 1/(a·ln10). */
+static void vjp_log10(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_recip(uop_mul(a, ad_k(a, 2.302585092994046f)))));
+}
+/** @brief d(2^a) = out·ln2. */
+static void vjp_exp2(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    gm_accum(m, a, uop_mul(g, uop_mul(nd->output, ad_k(a, 0.6931471805599453f))));
+}
+
 static const CMLVjpFn VJP[UOP_COUNT] = {
-    [UOP_ADD] = vjp_add,   [UOP_SUB] = vjp_sub,       [UOP_MUL] = vjp_mul, [UOP_MAX] = vjp_max,
-    [UOP_NEG] = vjp_neg,   [UOP_MATMUL] = vjp_matmul, [UOP_EXP] = vjp_exp, [UOP_LOG] = vjp_log,
-    [UOP_SQRT] = vjp_sqrt, [UOP_RECIP] = vjp_recip,   [UOP_ABS] = vjp_abs, [UOP_SIN] = vjp_sin,
-    [UOP_COS] = vjp_cos,
+    [UOP_ADD] = vjp_add,     [UOP_SUB] = vjp_sub,     [UOP_MUL] = vjp_mul,
+    [UOP_MAX] = vjp_max,     [UOP_NEG] = vjp_neg,     [UOP_MATMUL] = vjp_matmul,
+    [UOP_EXP] = vjp_exp,     [UOP_LOG] = vjp_log,     [UOP_SQRT] = vjp_sqrt,
+    [UOP_RECIP] = vjp_recip, [UOP_ABS] = vjp_abs,     [UOP_SIN] = vjp_sin,
+    [UOP_COS] = vjp_cos,     [UOP_ASIN] = vjp_asin,   [UOP_ACOS] = vjp_acos,
+    [UOP_ATAN] = vjp_atan,   [UOP_ASINH] = vjp_asinh, [UOP_ACOSH] = vjp_acosh,
+    [UOP_ATANH] = vjp_atanh, [UOP_ERF] = vjp_erf,     [UOP_SINH] = vjp_sinh,
+    [UOP_COSH] = vjp_cosh,   [UOP_LOG2] = vjp_log2,   [UOP_LOG10] = vjp_log10,
+    [UOP_EXP2] = vjp_exp2,
 };
 
 /**
@@ -1064,52 +1150,6 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
          * the eager versions: asin/acos at |x|=1 and acosh at x=1 have an
          * infinite derivative, and clamping after would already have produced
          * an inf to propagate. */
-        case UOP_ASIN: /* 1/sqrt(1-x²) */
-            gm_accum(&map, a,
-                     uop_mul(g, uop_rsqrt(uop_max(uop_sub(ad_k(a, 1.0f), uop_square(a)),
-                                                  ad_k(a, 1e-12f)))));
-            break;
-        case UOP_ACOS: /* -1/sqrt(1-x²) */
-            gm_accum(&map, a,
-                     uop_neg(uop_mul(g, uop_rsqrt(uop_max(uop_sub(ad_k(a, 1.0f), uop_square(a)),
-                                                          ad_k(a, 1e-12f))))));
-            break;
-        case UOP_ATAN: /* 1/(1+x²) */
-            gm_accum(&map, a, uop_mul(g, uop_recip(uop_add(ad_k(a, 1.0f), uop_square(a)))));
-            break;
-        case UOP_ASINH: /* 1/sqrt(x²+1) */
-            gm_accum(&map, a, uop_mul(g, uop_rsqrt(uop_add(uop_square(a), ad_k(a, 1.0f)))));
-            break;
-        case UOP_ACOSH: /* 1/sqrt(x²-1) */
-            gm_accum(&map, a,
-                     uop_mul(g, uop_rsqrt(uop_max(uop_sub(uop_square(a), ad_k(a, 1.0f)),
-                                                  ad_k(a, 1e-12f)))));
-            break;
-        case UOP_ATANH: /* 1/(1-x²) */
-            gm_accum(&map, a,
-                     uop_mul(g, uop_recip(uop_max(uop_sub(ad_k(a, 1.0f), uop_square(a)),
-                                                  ad_k(a, 1e-12f)))));
-            break;
-        case UOP_ERF: /* 2/sqrt(pi) · e^(-x²) */
-            gm_accum(
-                &map, a,
-                uop_mul(g, uop_mul(ad_k(a, 1.1283791670955126f), uop_exp(uop_neg(uop_square(a))))));
-            break;
-        case UOP_SINH: /* cosh(x) */
-            gm_accum(&map, a, uop_mul(g, uop_cosh(a)));
-            break;
-        case UOP_COSH: /* sinh(x) */
-            gm_accum(&map, a, uop_mul(g, uop_sinh(a)));
-            break;
-        case UOP_LOG2: /* 1/(x·ln2) */
-            gm_accum(&map, a, uop_mul(g, uop_recip(uop_mul(a, ad_k(a, 0.6931471805599453f)))));
-            break;
-        case UOP_LOG10: /* 1/(x·ln10) */
-            gm_accum(&map, a, uop_mul(g, uop_recip(uop_mul(a, ad_k(a, 2.302585092994046f)))));
-            break;
-        case UOP_EXP2: /* 2^x·ln2 = out·ln2 */
-            gm_accum(&map, a, uop_mul(g, uop_mul(out, ad_k(a, 0.6931471805599453f))));
-            break;
         /* Saturating activations: the derivative is a constant inside the
          * linear band and zero outside it, so the mask is built from the
          * comparisons rather than from the (already clamped) output. */
