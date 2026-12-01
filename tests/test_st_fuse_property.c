@@ -155,6 +155,7 @@ static int test_fusion_random(void) {
 }
 
 int main(void) {
+    setenv("CML_ST_FUSE", "1", 1); /* exercise fusion regardless of the ambient setting */
     cml_init();
     printf("=== movement fusion property test ===\n");
     TEST(fusion_random);
