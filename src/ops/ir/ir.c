@@ -1408,14 +1408,14 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     }
 
     if (ir->intern_table && num_inputs >= 0) {
-        /* Skip interning for parameterized ops: the intern hash does not
-           include param contents (arg_len is always 0), so ops with different
-           params but the same type/inputs would collide.  Also skip interning
-           for zero-input ops (e.g. FILL) to avoid conflating different
-           constants.  Finally, never reuse nodes that have already been
-           executed -- the underlying input data may have changed or tensor
-           pointers may have been recycled by malloc. */
-        bool can_intern = (params == NULL) && (num_inputs > 0);
+        /* CSE: parameterized movement/reduce ops intern when their params
+           serialize (cml_node_params_serialize); other param ops and zero-input
+           ops (e.g. FILL) are skipped to avoid conflating distinct constants.
+           Executed nodes are never reused -- input data or tensor pointers may
+           have been recycled by malloc. */
+        unsigned char pbuf[512];
+        size_t plen = params ? cml_node_params_serialize((int)type, params, pbuf, sizeof(pbuf)) : 0;
+        bool can_intern = (num_inputs > 0) && (params == NULL || plen > 0);
         if (can_intern) {
             struct IRNode* input_nodes[8];
             Tensor* raw_inputs_arr[8];
@@ -1427,14 +1427,20 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
 
             int dtype     = (num_inputs > 0 && inputs[0]) ? (int)inputs[0]->dtype : 0;
             uint64_t hash = cml_intern_hash_node_ex((int)type, dtype, input_nodes, raw_inputs_arr,
-                                                    lookup_count, params, 0);
+                                                    lookup_count, plen ? pbuf : NULL, plen);
 
             struct IRNode* existing =
                 cml_intern_lookup_ex(ir->intern_table, hash, (int)type, dtype, input_nodes,
-                                     raw_inputs_arr, lookup_count, params, 0);
+                                     raw_inputs_arr, lookup_count, plen ? pbuf : NULL, plen);
             if (existing && existing->output && !existing->is_executed) {
                 existing->ref_count++;
                 ir->last_result = existing;
+                if (params) {
+                    struct IRNode tmp = {0};
+                    tmp.type          = type;
+                    tmp.params        = params;
+                    cml_ir_free_node_params(&tmp);
+                }
                 return 0;
             }
         }
@@ -1654,8 +1660,10 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
             input_nodes[i] = (inputs[i] && inputs[i]->ir_node) ? inputs[i]->ir_node : NULL;
 
         int dtype = (num_inputs > 0 && inputs[0]) ? (int)inputs[0]->dtype : 0;
-        node->hash =
-            cml_intern_hash_node_ex((int)type, dtype, input_nodes, inputs, hash_count, params, 0);
+        unsigned char pbuf[512];
+        size_t plen = params ? cml_node_params_serialize((int)type, params, pbuf, sizeof(pbuf)) : 0;
+        node->hash  = cml_intern_hash_node_ex((int)type, dtype, input_nodes, inputs, hash_count,
+                                             plen ? pbuf : NULL, plen);
     }
 
     if (ir->intern_table)

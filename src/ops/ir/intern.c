@@ -1,6 +1,7 @@
 
 #include "ops/ir/intern.h"
 #include "ops/ir/internal.h"
+#include "ops/uops.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -117,6 +118,85 @@ uint64_t cml_intern_hash_node(int op_type, int dtype, struct IRNode** inputs, in
  * @param arg_len (size_t)
  * @return (uint64_t)
  */
+/**
+ * Serialize a parameterized op's meaningful params into out for interning;
+ * returns bytes written, or 0 if the op is not covered (caller then skips CSE).
+ * @param op_type int - UOpType
+ * @param params const void*
+ * @param out unsigned char*
+ * @param cap size_t
+ * @return size_t - bytes written, 0 if not coverable
+ */
+size_t cml_node_params_serialize(int op_type, const void* params, unsigned char* out, size_t cap) {
+    if (!params || !out)
+        return 0;
+    size_t n = 0;
+#define CAS_PUT(ptr, len)                                                                          \
+    do {                                                                                           \
+        if (n + (size_t)(len) > cap)                                                               \
+            return 0;                                                                              \
+        memcpy(out + n, (ptr), (size_t)(len));                                                     \
+        n += (size_t)(len);                                                                        \
+    } while (0)
+    switch (op_type) {
+    case UOP_RESHAPE:
+    case UOP_EXPAND: {
+        const ShapeParams* p = (const ShapeParams*)params;
+        int nd               = p->new_ndim;
+        CAS_PUT(&nd, sizeof(int));
+        if (nd <= 0 || nd > 64)
+            return 0;
+        if (!p->new_shape)
+            return 0;
+        CAS_PUT(p->new_shape, sizeof(int) * (size_t)nd);
+        return n;
+    }
+    case UOP_PERMUTE: {
+        const PermuteParams* p = (const PermuteParams*)params;
+        int nd                 = p->num_dims;
+        CAS_PUT(&nd, sizeof(int));
+        if (nd <= 0 || nd > 64 || !p->perm)
+            return 0;
+        CAS_PUT(p->perm, sizeof(int) * (size_t)nd);
+        return n;
+    }
+    case UOP_FLIP: {
+        const FlipParams* p = (const FlipParams*)params;
+        CAS_PUT(&p->dim, sizeof(int));
+        return n;
+    }
+    case UOP_SHRINK: {
+        const ShrinkParams* p = (const ShrinkParams*)params;
+        int nd                = p->num_dims;
+        CAS_PUT(&nd, sizeof(int));
+        if (nd <= 0 || nd > 64 || !p->starts || !p->ends)
+            return 0;
+        CAS_PUT(p->starts, sizeof(int) * (size_t)nd);
+        CAS_PUT(p->ends, sizeof(int) * (size_t)nd);
+        return n;
+    }
+    case UOP_SUM:
+    case UOP_MEAN:
+    case UOP_MAX_REDUCE:
+    case UOP_MIN_REDUCE:
+    case UOP_PROD: {
+        const ReduceParams* p = (const ReduceParams*)params;
+        unsigned char kd      = p->keepdim ? 1 : 0;
+        int nd                = p->num_dims;
+        CAS_PUT(&kd, 1);
+        CAS_PUT(&nd, sizeof(int));
+        if (p->dims && nd > 0 && nd <= 64)
+            CAS_PUT(p->dims, sizeof(int) * (size_t)nd);
+        else if (nd > 0)
+            return 0;
+        return n;
+    }
+    default:
+        return 0;
+    }
+#undef CAS_PUT
+}
+
 uint64_t cml_intern_hash_node_ex(int op_type, int dtype, struct IRNode** inputs,
                                  Tensor** raw_inputs, int num_inputs, const void* arg_bytes,
                                  size_t arg_len) {
@@ -168,9 +248,14 @@ static int entries_match(struct IRNode* node, uint64_t hash, int op_type, int dt
             return 0;
     }
 
+    if (arg_len > 0 && arg_bytes) {
+        unsigned char tmp[512];
+        size_t tn = cml_node_params_serialize(op_type, node->params, tmp, sizeof(tmp));
+        if (tn != arg_len || memcmp(tmp, arg_bytes, arg_len) != 0)
+            return 0;
+    }
+
     (void)dtype;
-    (void)arg_bytes;
-    (void)arg_len;
     return 1;
 }
 
@@ -211,9 +296,14 @@ static int entries_match_ex(struct IRNode* node, uint64_t hash, int op_type, int
         }
     }
 
+    if (arg_len > 0 && arg_bytes) {
+        unsigned char tmp[512];
+        size_t tn = cml_node_params_serialize(op_type, node->params, tmp, sizeof(tmp));
+        if (tn != arg_len || memcmp(tmp, arg_bytes, arg_len) != 0)
+            return 0;
+    }
+
     (void)dtype;
-    (void)arg_bytes;
-    (void)arg_len;
     return 1;
 }
 

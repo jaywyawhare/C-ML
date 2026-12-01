@@ -26,6 +26,8 @@ void cml_intern_table_free(CMLInternTable* table);
 
 struct Tensor;
 
+size_t cml_node_params_serialize(int op_type, const void* params, unsigned char* out, size_t cap);
+
 uint64_t cml_intern_hash_node(int op_type, int dtype, struct IRNode** inputs, int num_inputs,
                               const void* arg_bytes, size_t arg_len);
 

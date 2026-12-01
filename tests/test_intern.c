@@ -5,6 +5,8 @@
 #include "cml.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/intern.h"
+#include "ops/uops.h"
+#include "tensor/tensor.h"
 #include "test_harness.h"
 
 static int test_create_free(void) {
@@ -219,6 +221,33 @@ static int test_ref_count_on_graph_free(void) {
     return 1;
 }
 
+static int test_param_cse_dedup(void) {
+    cml_reset_ir_context();
+    float data[16];
+    for (int i = 0; i < 16; i++)
+        data[i] = (float)i;
+    int sh[2] = {4, 4};
+    Tensor* a = cml_tensor(data, sh, 2, NULL);
+    Tensor* t = cml_transpose(a, 0, 1); /* non-contiguous -> reshape emits a node */
+
+    int r16[1] = {16};
+    Tensor* r1 = cml_reshape(t, r16, 1);
+    Tensor* r2 = cml_reshape(t, r16, 1); /* identical reshape -> CSE to the same node */
+    int r28[2] = {2, 8};
+    Tensor* r3 = cml_reshape(t, r28, 2); /* different params -> distinct node */
+
+    int ok =
+        r1 && r2 && r3 && r1->ir_node && r1->ir_node == r2->ir_node && r3->ir_node != r1->ir_node;
+
+    tensor_free(r1);
+    tensor_free(r2);
+    tensor_free(r3);
+    tensor_free(t);
+    tensor_free(a);
+    cml_reset_ir_context();
+    return ok;
+}
+
 int main(void) {
     printf("test_intern\n\n");
 
@@ -235,6 +264,7 @@ int main(void) {
     TEST(graph_has_intern_table);
     TEST(node_has_hash);
     TEST(ref_count_on_graph_free);
+    TEST(param_cse_dedup);
 
     return TEST_SUMMARY();
 }
