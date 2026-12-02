@@ -517,12 +517,60 @@ static void test_fused_bits(void) {
     chain[0] = UOP_NEG;
     ar[0]    = -1;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
-    ar[0]            = 0;
-    int64_t* index[] = {NULL, NULL};
-    fp.in_index      = index;
+    ar[0]              = 0;
+    int64_t* index[]   = {NULL, NULL};
+    fp.in_index        = index;
+    CMLAOTModel* plain = cml_aot_compile_fused(&node);
+    REQUIRE(plain != NULL);
+    cml_aot_free(plain);
+    int64_t offsets[N];
+    for (int mode = 0; mode < 4; mode++) {
+        for (int i = 0; i < N; i++)
+            offsets[i] = mode == 0   ? N - 1 - i
+                         : mode == 1 ? i % 3
+                         : mode == 2 ? (i * 7) % N
+                                     : (i / 3) % N;
+        x.numel  = N;
+        index[0] = offsets;
+        index[1] = mode == 1 ? NULL : offsets;
+        y.numel  = N;
+        for (size_t k = 0; k <= sizeof(ops) / sizeof(ops[0]); k++) {
+            size_t count = sizeof(ops) / sizeof(ops[0]);
+            chain[0]     = k < count ? ops[k] : UOP_MUL;
+            fp.num_steps = k < count ? 1 : 2;
+            br[0]        = k >= 14 && k < count ? FUSED_UNUSED_REF : 1;
+            cr[0]        = chain[0] == UOP_WHERE ? 1 : FUSED_UNUSED_REF;
+            REQUIRE(cpu_execute_node(&node) == 0);
+            CMLAOTModel* model = cml_aot_compile_fused(&node);
+            REQUIRE(model != NULL);
+            REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+            REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
+            cml_aot_free(model);
+            if (k == count) {
+                node.output      = &got;
+                node.is_executed = got.is_executed = false;
+                struct CMLGraph graph              = {
+                                 .head = &node, .tail = &node, .node_count = 1, .is_decomposed = true};
+                REQUIRE(cpu_execute_ir(&graph) == 0);
+                REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
+                cml_graph_cache_reset_global();
+                cml_cpu_execute_cache_reset();
+                node.output = &out;
+            }
+        }
+    }
+    offsets[0] = -1;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    offsets[0] = N;
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    offsets[0] = 0;
+    x.dtype    = DTYPE_FLOAT64;
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    x.dtype     = DTYPE_FLOAT32;
     fp.in_index = NULL;
-    y.dtype     = DTYPE_FLOAT16;
+    chain[0]    = UOP_NEG;
+    br[0] = cr[0] = FUSED_UNUSED_REF;
+    y.dtype       = DTYPE_FLOAT16;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
     y.dtype     = DTYPE_FLOAT32;
     void* saved = out.data;

@@ -294,8 +294,8 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
     FusedElementwiseParams* fp = node ? node->params : NULL;
     if (!node || node->type != UOP_FUSED_ELEMENTWISE || !node->output ||
         !aot_dtype_name(node->output->dtype) || !node->output->numel || !fp || fp->num_steps <= 0 ||
-        fp->num_steps > 256 || fp->in_index || !fp->op || !fp->a || !fp->b || !fp->c ||
-        !node->inputs || node->num_inputs <= 0 || node->num_inputs > 32)
+        fp->num_steps > 256 || !fp->op || !fp->a || !fp->b || !fp->c || !node->inputs ||
+        node->num_inputs <= 0 || node->num_inputs > 32)
         return false;
     bool typed = node->output->dtype != DTYPE_FLOAT32;
     for (int k = 0; k < node->num_inputs; k++) {
@@ -313,9 +313,29 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
             if (in == node->inputs[j])
                 return false;
     }
+    if (cf)
+        fprintf(cf, "    {\n");
+    if (fp->in_index) {
+        if (typed)
+            return false;
+        for (int k = 0; k < node->num_inputs; k++) {
+            if (!fp->in_index[k])
+                continue;
+            for (size_t i = 0; i < node->output->numel; i++)
+                if (fp->in_index[k][i] < 0 ||
+                    (uint64_t)fp->in_index[k][i] >= node->inputs[k]->numel)
+                    return false;
+            if (cf) {
+                fprintf(cf, "    static const int64_t ix%d[%zu] = {", k, node->output->numel);
+                for (size_t i = 0; i < node->output->numel; i++)
+                    fprintf(cf, "%s%lld", i ? "," : "", (long long)fp->in_index[k][i]);
+                fprintf(cf, "};\n");
+            }
+        }
+    }
     const char* compute_type = typed ? "double" : "float";
     if (cf)
-        fprintf(cf, "    { for (int64_t i = 0; i < %zu; i++) {\n", node->output->numel);
+        fprintf(cf, "    for (int64_t i = 0; i < %zu; i++) {\n", node->output->numel);
     for (int step = 0; step < fp->num_steps; step++) {
         UOpType op  = fp->op[step];
         bool binary = cml_cstyle_binary_expr(op) != NULL;
@@ -346,6 +366,8 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
                 if (in->dtype == DTYPE_UINT64)
                     snprintf(operands[k], sizeof(operands[k]),
                              "(double)(int64_t)((uint64_t*)%s)[i %% %zu]", ptr, in->numel);
+                if (fp->in_index && fp->in_index[ref])
+                    snprintf(operands[k], sizeof(operands[k]), "%s[ix%d[i]]", ptr, ref);
             } else
                 snprintf(operands[k], sizeof(operands[k]), "input%d", ref);
         }
@@ -1367,6 +1389,12 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
     key = cml_fnv1a_bytes(key, fp->a, (size_t)fp->num_steps * sizeof(*fp->a));
     key = cml_fnv1a_bytes(key, fp->b, (size_t)fp->num_steps * sizeof(*fp->b));
     key = cml_fnv1a_bytes(key, fp->c, (size_t)fp->num_steps * sizeof(*fp->c));
+    for (int k = 0; k < node->num_inputs; k++) {
+        bool indexed = fp->in_index && fp->in_index[k];
+        key          = cml_fnv1a_bytes(key, &indexed, sizeof(indexed));
+        if (indexed)
+            key = cml_fnv1a_bytes(key, fp->in_index[k], node->output->numel * sizeof(int64_t));
+    }
     pthread_mutex_lock(&g_aot_cache_lock);
     if (!g_aot_cache) {
         g_aot_cache = cml_kernel_cache_create(256);
