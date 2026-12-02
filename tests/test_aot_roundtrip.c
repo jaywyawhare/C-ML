@@ -9,6 +9,7 @@
 #include "ops/ir/context.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/execution.h"
+#include "ops/ir/graph_cache.h"
 #include "test_require.h"
 #include <stdint.h>
 #include <string.h>
@@ -478,6 +479,18 @@ static void test_fused_bits(void) {
             REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
             REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
             cml_aot_free(model);
+            node.output      = &got;
+            node.is_executed = false;
+            got.is_executed  = false;
+            memset(result, 0, sizeof(result));
+            struct CMLGraph graph = {
+                .head = &node, .tail = &node, .node_count = 1, .is_decomposed = true};
+            REQUIRE(cpu_execute_ir(&graph) == 0);
+            REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
+            REQUIRE(node.is_executed && got.is_executed);
+            cml_graph_cache_reset_global();
+            cml_cpu_execute_cache_reset();
+            node.output = &out;
         }
     }
     chain[0] = UOP_EXP;

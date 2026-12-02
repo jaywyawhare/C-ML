@@ -6580,6 +6580,7 @@ typedef enum {
     CML_DISPATCH_CPU,
 #ifdef CML_HAS_LLVM_BACKEND
     CML_DISPATCH_JIT,
+    CML_DISPATCH_FUSED,
 #endif
 #ifdef CML_HAS_VULKAN
     CML_DISPATCH_VULKAN,
@@ -6652,6 +6653,8 @@ static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
             if (p->output && !(p->is_executed && p->output->is_executed) &&
                 p->type == UOP_FUSED_ELEMENTWISE)
                 step->kernel = cml_aot_compile_fused(p);
+            if (step->kernel)
+                step->dispatch = CML_DISPATCH_FUSED;
         }
 #endif
 #ifdef CML_HAS_VULKAN
@@ -6663,11 +6666,7 @@ static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
     return 0;
 }
 
-/**
- * @brief RUN: execute each step of a lowered program (Vulkan/JIT/CPU dispatch).
- * @param prog const CMLExecProgram* lowered program
- * @return int 0 (per-node failures are logged, matching the interpreter)
- */
+/** Run lowered steps. @param prog const CMLExecProgram* @return int */
 static int cml_run_program(const CMLExecProgram* prog) {
     for (size_t i = 0; i < prog->num_steps; i++) {
         const CMLExecStep* step = &prog->steps[i];
@@ -6708,17 +6707,16 @@ static int cml_run_program(const CMLExecProgram* prog) {
         }
 #endif
 #ifdef CML_HAS_LLVM_BACKEND
+        case CML_DISPATCH_FUSED:
+            _rc = cml_aot_execute(step->kernel, node->inputs, node->num_inputs, &node->output, 1);
+            if (_rc == 0) {
+                tensor_storage_drop_if_detached(node->output);
+                node->is_executed         = true;
+                node->output->is_executed = true;
+            }
+            break;
         case CML_DISPATCH_JIT:
-            if (step->kernel) {
-                _rc =
-                    cml_aot_execute(step->kernel, node->inputs, node->num_inputs, &node->output, 1);
-                if (_rc == 0) {
-                    tensor_storage_drop_if_detached(node->output);
-                    node->is_executed         = true;
-                    node->output->is_executed = true;
-                }
-            } else
-                _rc = cml_llvm_execute_node(prog->jit, node);
+            _rc = cml_llvm_execute_node(prog->jit, node);
             if (_rc != 0)
                 _rc = cpu_execute_node(node);
             break;
@@ -6728,11 +6726,15 @@ static int cml_run_program(const CMLExecProgram* prog) {
             break;
         }
         if (_rc != 0) {
-            LOG_WARNING("CPU fallback: failed to execute node");
+            LOG_WARNING("Execution failed for %s", uop_type_to_string(node->type));
         }
         if (_flame)
             cml_flame_record(node, cml_monotonic_ms() - _flame_t0);
         g_total_nodes_executed++;
+#ifdef CML_HAS_LLVM_BACKEND
+        if (dispatch == CML_DISPATCH_FUSED && _rc != 0)
+            return _rc;
+#endif
     }
     return 0;
 }
@@ -6799,8 +6801,10 @@ int cpu_execute_ir(CMLGraph_t ir) {
     CMLExecProgram prog = {0};
     if (cml_lower_to_program(ir, &prog) != 0)
         return -1;
-    cml_run_program(&prog);
+    int rc = cml_run_program(&prog);
     exec_program_free(&prog);
+    if (rc != 0)
+        return rc;
 
     /* Cache miss (or invalidated plan): create plan and cache it */
     if (cache && (!plan || !plan->valid)) {
