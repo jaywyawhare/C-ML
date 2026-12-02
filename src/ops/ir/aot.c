@@ -270,8 +270,7 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
         return false;
     for (int k = 0; k < node->num_inputs; k++) {
         Tensor* in = node->inputs[k];
-        if (!in || in == node->output || in->dtype != DTYPE_FLOAT32 ||
-            (in->numel != 1 && in->numel != node->output->numel))
+        if (!in || in == node->output || in->dtype != DTYPE_FLOAT32 || !in->numel)
             return false;
         if (in->data && node->output->data) {
             uintptr_t src = (uintptr_t)in->data, dst = (uintptr_t)node->output->data;
@@ -304,10 +303,16 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
             else if (cf) {
                 char ptr[64];
                 aot_ptr_expr(map, node->inputs[ref], ptr, sizeof(ptr));
-                snprintf(operands[k], sizeof(operands[k]), "%s[%s]", ptr,
-                         node->inputs[ref]->numel == 1 ? "0" : "i");
+                snprintf(operands[k], sizeof(operands[k]), "%s[i %% %zu]", ptr,
+                         node->inputs[ref]->numel);
             } else
                 snprintf(operands[k], sizeof(operands[k]), "input%d", ref);
+        }
+        if (cf) {
+            for (int k = 0; k < (binary ? 2 : 1); k++) {
+                fprintf(cf, "        volatile float v%d_%d = %s;\n", step, k, operands[k]);
+                snprintf(operands[k], sizeof(operands[k]), "v%d_%d", step, k);
+            }
         }
         int emitted =
             binary ? cml_cstyle_binary_apply(op, operands[0], operands[1], expr, sizeof(expr))

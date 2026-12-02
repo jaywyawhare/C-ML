@@ -460,8 +460,9 @@ static void test_fused_bits(void) {
                           .inputs     = inputs,
                           .num_inputs = 2,
                           .output     = &out};
-    for (int scalar = 0; scalar < 2; scalar++) {
-        y.numel = scalar ? 1 : N;
+    for (int scalar = 0; scalar < 5; scalar++) {
+        y.numel = (size_t[]){N, 1, 3, 513, 1024}[scalar];
+        x.numel = (size_t[]){N, 1, 7, 515, N}[scalar];
         for (size_t k = 0; k <= sizeof(ops) / sizeof(ops[0]); k++) {
             chain[0]     = k < 8 ? ops[k] : UOP_MUL;
             fp.num_steps = k < 8 ? 1 : 2;
