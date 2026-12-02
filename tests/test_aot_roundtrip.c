@@ -437,19 +437,24 @@ static void test_fused_bits(void) {
 #ifdef CML_HAS_LLVM_BACKEND
     uint32_t bits[] = {0,          0x80000000, 0x00000001, 0x007fffff, 0x00800000,
                        0x3f800001, 0xbf800001, 0x7f7fffff, 0xff7fffff, 0x7f800000,
-                       0xff800000, 0x7fc12345, 0xffc54321};
+                       0xff800000, 0x7fc12345, 0xffc54321, 0x7fa12345, 0xffa54321};
     enum { N = 1031 };
     float a[N], b[N], expected[N], result[N];
     for (int i = 0; i < N; i++) {
-        memcpy(&a[i], &bits[i % 13], sizeof(float));
-        memcpy(&b[i], &bits[(i / 13) % 13], sizeof(float));
+        memcpy(&a[i], &bits[i % (sizeof(bits) / sizeof(bits[0]))], sizeof(float));
+        memcpy(&b[i],
+               &bits[(i / (sizeof(bits) / sizeof(bits[0]))) % (sizeof(bits) / sizeof(bits[0]))],
+               sizeof(float));
     }
     Tensor x         = {.data = a, .dtype = DTYPE_FLOAT32, .numel = N};
     Tensor y         = {.data = b, .dtype = DTYPE_FLOAT32, .numel = N};
     Tensor out       = {.data = expected, .dtype = DTYPE_FLOAT32, .numel = N, .owns_data = true};
     Tensor got       = {.data = result, .dtype = DTYPE_FLOAT32, .numel = N, .owns_data = true};
     Tensor* inputs[] = {&x, &y};
-    UOpType ops[]    = {UOP_ADD, UOP_SUB, UOP_MUL, UOP_DIV, UOP_CMPLT, UOP_NEG, UOP_RECIP, UOP_ABS};
+    UOpType ops[]    = {UOP_ADD,   UOP_SUB,     UOP_MUL,   UOP_DIV,   UOP_CMPLT, UOP_POW,
+                        UOP_MAX,   UOP_MINIMUM, UOP_CMPLE, UOP_CMPGT, UOP_CMPGE, UOP_CMPEQ,
+                        UOP_CMPNE, UOP_WHERE,   UOP_NEG,   UOP_RECIP, UOP_ABS,   UOP_EXP,
+                        UOP_LOG,   UOP_SQRT,    UOP_SIN,   UOP_COS,   UOP_RELU};
     int ar[] = {0, -1}, br[] = {1, 0}, cr[] = {FUSED_UNUSED_REF, FUSED_UNUSED_REF};
     float konst[]             = {0, 0};
     UOpType chain[]           = {UOP_MUL, UOP_ADD};
@@ -464,9 +469,11 @@ static void test_fused_bits(void) {
         y.numel = (size_t[]){N, 1, 3, 513, 1024}[scalar];
         x.numel = (size_t[]){N, 1, 7, 515, N}[scalar];
         for (size_t k = 0; k <= sizeof(ops) / sizeof(ops[0]); k++) {
-            chain[0]     = k < 8 ? ops[k] : UOP_MUL;
-            fp.num_steps = k < 8 ? 1 : 2;
-            br[0]        = k >= 5 && k < 8 ? FUSED_UNUSED_REF : 1;
+            size_t count = sizeof(ops) / sizeof(ops[0]);
+            chain[0]     = k < count ? ops[k] : UOP_MUL;
+            fp.num_steps = k < count ? 1 : 2;
+            br[0]        = k >= 14 && k < count ? FUSED_UNUSED_REF : 1;
+            cr[0]        = chain[0] == UOP_WHERE ? 0 : FUSED_UNUSED_REF;
             REQUIRE(cpu_execute_node(&node) == 0);
             CMLAOTModel* model = cml_aot_compile_fused(&node);
             REQUIRE(model != NULL);
@@ -480,6 +487,15 @@ static void test_fused_bits(void) {
             REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
             REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
             cml_aot_free(model);
+            if (chain[0] == UOP_WHERE) {
+                cr[0] = 1;
+                REQUIRE(cpu_execute_node(&node) == 0);
+                model = cml_aot_compile_fused(&node);
+                REQUIRE(model != NULL);
+                REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+                REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
+                cml_aot_free(model);
+            }
             node.output      = &got;
             node.is_executed = false;
             got.is_executed  = false;
@@ -494,7 +510,7 @@ static void test_fused_bits(void) {
             node.output = &out;
         }
     }
-    chain[0] = UOP_EXP;
+    chain[0] = UOP_TAN;
     br[0]    = FUSED_UNUSED_REF;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
     chain[0] = UOP_NEG;

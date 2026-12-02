@@ -52,6 +52,9 @@ int cml_cstyle_binary_apply(UOpType type, const char* a, const char* b, char* ou
  */
 int cml_cstyle_unary_apply(UOpType type, const char* a, char* out, size_t cap);
 
+int cml_cstyle_ternary_apply(UOpType type, const char* a, const char* b, const char* c, char* out,
+                             size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

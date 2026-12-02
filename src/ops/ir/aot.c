@@ -285,16 +285,20 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
     if (cf)
         fprintf(cf, "    { for (int64_t i = 0; i < %zu; i++) {\n", node->output->numel);
     for (int step = 0; step < fp->num_steps; step++) {
-        UOpType op = fp->op[step];
-        bool binary =
-            op == UOP_ADD || op == UOP_SUB || op == UOP_MUL || op == UOP_DIV || op == UOP_CMPLT;
-        if (!binary && op != UOP_NEG && op != UOP_RECIP && op != UOP_ABS)
+        UOpType op  = fp->op[step];
+        bool binary = cml_cstyle_binary_expr(op) != NULL;
+        if (op == UOP_MOD || op == UOP_IDIV)
             return false;
-        char operands[2][128], expr[512];
-        int refs[2] = {fp->a[step], fp->b[step]};
-        if (fp->c[step] != FUSED_UNUSED_REF || (!binary && refs[1] != FUSED_UNUSED_REF))
+        int arity = op == UOP_WHERE ? 3 : binary ? 2 : 1;
+        if (arity == 1 && op != UOP_NEG && op != UOP_RECIP && op != UOP_ABS && op != UOP_EXP &&
+            op != UOP_LOG && op != UOP_SQRT && op != UOP_SIN && op != UOP_COS && op != UOP_RELU)
             return false;
-        for (int k = 0; k < (binary ? 2 : 1); k++) {
+        char operands[3][128], expr[2048];
+        int refs[3] = {fp->a[step], fp->b[step], fp->c[step]};
+        if ((arity < 3 && refs[2] != FUSED_UNUSED_REF) ||
+            (arity < 2 && refs[1] != FUSED_UNUSED_REF))
+            return false;
+        for (int k = 0; k < arity; k++) {
             int ref = refs[k];
             if (ref == FUSED_UNUSED_REF || ref < -step || ref >= node->num_inputs)
                 return false;
@@ -309,14 +313,16 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
                 snprintf(operands[k], sizeof(operands[k]), "input%d", ref);
         }
         if (cf) {
-            for (int k = 0; k < (binary ? 2 : 1); k++) {
+            for (int k = 0; k < arity; k++) {
                 fprintf(cf, "        volatile float v%d_%d = %s;\n", step, k, operands[k]);
                 snprintf(operands[k], sizeof(operands[k]), "v%d_%d", step, k);
             }
         }
         int emitted =
-            binary ? cml_cstyle_binary_apply(op, operands[0], operands[1], expr, sizeof(expr))
-                   : cml_cstyle_unary_apply(op, operands[0], expr, sizeof(expr));
+            arity == 3 ? cml_cstyle_ternary_apply(op, operands[0], operands[1], operands[2], expr,
+                                                  sizeof(expr))
+            : binary   ? cml_cstyle_binary_apply(op, operands[0], operands[1], expr, sizeof(expr))
+                       : cml_cstyle_unary_apply(op, operands[0], expr, sizeof(expr));
         if (!emitted)
             return false;
         if (cf)
@@ -459,6 +465,11 @@ int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOpti
     fprintf(cf, "#include <math.h>\n");
     fprintf(cf, "#include <string.h>\n");
     fprintf(cf, "#include <stdlib.h>\n\n");
+    const char* math_ops[] = {"exp", "log", "sqrt", "sin", "cos", "fabs"};
+    for (size_t k = 0; k < sizeof(math_ops) / sizeof(math_ops[0]); k++)
+        fprintf(cf, "#define %s(x) _Generic((x), float: %sf, default: %s)(x)\n", math_ops[k],
+                math_ops[k], math_ops[k]);
+    fprintf(cf, "#define pow(x,y) _Generic((x), float: powf, default: pow)(x,y)\n");
 
     fprintf(cf, "typedef struct {\n");
     fprintf(cf, "    float* allocated;\n");
@@ -1309,6 +1320,7 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
     key = cml_fnv1a_bytes(key, fp->op, (size_t)fp->num_steps * sizeof(*fp->op));
     key = cml_fnv1a_bytes(key, fp->a, (size_t)fp->num_steps * sizeof(*fp->a));
     key = cml_fnv1a_bytes(key, fp->b, (size_t)fp->num_steps * sizeof(*fp->b));
+    key = cml_fnv1a_bytes(key, fp->c, (size_t)fp->num_steps * sizeof(*fp->c));
     pthread_mutex_lock(&g_aot_cache_lock);
     if (!g_aot_cache) {
         g_aot_cache = cml_kernel_cache_create(256);
