@@ -6575,14 +6575,30 @@ void cml_cpu_execute_cache_reset(void) {
     g_cpu_exec_last_plan = NULL;
 }
 
-/* Lowered execution program: the ordered list of steps to run. Building it is
- * the LOWER phase; cml_run_program is the RUN phase -- CPU execution is now
- * explicitly lower-then-run rather than an inline graph walk. Each step is a
- * node for now; kernel-descriptor lowering (a compiled kernel per step) attaches
- * to this structure in later increments without touching the run loop's shape. */
+typedef enum {
+    CML_DISPATCH_CPU,
+#ifdef CML_HAS_LLVM_BACKEND
+    CML_DISPATCH_JIT,
+#endif
+#ifdef CML_HAS_VULKAN
+    CML_DISPATCH_VULKAN,
+#endif
+} CMLExecDispatch;
+
 typedef struct {
-    struct IRNode** steps;
+    struct IRNode* node;
+    CMLExecDispatch dispatch;
+#ifdef CML_HAS_VULKAN
+    CMLExecDispatch fallback_dispatch;
+#endif
+} CMLExecStep;
+
+typedef struct {
+    CMLExecStep* steps;
     size_t num_steps;
+#ifdef CML_HAS_LLVM_BACKEND
+    CMLLLVMBackend* jit;
+#endif
 } CMLExecProgram;
 
 /**
@@ -6609,12 +6625,27 @@ static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
     size_t n = 0;
     for (struct IRNode* p = ir->head; p; p = p->next)
         n++;
-    out->steps     = n ? (struct IRNode**)cml_malloc(n * sizeof(struct IRNode*)) : NULL;
+    out->steps     = n ? (CMLExecStep*)cml_malloc(n * sizeof(CMLExecStep)) : NULL;
     out->num_steps = 0;
     if (n && !out->steps)
         return -1;
-    for (struct IRNode* p = ir->head; p; p = p->next)
-        out->steps[out->num_steps++] = p;
+#ifdef CML_HAS_LLVM_BACKEND
+    out->jit = cml_ir_use_jit() ? cml_get_llvm_backend() : NULL;
+#endif
+    for (struct IRNode* p = ir->head; p; p = p->next) {
+        CMLExecStep* step = &out->steps[out->num_steps++];
+        step->node        = p;
+        step->dispatch    = CML_DISPATCH_CPU;
+#ifdef CML_HAS_LLVM_BACKEND
+        if (out->jit)
+            step->dispatch = CML_DISPATCH_JIT;
+#endif
+#ifdef CML_HAS_VULKAN
+        step->fallback_dispatch = step->dispatch;
+        if (cml_ir_use_vulkan())
+            step->dispatch = CML_DISPATCH_VULKAN;
+#endif
+    }
     return 0;
 }
 
@@ -6624,12 +6655,9 @@ static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
  * @return int 0 (per-node failures are logged, matching the interpreter)
  */
 static int cml_run_program(const CMLExecProgram* prog) {
-#ifdef CML_HAS_LLVM_BACKEND
-    /* Default path: JIT each node (shape-specialized SIMD), interpreter fallback. */
-    CMLLLVMBackend* jit = cml_ir_use_jit() ? cml_get_llvm_backend() : NULL;
-#endif
     for (size_t i = 0; i < prog->num_steps; i++) {
-        struct IRNode* node = prog->steps[i];
+        const CMLExecStep* step = &prog->steps[i];
+        struct IRNode* node     = step->node;
 
         // Skip nodes that have already been executed and still have valid output
         if (node->is_executed && node->output && node->output->is_executed)
@@ -6647,10 +6675,13 @@ static int cml_run_program(const CMLExecProgram* prog) {
         const double _flame_t0 = _flame ? cml_monotonic_ms() : 0.0;
 
         int _rc;
+        CMLExecDispatch dispatch = step->dispatch;
 #ifdef CML_HAS_VULKAN
-        /* GPU path (opt-in): dispatch supported nodes to Vulkan; on any miss
-         * (unsupported op/dtype or no device) fall through to JIT/CPU. */
-        if (cml_ir_use_vulkan()) {
+    dispatch_step:
+#endif
+        switch (dispatch) {
+#ifdef CML_HAS_VULKAN
+        case CML_DISPATCH_VULKAN: {
             CMLVulkanBackend* vk = cml_vulkan_get_backend();
             if (vk && cml_vulkan_execute_node(vk, node) == 0) {
                 node->is_executed         = true;
@@ -6658,19 +6689,21 @@ static int cml_run_program(const CMLExecProgram* prog) {
                 g_total_nodes_executed++;
                 continue;
             }
+            dispatch = step->fallback_dispatch;
+            goto dispatch_step;
         }
 #endif
 #ifdef CML_HAS_LLVM_BACKEND
-        if (jit) {
-            _rc = cml_llvm_execute_node(jit, node);
+        case CML_DISPATCH_JIT:
+            _rc = cml_llvm_execute_node(prog->jit, node);
             if (_rc != 0)
-                _rc = cpu_execute_node(node); /* interpreter fallback */
-        } else {
-            _rc = cpu_execute_node(node);
-        }
-#else
-        _rc = cpu_execute_node(node);
+                _rc = cpu_execute_node(node);
+            break;
 #endif
+        case CML_DISPATCH_CPU:
+            _rc = cpu_execute_node(node);
+            break;
+        }
         if (_rc != 0) {
             LOG_WARNING("CPU fallback: failed to execute node");
         }
