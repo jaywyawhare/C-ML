@@ -18,6 +18,7 @@
 #include "core/cml_flags.h"
 #ifdef CML_HAS_LLVM_BACKEND
 #include "ops/ir/llvm/llvm_backend.h"
+#include "ops/ir/aot.h"
 #endif
 #ifdef CML_HAS_VULKAN
 #include "ops/ir/gpu/vulkan_backend.h"
@@ -6588,6 +6589,9 @@ typedef enum {
 typedef struct {
     struct IRNode* node;
     CMLExecDispatch dispatch;
+#ifdef CML_HAS_LLVM_BACKEND
+    CMLAOTModel* kernel;
+#endif
 #ifdef CML_HAS_VULKAN
     CMLExecDispatch fallback_dispatch;
 #endif
@@ -6607,8 +6611,13 @@ typedef struct {
  * @return void
  */
 static void exec_program_free(CMLExecProgram* p) {
-    if (p && p->steps)
+    if (p && p->steps) {
+#ifdef CML_HAS_LLVM_BACKEND
+        for (size_t i = 0; i < p->num_steps; i++)
+            cml_aot_free(p->steps[i].kernel);
+#endif
         cml_free(p->steps);
+    }
     if (p) {
         p->steps     = NULL;
         p->num_steps = 0;
@@ -6637,8 +6646,13 @@ static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
         step->node        = p;
         step->dispatch    = CML_DISPATCH_CPU;
 #ifdef CML_HAS_LLVM_BACKEND
-        if (out->jit)
+        step->kernel = NULL;
+        if (out->jit) {
             step->dispatch = CML_DISPATCH_JIT;
+            if (p->output && !(p->is_executed && p->output->is_executed) &&
+                p->type == UOP_FUSED_ELEMENTWISE)
+                step->kernel = cml_aot_compile_fused(p);
+        }
 #endif
 #ifdef CML_HAS_VULKAN
         step->fallback_dispatch = step->dispatch;
@@ -6695,7 +6709,16 @@ static int cml_run_program(const CMLExecProgram* prog) {
 #endif
 #ifdef CML_HAS_LLVM_BACKEND
         case CML_DISPATCH_JIT:
-            _rc = cml_llvm_execute_node(prog->jit, node);
+            if (step->kernel) {
+                _rc =
+                    cml_aot_execute(step->kernel, node->inputs, node->num_inputs, &node->output, 1);
+                if (_rc == 0) {
+                    tensor_storage_drop_if_detached(node->output);
+                    node->is_executed         = true;
+                    node->output->is_executed = true;
+                }
+            } else
+                _rc = cml_llvm_execute_node(prog->jit, node);
             if (_rc != 0)
                 _rc = cpu_execute_node(node);
             break;

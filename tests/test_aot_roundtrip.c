@@ -7,6 +7,11 @@
 #include "cml.h"
 #include "ops/ir/aot.h"
 #include "ops/ir/context.h"
+#include "ops/ir/internal.h"
+#include "ops/ir/execution.h"
+#include "test_require.h"
+#include <stdint.h>
+#include <string.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
@@ -426,6 +431,86 @@ static void test_multidim_reduce(void) {
     cml_aot_free(model);
 }
 
+/** Compare compiled fused kernels with interpreter bytes. @return void */
+static void test_fused_bits(void) {
+#ifdef CML_HAS_LLVM_BACKEND
+    uint32_t bits[] = {0,          0x80000000, 0x00000001, 0x007fffff, 0x00800000,
+                       0x3f800001, 0xbf800001, 0x7f7fffff, 0xff7fffff, 0x7f800000,
+                       0xff800000, 0x7fc12345, 0xffc54321};
+    enum { N = 1031 };
+    float a[N], b[N], expected[N], result[N];
+    for (int i = 0; i < N; i++) {
+        memcpy(&a[i], &bits[i % 13], sizeof(float));
+        memcpy(&b[i], &bits[(i / 13) % 13], sizeof(float));
+    }
+    Tensor x         = {.data = a, .dtype = DTYPE_FLOAT32, .numel = N};
+    Tensor y         = {.data = b, .dtype = DTYPE_FLOAT32, .numel = N};
+    Tensor out       = {.data = expected, .dtype = DTYPE_FLOAT32, .numel = N, .owns_data = true};
+    Tensor got       = {.data = result, .dtype = DTYPE_FLOAT32, .numel = N, .owns_data = true};
+    Tensor* inputs[] = {&x, &y};
+    UOpType ops[]    = {UOP_ADD, UOP_SUB, UOP_MUL, UOP_DIV, UOP_CMPLT, UOP_NEG, UOP_RECIP, UOP_ABS};
+    int ar[] = {0, -1}, br[] = {1, 0}, cr[] = {FUSED_UNUSED_REF, FUSED_UNUSED_REF};
+    float konst[]             = {0, 0};
+    UOpType chain[]           = {UOP_MUL, UOP_ADD};
+    FusedElementwiseParams fp = {
+        .num_steps = 1, .op = chain, .a = ar, .b = br, .c = cr, .konst = konst};
+    struct IRNode node = {.type       = UOP_FUSED_ELEMENTWISE,
+                          .params     = &fp,
+                          .inputs     = inputs,
+                          .num_inputs = 2,
+                          .output     = &out};
+    for (int scalar = 0; scalar < 2; scalar++) {
+        y.numel = scalar ? 1 : N;
+        for (size_t k = 0; k <= sizeof(ops) / sizeof(ops[0]); k++) {
+            chain[0]     = k < 8 ? ops[k] : UOP_MUL;
+            fp.num_steps = k < 8 ? 1 : 2;
+            br[0]        = k >= 5 && k < 8 ? FUSED_UNUSED_REF : 1;
+            REQUIRE(cpu_execute_node(&node) == 0);
+            CMLAOTModel* model = cml_aot_compile_fused(&node);
+            REQUIRE(model != NULL);
+            CMLAOTModel* cached = cml_aot_compile_fused(&node);
+            REQUIRE(cached == model);
+            cml_aot_free(cached);
+            REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+            REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
+            a[1000] = 1.00000011920928955078125f;
+            REQUIRE(cpu_execute_node(&node) == 0);
+            REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+            REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
+            cml_aot_free(model);
+        }
+    }
+    chain[0] = UOP_EXP;
+    br[0]    = FUSED_UNUSED_REF;
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    chain[0] = UOP_NEG;
+    ar[0]    = -1;
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    ar[0]            = 0;
+    int64_t* index[] = {NULL, NULL};
+    fp.in_index      = index;
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    fp.in_index = NULL;
+    y.dtype     = DTYPE_FLOAT64;
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    y.dtype     = DTYPE_FLOAT32;
+    void* saved = out.data;
+    out.data    = a + 1;
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    out.data         = saved;
+    char* saved_path = getenv("PATH") ? strdup(getenv("PATH")) : NULL;
+    REQUIRE(setenv("PATH", "/nonexistent", 1) == 0);
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    cml_clear_last_error();
+    if (saved_path) {
+        REQUIRE(setenv("PATH", saved_path, 1) == 0);
+        free(saved_path);
+    } else
+        REQUIRE(unsetenv("PATH") == 0);
+
+#endif
+}
+
 int main(void) {
 #ifndef CML_HAS_LLVM_BACKEND
     printf("SKIP: AOT compilation needs the LLVM backend (built without it)\n");
@@ -436,6 +521,7 @@ int main(void) {
         return 1;
     }
 
+    test_fused_bits();
     test_matmul_relu();
     test_elementwise_chain();
     test_reductions();
