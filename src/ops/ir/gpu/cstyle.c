@@ -92,6 +92,15 @@ int cml_cstyle_unary_apply(UOpType type, const char* a, char* out, size_t cap) {
     case UOP_TAN:
         fmt = "tan(%s)";
         break;
+    case UOP_SIGN:
+        fmt = "(float)((%s > 0.0f) - (%s < 0.0f))";
+        break;
+    case UOP_TANH:
+        fmt = "tanh(%s)";
+        break;
+    case UOP_SIGMOID:
+        fmt = "1.0f / (1.0f + exp(-%s))";
+        break;
     case UOP_RELU:
         fmt = "%s < 0.0f ? 0.0f : %s";
         break;

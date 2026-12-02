@@ -18,6 +18,7 @@
 #include <stdlib.h>
 
 #include "test_harness.h"
+#include "tensor/dtype_access.h"
 
 static void check_close(const char* what, float got, float want) {
     float tol = 1e-4f * (1.0f + fabsf(want));
@@ -521,7 +522,7 @@ static void test_fused_bits(void) {
     fp.in_index      = index;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
     fp.in_index = NULL;
-    y.dtype     = DTYPE_FLOAT64;
+    y.dtype     = DTYPE_FLOAT16;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
     y.dtype     = DTYPE_FLOAT32;
     void* saved = out.data;
@@ -541,6 +542,79 @@ static void test_fused_bits(void) {
 #endif
 }
 
+/** Verify native and mixed fused dtypes against the interpreter. @return void */
+static void test_fused_dtypes(void) {
+#ifdef CML_HAS_LLVM_BACKEND
+    DType types[] = {DTYPE_FLOAT32, DTYPE_FLOAT64, DTYPE_INT8,  DTYPE_INT16,
+                     DTYPE_INT32,   DTYPE_INT64,   DTYPE_UINT8, DTYPE_UINT16,
+                     DTYPE_UINT32,  DTYPE_UINT64,  DTYPE_BOOL};
+    UOpType ops[] = {UOP_ADD,     UOP_SUB,   UOP_MUL,   UOP_DIV,   UOP_POW,   UOP_MAX,
+                     UOP_MINIMUM, UOP_CMPLT, UOP_CMPLE, UOP_CMPGT, UOP_CMPGE, UOP_CMPEQ,
+                     UOP_CMPNE,   UOP_NEG,   UOP_RECIP, UOP_ABS,   UOP_EXP,   UOP_LOG,
+                     UOP_SQRT,    UOP_SIN,   UOP_COS,   UOP_RELU,  UOP_WHERE, UOP_MOD,
+                     UOP_TAN,     UOP_FLOOR, UOP_CEIL,  UOP_SIGN,  UOP_TANH,  UOP_SIGMOID};
+    enum { N = 19 };
+    uint64_t a[N], b[N], expected[N], result[N];
+    int ar[] = {0, -1}, br[] = {1, 0}, cr[] = {FUSED_UNUSED_REF, FUSED_UNUSED_REF};
+    float konst[]             = {0, 0};
+    UOpType chain[]           = {UOP_ADD, UOP_ADD};
+    FusedElementwiseParams fp = {
+        .num_steps = 1, .op = chain, .a = ar, .b = br, .c = cr, .konst = konst};
+    Tensor x = {.data = a, .numel = N}, y = {.data = b, .numel = 3};
+    Tensor out         = {.data = expected, .numel = N, .owns_data = true};
+    Tensor got         = {.data = result, .numel = N, .owns_data = true};
+    Tensor* inputs[]   = {&x, &y};
+    struct IRNode node = {.type       = UOP_FUSED_ELEMENTWISE,
+                          .inputs     = inputs,
+                          .num_inputs = 2,
+                          .params     = &fp,
+                          .output     = &out};
+    for (size_t dt = 0; dt < sizeof(types) / sizeof(types[0]); dt++) {
+        for (int mixed = 0; mixed < 3; mixed++) {
+            x.dtype   = types[dt];
+            y.dtype   = mixed ? DTYPE_FLOAT64 : types[dt];
+            out.dtype = got.dtype = mixed == 2 ? DTYPE_FLOAT32 : types[dt];
+            for (int i = 0; i < N; i++)
+                cml_store_f64(a, i, x.dtype, (i % 5) + 1);
+            for (int i = 0; i < 3; i++)
+                cml_store_f64(b, i, y.dtype, mixed ? i + 1.0000000000000002 : i + 1);
+            if (dt == 1 && mixed == 0) {
+                uint64_t special[] = {0,
+                                      UINT64_C(0x8000000000000000),
+                                      1,
+                                      UINT64_C(0x0010000000000000),
+                                      UINT64_C(0x3ff0000000000001),
+                                      UINT64_C(0x7fefffffffffffff),
+                                      UINT64_C(0x7ff0000000000000),
+                                      UINT64_C(0xfff0000000000000),
+                                      UINT64_C(0x7ff8123456789abc),
+                                      UINT64_C(0xfff8abcdef012345)};
+                for (int i = 0; i < N; i++)
+                    a[i] = special[i % 10];
+                b[0] = special[8];
+                b[1] = special[9];
+                b[2] = 0;
+            }
+            for (size_t k = 0; k <= sizeof(ops) / sizeof(ops[0]); k++) {
+                size_t count = sizeof(ops) / sizeof(ops[0]);
+                if (dt == 0 && mixed == 0 && k >= 23 && k < count)
+                    continue;
+                chain[0]     = k < count ? ops[k] : UOP_MUL;
+                fp.num_steps = k < count ? 1 : 2;
+                br[0] = ((k >= 13 && k < 22) || (k >= 24 && k < count)) ? FUSED_UNUSED_REF : 1;
+                cr[0] = chain[0] == UOP_WHERE ? 0 : FUSED_UNUSED_REF;
+                REQUIRE(cpu_execute_node(&node) == 0);
+                CMLAOTModel* model = cml_aot_compile_fused(&node);
+                REQUIRE(model != NULL);
+                REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+                REQUIRE(memcmp(expected, result, N * cml_dtype_size(out.dtype)) == 0);
+                cml_aot_free(model);
+            }
+        }
+    }
+#endif
+}
+
 int main(void) {
 #ifndef CML_HAS_LLVM_BACKEND
     printf("SKIP: AOT compilation needs the LLVM backend (built without it)\n");
@@ -552,6 +626,7 @@ int main(void) {
     }
 
     test_fused_bits();
+    test_fused_dtypes();
     test_matmul_relu();
     test_elementwise_chain();
     test_reductions();
