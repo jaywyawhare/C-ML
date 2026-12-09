@@ -2115,7 +2115,9 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                     Tensor* it = in_at(node, ref);
                     if (!it || !it->data || it->numel == 0)
                         continue;
-                    *dst[r] = cml_load_f64(it->data, bidx(i, it->numel), it->dtype);
+                    size_t at = p->in_index && p->in_index[ref] ? (size_t)p->in_index[ref][i]
+                                                                : bidx(i, it->numel);
+                    *dst[r]   = cml_load_f64(it->data, at, it->dtype);
                 }
                 double r;
                 UOpType t = p->op[s];

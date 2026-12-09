@@ -606,10 +606,7 @@ static void test_fused_bits(void) {
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
     offsets[0] = N;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
-    offsets[0] = 0;
-    x.dtype    = DTYPE_FLOAT64;
-    REQUIRE(cml_aot_compile_fused(&node) == NULL);
-    x.dtype     = DTYPE_FLOAT32;
+    offsets[0]  = 0;
     fp.in_index = NULL;
     chain[0]    = UOP_NEG;
     br[0] = cr[0] = FUSED_UNUSED_REF;
@@ -857,6 +854,62 @@ static void test_fused_fill(void) {
 #endif
 }
 
+/** Verify typed fused inputs honor index maps in the interpreter and compiled kernels. @return void
+ */
+static void test_fused_typed_index(void) {
+#ifdef CML_HAS_LLVM_BACKEND
+    enum { N = 1031 };
+    DType types[] = {DTYPE_FLOAT64, DTYPE_INT32, DTYPE_UINT64, DTYPE_FLOAT16, DTYPE_FLOAT8_E4M3};
+    uint64_t xd[N], yd[N], expected[N], result[N];
+    int64_t forward[N], reverse[N], strided[N];
+    for (int i = 0; i < N; i++) {
+        reverse[i] = N - 1 - i;
+        strided[i] = (i * 7) % N;
+        forward[i] = i / 3;
+    }
+    int64_t* maps[] = {reverse, strided, forward};
+    UOpType ops[1];
+    int ar[] = {0}, br[1], cr[] = {FUSED_UNUSED_REF};
+    float konst[]             = {0};
+    int64_t* index[2]         = {NULL, NULL};
+    FusedElementwiseParams fp = {
+        .num_steps = 1, .op = ops, .a = ar, .b = br, .c = cr, .konst = konst, .in_index = index};
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+        DType dt           = types[t];
+        Tensor x           = {.data = xd, .dtype = dt, .numel = N};
+        Tensor y           = {.data = yd, .dtype = dt, .numel = N};
+        Tensor out         = {.data = expected, .dtype = dt, .numel = N, .owns_data = true};
+        Tensor got         = {.data = result, .dtype = dt, .numel = N, .owns_data = true};
+        Tensor* inputs[]   = {&x, &y};
+        struct IRNode node = {.type       = UOP_FUSED_ELEMENTWISE,
+                              .params     = &fp,
+                              .inputs     = inputs,
+                              .num_inputs = 2,
+                              .output     = &out};
+        for (int i = 0; i < N; i++) {
+            cml_store_f64(xd, i, dt, (double)(i % 17) - 8.0);
+            cml_store_f64(yd, i, dt, (double)(i % 5) + 1.0);
+        }
+        for (size_t m = 0; m < sizeof(maps) / sizeof(maps[0]); m++) {
+            index[0] = maps[m];
+            ops[0]   = UOP_NEG;
+            br[0]    = FUSED_UNUSED_REF;
+            REQUIRE(cpu_execute_node(&node) == 0);
+            size_t size = cml_dtype_size(dt);
+            for (int i = 0; i < N; i++) {
+                uint64_t want = 0;
+                cml_store_f64(&want, 0, dt, -cml_load_f64(xd, (size_t)maps[m][i], dt));
+                REQUIRE(memcmp(&want, (char*)expected + (size_t)i * size, size) == 0);
+            }
+            check_fused_roundtrip(&node, &got);
+            ops[0] = UOP_ADD;
+            br[0]  = 1;
+            check_fused_roundtrip(&node, &got);
+        }
+    }
+#endif
+}
+
 /** Run an aliased fused node through the interpreter, the kernel and LOWER/RUN, comparing bytes.
  * @param node struct IRNode* @param buf void* @param orig const void* @param bytes size_t @return
  * void */
@@ -1083,6 +1136,7 @@ int main(void) {
     test_fused_fill();
     test_fused_packed_floats();
     test_fused_aliasing();
+    test_fused_typed_index();
     test_matmul_relu();
     test_elementwise_chain();
     test_reductions();

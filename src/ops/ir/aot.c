@@ -376,8 +376,6 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
     if (cf)
         fprintf(cf, "    {\n");
     if (fp->in_index) {
-        if (typed)
-            return false;
         for (int k = 0; k < node->num_inputs; k++) {
             if (!fp->in_index[k])
                 continue;
@@ -428,16 +426,21 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
                 char ptr[64];
                 aot_ptr_expr(map, node->inputs[ref], ptr, sizeof(ptr));
                 Tensor* in = node->inputs[ref];
-                snprintf(operands[k], sizeof(operands[k]), "(%s)((%s*)%s)[i %% %zu]",
-                         typed ? "double" : "float", aot_dtype_name(in->dtype), ptr, in->numel);
-                if (in->dtype == DTYPE_UINT64)
-                    snprintf(operands[k], sizeof(operands[k]),
-                             "(double)(int64_t)((uint64_t*)%s)[i %% %zu]", ptr, in->numel);
-                if (aot_dtype_widen(in->dtype))
-                    snprintf(operands[k], sizeof(operands[k]), "(double)%s(((%s*)%s)[i %% %zu])",
-                             aot_dtype_widen(in->dtype), aot_dtype_name(in->dtype), ptr, in->numel);
+                char at[32];
                 if (fp->in_index && fp->in_index[ref])
-                    snprintf(operands[k], sizeof(operands[k]), "%s[ix%d[i]]", ptr, ref);
+                    snprintf(at, sizeof(at), "ix%d[i]", ref);
+                else
+                    snprintf(at, sizeof(at), "i %% %zu", in->numel);
+                const char* storage = aot_dtype_name(in->dtype);
+                if (aot_dtype_widen(in->dtype))
+                    snprintf(operands[k], sizeof(operands[k]), "(double)%s(((%s*)%s)[%s])",
+                             aot_dtype_widen(in->dtype), storage, ptr, at);
+                else if (in->dtype == DTYPE_UINT64)
+                    snprintf(operands[k], sizeof(operands[k]),
+                             "(double)(int64_t)((uint64_t*)%s)[%s]", ptr, at);
+                else
+                    snprintf(operands[k], sizeof(operands[k]), "(%s)((%s*)%s)[%s]", compute_type,
+                             storage, ptr, at);
             } else
                 snprintf(operands[k], sizeof(operands[k]), "input%d", ref);
         }
