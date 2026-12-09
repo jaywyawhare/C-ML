@@ -515,11 +515,11 @@ static void test_fused_bits(void) {
             CMLAOTModel* cached = cml_aot_compile_fused(&node);
             REQUIRE(cached == model);
             cml_aot_free(cached);
-            REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+            REQUIRE(cml_aot_execute_fused(model, &node, &got) == 0);
             REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
             a[1000] = 1.00000011920928955078125f;
             REQUIRE(cpu_execute_node(&node) == 0);
-            REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+            REQUIRE(cml_aot_execute_fused(model, &node, &got) == 0);
             REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
             cml_aot_free(model);
             if (chain[0] == UOP_WHERE) {
@@ -527,7 +527,7 @@ static void test_fused_bits(void) {
                 REQUIRE(cpu_execute_node(&node) == 0);
                 model = cml_aot_compile_fused(&node);
                 REQUIRE(model != NULL);
-                REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+                REQUIRE(cml_aot_execute_fused(model, &node, &got) == 0);
                 REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
                 cml_aot_free(model);
             }
@@ -586,7 +586,7 @@ static void test_fused_bits(void) {
             REQUIRE(cpu_execute_node(&node) == 0);
             CMLAOTModel* model = cml_aot_compile_fused(&node);
             REQUIRE(model != NULL);
-            REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+            REQUIRE(cml_aot_execute_fused(model, &node, &got) == 0);
             REQUIRE(memcmp(expected, result, sizeof(result)) == 0);
             cml_aot_free(model);
             if (k == count) {
@@ -691,7 +691,7 @@ static void test_fused_dtypes(void) {
                 REQUIRE(cpu_execute_node(&node) == 0);
                 CMLAOTModel* model = cml_aot_compile_fused(&node);
                 REQUIRE(model != NULL);
-                REQUIRE(cml_aot_execute(model, inputs, 2, (Tensor*[]){&got}, 1) == 0);
+                REQUIRE(cml_aot_execute_fused(model, &node, &got) == 0);
                 REQUIRE(memcmp(expected, result, N * cml_dtype_size(out.dtype)) == 0);
                 cml_aot_free(model);
             }

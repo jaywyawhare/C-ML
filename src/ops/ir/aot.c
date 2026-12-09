@@ -58,7 +58,8 @@ AOTCompileOptions cml_aot_default_options(void) {
                               .generate_header      = true,
                               .function_name        = "cml_model_forward",
                               .format               = AOT_FORMAT_SHARED_LIB,
-                              .position_independent = true};
+                              .position_independent = true,
+                              .runtime_index_maps   = false};
     return opts;
 }
 
@@ -360,8 +361,10 @@ static bool aot_fused_operands_ok(struct IRNode* node, Tensor* output) {
     return true;
 }
 
-/** Emit. @param cf FILE* @param map AotBufMap* @param node struct IRNode* @return bool */
-static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
+/** Emit a fused elementwise loop; index maps are baked when index_base < 0, else read from
+ * inputs[index_base..]. @param cf FILE* @param map AotBufMap* @param node struct IRNode* @param
+ * index_base int @return bool */
+static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int index_base) {
     FusedElementwiseParams* fp = node ? node->params : NULL;
     if (!node || node->type != UOP_FUSED_ELEMENTWISE || !node->output ||
         !aot_dtype_name(node->output->dtype) || !node->output->numel || !fp || fp->num_steps <= 0 ||
@@ -383,7 +386,10 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
                 if (fp->in_index[k][i] < 0 ||
                     (uint64_t)fp->in_index[k][i] >= node->inputs[k]->numel)
                     return false;
-            if (cf) {
+            if (cf && index_base >= 0) {
+                fprintf(cf, "    const int64_t* ix%d = (const int64_t*)inputs[%d]->aligned;\n", k,
+                        index_base++);
+            } else if (cf) {
                 fprintf(cf, "    static const int64_t ix%d[%zu] = {", k, node->output->numel);
                 for (size_t i = 0; i < node->output->numel; i++)
                     fprintf(cf, "%s%lld", i ? "," : "", (long long)fp->in_index[k][i]);
@@ -718,7 +724,7 @@ int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOpti
 
         switch (node->type) {
         case UOP_FUSED_ELEMENTWISE:
-            emit_ok = aot_emit_fused(cf, &map, node);
+            emit_ok = aot_emit_fused(cf, &map, node, opts.runtime_index_maps ? num_inputs : -1);
             break;
         /* ---- Binary elementwise ---- */
         case UOP_ADD:
@@ -1458,7 +1464,7 @@ static void aot_cache_free(void) { cml_kernel_cache_free(g_aot_cache); }
 /** Compile fusion. @param node struct IRNode* @return CMLAOTModel* */
 CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
 #ifdef CML_HAS_LLVM_BACKEND
-    if (!aot_emit_fused(NULL, NULL, node))
+    if (!aot_emit_fused(NULL, NULL, node, -1))
         return NULL;
     struct IRNode copy         = *node;
     copy.next                  = NULL;
@@ -1484,8 +1490,6 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
         key          = cml_fnv1a_bytes(key, &first, sizeof(first));
         bool indexed = fp->in_index && fp->in_index[k];
         key          = cml_fnv1a_bytes(key, &indexed, sizeof(indexed));
-        if (indexed)
-            key = cml_fnv1a_bytes(key, fp->in_index[k], node->output->numel * sizeof(int64_t));
     }
     pthread_mutex_lock(&g_aot_cache_lock);
     if (!g_aot_cache) {
@@ -1509,8 +1513,9 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
     }
     char path[128];
     snprintf(path, sizeof(path), "%s/kernel.so", dir);
-    AOTCompileOptions opts = cml_aot_default_options();
-    CMLAOTModel* model     = cml_aot_compile(&graph, path, &opts) == 0 ? cml_aot_load(path) : NULL;
+    AOTCompileOptions opts  = cml_aot_default_options();
+    opts.runtime_index_maps = true;
+    CMLAOTModel* model      = cml_aot_compile(&graph, path, &opts) == 0 ? cml_aot_load(path) : NULL;
     remove(path);
     rmdir(dir);
     if (model && cml_kernel_cache_insert(g_aot_cache, key, CML_KERNEL_CPU_AOT, model, 0) == 0)
@@ -1531,7 +1536,7 @@ int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* outpu
         return -1;
     if (!aot_fused_operands_ok(node, output))
         return 1;
-    Tensor* inputs[32];
+    Tensor* inputs[64];
     int n = 0;
     for (int k = 0; k < node->num_inputs; k++) {
         Tensor* in = node->inputs[k];
@@ -1540,6 +1545,14 @@ int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* outpu
             seen = inputs[j] == in;
         if (!seen)
             inputs[n++] = in;
+    }
+    FusedElementwiseParams* fp = node->params;
+    Tensor maps[32];
+    for (int k = 0; k < node->num_inputs && fp->in_index; k++) {
+        if (!fp->in_index[k])
+            continue;
+        maps[k] = (Tensor){.data = fp->in_index[k], .numel = output->numel, .dtype = DTYPE_INT64};
+        inputs[n++] = &maps[k];
     }
     return cml_aot_execute(model, inputs, n, &output, 1);
 #else

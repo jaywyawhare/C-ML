@@ -42,6 +42,7 @@ typedef struct {
     const char* function_name; /* Entry point name (default: "cml_model_forward") */
     AOTOutputFormat format;
     bool position_independent; /* -fPIC (default: true for shared libs) */
+    bool runtime_index_maps; /* Read fused index maps from trailing inputs instead of baking them */
 } AOTCompileOptions;
 
 typedef struct CMLAOTModel {
