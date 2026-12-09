@@ -663,6 +663,98 @@ static void test_fused_dtypes(void) {
 #endif
 }
 
+/** Compare fused execution and cache reuse with interpreter bytes. @param node struct IRNode*
+ * @param got Tensor* @return void */
+static void check_fused_roundtrip(struct IRNode* node, Tensor* got) {
+#ifdef CML_HAS_LLVM_BACKEND
+    Tensor* expected = node->output;
+    size_t bytes     = expected->numel * cml_dtype_size(expected->dtype);
+    REQUIRE(cpu_execute_node(node) == 0);
+    CMLAOTModel* model = cml_aot_compile_fused(node);
+    REQUIRE(model != NULL);
+    CMLAOTModel* cached = cml_aot_compile_fused(node);
+    REQUIRE(cached == model);
+    cml_aot_free(cached);
+    memset(got->data, 0xa5, bytes);
+    REQUIRE(cml_aot_execute(model, node->inputs, node->num_inputs, &got, 1) == 0);
+    REQUIRE(memcmp(expected->data, got->data, bytes) == 0);
+    cml_aot_free(model);
+    node->output      = got;
+    node->is_executed = got->is_executed = false;
+    memset(got->data, 0xa5, bytes);
+    struct CMLGraph graph = {.head = node, .tail = node, .node_count = 1, .is_decomposed = true};
+    REQUIRE(cpu_execute_ir(&graph) == 0);
+    REQUIRE(memcmp(expected->data, got->data, bytes) == 0);
+    REQUIRE(node->is_executed && got->is_executed);
+    cml_graph_cache_reset_global();
+    cml_cpu_execute_cache_reset();
+    node->output = expected;
+#else
+    (void)node;
+    (void)got;
+#endif
+}
+
+/** Verify guarded typed floor division across native dtypes. @return void */
+static void test_fused_idiv(void) {
+#ifdef CML_HAS_LLVM_BACKEND
+    DType types[] = {DTYPE_FLOAT32, DTYPE_FLOAT64, DTYPE_INT8,  DTYPE_INT16,
+                     DTYPE_INT32,   DTYPE_INT64,   DTYPE_UINT8, DTYPE_UINT16,
+                     DTYPE_UINT32,  DTYPE_UINT64,  DTYPE_BOOL};
+    enum { N = 1031 };
+    uint64_t a[N], b[N], expected[N], result[N];
+    Tensor x = {.data = a, .numel = N}, y = {.data = b, .numel = N};
+    Tensor out       = {.data = expected, .numel = N, .owns_data = true};
+    Tensor got       = {.data = result, .numel = N, .owns_data = true};
+    Tensor* inputs[] = {&x, &y};
+    UOpType ops[]    = {UOP_IDIV, UOP_ADD};
+    int ar[] = {0, -1}, br[] = {1, -1}, cr[] = {FUSED_UNUSED_REF, FUSED_UNUSED_REF};
+    float konst[]             = {0, 0};
+    FusedElementwiseParams fp = {
+        .num_steps = 1, .op = ops, .a = ar, .b = br, .c = cr, .konst = konst};
+    struct IRNode node = {.type       = UOP_FUSED_ELEMENTWISE,
+                          .inputs     = inputs,
+                          .num_inputs = 2,
+                          .params     = &fp,
+                          .output     = &out};
+    for (size_t dt = 0; dt < sizeof(types) / sizeof(types[0]); dt++) {
+        for (int mixed = 0; mixed < 3; mixed++) {
+            x.dtype   = types[dt];
+            y.dtype   = mixed ? DTYPE_FLOAT64 : types[dt];
+            out.dtype = got.dtype = mixed == 2 ? DTYPE_FLOAT32 : types[dt];
+            for (int i = 0; i < N; i++) {
+                cml_store_f64(a, i, x.dtype, (i % 23) - 11.25);
+                cml_store_f64(b, i, y.dtype,
+                              (double[]){0.0, -0.0, 2.0, -2.0, 3.5, -3.5, 1.0}[i % 7]);
+            }
+            if (dt == 1 && !mixed) {
+                double specials[] = {NAN, -NAN, INFINITY,  -INFINITY,
+                                     0.0, -0.0, 0x1p-1074, -0x1p-1074};
+                memcpy(a, specials, sizeof(specials));
+            }
+            if (dt == 5 || dt == 9) {
+                int64_t limits[] = {INT64_MIN, INT64_MIN + 1, INT64_MAX, INT64_MAX - 1, -1};
+                for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+                    cml_store_i64(a, i, x.dtype, limits[i]);
+                    cml_store_f64(b, i, y.dtype, 8.0);
+                }
+            }
+            if (dt == 0 && !mixed) {
+                REQUIRE(cml_aot_compile_fused(&node) == NULL);
+                continue;
+            }
+            for (int mode = 0; mode < 3; mode++) {
+                y.numel = (size_t[]){N, 1, 7}[mode];
+                for (fp.num_steps = 1; fp.num_steps <= 2; fp.num_steps++)
+                    check_fused_roundtrip(&node, &got);
+            }
+            fp.num_steps = 1;
+            y.numel      = N;
+        }
+    }
+#endif
+}
+
 int main(void) {
 #ifndef CML_HAS_LLVM_BACKEND
     printf("SKIP: AOT compilation needs the LLVM backend (built without it)\n");
@@ -675,6 +767,7 @@ int main(void) {
 
     test_fused_bits();
     test_fused_dtypes();
+    test_fused_idiv();
     test_matmul_relu();
     test_elementwise_chain();
     test_reductions();

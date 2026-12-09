@@ -339,7 +339,7 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
     for (int step = 0; step < fp->num_steps; step++) {
         UOpType op  = fp->op[step];
         bool binary = cml_cstyle_binary_expr(op) != NULL;
-        if (op == UOP_IDIV || (!typed && op == UOP_MOD))
+        if (!typed && (op == UOP_IDIV || op == UOP_MOD))
             return false;
         int arity = op == UOP_WHERE ? 3 : binary ? 2 : 1;
         if (arity == 1 && op != UOP_NEG && op != UOP_RECIP && op != UOP_ABS && op != UOP_EXP &&
@@ -385,8 +385,13 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
                        : cml_cstyle_unary_apply(op, operands[0], expr, sizeof(expr));
         if (!emitted)
             return false;
-        if (cf)
-            fprintf(cf, "        volatile %s r%d = %s;\n", compute_type, step, expr);
+        if (cf) {
+            if (op == UOP_IDIV)
+                fprintf(cf, "        volatile double r%d = %s != 0.0 ? (%s) : 0.0;\n", step,
+                        operands[1], expr);
+            else
+                fprintf(cf, "        volatile %s r%d = %s;\n", compute_type, step, expr);
+        }
     }
     if (cf) {
         char out[64];
