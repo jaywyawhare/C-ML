@@ -323,6 +323,39 @@ static void test_nan_through_aot(void) {
     cml_aot_free(model);
 }
 
+/** Verify whole-graph AOT FILL keeps NaN sign and payload bits. @return void */
+static void test_nan_constant_bits(void) {
+    printf("test_nan_constant_bits\n");
+    uint32_t bits[] = {0x7fc12345, 0xffc54321, 0x7fa12345, 0xffa54321, 0x7f800001};
+    for (size_t k = 0; k < sizeof(bits) / sizeof(bits[0]); k++) {
+        cml_ir_reset_global_context();
+        int shape[1] = {3};
+        float v;
+        memcpy(&v, &bits[k], sizeof(v));
+        Tensor* filled = uop_fill(shape, 1, v);
+        REQUIRE(filled != NULL);
+        AOTCompileOptions opts = cml_aot_default_options();
+        opts.format            = AOT_FORMAT_SHARED_LIB;
+        const char* so         = "/tmp/cml_aot_test_nan_const.so";
+        REQUIRE(cml_aot_compile(cml_ir_get_or_create_context(), so, &opts) == 0);
+        CMLAOTModel* model = cml_aot_load(so);
+        REQUIRE(model != NULL);
+        float outbuf[3] = {0};
+        Tensor* ot      = tensor_from_data(outbuf, shape, 1, NULL);
+        Tensor* outs[1] = {ot};
+        Tensor* ins[1]  = {NULL};
+        REQUIRE(cml_aot_execute(model, ins, 0, outs, 1) == 0);
+        for (int i = 0; i < 3; i++) {
+            uint32_t got;
+            memcpy(&got, &((const float*)ot->data)[i], sizeof(got));
+            REQUIRE(got == bits[k]);
+        }
+        cml_aot_free(model);
+        remove(so);
+    }
+    printf("  NaN constant bits: PASS\n");
+}
+
 /**
  * EXPAND with a real broadcast ([1,3] -> [2,3]); the AOT path previously only
  * handled scalar and identity expands.
@@ -831,6 +864,7 @@ int main(void) {
     test_reductions();
     test_integral_constant();
     test_nan_through_aot();
+    test_nan_constant_bits();
     test_expand_broadcast();
     test_multidim_reduce();
 

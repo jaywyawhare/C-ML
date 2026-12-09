@@ -148,29 +148,25 @@ static void aot_ptr_expr(AotBufMap* m, Tensor* t, char* buf, size_t n) {
     }
 }
 
-/* Emit `for (i) { float x = A[i]; O[i] = <expr>; }` */
 /**
- * Format a float as a valid C literal.
- *
- * "%.9gf" is wrong for any value that %g renders without a decimal point or
- * exponent: 0 becomes "0f" and 1 becomes "1f", neither of which is a C
- * constant, so the generated file failed to compile. Non-finite values are
- * worse -- "inff"/"nanf" are bare identifiers, not literals.
- *
- * Returns buf so the result can be used directly as a printf argument.
- * @param buf (char*)
- * @param cap (size_t)
- * @param v (float)
- * @return (const char*)
+ * Format a float as a bit-exact C constant expression, including NaN sign and payload.
+ * @param buf char*
+ * @param cap size_t
+ * @param v float
+ * @return const char*
  */
 static const char* aot_f32(char* buf, size_t cap, float v) {
     if (isnan(v)) {
-        snprintf(buf, cap, "(0.0f/0.0f)");
+        uint32_t bits;
+        memcpy(&bits, &v, sizeof(bits));
+        uint32_t m = bits & 0x7fffffu;
+        bool quiet = (m & 0x400000u) != 0;
+        snprintf(buf, cap, "%s__builtin_nan%sf(\"0x%x\")", (bits >> 31) ? "-" : "",
+                 quiet ? "" : "s", quiet ? m & 0x3fffffu : m);
     } else if (isinf(v)) {
         snprintf(buf, cap, v > 0 ? "(1.0f/0.0f)" : "(-1.0f/0.0f)");
     } else {
         snprintf(buf, cap, "%.9g", (double)v);
-        /* Needs a decimal point or exponent before the f suffix is legal. */
         if (!strpbrk(buf, ".eE")) {
             size_t len = strlen(buf);
             if (len + 3 < cap) {
