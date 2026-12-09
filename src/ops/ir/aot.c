@@ -16,6 +16,8 @@
 #include <ctype.h>
 #include <unistd.h>
 
+extern const char cml_dtype_convert_src[];
+
 #ifdef CML_HAS_LLVM_BACKEND
 #include "ops/ir/llvm/llvm_backend.h"
 #endif
@@ -281,6 +283,56 @@ static const char* aot_dtype_name(DType dtype) {
         return "uint32_t";
     case DTYPE_UINT64:
         return "uint64_t";
+    case DTYPE_FLOAT16:
+    case DTYPE_BFLOAT16:
+        return "uint16_t";
+    case DTYPE_FLOAT8_E4M3:
+    case DTYPE_FLOAT8_E5M2:
+    case DTYPE_FLOAT8_E4M3_FNUZ:
+    case DTYPE_FLOAT8_E5M2_FNUZ:
+        return "uint8_t";
+    default:
+        return NULL;
+    }
+}
+
+/** Return the dtype_convert.h widening function for a packed float dtype. @param dtype DType
+ * @return const char* */
+static const char* aot_dtype_widen(DType dtype) {
+    switch (dtype) {
+    case DTYPE_FLOAT16:
+        return "fp16_to_float";
+    case DTYPE_BFLOAT16:
+        return "bf16_to_float";
+    case DTYPE_FLOAT8_E4M3:
+        return "fp8_e4m3_to_float";
+    case DTYPE_FLOAT8_E5M2:
+        return "fp8_e5m2_to_float";
+    case DTYPE_FLOAT8_E4M3_FNUZ:
+        return "fp8e4m3fnuz_to_float";
+    case DTYPE_FLOAT8_E5M2_FNUZ:
+        return "fp8e5m2fnuz_to_float";
+    default:
+        return NULL;
+    }
+}
+
+/** Return the dtype_convert.h narrowing function for a packed float dtype. @param dtype DType
+ * @return const char* */
+static const char* aot_dtype_narrow(DType dtype) {
+    switch (dtype) {
+    case DTYPE_FLOAT16:
+        return "float_to_fp16";
+    case DTYPE_BFLOAT16:
+        return "float_to_bf16";
+    case DTYPE_FLOAT8_E4M3:
+        return "float_to_fp8_e4m3";
+    case DTYPE_FLOAT8_E5M2:
+        return "float_to_fp8_e5m2";
+    case DTYPE_FLOAT8_E4M3_FNUZ:
+        return "float_to_fp8e4m3fnuz";
+    case DTYPE_FLOAT8_E5M2_FNUZ:
+        return "float_to_fp8e5m2fnuz";
     default:
         return NULL;
     }
@@ -370,6 +422,9 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
                 if (in->dtype == DTYPE_UINT64)
                     snprintf(operands[k], sizeof(operands[k]),
                              "(double)(int64_t)((uint64_t*)%s)[i %% %zu]", ptr, in->numel);
+                if (aot_dtype_widen(in->dtype))
+                    snprintf(operands[k], sizeof(operands[k]), "(double)%s(((%s*)%s)[i %% %zu])",
+                             aot_dtype_widen(in->dtype), aot_dtype_name(in->dtype), ptr, in->numel);
                 if (fp->in_index && fp->in_index[ref])
                     snprintf(operands[k], sizeof(operands[k]), "%s[ix%d[i]]", ptr, ref);
             } else
@@ -406,8 +461,13 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
                                    node->output->dtype == DTYPE_BOOL
                                      ? ""
                                      : "(int64_t)";
-        fprintf(cf, "        ((%s*)%s)[i] = %s(r%d %s);\n    } }\n",
-                aot_dtype_name(node->output->dtype), out, cast, fp->num_steps - 1, conversion);
+        const char* narrow     = aot_dtype_narrow(node->output->dtype);
+        if (narrow)
+            fprintf(cf, "        ((%s*)%s)[i] = %s((float)r%d);\n    } }\n",
+                    aot_dtype_name(node->output->dtype), out, narrow, fp->num_steps - 1);
+        else
+            fprintf(cf, "        ((%s*)%s)[i] = %s(r%d %s);\n    } }\n",
+                    aot_dtype_name(node->output->dtype), out, cast, fp->num_steps - 1, conversion);
     }
     return true;
 }
@@ -541,6 +601,8 @@ int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOpti
     fprintf(cf, "#include <math.h>\n");
     fprintf(cf, "#include <string.h>\n");
     fprintf(cf, "#include <stdlib.h>\n\n");
+    fputs(cml_dtype_convert_src, cf);
+    fputs("\n", cf);
     const char* math_ops[] = {"exp", "log", "sqrt", "sin", "cos", "fabs"};
     for (size_t k = 0; k < sizeof(math_ops) / sizeof(math_ops[0]); k++)
         fprintf(cf, "#define %s(x) _Generic((x), float: %sf, default: %s)(x)\n", math_ops[k],

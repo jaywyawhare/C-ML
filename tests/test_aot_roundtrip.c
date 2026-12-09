@@ -613,11 +613,8 @@ static void test_fused_bits(void) {
     fp.in_index = NULL;
     chain[0]    = UOP_NEG;
     br[0] = cr[0] = FUSED_UNUSED_REF;
-    y.dtype       = DTYPE_FLOAT16;
-    REQUIRE(cml_aot_compile_fused(&node) == NULL);
-    y.dtype     = DTYPE_FLOAT32;
-    void* saved = out.data;
-    out.data    = a + 1;
+    void* saved   = out.data;
+    out.data      = a + 1;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
     out.data         = saved;
     char* saved_path = getenv("PATH") ? strdup(getenv("PATH")) : NULL;
@@ -860,6 +857,79 @@ static void test_fused_fill(void) {
 #endif
 }
 
+/** Verify packed float dtypes widen and narrow bit-identically to the interpreter. @return void */
+static void test_fused_packed_floats(void) {
+#ifdef CML_HAS_LLVM_BACKEND
+    DType types[] = {DTYPE_FLOAT16,     DTYPE_BFLOAT16,         DTYPE_FLOAT8_E4M3,
+                     DTYPE_FLOAT8_E5M2, DTYPE_FLOAT8_E4M3_FNUZ, DTYPE_FLOAT8_E5M2_FNUZ};
+    enum { SWEEP = 1 << 20 };
+    uint16_t* packed   = malloc(65536 * sizeof(uint16_t));
+    float* scale       = malloc(SWEEP * sizeof(float));
+    float* sweep       = malloc(SWEEP * sizeof(float));
+    uint64_t* expected = malloc(SWEEP * sizeof(uint64_t));
+    uint64_t* result   = malloc(SWEEP * sizeof(uint64_t));
+    REQUIRE(packed && scale && sweep && expected && result);
+    for (uint32_t i = 0; i < SWEEP; i++) {
+        uint32_t u = i * 4096u + 2049u;
+        memcpy(&sweep[i], &u, sizeof(float));
+        scale[i] = (float)((int)(i % 7) - 3) * 0.75f;
+    }
+    Tensor x         = {.data = packed};
+    Tensor y         = {.data = scale, .dtype = DTYPE_FLOAT32};
+    Tensor out       = {.data = expected, .owns_data = true};
+    Tensor got       = {.data = result, .owns_data = true};
+    Tensor* inputs[] = {&x, &y};
+    UOpType ops[1];
+    int ar[] = {0}, br[1], cr[] = {FUSED_UNUSED_REF};
+    float konst[]             = {0};
+    FusedElementwiseParams fp = {
+        .num_steps = 1, .op = ops, .a = ar, .b = br, .c = cr, .konst = konst};
+    struct IRNode node = {.type       = UOP_FUSED_ELEMENTWISE,
+                          .params     = &fp,
+                          .inputs     = inputs,
+                          .num_inputs = 2,
+                          .output     = &out};
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+        size_t width = cml_dtype_size(types[t]);
+        size_t count = width == 2 ? 65536 : 256;
+        for (size_t i = 0; i < count; i++) {
+            if (width == 2)
+                packed[i] = (uint16_t)i;
+            else
+                ((uint8_t*)packed)[i] = (uint8_t)i;
+        }
+        x.data  = packed;
+        x.dtype = types[t];
+        x.numel = y.numel = out.numel = got.numel = count;
+        DType outs[]                              = {types[t], DTYPE_FLOAT32, DTYPE_FLOAT64};
+        for (size_t o = 0; o < sizeof(outs) / sizeof(outs[0]); o++) {
+            out.dtype = got.dtype = outs[o];
+            ops[0]                = UOP_NEG;
+            br[0]                 = FUSED_UNUSED_REF;
+            check_fused_roundtrip(&node, &got);
+            ops[0] = UOP_MUL;
+            br[0]  = 1;
+            check_fused_roundtrip(&node, &got);
+        }
+        x.data  = sweep;
+        x.dtype = DTYPE_FLOAT32;
+        x.numel = y.numel = out.numel = got.numel = SWEEP;
+        out.dtype = got.dtype = types[t];
+        ops[0]                = UOP_NEG;
+        br[0]                 = FUSED_UNUSED_REF;
+        check_fused_roundtrip(&node, &got);
+        ops[0] = UOP_MUL;
+        br[0]  = 1;
+        check_fused_roundtrip(&node, &got);
+    }
+    free(packed);
+    free(scale);
+    free(sweep);
+    free(expected);
+    free(result);
+#endif
+}
+
 /** Sweep f32 libm-backed fused ops across the float bit space. @return void */
 static void test_fused_f32_sweep(void) {
 #ifdef CML_HAS_LLVM_BACKEND
@@ -922,6 +992,7 @@ int main(void) {
     test_fused_idiv();
     test_fused_f32_sweep();
     test_fused_fill();
+    test_fused_packed_floats();
     test_matmul_relu();
     test_elementwise_chain();
     test_reductions();
