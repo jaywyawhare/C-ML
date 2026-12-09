@@ -6713,8 +6713,10 @@ static int cml_run_program(const CMLExecProgram* prog) {
 #endif
 #ifdef CML_HAS_LLVM_BACKEND
         case CML_DISPATCH_FUSED:
-            _rc = cml_aot_execute(step->kernel, node->inputs, node->num_inputs, &node->output, 1);
-            if (_rc == 0) {
+            _rc = cml_aot_execute_fused(step->kernel, node, node->output);
+            if (_rc == 1)
+                _rc = cpu_execute_node(node);
+            else if (_rc == 0) {
                 tensor_storage_drop_if_detached(node->output);
                 node->is_executed         = true;
                 node->output->is_executed = true;

@@ -338,6 +338,28 @@ static const char* aot_dtype_narrow(DType dtype) {
     }
 }
 
+/** Check fused inputs against an output: supported dtypes, no self-input, only exact elementwise
+ * aliasing. @param node struct IRNode* @param output Tensor* @return bool */
+static bool aot_fused_operands_ok(struct IRNode* node, Tensor* output) {
+    FusedElementwiseParams* fp = node->params;
+    for (int k = 0; k < node->num_inputs; k++) {
+        Tensor* in = node->inputs[k];
+        if (!in || in == node->output || in == output || !aot_dtype_name(in->dtype) || !in->numel)
+            return false;
+        if (!in->data || !output->data)
+            continue;
+        uintptr_t src = (uintptr_t)in->data, dst = (uintptr_t)output->data;
+        bool overlap = src <= dst ? dst - src < in->numel * cml_dtype_size(in->dtype)
+                                  : src - dst < output->numel * cml_dtype_size(output->dtype);
+        bool exact   = src == dst && in->numel == output->numel &&
+                     cml_dtype_size(in->dtype) == cml_dtype_size(output->dtype) &&
+                     !(fp->in_index && fp->in_index[k]);
+        if (overlap && !exact)
+            return false;
+    }
+    return true;
+}
+
 /** Emit. @param cf FILE* @param map AotBufMap* @param node struct IRNode* @return bool */
 static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
     FusedElementwiseParams* fp = node ? node->params : NULL;
@@ -346,22 +368,11 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
         fp->num_steps > 256 || !fp->op || !fp->a || !fp->b || !fp->c || !node->inputs ||
         node->num_inputs <= 0 || node->num_inputs > 32)
         return false;
+    if (!aot_fused_operands_ok(node, node->output))
+        return false;
     bool typed = node->output->dtype != DTYPE_FLOAT32;
-    for (int k = 0; k < node->num_inputs; k++) {
-        Tensor* in = node->inputs[k];
-        if (!in || in == node->output || !aot_dtype_name(in->dtype) || !in->numel)
-            return false;
-        typed |= in->dtype != DTYPE_FLOAT32;
-        if (in->data && node->output->data) {
-            uintptr_t src = (uintptr_t)in->data, dst = (uintptr_t)node->output->data;
-            if (src <= dst ? dst - src < in->numel * cml_dtype_size(in->dtype)
-                           : src - dst < node->output->numel * cml_dtype_size(node->output->dtype))
-                return false;
-        }
-        for (int j = 0; j < k; j++)
-            if (in == node->inputs[j])
-                return false;
-    }
+    for (int k = 0; k < node->num_inputs; k++)
+        typed |= node->inputs[k]->dtype != DTYPE_FLOAT32;
     if (cf)
         fprintf(cf, "    {\n");
     if (fp->in_index) {
@@ -1464,6 +1475,10 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
         if (fp->op[step] == UOP_FILL)
             key = cml_fnv1a_bytes(key, &fp->konst[step], sizeof(*fp->konst));
     for (int k = 0; k < node->num_inputs; k++) {
+        int first = 0;
+        while (node->inputs[first] != node->inputs[k])
+            first++;
+        key          = cml_fnv1a_bytes(key, &first, sizeof(first));
         bool indexed = fp->in_index && fp->in_index[k];
         key          = cml_fnv1a_bytes(key, &indexed, sizeof(indexed));
         if (indexed)
@@ -1502,6 +1517,33 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
 #else
     (void)node;
     return NULL;
+#endif
+}
+
+/** Run a compiled fused kernel with distinct inputs; 1 when buffers no longer allow it. @param
+ * model CMLAOTModel* @param node struct IRNode* @param output Tensor* @return int */
+int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* output) {
+#ifdef CML_HAS_LLVM_BACKEND
+    if (!model || !node || !output || node->num_inputs <= 0 || node->num_inputs > 32)
+        return -1;
+    if (!aot_fused_operands_ok(node, output))
+        return 1;
+    Tensor* inputs[32];
+    int n = 0;
+    for (int k = 0; k < node->num_inputs; k++) {
+        Tensor* in = node->inputs[k];
+        bool seen  = false;
+        for (int j = 0; j < n && !seen; j++)
+            seen = inputs[j] == in;
+        if (!seen)
+            inputs[n++] = in;
+    }
+    return cml_aot_execute(model, inputs, n, &output, 1);
+#else
+    (void)model;
+    (void)node;
+    (void)output;
+    return -1;
 #endif
 }
 

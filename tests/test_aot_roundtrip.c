@@ -716,7 +716,7 @@ static void check_fused_roundtrip(struct IRNode* node, Tensor* got) {
     REQUIRE(cached == model);
     cml_aot_free(cached);
     memset(got->data, 0xa5, bytes);
-    REQUIRE(cml_aot_execute(model, node->inputs, node->num_inputs, &got, 1) == 0);
+    REQUIRE(cml_aot_execute_fused(model, node, got) == 0);
     REQUIRE(memcmp(expected->data, got->data, bytes) == 0);
     cml_aot_free(model);
     node->output      = got;
@@ -857,6 +857,95 @@ static void test_fused_fill(void) {
 #endif
 }
 
+/** Run an aliased fused node through the interpreter, the kernel and LOWER/RUN, comparing bytes.
+ * @param node struct IRNode* @param buf void* @param orig const void* @param bytes size_t @return
+ * void */
+static void check_fused_alias(struct IRNode* node, void* buf, const void* orig, size_t bytes) {
+#ifdef CML_HAS_LLVM_BACKEND
+    void* want = malloc(bytes);
+    REQUIRE(want != NULL);
+    memcpy(buf, orig, bytes);
+    REQUIRE(cpu_execute_node(node) == 0);
+    memcpy(want, buf, bytes);
+    memcpy(buf, orig, bytes);
+    CMLAOTModel* model = cml_aot_compile_fused(node);
+    REQUIRE(model != NULL);
+    REQUIRE(cml_aot_execute_fused(model, node, node->output) == 0);
+    REQUIRE(memcmp(want, buf, bytes) == 0);
+    cml_aot_free(model);
+    memcpy(buf, orig, bytes);
+    node->is_executed = node->output->is_executed = false;
+    struct CMLGraph graph = {.head = node, .tail = node, .node_count = 1, .is_decomposed = true};
+    REQUIRE(cpu_execute_ir(&graph) == 0);
+    REQUIRE(memcmp(want, buf, bytes) == 0);
+    cml_graph_cache_reset_global();
+    cml_cpu_execute_cache_reset();
+    free(want);
+#else
+    (void)node;
+    (void)buf;
+    (void)orig;
+    (void)bytes;
+#endif
+}
+
+/** Verify duplicate input slots and exact output aliasing compile bit-identically. @return void */
+static void test_fused_aliasing(void) {
+#ifdef CML_HAS_LLVM_BACKEND
+    enum { N = 1031 };
+    double xd[N], yd[N], zd[N], od[N], gd[N], orig[N];
+    DType types[] = {DTYPE_FLOAT32, DTYPE_FLOAT64};
+    UOpType ops[] = {UOP_ADD, UOP_MUL, UOP_SUB};
+    int ar[] = {0, -1, -2}, br[] = {1, 2, 0},
+        cr[]                  = {FUSED_UNUSED_REF, FUSED_UNUSED_REF, FUSED_UNUSED_REF};
+    float konst[]             = {0, 0, 0};
+    FusedElementwiseParams fp = {
+        .num_steps = 3, .op = ops, .a = ar, .b = br, .c = cr, .konst = konst};
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+        DType dt   = types[t];
+        Tensor x   = {.data = xd, .dtype = dt, .numel = N};
+        Tensor y   = {.data = yd, .dtype = dt, .numel = N};
+        Tensor z   = {.data = zd, .dtype = dt, .numel = N};
+        Tensor out = {.data = od, .dtype = dt, .numel = N, .owns_data = true};
+        Tensor got = {.data = gd, .dtype = dt, .numel = N, .owns_data = true};
+        for (int i = 0; i < N; i++) {
+            cml_store_f64(xd, i, dt, (i % 13) * 0.5 - 3.0);
+            cml_store_f64(yd, i, dt, (i % 7) * 1.25 + 0.5);
+            cml_store_f64(zd, i, dt, (i % 5) * -2.0 + 1.0);
+        }
+        Tensor* slots[][3] = {{&x, &x, &y}, {&x, &y, &x}, {&y, &x, &x}, {&x, &z, &y}, {&x, &x, &x}};
+        struct IRNode node = {
+            .type = UOP_FUSED_ELEMENTWISE, .params = &fp, .output = &out, .num_inputs = 3};
+        for (size_t p = 0; p < sizeof(slots) / sizeof(slots[0]); p++) {
+            node.inputs = slots[p];
+            check_fused_roundtrip(&node, &got);
+        }
+        memcpy(orig, xd, sizeof(xd));
+        Tensor alias       = {.data = xd, .dtype = dt, .numel = N, .owns_data = true};
+        Tensor* aliased[]  = {&x, &y, &x};
+        Tensor* identity[] = {&alias, &y, &alias};
+        node.output        = &alias;
+        node.inputs        = aliased;
+        check_fused_alias(&node, xd, orig, N * cml_dtype_size(dt));
+        node.inputs = identity;
+        REQUIRE(cml_aot_compile_fused(&node) == NULL);
+        memcpy(xd, orig, sizeof(xd));
+        node.inputs = aliased;
+        alias.data  = (char*)xd + cml_dtype_size(dt);
+        alias.numel = N - 1;
+        REQUIRE(cml_aot_compile_fused(&node) == NULL);
+        alias.data         = od;
+        alias.numel        = N;
+        CMLAOTModel* model = cml_aot_compile_fused(&node);
+        REQUIRE(model != NULL);
+        alias.data  = (char*)xd + cml_dtype_size(dt);
+        alias.numel = N - 1;
+        REQUIRE(cml_aot_execute_fused(model, &node, &alias) == 1);
+        cml_aot_free(model);
+    }
+#endif
+}
+
 /** Verify packed float dtypes widen and narrow bit-identically to the interpreter. @return void */
 static void test_fused_packed_floats(void) {
 #ifdef CML_HAS_LLVM_BACKEND
@@ -993,6 +1082,7 @@ int main(void) {
     test_fused_f32_sweep();
     test_fused_fill();
     test_fused_packed_floats();
+    test_fused_aliasing();
     test_matmul_relu();
     test_elementwise_chain();
     test_reductions();
