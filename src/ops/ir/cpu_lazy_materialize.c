@@ -5,119 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-
-/**
- * FP16/BF16/FP8 encode helpers (aligned with tensor.c).
- * @param f (float)
- * @return (uint16_t)
- */
-static uint16_t lz_float_to_fp16(float f) {
-    uint32_t x;
-    memcpy(&x, &f, sizeof(x));
-    uint32_t sign = (x >> 16) & 0x8000;
-    int32_t exp   = ((x >> 23) & 0xFF) - 127 + 15;
-    uint32_t mant = (x >> 13) & 0x3FF;
-    if (exp <= 0)
-        return (uint16_t)sign;
-    if (exp >= 31)
-        return (uint16_t)(sign | 0x7C00);
-    return (uint16_t)(sign | ((uint32_t)exp << 10) | mant);
-}
-
-/**
- * Convert fp32 to bfloat16 by truncating the low 16 mantissa bits.
- * @param f (float)
- * @return (uint16_t)
- */
-static uint16_t lz_float_to_bf16(float f) {
-    uint32_t x;
-    memcpy(&x, &f, sizeof(x));
-    return (uint16_t)(x >> 16);
-}
-
-/**
- * Convert fp32 to the fp8 E4M3 format (4-bit exponent, 3-bit mantissa).
- * @param f (float)
- * @return (uint8_t)
- */
-static uint8_t lz_float_to_fp8_e4m3(float f) {
-    uint32_t x;
-    memcpy(&x, &f, sizeof(x));
-    uint8_t sign  = (x >> 24) & 0x80;
-    int32_t exp   = ((x >> 23) & 0xFF) - 127 + 7;
-    uint32_t mant = (x >> 20) & 0x07;
-    if (exp <= 0)
-        return sign;
-    if (exp >= 15)
-        return (uint8_t)(sign | 0x7E);
-    return (uint8_t)(sign | ((uint8_t)exp << 3) | (uint8_t)mant);
-}
-
-/**
- * Convert fp32 to the fp8 E5M2 format (5-bit exponent, 2-bit mantissa).
- * @param f (float)
- * @return (uint8_t)
- */
-static uint8_t lz_float_to_fp8_e5m2(float f) {
-    uint32_t x;
-    memcpy(&x, &f, sizeof(x));
-    uint8_t sign  = (x >> 24) & 0x80;
-    int32_t exp   = ((x >> 23) & 0xFF) - 127 + 15;
-    uint32_t mant = (x >> 21) & 0x03;
-    if (exp <= 0)
-        return sign;
-    if (exp >= 31)
-        return (uint8_t)(sign | 0x7C);
-    return (uint8_t)(sign | ((uint8_t)exp << 2) | (uint8_t)mant);
-}
-
-/**
- * Convert fp32 to fp8 E4M3 FNUZ (no infinities, single NaN; flushes zeros).
- * @param f (float)
- * @return (uint8_t)
- */
-static uint8_t lz_float_to_fp8e4m3fnuz(float f) {
-    uint32_t x;
-    memcpy(&x, &f, sizeof(x));
-    uint32_t sign_bit  = (x >> 31) & 1;
-    int32_t fp32_exp   = ((x >> 23) & 0xFF);
-    uint32_t fp32_mant = x & 0x7FFFFF;
-    if (fp32_exp == 0xFF || (fp32_exp == 0 && fp32_mant == 0))
-        return 0x00;
-    if (f == 0.0f || f == -0.0f)
-        return 0x00;
-    int32_t exp   = fp32_exp - 127 + 8;
-    uint32_t mant = (fp32_mant >> 20) & 0x07;
-    if (exp <= 0)
-        return 0x00;
-    if (exp >= 16)
-        return (uint8_t)((sign_bit << 7) | 0x7F);
-    return (uint8_t)((sign_bit << 7) | ((uint8_t)exp << 3) | (uint8_t)mant);
-}
-
-/**
- * Convert fp32 to fp8 E5M2 FNUZ (no infinities, single NaN; flushes zeros).
- * @param f (float)
- * @return (uint8_t)
- */
-static uint8_t lz_float_to_fp8e5m2fnuz(float f) {
-    uint32_t x;
-    memcpy(&x, &f, sizeof(x));
-    uint32_t sign_bit  = (x >> 31) & 1;
-    int32_t fp32_exp   = ((x >> 23) & 0xFF);
-    uint32_t fp32_mant = x & 0x7FFFFF;
-    if (fp32_exp == 0xFF || (fp32_exp == 0 && fp32_mant == 0))
-        return 0x00;
-    if (f == 0.0f || f == -0.0f)
-        return 0x00;
-    int32_t exp   = fp32_exp - 127 + 16;
-    uint32_t mant = (fp32_mant >> 21) & 0x03;
-    if (exp <= 0)
-        return 0x00;
-    if (exp >= 32)
-        return (uint8_t)((sign_bit << 7) | 0x7F);
-    return (uint8_t)((sign_bit << 7) | ((uint8_t)exp << 2) | (uint8_t)mant);
-}
+#include "tensor/dtype_convert.h"
 
 /**
  * Store float `v` at element `i` of `base`, converting to the tensor's dtype.
@@ -145,10 +33,10 @@ void cml_cpu_lazy_store_float_elem(void* base, size_t i, DType dt, float v) {
         ((uint8_t*)base)[i] = (uint8_t)(fabsf(v) > 1e-9f);
         break;
     case DTYPE_FLOAT16:
-        ((uint16_t*)base)[i] = lz_float_to_fp16(v);
+        ((uint16_t*)base)[i] = float_to_fp16(v);
         break;
     case DTYPE_BFLOAT16:
-        ((uint16_t*)base)[i] = lz_float_to_bf16(v);
+        ((uint16_t*)base)[i] = float_to_bf16(v);
         break;
     case DTYPE_INT8:
         ((int8_t*)base)[i] = (int8_t)v;
@@ -169,16 +57,16 @@ void cml_cpu_lazy_store_float_elem(void* base, size_t i, DType dt, float v) {
         ((uint64_t*)base)[i] = (uint64_t)v;
         break;
     case DTYPE_FLOAT8_E4M3:
-        ((uint8_t*)base)[i] = lz_float_to_fp8_e4m3(v);
+        ((uint8_t*)base)[i] = float_to_fp8_e4m3(v);
         break;
     case DTYPE_FLOAT8_E5M2:
-        ((uint8_t*)base)[i] = lz_float_to_fp8_e5m2(v);
+        ((uint8_t*)base)[i] = float_to_fp8_e5m2(v);
         break;
     case DTYPE_FLOAT8_E4M3_FNUZ:
-        ((uint8_t*)base)[i] = lz_float_to_fp8e4m3fnuz(v);
+        ((uint8_t*)base)[i] = float_to_fp8e4m3fnuz(v);
         break;
     case DTYPE_FLOAT8_E5M2_FNUZ:
-        ((uint8_t*)base)[i] = lz_float_to_fp8e5m2fnuz(v);
+        ((uint8_t*)base)[i] = float_to_fp8e5m2fnuz(v);
         break;
     default:
         ((float*)base)[i] = v;
