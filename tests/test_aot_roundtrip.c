@@ -6,6 +6,7 @@
  */
 #include "cml.h"
 #include "ops/ir/aot.h"
+#include "ops/ir/gpu/cstyle.h"
 #include "ops/ir/context.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/execution.h"
@@ -755,6 +756,53 @@ static void test_fused_idiv(void) {
 #endif
 }
 
+/** Sweep f32 libm-backed fused ops across the float bit space. @return void */
+static void test_fused_f32_sweep(void) {
+#ifdef CML_HAS_LLVM_BACKEND
+    enum { N = 1 << 20 };
+    float* a        = malloc(N * sizeof(float));
+    float* b        = malloc(N * sizeof(float));
+    float* expected = malloc(N * sizeof(float));
+    float* result   = malloc(N * sizeof(float));
+    REQUIRE(a && b && expected && result);
+    uint32_t lcg = 12345u;
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t ua = i * 4096u + 2049u;
+        lcg         = lcg * 1664525u + 1013904223u;
+        uint32_t ub = (lcg & 0x807fffffu) | ((0x70u + ((lcg >> 23) & 0x1fu)) << 23);
+        memcpy(&a[i], &ua, sizeof(float));
+        memcpy(&b[i], &ub, sizeof(float));
+    }
+    Tensor x         = {.data = a, .dtype = DTYPE_FLOAT32, .numel = N};
+    Tensor y         = {.data = b, .dtype = DTYPE_FLOAT32, .numel = N};
+    Tensor out       = {.data = expected, .dtype = DTYPE_FLOAT32, .numel = N, .owns_data = true};
+    Tensor got       = {.data = result, .dtype = DTYPE_FLOAT32, .numel = N, .owns_data = true};
+    Tensor* inputs[] = {&x, &y};
+    UOpType ops[]    = {UOP_EXP, UOP_LOG, UOP_SIN,  UOP_COS,    UOP_SQRT, UOP_RECIP,
+                        UOP_ABS, UOP_NEG, UOP_RELU, UOP_POW,    UOP_ADD,  UOP_SUB,
+                        UOP_MUL, UOP_DIV, UOP_MAX,  UOP_MINIMUM};
+    UOpType chain[1];
+    int ar[] = {0}, br[] = {1}, cr[] = {FUSED_UNUSED_REF};
+    float konst[]             = {0};
+    FusedElementwiseParams fp = {
+        .num_steps = 1, .op = chain, .a = ar, .b = br, .c = cr, .konst = konst};
+    struct IRNode node = {.type       = UOP_FUSED_ELEMENTWISE,
+                          .params     = &fp,
+                          .inputs     = inputs,
+                          .num_inputs = 2,
+                          .output     = &out};
+    for (size_t k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
+        chain[0] = ops[k];
+        br[0]    = cml_cstyle_binary_expr(ops[k]) ? 1 : FUSED_UNUSED_REF;
+        check_fused_roundtrip(&node, &got);
+    }
+    free(a);
+    free(b);
+    free(expected);
+    free(result);
+#endif
+}
+
 int main(void) {
 #ifndef CML_HAS_LLVM_BACKEND
     printf("SKIP: AOT compilation needs the LLVM backend (built without it)\n");
@@ -768,6 +816,7 @@ int main(void) {
     test_fused_bits();
     test_fused_dtypes();
     test_fused_idiv();
+    test_fused_f32_sweep();
     test_matmul_relu();
     test_elementwise_chain();
     test_reductions();
