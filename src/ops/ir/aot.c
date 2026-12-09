@@ -65,6 +65,15 @@ AOTCompileOptions cml_aot_default_options(void) {
 
 #ifdef CML_HAS_LLVM_BACKEND
 
+/** Return the scratch directory for generated sources and kernels: a safe $TMPDIR, else /tmp.
+ * @return const char* */
+static const char* aot_tmp_dir(void) {
+    const char* dir = getenv("TMPDIR");
+    if (!dir || !*dir || strlen(dir) > 200 || strpbrk(dir, " \t") || !aot_validate_path(dir))
+        return "/tmp";
+    return dir;
+}
+
 /* ---- AOT C-codegen: value-numbered buffer map --------------------------
  * Each IR node produces one output tensor. A tensor consumed but never
  * produced is a graph input; the tail node's output is the graph output;
@@ -558,9 +567,10 @@ int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOpti
     }
 
     /* Build C source in a temporary file */
-    char tmp_c_path[] = "/tmp/cml_aot_XXXXXX.c";
-    int src_fd        = mkstemps(tmp_c_path, 2);
-    FILE* cf          = src_fd >= 0 ? fdopen(src_fd, "w") : NULL;
+    char tmp_c_path[256];
+    snprintf(tmp_c_path, sizeof(tmp_c_path), "%s/cml_aot_XXXXXX.c", aot_tmp_dir());
+    int src_fd = mkstemps(tmp_c_path, 2);
+    FILE* cf   = src_fd >= 0 ? fdopen(src_fd, "w") : NULL;
     if (!cf) {
         if (src_fd >= 0) {
             close(src_fd);
@@ -1416,7 +1426,7 @@ int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOpti
     if (opts.format == AOT_FORMAT_STATIC_LIB) {
         /* First compile to object file */
         char tmp_o_path[512];
-        snprintf(tmp_o_path, sizeof(tmp_o_path), "/tmp/cml_aot_%d.o", (int)getpid());
+        snprintf(tmp_o_path, sizeof(tmp_o_path), "%s/cml_aot_%d.o", aot_tmp_dir(), (int)getpid());
 
         char cmd[2048];
         snprintf(cmd, sizeof(cmd), "cc -O2 -c -o %s %s", tmp_o_path, tmp_c_path);
@@ -1506,12 +1516,13 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
         pthread_mutex_unlock(&g_aot_cache_lock);
         return cached;
     }
-    char dir[] = "/tmp/cml_fused_XXXXXX";
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/cml_fused_XXXXXX", aot_tmp_dir());
     if (!mkdtemp(dir)) {
         pthread_mutex_unlock(&g_aot_cache_lock);
         return NULL;
     }
-    char path[128];
+    char path[320];
     snprintf(path, sizeof(path), "%s/kernel.so", dir);
     AOTCompileOptions opts  = cml_aot_default_options();
     opts.runtime_index_maps = true;
