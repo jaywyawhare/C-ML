@@ -1780,8 +1780,6 @@ static void fused_eval_block(UOpType t, const float* pa, const float* pb, const 
             dst[j] = k;
         break;
     default:
-        for (int j = 0; j < bs; j++)
-            dst[j] = 0.0f;
         break;
     }
 }
@@ -6503,6 +6501,13 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         FusedElementwiseParams* fp = (FusedElementwiseParams*)node->params;
         if (!fp || fp->num_steps <= 0 || fp->num_steps > 256)
             return -1;
+        for (int s = 0; s < fp->num_steps; s++) {
+            if (!cml_fuse_elementwise_supported(fp->op[s])) {
+                LOG_ERROR("fused f32 elementwise: unsupported op %s",
+                          uop_type_to_string(fp->op[s]));
+                return -1;
+            }
+        }
         int ni = node->num_inputs;
         const float* ind[32];
         size_t innum[32];

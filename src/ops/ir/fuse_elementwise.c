@@ -48,11 +48,11 @@ int cml_ir_fusion_enabled(void) {
 }
 
 /**
- * Ops the fused elementwise kernel (fused_eval_block / fe_scalar_eval) can run.
- * @param t (UOpType)
- * @return (int)
+ * Report whether a fused f32 elementwise step can run this op.
+ * @param t UOpType
+ * @return int
  */
-static int fe_supported(UOpType t) {
+int cml_fuse_elementwise_supported(UOpType t) {
     switch (t) {
     case UOP_ADD:
     case UOP_SUB:
@@ -294,7 +294,7 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
     /* Process consumers before producers so a chain's root is handled first. */
     for (int r = n - 1; r >= 0; r--) {
         struct IRNode* root = nodes[r];
-        if (consumed[r] || !fe_supported(root->type))
+        if (consumed[r] || !cml_fuse_elementwise_supported(root->type))
             continue;
         if (root->is_executed || (root->output && root->output->is_executed))
             continue;
@@ -332,7 +332,7 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
                     continue;
                 if (consumed[pid])
                     continue;
-                if (!fe_supported(prod->type))
+                if (!cml_fuse_elementwise_supported(prod->type))
                     continue;
                 if (!node_is_f32(prod))
                     continue; /* fused kernel is f32-only */

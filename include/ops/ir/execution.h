@@ -120,6 +120,13 @@ int cml_ir_fusion_enabled(void);
 int cml_ir_fuse_elementwise(CMLGraph_t ir);
 
 /**
+ * Report whether a fused f32 elementwise step can run this op.
+ * @param t UOpType
+ * @return int
+ */
+int cml_fuse_elementwise_supported(UOpType t);
+
+/**
  * Allow the fuser to fuse requires_grad (forward) chains too - only safe when
  * the full fwd+bwd graph is present so use_count reflects backward refs.
  * tensor_backward sets it around the combined-graph execute; off by default.

@@ -512,9 +512,18 @@ static void test_fused_bits(void) {
             node.output = &out;
         }
     }
+    UOpType unsupported[] = {UOP_TAN,  UOP_MOD,  UOP_IDIV, UOP_FLOOR,
+                             UOP_CEIL, UOP_SIGN, UOP_TANH, UOP_SIGMOID};
+    for (size_t k = 0; k < sizeof(unsupported) / sizeof(unsupported[0]); k++) {
+        chain[0] = unsupported[k];
+        br[0]    = cml_cstyle_binary_expr(unsupported[k]) ? 1 : FUSED_UNUSED_REF;
+        memset(expected, 0x5a, sizeof(expected));
+        REQUIRE(cpu_execute_node(&node) != 0);
+        REQUIRE(expected[0] != 0.0f);
+        REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    }
     chain[0] = UOP_TAN;
     br[0]    = FUSED_UNUSED_REF;
-    REQUIRE(cml_aot_compile_fused(&node) == NULL);
     chain[0] = UOP_NEG;
     ar[0]    = -1;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);

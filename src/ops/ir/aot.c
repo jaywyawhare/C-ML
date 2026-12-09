@@ -2,6 +2,7 @@
 #include "ops/ir/gpu/cstyle.h"
 #include "ops/ir/kernel_cache.h"
 #include "ops/ir/internal.h"
+#include "ops/ir/execution.h"
 #include "ops/ir/context.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
@@ -339,13 +340,9 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
     for (int step = 0; step < fp->num_steps; step++) {
         UOpType op  = fp->op[step];
         bool binary = cml_cstyle_binary_expr(op) != NULL;
-        if (!typed && (op == UOP_IDIV || op == UOP_MOD))
+        if (!typed && !cml_fuse_elementwise_supported(op))
             return false;
         int arity = op == UOP_WHERE ? 3 : binary ? 2 : 1;
-        if (arity == 1 && op != UOP_NEG && op != UOP_RECIP && op != UOP_ABS && op != UOP_EXP &&
-            op != UOP_LOG && op != UOP_SQRT && op != UOP_SIN && op != UOP_COS && op != UOP_RELU &&
-            !(typed && cml_cstyle_unary_expr(op)))
-            return false;
         char operands[3][128], expr[2048];
         int refs[3] = {fp->a[step], fp->b[step], fp->c[step]};
         if ((arity < 3 && refs[2] != FUSED_UNUSED_REF) ||
