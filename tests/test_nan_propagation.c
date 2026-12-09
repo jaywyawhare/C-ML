@@ -95,11 +95,8 @@ int main(void) {
         expect_nan("relu (broadcast)", DTYPE_FLOAT32, uop_relu(scalar), 0);
     }
 
-    /* tensor_from_data builds a different graph than tensor_zeros + set_float,
-     * and only the former reached the JIT's *fused-chain* emitter (fe_emit_op),
-     * which carried its own copies of relu/max/minimum. Those still swallowed
-     * NaN long after the standalone kernels were fixed, so the input must be
-     * constructed both ways for the check to mean anything. */
+    /* tensor_from_data builds a different graph than tensor_zeros + set_float
+     * and reaches the fused-chain path, so the input is constructed both ways. */
     {
         float raw[4]   = {NAN, -2.0f, 3.0f, 1.0f};
         int shape[1]   = {4};
