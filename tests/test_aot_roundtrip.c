@@ -798,6 +798,68 @@ static void test_fused_idiv(void) {
 #endif
 }
 
+/** Verify fused FILL constants compile bit-exactly and key the kernel cache. @return void */
+static void test_fused_fill(void) {
+#ifdef CML_HAS_LLVM_BACKEND
+    uint32_t bits[] = {0x00000000, 0x80000000, 0x00000001, 0x807fffff, 0x3f800000, 0x40000000,
+                       0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000, 0x7fc12345,
+                       0xffc54321, 0x7fa12345, 0xffa54321, 0x7f800001, 0x40490fdb};
+    DType types[]   = {DTYPE_FLOAT32, DTYPE_FLOAT64, DTYPE_INT32, DTYPE_UINT8, DTYPE_BOOL};
+    enum { N = 1031 };
+    float a[N], c[N];
+    uint64_t expected[N], result[N];
+    for (int i = 0; i < N; i++) {
+        a[i] = (float)((i % 5) - 2);
+        c[i] = (float)i * 0.25f;
+    }
+    Tensor x         = {.data = a, .dtype = DTYPE_FLOAT32, .numel = N};
+    Tensor y         = {.data = c, .dtype = DTYPE_FLOAT32, .numel = N};
+    Tensor out       = {.data = expected, .numel = N, .owns_data = true};
+    Tensor got       = {.data = result, .numel = N, .owns_data = true};
+    Tensor* inputs[] = {&x, &y};
+    UOpType ops[2];
+    int ar[2], br[2], cr[2];
+    float konst[2]            = {0, 0};
+    FusedElementwiseParams fp = {.op = ops, .a = ar, .b = br, .c = cr, .konst = konst};
+    struct IRNode node        = {.type       = UOP_FUSED_ELEMENTWISE,
+                                 .params     = &fp,
+                                 .inputs     = inputs,
+                                 .num_inputs = 2,
+                                 .output     = &out};
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+        out.dtype = got.dtype = types[t];
+        for (int shape = 0; shape < 3; shape++) {
+            for (size_t k = 0; k < sizeof(bits) / sizeof(bits[0]); k++) {
+                bool wide = types[t] == DTYPE_FLOAT32 || types[t] == DTYPE_FLOAT64;
+                if ((!wide || (types[t] == DTYPE_FLOAT64 && shape != 1)) && k % 4 != 0)
+                    continue;
+                memcpy(&konst[0], &bits[k], sizeof(float));
+                ops[0] = UOP_FILL;
+                ar[0] = br[0] = cr[0] = FUSED_UNUSED_REF;
+                fp.num_steps          = shape == 0 ? 1 : 2;
+                if (shape == 1) {
+                    ops[1] = UOP_ADD;
+                    ar[1]  = -1;
+                    br[1]  = 0;
+                    cr[1]  = FUSED_UNUSED_REF;
+                } else if (shape == 2) {
+                    ops[1] = UOP_WHERE;
+                    ar[1]  = 0;
+                    br[1]  = -1;
+                    cr[1]  = 1;
+                }
+                check_fused_roundtrip(&node, &got);
+            }
+        }
+    }
+    ops[0]       = UOP_FILL;
+    ar[0]        = 0;
+    fp.num_steps = 1;
+    out.dtype = got.dtype = DTYPE_FLOAT32;
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+#endif
+}
+
 /** Sweep f32 libm-backed fused ops across the float bit space. @return void */
 static void test_fused_f32_sweep(void) {
 #ifdef CML_HAS_LLVM_BACKEND
@@ -859,6 +921,7 @@ int main(void) {
     test_fused_dtypes();
     test_fused_idiv();
     test_fused_f32_sweep();
+    test_fused_fill();
     test_matmul_relu();
     test_elementwise_chain();
     test_reductions();

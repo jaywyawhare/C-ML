@@ -338,6 +338,17 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node) {
         bool binary = cml_cstyle_binary_expr(op) != NULL;
         if (!typed && !cml_fuse_elementwise_supported(op))
             return false;
+        if (op == UOP_FILL) {
+            if (!fp->konst || fp->a[step] != FUSED_UNUSED_REF || fp->b[step] != FUSED_UNUSED_REF ||
+                fp->c[step] != FUSED_UNUSED_REF)
+                return false;
+            if (cf) {
+                char lit[48];
+                fprintf(cf, "        volatile %s r%d = %s;\n", compute_type, step,
+                        aot_f32(lit, sizeof(lit), fp->konst[step]));
+            }
+            continue;
+        }
         int arity = op == UOP_WHERE ? 3 : binary ? 2 : 1;
         char operands[3][128], expr[2048];
         int refs[3] = {fp->a[step], fp->b[step], fp->c[step]};
@@ -1387,6 +1398,9 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
     key = cml_fnv1a_bytes(key, fp->a, (size_t)fp->num_steps * sizeof(*fp->a));
     key = cml_fnv1a_bytes(key, fp->b, (size_t)fp->num_steps * sizeof(*fp->b));
     key = cml_fnv1a_bytes(key, fp->c, (size_t)fp->num_steps * sizeof(*fp->c));
+    for (int step = 0; step < fp->num_steps; step++)
+        if (fp->op[step] == UOP_FILL)
+            key = cml_fnv1a_bytes(key, &fp->konst[step], sizeof(*fp->konst));
     for (int k = 0; k < node->num_inputs; k++) {
         bool indexed = fp->in_index && fp->in_index[k];
         key          = cml_fnv1a_bytes(key, &indexed, sizeof(indexed));
