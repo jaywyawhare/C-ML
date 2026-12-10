@@ -15,9 +15,8 @@ The optimization techniques C-ML implements, how they work, and how to enable th
 1. [LLVM JIT Backend](#7-llvm-jit-backend)
 1. [Caching](#8-caching)
 1. [GPU Backends](#9-gpu-backends)
-1. [Gradient Checkpointing](#10-gradient-checkpointing)
-1. [Compiler Optimizations](#11-compiler-optimizations)
-1. [Profiling](#12-profiling)
+1. [Compiler Optimizations](#10-compiler-optimizations)
+1. [Profiling](#11-profiling)
 1. [Best Practices](#best-practices)
 
 
@@ -186,127 +185,10 @@ float simd_sum_f32_parallel(const float* data, size_t n);  // Parallel reduction
 
 ## 2. Memory Optimizations
 
-### 2.1 Memory Pooling
-
-**Files:** `include/alloc/memory_pools.h`, `src/alloc/memory_pools.c`
-
-Pre-allocated memory pools reduce allocation overhead and fragmentation:
-
-```c
-// Memory Pool: Raw memory blocks
-typedef struct MemoryPool {
-    void** blocks;       // Array of memory blocks
-    size_t* block_sizes; // Size of each block
-    size_t* used;        // Usage flags
-    int num_blocks;
-    size_t block_size;
-    DType dtype;
-} MemoryPool;
-
-MemoryPool* pool = memory_pool_create(4096, 100, DTYPE_F32);
-void* block = memory_pool_alloc(pool);
-memory_pool_free_block(pool, block);
-```
-
-### 2.2 Tensor Pooling
-
-Pre-allocated tensors for specific shapes:
-
-```c
-typedef struct TensorPool {
-    Tensor** tensors;   // Pre-allocated tensors
-    int* shape;         // Fixed shape
-    int ndim;
-    bool* in_use;       // Usage flags
-} TensorPool;
-
-int shape[] = {64, 784};
-TensorPool* tpool = tensor_pool_create(shape, 2, 50, DTYPE_F32, DEVICE_CPU);
-Tensor* t = tensor_pool_get(tpool);
-tensor_pool_return(tpool, t);
-```
-
-### 2.3 Tensor Reuse
-
-Reuse existing tensor memory when shapes are compatible:
-
-```c
-bool tensor_can_reuse(Tensor* tensor, int* new_shape, int new_ndim) {
-    if (tensor->ndim != new_ndim) return false;
-
-    size_t new_numel = 1;
-    for (int i = 0; i < new_ndim; i++) {
-        new_numel *= new_shape[i];
-    }
-
-    // Can reuse if same number of elements and contiguous
-    return tensor->numel == new_numel && tensor->is_contiguous;
-}
-
-Tensor* tensor_reuse(Tensor* tensor, int* new_shape, int new_ndim);
-```
-
-### 2.4 Graph Allocator (ggml-style)
-
-**Files:** `include/alloc/graph_allocator.h`, `src/alloc/graph_allocator.c`
-
-Pre-allocates memory based on computation graph structure using liveness analysis:
-
-```c
-CMLBackendBufferType_t buft = cml_backend_buffer_type_for_device(DEVICE_CPU);
-CMLGraphAllocator_t galloc = cml_graph_allocator_new(buft);
-
-// Reserve memory based on graph (performs liveness analysis)
-cml_graph_allocator_reserve(galloc, computation_graph);
-
-cml_graph_allocator_alloc_graph(galloc, computation_graph);
-```
-
-#### Liveness Analysis Algorithm
-
-The graph allocator performs full liveness analysis to calculate peak memory:
-
-```c
-static size_t calculate_peak_memory(CMLComputationGraph_t graph) {
-    // Step 1: Build dependency graph and calculate tensor sizes
-    for (size_t i = 0; i < node_count; i++) {
-        tensor_sizes[i] = calculate_tensor_size(node->tensor);
-        is_leaf[i] = cml_graph_node_is_leaf(node);
-        // Count consumers for each node
-    }
-
-    // Step 2: Topological sort using Kahn's algorithm
-    // Nodes with in_degree=0 go in queue first
-    while (queue_front < queue_back) {
-        current = queue[queue_front++];
-        execution_order[current] = order++;
-        // Decrease in-degree of dependent nodes
-    }
-
-    // Step 3: Calculate when each tensor can be freed
-    // Tensor alive until all consumers finish
-    for (size_t i = 0; i < node_count; i++) {
-        if (is_leaf[i]) {
-            alive_until[i] = order;  // Leaves never freed
-        } else {
-            alive_until[i] = last_consumer_order + 1;
-        }
-    }
-
-    // Step 4: Find peak = max(sum of alive tensors) at each step
-    for (int step = 0; step < order; step++) {
-        size_t current_memory = 0;
-        for (size_t i = 0; i < node_count; i++) {
-            if (exec_order[i] <= step && step < alive_until[i]) {
-                current_memory += tensor_sizes[i];
-            }
-        }
-        peak_memory = max(peak_memory, current_memory);
-    }
-    return peak_memory;
-}
-```
-
+Allocation goes through `cml_malloc`/`cml_free` (`src/alloc/cml_allocator.c`): size-class bins with
+per-thread caches that are flushed back to the central bins when a thread exits. Large blocks use the TLSF
+allocator (`src/alloc/tlsf_alloc.c`) for O(1) allocation and free. Execution buffers are recycled through
+the executor's buffer cache, and cached execution plans lend their buffers to graph outputs positionally.
 
 ## 3. Parallelization
 
@@ -558,7 +440,7 @@ static void mark_reachable_nodes(CMLGraph_t ir) {
 
         // Mark all input producers as used
         for (int i = 0; i < current->num_inputs; i++) {
-            struct IRNode* producer = find_node_by_output(ir, current->input_names[i]);
+            struct IRNode* producer = cml_ir_producer(current, i);
             if (producer && !producer->is_used) {
                 producer->is_used = true;
                 stack[stack_top++] = producer;
@@ -613,7 +495,7 @@ static int build_dependency_graph(CMLGraph_t ir) {
     node = ir->head;
     while (node) {
         for (int i = 0; i < node->num_inputs; i++) {
-            struct IRNode* producer = find_node_by_output(ir, node->input_names[i]);
+            struct IRNode* producer = cml_ir_producer(node, i);
             if (producer) {
                 if (producer->use_count >= producer->users_capacity) {
                     int new_cap = producer->users_capacity == 0 ? 4 : producer->users_capacity * 2;
@@ -639,7 +521,7 @@ static int reorder_for_cache_locality(CMLGraph_t ir) {
     int* in_degree = calloc(ir->node_count, sizeof(int));
     for (int i = 0; i < ir->node_count; i++) {
         for (int j = 0; j < all_nodes[i]->num_inputs; j++) {
-            struct IRNode* producer = find_node_by_output(ir, all_nodes[i]->input_names[j]);
+            struct IRNode* producer = cml_ir_producer(all_nodes[i], j);
             if (producer) in_degree[i]++;
         }
     }
@@ -784,9 +666,7 @@ static int apply_fusion(struct IRNode* node1, struct IRNode* node2, FusionType f
     switch (fusion_type) {
     case FUSION_FMA: {
         // MUL + ADD -> FMA: a * b + c
-        char* other_input = find_other_input(node1, node2);
-        LOG_DEBUG("Fused MUL+ADD -> FMA: %s * %s + %s",
-                 node1->input_names[0], node1->input_names[1], other_input);
+        LOG_DEBUG("Fused MUL+ADD -> FMA");
 
         struct IRNode* ops[] = {node1, node2};
         FusedKernel* kernel = create_fused_kernel(ops, 2, FUSION_FMA);
@@ -1079,110 +959,9 @@ typedef enum {
 - SPIR-V code generation
 
 
-## 10. Gradient Checkpointing
+## 10. Compiler Optimizations
 
-**Files:** `include/autograd/checkpointing.h`, `src/autograd/checkpointing.c`
-
-Trades compute for memory by recomputing activations during backward pass.
-
-### 10.1 Checkpointing API
-
-```c
-// Enable/disable globally
-void autograd_set_checkpointing(bool enabled);
-bool autograd_is_checkpointing_enabled(void);
-
-// Checkpoint a tensor (save inputs, discard activations)
-int autograd_checkpoint(Tensor* tensor);
-
-// Recompute during backward pass
-Tensor* autograd_recompute(Tensor* tensor);
-
-// Cleanup at end of training
-void autograd_checkpointing_cleanup(void);
-```
-
-### 10.2 Checkpoint Implementation
-
-```c
-typedef struct CheckpointedTensor {
-    Tensor* tensor;
-    struct IRNode* saved_ir_node;    // Save computation graph
-    CMLGraph_t saved_ir_context;
-    Tensor** saved_inputs;           // Save input tensors
-    int num_inputs;
-} CheckpointedTensor;
-
-int autograd_checkpoint(Tensor* tensor) {
-    CheckpointedTensor* checkpoint = malloc(sizeof(CheckpointedTensor));
-
-    checkpoint->tensor = tensor;
-    checkpoint->saved_ir_node = tensor->ir_node;
-    checkpoint->saved_ir_context = tensor->ir_context;
-
-    // Save input references
-    if (tensor->ir_node && tensor->ir_node->inputs) {
-        checkpoint->num_inputs = tensor->ir_node->num_inputs;
-        checkpoint->saved_inputs = malloc(checkpoint->num_inputs * sizeof(Tensor*));
-        for (int i = 0; i < checkpoint->num_inputs; i++) {
-            checkpoint->saved_inputs[i] = tensor->ir_node->inputs[i];
-        }
-    }
-
-    // Clear IR node to force recomputation
-    tensor->ir_node = NULL;
-    tensor->ir_context = NULL;
-
-    checkpointed_tensors[num_checkpointed++] = checkpoint;
-    return 0;
-}
-```
-
-### 10.3 Recomputation
-
-```c
-Tensor* autograd_recompute(Tensor* tensor) {
-    // Find checkpoint
-    CheckpointedTensor* checkpoint = find_checkpoint(tensor);
-    if (!checkpoint) return tensor;
-
-    // Recursively recompute inputs if checkpointed
-    for (int i = 0; i < checkpoint->num_inputs; i++) {
-        if (!checkpoint->saved_inputs[i]->ir_node) {
-            autograd_recompute(checkpoint->saved_inputs[i]);
-        }
-    }
-
-    // Recompute forward pass based on operation type
-    Tensor* recomputed = NULL;
-    switch (checkpoint->saved_ir_node->type) {
-    case UOP_ADD:
-        recomputed = uop_add(checkpoint->saved_inputs[0], checkpoint->saved_inputs[1]);
-        break;
-    case UOP_MUL:
-        recomputed = uop_mul(checkpoint->saved_inputs[0], checkpoint->saved_inputs[1]);
-        break;
-    case UOP_MATMUL:
-        recomputed = uop_matmul(checkpoint->saved_inputs[0], checkpoint->saved_inputs[1]);
-        break;
-    // ... other operations
-    }
-
-    // Copy recomputed data and restore IR node
-    if (recomputed) {
-        memcpy(tensor->data, recomputed->data, tensor->numel * sizeof(float));
-        tensor->ir_node = checkpoint->saved_ir_node;
-        tensor_free(recomputed);
-    }
-
-    return tensor;
-}
-```
-
-
-## 11. Compiler Optimizations
-
-### 11.1 Makefile Flags
+### 10.1 Makefile Flags
 
 ```makefile
 # Base flags
@@ -1205,7 +984,7 @@ endif
 CFLAGS = -O2 -g $(BASE_CFLAGS)
 ```
 
-### 11.2 Build Targets
+### 10.2 Build Targets
 
 ```makefile
 # Debug build (sanitizers enabled)
@@ -1222,7 +1001,7 @@ fast: CFLAGS = -O3 -DNDEBUG -march=native -mtune=native \
 analyze: CFLAGS += -fanalyzer
 ```
 
-### 11.3 Optimization Flag Descriptions
+### 10.3 Optimization Flag Descriptions
 
 | Flag             | Description                        |
 | ---------------- | ---------------------------------- |
@@ -1236,11 +1015,11 @@ analyze: CFLAGS += -fanalyzer
 | `-mavx512f`      | Enable AVX-512 instructions        |
 
 
-## 12. Profiling
+## 11. Profiling
 
 **Files:** `include/backend/profiling.h`, `src/backend/profiling.c`
 
-### 12.1 Timer API
+### 11.1 Timer API
 
 ```c
 typedef struct Timer {
@@ -1254,7 +1033,7 @@ double timer_elapsed_ms(Timer* timer);
 double timer_elapsed_us(Timer* timer);
 ```
 
-### 12.2 Cache Statistics
+### 11.2 Cache Statistics
 
 ```c
 // Graph cache stats
@@ -1294,13 +1073,6 @@ void cml_print_simd_caps(void);
 
 ### Training
 
-1. **Enable gradient checkpointing** for large models:
-
-   ```c
-   autograd_set_checkpointing(true);
-   autograd_checkpoint(large_activation);
-   ```
-
 1. **Reuse computation graphs** when possible to benefit from caching
 
 1. **Batch operations** to amortize kernel launch overhead
@@ -1338,8 +1110,6 @@ When using LLVM JIT execution, memory can grow over time because LLVM's internal
 | Operation Fusion | `optimization.c`  | 1.5-5x         | Reduced               |
 | Graph Caching    | `graph_cache.c`   | 2-10x          | Increased             |
 | Kernel Caching   | `kernel_cache.c`  | 2-5x           | Increased             |
-| Memory Pooling   | `memory_pools.c`  | 1.2-2x         | Reduced fragmentation |
-| Checkpointing    | `checkpointing.c` | 1x             | 50-80% reduction      |
 | Thread Pool      | `threadpool.c`    | Nx (N = cores) | Minimal               |
 
 

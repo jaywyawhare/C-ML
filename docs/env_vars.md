@@ -27,6 +27,7 @@ word as `1`. An empty value leaves the flag at its default. `DEFAULT_FLOAT` take
 | `NO_MEMORY_PLANNER` | `0`/`1` | `0` | Disable the graph memory planner |
 | `WINO` | `-1`/`0`/`1` | `-1` | Winograd conv override: `-1` auto (per-op), `0` force off, `1` force on |
 | `CHECK_OOB` | `0`/`1` | `0` | Enable out-of-bounds index checking in kernels |
+| `CHECK_NAN` | `0`/`1` | `0` | Fail the run at the first op whose float output contains NaN or Inf, naming the op and element |
 | `VALIDATE_WITH_CPU` | `0`/`1` | `0` | Force the CPU reference execution path (disables JIT) for a trustworthy baseline |
 | `CACHELEVEL` | `0` - `2` | `2` | Kernel cache level: `<2` disables the on-disk cache |
 | `JIT` | `0` - `2` | `1` | JIT control: `0` off, `1`/`2` on |
@@ -53,12 +54,10 @@ word as `1`. An empty value leaves the flag at its default. `DEFAULT_FLOAT` take
 | Level | Effect |
 |---|---|
 | `>= 1` | Raise log level to INFO; dump non-default flags; list devices |
-| `>= 2` | Per-operation timing / memory / bandwidth |
-| `>= 3` | Applied kernel-level optimizations (raises log level to DEBUG) |
-| `>= 4` | Generated kernel code |
-| `>= 5` | Intermediate representation (UOps) |
-| `>= 6` | Linearized UOps |
-| `>= 7` | Target assembly |
+| `>= 2` | One line per executed op: step, op, dispatch (cpu/jit/fused/vulkan), wall ms, output shape and bytes |
+| `>= 3` | Raises log level to DEBUG |
+| `>= 4` | Generated C source of every AOT/fused kernel compiled, printed to stderr |
+| `>= 5` | Graph IR (UOps) printed before each full-graph execution |
 
 ### `NOOPT` as a reference mode
 

@@ -49,6 +49,16 @@ cml_backward(Tensor *tensor, Tensor *gradient, bool retain_graph, bool create_gr
 - `retain_graph`: Keep computation graph after backward (for multiple backward passes)
 - `create_graph`: Create graph for higher-order derivatives
 
+Without `retain_graph` (or `create_graph`) a backward consumes its graph: a second
+backward through it fails with an error instead of reusing freed state, and the
+graph's executed nodes become eligible for retirement, which is what keeps a
+training loop that never resets the graph bounded. Gradients accumulate into a
+leaf's (or a `retain_grad` tensor's) existing `.grad`, except a differentiable
+`.grad` from a `create_graph` pass, which the next backward replaces (the
+gradient-penalty pattern differentiates that grad and reads the result). Other
+non-leaf gradients are dropped once the graph is consumed. `zero_grad` sets
+gradients to none.
+
 ```c
 // Simple backward
 cml_backward(loss, NULL, false, false);

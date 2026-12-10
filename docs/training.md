@@ -240,9 +240,9 @@ layer that stopped moving, units that died. The bands show them directly.
 Percentiles come from a fixed-bin histogram over `[min, max]` rather than a sort,
 which would mean ordering every parameter in the model once per epoch.
 
-Capture is automatic (it hangs off the optimizer step, where gradients are still
-attached) and exported to `training.json` as `grad_distribution` /
-`weight_distribution`. To summarise a parameter set yourself:
+Capture is automatic under `VIZ` or after `training_metrics_set_expected_epochs()`
+(it hangs off the optimizer step, where gradients are still attached) and
+exported to `training.json` as `grad_distribution` / `weight_distribution`. To summarise a parameter set yourself:
 
 ```c
 training_metrics_record_distributions(metrics, epoch, (void**)params, num_params);

@@ -24,7 +24,7 @@ make   # Build C library
 # 2. Install Python bindings
 cd python
 pip3 install cffi
-python3 setup.py install
+python3 -m pip install .
 
 # 3. Verify
 python3 -c "import cml; cml.init(); print('Success!'); cml.cleanup()"
@@ -73,7 +73,7 @@ Option A: Automatic (recommended)
 
 ```bash
 cd python
-python3 setup.py build_ext --inplace
+python3 cml/build_cffi.py
 ```
 
 Option B: Manual
@@ -88,13 +88,13 @@ python3 cml/build_cffi.py
 **System-wide installation:**
 
 ```bash
-python3 setup.py install
+python3 -m pip install .
 ```
 
 **User installation (no sudo):**
 
 ```bash
-python3 setup.py install --user
+python3 -m pip install --user .
 ```
 
 **Development mode (editable):**
@@ -142,7 +142,7 @@ pip3 install cffi
 
 # Build and install
 cd python
-python3 setup.py install
+python3 -m pip install .
 ```
 
 ### Linux (Arch)
@@ -156,7 +156,7 @@ pip install cffi
 
 # Build and install
 cd python
-python setup.py install
+python -m pip install .
 ```
 
 ### macOS
@@ -170,7 +170,7 @@ pip3 install cffi
 
 # Build and install
 cd python
-python3 setup.py install
+python3 -m pip install .
 ```
 
 If using LLVM from Homebrew:
@@ -178,7 +178,7 @@ If using LLVM from Homebrew:
 ```bash
 export LDFLAGS="-L$(brew --prefix llvm@18)/lib"
 export CPPFLAGS="-I$(brew --prefix llvm@18)/include"
-python3 setup.py build_ext --inplace
+python3 cml/build_cffi.py
 ```
 
 ### Windows (WSL2 Recommended)
@@ -202,8 +202,8 @@ cmake --build . --config Release
 
 # Build Python bindings
 cd ..\python
-python setup.py build_ext --inplace
-python setup.py install
+python cml/build_cffi.py
+python -m pip install .
 ```
 
 ## Troubleshooting
@@ -236,7 +236,7 @@ make
 
 # Then rebuild bindings
 cd python
-python3 setup.py build_ext --inplace
+python3 cml/build_cffi.py
 ```
 
 ### Problem: "MLIR not found during build"
@@ -251,7 +251,7 @@ ERROR: MLIR not found
 # Set MLIR path explicitly
 export MLIR_DIR=/path/to/mlir/lib/cmake/mlir
 cd python
-python3 setup.py build_ext --inplace
+python3 cml/build_cffi.py
 ```
 
 ### Problem: Library path issues at runtime
@@ -284,7 +284,7 @@ PermissionError: [Errno 13] Permission denied
 Install as user instead:
 
 ```bash
-python3 setup.py install --user
+python3 -m pip install --user .
 
 # Or use pip with user flag
 pip3 install --user -e .
@@ -305,13 +305,13 @@ Ensure Python 3.8+ is installed and used:
 python3 --version
 
 # Use explicit Python path
-/usr/bin/python3.10 setup.py install
+/usr/bin/python3.10 -m pip install .
 
 # Or create virtual environment
 python3 -m venv venv
 source venv/bin/activate
 pip install cffi
-python setup.py install
+python -m pip install .
 ```
 
 ## Virtual Environment Setup
@@ -330,7 +330,7 @@ pip install cffi
 
 # Build and install
 cd python
-python setup.py develop
+python -m pip install -e .
 
 # Test
 python -c "import cml; print('OK')"
@@ -366,14 +366,6 @@ pip install dist/cml-*.whl
 
 ```bash
 pip uninstall cml
-```
-
-### If installed via setup.py
-
-```bash
-cd python
-python setup.py install --record files.txt
-xargs rm -f < files.txt
 ```
 
 ## Verification

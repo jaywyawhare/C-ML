@@ -35,10 +35,10 @@ benchmarking (no I/O jitter in the numbers) and production training:
 NO_EXPORT=1 ./your_program
 ```
 
-Worth knowing: `training.json` is written even without `VIZ`, because the
-auto-capture metrics path is not VIZ-gated - it is rewritten up to once a second
-while training, plus whenever an epoch is closed and at exit. `NO_EXPORT=1` is
-what silences that.
+`training.json` is written only under `VIZ`: rewritten up to once a second while
+training, plus whenever an epoch is closed and at exit. Without `VIZ`, a loop
+that never calls `training_metrics_set_expected_epochs()` records no per-step
+metrics at all, so a plain training loop pays nothing for them.
 
 `VIZ=1` and `NO_EXPORT=1` are **mutually exclusive**; setting both fails
 `cml_init()` with an explanatory error rather than silently picking a winner.

@@ -36,7 +36,7 @@ C-ML is a production-ready machine learning library written in pure C, providing
 - **[GPU Backends](gpu_backends.md)** - CUDA, ROCm, Vulkan, WebGPU, Metal, OpenCL, Adreno, Hexagon
 - **[Distributed Training](distributed.md)** - DDP, Pipeline Parallel, Tensor Parallel, ring attention, collective ops
 - **[Model I/O](model_io.md)** - GGUF, SafeTensors, ONNX, PyTorch .pth, quantization
-- **[Memory Management](memory_management.md)** - TLSF allocator, graph allocator, memory pools, timeline planner
+- **[Memory Management](memory_management.md)** - size-class allocator, TLSF allocator, safe wrappers
 - **[IR Graph Management](ir_graph_management.md)** - Graph lifecycle, capture, versioning, and debugging hooks
 
 ### Reference

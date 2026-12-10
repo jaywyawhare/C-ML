@@ -20,7 +20,6 @@ Complete API reference for the C-ML library.
 - [Kernel Cache](#kernel-cache)
 - [Error Handling](#error-handling)
 - [Error Stack](#error-stack)
-- [Gradient Checkpointing](#gradient-checkpointing)
 - [Profiling](#profiling)
 
 
@@ -863,62 +862,6 @@ if (CML_HAS_ERRORS()) {
     printf("Last error: %s (code %d)\n", CML_LAST_ERROR(), CML_LAST_ERROR_CODE());
     error_stack_print_all();
 }
-```
-
-
-## Gradient Checkpointing
-
-Gradient checkpointing trades compute for memory by recomputing activations during the backward pass instead of storing them. This is essential for training large models that would otherwise exceed GPU memory.
-
-```c
-#include "autograd/checkpointing.h"
-```
-
-### Global Toggle
-
-```c
-void autograd_set_checkpointing(bool enabled);
-bool autograd_is_checkpointing_enabled(void);
-```
-
-### Per-Tensor Checkpointing
-
-```c
-int     autograd_checkpoint(Tensor* tensor);   // Mark tensor for recomputation (0 on success)
-Tensor* autograd_recompute(Tensor* tensor);    // Recompute a checkpointed tensor
-void    autograd_checkpointing_cleanup(void);
-```
-
-### Module-Level Checkpointing
-
-```c
-// Run forward pass through a module; output is marked for recomputation during backward
-Tensor* checkpoint_forward(Module* module, Tensor* input);
-
-// Automatically checkpoint every N layers in a Sequential model (0 to disable)
-void sequential_apply_checkpointing(Sequential* seq, int every_n);
-```
-
-### Configuration
-
-```c
-typedef struct CheckpointConfig {
-    bool enabled;           // Whether checkpointing is active
-    int checkpoint_every_n; // Checkpoint every N layers in sequential models
-} CheckpointConfig;
-```
-
-### Example
-
-```c
-Sequential* model = cml_nn_sequential();
-// ... add layers ...
-
-// Checkpoint every 3 layers to reduce peak memory
-sequential_apply_checkpointing(model, 3);
-
-// Or wrap individual forward passes
-Tensor* out = checkpoint_forward((Module*)expensive_layer, input);
 ```
 
 
