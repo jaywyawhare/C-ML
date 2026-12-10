@@ -3,6 +3,8 @@
 #include "nn/layers.h"
 #include "autograd/forward_ops.h"
 #include "tensor/tensor_manipulation.h"
+#include "tensor/tensor_views.h"
+#include "ops/uops.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include "alloc/cml_allocator.h"
@@ -74,7 +76,7 @@ ViTConfig cml_zoo_vit_config_large(void) {
  */
 static Module* create_vit_block(int hidden_size, int n_head, int mlp_dim, DType dtype,
                                 DeviceType device) {
-    return (Module*)zoo_prenorm_block("ViTBlock", hidden_size, n_head, mlp_dim, 1e-6f, dtype,
+    return (Module*)zoo_prenorm_block("ViTBlock", hidden_size, n_head, mlp_dim, 1e-6f, false, dtype,
                                       device);
 }
 
@@ -92,7 +94,7 @@ typedef struct {
 } ViTModel;
 
 /**
- * Forward: patch-embed, prepend CLS token, add pos embed, run blocks, norm, classify head.
+ * Forward: patch-embed, prepend CLS token, add pos embed, run blocks, norm, classify the CLS token.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -103,19 +105,27 @@ static Tensor* vit_forward(Module* module, Tensor* input) {
         return NULL;
 
     Tensor* patches = module_forward((Module*)vit->patch_embed, input);
-    if (!patches)
+    if (!patches || patches->ndim != 4)
         return NULL;
 
     int batch   = patches->shape[0];
     int seq_len = vit->num_patches;
     int dim     = vit->hidden_size;
+    if (patches->shape[1] != dim || patches->shape[2] * patches->shape[3] != seq_len)
+        return NULL;
 
-    int patch_shape[] = {batch, seq_len, dim};
-    patches           = tensor_reshape(patches, patch_shape, 3);
+    int flat_shape[] = {batch, dim, seq_len};
+    patches          = uop_reshape_to(patches, flat_shape, 3);
+    if (!patches)
+        return NULL;
+    patches = tensor_transpose(patches, 1, 2);
     if (!patches)
         return NULL;
 
-    Tensor* cls       = vit->cls_token->tensor;
+    int cls_shape[] = {batch, 1, dim};
+    Tensor* cls     = tensor_expand(vit->cls_token->tensor, cls_shape, 3);
+    if (!cls)
+        return NULL;
     Tensor* tensors[] = {cls, patches};
     Tensor* x         = tensor_concat(tensors, 2, 1);
     if (!x)
@@ -138,7 +148,10 @@ static Tensor* vit_forward(Module* module, Tensor* input) {
     if (!x)
         return NULL;
 
-    return module_forward((Module*)vit->head, x);
+    Tensor* cls_out = zoo_first_token(x);
+    if (!cls_out)
+        return NULL;
+    return module_forward((Module*)vit->head, cls_out);
 }
 
 /**
@@ -211,6 +224,16 @@ Module* cml_zoo_vit_create(ViTConfig* config, DType dtype, DeviceType device) {
 
     vit->norm = nn_layernorm(config->hidden_size, 1e-6f, true, dtype, device);
     vit->head = nn_linear(config->hidden_size, config->num_classes, dtype, device, true);
+
+    if (!vit->patch_embed || !vit->cls_token || !vit->pos_embed || !vit->blocks || !vit->norm ||
+        !vit->head || vit->blocks->num_modules != config->n_layer) {
+        module_free((Module*)vit);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)vit, (Module*)vit->patch_embed, "patch_embed");
+    zoo_adopt_params((Module*)vit, (Module*)vit->blocks, "blocks");
+    zoo_adopt_params((Module*)vit, (Module*)vit->norm, "norm");
+    zoo_adopt_params((Module*)vit, (Module*)vit->head, "head");
 
     LOG_INFO("Created ViT (%d layers, %d hidden, %d heads, patch=%d)", config->n_layer,
              config->hidden_size, config->n_head, config->patch_size);

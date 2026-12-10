@@ -1,5 +1,7 @@
 #include "zoo/unet.h"
+#include "zoo/zoo.h"
 #include "nn/layers.h"
+#include <stdio.h>
 #include "autograd/forward_ops.h"
 #include "tensor/tensor_manipulation.h"
 #include "core/logging.h"
@@ -133,6 +135,8 @@ Module* cml_zoo_unet_create(CMLUNetConfig* config, DType dtype, DeviceType devic
     int depth = config->depth;
     if (depth > UNET_MAX_DEPTH)
         depth = UNET_MAX_DEPTH;
+    if (depth < 0)
+        depth = 0;
 
     UNetModel* unet = cml_malloc(sizeof(UNetModel));
     if (!unet)
@@ -166,6 +170,28 @@ Module* cml_zoo_unet_create(CMLUNetConfig* config, DType dtype, DeviceType devic
 
     unet->final_conv =
         nn_conv2d(config->base_filters, config->num_classes, 1, 1, 0, 1, true, dtype, device);
+
+    if (!unet->bottleneck || !unet->final_conv) {
+        module_free((Module*)unet);
+        return NULL;
+    }
+    for (int i = 0; i < depth; i++) {
+        if (!unet->enc_blocks[i] || !unet->pools[i] || !unet->ups[i] || !unet->dec_blocks[i]) {
+            module_free((Module*)unet);
+            return NULL;
+        }
+    }
+    char prefix[32];
+    for (int i = 0; i < depth; i++) {
+        snprintf(prefix, sizeof(prefix), "down.%d", i);
+        zoo_adopt_params((Module*)unet, (Module*)unet->enc_blocks[i], prefix);
+    }
+    zoo_adopt_params((Module*)unet, (Module*)unet->bottleneck, "bottleneck");
+    for (int i = depth - 1; i >= 0; i--) {
+        snprintf(prefix, sizeof(prefix), "up.%d", i);
+        zoo_adopt_params((Module*)unet, (Module*)unet->dec_blocks[i], prefix);
+    }
+    zoo_adopt_params((Module*)unet, (Module*)unet->final_conv, "final_conv");
 
     LOG_INFO("Created U-Net (depth=%d, base_filters=%d, in=%d, classes=%d)", depth,
              config->base_filters, config->in_channels, config->num_classes);

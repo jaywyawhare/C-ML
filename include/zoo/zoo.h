@@ -68,11 +68,11 @@ typedef enum {
 } CMLZooModel;
 
 typedef struct {
-    bool pretrained;         /* Load pretrained weights */
-    int num_classes;         /* Output classes (0 = default) */
-    DType dtype;             /* Data type */
-    DeviceType device;       /* Device */
-    const char* weights_dir; /* Weights directory (NULL = ~/.cml/weights/) */
+    bool pretrained;
+    int num_classes;
+    DType dtype;
+    DeviceType device;
+    const char* weights_dir;
 } CMLZooConfig;
 
 CMLZooConfig cml_zoo_default_config(void);
@@ -149,35 +149,71 @@ Module* cml_zoo_unet3d(const CMLZooConfig* config);
 
 Module* cml_zoo_rnnt(const CMLZooConfig* config);
 
-/* Pre-norm transformer block: x + attn(norm1(x)), then + mlp(norm2(x)).
- * ViT and both CLIP towers are this same shape. */
 typedef struct {
     Module base;
     LayerNorm* norm1;
     MultiHeadAttention* attn;
     LayerNorm* norm2;
     Sequential* mlp;
+    bool causal;
 } ZooPreNormBlock;
 
 /**
- * Build a pre-norm block named `name` with a GELU MLP of width `mlp_dim` and
- * layer norms at `norm_eps`. Returns NULL on allocation failure.
+ * Build a pre-norm block named `name` with a GELU (or QuickGELU) MLP of width
+ * `mlp_dim` and layer norms at `norm_eps`. Returns NULL on allocation failure.
  * @param name (const char*)
  * @param dim (int)
  * @param n_head (int)
  * @param mlp_dim (int)
  * @param norm_eps (float)
+ * @param quick_gelu (bool)
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (ZooPreNormBlock*)
  */
 ZooPreNormBlock* zoo_prenorm_block(const char* name, int dim, int n_head, int mlp_dim,
-                                   float norm_eps, DType dtype, DeviceType device);
+                                   float norm_eps, bool quick_gelu, DType dtype, DeviceType device);
 
 /**
- * GPT-2-style residual init scale, 1/sqrt(2 * n_layer); 1.0 for a single
- * layer. Applied to the output projections on a block's residual paths so
- * activations don't explode through a deep residual stack.
+ * Re-export `child`'s parameters on `parent` as "<prefix>.<param>", aliasing the tensors.
+ * @param parent (Module*)
+ * @param child (Module*)
+ * @param prefix (const char*)
+ * @return (int)
+ */
+int zoo_adopt_params(Module* parent, Module* child, const char* prefix);
+
+/**
+ * [1, seq] float32 CPU index tensor 0..seq-1 (offset by @p start) for position embeddings.
+ * @param start (int)
+ * @param seq (int)
+ * @return (Tensor*)
+ */
+Tensor* zoo_position_ids(int start, int seq);
+
+/**
+ * Select the first token along the sequence axis: [B, S, D] -> [B, D], [S, D] -> [1, D].
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* zoo_first_token(Tensor* x);
+
+/**
+ * Stack of torchvision-style bottleneck residual blocks; the first applies stride/projection.
+ * @param num_blocks (int)
+ * @param in_channels (int)
+ * @param mid_channels (int)
+ * @param out_channels (int)
+ * @param stride (int)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (Module*)
+ */
+Module* zoo_bottleneck_stage(int num_blocks, int in_channels, int mid_channels, int out_channels,
+                             int stride, DType dtype, DeviceType device);
+
+/**
+ * GPT-2 residual init scale 1/sqrt(2 * n_layer), or 1.0 for a single layer.
  * @param n_layer (int)
  * @return (float)
  */
@@ -217,4 +253,4 @@ const char* cml_zoo_get_weights_dir(void);
 }
 #endif
 
-#endif /* CML_ZOO_H */
+#endif

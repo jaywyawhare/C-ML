@@ -3,10 +3,13 @@
 #include "nn.h"
 #include "nn/layers.h"
 #include "nn/model_io.h"
+#include "nn/init.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "autograd/forward_ops.h"
+#include "alloc/cml_allocator.h"
 
 /**
  * Baseline EfficientNet-B0 config (width 1.0, depth 1.0, dropout 0.2).
@@ -29,26 +32,64 @@ static const EfficientNetBlockConfig b0_blocks[] = {
     {6, 192, 320, 3, 1, 1, 4},
 };
 
+typedef struct {
+    Module base;
+    Sequential* features;
+    Sequential* se;
+    Sequential* project;
+    bool use_residual;
+} MBConvBlock;
+
 /**
- * Append a squeeze-and-excitation block (global pool -> 1x1 squeeze -> 1x1 excite -> sigmoid).
- * @param seq (Sequential*)
- * @param channels (int)
- * @param se_channels (int)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (void)
+ * MBConv forward: expand+depthwise, SE gate, project, identity residual when shape-preserving.
+ * @param module (Module*)
+ * @param input (Tensor*)
+ * @return (Tensor*)
  */
-static void add_se_block(Sequential* seq, int channels, int se_channels, DType dtype,
-                         DeviceType device) {
-    sequential_add(seq, (Module*)nn_adaptive_avgpool2d(1, 1));
-    sequential_add(seq, (Module*)nn_conv2d(channels, se_channels, 1, 1, 0, 1, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
-    sequential_add(seq, (Module*)nn_conv2d(se_channels, channels, 1, 1, 0, 1, true, dtype, device));
-    sequential_add(seq, (Module*)nn_sigmoid());
+static Tensor* mbconv_forward(Module* module, Tensor* input) {
+    MBConvBlock* block = (MBConvBlock*)module;
+    if (!block || !input)
+        return NULL;
+
+    Tensor* x = module_forward((Module*)block->features, input);
+    if (!x)
+        return NULL;
+
+    Tensor* gate = module_forward((Module*)block->se, x);
+    if (!gate)
+        return NULL;
+
+    x = tensor_mul(x, gate);
+    if (!x)
+        return NULL;
+
+    x = module_forward((Module*)block->project, x);
+    if (!x)
+        return NULL;
+
+    return block->use_residual ? tensor_add(x, input) : x;
 }
 
 /**
- * Append an MBConv block: optional 1x1 expand, depthwise conv, SE block, then 1x1 project.
+ * Free an MBConv block's feature, SE and projection stacks.
+ * @param module (Module*)
+ * @return (void)
+ */
+static void mbconv_free(Module* module) {
+    MBConvBlock* block = (MBConvBlock*)module;
+    if (!block)
+        return;
+    if (block->features)
+        module_free((Module*)block->features);
+    if (block->se)
+        module_free((Module*)block->se);
+    if (block->project)
+        module_free((Module*)block->project);
+    cml_free(block);
+}
+
+/**
+ * Append an MBConv block: optional 1x1 expand, depthwise conv, SE gate, 1x1 project, residual.
  * @param model (Sequential*)
  * @param in_ch (int)
  * @param out_ch (int)
@@ -65,27 +106,63 @@ static void add_mbconv(Sequential* model, int in_ch, int out_ch, int expand_rati
     int expanded = in_ch * expand_ratio;
     int padding  = kernel_size / 2;
 
-    if (expand_ratio != 1) {
-        sequential_add(model,
-                       (Module*)nn_conv2d(in_ch, expanded, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(model,
-                       (Module*)nn_batchnorm2d(expanded, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(model, (Module*)nn_silu());
+    MBConvBlock* block = cml_malloc(sizeof(MBConvBlock));
+    if (!block)
+        return;
+    if (module_init((Module*)block, "MBConv", mbconv_forward, mbconv_free) != 0) {
+        cml_free(block);
+        return;
+    }
+    block->use_residual = stride == 1 && in_ch == out_ch;
+    block->features     = nn_sequential();
+    block->se           = nn_sequential();
+    block->project      = nn_sequential();
+    if (!block->features || !block->se || !block->project) {
+        module_free((Module*)block);
+        return;
     }
 
-    sequential_add(model, (Module*)nn_conv2d(expanded, expanded, kernel_size, stride, padding, 1,
-                                             false, dtype, device));
-    sequential_add(model,
+    if (expand_ratio != 1) {
+        sequential_add(block->features,
+                       (Module*)nn_conv2d(in_ch, expanded, 1, 1, 0, 1, false, dtype, device));
+        sequential_add(block->features,
+                       (Module*)nn_batchnorm2d(expanded, 1e-5f, 0.1f, true, true, dtype, device));
+        sequential_add(block->features, (Module*)nn_silu());
+    }
+
+    Conv2d* dw =
+        nn_conv2d(expanded, expanded, kernel_size, stride, padding, 1, false, dtype, device);
+    if (dw) {
+        dw->groups = expanded;
+        nn_init_kaiming(dw->weight->tensor, 1, kernel_size * kernel_size);
+    }
+    sequential_add(block->features, (Module*)dw);
+    sequential_add(block->features,
                    (Module*)nn_batchnorm2d(expanded, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(model, (Module*)nn_silu());
+    sequential_add(block->features, (Module*)nn_silu());
 
     int se_channels = in_ch / se_ratio;
     if (se_channels < 1)
         se_channels = 1;
-    add_se_block(model, expanded, se_channels, dtype, device);
+    sequential_add(block->se, (Module*)nn_adaptive_avgpool2d(1, 1));
+    sequential_add(block->se,
+                   (Module*)nn_conv2d(expanded, se_channels, 1, 1, 0, 1, true, dtype, device));
+    sequential_add(block->se, (Module*)nn_silu());
+    sequential_add(block->se,
+                   (Module*)nn_conv2d(se_channels, expanded, 1, 1, 0, 1, true, dtype, device));
+    sequential_add(block->se, (Module*)nn_sigmoid());
 
-    sequential_add(model, (Module*)nn_conv2d(expanded, out_ch, 1, 1, 0, 1, false, dtype, device));
-    sequential_add(model, (Module*)nn_batchnorm2d(out_ch, 1e-5f, 0.1f, true, true, dtype, device));
+    sequential_add(block->project,
+                   (Module*)nn_conv2d(expanded, out_ch, 1, 1, 0, 1, false, dtype, device));
+    sequential_add(block->project,
+                   (Module*)nn_batchnorm2d(out_ch, 1e-5f, 0.1f, true, true, dtype, device));
+
+    zoo_adopt_params((Module*)block, (Module*)block->features, "block");
+    zoo_adopt_params((Module*)block, (Module*)block->se, "se");
+    zoo_adopt_params((Module*)block, (Module*)block->project, "project");
+
+    if (sequential_add(model, (Module*)block) != 0)
+        module_free((Module*)block);
 }
 
 /**
@@ -134,23 +211,23 @@ Module* cml_zoo_efficientnet_b0(const EfficientNetConfig* config) {
  * @return (int)
  */
 static int round_channels(int c, float width_mult) {
-    int new_c   = (int)(c * width_mult);
+    float v     = (float)c * width_mult;
     int divisor = 8;
-    int rounded = ((new_c + divisor / 2) / divisor) * divisor;
+    int rounded = ((int)(v + (float)divisor / 2.0f) / divisor) * divisor;
     if (rounded < divisor)
         rounded = divisor;
+    if ((float)rounded < 0.9f * v)
+        rounded += divisor;
     return rounded;
 }
 
 /**
- * Scale a stage's block repeat count by @p depth_mult (ceil, min 1; stages of 1 stay 1).
+ * Scale a stage's block repeat count by @p depth_mult (ceil, min 1).
  * @param n (int)
  * @param depth_mult (float)
  * @return (int)
  */
 static int scale_depth(int n, float depth_mult) {
-    if (n == 1)
-        return 1;
     int scaled = (int)ceilf((float)n * depth_mult);
     return scaled < 1 ? 1 : scaled;
 }
@@ -182,8 +259,6 @@ static Module* build_efficientnet(float width_mult, float depth_mult, int num_cl
         int stage_out                      = round_channels(blk->out_channels, width_mult);
         int num_reps                       = scale_depth(blk->num_blocks, depth_mult);
 
-        /* The first block in each stage uses the previous stage's output
-           channels as its input (ensures channel continuity across stages). */
         for (int b = 0; b < num_reps; b++) {
             int in_ch  = (b == 0) ? prev_out : stage_out;
             int stride = (b == 0) ? blk->stride : 1;

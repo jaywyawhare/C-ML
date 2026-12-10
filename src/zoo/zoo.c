@@ -20,6 +20,8 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include "core/dynlib.h"
+#include "tensor/tensor_views.h"
+#include "datasets/datasets.h"
 
 static const char* g_weights_base_url = "https://weights.cml-lib.org/v1";
 static char g_weights_dir[512]        = "";
@@ -112,21 +114,6 @@ void cml_zoo_set_weights_url(const char* base_url) {
 }
 
 /**
- * Create directory @p path (via mkdir -p) if it does not already exist.
- * @param path (const char*)
- * @return (int)
- */
-static int ensure_dir_exists(const char* path) {
-    struct stat st;
-    if (stat(path, &st) == 0)
-        return 0;
-
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", path);
-    return system(cmd);
-}
-
-/**
  * Fetch @p model's weights into @p weights_dir (curl/wget), using the cache if present.
  * @param model (CMLZooModel)
  * @param weights_dir (const char*)
@@ -137,30 +124,25 @@ const char* cml_zoo_download_weights(CMLZooModel model, const char* weights_dir)
         return NULL;
 
     const char* dir = weights_dir ? weights_dir : cml_zoo_get_weights_dir();
-    ensure_dir_exists(dir);
+    cml_dataset_mkdirs(dir);
 
     static char path[1024];
     const char* name = cml_zoo_model_name(model);
-    snprintf(path, sizeof(path), "%s/%s.bin", dir, name);
+    if (snprintf(path, sizeof(path), "%s/%s.bin", dir, name) >= (int)sizeof(path))
+        return NULL;
 
-    /* Check if already downloaded */
     struct stat st;
     if (stat(path, &st) == 0 && st.st_size > 0) {
         LOG_INFO("Weights already cached: %s", path);
         return path;
     }
 
-    /* Try curl command */
     char url[1024];
-    snprintf(url, sizeof(url), "%s/%s.bin", g_weights_base_url, name);
-
-    char cmd[8192];
-    snprintf(cmd, sizeof(cmd),
-             "curl -fsSL -o '%s' '%s' 2>/dev/null || wget -q -O '%s' '%s' 2>/dev/null", path, url,
-             path, url);
+    if (snprintf(url, sizeof(url), "%s/%s.bin", g_weights_base_url, name) >= (int)sizeof(url))
+        return NULL;
 
     LOG_INFO("Downloading weights: %s -> %s", url, path);
-    int result = system(cmd);
+    int result = cml_dataset_fetch_url(url, path, 0);
 
     if (result != 0) {
         LOG_WARNING("Failed to download weights for %s (this is expected for custom models)", name);
@@ -249,11 +231,8 @@ Module* cml_zoo_mlp_cifar10(const CMLZooConfig* config) {
  */
 static Module* create_resnet_block(int in_channels, int out_channels, int stride, DType dtype,
                                    DeviceType device) {
-    /* ResNet basic block uses 2 conv layers with skip connection */
-    /* Since we don't have a custom ResidualBlock module, we use sequential + manual skip */
     Sequential* block = nn_sequential();
 
-    /* Conv 3x3 -> BN -> ReLU -> Conv 3x3 -> BN */
     sequential_add(block, (Module*)nn_conv2d(in_channels, out_channels, 3, stride, 1, 1, false,
                                              dtype, device));
     sequential_add(block,
@@ -282,14 +261,12 @@ static Module* create_resnet(const int* layers, int num_layers, const CMLZooConf
 
     Sequential* model = nn_sequential();
 
-    /* Initial conv: 7x7, stride 2 */
     sequential_add(model, (Module*)nn_conv2d(3, 64, 7, 2, 3, 1, false, cfg.dtype, cfg.device));
     sequential_add(model,
                    (Module*)nn_batchnorm2d(64, 1e-5f, 0.1f, true, true, cfg.dtype, cfg.device));
     sequential_add(model, (Module*)nn_relu(false));
     sequential_add(model, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
 
-    /* Residual layers */
     int channels[] = {64, 128, 256, 512};
     for (int layer = 0; layer < num_layers && layer < 4; layer++) {
         int in_ch  = (layer == 0) ? 64 : channels[layer - 1];
@@ -304,7 +281,6 @@ static Module* create_resnet(const int* layers, int num_layers, const CMLZooConf
         }
     }
 
-    /* Average pool + FC */
     sequential_add(model, (Module*)nn_avgpool2d(7, 1, 0, false, true));
     sequential_add(model, (Module*)nn_linear(512, num_classes, cfg.dtype, cfg.device, true));
 
@@ -365,6 +341,8 @@ Module* cml_zoo_resnet50(const CMLZooConfig* config) {
     int num_classes  = cfg.num_classes > 0 ? cfg.num_classes : 1000;
 
     Module* model = cml_zoo_resnet50_create(num_classes, cfg.dtype, cfg.device);
+    if (!model)
+        return NULL;
 
     if (cfg.pretrained) {
         const char* path = cml_zoo_download_weights(CML_ZOO_RESNET50, cfg.weights_dir);
@@ -391,7 +369,6 @@ static Module* create_vgg(const int* layer_cfg, int num_blocks, const CMLZooConf
     int in_channels = 3;
     for (int i = 0; i < num_blocks; i++) {
         if (layer_cfg[i] == 0) {
-            /* MaxPool marker */
             sequential_add(model, (Module*)nn_maxpool2d(2, 2, 0, 1, false));
         } else {
             sequential_add(model, (Module*)nn_conv2d(in_channels, layer_cfg[i], 3, 1, 1, 1, true,
@@ -401,7 +378,9 @@ static Module* create_vgg(const int* layer_cfg, int num_blocks, const CMLZooConf
         }
     }
 
-    /* Classifier */
+    sequential_add(model, (Module*)nn_adaptive_avgpool2d(7, 7));
+    sequential_add(model, (Module*)nn_flatten(1, -1));
+
     sequential_add(model, (Module*)nn_linear(512 * 7 * 7, 4096, cfg.dtype, cfg.device, true));
     sequential_add(model, (Module*)nn_relu(false));
     sequential_add(model, (Module*)nn_linear(4096, 4096, cfg.dtype, cfg.device, true));
@@ -417,7 +396,6 @@ static Module* create_vgg(const int* layer_cfg, int num_blocks, const CMLZooConf
  * @return (Module*)
  */
 Module* cml_zoo_vgg11(const CMLZooConfig* config) {
-    /* VGG-11 config: 64, M, 128, M, 256, 256, M, 512, 512, M, 512, 512, M */
     int layer_cfg[] = {64, 0, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0};
     Module* model   = create_vgg(layer_cfg, 13, config);
 
@@ -437,7 +415,6 @@ Module* cml_zoo_vgg11(const CMLZooConfig* config) {
  * @return (Module*)
  */
 Module* cml_zoo_vgg16(const CMLZooConfig* config) {
-    /* VGG-16 config */
     int layer_cfg[] = {64, 64,  0,   128, 128, 0,   256, 256, 256,
                        0,  512, 512, 512, 0,   512, 512, 512, 0};
     Module* model   = create_vgg(layer_cfg, 18, config);
@@ -1047,7 +1024,15 @@ static Tensor* zoo_prenorm_block_forward(Module* module, Tensor* input) {
     if (!normed)
         return NULL;
 
-    Tensor* attn_out = multihead_attention_forward(block->attn, normed, normed, normed, NULL);
+    Tensor* mask = NULL;
+    if (block->causal) {
+        int seq = input->shape[input->ndim - 2];
+        mask    = nn_causal_mask(seq, seq);
+        if (!mask)
+            return NULL;
+    }
+
+    Tensor* attn_out = multihead_attention_forward(block->attn, normed, normed, normed, mask);
     if (!attn_out)
         return NULL;
 
@@ -1087,18 +1072,53 @@ static void zoo_prenorm_block_free(Module* module) {
 }
 
 /**
+ * QuickGELU forward: x * sigmoid(1.702 * x).
+ * @param module (Module*)
+ * @param input (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* zoo_quick_gelu_forward(Module* module, Tensor* input) {
+    (void)module;
+    return uop_quick_gelu(input);
+}
+
+/**
+ * Free a QuickGELU module.
+ * @param module (Module*)
+ * @return (void)
+ */
+static void zoo_quick_gelu_free(Module* module) { cml_free(module); }
+
+/**
+ * Build a parameterless QuickGELU activation module (OpenAI CLIP's MLP activation).
+ * @return (Module*)
+ */
+static Module* zoo_quick_gelu(void) {
+    Module* m = cml_malloc(sizeof(Module));
+    if (!m)
+        return NULL;
+    if (module_init(m, "QuickGELU", zoo_quick_gelu_forward, zoo_quick_gelu_free) != 0) {
+        cml_free(m);
+        return NULL;
+    }
+    return m;
+}
+
+/**
  * Build a reusable pre-norm transformer block (LN+MHA+LN+GELU MLP) shared by ViT/CLIP/etc.
  * @param name (const char*)
  * @param dim (int)
  * @param n_head (int)
  * @param mlp_dim (int)
  * @param norm_eps (float)
+ * @param quick_gelu (bool)
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (ZooPreNormBlock*)
  */
 ZooPreNormBlock* zoo_prenorm_block(const char* name, int dim, int n_head, int mlp_dim,
-                                   float norm_eps, DType dtype, DeviceType device) {
+                                   float norm_eps, bool quick_gelu, DType dtype,
+                                   DeviceType device) {
     ZooPreNormBlock* block = cml_malloc(sizeof(ZooPreNormBlock));
     if (!block)
         return NULL;
@@ -1108,16 +1128,66 @@ ZooPreNormBlock* zoo_prenorm_block(const char* name, int dim, int n_head, int ml
         return NULL;
     }
 
-    block->norm1 = nn_layernorm(dim, norm_eps, true, dtype, device);
-    block->attn  = nn_multihead_attention(dim, n_head, 0.0f, dtype, device);
-    block->norm2 = nn_layernorm(dim, norm_eps, true, dtype, device);
+    block->causal = false;
+    block->norm1  = nn_layernorm(dim, norm_eps, true, dtype, device);
+    block->attn   = nn_multihead_attention(dim, n_head, 0.0f, dtype, device);
+    block->norm2  = nn_layernorm(dim, norm_eps, true, dtype, device);
 
     block->mlp = nn_sequential();
     sequential_add(block->mlp, (Module*)nn_linear(dim, mlp_dim, dtype, device, true));
-    sequential_add(block->mlp, (Module*)nn_gelu(false));
+    sequential_add(block->mlp, quick_gelu ? zoo_quick_gelu() : (Module*)nn_gelu(false));
     sequential_add(block->mlp, (Module*)nn_linear(mlp_dim, dim, dtype, device, true));
 
+    if (!block->norm1 || !block->attn || !block->norm2 || !block->mlp) {
+        module_free((Module*)block);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)block, (Module*)block->norm1, "norm1");
+    zoo_adopt_params((Module*)block, (Module*)block->attn, "attn");
+    zoo_adopt_params((Module*)block, (Module*)block->norm2, "norm2");
+    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
+
     return block;
+}
+
+/**
+ * Re-export @p child's parameters on @p parent as "<prefix>.<param>", aliasing the tensors.
+ * @param parent (Module*)
+ * @param child (Module*)
+ * @param prefix (const char*)
+ * @return (int)
+ */
+int zoo_adopt_params(Module* parent, Module* child, const char* prefix) {
+    if (!parent || !child || !prefix)
+        return -1;
+
+    Parameter** params = NULL;
+    int num_params     = 0;
+    if (module_collect_parameters(child, &params, &num_params, true) != 0)
+        return -1;
+
+    int rc = 0;
+    for (int i = 0; i < num_params; i++) {
+        if (!params[i] || !params[i]->tensor)
+            continue;
+        char name[512];
+        int len = snprintf(name, sizeof(name), "%s.%s", prefix,
+                           params[i]->name ? params[i]->name : "unnamed");
+        if (len < 0 || (size_t)len >= sizeof(name)) {
+            LOG_ERROR("zoo_adopt_params: parameter name too long under '%s'", prefix);
+            rc = -1;
+            continue;
+        }
+        Tensor* pt = params[i]->tensor;
+        nn_tensor_param_alias(pt);
+        if (module_add_parameter(parent, pt, name, params[i]->requires_grad) != 0) {
+            pt->ref_count--;
+            rc = -1;
+        }
+    }
+
+    cml_free(params);
+    return rc;
 }
 
 /**
@@ -1130,13 +1200,59 @@ float zoo_residual_scale(int n_layer) {
 }
 
 /**
+ * [1, seq] float32 CPU index tensor start..start+seq-1 for position-embedding lookups.
+ * @param start (int)
+ * @param seq (int)
+ * @return (Tensor*)
+ */
+Tensor* zoo_position_ids(int start, int seq) {
+    if (seq <= 0 || start < 0)
+        return NULL;
+    int shape[2]     = {1, seq};
+    TensorConfig cfg = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* ids = tensor_empty(shape, 2, &cfg);
+    if (!ids)
+        return NULL;
+    float* data = (float*)tensor_data_ptr(ids);
+    if (!data) {
+        tensor_free(ids);
+        return NULL;
+    }
+    for (int i = 0; i < seq; i++)
+        data[i] = (float)(start + i);
+    ids->is_executed = true;
+    return ids;
+}
+
+/**
+ * Select token 0 along the sequence axis (second-to-last dim) and drop that axis.
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* zoo_first_token(Tensor* x) {
+    if (!x || x->ndim < 2)
+        return NULL;
+    Tensor* tok = tensor_narrow(x, x->ndim - 2, 0, 1);
+    if (!tok || x->ndim == 2)
+        return tok;
+    int shape[8];
+    if (x->ndim - 1 > 8)
+        return NULL;
+    for (int d = 0, o = 0; d < x->ndim; d++)
+        if (d != x->ndim - 2)
+            shape[o++] = x->shape[d];
+    return uop_reshape_to(tok, shape, x->ndim - 1);
+}
+
+/**
  * Multiply every element of @p param's tensor by @p scale in place (no-op if scale == 1).
  * @param param (Parameter*)
  * @param scale (float)
  * @return (void)
  */
 void zoo_scale_param(Parameter* param, float scale) {
-    if (!param || !param->tensor || scale == 1.0f)
+    if (!param || !param->tensor || scale == 1.0f || param->tensor->dtype != DTYPE_FLOAT32)
         return;
     float* w = (float*)tensor_data_ptr(param->tensor);
     if (!w)

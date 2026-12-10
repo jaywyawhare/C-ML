@@ -1,4 +1,5 @@
 #include "zoo/rnnt.h"
+#include "zoo/zoo.h"
 #include "nn/layers.h"
 #include "autograd/forward_ops.h"
 #include "tensor/tensor_manipulation.h"
@@ -27,10 +28,7 @@ CMLRNNTConfig cml_zoo_rnnt_config_default(void) {
 }
 
 /**
- * Single-tensor forward: encode the audio, run the prediction network on a
- * blank start token, and evaluate the joint at every encoder frame - returns
- * [frames, vocab] first-step logits. Streaming decode drives
- * cml_rnnt_encode/predict/joint directly instead.
+ * Compute first-step [frames, vocab] RNN-T logits from a blank start token.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -54,7 +52,6 @@ static Tensor* rnnt_forward(Module* module, Tensor* input) {
     if (!enc2d)
         return NULL;
 
-    /* Blank start token (id 0) for the prediction network. */
     int tok_shape[1]  = {1};
     TensorConfig tcfg = {
         .dtype = net->dtype, .device = net->device, .has_dtype = true, .has_device = true};
@@ -75,7 +72,6 @@ static Tensor* rnnt_forward(Module* module, Tensor* input) {
     if (!pred2d)
         return NULL;
 
-    /* Keep only the last prediction step, broadcast it across encoder frames. */
     if (pred_T > 1) {
         int starts[2] = {pred_T - 1, 0};
         int ends[2]   = {pred_T, pred_dim};
@@ -106,9 +102,9 @@ static void rnnt_free(Module* module) {
         module_free(net->subsample_conv);
 
     for (int i = 0; i < net->num_enc_layers; i++) {
-        if (net->encoder_lstms[i])
+        if (net->encoder_lstms && net->encoder_lstms[i])
             module_free(net->encoder_lstms[i]);
-        if (net->encoder_lnorms[i])
+        if (net->encoder_lnorms && net->encoder_lnorms[i])
             module_free(net->encoder_lnorms[i]);
     }
     cml_free(net->encoder_lstms);
@@ -117,9 +113,9 @@ static void rnnt_free(Module* module) {
     if (net->pred_embedding)
         module_free(net->pred_embedding);
     for (int i = 0; i < net->num_pred_layers; i++) {
-        if (net->pred_lstms[i])
+        if (net->pred_lstms && net->pred_lstms[i])
             module_free(net->pred_lstms[i]);
-        if (net->pred_lnorms[i])
+        if (net->pred_lnorms && net->pred_lnorms[i])
             module_free(net->pred_lnorms[i]);
     }
     cml_free(net->pred_lstms);
@@ -136,7 +132,8 @@ static void rnnt_free(Module* module) {
 }
 
 /**
- * Encoder: subsample conv then the LSTM+LayerNorm stack over audio features.
+ * Encoder: subsample conv over [B, features, T], transposed to batch-first [B, T', dim] for the
+ * LSTM+LayerNorm stack.
  * @param module (Module*)
  * @param audio_features (Tensor*)
  * @return (Tensor*)
@@ -147,6 +144,9 @@ Tensor* cml_rnnt_encode(Module* module, Tensor* audio_features) {
         return NULL;
 
     Tensor* x = module_forward(net->subsample_conv, audio_features);
+    if (!x || x->ndim != 3)
+        return NULL;
+    x = tensor_transpose(x, 1, 2);
     if (!x)
         return NULL;
 
@@ -231,7 +231,7 @@ Tensor* cml_rnnt_joint(Module* module, Tensor* enc_out, Tensor* pred_out) {
  * @return (Module*)
  */
 Module* cml_zoo_rnnt_create(const CMLRNNTConfig* config, DType dtype, DeviceType device) {
-    if (!config)
+    if (!config || config->encoder_layers < 0 || config->pred_layers < 0)
         return NULL;
 
     CMLRNNT* net = cml_calloc(1, sizeof(CMLRNNT));
@@ -252,9 +252,13 @@ Module* cml_zoo_rnnt_create(const CMLRNNTConfig* config, DType dtype, DeviceType
         (Module*)nn_conv1d(config->input_features, config->encoder_dim, config->subsample_kernel,
                            config->subsample_stride, pad, 1, true, dtype, device);
 
+    net->encoder_lstms  = cml_calloc(config->encoder_layers + 1, sizeof(Module*));
+    net->encoder_lnorms = cml_calloc(config->encoder_layers + 1, sizeof(Module*));
+    if (!net->encoder_lstms || !net->encoder_lnorms) {
+        module_free((Module*)net);
+        return NULL;
+    }
     net->num_enc_layers = config->encoder_layers;
-    net->encoder_lstms  = cml_calloc(config->encoder_layers, sizeof(Module*));
-    net->encoder_lnorms = cml_calloc(config->encoder_layers, sizeof(Module*));
 
     for (int i = 0; i < config->encoder_layers; i++) {
         int in_sz = config->encoder_dim;
@@ -267,9 +271,13 @@ Module* cml_zoo_rnnt_create(const CMLRNNTConfig* config, DType dtype, DeviceType
     net->pred_embedding =
         (Module*)nn_embedding(config->vocab_size, config->pred_dim, -1, dtype, device);
 
+    net->pred_lstms  = cml_calloc(config->pred_layers + 1, sizeof(Module*));
+    net->pred_lnorms = cml_calloc(config->pred_layers + 1, sizeof(Module*));
+    if (!net->pred_lstms || !net->pred_lnorms) {
+        module_free((Module*)net);
+        return NULL;
+    }
     net->num_pred_layers = config->pred_layers;
-    net->pred_lstms      = cml_calloc(config->pred_layers, sizeof(Module*));
-    net->pred_lnorms     = cml_calloc(config->pred_layers, sizeof(Module*));
 
     for (int i = 0; i < config->pred_layers; i++) {
         int in_sz = config->pred_dim;
@@ -283,6 +291,37 @@ Module* cml_zoo_rnnt_create(const CMLRNNTConfig* config, DType dtype, DeviceType
     net->joint_relu    = (Module*)nn_relu(false);
     net->joint_linear2 =
         (Module*)nn_linear(config->joint_dim, config->vocab_size, dtype, device, true);
+
+    if (!net->subsample_conv || !net->pred_embedding || !net->joint_linear1 || !net->joint_relu ||
+        !net->joint_linear2) {
+        module_free((Module*)net);
+        return NULL;
+    }
+    char prefix[64];
+    zoo_adopt_params((Module*)net, net->subsample_conv, "subsample");
+    for (int i = 0; i < net->num_enc_layers; i++) {
+        if (!net->encoder_lstms[i] || !net->encoder_lnorms[i]) {
+            module_free((Module*)net);
+            return NULL;
+        }
+        snprintf(prefix, sizeof(prefix), "encoder.%d.lstm", i);
+        zoo_adopt_params((Module*)net, net->encoder_lstms[i], prefix);
+        snprintf(prefix, sizeof(prefix), "encoder.%d.norm", i);
+        zoo_adopt_params((Module*)net, net->encoder_lnorms[i], prefix);
+    }
+    zoo_adopt_params((Module*)net, net->pred_embedding, "prediction.embed");
+    for (int i = 0; i < net->num_pred_layers; i++) {
+        if (!net->pred_lstms[i] || !net->pred_lnorms[i]) {
+            module_free((Module*)net);
+            return NULL;
+        }
+        snprintf(prefix, sizeof(prefix), "prediction.%d.lstm", i);
+        zoo_adopt_params((Module*)net, net->pred_lstms[i], prefix);
+        snprintf(prefix, sizeof(prefix), "prediction.%d.norm", i);
+        zoo_adopt_params((Module*)net, net->pred_lnorms[i], prefix);
+    }
+    zoo_adopt_params((Module*)net, net->joint_linear1, "joint.linear1");
+    zoo_adopt_params((Module*)net, net->joint_linear2, "joint.linear2");
 
     LOG_INFO("Created RNN-T (enc=%dx%d, pred=%dx%d, joint=%d, vocab=%d)", config->encoder_layers,
              config->encoder_dim, config->pred_layers, config->pred_dim, config->joint_dim,

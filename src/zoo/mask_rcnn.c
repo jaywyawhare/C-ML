@@ -32,42 +32,6 @@ typedef struct {
 } Backbone;
 
 /**
- * Append @p num_blocks ResNet bottleneck blocks to @p stage; the first applies first_stride.
- * @param stage (Sequential*)
- * @param num_blocks (int)
- * @param in_ch (int)
- * @param mid_ch (int)
- * @param out_ch (int)
- * @param first_stride (int)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (void)
- */
-static void build_bottleneck_layer(Sequential* stage, int num_blocks, int in_ch, int mid_ch,
-                                   int out_ch, int first_stride, DType dtype, DeviceType device) {
-    for (int i = 0; i < num_blocks; i++) {
-        int inch   = (i == 0) ? in_ch : out_ch;
-        int stride = (i == 0) ? first_stride : 1;
-
-        Sequential* blk = nn_sequential();
-        sequential_add(blk, (Module*)nn_conv2d(inch, mid_ch, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk,
-                       (Module*)nn_batchnorm2d(mid_ch, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk,
-                       (Module*)nn_conv2d(mid_ch, mid_ch, 3, stride, 1, 1, false, dtype, device));
-        sequential_add(blk,
-                       (Module*)nn_batchnorm2d(mid_ch, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk, (Module*)nn_conv2d(mid_ch, out_ch, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk,
-                       (Module*)nn_batchnorm2d(out_ch, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(stage, (Module*)blk);
-    }
-}
-
-/**
  * Run the ResNet-50 backbone stem then layers 1-4, returning the C5 feature map.
  * @param module (Module*)
  * @param input (Tensor*)
@@ -137,17 +101,19 @@ static Module* create_backbone(DType dtype, DeviceType device) {
     sequential_add(bb->stem, (Module*)nn_relu(false));
     sequential_add(bb->stem, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
 
-    bb->layer1 = nn_sequential();
-    build_bottleneck_layer(bb->layer1, 3, 64, 64, 256, 1, dtype, device);
-
-    bb->layer2 = nn_sequential();
-    build_bottleneck_layer(bb->layer2, 4, 256, 128, 512, 2, dtype, device);
-
-    bb->layer3 = nn_sequential();
-    build_bottleneck_layer(bb->layer3, 6, 512, 256, 1024, 2, dtype, device);
-
-    bb->layer4 = nn_sequential();
-    build_bottleneck_layer(bb->layer4, 3, 1024, 512, 2048, 2, dtype, device);
+    bb->layer1 = (Sequential*)zoo_bottleneck_stage(3, 64, 64, 256, 1, dtype, device);
+    bb->layer2 = (Sequential*)zoo_bottleneck_stage(4, 256, 128, 512, 2, dtype, device);
+    bb->layer3 = (Sequential*)zoo_bottleneck_stage(6, 512, 256, 1024, 2, dtype, device);
+    bb->layer4 = (Sequential*)zoo_bottleneck_stage(3, 1024, 512, 2048, 2, dtype, device);
+    if (!bb->stem || !bb->layer1 || !bb->layer2 || !bb->layer3 || !bb->layer4) {
+        module_free((Module*)bb);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)bb, (Module*)bb->stem, "stem");
+    zoo_adopt_params((Module*)bb, (Module*)bb->layer1, "layer1");
+    zoo_adopt_params((Module*)bb, (Module*)bb->layer2, "layer2");
+    zoo_adopt_params((Module*)bb, (Module*)bb->layer3, "layer3");
+    zoo_adopt_params((Module*)bb, (Module*)bb->layer4, "layer4");
 
     return (Module*)bb;
 }
@@ -165,9 +131,7 @@ typedef struct {
 } FPN;
 
 /**
- * Standalone module interface takes a single tensor, so it maps C5 -> P5.
- * The full top-down pyramid runs in mask_rcnn_forward, which can see the
- * intermediate backbone stages.
+ * Single-tensor FPN forward mapping C5 to P5; the full pyramid runs in mask_rcnn_forward.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -237,6 +201,19 @@ static Module* create_fpn(int fpn_ch, DType dtype, DeviceType device) {
     fpn->smooth4 = (Module*)nn_conv2d(fpn_ch, fpn_ch, 3, 1, 1, 1, true, dtype, device);
     fpn->smooth5 = (Module*)nn_conv2d(fpn_ch, fpn_ch, 3, 1, 1, 1, true, dtype, device);
 
+    Module* parts[]          = {fpn->lateral2, fpn->lateral3, fpn->lateral4, fpn->lateral5,
+                                fpn->smooth2,  fpn->smooth3,  fpn->smooth4,  fpn->smooth5};
+    const char* part_names[] = {"inner2", "inner3", "inner4", "inner5",
+                                "layer2", "layer3", "layer4", "layer5"};
+    for (int i = 0; i < 8; i++) {
+        if (!parts[i]) {
+            module_free((Module*)fpn);
+            return NULL;
+        }
+    }
+    for (int i = 0; i < 8; i++)
+        zoo_adopt_params((Module*)fpn, parts[i], part_names[i]);
+
     return (Module*)fpn;
 }
 
@@ -303,6 +280,14 @@ static Module* create_rpn(int fpn_ch, int num_anchors, DType dtype, DeviceType d
     rpn->rpn_conv = (Module*)nn_conv2d(fpn_ch, fpn_ch, 3, 1, 1, 1, true, dtype, device);
     rpn->rpn_cls  = (Module*)nn_conv2d(fpn_ch, 2 * num_anchors, 1, 1, 0, 1, true, dtype, device);
     rpn->rpn_bbox = (Module*)nn_conv2d(fpn_ch, 4 * num_anchors, 1, 1, 0, 1, true, dtype, device);
+
+    if (!rpn->rpn_conv || !rpn->rpn_cls || !rpn->rpn_bbox) {
+        module_free((Module*)rpn);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)rpn, rpn->rpn_conv, "conv");
+    zoo_adopt_params((Module*)rpn, rpn->rpn_cls, "cls_logits");
+    zoo_adopt_params((Module*)rpn, rpn->rpn_bbox, "bbox_pred");
 
     return (Module*)rpn;
 }
@@ -387,6 +372,15 @@ static Module* create_roi_head(int fpn_ch, int roi_size, int num_classes, DType 
     head->cls_score       = (Module*)nn_linear(1024, num_classes, dtype, device, true);
     head->bbox_pred       = (Module*)nn_linear(1024, num_classes * 4, dtype, device, true);
 
+    if (!head->fc1 || !head->fc2 || !head->cls_score || !head->bbox_pred) {
+        module_free((Module*)head);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)head, head->fc1, "fc6");
+    zoo_adopt_params((Module*)head, head->fc2, "fc7");
+    zoo_adopt_params((Module*)head, head->cls_score, "cls_score");
+    zoo_adopt_params((Module*)head, head->bbox_pred, "bbox_pred");
+
     return (Module*)head;
 }
 
@@ -466,6 +460,14 @@ static Module* create_mask_head(int fpn_ch, int num_classes, DType dtype, Device
     head->deconv    = (Module*)nn_conv_transpose2d(fpn_ch, fpn_ch, 2, 2, 0, 0, true, dtype, device);
     head->mask_pred = (Module*)nn_conv2d(fpn_ch, num_classes, 1, 1, 0, 1, true, dtype, device);
 
+    if (!head->conv_layers || !head->deconv || !head->mask_pred) {
+        module_free((Module*)head);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)head, (Module*)head->conv_layers, "mask_fcn");
+    zoo_adopt_params((Module*)head, head->deconv, "conv5_mask");
+    zoo_adopt_params((Module*)head, head->mask_pred, "mask_fcn_logits");
+
     return (Module*)head;
 }
 
@@ -511,9 +513,6 @@ static Tensor* mask_rcnn_forward(Module* module, Tensor* input) {
     if (!c5)
         return NULL;
 
-    /* Top-down pathway. The single-tensor Module interface can only carry one
-     * pyramid level forward, so the RPN/ROI path runs on the finest level P2;
-     * P3-P5 heads would need multi-output support. */
     Tensor* p5 = module_forward(fpn->lateral5, c5);
     if (!p5)
         return NULL;
@@ -595,6 +594,16 @@ Module* cml_zoo_mask_rcnn_create(const MaskRCNNConfig* cfg, DType dtype, DeviceT
     net->roi_head =
         create_roi_head(c.fpn_channels, c.roi_output_size, c.num_classes, dtype, device);
     net->mask_head = create_mask_head(c.fpn_channels, c.num_classes, dtype, device);
+
+    if (!net->backbone || !net->fpn || !net->rpn || !net->roi_head || !net->mask_head) {
+        module_free((Module*)net);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)net, net->backbone, "backbone");
+    zoo_adopt_params((Module*)net, net->fpn, "fpn");
+    zoo_adopt_params((Module*)net, net->rpn, "rpn");
+    zoo_adopt_params((Module*)net, net->roi_head, "roi_heads");
+    zoo_adopt_params((Module*)net, net->mask_head, "mask_head");
 
     LOG_INFO("Created Mask R-CNN (%d classes, %d anchors, FPN %d, ROI %dx%d, mask %dx%d)",
              c.num_classes, c.num_anchors, c.fpn_channels, c.roi_output_size, c.roi_output_size,

@@ -9,8 +9,6 @@
 #include <math.h>
 #include "alloc/cml_allocator.h"
 
-/* --- DDIM scheduler ------------------------------------------------------ */
-
 /**
  * Create a DDIM scheduler; precomputes alphas_cumprod from the SD v1 scaled-linear betas.
  * @param num_timesteps (int)
@@ -32,7 +30,6 @@ CMLSDScheduler* cml_sd_scheduler_create(int num_timesteps, float beta_start, flo
         return NULL;
     }
 
-    /* SD v1 "scaled_linear": betas linear in sqrt space. */
     float sb0 = sqrtf(beta_start), sb1 = sqrtf(beta_end);
     double cum = 1.0;
     for (int t = 0; t < num_timesteps; t++) {
@@ -73,7 +70,7 @@ int cml_sd_scheduler_set_steps(CMLSDScheduler* sched, int num_inference_steps) {
         return -1;
     int stride = sched->num_train_timesteps / num_inference_steps;
     for (int i = 0; i < num_inference_steps; i++)
-        sched->timesteps[i] = (num_inference_steps - 1 - i) * stride; /* descending */
+        sched->timesteps[i] = (num_inference_steps - 1 - i) * stride;
     sched->num_inference_steps = num_inference_steps;
     return 0;
 }
@@ -273,7 +270,6 @@ Module* cml_zoo_stable_diffusion_vae(const VAEConfig* config) {
 
     Sequential* model = nn_sequential();
 
-    /* Encoder */
     sequential_add(model, (Module*)nn_conv2d(cfg.image_channels, cfg.block_channels[0], 3, 1, 1, 1,
                                              true, dt, dev));
 
@@ -300,7 +296,6 @@ Module* cml_zoo_stable_diffusion_vae(const VAEConfig* config) {
     sequential_add(model, (Module*)nn_conv2d(cfg.latent_channels * 2, cfg.latent_channels * 2, 1, 1,
                                              0, 1, true, dt, dev));
 
-    /* Decoder */
     sequential_add(model, (Module*)nn_conv2d(cfg.latent_channels, cfg.latent_channels, 1, 1, 0, 1,
                                              true, dt, dev));
     sequential_add(model, (Module*)nn_conv2d(cfg.latent_channels, ch, 3, 1, 1, 1, true, dt, dev));
@@ -339,20 +334,24 @@ Module* cml_zoo_stable_diffusion_unet(const UNetConfig* config) {
     DType dt       = cfg.dtype;
     DeviceType dev = cfg.device;
     int ng         = 32;
+    int max_mult   = (int)(sizeof(cfg.channel_mult) / sizeof(cfg.channel_mult[0]));
+    int max_attn = (int)(sizeof(cfg.attention_resolutions) / sizeof(cfg.attention_resolutions[0]));
+    if (cfg.num_channel_mult > max_mult)
+        cfg.num_channel_mult = max_mult;
+    if (cfg.num_attention_resolutions > max_attn)
+        cfg.num_attention_resolutions = max_attn;
 
     Sequential* model = nn_sequential();
 
     sequential_add(
         model, (Module*)nn_conv2d(cfg.in_channels, cfg.model_channels, 3, 1, 1, 1, true, dt, dev));
 
-    /* Time embedding: sinusoidal -> Linear -> SiLU -> Linear */
     sequential_add(model,
                    (Module*)nn_linear(cfg.model_channels, cfg.time_embed_dim, dt, dev, true));
     sequential_add(model, (Module*)nn_silu());
     sequential_add(model,
                    (Module*)nn_linear(cfg.time_embed_dim, cfg.time_embed_dim, dt, dev, true));
 
-    /* Down blocks */
     int ch = cfg.model_channels;
     for (int level = 0; level < cfg.num_channel_mult; level++) {
         int mult   = cfg.channel_mult[level];
@@ -364,7 +363,7 @@ Module* cml_zoo_stable_diffusion_unet(const UNetConfig* config) {
 
             bool has_attn = false;
             for (int a = 0; a < cfg.num_attention_resolutions; a++) {
-                if (cfg.attention_resolutions[a] == level + 1)
+                if (cfg.attention_resolutions[a] == (1 << level))
                     has_attn = true;
             }
             if (has_attn)
@@ -376,12 +375,10 @@ Module* cml_zoo_stable_diffusion_unet(const UNetConfig* config) {
         }
     }
 
-    /* Mid block */
     add_resblock(model, ch, ch, ng, dt, dev);
     add_cross_attention(model, ch, cfg.context_dim, cfg.num_heads, dt, dev);
     add_resblock(model, ch, ch, ng, dt, dev);
 
-    /* Up blocks */
     for (int level = cfg.num_channel_mult - 1; level >= 0; level--) {
         int mult   = cfg.channel_mult[level];
         int out_ch = cfg.model_channels * mult;
@@ -392,7 +389,7 @@ Module* cml_zoo_stable_diffusion_unet(const UNetConfig* config) {
 
             bool has_attn = false;
             for (int a = 0; a < cfg.num_attention_resolutions; a++) {
-                if (cfg.attention_resolutions[a] == level + 1)
+                if (cfg.attention_resolutions[a] == (1 << level))
                     has_attn = true;
             }
             if (has_attn)
@@ -405,7 +402,6 @@ Module* cml_zoo_stable_diffusion_unet(const UNetConfig* config) {
         }
     }
 
-    /* Output */
     sequential_add(model, (Module*)nn_groupnorm(ng, ch, 1e-6f, true, dt, dev));
     sequential_add(model, (Module*)nn_silu());
     sequential_add(model, (Module*)nn_conv2d(ch, cfg.out_channels, 3, 1, 1, 1, true, dt, dev));

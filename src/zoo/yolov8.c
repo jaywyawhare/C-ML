@@ -146,36 +146,32 @@ Module* cml_zoo_yolov8n(const YOLOv8Config* config) {
 
     Sequential* model = nn_sequential();
 
-    /* Backbone: CSPDarknet-nano */
-    add_conv_bn_silu(model, 3, 16, 3, 2, dt, dev);  /* P1/2   */
-    add_conv_bn_silu(model, 16, 32, 3, 2, dt, dev); /* P2/4   */
+    add_conv_bn_silu(model, 3, 16, 3, 2, dt, dev);
+    add_conv_bn_silu(model, 16, 32, 3, 2, dt, dev);
     add_c2f_block(model, 32, 32, 1, dt, dev);
 
-    add_conv_bn_silu(model, 32, 64, 3, 2, dt, dev); /* P3/8   */
+    add_conv_bn_silu(model, 32, 64, 3, 2, dt, dev);
     add_c2f_block(model, 64, 64, 2, dt, dev);
 
-    add_conv_bn_silu(model, 64, 128, 3, 2, dt, dev); /* P4/16  */
+    add_conv_bn_silu(model, 64, 128, 3, 2, dt, dev);
     add_c2f_block(model, 128, 128, 2, dt, dev);
 
-    add_conv_bn_silu(model, 128, 256, 3, 2, dt, dev); /* P5/32  */
+    add_conv_bn_silu(model, 128, 256, 3, 2, dt, dev);
     add_c2f_block(model, 256, 256, 1, dt, dev);
     add_sppf(model, 256, dt, dev);
 
-    /* Neck: PAN-FPN (top-down) */
     sequential_add(model, (Module*)nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false));
     add_c2f_block(model, 256, 128, 1, dt, dev);
 
     sequential_add(model, (Module*)nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false));
     add_c2f_block(model, 128, 64, 1, dt, dev);
 
-    /* Neck: PAN-FPN (bottom-up) */
     add_conv_bn_silu(model, 64, 64, 3, 2, dt, dev);
     add_c2f_block(model, 64, 128, 1, dt, dev);
 
     add_conv_bn_silu(model, 128, 128, 3, 2, dt, dev);
     add_c2f_block(model, 128, 256, 1, dt, dev);
 
-    /* Detection heads: P3, P4, P5 */
     int reg_max = 16;
     add_detect_head(model, 64, cfg.num_classes, reg_max, dt, dev);
     add_detect_head(model, 128, cfg.num_classes, reg_max, dt, dev);
@@ -247,14 +243,14 @@ YOLOv8Config yolov8x_config(int num_classes) {
 }
 
 /**
- * Scaled channel count: round(base * width) to nearest multiple of 8, capped at max_ch.
+ * Scaled channel count as in Ultralytics: ceil(min(base, max_ch) * width / 8) * 8.
  * @param base (int)
  * @param width (float)
  * @param max_ch (int)
  * @return (int)
  */
 static int scale_ch(int base, float width, int max_ch) {
-    int v = (int)(fminf((float)base * width, (float)max_ch) / 8.0f + 0.5f) * 8;
+    int v = (int)ceilf((float)(base < max_ch ? base : max_ch) * width / 8.0f) * 8;
     return v < 8 ? 8 : v;
 }
 
@@ -282,54 +278,47 @@ static Module* build_yolov8(float depth_mult, float width_mult, int max_ch,
     DType dt       = cfg->dtype;
     DeviceType dev = cfg->device;
 
-    /* Base channel sizes (width=1.0): stem=64, P3=128, P4=256, P5=512, P5_out=512 */
-    int base_ch[5] = {64, 128, 256, 512, 512};
+    int base_ch[5] = {128, 256, 512, 1024, 1024};
     int ch[5];
     for (int i = 0; i < 5; i++)
         ch[i] = scale_ch(base_ch[i], width_mult, max_ch);
 
-    /* Bottleneck base counts at depth=1.0: P2=3, P3=6, P4=6, P5=3 */
     int base_n[4] = {3, 6, 6, 3};
     int bn[4];
     for (int i = 0; i < 4; i++)
         bn[i] = scale_depth(base_n[i], depth_mult);
 
-    /* Stem channels: half of ch[0] for P1, ch[0] for P2 */
-    int stem1 = scale_ch(32, width_mult, max_ch);
+    int stem1 = scale_ch(64, width_mult, max_ch);
     int stem2 = ch[0];
 
     Sequential* model = nn_sequential();
 
-    /* Backbone */
-    add_conv_bn_silu(model, 3, stem1, 3, 2, dt, dev);     /* P1/2  */
-    add_conv_bn_silu(model, stem1, stem2, 3, 2, dt, dev); /* P2/4  */
+    add_conv_bn_silu(model, 3, stem1, 3, 2, dt, dev);
+    add_conv_bn_silu(model, stem1, stem2, 3, 2, dt, dev);
     add_c2f_block(model, stem2, stem2, bn[0], dt, dev);
 
-    add_conv_bn_silu(model, stem2, ch[1], 3, 2, dt, dev); /* P3/8  */
+    add_conv_bn_silu(model, stem2, ch[1], 3, 2, dt, dev);
     add_c2f_block(model, ch[1], ch[1], bn[1], dt, dev);
 
-    add_conv_bn_silu(model, ch[1], ch[2], 3, 2, dt, dev); /* P4/16 */
+    add_conv_bn_silu(model, ch[1], ch[2], 3, 2, dt, dev);
     add_c2f_block(model, ch[2], ch[2], bn[2], dt, dev);
 
-    add_conv_bn_silu(model, ch[2], ch[3], 3, 2, dt, dev); /* P5/32 */
+    add_conv_bn_silu(model, ch[2], ch[3], 3, 2, dt, dev);
     add_c2f_block(model, ch[3], ch[4], bn[3], dt, dev);
     add_sppf(model, ch[4], dt, dev);
 
-    /* Neck: PAN-FPN top-down */
     sequential_add(model, (Module*)nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false));
     add_c2f_block(model, ch[4], ch[2], bn[0], dt, dev);
 
     sequential_add(model, (Module*)nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false));
     add_c2f_block(model, ch[2], ch[1], bn[0], dt, dev);
 
-    /* Neck: PAN-FPN bottom-up */
     add_conv_bn_silu(model, ch[1], ch[1], 3, 2, dt, dev);
     add_c2f_block(model, ch[1], ch[2], bn[0], dt, dev);
 
     add_conv_bn_silu(model, ch[2], ch[2], 3, 2, dt, dev);
     add_c2f_block(model, ch[2], ch[4], bn[0], dt, dev);
 
-    /* Detection heads: P3=ch[1], P4=ch[2], P5=ch[4] */
     int reg_max = 16;
     add_detect_head(model, ch[1], cfg->num_classes, reg_max, dt, dev);
     add_detect_head(model, ch[2], cfg->num_classes, reg_max, dt, dev);
@@ -378,13 +367,13 @@ Module* cml_zoo_yolov8l(const YOLOv8Config* config) {
 }
 
 /**
- * Build YOLOv8-x (depth 1.00, width 1.25, max 640 channels).
+ * Build YOLOv8-x (depth 1.00, width 1.25, max 512 channels).
  * @param config (const YOLOv8Config*)
  * @return (Module*)
  */
 Module* cml_zoo_yolov8x(const YOLOv8Config* config) {
     YOLOv8Config cfg = config ? *config : yolov8x_config(80);
-    Module* model    = build_yolov8(1.00f, 1.25f, 640, &cfg);
+    Module* model    = build_yolov8(1.00f, 1.25f, 512, &cfg);
     LOG_INFO("Created YOLOv8-x: %d classes, %dx%d input", cfg.num_classes, cfg.input_size,
              cfg.input_size);
     return model;

@@ -68,7 +68,12 @@ static Tensor* gpt2_block_forward(Module* module, Tensor* input) {
     if (!normed)
         return NULL;
 
-    Tensor* attn_out = multihead_attention_forward(block->attn, normed, normed, normed, NULL);
+    int seq      = input->shape[input->ndim - 2];
+    Tensor* mask = nn_causal_mask(seq, seq);
+    if (!mask)
+        return NULL;
+
+    Tensor* attn_out = multihead_attention_forward(block->attn, normed, normed, normed, mask);
     if (!attn_out)
         return NULL;
 
@@ -141,14 +146,22 @@ static Module* create_gpt2_block(int n_embd, int n_head, int n_layer, DType dtyp
 
     block->mlp = nn_sequential();
     sequential_add(block->mlp, (Module*)nn_linear(n_embd, ff_dim, dtype, device, true));
-    sequential_add(block->mlp, (Module*)nn_gelu(false));
+    sequential_add(block->mlp, (Module*)nn_gelu(true));
     Linear* mlp_proj = nn_linear(ff_dim, n_embd, dtype, device, true);
     sequential_add(block->mlp, (Module*)mlp_proj);
 
-    /* GPT-2-style residual init keeps deep stacks from exploding. */
     float scale = zoo_residual_scale(n_layer);
     zoo_scale_param(mlp_proj ? mlp_proj->weight : NULL, scale);
     zoo_scale_param(block->attn ? block->attn->W_o : NULL, scale);
+
+    if (!block->ln_attn || !block->attn || !block->ln_mlp || !block->mlp) {
+        module_free((Module*)block);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)block, (Module*)block->ln_attn, "ln_1");
+    zoo_adopt_params((Module*)block, (Module*)block->attn, "attn");
+    zoo_adopt_params((Module*)block, (Module*)block->ln_mlp, "ln_2");
+    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
 
     return (Module*)block;
 }
@@ -181,21 +194,20 @@ static Tensor* gpt2_forward(Module* module, Tensor* input) {
     if (!tok)
         return NULL;
 
-    int seq_len       = input->shape[input->ndim - 1];
-    int pos_shape[]   = {1, seq_len};
-    TensorConfig tcfg = {
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-    Tensor* positions = tensor_zeros(pos_shape, 2, &tcfg);
-    if (positions) {
-        float* pos_data = (float*)tensor_data_ptr(positions);
-        if (pos_data) {
-            for (int i = 0; i < seq_len; i++)
-                pos_data[i] = (float)i;
-        }
-        Tensor* pos_emb = module_forward((Module*)gpt2->pos_emb, positions);
-        if (pos_emb)
-            tok = tensor_add(tok, pos_emb);
+    int seq_len = input->shape[input->ndim - 1];
+    if (seq_len > gpt2->block_size) {
+        LOG_ERROR("GPT-2: sequence length %d exceeds context %d", seq_len, gpt2->block_size);
+        return NULL;
     }
+    Tensor* positions = zoo_position_ids(0, seq_len);
+    if (!positions)
+        return NULL;
+    Tensor* pos_emb = module_forward((Module*)gpt2->pos_emb, positions);
+    if (!pos_emb)
+        return NULL;
+    tok = tensor_add(tok, pos_emb);
+    if (!tok)
+        return NULL;
 
     Tensor* x = tok;
 
@@ -272,6 +284,17 @@ Module* cml_zoo_gpt2_create(GPT2Config* config, DType dtype, DeviceType device) 
 
     gpt2->ln_f    = nn_layernorm(config->n_embd, 1e-5f, true, dtype, device);
     gpt2->lm_head = nn_linear(config->n_embd, config->vocab_size, dtype, device, false);
+
+    if (!gpt2->tok_emb || !gpt2->pos_emb || !gpt2->blocks || !gpt2->ln_f || !gpt2->lm_head ||
+        gpt2->blocks->num_modules != config->n_layer) {
+        module_free((Module*)gpt2);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->tok_emb, "wte");
+    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->pos_emb, "wpe");
+    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->blocks, "h");
+    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->ln_f, "ln_f");
+    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->lm_head, "lm_head");
 
     LOG_INFO("Created GPT-2 (%d layers, %d hidden, %d heads, %d vocab)", config->n_layer,
              config->n_embd, config->n_head, config->vocab_size);

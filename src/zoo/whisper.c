@@ -14,26 +14,34 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-/* ---- Log-mel spectrogram frontend --------------------------------------
- * Whisper convention: 16 kHz audio, n_fft=400, hop=160, Hann window, mel
- * filters over 0-8 kHz, log10 clamped to (max - 8), scaled to (x+4)/4. */
-
 #define WHISPER_N_FFT 400
 #define WHISPER_HOP 160
 #define WHISPER_SAMPLE_RATE 16000
 
 /**
- * Convert a frequency in Hz to the HTK mel scale.
+ * Convert a frequency in Hz to the Slaney mel scale (librosa default, htk=False).
  * @param hz (float)
  * @return (float)
  */
-static float hz_to_mel(float hz) { return 2595.0f * log10f(1.0f + hz / 700.0f); }
+static float hz_to_mel(float hz) {
+    const float f_sp = 200.0f / 3.0f, min_log_hz = 1000.0f;
+    const float logstep = logf(6.4f) / 27.0f;
+    if (hz < min_log_hz)
+        return hz / f_sp;
+    return min_log_hz / f_sp + logf(hz / min_log_hz) / logstep;
+}
 /**
- * Convert an HTK mel-scale value back to frequency in Hz.
+ * Convert a Slaney mel-scale value back to frequency in Hz.
  * @param mel (float)
  * @return (float)
  */
-static float mel_to_hz(float mel) { return 700.0f * (powf(10.0f, mel / 2595.0f) - 1.0f); }
+static float mel_to_hz(float mel) {
+    const float f_sp = 200.0f / 3.0f, min_log_hz = 1000.0f;
+    const float min_log_mel = min_log_hz / f_sp, logstep = logf(6.4f) / 27.0f;
+    if (mel < min_log_mel)
+        return f_sp * mel;
+    return min_log_hz * expf(logstep * (mel - min_log_mel));
+}
 
 /**
  * Compute the Whisper log-mel spectrogram for @p audio: STFT with a Hann window, triangular
@@ -51,9 +59,9 @@ Tensor* cml_whisper_log_mel(const float* audio, int num_samples, int n_mels) {
 
     int n_fft  = WHISPER_N_FFT;
     int n_bins = n_fft / 2 + 1;
-    int frames = 1 + (num_samples - n_fft) / WHISPER_HOP;
+    int half   = n_fft / 2;
+    int frames = num_samples / WHISPER_HOP;
 
-    /* Hann window */
     float* window = (float*)cml_malloc((size_t)n_fft * sizeof(float));
     float* re     = (float*)cml_malloc((size_t)n_fft * sizeof(float));
     float* im     = (float*)cml_malloc((size_t)n_fft * sizeof(float));
@@ -69,9 +77,13 @@ Tensor* cml_whisper_log_mel(const float* audio, int num_samples, int n_mels) {
         window[i] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * (float)i / (float)n_fft));
 
     for (int t = 0; t < frames; t++) {
-        const float* seg = audio + (size_t)t * WHISPER_HOP;
         for (int i = 0; i < n_fft; i++) {
-            re[i] = seg[i] * window[i];
+            long k = (long)t * WHISPER_HOP + i - half;
+            if (k < 0)
+                k = -k;
+            else if (k >= num_samples)
+                k = 2L * (num_samples - 1) - k;
+            re[i] = audio[k] * window[i];
             im[i] = 0.0f;
         }
         if (cml_fft_1d(re, im, n_fft, 0) != 0) {
@@ -88,7 +100,6 @@ Tensor* cml_whisper_log_mel(const float* audio, int num_samples, int n_mels) {
     cml_free(re);
     cml_free(im);
 
-    /* Triangular mel filterbank over 0..8 kHz */
     float mel_lo   = hz_to_mel(0.0f);
     float mel_hi   = hz_to_mel((float)WHISPER_SAMPLE_RATE / 2.0f);
     float* centers = (float*)cml_malloc((size_t)(n_mels + 2) * sizeof(float));
@@ -98,8 +109,9 @@ Tensor* cml_whisper_log_mel(const float* audio, int num_samples, int n_mels) {
     }
     for (int m = 0; m < n_mels + 2; m++) {
         float mel  = mel_lo + (mel_hi - mel_lo) * (float)m / (float)(n_mels + 1);
-        centers[m] = mel_to_hz(mel) * (float)n_fft / (float)WHISPER_SAMPLE_RATE;
+        centers[m] = mel_to_hz(mel);
     }
+    float bin_hz = (float)WHISPER_SAMPLE_RATE / (float)n_fft;
 
     int mel_shape[2] = {n_mels, frames};
     TensorConfig cfg = {
@@ -115,21 +127,16 @@ Tensor* cml_whisper_log_mel(const float* audio, int num_samples, int n_mels) {
     float log_max = -1e30f;
     for (int m = 0; m < n_mels; m++) {
         float f0 = centers[m], f1 = centers[m + 1], f2 = centers[m + 2];
+        float enorm = f2 > f0 ? 2.0f / (f2 - f0) : 0.0f;
         for (int t = 0; t < frames; t++) {
             float acc = 0.0f;
-            int b0 = (int)ceilf(f0), b2 = (int)floorf(f2);
-            if (b0 < 0)
-                b0 = 0;
-            if (b2 > n_bins - 1)
-                b2 = n_bins - 1;
-            for (int b = b0; b <= b2; b++) {
-                float w = 0.0f;
-                if ((float)b <= f1 && f1 > f0)
-                    w = ((float)b - f0) / (f1 - f0);
-                else if (f2 > f1)
-                    w = (f2 - (float)b) / (f2 - f1);
+            for (int b = 0; b < n_bins; b++) {
+                float f     = (float)b * bin_hz;
+                float lower = f1 > f0 ? (f - f0) / (f1 - f0) : 0.0f;
+                float upper = f2 > f1 ? (f2 - f) / (f2 - f1) : 0.0f;
+                float w     = lower < upper ? lower : upper;
                 if (w > 0.0f)
-                    acc += w * power[(size_t)t * n_bins + b];
+                    acc += w * enorm * power[(size_t)t * n_bins + b];
             }
             float v                       = log10f(acc > 1e-10f ? acc : 1e-10f);
             mdata[(size_t)m * frames + t] = v;
@@ -140,7 +147,6 @@ Tensor* cml_whisper_log_mel(const float* audio, int num_samples, int n_mels) {
     cml_free(power);
     cml_free(centers);
 
-    /* Whisper normalization: clamp to (max - 8), scale to roughly [-1, 1]. */
     float floor_v = log_max - 8.0f;
     for (size_t i = 0; i < (size_t)n_mels * (size_t)frames; i++) {
         float v  = mdata[i] < floor_v ? floor_v : mdata[i];
@@ -236,7 +242,8 @@ WhisperConfig whisper_medium_config(void) {
 }
 
 /**
- * Whisper-large config: 128 mels, 1280-dim, 20 heads, 32 encoder + 32 decoder layers.
+ * Whisper-large(-v3) config: 128 mels, 1280-dim, 20 heads, 32 encoder + 32 decoder layers,
+ * 51866-token vocab.
  * @return (WhisperConfig)
  */
 WhisperConfig whisper_large_config(void) {
@@ -250,7 +257,7 @@ WhisperConfig whisper_large_config(void) {
                          .n_text_state  = 1280,
                          .n_text_head   = 20,
                          .n_text_layer  = 32,
-                         .n_vocab       = 51865,
+                         .n_vocab       = 51866,
                          .dtype         = DTYPE_FLOAT32,
                          .device        = DEVICE_CPU};
     return cfg;

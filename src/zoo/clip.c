@@ -3,6 +3,8 @@
 #include "nn/layers.h"
 #include "autograd/forward_ops.h"
 #include "tensor/tensor_manipulation.h"
+#include "tensor/tensor_views.h"
+#include "ops/uops.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include <math.h>
@@ -63,7 +65,7 @@ CMLCLIPConfig cml_zoo_clip_config_vit_l14(void) {
 }
 
 /**
- * Build one CLIP vision transformer block (pre-norm attention + MLP, non-causal).
+ * Build one CLIP vision transformer block (pre-norm attention + QuickGELU MLP, non-causal).
  * @param dim (int)
  * @param n_head (int)
  * @param dtype (DType)
@@ -71,7 +73,7 @@ CMLCLIPConfig cml_zoo_clip_config_vit_l14(void) {
  * @return (Module*)
  */
 static Module* create_vision_block(int dim, int n_head, DType dtype, DeviceType device) {
-    return (Module*)zoo_prenorm_block("CLIPVisionBlock", dim, n_head, dim * 4, 1e-5f, dtype,
+    return (Module*)zoo_prenorm_block("CLIPVisionBlock", dim, n_head, dim * 4, 1e-5f, true, dtype,
                                       device);
 }
 
@@ -85,13 +87,13 @@ static Module* create_vision_block(int dim, int n_head, DType dtype, DeviceType 
  */
 static Module* create_text_block(int dim, int n_head, DType dtype, DeviceType device) {
     ZooPreNormBlock* block =
-        zoo_prenorm_block("CLIPTextBlock", dim, n_head, dim * 4, 1e-5f, dtype, device);
-    if (block)
+        zoo_prenorm_block("CLIPTextBlock", dim, n_head, dim * 4, 1e-5f, true, dtype, device);
+    if (block) {
         multihead_attention_set_flash(block->attn, false, true);
+        block->causal = true;
+    }
     return (Module*)block;
 }
-
-/* CLIP model */
 
 typedef struct {
     Module base;
@@ -99,6 +101,7 @@ typedef struct {
     Conv2d* vision_patch_embed;
     Parameter* vision_cls_token;
     Parameter* vision_pos_embed;
+    LayerNorm* vision_ln_pre;
     ModuleList* vision_blocks;
     LayerNorm* vision_norm;
     Linear* vision_proj;
@@ -141,6 +144,8 @@ static void clip_free(Module* module) {
 
     if (clip->vision_patch_embed)
         module_free((Module*)clip->vision_patch_embed);
+    if (clip->vision_ln_pre)
+        module_free((Module*)clip->vision_ln_pre);
     if (clip->vision_blocks)
         module_free((Module*)clip->vision_blocks);
     if (clip->vision_norm)
@@ -161,7 +166,8 @@ static void clip_free(Module* module) {
 }
 
 /**
- * Encode an image into the shared embedding space: patch embed, CLS+pos, blocks, norm, proj.
+ * Encode an image into the shared embedding space: patch embed, CLS+pos, ln_pre, blocks, then
+ * the post-norm CLS token through the projection. Returns [B, embed_dim].
  * @param module (Module*)
  * @param image (Tensor*)
  * @return (Tensor*)
@@ -172,25 +178,37 @@ Tensor* clip_encode_image(Module* module, Tensor* image) {
         return NULL;
 
     Tensor* patches = module_forward((Module*)clip->vision_patch_embed, image);
-    if (!patches)
+    if (!patches || patches->ndim != 4)
         return NULL;
 
     int batch   = patches->shape[0];
     int seq_len = clip->num_vision_patches;
     int dim     = clip->vision_dim;
+    if (patches->shape[1] != dim || patches->shape[2] * patches->shape[3] != seq_len)
+        return NULL;
 
-    int patch_shape[] = {batch, seq_len, dim};
-    patches           = tensor_reshape(patches, patch_shape, 3);
+    int flat_shape[] = {batch, dim, seq_len};
+    patches          = uop_reshape_to(patches, flat_shape, 3);
+    if (!patches)
+        return NULL;
+    patches = tensor_transpose(patches, 1, 2);
     if (!patches)
         return NULL;
 
-    Tensor* cls       = clip->vision_cls_token->tensor;
+    int cls_shape[] = {batch, 1, dim};
+    Tensor* cls     = tensor_expand(clip->vision_cls_token->tensor, cls_shape, 3);
+    if (!cls)
+        return NULL;
     Tensor* tensors[] = {cls, patches};
     Tensor* x         = tensor_concat(tensors, 2, 1);
     if (!x)
         return NULL;
 
     x = tensor_add(x, clip->vision_pos_embed->tensor);
+    if (!x)
+        return NULL;
+
+    x = module_forward((Module*)clip->vision_ln_pre, x);
     if (!x)
         return NULL;
 
@@ -207,25 +225,44 @@ Tensor* clip_encode_image(Module* module, Tensor* image) {
     if (!x)
         return NULL;
 
-    return module_forward((Module*)clip->vision_proj, x);
+    Tensor* pooled = zoo_first_token(x);
+    if (!pooled)
+        return NULL;
+    return module_forward((Module*)clip->vision_proj, pooled);
 }
 
 /**
- * Encode token ids into the shared embedding space: token+pos embed, blocks, norm, proj.
+ * Encode token ids into the shared embedding space; returns [B, embed_dim].
  * @param module (Module*)
  * @param text (Tensor*)
  * @return (Tensor*)
  */
 Tensor* clip_encode_text(Module* module, Tensor* text) {
     CLIPModel* clip = (CLIPModel*)module;
-    if (!clip || !text)
+    if (!clip || !text || text->ndim < 1 || text->ndim > 2)
         return NULL;
 
-    Tensor* x = module_forward((Module*)clip->text_tok_embed, text);
+    int seq_len = text->shape[text->ndim - 1];
+    int batch   = text->ndim == 2 ? text->shape[0] : 1;
+    if (seq_len <= 0 || seq_len > clip->text_pos_embed->tensor->shape[1]) {
+        LOG_ERROR("CLIP: text length %d exceeds context %d", seq_len,
+                  clip->text_pos_embed->tensor->shape[1]);
+        return NULL;
+    }
+
+    int tok_shape[] = {batch, seq_len};
+    Tensor* tokens  = uop_reshape_to(text, tok_shape, 2);
+    if (!tokens)
+        return NULL;
+
+    Tensor* x = module_forward((Module*)clip->text_tok_embed, tokens);
     if (!x)
         return NULL;
 
-    x = tensor_add(x, clip->text_pos_embed->tensor);
+    Tensor* pos = tensor_narrow(clip->text_pos_embed->tensor, 1, 0, seq_len);
+    if (!pos)
+        return NULL;
+    x = tensor_add(x, pos);
     if (!x)
         return NULL;
 
@@ -242,7 +279,38 @@ Tensor* clip_encode_text(Module* module, Tensor* text) {
     if (!x)
         return NULL;
 
-    return module_forward((Module*)clip->text_proj, x);
+    int idx_shape[]   = {batch};
+    TensorConfig icfg = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* eot_rows = tensor_empty(idx_shape, 1, &icfg);
+    if (!eot_rows)
+        return NULL;
+    float* rows = (float*)tensor_data_ptr(eot_rows);
+    if (!rows)
+        return NULL;
+    tensor_ensure_executed(text);
+    for (int b = 0; b < batch; b++) {
+        int best     = 0;
+        float best_v = tensor_get_float(text, (size_t)b * seq_len);
+        for (int t = 1; t < seq_len; t++) {
+            float v = tensor_get_float(text, (size_t)b * seq_len + t);
+            if (v > best_v) {
+                best_v = v;
+                best   = t;
+            }
+        }
+        rows[b] = (float)(b * seq_len + best);
+    }
+    eot_rows->is_executed = true;
+
+    int flat_shape[] = {batch * seq_len, clip->text_dim};
+    Tensor* flat     = uop_reshape_to(x, flat_shape, 2);
+    if (!flat)
+        return NULL;
+    Tensor* pooled = uop_gather(flat, eot_rows, 0);
+    if (!pooled)
+        return NULL;
+    return module_forward((Module*)clip->text_proj, pooled);
 }
 
 /**
@@ -271,35 +339,51 @@ Tensor* clip_contrastive_loss(Tensor* image_embeds, Tensor* text_embeds, float t
         return NULL;
 
     logits = tensor_mul(logits, scale);
-    if (!logits)
+    if (!logits || logits->ndim != 2 || logits->shape[0] != logits->shape[1])
         return NULL;
 
-    int n                    = logits->shape[0];
-    Tensor* log_softmax_rows = tensor_softmax(logits, 1);
-    Tensor* log_softmax_cols = tensor_softmax(logits, 0);
-    if (!log_softmax_rows || !log_softmax_cols)
+    int n                = logits->shape[0];
+    Tensor* softmax_rows = tensor_softmax(logits, 1);
+    Tensor* softmax_cols = tensor_softmax(logits, 0);
+    if (!softmax_rows || !softmax_cols)
         return NULL;
 
-    Tensor* loss_img = tensor_log(log_softmax_rows);
-    Tensor* loss_txt = tensor_log(log_softmax_cols);
-    if (!loss_img || !loss_txt)
+    Tensor* log_rows = tensor_log(softmax_rows);
+    Tensor* log_cols = tensor_log(softmax_cols);
+    if (!log_rows || !log_cols)
         return NULL;
 
-    Tensor* loss = tensor_add(loss_img, loss_txt);
-    if (!loss)
+    Tensor* log_sum = tensor_add(log_rows, log_cols);
+    if (!log_sum)
         return NULL;
 
-    loss = tensor_neg(loss);
-    if (!loss)
+    int eye_shape[]   = {n, n};
+    TensorConfig ecfg = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* eye = tensor_empty(eye_shape, 2, &ecfg);
+    if (!eye)
+        return NULL;
+    float* eye_data = (float*)tensor_data_ptr(eye);
+    if (!eye_data)
+        return NULL;
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++)
+            eye_data[(size_t)i * n + j] = i == j ? 1.0f : 0.0f;
+    eye->is_executed = true;
+
+    Tensor* diag = tensor_mul(log_sum, eye);
+    if (!diag)
         return NULL;
 
-    Tensor* mean_loss = tensor_mean(loss, -1, false);
-    if (!mean_loss)
+    Tensor* total = tensor_sum(diag, -1, false);
+    if (!total)
         return NULL;
 
     int result_shape[] = {1};
-    Tensor* half       = tensor_full(result_shape, 1, &tcfg, 0.5f / (float)n);
-    return tensor_mul(mean_loss, half);
+    Tensor* coef       = tensor_full(result_shape, 1, &tcfg, -0.5f / (float)n);
+    if (!coef)
+        return NULL;
+    return tensor_mul(total, coef);
 }
 
 /**
@@ -332,9 +416,8 @@ Module* cml_zoo_clip_create(CMLCLIPConfig* config, DType dtype, DeviceType devic
     clip->vision_layers      = config->vision_layers;
     clip->text_layers        = config->text_layers;
 
-    /* Vision encoder */
     clip->vision_patch_embed = nn_conv2d(3, config->vision_dim, config->patch_size,
-                                         config->patch_size, 0, 1, true, dtype, device);
+                                         config->patch_size, 0, 1, false, dtype, device);
 
     TensorConfig tcfg = {
         .dtype  = dtype,
@@ -351,6 +434,8 @@ Module* cml_zoo_clip_create(CMLCLIPConfig* config, DType dtype, DeviceType devic
     module_add_parameter((Module*)clip, vpos_t, "vision_pos_embed", true);
     clip->vision_pos_embed = module_get_parameter((Module*)clip, "vision_pos_embed");
 
+    clip->vision_ln_pre = nn_layernorm(config->vision_dim, 1e-5f, true, dtype, device);
+
     clip->vision_blocks = nn_module_list();
     for (int i = 0; i < config->vision_layers; i++)
         module_list_append(
@@ -360,7 +445,6 @@ Module* cml_zoo_clip_create(CMLCLIPConfig* config, DType dtype, DeviceType devic
     clip->vision_norm = nn_layernorm(config->vision_dim, 1e-5f, true, dtype, device);
     clip->vision_proj = nn_linear(config->vision_dim, config->embed_dim, dtype, device, false);
 
-    /* Text encoder */
     clip->text_tok_embed = nn_embedding(config->vocab_size, config->text_dim, -1, dtype, device);
 
     int tpos_shape[] = {1, config->max_text_len, config->text_dim};
@@ -376,11 +460,28 @@ Module* cml_zoo_clip_create(CMLCLIPConfig* config, DType dtype, DeviceType devic
     clip->text_norm = nn_layernorm(config->text_dim, 1e-5f, true, dtype, device);
     clip->text_proj = nn_linear(config->text_dim, config->embed_dim, dtype, device, false);
 
-    /* Learnable temperature */
     int scale_shape[] = {1};
     Tensor* scale_t   = tensor_full(scale_shape, 1, &tcfg, logf(1.0f / 0.07f));
     module_add_parameter((Module*)clip, scale_t, "logit_scale", true);
     clip->logit_scale = module_get_parameter((Module*)clip, "logit_scale");
+
+    if (!clip->vision_patch_embed || !clip->vision_cls_token || !clip->vision_pos_embed ||
+        !clip->vision_ln_pre || !clip->vision_blocks || !clip->vision_norm || !clip->vision_proj ||
+        !clip->text_tok_embed || !clip->text_pos_embed || !clip->text_blocks || !clip->text_norm ||
+        !clip->text_proj || clip->vision_blocks->num_modules != config->vision_layers ||
+        clip->text_blocks->num_modules != config->text_layers) {
+        module_free((Module*)clip);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)clip, (Module*)clip->vision_patch_embed, "vision_patch_embed");
+    zoo_adopt_params((Module*)clip, (Module*)clip->vision_ln_pre, "vision_ln_pre");
+    zoo_adopt_params((Module*)clip, (Module*)clip->vision_blocks, "vision_blocks");
+    zoo_adopt_params((Module*)clip, (Module*)clip->vision_norm, "vision_norm");
+    zoo_adopt_params((Module*)clip, (Module*)clip->vision_proj, "vision_proj");
+    zoo_adopt_params((Module*)clip, (Module*)clip->text_tok_embed, "text_tok_embed");
+    zoo_adopt_params((Module*)clip, (Module*)clip->text_blocks, "text_blocks");
+    zoo_adopt_params((Module*)clip, (Module*)clip->text_norm, "text_norm");
+    zoo_adopt_params((Module*)clip, (Module*)clip->text_proj, "text_proj");
 
     LOG_INFO("Created CLIP (vision: %dL/%dd/patch%d, text: %dL/%dd, embed=%d)",
              config->vision_layers, config->vision_dim, config->patch_size, config->text_layers,

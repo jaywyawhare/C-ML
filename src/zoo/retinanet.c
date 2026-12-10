@@ -88,9 +88,7 @@ typedef struct {
 } FPN;
 
 /**
- * Standalone module interface takes a single tensor, so it maps C5 -> P5.
- * The full top-down pyramid runs in retinanet_forward, which can see the
- * intermediate backbone stages.
+ * FPN module forward mapping C5 to P5; the full pyramid runs in retinanet_forward.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -161,6 +159,19 @@ static Module* create_fpn(int fpn_ch, DType dtype, DeviceType device) {
     fpn->extra_p6 = (Module*)nn_conv2d(2048, fpn_ch, 3, 2, 1, 1, true, dtype, device);
     fpn->extra_p7 = (Module*)nn_conv2d(fpn_ch, fpn_ch, 3, 2, 1, 1, true, dtype, device);
 
+    Module* parts[]          = {fpn->lateral3, fpn->lateral4, fpn->lateral5, fpn->smooth3,
+                                fpn->smooth4,  fpn->smooth5,  fpn->extra_p6, fpn->extra_p7};
+    const char* part_names[] = {"inner3", "inner4", "inner5", "layer3",
+                                "layer4", "layer5", "p6",     "p7"};
+    for (int i = 0; i < 8; i++) {
+        if (!parts[i]) {
+            module_free((Module*)fpn);
+            return NULL;
+        }
+    }
+    for (int i = 0; i < 8; i++)
+        zoo_adopt_params((Module*)fpn, parts[i], part_names[i]);
+
     return (Module*)fpn;
 }
 
@@ -230,7 +241,6 @@ static Tensor* retinanet_forward(Module* module, Tensor* input) {
     if (!c5)
         return NULL;
 
-    /* Top-down pathway, smoothing every pyramid level (P3, P4, P5). */
     Tensor* p5m = module_forward(fpn->lateral5, c5);
     if (!p5m)
         return NULL;
@@ -243,10 +253,6 @@ static Tensor* retinanet_forward(Module* module, Tensor* input) {
     Tensor* levels[3] = {module_forward(fpn->smooth3, p3m), module_forward(fpn->smooth4, p4m),
                          module_forward(fpn->smooth5, p5m)};
 
-    /* RetinaNet's classification subnet is shared across levels. Run it on each
-     * pyramid level, flatten the spatial dims to [B, A*num_classes, H*W], and
-     * concatenate across levels so every anchor over the whole pyramid is
-     * scored - not just the finest level P3 as before. */
     Tensor* flat[3];
     int ns[3][3];
     for (int l = 0; l < 3; l++) {
@@ -332,78 +338,34 @@ Module* cml_zoo_retinanet_create(const RetinaNetConfig* cfg, DType dtype, Device
     sequential_add(bb->backbone_stem, (Module*)nn_relu(false));
     sequential_add(bb->backbone_stem, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
 
-    bb->layer2 = nn_sequential();
-    for (int i = 0; i < 3; i++) {
-        int in_ch       = (i == 0) ? 64 : 256;
-        Sequential* blk = nn_sequential();
-        sequential_add(blk, (Module*)nn_conv2d(in_ch, 64, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(64, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk, (Module*)nn_conv2d(64, 64, 3, 1, 1, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(64, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk, (Module*)nn_conv2d(64, 256, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(256, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(bb->layer2, (Module*)blk);
+    bb->layer2 = (Sequential*)zoo_bottleneck_stage(3, 64, 64, 256, 1, dtype, device);
+    bb->layer3 = (Sequential*)zoo_bottleneck_stage(4, 256, 128, 512, 2, dtype, device);
+    bb->layer4 = (Sequential*)zoo_bottleneck_stage(6, 512, 256, 1024, 2, dtype, device);
+    bb->layer5 = (Sequential*)zoo_bottleneck_stage(3, 1024, 512, 2048, 2, dtype, device);
+    if (!bb->backbone_stem || !bb->layer2 || !bb->layer3 || !bb->layer4 || !bb->layer5) {
+        module_free((Module*)bb);
+        cml_free(net);
+        return NULL;
     }
-
-    bb->layer3 = nn_sequential();
-    for (int i = 0; i < 4; i++) {
-        int in_ch       = (i == 0) ? 256 : 512;
-        int stride      = (i == 0) ? 2 : 1;
-        Sequential* blk = nn_sequential();
-        sequential_add(blk, (Module*)nn_conv2d(in_ch, 128, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(128, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk, (Module*)nn_conv2d(128, 128, 3, stride, 1, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(128, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk, (Module*)nn_conv2d(128, 512, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(512, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(bb->layer3, (Module*)blk);
-    }
-
-    bb->layer4 = nn_sequential();
-    for (int i = 0; i < 6; i++) {
-        int in_ch       = (i == 0) ? 512 : 1024;
-        int stride      = (i == 0) ? 2 : 1;
-        Sequential* blk = nn_sequential();
-        sequential_add(blk, (Module*)nn_conv2d(in_ch, 256, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(256, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk, (Module*)nn_conv2d(256, 256, 3, stride, 1, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(256, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk, (Module*)nn_conv2d(256, 1024, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(1024, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(bb->layer4, (Module*)blk);
-    }
-
-    bb->layer5 = nn_sequential();
-    for (int i = 0; i < 3; i++) {
-        int in_ch       = (i == 0) ? 1024 : 2048;
-        int stride      = (i == 0) ? 2 : 1;
-        Sequential* blk = nn_sequential();
-        sequential_add(blk, (Module*)nn_conv2d(in_ch, 512, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(512, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk, (Module*)nn_conv2d(512, 512, 3, stride, 1, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(512, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(blk, (Module*)nn_conv2d(512, 2048, 1, 1, 0, 1, false, dtype, device));
-        sequential_add(blk, (Module*)nn_batchnorm2d(2048, 1e-5f, 0.1f, true, true, dtype, device));
-        sequential_add(blk, (Module*)nn_relu(false));
-        sequential_add(bb->layer5, (Module*)blk);
-    }
+    zoo_adopt_params((Module*)bb, (Module*)bb->backbone_stem, "stem");
+    zoo_adopt_params((Module*)bb, (Module*)bb->layer2, "layer1");
+    zoo_adopt_params((Module*)bb, (Module*)bb->layer3, "layer2");
+    zoo_adopt_params((Module*)bb, (Module*)bb->layer4, "layer3");
+    zoo_adopt_params((Module*)bb, (Module*)bb->layer5, "layer4");
 
     net->backbone = (Module*)bb;
     net->fpn      = create_fpn(c.fpn_channels, dtype, device);
     net->cls_subnet =
         create_subnet(c.fpn_channels, 4, c.num_classes * c.num_anchors, dtype, device);
     net->box_subnet = create_subnet(c.fpn_channels, 4, 4 * c.num_anchors, dtype, device);
+    if (!net->fpn || !net->cls_subnet || !net->box_subnet) {
+        module_free((Module*)net);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)net, net->backbone, "backbone");
+    zoo_adopt_params((Module*)net, net->fpn, "fpn");
+    zoo_adopt_params((Module*)net, net->cls_subnet, "classification_head");
+    zoo_adopt_params((Module*)net, net->box_subnet, "regression_head");
 
     LOG_INFO("Created RetinaNet (%d classes, %d anchors, FPN %d)", c.num_classes, c.num_anchors,
              c.fpn_channels);

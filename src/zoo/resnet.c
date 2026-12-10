@@ -1,13 +1,11 @@
 #include "zoo/resnet.h"
+#include "zoo/zoo.h"
 #include "nn/layers.h"
 #include "autograd/forward_ops.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include "alloc/cml_allocator.h"
 
-/* Residual block: y = relu(conv(x) + (downsample ? downsample(x) : x)).
- * Both the basic and bottleneck variants are this shape; only the conv stack
- * inside differs. */
 typedef struct {
     Module base;
     Sequential* conv;
@@ -87,6 +85,10 @@ static ResidualBlock* residual_block_new(const char* name, int in_channels, int 
     block->downsample = NULL;
     if (in_channels != out_channels || stride != 1) {
         block->downsample = nn_sequential();
+        if (!block->downsample) {
+            module_free((Module*)block);
+            return NULL;
+        }
         sequential_add(block->downsample, (Module*)nn_conv2d(in_channels, out_channels, 1, stride,
                                                              0, 1, false, dtype, device));
         sequential_add(block->downsample, (Module*)nn_batchnorm2d(out_channels, 1e-5f, 0.1f, true,
@@ -94,6 +96,18 @@ static ResidualBlock* residual_block_new(const char* name, int in_channels, int 
     }
 
     return block;
+}
+
+/**
+ * Expose the residual block's conv stack and shortcut parameters on the block itself.
+ * @param block (ResidualBlock*)
+ * @return (Module*)
+ */
+static Module* residual_block_finish(ResidualBlock* block) {
+    zoo_adopt_params((Module*)block, (Module*)block->conv, "conv");
+    if (block->downsample)
+        zoo_adopt_params((Module*)block, (Module*)block->downsample, "downsample");
+    return (Module*)block;
 }
 
 /**
@@ -130,7 +144,7 @@ static Module* create_bottleneck(int in_channels, int mid_channels, int out_chan
     sequential_add(block->conv,
                    (Module*)nn_batchnorm2d(out_channels, 1e-5f, 0.1f, true, true, dtype, device));
 
-    return (Module*)block;
+    return residual_block_finish(block);
 }
 
 /**
@@ -159,7 +173,7 @@ static Module* create_basic_block(int in_channels, int out_channels, int stride,
     sequential_add(block->conv,
                    (Module*)nn_batchnorm2d(out_channels, 1e-5f, 0.1f, true, true, dtype, device));
 
-    return (Module*)block;
+    return residual_block_finish(block);
 }
 
 /**
@@ -173,9 +187,8 @@ static Module* create_basic_block(int in_channels, int out_channels, int stride,
  * @param device (DeviceType)
  * @return (Module*)
  */
-static Module* build_bottleneck_stage(int num_blocks, int in_channels, int mid_channels,
-                                      int out_channels, int stride, DType dtype,
-                                      DeviceType device) {
+Module* zoo_bottleneck_stage(int num_blocks, int in_channels, int mid_channels, int out_channels,
+                             int stride, DType dtype, DeviceType device) {
     Sequential* stage = nn_sequential();
     if (!stage)
         return NULL;
@@ -232,10 +245,10 @@ Module* cml_zoo_resnet50_create(int num_classes, DType dtype, DeviceType device)
     sequential_add(model, (Module*)nn_relu(false));
     sequential_add(model, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
 
-    sequential_add(model, build_bottleneck_stage(3, 64, 64, 256, 1, dtype, device));
-    sequential_add(model, build_bottleneck_stage(4, 256, 128, 512, 2, dtype, device));
-    sequential_add(model, build_bottleneck_stage(6, 512, 256, 1024, 2, dtype, device));
-    sequential_add(model, build_bottleneck_stage(3, 1024, 512, 2048, 2, dtype, device));
+    sequential_add(model, zoo_bottleneck_stage(3, 64, 64, 256, 1, dtype, device));
+    sequential_add(model, zoo_bottleneck_stage(4, 256, 128, 512, 2, dtype, device));
+    sequential_add(model, zoo_bottleneck_stage(6, 512, 256, 1024, 2, dtype, device));
+    sequential_add(model, zoo_bottleneck_stage(3, 1024, 512, 2048, 2, dtype, device));
 
     sequential_add(model, (Module*)nn_adaptive_avgpool2d(1, 1));
     sequential_add(model, (Module*)nn_flatten(1, -1));

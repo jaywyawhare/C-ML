@@ -8,12 +8,12 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Config for BERT-Tiny: 4 layers, 2 heads, hidden 128, intermediate 512.
+ * Config for BERT-Tiny: 2 layers, 2 heads, hidden 128, intermediate 512.
  * @return (BERTConfig)
  */
 BERTConfig cml_zoo_bert_config_tiny(void) {
     return (BERTConfig){.vocab_size        = 30522,
-                        .n_layer           = 4,
+                        .n_layer           = 2,
                         .n_head            = 2,
                         .hidden_size       = 128,
                         .intermediate_size = 512,
@@ -168,10 +168,19 @@ static Module* create_bert_block(int hidden_size, int n_head, int intermediate_s
 
     block->mlp_norm = nn_layernorm(hidden_size, 1e-12f, true, dtype, device);
 
-    /* GPT-2-style residual init keeps deep stacks from exploding. */
+    if (!block->attn || !block->attn_norm || !block->mlp || !block->mlp_norm) {
+        module_free((Module*)block);
+        return NULL;
+    }
+
     float scale = zoo_residual_scale(n_layer);
     zoo_scale_param(mlp_proj ? mlp_proj->weight : NULL, scale);
     zoo_scale_param(block->attn ? block->attn->W_o : NULL, scale);
+
+    zoo_adopt_params((Module*)block, (Module*)block->attn, "attention");
+    zoo_adopt_params((Module*)block, (Module*)block->attn_norm, "attention_norm");
+    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
+    zoo_adopt_params((Module*)block, (Module*)block->mlp_norm, "output_norm");
 
     return (Module*)block;
 }
@@ -189,7 +198,8 @@ typedef struct {
 } BERTModel;
 
 /**
- * Forward: token embeddings + norm, run the encoder stack, then the pooler projection.
+ * Forward: token + position + segment-0 embeddings and norm, the encoder stack, then the
+ * pooler (tanh(dense(h_CLS))).
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -199,7 +209,35 @@ static Tensor* bert_forward(Module* module, Tensor* input) {
     if (!bert || !input)
         return NULL;
 
+    int seq_len = input->shape[input->ndim - 1];
+    if (seq_len > bert->pos_emb->num_embeddings) {
+        LOG_ERROR("BERT: sequence length %d exceeds max position %d", seq_len,
+                  bert->pos_emb->num_embeddings);
+        return NULL;
+    }
+
     Tensor* x = module_forward((Module*)bert->tok_emb, input);
+    if (!x)
+        return NULL;
+
+    Tensor* pos_ids = zoo_position_ids(0, seq_len);
+    Tensor* seg_ids = zoo_position_ids(0, seq_len);
+    if (!pos_ids || !seg_ids)
+        return NULL;
+    float* seg_data = (float*)tensor_data_ptr(seg_ids);
+    if (!seg_data)
+        return NULL;
+    for (int i = 0; i < seq_len; i++)
+        seg_data[i] = 0.0f;
+
+    Tensor* pos = module_forward((Module*)bert->pos_emb, pos_ids);
+    Tensor* seg = module_forward((Module*)bert->seg_emb, seg_ids);
+    if (!pos || !seg)
+        return NULL;
+    x = tensor_add(x, pos);
+    if (!x)
+        return NULL;
+    x = tensor_add(x, seg);
     if (!x)
         return NULL;
 
@@ -216,7 +254,13 @@ static Tensor* bert_forward(Module* module, Tensor* input) {
             return NULL;
     }
 
-    return module_forward((Module*)bert->pooler, x);
+    Tensor* cls = zoo_first_token(x);
+    if (!cls)
+        return NULL;
+    Tensor* pooled = module_forward((Module*)bert->pooler, cls);
+    if (!pooled)
+        return NULL;
+    return tensor_tanh(pooled);
 }
 
 /**
@@ -278,6 +322,18 @@ Module* cml_zoo_bert_create(BERTConfig* config, DType dtype, DeviceType device) 
                                                            config->n_layer, dtype, device));
 
     bert->pooler = nn_linear(config->hidden_size, config->hidden_size, dtype, device, true);
+
+    if (!bert->tok_emb || !bert->pos_emb || !bert->seg_emb || !bert->emb_norm || !bert->layers ||
+        !bert->pooler || bert->layers->num_modules != config->n_layer) {
+        module_free((Module*)bert);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)bert, (Module*)bert->tok_emb, "word_embeddings");
+    zoo_adopt_params((Module*)bert, (Module*)bert->pos_emb, "position_embeddings");
+    zoo_adopt_params((Module*)bert, (Module*)bert->seg_emb, "token_type_embeddings");
+    zoo_adopt_params((Module*)bert, (Module*)bert->emb_norm, "embeddings_norm");
+    zoo_adopt_params((Module*)bert, (Module*)bert->layers, "encoder");
+    zoo_adopt_params((Module*)bert, (Module*)bert->pooler, "pooler");
 
     LOG_INFO("Created BERT (%d layers, %d hidden, %d heads, %d vocab)", config->n_layer,
              config->hidden_size, config->n_head, config->vocab_size);

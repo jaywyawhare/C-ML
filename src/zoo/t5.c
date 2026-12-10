@@ -42,9 +42,7 @@ static int t5_rel_bucket(int rel, bool bidirectional, int num_buckets, int max_d
 }
 
 /**
- * Build the [1, H, Sq, Sk] additive attention bias by gathering from the
- * flattened [H*num_buckets] parameter with precomputed bucket indices - the
- * gather keeps the graph differentiable so rel_bias trains.
+ * Build the [1, H, Sq, Sk] relative attention bias by gathering from rel_bias.
  * @param rel_bias (Parameter*)
  * @param n_head (int)
  * @param num_buckets (int)
@@ -148,8 +146,6 @@ T5Config cml_zoo_t5_config_large(void) {
                       .max_position = 512,
                       .num_buckets  = 32};
 }
-
-/* T5 encoder block (pre-norm, ReLU MLP) */
 
 typedef struct {
     Module base;
@@ -268,15 +264,21 @@ static Module* create_t5_enc_block(int d_model, int n_head, int d_ff, int num_bu
     module_add_parameter((Module*)block, bias_t, "rel_pos_bias", true);
     block->rel_bias = module_get_parameter((Module*)block, "rel_pos_bias");
 
-    /* GPT-2-style residual init keeps deep stacks from exploding. */
     float scale = zoo_residual_scale(n_layer);
     zoo_scale_param(mlp_proj ? mlp_proj->weight : NULL, scale);
     zoo_scale_param(block->self_attn ? block->self_attn->W_o : NULL, scale);
 
+    if (!block->norm1 || !block->self_attn || !block->norm2 || !block->mlp || !block->rel_bias) {
+        module_free((Module*)block);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)block, (Module*)block->norm1, "norm1");
+    zoo_adopt_params((Module*)block, (Module*)block->self_attn, "self_attn");
+    zoo_adopt_params((Module*)block, (Module*)block->norm2, "norm2");
+    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
+
     return (Module*)block;
 }
-
-/* T5 decoder block (pre-norm, self-attn + cross-attn + MLP) */
 
 typedef struct {
     Module base;
@@ -302,15 +304,18 @@ static Tensor* t5_dec_self_attn(T5DecoderBlock* block, Tensor* input) {
     if (!normed)
         return NULL;
 
-    /* Causal (unidirectional) buckets for decoder self-attention. */
     int seq = input->ndim == 3 ? input->shape[1] : input->shape[0];
     Tensor* bias =
         t5_build_rel_bias(block->self_rel_bias, block->n_head, block->num_buckets, seq, seq, false);
     if (bias && input->ndim == 3)
         bias = t5_batch_bias(bias, input->shape[0]);
 
+    Tensor* mask = nn_causal_mask(seq, seq);
+    if (!mask)
+        return NULL;
+
     Tensor* self_out =
-        multihead_attention_forward_bias(block->self_attn, normed, normed, normed, NULL, bias);
+        multihead_attention_forward_bias(block->self_attn, normed, normed, normed, mask, bias);
     if (!self_out)
         return NULL;
 
@@ -444,16 +449,25 @@ static Module* create_t5_dec_block(int d_model, int n_head, int d_ff, int num_bu
     module_add_parameter((Module*)block, bias_t, "self_rel_pos_bias", true);
     block->self_rel_bias = module_get_parameter((Module*)block, "self_rel_pos_bias");
 
-    /* GPT-2-style residual init keeps deep stacks from exploding. */
     float scale = zoo_residual_scale(n_layer);
     zoo_scale_param(mlp_proj ? mlp_proj->weight : NULL, scale);
     zoo_scale_param(block->self_attn ? block->self_attn->W_o : NULL, scale);
     zoo_scale_param(block->cross_attn ? block->cross_attn->W_o : NULL, scale);
 
+    if (!block->norm1 || !block->self_attn || !block->norm2 || !block->cross_attn ||
+        !block->norm3 || !block->mlp || !block->self_rel_bias) {
+        module_free((Module*)block);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)block, (Module*)block->norm1, "norm1");
+    zoo_adopt_params((Module*)block, (Module*)block->self_attn, "self_attn");
+    zoo_adopt_params((Module*)block, (Module*)block->norm2, "norm2");
+    zoo_adopt_params((Module*)block, (Module*)block->cross_attn, "cross_attn");
+    zoo_adopt_params((Module*)block, (Module*)block->norm3, "norm3");
+    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
+
     return (Module*)block;
 }
-
-/* T5 model */
 
 typedef struct {
     Module base;
@@ -602,6 +616,19 @@ Module* cml_zoo_t5_create(T5Config* config, DType dtype, DeviceType device) {
     t5->dec_norm = nn_layernorm(config->d_model, 1e-6f, true, dtype, device);
 
     t5->lm_head = nn_linear(config->d_model, config->vocab_size, dtype, device, false);
+
+    if (!t5->shared_embed || !t5->enc_blocks || !t5->enc_norm || !t5->dec_blocks || !t5->dec_norm ||
+        !t5->lm_head || t5->enc_blocks->num_modules != config->n_layer ||
+        t5->dec_blocks->num_modules != config->n_layer) {
+        module_free((Module*)t5);
+        return NULL;
+    }
+    zoo_adopt_params((Module*)t5, (Module*)t5->shared_embed, "shared");
+    zoo_adopt_params((Module*)t5, (Module*)t5->enc_blocks, "encoder");
+    zoo_adopt_params((Module*)t5, (Module*)t5->enc_norm, "encoder_norm");
+    zoo_adopt_params((Module*)t5, (Module*)t5->dec_blocks, "decoder");
+    zoo_adopt_params((Module*)t5, (Module*)t5->dec_norm, "decoder_norm");
+    zoo_adopt_params((Module*)t5, (Module*)t5->lm_head, "lm_head");
 
     LOG_INFO("Created T5 (%d layers, %d hidden, %d heads, %d vocab)", config->n_layer,
              config->d_model, config->n_head, config->vocab_size);
