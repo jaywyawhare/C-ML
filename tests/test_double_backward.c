@@ -1,13 +1,3 @@
-/* Double-backward coverage (tensor_backward create_graph=true).
- *
- * Under the graph engine the published gradients are lazy UOP nodes, so a
- * second backward can differentiate the gradient itself. A silent break here
- * would be invisible to first-order suites: every check below differentiates
- * the *gradient of the loss*, not the loss, and each analytic value is
- * cross-checked against a central finite difference of the full two-level
- * procedure (forward -> backward -> penalty on the grad -> backward again),
- * so the test cannot drift with the implementation.
- */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +15,6 @@ static void fill_tensor(Tensor* t, const float* xs, size_t n) {
     memcpy(tensor_data_ptr(t), xs, sizeof(float) * n);
 }
 
-/* ── quad: f(x) = sum(x*x) ─────────────────────────────────────────────── */
 /**
  * dpenalty/dx where penalty(x) = sum((df/dx)^2) = 4*sum(x^2) → exactly 8x.
  * @return (int)
@@ -167,7 +156,6 @@ static int test_quad_double_grad_finite_diff(void) {
     return 1;
 }
 
-/* ── matmul: h = x@w, loss = sum(h*h) ──────────────────────────────────── */
 /**
  * Exercises double differentiation through the MATMUL/TRANSPOSE/ADD VJPs.
  * @param xs (const float*)
@@ -263,11 +251,7 @@ static int test_matmul_double_grad_finite_diff(void) {
 }
 
 /**
- * Double-differentiate a composite VJP: quick-gelu's derivative contains a
- * sigmoid, and its VJP chain contains SUB/MUL composites. Under strict mode
- * any composite without a direct VJP rule would fail the second pass, so
- * this also proves the backward-subgraph composite rules are complete for
- * this chain.
+ * Double-differentiate a quick-gelu penalty through its composite VJP chain.
  * @param xs (const float*)
  * @param n (int)
  * @return (float)
@@ -358,9 +342,7 @@ static int test_composite_vjp_double_grad(void) {
 }
 
 /**
- * Without create_graph the published grad stays a plain result: it must NOT
- * be marked differentiable (a second backward over it would silently track
- * nothing, which is exactly the ambiguity this flag exists to control).
+ * Without create_graph the published grad must not be marked differentiable.
  * @return (int)
  */
 static int test_no_create_graph_grad_inert(void) {
@@ -388,21 +370,10 @@ static int test_no_create_graph_grad_inert(void) {
 int main(void) {
     printf("double-backward (create_graph):\n");
 
-    /* create_graph needs the graph engine: under GRAD_MODE=eager, gradients are
-     * plain data with nothing left to differentiate, so tensor_backward warns and
-     * ignores the flag (autograd.c). Reporting the four second-order cases as
-     * FAIL there was a misleading signal -- it is a documented engine property, not
-     * a defect -- and it meant this suite could not be run under eager at all.
-     * Skipping them keeps the run honest in both modes; the first-order
-     * expectation below still applies and is checked either way. */
-    if (!cml_autodiff_use_graph()) {
-        printf("  (skipping 4 create_graph cases: unsupported by the eager engine)\n");
-    } else {
-        TEST(quad_double_grad_exact);
-        TEST(quad_double_grad_finite_diff);
-        TEST(matmul_double_grad_finite_diff);
-        TEST(composite_vjp_double_grad);
-    }
+    TEST(quad_double_grad_exact);
+    TEST(quad_double_grad_finite_diff);
+    TEST(matmul_double_grad_finite_diff);
+    TEST(composite_vjp_double_grad);
 
     TEST(no_create_graph_grad_inert);
     return TEST_SUMMARY();

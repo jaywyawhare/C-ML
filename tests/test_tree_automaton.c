@@ -10,24 +10,21 @@
 #include "ops/uops.h"
 #include "alloc/cml_allocator.h"
 
-static struct IRNode* make_node(UOpType type, const char* output, const char** inputs,
-                                int num_inputs) {
+static struct IRNode* make_node(UOpType type, struct IRNode** srcs, int num_inputs) {
     struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
     node->type          = type;
-    node->output_name   = cml_strdup(output);
     node->num_inputs    = num_inputs;
     if (num_inputs > 0) {
-        node->input_names = cml_malloc((size_t)num_inputs * sizeof(char*));
+        node->input_nodes = cml_malloc((size_t)num_inputs * sizeof(struct IRNode*));
         for (int i = 0; i < num_inputs; i++)
-            node->input_names[i] = cml_strdup(inputs[i]);
+            node->input_nodes[i] = srcs[i];
     }
     return node;
 }
 
-static struct IRNode* make_fill_node(const char* output, float value) {
+static struct IRNode* make_fill_node(float value) {
     struct IRNode* node   = cml_calloc(1, sizeof(struct IRNode));
     node->type            = UOP_FILL;
-    node->output_name     = cml_strdup(output);
     node->num_inputs      = 0;
     node->output_ndim     = 1;
     node->output_shape    = cml_malloc(sizeof(int));
@@ -58,12 +55,7 @@ static void free_graph_nodes(struct CMLGraph* g) {
     struct IRNode* n = g->head;
     while (n) {
         struct IRNode* next = n->next;
-        if (n->input_names) {
-            for (int i = 0; i < n->num_inputs; i++)
-                cml_free(n->input_names[i]);
-            cml_free(n->input_names);
-        }
-        cml_free(n->output_name);
+        cml_free(n->input_nodes);
         cml_free(n->output_shape);
         if (n->params) {
             if (n->type == UOP_FILL) {
@@ -122,10 +114,10 @@ static void test_mul_by_one(void) {
     struct CMLGraph graph;
     memset(&graph, 0, sizeof(graph));
 
-    struct IRNode* x         = make_fill_node("x", 42.0f);
-    struct IRNode* one       = make_fill_node("one", 1.0f);
-    const char* mul_inputs[] = {"x", "one"};
-    struct IRNode* mul       = make_node(UOP_MUL, "result", mul_inputs, 2);
+    struct IRNode* x            = make_fill_node(42.0f);
+    struct IRNode* one          = make_fill_node(1.0f);
+    struct IRNode* mul_inputs[] = {x, one};
+    struct IRNode* mul          = make_node(UOP_MUL, mul_inputs, 2);
 
     graph_append(&graph, x);
     graph_append(&graph, one);
@@ -151,10 +143,10 @@ static void test_add_zero(void) {
     struct CMLGraph graph;
     memset(&graph, 0, sizeof(graph));
 
-    struct IRNode* x         = make_fill_node("x", 7.0f);
-    struct IRNode* zero      = make_fill_node("zero", 0.0f);
-    const char* add_inputs[] = {"x", "zero"};
-    struct IRNode* add       = make_node(UOP_ADD, "result", add_inputs, 2);
+    struct IRNode* x            = make_fill_node(7.0f);
+    struct IRNode* zero         = make_fill_node(0.0f);
+    struct IRNode* add_inputs[] = {x, zero};
+    struct IRNode* add          = make_node(UOP_ADD, add_inputs, 2);
 
     graph_append(&graph, x);
     graph_append(&graph, zero);
@@ -180,10 +172,10 @@ static void test_constant_fold(void) {
     struct CMLGraph graph;
     memset(&graph, 0, sizeof(graph));
 
-    struct IRNode* a         = make_fill_node("a", 3.0f);
-    struct IRNode* b         = make_fill_node("b", 4.0f);
-    const char* add_inputs[] = {"a", "b"};
-    struct IRNode* add       = make_node(UOP_ADD, "result", add_inputs, 2);
+    struct IRNode* a            = make_fill_node(3.0f);
+    struct IRNode* b            = make_fill_node(4.0f);
+    struct IRNode* add_inputs[] = {a, b};
+    struct IRNode* add          = make_node(UOP_ADD, add_inputs, 2);
 
     graph_append(&graph, a);
     graph_append(&graph, b);
@@ -192,7 +184,6 @@ static void test_constant_fold(void) {
     int rewrites = cml_automaton_rewrite(aut, &graph);
     REQUIRE(rewrites > 0);
 
-    /* After constant folding, the ADD should be replaced by FILL(7) */
     struct IRNode* n  = graph.head;
     bool found_folded = false;
     while (n) {
@@ -225,11 +216,11 @@ static void test_neg_neg(void) {
     struct CMLGraph graph;
     memset(&graph, 0, sizeof(graph));
 
-    struct IRNode* x          = make_fill_node("x", 5.0f);
-    const char* neg1_inputs[] = {"x"};
-    struct IRNode* neg1       = make_node(UOP_NEG, "neg1", neg1_inputs, 1);
-    const char* neg2_inputs[] = {"neg1"};
-    struct IRNode* neg2       = make_node(UOP_NEG, "neg2", neg2_inputs, 1);
+    struct IRNode* x             = make_fill_node(5.0f);
+    struct IRNode* neg1_inputs[] = {x};
+    struct IRNode* neg1          = make_node(UOP_NEG, neg1_inputs, 1);
+    struct IRNode* neg2_inputs[] = {neg1};
+    struct IRNode* neg2          = make_node(UOP_NEG, neg2_inputs, 1);
 
     graph_append(&graph, x);
     graph_append(&graph, neg1);
@@ -255,15 +246,14 @@ static void test_fixpoint_convergence(void) {
     struct CMLGraph graph;
     memset(&graph, 0, sizeof(graph));
 
-    /* neg(neg(x)) + 0 should reduce to x in multiple passes */
-    struct IRNode* x          = make_fill_node("x", 9.0f);
-    const char* neg1_inputs[] = {"x"};
-    struct IRNode* neg1       = make_node(UOP_NEG, "neg1", neg1_inputs, 1);
-    const char* neg2_inputs[] = {"neg1"};
-    struct IRNode* neg2       = make_node(UOP_NEG, "neg2", neg2_inputs, 1);
-    struct IRNode* zero       = make_fill_node("zero", 0.0f);
-    const char* add_inputs[]  = {"neg2", "zero"};
-    struct IRNode* add        = make_node(UOP_ADD, "result", add_inputs, 2);
+    struct IRNode* x             = make_fill_node(9.0f);
+    struct IRNode* neg1_inputs[] = {x};
+    struct IRNode* neg1          = make_node(UOP_NEG, neg1_inputs, 1);
+    struct IRNode* neg2_inputs[] = {neg1};
+    struct IRNode* neg2          = make_node(UOP_NEG, neg2_inputs, 1);
+    struct IRNode* zero          = make_fill_node(0.0f);
+    struct IRNode* add_inputs[]  = {neg2, zero};
+    struct IRNode* add           = make_node(UOP_ADD, add_inputs, 2);
 
     graph_append(&graph, x);
     graph_append(&graph, neg1);
@@ -305,26 +295,19 @@ static void bench_automaton_vs_linear(void) {
     CMLAutomaton* aut       = cml_automaton_compile(reg);
     REQUIRE(aut != NULL);
 
-    /* Build a graph with many nodes that won't match (worst case for linear) */
     int graph_size = 500;
 
-    /* Benchmark automaton */
     {
         struct CMLGraph graph;
         memset(&graph, 0, sizeof(graph));
 
-        for (int i = 0; i < graph_size; i++) {
-            char name[32];
-            snprintf(name, sizeof(name), "n%d", i);
-            struct IRNode* node = make_fill_node(name, (float)i);
-            graph_append(&graph, node);
-        }
+        for (int i = 0; i < graph_size; i++)
+            graph_append(&graph, make_fill_node((float)i));
 
-        /* Add some matchable patterns */
-        struct IRNode* one = make_fill_node("bench_one", 1.0f);
+        struct IRNode* one = make_fill_node(1.0f);
         graph_append(&graph, one);
-        const char* mul_inputs[] = {"n0", "bench_one"};
-        struct IRNode* mul       = make_node(UOP_MUL, "bench_mul", mul_inputs, 2);
+        struct IRNode* mul_inputs[] = {graph.head, one};
+        struct IRNode* mul          = make_node(UOP_MUL, mul_inputs, 2);
         graph_append(&graph, mul);
 
         clock_t start       = clock();
@@ -336,22 +319,17 @@ static void bench_automaton_vs_linear(void) {
         free_graph_nodes(&graph);
     }
 
-    /* Benchmark linear */
     {
         struct CMLGraph graph;
         memset(&graph, 0, sizeof(graph));
 
-        for (int i = 0; i < graph_size; i++) {
-            char name[32];
-            snprintf(name, sizeof(name), "m%d", i);
-            struct IRNode* node = make_fill_node(name, (float)i);
-            graph_append(&graph, node);
-        }
+        for (int i = 0; i < graph_size; i++)
+            graph_append(&graph, make_fill_node((float)i));
 
-        struct IRNode* one = make_fill_node("lin_one", 1.0f);
+        struct IRNode* one = make_fill_node(1.0f);
         graph_append(&graph, one);
-        const char* mul_inputs[] = {"m0", "lin_one"};
-        struct IRNode* mul       = make_node(UOP_MUL, "lin_mul", mul_inputs, 2);
+        struct IRNode* mul_inputs[] = {graph.head, one};
+        struct IRNode* mul          = make_node(UOP_MUL, mul_inputs, 2);
         graph_append(&graph, mul);
 
         clock_t start    = clock();

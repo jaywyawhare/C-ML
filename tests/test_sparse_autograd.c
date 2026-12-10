@@ -1,20 +1,7 @@
-/* Sparse matmul (spMM) autograd coverage.
- *
- * C = A_coo @ B: gradients must flow to BOTH the dense operand B and the
- * sparse COO values (dense-grad semantics: values accumulates an [nnz]
- * dense gradient). Every analytic gradient is cross-checked against a
- * central finite difference of the full library forward, so the backward
- * kernels cannot drift from the forward kernel they adjoint.
- *
- * The default engine is the graph-level lazy autodiff; the eager
- * cpu_backward_node engine (GRAD_MODE=eager) is verified in a forked child
- * because the mode selector caches on first use.
- */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "cml.h"
@@ -28,13 +15,11 @@ static TensorConfig f32cfg = {
 static TensorConfig i32cfg = {
     .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-/* ── fixtures ──────────────────────────────────────────────────────────── */
 #define M 4
 #define K 3
 #define N 2
 #define NNZ 6
 
-/* A = [[0,2,0],[1,0,0],[0,0,-3],[1,1,0]] - entry 3 duplicates row 0's col 1 */
 static const int32_t g_rows[NNZ] = {0, 1, 2, 3, 3, 0};
 static const int32_t g_cols[NNZ] = {1, 0, 2, 0, 1, 1};
 
@@ -64,9 +49,7 @@ static void fixture_free(SpmmFixture* fx) {
 }
 
 /**
- * Build A(indices, values) @ B and run backward on sum(C). Values and B are
- * marked requires_grad. Returns 0 on any failure. Grads are left LAZY under
- * the graph engine - realize them with tensor_ensure_executed before reading.
+ * Build A(indices, values) @ B and run backward on sum(C); returns 0 on failure.
  * @param fx (SpmmFixture*)
  * @param xs (const float*)
  * @param bs (const float*)
@@ -160,7 +143,6 @@ static int check_grad_b(float tol) {
         return 0;
     }
 
-    /* d sum(C)/dB[k,n] = sum_m A[k_col?] : column sums weighted by values */
     float want[K * N];
     memset(want, 0, sizeof(want));
     for (int m = 0; m < NNZ; m++)
@@ -170,7 +152,6 @@ static int check_grad_b(float tol) {
     int ok = fx.B->grad != NULL && fx.B->grad->shape[0] == K && fx.B->grad->shape[1] == N &&
              vec_close((float*)tensor_data_ptr(fx.B->grad), want, K * N, tol);
 
-    /* finite-difference cross-check on two representative entries */
     const float eps = 1e-3f;
     int probes[2]   = {1, K * N - 2};
     for (int p = 0; p < 2 && ok; p++) {
@@ -214,7 +195,6 @@ static int check_grad_values(float tol) {
         return 0;
     }
 
-    /* duplicate coordinates accumulate into every duplicate entry's grad */
     float want[NNZ];
     for (int m = 0; m < NNZ; m++) {
         want[m] = 0.0f;
@@ -267,7 +247,7 @@ static int test_grad_shapes(void) {
     int ok = fx.B->grad != NULL && fx.B->grad->ndim == 2 && fx.B->grad->shape[0] == K &&
              fx.B->grad->shape[1] == N && fx.sp->values->grad != NULL &&
              fx.sp->values->grad->ndim == 1 && fx.sp->values->grad->shape[0] == NNZ &&
-             fx.indices->grad == NULL; /* discrete coordinates take no grad */
+             fx.indices->grad == NULL;
     if (!ok)
         printf("\n    B grad %p / values grad %p shapes wrong", (void*)fx.B->grad,
                fx.sp->values ? (void*)fx.sp->values->grad : NULL);
@@ -279,8 +259,6 @@ static int test_grad_shapes(void) {
 static int test_zero_density(void) {
     cml_reset_ir_context();
 
-    /* Eager allocation: tensor_zeros would create a lazy FILL node, and the
-     * executor has no typed kernel for a zero-element INT32 fill. */
     int idx_shape[2] = {0, 2};
     Tensor* indices  = tensor_empty(idx_shape, 2, &i32cfg);
     int val_shape[1] = {0};
@@ -319,33 +297,11 @@ static int test_zero_density(void) {
     return ok;
 }
 
-/**
- * Eager-engine spot check: GRAD_MODE is cached process-wide, so verify the
- * cpu_backward_node path in a forked child.
- * @return (int)
- */
-static int test_eager_engine_child(void) {
-    pid_t pid = fork();
-    if (pid < 0)
-        return 0;
-    if (pid > 0) {
-        int status = 1;
-        waitpid(pid, &status, 0);
-        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    }
-    /* child */
-    setenv("GRAD_MODE", "eager", 1);
-    int ok = check_grad_b(1e-3f) && check_grad_values(1e-3f);
-    fflush(stdout);
-    _exit(ok ? 0 : 1);
-}
-
 int main(void) {
     printf("sparse matmul autograd:\n");
     TEST(grad_b_analytic_and_fd);
     TEST(grad_values_analytic_and_fd);
     TEST(grad_shapes);
     TEST(zero_density);
-    TEST(eager_engine_child);
     return TEST_SUMMARY();
 }

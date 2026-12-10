@@ -58,7 +58,7 @@ static int test_config_70b(void) {
     if (cfg.num_heads != 64)
         return 0;
     if (cfg.num_kv_heads != 8)
-        return 0; /* GQA: 8 KV heads */
+        return 0;
     if (cfg.intermediate_size != 28672)
         return 0;
     if (cfg.max_seq_len != 4096)
@@ -113,7 +113,6 @@ static int test_model_create_null_config(void) {
 }
 
 static int test_model_free_null(void) {
-    /* Should not crash */
     cml_llama_free(NULL);
     return 1;
 }
@@ -129,7 +128,6 @@ static int test_forward_basic(void) {
         return 0;
     }
 
-    /* Run forward with a small sequence */
     int tokens[]   = {1, 5, 10, 3};
     int seq_len    = 4;
     Tensor* logits = cml_llama_forward(model, tokens, seq_len);
@@ -139,7 +137,6 @@ static int test_forward_basic(void) {
         return 0;
     }
 
-    /* Logits shape should be [seq_len, vocab_size] */
     if (logits->ndim != 2) {
         tensor_free(logits);
         cml_llama_free(model);
@@ -156,7 +153,6 @@ static int test_forward_basic(void) {
         return 0;
     }
 
-    /* Verify current_seq_len updated */
     if (model->current_seq_len != seq_len) {
         tensor_free(logits);
         cml_llama_free(model);
@@ -212,10 +208,8 @@ static int test_forward_no_weights(void) {
     if (!model)
         return 0;
 
-    /* Forward without loading weights should fail gracefully */
     int tokens[]   = {1, 2};
     Tensor* logits = cml_llama_forward(model, tokens, 2);
-    /* Should return NULL since embed_tokens is not loaded */
     if (logits != NULL) {
         tensor_free(logits);
         cml_llama_free(model);
@@ -232,7 +226,6 @@ static int test_forward_invalid_args(void) {
     if (!model)
         return 0;
 
-    /* NULL token_ids */
     Tensor* logits = cml_llama_forward(model, NULL, 4);
     if (logits != NULL) {
         tensor_free(logits);
@@ -240,7 +233,6 @@ static int test_forward_invalid_args(void) {
         return 0;
     }
 
-    /* Zero seq_len */
     int tokens[] = {1};
     logits       = cml_llama_forward(model, tokens, 0);
     if (logits != NULL) {
@@ -249,7 +241,6 @@ static int test_forward_invalid_args(void) {
         return 0;
     }
 
-    /* NULL model */
     logits = cml_llama_forward(NULL, tokens, 1);
     if (logits != NULL) {
         tensor_free(logits);
@@ -262,7 +253,6 @@ static int test_forward_invalid_args(void) {
 }
 
 static int test_sample_greedy(void) {
-    /* Create 1D logits with a clear maximum */
     float data[]     = {0.1f, 0.5f, 2.0f, 0.3f, -1.0f};
     int shape[]      = {5};
     TensorConfig cfg = {
@@ -272,23 +262,18 @@ static int test_sample_greedy(void) {
         return 0;
 
     CMLGenerationConfig gen_cfg = cml_generation_default_config();
-    gen_cfg.do_sample           = false; /* greedy */
+    gen_cfg.do_sample           = false;
 
     int token = cml_llama_sample_token(logits, &gen_cfg, NULL, 0, NULL);
     tensor_free(logits);
 
-    /* The maximum logit is at index 2 (value 2.0) */
     if (token != 2)
         return 0;
     return 1;
 }
 
 static int test_sample_greedy_2d(void) {
-    /* Create 2D logits [2, 5] - should sample from last row */
-    float data[] = {
-        1.0f, 0.0f, 0.0f, 0.0f, 0.0f, /* row 0 - max at 0 */
-        0.0f, 0.0f, 0.0f, 5.0f, 0.0f  /* row 1 - max at 3 */
-    };
+    float data[]     = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 5.0f, 0.0f};
     int shape[]      = {2, 5};
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -302,14 +287,12 @@ static int test_sample_greedy_2d(void) {
     int token = cml_llama_sample_token(logits, &gen_cfg, NULL, 0, NULL);
     tensor_free(logits);
 
-    /* Should return 3 (max of last row) */
     if (token != 3)
         return 0;
     return 1;
 }
 
 static int test_sample_with_temperature(void) {
-    /* Sampling with temperature should still produce valid token IDs */
     float data[]     = {1.0f, 2.0f, 3.0f, 0.5f};
     int shape[]      = {4};
     TensorConfig cfg = {
@@ -327,7 +310,6 @@ static int test_sample_with_temperature(void) {
     int token = cml_llama_sample_token(logits, &gen_cfg, NULL, 0, NULL);
     tensor_free(logits);
 
-    /* Token should be a valid index */
     if (token < 0 || token >= 4)
         return 0;
     return 1;
@@ -384,13 +366,12 @@ static int test_sample_logprob(void) {
     if (!logits)
         return 0;
     CMLGenerationConfig gc = cml_generation_default_config();
-    gc.do_sample           = false; /* greedy -> argmax idx 2 */
+    gc.do_sample           = false;
     float lp               = 0.0f;
     int tok                = cml_llama_sample_token(logits, &gc, NULL, 0, &lp);
     tensor_free(logits);
     if (tok != 2)
         return 0;
-    /* Oracle: log-softmax at the argmax. */
     float mx = 3.0f, se = 0.0f;
     for (int i = 0; i < 4; i++)
         se += expf(data[i] - mx);
@@ -409,7 +390,7 @@ static int test_sample_logit_bias(void) {
     gc.top_k               = 0;
     gc.top_p               = 1.0f;
     int ids[1]             = {3};
-    float bias[1]          = {100.0f}; /* lift the weakest logit far above the rest */
+    float bias[1]          = {100.0f};
     gc.logit_bias_ids      = ids;
     gc.logit_bias_values   = bias;
     gc.logit_bias_count    = 1;
@@ -452,7 +433,6 @@ static int test_model_reset(void) {
         return 0;
     }
 
-    /* Run a forward to advance current_seq_len */
     int tokens[]   = {1, 2, 3};
     Tensor* logits = cml_llama_forward(model, tokens, 3);
     if (!logits) {
@@ -466,14 +446,12 @@ static int test_model_reset(void) {
         return 0;
     }
 
-    /* Reset */
     cml_llama_reset(model);
     if (model->current_seq_len != 0) {
         cml_llama_free(model);
         return 0;
     }
 
-    /* KV caches should be reset */
     for (int i = 0; i < model->num_layers; i++) {
         if (model->layers[i]->kv_cache->current_len != 0) {
             cml_llama_free(model);
@@ -487,17 +465,14 @@ static int test_model_reset(void) {
 
 static int test_print_config(void) {
     CMLLLaMAConfig cfg = cml_llama_config_7b();
-    /* Should not crash */
     cml_llama_print_config(&cfg);
-    cml_llama_print_config(NULL); /* Should handle NULL gracefully */
+    cml_llama_print_config(NULL);
     return 1;
 }
 
 static int test_generation_result_free(void) {
-    /* Should handle NULL gracefully */
     cml_generation_result_free(NULL);
 
-    /* Create and free a result */
     CMLGenerationResult* result = (CMLGenerationResult*)cml_calloc(1, sizeof(CMLGenerationResult));
     if (!result)
         return 0;
@@ -511,23 +486,20 @@ static int test_generation_result_free(void) {
 }
 
 static int test_model_gqa_config(void) {
-    /* Verify a model with GQA (num_kv_heads < num_heads) creates properly */
     CMLLLaMAConfig cfg = tiny_test_config();
     cfg.num_heads      = 8;
     cfg.num_kv_heads   = 2;
-    cfg.hidden_size    = 64; /* head_dim = 64/8 = 8 */
+    cfg.hidden_size    = 64;
 
     CMLLLaMAModel* model = cml_llama_create(&cfg);
     if (!model)
         return 0;
 
-    /* Verify KV cache was created with correct kv_heads */
     if (model->layers[0]->kv_cache->num_kv_heads != 2) {
         cml_llama_free(model);
         return 0;
     }
 
-    /* head_dim should be 8 */
     if (model->layers[0]->kv_cache->head_dim != 8) {
         cml_llama_free(model);
         return 0;
@@ -540,24 +512,20 @@ static int test_model_gqa_config(void) {
 int main(void) {
     printf("test_llama\n\n");
 
-    /* Config tests */
     TEST(config_7b);
     TEST(config_13b);
     TEST(config_70b);
 
-    /* Model create/free tests */
     TEST(model_create_free);
     TEST(model_create_null_config);
     TEST(model_free_null);
     TEST(model_gqa_config);
 
-    /* Forward pass tests */
     TEST(forward_basic);
     TEST(forward_single_token);
     TEST(forward_no_weights);
     TEST(forward_invalid_args);
 
-    /* Sampling tests */
     TEST(sample_greedy);
     TEST(sample_greedy_2d);
     TEST(sample_with_temperature);
@@ -566,11 +534,9 @@ int main(void) {
     TEST(sample_logit_bias);
     TEST(sample_seed_reproducible);
 
-    /* Generation config tests */
     TEST(generation_default_config);
     TEST(generation_result_free);
 
-    /* Utility tests */
     TEST(model_reset);
     TEST(print_config);
 

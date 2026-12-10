@@ -17,17 +17,16 @@ static struct CMLGraph* make_empty_graph(void) {
     return g;
 }
 
-static struct IRNode* make_matmul_node(const char* name, int m, int n, int k) {
+static struct IRNode* make_matmul_node(struct IRNode* a, struct IRNode* b, int m, int n, int k) {
     struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
     if (!node)
         return NULL;
 
     node->type           = UOP_MATMUL;
     node->num_inputs     = 2;
-    node->input_names    = cml_malloc(2 * sizeof(char*));
-    node->input_names[0] = cml_strdup("input_a");
-    node->input_names[1] = cml_strdup("input_b");
-    node->output_name    = cml_strdup(name);
+    node->input_nodes    = cml_malloc(2 * sizeof(struct IRNode*));
+    node->input_nodes[0] = a;
+    node->input_nodes[1] = b;
 
     node->input_ndims    = cml_malloc(2 * sizeof(int));
     node->input_ndims[0] = 2;
@@ -49,8 +48,7 @@ static struct IRNode* make_matmul_node(const char* name, int m, int n, int k) {
     return node;
 }
 
-static struct IRNode* make_simple_node(const char* name, UOpType type, int num_inputs,
-                                       const char** input_names) {
+static struct IRNode* make_simple_node(UOpType type, int num_inputs, struct IRNode** srcs) {
     struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
     if (!node)
         return NULL;
@@ -58,11 +56,10 @@ static struct IRNode* make_simple_node(const char* name, UOpType type, int num_i
     node->type       = type;
     node->num_inputs = num_inputs;
     if (num_inputs > 0) {
-        node->input_names = cml_malloc((size_t)num_inputs * sizeof(char*));
+        node->input_nodes = cml_malloc((size_t)num_inputs * sizeof(struct IRNode*));
         for (int i = 0; i < num_inputs; i++)
-            node->input_names[i] = cml_strdup(input_names[i]);
+            node->input_nodes[i] = srcs[i];
     }
-    node->output_name = cml_strdup(name);
     return node;
 }
 
@@ -83,18 +80,13 @@ static void free_graph(struct CMLGraph* g) {
     struct IRNode* n = g->head;
     while (n) {
         struct IRNode* next = n->next;
-        if (n->input_names) {
-            for (int i = 0; i < n->num_inputs; i++)
-                cml_free(n->input_names[i]);
-            cml_free(n->input_names);
-        }
+        cml_free(n->input_nodes);
         if (n->input_shapes) {
             for (int i = 0; i < n->num_inputs; i++)
                 cml_free(n->input_shapes[i]);
             cml_free(n->input_shapes);
         }
         cml_free(n->input_ndims);
-        cml_free(n->output_name);
         cml_free(n->output_shape);
         cml_free(n->params);
         cml_free(n->users);
@@ -171,10 +163,9 @@ static int test_optimize_aligned_matmul(void) {
     if (!g)
         return 0;
 
-    const char* dummy_inputs[] = {"dummy_a", "dummy_b"};
-    struct IRNode* a           = make_simple_node("input_a", UOP_FILL, 0, NULL);
-    struct IRNode* b           = make_simple_node("input_b", UOP_FILL, 0, NULL);
-    struct IRNode* mm          = make_matmul_node("mm_out", 256, 256, 256);
+    struct IRNode* a  = make_simple_node(UOP_FILL, 0, NULL);
+    struct IRNode* b  = make_simple_node(UOP_FILL, 0, NULL);
+    struct IRNode* mm = make_matmul_node(a, b, 256, 256, 256);
 
     append_node(g, a);
     append_node(g, b);
@@ -203,7 +194,6 @@ static int test_optimize_aligned_matmul(void) {
     }
 
     (void)count_before;
-    (void)dummy_inputs;
 
     free_graph(g);
     return 1;
@@ -214,9 +204,9 @@ static int test_optimize_small_matmul_skipped(void) {
     if (!g)
         return 0;
 
-    struct IRNode* a  = make_simple_node("input_a", UOP_FILL, 0, NULL);
-    struct IRNode* b  = make_simple_node("input_b", UOP_FILL, 0, NULL);
-    struct IRNode* mm = make_matmul_node("mm_out", 4, 4, 4);
+    struct IRNode* a  = make_simple_node(UOP_FILL, 0, NULL);
+    struct IRNode* b  = make_simple_node(UOP_FILL, 0, NULL);
+    struct IRNode* mm = make_matmul_node(a, b, 4, 4, 4);
 
     append_node(g, a);
     append_node(g, b);
@@ -238,9 +228,8 @@ static int test_optimize_non_matmul_untouched(void) {
     if (!g)
         return 0;
 
-    const char* inputs[] = {"x"};
-    struct IRNode* x     = make_simple_node("x", UOP_FILL, 0, NULL);
-    struct IRNode* e     = make_simple_node("exp_out", UOP_EXP, 1, inputs);
+    struct IRNode* x = make_simple_node(UOP_FILL, 0, NULL);
+    struct IRNode* e = make_simple_node(UOP_EXP, 1, &x);
 
     append_node(g, x);
     append_node(g, e);
@@ -272,9 +261,9 @@ static int test_already_fused_skipped(void) {
     if (!g)
         return 0;
 
-    struct IRNode* a  = make_simple_node("input_a", UOP_FILL, 0, NULL);
-    struct IRNode* b  = make_simple_node("input_b", UOP_FILL, 0, NULL);
-    struct IRNode* mm = make_matmul_node("mm_out", 64, 64, 64);
+    struct IRNode* a  = make_simple_node(UOP_FILL, 0, NULL);
+    struct IRNode* b  = make_simple_node(UOP_FILL, 0, NULL);
+    struct IRNode* mm = make_matmul_node(a, b, 64, 64, 64);
     mm->is_fused      = true;
 
     append_node(g, a);
@@ -309,9 +298,9 @@ static int test_padding_disabled(void) {
         return 0;
     }
 
-    struct IRNode* a  = make_simple_node("input_a", UOP_FILL, 0, NULL);
-    struct IRNode* b  = make_simple_node("input_b", UOP_FILL, 0, NULL);
-    struct IRNode* mm = make_matmul_node("mm_out", 20, 20, 20);
+    struct IRNode* a  = make_simple_node(UOP_FILL, 0, NULL);
+    struct IRNode* b  = make_simple_node(UOP_FILL, 0, NULL);
+    struct IRNode* mm = make_matmul_node(a, b, 20, 20, 20);
 
     append_node(g, a);
     append_node(g, b);

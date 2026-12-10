@@ -1,9 +1,3 @@
-/*
- * AOT round-trip test: build an IR graph, AOT-compile it to a shared library,
- * load it back with dlopen/dlsym, execute, and compare against values computed
- * directly in this test. Exercises the multi-input ABI, intermediate buffers,
- * matmul, elementwise ops, activations, and scalar broadcasting.
- */
 #include "cml.h"
 #include "ops/ir/aot.h"
 #include "ops/ir/gpu/cstyle.h"
@@ -40,8 +34,8 @@ static void test_matmul_relu(void) {
     cml_ir_reset_global_context();
 
     const int M = 2, K = 3, N = 2;
-    float xdata[6] = {1, 2, 3, -1, 0, 1};  /* [2,3] */
-    float wdata[6] = {1, -1, 0, 2, -1, 1}; /* [3,2] */
+    float xdata[6] = {1, 2, 3, -1, 0, 1};
+    float wdata[6] = {1, -1, 0, 2, -1, 1};
     int xs[2] = {M, K}, ws[2] = {K, N};
 
     Tensor* x   = tensor_from_data(xdata, xs, 2, NULL);
@@ -79,7 +73,6 @@ static void test_matmul_relu(void) {
         return;
     }
 
-    /* Expected: relu(x @ w) */
     float expected[4];
     for (int m = 0; m < M; m++)
         for (int nn = 0; nn < N; nn++) {
@@ -136,7 +129,6 @@ static void test_elementwise_chain(void) {
 
     float outbuf[5] = {0};
     Tensor* ot      = tensor_from_data(outbuf, xs, 1, NULL);
-    /* Inputs in first-use order: x, c2, c1 */
     Tensor* ins[3]  = {x, c2, c1};
     Tensor* outs[1] = {ot};
     if (cml_aot_execute(model, ins, 3, outs, 1) != 0) {
@@ -156,10 +148,7 @@ static void test_elementwise_chain(void) {
 }
 
 /**
- * Reductions: the emitter picks init/accumulate per op, and MIN_REDUCE used to
- * be produced by the switch's `default` arm rather than its own case -- correct
- * only for as long as it stayed the last unhandled member of the label group.
- * Nothing exercised the reduction path at all, so verify each one end to end.
+ * Each AOT reduction op matches the interpreter end to end.
  * @return (void)
  */
 static void test_reductions(void) {
@@ -237,9 +226,7 @@ static void test_reductions(void) {
 }
 
 /**
- * A FILL of an integral value emitted `x[i] = 0f;` -- "%.9gf" renders 0.0f as
- * "0", and "0f" is not a C constant, so the generated file did not compile at
- * all. Any graph containing a whole-number constant hit this.
+ * AOT output compiles and is correct for graphs with whole-number constants.
  * @return (void)
  */
 static void test_integral_constant(void) {
@@ -249,8 +236,8 @@ static void test_integral_constant(void) {
     int shape[1]   = {4};
     float xdata[4] = {1.0f, 2.0f, 3.0f, 4.0f};
     Tensor* x      = tensor_from_data(xdata, shape, 1, NULL);
-    Tensor* ones   = uop_fill(shape, 1, 1.0f); /* renders as "1" -> "1f" */
-    Tensor* zero   = uop_fill(shape, 1, 0.0f); /* renders as "0" -> "0f" */
+    Tensor* ones   = uop_fill(shape, 1, 1.0f);
+    Tensor* zero   = uop_fill(shape, 1, 0.0f);
     Tensor* sum    = uop_add(uop_add(x, ones), zero);
     (void)sum;
 
@@ -267,10 +254,7 @@ static void test_integral_constant(void) {
 }
 
 /**
- * The AOT backend is a third code generator, alongside the interpreter and the
- * JIT, and it had its own copies of the NaN-swallowing selection patterns:
- * relu emitted `x > 0.0f ? x : 0.0f` and the max/min reductions accumulated
- * with ordered compares, so a NaN input came back as a plausible finite value.
+ * NaN inputs propagate through AOT relu and max/min reductions.
  * @return (void)
  */
 static void test_nan_through_aot(void) {
@@ -417,7 +401,7 @@ static void test_multidim_reduce(void) {
     printf("test_multidim_reduce\n");
     cml_ir_reset_global_context();
 
-    float xdata[8]  = {1, 2, 3, 4, 5, 6, 7, 8}; /* [i,j,k] */
+    float xdata[8]  = {1, 2, 3, 4, 5, 6, 7, 8};
     int xs[3]       = {2, 2, 2};
     Tensor* x       = tensor_from_data(xdata, xs, 3, NULL);
     int dims[2]     = {0, 2};
@@ -452,7 +436,6 @@ static void test_multidim_reduce(void) {
         cml_aot_free(model);
         return;
     }
-    /* out[j] = sum_{i,k} x[i,j,k] */
     float expected[2] = {0, 0};
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 2; j++)
@@ -616,7 +599,9 @@ static void test_fused_bits(void) {
     out.data         = saved;
     char* saved_path = getenv("PATH") ? strdup(getenv("PATH")) : NULL;
     REQUIRE(setenv("PATH", "/nonexistent", 1) == 0);
+    x.numel = 517;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    x.numel = N;
     cml_clear_last_error();
     if (saved_path) {
         REQUIRE(setenv("PATH", saved_path, 1) == 0);

@@ -1,13 +1,3 @@
-/* Branch coverage for the IR optimization passes.
- *
- * decompose.c (composite -> primitives), optimization.c (DCE + pattern
- * rewrites), pattern_matcher.c / tree_automaton.c (rewrite engine) and
- * intern.c (CSE) all ran near 0% branch coverage: the suites execute graphs
- * but rarely drive the passes through their distinct arms. This exercises
- * each pass directly - every composite that decompose knows, DCE on
- * single- and multi-output graphs, CSE hits and misses, and the pattern
- * builder/matcher API including malformed patterns.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,34 +56,26 @@ static int test_decompose_composites(void) {
     float a[6] = {1, 2, 3, 4, 5, 6};
     int ok     = 1;
 
-    /* softmax rows: exp(x - max) / sum */
     {
-        Tensor* x = mk23(a);
-        Tensor* y = uop_softmax(x, 1); /* last axis, explicitly */
-        /* row maxes are 3 and 6; verify against hand-computed softmax */
+        Tensor* x                  = mk23(a);
+        Tensor* y                  = uop_softmax(x, 1);
         static const float want[6] = {0.09003057f, 0.24472847f, 0.66524096f,
                                       0.09003057f, 0.24472847f, 0.66524096f};
         exec_and_check("decompose_softmax", y, want, 6, 1e-5f, &ok);
-        /* exec_and_check already reset the IR context, which frees graph-output
-         * tensors like y; only the leaf input x is still owned here. */
         tensor_free(x);
     }
 
-    /* mse loss decomposition */
     {
         Tensor* p = mk23(a);
         Tensor* t = mk23(a);
         for (int i = 0; i < 6; i++)
             ((float*)tensor_data_ptr(t))[i] *= 0.5f;
         Tensor* l = tensor_mse_loss(p, t);
-        /* diffs are p_i - p_i/2 = p_i/2; mean of squares = mean(p^2)/4 */
         float acc = 0.0f;
         for (int i = 0; i < 6; i++)
             acc += ((float)(i + 1)) * ((float)(i + 1));
         float want = acc / 6.0f / 4.0f;
         exec_and_check("decompose_mse", l, &want, 1, 1e-5f, &ok);
-        /* l (a graph output) was freed by the reset inside exec_and_check; only
-         * the leaf inputs p and t remain owned here. */
         tensor_free(p);
         tensor_free(t);
     }
@@ -110,11 +92,9 @@ static int test_dce_roots(void) {
     float a[6] = {1, 2, 3, 4, 5, 6};
     Tensor* x  = mk23(a);
 
-    /* dead branch: computed then abandoned */
     Tensor* dead = uop_sin(uop_exp(x));
     (void)dead;
 
-    /* live path feeds the result */
     Tensor* live = uop_square(x);
     Tensor* y    = uop_neg(live);
     tensor_ensure_executed(y);
@@ -125,14 +105,12 @@ static int test_dce_roots(void) {
             ok = 0;
     }
 
-    /* escaped intermediate: handed to caller before optimize runs */
     Tensor* kept = uop_add(x, x);
     tensor_realize(kept);
     kept->external_refs++;
 
     cml_ir_optimize(cml_ir_get_or_create_context());
 
-    /* kept must still hold correct values after DCE ran */
     for (int i = 0; i < 6; i++) {
         if (fabsf(((const float*)tensor_data_ptr(kept))[i] - 2.0f * (float)(i + 1)) > 1e-4f)
             ok = 0;
@@ -189,7 +167,6 @@ static int test_cse_interning(void) {
 static int test_pattern_matcher_contract(void) {
     int ok = 1;
 
-    /* a small pattern: mul(add(any, capture), any) */
     CMLPatternNode* any = cml_pattern_any();
     CMLPatternNode* cap = cml_pattern_capture("x");
     CMLPatternNode* add = NULL;
@@ -205,8 +182,7 @@ static int test_pattern_matcher_contract(void) {
     ok &= mul != NULL;
     cml_pattern_free(mul);
 
-    /* malformed inputs must not crash */
-    cml_pattern_op(UOP_ADD, NULL, 2); /* NULL inputs with count */
+    cml_pattern_op(UOP_ADD, NULL, 2);
     cml_pattern_op(UOP_ADD, NULL, 0);
     cml_pattern_capture(NULL);
     cml_pattern_free(NULL);
@@ -224,7 +200,7 @@ static int test_optimize_idempotent(void) {
     float a[6] = {0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f};
     Tensor* x  = mk23(a);
 
-    Tensor* y     = uop_add(uop_mul(x, x), x); /* x*x + x */
+    Tensor* y     = uop_add(uop_mul(x, x), x);
     CMLGraph_t ir = cml_ir_get_or_create_context();
 
     tensor_ensure_executed(y);
@@ -286,23 +262,30 @@ static int test_optimize_view_leaves_graph(void) {
 }
 
 /**
- * Fusion shrinks node_count, which output names used to be drawn from, so nodes built after
- * a fused execution reused names still in the graph and name-based passes mislinked them.
+ * Fusion and lowering destroy nodes, so every producer edge left in the graph after a fused
+ * execution, and on nodes built afterwards, must point at a node still in the graph.
  * @return (int)
  */
-static int test_names_stay_unique_after_fusion(void) {
+static int test_edges_stay_in_graph_after_fusion(void) {
     cml_reset_ir_context();
     float a[6] = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f};
     Tensor* x  = mk23(a);
     Tensor* y  = uop_exp(uop_neg(uop_add(x, x)));
     Tensor* w  = uop_sqrt(x);
-    tensor_ensure_executed(w); /* runs the whole graph, fusing the add/neg/exp chain */
+    tensor_ensure_executed(w);
     Tensor* z = uop_add(uop_mul(y, y), w);
 
     int ok        = 1;
     CMLGraph_t ir = cml_ir_get_or_create_context();
-    for (struct IRNode* p = ir->head; p; p = p->next)
-        ok &= !p->output_name || cml_ir_find_by_output(ir, p->output_name) == p;
+    for (struct IRNode* p = ir->head; p; p = p->next) {
+        for (int i = 0; i < p->num_inputs; i++) {
+            struct IRNode* producer = cml_ir_producer(p, i);
+            bool member             = producer == NULL;
+            for (struct IRNode* q = ir->head; q && !member; q = q->next)
+                member = q == producer;
+            ok &= member;
+        }
+    }
 
     tensor_free(x);
     tensor_free(y);
@@ -343,7 +326,7 @@ int main(void) {
     TEST(pattern_matcher_contract);
     TEST(optimize_idempotent);
     TEST(optimize_view_leaves_graph);
-    TEST(names_stay_unique_after_fusion);
+    TEST(edges_stay_in_graph_after_fusion);
     TEST(export_json_residual_chain);
 
     cml_cleanup();

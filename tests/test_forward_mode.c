@@ -1,9 +1,3 @@
-/*
- * Forward-mode AD (jvp / jacfwd) via the double-VJP identity. The forward map is
- * y = (x @ W)^2 (elementwise). jvp(v) and the full jacfwd Jacobian are both
- * cross-checked against central finite differences. The double-VJP needs the
- * graph autodiff engine, so the cases are skipped under the eager engine.
- */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,14 +22,12 @@ static Tensor* mk(const float* data, int* shape, int ndim) {
     return t;
 }
 
-/* y = (x @ W)^2, elementwise. ctx is W. */
 static Tensor* f_sq(Tensor* x, void* ctx) {
     Tensor* W = (Tensor*)ctx;
     Tensor* h = uop_matmul(x, W);
     return uop_mul(h, h);
 }
 
-/* Evaluate f at xd into out[P]. */
 static void eval_f(const float* xd, float* out) {
     cml_reset_ir_context();
     int xsh[2] = {1, K}, wsh[2] = {K, P};
@@ -117,10 +109,6 @@ static int test_jacfwd_matches_finite_diff(void) {
 
 int main(void) {
     printf("test_forward_mode\n\n");
-    if (!cml_autodiff_use_graph()) {
-        printf("  (skipping jvp/jacfwd: double-VJP needs the graph engine)\n");
-        return TEST_SUMMARY();
-    }
     TEST(jvp_matches_finite_diff);
     TEST(jacfwd_matches_finite_diff);
     cml_reset_ir_context();

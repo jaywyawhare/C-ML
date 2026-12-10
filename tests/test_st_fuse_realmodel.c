@@ -1,10 +1,3 @@
-/* Real-model-graph checks for movement fusion across several distinct, realistic
- * computation patterns (not one synthetic op): channel shuffle (ShuffleNet),
- * attention-style transposed bias add, broadcast-bias residual, flip-based
- * augmentation, and a stacked two-block shuffle. Each is built with fusion forced
- * on, realized, then checked against an independent plain-C reference, and each
- * asserts the fusion hit counter advanced for that specific graph - proving
- * fusion fires inside real model graphs of several kinds and preserves results. */
 #include "cml.h"
 #include "tensor/tensor.h"
 #include "test_harness.h"
@@ -12,15 +5,8 @@
 
 extern long cml_st_fuse_hits;
 
-static int eq(Tensor* t, const float* ref, int n) {
-    for (int i = 0; i < n; i++)
-        if (tensor_get_float(t, (size_t)i) != ref[i])
-            return 0;
-    return 1;
-}
 static float relu(float x) { return x > 0 ? x : 0; }
 
-/* channel shuffle on [N,C], g groups: out channel j reads (j%g)*(C/g)+j/g. */
 static int shuffle_src(int j, int C, int g) { return (j % g) * (C / g) + j / g; }
 
 static Tensor* shuffle_block(Tensor* x, int N, int C, int g, Tensor* bias) {
@@ -38,7 +24,6 @@ static Tensor* shuffle_block(Tensor* x, int N, int C, int g, Tensor* bias) {
     return y;
 }
 
-/* ShuffleNet channel-shuffle block: reshape->transpose->reshape (3-op chain). */
 static int test_channel_shuffle(void) {
     const int N = 4, C = 8;
     float xd[32], bd[32];
@@ -66,7 +51,6 @@ static int test_channel_shuffle(void) {
     return ok;
 }
 
-/* Attention-style: relu(transpose(x) + bias). The transpose feeds add+relu. */
 static int test_transposed_bias(void) {
     const int R = 3, Cc = 5;
     float xd[15], bd[15];
@@ -79,7 +63,7 @@ static int test_transposed_bias(void) {
     long h0   = cml_st_fuse_hits;
     Tensor* x = cml_tensor(xd, xs, 2, NULL);
     Tensor* b = cml_tensor(bd, ts, 2, NULL);
-    Tensor* t = cml_transpose(x, 0, 1); /* [Cc,R] */
+    Tensor* t = cml_transpose(x, 0, 1);
     Tensor* s = cml_add(t, b);
     Tensor* y = cml_relu(s);
     float got[15];
@@ -98,7 +82,6 @@ static int test_transposed_bias(void) {
     return ok;
 }
 
-/* Broadcast-bias residual: relu(x + expand(bias[1,C])). Expand feeds add+relu. */
 static int test_broadcast_bias(void) {
     const int N = 4, C = 5;
     float xd[20], bd[5];
@@ -111,7 +94,7 @@ static int test_broadcast_bias(void) {
     long h0    = cml_st_fuse_hits;
     Tensor* x  = cml_tensor(xd, xs, 2, NULL);
     Tensor* b  = cml_tensor(bd, bs, 2, NULL);
-    Tensor* eb = tensor_expand(b, es, 2); /* [N,C] */
+    Tensor* eb = tensor_expand(b, es, 2);
     Tensor* s  = cml_add(x, eb);
     Tensor* y  = cml_relu(s);
     float got[20];
@@ -130,7 +113,6 @@ static int test_broadcast_bias(void) {
     return ok;
 }
 
-/* Flip-based augmentation + affine: relu(flip(x,0) * scale). Flip feeds mul+relu. */
 static int test_flip_affine(void) {
     const int R = 4, Cc = 6;
     float xd[24], sd[24];
@@ -162,7 +144,6 @@ static int test_flip_affine(void) {
     return ok;
 }
 
-/* Stacked two-block shuffle net (different group counts). */
 static int test_stacked_shuffle(void) {
     const int N = 4, C = 8;
     float xd[32], bd[32];
