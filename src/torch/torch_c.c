@@ -1,14 +1,3 @@
-/*
- * torch_c.c - PyTorch-like C API for C-ML (optimized hot paths)
- *
- * Optimizations (no inline assembly):
- *  - Cached default dtype/device avoids mutex on tensor creation
- *  - Precomputed TensorConfig embedded in TorchTensorOptions
- *  - Direct tensor_* / autograd calls (skip cml_* wrapper indirection)
- *  - Unified tensor creation helper
- *  - See torch_c_inline.h for header inlines
- */
-
 #include "torch/torch_c.h"
 #include "torch/torch_c_internal.h"
 #include "torch/torch_eager.h"
@@ -43,10 +32,6 @@ DeviceType torch_default_device_cached(void) {
     return (DeviceType)atomic_load_explicit(&g_torch_default_device_storage, memory_order_relaxed);
 }
 
-/* ------------------------------------------------------------------ */
-/* Lifecycle                                                           */
-/* ------------------------------------------------------------------ */
-
 /**
  * Initialize the runtime (torch.* entry point) and prime the cached dtype/device.
  * @return (int)
@@ -79,10 +64,6 @@ int torch_cleanup(void) { return cml_cleanup(); }
 void torch_get_version(int* major, int* minor, int* patch, const char** version_string) {
     cml_get_version(major, minor, patch, version_string);
 }
-
-/* ------------------------------------------------------------------ */
-/* TensorOptions                                                       */
-/* ------------------------------------------------------------------ */
 
 /**
  * Construct default TensorOptions from the cached dtype/device (torch.TensorOptions).
@@ -147,10 +128,6 @@ TensorConfig torch_options_to_config(const TorchTensorOptions* opts) {
     return opts->config;
 }
 
-/* ------------------------------------------------------------------ */
-/* Device & dtype                                                      */
-/* ------------------------------------------------------------------ */
-
 /**
  * torch.cuda.is_available(): true if a CUDA device is present.
  * @return (bool)
@@ -201,10 +178,6 @@ void torch_set_default_dtype(DType dtype) {
  * @return (void)
  */
 void torch_manual_seed(uint64_t seed) { cml_manual_seed(seed); }
-
-/* ------------------------------------------------------------------ */
-/* Tensor lifecycle & accessors                                        */
-/* ------------------------------------------------------------------ */
 
 /**
  * Increment a tensor's reference count (Tensor.retain).
@@ -539,10 +512,6 @@ Tensor* torch_ones_like(Tensor* t) { return t ? tensor_ones_like(t) : NULL; }
  */
 Tensor* torch_randn_like(Tensor* t) { return t ? tensor_randn_like(t) : NULL; }
 
-/* ------------------------------------------------------------------ */
-/* Tensor operations (direct autograd forward ops)                     */
-/* ------------------------------------------------------------------ */
-
 /**
  * torch.add(): elementwise sum, trying the eager fast path before the lazy IR op.
  * @param a (Tensor*)
@@ -746,10 +715,6 @@ Tensor* torch_detach(Tensor* a) { return tensor_detach(a); }
  */
 Tensor* torch_contiguous(Tensor* a) { return tensor_contiguous(a); }
 
-/* ------------------------------------------------------------------ */
-/* Autograd (direct engine calls)                                      */
-/* ------------------------------------------------------------------ */
-
 /**
  * Tensor.backward(): run the backward pass, forwarded to the autograd engine.
  * @param tensor (Tensor*)
@@ -793,10 +758,6 @@ bool torch_is_grad_enabled(void) { return autograd_is_grad_enabled(); }
  * @return (Tensor*)
  */
 Tensor* torch_get_grad(Tensor* t) { return tensor_get_grad(t); }
-
-/* ------------------------------------------------------------------ */
-/* nn.Module API                                                       */
-/* ------------------------------------------------------------------ */
 
 /**
  * Module.forward()/__call__(): run a module's forward pass.
@@ -878,10 +839,6 @@ Tensor* torch_nn_sequential_forward(Sequential* seq, Tensor* input) {
     return cml_nn_sequential_forward(seq, input);
 }
 
-/* ------------------------------------------------------------------ */
-/* State dict                                                          */
-/* ------------------------------------------------------------------ */
-
 /**
  * Module.state_dict(): collect a module's named parameters/buffers under a prefix.
  * @param module (Module*)
@@ -919,10 +876,6 @@ Tensor* torch_state_dict_get(const StateDict* sd, const char* key) {
  * @return (void)
  */
 void torch_state_dict_free(StateDict* sd) { nn_state_dict_free(sd); }
-
-/* ------------------------------------------------------------------ */
-/* Optimizers                                                          */
-/* ------------------------------------------------------------------ */
 
 /**
  * torch.optim.Adam(): build an Adam optimizer over a model's parameters.
@@ -972,10 +925,6 @@ void torch_optim_step(Optimizer* optimizer) { cml_optim_step(optimizer); }
  */
 void torch_optim_free(Optimizer* optimizer) { optimizer_free(optimizer); }
 
-/* ------------------------------------------------------------------ */
-/* Loss functions                                                      */
-/* ------------------------------------------------------------------ */
-
 /**
  * nn.functional.mse_loss(): mean squared error between input and target.
  * @param input (Tensor*)
@@ -993,10 +942,6 @@ Tensor* torch_nn_mse_loss(Tensor* input, Tensor* target) { return cml_nn_mse_los
 Tensor* torch_nn_cross_entropy_loss(Tensor* input, Tensor* target) {
     return cml_nn_cross_entropy_loss(input, target);
 }
-
-/* ------------------------------------------------------------------ */
-/* Runtime module                                                      */
-/* ------------------------------------------------------------------ */
 
 /**
  * Allocate a zeroed runtime module wrapper tagged with the given kind.
@@ -1187,10 +1132,6 @@ size_t torch_runtime_pte_arena_size(const TorchRuntimeModule* runtime) {
     return torch_pte_get_required_arena_size(runtime->pte_model);
 }
 
-/* ------------------------------------------------------------------ */
-/* IR helpers                                                          */
-/* ------------------------------------------------------------------ */
-
 /**
  * Reset the global IR context, freeing accumulated lazy graph nodes.
  * @return (void)
@@ -1202,10 +1143,6 @@ void torch_reset_ir(void) { cml_ir_reset_global_context(); }
  * @return (void)
  */
 void torch_reset_ir_soft(void) { cml_ir_reset_graph_only(); }
-
-/* ------------------------------------------------------------------ */
-/* Error handling                                                      */
-/* ------------------------------------------------------------------ */
 
 /**
  * Message of the most recent error on the error stack.

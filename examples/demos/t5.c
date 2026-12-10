@@ -37,14 +37,12 @@ int main(void) {
         Tensor* encoded = t5_encode(t5, src);
         if (!encoded) { printf("Encode failed\n"); break; }
 
-        /* Output norm */
         float* e_data = (float*)tensor_data_ptr(encoded);
         float norm = 0.0f;
         for (size_t i = 0; i < encoded->numel && i < 1000; i++)
             norm += e_data[i] * e_data[i];
         norm = sqrtf(norm);
 
-        /* MSE loss */
         Tensor* target = tensor_zeros(encoded->shape, encoded->ndim, &tcfg);
         Tensor* loss = cml_nn_mse_loss(encoded, target);
         float loss_val = tensor_get_float(loss, 0);

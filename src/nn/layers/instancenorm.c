@@ -29,7 +29,6 @@ static Tensor* instancenorm2d_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    /* One statistic per (sample, channel): rows are N*C, columns the H*W plane. */
     Tensor* normalized = nn_norm_rowwise(input, input->shape[0] * channels,
                                          input->shape[2] * input->shape[3], in->eps);
     Tensor* output     = uop_reshape_to(normalized, input->shape, 4);

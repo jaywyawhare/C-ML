@@ -15,27 +15,11 @@ int cml_amx_matmul_f32(const float* A, const float* B, float* C, int M, int N, i
 int cml_amx_matmul_f16(const void* A, const void* B, float* C, int M, int N, int K, int lda,
                        int ldb, int ldc);
 
-/* AMX instruction scheduling.
- *
- * The AMX is slower than NEON on a naive tiled matmul because the generated code
- * spills the Z accumulator to main memory and reloads it on every K step -- the
- * Z path is main memory, so each store/load is a round trip. Hotz's fix: keep
- * the accumulator resident and cancel a store-Z immediately followed by a
- * load-Z of the same tile (even across the K loop), leaving one initial load and
- * one final store. This models that instruction stream so the elision pass can
- * be implemented and verified independent of Apple hardware; execution still
- * awaits an AMX target (cml_amx_available() == false). */
-typedef enum {
-    AMX_LDX, /* load A tile      */
-    AMX_LDY, /* load B tile      */
-    AMX_FMA, /* Z += X outer Y   */
-    AMX_LDZ, /* load Z from mem  */
-    AMX_STZ  /* store Z to mem   */
-} CMLAmxOp;
+typedef enum { AMX_LDX, AMX_LDY, AMX_FMA, AMX_LDZ, AMX_STZ } CMLAmxOp;
 
 typedef struct CMLAmxInsn {
     CMLAmxOp op;
-    int tile; /* accumulator tile id for LDZ/STZ (0 otherwise) */
+    int tile;
 } CMLAmxInsn;
 
 /**
@@ -69,4 +53,4 @@ int cml_amx_count_op(const CMLAmxInsn* seq, int n, CMLAmxOp op);
 }
 #endif
 
-#endif /* CML_OPS_IR_GPU_AMX_H */
+#endif

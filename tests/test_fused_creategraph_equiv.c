@@ -1,9 +1,5 @@
 /**
- * The fused softmax/log-softmax/RNN-cell/LayerNorm VJPs use a fast fused
- * backward kernel for ordinary backward, but switch to a differentiable
- * primitive form under create_graph (so double-backward is correct). Both forms
- * must compute the same first-order gradient. This checks that the create_graph
- * (primitive) input gradient matches the non-create_graph (fused) one.
+ * Tests that fused VJPs give the same first-order gradient with and without create_graph.
  */
 #include <math.h>
 #include <stdio.h>
@@ -18,7 +14,6 @@
 static TensorConfig CFG = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-/* Build the op's output from a fresh leaf x (filled from xd); returns x via *xo. */
 typedef Tensor* (*Builder)(Tensor* x);
 
 static Tensor* b_softmax(Tensor* x) { return uop_softmax(x, -1); }
@@ -52,8 +47,8 @@ static int check(const char* name, Builder op) {
     float xd[D] = {0.3f, -0.2f, 0.5f, 0.1f, -0.4f};
     float w[D]  = {1.0f, -0.5f, 0.25f, 0.75f, -1.0f};
     float gf[D], gt[D];
-    grad_of(op, xd, w, D, false, gf); /* fused */
-    grad_of(op, xd, w, D, true, gt);  /* primitive (create_graph) */
+    grad_of(op, xd, w, D, false, gf);
+    grad_of(op, xd, w, D, true, gt);
     float maxdiff = 0.0f;
     for (int i = 0; i < D; i++) {
         float d = fabsf(gf[i] - gt[i]);
@@ -207,14 +202,14 @@ static int check_lstm(void) {
     const int H  = 3;
     float gd[12] = {0.3f, -0.2f, 0.5f, 0.1f, -0.4f, 0.2f, 0.0f, 0.3f, -0.1f, 0.2f, 0.4f, -0.3f};
     float cd[3]  = {0.2f, -0.1f, 0.3f};
-    float w[6]   = {1.0f, -0.5f, 0.75f, 0.25f, -1.0f, 0.5f}; /* over packed [h|c], 2H=6 */
+    float w[6]   = {1.0f, -0.5f, 0.75f, 0.25f, -1.0f, 0.5f};
     int s4[] = {1, 4 * H}, s1[] = {1, H}, s2[] = {1, 2 * H};
     float gf[12], gt[12];
     for (int pass = 0; pass < 2; pass++) {
         Tensor* gates        = cml_tensor(gd, s4, 2, &CFG);
         gates->requires_grad = true;
         Tensor* c_prev       = cml_tensor(cd, s1, 2, &CFG);
-        Tensor* y            = uop_lstm_cell(gates, c_prev); /* packed [1,2H] */
+        Tensor* y            = uop_lstm_cell(gates, c_prev);
         Tensor* wt           = cml_tensor(w, s2, 2, &CFG);
         Tensor* loss         = uop_sum(uop_mul(y, wt), &(ReduceParams){0});
         tensor_backward(loss, NULL, false, pass == 1);

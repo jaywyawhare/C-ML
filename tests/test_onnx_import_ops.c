@@ -1,11 +1,3 @@
-/*
- * ONNX import op coverage tests.
- *
- * Each case hand-assembles a minimal ModelProto (the importer's protobuf
- * reader is independent of this writer, so numeric agreement validates both
- * the wire encoding and each op handler), runs it through cml_onnx_run and
- * compares against a straightforward C reference computation.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,10 +10,6 @@
 #include "test_harness.h"
 
 #define APPROX(a, b) (fabsf((float)(a) - (float)(b)) < 2e-4f)
-
-/* ------------------------------------------------------------------ */
-/* Minimal protobuf writer                                             */
-/* ------------------------------------------------------------------ */
 
 typedef struct {
     uint8_t d[16384];
@@ -100,7 +88,7 @@ static Buf init_f32(const char* name, const int64_t* dims, int ndim, const float
     Buf b = {.n = 0}, tmp = {.n = 0};
     bw_packed_i64(&tmp, dims, ndim);
     bw_len(&b, 1, tmp.d, tmp.n);
-    bw_uv(&b, 2, 1); /* FLOAT */
+    bw_uv(&b, 2, 1);
     tmp.n = 0;
     bw_packed_f32(&tmp, data, count);
     bw_len(&b, 4, tmp.d, tmp.n);
@@ -123,7 +111,7 @@ static Buf init_i64(const char* name, const int64_t* dims, int ndim, const int64
     Buf b = {.n = 0}, tmp = {.n = 0};
     bw_packed_i64(&tmp, dims, ndim);
     bw_len(&b, 1, tmp.d, tmp.n);
-    bw_uv(&b, 2, 7); /* INT64 */
+    bw_uv(&b, 2, 7);
     tmp.n = 0;
     bw_packed_i64(&tmp, data, count);
     bw_len(&b, 7, tmp.d, tmp.n);
@@ -215,7 +203,7 @@ static Buf make_model(Buf* nodes, int nn, Buf* inits, int ni, const char** out_n
     bw_str(&g, 2, "import_test");
 
     Buf mm = {.n = 0};
-    bw_uv(&mm, 1, 6); /* ir_version */
+    bw_uv(&mm, 1, 6);
     bw_len(&mm, 7, g.d, g.n);
     return mm;
 }
@@ -318,10 +306,6 @@ static bool out_shape_is(Tensor* t, const int* shape, int ndim) {
     return true;
 }
 
-/* ------------------------------------------------------------------ */
-/* Tests                                                               */
-/* ------------------------------------------------------------------ */
-
 static void test_where(void) {
     printf("Test: Where\n");
     float cd[4]      = {1, 0, 0, 1};
@@ -360,7 +344,6 @@ static void test_expand(void) {
     const char* outs[] = {"Y"};
     Buf nodes[1]       = {make_node("Expand", ins, 2, outs, 1, NULL, 0)};
 
-    /* X is the unused graph input placeholder */
     float dummy[1]   = {0};
     int64_t ddims[1] = {1};
     RunResult rr     = run_model(nodes, 1, inits, 2, ddims, 1, dummy, outs, 1);
@@ -372,7 +355,7 @@ static void test_expand(void) {
 
 static void test_tile(void) {
     printf("Test: Tile\n");
-    float xd[4]      = {1, 2, 3, 4}; /* [2,2] */
+    float xd[4]      = {1, 2, 3, 4};
     int64_t dims2[2] = {2, 2};
     int64_t rdims[1] = {2};
     int64_t reps[2]  = {2, 1};
@@ -390,7 +373,7 @@ static void test_tile(void) {
     RunResult rr     = run_model(nodes, 1, inits, 2, ddims, 1, dummy, outs, 1);
     CHECK("tile: run", rr.rc == 0);
     int shp[2]   = {4, 2};
-    float ref[8] = {1, 2, 3, 4, 1, 2, 3, 4}; /* rows tiled by repeats {2,1} */
+    float ref[8] = {1, 2, 3, 4, 1, 2, 3, 4};
     CHECK("tile: shape", rr.rc == 0 && out_shape_is(rr.outs[0], shp, 2));
     CHECK("tile: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 8));
     FREE_MODEL(rr);
@@ -420,7 +403,7 @@ static void test_range(void) {
 
 static void test_cumsum(void) {
     printf("Test: CumSum\n");
-    float xd[6]       = {1, 2, 3, 4, 5, 6}; /* [2,3] */
+    float xd[6]       = {1, 2, 3, 4, 5, 6};
     int64_t dims2[2]  = {2, 3};
     int64_t scalar[1] = {1};
 
@@ -438,7 +421,7 @@ static void test_cumsum(void) {
 
 static void test_cumsum_variants(void) {
     printf("Test: CumSum (exclusive/reverse)\n");
-    float xd[6]        = {1, 2, 3, 4, 5, 6}; /* [2,3], axis 1 */
+    float xd[6]        = {1, 2, 3, 4, 5, 6};
     int64_t dims2[2]   = {2, 3};
     int64_t axis1[1]   = {1};
     const char* ins[]  = {"X", "A"};
@@ -446,7 +429,6 @@ static void test_cumsum_variants(void) {
     float dummy_axis[1];
     (void)dummy_axis;
 
-    /* exclusive: out[i] = sum_{j<i} */
     {
         Buf inits[1] = {init_i64("A", axis1, 1, (int64_t[]){1}, 1)};
         Buf attrs[1] = {attr_int("exclusive", 1)};
@@ -456,7 +438,6 @@ static void test_cumsum_variants(void) {
         CHECK("cumsum exclusive", rr.rc == 0 && out_matches(rr.outs[0], ref, 6));
         FREE_MODEL(rr);
     }
-    /* reverse inclusive: out[i] = sum_{j>=i} */
     {
         Buf inits[1] = {init_i64("A", axis1, 1, (int64_t[]){1}, 1)};
         Buf attrs[1] = {attr_int("reverse", 1)};
@@ -466,7 +447,6 @@ static void test_cumsum_variants(void) {
         CHECK("cumsum reverse", rr.rc == 0 && out_matches(rr.outs[0], ref, 6));
         FREE_MODEL(rr);
     }
-    /* reverse + exclusive: out[i] = sum_{j>i} */
     {
         Buf inits[1] = {init_i64("A", axis1, 1, (int64_t[]){1}, 1)};
         Buf attrs[2] = {attr_int("reverse", 1), attr_int("exclusive", 1)};
@@ -480,7 +460,7 @@ static void test_cumsum_variants(void) {
 
 static void test_resize_align_corners(void) {
     printf("Test: Resize (linear, align_corners)\n");
-    float xd[4]      = {1, 2, 3, 4}; /* [1,1,2,2] */
+    float xd[4]      = {1, 2, 3, 4};
     int64_t dims4[4] = {1, 1, 2, 2};
     int64_t zdims[1] = {4};
     int64_t sizes[4] = {1, 1, 3, 3};
@@ -502,7 +482,6 @@ static void test_resize_align_corners(void) {
     RunResult rr   = run_model(nodes, 1, inits, 2, dd1, 1, dummy, outs, 1);
     CHECK("resize_align_corners: run", rr.rc == 0);
 
-    /* align_corners: u = o*(in-1)/(out-1) = o*0.5, endpoints coincide */
     float ref[9];
     for (int oy = 0; oy < 3; oy++) {
         float uy = (float)oy * 0.5f;
@@ -546,7 +525,6 @@ static void test_scatter_nd(void) {
     float ref[8] = {0, 1, 90, 91, 92, 93, 6, 7};
     CHECK("scatternd: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 8));
 
-    /* negative index wraps; scalar update on a [2,3] slice */
     float d2[6]        = {0};
     int64_t ddims2[2]  = {2, 3};
     int64_t neg_idx[1] = {-1};
@@ -564,7 +542,6 @@ static void test_scatter_nd(void) {
     CHECK("scatternd: negative index", rr2.rc == 0 && out_matches(rr2.outs[0], ref2, 6));
     FREE_MODEL(rr2);
 
-    /* An out-of-range index is refused instead of being written past the output. */
     int64_t oob_idx[1]  = {8};
     int64_t oob_dims[2] = {1, 1};
     float u3[1]         = {1};
@@ -581,7 +558,7 @@ static void test_scatter_nd(void) {
 
 static void test_resize_nearest(void) {
     printf("Test: Resize (nearest)\n");
-    float xd[4]      = {1, 2, 3, 4}; /* [1,1,2,2] NCHW */
+    float xd[4]      = {1, 2, 3, 4};
     int64_t dims4[4] = {1, 1, 2, 2};
     int64_t sdims[1] = {4};
     float scales[4]  = {1, 1, 2, 2};
@@ -599,8 +576,6 @@ static void test_resize_nearest(void) {
     int64_t dd1[1] = {1};
     RunResult rr   = run_model(nodes, 1, inits, 2, dd1, 1, dummy, outs, 1);
     CHECK("resize_nearest: run", rr.rc == 0);
-    /* half_pixel + round_prefer_floor maps o -> floor((o+0.5)/2): for a
-     * 2x2 -> 4x4 upscale the source rows/cols are {0,0,1,1} */
     float ref[16];
     int smap[4] = {0, 0, 1, 1};
     for (int i = 0; i < 4; i++)
@@ -612,7 +587,7 @@ static void test_resize_nearest(void) {
 
 static void test_resize_linear(void) {
     printf("Test: Resize (linear)\n");
-    float xd[4]      = {1, 2, 3, 4}; /* [1,1,2,2] */
+    float xd[4]      = {1, 2, 3, 4};
     int64_t dims4[4] = {1, 1, 2, 2};
     int64_t zdims[1] = {4};
     int64_t sizes[4] = {1, 1, 3, 3};
@@ -631,7 +606,6 @@ static void test_resize_linear(void) {
     RunResult rr   = run_model(nodes, 1, inits, 2, dd1, 1, dummy, outs, 1);
     CHECK("resize_linear: run", rr.rc == 0);
 
-    /* independent bilinear half_pixel reference */
     float ref[9];
     for (int oy = 0; oy < 3; oy++) {
         float uy = ((float)oy + 0.5f) * (2.0f / 3.0f) - 0.5f;
@@ -660,13 +634,12 @@ static void test_resize_linear(void) {
 
 static void test_reduce_ops(void) {
     printf("Test: ReduceMin/Max/Prod/Sum/Mean\n");
-    float xd[6]        = {1, 5, 2, 7, 3, 6}; /* [2,3] */
+    float xd[6]        = {1, 5, 2, 7, 3, 6};
     int64_t dims2[2]   = {2, 3};
     float dummy[1]     = {0};
     int64_t dd1[1]     = {1};
     const char* outs[] = {"Y"};
 
-    /* ReduceMin over axis 1, keepdim=0 */
     {
         int64_t axes[1] = {1};
         Buf attrs[2]    = {
@@ -682,7 +655,6 @@ static void test_reduce_ops(void) {
         FREE_MODEL(rr);
     }
 
-    /* ReduceMax over all axes (empty axes, noop_with_empty_axes=0), keepdim=1 */
     {
         Buf attrs[1]      = {attr_int("noop_with_empty_axes", 0)};
         Buf inits[1]      = {init_f32("X0", dims2, 2, xd, 6)};
@@ -694,7 +666,6 @@ static void test_reduce_ops(void) {
         FREE_MODEL(rr);
     }
 
-    /* ReduceSum via opset>=13 axes input */
     {
         int64_t axes[1]  = {0};
         int64_t adims[1] = {1};
@@ -710,7 +681,6 @@ static void test_reduce_ops(void) {
         FREE_MODEL(rr);
     }
 
-    /* ReduceProd over axis 1 */
     {
         int64_t axes[1] = {1};
         Buf attrs[2]    = {
@@ -726,7 +696,6 @@ static void test_reduce_ops(void) {
         FREE_MODEL(rr);
     }
 
-    /* ReduceMean over axes {0,1} keepdim=1 */
     {
         int64_t axes[2]   = {0, 1};
         Buf attrs[1]      = {attr_ints("axes", axes, 2)};
@@ -742,7 +711,7 @@ static void test_reduce_ops(void) {
 
 static void test_argmin_argmax(void) {
     printf("Test: ArgMin/ArgMax\n");
-    float xd[6]         = {4, 1, 3, 2, 7, 5}; /* [2,3] */
+    float xd[6]         = {4, 1, 3, 2, 7, 5};
     int64_t dims2[2]    = {2, 3};
     Buf attrs_min[1]    = {attr_int("axis", 1)};
     Buf attrs_max[1]    = {attr_int("axis", 1)};
@@ -756,8 +725,8 @@ static void test_argmin_argmax(void) {
 
     RunResult r2 = run_model(nodes, 2, inits, 1, dims2, 2, xd, outs, 2);
     CHECK("argmin/max: run", r2.rc == 0);
-    float refmin[2] = {1, 0}; /* argmin of {4,1,3} = 1, of {2,7,5} = 0 */
-    float refmax[2] = {0, 1}; /* argmax of {4,1,3} = 0, of {2,7,5} = 1 */
+    float refmin[2] = {1, 0};
+    float refmax[2] = {0, 1};
     CHECK("argmin: values", r2.rc == 0 && out_matches(r2.outs[0], refmin, 2));
     CHECK("argmax: values", r2.rc == 0 && out_matches(r2.outs[1], refmax, 2));
     FREE_MODEL(r2);
@@ -808,7 +777,6 @@ static void test_activations(void) {
         FREE_MODEL(rr);
     }
 
-    /* PReLU with per-channel slope on [2,3] */
     {
         float slope[3]   = {0.5f, 1.0f, 2.0f};
         int64_t sdims[1] = {3};
@@ -835,7 +803,6 @@ static void test_activations(void) {
 static void test_split(void) {
     printf("Test: Split\n");
 
-    /* equal split of [2,4] along axis 1 into 2 pieces */
     {
         float xd[8]        = {0, 1, 2, 3, 4, 5, 6, 7};
         int64_t dims2[2]   = {2, 4};
@@ -856,7 +823,6 @@ static void test_split(void) {
         FREE_MODEL(rr);
     }
 
-    /* explicit split sizes on [4] axis 0: {3,1} */
     {
         float xd[4]      = {10, 11, 12, 13};
         int64_t dims1[1] = {4};
@@ -888,10 +854,8 @@ static void test_elementwise_extras(void) {
     float dummy[1]   = {0};
     int64_t dd1[1]   = {1};
 
-    /* one model, six outputs sharing the same input */
     const char* outs[6] = {"FL", "CE", "RO", "SI", "RC", "PO"};
 
-    /* Pow needs a second input; give it an exponent initializer */
     float expv            = 2.0f;
     int64_t scalar[1]     = {1};
     Buf pow_init          = init_f32("EX", scalar, 1, &expv, 1);
@@ -913,7 +877,7 @@ static void test_elementwise_extras(void) {
 
     float reffl[4] = {1, -3, 3, -1};
     float refce[4] = {2, -2, 4, 0};
-    float refro[4] = {2, -3, 4, 0}; /* inputs chosen away from .5 ties */
+    float refro[4] = {2, -3, 4, 0};
     float refsi[4] = {1, -1, 1, -1};
     float refrc[4] = {1.f / 1.6f, 1.f / -2.7f, 1.f / 3.75f, 1.f / -0.4f};
     float refpo[4] = {1.6f * 1.6f, 2.7f * 2.7f, 14.0625f, 0.16f};
@@ -966,10 +930,9 @@ static void test_variadic_elw(void) {
 static void test_gemm_attrs(void) {
     printf("Test: Gemm (transA/transB/alpha/beta)\n");
 
-    /* baseline: attribute-free Gemm == matmul with B stored [3,4] */
     {
         float Ad[6] = {1, 2, 3, 4, 5, 6};
-        float BdT[12]; /* [3,4]: column j = kernel j */
+        float BdT[12];
         float Bsrc[12] = {
             1, 0, 2, 0, 1, 1, 1, 1, 0, 2, 0, 1,
         };
@@ -999,13 +962,11 @@ static void test_gemm_attrs(void) {
         FREE_MODEL(rr);
     }
 
-    /* full-attribute variant */
-    float Ad[6]  = {1, 2, 3, 4, 5, 6}; /* [2,3] */
+    float Ad[6]  = {1, 2, 3, 4, 5, 6};
     float Bd[12] = {
-        /* [4,3], used transposed */
         1, 0, 2, 0, 1, 1, 1, 1, 0, 2, 0, 1,
     };
-    float Cd[4]      = {1, -1, 0.5f, -0.5f}; /* [4], broadcast over rows */
+    float Cd[4]      = {1, -1, 0.5f, -0.5f};
     int64_t adims[2] = {2, 3}, bdims[2] = {4, 3}, cdims[1] = {4};
 
     Buf attrs[4] = {
@@ -1028,7 +989,6 @@ static void test_gemm_attrs(void) {
     RunResult rr   = run_model(nodes, 1, inits, 3, dd1, 1, dummy, outs, 1);
     CHECK("gemm: run", rr.rc == 0);
 
-    /* A [2,3] times B^T [3,4]: B row k is the k-th output column kernel */
     float ref[8];
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 4; j++) {
@@ -1043,15 +1003,13 @@ static void test_gemm_attrs(void) {
 
 static void test_slice_steps_axes(void) {
     printf("Test: Slice (axes/steps/negative)\n");
-    float xd[24]; /* [2,3,4] */
+    float xd[24];
     for (int i = 0; i < 24; i++)
         xd[i] = (float)i;
     int64_t dims3[3] = {2, 3, 4};
     int64_t sdims[1] = {1};
 
-    /* node 1: last dim, step 2 -> elements {0,2} of dim 2 */
     int64_t st1[1] = {0}, en1[1] = {4}, ax1[1] = {2}, sp1[1] = {2};
-    /* node 2: middle dim, negative start/end -> cols {0,1} */
     int64_t st2[1] = {-3}, en2[1] = {-1}, ax2[1] = {1};
 
     Buf inits[8] = {
@@ -1073,7 +1031,7 @@ static void test_slice_steps_axes(void) {
     RunResult rr   = run_model(nodes, 2, inits, 8, dd1, 1, dummy, outs, 2);
     CHECK("slice: run", rr.rc == 0);
 
-    float ref1[12]; /* [2,3,4] sliced step 2 on last axis -> [2,3,2] = 12 */
+    float ref1[12];
     int n = 0;
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 3; j++)
@@ -1092,16 +1050,12 @@ static void test_slice_steps_axes(void) {
 }
 
 /**
- * MaxPool/AveragePool used to reduce over the whole spatial extent -- that is
- * GlobalMaxPool, not a 2x2 window. A [1,1,4,4] input came back [1,1,1,1] instead
- * of [1,1,2,2], and every downstream layer then saw the wrong shape.
+ * Check that imported MaxPool uses a 2x2 window rather than a global pool.
  * @return (void)
  */
 static void test_maxpool_is_windowed(void) {
     printf("Test: MaxPool windowed (not global)\n");
 
-    /* [1,1,4,4] counting up; 2x2 stride 2 takes the max of each quadrant-ish
-     * 2x2 block, which for this layout is the bottom-right of each block. */
     float xd[16];
     for (int i = 0; i < 16; i++)
         xd[i] = (float)i;
@@ -1147,7 +1101,6 @@ static void test_avgpool_is_windowed(void) {
     if (rr.rc == 0 && rr.outs[0]) {
         Tensor* y = rr.outs[0];
         CHECK("avgpool: output is [1,1,2,2]", y->ndim == 4 && y->shape[2] == 2 && y->shape[3] == 2);
-        /* means of {0,1,4,5}, {2,3,6,7}, {8,9,12,13}, {10,11,14,15} */
         float ref[4] = {2.5f, 4.5f, 10.5f, 12.5f};
         CHECK("avgpool: values", out_matches(y, ref, 4));
     }
@@ -1196,7 +1149,6 @@ static void test_roundtrip_ops_importable(void) {
         FREE_MODEL(rr);
     }
 
-    /* sin/cos values, to show they map to the right op and not just *an* op. */
     const char* ins[]  = {"X"};
     const char* outs[] = {"Y"};
     Buf sn[1]          = {make_node("Sin", ins, 1, outs, 1, NULL, 0)};
@@ -1218,9 +1170,6 @@ static void test_comparison_ops(void) {
     int64_t dims[1] = {4};
     Buf inits[1]    = {init_f32("B", dims, 1, bd, 4)};
 
-    /* Comparisons yield BOOL tensors (uop_binary_ex(..., BINARY_DTYPE_BOOL)),
-     * so the payload is one byte per element -- reading it as float32 would give
-     * denormals, not 0/1. */
     struct {
         const char* op;
         float ref[4];
@@ -1289,11 +1238,10 @@ static void test_bool_initializer_and_attr_reuse(void) {
     uint8_t bits[3]  = {1, 0, 1};
     bw_packed_i64(&tmp, dims3, 1);
     bw_len(&mask, 1, tmp.d, tmp.n);
-    bw_uv(&mask, 2, 9); /* BOOL */
+    bw_uv(&mask, 2, 9);
     bw_len(&mask, 9, bits, sizeof(bits));
     bw_str(&mask, 8, "M");
 
-    /* An int and then a non-packed ints element share the attribute's value union. */
     Buf attr = {.n = 0};
     bw_str(&attr, 1, "axes");
     bw_uv(&attr, 3, 0x4141414141ULL);

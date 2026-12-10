@@ -1,9 +1,3 @@
-/*
- * Standalone PTX assembly code generation (no LLVM dependency).
- * Generates PTX assembly text using snprintf into dynamic buffers.
- * All generated kernels target sm_50+ and use .f32 precision.
- */
-
 #ifndef CML_PTX_CODEGEN_H
 #define CML_PTX_CODEGEN_H
 
@@ -18,10 +12,10 @@ extern "C" {
 struct CMLCUDABackend;
 
 typedef struct CMLPTXCodegen {
-    int sm_version; // e.g. 50 for sm_50
+    int sm_version;
     int kernel_count;
     bool initialized;
-    struct CMLCUDABackend* cuda; // CUDA backend for compilation + launch
+    struct CMLCUDABackend* cuda;
 } CMLPTXCodegen;
 
 /**
@@ -62,4 +56,4 @@ int cml_ptx_execute_graph(CMLPTXCodegen* cg, CMLGraph_t ir);
 }
 #endif
 
-#endif // CML_PTX_CODEGEN_H
+#endif

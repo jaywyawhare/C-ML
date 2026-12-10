@@ -43,12 +43,7 @@ void cml_hevc_parser_free(CMLHEVCParser* parser);
 int cml_hevc_parser_feed(CMLHEVCParser* parser, const uint8_t* data, size_t size);
 
 /**
- * Signal that no further bytes will be fed.
- *
- * A NAL unit is delimited by the start code that FOLLOWS it, so until the stream
- * ends the trailing NAL may still be incomplete and cannot be emitted. Call this
- * after the final cml_hevc_parser_feed() -- otherwise cml_hevc_next_nal() stops
- * one NAL early and the slice data is never returned.
+ * Mark end of input so the trailing NAL unit can be emitted; call after the last feed.
  * @param parser (CMLHEVCParser*)
  * @return (void)
  */
@@ -66,20 +61,10 @@ void cml_hevc_frame_free(CMLHEVCFrame* frame);
 }
 #endif
 
-#endif /* CML_CORE_HEVC_H */
-
-/* ---- Inverse/forward core transforms (H.265 §8.6.4) -----------------------
- * The spec's integer DCT-II and the separable 1-D transforms. These are the
- * standard's defined integer constants (facts, not external reference data): the
- * 4-point matrix is exactly orthogonal, so forward→inverse round-trips the block
- * and it is self-verifiable without reference data. The 8/16/32-point matrices
- * (only approximately orthogonal) and the CABAC/prediction stages still need
- * verified tables and reference streams (not yet wired up). */
+#endif
 
 /**
- * Return the size x size transform matrix (row-major); only the exactly
- * row-orthogonal 4-point DCT-II is exposed, so other sizes and dst (DST-VII)
- * return NULL.
+ * Return the 4x4 DCT-II transform matrix (row-major); NULL for other sizes or DST.
  * @param size (int)
  * @param dst (int)
  * @return (const int16_t*)
@@ -98,14 +83,6 @@ const int16_t* cml_hevc_transform_matrix(int size, int dst);
 int cml_hevc_forward_transform(const int32_t* block, int32_t* coeffs, int size, int dst);
 int cml_hevc_inverse_transform(const int32_t* coeffs, int32_t* block, int size, int dst);
 
-/* ---- Intra prediction (H.265 §8.4.4.2) ------------------------------------
- * Predict an n x n block from its decoded neighbours. `top` holds the 2n samples
- * directly above (p[0..2n-1][-1]), `left` the 2n samples to the left
- * (p[-1][0..2n-1]) and `corner` the above-left sample (p[-1][-1]). `mode` is
- * 0 = planar, 1 = DC, 2..34 = angular (spec Table 8-4). The n x n prediction is
- * written row-major to `out`. DC applies the luma boundary smoothing for n < 32;
- * the optional vertical/horizontal edge filter (modes 10/26) is not applied.
- * Returns 0 on success, -1 on a bad mode, size or NULL pointer. */
 int cml_hevc_intra_predict(int mode, int n, const uint8_t* top, const uint8_t* left, uint8_t corner,
                            uint8_t* out);
 

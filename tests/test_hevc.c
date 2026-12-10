@@ -50,7 +50,6 @@ static int test_nal_extraction_vps(void) {
     if (!p)
         return 0;
 
-    /* VPS NAL: type=32, nal_unit_type in byte0 = (32 << 1) = 0x40 */
     uint8_t stream[] = {
         0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x00,
         0x01, 0x42, 0x01, 0xDD, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xEE,
@@ -83,7 +82,6 @@ static int test_nal_header_parsing(void) {
     if (!p)
         return 0;
 
-    /* IDR_W_RADL: type=19, byte0 = (19 << 1) = 0x26, temporal_id_plus1 = 1 */
     uint8_t stream[] = {
         0x00, 0x00, 0x01, 0x26, 0x01, 0xAA, 0xBB, 0x00, 0x00, 0x01, 0x02, 0x01, 0xCC,
     };
@@ -123,20 +121,14 @@ static int test_emulation_prevention(void) {
     if (!p)
         return 0;
 
-    /* SPS with emulation prevention byte: 00 00 03 should become 00 00 */
     uint8_t sps_nal[] = {
-        0x42, 0x01, /* NAL header: SPS */
-        0x01,       /* sps_video_parameter_set_id(4) + sps_max_sub_layers_minus1(3) +
-                       temporal_id_nesting(1) */
-        0x60, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
-        0x03, 0x00, 0x00, 0x03, 0x00, 0x7B, 0xA0, 0x02, 0x80, /* profile_tier_level padding */
-        0x80, 0x28, 0x80,
+        0x42, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x03, 0x00, 0x7B, 0xA0, 0x02, 0x80, 0x80, 0x28, 0x80,
     };
 
     int w = 0, h = 0;
     int ret = cml_hevc_parse_sps(sps_nal, sizeof(sps_nal), &w, &h);
     cml_hevc_parser_free(p);
-    /* Parse should succeed (dimensions may be arbitrary due to simplified bitstream) */
     return ret == 0;
 }
 
@@ -169,7 +161,6 @@ static int test_iframe_decode_unimplemented_fails_loudly(void) {
     if (!p)
         return 0;
 
-    /* IDR_W_RADL: type=19, byte0 = 0x26, byte1 = 0x01 */
     uint8_t stream[] = {
         0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAA, 0xBB, 0xCC, 0xDD,
         0xEE, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00,
@@ -183,8 +174,6 @@ static int test_iframe_decode_unimplemented_fails_loudly(void) {
         return 0;
     }
 
-    /* Frame reconstruction is not implemented: decode must return NULL and
-     * record the not-implemented error rather than a fake frame. */
     CMLHEVCFrame* frame = cml_hevc_decode_iframe(p, nal);
     int ok              = (frame == NULL);
     ok                  = ok && (error_stack_get_last_code() == CM_NOT_IMPLEMENTED);
@@ -212,7 +201,6 @@ static int test_multiple_nal_sequence(void) {
     if (!p)
         return 0;
 
-    /* VPS, SPS, PPS, IDR sequence */
     uint8_t stream[] = {
         0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0x00, 0x00, 0x00, 0x01, 0x42,
         0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC0, 0xF3, 0x00, 0x00,
@@ -241,22 +229,15 @@ static int test_nal_free_null(void) {
 }
 
 /**
- * A NAL unit is delimited by the start code that FOLLOWS it, so the trailing NAL
- * in a buffer could never be emitted -- cml_hevc_next_nal returned NULL as soon as
- * there was no second start code. For a whole-file feed that silently dropped the
- * last NAL, which is the slice: the only NAL a decoder actually consumes was
- * unreachable. cml_hevc_parser_end_of_stream() is how the caller says no more
- * bytes are coming.
+ * The final NAL in a buffer is emitted only after cml_hevc_parser_end_of_stream().
  * @return (int)
  */
 static int test_final_nal_needs_end_of_stream(void) {
-    /* Two NALs: VPS (type 32) then an IDR_N_LP (type 20). */
     const uint8_t stream[] = {
-        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA, 0xBB,       /* VPS  */
-        0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xCC, 0xDD, 0xEE, /* IDR */
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA, 0xBB, 0x00,
+        0x00, 0x00, 0x01, 0x28, 0x01, 0xCC, 0xDD, 0xEE,
     };
 
-    /* Without EOS: only the first NAL is available. */
     CMLHEVCParser* p = cml_hevc_parser_create();
     if (!p)
         return 0;
@@ -279,7 +260,6 @@ static int test_final_nal_needs_end_of_stream(void) {
         ok = 0;
     }
 
-    /* After EOS the trailing NAL appears, payload intact. */
     cml_hevc_parser_end_of_stream(p);
     CMLHEVCNalUnit* last = cml_hevc_next_nal(p);
     if (ok) {

@@ -1,6 +1,3 @@
-/*
- * Test OpenCL IR backend - verifies GPU execution produces correct results.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -15,11 +12,6 @@
 #include "ops/ir/gpu/opencl_ir_backend.h"
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
-
-/* The helpers and tests below use CHECK/TEST_SUMMARY from test_harness.h and the
- * OpenCL backend, so they only exist when OpenCL is compiled in; otherwise main()
- * skips cleanly. Keeping them unguarded tripped -Werror (unused funcs, implicit
- * CHECK) on no-OpenCL CI configs. */
 
 static float max_abs_diff(float* a, float* b, int n) {
     float mx = 0;
@@ -39,7 +31,6 @@ static void test_matmul(void) {
     printf("Testing MATMUL on GPU...\n");
     int M = 64, K = 128, N = 64;
 
-    /* CPU reference */
     TensorConfig cfg = {0};
     float* a_data    = cml_malloc(M * K * sizeof(float));
     float* b_data    = cml_malloc(K * N * sizeof(float));
@@ -63,7 +54,6 @@ static void test_matmul(void) {
     tensor_free(tc_cpu);
     cml_reset_ir_context();
 
-    /* GPU via OpenCL */
     setenv("BACKEND", "opencl", 1);
     Tensor* ta_gpu    = tensor_from_data(a_data, shape_a, 2, &cfg);
     Tensor* tb_gpu    = tensor_from_data(b_data, shape_b, 2, &cfg);
@@ -97,7 +87,6 @@ static void test_batched_matmul(void) {
     for (int i = 0; i < B * K * N; i++)
         b_data[i] = (float)(i % 5) * 0.1f;
 
-    /* Hand-computed reference: independent GEMM per batch. */
     float* ref = cml_malloc((size_t)B * M * N * sizeof(float));
     for (int bi = 0; bi < B; bi++)
         for (int m = 0; m < M; m++)
@@ -231,9 +220,7 @@ static void test_elementwise(void) {
     int shape[]      = {n};
     TensorConfig cfg = {0};
 
-    /* Test RELU */
     {
-        /* CPU */
         Tensor* t       = tensor_from_data(data, shape, 1, &cfg);
         Tensor* r       = uop_relu(t);
         float* cpu_res  = (float*)tensor_data_ptr(r);
@@ -243,7 +230,6 @@ static void test_elementwise(void) {
         tensor_free(r);
         cml_reset_ir_context();
 
-        /* GPU */
         setenv("BACKEND", "opencl", 1);
         t              = tensor_from_data(data, shape, 1, &cfg);
         r              = uop_relu(t);
@@ -257,13 +243,11 @@ static void test_elementwise(void) {
         cml_free(cpu_copy);
     }
 
-    /* Test ADD with broadcast */
     {
         float* data2 = cml_malloc(sizeof(float));
         data2[0]     = 3.14f;
         int shape2[] = {1};
 
-        /* CPU */
         Tensor* ta      = tensor_from_data(data, shape, 1, &cfg);
         Tensor* tb      = tensor_from_data(data2, shape2, 1, &cfg);
         Tensor* r       = uop_add(ta, tb);
@@ -275,7 +259,6 @@ static void test_elementwise(void) {
         tensor_free(r);
         cml_reset_ir_context();
 
-        /* GPU */
         setenv("BACKEND", "opencl", 1);
         ta             = tensor_from_data(data, shape, 1, &cfg);
         tb             = tensor_from_data(data2, shape2, 1, &cfg);
@@ -309,7 +292,6 @@ static void test_large_matmul_perf(void) {
     int shape_b[]    = {K, N};
     TensorConfig cfg = {0};
 
-    /* Warmup + time GPU */
     setenv("BACKEND", "opencl", 1);
     for (int warmup = 0; warmup < 2; warmup++) {
         Tensor* ta = tensor_from_data(a_data, shape_a, 2, &cfg);
@@ -339,7 +321,6 @@ static void test_large_matmul_perf(void) {
     double gpu_ms = ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6) / iters;
     unsetenv("BACKEND");
 
-    /* Time CPU */
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int i = 0; i < iters; i++) {
         Tensor* ta = tensor_from_data(a_data, shape_a, 2, &cfg);
@@ -361,7 +342,7 @@ static void test_large_matmul_perf(void) {
     cml_free(b_data);
 }
 
-#endif /* CML_HAS_OPENCL */
+#endif
 
 int main(void) {
 #ifdef CML_HAS_OPENCL

@@ -16,9 +16,7 @@ extern "C" {
 typedef Tensor* (*CMLForwardFn)(Tensor* x, void* ctx);
 
 /**
- * Forward-mode Jacobian-vector product J*v, evaluated by the forward-over-reverse
- * (double-VJP) identity so it reuses the reverse-mode engine. Requires the graph
- * autodiff engine (returns NULL under the eager engine).
+ * Forward-mode JVP J*v via double VJP; NULL under the eager engine.
  * @param f (CMLForwardFn) forward map y = f(x)
  * @param ctx (void*) context passed to f
  * @param x (Tensor*) evaluation point
@@ -40,4 +38,4 @@ Tensor* cml_jacfwd(CMLForwardFn f, void* ctx, Tensor* x);
 }
 #endif
 
-#endif /* CML_AUTOGRAD_FORWARD_MODE_H */
+#endif

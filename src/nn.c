@@ -43,9 +43,8 @@ static int realize_module_tensor(Tensor* tensor, const char* caller, const char*
 }
 
 /**
- * Register a non-trainable buffer (e.g. running stats) by name; the tensor is borrowed, the
- * name is copied. Lazy tensors are realized first so they survive IR teardown between steps;
- * -1 if the name already exists or on error.
+ * Register a borrowed non-trainable buffer by name, realizing lazy tensors; -1 on duplicate or
+ * error.
  * @param module (Module*)
  * @param tensor (Tensor*)
  * @param name (const char*)
@@ -142,9 +141,6 @@ int module_init(Module* module, const char* name, ForwardFn forward, FreeFn free
  * @return (Module*)
  */
 Module* module_create(const char* name, ForwardFn forward, FreeFn free) {
-    /* calloc: Module structs are recycled by the allocator; every field must
-     * start zeroed. module_init below sets the standard fields explicitly,
-     * but future additions are covered by the zeroing. */
     Module* module = cml_calloc(1, sizeof(Module));
     if (!module)
         return NULL;
@@ -199,7 +195,6 @@ void module_free(Module* module) {
         module->parameters = NULL;
     }
 
-    /* Buffer names are owned; the Tensors are not (layers free their own). */
     if (module->buffer_names) {
         for (int i = 0; i < module->num_buffers; i++)
             if (module->buffer_names[i])
@@ -218,7 +213,6 @@ void module_free(Module* module) {
     if (specialized_free) {
         specialized_free(module);
     } else {
-
         cml_free(module);
     }
 }
@@ -477,10 +471,6 @@ Tensor* module_forward(Module* module, Tensor* input) {
     if (!module->forward) {
         return NULL;
     }
-    /* Tag every IR node this layer emits with the module path, so the graph
-     * view can collapse thousands of primitives back into the layers they came
-     * from. Nested containers nest naturally (Sequential/Linear). No-op unless
-     * VIZ is set. */
     cml_ir_scope_push(module->name);
     Tensor* out = module->forward(module, input);
     cml_ir_scope_pop();
@@ -608,9 +598,7 @@ void module_set_next(Module* module, Module* next) {
 }
 
 /**
- * Gather the module's parameters (and, if recursive, those of chained modules) into
- * a newly allocated array the caller frees. Sequential already flattens children, so
- * recursion walks the chain without double-counting aliases.
+ * Collect the module's parameters (optionally through chained modules) into a caller-freed array.
  * @param module (Module*)
  * @param params_out (Parameter***)
  * @param num_params_out (int*)
@@ -622,9 +610,6 @@ int module_collect_parameters(Module* module, Parameter*** params_out, int* num_
     if (!module || !params_out || !num_params_out)
         return -1;
 
-    /* sequential_add flattens container children's parameters into the
-     * container's own array, so this walk is complete for Sequential models
-     * without recursing (recursing would double-count the aliases). */
     int total_params = module->num_parameters;
     if (recursive) {
         Module* current = module->next;

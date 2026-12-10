@@ -10,12 +10,12 @@ extern "C" {
 typedef struct LayerNorm {
     Module base;
 
-    int normalized_shape; // Number of features to normalize
+    int normalized_shape;
     float eps;
-    bool affine; // Whether to use learnable parameters
+    bool affine;
 
-    Parameter* weight; // [normalized_shape] (gamma)
-    Parameter* bias;   // [normalized_shape] (beta)
+    Parameter* weight;
+    Parameter* bias;
 } LayerNorm;
 
 LayerNorm* nn_layernorm(int normalized_shape, float eps, bool affine, DType dtype,
@@ -25,4 +25,4 @@ LayerNorm* nn_layernorm(int normalized_shape, float eps, bool affine, DType dtyp
 }
 #endif
 
-#endif // CML_NN_LAYERS_LAYERNORM_H
+#endif

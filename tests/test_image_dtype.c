@@ -89,7 +89,7 @@ static int test_create_incompatible(void) {
     if (!t)
         return 0;
     CMLImageTensor* img = cml_image_tensor_create(t, CML_IMAGE_RGBA32F);
-    int ok              = (img == NULL); /* Should fail: 3 not divisible by 4 */
+    int ok              = (img == NULL);
     tensor_free(t);
     return ok;
 }
@@ -106,7 +106,7 @@ static int test_to_regular(void) {
         return 0;
     }
     Tensor* regular = cml_image_tensor_to_regular(img);
-    int ok          = (regular == t); /* Should return same tensor */
+    int ok          = (regular == t);
     cml_image_tensor_free(img);
     tensor_free(t);
     return ok;

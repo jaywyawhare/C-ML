@@ -1,6 +1,3 @@
-/* Self-contained inflate + PNG decode, validated against Python zlib reference vectors:
- * a raw DEFLATE stream round-trips to its known payload, and a known 3x2 RGB PNG decodes
- * to its known pixels. */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>

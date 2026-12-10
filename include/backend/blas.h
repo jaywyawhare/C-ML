@@ -13,12 +13,11 @@ typedef enum CMLBlasOrder { CML_BLAS_ROW_MAJOR = 101 } CMLBlasOrder;
 typedef enum CMLBlasTranspose { CML_BLAS_NO_TRANS = 111, CML_BLAS_TRANS = 112 } CMLBlasTranspose;
 
 typedef struct CMLBlasContext {
-    void* lib_handle;   /* Dynamic library handle */
-    char lib_name[256]; /* Name of loaded library */
+    void* lib_handle;
+    char lib_name[256];
     bool initialized;
-    bool is_ilp64; /* true → all integer args are int64_t (scipy_openblas64) */
+    bool is_ilp64;
 
-    /* LP64 function pointers (int arguments) */
     void (*cblas_sgemm)(int Order, int TransA, int TransB, int M, int N, int K, float alpha,
                         const float* A, int lda, const float* B, int ldb, float beta, float* C,
                         int ldc);
@@ -35,7 +34,6 @@ typedef struct CMLBlasContext {
                    const float* alpha, const float* A, const int* lda, const float* B,
                    const int* ldb, const float* beta, float* C, const int* ldc);
 
-    /* ILP64 function pointers (int64_t arguments - scipy_openblas64 layout) */
     void (*ilp64_sgemm)(int64_t Order, int64_t TransA, int64_t TransB, int64_t M, int64_t N,
                         int64_t K, float alpha, const float* A, int64_t lda, const float* B,
                         int64_t ldb, float beta, float* C, int64_t ldc);
@@ -57,8 +55,6 @@ typedef struct CMLBlasContext {
     int max_threads;
     int cur_threads;
 
-    /* Reusable pack scratch buffers - allocated lazily, grown as needed.
-     * Eliminates per-call aligned_alloc/free in the packed GEMM hot path. */
     float* pack_a_buf;
     size_t pack_a_size;
     float* pack_b_buf;
@@ -184,9 +180,7 @@ float cml_blas_snrm2(CMLBlasContext* ctx, const float* x, int n);
 const char* cml_blas_get_library_name(CMLBlasContext* ctx);
 
 /**
- * Set/get the global BLAS thread count (MKL/OpenBLAS/BLIS/ILP64).
- * The underlying library thread pool is process-global, so this affects all
- * subsequent GEMM calls regardless of which CMLBlasContext issues them.
+ * Set or get the process-global BLAS thread count.
  * @param n (int)
  * @return (void)
  */
@@ -197,4 +191,4 @@ int cml_blas_get_num_threads(void);
 }
 #endif
 
-#endif /* CML_BACKEND_BLAS_H */
+#endif

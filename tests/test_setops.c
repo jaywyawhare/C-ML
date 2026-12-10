@@ -1,4 +1,3 @@
-/* Set operations (intersect1d, union1d, setdiff1d, isin), checked against NumPy. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -40,7 +39,6 @@ static int test_setops(void) {
 }
 
 static int test_intersect_dedup(void) {
-    /* duplicates collapse; result is unique and sorted. */
     float x[] = {2, 2, 1, 3, 3}, y[] = {3, 2, 2};
     Tensor* X = cml_tensor_1d(x, 5);
     Tensor* Y = cml_tensor_1d(y, 3);

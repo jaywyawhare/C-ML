@@ -1,5 +1,3 @@
-
-
 #ifndef CML_OPS_IR_VALIDATE_H
 #define CML_OPS_IR_VALIDATE_H
 

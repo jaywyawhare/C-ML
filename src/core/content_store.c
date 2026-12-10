@@ -137,7 +137,7 @@ int cml_cas_put(CMLContentStore* store, Tensor* t, CMLCasKey* out_key) {
 
     CasEntry* existing = cas_find(store, key);
     if (existing)
-        return 0; /* deduped: identical content already held */
+        return 0;
 
     CasEntry* e = (CasEntry*)cml_calloc(1, sizeof(CasEntry));
     if (!e)

@@ -40,8 +40,6 @@ static Tensor* rmsnorm_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    /* One fused kernel (x * rsqrt(mean(x^2)+eps) * weight) instead of a
-     * materialized mul/mean/add/sqrt/div/mul chain; see uop_rmsnorm. */
     Tensor* output = uop_rmsnorm(input, rn->weight->tensor, rn->eps);
     if (!output)
         return NULL;

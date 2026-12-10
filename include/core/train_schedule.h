@@ -8,17 +8,6 @@
 extern "C" {
 #endif
 
-/* Whole-training-job-up-front schedule.
- *
- * Hotz's point: rather than a data loader that pulls a batch each step inside a
- * Python loop, specify the entire job up front -- every step's samples as one
- * (nsteps x batch) plan -- so the backend sees the whole schedule and nothing is
- * decided per step at runtime. This materializes that plan deterministically
- * from a seed (threefry-shuffled epochs, reshuffled each epoch, wrapping across
- * epochs) so the sample order is fixed, reproducible and inspectable before the
- * first step runs. A batch is then a gather of precomputed indices, not a loader
- * callback.
- */
 typedef struct CMLTrainSchedule CMLTrainSchedule;
 
 /**

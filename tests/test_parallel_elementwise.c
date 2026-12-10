@@ -1,5 +1,3 @@
-/* Large elementwise ops must use the threadpool-parallel SIMD path (n above the
- * parallel threshold) and stay bit-correct vs a serial reference. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -9,7 +7,7 @@
 int main(void) {
     cml_init();
     printf("=== Parallel elementwise (large tensors) ===\n");
-    int N    = 50000; /* > the 10000 parallel threshold */
+    int N    = 50000;
     float* a = (float*)malloc((size_t)N * sizeof(float));
     float* b = (float*)malloc((size_t)N * sizeof(float));
     for (int i = 0; i < N; i++) {

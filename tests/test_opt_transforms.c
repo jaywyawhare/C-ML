@@ -9,10 +9,6 @@
 #include "test_harness.h"
 #include "linear_program_fixture.h"
 
-/* ── Helpers ── */
-
-/* ── Create / free tests ── */
-
 static int test_create_free(void) {
     CMLOptList* list = cml_opt_list_create();
     if (!list)
@@ -74,8 +70,6 @@ static int test_add_many(void) {
     return 1;
 }
 
-/* ── Type name test ── */
-
 static int test_type_names(void) {
     if (strcmp(cml_opt_type_name(OPT_LOCAL), "LOCAL") != 0)
         return 0;
@@ -92,8 +86,6 @@ static int test_type_names(void) {
     return 1;
 }
 
-/* ── Apply null args ── */
-
 static int test_apply_null(void) {
     if (cml_opt_apply(NULL, NULL) != -1)
         return 0;
@@ -105,8 +97,6 @@ static int test_apply_null(void) {
     cml_opt_list_free(list);
     return 1;
 }
-
-/* ── UNROLL transform ── */
 
 static int test_unroll_basic(void) {
     int extents[]       = {32, 16};
@@ -143,7 +133,7 @@ static int test_unroll_bad_factor(void) {
         return 0;
 
     CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_UNROLL, 0, 5); /* 32 % 5 != 0 */
+    cml_opt_list_add(opts, OPT_UNROLL, 0, 5);
 
     int rc = cml_opt_apply(opts, prog);
     if (rc == 0) {
@@ -156,8 +146,6 @@ static int test_unroll_bad_factor(void) {
     linear_program_free(prog);
     return 1;
 }
-
-/* ── UPCAST transform ── */
 
 static int test_upcast_basic(void) {
     int extents[]       = {64};
@@ -208,7 +196,7 @@ static int test_upcast_non_power2(void) {
         return 0;
 
     CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_UPCAST, 0, 3); /* not power of 2 */
+    cml_opt_list_add(opts, OPT_UPCAST, 0, 3);
 
     int rc = cml_opt_apply(opts, prog);
     if (rc == 0) {
@@ -221,8 +209,6 @@ static int test_upcast_non_power2(void) {
     linear_program_free(prog);
     return 1;
 }
-
-/* ── GROUP transform ── */
 
 static int test_group_basic(void) {
     int extents[]       = {256};
@@ -257,8 +243,6 @@ static int test_group_basic(void) {
     linear_program_free(prog);
     return 1;
 }
-
-/* ── LOCAL transform ── */
 
 static int test_local_basic(void) {
     int extents[]       = {128};
@@ -300,8 +284,6 @@ static int test_local_basic(void) {
     return 1;
 }
 
-/* ── PADTO transform ── */
-
 static int test_padto_basic(void) {
     int extents[]       = {50};
     LinearProgram* prog = make_prog(1, extents, UOP_ADD);
@@ -318,7 +300,7 @@ static int test_padto_basic(void) {
         return 0;
     }
 
-    if (prog->loop_axes[0] != 64) { /* ceil(50/16)*16 = 64 */
+    if (prog->loop_axes[0] != 64) {
         printf("(expected 64, got %d) ", prog->loop_axes[0]);
         cml_opt_list_free(opts);
         linear_program_free(prog);
@@ -358,15 +340,12 @@ static int test_padto_already_aligned(void) {
     return 1;
 }
 
-/* ── NOLOCALS transform ── */
-
 static int test_nolocals(void) {
     int extents[]       = {128};
     LinearProgram* prog = make_prog(1, extents, UOP_ADD);
     if (!prog)
         return 0;
 
-    /* First apply LOCAL to add shared memory ops. */
     CMLOptList* opts1 = cml_opt_list_create();
     cml_opt_list_add(opts1, OPT_LOCAL, 0, 16);
     cml_opt_apply(opts1, prog);
@@ -402,8 +381,6 @@ static int test_nolocals(void) {
     linear_program_free(prog);
     return 1;
 }
-
-/* ── Combination tests ── */
 
 static int test_group_then_upcast(void) {
     int extents[]       = {256, 64};
@@ -473,8 +450,6 @@ static int test_unroll_then_upcast(void) {
     return 1;
 }
 
-/* ── Enumeration tests ── */
-
 static int test_enumerate_basic(void) {
     int extents[]       = {32, 16};
     LinearProgram* prog = make_prog(2, extents, UOP_ADD);
@@ -499,7 +474,6 @@ static int test_enumerate_basic(void) {
         return 0;
     }
 
-    /* First should be the empty baseline. */
     if (lists[0]->num_opts != 0) {
         printf("(first list not empty) ");
         for (int i = 0; i < count; i++)
@@ -570,7 +544,6 @@ static int test_enumerate_all_valid(void) {
 
     int valid = 0;
     for (int i = 0; i < count; i++) {
-        /* Clone the program and try applying. */
         LinearProgram* clone = make_prog(2, extents, UOP_ADD);
         if (!clone)
             continue;
@@ -584,15 +557,12 @@ static int test_enumerate_all_valid(void) {
     cml_free(lists);
     linear_program_free(prog);
 
-    /* At least the baseline should always be valid. */
     if (valid < 1) {
         printf("(no valid configs) ");
         return 0;
     }
     return 1;
 }
-
-/* ── Invalid axis tests ── */
 
 static int test_bad_axis(void) {
     int extents[]       = {32};
@@ -601,7 +571,7 @@ static int test_bad_axis(void) {
         return 0;
 
     CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_UNROLL, 5, 4); /* axis 5 doesn't exist */
+    cml_opt_list_add(opts, OPT_UNROLL, 5, 4);
 
     int rc = cml_opt_apply(opts, prog);
     if (rc == 0) {

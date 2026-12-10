@@ -10,26 +10,26 @@ extern "C" {
 #endif
 
 typedef enum {
-    CML_IMAGE_NONE = 0, /* Not an image tensor */
-    CML_IMAGE_RGBA8,    /* 4x uint8 per pixel */
-    CML_IMAGE_RGBA16F,  /* 4x float16 per pixel */
-    CML_IMAGE_RGBA32F,  /* 4x float32 per pixel */
-    CML_IMAGE_R32F,     /* 1x float32 per pixel (single channel) */
-    CML_IMAGE_RG32F,    /* 2x float32 per pixel */
-    CML_IMAGE_R16F,     /* 1x float16 per pixel */
-    CML_IMAGE_RG16F,    /* 2x float16 per pixel */
+    CML_IMAGE_NONE = 0,
+    CML_IMAGE_RGBA8,
+    CML_IMAGE_RGBA16F,
+    CML_IMAGE_RGBA32F,
+    CML_IMAGE_R32F,
+    CML_IMAGE_RG32F,
+    CML_IMAGE_R16F,
+    CML_IMAGE_RG16F,
 } CMLImageFormat;
 
 typedef struct CMLImageTensor {
-    Tensor* tensor;        /* Underlying tensor data */
-    CMLImageFormat format; /* Image format */
-    int width;             /* Texture width */
-    int height;            /* Texture height */
-    int channels;          /* Number of channels (1, 2, or 4) */
-    int base_shape[4];     /* Original tensor shape before image conversion */
-    int base_ndim;         /* Original number of dimensions */
-    void* texture_handle;  /* GPU texture object (backend-specific) */
-    bool is_bound;         /* Whether bound to GPU texture */
+    Tensor* tensor;
+    CMLImageFormat format;
+    int width;
+    int height;
+    int channels;
+    int base_shape[4];
+    int base_ndim;
+    void* texture_handle;
+    bool is_bound;
 } CMLImageTensor;
 
 bool cml_image_dtype_compatible(const int* shape, int ndim, CMLImageFormat format);
@@ -56,4 +56,4 @@ void cml_image_tensor_print(const CMLImageTensor* img);
 }
 #endif
 
-#endif /* CML_IMAGE_DTYPE_H */
+#endif

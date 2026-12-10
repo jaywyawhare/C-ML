@@ -1,18 +1,3 @@
-/* Regression guard for the training-loop graph-accumulation fix.
- *
- * A hand-written loop that reuses the same parameters (as the Python bindings
- * do) must not pile every step's autograd graph onto them - otherwise each
- * backward re-traverses all prior steps (O(n^2) blow-up + compounding gradients
- * -> divergence/hang). The C training loop avoids this by freeing the loss each
- * step; cml_autograd_step_end() gives the same guarantee without freeing the
- * loss object (it detaches it and resets the accumulated graph), which is what
- * language bindings that keep the loss alive rely on.
- *
- * This trains Linear(1,1) SGD on y = 2x+1 WITHOUT freeing the loss each step,
- * using cml_autograd_step_end() as the per-step boundary, and asserts it
- * converges (it diverges/hangs without the boundary reset).
- */
-
 #include "cml.h"
 #include "nn.h"
 #include "autograd/autograd.h"
@@ -50,12 +35,12 @@ int main(void) {
     float final_loss = INFINITY;
     for (int e = 0; e < 300; e++) {
         optimizer_zero_grad(opt);
-        Tensor* out  = module_forward(model, X); /* reused X + params, loss NOT freed */
+        Tensor* out  = module_forward(model, X);
         Tensor* loss = tensor_mse_loss(out, Y);
         tensor_backward(loss, NULL, false, false);
         optimizer_step(opt);
         final_loss = get_scalar(loss);
-        cml_autograd_step_end(loss); /* detach loss + reset the step graph */
+        cml_autograd_step_end(loss);
     }
 
     optimizer_free(opt);

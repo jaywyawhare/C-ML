@@ -1,4 +1,3 @@
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -216,7 +215,6 @@ static int test_erf_bounds(void) {
 }
 
 static int test_asin_acos_identity(void) {
-
     float data[]  = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
     int n         = (int)(sizeof(data) / sizeof(data[0]));
     int shape[]   = {n};
@@ -235,7 +233,6 @@ static int test_asin_acos_identity(void) {
 }
 
 static int test_atan_range(void) {
-
     float data[] = {-1000.0f, -1.0f, 0.0f, 1.0f, 1000.0f};
     int n        = (int)(sizeof(data) / sizeof(data[0]));
     int shape[]  = {n};
@@ -432,7 +429,6 @@ static int test_comparison_ops(void) {
     tensor_ensure_executed(gt);
     tensor_ensure_executed(ge);
 
-    /* comparisons now return DTYPE_BOOL; read values via tensor_get_float. */
     if (eq->dtype != DTYPE_BOOL || gt->dtype != DTYPE_BOOL)
         return 0;
     float eeq[] = {1, 0, 0, 0}, ene[] = {0, 1, 1, 1};

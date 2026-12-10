@@ -1,10 +1,5 @@
 /**
- * A synthetic LinearProgram for the linearizer/optimizer suites.
- *
- * test_heuristic_opt and test_opt_transforms both need a well-formed program to
- * transform -- nested loops around a load/compute/store -- and both must build
- * it the same way, or a transform that passes in one suite proves nothing about
- * the other.
+ * Shared synthetic LinearProgram for the linearizer and optimizer test suites.
  */
 #ifndef CML_LINEAR_PROGRAM_FIXTURE_H
 #define CML_LINEAR_PROGRAM_FIXTURE_H
@@ -14,8 +9,6 @@
 #include "ops/ir/linearize.h"
 #include "alloc/cml_allocator.h"
 
-/* `num_axes` nested loops over `extents`, wrapping one load -> compute(`uop`)
- * -> store. Returns NULL on allocation failure. */
 static inline LinearProgram* make_prog(int num_axes, const int* extents, UOpType uop) {
     LinearProgram* prog = linear_program_create();
     if (!prog)
@@ -77,4 +70,4 @@ static inline LinearProgram* make_prog(int num_axes, const int* extents, UOpType
     return prog;
 }
 
-#endif /* CML_LINEAR_PROGRAM_FIXTURE_H */
+#endif

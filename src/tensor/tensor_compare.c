@@ -119,7 +119,6 @@ Tensor* tensor_logical_xor(Tensor* a, Tensor* b) {
     if (!a || !b)
         return NULL;
 
-    /* No UOP_LOGICAL_XOR primitive, so compose it as (a || b) && !(a && b). */
     Tensor* or_ab = uop_logical_or(a, b);
     if (!or_ab)
         return NULL;

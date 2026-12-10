@@ -1,9 +1,3 @@
-/* cml_train static_graph mode: build the fwd+bwd graph ONCE, then every batch
- * memcpys new data into fixed buffers, cml_ir_reexecute()s (no rebuild), and
- * applies an in-place SGD step. This test runs a single static training in its
- * own process (the static mode reuses the global graph/cache, so mixing it with
- * other full graph executions in the same process is not supported) and checks
- * that it converges on a small linear-regression problem. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -16,8 +10,6 @@ static float g_first = -1.0f, g_last = 0.0f;
 static int on_batch(int epoch, int batch, float loss, void* ud) {
     (void)epoch;
     (void)ud;
-    /* Track batch 0 only (shuffle=false, so it's the same data every epoch) - a
-     * clean convergence signal, unlike comparing losses of different batches. */
     if (batch == 0) {
         if (g_first < 0.0f)
             g_first = loss;
@@ -36,11 +28,11 @@ int main(void) {
             X[s * in + j] = 0.1f * ((s * in + j) % 5) - 0.2f;
             acc += X[s * in + j] * (j + 1);
         }
-        Y[s] = acc; /* y = x0 + 2x1 + 3x2 (exactly linear) */
+        Y[s] = acc;
     }
     cml_reset_ir_context();
     Dataset* ds    = dataset_from_arrays(X, Y, N, in, out);
-    DataLoader* dl = dataloader_create(ds, 4, false); /* constant-shape batches */
+    DataLoader* dl = dataloader_create(ds, 4, false);
     Module* model  = (Module*)cml_nn_linear(in, out, DTYPE_FLOAT32, DEVICE_CPU, true);
     module_set_training(model, true);
     Optimizer* opt = optim_sgd_for_model(model, 0.03f, 0.0f, 0.0f);
@@ -50,7 +42,7 @@ int main(void) {
     cfg.epochs                 = 150;
     cfg.verbose                = false;
     cfg.use_progress_bar       = false;
-    cfg.static_graph           = true; /* the feature under test */
+    cfg.static_graph           = true;
     cfg.callbacks.on_batch_end = on_batch;
 
     printf("=== cml_train static_graph mode ===\n");

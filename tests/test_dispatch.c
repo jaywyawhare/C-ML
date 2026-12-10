@@ -23,7 +23,6 @@ static int test_dispatch_create(void) {
         return 0;
     }
 
-    // CPU fallback should always be available
     if (ctx->backends[CML_BACKEND_CPU_FALLBACK].status != CML_BACKEND_STATUS_AVAILABLE) {
         cml_dispatch_free(ctx);
         return 0;
@@ -65,7 +64,6 @@ static int test_backend_detection(void) {
 
     int num_backends = cml_dispatch_detect_backends(ctx);
 
-    // At least CPU fallback should be detected
     if (num_backends < 1) {
         cml_dispatch_free(ctx);
         return 0;
@@ -99,7 +97,6 @@ static int test_backend_names(void) {
     if (!name || strlen(name) == 0)
         return 0;
 
-    // Invalid backend should return "Unknown"
     name = cml_dispatch_backend_name(CML_BACKEND_COUNT + 1);
     if (!name)
         return 0;
@@ -114,7 +111,6 @@ static int test_set_preferred(void) {
 
     cml_dispatch_detect_backends(ctx);
 
-    // Setting CPU fallback should always succeed
     int result = cml_dispatch_set_preferred(ctx, CML_BACKEND_CPU_FALLBACK);
     if (result != 0) {
         cml_dispatch_free(ctx);
@@ -170,7 +166,6 @@ static int test_backend_info(void) {
         return 0;
     }
 
-    // Invalid backend should return NULL
     info = cml_dispatch_get_backend_info(ctx, CML_BACKEND_COUNT + 1);
     if (info != NULL) {
         cml_dispatch_free(ctx);
@@ -239,7 +234,6 @@ static int test_dispatch_execute_simple(void) {
         b_data[i] = (float)(i + 1);
     }
 
-    // Add operation (adds to global IR context)
     Tensor* result = tensor_add(a, b);
     if (!result) {
         tensor_free(a);
@@ -249,15 +243,12 @@ static int test_dispatch_execute_simple(void) {
         return 0;
     }
 
-    // Execute via dispatch
     int exec_result = cml_dispatch_execute(ctx, ir, NULL, 0, NULL, 0);
 
     int success = (exec_result == 0);
 
-    // Verify result if execution succeeded
     if (success && result->data) {
         float* r_data = (float*)result->data;
-        // Expected: [0+1, 1+2, 2+3, 3+4] = [1, 3, 5, 7]
         if (r_data[0] != 1.0f || r_data[1] != 3.0f || r_data[2] != 5.0f || r_data[3] != 7.0f) {
             success = 0;
         }
@@ -278,18 +269,15 @@ static int test_env_backend_selection(void) {
 
     cml_dispatch_detect_backends(ctx);
 
-    // Save original env
     char* original = getenv("BACKEND");
     char* saved    = NULL;
     if (original) {
         saved = cml_strdup(original);
     }
 
-    // Test setting via env
     setenv("BACKEND", "fallback", 1);
     int result = cml_dispatch_set_from_env(ctx);
 
-    // Restore original env
     if (saved) {
         setenv("BACKEND", saved, 1);
         cml_free(saved);

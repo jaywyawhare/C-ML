@@ -1,11 +1,3 @@
-/* Multi-device schedule partitioning.
- *
- * multi_schedule_* is an analysis layer: it splits a CMLSchedule across devices,
- * records the cross-device transfers a real executor would need, and totals the
- * cost. It had no tests, and multi_schedule_run() used to return 0 for a schedule
- * whose compute steps it never executed -- these pin the figures that are
- * computed for real, and the honest failure for the part that is not.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -71,9 +63,7 @@ static bool test_build_and_free(void) {
 }
 
 /**
- * Every kernel in the source schedule must land on exactly one device -- a
- * partition that dropped or duplicated kernels would still "work" but compute
- * the wrong thing.
+ * Check that partitioning assigns every kernel to exactly one device.
  * @return (bool)
  */
 static bool test_partition_preserves_kernel_count(void) {
@@ -121,7 +111,6 @@ static bool test_single_device_needs_no_transfers(void) {
             printf("(single device reported transfers) ");
             ok = false;
         }
-        /* With no cross-device step, run() only has compute steps to refuse. */
         if (ok && multi_schedule_run(ms) == 0 && ms->num_steps > 0) {
             printf("(claimed it ran compute steps) ");
             ok = false;
@@ -178,7 +167,7 @@ static bool test_bad_args(void) {
     ok      = ok && multi_schedule_run(NULL) == -1;
     ok      = ok && multi_schedule_xfer_bytes(NULL) == 0;
     ok      = ok && multi_schedule_total_kernels(NULL) == 0;
-    multi_schedule_free(NULL); /* must not crash */
+    multi_schedule_free(NULL);
 
     CMLSchedule* s = build_schedule();
     if (s) {
@@ -192,9 +181,7 @@ static bool test_bad_args(void) {
 }
 
 static bool test_p2p_query_is_reflexive(void) {
-    /* A device is trivially reachable from itself; the query must not crash on
-     * out-of-range ids either. */
-    (void)devices_p2p_capable(0, 0); /* value is backend-dependent; the call must be safe */
+    (void)devices_p2p_capable(0, 0);
     (void)devices_p2p_capable(0, 99);
     (void)devices_p2p_capable(-1, 0);
     return true;

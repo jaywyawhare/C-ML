@@ -19,7 +19,6 @@ static Tensor* rand3(int b, int s, int d) {
     return t;
 }
 
-/* Independent O(n^2) reference matching the fold-kernel masking/bias semantics exactly. */
 static void ref_attention(const float* Q, const float* K, const float* V, int seq_q, int seq_kv,
                           int H, int KVH, int D, bool causal, int window, int num_sink,
                           bool use_alibi, float* out) {
@@ -125,8 +124,7 @@ static void test_rope_scaling(void) {
     int seq = 4, dim = 8;
     for (int mode = 0; mode < 3; mode++) {
         float factor = 4.0f;
-        /* Build x with every rotation pair set to (1,0). */
-        float* buf = (float*)cml_malloc((size_t)seq * dim * sizeof(float));
+        float* buf   = (float*)cml_malloc((size_t)seq * dim * sizeof(float));
         for (int s = 0; s < seq; s++)
             for (int i = 0; i < dim / 2; i++) {
                 buf[s * dim + 2 * i]     = 1.0f;
@@ -145,7 +143,6 @@ static void test_rope_scaling(void) {
                             .scaling_factor = factor};
         cml_rope_forward(x, 0, &rc);
 
-        /* Recompute expected angles from the scaling definition, independently. */
         float base = 10000.0f, pos_scale = 1.0f;
         if (mode == CML_ROPE_SCALING_LINEAR)
             pos_scale = 1.0f / factor;

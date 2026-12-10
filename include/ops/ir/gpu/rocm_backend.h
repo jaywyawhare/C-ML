@@ -12,7 +12,6 @@ extern "C" {
 struct Tensor;
 typedef struct Tensor Tensor;
 
-// HIP types (avoid requiring hip_runtime.h)
 typedef int hipDevice_t;
 typedef void* hipCtx_t;
 typedef void* hipModule_t;
@@ -22,8 +21,8 @@ typedef void* hipDeviceptr_t;
 typedef int hipError_t;
 
 typedef struct CMLROCmBackend {
-    void* hip_lib;    // libamdhip64.so handle
-    void* hiprtc_lib; // libhiprtc.so handle
+    void* hip_lib;
+    void* hiprtc_lib;
 
     hipDevice_t device;
     hipCtx_t context;
@@ -59,9 +58,6 @@ typedef struct CMLROCmBackend {
     hipError_t (*hipStreamSynchronize)(hipStream_t stream);
     hipError_t (*hipDeviceSynchronize)(void);
 
-    /* Events (optional - HCQ signals use them when present; loaded lazily and
-     * may be NULL on old runtimes, in which case callers fall back to
-     * stream-synchronize semantics). */
     hipError_t (*hipEventCreate)(void** event);
     hipError_t (*hipEventDestroy)(void* event);
     hipError_t (*hipEventRecord)(void* event, hipStream_t stream);
@@ -101,4 +97,4 @@ int cml_rocm_download_tensor(CMLROCmBackend* backend, Tensor* tensor);
 }
 #endif
 
-#endif // CML_GPU_ROCM_BACKEND_H
+#endif

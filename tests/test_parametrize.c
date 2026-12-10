@@ -1,9 +1,3 @@
-/*
- * weight_norm / spectral_norm parametrizations, validated against closed-form
- * oracles: hand-computed w = g*v/||v|| for weight_norm, a diagonal matrix with a
- * known largest singular value for spectral_norm, plus finite-difference checks
- * that gradients flow through both.
- */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -36,7 +30,7 @@ static int test_weight_norm_forward(void) {
         return 0;
     }
     float* got    = (float*)tensor_data_ptr(w);
-    float want[4] = {1.2f, 1.6f, 0.0f, 10.0f}; /* g*v/||v|| per row (||v||=5 both) */
+    float want[4] = {1.2f, 1.6f, 0.0f, 10.0f};
     int ok        = 1;
     for (int i = 0; i < 4; i++)
         if (fabsf(got[i] - want[i]) > 1e-5f)
@@ -45,7 +39,6 @@ static int test_weight_norm_forward(void) {
     return ok;
 }
 
-/* sum(weight_norm(v,g)) as a scalar, for finite differencing one g element. */
 static float wn_loss(const float* vd, const float* gd) {
     int vsh[2] = {2, 2};
     int gsh[1] = {2};
@@ -96,7 +89,6 @@ static int test_weight_norm_grad(void) {
 }
 
 static int test_spectral_norm_sigma(void) {
-    /* diag(3,2,1): largest singular value is 3, so w = W/3 has spectral norm 1. */
     float wd[9] = {3, 0, 0, 0, 2, 0, 0, 0, 1};
     float ud[3] = {1, 1, 1};
     int wsh[2]  = {3, 3};
@@ -110,8 +102,7 @@ static int test_spectral_norm_sigma(void) {
         return 0;
     }
     float* got = (float*)tensor_data_ptr(w);
-    /* W/sigma with sigma=3: diagonal becomes 1, 2/3, 1/3. */
-    int ok = fabsf(got[0] - 1.0f) < 1e-3f && fabsf(got[4] - 2.0f / 3.0f) < 1e-3f &&
+    int ok     = fabsf(got[0] - 1.0f) < 1e-3f && fabsf(got[4] - 2.0f / 3.0f) < 1e-3f &&
              fabsf(got[8] - 1.0f / 3.0f) < 1e-3f;
     cml_reset_ir_context();
     return ok;
@@ -152,8 +143,7 @@ static int test_spectral_norm_grad(void) {
     cml_reset_ir_context();
 
     const float eps = 1e-3f;
-    /* Check a few entries; u is converged so sigma's dependence on W is smooth. */
-    int idxs[3] = {0, 4, 1};
+    int idxs[3]     = {0, 4, 1};
     for (int k = 0; k < 3; k++) {
         int i     = idxs[k];
         float s   = wd[i];

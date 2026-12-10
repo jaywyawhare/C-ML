@@ -69,7 +69,6 @@ int main(void) {
     cfg.verbose          = false;
     cfg.use_progress_bar = false;
 
-    /* An attached sink must get the train and validation splits, and no test split. */
     TrainingMetrics* sink = training_metrics_create(cfg.epochs);
     optimizer_set_metrics(optimizer, sink);
 

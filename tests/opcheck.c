@@ -96,9 +96,8 @@ int main(void) {
         Tensor* expv  = tensor_exp(x);
         Tensor* logv  = tensor_log(x);
         Tensor* sqrtv = tensor_sqrt(x);
-        /* Use separate tensor for trig so we do not overwrite x before exp/log/sqrt run */
-        Tensor* x2 = tensor_empty(shape, 1, &config);
-        float tv[] = {0.0f, 0.5f, 1.0f, 1.5f};
+        Tensor* x2    = tensor_empty(shape, 1, &config);
+        float tv[]    = {0.0f, 0.5f, 1.0f, 1.5f};
         for (int i = 0; i < 4; i++)
             tensor_set_float(x2, (size_t)i, tv[i]);
         Tensor* sinv = tensor_sin(x2);

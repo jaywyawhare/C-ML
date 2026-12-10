@@ -12,80 +12,33 @@
 #include <unistd.h>
 #endif
 
-/* Timings for one kernel signature, accumulated over the whole run.
- *
- * The dashboard folds every span into a (phase -> kind -> op:numel) tree and
- * sums ms/count; it never reads a span individually and never uses their order.
- * Storing one record per execution therefore bought nothing and cost a great
- * deal: a 300-step run wrote 1.2 MB, and the 20k-span cap kept the EARLIEST
- * spans, so a long run ended up showing warmup and cold-cache iterations while
- * the steady state it was meant to profile was discarded.
- *
- * Accumulating into the same key the consumer groups by is bounded by the
- * number of distinct kernel signatures (tens), not by steps x nodes -- so the
- * whole run is covered with no cap and no truncation bias.
- *
- * Op/kind/phase are static string literals (uop_type_to_string / the
- * classifiers below), so identity comparison on the pointers is exact and
- * avoids strcmp on every executed node. */
 typedef struct {
-    const char* op;    /* UOP name, e.g. "MATMUL"           */
-    const char* kind;  /* coarse class, e.g. "matmul"       */
-    const char* phase; /* "forward" | "backward"            */
-    /* Module path the node was built under, e.g. "Sequential/Linear". This is
-     * the only real hierarchy in a profile of a lazy graph -- there is no call
-     * stack to sample -- so it is what gives the flame graph its depth.
-     *
-     * Owned, not borrowed: the graph is reset between batches, which frees every
-     * node and its scope string, while these entries live until process exit.
-     * NULL outside a module forward. */
+    const char* op;
+    const char* kind;
+    const char* phase;
     char* scope;
-    /* Folded creation stack, borrowed idea from `scope` but far deeper: this is
-     * what gives the flame graph its shape. Owned, for the same lifetime reason. */
     char* stack;
-    long long numel; /* output element count (work size)  */
+    long long numel;
     double total_ms;
-    double max_ms; /* slowest single execution: catches outlier steps */
-    /* The first execution of a signature, kept apart from the rest.
-     *
-     * The timing bracket in the executor wraps JIT compilation, which only
-     * happens once per signature, so that first sample is compile + first-touch
-     * allocation rather than kernel time -- routinely 99% of an entry's total
-     * across hundreds of calls. Left mixed in, it makes every width in the flame
-     * graph a measure of compilation. Kept here so a reader can subtract it and
-     * see steady state, without losing the number itself. */
+    double max_ms;
     double first_ms;
-    long long count; /* executions folded into this entry */
+    long long count;
 } FlameEntry;
 
-/* Distinct signatures in a real graph number in the tens; this is a ceiling
- * against pathological graphs, not an expected limit. */
 #define FLAME_MAX_ENTRIES 4096
 
 static FlameEntry* g_entries = NULL;
 static int g_nentries        = 0;
 static int g_cap             = 0;
-static long long g_count     = 0; /* total executions recorded */
+static long long g_count     = 0;
 static double g_total        = 0.0;
 
-/* One record per execution, in the order they happened.
- *
- * The aggregate above answers "where did the time go"; it cannot answer "what
- * ran when", because collapsing 14k executions into 39 signatures is exactly
- * the act of discarding the time axis. A timeline needs each dispatch kept
- * separately with its start, so it is kept here -- 16 bytes each, referring
- * back to the aggregate for the op name, kind and stack rather than repeating
- * strings 14k times. */
 typedef struct {
-    float t0; /* ms since the first record */
+    float t0;
     float dur;
-    int entry; /* index into g_entries */
+    int entry;
 } FlameSpan;
 
-/* Caps the timeline at roughly 3MB of JSON. The aggregate stays bounded by
- * signature count no matter how long the run is; the timeline cannot, because
- * keeping the time axis means keeping every execution. Past this it truncates
- * and reports how many it dropped rather than growing without limit. */
 #define FLAME_MAX_SPANS 150000
 static FlameSpan* g_spans = NULL;
 static int g_nspans       = 0;
@@ -112,16 +65,9 @@ int cml_flame_enabled(void) {
  * @return (const char*)
  */
 static const char* flame_kind(const struct IRNode* n) {
-    /* A fused chain is emitted as a UOP_FUSED_ELEMENTWISE node (its identity is
-     * in the type); some paths also set the is_fused/fusion_type markers. */
     if (n->type == UOP_FUSED_ELEMENTWISE || n->is_fused || n->fused_kernel || n->fusion_type != 0)
         return "fused";
 
-    /* Every uop is classified. This used to name about thirty and let the other
-     * hundred and twenty fall through to "other", which put a quarter of a real
-     * training profile -- LINEAR, ADAM_STEP, FILL, the comparisons -- into a
-     * bucket that says nothing. "other" is now genuinely unreachable, so if it
-     * ever appears it means a new uop was added without being classified. */
     switch (n->type) {
     case UOP_MATMUL:
     case UOP_LINEAR:
@@ -333,9 +279,7 @@ void cml_flame_reset(void) {
 }
 
 /**
- * Flush accumulated spans to flamegraph.json when the process exits, so any
- * program that executed a graph under FLAMEGRAPH=1 produces a profile without
- * needing an explicit export call. Registered once, lazily, on first record.
+ * Write accumulated spans to flamegraph.json at process exit.
  * @return (void)
  */
 static void flame_atexit_flush(void) {
@@ -344,9 +288,7 @@ static void flame_atexit_flush(void) {
 }
 
 /**
- * Linear scan over the signature table. It stays short (tens of entries) and is
- * walked once per executed node, so it beats hashing on both simplicity and
- * cache behaviour at this size.
+ * Find or append the flame entry matching a signature (linear scan).
  * @param op (const char*)
  * @param kind (const char*)
  * @param phase (const char*)
@@ -359,8 +301,6 @@ static FlameEntry* flame_find_or_add(const char* op, const char* kind, const cha
                                      long long numel, const char* scope, const char* stack) {
     for (int i = 0; i < g_nentries; i++) {
         FlameEntry* e = &g_entries[i];
-        /* Scope is compared by value: two nodes under the same module path are
-         * the same frame even though each owns its own copy of the string. */
         if (e->op == op && e->kind == kind && e->phase == phase && e->numel == numel &&
             ((e->scope == scope) || (e->scope && scope && strcmp(e->scope, scope) == 0)) &&
             ((e->stack == stack) || (e->stack && stack && strcmp(e->stack, stack) == 0)))
@@ -388,7 +328,7 @@ static FlameEntry* flame_find_or_add(const char* op, const char* kind, const cha
     e->stack      = stack ? cml_strdup(stack) : NULL;
     e->total_ms   = 0.0;
     e->max_ms     = 0.0;
-    e->first_ms   = -1.0; /* < 0 until the first execution lands */
+    e->first_ms   = -1.0;
     e->count      = 0;
     return e;
 }
@@ -414,11 +354,8 @@ void cml_flame_record(const struct IRNode* node, double ms) {
         flame_find_or_add(uop_type_to_string(node->type), flame_kind(node), flame_phase(node),
                           flame_numel(node), node->scope, node->build_stack);
     if (!e)
-        return; /* signature table full: drop rather than corrupt state */
+        return;
 
-    /* Record time is the end of the dispatch, so the start is one duration back.
-     * The executor's own t0 is a few hundred nanoseconds earlier; not worth
-     * widening the API for. */
     const double now = cml_monotonic_ms();
     if (g_t_origin < 0.0)
         g_t_origin = now - ms;
@@ -471,9 +408,6 @@ int cml_flame_export(const char* path) {
     if (!f)
         return -1;
 
-    /* Emitted as "spans" with a count per entry so the dashboard's existing
-     * fold still works; readers that predate `count` treat each entry as one
-     * occurrence, which degrades to the old shape rather than breaking. */
     fprintf(f, "{\"total_ms\":%.4f,\"num_spans\":%lld,\"aggregated\":true,\"spans\":[", g_total,
             g_count);
     for (int i = 0; i < g_nentries; i++) {
@@ -489,9 +423,6 @@ int cml_flame_export(const char* path) {
     }
     fprintf(f, "]");
 
-    /* The time axis: one triple per execution, [entry, start_ms, duration_ms],
-     * in the order they ran. Indices rather than repeated op/kind/stack strings
-     * -- at 14k executions that difference is megabytes. */
     fprintf(f, ",\"timeline\":{\"dropped\":%lld,\"spans\":[", g_count - g_nspans);
     for (int i = 0; i < g_nspans; i++) {
         FlameSpan* sp = &g_spans[i];
@@ -505,11 +436,7 @@ int cml_flame_export(const char* path) {
 }
 
 /**
- * One complete ("X") event per recorded execution. The timeline spans are the
- * source: they already carry per-execution start/duration relative to
- * g_t_origin, so converting to Chrome's microsecond axis is a x1000 on both.
- * pid/tid are constant because capture runs on the dispatching thread of one
- * process; the interesting breakdown lives in cat/kind and args instead.
+ * Export recorded executions as a Chrome trace JSON file.
  * @param path (const char*)
  * @return (int)
  */

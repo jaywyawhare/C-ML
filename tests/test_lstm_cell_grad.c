@@ -1,9 +1,5 @@
 /**
- * Finite-difference gradient check for the fused LSTM cell (uop_lstm_cell +
- * its VJP), matching the GRU check: the analytic weight gradient from one
- * backward is compared against a central-difference numerical gradient of the
- * same MSE loss, validating the fused forward kernel and its hand-derived
- * backward (including the cell-state recurrence) end-to-end.
+ * Finite-difference gradient check for the fused LSTM cell.
  */
 #include <math.h>
 #include <stdio.h>

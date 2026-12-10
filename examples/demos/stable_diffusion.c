@@ -19,7 +19,6 @@ int main(void) {
     printf("  timesteps=%d, beta=[%.4f, %.4f]\n",
            sdcfg.num_timesteps, sdcfg.beta_start, sdcfg.beta_end);
 
-    /* Create individual components */
     Module* vae = cml_zoo_stable_diffusion_vae(&sdcfg.vae);
     if (vae) {
         printf("\n  VAE created.\n");

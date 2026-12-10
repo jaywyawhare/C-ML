@@ -16,4 +16,4 @@ BatchNorm1d* nn_batchnorm1d(int num_features, float eps, float momentum, bool af
 }
 #endif
 
-#endif // CML_NN_LAYERS_BATCHNORM1D_H
+#endif

@@ -1,7 +1,3 @@
-/*
- * Test graph cache integration - verifies buffer reuse across reset cycles
- * and SSE Winograd transform correctness.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +25,6 @@ static void test_cache_population(void) {
     for (int i = 0; i < 64 * 32; i++)
         b[i] = (float)(i % 5) * 0.1f;
 
-    /* Iter 1: miss */
     Tensor* ta = tensor_from_data(a, sa, 2, &cfg);
     Tensor* tb = tensor_from_data(b, sb, 2, &cfg);
     Tensor* tc = uop_matmul(ta, tb);
@@ -42,8 +37,6 @@ static void test_cache_population(void) {
 
     CHECK("first iteration creates cache entry", cache->misses > m0);
 
-    /* Iter 2: cache was cleared by reset, new plan is created.
-     * Check that results are still correct (deterministic computation). */
     ta       = tensor_from_data(a, sa, 2, &cfg);
     tb       = tensor_from_data(b, sb, 2, &cfg);
     tc       = uop_matmul(ta, tb);
@@ -104,8 +97,6 @@ static void test_multi_node_cache(void) {
 static void test_cache_stats(void) {
     printf("Test: cache stats\n");
     CMLGraphCache* cache = cml_get_graph_cache();
-    /* With lazy execution, cache entries are cleared on IR reset.
-     * Verify the cache infra is alive and stats are non-negative. */
     CHECK("cache stats accessible", cache != NULL);
     CHECK("misses tracked", cache->misses > 0);
     cml_graph_cache_print_stats(cache);

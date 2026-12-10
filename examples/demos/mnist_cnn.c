@@ -1,7 +1,3 @@
-/* Train a small CNN (conv-relu-pool x2, linear) on full MNIST via cml_dataset_load
- * + DataLoader and report held-out test accuracy (~99%); CML_MNIST_MLP=1 uses an
- * MLP instead. Fetches MNIST over the network on first run (then cached); exits
- * cleanly with a skip notice when it is unavailable. */
 #include "cml.h"
 #include "datasets/datasets.h"
 #include "core/dataset.h"
@@ -12,7 +8,7 @@
 
 #define IMG 28
 #define FEAT (IMG * IMG)
-#define N_TEST 10000 /* MNIST canonical test split (last samples after train) */
+#define N_TEST 10000
 
 static int use_cnn(void) { return getenv("CML_MNIST_MLP") == NULL; }
 
@@ -22,10 +18,10 @@ static Sequential* build_model(void) {
     if (use_cnn()) {
         sequential_add(m, (Module*)nn_conv2d(1, 16, 3, 1, 1, 1, true, DTYPE_FLOAT32, DEVICE_CPU));
         sequential_add(m, (Module*)nn_relu(false));
-        sequential_add(m, (Module*)nn_maxpool2d(2, 2, 0, 1, false)); /* 28 -> 14 */
+        sequential_add(m, (Module*)nn_maxpool2d(2, 2, 0, 1, false));
         sequential_add(m, (Module*)nn_conv2d(16, 32, 3, 1, 1, 1, true, DTYPE_FLOAT32, DEVICE_CPU));
         sequential_add(m, (Module*)nn_relu(false));
-        sequential_add(m, (Module*)nn_maxpool2d(2, 2, 0, 1, false)); /* 14 -> 7 */
+        sequential_add(m, (Module*)nn_maxpool2d(2, 2, 0, 1, false));
         sequential_add(m, (Module*)nn_flatten(1, -1));
         sequential_add(m, (Module*)nn_linear(32 * 7 * 7, 10, DTYPE_FLOAT32, DEVICE_CPU, true));
         return m;
@@ -84,7 +80,7 @@ int main(void) {
         return 0;
     }
 
-    int n_total       = full->num_samples; /* 70000 = 60k train + 10k test */
+    int n_total       = full->num_samples;
     int n_train       = n_total - N_TEST;
     const float* allX = (const float*)tensor_data_ptr(full->X);
     const float* allY = (const float*)tensor_data_ptr(full->y);
@@ -139,9 +135,6 @@ int main(void) {
             tensor_free(Xb);
             tensor_free(Yb);
             batch_free(batch);
-            /* Reuse the warm graph/plan/kernel caches across steps: the graph
-             * is structurally identical every step, so a full reset would
-             * re-decompose and re-plan from scratch (~2x slower) for nothing. */
             cml_ir_reset_graph_only();
 
             if (steps % 200 == 0)

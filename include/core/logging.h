@@ -41,4 +41,4 @@ void cml_json_write_escaped(FILE* f, const char* s);
 }
 #endif
 
-#endif // CML_LOGGING_H
+#endif

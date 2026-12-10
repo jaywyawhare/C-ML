@@ -24,10 +24,7 @@ static DType amp_env_expected_dtype(void) {
 }
 
 /**
- * Tiny linear layer y = w·x trained under bf16 autocast. The forward runs in
- * bf16 (cast-in), gradients come back through the bf16 graph, and the fp32
- * master weight is updated manually - the canonical AMP loop without an
- * optimizer, so the test isolates autocast/scaler behavior.
+ * Train a tiny linear layer under bf16 autocast with a manual fp32 master weight update.
  * @return (int)
  */
 static int test_bf16_training(void) {
@@ -49,12 +46,6 @@ static int test_bf16_training(void) {
     float first_loss = 0.0f, last_loss = INFINITY;
     bool grads_finite = true;
 
-    /* Each epoch is a self-contained graph: rebuild the (tiny) inputs from the
-     * fp32 master weight, run forward/backward, read the gradient, then reset
-     * the IR context. Persisting the tensors across epochs instead makes the
-     * autograd graph accumulate (replay cost goes quadratic - minutes of
-     * runtime) and leaves a bf16 grad that the next backward would try to
-     * accumulate into (bf16 has no elementwise-add kernel → crash). */
     for (int epoch = 0; epoch < 300 && grads_finite; epoch++) {
         Tensor* Xb = tensor_full(xs, 2, &bcfg, 0.0f);
         Tensor* Wb = tensor_full(ws, 2, &bcfg, 0.0f);
@@ -65,12 +56,9 @@ static int test_bf16_training(void) {
         }
         for (size_t i = 0; i < Xb->numel; i++)
             tensor_set_float(Xb, i, xd[i]);
-        tensor_set_float(Wb, 0, master_w); /* bf16-rounded master weight */
+        tensor_set_float(Wb, 0, master_w);
         cml_set_requires_grad(Wb, true);
 
-        /* target y = 4·x: exactly representable by the bias-free layer, and
-         * same-dtype so the loss stays inside the bf16 subgraph and the
-         * gradient flows back through the matmul VJP */
         Tensor* Yb = tensor_full_like(Xb, 1.0f);
         for (size_t i = 0; i < Yb->numel; i++)
             tensor_set_float(Yb, i, 4.0f * xd[i]);
@@ -98,11 +86,9 @@ static int test_bf16_training(void) {
             float gv = tensor_get_float(g, 0);
             if (!isfinite(gv))
                 grads_finite = false;
-            master_w -= 0.05f * gv; /* fp32 master update */
+            master_w -= 0.05f * gv;
         }
 
-        /* Xb, Wb, Yb, out, loss and the grad are all graph-owned; the reset
-         * frees them together, so they must not be tensor_free'd here. */
         cml_reset_ir_context();
     }
 
@@ -116,7 +102,6 @@ static int test_amp_dtype_api(void) {
     if (autocast_is_enabled())
         return 0;
 
-    /* factory default (fp16 unless CML_AMP_DTYPE selected bf16) */
     if (autocast_default_dtype() != amp_env_expected_dtype())
         return 0;
     autocast_enter(DTYPE_FLOAT16);
@@ -146,9 +131,7 @@ static int test_amp_dtype_api(void) {
 }
 
 /**
- * CML_AMP_DTYPE selects the default target dtype; it is cached on first read,
- * so this suite validates whichever variant it was launched with and CTest
- * registers both (plain, and with CML_AMP_DTYPE=bf16).
+ * Check the default AMP dtype selected by CML_AMP_DTYPE.
  * @return (int)
  */
 static int test_amp_env_default(void) {
@@ -182,12 +165,9 @@ static int test_scaler_noop_under_bf16(void) {
         return 0;
     }
 
-    /* bf16 has fp32 exponent range, so gradients cannot underflow: scaling is
-     * a no-op returning the loss itself, not a 65536x copy */
     Tensor* scaled = grad_scaler_scale(scaler, loss);
     bool noop      = (scaled == loss);
 
-    /* unscale divides by 1.0 under bf16 - values unchanged */
     Parameter param      = {.tensor = loss, .requires_grad = true, .name = NULL};
     Parameter* params[1] = {&param};
     loss->grad           = grad;
@@ -203,7 +183,6 @@ static int test_scaler_noop_under_bf16(void) {
     tensor_free(loss);
     grad_scaler_free(scaler);
 
-    /* under fp16 scaling must still happen */
     autocast_set_dtype(DTYPE_FLOAT16);
     GradScaler* s16 = grad_scaler_create(65536.0f, 2.0f, 0.5f, 2000);
     if (!s16)

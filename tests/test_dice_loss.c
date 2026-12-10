@@ -1,5 +1,3 @@
-/* Soft Dice loss: forward value checked by hand (1 - (2*1.7+1)/(4+1) = 0.12) and the analytic
- * autograd gradient checked against central finite differences. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"

@@ -8,10 +8,6 @@
 extern "C" {
 #endif
 
-/* Complex dtypes store [re, im] interleaved per element (complex64 = 2x float32,
- * complex128 = 2x float64); numel counts complex elements. Non-differentiable:
- * the builders refuse requires_grad and every op produces a leaf tensor. */
-
 /**
  * Real float dtype backing a complex dtype (complex64 -> float32,
  * complex128 -> float64); returns DTYPE_FLOAT32 for non-complex input.
@@ -29,9 +25,7 @@ DType cml_complex_component_dtype(DType d);
 DType cml_real_to_complex_dtype(DType d);
 
 /**
- * Build a complex tensor from matching-shape real tensors `real` and `imag`.
- * complex64 if the inputs are float32, else complex128 (inputs cast to double).
- * Returns NULL on NULL/shape/dtype mismatch.
+ * Build a complex tensor from same-shape real and imag tensors; NULL on mismatch.
  * @param real (Tensor*)
  * @param imag (Tensor*)
  * @return (Tensor*)
@@ -142,4 +136,4 @@ Tensor* cml_ifft_complex(Tensor* x);
 }
 #endif
 
-#endif /* CML_TENSOR_COMPLEX_H */
+#endif

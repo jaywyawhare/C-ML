@@ -1,9 +1,3 @@
-/* LDS (shared-memory) tiled matmul: the tiled schedule the GPU kernel uses must
- * compute a true matmul for any dimensions, including sizes that are not
- * multiples of the tile (ragged edges, zero-filled), and the emitted kernel must
- * actually stage operands into local memory with barriers rather than reading
- * global memory in the inner loop. The CPU mirror runs the identical blocking so
- * correctness is checked without a GPU. */
 #include "ops/ir/gpu/lds_tiling.h"
 #include "test_require.h"
 #include <stdio.h>
@@ -53,11 +47,11 @@ static int one_shape(int M, int N, int K) {
 
 static void test_tiled_matches_naive(void) {
     printf("  test_tiled_matches_naive...");
-    REQUIRE(one_shape(16, 16, 16)); /* exact tile multiple */
-    REQUIRE(one_shape(32, 48, 64)); /* multiple tiles */
-    REQUIRE(one_shape(17, 13, 20)); /* ragged: not tile multiples */
-    REQUIRE(one_shape(1, 1, 33));   /* thin, K past one tile */
-    REQUIRE(one_shape(40, 7, 5));   /* K smaller than a tile */
+    REQUIRE(one_shape(16, 16, 16));
+    REQUIRE(one_shape(32, 48, 64));
+    REQUIRE(one_shape(17, 13, 20));
+    REQUIRE(one_shape(1, 1, 33));
+    REQUIRE(one_shape(40, 7, 5));
     printf(" PASS\n");
 }
 
@@ -65,9 +59,9 @@ static void test_kernel_uses_local_memory(void) {
     printf("  test_kernel_uses_local_memory...");
     const char* src = cml_lds_tiled_matmul_source();
     REQUIRE(src != NULL);
-    REQUIRE(strstr(src, "__local") != NULL);                      /* stages into LDS */
-    REQUIRE(strstr(src, "barrier(CLK_LOCAL_MEM_FENCE)") != NULL); /* synchronizes tiles */
-    REQUIRE(strstr(src, "As[lr][i] * Bs[i][lc]") != NULL); /* inner loop reads local, not global */
+    REQUIRE(strstr(src, "__local") != NULL);
+    REQUIRE(strstr(src, "barrier(CLK_LOCAL_MEM_FENCE)") != NULL);
+    REQUIRE(strstr(src, "As[lr][i] * Bs[i][lc]") != NULL);
     printf(" PASS\n");
 }
 

@@ -1,8 +1,5 @@
 /**
- * The fused attention op (uop_sdpa / UOP_SDPA) must match the explicit
- * matmul/scale/mask/softmax/matmul compose it replaces, for both the forward
- * output and the q/k/v gradients, with and without a mask and additive bias.
- * Also checks that the fused forward runs natively in bf16.
+ * Fused SDPA matches the explicit attention compose in forward and gradients, including bf16.
  */
 #include <math.h>
 #include <stdio.h>
@@ -32,7 +29,7 @@ static void init_data(void) {
         VD[i] = 0.1f * (float)((i * 3) % 13 - 6);
     }
     for (int i = 0; i < B * H * SQ * SK; i++) {
-        MASKD[i] = (i % 4 == 0) ? 1.0f : 0.0f; /* masked_fill where != 0 */
+        MASKD[i] = (i % 4 == 0) ? 1.0f : 0.0f;
         BIASD[i] = 0.05f * (float)((i % 5) - 2);
     }
 }

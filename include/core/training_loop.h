@@ -11,26 +11,24 @@ extern "C" {
 #endif
 
 typedef enum {
-    LR_SCHEDULER_NONE,              // No scheduling
-    LR_SCHEDULER_STEP,              // StepLR: lr *= gamma every step_size epochs
-    LR_SCHEDULER_REDUCE_ON_PLATEAU, // ReduceLROnPlateau: reduce when metric plateaus
-    LR_SCHEDULER_EXPONENTIAL,       // ExponentialLR: lr *= gamma every epoch
-    LR_SCHEDULER_COSINE,            // CosineAnnealingLR: cosine annealing
-    LR_SCHEDULER_ONE_CYCLE,         // OneCycleLR: ramp up then ramp down
-    LR_SCHEDULER_MULTI_STEP,        // MultiStepLR: decay at specified milestones
-    LR_SCHEDULER_POLYNOMIAL,        // PolynomialLR: polynomial decay
-    LR_SCHEDULER_WARMUP,            // Warmup wrapper: linear warmup then delegate
+    LR_SCHEDULER_NONE,
+    LR_SCHEDULER_STEP,
+    LR_SCHEDULER_REDUCE_ON_PLATEAU,
+    LR_SCHEDULER_EXPONENTIAL,
+    LR_SCHEDULER_COSINE,
+    LR_SCHEDULER_ONE_CYCLE,
+    LR_SCHEDULER_MULTI_STEP,
+    LR_SCHEDULER_POLYNOMIAL,
+    LR_SCHEDULER_WARMUP,
 } LRSchedulerType;
 
 typedef struct LRScheduler {
     LRSchedulerType type;
     Optimizer* optimizer;
 
-    // StepLR parameters
     int step_size;
     float gamma;
 
-    // ReduceLROnPlateau parameters
     float factor;
     int patience;
     float min_lr;
@@ -40,35 +38,28 @@ typedef struct LRScheduler {
     float best_metric;
     int plateau_count;
 
-    // ExponentialLR parameters
     float exp_gamma;
 
-    // CosineAnnealingLR parameters
     int T_max;
     float eta_min;
-    float initial_lr; // Initial learning rate (for cosine annealing)
+    float initial_lr;
 
-    // OneCycleLR parameters
     float max_lr;
     int total_steps;
     float pct_start;
     float div_factor;
     float final_div_factor;
 
-    // MultiStepLR parameters
     int* milestones;
     int num_milestones;
 
-    // PolynomialLR parameters
     int total_iters;
     float power;
 
-    // Warmup parameters
     struct LRScheduler* inner_scheduler;
     int warmup_steps;
     float warmup_start_factor;
 
-    // Internal state
     int last_epoch;
     float current_lr;
 } LRScheduler;
@@ -145,19 +136,9 @@ typedef struct TrainingConfig {
     bool early_stopping;
     int early_stopping_patience;
     float early_stopping_min_delta;
-    bool use_checkpointing;        // Enable gradient checkpointing
-    int checkpoint_every_n_layers; // Checkpoint every N layers (0 = auto)
-    bool static_graph;             // Zero-rebuild static graph: build the
-                                   // fwd+bwd graph once, then reuse it every
-                                   // batch (memcpy new data into fixed input
-                                   // buffers + cml_ir_reexecute + in-place SGD)
-                                   // instead of resetting/rebuilding per batch.
-                                   // Requires a constant batch shape and an SGD
-                                   // optimizer for a fully rebuild-free step.
-                                   // The reused graph relies on global context
-                                   // state, so run one static training per
-                                   // process (don't mix with other full-graph
-                                   // executions in the same process).
+    bool use_checkpointing;
+    int checkpoint_every_n_layers;
+    bool static_graph;
 } TrainingConfig;
 
 void training_config_default(TrainingConfig* config);
@@ -176,4 +157,4 @@ void cml_print_progress_bar(float percent, const char* message);
 }
 #endif
 
-#endif // CML_CORE_TRAINING_LOOP_H
+#endif

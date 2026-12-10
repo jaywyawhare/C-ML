@@ -17,4 +17,4 @@ Identity* nn_identity(void);
 }
 #endif
 
-#endif // CML_NN_LAYERS_IDENTITY_H
+#endif

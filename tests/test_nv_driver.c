@@ -426,7 +426,6 @@ static int test_cubin_parse_invalid(void) {
     bad_elf[2] = 'L';
     bad_elf[3] = 'F';
     if (nv_parse_cubin(bad_elf, sizeof(bad_elf), "test", &meta) != -1) {
-        /* May succeed with defaults if ELF header is valid enough */
     }
 
     return 1;
@@ -809,7 +808,7 @@ static int test_mock_multi_launch(void) {
     return 1;
 }
 
-#endif /* CML_NV_MOCK_GPU */
+#endif
 
 int main(void) {
     printf("\nNV Driver Tests\n\n");

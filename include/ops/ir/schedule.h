@@ -1,9 +1,3 @@
-/*
- * Automatic kernel scheduling and fusion.
- * Analyzes UOp graphs to determine optimal kernel boundaries, automatically
- * fusing compatible operations into minimal GPU kernels.
- */
-
 #ifndef CML_SCHEDULE_H
 #define CML_SCHEDULE_H
 
@@ -19,13 +13,13 @@ extern "C" {
 #define CML_SCHEDULE_MAX_FUSED_OPS 64
 
 typedef enum {
-    SCHED_ELEMENTWISE = 0, /* Fused chain of elementwise ops */
-    SCHED_REDUCE,          /* Reduction op (breaks fusion boundary) */
-    SCHED_MATMUL,          /* Matrix multiply kernel */
-    SCHED_CONV,            /* Convolution kernel */
-    SCHED_MOVEMENT,        /* View/reshape (zero-cost, no kernel) */
-    SCHED_COPY,            /* Memory copy between devices */
-    SCHED_CUSTOM,          /* Custom/unfuseable op */
+    SCHED_ELEMENTWISE = 0,
+    SCHED_REDUCE,
+    SCHED_MATMUL,
+    SCHED_CONV,
+    SCHED_MOVEMENT,
+    SCHED_COPY,
+    SCHED_CUSTOM,
 } CMLScheduleItemType;
 
 typedef struct CMLScheduleItem {
@@ -39,32 +33,28 @@ typedef struct CMLScheduleItem {
     Tensor** outputs;
     int num_outputs;
 
-    size_t flops;               /* Estimated FLOPs for this kernel */
-    size_t memory_bytes;        /* Estimated memory traffic */
-    float arithmetic_intensity; /* flops / memory_bytes */
+    size_t flops;
+    size_t memory_bytes;
+    float arithmetic_intensity;
 
     bool is_fuseable;
     int device_id;
 } CMLScheduleItem;
 
 typedef struct CMLSchedule {
-    CMLScheduleItem** items; /* Topological order */
+    CMLScheduleItem** items;
     int num_items;
     int item_capacity;
 
-    int total_ops;      /* Total ops before fusion */
-    int total_kernels;  /* Kernels after fusion */
-    float fusion_ratio; /* total_ops / total_kernels */
+    int total_ops;
+    int total_kernels;
+    float fusion_ratio;
     size_t total_flops;
     size_t peak_memory;
 
-    int** dependencies; /* dependencies[i] = list of item indices that item i depends on */
+    int** dependencies;
     int* dep_counts;
 
-    /* The schedule as a scope tree: the program is the root scope, each kernel a
-     * child scope, boundaries expressed as placeholders. The same object the
-     * kernel-boundary computation is built on, kept as a first-class product so
-     * the schedule and its scopes are one representation, not two. */
     struct CMLScope* scope_tree;
 } CMLSchedule;
 
@@ -74,12 +64,12 @@ typedef enum {
 } CMLScheduleOrder;
 
 typedef struct {
-    bool enable_fusion;              /* default: true */
-    bool enable_movement_fold;       /* Fold movements into loads/stores (default: true) */
-    int max_fused_ops;               /* default: 64 */
-    bool estimate_costs;             /* Compute FLOP/memory estimates (default: true) */
-    bool allow_reduce_elem_fusion;   /* Allow reduce->elem fusion when safe (default: true) */
-    CMLScheduleOrder schedule_order; /* Kernel execution ordering (default: TOPO) */
+    bool enable_fusion;
+    bool enable_movement_fold;
+    int max_fused_ops;
+    bool estimate_costs;
+    bool allow_reduce_elem_fusion;
+    CMLScheduleOrder schedule_order;
 } CMLScheduleOptions;
 
 CMLScheduleOptions cml_schedule_default_options(void);
@@ -94,28 +84,26 @@ bool cml_schedule_is_movement(UOpType type);
 void cml_schedule_print(const CMLSchedule* sched);
 char* cml_schedule_to_string(const CMLSchedule* sched);
 
-/* ── Fusion Scheduler ── */
-
 typedef struct CMLFusionAnalysis {
     bool can_fuse;
-    float benefit;          /* Estimated speedup from fusion */
-    size_t memory_saved;    /* Bytes of intermediate storage eliminated */
-    bool eliminates_buffer; /* True if fusion removes an intermediate buffer */
+    float benefit;
+    size_t memory_saved;
+    bool eliminates_buffer;
 } CMLFusionAnalysis;
 
 typedef struct CMLFusionGroup {
-    struct IRNode** nodes; /* Ops in this group (topological order) */
+    struct IRNode** nodes;
     int num_nodes;
     int node_capacity;
 
-    int* eliminated_buffers; /* Indices of intermediate buffers kept in registers */
+    int* eliminated_buffers;
     int num_eliminated;
     int elim_capacity;
 
     CMLScheduleItemType type;
     size_t total_flops;
     size_t total_memory;
-    int color; /* Graph coloring ID */
+    int color;
 } CMLFusionGroup;
 
 typedef struct CMLFusionSchedule {
@@ -123,7 +111,7 @@ typedef struct CMLFusionSchedule {
     int num_groups;
     int group_capacity;
 
-    int* execution_order; /* Indices into groups[] in execution order */
+    int* execution_order;
     int num_ordered;
 
     int total_ops_before;
@@ -143,4 +131,4 @@ void cml_fusion_schedule_print(const CMLFusionSchedule* sched);
 }
 #endif
 
-#endif /* CML_SCHEDULE_H */
+#endif

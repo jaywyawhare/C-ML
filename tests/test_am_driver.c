@@ -822,16 +822,13 @@ static bool test_mock_kernel_launch(void) {
         return false;
     }
 
-    /* Build a minimal fake ELF that the driver will accept for loading.
-     * The kernel_load path uses am_alloc_and_map + memcpy; with mock
-     * it will succeed even though the ELF is not real AMDGPU code. */
     uint8_t fake_elf[256];
     memset(fake_elf, 0, sizeof(fake_elf));
     fake_elf[0] = 0x7f;
     fake_elf[1] = 'E';
     fake_elf[2] = 'L';
     fake_elf[3] = 'F';
-    fake_elf[4] = 2; /* 64-bit */
+    fake_elf[4] = 2;
 
     CMLAMKernel* kernel = cml_am_kernel_load(drv, fake_elf, sizeof(fake_elf), "mock_kernel");
     if (!kernel) {
@@ -850,8 +847,6 @@ static bool test_mock_kernel_launch(void) {
     float dummy_arg   = 42.0f;
     int ret = cml_am_kernel_launch(drv, kernel, grid, block, &dummy_arg, sizeof(dummy_arg));
 
-    /* With mock, the launch writes to AQL ring but no real GPU runs.
-     * Auto-complete writes the signal so synchronize succeeds. */
     if (ret == 0 && cml_am_mock_get()->auto_complete) {
         if (drv->signal)
             *drv->signal = drv->signal_value;
@@ -901,9 +896,6 @@ static bool test_mock_sdma_copy(void) {
         return false;
     }
 
-    /* In mock mode, SDMA doesn't actually copy. The ring buffer gets
-     * written to, which is sufficient to verify the path works.
-     * Advance the read pointer to simulate hardware completion. */
     if (drv->sdma_queue.write_ptr && drv->sdma_queue.read_ptr)
         *drv->sdma_queue.read_ptr = *drv->sdma_queue.write_ptr;
 
@@ -938,7 +930,6 @@ static bool test_mock_multi_queue(void) {
     ok      = ok && drv->compute_queues[1].active;
     ok      = ok && drv->compute_queues[2].active;
 
-    /* Verify each queue has distinct queue_ids */
     ok = ok && (drv->compute_queues[0].queue_id != drv->compute_queues[1].queue_id);
     ok = ok && (drv->compute_queues[1].queue_id != drv->compute_queues[2].queue_id);
 
@@ -973,7 +964,6 @@ static bool test_mock_signal_system(void) {
         return false;
     }
 
-    /* Simulate GPU completing work by writing signal */
     *sig->value = 42;
     int ret     = cml_am_signal_wait(sig, 42, 1000000);
     if (ret != 0) {
@@ -982,7 +972,6 @@ static bool test_mock_signal_system(void) {
         return false;
     }
 
-    /* Create a dispatch with this signal */
     uint8_t fake_elf[256];
     memset(fake_elf, 0, sizeof(fake_elf));
     fake_elf[0] = 0x7f;
@@ -1009,7 +998,6 @@ static bool test_mock_signal_system(void) {
     uint32_t grid[3] = {1, 1, 1}, block[3] = {64, 1, 1};
     int launch = cml_am_kernel_launch_on_queue(drv, 0, kernel, grid, block, NULL, 0, comp);
 
-    /* Simulate completion */
     if (launch == 0 && comp->value)
         *comp->value = comp->target;
 
@@ -1048,7 +1036,6 @@ static bool test_mock_barrier_and(void) {
     CMLAMSignal* deps[2] = {dep1, dep2};
     int ret              = cml_am_barrier_and(drv, 0, deps, 2, comp);
 
-    /* Simulate hardware completing the barrier */
     if (ret == 0 && comp->value)
         *comp->value = 1;
 
@@ -1061,7 +1048,7 @@ static bool test_mock_barrier_and(void) {
     return (ret == 0) && (wait == 0);
 }
 
-#endif /* CML_AM_MOCK_GPU */
+#endif
 
 int main(void) {
     printf("\nAMD AM Driver Tests\n\n");
@@ -1075,12 +1062,10 @@ int main(void) {
     printf("  AMD KFD hardware: %s\n\n", g_hw_available ? "available" : "not available");
 #endif
 
-    /* Lifecycle */
     TEST(availability_check);
     TEST(create_and_free);
     TEST(free_null);
 
-    /* Null/invalid */
     TEST(kernel_load_null_args);
     TEST(kernel_free_null);
     TEST(buffer_free_null);
@@ -1100,7 +1085,6 @@ int main(void) {
     TEST(kd_parse_bad_elf);
     TEST(validate_lds);
 
-    /* Hardware-dependent */
     TEST(init);
     TEST(gpu_info_topology);
     TEST(enumerate_gpus);
@@ -1119,7 +1103,6 @@ int main(void) {
     TEST(gpu_hang_check);
 
 #ifdef CML_AM_MOCK_GPU
-    /* Mock-specific integration tests */
     printf("\n  Mock GPU integration tests:\n");
     TEST(mock_enumerate_gpus);
     TEST(mock_driver_init);

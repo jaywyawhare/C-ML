@@ -10,26 +10,26 @@ extern "C" {
 #endif
 
 typedef struct {
-    const char* type; // Layer type (e.g., "Linear", "ReLU", "Conv2d")
-    int layer_index;  // Index in the model
-    int in_features;  // Input features (for Linear/Conv layers)
-    int out_features; // Output features (for Linear/Conv layers)
-    int in_channels;  // Input channels (for Conv2d)
-    int out_channels; // Output channels (for Conv2d)
-    int kernel_size;  // Kernel size (for Conv2d/Pooling)
-    int stride;       // Stride (for Conv2d/Pooling)
-    int padding;      // Padding (for Conv2d)
-    bool has_bias;    // Whether layer has bias
-    int num_params;   // Number of parameters in this layer
-    char* details;    // Additional layer details (JSON string)
+    const char* type;
+    int layer_index;
+    int in_features;
+    int out_features;
+    int in_channels;
+    int out_channels;
+    int kernel_size;
+    int stride;
+    int padding;
+    bool has_bias;
+    int num_params;
+    char* details;
 } LayerInfo;
 
 typedef struct {
-    LayerInfo* layers;    // Array of layer information
-    size_t num_layers;    // Number of layers
-    size_t capacity;      // Capacity of layers array
-    int total_params;     // Total parameters
-    int trainable_params; // Trainable parameters
+    LayerInfo* layers;
+    size_t num_layers;
+    size_t capacity;
+    int total_params;
+    int trainable_params;
 } ModelArchitecture;
 
 ModelArchitecture* model_architecture_create(void);
@@ -41,4 +41,4 @@ void model_architecture_free(ModelArchitecture* arch);
 }
 #endif
 
-#endif // CML_MODEL_ARCHITECTURE_H
+#endif

@@ -11,7 +11,7 @@
 static void mkdirs(const char* path) {
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", path);
-    if (system(cmd) != 0) { /* mkdir best-effort */
+    if (system(cmd) != 0) {
     }
 }
 
@@ -98,7 +98,7 @@ static void setup_librispeech_dir(void) {
 static void cleanup(void) {
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpdir);
-    if (system(cmd) != 0) { /* rm best-effort */
+    if (system(cmd) != 0) {
     }
 }
 

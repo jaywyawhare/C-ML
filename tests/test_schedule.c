@@ -60,17 +60,14 @@ static int test_can_fuse_elementwise(void) {
 }
 
 static int test_cannot_fuse_after_reduce(void) {
-    /* reduction -> elementwise must NOT fuse */
     return !cml_schedule_can_fuse(UOP_SUM, UOP_ADD) && !cml_schedule_can_fuse(UOP_MEAN, UOP_MUL);
 }
 
 static int test_can_fuse_before_reduce(void) {
-    /* elementwise -> reduction CAN fuse */
     return cml_schedule_can_fuse(UOP_ADD, UOP_SUM) && cml_schedule_can_fuse(UOP_MUL, UOP_MEAN);
 }
 
 static int test_can_fuse_matmul_elementwise(void) {
-    /* matmul + bias add should fuse */
     return cml_schedule_can_fuse(UOP_MATMUL, UOP_ADD);
 }
 
@@ -124,7 +121,6 @@ static int test_schedule_single_op(void) {
 }
 
 static int test_schedule_elementwise_chain(void) {
-    /* add -> mul -> neg should fuse into 1 kernel */
     CMLGraph_t g = cml_ir_new(IR_TARGET_C);
     Tensor* a    = make_tensor(4, 4);
     Tensor* b    = make_tensor(4, 4);
@@ -152,12 +148,6 @@ static int test_schedule_elementwise_chain(void) {
 }
 
 static int test_schedule_reduce_breaks_fusion(void) {
-    /*
-     * add -> sum -> mul
-     * With fusion enabled, add feeds into sum (fused into one REDUCE item),
-     * then mul starts a new item.
-     * Expected: 2 items (REDUCE containing add+sum, ELEMENTWISE containing mul)
-     */
     CMLGraph_t g = cml_ir_new(IR_TARGET_C);
     Tensor* a    = make_tensor(4, 4);
     Tensor* b    = make_tensor(4, 4);
@@ -187,7 +177,6 @@ static int test_schedule_reduce_breaks_fusion(void) {
 }
 
 static int test_schedule_matmul_item(void) {
-    /* matmul gets its own item type */
     CMLGraph_t g = cml_ir_new(IR_TARGET_C);
     Tensor* a    = make_tensor(4, 8);
     Tensor* b    = make_tensor(8, 4);
@@ -209,7 +198,6 @@ static int test_schedule_matmul_item(void) {
 }
 
 static int test_schedule_matmul_bias_fused(void) {
-    /* matmul -> add (bias) should fuse into single matmul item */
     CMLGraph_t g = cml_ir_new(IR_TARGET_C);
     Tensor* a    = make_tensor(4, 8);
     Tensor* b    = make_tensor(8, 4);
@@ -225,8 +213,7 @@ static int test_schedule_matmul_bias_fused(void) {
     int ok         = (s != NULL && cml_schedule_num_kernels(s) == 1);
     if (ok) {
         const CMLScheduleItem* it = cml_schedule_get_item(s, 0);
-        /* matmul item absorbs the following elementwise add */
-        ok = (it && it->type == SCHED_MATMUL && it->num_ops == 2);
+        ok                        = (it && it->type == SCHED_MATMUL && it->num_ops == 2);
     }
     cml_schedule_free(s);
     cml_ir_free(g);
@@ -237,7 +224,6 @@ static int test_schedule_matmul_bias_fused(void) {
 }
 
 static int test_schedule_fusion_ratio(void) {
-    /* 6 elementwise ops should fuse into 1 kernel => ratio = 6.0 */
     CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
     Tensor* a       = make_tensor(4, 4);
     Tensor* b       = make_tensor(4, 4);
@@ -265,7 +251,6 @@ static int test_schedule_fusion_ratio(void) {
 }
 
 static int test_schedule_no_fusion(void) {
-    /* With fusion disabled, each op gets its own item */
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
     Tensor* a      = make_tensor(4, 4);
     Tensor* b      = make_tensor(4, 4);
@@ -288,7 +273,6 @@ static int test_schedule_no_fusion(void) {
 }
 
 static int test_schedule_print(void) {
-    /* Just verify print does not crash */
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
     Tensor* a      = make_tensor(2, 2);
     Tensor* ins[1] = {a};
@@ -296,7 +280,7 @@ static int test_schedule_print(void) {
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
     cml_schedule_print(s);
-    cml_schedule_print(NULL); /* should not crash */
+    cml_schedule_print(NULL);
     cml_schedule_free(s);
     cml_ir_free(g);
     tensor_free(a);
@@ -314,7 +298,6 @@ static int test_schedule_to_string(void) {
     int ok         = (str != NULL && strlen(str) > 0);
     cml_free(str);
 
-    /* NULL schedule returns NULL */
     char* str2 = cml_schedule_to_string(NULL);
     ok         = ok && (str2 == NULL);
 
@@ -325,13 +308,11 @@ static int test_schedule_to_string(void) {
 }
 
 static int test_schedule_free_null(void) {
-    /* cml_free(NULL) must not crash */
     cml_schedule_free(NULL);
     return 1;
 }
 
 static int test_schedule_get_item_bounds(void) {
-    /* Out-of-bounds returns NULL */
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
     Tensor* a      = make_tensor(2, 2);
     Tensor* ins[1] = {a};
@@ -349,11 +330,6 @@ static int test_schedule_get_item_bounds(void) {
 static int test_schedule_num_kernels_null(void) { return cml_schedule_num_kernels(NULL) == 0; }
 
 static int test_schedule_movement_folded(void) {
-    /*
-     * With movement folding enabled (default), a reshape between two
-     * elementwise ops gets absorbed into the elementwise item.
-     * add -> reshape -> mul => 1 item
-     */
     CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
     Tensor* a       = make_tensor(4, 4);
     Tensor* b       = make_tensor(4, 4);
@@ -374,7 +350,6 @@ static int test_schedule_movement_folded(void) {
 }
 
 static int test_schedule_custom_op(void) {
-    /* An unknown/custom op (like UOP_GATHER) should produce a CUSTOM item */
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
     Tensor* a      = make_tensor(4, 4);
     Tensor* idx    = make_tensor(4, 1);
@@ -395,7 +370,6 @@ static int test_schedule_custom_op(void) {
 }
 
 static int test_schedule_conv_item(void) {
-    /* Conv2D gets its own SCHED_CONV item */
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
     Tensor* input  = make_tensor_4d(1, 3, 8, 8);
     Tensor* weight = make_tensor_4d(16, 3, 3, 3);
@@ -416,7 +390,6 @@ static int test_schedule_conv_item(void) {
 }
 
 static int test_schedule_standalone_reduce(void) {
-    /* A lone reduction with no preceding elementwise => 1 REDUCE item */
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
     Tensor* a      = make_tensor(4, 4);
     Tensor* ins[1] = {a};

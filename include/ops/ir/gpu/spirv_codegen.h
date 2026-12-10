@@ -1,9 +1,3 @@
-/*
- * SPIR-V binary code generation for Vulkan compute shaders.
- * Generates SPIR-V binary modules from UOps IR. Emits compute shaders with
- * storage buffer bindings and GlobalInvocationID-based thread indexing.
- */
-
 #ifndef CML_GPU_SPIRV_CODEGEN_H
 #define CML_GPU_SPIRV_CODEGEN_H
 
@@ -23,30 +17,29 @@ typedef struct SPIRVBuilder {
     uint32_t* words;
     size_t len;
     size_t cap;
-    bool overflow;    /* set if a word emit failed (OOM) - output invalid */
-    uint32_t next_id; /* next SSA ID to allocate */
+    bool overflow;
+    uint32_t next_id;
 
-    /* Cached type IDs */
     uint32_t id_void;
     uint32_t id_bool;
     uint32_t id_uint;
     uint32_t id_int;
     uint32_t id_float;
-    uint32_t id_uint3;             /* uvec3 for GlobalInvocationId */
-    uint32_t id_ptr_uint3;         /* input ptr to uvec3 */
-    uint32_t id_ptr_storage_float; /* storage buffer ptr to float */
-    uint32_t id_ptr_storage_uint;  /* storage buffer ptr to uint */
-    uint32_t id_ptr_uniform_uint;  /* uniform ptr to uint (for n param) */
-    uint32_t id_void_fn;           /* void(void) function type */
-    uint32_t id_glsl_ext;          /* GLSL.std.450 extended instruction set */
+    uint32_t id_uint3;
+    uint32_t id_ptr_uint3;
+    uint32_t id_ptr_storage_float;
+    uint32_t id_ptr_storage_uint;
+    uint32_t id_ptr_uniform_uint;
+    uint32_t id_void_fn;
+    uint32_t id_glsl_ext;
 
     uint32_t id_global_invocation_id;
 } SPIRVBuilder;
 
 typedef struct CMLSPIRVCodegen {
-    int local_size_x; /* workgroup size X (default: 256) */
-    int local_size_y; /* workgroup size Y (default: 1) */
-    int local_size_z; /* workgroup size Z (default: 1) */
+    int local_size_x;
+    int local_size_y;
+    int local_size_z;
     int kernel_count;
     bool initialized;
 } CMLSPIRVCodegen;
@@ -80,4 +73,4 @@ uint32_t* spirv_builder_finalize(SPIRVBuilder* b, size_t* out_size);
 }
 #endif
 
-#endif /* CML_GPU_SPIRV_CODEGEN_H */
+#endif

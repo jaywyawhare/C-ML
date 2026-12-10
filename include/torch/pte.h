@@ -1,10 +1,3 @@
-/*
- * pte.h - C-ML PyTorch Edge (.cpte) portable program format
- *
- * ExecuTorch PTE analogue: ahead-of-time serialized program with linear
- * instruction list, constant/weight segments, memory plan, and backend metadata.
- */
-
 #ifndef CML_TORCH_PTE_H
 #define CML_TORCH_PTE_H
 
@@ -21,10 +14,9 @@
 extern "C" {
 #endif
 
-#define CML_PTE_MAGIC 0x45545043u /* "CPTE" */
+#define CML_PTE_MAGIC 0x45545043u
 #define CML_PTE_VERSION 1u
 
-/* Fixed-size PTE layout limits (see struct fields below). Export fails when exceeded. */
 #define CML_PTE_MAX_INSTR_ARGS 8
 #define CML_PTE_MAX_SHAPE_DIMS 8
 #define CML_PTE_MAX_MEMORY_BUFFERS 64
@@ -46,7 +38,7 @@ typedef enum {
 
 typedef struct CMLPTEInstruction {
     uint16_t kind;
-    uint16_t kernel_id; /* UOpType for kernel calls */
+    uint16_t kernel_id;
     uint16_t num_args;
     uint16_t delegate_id;
     int32_t arg_indices[CML_PTE_MAX_INSTR_ARGS];
@@ -58,7 +50,7 @@ typedef struct CMLPTEInstruction {
 
 typedef struct CMLPTEMetadata {
     char method_name[CML_PTE_MAX_METHOD_NAME];
-    uint32_t backend_id; /* CMLBackendType */
+    uint32_t backend_id;
     uint32_t num_inputs;
     uint32_t num_outputs;
     uint32_t num_instructions;
@@ -88,7 +80,7 @@ typedef struct TorchPTEExportOptions {
     CMLBackendType backend;
     bool include_weights;
     bool compute_memory_plan;
-    const char* aot_output_path; /* optional: also emit .so alongside .cpte */
+    const char* aot_output_path;
 } TorchPTEExportOptions;
 
 typedef struct CMLPTEModel {
@@ -101,7 +93,7 @@ typedef struct CMLPTEModel {
     size_t constant_data_size;
     struct TorchMemoryManager* memory;
     struct TorchDelegateRegistry* delegates;
-    Tensor** constant_tensors; /* Materialized at load; reused each execute */
+    Tensor** constant_tensors;
 } CMLPTEModel;
 
 CML_API TorchPTEExportOptions torch_pte_default_export_options(void);
@@ -128,4 +120,4 @@ CML_API bool torch_pte_runtime_supports(UOpType op);
 }
 #endif
 
-#endif /* CML_TORCH_PTE_H */
+#endif

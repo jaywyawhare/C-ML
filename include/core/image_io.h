@@ -7,8 +7,6 @@
 extern "C" {
 #endif
 
-/* Self-contained DEFLATE/zlib inflate and an 8-bit PNG decoder (no external libz). */
-
 /**
  * Inflate a raw DEFLATE stream (RFC 1951) into a freshly allocated buffer; sets *out_len.
  * Returns the buffer (caller frees with cml_free) or NULL on malformed input.
@@ -30,9 +28,8 @@ unsigned char* cml_inflate(const unsigned char* data, size_t len, size_t* out_le
 unsigned char* cml_zlib_inflate(const unsigned char* data, size_t len, size_t* out_len);
 
 /**
- * Load an 8-bit PNG (grayscale / gray+alpha / RGB / RGBA; no interlace or palette) into a
- * freshly allocated HWC float buffer normalized to [0,1]. Sets width/height/channels.
- * Returns the buffer (caller frees with cml_free) or NULL on error.
+ * Load an 8-bit non-interlaced, non-palette PNG into a [0,1] HWC float buffer; caller frees with
+ * cml_free.
  * @param path (const char*)
  * @param width (int*)
  * @param height (int*)
@@ -105,4 +102,4 @@ float* cml_image_resize_bilinear(const float* px, int width, int height, int cha
 }
 #endif
 
-#endif /* CML_CORE_IMAGE_IO_H */
+#endif

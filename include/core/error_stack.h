@@ -74,4 +74,4 @@ int error_stack_get_last_code(void);
 }
 #endif
 
-#endif /* CML_CORE_ERROR_STACK_H */
+#endif

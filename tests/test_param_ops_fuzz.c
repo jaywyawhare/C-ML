@@ -1,23 +1,3 @@
-/* Parameterized ops -- the family every earlier fuzzer structurally skipped.
- *
- * The existing fuzzers each enumerate one *signature shape*: test_unary_fuzz
- * takes the `Tensor* uop_x(Tensor*)` entry points, test_broadcast_fuzz the
- * two-tensor binaries, test_ternary_fuzz the three-tensor forms, and
- * test_axis_ops_fuzz everything that accepts a ReduceParams. An op whose entry
- * point carries an extra scalar or its own params struct -- uop_elu(x, alpha),
- * uop_sum_dim(a, dim, keepdim), uop_split(a, n, dim, &out) -- matches none of
- * those shapes, so it was invisible to all four by construction rather than by
- * oversight. Cross-checking uops.h against every test in tests/ found 36 public
- * entry points that no test so much as named.
- *
- * That blind spot is why celu(NaN) still returned 0 after the NaN sweep fixed
- * relu, relu6, hard_tanh, clamp, max and the reductions: celu is reached only
- * through uop_celu(x, alpha), so no enumerated list contained it.
- *
- * This covers the entry points in that set with an independently checkable
- * reference -- shape and every value, computed here from strides.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include <math.h>
@@ -44,7 +24,6 @@ static Tensor* mk(const int* shape, int ndim, int seed) {
     Tensor* t = tensor_zeros((int*)shape, ndim, &c);
     if (!t)
         return NULL;
-    /* spans both sides of zero so the negative branch of elu/celu/leaky is hit */
     for (size_t i = 0; i < t->numel; i++)
         tensor_set_float(t, i, (float)(((int)(i * 7 + (size_t)seed * 3) % 23) - 11) * 0.5f);
     return t;
@@ -76,8 +55,6 @@ static int close_enough(float got, double want) {
     double tol = fabs(want) * 1e-4 + 1e-4;
     return fabs((double)got - want) <= tol;
 }
-
-/* ---------- 1. parameterized elementwise activations ---------- */
 
 typedef enum { A_ELU, A_CELU, A_LEAKY, NUM_ACTS } ActOp;
 static const char* act_name(int o) {
@@ -131,8 +108,6 @@ static void act_case(int op, int iter) {
     size_t n = a->numel;
     memcpy(saved, tensor_data_ptr(a), n * sizeof(float));
 
-    /* alpha of a CELU must stay away from 0: the reference and the kernel both
-     * divide by it. */
     float p = (op == A_LEAKY) ? (float)rng_int(1, 40) * 0.01f : (float)rng_int(5, 30) * 0.1f;
 
     Tensor* r = act_build(op, a, p);
@@ -165,10 +140,7 @@ static void act_case(int op, int iter) {
 }
 
 /**
- * A NaN reaching a clamping activation must come out the other side. An
- * ordered compare -- and equally fmaxf/fminf, which return the *non*-NaN
- * operand per IEEE minNum/maxNum -- silently replaces it with a plausible
- * finite number, which is the failure mode that hides a diverged tensor.
+ * Check that a NaN passes through a clamping activation unchanged.
  * @param op (int)
  * @return (void)
  */
@@ -198,8 +170,6 @@ static void act_nan_case(int op) {
     }
     cml_reset_ir_context();
 }
-
-/* ---------- 2. dim reductions with keepdim ---------- */
 
 typedef enum { D_SUM, D_MEAN, D_MAX, NUM_DIMOPS } DimOp;
 static const char* dim_name(int o) {
@@ -240,8 +210,6 @@ static void dim_case(int op, int iter) {
     }
     tensor_ensure_executed(r);
 
-    /* keepdim leaves the reduced axis as 1; otherwise it is dropped, except
-     * that reducing the only axis of a rank-1 tensor still yields [1]. */
     int want[MAXD + 1];
     int wn = 0;
     if (keep) {
@@ -300,8 +268,6 @@ static void dim_case(int op, int iter) {
     }
     cml_reset_ir_context();
 }
-
-/* ---------- 3. softmax over an arbitrary dim ---------- */
 
 static void softmax_case(int iter) {
     int nd = rng_int(1, MAXD);
@@ -372,8 +338,6 @@ static void softmax_case(int iter) {
     cml_reset_ir_context();
 }
 
-/* ---------- 4. masked_fill ---------- */
-
 static void masked_fill_case(int iter) {
     int nd = rng_int(1, MAXD);
     int shape[MAXD];
@@ -438,8 +402,6 @@ static void masked_fill_case(int iter) {
     cml_reset_ir_context();
 }
 
-/* ---------- 5. unflatten ---------- */
-
 static void unflatten_case(int iter) {
     int nd = rng_int(1, 3);
     int shape[MAXD];
@@ -447,7 +409,6 @@ static void unflatten_case(int iter) {
         shape[i] = rng_int(1, 4);
     int dim = rng_int(0, nd - 1);
 
-    /* factor shape[dim] into two sizes so the split is exact */
     int d = shape[dim], f = 1;
     for (int cand = d; cand >= 1; cand--)
         if (d % cand == 0) {
@@ -497,7 +458,6 @@ static void unflatten_case(int iter) {
         return;
     }
 
-    /* unflatten only re-labels axes: row-major order is untouched. */
     for (size_t i = 0; i < n; i++) {
         float got = tensor_get_float(r, i);
         if (!close_enough(got, saved[i])) {
@@ -509,8 +469,6 @@ static void unflatten_case(int iter) {
     }
     cml_reset_ir_context();
 }
-
-/* ---------- 6. split / chunk ---------- */
 
 static void split_case(int iter, int use_chunk) {
     const char* nm = use_chunk ? "chunk" : "split";
@@ -535,7 +493,7 @@ static void split_case(int iter, int use_chunk) {
 
     int dim_size = shape[dim];
     int arg      = rng_int(1, dim_size);
-    int piece    = use_chunk ? (dim_size + arg - 1) / arg : arg; /* elements per piece */
+    int piece    = use_chunk ? (dim_size + arg - 1) / arg : arg;
     int n_out    = 0;
     Tensor** out = use_chunk ? uop_chunk(a, arg, dim, &n_out) : uop_split(a, arg, dim, &n_out);
     checks++;
@@ -610,15 +568,12 @@ static void split_case(int iter, int use_chunk) {
     cml_reset_ir_context();
 }
 
-/* ---------- 7. expand_to ---------- */
-
 static void expand_case(int iter) {
     int nd = rng_int(1, 3);
     int in_shape[MAXD];
     for (int i = 0; i < nd; i++)
         in_shape[i] = (rng_int(0, 1) == 0) ? 1 : rng_int(2, 3);
 
-    /* target may gain leading dims; each size-1 input dim may stretch */
     int prepend = rng_int(0, 1);
     int out_nd  = nd + prepend;
     int out_shape[MAXD + 1];
@@ -668,7 +623,7 @@ static void expand_case(int iter) {
         for (int d2 = out_nd - 1; d2 >= 0; d2--) {
             int coord = (int)(rem % (size_t)out_shape[d2]);
             rem /= (size_t)out_shape[d2];
-            int id = d2 - prepend; /* right-aligned input axis */
+            int id = d2 - prepend;
             if (id >= 0 && in_shape[id] != 1)
                 src += (size_t)coord * in_str[id];
         }

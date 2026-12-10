@@ -1,9 +1,3 @@
-/*
- * End-to-end tests driving a real (tiny, random-weight) LLaMA model through the full generation,
- * serving, speculative-decoding and quantization paths. Where the unit tests check one op in
- * isolation, these exercise the whole pipeline: forward -> sample -> append -> stop, continuous
- * batching, prompt-lookup drafting, and the sliding-window KV cache inside the model loop.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -65,8 +59,6 @@ static int test_seed_reproducible(void) {
     c.do_sample           = true;
     c.temperature         = 1.0f;
 
-    /* Realize the lazily-materialized random weights first: they draw from the same global RNG, so
-     * leaving it to the first seeded run would desync its sampling draws from the second. */
     warmup_tiny_model(m, prompt, 3);
 
     cml_rng_set_global_seed(777);
@@ -92,7 +84,6 @@ static int test_logprobs_valid(void) {
     CMLGenerationConfig c = tiny_greedy_config();
     int n                 = tiny_decode(m, prompt, 3, &c, 5, out, lp);
     int ok                = (n == 5);
-    /* A log-probability is non-positive and finite. */
     for (int i = 0; i < n && ok; i++)
         if (!(lp[i] <= 1e-4f) || !isfinite(lp[i]))
             ok = 0;
@@ -107,7 +98,7 @@ static int test_logit_bias_forces_token(void) {
     int prompt[]          = {3, 1};
     int out[5]            = {0};
     int ids[1]            = {7};
-    float bias[1]         = {100.0f}; /* dominate the distribution so 7 is always sampled */
+    float bias[1]         = {100.0f};
     CMLGenerationConfig c = cml_generation_default_config();
     c.do_sample           = true;
     c.temperature         = 1.0f;
@@ -138,7 +129,6 @@ static int test_kv_window_in_model_loop(void) {
     CMLGenerationConfig c = tiny_greedy_config();
     int n                 = tiny_decode(m, prompt, 4, &c, 16, out, NULL);
 
-    /* The cache must stay bounded by the window and the forward must keep succeeding. */
     int ok = (n > 0);
     for (int i = 0; i < m->num_layers && ok; i++)
         if (m->layers[i]->kv_cache->current_len > window)
@@ -196,7 +186,6 @@ static int test_serving_e2e(void) {
     int cancel   = cml_serving_submit(ctx, prompt, 3, 6);
     int ok       = (id >= 0 && cancel >= 0);
 
-    /* Cancel the second request before it runs, then drive the first to completion. */
     ok = ok && (cml_serving_cancel(ctx, cancel) == 0);
     for (int step = 0; step < 32 && cml_serving_get_status(ctx, id) != CML_SEQ_STATUS_FINISHED;
          step++)
@@ -221,14 +210,12 @@ static int test_speculative_matches_greedy(void) {
 
     int prompt[] = {4, 5, 6, 7};
 
-    /* Plain greedy next token after the prompt. */
     cml_llama_reset(m);
     Tensor* logits         = cml_llama_forward(m, prompt, 4);
     CMLGenerationConfig gc = tiny_greedy_config();
     int greedy_next        = cml_llama_sample_token(logits, &gc, NULL, 0, NULL);
     tensor_free(logits);
 
-    /* Prompt-lookup speculative decode with the model as the (greedy) target. */
     CMLSpeculativeConfig cfg   = cml_speculative_default_config();
     cfg.do_sample              = false;
     CMLSpeculativeDecoder* dec = cml_speculative_create(&cfg, m->config.vocab_size);

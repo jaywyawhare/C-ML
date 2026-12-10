@@ -1,6 +1,3 @@
-/* Audio front-end: a pure tone concentrates STFT energy in its expected bin, the mel
- * filterbank is non-negative with strictly increasing band centers, and the mel-spectrogram
- * and MFCC pipelines produce the expected shapes and finite values. */
 #include <math.h>
 #include <stdio.h>
 #include "alloc/cml_allocator.h"
@@ -20,7 +17,7 @@ static int argmax(const float* row, int n) {
 
 static int test_spectrogram_peak(void) {
     float sig[128];
-    int k0 = 8; /* bin at f0 = k0 * SR / N_FFT = 8 Hz */
+    int k0 = 8;
     for (int i = 0; i < 128; i++)
         sig[i] = cosf(2.0f * (float)M_PI * k0 * i / N_FFT);
     int frames = 0, bins = 0;
@@ -39,7 +36,7 @@ static int test_filterbank(void) {
         for (int b = 0; b < nb; b++)
             ok &= fb[m * nb + b] >= 0.0f;
         int peak = argmax(fb + m * nb, nb);
-        ok &= peak > prev_peak; /* band centers increase with mel index */
+        ok &= peak > prev_peak;
         prev_peak = peak;
     }
     cml_free(fb);
@@ -68,7 +65,6 @@ static int test_mfcc(void) {
     int ok   = a && frames == 2 && nc == 13;
     for (int i = 0; ok && i < frames * nc; i++)
         ok &= isfinite(a[i]);
-    /* determinism */
     float* b = cml_mfcc(sig, 128, SR, N_FFT, N_FFT, 16, 13, &frames, &nc);
     for (int i = 0; ok && b && i < frames * nc; i++)
         ok &= fabsf(a[i] - b[i]) < 1e-6f;
@@ -80,8 +76,8 @@ static int test_mfcc(void) {
 static int test_rejects_bad(void) {
     int f = 0, bq = 0;
     float sig[8] = {0};
-    return cml_spectrogram(sig, 8, 63, 4, 2, &f, &bq) == NULL &&      /* n_fft not power of two */
-           cml_mfcc(sig, 8, SR, N_FFT, N_FFT, 4, 8, &f, &bq) == NULL; /* n_mfcc>n_mels */
+    return cml_spectrogram(sig, 8, 63, 4, 2, &f, &bq) == NULL &&
+           cml_mfcc(sig, 8, SR, N_FFT, N_FFT, 4, 8, &f, &bq) == NULL;
 }
 
 int main(void) {

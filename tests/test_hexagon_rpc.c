@@ -1,7 +1,3 @@
-/* Exercises the Hexagon backend's full FastRPC session lifecycle against
- * libfastrpc_mock.so (built by CMake from tools/fastrpc_mock.c):
- * open -> per-node invoke with method IDs derived from UOp types -> close.
- * Requires no DSP hardware; point CML_DSP_RPC_LIB at the mock library. */
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -11,8 +7,6 @@
 #include "ops/ir/gpu/hexagon_backend.h"
 #include "test_harness.h"
 
-/* Mock library journal accessors (resolved via dlsym on the SAME instance
- * the backend dlopen'd - see fastrpc_mock.c). */
 typedef int (*fn_int)(void);
 static fn_int p_mock_journal_len;
 static fn_int p_mock_open_handles;
@@ -23,7 +17,6 @@ int cml_hexagon_execute(CMLHexagonBackend* backend, CMLGraph_t ir);
 static char g_lib_path[512];
 
 static bool set_lib_path(void) {
-    /* CMake compiles in the mock library's location. */
 #ifdef FASTRPC_MOCK_LIB
     snprintf(g_lib_path, sizeof(g_lib_path), "%s", FASTRPC_MOCK_LIB);
     setenv("CML_DSP_RPC_LIB", g_lib_path, 1);
@@ -36,9 +29,6 @@ static bool set_lib_path(void) {
 static bool resolve_mock_api(void) {
     if (!set_lib_path())
         return false;
-    /* Attach to (or preload) the mock instance; the backend's own dlopen of
-     * the same path then returns this identical handle, so journal state is
-     * shared. */
     void* h = dlopen(g_lib_path, RTLD_LAZY);
     if (!h)
         return false;
@@ -61,7 +51,6 @@ static bool test_session_lifecycle(void) {
         return false;
     }
 
-    /* tiny graph: two ops */
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int shape[] = {2, 2};
@@ -76,9 +65,8 @@ static bool test_session_lifecycle(void) {
     int rc = cml_hexagon_execute(b, tensor_get_ir_context(s2));
 
     bool ok = (rc == 0);
-    /* journal: open + 2 invokes + close, no leaked sessions */
-    ok = ok && (p_mock_journal_len() == 4);
-    ok = ok && (p_mock_open_handles() == 0);
+    ok      = ok && (p_mock_journal_len() == 4);
+    ok      = ok && (p_mock_open_handles() == 0);
 
     tensor_free(s2);
     tensor_free(s1);

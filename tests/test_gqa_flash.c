@@ -53,18 +53,15 @@ static void test_flash_vs_standard(void) {
                             .causal       = true,
                             .window_size  = 0};
 
-    /* Standard GQA */
     Tensor* std_out = cml_gqa_forward(Q, K, V, &gqa_cfg, NULL);
     ASSERT(std_out != NULL, "standard GQA");
 
-    /* Flash GQA */
     CMLFlashAttentionConfig flash_cfg = cml_flash_attention_default_config();
     flash_cfg.tile_size_q             = 4;
     flash_cfg.tile_size_kv            = 4;
     Tensor* flash_out                 = cml_gqa_flash_forward(Q, K, V, &gqa_cfg, &flash_cfg);
     ASSERT(flash_out != NULL, "flash GQA");
 
-    /* Compare outputs */
     tensor_ensure_executed(std_out);
     tensor_ensure_executed(flash_out);
     float* std_data   = (float*)tensor_data_ptr(std_out);
@@ -110,7 +107,6 @@ static void test_flash_cached(void) {
     flash_cfg.tile_size_q             = 4;
     flash_cfg.tile_size_kv            = 4;
 
-    /* Append a few tokens via flash cached */
     for (int step = 0; step < 4; step++) {
         Tensor* Q = make_rand_tensor(1, 1, q_dim);
         Tensor* K = make_rand_tensor(1, 1, kv_dim);
@@ -144,7 +140,6 @@ static void test_sliding_window(void) {
     Tensor* V = make_rand_tensor(batch, seq, dim);
     ASSERT(Q && K && V, "tensor creation");
 
-    /* Full causal attention */
     CMLGQAConfig cfg_full = {.num_heads    = num_heads,
                              .num_kv_heads = num_kv_heads,
                              .head_dim     = head_dim,
@@ -154,19 +149,16 @@ static void test_sliding_window(void) {
     Tensor* out_full      = cml_gqa_forward(Q, K, V, &cfg_full, NULL);
     ASSERT(out_full != NULL, "full attention");
 
-    /* Sliding window = 3 */
     CMLGQAConfig cfg_win = cfg_full;
     cfg_win.window_size  = 3;
     Tensor* out_win      = cml_gqa_forward(Q, K, V, &cfg_win, NULL);
     ASSERT(out_win != NULL, "windowed attention");
 
-    /* Outputs should differ for positions > window_size */
     tensor_ensure_executed(out_full);
     tensor_ensure_executed(out_win);
     float* full_data = (float*)tensor_data_ptr(out_full);
     float* win_data  = (float*)tensor_data_ptr(out_win);
 
-    /* Position 0 should be the same (only attends to itself) */
     float err_pos0 = 0.0f;
     for (int d = 0; d < dim; d++) {
         err_pos0 += fabsf(full_data[d] - win_data[d]);
@@ -174,7 +166,6 @@ static void test_sliding_window(void) {
     printf("  position 0 diff: %.6f (should be ~0)\n", err_pos0);
     ASSERT(err_pos0 < 1e-5f, "pos 0 matches");
 
-    /* Later positions should differ if kv_len > window */
     float diff_later = 0.0f;
     int pos          = seq - 1;
     for (int d = 0; d < dim; d++) {
@@ -183,7 +174,6 @@ static void test_sliding_window(void) {
     printf("  position %d diff: %.6f (should be > 0)\n", pos, diff_later);
     ASSERT(diff_later > 1e-6f, "window makes difference");
 
-    /* Flash attention with window */
     CMLFlashAttentionConfig flash_cfg = cml_flash_attention_default_config();
     flash_cfg.tile_size_q             = 4;
     flash_cfg.tile_size_kv            = 4;
@@ -233,9 +223,7 @@ static void test_flash_large_tiles(void) {
 
     Tensor* std_out = cml_gqa_forward(Q, K, V, &cfg, NULL);
 
-    CMLFlashAttentionConfig flash_cfg = {.tile_size_q  = 128, /* larger than seq_len */
-                                         .tile_size_kv = 128,
-                                         .enabled      = true};
+    CMLFlashAttentionConfig flash_cfg = {.tile_size_q = 128, .tile_size_kv = 128, .enabled = true};
     Tensor* flash_out                 = cml_gqa_flash_forward(Q, K, V, &cfg, &flash_cfg);
     ASSERT(std_out && flash_out, "forward passes");
 

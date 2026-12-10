@@ -63,7 +63,6 @@ static int test_one_hot(void) {
         return 0;
 
     float* out = (float*)result->data;
-    // [1,0,0,0], [0,0,1,0], [0,1,0,0]
     if (!APPROX(out[0], 1.0f))
         return 0;
     if (!APPROX(out[1], 0.0f))
@@ -93,7 +92,6 @@ static int test_roll(void) {
         return 0;
 
     float* out = (float*)result->data;
-    // roll by 2: [4,5,1,2,3]
     if (!APPROX(out[0], 4.0f))
         return 0;
     if (!APPROX(out[1], 5.0f))
@@ -130,7 +128,6 @@ static int test_nonzero(void) {
         return 0;
 
     float* out = (float*)result->data;
-    // nonzero elements at (0,1), (1,0), (1,1)
     if (!APPROX(out[0], 0.0f))
         return 0;
     if (!APPROX(out[1], 1.0f))
@@ -236,7 +233,6 @@ static int test_multinomial(void) {
 }
 
 static int test_einsum_matmul(void) {
-    // 2x3 @ 3x2 = 2x2
     float a_data[] = {1, 2, 3, 4, 5, 6};
     float b_data[] = {7, 8, 9, 10, 11, 12};
     int a_shape[]  = {2, 3};
@@ -257,8 +253,7 @@ static int test_einsum_matmul(void) {
         return 0;
 
     float* out = (float*)result->data;
-    // [1*7+2*9+3*11, 1*8+2*10+3*12] = [58, 64]
-    // [4*7+5*9+6*11, 4*8+5*10+6*12] = [139, 154]
+
     if (!APPROX(out[0], 58.0f))
         return 0;
     if (!APPROX(out[1], 64.0f))
@@ -275,7 +270,6 @@ static int test_einsum_matmul(void) {
 }
 
 static int test_einsum_trace(void) {
-    // trace: "ii->"
     float data[] = {1, 2, 3, 4};
     int shape[]  = {2, 2};
     Tensor* a    = tensor_from_data(data, shape, 2, &cpu_f32);
@@ -298,7 +292,6 @@ static int test_einsum_trace(void) {
 }
 
 static int test_einsum_diagonal(void) {
-    // diagonal: "ii->i"
     float data[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
     int shape[]  = {3, 3};
     Tensor* a    = tensor_from_data(data, shape, 2, &cpu_f32);
@@ -328,7 +321,6 @@ static int test_einsum_diagonal(void) {
 }
 
 static int test_einsum_outer(void) {
-    // outer product: "i,j->ij"
     float a_data[] = {1, 2, 3};
     float b_data[] = {4, 5};
     int a_shape[]  = {3};
@@ -369,7 +361,6 @@ static int test_einsum_outer(void) {
 }
 
 static int test_einsum_sum_all(void) {
-    // sum all: "ij->"
     float data[] = {1, 2, 3, 4, 5, 6};
     int shape[]  = {2, 3};
     Tensor* a    = tensor_from_data(data, shape, 2, &cpu_f32);
@@ -392,7 +383,6 @@ static int test_einsum_sum_all(void) {
 }
 
 static int test_einsum_transpose(void) {
-    // transpose: "ij->ji"
     float data[] = {1, 2, 3, 4, 5, 6};
     int shape[]  = {2, 3};
     Tensor* a    = tensor_from_data(data, shape, 2, &cpu_f32);
@@ -409,7 +399,6 @@ static int test_einsum_transpose(void) {
         return 0;
 
     float* out = (float*)result->data;
-    // original: [[1,2,3],[4,5,6]] -> [[1,4],[2,5],[3,6]]
     if (!APPROX(out[0], 1.0f))
         return 0;
     if (!APPROX(out[1], 4.0f))

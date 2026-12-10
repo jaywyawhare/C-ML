@@ -18,7 +18,6 @@ static void test_int8_roundtrip(void) {
         x[i] = frand();
     cml_quantize_int8_row(x, rows, cols, q, s);
     cml_dequantize_int8_row(q, s, rows, cols, dq);
-    /* Symmetric rounding: per-element error is at most half a quantization step. */
     for (int r = 0; r < rows; r++)
         for (int c = 0; c < cols; c++) {
             float err = fabsf(x[r * cols + c] - dq[r * cols + c]);
@@ -82,7 +81,6 @@ static void test_int8_matmul(void) {
     for (int i = 0; i < N * K; i++)
         if (fabsf(Bt[i]) > bmax)
             bmax = fabsf(Bt[i]);
-    /* Quantization error per operand ~ amax/127; bound the accumulated matmul error. */
     float tol = 0.02f * (float)K * amax * bmax + 1e-4f;
     for (int m = 0; m < M; m++)
         for (int n = 0; n < N; n++) {
@@ -105,7 +103,7 @@ static void test_int8_linear(void) {
     printf("test_int8_linear...\n");
     int M = 4, K = 24, N = 6;
     float* x = (float*)cml_malloc((size_t)M * K * sizeof(float));
-    float* W = (float*)cml_malloc((size_t)N * K * sizeof(float)); /* [N,K] nn.Linear layout */
+    float* W = (float*)cml_malloc((size_t)N * K * sizeof(float));
     for (int i = 0; i < M * K; i++)
         x[i] = frand();
     for (int i = 0; i < N * K; i++)

@@ -1,5 +1,3 @@
-/* PCA via covariance eigendecomposition, checked against sklearn.decomposition.PCA: the
- * explained-variance ratio is exact, components and projections match up to sign. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -18,15 +16,12 @@ static int test_pca(void) {
     Tensor* M   = cml_tensor_2d(X, 10, 2);
     PCAResult p = cml_pca(M, 2);
     int ok      = p.components && p.explained_variance_ratio && p.transformed;
-    /* explained-variance ratio is sign-independent and must match sklearn exactly. */
-    ok = ok && fabsf(at(p.explained_variance_ratio, 0) - 0.96318131f) < 1e-4f &&
+    ok          = ok && fabsf(at(p.explained_variance_ratio, 0) - 0.96318131f) < 1e-4f &&
          fabsf(at(p.explained_variance_ratio, 1) - 0.03681869f) < 1e-4f;
-    /* components [2,2]; magnitudes match sklearn (sign is arbitrary). */
     ok = ok && fabsf(fabsf(at(p.components, 0)) - 0.67787340f) < 1e-3f &&
          fabsf(fabsf(at(p.components, 1)) - 0.73517866f) < 1e-3f &&
          fabsf(fabsf(at(p.components, 2)) - 0.73517866f) < 1e-3f &&
          fabsf(fabsf(at(p.components, 3)) - 0.67787340f) < 1e-3f;
-    /* first projected sample magnitudes match sklearn transform. */
     ok = ok && fabsf(fabsf(at(p.transformed, 0)) - 0.82797f) < 1e-3f &&
          fabsf(fabsf(at(p.transformed, 1)) - 0.175115f) < 1e-3f;
     tensor_free(M);

@@ -192,9 +192,6 @@ static int test_record_with_args(void) {
     return ok;
 }
 
-/* Replay must call the dispatch callback and substitute freshly-bound input
- * buffers into the captured argument list, so one capture runs against new
- * inputs. The mock dispatch records the pointer it saw for arg 0. */
 static void* g_seen_arg0    = NULL;
 static int g_dispatch_calls = 0;
 static int mock_dispatch(const struct CMLCapturedNode* node, void* user) {
@@ -210,12 +207,11 @@ static int test_replay_input_substitution(void) {
     cml_graph_capture_begin(g);
     size_t grid[3]  = {1, 1, 1};
     size_t block[3] = {1, 1, 1};
-    void* args[1]   = {(void*)0xDEAD}; /* placeholder captured arg */
+    void* args[1]   = {(void*)0xDEAD};
     cml_graph_capture_record(g, UOP_ADD, NULL, grid, block, args, 1, 0);
     cml_graph_capture_end(g);
 
     cml_graph_capture_set_dispatch(g, mock_dispatch, NULL);
-    /* node 0, arg 0 is input 0 */
     cml_graph_capture_map_input_arg(g, 0, 0, 0);
 
     Tensor a;
@@ -232,7 +228,6 @@ static int test_replay_input_substitution(void) {
     cml_graph_capture_replay(g);
     int ok = (g_dispatch_calls == 1) && (g_seen_arg0 == &abuf);
 
-    /* Re-bind a different input tensor and replay the same capture. */
     cml_graph_capture_bind_input(g, 0, &b);
     cml_graph_capture_replay(g);
     ok = ok && (g_dispatch_calls == 2) && (g_seen_arg0 == &bbuf);

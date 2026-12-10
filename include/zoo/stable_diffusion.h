@@ -62,12 +62,10 @@ Module* cml_zoo_stable_diffusion_unet(const UNetConfig* config);
 Module* cml_zoo_stable_diffusion_clip(const CLIPConfig* config);
 Module* cml_zoo_stable_diffusion(const StableDiffusionConfig* config);
 
-/* --- DDIM scheduler + denoising loop ------------------------------------ */
-
 typedef struct CMLSDScheduler {
     int num_train_timesteps;
-    float* alphas_cumprod; /* [num_train_timesteps] */
-    int* timesteps;        /* inference subsequence, descending */
+    float* alphas_cumprod;
+    int* timesteps;
     int num_inference_steps;
 } CMLSDScheduler;
 
@@ -90,9 +88,7 @@ void cml_sd_scheduler_free(CMLSDScheduler* sched);
 int cml_sd_scheduler_set_steps(CMLSDScheduler* sched, int num_inference_steps);
 
 /**
- * One deterministic DDIM (eta=0) update, in place on the latent buffer:
- * x0 = (x_t - sqrt(1-a_t)*eps) / sqrt(a_t);
- * x_prev = sqrt(a_prev)*x0 + sqrt(1-a_prev)*eps.
+ * Apply one deterministic DDIM (eta=0) update to the latent in place.
  * @param sched (CMLSDScheduler*)
  * @param eps (const float*)
  * @param latent (float*)
@@ -104,11 +100,8 @@ int cml_sd_scheduler_step(CMLSDScheduler* sched, const float* eps, float* latent
                           int step_index);
 
 /**
- * Denoising loop: iterates the scheduler over `num_inference_steps`, calling
- * `unet` on the current latent as the noise predictor each step, then applies
- * the DDIM update in place. Returns the final latent (caller frees).
- * Note: the Sequential UNet takes only the latent - timestep/context
- * conditioning needs a modular UNet forward and is not wired here.
+ * Run the DDIM denoising loop with unet as the noise predictor; returns the final latent (caller
+ * frees).
  * @param unet (Module*)
  * @param sched (CMLSDScheduler*)
  * @param initial_latent (Tensor*)
@@ -122,4 +115,4 @@ Tensor* cml_sd_generate(Module* unet, CMLSDScheduler* sched, Tensor* initial_lat
 }
 #endif
 
-#endif /* CML_ZOO_STABLE_DIFFUSION_H */
+#endif

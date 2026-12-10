@@ -26,7 +26,7 @@ static double bench_timer_stop(BenchTimer* t) {
     clock_gettime(CLOCK_MONOTONIC, &t->end);
     double elapsed = (t->end.tv_sec - t->start.tv_sec) * 1000.0;
     elapsed += (t->end.tv_nsec - t->start.tv_nsec) / 1000000.0;
-    return elapsed; // milliseconds
+    return elapsed;
 }
 
 static void bench_matmul(int size, int iterations) {
@@ -422,8 +422,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    /* Unbuffered: under ctest stdout is a pipe, and a crash would otherwise
-     * discard everything printed so far, hiding which backend failed. */
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("\nCML Backend Performance Benchmark\n");
 

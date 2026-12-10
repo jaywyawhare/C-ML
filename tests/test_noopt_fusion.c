@@ -1,11 +1,3 @@
-/* NOOPT=1 must actually disable fusion, and disabling fusion must not change
- * results.
- *
- * Both halves had failed silently. The fusers were reached from three call
- * sites and only one consulted NOOPT, so "optimization disabled" runs still
- * executed fused kernels -- which made NOOPT useless as the reference mode for
- * differential testing, and hid a JIT fused-kernel bug that returned all zeros
- * for any chain ending in a ReLU. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,8 +8,6 @@
 #include "ops/ir/execution.h"
 #include "test_harness.h"
 
-/* Flags latch on first use, so each configuration is measured in a fresh child
- * that reports its fused-node count and result on stdout. */
 static const char* g_argv0 = NULL;
 
 typedef struct {
@@ -62,10 +52,7 @@ static int run_probe(void) {
 }
 
 /**
- * Every flag this test reasons about is pinned explicitly, never left to the
- * ambient environment: the probes are children, so running the suite itself
- * under NOOPT=1 would otherwise silently turn the baseline into a second NOOPT
- * run. `on` names the one flag being switched to its non-default value.
+ * Run a probe with every flag pinned, switching only on to its non-default value.
  * @param on (const char*)
  * @param p (Probe*)
  * @return (int)

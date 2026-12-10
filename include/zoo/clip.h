@@ -36,4 +36,4 @@ CMLCLIPConfig cml_zoo_clip_config_vit_l14(void);
 }
 #endif
 
-#endif /* CML_ZOO_CLIP_H */
+#endif

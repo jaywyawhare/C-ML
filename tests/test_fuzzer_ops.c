@@ -1,4 +1,3 @@
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -118,7 +117,6 @@ static int test_unary_op_no_crash(UnaryOp op, const char* name, int use_positive
             if (tensor_ensure_executed(out) != 0)
                 failures++;
             else if (has_nan_inf(out)) {
-
                 fprintf(stderr, "    [%s] NaN/Inf in output\n", name);
                 failures++;
             }
@@ -293,7 +291,6 @@ static int test_mean_shape(void) {
 static int test_reshape_numel(void) {
     int failures = 0;
     for (int trial = 0; trial < 50; trial++) {
-
         int n        = rng_int(2, 64);
         int shape1[] = {n};
         Tensor* x    = make_signed_tensor(shape1, 1, 2.0f);
@@ -330,7 +327,6 @@ static int test_reshape_numel(void) {
 }
 
 static int test_random_op_chain(void) {
-
     int failures  = 0;
     UnaryOp ops[] = {uop_sin, uop_cos,   uop_tanh, uop_sigmoid, uop_abs,
                      uop_neg, uop_floor, uop_ceil, uop_round,   uop_square};
@@ -406,7 +402,6 @@ static int test_matmul_shapes(void) {
 }
 
 static int test_empty_tensor_safety(void) {
-
     int shape[] = {0};
     Tensor* x   = tensor_empty(shape, 1, &cpu_f32);
     if (!x)
@@ -493,7 +488,6 @@ static int test_fill_value(void) {
 }
 
 static int test_dtype_stress(void) {
-
     DType dtypes[] = {DTYPE_FLOAT32, DTYPE_INT32};
     int failures   = 0;
 

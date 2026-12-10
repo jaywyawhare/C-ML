@@ -1,10 +1,3 @@
-/*
- * Memory-maps tensor data from disk, enabling datasets larger than RAM.
- * Synchronous and mmap I/O are implemented; CML_DISK_ASYNC uses io_uring when
- * the library was built with liburing (CML_HAS_IO_URING) and otherwise falls
- * back to synchronous reads (creation logs a warning in that case).
- */
-
 #ifndef CML_DISK_BACKEND_H
 #define CML_DISK_BACKEND_H
 
@@ -18,18 +11,17 @@ extern "C" {
 #endif
 
 typedef enum {
-    CML_DISK_SYNC = 0, /* Synchronous read/write */
-    CML_DISK_MMAP,     /* Memory-mapped I/O */
-    CML_DISK_ASYNC,    /* Async I/O (io_uring on Linux, fallback sync) */
+    CML_DISK_SYNC = 0,
+    CML_DISK_MMAP,
+    CML_DISK_ASYNC,
 } CMLDiskIOMode;
 
 typedef struct CMLDiskBackend {
-    char* base_path; /* Base directory for tensor storage */
+    char* base_path;
     CMLDiskIOMode io_mode;
     bool read_only;
 
-    /* io_uring state (Linux only) */
-    void* ring; /* struct io_uring* */
+    void* ring;
     bool has_io_uring;
 
     uint64_t bytes_read;
@@ -41,9 +33,9 @@ typedef struct CMLDiskBackend {
 
 typedef struct CMLDiskTensor {
     char* file_path;
-    size_t file_offset; /* Offset within file */
-    size_t data_size;   /* Size of tensor data in bytes */
-    int shape[8];       /* Tensor shape (max 8 dims) */
+    size_t file_offset;
+    size_t data_size;
+    int shape[8];
     int ndim;
     DType dtype;
 
@@ -88,4 +80,4 @@ void cml_disk_backend_print(const CMLDiskBackend* backend);
 }
 #endif
 
-#endif /* CML_DISK_BACKEND_H */
+#endif

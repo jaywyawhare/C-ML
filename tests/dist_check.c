@@ -1,5 +1,3 @@
-/* Standalone cross-host distributed smoke test: GLOO all-reduce of a rank-valued vector.
- * Each rank fills a [4] tensor with (rank+1); SUM all-reduce must yield sum_{r} (r+1). */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

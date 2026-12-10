@@ -29,4 +29,4 @@ ViTConfig cml_zoo_vit_config_large(void);
 }
 #endif
 
-#endif /* CML_ZOO_VIT_H */
+#endif

@@ -1,14 +1,3 @@
-/* Forward-value and (for the differentiable view ops) gradient coverage for the
- * public tensor_* op wrappers added for torch parity:
- *   comparison  : lt le gt ge eq ne
- *   logical     : and or not xor
- *   bitwise     : and or xor not
- *   min/max     : minimum maximum
- *   views       : permute expand narrow index_select unfold movedim swapaxes
- *
- * The comparison/logical/bitwise families are non-differentiable (torch stops
- * the gradient there), so they are checked for forward values only. The view
- * ops are checked against a central finite difference of their own forward. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,13 +11,10 @@
 static TensorConfig cfg = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-/* ---- forward helpers ---------------------------------------------------- */
-
 static Tensor* mk(const float* data, int* shape, int ndim) {
     return tensor_from_data(data, shape, ndim, &cfg);
 }
 
-/* Realize `y` and compare its flat values to `expect` (length n). */
 static int values_match(Tensor* y, const float* expect, int n) {
     if (!y)
         return 0;
@@ -37,7 +23,6 @@ static int values_match(Tensor* y, const float* expect, int n) {
         printf("(numel %zu != %d) ", y->numel, n);
         return 0;
     }
-    /* read via tensor_get_float so bool/int comparison outputs convert correctly */
     for (int i = 0; i < n; i++) {
         float got = tensor_get_float(y, (size_t)i);
         if (fabsf(got - expect[i]) > 1e-5f) {
@@ -78,8 +63,6 @@ static int check_unary(UnFn fn, const float* a, const float* expect, int n) {
     cml_reset_ir_context();
     return ok;
 }
-
-/* ---- comparison / logical / bitwise / min-max --------------------------- */
 
 static const float A4[4] = {1.0f, 2.0f, 3.0f, 2.0f};
 static const float B4[4] = {2.0f, 2.0f, 1.0f, 3.0f};
@@ -133,19 +116,19 @@ static const float IA[4] = {6.0f, 5.0f, 12.0f, 1.0f};
 static const float IB[4] = {3.0f, 3.0f, 10.0f, 2.0f};
 
 static int test_bitwise_and(void) {
-    float e[4] = {2, 1, 8, 0}; /* 6&3, 5&3, 12&10, 1&2 */
+    float e[4] = {2, 1, 8, 0};
     return check_binary(tensor_bitwise_and, IA, IB, e, 4);
 }
 static int test_bitwise_or(void) {
-    float e[4] = {7, 7, 14, 3}; /* 6|3, 5|3, 12|10, 1|2 */
+    float e[4] = {7, 7, 14, 3};
     return check_binary(tensor_bitwise_or, IA, IB, e, 4);
 }
 static int test_bitwise_xor(void) {
-    float e[4] = {5, 6, 6, 3}; /* 6^3, 5^3, 12^10, 1^2 */
+    float e[4] = {5, 6, 6, 3};
     return check_binary(tensor_bitwise_xor, IA, IB, e, 4);
 }
 static int test_bitwise_not(void) {
-    float e[4] = {-7, -6, -13, -2}; /* ~x == -x-1 */
+    float e[4] = {-7, -6, -13, -2};
     return check_unary(tensor_bitwise_not, IA, e, 4);
 }
 
@@ -158,16 +141,14 @@ static int test_maximum(void) {
     return check_binary(tensor_maximum, A4, B4, e, 4);
 }
 
-/* ---- view op forward shape/value checks --------------------------------- */
-
 static int test_permute_forward(void) {
     cml_reset_ir_context();
-    float d[6]  = {1, 2, 3, 4, 5, 6}; /* [2,3] row-major */
+    float d[6]  = {1, 2, 3, 4, 5, 6};
     int sh[2]   = {2, 3};
     Tensor* x   = mk(d, sh, 2);
     int perm[2] = {1, 0};
     Tensor* y   = tensor_permute(x, perm, 2);
-    float e[6]  = {1, 4, 2, 5, 3, 6}; /* [3,2] */
+    float e[6]  = {1, 4, 2, 5, 3, 6};
     int ok = y && y->ndim == 2 && y->shape[0] == 3 && y->shape[1] == 2 && values_match(y, e, 6);
     tensor_free(x);
     if (y)
@@ -197,7 +178,7 @@ static int test_narrow_forward(void) {
     float d[6] = {1, 2, 3, 4, 5, 6};
     int sh[2]  = {2, 3};
     Tensor* x  = mk(d, sh, 2);
-    Tensor* y  = tensor_narrow(x, 1, 1, 2); /* cols [1,3) */
+    Tensor* y  = tensor_narrow(x, 1, 1, 2);
     float e[4] = {2, 3, 5, 6};
     int ok     = y && y->shape[0] == 2 && y->shape[1] == 2 && values_match(y, e, 4);
     tensor_free(x);
@@ -215,7 +196,7 @@ static int test_index_select_forward(void) {
     float idx[2] = {0, 2};
     int ish[1]   = {2};
     Tensor* ix   = mk(idx, ish, 1);
-    Tensor* y    = tensor_index_select(x, 1, ix); /* cols 0 and 2 */
+    Tensor* y    = tensor_index_select(x, 1, ix);
     float e[4]   = {1, 3, 4, 6};
     int ok       = y && y->shape[0] == 2 && y->shape[1] == 2 && values_match(y, e, 4);
     tensor_free(x);
@@ -231,7 +212,7 @@ static int test_unfold_forward(void) {
     float d[5] = {1, 2, 3, 4, 5};
     int sh[1]  = {5};
     Tensor* x  = mk(d, sh, 1);
-    Tensor* y  = tensor_unfold(x, 0, 3, 1); /* windows [1,2,3],[2,3,4],[3,4,5] */
+    Tensor* y  = tensor_unfold(x, 0, 3, 1);
     float e[9] = {1, 2, 3, 2, 3, 4, 3, 4, 5};
     int ok     = y && y->ndim == 2 && y->shape[0] == 3 && y->shape[1] == 3 && values_match(y, e, 9);
     tensor_free(x);
@@ -246,7 +227,7 @@ static int test_movedim_forward(void) {
     float d[6] = {1, 2, 3, 4, 5, 6};
     int sh[2]  = {2, 3};
     Tensor* x  = mk(d, sh, 2);
-    Tensor* y  = tensor_movedim(x, 0, 1); /* == transpose for 2D */
+    Tensor* y  = tensor_movedim(x, 0, 1);
     float e[6] = {1, 4, 2, 5, 3, 6};
     int ok     = y && y->shape[0] == 3 && y->shape[1] == 2 && values_match(y, e, 6);
     tensor_free(x);
@@ -270,8 +251,6 @@ static int test_swapaxes_forward(void) {
     cml_reset_ir_context();
     return ok;
 }
-
-/* ---- gradient checks for the differentiable view ops -------------------- */
 
 static float forward_sum(UnFn op, const float* data, int* shape, int ndim, int n) {
     cml_reset_ir_context();

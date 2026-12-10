@@ -61,12 +61,10 @@ StateDict* nn_state_dict_clone(const Module* module);
  */
 void nn_state_dict_free_full(StateDict* sd);
 
-/* Keep-best checkpoint: snapshots a model's weights whenever a monitored metric improves,
- * and restores them on demand. Owns the snapshot tensors. */
 typedef struct CMLCheckpoint {
-    StateDict* best; /* owned clone of the best weights, or NULL until first update */
+    StateDict* best;
     float best_metric;
-    int maximize; /* 1 = higher metric is better, 0 = lower is better */
+    int maximize;
     int has_best;
 } CMLCheckpoint;
 
@@ -102,12 +100,10 @@ int cml_checkpoint_restore(CMLCheckpoint* ckpt, Module* model);
  */
 void cml_checkpoint_free(CMLCheckpoint* ckpt);
 
-/* Running average of a model's weights (EMA or SWA): owns cloned shadow tensors kept
- * separate from the live parameters, so training is unaffected until they are copied back. */
 typedef struct CMLWeightAvg {
-    StateDict* avg; /* owned clones of each parameter */
-    float decay;    /* EMA decay in (0,1) */
-    long count;     /* number of SWA snapshots averaged in */
+    StateDict* avg;
+    float decay;
+    long count;
 } CMLWeightAvg;
 
 /**

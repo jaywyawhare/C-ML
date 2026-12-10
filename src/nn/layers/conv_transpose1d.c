@@ -56,9 +56,7 @@ static Tensor* conv_transpose1d_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    /* Lazy: run as a height-1 ConvTranspose2d so it builds IR, decomposes to
-     * primitives, and is graph-autodiff differentiable (was an eager loop). */
-    Tensor* w        = layer->weight->tensor; /* [Cin,Cout,ks] */
+    Tensor* w        = layer->weight->tensor;
     int xs[4]        = {batch, in_channels, 1, in_length};
     ReshapeParams ri = {xs, 4};
     Tensor* x4       = uop_reshape(input, &ri);
@@ -83,7 +81,7 @@ static Tensor* conv_transpose1d_forward(Module* module, Tensor* input) {
     p2.dilation[0]           = 1;
     p2.dilation[1]           = d;
     p2.use_bias              = bias != NULL;
-    Tensor* y4               = uop_conv_transpose2d(x4, w4, bias, &p2); /* [N,Cout,1,OL] */
+    Tensor* y4               = uop_conv_transpose2d(x4, w4, bias, &p2);
     if (!y4)
         return NULL;
 

@@ -1,14 +1,8 @@
 #ifndef CML_OPS_UOPS_INTERNAL_H
 #define CML_OPS_UOPS_INTERNAL_H
 
-/*
- * Shared helpers for the uop builders, split out of uops.c so cohesive builder
- * groups (optimizer steps, conv, etc.) can live in their own translation units
- * without duplicating the node-finishing boilerplate. Not part of the public API.
- */
-
-#include "ops/ir/ir.h"     /* CMLGraph_t */
-#include "tensor/tensor.h" /* Tensor, DType, DeviceType */
+#include "ops/ir/ir.h"
+#include "tensor/tensor.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,4 +24,4 @@ Tensor* cml_uop_finish_source_node(CMLGraph_t ir, const int* shape, int ndim, DT
 }
 #endif
 
-#endif /* CML_OPS_UOPS_INTERNAL_H */
+#endif

@@ -39,7 +39,6 @@ int main(void) {
     printf("Input B: [%.1f, %.1f, %.1f, %.1f]\n", (double)b_data[0], (double)b_data[1],
            (double)b_data[2], (double)b_data[3]);
 
-    // e = exp((a + b) * a)
     Tensor* c = tensor_add(a, b);
     Tensor* d = tensor_mul(c, a);
     Tensor* e = tensor_exp(d);

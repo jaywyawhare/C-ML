@@ -1,21 +1,3 @@
-/*
- * fuzz_ir.c - Structure-aware libFuzzer / AFL entry point for the C-ML IR.
- *
- * Build with:  cmake -DBUILD_FUZZ=ON -DCMAKE_C_COMPILER=clang ..
- *              make fuzz_ir
- * Run:         ./build/bin/fuzz_ir corpus/
- *
- * With AFL:    AFL_SKIP_CPUFREQ=1 afl-fuzz -i corpus/ -o findings/ -- ./build/bin/fuzz_ir @@
- *
- * The fuzzer interprets an input byte stream as a sequence of typed commands
- * that build an IR computation graph. Commands are kept simple so the fuzzer
- * can mutate them meaningfully:
- *
- *   byte 0: command  (0=new_tensor 1=relu 2=sigmoid 3=tanh 4=add 5=mul
- *                      6=matmul 7=realize 8=free 9=reset 10=linear ...)
- *   bytes 1+: args   (interpreted per command)
- */
-
 #include "cml.h"
 #include "alloc/cml_allocator.h"
 #include "ops/ir/context.h"
@@ -25,8 +7,6 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
-
-/* ── fuzzer corpus: parse bytes into commands ─────────────────────────────── */
 
 #define MAX_SLOTS 8
 
@@ -49,15 +29,12 @@ static uint16_t r_u16(Reader* r) {
 }
 
 static int r_dim(Reader* r) {
-    return (int)(r_u8(r) % 8) + 1; /* 1..8 */
+    return (int)(r_u8(r) % 8) + 1;
 }
-
-/* ── main fuzzer entry ───────────────────────────────────────────────────── */
 
 int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (size < 4) return 0;
 
-    /* Suppress prints from CML internals during fuzzing */
     cml_ir_reset_global_context();
 
     Tensor* slots[MAX_SLOTS] = {0};
@@ -70,7 +47,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         uint8_t bi  = r_u8(&r) % MAX_SLOTS;
 
         switch (cmd) {
-        case 0: { /* new_tensor: random small shape, float32 */
+        case 0: {
             int ndim = (r_u8(&r) % 3) + 1;
             int shape[3];
             for (int d = 0; d < ndim; d++) shape[d] = (r_u8(&r) % 4) + 1;
@@ -88,28 +65,28 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             slots[ai] = t;
             break;
         }
-        case 1: /* relu */
+        case 1:
             if (slots[ai]) {
                 Tensor* out = tensor_relu(slots[ai]);
                 if (slots[bi]) tensor_free(slots[bi]);
                 slots[bi] = out;
             }
             break;
-        case 2: /* sigmoid */
+        case 2:
             if (slots[ai]) {
                 Tensor* out = tensor_sigmoid(slots[ai]);
                 if (slots[bi]) tensor_free(slots[bi]);
                 slots[bi] = out;
             }
             break;
-        case 3: /* tanh */
+        case 3:
             if (slots[ai]) {
                 Tensor* out = tensor_tanh(slots[ai]);
                 if (slots[bi]) tensor_free(slots[bi]);
                 slots[bi] = out;
             }
             break;
-        case 4: /* add (shapes must match) */
+        case 4:
             if (slots[ai] && slots[bi] && slots[ai]->ndim == slots[bi]->ndim) {
                 bool ok = true;
                 for (int d = 0; d < slots[ai]->ndim; d++)
@@ -122,7 +99,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 }
             }
             break;
-        case 5: /* mul */
+        case 5:
             if (slots[ai] && slots[bi] && slots[ai]->ndim == slots[bi]->ndim) {
                 bool ok = true;
                 for (int d = 0; d < slots[ai]->ndim; d++)
@@ -135,7 +112,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 }
             }
             break;
-        case 6: /* matmul: a[...,M,K] @ b[K,N] */
+        case 6:
             if (slots[ai] && slots[bi] && slots[ai]->ndim >= 2 && slots[bi]->ndim == 2 &&
                 slots[ai]->shape[slots[ai]->ndim-1] == slots[bi]->shape[0]) {
                 uint8_t oi = r_u8(&r) % MAX_SLOTS;
@@ -144,16 +121,16 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 slots[oi] = out;
             }
             break;
-        case 7: /* realize */
+        case 7:
             if (slots[ai]) tensor_realize(slots[ai]);
             break;
-        case 8: /* free slot */
+        case 8:
             if (slots[ai]) { tensor_free(slots[ai]); slots[ai] = NULL; }
             break;
-        case 9: /* ir reset (safe mid-stream) */
+        case 9:
             cml_ir_reset_global_context();
             break;
-        case 10: /* backward on slot (requires_grad) */
+        case 10:
             if (slots[ai]) {
                 slots[ai]->requires_grad = true;
                 Tensor* ones = tensor_ones_like(slots[ai]);
@@ -163,7 +140,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 }
             }
             break;
-        case 11: /* copy slot */
+        case 11:
             if (slots[ai]) {
                 slots[ai]->ref_count++;
                 if (slots[bi]) tensor_free(slots[bi]);
@@ -175,7 +152,6 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
     }
 
-    /* clean up */
     for (int i = 0; i < MAX_SLOTS; i++) {
         if (slots[i]) tensor_free(slots[i]);
     }
@@ -183,10 +159,6 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     return 0;
 }
 
-/*
- * When NOT built with -fsanitize=fuzzer, provide a minimal AFL-compatible
- * main that reads stdin or a file argument.
- */
 #ifndef __AFL_FUZZ_TESTCASE_LEN
 
 #include <stdio.h>

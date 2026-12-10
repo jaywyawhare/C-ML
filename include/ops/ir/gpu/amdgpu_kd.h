@@ -1,10 +1,3 @@
-/*
- * AMDGPU Kernel Descriptor (KD) -- 64-byte structure at the start of
- * each kernel's code in the .text section of an AMDGPU ELF code object.
- *
- * Ref: LLVM AMDGPU Backend, AMD GCN/RDNA ISA manuals.
- */
-
 #ifndef CML_GPU_AMDGPU_KD_H
 #define CML_GPU_AMDGPU_KD_H
 
@@ -29,7 +22,6 @@ typedef struct __attribute__((packed)) AMDGPUKernelDescriptor {
     uint8_t reserved2[6];
 } AMDGPUKernelDescriptor;
 
-/* compute_pgm_rsrc1 field extraction */
 #define AMDGPU_RSRC1_VGPRS(rsrc1) (((rsrc1) & 0x3F) + 1)
 #define AMDGPU_RSRC1_SGPRS(rsrc1) ((((rsrc1) >> 6) & 0xF) + 1)
 #define AMDGPU_RSRC1_FLOAT_MODE(rsrc1) (((rsrc1) >> 16) & 0xFF)
@@ -37,7 +29,6 @@ typedef struct __attribute__((packed)) AMDGPUKernelDescriptor {
 #define AMDGPU_RSRC1_DX10_CLAMP(rsrc1) (((rsrc1) >> 25) & 0x1)
 #define AMDGPU_RSRC1_IEEE_MODE(rsrc1) (((rsrc1) >> 26) & 0x1)
 
-/* VGPR/SGPR granularity by architecture generation */
 #define AMDGPU_VGPR_GRANULARITY_GFX9 4
 #define AMDGPU_VGPR_GRANULARITY_GFX10 8
 #define AMDGPU_SGPR_GRANULARITY 8
@@ -64,7 +55,6 @@ static inline uint32_t amdgpu_sgpr_count(uint32_t rsrc1) {
     return AMDGPU_RSRC1_SGPRS(rsrc1) * AMDGPU_SGPR_GRANULARITY;
 }
 
-/* compute_pgm_rsrc2 field extraction */
 #define AMDGPU_RSRC2_SCRATCH_EN(rsrc2) ((rsrc2) & 0x1)
 #define AMDGPU_RSRC2_USER_SGPR(rsrc2) (((rsrc2) >> 1) & 0x1F)
 #define AMDGPU_RSRC2_TRAP_PRESENT(rsrc2) (((rsrc2) >> 6) & 0x1)
@@ -73,7 +63,6 @@ static inline uint32_t amdgpu_sgpr_count(uint32_t rsrc1) {
 #define AMDGPU_RSRC2_TGID_Z_EN(rsrc2) (((rsrc2) >> 9) & 0x1)
 #define AMDGPU_RSRC2_LDS_SIZE(rsrc2) (((rsrc2) >> 15) & 0x1FF)
 
-/* kernel_code_properties flags */
 #define AMDGPU_KCP_ENABLE_SGPR_PRIVATE_SEGMENT_BUFFER (1 << 0)
 #define AMDGPU_KCP_ENABLE_SGPR_DISPATCH_PTR (1 << 1)
 #define AMDGPU_KCP_ENABLE_SGPR_QUEUE_PTR (1 << 2)
@@ -89,4 +78,4 @@ int am_parse_kernel_descriptor(const void* code_object, size_t code_size, const 
 }
 #endif
 
-#endif /* CML_GPU_AMDGPU_KD_H */
+#endif

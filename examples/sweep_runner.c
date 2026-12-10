@@ -1,11 +1,3 @@
-/*
- * sweep_runner.c - a real hyperparameter *sweep controller* (grid search).
- *
- * Unlike experiment_demo (which logs a fixed 3-run sweep), this orchestrates a
- * full grid over {lr} x {batch_size} x {optimizer}, launches a run per cell,
- * fires alerts on unstable configs, and reports the best cell - i.e. the "agent"
- * half of W&B Sweeps, not just the visualization.
- */
 #include "core/experiment.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,7 +35,6 @@ int main(void) {
             printf("[%2d/%d] launching %s ... ", cell, total, name); fflush(stdout);
 
             unsigned seed = 4242u + (unsigned)cell * 131u;
-            /* adam converges faster; sgd slower; high lr unstable */
             float speed = (strcmp(opt, "adam") == 0 ? 1.0f : 0.6f) * (bs == 16 ? 1.1f : 0.9f);
             float decay = speed * (lr >= 0.1f ? 0.10f : lr >= 0.05f ? 0.08f : lr >= 0.01f ? 0.06f : 0.025f);
             int unstable = (lr >= 0.1f);
@@ -56,7 +47,7 @@ int main(void) {
                 float base = 0.9f * expf(-decay * e);
                 float noise = unstable ? 0.10f : 0.015f;
                 float loss = base + noise * (frand(&seed) - 0.5f);
-                if (unstable && frand(&seed) > 0.9f) loss += 0.3f; /* spikes */
+                if (unstable && frand(&seed) > 0.9f) loss += 0.3f;
                 if (loss < 0.004f) loss = 0.004f + 0.002f * frand(&seed);
                 float acc = 1.0f - loss * 0.9f - (unstable ? 0.06f * frand(&seed) : 0.0f);
                 if (acc < 0) acc = 0;

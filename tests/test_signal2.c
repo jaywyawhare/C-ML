@@ -1,5 +1,3 @@
-/* FFT/signal helpers (fftfreq, rfftfreq, detrend, hilbert), checked against NumPy and SciPy
- * (np.fft.fftfreq/rfftfreq, scipy.signal.detrend/hilbert). */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -49,7 +47,6 @@ static int test_detrend(void) {
 }
 
 static int test_hilbert(void) {
-    /* analytic signal: real part reconstructs x, imag matches scipy.signal.hilbert. */
     float x[]  = {1, 2, 3, 4, 3, 2, 1, 0};
     float im[] = {-1.414214f, -1.414214f, -1.414214f, 0.0f, 1.414214f, 1.414214f, 1.414214f, 0.0f};
     Tensor* X  = cml_tensor_1d(x, 8);

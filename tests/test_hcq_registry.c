@@ -1,12 +1,3 @@
-/* HCQ backend registry: every backend must resolve through
- * cml_hcq_backend_ops() and fail gracefully where no hardware exists.
- *
- * AUDIT #10 follow-up: ROCm and WebGPU previously had no HCQ adapter at all,
- * so cml_hcq_backend_ops() returned NULL for them and their memory/dispatch
- * code sat outside the uniform queue/signal machinery. This pins the full
- * registry: each entry either provides working ops (exercised when hardware
- * is present) or fails cleanly with -1/NULL and no crashes.
- */
 #include <stdio.h>
 #include <string.h>
 
@@ -55,7 +46,6 @@ static int test_registry_complete(void) {
 static void exercise_backend(CMLHCQBackendType type, int* ok) {
     CMLHCQQueue* q = cml_hcq_queue_create(type);
     if (!q) {
-        /* No hardware: submits/memcpys on a NULL queue must fail cleanly. */
         CMLHCQKernelDesc desc;
         memset(&desc, 0, sizeof(desc));
         *ok &= cml_hcq_submit_kernel(NULL, &desc) == -1;
@@ -66,7 +56,6 @@ static void exercise_backend(CMLHCQBackendType type, int* ok) {
 
     *ok &= q->backend == type;
 
-    /* Host<->device round-trip through the uniform API. */
     unsigned char host[64];
     unsigned char back[64];
     for (int i = 0; i < 64; i++)
@@ -81,7 +70,6 @@ static void exercise_backend(CMLHCQBackendType type, int* ok) {
         cml_free(dev);
     }
 
-    /* Signal lifecycle through the uniform API. */
     CMLHCQSignal* s = cml_hcq_signal_create(type);
     *ok &= s != NULL;
     if (s) {
@@ -100,12 +88,9 @@ int main(void) {
 
     check("registry_complete", test_registry_complete());
 
-    /* CPU is always present and synchronous. */
     exercise_backend(CML_HCQ_CPU, &ok);
     check("cpu_roundtrip", ok);
 
-    /* The dlopen'd GPU adapters: exercised when the library/hardware exists,
-     * held to the graceful-failure contract when it does not. */
     int rocm_ok = 1, webgpu_ok = 1;
     exercise_backend(CML_HCQ_ROCM, &rocm_ok);
     exercise_backend(CML_HCQ_WEBGPU, &webgpu_ok);

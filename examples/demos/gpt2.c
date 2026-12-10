@@ -12,7 +12,6 @@ int main(void) {
     int seq_len = 8;
     int epochs = 3;
 
-    /* Use a smaller config for CPU demo to avoid numerical overflow */
     GPT2Config gcfg = {
         .vocab_size = 1000,
         .n_layer    = 2,

@@ -1,7 +1,3 @@
-/*
- * torch_c_internal.h - Internal helpers for torch_c hot paths (not public API).
- */
-
 #ifndef CML_TORCH_C_INTERNAL_H
 #define CML_TORCH_C_INTERNAL_H
 
@@ -87,4 +83,4 @@ static inline Tensor* torch_create_tensor(TorchCreateFn fn, int* shape, int ndim
 }
 #endif
 
-#endif /* CML_TORCH_C_INTERNAL_H */
+#endif

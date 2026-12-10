@@ -1,12 +1,3 @@
-/*
- * Continuous batching / serving scheduler for LLM inference.
- * Handles request queuing, batch admission, lifecycle tracking, and - when a
- * model forward callback is attached via cml_serving_set_model - the actual
- * autoregressive token generation (forward -> sample -> append -> stop on EOS
- * or max_new_tokens). The model callback owns the forward pass and KV cache;
- * the scheduler owns batching, sampling, and bookkeeping.
- */
-
 #ifndef CML_NN_SERVING_H
 #define CML_NN_SERVING_H
 
@@ -32,13 +23,6 @@ typedef enum {
     CML_SEQ_STATUS_ERROR,
 } CMLSequenceStatus;
 
-/*
- * Model forward callback. Given input tokens at a sequence position, writes
- * `vocab_size` next-token logits into logits_out. For the prefill of a request
- * it receives the whole prompt at position 0; for each decode step it receives
- * the single previous token at its position. The callback owns the KV cache.
- * Returns 0 on success, non-zero on failure.
- */
 typedef int (*CMLServingForwardFn)(void* model, const int* tokens, int num_tokens, int position,
                                    float* logits_out, int vocab_size);
 
@@ -49,27 +33,25 @@ typedef struct CMLSequenceRequest {
     int max_new_tokens;
     float temperature;
     float top_p;
-    int top_k;                      /* 0 = off */
-    float min_p;                    /* 0 = off */
-    float repetition_penalty;       /* 1 = off */
-    float frequency_penalty;        /* 0 = off */
-    float presence_penalty;         /* 0 = off */
-    int no_repeat_ngram_size;       /* 0 = off */
-    const int* logit_bias_ids;      /* Token ids to bias, NULL = none */
-    const float* logit_bias_values; /* Additive bias per id */
-    int logit_bias_count;           /* Length of the logit-bias arrays */
-    uint64_t seed;                  /* RNG seed, 0 = derive from request id */
+    int top_k;
+    float min_p;
+    float repetition_penalty;
+    float frequency_penalty;
+    float presence_penalty;
+    int no_repeat_ngram_size;
+    const int* logit_bias_ids;
+    const float* logit_bias_values;
+    int logit_bias_count;
+    uint64_t seed;
 
-    /* State */
-    uint32_t rng_state; /* Per-request sampler state */
+    uint32_t rng_state;
     CMLSequenceStatus status;
-    int paged_seq_id; /* ID in paged KV cache */
+    int paged_seq_id;
     int* generated_tokens;
     int num_generated;
     int gen_capacity;
-    int current_pos; /* Position in generation */
+    int current_pos;
 
-    /* Timing */
     double submit_time_ms;
     double first_token_time_ms;
     double finish_time_ms;
@@ -97,30 +79,24 @@ typedef struct CMLServingConfig {
 typedef struct CMLServingContext {
     CMLServingConfig config;
 
-    /* Request queue */
     CMLSequenceRequest** queue;
     int queue_head;
     int queue_tail;
     int queue_count;
     int queue_capacity;
 
-    /* Active batch */
     CMLSequenceRequest** active_batch;
     int batch_size;
 
-    /* Paged KV cache (not owned, set externally) */
     CMLPagedKVCache* kv_cache;
 
-    /* Stats */
     CMLServingStats stats;
     int next_request_id;
 
-    /* Model forward hook (set via cml_serving_set_model). When non-NULL, the
-     * scheduler drives autoregressive generation; when NULL it only schedules. */
     CMLServingForwardFn forward_fn;
     void* model;
     int vocab_size;
-    int eos_token_id; /* generation stops when this token is produced (<0 = none) */
+    int eos_token_id;
 } CMLServingContext;
 
 CMLServingConfig cml_serving_default_config(void);
@@ -138,9 +114,7 @@ void cml_serving_free(CMLServingContext* ctx);
 void cml_serving_set_kv_cache(CMLServingContext* ctx, CMLPagedKVCache* cache);
 
 /**
- * Attach a model forward callback so cml_serving_step actually generates tokens.
- * `vocab_size` is the logits width the callback produces; `eos_token_id` stops a
- * sequence early when produced (pass a negative value to disable).
+ * Attach the model forward callback used by cml_serving_step; negative eos_token_id disables EOS.
  * @param ctx (CMLServingContext*)
  * @param forward_fn (CMLServingForwardFn)
  * @param model (void*)
@@ -198,4 +172,4 @@ CMLServingStats cml_serving_get_stats(const CMLServingContext* ctx);
 }
 #endif
 
-#endif /* CML_NN_SERVING_H */
+#endif

@@ -25,4 +25,4 @@ Module* cml_zoo_convnext_create(const ConvNeXtConfig* cfg, int num_classes, DTyp
 }
 #endif
 
-#endif /* CML_ZOO_CONVNEXT_H */
+#endif

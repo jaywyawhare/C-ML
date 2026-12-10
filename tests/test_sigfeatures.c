@@ -1,5 +1,3 @@
-/* Signal features (zero-crossing rate, RMS energy, spectral centroid), checked against
- * NumPy references. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -7,7 +5,6 @@
 #include "test_harness.h"
 
 static int test_zcr(void) {
-    /* sign flips at (2,-1) and (-2,3): 2 of 4 adjacent pairs -> 0.5. */
     float x[] = {1, 2, -1, -2, 3};
     Tensor* X = cml_tensor_1d(x, 5);
     int ok    = fabsf(cml_zero_crossing_rate(X) - 0.5f) < 1e-6f;
@@ -18,7 +15,7 @@ static int test_zcr(void) {
 static int test_rms(void) {
     float x[] = {0, 1, 2, 3};
     Tensor* X = cml_tensor_1d(x, 4);
-    int ok    = fabsf(cml_rms_energy(X) - 1.8708287f) < 1e-5f; /* sqrt(14/4) */
+    int ok    = fabsf(cml_rms_energy(X) - 1.8708287f) < 1e-5f;
     tensor_free(X);
     return ok;
 }

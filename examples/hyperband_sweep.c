@@ -1,11 +1,3 @@
-/*
- * hyperband_sweep.c - random search + successive-halving (Hyperband-lite).
- *
- * Samples N random hyperparameter configs, then runs them through rungs of
- * increasing budget, keeping only the top half each round and *early-stopping*
- * the rest (status "stopped"). Survivors log PR/ROC curves. This demonstrates
- * a real search strategy + early termination, beyond the grid in sweep_runner.
- */
 #include "core/experiment.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +19,7 @@ int main(void) {
     unsigned seed = 99u;
 
     for (int i = 0; i < N; i++) {
-        float lr = powf(10.0f, -3.0f + 2.0f * rnd(&seed));   /* 1e-3 .. 1e-1 */
+        float lr = powf(10.0f, -3.0f + 2.0f * rnd(&seed));
         float dropout = 0.5f * rnd(&seed);
         int hidden = 16 + (int)(48 * rnd(&seed));
         char cfg[192];
@@ -37,7 +29,6 @@ int main(void) {
         CMLRun* run = cml_exp_run_init("hyperband-search", name, cfg);
         cml_exp_set_sweep(run, sweep);
         cml_exp_add_tag(run, "random");
-        /* simulated quality: closeness to an ideal (lr~0.01, dropout~0.2, hidden~48) */
         float dl = fabsf(log10f(lr) - log10f(0.01f)) / 2.0f;
         float dd = fabsf(dropout - 0.2f) / 0.5f;
         float dh = fabsf((float)hidden - 48.0f) / 48.0f;
@@ -62,7 +53,6 @@ int main(void) {
             }
             t[i].trained = budget;
         }
-        /* successive halving: stop the worst until only keep[r+1] survive */
         if (r < 3) {
             int target = keep[r + 1];
             for (;;) {
@@ -86,8 +76,8 @@ int main(void) {
         float px[11], py[11], rx[11], ry[11];
         for (int k = 0; k <= 10; k++) {
             float u = k / 10.0f;
-            px[k] = u; py[k] = t[i].ceiling * (1.0f - 0.5f * u);            /* PR */
-            rx[k] = u; ry[k] = 1.0f - (1.0f - t[i].ceiling) * (1.0f - u);   /* ROC */
+            px[k] = u; py[k] = t[i].ceiling * (1.0f - 0.5f * u);
+            rx[k] = u; ry[k] = 1.0f - (1.0f - t[i].ceiling) * (1.0f - u);
         }
         cml_exp_log_curve(t[i].run, "pr_curve", "recall", "precision", px, py, 11);
         cml_exp_log_curve(t[i].run, "roc_curve", "fpr", "tpr", rx, ry, 11);

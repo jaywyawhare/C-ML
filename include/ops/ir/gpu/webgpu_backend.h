@@ -1,8 +1,3 @@
-/*
- * WebGPU backend via wgpu-native (dynamic loading).
- * WGSL codegen + wgpu-native C bindings. Cross-platform via dlopen.
- */
-
 #ifndef CML_OPS_IR_GPU_WEBGPU_BACKEND_H
 #define CML_OPS_IR_GPU_WEBGPU_BACKEND_H
 
@@ -19,15 +14,14 @@ struct CMLGraph;
 typedef struct CMLGraph* CMLGraph_t;
 
 typedef struct CMLWebGPUBackend {
-    void* instance;   /* WGPUInstance */
-    void* adapter;    /* WGPUAdapter */
-    void* device;     /* WGPUDevice */
-    void* queue;      /* WGPUQueue */
-    void* lib_handle; /* dlopen handle */
+    void* instance;
+    void* adapter;
+    void* device;
+    void* queue;
+    void* lib_handle;
     char device_name[128];
     bool initialized;
 
-    /* dlsym'd function pointers */
     void* fn_create_instance;
     void* fn_instance_request_adapter;
     void* fn_adapter_request_device;
@@ -56,10 +50,10 @@ typedef struct CMLWebGPUBackend {
 } CMLWebGPUBackend;
 
 typedef struct CMLWebGPUKernel {
-    void* pipeline;          /* WGPUComputePipeline */
-    void* bind_group_layout; /* WGPUBindGroupLayout */
-    void* pipeline_layout;   /* WGPUPipelineLayout */
-    void* shader_module;     /* WGPUShaderModule */
+    void* pipeline;
+    void* bind_group_layout;
+    void* pipeline_layout;
+    void* shader_module;
     char name[64];
 } CMLWebGPUKernel;
 
@@ -91,4 +85,4 @@ int cml_webgpu_execute_graph(CMLWebGPUBackend* backend, CMLGraph_t graph);
 }
 #endif
 
-#endif /* CML_OPS_IR_GPU_WEBGPU_BACKEND_H */
+#endif

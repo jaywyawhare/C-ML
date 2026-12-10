@@ -1,13 +1,5 @@
 /**
- * Single-core memory-bandwidth ceiling benchmark.
- *
- * Hotz's "Memory Bandwidth Decides" point: most reductions and elementwise ops
- * are memory-bound, not FLOP-bound, so the first thing to measure is how fast a
- * single core can stream through memory. This harness reports GB/s for the four
- * access patterns that bound real kernels -- read (sum), copy, triad, and
- * matvec -- so any reduction/elementwise kernel can be judged against the
- * machine's actual ceiling rather than an abstract FLOP number. Pure C with no
- * project headers: it measures the hardware, not a backend.
+ * Single-core memory bandwidth benchmark for read, copy, triad and matvec patterns.
  */
 #include "bench_timing.h"
 
@@ -20,9 +12,6 @@ enum { WARMUP = 3, TRIALS = 11 };
  * @return double
  */
 static double kernel_sum(const float* a, long n) {
-    /* Eight independent accumulators break the serial reduction dependency so
-     * the loop is bound by read bandwidth, not FP add latency -- the whole
-     * point is to measure the memory ceiling a real reduction kernel targets. */
     double s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
     long i = 0;
     for (; i + 8 <= n; i += 8) {
@@ -97,7 +86,7 @@ static double gbps(double bytes, double seconds) {
 }
 
 int main(void) {
-    const long N = 64L * 1024 * 1024; /* 64M floats = 256 MB, well past LLC */
+    const long N = 64L * 1024 * 1024;
     float* a = malloc((size_t)N * sizeof(float));
     float* b = malloc((size_t)N * sizeof(float));
     float* c = malloc((size_t)N * sizeof(float));

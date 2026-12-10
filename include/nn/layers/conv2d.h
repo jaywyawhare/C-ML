@@ -12,15 +12,15 @@ typedef struct Conv2d {
 
     int in_channels;
     int out_channels;
-    int kernel_size[2]; // [height, width]
+    int kernel_size[2];
     int stride[2];
     int padding[2];
     int dilation[2];
     int groups;
     bool use_bias;
 
-    Parameter* weight; // [out_channels, in_channels/groups, kernel_h, kernel_w]
-    Parameter* bias;   // [out_channels]
+    Parameter* weight;
+    Parameter* bias;
 } Conv2d;
 
 Conv2d* nn_conv2d(int in_channels, int out_channels, int kernel_size, int stride, int padding,
@@ -30,4 +30,4 @@ Conv2d* nn_conv2d(int in_channels, int out_channels, int kernel_size, int stride
 }
 #endif
 
-#endif // CML_NN_LAYERS_CONV2D_H
+#endif

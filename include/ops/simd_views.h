@@ -1,10 +1,3 @@
-/*
- * View operations: transpose, gather, scatter, slice copy.
- * Hand-rolled SSE/AVX/NEON intrinsics were removed; these are portable scalar
- * loops (compiler auto-vectorized), with shape-specialized SIMD emitted by the
- * LLVM JIT backend for the compiled path.
- */
-
 #ifndef CML_SIMD_VIEWS_H
 #define CML_SIMD_VIEWS_H
 
@@ -84,4 +77,4 @@ void simd_permute_nd_f32(const float* src, float* dst, const int* shape, const s
 }
 #endif
 
-#endif /* CML_SIMD_VIEWS_H */
+#endif

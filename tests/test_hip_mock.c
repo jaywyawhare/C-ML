@@ -1,6 +1,3 @@
-/* Validates the ROCm backend + HCQ adapter against the mock HIP driver:
- * buffer mapping (H2D/launch/D2H ordering and payload), event-based signal
- * lifecycle, and leak-free teardown. Run without AMD hardware. */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -34,7 +31,6 @@ static int test_roundtrip_and_order(void) {
     for (int i = 0; i < 64; i++)
         host[i] = (float)i;
 
-    /* device buffer via the backend's malloc path */
     void* dev = NULL;
     if (backend->hipMalloc(&dev, sizeof(host)) != 0)
         return 0;
@@ -42,13 +38,11 @@ static int test_roundtrip_and_order(void) {
     if (cml_hcq_rocm_memcpy_h2d(q, dev, host, sizeof(host)) != 0)
         return 0;
 
-    /* launch a fake kernel through the HCQ contract */
     CMLROCmKernel k;
     memset(&k, 0, sizeof(k));
     static const char* kn = "mock_vec_kernel";
     if (backend->hipModuleGetFunction(&k.function, NULL, kn) != 0)
         return 0;
-    /* HIP kernelParams is a NULL-terminated array of pointers to arguments. */
     void* args[3]         = {dev, host, NULL};
     CMLHCQKernelDesc desc = {
         .compiled_kernel = &k,
@@ -65,9 +59,8 @@ static int test_roundtrip_and_order(void) {
         return 0;
     for (int i = 0; i < 64; i++)
         if (back[i] != host[i])
-            return 0; /* payload survived the roundtrip */
+            return 0;
 
-    /* signal lifecycle: record then queue wait */
     CMLHCQSignal* sig = cml_hcq_rocm_signal_create();
     if (!sig)
         return 0;
@@ -83,7 +76,6 @@ static int test_roundtrip_and_order(void) {
     backend->hipFree(dev);
     cml_hcq_rocm_queue_destroy(q);
 
-    /* journal order: H2D ... LAUNCH ... D2H, single launch, no leaks */
     int n     = cml_hip_mock_journal_len();
     int i_h2d = -1, i_launch = -1, i_d2h = -1;
     for (int i = 0; i < n; i++) {
@@ -102,7 +94,7 @@ static int test_roundtrip_and_order(void) {
     if (cml_hip_mock_launches() != 1)
         return 0;
     if (cml_hip_mock_outstanding_allocs() != 0)
-        return 0; /* all device buffers freed */
+        return 0;
     return 1;
 }
 
@@ -132,8 +124,8 @@ static int test_double_init_is_noop(void) {
         return 0;
     int len_before = cml_hip_mock_journal_len();
     if (cml_rocm_backend_init_mock(&b) != 0)
-        return 0;                                    /* already initialized */
-    return cml_hip_mock_journal_len() == len_before; /* no re-init journaling */
+        return 0;
+    return cml_hip_mock_journal_len() == len_before;
 }
 
 #ifndef RUN_TEST

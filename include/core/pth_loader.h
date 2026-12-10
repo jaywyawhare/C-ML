@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-struct Module; /* forward declaration */
+struct Module;
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,10 +26,9 @@ typedef struct CMLPthStateDict {
     int num_entries;
     int entry_capacity;
 
-    /* Metadata */
-    char* model_name;       /* If available from pickle data */
-    int pytorch_version;    /* Detected PyTorch version */
-    bool is_half_precision; /* Model uses fp16 */
+    char* model_name;
+    int pytorch_version;
+    bool is_half_precision;
 } CMLPthStateDict;
 
 CMLPthStateDict* cml_pth_load(const char* path);
@@ -48,4 +47,4 @@ size_t cml_pth_total_bytes(const CMLPthStateDict* sd);
 }
 #endif
 
-#endif /* CML_PTH_LOADER_H */
+#endif

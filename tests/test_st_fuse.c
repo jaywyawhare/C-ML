@@ -1,23 +1,15 @@
-/* Codegen (interpreter) fusion of a movement op into a fused elementwise kernel
- * (CML_ST_FUSE). A transpose feeding relu+add is read straight from the base
- * through the ShapeTracker offset map, never materializing the transpose. The
- * result is checked against a hand reference and the hit counter confirms the
- * fused movement path ran. */
 #include "cml.h"
 #include "test_harness.h"
 #include <stdlib.h>
 
 extern long cml_st_fuse_hits;
 
-/* y = relu(transpose(x)) + relu(transpose(x)); x is [2,3]. */
 static int test_transpose_into_fused_elementwise(void) {
     float d[6] = {-1, 2, -3, 4, -5, 6};
     Tensor* x  = cml_tensor_2d(d, 2, 3);
-    Tensor* xt = cml_transpose(x, 0, 1); /* [3,2] */
+    Tensor* xt = cml_transpose(x, 0, 1);
     Tensor* a  = cml_relu(xt);
     Tensor* y  = cml_add(a, a);
-    /* transpose of [[-1,2,-3],[4,-5,6]] -> [[-1,4],[2,-5],[-3,6]] row-major
-     * = -1,4,2,-5,-3,6 ; relu = 0,4,2,0,0,6 ; +self = 0,8,4,0,0,12 */
     float e[6] = {0, 8, 4, 0, 0, 12};
     int ok     = y && y->ndim == 2 && y->shape[0] == 3 && y->shape[1] == 2;
     for (int i = 0; ok && i < 6; i++)

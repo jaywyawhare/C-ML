@@ -1,21 +1,3 @@
-/*
- * experiment.h - lightweight W&B-style experiment tracking (prototype).
- *
- * Emits an append-only event log per run under .cml/experiments/runs/<id>/.
- * A separate server (viz/exp_server.py) ingests these into SQLite and serves
- * a comparison UI. This keeps the C side dependency-free (just stdio).
- *
- * Layers exercised here:
- *   L1  scalars          cml_exp_log_scalar
- *   L4  config/hparams    cml_exp_config_* (at init or later)
- *   L6  histograms        cml_exp_log_histogram (raw values binned in C)
- *   L7  system metrics    cml_exp_log_system (/proc sampling)
- *   L8  media / tables    cml_exp_log_image, cml_exp_log_table
- *   L10 artifacts         cml_exp_log_artifact
- * Multi-run/persistence (L2), comparison (L3), dynamic panels (L5) and
- * sweeps (L9) live in the server + UI; the C side just tags runs with a
- * sweep id + params via the config.
- */
 #ifndef CML_EXPERIMENT_H
 #define CML_EXPERIMENT_H
 
@@ -28,10 +10,7 @@ extern "C" {
 typedef struct CMLRun CMLRun;
 
 /**
- * Start a run. project/name may be NULL (defaults applied). config_json is an
- * optional JSON object string of hyperparameters, e.g. "{\"lr\":0.01}".
- * Returns NULL on failure. Root dir defaults to ./.cml/experiments (override
- * with the CML_EXP_DIR env var).
+ * Start an experiment run with optional project, name, and JSON config; NULL on failure.
  * @param project (const char*)
  * @param name (const char*)
  * @param config_json (const char*)
@@ -112,9 +91,7 @@ void cml_exp_log_image(CMLRun* run, const char* name, long step, const unsigned 
 void cml_exp_log_table(CMLRun* run, const char* name, long step, const char* csv);
 
 /**
- * L10: record an artifact (model/dataset) by path; size + fnv hash captured.
- * aliases is an optional comma-separated list (e.g. "latest,best") for the
- * model registry; may be NULL.
+ * Record an artifact by path with size, hash, and optional comma-separated aliases.
  * @param run (CMLRun*)
  * @param name (const char*)
  * @param type (const char*)
@@ -125,7 +102,6 @@ void cml_exp_log_table(CMLRun* run, const char* name, long step, const char* csv
 void cml_exp_log_artifact(CMLRun* run, const char* name, const char* type, const char* path,
                           const char* aliases);
 
-/* Run management (W&B parity extras) --------------------------------------- */
 /**
  * Tag a run (repeatable); tags drive filtering/grouping in the UI.
  * @param run (CMLRun*)
@@ -201,4 +177,4 @@ const char* cml_exp_run_id(const CMLRun* run);
 }
 #endif
 
-#endif /* CML_EXPERIMENT_H */
+#endif

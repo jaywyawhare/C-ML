@@ -11,24 +11,24 @@ extern "C" {
 #endif
 
 typedef enum {
-    DEVICE_CPU,     // CPU (always available)
-    DEVICE_CUDA,    // NVIDIA CUDA GPUs
-    DEVICE_METAL,   // Apple Metal GPUs
-    DEVICE_ROCM,    // AMD ROCm GPUs
-    DEVICE_OPENCL,  // OpenCL GPUs
-    DEVICE_SIM_GPU, // Simulated GPU (CPU-backed, for testing multi-GPU without hardware)
-    DEVICE_AUTO     // Auto-select best available device
+    DEVICE_CPU,
+    DEVICE_CUDA,
+    DEVICE_METAL,
+    DEVICE_ROCM,
+    DEVICE_OPENCL,
+    DEVICE_SIM_GPU,
+    DEVICE_AUTO
 } DeviceType;
 
 struct Tensor;
 
 typedef struct {
     DeviceType type;
-    int device_id;       // Device ID (for multi-device systems)
-    size_t total_memory; // Total memory in bytes
-    size_t free_memory;  // Free memory in bytes
-    const char* name;    // Device name
-    bool available;      // Is device available?
+    int device_id;
+    size_t total_memory;
+    size_t free_memory;
+    const char* name;
+    bool available;
 } DeviceInfo;
 
 /**
@@ -105,4 +105,4 @@ int device_sim_gpu_get_info(int device_id, DeviceInfo* info);
 }
 #endif
 
-#endif // CML_CORE_DEVICE_H
+#endif

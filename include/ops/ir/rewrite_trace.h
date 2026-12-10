@@ -1,12 +1,6 @@
 #ifndef CML_OPS_IR_REWRITE_TRACE_H
 #define CML_OPS_IR_REWRITE_TRACE_H
 
-/* Per-match record of the IR graph-rewriter, for the dashboard's rewrite
- * stepper. Each successful rule application appends one event (which rule
- * fired, on which op, what it produced, how long it took). Off by default and
- * cheap when off; enabled by VIZ (or REWRITE_TRACE) so normal runs pay nothing.
- * The matcher records; the compiler exports the collected events to JSON. */
-
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -56,4 +50,4 @@ char* cml_rewrite_trace_export_json(void);
 }
 #endif
 
-#endif /* CML_OPS_IR_REWRITE_TRACE_H */
+#endif

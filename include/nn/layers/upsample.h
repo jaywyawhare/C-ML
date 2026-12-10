@@ -14,8 +14,8 @@ typedef enum { UPSAMPLE_NEAREST, UPSAMPLE_BILINEAR, UPSAMPLE_BICUBIC } UpsampleM
 typedef struct Upsample {
     Module base;
 
-    float scale_factor;                 /* 0 if using output_size instead */
-    int output_size[UPSAMPLE_MAX_DIMS]; /* 0 if using scale_factor instead */
+    float scale_factor;
+    int output_size[UPSAMPLE_MAX_DIMS];
     int num_output_dims;
     UpsampleMode mode;
     bool align_corners;
@@ -52,4 +52,4 @@ Tensor* f_interpolate(Tensor* input, const int* output_size, int num_dims, Upsam
 }
 #endif
 
-#endif // CML_NN_LAYERS_UPSAMPLE_H
+#endif

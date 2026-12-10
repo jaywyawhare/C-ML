@@ -1,5 +1,3 @@
-/* Regression metrics round 2 (max error, median absolute error, MSLE, explained variance),
- * checked against sklearn.metrics. */
 #include <math.h>
 #include <stdio.h>
 #include "core/metrics.h"

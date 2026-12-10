@@ -19,4 +19,4 @@ PReLU* nn_prelu(int num_parameters, float init, DType dtype, DeviceType device);
 }
 #endif
 
-#endif // CML_NN_LAYERS_PRELU_H
+#endif

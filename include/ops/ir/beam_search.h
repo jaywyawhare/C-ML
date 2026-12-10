@@ -1,9 +1,3 @@
-/*
- * BEAM search kernel optimization.
- * Parametric kernel tuning: try N launch configs (block size, unroll,
- * vectorization width) and pick fastest. Enable via BEAM=N env var.
- */
-
 #ifndef CML_OPS_IR_BEAM_SEARCH_H
 #define CML_OPS_IR_BEAM_SEARCH_H
 
@@ -16,7 +10,6 @@ extern "C" {
 #endif
 
 #define CML_BEAM_MAX_CANDIDATES 64
-/* Cap on per-thread upcast (unroll * vec) before a config is pruned as register-heavy. */
 #define CML_BEAM_MAX_UPCAST 8
 #define CML_BEAM_DEFAULT_WIDTH 4
 #define CML_BEAM_DEFAULT_WARMUP 2
@@ -35,12 +28,12 @@ typedef struct {
 
 typedef struct {
     CMLBeamConfig config;
-    double time_us; /* execution time in microseconds */
+    double time_us;
     bool valid;
 } CMLBeamResult;
 
 typedef struct {
-    int beam_width; /* number of top candidates to keep */
+    int beam_width;
     int warmup_runs;
     int timing_runs;
 
@@ -77,11 +70,10 @@ int cml_beam_search_store(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, const CML
 
 typedef struct {
     CMLBeamConfig config;
-    void* compiled_kernel; /* backend-specific compiled kernel */
-    char* source_code;     /* generated source (PTX/CUDA C/MSL/WGSL) */
+    void* compiled_kernel;
+    char* source_code;
 } CMLBeamVariant;
 
-/* Returns execution time in microseconds, or -1.0 on error */
 typedef double (*CMLBeamTimingFn)(const CMLBeamVariant* variant, void* user_data);
 
 int cml_beam_search_tune_hw(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, size_t total_elements,
@@ -102,4 +94,4 @@ int cml_beam_search_tune_opt(CMLBeamSearchCtx* ctx, uint64_t kernel_hash,
 }
 #endif
 
-#endif /* CML_OPS_IR_BEAM_SEARCH_H */
+#endif

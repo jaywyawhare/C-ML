@@ -22,4 +22,4 @@ Module* cml_zoo_retinanet_create(const RetinaNetConfig* cfg, DType dtype, Device
 }
 #endif
 
-#endif /* CML_ZOO_RETINANET_H */
+#endif

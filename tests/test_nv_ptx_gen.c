@@ -1,22 +1,3 @@
-/* The NVIDIA userspace driver's PTX generator, checked without a GPU.
- *
- * It was reachable only through cml_nv_execute_graph, which needs real
- * hardware, so nothing ever looked at what it emitted. Three bugs had
- * accumulated:
- *
- *   1. Register names were written "%%f1" in strings that are inserted through
- *      a "%s" argument, so they are NOT format-processed and reached the
- *      assembler literally as "%%f1". Every kernel it produced was malformed.
- *      (The surrounding template IS the format string, so it correctly uses %%.)
- *   2. The case labels admitted TANH, SIGMOID and SILU but the inner switch had
- *      no arm for them, so all three fell to `default: mov.f32` -- a copy. On
- *      this path tanh(x), sigmoid(x) and silu(x) each compiled to x.
- *   3. exp emitted a bare ex2 (2**x, not e**x) and log a bare lg2 (log2, not
- *      ln), each missing its scale factor.
- *
- * Generating the text and inspecting it costs nothing and catches all three.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include "ops/ir/ir.h"
@@ -122,7 +103,6 @@ static void check(const char* name, UOpType op, int nargs, const char* need, con
         cml_reset_ir_context();
         return;
     }
-    /* No kernel may contain a doubled percent: that is invalid PTX. */
     if (strstr(ptx, "%%") != NULL)
         fail(name, "emits '%%' -- register names are not valid PTX");
     else if (need && !strstr(ptx, need))
@@ -137,21 +117,16 @@ int main(void) {
     cml_init();
     printf("NVIDIA driver PTX generation:\n");
 
-    /* Ops that always had an arm -- they must still be right, and unescaped. */
     check("neg", UOP_NEG, 1, "neg.f32", NULL);
     check("sqrt", UOP_SQRT, 1, "sqrt.approx.f32", NULL);
     check("abs", UOP_ABS, 1, "abs.f32", NULL);
     check("sin", UOP_SIN, 1, "sin.approx.f32", NULL);
     check("cos", UOP_COS, 1, "cos.approx.f32", NULL);
-    /* uop_recip composes as 1/x, so it reaches the generator as a DIV node --
-     * the UOP_RECIP arm exists but is not reachable from the public op. */
     check("recip(->div)", UOP_RECIP, 1, "div.approx.f32", NULL);
 
-    /* exp/log need their scale factors: ex2 alone is 2**x, lg2 alone is log2. */
-    check("exp", UOP_EXP, 1, "0f3FB8AA3B", NULL); /* log2(e) */
-    check("log", UOP_LOG, 1, "0f3F317218", NULL); /* ln(2)   */
+    check("exp", UOP_EXP, 1, "0f3FB8AA3B", NULL);
+    check("log", UOP_LOG, 1, "0f3F317218", NULL);
 
-    /* These three used to compile to a bare copy. */
     check("tanh", UOP_TANH, 1, "rcp.approx.f32", "mov.f32");
     check("sigmoid", UOP_SIGMOID, 1, "rcp.approx.f32", "mov.f32");
     check("silu", UOP_SILU, 1, "mul.f32", "mov.f32");

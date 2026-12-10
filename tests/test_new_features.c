@@ -26,13 +26,11 @@ static int test_unfold_1d(void) {
     Tensor* t    = tensor_from_data(data, shape, 1, &cpu_f32);
     Tensor* out  = uop_unfold(t, 3, 1);
     tensor_ensure_executed(out);
-    // [5] with kernel=3, stride=1 -> [3, 3] (3 windows of size 3)
     if (out->ndim != 2)
         return 0;
     if (out->shape[0] != 3 || out->shape[1] != 3)
         return 0;
     float* d = out->data;
-    // Window 0: [1,2,3], Window 1: [2,3,4], Window 2: [3,4,5]
     if (!APPROX(d[0], 1.0f))
         return 0;
     if (!APPROX(d[1], 2.0f))
@@ -62,7 +60,6 @@ static int test_unfold_stride(void) {
     Tensor* t    = tensor_from_data(data, shape, 1, &cpu_f32);
     Tensor* out  = uop_unfold(t, 2, 2);
     tensor_ensure_executed(out);
-    // [6] with kernel=2, stride=2 -> [3, 2]
     if (out->ndim != 2)
         return 0;
     if (out->shape[0] != 3 || out->shape[1] != 2)
@@ -95,7 +92,6 @@ static int test_var_mean(void) {
     uop_var_mean(t, &params, &out_var, &out_mean);
     tensor_ensure_executed(out_var);
     tensor_ensure_executed(out_mean);
-    // Row 0: mean=2, biased var=2/3; Row 1: mean=5, biased var=2/3
     float* mv = out_mean->data;
     float* vv = out_var->data;
     if (!APPROX(mv[0], 2.0f))
@@ -128,7 +124,6 @@ static int test_std_mean(void) {
         return 0;
     if (!APPROX(ms[1], 5.0f))
         return 0;
-    // biased std = sqrt(2/3) ≈ 0.8165
     if (!APPROX(ss[0], sqrtf(2.0f / 3.0f)))
         return 0;
     if (!APPROX(ss[1], sqrtf(2.0f / 3.0f)))
@@ -144,12 +139,10 @@ static int test_conv_transpose1d(void) {
         nn_conv_transpose1d(1, 1, 3, 1, 0, 0, false, DTYPE_FLOAT32, DEVICE_CPU);
     if (!layer)
         return 0;
-    // Set kernel weights to all 1.0
     Tensor* w = layer->weight->tensor;
     tensor_ensure_executed(w);
     for (size_t i = 0; i < w->numel; i++)
         tensor_set_float(w, i, 1.0f);
-    // Input: [1, 1, 3] (batch=1, channels=1, length=3)
     float input_data[] = {1.0f, 2.0f, 3.0f};
     int input_shape[]  = {1, 1, 3};
     Tensor* input      = tensor_from_data(input_data, input_shape, 3, &cpu_f32);
@@ -160,7 +153,6 @@ static int test_conv_transpose1d(void) {
         return 0;
     }
     tensor_ensure_executed(output);
-    // ConvTranspose1d with kernel=3, stride=1, no padding: output length = 3 + 3 - 1 = 5
     if (output->shape[2] != 5) {
         tensor_free(input);
         tensor_free(output);
@@ -178,10 +170,8 @@ static int test_batchnorm3d(void) {
     if (!layer)
         return 0;
     module_set_training((Module*)layer, true);
-    // Input: [1, 2, 2, 2, 2] (N=1, C=2, D=2, H=2, W=2)
     int input_shape[] = {1, 2, 2, 2, 2};
     Tensor* input     = tensor_ones(input_shape, 5, &cpu_f32);
-    // Set channel 1 to 2.0
     for (size_t i = 8; i < 16; i++)
         tensor_set_float(input, i, 2.0f);
     Tensor* output = module_forward((Module*)layer, input);
@@ -191,7 +181,6 @@ static int test_batchnorm3d(void) {
         return 0;
     }
     tensor_ensure_executed(output);
-    // After batchnorm with all-same values per channel, output should be ~0 (normalized)
     float v = tensor_get_float(output, 0);
     if (fabsf(v) > 0.1f) {
         tensor_free(input);
@@ -209,7 +198,6 @@ static int test_layernorm2d(void) {
     LayerNorm2d* layer = nn_layernorm2d(3, 1e-5f, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!layer)
         return 0;
-    // Input: [1, 3, 2, 2] (N=1, C=3, H=2, W=2)
     int input_shape[] = {1, 3, 2, 2};
     Tensor* input     = tensor_ones(input_shape, 4, &cpu_f32);
     Tensor* output    = module_forward((Module*)layer, input);
@@ -219,7 +207,6 @@ static int test_layernorm2d(void) {
         return 0;
     }
     tensor_ensure_executed(output);
-    // All same values -> normalized to 0 (with affine weight=1, bias=0)
     float v = tensor_get_float(output, 0);
     if (fabsf(v) > 0.1f) {
         tensor_free(input);
@@ -301,7 +288,6 @@ static int test_dtype_uint64(void) {
 }
 
 static int test_muon_optimizer(void) {
-    // Create a simple parameter
     int shape[]           = {2, 3};
     Tensor* weight        = tensor_ones(shape, 2, &cpu_f32);
     weight->requires_grad = true;
@@ -325,17 +311,13 @@ static int test_muon_optimizer(void) {
         return 0;
     }
 
-    // Step should not crash
     optimizer_step(opt);
 
-    // Check weight was updated (should differ from all-ones now)
     tensor_ensure_executed(weight);
     float v     = tensor_get_float(weight, 0);
     int changed = !APPROX(v, 1.0f);
 
-    // Cleanup: optimizer_free frees state but not the parameters themselves
     optimizer_free(opt);
-    // Free grad first, then weight (grad is a separate tensor)
     if (weight->grad) {
         Tensor* g    = weight->grad;
         weight->grad = NULL;
@@ -420,7 +402,6 @@ static int test_tensor_from_blob(void) {
         return 0;
     }
     tensor_free(t);
-    // data should still be valid since tensor doesn't own it
     if (!APPROX(data[2], 30.0f))
         return 0;
     return 1;
@@ -434,7 +415,6 @@ static int test_randperm(void) {
         tensor_free(t);
         return 0;
     }
-    // Check all values 0-4 are present
     int found[5] = {0};
     for (int i = 0; i < 5; i++) {
         int v = (int)tensor_get_float(t, i);
@@ -468,7 +448,6 @@ static int test_tensor_dot(void) {
     }
     tensor_ensure_executed(result);
     float v = tensor_get_float(result, 0);
-    // 1*4 + 2*5 + 3*6 = 32
     if (!APPROX(v, 32.0f)) {
         tensor_free(a);
         tensor_free(b);
@@ -482,7 +461,6 @@ static int test_tensor_dot(void) {
 }
 
 static int test_interpolate_nearest(void) {
-    // [1, 1, 2, 2] -> [1, 1, 4, 4]
     float data[]   = {1.0f, 2.0f, 3.0f, 4.0f};
     int shape[]    = {1, 1, 2, 2};
     Tensor* t      = tensor_from_data(data, shape, 4, &cpu_f32);
@@ -497,7 +475,6 @@ static int test_interpolate_nearest(void) {
         tensor_free(out);
         return 0;
     }
-    // Top-left quadrant should be 1.0
     float v = tensor_get_float(out, 0);
     if (!APPROX(v, 1.0f)) {
         tensor_free(t);
@@ -523,7 +500,6 @@ static int test_maxpool1d(void) {
         return 0;
     }
     tensor_ensure_executed(output);
-    // kernel=3, stride=1: output length = 5 - 3 + 1 = 3
     if (output->shape[2] != 3) {
         tensor_free(input);
         tensor_free(output);
@@ -531,7 +507,6 @@ static int test_maxpool1d(void) {
         return 0;
     }
     float* o = output->data;
-    // max([1,3,2])=3, max([3,2,5])=5, max([2,5,4])=5
     if (!APPROX(o[0], 3.0f)) {
         tensor_free(input);
         tensor_free(output);
@@ -570,7 +545,6 @@ static int test_avgpool1d(void) {
         return 0;
     }
     tensor_ensure_executed(output);
-    // kernel=2, stride=2: [avg(1,3)=2, avg(5,7)=6]
     if (output->shape[2] != 2) {
         tensor_free(input);
         tensor_free(output);
@@ -610,7 +584,6 @@ static int test_adaptive_avgpool2d(void) {
         return 0;
     }
     tensor_ensure_executed(output);
-    // Global average: (1+2+3+4)/4 = 2.5
     if (output->shape[2] != 1 || output->shape[3] != 1) {
         tensor_free(input);
         tensor_free(output);
@@ -644,7 +617,6 @@ static int test_adaptive_avgpool1d(void) {
         return 0;
     }
     tensor_ensure_executed(output);
-    // Adaptive to size 2: avg(1,2)=1.5, avg(3,4)=3.5
     if (output->shape[2] != 2) {
         tensor_free(input);
         tensor_free(output);
@@ -753,7 +725,6 @@ static int test_adamax_optimizer(void) {
 }
 
 static int test_maxpool3d(void) {
-    // Input: [1, 1, 4, 4, 4] - fill with sequential values
     int shape[]   = {1, 1, 4, 4, 4};
     Tensor* input = tensor_empty(shape, 5, &cpu_f32);
     tensor_ensure_executed(input);
@@ -769,9 +740,7 @@ static int test_maxpool3d(void) {
     }
     tensor_ensure_executed(out);
 
-    // Output: [1, 1, 2, 2, 2]
     int ok = (out->ndim == 5 && out->shape[2] == 2 && out->shape[3] == 2 && out->shape[4] == 2);
-    // max of first 2x2x2 block (indices 0,1,4,5,16,17,20,21) = 21
     if (ok) {
         float v = tensor_get_float(out, 0);
         ok      = (v == 21.0f);
@@ -798,7 +767,6 @@ static int test_avgpool3d(void) {
     }
     tensor_ensure_executed(out);
 
-    // Global avg of [1..8] = 4.5
     int ok = (out->shape[2] == 1 && out->shape[3] == 1 && out->shape[4] == 1);
     if (ok)
         ok = fabsf(tensor_get_float(out, 0) - 4.5f) < 0.01f;
@@ -824,8 +792,6 @@ static int test_adaptive_maxpool2d(void) {
     }
     tensor_ensure_executed(out);
 
-    // 4x4 -> 2x2: windows are [0:2,0:2], [0:2,2:4], [2:4,0:2], [2:4,2:4]
-    // max of {1,2,5,6}=6, {3,4,7,8}=8, {9,10,13,14}=14, {11,12,15,16}=16
     int ok = (out->shape[2] == 2 && out->shape[3] == 2);
     if (ok)
         ok = (tensor_get_float(out, 0) == 6.0f && tensor_get_float(out, 1) == 8.0f &&
@@ -852,7 +818,6 @@ static int test_adaptive_maxpool1d(void) {
     }
     tensor_ensure_executed(out);
 
-    // 4 -> 2: windows [0:2]={3,1}->3, [2:4]={4,2}->4
     int ok = (out->shape[2] == 2);
     if (ok)
         ok = (tensor_get_float(out, 0) == 3.0f && tensor_get_float(out, 1) == 4.0f);
@@ -864,13 +829,12 @@ static int test_adaptive_maxpool1d(void) {
 }
 
 static int test_scatter_reduce(void) {
-    // self = [0, 0, 0, 0, 0], scatter_reduce with sum
     int shape[]       = {5};
     float self_data[] = {0, 0, 0, 0, 0};
     Tensor* self      = tensor_from_data(self_data, shape, 1, &cpu_f32);
 
     int idx_shape[]  = {4};
-    float idx_data[] = {0, 1, 0, 2}; // indices
+    float idx_data[] = {0, 1, 0, 2};
     Tensor* index    = tensor_from_data(idx_data, idx_shape, 1, &cpu_f32);
 
     float src_data[] = {1, 2, 3, 4};
@@ -889,7 +853,6 @@ static int test_scatter_reduce(void) {
     }
     tensor_ensure_executed(out);
 
-    // idx 0: 0 + 1 + 3 = 4, idx 1: 0 + 2 = 2, idx 2: 0 + 4 = 4
     int ok = (fabsf(tensor_get_float(out, 0) - 4.0f) < 0.01f &&
               fabsf(tensor_get_float(out, 1) - 2.0f) < 0.01f &&
               fabsf(tensor_get_float(out, 2) - 4.0f) < 0.01f);
@@ -902,7 +865,6 @@ static int test_scatter_reduce(void) {
 }
 
 static int test_bitcast(void) {
-    // Create a float32 tensor and bitcast to int32 (same size)
     int shape[]  = {2};
     float data[] = {1.0f, 2.0f};
     Tensor* a    = tensor_from_data(data, shape, 1, &cpu_f32);
@@ -915,7 +877,6 @@ static int test_bitcast(void) {
     }
     tensor_ensure_executed(out);
 
-    // Bitcast back should give original
     Tensor* back = tensor_bitcast(out, DTYPE_FLOAT32);
     if (!back) {
         tensor_free(out);
@@ -934,7 +895,6 @@ static int test_bitcast(void) {
 }
 
 static int test_qr(void) {
-    // 3x2 matrix: [[1,2],[3,4],[5,6]]
     int shape[]  = {3, 2};
     float data[] = {1, 2, 3, 4, 5, 6};
     Tensor* a    = tensor_from_data(data, shape, 2, &cpu_f32);
@@ -948,11 +908,9 @@ static int test_qr(void) {
     tensor_ensure_executed(qr.Q);
     tensor_ensure_executed(qr.R);
 
-    // Q should be [3, 2], R should be [2, 2]
     int ok =
         (qr.Q->shape[0] == 3 && qr.Q->shape[1] == 2 && qr.R->shape[0] == 2 && qr.R->shape[1] == 2);
 
-    // Q^T * Q should be approximately identity
     if (ok) {
         float qtq00 = 0, qtq01 = 0, qtq11 = 0;
         for (int i = 0; i < 3; i++) {
@@ -965,7 +923,6 @@ static int test_qr(void) {
         ok = (fabsf(qtq00 - 1.0f) < 0.01f && fabsf(qtq11 - 1.0f) < 0.01f && fabsf(qtq01) < 0.01f);
     }
 
-    // R should be upper triangular (R[1][0] ≈ 0)
     if (ok) {
         float r10 = tensor_get_float(qr.R, 1 * 2 + 0);
         ok        = (fabsf(r10) < 0.01f);
@@ -978,7 +935,6 @@ static int test_qr(void) {
 }
 
 static int test_svd(void) {
-    // 2x3 matrix
     int shape[]  = {2, 3};
     float data[] = {1, 2, 3, 4, 5, 6};
     Tensor* a    = tensor_from_data(data, shape, 2, &cpu_f32);
@@ -993,18 +949,15 @@ static int test_svd(void) {
     tensor_ensure_executed(svd.S);
     tensor_ensure_executed(svd.Vt);
 
-    // U: [2, 2], S: [2], Vt: [2, 3]
     int ok = (svd.U->shape[0] == 2 && svd.U->shape[1] == 2 && svd.S->shape[0] == 2 &&
               svd.Vt->shape[0] == 2 && svd.Vt->shape[1] == 3);
 
-    // Singular values should be positive and descending
     if (ok) {
         float s0 = tensor_get_float(svd.S, 0);
         float s1 = tensor_get_float(svd.S, 1);
         ok       = (s0 > s1 && s1 > 0.0f);
     }
 
-    // Verify U * diag(S) * Vt ≈ A
     if (ok) {
         for (int i = 0; i < 2 && ok; i++) {
             for (int j = 0; j < 3 && ok; j++) {
@@ -1043,8 +996,7 @@ static int test_fp8_e4m3(void) {
     float v2 = tensor_get_float(t, 2);
 
     int ok = (fabsf(v0 - 1.0f) < 0.2f && fabsf(v1 - 2.0f) < 0.5f && v2 < 0.0f);
-    // Check that dtype size is 1 byte
-    ok = ok && (cml_dtype_size(DTYPE_FLOAT8_E4M3) == 1);
+    ok     = ok && (cml_dtype_size(DTYPE_FLOAT8_E4M3) == 1);
 
     tensor_free(t);
     return ok;
@@ -1077,7 +1029,6 @@ static int test_transformer_encoder(void) {
     if (!enc)
         return 0;
 
-    // Input: [1, 4, 8] (batch=1, seq=4, d_model=8)
     int shape[]   = {1, 4, 8};
     Tensor* input = tensor_ones(shape, 3, &cpu_f32);
     tensor_ensure_executed(input);
@@ -1147,7 +1098,6 @@ static int test_transformer_decoder(void) {
 static int test_gguf_serialization(void) {
     const char* path = "/tmp/test_cml.gguf";
 
-    // Write
     {
         GGUFContext* ctx = gguf_open_write(path);
         if (!ctx)
@@ -1163,7 +1113,6 @@ static int test_gguf_serialization(void) {
         tensor_free(t);
     }
 
-    // Read
     {
         GGUFContext* ctx = gguf_open_read(path);
         if (!ctx)
@@ -1196,7 +1145,6 @@ static int test_gguf_serialization(void) {
 static int test_safetensors_serialization(void) {
     const char* path = "/tmp/test_cml.safetensors";
 
-    // Write
     {
         SafeTensorsContext* ctx = safetensors_open_write(path);
         if (!ctx)
@@ -1212,7 +1160,6 @@ static int test_safetensors_serialization(void) {
         tensor_free(t);
     }
 
-    // Read
     {
         SafeTensorsContext* ctx = safetensors_open_read(path);
         if (!ctx)
@@ -1289,7 +1236,6 @@ static int test_gguf_spec_layout(void) {
         fclose(fp);
     ok = ok && len > 24 && memcmp(buf, "GGUF", 4) == 0;
 
-    /* After the 24-byte header, tensor "a" (1 dim) then "f" (2 dims). */
     size_t off = 24 + 8 + 1 + 4 + 8;
     uint32_t type;
     uint64_t data_off, d0, d1;
@@ -1337,7 +1283,6 @@ static int test_safetensors_rejects_malformed(void) {
         safetensors_close(c);
     }
 
-    /* data_offsets claiming 4096 bytes for a 1-element tensor: refused before fread. */
     const char* big = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4096]}}";
     put_u64(buf, strlen(big));
     memcpy(buf + 8, big, strlen(big));
@@ -1346,8 +1291,6 @@ static int test_safetensors_rejects_malformed(void) {
     ok                    = ok && c && safetensors_read_tensor(c, "w") == NULL;
     safetensors_close(c);
 
-    /* Metadata with a space after the colon and braces inside strings must not
-     * swallow the tensor that follows it. */
     const char* meta = "{\"__metadata__\": {\"k\": \"}{\"}, \"w\": {\"dtype\": \"F32\", "
                        "\"shape\": [2], \"data_offsets\": [0, 8]}}";
     float vals[2]    = {3.0f, 4.0f};
@@ -1374,7 +1317,6 @@ static int test_gguf_rejects_malformed(void) {
     static unsigned char buf[2500000];
     int ok = 1;
 
-    /* One tensor claiming 40 dims (the info record holds 8). */
     size_t n =
         put_u32(buf, GGUF_MAGIC) + put_u32(buf + 4, 3) + put_u64(buf + 8, 1) + put_u64(buf + 16, 0);
     n += put_gguf_str(buf + n, "t");
@@ -1386,7 +1328,6 @@ static int test_gguf_rejects_malformed(void) {
     ok             = ok && c == NULL;
     gguf_close(c);
 
-    /* 200k nested arrays, then an array of 2^62 bytes at EOF. */
     n = put_u32(buf, GGUF_MAGIC) + put_u32(buf + 4, 3) + put_u64(buf + 8, 0) + put_u64(buf + 16, 1);
     n += put_gguf_str(buf + n, "k");
     n += put_u32(buf + n, GGUF_TYPE_ARRAY);
@@ -1409,11 +1350,9 @@ static int test_gguf_rejects_malformed(void) {
 }
 
 static int test_tensor_from_url_api(void) {
-    // Test that the function exists and handles NULL gracefully
     Tensor* t = tensor_from_url(NULL);
-    int ok    = (t == NULL); // Should return NULL for NULL input
+    int ok    = (t == NULL);
 
-    // Also test with a non-existent URL (should fail gracefully)
     t  = tensor_from_url("http://localhost:99999/nonexistent.tensor");
     ok = ok && (t == NULL);
 

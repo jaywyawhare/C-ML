@@ -19,4 +19,4 @@ Flatten* nn_flatten(int start_dim, int end_dim);
 }
 #endif
 
-#endif // CML_NN_LAYERS_FLATTEN_H
+#endif

@@ -62,4 +62,4 @@ bool pb_reader_has_data(const PBReader* reader);
 }
 #endif
 
-#endif /* CML_CORE_PROTOBUF_MINI_H */
+#endif

@@ -1,6 +1,3 @@
-/* A storage-sharing view (EXPAND, SLICE) materialized onto its own buffer must
- * drop its hold on the aliased block, or tensor_free releases only the block and
- * leaks the private buffer every step. Regression guard for that leak. */
 #include "cml.h"
 #include "ops/uops.h"
 #include "ops/ir/context.h"
@@ -17,7 +14,7 @@ static int test_expand_drops_storage(void) {
     int shape[2]     = {3, 4};
     ExpandParams prm = {.new_shape = shape, .new_ndim = 2};
     Tensor* e        = uop_expand(a, &prm);
-    int ok           = e != NULL && e->storage != NULL; /* starts as a shared view */
+    int ok           = e != NULL && e->storage != NULL;
 
     tensor_ensure_executed(e);
     const float* d = (const float*)tensor_data_ptr(e);
@@ -26,7 +23,6 @@ static int test_expand_drops_storage(void) {
             ok = ok && d[r * 4 + c] == src[c];
 
     ok = ok && d && e->owns_data && e->storage == NULL;
-    /* The base still holds its own reference, and only that one. */
     ok = ok && a->storage && a->storage->refs == 1;
 
     tensor_free(e);
@@ -47,9 +43,8 @@ static int test_slice_drops_storage(void) {
 
     tensor_ensure_executed(s);
     const float* d = (const float*)tensor_data_ptr(s);
-    /* rows 0..1, cols 1..2 */
-    ok = ok && d && d[0] == 1 && d[1] == 2 && d[2] == 5 && d[3] == 6;
-    ok = ok && (s->storage == NULL || !s->owns_data);
+    ok             = ok && d && d[0] == 1 && d[1] == 2 && d[2] == 5 && d[3] == 6;
+    ok             = ok && (s->storage == NULL || !s->owns_data);
 
     tensor_free(s);
     tensor_free(a);

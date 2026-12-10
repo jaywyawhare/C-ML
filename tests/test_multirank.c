@@ -1,8 +1,3 @@
-/* Real multi-process distributed collectives: fork() two ranks that talk over
- * the gloo TCP backend on localhost. Every prior distributed test ran with
- * world_size=1 where all collectives are no-ops; this is the first test that
- * exercises the actual cross-rank socket paths (allreduce, broadcast,
- * barrier, ring transfers). */
 #include "cml.h"
 #include "distributed/distributed.h"
 #include "tensor/tensor.h"
@@ -55,7 +50,6 @@ static int run_rank(int rank, int world) {
         return 1;
     }
 
-    /* allreduce SUM: rank r contributes (r+1) everywhere -> sum = 1+2 = 3 */
     Tensor* t = make_filled((float)(rank + 1));
     if (cml_dist_allreduce(t, DIST_REDUCE_SUM) != 0) {
         fprintf(stderr, "[rank %d] allreduce SUM failed\n", rank);
@@ -64,7 +58,6 @@ static int run_rank(int rank, int world) {
     if (!check_all(t, 3.0f, "allreduce SUM", rank))
         return 1;
 
-    /* allreduce AVG: rank r contributes r -> avg = (0+1)/2 = 0.5 */
     Tensor* a = make_filled((float)rank);
     if (cml_dist_allreduce(a, DIST_REDUCE_AVG) != 0) {
         fprintf(stderr, "[rank %d] allreduce AVG failed\n", rank);
@@ -73,7 +66,6 @@ static int run_rank(int rank, int world) {
     if (!check_all(a, 0.5f, "allreduce AVG", rank))
         return 1;
 
-    /* broadcast from rank 0: only rank 0 starts with 42 */
     Tensor* b = make_filled(rank == 0 ? 42.0f : 0.0f);
     if (cml_dist_broadcast(b, 0) != 0) {
         fprintf(stderr, "[rank %d] broadcast failed\n", rank);
@@ -100,7 +92,6 @@ int main(void) {
         return 1;
     }
     if (pid == 0) {
-        /* Child = rank 1. _exit avoids flushing the parent's stdio twice. */
         int rc = run_rank(1, world);
         _exit(rc);
     }

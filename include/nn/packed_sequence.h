@@ -12,13 +12,13 @@ extern "C" {
  * concatenated in length-sorted order with per-step active counts.
  */
 typedef struct {
-    Tensor* data;          /* [sum(lengths), F] rows grouped by timestep */
-    int* batch_sizes;      /* [max_len] active sequences per timestep */
-    int max_len;           /* number of timesteps */
-    int* sorted_indices;   /* [B] sorted-order position -> original batch index */
-    int* unsorted_indices; /* [B] original batch index -> sorted-order position */
-    int batch_size;        /* B */
-    int feature_size;      /* F */
+    Tensor* data;
+    int* batch_sizes;
+    int max_len;
+    int* sorted_indices;
+    int* unsorted_indices;
+    int batch_size;
+    int feature_size;
 } CMLPackedSequence;
 
 /**
@@ -57,4 +57,4 @@ void cml_packed_sequence_free(CMLPackedSequence* p);
 }
 #endif
 
-#endif /* CML_NN_PACKED_SEQUENCE_H */
+#endif

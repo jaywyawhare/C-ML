@@ -1,5 +1,3 @@
-/* Audio feature extraction on top of cml_fft_1d: STFT spectrogram, mel filterbank,
- * mel-spectrogram and MFCC. Each stage reuses the previous one. */
 #include "core/audio_features.h"
 #include <math.h>
 #include <stdlib.h>
@@ -85,7 +83,7 @@ float* cml_mel_filterbank(int n_mels, int n_fft, int sample_rate, float fmin, fl
     }
     int nb     = n_fft / 2 + 1;
     float* fb  = cml_calloc((size_t)n_mels * nb, sizeof(float));
-    float* pts = cml_malloc((size_t)(n_mels + 2) * sizeof(float)); /* band edges in Hz */
+    float* pts = cml_malloc((size_t)(n_mels + 2) * sizeof(float));
     if (!fb || !pts) {
         cml_free(fb);
         cml_free(pts);

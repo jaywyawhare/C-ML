@@ -1,10 +1,3 @@
-/* Property test for movement-op correctness, independent of the ShapeTracker and
- * of the kernels under test. For random ranks, shapes, and (crucially) random
- * permutations, flips, shrinks, expands and reshapes, the op's realized output is
- * compared element-by-element to a reference computed here from first principles
- * (out[coord] = in[src_coord(coord)]). This validates the permute fix directly
- * across every permutation, not just identity/transpose, and covers the other
- * movement kernels too. The IR context is reset between trials. */
 #include "cml.h"
 #include "ops/uops.h"
 #include "tensor/tensor.h"
@@ -32,8 +25,6 @@ static int64_t flatten(const int* coord, const int* shape, int nd) {
     return f;
 }
 
-/* Compare `out` against ref[out_flat] = data[flatten(src(coord))], where src maps
- * each output coordinate to an input coordinate per the op. */
 static int check_map(Tensor* out, const float* data, const int* in_shape, int in_nd,
                      const int* out_shape, int out_nd, void (*src)(const int*, int*, void*),
                      void* ctx) {
@@ -65,13 +56,11 @@ static void fill(float* d, int n) {
         d[i] = (float)(ri(-50, 50)) * 0.5f;
 }
 
-/* ---- permute ---- */
 typedef struct {
     int perm[MAXD];
 } PermCtx;
 static void src_permute(const int* oc, int* sc, void* c) {
     PermCtx* p = (PermCtx*)c;
-    /* out_coord[i] corresponds to in axis perm[i]: sc[perm[i]] = oc[i] */
     for (int i = 0; i < MAXD && p->perm[i] >= 0; ++i)
         sc[p->perm[i]] = oc[i];
 }
@@ -115,7 +104,6 @@ static int test_permute_random(void) {
     return 1;
 }
 
-/* ---- flip ---- */
 typedef struct {
     int dim, ext;
 } FlipCtx;
@@ -149,7 +137,6 @@ static int test_flip_random(void) {
     return 1;
 }
 
-/* ---- shrink (narrow one dim) ---- */
 typedef struct {
     int dim, start;
 } ShrCtx;
@@ -188,7 +175,6 @@ static int test_shrink_random(void) {
     return 1;
 }
 
-/* ---- expand (broadcast size-1 dims) ---- */
 typedef struct {
     int in_shape[MAXD];
 } ExpCtx;

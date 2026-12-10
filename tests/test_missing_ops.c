@@ -39,7 +39,6 @@ static int test_sort_descending(void) {
     Tensor* out  = uop_sort(t, 0, true);
     tensor_ensure_executed(out);
     float* d = out->data;
-    // Descending: 5, 4, 3, 1, 1
     if (!APPROX(d[0], 5.0f))
         return 0;
     if (!APPROX(d[1], 4.0f))
@@ -64,7 +63,6 @@ static int test_topk(void) {
     if (out->numel != 3)
         return 0;
     float* d = out->data;
-    // Top-3 largest: 9, 6, 5
     if (!APPROX(d[0], 9.0f))
         return 0;
     if (!APPROX(d[1], 6.0f))
@@ -77,7 +75,6 @@ static int test_topk(void) {
 }
 
 static int test_any_all(void) {
-    // Test ANY: at least one non-zero
     {
         float data[] = {0.0f, 0.0f, 1.0f, 0.0f};
         int shape[]  = {4};
@@ -92,7 +89,6 @@ static int test_any_all(void) {
         tensor_free(t);
         tensor_free(out);
     }
-    // Test ANY: all zeros
     {
         float data[] = {0.0f, 0.0f, 0.0f};
         int shape[]  = {3};
@@ -107,7 +103,6 @@ static int test_any_all(void) {
         tensor_free(t);
         tensor_free(out);
     }
-    // Test ALL: all non-zero
     {
         float data[] = {1.0f, 2.0f, 3.0f};
         int shape[]  = {3};
@@ -122,7 +117,6 @@ static int test_any_all(void) {
         tensor_free(t);
         tensor_free(out);
     }
-    // Test ALL: one zero
     {
         float data[] = {1.0f, 0.0f, 3.0f};
         int shape[]  = {3};
@@ -147,12 +141,7 @@ static int test_hard_sigmoid(void) {
     Tensor* out  = uop_hard_sigmoid(t);
     tensor_ensure_executed(out);
     float* d = out->data;
-    // hard_sigmoid(x) = clamp((x + 3) / 6, 0, 1)
-    // x=-4: (-4+3)/6 = -1/6 -> clamp to 0
-    // x=-3: (-3+3)/6 = 0 -> 0
-    // x=0: (0+3)/6 = 0.5 -> 0.5
-    // x=3: (3+3)/6 = 1 -> 1
-    // x=4: (4+3)/6 = 7/6 -> clamp to 1
+
     if (!APPROX(d[0], 0.0f))
         return 0;
     if (!APPROX(d[1], 0.0f))
@@ -175,7 +164,6 @@ static int test_hard_tanh(void) {
     Tensor* out  = uop_hard_tanh(t);
     tensor_ensure_executed(out);
     float* d = out->data;
-    // hard_tanh(x) = clamp(x, -1, 1)
     if (!APPROX(d[0], -1.0f))
         return 0;
     if (!APPROX(d[1], -1.0f))
@@ -200,7 +188,6 @@ static int test_quick_gelu(void) {
     Tensor* out  = uop_quick_gelu(t);
     tensor_ensure_executed(out);
     float* d = out->data;
-    // quick_gelu(x) = x * sigmoid(1.702 * x)
     for (int i = 0; i < 4; i++) {
         float x        = data[i];
         float expected = x * (1.0f / (1.0f + expf(-1.702f * x)));

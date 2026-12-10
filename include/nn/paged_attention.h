@@ -11,28 +11,25 @@
 extern "C" {
 #endif
 
-#define CML_PAGE_BLOCK_SIZE 16 /* tokens per block */
+#define CML_PAGE_BLOCK_SIZE 16
 #define CML_MAX_BLOCKS 4096
 #define CML_MAX_SEQUENCES 256
 
-/* Data layout per buffer: [block_size, num_kv_heads, head_dim]. */
 typedef struct CMLPageBlock {
-    float* key_data;   /* [block_size, num_kv_heads, head_dim] */
-    float* value_data; /* [block_size, num_kv_heads, head_dim] */
-    int num_tokens;    /* How many tokens actually stored (0..block_size) */
+    float* key_data;
+    float* value_data;
+    int num_tokens;
     int block_id;
     bool in_use;
 } CMLPageBlock;
 
-/* Maps logical sequence position to physical block IDs in the cache pool. */
 typedef struct CMLBlockTable {
-    int* block_ids; /* Array of block IDs for this sequence */
+    int* block_ids;
     int num_blocks;
     int capacity;
-    int seq_len; /* Total tokens in this sequence */
+    int seq_len;
 } CMLBlockTable;
 
-/* Pool of fixed-size blocks shared across sequences, with stack-based free list. */
 typedef struct CMLPagedKVCache {
     CMLPageBlock* blocks;
     int num_blocks;
@@ -49,7 +46,6 @@ typedef struct CMLPagedKVCache {
     int head_dim;
     int block_size;
 
-    /* Stats */
     size_t total_allocated;
     size_t total_freed;
 } CMLPagedKVCache;
@@ -92,9 +88,7 @@ Tensor* cml_paged_gqa_forward(CMLPagedKVCache* cache, int seq_id, Tensor* Q,
                               const CMLGQAConfig* config);
 
 /**
- * Batched paged attention: Q is [batch, seq_len, num_heads*head_dim] and
- * seq_ids[b] is the cache sequence attending for batch row b. Output is
- * [batch, seq_len, num_heads*head_dim] on CPU f32.
+ * Batched paged attention: Q [batch, seq_len, num_heads*head_dim], seq_ids[b] per row.
  * @param cache (CMLPagedKVCache*)
  * @param seq_ids (const int*)
  * @param Q (Tensor*)
@@ -108,4 +102,4 @@ Tensor* cml_paged_gqa_forward_batch(CMLPagedKVCache* cache, const int* seq_ids, 
 }
 #endif
 
-#endif /* CML_NN_PAGED_ATTENTION_H */
+#endif

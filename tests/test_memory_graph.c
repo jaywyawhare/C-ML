@@ -1,8 +1,3 @@
-/* Memory-graph JSON export for the viz: the plan serializes one rectangle per
- * buffer (size/offset/lifetime/reuse), reports peak memory, and emits a
- * per-timestep live-bytes curve whose maximum equals the planned peak. This is
- * the data the viz "memory graph" renders; it must be well formed and internally
- * consistent (the curve peak == peak_memory, every buffer present). */
 #include "ops/ir/memory_planner.h"
 #include "ops/ir/rewrite_trace.h"
 #include "alloc/cml_allocator.h"
@@ -11,7 +6,6 @@
 #include <string.h>
 #include <stdlib.h>
 
-/* Find "key":<number> and return the number, or -1. */
 static long json_num(const char* s, const char* key) {
     const char* p = strstr(s, key);
     if (!p)
@@ -22,7 +16,6 @@ static long json_num(const char* s, const char* key) {
 
 static void test_export_is_consistent(void) {
     printf("  test_export_is_consistent...");
-    /* three buffers, overlapping lifetimes force two to coexist */
     size_t sizes[3]  = {1024, 2048, 512};
     int first[3]     = {0, 1, 3};
     int last[3]      = {2, 4, 5};
@@ -31,7 +24,6 @@ static void test_export_is_consistent(void) {
 
     char* js = cml_memory_plan_export_json(p);
     REQUIRE(js != NULL);
-    /* structural: all three buffers and the curve present */
     REQUIRE(strstr(js, "\"buffers\"") != NULL);
     REQUIRE(strstr(js, "\"live_bytes\"") != NULL);
     REQUIRE(json_num(js, "\"id\":0") == 0);
@@ -39,7 +31,6 @@ static void test_export_is_consistent(void) {
     REQUIRE(peak == (long)p->peak_memory);
     REQUIRE(peak > 0);
 
-    /* the live-bytes curve's maximum must equal peak_memory */
     const char* lb = strstr(js, "\"live_bytes\":[");
     REQUIRE(lb != NULL);
     lb += strlen("\"live_bytes\":[");
@@ -64,9 +55,6 @@ static void test_null_safe(void) {
     printf(" PASS\n");
 }
 
-/* The rewrite stepper: recorded firings must export as ordered, indexed steps
- * (monotonically increasing "i") each carrying rule/from/to, which is exactly
- * what the viz pages through with the arrow keys. */
 static void test_rewrite_trace_is_steppable(void) {
     printf("  test_rewrite_trace_is_steppable...");
     setenv("REWRITE_TRACE", "1", 1);
@@ -79,13 +67,12 @@ static void test_rewrite_trace_is_steppable(void) {
 
     char* js = cml_rewrite_trace_export_json();
     REQUIRE(js != NULL);
-    /* ordered step indices */
     const char* i0 = strstr(js, "\"i\":0");
     const char* i1 = strstr(js, "\"i\":1");
     const char* i2 = strstr(js, "\"i\":2");
     REQUIRE(i0 && i1 && i2);
-    REQUIRE(i0 < i1 && i1 < i2);             /* steps appear in firing order */
-    REQUIRE(strstr(js, "fold_mul") != NULL); /* rule, from and to carried per step */
+    REQUIRE(i0 < i1 && i1 < i2);
+    REQUIRE(strstr(js, "fold_mul") != NULL);
     REQUIRE(strstr(js, "\"from\":") != NULL && strstr(js, "\"to\":") != NULL);
     cml_free(js);
     cml_rewrite_trace_reset();

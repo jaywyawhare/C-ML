@@ -13,8 +13,8 @@ typedef struct GroupNorm {
     int num_channels;
     float eps;
     bool affine;
-    Parameter* weight; // [num_channels]
-    Parameter* bias;   // [num_channels]
+    Parameter* weight;
+    Parameter* bias;
 } GroupNorm;
 
 GroupNorm* nn_groupnorm(int num_groups, int num_channels, float eps, bool affine, DType dtype,
@@ -24,4 +24,4 @@ GroupNorm* nn_groupnorm(int num_groups, int num_channels, float eps, bool affine
 }
 #endif
 
-#endif // CML_NN_LAYERS_GROUPNORM_H
+#endif

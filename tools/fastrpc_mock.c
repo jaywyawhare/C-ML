@@ -1,13 +1,3 @@
-/* Mock Qualcomm FastRPC transport (libcdsprpc.so / libadsprpc.so stand-in).
- *
- * Implements the three entry points the Hexagon backend dlsym's, so the
- * full session lifecycle (open -> per-node invoke -> close) can be exercised
- * on a machine without a DSP. The mock records every call; tests read back
- * the journal through fastrpc_mock_* accessors.
- *
- * Build as a shared library named libfastrpc_mock.so and point
- * CML_DSP_RPC_LIB at it.
- */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +5,7 @@
 #define MOCK_JOURNAL_CAP 256
 
 typedef struct {
-    int event;              /* 0=open, 1=invoke, 2=close */
+    int event;
     uint32_t handle;
     uint32_t method_id;
     char name[64];
@@ -44,7 +34,6 @@ static void record(int event, uint32_t handle, uint32_t method_id, const char* n
 int remote_handle_open(const char* name, uint32_t* handle) {
     if (!name || !handle)
         return -1;
-    /* Refuse an obviously-invalid skel name so error paths get exercised. */
     if (name[0] == '\0')
         return -2;
     *handle = (uint32_t)g_next_handle++;
@@ -56,7 +45,7 @@ int remote_handle_open(const char* name, uint32_t* handle) {
 int remote_handle_invoke(uint32_t handle, uint32_t method_id, void* args, int nargs) {
     (void)args;
     if (g_open_handles <= 0)
-        return -1; /* invoke on closed session */
+        return -1;
     if (nargs < 0 || nargs > 1024)
         return -2;
     record(1, handle, method_id, NULL);
@@ -69,8 +58,6 @@ int remote_handle_close(uint32_t handle) {
         g_open_handles--;
     return 0;
 }
-
-/* --- test accessors ------------------------------------------------------ */
 
 int fastrpc_mock_journal_len(void) { return g_journal_len; }
 

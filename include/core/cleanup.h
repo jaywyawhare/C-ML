@@ -44,4 +44,4 @@ void cleanup_clear_all(CleanupContext* ctx);
 }
 #endif
 
-#endif // CML_CORE_CLEANUP_H
+#endif

@@ -1,20 +1,6 @@
 #ifndef CML_OPS_IR_FLAMEGRAPH_H
 #define CML_OPS_IR_FLAMEGRAPH_H
 
-/* Execution flamegraph: per-fused-kernel timing of a graph execution.
- *
- * Each executed IR node (a fused chain is already a single node) is timed and
- * recorded as one span carrying its op, a coarse "kind" (matmul/conv/elemwise/
- * reduce/fused/...), the fwd-vs-bwd phase, and the output work-size. The viz
- * dashboard folds the flat span list into a phase -> kind -> kernel tree and
- * renders it as a flamegraph (width = time), which makes it visible at a glance
- * whether fusion actually collapsed a hot chain into one wide bar.
- *
- * Opt-in via the FLAMEGRAPH env var (truthy), or implied by VIZ / the PROFILE
- * flag, so there is ZERO timing overhead when none of them is set. When on,
- * span capture wraps the per-node dispatch in the CPU execution loop at
- * fused-kernel granularity. */
-
 #include "ops/ir/ir.h"
 
 #ifdef __cplusplus
@@ -54,10 +40,7 @@ void cml_flame_record(const struct IRNode* node, double ms);
 int cml_flame_export(const char* path);
 
 /**
- * Write the same spans to `path` in Chrome Trace Event format (complete "X"
- * events, ts/dur in microseconds) so a profile opens directly in
- * chrome://tracing or the Perfetto UI. Returns 0 on success, -1 on error or
- * when disabled / no spans. Does not clear the buffer.
+ * Write recorded spans to `path` in Chrome Trace Event format; returns 0 on success, -1 otherwise.
  * @param path (const char*)
  * @return (int)
  */
@@ -73,4 +56,4 @@ long long cml_flame_num_spans(void);
 }
 #endif
 
-#endif /* CML_OPS_IR_FLAMEGRAPH_H */
+#endif

@@ -5,18 +5,6 @@
 extern "C" {
 #endif
 
-/* Local-data-store (shared-memory) tiled matmul.
- *
- * The naive GPU matmul reads both operands from global memory in the inner K
- * loop, so the same rows and columns are re-fetched by every thread and the GPU
- * cannot hide the latency. LDS tiling -- the one classic GPU optimization the
- * naive path skips -- stages a TILE x TILE block of each operand into local
- * memory once per K-block, barriers, then accumulates from local memory, cutting
- * global traffic by a factor of TILE. cml_lds_tiled_matmul_source() returns the
- * OpenCL kernel; cml_lds_tiled_matmul_ref() is the identical algorithm on the CPU
- * (same blocking and barrier points) so the tiling can be verified numerically
- * without a GPU. */
-
 #define CML_LDS_TILE 16
 
 /**

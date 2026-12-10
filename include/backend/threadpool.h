@@ -45,4 +45,4 @@ void threadpool_parallel_for(ThreadPool* pool, TaskFunc func, void* data, size_t
 }
 #endif
 
-#endif // CML_CORE_THREADPOOL_H
+#endif

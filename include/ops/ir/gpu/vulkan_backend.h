@@ -1,8 +1,3 @@
-/*
- * Vulkan compute backend via dynamic loading.
- * All Vulkan functions are loaded at runtime via dlopen/dlsym.
- */
-
 #ifndef CML_GPU_VULKAN_BACKEND_H
 #define CML_GPU_VULKAN_BACKEND_H
 
@@ -20,7 +15,6 @@ struct CMLGraph;
 typedef struct CMLGraph* CMLGraph_t;
 struct IRNode;
 
-/* Vulkan type aliases (avoid requiring vulkan.h) */
 typedef uint32_t VkFlags;
 typedef uint32_t VkBool32;
 typedef uint64_t VkDeviceSize;
@@ -48,8 +42,8 @@ typedef struct CMLVulkanBuffer {
     VkBuffer buffer;
     VkDeviceMemory memory;
     VkDeviceSize size;
-    bool is_device_local; /* true = GPU-only, false = host-visible staging */
-    void* mapped;         /* non-NULL if persistently mapped (staging only) */
+    bool is_device_local;
+    void* mapped;
 } CMLVulkanBuffer;
 
 typedef struct CMLVulkanKernel {
@@ -64,7 +58,7 @@ typedef struct CMLVulkanKernel {
 } CMLVulkanKernel;
 
 typedef struct CMLVulkanBackend {
-    void* vulkan_lib; /* libvulkan.so.1 handle */
+    void* vulkan_lib;
     bool initialized;
 
     VkInstance instance;
@@ -82,8 +76,6 @@ typedef struct CMLVulkanBackend {
     uint32_t max_compute_work_group_invocations;
     uint32_t memory_type_device_local;
     uint32_t memory_type_host_visible;
-
-    /* Vulkan function pointers (loaded via dlsym) */
 
     VkResult (*vkCreateInstance)(const void* pCreateInfo, const void* pAllocator,
                                  VkInstance* pInstance);
@@ -221,4 +213,4 @@ CMLVulkanBackend* cml_vulkan_get_backend(void);
 }
 #endif
 
-#endif /* CML_GPU_VULKAN_BACKEND_H */
+#endif

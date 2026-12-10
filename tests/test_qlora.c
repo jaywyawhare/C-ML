@@ -13,11 +13,9 @@ static int test_nf4_roundtrip(void) {
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-    /* Create a float tensor with values roughly normally distributed in [-1, 1] */
     int numel = 128;
     float data[128];
     for (int i = 0; i < numel; i++) {
-        /* Simple pattern: values spread across [-1, 1] */
         data[i] = -1.0f + 2.0f * (float)i / (float)(numel - 1);
     }
     int shape[1]     = {numel};
@@ -25,7 +23,6 @@ static int test_nf4_roundtrip(void) {
     if (!original)
         return 0;
 
-    /* Quantize to NF4 */
     float* scales  = NULL;
     int num_scales = 0;
     int block_size = 64;
@@ -35,7 +32,6 @@ static int test_nf4_roundtrip(void) {
         return 0;
     }
 
-    /* Verify we got the expected number of blocks */
     int expected_blocks = (numel + block_size - 1) / block_size;
     if (num_scales != expected_blocks) {
         printf("(expected %d blocks, got %d) ", expected_blocks, num_scales);
@@ -45,7 +41,6 @@ static int test_nf4_roundtrip(void) {
         return 0;
     }
 
-    /* Dequantize back */
     Tensor* reconstructed =
         cml_dequantize_nf4(packed, scales, num_scales, block_size, (size_t)numel);
     if (!reconstructed) {
@@ -55,7 +50,6 @@ static int test_nf4_roundtrip(void) {
         return 0;
     }
 
-    /* Check that reconstruction error is small (NF4 has limited precision) */
     tensor_ensure_executed(original);
     tensor_ensure_executed(reconstructed);
     float* orig_data  = (float*)tensor_data_ptr(original);
@@ -72,7 +66,6 @@ static int test_nf4_roundtrip(void) {
     float rmse = sqrtf(sum_sq_error / (float)numel);
 
     int ok = 1;
-    /* NF4 with 16 levels should have max error < 0.15 for normalized values */
     if (max_error > 0.15f) {
         printf("(max_error=%.4f too large) ", max_error);
         ok = 0;
@@ -92,8 +85,6 @@ static int test_nf4_roundtrip(void) {
 static int test_nf4_table_values(void) {
     int ok = 1;
 
-    /* Table should have 16 entries */
-    /* Check sorted (monotonically non-decreasing) */
     for (int i = 1; i < 16; i++) {
         if (CML_NF4_TABLE[i] < CML_NF4_TABLE[i - 1]) {
             printf("(table not sorted at index %d: %.4f < %.4f) ", i, CML_NF4_TABLE[i],
@@ -102,7 +93,6 @@ static int test_nf4_table_values(void) {
         }
     }
 
-    /* Check boundary values */
     if (fabsf(CML_NF4_TABLE[0] - (-1.0f)) > 1e-6f) {
         printf("(table[0]=%.4f expected -1.0) ", CML_NF4_TABLE[0]);
         ok = 0;
@@ -112,7 +102,6 @@ static int test_nf4_table_values(void) {
         ok = 0;
     }
 
-    /* Check approximate symmetry: table[0] = -table[15], table[7] = 0 */
     if (fabsf(CML_NF4_TABLE[0] + CML_NF4_TABLE[15]) > 1e-6f) {
         printf("(table not symmetric: [0]=%.4f, [15]=%.4f) ", CML_NF4_TABLE[0], CML_NF4_TABLE[15]);
         ok = 0;
@@ -122,7 +111,6 @@ static int test_nf4_table_values(void) {
         ok = 0;
     }
 
-    /* Check that the zero point (index 7) is exactly zero */
     if (CML_NF4_TABLE[7] != 0.0f) {
         printf("(table[7] not exactly 0) ");
         ok = 0;
@@ -135,20 +123,17 @@ static int test_qlora_create_and_forward_shape(void) {
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-    /* Create a base weight [out=4, in=8] */
     int W_shape[2]      = {4, 8};
     Tensor* base_weight = tensor_zeros(W_shape, 2, &cfg);
     if (!base_weight)
         return 0;
 
-    /* Fill with some values */
     tensor_ensure_executed(base_weight);
     float* W_data = (float*)tensor_data_ptr(base_weight);
     for (int i = 0; i < 32; i++) {
         W_data[i] = 0.1f * (float)(i - 16);
     }
 
-    /* Create QLoRA with rank=2, alpha=2.0, block_size=16 */
     CMLQLoRALinear* qlora = cml_qlora_linear_create(base_weight, 2, 2.0f, 16);
     if (!qlora) {
         tensor_free(base_weight);
@@ -157,7 +142,6 @@ static int test_qlora_create_and_forward_shape(void) {
 
     int ok = 1;
 
-    /* Verify dimensions */
     if (qlora->in_features != 8) {
         printf("(in_features=%d expected 8) ", qlora->in_features);
         ok = 0;
@@ -171,19 +155,16 @@ static int test_qlora_create_and_forward_shape(void) {
         ok = 0;
     }
 
-    /* Verify scaling = alpha / rank = 2.0 / 2 = 1.0 */
     if (fabsf(qlora->scaling - 1.0f) > 1e-6f) {
         printf("(scaling=%.4f expected 1.0) ", qlora->scaling);
         ok = 0;
     }
 
-    /* Verify NF4 base weight was created */
     if (!qlora->base_weight_nf4) {
         printf("(base_weight_nf4 is NULL) ");
         ok = 0;
     }
 
-    /* Create input [batch=3, in=8] */
     int x_shape[2] = {3, 8};
     Tensor* input  = tensor_zeros(x_shape, 2, &cfg);
     if (!input) {
@@ -197,7 +178,6 @@ static int test_qlora_create_and_forward_shape(void) {
         x_data[i] = 0.1f * (float)i;
     }
 
-    /* Forward pass */
     Tensor* output = cml_qlora_linear_forward(qlora, input);
     if (!output) {
         printf("(forward returned NULL) ");
@@ -207,7 +187,6 @@ static int test_qlora_create_and_forward_shape(void) {
         return 0;
     }
 
-    /* Verify output shape is [3, 4] */
     if (output->ndim != 2) {
         printf("(output ndim=%d expected 2) ", output->ndim);
         ok = 0;
@@ -238,13 +217,11 @@ static int test_qlora_memory_savings(void) {
     int rank         = 8;
     int block_size   = 64;
 
-    /* Create a base weight [128, 256] */
     int W_shape[2]      = {out_features, in_features};
     Tensor* base_weight = tensor_zeros(W_shape, 2, &cfg);
     if (!base_weight)
         return 0;
 
-    /* Fill with random-ish values */
     tensor_ensure_executed(base_weight);
     float* W_data = (float*)tensor_data_ptr(base_weight);
     for (int i = 0; i < in_features * out_features; i++) {
@@ -266,12 +243,6 @@ static int test_qlora_memory_savings(void) {
         ok = 0;
     }
 
-    /* For 256x128 weight with rank=8:
-     * Full: 256*128*4 = 131072 bytes
-     * NF4:  256*128/2 = 16384 bytes (packed) + scales
-     * LoRA: (8*256 + 128*8)*4 = 12288 bytes
-     * Total QLoRA should be roughly 28k-30k, much less than 131k
-     */
     float ratio = (float)qlora_mem / (float)full_mem;
     if (ratio > 0.5f) {
         printf("(ratio=%.2f, expected significant savings) ", ratio);
@@ -287,21 +258,18 @@ static int test_qlora_lora_b_zero_init(void) {
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-    /* Create a base weight [out=3, in=4] with known values */
     float W_data[] = {1.0f, 0.5f, 0.0f, -0.5f, 0.0f, 1.0f, 0.5f, 0.0f, -0.5f, 0.0f, 1.0f, 0.5f};
     int W_shape[2] = {3, 4};
     Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cfg);
     if (!base_weight)
         return 0;
 
-    /* Create QLoRA with rank=2, alpha=2.0, block_size=4 */
     CMLQLoRALinear* qlora = cml_qlora_linear_create(base_weight, 2, 2.0f, 4);
     if (!qlora) {
         tensor_free(base_weight);
         return 0;
     }
 
-    /* Verify B is all zeros */
     tensor_ensure_executed(qlora->lora_B);
     float* B_data = (float*)tensor_data_ptr(qlora->lora_B);
     if (!B_data) {
@@ -320,7 +288,6 @@ static int test_qlora_lora_b_zero_init(void) {
         }
     }
 
-    /* Verify A is NOT all zeros */
     tensor_ensure_executed(qlora->lora_A);
     float* A_data = (float*)tensor_data_ptr(qlora->lora_A);
     float sum_abs = 0.0f;
@@ -333,11 +300,6 @@ static int test_qlora_lora_b_zero_init(void) {
         ok = 0;
     }
 
-    /* Forward pass with B=0: LoRA contribution should be zero.
-     * Output should equal base_out = input @ dequant(W_nf4)^T
-     * First compute what the base-only output should be by dequantizing
-     * and doing the matmul manually.
-     */
     float x_data[] = {1.0f, 1.0f, 1.0f, 1.0f};
     int x_shape[2] = {1, 4};
     Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cfg);
@@ -347,7 +309,6 @@ static int test_qlora_lora_b_zero_init(void) {
         return 0;
     }
 
-    /* Get the dequantized weight to compute expected output */
     Tensor* dequant_w = cml_nf4_tensor_dequantize(qlora->base_weight_nf4);
     if (!dequant_w) {
         tensor_free(input);
@@ -359,7 +320,6 @@ static int test_qlora_lora_b_zero_init(void) {
     tensor_ensure_executed(dequant_w);
     float* dw_data = (float*)tensor_data_ptr(dequant_w);
 
-    /* Compute expected: x @ dequant_W^T */
     float expected[3];
     for (int o = 0; o < 3; o++) {
         expected[o] = 0.0f;
@@ -368,7 +328,6 @@ static int test_qlora_lora_b_zero_init(void) {
         }
     }
 
-    /* QLoRA forward */
     Tensor* output = cml_qlora_linear_forward(qlora, input);
     if (!output) {
         tensor_free(dequant_w);
@@ -381,7 +340,6 @@ static int test_qlora_lora_b_zero_init(void) {
     tensor_ensure_executed(output);
     float* out = (float*)tensor_data_ptr(output);
 
-    /* Since B=0, output should exactly match base-only (dequantized) output */
     for (int o = 0; o < 3; o++) {
         if (fabsf(out[o] - expected[o]) > 1e-5f) {
             printf("(out[%d]=%.4f expected %.4f) ", o, out[o], expected[o]);
@@ -401,21 +359,18 @@ static int test_qlora_forward_nonzero_lora(void) {
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-    /* Create a base weight [out=2, in=4] */
     float W_data[]      = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     int W_shape[2]      = {2, 4};
     Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cfg);
     if (!base_weight)
         return 0;
 
-    /* Create QLoRA with rank=2, alpha=2.0, block_size=4 */
     CMLQLoRALinear* qlora = cml_qlora_linear_create(base_weight, 2, 2.0f, 4);
     if (!qlora) {
         tensor_free(base_weight);
         return 0;
     }
 
-    /* First do a forward with B=0 to get baseline output */
     float x_data[] = {1.0f, 2.0f, 3.0f, 4.0f};
     int x_shape[2] = {1, 4};
     Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cfg);
@@ -437,16 +392,13 @@ static int test_qlora_forward_nonzero_lora(void) {
     float* base_out    = (float*)tensor_data_ptr(base_output);
     float base_vals[2] = {base_out[0], base_out[1]};
 
-    /* Now set B to non-zero values */
     tensor_ensure_executed(qlora->lora_B);
     float* B_data = (float*)tensor_data_ptr(qlora->lora_B);
-    /* B: [out=2, rank=2] */
-    B_data[0] = 1.0f;
-    B_data[1] = 0.0f;
-    B_data[2] = 0.0f;
-    B_data[3] = 1.0f;
+    B_data[0]     = 1.0f;
+    B_data[1]     = 0.0f;
+    B_data[2]     = 0.0f;
+    B_data[3]     = 1.0f;
 
-    /* Forward again with non-zero LoRA */
     Tensor* lora_output = cml_qlora_linear_forward(qlora, input);
     if (!lora_output) {
         tensor_free(base_output);
@@ -459,7 +411,6 @@ static int test_qlora_forward_nonzero_lora(void) {
     tensor_ensure_executed(lora_output);
     float* lora_out = (float*)tensor_data_ptr(lora_output);
 
-    /* With non-zero B, the output should differ from base-only output */
     int ok      = 1;
     float diff0 = fabsf(lora_out[0] - base_vals[0]);
     float diff1 = fabsf(lora_out[1] - base_vals[1]);

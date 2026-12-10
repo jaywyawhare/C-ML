@@ -1,12 +1,3 @@
-/* Schedules produced by cml_pipeline_build_schedule, and the single-process
- * pipeline running under each of them.
- *
- * The two schedules must be interchangeable numerically -- weight gradients
- * accumulate over micro-batches, so the order they arrive in cannot change the
- * sum -- and differ only in how early a backward retires. These tests pin both
- * halves of that claim: the orders are valid and distinct, and training through
- * them lands on the same gradients.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -22,9 +13,7 @@
 #include "test_require.h"
 
 /**
- * Walk a schedule and check it is a valid execution order: every unit appears
- * exactly once, and each runs only after the units it depends on
- * (F(s,m) after F(s-1,m); B(s,m) after F(s,m) and after B(s+1,m)).
+ * Check that a schedule runs every unit exactly once and after its dependencies.
  * @param sched (const PipeUnit*)
  * @param n (int)
  * @param P (int)
@@ -49,18 +38,18 @@ static bool schedule_is_valid(const PipeUnit* sched, int n, int P, int M) {
         size_t idx = (size_t)s * (size_t)M + (size_t)m;
 
         if (sched[u].kind == PIPE_UNIT_FORWARD) {
-            if (f_done[idx]) /* duplicate */
+            if (f_done[idx])
                 ok = false;
-            else if (s > 0 && !f_done[idx - (size_t)M]) /* upstream forward */
+            else if (s > 0 && !f_done[idx - (size_t)M])
                 ok = false;
             else
                 f_done[idx] = true;
         } else {
             if (b_done[idx])
                 ok = false;
-            else if (!f_done[idx]) /* own forward */
+            else if (!f_done[idx])
                 ok = false;
-            else if (s < P - 1 && !b_done[idx + (size_t)M]) /* downstream backward */
+            else if (s < P - 1 && !b_done[idx + (size_t)M])
                 ok = false;
             else
                 b_done[idx] = true;
@@ -77,9 +66,7 @@ static bool schedule_is_valid(const PipeUnit* sched, int n, int P, int M) {
 }
 
 /**
- * Peak number of micro-batches whose activations are live at once: a forward
- * makes (s,m) live, the backward at stage 0 retires m everywhere. This is the
- * property 1F1B exists to bound.
+ * Peak number of micro-batches with live activations during a schedule.
  * @param sched (const PipeUnit*)
  * @param n (int)
  * @param P (int)
@@ -144,9 +131,8 @@ static bool test_interleaved_schedule_valid(void) {
 }
 
 /**
- * GPipe holds every micro-batch at once; 1F1B must hold strictly fewer as soon
- * as there are more micro-batches than stages -- that gap is the whole reason
- * the schedule exists.
+ * Check that 1F1B holds fewer live micro-batches than GPipe when there are more micro-batches than
+ * stages.
  * @return (bool)
  */
 static bool test_interleaved_bounds_live_activations(void) {
@@ -162,12 +148,10 @@ static bool test_interleaved_bounds_live_activations(void) {
     cml_free(g);
     cml_free(i);
 
-    /* GPipe runs every forward before any backward. */
     if (peak_g != M) {
         printf("(gpipe peak %d != %d) ", peak_g, M);
         return false;
     }
-    /* 1F1B keeps at most one in flight per stage. */
     if (peak_i > P) {
         printf("(1f1b peak %d > %d) ", peak_i, P);
         return false;
@@ -176,9 +160,7 @@ static bool test_interleaved_bounds_live_activations(void) {
 }
 
 /**
- * With one micro-batch there is no room to interleave, so both schedules must
- * agree -- a guard against the 1F1B generator inventing an order in the
- * degenerate case.
+ * Check that GPipe and 1F1B produce the same order with a single micro-batch.
  * @return (bool)
  */
 static bool test_single_micro_batch_orders_match(void) {
@@ -219,8 +201,6 @@ static bool test_schedules_differ(void) {
     return differ;
 }
 
-/* ---- end-to-end: both schedules must train to the same gradients ---------- */
-
 static Tensor* make_input(int rows, int cols, float bias) {
     float* d = malloc((size_t)rows * (size_t)cols * sizeof(float));
     REQUIRE(d);
@@ -236,9 +216,7 @@ static Tensor* make_input(int rows, int cols, float bias) {
 }
 
 /**
- * Run one forward+backward of a 2-stage pipeline under `interleaved` and return
- * stage 0's accumulated weight gradient. The two stages' weights are seeded
- * identically across calls so the two runs are comparable.
+ * Run one forward+backward of a 2-stage pipeline and return stage 0's weight gradient.
  * @param interleaved (bool)
  * @param M (int)
  * @param out (float*)
@@ -250,8 +228,6 @@ static bool run_pipeline_grads(bool interleaved, int M, float* out, int out_len)
     Linear* l1 = nn_linear(4, 2, DTYPE_FLOAT32, DEVICE_CPU, false);
     REQUIRE(l0 && l1);
 
-    /* Deterministic weights: nn_linear randomises, which would make the two
-     * runs incomparable. */
     Tensor* w0 = l0->weight->tensor;
     Tensor* w1 = l1->weight->tensor;
     REQUIRE(tensor_ensure_executed(w0) == 0 && tensor_ensure_executed(w1) == 0);
@@ -307,7 +283,7 @@ static bool run_pipeline_grads(bool interleaved, int M, float* out, int out_len)
 }
 
 static bool test_interleaved_matches_gpipe_grads(void) {
-    const int M = 4, N = 16; /* stage 0 is 4x4 */
+    const int M = 4, N = 16;
     float g_gpipe[16], g_1f1b[16];
 
     if (!run_pipeline_grads(false, M, g_gpipe, N))
@@ -316,15 +292,12 @@ static bool test_interleaved_matches_gpipe_grads(void) {
         return false;
 
     for (int i = 0; i < N; i++) {
-        /* Same additions, same order per micro-batch chain -- expect bitwise
-         * agreement, not just closeness. */
         if (g_gpipe[i] != g_1f1b[i]) {
             printf("(grad[%d] %g vs %g) ", i, (double)g_gpipe[i], (double)g_1f1b[i]);
             return false;
         }
     }
 
-    /* A pipeline that produced no gradient at all would pass the loop above. */
     bool nonzero = false;
     for (int i = 0; i < N; i++)
         if (fabsf(g_gpipe[i]) > 1e-9f)

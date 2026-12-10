@@ -9,12 +9,12 @@ extern "C" {
 #endif
 
 typedef enum {
-    OPT_LOCAL,    /* Split axis into local + group (shared memory on GPU) */
-    OPT_GROUP,    /* Assign axis to workgroup dimension */
-    OPT_UNROLL,   /* Unroll loop by factor */
-    OPT_UPCAST,   /* Vectorize axis (vector types in codegen) */
-    OPT_PADTO,    /* Pad axis to multiple of N (alignment) */
-    OPT_NOLOCALS, /* Disable local memory usage */
+    OPT_LOCAL,
+    OPT_GROUP,
+    OPT_UNROLL,
+    OPT_UPCAST,
+    OPT_PADTO,
+    OPT_NOLOCALS,
 } CMLOptType;
 
 typedef struct CMLOpt {
@@ -46,4 +46,4 @@ const char* cml_opt_type_name(CMLOptType type);
 }
 #endif
 
-#endif /* CML_OPS_IR_OPT_TRANSFORMS_H */
+#endif

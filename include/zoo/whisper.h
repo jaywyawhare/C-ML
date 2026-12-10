@@ -41,9 +41,7 @@ WhisperConfig whisper_large_config(void);
 Module* cml_zoo_whisper(const WhisperConfig* config);
 
 /**
- * Log-mel spectrogram frontend: 16 kHz mono audio -> [n_mels, frames] tensor
- * (Whisper convention: n_fft=400, hop=160, Hann window, log10 clamped to
- * max-8, scaled (x+4)/4). Feed the result to the audio encoder.
+ * Compute a Whisper log-mel spectrogram [n_mels, frames] from 16 kHz mono audio.
  * @param audio (const float*)
  * @param num_samples (int)
  * @param n_mels (int)
@@ -55,4 +53,4 @@ Tensor* cml_whisper_log_mel(const float* audio, int num_samples, int n_mels);
 }
 #endif
 
-#endif /* CML_ZOO_WHISPER_H */
+#endif

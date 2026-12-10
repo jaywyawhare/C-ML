@@ -14,15 +14,14 @@ int main(void) {
     int batch = 64, in_f = 784, hid = 128, out_f = 10;
     int iters = 500;
 
-    /* --- Raw BLAS equivalent of MLP forward --- */
     {
         CMLBlasContext* blas = cml_blas_get_context();
         if (blas && blas->initialized) {
             float* X   = cml_malloc(sizeof(float) * batch * in_f);
-            float* W1  = cml_malloc(sizeof(float) * hid * in_f); /* [128,784] stored */
+            float* W1  = cml_malloc(sizeof(float) * hid * in_f);
             float* B1  = cml_malloc(sizeof(float) * hid);
             float* H   = cml_malloc(sizeof(float) * batch * hid);
-            float* W2  = cml_malloc(sizeof(float) * out_f * hid); /* [10,128] stored */
+            float* W2  = cml_malloc(sizeof(float) * out_f * hid);
             float* B2  = cml_malloc(sizeof(float) * out_f);
             float* OUT = cml_malloc(sizeof(float) * batch * out_f);
             fill_random(X, batch * in_f);
@@ -48,7 +47,6 @@ int main(void) {
         }
     }
 
-    /* --- CML MLP forward --- */
     {
         int x_shape[]    = {batch, in_f};
         TensorConfig cfg = {
@@ -75,10 +73,8 @@ int main(void) {
             bench_stats_print("CML Sequential forward", bench_stats(samples, TRIALS));
         }
 
-        /* Now test individual ops */
         double t_matmul1 = 0, t_ir_reset = 0;
 
-        /* Get weight tensors */
         Parameter* params_arr[10];
         int np = 0;
         module_collect_parameters((Module*)model, (Parameter***)&params_arr, &np, true);
@@ -86,7 +82,6 @@ int main(void) {
         for (int i = 0; i < iters; i++) {
             double t;
 
-            /* Linear1: transpose + matmul + bias_add */
             t           = now();
             Tensor* out = cml_nn_sequential_forward(model, X);
             (void)tensor_data_ptr(out);
@@ -107,14 +102,13 @@ int main(void) {
     printf("\n=== Conv2d Breakdown ===\n");
     printf("Conv2d(3, 16, 3) input [8, 3, 32, 32]\n\n");
 
-    /* --- Raw BLAS im2col+matmul conv --- */
     {
         CMLBlasContext* blas = cml_blas_get_context();
         if (blas && blas->initialized) {
             int cb = 8, ic = 3, ih = 32, iw = 32, oc = 16, kh = 3, kw = 3;
             int oh = ih - kh + 1, ow = iw - kw + 1;
-            int col_h = ic * kh * kw; /* 27 */
-            int col_w = oh * ow;      /* 900 */
+            int col_h = ic * kh * kw;
+            int col_w = oh * ow;
 
             float* input  = cml_malloc(sizeof(float) * cb * ic * ih * iw);
             float* weight = cml_malloc(sizeof(float) * oc * col_h);
@@ -138,7 +132,6 @@ int main(void) {
         }
     }
 
-    /* --- CML Conv2d --- */
     {
         int cb = 8, ic = 3, h = 32, w = 32, oc = 16, ksize = 3;
         int x_shape[]    = {cb, ic, h, w};
@@ -150,8 +143,6 @@ int main(void) {
 
         Conv2d* conv = cml_nn_conv2d(ic, oc, ksize, 1, 0, 1, true, DTYPE_FLOAT32, DEVICE_CPU);
 
-        /* Per-trial distribution (min/median/p95/stddev), so a single slow trial
-         * can be told from a real change -- a plain mean over iters cannot. */
         enum { TRIALS = 30, REPS = 20 };
         double samples[TRIALS];
         BENCH_COLLECT(samples, TRIALS, REPS, {

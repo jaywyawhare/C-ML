@@ -233,9 +233,6 @@ int main(void) {
                    (double)current_lr, no_improve_epochs, patience);
         }
 
-        /* set_expected_epochs() puts metrics in manual epoch control, so the
-         * epoch index only moves when we say so. Without this every epoch
-         * overwrote slot 0 and the dashboard showed a single flat point. */
         training_metrics_complete_epoch();
 
         cml_reset_ir_context();

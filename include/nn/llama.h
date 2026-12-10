@@ -13,16 +13,16 @@ extern "C" {
 
 typedef struct CMLLLaMAConfig {
     int vocab_size;
-    int hidden_size;       /* d_model */
-    int intermediate_size; /* FFN hidden dim (usually ~2.7x hidden) */
+    int hidden_size;
+    int intermediate_size;
     int num_layers;
     int num_heads;
-    int num_kv_heads; /* For GQA (< num_heads) */
+    int num_kv_heads;
     int max_seq_len;
-    float rope_theta;         /* RoPE base frequency (default: 10000.0) */
-    float rms_norm_eps;       /* RMSNorm epsilon (default: 1e-5) */
-    int tensor_parallel_size; /* Number of TP ranks (default: 1) */
-    int tensor_parallel_rank; /* This rank's index (default: 0) */
+    float rope_theta;
+    float rms_norm_eps;
+    int tensor_parallel_size;
+    int tensor_parallel_rank;
 } CMLLLaMAConfig;
 
 CMLLLaMAConfig cml_llama_config_7b(void);
@@ -30,73 +30,65 @@ CMLLLaMAConfig cml_llama_config_13b(void);
 CMLLLaMAConfig cml_llama_config_70b(void);
 
 typedef struct CMLLLaMALayer {
-    /* Self-attention projections */
-    Tensor* q_proj; /* [hidden_size, num_heads * head_dim] */
-    Tensor* k_proj; /* [hidden_size, num_kv_heads * head_dim] */
-    Tensor* v_proj; /* [hidden_size, num_kv_heads * head_dim] */
-    Tensor* o_proj; /* [num_heads * head_dim, hidden_size] */
+    Tensor* q_proj;
+    Tensor* k_proj;
+    Tensor* v_proj;
+    Tensor* o_proj;
 
-    /* FFN (SwiGLU) */
-    Tensor* gate_proj; /* [hidden_size, intermediate_size] */
-    Tensor* up_proj;   /* [hidden_size, intermediate_size] */
-    Tensor* down_proj; /* [intermediate_size, hidden_size] */
+    Tensor* gate_proj;
+    Tensor* up_proj;
+    Tensor* down_proj;
 
-    /* Layer norms */
-    Tensor* input_layernorm;     /* RMSNorm weight [hidden_size] */
-    Tensor* post_attn_layernorm; /* RMSNorm weight [hidden_size] */
+    Tensor* input_layernorm;
+    Tensor* post_attn_layernorm;
 
-    /* KV cache for this layer */
     CMLKVCache* kv_cache;
 } CMLLLaMALayer;
 
 typedef struct CMLLLaMAModel {
     CMLLLaMAConfig config;
 
-    /* Embeddings and output */
-    Tensor* embed_tokens; /* [vocab_size, hidden_size] */
-    Tensor* norm;         /* Final RMSNorm weight [hidden_size] */
-    Tensor* lm_head;      /* [hidden_size, vocab_size] (may share embed_tokens) */
+    Tensor* embed_tokens;
+    Tensor* norm;
+    Tensor* lm_head;
 
-    /* Layers */
     CMLLLaMALayer** layers;
     int num_layers;
 
-    /* Tokenizer */
     CMLTokenizer* tokenizer;
 
-    /* State */
     bool weights_loaded;
-    int current_seq_len; /* Current position in generation */
+    int current_seq_len;
 } CMLLLaMAModel;
 
 typedef struct CMLGenerationConfig {
-    float temperature;              /* Sampling temperature (default: 0.8) */
-    float top_p;                    /* Nucleus sampling (default: 0.9) */
-    int top_k;                      /* Top-k sampling (default: 40) */
-    float min_p;                    /* Min-p sampling, 0 = off (default: 0) */
-    float typical_p;                /* Locally-typical sampling, 0 = off (default: 0) */
-    float repetition_penalty;       /* HF multiplicative penalty, 1 = off (default: 1) */
-    float frequency_penalty;        /* OpenAI additive per-occurrence penalty (default: 0) */
-    float presence_penalty;         /* OpenAI additive per-token penalty (default: 0) */
-    int no_repeat_ngram_size;       /* Ban repeated n-grams, 0 = off (default: 0) */
-    const int* logit_bias_ids;      /* Token ids to bias, NULL = none */
-    const float* logit_bias_values; /* Additive bias per id */
-    int logit_bias_count;           /* Length of the logit-bias arrays */
-    const char** stop_sequences;    /* Strings that halt generation, NULL = none */
-    int num_stop_sequences;         /* Length of stop_sequences */
-    uint64_t seed;                  /* RNG seed for reproducible sampling, 0 = global RNG */
-    int min_new_tokens; /* Suppress EOS until this many tokens are generated (0 = off) */
-    int max_new_tokens; /* Max tokens to generate (default: 256) */
-    int eos_token_id;   /* Stop token */
-    bool do_sample;     /* Use sampling (vs greedy) */
+    float temperature;
+    float top_p;
+    int top_k;
+    float min_p;
+    float typical_p;
+    float repetition_penalty;
+    float frequency_penalty;
+    float presence_penalty;
+    int no_repeat_ngram_size;
+    const int* logit_bias_ids;
+    const float* logit_bias_values;
+    int logit_bias_count;
+    const char** stop_sequences;
+    int num_stop_sequences;
+    uint64_t seed;
+    int min_new_tokens;
+    int max_new_tokens;
+    int eos_token_id;
+    bool do_sample;
 } CMLGenerationConfig;
 
 typedef struct CMLGenerationResult {
     int* token_ids;
     int num_tokens;
-    char* text;            /* Decoded text (heap-allocated) */
-    float* token_logprobs; /* Per-generated-token log-probability, NULL if not sampled */
-    int num_logprobs;      /* Length of token_logprobs */
+    char* text;
+    float* token_logprobs;
+    int num_logprobs;
     float total_time_ms;
     float tokens_per_second;
 } CMLGenerationResult;
@@ -126,4 +118,4 @@ void cml_llama_print_config(const CMLLLaMAConfig* config);
 }
 #endif
 
-#endif /* CML_NN_LLAMA_H */
+#endif

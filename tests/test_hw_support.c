@@ -158,9 +158,7 @@ static int test_am_defines(void) {
 }
 
 /**
- * AMX availability must match the hardware: true on Apple Silicon (arm64 macOS),
- * where cml_amx_matmul_f32 runs real AMX instructions, false everywhere else so
- * tc_opt does not route matmuls to an unavailable unit.
+ * AMX must be reported available only on Apple Silicon.
  * @return (int)
  */
 static int test_amx_availability(void) {

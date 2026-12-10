@@ -2,7 +2,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-// z = x^2 + y^2
 static void example_simple_gradients(void) {
     printf("\nExample 1: Simple Gradients\n");
     printf("Computing gradients for: z = x^2 + y^2\n\n");
@@ -47,7 +46,6 @@ static void example_simple_gradients(void) {
     tensor_free(z);
 }
 
-// y = sigmoid(w*x + b)
 static void example_neural_network(void) {
     printf("\nExample 2: Neural Network\n");
     printf("Simple 1-layer network: y = sigmoid(w*x + b)\n\n");

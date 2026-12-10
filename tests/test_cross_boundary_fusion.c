@@ -114,7 +114,6 @@ static int test_fusion_pattern_registration(void) {
 }
 
 static int test_analyze_with_schedule(void) {
-    /* Build a minimal schedule with nodes that don't match any pattern */
     CMLFusionGroup group    = {0};
     struct IRNode node      = {0};
     node.type               = UOP_ADD;

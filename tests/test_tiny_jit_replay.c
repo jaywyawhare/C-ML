@@ -1,12 +1,3 @@
-/* Opt-in CPU replay (TINYJIT_REPLAY=1): a verified graph shape is executed by a
- * plain node walk that skips the scheduler. This must stay numerically exact.
- *
- * The graph hash is structural (op/shape/arity), not data-dependent, so every
- * iteration here reuses one shape but feeds DIFFERENT input values. If replay
- * returned the first run's stored outputs (the classic stale-trace bug) the
- * later iterations would fail; requiring each to match its own inputs proves
- * replay recomputes from the live buffers. A hit count > 0 proves replay
- * actually engaged rather than silently always falling back. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,7 +47,6 @@ static int run_once(float base) {
 
 static int test_replay_is_correct_and_engages(void) {
     int ok = 1;
-    /* Distinct input data each time; same shape => same hash => replay path. */
     for (int it = 0; it < 8 && ok; it++)
         ok = run_once(1.0f + 3.0f * (float)it);
     size_t hits = cml_ir_tinyjit_replay_hits();
@@ -68,8 +58,8 @@ static int test_replay_is_correct_and_engages(void) {
 }
 
 int main(void) {
-    setenv("TINYJIT_REPLAY", "1", 1);   /* opt in before the engine reads it */
-    setenv("FUSION_SCHEDULER", "0", 1); /* replay verifies against the unfused walk */
+    setenv("TINYJIT_REPLAY", "1", 1);
+    setenv("FUSION_SCHEDULER", "0", 1);
     cml_init();
     printf("=== TinyJit CPU replay (opt-in) ===\n");
     TEST(replay_is_correct_and_engages);

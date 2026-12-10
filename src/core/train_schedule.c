@@ -11,7 +11,7 @@ struct CMLTrainSchedule {
     int label;
     int batch;
     int nsteps;
-    int* plan; /* nsteps * batch sample indices, computed up front */
+    int* plan;
 };
 
 /**
@@ -39,9 +39,7 @@ static void shuffled_perm(int* perm, int n, uint64_t seed, int epoch) {
 }
 
 /**
- * Build a full training schedule: nsteps batches drawn from num_samples. Lays
- * out the whole sample order up front by concatenating reshuffled epochs until
- * the plan is filled, so every batch's membership is known before training.
+ * Build a training schedule of nsteps batches from reshuffled epochs.
  * @param X (const float*)
  * @param Y (const float*)
  * @param num_samples (int)
@@ -77,7 +75,7 @@ CMLTrainSchedule* cml_train_schedule_create(const float* X, const float* Y, int 
         return NULL;
     }
 
-    int epoch = 0, pos = num_samples; /* force a reshuffle on the first draw */
+    int epoch = 0, pos = num_samples;
     for (size_t k = 0; k < total; k++) {
         if (pos >= num_samples) {
             shuffled_perm(perm, num_samples, seed, epoch++);

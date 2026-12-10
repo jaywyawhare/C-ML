@@ -44,7 +44,6 @@ static int test_save_load_tensor(void) {
         return 0;
     }
 
-    /* Fill with known data */
     for (size_t i = 0; i < t->numel; i++)
         ((float*)t->data)[i] = (float)i * 0.5f;
 
@@ -62,7 +61,6 @@ static int test_save_load_tensor(void) {
         return 0;
     }
 
-    /* Verify data */
     int ok = (loaded->numel == t->numel);
     for (size_t i = 0; i < t->numel && ok; i++) {
         if (((float*)loaded->data)[i] != ((float*)t->data)[i])

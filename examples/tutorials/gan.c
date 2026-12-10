@@ -1,10 +1,5 @@
 /**
- * Example 11: GAN (Generative Adversarial Network)
- *
- * Generator:     noise(64) -> 128 -> 64 (fake digit vectors)
- * Discriminator: input(64) -> 128 -> 1 (real/fake probability)
- *
- * Trains G to produce digit-like 64-dim vectors from the Digits 8x8 dataset.
+ * Example 11: GAN that learns to generate 8x8 digit vectors from noise.
  */
 #include "cml.h"
 #include <stdio.h>
@@ -35,14 +30,12 @@ int main(void) {
 
     printf("Real data: %d samples, %d-dim\n\n", pool_size, DATA_DIM);
 
-    /* Generator: noise -> hidden -> data */
     Sequential* G = cml_nn_sequential();
     cml_nn_sequential_add(G, (Module*)cml_nn_linear(NOISE_DIM, HIDDEN_DIM, DTYPE_FLOAT32, DEVICE_CPU, true));
     cml_nn_sequential_add(G, (Module*)cml_nn_relu(false));
     cml_nn_sequential_add(G, (Module*)cml_nn_linear(HIDDEN_DIM, DATA_DIM, DTYPE_FLOAT32, DEVICE_CPU, true));
     cml_nn_sequential_add(G, (Module*)cml_nn_sigmoid());
 
-    /* Discriminator: data -> hidden -> probability */
     Sequential* D = cml_nn_sequential();
     cml_nn_sequential_add(D, (Module*)cml_nn_linear(DATA_DIM, HIDDEN_DIM, DTYPE_FLOAT32, DEVICE_CPU, true));
     cml_nn_sequential_add(D, (Module*)cml_nn_relu(false));
@@ -69,14 +62,12 @@ int main(void) {
     float noise_buf[BATCH_SIZE * NOISE_DIM];
 
     for (int epoch = 1; epoch <= N_EPOCHS; epoch++) {
-        /* Sample random real batch from digits dataset */
         for (int i = 0; i < BATCH_SIZE; i++) {
             int idx = rand() % pool_size;
             for (int j = 0; j < DATA_DIM; j++)
                 real_buf[i * DATA_DIM + j] = real_pool[idx * DATA_DIM + j];
         }
 
-        /* Train Discriminator */
         Tensor* real = cml_tensor(real_buf, data_shape, 2, NULL);
         Tensor* d_real = cml_nn_sequential_forward(D, real);
         Tensor* label_real = cml_tensor(ones, label_shape, 2, NULL);
@@ -95,7 +86,6 @@ int main(void) {
         cml_backward(loss_d, NULL, false, false);
         cml_optim_step(opt_D);
 
-        /* Train Generator */
         fill_noise(noise_buf, BATCH_SIZE * NOISE_DIM);
         noise = cml_tensor(noise_buf, data_shape, 2, NULL);
         fake = cml_nn_sequential_forward(G, noise);

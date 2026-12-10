@@ -46,8 +46,7 @@ static int test_replay_no_backend(void) {
 static int test_replay_not_ready(void) {
     CMLCapturedGraph g = {0};
     g.state            = CML_CAPTURE_IDLE;
-    /* Even with a valid-looking gb, replay should fail if not READY */
-    int ret = cml_cuda_graph_replay(NULL, &g);
+    int ret            = cml_cuda_graph_replay(NULL, &g);
     return ret == -1;
 }
 
@@ -70,7 +69,6 @@ static int test_captured_graph_integration(void) {
     CMLCapturedGraph* g = cml_graph_capture_create();
     if (!g)
         return 0;
-    /* Verify backend_graph and backend_instance fields exist */
     int ok = (g->backend_graph == NULL && g->backend_instance == NULL);
     cml_graph_capture_free(g);
     return ok;
@@ -88,15 +86,15 @@ static int test_capture_state_machine(void) {
     int ok = 1;
 
     ok &= (cml_graph_capture_state(g) == CML_CAPTURE_IDLE);
-    ok &= (cml_graph_capture_end(g) != 0); /* end before begin: illegal */
+    ok &= (cml_graph_capture_end(g) != 0);
 
     ok &= (cml_graph_capture_begin(g) == 0);
     ok &= (cml_graph_capture_state(g) == CML_CAPTURE_RECORDING);
-    ok &= (cml_graph_capture_begin(g) != 0); /* double begin: illegal */
+    ok &= (cml_graph_capture_begin(g) != 0);
 
     ok &= (cml_graph_capture_end(g) == 0);
     ok &= (cml_graph_capture_state(g) == CML_CAPTURE_READY);
-    ok &= (cml_graph_capture_num_nodes(g) == 0); /* nothing recorded */
+    ok &= (cml_graph_capture_num_nodes(g) == 0);
 
     ok &= (cml_graph_capture_reset(g) == 0);
     ok &= (cml_graph_capture_state(g) == CML_CAPTURE_IDLE);
@@ -111,8 +109,6 @@ static int test_capture_state_machine(void) {
  * @return (int)
  */
 static int test_backend_unavailable_contract(void) {
-    /* cml_cuda_graph_backend_create(NULL) covered above; here just confirm
-     * repeated calls stay consistent (no lazily-created fake state). */
     CMLCUDAGraphBackend* a = cml_cuda_graph_backend_create(NULL);
     CMLCUDAGraphBackend* b = cml_cuda_graph_backend_create(NULL);
     int ok                 = (a == NULL && b == NULL);

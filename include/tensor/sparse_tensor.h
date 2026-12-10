@@ -10,10 +10,9 @@ extern "C" {
 
 typedef enum { TENSOR_FORMAT_DENSE, TENSOR_FORMAT_SPARSE_COO } TensorFormat;
 
-/* Sparse COO: stores non-zero entries as (indices, values) pairs */
 typedef struct SparseCOOData {
-    Tensor* indices; /* [nnz, ndim] - integer coordinates of non-zeros */
-    Tensor* values;  /* [nnz] - values at those coordinates */
+    Tensor* indices;
+    Tensor* values;
     int* dense_shape;
     int dense_ndim;
     int nnz;
@@ -41,8 +40,6 @@ SparseCOOData* sparse_coalesce(SparseCOOData* sparse);
 
 void sparse_free(SparseCOOData* sparse);
 
-/* CSR: crow_indices [rows+1] INT32 row pointers, col_indices [nnz] INT32 column
- * coordinates, values [nnz]; entries grouped by row and sorted by column. */
 typedef struct SparseCSRData {
     Tensor* crow_indices;
     Tensor* col_indices;
@@ -52,8 +49,6 @@ typedef struct SparseCSRData {
     int nnz;
 } SparseCSRData;
 
-/* CSC: ccol_indices [cols+1] INT32 column pointers, row_indices [nnz] INT32 row
- * coordinates, values [nnz]. */
 typedef struct SparseCSCData {
     Tensor* ccol_indices;
     Tensor* row_indices;
@@ -153,4 +148,4 @@ void sparse_csc_free(SparseCSCData* csc);
 }
 #endif
 
-#endif // CML_TENSOR_SPARSE_TENSOR_H
+#endif

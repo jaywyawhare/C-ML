@@ -1,10 +1,3 @@
-/* Coverage + differential correctness for movement fusion into fused elementwise
- * kernels (default-on; CML_ST_FUSE=0 opts out). For each movement op and several
- * shapes, a fused pipeline relu(mv)+relu(mv) is compared against the SAME chain
- * computed from the movement materialized by the ordinary (non-fused) kernel - an
- * independent code path. Each case also asserts the fusion hit counter advanced,
- * proving fusion actually fires on these real graphs, not just one toy case.
- * The IR context is reset between cases so each is a fresh graph. */
 #include "cml.h"
 #include "tensor/tensor.h"
 #include "test_harness.h"
@@ -12,9 +5,6 @@
 
 extern long cml_st_fuse_hits;
 
-/* relu(mv_fuse)+relu(mv_fuse) through the fuser vs 2*relu(mv_ref values), where
- * mv_ref is materialized by the ordinary kernel. Both movement tensors are built
- * from identical data/op. Returns 1 iff results match AND fusion engaged. */
 static int check(Tensor* mv_ref, Tensor* mv_fuse) {
     if (!mv_ref || !mv_fuse || mv_ref->numel != mv_fuse->numel)
         return 0;
@@ -165,8 +155,7 @@ static int test_expand_fusion(void) {
 }
 
 int main(void) {
-    setenv("CML_ST_FUSE", "1",
-           1); /* this test exercises fusion regardless of the ambient setting */
+    setenv("CML_ST_FUSE", "1", 1);
     cml_init();
     printf("=== movement fusion coverage (default-on) ===\n");
     TEST(permute_fusion);

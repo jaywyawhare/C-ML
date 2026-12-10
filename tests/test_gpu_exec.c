@@ -1,9 +1,3 @@
-/* GPU (Vulkan) execution path end-to-end test.
- *
- * Sets USE_VULKAN=1 *before* cml_init so the execution path routes supported
- * float32 nodes (elementwise + 2D matmul) to the Vulkan compute backend, then
- * verifies the results match a direct CPU computation.  When no Vulkan device is
- * present the path falls back to CPU, so this test also passes on CPU-only hosts. */
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
@@ -40,7 +34,7 @@ static void check(const char* name, Tensor* out, const float* expect, int n) {
 }
 
 int main(void) {
-    setenv("USE_VULKAN", "1", 1); /* must precede any execution */
+    setenv("USE_VULKAN", "1", 1);
     cml_init();
 
     int vk = cml_vulkan_available();
@@ -67,7 +61,6 @@ int main(void) {
         check("relu", cml_relu(mk(2, 2, rin)), e, 4);
     }
 
-    /* matmul: [2x3] @ [3x2] = [2x2] */
     float A[6] = {1, 2, 3, 4, 5, 6};
     float B[6] = {7, 8, 9, 10, 11, 12};
     {
@@ -75,7 +68,6 @@ int main(void) {
         check("matmul", cml_matmul(mk(2, 3, A), mk(3, 2, B)), e, 4);
     }
 
-    /* chained ops -> multiple GPU dispatches in one graph */
     {
         float x[4]  = {58, 64, 139, 154};
         float y[4]  = {2, -100, 1, -200};

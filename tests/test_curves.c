@@ -1,5 +1,3 @@
-/* ROC / PR curves and trapezoidal AUC, checked against sklearn.metrics (roc_curve and
- * precision_recall_curve with drop_intermediate=False, auc). */
 #include <math.h>
 #include <stdio.h>
 #include "alloc/cml_allocator.h"

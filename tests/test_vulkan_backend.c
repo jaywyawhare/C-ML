@@ -42,14 +42,12 @@ static int test_spirv_gen_unary_neg(void) {
         return 0;
     }
 
-    /* Verify SPIR-V magic number */
     if (spirv[0] != 0x07230203) {
         cml_free(spirv);
         cml_spirv_codegen_destroy(cg);
         return 0;
     }
 
-    /* Verify size is multiple of 4 bytes */
     if (size % 4 != 0) {
         cml_free(spirv);
         cml_spirv_codegen_destroy(cg);
@@ -177,10 +175,9 @@ static int test_spirv_builder(void) {
 }
 
 static int test_vulkan_available(void) {
-    /* Just test that the function doesn't crash */
     bool avail = cml_vulkan_available();
     printf("(vulkan=%s) ", avail ? "yes" : "no");
-    return 1; /* Always passes - just reports availability */
+    return 1;
 }
 
 static int test_vulkan_backend_create_free(void) {
@@ -224,7 +221,6 @@ static int test_vulkan_buffer_ops(void) {
         return 1;
     }
 
-    /* Test host-visible buffer */
     CMLVulkanBuffer* buf = cml_vulkan_buffer_create(backend, 1024, false);
     if (!buf) {
         cml_vulkan_backend_free(backend);
@@ -278,7 +274,6 @@ static int test_vulkan_kernel_dispatch(void) {
         return 1;
     }
 
-    /* Generate a simple unary negation SPIR-V shader */
     CMLSPIRVCodegen* cg = cml_spirv_codegen_create();
     size_t spirv_size   = 0;
     uint32_t* spirv     = cml_spirv_gen_unary(cg, UOP_NEG, "main", &spirv_size);
@@ -288,7 +283,6 @@ static int test_vulkan_kernel_dispatch(void) {
         return 0;
     }
 
-    /* Create kernel with 3 buffers (in, out, params) */
     CMLVulkanKernel* kernel = cml_vulkan_kernel_create(backend, spirv, spirv_size, "main", 3);
     cml_free(spirv);
     cml_spirv_codegen_destroy(cg);
@@ -296,7 +290,7 @@ static int test_vulkan_kernel_dispatch(void) {
     if (!kernel) {
         printf("(kernel creation failed) ");
         cml_vulkan_backend_free(backend);
-        return 1; /* Not a hard failure - may be driver issue */
+        return 1;
     }
 
     cml_vulkan_kernel_free(backend, kernel);

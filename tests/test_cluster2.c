@@ -1,4 +1,3 @@
-/* Clustering round 2 (silhouette score, k-NN prediction), checked against sklearn. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"

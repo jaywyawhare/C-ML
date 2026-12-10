@@ -24,4 +24,4 @@ Module* cml_zoo_mask_rcnn_create(const MaskRCNNConfig* cfg, DType dtype, DeviceT
 }
 #endif
 
-#endif /* CML_ZOO_MASK_RCNN_H */
+#endif

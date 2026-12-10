@@ -14,8 +14,8 @@ typedef struct LayerNorm2d {
     float eps;
     bool affine;
 
-    Parameter* weight; // [num_channels]
-    Parameter* bias;   // [num_channels]
+    Parameter* weight;
+    Parameter* bias;
 } LayerNorm2d;
 
 LayerNorm2d* nn_layernorm2d(int num_channels, float eps, bool affine, DType dtype,
@@ -25,4 +25,4 @@ LayerNorm2d* nn_layernorm2d(int num_channels, float eps, bool affine, DType dtyp
 }
 #endif
 
-#endif // CML_NN_LAYERS_LAYERNORM2D_H
+#endif

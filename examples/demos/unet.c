@@ -30,7 +30,6 @@ int main(void) {
         int img_shape[] = {1, 1, 32, 32};
         Tensor* image = tensor_randn(img_shape, 4, &tcfg);
 
-        /* Random binary mask [1, num_classes, 32, 32] */
         int msk_shape[] = {1, num_classes, 32, 32};
         Tensor* mask = tensor_zeros(msk_shape, 4, &tcfg);
         float* msk_data = (float*)tensor_data_ptr(mask);
@@ -45,7 +44,6 @@ int main(void) {
         Tensor* loss = cml_nn_mse_loss(pred, mask);
         float loss_val = tensor_get_float(loss, 0);
 
-        /* Pixel accuracy */
         float* pred_data = (float*)tensor_data_ptr(pred);
         int correct = 0;
         for (int i = 0; i < 32 * 32; i++) {

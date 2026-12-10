@@ -78,9 +78,7 @@ Tensor* cml_categorical_log_prob(Tensor* logits, Tensor* indices);
 Tensor* cml_categorical_entropy(Tensor* logits);
 
 /**
- * Gumbel-Softmax relaxed categorical sample over the last dimension.
- * Differentiable in @p logits; with @p hard the forward value is one-hot via a
- * straight-through estimator while gradients use the soft sample.
+ * Differentiable Gumbel-Softmax sample over the last dim; @p hard gives a straight-through one-hot.
  * @param logits (Tensor*) unnormalized log-probabilities [N, K]
  * @param tau (float) temperature (> 0)
  * @param hard (bool) straight-through one-hot forward if true
@@ -637,4 +635,4 @@ Tensor* cml_kl_divergence(CMLDistribution p, CMLDistribution q);
 }
 #endif
 
-#endif /* CML_NN_DISTRIBUTIONS_H */
+#endif

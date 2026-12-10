@@ -1,8 +1,3 @@
-/*
- * In-memory LRU kernel cache for compiled JIT kernels.
- * Uses FNV-1a hashing of IR structure and tensor shapes for lookup.
- */
-
 #ifndef CML_KERNEL_CACHE_H
 #define CML_KERNEL_CACHE_H
 
@@ -32,11 +27,11 @@ typedef enum CMLKernelBackend {
 } CMLKernelBackend;
 
 typedef struct CMLKernelEntry {
-    uint64_t hash; // FNV-1a hash of IR + shapes
+    uint64_t hash;
     CMLKernelBackend backend;
-    void* compiled;     // Compiled kernel (backend-specific)
-    uint64_t last_used; // Timestamp for LRU eviction
-    size_t memory_size; // Estimated memory usage of compiled kernel
+    void* compiled;
+    uint64_t last_used;
+    size_t memory_size;
 
     int num_ops;
     int num_inputs;
@@ -100,4 +95,4 @@ CMLKernelCache* cml_kernel_cache_get_default(void);
 }
 #endif
 
-#endif // CML_KERNEL_CACHE_H
+#endif

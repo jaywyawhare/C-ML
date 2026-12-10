@@ -1,5 +1,3 @@
-/* Robust statistics (MAD, trimmed mean, SEM, rankdata, winsorize), checked against SciPy
- * (scipy.stats.median_abs_deviation/trim_mean/sem/rankdata, scipy.stats.mstats.winsorize). */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"

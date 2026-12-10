@@ -3,7 +3,7 @@
 
 #define INPUT_SIZE  1
 #define HIDDEN_SIZE 16
-#define SEQ_LEN     4   /* 4 features = 4 timesteps */
+#define SEQ_LEN     4
 
 int main(void) {
     cml_init();

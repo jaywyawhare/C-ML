@@ -1,18 +1,3 @@
-/* Numeric validation of the PTX codegen, without a GPU.
- *
- * `test_ptx_codegen.c` checks that the emitted PTX *text* mentions the right
- * instructions. That catches a missing op but not a wrong one: a kernel that
- * reads the wrong register, swaps two operands, or picks the wrong rounding mode
- * emits perfectly plausible text. Confirming the numbers needed an NVIDIA GPU,
- * and CI has none, so numeric validation of the codegen needed hardware and
- * stayed an open item.
- *
- * It does not, for this class of kernel. The emitted elementwise kernels are
- * straight-line scalar f32 with a bounds guard, so tests/ptx_interp.h executes
- * them on the host and this suite compares the result against the same reference
- * the CPU path computes. A GPU is still required to validate the *driver* path
- * (NVRTC, module load, launch); that is a different claim and stays open.
- */
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -25,7 +10,7 @@
 #include "ptx_interp.h"
 #include "test_harness.h"
 
-#define N 37 /* deliberately not a multiple of the block size */
+#define N 37
 #define BLOCK 8
 #define TOL 2e-5f
 
@@ -39,8 +24,6 @@ static bool close_enough(float got, float want) {
     float denom = fmaxf(1.0f, fmaxf(fabsf(got), fabsf(want)));
     return fabsf(got - want) / denom <= TOL;
 }
-
-/* ---- unary ops ----------------------------------------------------------- */
 
 typedef struct {
     UOpType op;
@@ -82,10 +65,10 @@ static float r_hardswish(float x) { return x * r_hard_sigmoid(x); }
  * @return (float)
  */
 static float r_gelu(float x) {
-    const float k = 0.7978845608028654f; /* sqrt(2/pi) */
+    const float k = 0.7978845608028654f;
     return 0.5f * x * (1.0f + tanhf(k * (x + 0.044715f * x * x * x)));
 }
-static float r_round(float x) { return rintf(x); } /* ties-to-even, like cvt.rni */
+static float r_round(float x) { return rintf(x); }
 static float r_log10(float x) { return log10f(x); }
 static float r_sinh(float x) { return sinhf(x); }
 static float r_cosh(float x) { return coshf(x); }
@@ -131,8 +114,6 @@ static const UnaryCase UNARY[] = {
     {UOP_ATANH, "atanh", r_atanh, -0.9f, 0.9f},
 };
 
-/* ---- binary ops ---------------------------------------------------------- */
-
 typedef struct {
     UOpType op;
     const char* name;
@@ -159,8 +140,6 @@ static const BinaryCase BINARY[] = {
     {UOP_CMPGE, "cmpge", r_cmpge}, {UOP_CMPEQ, "cmpeq", r_cmpeq}, {UOP_CMPNE, "cmpne", r_cmpne},
 };
 
-/* ---- drivers ------------------------------------------------------------- */
-
 static int run_unary(const UnaryCase* c) {
     char* ptx = cml_ptx_gen_unary(g_cg, c->op, "k");
     if (!ptx) {
@@ -171,7 +150,7 @@ static int run_unary(const UnaryCase* c) {
     float in[N], out[N];
     for (int i = 0; i < N; i++) {
         in[i]  = c->lo + (c->hi - c->lo) * ((float)i + 0.5f) / (float)N;
-        out[i] = -12345.0f; /* poison: an unwritten element must be caught */
+        out[i] = -12345.0f;
     }
 
     PtxiState st;
@@ -204,8 +183,7 @@ static int run_binary(const BinaryCase* c) {
 
     float a[N], b[N], out[N];
     for (int i = 0; i < N; i++) {
-        a[i] = -2.0f + 4.0f * ((float)i + 0.5f) / (float)N;
-        /* every third element equal, so the equality comparisons see both sides */
+        a[i]   = -2.0f + 4.0f * ((float)i + 0.5f) / (float)N;
         b[i]   = (i % 3 == 0) ? a[i] : (2.5f - 3.0f * ((float)i + 0.25f) / (float)N);
         out[i] = -12345.0f;
     }
@@ -260,10 +238,7 @@ static int test_fill_value(void) {
 }
 
 /**
- * The guard must leave elements past n untouched: grid*block > n here (40 > 37),
- * so a missing or inverted `setp.ge.u32` bounds check would scribble past the
- * end -- which on a real GPU is a memory fault, and is exactly the kind of bug
- * text inspection cannot see.
+ * The PTX bounds guard leaves elements past n untouched.
  * @return (int)
  */
 static int test_bounds_guard(void) {
@@ -271,7 +246,7 @@ static int test_bounds_guard(void) {
     if (!ptx)
         return 0;
 
-    const int over = N + BLOCK; /* room for the tail threads to misbehave into */
+    const int over = N + BLOCK;
     float in[N + BLOCK], out[N + BLOCK];
     for (int i = 0; i < over; i++) {
         in[i]  = 1.0f;
@@ -280,8 +255,6 @@ static int test_bounds_guard(void) {
 
     PtxiState st;
     memset(&st, 0, sizeof(st));
-    /* Buffers are declared oversized so an out-of-range store is observable as a
-     * changed value rather than an interpreter error. */
     ptxi_add_buffer(&st, "in", in, (size_t)over);
     ptxi_add_buffer(&st, "out", out, (size_t)over);
 

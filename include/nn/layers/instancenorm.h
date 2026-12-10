@@ -25,4 +25,4 @@ InstanceNorm2d* nn_instancenorm2d(int num_features, float eps, bool affine, DTyp
 }
 #endif
 
-#endif // CML_NN_LAYERS_INSTANCENORM_H
+#endif

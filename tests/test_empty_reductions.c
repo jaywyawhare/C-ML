@@ -1,16 +1,3 @@
-/* Reductions over an empty tensor must return the reduction's identity.
- *
- * An empty tensor has no data pointer, so every reduction kernel bailed on
- * `!in1_data`; that failure was swallowed and the zero-filled output buffer was
- * handed back as the result. Every reduction therefore answered 0 --
- * prod([]) was 0 rather than 1, all([]) was 0 rather than 1 (it is vacuously
- * true), logsumexp([]) was 0 rather than -inf, and max([]) claimed a maximum of
- * 0 for a tensor with no elements.
- *
- * Reductions with no identity (max/min/argmax/argmin) must fail rather than
- * invent a value -- inventing one is exactly what produced the bug.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include "core/error_stack.h"
@@ -79,14 +66,13 @@ int main(void) {
     expect_rejected("max_reduce", uop_max_reduce(empty_tensor(), NULL));
     expect_rejected("min_reduce", uop_min_reduce(empty_tensor(), NULL));
 
-    /* Non-empty reductions must be unaffected. */
     {
         TensorConfig c = {
             .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
         int shape[1] = {3};
         Tensor* t    = tensor_zeros(shape, 1, &c);
         for (int i = 0; i < 3; i++)
-            tensor_set_float(t, i, (float)(i + 2)); /* 2,3,4 */
+            tensor_set_float(t, i, (float)(i + 2));
         expect_value("prod(2,3,4)", uop_prod(t, NULL), 24.0);
     }
 

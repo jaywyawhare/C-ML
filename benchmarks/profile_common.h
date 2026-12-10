@@ -1,9 +1,5 @@
 /**
- * Shared scaffolding for the profile_*.c harnesses.
- *
- * Each harness isolates a different source of overhead, but they all measure
- * against the same raw-BLAS reference implementations -- and they must use the
- * *same* ones, or their numbers cannot be read side by side.
+ * Shared raw-BLAS reference implementations for the profile_*.c harnesses.
  */
 #ifndef CML_PROFILE_COMMON_H
 #define CML_PROFILE_COMMON_H
@@ -16,11 +12,6 @@
 
 #include <stdio.h>
 
-/* One MLP forward pass -- Linear -> ReLU -> Linear -- written straight against
- * BLAS with no tensors, graph or dispatch. This is the floor every framework
- * path in these harnesses is measured against, so it has to be the identical
- * arithmetic in each of them; that is why it lives here rather than being
- * spelled out at each timing site. */
 static inline void raw_blas_mlp_forward(CMLBlasContext* blas, const float* X, const float* W1,
                                         const float* B1, float* H, const float* W2,
                                         const float* B2, float* OUT, int batch, int in_f, int hid,
@@ -37,12 +28,6 @@ static inline void raw_blas_mlp_forward(CMLBlasContext* blas, const float* X, co
             OUT[r * out_f + c] += B2[c];
 }
 
-/* Lower image `b` of the batch into `col` so a plain sgemm computes the
- * convolution. Split out from the full pass below because the detailed
- * profiler times this half on its own.
- *
- * Each (channel, kernel-row, kernel-col) patch row is a strided run of whole
- * output rows, so it copies row-at-a-time rather than element-at-a-time. */
 static inline void raw_im2col(const float* input, float* col, int b, int ic, int ih, int iw, int oh,
                               int ow, int kh, int kw) {
     const int col_w = oh * ow;
@@ -57,9 +42,6 @@ static inline void raw_im2col(const float* input, float* col, int b, int ic, int
             }
 }
 
-/* One conv2d forward pass over the batch as im2col + sgemm -- the raw-BLAS
- * counterpart to raw_blas_mlp_forward, and for the same reason. Pass `bias`
- * NULL to time the convolution alone. */
 static inline void raw_blas_conv2d_forward(CMLBlasContext* blas, const float* input,
                                            const float* weight, const float* bias, float* col,
                                            float* output, int cb, int ic, int ih, int iw, int oc,
@@ -80,4 +62,4 @@ static inline void raw_blas_conv2d_forward(CMLBlasContext* blas, const float* in
     }
 }
 
-#endif /* CML_PROFILE_COMMON_H */
+#endif

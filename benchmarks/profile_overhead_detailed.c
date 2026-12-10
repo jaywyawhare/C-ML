@@ -15,7 +15,6 @@ int main(void) {
 
     int iters = 200;
 
-    /* ═══ 1. GEMM 512 overhead breakdown ═══ */
     printf("=== GEMM 512x512 Overhead Breakdown (%d iters) ===\n\n", iters);
     {
         int N = 512;
@@ -25,17 +24,14 @@ int main(void) {
         fill_random(A, N * N);
         fill_random(B, N * N);
 
-        /* Warmup */
         for (int i = 0; i < 5; i++)
             cml_blas_sgemm(blas, A, B, C, N, N, N, 1.0f, 0.0f);
 
-        /* 1a. Raw BLAS only */
         double t0 = now();
         for (int i = 0; i < iters; i++)
             cml_blas_sgemm(blas, A, B, C, N, N, N, 1.0f, 0.0f);
         double raw_blas = (now() - t0) / iters * 1e3;
 
-        /* 1b. CML tensor_matmul (IR path) with reset */
         int shape[] = {N, N};
         TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .device = DEVICE_CPU,
                             .has_dtype = true, .has_device = true};
@@ -55,7 +51,6 @@ int main(void) {
         }
         double cml_ir = (now() - t0) / iters * 1e3;
 
-        /* 1c. Isolate: IR create only (no execute) */
         t0 = now();
         for (int i = 0; i < iters; i++) {
             Tensor* tC = cml_matmul(tA, tB);
@@ -64,7 +59,6 @@ int main(void) {
         }
         double ir_create = (now() - t0) / iters * 1e3;
 
-        /* 1d. CML without reset (accumulating graph) - just 20 iters to show effect */
         for (int i = 0; i < 5; i++) {
             Tensor* tC = cml_matmul(tA, tB);
             (void)tensor_data_ptr(tC);
@@ -88,7 +82,6 @@ int main(void) {
         cml_free(A); cml_free(B); cml_free(C);
     }
 
-    /* ═══ 2. Fused 512: mm+bias+relu ═══ */
     printf("=== Fused 512 (mm+bias+relu) Overhead Breakdown ===\n\n");
     {
         int N = 512;
@@ -103,7 +96,6 @@ int main(void) {
         for (int i = 0; i < 5; i++)
             cml_blas_sgemm(blas, A, B, C, N, N, N, 1.0f, 0.0f);
 
-        /* 2a. Raw BLAS + manual bias + relu */
         double t0 = now();
         for (int i = 0; i < iters; i++) {
             cml_blas_sgemm(blas, A, B, C, N, N, N, 1.0f, 0.0f);
@@ -115,7 +107,6 @@ int main(void) {
         }
         double raw = (now() - t0) / iters * 1e3;
 
-        /* 2b. CML fused with reset */
         int mat_shape[] = {N, N};
         int bias_shape[] = {1, N};
         TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .device = DEVICE_CPU,
@@ -151,12 +142,10 @@ int main(void) {
         cml_free(a_cpy); cml_free(b_cpy); cml_free(bi_cpy);
     }
 
-    /* ═══ 3. MLP forward ═══ */
     printf("=== MLP Forward (64x784->128->10) Overhead Breakdown ===\n\n");
     {
         int batch = 64, in_f = 784, hid = 128, out_f = 10;
 
-        /* 3a. Raw BLAS MLP */
         float* X   = cml_malloc(sizeof(float) * batch * in_f);
         float* W1  = cml_malloc(sizeof(float) * hid * in_f);
         float* B1  = cml_malloc(sizeof(float) * hid);
@@ -182,7 +171,6 @@ int main(void) {
         }
         double raw_mlp = (now() - t0) / iters * 1e3;
 
-        /* 3b. CML MLP forward */
         int x_shape[] = {batch, in_f};
         TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .device = DEVICE_CPU,
                             .has_dtype = true, .has_device = true};
@@ -200,7 +188,6 @@ int main(void) {
             cml_reset_ir_context();
         }
 
-        /* Time total */
         t0 = now();
         for (int i = 0; i < iters; i++) {
             Tensor* out = cml_nn_sequential_forward(model, tX);
@@ -209,7 +196,6 @@ int main(void) {
         }
         double cml_mlp = (now() - t0) / iters * 1e3;
 
-        /* Time IR creation only (no execution) */
         t0 = now();
         for (int i = 0; i < iters; i++) {
             Tensor* out = cml_nn_sequential_forward(model, tX);
@@ -218,7 +204,6 @@ int main(void) {
         }
         double ir_only = (now() - t0) / iters * 1e3;
 
-        /* Time reset only */
         {
             Tensor* out = cml_nn_sequential_forward(model, tX);
             (void)tensor_data_ptr(out);
@@ -241,13 +226,11 @@ int main(void) {
         module_free((Module*)model);
     }
 
-    /* ═══ 4. Memory allocation overhead test ═══ */
     printf("=== Memory Allocation Overhead ===\n\n");
     {
         int N = 512;
         int alloc_iters = 10000;
 
-        /* calloc + free */
         double t0 = now();
         for (int i = 0; i < alloc_iters; i++) {
             float* p = cml_calloc(N * N, sizeof(float));
@@ -255,7 +238,6 @@ int main(void) {
         }
         double alloc_time = (now() - t0) / alloc_iters * 1e3;
 
-        /* malloc + memset + free */
         t0 = now();
         for (int i = 0; i < alloc_iters; i++) {
             float* p = cml_malloc(N * N * sizeof(float));
@@ -268,7 +250,6 @@ int main(void) {
         printf("  malloc+memset+free:     %8.4f ms\n\n", malloc_time);
     }
 
-    /* ═══ 5. Conv2d breakdown ═══ */
     printf("=== Conv2d (8x3x32x32 -> 16x30x30) Breakdown ===\n\n");
     {
         int cb = 8, ic = 3, ih = 32, iw = 32, oc = 16, kh = 3, kw = 3;
@@ -283,19 +264,16 @@ int main(void) {
         fill_random(input, cb * ic * ih * iw);
         fill_random(weight, oc * col_h);
 
-        /* Warmup */
         for (int i = 0; i < 5; i++)
             raw_blas_conv2d_forward(blas, input, weight, NULL, col, output,
                                     cb, ic, ih, iw, oc, oh, ow, kh, kw);
 
-        /* Time im2col only */
         double t0 = now();
         for (int i = 0; i < iters; i++)
             for (int b = 0; b < cb; b++)
                 raw_im2col(input, col, b, ic, ih, iw, oh, ow, kh, kw);
         double im2col_time = (now() - t0) / iters * 1e3;
 
-        /* Time sgemm only */
         t0 = now();
         for (int i = 0; i < iters; i++) {
             for (int b = 0; b < cb; b++) {
@@ -305,14 +283,12 @@ int main(void) {
         }
         double sgemm_time = (now() - t0) / iters * 1e3;
 
-        /* Time full raw conv */
         t0 = now();
         for (int i = 0; i < iters; i++)
             raw_blas_conv2d_forward(blas, input, weight, NULL, col, output,
                                     cb, ic, ih, iw, oc, oh, ow, kh, kw);
         double raw_conv = (now() - t0) / iters * 1e3;
 
-        /* CML Conv2d */
         int x_shape[] = {cb, ic, ih, iw};
         TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .device = DEVICE_CPU,
                             .has_dtype = true, .has_device = true};
@@ -343,10 +319,8 @@ int main(void) {
         module_free((Module*)conv);
     }
 
-    /* ═══ 6. Thread count check ═══ */
     printf("=== OpenBLAS Thread Info ===\n");
     {
-        /* Try to detect thread count via library name */
         const char* name = cml_blas_get_library_name(blas);
         printf("  BLAS library: %s\n", name ? name : "unknown");
         const char* omp = getenv("OMP_NUM_THREADS");

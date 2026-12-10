@@ -21,8 +21,8 @@ typedef struct {
     int num_ranges;
     int range_ids[8];
     size_t strides[8];
-    int64_t sstrides[8]; /* signed strides for movement (flip/shrink) */
-    int64_t offset;      /* base offset into the indexed buffer */
+    int64_t sstrides[8];
+    int64_t offset;
 } IndexInfo;
 
 typedef struct RangeNode {
@@ -51,24 +51,21 @@ void range_program_print(const RangeProgram* prog);
 int cml_rangeify(CMLGraph_t graph);
 
 /**
- * Execute a movement node via a RANGE-indexed loop over the output, gathering
- * from a contiguous float32 input. Returns 1 if it handled the node (result
- * written to node->output->data), 0 otherwise.
+ * Execute a movement node via a RANGE loop over a contiguous float32 input; returns 1 if handled.
  * @param node struct IRNode*
  * @return int
  */
 int cml_rangeify_exec_movement(struct IRNode* node);
 
 typedef enum {
-    RG_SUMMAND_CONST,  /* summand is the constant arg          */
-    RG_SUMMAND_LINEAR, /* summand is the loop index i          */
-    RG_SUMMAND_GATE,   /* summand is 1 when lo_g <= i < hi_g    */
+    RG_SUMMAND_CONST,
+    RG_SUMMAND_LINEAR,
+    RG_SUMMAND_GATE,
 } RangeSummandKind;
 
 /**
- * Closed-form sum of a simple summand over the range [start, end) -- the
- * reduce-collapse ("arange elimination") that replaces an explicit reduction
- * loop with its symbolic result. Returns 1 and writes *out when collapsible.
+ * Closed-form sum of a simple summand over [start, end); returns 1 and writes *out when
+ * collapsible.
  * @param start int64_t
  * @param end int64_t
  * @param kind RangeSummandKind

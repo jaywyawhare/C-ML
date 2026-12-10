@@ -40,14 +40,11 @@ static void test_signal_record_and_wait(void) {
     CMLHCQSignal* signal = cml_hcq_signal_create(CML_HCQ_CPU);
     REQUIRE(signal != NULL);
 
-    /* Record signal on queue */
     int ret = cml_hcq_signal_record(queue, signal);
     REQUIRE(ret == 0);
 
-    /* For CPU backend, signal should be immediately signaled */
     REQUIRE(signal->signaled == true);
 
-    /* Wait for signal on CPU (should return immediately) */
     ret = cml_hcq_signal_wait_cpu(signal, 1000);
     REQUIRE(ret == 0);
 
@@ -62,7 +59,6 @@ static void test_queue_synchronize(void) {
     CMLHCQQueue* queue = cml_hcq_queue_create(CML_HCQ_CPU);
     REQUIRE(queue != NULL);
 
-    /* Synchronize should be a no-op for CPU and return 0 */
     int ret = cml_hcq_queue_synchronize(queue);
     REQUIRE(ret == 0);
 
@@ -79,7 +75,6 @@ static void test_queue_wait_signal(void) {
     CMLHCQSignal* signal = cml_hcq_signal_create(CML_HCQ_CPU);
     REQUIRE(signal != NULL);
 
-    /* Queue wait on signal */
     int ret = cml_hcq_queue_wait(queue, signal);
     REQUIRE(ret == 0);
 
@@ -121,7 +116,6 @@ static void test_pipeline_add_stages(void) {
 
     printf(" PASS\n");
 
-    /* Test execute and synchronize */
     printf("  test_pipeline_execute_sync...");
     ret = cml_hcq_pipeline_execute(pipeline);
     REQUIRE(ret == 0);
@@ -131,8 +125,6 @@ static void test_pipeline_add_stages(void) {
 
     printf(" PASS\n");
 
-    /* Cleanup: pipeline destroy should handle its internal state,
-       but we still need to free the queues we created */
     cml_hcq_pipeline_destroy(pipeline);
     cml_hcq_queue_destroy(q1);
     cml_hcq_queue_destroy(q2);

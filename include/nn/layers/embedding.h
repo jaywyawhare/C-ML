@@ -11,8 +11,8 @@ typedef struct Embedding {
     Module base;
     int num_embeddings;
     int embedding_dim;
-    int padding_idx;   // -1 if no padding
-    Parameter* weight; // [num_embeddings, embedding_dim]
+    int padding_idx;
+    Parameter* weight;
 } Embedding;
 
 Embedding* nn_embedding(int num_embeddings, int embedding_dim, int padding_idx, DType dtype,
@@ -22,4 +22,4 @@ Embedding* nn_embedding(int num_embeddings, int embedding_dim, int padding_idx, 
 }
 #endif
 
-#endif // CML_NN_LAYERS_EMBEDDING_H
+#endif

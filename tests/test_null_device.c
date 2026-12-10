@@ -50,7 +50,7 @@ static int test_alloc(void) {
 static int test_alloc_memory_limit(void) {
     CMLNullDevice* dev = cml_null_device_create_with_spec(100, 1.0, 1.0);
     void* ptr1         = cml_null_device_alloc(dev, 50);
-    void* ptr2         = cml_null_device_alloc(dev, 60); /* Should fail: 50+60 > 100 */
+    void* ptr2         = cml_null_device_alloc(dev, 60);
     int ok             = (ptr1 != NULL) && (ptr2 == NULL);
     cml_null_device_free(dev);
     return ok;
@@ -100,18 +100,16 @@ static int test_reset_stats(void) {
 
 static int test_estimate_time_compute_bound(void) {
     CMLNullDevice* dev = cml_null_device_create_with_spec(16ULL * 1024 * 1024 * 1024, 900.0, 19.5);
-    /* High flops, low memory = compute bound */
-    double t = cml_null_device_estimate_time_ms(dev, (size_t)1e12, 1000);
-    int ok   = (t > 0);
+    double t           = cml_null_device_estimate_time_ms(dev, (size_t)1e12, 1000);
+    int ok             = (t > 0);
     cml_null_device_free(dev);
     return ok;
 }
 
 static int test_estimate_time_memory_bound(void) {
     CMLNullDevice* dev = cml_null_device_create_with_spec(16ULL * 1024 * 1024 * 1024, 900.0, 19.5);
-    /* Low flops, high memory = memory bound */
-    double t = cml_null_device_estimate_time_ms(dev, 100, (size_t)1e9);
-    int ok   = (t > 0);
+    double t           = cml_null_device_estimate_time_ms(dev, 100, (size_t)1e9);
+    int ok             = (t > 0);
     cml_null_device_free(dev);
     return ok;
 }

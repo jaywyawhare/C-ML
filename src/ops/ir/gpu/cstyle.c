@@ -118,9 +118,7 @@ int cml_cstyle_unary_apply(UOpType type, const char* a, char* out, size_t cap) {
 }
 
 /**
- * Binary elementwise op body over a[idx], b[idx], or NULL if unsupported.
- * Same-shape convenience over cml_cstyle_binary_apply; cached per op so the
- * returned pointer stays valid (the content is a deterministic constant).
+ * Same-shape binary op expression over a[idx], b[idx]; NULL if unsupported.
  * @param type (UOpType)
  * @return (const char*)
  */

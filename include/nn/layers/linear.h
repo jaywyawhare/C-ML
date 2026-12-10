@@ -8,16 +8,16 @@ extern "C" {
 #endif
 
 typedef struct Linear {
-    Module base; // Base module functionality
+    Module base;
 
-    int in_features;  // Number of input features
-    int out_features; // Number of output features
+    int in_features;
+    int out_features;
 
-    Parameter* weight; // Weight parameter matrix
-    Parameter* bias;   // Bias parameter vector
+    Parameter* weight;
+    Parameter* bias;
 
-    bool use_bias;         // Whether to use bias
-    bool transpose_weight; // Whether to transpose weight matrix
+    bool use_bias;
+    bool transpose_weight;
 } Linear;
 
 Linear* nn_linear(int in_features, int out_features, DType dtype, DeviceType device, bool use_bias);
@@ -48,4 +48,4 @@ bool linear_get_use_bias(Linear* linear);
 }
 #endif
 
-#endif // CML_NN_LAYERS_LINEAR_H
+#endif

@@ -1,4 +1,3 @@
-/* Signal round 3 (periodogram, FFT resample), checked against scipy.signal.periodogram/resample. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -11,7 +10,6 @@ static float at(Tensor* t, int i) {
 }
 
 static int test_periodogram(void) {
-    /* period-4 signal -> one-sided PSD concentrates at bin 2 (f=0.25): scipy gives [0,0,4,0,0]. */
     float x[] = {1, 2, 1, 0, 1, 2, 1, 0};
     float e[] = {0, 0, 4, 0, 0};
     Tensor* X = cml_tensor_1d(x, 8);
@@ -25,7 +23,6 @@ static int test_periodogram(void) {
 }
 
 static int test_resample(void) {
-    /* scipy.signal.resample([1,2,3,4], 8). */
     float x[] = {1, 2, 3, 4};
     float e[] = {1.0f, 1.085786f, 2.0f, 2.5f, 3.0f, 3.914214f, 4.0f, 2.5f};
     Tensor* X = cml_tensor_1d(x, 4);

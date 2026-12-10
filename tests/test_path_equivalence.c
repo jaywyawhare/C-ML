@@ -1,23 +1,3 @@
-/* The same graph must produce the same numbers on every execution path.
- *
- * C-ML computes a given graph several different ways depending on runtime
- * flags: the per-node LLVM JIT, the CPU interpreter, the fused-elementwise
- * kernel, Winograd or direct convolution, and so on. Each is a separate
- * implementation of the same semantics, and they drifted apart silently -- the
- * JIT indexed broadcast operands with `i % numel` while the interpreter used a
- * shape-aware map, so `[2,3] op [2,1]` (the shape at the centre of layernorm
- * and softmax) mixed rows together only when the JIT was enabled, which is the
- * default. Both paths individually "worked"; only comparing them exposed it.
- *
- * This test runs one battery under each configuration and requires identical
- * output. Flags are read once per process, so it re-executes itself rather than
- * trying to switch them in-process.
- *
- * Any mismatch is a real bug in one of the paths -- the battery is built from
- * exactly representable values so that legitimate float reassociation cannot
- * account for a difference.
- */
-
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -62,11 +42,10 @@ static void emit(const char* name, Tensor* r) {
 }
 
 static void run_battery(void) {
-    const int m[2]   = {4, 6};
-    const int row[1] = {6};
-    const int col[2] = {4, 1};
-    const int sq[2]  = {5, 5};
-    /* large enough to cross the SIMD and threadpool thresholds */
+    const int m[2]    = {4, 6};
+    const int row[1]  = {6};
+    const int col[2]  = {4, 1};
+    const int sq[2]   = {5, 5};
     const int big[2]  = {256, 128};
     const int bigc[2] = {256, 1};
 
@@ -116,7 +95,6 @@ static void run_battery(void) {
     }
 }
 
-/* Configurations that select genuinely different implementations. */
 static const char* CONFIGS[] = {
     "JIT=0",
     "DISABLE_JIT=1",
@@ -131,7 +109,6 @@ static const char* CONFIGS[] = {
 };
 #define NUM_CONFIGS ((int)(sizeof(CONFIGS) / sizeof(CONFIGS[0])))
 
-/* Path of this binary, from argv[0]: /proc/self/exe is Linux-only. */
 static const char* g_self;
 
 /**
@@ -208,7 +185,6 @@ int main(int argc, char** argv) {
             failures++;
         } else if (strcmp(base, got) != 0) {
             printf("  %-20s DIFFERS from the default path\n", CONFIGS[i]);
-            /* first differing line, for diagnosis */
             const char *a = base, *b = got;
             while (*a && *b) {
                 const char* ae = strchr(a, '\n');

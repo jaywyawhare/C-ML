@@ -43,4 +43,4 @@ int cml_usb3_gpu_scsi_cmd(CMLUSB3GPU* dev, const uint8_t* cdb, int cdb_len, void
 }
 #endif
 
-#endif /* CML_BACKEND_USB3_GPU_H */
+#endif

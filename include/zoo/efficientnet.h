@@ -49,4 +49,4 @@ Module* cml_zoo_efficientnet_b7(const EfficientNetConfig* config);
 }
 #endif
 
-#endif /* CML_ZOO_EFFICIENTNET_H */
+#endif

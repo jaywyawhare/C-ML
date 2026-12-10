@@ -1,5 +1,3 @@
-/* k-means clustering, checked on two well-separated clusters: the split, centroids and inertia
- * match sklearn.cluster.KMeans on the same data. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -18,10 +16,8 @@ static int test_kmeans(void) {
     int ok         = r.centroids && r.labels;
     int l0         = (int)at(r.labels, 0);
     int l3         = (int)at(r.labels, 3);
-    /* first three points cluster together, last three together, and the two groups differ. */
-    ok = ok && (int)at(r.labels, 1) == l0 && (int)at(r.labels, 2) == l0 &&
+    ok             = ok && (int)at(r.labels, 1) == l0 && (int)at(r.labels, 2) == l0 &&
          (int)at(r.labels, 4) == l3 && (int)at(r.labels, 5) == l3 && l0 != l3;
-    /* centroid of the first cluster ~ mean of cluster A, inertia is small. */
     ok = ok && fabsf(at(r.centroids, l0 * 2 + 0) - 0.033333f) < 1e-3f &&
          fabsf(at(r.centroids, l0 * 2 + 1) - 0.1f) < 1e-3f &&
          fabsf(at(r.centroids, l3 * 2 + 0) - 5.0f) < 1e-3f &&

@@ -1,5 +1,3 @@
-
-
 #ifndef CML_OPS_IR_VIZ_SERVER_H
 #define CML_OPS_IR_VIZ_SERVER_H
 

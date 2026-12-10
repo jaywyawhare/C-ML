@@ -29,4 +29,4 @@ BERTConfig cml_zoo_bert_config_large(void);
 }
 #endif
 
-#endif /* CML_ZOO_BERT_H */
+#endif

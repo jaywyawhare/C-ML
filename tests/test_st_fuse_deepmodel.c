@@ -1,11 +1,3 @@
-/* Direct per-model correctness-with-fusion check on a real deep model: a
- * six-layer ShuffleNet-style stack (each layer: reshape->transpose->reshape
- * channel shuffle + relu + bias), which fires movement fusion many times. The
- * model output is (1) checked against an independent plain-C reference that
- * composes the shuffle index map, relu and bias through all six layers, and
- * (2) printed in full so the same binary run with CML_ST_FUSE=0 can be diffed
- * against the fused run - a direct numeric fused-vs-non-fused comparison, not a
- * pass/fail parity. The hit counter must reach at least one per layer. */
 #include "cml.h"
 #include "tensor/tensor.h"
 #include "test_harness.h"
@@ -62,7 +54,6 @@ static int test_deep_shufflenet(void) {
         got[i] = tensor_get_float(cur, (size_t)i);
     long fired = cml_st_fuse_hits - h0;
 
-    /* independent reference: apply shuffle(GROUPS[l]) + relu + bias per layer */
     float ref[N * C], nxt[N * C];
     for (int i = 0; i < N * C; i++)
         ref[i] = xd[i];
@@ -74,7 +65,6 @@ static int test_deep_shufflenet(void) {
             ref[i] = nxt[i];
     }
 
-    /* correctness always; firing asserted only when fusion is enabled (default) */
     const char* fe = getenv("CML_ST_FUSE");
     int fusion_on  = !(fe && fe[0] == '0');
     int ok         = (!fusion_on || fired >= LAYERS);
@@ -82,7 +72,6 @@ static int test_deep_shufflenet(void) {
         if (got[i] != ref[i])
             ok = 0;
 
-    /* print the full output for an external fused-vs-non-fused diff */
     printf("DEEP_OUTPUT:");
     for (int i = 0; i < N * C; i++)
         printf(" %.6f", got[i]);

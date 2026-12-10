@@ -12,23 +12,18 @@ static void test_select_config_basic(void) {
     WMMAConfig config;
     memset(&config, 0, sizeof(config));
 
-    /* Standard matmul dimensions */
     int ret = cml_wmma_select_config(256, 256, 256, &config);
     if (!cml_wmma_available()) {
-        /* Stub contract: without a Tensor Core device the API must fail
-         * loudly, not fake a config. */
         REQUIRE(ret == -1);
         printf(" PASS (stub contract: select_config == -1)\n");
         return;
     }
     REQUIRE(ret == 0);
 
-    /* Config should have valid fragment dimensions */
     REQUIRE(config.M > 0);
     REQUIRE(config.N > 0);
     REQUIRE(config.K > 0);
 
-    /* Block dimensions should be positive */
     REQUIRE(config.block_m > 0);
     REQUIRE(config.block_n > 0);
     REQUIRE(config.block_k > 0);
@@ -42,7 +37,6 @@ static void test_select_config_small(void) {
     WMMAConfig config;
     memset(&config, 0, sizeof(config));
 
-    /* Small matmul that fits in a single fragment */
     int ret = cml_wmma_select_config(16, 16, 16, &config);
     if (!cml_wmma_available()) {
         REQUIRE(ret == -1);
@@ -64,7 +58,6 @@ static void test_select_config_rectangular(void) {
     WMMAConfig config;
     memset(&config, 0, sizeof(config));
 
-    /* Rectangular matrix dimensions */
     int ret = cml_wmma_select_config(512, 128, 256, &config);
     if (!cml_wmma_available()) {
         REQUIRE(ret == -1);
@@ -87,7 +80,7 @@ static void test_generate_kernel(void) {
 
     if (!cml_wmma_available()) {
         char* stub_src = cml_wmma_generate_kernel(&config, 256, 256, 256);
-        REQUIRE(stub_src == NULL); /* stub contract: no fake kernel source */
+        REQUIRE(stub_src == NULL);
         printf(" PASS (stub contract: generate_kernel == NULL)\n");
         return;
     }
@@ -99,7 +92,6 @@ static void test_generate_kernel(void) {
     REQUIRE(kernel_src != NULL);
     REQUIRE(strlen(kernel_src) > 0);
 
-    /* The kernel source should contain "wmma" references */
     REQUIRE(strstr(kernel_src, "wmma") != NULL);
 
     printf(" (generated %zu bytes) ", strlen(kernel_src));
@@ -158,29 +150,22 @@ static void test_wmma_matmul_if_available(void) {
     printf("  test_wmma_matmul_if_available...");
 
     if (!cml_wmma_available()) {
-        /* Stub contract: matmul must refuse rather than fake success. */
         float a[4] = {0}, b[4] = {0}, c[4] = {0};
         REQUIRE(cml_wmma_matmul(a, b, c, 2, 2, 2) == -1);
         printf(" PASS (stub contract: matmul == -1)\n");
         return;
     }
 
-    /* If WMMA is available, test a small matmul
-     * A is [16, 16] fp16, B is [16, 16] fp16, C is [16, 16] fp32
-     * We would need device memory, so this test is only run on capable hardware.
-     */
     int M = 16, N = 16, K = 16;
-    size_t fp16_size = M * K * 2; /* 2 bytes per fp16 */
-    size_t fp32_size = M * N * 4; /* 4 bytes per fp32 */
+    size_t fp16_size = M * K * 2;
+    size_t fp32_size = M * N * 4;
 
-    /* Allocate host buffers (simplified: using calloc for zero-init) */
     void* A = cml_calloc(1, fp16_size);
     void* B = cml_calloc(1, fp16_size);
     void* C = cml_calloc(1, fp32_size);
     REQUIRE(A != NULL && B != NULL && C != NULL);
 
     int ret = cml_wmma_matmul(A, B, C, M, N, K);
-    /* Zero matrices multiplied should give zero result */
     REQUIRE(ret == 0);
 
     float* C_fp32 = (float*)C;

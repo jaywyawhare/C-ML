@@ -1,13 +1,8 @@
 #ifndef CML_TORCH_COMPAT_H
 #define CML_TORCH_COMPAT_H
 
-/*
- * Legacy macro aliases for the PyTorch-like C API.
- * Prefer including "torch/torch_c.h" directly for new code.
- */
 #include "torch/torch_c.h"
 
-/* Backward-compatible macro aliases (deprecated - use torch_* functions). */
 #define torch_tensor_create tensor_empty
 #define torch_from_numpy tensor_from_data
 #define torch_where tensor_where
@@ -26,7 +21,6 @@
 #define torch_optim_SGD cml_optim_sgd
 #define torch_optim_AdamW cml_optim_adamw
 
-/* Deprecated CUDA-only alias. Prefer torch_cuda_device_count() from torch_c.h. */
 #define torch_device_count device_cuda_get_count
 
-#endif /* CML_TORCH_COMPAT_H */
+#endif

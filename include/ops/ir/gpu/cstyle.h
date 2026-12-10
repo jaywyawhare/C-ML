@@ -8,12 +8,6 @@
 extern "C" {
 #endif
 
-/* Shared C-like kernel expression table for the cstyle renderer family (Metal,
- * OpenCL, CUDA). The elementwise op bodies -- a[idx]+b[idx], exp(a[idx]),
- * fabs(a[idx]) ... -- are identical across these languages, so each backend
- * reads them from here instead of carrying its own copy. Comparisons use a
- * C-style cast, which is valid in both C (OpenCL) and C++ (Metal MSL). */
-
 /**
  * @brief Binary elementwise op body over a[idx], b[idx], or NULL if unsupported.
  * @param type UOpType
@@ -29,10 +23,7 @@ const char* cml_cstyle_binary_expr(UOpType type);
 const char* cml_cstyle_unary_expr(UOpType type);
 
 /**
- * @brief Apply a binary op to two operand EXPRESSIONS (any indexing), into @p out.
- * The single source of the C-like op table: a backend passes whatever operand
- * strings it indexes with (e.g. OpenCL's broadcast `a[sa?(i%sa):i]`), so the
- * op mapping is shared without baking in a fixed `[idx]` access.
+ * @brief Apply a binary op to two operand expressions, writing the result into @p out.
  * @param type UOpType binary op
  * @param a const char* left operand expression
  * @param b const char* right operand expression

@@ -29,21 +29,18 @@ void cml_dist_free_backend(DistCommOps* ops, void* backend_ctx) {
 DistCommOps* cml_dist_auto_select_backend(void) {
     DistCommOps* ops = NULL;
 
-    /* Try NCCL first (best GPU performance) */
     ops = cml_dist_create_nccl_backend();
     if (ops) {
         LOG_INFO("Auto-selected NCCL backend");
         return ops;
     }
 
-    /* Try MPI (widely available, CPU/GPU) */
     ops = cml_dist_create_mpi_backend();
     if (ops) {
         LOG_INFO("Auto-selected MPI backend");
         return ops;
     }
 
-    /* Fall back to Gloo (pure CPU, always available) */
     ops = cml_dist_create_gloo_backend();
     if (ops) {
         LOG_INFO("Auto-selected Gloo backend");

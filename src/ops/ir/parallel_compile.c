@@ -7,7 +7,7 @@
 typedef struct {
     CMLKernelCompileFn fn;
     void* user;
-    atomic_int status; /* first non-zero compile status seen */
+    atomic_int status;
 } CompileBatch;
 
 /**
@@ -23,7 +23,6 @@ static void compile_range(void* data, size_t start, size_t end) {
         int rc = b->fn((int)i, b->user);
         if (rc != 0) {
             int expected = 0;
-            /* Keep the first failure; ignore later ones. */
             atomic_compare_exchange_strong(&b->status, &expected, rc);
         }
     }

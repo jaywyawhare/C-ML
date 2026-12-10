@@ -1,5 +1,3 @@
-/* Distance and similarity (cosine, euclidean, manhattan, pairwise cdist), checked against
- * scipy.spatial.distance. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -24,7 +22,6 @@ static int test_vector_distances(void) {
 }
 
 static int test_cdist(void) {
-    /* scipy.cdist -> [[0,3,4],[sqrt2, sqrt5, sqrt10]]. */
     float a[] = {0, 0, 1, 1};
     float b[] = {0, 0, 0, 3, 4, 0};
     Tensor* A = cml_tensor_2d(a, 2, 2);

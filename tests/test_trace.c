@@ -49,7 +49,6 @@ static void test_trace_record_kernel(void) {
     int ret = cml_trace_begin(trace, 0xABCD);
     REQUIRE(ret == 0);
 
-    /* Record a kernel entry */
     size_t grid[3]    = {64, 1, 1};
     size_t block[3]   = {256, 1, 1};
     int arg_indices[] = {0, 1, 2};
@@ -59,7 +58,6 @@ static void test_trace_record_kernel(void) {
     REQUIRE(ret == 0);
     REQUIRE(trace->num_entries == 1);
 
-    /* Verify the recorded entry */
     REQUIRE(trace->entries[0].type == CML_TRACE_KERNEL);
     REQUIRE(trace->entries[0].kernel_hash == 0x1111);
     REQUIRE(trace->entries[0].compiled_kernel == fake_kernel);
@@ -70,7 +68,6 @@ static void test_trace_record_kernel(void) {
     REQUIRE(trace->entries[0].arg_indices[1] == 1);
     REQUIRE(trace->entries[0].arg_indices[2] == 2);
 
-    /* Record a second kernel */
     size_t grid2[3]    = {32, 32, 1};
     size_t block2[3]   = {16, 16, 1};
     int arg_indices2[] = {3, 4};
@@ -104,7 +101,6 @@ static void test_cache_miss(void) {
     CMLTraceCache* cache = cml_trace_cache_create();
     REQUIRE(cache != NULL);
 
-    /* Lookup on empty cache should return NULL */
     CMLTrace* result = cml_trace_cache_lookup(cache, 0xDEADBEEF);
     REQUIRE(result == NULL);
 
@@ -124,7 +120,6 @@ static void test_cache_insert_lookup(void) {
     CMLTraceCache* cache = cml_trace_cache_create();
     REQUIRE(cache != NULL);
 
-    /* Create a trace and record some entries */
     CMLTrace* trace = cml_trace_create();
     REQUIRE(trace != NULL);
 
@@ -141,12 +136,10 @@ static void test_cache_insert_lookup(void) {
     ret = cml_trace_end(trace);
     REQUIRE(ret == 0);
 
-    /* Insert into cache */
     ret = cml_trace_cache_insert(cache, hash, trace);
     REQUIRE(ret == 0);
     REQUIRE(cache->count == 1);
 
-    /* Lookup should find the trace */
     CMLTrace* found = cml_trace_cache_lookup(cache, hash);
     REQUIRE(found != NULL);
     REQUIRE(found == trace);
@@ -154,7 +147,6 @@ static void test_cache_insert_lookup(void) {
     REQUIRE(found->num_entries == 1);
     REQUIRE(found->is_complete == true);
 
-    /* Lookup with different hash should miss */
     CMLTrace* not_found = cml_trace_cache_lookup(cache, 0xBEEF);
     REQUIRE(not_found == NULL);
 
@@ -168,7 +160,6 @@ static void test_cache_multiple_entries(void) {
     CMLTraceCache* cache = cml_trace_cache_create();
     REQUIRE(cache != NULL);
 
-    /* Insert multiple traces */
     for (int i = 0; i < 10; i++) {
         CMLTrace* trace = cml_trace_create();
         REQUIRE(trace != NULL);
@@ -185,7 +176,6 @@ static void test_cache_multiple_entries(void) {
 
     REQUIRE(cache->count == 10);
 
-    /* Verify all can be found */
     for (int i = 0; i < 10; i++) {
         uint64_t hash   = (uint64_t)(1000 + i);
         CMLTrace* found = cml_trace_cache_lookup(cache, hash);

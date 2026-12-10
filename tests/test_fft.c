@@ -1,4 +1,3 @@
-/* FFT: radix-2 (power-of-two) + DFT fallback, forward/inverse round-trip. */
 #include <stdio.h>
 #include <math.h>
 #include "cml.h"
@@ -8,7 +7,6 @@ int main(void) {
     cml_init();
     printf("=== FFT ===\n");
 
-    /* FFT of an impulse [1,0,0,...] -> all ones (real=1, imag=0) */
     {
         int n       = 8;
         float re[8] = {1, 0, 0, 0, 0, 0, 0, 0}, im[8] = {0};
@@ -20,7 +18,6 @@ int main(void) {
         CHECK("FFT(impulse) = all ones (pow2 radix-2)", ok);
     }
 
-    /* forward then inverse = identity (pow2) */
     {
         int n = 16;
         float re[16], im[16], re0[16], im0[16];
@@ -39,7 +36,6 @@ int main(void) {
         CHECK("IFFT(FFT(x)) == x (pow2)", ok);
     }
 
-    /* non-power-of-two round-trip via DFT fallback */
     {
         int n = 6;
         float re[6], im[6], re0[6], im0[6];
@@ -58,7 +54,6 @@ int main(void) {
         CHECK("IFFT(FFT(x)) == x (non-pow2 DFT fallback)", ok);
     }
 
-    /* known DC: FFT of constant [c,c,c,c] -> [4c, 0, 0, 0] */
     {
         int n       = 4;
         float re[4] = {2, 2, 2, 2}, im[4] = {0};
@@ -66,9 +61,8 @@ int main(void) {
         CHECK("FFT(constant) DC bin = n*c", fabsf(re[0] - 8.0f) < 1e-4f && fabsf(re[1]) < 1e-4f);
     }
 
-    /* tensor API: [n,2] complex round-trip */
     {
-        float xd[8] = {1, 0, 2, 0, 3, 0, 4, 0}; /* [4,2] real signal */
+        float xd[8] = {1, 0, 2, 0, 3, 0, 4, 0};
         Tensor* x   = cml_tensor_2d(xd, 4, 2);
         Tensor* X   = cml_fft(x, 0);
         Tensor* xi  = cml_fft(X, 1);
@@ -78,7 +72,6 @@ int main(void) {
         CHECK("cml_fft tensor round-trip [n,2]", ok);
     }
 
-    /* 2-D FFT round-trip on a [4,4,2] complex image */
     {
         float img[32];
         for (int i = 0; i < 16; i++) {

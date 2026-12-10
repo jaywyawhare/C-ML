@@ -1,17 +1,3 @@
-/* Real multi-process test of ring (sequence-parallel) attention over Gloo (TCP).
- *
- * Forks a world_size=WS process group on loopback. Each rank holds its local Q/K/V
- * shard for sequence positions [rank*L, rank*L+L); every rank also regenerates the
- * FULL deterministic sequence and computes a single-process FlashAttention reference,
- * then checks that:
- *   - prefill: ring forward (causal) over the sharded KV equals the reference rows for
- *     this rank's query shard, and
- *   - decode: ring decode of one new query over the sharded KV cache equals the
- *     reference attention of that query over the whole (non-causal) sequence.
- *
- * The world_size==1 fallback (which defers to the local flash kernel) is checked in the
- * parent before forking. A rank exits 0 on success, 1 on any failed check. */
-
 #include "distributed/distributed.h"
 #include "distributed/ring_attention.h"
 #include "nn/llm_ops.h"
@@ -25,8 +11,8 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
-#define WS 4 /* world size */
-#define L 3  /* tokens per shard */
+#define WS 4
+#define L 3
 #define SEQ (WS * L)
 #define NUM_HEADS 4
 #define NUM_KV_HEADS 2
@@ -95,7 +81,6 @@ static int run_rank(int rank) {
     int fails                     = 0;
     CMLFlashAttentionConfig flash = cml_flash_attention_default_config();
 
-    /* ---- prefill: ring causal attention == reference over the full sequence ---- */
     {
         Tensor* fullQ   = build(0, SEQ, QDIM, gen_q);
         Tensor* fullK   = build(0, SEQ, KVDIM, gen_k);
@@ -126,9 +111,8 @@ static int run_rank(int rank) {
         tensor_free(out);
     }
 
-    /* ---- decode: ring decode of one new query == reference attention over all KV ---- */
     {
-        Tensor* q       = build(SEQ, 1, QDIM, gen_q); /* the "next" token, same on every rank */
+        Tensor* q       = build(SEQ, 1, QDIM, gen_q);
         Tensor* fullK   = build(0, SEQ, KVDIM, gen_k);
         Tensor* fullV   = build(0, SEQ, KVDIM, gen_v);
         CMLGQAConfig cc = gqa_cfg(false);
@@ -189,7 +173,6 @@ int main(void) {
         return 1;
     }
 
-    /* Distinct port from the other distributed tests so a parallel ctest can't collide. */
     setenv("MASTER_ADDR", "127.0.0.1", 1);
     setenv("GLOO_PORT", "29741", 1);
 

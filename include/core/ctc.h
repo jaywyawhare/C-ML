@@ -6,11 +6,7 @@ extern "C" {
 #endif
 
 /**
- * Connectionist Temporal Classification loss for one sequence, computed by the log-space
- * forward-backward algorithm. log_probs is the [T, C] row-major log-softmax matrix (T frames,
- * C classes including blank); targets is the [target_len] label sequence (no blanks). Returns
- * the negative log-likelihood (+inf if the alignment is infeasible). If grad is non-NULL it
- * receives the [T*C] gradient of the loss with respect to log_probs.
+ * CTC loss for one sequence via log-space forward-backward; optionally writes the [T*C] gradient.
  * @param log_probs (const float*)
  * @param T (int)
  * @param C (int)
@@ -27,4 +23,4 @@ float cml_ctc_loss(const float* log_probs, int T, int C, const int* targets, int
 }
 #endif
 
-#endif /* CML_CORE_CTC_H */
+#endif

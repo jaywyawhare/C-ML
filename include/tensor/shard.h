@@ -40,4 +40,4 @@ CMLShardedTensor* tensor_replicate(Tensor* t, DeviceType* devices, int num_devic
 }
 #endif
 
-#endif // CML_TENSOR_SHARD_H
+#endif

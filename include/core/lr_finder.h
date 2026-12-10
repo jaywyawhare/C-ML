@@ -10,8 +10,6 @@
 extern "C" {
 #endif
 
-/* Result of a learning-rate range test: parallel lrs/losses arrays of `count` points
- * plus a suggested LR (the steepest loss descent). */
 typedef struct CMLLRFindResult {
     float* lrs;
     float* losses;
@@ -20,11 +18,8 @@ typedef struct CMLLRFindResult {
 } CMLLRFindResult;
 
 /**
- * Learning-rate range test (Smith): run @p num_steps training steps with the LR swept
- * geometrically from @p lr_min to @p lr_max, recording the loss at each. The model
- * weights and the optimizer LR are snapshotted and restored, so the model is unchanged
- * on return. The suggested LR is the point of steepest loss descent. Returns NULL on a
- * bad argument or allocation failure; the caller frees with cml_lr_find_result_free.
+ * Run an LR range test sweeping @p lr_min to @p lr_max, restoring model and optimizer state
+ * afterwards.
  * @param model (Module*)
  * @param loader (DataLoader*)
  * @param opt (Optimizer*)
@@ -49,4 +44,4 @@ void cml_lr_find_result_free(CMLLRFindResult* r);
 }
 #endif
 
-#endif /* CML_CORE_LR_FINDER_H */
+#endif

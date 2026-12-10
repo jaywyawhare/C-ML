@@ -32,4 +32,4 @@ uint64_t cml_random_seed(void);
 }
 #endif
 
-#endif // CML_CORE_CONFIG_H
+#endif

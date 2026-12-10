@@ -12,10 +12,10 @@ typedef struct RNNCell {
     int input_size;
     int hidden_size;
     bool use_bias;
-    Parameter* weight_ih; // [hidden_size, input_size]
-    Parameter* weight_hh; // [hidden_size, hidden_size]
-    Parameter* bias_ih;   // [hidden_size]
-    Parameter* bias_hh;   // [hidden_size]
+    Parameter* weight_ih;
+    Parameter* weight_hh;
+    Parameter* bias_ih;
+    Parameter* bias_hh;
 } RNNCell;
 
 RNNCell* nn_rnn_cell(int input_size, int hidden_size, bool use_bias, DType dtype,
@@ -27,10 +27,10 @@ typedef struct LSTMCell {
     int input_size;
     int hidden_size;
     bool use_bias;
-    Parameter* weight_ih; // [4*hidden_size, input_size] (gates: i, f, g, o)
-    Parameter* weight_hh; // [4*hidden_size, hidden_size]
-    Parameter* bias_ih;   // [4*hidden_size]
-    Parameter* bias_hh;   // [4*hidden_size]
+    Parameter* weight_ih;
+    Parameter* weight_hh;
+    Parameter* bias_ih;
+    Parameter* bias_hh;
 } LSTMCell;
 
 LSTMCell* nn_lstm_cell(int input_size, int hidden_size, bool use_bias, DType dtype,
@@ -43,19 +43,16 @@ typedef struct GRUCell {
     int input_size;
     int hidden_size;
     bool use_bias;
-    Parameter* weight_ih; // [3*hidden_size, input_size] (gates: r, z, n)
-    Parameter* weight_hh; // [3*hidden_size, hidden_size]
-    Parameter* bias_ih;   // [3*hidden_size]
-    Parameter* bias_hh;   // [3*hidden_size]
+    Parameter* weight_ih;
+    Parameter* weight_hh;
+    Parameter* bias_ih;
+    Parameter* bias_hh;
 } GRUCell;
 
 GRUCell* nn_gru_cell(int input_size, int hidden_size, bool use_bias, DType dtype,
                      DeviceType device);
 Tensor* gru_cell_forward(GRUCell* cell, Tensor* input, Tensor* hidden);
 
-/* Input:  [seq_len, batch, input_size]  (or [batch, seq_len, input_size] if batch_first)
- * output_sequence: [seq_len, batch, num_directions * hidden_size]
- * h_n: [num_layers * num_directions, batch, hidden_size] */
 typedef struct RNN {
     Module base;
     int input_size;
@@ -67,7 +64,7 @@ typedef struct RNN {
     bool use_bias;
     DType dtype;
     DeviceType device;
-    RNNCell** cells; // [num_layers * num_directions]
+    RNNCell** cells;
     int num_directions;
 } RNN;
 
@@ -86,7 +83,7 @@ typedef struct LSTM {
     bool use_bias;
     DType dtype;
     DeviceType device;
-    LSTMCell** cells; // [num_layers * num_directions]
+    LSTMCell** cells;
     int num_directions;
 } LSTM;
 
@@ -106,7 +103,7 @@ typedef struct GRU {
     bool use_bias;
     DType dtype;
     DeviceType device;
-    GRUCell** cells; // [num_layers * num_directions]
+    GRUCell** cells;
     int num_directions;
 } GRU;
 
@@ -118,4 +115,4 @@ void gru_forward(GRU* gru, Tensor* input, Tensor* h_0, Tensor** output, Tensor**
 }
 #endif
 
-#endif // CML_NN_LAYERS_RNN_H
+#endif

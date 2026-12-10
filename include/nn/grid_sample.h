@@ -40,4 +40,4 @@ Tensor* cml_grid_sample(Tensor* input, Tensor* grid, CMLGridSampleMode mode, CML
 }
 #endif
 
-#endif /* CML_NN_GRID_SAMPLE_H */
+#endif

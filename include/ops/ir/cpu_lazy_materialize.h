@@ -71,4 +71,4 @@ int cml_cpu_lazy_rand_int(Tensor* out, int low, int high);
  */
 void cml_cpu_lazy_store_float_elem(void* base, size_t i, DType dt, float v);
 
-#endif /* CML_CPU_LAZY_MATERIALIZE_H */
+#endif

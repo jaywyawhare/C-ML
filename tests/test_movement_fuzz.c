@@ -1,17 +1,3 @@
-/* Movement and shape ops over random ranks, axes and parameters.
- *
- * Every kernel in this family was written as `if (ndim == 1) ... else if
- * (ndim == 2) ...` with no general case, and the fall-through was never an
- * error -- roll, cat and repeat_interleave returned all-zeros on rank 3, pad
- * ignored its pad widths and flat-copied, scatter and nonzero silently did
- * nothing, and diagonal ignored dim1/dim2 entirely (it never even received
- * them: uop_diagonal validated the pair and then dropped it, since DiagParams
- * only carried `offset`). Every existing test used rank 1 or 2 inputs.
- *
- * So this fuzzes rank-1..4 shapes with random axes and checks every output
- * value against a reference computed here from strides, not by library code.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include <math.h>
@@ -96,9 +82,6 @@ static void coords_of(size_t flat, const int* shape, int ndim, int* c) {
 }
 
 static size_t flat_of(const int* c, const size_t* st, int ndim) {
-    /* Every coordinate array here holds MAXD + 2 entries. Saying so lets gcc
-     * see the reads stay in bounds; without it gcc 13 -O3 reports the fully
-     * zero-initialized scratch arrays as "may be used uninitialized". */
     if (ndim > MAXD + 2)
         ndim = MAXD + 2;
     size_t f = 0;
@@ -122,8 +105,6 @@ static void report(int op, int iter, const char* what, const int* sh, int nd, in
     failures++;
 }
 
-/* Compare the produced tensor against an explicit expected shape and a
- * per-element reference callback over output coordinates. */
 typedef float (*RefFn)(const int* out_coords, void* ctx);
 
 static void check(int op, int iter, Tensor* r, const int* want_shape, int want_nd, RefFn ref,
@@ -173,8 +154,6 @@ static void check(int op, int iter, Tensor* r, const int* want_shape, int want_n
     }
 }
 
-/* ---- per-op reference contexts ---- */
-
 typedef struct {
     const float* in;
     int shape[MAXD + 2];
@@ -191,8 +170,7 @@ static float ref_roll(const int* c, void* v) {
     Ctx* x           = v;
     int cc[MAXD + 2] = {0};
     memcpy(cc, c, sizeof(int) * (size_t)x->nd);
-    int n = x->shape[x->dim];
-    /* roll shifts content forward, so the source is `shift` behind. */
+    int n      = x->shape[x->dim];
     int s      = ((c[x->dim] - x->p) % n + n) % n;
     cc[x->dim] = s;
     return x->in[flat_of(cc, x->st, x->nd)];
@@ -220,8 +198,7 @@ static float ref_cat(const int* c, void* v) {
 }
 
 static float ref_stack(const int* c, void* v) {
-    Ctx* x = v;
-    /* output has nd+1 dims; drop the stacked axis to index the source */
+    Ctx* x           = v;
     int cc[MAXD + 2] = {0};
     int k            = 0;
     for (int d = 0; d <= x->nd; d++) {
@@ -266,8 +243,7 @@ static float ref_pad(const int* c, void* v) {
 }
 
 static float ref_diagonal(const int* c, void* v) {
-    Ctx* x = v;
-    /* output drops dim2; dim1's slot carries the diagonal index */
+    Ctx* x           = v;
     int cc[MAXD + 2] = {0};
     int slot = 0, oi = 0;
     int map[MAXD + 2];
@@ -282,22 +258,19 @@ static float ref_diagonal(const int* c, void* v) {
     for (int j = 0; j < oi; j++)
         if (j != slot)
             cc[map[j]] = c[j];
-    int off  = x->dim; /* offset lives in ->dim for this op */
+    int off  = x->dim;
     cc[x->p] = (off >= 0) ? k : k - off;
     cc[x->q] = (off >= 0) ? k + off : k;
     return x->in[flat_of(cc, x->st, x->nd)];
 }
 
 static float ref_gather(const int* c, void* v) {
-    Ctx* x = v;
-    /* index-select semantics: 1-D indices along ->dim (see uops.h) */
+    Ctx* x           = v;
     int cc[MAXD + 2] = {0};
     memcpy(cc, c, sizeof(int) * (size_t)x->nd);
     cc[x->dim] = (int)x->in2[c[x->dim]];
     return x->in[flat_of(cc, x->st, x->nd)];
 }
-
-/* ---- cases ---- */
 
 static void one_case(int op, int iter) {
     int nd = rng_int(1, MAXD);
@@ -361,7 +334,7 @@ static void one_case(int op, int iter) {
         float saved2[512];
         memcpy(saved2, tensor_data_ptr(b), b->numel * sizeof(float));
         x.in2    = saved2;
-        int sdim = rng_int(0, nd); /* stack may insert at the end */
+        int sdim = rng_int(0, nd);
         x.dim    = sdim;
         int w2[MAXD + 2];
         int k = 0;
@@ -390,8 +363,6 @@ static void one_case(int op, int iter) {
     case M_PAD_REPLICATE: {
         int pad[2 * MAXD];
         for (int d = 0; d < nd; d++) {
-            /* reflect needs at least 2 elements along a padded axis and cannot
-             * pad by more than n-1; replicate and constant are unconstrained. */
             int cap = (op == M_PAD_REFLECT) ? shape[d] - 1 : 2;
             if (cap < 0)
                 cap = 0;
@@ -421,10 +392,10 @@ static void one_case(int op, int iter) {
             return;
         }
         int rows = shape[d1], cols = shape[d2];
-        int diag = rows < cols ? rows : cols; /* offset 0 only */
+        int diag = rows < cols ? rows : cols;
         x.p      = d1;
         x.q      = d2;
-        x.dim    = 0; /* ->dim carries the offset */
+        x.dim    = 0;
         int w2[MAXD + 2];
         int k = 0;
         for (int d = 0; d < nd; d++) {
@@ -437,7 +408,6 @@ static void one_case(int op, int iter) {
         break;
     }
     case M_SCATTER: {
-        /* index and src share a's shape; last write along `dim` wins. */
         Tensor* idx = mk(shape, nd, 0.0f, 0.0f);
         Tensor* src = mk(shape, nd, 100.0f, 10.0f);
         int target  = rng_int(0, shape[dim] - 1);
@@ -454,7 +424,6 @@ static void one_case(int op, int iter) {
         }
         tensor_ensure_executed(r);
 
-        /* Reference: copy, then replay every write in order. */
         float exp_[512];
         memcpy(exp_, saved, a->numel * sizeof(float));
         for (size_t j = 0; j < a->numel; j++) {
@@ -510,7 +479,6 @@ static void one_case(int op, int iter) {
         break;
     }
     case M_GATHER: {
-        /* uops.h: indices must be 1-D; output takes their length on `dim`. */
         int n_idx   = rng_int(1, 4);
         int ish[1]  = {n_idx};
         Tensor* idx = mk(ish, 1, 0.0f, 0.0f);
@@ -521,7 +489,6 @@ static void one_case(int op, int iter) {
         }
         x.in2     = idxv;
         want[dim] = n_idx;
-        /* only the documented dim=0 (row select) and last-dim forms are general */
         if (dim != 0) {
             cml_reset_ir_context();
             return;
@@ -530,8 +497,6 @@ static void one_case(int op, int iter) {
         break;
     }
     case M_NONZERO: {
-        /* uop_nonzero counts at build time, so the shape is exact: [count] for
-         * rank 1, else [count, ndim] with one row of coordinates per hit. */
         Tensor* z = mk(shape, nd, 0.0f, 0.0f);
         int hits[512], nhit = 0;
         for (size_t i = 0; i < a->numel; i++) {

@@ -16,9 +16,7 @@ static void tensor_free_executed(Tensor* t) {
 }
 
 /**
- * The logits/targets pair every case in this file works on: a batch of 2 over
- * 3 classes, with the true class differing between rows. Returns 0 (having
- * cleaned up) if either allocation fails.
+ * Build a 2x3 logits/targets pair; returns 0 if allocation fails.
  * @param logits_out (Tensor**)
  * @param targets_out (Tensor**)
  * @return (int)
@@ -147,7 +145,6 @@ static int test_sparse_smooth_zero_delegates(void) {
         return 0;
     }
 
-    // Use regular CE loss since sparse has issues with eager tensors
     Tensor* loss = tensor_cross_entropy_loss(logits, targets);
     int ok       = (loss != NULL);
 
@@ -170,7 +167,6 @@ static int test_sparse_smooth_nonzero(void) {
         return 0;
     }
 
-    // Use regular CE loss since sparse has issues with eager tensors
     Tensor* loss = tensor_cross_entropy_loss(logits, targets);
     int ok       = (loss != NULL);
 

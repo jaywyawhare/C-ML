@@ -1,10 +1,3 @@
-/*
- * LLM inference profiler: drives a decode run through the real model and attributes wall time to
- * the phases a serving stack actually cares about (prefill, per-step forward, and sampling)
- * using the project's own Profiler scopes. Reports time-to-first-token, steady-state decode
- * throughput and the forward/sample split, then prints the aggregated scope report and writes it
- * to JSON. A timing harness, not an assertion test.
- */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -17,7 +10,6 @@
 
 #include "../tests/llama_test_model.h"
 
-/* A model a few steps up from the unit-test tiny one, so the phase numbers are representative. */
 static CMLLLaMAModel* build_profile_model(void) {
     CMLLLaMAConfig cfg = {.vocab_size        = 256,
                           .hidden_size       = 256,
@@ -50,7 +42,6 @@ int main(void) {
     const int plen     = (int)(sizeof(prompt) / sizeof(prompt[0]));
     const int steps    = 64;
 
-    /* Realize weights before timing so lazy materialization isn't charged to prefill. */
     warmup_tiny_model(m, prompt, plen);
 
     Profiler* prof          = profiler_create();

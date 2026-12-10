@@ -1,10 +1,3 @@
-/* Exercises the InfiniBand transport's RDMA data path via the built-in mock
- * verbs layer (IB_MOCK=1) - a TCP-loopback emulation with no HCA. This validates
- * the fixes that were previously untestable: the ring all-reduce with
- * parity-ordered send/recv, and the MR lkey handling (the mock post_send FAILS
- * the completion if the SGE lkey isn't a real registered-MR key, i.e. it would
- * fail loudly if lkey regressed to 0). Runs a real 4-rank forked process group. */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -16,7 +9,7 @@
 #include "distributed/ib_transport.h"
 
 #define WS 4
-#define N 7 /* not divisible by WS → exercises ring chunk clamping */
+#define N 7
 
 static int run_rank(int rank) {
     setenv("IB_MOCK", "1", 1);
@@ -29,7 +22,6 @@ static int run_rank(int rank) {
 
     int fails = 0;
 
-    /* Ring all-reduce SUM: rank r contributes (r+1); expect sum_{r}(r+1). */
     float buf[N];
     for (int i = 0; i < N; i++)
         buf[i] = (float)(rank + 1);
@@ -37,7 +29,7 @@ static int run_rank(int rank) {
         fprintf(stderr, "[rank %d] cml_ib_allreduce failed\n", rank);
         fails |= 1;
     }
-    float expect = (float)(WS * (WS + 1) / 2); /* 1+2+3+4 = 10 */
+    float expect = (float)(WS * (WS + 1) / 2);
     for (int i = 0; i < N && !(fails & 1); i++)
         if (fabsf(buf[i] - expect) > 1e-4f) {
             fprintf(stderr, "[rank %d] allreduce buf[%d]=%f want %f\n", rank, i, buf[i], expect);

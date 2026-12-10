@@ -282,12 +282,7 @@ static int test_conv2d_pattern(void) {
 }
 
 /**
- * A real convolutional network trained end to end on the bundled 1797-sample
- * 8x8 digits set (10 classes), with a held-out test split and a hard accuracy
- * threshold. Unlike the toy cases above, this exercises the full conv training
- * path (im2col decompose, pooling backward, sparse cross-entropy) on real,
- * noisy, multi-class data, so passing means the stack can actually fit a model
- * that generalizes, not just memorize a handful of points.
+ * Train a CNN on the bundled 8x8 digits set and require a held-out accuracy threshold.
  * @return (int)
  */
 static int test_digits_cnn(void) {
@@ -304,8 +299,6 @@ static int test_digits_cnn(void) {
         return 0;
     }
 
-    /* The dataset is laid out class by class, so shuffle before splitting or the
-     * test fold would hold entire unseen classes. Fixed LCG => deterministic. */
     int* order = cml_malloc(sizeof(int) * n);
     for (int i = 0; i < n; i++)
         order[i] = i;
@@ -318,8 +311,8 @@ static int test_digits_cnn(void) {
         order[j] = tmp;
     }
 
-    float* X = cml_malloc(sizeof(float) * n * feats); /* pixels scaled to [0,1] */
-    float* Y = cml_malloc(sizeof(float) * n);         /* class indices as floats */
+    float* X = cml_malloc(sizeof(float) * n * feats);
+    float* Y = cml_malloc(sizeof(float) * n);
     for (int i = 0; i < n; i++) {
         const float* row = &src_x[order[i] * feats];
         for (int p = 0; p < feats; p++)

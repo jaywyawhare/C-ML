@@ -1,8 +1,3 @@
-/*
- * QLoRA: NF4-quantized base weights + trainable LoRA adapters in float32.
- * y = x @ dequant(W_nf4)^T + (alpha/rank) * x @ A^T @ B^T
- */
-
 #ifndef CML_NN_QLORA_H
 #define CML_NN_QLORA_H
 
@@ -16,8 +11,8 @@ extern "C" {
 #endif
 
 typedef struct CMLNF4Tensor {
-    Tensor* packed_data; /* uint8 tensor, numel = original_numel / 2 */
-    float* scales;       /* Per-block scale factors */
+    Tensor* packed_data;
+    float* scales;
     int num_scales;
     int block_size;
     size_t original_numel;
@@ -30,13 +25,13 @@ typedef struct CMLQLoRALinear {
     int out_features;
     int rank;
     float alpha;
-    float scaling; /* alpha / rank */
+    float scaling;
 
-    CMLNF4Tensor* base_weight_nf4; /* NF4-quantized base weight */
-    Tensor* lora_A;                /* [rank, in_features] float32 */
-    Tensor* lora_B;                /* [out_features, rank] float32 */
+    CMLNF4Tensor* base_weight_nf4;
+    Tensor* lora_A;
+    Tensor* lora_B;
 
-    bool enable_double_quant; /* Quantize the scales too */
+    bool enable_double_quant;
 } CMLQLoRALinear;
 
 CMLNF4Tensor* cml_nf4_tensor_create(Tensor* float_tensor, int block_size);
@@ -74,4 +69,4 @@ size_t cml_qlora_full_memory_usage(int in_features, int out_features);
 }
 #endif
 
-#endif /* CML_NN_QLORA_H */
+#endif

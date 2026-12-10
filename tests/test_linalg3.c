@@ -1,5 +1,3 @@
-/* Linear-algebra extras (trace, Kronecker product, cross product, slogdet), checked against
- * NumPy reference values (np.trace/kron/cross/linalg.slogdet). */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -14,13 +12,12 @@ static float at(Tensor* t, int i) {
 static int test_trace(void) {
     float a[] = {1, 2, 3, 4, 5, 6, 7, 8, 10};
     Tensor* A = cml_tensor_2d(a, 3, 3);
-    int ok    = fabsf(cml_trace(A) - 16.0f) < 1e-5f; /* 1 + 5 + 10 */
+    int ok    = fabsf(cml_trace(A) - 16.0f) < 1e-5f;
     tensor_free(A);
     return ok;
 }
 
 static int test_kron(void) {
-    /* np.kron([[1,2],[3,4]],[[0,5],[6,7]]). */
     float a[]      = {1, 2, 3, 4};
     float b[]      = {0, 5, 6, 7};
     float expect[] = {0, 5, 0, 10, 6, 7, 12, 14, 0, 15, 0, 20, 18, 21, 24, 28};
@@ -37,7 +34,6 @@ static int test_kron(void) {
 }
 
 static int test_cross(void) {
-    /* np.cross([1,2,3],[4,5,6]) = [-3, 6, -3]. */
     float a[] = {1, 2, 3};
     float b[] = {4, 5, 6};
     Tensor* A = cml_tensor_1d(a, 3);
@@ -52,7 +48,6 @@ static int test_cross(void) {
 }
 
 static int test_slogdet(void) {
-    /* det = -3, so sign = -1 and logabsdet = ln 3. */
     float a[]       = {1, 2, 3, 4, 5, 6, 7, 8, 10};
     Tensor* A       = cml_tensor_2d(a, 3, 3);
     SlogdetResult s = cml_slogdet(A);
@@ -62,7 +57,7 @@ static int test_slogdet(void) {
 }
 
 static int test_slogdet_singular(void) {
-    float a[]       = {1, 2, 2, 4}; /* singular */
+    float a[]       = {1, 2, 2, 4};
     Tensor* A       = cml_tensor_2d(a, 2, 2);
     SlogdetResult s = cml_slogdet(A);
     int ok          = s.sign == 0.0f && isinf(s.logabsdet) && s.logabsdet < 0.0f;

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define GGUF_MAGIC 0x46554747 // "GGUF" in little-endian
+#define GGUF_MAGIC 0x46554747
 
 typedef enum {
     GGUF_TYPE_UINT8   = 0,
@@ -51,9 +51,7 @@ void gguf_close(GGUFContext* ctx);
 int gguf_get_num_tensors(GGUFContext* ctx);
 const char* gguf_get_tensor_name(GGUFContext* ctx, int index);
 /**
- * Tokenizer metadata (tokenizer.ggml.tokens / .merges) captured at open time.
- * Pointers stay owned by the context - copy before gguf_close. Returns 0 when
- * a vocab is present, -1 otherwise.
+ * Return the tokenizer tokens and merges owned by ctx; 0 when a vocab is present, -1 otherwise.
  * @param ctx (GGUFContext*)
  * @param tokens_out (char***)
  * @param num_tokens_out (int*)
@@ -72,4 +70,4 @@ int module_load_gguf(Module* module, const char* filepath);
 }
 #endif
 
-#endif // CML_CORE_GGUF_H
+#endif

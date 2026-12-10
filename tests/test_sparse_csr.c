@@ -1,11 +1,3 @@
-/* CSR / CSC sparse format coverage.
- *
- * Builds a known 4x3 sparse matrix and checks that CSR <-> COO <-> dense
- * round-trips are exact, that sparse_csr_matmul matches the equivalent dense
- * matmul, and that sparse_add / sparse_transpose / sparse_sum / sparse_mv
- * behave. SpMM's gradient wrt the dense operand is cross-checked against a
- * central finite difference of the library forward.
- */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,10 +13,6 @@ static TensorConfig f32cfg = {
 static TensorConfig i32cfg = {
     .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-/* A = [[0, 2, 0],
- *      [1, 0, 0],
- *      [0, 0,-3],
- *      [4, 5, 0]]  -> 4x3, nnz=5 */
 #define ROWS 4
 #define COLS 3
 #define NNZ 5
@@ -103,9 +91,8 @@ static int test_csr_coo_roundtrip(void) {
     SparseCSRData* c   = make_csr();
     SparseCOOData* coo = sparse_csr_to_coo(c);
     REQUIRE(coo != NULL && coo->nnz == NNZ);
-    Tensor* d = sparse_to_dense(coo, &f32cfg);
-    int ok1   = dense_eq((float*)tensor_data_ptr(d), g_dense, ROWS * COLS);
-    /* COO -> CSR back */
+    Tensor* d         = sparse_to_dense(coo, &f32cfg);
+    int ok1           = dense_eq((float*)tensor_data_ptr(d), g_dense, ROWS * COLS);
     SparseCSRData* c2 = sparse_coo_to_csr(coo);
     REQUIRE(c2 != NULL);
     Tensor* d2 = sparse_csr_to_dense(c2, &f32cfg);
@@ -122,7 +109,6 @@ static int test_csr_to_csc(void) {
     SparseCSRData* c   = make_csr();
     SparseCSCData* csc = sparse_csr_to_csc(c);
     REQUIRE(csc != NULL && csc->rows == ROWS && csc->cols == COLS && csc->nnz == NNZ);
-    /* Reconstruct dense from CSC and compare. */
     float got[ROWS * COLS];
     memset(got, 0, sizeof(got));
     tensor_ensure_executed(csc->ccol_indices);
@@ -151,7 +137,6 @@ static int test_csr_matmul_vs_dense(void) {
     Tensor* C = sparse_csr_matmul(c, B);
     REQUIRE(C != NULL && C->shape[0] == ROWS && C->shape[1] == 2);
 
-    /* equivalent dense matmul */
     Tensor* Adense = sparse_csr_to_dense(c, &f32cfg);
     Tensor* ref    = uop_matmul(Adense, B);
     REQUIRE(ref != NULL);
@@ -202,8 +187,6 @@ static int test_transpose(void) {
     SparseCSRData* c   = make_csr();
     SparseCSCData* csc = sparse_transpose(c);
     REQUIRE(csc != NULL && csc->rows == COLS && csc->cols == ROWS);
-    /* The CSC-of-transpose uses A's row pointers as its column pointers, so
-     * reconstructing with [col over A-rows, row = A-col] yields A^T. */
     float got[COLS * ROWS];
     memset(got, 0, sizeof(got));
     const int32_t* ccol = (const int32_t*)tensor_data_ptr(csc->ccol_indices);
@@ -211,7 +194,7 @@ static int test_transpose(void) {
     const float* vals   = (const float*)tensor_data_ptr(csc->values);
     for (int col = 0; col < ROWS; col++)
         for (int p = ccol[col]; p < ccol[col + 1]; p++)
-            got[ridx[p] * ROWS + col] += vals[p]; /* AT[ridx, col] */
+            got[ridx[p] * ROWS + col] += vals[p];
     float want[COLS * ROWS];
     for (int r = 0; r < ROWS; r++)
         for (int cc = 0; cc < COLS; cc++)
@@ -265,7 +248,6 @@ static int test_mv(void) {
     return ok;
 }
 
-/* reference forward: sum(CSR @ B) */
 static float ref_sum_spmm(const float* bs, int bn) {
     float total = 0.0f;
     for (int r = 0; r < ROWS; r++)
@@ -296,7 +278,6 @@ static int test_spmm_grad_dense_fd(void) {
     tensor_ensure_executed(B->grad);
     REQUIRE(B->grad != NULL && B->grad->shape[0] == COLS && B->grad->shape[1] == BN);
 
-    /* analytic grad_B[k,n] = sum over entries with col==k of value */
     float want[COLS * 2];
     memset(want, 0, sizeof(want));
     for (int r = 0; r < ROWS; r++)
@@ -305,7 +286,6 @@ static int test_spmm_grad_dense_fd(void) {
                 want[g_col[p] * BN + n] += g_val[p];
     int ok = dense_eq((float*)tensor_data_ptr(B->grad), want, COLS * BN);
 
-    /* finite-difference cross-check on two entries */
     const float eps = 1e-3f;
     int probes[2]   = {1, COLS * BN - 1};
     for (int pi = 0; pi < 2 && ok; pi++) {

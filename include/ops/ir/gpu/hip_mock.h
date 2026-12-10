@@ -1,5 +1,3 @@
-/* Mock HIP driver: validates the ROCm backend and its HCQ adapter without an
- * AMD GPU. See hip_mock.c for semantics. */
 #ifndef CML_GPU_HIP_MOCK_H
 #define CML_GPU_HIP_MOCK_H
 
@@ -26,9 +24,9 @@ typedef enum {
 
 typedef struct {
     CMLHIPMockOpKind kind;
-    size_t bytes;             /* memcpy/malloc payload */
-    uint32_t launches_grid_x; /* grid X of the last launch */
-    char name[32];            /* kernel name where applicable */
+    size_t bytes;
+    uint32_t launches_grid_x;
+    char name[32];
 } CMLHIPMockEntry;
 
 /**
@@ -51,7 +49,7 @@ bool cml_hip_mock_enabled_from_env(void);
 void cml_hip_mock_reset(void);
 int cml_hip_mock_journal_len(void);
 const CMLHIPMockEntry* cml_hip_mock_journal_at(int i);
-int cml_hip_mock_outstanding_allocs(void); /* device buffers not yet freed */
+int cml_hip_mock_outstanding_allocs(void);
 uint64_t cml_hip_mock_launches(void);
 
-#endif /* CML_GPU_HIP_MOCK_H */
+#endif

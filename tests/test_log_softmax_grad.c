@@ -1,7 +1,5 @@
 /**
- * Finite-difference gradient check for the fused last-dim log-softmax
- * (UOP_LOG_SOFTMAX + its VJP): analytic input gradient vs a central-difference
- * numerical gradient of the same MSE loss.
+ * Finite-difference gradient check for the fused last-dim log-softmax.
  */
 #include <math.h>
 #include <stdio.h>
@@ -65,8 +63,6 @@ int main(void) {
             maxdiff = d;
     }
 
-    /* Numerical stability: for large equal logits, y must be ~-log(D), not 0
-     * (naive x - (max + log(sum)) cancels the log term in float32). */
     float big[D];
     for (int j = 0; j < D; j++)
         big[j] = 1e8f;

@@ -34,7 +34,6 @@ int main(void) {
     int num_samples = dataset->num_samples;
     printf("Dataset: XOR problem (%d samples)\n\n", num_samples);
 
-    // Training
     int num_epochs      = 200;
     float best_loss     = INFINITY;
     float best_accuracy = 0.0f;
@@ -83,7 +82,6 @@ int main(void) {
 
         cml_optim_step(optimizer);
 
-        // Capture training metrics AFTER backward (so loss is captured by cml_backward)
         training_metrics_auto_capture_train_accuracy(accuracy);
 
         if ((epoch + 1) % 50 == 0 || (epoch < 50 && (epoch + 1) % 10 == 0) || epoch == 0) {

@@ -1,5 +1,3 @@
-/* Global magnitude pruning, verified by the exact fraction of weights zeroed and that the
- * smallest-magnitude weights are the ones removed. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -8,7 +6,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-/* Assign 1,2,3,... across every float32 weight so magnitudes are distinct and ordered. */
 static int fill_sequential(Module* m) {
     Parameter** p = NULL;
     int np        = 0;
@@ -40,9 +37,9 @@ static int count_zeros(Module* m) {
 
 static int test_prune_fraction(void) {
     Module* m = (Module*)cml_nn_linear(3, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
-    int n     = fill_sequential(m); /* 8 weights: 1..8 */
+    int n     = fill_sequential(m);
     int ok    = fabsf(cml_model_sparsity(m)) < 1e-6f;
-    float s   = cml_prune_magnitude(m, 0.25f); /* zero 2 smallest (1,2) */
+    float s   = cml_prune_magnitude(m, 0.25f);
     ok &= fabsf(s - 0.25f) < 1e-6f && count_zeros(m) == n / 4;
     module_free(m);
     return ok;

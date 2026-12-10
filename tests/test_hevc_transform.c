@@ -1,12 +1,3 @@
-/* HEVC core transforms (H.265 §8.6.4) verified intrinsically - no reference
- * stream or external table, which is what blocked the rest of the decoder.
- *
- * The spec DCT-II matrices have exactly orthogonal rows (M·Mᵀ is diagonal), the
- * discriminator that separates the real tables from a close-but-wrong guess. The
- * rows are orthogonal but not equal-norm (so the transform is lossy by design),
- * hence correctness is: (a) every off-diagonal of M·Mᵀ is exactly 0, and (b) the
- * forward transform M·B·Mᵀ reconstructs B through the norm-normalized inverse.
- * One wrong entry breaks (a). */
 #include <math.h>
 #include <stdlib.h>
 #include "core/hevc.h"

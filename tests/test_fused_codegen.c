@@ -24,15 +24,12 @@ static CMLLinearProgram* make_test_program(void) {
         return NULL;
     }
 
-    /* LOAD v0 from buf0 */
     prog->ops[0] = (CMLLinearOp){.kind = LINOP_LOAD, .dest_reg = 0};
     prog->num_ops++;
 
-    /* LOAD v1 from buf1 */
     prog->ops[1] = (CMLLinearOp){.kind = LINOP_LOAD, .dest_reg = 1};
     prog->num_ops++;
 
-    /* COMPUTE v2 = v0 + v1 */
     prog->ops[2] = (CMLLinearOp){.kind          = LINOP_COMPUTE,
                                  .uop           = UOP_ADD,
                                  .dest_reg      = 2,
@@ -41,7 +38,6 @@ static CMLLinearProgram* make_test_program(void) {
                                  .is_eliminated = true};
     prog->num_ops++;
 
-    /* COMPUTE v3 = exp(v2) */
     prog->ops[3] = (CMLLinearOp){.kind          = LINOP_COMPUTE,
                                  .uop           = UOP_EXP,
                                  .dest_reg      = 3,
@@ -50,7 +46,6 @@ static CMLLinearProgram* make_test_program(void) {
                                  .is_eliminated = false};
     prog->num_ops++;
 
-    /* STORE v3 to buf2 */
     prog->ops[4] = (CMLLinearOp){.kind = LINOP_STORE, .dest_reg = 3};
     prog->num_ops++;
 
@@ -71,7 +66,6 @@ static void test_c_codegen(void) {
     ASSERT(kernel->num_outputs == 1, "1 output");
     ASSERT(kernel->num_vregs == 4, "4 vregs");
 
-    /* Check source contains expected patterns */
     ASSERT(strstr(kernel->source, "fused_kernel") != NULL, "kernel name");
     ASSERT(strstr(kernel->source, "expf") != NULL, "exp function");
     ASSERT(strstr(kernel->source, "+") != NULL, "add op");
@@ -94,7 +88,6 @@ static void test_ptx_codegen(void) {
     ASSERT(kernel != NULL, "codegen");
     ASSERT(kernel->source != NULL, "PTX source");
 
-    /* Check PTX patterns */
     ASSERT(strstr(kernel->source, ".version") != NULL, "PTX version");
     ASSERT(strstr(kernel->source, ".entry fused_kernel") != NULL, "entry point");
     ASSERT(strstr(kernel->source, "add.f32") != NULL, "PTX add");
@@ -192,25 +185,20 @@ static void test_mul_chain_codegen(void) {
     prog->ops      = cml_calloc(16, sizeof(CMLLinearOp));
     ASSERT(prog->ops != NULL, "alloc ops");
 
-    /* LOAD v0 */
     prog->ops[prog->num_ops++] = (CMLLinearOp){.kind = LINOP_LOAD, .dest_reg = 0};
-    /* LOAD v1 */
     prog->ops[prog->num_ops++] = (CMLLinearOp){.kind = LINOP_LOAD, .dest_reg = 1};
-    /* v2 = v0 * v1 (eliminated) */
     prog->ops[prog->num_ops++] = (CMLLinearOp){.kind          = LINOP_COMPUTE,
                                                .uop           = UOP_MUL,
                                                .dest_reg      = 2,
                                                .src_regs      = {0, 1},
                                                .num_srcs      = 2,
                                                .is_eliminated = true};
-    /* v3 = v2 * v0 */
     prog->ops[prog->num_ops++] = (CMLLinearOp){.kind          = LINOP_COMPUTE,
                                                .uop           = UOP_MUL,
                                                .dest_reg      = 3,
                                                .src_regs      = {2, 0},
                                                .num_srcs      = 2,
                                                .is_eliminated = false};
-    /* STORE v3 */
     prog->ops[prog->num_ops++] = (CMLLinearOp){.kind = LINOP_STORE, .dest_reg = 3};
     prog->next_vreg            = 4;
 
@@ -218,7 +206,6 @@ static void test_mul_chain_codegen(void) {
     ASSERT(kernel != NULL, "codegen");
     ASSERT(kernel->source != NULL, "source");
 
-    /* Should have two muls chained */
     char* first_mul = strstr(kernel->source, "*");
     ASSERT(first_mul != NULL, "first mul");
     char* second_mul = strstr(first_mul + 1, "*");

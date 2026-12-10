@@ -13,46 +13,46 @@ extern "C" {
 #define MAX_VIRTUAL_REGS 64
 
 typedef enum {
-    LINOP_LOAD,        /* Load tensor from memory into vreg */
-    LINOP_COMPUTE,     /* Execute UOp, result in vreg */
-    LINOP_STORE,       /* Store vreg to output tensor */
-    LINOP_LOOP,        /* Loop header: axis extent in dest_reg, stride in src_regs[0] */
-    LINOP_ENDLOOP,     /* Loop footer */
-    LINOP_BARRIER,     /* Shared memory barrier */
-    LINOP_LOCAL_ALLOC, /* Allocate shared/local memory */
-    LINOP_LOCAL_LOAD,  /* Load from shared memory */
-    LINOP_LOCAL_STORE, /* Store to shared memory */
+    LINOP_LOAD,
+    LINOP_COMPUTE,
+    LINOP_STORE,
+    LINOP_LOOP,
+    LINOP_ENDLOOP,
+    LINOP_BARRIER,
+    LINOP_LOCAL_ALLOC,
+    LINOP_LOCAL_LOAD,
+    LINOP_LOCAL_STORE,
 } LinearOpKind;
 
 typedef struct {
     LinearOpKind kind;
-    UOpType uop;     /* The original operation (for COMPUTE) */
-    int dest_reg;    /* Destination virtual register */
-    int src_regs[8]; /* Source virtual registers */
+    UOpType uop;
+    int dest_reg;
+    int src_regs[8];
     int num_srcs;
-    Tensor* tensor;     /* Associated tensor (for LOAD/STORE) */
-    bool is_eliminated; /* True if this intermediate stays in reg */
+    Tensor* tensor;
+    bool is_eliminated;
 
-    int loop_axis;     /* Axis index (for LOOP/ENDLOOP) */
-    int loop_extent;   /* Trip count (for LOOP) */
-    int loop_stride;   /* Stride (for LOOP) */
-    int vec_width;     /* Vector width (for UPCAST-tagged ops) */
-    size_t local_size; /* Bytes (for LOCAL_ALLOC) */
+    int loop_axis;
+    int loop_extent;
+    int loop_stride;
+    int vec_width;
+    size_t local_size;
 } LinearOp;
 
 typedef struct LinearProgram {
     LinearOp* ops;
     int num_ops;
     int capacity;
-    int next_vreg; /* Next free virtual register */
+    int next_vreg;
 
-    int* loop_axes; /* Axis extents for each loop dimension */
+    int* loop_axes;
     int num_axes;
     int axes_capacity;
 
-    bool has_local_memory; /* Whether any local memory is in use */
-    size_t local_mem_used; /* Total shared memory allocated */
-    int group_dims[3];     /* Workgroup dimensions (x,y,z) */
+    bool has_local_memory;
+    size_t local_mem_used;
+    int group_dims[3];
 } LinearProgram;
 
 LinearProgram* linear_program_create(void);
@@ -70,4 +70,4 @@ int cml_linearize_group_count(const CMLFusionGroup* g);
 }
 #endif
 
-#endif /* CML_OPS_IR_LINEARIZE_H */
+#endif

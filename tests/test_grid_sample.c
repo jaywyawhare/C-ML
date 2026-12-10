@@ -1,10 +1,3 @@
-/*
- * affine_grid / grid_sample validation. Oracles: identity affine warp must
- * reproduce the image exactly (round-trip); bilinear/nearest sample values are
- * cross-checked against a numpy reference of torch's align_corners semantics
- * (anchor points hand-verified: center->5, corners->1/9); affine_grid gradient
- * is finite-differenced.
- */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,7 +24,7 @@ static int approx(const float* a, const float* b, int n, float tol) {
 }
 
 static int test_affine_grid_identity(void) {
-    float td[6] = {1, 0, 0, 0, 1, 0}; /* identity */
+    float td[6] = {1, 0, 0, 0, 1, 0};
     int tsh[3]  = {1, 2, 3};
     cml_reset_ir_context();
     Tensor* th = mk(td, tsh, 3, false);
@@ -41,10 +34,8 @@ static int test_affine_grid_identity(void) {
         return 0;
     }
     float* gd = (float*)tensor_data_ptr(g);
-    /* top-left (-1,-1), center (0,0), bottom-right (1,1). */
-    int ok = fabsf(gd[0] + 1) < 1e-5f && fabsf(gd[1] + 1) < 1e-5f && /* (0,0) */
-             fabsf(gd[8] - 0) < 1e-5f && fabsf(gd[9] - 0) < 1e-5f && /* center idx 4 -> 8,9 */
-             fabsf(gd[16] - 1) < 1e-5f && fabsf(gd[17] - 1) < 1e-5f; /* (2,2) */
+    int ok    = fabsf(gd[0] + 1) < 1e-5f && fabsf(gd[1] + 1) < 1e-5f && fabsf(gd[8] - 0) < 1e-5f &&
+             fabsf(gd[9] - 0) < 1e-5f && fabsf(gd[16] - 1) < 1e-5f && fabsf(gd[17] - 1) < 1e-5f;
     cml_reset_ir_context();
     return ok;
 }
@@ -68,7 +59,6 @@ static int test_identity_warp_roundtrip(void) {
     return ok;
 }
 
-/* 5 probe coords as a [1,5,1,2] grid; compare to the numpy reference vectors. */
 static int sample_probes(CMLGridSampleMode mode, CMLGridPadMode pad, bool ac, const float* want) {
     float img[9]   = {1, 2, 3, 4, 5, 6, 7, 8, 9};
     float grid[10] = {0, 0, -1, -1, 1, 1, -0.5f, 0.25f, 2, 2};

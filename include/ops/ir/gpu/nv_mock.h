@@ -46,5 +46,5 @@ int cml_nv_mock_munmap(void* addr, size_t length);
 }
 #endif
 
-#endif /* CML_NV_MOCK_GPU */
-#endif /* CML_GPU_NV_MOCK_H */
+#endif
+#endif

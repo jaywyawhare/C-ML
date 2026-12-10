@@ -26,4 +26,4 @@ CMLHeuristicConfig cml_heuristic_get_config(void);
 }
 #endif
 
-#endif /* CML_OPS_IR_HEURISTIC_OPT_H */
+#endif

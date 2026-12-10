@@ -1,5 +1,3 @@
-/* NumPy .npy I/O, validated against a real file produced by numpy.save (2x3 float32
- * [[0,1,2],[3,4,5]]) and a save->load round-trip. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +6,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-/* Exact bytes written by numpy.save for np.arange(6,dtype='<f4').reshape(2,3). */
 static const unsigned char NPY_REF[] = {
     147, 78,  85,  77,  80, 89, 1,  0,  118, 0,   123, 39,  100, 101, 115, 99,  114, 39,  58,
     32,  39,  60,  102, 52, 39, 44, 32, 39,  102, 111, 114, 116, 114, 97,  110, 95,  111, 114,
@@ -52,8 +49,6 @@ static int test_rejects_bad(void) {
     return cml_tensor_load_npy("/tmp/does_not_exist_xyz.npy") == NULL;
 }
 
-/* Property: for random float32 tensors of random rank and shape, save->load is
- * bit-exact (shape, rank and every element). Seeded so failures reproduce. */
 static unsigned prng_state = 0x9E3779B9u;
 static unsigned prng_next(void) {
     prng_state ^= prng_state << 13;

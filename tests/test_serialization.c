@@ -14,13 +14,11 @@
 static int test_model_save_load(void) {
     const char* filepath = "/tmp/cml_test_model.bin";
 
-    /* Create model */
     Sequential* model = cml_nn_sequential();
     sequential_add(model, (Module*)cml_nn_linear(4, 8, DTYPE_FLOAT32, DEVICE_CPU, true));
     sequential_add(model, (Module*)cml_nn_relu(false));
     sequential_add(model, (Module*)cml_nn_linear(8, 2, DTYPE_FLOAT32, DEVICE_CPU, true));
 
-    /* Save */
     int ret = model_save((Module*)model, filepath);
     if (ret != 0) {
         printf("(save failed) ");
@@ -28,13 +26,11 @@ static int test_model_save_load(void) {
         return 0;
     }
 
-    /* Create new model with same architecture */
     Sequential* loaded = cml_nn_sequential();
     sequential_add(loaded, (Module*)cml_nn_linear(4, 8, DTYPE_FLOAT32, DEVICE_CPU, true));
     sequential_add(loaded, (Module*)cml_nn_relu(false));
     sequential_add(loaded, (Module*)cml_nn_linear(8, 2, DTYPE_FLOAT32, DEVICE_CPU, true));
 
-    /* Load */
     ret = model_load((Module*)loaded, filepath);
     if (ret != 0) {
         printf("(load failed) ");
@@ -44,7 +40,6 @@ static int test_model_save_load(void) {
         return 0;
     }
 
-    /* Verify parameters match */
     Parameter** orig_params   = NULL;
     Parameter** loaded_params = NULL;
     int n_orig = 0, n_loaded = 0;
@@ -107,7 +102,6 @@ static int test_checkpoint_save_load(void) {
         return 0;
     }
 
-    /* Create matching model for load */
     Sequential* loaded = cml_nn_sequential();
     sequential_add(loaded, (Module*)cml_nn_linear(2, 4, DTYPE_FLOAT32, DEVICE_CPU, true));
 
@@ -147,12 +141,7 @@ static int test_checkpoint_save_load(void) {
 }
 
 /**
- * Non-trainable module state has to survive a save/load, and neither format used
- * to carry it: both walked parameters only, so a trained BatchNorm reloaded with
- * running_mean 0 / running_var 1 and eval-mode inference silently normalized
- * against the fresh module's stats. Both calls reported success.
- *
- * `safetensors` selects the format so the two paths share one body.
+ * Module buffers survive a save/load round trip in the selected format.
  * @param safetensors (bool)
  * @return (int)
  */
@@ -170,7 +159,6 @@ static int buffers_round_trip(bool safetensors) {
         return 0;
     }
 
-    /* Stamp every buffer with a value neither default init produces. */
     for (int i = 0; i < sm->num_buffers; i++) {
         if (tensor_ensure_executed(sm->buffers[i]) != 0) {
             module_free(sm);

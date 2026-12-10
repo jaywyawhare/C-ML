@@ -1,9 +1,5 @@
 /**
- * Finite-difference gradient check for the fused GRU cell (uop_gru_cell +
- * its VJP). Trains nothing: it compares the analytic weight gradient from one
- * backward against a central-difference numerical gradient of the same MSE
- * loss, which validates both the fused forward kernel and its hand-derived
- * backward end-to-end (through the LINEAR projections to the weights).
+ * Finite-difference gradient check for the fused GRU cell.
  */
 #include <math.h>
 #include <stdio.h>
@@ -66,7 +62,6 @@ int main(void) {
     GRUCell* c = cml_nn_gru_cell(IN, HID, true, DTYPE_FLOAT32, DEVICE_CPU);
     set_weights(c);
 
-    /* Analytic: one backward, snapshot weight_ih grad. */
     Tensor* wih = c->weight_ih->tensor;
     tensor_zero_grad(wih);
     {
@@ -85,7 +80,6 @@ int main(void) {
         analytic[i] = gd[i];
     cml_reset_ir_context();
 
-    /* Numerical: central difference of the loss w.r.t. each weight_ih entry. */
     const float eps = 1e-3f;
     float* w        = (float*)wih->data;
     float maxdiff   = 0.0f;
@@ -102,7 +96,7 @@ int main(void) {
             maxdiff = d;
     }
 
-    int pass = maxdiff < 1e-2f; /* finite-difference tolerance */
+    int pass = maxdiff < 1e-2f;
     printf("  weight_ih grad maxdiff=%.3e %s\n", (double)maxdiff, pass ? "PASS" : "FAIL");
     printf(pass ? "Fused GRU cell gradient check passed.\n" : "FAILED.\n");
     return pass ? 0 : 1;

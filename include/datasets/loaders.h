@@ -77,4 +77,4 @@ int cml_wikipedia_read_chunk(CMLWikipediaLoader* loader, int article_idx, char* 
 }
 #endif
 
-#endif /* CML_DATASET_LOADERS_H */
+#endif

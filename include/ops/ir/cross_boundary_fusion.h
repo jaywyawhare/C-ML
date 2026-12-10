@@ -1,9 +1,3 @@
-/*
- * Cross-boundary fusion between forward and backward passes.
- * Identifies patterns where forward computation intermediates can be
- * kept in registers for the backward pass, avoiding materialization.
- */
-
 #ifndef CML_CROSS_BOUNDARY_FUSION_H
 #define CML_CROSS_BOUNDARY_FUSION_H
 
@@ -14,9 +8,9 @@ extern "C" {
 #endif
 
 typedef enum {
-    CBF_SOFTMAX_CE = 0, /* softmax fwd + cross-entropy bwd -> softmax(x) - one_hot(y) */
-    CBF_LAYERNORM_BWD,  /* layernorm fwd + bwd -> keep mean/var in registers */
-    CBF_GELU_BWD,       /* gelu fwd + bwd -> save intermediate sigmoid */
+    CBF_SOFTMAX_CE = 0,
+    CBF_LAYERNORM_BWD,
+    CBF_GELU_BWD,
     CBF_PATTERN_COUNT
 } CMLCrossBoundaryPatternType;
 
@@ -45,4 +39,4 @@ CMLCrossBoundaryStats cml_cross_boundary_stats(const CMLCrossBoundaryFusion* fus
 }
 #endif
 
-#endif /* CML_CROSS_BOUNDARY_FUSION_H */
+#endif

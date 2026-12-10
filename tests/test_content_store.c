@@ -1,7 +1,3 @@
-/* Content-addressable tensor store: identical content hashes to one key and is
- * stored once (dedup), distinct content gets distinct keys, a get round-trips the
- * exact bytes, the key regenerates from the bytes (content-addressable), and a
- * one-bit change flips the key. Hotz's "hash value store" for weights. */
 #include "cml.h"
 #include "core/content_store.h"
 #include "tensor/tensor.h"
@@ -19,8 +15,8 @@ static int test_dedup_identical(void) {
     Tensor *a = mk(d, 2, 3), *b = mk(d, 2, 3);
     CMLCasKey ka, kb;
     int ok = cml_cas_put(s, a, &ka) == 0 && cml_cas_put(s, b, &kb) == 0;
-    ok     = ok && cml_cas_key_eq(ka, kb); /* same content -> same key */
-    ok     = ok && cml_cas_count(s) == 1;  /* stored once */
+    ok     = ok && cml_cas_key_eq(ka, kb);
+    ok     = ok && cml_cas_count(s) == 1;
     ok     = ok && cml_cas_contains(s, ka);
     tensor_free(a);
     tensor_free(b);

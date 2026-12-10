@@ -1,8 +1,6 @@
 /**
- * The fused softmax/log-softmax/recurrent/layernorm kernels compute in f32 and
- * cast half inputs/outputs at the boundary, so they handle non-f32 dtypes
- * natively (not garbage from misreading half data). This checks that each fused
- * op's bf16 forward matches its f32 reference within bf16 precision.
+ * Checks that fused softmax, log-softmax, recurrent and layernorm ops match f32 references for
+ * bf16.
  */
 #include <math.h>
 #include <stdio.h>
@@ -14,10 +12,8 @@
 static TensorConfig F32 = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-/* bf16 has ~3 significant bits of mantissa; tolerate its quantization. */
 #define TOL 3e-2f
 
-/* Build op(inputs...) for a given dtype; the builder reads leaves from `mk`. */
 typedef Tensor* (*OpBuilder)(Tensor** leaves, int n);
 
 /**
@@ -109,7 +105,6 @@ int main(void) {
     ok &= check("softmax", b_softmax, sm, sms, smn, 1);
     ok &= check("log_softmax", b_logsm, sm, sms, smn, 1);
 
-    /* RNN cell: ih, hh [1,H]. */
     float ih[3] = {0.3f, -0.2f, 0.5f}, hh[3] = {0.1f, 0.2f, -0.1f};
     int s13[]    = {1, 3};
     float* rnn[] = {ih, hh};
@@ -117,7 +112,6 @@ int main(void) {
     int rnnn[]   = {2, 2};
     ok &= check("rnn_cell", b_rnn, rnn, rnns, rnnn, 2);
 
-    /* GRU cell: ih, hh [1,3H], hidden [1,H], H=3. */
     float gih[9] = {0.3f, -0.2f, 0.5f, 0.1f, -0.4f, 0.2f, 0.0f, 0.3f, -0.1f};
     float ghh[9] = {0.1f, 0.2f, -0.1f, 0.0f, 0.3f, -0.2f, 0.4f, -0.3f, 0.2f};
     float ghd[3] = {0.2f, -0.1f, 0.3f};
@@ -127,7 +121,6 @@ int main(void) {
     int grun[]   = {2, 2, 2};
     ok &= check("gru_cell", b_gru, gru, grus, grun, 3);
 
-    /* LSTM cell: gates [1,4H], c_prev [1,H], H=3. */
     float lg[12] = {0.3f, -0.2f, 0.5f, 0.1f, -0.4f, 0.2f, 0.0f, 0.3f, -0.1f, 0.2f, 0.4f, -0.3f};
     float lc[3]  = {0.2f, -0.1f, 0.3f};
     int s112[] = {1, 12}, s13c[] = {1, 3};
@@ -136,7 +129,6 @@ int main(void) {
     int lstmn[]   = {2, 2};
     ok &= check("lstm_cell", b_lstm, lstm, lstms, lstmn, 2);
 
-    /* LayerNorm: x [1,D], gamma/beta [D], D=5. */
     float lx[5]  = {0.3f, -0.2f, 0.5f, 0.1f, -0.4f};
     float lgm[5] = {1.1f, 0.9f, 1.0f, 1.2f, 0.8f};
     float lbt[5] = {0.0f, 0.1f, -0.1f, 0.0f, 0.05f};
@@ -146,7 +138,6 @@ int main(void) {
     int lnn[]   = {2, 1, 1};
     ok &= check("layernorm", b_layernorm, ln, lns, lnn, 3);
 
-    /* RMSNorm: x [1,D], weight [D], D=5. */
     float rx[5] = {0.3f, -0.2f, 0.5f, 0.1f, -0.4f};
     float rw[5] = {1.1f, 0.9f, 1.0f, 1.2f, 0.8f};
     int rs[] = {1, 5}, rws[] = {5};

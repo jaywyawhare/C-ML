@@ -1,5 +1,3 @@
-/* Higher-order statistics (skewness, kurtosis, z-score, nanmean, nansum), checked against
- * SciPy (scipy.stats.skew/kurtosis/zscore) and NumPy (np.nanmean/nansum). */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -14,8 +12,7 @@ static float at(Tensor* t, int i) {
 static int test_skew_kurt(void) {
     float d[] = {2, 4, 4, 4, 5, 5, 7, 9};
     Tensor* D = cml_tensor_1d(d, 8);
-    int ok    = fabsf(cml_skewness(D) - 0.65625f) < 1e-4f && /* scipy.stats.skew */
-             fabsf(cml_kurtosis(D) + 0.21875f) < 1e-4f;      /* scipy.stats.kurtosis */
+    int ok = fabsf(cml_skewness(D) - 0.65625f) < 1e-4f && fabsf(cml_kurtosis(D) + 0.21875f) < 1e-4f;
     tensor_free(D);
     return ok;
 }

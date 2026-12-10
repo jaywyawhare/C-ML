@@ -16,7 +16,6 @@ static int test_cuda_detection(void) {
     bool available = cml_cuda_available();
     printf("(available=%s) ", available ? "yes" : "no");
 
-    // Test passes regardless of availability - we just verify the function works
     return 1;
 }
 
@@ -30,7 +29,7 @@ static int test_cuda_lifecycle(void) {
     if (!backend)
         return 0;
 
-    int result = cml_cuda_backend_init(backend, 0); // device 0
+    int result = cml_cuda_backend_init(backend, 0);
     printf("(init=%s) ", result == 0 ? "ok" : "failed");
 
     cml_cuda_backend_free(backend);
@@ -53,7 +52,7 @@ static int test_rocm_lifecycle(void) {
     if (!backend)
         return 0;
 
-    int result = cml_rocm_backend_init(backend, 0); // device 0
+    int result = cml_rocm_backend_init(backend, 0);
     printf("(init=%s) ", result == 0 ? "ok" : "failed");
 
     cml_rocm_backend_free(backend);
@@ -86,12 +85,10 @@ static int test_blas_sgemm(void) {
         return 1;
     }
 
-    // Test 2x2 matrix multiplication
-    float A[] = {1.0f, 2.0f, 3.0f, 4.0f}; // 2x2
-    float B[] = {5.0f, 6.0f, 7.0f, 8.0f}; // 2x2
-    float C[] = {0.0f, 0.0f, 0.0f, 0.0f}; // 2x2
+    float A[] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float B[] = {5.0f, 6.0f, 7.0f, 8.0f};
+    float C[] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    // C = 1.0 * A @ B + 0.0 * C
     int result = cml_blas_sgemm(ctx, A, B, C, 2, 2, 2, 1.0f, 0.0f);
 
     if (result != 0) {
@@ -99,8 +96,6 @@ static int test_blas_sgemm(void) {
         return 0;
     }
 
-    // Expected: [[1*5+2*7, 1*6+2*8], [3*5+4*7, 3*6+4*8]]
-    //         = [[19, 22], [43, 50]]
     float expected[] = {19.0f, 22.0f, 43.0f, 50.0f};
     int success      = 1;
     for (int i = 0; i < 4; i++) {
@@ -127,18 +122,14 @@ static int test_blas_vector_ops(void) {
     float x[] = {1.0f, 2.0f, 3.0f, 4.0f};
     float y[] = {5.0f, 6.0f, 7.0f, 8.0f};
 
-    // Test dot product
     float dot = cml_blas_sdot(ctx, x, y, 4);
-    // Expected: 1*5 + 2*6 + 3*7 + 4*8 = 5 + 12 + 21 + 32 = 70
     if (dot != 70.0f) {
         printf("(dot=%.1f expected 70.0) ", dot);
         cml_blas_free(ctx);
         return 0;
     }
 
-    // Test norm
     float norm = cml_blas_snrm2(ctx, x, 4);
-    // Expected: sqrt(1 + 4 + 9 + 16) = sqrt(30) ~ 5.477
     if (norm < 5.4f || norm > 5.5f) {
         printf("(norm=%.3f expected ~5.477) ", norm);
         cml_blas_free(ctx);
@@ -164,7 +155,6 @@ static int test_all_backends_summary(void) {
     int num = cml_dispatch_detect_backends(ctx);
     printf("(%d backends detected) ", num);
 
-    // Print which ones
     printf("\n    Available: ");
     for (int i = 0; i < CML_BACKEND_COUNT; i++) {
         CMLBackendType bt = (CMLBackendType)i;
@@ -175,7 +165,7 @@ static int test_all_backends_summary(void) {
     printf("\n    ");
 
     cml_dispatch_free(ctx);
-    return (num >= 1); // At least CPU fallback
+    return (num >= 1);
 }
 
 int main(void) {

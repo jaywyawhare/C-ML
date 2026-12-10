@@ -228,13 +228,13 @@ static int test_param_cse_dedup(void) {
         data[i] = (float)i;
     int sh[2] = {4, 4};
     Tensor* a = cml_tensor(data, sh, 2, NULL);
-    Tensor* t = cml_transpose(a, 0, 1); /* non-contiguous -> reshape emits a node */
+    Tensor* t = cml_transpose(a, 0, 1);
 
     int r16[1] = {16};
     Tensor* r1 = cml_reshape(t, r16, 1);
-    Tensor* r2 = cml_reshape(t, r16, 1); /* identical reshape -> CSE to the same node */
+    Tensor* r2 = cml_reshape(t, r16, 1);
     int r28[2] = {2, 8};
-    Tensor* r3 = cml_reshape(t, r28, 2); /* different params -> distinct node */
+    Tensor* r3 = cml_reshape(t, r28, 2);
 
     int ok =
         r1 && r2 && r3 && r1->ir_node && r1->ir_node == r2->ir_node && r3->ir_node != r1->ir_node;
@@ -255,7 +255,7 @@ static int test_commutative_cse(void) {
     Tensor* a  = cml_tensor(d1, sh, 1, NULL);
     Tensor* b  = cml_tensor(d2, sh, 1, NULL);
     Tensor* ab = cml_add(a, b);
-    Tensor* ba = cml_add(b, a); /* canonicalized -> same node as a+b */
+    Tensor* ba = cml_add(b, a);
     int ok     = ab && ba && ab->ir_node && ab->ir_node == ba->ir_node;
     tensor_free(ab);
     tensor_free(ba);

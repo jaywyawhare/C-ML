@@ -26,13 +26,11 @@ static void test_cache_miss(void) {
     CMLBeamSearchCtx* ctx = cml_beam_search_create();
     REQUIRE(ctx != NULL);
 
-    /* Lookup on empty cache should return -1 (not found) */
     CMLBeamConfig config;
     memset(&config, 0, sizeof(config));
     int ret = cml_beam_search_lookup(ctx, 0xDEADBEEF, &config);
     REQUIRE(ret == -1);
 
-    /* Try another hash */
     ret = cml_beam_search_lookup(ctx, 12345, &config);
     REQUIRE(ret == -1);
 
@@ -46,7 +44,6 @@ static void test_store_and_lookup(void) {
     CMLBeamSearchCtx* ctx = cml_beam_search_create();
     REQUIRE(ctx != NULL);
 
-    /* Store a config */
     CMLBeamConfig stored_config;
     memset(&stored_config, 0, sizeof(stored_config));
     stored_config.block_size_x  = 128;
@@ -59,7 +56,6 @@ static void test_store_and_lookup(void) {
     int ret       = cml_beam_search_store(ctx, hash, &stored_config, 42.5);
     REQUIRE(ret == 0);
 
-    /* Lookup the stored config */
     CMLBeamConfig found_config;
     memset(&found_config, 0, sizeof(found_config));
     ret = cml_beam_search_lookup(ctx, hash, &found_config);
@@ -68,7 +64,6 @@ static void test_store_and_lookup(void) {
     REQUIRE(found_config.unroll_factor == 4);
     REQUIRE(found_config.vec_width == 4);
 
-    /* Lookup a different hash should still miss */
     ret = cml_beam_search_lookup(ctx, 0xDEAD, &found_config);
     REQUIRE(ret == -1);
 
@@ -82,7 +77,6 @@ static void test_store_multiple(void) {
     CMLBeamSearchCtx* ctx = cml_beam_search_create();
     REQUIRE(ctx != NULL);
 
-    /* Store several configs with different hashes */
     for (int i = 0; i < 10; i++) {
         CMLBeamConfig cfg;
         memset(&cfg, 0, sizeof(cfg));
@@ -93,7 +87,6 @@ static void test_store_multiple(void) {
         REQUIRE(ret == 0);
     }
 
-    /* Verify all can be looked up */
     for (int i = 0; i < 10; i++) {
         CMLBeamConfig found;
         memset(&found, 0, sizeof(found));
@@ -121,13 +114,10 @@ static void test_tune(void) {
     int ret = cml_beam_search_tune(ctx, 0xABCD, total, 2, shape, &best);
     REQUIRE(ret == 0);
 
-    /* The best config should have reasonable block sizes (> 0) */
     REQUIRE(best.block_size_x > 0);
 
-    /* Register-heavy configs are pruned, so the winner stays within the cap. */
     REQUIRE(best.unroll_factor * best.vec_width <= CML_BEAM_MAX_UPCAST);
 
-    /* After tuning, the result should be cached */
     CMLBeamConfig cached;
     memset(&cached, 0, sizeof(cached));
     ret = cml_beam_search_lookup(ctx, 0xABCD, &cached);

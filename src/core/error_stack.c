@@ -117,9 +117,7 @@ void error_stack_cleanup(void) {
 }
 
 /**
- * Record an error (code, message, source location) on the thread-local stack,
- * copying strings into ring buffers. Oldest entry is evicted when full, and any
- * registered notify callback fires. Falls back to stderr if allocation failed.
+ * Push an error onto the thread-local ring-buffer stack and fire the notify callback.
  * @param code (int)
  * @param message (const char*)
  * @param file (const char*)

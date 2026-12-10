@@ -131,7 +131,6 @@ ConvTranspose3d* nn_conv_transpose3d(int in_channels, int out_channels, int kern
     layer->dilation[2]       = 1;
     layer->use_bias          = use_bias;
 
-    /* Weight: [in_channels, out_channels, kd, kh, kw] */
     int weight_shape[] = {in_channels, out_channels, kernel_size, kernel_size, kernel_size};
     TensorConfig config =
         (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};

@@ -1,6 +1,3 @@
-/* BPE tokenizer training: learns merges from a repetitive corpus (so the vocabulary
- * grows past the distinct characters), encode/decode round-trips the text exactly, and
- * learned merges compress a training string below its character count. */
 #include <stdio.h>
 #include <string.h>
 #include "cml.h"
@@ -13,15 +10,12 @@ static int test_trains_and_roundtrips(void) {
     if (!tok)
         return 0;
 
-    /* Distinct chars are a,b,c,space = 4; merges should have added more. */
     int ok = cml_tokenizer_vocab_size(tok) > 4;
 
-    /* Round-trip a training string exactly. */
     const char* text = "ababab";
     int n            = 0;
     int* ids         = cml_tokenizer_encode(tok, text, &n);
     ok &= ids != NULL && n > 0;
-    /* merges collapsed "ab" pairs, so fewer tokens than the 6 characters */
     ok &= n < (int)strlen(text);
     char* back = cml_tokenizer_decode(tok, ids, n);
     ok &= back != NULL && strcmp(back, text) == 0;
@@ -33,7 +27,6 @@ static int test_trains_and_roundtrips(void) {
 }
 
 static int test_roundtrip_unseen_chars(void) {
-    /* Characters present in the corpus round-trip even in new arrangements. */
     const char* corpus[] = {"hello world hello"};
     CMLTokenizer* tok    = cml_tokenizer_train(corpus, 1, 30);
     if (!tok)

@@ -1,4 +1,3 @@
-/* Digital filtering (lfilter, medfilt, Savitzky-Golay), checked against scipy.signal. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"

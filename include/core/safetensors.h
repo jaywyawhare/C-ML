@@ -24,4 +24,4 @@ int module_load_safetensors(Module* module, const char* filepath);
 }
 #endif
 
-#endif // CML_CORE_SAFETENSORS_H
+#endif

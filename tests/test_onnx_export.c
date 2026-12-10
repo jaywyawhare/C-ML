@@ -1,11 +1,3 @@
-/*
- * ONNX export round-trip tests.
- *
- * Export a CML graph to ONNX bytes, re-parse them with the independent
- * importer, execute with cml_onnx_run, and compare against the eager result.
- * The exporter and importer share no serialization code, so numeric
- * agreement validates both protobuf encodings and op mapping.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,9 +38,8 @@ static void test_roundtrip_matmul_add_relu(void) {
 
     const char* path = "/tmp/cml_onnx_rt.onnx";
 
-    float xd[6]  = {1, -2, 3, -4, 5, -6}; /* [2,3] */
+    float xd[6]  = {1, -2, 3, -4, 5, -6};
     float wd[12] = {
-        /* [3,4] */
         0.1f, 0.2f, 0.3f, 0.4f, -0.5f, 0.6f, -0.7f, 0.8f, 0.9f, -1.0f, 1.1f, -1.2f,
     };
     float bd[4]  = {0.5f, -0.5f, 0.25f, -0.25f};
@@ -67,7 +58,6 @@ static void test_roundtrip_matmul_add_relu(void) {
     int rc = cml_onnx_export_graph(R->ir_context, (Tensor*[]){X}, 1, (Tensor*[]){R}, 1, path);
     CHECK("export succeeded", rc == 0);
 
-    /* eager reference for a fresh input X2 */
     float x2d[6] = {-1.5f, 2.5f, -0.5f, 0.25f, -0.75f, 1.25f};
     float ref[8];
     for (int i = 0; i < 2; i++)
@@ -78,7 +68,6 @@ static void test_roundtrip_matmul_add_relu(void) {
             ref[i * 4 + j] = acc > 0 ? acc : 0;
         }
 
-    /* re-parse and run with fresh input data */
     size_t flen = 0;
     char* bytes = read_file(path, &flen);
     CHECK("model file readable", bytes != NULL);
@@ -87,7 +76,7 @@ static void test_roundtrip_matmul_add_relu(void) {
 
     if (m) {
         CHECK("node count preserved", m->graph.num_nodes == 3);
-        CHECK("initializer count", m->graph.num_initializers == 2); /* W, B */
+        CHECK("initializer count", m->graph.num_initializers == 2);
         CHECK("input count", m->graph.num_inputs == 1);
         CHECK("output count", m->graph.num_outputs == 1);
 
@@ -148,8 +137,6 @@ static void test_roundtrip_linear(void) {
     CMLONNXModel* m = cml_onnx_load_buffer((const uint8_t*)bytes, flen);
     CHECK("reimport succeeded", m != NULL);
     if (m) {
-        /* UOP_LINEAR may lower to a short matmul chain; the final node must
-         * be the fused Gemm carrying transB=1. */
         int last = m->graph.num_nodes - 1;
         CHECK("final op is Gemm", last >= 0 && strcmp(m->graph.nodes[last].op_type, "Gemm") == 0);
         int transb = -1;
@@ -167,9 +154,7 @@ static void test_roundtrip_linear(void) {
 }
 
 /**
- * Flatten over a partial dim range has no single-op ONNX equivalent (ONNX
- * Flatten always runs to the last dim), so the exporter lowers it to an explicit
- * Reshape. It used to fail the export outright.
+ * Check that a partial-range Flatten exports as a Reshape.
  * @return (void)
  */
 static void test_partial_flatten_lowers_to_reshape(void) {
@@ -177,8 +162,6 @@ static void test_partial_flatten_lowers_to_reshape(void) {
 
     const char* path = "/tmp/cml_onnx_flat.onnx";
 
-    /* [2,3,4,5]; flatten dims 1..2 -> [2,12,5], which stops short of the last
-     * dim and so cannot be a plain ONNX Flatten. */
     int xshape[]     = {2, 3, 4, 5};
     TensorConfig cfg = {0};
     static float xd[120];
@@ -205,8 +188,6 @@ static void test_partial_flatten_lowers_to_reshape(void) {
         int last = m->graph.num_nodes - 1;
         CHECK("final op is Reshape",
               last >= 0 && strcmp(m->graph.nodes[last].op_type, "Reshape") == 0);
-        /* Reshape takes its target shape as a second operand, so the lowering
-         * must have emitted a shape initializer alongside it. */
         CHECK("shape initializer emitted", m->graph.num_initializers >= 1);
         CHECK("Reshape has two inputs", last >= 0 && m->graph.nodes[last].num_inputs == 2);
 
@@ -220,7 +201,6 @@ static void test_partial_flatten_lowers_to_reshape(void) {
             tensor_ensure_executed(out_t);
             float* od = (float*)out_t->data;
             int ok    = od != NULL && out_t->numel == 120;
-            /* A reshape is a relabelling: the values come back in input order. */
             for (size_t i = 0; ok && i < out_t->numel; i++)
                 ok = APPROX(od[i], xd[i]);
             CHECK("values preserved through the reshape", ok);
@@ -245,11 +225,8 @@ static void test_full_flatten_stays_flatten(void) {
     static float xd2[24];
     for (int i = 0; i < 24; i++)
         xd2[i] = (float)i;
-    /* A materialized leaf, not a fill: exporting a zero-input creation op forces
-     * its execution, and that runs the decompose pass which rewrites FLATTEN to
-     * RESHAPE before the exporter ever sees it. */
     Tensor* X = tensor_from_data(xd2, xshape, 3, &cfg);
-    Tensor* F = uop_flatten(X, 1, 2); /* -> [2,12]; end_dim IS the last dim */
+    Tensor* F = uop_flatten(X, 1, 2);
     CHECK("full flatten built", F != NULL && F->ndim == 2);
 
     int rc = cml_onnx_export_graph(F->ir_context, (Tensor*[]){X}, 1, (Tensor*[]){F}, 1, path);
@@ -271,12 +248,7 @@ static void test_full_flatten_stays_flatten(void) {
 }
 
 /**
- * Pooling round-trip. The importer used to reduce over the whole spatial extent
- * (a global pool), so this shape check is the thing that would have caught it.
- *
- * Note the graph is exported WITHOUT being executed first: execution runs the
- * decompose pass, which rewrites MAXPOOL2D into UNFOLD + a reduce, and UNFOLD has
- * no ONNX equivalent. Export the graph you built, not the lowered one.
+ * Check a MaxPool export/import/run round-trip on the unexecuted graph.
  * @return (void)
  */
 static void test_roundtrip_maxpool(void) {

@@ -113,7 +113,7 @@ static float* load_mnist_labels(const char* filename, int* num_labels) {
 
 static float calculate_accuracy(Tensor* predictions, Tensor* targets, int num_samples) {
     float* pred_data   = (float*)tensor_data_ptr(predictions);
-    float* target_data = (float*)tensor_data_ptr(targets); // One-hot [N, 10]
+    float* target_data = (float*)tensor_data_ptr(targets);
     if (!pred_data || !target_data)
         return 0.0f;
 

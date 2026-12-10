@@ -1,21 +1,3 @@
-/*
- * sim_test.c - Seeded deterministic simulation + OOM sweep for C-ML
- *
- * Inspired by TigerBeetle's VOPR: given a seed, generate a random computation
- * graph, run it twice and assert bit-identical results (determinism), then sweep
- * all allocation sites causing each one to fail in turn and assert no crash
- * (graceful OOM handling everywhere).
- *
- * Usage:
- *   sim_test                    # random seed, 64 iterations
- *   sim_test --seed 42          # fixed seed
- *   sim_test --iters 256        # more iterations
- *   sim_test --oom-sweep        # OOM sweep (slow but thorough)
- *   sim_test --grad-check       # gradient correctness via finite differences
- *
- * Exit 0 = all checks pass.  Exit 1 = found a bug (seed printed for repro).
- */
-
 #include "cml.h"
 #include "alloc/cml_allocator.h"
 #include "core/threefry.h"
@@ -31,8 +13,6 @@
 #include <math.h>
 #include <time.h>
 
-/* ── tiny PRNG for workload generation (separate from cml's RNG) ──────────── */
-
 typedef struct { uint64_t s[2]; } Xorshift128;
 
 static uint64_t xs_next(Xorshift128* x) {
@@ -47,19 +27,16 @@ static uint64_t xs_next(Xorshift128* x) {
 static void xs_seed(Xorshift128* x, uint64_t seed) {
     x->s[0] = seed ^ 0x9e3779b97f4a7c15ULL;
     x->s[1] = seed ^ 0x6c62272e07bb0142ULL;
-    /* warm up */
     for (int i = 0; i < 8; i++) xs_next(x);
 }
 
-static int xs_range(Xorshift128* x, int lo, int hi) { /* [lo, hi) */
+static int xs_range(Xorshift128* x, int lo, int hi) {
     return lo + (int)(xs_next(x) % (uint64_t)(hi - lo));
 }
 
 static float xs_float(Xorshift128* x) {
     return (float)(xs_next(x) >> 11) * (1.0f / (float)(1ULL << 53));
 }
-
-/* ── workload: random tensor ops ─────────────────────────────────────────── */
 
 #define MAX_TENSORS 16
 #define MAX_OPS     32
@@ -71,9 +48,9 @@ typedef struct {
 
 static ShapeSpec random_shape(Xorshift128* x) {
     ShapeSpec s = {0};
-    s.ndim = xs_range(x, 1, 4); /* 1-3 dims */
+    s.ndim = xs_range(x, 1, 4);
     for (int i = 0; i < s.ndim; i++)
-        s.shape[i] = xs_range(x, 1, 9); /* 1-8 per dim */
+        s.shape[i] = xs_range(x, 1, 9);
     return s;
 }
 
@@ -97,11 +74,10 @@ static const char* op_name(SimOpKind op) {
     }
 }
 
-/* Result of running a workload: byte fingerprint of all realized tensors */
 typedef struct {
     uint64_t fingerprint;
     int      num_ops_executed;
-    bool     had_null;       /* some op returned NULL (OK as long as no crash) */
+    bool     had_null;
 } WorkloadResult;
 
 static uint64_t hash_tensor(Tensor* t) {
@@ -109,14 +85,13 @@ static uint64_t hash_tensor(Tensor* t) {
     if (tensor_realize(t) != 0) return 0xBAD0BAD0BAD0BAD0ULL;
     float* data = (float*)tensor_data_ptr(t);
     if (!data) return 0xDEADC0DEDEADC0DEULL;
-    uint64_t h = 0xcbf29ce484222325ULL; /* FNV-1a offset basis */
+    uint64_t h = 0xcbf29ce484222325ULL;
     for (size_t i = 0; i < t->numel; i++) {
         uint32_t bits;
         memcpy(&bits, &data[i], 4);
         h ^= (uint64_t)bits;
         h *= 0x100000001b3ULL;
     }
-    /* also hash the shape so a wrong shape is detected */
     for (int d = 0; d < t->ndim; d++) {
         h ^= (uint64_t)(unsigned)t->shape[d] << (d * 8);
         h *= 0x100000001b3ULL;
@@ -133,7 +108,6 @@ static WorkloadResult run_workload(uint64_t seed, bool verbose) {
     cml_seed(seed);
     cml_ir_reset_global_context();
 
-    /* create some leaf tensors with known data */
     int n_tensors = xs_range(&x, 2, MAX_TENSORS + 1);
     Tensor* tensors[MAX_TENSORS] = {0};
     ShapeSpec shapes[MAX_TENSORS];
@@ -155,7 +129,6 @@ static WorkloadResult run_workload(uint64_t seed, bool verbose) {
         }
     }
 
-    /* run random ops */
     int n_ops = xs_range(&x, 4, MAX_OPS + 1);
     for (int op_i = 0; op_i < n_ops; op_i++) {
         int a_idx = xs_range(&x, 0, n_tensors);
@@ -210,9 +183,6 @@ static WorkloadResult run_workload(uint64_t seed, bool verbose) {
 
         res.num_ops_executed++;
         if (out) {
-            /* Realize immediately: the lazy IR node references the input tensor.
-             * If we store 'out' into the same slot as the input and then free the
-             * old tensor, the IR dangling-pointer read causes non-deterministic results. */
             if (tensor_realize(out) != 0) {
                 tensor_free(out);
                 out = NULL;
@@ -229,7 +199,6 @@ static WorkloadResult run_workload(uint64_t seed, bool verbose) {
         }
     }
 
-    /* fingerprint all live tensors */
     for (int i = 0; i < n_tensors; i++) {
         if (tensors[i]) {
             res.fingerprint ^= hash_tensor(tensors[i]) ^ ((uint64_t)i * 0x9e3779b97f4a7c15ULL);
@@ -240,8 +209,6 @@ static WorkloadResult run_workload(uint64_t seed, bool verbose) {
     cml_ir_reset_global_context();
     return res;
 }
-
-/* ── determinism check ───────────────────────────────────────────────────── */
 
 static bool check_determinism(uint64_t seed, bool verbose) {
     WorkloadResult r1 = run_workload(seed, false);
@@ -257,28 +224,20 @@ static bool check_determinism(uint64_t seed, bool verbose) {
     return true;
 }
 
-/* ── OOM sweep ───────────────────────────────────────────────────────────── */
-
 static bool oom_sweep(uint64_t seed) {
-    /* First: count how many allocations a normal run uses */
     cml_malloc_fault_reset();
     run_workload(seed, false);
     long total_allocs = cml_malloc_alloc_index();
 
-    /* Now: for each allocation index, make it fail */
     int failures = 0;
     for (long n = 0; n < total_allocs; n++) {
         cml_malloc_fault_after((int)n);
-        /* run_workload must not crash regardless of where OOM is injected */
         run_workload(seed, false);
-        /* if we got here without SIGSEGV/abort, this site is handled */
         cml_malloc_fault_reset();
     }
     (void)failures;
-    return true; /* if we get here, no crash at any site */
+    return true;
 }
-
-/* ── gradient check ──────────────────────────────────────────────────────── */
 
 static float finite_diff_grad(Tensor* (*f)(Tensor*), Tensor* x, size_t idx, float eps) {
     float* data = (float*)tensor_data_ptr(x);
@@ -313,11 +272,9 @@ static float finite_diff_grad(Tensor* (*f)(Tensor*), Tensor* x, size_t idx, floa
 }
 
 static bool grad_check_op(const char* name, Tensor* (*f)(Tensor*), Tensor* x, float tol) {
-    /* autograd gradient */
     Tensor* y = f(x);
     if (!y) { printf("  SKIP grad_check %s (op returned NULL)\n", name); return true; }
 
-    /* sum output so grad flows to every input element */
     Tensor* ones = tensor_ones_like(y);
     tensor_backward(y, ones, false, false);
     tensor_free(ones);
@@ -327,11 +284,11 @@ static bool grad_check_op(const char* name, Tensor* (*f)(Tensor*), Tensor* x, fl
     if (!ag || !xd) {
         tensor_free(y);
         cml_ir_reset_global_context();
-        return true; /* can't check without grad */
+        return true;
     }
 
     bool ok = true;
-    size_t n_check = x->numel < 8 ? x->numel : 8; /* check up to 8 elements */
+    size_t n_check = x->numel < 8 ? x->numel : 8;
     for (size_t i = 0; i < n_check; i++) {
         float fd = finite_diff_grad(f, x, i, 1e-3f);
         float an = ag[i];
@@ -369,8 +326,6 @@ static bool run_grad_checks(void) {
     return all_ok;
 }
 
-/* ── main ────────────────────────────────────────────────────────────────── */
-
 int main(int argc, char** argv) {
     uint64_t seed     = (uint64_t)time(NULL) ^ (uint64_t)(uintptr_t)argv;
     int      iters    = 64;
@@ -390,8 +345,6 @@ int main(int argc, char** argv) {
 
     cml_init();
 
-    /* Force single-threaded execution so floating-point ops are deterministic.
-     * Multi-threaded matmul reorders FP additions, breaking bit-exact reproducibility. */
     ThreadPool* single = threadpool_create(1);
     if (single) threadpool_set_global(single);
 
@@ -400,7 +353,6 @@ int main(int argc, char** argv) {
 
     int failures = 0;
 
-    /* --- determinism sweep --- */
     printf("[1/3] Determinism (%d seeds)...\n", iters);
     for (int i = 0; i < iters; i++) {
         uint64_t s = seed + (uint64_t)i;
@@ -411,7 +363,6 @@ int main(int argc, char** argv) {
     }
     printf("  done  failures=%d\n", failures);
 
-    /* --- OOM sweep (optional, slow) --- */
     if (oom) {
         printf("[2/3] OOM sweep (seed=0x%016llx)...\n", (unsigned long long)seed);
         if (!oom_sweep(seed)) failures++;
@@ -420,7 +371,6 @@ int main(int argc, char** argv) {
         printf("[2/3] OOM sweep skipped (pass --oom-sweep to enable)\n");
     }
 
-    /* --- gradient check --- */
     if (gradchk) {
         printf("[3/3] Gradient check...\n");
         if (!run_grad_checks()) failures++;

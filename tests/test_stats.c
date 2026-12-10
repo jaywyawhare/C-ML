@@ -1,5 +1,3 @@
-/* Descriptive statistics (median, quantile, percentile, covariance, correlation), checked
- * against NumPy reference values (np.median/quantile/cov/corrcoef). */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -14,9 +12,8 @@ static float at(Tensor* t, int i) {
 static int test_median_quantile(void) {
     float x[] = {3, 1, 4, 1, 5, 9, 2, 6};
     Tensor* X = cml_tensor_1d(x, 8);
-    int ok    = fabsf(cml_median(X) - 3.5f) < 1e-5f &&        /* np.median */
-             fabsf(cml_quantile(X, 0.25f) - 1.75f) < 1e-5f && /* np.quantile 0.25 */
-             fabsf(cml_quantile(X, 0.90f) - 6.9f) < 1e-4f &&  /* np.quantile 0.90 */
+    int ok = fabsf(cml_median(X) - 3.5f) < 1e-5f && fabsf(cml_quantile(X, 0.25f) - 1.75f) < 1e-5f &&
+             fabsf(cml_quantile(X, 0.90f) - 6.9f) < 1e-4f &&
              fabsf(cml_percentile(X, 50.0f) - 3.5f) < 1e-5f;
     tensor_free(X);
     return ok;
@@ -25,14 +22,13 @@ static int test_median_quantile(void) {
 static int test_quantile_edges(void) {
     float x[] = {2, 8, 5};
     Tensor* X = cml_tensor_1d(x, 3);
-    int ok    = fabsf(cml_quantile(X, 0.0f) - 2.0f) < 1e-6f && /* min */
-             fabsf(cml_quantile(X, 1.0f) - 8.0f) < 1e-6f;      /* max */
+    int ok =
+        fabsf(cml_quantile(X, 0.0f) - 2.0f) < 1e-6f && fabsf(cml_quantile(X, 1.0f) - 8.0f) < 1e-6f;
     tensor_free(X);
     return ok;
 }
 
 static int test_cov(void) {
-    /* rows are variables; np.cov -> [[5/3, 1],[1, 5/3]]. */
     float m[] = {1, 2, 3, 4, 2, 1, 4, 3};
     Tensor* M = cml_tensor_2d(m, 2, 4);
     Tensor* C = cml_cov(M, true);
@@ -44,7 +40,6 @@ static int test_cov(void) {
 }
 
 static int test_corrcoef(void) {
-    /* np.corrcoef -> [[1, 0.6],[0.6, 1]]. */
     float m[] = {1, 2, 3, 4, 2, 1, 4, 3};
     Tensor* M = cml_tensor_2d(m, 2, 4);
     Tensor* R = cml_corrcoef(M, true);
@@ -57,7 +52,7 @@ static int test_corrcoef(void) {
 
 static int test_rejects_bad(void) {
     float m[] = {1, 2};
-    Tensor* M = cml_tensor_2d(m, 2, 1); /* one observation per variable -> undefined cov */
+    Tensor* M = cml_tensor_2d(m, 2, 1);
     Tensor* C = cml_cov(M, true);
     int ok    = C == NULL;
     tensor_free(M);

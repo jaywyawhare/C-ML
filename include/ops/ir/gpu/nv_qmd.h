@@ -52,4 +52,4 @@ int nv_parse_cubin(const void* cubin, size_t size, const char* kernel_name, NVKe
 }
 #endif
 
-#endif /* CML_GPU_NV_QMD_H */
+#endif

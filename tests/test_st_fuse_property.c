@@ -1,11 +1,3 @@
-/* Property test for movement fusion into fused elementwise kernels. For many
- * random trials it picks a random movement op (transpose/flip/narrow) on a random
- * shape, then builds a RANDOM elementwise chain (relu followed by 1-3 add/sub/mul
- * steps against random biases) over it. The fused result (default-on) is compared
- * against the same chain recomputed in C from the movement materialized by the
- * ordinary non-fused kernel - an independent path. Each trial asserts fusion
- * actually fired. This generalizes well beyond the fixed relu+add coverage cases:
- * random shapes, random chain shapes/ops, and random movement params. */
 #include "cml.h"
 #include "tensor/tensor.h"
 #include "test_harness.h"
@@ -27,11 +19,8 @@ static uint64_t rnd(void) {
 static int ri(int lo, int hi) { return lo + (int)(rnd() % (uint64_t)(hi - lo + 1)); }
 static float rf(void) { return (float)ri(-40, 40) * 0.25f; }
 
-/* Apply a random movement op to a fresh tensor built from d/shp. Returns the
- * movement tensor; writes the output numel. Both ax/params come from the shared
- * spec so the reference and fused builds are identical. */
 typedef struct {
-    int op; /* 0 transpose, 1 flip, 2 narrow */
+    int op;
     int a0, a1, start, len;
 } MovSpec;
 
@@ -50,9 +39,8 @@ static Tensor* build_mov(const float* d, const int* shp, int nd, const MovSpec* 
     return y;
 }
 
-/* One chain step: result = op(x, bias) with op in {+,-,*}. */
 typedef struct {
-    int op; /* 0 add, 1 sub, 2 mul */
+    int op;
     float bias[MAXN];
 } ChainStep;
 
@@ -83,7 +71,7 @@ static int test_fusion_random(void) {
 
         MovSpec s;
         s.op = ri(0, 2);
-        if (s.op == 0) { /* transpose two distinct axes */
+        if (s.op == 0) {
             s.a0 = ri(0, nd - 1);
             s.a1 = ri(0, nd - 1);
             if (s.a0 == s.a1)
@@ -102,13 +90,10 @@ static int test_fusion_random(void) {
             tensor_free(mvf);
             continue;
         }
-        /* bias tensors share the movement's output shape so the elementwise ops
-         * are full-size (no broadcast). */
         int osh[MAXD], ond = mvf->ndim;
         for (int i = 0; i < ond; ++i)
             osh[i] = mvf->shape[i];
 
-        /* random chain: relu then 1..3 binary steps against random biases */
         int steps = ri(1, 3);
         ChainStep ch[3];
         for (int k = 0; k < steps; ++k) {
@@ -135,13 +120,12 @@ static int test_fusion_random(void) {
         tensor_free(cur);
         tensor_free(mvf);
 
-        /* reference: movement via the ordinary kernel, chain recomputed in C */
         size_t on2  = 0;
         Tensor* mvr = build_mov(d, shp, nd, &s, &on2);
         int ok      = (mvr && on2 == on && fired);
         for (size_t i = 0; ok && i < on; ++i) {
             float v = tensor_get_float(mvr, i);
-            float r = v > 0.0f ? v : 0.0f; /* relu */
+            float r = v > 0.0f ? v : 0.0f;
             for (int k = 0; k < steps; ++k)
                 r = apply_step(&ch[k], r, (int)i);
             if (got[i] != r)
@@ -154,22 +138,19 @@ static int test_fusion_random(void) {
     return 1;
 }
 
-/* Apply a chain of TWO movement ops, then relu(.)+relu(.) through the fuser, and
- * compare to the same chain materialized by the ordinary kernel. The whole
- * 2-movement chain must fuse into one base read. */
 static Tensor* chain2(const float* d, const int* shp, int nd, int which) {
     Tensor* x  = cml_tensor(d, shp, nd, NULL);
     Tensor* m1 = NULL;
     switch (which) {
     case 0:
         m1 = cml_transpose(x, 0, 1);
-        break; /* then flip */
+        break;
     case 1:
         m1 = cml_flip(x, 0);
-        break; /* then transpose */
+        break;
     default:
         m1 = tensor_narrow(x, 1, 1, shp[1] - 1);
-        break; /* then flip */
+        break;
     }
     tensor_free(x);
     Tensor* m2 = NULL;
@@ -224,7 +205,7 @@ static int test_chain_fusion(void) {
 }
 
 int main(void) {
-    setenv("CML_ST_FUSE", "1", 1); /* exercise fusion regardless of the ambient setting */
+    setenv("CML_ST_FUSE", "1", 1);
     cml_init();
     printf("=== movement fusion property test ===\n");
     TEST(fusion_random);

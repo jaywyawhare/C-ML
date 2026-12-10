@@ -28,4 +28,4 @@ const CMLHCQBackendOps* cml_hcq_backend_ops(CMLHCQBackendType backend);
 }
 #endif
 
-#endif /* CML_OPS_IR_HCQ_BACKEND_H */
+#endif

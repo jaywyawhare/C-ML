@@ -31,4 +31,4 @@ Tensor* tensor_maximum(Tensor* a, Tensor* b);
 }
 #endif
 
-#endif // CML_TENSOR_COMPARE_H
+#endif

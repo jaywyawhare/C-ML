@@ -92,7 +92,6 @@ static bool numerical_grad_check(const char* name, Tensor* param, float (*loss_f
     return true;
 }
 
-/* The loss every layer check drives: the sum of the forward output. */
 typedef struct {
     Module* layer;
     Tensor* input;
@@ -104,9 +103,7 @@ static float layer_loss(void* vctx) {
 }
 
 /**
- * Forward `layer` over `x`, backpropagate, then finite-difference `weight` and
- * `bias` (either may be absent). Frees the forward output; the layer and input
- * stay the caller's to free, including when this returns false.
+ * Finite-difference check a layer's weight and bias gradients.
  * @param label (const char*)
  * @param layer (Module*)
  * @param x (Tensor*)
@@ -329,10 +326,6 @@ static float lstm_cell_loss_fn(void* vctx) {
     Tensor* h_out  = NULL;
     Tensor* c_out  = NULL;
     lstm_cell_forward(c->cell, c->input, c->h_prev, c->c_prev, &h_out, &c_out);
-    /* Loss must match what the analytical backward seeds (h_out only).  Including
-     * c_out here while cml_backward() only backprops h_out made the analytical
-     * gradient omit the c_out path -> mismatch.  h_out already depends on every
-     * gate and the cell state, so this exercises the full LSTM backward. */
     float loss = 0.0f;
     if (h_out)
         loss += tensor_sum_all(h_out);
@@ -709,11 +702,6 @@ static int required_passed = 0;
     } while (0)
 
 int main(void) {
-    /* Deterministic by default: a time-based seed made this intermittently fail
-     * in CI, because the finite-difference check is sensitive to inputs that
-     * land near an op kink (relu/abs/max) or where f is steep relative to eps.
-     * A fixed seed keeps the sampled inputs reproducible across runs and
-     * platforms (BLAS and scalar paths alike). Override with GRAD_CHECK_SEED. */
     unsigned seed        = 20240517u;
     const char* seed_env = getenv("GRAD_CHECK_SEED");
     if (seed_env && seed_env[0])

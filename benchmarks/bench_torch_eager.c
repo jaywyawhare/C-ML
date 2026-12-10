@@ -1,14 +1,3 @@
-/*
- * bench_torch_eager.c - Eager (zero-IR) vs lazy-IR overhead for hot ops.
- *
- * Runs a small MLP-style inference forward many times and compares:
- *   1. Lazy IR path (matmul+add+relu) with full context reset per iteration
- *   2. Lazy IR path with soft reset (keeps plan/buffer caches warm)
- *   3. Zero-IR eager fused linear (torch_linear_relu / torch_linear), no reset
- *
- * Weights are realized once (detached from IR) so they survive resets.
- */
-
 #include "torch/torch_c.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,8 +42,6 @@ int main(void) {
 
     printf("MLP inference: [%d,%d] -> %d -> %d, %d iters\n\n", B, D1, D2, D3, ITERS);
 
-    /* ---- Lazy MLP via generic ops (matmul + bias-broadcast add + relu) ---- */
-    /* eager mode OFF: torch_matmul/add/relu build IR nodes; reset owns outputs */
     torch_set_eager_mode(false);
     torch_no_grad();
 
@@ -68,7 +55,7 @@ int main(void) {
         Tensor* h2  = torch_matmul(a, w2t);
         Tensor* y   = torch_add(h2, b2);
         torch_tensor_data_ptr(y);
-        torch_reset_ir(); /* full reset frees all graph nodes + outputs */
+        torch_reset_ir();
     }
     double t_hard = now_ms() - t0;
 
@@ -82,18 +69,17 @@ int main(void) {
         Tensor* h2  = torch_matmul(a, w2t);
         Tensor* y   = torch_add(h2, b2);
         torch_tensor_data_ptr(y);
-        torch_reset_ir_soft(); /* keep plan/buffer caches warm */
+        torch_reset_ir_soft();
     }
     double t_soft = now_ms() - t0;
 
-    /* ---- Zero-IR eager fused linear, no reset ---- */
-    torch_inference_mode(true); /* eager + no_grad */
+    torch_inference_mode(true);
     t0 = now_ms();
     for (int i = 0; i < ITERS; i++) {
-        Tensor* h = torch_linear_relu(x, w1, b1); /* fused GEMM+bias+relu */
-        Tensor* y = torch_linear(h, w2, b2);      /* fused GEMM+bias      */
+        Tensor* h = torch_linear_relu(x, w1, b1);
+        Tensor* y = torch_linear(h, w2, b2);
         torch_tensor_data_ptr(y);
-        torch_tensor_free(h); /* eager outputs are standalone leaves */
+        torch_tensor_free(h);
         torch_tensor_free(y);
     }
     double t_eager = now_ms() - t0;

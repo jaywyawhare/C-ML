@@ -1,13 +1,3 @@
-/* DDPConfig.gradient_as_bucket_view: gradients alias their slot in the flat
- * all-reduce bucket instead of being copied in and out around it.
- *
- * The risk the option carries is ownership, not arithmetic -- a gradient that
- * stops owning its data must still be freed exactly once, and must stay readable
- * after the DDP wrapper (which owns the buckets) is destroyed. These tests pin
- * the aliasing down at world_size 1, where it is fully observable: the alias is a
- * storage layout, so it does not need a second rank to exercise. Run under
- * -DENABLE_SANITIZERS=ON for the double-free half of the claim.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -165,7 +155,6 @@ static bool test_grads_alias_bucket_slots(void) {
         }
     }
 
-    /* A run where nothing got aliased would satisfy the loop vacuously. */
     if (ok && aliased != ddp->num_params) {
         printf("(aliased %d of %d) ", aliased, ddp->num_params);
         ok = false;
@@ -271,10 +260,7 @@ static bool test_alias_preserves_gradient_values(void) {
 }
 
 /**
- * cml_ddp_free releases the buckets the gradients were pointing into, so it must
- * hand each aliased gradient its own storage back first -- otherwise reading a
- * gradient after teardown is a use-after-free, and freeing the module is a
- * double-free.
+ * Gradients must stay readable after cml_ddp_free releases the buckets.
  * @return (bool)
  */
 static bool test_grads_survive_ddp_free(void) {
@@ -296,14 +282,13 @@ static bool test_grads_survive_ddp_free(void) {
     int n = snapshot_grads(ddp, before, 64);
     REQUIRE(n > 0);
 
-    /* Capture the parameter list: it is owned by ddp and gone after the free. */
     int num_params   = ddp->num_params;
     Tensor** tensors = malloc((size_t)num_params * sizeof(Tensor*));
     REQUIRE(tensors);
     for (int i = 0; i < num_params; i++)
         tensors[i] = ddp->all_params[i]->tensor;
 
-    cml_ddp_free(ddp); /* buckets released here */
+    cml_ddp_free(ddp);
 
     bool ok = true;
     int k   = 0;
@@ -330,7 +315,7 @@ static bool test_grads_survive_ddp_free(void) {
     }
 
     free(tensors);
-    fixture_free(&f); /* frees the module, and with it the gradients */
+    fixture_free(&f);
     cml_dist_destroy();
     return ok;
 }

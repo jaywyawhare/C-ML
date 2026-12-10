@@ -40,4 +40,4 @@ int cml_hexagon_sim_hvx_vmem_store(CMLHexagonSim* sim, int vs, uint64_t addr);
 }
 #endif
 
-#endif /* CML_HEXAGON_SIM_H */
+#endif

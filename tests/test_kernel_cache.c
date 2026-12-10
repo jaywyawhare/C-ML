@@ -22,7 +22,6 @@ static int test_cache_create(void) {
 }
 
 static int test_cache_create_zero(void) {
-    // Zero means unlimited
     CMLKernelCache* cache = cml_kernel_cache_create(0);
     if (!cache)
         return 0;
@@ -56,10 +55,8 @@ static int test_hash_computation(void) {
     uint64_t hash1   = cml_kernel_cache_compute_hash(ir, inputs, 2, CML_KERNEL_CPU_LLVM);
     uint64_t hash2   = cml_kernel_cache_compute_hash(ir, inputs, 2, CML_KERNEL_CPU_LLVM);
 
-    // Same inputs should produce same hash
     int success = (hash1 == hash2);
 
-    // Different backend should produce different hash
     uint64_t hash3 = cml_kernel_cache_compute_hash(ir, inputs, 2, CML_KERNEL_CUDA);
     if (hash1 == hash3)
         success = 0;
@@ -79,21 +76,18 @@ static int test_insert_lookup(void) {
     uint64_t hash      = 0x123456789ABCDEF0ULL;
     void* dummy_kernel = (void*)0xDEADBEEF;
 
-    // Insert
     int result = cml_kernel_cache_insert(cache, hash, CML_KERNEL_CPU_LLVM, dummy_kernel, 1024);
     if (result != 0) {
         cml_kernel_cache_free(cache);
         return 0;
     }
 
-    // Lookup
     CMLKernelEntry* entry = cml_kernel_cache_lookup(cache, hash);
     if (!entry) {
         cml_kernel_cache_free(cache);
         return 0;
     }
 
-    // Verify entry
     if (entry->hash != hash || entry->backend != CML_KERNEL_CPU_LLVM ||
         entry->compiled != dummy_kernel) {
         cml_kernel_cache_free(cache);
@@ -109,7 +103,6 @@ static int test_cache_miss(void) {
     if (!cache)
         return 0;
 
-    // Lookup without insert should return NULL
     CMLKernelEntry* entry = cml_kernel_cache_lookup(cache, 0x12345678);
     if (entry != NULL) {
         cml_kernel_cache_free(cache);
@@ -125,22 +118,18 @@ static int test_cache_clear(void) {
     if (!cache)
         return 0;
 
-    // Insert some entries
     cml_kernel_cache_insert(cache, 0x1111, CML_KERNEL_CPU_LLVM, (void*)0x1, 100);
     cml_kernel_cache_insert(cache, 0x2222, CML_KERNEL_CPU_LLVM, (void*)0x2, 100);
     cml_kernel_cache_insert(cache, 0x3333, CML_KERNEL_CPU_LLVM, (void*)0x3, 100);
 
-    // Verify entries exist
     if (!cml_kernel_cache_lookup(cache, 0x1111) || !cml_kernel_cache_lookup(cache, 0x2222) ||
         !cml_kernel_cache_lookup(cache, 0x3333)) {
         cml_kernel_cache_free(cache);
         return 0;
     }
 
-    // Clear (use internal function that takes cache pointer)
     kernel_cache_clear(cache);
 
-    // Verify entries are gone
     if (cml_kernel_cache_lookup(cache, 0x1111) || cml_kernel_cache_lookup(cache, 0x2222) ||
         cml_kernel_cache_lookup(cache, 0x3333)) {
         cml_kernel_cache_free(cache);
@@ -152,34 +141,25 @@ static int test_cache_clear(void) {
 }
 
 static int test_lru_eviction(void) {
-    // Create cache with max 3 entries
     CMLKernelCache* cache = cml_kernel_cache_create(3);
     if (!cache)
         return 0;
 
-    // Insert 3 entries
     cml_kernel_cache_insert(cache, 0x1111, CML_KERNEL_CPU_LLVM, (void*)0x1, 100);
     cml_kernel_cache_insert(cache, 0x2222, CML_KERNEL_CPU_LLVM, (void*)0x2, 100);
     cml_kernel_cache_insert(cache, 0x3333, CML_KERNEL_CPU_LLVM, (void*)0x3, 100);
 
-    // Access first entry to make it recently used
     cml_kernel_cache_lookup(cache, 0x1111);
 
-    // Insert 4th entry - should evict 0x2222 (least recently used)
     cml_kernel_cache_insert(cache, 0x4444, CML_KERNEL_CPU_LLVM, (void*)0x4, 100);
 
-    // 0x1111 should still exist (was accessed)
     int has_1111 = (cml_kernel_cache_lookup(cache, 0x1111) != NULL);
-    // 0x3333 should still exist
     int has_3333 = (cml_kernel_cache_lookup(cache, 0x3333) != NULL);
-    // 0x4444 should exist (just inserted)
     int has_4444 = (cml_kernel_cache_lookup(cache, 0x4444) != NULL);
-    // 0x2222 should be evicted
     int has_2222 = (cml_kernel_cache_lookup(cache, 0x2222) != NULL);
 
     cml_kernel_cache_free(cache);
 
-    // 0x2222 should have been evicted
     return has_1111 && has_3333 && has_4444 && !has_2222;
 }
 
@@ -188,16 +168,12 @@ static int test_cache_statistics(void) {
     if (!cache)
         return 0;
 
-    // Insert entry
     cml_kernel_cache_insert(cache, 0x1111, CML_KERNEL_CPU_LLVM, (void*)0x1, 1024);
 
-    // Hit
     cml_kernel_cache_lookup(cache, 0x1111);
-    // Miss
     cml_kernel_cache_lookup(cache, 0x9999);
 
     size_t hits, misses, count, memory;
-    // Use internal function that takes cache pointer
     kernel_cache_stats(cache, &hits, &misses, &count, &memory);
 
     int success = (hits == 1 && misses == 1 && count == 1 && memory == 1024);
@@ -211,8 +187,6 @@ static int test_multiple_backends(void) {
     if (!cache)
         return 0;
 
-    // Same IR hash but different backends should have different cache entries
-    // The hash includes the backend type, so they'll be different hashes
     uint64_t hash_llvm = 0x1111;
     uint64_t hash_cuda = 0x2222;
 
@@ -237,13 +211,10 @@ static int test_entry_update(void) {
     if (!cache)
         return 0;
 
-    // Insert initial entry
     cml_kernel_cache_insert(cache, 0x1111, CML_KERNEL_CPU_LLVM, (void*)0x1, 100);
 
-    // Update with same hash
     cml_kernel_cache_insert(cache, 0x1111, CML_KERNEL_CPU_LLVM, (void*)0x2, 200);
 
-    // Lookup should return updated entry
     CMLKernelEntry* entry = cml_kernel_cache_lookup(cache, 0x1111);
 
     int success = (entry && entry->compiled == (void*)0x2 && entry->memory_size == 200);
@@ -257,13 +228,11 @@ static int test_large_cache(void) {
     if (!cache)
         return 0;
 
-    // Insert many entries
     for (int i = 0; i < 500; i++) {
         uint64_t hash = (uint64_t)i * 0x1234567890ABCDEFULL;
         cml_kernel_cache_insert(cache, hash, CML_KERNEL_CPU_LLVM, (void*)(uintptr_t)(i + 1), 64);
     }
 
-    // Verify some entries
     int success = 1;
     for (int i = 0; i < 500; i += 50) {
         uint64_t hash         = (uint64_t)i * 0x1234567890ABCDEFULL;

@@ -1,7 +1,3 @@
-/* Lifecycle stress: repeatedly build models, train steps, reset the graph,
- * take views of temporaries and drop bases, and churn the buffer cache -
- * the exact patterns that historically produced use-after-free / double
- * cache-return corruption. Designed to run clean under ASAN. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,10 +47,6 @@ static int test_model_churn(void) {
                 optimizer_zero_grad(opt);
             }
             cml_reset_ir_context();
-            /* Inputs are creation-node outputs owned by the freed graph -
-             * pinning is the documented contract for holders across resets,
-             * but these die with the graph here, so do NOT touch them after
-             * the reset. */
             (void)X;
             (void)Yt;
         }
@@ -79,15 +71,13 @@ static int test_view_temporary_churn(void) {
         Tensor* base = tensor_from_data(expected, shape, 2, &cfg);
         if (!base)
             return 0;
-        /* flatten via reshape: shared storage must keep the block alive */
         Tensor* flat = tensor_reshape(base, (int[]){12}, 1);
         ok &= flat != NULL;
-        tensor_free(base); /* temporary dies first */
+        tensor_free(base);
 
         if (flat) {
             float* d = (float*)tensor_data_ptr(flat);
             ok &= d && memcmp(d, expected, sizeof(expected)) == 0;
-            /* chain a second view off a dead root */
             Tensor* again = tensor_reshape(flat, (int[]){4, 3}, 2);
             ok &= again != NULL;
             if (again) {
@@ -98,7 +88,6 @@ static int test_view_temporary_churn(void) {
             tensor_free(flat);
         }
 
-        /* interleave allocations so the cache reuses the freed slot */
         Tensor* noise = tensor_randn((int[]){8}, 1, &cfg);
         tensor_free(noise);
     }
@@ -126,7 +115,6 @@ static int test_reset_pressure(void) {
             tensor_free(sum);
         }
         cml_reset_ir_context();
-        /* a..r are graph-owned; freed by the reset above. */
         (void)a;
         (void)b;
         (void)ab;
@@ -137,10 +125,7 @@ static int test_reset_pressure(void) {
 }
 
 /**
- * Attention-block soak: the reshape + batched-matmul + softmax path that
- * severed the autograd graph before the cml_reshape fix. Trains one block for
- * many steps to shake out lifecycle bugs (heap corruption, use-after-free,
- * leaks across reset) on the exact composition transformers exercise.
+ * Train an attention block for many steps to catch lifecycle bugs.
  * @return (int)
  */
 static int test_attention_soak(void) {
@@ -167,9 +152,6 @@ static int test_attention_soak(void) {
     int xs2[] = {B * S, d}, xs3[] = {B, S, d};
     int ok      = 1;
     float first = 0.0f, last = 0.0f;
-    /* 32 steps is enough to exercise the attention+reshape+reset lifecycle and
-     * catch leaks/corruption without being a memory hog that tips over under a
-     * fully parallel ctest run. */
     for (int step = 0; step < 32 && ok; step++) {
         Tensor* X      = tensor_randn(xs2, 2, &cfg);
         Tensor* Yt     = tensor_randn(xs3, 3, &cfg);
@@ -185,11 +167,11 @@ static int test_attention_soak(void) {
         ok &= loss != NULL;
         if (loss) {
             Tensor* one = tensor_ones(loss->shape, loss->ndim, &cfg);
-            tensor_backward(loss, one, false, false); /* graph mode realizes loss here */
+            tensor_backward(loss, one, false, false);
             tensor_free(one);
             float lv_ = (loss->data) ? ((float*)loss->data)[0] : 0.0f / 0.0f;
             if (lv_ != lv_)
-                ok = 0; /* NaN => training diverged */
+                ok = 0;
             if (step == 0)
                 first = lv_;
             last = lv_;
@@ -200,9 +182,6 @@ static int test_attention_soak(void) {
         (void)X;
         (void)Yt;
     }
-    /* Loss must have MOVED (grad flowed), not frozen at its initial value like
-     * the old reshape-severed-graph bug. Not asserting monotonic decrease: SGD
-     * on random data needn't decrease every run, and that was flaky under load. */
     ok &= (last != first);
     optimizer_free(opt);
     module_free((Module*)seq);

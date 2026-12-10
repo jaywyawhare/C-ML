@@ -1,5 +1,3 @@
-/* Polynomials (Vandermonde, polyfit, polyval), checked against NumPy
- * (np.vander/polyfit/polyval) and the fit->eval round-trip. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -12,7 +10,6 @@ static float at(Tensor* t, int i) {
 }
 
 static int test_vander(void) {
-    /* np.vander([1,2,3],3) decreasing -> rows [x^2, x^1, 1]. */
     float x[] = {1, 2, 3};
     float e[] = {1, 1, 1, 4, 2, 1, 9, 3, 1};
     Tensor* X = cml_tensor_1d(x, 3);
@@ -26,7 +23,6 @@ static int test_vander(void) {
 }
 
 static int test_polyfit(void) {
-    /* y = x^2 + x + 1 -> coefficients [1,1,1]. */
     float x[] = {0, 1, 2, 3};
     float y[] = {1, 3, 7, 13};
     Tensor* X = cml_tensor_1d(x, 4);
@@ -41,7 +37,6 @@ static int test_polyfit(void) {
 }
 
 static int test_polyval(void) {
-    /* np.polyval([1,-2,1],[0,1,2,3]) = (x-1)^2 = [1,0,1,4]. */
     float c[] = {1, -2, 1};
     float x[] = {0, 1, 2, 3};
     float e[] = {1, 0, 1, 4};

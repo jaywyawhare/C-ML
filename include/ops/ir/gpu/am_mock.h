@@ -56,5 +56,5 @@ DIR* cml_am_mock_opendir(const char* path);
 }
 #endif
 
-#endif /* CML_AM_MOCK_GPU */
-#endif /* CML_GPU_AM_MOCK_H */
+#endif
+#endif

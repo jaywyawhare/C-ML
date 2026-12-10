@@ -10,7 +10,6 @@
 static void test_pattern_builder_op(void) {
     printf("  test_pattern_builder_op...");
 
-    /* Create a pattern node that matches UOP_ADD with no inputs */
     CMLPatternNode* pat = cml_pattern_op(UOP_ADD, NULL, 0);
     REQUIRE(pat != NULL);
     REQUIRE(pat->kind == CML_PAT_OP);
@@ -52,7 +51,6 @@ static void test_pattern_builder_const(void) {
     REQUIRE(pc->kind == CML_PAT_CONST);
     REQUIRE(pc->const_val == 0.0f);
 
-    /* The shared predicate matches a FILL of the value and nothing else. */
     struct IRNode fill0;
     memset(&fill0, 0, sizeof(fill0));
     fill0.type = UOP_FILL;
@@ -91,9 +89,6 @@ static void test_pattern_op_any(void) {
     REQUIRE(p->op_type == UOP_MUL);
     REQUIRE(p->num_inputs == 0);
 
-    /* Matches a node by op-type regardless of its inputs (sources optional):
-     * a MUL with two inputs and no producers in the graph still matches, which
-     * is what pm_gradient dispatch relies on for ops fed by leaf parameters. */
     struct IRNode mul;
     memset(&mul, 0, sizeof(mul));
     mul.type       = UOP_MUL;
@@ -115,7 +110,6 @@ static void test_pattern_op_any(void) {
 static void test_pattern_with_inputs(void) {
     printf("  test_pattern_with_inputs...");
 
-    /* Build pattern: ADD(capture("a"), capture("b")) */
     CMLPatternNode* cap_a = cml_pattern_capture("a");
     CMLPatternNode* cap_b = cml_pattern_capture("b");
     REQUIRE(cap_a != NULL);
@@ -130,7 +124,6 @@ static void test_pattern_with_inputs(void) {
     REQUIRE(add_pat->inputs[0] == cap_a);
     REQUIRE(add_pat->inputs[1] == cap_b);
 
-    /* Free the root; it should handle freeing children */
     cml_pattern_free(add_pat);
     printf(" PASS\n");
 }
@@ -154,7 +147,6 @@ static void test_builtin_rules(void) {
     REQUIRE(reg->num_rules > 0);
     printf(" (found %d builtin rules) ", reg->num_rules);
 
-    /* Verify each rule has a pattern and a name */
     for (int i = 0; i < reg->num_rules; i++) {
         REQUIRE(reg->rules[i].pattern != NULL);
         REQUIRE(reg->rules[i].name != NULL);
@@ -171,7 +163,6 @@ static void test_register_rule(void) {
     CMLRewriteRegistry* reg = cml_rewrite_registry_create();
     REQUIRE(reg != NULL);
 
-    /* Create a dummy pattern: MUL(any, any) */
     CMLPatternNode* any1      = cml_pattern_any();
     CMLPatternNode* any2      = cml_pattern_any();
     CMLPatternNode* inputs[2] = {any1, any2};

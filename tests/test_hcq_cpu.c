@@ -1,10 +1,3 @@
-/*
- * AUDIT #10: the CPU is now a first-class HCQ backend (g_hcq_cpu_ops) rather
- * than open-coded special-cases scattered through hcq.c. This exercises the
- * full ops surface via the CPU backend - queue, memcpy, a real submitted
- * kernel, signals, synchronize, and a pipeline - proving the unified
- * abstraction runs end-to-end with no GPU hardware.
- */
 #include <stdio.h>
 #include <string.h>
 
@@ -43,14 +36,12 @@ static void vadd_kernel(void** args, int num_args) {
 int main(void) {
     printf("=== AUDIT #10: CPU as first-class HCQ backend ===\n");
 
-    /* CPU ops are registered and named. */
     const CMLHCQBackendOps* ops = cml_hcq_backend_ops(CML_HCQ_CPU);
     check("cpu_ops_registered", ops != NULL && ops->name && strcmp(ops->name, "CPU") == 0);
 
     CMLHCQQueue* q = cml_hcq_queue_create(CML_HCQ_CPU);
     check("queue_create", q != NULL && q->backend == CML_HCQ_CPU && q->active);
 
-    /* memcpy round-trip through the queue. */
     float src[4] = {1, 2, 3, 4};
     float dev[4] = {0}, host[4] = {0};
     int ok = cml_hcq_memcpy_h2d(q, dev, src, sizeof(src)) == 0 &&
@@ -58,7 +49,6 @@ int main(void) {
              memcmp(host, src, sizeof(src)) == 0;
     check("memcpy_h2d_d2h", ok);
 
-    /* submit a real kernel and check the result. */
     float a[4] = {1, 2, 3, 4}, b[4] = {10, 20, 30, 40}, out[4] = {0};
     int n                 = 4;
     void* args[4]         = {a, b, out, &n};
@@ -73,7 +63,6 @@ int main(void) {
     float expect[4] = {11, 22, 33, 44};
     check("submit_kernel_runs", rc == 0 && memcmp(out, expect, sizeof(out)) == 0);
 
-    /* signal record / wait / synchronize. */
     CMLHCQSignal* sig = cml_hcq_signal_create(CML_HCQ_CPU);
     int sok           = sig != NULL && cml_hcq_signal_record(q, sig) == 0 && sig->signaled &&
               cml_hcq_queue_wait(q, sig) == 0 && cml_hcq_signal_wait_cpu(sig, 0) == 0 &&
@@ -81,7 +70,6 @@ int main(void) {
     check("signal_and_sync", sok);
     cml_hcq_signal_destroy(sig);
 
-    /* pipeline of two CPU stages. */
     CMLHCQPipeline* pipe = cml_hcq_pipeline_create();
     CMLHCQQueue* s1      = cml_hcq_queue_create(CML_HCQ_CPU);
     CMLHCQQueue* s2      = cml_hcq_queue_create(CML_HCQ_CPU);

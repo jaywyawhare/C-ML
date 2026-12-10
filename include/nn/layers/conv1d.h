@@ -19,8 +19,8 @@ typedef struct Conv1d {
     int groups;
     bool use_bias;
 
-    Parameter* weight; // [out_channels, in_channels/groups, kernel_size]
-    Parameter* bias;   // [out_channels]
+    Parameter* weight;
+    Parameter* bias;
 } Conv1d;
 
 Conv1d* nn_conv1d(int in_channels, int out_channels, int kernel_size, int stride, int padding,
@@ -30,4 +30,4 @@ Conv1d* nn_conv1d(int in_channels, int out_channels, int kernel_size, int stride
 }
 #endif
 
-#endif // CML_NN_LAYERS_CONV1D_H
+#endif

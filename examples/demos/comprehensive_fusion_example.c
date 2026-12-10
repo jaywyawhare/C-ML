@@ -6,9 +6,6 @@
 
 int main(void) {
     if (cml_init() != 0) {
-        /* Refuses to start on a rejected configuration (e.g. VIZ=1 with
-         * NO_EXPORT=1); this demo writes dashboard files of its own, so
-         * continuing would emit exactly what the config forbade. */
         fprintf(stderr, "Failed to initialize C-ML library\n");
         return 1;
     }
@@ -40,9 +37,9 @@ int main(void) {
     float* b_data = (float*)tensor_data_ptr(b);
     float* c_data = (float*)tensor_data_ptr(c);
     for (int i = 0; i < 8; i++) {
-        a_data[i] = (float)(i + 1) * 0.5f;  /* 0.5 .. 4.0 */
-        b_data[i] = (float)(i + 2) * 0.3f;  /* 0.6 .. 2.7 */
-        c_data[i] = (float)(i + 3) * 0.2f;  /* 0.6 .. 2.0 */
+        a_data[i] = (float)(i + 1) * 0.5f;
+        b_data[i] = (float)(i + 2) * 0.3f;
+        c_data[i] = (float)(i + 3) * 0.2f;
     }
 
     printf("Input tensors initialized\n");
@@ -55,23 +52,16 @@ int main(void) {
 
     printf("\nCreating computation graph\n");
 
-    /* Test 1: FUSION_FMA - MUL + ADD -> FMA
-       result1 = a * b + c */
     printf("\n1. FUSION_FMA test: result1 = a * b + c\n");
     Tensor* mul_ab  = tensor_mul(a, b);
     Tensor* result1 = tensor_add(mul_ab, c);
 
-    /* Test 2: Long elementwise chain (should fuse into one kernel)
-       result2 = sqrt(exp(log(a + c)))
-       (using a+c to avoid duplicate a+b; values always positive) */
     printf("2. Long chain test: result2 = sqrt(exp(log(a + c)))\n");
     Tensor* add_ac     = tensor_add(a, c);
     Tensor* log_chain  = tensor_log(add_ac);
     Tensor* exp_chain  = tensor_exp(log_chain);
     Tensor* result2    = tensor_sqrt(exp_chain);
 
-    /* Test 3: Complex chain with multiple operations
-       result3 = exp((a * c) / (b + c)) - sqrt(b) */
     printf("3. Complex chain: result3 = exp((a*c)/(b+c)) - sqrt(b)\n");
     Tensor* mul_ac     = tensor_mul(a, c);
     Tensor* add_bc     = tensor_add(b, c);
@@ -80,23 +70,17 @@ int main(void) {
     Tensor* sqrt_b     = tensor_sqrt(b);
     Tensor* result3    = tensor_sub(exp_result, sqrt_b);
 
-    /* Test 4: Dead code - operations that won't be used
-       These should be eliminated by dead code elimination */
     printf("4. Dead code test: Creating unused operations\n");
     Tensor* dead_mul = tensor_mul(b, c);
     Tensor* dead_add = tensor_add(dead_mul, a);
     Tensor* dead_exp = tensor_exp(dead_add);
 
-    /* Test 5: NEG + operations (should fuse)
-       result4 = exp(-a) + log(b) */
     printf("5. NEG fusion test: result4 = exp(-a) + log(b)\n");
     Tensor* neg_a     = tensor_neg(a);
     Tensor* exp_neg_a = tensor_exp(neg_a);
     Tensor* log_b     = tensor_log(b);
     Tensor* result4   = tensor_add(exp_neg_a, log_b);
 
-    /* Test 6: Very long chain (testing max fusion)
-       result5 = sqrt(exp(log(sqrt(a + b)))) */
     printf("6. Very long chain: result5 = sqrt(exp(log(sqrt(a+b))))\n");
     Tensor* add_ab     = tensor_add(a, b);
     Tensor* sqrt_long1 = tensor_sqrt(add_ab);
@@ -104,13 +88,10 @@ int main(void) {
     Tensor* exp_long   = tensor_exp(log_long);
     Tensor* result5    = tensor_sqrt(exp_long);
 
-    /* Test 7: Simple elementwise
-       result6 = a + (b * c) */
     printf("7. Simple fusion: result6 = a + (b * c)\n");
     Tensor* mul_bc  = tensor_mul(b, c);
     Tensor* result6 = tensor_add(a, mul_bc);
 
-    /* Combine ALL results into one final output so they are all "live" */
     printf("\n8. Combining all results so they are reachable...\n");
     Tensor* sum1         = tensor_add(result1, result2);
     Tensor* sum2         = tensor_add(sum1, result3);
@@ -156,23 +137,19 @@ int main(void) {
         printf("result6[0-3]: [%.4f, %.4f, %.4f, %.4f]\n",
                (double)r6[0], (double)r6[1], (double)r6[2], (double)r6[3]);
 
-        /* Verify results manually */
         printf("\nVerification:\n");
         int pass = 1;
         for (int i = 0; i < 4; i++) {
             float ai = a_data[i], bi = b_data[i], ci = c_data[i];
 
-            /* result1 = a*b + c */
             float e1 = ai * bi + ci;
             int ok1 = fabsf(r1[i] - e1) < 1e-3f;
             if (!ok1) { printf("  FAIL result1[%d]: got=%.4f expected=%.4f\n", i, (double)r1[i], (double)e1); pass = 0; }
 
-            /* result2 = sqrt(exp(log(a+c))) ~ sqrt(a+c), with float precision loss */
             float e2 = sqrtf(ai + ci);
             int ok2 = fabsf(r2[i] - e2) < 0.01f;
             if (!ok2) { printf("  FAIL result2[%d]: got=%.4f expected=%.4f\n", i, (double)r2[i], (double)e2); pass = 0; }
 
-            /* result6 = a + b*c */
             float e6 = ai + bi * ci;
             int ok6 = fabsf(r6[i] - e6) < 1e-3f;
             if (!ok6) { printf("  FAIL result6[%d]: got=%.4f expected=%.4f\n", i, (double)r6[i], (double)e6); pass = 0; }
@@ -180,7 +157,6 @@ int main(void) {
         if (pass) printf("  All verifications passed!\n");
     }
 
-    /* Export kernel analysis */
     printf("\nExporting kernel analysis\n");
     char* raw_json = cml_ir_export_kernel_analysis(ir, false);
 
@@ -211,14 +187,12 @@ int main(void) {
         cml_free(graph_json);
     }
 
-    /* Print IR summary */
     char* ir_str = cml_ir_to_string(ir);
     if (ir_str) {
         printf("\nIR Summary:\n%s\n", ir_str);
         cml_free(ir_str);
     }
 
-    /* Clean up */
     tensor_free(final_result);
     tensor_free(sum4);
     tensor_free(sum3);

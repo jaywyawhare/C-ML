@@ -1,5 +1,3 @@
-/* Rolling and cumulative ops (rolling sum/mean, EWMA, cummax, cummin), checked against
- * NumPy (convolve/accumulate) and the EWMA recurrence. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -34,7 +32,7 @@ static int test_rolling(void) {
 
 static int test_ewma(void) {
     float a[] = {1, 2, 3, 4, 5};
-    float e[] = {1.0f, 1.5f, 2.25f, 3.125f, 4.0625f}; /* alpha=0.5, adjust=False */
+    float e[] = {1.0f, 1.5f, 2.25f, 3.125f, 4.0625f};
     Tensor* A = cml_tensor_1d(a, 5);
     Tensor* E = cml_ewma(A, 0.5f);
     int ok    = vec_eq(E, e, 5);

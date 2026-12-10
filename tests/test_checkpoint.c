@@ -1,5 +1,3 @@
-/* Keep-best checkpoint: snapshots weights only when the monitored metric improves and
- * restores them exactly, for both maximize and minimize modes. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -32,19 +30,19 @@ static float first_param(Module* m) {
 
 static int test_minimize(void) {
     Module* m        = (Module*)cml_nn_linear(3, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
-    CMLCheckpoint* c = cml_checkpoint_create(0); /* lower is better */
+    CMLCheckpoint* c = cml_checkpoint_create(0);
 
     set_all(m, 1.0f);
-    int s1 = cml_checkpoint_update(c, m, 0.5f); /* first -> saved (weights=1) */
+    int s1 = cml_checkpoint_update(c, m, 0.5f);
     set_all(m, 2.0f);
-    int s2 = cml_checkpoint_update(c, m, 0.8f); /* worse -> not saved */
+    int s2 = cml_checkpoint_update(c, m, 0.8f);
     set_all(m, 3.0f);
-    int s3 = cml_checkpoint_update(c, m, 0.2f); /* better -> saved (weights=3) */
-    set_all(m, 9.0f);                           /* scribble current weights */
+    int s3 = cml_checkpoint_update(c, m, 0.2f);
+    set_all(m, 9.0f);
 
     int ok = s1 == 1 && s2 == 0 && s3 == 1;
     ok &= cml_checkpoint_restore(c, m) == 0;
-    ok &= fabsf(first_param(m) - 3.0f) < 1e-6f; /* best was at metric 0.2, weights=3 */
+    ok &= fabsf(first_param(m) - 3.0f) < 1e-6f;
     cml_checkpoint_free(c);
     module_free(m);
     return ok;
@@ -52,13 +50,13 @@ static int test_minimize(void) {
 
 static int test_maximize(void) {
     Module* m        = (Module*)cml_nn_linear(2, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
-    CMLCheckpoint* c = cml_checkpoint_create(1); /* higher is better */
+    CMLCheckpoint* c = cml_checkpoint_create(1);
     set_all(m, 5.0f);
     cml_checkpoint_update(c, m, 0.6f);
     set_all(m, 7.0f);
-    int improved = cml_checkpoint_update(c, m, 0.9f); /* better */
+    int improved = cml_checkpoint_update(c, m, 0.9f);
     set_all(m, 1.0f);
-    cml_checkpoint_update(c, m, 0.1f); /* worse -> keep 7 */
+    cml_checkpoint_update(c, m, 0.1f);
     set_all(m, 0.0f);
     int ok =
         improved == 1 && cml_checkpoint_restore(c, m) == 0 && fabsf(first_param(m) - 7.0f) < 1e-6f;
@@ -70,7 +68,7 @@ static int test_maximize(void) {
 static int test_restore_without_best(void) {
     Module* m        = (Module*)cml_nn_linear(2, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
     CMLCheckpoint* c = cml_checkpoint_create(0);
-    int ok           = cml_checkpoint_restore(c, m) == -1; /* nothing saved yet */
+    int ok           = cml_checkpoint_restore(c, m) == -1;
     cml_checkpoint_free(c);
     module_free(m);
     return ok;

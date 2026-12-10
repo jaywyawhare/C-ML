@@ -1,11 +1,3 @@
-/*
- * A/B comparison harness: run several named generation variants (greedy, nucleus, penalised,
- * min-p, prompt-lookup speculative) against the same tiny model and workload, then report a
- * side-by-side table of latency, throughput and token-agreement against the greedy baseline. It
- * doubles as a regression test: the variants that must match the baseline exactly are asserted, as
- * are reproducibility and valid-token-range invariants, so it runs green in CI while still printing
- * a human-readable comparison.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -34,7 +26,7 @@ typedef struct {
     int count;
     double median_ms;
     double tokens_per_sec;
-    float agreement; /* fraction of positions matching the greedy baseline */
+    float agreement;
 } ABVariant;
 
 /** Median of n doubles (sorts the buffer in place). */
@@ -63,18 +55,13 @@ static float ab_agreement(const int* a, int na, const int* b, int nb) {
 }
 
 /**
- * Run one variant on its own fresh model (identical architecture, so cost is comparable and the
- * per-process IR-graph growth doesn't bias one variant against the next): time AB_REPS seeded
- * decodes for the median latency and measure the variant's token agreement with greedy decode on
- * the same model.
+ * Run one variant on a fresh model, measuring median decode latency and token agreement with
+ * greedy.
  * @param v (ABVariant*)
  * @param vocab_out (int*)
  * @return (int)
  */
 static int ab_run_variant(ABVariant* v, int* vocab_out) {
-    /* Clear the process-global IR graph before building this variant's model so accumulated nodes
-     * from earlier variants don't bias its timing. Safe here: no live model references the graph.
-     */
     cml_reset_ir_context();
     CMLLLaMAModel* m = build_tiny_model();
     if (!m)
@@ -142,8 +129,6 @@ static int test_ab_compare(void) {
         printf("  %-28s %8.3f %10.1f %11.0f%%\n", variants[i].name, variants[i].median_ms,
                variants[i].tokens_per_sec, 100.0 * variants[i].agreement);
 
-    /* Invariants: every variant produced the full run of in-range tokens; greedy compared against
-     * its own greedy baseline agrees everywhere. */
     int ok = 1;
     for (int i = 0; i < nv && ok; i++) {
         if (variants[i].count != AB_STEPS)
@@ -152,28 +137,24 @@ static int test_ab_compare(void) {
             if (variants[i].tokens[j] < 0 || variants[i].tokens[j] >= vocab)
                 ok = 0;
     }
-    if (variants[4].agreement < 0.999f) /* greedy vs greedy must be identical */
+    if (variants[4].agreement < 0.999f)
         ok = 0;
 
     return ok;
 }
 
-/* Speculative prompt-lookup must reproduce the greedy baseline token-for-token (its correctness
- * guarantee), while reporting its own timing against plain greedy decode. */
 static int test_ab_speculative_vs_greedy(void) {
     CMLLLaMAModel* m = build_tiny_model();
     if (!m)
         return 0;
     warmup_tiny_model(m, AB_PROMPT, AB_PLEN);
 
-    /* Baseline greedy run. */
     CMLGenerationConfig gc = tiny_greedy_config();
     int base[AB_STEPS];
     double t0      = cml_monotonic_ms();
     int base_n     = tiny_decode(m, AB_PROMPT, AB_PLEN, &gc, AB_STEPS, base, NULL);
     double base_ms = cml_monotonic_ms() - t0;
 
-    /* Prompt-lookup speculative decode producing tokens one accepted-block at a time. */
     CMLSpeculativeConfig scfg  = cml_speculative_default_config();
     scfg.do_sample             = false;
     CMLSpeculativeDecoder* dec = cml_speculative_create(&scfg, m->config.vocab_size);
@@ -208,7 +189,7 @@ static int test_ab_speculative_vs_greedy(void) {
     printf("  %-28s %8.3f %9s\n", "greedy", base_ms, "-");
     printf("  %-28s %8.3f %8.0f%%\n", "prompt-lookup speculative", spec_ms, 100.0 * agree);
 
-    int ok = (spec_n == base_n) && (agree > 0.999f); /* must match greedy exactly */
+    int ok = (spec_n == base_n) && (agree > 0.999f);
 
     cml_speculative_free(dec);
     cml_llama_free(m);

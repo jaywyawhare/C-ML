@@ -1,4 +1,3 @@
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -8,9 +7,6 @@
 #include "ops/ir/schedule.h"
 #include "test_harness.h"
 
-/* Every case here builds its own graph and asserts on the schedule produced for
- * it, so the IR context must be empty at each start -- otherwise the previous
- * case's nodes are still in the graph and get counted. */
 #undef TEST
 #define TEST(name)                                                                                 \
     do {                                                                                           \
@@ -37,7 +33,6 @@ static int kernel_count_for(Tensor* out) {
 }
 
 static int test_elementwise_chain_fused(void) {
-
     int shape[] = {64};
     Tensor* x   = tensor_rand(shape, 1, &cpu_f32);
     Tensor* t   = uop_tanh(x);
@@ -235,7 +230,6 @@ static int test_matmul_then_elementwise(void) {
 }
 
 static int test_fusion_ratio_positive(void) {
-
     int shape[] = {128};
     Tensor* x   = tensor_rand(shape, 1, &cpu_f32);
     Tensor* cur = x;
@@ -256,7 +250,6 @@ static int test_fusion_ratio_positive(void) {
         CMLScheduleOptions opts = cml_schedule_default_options();
         CMLSchedule* sched      = cml_schedule_create(ctx, &opts);
         if (sched) {
-
             pass = (sched->fusion_ratio >= 1.0f);
             cml_schedule_free(sched);
         }
@@ -269,7 +262,6 @@ static int test_fusion_ratio_positive(void) {
 }
 
 static int test_can_fuse_elementwise(void) {
-
     if (!cml_schedule_can_fuse(UOP_SIN, UOP_COS))
         return 0;
     if (!cml_schedule_can_fuse(UOP_ADD, UOP_MUL))
@@ -280,7 +272,6 @@ static int test_can_fuse_elementwise(void) {
 }
 
 static int test_cannot_fuse_reduction(void) {
-
     bool fuse = cml_schedule_can_fuse(UOP_SUM, UOP_SUM);
     (void)fuse;
 

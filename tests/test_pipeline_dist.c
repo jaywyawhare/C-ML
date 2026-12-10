@@ -1,12 +1,3 @@
-/* True cross-rank pipeline parallelism over a real (forked) process group.
- *
- * world_size == num_stages == 4. Rank r owns stage r only; activations stream
- * r -> r+1 over TCP. Each stage is a Linear [D,D] whose weight is set to
- * (r+1)*I, so the whole pipeline computes  out = in * (1*2*3*4) = in * 24.
- * The last rank assembles the output and checks it; then a backward pass streams
- * gradients upstream and every rank confirms its stage weight received a grad.
- */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -40,13 +31,12 @@ static Module* make_scale_stage(float scale) {
     module_collect_parameters((Module*)lin, &ps, &np, true);
     if (np < 1 || !ps || !ps[0] || !ps[0]->tensor)
         return NULL;
-    Tensor* w = ps[0]->tensor; /* [D,D] */
+    Tensor* w = ps[0]->tensor;
     tensor_ensure_executed(w);
     float* wd = (float*)tensor_data_ptr(w);
     for (int i = 0; i < D; i++)
         for (int j = 0; j < D; j++)
             wd[i * D + j] = (i == j) ? scale : 0.0f;
-    /* ps array intentionally leaked (short-lived test process). */
     return (Module*)lin;
 }
 
@@ -54,8 +44,6 @@ static int run_rank(int rank) {
     if (cml_dist_init(DIST_BACKEND_GLOO, WS, rank) != 0)
         return 1;
 
-    /* Every rank builds all stages (deterministic weights → identical across
-     * ranks); each rank only executes its own in the distributed forward. */
     PipelineStage stages[WS];
     for (int s = 0; s < WS; s++) {
         stages[s].module    = make_scale_stage((float)(s + 1));
@@ -71,7 +59,6 @@ static int run_rank(int rank) {
     if (!pipe)
         return 3;
 
-    /* Rank 0 provides the global input [B,D]; other ranks pass NULL. */
     Tensor* input = NULL;
     float in_data[B * D];
     for (int i = 0; i < B * D; i++)
@@ -88,7 +75,6 @@ static int run_rank(int rank) {
     Tensor* out = cml_pipeline_dist_forward(pipe, input);
 
     if (rank == WS - 1) {
-        /* out = in * 24 */
         if (!out) {
             fprintf(stderr, "[rank %d] dist_forward returned NULL on last stage\n", rank);
             fails |= 1;
@@ -108,7 +94,6 @@ static int run_rank(int rank) {
         fails |= 2;
     }
 
-    /* Backward: last rank seeds dL/dout = ones; grads stream upstream. */
     Tensor* grad = NULL;
     float ones[B * D];
     for (int i = 0; i < B * D; i++)
@@ -124,7 +109,6 @@ static int run_rank(int rank) {
         fails |= 4;
     }
 
-    /* This rank's stage weight must have received a gradient. */
     Parameter** ps = NULL;
     int np         = 0;
     module_collect_parameters(stages[rank].module, &ps, &np, true);
@@ -147,12 +131,6 @@ static int run_rank(int rank) {
 
 int main(void) {
     setenv("MASTER_ADDR", "127.0.0.1", 1);
-    /* Below the ephemeral range (/proc/sys/net/ipv4/ip_local_port_range, from
-     * 32768 here): the ranks bind port_base+rank as fixed listeners, so a base
-     * inside that range can be taken at any moment by some unrelated outgoing
-     * connection on the machine, and the run fails with "Address already in
-     * use". Kept distinct from the other distributed tests so a parallel ctest
-     * doesn't make them collide with each other. */
     setenv("GLOO_PORT", "29761", 1);
 
     pid_t pids[WS];

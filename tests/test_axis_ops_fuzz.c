@@ -1,16 +1,3 @@
-/* Axis-taking ops over random shapes and random axes.
- *
- * Reductions, cumulative ops and sorts all pick an axis, and an axis bug is
- * invisible whenever the test only uses 1-D inputs or only reduces the last
- * dimension. Earlier in this codebase a multi-axis reduce silently ignored
- * every axis after the first, and topk's multi-dimensional branch was a bulk
- * memcpy -- both had passing tests.
- *
- * Each case: a random rank-1..4 shape, a random axis, and both properties
- * checked against a reference computed here using the (outer, count, inner)
- * decomposition -- the output shape, and every value.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include <math.h>
@@ -68,7 +55,6 @@ static Tensor* mk(const int* shape, int ndim, int seed) {
     Tensor* t = tensor_zeros((int*)shape, ndim, &c);
     if (!t)
         return NULL;
-    /* distinct values so argmax/argmin/sort have a unique answer */
     for (size_t i = 0; i < t->numel; i++)
         tensor_set_float(t, i, (float)(((int)(i * 7 + (size_t)seed * 3) % 23) - 11) * 0.5f);
     return t;
@@ -182,7 +168,7 @@ static void ref_lane(int op, const float* in, size_t base, size_t inner, size_t 
                 double d = in[base + j * inner] - m;
                 v += d * d;
             }
-            v /= (double)count; /* biased, as documented */
+            v /= (double)count;
             acc = (op == R_STD) ? sqrt(v) : v;
             break;
         }
@@ -202,7 +188,7 @@ static void ref_lane(int op, const float* in, size_t base, size_t inner, size_t 
                     break;
                 }
             break;
-        default: { /* logsumexp */
+        default: {
             double mx = in[base];
             for (size_t j = 1; j < count; j++)
                 if (in[base + j * inner] > mx)
@@ -218,11 +204,11 @@ static void ref_lane(int op, const float* in, size_t base, size_t inner, size_t 
         return;
     }
 
-    if (op >= S_SORT_ASC) { /* sort / argsort */
+    if (op >= S_SORT_ASC) {
         size_t idx[64];
         for (size_t j = 0; j < count; j++)
             idx[j] = j;
-        for (size_t x = 0; x < count; x++) /* selection sort, stable enough */
+        for (size_t x = 0; x < count; x++)
             for (size_t y = x + 1; y < count; y++) {
                 float vx = in[base + idx[x] * inner], vy = in[base + idx[y] * inner];
                 int swap = (op == S_SORT_DESC) ? (vy > vx) : (vy < vx);
@@ -275,7 +261,6 @@ static void one_case(int op, int iter) {
         failures++;
         return;
     }
-    /* prod over a long axis overflows f32 precision; keep the lane short */
     if (op == C_CUMPROD || op == R_PROD) {
         if (shape[axis] > 3) {
             cml_reset_ir_context();
@@ -308,7 +293,6 @@ static void one_case(int op, int iter) {
     for (int i = axis + 1; i < nd; i++)
         inner *= (size_t)shape[i];
 
-    /* Property 1: shape. Reductions drop the axis (keepdim=false); the others keep it. */
     int want_nd = is_reduction(op) ? (nd == 1 ? 1 : nd - 1) : nd;
     int want[MAXD];
     int w = 0;
@@ -343,7 +327,6 @@ static void one_case(int op, int iter) {
         return;
     }
 
-    /* Property 2: values, lane by lane. */
     float lane[64];
     for (size_t o = 0; o < outer && !bad; o++) {
         for (size_t m = 0; m < inner; m++) {

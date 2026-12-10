@@ -1,11 +1,3 @@
-/*
- * AUDIT #18: the serving layer now drives real autoregressive generation.
- *
- * Uses a deterministic mock model (next token = last token + 1, mod vocab) and
- * exercises the full loop: submit -> step (prefill+decode) -> get_tokens ->
- * finish, verifying token sequences, EOS termination, max-token termination,
- * multi-request batching, and stats.
- */
 #include <stdio.h>
 #include <string.h>
 
@@ -60,20 +52,19 @@ static void drain(CMLServingContext* ctx, int id) {
 
 static int test_eos_termination(void) {
     CMLServingConfig cfg    = cml_serving_default_config();
-    cfg.temperature_default = 0.0f; /* greedy => deterministic */
+    cfg.temperature_default = 0.0f;
     CMLServingContext* ctx  = cml_serving_create(&cfg);
-    cml_serving_set_model(ctx, mock_forward, NULL, /*vocab*/ 32, /*eos*/ 10);
+    cml_serving_set_model(ctx, mock_forward, NULL, 32, 10);
 
     int prompt[] = {1, 2, 3, 4, 5};
-    int id       = cml_serving_submit(ctx, prompt, 5, /*max_new*/ 20);
+    int id       = cml_serving_submit(ctx, prompt, 5, 20);
     drain(ctx, id);
 
     int ok          = cml_serving_get_status(ctx, id) == CML_SEQ_STATUS_FINISHED;
     int n           = 0;
     const int* toks = cml_serving_get_tokens(ctx, id, &n);
-    /* last prompt token 5 -> 6,7,8,9,10(eos) */
-    int expect[] = {6, 7, 8, 9, 10};
-    ok           = ok && n == 5 && toks && memcmp(toks, expect, sizeof(expect)) == 0;
+    int expect[]    = {6, 7, 8, 9, 10};
+    ok              = ok && n == 5 && toks && memcmp(toks, expect, sizeof(expect)) == 0;
 
     cml_serving_finish_request(ctx, id);
     CMLServingStats st = cml_serving_get_stats(ctx);
@@ -87,10 +78,10 @@ static int test_max_tokens_termination(void) {
     CMLServingConfig cfg    = cml_serving_default_config();
     cfg.temperature_default = 0.0f;
     CMLServingContext* ctx  = cml_serving_create(&cfg);
-    cml_serving_set_model(ctx, mock_forward, NULL, 64, /*eos*/ -1); /* no eos */
+    cml_serving_set_model(ctx, mock_forward, NULL, 64, -1);
 
     int prompt[] = {0};
-    int id       = cml_serving_submit(ctx, prompt, 1, /*max_new*/ 8);
+    int id       = cml_serving_submit(ctx, prompt, 1, 8);
     drain(ctx, id);
 
     int n           = 0;
@@ -109,13 +100,12 @@ static int test_batched_requests(void) {
     CMLServingContext* ctx  = cml_serving_create(&cfg);
     cml_serving_set_model(ctx, mock_forward, NULL, 100, -1);
 
-    int p1[] = {10};
-    int p2[] = {20};
-    int p3[] = {30};
-    int a    = cml_serving_submit(ctx, p1, 1, 3);
-    int b    = cml_serving_submit(ctx, p2, 1, 3);
-    int c    = cml_serving_submit(ctx, p3, 1, 3);
-    /* step until all finished */
+    int p1[]  = {10};
+    int p2[]  = {20};
+    int p3[]  = {30};
+    int a     = cml_serving_submit(ctx, p1, 1, 3);
+    int b     = cml_serving_submit(ctx, p2, 1, 3);
+    int c     = cml_serving_submit(ctx, p3, 1, 3);
     int guard = 0;
     while (guard++ < 1000 && (cml_serving_get_status(ctx, a) != CML_SEQ_STATUS_FINISHED ||
                               cml_serving_get_status(ctx, b) != CML_SEQ_STATUS_FINISHED ||

@@ -247,10 +247,7 @@ static int test_lr_scheduler_step(void) {
 }
 
 /**
- * optimizer_set_lr_scheduler() is the optimizer's own StepLR knob, separate from
- * the LRScheduler subsystem above. It used to store step_size/gamma and never
- * read them, so the lr never moved while optimizer_supports_lr_scheduling()
- * reported the scheduler was active.
+ * optimizer_set_lr_scheduler's built-in StepLR decays the learning rate.
  * @return (int)
  */
 static int test_builtin_step_lr_decays(void) {
@@ -263,7 +260,7 @@ static int test_builtin_step_lr_decays(void) {
     if (!opt)
         return 0;
 
-    optimizer_set_lr_scheduler(opt, 1, 0.1f); /* decay every step by 10x */
+    optimizer_set_lr_scheduler(opt, 1, 0.1f);
     int ok = optimizer_supports_lr_scheduling(opt);
 
     const float want[3] = {0.01f, 0.001f, 0.0001f};
@@ -324,9 +321,7 @@ static int test_optim_for_model(void) {
 }
 
 /**
- * FUSE_OPTIM changes only scheduling, not the math: identical models trained
- * with and without it must reach identical weights. A double-applied momentum
- * update (the batched-realize risk) would diverge here.
+ * Training with FUSE_OPTIM reaches the same weights as without it.
  * @return (int)
  */
 static int test_fuse_optim_matches_default(void) {
@@ -338,7 +333,6 @@ static int test_fuse_optim_matches_default(void) {
     if (na != nb || na == 0)
         return 0;
 
-    /* Align B's initial weights to A's (both were randomly initialized). */
     for (int i = 0; i < na; i++) {
         Tensor *ta = pa[i]->tensor, *tb = pb[i]->tensor;
         if (ta->numel != tb->numel)
@@ -346,7 +340,7 @@ static int test_fuse_optim_matches_default(void) {
         memcpy(tb->data, ta->data, ta->numel * sizeof(float));
     }
 
-    Optimizer* oa = cml_optim_sgd(pa, na, 0.05f, 0.0f, 0.9f); /* momentum on */
+    Optimizer* oa = cml_optim_sgd(pa, na, 0.05f, 0.0f, 0.9f);
     Optimizer* ob = cml_optim_sgd(pb, nb, 0.05f, 0.0f, 0.9f);
     if (!oa || !ob)
         return 0;
@@ -354,12 +348,11 @@ static int test_fuse_optim_matches_default(void) {
     cml_nn_module_set_training((Module*)ma, true);
     cml_nn_module_set_training((Module*)mb, true);
 
-    float xin[8] = {0.5f, -0.3f, 0.1f, 0.9f, -0.7f, 0.2f, 0.4f, -0.6f}; /* [4,2] */
-    float yt[4]  = {1.0f, 0.0f, -1.0f, 0.5f};                           /* [4,1] */
+    float xin[8] = {0.5f, -0.3f, 0.1f, 0.9f, -0.7f, 0.2f, 0.4f, -0.6f};
+    float yt[4]  = {1.0f, 0.0f, -1.0f, 0.5f};
     int xs[2] = {4, 2}, ys[2] = {4, 1};
 
     for (int step = 0; step < 4; step++) {
-        /* Default path */
         Tensor* xa = tensor_from_data(xin, xs, 2, NULL);
         Tensor* ya = tensor_from_data(yt, ys, 2, NULL);
         optimizer_zero_grad(oa);
@@ -373,7 +366,6 @@ static int test_fuse_optim_matches_default(void) {
         tensor_free(ya);
         cml_reset_ir_context();
 
-        /* FUSE_OPTIM path */
         int prev   = cml_flag_push(CML_FLAG_FUSE_OPTIM, 1);
         Tensor* xb = tensor_from_data(xin, xs, 2, NULL);
         Tensor* yb = tensor_from_data(yt, ys, 2, NULL);

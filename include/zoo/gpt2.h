@@ -27,4 +27,4 @@ GPT2Config cml_zoo_gpt2_config_xl(void);
 }
 #endif
 
-#endif /* CML_ZOO_GPT2_H */
+#endif

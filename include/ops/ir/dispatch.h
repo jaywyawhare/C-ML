@@ -1,9 +1,3 @@
-/*
- * Unified dispatch layer for multi-backend execution.
- * Handles backend detection, selection, fallback, and kernel cache integration.
- * Backends: CPU interpreter, LLVM JIT, CUDA (NVPTX), ROCm (AMDGPU).
- */
-
 #ifndef CML_DISPATCH_H
 #define CML_DISPATCH_H
 
@@ -21,17 +15,17 @@ typedef struct Tensor Tensor;
 struct CMLKernelCache;
 
 typedef enum CMLBackendType {
-    CML_BACKEND_CPU_FALLBACK = 0, // CPU interpreter (no JIT, always available)
-    CML_BACKEND_CPU_LLVM,         // LLVM JIT (requires LLVM)
-    CML_BACKEND_NV,               // NV userspace driver (direct ioctl, no libcuda)
-    CML_BACKEND_CUDA,             // LLVM NVPTX -> cuLaunchKernel
-    CML_BACKEND_AM,               // AM userspace driver (KFD ioctl, no libamdhip64)
-    CML_BACKEND_ROCM,             // LLVM AMDGPU -> hipLaunchKernel
-    CML_BACKEND_NIR,              // Mesa NIR -> SPIR-V -> Vulkan
-    CML_BACKEND_METAL,            // Metal GPU (macOS)
-    CML_BACKEND_VULKAN,           // Vulkan/SPIR-V compute
-    CML_BACKEND_WEBGPU,           // WebGPU via wgpu-native
-    CML_BACKEND_OPENCL,           // OpenCL compute
+    CML_BACKEND_CPU_FALLBACK = 0,
+    CML_BACKEND_CPU_LLVM,
+    CML_BACKEND_NV,
+    CML_BACKEND_CUDA,
+    CML_BACKEND_AM,
+    CML_BACKEND_ROCM,
+    CML_BACKEND_NIR,
+    CML_BACKEND_METAL,
+    CML_BACKEND_VULKAN,
+    CML_BACKEND_WEBGPU,
+    CML_BACKEND_OPENCL,
     CML_BACKEND_COUNT
 } CMLBackendType;
 
@@ -123,4 +117,4 @@ int cml_dispatch_set_from_env(CMLDispatchContext* ctx);
 }
 #endif
 
-#endif // CML_DISPATCH_H
+#endif

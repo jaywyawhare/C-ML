@@ -24,4 +24,4 @@ Tensor* tensor_swapaxes(Tensor* t, int axis0, int axis1);
 }
 #endif
 
-#endif // CML_TENSOR_VIEWS_H
+#endif

@@ -1,9 +1,3 @@
-/*
- * torch_c_example.c - PyTorch-like C API training demo
- *
- * Mirrors the linear_regression.c tutorial but uses the torch_c façade
- * inspired by ExecuTorch's eager-mode Module API (Section 5.2).
- */
 #include "torch/torch_c.h"
 #include "cml.h"
 #include <stdio.h>

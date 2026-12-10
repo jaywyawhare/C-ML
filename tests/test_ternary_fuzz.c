@@ -1,17 +1,3 @@
-/* The three-operand ops, over random broadcast shapes.
- *
- * uops.h has exactly two elementwise three-tensor entry points -- uop_where and
- * uop_lerp -- and nothing exercised either with operands of differing shapes.
- * Three-way broadcasting is strictly harder than two-way: `where` had its
- * condition indexed separately from its two value operands, and lerp indexed
- * all three with `i % numel`, so a stretched dimension picked the wrong element
- * from whichever operand needed stretching.
- *
- * Same two properties as the binary fuzzer: the output shape follows the numpy
- * rule across all three operands, and every value matches a stride-based
- * reference computed here rather than by library code.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include "ops/ir/ir.h"
@@ -86,7 +72,6 @@ static void one_case(int iter, int opsel) {
             sh[k][i] = rng_int(0, 2) ? rng_int(1, 3) : 1;
     }
 
-    /* numpy rule over all three, right-aligned. */
     int ond = nd[0] > nd[1] ? nd[0] : nd[1];
     if (nd[2] > ond)
         ond = nd[2];
@@ -97,14 +82,13 @@ static void one_case(int iter, int opsel) {
             int idx = nd[t] - k;
             int v   = (idx >= 0) ? sh[t][idx] : 1;
             if (v != 1 && mx != 1 && v != mx)
-                return; /* incompatible: skip */
+                return;
             if (v > mx)
                 mx = v;
         }
         osh[ond - k] = mx;
     }
 
-    /* where's condition is a mask; lerp's t is a weight in [0,1]. */
     int cond_like = (opsel != 1);
     Tensor* t0    = make(sh[0], nd[0], iter + 1, cond_like ? 0 : -4, cond_like ? 1 : 4);
     Tensor* t1    = make(sh[1], nd[1], iter + 2, -4, 4);
@@ -122,10 +106,6 @@ static void one_case(int iter, int opsel) {
     } else if (opsel == 1) {
         r = uop_lerp(t0, t1, t2);
     } else {
-        /* uop_where composes as cond*a + (1-cond)*b, so it never emits a
-         * UOP_WHERE node -- yet decompose *does*, when lowering ops to
-         * primitives, so that kernel is live and otherwise untested. Build the
-         * node directly to reach it. */
         CMLGraph_t ir  = cml_ir_get_or_create_context();
         Tensor* ins[3] = {t0, t1, t2};
         if (!ir || cml_ir_add_uop(ir, UOP_WHERE, ins, 3, NULL) != 0) {

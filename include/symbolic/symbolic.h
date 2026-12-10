@@ -10,14 +10,14 @@ extern "C" {
 #endif
 
 typedef enum {
-    SYM_CONST, // Constant integer value
-    SYM_VAR,   // Named variable with bounds [vmin, vmax]
-    SYM_ADD,   // left + right
-    SYM_MUL,   // left * right
-    SYM_DIV,   // left / right (integer division)
-    SYM_MOD,   // left % right
-    SYM_MIN,   // min(left, right)
-    SYM_MAX    // max(left, right)
+    SYM_CONST,
+    SYM_VAR,
+    SYM_ADD,
+    SYM_MUL,
+    SYM_DIV,
+    SYM_MOD,
+    SYM_MIN,
+    SYM_MAX
 } SymExprType;
 
 typedef struct SymExpr {
@@ -106,4 +106,4 @@ void sym_shape_release(SymShape* shape);
 }
 #endif
 
-#endif // CML_SYMBOLIC_H
+#endif

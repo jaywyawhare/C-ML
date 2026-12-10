@@ -1,9 +1,3 @@
-/*
- * Fused kernel code generation from LinearProgram.
- * Takes a LinearProgram (produced by the linearizer from a fusion group)
- * and emits fused kernel source code for each backend (PTX, SPIR-V, C).
- */
-
 #ifndef CML_FUSED_CODEGEN_H
 #define CML_FUSED_CODEGEN_H
 
@@ -48,13 +42,13 @@ typedef enum {
 
 typedef struct CMLFusedKernel {
     CMLFusedBackend backend;
-    char* source;          /* Generated source code (text for PTX/C/WGSL/Metal) */
-    uint32_t* spirv_words; /* SPIR-V binary words (if backend == SPIRV) */
+    char* source;
+    uint32_t* spirv_words;
     int spirv_num_words;
     int num_inputs;
     int num_outputs;
-    int num_vregs;    /* Virtual registers used */
-    size_t work_size; /* Total elements to process */
+    int num_vregs;
+    size_t work_size;
 } CMLFusedKernel;
 
 CMLLinearProgram* cml_linearize_group(const CMLFusionGroup* group);
@@ -74,4 +68,4 @@ uint32_t* cml_spirv_gen_fused_kernel(const CMLLinearProgram* prog, size_t work_s
 }
 #endif
 
-#endif /* CML_FUSED_CODEGEN_H */
+#endif

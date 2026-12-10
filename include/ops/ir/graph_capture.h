@@ -1,10 +1,3 @@
-/*
- * GPU graph capture and replay.
- * Captures a sequence of GPU operations into a replayable graph,
- * enabling CUDA Graph / Metal Command Buffer style optimized replay.
- * Eliminates per-kernel launch overhead for repeated execution patterns.
- */
-
 #ifndef CML_GRAPH_CAPTURE_H
 #define CML_GRAPH_CAPTURE_H
 
@@ -28,7 +21,7 @@ typedef enum {
 
 typedef struct CMLCapturedNode {
     UOpType op;
-    void* kernel_handle; /* Backend-specific compiled kernel */
+    void* kernel_handle;
     size_t grid[3];
     size_t block[3];
     void** kernel_args;
@@ -49,24 +42,15 @@ typedef struct CMLCapturedGraph {
     Tensor** output_bindings;
     int num_output_bindings;
 
-    void* backend_graph;    /* e.g., cudaGraph_t */
-    void* backend_instance; /* e.g., cudaGraphExec_t */
+    void* backend_graph;
+    void* backend_instance;
 
-    /* Backend teardown hooks captured alongside the handles so the graph can be
-     * destroyed without holding a reference to the backend. Each takes the
-     * corresponding handle above; NULL if the backend has nothing to free. */
-    int (*backend_destroy_instance)(void* instance); /* e.g. cuGraphExecDestroy */
-    int (*backend_destroy_graph)(void* graph);       /* e.g. cuGraphDestroy     */
+    int (*backend_destroy_instance)(void* instance);
+    int (*backend_destroy_graph)(void* graph);
 
-    /* Per-node dispatch, set by the backend. Replay calls this for each node
-     * after input substitution; NULL means replay is a timing-only no-op (the
-     * previous behaviour). */
     int (*dispatch_fn)(const struct CMLCapturedNode* node, void* user);
     void* dispatch_user;
 
-    /* Input-argument substitution map: entry k says node[sub_node[k]]'s argument
-     * sub_arg[k] should be replaced at replay time with input_bindings[sub_in[k]]'s
-     * data buffer. This is what lets one capture replay against new input tensors. */
     int* sub_node;
     int* sub_arg;
     int* sub_in;
@@ -123,4 +107,4 @@ void cml_graph_capture_print(const CMLCapturedGraph* graph);
 }
 #endif
 
-#endif /* CML_GRAPH_CAPTURE_H */
+#endif

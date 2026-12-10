@@ -8,9 +8,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Functional pixel shuffle: rearrange [N, C*r^2, H, W] into [N, C, H*r, W*r] via
- * reshape/permute/reshape (lazy, differentiable). NULL on non-4D input, non-positive r, or
- * channels not divisible by r^2.
+ * Rearrange [N, C*r^2, H, W] into [N, C, H*r, W*r]; NULL on invalid input.
  * @param input (Tensor*)
  * @param upscale_factor (int)
  * @return (Tensor*)
@@ -44,16 +42,13 @@ Tensor* f_pixel_shuffle(Tensor* input, int upscale_factor) {
 
     int out_channels = in_channels / (r * r);
 
-    /* Pure rearrange = reshape -> permute -> reshape (lazy, so it builds IR and
-     * is graph-autodiff differentiable - was an eager ->data loop).
-     * input[n, c*r*r+r1*r+r2, h, w] -> out[n, c, h*r+r1, w*r+r2]. */
-    int s6[6]         = {batch, out_channels, r, r, in_h, in_w}; /* split C -> (c,r1,r2) */
+    int s6[6]         = {batch, out_channels, r, r, in_h, in_w};
     ReshapeParams rs1 = {s6, 6};
     Tensor* t1        = uop_reshape(input, &rs1);
     if (!t1)
         return NULL;
 
-    int perm[6]      = {0, 1, 4, 2, 5, 3}; /* -> [N,C,H,r1,W,r2] */
+    int perm[6]      = {0, 1, 4, 2, 5, 3};
     PermuteParams pp = {perm, 6};
     Tensor* t2       = uop_permute(t1, &pp);
     if (!t2)
@@ -103,15 +98,13 @@ Tensor* f_pixel_unshuffle(Tensor* input, int downscale_factor) {
     int out_h        = in_h / r;
     int out_w        = in_w / r;
 
-    /* Inverse rearrange (lazy): reshape -> permute -> reshape.
-     * input[n, c, h*r+r1, w*r+r2] -> out[n, c*r*r+r1*r+r2, h, w]. */
-    int s6[6] = {batch, in_channels, out_h, r, out_w, r}; /* split H*r->(h,r1), W*r->(w,r2) */
+    int s6[6]         = {batch, in_channels, out_h, r, out_w, r};
     ReshapeParams rs1 = {s6, 6};
     Tensor* t1        = uop_reshape(input, &rs1);
     if (!t1)
         return NULL;
 
-    int perm[6]      = {0, 1, 3, 5, 2, 4}; /* -> [N,C,r1,r2,h,w] */
+    int perm[6]      = {0, 1, 3, 5, 2, 4};
     PermuteParams pp = {perm, 6};
     Tensor* t2       = uop_permute(t1, &pp);
     if (!t2)

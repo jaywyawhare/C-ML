@@ -1,8 +1,3 @@
-/*
- * Winograd convolution transforms for 3x3 kernel acceleration.
- * F(2x2,3x3) ~2.25x fewer multiplications, F(4x4,3x3) ~4x fewer.
- */
-
 #ifndef CML_OPS_WINOGRAD_H
 #define CML_OPS_WINOGRAD_H
 
@@ -14,27 +9,22 @@ extern "C" {
 #endif
 
 typedef enum {
-    WINOGRAD_F2x2_3x3 = 0, /* output 2x2, kernel 3x3 -> tile 4x4 */
-    WINOGRAD_F4x4_3x3 = 1, /* output 4x4, kernel 3x3 -> tile 6x6 */
+    WINOGRAD_F2x2_3x3 = 0,
+    WINOGRAD_F4x4_3x3 = 1,
 } WinogradVariant;
 
 typedef struct {
     WinogradVariant variant;
-    int tile_size;   /* tile dimension (4 or 6) */
-    int output_tile; /* output tile dimension (2 or 4) */
-    int kernel_size; /* 3 */
+    int tile_size;
+    int output_tile;
+    int kernel_size;
 } WinogradConfig;
 
 bool winograd_applicable(int kernel_h, int kernel_w, int stride_h, int stride_w, int dilation_h,
                          int dilation_w);
 
 /**
- * Cost heuristic: among applicable 3x3/stride-1 convs, is Winograd actually
- * faster than direct for this shape? Winograd trades fewer multiplies for
- * input/weight/output transform overhead, so it only wins once there are enough
- * channels and spatial tiles to amortise the transforms; for tiny convs direct
- * is faster. "Applicable" is necessary but not sufficient -- auto mode gates on
- * this, while the WINO flag still forces the choice either way.
+ * Whether Winograd beats direct convolution for this 3x3/stride-1 shape.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param height (int)
@@ -59,10 +49,7 @@ int winograd_transform_weight(const float* weight, int out_channels, int in_chan
                               const WinogradConfig* config, float* transformed);
 
 /**
- * input:  [batch, in_channels, height, width]
- * weight: [out_channels, in_channels, 3, 3]
- * bias:   [out_channels] or NULL
- * output: [batch, out_channels, out_h, out_w]
+ * Winograd 3x3 conv2d on NCHW input with [out, in/groups, 3, 3] weights and optional bias.
  * @param input (const float*)
  * @param weight (const float*)
  * @param bias (const float*)
@@ -86,4 +73,4 @@ int winograd_conv2d(const float* input, const float* weight, const float* bias, 
 }
 #endif
 
-#endif /* CML_OPS_WINOGRAD_H */
+#endif

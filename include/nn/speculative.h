@@ -15,31 +15,25 @@ extern "C" {
 #define CML_SPEC_MAX_DRAFT_TOKENS 16
 
 typedef struct CMLSpeculativeConfig {
-    int num_draft_tokens; /* K: number of draft tokens per step (default: 5) */
-    float temperature;    /* Sampling temperature */
-    float top_p;          /* Nucleus sampling */
-    int top_k;            /* Top-k sampling */
-    bool do_sample;       /* Use sampling vs greedy */
-    /* Leviathan-style stochastic verification: accept draft token x with
-     * probability min(1, p_target(x)/p_draft(x)) and resample rejections from
-     * the normalized residual max(0, p-q) - preserves the target sampling
-     * distribution at temperature > 0. Default false = greedy argmax
-     * acceptance, which is exact for greedy decoding. */
+    int num_draft_tokens;
+    float temperature;
+    float top_p;
+    int top_k;
+    bool do_sample;
     bool stochastic_accept;
 } CMLSpeculativeConfig;
 
 typedef struct CMLSpeculativeResult {
-    int* accepted_tokens;  /* Final accepted token sequence */
-    int num_accepted;      /* Number of accepted tokens */
-    int num_drafted;       /* Total tokens drafted */
-    int num_verified;      /* Total verification passes */
-    float acceptance_rate; /* accepted / drafted */
+    int* accepted_tokens;
+    int num_accepted;
+    int num_drafted;
+    int num_verified;
+    float acceptance_rate;
     double draft_time_ms;
     double verify_time_ms;
     double total_time_ms;
 } CMLSpeculativeResult;
 
-/* Returns logits [seq_len, vocab_size]. Caller must free the returned tensor. */
 typedef Tensor* (*CMLModelForwardFn)(void* model_ctx, const int* token_ids, int seq_len);
 
 typedef int (*CMLSampleTokenFn)(void* model_ctx, Tensor* logits, float temperature);
@@ -47,23 +41,18 @@ typedef int (*CMLSampleTokenFn)(void* model_ctx, Tensor* logits, float temperatu
 typedef struct CMLSpeculativeDecoder {
     CMLSpeculativeConfig config;
 
-    /* Draft model callbacks */
     void* draft_model_ctx;
     CMLModelForwardFn draft_forward;
     CMLSampleTokenFn draft_sample;
 
-    /* Target model callbacks */
     void* target_model_ctx;
     CMLModelForwardFn target_forward;
     CMLSampleTokenFn target_sample;
 
     int vocab_size;
 
-    /* Model-free prompt-lookup drafting: when ngram_n > 0 the draft tokens are
-     * read from the context's most recent matching n-gram instead of a draft model. */
     int ngram_n;
 
-    /* Statistics */
     size_t total_drafted;
     size_t total_accepted;
     size_t total_steps;
@@ -109,4 +98,4 @@ float cml_speculative_acceptance_rate(const CMLSpeculativeDecoder* dec);
 }
 #endif
 
-#endif /* CML_NN_SPECULATIVE_H */
+#endif

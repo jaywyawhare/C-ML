@@ -29,4 +29,4 @@ char* cml_ir_export_graph_json(CMLGraph_t ir);
 }
 #endif
 
-#endif // CML_OPS_IR_EXPORT_H
+#endif

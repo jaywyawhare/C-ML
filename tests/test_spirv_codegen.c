@@ -1,12 +1,3 @@
-/* Structural validation of generated SPIR-V. A full validator isn't available
- * offline, but we can verify the two things the codegen bug broke:
- *   1. the module starts with the SPIR-V magic number,
- *   2. every instruction's word-count sums exactly to the module size
- *      (a malformed opcode/word-count desyncs this walk), and
- *   3. an OpExecutionMode (opcode 16) with the LocalSize(17) operand is present
- *      - previously opcode 17 was wrongly emitted as the opcode, so no valid
- *      OpExecutionMode existed and the instruction walk desynced. */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -36,7 +27,7 @@ static int validate_spirv(const uint32_t* w, size_t nbytes) {
         return 0;
     }
 
-    size_t i            = 5; /* skip the 5-word header */
+    size_t i            = 5;
     int found_exec_mode = 0;
     while (i < n) {
         uint32_t wc = w[i] >> 16;

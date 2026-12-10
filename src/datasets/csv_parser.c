@@ -80,9 +80,7 @@ static int read_int(const char** s, int maxlen, int* out) {
 }
 
 /**
- * Parse a calendar date at *s. ISO `YYYY-MM-DD` is always accepted; `/` or `.`
- * separated dates are read in @p order (day/month/year or month/day/year), with a
- * two-digit year taken as 20xx. On success advances *s past the date and returns 1.
+ * Parse an ISO or order-dependent `/`/`.` date at *s, advancing past it; returns 1 on success.
  * @param s (const char**)
  * @param order (CSVDateOrder)
  * @param y (int*)
@@ -111,7 +109,7 @@ static int parse_date(const char** s, CSVDateOrder order, int* y, int* mo, int* 
     if (sep == '-') {
         yy = a;
         mm = b;
-        dd = c; /* ISO 8601, accepted in any order */
+        dd = c;
     } else if (order == CML_CSV_DATE_MDY) {
         mm = a;
         dd = b;
@@ -121,7 +119,7 @@ static int parse_date(const char** s, CSVDateOrder order, int* y, int* mo, int* 
         mm = b;
         yy = c;
     } else {
-        return 0; /* ISO order: only dash-separated dates are auto-parsed */
+        return 0;
     }
     if (yy < 100)
         yy += 2000;
@@ -158,7 +156,7 @@ static int parse_clock(const char** s, int* h, int* mi, int* se) {
         if (*p == '.') {
             p++;
             int frac;
-            read_int(&p, 9, &frac); /* fractional seconds are consumed but dropped */
+            read_int(&p, 9, &frac);
         }
     }
     if (hh > 23 || mm > 59 || ss > 60)
@@ -194,9 +192,7 @@ typedef enum {
 } ColKind;
 
 /**
- * Classify a trimmed cell: a date and clock separated by `T`/space is COL_DATETIME,
- * either alone is COL_DATE/COL_TIME, a plain number is COL_NUMERIC, anything else
- * (text, a label) is COL_CATEGORICAL.
+ * Classify a trimmed cell as datetime, date, time, numeric or categorical.
  * @param raw (const char*)
  * @param order (CSVDateOrder)
  * @return (ColKind)
@@ -241,9 +237,7 @@ static char* make_feat_name(const char* base, const char* suffix) {
 }
 
 /**
- * Emit a date's components (year, month, day, day-of-week, plus month/dow sin-cos
- * when cyclical). Writes values to @p x and names to @p nm when non-NULL; returns
- * the component count, so a NULL/NULL call yields the column width.
+ * Emit a date's components and optional cyclical encodings; returns the component count.
  * @param y (int)
  * @param mo (int)
  * @param d (int)
@@ -362,9 +356,7 @@ static void col_names(ColKind kind, const CSVParseOptions* o, const char* base, 
 }
 
 /**
- * Parse a date/time cell into its numeric components, writing col_width(kind) floats
- * to @p x. A cell that fails to parse (e.g. a stray row under a column typed from the
- * first data row) is written as zeros so the feature matrix stays rectangular.
+ * Parse a date/time cell into col_width(kind) floats, writing zeros if it fails to parse.
  * @param raw (const char*)
  * @param kind (ColKind)
  * @param o (const CSVParseOptions*)
@@ -527,8 +519,6 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
 
     char delim = o.delimiter ? o.delimiter : detect_delimiter(line);
 
-    /* First line decides the header: forced by opts, else inferred from whether its
-     * first field is a label rather than a number or date. */
     char first_buf[MAX_LINE];
     snprintf(first_buf, sizeof(first_buf), "%s", line);
     int fcount = split_line(first_buf, delim, fields, MAX_COLS);
@@ -538,7 +528,6 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
     else
         has_header = (fcount > 0 && classify_cell(fields[0], o.date_order) == COL_CATEGORICAL);
 
-    /* Column names come from the header, else col0/col1/... */
     char colnames[MAX_COLS][MAX_NAME];
     if (has_header) {
         for (int j = 0; j < fcount && j < MAX_COLS; j++) {
@@ -552,7 +541,7 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
     char data_line[MAX_LINE];
     if (fseek(f, data_offset, SEEK_SET) != 0 || !fgets(data_line, sizeof(data_line), f)) {
         fclose(f);
-        return -1; /* no data rows */
+        return -1;
     }
     char classify_buf[MAX_LINE];
     snprintf(classify_buf, sizeof(classify_buf), "%s", data_line);
@@ -563,7 +552,6 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
         fclose(f);
         return -1;
     }
-    /* Name any columns the header did not cover (or all of them when headerless). */
     for (int j = has_header ? fcount : 0; j < total_cols; j++)
         snprintf(colnames[j], MAX_NAME, "col%d", j);
 
@@ -576,7 +564,6 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
         return -1;
     }
 
-    /* Type each column from the first data row, and lay out the expanded features. */
     ColKind kind[MAX_COLS];
     int offset[MAX_COLS];
     int nfeat = 0;
@@ -597,7 +584,6 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
         return -1;
     }
 
-    /* Count data rows from the same anchor used to parse them. */
     if (fseek(f, data_offset, SEEK_SET) != 0) {
         cml_free(colmaps);
         fclose(f);
@@ -696,11 +682,7 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
 }
 
 /**
- * Parse a delimited file into feature/target arrays, auto-detecting the delimiter
- * and an optional header row. target_col may be negative to index from the end;
- * date/time columns are split into numeric components and non-numeric targets are
- * mapped to class indices. Allocates *X_out, *y_out, and optionally *class_names_out
- * (all cml_malloc, caller frees). Returns 0 on success.
+ * Parse a delimited file into caller-owned feature and target arrays; returns 0 on success.
  * @param filepath (const char*)
  * @param target_col (int)
  * @param X_out (float**)
@@ -720,9 +702,7 @@ int cml_csv_parse(const char* filepath, int target_col, float** X_out, float** y
 }
 
 /**
- * Load a CSV file into a Dataset, using target_col as the label column, and
- * populate feature names and statistics. Returns NULL on error; the caller owns
- * the Dataset.
+ * Load a CSV file into a caller-owned Dataset with target_col as the label; NULL on error.
  * @param filepath (const char*)
  * @param target_col (int)
  * @return (Dataset*)

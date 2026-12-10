@@ -215,7 +215,6 @@ static FusionMatch* match_softmax_ce_bwd(struct IRNode* start, struct CMLGraph* 
     if (!mul_node || mul_node->type != UOP_MUL)
         return NULL;
 
-    /* Check for SUB consumer (backward: softmax - one_hot) */
     struct IRNode* sub_node = NULL;
     if (mul_node->use_count >= 1 && mul_node->users)
         sub_node = mul_node->users[0];

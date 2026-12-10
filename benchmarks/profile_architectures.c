@@ -1,10 +1,5 @@
 /**
- * Forward-pass timings for the model families the conv/MLP harnesses miss:
- * recurrent cells (RNN/LSTM/GRU), attention, and LayerNorm. These paths are
- * dominated by per-op dispatch rather than BLAS, so the distribution (min /
- * median / p95 / stddev) matters more than a single mean -- a tail trial should
- * not be mistaken for the cost. Each case realizes its output and resets the IR
- * context per rep, the same lifecycle the training loops use.
+ * Forward-pass timing distributions for RNN/LSTM/GRU, attention and LayerNorm.
  */
 #include "profile_common.h"
 
@@ -12,7 +7,6 @@
 
 enum { TRIALS = 30, REPS = 20 };
 
-/* A fixed [rows, cols] float32 tensor with deterministic data. */
 static Tensor* fixed_tensor(float* backing, int rows, int cols, float base) {
     for (int i = 0; i < rows * cols; i++)
         backing[i] = base + 0.01f * (float)((i % 17) - 8);
@@ -66,7 +60,6 @@ int main(void) {
 
     printf("\n=== Attention / LayerNorm ===\n");
 
-    /* Scaled dot-product attention over [batch, seq, dim] folded as 2D. */
     const int seq = 64, dim = 64;
     float qb[64 * 64], kb[64 * 64], vb[64 * 64];
     Tensor* q = fixed_tensor(qb, seq, dim, 0.1f);
@@ -90,8 +83,6 @@ int main(void) {
     });
     bench_stats_print("LayerNorm forward", bench_stats(samples, TRIALS));
 
-    /* --- Backward pass: isolate forward vs forward+backward on an MLP, since
-     * backward dominates the training step but no harness measured it. --- */
     printf("\n=== Backward pass (MLP 128->256->10, batch=32) ===\n");
     {
         Sequential* net = cml_nn_sequential();
@@ -120,8 +111,6 @@ int main(void) {
         module_free((Module*)net);
     }
 
-    /* --- Optimizer step cost across every optimizer, to confirm by measurement
-     * (not just inspection) that each applies its update cheaply in place. --- */
     printf("\n=== Optimizer step (MLP params, grads materialized) ===\n");
     {
         Sequential* net = cml_nn_sequential();
@@ -137,7 +126,7 @@ int main(void) {
         Tensor* Y = fixed_tensor(yb, 32, 10, 0.1f);
         Tensor* o = cml_nn_sequential_forward(net, X);
         Tensor* l = cml_nn_mse_loss(o, Y);
-        cml_backward(l, NULL, false, false); /* materialise grads once */
+        cml_backward(l, NULL, false, false);
 
         struct {
             const char* name;

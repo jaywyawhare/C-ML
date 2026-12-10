@@ -1,8 +1,3 @@
-/*
- * Declarative pattern-matcher compiler for IR rewrites.
- * (pattern -> replacement) rules that match IRNode subgraphs.
- */
-
 #ifndef CML_OPS_IR_PATTERN_MATCHER_H
 #define CML_OPS_IR_PATTERN_MATCHER_H
 
@@ -20,18 +15,18 @@ extern "C" {
 #define CML_REWRITE_DEFAULT_MAX_ITER 16
 
 typedef enum {
-    CML_PAT_OP,      /* match a specific UOpType, recursing into every input */
-    CML_PAT_OP_ANY,  /* match a specific UOpType, ignoring inputs (sources optional) */
-    CML_PAT_CAPTURE, /* capture any single node by name */
-    CML_PAT_ANY,     /* match anything (wildcard) */
-    CML_PAT_CONST,   /* match a UOP_FILL whose value equals const_val */
+    CML_PAT_OP,
+    CML_PAT_OP_ANY,
+    CML_PAT_CAPTURE,
+    CML_PAT_ANY,
+    CML_PAT_CONST,
 } CMLPatternKind;
 
 typedef struct CMLPatternNode {
     CMLPatternKind kind;
-    UOpType op_type;       /* for CML_PAT_OP */
-    char capture_name[32]; /* for CML_PAT_CAPTURE */
-    float const_val;       /* for CML_PAT_CONST */
+    UOpType op_type;
+    char capture_name[32];
+    float const_val;
     struct CMLPatternNode* inputs[CML_PATTERN_MAX_INPUTS];
     int num_inputs;
 } CMLPatternNode;
@@ -52,8 +47,8 @@ typedef struct IRNode* (*CMLEmitFn)(CMLGraph_t ir, const CMLMatchResult* match);
 typedef struct {
     CMLPatternNode* pattern;
     CMLEmitFn emit;
-    int priority;     /* higher = applied first */
-    const char* name; /* debug name */
+    int priority;
+    const char* name;
 } CMLRewriteRule;
 
 typedef struct {
@@ -134,4 +129,4 @@ int cml_rewrite_dce(CMLGraph_t ir);
 }
 #endif
 
-#endif /* CML_OPS_IR_PATTERN_MATCHER_H */
+#endif

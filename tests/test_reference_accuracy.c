@@ -1,22 +1,3 @@
-/* Op results must match an independent reference, not merely match each other.
- *
- * test_path_equivalence proves the JIT, interpreter and fused kernels agree.
- * That is necessary but not sufficient: they can agree and all be wrong, which
- * is what a bad constant or the wrong convention looks like. This test pins the
- * actual numbers against values computed independently (numpy/libm), so a
- * mis-typed gelu coefficient or the wrong rounding mode fails here even when
- * every internal path is perfectly consistent.
- *
- * That is not hypothetical: round() used C's roundf, which rounds halves away
- * from zero (-2.5 -> -3), while numpy, PyTorch and the IEEE-754 default round
- * halves to even (-2.5 -> -2). Every internal path agreed with every other and
- * all of them disagreed with the rest of the world.
- *
- * Expected values below are computed by numpy/libm in double precision and
- * pasted in; the tolerance is loose enough for f32 evaluation but far tighter
- * than any formula or convention error.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include <math.h>
@@ -24,7 +5,6 @@
 
 static int checks = 0, failures = 0;
 
-/* Includes exact halves, so ties-to-even vs away-from-zero is distinguishable. */
 static const float X[8] = {-3.5f, -2.5f, -0.5f, 0.0f, 0.5f, 1.5f, 2.5f, 3.5f};
 
 static Tensor* mk(const float* v, int n) {
@@ -38,13 +18,7 @@ static Tensor* mk(const float* v, int n) {
 }
 
 /**
- * Pure relative comparison, no absolute floor.
- *
- * expect() adds "+ 2e-5" so that values near zero do not demand absurd
- * precision. That floor also makes every small-magnitude error invisible: a
- * kernel returning 0 for tanh(1e-8) is off by 100%% yet lands 1e-8 from the
- * reference, far inside the floor. Checks aimed at cancellation must compare
- * relatively or they prove nothing.
+ * Compare r against want with a pure relative tolerance.
  * @param name (const char*)
  * @param r (Tensor*)
  * @param want (const double*)
@@ -103,7 +77,6 @@ int main(void) {
     cml_init();
     printf("Reference accuracy (independent values, not self-consistency):\n");
 
-    /* @GENERATED-BEGIN */
     {
         const double want[8] = {-4, -2, -0, 0, 0, 2, 2, 4};
         expect("round", uop_round(mk(X, 8)), want, 8);
@@ -165,15 +138,6 @@ int main(void) {
         expect("cumsum", uop_cumsum(mk(X, 8), 0), want, 8);
     }
 
-    /* Small magnitudes.
-     *
-     * Every input above has |x| >= 0.5, where the identity 2*sigmoid(2x)-1 is a
-     * perfectly good tanh. Near zero it is not: it evaluates 1 - 1 and loses
-     * every significant bit. The LLVM JIT used that identity and returned
-     * exactly 0 for tanh(1e-8) -- 100% relative error -- while the interpreter
-     * called tanhf and was accurate to 2.7e-8. Both paths "agreed" with each
-     * other on the coarse inputs above, so only a small-magnitude reference
-     * check catches it. */
     {
         static const float XS[8] = {1e-08f, 1e-06f,  0.0001f, 0.001f,
                                     0.01f,  -1e-08f, -1e-06f, -0.01f};
@@ -189,13 +153,6 @@ int main(void) {
         }
     }
 
-    /* Saturating tails of the softplus family.
-     *
-     * These are computed as max(x,0) + log(1 + exp(-|x|)). Written with log()
-     * instead of log1p(), the `1 +` destroys the significance of a small
-     * exponential: softplus(-10) had 4.1e-4 relative error, four orders worse
-     * than float epsilon. Only |x| large enough for exp(-|x|) to be tiny shows
-     * it, so the moderate inputs above all passed. */
     {
         static const float XT[8] = {-10.0f, -5.0f, -1.0f, -0.01f, 0.01f, 1.0f, 5.0f, 10.0f};
         {
@@ -217,14 +174,6 @@ int main(void) {
         }
     }
 
-    /* Large-N summation.
-     *
-     * A single running float accumulator loses O(N * eps): summing 1e6 copies
-     * of 0.1f gave 100958 instead of 100000, ~1%% error, which would show up
-     * directly in a loss or a normalisation statistic. Pairwise summation keeps
-     * it near eps and is also faster, because four independent accumulators
-     * break the serial dependency chain. Small N cannot show this -- the error
-     * only accumulates over many terms. */
     {
         const int N    = 1000000;
         TensorConfig c = {
@@ -236,7 +185,6 @@ int main(void) {
         Tensor* r = uop_sum(t, NULL);
         checks++;
         tensor_ensure_executed(r);
-        /* 0.1f is not exactly 0.1, so the reference is N * (double)0.1f. */
         double want = (double)N * (double)0.1f;
         double got  = (double)tensor_get_float(r, 0);
         double rel  = fabs(got - want) / want;
@@ -268,7 +216,6 @@ int main(void) {
         const double want[1] = {3.97306484};
         expect("logsumexp", uop_logsumexp(mk(X, 8), NULL), want, 1);
     }
-    /* @GENERATED-END */
 
     printf("\n%d checks, %d failures\n", checks, failures);
     cml_cleanup();

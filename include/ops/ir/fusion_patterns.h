@@ -1,9 +1,3 @@
-/*
- * Pluggable fusion pattern registry for backend-specific optimizations.
- * Each pattern has match() and emit() functions, registered per backend target.
- * Built-in patterns: MatMul+Bias+ReLU, Conv+BN+ReLU, Softmax+Mask, LayerNorm+Residual.
- */
-
 #ifndef CML_FUSION_PATTERNS_H
 #define CML_FUSION_PATTERNS_H
 
@@ -39,9 +33,9 @@ typedef enum {
 } FusionTarget;
 
 typedef struct {
-    struct IRNode** matched_nodes; /* Array of matched nodes (owned) */
+    struct IRNode** matched_nodes;
     int num_matched;
-    void* match_data; /* Pattern-specific data for emit */
+    void* match_data;
 } FusionMatch;
 
 typedef FusionMatch* (*FusionMatchFn)(struct IRNode* start, struct CMLGraph* ir);
@@ -79,4 +73,4 @@ void cml_fusion_match_free(FusionMatch* match);
 }
 #endif
 
-#endif /* CML_FUSION_PATTERNS_H */
+#endif

@@ -33,4 +33,4 @@ Module* cml_zoo_yolov8x(const YOLOv8Config* config);
 }
 #endif
 
-#endif /* CML_ZOO_YOLOV8_H */
+#endif

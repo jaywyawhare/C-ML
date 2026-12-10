@@ -29,7 +29,6 @@ static Tensor* layernorm2d_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    /* One statistic per sample: rows are N, columns the whole C*H*W volume. */
     Tensor* normalized = nn_norm_rowwise(input, input->shape[0],
                                          channels * input->shape[2] * input->shape[3], ln->eps);
     Tensor* output     = uop_reshape_to(normalized, input->shape, 4);

@@ -1,9 +1,3 @@
-/* Whole-job-up-front training schedule: the full (nsteps x batch) sample plan is
- * materialized before any step runs. Within one epoch the plan is a true
- * permutation (every sample once, none repeated); the plan is deterministic and
- * reproducible from the seed and changes with it; a gathered batch returns the
- * exact feature/label rows for its planned indices. Replaces the per-step data
- * loader with a pre-specified schedule. */
 #include "cml.h"
 #include "core/train_schedule.h"
 #include "test_harness.h"
@@ -11,7 +5,7 @@
 #include <string.h>
 
 static int test_plan_is_permutation_within_epoch(void) {
-    const int NS = 20, F = 3, L = 1, B = 5, STEPS = 4; /* STEPS*B == NS: one epoch */
+    const int NS = 20, F = 3, L = 1, B = 5, STEPS = 4;
     float X[60], Y[20];
     for (int i = 0; i < NS * F; i++)
         X[i] = (float)i;
@@ -30,13 +24,13 @@ static int test_plan_is_permutation_within_epoch(void) {
         }
     for (int i = 0; ok && i < NS; i++)
         if (!seen[i])
-            ok = 0; /* every sample appears exactly once */
+            ok = 0;
     cml_train_schedule_free(s);
     return ok;
 }
 
 static int test_deterministic_and_seed_sensitive(void) {
-    const int NS = 16, F = 2, L = 1, B = 4, STEPS = 10; /* wraps several epochs */
+    const int NS = 16, F = 2, L = 1, B = 4, STEPS = 10;
     float X[32], Y[16];
     for (int i = 0; i < NS * F; i++)
         X[i] = (float)(i % 7);
@@ -56,7 +50,7 @@ static int test_deterministic_and_seed_sensitive(void) {
     cml_train_schedule_free(a);
     cml_train_schedule_free(b);
     cml_train_schedule_free(c);
-    return same && diff; /* same seed identical, different seed differs */
+    return same && diff;
 }
 
 static int test_batch_gathers_correct_rows(void) {

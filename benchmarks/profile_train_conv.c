@@ -8,7 +8,6 @@ int main(void) {
     srand(42);
     int iters = 200;
 
-    /* ═══ MLP Training Step Breakdown ═══ */
     printf("=== MLP Training Step Breakdown (%d iters) ===\n\n", iters);
     {
         int batch = 64, in_f = 784, hid = 128, out_f = 10;
@@ -33,7 +32,6 @@ int main(void) {
 
         Optimizer* opt = cml_optim_sgd_for_model((Module*)model, 0.01f, 0.0f, 0.0f);
 
-        /* warmup */
         for (int i = 0; i < 10; i++) {
             Tensor* out = cml_nn_sequential_forward(model, X);
             Tensor* loss = cml_nn_mse_loss(out, Y);
@@ -43,7 +41,6 @@ int main(void) {
             cml_reset_ir_context();
         }
 
-        /* Time each phase */
         double t_forward = 0, t_loss = 0, t_zero = 0, t_backward = 0, t_step = 0, t_reset = 0;
         double t_total = 0;
 
@@ -93,13 +90,11 @@ int main(void) {
         module_free((Module*)model);
     }
 
-    /* ═══ Conv2d Forward Detailed ═══ */
     printf("=== Conv2d Forward Detailed (%d iters) ===\n\n", iters);
     {
         int cb = 8, ic = 3, ih = 32, iw = 32, oc = 16, kh = 3, kw = 3;
         int oh = ih - kh + 1, ow = iw - kw + 1;
 
-        /* Time raw components */
         CMLBlasContext* blas = cml_blas_get_context();
         int col_h = ic * kh * kw;
         int col_w = oh * ow;
@@ -112,19 +107,16 @@ int main(void) {
         fill_random(weight, oc * col_h);
         fill_random(bias, oc);
 
-        /* Warmup */
         for (int i = 0; i < 10; i++)
             raw_blas_conv2d_forward(blas, input, weight, bias, col, output,
                                     cb, ic, ih, iw, oc, oh, ow, kh, kw);
 
-        /* Time raw im2col+sgemm+bias (matching CML's work exactly) */
         double t0 = now();
         for (int i = 0; i < iters; i++)
             raw_blas_conv2d_forward(blas, input, weight, bias, col, output,
                                     cb, ic, ih, iw, oc, oh, ow, kh, kw);
         double raw_full = (now() - t0) / iters * 1e3;
 
-        /* CML Conv2d */
         int x_shape[] = {cb, ic, ih, iw};
         TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .device = DEVICE_CPU,
                             .has_dtype = true, .has_device = true};
@@ -138,7 +130,6 @@ int main(void) {
             cml_reset_ir_context();
         }
 
-        /* Time CML total */
         t0 = now();
         for (int i = 0; i < iters; i++) {
             Tensor* out = module_forward((Module*)conv, X);
@@ -147,7 +138,6 @@ int main(void) {
         }
         double cml_total = (now() - t0) / iters * 1e3;
 
-        /* Time IR creation only */
         t0 = now();
         for (int i = 0; i < iters; i++) {
             Tensor* out = module_forward((Module*)conv, X);

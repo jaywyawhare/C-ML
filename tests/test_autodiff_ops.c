@@ -1,14 +1,3 @@
-/* Per-op gradient coverage for the graph autodiff.
- *
- * grad_check.c verifies whole layers, which is why 34 ops could sit in
- * cml_ir_grad with no VJP at all and nothing noticed: a model using erf or
- * cumsum trained with no gradient, no error, and a green test suite. This
- * checks ops one at a time, and checks the value rather than the presence --
- * a wrong gradient is worse than a missing one.
- *
- * Every rule is compared against a central finite difference of the op's own
- * forward, so the test cannot drift with the implementation.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,16 +14,7 @@ static int g_rows = 1, g_cols = 6;
 static float g_lo = 0.35f, g_hi = 0.95f;
 
 /**
- * The test input, shaped [g_rows, g_cols] or [g_cols] when g_rows == 1.
- *
- * This used to be `tensor_zeros({g_rows, g_cols}, g_rows > 1 ? 2 : 1, ...)`,
- * which in the 1-D case passed ndim=1 against a {1, 6} shape array and so built a
- * tensor of shape {1} -- ONE element -- while the callers went on to write and
- * read g_rows*g_cols = 6 of them. Every elementwise case therefore validated
- * element 0 only, and the five out-of-range comparisons passed because the
- * numeric derivative of an absent element is 0 and the over-read usually landed
- * on zeroed heap. Under the eager engine it sometimes landed on dirty heap
- * instead, which is what made this suite flaky rather than merely weak.
+ * Build the test input, shaped [g_rows, g_cols] or [g_cols] when g_rows == 1.
  * @param xs (const float*)
  * @param n (int)
  * @return (Tensor*)
@@ -191,7 +171,6 @@ static Tensor* w_topk(Tensor* a) {
     return uop_topk(a, 2, 1, true, &i);
 }
 
-/* ── 1-D elementwise: domain chosen so each op stays differentiable ─────── */
 #define ELEMENTWISE(name, fn, lo, hi)                                                              \
     static int test_##name(void) {                                                                 \
         g_rows = 1;                                                                                \
@@ -222,7 +201,6 @@ ELEMENTWISE(softplus, uop_softplus, -1.5f, 1.5f)
 ELEMENTWISE(softsign, uop_softsign, -1.5f, 1.5f)
 ELEMENTWISE(logsigmoid, uop_logsigmoid, -1.5f, 1.5f)
 
-/* ── 3x3: structural, reduction and cumulative rules ───────────────────── */
 #define MATRIX(name, fn)                                                                           \
     static int test_##name(void) {                                                                 \
         g_rows = 3;                                                                                \
@@ -252,9 +230,7 @@ MATRIX(slice_step, w_slice_step)
 MATRIX(slice_offset_step, w_slice_offset_step)
 
 /**
- * Derivative is zero almost everywhere. What matters is that the chain
- * terminates with zeros rather than breaking: returning no gradient leaves
- * every parameter upstream of a rounded value silently untrained.
+ * Check that an op with zero derivative propagates zero gradients instead of none.
  * @param op (OpFn)
  * @return (int)
  */
@@ -288,9 +264,7 @@ static int test_round_zero_grad(void) { return zero_grad_op(uop_round); }
 static int test_sign_zero_grad(void) { return zero_grad_op(uop_sign); }
 
 /**
- * Multi-axis reduce: both the shape inference and the kernels read only
- * dims[0], so a two-axis request used to reduce one axis and return a shape
- * claiming exactly that -- wrong numbers under a plausible shape.
+ * Check that a multi-axis reduce reduces every requested axis, in both shape and values.
  * @return (int)
  */
 static int test_reduce_multi_axis(void) {
@@ -312,8 +286,7 @@ static int test_reduce_multi_axis(void) {
     }
     tensor_ensure_executed(r);
     float* o = (float*)tensor_data_ptr(r);
-    /* a[0]=[[1,2],[3,4]] a[1]=[[5,6],[7,8]] -> j=0: 1+2+5+6, j=1: 3+4+7+8 */
-    int ok = r->numel == 2 && o && o[0] == 14.0f && o[1] == 22.0f;
+    int ok   = r->numel == 2 && o && o[0] == 14.0f && o[1] == 22.0f;
     cml_reset_ir_context();
     return ok;
 }
@@ -348,15 +321,7 @@ static int test_topk_values_and_indices(void) {
 }
 
 /**
- * Backward through a rank-increasing reshape followed by an axis reduce.
- *
- * This used to be a heap-use-after-free. uop_reshape() could only return a view
- * for a contiguous input; otherwise it fell back to tensor_contiguous(), which
- * clones, which calls tensor_ensure_executed() -- so constructing a reshape
- * quietly executed the graph. In the backward pass that graph is still being
- * assembled and the incoming gradient is routinely a non-contiguous expand
- * output, so the partial execution read buffers whose producers had not run or
- * had already been recycled. Every rank and every axis crashed.
+ * Check backward through a rank-increasing reshape followed by an axis reduce.
  * @param rank (int)
  * @param axis (int)
  * @return (int)
@@ -392,7 +357,6 @@ static int reshape_then_reduce_backward(int rank, int axis) {
     }
     tensor_backward(tot, NULL, false, false);
 
-    /* Summing everything means every input contributes exactly once. */
     int ok = a->grad != NULL;
     if (ok) {
         float* g = (float*)tensor_data_ptr(a->grad);
@@ -410,11 +374,7 @@ static int test_reshape4_reduce_axis0(void) { return reshape_then_reduce_backwar
 static int test_reshape4_reduce_axis2(void) { return reshape_then_reduce_backward(4, 2); }
 
 /**
- * GATHER's VJP is a SCATTER_ADD whose FIRST input is an integer index tensor.
- * The output tensor used to inherit inputs[0]'s dtype, so every embedding
- * gradient came back as an INT32 buffer: float grads stored into it read back
- * as denormal garbage ≈ 0 - silent zero gradients, grad_check embedding 17/18.
- * The output must take the dtype of the DATA operand (inputs[1]).
+ * Check that GATHER's SCATTER_ADD gradient takes the data operand's dtype and correct values.
  * @return (int)
  */
 static int test_gather_grad_dtype_and_value(void) {
@@ -435,7 +395,7 @@ static int test_gather_grad_dtype_and_value(void) {
         cml_reset_ir_context();
         return 0;
     }
-    int32_t iv[3] = {0, 2, 2}; /* duplicate row exercises accumulation */
+    int32_t iv[3] = {0, 2, 2};
     memcpy(tensor_data_ptr(idx), iv, sizeof iv);
 
     Tensor* g = uop_gather(w, idx, 0);
@@ -454,7 +414,6 @@ static int test_gather_grad_dtype_and_value(void) {
 
     int ok = w->grad != NULL && w->grad->dtype == DTYPE_FLOAT32;
     if (ok) {
-        /* d(sum)/dw = counts of each index: row0 -> 1, row2 -> 2 */
         float expect[8] = {1, 1, 0, 0, 2, 2, 0, 0};
         float* gd       = (float*)tensor_data_ptr(w->grad);
         for (size_t i = 0; i < 8 && ok; i++)
@@ -466,12 +425,7 @@ static int test_gather_grad_dtype_and_value(void) {
 }
 
 /**
- * masked_select compacts the set positions in order, so its VJP hands element k
- * of the output gradient to the k-th set position and leaves the rest at zero.
- * The graph engine always had this rule; the eager one lumped the op in with the
- * non-differentiable cases and returned nothing, so the same model trained under
- * one engine and silently did not under the other. Runs in whichever engine
- * GRAD_MODE selects, so ctest covers both.
+ * Check that masked_select routes output gradient k to the k-th set position, zero elsewhere.
  * @return (int)
  */
 static int test_masked_select_grad(void) {
@@ -486,7 +440,7 @@ static int test_masked_select_grad(void) {
     }
 
     float xv[6] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
-    float mv[6] = {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f}; /* select 1, 2, 5 */
+    float mv[6] = {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f};
     memcpy(tensor_data_ptr(x), xv, sizeof xv);
     memcpy(tensor_data_ptr(mask), mv, sizeof mv);
     x->requires_grad = true;
@@ -509,7 +463,6 @@ static int test_masked_select_grad(void) {
         tensor_ensure_executed(x->grad);
         const float* g = (const float*)tensor_data_ptr(x->grad);
         ok             = g != NULL;
-        /* d(sum of selected)/dx is 1 exactly where the mask is set. */
         for (int i = 0; i < 6 && ok; i++) {
             float want = mv[i];
             if (fabsf(g[i] - want) > 1e-5f) {

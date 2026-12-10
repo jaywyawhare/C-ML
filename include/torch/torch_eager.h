@@ -1,21 +1,3 @@
-/*
- * torch_eager.h - Zero-IR eager execution for hot ops.
- *
- * When eager mode is enabled, hot tensor ops (add/sub/mul/div, matmul, relu,
- * sigmoid, tanh) and fused linear(+relu) compute IMMEDIATELY into materialized
- * leaf tensors using SIMD + BLAS - no IR node allocation, no intern hashing,
- * no graph teardown, and no context reset needed in tight inference loops.
- *
- * Eager mode does not build an autograd graph. To preserve correct gradients,
- * the fast path is skipped automatically whenever grad is enabled and an input
- * requires grad (it falls back to the lazy IR path). Use torch_inference_mode()
- * to enable eager + no_grad together for inference.
- *
- * Eager mode and BLAS thread count are process-global (not thread-local).
- * Concurrent updates from multiple threads are last-writer-wins; configure once
- * at startup in multi-threaded hosts.
- */
-
 #ifndef CML_TORCH_EAGER_H
 #define CML_TORCH_EAGER_H
 
@@ -61,10 +43,7 @@ CML_API int torch_get_num_threads(void);
 CML_API int torch_realize(Tensor* t);
 
 /**
- * Fused functional ops: out = input @ weight^T (+ bias) [+ relu].
- * Always available (independent of eager-mode flag); compute immediately when
- * inputs are materializable float32 CPU tensors that do not require grad,
- * otherwise fall back to the lazy IR path.
+ * Fused linear: input @ weight^T + bias, computed eagerly when possible, else lazily.
  * @param input (Tensor*)
  * @param weight (Tensor*)
  * @param bias (Tensor*)
@@ -88,4 +67,4 @@ Tensor* torch_eager_unary(int uop, Tensor* a);
 }
 #endif
 
-#endif /* CML_TORCH_EAGER_H */
+#endif

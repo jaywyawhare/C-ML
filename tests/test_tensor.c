@@ -197,7 +197,6 @@ static int test_mul(void) {
 }
 
 static int test_matmul(void) {
-    /* [1, 2; 3, 4] @ [5, 6; 7, 8] = [19, 22; 43, 50] */
     float a_data[] = {1.0f, 2.0f, 3.0f, 4.0f};
     float b_data[] = {5.0f, 6.0f, 7.0f, 8.0f};
     Tensor* a      = cml_tensor_2d(a_data, 2, 2);
@@ -282,7 +281,6 @@ static int test_clone(void) {
 }
 
 static int test_null_safety(void) {
-    /* These should return NULL and not crash */
     Tensor* r = cml_add(NULL, NULL);
     if (r != NULL)
         return 0;

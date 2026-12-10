@@ -1,12 +1,3 @@
-/* Tests for the multi-device all-reduce PLANNER (single-process).
- *
- * Covers the two bugs the audit flagged:
- *   1. schedule_allreduce_run reduced the buffer against itself (x += x),
- *      doubling it regardless of device count - data corruption.
- *   2. schedule_allreduce_inject was a stub that returned success without
- *      touching the schedule.
- */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -61,7 +52,7 @@ static int test_run_sum_scales_by_device_count(void) {
  */
 static int test_inject_appends_copy_items(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    CMLSchedule* s = cml_schedule_create(g, NULL); /* empty → num_items == 0 */
+    CMLSchedule* s = cml_schedule_create(g, NULL);
     if (!s) {
         cml_ir_free(g);
         return 0;
@@ -92,7 +83,7 @@ static int test_inject_appends_copy_items(void) {
     }
 
     schedule_allreduce_free(ar);
-    cml_schedule_free(s); /* must not crash: dependency arrays grew in lockstep */
+    cml_schedule_free(s);
     cml_ir_free(g);
     tensor_free(t);
     return ok;

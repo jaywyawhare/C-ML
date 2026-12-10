@@ -9,7 +9,7 @@ extern "C" {
 
 typedef struct ReLU {
     Module base;
-    bool inplace; // Whether to do in-place operation
+    bool inplace;
 } ReLU;
 
 ReLU* nn_relu(bool inplace);
@@ -36,21 +36,21 @@ Tanh* nn_tanh(void);
 
 typedef struct GELU {
     Module base;
-    bool approximate; // Use approximate GELU formula
+    bool approximate;
 } GELU;
 
 GELU* nn_gelu(bool approximate);
 
 typedef struct Softmax {
     Module base;
-    int dim; // Dimension along which to apply softmax
+    int dim;
 } Softmax;
 
 Softmax* nn_softmax(int dim);
 
 typedef struct LogSoftmax {
     Module base;
-    int dim; // Dimension along which to apply log-softmax
+    int dim;
 } LogSoftmax;
 
 LogSoftmax* nn_log_softmax(int dim);
@@ -105,4 +105,4 @@ Tensor* f_hardswish(Tensor* input);
 }
 #endif
 
-#endif // CML_NN_LAYERS_ACTIVATIONS_H
+#endif

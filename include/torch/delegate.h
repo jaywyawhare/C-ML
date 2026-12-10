@@ -1,11 +1,3 @@
-/*
- * delegate.h - Backend delegation for subgraph execution
- *
- * ExecuTorch backend-delegate analogue: hardware vendors register AOT compilers
- * and runtime executors; the partitioner routes compatible subgraphs to delegates
- * with CPU fallback for the rest.
- */
-
 #ifndef CML_TORCH_DELEGATE_H
 #define CML_TORCH_DELEGATE_H
 
@@ -30,15 +22,12 @@ typedef struct TorchDelegate {
     int num_ops;
     void* user_data;
 
-    /* AOT: lower a subgraph to a backend-specific blob */
     int (*compile)(struct TorchDelegate* self, CMLGraph_t subgraph, void** blob_out,
                    size_t* blob_size_out);
 
-    /* Runtime: execute a previously compiled blob (required for registration). */
     int (*execute)(struct TorchDelegate* self, const void* blob, size_t blob_size, Tensor** inputs,
                    int num_inputs, Tensor** outputs, int num_outputs);
 
-    /* Optional teardown for user_data / backend resources. */
     void (*destroy)(struct TorchDelegate* self);
 } TorchDelegate;
 
@@ -99,4 +88,4 @@ CML_API CMLBackendType torch_delegate_select_backend(CMLGraph_t ir);
 }
 #endif
 
-#endif /* CML_TORCH_DELEGATE_H */
+#endif

@@ -1,10 +1,3 @@
-/* Tensor-parallel autograd: verifies that a column-parallel linear layer now
- * produces a gradient for its (sharded) weight after backward.
- *
- * Before the fix, the TP forward did a raw matmul into a fresh buffer with no
- * autograd edge, so tensor_backward produced NO weight gradient - TP layers
- * were inference-only. This test would have failed (grad == NULL). */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -24,7 +17,6 @@ static Tensor* mk2d(const float* d, int r, int c) {
 }
 
 int main(void) {
-    /* Full weight [4,2]; tp_size=1 so the shard is the whole weight (out=4). */
     float w_data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     float x_data[2] = {0.5f, -1.5f};
 
@@ -37,16 +29,14 @@ int main(void) {
         return 1;
     }
 
-    /* The sharded weight must be a leaf that accumulates gradients. */
     tensor_set_requires_grad(cp->weight, true);
 
-    Tensor* out = cml_column_parallel_forward(cp, input); /* [1,4] */
+    Tensor* out = cml_column_parallel_forward(cp, input);
     if (!out) {
         printf("test_tp_autograd: forward returned NULL\n[FAIL]\n");
         return 1;
     }
 
-    /* Forward value check: out[0,j] = sum_k x[k]*W[j,k]. */
     tensor_ensure_executed(out);
     const float* od = (const float*)tensor_data_ptr(out);
     int ok          = (od != NULL);
@@ -58,7 +48,6 @@ int main(void) {
         }
     }
 
-    /* loss = sum over the 4 outputs (batch=1) → [1]; dL/dW[j,k] = x[k]. */
     Tensor* loss = tensor_sum(out, 1, false);
     tensor_ensure_executed(loss);
     cml_backward(loss, NULL, false, false);

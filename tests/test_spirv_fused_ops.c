@@ -1,17 +1,3 @@
-/* Every op the fused-kernel gate admits must be emitted correctly by the SPIR-V
- * backend.
- *
- * The gate (uop_is_binary / uop_is_unary in fused_codegen.c) admitted MAX, POW,
- * SIGMOID, RECIP and SILU, but the SPIR-V emitter had no case for any of them
- * and its default arms substituted a plausible instruction -- OpFAdd for the
- * binaries, GLSL FAbs for the unaries. That compiles and validates, so nothing
- * caught it: max(a,b) silently became a+b on Vulkan. The C and WGSL backends
- * implemented all of them, so only Vulkan was wrong.
- *
- * This test asserts two things per op: the module is structurally valid, and it
- * actually contains the instruction that op requires (not a substituted one).
- */
-
 #include "cml.h"
 #include "ops/ir/fused_codegen.h"
 #include "test_harness.h"
@@ -128,9 +114,7 @@ static uint32_t* gen_for_op(UOpType uop, int n_src, int* out_words) {
 }
 
 /**
- * `expect_glsl` != 0 -> require that GLSL.std.450 instruction;
- * otherwise require the core `expect_core` opcode. Both also assert the module
- * does NOT contain the instruction the old default would have substituted.
+ * Check a uop lowers to the expected GLSL.std.450 or core SPIR-V opcode.
  * @param name (const char*)
  * @param uop (UOpType)
  * @param n_src (int)
@@ -157,9 +141,7 @@ static void check_op(const char* name, UOpType uop, int n_src, uint32_t expect_c
 }
 
 /**
- * OpExtInstImport must name the set exactly. A single transposed byte in the
- * literal ("GLLS.std.450") made every module this backend emitted invalid --
- * structurally well formed, so only a real validator or driver would reject it.
+ * Check OpExtInstImport names exactly "GLSL.std.450".
  * @param w (const uint32_t*)
  * @param n (int)
  * @return (int)
@@ -170,7 +152,7 @@ static int import_string_ok(const uint32_t* w, int n) {
         uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFFu;
         if (wc == 0 || i + (int)wc > n)
             return 0;
-        if (op == 11u /* OpExtInstImport */ && wc >= 3)
+        if (op == 11u && wc >= 3)
             return memcmp(&w[i + 2], "GLSL.std.450", 13) == 0;
         i += (int)wc;
     }
@@ -233,22 +215,18 @@ int main(void) {
         cml_free(w);
     }
 
-    /* Binary ops that were previously emitted as OpFAdd. */
     check_op("max", UOP_MAX, 2, 0, GLSL_FMAX);
     check_op("pow", UOP_POW, 2, 0, GLSL_POW);
 
-    /* Unary ops that were previously emitted as GLSL FAbs. */
     check_op("recip", UOP_RECIP, 1, OP_FDIV, 0);
     check_op("sigmoid", UOP_SIGMOID, 1, OP_FDIV, 0);
     check_op("silu", UOP_SILU, 1, OP_FMUL, 0);
 
-    /* sigmoid/silu are composed, so they must pull in exp and a negate. */
     {
         int n       = 0;
         uint32_t* w = gen_for_op(UOP_SIGMOID, 1, &n);
         TEST("sigmoid: composes exp(-x)",
              w && has_glsl_inst(w, n, GLSL_EXP) && has_opcode(w, n, OP_FNEGATE));
-        /* The old bug: an FAbs where the sigmoid should be. */
         TEST("sigmoid: no substituted fabs", w && !has_glsl_inst(w, n, GLSL_FABS));
         cml_free(w);
     }
@@ -259,7 +237,6 @@ int main(void) {
         cml_free(w);
     }
 
-    /* Ops that already worked must keep working. */
     check_op("add", UOP_ADD, 2, OP_FADD, 0);
     check_op("sub", UOP_SUB, 2, OP_FSUB, 0);
     check_op("mul", UOP_MUL, 2, OP_FMUL, 0);
@@ -268,9 +245,6 @@ int main(void) {
     check_op("abs", UOP_ABS, 1, 0, GLSL_FABS);
     check_op("neg", UOP_NEG, 1, OP_FNEGATE, 0);
 
-    /* The PTX backend had the same shape of bug: its defaults emitted a
-     * mov.f32 (a copy), so max(a,b) became a and tanh(x) became x. It also
-     * emitted a bare ex2 for exp(), which computes 2**x rather than e**x. */
     printf("\nPTX fused-kernel op coverage:\n");
     check_ptx("exp", UOP_EXP, 1, "ex2.approx.f32", "0f3FB8AA3B");
     check_ptx("log", UOP_LOG, 1, "lg2.approx.f32", "0f3F317218");
@@ -282,7 +256,6 @@ int main(void) {
     check_ptx("silu", UOP_SILU, 1, "rcp.approx.f32", "mul.f32");
     check_ptx("tanh", UOP_TANH, 1, "rcp.approx.f32", "sub.f32");
 
-    /* No op may fall back to a bare copy. */
     {
         char* p = ptx_for(UOP_MAX, 2);
         TEST("ptx max: not emitted as a copy", p && !strstr(p, "unsupported"));

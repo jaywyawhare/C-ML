@@ -10,13 +10,7 @@ extern "C" {
 #endif
 
 /**
- * Content-addressable tensor store: the key of a value is the hash of the value.
- *
- * Hotz's "hash value store" / content-addressable tensors: weights identical by
- * content are stored once and addressed by a 128-bit hash of their bytes, so
- * reloading the same checkpoint, or two models sharing an embedding, dedupe for
- * free, and a stored tensor is portable (the key regenerates from the bytes).
- * A key is printed as 32 lowercase hex chars.
+ * Content-addressable tensor store keyed by a 128-bit hash of the tensor bytes.
  */
 typedef struct CMLCasKey {
     uint64_t hi;

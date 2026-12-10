@@ -1,5 +1,3 @@
-/* Array utilities (diff, outer, tile, unique, trapz), checked against NumPy
- * (np.diff/outer/tile/unique/trapezoid). */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -70,7 +68,7 @@ static int test_unique(void) {
 static int test_trapz(void) {
     float a[] = {1, 2, 3, 4};
     Tensor* A = cml_tensor_1d(a, 4);
-    int ok    = fabsf(cml_trapz(A, 0.5f) - 3.75f) < 1e-5f; /* np.trapezoid(dx=0.5) */
+    int ok    = fabsf(cml_trapz(A, 0.5f) - 3.75f) < 1e-5f;
     tensor_free(A);
     return ok;
 }

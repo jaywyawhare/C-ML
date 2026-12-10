@@ -2,7 +2,7 @@
 #include <stdio.h>
 
 int main(void) {
-    setbuf(stdout, NULL); // unbuffered
+    setbuf(stdout, NULL);
     printf("step 1: init\n");
     cml_init();
     printf("step 2: creating model\n");

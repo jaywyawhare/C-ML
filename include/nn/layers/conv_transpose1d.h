@@ -19,8 +19,8 @@ typedef struct ConvTranspose1d {
     int dilation;
     bool use_bias;
 
-    Parameter* weight; // [in_channels, out_channels, kernel_size]
-    Parameter* bias;   // [out_channels]
+    Parameter* weight;
+    Parameter* bias;
 } ConvTranspose1d;
 
 ConvTranspose1d* nn_conv_transpose1d(int in_channels, int out_channels, int kernel_size, int stride,
@@ -31,4 +31,4 @@ ConvTranspose1d* nn_conv_transpose1d(int in_channels, int out_channels, int kern
 }
 #endif
 
-#endif // CML_NN_LAYERS_CONV_TRANSPOSE1D_H
+#endif

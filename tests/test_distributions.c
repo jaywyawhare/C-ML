@@ -1,9 +1,3 @@
-/*
- * Distributions (Normal, Bernoulli, Categorical, Gumbel-Softmax). Closed-form
- * log_prob / entropy are checked against numpy oracles; rsample/sample are
- * checked by empirical mean, variance and class frequency; a deterministic
- * finite difference confirms gradients flow through Normal log_prob.
- */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -204,7 +198,7 @@ static int test_categorical_sample_freq(void) {
     int lsh[2]  = {1, 3};
     Tensor* idx = cml_categorical_sample(mk(lg, lsh, 2, false), M);
     tensor_ensure_executed(idx);
-    int32_t* id = (int32_t*)tensor_data_ptr(idx); /* multinomial returns int32 indices */
+    int32_t* id = (int32_t*)tensor_data_ptr(idx);
     int cnt[3]  = {0, 0, 0};
     for (int i = 0; i < M; i++) {
         int c = id[i];

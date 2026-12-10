@@ -13,45 +13,45 @@ extern "C" {
 
 #define QK4_0 32
 typedef struct {
-    uint16_t d;            /* delta (fp16) */
-    uint8_t qs[QK4_0 / 2]; /* nibbles / quants */
+    uint16_t d;
+    uint8_t qs[QK4_0 / 2];
 } BlockQ4_0;
 
 #define QK4_1 32
 typedef struct {
-    uint16_t d;            /* delta (fp16) */
-    uint16_t m;            /* min (fp16) */
-    uint8_t qs[QK4_1 / 2]; /* nibbles / quants */
+    uint16_t d;
+    uint16_t m;
+    uint8_t qs[QK4_1 / 2];
 } BlockQ4_1;
 
 #define QK8_0 32
 typedef struct {
-    uint16_t d;       /* delta (fp16) */
-    int8_t qs[QK8_0]; /* quants */
+    uint16_t d;
+    int8_t qs[QK8_0];
 } BlockQ8_0;
 
 #define QK_K 256
 
 typedef struct {
-    uint16_t d;           /* super-block scale (fp16) */
-    uint16_t dmin;        /* super-block min   (fp16) */
-    uint8_t scales[12];   /* 4-bit scales & mins for sub-blocks */
-    uint8_t qs[QK_K / 2]; /* 4-bit quants */
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qs[QK_K / 2];
 } BlockQ4_K;
 
 typedef struct {
-    uint16_t d;           /* super-block scale (fp16) */
-    uint16_t dmin;        /* super-block min   (fp16) */
-    uint8_t scales[12];   /* 4-bit scales & mins */
-    uint8_t qh[QK_K / 8]; /* high bits */
-    uint8_t qs[QK_K / 2]; /* 4-bit quants (low bits) */
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[QK_K / 8];
+    uint8_t qs[QK_K / 2];
 } BlockQ5_K;
 
 typedef struct {
-    uint8_t ql[QK_K / 2];     /* quants - lower 4 bits */
-    uint8_t qh[QK_K / 4];     /* quants - upper 2 bits */
-    int8_t scales[QK_K / 16]; /* scales, quantized with 8 bits */
-    uint16_t d;               /* super-block scale (fp16) */
+    uint8_t ql[QK_K / 2];
+    uint8_t qh[QK_K / 4];
+    int8_t scales[QK_K / 16];
+    uint16_t d;
 } BlockQ6_K;
 
 bool gguf_type_is_quantized(GGUFTensorType type);
@@ -85,4 +85,4 @@ int gguf_q4_0_matmul(const float* x, const void* w_q4, float* y, int m, int k, i
 }
 #endif
 
-#endif /* CML_CORE_GGUF_QUANT_H */
+#endif

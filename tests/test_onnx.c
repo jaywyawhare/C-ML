@@ -9,8 +9,6 @@
 int main(void) {
     printf("ONNX Runtime Tests\n");
 
-    /* Loader robustness (unconditional): invalid inputs must be rejected
-     * cleanly, never crash or return a half-parsed model. */
     printf("  test_onnx_load_invalid...");
     REQUIRE(cml_onnx_load(NULL) == NULL);
     REQUIRE(cml_onnx_load("/nonexistent/definitely_missing.onnx") == NULL);
@@ -20,21 +18,18 @@ int main(void) {
     REQUIRE(cml_onnx_load_buffer(garbage, 1) == NULL);
     printf(" PASS\n");
 
-    /* Test 1: Supported operators return true */
     printf("  test_onnx_op_supported_true...");
     REQUIRE(cml_onnx_op_supported("Add") == true);
     REQUIRE(cml_onnx_op_supported("Relu") == true);
     REQUIRE(cml_onnx_op_supported("MatMul") == true);
     printf(" PASS\n");
 
-    /* Test 2: Unsupported operator returns false */
     printf("  test_onnx_op_supported_false...");
     REQUIRE(cml_onnx_op_supported("FakeOp") == false);
     REQUIRE(cml_onnx_op_supported("") == false);
     REQUIRE(cml_onnx_op_supported("NonExistentOp123") == false);
     printf(" PASS\n");
 
-    /* Test 3: Additional common ops should be supported */
     printf("  test_onnx_common_ops_supported...");
     REQUIRE(cml_onnx_op_supported("Sub") == true);
     REQUIRE(cml_onnx_op_supported("Mul") == true);
@@ -46,7 +41,6 @@ int main(void) {
     REQUIRE(cml_onnx_op_supported("Reshape") == true);
     printf(" PASS\n");
 
-    /* Test 4: List supported ops returns a reasonable count */
     printf("  test_onnx_list_supported_ops...");
     const char** ops = NULL;
     int count        = 0;
@@ -56,7 +50,6 @@ int main(void) {
     REQUIRE(ops != NULL);
     printf(" (count=%d) ", count);
 
-    /* Verify that the returned list contains known ops */
     int found_add = 0, found_relu = 0, found_matmul = 0;
     for (int i = 0; i < count; i++) {
         REQUIRE(ops[i] != NULL);

@@ -29,8 +29,6 @@ static Tensor* make_tensor(int d0, int d1) {
     return tensor_empty(shape, 2, &cfg);
 }
 
-/* ── Multi-output tests ── */
-
 static int test_multi_output_analyze_no_merge(void) {
     CMLGraph_t g      = cml_ir_new(IR_TARGET_C);
     Tensor* a         = make_tensor(4, 4);
@@ -104,8 +102,6 @@ static int test_multi_output_same_inputs(void) {
     tensor_free(b);
     return ok;
 }
-
-/* ── Reduce->elem fusion tests ── */
 
 static int test_reduce_elem_fusion_enabled(void) {
     CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
@@ -213,8 +209,6 @@ static int test_reduce_elem_softmax_pattern(void) {
     tensor_free(x);
     return ok;
 }
-
-/* ── BFS scheduling tests ── */
 
 static int test_bfs_single_group(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);

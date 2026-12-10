@@ -1,7 +1,3 @@
-/* Fused Adam (one pass over all parameters concatenated into flat moment state)
- * must match an independent, per-parameter AdamW reference bit-for-bit over many
- * steps, across parameters of different sizes, and leave moments shardable (the
- * flat update is range-independent). Hotz's fused optimizer. */
 #include "cml.h"
 #include "optim_fused.h"
 #include "tensor/tensor.h"
@@ -14,7 +10,6 @@ static Tensor* mk(const float* d, int n) {
     return cml_tensor((void*)d, sh, 1, NULL);
 }
 
-/* Attach a fresh grad tensor (copied from gd) to a parameter tensor. */
 static void set_grad(Tensor* t, const float* gd, int n) {
     int sh[1] = {n};
     if (t->grad)
@@ -23,7 +18,6 @@ static void set_grad(Tensor* t, const float* gd, int n) {
     tensor_ensure_executed(t->grad);
 }
 
-/* Reference AdamW decoupled step on one flat buffer. */
 static void ref_adamw(float* p, float* m, float* v, const float* g, int n, float lr, float b1,
                       float b2, float eps, float wd, long step) {
     float bc1 = 1.0f - powf(b1, (float)step);
@@ -43,7 +37,6 @@ static int test_fused_matches_reference(void) {
     const int NA = 5, NB = 3;
     float wa[5] = {0.5f, -0.2f, 0.1f, 0.9f, -0.7f};
     float wb[3] = {0.3f, -0.4f, 0.8f};
-    /* reference mirrors */
     float ra[5], rb[3], ma[5] = {0}, va[5] = {0}, mb[3] = {0}, vb[3] = {0};
     memcpy(ra, wa, sizeof(wa));
     memcpy(rb, wb, sizeof(wb));

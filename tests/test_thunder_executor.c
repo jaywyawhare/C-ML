@@ -1,11 +1,3 @@
-/* The Thunder executor's op table and its dispatch switch must agree.
- *
- * A row in `op_table` is a claim that `cml_thunder_execute` can run that op. The
- * table used to advertise twelve ops the switch had no case for, so they resolved
- * by name and then failed deep in dispatch. These tests walk the advertised names
- * and require each to actually execute, which is what keeps the two lists from
- * drifting apart again.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -68,8 +60,6 @@ static bool close_to(Tensor* t, const float* want, int n) {
     }
     return true;
 }
-
-/* Each op that used to fall through to "dispatch not implemented". */
 
 static bool test_sign(void) {
     const float x[4] = {-2.5f, 0.0f, 3.0f, -0.1f};
@@ -190,9 +180,7 @@ static bool test_max_reduce(void) {
 }
 
 /**
- * An op that was never in the table, and the four pruned from it, must all fail
- * with the same clear "unsupported" path rather than resolving and dying in
- * dispatch.
+ * Check that unknown and pruned ops are rejected as unsupported.
  * @return (bool)
  */
 static bool test_unsupported_ops_rejected(void) {
@@ -216,13 +204,10 @@ static bool test_unsupported_ops_rejected(void) {
 }
 
 /**
- * The contract this suite exists to protect: every name the table advertises
- * executes. Driven through the public API, so it covers the whole table, not
- * just the ops repaired above.
+ * Check that every advertised unary op dispatches through the public API.
  * @return (bool)
  */
 static bool test_every_advertised_unary_op_dispatches(void) {
-    /* Positive inputs so log/sqrt are in domain. */
     const float x[3] = {0.5f, 1.5f, 2.5f};
     const float y[3] = {1.25f, 2.0f, 0.75f};
 
@@ -275,7 +260,7 @@ static bool test_create_free_and_bad_args(void) {
     ok      = ok && cml_thunder_execute(exec, NULL, 1) == -1;
     ok      = ok && cml_thunder_execute(NULL, NULL, 0) == -1;
     cml_thunder_free(exec);
-    cml_thunder_free(NULL); /* must not crash */
+    cml_thunder_free(NULL);
     return ok && cml_thunder_register() == 0;
 }
 

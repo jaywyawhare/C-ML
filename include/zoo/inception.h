@@ -14,4 +14,4 @@ Module* cml_zoo_inception_v3_create(int num_classes, DType dtype, DeviceType dev
 }
 #endif
 
-#endif /* CML_ZOO_INCEPTION_H */
+#endif

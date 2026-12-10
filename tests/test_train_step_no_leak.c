@@ -1,6 +1,3 @@
-/* Tracked live bytes must stop moving once the caches warm up: a pinned
- * parameter grad whose graph-consumer refs teardown failed to drop leaked once
- * per step. Regression guard for that leak. */
 #include "cml.h"
 #include "alloc/cml_allocator.h"
 #include "ops/ir/context.h"
@@ -61,7 +58,7 @@ static int test_live_bytes_flat_across_steps(void) {
     }
     size_t end  = live_bytes();
     long growth = (long)end - (long)after_warmup;
-    int ok      = growth < 1024; /* the leak grew ~1.1KB per step */
+    int ok      = growth < 1024;
     printf("    live after warmup=%zu end=%zu growth=%ld bytes over %d steps\n", after_warmup, end,
            growth, steps - warmup);
 

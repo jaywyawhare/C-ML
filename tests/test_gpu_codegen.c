@@ -29,7 +29,6 @@ static int test_gpu_codegen_lifecycle(void) {
         return 1;
     }
 
-    // Use global dispatch context to get the already-initialized backend
     CMLDispatchContext* ctx = cml_dispatch_get_global();
     if (!ctx)
         return 0;
@@ -70,7 +69,6 @@ static int test_gpu_codegen_lifecycle(void) {
 }
 
 static int test_dispatch_gpu_detection(void) {
-    // Use the global dispatch context to avoid double CUDA init/free
     CMLDispatchContext* ctx = cml_dispatch_get_global();
     if (!ctx)
         return 0;
@@ -80,7 +78,6 @@ static int test_dispatch_gpu_detection(void) {
 
     printf("(CUDA=%s ROCm=%s) ", cuda_available ? "yes" : "no", rocm_available ? "yes" : "no");
 
-    // If GPU detected, best backend should be GPU
     if (cuda_available || rocm_available) {
         CMLBackendType best = cml_dispatch_get_best_backend(ctx);
         if (best != CML_BACKEND_CUDA && best != CML_BACKEND_ROCM) {
@@ -108,11 +105,9 @@ static int test_gpu_binary_add(void) {
     Tensor* a      = cml_tensor_1d(a_data, 4);
     Tensor* b      = cml_tensor_1d(b_data, 4);
 
-    // GPU add
     Tensor* c = tensor_add(a, b);
     tensor_ensure_executed(c);
 
-    // Verify
     float expected[] = {6.0f, 8.0f, 10.0f, 12.0f};
     bool ok          = true;
     for (int i = 0; i < 4; i++) {
@@ -215,7 +210,6 @@ static int test_gpu_broadcast(void) {
 
     cml_init();
 
-    // [2,3] * [1,3] should broadcast
     float a_data[] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
     float b_data[] = {10.0f, 20.0f, 30.0f};
     Tensor* a      = cml_tensor_2d(a_data, 2, 3);
@@ -285,7 +279,6 @@ static int test_gpu_matmul(void) {
 
     cml_init();
 
-    // [2,3] @ [3,2]
     float a_data[] = {1, 2, 3, 4, 5, 6};
     float b_data[] = {7, 8, 9, 10, 11, 12};
     Tensor* a      = cml_tensor_2d(a_data, 2, 3);
@@ -294,7 +287,6 @@ static int test_gpu_matmul(void) {
     Tensor* c = tensor_matmul(a, b);
     tensor_ensure_executed(c);
 
-    // Expected: [[58, 64], [139, 154]]
     float expected[] = {58.0f, 64.0f, 139.0f, 154.0f};
     bool ok          = true;
     for (int i = 0; i < 4; i++) {

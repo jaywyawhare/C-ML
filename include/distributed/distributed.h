@@ -10,9 +10,9 @@ extern "C" {
 #endif
 
 typedef enum {
-    DIST_BACKEND_NCCL = 0, /* NVIDIA NCCL (GPU) */
-    DIST_BACKEND_MPI,      /* MPI (CPU/GPU) */
-    DIST_BACKEND_GLOO,     /* Gloo (CPU fallback) */
+    DIST_BACKEND_NCCL = 0,
+    DIST_BACKEND_MPI,
+    DIST_BACKEND_GLOO,
     DIST_BACKEND_COUNT
 } DistBackendType;
 
@@ -25,9 +25,9 @@ typedef enum {
 } DistReduceOp;
 
 typedef struct DistWork {
-    void* internal; /* Backend-specific handle */
-    bool completed; /* Whether operation is done */
-    int error_code; /* 0 on success */
+    void* internal;
+    bool completed;
+    int error_code;
 } DistWork;
 
 typedef struct DistCommOps {
@@ -39,25 +39,22 @@ typedef struct DistCommOps {
     int (*send)(Tensor* tensor, int dst_rank, int tag, void* ctx);
     int (*recv)(Tensor* tensor, int src_rank, int tag, void* ctx);
 
-    /* Async variants */
     DistWork* (*allreduce_async)(Tensor* tensor, DistReduceOp op, void* ctx);
     int (*wait)(DistWork* work);
 
-    /* Lifecycle */
     int (*init)(void* ctx, int world_size, int rank);
     void (*destroy)(void* ctx);
 
-    /* Backend-owned context, passed as ctx to all ops above */
     void* backend_ctx;
 } DistCommOps;
 
 typedef struct DistProcessGroup {
-    int rank;                /* This process's rank */
-    int world_size;          /* Total number of processes */
-    DistBackendType backend; /* Communication backend */
-    DistCommOps* ops;        /* Backend operations */
-    void* backend_ctx;       /* Backend-specific context */
-    bool initialized;        /* Whether group is initialized */
+    int rank;
+    int world_size;
+    DistBackendType backend;
+    DistCommOps* ops;
+    void* backend_ctx;
+    bool initialized;
 } DistProcessGroup;
 
 int cml_dist_init(DistBackendType backend, int world_size, int rank);
@@ -102,4 +99,4 @@ void cml_dist_work_free(DistWork* work);
 }
 #endif
 
-#endif /* CML_DISTRIBUTED_H */
+#endif

@@ -61,7 +61,6 @@ static Tensor* conv1d_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    /* Map 1D conv to 2D: [B,C,L] -> [B,C,1,L], weight [OC,IC,K] -> [OC,IC,1,K]. */
     int in4_shape[]     = {batch, in_ch, 1, length};
     int w4_shape[]      = {out_ch, in_ch, 1, ks};
     ReshapeParams rp_in = {.new_shape = in4_shape, .new_ndim = 4};

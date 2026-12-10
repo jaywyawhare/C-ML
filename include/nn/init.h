@@ -16,4 +16,4 @@ void nn_init_kaiming(Tensor* tensor, int fan_in, int kernel_volume);
 }
 #endif
 
-#endif /* CML_NN_INIT_H */
+#endif

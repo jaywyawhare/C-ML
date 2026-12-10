@@ -1,6 +1,3 @@
-/* Decompose pass: composite ops (relu, sigmoid, gelu, softmax, var, ...) must be
- * lowered to the minimal primitive UOP set before execution, and the decomposed
- * graph must compute the same values as the composite. */
 #include <stdio.h>
 #include <math.h>
 #include "cml.h"
@@ -52,7 +49,6 @@ int main(void) {
     cml_init();
     printf("=== Decompose pass ===\n");
 
-    /* build a graph of composites, decompose, and assert none survive */
     cml_reset_ir_context();
     CMLGraph_t ir = cml_ir_get_or_create_context();
     float xd[8]   = {-1.0f, -0.3f, 0.2f, 0.7f, 1.5f, -0.8f, 0.1f, 0.9f};
@@ -68,7 +64,6 @@ int main(void) {
     CHECK("graph had composite ops before decompose", before > 0);
     CHECK("no composite ops survive decompose (lowered to primitives)", after == 0);
 
-    /* value correctness through the decomposed+executed path: relu then sigmoid */
     cml_reset_ir_context();
     float yd[5]       = {-2.0f, -0.5f, 0.0f, 0.5f, 2.0f};
     Tensor* y         = cml_tensor_1d(yd, 5);

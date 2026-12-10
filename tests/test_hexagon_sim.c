@@ -164,8 +164,7 @@ static bool test_movi(void) {
 
 static bool test_alu_add(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(4096);
-    uint32_t prog[]    = {encode_movi(1, 10), encode_movi(2, 20),
-                          encode_alu(0, 3, 1, 2), /* r3 = r1 + r2 */
+    uint32_t prog[]    = {encode_movi(1, 10), encode_movi(2, 20), encode_alu(0, 3, 1, 2),
                           encode_halt()};
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
@@ -180,8 +179,7 @@ static bool test_alu_add(void) {
 
 static bool test_alu_sub(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(4096);
-    uint32_t prog[]    = {encode_movi(1, 50), encode_movi(2, 20),
-                          encode_alu(1, 3, 1, 2), /* r3 = r1 - r2 */
+    uint32_t prog[]    = {encode_movi(1, 50), encode_movi(2, 20), encode_alu(1, 3, 1, 2),
                           encode_halt()};
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
@@ -196,9 +194,7 @@ static bool test_alu_sub(void) {
 
 static bool test_alu_mul(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(4096);
-    uint32_t prog[]    = {encode_movi(1, 7), encode_movi(2, 6),
-                          encode_alu(7, 3, 1, 2), /* r3 = r1 * r2 */
-                          encode_halt()};
+    uint32_t prog[] = {encode_movi(1, 7), encode_movi(2, 6), encode_alu(7, 3, 1, 2), encode_halt()};
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
 
@@ -213,12 +209,8 @@ static bool test_alu_mul(void) {
 static bool test_load_store(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(4096);
 
-    /* Store 0xDEAD at addr 1024, then load it back */
-    uint32_t prog[] = {encode_movi(1, 1024),   /* r1 = 1024 (base addr) */
-                       encode_movi(2, 0xDEAD), /* r2 = value */
-                       encode_store(1, 2, 0),  /* mem[r1+0] = r2 */
-                       encode_load(3, 1, 0),   /* r3 = mem[r1+0] */
-                       encode_halt()};
+    uint32_t prog[] = {encode_movi(1, 1024), encode_movi(2, 0xDEAD), encode_store(1, 2, 0),
+                       encode_load(3, 1, 0), encode_halt()};
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
 
@@ -405,9 +397,7 @@ static bool test_cycle_counting(void) {
 static bool test_run_max_cycles(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(4096);
 
-    /* Infinite loop: NOP then branch back */
     uint32_t prog[] = {encode_nop(), encode_nop(), encode_nop(), encode_nop()};
-    /* Fill with NOPs - no halt so it runs until max_cycles */
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
 
     int rc = cml_hexagon_sim_run(sim, 3);

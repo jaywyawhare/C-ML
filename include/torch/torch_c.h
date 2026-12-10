@@ -1,23 +1,3 @@
-/*
- * torch_c.h - PyTorch-like C API for C-ML
- *
- * Inspired by ExecuTorch's runtime façade (Section 5.2): a thin, PyTorch-native
- * surface over the C-ML core runtime.  Provides eager-mode tensor ops, Module
- * forward, state_dict, device/options, and AOT runtime loading - all without
- * requiring Python or C++.
- *
- * Usage:
- *   #include "torch/torch_c.h"
- *   torch_init();
- *   TorchTensorOptions opts = torch_options();
- *   opts = torch_options_dtype(opts, DTYPE_FLOAT32);
- *   int shape[] = {2, 3};
- *   Tensor* t = torch_zeros(shape, 2, &opts);
- *   ...
- *   torch_tensor_free(t);
- *   torch_cleanup();
- */
-
 #ifndef CML_TORCH_C_H
 #define CML_TORCH_C_H
 
@@ -38,17 +18,9 @@
 extern "C" {
 #endif
 
-/* ------------------------------------------------------------------ */
-/* Lifecycle                                                           */
-/* ------------------------------------------------------------------ */
-
 CML_API int torch_init(void);
 CML_API int torch_cleanup(void);
 CML_API void torch_get_version(int* major, int* minor, int* patch, const char** version_string);
-
-/* ------------------------------------------------------------------ */
-/* TensorOptions (PyTorch TensorOptions analogue)                      */
-/* ------------------------------------------------------------------ */
 
 typedef struct TorchTensorOptions {
     DType dtype;
@@ -56,7 +28,7 @@ typedef struct TorchTensorOptions {
     bool requires_grad;
     bool has_dtype;
     bool has_device;
-    TensorConfig config; /* Precomputed; always valid after builder calls. */
+    TensorConfig config;
 } TorchTensorOptions;
 
 CML_API TorchTensorOptions torch_options(void);
@@ -71,10 +43,6 @@ CML_API TorchTensorOptions torch_options_requires_grad(TorchTensorOptions opts, 
  */
 CML_API TensorConfig torch_options_to_config(const TorchTensorOptions* opts);
 
-/* ------------------------------------------------------------------ */
-/* Device & dtype defaults                                             */
-/* ------------------------------------------------------------------ */
-
 CML_API bool torch_cuda_is_available(void);
 CML_API int torch_cuda_device_count(void);
 CML_API DeviceType torch_get_default_device(void);
@@ -82,10 +50,6 @@ CML_API void torch_set_default_device(DeviceType device);
 CML_API DType torch_get_default_dtype(void);
 CML_API void torch_set_default_dtype(DType dtype);
 CML_API void torch_manual_seed(uint64_t seed);
-
-/* ------------------------------------------------------------------ */
-/* Tensor lifecycle & accessors (TensorPtr-style zero-copy handles)      */
-/* ------------------------------------------------------------------ */
 
 CML_API Tensor* torch_empty(int* shape, int ndim, const TorchTensorOptions* opts);
 CML_API Tensor* torch_zeros(int* shape, int ndim, const TorchTensorOptions* opts);
@@ -132,9 +96,7 @@ CML_API void torch_tensor_set_requires_grad(Tensor* t, bool requires_grad);
 CML_API const int* torch_tensor_sizes(const Tensor* t);
 
 /**
- * Materializes lazy tensor and returns raw data pointer.
- * Returns NULL on failure (OOM, device error, realize error); check
- * torch_has_error() / torch_get_last_error() for details.
+ * Realize t and return its data pointer, or NULL on failure.
  * @param t (Tensor*)
  * @return (void*)
  */
@@ -170,10 +132,6 @@ CML_API bool torch_tensor_has_lazy_ir(const Tensor* t);
 CML_API float torch_tensor_item_float(Tensor* t);
 CML_API void torch_tensor_set_item_float(Tensor* t, float value);
 
-/* ------------------------------------------------------------------ */
-/* Tensor operations                                                   */
-/* ------------------------------------------------------------------ */
-
 CML_API Tensor* torch_add(Tensor* a, Tensor* b);
 CML_API Tensor* torch_sub(Tensor* a, Tensor* b);
 CML_API Tensor* torch_mul(Tensor* a, Tensor* b);
@@ -202,22 +160,8 @@ CML_API Tensor* torch_clone(Tensor* a);
 CML_API Tensor* torch_detach(Tensor* a);
 CML_API Tensor* torch_contiguous(Tensor* a);
 
-/* ------------------------------------------------------------------ */
-/* Autograd                                                            */
-/* ------------------------------------------------------------------ */
-
 /**
- * Backward pass, forwarded to tensor_backward().
- *
- * create_graph is honored under the graph autodiff engine: the backward pass is
- * emitted as differentiable graph nodes, so the result can be differentiated
- * again (see tests/test_double_backward.c). Under the eager engine it warns and
- * is ignored -- eager gradients are plain data with nothing to differentiate.
- *
- * retain_graph is inert because retaining is already the behavior: backward does
- * not free the IR graph, so it can be re-run. Non-leaf gradients are still
- * released after the pass unless the tensor asked to keep them
- * (tensor_retain_grad).
+ * Run backward via tensor_backward; create_graph applies only under the graph autodiff engine.
  * @param tensor (Tensor*)
  * @param gradient (Tensor*)
  * @param retain_graph (bool)
@@ -232,10 +176,6 @@ CML_API bool torch_is_grad_enabled(void);
 
 CML_API Tensor* torch_get_grad(Tensor* t);
 
-/* ------------------------------------------------------------------ */
-/* nn.Module API (eager-mode, ExecuTorch Module analogue)              */
-/* ------------------------------------------------------------------ */
-
 CML_API Tensor* torch_module_forward(Module* module, Tensor* input);
 CML_API void torch_module_train(Module* module);
 CML_API void torch_module_eval(Module* module);
@@ -248,18 +188,10 @@ CML_API Sequential* torch_nn_sequential(void);
 CML_API void torch_nn_sequential_add(Sequential* seq, Module* layer);
 CML_API Tensor* torch_nn_sequential_forward(Sequential* seq, Tensor* input);
 
-/* ------------------------------------------------------------------ */
-/* State dict (torch.nn.Module.state_dict analogue)                    */
-/* ------------------------------------------------------------------ */
-
 CML_API StateDict* torch_module_state_dict(Module* module, const char* prefix);
 CML_API int torch_module_load_state_dict(Module* module, const StateDict* sd, bool strict);
 CML_API Tensor* torch_state_dict_get(const StateDict* sd, const char* key);
 CML_API void torch_state_dict_free(StateDict* sd);
-
-/* ------------------------------------------------------------------ */
-/* Optimizers                                                          */
-/* ------------------------------------------------------------------ */
 
 CML_API Optimizer* torch_optim_adam(Module* model, float lr, float weight_decay, float beta1,
                                     float beta2, float eps);
@@ -268,16 +200,8 @@ CML_API void torch_optim_zero_grad(Optimizer* optimizer);
 CML_API void torch_optim_step(Optimizer* optimizer);
 CML_API void torch_optim_free(Optimizer* optimizer);
 
-/* ------------------------------------------------------------------ */
-/* Loss functions                                                      */
-/* ------------------------------------------------------------------ */
-
 CML_API Tensor* torch_nn_mse_loss(Tensor* input, Tensor* target);
 CML_API Tensor* torch_nn_cross_entropy_loss(Tensor* input, Tensor* target);
-
-/* ------------------------------------------------------------------ */
-/* Runtime module (AOT / eager, ExecuTorch loaded-model analogue)      */
-/* ------------------------------------------------------------------ */
 
 typedef enum {
     TORCH_RUNTIME_EAGER = 0,
@@ -340,27 +264,18 @@ CML_API Tensor* torch_runtime_forward(TorchRuntimeModule* runtime, Tensor* input
 CML_API void torch_runtime_free(TorchRuntimeModule* runtime);
 CML_API void torch_runtime_set_memory(TorchRuntimeModule* runtime, TorchMemoryManager* memory);
 
-/* ------------------------------------------------------------------ */
-/* IR / inference helpers                                              */
-/* ------------------------------------------------------------------ */
-
 CML_API void torch_reset_ir(void);
 CML_API void torch_reset_ir_soft(void);
-
-/* ------------------------------------------------------------------ */
-/* Error handling                                                      */
-/* ------------------------------------------------------------------ */
 
 CML_API const char* torch_get_last_error(void);
 CML_API int torch_get_last_error_code(void);
 CML_API bool torch_has_error(void);
 CML_API void torch_clear_error(void);
 
-/* Optional zero-overhead inlines for in-process hot loops. */
 #include "torch/torch_c_inline.h"
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* CML_TORCH_C_H */
+#endif

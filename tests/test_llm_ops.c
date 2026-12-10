@@ -48,7 +48,6 @@ static int test_kv_cache_append(void) {
     if (!cache)
         return 0;
 
-    /* Create a new key/value of shape [3, 2, 4] (3 tokens, 2 heads, dim 4) */
     int kv_shape[]   = {3, num_kv_heads, head_dim};
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -76,7 +75,6 @@ static int test_kv_cache_append(void) {
         return 0;
     }
 
-    /* Append 2 more tokens */
     int kv_shape2[] = {2, num_kv_heads, head_dim};
     Tensor* new_k2  = tensor_ones(kv_shape2, 3, &cfg);
     Tensor* new_v2  = tensor_ones(kv_shape2, 3, &cfg);
@@ -122,7 +120,7 @@ static int test_kv_cache_window(void) {
     CMLKVCache* c = cml_kv_cache_create(16, 1, 1);
     if (!c)
         return 0;
-    cml_kv_cache_set_window(c, 3, 1); /* keep sink row 0 + the most recent 3 */
+    cml_kv_cache_set_window(c, 3, 1);
     for (int i = 0; i < 8; i++)
         if (kv_append_one(c, (float)i) < 0) {
             cml_kv_cache_free(c);
@@ -138,7 +136,7 @@ static int test_kv_cache_window(void) {
         return 0;
     }
     float* kd     = (float*)tensor_data_ptr(keys);
-    float want[4] = {0.0f, 5.0f, 6.0f, 7.0f}; /* sink(0) + sliding window(5,6,7) */
+    float want[4] = {0.0f, 5.0f, 6.0f, 7.0f};
     int ok        = 1;
     for (int i = 0; i < 4; i++)
         if (fabsf(kd[i] - want[i]) > 1e-6f)
@@ -155,7 +153,6 @@ static int test_kv_cache_get_keys(void) {
     if (!cache)
         return 0;
 
-    /* Append 3 tokens */
     int kv_shape[]   = {3, num_kv_heads, head_dim};
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -180,7 +177,6 @@ static int test_kv_cache_get_keys(void) {
         return 0;
     }
 
-    /* Verify shape: [3, 2, 4] */
     if (keys->ndim != 3) {
         tensor_free(keys);
         cml_kv_cache_free(cache);
@@ -202,7 +198,6 @@ static int test_kv_cache_get_keys(void) {
         return 0;
     }
 
-    /* Verify data is 1.0 */
     tensor_ensure_executed(keys);
     float val = tensor_get_float(keys, 0);
     if (fabsf(val - 1.0f) > 1e-5f) {
@@ -250,7 +245,6 @@ static int test_kv_cache_reset(void) {
         return 0;
     }
 
-    /* After reset, get_keys should return NULL */
     Tensor* keys = cml_kv_cache_get_keys(cache);
     if (keys != NULL) {
         tensor_free(keys);
@@ -263,9 +257,8 @@ static int test_kv_cache_reset(void) {
 }
 
 static int test_gqa_basic(void) {
-    /* Standard MHA: num_heads == num_kv_heads */
     int batch = 1, seq = 4, num_heads = 2, head_dim = 4;
-    int dim = num_heads * head_dim; /* 8 */
+    int dim = num_heads * head_dim;
 
     int q_shape[]    = {batch, seq, dim};
     TensorConfig cfg = {
@@ -284,9 +277,9 @@ static int test_gqa_basic(void) {
     }
 
     CMLGQAConfig gqa_cfg = {.num_heads    = num_heads,
-                            .num_kv_heads = num_heads, /* same = standard MHA */
+                            .num_kv_heads = num_heads,
                             .head_dim     = head_dim,
-                            .scale        = 0.0f, /* auto */
+                            .scale        = 0.0f,
                             .causal       = false};
 
     Tensor* out = cml_gqa_forward(Q, K, V, &gqa_cfg, NULL);
@@ -297,7 +290,6 @@ static int test_gqa_basic(void) {
     if (!out)
         return 0;
 
-    /* Output shape must match Q shape */
     if (out->ndim != 3) {
         tensor_free(out);
         return 0;
@@ -320,10 +312,9 @@ static int test_gqa_basic(void) {
 }
 
 static int test_gqa_grouped(void) {
-    /* GQA: num_heads=8, num_kv_heads=2 (4 Q heads per KV head) */
     int batch = 1, seq = 3, num_heads = 8, num_kv_heads = 2, head_dim = 4;
-    int q_dim  = num_heads * head_dim;    /* 32 */
-    int kv_dim = num_kv_heads * head_dim; /* 8 */
+    int q_dim  = num_heads * head_dim;
+    int kv_dim = num_kv_heads * head_dim;
 
     int q_shape[]    = {batch, seq, q_dim};
     int kv_shape[]   = {batch, seq, kv_dim};
@@ -374,7 +365,6 @@ static int test_gqa_grouped(void) {
 }
 
 static int test_gqa_output_shape(void) {
-    /* Test with different seq lengths for Q and KV */
     int batch = 2, seq_q = 1, kv_len = 5, num_heads = 4, num_kv_heads = 2, head_dim = 8;
     int q_dim  = num_heads * head_dim;
     int kv_dim = num_kv_heads * head_dim;
@@ -432,7 +422,6 @@ static int test_gqa_output_shape(void) {
 }
 
 static int test_gqa_causal(void) {
-    /* Test causal masking: with causal=true, future positions should not be attended to */
     int batch = 1, seq = 4, num_heads = 1, head_dim = 2;
     int dim = num_heads * head_dim;
 
@@ -467,16 +456,13 @@ static int test_gqa_causal(void) {
     if (!out)
         return 0;
 
-    /* With causal mask and uniform Q/K, the first position should only attend
-     * to itself, so its output should equal V[0] exactly */
     tensor_ensure_executed(out);
     tensor_free(out);
     return 1;
 }
 
 static int test_rope_basic(void) {
-    /* Verify RoPE modifies values at non-zero positions */
-    int shape[]      = {1, 4, 8}; /* [batch, seq, dim] */
+    int shape[]      = {1, 4, 8};
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     Tensor* x = tensor_ones(shape, 3, &cfg);
@@ -494,15 +480,9 @@ static int test_rope_basic(void) {
         return 0;
     }
 
-    /* At position 0: cos(0)=1, sin(0)=0, so x[0] should remain 1.0 */
-    /* But at position 1+: values should be modified */
-    /* Check position 1: should differ from original */
     tensor_ensure_executed(result);
-    float val_at_pos1 = tensor_get_float(result, 8); /* pos=1, first element */
-    /* Position 1 with freq 1/10000^(0/8) = 1.0, theta=1.0
-     * x_rot = 1*cos(1) - 1*sin(1) which is different from 1.0 */
+    float val_at_pos1 = tensor_get_float(result, 8);
     if (fabsf(val_at_pos1 - orig_val) < 1e-6f) {
-        /* RoPE should have changed the value at position > 0 */
         tensor_free(x);
         return 0;
     }
@@ -512,8 +492,7 @@ static int test_rope_basic(void) {
 }
 
 static int test_rope_zero_position(void) {
-    /* At position 0: cos(0)=1, sin(0)=0, so values should not change */
-    int shape[]      = {1, 1, 8}; /* [batch, seq=1, dim] */
+    int shape[]      = {1, 1, 8};
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     Tensor* x = tensor_ones(shape, 3, &cfg);
@@ -532,9 +511,6 @@ static int test_rope_zero_position(void) {
 
     tensor_ensure_executed(result);
 
-    /* At position 0, all frequencies give theta=0, cos(0)=1, sin(0)=0.
-     * For pairs (x0, x1), x_rot_0 = x0*1 - x1*0 = x0 = 1.0
-     * and x_rot_1 = x0*0 + x1*1 = x1 = 1.0 */
     for (int i = 0; i < 8; i++) {
         float val = tensor_get_float(result, (size_t)i);
         if (fabsf(val - 1.0f) > 1e-5f) {
@@ -603,7 +579,7 @@ static int test_moe_forward_shape(void) {
     if (!moe)
         return 0;
 
-    int in_shape[]    = {2, 3, 8}; /* [batch=2, seq=3, dim=8] */
+    int in_shape[]    = {2, 3, 8};
     TensorConfig tcfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     Tensor* input = tensor_rand(in_shape, 3, &tcfg);
@@ -620,7 +596,6 @@ static int test_moe_forward_shape(void) {
         return 0;
     }
 
-    /* Output shape should match input shape */
     if (output->ndim != 3) {
         tensor_free(output);
         cml_moe_free(moe);
@@ -659,7 +634,7 @@ static int test_moe_routing(void) {
     if (!moe)
         return 0;
 
-    int in_shape[]    = {1, 2, 8}; /* [batch=1, seq=2, dim=8] */
+    int in_shape[]    = {1, 2, 8};
     TensorConfig tcfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     Tensor* input = tensor_rand(in_shape, 3, &tcfg);
@@ -676,7 +651,6 @@ static int test_moe_routing(void) {
         return 0;
     }
 
-    /* routing shape: [2, 4] (2 tokens, 4 experts) */
     if (routing->ndim != 2) {
         tensor_free(routing);
         cml_moe_free(moe);
@@ -693,7 +667,6 @@ static int test_moe_routing(void) {
         return 0;
     }
 
-    /* Routing weights should sum to ~1 per token (softmax output) */
     tensor_ensure_executed(routing);
     for (int t = 0; t < 2; t++) {
         float sum = 0.0f;
@@ -719,7 +692,6 @@ static int test_moe_routing(void) {
 }
 
 static int test_moe_single_expert(void) {
-    /* When top_k == num_experts, all experts contribute */
     CMLMoEConfig cfg = {.num_experts       = 2,
                         .top_k             = 2,
                         .input_dim         = 4,
@@ -780,7 +752,6 @@ static int test_tokenizer_create_free(void) {
 }
 
 static int test_tokenizer_encode_simple(void) {
-    /* Simple character-level vocab with no merges */
     char* vocab[]  = {"h", "e", "l", "o"};
     int vocab_size = 4;
 
@@ -795,7 +766,6 @@ static int test_tokenizer_encode_simple(void) {
         return 0;
     }
 
-    /* "hello" -> 5 character tokens: h=0, e=1, l=2, l=2, o=3 */
     if (num_tokens != 5) {
         cml_free(ids);
         cml_tokenizer_free(tok);
@@ -805,27 +775,27 @@ static int test_tokenizer_encode_simple(void) {
         cml_free(ids);
         cml_tokenizer_free(tok);
         return 0;
-    } /* h */
+    }
     if (ids[1] != 1) {
         cml_free(ids);
         cml_tokenizer_free(tok);
         return 0;
-    } /* e */
+    }
     if (ids[2] != 2) {
         cml_free(ids);
         cml_tokenizer_free(tok);
         return 0;
-    } /* l */
+    }
     if (ids[3] != 2) {
         cml_free(ids);
         cml_tokenizer_free(tok);
         return 0;
-    } /* l */
+    }
     if (ids[4] != 3) {
         cml_free(ids);
         cml_tokenizer_free(tok);
         return 0;
-    } /* o */
+    }
 
     cml_free(ids);
     cml_tokenizer_free(tok);
@@ -840,7 +810,7 @@ static int test_tokenizer_decode_simple(void) {
     if (!tok)
         return 0;
 
-    int tokens[] = {0, 1, 2, 2, 3}; /* h, e, l, l, o */
+    int tokens[] = {0, 1, 2, 2, 3};
     char* text   = cml_tokenizer_decode(tok, tokens, 5);
     if (!text) {
         cml_tokenizer_free(tok);
@@ -858,7 +828,6 @@ static int test_tokenizer_decode_simple(void) {
 }
 
 static int test_tokenizer_encode_decode_roundtrip(void) {
-    /* Vocab with single chars and a merge */
     char* vocab[]  = {"a", "b", "c", "ab"};
     int vocab_size = 4;
     char* merges[] = {"ab"};
@@ -876,7 +845,6 @@ static int test_tokenizer_encode_decode_roundtrip(void) {
         return 0;
     }
 
-    /* "abc" -> "ab" + "c" after BPE merge => 2 tokens */
     if (num_tokens != 2) {
         cml_free(ids);
         cml_tokenizer_free(tok);
@@ -945,7 +913,6 @@ static int test_tokenizer_vocab_size(void) {
 
     cml_tokenizer_free(tok);
 
-    /* Also test with NULL */
     if (cml_tokenizer_vocab_size(NULL) != 0)
         return 0;
 
@@ -953,7 +920,6 @@ static int test_tokenizer_vocab_size(void) {
 }
 
 static int test_tokenizer_unknown_token(void) {
-    /* Encode a character not in the vocab -- should use unk_token_id */
     char* vocab[]  = {"a", "b"};
     int vocab_size = 2;
 
@@ -961,7 +927,7 @@ static int test_tokenizer_unknown_token(void) {
     if (!tok)
         return 0;
 
-    cml_tokenizer_set_special(tok, -1, -1, -1, 1); /* unk = 1 ("b") */
+    cml_tokenizer_set_special(tok, -1, -1, -1, 1);
 
     int num_tokens = 0;
     int* ids       = cml_tokenizer_encode(tok, "ax", &num_tokens);
@@ -975,7 +941,6 @@ static int test_tokenizer_unknown_token(void) {
         return 0;
     }
 
-    /* 'a' -> 0, 'x' not in vocab -> unk_token_id = 1 */
     if (ids[0] != 0) {
         cml_free(ids);
         cml_tokenizer_free(tok);
@@ -993,7 +958,6 @@ static int test_tokenizer_unknown_token(void) {
 }
 
 static int test_tokenizer_bpe_merge(void) {
-    /* Test that BPE merges apply correctly for multi-level merging */
     char* vocab[]  = {"a", "b", "c", "ab", "abc"};
     int vocab_size = 5;
     char* merges[] = {"ab", "abc"};
@@ -1010,7 +974,6 @@ static int test_tokenizer_bpe_merge(void) {
         return 0;
     }
 
-    /* "abc" -> first merge "ab" gives ["ab", "c"], then merge "abc" gives ["abc"] => 1 token */
     if (num_tokens != 1) {
         cml_free(ids);
         cml_tokenizer_free(tok);
@@ -1020,7 +983,7 @@ static int test_tokenizer_bpe_merge(void) {
         cml_free(ids);
         cml_tokenizer_free(tok);
         return 0;
-    } /* "abc" = ID 4 */
+    }
 
     cml_free(ids);
     cml_tokenizer_free(tok);
@@ -1030,30 +993,25 @@ static int test_tokenizer_bpe_merge(void) {
 int main(void) {
     printf("test_llm_ops\n\n");
 
-    /* KV Cache */
     TEST(kv_cache_create_free);
     TEST(kv_cache_append);
     TEST(kv_cache_get_keys);
     TEST(kv_cache_reset);
     TEST(kv_cache_window);
 
-    /* GQA */
     TEST(gqa_basic);
     TEST(gqa_grouped);
     TEST(gqa_output_shape);
     TEST(gqa_causal);
 
-    /* RoPE */
     TEST(rope_basic);
     TEST(rope_zero_position);
 
-    /* MoE */
     TEST(moe_create_free);
     TEST(moe_forward_shape);
     TEST(moe_routing);
     TEST(moe_single_expert);
 
-    /* Tokenizer */
     TEST(tokenizer_create_free);
     TEST(tokenizer_encode_simple);
     TEST(tokenizer_decode_simple);

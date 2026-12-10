@@ -6,13 +6,6 @@
 #include <string.h>
 #include "alloc/cml_allocator.h"
 
-/*
- * Every backend - including CPU - is a first-class entry in the
- * CMLHCQBackendOps table (see hcq_backend.c). These thin dispatchers just look
- * up the ops for a queue/signal's backend and forward; there are no per-backend
- * special-cases here anymore.
- */
-
 /**
  * Create a command queue for @p backend via its ops table (NULL if unsupported).
  * @param backend (CMLHCQBackendType)
@@ -35,12 +28,10 @@ void cml_hcq_queue_destroy(CMLHCQQueue* queue) {
     if (!queue)
         return;
 
-    /* Read backend before destroy - the ops may free the queue wrapper. */
     CMLHCQBackendType backend   = queue->backend;
     const CMLHCQBackendOps* ops = cml_hcq_backend_ops(backend);
     if (ops && ops->queue_destroy) {
         ops->queue_destroy(queue);
-        /* Vulkan/AM tear down the native handle but leave the wrapper to us. */
         if (backend == CML_HCQ_VULKAN || backend == CML_HCQ_AM)
             free(queue);
         return;
@@ -237,7 +228,6 @@ void cml_hcq_pipeline_destroy(CMLHCQPipeline* pipeline) {
     if (!pipeline)
         return;
 
-    /* Destroy the inter-stage signals that were created during add_stage. */
     for (int i = 0; i < pipeline->num_stages; i++) {
         if (pipeline->stage_signals[i]) {
             cml_hcq_signal_destroy(pipeline->stage_signals[i]);
@@ -268,7 +258,6 @@ int cml_hcq_pipeline_add_stage(CMLHCQPipeline* pipeline, CMLHCQQueue* queue) {
     int idx               = pipeline->num_stages;
     pipeline->stages[idx] = queue;
 
-    /* Create an inter-stage signal so the next stage can wait on this one. */
     CMLHCQSignal* sig = cml_hcq_signal_create(queue->backend);
     if (!sig) {
         LOG_ERROR("Failed to create inter-stage signal for pipeline stage %d", idx);
@@ -300,7 +289,6 @@ int cml_hcq_pipeline_execute(CMLHCQPipeline* pipeline) {
         CMLHCQQueue* stage   = pipeline->stages[i];
         CMLHCQSignal* signal = pipeline->stage_signals[i];
 
-        /* If not the first stage, wait on the previous stage's signal. */
         if (i > 0) {
             CMLHCQSignal* prev_signal = pipeline->stage_signals[i - 1];
             int ret                   = cml_hcq_queue_wait(stage, prev_signal);
@@ -310,7 +298,6 @@ int cml_hcq_pipeline_execute(CMLHCQPipeline* pipeline) {
             }
         }
 
-        /* Record signal so the next stage (or synchronize) can wait on it. */
         int ret = cml_hcq_signal_record(stage, signal);
         if (ret != 0) {
             LOG_ERROR("Pipeline stage %d failed to record signal", i);
@@ -336,7 +323,6 @@ int cml_hcq_pipeline_synchronize(CMLHCQPipeline* pipeline) {
         return 0;
     }
 
-    /* Wait on the last stage's signal to ensure everything has completed. */
     CMLHCQSignal* last = pipeline->stage_signals[pipeline->num_stages - 1];
     int ret            = cml_hcq_signal_wait_cpu(last, 0);
     if (ret != 0) {
@@ -344,7 +330,6 @@ int cml_hcq_pipeline_synchronize(CMLHCQPipeline* pipeline) {
         return ret;
     }
 
-    /* Also synchronize each queue for good measure. */
     for (int i = 0; i < pipeline->num_stages; i++) {
         ret = cml_hcq_queue_synchronize(pipeline->stages[i]);
         if (ret != 0) {

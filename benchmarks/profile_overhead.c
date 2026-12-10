@@ -12,7 +12,6 @@ int main(void) {
 
     printf("=== Profiling CML Overhead (N=%d, %d iters) ===\n\n", N, iters);
 
-    /* --- 1. Raw BLAS matmul (zero overhead baseline) --- */
     {
         CMLBlasContext* blas = cml_blas_get_context();
         float* A = cml_malloc(sizeof(float) * N * N);
@@ -22,7 +21,7 @@ int main(void) {
         fill_random(B, N * N);
 
         if (blas && blas->initialized) {
-            cml_blas_sgemm(blas, A, B, C, N, N, N, 1.0f, 0.0f); /* warmup */
+            cml_blas_sgemm(blas, A, B, C, N, N, N, 1.0f, 0.0f);
             double t0 = now();
             for (int i = 0; i < iters; i++)
                 cml_blas_sgemm(blas, A, B, C, N, N, N, 1.0f, 0.0f);
@@ -34,7 +33,6 @@ int main(void) {
         cml_free(A); cml_free(B); cml_free(C);
     }
 
-    /* --- 2. cml_matmul through IR (includes graph overhead) --- */
     {
         int shape[] = {N, N};
         TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .device = DEVICE_CPU,
@@ -46,7 +44,6 @@ int main(void) {
         Tensor* A = cml_tensor(a_data, shape, 2, &cfg);
         Tensor* B = cml_tensor(b_data, shape, 2, &cfg);
 
-        /* warmup */
         Tensor* w = cml_matmul(A, B);
         (void)tensor_data_ptr(w);
         tensor_free(w);
@@ -64,7 +61,6 @@ int main(void) {
         cml_free(a_data); cml_free(b_data);
     }
 
-    /* --- 3. Fused: cml_matmul + cml_add + cml_relu --- */
     {
         int mat_shape[] = {N, N};
         int bias_shape[] = {1, N};
@@ -80,7 +76,6 @@ int main(void) {
         Tensor* B = cml_tensor(b_data, mat_shape, 2, &cfg);
         Tensor* bias = cml_tensor(bias_data, bias_shape, 2, &cfg);
 
-        /* warmup */
         Tensor* w = cml_relu(cml_add(cml_matmul(A, B), bias));
         (void)tensor_data_ptr(w);
 
@@ -96,7 +91,6 @@ int main(void) {
         cml_free(a_data); cml_free(b_data); cml_free(bias_data);
     }
 
-    /* --- 4. IR graph creation only (no computation) --- */
     {
         int shape[] = {N, N};
         TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .device = DEVICE_CPU,
@@ -111,7 +105,7 @@ int main(void) {
         double t0 = now();
         for (int i = 0; i < iters * 100; i++) {
             Tensor* C = cml_matmul(A, B);
-            (void)C; /* don't execute */
+            (void)C;
         }
         double ms = (now() - t0) / (iters * 100) * 1e3;
         printf("4. IR graph creation only (mm): %8.3f ms  (x%d iters)\n", ms, iters * 100);
@@ -120,7 +114,6 @@ int main(void) {
         cml_free(a_data); cml_free(b_data);
     }
 
-    /* --- 5. cml_reset_ir_context cost --- */
     {
         int shape[] = {64, 784};
         int shape2[] = {784, 128};
@@ -148,7 +141,6 @@ int main(void) {
         cml_free(a_data); cml_free(b_data);
     }
 
-    /* --- 6. MLP forward: breakdown --- */
     {
         int batch = 64, in_f = 784, hid = 128, out_f = 10;
         int x_shape[] = {batch, in_f};
@@ -163,14 +155,12 @@ int main(void) {
         cml_nn_sequential_add(model, (Module*)cml_nn_relu(false));
         cml_nn_sequential_add(model, (Module*)cml_nn_linear(hid, out_f, DTYPE_FLOAT32, DEVICE_CPU, true));
 
-        /* warmup */
         for (int i = 0; i < 3; i++) {
             Tensor* out = cml_nn_sequential_forward(model, X);
             (void)tensor_data_ptr(out);
             cml_reset_ir_context();
         }
 
-        /* Forward only */
         double t0 = now();
         for (int i = 0; i < iters * 10; i++) {
             Tensor* out = cml_nn_sequential_forward(model, X);
@@ -179,7 +169,6 @@ int main(void) {
         }
         double fwd_ms = (now() - t0) / (iters * 10) * 1e3;
 
-        /* Forward + backward */
         int y_shape[] = {batch, out_f};
         float* y_data = cml_malloc(sizeof(float) * batch * out_f);
         fill_random(y_data, batch * out_f);
@@ -216,7 +205,6 @@ int main(void) {
         module_free((Module*)model);
     }
 
-    /* --- 7. Conv2d --- */
     {
         int batch = 8, ic = 3, h = 32, w = 32, oc = 16, ksize = 3;
         int x_shape[] = {batch, ic, h, w};

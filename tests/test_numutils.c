@@ -1,4 +1,3 @@
-/* Numerical utilities (nan_to_num, clip_by_norm), checked against NumPy and hand values. */
 #include <math.h>
 #include <float.h>
 #include <stdio.h>
@@ -23,10 +22,10 @@ static int test_nan_to_num(void) {
 }
 
 static int test_clip_by_norm(void) {
-    float x[] = {3, 4}; /* norm 5 */
+    float x[] = {3, 4};
     Tensor* X = cml_tensor_1d(x, 2);
-    Tensor* C = cml_clip_by_norm(X, 1.0f);  /* scale 0.2 -> [0.6,0.8] */
-    Tensor* U = cml_clip_by_norm(X, 10.0f); /* unchanged */
+    Tensor* C = cml_clip_by_norm(X, 1.0f);
+    Tensor* U = cml_clip_by_norm(X, 10.0f);
     int ok    = C && U && fabsf(at(C, 0) - 0.6f) < 1e-6f && fabsf(at(C, 1) - 0.8f) < 1e-6f &&
              fabsf(at(U, 0) - 3.0f) < 1e-6f && fabsf(at(U, 1) - 4.0f) < 1e-6f;
     tensor_free(X);

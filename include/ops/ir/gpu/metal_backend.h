@@ -1,8 +1,3 @@
-/*
- * Metal GPU backend for macOS.
- * MSL codegen + Metal API (MTLDevice, MTLCommandQueue, MTLComputePipelineState).
- */
-
 #ifndef CML_OPS_IR_GPU_METAL_BACKEND_H
 #define CML_OPS_IR_GPU_METAL_BACKEND_H
 
@@ -36,8 +31,8 @@ typedef struct CMLMetalDynKernelEntry {
 } CMLMetalDynKernelEntry;
 
 typedef struct CMLMetalBackend {
-    void* device;        /* id<MTLDevice> */
-    void* command_queue; /* id<MTLCommandQueue> */
+    void* device;
+    void* command_queue;
     char device_name[128];
     uint64_t total_memory;
     bool initialized;
@@ -59,9 +54,9 @@ typedef struct CMLMetalBackend {
 } CMLMetalBackend;
 
 typedef struct CMLMetalKernel {
-    void* pipeline; /* id<MTLComputePipelineState> */
-    void* library;  /* id<MTLLibrary> */
-    void* function; /* id<MTLFunction> */
+    void* pipeline;
+    void* library;
+    void* function;
     char name[64];
 } CMLMetalKernel;
 
@@ -116,4 +111,4 @@ int cml_mps_add(const float* a, const float* b, float* out, int n);
 }
 #endif
 
-#endif /* CML_OPS_IR_GPU_METAL_BACKEND_H */
+#endif

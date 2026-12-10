@@ -1,9 +1,3 @@
-/*
- * A virtual device that accepts all operations but performs no computation.
- * Used for benchmarking dispatch overhead, measuring kernel launch latency,
- * and testing scheduling/fusion without actual hardware.
- */
-
 #ifndef CML_NULL_DEVICE_H
 #define CML_NULL_DEVICE_H
 
@@ -25,16 +19,16 @@ typedef struct CMLNullDeviceStats {
     uint64_t total_bytes_allocated;
     uint64_t total_bytes_copied;
     uint64_t total_ops_dispatched;
-    double total_dispatch_time_us; /* Microseconds spent in dispatch */
+    double total_dispatch_time_us;
 } CMLNullDeviceStats;
 
 typedef struct CMLNullDevice {
     bool initialized;
     CMLNullDeviceStats stats;
-    size_t simulated_memory;         /* Total "available" memory */
-    size_t current_allocated;        /* Currently allocated bytes */
-    double simulated_bandwidth_gbps; /* Simulated memory bandwidth */
-    double simulated_tflops;         /* Simulated compute throughput */
+    size_t simulated_memory;
+    size_t current_allocated;
+    double simulated_bandwidth_gbps;
+    double simulated_tflops;
 } CMLNullDevice;
 
 CMLNullDevice* cml_null_device_create(void);
@@ -79,4 +73,4 @@ void cml_null_device_print(const CMLNullDevice* dev);
 }
 #endif
 
-#endif /* CML_NULL_DEVICE_H */
+#endif

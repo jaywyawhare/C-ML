@@ -1,9 +1,3 @@
-/*
- * Runtime kernel compilation pipeline.
- * Orchestrates: IR -> schedule -> linearize -> codegen -> compile -> cache -> launch.
- * Bridges the fused codegen with the dispatch and JIT cache systems.
- */
-
 #ifndef CML_RUNTIME_COMPILER_H
 #define CML_RUNTIME_COMPILER_H
 
@@ -30,7 +24,6 @@ typedef struct CMLCompiledKernel {
     size_t work_size;
     bool valid;
 
-    /* Stored linear ops for CPU interpreter execution */
     CMLLinearOp* ops;
     int num_ops;
     int num_vregs;
@@ -93,4 +86,4 @@ void cml_runtime_compiler_set_backend(CMLRuntimeCompiler* rc, CMLFusedBackend ba
 }
 #endif
 
-#endif /* CML_RUNTIME_COMPILER_H */
+#endif

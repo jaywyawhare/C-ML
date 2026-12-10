@@ -1,4 +1,3 @@
-/* Structured matrices (Toeplitz, circulant, Hankel), checked against scipy.linalg. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"

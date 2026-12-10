@@ -36,4 +36,4 @@ void cml_spec_result_print(const CMLSpecResult* result);
 }
 #endif
 
-#endif /* CML_OPS_IR_SPEC_H */
+#endif

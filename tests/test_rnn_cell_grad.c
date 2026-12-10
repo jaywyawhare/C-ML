@@ -1,7 +1,5 @@
 /**
- * Finite-difference gradient check for the fused RNN (tanh) cell (uop_rnn_cell
- * + its VJP): analytic weight gradient vs a central-difference numerical
- * gradient of the same MSE loss.
+ * Finite-difference gradient check for the fused tanh RNN cell weight gradient.
  */
 #include <math.h>
 #include <stdio.h>

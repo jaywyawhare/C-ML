@@ -83,4 +83,4 @@ extern "C" {
 }
 #endif
 
-#endif // CML_NN_LAYERS_H
+#endif

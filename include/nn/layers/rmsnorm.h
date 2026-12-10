@@ -13,7 +13,7 @@ typedef struct RMSNorm {
     int normalized_shape;
     float eps;
 
-    Parameter* weight; // [normalized_shape] (gain)
+    Parameter* weight;
 } RMSNorm;
 
 RMSNorm* nn_rmsnorm(int normalized_shape, float eps, DType dtype, DeviceType device);
@@ -22,4 +22,4 @@ RMSNorm* nn_rmsnorm(int normalized_shape, float eps, DType dtype, DeviceType dev
 }
 #endif
 
-#endif // CML_NN_LAYERS_RMSNORM_H
+#endif

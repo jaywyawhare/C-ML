@@ -45,7 +45,6 @@
     } while (0)
 
 static void assert_ptx_common(const char* ptx, const char* kernel_name) {
-    // Every PTX kernel must have these
     if (!strstr(ptx, ".version")) {
         FAIL("Missing .version");
         return;
@@ -264,10 +263,8 @@ static void test_binary_mod(void) {
     CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
     char* ptx         = cml_ptx_gen_binary(cg, UOP_MOD, "kernel_mod");
     ASSERT_NOT_NULL(ptx);
-    /* Integer-semantics MOD must use IEEE div.rn, not the ~2 ULP div.approx,
-     * else floor(a/b) is off-by-one on exact quotients. */
     ASSERT_CONTAINS(ptx, "div.rn.f32");
-    ASSERT_CONTAINS(ptx, "cvt.rmi.f32.f32"); /* floor */
+    ASSERT_CONTAINS(ptx, "cvt.rmi.f32.f32");
     if (strstr(ptx, "div.approx.f32")) {
         FAIL("MOD still uses div.approx");
         cml_free(ptx);
@@ -304,7 +301,7 @@ static void test_fill(void) {
     assert_ptx_common(ptx, "kernel_fill");
     ASSERT_CONTAINS(ptx, "mov.f32");
     ASSERT_CONTAINS(ptx, "st.global.f32");
-    ASSERT_CONTAINS(ptx, "0f"); // IEEE hex float
+    ASSERT_CONTAINS(ptx, "0f");
     cml_free(ptx);
     cml_ptx_codegen_destroy(cg);
     PASS();
@@ -400,7 +397,7 @@ static void test_kernel_count(void) {
 static void test_invalid_unary_op(void) {
     TEST(invalid_unary_op);
     CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
-    char* ptx         = cml_ptx_gen_unary(cg, UOP_ADD, "invalid"); // ADD is binary, not unary
+    char* ptx         = cml_ptx_gen_unary(cg, UOP_ADD, "invalid");
     if (ptx != NULL) {
         FAIL("Should return NULL for invalid op");
         cml_free(ptx);

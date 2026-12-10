@@ -23,4 +23,4 @@ CMLUNetConfig cml_zoo_unet_config_default(void);
 }
 #endif
 
-#endif /* CML_ZOO_UNET_H */
+#endif

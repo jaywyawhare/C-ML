@@ -1,9 +1,3 @@
-/* CSV loader: row/header handling and date/time column expansion.
- *
- * Guards two parser bugs (a dropped second data row under a header, and a
- * headerless first row taken for a header when it starts with a date) and the
- * date/time feature expansion, categorical feature mapping and feature naming.
- */
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -59,7 +53,6 @@ static int test_leading_date_is_not_a_header(void) {
     float *X = NULL, *y = NULL;
     int n = 0, nf = 0, nc = 0;
     int rc = cml_csv_parse(csv_path("nohdr.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
-    /* date -> year,month,day,dow (4) plus the numeric feature = 5 */
     int ok = rc == 0 && n == 2 && nf == 5 && X[0] == 2024.0f && X[1] == 1.0f && X[2] == 15.0f;
     cml_free(X);
     cml_free(y);
@@ -80,10 +73,8 @@ static int test_date_and_text_expansion(void) {
     CSVParseOptions o = cml_csv_default_options();
     int rc = cml_csv_parse_ex(csv_path("mix.csv"), &o, &X, &y, &n, &nf, &nc, NULL, &names);
     int ok = rc == 0 && n == 3 && nf == 6;
-    /* 2024-01-15 is a Monday (dow=1, 0=Sunday); 2023-12-31 a Sunday (dow=0). */
-    ok = ok && X[3] == 1.0f && X[2 * 6 + 3] == 0.0f;
-    /* three distinct cities -> 0,1,2 in column 5 */
-    ok = ok && X[5] == 0.0f && X[6 + 5] == 1.0f && X[2 * 6 + 5] == 2.0f;
+    ok     = ok && X[3] == 1.0f && X[2 * 6 + 3] == 0.0f;
+    ok     = ok && X[5] == 0.0f && X[6 + 5] == 1.0f && X[2 * 6 + 5] == 2.0f;
     ok = ok && names && strcmp(names[0], "date.year") == 0 && strcmp(names[3], "date.dow") == 0 &&
          strcmp(names[4], "temp") == 0 && strcmp(names[5], "city") == 0;
     cml_free(X);
@@ -132,7 +123,6 @@ static int test_cyclical_and_disable(void) {
     CSVParseOptions o = cml_csv_default_options();
     o.cyclical        = 1;
     int rc            = cml_csv_parse_ex(csv_path("cyc.csv"), &o, &X, &y, &n, &nf, &nc, NULL, NULL);
-    /* year,month,day,dow + month_sin/cos + dow_sin/cos = 8 */
     int okc = rc == 0 && nf == 8 && fabsf(X[4] - sinf(0.0f)) < 1e-6f && fabsf(X[5] - 1.0f) < 1e-6f;
     cml_free(X);
     cml_free(y);
@@ -142,7 +132,7 @@ static int test_cyclical_and_disable(void) {
     CSVParseOptions o2 = cml_csv_default_options();
     o2.expand_datetime = 0;
     int rc2 = cml_csv_parse_ex(csv_path("cyc.csv"), &o2, &Xr, &yr, &nr, &nfr, &ncr, NULL, NULL);
-    int okr = rc2 == 0 && nfr == 1; /* date left as a single (numeric) column */
+    int okr = rc2 == 0 && nfr == 1;
     cml_free(Xr);
     cml_free(yr);
     return okc && okr;
@@ -158,7 +148,7 @@ static int test_date_order(void) {
     float *Xi = NULL, *yi = NULL;
     int ni = 0, nfi = 0, nci = 0;
     int rci = cml_csv_parse(csv_path("slash.csv"), -1, &Xi, &yi, &ni, &nfi, &nci, NULL);
-    int oki = rci == 0 && nfi == 1; /* ISO default: slash date not expanded */
+    int oki = rci == 0 && nfi == 1;
     cml_free(Xi);
     cml_free(yi);
 
@@ -167,7 +157,6 @@ static int test_date_order(void) {
     CSVParseOptions o = cml_csv_default_options();
     o.date_order      = CML_CSV_DATE_DMY;
     int rcd = cml_csv_parse_ex(csv_path("slash.csv"), &o, &Xd, &yd, &nd, &nfd, &ncd, NULL, NULL);
-    /* day/month/year: 15/01/2024 -> day 15, month 1, year 2024 */
     int okd = rcd == 0 && nfd == 4 && Xd[0] == 2024.0f && Xd[1] == 1.0f && Xd[2] == 15.0f;
     cml_free(Xd);
     cml_free(yd);

@@ -1,10 +1,3 @@
-/*
- * Extended distributions (Uniform, Exponential, Laplace, Cauchy, Gamma, Beta,
- * Chi2, StudentT, Poisson, Geometric, Binomial, Dirichlet, MultivariateNormal)
- * and the kl_divergence dispatcher. Closed-form log_prob / entropy / variance
- * are checked against scipy oracles; samplers are checked by empirical mean and
- * variance; KL is checked against known analytic values.
- */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,7 +18,6 @@ static Tensor* mk(const float* data, int* shape, int ndim) {
     return t;
 }
 
-/* Scalar value of a [1]-element result tensor. */
 static float scalar(Tensor* t) {
     REQUIRE(t != NULL);
     tensor_ensure_executed(t);
@@ -34,7 +26,6 @@ static float scalar(Tensor* t) {
 
 static int approx(float got, float want, float tol) { return fabsf(got - want) <= tol; }
 
-/* Build a [M] tensor filled with a constant parameter. */
 static Tensor* filled(int m, float v) {
     int sh[1] = {m};
     Tensor* t = tensor_zeros(sh, 1, &cfg);
@@ -59,8 +50,6 @@ static void moments(Tensor* s, int m, double* mean, double* var) {
     *mean = mu;
     *var  = vv / m;
 }
-
-/* ------------------------------------------------------------- log_prob / stats */
 
 static int test_uniform(void) {
     cml_reset_ir_context();
@@ -236,19 +225,15 @@ static int test_mvn(void) {
     return 1;
 }
 
-/* --------------------------------------------------------------- sampling moments */
-
 static int test_sampling_moments(void) {
     const int M = 40000;
     cml_reset_ir_context();
     cml_rng_set_global_seed(123);
 
     double mean, var;
-    /* Exponential(2): mean 0.5, var 0.25. */
     moments(cml_exponential_rsample(filled(M, 2.0f)), M, &mean, &var);
     REQUIRE(fabs(mean - 0.5) < 0.02 && fabs(var - 0.25) < 0.02);
 
-    /* Uniform(0,2): mean 1, var 1/3. */
     {
         Tensor* lo = filled(M, 0.0f);
         Tensor* hi = filled(M, 2.0f);
@@ -256,31 +241,24 @@ static int test_sampling_moments(void) {
         REQUIRE(fabs(mean - 1.0) < 0.02 && fabs(var - 1.0 / 3.0) < 0.02);
     }
 
-    /* Gamma(2,1): mean 2, var 2. */
     moments(cml_gamma_sample(filled(M, 2.0f), filled(M, 1.0f)), M, &mean, &var);
     REQUIRE(fabs(mean - 2.0) < 0.05 && fabs(var - 2.0) < 0.15);
 
-    /* Gamma with shape < 1 (boosting path), Gamma(0.5,1): mean 0.5, var 0.5. */
     moments(cml_gamma_sample(filled(M, 0.5f), filled(M, 1.0f)), M, &mean, &var);
     REQUIRE(fabs(mean - 0.5) < 0.03 && fabs(var - 0.5) < 0.08);
 
-    /* Beta(2,3): mean 0.4, var 0.04. */
     moments(cml_beta_sample(filled(M, 2.0f), filled(M, 3.0f)), M, &mean, &var);
     REQUIRE(fabs(mean - 0.4) < 0.01 && fabs(var - 0.04) < 0.01);
 
-    /* Poisson(4): mean 4, var 4. */
     moments(cml_poisson_sample(filled(M, 4.0f)), M, &mean, &var);
     REQUIRE(fabs(mean - 4.0) < 0.08 && fabs(var - 4.0) < 0.2);
 
-    /* Geometric(0.3): mean (1-p)/p = 2.333, var (1-p)/p^2 = 7.778. */
     moments(cml_geometric_sample(filled(M, 0.3f)), M, &mean, &var);
     REQUIRE(fabs(mean - 7.0 / 3.0) < 0.1 && fabs(var - 7.0 / 0.9) < 0.6);
 
-    /* Binomial(10,0.5): mean 5, var 2.5. */
     moments(cml_binomial_sample(10, filled(M, 0.5f)), M, &mean, &var);
     REQUIRE(fabs(mean - 5.0) < 0.05 && fabs(var - 2.5) < 0.1);
 
-    /* StudentT(10): mean 0, var df/(df-2) = 1.25. */
     moments(cml_studentt_sample(filled(M, 10.0f), filled(M, 0.0f), filled(M, 1.0f)), M, &mean,
             &var);
     REQUIRE(fabs(mean - 0.0) < 0.03 && fabs(var - 1.25) < 0.15);
@@ -314,7 +292,7 @@ static int test_dirichlet_sample_moments(void) {
     for (int c = 0; c < 3; c++)
         col[c] /= M;
     float want[3] = {0.222222f, 0.333333f, 0.444444f};
-    int ok        = fabs(rowsum / M - 1.0) < 1e-3; /* rows sum to 1 */
+    int ok        = fabs(rowsum / M - 1.0) < 1e-3;
     for (int c = 0; c < 3; c++)
         if (fabs(col[c] - want[c]) > 0.01)
             ok = 0;
@@ -322,8 +300,6 @@ static int test_dirichlet_sample_moments(void) {
     cml_reset_ir_context();
     return 1;
 }
-
-/* ------------------------------------------------------------------ kl_divergence */
 
 static int test_kl(void) {
     cml_reset_ir_context();
@@ -371,7 +347,6 @@ static int test_kl(void) {
                                             cml_dist_dirichlet(mk(db, dsh, 1)))),
                    0.619406f, 1e-4f));
 
-    /* Mismatched types return NULL. */
     REQUIRE(cml_kl_divergence(cml_dist_bernoulli(mk(pb, sh, 1)),
                               cml_dist_exponential(mk(r1, sh, 1))) == NULL);
     cml_reset_ir_context();

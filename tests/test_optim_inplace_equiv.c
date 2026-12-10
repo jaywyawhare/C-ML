@@ -1,10 +1,5 @@
 /**
- * Regression guard: running an optimizer with and without FUSE_OPTIM must produce
- * the same parameter updates. For SGD and Adam, FUSE_OPTIM forces the node-emitting
- * IR path in place of the eager in-place fast path; for the host-side optimizers it
- * realizes the gradients in one backward-graph pass. Both runs use an identically-
- * initialised model and identical gradients, and the final parameters must match,
- * so neither path can silently diverge from the plain update.
+ * Checks that FUSE_OPTIM and the default optimizer path produce identical parameter updates.
  */
 #include <math.h>
 #include <stdbool.h>
@@ -86,10 +81,8 @@ static Optimizer* make_adamax(Parameter** p, int n) {
 }
 
 /**
- * Train a fresh fixed-init model for `steps` real steps (forward/loss/backward/
- * step/reset -- the ordinary loop), optionally forcing the node-emitting IR
- * path, and flatten the final parameters into `out`. Fixed seed and fixed input
- * make the gradient sequence identical between the two runs.
+ * Train a fixed-init model for steps steps, optionally forcing the IR path, and flatten its
+ * parameters into out.
  * @param make (OptFactory)
  * @param steps (int)
  * @param force_ir (bool)
@@ -152,8 +145,8 @@ static void run(OptFactory make, int steps, bool force_ir, float* out, int* out_
 static int equiv(OptFactory make, const char* name) {
     float a[4096], b[4096];
     int na = 0, nb = 0;
-    run(make, 5, false, a, &na); /* in-place fast path */
-    run(make, 5, true, b, &nb);  /* node-emitting IR path */
+    run(make, 5, false, a, &na);
+    run(make, 5, true, b, &nb);
     if (na != nb) {
         printf("  %-10s param-count mismatch (%d vs %d) FAIL\n", name, na, nb);
         return 0;

@@ -1,8 +1,3 @@
-/*
- * Shared tiny random LLaMA model scaffolding for the e2e / A/B / profiling harnesses and the
- * unit tests. One source of truth for "spin up a small, runnable model with random weights" so the
- * timing and correctness harnesses all measure the identical architecture.
- */
 #ifndef CML_LLAMA_TEST_MODEL_H
 #define CML_LLAMA_TEST_MODEL_H
 
@@ -223,4 +218,4 @@ static inline int tiny_spec_argmax(void* ctx, Tensor* logits, float temperature)
     return best;
 }
 
-#endif /* CML_LLAMA_TEST_MODEL_H */
+#endif

@@ -53,4 +53,4 @@ Tensor* cml_rnnt_joint(Module* module, Tensor* enc_out, Tensor* pred_out);
 }
 #endif
 
-#endif /* CML_ZOO_RNNT_H */
+#endif

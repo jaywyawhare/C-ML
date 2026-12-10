@@ -20,8 +20,6 @@ static remote_handle_close_fn fn_remote_handle_close   = NULL;
  * @return (void*)
  */
 static void* try_dlopen_dsp(void) {
-    /* Mock/alternative transport override (used by tests to exercise the
-     * full session lifecycle without DSP hardware). */
     const char* override = getenv("CML_DSP_RPC_LIB");
     if (override && override[0]) {
         void* h = CML_DLOPEN(override, RTLD_LAZY);
@@ -112,7 +110,7 @@ int cml_hexagon_backend_init(CMLHexagonBackend* backend) {
     if (rc == 0) {
         LOG_INFO("Hexagon DSP session opened successfully");
         fn_remote_handle_close(test_handle);
-        backend->dsp_version = 68; /* Default to V68; real detection would query properties */
+        backend->dsp_version = 68;
     } else {
         LOG_WARNING("Hexagon DSP available but session open failed (rc=%d), assuming V68", rc);
         backend->dsp_version = 68;
@@ -194,13 +192,6 @@ int cml_hexagon_execute(CMLHexagonBackend* backend, CMLGraph_t ir) {
         LOG_DEBUG("Hexagon execute: node %d, op=%s, inputs=%d", node_idx, op_name,
                   node->num_inputs);
 
-        /*
-         * Invoke the remote procedure for this operation.
-         * Method ID is derived from UOp type. The args buffer would contain
-         * serialized tensor data and parameters. In a full implementation,
-         * tensor data is mapped into DSP-accessible shared memory via ION
-         * buffers, and method_id maps to the skel function on the DSP.
-         */
         uint32_t method_id = (uint32_t)node->type;
         rc = fn_remote_handle_invoke(session, method_id, node->params, node->num_inputs);
         if (rc != 0) {

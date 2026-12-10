@@ -1,7 +1,3 @@
-/* Flamegraph capture aggregates per kernel signature rather than per execution.
- * The properties that matter: repeated executions of one signature collapse to a
- * single entry carrying the summed time and an occurrence count, distinct
- * signatures stay apart, and the totals survive the folding. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,8 +7,6 @@
 #include "ops/ir/flamegraph.h"
 #include "test_harness.h"
 
-/* Minimal node: the classifiers only read type, the fusion markers, the
- * forward_node link and the output shape. */
 static struct IRNode* make_node(UOpType type, int numel) {
     struct IRNode* n = (struct IRNode*)calloc(1, sizeof(struct IRNode));
     if (!n)
@@ -43,18 +37,17 @@ int main(void) {
 
     struct IRNode* mm  = make_node(UOP_MATMUL, 4096);
     struct IRNode* add = make_node(UOP_ADD, 4096);
-    struct IRNode* mm2 = make_node(UOP_MATMUL, 64); /* same op, different work size */
+    struct IRNode* mm2 = make_node(UOP_MATMUL, 64);
     CHECK("nodes built", mm && add && mm2);
     if (!mm || !add || !mm2)
         return 1;
 
-    /* 100 executions across 3 signatures. */
     for (int i = 0; i < 100; i++)
         cml_flame_record(mm, 1.0);
     for (int i = 0; i < 50; i++)
         cml_flame_record(add, 0.5);
     cml_flame_record(mm2, 7.0);
-    cml_flame_record(mm, 9.0); /* an outlier execution of an existing signature */
+    cml_flame_record(mm, 9.0);
 
     CHECK("every execution counted", cml_flame_num_spans() == 152);
 
@@ -83,31 +76,22 @@ int main(void) {
         CHECK("scope strings are JSON-escaped",
               strstr(buf, "\"scope\":\"Seq/\\\"q\\\"\\\\x\"") != NULL);
 
-        /* 4 signatures (3 + the quoted scope) -> 4 entries, however many executions. */
         int entries = 0;
         for (const char* p = buf; (p = strstr(p, "\"op\":")); p++)
             entries++;
         CHECK("one entry per signature, not per execution", entries == 4);
 
-        /* MATMUL@4096: 100 x 1.0 + one 9.0 = 109.0 over 101 executions, max 9.0. */
         CHECK("summed time per signature", strstr(buf, "\"ms\":109.0000") != NULL);
         CHECK("occurrence count per signature", strstr(buf, "\"count\":101") != NULL);
         CHECK("slowest execution retained", strstr(buf, "\"max_ms\":9.0000") != NULL);
 
-        /* Same op at a different work size must not be folded in. */
         CHECK("work size separates signatures", strstr(buf, "\"count\":1") != NULL);
 
-        /* Two sections with two different contracts. The aggregate is bounded by
-         * signature count however long the run is -- that is what makes it cheap
-         * to keep on by default. The timeline cannot be: preserving "what ran
-         * when" means preserving every execution, so it is capped instead and
-         * reports what it dropped. */
         const char* tl = strstr(buf, "\"timeline\"");
         CHECK("timeline section present", tl != NULL);
         CHECK("aggregate stays bounded by signatures", tl != NULL && (size_t)(tl - buf) < 2048);
         CHECK("timeline reports its drop count", strstr(buf, "\"dropped\":0") != NULL);
 
-        /* One triple per execution, in order. */
         int triples = 0;
         for (const char* p2 = tl ? tl : buf; (p2 = strchr(p2, '[')); p2++)
             triples++;

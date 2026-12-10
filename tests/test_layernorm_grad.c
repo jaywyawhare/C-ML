@@ -1,8 +1,5 @@
 /**
- * Finite-difference gradient check for the fused LayerNorm (uop_layernorm + its
- * VJP). Compares the analytic gradients w.r.t. the input and the affine weight
- * (from one backward) against central-difference numerical gradients of the same
- * MSE loss, validating the fused forward kernel and its hand-derived backward.
+ * Finite-difference gradient check for fused LayerNorm w.r.t. input and affine weight.
  */
 #include <math.h>
 #include <stdio.h>
@@ -60,15 +57,13 @@ static float max_grad_diff(LayerNorm* ln, float* buf, int n, const float* analyt
 
 static int check(void) {
     LayerNorm* ln = cml_nn_layernorm(D, 1e-5f, true, DTYPE_FLOAT32, DEVICE_CPU);
-    /* deterministic affine params */
-    float* gw = (float*)ln->weight->tensor->data;
-    float* gb = (float*)ln->bias->tensor->data;
+    float* gw     = (float*)ln->weight->tensor->data;
+    float* gb     = (float*)ln->bias->tensor->data;
     for (int j = 0; j < D; j++) {
         gw[j] = 1.0f + 0.1f * (float)(j - 2);
         gb[j] = 0.05f * (float)(j - 2);
     }
 
-    /* Analytic: one backward; snapshot grads for x and weight. */
     float analytic_x[ROWS * D], analytic_w[D];
     tensor_zero_grad(ln->weight->tensor);
     {

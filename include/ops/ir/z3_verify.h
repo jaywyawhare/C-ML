@@ -1,9 +1,3 @@
-/*
- * Z3 SMT solver for IR validation.
- * Uses Z3 theorem prover to verify IR transformations preserve semantics,
- * validate index bounds, and check schedule correctness.
- */
-
 #ifndef CML_Z3_VERIFY_H
 #define CML_Z3_VERIFY_H
 
@@ -23,8 +17,8 @@ typedef enum {
 
 typedef struct CMLZ3Verifier {
     bool initialized;
-    void* z3_context; /* Z3_context handle */
-    void* z3_solver;  /* Z3_solver handle */
+    void* z3_context;
+    void* z3_solver;
     int timeout_ms;
     int num_checks;
     int num_passed;
@@ -44,4 +38,4 @@ void cml_z3_verifier_stats(const CMLZ3Verifier* v, int* checks, int* passed, int
 }
 #endif
 
-#endif /* CML_Z3_VERIFY_H */
+#endif

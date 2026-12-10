@@ -11,14 +11,14 @@ typedef struct Conv3d {
     Module base;
     int in_channels;
     int out_channels;
-    int kernel_size[3]; // [depth, height, width]
+    int kernel_size[3];
     int stride[3];
     int padding[3];
     int dilation[3];
     int groups;
     bool use_bias;
-    Parameter* weight; // [out_channels, in_channels/groups, kd, kh, kw]
-    Parameter* bias;   // [out_channels]
+    Parameter* weight;
+    Parameter* bias;
 } Conv3d;
 
 Conv3d* nn_conv3d(int in_channels, int out_channels, int kernel_size, int stride, int padding,
@@ -28,4 +28,4 @@ Conv3d* nn_conv3d(int in_channels, int out_channels, int kernel_size, int stride
 }
 #endif
 
-#endif // CML_NN_LAYERS_CONV3D_H
+#endif

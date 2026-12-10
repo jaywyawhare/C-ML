@@ -5,10 +5,6 @@
 extern "C" {
 #endif
 
-/* Audio feature front-end built on cml_fft_1d: Hann-windowed STFT power/magnitude
- * spectrogram, mel filterbank, mel-spectrogram and MFCC. n_fft must be a power of two.
- * Each function returns a freshly allocated row-major buffer (caller frees with cml_free). */
-
 /**
  * Hann-windowed STFT spectrogram, [frames, n_fft/2+1] row-major. power=1 gives magnitude,
  * power=2 gives power. Sets frames and bins. NULL on bad arguments.
@@ -72,4 +68,4 @@ float* cml_mfcc(const float* signal, int n, int sample_rate, int n_fft, int hop,
 }
 #endif
 
-#endif /* CML_CORE_AUDIO_FEATURES_H */
+#endif

@@ -1,5 +1,3 @@
-/* Cutout / mixup / cutmix augmentation, verified exactly: mixup is a deterministic
- * convex blend, cutmix pastes a known box, and cutout zeros size*size per image. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -11,7 +9,6 @@
 static TensorConfig CFG = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-/* 1x1xHxW tensor filled with `v`. */
 static Tensor* filled(int h, int w, float v) {
     int shape[4] = {1, 1, h, w};
     Tensor* t    = tensor_empty(shape, 4, &CFG);
@@ -24,12 +21,11 @@ static Tensor* filled(int h, int w, float v) {
 static int test_mixup(void) {
     Tensor* a = filled(2, 2, 10.0f);
     Tensor* b = filled(2, 2, 20.0f);
-    Tensor* o = augment_mixup(a, b, 0.25f); /* 0.25*10 + 0.75*20 = 17.5 */
+    Tensor* o = augment_mixup(a, b, 0.25f);
     int ok    = o != NULL;
     float* od = o ? (float*)tensor_data_ptr(o) : NULL;
     for (int i = 0; ok && i < 4; i++)
         ok &= fabsf(od[i] - 17.5f) < 1e-5f;
-    /* lambda=1 returns a exactly */
     Tensor* o1 = augment_mixup(a, b, 1.0f);
     float* o1d = o1 ? (float*)tensor_data_ptr(o1) : NULL;
     for (int i = 0; ok && i < 4; i++)
@@ -44,7 +40,6 @@ static int test_mixup(void) {
 static int test_cutmix(void) {
     Tensor* a = filled(4, 4, 1.0f);
     Tensor* b = filled(4, 4, 2.0f);
-    /* paste 2x2 box at (top=1,left=1): those 4 cells become 2, rest stay 1 */
     Tensor* o = augment_cutmix(a, b, 1, 1, 2, 2);
     int ok    = o != NULL;
     float* od = o ? (float*)tensor_data_ptr(o) : NULL;
@@ -67,7 +62,7 @@ static int test_cutmix(void) {
 
 static int test_cutout(void) {
     cml_rng_set_global_seed(123);
-    Tensor* in = filled(8, 8, 5.0f); /* all non-zero */
+    Tensor* in = filled(8, 8, 5.0f);
     Tensor* o  = augment_cutout(in, 4);
     int ok     = o != NULL;
     float* od  = o ? (float*)tensor_data_ptr(o) : NULL;
@@ -78,7 +73,6 @@ static int test_cutout(void) {
         else if (fabsf(od[i] - 5.0f) < 1e-5f)
             fives++;
     }
-    /* a fully-interior 4x4 box zeros 16 cells; clamped boxes zero fewer. */
     ok &= zeros > 0 && zeros <= 16 && (zeros + fives) == 64;
     tensor_free(in);
     tensor_free(o);

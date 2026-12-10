@@ -1,19 +1,3 @@
-/* Exhaustive op matrix for the executor (branch-coverage targeted).
- *
- * The value-level suites prove correctness on the paths they take; this file
- * exists to TAKE all the paths. Every UOP family is driven through the
- * executor across:
- *
- *   - shape classes: 1-D, 2-D, 3-D, empty, size-1 dims
- *   - dtypes:        f32 / f64 / i32 / i8 (where legal)
- *   - broadcast classes for binary ops: same / row / col / scalar
- *   - executor arms: default fusion+JIT, DISABLE_FUSION=1 interpreter,
- *                    TRANSCENDENTAL=2 polynomial, WINO=0/1 conv,
- *                    CHECK_OOB=1, NOOPT + SPLIT_REDUCEOP=0
- *
- * Assertions are deliberately structural (executes and produces data, or a
- * clean NULL) - numeric truth is owned by the conformance/grad suites.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +24,7 @@ static int g_fail = 0;
  */
 static void run(Tensor* t) {
     if (!t)
-        return; /* clean rejection is acceptable */
+        return;
     tensor_ensure_executed(t);
     if (t->numel > 0 && !tensor_data_ptr(t))
         g_fail++;
@@ -77,7 +61,6 @@ static Tensor* mk3(void) {
 }
 static Tensor* mk_empty(void) { return tensor_zeros((int[]){0}, 1, &f32c); }
 
-/* ---- unary table ---- */
 typedef Tensor* (*U1)(Tensor*);
 static const struct {
     const char* n;
@@ -132,7 +115,6 @@ static const struct {
 };
 #define NUN ((int)(sizeof(UN) / sizeof(UN[0])))
 
-/* ---- reductions over axis/keepdim matrix ---- */
 typedef Tensor* (*RedFn)(Tensor*, ReduceParams*);
 static int phase_reductions_inner(void) {
     static int d0[1] = {0}, d1[1] = {1}, dneg[1] = {-1};
@@ -170,10 +152,9 @@ static int phase_reductions_inner(void) {
         tensor_free(a);
         a = mk_empty();
         run(R[i].f(a, &all));
-        tensor_free(a); /* identity arms */
+        tensor_free(a);
     }
 
-    /* argmax/argmin + cumulative scans along both axes */
     Tensor* a = mk(2, 3);
     run(uop_argmax(a, &p1));
     run(uop_argmin(a, &p1));
@@ -189,7 +170,6 @@ static int phase_reductions_inner(void) {
     return !g_fail;
 }
 
-/* ---- shape/layout ops ---- */
 static int phase_shape_ops_inner(void) {
     Tensor* a = mk(2, 3);
     run(uop_reshape_to(a, (int[]){3, 2}, 2));
@@ -228,7 +208,7 @@ static int phase_shape_ops_inner(void) {
     run(uop_one_hot(v4, 5));
     tensor_free(v4);
 
-    { /* where */
+    {
         WhereParams wp = {.cond = mk(2, 3), .a = mk(2, 3), .b = mk(2, 3)};
         float* cd      = (float*)tensor_data_ptr(wp.cond);
         for (int i = 0; i < 6; i++)
@@ -262,7 +242,7 @@ static int phase_shape_ops_inner(void) {
     run(uop_diagonal(sq, 0, 0, 1));
     tensor_free(sq);
 
-    { /* gather/scatter with int32 indices */
+    {
         TensorConfig ic = i32c();
         Tensor* idx     = tensor_zeros((int[]){2, 3}, 2, &ic);
         int32_t* id     = (int32_t*)tensor_data_ptr(idx);
@@ -275,7 +255,7 @@ static int phase_shape_ops_inner(void) {
         tensor_free(src);
     }
 
-    { /* conv/pool/unfold on NCHW */
+    {
         Tensor* w        = mk(1, 1);
         static int ks[2] = {2, 2}, st[2] = {1, 1}, pd[2] = {0, 0}, dl[2] = {1, 1};
         Conv2DParams cp = {.kernel_size = ks,
@@ -315,7 +295,6 @@ static int phase_shape_ops_inner(void) {
     return !g_fail;
 }
 
-/* ---- binary ops with broadcast classes ---- */
 typedef Tensor* (*B2)(Tensor*, Tensor*);
 static const struct {
     const char* n;
@@ -334,25 +313,25 @@ static int phase_binary_inner(void) {
         tensor_free(b);
 
         a = mk(2, 3);
-        b = mk1(3); /* row broadcast [2,3]x[3] */
+        b = mk1(3);
         run(BN[i].f(a, b));
         tensor_free(a);
         tensor_free(b);
 
         a = mk(2, 3);
-        b = mk(2, 1); /* col broadcast */
+        b = mk(2, 1);
         run(BN[i].f(a, b));
         tensor_free(a);
         tensor_free(b);
 
         a = mk(1, 1);
-        b = mk(2, 3); /* scalar splat */
+        b = mk(2, 3);
         run(BN[i].f(a, b));
         tensor_free(a);
         tensor_free(b);
 
         a = mk(2, 3);
-        b = mk(5, 2); /* non-broadcastable: clean fail */
+        b = mk(5, 2);
         run(BN[i].f(a, b));
         tensor_free(a);
         tensor_free(b);
@@ -390,9 +369,7 @@ static int phase_binary_inner(void) {
     return !g_fail;
 }
 
-/* ---- dtype matrix through native/typed paths ---- */
 static int phase_dtypes_inner(void) {
-    /* f64 */
     TensorConfig cf = {
         .dtype = DTYPE_FLOAT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     Tensor* da  = tensor_zeros((int[]){2, 3}, 2, &cf);
@@ -422,7 +399,6 @@ static int phase_dtypes_inner(void) {
     tensor_free(da);
     tensor_free(db);
 
-    /* i32 */
     TensorConfig ci = i32c();
     Tensor* ia      = tensor_zeros((int[]){2, 3}, 2, &ci);
     Tensor* ib      = tensor_zeros((int[]){2, 3}, 2, &ci);
@@ -454,7 +430,6 @@ static int phase_dtypes_inner(void) {
     tensor_free(ia);
     tensor_free(ib);
 
-    /* i8 */
     TensorConfig c8 = {
         .dtype = DTYPE_INT8, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     Tensor* a8  = tensor_zeros((int[]){2, 3}, 2, &c8);
@@ -481,7 +456,6 @@ static int phase_dtypes_inner(void) {
     return !g_fail;
 }
 
-/* ---- creation ops ---- */
 static int test_creation_ops_impl(void) {
     run(uop_fill_ex((int[]){2, 2}, 2, 3.0f, DTYPE_FLOAT32, DEVICE_CPU));
     {
@@ -493,12 +467,11 @@ static int test_creation_ops_impl(void) {
     run(uop_rand_uniform((int[]){2, 2}, 2, DTYPE_FLOAT32, DEVICE_CPU));
     run(uop_rand_normal((int[]){2, 2}, 2, DTYPE_FLOAT32, DEVICE_CPU));
     run(uop_alloc((int[]){2, 2}, 2, DTYPE_FLOAT32, DEVICE_CPU));
-    run(uop_arange_op(0.0f, 5.0f, -1.0f, DTYPE_FLOAT32, DEVICE_CPU)); /* bad step */
-    run(uop_eye_op(-1, DTYPE_FLOAT32, DEVICE_CPU));                   /* bad size */
+    run(uop_arange_op(0.0f, 5.0f, -1.0f, DTYPE_FLOAT32, DEVICE_CPU));
+    run(uop_eye_op(-1, DTYPE_FLOAT32, DEVICE_CPU));
     return !g_fail;
 }
 
-/* ---- full matrix under current flags ---- */
 static int run_matrix(const char* name) {
     g_fail = 0;
     for (int i = 0; i < NUN; i++) {

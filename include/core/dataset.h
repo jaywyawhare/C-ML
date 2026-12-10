@@ -46,42 +46,38 @@ typedef struct Dataset {
 typedef struct DataLoader {
     Dataset* dataset;
 
-    int batch_size;      // Batch size
-    bool shuffle;        // Whether to shuffle data
-    bool drop_last;      // Whether to drop incomplete batches
-    int num_workers;     // Number of worker threads
-    int prefetch_factor; // Number of batches to prefetch
-    bool pin_memory;     // Whether to pin memory (for GPU)
+    int batch_size;
+    bool shuffle;
+    bool drop_last;
+    int num_workers;
+    int prefetch_factor;
+    bool pin_memory;
 
-    // Iteration state
-    int current_batch;  // Current batch index
-    int total_batches;  // Total number of batches
-    int* batch_indices; // Indices for current batch
+    int current_batch;
+    int total_batches;
+    int* batch_indices;
 
-    // Callbacks
-    void (*on_batch_start)(struct Batch* batch); // Called at start of each batch
-    void (*on_batch_end)(struct Batch* batch);   // Called at end of each batch
+    void (*on_batch_start)(struct Batch* batch);
+    void (*on_batch_end)(struct Batch* batch);
 
-    // Internal state
-    int* shuffled_indices; // Shuffled sample indices
-    int current_epoch;     // Current epoch
-    void* user_data;       // User-defined data
+    int* shuffled_indices;
+    int current_epoch;
+    void* user_data;
 
-    // Multi-worker support (internal)
-    void* prefetch_queue;   // PrefetchQueue* (opaque pointer)
-    void* worker_threads;   // pthread_t* array for workers
-    void* worker_contexts;  // WorkerContext* array
-    int num_active_workers; // Number of active worker threads
-    int prefetch_cursor;    // Shared atomic cursor: next batch index to enqueue
+    void* prefetch_queue;
+    void* worker_threads;
+    void* worker_contexts;
+    int num_active_workers;
+    int prefetch_cursor;
 } DataLoader;
 
 typedef struct Batch {
-    Tensor* X;       // Batch input features
-    Tensor* y;       // Batch targets
-    int batch_size;  // Actual batch size
-    int batch_index; // Batch index
-    int epoch;       // Current epoch
-    void* user_data; // User-defined data
+    Tensor* X;
+    Tensor* y;
+    int batch_size;
+    int batch_index;
+    int epoch;
+    void* user_data;
 } Batch;
 
 Dataset* dataset_create(void);
@@ -182,4 +178,4 @@ int transform_normalize(Dataset* dataset, float* mean, float* std);
 }
 #endif
 
-#endif // CML_CORE_DATASET_H
+#endif

@@ -1,9 +1,3 @@
-/*
- * Trace-and-Replay JIT.
- * Capture kernel launch sequence on first run, replay without
- * re-scheduling on subsequent runs.
- */
-
 #ifndef CML_OPS_IR_TRACE_H
 #define CML_OPS_IR_TRACE_H
 
@@ -29,12 +23,11 @@ typedef enum {
 typedef struct {
     CMLTraceEntryType type;
     uint64_t kernel_hash;
-    void* compiled_kernel; /* cached compiled kernel pointer */
+    void* compiled_kernel;
 
     size_t grid[3];
     size_t block[3];
 
-    /* Argument slots: indices into the trace's tensor slot array */
     int arg_indices[CML_TRACE_MAX_ARGS];
     int num_args;
 
@@ -47,14 +40,13 @@ typedef struct {
     CMLTraceEntry entries[CML_TRACE_MAX_ENTRIES];
     int num_entries;
 
-    /* Tensor slot mapping (slot index -> live tensor pointer) */
     void* tensor_slots[CML_TRACE_MAX_ENTRIES];
     int num_slots;
 
     bool is_recording;
     bool is_complete;
-    bool truncated;      /* hit CML_TRACE_MAX_ENTRIES: describes only part of the graph */
-    uint64_t graph_hash; /* hash of the IR graph that produced this trace */
+    bool truncated;
+    uint64_t graph_hash;
 } CMLTrace;
 
 typedef struct {
@@ -95,4 +87,4 @@ int cml_ir_execute_traced(CMLGraph_t ir);
 }
 #endif
 
-#endif /* CML_OPS_IR_TRACE_H */
+#endif

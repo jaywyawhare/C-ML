@@ -1,5 +1,3 @@
-/* Preprocessing scalers (standard, min-max, robust, L2 normalize), checked against
- * sklearn.preprocessing (StandardScaler/MinMaxScaler/RobustScaler/normalize). */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -19,7 +17,6 @@ static int mat_eq(Tensor* t, const float* e, int n) {
 }
 
 static int test_standard(void) {
-    /* Each column standardizes to the same pattern (population std). */
     float x[] = {1, 10, 2, 20, 3, 30, 4, 40};
     float e[] = {-1.341641f, -1.341641f, -0.447214f, -0.447214f,
                  0.447214f,  0.447214f,  1.341641f,  1.341641f};
@@ -43,7 +40,6 @@ static int test_minmax(void) {
 }
 
 static int test_robust(void) {
-    /* median 3, IQR = Q3-Q1 = 4-2 = 2 -> (x-3)/2. */
     float x[] = {1, 2, 3, 4, 5};
     float e[] = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
     Tensor* X = cml_tensor_2d(x, 5, 1);

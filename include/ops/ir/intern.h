@@ -62,4 +62,4 @@ void cml_intern_remove(CMLInternTable* table, struct IRNode* node);
 }
 #endif
 
-#endif // CML_OPS_IR_INTERN_H
+#endif

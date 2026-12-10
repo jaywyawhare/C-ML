@@ -21,4 +21,4 @@ CMLXMXConfig cml_xmx_get_config(void);
 }
 #endif
 
-#endif /* CML_OPS_IR_GPU_XMX_H */
+#endif

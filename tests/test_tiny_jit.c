@@ -1,22 +1,3 @@
-/* Trace-and-replay JIT: the fallback has to stay honest.
- *
- * `cml_tinyjit_execute` records a trace on a miss and replays it on a hit. On the
- * CPU path no trace entries are ever recorded, so it always falls through to real
- * execution -- and that is deliberate, not an oversight waiting to be tidied up.
- * The cheap-looking "fix" (cache the trace anyway and replay it) returns the
- * recording run's values on every later call, which is silently wrong.
- *
- * Attempting the CPU recording is what showed why it cannot work as a trace of
- * IR nodes. In short: after a
- * graph executes its nodes are marked executed and a re-run is a no-op, so there is
- * nothing to replay; and getting a fresh run means `cml_reset_ir_context()`, which
- * frees the very nodes a trace would point at. A CPU trace therefore has to record
- * something that outlives the graph -- ops plus buffers, with its own executor --
- * which is the second replay-shaped engine the design notes call out.
- *
- * So these tests pin the fallback: results are correct, and an empty or truncated
- * trace is never cached or replayed.
- */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,9 +77,7 @@ static int test_execute_is_correct(void) {
 }
 
 /**
- * No CPU trace entries are recorded, so every call is a miss and nothing is ever
- * replayed. A hit here would mean a trace got cached that cannot faithfully
- * reproduce the graph -- the stale-output bug this fallback exists to avoid.
+ * An empty CPU trace is never replayed.
  * @return (int)
  */
 static int test_never_replays_an_empty_trace(void) {
@@ -160,9 +139,7 @@ static int test_repeated_execution_stays_correct(void) {
 }
 
 /**
- * A trace that hit the entry cap describes only part of the graph, so it must not
- * be marked complete -- replaying it would skip the tail and leave stale outputs.
- * Driven directly, since the CPU path records nothing.
+ * A trace truncated at the entry cap is not marked complete.
  * @return (int)
  */
 static int test_truncated_trace_is_not_complete(void) {
@@ -173,7 +150,6 @@ static int test_truncated_trace_is_not_complete(void) {
     size_t grid[3] = {1, 1, 1}, block[3] = {1, 1, 1};
     int args[1] = {0};
 
-    /* One past the cap: the final record must be refused, not silently dropped. */
     int refused = 0;
     for (int i = 0; i < CML_TRACE_MAX_ENTRIES + 1; i++) {
         int rc =
@@ -208,11 +184,8 @@ static int test_untruncated_trace_is_complete(void) {
 }
 
 /**
- * A graph shape that records nothing is remembered as such, so later executes
- * skip the record attempt instead of re-allocating a trace and re-hashing to
- * rediscover it every time. The saving is real -- that probe cost ~37% of a small
- * step -- but the shortcut must not change results, which is what this checks:
- * values stay correct across repeats, and it still never reports a replay.
+ * A graph that records nothing is negatively cached and still produces correct results without
+ * replay.
  * @return (int)
  */
 static int test_empty_trace_is_negatively_cached(void) {
@@ -236,17 +209,10 @@ static int test_empty_trace_is_negatively_cached(void) {
     size_t hits = 0, misses = 0, inval = 0;
     cml_tinyjit_stats(jit, &hits, &misses, &inval);
 
-    /* Still no replay: the negative entry is a shortcut past recording, never a
-     * licence to hand back cached values. */
     if (ok && hits != 0) {
         printf("(reported a replay: hits=%zu) ", hits);
         ok = 0;
     }
-    /* The point of the negative cache is that the record attempt is paid a BOUNDED
-     * number of times, not once per execute. Two is expected here, not one: the
-     * first execute runs the fusion pass, which rewrites nodes and so changes the
-     * graph hash, giving one shape before fusion and one after. It is stable from
-     * then on, so eight executes must still cost only those two. */
     if (ok && misses > 2) {
         printf("(record attempted per execute: misses=%zu of 8 calls, inval=%zu) ", misses, inval);
         ok = 0;
@@ -261,7 +227,7 @@ static int test_bad_args(void) {
     CMLTinyJit* jit = cml_tinyjit_create();
     REQUIRE(jit);
     int ok = cml_tinyjit_execute(jit, NULL) == -1 && cml_tinyjit_execute(NULL, NULL) == -1;
-    cml_tinyjit_stats(NULL, NULL, NULL, NULL); /* must not crash */
+    cml_tinyjit_stats(NULL, NULL, NULL, NULL);
     cml_tinyjit_free(jit);
     cml_tinyjit_free(NULL);
     return ok;

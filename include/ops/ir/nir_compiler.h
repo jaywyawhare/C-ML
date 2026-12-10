@@ -1,16 +1,3 @@
-/*
- * NIR/Mesa multi-vendor GPU compilation.
- *
- * NIR is Mesa's common compiler IR used by all Gallium3D and Vulkan drivers.
- * This module dynamically loads libmesa_nir.so at runtime so no build-time
- * dependency on Mesa internals is required.  When Mesa is not available every
- * public function gracefully returns an error / false.
- *
- * Compilation pipeline:
- *   CML UOps -> NIR ALU/intrinsic ops -> NIR optimisation passes -> SPIR-V
- *   The SPIR-V output can then be fed into the Vulkan backend for execution.
- */
-
 #ifndef CML_NIR_COMPILER_H
 #define CML_NIR_COMPILER_H
 
@@ -25,26 +12,25 @@ extern "C" {
 #endif
 
 typedef enum {
-    NIR_TARGET_RADEONSI = 0, /* AMD RDNA/GCN via radeonsi */
-    NIR_TARGET_IRIS,         /* Intel Xe via iris */
-    NIR_TARGET_TURNIP,       /* Qualcomm Adreno via turnip */
-    NIR_TARGET_PANFROST,     /* ARM Mali via panfrost */
-    NIR_TARGET_FREEDRENO,    /* Qualcomm via freedreno */
-    NIR_TARGET_NVK,          /* NVIDIA via NVK (Nouveau Vulkan) */
-    NIR_TARGET_RADV,         /* AMD via RADV (Vulkan) */
-    NIR_TARGET_LLVMPIPE,     /* Software rasteriser (llvmpipe) */
+    NIR_TARGET_RADEONSI = 0,
+    NIR_TARGET_IRIS,
+    NIR_TARGET_TURNIP,
+    NIR_TARGET_PANFROST,
+    NIR_TARGET_FREEDRENO,
+    NIR_TARGET_NVK,
+    NIR_TARGET_RADV,
+    NIR_TARGET_LLVMPIPE,
     NIR_TARGET_COUNT,
 } CMLNIRTarget;
 
 typedef struct CMLNIRCompiler {
     bool initialized;
     CMLNIRTarget target;
-    void* mesa_lib;   /* dlopen("libmesa_nir.so") handle */
-    void* nir_shader; /* nir_shader* handle */
+    void* mesa_lib;
+    void* nir_shader;
     void* compiler_options;
     int version;
 
-    /* SPIR-V output (NIR -> SPIR-V for Vulkan pipeline) */
     uint32_t* spirv_output;
     size_t spirv_size;
 
@@ -72,4 +58,4 @@ int cml_nir_emit_uop(CMLNIRCompiler* compiler, UOpType op, int num_inputs);
 }
 #endif
 
-#endif /* CML_NIR_COMPILER_H */
+#endif

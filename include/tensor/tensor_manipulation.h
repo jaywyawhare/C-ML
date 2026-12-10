@@ -17,4 +17,4 @@ Tensor* tensor_scatter(Tensor* input, int dim, Tensor* index, Tensor* src);
 }
 #endif
 
-#endif // CML_TENSOR_MANIPULATION_H
+#endif

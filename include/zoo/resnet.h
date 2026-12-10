@@ -16,4 +16,4 @@ Module* cml_zoo_resnet18_create(int num_classes, DType dtype, DeviceType device)
 }
 #endif
 
-#endif /* CML_ZOO_RESNET_H */
+#endif

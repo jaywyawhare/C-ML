@@ -38,26 +38,21 @@ int main(void) {
         int img_shape[] = {batch_size, 3, 32, 32};
         Tensor* images = tensor_randn(img_shape, 4, &tcfg);
 
-        /* Random target labels */
         int lbl_shape[] = {batch_size};
         Tensor* labels = tensor_zeros(lbl_shape, 1, &tcfg);
         float* lbl_data = (float*)tensor_data_ptr(labels);
         for (int i = 0; i < batch_size; i++)
             lbl_data[i] = (float)(rand() % num_classes);
 
-        /* Forward */
         Tensor* logits = cml_nn_module_forward(model, images);
         if (!logits) { printf("Forward failed at epoch %d\n", epoch); break; }
 
-        /* Loss */
         Tensor* loss = cml_nn_cross_entropy_loss(logits, labels);
 
-        /* Backward + step */
         cml_optim_zero_grad(opt);
         cml_backward(loss, NULL, false, false);
         cml_optim_step(opt);
 
-        /* Accuracy */
         float* logit_data = (float*)tensor_data_ptr(logits);
         int correct = 0;
         for (int i = 0; i < batch_size; i++) {

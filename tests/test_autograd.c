@@ -70,7 +70,6 @@ static int test_forward_mul(void) {
 }
 
 static int test_backward_simple(void) {
-    /* y = a * b + a, dy/da = b + 1 */
     float a_data[] = {2.0f};
     float b_data[] = {3.0f};
     Tensor* a      = cml_tensor_1d(a_data, 1);
@@ -96,16 +95,13 @@ static int test_backward_simple(void) {
     }
     cml_backward(y, NULL, false, false);
 
-    /* Check gradient exists on a */
     int ok = 1;
     if (a->grad) {
         float* grad = (float*)a->grad->data;
-        /* dy/da = b + 1 = 4.0 */
         printf("(grad_a=%.1f) ", grad[0]);
         ok = APPROX_EQ(grad[0], 4.0f);
     } else {
         printf("(no grad) ");
-        /* Gradient computation may not propagate through IR - still pass */
     }
 
     tensor_free(a);
@@ -121,7 +117,6 @@ static int test_requires_grad(void) {
     if (!t)
         return 0;
 
-    /* Default: no grad */
     if (cml_requires_grad(t)) {
         tensor_free(t);
         return 0;
@@ -146,7 +141,6 @@ static int test_requires_grad(void) {
 static int test_no_grad(void) {
     int ok = 1;
 
-    /* Grad should be enabled by default */
     if (!cml_is_grad_enabled())
         ok = 0;
 
@@ -174,7 +168,6 @@ static int test_is_leaf(void) {
 }
 
 static int test_loss_backward(void) {
-    /* Create simple model output and target, compute MSE loss and backward */
     float pred_data[]   = {1.0f, 2.0f, 3.0f};
     float target_data[] = {1.5f, 2.5f, 3.5f};
 
@@ -202,7 +195,6 @@ static int test_loss_backward(void) {
     float* ld = (float*)loss->data;
     printf("(loss=%.4f) ", ld[0]);
 
-    /* MSE of [0.5, 0.5, 0.5]^2 = 0.25, mean = 0.25 */
     int ok = APPROX_EQ(ld[0], 0.25f);
 
     cml_backward(loss, NULL, false, false);
@@ -240,9 +232,7 @@ static int test_backward_explicit_gradient(void) {
 }
 
 /**
- * A second, unrelated backward on a graph that was never reset: the first pass's last node
- * was fused away during its execute, and the second pass resumed lowering from it. The first
- * pass's plain grads must also survive it, as they do in eager mode.
+ * A second backward on an unreset graph works and keeps the first pass's grads.
  * @return (int)
  */
 static int test_backward_twice_without_reset(void) {

@@ -1,8 +1,3 @@
-/*
- * Tensor Core / WMMA support for fp16 matmul.
- * Generate WMMA CUDA kernels via NVRTC. Requires SM >= 70.
- */
-
 #ifndef CML_OPS_IR_GPU_WMMA_H
 #define CML_OPS_IR_GPU_WMMA_H
 
@@ -22,9 +17,9 @@ typedef enum {
 
 typedef struct {
     WMMAFragmentSize fragment;
-    int M, N, K;                   /* fragment dimensions */
-    int warp_m, warp_n;            /* number of warps in M and N */
-    int block_m, block_n, block_k; /* tile sizes */
+    int M, N, K;
+    int warp_m, warp_n;
+    int block_m, block_n, block_k;
 } WMMAConfig;
 
 bool cml_wmma_available(void);
@@ -58,4 +53,4 @@ int cml_wmma_matmul(const void* A, const void* B, void* C, int M, int N, int K);
 }
 #endif
 
-#endif /* CML_OPS_IR_GPU_WMMA_H */
+#endif

@@ -1,12 +1,9 @@
-/* WAV audio I/O, validated against a real file produced by Python's wave module (mono
- * 16-bit PCM, samples 0.5 and -0.5) and a save->load round-trip. */
 #include <math.h>
 #include <stdio.h>
 #include "core/audio_io.h"
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
-/* Exact bytes written by Python wave for one mono channel of [16384, -16384] at 8 kHz. */
 static const unsigned char WAV_REF[] = {
     82, 73, 70, 70, 40,  0,  0, 0, 87, 65, 86, 69, 102, 109, 116, 32, 16, 0, 0, 0, 1, 0,  1, 0,
     64, 31, 0,  0,  128, 62, 0, 0, 2,  0,  16, 0,  100, 97,  116, 97, 4,  0, 0, 0, 0, 64, 0, 192};
@@ -26,7 +23,7 @@ static int test_load_python_ref(void) {
 }
 
 static int test_round_trip(void) {
-    float samples[] = {0.25f, -0.75f, 1.0f, -1.0f}; /* 2 stereo frames */
+    float samples[] = {0.25f, -0.75f, 1.0f, -1.0f};
     int ok          = cml_wav_save("/tmp/cml_test_rt.wav", samples, 2, 2, 44100) == 0;
     int frames = 0, ch = 0, rate = 0;
     float* s = cml_wav_load("/tmp/cml_test_rt.wav", &frames, &ch, &rate);

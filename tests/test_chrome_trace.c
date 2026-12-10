@@ -1,8 +1,3 @@
-/* The Chrome Trace export reuses the timeline spans the flamegraph records and
- * reshapes them into complete ("X") events. What matters here: the file is
- * well-formed JSON, every event carries the keys the trace viewers require,
- * ts/dur are numeric microseconds, and one event survives per recorded
- * execution -- verified with a hand-rolled scanner, no JSON library. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,8 +8,6 @@
 
 #define NUM_RECORDS 15
 
-/* Minimal node: the classifiers only read type, the fusion markers, the
- * forward_node link and the output shape. */
 static struct IRNode* make_node(UOpType type, int numel) {
     struct IRNode* n = (struct IRNode*)calloc(1, sizeof(struct IRNode));
     if (!n)
@@ -97,10 +90,6 @@ int main(void) {
     if (!mm || !add)
         return 1;
 
-    /* Durations stay under the real time between records: the recorded start
-     * is (now - duration), so an oversized fake duration would place spans
-     * before the timeline origin and turn ts negative -- an artifact no real
-     * profile has, since a span cannot outlive the dispatch that measured it. */
     for (int i = 0; i < 10; i++)
         cml_flame_record(mm, 0.05);
     for (int i = 0; i < 5; i++)
@@ -126,7 +115,6 @@ int main(void) {
         CHECK("traceEvents array present", strstr(buf, "{\"traceEvents\":[") != NULL);
         CHECK("displayTimeUnit is ns", strstr(buf, "\"displayTimeUnit\":\"ns\"") != NULL);
 
-        /* Walk the event objects inside traceEvents. */
         int events = 0, ok_keys = 1, ok_numeric = 1, ok_order = 1;
         double prev_ts = -1.0;
         for (const char* p = strstr(buf, "\"traceEvents\":["); p && *p;) {
@@ -144,7 +132,6 @@ int main(void) {
             ev[len] = '\0';
 
             events++;
-            /* Required keys of a complete event on the trace viewer axis. */
             if (!strstr(ev, "\"ph\":\"X\"") || !strstr(ev, "\"name\":\"") ||
                 !strstr(ev, "\"cat\":\"") || !strstr(ev, "\"args\":{\"phase\":\""))
                 ok_keys = 0;
@@ -155,7 +142,7 @@ int main(void) {
                 if (ts < 0.0 || dur <= 0.0)
                     ok_numeric = 0;
                 if (ts < prev_ts)
-                    ok_order = 0; /* spans kept in execution order */
+                    ok_order = 0;
                 prev_ts = ts;
             }
             free(ev);
@@ -166,7 +153,6 @@ int main(void) {
         CHECK("ts/dur numeric and in range", ok_numeric);
         CHECK("events in chronological order", ok_order);
 
-        /* Durations survive the ms -> us conversion (MATMUL ran 0.05ms). */
         CHECK("durations converted to microseconds", strstr(buf, "\"dur\":50.000") != NULL);
 
         free(buf);

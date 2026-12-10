@@ -1,16 +1,3 @@
-/*
- * torch_c_inline.h - Header inlines for zero-overhead hot paths.
- *
- * Include after torch/torch_c.h. These compile to direct field access / calls
- * with no extra function-call indirection through libcml.
- *
- * *_fast helpers require non-null tensor pointers; passing NULL is undefined
- * behavior. Use the non-_fast CML_API functions for defensive null checks.
- *
- * torch_tensor_retain_fast uses plain ref_count increments to stay consistent
- * with the rest of the tensor lifecycle (not thread-safe; matches tensor.c).
- */
-
 #ifndef CML_TORCH_C_INLINE_H
 #define CML_TORCH_C_INLINE_H
 
@@ -23,8 +10,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* --- Accessors (direct struct field access) --- */
 
 /**
  * Fast Tensor.retain: bump ref_count with no null check (t must be non-NULL).
@@ -89,8 +74,6 @@ static inline const int* torch_tensor_sizes_fast(const Tensor* t) { return t->sh
  */
 static inline void* torch_tensor_data_ptr_fast(Tensor* t) { return tensor_data_ptr(t); }
 
-/* --- Hot tensor ops (skip cml_* wrapper layer) --- */
-
 /**
  * torch.add() hot path skipping the cml_* wrapper layer.
  * @param a (Tensor*)
@@ -123,4 +106,4 @@ static inline Tensor* torch_relu_fast(Tensor* a) { return tensor_relu(a); }
 }
 #endif
 
-#endif /* CML_TORCH_C_INLINE_H */
+#endif

@@ -1,12 +1,3 @@
-/*
- * AUDIT #19: weight-only affine-int8 matmul dispatch, plus the packed 4-bit
- * follow-up (affine int4 and block-wise NF4).
- *
- * Verifies (a) each GEMM primitive against an exact hand computation, and
- * (b) the end-to-end paths - quantize an f32 weight, matmul through the tensor
- * API, and check the result against the f32 reference within the rigorous
- * quantization-error bound.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -45,8 +36,8 @@ static int check(const char* name, int ok) {
  */
 static int test_gemm_primitive(void) {
     int M = 2, K = 3, N = 2;
-    float x[]   = {1, 2, 3, 4, 5, 6};   /* [M,K] */
-    int8_t w[]  = {1, -2, 3, 4, -5, 6}; /* [K,N] */
+    float x[]   = {1, 2, 3, 4, 5, 6};
+    int8_t w[]  = {1, -2, 3, 4, -5, 6};
     float scale = 0.5f;
     int32_t zp  = 2;
     float y[4];
@@ -108,7 +99,7 @@ static int test_end_to_end(int M, int K, int N) {
         float xabs = 0;
         for (int k = 0; k < K; k++)
             xabs += fabsf(xd[m * K + k]);
-        float bound = 0.5f * scale * xabs + 1e-4f; /* rigorous per-row bound */
+        float bound = 0.5f * scale * xabs + 1e-4f;
         for (int n = 0; n < N; n++) {
             float ref = 0;
             for (int k = 0; k < K; k++)
@@ -140,8 +131,8 @@ static int test_memory_footprint(void) {
         wd[i] = randf(-1, 1);
     Tensor* w  = tensor_from_data(wd, (int[]){K, N}, 2, &cpu_f32);
     Tensor* wq = cml_quantize_weight_int8(w, true);
-    int ok     = wq && wq->dtype == DTYPE_INT8 &&
-             cml_dtype_size(wq->dtype) * wq->numel == (size_t)K * N; /* 1 byte each */
+    int ok =
+        wq && wq->dtype == DTYPE_INT8 && cml_dtype_size(wq->dtype) * wq->numel == (size_t)K * N;
     free(wd);
     tensor_free(w);
     if (wq)
@@ -149,15 +140,13 @@ static int test_memory_footprint(void) {
     return ok;
 }
 
-/* ---- packed 4-bit ---- */
-
 /**
  * Exact hand check of the packed-int4 GEMM primitive.
  * @return (int)
  */
 static int test_int4_gemm_primitive(void) {
     int M = 2, K = 3, N = 2;
-    float x[] = {1, 2, 3, 4, 5, 6}; /* [M,K] */
+    float x[] = {1, 2, 3, 4, 5, 6};
     uint8_t packed[3];
     size_t wn   = 6;
     int vals[6] = {1, -2, 3, 4, -5, 6};
@@ -169,7 +158,7 @@ static int test_int4_gemm_primitive(void) {
         else
             packed[i >> 1] |= nib;
     }
-    float scale = 0.5f; /* zero_point 0 (symmetric) */
+    float scale = 0.5f;
     float y[4];
     if (cml_qmatmul_affine_int4(x, packed, scale, 0, y, M, K, N) != 0)
         return 0;
@@ -280,7 +269,6 @@ static int test_nf4_end_to_end(int M, int K, int N, int block_size) {
     const float* scales   = (const float*)blob;
     const uint8_t* packed = blob + (size_t)num_scales * sizeof(float);
 
-    /* Dequantized-weight reference (unpack with the documented convention). */
     float* wdq = malloc(sizeof(float) * wn);
     for (size_t i = 0; i < wn; i++) {
         uint8_t b = packed[i >> 1];
@@ -311,7 +299,6 @@ static int test_nf4_end_to_end(int M, int K, int N, int block_size) {
         float xabs = 0;
         for (int k = 0; k < K; k++)
             xabs += fabsf(xd[m * K + k]);
-        /* max half-gap between adjacent NF4 table entries is ~0.152 */
         float bound = 0.152f * max_scale * xabs + 1e-3f;
         for (int n = 0; n < N; n++) {
             float ref_q = 0, ref_f = 0;
@@ -319,7 +306,6 @@ static int test_nf4_end_to_end(int M, int K, int N, int block_size) {
                 ref_q += xd[m * K + k] * wdq[k * N + n];
                 ref_f += xd[m * K + k] * wd[k * N + n];
             }
-            /* exactness against the dequantized weights */
             float d1 = fabsf(yd[m * N + n] - ref_q);
             if (d1 > 1e-3f) {
                 ok = 0;
@@ -356,7 +342,7 @@ static int test_int4_memory_footprint(void) {
         wd[i] = randf(-1, 1);
     Tensor* w  = tensor_from_data(wd, (int[]){K, N}, 2, &cpu_f32);
     Tensor* wq = cml_quantize_weight_int4(w);
-    int ok     = wq && wq->quant_data_bytes == (size_t)K * N / 2; /* half byte each */
+    int ok     = wq && wq->quant_data_bytes == (size_t)K * N / 2;
     free(wd);
     tensor_free(w);
     if (wq)
@@ -373,10 +359,10 @@ int main(void) {
     check("memory_footprint_4x", test_memory_footprint());
     check("int4_gemm_primitive_exact", test_int4_gemm_primitive());
     check("int4_end_to_end_8x16x8", test_int4_end_to_end(8, 16, 8));
-    check("int4_end_to_end_1x65x33", test_int4_end_to_end(1, 65, 33)); /* odd K*N packing */
+    check("int4_end_to_end_1x65x33", test_int4_end_to_end(1, 65, 33));
     check("int4_memory_footprint_8x", test_int4_memory_footprint());
     check("nf4_end_to_end_8x16x8_b16", test_nf4_end_to_end(8, 16, 8, 16));
     check("nf4_end_to_end_4x32x16_b64", test_nf4_end_to_end(4, 32, 16, 64));
-    check("nf4_end_to_end_2x17x9_b8", test_nf4_end_to_end(2, 17, 9, 8)); /* odd numel */
+    check("nf4_end_to_end_2x17x9_b8", test_nf4_end_to_end(2, 17, 9, 8));
     return TEST_SUMMARY();
 }

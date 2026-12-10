@@ -1,6 +1,3 @@
-/* Forwards HCQ operations to the Vulkan HCQ backend since NIR
- * compiles to SPIR-V consumed by the Vulkan pipeline. */
-
 #include "ops/ir/hcq.h"
 #include "core/logging.h"
 
@@ -99,7 +96,7 @@ int cml_hcq_nir_signal_wait(CMLHCQSignal* signal, uint64_t timeout_ms) {
  */
 int cml_hcq_nir_synchronize(CMLHCQQueue* queue) { return cml_hcq_vulkan_synchronize(queue); }
 
-#else /* !CML_HAS_NIR */
+#else
 
 /**
  * Stub: NIR not compiled in, so the queue cannot init.
@@ -193,4 +190,4 @@ int cml_hcq_nir_synchronize(CMLHCQQueue* q) {
     return -1;
 }
 
-#endif /* CML_HAS_NIR */
+#endif

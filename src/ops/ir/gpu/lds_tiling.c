@@ -1,11 +1,6 @@
 #include "ops/ir/gpu/lds_tiling.h"
 #include <string.h>
 
-/* OpenCL LDS-tiled matmul. Each workgroup owns a TILE x TILE output block; it
- * walks K in TILE-wide steps, cooperatively loading a tile of A and a tile of B
- * into __local memory, barriers so the tiles are fully populated, accumulates
- * the partial product from local memory, then barriers again before overwriting
- * the tiles. Out-of-range loads are zero-filled so ragged edges are handled. */
 static const char* const LDS_TILED_MATMUL_SOURCE =
     "__kernel void cl_matmul_tiled(__global const float* a, __global const float* b,\n"
     "                              __global float* out, int m, int n, int k) {\n"
@@ -38,10 +33,7 @@ static const char* const LDS_TILED_MATMUL_SOURCE =
 const char* cml_lds_tiled_matmul_source(void) { return LDS_TILED_MATMUL_SOURCE; }
 
 /**
- * CPU mirror of the tiled kernel: C[MxN] = A[MxK] * B[KxN], tile TILE. Follows
- * the same blocking and local-tile staging the kernel uses (a tile of A and a
- * tile of B copied to scratch, zero-filled past the edges, accumulated from
- * scratch) so a numeric match proves the tiled schedule computes a true matmul.
+ * CPU reference of the LDS-tiled matmul C = A * B using the kernel's tiling.
  * @param A (const float*)
  * @param B (const float*)
  * @param C (float*)

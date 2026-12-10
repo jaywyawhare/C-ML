@@ -4,10 +4,6 @@
 #include "tensor/tensor.h"
 #include <stdbool.h>
 
-/* C equivalent of torch.autograd.Function. Works on both the graph and eager
- * engines (the sweep only needs output->grad populated, then accumulates
- * eagerly). Double-backward through a custom function is NOT supported. */
-
 /**
  * Opaque context carried from a custom forward into its backward.
  */
@@ -96,4 +92,4 @@ void cml_autograd_custom_backward_sweep(bool create_graph);
  */
 void cml_autograd_custom_reset(void);
 
-#endif /* CML_AUTOGRAD_CUSTOM_FUNCTION_H */
+#endif

@@ -7,8 +7,6 @@
 extern "C" {
 #endif
 
-/* Read and write NumPy .npy arrays (format 1.0/2.0, C order, little-endian host). */
-
 /**
  * Save a contiguous tensor as a NumPy .npy file (version 1.0, C order). Returns 0 on success.
  * @param t (Tensor*)
@@ -29,4 +27,4 @@ Tensor* cml_tensor_load_npy(const char* path);
 }
 #endif
 
-#endif /* CML_CORE_NPY_IO_H */
+#endif

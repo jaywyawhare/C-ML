@@ -35,8 +35,6 @@ static Tensor* layernorm_forward(Module* module, Tensor* input) {
                   last_dim, ln->normalized_shape);
         return NULL;
     }
-    /* One fused kernel computes mean/var/normalize/affine over the last dim in a
-     * single pass (and one fused backward), instead of a ~12-op primitive chain. */
     Tensor* gamma = (ln->affine && ln->weight) ? ln->weight->tensor : NULL;
     Tensor* beta  = (ln->affine && ln->bias) ? ln->bias->tensor : NULL;
 

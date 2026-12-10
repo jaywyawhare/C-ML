@@ -1,4 +1,3 @@
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -128,7 +127,6 @@ static int test_grad_tanh(void) {
     return check_numerical_self_consistent(data, 5, wrap_tanh, d_tanh, "tanh");
 }
 static int test_grad_abs(void) {
-
     float data[] = {-3.0f, -0.5f, 0.5f, 2.0f, 4.0f};
     return check_numerical_self_consistent(data, 5, wrap_abs, d_abs, "abs");
 }
@@ -150,7 +148,6 @@ static int test_grad_recip(void) {
 }
 
 static int test_grad_add_commutative(void) {
-
     float eps   = 1e-3f;
     float a[]   = {1.0f, 2.0f, 3.0f};
     float b[]   = {4.0f, 5.0f, 6.0f};
@@ -248,7 +245,6 @@ static int test_grad_mul(void) {
 }
 
 static int test_grad_matmul(void) {
-
     float a_data[] = {1, 2, 3, 4, 5, 6};
     float b_data[] = {1, 2, 3, 4, 5, 6};
     int sa[]       = {2, 3};

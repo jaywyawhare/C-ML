@@ -1,16 +1,3 @@
-/*
- * experiment_demo.c - exercises all 10 tracking layers via the cml_exp_* API.
- *
- * Runs a 3-point learning-rate *sweep* (L9). Each run logs:
- *   L1 scalars (train/val loss+acc, grad_norm, lr)   L4 config/hparams
- *   L6 weight & gradient histograms                  L7 system metrics
- *   L8 a confusion-matrix image + a per-class table  L10 a model artifact
- * L2/L3/L5 (persistence, comparison, dynamic panels) are provided by the
- * server + UI reading the emitted runs.
- *
- * Training curves are simulated (this demo proves the tracking pipeline, not
- * the trainer) but every byte flows through the real C logging API.
- */
 #include "core/experiment.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,7 +37,7 @@ int main(void) {
         float noise = (lr >= 0.1f) ? 0.06f : 0.01f;
         float best_acc = 0.0f;
 
-        int W = 8 * 16; /* first-layer weight count */
+        int W = 8 * 16;
         float* w = malloc(sizeof(float) * W);
         for (int i = 0; i < W; i++) w[i] = gauss(&seed) * 0.5f;
 
@@ -89,7 +76,6 @@ int main(void) {
             usleep(500);
         }
 
-        /* L8: confusion-matrix image (3x3 scaled to 90x90 RGB). */
         int CS = 3, PX = 30, IW = CS * PX, IH = CS * PX;
         unsigned char* img = malloc((size_t)IW * IH * 3);
         float cm[3][3] = {{0.90f, 0.05f, 0.05f}, {0.10f, 0.85f, 0.05f}, {0.05f, 0.10f, 0.85f}};
@@ -104,19 +90,16 @@ int main(void) {
         cml_exp_log_image(run, "confusion_matrix", epochs, img, IW, IH);
         free(img);
 
-        /* L8b: per-class metric table. */
         cml_exp_log_table(run, "per_class", epochs,
                           "class,precision,recall,f1\n"
                           "setosa,0.98,0.99,0.985\n"
                           "versicolor,0.88,0.90,0.89\n"
                           "virginica,0.91,0.87,0.89");
 
-        /* L10: write + log a model artifact. */
         char mp[256];
         snprintf(mp, sizeof(mp), ".cml/experiments/model_%d.bin", r);
         FILE* mf = fopen(mp, "wb");
         if (mf) { fwrite(w, sizeof(float), (size_t)W, mf); fclose(mf); }
-        /* Model-registry aliases: the mid-LR run is our "best"; all get "latest". */
         cml_exp_log_artifact(run, "iris-mlp", "model", mp, (r == 1) ? "best,latest" : "latest");
 
         char summ[32];

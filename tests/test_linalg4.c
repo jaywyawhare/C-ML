@@ -1,5 +1,3 @@
-/* Linear-algebra extras (matrix power, condition number, triangular solve, matrix exponential),
- * checked against numpy.linalg and scipy.linalg. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -34,13 +32,12 @@ static int test_matrix_power(void) {
 static int test_cond(void) {
     float a[] = {1, 2, 3, 4};
     Tensor* A = cml_tensor_2d(a, 2, 2);
-    int ok    = fabsf(cml_cond(A) - 14.933034f) < 1e-2f; /* np.linalg.cond */
+    int ok    = fabsf(cml_cond(A) - 14.933034f) < 1e-2f;
     tensor_free(A);
     return ok;
 }
 
 static int test_solve_triangular(void) {
-    /* lower [[2,0],[1,3]] x = [4,5] -> x=[2,1]. */
     float a[] = {2, 0, 1, 3};
     float b[] = {4, 5};
     Tensor* A = cml_tensor_2d(a, 2, 2);
@@ -54,7 +51,6 @@ static int test_solve_triangular(void) {
 }
 
 static int test_expm(void) {
-    /* expm([[0,1],[0,0]]) = [[1,1],[0,1]]; expm(diag(1,2)) = diag(e, e^2). */
     float nil[] = {0, 1, 0, 0};
     float dia[] = {1, 0, 0, 2};
     Tensor* N   = cml_tensor_2d(nil, 2, 2);

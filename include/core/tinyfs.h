@@ -13,13 +13,13 @@ extern "C" {
 #define CML_TINYFS_MAX_SHARDS 64
 
 typedef struct CMLTinyFSShard {
-    char path[256]; /* Path to shard file */
-    size_t offset;  /* Offset within shard */
-    size_t size;    /* Size of data in this shard */
+    char path[256];
+    size_t offset;
+    size_t size;
     int shard_id;
-    bool is_remote; /* Whether shard is on remote node */
-    char host[128]; /* Remote host (if is_remote) */
-    int port;       /* Remote port (if is_remote) */
+    bool is_remote;
+    char host[128];
+    int port;
 } CMLTinyFSShard;
 
 typedef struct CMLTinyFS {
@@ -27,7 +27,7 @@ typedef struct CMLTinyFS {
     CMLTinyFSShard shards[CML_TINYFS_MAX_SHARDS];
     int num_shards;
     int replication_factor;
-    size_t shard_size; /* Target shard size in bytes */
+    size_t shard_size;
     bool initialized;
 } CMLTinyFS;
 
@@ -45,4 +45,4 @@ void cml_tinyfs_print(const CMLTinyFS* fs);
 }
 #endif
 
-#endif /* CML_TINYFS_H */
+#endif

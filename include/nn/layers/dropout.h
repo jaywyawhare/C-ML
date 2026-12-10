@@ -8,9 +8,9 @@ extern "C" {
 #endif
 
 typedef struct Dropout {
-    Module base;  // Base module
-    float p;      // Drop probability (0.0 - 1.0)
-    bool inplace; // Whether to apply in-place (kept for API parity)
+    Module base;
+    float p;
+    bool inplace;
 } Dropout;
 
 Dropout* nn_dropout(float p, bool inplace);
@@ -19,4 +19,4 @@ Dropout* nn_dropout(float p, bool inplace);
 }
 #endif
 
-#endif // CML_NN_LAYERS_DROPOUT_H
+#endif

@@ -1,7 +1,3 @@
-/* Graph-view scoping: every IR node emitted inside a layer's forward should
- * carry that layer's module path, so the dashboard can collapse a decomposed
- * graph back into the layers it came from. VIZ must also only observe: the
- * same seeded training runs bit-identically with and without it. */
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -25,8 +21,6 @@ static void train_losses(float* losses, int steps) {
     cml_nn_sequential_add(model, (Module*)cml_nn_tanh());
     cml_nn_sequential_add(model, (Module*)cml_nn_linear(16, 3, DTYPE_FLOAT32, DEVICE_CPU, true));
     module_set_training((Module*)model, true);
-    /* A helper built after the model and freed before training: VIZ capture used to read
-     * whichever Sequential was built last. */
     module_free((Module*)cml_nn_sequential());
     Parameter** params = NULL;
     int num_params     = 0;
@@ -126,15 +120,12 @@ static void gan_losses(float* losses, int steps) {
 }
 
 int main(void) {
-    /* Enable VIZ *after* cml_init: setting it beforehand makes cml_init spawn
-     * the dashboard server and a browser, which a test must not do. */
     cml_init();
     int viz_was = cml_flag_push(CML_FLAG_VIZ, 1);
     printf("=== graph scope ===\n");
 
     CHECK("scope tracking enabled under VIZ", cml_viz_enabled());
 
-    /* Stack behaviour, independent of any model. */
     CHECK("scope starts empty", cml_ir_scope_current() == NULL);
     cml_ir_scope_push("Sequential");
     CHECK("single push",
@@ -147,7 +138,7 @@ int main(void) {
           cml_ir_scope_current() && strcmp(cml_ir_scope_current(), "Sequential") == 0);
     cml_ir_scope_pop();
     CHECK("pop to empty", cml_ir_scope_current() == NULL);
-    cml_ir_scope_pop(); /* underflow must not corrupt state */
+    cml_ir_scope_pop();
     CHECK("extra pop is harmless", cml_ir_scope_current() == NULL);
     for (int i = 0; i < 40; i++)
         cml_ir_scope_push("L");
@@ -158,7 +149,6 @@ int main(void) {
     cml_ir_scope_pop();
     CHECK("deep pushes unwind to empty", cml_ir_scope_current() == NULL);
 
-    /* A real forward pass should tag its nodes without any layer opting in. */
     cml_reset_ir_context();
 
     Sequential* model = cml_nn_sequential();
@@ -179,7 +169,7 @@ int main(void) {
     if (json) {
         CHECK("nodes carry a scope field", strstr(json, "\"scope\"") != NULL);
         CHECK("scope names the container", strstr(json, "Sequential") != NULL);
-        cml_free(json); /* project allocator, not libc malloc */
+        cml_free(json);
     }
 
     float plain[4], viz[4], gan_plain[6], gan_viz[6];

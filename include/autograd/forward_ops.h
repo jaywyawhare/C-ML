@@ -12,9 +12,7 @@ Tensor* tensor_sub(Tensor* a, Tensor* b);
 Tensor* tensor_mul(Tensor* a, Tensor* b);
 Tensor* tensor_div(Tensor* a, Tensor* b);
 /**
- * In-place elementwise (eager): a op= b, mutating a's realized buffer directly
- * (no IR node, no allocation). f32 only; b may match a, be a scalar, or a
- * trailing broadcast. Returns a. Does not participate in autograd.
+ * In-place eager a += b on a's buffer (f32, no autograd); returns a.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -37,11 +35,8 @@ Tensor* tensor_cos(Tensor* a);
 Tensor* tensor_tan(Tensor* a);
 Tensor* tensor_softmax(Tensor* a, int dim);
 
-/* dim=-1 reduces all dimensions */
 /**
- * Reductions. `dim == -1` reduces EVERY axis (this API's sentinel, unlike
- * PyTorch where -1 is the last axis); other negative axes count from the end,
- * and an out-of-range axis also reduces everything.
+ * Sum over dim; dim == -1 reduces every axis, other negative dims count from the end.
  * @param a (Tensor*)
  * @param dim (int)
  * @param keepdim (bool)
@@ -112,4 +107,4 @@ Tensor* tensor_mod(Tensor* a, Tensor* b);
 }
 #endif
 
-#endif // CML_AUTOGRAD_FORWARD_OPS_H
+#endif

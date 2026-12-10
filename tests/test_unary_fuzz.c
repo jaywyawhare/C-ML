@@ -1,20 +1,3 @@
-/* Every unary op, over random shapes, against a libm reference.
- *
- * The op list is enumerated from the two-argument-free `Tensor* uop_x(Tensor*)`
- * entry points in uops.h rather than chosen by hand, so "which ops are covered"
- * is answered by the header. Sampling is what let a broken `max` survive three
- * audits of the binary ops.
- *
- * Two properties per op:
- *   1. a unary op preserves its input's shape exactly (rank and every dim);
- *   2. every element equals the libm formula for that op.
- *
- * Each op declares the input domain it is defined on, so log/sqrt get positive
- * values, asin/acos get [-1,1], acosh gets >=1 and so on -- otherwise the
- * reference and the implementation would legitimately both produce NaN and the
- * comparison would prove nothing.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include <math.h>
@@ -41,7 +24,6 @@ typedef struct {
     Domain dom;
 } UnaryOp;
 
-/* ---- references (double precision, independent of the library) ---- */
 static double r_neg(double x) { return -x; }
 static double r_exp(double x) { return exp(x); }
 static double r_log(double x) { return log(x); }
@@ -60,7 +42,7 @@ static double r_gelu(double x) {
 static double r_sign(double x) { return x > 0 ? 1 : (x < 0 ? -1 : 0); }
 static double r_floor(double x) { return floor(x); }
 static double r_ceil(double x) { return ceil(x); }
-static double r_round(double x) { return rint(x); } /* ties to even */
+static double r_round(double x) { return rint(x); }
 static double r_log2(double x) { return log2(x); }
 static double r_exp2(double x) { return exp2(x); }
 static double r_asin(double x) { return asin(x); }
@@ -152,17 +134,17 @@ static const UnaryOp OPS[] = {
 static float sample(Domain d, int k) {
     switch (d) {
     case DOM_POS:
-        return (float)(k % 7) * 0.5f + 0.5f; /* 0.5 .. 3.5  */
+        return (float)(k % 7) * 0.5f + 0.5f;
     case DOM_UNIT:
-        return (float)(k % 9) * 0.2f - 0.8f; /* -0.8 .. 0.8 */
+        return (float)(k % 9) * 0.2f - 0.8f;
     case DOM_GE1:
-        return (float)(k % 5) * 0.75f + 1.0f; /* 1 .. 4      */
+        return (float)(k % 5) * 0.75f + 1.0f;
     case DOM_SMALL:
-        return (float)(k % 7) * 0.5f - 1.5f; /* -1.5 .. 1.5 */
+        return (float)(k % 7) * 0.5f - 1.5f;
     case DOM_INT:
         return (float)(k % 16);
     default:
-        return (float)(k % 9) * 0.75f - 3.0f; /* -3 .. 3     */
+        return (float)(k % 9) * 0.75f - 3.0f;
     }
 }
 
@@ -192,7 +174,6 @@ static void one_case(const UnaryOp* op, int iter) {
     }
     tensor_ensure_executed(r);
 
-    /* Property 1: a unary op preserves shape exactly. */
     int bad = (r->ndim != nd);
     for (int i = 0; !bad && i < nd; i++)
         if (r->shape[i] != shape[i])
@@ -210,7 +191,6 @@ static void one_case(const UnaryOp* op, int iter) {
         return;
     }
 
-    /* Property 2: values match the libm reference. */
     for (size_t i = 0; i < r->numel; i++) {
         double in   = (double)sample(op->dom, (int)i + iter);
         double want = op->ref(in);

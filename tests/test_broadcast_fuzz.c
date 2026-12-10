@@ -1,24 +1,3 @@
-/* Randomised broadcasting: shapes and values against an independent reference.
- *
- * The existing op fuzzer randomises shapes but gives both operands the *same*
- * shape, so it never exercises broadcasting at all. The broadcasting bug found
- * earlier (operands indexed with `i % numel`, which is only correct when the
- * operand tiles the output's trailing dims) needed a leading-dim broadcast such
- * as [2,3] op [2,1] to show up, and it was found by hand-picking that case.
- * Hand-picked cases only cover what someone thought of.
- *
- * This generates random broadcast pairs -- random rank, random dims, random
- * choice of which dims are stretched and whether an operand has fewer dims --
- * and checks two independent properties per case:
- *
- *   1. the output SHAPE follows the numpy rule (right-aligned, each dim the max
- *      of the two, a 1 stretches, a mismatch is an error);
- *   2. every output VALUE equals a straight shape-aware reference computed here,
- *      not by any library code.
- *
- * Values are small integers, so a mismatch is a logic error and never rounding.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include <stdio.h>
@@ -35,9 +14,7 @@ static uint64_t rng_next(void) {
     rng_state ^= rng_state << 17;
     return rng_state;
 }
-static int rng_int(int lo, int hi) { /* [lo, hi] */
-    return lo + (int)(rng_next() % (uint64_t)(hi - lo + 1));
-}
+static int rng_int(int lo, int hi) { return lo + (int)(rng_next() % (uint64_t)(hi - lo + 1)); }
 
 #define MAXD 4
 
@@ -91,8 +68,6 @@ static Tensor* make(const int* shape, int ndim, int seed) {
     return t;
 }
 
-/* Every op that takes two tensors and broadcasts. matmul and masked_select are
- * excluded: they are not elementwise. */
 typedef enum {
     BOP_ADD,
     BOP_SUB,
@@ -224,7 +199,7 @@ static float ref_op(int o, float x, float y) {
     case BOP_LOGICAL_OR:
         return (x != 0.0f || y != 0.0f) ? 1.0f : 0.0f;
     case BOP_IDIV:
-        return floorf(x / y); /* documented as floor(a/b) */
+        return floorf(x / y);
     case BOP_MOD:
         return fmodf(x, y);
     case BOP_AND:
@@ -297,9 +272,6 @@ static void op_ranges(int o, int* alo, int* ahi, int* blo, int* bhi) {
 }
 
 static void one_case(int iter, int opsel) {
-    /* Generate the two operand shapes first and derive the expected output by
-     * the numpy rule. (Working backwards from a chosen output shape is wrong:
-     * if both operands have fewer dims, the real result has lower rank.) */
     int and_ = rng_int(1, MAXD), bnd = rng_int(1, MAXD);
     int ash[MAXD], bsh[MAXD];
     for (int i = 0; i < and_; i++)
@@ -307,7 +279,6 @@ static void one_case(int iter, int opsel) {
     for (int i = 0; i < bnd; i++)
         bsh[i] = rng_int(0, 2) ? rng_int(1, 4) : 1;
 
-    /* numpy rule, right-aligned: dims must be equal or one of them 1. */
     int ond = and_ > bnd ? and_ : bnd;
     int osh[MAXD];
     for (int k = 1; k <= ond; k++) {
@@ -315,7 +286,7 @@ static void one_case(int iter, int opsel) {
         int av = (ai >= 0) ? ash[ai] : 1;
         int bv = (bi >= 0) ? bsh[bi] : 1;
         if (av != bv && av != 1 && bv != 1)
-            return; /* incompatible: skip */
+            return;
         osh[ond - k] = av > bv ? av : bv;
     }
 
@@ -344,7 +315,6 @@ static void one_case(int iter, int opsel) {
     }
     tensor_ensure_executed(r);
 
-    /* Property 1: shape follows the numpy rule. */
     int bad_shape = (r->ndim != ond);
     for (int i = 0; !bad_shape && i < ond; i++)
         if (r->shape[i] != osh[i])
@@ -368,7 +338,6 @@ static void one_case(int iter, int opsel) {
         return;
     }
 
-    /* Property 2: values match a reference computed here. */
     size_t as[MAXD], bs[MAXD];
     bcast_strides(ash, and_, osh, ond, as);
     bcast_strides(bsh, bnd, osh, ond, bs);
@@ -403,10 +372,6 @@ int main(void) {
     cml_init();
     printf("Randomised broadcasting (shape + value vs an independent reference):\n");
 
-    /* EVERY broadcast-capable binary op, not a sample. These do NOT share one
-     * implementation: each had its own loop, and covering add/mul left max,
-     * cmplt, the bitwise trio, pow, masked_fill and lerp broken. Sampling a
-     * few ops proves nothing about the rest. */
     const int ITERS = 120;
     for (int op = 0; op < NUM_OPS && failures < 12; op++)
         for (int i = 0; i < ITERS && failures < 12; i++)

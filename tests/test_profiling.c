@@ -1,6 +1,3 @@
-/* Profiler scopes: aggregation, nested self vs inclusive time, memory
- * attribution, the disabled fast path, and JSON export. Timing assertions are
- * structural (self <= total, min <= max), never absolute wall-clock. */
 #include "backend/profiling.h"
 #include "alloc/cml_allocator.h"
 #include "cml.h"
@@ -40,19 +37,14 @@ static int test_nested_self_time(void) {
     burn();
     profiler_scope_begin(p, "inner");
     burn();
-    profiler_scope_end(p); /* inner */
+    profiler_scope_end(p);
     burn();
-    profiler_scope_end(p); /* outer */
+    profiler_scope_end(p);
 
     const ProfileStat* outer = profiler_find_stat(p, "outer");
     const ProfileStat* inner = profiler_find_stat(p, "inner");
     int ok                   = outer && inner && outer->count == 1 && inner->count == 1 &&
-             /* outer includes inner, so inclusive >= inner inclusive ... */
-             outer->total_ms >= inner->total_ms - 1e-9 &&
-             /* ... and outer's self time excludes inner, so it is strictly less
-                than its inclusive time once a child has run. */
-             outer->self_ms < outer->total_ms &&
-             /* inner has no children: self == inclusive. */
+             outer->total_ms >= inner->total_ms - 1e-9 && outer->self_ms < outer->total_ms &&
              inner->self_ms <= inner->total_ms + 1e-9;
     profiler_free(p);
     return ok;
@@ -107,7 +99,7 @@ static int test_json_export(void) {
 
 static int test_unbalanced_end_is_safe(void) {
     Profiler* p = profiler_create();
-    profiler_scope_end(p); /* no open scope: must not crash or underflow */
+    profiler_scope_end(p);
     int ok = p->stack_depth == 0;
     profiler_free(p);
     return ok;

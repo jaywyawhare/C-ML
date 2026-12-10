@@ -11,7 +11,6 @@ static int test_linear(void) {
     Linear* layer = cml_nn_linear(4, 8, DTYPE_FLOAT32, DEVICE_CPU, true);
     if (!layer)
         return 0;
-    /* weight: 8*4=32, bias: 8, total: 40 */
     Module* m = (Module*)layer;
     int ok    = (m->num_parameters == 2);
     printf("(params=%d) ", m->num_parameters);
@@ -271,7 +270,6 @@ static int test_sequential_forward(void) {
     sequential_add(seq, (Module*)cml_nn_relu(false));
     sequential_add(seq, (Module*)cml_nn_linear(8, 2, DTYPE_FLOAT32, DEVICE_CPU, true));
 
-    /* Forward with batch=1, features=4 */
     Tensor* input = cml_ones_2d(1, 4);
     if (!input) {
         module_free((Module*)seq);

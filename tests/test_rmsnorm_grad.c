@@ -1,8 +1,5 @@
 /**
- * Finite-difference gradient check for the fused RMSNorm (uop_rmsnorm + its VJP).
- * Compares the analytic gradients w.r.t. the input and the weight (from one
- * backward) against central-difference numerical gradients of the same MSE loss,
- * validating the fused forward kernel and its hand-derived backward.
+ * Finite-difference gradient check for fused RMSNorm w.r.t. input and weight.
  */
 #include <math.h>
 #include <stdio.h>

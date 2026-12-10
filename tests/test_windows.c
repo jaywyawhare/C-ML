@@ -1,5 +1,3 @@
-/* Signal window generators, checked against NumPy (np.hanning/hamming/blackman/bartlett) and
- * that cml_spectrogram still reuses the Hann window (de-duplicated). */
 #include <math.h>
 #include <stdio.h>
 #include "alloc/cml_allocator.h"
@@ -41,7 +39,6 @@ static int test_windows(void) {
 }
 
 static int test_spectrogram_still_works(void) {
-    /* A pure tone still concentrates energy at its bin after the Hann-window refactor. */
     const int SR = 64, N_FFT = 16, N = 64;
     float sig[64];
     int k0 = 4;

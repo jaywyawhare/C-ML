@@ -8,9 +8,6 @@
 
 static void training_example(void) {
     if (cml_init() != 0) {
-        /* Refuses to start on a rejected configuration (e.g. VIZ=1 with
-         * NO_EXPORT=1); this demo writes dashboard files of its own, so
-         * continuing would emit exactly what the config forbade. */
         fprintf(stderr, "Failed to initialize C-ML library\n");
         return;
     }
@@ -55,11 +52,6 @@ static void training_example(void) {
     int batch_size  = 32;
     int num_samples = 100;
 
-    /* Keep the dataset in plain host memory. A tensor's storage is materialised
-     * out of the IR execution pool, and the cml_reset_ir_context() in the batch
-     * loop below reclaims that pool -- so a dataset tensor created here would be
-     * freed underneath us and every subsequent batch would read freed memory.
-     * Host arrays belong to this function and survive graph resets. */
     float* input_data  = (float*)malloc((size_t)num_samples * input_size * sizeof(float));
     float* target_data = (float*)malloc((size_t)num_samples * output_size * sizeof(float));
     if (!input_data || !target_data) {
@@ -91,10 +83,6 @@ static void training_example(void) {
 
     training_metrics_set_expected_epochs((size_t)num_epochs);
 
-    /* Also record this as a tracked run. training.json drives the Training and
-     * Kernel Studio tabs, but the Experiments tab reads per-run event logs under
-     * .cml/experiments/runs/ - without a run there, every one of its sub-tabs
-     * renders "Select one or more runs" and looks inert. */
     char exp_cfg[192];
     snprintf(exp_cfg, sizeof(exp_cfg),
              "{\"lr\":%.4f,\"batch_size\":%d,\"optimizer\":\"adam\",\"hidden\":%d}",
@@ -217,10 +205,6 @@ static void training_example(void) {
 
             optimizer_step(optimizer);
 
-            /* Release every tensor from this step before resetting the graph.
-             * The reset reclaims the execution pool their storage came from, so
-             * freeing them afterwards would touch memory the pool already took
-             * back. */
             if (loss)
                 tensor_free(loss);
             if (outputs)
@@ -257,7 +241,7 @@ static void training_example(void) {
             no_improve_epochs++;
             if (no_improve_epochs >= patience) {
                 printf("  Early stopping triggered (no improvement for %d epochs)\n", patience);
-                training_metrics_complete_epoch(); /* record the epoch we stop on */
+                training_metrics_complete_epoch();
                 break;
             }
         }
@@ -269,9 +253,6 @@ static void training_example(void) {
             printf("  LR decayed to %.6f\n", (double)new_lr);
         }
 
-        /* set_expected_epochs() puts metrics in manual epoch control, so the
-         * epoch index only moves when we say so. Without this every epoch
-         * overwrote slot 0 and the dashboard showed a single flat point. */
         training_metrics_complete_epoch();
     }
 
@@ -282,8 +263,6 @@ static void training_example(void) {
         cml_exp_run_finish(run, "finished");
     }
 
-    /* Build the eval batch fresh from the host dataset, for the same reason the
-     * dataset itself is not a tensor. */
     Tensor* eval_in = tensor_zeros_2d(num_samples, input_size);
     if (eval_in) {
         float* eval_in_data = (float*)tensor_data_ptr(eval_in);

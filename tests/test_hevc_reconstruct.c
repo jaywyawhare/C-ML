@@ -1,6 +1,3 @@
-/* HEVC reconstruction (H.265 §8.6.5): recSamples = Clip1(predSamples + resSamples).
- * Exactly verifiable: zero residual returns the prediction, a known residual adds,
- * and out-of-range sums saturate to [0,255]. */
 #include <stdint.h>
 #include <stdio.h>
 #include "core/hevc.h"
@@ -24,7 +21,7 @@ static int test_adds_residual(void) {
     int32_t res[16];
     for (int i = 0; i < 16; i++) {
         pred[i] = 100;
-        res[i]  = i - 8; /* -8..7 */
+        res[i]  = i - 8;
     }
     if (cml_hevc_reconstruct(pred, res, 4, out) != 0)
         return 0;
@@ -36,7 +33,7 @@ static int test_adds_residual(void) {
 
 static int test_saturates(void) {
     uint8_t pred[4] = {10, 250, 0, 200}, out[4];
-    int32_t res[4]  = {-50, 50, -1, 100}; /* -> -40, 300, -1, 300 */
+    int32_t res[4]  = {-50, 50, -1, 100};
     if (cml_hevc_reconstruct(pred, res, 2, out) != 0)
         return 0;
     return out[0] == 0 && out[1] == 255 && out[2] == 0 && out[3] == 255;

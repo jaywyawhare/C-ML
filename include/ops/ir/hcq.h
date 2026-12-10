@@ -1,9 +1,3 @@
-/*
- * Hardware Command Queues -- unified async execution abstraction.
- * Queue / signal / fence wrapping CUDA streams, OpenCL queues, and future
- * Metal / WebGPU queues.
- */
-
 #ifndef CML_OPS_IR_HCQ_H
 #define CML_OPS_IR_HCQ_H
 
@@ -31,7 +25,7 @@ typedef enum {
 typedef struct CMLHCQSignal {
     CMLHCQBackendType backend;
     uint64_t timeline_value;
-    void* native_handle; /* cl_event, CUevent, etc. */
+    void* native_handle;
     bool signaled;
 } CMLHCQSignal;
 
@@ -39,14 +33,14 @@ typedef struct CMLHCQSignal {
 
 typedef struct CMLHCQQueue {
     CMLHCQBackendType backend;
-    void* native_handle; /* CUstream, cl_command_queue, etc. */
+    void* native_handle;
     CMLHCQSignal* wait_signals[CML_HCQ_MAX_WAIT_SIGNALS];
     int num_wait_signals;
     bool active;
 } CMLHCQQueue;
 
 typedef struct {
-    void* compiled_kernel; /* backend-specific compiled kernel */
+    void* compiled_kernel;
     size_t grid[3];
     size_t block[3];
     void** args;
@@ -82,9 +76,6 @@ int cml_hcq_pipeline_add_stage(CMLHCQPipeline* pipeline, CMLHCQQueue* queue);
 int cml_hcq_pipeline_execute(CMLHCQPipeline* pipeline);
 int cml_hcq_pipeline_synchronize(CMLHCQPipeline* pipeline);
 
-/* ROCm adapter (hcq_rocm.c): compiles everywhere, fails gracefully without
- * libamdhip64. With CML_HIP_MOCK=1 (see gpu/hip_mock.h) the queue runs
- * against the mock HIP driver and the journal can be inspected in tests. */
 struct CMLROCmBackend;
 CMLHCQQueue* cml_hcq_rocm_queue_create(void);
 void cml_hcq_rocm_queue_destroy(CMLHCQQueue* queue);
@@ -102,4 +93,4 @@ struct CMLROCmBackend* cml_hcq_rocm_queue_backend(CMLHCQQueue* queue);
 }
 #endif
 
-#endif /* CML_OPS_IR_HCQ_H */
+#endif

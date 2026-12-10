@@ -1,7 +1,5 @@
 /**
- * Finite-difference gradient check for the fused last-dim softmax (UOP_SOFTMAX +
- * its VJP): analytic input gradient vs a central-difference numerical gradient
- * of the same MSE loss.
+ * Finite-difference gradient check for the fused last-dim softmax.
  */
 #include <math.h>
 #include <stdio.h>

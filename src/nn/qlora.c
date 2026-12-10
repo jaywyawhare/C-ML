@@ -43,7 +43,6 @@ CMLNF4Tensor* cml_nf4_tensor_create(Tensor* float_tensor, int block_size) {
     nf4->original_numel = float_tensor->numel;
     nf4->original_ndim  = float_tensor->ndim;
 
-    /* Copy original shape */
     nf4->original_shape = (int*)cml_malloc((size_t)float_tensor->ndim * sizeof(int));
     if (!nf4->original_shape) {
         LOG_ERROR("cml_nf4_tensor_create: failed to allocate shape copy");
@@ -52,7 +51,6 @@ CMLNF4Tensor* cml_nf4_tensor_create(Tensor* float_tensor, int block_size) {
     }
     memcpy(nf4->original_shape, float_tensor->shape, (size_t)float_tensor->ndim * sizeof(int));
 
-    /* Quantize to NF4 */
     float* scales  = NULL;
     int num_scales = 0;
     Tensor* packed = cml_quantize_nf4(float_tensor, block_size, &scales, &num_scales);
@@ -109,7 +107,6 @@ Tensor* cml_nf4_tensor_dequantize(const CMLNF4Tensor* nf4) {
         return NULL;
     }
 
-    /* Dequantize to flat float32 */
     Tensor* flat = cml_dequantize_nf4(nf4->packed_data, nf4->scales, nf4->num_scales,
                                       nf4->block_size, nf4->original_numel);
     if (!flat) {
@@ -117,7 +114,6 @@ Tensor* cml_nf4_tensor_dequantize(const CMLNF4Tensor* nf4) {
         return NULL;
     }
 
-    /* If original shape was not 1D, reshape by creating a new tensor with original shape */
     if (nf4->original_ndim != 1 || nf4->original_shape[0] != (int)nf4->original_numel) {
         tensor_ensure_executed(flat);
         float* fdata = (float*)tensor_data_ptr(flat);
@@ -195,7 +191,6 @@ CMLQLoRALinear* cml_qlora_linear_create(Tensor* base_weight, int rank, float alp
     qlora->scaling             = alpha / (float)rank;
     qlora->enable_double_quant = false;
 
-    /* Quantize base weight to NF4 */
     qlora->base_weight_nf4 = cml_nf4_tensor_create(base_weight, block_size);
     if (!qlora->base_weight_nf4) {
         LOG_ERROR("cml_qlora_linear_create: failed to quantize base weight to NF4");
@@ -206,7 +201,6 @@ CMLQLoRALinear* cml_qlora_linear_create(Tensor* base_weight, int rank, float alp
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-    /* Initialize lora_A with Xavier/small random values */
     int shape_A[2]     = {rank, in_features};
     float xavier_scale = sqrtf(2.0f / (float)(rank + in_features));
 
@@ -226,7 +220,6 @@ CMLQLoRALinear* cml_qlora_linear_create(Tensor* base_weight, int rank, float alp
             data_A[i] *= xavier_scale;
     }
 
-    /* Initialize lora_B with zeros */
     int shape_B[2] = {out_features, rank};
     qlora->lora_B  = tensor_zeros(shape_B, 2, &cfg);
     if (!qlora->lora_B) {
@@ -318,7 +311,6 @@ Tensor* cml_qlora_linear_forward(CMLQLoRALinear* qlora, Tensor* input) {
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-    /* Allocate output tensor [batch, out_features] */
     int out_shape[2] = {batch, out_f};
     Tensor* output   = tensor_zeros(out_shape, 2, &cfg);
     if (!output) {
@@ -328,12 +320,6 @@ Tensor* cml_qlora_linear_forward(CMLQLoRALinear* qlora, Tensor* input) {
     tensor_ensure_executed(output);
     float* out_data = (float*)tensor_data_ptr(output);
 
-    /*
-     * base_out = input @ W^T with W dequantized from NF4 one row at a time -
-     * the full float32 weight is never materialized, so the NF4 memory saving
-     * holds during forward, not just at rest. Peak extra memory: in_f floats.
-     * out[b][o] = sum_i( input[b][i] * W[o][i] )
-     */
     float* wrow = (float*)cml_malloc((size_t)in_f * sizeof(float));
     if (!wrow) {
         LOG_ERROR("cml_qlora_linear_forward: failed to allocate row buffer");
@@ -345,9 +331,8 @@ Tensor* cml_qlora_linear_forward(CMLQLoRALinear* qlora, Tensor* input) {
         for (int i = 0; i < in_f; i++) {
             size_t e     = row_base + (size_t)i;
             uint8_t byte = pdata[e >> 1];
-            /* even flat index = high nibble (matches cml_dequantize_nf4) */
-            int idx = (e & 1) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
-            int blk = (int)(e / (size_t)nf4->block_size);
+            int idx      = (e & 1) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
+            int blk      = (int)(e / (size_t)nf4->block_size);
             if (blk >= nf4->num_scales)
                 blk = nf4->num_scales - 1;
             wrow[i] = CML_NF4_TABLE[idx] * nf4->scales[blk];
@@ -363,13 +348,6 @@ Tensor* cml_qlora_linear_forward(CMLQLoRALinear* qlora, Tensor* input) {
     }
     cml_free(wrow);
 
-    /*
-     * Step 3: lora_out = scaling * input @ A^T @ B^T
-     *
-     * First: tmp = input @ A^T
-     * input: [batch, in_f], A: [rank, in_f] => tmp: [batch, rank]
-     * tmp[b][r] = sum_i( input[b][i] * A[r][i] )
-     */
     float* tmp = (float*)cml_calloc((size_t)batch * (size_t)r, sizeof(float));
     if (!tmp) {
         LOG_ERROR("cml_qlora_linear_forward: failed to allocate temporary buffer");
@@ -387,13 +365,6 @@ Tensor* cml_qlora_linear_forward(CMLQLoRALinear* qlora, Tensor* input) {
         }
     }
 
-    /*
-     * Then: lora_result = tmp @ B^T
-     * tmp: [batch, rank], B: [out_f, rank] => lora_result: [batch, out_f]
-     * lora_result[b][o] = sum_r( tmp[b][r] * B[o][r] )
-     *
-     * Add scaling * lora_result to output
-     */
     for (int b = 0; b < batch; b++) {
         for (int o = 0; o < out_f; o++) {
             float sum = 0.0f;
@@ -419,16 +390,13 @@ size_t cml_qlora_memory_usage(const CMLQLoRALinear* qlora) {
 
     size_t mem = 0;
 
-    /* NF4 packed data: original_numel / 2 bytes (uint8) */
     if (qlora->base_weight_nf4) {
-        mem += (qlora->base_weight_nf4->original_numel + 1) / 2;           /* packed uint8 */
-        mem += (size_t)qlora->base_weight_nf4->num_scales * sizeof(float); /* scales */
+        mem += (qlora->base_weight_nf4->original_numel + 1) / 2;
+        mem += (size_t)qlora->base_weight_nf4->num_scales * sizeof(float);
     }
 
-    /* LoRA A: [rank, in_features] * sizeof(float) */
     mem += (size_t)qlora->rank * (size_t)qlora->in_features * sizeof(float);
 
-    /* LoRA B: [out_features, rank] * sizeof(float) */
     mem += (size_t)qlora->out_features * (size_t)qlora->rank * sizeof(float);
 
     return mem;

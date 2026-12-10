@@ -1,12 +1,6 @@
 /**
- * Measures (and locks in) the second-order behavior of the fused ops. The fused
- * backward kernels (UOP_SOFTMAX_BWD, etc.) are monolithic and have no VJP of
- * their own, so a create_graph=true backward through a fused op yields a
- * first-order gradient that is itself NOT differentiable (requires_grad=false).
- * This is the graceful, detectable no-VJP behavior - not silent wrong values and
- * not a crash. A primitive op (uop_mul) is included as the differentiable
- * contrast. If double-backward support is ever added to the fused ops, the
- * softmax assertion below flips and this test should be updated.
+ * Tests that create_graph backward through fused ops yields a non-differentiable gradient instead
+ * of wrong values.
  */
 #include <stdio.h>
 
@@ -35,7 +29,7 @@ static int probe(Tensor* (*make)(Tensor*)) {
         return -1;
     ReduceParams rp = {0};
     Tensor* loss    = uop_sum(y, &rp);
-    tensor_backward(loss, NULL, false, true); /* create_graph */
+    tensor_backward(loss, NULL, false, true);
     int r;
     if (!x->grad)
         r = -1;
@@ -49,9 +43,8 @@ static Tensor* via_softmax(Tensor* x) { return uop_softmax(x, -1); }
 static Tensor* via_mul(Tensor* x) { return uop_mul(x, x); }
 
 /**
- * Full second-order probe: penalty = sum(grad^2); d(penalty)/dx via double
- * backward, compared against a finite difference of the first-order grad.
- * Returns the analytic value for x[idx], and writes the numerical one.
+ * Compare the double-backward gradient of sum(grad^2) for softmax against a finite difference at
+ * x[idx].
  * @param analytic_out (float*)
  * @param numeric_out (float*)
  * @param idx (int)
@@ -61,11 +54,8 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
     float xd[D] = {0.3f, -0.2f, 0.5f, 0.1f};
     int s[]     = {1, D};
 
-    /* analytic: d/dx sum((d sum(softmax)/dx)^2) -- sum(softmax)=1 so first grad
-     * is 0 and this is a trivially small signal; use a weighted readout instead. */
     float w[D] = {1.0f, -0.5f, 0.25f, 0.75f};
 
-    /* analytic via double backward */
     {
         Tensor* x        = cml_tensor(xd, s, 2, &CFG);
         x->requires_grad = true;
@@ -77,7 +67,7 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
         tensor_backward(loss, NULL, false, true);
         if (!x->grad || !x->grad->requires_grad) {
             cml_reset_ir_context();
-            return 0; /* no 2nd order available */
+            return 0;
         }
         Tensor* g   = x->grad;
         Tensor* gg  = uop_mul(g, g);
@@ -92,7 +82,6 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
         cml_reset_ir_context();
     }
 
-    /* numeric: finite-difference of penalty(x) = sum(first_grad^2) w.r.t x[idx] */
     const float eps = 1e-3f;
     float pen[2];
     for (int k = 0; k < 2; k++) {
@@ -128,9 +117,6 @@ int main(void) {
     printf("  primitive (mul) first-grad differentiable: %s\n", prim == 1 ? "yes" : "no");
     printf("  fused (softmax) first-grad differentiable: %s\n", fused == 1 ? "yes" : "no");
 
-    /* Double-backward (create_graph) is a graph-autodiff feature; eager mode
-     * doesn't build a higher-order graph, so if even the primitive op's grad is
-     * non-differentiable here, this mode has no 2nd order to check - skip. */
     if (prim != 1) {
         printf(
             "  create_graph not supported in this mode (e.g. eager); skipping 2nd-order check\n");
@@ -141,8 +127,6 @@ int main(void) {
     int ok = 1;
 
     if (fused == 1) {
-        /* It claims differentiability - so the 2nd-order result MUST be correct,
-         * else it is silently wrong. Measure against finite differences. */
         float a = 0.0f, n = 0.0f;
         int have   = softmax_double_grad(&a, &n, 0);
         float diff = (a > n ? a - n : n - a);

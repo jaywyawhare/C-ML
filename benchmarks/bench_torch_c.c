@@ -1,16 +1,5 @@
 /**
- * Cross-framework benchmark for the PyTorch-like torch_c C API.
- * Outputs JSON so the Python driver can parse and compare against PyTorch.
- *
- * Benchmarks (all float32):
- *   1. GEMM: NxN matmul (N=512, 1024, 2048)
- *   2. Fused: matmul + bias + relu (same sizes)
- *   3. MLP forward: batch=64, 784->128->ReLU->10, 100 iters
- *   4. MLP training step: forward + MSE loss + backward + SGD step
- *   5. Conv2d forward: batch=8, 3x32x32 -> 16x30x30
- *
- * Set BACKEND=opencl to benchmark OpenCL GPU path.
- * Set BACKEND=metal to benchmark Metal GPU path (macOS).
+ * torch_c benchmarks (GEMM, fused linear, MLP, conv2d) emitting JSON; BACKEND selects the GPU path.
  */
 #include "bench_timing.h"
 
@@ -47,7 +36,6 @@ static TorchTensorOptions torch_opts(void) {
     opts = torch_options_device(opts, g_device);
     return opts;
 }
-
 
 static double bench_gemm(int N) {
     int shape[] = {N, N};

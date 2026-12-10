@@ -1,15 +1,3 @@
-/*
- * QAT primitives: min/max observers, fake-quant, and the straight-through
- * estimator. Modeled on tests/test_quant_matmul.c.
- *
- * Covers (a) observer convergence to a known range for both modes,
- * (b) the fake-quant error bound |fq(x) - x| <= scale/2,
- * (c) STE gradient identity via tensor_backward + finite differences of the
- *     surrogate (NOT the raw forward - fake-quant is piecewise constant, so a
- *     literal forward finite difference is ~0 almost everywhere and says
- *     nothing about the estimator), and (d) a tiny end-to-end regression in
- *     which a linear layer trained through weight fake-quant reduces its loss.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -45,8 +33,6 @@ static int check(const char* name, int ok) {
     return ok;
 }
 
-/* ---- observers ---- */
-
 /**
  * Plain MINMAX mode must track the exact running extremes across batches,
  * ignore later smaller values, and clear on reset().
@@ -59,7 +45,6 @@ static int test_observer_minmax(void) {
 
     int ok = 1;
     float batches[3][16];
-    /* b0 spans [-1.5, 2.5]; b1/b2 stay strictly inside it */
     for (int j = 0; j < 16; j++) {
         batches[0][j] = randf(-1.4f, 2.4f);
         batches[1][j] = randf(-1.0f, 2.0f);
@@ -90,10 +75,7 @@ static int test_observer_minmax(void) {
 }
 
 /**
- * Moving-average mode: an outlier batch must decay away geometrically. Each
- * batch here spans its range deterministically (linspace), so after enough
- * updates the running stats sit exactly on the in-range extremes up to the
- * vanishing outlier residue 4 * 0.5^49.
+ * Check that the moving-average observer decays an outlier batch away.
  * @return (int)
  */
 static int test_observer_ema(void) {
@@ -104,8 +86,6 @@ static int test_observer_ema(void) {
     int ok = 1;
     float batch[64];
 
-    /* NOTE: tensor_from_data copies its buffer, so each batch gets a fresh
-     * tensor rather than mutating one shared tensor's snapshot */
     Tensor* t = NULL;
     for (int b = 0; b <= 50 && ok; b++) {
         float lo = (b == 0) ? -4.0f : -1.0f;
@@ -127,8 +107,6 @@ static int test_observer_ema(void) {
     return ok;
 }
 
-/* ---- fake quant ---- */
-
 /**
  * Max abs error against the unquantized values must be <= scale/2, and every
  * output must sit exactly on the quantization grid.
@@ -141,7 +119,7 @@ static int test_fake_quant_error_bound(int n) {
         xd[i] = randf(-3.0f, 3.0f);
     Tensor* x = tensor_from_data(xd, (int[]){n}, 1, &cpu_f32);
 
-    QuantParams qp = cml_quantize_compute_params(x, true); /* symmetric int8 */
+    QuantParams qp = cml_quantize_compute_params(x, true);
     Tensor* fq     = cml_qat_fake_quant(x, &qp);
     tensor_ensure_executed(fq);
 
@@ -153,7 +131,7 @@ static int test_fake_quant_error_bound(int n) {
         if (fabsf(q - roundf(q)) > 1e-4f) {
             ok = 0;
             break;
-        } /* on-grid */
+        }
         float err = fabsf(v - xd[i]);
         if (err > max_err)
             max_err = err;
@@ -170,12 +148,7 @@ static int test_fake_quant_error_bound(int n) {
 }
 
 /**
- * STE gradient: with loss L = sum(w * fq(x)), dL/dx must equal w exactly
- * (identity pass-through), including for elements outside the calibrated
- * range. Cross-checked against central differences of the STE surrogate
- * f(x) = sum(w * (x + c)) with c = fq - x frozen from the base evaluation -
- * differencing the raw forward would probe the piecewise-constant rounding,
- * not the estimator.
+ * Check that the STE gradient of sum(w * fq(x)) with respect to x equals w.
  * @return (int)
  */
 static int test_ste_gradient_identity(void) {
@@ -185,8 +158,8 @@ static int test_ste_gradient_identity(void) {
         xd[i] = randf(-1.0f, 1.0f);
         wd[i] = randf(-2.0f, 2.0f);
     }
-    xd[6] = 25.0f;  /* far above any calibrated grid point */
-    xd[7] = -25.0f; /* far below */
+    xd[6] = 25.0f;
+    xd[7] = -25.0f;
 
     Tensor* x = tensor_from_data(xd, (int[]){n}, 1, &cpu_f32);
     Tensor* w = tensor_from_data(wd, (int[]){n}, 1, &cpu_f32);
@@ -201,23 +174,20 @@ static int test_ste_gradient_identity(void) {
     Tensor* grad = x->grad;
     int ok       = grad && grad->data;
 
-    /* analytic STE gradient == upstream weight vector */
     for (int i = 0; i < n && ok; i++)
         if (fabsf(tensor_get_float(grad, i) - wd[i]) > 1e-5f)
             ok = 0;
 
-    /* finite-difference cross-check on the surrogate */
     float corr[8], base[8];
     for (int i = 0; i < n; i++) {
         base[i] = tensor_get_float(x, i);
         corr[i] = tensor_get_float(fq, i) - base[i];
     }
-    static const int probes[4] = {0, 3, 6, 7}; /* includes out-of-range idx */
+    static const int probes[4] = {0, 3, 6, 7};
     const float h              = 1e-3f;
     for (int p = 0; p < 4 && ok; p++) {
         int i     = probes[p];
-        double fp = 0.0, fm = 0.0; /* f32 accumulation loses the small
-                                      central difference to rounding */
+        double fp = 0.0, fm = 0.0;
         for (int j = 0; j < n; j++) {
             double xp = (double)base[j] + ((j == i) ? h : 0.0f);
             double xm = (double)base[j] + ((j == i) ? -h : 0.0f);
@@ -236,8 +206,6 @@ static int test_ste_gradient_identity(void) {
     cml_ir_reset_global_context();
     return ok;
 }
-
-/* ---- tiny end-to-end: linear layer trained through weight fake-quant ---- */
 
 /**
  * y = X @ W with W fake-quantized each step (observer recalibrating as SGD
@@ -282,7 +250,6 @@ static int test_linear_training_with_weight_fake_quant(void) {
             first_loss = lv;
         final_loss = lv;
 
-        /* manual SGD on the underlying weight data */
         for (int i = 0; i < K; i++) {
             float g = tensor_get_float(W->grad, i);
             tensor_set_float(W, i, tensor_get_float(W, i) - lr * g);

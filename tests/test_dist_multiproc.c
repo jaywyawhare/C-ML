@@ -1,13 +1,3 @@
-/* Real multi-process test of the Gloo (TCP) collectives.
- *
- * Unlike the other distributed tests (which run world_size=1 and hit the no-op
- * fast paths), this forks a real process group and drives the sockets:
- * all-reduce (SUM/AVG, count NOT divisible by world_size to exercise the ring
- * chunk clamping), broadcast, barrier, all-gather, and reduce-scatter.
- *
- * Each rank runs in its own process; a rank exits 0 on success, 1 on any failed
- * check. The parent (rank 0) waits for all children and fails if any rank did. */
-
 #include "distributed/distributed.h"
 #include "tensor/tensor.h"
 #include "alloc/cml_allocator.h"
@@ -19,8 +9,8 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
-#define WS 4 /* world size */
-#define N 7  /* elements per tensor (7 % 4 != 0 → tests chunk clamp) */
+#define WS 4
+#define N 7
 #define EPS 1e-4f
 
 /**
@@ -30,7 +20,7 @@
  * @return (Tensor)
  */
 static Tensor make_vec(float* buf, int n) {
-    static int shape_store[64]; /* per-process; fine for a sequential test */
+    static int shape_store[64];
     (void)shape_store;
     Tensor t;
     memset(&t, 0, sizeof(t));
@@ -62,7 +52,6 @@ static int run_rank(int rank) {
 
     int fails = 0;
 
-    /* ---- all-reduce SUM: rank r contributes (r+1); expect sum_{r}(r+1) ---- */
     {
         float buf[N];
         for (int i = 0; i < N; i++)
@@ -71,7 +60,7 @@ static int run_rank(int rank) {
         if (cml_dist_allreduce(&t, DIST_REDUCE_SUM) != 0) {
             fails |= 4;
         }
-        float expect = (float)(WS * (WS + 1) / 2); /* 1+2+3+4 = 10 */
+        float expect = (float)(WS * (WS + 1) / 2);
         for (int i = 0; i < N; i++)
             if (!approx(buf[i], expect)) {
                 fprintf(stderr, "[rank %d] allreduce SUM buf[%d]=%f want %f\n", rank, i, buf[i],
@@ -82,7 +71,6 @@ static int run_rank(int rank) {
         cml_free(t.shape);
     }
 
-    /* ---- all-reduce AVG: expect mean of (r+1) = (WS+1)/2 ---- */
     {
         float buf[N];
         for (int i = 0; i < N; i++)
@@ -91,7 +79,7 @@ static int run_rank(int rank) {
         if (cml_dist_allreduce(&t, DIST_REDUCE_AVG) != 0) {
             fails |= 8;
         }
-        float expect = (float)(WS + 1) / 2.0f; /* 2.5 */
+        float expect = (float)(WS + 1) / 2.0f;
         for (int i = 0; i < N; i++)
             if (!approx(buf[i], expect)) {
                 fprintf(stderr, "[rank %d] allreduce AVG buf[%d]=%f want %f\n", rank, i, buf[i],
@@ -102,7 +90,6 @@ static int run_rank(int rank) {
         cml_free(t.shape);
     }
 
-    /* ---- broadcast from rank 2: only rank 2 has real data ---- */
     {
         float buf[N];
         for (int i = 0; i < N; i++)
@@ -121,11 +108,9 @@ static int run_rank(int rank) {
         cml_free(t.shape);
     }
 
-    /* ---- barrier: must not hang ---- */
     if (cml_dist_barrier() != 0)
         fails |= 32;
 
-    /* ---- all-gather: rank r contributes r; output[r] must be all-r ---- */
     {
         float in[N];
         for (int i = 0; i < N; i++)
@@ -165,10 +150,6 @@ static int run_rank(int rank) {
 }
 
 int main(void) {
-    /* Uncommon fixed port base, below the ephemeral range (from 32768 here) so
-     * an unrelated outgoing connection can't be holding it; SO_REUSEADDR on the
-     * listener lets us rebind across quick re-runs. Kept distinct from the other
-     * distributed tests so a parallel ctest doesn't make them collide. */
     setenv("MASTER_ADDR", "127.0.0.1", 1);
     setenv("GLOO_PORT", "29731", 1);
 
@@ -186,7 +167,6 @@ int main(void) {
         pids[r] = pid;
     }
 
-    /* Parent is rank 0. */
     int rc0 = run_rank(0);
 
     int all_ok = (rc0 == 0);

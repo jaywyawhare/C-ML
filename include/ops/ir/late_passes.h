@@ -15,4 +15,4 @@ int cml_late_lower(struct LinearProgram* prog);
 }
 #endif
 
-#endif /* CML_OPS_IR_LATE_PASSES_H */
+#endif

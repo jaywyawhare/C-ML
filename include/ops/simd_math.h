@@ -1,14 +1,3 @@
-/*
- * Portable element-wise / transcendental math kernels.
- *
- * The hand-rolled SSE/AVX/AVX-512/NEON intrinsics and the optional SLEEF
- * dependency were removed.  Shape-specialized SIMD is now emitted by the LLVM
- * JIT backend (src/ops/ir/llvm/llvm_backend.c); the implementations behind this
- * API are portable scalar loops that the C compiler auto-vectorizes.  The API
- * (including CMLSimdCaps) is kept for source compatibility - the caps struct
- * now reports no hand-rolled SIMD.
- */
-
 #ifndef CML_SIMD_MATH_H
 #define CML_SIMD_MATH_H
 
@@ -20,13 +9,13 @@ extern "C" {
 #endif
 
 typedef struct {
-    bool has_sse;    // SSE/SSE2 (128-bit, 4 floats)
-    bool has_sse4;   // SSE4.1/4.2
-    bool has_avx;    // AVX (256-bit, 8 floats)
-    bool has_avx2;   // AVX2 + FMA
-    bool has_avx512; // AVX-512F (512-bit, 16 floats)
-    bool has_neon;   // ARM NEON (128-bit, 4 floats)
-    bool has_sleef;  // SLEEF library available
+    bool has_sse;
+    bool has_sse4;
+    bool has_avx;
+    bool has_avx2;
+    bool has_avx512;
+    bool has_neon;
+    bool has_sleef;
 } CMLSimdCaps;
 
 CMLSimdCaps cml_detect_simd_caps(void);
@@ -142,4 +131,4 @@ float simd_sum_f32_parallel(const float* data, size_t n);
 }
 #endif
 
-#endif // CML_SIMD_MATH_H
+#endif

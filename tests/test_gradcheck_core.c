@@ -1,12 +1,3 @@
-/*
- * Autograd gradcheck gate: central finite-difference verification of analytic
- * gradients for the core differentiable ops. For loss L = sum(op(x)),
- *   dL/dx[i] ~= (L(x+eps@i) - L(x-eps@i)) / (2 eps)
- * must match x->grad[i] within tolerance.
- *
- * Deliberately covers only ops/shapes that don't hit the pre-existing
- * batchnorm2d graph-cache crash (see grad_check.c) - this is a stable gate.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -34,14 +25,13 @@ static float sum_all(Tensor* t) {
     return s;
 }
 
-/* op selector for a unary loss L = sum(op(x)) */
 typedef Tensor* (*unary_fn)(Tensor*);
 static Tensor* op_relu(Tensor* x) { return uop_relu(x); }
 static Tensor* op_sigmoid(Tensor* x) { return uop_sigmoid(x); }
 static Tensor* op_tanh(Tensor* x) { return uop_tanh(x); }
 static Tensor* op_exp(Tensor* x) { return uop_exp(x); }
 static Tensor* op_square(Tensor* x) { return uop_mul(x, x); }
-static Tensor* op_id(Tensor* x) { return uop_add(x, x); } /* 2x */
+static Tensor* op_id(Tensor* x) { return uop_add(x, x); }
 
 static void check_unary(const char* name, unary_fn op, float lo, float hi) {
     tests_run++;

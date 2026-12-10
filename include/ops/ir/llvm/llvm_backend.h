@@ -1,10 +1,3 @@
-/*
- * Direct LLVM IR backend for CML.
- * Builds LLVM IR from UOps using the LLVM C API, optimizes with
- * the new PassBuilder (O2), and JIT-compiles via ORC LLJIT.
- * Uses a raw float* pointer ABI (no memref descriptors).
- */
-
 #ifndef CML_OPS_IR_LLVM_BACKEND_H
 #define CML_OPS_IR_LLVM_BACKEND_H
 
@@ -42,4 +35,4 @@ int cml_llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node);
 }
 #endif
 
-#endif // CML_OPS_IR_LLVM_BACKEND_H
+#endif

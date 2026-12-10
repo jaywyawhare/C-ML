@@ -24,11 +24,9 @@ static CMLLinearProgram* make_test_program(int variant) {
         return NULL;
     }
 
-    /* LOAD v0, LOAD v1 */
     prog->ops[prog->num_ops++] = (CMLLinearOp){.kind = LINOP_LOAD, .dest_reg = 0};
     prog->ops[prog->num_ops++] = (CMLLinearOp){.kind = LINOP_LOAD, .dest_reg = 1};
 
-    /* Variant 0: ADD, Variant 1: MUL */
     UOpType uop                = (variant == 0) ? UOP_ADD : UOP_MUL;
     prog->ops[prog->num_ops++] = (CMLLinearOp){.kind          = LINOP_COMPUTE,
                                                .uop           = uop,
@@ -37,7 +35,6 @@ static CMLLinearProgram* make_test_program(int variant) {
                                                .num_srcs      = 2,
                                                .is_eliminated = false};
 
-    /* STORE v2 */
     prog->ops[prog->num_ops++] = (CMLLinearOp){.kind = LINOP_STORE, .dest_reg = 2};
     prog->next_vreg            = 3;
     return prog;
@@ -92,11 +89,9 @@ static void test_cache_hit(void) {
     CMLLinearProgram* prog = make_test_program(0);
     ASSERT(prog != NULL, "create program");
 
-    /* First compilation: miss */
     const CMLCompiledKernel* k1 = cml_runtime_compile_program(rc, prog, 1024);
     ASSERT(k1 != NULL, "first compile");
 
-    /* Second compilation: hit */
     const CMLCompiledKernel* k2 = cml_runtime_compile_program(rc, prog, 1024);
     ASSERT(k2 != NULL, "second compile");
     ASSERT(k1 == k2, "same cached entry");
@@ -153,7 +148,6 @@ static void test_clear_cache(void) {
     cml_runtime_compiler_clear_cache(rc);
     ASSERT(rc->num_cached == 0, "cache cleared");
 
-    /* Compiling again should miss */
     cml_runtime_compile_program(rc, prog, 1024);
 
     size_t hits, misses, compilations;

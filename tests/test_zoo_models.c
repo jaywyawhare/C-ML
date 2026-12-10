@@ -1,4 +1,3 @@
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -49,7 +48,6 @@ static int test_gpt2_small(void) {
 }
 
 static int test_gpt2_configs(void) {
-
     GPT2Config sm = cml_zoo_gpt2_config_small();
     GPT2Config md = cml_zoo_gpt2_config_medium();
     GPT2Config lg = cml_zoo_gpt2_config_large();
@@ -159,7 +157,6 @@ static int test_efficientnet_b0(void) {
 }
 
 static int test_efficientnet_scaling(void) {
-
     EfficientNetConfig b0_cfg = efficientnet_b0_config(1000);
     EfficientNetConfig b7_cfg = efficientnet_b7_config(1000);
 
@@ -262,7 +259,6 @@ static int test_t5_configs(void) {
 }
 
 static int test_module_double_free_safe(void) {
-
     module_free(NULL);
     return 1;
 }

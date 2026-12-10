@@ -9,9 +9,6 @@
 extern "C" {
 #endif
 
-/* grad/vjp/jacrev are reverse mode (both engines); hessian (jacrev-of-grad) and
- * jacfwd/jvp (forward_mode.h) need differentiable grads, so graph engine only. */
-
 /**
  * User function under transform: maps n input tensors to a single output.
  * @param inputs (Tensor**)
@@ -122,4 +119,4 @@ Tensor* cml_functional_call(Module* module, const StateDict* params, Tensor* inp
 }
 #endif
 
-#endif /* CML_AUTOGRAD_FUNCTIONAL_TRANSFORMS_H */
+#endif

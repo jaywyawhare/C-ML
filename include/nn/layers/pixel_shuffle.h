@@ -7,13 +7,11 @@
 extern "C" {
 #endif
 
-/* Rearranges [N, C*r^2, H, W] -> [N, C, H*r, W*r] */
 typedef struct PixelShuffle {
     Module base;
     int upscale_factor;
 } PixelShuffle;
 
-/* Rearranges [N, C, H*r, W*r] -> [N, C*r^2, H, W] (inverse of PixelShuffle) */
 typedef struct PixelUnshuffle {
     Module base;
     int downscale_factor;
@@ -35,4 +33,4 @@ Tensor* f_pixel_unshuffle(Tensor* input, int downscale_factor);
 }
 #endif
 
-#endif // CML_NN_LAYERS_PIXEL_SHUFFLE_H
+#endif

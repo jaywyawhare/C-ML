@@ -1,7 +1,3 @@
-/* HEVC intra prediction (H.265 §8.4.4.2) verified against hand-computed spec
- * results: the DC average with its luma boundary smoothing, the planar bilinear,
- * the pure vertical/horizontal copies, a positive-angle diagonal, and a
- * negative-angle mode that exercises the inverse-angle reference extension. */
 #include <stdint.h>
 #include <stdio.h>
 #include "core/hevc.h"
@@ -27,11 +23,10 @@ static int test_dc(void) {
     refs(top, left, &corner);
     if (cml_hevc_intra_predict(1, 4, top, left, corner, out) != 0)
         return 0;
-    /* dc = (4 + sum(top[0..3]) + sum(left[0..3])) >> 3 = (4+46+206)>>3 = 32 */
-    int ok = out[5] == 32 && out[10] == 32;              /* interior unfiltered */
-    ok &= out[0] == 31;                                  /* (50 + 64 + 10 + 2) >> 2 */
-    ok &= out[1] == 27 && out[2] == 27 && out[3] == 27;  /* (top[x] + 98) >> 2 */
-    ok &= out[4] == 37 && out[8] == 37 && out[12] == 37; /* (left[y] + 98) >> 2 */
+    int ok = out[5] == 32 && out[10] == 32;
+    ok &= out[0] == 31;
+    ok &= out[1] == 27 && out[2] == 27 && out[3] == 27;
+    ok &= out[4] == 37 && out[8] == 37 && out[12] == 37;
     return ok;
 }
 
@@ -59,7 +54,7 @@ static int test_planar_constant(void) {
     return 1;
 }
 
-static int test_vertical(void) { /* mode 26 copies the row above */
+static int test_vertical(void) {
     uint8_t top[8], left[8], corner, out[16];
     refs(top, left, &corner);
     if (cml_hevc_intra_predict(26, 4, top, left, corner, out) != 0)
@@ -71,7 +66,7 @@ static int test_vertical(void) { /* mode 26 copies the row above */
     return 1;
 }
 
-static int test_horizontal(void) { /* mode 10 copies the column to the left */
+static int test_horizontal(void) {
     uint8_t top[8], left[8], corner, out[16];
     refs(top, left, &corner);
     if (cml_hevc_intra_predict(10, 4, top, left, corner, out) != 0)
@@ -83,7 +78,7 @@ static int test_horizontal(void) { /* mode 10 copies the column to the left */
     return 1;
 }
 
-static int test_diagonal_34(void) { /* angle 32: pred[x][y] = top[x+y+1] */
+static int test_diagonal_34(void) {
     uint8_t top[8], left[8], corner, out[16];
     refs(top, left, &corner);
     if (cml_hevc_intra_predict(34, 4, top, left, corner, out) != 0)
@@ -95,7 +90,7 @@ static int test_diagonal_34(void) { /* angle 32: pred[x][y] = top[x+y+1] */
     return 1;
 }
 
-static int test_diagonal_2(void) { /* angle 32, horizontal class: out[i][j] = left[i+j+1] */
+static int test_diagonal_2(void) {
     uint8_t top[8], left[8], corner, out[16];
     refs(top, left, &corner);
     if (cml_hevc_intra_predict(2, 4, top, left, corner, out) != 0)
@@ -107,14 +102,14 @@ static int test_diagonal_2(void) { /* angle 32, horizontal class: out[i][j] = le
     return 1;
 }
 
-static int test_mode18_inv_angle(void) { /* angle -32: diagonal through the corner */
+static int test_mode18_inv_angle(void) {
     uint8_t top[8], left[8], corner, out[16];
     refs(top, left, &corner);
     if (cml_hevc_intra_predict(18, 4, top, left, corner, out) != 0)
         return 0;
-    int ok = out[0] == corner;       /* x==y hits p[-1][-1] */
-    ok &= out[0 * 4 + 3] == top[2];  /* x>y: top[x-y-1] */
-    ok &= out[3 * 4 + 0] == left[2]; /* x<y: left[y-x-1] via inverse angle */
+    int ok = out[0] == corner;
+    ok &= out[0 * 4 + 3] == top[2];
+    ok &= out[3 * 4 + 0] == left[2];
     return ok;
 }
 

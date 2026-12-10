@@ -84,9 +84,7 @@ void lr_scheduler_step_metric(LRScheduler* scheduler, float metric) {
 }
 
 /**
- * One-cycle schedule: warm up from max_lr/div_factor to `max_lr` over `pct_start`
- * of `total_steps`, then anneal to max_lr/final_div_factor. Non-positive
- * hyper-parameters fall back to the usual defaults.
+ * One-cycle LR schedule: warm up to max_lr over pct_start, then anneal.
  * @param optimizer (Optimizer*)
  * @param max_lr (float)
  * @param total_steps (int)

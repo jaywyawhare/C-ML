@@ -7,11 +7,6 @@
 extern "C" {
 #endif
 
-/* Evaluation metrics over already-decoded predictions. Classification metrics take
- * integer class labels in [0, num_classes); regression metrics take float vectors.
- * All are pure, deterministic and allocation-light so they are hand-verifiable. */
-
-/* Row-major num_classes x num_classes count matrix, row = true class, col = predicted. */
 typedef struct CMLConfusionMatrix {
     int num_classes;
     int* counts;
@@ -44,12 +39,10 @@ void cml_confusion_matrix_free(CMLConfusionMatrix* cm);
  */
 float cml_accuracy(const int* y_true, const int* y_pred, int n);
 
-/* Averaging for multi-class precision/recall/F1. PER_CLASS writes one value per class
- * into the caller's out[] and returns their unweighted mean. */
 typedef enum {
-    CML_AVG_MACRO,    /* unweighted mean over classes */
-    CML_AVG_MICRO,    /* global tally (equals accuracy for single-label) */
-    CML_AVG_WEIGHTED, /* mean weighted by each class's true-sample count */
+    CML_AVG_MACRO,
+    CML_AVG_MICRO,
+    CML_AVG_WEIGHTED,
     CML_AVG_PER_CLASS,
 } CMLAverage;
 
@@ -381,4 +374,4 @@ float cml_explained_variance_score(const float* y_true, const float* y_pred, int
 }
 #endif
 
-#endif /* CML_CORE_METRICS_H */
+#endif

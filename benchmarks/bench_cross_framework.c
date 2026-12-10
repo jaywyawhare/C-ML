@@ -1,16 +1,5 @@
 /**
- * Cross-framework benchmark for CML.
- * Outputs JSON so the Python driver can parse and compare.
- *
- * Benchmarks (all float32):
- *   1. GEMM: NxN matmul (N=512, 1024, 2048)
- *   2. Fused: matmul + bias + relu (same sizes)
- *   3. MLP forward: batch=64, 784->128->ReLU->10, 100 iters
- *   4. MLP training step: forward + MSE loss + backward + SGD step
- *   5. Conv2d forward: batch=8, 3x32x32 -> 16x30x30
- *
- * Set BACKEND=opencl to benchmark OpenCL GPU path.
- * Set BACKEND=metal to benchmark Metal GPU path (macOS).
+ * Cross-framework float32 benchmarks (GEMM, fused matmul, MLP, conv2d) emitting JSON; BACKEND selects the device.
  */
 #include "bench_timing.h"
 
@@ -23,7 +12,6 @@
 #include "alloc/cml_allocator.h"
 
 static DeviceType g_device = DEVICE_CPU;
-
 
 static double bench_gemm(int N) {
     int shape[]      = {N, N};
@@ -44,7 +32,6 @@ static double bench_gemm(int N) {
         cml_reset_ir_context();
     }
 
-    /* Adaptive: fewer iterations for large sizes to reduce thermal throttling */
     int iters  = N >= 2048 ? 3 : 5;
     int rounds = N >= 2048 ? 5 : 5;
     double times[5];
@@ -121,9 +108,8 @@ static double bench_mlp_forward(void) {
     cml_nn_sequential_add(model,
                           (Module*)cml_nn_linear(hid, out_f, DTYPE_FLOAT32, g_device, true));
     module_set_training((Module*)model, false);
-    cml_no_grad();  /* inference: match PyTorch's `with torch.no_grad()` */
+    cml_no_grad();
 
-    /* Warmup: populate the global graph cache (buffer pool) */
     for (int i = 0; i < 5; i++) {
         Tensor* out = cml_nn_sequential_forward(model, X);
         (void)tensor_data_ptr(out);
@@ -220,9 +206,8 @@ static double bench_conv2d(void) {
     Conv2d* conv_layer = cml_nn_conv2d(ic, oc, ksize, 1, 0, 1, true, DTYPE_FLOAT32, g_device);
     Module* conv       = (Module*)conv_layer;
     module_set_training(conv, false);
-    cml_no_grad();  /* inference: match PyTorch's `with torch.no_grad()` */
+    cml_no_grad();
 
-    /* Warmup: populate the global graph cache (buffer pool) */
     for (int i = 0; i < 5; i++) {
         Tensor* out = module_forward(conv, X);
         (void)tensor_data_ptr(out);
@@ -261,11 +246,6 @@ int main(void) {
     cml_init();
     srand(42);
 
-    /* Cool down before EVERY measured workload, not just the 2048 ones. On
-     * thermally-limited laptop CPUs a heavy bench leaves the next one running
-     * under throttle debt, which previously made fused_1024 (the 4th back-to-back
-     * heavy op) look ~2-3x slower than it is while the cooled-down 2048 case
-     * looked fine. Uniform cooldowns make the reported medians comparable. */
     cooldown_ms(150);
     double gemm_512   = bench_gemm(512);
     cooldown_ms(150);

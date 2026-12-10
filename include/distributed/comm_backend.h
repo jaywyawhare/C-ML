@@ -1,6 +1,3 @@
-/* Backend implementations use dlopen to load NCCL/MPI/Gloo at runtime,
- * allowing CML to compile without these dependencies. */
-
 #ifndef CML_COMM_BACKEND_H
 #define CML_COMM_BACKEND_H
 
@@ -30,4 +27,4 @@ const char* cml_dist_backend_name(DistBackendType type);
 }
 #endif
 
-#endif /* CML_COMM_BACKEND_H */
+#endif

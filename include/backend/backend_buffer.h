@@ -14,9 +14,9 @@ typedef struct CMLBackendBufferType* CMLBackendBufferType_t;
 typedef struct CMLBackendBuffer* CMLBackendBuffer_t;
 
 typedef enum {
-    CML_BUFFER_USAGE_ANY     = 0, // Any usage
-    CML_BUFFER_USAGE_WEIGHTS = 1, // Model weights (read-only during inference)
-    CML_BUFFER_USAGE_COMPUTE = 2, // Computation buffers (temporary)
+    CML_BUFFER_USAGE_ANY     = 0,
+    CML_BUFFER_USAGE_WEIGHTS = 1,
+    CML_BUFFER_USAGE_COMPUTE = 2,
 } CMLBufferUsage;
 
 const char* cml_backend_buffer_type_name(CMLBackendBufferType_t buft);
@@ -48,4 +48,4 @@ CMLBackendBufferType_t cml_backend_buffer_type_for_device(DeviceType device);
 }
 #endif
 
-#endif // CML_CORE_BACKEND_BUFFER_H
+#endif

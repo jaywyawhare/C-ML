@@ -32,7 +32,6 @@ static Tensor* make_tensor_1d(const float* data, int len) {
 }
 
 static bool test_dist_init_destroy(void) {
-    /* Should not be initialized yet */
     if (cml_dist_is_initialized())
         return false;
 
@@ -62,13 +61,11 @@ static bool test_dist_init_destroy(void) {
 }
 
 static bool test_dist_reinit(void) {
-    /* Init, destroy, re-init should work */
     int ret = cml_dist_init(DIST_BACKEND_GLOO, 1, 0);
     if (ret != 0)
         return false;
     cml_dist_destroy();
 
-    /* Re-init with single process (multi-process would need real peers) */
     ret = cml_dist_init(DIST_BACKEND_GLOO, 1, 0);
     if (ret != 0)
         return false;
@@ -91,7 +88,6 @@ static bool test_dist_double_init(void) {
     if (ret != 0)
         return false;
 
-    /* Double init should succeed (no-op) */
     ret = cml_dist_init(DIST_BACKEND_GLOO, 1, 0);
     if (ret != 0) {
         cml_dist_destroy();
@@ -133,7 +129,6 @@ static bool test_allreduce_single(void) {
         return false;
     }
 
-    /* Single process: SUM should be identity */
     tensor_ensure_executed(t);
     const float* result = (const float*)tensor_data_ptr(t);
     bool ok = float_eq(result[0], 1.0f) && float_eq(result[1], 2.0f) && float_eq(result[2], 3.0f);
@@ -162,7 +157,6 @@ static bool test_allreduce_avg_single(void) {
         return false;
     }
 
-    /* AVG of single process: value / 1 = value */
     tensor_ensure_executed(t);
     const float* result = (const float*)tensor_data_ptr(t);
     bool ok             = float_eq(result[0], 4.0f) && float_eq(result[1], 8.0f);
@@ -191,7 +185,6 @@ static bool test_broadcast_single(void) {
         return false;
     }
 
-    /* Single process: broadcast is identity */
     tensor_ensure_executed(t);
     const float* result = (const float*)tensor_data_ptr(t);
     bool ok             = float_eq(result[0], 5.0f) && float_eq(result[1], 10.0f);
@@ -240,7 +233,6 @@ static bool test_allgather_single(void) {
         return false;
     }
 
-    /* Single process: output[0] = input */
     tensor_ensure_executed(output);
     const float* result = (const float*)tensor_data_ptr(output);
     bool ok = float_eq(result[0], 7.0f) && float_eq(result[1], 8.0f) && float_eq(result[2], 9.0f);
@@ -278,7 +270,6 @@ static bool test_allreduce_async_single(void) {
         return false;
     }
 
-    /* Should be completed */
     if (!work->completed) {
         cml_dist_work_free(work);
         tensor_free(t);
@@ -297,7 +288,6 @@ static bool test_gloo_backend_create(void) {
     if (!ops)
         return false;
 
-    /* Verify all ops are wired */
     bool ok = ops->allreduce != NULL && ops->broadcast != NULL && ops->allgather != NULL &&
               ops->reduce_scatter != NULL && ops->barrier != NULL && ops->send != NULL &&
               ops->recv != NULL && ops->allreduce_async != NULL && ops->wait != NULL &&
@@ -308,7 +298,6 @@ static bool test_gloo_backend_create(void) {
 }
 
 static bool test_pipeline_create_free(void) {
-    /* Create a simple 2-stage pipeline with linear modules */
     Linear* l1 = nn_linear(4, 4, DTYPE_FLOAT32, DEVICE_CPU, true);
     Linear* l2 = nn_linear(4, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
     if (!l1 || !l2) {
@@ -331,7 +320,6 @@ static bool test_pipeline_create_free(void) {
         return false;
     }
 
-    /* Check defaults */
     bool ok = pipeline->num_stages == 2 && pipeline->num_micro_batches == 4;
 
     cml_pipeline_free(pipeline);
@@ -341,7 +329,6 @@ static bool test_pipeline_create_free(void) {
 }
 
 static bool test_pipeline_forward(void) {
-    /* Need distributed init for pipeline */
     int ret = cml_dist_init(DIST_BACKEND_GLOO, 1, 0);
     if (ret != 0)
         return false;
@@ -371,7 +358,6 @@ static bool test_pipeline_forward(void) {
         return false;
     }
 
-    /* Create input [4, 4] (batch=4, features=4) */
     float x_data[16];
     for (int i = 0; i < 16; i++)
         x_data[i] = (float)(i + 1) * 0.1f;
@@ -387,14 +373,12 @@ static bool test_pipeline_forward(void) {
     Tensor* output = cml_pipeline_forward(pipeline, input);
     bool ok        = output != NULL;
     if (ok) {
-        /* Output should be [4, 2] (batch=4, out_features=2) */
         ok = output->ndim == 2 && output->shape[0] == 4 && output->shape[1] == 2;
     }
 
     if (output)
         tensor_free(output);
     tensor_free(input);
-    /* A step boundary: the cached activations must survive it for the pipeline to free them. */
     cml_ir_reset_global_context();
     cml_pipeline_free(pipeline);
     module_free(m1);
@@ -490,7 +474,6 @@ static bool test_ddp_sync_gradients_single(void) {
         return false;
     }
 
-    /* Sync gradients in single-process mode should be a no-op */
     ret = cml_ddp_sync_gradients(ddp);
 
     cml_ddp_free(ddp);
@@ -506,7 +489,6 @@ static bool test_ddp_default_config(void) {
 }
 
 static bool test_allreduce_without_init(void) {
-    /* Should fail gracefully when not initialized */
     float data[] = {1.0f};
     Tensor* t    = make_tensor_1d(data, 1);
     if (!t)
@@ -514,7 +496,7 @@ static bool test_allreduce_without_init(void) {
 
     int ret = cml_dist_allreduce(t, DIST_REDUCE_SUM);
     tensor_free(t);
-    return ret != 0; /* Should fail */
+    return ret != 0;
 }
 
 static bool test_broadcast_without_init(void) {
@@ -537,7 +519,6 @@ static bool test_ddp_without_init(void) {
     CMLDataParallel* ddp = cml_ddp_create(m, NULL);
     module_free(m);
 
-    /* Should fail because distributed is not initialized */
     if (ddp) {
         cml_ddp_free(ddp);
         return false;
@@ -547,7 +528,7 @@ static bool test_ddp_without_init(void) {
 
 static bool test_pipeline_null_stages(void) {
     CMLPipelineParallel* p = cml_pipeline_create(NULL, 0, NULL);
-    return p == NULL; /* Should fail */
+    return p == NULL;
 }
 
 int main(void) {

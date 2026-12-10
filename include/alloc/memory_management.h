@@ -20,4 +20,4 @@ void cml_safe_free(void** ptr);
 void* cml_device_alloc(size_t size);
 void cml_device_free(void* ptr, DeviceType device);
 
-#endif // CML_MEMORY_MANAGEMENT_H
+#endif

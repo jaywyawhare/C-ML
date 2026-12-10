@@ -165,7 +165,7 @@ static void test_symbolic_add_no_fold(void) {
     SymExpr* c   = sym_const(5);
     SymExpr* sum = sym_add(v, c);
     ASSERT_NOT_NULL(sum);
-    ASSERT_EQ(sum->type, SYM_ADD); // Not folded since one is var
+    ASSERT_EQ(sum->type, SYM_ADD);
     sym_expr_release(v);
     sym_expr_release(c);
     sym_expr_release(sum);
@@ -212,7 +212,6 @@ static void test_bounds_mul_negative(void) {
     SymExpr* v = sym_var("x", -5, 5);
     SymExpr* c = sym_const(-2);
     SymExpr* e = sym_mul(v, c);
-    // Products: (-5)*(-2)=10, 5*(-2)=-10
     ASSERT_EQ(sym_expr_min(e), -10);
     ASSERT_EQ(sym_expr_max(e), 10);
     sym_expr_release(v);
@@ -252,8 +251,7 @@ static void test_bounds_min(void) {
     SymExpr* a = sym_var("A", 5, 20);
     SymExpr* b = sym_var("B", 10, 30);
     SymExpr* e = sym_min_expr(a, b);
-    // min's min = min(5, 10) = 5
-    // min's max = min(20, 30) = 20
+
     ASSERT_EQ(sym_expr_min(e), 5);
     ASSERT_EQ(sym_expr_max(e), 20);
     sym_expr_release(a);
@@ -267,8 +265,7 @@ static void test_bounds_max(void) {
     SymExpr* a = sym_var("A", 5, 20);
     SymExpr* b = sym_var("B", 10, 30);
     SymExpr* e = sym_max_expr(a, b);
-    // max's min = max(5, 10) = 10
-    // max's max = max(20, 30) = 30
+
     ASSERT_EQ(sym_expr_min(e), 10);
     ASSERT_EQ(sym_expr_max(e), 30);
     sym_expr_release(a);
@@ -291,7 +288,6 @@ static void test_eval_var(void) {
 
 static void test_eval_complex(void) {
     TEST(eval_complex);
-    // (N + 1) * 2
     SymExpr* n           = sym_var("N", 0, 100);
     SymExpr* one         = sym_const(1);
     SymExpr* two         = sym_const(2);
@@ -312,7 +308,6 @@ static void test_eval_complex(void) {
 
 static void test_eval_multi_var(void) {
     TEST(eval_multi_var);
-    // A + B * 2
     SymExpr* a          = sym_var("A", 0, 100);
     SymExpr* b          = sym_var("B", 0, 50);
     SymExpr* two        = sym_const(2);
@@ -422,9 +417,6 @@ static void test_simplify_mod_one(void) {
 
 static void test_simplify_bound_collapse(void) {
     TEST(simplify_bound_collapse);
-    /* n is pinned to a single value [7,7]; n*2 has interval [14,14] so the whole
-     * expression collapses to the constant 14 even though neither child is a
-     * constant node. */
     SymExpr* n   = sym_var("n", 7, 7);
     SymExpr* two = sym_const(2);
     SymExpr* e   = sym_mul(n, two);
@@ -441,7 +433,6 @@ static void test_simplify_bound_collapse(void) {
 
 static void test_simplify_nested(void) {
     TEST(simplify_nested);
-    // (x + 0) * 1 should simplify to x
     SymExpr* x    = sym_var("x", 1, 10);
     SymExpr* zero = sym_const(0);
     SymExpr* one  = sym_const(1);
@@ -510,7 +501,6 @@ static void test_shape_broadcast_concrete(void) {
 
 static void test_shape_broadcast_symbolic(void) {
     TEST(shape_broadcast_symbolic);
-    // Shape (N, 1) broadcast with (1, 5) -> (N, 5)
     SymExpr* n = sym_var("N", 1, 64);
 
     SymShape* a  = (SymShape*)calloc(1, sizeof(SymShape));
@@ -526,7 +516,7 @@ static void test_shape_broadcast_symbolic(void) {
     SymShape* c = sym_shape_broadcast(a, b);
     ASSERT_NOT_NULL(c);
     ASSERT_EQ(c->ndim, 2);
-    ASSERT_TRUE(c->dims[0].is_symbolic); // N
+    ASSERT_TRUE(c->dims[0].is_symbolic);
     ASSERT_TRUE(!c->dims[1].is_symbolic);
     ASSERT_EQ(c->dims[1].concrete, 5);
 
@@ -591,7 +581,6 @@ static void test_ref_counting(void) {
     sym_expr_release(v);
     ASSERT_EQ(v->ref_count, 1);
     sym_expr_release(v);
-    // v is freed here; no crash = pass
     PASS();
 }
 
@@ -602,7 +591,7 @@ static void test_shape_broadcast_incompatible(void) {
     SymShape* a  = sym_shape_from_concrete(a_dims, 2);
     SymShape* b  = sym_shape_from_concrete(b_dims, 2);
     SymShape* c  = sym_shape_broadcast(a, b);
-    ASSERT_TRUE(c == NULL); // Should fail - 3 vs 5 not broadcastable
+    ASSERT_TRUE(c == NULL);
     sym_shape_release(a);
     sym_shape_release(b);
     PASS();

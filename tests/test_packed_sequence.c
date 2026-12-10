@@ -1,10 +1,3 @@
-/*
- * pack_padded_sequence / pad_packed_sequence. Oracles: hand-computed batch_sizes
- * and packed length for a known ragged batch; a pack->pad round-trip that must
- * reproduce the input at valid positions; and an RNN-cell padding-invariance
- * check - driving a cell over the packed batch must equal running it per sequence
- * on the unpadded inputs, which is the whole point of packing.
- */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,7 +18,6 @@ static TensorConfig cfg = {
 
 static const int LENGTHS[B] = {4, 2, 3};
 
-/* [B,T,F] batch_first input; value(b,t,f) = 100*b + 10*t + f, padding rows zeroed. */
 static Tensor* make_input(void) {
     int sh[3] = {B, T, F};
     Tensor* t = tensor_zeros(sh, 3, &cfg);
@@ -45,12 +37,11 @@ static int test_pack_batch_sizes(void) {
         cml_reset_ir_context();
         return 0;
     }
-    int want_bs[4] = {3, 3, 2, 1};                              /* sorted lengths 4,3,2 */
-    int ok         = p->max_len == 4 && p->data->shape[0] == 9; /* sum(lengths)=9 */
+    int want_bs[4] = {3, 3, 2, 1};
+    int ok         = p->max_len == 4 && p->data->shape[0] == 9;
     for (int t = 0; t < 4 && ok; t++)
         if (p->batch_sizes[t] != want_bs[t])
             ok = 0;
-    /* sorted order is sequence 0 (len4), 2 (len3), 1 (len2). */
     ok = ok && p->sorted_indices[0] == 0 && p->sorted_indices[1] == 2 && p->sorted_indices[2] == 1;
     cml_packed_sequence_free(p);
     cml_reset_ir_context();
@@ -83,7 +74,6 @@ static int test_roundtrip(void) {
     return ok;
 }
 
-/* Extract one [1,F] row from the packed data buffer. */
 static Tensor* packed_row(const float* data, int row) {
     int sh[2] = {1, F};
     Tensor* t = tensor_zeros(sh, 2, &cfg);
@@ -101,7 +91,6 @@ static int test_rnn_padding_invariance(void) {
     CMLPackedSequence* p = cml_pack_padded_sequence(in, LENGTHS, B, true, false);
     float* pd            = (float*)tensor_data_ptr(p->data);
 
-    /* Packed run: one hidden state per sorted sequence, stepped only while active. */
     Tensor* hs[B] = {0};
     int row       = 0;
     for (int t = 0; t < p->max_len; t++)
@@ -112,8 +101,7 @@ static int test_rnn_padding_invariance(void) {
 
     int ok = 1;
     for (int pos = 0; pos < B && ok; pos++) {
-        int b = p->sorted_indices[pos];
-        /* Reference: run the same cell over sequence b's unpadded inputs. */
+        int b        = p->sorted_indices[pos];
         Tensor* href = NULL;
         for (int t = 0; t < LENGTHS[b]; t++) {
             int sh[2]  = {1, F};

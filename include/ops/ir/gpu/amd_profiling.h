@@ -39,4 +39,4 @@ void cml_amd_profile_print(const CMLAMDProfile* prof);
 }
 #endif
 
-#endif /* CML_AMD_PROFILING_H */
+#endif

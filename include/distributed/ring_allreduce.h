@@ -12,9 +12,7 @@ int cml_ring_allreduce(float* data, size_t count, int world_size, int rank, Dist
                        DistCommOps* ops, void* ctx);
 
 /**
- * Full-duplex ring step shared by the ring collectives: send @p send_t to the right neighbour
- * while concurrently receiving @p recv_t from the left (disjoint buffers, deadlock-free), with
- * a serial fallback if no thread can be spawned. @p tag pairs each send with its matching recv.
+ * Send send_t to the right neighbour while receiving recv_t from the left, matched by tag.
  * @param ops (DistCommOps*)
  * @param send_t (Tensor*)
  * @param right (int)
@@ -31,4 +29,4 @@ int cml_ring_sendrecv(DistCommOps* ops, Tensor* send_t, int right, Tensor* recv_
 }
 #endif
 
-#endif /* CML_DISTRIBUTED_RING_ALLREDUCE_H */
+#endif

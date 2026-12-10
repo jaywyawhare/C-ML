@@ -10,19 +10,18 @@ extern "C" {
 #endif
 
 typedef struct CMLColumnParallelLinear {
-    Tensor* weight; /* [out_features / tp_size, in_features] - local shard */
-    Tensor* bias;   /* [out_features / tp_size] or NULL */
+    Tensor* weight;
+    Tensor* bias;
     int in_features;
-    int out_features; /* global out_features */
+    int out_features;
     int tp_size;
     int tp_rank;
 } CMLColumnParallelLinear;
 
-/* Caller must perform an all-reduce sum across ranks after forward. */
 typedef struct CMLRowParallelLinear {
-    Tensor* weight;  /* [out_features, in_features / tp_size] - local shard */
-    Tensor* bias;    /* [out_features] or NULL (only rank 0 has bias) */
-    int in_features; /* global in_features */
+    Tensor* weight;
+    Tensor* bias;
+    int in_features;
     int out_features;
     int tp_size;
     int tp_rank;
@@ -63,9 +62,7 @@ Tensor* cml_row_parallel_forward(CMLRowParallelLinear* rp, Tensor* input);
 Tensor* cml_tp_all_reduce_sum(Tensor** partials, int num_parts);
 
 /**
- * All-gather for column-parallel outputs: concatenates each rank's partial
- * [batch, out_features/tp] along `dim` (-1 = feature dim) into the full
- * [batch, out_features] result. Rank order = array order.
+ * Concatenate each rank's column-parallel partial output along dim into the full result.
  * @param partials (Tensor**)
  * @param num_parts (int)
  * @param dim (int)
@@ -74,10 +71,8 @@ Tensor* cml_tp_all_reduce_sum(Tensor** partials, int num_parts);
 Tensor* cml_tp_all_gather(Tensor** partials, int num_parts, int dim);
 
 /**
- * Sum a row-parallel forward partial across ranks IN PLACE via the default
- * process group (real distributed collective; no-op at world_size==1). Because
- * all-reduce-sum has an identity gradient, the in-place reduction preserves
- * correct per-rank gradients for the sharded weight. Returns 0 on success.
+ * All-reduce sum a row-parallel partial in place over the default process group; return 0 on
+ * success.
  * @param partial (Tensor*)
  * @return (int)
  */
@@ -97,4 +92,4 @@ Tensor* cml_tp_shard_weight(Tensor* weight, int dim, int tp_size, int tp_rank);
 }
 #endif
 
-#endif /* CML_DISTRIBUTED_TENSOR_PARALLEL_H */
+#endif

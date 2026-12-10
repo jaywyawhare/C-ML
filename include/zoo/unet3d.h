@@ -39,4 +39,4 @@ CMLUNet3DConfig cml_zoo_unet3d_config_default(void);
 }
 #endif
 
-#endif /* CML_ZOO_UNET3D_H */
+#endif

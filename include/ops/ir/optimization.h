@@ -19,4 +19,4 @@ int cml_ir_optimize(CMLGraph_t ir);
 }
 #endif
 
-#endif // CML_OPS_IR_OPTIMIZATION_H
+#endif

@@ -1,5 +1,3 @@
-/* Real FFT and 1-D convolution/correlation, checked against NumPy
- * (np.fft.rfft/irfft, np.convolve, np.correlate) and the rfft->irfft round-trip. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"
@@ -12,7 +10,6 @@ static float at(Tensor* t, int i) {
 }
 
 static int test_rfft(void) {
-    /* np.fft.rfft([1,2,3,4]) = [10, -2+2j, -2]. */
     float s[] = {1, 2, 3, 4};
     Tensor* S = cml_tensor_1d(s, 4);
     Tensor* R = cml_rfft(S);
@@ -66,7 +63,6 @@ static int test_convolve(void) {
 }
 
 static int test_correlate(void) {
-    /* np.correlate([1,2,3],[0,1,0.5],'full') = [0.5, 2, 3.5, 3, 0]. */
     float a[] = {1, 2, 3}, b[] = {0, 1, 0.5f};
     Tensor* A     = cml_tensor_1d(a, 3);
     Tensor* B     = cml_tensor_1d(b, 3);

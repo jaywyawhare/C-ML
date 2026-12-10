@@ -1,11 +1,3 @@
-/*
- * NVIDIA userspace driver -- bypasses libcuda.so, direct ioctl to kernel driver.
- *
- * Opens /dev/nvidiactl and /dev/nvidia0 directly, uses RM ioctls for
- * resource management, GPFIFO for kernel dispatch, and semaphore polling
- * for synchronization. Reuses PTX codegen + ptxas for CUBIN compilation.
- */
-
 #ifndef CML_GPU_NV_DRIVER_H
 #define CML_GPU_NV_DRIVER_H
 
@@ -22,14 +14,12 @@ extern "C" {
 struct CMLGraph;
 typedef struct CMLGraph* CMLGraph_t;
 
-/* RM ioctl escape numbers */
 #define NV_ESC_RM_ALLOC 0x2B
 #define NV_ESC_RM_CONTROL 0x2A
 #define NV_ESC_RM_FREE 0x29
 #define NV_ESC_RM_MAP_MEMORY 0x4E
 #define NV_ESC_RM_UNMAP_MEMORY 0x4F
 
-/* RM NV class IDs */
 #define NV01_ROOT_CLIENT 0x00000041
 #define NV01_DEVICE_0 0x00000080
 #define NV20_SUBDEVICE_0 0x00002080
@@ -52,7 +42,6 @@ typedef struct CMLGraph* CMLGraph_t;
 #define HOPPER_DMA_COPY_A 0x0000C8B5
 #define BLACKWELL_DMA_COPY_A 0x0000C9B5
 
-/* RM control commands */
 #define NV2080_CTRL_CMD_GPU_GET_INFO 0x20800101
 #define NV2080_CTRL_CMD_GPU_GET_NAME_STRING 0x20800110
 #define NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST 0x00801713
@@ -60,7 +49,6 @@ typedef struct CMLGraph* CMLGraph_t;
 #define NV2080_CTRL_CMD_FB_GET_INFO 0x20801301
 #define NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES 0x90F10106
 
-/* Compute subchannel and method registers */
 #define NVC0_SUBCHANNEL_COMPUTE 1
 #define NVC0_SUBCHANNEL_COPY 4
 
@@ -92,21 +80,12 @@ typedef struct CMLGraph* CMLGraph_t;
 #define NV_SEMAPHORE_RELEASE 0x00
 #define NV_SEMAPHORE_ACQUIRE_GEQ 0x01
 
-/* GPFIFO entry encoding (NVIDIA class cl906f GP_ENTRY, Fermi+ / used by
- * Volta/Ampere GPFIFO channels):
- *   GP_ENTRY0.GET      = bits 31:2   -> va[31:2]      (byte addr, dword aligned)
- *   GP_ENTRY1.GET_HI   = bits 39:32  -> va[39:32]
- *   GP_ENTRY1.LENGTH   = bits 62:42  -> length in dwords
- * So the pushbuffer va is placed *masked* (bits 39:2), NOT shifted: the prior
- * `(va >> 2)` shifted the address by 2 into the wrong bit positions, making the
- * GPU fetch commands from the wrong address. */
 #define NV_GPFIFO_ENTRY(gpu_va, len_dwords)                                                        \
     (((uint64_t)(gpu_va) & 0xFFFFFFFFFCULL) | ((uint64_t)(len_dwords) << 42))
 
 #define NV_GPFIFO_DEFAULT_ENTRIES 64
 #define NV_GPFIFO_ENTRY_BYTES 8
 
-/* NV pushbuffer method encoding */
 #define NV_FIFO_INCR(subchan, reg, count)                                                          \
     (0x20000000U | ((unsigned)(count) << 16) | ((unsigned)(subchan) << 13) | ((unsigned)(reg) >> 2))
 #define NV_FIFO_NONINCR(subchan, reg, count)                                                       \
@@ -115,7 +94,6 @@ typedef struct CMLGraph* CMLGraph_t;
     (0x80000000U | ((unsigned)(value) << 16) | ((unsigned)(subchan) << 13) | ((unsigned)(reg) >> 2))
 #define NV_FIFO_IMM(subchan, reg, value) NV_FIFO_INLINE(subchan, reg, value)
 
-/* USERD doorbell layout */
 #define NV_USERD_GP_PUT_OFFSET 0x90
 
 typedef struct CMLNVBuffer {
@@ -218,8 +196,6 @@ void cml_nv_kernel_free(CMLNVDriver* drv, CMLNVKernel* kernel);
 int cml_nv_kernel_launch(CMLNVDriver* drv, CMLNVKernel* kernel, uint32_t grid[3], uint32_t block[3],
                          void** args, int num_args);
 
-/* Layout of the nvidia RM ioctl payloads. The real driver path and the mock
- * must agree byte-for-byte, so both read this one definition. */
 typedef struct {
     uint32_t hRoot;
     uint32_t hObjectParent;
@@ -254,12 +230,7 @@ int cml_nv_execute_graph(CMLNVDriver* drv, CMLGraph_t ir);
 struct IRNode;
 
 /**
- * PTX text for a single node, or NULL if this generator cannot emit that op.
- * Exposed so the emitted assembly can be checked without a GPU: it is otherwise
- * reachable only through cml_nv_execute_graph, which needs real hardware, and
- * that is how three separate bugs survived in it (doubled %% in the register
- * names, tanh/sigmoid/silu silently compiling to a copy, and exp/log emitting
- * ex2/lg2 -- i.e. 2**x and log2 -- instead of e**x and ln). Caller frees.
+ * PTX text for a single node, or NULL if the op is unsupported; caller frees.
  * @param node (struct IRNode*)
  * @param sm (int)
  * @return (char*)
@@ -270,4 +241,4 @@ char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm);
 }
 #endif
 
-#endif /* CML_GPU_NV_DRIVER_H */
+#endif

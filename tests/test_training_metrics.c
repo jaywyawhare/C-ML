@@ -1,5 +1,3 @@
-/* Smoke + correctness test for training_metrics.c (previously untested): create,
- * record epochs, export JSON, and read it back. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +16,6 @@ int main(void) {
         return 1;
     }
 
-    /* record a decreasing loss / increasing accuracy curve */
     for (int e = 0; e < N; e++)
         training_metrics_record_epoch(m, (size_t)e, 1.0f / (float)(e + 1), 0.5f + 0.08f * e);
 
@@ -27,7 +24,6 @@ int main(void) {
     int rc = training_metrics_export_json(m, path, NULL);
     CHECK("export_json returns success", rc == 0);
 
-    /* read the JSON back and confirm it captured a recorded value */
     FILE* f = fopen(path, "r");
     CHECK("export_json produced a file", f != NULL);
     if (f) {
@@ -39,15 +35,11 @@ int main(void) {
         buf[got]   = '\0';
         fclose(f);
         CHECK("JSON file is non-empty", sz > 0);
-        /* first epoch loss was 1.0 - the exported JSON should mention loss */
         CHECK("JSON contains a 'loss' field", strstr(buf, "loss") != NULL);
         free(buf);
         remove(path);
     }
 
-    /* ── Distribution capture ────────────────────────────────────────────
-       A known population: weights are the constant 2.0, gradients run -1..+1
-       across a linear layer, so every band has a value we can predict. */
     {
         Linear* fc = cml_nn_linear(4, 3, DTYPE_FLOAT32, DEVICE_CPU, false);
         CHECK("linear layer for distribution test", fc != NULL);
@@ -67,7 +59,6 @@ int main(void) {
                 for (size_t i = 0; i < n; i++)
                     wd[i] = 2.0f;
 
-                /* Give the parameter a gradient spanning -1..+1. */
                 int gshape[8];
                 for (int d = 0; d < w->ndim; d++)
                     gshape[d] = w->shape[d];
@@ -103,7 +94,6 @@ int main(void) {
         }
     }
 
-    /* Re-export now that distributions exist and confirm they reach the JSON. */
     {
         const char* dpath = "/tmp/cml_metrics_dist_test.json";
         remove(dpath);
@@ -126,8 +116,6 @@ int main(void) {
         }
     }
 
-    /* Distributions read each parameter in its own dtype: a half-precision buffer read
-     * as float32 overran it and summarised garbage. */
     {
         TensorConfig hcfg = {
             .dtype = DTYPE_FLOAT16, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -143,9 +131,6 @@ int main(void) {
         tensor_free(h);
     }
 
-    /* A classification loss stashes its prediction for the next backward's accuracy. One
-     * that is never backpropagated (a validation loss) must not leave that stash dangling
-     * once its tensors are freed. */
     {
         float probs[2] = {0.2f, 0.9f}, labels[2] = {0.0f, 1.0f};
         Tensor* pred = cml_tensor_1d(probs, 2);

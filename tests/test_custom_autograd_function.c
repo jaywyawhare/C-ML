@@ -8,10 +8,6 @@
 
 #define APPROX_EQ(a, b) (fabsf((a) - (b)) < 1e-3f)
 
-/* ── custom op: elementwise square, with save_for_backward ──────────────────
- * forward:  y = x^2   (saves x for the backward)
- * backward: dx = grad_out * 2x
- */
 static int g_square_saw_saved = 0;
 
 static Tensor* square_forward(CMLAutogradContext* ctx, Tensor** inputs, int n_inputs,
@@ -25,7 +21,7 @@ static Tensor* square_forward(CMLAutogradContext* ctx, Tensor** inputs, int n_in
         float v = tensor_get_float(x, i);
         tensor_set_float(out, i, v * v);
     }
-    cml_autograd_ctx_save(ctx, &x, 1); /* stash x for backward */
+    cml_autograd_ctx_save(ctx, &x, 1);
     return out;
 }
 
@@ -47,9 +43,6 @@ static void square_backward(CMLAutogradContext* ctx, Tensor* grad_output, Tensor
     grad_inputs[0] = gi;
 }
 
-/* ── custom op: out = a*b + a  (two inputs, scratch via set_data) ────────────
- * backward: da = g*(b+1), db = g*a
- */
 static Tensor* muladd_forward(CMLAutogradContext* ctx, Tensor** inputs, int n_inputs,
                               void* user_data) {
     (void)user_data;
@@ -90,10 +83,6 @@ static void muladd_backward(CMLAutogradContext* ctx, Tensor* grad_output, Tensor
     grad_inputs[1] = db;
 }
 
-/* y = square(x) then z = y * w, loss = sum(z).
- * dL/dy = w  (z = y*w, loss = Σz)   -> dL/dx = w * 2x (via custom backward)
- * dL/dw = y = x^2                    (via the built-in engine directly)
- */
 static int test_custom_square_mixed(void) {
     float x_data[] = {1.0f, 2.0f, 3.0f};
     float w_data[] = {0.5f, 1.5f, 2.0f};
@@ -129,8 +118,6 @@ static int test_custom_square_mixed(void) {
     return ok;
 }
 
-/* Finite-difference check of the custom square gradient against a scalar loss
- * L = Σ square(x). Analytic dL/dx_i = 2 x_i. */
 static int test_custom_square_finite_diff(void) {
     float x_data[] = {0.7f, -1.3f, 2.1f, 0.4f};
     const int n    = 4;
@@ -164,7 +151,6 @@ static int test_custom_square_finite_diff(void) {
     return ok;
 }
 
-/* Two-input custom op mixed with a built-in reduction. */
 static int test_custom_muladd(void) {
     float a_data[] = {2.0f, 3.0f};
     float b_data[] = {4.0f, 5.0f};
@@ -182,7 +168,6 @@ static int test_custom_muladd(void) {
     REQUIRE(a->grad && b->grad);
     int ok = 1;
     for (int i = 0; i < 2; i++) {
-        /* loss = Σ (a*b + a); dL/da = b+1, dL/db = a */
         ok &= APPROX_EQ(tensor_get_float(a->grad, i), b_data[i] + 1.0f);
         ok &= APPROX_EQ(tensor_get_float(b->grad, i), a_data[i]);
     }

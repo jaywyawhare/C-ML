@@ -43,7 +43,7 @@ int main(void) {
     optimizer_set_grad_clip_norm(opt, 1.0f);
 
     int train_seqs = n_seqs * 3 / 4;
-    if (train_seqs > 20) train_seqs = 20; /* Keep fast for demo */
+    if (train_seqs > 20) train_seqs = 20;
 
     for (int epoch = 1; epoch <= 50; epoch++) {
         float total_loss = 0;

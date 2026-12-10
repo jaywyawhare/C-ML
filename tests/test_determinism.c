@@ -1,14 +1,3 @@
-/* A fixed seed must reproduce a run exactly.
- *
- * cml_manual_seed() seeds the library's counter-based RNG (CMLRNGState), but the
- * lazy materialisers behind uop_rand_uniform/normal/int drew from libc rand(),
- * which that seed never touches. Seeding therefore had no effect on any of those
- * ops: two runs with the same seed produced different numbers, so a "seeded"
- * experiment was not reproducible. Layer initialisation already used the real
- * RNG, which is why the breakage was invisible to anything that only checked
- * weight init.
- */
-
 #include "cml.h"
 #include "test_require.h"
 #include <stdio.h>
@@ -48,8 +37,6 @@ static void check_kind(const char* name, int kind) {
         printf("  %-8s same seed produced different values (seeding has no effect)\n", name);
         failures++;
     }
-    /* A generator that ignores its seed could still pass the check above by
-     * being constant, so require different seeds to diverge. */
     checks++;
     if (identical(a, c)) {
         printf("  %-8s different seeds produced identical values\n", name);
@@ -65,7 +52,6 @@ int main(void) {
     check_kind("normal", 1);
     check_kind("randint", 2);
 
-    /* Layer init draws from the same global RNG and must also be reproducible. */
     {
         float w[2][16];
         int got[2] = {0, 0};

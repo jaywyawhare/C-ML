@@ -11,10 +11,7 @@ static DistProcessGroup* g_default_group = NULL;
 static pthread_mutex_t g_dist_mutex      = PTHREAD_MUTEX_INITIALIZER;
 
 /**
- * Create the default process group and bring up the requested backend, falling
- * back to Gloo if NCCL/MPI is unavailable. Negative @p world_size / @p rank are
- * auto-detected from WORLD_SIZE / RANK (or LOCAL_RANK). Idempotent; returns -1
- * on invalid rank/world or backend failure. Thread-safe.
+ * Initialize the default process group and backend, falling back to Gloo; return -1 on failure.
  * @param backend (DistBackendType)
  * @param world_size (int)
  * @param rank (int)
@@ -29,7 +26,6 @@ int cml_dist_init(DistBackendType backend, int world_size, int rank) {
         return 0;
     }
 
-    /* Auto-detect from environment */
     if (world_size < 0) {
         const char* ws_env = getenv("WORLD_SIZE");
         world_size         = ws_env ? atoi(ws_env) : 1;
@@ -42,9 +38,6 @@ int cml_dist_init(DistBackendType backend, int world_size, int rank) {
         rank = rank_env ? atoi(rank_env) : 0;
     }
 
-    /* Validate: an unset/garbage WORLD_SIZE (e.g. "0") would otherwise reach the
-     * averaging path as 1/world_size = inf, and a rank outside [0,world_size)
-     * corrupts every collective's peer indexing. */
     if (world_size < 1) {
         LOG_ERROR("Distributed init: invalid world_size=%d (must be >= 1)", world_size);
         pthread_mutex_unlock(&g_dist_mutex);
@@ -66,7 +59,6 @@ int cml_dist_init(DistBackendType backend, int world_size, int rank) {
     g_default_group->world_size = world_size;
     g_default_group->backend    = backend;
 
-    /* Create backend ops */
     DistCommOps* ops = NULL;
     switch (backend) {
     case DIST_BACKEND_NCCL:
@@ -101,10 +93,8 @@ int cml_dist_init(DistBackendType backend, int world_size, int rank) {
 
     g_default_group->ops = ops;
 
-    /* Store backend context on the process group */
     g_default_group->backend_ctx = ops->backend_ctx;
 
-    /* Initialize backend */
     if (ops->init) {
         int result = ops->init(ops->backend_ctx, world_size, rank);
         if (result != 0) {
@@ -234,7 +224,7 @@ int cml_dist_barrier(void) {
     if (!g_default_group || !g_default_group->initialized)
         return -1;
     if (!g_default_group->ops->barrier)
-        return 0; /* No-op if no barrier */
+        return 0;
 
     return g_default_group->ops->barrier(g_default_group->backend_ctx);
 }
@@ -272,9 +262,7 @@ int cml_dist_recv(Tensor* tensor, int src_rank, int tag) {
 }
 
 /**
- * Start a non-blocking all-reduce, returning a DistWork handle to wait on. If
- * the backend has no async path, runs synchronously and returns an
- * already-completed handle. NULL on uninitialized or allocation failure.
+ * Start a non-blocking all-reduce and return its work handle, or NULL on failure.
  * @param tensor (Tensor*)
  * @param op (DistReduceOp)
  * @return (DistWork*)
@@ -283,7 +271,6 @@ DistWork* cml_dist_allreduce_async(Tensor* tensor, DistReduceOp op) {
     if (!g_default_group || !g_default_group->initialized)
         return NULL;
     if (!g_default_group->ops->allreduce_async) {
-        /* Fall back to sync allreduce */
         int rc         = cml_dist_allreduce(tensor, op);
         DistWork* work = cml_calloc(1, sizeof(DistWork));
         if (work) {

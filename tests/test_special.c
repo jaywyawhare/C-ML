@@ -1,4 +1,3 @@
-/* Special functions (erfc, lgamma, digamma, logit), checked against scipy.special. */
 #include <math.h>
 #include <stdio.h>
 #include "cml.h"

@@ -1,8 +1,3 @@
-/*
- * LoRA: y = xW^T + (alpha/rank) * x A^T B^T
- * B is initialized to zero so the model starts from pre-trained weights.
- */
-
 #ifndef CML_NN_LORA_H
 #define CML_NN_LORA_H
 
@@ -18,11 +13,11 @@ typedef struct CMLLoRALinear {
     int out_features;
     int rank;
     float alpha;
-    float scaling;       /* alpha / rank */
-    Tensor* base_weight; /* [out_features, in_features] - not owned */
-    Tensor* lora_A;      /* [rank, in_features] */
-    Tensor* lora_B;      /* [out_features, rank] */
-    Tensor* frozen_base; /* Copy of base_weight before merge (for unmerge) */
+    float scaling;
+    Tensor* base_weight;
+    Tensor* lora_A;
+    Tensor* lora_B;
+    Tensor* frozen_base;
     bool merged;
 } CMLLoRALinear;
 
@@ -30,7 +25,7 @@ typedef struct CMLLoRAAdapter {
     char name[64];
     int rank;
     float alpha;
-    float scaling; /* alpha / rank */
+    float scaling;
     int num_layers;
     struct CMLLoRALinear** layers;
     bool merged;
@@ -85,4 +80,4 @@ int cml_lora_adapter_unmerge_all(CMLLoRAAdapter* adapter);
 }
 #endif
 
-#endif /* CML_NN_LORA_H */
+#endif

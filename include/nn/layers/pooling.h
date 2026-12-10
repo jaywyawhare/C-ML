@@ -108,4 +108,4 @@ AdaptiveMaxPool1d* nn_adaptive_maxpool1d(int output_size);
 }
 #endif
 
-#endif // CML_NN_LAYERS_POOLING_H
+#endif

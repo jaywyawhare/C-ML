@@ -80,9 +80,7 @@ void cml_logits_bias(float* logits, int n, const int* ids, const float* biases, 
 void cml_logits_suppress_tokens(float* logits, int n, const int* ids, int count);
 
 /**
- * Apply OpenAI-style additive penalties in place over the token history: subtract
- * frequency_penalty once per prior occurrence of a token and presence_penalty once per token that
- * appears at all. No-op when both penalties are zero or the history is empty.
+ * Apply frequency and presence penalties to logits in place from the token history.
  * @param logits (float*)
  * @param n (int)
  * @param history (const int*)
@@ -95,9 +93,7 @@ void cml_logits_frequency_presence_penalty(float* logits, int n, const int* hist
                                            float frequency_penalty, float presence_penalty);
 
 /**
- * Ban in place every token that would complete an n-gram already present in the history: the
- * trailing (ngram_size-1) tokens form the prefix, and any token that followed that same prefix
- * earlier is masked to -inf. Returns kept count.
+ * Mask to -inf every token that would repeat an n-gram from the history; returns kept count.
  * @param logits (float*)
  * @param n (int)
  * @param history (const int*)
@@ -109,9 +105,8 @@ int cml_logits_no_repeat_ngram(float* logits, int n, const int* history, int his
                                int ngram_size);
 
 /**
- * Locally-typical filter in place: keep the smallest set of tokens, ordered by how close their
- * surprisal is to the distribution entropy, whose cumulative softmax probability reaches typical_p;
- * mask the rest to -inf. Returns kept count.
+ * Locally typical filtering in place, masking tokens outside the typical_p set to -inf; returns
+ * kept count.
  * @param logits (float*)
  * @param n (int)
  * @param typical_p (float)
@@ -123,4 +118,4 @@ int cml_logits_typical(float* logits, int n, float typical_p);
 }
 #endif
 
-#endif /* CML_NN_SAMPLING_H */
+#endif

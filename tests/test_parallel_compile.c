@@ -3,8 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Each "compile" writes its index into a per-index slot (no shared mutation),
- * so a correct run fills every slot exactly once regardless of ordering. */
 typedef struct {
     atomic_int calls;
     int slot[256];
@@ -12,7 +10,7 @@ typedef struct {
 static int mock_compile(int index, void* user) {
     Ctx* c = (Ctx*)user;
     atomic_fetch_add(&c->calls, 1);
-    c->slot[index] = index + 1; /* non-zero marker */
+    c->slot[index] = index + 1;
     return 0;
 }
 static int fail_at_3(int index, void* user) {
@@ -43,7 +41,6 @@ int main(void) {
     ok &= pr;
     printf("parallel: %s\n", pr ? "ok" : "FAIL");
 
-    /* A failing compile is surfaced (both modes). */
     ok &= (cml_compile_kernels(n, fail_at_3, NULL, false) == 42);
     ok &= (cml_compile_kernels(n, fail_at_3, NULL, true) == 42);
     printf("error-propagation: %s\n", ok ? "ok" : "FAIL");

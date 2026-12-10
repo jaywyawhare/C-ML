@@ -15,7 +15,7 @@ int main(void) {
 
     int total = ds->num_samples;
     int train_steps = (int)(total * TRAIN_RATIO);
-    if (train_steps > 30) train_steps = 30; /* Cap for speed */
+    if (train_steps > 30) train_steps = 30;
     int test_steps = total - train_steps - 1;
     if (test_steps > 20) test_steps = 20;
     float* series = (float*)tensor_data_ptr(ds->X);

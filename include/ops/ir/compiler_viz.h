@@ -1,9 +1,3 @@
-/*
- * Hardware-level compiler visualization/debugger.
- * Visualizes IR transformations, kernel fusion decisions, register allocation,
- * and memory access patterns. Outputs to JSON for web UI consumption.
- */
-
 #ifndef CML_COMPILER_VIZ_H
 #define CML_COMPILER_VIZ_H
 
@@ -30,16 +24,16 @@ typedef struct CMLVizEvent {
     CMLVizEventType type;
     double timestamp_ms;
     char description[256];
-    char* ir_snapshot; /* JSON representation of IR at this point */
+    char* ir_snapshot;
     struct CMLVizEvent* next;
 } CMLVizEvent;
 
 typedef struct CMLCompilerViz {
     bool enabled;
-    CMLVizEvent* events; /* Linked list of events */
+    CMLVizEvent* events;
     CMLVizEvent* tail;
     int num_events;
-    char output_path[256]; /* Path for JSON output */
+    char output_path[256];
 } CMLCompilerViz;
 
 CMLCompilerViz* cml_compiler_viz_create(const char* output_path);
@@ -55,4 +49,4 @@ void cml_compiler_viz_clear(CMLCompilerViz* viz);
 }
 #endif
 
-#endif /* CML_COMPILER_VIZ_H */
+#endif

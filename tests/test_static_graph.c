@@ -1,11 +1,3 @@
-/* Zero-rebuild static graph: build a graph once, then re-run it on new input /
- * weight buffers via cml_ir_reexecute - no per-iteration rebuild (constant node
- * count), results identical to a fresh dynamic rebuild.
- *
- *  - inference : swap the input buffer, re-run, compare to a dynamic rebuild.
- *  - training  : re-run fwd+bwd each step + in-place SGD; loss converges, and it
- *                stays correct under the default TinyJit (cml_ir_reexecute
- *                bypasses TinyJit's replay). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

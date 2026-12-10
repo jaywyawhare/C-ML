@@ -1,4 +1,3 @@
-
 #include "ops/ir/intern.h"
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
@@ -208,7 +207,6 @@ uint64_t cml_intern_hash_node_ex(int op_type, int dtype, struct IRNode** inputs,
         if (inputs[i]) {
             h = fnv1a_u64(h, inputs[i]->hash);
         } else if (raw_inputs && raw_inputs[i]) {
-            /* Leaf tensor: use its pointer address to distinguish different leaves */
             h = fnv1a_u64(h, (uint64_t)(uintptr_t)raw_inputs[i]);
         } else {
             h = fnv1a_u64(h, 0);
@@ -287,7 +285,6 @@ static int entries_match_ex(struct IRNode* node, uint64_t hash, int op_type, int
         struct IRNode* b = inputs ? inputs[i] : NULL;
         if (a != b)
             return 0;
-        /* For leaf tensors (ir_node == NULL), also compare tensor identity */
         if (!a && !b) {
             Tensor* ta = (node->inputs && node->inputs[i]) ? node->inputs[i] : NULL;
             Tensor* tb = (raw_inputs) ? raw_inputs[i] : NULL;
