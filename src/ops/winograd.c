@@ -1,31 +1,16 @@
-/* Winograd convolution: F(2x2,3x3) and F(4x4,3x3) variants.
- * F(2x2,3x3): 4x4 tiles -> 2x2 output (~2.25x speedup).
- * F(4x4,3x3): 6x6 tiles -> 4x4 output (~4x speedup).
- * Ref: Lavin & Gray, "Fast Algorithms for Convolutional Neural Networks" */
-
 #include "ops/winograd.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include "alloc/cml_allocator.h"
 
-/* Static transform matrices for F(2x2, 3x3)
- * tile_size = 4, output_tile = 2, kernel = 3 */
-
-/* G: weight transform matrix (4x3) */
 static const float G_2x2[4][3] = {
     {1.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, {0.5f, -0.5f, 0.5f}, {0.0f, 0.0f, 1.0f}};
 
-/* B^T: input transform matrix (4x4) */
 static const float BT_2x2[4][4] = {{1, 0, -1, 0}, {0, 1, 1, 0}, {0, -1, 1, 0}, {0, 1, 0, -1}};
 
-/* A^T: output transform matrix (2x4) */
 static const float AT_2x2[2][4] = {{1, 1, 1, 0}, {0, 1, -1, -1}};
 
-/* Static transform matrices for F(4x4, 3x3)
- * tile_size = 6, output_tile = 4, kernel = 3 */
-
-/* G: weight transform matrix (6x3) */
 static const float G_4x4[6][3] = {{1.0f / 4.0f, 0.0f, 0.0f},
                                   {-1.0f / 6.0f, -1.0f / 6.0f, -1.0f / 6.0f},
                                   {-1.0f / 6.0f, 1.0f / 6.0f, -1.0f / 6.0f},
@@ -33,11 +18,9 @@ static const float G_4x4[6][3] = {{1.0f / 4.0f, 0.0f, 0.0f},
                                   {1.0f / 24.0f, -1.0f / 12.0f, 1.0f / 6.0f},
                                   {0.0f, 0.0f, 1.0f}};
 
-/* B^T: input transform matrix (6x6) */
 static const float BT_4x4[6][6] = {{4, 0, -5, 0, 1, 0},  {0, -4, -4, 1, 1, 0}, {0, 4, -4, -1, 1, 0},
                                    {0, -2, -1, 2, 1, 0}, {0, 2, -1, -2, 1, 0}, {0, 4, 0, -5, 0, 1}};
 
-/* A^T: output transform matrix (4x6) */
 static const float AT_4x4[4][6] = {
     {1, 1, 1, 1, 1, 0}, {0, 1, -1, 2, -2, 0}, {0, 1, 1, 4, 4, 0}, {0, 1, -1, 8, -8, 1}};
 
@@ -218,12 +201,7 @@ bool winograd_applicable(int kernel_h, int kernel_w, int stride_h, int stride_w,
  * @return (WinogradConfig)
  */
 /**
- * Cost heuristic for Winograd vs direct conv on a given shape. F(2,3) needs ~16
- * multiplies per 2x2 output tile vs 36 for direct, a 2.25x arithmetic win, but
- * pays input/weight/output transforms whose cost scales with channels. It wins
- * once there is enough work to amortise those transforms: at least a few
- * channels each way, a spatial size that yields several tiles, and total
- * arithmetic past a floor. Tiny or thin convs fall back to direct.
+ * Return true when Winograd F(2,3) should beat direct convolution for this shape.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param height (int)
@@ -232,20 +210,17 @@ bool winograd_applicable(int kernel_h, int kernel_w, int stride_h, int stride_w,
  */
 bool winograd_beneficial(int in_channels, int out_channels, int height, int width) {
     if (in_channels < 4 || out_channels < 4)
-        return false; /* too few channels to amortise the weight transform */
+        return false;
     if (height < 4 || width < 4)
-        return false; /* fewer than a tile's worth of spatial work */
+        return false;
     long work = (long)in_channels * out_channels * height * width;
-    return work >= 4096; /* enough total arithmetic to beat the transform cost */
+    return work >= 4096;
 }
 
 WinogradConfig winograd_select_variant(int height, int width) {
     WinogradConfig cfg;
     cfg.kernel_size = 3;
 
-    /* For small spatial dimensions (h <= 8 or w <= 8) use F(2x2,3x3).
-     * Otherwise use F(4x4,3x3) which amortises transform overhead
-     * across larger output tiles. */
     if (height <= 8 || width <= 8) {
         cfg.variant     = WINOGRAD_F2x2_3x3;
         cfg.tile_size   = 4;
@@ -272,18 +247,18 @@ int winograd_transform_weight(const float* weight, int out_channels, int in_chan
     if (!weight || !config || !transformed)
         return -1;
 
-    int ts = config->tile_size;   /* 4 or 6 */
-    int ks = config->kernel_size; /* 3      */
+    int ts = config->tile_size;
+    int ks = config->kernel_size;
 
     float G_flat[6 * 3];
     float GT_flat[3 * 6];
 
     if (config->variant == WINOGRAD_F2x2_3x3) {
         flatten_G(&G_2x2[0][0], G_flat, 4, 3);
-        mat_transpose(G_flat, GT_flat, 4, 3); /* GT is 3x4 */
+        mat_transpose(G_flat, GT_flat, 4, 3);
     } else {
         flatten_G(&G_4x4[0][0], G_flat, 6, 3);
-        mat_transpose(G_flat, GT_flat, 6, 3); /* GT is 3x6 */
+        mat_transpose(G_flat, GT_flat, 6, 3);
     }
 
     float tmp[6 * 3];
@@ -293,7 +268,6 @@ int winograd_transform_weight(const float* weight, int out_channels, int in_chan
             const float* g = weight + ((size_t)oc * in_channels + ic) * ks * ks;
             float* U       = transformed + ((size_t)oc * in_channels + ic) * ts * ts;
 
-            /* U = G * g * G^T */
             mat_mul_triple(G_flat, g, GT_flat, U, ts, ks, ks, ts, tmp);
         }
     }
@@ -302,9 +276,8 @@ int winograd_transform_weight(const float* weight, int out_channels, int in_chan
 }
 
 /**
- * Full grouped Winograd conv2d: transforms weights and input tiles, does the element-wise
- * product in the transform domain, inverse-transforms, adds bias, and writes `output`.
- * Returns 0 on success or -1 on bad args / allocation failure.
+ * Grouped Winograd conv2d with bias into output; 0 on success, -1 on bad args or allocation
+ * failure.
  * @param input (const float*)
  * @param weight (const float*)
  * @param bias (const float*)
@@ -330,9 +303,9 @@ int winograd_conv2d(const float* input, const float* weight, const float* bias, 
     if (in_channels % groups != 0 || out_channels % groups != 0)
         return -1;
 
-    int ts       = config->tile_size;   /* 4 or 6 */
-    int out_tile = config->output_tile; /* 2 or 4 */
-    int ks       = config->kernel_size; /* 3      */
+    int ts       = config->tile_size;
+    int out_tile = config->output_tile;
+    int ks       = config->kernel_size;
 
     int out_h = height + 2 * padding_h - ks + 1;
     int out_w = width + 2 * padding_w - ks + 1;
@@ -368,10 +341,9 @@ int winograd_conv2d(const float* input, const float* weight, const float* bias, 
             for (int oc_g = 0; oc_g < out_channels_per_group; oc_g++) {
                 int oc = g * out_channels_per_group + oc_g;
                 for (int ic_g = 0; ic_g < in_channels_per_group; ic_g++) {
-                    int ic = g * in_channels_per_group + ic_g;
-
-                    const float* kern = weight + ((size_t)oc * in_channels + ic) * ks * ks;
-                    float* u_ptr      = U + ((size_t)oc * in_channels_per_group + ic_g) * ts * ts;
+                    const float* kern =
+                        weight + ((size_t)oc * in_channels_per_group + ic_g) * ks * ks;
+                    float* u_ptr = U + ((size_t)oc * in_channels_per_group + ic_g) * ts * ts;
 
                     mat_mul_triple(G_flat, kern, GT_flat, u_ptr, ts, ks, ks, ts, tmp_w);
                 }

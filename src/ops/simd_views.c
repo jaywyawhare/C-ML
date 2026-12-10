@@ -1,11 +1,3 @@
-/*
- * Portable view operations: transpose, gather/scatter, strided copy, permute.
- *
- * The hand-rolled 4x4/8x8 SSE/AVX transpose micro-kernels, AVX2 gather, and
- * vector copy/fill intrinsics were removed.  These cache-blocked scalar loops
- * auto-vectorize at -O3; the JIT backend emits shape-specialized permute/gather
- * kernels for the compiled path.
- */
 #include "ops/simd_views.h"
 #include <string.h>
 #include <stdlib.h>
@@ -27,7 +19,7 @@ void simd_transpose_2d_f32(const float* src, float* dst, int rows, int cols) {
             int j_end = (j + BLOCK < cols) ? j + BLOCK : cols;
             for (int ii = i; ii < i_end; ii++)
                 for (int jj = j; jj < j_end; jj++)
-                    dst[jj * rows + ii] = src[ii * cols + jj];
+                    dst[(size_t)jj * rows + ii] = src[(size_t)ii * cols + jj];
         }
     }
 }
@@ -41,9 +33,9 @@ void simd_transpose_2d_f32(const float* src, float* dst, int rows, int cols) {
 void simd_transpose_inplace_f32(float* data, int n) {
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++) {
-            float tmp       = data[i * n + j];
-            data[i * n + j] = data[j * n + i];
-            data[j * n + i] = tmp;
+            float tmp               = data[(size_t)i * n + j];
+            data[(size_t)i * n + j] = data[(size_t)j * n + i];
+            data[(size_t)j * n + i] = tmp;
         }
 }
 
@@ -183,12 +175,27 @@ void simd_broadcast_copy_f32(const float* src, size_t src_n, float* dst, size_t 
  */
 void simd_permute_nd_f32(const float* src, float* dst, const int* shape, const size_t* strides,
                          const int* perm, int ndim, size_t numel) {
-    int* dst_shape      = (int*)cml_malloc(ndim * sizeof(int));
-    size_t* dst_strides = (size_t*)cml_malloc(ndim * sizeof(size_t));
-    if (!dst_shape || !dst_strides) {
+    if (ndim <= 0) {
+        if (numel > 0)
+            dst[0] = src[0];
+        return;
+    }
+    int* dst_shape      = (int*)cml_malloc((size_t)ndim * sizeof(int));
+    size_t* dst_strides = (size_t*)cml_malloc((size_t)ndim * sizeof(size_t));
+    int* coords         = (int*)cml_calloc((size_t)ndim, sizeof(int));
+    if (!dst_shape || !dst_strides || !coords) {
         cml_free(dst_shape);
         cml_free(dst_strides);
-        memcpy(dst, src, numel * sizeof(float));
+        cml_free(coords);
+        for (size_t idx = 0; idx < numel; idx++) {
+            size_t rem = idx, src_offset = 0;
+            for (int d = ndim - 1; d >= 0; d--) {
+                size_t extent = (size_t)shape[perm[d]];
+                src_offset += (rem % extent) * strides[perm[d]];
+                rem /= extent;
+            }
+            dst[idx] = src[src_offset];
+        }
         return;
     }
 
@@ -199,22 +206,14 @@ void simd_permute_nd_f32(const float* src, float* dst, const int* shape, const s
     for (int i = ndim - 2; i >= 0; i--)
         dst_strides[i] = dst_strides[i + 1] * dst_shape[i + 1];
 
-    int* coords = (int*)cml_calloc(ndim, sizeof(int));
-    if (!coords) {
-        cml_free(dst_shape);
-        cml_free(dst_strides);
-        memcpy(dst, src, numel * sizeof(float));
-        return;
-    }
-
     for (size_t idx = 0; idx < numel; idx++) {
         size_t src_offset = 0;
         for (int d = 0; d < ndim; d++)
-            src_offset += coords[d] * strides[d];
+            src_offset += (size_t)coords[d] * strides[d];
 
         size_t dst_offset = 0;
         for (int d = 0; d < ndim; d++)
-            dst_offset += coords[perm[d]] * dst_strides[d];
+            dst_offset += (size_t)coords[perm[d]] * dst_strides[d];
 
         dst[dst_offset] = src[src_offset];
 

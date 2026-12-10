@@ -1,16 +1,3 @@
-/*
- * Micro-Operations (UOps) - Minimal set of fundamental operations
- *
- * C-ML provides a minimal set of uops that can be composed to build
- * complex operations.
- *
- * Philosophy:
- * - Minimal set of fundamental operations
- * - High-level layers built from uops
- * - IR generation for different accelerators
- * - Direct uops access for researchers
- */
-
 #ifndef CML_CORE_UOPS_H
 #define CML_CORE_UOPS_H
 
@@ -22,289 +9,199 @@ extern "C" {
 #endif
 
 typedef enum {
-    // Elementwise Binary Ops
-    UOP_ADD = 0, // a + b
-    UOP_SUB,     // a - b
-    UOP_MUL,     // a * b
-    UOP_DIV,     // a / b
-    UOP_MAX,     // max(a, b)
-    UOP_CMPLT,   // a < b (returns 0 or 1)
+    CML_UOP_KIND_UNARY,
+    CML_UOP_KIND_BINARY,
+    CML_UOP_KIND_TERNARY,
+    CML_UOP_KIND_REDUCE,
+    CML_UOP_KIND_MOVEMENT,
+    CML_UOP_KIND_CREATION,
+    CML_UOP_KIND_COMPOSITE,
+    CML_UOP_KIND_OTHER,
+} CMLUOpKind;
 
-    // Elementwise Unary Ops
-    UOP_NEG,     // -a
-    UOP_EXP,     // exp(a)
-    UOP_LOG,     // log(a)
-    UOP_SQRT,    // sqrt(a)
-    UOP_RECIP,   // 1 / a
-    UOP_ABS,     // |a|
-    UOP_SIN,     // sin(a)
-    UOP_COS,     // cos(a)
-    UOP_TAN,     // tan(a)
-    UOP_TANH,    // tanh(a)
-    UOP_SIGMOID, // sigmoid(a)
-    UOP_POW,     // a ^ b
+#define CML_UOP_LIST(X)                                                                            \
+    X(ADD, "ADD", BINARY, 2)                                                                       \
+    X(SUB, "SUB", BINARY, 2)                                                                       \
+    X(MUL, "MUL", BINARY, 2)                                                                       \
+    X(DIV, "DIV", BINARY, 2)                                                                       \
+    X(MAX, "MAX", BINARY, 2)                                                                       \
+    X(CMPLT, "CMPLT", BINARY, 2)                                                                   \
+    X(NEG, "NEG", UNARY, 1)                                                                        \
+    X(EXP, "EXP", UNARY, 1)                                                                        \
+    X(LOG, "LOG", UNARY, 1)                                                                        \
+    X(SQRT, "SQRT", UNARY, 1)                                                                      \
+    X(RECIP, "RECIP", UNARY, 1)                                                                    \
+    X(ABS, "ABS", UNARY, 1)                                                                        \
+    X(SIN, "SIN", UNARY, 1)                                                                        \
+    X(COS, "COS", UNARY, 1)                                                                        \
+    X(TAN, "TAN", UNARY, 1)                                                                        \
+    X(TANH, "TANH", UNARY, 1)                                                                      \
+    X(SIGMOID, "SIGMOID", UNARY, 1)                                                                \
+    X(POW, "POW", BINARY, 2)                                                                       \
+    X(SUM, "SUM", REDUCE, 1)                                                                       \
+    X(MAX_REDUCE, "MAX_REDUCE", REDUCE, 1)                                                         \
+    X(MEAN, "MEAN", REDUCE, 1)                                                                     \
+    X(RESHAPE, "RESHAPE", MOVEMENT, 1)                                                             \
+    X(PERMUTE, "PERMUTE", MOVEMENT, 1)                                                             \
+    X(EXPAND, "EXPAND", MOVEMENT, 1)                                                               \
+    X(STRIDE, "STRIDE", MOVEMENT, 1)                                                               \
+    X(SLICE, "SLICE", MOVEMENT, 1)                                                                 \
+    X(SIGN, "SIGN", UNARY, 1)                                                                      \
+    X(FLOOR, "FLOOR", UNARY, 1)                                                                    \
+    X(CEIL, "CEIL", UNARY, 1)                                                                      \
+    X(ROUND, "ROUND", UNARY, 1)                                                                    \
+    X(LOG2, "LOG2", UNARY, 1)                                                                      \
+    X(EXP2, "EXP2", UNARY, 1)                                                                      \
+    X(ASIN, "ASIN", UNARY, 1)                                                                      \
+    X(ACOS, "ACOS", UNARY, 1)                                                                      \
+    X(ATAN, "ATAN", UNARY, 1)                                                                      \
+    X(SQUARE, "SQUARE", UNARY, 1)                                                                  \
+    X(RSQRT, "RSQRT", UNARY, 1)                                                                    \
+    X(ERF, "ERF", UNARY, 1)                                                                        \
+    X(CLAMP, "CLAMP", UNARY, 1)                                                                    \
+    X(PROD, "PROD", REDUCE, 1)                                                                     \
+    X(ARGMAX, "ARGMAX", REDUCE, 1)                                                                 \
+    X(ARGMIN, "ARGMIN", REDUCE, 1)                                                                 \
+    X(CUMSUM, "CUMSUM", OTHER, 1)                                                                  \
+    X(MATMUL, "MATMUL", COMPOSITE, 2)                                                              \
+    X(CONV2D, "CONV2D", COMPOSITE, -1)                                                             \
+    X(WHERE, "WHERE", TERNARY, 3)                                                                  \
+    X(FILL, "FILL", CREATION, 0)                                                                   \
+    X(GATHER, "GATHER", OTHER, 2)                                                                  \
+    X(TRIU, "TRIU", OTHER, 1)                                                                      \
+    X(TRIL, "TRIL", OTHER, 1)                                                                      \
+    X(PAD, "PAD", OTHER, 1)                                                                        \
+    X(SORT, "SORT", OTHER, 1)                                                                      \
+    X(ARGSORT, "ARGSORT", OTHER, 1)                                                                \
+    X(TOPK, "TOPK", OTHER, 1)                                                                      \
+    X(CUMPROD, "CUMPROD", OTHER, 1)                                                                \
+    X(BITWISE_AND, "BITWISE_AND", BINARY, 2)                                                       \
+    X(BITWISE_OR, "BITWISE_OR", BINARY, 2)                                                         \
+    X(BITWISE_XOR, "BITWISE_XOR", BINARY, 2)                                                       \
+    X(BITWISE_NOT, "BITWISE_NOT", UNARY, 1)                                                        \
+    X(NONZERO, "NONZERO", OTHER, 1)                                                                \
+    X(MASKED_FILL, "MASKED_FILL", OTHER, 2)                                                        \
+    X(LOG10, "LOG10", UNARY, 1)                                                                    \
+    X(SINH, "SINH", UNARY, 1)                                                                      \
+    X(COSH, "COSH", UNARY, 1)                                                                      \
+    X(ASINH, "ASINH", UNARY, 1)                                                                    \
+    X(ACOSH, "ACOSH", UNARY, 1)                                                                    \
+    X(ATANH, "ATANH", UNARY, 1)                                                                    \
+    X(TRUNC, "TRUNC", UNARY, 1)                                                                    \
+    X(ISINF, "ISINF", UNARY, 1)                                                                    \
+    X(ISNAN, "ISNAN", UNARY, 1)                                                                    \
+    X(ISFINITE, "ISFINITE", UNARY, 1)                                                              \
+    X(LOGICAL_NOT, "LOGICAL_NOT", UNARY, 1)                                                        \
+    X(IDIV, "IDIV", BINARY, 2)                                                                     \
+    X(MOD, "MOD", BINARY, 2)                                                                       \
+    X(MINIMUM, "MINIMUM", BINARY, 2)                                                               \
+    X(COPYSIGN, "COPYSIGN", BINARY, 2)                                                             \
+    X(LOGADDEXP, "LOGADDEXP", BINARY, 2)                                                           \
+    X(LSHIFT, "LSHIFT", BINARY, 2)                                                                 \
+    X(RSHIFT, "RSHIFT", BINARY, 2)                                                                 \
+    X(LOGICAL_AND, "LOGICAL_AND", BINARY, 2)                                                       \
+    X(LOGICAL_OR, "LOGICAL_OR", BINARY, 2)                                                         \
+    X(CMPEQ, "CMPEQ", BINARY, 2)                                                                   \
+    X(CMPNE, "CMPNE", BINARY, 2)                                                                   \
+    X(CMPLE, "CMPLE", BINARY, 2)                                                                   \
+    X(CMPGT, "CMPGT", BINARY, 2)                                                                   \
+    X(CMPGE, "CMPGE", BINARY, 2)                                                                   \
+    X(MIN_REDUCE, "MIN_REDUCE", REDUCE, 1)                                                         \
+    X(VAR, "VAR", REDUCE, 1)                                                                       \
+    X(STD, "STD", REDUCE, 1)                                                                       \
+    X(ANY, "ANY", REDUCE, 1)                                                                       \
+    X(ALL, "ALL", REDUCE, 1)                                                                       \
+    X(LOGSUMEXP, "LOGSUMEXP", REDUCE, 1)                                                           \
+    X(CUMMAX, "CUMMAX", OTHER, 1)                                                                  \
+    X(CUMMIN, "CUMMIN", OTHER, 1)                                                                  \
+    X(CAT, "CAT", MOVEMENT, -1)                                                                    \
+    X(STACK, "STACK", MOVEMENT, -1)                                                                \
+    X(SCATTER, "SCATTER", OTHER, 3)                                                                \
+    X(ROLL, "ROLL", OTHER, 1)                                                                      \
+    X(FLATTEN, "FLATTEN", MOVEMENT, 1)                                                             \
+    X(UNFLATTEN, "UNFLATTEN", MOVEMENT, 1)                                                         \
+    X(DIAG, "DIAG", OTHER, 1)                                                                      \
+    X(ONE_HOT, "ONE_HOT", OTHER, 1)                                                                \
+    X(ERFC, "ERFC", UNARY, 1)                                                                      \
+    X(LOGCUMSUMEXP, "LOGCUMSUMEXP", OTHER, 1)                                                      \
+    X(LERP, "LERP", TERNARY, 3)                                                                    \
+    X(TILE, "TILE", OTHER, 1)                                                                      \
+    X(REPEAT_INTERLEAVE, "REPEAT_INTERLEAVE", OTHER, 1)                                            \
+    X(TRACE, "TRACE", OTHER, 1)                                                                    \
+    X(SHRINK, "SHRINK", MOVEMENT, 1)                                                               \
+    X(RELU, "RELU", UNARY, 1)                                                                      \
+    X(RELU6, "RELU6", UNARY, 1)                                                                    \
+    X(HARD_SIGMOID, "HARD_SIGMOID", UNARY, 1)                                                      \
+    X(HARD_TANH, "HARD_TANH", UNARY, 1)                                                            \
+    X(CELU, "CELU", UNARY, 1)                                                                      \
+    X(QUICK_GELU, "QUICK_GELU", UNARY, 1)                                                          \
+    X(SOFTPLUS, "SOFTPLUS", UNARY, 1)                                                              \
+    X(SOFTSIGN, "SOFTSIGN", UNARY, 1)                                                              \
+    X(LOGSIGMOID, "LOGSIGMOID", UNARY, 1)                                                          \
+    X(UNFOLD, "UNFOLD", COMPOSITE, 1)                                                              \
+    X(ELU, "ELU", UNARY, 1)                                                                        \
+    X(SELU, "SELU", UNARY, 1)                                                                      \
+    X(GELU, "GELU", UNARY, 1)                                                                      \
+    X(LEAKY_RELU, "LEAKY_RELU", UNARY, 1)                                                          \
+    X(MISH, "MISH", UNARY, 1)                                                                      \
+    X(SILU, "SILU", UNARY, 1)                                                                      \
+    X(HARDSWISH, "HARDSWISH", UNARY, 1)                                                            \
+    X(MASKED_SELECT, "MASKED_SELECT", OTHER, 2)                                                    \
+    X(SPLIT, "SPLIT", OTHER, 1)                                                                    \
+    X(CHUNK, "CHUNK", OTHER, 1)                                                                    \
+    X(MESHGRID, "MESHGRID", OTHER, -1)                                                             \
+    X(DIAGONAL, "DIAGONAL", OTHER, 1)                                                              \
+    X(LINEAR, "LINEAR", COMPOSITE, -1)                                                             \
+    X(MAXPOOL2D, "MAXPOOL2D", COMPOSITE, 1)                                                        \
+    X(AVGPOOL2D, "AVGPOOL2D", COMPOSITE, 1)                                                        \
+    X(CONV3D, "CONV3D", COMPOSITE, -1)                                                             \
+    X(CONV_TRANSPOSE2D, "CONV_TRANSPOSE2D", COMPOSITE, -1)                                         \
+    X(CONV_TRANSPOSE3D, "CONV_TRANSPOSE3D", COMPOSITE, -1)                                         \
+    X(CONST, "CONST", CREATION, 0)                                                                 \
+    X(RAND_UNIFORM, "RAND_UNIFORM", CREATION, 0)                                                   \
+    X(RAND_NORMAL, "RAND_NORMAL", CREATION, 0)                                                     \
+    X(ARANGE_OP, "ARANGE_OP", CREATION, 0)                                                         \
+    X(EYE_OP, "EYE_OP", CREATION, 0)                                                               \
+    X(RAND_INT, "RAND_INT", CREATION, 0)                                                           \
+    X(ALLOC, "ALLOC", CREATION, 0)                                                                 \
+    X(SGD_STEP, "SGD_STEP", COMPOSITE, -1)                                                         \
+    X(ADAM_STEP, "ADAM_STEP", COMPOSITE, -1)                                                       \
+    X(FOLD, "FOLD", COMPOSITE, 1)                                                                  \
+    X(SCATTER_ADD, "SCATTER_ADD", OTHER, 2)                                                        \
+    X(FUSED_ELEMENTWISE, "FUSED_ELEMENTWISE", COMPOSITE, -1)                                       \
+    X(IM2COL, "IM2COL", COMPOSITE, 1)                                                              \
+    X(COL2IM, "COL2IM", COMPOSITE, 1)                                                              \
+    X(SPMM, "SPMM", COMPOSITE, 5)                                                                  \
+    X(FLIP, "FLIP", OTHER, 1)                                                                      \
+    X(GRU_CELL, "GRU_CELL", COMPOSITE, 3)                                                          \
+    X(GRU_CELL_BWD, "GRU_CELL_BWD", COMPOSITE, 4)                                                  \
+    X(LSTM_CELL, "LSTM_CELL", COMPOSITE, 2)                                                        \
+    X(LSTM_CELL_BWD, "LSTM_CELL_BWD", COMPOSITE, 3)                                                \
+    X(RNN_CELL, "RNN_CELL", COMPOSITE, 2)                                                          \
+    X(RNN_CELL_BWD, "RNN_CELL_BWD", COMPOSITE, 2)                                                  \
+    X(LAYERNORM, "LAYERNORM", COMPOSITE, -1)                                                       \
+    X(LAYERNORM_BWD, "LAYERNORM_BWD", COMPOSITE, -1)                                               \
+    X(RMSNORM, "RMSNORM", COMPOSITE, 2)                                                            \
+    X(RMSNORM_BWD, "RMSNORM_BWD", COMPOSITE, 3)                                                    \
+    X(SOFTMAX, "SOFTMAX", COMPOSITE, 1)                                                            \
+    X(SOFTMAX_BWD, "SOFTMAX_BWD", COMPOSITE, 2)                                                    \
+    X(LOG_SOFTMAX, "LOG_SOFTMAX", COMPOSITE, 1)                                                    \
+    X(LOG_SOFTMAX_BWD, "LOG_SOFTMAX_BWD", COMPOSITE, 2)                                            \
+    X(SDPA, "SDPA", COMPOSITE, -1)
 
-    // Reduction Ops
-    UOP_SUM,        // sum along dimension(s)
-    UOP_MAX_REDUCE, // max along dimension(s)
-    UOP_MEAN,       // mean along dimension(s)
+#define CML_UOP_ENUM_ENTRY(e, name, kind, arity) UOP_##e,
+typedef enum { CML_UOP_LIST(CML_UOP_ENUM_ENTRY) UOP_COUNT } UOpType;
+#undef CML_UOP_ENUM_ENTRY
 
-    // Movement Ops (views, no data copy)
-    UOP_RESHAPE, // reshape (view)
-    UOP_PERMUTE, // permute dimensions (view)
-    UOP_EXPAND,  // broadcast to shape (view)
-    UOP_STRIDE,  // change stride (view)
-    UOP_SLICE,   // slice tensor (view)
-
-    // Additional Unary Ops
-    UOP_SIGN,   // sign(a): -1, 0, or 1
-    UOP_FLOOR,  // floor(a)
-    UOP_CEIL,   // ceil(a)
-    UOP_ROUND,  // round(a)
-    UOP_LOG2,   // log2(a)
-    UOP_EXP2,   // 2^a
-    UOP_ASIN,   // asin(a)
-    UOP_ACOS,   // acos(a)
-    UOP_ATAN,   // atan(a)
-    UOP_SQUARE, // a * a
-    UOP_RSQRT,  // 1 / sqrt(a)
-    UOP_ERF,    // erf(a)
-    UOP_CLAMP,  // clamp(a, min, max)
-
-    // Additional Reduction Ops
-    UOP_PROD,   // product along dimension(s)
-    UOP_ARGMAX, // argmax along dimension
-    UOP_ARGMIN, // argmin along dimension
-    UOP_CUMSUM, // cumulative sum along dimension
-
-    // Special Ops
-    UOP_MATMUL, // matrix multiplication
-    UOP_CONV2D, // 2D convolution
-    UOP_WHERE,  // conditional: where(cond, a, b)
-    UOP_FILL,   // fill tensor with constant value
-    UOP_GATHER, // gather elements by index: out[i] = input[i, indices[i]]
-    UOP_TRIU,   // upper triangular
-    UOP_TRIL,   // lower triangular
-    UOP_PAD,    // pad tensor
-
-    // Sorting Ops
-    UOP_SORT,    // sort along dimension
-    UOP_ARGSORT, // indices that would sort
-    UOP_TOPK,    // top-k elements along dimension
-
-    // Cumulative Ops
-    UOP_CUMPROD, // cumulative product along dimension
-
-    // Bitwise Ops
-    UOP_BITWISE_AND,
-    UOP_BITWISE_OR,
-    UOP_BITWISE_XOR,
-    UOP_BITWISE_NOT,
-
-    // Masking Ops
-    UOP_NONZERO,     // indices of non-zero elements
-    UOP_MASKED_FILL, // fill where mask is true
-
-    // Additional Unary Ops
-    UOP_LOG10,       // log10(a)
-    UOP_SINH,        // sinh(a)
-    UOP_COSH,        // cosh(a)
-    UOP_ASINH,       // asinh(a)
-    UOP_ACOSH,       // acosh(a)
-    UOP_ATANH,       // atanh(a)
-    UOP_TRUNC,       // truncate to integer
-    UOP_ISINF,       // test for infinity (returns 0 or 1)
-    UOP_ISNAN,       // test for NaN (returns 0 or 1)
-    UOP_ISFINITE,    // test for finite (returns 0 or 1)
-    UOP_LOGICAL_NOT, // logical NOT (returns 0 or 1)
-
-    // Additional Binary Ops
-    UOP_IDIV, // integer division: floor(a / b)
-    /* NOTE: fmod semantics (sign follows the dividend), pinned by an explicit
-     * expectation table in tests/test_numerical_ops.c. This does NOT pair with
-     * UOP_IDIV's floor division: a == b*idiv(a,b) + mod(a,b) fails whenever the
-     * operand signs differ (e.g. a=-7, b=2 gives -4 and -1, reconstructing -9).
-     * numpy resolves this by pairing floor_divide with remainder and keeping
-     * fmod separate; this op set has only one of each, so the two conventions
-     * are mixed. Changing either is a user-visible semantic decision. */
-    UOP_MOD,         // modulo: a % b (fmodf)
-    UOP_MINIMUM,     // min(a, b)
-    UOP_COPYSIGN,    // copysign(a, b)
-    UOP_LOGADDEXP,   // log(exp(a) + exp(b))
-    UOP_LSHIFT,      // a << b (left bit shift)
-    UOP_RSHIFT,      // a >> b (right bit shift)
-    UOP_LOGICAL_AND, // a && b (returns 0 or 1)
-    UOP_LOGICAL_OR,  // a || b (returns 0 or 1)
-
-    // Comparison Ops
-    UOP_CMPEQ, // a == b (returns 0 or 1)
-    UOP_CMPNE, // a != b (returns 0 or 1)
-    UOP_CMPLE, // a <= b (returns 0 or 1)
-    UOP_CMPGT, // a > b (returns 0 or 1)
-    UOP_CMPGE, // a >= b (returns 0 or 1)
-
-    // Additional Reduction Ops
-    UOP_MIN_REDUCE, // min along dimension(s)
-    UOP_VAR,        // variance along dimension(s)
-    UOP_STD,        // standard deviation along dimension(s)
-    UOP_ANY,        // logical OR reduce along dimension(s)
-    UOP_ALL,        // logical AND reduce along dimension(s)
-    UOP_LOGSUMEXP,  // log(sum(exp(a))) along dimension(s)
-    UOP_CUMMAX,     // cumulative max along dimension
-    UOP_CUMMIN,     // cumulative min along dimension
-
-    // Movement/Shape Ops
-    UOP_CAT,       // concatenate tensors along dimension
-    UOP_STACK,     // stack tensors along new dimension
-    UOP_SCATTER,   // scatter elements by index
-    UOP_ROLL,      // circular shift along dimension
-    UOP_FLATTEN,   // collapse dimensions into one
-    UOP_UNFLATTEN, // expand a dimension into multiple
-    UOP_DIAG,      // create/extract diagonal
-    UOP_ONE_HOT,   // one-hot encoding
-
-    // Additional Unary Ops
-    UOP_ERFC,         // complementary error function erfc(a)
-    UOP_LOGCUMSUMEXP, // log(cumsum(exp(a))) along dimension
-
-    // Additional Binary Ops
-    UOP_LERP, // linear interpolation: a + t*(b-a)
-
-    // Additional Movement/Shape Ops
-    UOP_TILE,              // repeat tensor along dimensions
-    UOP_REPEAT_INTERLEAVE, // repeat elements along dimension
-    UOP_TRACE,             // sum of diagonal elements
-    UOP_SHRINK,            // shrink tensor (slice with start/end per dim)
-
-    // Activation Ops
-    UOP_RELU,         // max(x, 0)
-    UOP_RELU6,        // min(max(x, 0), 6)
-    UOP_HARD_SIGMOID, // clamp((x + 3) / 6, 0, 1)
-    UOP_HARD_TANH,    // clamp(x, -1, 1)
-    UOP_CELU,         // max(0,x) + min(0, alpha*(exp(x/alpha)-1))
-    UOP_QUICK_GELU,   // x * sigmoid(1.702 * x)
-    UOP_SOFTPLUS,     // log(1 + exp(x))
-    UOP_SOFTSIGN,     // x / (1 + |x|)
-    UOP_LOGSIGMOID,   // log(sigmoid(x))
-
-    // Additional Ops
-    UOP_UNFOLD, // sliding window extraction (im2col-like)
-
-    // Additional Activation Ops
-    UOP_ELU,        // x > 0 ? x : alpha*(exp(x)-1)
-    UOP_SELU,       // scale*(x > 0 ? x : alpha*(exp(x)-1))
-    UOP_GELU,       // x * Phi(x) (Gaussian Error Linear Unit)
-    UOP_LEAKY_RELU, // x > 0 ? x : alpha*x
-    UOP_MISH,       // x * tanh(softplus(x))
-    UOP_SILU,       // x * sigmoid(x) (swish)
-    UOP_HARDSWISH,  // x > 3 ? x : x < -3 ? 0 : x*(x+3)/6
-
-    // Masking/Selection Ops
-    UOP_MASKED_SELECT, // select elements where mask is true
-
-    // Movement/Shape Ops
-    UOP_SPLIT,    // split tensor into chunks along dim
-    UOP_CHUNK,    // split tensor into N chunks along dim
-    UOP_MESHGRID, // create coordinate matrices from vectors
-    UOP_DIAGONAL, // extract diagonal with offset, dim1, dim2
-
-    // Fused Ops
-    UOP_LINEAR,           // fused linear: output = input @ weight^T + bias
-    UOP_MAXPOOL2D,        // 2D max pooling
-    UOP_AVGPOOL2D,        // 2D average pooling
-    UOP_CONV3D,           // 3D convolution
-    UOP_CONV_TRANSPOSE2D, // 2D transposed convolution
-    UOP_CONV_TRANSPOSE3D, // 3D transposed convolution
-
-    // Lazy creation ops (zero-input; all computation deferred to realization)
-    UOP_CONST,        // constant tensor from a data array (ConstParams)
-    UOP_RAND_UNIFORM, // random uniform [0, 1)  (RandParams)
-    UOP_RAND_NORMAL,  // random normal  N(0,1)  (RandParams)
-    UOP_ARANGE_OP,    // range tensor start:step:end  (ArangeParams)
-    UOP_EYE_OP,       // n×n identity matrix  (EyeParams)
-    UOP_RAND_INT,     // random integers [low, high)  (RandIntParams)
-
-    // Lazy allocation op (zero-input; allocates uninitialized buffer at execution)
-    UOP_ALLOC, // allocate buffer, shape/dtype from params (AllocParams)
-
-    // In-graph optimizer steps (inputs: param, grad[, moment states...])
-    UOP_SGD_STEP,  // SGD / SGD-momentum in-place update  (SgdStepParams)
-    UOP_ADAM_STEP, // Adam in-place update                (AdamStepParams)
-
-    UOP_FOLD,              // col2im: adjoint of UNFOLD (scatter-add windows) (FoldParams)
-    UOP_SCATTER_ADD,       // index_add: adjoint of GATHER (scatter-ADD rows)  (ScatterAddParams)
-    UOP_FUSED_ELEMENTWISE, // one fused kernel for an elementwise chain (FusedElementwiseParams)
-
-    UOP_IM2COL, // fused 2D im2col: [N,C,H,W] -> [N*OH*OW, C*kh*kw] (Im2colParams)
-    UOP_COL2IM, // adjoint of IM2COL: scatter-add cols back to [N,C,H,W] (Col2imParams)
-
-    /* Sparse COO @ dense matmul (built by sparse_matmul). Inputs:
-     * {indices [nnz,2] int32, values [nnz], dense B [K,N], rows [nnz] int32,
-     *  cols [nnz] int32}. Rows/cols are the split coordinate columns, kept as
-     * eager tensors so the VJP can gather/scatter with the primitive uops. */
-    UOP_SPMM, // C = A_coo @ B  (SpMMParams)
-
-    UOP_FLIP, // reverse along dimension (FlipParams) - appended here to
-              // keep existing UOp enum values stable
-
-    /* Fused GRU cell gate math. GRU_CELL: inputs {ih [B,3H], hh [B,3H],
-     * hidden [B,H]} -> h_new [B,H] in one kernel. GRU_CELL_BWD: inputs
-     * {grad_h_new [B,H], ih, hh, hidden} -> packed grads [B,7H] =
-     * [dih(3H) | dhh(3H) | dhidden(H)]. Appended to keep enum values stable. */
-    UOP_GRU_CELL,
-    UOP_GRU_CELL_BWD,
-
-    /* Fused LSTM cell gate math. LSTM_CELL: inputs {gates [B,4H], c_prev [B,H]}
-     * -> packed [B,2H] = [h_new | c_new]. LSTM_CELL_BWD: inputs {grad_packed
-     * [B,2H], gates, c_prev} -> packed grads [B,5H] = [dgates(4H) | dc_prev(H)]. */
-    UOP_LSTM_CELL,
-    UOP_LSTM_CELL_BWD,
-
-    /* Fused RNN (tanh) cell. RNN_CELL: inputs {ih [B,H], hh [B,H]} ->
-     * h_new = tanh(ih+hh) [B,H]. RNN_CELL_BWD: inputs {grad_h [B,H], h_new
-     * [B,H]} -> da = grad_h*(1-h_new^2) [B,H] (same grad for ih and hh). */
-    UOP_RNN_CELL,
-    UOP_RNN_CELL_BWD,
-
-    /* Fused LayerNorm over the last dim. LAYERNORM: inputs {x [.,D], gamma [D]
-     * (optional), beta [D] (optional)} -> y [.,D]. LAYERNORM_BWD: inputs {grad_y,
-     * x, gamma(optional)} -> packed [dx (rows*D) | dgamma (D) | dbeta (D)]. */
-    UOP_LAYERNORM,
-    UOP_LAYERNORM_BWD,
-
-    /* Fused RMSNorm over the last dim. RMSNORM: inputs {x [.,D], weight [D]} ->
-     * y = x * rsqrt(mean(x^2) + eps) * weight [.,D]. RMSNORM_BWD: inputs {grad_y,
-     * x, weight} -> packed [dx (rows*D) | dweight (D)]. */
-    UOP_RMSNORM,
-    UOP_RMSNORM_BWD,
-
-    /* Fused softmax over the last dim. SOFTMAX: x [.,D] -> y [.,D].
-     * SOFTMAX_BWD: {grad_y, y} -> dx = y*(grad_y - rowsum(grad_y*y)) [.,D]. */
-    UOP_SOFTMAX,
-    UOP_SOFTMAX_BWD,
-
-    /* Fused log-softmax over the last dim. LOG_SOFTMAX: x [.,D] -> y [.,D]
-     * (y = x - max - log(sum exp(x-max))). LOG_SOFTMAX_BWD: {grad_y, y} ->
-     * dx = grad_y - exp(y)*rowsum(grad_y). */
-    UOP_LOG_SOFTMAX,
-    UOP_LOG_SOFTMAX_BWD,
-
-    /* Fused scaled-dot-product attention (flash-style tiled online softmax).
-     * SDPA: inputs {q [B,H,Sq,D], k,v [B,H,Sk,D], mask?, bias?} -> O [B,H,Sq,D],
-     * O = softmax(scale*q@k^T [+bias] [masked]) @ v, computed without
-     * materializing the [.,Sq,Sk] scores. Backward is the primitive attention
-     * VJP (see autodiff.c), so no dedicated SDPA_BWD executor is needed. */
-    UOP_SDPA,
-
-    UOP_COUNT // Total count
-} UOpType;
+CMLUOpKind uop_kind(UOpType type);
+int uop_arity(UOpType type);
 
 typedef struct {
     UOpType type;
     Tensor** inputs;
     int num_inputs;
     Tensor* output;
-    void* params; // Operation-specific parameters
+    void* params;
 } UOp;
 
 int uop_execute(UOp* uop);
@@ -328,17 +225,15 @@ Tensor* uop_tan(Tensor* a);
 Tensor* uop_pow(Tensor* a, Tensor* b);
 
 typedef struct {
-    int* dims;    // Dimensions to reduce (NULL = all)
-    int num_dims; // Number of dimensions
-    bool keepdim; // Keep reduced dimensions
+    int* dims;
+    int num_dims;
+    bool keepdim;
 } ReduceParams;
 
 Tensor* uop_sum(Tensor* a, ReduceParams* params);
 Tensor* uop_max_reduce(Tensor* a, ReduceParams* params);
 Tensor* uop_mean(Tensor* a, ReduceParams* params);
 
-/* Reshape and expand carry the same payload; one struct under two names keeps
- * both call-site spellings working and lets them share a builder. */
 typedef struct {
     int* new_shape;
     int new_ndim;
@@ -494,9 +389,7 @@ Tensor* uop_log_softmax_lastdim(Tensor* x);
 Tensor* uop_log_softmax_bwd(Tensor* grad_y, Tensor* y);
 
 /**
- * Shorthands for the shape/reduce ops whose params struct is otherwise rebuilt
- * by hand at every call site. Each is a NULL-propagating pass-through, so a
- * chain of them only needs one check at the end.
+ * Reshape @p a to @p new_shape; NULL-propagating.
  * @param a (Tensor*)
  * @param new_shape (const int*)
  * @param new_ndim (int)
@@ -515,7 +408,7 @@ typedef struct {
     int* dilation;
     int groups;
     bool bias;
-    bool use_winograd; /* set by uop_conv2d when Winograd is applicable */
+    bool use_winograd;
 } Conv2DParams;
 
 typedef struct {
@@ -560,15 +453,15 @@ typedef struct {
 } WhereParams;
 
 typedef struct {
-    float value;       // Value to fill
-    int* shape;        // Output shape
-    int ndim;          // Number of dimensions
-    DType dtype;       // Output dtype  (0 = DTYPE_FLOAT32)
-    DeviceType device; // Output device (0 = DEVICE_CPU)
+    float value;
+    int* shape;
+    int ndim;
+    DType dtype;
+    DeviceType device;
 } FillParams;
 
 typedef struct {
-    int dim; // Dimension to gather along (-1 for last dim)
+    int dim;
 } GatherParams;
 
 typedef struct {
@@ -577,24 +470,20 @@ typedef struct {
 } ClampParams;
 
 typedef struct {
-    int dim; // Dimension for cumulative op
+    int dim;
 } CumsumParams;
 
 typedef struct {
-    int diagonal; // Offset from main diagonal (0 = main, positive = above, negative = below)
+    int diagonal;
 } TriParams;
 
-typedef enum {
-    PAD_CONSTANT = 0, // Fill with constant value
-    PAD_REFLECT,      // Reflect at boundary (e.g. [a,b,c,d] -> [c,b,a,b,c,d,c,b])
-    PAD_REPLICATE     // Replicate edge values (e.g. [a,b,c,d] -> [a,a,a,b,c,d,d,d])
-} PadMode;
+typedef enum { PAD_CONSTANT = 0, PAD_REFLECT, PAD_REPLICATE } PadMode;
 
 typedef struct {
-    int* pad_widths; // [before_0, after_0, before_1, after_1, ...]
+    int* pad_widths;
     int num_dims;
-    float value;  // Pad value (usually 0)
-    PadMode mode; // Padding mode (default: PAD_CONSTANT)
+    float value;
+    PadMode mode;
 } PadParams;
 
 typedef struct {
@@ -612,10 +501,9 @@ typedef struct {
     float value;
 } MaskedFillParams;
 
-/* Parameters for lazy creation ops */
 typedef struct {
-    void* data;       // Copied constant data (heap-owned by the node)
-    size_t data_size; // Size in bytes
+    void* data;
+    size_t data_size;
     DType dtype;
     DeviceType device;
     int* shape;
@@ -657,7 +545,7 @@ typedef struct {
 
 typedef struct {
     float lr;
-    float momentum; /* 0 = plain SGD */
+    float momentum;
     float weight_decay;
     float dampening;
     bool nesterov;
@@ -669,7 +557,7 @@ typedef struct {
     float beta2;
     float eps;
     float weight_decay;
-    int step; /* current step count (for bias correction) */
+    int step;
     bool amsgrad;
 } AdamStepParams;
 
@@ -795,9 +683,7 @@ Tensor* uop_conv_transpose3d(Tensor* input, Tensor* weight, Tensor* bias,
 Tensor* uop_where(WhereParams* params);
 
 /**
- * indices must be 1D. Output shape is indices.shape plus input.shape[dim+1:].
- * For 2D input [N, C], indices [N], dim=1: out[i] = input[i, indices[i]] (shape [N]).
- * For 2D input [V, D], indices [N], dim=0: embedding rows (shape [N, D]).
+ * Gather along @p dim with 1D indices; output shape is indices.shape plus input.shape[dim+1:].
  * @param input (Tensor*)
  * @param indices (Tensor*)
  * @param dim (int)
@@ -904,47 +790,47 @@ Tensor* uop_cummax(Tensor* a, int dim);
 Tensor* uop_cummin(Tensor* a, int dim);
 
 typedef struct {
-    int dim;         // Dimension to concatenate along
-    int num_tensors; // Number of input tensors
+    int dim;
+    int num_tensors;
 } CatParams;
 
 typedef struct {
-    int dim;         // Dimension to stack along
-    int num_tensors; // Number of input tensors
+    int dim;
+    int num_tensors;
 } StackParams;
 
 typedef struct {
-    int dim; // Dimension to scatter along
+    int dim;
 } ScatterParams;
 
 typedef struct {
-    int shift; // Number of positions to roll
-    int dim;   // Dimension to roll along
+    int shift;
+    int dim;
 } RollParams;
 
 typedef struct {
-    int dim; // Dimension to reverse along
+    int dim;
 } FlipParams;
 
 typedef struct {
-    int start_dim; // First dimension to flatten
-    int end_dim;   // Last dimension to flatten
+    int start_dim;
+    int end_dim;
 } FlattenParams;
 
 typedef struct {
-    int dim;       // Dimension to unflatten
-    int* sizes;    // New sizes for the unflattened dimension
-    int num_sizes; // Number of new sizes
+    int dim;
+    int* sizes;
+    int num_sizes;
 } UnflattenParams;
 
 typedef struct {
-    int offset; // Diagonal offset (0=main, positive=above, negative=below)
-    int dim1;   // First axis of the plane the diagonal is taken from
-    int dim2;   // Second axis; dropped from the output, dim1's slot holds the diagonal
+    int offset;
+    int dim1;
+    int dim2;
 } DiagParams;
 
 typedef struct {
-    int num_classes; // Number of classes (-1 = auto from max value)
+    int num_classes;
 } OneHotParams;
 
 Tensor* uop_cat(Tensor** tensors, int num_tensors, int dim);
@@ -987,18 +873,18 @@ Tensor* uop_scaled_dot_product_attention_bias(Tensor* q, Tensor* k, Tensor* v, T
                                               Tensor* attn_bias);
 
 typedef struct {
-    int* repeats; // Number of repeats per dimension
-    int num_dims; // Number of dimensions
+    int* repeats;
+    int num_dims;
 } TileParams;
 
 typedef struct {
-    int repeats; // Number of times to repeat each element
-    int dim;     // Dimension along which to repeat
+    int repeats;
+    int dim;
 } RepeatInterleaveParams;
 
 typedef struct {
-    int* starts; // Start index per dimension
-    int* ends;   // End index per dimension
+    int* starts;
+    int* ends;
     int num_dims;
 } ShrinkParams;
 
@@ -1087,14 +973,10 @@ Tensor* uop_softsign(Tensor* x);
  */
 Tensor* uop_logsigmoid(Tensor* x);
 
-/* Epsilon for the fused normalization ops (UOP_LAYERNORM / UOP_LAYERNORM_BWD and
- * UOP_RMSNORM / UOP_RMSNORM_BWD). */
 typedef struct {
     float eps;
 } LayerNormUOpParams;
 
-/* Params for the fused attention op (UOP_SDPA). Logit scale, plus which optional
- * operands follow {q,k,v} in node->inputs (mask then bias, in that order). */
 typedef struct {
     float scale;
     bool has_mask;
@@ -1102,9 +984,7 @@ typedef struct {
 } SDPAUOpParams;
 
 /**
- * Fused scaled-dot-product attention over a 4D [B,H,S,D] layout. mask/bias may be
- * NULL; mask follows masked_fill semantics (fill -1e9 where mask != 0), bias is
- * added to the scaled logits. Computes in f32; half is cast at the boundary.
+ * Fused scaled-dot-product attention over [B,H,S,D] with optional mask and additive bias.
  * @param q (Tensor*)
  * @param k (Tensor*)
  * @param v (Tensor*)
@@ -1116,76 +996,50 @@ typedef struct {
 Tensor* uop_sdpa(Tensor* q, Tensor* k, Tensor* v, Tensor* mask, Tensor* bias, float scale);
 
 typedef struct {
-    int kernel_size; // Size of the sliding window
-    int stride;      // Stride of the sliding window (default = 1)
+    int kernel_size;
+    int stride;
 } UnfoldParams;
 
 typedef struct {
-    int kernel_size; // window size
-    int stride;      // window stride
-    int output_len;  // length of the reconstructed (folded) last axis
+    int kernel_size;
+    int stride;
+    int output_len;
 } FoldParams;
 
-/* Sparse COO @ dense matmul: only the dense output extent [M, K] - the
- * coordinate columns travel as eager input tensors (see UOP_SPMM). */
 typedef struct {
-    int M; // rows of the sparse operand
-    int K; // cols of the sparse operand == rows of the dense operand
+    int M;
+    int K;
 } SpMMParams;
 
 typedef struct {
-    int dim;      // axis to scatter-add along (indices select positions here)
-    int dim_size; // size of the output along `dim`
+    int dim;
+    int dim_size;
 } ScatterAddParams;
 
-/* Fused 2D im2col: input [N,C,H,W] -> [N*OH*OW, C*kh*kw]. Folds padding in via
- * bounds-checked gather (out-of-range positions contribute 0), so no separate
- * PAD op is needed. Column order is (c, kh_i, kw_i) with kw_i fastest, matching
- * the weight reshape [Cout, C*kh*kw]. */
 typedef struct {
-    int kh, kw; // kernel height, width
-    int sh, sw; // stride height, width
-    int ph, pw; // padding height, width
-    int dh, dw; // dilation height, width
+    int kh, kw;
+    int sh, sw;
+    int ph, pw;
+    int dh, dw;
 } Im2colParams;
 
-/* Adjoint of IM2COL (col2im): [N*OH*OW, C*kh*kw] -> [N,C,H,W] by scatter-add of
- * overlapping windows. C/H/W give the reconstructed input dims (N is inferred
- * from the row count / (OH*OW)). */
 typedef struct {
     int kh, kw, sh, sw, ph, pw, dh, dw;
     int C, H, W;
 } Col2imParams;
 
-/* One fused elementwise kernel: a straight-line sequence of primitive
- * elementwise ops evaluated per output element with register intermediates.
- * Operand refs: >=0 -> external input index (node->inputs[ref]);
- *               <0  -> prior step result (step index = -ref-1);
- *               FUSED_UNUSED_REF -> slot not used by this op. */
 #define FUSED_UNUSED_REF (-1000000)
 typedef struct {
     int num_steps;
-    UOpType* op;  // op[s]
-    int* a;       // first operand ref per step
-    int* b;       // second operand ref (binary), or unused
-    int* c;       // third operand ref (WHERE=cond,then,else -> a,b,c), or unused
-    float* konst; // constant per step (FILL); ignored otherwise
-    /* Movement fusion (CML_ST_FUSE): when external input k is a single movement
-     * op (permute/reshape/expand/shrink/flip) over a contiguous base, inputs[k]
-     * is replaced by that base and in_index[k] holds the per-output-element base
-     * offset so the kernel reads the movement input without materializing it.
-     * in_index is NULL (or in_index[k] NULL) for a normal contiguous input. */
+    UOpType* op;
+    int* a;
+    int* b;
+    int* c;
+    float* konst;
     int num_in;
     int64_t** in_index;
 } FusedElementwiseParams;
 
-/* Matmul epilogue fusion: a FusedElementwiseParams stored on a UOP_MATMUL node's
- * `params` describes a bias-add + activation chain folded onto the gemm output
- * (applied in-place to the M*N result, so it costs no extra buffer/pass). In the
- * chain's operand refs, MATMUL_ACC_REF means "the gemm result at this output
- * element"; external refs (>=0) index the matmul node's appended epilogue inputs
- * (node->inputs[2 + ref], e.g. the bias vector broadcast over rows). Every matmul
- * backend (BLAS, interpreter, JIT gemm) applies it, so attaching it is safe. */
 #define MATMUL_ACC_REF (-2000000)
 
 Tensor* uop_unfold(Tensor* a, int kernel_size, int stride);
@@ -1273,4 +1127,4 @@ Tensor* uop_pad_replicate(Tensor* a, int* pad_widths, int num_dims);
 }
 #endif
 
-#endif // CML_CORE_UOPS_H
+#endif

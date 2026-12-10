@@ -1,43 +1,65 @@
-/*
- * Portable scalar reductions (sum / strided sum / max / min).
- *
- * The hand-rolled SSE/NEON horizontal-reduction intrinsics were removed; these
- * simple loops auto-vectorize at -O3, and the JIT backend emits shape-specific
- * reduction kernels for the compiled path.
- */
 #include "ops/simd_utils.h"
 #include <stddef.h>
 
-/* Pairwise summation.
- *
- * A single running float accumulator loses O(count * eps) relative accuracy,
- * because every partial sum is rounded against a total that grows without
- * bound. Summing 1e6 copies of 0.1f that way gave 100958 instead of 100000 --
- * ~1%% error, which is material for a loss or a normalisation statistic.
- * Recursively halving keeps the error at O(eps * log2(count)) for the same
- * number of additions; the same reason numpy and PyTorch sum this way.
- *
- * The base case uses four independent accumulators so the leaf still
- * auto-vectorises and already shortens each dependency chain by 4x. */
 #define CML_PAIRWISE_BLOCK 128
 
-static float sum_pairwise(const float* data, size_t count, size_t stride) {
+#define CML_DEFINE_SUM_PAIRWISE(NAME, T)                                                           \
+    static T NAME(const T* data, size_t count, size_t stride) {                                    \
+        if (count <= CML_PAIRWISE_BLOCK) {                                                         \
+            T s0 = 0, s1 = 0, s2 = 0, s3 = 0;                                                      \
+            size_t i = 0;                                                                          \
+            for (; i + 4 <= count; i += 4) {                                                       \
+                s0 += data[(i + 0) * stride];                                                      \
+                s1 += data[(i + 1) * stride];                                                      \
+                s2 += data[(i + 2) * stride];                                                      \
+                s3 += data[(i + 3) * stride];                                                      \
+            }                                                                                      \
+            for (; i < count; i++)                                                                 \
+                s0 += data[i * stride];                                                            \
+            return (s0 + s1) + (s2 + s3);                                                          \
+        }                                                                                          \
+        size_t half = count / 2;                                                                   \
+        return NAME(data, half, stride) + NAME(data + half * stride, count - half, stride);        \
+    }
+
+CML_DEFINE_SUM_PAIRWISE(sum_pairwise, float)
+CML_DEFINE_SUM_PAIRWISE(sum_pairwise_f64, double)
+
+#define CML_COLUMN_BLOCK 64
+
+static void sum_pairwise_columns(const float* data, size_t count, size_t stride, size_t w,
+                                 float* out) {
     if (count <= CML_PAIRWISE_BLOCK) {
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s0[CML_COLUMN_BLOCK] = {0}, s1[CML_COLUMN_BLOCK] = {0};
+        float s2[CML_COLUMN_BLOCK] = {0}, s3[CML_COLUMN_BLOCK] = {0};
         size_t i = 0;
         for (; i + 4 <= count; i += 4) {
-            s0 += data[(i + 0) * stride];
-            s1 += data[(i + 1) * stride];
-            s2 += data[(i + 2) * stride];
-            s3 += data[(i + 3) * stride];
+            const float* r0 = data + (i + 0) * stride;
+            const float* r1 = data + (i + 1) * stride;
+            const float* r2 = data + (i + 2) * stride;
+            const float* r3 = data + (i + 3) * stride;
+            for (size_t c = 0; c < w; c++) {
+                s0[c] += r0[c];
+                s1[c] += r1[c];
+                s2[c] += r2[c];
+                s3[c] += r3[c];
+            }
         }
-        for (; i < count; i++)
-            s0 += data[i * stride];
-        return (s0 + s1) + (s2 + s3);
+        for (; i < count; i++) {
+            const float* r = data + i * stride;
+            for (size_t c = 0; c < w; c++)
+                s0[c] += r[c];
+        }
+        for (size_t c = 0; c < w; c++)
+            out[c] = (s0[c] + s1[c]) + (s2[c] + s3[c]);
+        return;
     }
     size_t half = count / 2;
-    return sum_pairwise(data, half, stride) +
-           sum_pairwise(data + half * stride, count - half, stride);
+    float right[CML_COLUMN_BLOCK];
+    sum_pairwise_columns(data, half, stride, w, out);
+    sum_pairwise_columns(data + half * stride, count - half, stride, w, right);
+    for (size_t c = 0; c < w; c++)
+        out[c] = out[c] + right[c];
 }
 
 /**
@@ -95,4 +117,40 @@ float simd_min_float(const float* data, size_t count) {
         if (data[i] < min_val)
             min_val = data[i];
     return min_val;
+}
+
+/**
+ * Pairwise sum down each of `cols` columns of a row-major block; bit-identical to
+ * simd_sum_float_strided(data + c, rows, row_stride) per column.
+ * @param data (const float*)
+ * @param rows (size_t)
+ * @param cols (size_t)
+ * @param row_stride (size_t)
+ * @param out (float*)
+ * @return (void)
+ */
+void simd_sum_float_columns(const float* data, size_t rows, size_t cols, size_t row_stride,
+                            float* out) {
+    for (size_t c0 = 0; c0 < cols; c0 += CML_COLUMN_BLOCK) {
+        size_t w = cols - c0 < CML_COLUMN_BLOCK ? cols - c0 : CML_COLUMN_BLOCK;
+        if (rows == 0) {
+            for (size_t c = 0; c < w; c++)
+                out[c0 + c] = 0.0f;
+            continue;
+        }
+        sum_pairwise_columns(data + c0, rows, row_stride, w, out + c0);
+    }
+}
+
+/**
+ * Pairwise sum over every `stride`-th double, same tree as the float version.
+ * @param data (const double*)
+ * @param count (size_t)
+ * @param stride (size_t)
+ * @return (double)
+ */
+double simd_sum_double_strided(const double* data, size_t count, size_t stride) {
+    if (!data || count == 0)
+        return 0.0;
+    return sum_pairwise_f64(data, count, stride);
 }

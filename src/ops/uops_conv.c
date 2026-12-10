@@ -1,9 +1,3 @@
-/*
- * Convolution and pooling uop builders (conv2d/3d, transposed conv, max/avg
- * pool). Split out of uops.c; the cluster is self-contained (its only shared
- * helper, conv2d_params_free_local, moved with it) and finalizes nodes via the
- * public IR API directly.
- */
 #include "ops/uops.h"
 #include "ops/winograd.h"
 #include "ops/ir/ir.h"
@@ -66,8 +60,8 @@ static Tensor* uop_pool2d(Tensor* input, Pool2DParams* params, UOpType type) {
     int in_width   = input->shape[3];
 
     if (kernel_h <= 0 || kernel_w <= 0 || stride_h <= 0 || stride_w <= 0 || dilation_h <= 0 ||
-        dilation_w <= 0) {
-        CML_ERR_NULL("uop_pool2d: invalid kernel/stride/dilation");
+        dilation_w <= 0 || padding_h < 0 || padding_w < 0) {
+        CML_ERR_NULL("uop_pool2d: invalid kernel/stride/padding/dilation");
     }
 
     int out_height = (in_height + 2 * padding_h - dilation_h * (kernel_h - 1) - 1) / stride_h + 1;
@@ -167,6 +161,15 @@ static Tensor* uop_conv3d_like(Tensor* input, Tensor* weight, Tensor* bias,
     int dilation_h = params ? params->dilation[1] : 1;
     int dilation_w = params ? params->dilation[2] : 1;
 
+    if (stride_d <= 0 || stride_h <= 0 || stride_w <= 0 || dilation_d <= 0 || dilation_h <= 0 ||
+        dilation_w <= 0 || pad_d < 0 || pad_h < 0 || pad_w < 0 || kernel_d <= 0 || kernel_h <= 0 ||
+        kernel_w <= 0) {
+        CML_ERR_NULL("Conv3D: invalid kernel/stride/padding/dilation");
+    }
+    if (bias && (bias->ndim != 1 || bias->shape[0] != out_channels)) {
+        CML_ERR_NULL("Conv3D bias must be 1D with shape [out_channels]");
+    }
+
     int out_depth  = (in_depth + 2 * pad_d - dilation_d * (kernel_d - 1) - 1) / stride_d + 1;
     int out_height = (in_height + 2 * pad_h - dilation_h * (kernel_h - 1) - 1) / stride_h + 1;
     int out_width  = (in_width + 2 * pad_w - dilation_w * (kernel_w - 1) - 1) / stride_w + 1;
@@ -233,6 +236,16 @@ static Tensor* uop_conv_transpose2d_like(Tensor* input, Tensor* weight, Tensor* 
     int kernel_w           = weight->shape[3];
     if (in_channels != weight_in_channels)
         return NULL;
+    for (int i = 0; i < 2; i++) {
+        if (params->stride[i] <= 0 || params->dilation[i] <= 0 || params->padding[i] < 0 ||
+            params->output_padding[i] < 0) {
+            CML_ERR_NULL("ConvTranspose2D: invalid stride/padding/output_padding/dilation");
+        }
+    }
+    if (kernel_h <= 0 || kernel_w <= 0 ||
+        (bias && (bias->ndim != 1 || bias->shape[0] != out_channels))) {
+        CML_ERR_NULL("ConvTranspose2D: invalid kernel or bias shape");
+    }
 
     int out_height = (in_height - 1) * params->stride[0] - 2 * params->padding[0] +
                      params->dilation[0] * (kernel_h - 1) + params->output_padding[0] + 1;
@@ -295,6 +308,16 @@ static Tensor* uop_conv_transpose3d_like(Tensor* input, Tensor* weight, Tensor* 
     int kernel_w           = weight->shape[4];
     if (in_channels != weight_in_channels)
         return NULL;
+    for (int i = 0; i < 3; i++) {
+        if (params->stride[i] <= 0 || params->dilation[i] <= 0 || params->padding[i] < 0 ||
+            params->output_padding[i] < 0) {
+            CML_ERR_NULL("ConvTranspose3D: invalid stride/padding/output_padding/dilation");
+        }
+    }
+    if (kernel_d <= 0 || kernel_h <= 0 || kernel_w <= 0 ||
+        (bias && (bias->ndim != 1 || bias->shape[0] != out_channels))) {
+        CML_ERR_NULL("ConvTranspose3D: invalid kernel or bias shape");
+    }
 
     int out_depth = (in_depth - 1) * params->stride[0] - 2 * params->padding[0] +
                     params->dilation[0] * (kernel_d - 1) + params->output_padding[0] + 1;
@@ -378,9 +401,11 @@ Tensor* uop_conv2d(Tensor* input, Tensor* weight, Tensor* bias, Conv2DParams* pa
     int kernel_h           = weight->shape[2];
     int kernel_w           = weight->shape[3];
 
-    if (in_channels != weight_in_channels) {
-        LOG_ERROR("Conv2D: input channels (%d) doesn't match weight in_channels (%d)", in_channels,
-                  weight_in_channels);
+    int groups = params && params->groups > 1 ? params->groups : 1;
+    if (in_channels % groups != 0 || out_channels % groups != 0 ||
+        in_channels != weight_in_channels * groups) {
+        LOG_ERROR("Conv2D: input channels (%d) don't match weight in_channels (%d) x groups (%d)",
+                  in_channels, weight_in_channels, groups);
         error_stack_push(CM_INVALID_ARGUMENT, "uop_conv2d: channel mismatch", __FILE__, __LINE__,
                          __func__);
         error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
@@ -393,6 +418,14 @@ Tensor* uop_conv2d(Tensor* input, Tensor* weight, Tensor* bias, Conv2DParams* pa
     int padding_w  = params && params->padding ? params->padding[1] : 0;
     int dilation_h = params && params->dilation ? params->dilation[0] : 1;
     int dilation_w = params && params->dilation ? params->dilation[1] : 1;
+
+    if (stride_h <= 0 || stride_w <= 0 || dilation_h <= 0 || dilation_w <= 0 || padding_h < 0 ||
+        padding_w < 0 || kernel_h <= 0 || kernel_w <= 0) {
+        LOG_ERROR("Conv2D: invalid kernel/stride/padding/dilation");
+        error_stack_push(CM_INVALID_ARGUMENT, "uop_conv2d: invalid conv parameters", __FILE__,
+                         __LINE__, __func__);
+        return NULL;
+    }
 
     int out_height = (in_height + 2 * padding_h - dilation_h * (kernel_h - 1) - 1) / stride_h + 1;
     int out_width  = (in_width + 2 * padding_w - dilation_w * (kernel_w - 1) - 1) / stride_w + 1;

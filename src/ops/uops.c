@@ -15,11 +15,10 @@
 #include <stdio.h>
 #include "alloc/cml_allocator.h"
 
-/* How a binary op decides its result dtype. */
 typedef enum {
-    BINARY_DTYPE_INFERRED, /* leave whatever the IR node inferred */
-    BINARY_DTYPE_PROMOTE,  /* numpy-style promotion of the two operand dtypes */
-    BINARY_DTYPE_BOOL,     /* comparisons yield bool */
+    BINARY_DTYPE_INFERRED,
+    BINARY_DTYPE_PROMOTE,
+    BINARY_DTYPE_BOOL,
 } BinaryResultDType;
 
 /**
@@ -44,7 +43,7 @@ static Tensor* uop_binary_ex(Tensor* a, Tensor* b, UOpType type, bool has_grad,
         CML_ERR_NULL("Failed to add IR uop");
     struct IRNode* node = cml_ir_get_tail(ir);
     if (cml_ir_compute_broadcast_shape(node) != 0)
-        CML_ERR_NULL("Failed to compute broadcast shape");
+        return NULL;
     if (has_grad && (a->requires_grad || b->requires_grad)) {
         node->requires_grad       = true;
         node->needs_input_grad[0] = a->requires_grad;
@@ -74,9 +73,23 @@ static Tensor* uop_binary(Tensor* a, Tensor* b, UOpType type) {
 }
 
 /**
- * Set `node`'s output shape for a single-axis reduction of `a` per `params`
- * (dim + keepdim); a negative/out-of-range dim collapses to [1]. Returns 0, or
- * -1 on allocation failure.
+ * Wrap a possibly-negative axis into [0, ndim); returns -1 when it is out of range.
+ * @param dim (int)
+ * @param ndim (int)
+ * @return (int)
+ */
+static int resolve_axis(int dim, int ndim) {
+    if (dim < 0)
+        dim += ndim;
+    if (dim < 0 || dim >= ndim) {
+        LOG_ERROR("axis %d out of range for a %d-D tensor", dim, ndim);
+        return -1;
+    }
+    return dim;
+}
+
+/**
+ * Set node's output shape for a single-axis reduction of a; 0 on success, -1 on allocation failure.
  * @param node (struct IRNode*)
  * @param a (Tensor*)
  * @param params (ReduceParams*)
@@ -85,11 +98,6 @@ static Tensor* uop_binary(Tensor* a, Tensor* b, UOpType type) {
 static int set_reduce_output_shape(struct IRNode* node, Tensor* a, ReduceParams* params) {
     int dim      = params && params->dims && params->num_dims > 0 ? params->dims[0] : -1;
     bool keepdim = params ? params->keepdim : false;
-    /* An explicitly-passed negative axis means "from the end", exactly as the
-     * reduce kernels read it. Before this normalization the two disagreed:
-     * shape inference treated dims=[-1] as a global reduce (shape [1]) while
-     * the kernel reduced along the last axis, so cml_prod(t, -1) returned
-     * row 0's product in a one-element tensor. */
     if (params && params->dims && params->num_dims > 0 && dim < 0)
         dim += a->ndim;
     int* out_shape = NULL;
@@ -116,11 +124,6 @@ static int set_reduce_output_shape(struct IRNode* node, Tensor* a, ReduceParams*
             for (int i = 0; i < a->ndim; i++)
                 if (i != dim)
                     out_shape[out_idx++] = a->shape[i];
-            /* Reducing the only axis of a 1-D tensor yields a scalar. out_ndim
-             * was bumped from 0 to 1 above, but the loop skips the single
-             * dimension and wrote nothing, leaving out_shape[0] uninitialised --
-             * the tensor came back with a garbage shape and numel, and then
-             * failed to allocate. */
             if (out_idx == 0)
                 out_shape[0] = 1;
         }
@@ -163,9 +166,7 @@ static Tensor* finish_samesize_unary(CMLGraph_t ir, Tensor* input) {
 }
 
 /**
- * Bind the tail node as a non-differentiable producer of `shape`/`ndim`: the
- * shape of every source op (fill, rand, alloc) and of the in-graph optimizer
- * steps, whose output mirrors the parameter they update.
+ * Bind the tail node as a non-differentiable source producing a tensor of the given shape.
  * @param ir (CMLGraph_t)
  * @param shape (const int*)
  * @param ndim (int)
@@ -186,9 +187,7 @@ Tensor* cml_uop_finish_source_node(CMLGraph_t ir, const int* shape, int ndim, DT
 }
 
 /**
- * Build a param-less unary op whose output shape equals its input's (mirrors
- * uop_binary for the single-input, same-shape activations). `differentiable`
- * is false for the ops with no meaningful gradient (rounding, predicates).
+ * Build a param-less unary op whose output shape matches its input.
  * @param x (Tensor*)
  * @param type (UOpType)
  * @param differentiable (bool)
@@ -213,9 +212,7 @@ static Tensor* uop_unary_noparam(Tensor* x, UOpType type, bool differentiable) {
 }
 
 /**
- * Record a movement op (reshape/expand) that already produced `result` from
- * `a`: clone the shape params for the IR node and bind the node to `result`.
- * A failure here just leaves `result` outside the graph, as before.
+ * Record a reshape/expand that produced result from a by binding an IR node to result.
  * @param a (Tensor*)
  * @param result (Tensor*)
  * @param type (UOpType)
@@ -452,23 +449,24 @@ static Tensor* uop_reduce_ex(Tensor* a, ReduceParams* params, UOpType type, bool
     if (!a)
         return NULL;
 
-    /* Multiple axes reduce one axis at a time.
-     *
-     * Both the shape inference below and every reduce kernel read only
-     * params->dims[0], so a request to reduce two axes silently reduced the
-     * first and returned a shape claiming exactly that -- wrong values under a
-     * plausible-looking shape. Peeling the axes reuses the single-axis path
-     * that is actually implemented. Highest axis first: dropping one shifts
-     * every index above it. */
-    if (params && params->dims && params->num_dims > 1 && params->num_dims <= a->ndim) {
+    if (params && params->dims && params->num_dims > 1) {
         int ax[32];
-        int n = params->num_dims > 32 ? 32 : params->num_dims;
-        for (int i = 0; i < n; i++) {
-            ax[i] = params->dims[i];
-            if (ax[i] < 0)
-                ax[i] += a->ndim;
+        if (params->num_dims > a->ndim || params->num_dims > 32) {
+            LOG_ERROR("reduce: %d axes requested for a %d-D tensor", params->num_dims, a->ndim);
+            return NULL;
         }
-        for (int i = 0; i < n; i++) /* descending */
+        int n = params->num_dims;
+        for (int i = 0; i < n; i++) {
+            ax[i] = resolve_axis(params->dims[i], a->ndim);
+            if (ax[i] < 0)
+                return NULL;
+            for (int j = 0; j < i; j++)
+                if (ax[j] == ax[i]) {
+                    LOG_ERROR("reduce: duplicate axis %d", ax[i]);
+                    return NULL;
+                }
+        }
+        for (int i = 0; i < n; i++)
             for (int j = i + 1; j < n; j++)
                 if (ax[j] > ax[i]) {
                     int t = ax[i];
@@ -483,6 +481,10 @@ static Tensor* uop_reduce_ex(Tensor* a, ReduceParams* params, UOpType type, bool
         }
         return cur;
     }
+
+    if (params && params->dims && params->num_dims == 1 && a->ndim > 0 &&
+        resolve_axis(params->dims[0], a->ndim) < 0)
+        return NULL;
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -549,9 +551,7 @@ Tensor* uop_max_reduce(Tensor* a, ReduceParams* params) {
 Tensor* uop_mean(Tensor* a, ReduceParams* params) { return uop_reduce(a, params, UOP_MEAN); }
 
 /**
- * The params structs are read-only here -- uop_reshape/uop_expand copy the
- * shape into the IR node -- so casting away const is safe and spares every
- * caller a non-const scratch array.
+ * Reshape a to new_shape.
  * @param a (Tensor*)
  * @param new_shape (const int*)
  * @param new_ndim (int)
@@ -623,34 +623,22 @@ Tensor* uop_max_reduce_dim(Tensor* a, int dim, bool keepdim) {
 }
 
 /**
- * Reshape `a` to the target shape; a realized contiguous input keeps a cheap view, while a
- * non-contiguous or still-lazy one emits a real UOP_RESHAPE node, so reshaping never
- * executes the graph.
+ * Reshape a: a realized contiguous input returns a view, otherwise a lazy UOP_RESHAPE node is
+ * emitted.
  * @param a (Tensor*)
  * @param params (ReshapeParams*)
  * @return (Tensor*)
  */
 Tensor* uop_reshape(Tensor* a, ReshapeParams* params) {
-    if (!a || !params) {
+    if (!a || !params || !params->new_shape || params->new_ndim <= 0) {
         CML_ERR_NULL("NULL input to uop_reshape");
     }
+    if (tensor_numel(params->new_shape, params->new_ndim) != a->numel) {
+        LOG_ERROR("uop_reshape: numel mismatch (%zu vs %zu)",
+                  tensor_numel(params->new_shape, params->new_ndim), a->numel);
+        return NULL;
+    }
 
-    /* Building a graph must never run one.
-     *
-     * tensor_reshape() can only return a view when the input is contiguous;
-     * otherwise it falls back to tensor_contiguous(), which clones, which calls
-     * tensor_ensure_executed() -- so what looks like a shape change quietly
-     * executes the graph. During the backward pass that graph is still being
-     * assembled: cml_ir_grad reshapes the incoming gradient, which is routinely
-     * a non-contiguous expand output, and the partial execution reads buffers
-     * whose producers have not run or have already been recycled. That was a
-     * heap-use-after-free on any `reshape -> reduce -> backward`.
-     *
-     * When a view is impossible, emit the node and let the executor lay the
-     * data out. The same goes for a still-lazy input: tensor_reshape() would
-     * realize it to alias its storage, executing (and fusing away) nodes that
-     * cml_ir_grad is still walking. Only a realized contiguous input keeps the
-     * cheap view. */
     if (!a->is_contiguous || (a->ir_node && (!a->is_executed || !a->data))) {
         CMLGraph_t ir = cml_ir_get_or_create_context();
         if (!ir)
@@ -710,7 +698,8 @@ Tensor* uop_permute(Tensor* a, PermuteParams* params) {
     if (params->num_dims != actual_ndim) {
         LOG_ERROR("Permute: num_dims (%d) must match tensor ndim (%d)", params->num_dims,
                   actual_ndim);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
@@ -722,13 +711,15 @@ Tensor* uop_permute(Tensor* a, PermuteParams* params) {
         if (params->perm[i] < 0 || params->perm[i] >= actual_ndim) {
             cml_free(used);
             LOG_ERROR("Permute: invalid dimension %d in permutation", params->perm[i]);
-            error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+            error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__,
+                             __LINE__, __func__);
             return NULL;
         }
         if (used[params->perm[i]]) {
             cml_free(used);
             LOG_ERROR("Permute: duplicate dimension %d in permutation", params->perm[i]);
-            error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+            error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__,
+                             __LINE__, __func__);
             return NULL;
         }
         used[params->perm[i]] = true;
@@ -797,7 +788,8 @@ Tensor* uop_expand(Tensor* a, ExpandParams* params) {
 
     if (params->new_ndim < a->ndim) {
         LOG_ERROR("Expand: new_ndim (%d) must be >= tensor ndim (%d)", params->new_ndim, a->ndim);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
@@ -816,11 +808,12 @@ Tensor* uop_expand(Tensor* a, ExpandParams* params) {
 
     for (int i = 0; i < params->new_ndim; i++) {
         int orig_dim = i >= prepend ? a->shape[i - prepend] : 1;
-        if (orig_dim != params->new_shape[i] && orig_dim != 1 && params->new_shape[i] != 1) {
+        if (orig_dim != params->new_shape[i] && orig_dim != 1) {
             cml_free(broadcast_shape);
             LOG_ERROR("Expand: cannot broadcast dimension %d: %d -> %d", i, orig_dim,
                       params->new_shape[i]);
-            error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+            error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__,
+                             __LINE__, __func__);
             return NULL;
         }
     }
@@ -838,12 +831,6 @@ Tensor* uop_expand(Tensor* a, ExpandParams* params) {
         return NULL;
     }
 
-    /* Compute the broadcast strides for EVERY dim, including the last.  A
-     * broadcast dim (orig size 1, new size > 1) must get stride 0 so all its
-     * indices alias the single source element; only genuinely-present dims keep
-     * the source stride.  The last dim was previously hardcoded to 1, which gave
-     * a broadcast trailing dim a non-zero stride and made strided readers index
-     * past the (smaller) source buffer. */
     for (int i = params->new_ndim - 1; i >= 0; i--) {
         if (i < prepend) {
             new_strides[i] = 0;
@@ -886,7 +873,8 @@ Tensor* uop_stride(Tensor* a, StrideParams* params) {
 
     if (params->num_dims != a->ndim) {
         LOG_ERROR("Stride: num_dims (%d) must match tensor ndim (%d)", params->num_dims, a->ndim);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
@@ -944,7 +932,8 @@ Tensor* uop_slice(Tensor* a, SliceParams* params) {
 
     if (params->num_dims != a->ndim) {
         LOG_ERROR("Slice: num_dims (%d) must match tensor ndim (%d)", params->num_dims, a->ndim);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
@@ -967,15 +956,13 @@ Tensor* uop_slice(Tensor* a, SliceParams* params) {
         int end   = params->end[i];
         int step  = params->step ? params->step[i] : 1;
 
-        /* step 0 divided here before the guard existed (SIGFPE); negative
-         * steps would produce negative strides this strided-view slice
-         * cannot represent. */
         if (step < 1) {
             LOG_ERROR("Slice: step must be >= 1, got %d (dim %d)", step, i);
             cml_free(new_shape);
             if (free_strides)
                 cml_free(strides);
-            error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+            error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__,
+                             __LINE__, __func__);
             return NULL;
         }
 
@@ -1092,13 +1079,19 @@ Tensor* uop_linear(Tensor* input, Tensor* weight, Tensor* bias) {
         CML_ERR_NULL("uop_linear: input must be >=2D, weight must be 2D");
     }
 
-    int K = input->shape[input->ndim - 1]; /* in_features */
-    int N = weight->shape[0];              /* out_features */
+    int K = input->shape[input->ndim - 1];
+    int N = weight->shape[0];
 
     if (weight->shape[1] != K) {
         LOG_ERROR("uop_linear: weight in_features (%d) != input features (%d)", weight->shape[1],
                   K);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
+        return NULL;
+    }
+
+    if (bias && bias->numel != (size_t)N) {
+        LOG_ERROR("uop_linear: bias numel (%zu) != out_features (%d)", bias->numel, N);
         return NULL;
     }
 
@@ -1113,7 +1106,6 @@ Tensor* uop_linear(Tensor* input, Tensor* weight, Tensor* bias) {
         return NULL;
 
     struct IRNode* node = cml_ir_get_tail(ir);
-    /* Output preserves all leading dims: [..., M, K] -> [..., M, N] */
     cml_ir_set_output_shape(node, tensor_shape_copy(input->shape, input->ndim), input->ndim);
     if (!node->output_shape)
         return NULL;
@@ -1150,7 +1142,8 @@ Tensor* uop_gru_cell(Tensor* ih, Tensor* hh, Tensor* hidden) {
         hidden->shape[0] != B) {
         LOG_ERROR("uop_gru_cell: shape mismatch (ih[%d,%d] hh[%d,%d] hidden[%d,%d])", ih->shape[0],
                   ih->shape[1], hh->shape[0], hh->shape[1], hidden->shape[0], hidden->shape[1]);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
@@ -1191,6 +1184,8 @@ Tensor* uop_gru_cell_bwd(Tensor* grad_h, Tensor* ih, Tensor* hh, Tensor* hidden)
     if (!grad_h || !ih || !hh || !hidden) {
         CML_ERR_NULL("NULL tensor input to uop_gru_cell_bwd");
     }
+    if (grad_h->ndim != 2)
+        CML_ERR_NULL("uop_gru_cell_bwd: grad_h must be 2D");
     int B = grad_h->shape[0];
     int H = grad_h->shape[1];
 
@@ -1230,7 +1225,8 @@ Tensor* uop_lstm_cell(Tensor* gates, Tensor* c_prev) {
     if (gates->shape[0] != B || gates->shape[1] != 4 * H) {
         LOG_ERROR("uop_lstm_cell: shape mismatch (gates[%d,%d] c_prev[%d,%d])", gates->shape[0],
                   gates->shape[1], c_prev->shape[0], c_prev->shape[1]);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
@@ -1269,6 +1265,8 @@ Tensor* uop_lstm_cell_bwd(Tensor* grad_packed, Tensor* gates, Tensor* c_prev) {
     if (!grad_packed || !gates || !c_prev) {
         CML_ERR_NULL("NULL tensor input to uop_lstm_cell_bwd");
     }
+    if (c_prev->ndim != 2)
+        CML_ERR_NULL("uop_lstm_cell_bwd: c_prev must be 2D");
     int B = c_prev->shape[0];
     int H = c_prev->shape[1];
 
@@ -1307,7 +1305,8 @@ Tensor* uop_rnn_cell(Tensor* ih, Tensor* hh) {
     int H = ih->shape[1];
     if (hh->shape[0] != B || hh->shape[1] != H) {
         LOG_ERROR("uop_rnn_cell: shape mismatch");
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -1340,6 +1339,8 @@ Tensor* uop_rnn_cell_bwd(Tensor* grad_h, Tensor* h_new) {
     if (!grad_h || !h_new) {
         CML_ERR_NULL("NULL tensor input to uop_rnn_cell_bwd");
     }
+    if (grad_h->ndim != 2)
+        CML_ERR_NULL("uop_rnn_cell_bwd: grad_h must be 2D");
     int B         = grad_h->shape[0];
     int H         = grad_h->shape[1];
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -1413,6 +1414,8 @@ Tensor* uop_layernorm_bwd(Tensor* grad_y, Tensor* x, Tensor* gamma, float eps) {
     if (!grad_y || !x) {
         CML_ERR_NULL("NULL tensor input to uop_layernorm_bwd");
     }
+    if (x->ndim < 1 || x->shape[x->ndim - 1] <= 0)
+        CML_ERR_NULL("uop_layernorm_bwd: x needs a non-empty last dim");
     int D         = x->shape[x->ndim - 1];
     size_t rows   = x->numel / (size_t)D;
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -1487,6 +1490,8 @@ Tensor* uop_rmsnorm_bwd(Tensor* grad_y, Tensor* x, Tensor* weight, float eps) {
     if (!grad_y || !x || !weight) {
         CML_ERR_NULL("NULL tensor input to uop_rmsnorm_bwd");
     }
+    if (x->ndim < 1 || x->shape[x->ndim - 1] <= 0)
+        CML_ERR_NULL("uop_rmsnorm_bwd: x needs a non-empty last dim");
     int D         = x->shape[x->ndim - 1];
     size_t rows   = x->numel / (size_t)D;
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -1709,7 +1714,8 @@ Tensor* uop_arange_op(float start, float end, float step, DType dtype, DeviceTyp
     int n = (int)ceilf((end - start) / step);
     if (n <= 0) {
         LOG_ERROR("uop_arange_op: empty range (start=%g end=%g step=%g)", start, end, step);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
@@ -1757,7 +1763,8 @@ Tensor* uop_arange_op(float start, float end, float step, DType dtype, DeviceTyp
 Tensor* uop_eye_op(int n, DType dtype, DeviceType device) {
     if (n <= 0) {
         LOG_ERROR("uop_eye_op: n must be positive, got %d", n);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
@@ -1810,7 +1817,8 @@ Tensor* uop_rand_int(int low, int high, int* shape, int ndim, DType dtype, Devic
     }
     if (low >= high) {
         LOG_ERROR("uop_rand_int: low (%d) must be less than high (%d)", low, high);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
@@ -1857,14 +1865,11 @@ Tensor* uop_gather(Tensor* input, Tensor* indices, int dim) {
     }
     if (gather_dim < 0 || gather_dim >= input->ndim) {
         LOG_ERROR("uop_gather: invalid dimension %d for input with %d dims", dim, input->ndim);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
 
-    /* Output shape: indices.shape + input.shape[gather_dim+1:] (NumPy-style gather).
-     * out_ndim = indices->ndim + (input->ndim - 1 - gather_dim); the old formula
-     * (indices->ndim + input->ndim - 1) over-counted by gather_dim and left the
-     * trailing shape entries uninitialized (garbage numel) for non-zero dims. */
     int tail     = input->ndim - 1 - gather_dim;
     int out_ndim = indices->ndim + tail;
     if (out_ndim <= 0) {
@@ -2066,7 +2071,8 @@ Tensor* uop_softmax_bwd(Tensor* grad_y, Tensor* y) {
     }
     if (grad_y->numel != y->numel) {
         LOG_ERROR("uop_softmax_bwd: grad_y/y numel mismatch (%zu vs %zu)", grad_y->numel, y->numel);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -2125,7 +2131,8 @@ Tensor* uop_log_softmax_bwd(Tensor* grad_y, Tensor* y) {
     if (grad_y->numel != y->numel) {
         LOG_ERROR("uop_log_softmax_bwd: grad_y/y numel mismatch (%zu vs %zu)", grad_y->numel,
                   y->numel);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -2148,11 +2155,10 @@ Tensor* uop_softmax(Tensor* x, int dim) {
         CML_ERR_NULL("NULL tensor input to uop_softmax");
     }
 
-    /* The common last-dim softmax runs as one fused kernel (and one fused
-     * backward); the kernel computes in f32 and casts half inputs/outputs at the
-     * boundary. Other axes keep the explicit reduce/expand chain below. */
     int ndim = x->ndim;
-    int d    = dim < 0 ? dim + ndim : dim;
+    int d    = resolve_axis(dim, ndim);
+    if (d < 0)
+        return NULL;
     if (d == ndim - 1)
         return uop_softmax_lastdim(x);
 
@@ -2165,10 +2171,6 @@ Tensor* uop_softmax(Tensor* x, int dim) {
     if (!max_x)
         return NULL;
 
-    /* Broadcast the reduced max/sum back to x's shape *explicitly* (via EXPAND)
-     * rather than relying on binary-op broadcast: EXPAND has an exact VJP, so
-     * graph-autodiff differentiates softmax correctly (implicit broadcast does
-     * not reduce the gradient row-wise for [rows,N]-[rows,1]). */
     ExpandParams ep = {x->shape, x->ndim};
 
     Tensor* max_e = uop_expand(max_x, &ep);
@@ -2303,7 +2305,7 @@ Tensor* uop_argmin(Tensor* a, ReduceParams* params) {
  * @return (Tensor*)
  */
 Tensor* uop_cumsum(Tensor* a, int dim) {
-    if (!a)
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -2425,6 +2427,9 @@ static int add_pad_node(CMLGraph_t ir, Tensor* a, int* pad_widths, int num_dims,
 static Tensor* uop_pad_impl(Tensor* a, int* pad_widths, int num_dims, int mode, float value) {
     if (!a || !pad_widths || num_dims != a->ndim)
         return NULL;
+    for (int i = 0; i < a->ndim; i++)
+        if (a->shape[i] + pad_widths[i * 2] + pad_widths[i * 2 + 1] < 0)
+            return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
         return NULL;
@@ -2460,7 +2465,7 @@ Tensor* uop_pad(Tensor* a, int* pad_widths, int num_dims, float value) {
  * @return (Tensor*)
  */
 Tensor* uop_sort(Tensor* a, int dim, bool descending) {
-    if (!a)
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -2491,7 +2496,7 @@ Tensor* uop_sort(Tensor* a, int dim, bool descending) {
  * @return (Tensor*)
  */
 Tensor* uop_argsort(Tensor* a, int dim, bool descending) {
-    if (!a)
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -2527,11 +2532,14 @@ Tensor* uop_argsort(Tensor* a, int dim, bool descending) {
 Tensor* uop_topk(Tensor* a, int k, int dim, bool largest, Tensor** indices_out) {
     if (!a || k <= 0)
         return NULL;
+    int resolved_dim = resolve_axis(dim, a->ndim);
+    if (resolved_dim < 0 || k > a->shape[resolved_dim] || a->ndim > 16) {
+        LOG_ERROR("uop_topk: invalid k=%d / dim=%d for a %d-D tensor", k, dim, a->ndim);
+        return NULL;
+    }
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
         return NULL;
-
-    int resolved_dim = dim < 0 ? a->ndim + dim : dim;
 
     TopkParams* params = cml_malloc(sizeof(TopkParams));
     if (!params)
@@ -2554,7 +2562,9 @@ Tensor* uop_topk(Tensor* a, int k, int dim, bool largest, Tensor** indices_out) 
         out_shape   = tensor_shape_copy(shape, 1);
         out_ndim    = 1;
     } else {
-        out_shape               = tensor_shape_copy(a->shape, a->ndim);
+        out_shape = tensor_shape_copy(a->shape, a->ndim);
+        if (!out_shape)
+            return NULL;
         out_shape[resolved_dim] = k;
         out_ndim                = a->ndim;
     }
@@ -2563,19 +2573,10 @@ Tensor* uop_topk(Tensor* a, int k, int dim, bool largest, Tensor** indices_out) 
     Tensor* values = tensor_from_ir_node(node, ir);
 
     if (indices_out) {
-        /* The top-k indices are the first k of the full ordering.
-         *
-         * This used to emit an ARGSORT over the whole axis and then simply
-         * relabel the node's output shape to have k along `dim` -- but the
-         * kernel still wrote `count` indices per lane into a buffer sized for
-         * k, so the reader walked it at the wrong stride and every lane after
-         * the first was garbage (top-2 of [[3,1,2],[9,7,8]] reported indices
-         * [[0,2],[1,0]] instead of [[0,2],[0,2]]). Shrinking the ordering is
-         * the operation the relabel was pretending to be. */
         Tensor* order = uop_argsort(a, resolved_dim, largest);
         if (order) {
             int st[16], en[16];
-            int nd = a->ndim < 16 ? a->ndim : 16;
+            int nd = a->ndim;
             for (int d = 0; d < nd; d++) {
                 st[d] = 0;
                 en[d] = a->shape[d];
@@ -2597,7 +2598,7 @@ Tensor* uop_topk(Tensor* a, int k, int dim, bool largest, Tensor** indices_out) 
  * @return (Tensor*)
  */
 Tensor* uop_cumprod(Tensor* a, int dim) {
-    if (!a)
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -2637,9 +2638,6 @@ Tensor* uop_bitwise_and(Tensor* a, Tensor* b) {
         return NULL;
 
     struct IRNode* node = cml_ir_get_tail(ir);
-    /* Broadcast, don't just adopt a's shape: these copied a->shape, so
-     * bitwise_and([1], [2,1,4]) claimed shape [1] and dropped the operand that
-     * actually determined the result. Every other binary op broadcasts. */
     if (cml_ir_compute_broadcast_shape(node) != 0)
         return NULL;
     return tensor_from_ir_node(node, ir);
@@ -2663,9 +2661,6 @@ Tensor* uop_bitwise_or(Tensor* a, Tensor* b) {
         return NULL;
 
     struct IRNode* node = cml_ir_get_tail(ir);
-    /* Broadcast, don't just adopt a's shape: these copied a->shape, so
-     * bitwise_and([1], [2,1,4]) claimed shape [1] and dropped the operand that
-     * actually determined the result. Every other binary op broadcasts. */
     if (cml_ir_compute_broadcast_shape(node) != 0)
         return NULL;
     return tensor_from_ir_node(node, ir);
@@ -2689,9 +2684,6 @@ Tensor* uop_bitwise_xor(Tensor* a, Tensor* b) {
         return NULL;
 
     struct IRNode* node = cml_ir_get_tail(ir);
-    /* Broadcast, don't just adopt a's shape: these copied a->shape, so
-     * bitwise_and([1], [2,1,4]) claimed shape [1] and dropped the operand that
-     * actually determined the result. Every other binary op broadcasts. */
     if (cml_ir_compute_broadcast_shape(node) != 0)
         return NULL;
     return tensor_from_ir_node(node, ir);
@@ -2728,13 +2720,12 @@ Tensor* uop_nonzero(Tensor* a) {
     if (!a)
         return NULL;
     tensor_ensure_executed(a);
-    float* data = (float*)tensor_data_ptr(a);
-    if (!data)
+    if (!tensor_data_ptr(a))
         return NULL;
 
     int count = 0;
     for (size_t i = 0; i < a->numel; i++) {
-        if (data[i] != 0.0f)
+        if (tensor_get_float(a, i) != 0.0f)
             count++;
     }
 
@@ -2807,7 +2798,6 @@ DEFINE_NOGRAD_UNARY_UOP(uop_logical_not, UOP_LOGICAL_NOT)
         return uop_binary_ex(a, b, uop_type, has_grad, BINARY_DTYPE_INFERRED);                     \
     }
 
-/* Comparisons return DTYPE_BOOL (numpy-style) and carry no gradient. */
 #define DEFINE_BOOL_CMP_UOP(name, uop_type)                                                        \
     Tensor* name(Tensor* a, Tensor* b) {                                                           \
         return uop_binary_ex(a, b, uop_type, false, BINARY_DTYPE_BOOL);                            \
@@ -2895,7 +2885,7 @@ Tensor* uop_logsumexp(Tensor* a, ReduceParams* params) {
  * @return (Tensor*)
  */
 Tensor* uop_cummax(Tensor* a, int dim) {
-    if (!a)
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -2924,7 +2914,7 @@ Tensor* uop_cummax(Tensor* a, int dim) {
  * @return (Tensor*)
  */
 Tensor* uop_cummin(Tensor* a, int dim) {
-    if (!a)
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -2955,7 +2945,7 @@ Tensor* uop_cummin(Tensor* a, int dim) {
  * @return (Tensor*)
  */
 Tensor* uop_cat(Tensor** tensors, int num_tensors, int dim) {
-    if (!tensors || num_tensors <= 0)
+    if (!tensors || num_tensors <= 0 || !tensors[0])
         return NULL;
     if (dim < 0)
         dim = tensors[0]->ndim + dim;
@@ -3007,7 +2997,7 @@ Tensor* uop_cat(Tensor** tensors, int num_tensors, int dim) {
  * @return (Tensor*)
  */
 Tensor* uop_stack(Tensor** tensors, int num_tensors, int dim) {
-    if (!tensors || num_tensors <= 0)
+    if (!tensors || num_tensors <= 0 || !tensors[0])
         return NULL;
     int ndim = tensors[0]->ndim;
     if (dim < 0)
@@ -3064,10 +3054,8 @@ Tensor* uop_stack(Tensor** tensors, int num_tensors, int dim) {
  * @return (Tensor*)
  */
 Tensor* uop_scatter(Tensor* a, int dim, Tensor* index, Tensor* src) {
-    if (!a || !index || !src)
+    if (!a || !index || !src || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
-    if (dim < 0)
-        dim = a->ndim + dim;
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -3097,10 +3085,8 @@ Tensor* uop_scatter(Tensor* a, int dim, Tensor* index, Tensor* src) {
  * @return (Tensor*)
  */
 Tensor* uop_roll(Tensor* a, int shift, int dim) {
-    if (!a)
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
-    if (dim < 0)
-        dim = a->ndim + dim;
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -3128,10 +3114,8 @@ Tensor* uop_roll(Tensor* a, int shift, int dim) {
  * @return (Tensor*)
  */
 Tensor* uop_flip(Tensor* a, int dim) {
-    if (!a)
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
-    if (dim < 0)
-        dim = a->ndim + dim;
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -3220,8 +3204,11 @@ Tensor* uop_unflatten(Tensor* a, int dim, int* sizes, int num_sizes) {
         return NULL;
 
     int product = 1;
-    for (int i = 0; i < num_sizes; i++)
+    for (int i = 0; i < num_sizes; i++) {
+        if (sizes[i] < 0)
+            return NULL;
         product *= sizes[i];
+    }
     if (product != a->shape[dim])
         return NULL;
 
@@ -3272,7 +3259,7 @@ Tensor* uop_unflatten(Tensor* a, int dim, int* sizes, int num_sizes) {
  * @return (Tensor*)
  */
 Tensor* uop_diag(Tensor* a, int offset) {
-    if (!a)
+    if (!a || (a->ndim != 1 && a->ndim != 2))
         return NULL;
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -3294,12 +3281,10 @@ Tensor* uop_diag(Tensor* a, int offset) {
 
     struct IRNode* node = cml_ir_get_tail(ir);
     if (a->ndim == 1) {
-
         int n           = a->shape[0] + abs(offset);
         int out_shape[] = {n, n};
         cml_ir_set_output_shape(node, tensor_shape_copy(out_shape, 2), 2);
     } else if (a->ndim == 2) {
-
         int rows = a->shape[0], cols = a->shape[1];
         int diag_len = 0;
         if (offset >= 0)
@@ -3310,9 +3295,6 @@ Tensor* uop_diag(Tensor* a, int offset) {
             diag_len = 0;
         int out_shape[] = {diag_len};
         cml_ir_set_output_shape(node, tensor_shape_copy(out_shape, 1), 1);
-    } else {
-        cml_free(params);
-        return NULL;
     }
     return tensor_from_ir_node(node, ir);
 }
@@ -3402,6 +3384,9 @@ Tensor* uop_lerp(Tensor* a, Tensor* b, Tensor* t) {
 Tensor* uop_tile(Tensor* a, int* repeats, int num_dims) {
     if (!a || !repeats || num_dims != a->ndim)
         return NULL;
+    for (int i = 0; i < num_dims; i++)
+        if (repeats[i] < 0)
+            return NULL;
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -3515,6 +3500,13 @@ Tensor* uop_trace(Tensor* a) {
 Tensor* uop_shrink(Tensor* a, int* starts, int* ends, int num_dims) {
     if (!a || !starts || !ends || num_dims != a->ndim)
         return NULL;
+    for (int i = 0; i < num_dims; i++) {
+        if (starts[i] < 0 || starts[i] > ends[i] || ends[i] > a->shape[i]) {
+            LOG_ERROR("uop_shrink: bad range [%d, %d) on dim %d of extent %d", starts[i], ends[i],
+                      i, a->shape[i]);
+            return NULL;
+        }
+    }
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -3566,7 +3558,7 @@ Tensor* uop_shrink(Tensor* a, int* starts, int* ends, int num_dims) {
  * @return (Tensor*)
  */
 Tensor* uop_logcumsumexp(Tensor* a, int dim) {
-    if (!a)
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -3723,8 +3715,18 @@ Tensor* uop_logsigmoid(Tensor* x) {
  * @return (Tensor*)
  */
 Tensor* uop_unfold(Tensor* a, int kernel_size, int stride) {
-    if (!a)
+    if (!a || a->ndim < 1)
         return NULL;
+    int last_dim = a->shape[a->ndim - 1];
+    int num_windows =
+        kernel_size > 0 ? (last_dim - kernel_size) / (stride > 0 ? stride : 1) + 1 : 0;
+    if (kernel_size <= 0 || kernel_size > last_dim || num_windows <= 0) {
+        LOG_ERROR("uop_unfold: invalid params (kernel_size=%d, stride=%d for dim=%d)", kernel_size,
+                  stride, last_dim);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
+        return NULL;
+    }
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
         return NULL;
@@ -3742,15 +3744,6 @@ Tensor* uop_unfold(Tensor* a, int kernel_size, int stride) {
     }
 
     struct IRNode* node = cml_ir_get_tail(ir);
-
-    int last_dim    = a->shape[a->ndim - 1];
-    int num_windows = (last_dim - kernel_size) / params->stride + 1;
-    if (num_windows <= 0) {
-        LOG_ERROR("uop_unfold: invalid params (kernel_size=%d, stride=%d for dim=%d)", kernel_size,
-                  params->stride, last_dim);
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
-        return NULL;
-    }
 
     int out_ndim = a->ndim + 1;
     cml_ir_set_output_shape(node, cml_malloc((size_t)out_ndim * sizeof(int)), out_ndim);
@@ -3777,6 +3770,16 @@ Tensor* uop_unfold(Tensor* a, int kernel_size, int stride) {
 Tensor* uop_fold(Tensor* a, int kernel_size, int stride, int output_len) {
     if (!a || a->ndim < 2)
         return NULL;
+    {
+        int s  = stride > 0 ? stride : 1;
+        int nw = a->shape[a->ndim - 2];
+        if (kernel_size <= 0 || a->shape[a->ndim - 1] != kernel_size || output_len < 0 ||
+            (nw > 0 && (long long)(nw - 1) * s + kernel_size > output_len)) {
+            LOG_ERROR("uop_fold: [..., %d, %d] windows (stride %d) do not fit output_len %d", nw,
+                      a->shape[a->ndim - 1], s, output_len);
+            return NULL;
+        }
+    }
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
         return NULL;
@@ -3795,7 +3798,7 @@ Tensor* uop_fold(Tensor* a, int kernel_size, int stride, int output_len) {
     }
     struct IRNode* node = cml_ir_get_tail(ir);
 
-    int out_ndim = a->ndim - 1; /* drops the kernel_size axis */
+    int out_ndim = a->ndim - 1;
     cml_ir_set_output_shape(node, cml_malloc((size_t)out_ndim * sizeof(int)), out_ndim);
     if (!node->output_shape)
         return NULL;
@@ -4119,20 +4122,15 @@ Tensor** uop_split(Tensor* a, int split_size, int dim, int* num_splits) {
             steps[d]  = 1;
         }
 
-        SliceParams* sp = cml_malloc(sizeof(SliceParams));
-        if (!sp) {
-            cml_free(starts);
-            cml_free(ends);
-            cml_free(steps);
+        SliceParams sp = {.start = starts, .end = ends, .step = steps, .num_dims = a->ndim};
+        results[i]     = uop_slice(a, &sp);
+        cml_free(starts);
+        cml_free(ends);
+        cml_free(steps);
+        if (!results[i]) {
             cml_free(results);
             return NULL;
         }
-        sp->start    = starts;
-        sp->end      = ends;
-        sp->step     = steps;
-        sp->num_dims = a->ndim;
-
-        results[i] = uop_slice(a, sp);
     }
 
     return results;
@@ -4190,7 +4188,6 @@ Tensor** uop_meshgrid(Tensor** tensors, int num_tensors, int* num_outputs) {
     }
 
     for (int i = 0; i < num_tensors; i++) {
-
         int* reshape = cml_malloc((size_t)num_tensors * sizeof(int));
         if (!reshape) {
             cml_free(out_shape);
@@ -4292,22 +4289,7 @@ Tensor* uop_diagonal(Tensor* a, int offset, int dim1, int dim2) {
  * @return (Tensor*)
  */
 Tensor* uop_pad_reflect(Tensor* a, int* pad_widths, int num_dims) {
-    if (!a || !pad_widths || num_dims != a->ndim)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    if (add_pad_node(ir, a, pad_widths, num_dims, 0.0f, PAD_REFLECT) != 0)
-        return NULL;
-
-    int* out_shape = cml_malloc((size_t)a->ndim * sizeof(int));
-    if (!out_shape)
-        return NULL;
-    for (int i = 0; i < a->ndim; i++) {
-        out_shape[i] = a->shape[i] + pad_widths[i * 2] + pad_widths[i * 2 + 1];
-    }
-    return finish_reshaped_unary(ir, a, out_shape, a->ndim);
+    return uop_pad_impl(a, pad_widths, num_dims, PAD_REFLECT, 0.0f);
 }
 
 /**
@@ -4339,7 +4321,8 @@ Tensor* uop_sdpa(Tensor* q, Tensor* k, Tensor* v, Tensor* mask, Tensor* bias, fl
     }
     if (q->ndim != 4 || k->ndim != 4 || v->ndim != 4) {
         LOG_ERROR("uop_sdpa: q/k/v must be 4D [B,H,S,D]");
-        error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
+        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
+                         __func__);
         return NULL;
     }
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -4387,14 +4370,10 @@ Tensor* uop_scaled_dot_product_attention_bias(Tensor* q, Tensor* k, Tensor* v, T
     int d_k     = q->shape[q->ndim - 1];
     float scale = 1.0f / sqrtf((float)d_k);
 
-    /* Fused flash-style attention for the common 4D [B,H,S,D] layout under the
-     * default graph autodiff (its VJP is the primitive attention backward). Eager
-     * backward mode keeps the explicit compose, whose per-op VJPs it understands. */
-    if (q->ndim == 4 && k->ndim == 4 && v->ndim == 4 && cml_autodiff_use_graph()) {
+    if (q->ndim == 4 && k->ndim == 4 && v->ndim == 4) {
         Tensor* o = uop_sdpa(q, k, v, mask, attn_bias, scale);
         if (o)
             return o;
-        /* fall through to the compose on failure */
     }
 
     PermuteParams perm_params = {0};
@@ -4417,10 +4396,6 @@ Tensor* uop_scaled_dot_product_attention_bias(Tensor* q, Tensor* k, Tensor* v, T
     if (!scores)
         return NULL;
 
-    /* Scale by a 1-element constant and let uop_mul broadcast it, instead of
-     * materialising a full scores-shaped fill of 1/sqrt(d_k) every call. The
-     * scale is a constant, so only scores' gradient (dout * scale) matters. For
-     * the unexpected rank > 8 case, fall back to a full-shape fill. */
     int one_shape[8];
     const int use_scalar = scores->ndim <= 8;
     if (use_scalar)
@@ -4434,8 +4409,6 @@ Tensor* uop_scaled_dot_product_attention_bias(Tensor* q, Tensor* k, Tensor* v, T
     if (!scaled)
         return NULL;
 
-    /* Additive attention bias (e.g. T5 relative position bias), applied to
-     * the scaled logits before masking/softmax; shape must match scores. */
     if (attn_bias) {
         scaled = uop_add(scaled, attn_bias);
         if (!scaled)
@@ -4498,7 +4471,6 @@ int uop_execute(UOp* uop) {
  * @return (Tensor*)
  */
 Tensor* uop_create_and_execute(UOpType type, Tensor** inputs, int num_inputs, void* params) {
-
     (void)params;
 
     if (!inputs || num_inputs <= 0) {
@@ -4820,8 +4792,6 @@ Tensor* uop_create_and_execute(UOpType type, Tensor** inputs, int num_inputs, vo
     return NULL;
 }
 
-/* ── Lazy allocation ─────────────────────────────────────────────────────── */
-
 /**
  * Lazy UOP_ALLOC source node: an uninitialized tensor of the given shape/dtype/device.
  * @param shape (int*)
@@ -4861,5 +4831,3 @@ Tensor* uop_alloc(int* shape, int ndim, DType dtype, DeviceType device) {
 
     return cml_uop_finish_source_node(ir, shape, ndim, dtype, device);
 }
-
-/* In-graph optimizer steps moved to src/ops/uops_optim_steps.c */
