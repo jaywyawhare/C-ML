@@ -9,11 +9,38 @@
 #include "ops/ir/ir.h"
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
+#include "tensor/dtype_access.h"
 
 /**
- * Build a COO sparse tensor from 2-D `indices` [nnz, ndim] and 1-D `values`
- * [nnz]; both are cloned so the result owns its data. Returns NULL on a shape
- * mismatch or OOM.
+ * Dense INT32 copy of a coordinate tensor of any dtype/layout (readers index it as int32).
+ * @param indices (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* sparse_indices_to_i32(Tensor* indices) {
+    Tensor* dense = tensor_clone(indices);
+    if (!dense || dense->dtype == DTYPE_INT32)
+        return dense;
+    TensorConfig cfg = (TensorConfig){
+        .dtype = DTYPE_INT32, .device = dense->device, .has_dtype = true, .has_device = true};
+    Tensor* out = tensor_empty(dense->shape, dense->ndim, &cfg);
+    if (out && out->numel > 0 && tensor_ensure_executed(out) != 0) {
+        tensor_free(out);
+        out = NULL;
+    }
+    if (out) {
+        int32_t* o = (int32_t*)out->data;
+        for (size_t i = 0; i < dense->numel; i++)
+            o[i] = cml_dtype_is_int(dense->dtype)
+                       ? (int32_t)cml_load_i64(dense->data, i, dense->dtype)
+                       : (int32_t)lrint(cml_load_f64(dense->data, i, dense->dtype));
+    }
+    tensor_free(dense);
+    return out;
+}
+
+/**
+ * Build a COO sparse tensor from cloned [nnz, ndim] indices and [nnz] values; NULL on mismatch or
+ * OOM.
  * @param indices (Tensor*)
  * @param values (Tensor*)
  * @param dense_shape (const int*)
@@ -59,8 +86,7 @@ SparseCOOData* sparse_coo_tensor(Tensor* indices, Tensor* values, const int* den
         return NULL;
     }
 
-    /* Clone indices and values tensors so the sparse tensor owns its own copies */
-    sparse->indices = tensor_clone(indices);
+    sparse->indices = sparse_indices_to_i32(indices);
     sparse->values  = tensor_clone(values);
 
     if (!sparse->indices || !sparse->values) {
@@ -102,18 +128,17 @@ SparseCOOData* sparse_from_dense(Tensor* dense) {
         return NULL;
     }
 
-    tensor_ensure_executed(dense);
-
-    float* data = (float*)dense->data;
-    if (!data) {
-        LOG_ERROR("sparse_from_dense: NULL data pointer");
+    Tensor* src = tensor_clone(dense);
+    if (!src) {
+        LOG_ERROR("sparse_from_dense: failed to materialize input");
         return NULL;
     }
+    const char* data = (const char*)src->data;
+    size_t esz       = cml_dtype_size(src->dtype);
 
-    /* First pass: count non-zeros */
     int nnz = 0;
-    for (size_t i = 0; i < dense->numel; i++) {
-        if (data[i] != 0.0f) {
+    for (size_t i = 0; i < src->numel; i++) {
+        if (cml_load_f64(data, i, src->dtype) != 0.0) {
             nnz++;
         }
     }
@@ -124,7 +149,6 @@ SparseCOOData* sparse_from_dense(Tensor* dense) {
 
     int ndim = dense->ndim;
 
-    /* Allocate indices [nnz, ndim] as INT32 and values [nnz] as same dtype */
     int idx_shape[]         = {nnz, ndim};
     TensorConfig idx_config = (TensorConfig){
         .dtype = DTYPE_INT32, .device = dense->device, .has_dtype = true, .has_device = true};
@@ -133,7 +157,6 @@ SparseCOOData* sparse_from_dense(Tensor* dense) {
     if (nnz > 0) {
         indices = tensor_empty(idx_shape, 2, &idx_config);
     } else {
-        /* For zero nnz, create a minimal tensor */
         int zero_shape[] = {0, ndim};
         indices          = tensor_empty(zero_shape, 2, &idx_config);
     }
@@ -154,36 +177,38 @@ SparseCOOData* sparse_from_dense(Tensor* dense) {
             tensor_free(indices);
         if (values)
             tensor_free(values);
+        tensor_free(src);
         LOG_ERROR("sparse_from_dense: failed to allocate index/value tensors");
         return NULL;
     }
 
     if (nnz > 0) {
         int32_t* idx_data = (int32_t*)indices->data;
-        float* val_data   = (float*)values->data;
+        char* val_data    = (char*)values->data;
 
         if (!idx_data || !val_data) {
             tensor_free(indices);
             tensor_free(values);
+            tensor_free(src);
             LOG_ERROR("sparse_from_dense: NULL data after allocation");
             return NULL;
         }
 
-        /* Second pass: fill indices and values */
         int count = 0;
         for (size_t flat = 0; flat < dense->numel; flat++) {
-            if (data[flat] != 0.0f) {
-                /* Convert flat index to multi-dimensional coordinates */
+            if (cml_load_f64(data, flat, src->dtype) != 0.0) {
                 size_t remainder = flat;
                 for (int d = ndim - 1; d >= 0; d--) {
                     idx_data[count * ndim + d] = (int32_t)(remainder % dense->shape[d]);
                     remainder /= dense->shape[d];
                 }
-                val_data[count] = data[flat];
+                memcpy(val_data + (size_t)count * esz, data + flat * esz, esz);
                 count++;
             }
         }
     }
+
+    tensor_free(src);
 
     SparseCOOData* sparse = cml_calloc(1, sizeof(SparseCOOData));
     if (!sparse) {
@@ -226,7 +251,6 @@ Tensor* sparse_to_dense(SparseCOOData* sparse, const TensorConfig* config) {
         return NULL;
     }
 
-    /* Create a zero-filled tensor with the dense shape */
     Tensor* output = tensor_zeros(sparse->dense_shape, sparse->dense_ndim, config);
     if (!output) {
         LOG_ERROR("sparse_to_dense: failed to create output tensor");
@@ -242,8 +266,8 @@ Tensor* sparse_to_dense(SparseCOOData* sparse, const TensorConfig* config) {
     tensor_ensure_executed(output);
 
     int32_t* idx_data = (int32_t*)sparse->indices->data;
-    float* val_data   = (float*)sparse->values->data;
-    float* out_data   = (float*)output->data;
+    void* val_data    = sparse->values->data;
+    void* out_data    = output->data;
 
     if (!idx_data || !val_data || !out_data) {
         LOG_ERROR("sparse_to_dense: NULL data pointers");
@@ -253,18 +277,24 @@ Tensor* sparse_to_dense(SparseCOOData* sparse, const TensorConfig* config) {
 
     int ndim = sparse->dense_ndim;
 
-    /* Place each non-zero value at its coordinate in the dense tensor */
     for (int i = 0; i < sparse->nnz; i++) {
-        /* Compute flat index from multi-dimensional coordinates */
         size_t flat   = 0;
         size_t stride = 1;
+        bool in_range = true;
         for (int d = ndim - 1; d >= 0; d--) {
-            flat += (size_t)idx_data[i * ndim + d] * stride;
-            stride *= sparse->dense_shape[d];
+            int32_t c = idx_data[(size_t)i * ndim + d];
+            if (c < 0 || c >= sparse->dense_shape[d]) {
+                in_range = false;
+                break;
+            }
+            flat += (size_t)c * stride;
+            stride *= (size_t)sparse->dense_shape[d];
         }
 
-        if (flat < output->numel) {
-            out_data[flat] += val_data[i];
+        if (in_range) {
+            double v = cml_load_f64(out_data, flat, output->dtype) +
+                       cml_load_f64(val_data, (size_t)i, sparse->values->dtype);
+            cml_store_f64(out_data, flat, output->dtype, v);
         }
     }
 
@@ -272,11 +302,7 @@ Tensor* sparse_to_dense(SparseCOOData* sparse, const TensorConfig* config) {
 }
 
 /**
- * Split the [nnz, 2] coordinate tensor into two eager INT32 columns. The
- * backward VJPs gather/scatter rows with the primitive uops, which need 1-D
- * index tensors; keeping them as eager tensors (not params blobs) lets both
- * autograd engines read them without special-casing. Returns NULL on failure
- * and owns nothing else.
+ * Extract one column of the [nnz, 2] coordinates as an eager 1-D INT32 tensor.
  * @param sparse (SparseCOOData*)
  * @param column (int)
  * @return (Tensor*)
@@ -301,9 +327,7 @@ static Tensor* spmm_split_coords(SparseCOOData* sparse, int column) {
 }
 
 /**
- * Sparse-dense matmul: [M,K] COO times [K,N] dense -> [M,N] dense, computed
- * eagerly. When either operand requires grad, records a pre-executed SPMM IR
- * node for autograd. Out-of-range coordinates are dropped. NULL on error.
+ * Sparse-dense matmul [M,K] COO x [K,N] dense, recording an SPMM node when grad is required.
  * @param sparse (SparseCOOData*)
  * @param dense (Tensor*)
  * @return (Tensor*)
@@ -314,7 +338,6 @@ Tensor* sparse_matmul(SparseCOOData* sparse, Tensor* dense) {
         return NULL;
     }
 
-    /* Validate sparse is 2D */
     if (sparse->dense_ndim != 2) {
         LOG_ERROR("sparse_matmul: sparse tensor must be 2D, got %dD", sparse->dense_ndim);
         return NULL;
@@ -324,6 +347,12 @@ Tensor* sparse_matmul(SparseCOOData* sparse, Tensor* dense) {
 
     if (dense->ndim != 2) {
         LOG_ERROR("sparse_matmul: dense tensor must be 2D, got %dD", dense->ndim);
+        return NULL;
+    }
+
+    if (dense->dtype != DTYPE_FLOAT32 || !sparse->values ||
+        sparse->values->dtype != DTYPE_FLOAT32) {
+        LOG_ERROR("sparse_matmul: only float32 values and dense operands are supported");
         return NULL;
     }
 
@@ -337,15 +366,10 @@ Tensor* sparse_matmul(SparseCOOData* sparse, Tensor* dense) {
         return NULL;
     }
 
-    /* Create output [M, N] */
     int out_shape[]     = {M, N};
     TensorConfig config = (TensorConfig){
         .dtype = dense->dtype, .device = dense->device, .has_dtype = true, .has_device = true};
 
-    /* When autograd is in play, allocate eagerly instead of via tensor_zeros:
-     * the FILL node tensor_zeros creates would join the same graph as the
-     * SPMM node below, and realizing that node during backward would re-zero
-     * the already-computed result. */
     bool any_grad  = dense->requires_grad || (sparse->values && sparse->values->requires_grad);
     Tensor* output = NULL;
     if (any_grad) {
@@ -374,13 +398,6 @@ Tensor* sparse_matmul(SparseCOOData* sparse, Tensor* dense) {
         tensor_ensure_executed(output);
     }
 
-    /* Record the op for autograd. spMM executes eagerly (the kernel below has
-     * already produced `output`), so the IR node is attached pre-executed:
-     * graph realization skips it via the is_executed flags, while both the
-     * eager and the graph-level backward walks can still find it and its
-     * inputs. Out-of-range coordinates are silently dropped by the forward
-     * kernel; gradients cannot be attributed for them, so such a sparse
-     * operand is simply not recorded as differentiable. */
     if (any_grad) {
         bool coords_valid = true;
         if (sparse->nnz > 0) {
@@ -452,7 +469,10 @@ Tensor* sparse_matmul(SparseCOOData* sparse, Tensor* dense) {
         return NULL;
     }
 
-    /* SpMM: for each non-zero A[row, col] = v, accumulate v * B[col, :] into C[row, :] */
+    size_t ds0 = dense->strides ? dense->strides[0] : (size_t)N;
+    size_t ds1 = dense->strides ? dense->strides[1] : 1;
+    dense_data += dense->storage_offset;
+
     for (int i = 0; i < sparse->nnz; i++) {
         int row = idx_data[i * 2 + 0];
         int col = idx_data[i * 2 + 1];
@@ -462,7 +482,7 @@ Tensor* sparse_matmul(SparseCOOData* sparse, Tensor* dense) {
             continue;
 
         for (int n = 0; n < N; n++) {
-            out_data[row * N + n] += v * dense_data[col * N + n];
+            out_data[(size_t)row * N + n] += v * dense_data[(size_t)col * ds0 + (size_t)n * ds1];
         }
     }
 
@@ -484,11 +504,6 @@ SparseCOOData* sparse_coalesce(SparseCOOData* sparse) {
 
     LOG_DEBUG("sparse_coalesce: coalescing %d entries", sparse->nnz);
 
-    /*
-     * Simple approach: convert to dense via sparse_to_dense, then convert
-     * back with sparse_from_dense. The dense round-trip naturally sums
-     * duplicate indices and produces sorted, unique entries.
-     */
     TensorConfig config = (TensorConfig){
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 

@@ -97,18 +97,15 @@ bool cml_image_dtype_compatible(const int* shape, int ndim, CMLImageFormat forma
     if (channels == 0)
         return false;
 
-    /* Last dim must be divisible by channels */
     int last_dim = shape[ndim - 1];
     if (last_dim % channels != 0)
         return false;
 
-    /* Total elements must fit in 2D texture */
     size_t total = 0;
     if (!tensor_numel_checked(shape, ndim, &total))
         return false;
     size_t pixels = total / (size_t)channels;
 
-    /* Max texture dimensions (conservative GPU limit) */
     size_t max_dim = 16384;
     if (pixels > max_dim * max_dim)
         return false;
@@ -128,7 +125,6 @@ CMLImageFormat cml_image_dtype_select(const int* shape, int ndim) {
 
     int last_dim = shape[ndim - 1];
 
-    /* Prefer RGBA32F for float data with channels divisible by 4 */
     if (last_dim % 4 == 0)
         return CML_IMAGE_RGBA32F;
     if (last_dim % 2 == 0)
@@ -162,8 +158,12 @@ void cml_image_dtype_dims(const int* shape, int ndim, CMLImageFormat format, int
     if (!tensor_numel_checked(shape, ndim, &total))
         return;
     size_t pixels = total / (size_t)channels;
+    if (pixels == 0) {
+        *out_width  = 0;
+        *out_height = 0;
+        return;
+    }
 
-    /* Find dimensions close to square root */
     int w = (int)ceil(sqrt((double)pixels));
     while (pixels % (size_t)w != 0 && w > 1)
         w--;
@@ -195,12 +195,10 @@ CMLImageTensor* cml_image_tensor_create(Tensor* tensor, CMLImageFormat format) {
     img->format   = format;
     img->channels = cml_image_dtype_channels(format);
 
-    /* Store original shape */
-    img->base_ndim = tensor->ndim;
-    for (int i = 0; i < tensor->ndim && i < 4; i++)
+    img->base_ndim = tensor->ndim < 4 ? tensor->ndim : 4;
+    for (int i = 0; i < img->base_ndim; i++)
         img->base_shape[i] = tensor->shape[i];
 
-    /* Compute image dimensions */
     cml_image_dtype_dims(tensor->shape, tensor->ndim, format, &img->width, &img->height);
 
     return img;
@@ -214,7 +212,6 @@ CMLImageTensor* cml_image_tensor_create(Tensor* tensor, CMLImageFormat format) {
 Tensor* cml_image_tensor_to_regular(CMLImageTensor* img) {
     if (!img || !img->tensor)
         return NULL;
-    /* The underlying tensor is already a regular tensor */
     return img->tensor;
 }
 
@@ -226,7 +223,6 @@ Tensor* cml_image_tensor_to_regular(CMLImageTensor* img) {
 void cml_image_tensor_free(CMLImageTensor* img) {
     if (!img)
         return;
-    /* Note: does NOT free the underlying tensor */
     cml_free(img);
 }
 

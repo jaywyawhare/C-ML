@@ -8,6 +8,7 @@
 #include <string.h>
 #include <math.h>
 #include "alloc/cml_allocator.h"
+#include "tensor/dtype_access.h"
 
 /**
  * Concatenate tensors along existing dimension `dim` (lazy, via uop_cat).
@@ -59,6 +60,18 @@ Tensor** tensor_split(Tensor* tensor, int num_splits, int dim, int* split_sizes)
     int* sizes    = NULL;
     int need_free = 0;
     if (split_sizes) {
+        long total = 0;
+        for (int i = 0; i < num_splits; i++) {
+            if (split_sizes[i] < 0) {
+                LOG_ERROR("tensor_split: negative split size %d", split_sizes[i]);
+                return NULL;
+            }
+            total += split_sizes[i];
+        }
+        if (total != dim_size) {
+            LOG_ERROR("tensor_split: split sizes sum to %ld, expected %d", total, dim_size);
+            return NULL;
+        }
         sizes = split_sizes;
     } else {
         int base_size = dim_size / num_splits;
@@ -118,12 +131,39 @@ Tensor** tensor_split(Tensor* tensor, int num_splits, int dim, int* split_sizes)
         sp->num_dims = tensor->ndim;
 
         results[i] = uop_slice(tensor, sp);
+        cml_free(starts);
+        cml_free(ends);
+        cml_free(steps);
+        cml_free(sp);
+        if (!results[i]) {
+            for (int j = 0; j < i; j++)
+                tensor_free(results[j]);
+            cml_free(results);
+            if (need_free)
+                cml_free(sizes);
+            return NULL;
+        }
         offset += sizes[i];
     }
 
     if (need_free)
         cml_free(sizes);
     return results;
+}
+
+/**
+ * Storage element offset of multi-index `idx` in `t`, honoring strides when present.
+ * @param t (const Tensor*)
+ * @param idx (const int*)
+ * @return (size_t)
+ */
+static size_t gather_storage_offset(const Tensor* t, const int* idx) {
+    size_t off = t->storage_offset, run = 1;
+    for (int d = t->ndim - 1; d >= 0; d--) {
+        off += (size_t)idx[d] * (t->strides ? t->strides[d] : run);
+        run *= (size_t)t->shape[d];
+    }
+    return off;
 }
 
 /**
@@ -148,7 +188,6 @@ Tensor* tensor_gather(Tensor* input, Tensor* indices, int dim) {
         return NULL;
     }
 
-    /* uop_gather requires 1D indices; for multi-dim indices use eager fallback */
     if (indices->ndim == 1) {
         return uop_gather(input, indices, normalized_dim);
     }
@@ -171,58 +210,45 @@ Tensor* tensor_gather(Tensor* input, Tensor* indices, int dim) {
     if (!output)
         return NULL;
 
-    float* in_data  = (float*)tensor_data_ptr(input);
-    float* out_data = (float*)tensor_data_ptr(output);
-    int* idx_data   = (int*)tensor_data_ptr(indices);
-
-    size_t* input_strides  = compute_contiguous_strides(input->shape, input->ndim);
-    size_t* output_strides = compute_contiguous_strides(output->shape, output->ndim);
-    if (!input_strides || !output_strides) {
+    char* in_data  = (char*)tensor_data_ptr(input);
+    char* out_data = (char*)tensor_data_ptr(output);
+    void* idx_data = tensor_data_ptr(indices);
+    int* out_idx   = cml_malloc((size_t)input->ndim * sizeof(int));
+    if (!in_data || !out_data || !idx_data || !out_idx) {
+        cml_free(out_idx);
         tensor_free(output);
-        cml_free(input_strides);
-        cml_free(output_strides);
         return NULL;
     }
+    size_t esize = cml_dtype_size(input->dtype);
 
     for (size_t i = 0; i < output->numel; i++) {
-        int* out_indices = cml_malloc((size_t)output->ndim * sizeof(int));
-        size_t idx       = i;
+        size_t idx = i;
         for (int d = output->ndim - 1; d >= 0; d--) {
-            out_indices[d] = (int)(idx % (size_t)output->shape[d]);
+            out_idx[d] = (int)(idx % (size_t)output->shape[d]);
             idx /= (size_t)output->shape[d];
         }
 
-        size_t idx_offset = 0;
-        for (int d = 0; d < output->ndim; d++)
-            idx_offset += (size_t)out_indices[d] * output_strides[d];
-        int gather_idx = idx_data[idx_offset];
-
-        if (gather_idx < 0 || gather_idx >= input->shape[normalized_dim]) {
-            cml_free(out_indices);
-            cml_free(input_strides);
-            cml_free(output_strides);
+        size_t ioff = gather_storage_offset(indices, out_idx);
+        double fidx = cml_dtype_is_int(indices->dtype)
+                          ? (double)cml_load_i64(idx_data, ioff, indices->dtype)
+                          : cml_load_f64(idx_data, ioff, indices->dtype);
+        if (!(fidx >= 0.0 && fidx < (double)input->shape[normalized_dim])) {
+            cml_free(out_idx);
             tensor_free(output);
-            LOG_ERROR("tensor_gather: index %d out of range [0, %d)", gather_idx,
+            LOG_ERROR("tensor_gather: index %g out of range [0, %d)", fidx,
                       input->shape[normalized_dim]);
             return NULL;
         }
+        int gather_idx = (int)fidx;
 
-        int* in_indices = cml_malloc((size_t)input->ndim * sizeof(int));
-        for (int d = 0; d < input->ndim; d++)
-            in_indices[d] = (d == normalized_dim) ? gather_idx : out_indices[d];
-
-        size_t in_offset = 0;
-        for (int d = 0; d < input->ndim; d++)
-            in_offset += (size_t)in_indices[d] * input_strides[d];
-
-        out_data[i] = in_data[in_offset];
-
-        cml_free(out_indices);
-        cml_free(in_indices);
+        int saved               = out_idx[normalized_dim];
+        out_idx[normalized_dim] = gather_idx;
+        size_t in_offset        = gather_storage_offset(input, out_idx);
+        out_idx[normalized_dim] = saved;
+        memcpy(out_data + i * esize, in_data + in_offset * esize, esize);
     }
 
-    cml_free(input_strides);
-    cml_free(output_strides);
+    cml_free(out_idx);
     return output;
 }
 

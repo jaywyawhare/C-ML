@@ -40,9 +40,8 @@ Tensor* tensor_contiguous(Tensor* t) {
 }
 
 /**
- * Reshape `t` (numel preserved). Returns a non-owning view sharing storage when
- * `t` is contiguous (realizing a lazy base first); otherwise reshapes a copy.
- * Returns NULL on a numel mismatch or OOM.
+ * Reshape t; returns a view when contiguous, else a reshaped copy, or NULL on numel mismatch or
+ * OOM.
  * @param t (Tensor*)
  * @param new_shape (int*)
  * @param new_ndim (int)
@@ -60,16 +59,12 @@ Tensor* tensor_reshape(Tensor* t, int* new_shape, int new_ndim) {
         return NULL;
     }
 
-    /* A view aliases the base's data pointer. If the base is still lazy (an
-     * IR node that has not been realized), its ->data is NULL and the view
-     * would be born dangling with no way to realize later - views carry no
-     * ir_node. Realize the base first so the view sees valid storage. */
     if (t->ir_node && (!t->is_executed || !t->data)) {
         tensor_ensure_executed(t);
     }
 
     if (can_reshape_as_view(t, new_shape, new_ndim)) {
-        Tensor* view = cml_calloc(1, sizeof(Tensor));
+        Tensor* view = tensor_struct_new();
         if (!view) {
             LOG_ERROR("Failed to allocate memory for tensor view");
             return NULL;
@@ -103,11 +98,6 @@ Tensor* tensor_reshape(Tensor* t, int* new_shape, int new_ndim) {
         view->ref_count     = 1;
         view->base          = t->base ? t->base : t;
         view->storage       = NULL;
-        /* Keep the base's data block alive while this view exists: link it to
-         * shared storage (attached to the owning root on first view). When the
-         * root is not an owned allocation (e.g. borrowed plan buffer) no
-         * storage can be attached and the documented non-owning contract
-         * applies - the base must outlive the view. */
         tensor_storage_share(view, t);
 
         LOG_DEBUG("Created reshape view: (%d, ...) -> (%d, ...)", t->ndim, new_ndim);
@@ -138,9 +128,7 @@ Tensor* tensor_view(Tensor* t, int* new_shape, int new_ndim) {
 }
 
 /**
- * Create a non-owning view over `t`'s storage with arbitrary `shape`, `strides`
- * and `storage_offset`; contiguity is derived from the strides. NULL on error.
- * The caller is responsible for keeping the strides within the backing storage.
+ * Create a non-owning strided view over t's storage; the caller must keep strides in bounds.
  * @param t (Tensor*)
  * @param shape (int*)
  * @param ndim (int)
@@ -154,7 +142,7 @@ Tensor* tensor_as_strided(Tensor* t, int* shape, int ndim, size_t* strides, size
         return NULL;
     }
 
-    Tensor* view = cml_calloc(1, sizeof(Tensor));
+    Tensor* view = tensor_struct_new();
     if (!view) {
         LOG_ERROR("Failed to allocate memory for strided view");
         return NULL;
@@ -189,7 +177,6 @@ Tensor* tensor_as_strided(Tensor* t, int* shape, int ndim, size_t* strides, size
     view->ref_count     = 1;
     view->base          = t->base ? t->base : t;
     view->storage       = NULL;
-    /* Same shared-storage contract as the reshape view above. */
     tensor_storage_share(view, t);
 
     LOG_DEBUG("Created custom strided view");
@@ -329,7 +316,6 @@ Tensor* tensor_index_select(Tensor* t, int dim, Tensor* index) {
     if (d == 0)
         return uop_gather(t, index, 0);
 
-    /* uop_gather selects along axis 0, so rotate `d` to the front and back. */
     int nd   = t->ndim;
     int* fp  = cml_malloc((size_t)nd * sizeof(int));
     int* inv = cml_malloc((size_t)nd * sizeof(int));
@@ -379,7 +365,6 @@ Tensor* tensor_unfold(Tensor* t, int dim, int size, int step) {
     if (d == t->ndim - 1)
         return uop_unfold(t, size, step);
 
-    /* uop_unfold windows the last axis, so rotate `d` to the end and back. */
     int nd  = t->ndim;
     int* fp = cml_malloc((size_t)nd * sizeof(int));
     int* tp = cml_malloc((size_t)(nd + 1) * sizeof(int));
@@ -464,7 +449,6 @@ Tensor* tensor_swapaxes(Tensor* t, int axis0, int axis1) {
                   t->ndim);
         return NULL;
     }
-    /* Normalize first: tensor_transpose maps any negative axis to -2/-1. */
     return tensor_transpose(t, a0, a1);
 }
 

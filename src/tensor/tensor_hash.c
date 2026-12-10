@@ -6,6 +6,23 @@
 #define FNV_PRIME 0x100000001b3ULL
 
 /**
+ * Realize `t` and return its logical bytes in row-major order; views are densified into `*tmp`.
+ * @param t (Tensor*)
+ * @param tmp (Tensor**)
+ * @return (const uint8_t*)
+ */
+static const uint8_t* hash_bytes(Tensor* t, Tensor** tmp) {
+    *tmp = NULL;
+    tensor_ensure_executed(t);
+    if (!t->data)
+        return NULL;
+    if (t->is_contiguous || !t->strides)
+        return (const uint8_t*)t->data + t->storage_offset * cml_dtype_size(t->dtype);
+    *tmp = tensor_clone(t);
+    return *tmp ? (const uint8_t*)(*tmp)->data : NULL;
+}
+
+/**
  * FNV-1a hash over `t`'s realized bytes; realizes `t` first, 0 if unavailable.
  * @param t (Tensor*)
  * @return (uint64_t)
@@ -13,22 +30,20 @@
 uint64_t tensor_hash(Tensor* t) {
     if (!t)
         return 0;
-    tensor_ensure_executed(t);
-    if (!t->data)
+    Tensor* tmp          = NULL;
+    const uint8_t* bytes = hash_bytes(t, &tmp);
+    if (!bytes)
         return 0;
-
-    size_t nbytes        = t->numel * cml_dtype_size(t->dtype);
-    const uint8_t* bytes = (const uint8_t*)t->data;
+    size_t nbytes = t->numel * cml_dtype_size(t->dtype);
 
     uint64_t h = FNV_OFFSET_BASIS;
     for (size_t i = 0; i < nbytes; i++) {
         h ^= bytes[i];
         h *= FNV_PRIME;
     }
+    tensor_free(tmp);
     return h;
 }
-
-/* Keccak-f[1600] / SHA3-256 */
 
 static const uint64_t keccak_rc[24] = {
     0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
@@ -55,8 +70,6 @@ static const int keccak_pi[25] = {
  * @return (uint64_t)
  */
 static inline uint64_t rotl64(uint64_t x, int n) {
-    /* Keccak's rotation table starts with 0, and `x >> 64` is undefined. Mask
-     * both shift counts so a zero rotation is the identity instead of UB. */
     n &= 63;
     return (x << n) | (x >> ((64 - n) & 63));
 }
@@ -68,7 +81,6 @@ static inline uint64_t rotl64(uint64_t x, int n) {
  */
 static void keccak_f1600(uint64_t state[25]) {
     for (int round = 0; round < 24; round++) {
-        /* theta */
         uint64_t c[5];
         for (int x = 0; x < 5; x++)
             c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
@@ -80,12 +92,10 @@ static void keccak_f1600(uint64_t state[25]) {
         for (int i = 0; i < 25; i++)
             state[i] ^= d[i % 5];
 
-        /* rho + pi */
         uint64_t tmp[25];
         for (int i = 0; i < 25; i++)
             tmp[keccak_pi[i]] = rotl64(state[i], keccak_rot[i]);
 
-        /* chi */
         for (int y = 0; y < 5; y++) {
             int base = y * 5;
             for (int x = 0; x < 5; x++)
@@ -93,7 +103,6 @@ static void keccak_f1600(uint64_t state[25]) {
                     tmp[base + x] ^ (~tmp[base + (x + 1) % 5] & tmp[base + (x + 2) % 5]);
         }
 
-        /* iota */
         state[0] ^= keccak_rc[round];
     }
 }
@@ -111,12 +120,11 @@ static void keccak_f1600(uint64_t state[25]) {
 int tensor_keccak(Tensor* t, uint8_t* out, size_t out_len) {
     if (!t || !out || out_len == 0)
         return -1;
-    tensor_ensure_executed(t);
-    if (!t->data)
+    Tensor* tmp          = NULL;
+    const uint8_t* input = hash_bytes(t, &tmp);
+    if (!input)
         return -1;
-
-    size_t nbytes        = t->numel * cml_dtype_size(t->dtype);
-    const uint8_t* input = (const uint8_t*)t->data;
+    size_t nbytes = t->numel * cml_dtype_size(t->dtype);
 
     if (out_len > 32)
         out_len = 32;
@@ -125,7 +133,6 @@ int tensor_keccak(Tensor* t, uint8_t* out, size_t out_len) {
     memset(state, 0, sizeof(state));
     uint8_t* state_bytes = (uint8_t*)state;
 
-    /* absorb */
     size_t offset = 0;
     while (offset + SHA3_256_RATE <= nbytes) {
         for (size_t i = 0; i < SHA3_256_RATE; i++)
@@ -134,7 +141,6 @@ int tensor_keccak(Tensor* t, uint8_t* out, size_t out_len) {
         offset += SHA3_256_RATE;
     }
 
-    /* final block with SHA3 padding: 0x06 ... 0x80 */
     size_t remaining = nbytes - offset;
     uint8_t pad[SHA3_256_RATE];
     memset(pad, 0, SHA3_256_RATE);
@@ -148,7 +154,7 @@ int tensor_keccak(Tensor* t, uint8_t* out, size_t out_len) {
         state_bytes[i] ^= pad[i];
     keccak_f1600(state);
 
-    /* squeeze */
     memcpy(out, state_bytes, out_len);
+    tensor_free(tmp);
     return 0;
 }

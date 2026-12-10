@@ -1,18 +1,6 @@
 #ifndef CML_TENSOR_DTYPE_ACCESS_H
 #define CML_TENSOR_DTYPE_ACCESS_H
 
-/* Element-level dtype access.
- *
- * The float32 executor paths read buffers as `float*` directly. Every other
- * dtype goes through the load/store accessors at the bottom of this file, which
- * let a kernel be written once and run for any dtype: the i64 path is exact for
- * every integer width, and the f64 path is a superset of f32/f16/bf16/fp8.
- * That trades per-element dispatch for coverage, so it is deliberately kept off
- * the f32 hot path.
- *
- * These were file-static in tensor.c; they live here so the executor's typed
- * kernels and tensor.c share one copy. */
-
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -177,7 +165,7 @@ static inline double cml_load_f64(const void* p, size_t i, DType d) {
  */
 static inline void cml_store_f64(void* p, size_t i, DType d, double v) {
     switch (d) {
-    case DTYPE_BOOL: /* truthiness: the integer path below truncated -0.4 to false */
+    case DTYPE_BOOL:
         ((uint8_t*)p)[i] = v != 0.0;
         break;
     case DTYPE_FLOAT32:
@@ -204,10 +192,19 @@ static inline void cml_store_f64(void* p, size_t i, DType d, double v) {
     case DTYPE_FLOAT8_E5M2_FNUZ:
         ((uint8_t*)p)[i] = float_to_fp8e5m2fnuz((float)v);
         break;
-    default:
-        cml_store_i64(p, i, d, (int64_t)v);
+    default: {
+        if (d == DTYPE_UINT64 && v >= 9223372036854775808.0) {
+            ((uint64_t*)p)[i] = v >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)v;
+            break;
+        }
+        int64_t iv = isnan(v)                     ? 0
+                     : v >= 9223372036854775808.0 ? INT64_MAX
+                     : v < -9223372036854775808.0 ? INT64_MIN
+                                                  : (int64_t)v;
+        cml_store_i64(p, i, d, iv);
         break;
+    }
     }
 }
 
-#endif /* CML_TENSOR_DTYPE_ACCESS_H */
+#endif

@@ -5,9 +5,6 @@
 #include <math.h>
 #include <string.h>
 
-/* Non-differentiable: builders refuse requires_grad and every op returns an
- * executed leaf, so Wirtinger autograd stays out of scope. */
-
 /**
  * Real component dtype of a complex dtype (complex64->float32, complex128->float64).
  * @param d (DType)
@@ -73,6 +70,45 @@ static void cstore(void* p, size_t i, DType d, double re, double im) {
         fp[2 * i]     = (float)re;
         fp[2 * i + 1] = (float)im;
     }
+}
+
+/**
+ * Storage element index of logical (row-major) element `i` of `t`, honoring views.
+ * @param t (const Tensor*)
+ * @param i (size_t)
+ * @return (size_t)
+ */
+static size_t coff(const Tensor* t, size_t i) {
+    if (t->is_contiguous || !t->strides)
+        return t->storage_offset + i;
+    size_t off = t->storage_offset;
+    for (int d = t->ndim - 1; d >= 0; d--) {
+        off += (i % (size_t)t->shape[d]) * t->strides[d];
+        i /= (size_t)t->shape[d];
+    }
+    return off;
+}
+
+/**
+ * Load logical complex element `i` of `t` into (*re, *im).
+ * @param t (const Tensor*)
+ * @param i (size_t)
+ * @param re (double*)
+ * @param im (double*)
+ * @return (void)
+ */
+static void cget(const Tensor* t, size_t i, double* re, double* im) {
+    cload(t->data, coff(t, i), t->dtype, re, im);
+}
+
+/**
+ * Load logical real element `i` of `t` as a double.
+ * @param t (const Tensor*)
+ * @param i (size_t)
+ * @return (double)
+ */
+static double rget(const Tensor* t, size_t i) {
+    return cml_load_f64(t->data, coff(t, i), t->dtype);
 }
 
 /**
@@ -150,7 +186,7 @@ Tensor* tensor_complex(Tensor* real, Tensor* imag) {
     if (!out)
         return NULL;
     for (size_t i = 0; i < out->numel; i++)
-        cstore(out->data, i, cdtype, tensor_get_float(real, i), tensor_get_float(imag, i));
+        cstore(out->data, i, cdtype, rget(real, i), rget(imag, i));
     return out;
 }
 
@@ -170,7 +206,7 @@ static Tensor* complex_to_real(Tensor* t, int op) {
         return NULL;
     for (size_t i = 0; i < t->numel; i++) {
         double re, im, v = 0.0;
-        cload(t->data, i, t->dtype, &re, &im);
+        cget(t, i, &re, &im);
         switch (op) {
         case 0:
             v = re;
@@ -187,7 +223,7 @@ static Tensor* complex_to_real(Tensor* t, int op) {
         default:
             break;
         }
-        tensor_set_float(out, i, (float)v);
+        cml_store_f64(out->data, i, rdtype, v);
     }
     return out;
 }
@@ -212,7 +248,7 @@ static Tensor* complex_unary(Tensor* a, int op) {
         return NULL;
     for (size_t i = 0; i < a->numel; i++) {
         double re, im, rr = 0.0, ri = 0.0;
-        cload(a->data, i, a->dtype, &re, &im);
+        cget(a, i, &re, &im);
         switch (op) {
         case 0:
             rr = re;
@@ -256,15 +292,14 @@ Tensor* view_as_complex(Tensor* t) {
     DType cdtype = cml_real_to_complex_dtype(t->dtype);
     int ndim     = t->ndim - 1;
     int one      = 1;
-    /* tensor_create needs a non-NULL shape; a scalar complex becomes a [1]. */
-    int rank    = ndim > 0 ? ndim : 1;
-    int* shape  = ndim > 0 ? t->shape : &one;
-    Tensor* out = tensor_create(cdtype, t->device, rank, shape, false);
+    int rank     = ndim > 0 ? ndim : 1;
+    int* shape   = ndim > 0 ? t->shape : &one;
+    Tensor* out  = tensor_create(cdtype, t->device, rank, shape, false);
     if (!out)
         return NULL;
     out->is_executed = true;
     for (size_t i = 0; i < out->numel; i++)
-        cstore(out->data, i, cdtype, tensor_get_float(t, 2 * i), tensor_get_float(t, 2 * i + 1));
+        cstore(out->data, i, cdtype, rget(t, 2 * i), rget(t, 2 * i + 1));
     return out;
 }
 
@@ -290,9 +325,9 @@ Tensor* view_as_real(Tensor* t) {
         return NULL;
     for (size_t i = 0; i < t->numel; i++) {
         double re, im;
-        cload(t->data, i, t->dtype, &re, &im);
-        tensor_set_float(out, 2 * i, (float)re);
-        tensor_set_float(out, 2 * i + 1, (float)im);
+        cget(t, i, &re, &im);
+        cml_store_f64(out->data, 2 * i, rdtype, re);
+        cml_store_f64(out->data, 2 * i + 1, rdtype, im);
     }
     return out;
 }
@@ -318,8 +353,8 @@ static Tensor* complex_binary(Tensor* a, Tensor* b, int op) {
         return NULL;
     for (size_t i = 0; i < a->numel; i++) {
         double ar, ai, br, bi, rr = 0.0, ri = 0.0;
-        cload(a->data, i, a->dtype, &ar, &ai);
-        cload(b->data, i, b->dtype, &br, &bi);
+        cget(a, i, &ar, &ai);
+        cget(b, i, &br, &bi);
         switch (op) {
         case 0:
             rr = ar + br;
@@ -378,8 +413,8 @@ Tensor* cml_complex_matmul(Tensor* a, Tensor* b) {
             double accr = 0.0, acci = 0.0;
             for (int k = 0; k < K; k++) {
                 double ar, ai, br, bi;
-                cload(a->data, (size_t)m * K + k, a->dtype, &ar, &ai);
-                cload(b->data, (size_t)k * N + n, b->dtype, &br, &bi);
+                cget(a, (size_t)m * K + k, &ar, &ai);
+                cget(b, (size_t)k * N + n, &br, &bi);
                 accr += ar * br - ai * bi;
                 acci += ar * bi + ai * br;
             }
@@ -408,7 +443,7 @@ static Tensor* complex_reduce(Tensor* a, bool mean) {
     double sr = 0.0, si = 0.0;
     for (size_t i = 0; i < a->numel; i++) {
         double re, im;
-        cload(a->data, i, a->dtype, &re, &im);
+        cget(a, i, &re, &im);
         sr += re;
         si += im;
     }
@@ -437,7 +472,11 @@ Tensor* cml_fft_complex(Tensor* x, int inverse) {
         return NULL;
     }
     extern int cml_fft_1d(float* re, float* im, int n, int inverse);
-    int n        = x->shape[x->ndim - 1];
+    int n = x->shape[x->ndim - 1];
+    if (n <= 0) {
+        LOG_ERROR("cml_fft_complex: last dimension must be non-empty");
+        return NULL;
+    }
     size_t batch = x->numel / (size_t)n;
     Tensor* out  = complex_like(x, x->dtype);
     if (!out)
@@ -454,7 +493,7 @@ Tensor* cml_fft_complex(Tensor* x, int inverse) {
         size_t base = b * (size_t)n;
         for (int i = 0; i < n; i++) {
             double r, m;
-            cload(x->data, base + (size_t)i, x->dtype, &r, &m);
+            cget(x, base + (size_t)i, &r, &m);
             re[i] = (float)r;
             im[i] = (float)m;
         }

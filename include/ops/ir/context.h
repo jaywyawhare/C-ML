@@ -56,6 +56,14 @@ void cml_ir_clear_global_if_current(CMLGraph_t ir);
 void cml_ir_forget_tensor(Tensor* t);
 
 /**
+ * @brief Take @a t off the adopted-output list of the graph that owns it, so that graph's
+ * teardown no longer frees it. Used when a tensor is detached to outlive its graph.
+ * @param t (Tensor*)
+ * @return (void)
+ */
+void cml_ir_disown_detached(Tensor* t);
+
+/**
  * Frees the current global IR context and sets it to NULL.
  * Useful for clearing the graph after a training step.
  * @return (void)

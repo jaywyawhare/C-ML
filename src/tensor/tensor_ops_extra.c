@@ -6,6 +6,23 @@
 #include <math.h>
 #include <ctype.h>
 #include "alloc/cml_allocator.h"
+#include "tensor/dtype_access.h"
+
+/**
+ * Dense row-major float32 data of a realized float32 tensor; strided views are copied into `*tmp`.
+ * @param t (Tensor*)
+ * @param tmp (Tensor**)
+ * @return (const float*)
+ */
+static const float* dense_f32(Tensor* t, Tensor** tmp) {
+    *tmp = NULL;
+    if (!t || !t->data || t->dtype != DTYPE_FLOAT32)
+        return NULL;
+    if (t->is_contiguous || !t->strides)
+        return (const float*)t->data + t->storage_offset;
+    *tmp = tensor_clone(t);
+    return *tmp ? (const float*)(*tmp)->data : NULL;
+}
 
 /**
  * Element-wise select: `condition` ? `x` : `y` (lazy, via uop_where).
@@ -83,16 +100,14 @@ Tensor* tensor_logaddexp(Tensor* a, Tensor* b) {
 }
 
 /**
- * Draw `num_samples` category indices from 1-D or batched 2-D `probs` (eager,
- * INT32 output). Without replacement requires num_samples <= categories.
- * Returns NULL on bad args or zero-sum probabilities.
+ * Sample category indices from 1-D or batched 2-D probabilities; NULL on bad args.
  * @param probs (Tensor*)
  * @param num_samples (int)
  * @param replacement (bool)
  * @return (Tensor*)
  */
 Tensor* tensor_multinomial(Tensor* probs, int num_samples, bool replacement) {
-    if (!probs)
+    if (!probs || num_samples < 0)
         return NULL;
     if (probs->ndim != 1 && probs->ndim != 2) {
         LOG_ERROR("tensor_multinomial: probs must be 1D or 2D");
@@ -236,9 +251,7 @@ static int parse_einsum_side(const char* str, int len, EinsumSide* side) {
 }
 
 /**
- * Evaluate an explicit einsum `equation` ("ij,jk->ik") over the operands by brute
- * force over all label combinations (eager). Returns NULL on a malformed equation,
- * operand/label mismatch, or inconsistent label sizes.
+ * Evaluate an explicit einsum equation by brute force; NULL on malformed input.
  * @param equation (const char*)
  * @param tensors (Tensor**)
  * @param num_tensors (int)
@@ -362,18 +375,28 @@ Tensor* tensor_einsum(const char* equation, Tensor** tensors, int num_tensors) {
     if (!result)
         return NULL;
 
-    float* out_data = (float*)tensor_data_ptr(result);
+    void* out_data = tensor_data_ptr(result);
+    if (!out_data) {
+        tensor_free(result);
+        return NULL;
+    }
 
     int label_indices[128];
-    int total_iters = 1;
+    size_t total_iters = 1;
     for (int k = 0; k < num_unique; k++) {
-        total_iters *= label_sizes[k];
+        if (label_sizes[k] < 0 ||
+            (label_sizes[k] > 0 && total_iters > SIZE_MAX / (size_t)label_sizes[k])) {
+            LOG_ERROR("tensor_einsum: iteration space too large");
+            tensor_free(result);
+            return NULL;
+        }
+        total_iters *= (size_t)label_sizes[k];
         label_indices[k] = 0;
     }
 
     memset(label_indices, 0, num_unique * sizeof(int));
 
-    for (int iter = 0; iter < total_iters; iter++) {
+    for (size_t iter = 0; iter < total_iters; iter++) {
         float product = 1.0f;
         for (int t = 0; t < num_tensors; t++) {
             size_t flat   = 0;
@@ -407,7 +430,8 @@ Tensor* tensor_einsum(const char* equation, Tensor** tensors, int num_tensors) {
             }
         }
 
-        out_data[out_flat] += product;
+        cml_store_f64(out_data, out_flat, result->dtype,
+                      cml_load_f64(out_data, out_flat, result->dtype) + (double)product);
 
         for (int k = num_unique - 1; k >= 0; k--) {
             label_indices[k]++;
@@ -419,7 +443,8 @@ Tensor* tensor_einsum(const char* equation, Tensor** tensors, int num_tensors) {
 
     if (output.num_labels == 0) {
         int scalar_shape[] = {1};
-        Tensor* scalar     = tensor_full(scalar_shape, 1, &config, out_data[0]);
+        Tensor* scalar =
+            tensor_full(scalar_shape, 1, &config, (float)cml_load_f64(out_data, 0, result->dtype));
         tensor_free(result);
         return scalar;
     }
@@ -427,12 +452,6 @@ Tensor* tensor_einsum(const char* equation, Tensor** tensors, int num_tensors) {
     return result;
 }
 
-/* ── In-place elementwise ops (eager) ───────────────────────────────────────
- * a op= b, mutating a's realized buffer directly (no new IR node / no alloc) -
- * for optimizer/manual updates and gradient accumulation. Realizes both inputs
- * first, then SIMD-updates a. f32 only; b may be a's shape, a scalar [1], or a
- * contiguous trailing broadcast (i % b->numel). Returns a, or NULL on error.
- * These operate on the materialized buffer and do NOT participate in autograd. */
 #include "tensor/realize.h"
 #include "ops/simd_math.h"
 
@@ -457,8 +476,15 @@ static Tensor* cml_inplace_binary(Tensor* a, Tensor* b, CMLInplaceKind k) {
         LOG_ERROR("in-place ops are float32-only");
         return NULL;
     }
-    float* ad       = (float*)a->data;
-    const float* bd = (const float*)b->data;
+    if (!a->is_contiguous && a->strides) {
+        LOG_ERROR("in-place ops need a contiguous destination");
+        return NULL;
+    }
+    Tensor* btmp    = NULL;
+    float* ad       = (float*)a->data + a->storage_offset;
+    const float* bd = dense_f32(b, &btmp);
+    if (!bd)
+        return NULL;
     size_t an = a->numel, bn = b->numel;
     if (bn == an) {
         switch (k) {
@@ -494,6 +520,7 @@ static Tensor* cml_inplace_binary(Tensor* a, Tensor* b, CMLInplaceKind k) {
     } else {
         if (bn == 0 || an % bn != 0) {
             LOG_ERROR("in-place: incompatible shapes");
+            tensor_free(btmp);
             return NULL;
         }
         for (size_t i = 0; i < an; i++) {
@@ -514,6 +541,7 @@ static Tensor* cml_inplace_binary(Tensor* a, Tensor* b, CMLInplaceKind k) {
             }
         }
     }
+    tensor_free(btmp);
     return a;
 }
 
@@ -546,10 +574,6 @@ Tensor* tensor_mul_(Tensor* a, Tensor* b) { return cml_inplace_binary(a, b, CML_
  */
 Tensor* tensor_div_(Tensor* a, Tensor* b) { return cml_inplace_binary(a, b, CML_IP_DIV); }
 
-/* ── FFT (1-D discrete Fourier transform) ───────────────────────────────────
- * Radix-2 iterative Cooley-Tukey for power-of-two n (O(n log n)); O(n^2) DFT
- * fallback otherwise. In-place on separate real/imag buffers. inverse!=0 does
- * the inverse transform (1/n normalized). */
 #include <math.h>
 
 /**
@@ -565,7 +589,6 @@ int cml_fft_1d(float* re, float* im, int n, int inverse) {
     if (n <= 0 || !re || !im)
         return -1;
     if ((n & (n - 1)) == 0) {
-        /* bit-reversal permutation */
         for (int i = 1, j = 0; i < n; i++) {
             int bit = n >> 1;
             for (; j & bit; bit >>= 1)
@@ -609,7 +632,6 @@ int cml_fft_1d(float* re, float* im, int n, int inverse) {
             }
         return 0;
     }
-    /* non-power-of-two: naive DFT into temporaries */
     float* tr = (float*)cml_malloc((size_t)n * sizeof(float));
     float* ti = (float*)cml_malloc((size_t)n * sizeof(float));
     if (!tr || !ti) {
@@ -649,23 +671,26 @@ Tensor* cml_fft(Tensor* x, int inverse) {
     extern int tensor_realize(Tensor*);
     if (tensor_realize(x) != 0 || !x->data)
         return NULL;
-    if (x->ndim < 1 || x->shape[x->ndim - 1] != 2 || x->dtype != DTYPE_FLOAT32) {
-        LOG_ERROR("cml_fft: input must be float32 with last dim == 2 (complex)");
+    if (x->ndim != 2 || x->shape[1] != 2 || x->dtype != DTYPE_FLOAT32) {
+        LOG_ERROR("cml_fft: input must be float32 [n, 2] (complex)");
         return NULL;
     }
-    int n     = (int)(x->numel / 2);
-    float* re = (float*)cml_malloc((size_t)n * sizeof(float));
-    float* im = (float*)cml_malloc((size_t)n * sizeof(float));
-    if (!re || !im) {
+    int n           = x->shape[0];
+    Tensor* xtmp    = NULL;
+    const float* xd = dense_f32(x, &xtmp);
+    float* re       = (float*)cml_malloc((size_t)n * sizeof(float) + 1);
+    float* im       = (float*)cml_malloc((size_t)n * sizeof(float) + 1);
+    if (!xd || !re || !im) {
+        tensor_free(xtmp);
         cml_free(re);
         cml_free(im);
         return NULL;
     }
-    const float* xd = (const float*)x->data;
     for (int i = 0; i < n; i++) {
         re[i] = xd[2 * i];
         im[i] = xd[2 * i + 1];
     }
+    tensor_free(xtmp);
     if (cml_fft_1d(re, im, n, inverse) != 0) {
         cml_free(re);
         cml_free(im);
@@ -673,14 +698,14 @@ Tensor* cml_fft(Tensor* x, int inverse) {
     }
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = x->device, .has_dtype = true, .has_device = true};
-    Tensor* out = tensor_empty(x->shape, x->ndim, &cfg); /* materialized leaf */
+    Tensor* out = tensor_empty(x->shape, x->ndim, &cfg);
     if (out && out->data) {
         float* od = (float*)out->data;
         for (int i = 0; i < n; i++) {
             od[2 * i]     = re[i];
             od[2 * i + 1] = im[i];
         }
-        out->is_executed = true; /* holds real data; do not recompute */
+        out->is_executed = true;
     }
     cml_free(re);
     cml_free(im);
@@ -707,40 +732,45 @@ Tensor* cml_fft2(Tensor* x, int inverse) {
     int H = x->shape[0], W = x->shape[1];
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = x->device, .has_dtype = true, .has_device = true};
-    Tensor* out = tensor_empty(x->shape, x->ndim, &cfg);
-    if (!out || !out->data)
-        return out;
-    memcpy(out->data, x->data, (size_t)H * W * 2 * sizeof(float));
+    Tensor* xtmp    = NULL;
+    const float* xd = dense_f32(x, &xtmp);
+    Tensor* out     = xd ? tensor_empty(x->shape, x->ndim, &cfg) : NULL;
+    if (!out || !out->data) {
+        tensor_free(xtmp);
+        tensor_free(out);
+        return NULL;
+    }
+    memcpy(out->data, xd, (size_t)H * W * 2 * sizeof(float));
+    tensor_free(xtmp);
     float* od = (float*)out->data;
-    float* re = (float*)cml_malloc((size_t)(H > W ? H : W) * sizeof(float));
-    float* im = (float*)cml_malloc((size_t)(H > W ? H : W) * sizeof(float));
+    float* re = (float*)cml_malloc((size_t)(H > W ? H : W) * sizeof(float) + 1);
+    float* im = (float*)cml_malloc((size_t)(H > W ? H : W) * sizeof(float) + 1);
     if (!re || !im) {
         cml_free(re);
         cml_free(im);
-        return out;
+        tensor_free(out);
+        return NULL;
     }
-    /* rows: length-W FFT */
     for (int r = 0; r < H; r++) {
         for (int c = 0; c < W; c++) {
-            re[c] = od[(r * W + c) * 2];
-            im[c] = od[(r * W + c) * 2 + 1];
+            re[c] = od[((size_t)r * W + c) * 2];
+            im[c] = od[((size_t)r * W + c) * 2 + 1];
         }
         cml_fft_1d(re, im, W, inverse);
         for (int c = 0; c < W; c++) {
-            od[(r * W + c) * 2]     = re[c];
-            od[(r * W + c) * 2 + 1] = im[c];
+            od[((size_t)r * W + c) * 2]     = re[c];
+            od[((size_t)r * W + c) * 2 + 1] = im[c];
         }
     }
-    /* columns: length-H FFT */
     for (int c = 0; c < W; c++) {
         for (int r = 0; r < H; r++) {
-            re[r] = od[(r * W + c) * 2];
-            im[r] = od[(r * W + c) * 2 + 1];
+            re[r] = od[((size_t)r * W + c) * 2];
+            im[r] = od[((size_t)r * W + c) * 2 + 1];
         }
         cml_fft_1d(re, im, H, inverse);
         for (int r = 0; r < H; r++) {
-            od[(r * W + c) * 2]     = re[r];
-            od[(r * W + c) * 2 + 1] = im[r];
+            od[((size_t)r * W + c) * 2]     = re[r];
+            od[((size_t)r * W + c) * 2 + 1] = im[r];
         }
     }
     cml_free(re);
@@ -772,7 +802,15 @@ Tensor* cml_rfft(Tensor* x) {
         cml_free(im);
         return NULL;
     }
-    memcpy(re, x->data, (size_t)n * sizeof(float));
+    Tensor* xtmp    = NULL;
+    const float* xd = dense_f32(x, &xtmp);
+    if (!xd) {
+        cml_free(re);
+        cml_free(im);
+        return NULL;
+    }
+    memcpy(re, xd, (size_t)n * sizeof(float));
+    tensor_free(xtmp);
     if (cml_fft_1d(re, im, n, 0) != 0) {
         cml_free(re);
         cml_free(im);
@@ -809,7 +847,8 @@ Tensor* cml_irfft(Tensor* x, int n) {
     extern int tensor_realize(Tensor*);
     if (tensor_realize(x) != 0 || !x->data)
         return NULL;
-    if (x->ndim != 2 || x->shape[1] != 2 || x->dtype != DTYPE_FLOAT32 || x->shape[0] != n / 2 + 1) {
+    if (n < 1 || x->ndim != 2 || x->shape[1] != 2 || x->dtype != DTYPE_FLOAT32 ||
+        x->shape[0] != n / 2 + 1) {
         LOG_ERROR("cml_irfft: input must be float32 [n/2+1, 2] matching n");
         return NULL;
     }
@@ -820,13 +859,20 @@ Tensor* cml_irfft(Tensor* x, int n) {
         cml_free(im);
         return NULL;
     }
-    const float* xd = (const float*)x->data;
-    int bins        = n / 2 + 1;
+    Tensor* xtmp    = NULL;
+    const float* xd = dense_f32(x, &xtmp);
+    if (!xd) {
+        cml_free(re);
+        cml_free(im);
+        return NULL;
+    }
+    int bins = n / 2 + 1;
     for (int k = 0; k < bins; k++) {
         re[k] = xd[2 * k];
         im[k] = xd[2 * k + 1];
     }
-    for (int k = bins; k < n; k++) { /* Hermitian: X[n-k] = conj(X[k]) */
+    tensor_free(xtmp);
+    for (int k = bins; k < n; k++) {
         re[k] = re[n - k];
         im[k] = -im[n - k];
     }
@@ -919,14 +965,23 @@ static Tensor* conv_trim(const float* full, int na, int nb, int mode, int device
 }
 
 /** Validate a pair of 1-D float signals and return their flat data, else 0. */
-static int conv_inputs(Tensor* a, Tensor* b, const float** ad, int* na, const float** bd, int* nb) {
+static int conv_inputs(Tensor* a, Tensor* b, const float** ad, int* na, const float** bd, int* nb,
+                       Tensor** tmps) {
     extern int tensor_realize(Tensor*);
+    tmps[0] = tmps[1] = NULL;
     if (!a || !b || tensor_realize(a) != 0 || tensor_realize(b) != 0 || !a->data || !b->data)
         return 0;
-    if (a->ndim != 1 || b->ndim != 1 || a->dtype != DTYPE_FLOAT32 || b->dtype != DTYPE_FLOAT32)
+    if (a->ndim != 1 || b->ndim != 1 || a->dtype != DTYPE_FLOAT32 || b->dtype != DTYPE_FLOAT32 ||
+        a->shape[0] < 1 || b->shape[0] < 1)
         return 0;
-    *ad = (const float*)a->data;
-    *bd = (const float*)b->data;
+    *ad = dense_f32(a, &tmps[0]);
+    *bd = dense_f32(b, &tmps[1]);
+    if (!*ad || !*bd) {
+        tensor_free(tmps[0]);
+        tensor_free(tmps[1]);
+        tmps[0] = tmps[1] = NULL;
+        return 0;
+    }
     *na = a->shape[0];
     *nb = b->shape[0];
     return 1;
@@ -943,12 +998,15 @@ static int conv_inputs(Tensor* a, Tensor* b, const float** ad, int* na, const fl
 Tensor* cml_convolve1d(Tensor* a, Tensor* b, int mode) {
     const float *ad, *bd;
     int na, nb;
-    if (!conv_inputs(a, b, &ad, &na, &bd, &nb)) {
-        LOG_ERROR("cml_convolve1d: inputs must be float32 1-D signals");
+    Tensor* tmps[2];
+    if (!conv_inputs(a, b, &ad, &na, &bd, &nb, tmps)) {
+        LOG_ERROR("cml_convolve1d: inputs must be non-empty float32 1-D signals");
         return NULL;
     }
     int L;
     float* full = fft_convolve_full(ad, na, bd, nb, &L);
+    tensor_free(tmps[0]);
+    tensor_free(tmps[1]);
     if (!full)
         return NULL;
     Tensor* out = conv_trim(full, na, nb, mode, a->device);
@@ -967,19 +1025,24 @@ Tensor* cml_convolve1d(Tensor* a, Tensor* b, int mode) {
 Tensor* cml_correlate1d(Tensor* a, Tensor* b, int mode) {
     const float *ad, *bd;
     int na, nb;
-    if (!conv_inputs(a, b, &ad, &na, &bd, &nb)) {
-        LOG_ERROR("cml_correlate1d: inputs must be float32 1-D signals");
+    Tensor* tmps[2];
+    if (!conv_inputs(a, b, &ad, &na, &bd, &nb, tmps)) {
+        LOG_ERROR("cml_correlate1d: inputs must be non-empty float32 1-D signals");
         return NULL;
     }
-    float* rev =
-        (float*)cml_malloc((size_t)nb * sizeof(float)); /* correlate = convolve with b reversed */
-    if (!rev)
+    float* rev = (float*)cml_malloc((size_t)nb * sizeof(float));
+    if (!rev) {
+        tensor_free(tmps[0]);
+        tensor_free(tmps[1]);
         return NULL;
+    }
     for (int i = 0; i < nb; i++)
         rev[i] = bd[nb - 1 - i];
     int L;
     float* full = fft_convolve_full(ad, na, rev, nb, &L);
     cml_free(rev);
+    tensor_free(tmps[0]);
+    tensor_free(tmps[1]);
     if (!full)
         return NULL;
     Tensor* out = conv_trim(full, na, nb, mode, a->device);
@@ -1023,16 +1086,22 @@ Tensor* cml_histogram(Tensor* a, int bins, float lo, float hi) {
     Tensor* out = tensor_empty(shape, 1, &cfg);
     if (!out || !out->data)
         return out;
+    if (!isfinite(lo) || !isfinite(hi)) {
+        LOG_ERROR("cml_histogram: range must be finite");
+        tensor_free(out);
+        return NULL;
+    }
     float* counts = (float*)out->data;
     memset(counts, 0, (size_t)bins * sizeof(float));
     float width = (hi - lo) / bins;
     for (size_t i = 0; i < a->numel; i++) {
         float v = tensor_get_float(a, i);
-        if (v < lo || v > hi)
+        if (!(v >= lo && v <= hi))
             continue;
-        int idx = (int)((v - lo) / width);
-        if (idx >= bins)
-            idx = bins - 1;
+        float pos = (v - lo) / width;
+        if (!(pos >= 0.0f))
+            continue;
+        int idx = pos >= (float)bins ? bins - 1 : (int)pos;
         counts[idx] += 1.0f;
     }
     out->is_executed = true;
@@ -1056,11 +1125,12 @@ Tensor* cml_bincount(Tensor* a, int minlength) {
         return NULL;
     int maxv = -1;
     for (size_t i = 0; i < a->numel; i++) {
-        int v = (int)(tensor_get_float(a, i) + 0.5f);
-        if (v < 0) {
-            LOG_ERROR("cml_bincount: values must be non-negative");
+        float f = tensor_get_float(a, i);
+        if (!(f > -0.5f) || !(f < 1.0e9f)) {
+            LOG_ERROR("cml_bincount: values must be finite, non-negative and below 1e9");
             return NULL;
         }
+        int v = (int)(f + 0.5f);
         if (v > maxv)
             maxv = v;
     }
@@ -1165,7 +1235,7 @@ Tensor* cml_interp1d(Tensor* x, Tensor* xp, Tensor* fp) {
             } else if (q >= xpb[np - 1]) {
                 od[i] = fpb[np - 1];
             } else {
-                int j = searchsorted_buf(xpb, np, q, 1); /* first sample strictly greater */
+                int j = searchsorted_buf(xpb, np, q, 1);
                 if (j < 1)
                     j = 1;
                 float t = (q - xpb[j - 1]) / (xpb[j] - xpb[j - 1]);
@@ -1181,10 +1251,19 @@ Tensor* cml_interp1d(Tensor* x, Tensor* xp, Tensor* fp) {
 
 /** Allocate a 1-D window tensor of length N, defaulting to float32/CPU when config is NULL. */
 static Tensor* window_tensor(int N, const TensorConfig* config) {
-    TensorConfig def = {
+    TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    if (config) {
+        if (config->has_dtype && config->dtype != DTYPE_FLOAT32) {
+            LOG_ERROR("window/frequency tensors are float32-only");
+            return NULL;
+        }
+        cfg           = *config;
+        cfg.dtype     = DTYPE_FLOAT32;
+        cfg.has_dtype = true;
+    }
     int shape[] = {N};
-    return tensor_empty(shape, 1, config ? config : &def);
+    return tensor_empty(shape, 1, &cfg);
 }
 
 /** Fill a generalized cosine window w[i] = a0 - a1*cos(2pi i/(N-1)) + a2*cos(4pi i/(N-1)). */
@@ -1288,7 +1367,7 @@ Tensor* cml_fftfreq(int n, float d, const TensorConfig* config) {
     if (out && out->data) {
         float* f   = (float*)out->data;
         float norm = 1.0f / (d * n);
-        int half   = (n - 1) / 2 + 1; /* count of non-negative frequencies */
+        int half   = (n - 1) / 2 + 1;
         for (int i = 0; i < n; i++)
             f[i] = (i < half ? i : i - n) * norm;
         out->is_executed = true;
@@ -1351,7 +1430,7 @@ Tensor* cml_hilbert(Tensor* x) {
     if (!F)
         return NULL;
     float* fd = (float*)tensor_data_ptr(F);
-    for (int k = 0; k < n; k++) { /* double positive freqs, zero negative (scipy.signal.hilbert) */
+    for (int k = 0; k < n; k++) {
         float m;
         if (k == 0 || (n % 2 == 0 && k == n / 2))
             m = 1.0f;
@@ -1391,12 +1470,14 @@ Tensor* cml_periodogram(Tensor* x, float fs) {
     int dshape[]     = {n};
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = x->device, .has_dtype = true, .has_device = true};
-    Tensor* xm = tensor_empty(dshape, 1, &cfg);
-    if (!xm || !xm->data)
+    Tensor* xm = n > 0 ? tensor_empty(dshape, 1, &cfg) : NULL;
+    if (!xm || !xm->data) {
+        tensor_free(xm);
         return NULL;
+    }
     float* xmd = (float*)xm->data;
     for (int i = 0; i < n; i++)
-        xmd[i] = (float)(tensor_get_float(x, i) - mu); /* detrend: constant */
+        xmd[i] = (float)(tensor_get_float(x, i) - mu);
     xm->is_executed = true;
     Tensor* R       = cml_rfft(xm);
     tensor_free(xm);
@@ -1413,7 +1494,7 @@ Tensor* cml_periodogram(Tensor* x, float fs) {
             float mag2 = rd[2 * k] * rd[2 * k] + rd[2 * k + 1] * rd[2 * k + 1];
             float v    = scale * mag2;
             if (k != 0 && !(n % 2 == 0 && k == n / 2))
-                v *= 2.0f; /* one-sided: double all but DC and Nyquist */
+                v *= 2.0f;
             p[k] = v;
         }
         pxx->is_executed = true;
@@ -1463,7 +1544,7 @@ Tensor* cml_resample(Tensor* x, int num) {
         yd[2 * k]     = rd[2 * k];
         yd[2 * k + 1] = rd[2 * k + 1];
     }
-    if (N % 2 == 0) { /* split the shared Nyquist bin so energy is not doubled */
+    if (N % 2 == 0) {
         int kn = N / 2;
         if (kn < out_bins) {
             yd[2 * kn] *= 0.5f;
@@ -1564,7 +1645,7 @@ Tensor* cml_medfilt(Tensor* x, int kernel) {
     for (int i = 0; i < n; i++) {
         for (int j = 0; j < kernel; j++) {
             int idx = i - half + j;
-            w[j]    = (idx >= 0 && idx < n) ? tensor_get_float(x, idx) : 0.0f; /* zero pad */
+            w[j]    = (idx >= 0 && idx < n) ? tensor_get_float(x, idx) : 0.0f;
         }
         qsort(w, (size_t)kernel, sizeof(float), float_asc_cmp_sig);
         y[i] = w[half];
@@ -1610,7 +1691,7 @@ Tensor* cml_savgol_filter(Tensor* x, int window_length, int polyorder) {
         if (start < 0)
             start = 0;
         if (start > n - window_length)
-            start = n - window_length; /* clamp window to the signal (edge interpolation) */
+            start = n - window_length;
         for (int j = 0; j < window_length; j++)
             ys[j] = tensor_get_float(x, start + j);
         Tensor* yt     = sig_vec(ys, window_length, x->device);

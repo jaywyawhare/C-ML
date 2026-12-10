@@ -1,9 +1,11 @@
+#include <stdatomic.h>
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <float.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <unistd.h>
 #include "tensor/tensor.h"
@@ -25,6 +27,30 @@
 #include "core/config.h"
 #include "core/threefry.h"
 #include "autograd/autograd.h"
+
+static _Atomic uint64_t g_tensor_uid_next = 1;
+
+/**
+ * Stable first-use sequence id of a tensor, assigned on first call.
+ * @param t (Tensor*)
+ * @return (uint64_t)
+ */
+uint64_t cml_tensor_uid(Tensor* t) {
+    if (!t->uid)
+        t->uid = g_tensor_uid_next++;
+    return t->uid;
+}
+
+/**
+ * Allocate a zeroed Tensor struct stamped with its creation-order uid.
+ * @return (Tensor*)
+ */
+Tensor* tensor_struct_new(void) {
+    Tensor* t = cml_calloc(1, sizeof(Tensor));
+    if (t)
+        t->uid = g_tensor_uid_next++;
+    return t;
+}
 
 /**
  * Resolve a (possibly NULL) config into a concrete dtype/device, applying the
@@ -70,9 +96,7 @@ Tensor* tensor_create(DType dtype, DeviceType device, int ndim, const int* shape
         !tensor_nbytes_checked(numel, dtype, &total_size))
         return NULL;
 
-    /* calloc: every field must start zeroed - Tensor structs are recycled from
-     * the allocator freelist, where free() poisons pointer fields. */
-    Tensor* t = (Tensor*)cml_calloc(1, sizeof(Tensor));
+    Tensor* t = tensor_struct_new();
     if (!t)
         return NULL;
 
@@ -178,47 +202,50 @@ Tensor* tensor_full(int* shape, int ndim, const TensorConfig* config, float valu
     return uop_fill_ex(shape, ndim, value, dtype, device);
 }
 
+static int tensor_refresh_shape_from_node(Tensor* t, struct IRNode* node);
+
 /**
- * Return `t`'s data pointer, forcing lazy execution (and refreshing shape from
- * the IR node) if needed. Allocates zeroed data as a fallback if execution fails.
- * @param t (Tensor*)
- * @return (void*)
+ * Realize `t` and return its data, storing the executor's result in *rc.
+ * @param t Tensor* tensor to realize
+ * @param rc int* receives 0 or the first execution error
+ * @return void* data pointer (zeroed fallback when execution fails)
  */
-void* tensor_data_ptr(Tensor* t) {
+static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
+    *rc = 0;
     if (!t)
         return NULL;
 
-    // Leaf tensors (no IR node) already have data, just return it
     if (!t->ir_node || !t->ir_context) {
         return t->data;
     }
 
-    // If not executed, execute now! (lazy evaluation)
     if (!t->is_executed) {
         int ret = cml_ir_execute_up_to(t->ir_context, t->ir_node);
+        *rc     = ret;
         if (ret == 0) {
             t->is_executed = true;
-            // After execution, update tensor metadata from IR node's output shape
-            // (e.g., reshape operations may have changed dimensions)
-            if (t->ir_node && t->ir_node->output_shape && t->ir_node->output_ndim > 0) {
-                if (t->shape)
-                    cml_free(t->shape);
-                t->shape = tensor_shape_copy(t->ir_node->output_shape, t->ir_node->output_ndim);
-                t->ndim  = t->ir_node->output_ndim;
-                t->numel = tensor_numel(t->ir_node->output_shape, t->ir_node->output_ndim);
+
+            struct IRNode* n = t->ir_node;
+            if (n && n->output_shape && n->output_ndim > 0 &&
+                (n->output_ndim != t->ndim || !t->shape ||
+                 memcmp(t->shape, n->output_shape, (size_t)n->output_ndim * sizeof(int)) != 0)) {
+                if (tensor_refresh_shape_from_node(t, n) != 0) {
+                    *rc = -1;
+                    return NULL;
+                }
+                t->is_contiguous  = true;
+                t->storage_offset = 0;
             }
-            // JIT execution uses destination-passing style, so data is written
-            // directly to t->data by the JIT function. If data is still NULL,
-            // allocate it (shouldn't happen, but be safe).
+
             if (!t->data && t->numel > 0) {
                 size_t size = t->numel * cml_dtype_size(t->dtype);
                 t->data     = cml_calloc(1, size);
                 if (!t->data) {
+                    *rc = -1;
                     CML_ERR_NULL("Failed to allocate data after execution");
                 }
             }
         } else {
-            // Execution failed - try to allocate zero-initialized data to prevent crashes
             LOG_WARNING("IR execution failed, returning zero-initialized data");
             if (!t->data && t->numel > 0) {
                 size_t size = t->numel * cml_dtype_size(t->dtype);
@@ -230,6 +257,17 @@ void* tensor_data_ptr(Tensor* t) {
     }
 
     return t->data;
+}
+
+/**
+ * Return `t`'s data pointer, forcing lazy execution (and refreshing shape from
+ * the IR node) if needed. Allocates zeroed data as a fallback if execution fails.
+ * @param t (Tensor*)
+ * @return (void*)
+ */
+void* tensor_data_ptr(Tensor* t) {
+    int rc;
+    return tensor_data_ptr_rc(t, &rc);
 }
 
 /**
@@ -341,8 +379,6 @@ DType cml_promote_dtype(DType dtype1, DType dtype2) {
 
     int rank1 = 0, rank2 = 0;
 
-    // Promotion hierarchy: BOOL < UINT8 < INT8 < INT32 < INT64 < FLOAT16 < BFLOAT16 < FLOAT32 <
-    // FLOAT64
     static const int dtype_rank[] = {
         [DTYPE_FLOAT32]          = 9,
         [DTYPE_FLOAT64]          = 10,
@@ -361,9 +397,11 @@ DType cml_promote_dtype(DType dtype1, DType dtype2) {
         [DTYPE_FLOAT8_E5M2]      = 8,
         [DTYPE_FLOAT8_E4M3_FNUZ] = 8,
         [DTYPE_FLOAT8_E5M2_FNUZ] = 8,
+        [DTYPE_COMPLEX64]        = 11,
+        [DTYPE_COMPLEX128]       = 12,
     };
-    rank1 = (dtype1 <= DTYPE_FLOAT8_E5M2_FNUZ) ? dtype_rank[dtype1] : 0;
-    rank2 = (dtype2 <= DTYPE_FLOAT8_E5M2_FNUZ) ? dtype_rank[dtype2] : 0;
+    rank1 = ((unsigned)dtype1 <= DTYPE_COMPLEX128) ? dtype_rank[dtype1] : 0;
+    rank2 = ((unsigned)dtype2 <= DTYPE_COMPLEX128) ? dtype_rank[dtype2] : 0;
 
     return (rank1 > rank2) ? dtype1 : dtype2;
 }
@@ -383,8 +421,6 @@ bool tensor_numel_checked(const int* shape, int ndim, size_t* out) {
     for (int i = 0; i < ndim; i++) {
         if (shape[i] < 0)
             return false;
-        /* Zero dims short-circuit before the overflow division below (the
-         * old form divided by shape[i], so a single 0 dim raised SIGFPE). */
         if (shape[i] == 0) {
             *out = 0;
             return true;
@@ -437,7 +473,6 @@ size_t* compute_contiguous_strides(int* shape, int ndim) {
         return NULL;
 
     if (ndim == 0) {
-        // Scalar tensor has no strides, but some functions might expect a non-NULL pointer
         return (size_t*)cml_malloc(sizeof(size_t));
     }
 
@@ -508,7 +543,7 @@ int* tensor_shape_copy(int* shape, int ndim) {
     if (!new_shape) {
         CML_ERR_NULL("Failed to allocate memory for tensor shape copy");
     }
-    if (shape && ndim > 0) /* memcpy(_, NULL, 0) is UB for a 0-dim tensor */
+    if (shape && ndim > 0)
         memcpy(new_shape, shape, (size_t)ndim * sizeof(int));
     return new_shape;
 }
@@ -532,6 +567,100 @@ static size_t tensor_flat_offset(const Tensor* t, size_t idx) {
         offset += coord * t->strides[d];
     }
     return offset;
+}
+
+/**
+ * Print one nested level of a tensor numpy-style, eliding long dimensions.
+ * @param t Tensor* tensor being printed
+ * @param dim int current dimension
+ * @param flat size_t flat logical index of this slice
+ * @param stride const size_t* row-major logical strides
+ * @return void
+ */
+static void tensor_print_level(Tensor* t, int dim, size_t flat, const size_t* stride) {
+    int n = t->shape[dim];
+    printf("[");
+    for (int i = 0; i < n; i++) {
+        if (n > 6 && i == 3) {
+            printf(dim == t->ndim - 1 ? "..., " : "...,\n%*s", dim == t->ndim - 1 ? 0 : dim + 1,
+                   "");
+            i = n - 3;
+        }
+        size_t at = flat + (size_t)i * stride[dim];
+        if (dim == t->ndim - 1) {
+            double v = cml_load_f64(t->data, tensor_flat_offset(t, at), t->dtype);
+            if (cml_dtype_is_int(t->dtype))
+                printf("%lld", (long long)v);
+            else
+                printf("%.6g", v);
+        } else {
+            tensor_print_level(t, dim + 1, at, stride);
+        }
+        if (i < n - 1)
+            printf(dim == t->ndim - 1 ? ", " : ",\n%*s", dim == t->ndim - 1 ? 0 : dim + 1, "");
+    }
+    printf("]");
+}
+
+/**
+ * Print a tensor's metadata, values and summary statistics to stdout.
+ * @param t Tensor* tensor to print (realized first)
+ * @return void
+ */
+void tensor_print(Tensor* t) {
+    if (!t) {
+        printf("tensor(NULL)\n");
+        return;
+    }
+    if (tensor_ensure_executed(t) != 0 || !t->data) {
+        printf("tensor(<unrealized>)\n");
+        return;
+    }
+    printf("tensor(shape=[");
+    for (int d = 0; d < t->ndim; d++)
+        printf(d ? ", %d" : "%d", t->shape[d]);
+    printf("], dtype=%s, device=%s%s)\n", cml_dtype_to_string(t->dtype), device_get_name(t->device),
+           t->requires_grad ? ", requires_grad" : "");
+    if (cml_dtype_is_complex(t->dtype)) {
+        printf("<complex values not printed>\n");
+        return;
+    }
+    if (t->ndim == 0) {
+        printf("%.6g\n", cml_load_f64(t->data, tensor_flat_offset(t, 0), t->dtype));
+        return;
+    }
+    size_t stride[16];
+    if (t->ndim > 16) {
+        printf("<rank %d too large to print>\n", t->ndim);
+        return;
+    }
+    stride[t->ndim - 1] = 1;
+    for (int d = t->ndim - 2; d >= 0; d--)
+        stride[d] = stride[d + 1] * (size_t)t->shape[d + 1];
+    if (t->numel > 0)
+        tensor_print_level(t, 0, 0, stride);
+    else
+        printf("[]");
+    printf("\n");
+    if (!cml_dtype_is_float(t->dtype) || t->numel == 0)
+        return;
+    double lo = INFINITY, hi = -INFINITY, sum = 0.0;
+    size_t nans = 0, finite = 0;
+    for (size_t i = 0; i < t->numel; i++) {
+        double v = cml_load_f64(t->data, tensor_flat_offset(t, i), t->dtype);
+        if (isnan(v)) {
+            nans++;
+            continue;
+        }
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+        if (isfinite(v)) {
+            sum += v;
+            finite++;
+        }
+    }
+    printf("min=%.6g max=%.6g mean=%.6g nan=%zu\n", lo, hi, finite ? sum / (double)finite : NAN,
+           nans);
 }
 
 /**
@@ -693,30 +822,28 @@ static int tensor_refresh_shape_from_node(Tensor* t, struct IRNode* node) {
     if (!t || !node || !node->output_shape || node->output_ndim <= 0)
         return -1;
 
+    int* shape = tensor_shape_copy(node->output_shape, node->output_ndim);
+    if (!shape)
+        return -1;
+    size_t* strides = compute_contiguous_strides(shape, node->output_ndim);
+    if (!strides) {
+        cml_free(shape);
+        return -1;
+    }
     if (t->shape)
         cml_free(t->shape);
     if (t->strides)
         cml_free(t->strides);
+    t->shape   = shape;
+    t->strides = strides;
 
-    t->shape = tensor_shape_copy(node->output_shape, node->output_ndim);
-    if (!t->shape)
-        return -1;
-
-    t->ndim    = node->output_ndim;
-    t->numel   = tensor_numel(t->shape, t->ndim);
-    t->strides = compute_contiguous_strides(t->shape, t->ndim);
-    if (!t->strides && t->ndim > 0) {
-        cml_free(t->shape);
-        t->shape = NULL;
-        return -1;
-    }
+    t->ndim  = node->output_ndim;
+    t->numel = tensor_numel(t->shape, t->ndim);
     return 0;
 }
 
 /**
- * Create (or reuse) the lazy output tensor for an IR node, inferring its
- * shape/dtype/device from the node or its inputs. The tensor stays unexecuted
- * until realized. Returns NULL on bad args or OOM.
+ * Create or reuse the lazy output tensor for an IR node; NULL on bad args or OOM.
  * @param node (struct IRNode*)
  * @param ir_context (CMLGraph_t)
  * @return (Tensor*)
@@ -725,7 +852,11 @@ Tensor* tensor_from_ir_node(struct IRNode* node, CMLGraph_t ir_context) {
     if (!node || !ir_context)
         return NULL;
 
-    /* If this node was interned and already has an output tensor, reuse it */
+    if (node->requires_grad && !autograd_is_grad_enabled()) {
+        node->requires_grad = false;
+        memset(node->needs_input_grad, 0, sizeof(node->needs_input_grad));
+    }
+
     if (node->output) {
         node->output->ref_count++;
         if (node->output_shape)
@@ -735,18 +866,13 @@ Tensor* tensor_from_ir_node(struct IRNode* node, CMLGraph_t ir_context) {
         return node->output;
     }
 
-    /* calloc: every field must start zeroed - Tensor structs are recycled from
-     * the allocator freelist, where free() poisons pointer fields. */
-    Tensor* t = (Tensor*)cml_calloc(1, sizeof(Tensor));
+    Tensor* t = tensor_struct_new();
     if (!t)
         return NULL;
 
     t->ir_node    = node;
     t->ir_context = ir_context;
 
-    node->output = t;
-
-    // Shape from broadcasting
     if (node->output_shape) {
         t->shape = tensor_shape_copy(node->output_shape, node->output_ndim);
         if (!t->shape) {
@@ -779,33 +905,23 @@ Tensor* tensor_from_ir_node(struct IRNode* node, CMLGraph_t ir_context) {
     }
 
     if (node->num_inputs > 0 && node->inputs && node->inputs[0]) {
-        /* Role-based dtype: for ops whose first input is NOT the data operand
-         * the output must take the dtype of the data operand instead.
-         * UOP_SCATTER_ADD is {index, src}: inheriting index's dtype made every
-         * embedding gradient an INT32 buffer (floats written into it read back
-         * as denormal garbage ≈ 0 - silent zero gradients). */
         int di = 0;
         if (node->type == UOP_SCATTER_ADD && node->num_inputs > 1 && node->inputs[1])
             di = 1;
         t->dtype  = node->inputs[di]->dtype;
         t->device = node->inputs[di]->device;
     } else {
-        /* Zero-input creation ops store their desired dtype/device on the node.
-         * Both fields default to 0 which equals DTYPE_FLOAT32 / DEVICE_CPU. */
         t->dtype  = node->output_dtype;
         t->device = node->output_device;
     }
 
-    // Execution state (lazy)
     t->is_executed = false;
     t->data        = NULL;
-    t->owns_data   = true; // Will own data when executed
+    t->owns_data   = true;
 
-    // Autograd
     t->requires_grad = node->requires_grad;
     t->grad          = NULL;
 
-    // Memory management
     t->ref_count     = 1;
     t->external_refs = 0;
     t->base          = NULL;
@@ -834,7 +950,7 @@ Tensor* tensor_from_ir_node(struct IRNode* node, CMLGraph_t ir_context) {
 }
 
 /**
- * Force `t` to be materialized if lazy. Returns 0 if data is available, -1 otherwise.
+ * Force `t` to be materialized if lazy. Returns 0 when execution succeeded and data is available.
  * @param t (Tensor*)
  * @return (int)
  */
@@ -844,7 +960,10 @@ int tensor_ensure_executed(Tensor* t) {
     if (t->is_executed)
         return 0;
 
-    void* data = tensor_data_ptr(t);
+    int rc;
+    void* data = tensor_data_ptr_rc(t, &rc);
+    if (rc != 0)
+        return rc;
     return data ? 0 : -1;
 }
 
@@ -893,9 +1012,6 @@ Tensor* tensor_empty(int* shape, int ndim, const TensorConfig* config) {
     DeviceType device;
     resolve_config(config, &dtype, &device);
 
-    /* tensor_empty is intentionally EAGER: it allocates immediately via
-     * tensor_create so callers can write directly to ->data without
-     * triggering lazy execution or IR graph interactions. */
     return tensor_create(dtype, device, ndim, shape, false);
 }
 
@@ -903,12 +1019,12 @@ Tensor* tensor_empty(int* shape, int ndim, const TensorConfig* config) {
  * Eager tensor holding a private copy of `data`; survives IR graph resets without
  * tensor_realize. Returns NULL on bad args or OOM.
  * @param data (const void*)
- * @param shape (int*)
+ * @param shape (const int*)
  * @param ndim (int)
  * @param config (const TensorConfig*)
  * @return (Tensor*)
  */
-Tensor* tensor_from_data(const void* data, int* shape, int ndim, const TensorConfig* config) {
+Tensor* tensor_from_data(const void* data, const int* shape, int ndim, const TensorConfig* config) {
     if (!data) {
         error_stack_push(CM_INVALID_ARGUMENT, "Invalid argument to tensor_from_data: data is NULL",
                          __FILE__, __LINE__, __func__);
@@ -925,10 +1041,6 @@ Tensor* tensor_from_data(const void* data, int* shape, int ndim, const TensorCon
     DeviceType device;
     resolve_config(config, &dtype, &device);
 
-    /* Create an eager tensor with a copy of the user's data.  Unlike other
-     * creation ops, tensor_from_data receives data that is already available,
-     * so there is no benefit to deferring.  Making it eager also means the
-     * tensor survives IR graph resets without needing tensor_realize(). */
     Tensor* t = tensor_create(dtype, device, ndim, shape, false);
     if (!t)
         return NULL;
@@ -938,10 +1050,8 @@ Tensor* tensor_from_data(const void* data, int* shape, int ndim, const TensorCon
 }
 
 /**
- * Detach a tensor from the IR graph without freeing it: copy any borrowed
- * execution-plan data into an owned allocation so the tensor is self-contained,
- * then clear all links into the (possibly about-to-be-freed) graph. Used when a
- * graph teardown encounters a tensor an external owner still holds.
+ * Detach a tensor from the IR graph without freeing it, copying borrowed plan data into owned
+ * storage.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -949,19 +1059,27 @@ void tensor_detach_keep(Tensor* t) {
     if (!t)
         return;
     if (t->data && !t->owns_data) {
-        size_t nbytes = t->numel * cml_dtype_size(t->dtype);
+        size_t esz    = cml_dtype_size(t->dtype);
+        size_t nbytes = t->numel * esz;
         void* owned   = cml_malloc(nbytes);
         if (owned) {
-            memcpy(owned, t->data, nbytes);
-            t->data      = owned;
-            t->owns_data = true;
+            for (size_t i = 0; i < t->numel; i++)
+                memcpy((char*)owned + i * esz,
+                       (const char*)t->data + tensor_flat_offset(t, i) * esz, esz);
+            t->data           = owned;
+            t->owns_data      = true;
+            t->storage_offset = 0;
+            t->is_contiguous  = true;
+            if (t->strides && t->ndim > 0) {
+                size_t st = 1;
+                for (int d = t->ndim - 1; d >= 0; d--) {
+                    t->strides[d] = st;
+                    st *= (size_t)t->shape[d];
+                }
+            }
         } else {
-            /* Can't copy - drop the borrowed pointer so we never free plan memory. */
             t->data = NULL;
         }
-        /* If this tensor shares a storage block (a pinned view), drop its
-         * reference now that it owns a private copy. Copy first: releasing
-         * may free the block this tensor used to alias. */
         tensor_storage_release(t);
     }
     if (t->ir_node) {
@@ -969,10 +1087,10 @@ void tensor_detach_keep(Tensor* t) {
         if (node->output == t)
             node->output = NULL;
         t->ir_node = NULL;
+    } else {
+        cml_ir_disown_detached(t);
     }
-    t->ir_context       = NULL;
-    t->saved_ir_node    = NULL;
-    t->saved_ir_context = NULL;
+    t->ir_context = NULL;
 }
 
 /**
@@ -998,8 +1116,6 @@ void tensor_release(Tensor* t) {
         t->external_refs--;
     tensor_free(t);
 }
-
-/* --- Shared storage lifetime for views ---------------------------------- */
 
 /**
  * Attach a refcounted shared-storage block to `owner` (first view), capturing its
@@ -1033,13 +1149,9 @@ static CMLTensorStorage* tensor_storage_attach(Tensor* owner) {
 void tensor_storage_share(Tensor* view, Tensor* src) {
     if (!view || !src)
         return;
-    /* Prefer an existing shared block (views-of-views propagate the root's
-     * block); otherwise attach one to src when src owns its data. Never walk
-     * ->base here: the base Tensor struct may already be gone even while the
-     * data block it owned is still alive through shared storage. */
     CMLTensorStorage* s = src->storage ? src->storage : tensor_storage_attach(src);
     if (!s)
-        return; /* No owned block to share - legacy non-owning view contract. */
+        return;
     s->refs++;
     view->storage = s;
 }
@@ -1056,7 +1168,7 @@ void tensor_storage_release(Tensor* t) {
     CMLTensorStorage* s = t->storage;
     t->storage          = NULL;
     if (--s->refs > 0)
-        return; /* Block stays alive for the remaining references. */
+        return;
 
     if (s->device == DEVICE_CPU || s->device == DEVICE_AUTO) {
         if (s->from_buffer_cache) {
@@ -1071,18 +1183,13 @@ void tensor_storage_release(Tensor* t) {
 }
 
 /**
- * Call after the kernel stops reading: releasing may free the block the view
- * aliased. Without this, tensor_free releases only the shared block and leaks
- * the private buffer a kernel materialized the view onto.
+ * Release the private buffer of a detached view once the kernel stops reading it.
  * @param t (Tensor*)
  * @return (void)
  */
 void tensor_storage_drop_if_detached(Tensor* t) {
     if (!t || !t->storage || !t->storage->data || !t->data)
         return;
-    /* Integer compare, not pointer relational: p and the block may be separate
-     * allocations once the view is materialized, where C11 leaves < / >=
-     * undefined. In range means data still aliases the block (a true view). */
     uintptr_t block = (uintptr_t)t->storage->data;
     uintptr_t p     = (uintptr_t)t->data;
     if (p >= block && p < block + t->storage->nbytes)
@@ -1091,11 +1198,7 @@ void tensor_storage_drop_if_detached(Tensor* t) {
 }
 
 /**
- * Release `t`'s buffer through the allocator that produced it. A shared block (owner or
- * view) only drops this tensor's hold, so it is freed once the last reference goes. A cache
- * block goes back to the cache even when a data-dependent op (masked_select, nonzero) shrank
- * numel to 0 after allocation. The pointer is nulled so a second call never returns a block
- * to the cache twice.
+ * Release t's buffer through the allocator that produced it and null the pointer.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -1120,9 +1223,8 @@ void tensor_release_data(Tensor* t) {
 }
 
 /**
- * Decrement `t`'s refcount and, at zero, release its data (respecting shared
- * storage, buffer cache, and device memory), grad, hooks, and metadata. A tensor
- * with external refs is detached and kept alive instead.
+ * Drop a reference to t and free its data, grad, hooks, and metadata at zero; externally held
+ * tensors are detached instead.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -1134,10 +1236,6 @@ void tensor_free(Tensor* t) {
     if (t->ref_count > 0)
         return;
 
-    /* An external owner (e.g. a language binding) still holds this tensor. Don't
-     * free it - a graph teardown must not pull it out from under the owner.
-     * Detach it from the graph and keep it alive; tensor_release() frees it once
-     * the owner is done. ref_count stays at 0 so a later free proceeds. */
     if (t->external_refs > 0) {
         tensor_detach_keep(t);
         return;
@@ -1147,8 +1245,6 @@ void tensor_free(Tensor* t) {
     cml_ir_forget_tensor(t);
     training_metrics_forget(t);
 
-    // CRITICAL: Clear IR node's output pointer BEFORE freeing the tensor
-    // This prevents dangling pointers when cml_ir_free is called later
     if (t->ir_node) {
         struct IRNode* node = (struct IRNode*)t->ir_node;
         if (node->output == t) {
@@ -1166,8 +1262,6 @@ void tensor_free(Tensor* t) {
         cml_free(t->strides);
 
     if (t->grad) {
-        /* A published grad carries a pin and a reference for each parent holding it (see
-         * the autodiff publish loop); drop this parent's, so the last holder frees it. */
         Tensor* g = t->grad;
         t->grad   = NULL;
         tensor_release(g);
@@ -1200,7 +1294,6 @@ Tensor* tensor_clone(Tensor* t) {
     if (!t)
         return NULL;
 
-    // Ensure source tensor data is materialized before copying
     tensor_ensure_executed(t);
     if (!t->data)
         return NULL;
@@ -1209,14 +1302,13 @@ Tensor* tensor_clone(Tensor* t) {
     if (!clone)
         return NULL;
 
+    size_t esz = cml_dtype_size(t->dtype);
     if (t->is_contiguous) {
-        memcpy(clone->data, (char*)t->data + t->storage_offset * cml_dtype_size(t->dtype),
-               t->numel * cml_dtype_size(t->dtype));
+        memcpy(clone->data, (char*)t->data + t->storage_offset * esz, t->numel * esz);
     } else {
-        float* clone_data = (float*)clone->data;
-        for (size_t i = 0; i < t->numel; i++) {
-            clone_data[i] = tensor_get_float(t, i);
-        }
+        for (size_t i = 0; i < t->numel; i++)
+            memcpy((char*)clone->data + i * esz,
+                   (const char*)t->data + tensor_flat_offset(t, i) * esz, esz);
     }
 
     clone->requires_grad = t->requires_grad;
@@ -1238,7 +1330,18 @@ Tensor* tensor_from_flat(const float* data, int rows, int cols) {
     int shape[2]      = {rows, cols};
     DType dtype       = cml_get_default_dtype();
     DeviceType device = cml_get_default_device();
-    return uop_const(data, (size_t)(rows * cols) * sizeof(float), shape, 2, dtype, device);
+    size_t n          = (size_t)rows * (size_t)cols;
+    if (dtype == DTYPE_FLOAT32)
+        return uop_const(data, n * sizeof(float), shape, 2, dtype, device);
+    size_t esz = cml_dtype_size(dtype);
+    void* buf  = cml_calloc(n, esz);
+    if (!buf)
+        return NULL;
+    for (size_t i = 0; i < n; i++)
+        cml_cpu_lazy_store_float_elem(buf, i, dtype, data[i]);
+    Tensor* out = uop_const(buf, n * esz, shape, 2, dtype, device);
+    cml_free(buf);
+    return out;
 }
 
 /**
@@ -1531,7 +1634,6 @@ Tensor* tensor_squeeze(Tensor* a, int dim) {
     if (!a)
         return NULL;
 
-    // Count dimensions that are not 1 (or specific dim)
     int new_ndim = 0;
     for (int i = 0; i < a->ndim; i++) {
         if (dim >= 0) {
@@ -1605,8 +1707,8 @@ Tensor* tensor_unsqueeze(Tensor* a, int dim) {
 }
 
 /**
- * Reverse `a` along `dim` (negative indexes from the end) into a new CPU tensor
- * (eager; 1-D/2-D handled, higher ranks copied as-is). NULL on error.
+ * Reverse `a` along `dim` (negative indexes from the end) into a new contiguous CPU
+ * tensor of the same dtype (eager, any rank, honors view strides). NULL on error.
  * @param a (Tensor*)
  * @param dim (int)
  * @return (Tensor*)
@@ -1614,9 +1716,7 @@ Tensor* tensor_unsqueeze(Tensor* a, int dim) {
 Tensor* tensor_flip(Tensor* a, int dim) {
     if (!a)
         return NULL;
-    tensor_ensure_executed(a);
-    float* data = (float*)tensor_data_ptr(a);
-    if (!data)
+    if (tensor_ensure_executed(a) != 0 || !a->data)
         return NULL;
 
     if (dim < 0)
@@ -1629,26 +1729,17 @@ Tensor* tensor_flip(Tensor* a, int dim) {
     Tensor* result = tensor_empty(a->shape, a->ndim, &config);
     if (!result)
         return NULL;
-    tensor_ensure_executed(result);
-    float* out_data = (float*)tensor_data_ptr(result);
 
-    if (a->ndim == 1) {
-        int n = a->shape[0];
-        for (int i = 0; i < n; i++)
-            out_data[i] = data[n - 1 - i];
-    } else if (a->ndim == 2) {
-        int rows = a->shape[0], cols = a->shape[1];
-        if (dim == 0) {
-            for (int r = 0; r < rows; r++)
-                memcpy(out_data + r * cols, data + (rows - 1 - r) * cols,
-                       (size_t)cols * sizeof(float));
-        } else {
-            for (int r = 0; r < rows; r++)
-                for (int c = 0; c < cols; c++)
-                    out_data[r * cols + c] = data[r * cols + (cols - 1 - c)];
-        }
-    } else {
-        memcpy(out_data, data, a->numel * sizeof(float));
+    size_t inner = 1;
+    for (int d = a->ndim - 1; d > dim; d--)
+        inner *= (size_t)a->shape[d];
+    size_t n   = (size_t)a->shape[dim];
+    size_t esz = cml_dtype_size(a->dtype);
+    for (size_t i = 0; i < a->numel; i++) {
+        size_t c   = (i / inner) % n;
+        size_t src = i - c * inner + (n - 1 - c) * inner;
+        memcpy((char*)result->data + i * esz,
+               (const char*)a->data + tensor_flat_offset(a, src) * esz, esz);
     }
     return result;
 }
@@ -1666,8 +1757,6 @@ Tensor* tensor_repeat(Tensor* a, int* repeats, int num_repeats) {
         return NULL;
     return uop_tile(a, repeats, num_repeats);
 }
-
-// tensor_split is defined in tensor_manipulation.c
 
 /**
  * Split `a` into `chunks` pieces along `dim`; writes the count to `out_count` if
@@ -1701,10 +1790,9 @@ Tensor* tensor_kaiming_uniform(int* shape, int ndim, int fan_in, const TensorCon
         tensor_free(t);
         return NULL;
     }
-    float* data = (float*)tensor_data_ptr(t);
-    float bound = sqrtf(6.0f / (float)fan_in); // gain=sqrt(2) for ReLU, a=sqrt(5)
+    float bound = sqrtf(6.0f / (float)fan_in);
     for (size_t i = 0; i < t->numel; i++)
-        data[i] = data[i] * 2.0f * bound - bound; // Scale [0,1) to [-bound, bound)
+        tensor_set_float(t, i, tensor_get_float(t, i) * 2.0f * bound - bound);
     return t;
 }
 
@@ -1724,10 +1812,9 @@ Tensor* tensor_kaiming_normal(int* shape, int ndim, int fan_in, const TensorConf
         tensor_free(t);
         return NULL;
     }
-    float* data   = (float*)tensor_data_ptr(t);
     float std_val = sqrtf(2.0f / (float)fan_in);
     for (size_t i = 0; i < t->numel; i++)
-        data[i] *= std_val;
+        tensor_set_float(t, i, tensor_get_float(t, i) * std_val);
     return t;
 }
 
@@ -1750,10 +1837,9 @@ Tensor* tensor_glorot_uniform(int* shape, int ndim, int fan_in, int fan_out,
         tensor_free(t);
         return NULL;
     }
-    float* data = (float*)tensor_data_ptr(t);
     float bound = sqrtf(6.0f / (float)(fan_in + fan_out));
     for (size_t i = 0; i < t->numel; i++)
-        data[i] = data[i] * 2.0f * bound - bound;
+        tensor_set_float(t, i, tensor_get_float(t, i) * 2.0f * bound - bound);
     return t;
 }
 
@@ -1775,18 +1861,15 @@ Tensor* tensor_xavier_normal(int* shape, int ndim, int fan_in, int fan_out,
         tensor_free(t);
         return NULL;
     }
-    float* data   = (float*)tensor_data_ptr(t);
     float std_val = sqrtf(2.0f / (float)(fan_in + fan_out));
     for (size_t i = 0; i < t->numel; i++)
-        data[i] *= std_val;
+        tensor_set_float(t, i, tensor_get_float(t, i) * std_val);
     return t;
 }
 
 /**
- * Precision-preserving element-wise dtype conversion of a raw buffer.
- * int->int goes via int64 (lossless for all integer widths); anything touching
- * a float goes via double. Returns 0 on success, -1 if a dtype isn't one of the
- * directly-supported types (f16/bf16/fp8 fall back to the caller).
+ * Convert a raw buffer between dtypes; 0 on success, -1 for dtypes not handled directly
+ * (f16/bf16/fp8).
  * @param src (const void*)
  * @param from (DType)
  * @param dst (void*)
@@ -1829,12 +1912,18 @@ Tensor* tensor_cast(Tensor* a, DType dtype) {
     if (!out)
         return NULL;
 
-    /* Precision-preserving direct conversion; fall back to the float path only
-     * for half/bf16/fp8 which tensor_get_float/set_float handle. */
-    if (cml_cast_buffer(a->data, a->dtype, out->data, dtype, a->numel) != 0) {
-        for (size_t i = 0; i < a->numel; i++)
-            tensor_set_float(out, i, tensor_get_float(a, i));
+    Tensor* src = a->is_contiguous ? a : tensor_clone(a);
+    if (!src) {
+        tensor_free(out);
+        return NULL;
     }
+    const char* base = (const char*)src->data + src->storage_offset * cml_dtype_size(src->dtype);
+    if (cml_cast_buffer(base, src->dtype, out->data, dtype, src->numel) != 0) {
+        for (size_t i = 0; i < src->numel; i++)
+            tensor_set_float(out, i, tensor_get_float(src, i));
+    }
+    if (src != a)
+        tensor_free(src);
     return out;
 }
 
@@ -1855,7 +1944,7 @@ Tensor* tensor_from_blob(void* data, int* shape, int ndim, const TensorConfig* c
     DeviceType device;
     resolve_config(config, &dtype, &device);
 
-    Tensor* t = (Tensor*)cml_calloc(1, sizeof(Tensor));
+    Tensor* t = tensor_struct_new();
     if (!t)
         return NULL;
 
@@ -1871,12 +1960,17 @@ Tensor* tensor_from_blob(void* data, int* shape, int ndim, const TensorConfig* c
     t->dtype          = dtype;
     t->device         = device;
     t->data           = data;
-    t->owns_data      = false; // caller retains ownership
+    t->owns_data      = false;
     t->is_executed    = true;
     t->is_contiguous  = true;
     t->strides        = compute_contiguous_strides(shape, ndim);
     t->storage_offset = 0;
     t->ref_count      = 1;
+    if (!t->strides) {
+        cml_free(t->shape);
+        cml_free(t);
+        return NULL;
+    }
 
     return t;
 }
@@ -1991,7 +2085,6 @@ Tensor* tensor_interpolate(Tensor* a, int* output_size, int num_dims, InterpMode
     if (!a->data)
         return NULL;
 
-    // Support 4D [N, C, H, W]
     if (a->ndim != 4 || num_dims != 2) {
         CML_ERR_NULL("tensor_interpolate: only 4D [N,C,H,W] with 2D output_size supported");
     }
@@ -1999,6 +2092,9 @@ Tensor* tensor_interpolate(Tensor* a, int* output_size, int num_dims, InterpMode
     int N = a->shape[0], C = a->shape[1];
     int in_h = a->shape[2], in_w = a->shape[3];
     int out_h = output_size[0], out_w = output_size[1];
+    if (out_h <= 0 || out_w <= 0 || in_h <= 0 || in_w <= 0) {
+        CML_ERR_NULL("tensor_interpolate: spatial sizes must be positive");
+    }
 
     int out_shape[]     = {N, C, out_h, out_w};
     TensorConfig config = {
@@ -2007,8 +2103,6 @@ Tensor* tensor_interpolate(Tensor* a, int* output_size, int num_dims, InterpMode
     if (!out)
         return NULL;
     tensor_ensure_executed(out);
-    float* in_data  = (float*)a->data;
-    float* out_data = (float*)out->data;
 
     for (int n = 0; n < N; n++) {
         for (int c = 0; c < C; c++) {
@@ -2026,8 +2120,8 @@ Tensor* tensor_interpolate(Tensor* a, int* output_size, int num_dims, InterpMode
                             iw = in_w - 1;
                         size_t in_idx = (size_t)n * C * in_h * in_w + (size_t)c * in_h * in_w +
                                         (size_t)ih * in_w + iw;
-                        out_data[out_idx] = in_data[in_idx];
-                    } else { // INTERP_BILINEAR
+                        tensor_set_float(out, out_idx, tensor_get_float(a, in_idx));
+                    } else {
                         float fy =
                             (float)oh * (float)(in_h - 1) / (float)(out_h - 1 > 0 ? out_h - 1 : 1);
                         float fx =
@@ -2043,13 +2137,14 @@ Tensor* tensor_interpolate(Tensor* a, int* output_size, int num_dims, InterpMode
                         if (x1 >= in_w)
                             x1 = in_w - 1;
                         float wy = fy - (float)y0, wx = fx - (float)x0;
-                        size_t base       = (size_t)n * C * in_h * in_w + (size_t)c * in_h * in_w;
-                        float v00         = in_data[base + (size_t)y0 * in_w + x0];
-                        float v01         = in_data[base + (size_t)y0 * in_w + x1];
-                        float v10         = in_data[base + (size_t)y1 * in_w + x0];
-                        float v11         = in_data[base + (size_t)y1 * in_w + x1];
-                        out_data[out_idx] = (1 - wy) * (1 - wx) * v00 + (1 - wy) * wx * v01 +
-                                            wy * (1 - wx) * v10 + wy * wx * v11;
+                        size_t base = (size_t)n * C * in_h * in_w + (size_t)c * in_h * in_w;
+                        float v00   = tensor_get_float(a, base + (size_t)y0 * in_w + x0);
+                        float v01   = tensor_get_float(a, base + (size_t)y0 * in_w + x1);
+                        float v10   = tensor_get_float(a, base + (size_t)y1 * in_w + x0);
+                        float v11   = tensor_get_float(a, base + (size_t)y1 * in_w + x1);
+                        tensor_set_float(out, out_idx,
+                                         (1 - wy) * (1 - wx) * v00 + (1 - wy) * wx * v01 +
+                                             wy * (1 - wx) * v10 + wy * wx * v11);
                     }
                 }
             }
@@ -2071,8 +2166,6 @@ Tensor* tensor_dot(Tensor* a, Tensor* b) {
     if (a->ndim != 1 || b->ndim != 1 || a->numel != b->numel) {
         CML_ERR_NULL("tensor_dot: both tensors must be 1D with same size");
     }
-    /* Lazy: dot(a,b) = sum(a * b) - builds IR, defers execution, and is now
-     * differentiable (was: eager tensor_ensure_executed + get_float loop). */
     Tensor* prod = uop_mul(a, b);
     if (!prod)
         return NULL;
@@ -2081,10 +2174,8 @@ Tensor* tensor_dot(Tensor* a, Tensor* b) {
 }
 
 /**
- * Reduce `src` into a clone of `self` at the positions named by `index` along
- * `dim`, combining collisions with `mode` (SUM/PROD/MEAN/AMAX/AMIN; MEAN counts
- * `self` as one contributor). `index` and `src` must match `self`'s rank.
- * Equivalent to torch.Tensor.scatter_reduce(..., include_self=True).
+ * Scatter-reduce src into a clone of self along dim with mode, matching torch
+ * scatter_reduce(include_self=True).
  * @param self (Tensor*)
  * @param dim (int)
  * @param index (Tensor*)
@@ -2114,10 +2205,6 @@ Tensor* tensor_scatter_reduce(Tensor* self, int dim, Tensor* index, Tensor* src,
         return NULL;
     tensor_ensure_executed(output);
 
-    /* N-d: each element of `index` names, along `dim`, where its `src` element
-     * goes; every other coordinate is its own. This replaces separate 1-D and
-     * 2-D branches: the 2-D one never divided for MEAN, and higher ranks were
-     * returned unchanged. */
     int nd = self->ndim;
     if (index->ndim != nd || src->ndim != nd || nd > 16) {
         LOG_ERROR("tensor_scatter_reduce: index/src must have the same rank as self");
@@ -2163,7 +2250,7 @@ Tensor* tensor_scatter_reduce(Tensor* self, int dim, Tensor* index, Tensor* src,
             res = val < cur ? val : cur;
             break;
         case SCATTER_REDUCE_SUM:
-        case SCATTER_REDUCE_MEAN: /* MEAN accumulates; divided below */
+        case SCATTER_REDUCE_MEAN:
         default:
             res = cur + val;
             break;
@@ -2172,7 +2259,7 @@ Tensor* tensor_scatter_reduce(Tensor* self, int dim, Tensor* index, Tensor* src,
         if (counts)
             counts[out_off]++;
     }
-    if (counts) { /* include_self: self is one of the averaged values */
+    if (counts) {
         for (size_t j = 0; j < output->numel; j++)
             if (counts[j])
                 tensor_set_float(output, j, tensor_get_float(output, j) / (float)(counts[j] + 1));
@@ -2209,23 +2296,21 @@ Tensor* tensor_bitcast(Tensor* a, DType target_dtype) {
         return NULL;
     }
 
-    size_t new_numel = total_bytes / dst_size;
-
-    int new_ndim   = a->ndim;
-    int* new_shape = cml_malloc(new_ndim * sizeof(int));
-    if (!new_shape)
-        return NULL;
-
-    for (int i = 0; i < new_ndim - 1; i++)
-        new_shape[i] = a->shape[i];
-    size_t leading = 1;
-    for (int i = 0; i < new_ndim - 1; i++)
-        leading *= a->shape[i];
-    if (leading == 0) {
-        cml_free(new_shape);
+    int new_ndim      = a->ndim;
+    size_t last_bytes = new_ndim > 0 ? (size_t)a->shape[new_ndim - 1] * src_size : src_size;
+    if (last_bytes % dst_size != 0 || (new_ndim == 0 && last_bytes != dst_size)) {
+        LOG_ERROR("tensor_bitcast: last dim of %zu bytes not divisible by target element size %zu",
+                  last_bytes, dst_size);
         return NULL;
     }
-    new_shape[new_ndim - 1] = (int)(new_numel / leading);
+
+    int* new_shape = cml_malloc((size_t)new_ndim * sizeof(int));
+    if (!new_shape)
+        return NULL;
+    for (int i = 0; i < new_ndim - 1; i++)
+        new_shape[i] = a->shape[i];
+    if (new_ndim > 0)
+        new_shape[new_ndim - 1] = (int)(last_bytes / dst_size);
 
     TensorConfig config = {
         .dtype = target_dtype, .device = a->device, .has_dtype = true, .has_device = true};
@@ -2235,9 +2320,36 @@ Tensor* tensor_bitcast(Tensor* a, DType target_dtype) {
         return NULL;
     tensor_ensure_executed(out);
 
-    // Raw memcpy - reinterpret bits
-    memcpy(out->data, a->data, total_bytes);
+    Tensor* src = a->is_contiguous ? a : tensor_clone(a);
+    if (!src) {
+        tensor_free(out);
+        return NULL;
+    }
+    memcpy(out->data, (const char*)src->data + src->storage_offset * src_size, total_bytes);
+    if (src != a)
+        tensor_free(src);
     return out;
+}
+
+/**
+ * Eager tensor of config's dtype/device holding `data` (float values) converted per element.
+ * @param data (const float*)
+ * @param shape (int*)
+ * @param ndim (int)
+ * @param config (const TensorConfig*)
+ * @return (Tensor*)
+ */
+static Tensor* tensor_from_floats(const float* data, int* shape, int ndim,
+                                  const TensorConfig* config) {
+    if (config->dtype == DTYPE_FLOAT32)
+        return tensor_from_data(data, shape, ndim, config);
+    Tensor* t = tensor_create(config->dtype, config->device, ndim, shape, false);
+    if (!t)
+        return NULL;
+    memset(t->data, 0, t->numel * cml_dtype_size(t->dtype));
+    for (size_t i = 0; i < t->numel; i++)
+        tensor_set_float(t, i, data[i]);
+    return t;
 }
 
 /**
@@ -2260,14 +2372,12 @@ QRResult tensor_qr(Tensor* a) {
     int m = a->shape[0], n = a->shape[1];
     int k = m < n ? m : n;
 
-    // Work on a copy of A (will become R)
     float* R = cml_malloc((size_t)m * n * sizeof(float));
     if (!R)
         return result;
     for (int i = 0; i < m * n; i++)
         R[i] = tensor_get_float(a, i);
 
-    // Q starts as identity [m, m]
     float* Q = cml_calloc((size_t)m * m, sizeof(float));
     if (!Q) {
         cml_free(R);
@@ -2284,7 +2394,6 @@ QRResult tensor_qr(Tensor* a) {
     }
 
     for (int j = 0; j < k; j++) {
-        // Extract column j from row j..m-1
         float norm = 0.0f;
         for (int i = j; i < m; i++) {
             v[i] = R[i * n + j];
@@ -2304,7 +2413,6 @@ QRResult tensor_qr(Tensor* a) {
             continue;
         float inv_vnorm = 1.0f / vnorm;
 
-        // Apply Householder to R: R = R - 2*v*(v^T * R) / (v^T * v)
         for (int c = j; c < n; c++) {
             float dot = 0.0f;
             for (int i = j; i < m; i++)
@@ -2314,7 +2422,6 @@ QRResult tensor_qr(Tensor* a) {
                 R[i * n + c] -= dot * v[i];
         }
 
-        // Apply Householder to Q: Q = Q - 2*Q*v*v^T / (v^T * v)
         for (int r = 0; r < m; r++) {
             float dot = 0.0f;
             for (int i = j; i < m; i++)
@@ -2326,37 +2433,21 @@ QRResult tensor_qr(Tensor* a) {
     }
     cml_free(v);
 
-    // Create reduced Q [m, k] and R [k, n]
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
 
-    int q_shape[] = {m, k};
-    result.Q      = tensor_empty(q_shape, 2, &config);
-    if (!result.Q) {
-        cml_free(R);
-        cml_free(Q);
-        return result;
-    }
-    tensor_ensure_executed(result.Q);
-    float* q_out = (float*)result.Q->data;
     for (int i = 0; i < m; i++)
         for (int j = 0; j < k; j++)
-            q_out[i * k + j] = Q[i * m + j];
+            Q[i * k + j] = Q[i * m + j];
 
+    int q_shape[] = {m, k};
+    result.Q      = tensor_from_floats(Q, q_shape, 2, &config);
     int r_shape[] = {k, n};
-    result.R      = tensor_empty(r_shape, 2, &config);
+    result.R      = result.Q ? tensor_from_floats(R, r_shape, 2, &config) : NULL;
     if (!result.R) {
-        cml_free(R);
-        cml_free(Q);
         tensor_free(result.Q);
         result.Q = NULL;
-        return result;
     }
-    tensor_ensure_executed(result.R);
-    float* r_out = (float*)result.R->data;
-    for (int i = 0; i < k; i++)
-        for (int j = 0; j < n; j++)
-            r_out[i * n + j] = R[i * n + j];
 
     cml_free(R);
     cml_free(Q);
@@ -2383,15 +2474,12 @@ SVDResult tensor_svd(Tensor* a) {
     int m = a->shape[0], n = a->shape[1];
     int k = m < n ? m : n;
 
-    // Work on A^T * A for right singular vectors, or use Jacobi on A directly
-    // Use one-sided Jacobi: iterate on columns of A copy
     float* W = cml_malloc((size_t)m * n * sizeof(float));
     if (!W)
         return result;
     for (int i = 0; i < m * n; i++)
         W[i] = tensor_get_float(a, i);
 
-    // V starts as identity [n, n]
     float* V = cml_calloc((size_t)n * n, sizeof(float));
     if (!V) {
         cml_free(W);
@@ -2400,13 +2488,11 @@ SVDResult tensor_svd(Tensor* a) {
     for (int i = 0; i < n; i++)
         V[i * n + i] = 1.0f;
 
-    // One-sided Jacobi rotations
     int max_iter = 100;
     for (int iter = 0; iter < max_iter; iter++) {
         float off = 0.0f;
         for (int p = 0; p < n - 1; p++) {
             for (int q = p + 1; q < n; q++) {
-                // Compute col_p^T * col_q and norms
                 float alpha = 0.0f, beta = 0.0f, gamma = 0.0f;
                 for (int i = 0; i < m; i++) {
                     alpha += W[i * n + p] * W[i * n + p];
@@ -2417,7 +2503,6 @@ SVDResult tensor_svd(Tensor* a) {
                 if (fabsf(gamma) < 1e-12f)
                     continue;
 
-                // Compute Jacobi rotation
                 float tau = (beta - alpha) / (2.0f * gamma);
                 float t;
                 if (tau >= 0.0f)
@@ -2443,7 +2528,6 @@ SVDResult tensor_svd(Tensor* a) {
             break;
     }
 
-    // Compute singular values (column norms of W) and U = W / sigma
     float* sigma = cml_malloc((size_t)k * sizeof(float));
     float* U     = cml_malloc((size_t)m * k * sizeof(float));
     if (!sigma || !U) {
@@ -2481,7 +2565,6 @@ SVDResult tensor_svd(Tensor* a) {
         col_norms[j] = sqrtf(norm);
     }
 
-    // Simple selection sort by descending col_norms
     for (int i = 0; i < k; i++) {
         int max_idx = i;
         for (int j = i + 1; j < n; j++) {
@@ -2511,30 +2594,21 @@ SVDResult tensor_svd(Tensor* a) {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
 
     int u_shape[] = {m, k};
-    result.U      = tensor_empty(u_shape, 2, &config);
-    if (result.U) {
-        tensor_ensure_executed(result.U);
-        memcpy(result.U->data, U, (size_t)m * k * sizeof(float));
-    }
+    result.U      = tensor_from_floats(U, u_shape, 2, &config);
 
     int s_shape[] = {k};
-    result.S      = tensor_empty(s_shape, 1, &config);
-    if (result.S) {
-        tensor_ensure_executed(result.S);
-        memcpy(result.S->data, sigma, (size_t)k * sizeof(float));
-    }
+    result.S      = tensor_from_floats(sigma, s_shape, 1, &config);
 
-    // Vt = V^T but only rows corresponding to sorted order
-    int vt_shape[] = {k, n};
-    result.Vt      = tensor_empty(vt_shape, 2, &config);
-    if (result.Vt) {
-        tensor_ensure_executed(result.Vt);
-        float* vt_data = (float*)result.Vt->data;
+    float* vt = cml_malloc((size_t)k * n * sizeof(float));
+    if (vt) {
         for (int j = 0; j < k; j++) {
             int oj = order[j];
             for (int i = 0; i < n; i++)
-                vt_data[j * n + i] = V[i * n + oj];
+                vt[j * n + i] = V[i * n + oj];
         }
+        int vt_shape[] = {k, n};
+        result.Vt      = tensor_from_floats(vt, vt_shape, 2, &config);
+        cml_free(vt);
     }
 
     cml_free(W);
@@ -2651,7 +2725,7 @@ Tensor* tensor_cholesky(Tensor* a) {
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int shape[] = {n, n};
-    Tensor* out = tensor_from_data(L, shape, 2, &config);
+    Tensor* out = tensor_from_floats(L, shape, 2, &config);
     cml_free(L);
     return out;
 }
@@ -2712,7 +2786,7 @@ Tensor* tensor_solve(Tensor* a, Tensor* b) {
     }
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, b->shape, b->ndim, &config);
+    Tensor* result = tensor_from_floats(out, b->shape, b->ndim, &config);
     cml_free(lu);
     cml_free(piv);
     cml_free(col);
@@ -2739,9 +2813,12 @@ Tensor* tensor_inverse(Tensor* a) {
     if (!eye)
         return NULL;
     tensor_ensure_executed(eye);
-    float* e = (float*)eye->data;
+    if (!eye->data) {
+        tensor_free(eye);
+        return NULL;
+    }
     for (int i = 0; i < n; i++)
-        e[i * n + i] = 1.0f;
+        tensor_set_float(eye, (size_t)i * n + i, 1.0f);
     Tensor* inv = tensor_solve(a, eye);
     tensor_free(eye);
     return inv;
@@ -2827,10 +2904,10 @@ Tensor* tensor_lstsq(Tensor* a, Tensor* b) {
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int ata_shape[] = {n, n};
-    Tensor* ata_t   = tensor_from_data(ata, ata_shape, 2, &config);
+    Tensor* ata_t   = tensor_from_floats(ata, ata_shape, 2, &config);
     int atb_ndim    = b->ndim;
     int atb_shape[] = {n, rhs};
-    Tensor* atb_t   = tensor_from_data(atb, atb_shape, atb_ndim, &config);
+    Tensor* atb_t   = tensor_from_floats(atb, atb_shape, atb_ndim, &config);
     Tensor* x       = (ata_t && atb_t) ? tensor_solve(ata_t, atb_t) : NULL;
     tensor_free(ata_t);
     tensor_free(atb_t);
@@ -2858,10 +2935,9 @@ float tensor_matrix_norm(Tensor* a) {
     return (float)sqrt(s);
 }
 
-/* Default singular-value tolerance (NumPy convention) for rank/pseudo-inverse. */
 static float sv_default_tol(int m, int n, const float* s, int k) {
     int big = m > n ? m : n;
-    return (k > 0 ? s[0] : 0.0f) * (float)big * 1.1920929e-7f; /* FLT_EPSILON */
+    return (k > 0 ? s[0] : 0.0f) * (float)big * 1.1920929e-7f;
 }
 
 /**
@@ -2877,11 +2953,11 @@ int tensor_matrix_rank(Tensor* a, float tol) {
     if (!svd.S)
         return 0;
     int k         = svd.S->shape[0];
-    float* s      = (float*)tensor_data_ptr(svd.S);
-    float use_tol = tol >= 0.0f ? tol : sv_default_tol(a->shape[0], a->shape[1], s, k);
+    float s0      = k > 0 ? tensor_get_float(svd.S, 0) : 0.0f;
+    float use_tol = tol >= 0.0f ? tol : sv_default_tol(a->shape[0], a->shape[1], &s0, k);
     int rank      = 0;
     for (int i = 0; i < k; i++)
-        if (s[i] > use_tol)
+        if (tensor_get_float(svd.S, i) > use_tol)
             rank++;
     tensor_free(svd.U);
     tensor_free(svd.S);
@@ -2904,26 +2980,25 @@ Tensor* tensor_pinv(Tensor* a) {
     if (!svd.U || !svd.S || !svd.Vt)
         return NULL;
     int k      = svd.S->shape[0];
-    float* U   = (float*)tensor_data_ptr(svd.U);  /* [m,k] */
-    float* s   = (float*)tensor_data_ptr(svd.S);  /* [k]   */
-    float* Vt  = (float*)tensor_data_ptr(svd.Vt); /* [k,n] */
-    float tol  = sv_default_tol(m, n, s, k);
+    float s0   = k > 0 ? tensor_get_float(svd.S, 0) : 0.0f;
+    float tol  = sv_default_tol(m, n, &s0, k);
     float* out = cml_calloc((size_t)n * m, sizeof(float));
     if (out) {
-        /* pinv = sum_r (s_r>tol) (1/s_r) * v_r * u_r^T, v_r = Vt[r,:], u_r = U[:,r] */
         for (int r = 0; r < k; r++) {
-            if (s[r] <= tol)
+            float sr = tensor_get_float(svd.S, r);
+            if (sr <= tol)
                 continue;
-            float inv = 1.0f / s[r];
+            float inv = 1.0f / sr;
             for (int i = 0; i < n; i++)
                 for (int j = 0; j < m; j++)
-                    out[i * m + j] += inv * Vt[r * n + i] * U[j * k + r];
+                    out[i * m + j] += inv * tensor_get_float(svd.Vt, (size_t)r * n + i) *
+                                      tensor_get_float(svd.U, (size_t)j * k + r);
         }
     }
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int shape[]    = {n, m};
-    Tensor* result = out ? tensor_from_data(out, shape, 2, &config) : NULL;
+    Tensor* result = out ? tensor_from_floats(out, shape, 2, &config) : NULL;
     cml_free(out);
     tensor_free(svd.U);
     tensor_free(svd.S);
@@ -3011,26 +3086,27 @@ EigResult tensor_eigh(Tensor* a) {
 
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    int vshape[]   = {n};
-    result.values  = tensor_empty(vshape, 1, &config);
-    int mshape[]   = {n, n};
-    result.vectors = tensor_empty(mshape, 2, &config);
-    if (!result.values || !result.vectors) {
-        tensor_free(result.values);
-        tensor_free(result.vectors);
-        result.values  = NULL;
-        result.vectors = NULL;
-    } else {
-        tensor_ensure_executed(result.values);
-        tensor_ensure_executed(result.vectors);
-        float* ev   = (float*)result.values->data;
-        float* evec = (float*)result.vectors->data;
+    float* ev   = cml_malloc((size_t)n * sizeof(float));
+    float* evec = cml_malloc((size_t)n * n * sizeof(float));
+    if (ev && evec) {
         for (int i = 0; i < n; i++) {
             ev[i] = A[order[i] * n + order[i]];
             for (int r = 0; r < n; r++)
                 evec[r * n + i] = V[r * n + order[i]];
         }
+        int vshape[]   = {n};
+        result.values  = tensor_from_floats(ev, vshape, 1, &config);
+        int mshape[]   = {n, n};
+        result.vectors = tensor_from_floats(evec, mshape, 2, &config);
+        if (!result.values || !result.vectors) {
+            tensor_free(result.values);
+            tensor_free(result.vectors);
+            result.values  = NULL;
+            result.vectors = NULL;
+        }
     }
+    cml_free(ev);
+    cml_free(evec);
     cml_free(order);
     cml_free(A);
     cml_free(V);
@@ -3087,7 +3163,7 @@ Tensor* tensor_kron(Tensor* a, Tensor* b) {
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int shape[]    = {rows, cols};
-    Tensor* result = tensor_from_data(out, shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -3113,7 +3189,7 @@ Tensor* tensor_cross(Tensor* a, Tensor* b) {
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int shape[] = {3};
-    return tensor_from_data(out, shape, 1, &config);
+    return tensor_from_floats(out, shape, 1, &config);
 }
 
 /**
@@ -3295,7 +3371,7 @@ Tensor* tensor_cov(Tensor* a, bool rowvar) {
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int shape[]    = {v, v};
-    Tensor* result = tensor_from_data(out, shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, shape, 2, &config);
     cml_free(mean);
     cml_free(out);
     return result;
@@ -3313,19 +3389,18 @@ Tensor* tensor_corrcoef(Tensor* a, bool rowvar) {
         return NULL;
     tensor_ensure_executed(cov);
     int v     = cov->shape[0];
-    float* c  = (float*)cov->data;
-    float* sd = cml_malloc((size_t)v * sizeof(float)); /* standard deviations (sqrt of variances) */
+    float* sd = cml_malloc((size_t)v * sizeof(float));
     if (!sd) {
         tensor_free(cov);
         return NULL;
     }
     for (int i = 0; i < v; i++)
-        sd[i] = sqrtf(c[i * v + i]);
+        sd[i] = sqrtf(tensor_get_float(cov, (size_t)i * v + i));
     for (int i = 0; i < v; i++)
         for (int j = 0; j < v; j++) {
-            float den    = sd[i] * sd[j];
-            float r      = den > 0.0f ? c[i * v + j] / den : 0.0f;
-            c[i * v + j] = r < -1.0f ? -1.0f : (r > 1.0f ? 1.0f : r);
+            float den = sd[i] * sd[j];
+            float r   = den > 0.0f ? tensor_get_float(cov, (size_t)i * v + j) / den : 0.0f;
+            tensor_set_float(cov, (size_t)i * v + j, r < -1.0f ? -1.0f : (r > 1.0f ? 1.0f : r));
         }
     cml_free(sd);
     return cov;
@@ -3336,7 +3411,7 @@ static Tensor* tensor_vec_like(const float* data, int n, Tensor* ref) {
     TensorConfig config = {
         .dtype = ref->dtype, .device = ref->device, .has_dtype = true, .has_device = true};
     int shape[] = {n};
-    return tensor_from_data(data, shape, 1, &config);
+    return tensor_from_floats(data, shape, 1, &config);
 }
 
 /**
@@ -3396,7 +3471,7 @@ Tensor* tensor_outer(Tensor* a, Tensor* b) {
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int shape[]    = {m, n};
-    Tensor* result = tensor_from_data(out, shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -3490,7 +3565,7 @@ Tensor* tensor_vander(Tensor* x, int N, bool increasing) {
     TensorConfig config = {
         .dtype = x->dtype, .device = x->device, .has_dtype = true, .has_device = true};
     int shape[]    = {m, N};
-    Tensor* result = tensor_from_data(out, shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -3543,7 +3618,7 @@ Tensor* tensor_polyval(Tensor* coeffs, Tensor* x) {
     }
     TensorConfig config = {
         .dtype = x->dtype, .device = x->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, x->shape, x->ndim, &config);
+    Tensor* result = tensor_from_floats(out, x->shape, x->ndim, &config);
     cml_free(out);
     return result;
 }
@@ -3622,7 +3697,7 @@ Tensor* tensor_zscore(Tensor* a) {
         out[i] = sd > 0.0f ? (float)((tensor_get_float(a, i) - mean) / sd) : 0.0f;
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, a->shape, a->ndim, &config);
+    Tensor* result = tensor_from_floats(out, a->shape, a->ndim, &config);
     cml_free(out);
     return result;
 }
@@ -3705,7 +3780,7 @@ Tensor* tensor_standard_scale(Tensor* x) {
     }
     TensorConfig config = {
         .dtype = x->dtype, .device = x->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, x->shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, x->shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -3744,7 +3819,7 @@ Tensor* tensor_minmax_scale(Tensor* x) {
     }
     TensorConfig config = {
         .dtype = x->dtype, .device = x->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, x->shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, x->shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -3783,7 +3858,7 @@ Tensor* tensor_robust_scale(Tensor* x) {
     }
     TensorConfig config = {
         .dtype = x->dtype, .device = x->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, x->shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, x->shape, 2, &config);
     cml_free(out);
     cml_free(col);
     return result;
@@ -3820,7 +3895,7 @@ Tensor* tensor_normalize_l2(Tensor* x) {
     }
     TensorConfig config = {
         .dtype = x->dtype, .device = x->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, x->shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, x->shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -3924,7 +3999,7 @@ Tensor* tensor_cdist(Tensor* a, Tensor* b) {
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int shape[]    = {m, n};
-    Tensor* result = tensor_from_data(out, shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -3945,21 +4020,21 @@ PCAResult tensor_pca(Tensor* x, int n_components) {
     if (!x->data)
         return result;
     int ns = x->shape[0], d = x->shape[1];
-    Tensor* cov = tensor_cov(x, false); /* features are the variables */
+    Tensor* cov = tensor_cov(x, false);
     if (!cov)
         return result;
-    EigResult eig = tensor_eigh(cov); /* eigenvalues ascending, eigenvectors as columns */
+    EigResult eig = tensor_eigh(cov);
     tensor_free(cov);
     if (!eig.values || !eig.vectors) {
         tensor_free(eig.values);
         tensor_free(eig.vectors);
         return result;
     }
-    float* evals = (float*)tensor_data_ptr(eig.values);
-    float* evecs = (float*)tensor_data_ptr(eig.vectors);
     double total = 0.0;
-    for (int i = 0; i < d; i++)
-        total += evals[i] > 0.0f ? evals[i] : 0.0f;
+    for (int i = 0; i < d; i++) {
+        float ev = tensor_get_float(eig.values, i);
+        total += ev > 0.0f ? ev : 0.0f;
+    }
 
     float* mean  = cml_calloc((size_t)d, sizeof(float));
     float* comp  = cml_malloc((size_t)n_components * d * sizeof(float));
@@ -3981,10 +4056,10 @@ PCAResult tensor_pca(Tensor* x, int n_components) {
         mean[c] = (float)(mu / ns);
     }
     for (int p = 0; p < n_components; p++) {
-        int col  = d - 1 - p; /* descending eigenvalue order */
-        ratio[p] = total > 0.0 ? (float)(evals[col] / total) : 0.0f;
+        int col  = d - 1 - p;
+        ratio[p] = total > 0.0 ? (float)(tensor_get_float(eig.values, col) / total) : 0.0f;
         for (int c = 0; c < d; c++)
-            comp[(size_t)p * d + c] = evecs[(size_t)c * d + col];
+            comp[(size_t)p * d + c] = tensor_get_float(eig.vectors, (size_t)c * d + col);
     }
     for (int r = 0; r < ns; r++)
         for (int p = 0; p < n_components; p++) {
@@ -3999,9 +4074,9 @@ PCAResult tensor_pca(Tensor* x, int n_components) {
     int cshape[]                    = {n_components, d};
     int rshape[]                    = {n_components};
     int tshape[]                    = {ns, n_components};
-    result.components               = tensor_from_data(comp, cshape, 2, &config);
-    result.explained_variance_ratio = tensor_from_data(ratio, rshape, 1, &config);
-    result.transformed              = tensor_from_data(trans, tshape, 2, &config);
+    result.components               = tensor_from_floats(comp, cshape, 2, &config);
+    result.explained_variance_ratio = tensor_from_floats(ratio, rshape, 1, &config);
+    result.transformed              = tensor_from_floats(trans, tshape, 2, &config);
     cml_free(mean);
     cml_free(comp);
     cml_free(ratio);
@@ -4042,7 +4117,12 @@ Tensor* tensor_intersect1d(Tensor* a, Tensor* b) {
         return NULL;
     }
     float* out = cml_malloc((size_t)(na < nb ? na : nb) * sizeof(float) + 1);
-    int k      = 0;
+    if (!out) {
+        cml_free(ua);
+        cml_free(ub);
+        return NULL;
+    }
+    int k = 0;
     for (int i = 0, j = 0; i < na && j < nb;) {
         if (ua[i] < ub[j])
             i++;
@@ -4074,6 +4154,11 @@ Tensor* tensor_union1d(Tensor* a, Tensor* b) {
         return NULL;
     }
     float* out = cml_malloc((size_t)(na + nb) * sizeof(float) + 1);
+    if (!out) {
+        cml_free(ua);
+        cml_free(ub);
+        return NULL;
+    }
     int k = 0, i = 0, j = 0;
     while (i < na || j < nb) {
         float v;
@@ -4110,7 +4195,12 @@ Tensor* tensor_setdiff1d(Tensor* a, Tensor* b) {
         return NULL;
     }
     float* out = cml_malloc((size_t)na * sizeof(float) + 1);
-    int k      = 0;
+    if (!out) {
+        cml_free(ua);
+        cml_free(ub);
+        return NULL;
+    }
+    int k = 0;
     for (int i = 0; i < na; i++)
         if (!ub || !sorted_contains(ub, nb, ua[i]))
             out[k++] = ua[i];
@@ -4144,7 +4234,7 @@ Tensor* tensor_isin(Tensor* a, Tensor* b) {
         out[i] = (ub && sorted_contains(ub, nb, tensor_get_float(a, i))) ? 1.0f : 0.0f;
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, a->shape, a->ndim, &config);
+    Tensor* result = tensor_from_floats(out, a->shape, a->ndim, &config);
     cml_free(ub);
     cml_free(out);
     return result;
@@ -4324,9 +4414,8 @@ Tensor* tensor_rolling_mean(Tensor* a, int window) {
     if (!s)
         return NULL;
     tensor_ensure_executed(s);
-    float* d = (float*)s->data;
     for (size_t i = 0; i < s->numel; i++)
-        d[i] /= (float)window;
+        tensor_set_float(s, i, tensor_get_float(s, i) / (float)window);
     return s;
 }
 
@@ -4344,7 +4433,11 @@ Tensor* tensor_ewma(Tensor* a, float alpha) {
     tensor_ensure_executed(a);
     if (!a->data)
         return NULL;
-    int n      = a->shape[0];
+    int n = a->shape[0];
+    if (n < 1) {
+        LOG_ERROR("tensor_ewma: input must be non-empty");
+        return NULL;
+    }
     float* out = cml_malloc((size_t)n * sizeof(float));
     if (!out)
         return NULL;
@@ -4378,7 +4471,7 @@ static Tensor* tensor_cumextremum(Tensor* a, int keep_max) {
     }
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, a->shape, a->ndim, &config);
+    Tensor* result = tensor_from_floats(out, a->shape, a->ndim, &config);
     cml_free(out);
     return result;
 }
@@ -4421,6 +4514,10 @@ Tensor* tensor_matrix_power(Tensor* a, int p) {
     }
     int n          = a->shape[0];
     Tensor* base_t = NULL;
+    if (p == INT_MIN) {
+        LOG_ERROR("tensor_matrix_power: exponent out of range");
+        return NULL;
+    }
     if (p < 0) {
         base_t = tensor_inverse(a);
         if (!base_t)
@@ -4448,7 +4545,7 @@ Tensor* tensor_matrix_power(Tensor* a, int p) {
     for (int i = 0; i < n * n; i++)
         acc[i] = 0.0f;
     for (int i = 0; i < n; i++)
-        acc[i * n + i] = 1.0f; /* identity, correct result for p==0 */
+        acc[i * n + i] = 1.0f;
     while (p > 0) {
         if (p & 1) {
             square_matmul(acc, base, tmp, n);
@@ -4467,7 +4564,7 @@ Tensor* tensor_matrix_power(Tensor* a, int p) {
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int shape[]    = {n, n};
-    Tensor* result = tensor_from_data(acc, shape, 2, &config);
+    Tensor* result = tensor_from_floats(acc, shape, 2, &config);
     cml_free(base);
     cml_free(acc);
     cml_free(tmp);
@@ -4487,8 +4584,9 @@ float tensor_cond(Tensor* a) {
     if (!svd.S)
         return 0.0f;
     int k        = svd.S->shape[0];
-    float* s     = (float*)tensor_data_ptr(svd.S); /* singular values, descending */
-    float result = (k > 0 && s[k - 1] > 0.0f) ? s[0] / s[k - 1] : INFINITY;
+    float s_max  = k > 0 ? tensor_get_float(svd.S, 0) : 0.0f;
+    float s_min  = k > 0 ? tensor_get_float(svd.S, (size_t)k - 1) : 0.0f;
+    float result = (k > 0 && s_min > 0.0f) ? s_max / s_min : INFINITY;
     tensor_free(svd.U);
     tensor_free(svd.S);
     tensor_free(svd.Vt);
@@ -4539,7 +4637,7 @@ Tensor* tensor_solve_triangular(Tensor* a, Tensor* b, bool lower) {
     }
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, b->shape, b->ndim, &config);
+    Tensor* result = tensor_from_floats(out, b->shape, b->ndim, &config);
     cml_free(out);
     return result;
 }
@@ -4559,7 +4657,7 @@ Tensor* tensor_expm(Tensor* a) {
         return NULL;
     int n       = a->shape[0];
     size_t nn   = (size_t)n * n;
-    double norm = 0.0; /* max absolute row sum (infinity norm) sets the scaling */
+    double norm = 0.0;
     for (int i = 0; i < n; i++) {
         double row = 0.0;
         for (int j = 0; j < n; j++)
@@ -4567,12 +4665,16 @@ Tensor* tensor_expm(Tensor* a) {
         if (row > norm)
             norm = row;
     }
+    if (!isfinite(norm)) {
+        LOG_ERROR("tensor_expm: input has non-finite entries");
+        return NULL;
+    }
     int s = 0;
     while (norm > 0.5) {
         norm *= 0.5;
         s++;
     }
-    float scale = 1.0f / (float)(1u << s);
+    float scale = ldexpf(1.0f, -s);
 
     float* scaled = cml_malloc(nn * sizeof(float));
     float* term   = cml_malloc(nn * sizeof(float));
@@ -4591,10 +4693,10 @@ Tensor* tensor_expm(Tensor* a) {
         term[i]   = 0.0f;
     }
     for (int i = 0; i < n; i++) {
-        result[i * n + i] = 1.0f; /* identity */
+        result[i * n + i] = 1.0f;
         term[i * n + i]   = 1.0f;
     }
-    for (int k = 1; k <= 18; k++) { /* Taylor: term_k = term_{k-1} * scaled / k */
+    for (int k = 1; k <= 18; k++) {
         square_matmul(term, scaled, tmp, n);
         float inv_k = 1.0f / (float)k;
         for (int i = 0; i < n * n; i++) {
@@ -4611,7 +4713,7 @@ Tensor* tensor_expm(Tensor* a) {
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
     int shape[]  = {n, n};
-    Tensor* outt = tensor_from_data(result, shape, 2, &config);
+    Tensor* outt = tensor_from_floats(result, shape, 2, &config);
     cml_free(scaled);
     cml_free(term);
     cml_free(result);
@@ -4637,9 +4739,6 @@ static float logit_scalar(float p) { return logf(p / (1.0f - p)); }
 static Tensor* elementwise_map(Tensor* a, float (*fn)(float)) {
     if (!a)
         return NULL;
-    /* Eager realization mid-expression: force `a` without letting the fuser fold
-     * away a still-single-use sibling operand the caller has not finished wiring
-     * up (see cml_begin_eager_realize). */
     cml_begin_eager_realize();
     tensor_ensure_executed(a);
     cml_end_eager_realize();
@@ -4652,7 +4751,7 @@ static Tensor* elementwise_map(Tensor* a, float (*fn)(float)) {
         out[i] = fn(tensor_get_float(a, i));
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, a->shape, a->ndim, &config);
+    Tensor* result = tensor_from_floats(out, a->shape, a->ndim, &config);
     cml_free(out);
     return result;
 }
@@ -4711,7 +4810,7 @@ Tensor* tensor_toeplitz(Tensor* c, Tensor* r) {
     TensorConfig config = {
         .dtype = c->dtype, .device = c->device, .has_dtype = true, .has_device = true};
     int shape[]    = {m, n};
-    Tensor* result = tensor_from_data(out, shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -4739,7 +4838,7 @@ Tensor* tensor_circulant(Tensor* c) {
     TensorConfig config = {
         .dtype = c->dtype, .device = c->device, .has_dtype = true, .has_device = true};
     int shape[]    = {n, n};
-    Tensor* result = tensor_from_data(out, shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -4772,7 +4871,7 @@ Tensor* tensor_hankel(Tensor* c, Tensor* r) {
     TensorConfig config = {
         .dtype = c->dtype, .device = c->device, .has_dtype = true, .has_device = true};
     int shape[]    = {m, n};
-    Tensor* result = tensor_from_data(out, shape, 2, &config);
+    Tensor* result = tensor_from_floats(out, shape, 2, &config);
     cml_free(out);
     return result;
 }
@@ -4811,7 +4910,7 @@ Tensor* tensor_detrend(Tensor* y, int type) {
         for (int i = 0; i < n; i++)
             xs[i] = (float)i;
         Tensor* xt     = tensor_vec_like(xs, n, y);
-        Tensor* coeffs = xt ? tensor_polyfit(xt, y, 1) : NULL; /* line through sample index */
+        Tensor* coeffs = xt ? tensor_polyfit(xt, y, 1) : NULL;
         Tensor* fit    = coeffs ? tensor_polyval(coeffs, xt) : NULL;
         if (fit) {
             tensor_ensure_executed(fit);
@@ -4910,12 +5009,18 @@ float tensor_sem(Tensor* a) {
  * @return (Tensor*)
  */
 Tensor* tensor_winsorize(Tensor* a, float lower, float upper) {
+    if (!(lower >= 0.0f && upper >= 0.0f && lower + upper < 1.0f)) {
+        LOG_ERROR("tensor_winsorize: need lower, upper >= 0 and lower + upper < 1");
+        return NULL;
+    }
     int n      = 0;
     float* buf = tensor_sorted_values(a, &n);
     if (!buf)
         return NULL;
-    int glo      = (int)(n * lower);
-    int ghi      = (int)(n * upper);
+    int glo = (int)(n * lower);
+    int ghi = (int)(n * upper);
+    if (glo > n - 1 - ghi)
+        glo = ghi = 0;
     float lo_val = buf[glo];
     float hi_val = buf[n - 1 - ghi];
     cml_free(buf);
@@ -4929,7 +5034,7 @@ Tensor* tensor_winsorize(Tensor* a, float lower, float upper) {
     }
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, a->shape, a->ndim, &config);
+    Tensor* result = tensor_from_floats(out, a->shape, a->ndim, &config);
     cml_free(out);
     return result;
 }
@@ -5051,13 +5156,13 @@ KMeansResult tensor_kmeans(Tensor* x, int k, int max_iter) {
         cml_free(counts);
         return result;
     }
-    for (int c = 0; c < k; c++) /* deterministic init: first k samples */
+    for (int c = 0; c < k; c++)
         for (int j = 0; j < d; j++)
             cent[(size_t)c * d + j] = tensor_get_float(x, (size_t)c * d + j);
 
     Tensor* centroids = NULL;
     for (int iter = 0; iter < max_iter; iter++) {
-        centroids    = tensor_from_data(cent, cshape, 2, &config);
+        centroids    = tensor_from_floats(cent, cshape, 2, &config);
         Tensor* dist = centroids ? tensor_cdist(x, centroids) : NULL;
         tensor_free(centroids);
         centroids = NULL;
@@ -5114,8 +5219,8 @@ KMeansResult tensor_kmeans(Tensor* x, int k, int max_iter) {
         for (int i = 0; i < ns; i++)
             lab_f[i] = (float)labels[i];
         int lshape[]     = {ns};
-        result.centroids = tensor_from_data(cent, cshape, 2, &config);
-        result.labels    = tensor_from_data(lab_f, lshape, 1, &config);
+        result.centroids = tensor_from_floats(cent, cshape, 2, &config);
+        result.labels    = tensor_from_floats(lab_f, lshape, 1, &config);
         result.inertia   = (float)inertia;
         cml_free(lab_f);
     }
@@ -5157,14 +5262,12 @@ float tensor_silhouette_score(Tensor* x, Tensor* labels) {
             if (j != i && lab[j] == lab[i])
                 own++;
         if (own == 0)
-            continue; /* singleton clusters contribute silhouette 0 */
+            continue;
         double a = 0.0, b = INFINITY;
-        /* intra-cluster mean distance a(i) */
         for (int j = 0; j < n; j++)
             if (j != i && lab[j] == lab[i])
                 a += tensor_get_float(dist, (size_t)i * n + j);
         a /= own;
-        /* smallest mean distance to any other cluster b(i) */
         for (int c = 0; c < n; c++) {
             int cl = lab[c];
             if (cl == lab[i])
@@ -5176,7 +5279,7 @@ float tensor_silhouette_score(Tensor* x, Tensor* labels) {
                     break;
                 }
             if (seen)
-                continue; /* process each other-cluster id once */
+                continue;
             double sum = 0.0;
             int cnt    = 0;
             for (int j = 0; j < n; j++)
@@ -5218,7 +5321,7 @@ Tensor* tensor_knn_predict(Tensor* x_train, Tensor* y_train, Tensor* x_query, in
     }
     tensor_ensure_executed(y_train);
     int ntr = x_train->shape[0], nq = x_query->shape[0];
-    Tensor* dist = tensor_cdist(x_query, x_train); /* [nq, ntr] */
+    Tensor* dist = tensor_cdist(x_query, x_train);
     if (!dist)
         return NULL;
     int* idx   = cml_malloc((size_t)ntr * sizeof(int));
@@ -5232,7 +5335,6 @@ Tensor* tensor_knn_predict(Tensor* x_train, Tensor* y_train, Tensor* x_query, in
     for (int q = 0; q < nq; q++) {
         for (int i = 0; i < ntr; i++)
             idx[i] = i;
-        /* partial selection of the k nearest by distance (small k) */
         for (int a = 0; a < k; a++) {
             int best = a;
             for (int b = a + 1; b < ntr; b++)
@@ -5243,7 +5345,6 @@ Tensor* tensor_knn_predict(Tensor* x_train, Tensor* y_train, Tensor* x_query, in
             idx[a]    = idx[best];
             idx[best] = t;
         }
-        /* majority vote among the k nearest labels (ties: smallest label) */
         float best_lab = 0.0f;
         int best_count = -1;
         for (int a = 0; a < k; a++) {
@@ -5312,7 +5413,7 @@ Tensor* tensor_clip_by_norm(Tensor* a, float max_norm) {
         out[i] = tensor_get_float(a, i) * scale;
     TensorConfig config = {
         .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out, a->shape, a->ndim, &config);
+    Tensor* result = tensor_from_floats(out, a->shape, a->ndim, &config);
     cml_free(out);
     return result;
 }
@@ -5327,6 +5428,13 @@ Tensor* tensor_from_url(const char* url) {
     if (!url)
         return NULL;
 
+    for (const char* c = url; *c; c++) {
+        if (*c == '\'' || (unsigned char)*c < 0x20 || *c == 0x7f) {
+            LOG_ERROR("tensor_from_url: refusing URL with quote or control characters");
+            return NULL;
+        }
+    }
+
     char tmppath[] = "/tmp/cml_tensor_XXXXXX";
     int fd         = mkstemp(tmppath);
     if (fd < 0) {
@@ -5335,9 +5443,14 @@ Tensor* tensor_from_url(const char* url) {
     close(fd);
 
     char cmd[2048];
-    snprintf(cmd, sizeof(cmd),
-             "curl -fsSL -o '%s' '%s' 2>/dev/null || wget -q -O '%s' '%s' 2>/dev/null", tmppath,
-             url, tmppath, url);
+    int len = snprintf(cmd, sizeof(cmd),
+                       "curl -fsSL -o '%s' '%s' 2>/dev/null || wget -q -O '%s' '%s' 2>/dev/null",
+                       tmppath, url, tmppath, url);
+    if (len < 0 || (size_t)len >= sizeof(cmd)) {
+        LOG_ERROR("tensor_from_url: URL too long");
+        remove(tmppath);
+        return NULL;
+    }
 
     int ret = system(cmd);
     if (ret != 0) {
@@ -5352,17 +5465,16 @@ Tensor* tensor_from_url(const char* url) {
 }
 
 /**
- * Overwrite `t`'s data with `src`'s (shapes must match), detaching `t` from its
- * IR node and freeing old storage; shares `src`'s buffer on the same device,
- * else copies. Returns 0 on success, -1 on error.
+ * Overwrite t's data with src's (same shape), detaching t from its IR node; 0 on success, -1 on
+ * error.
  * @param t (Tensor*)
  * @param src (Tensor*)
  * @return (int)
  */
 int tensor_assign(Tensor* t, Tensor* src) {
-    if (!t || !src)
+    if (!t || !src || t == src)
         return -1;
-    if (t->ndim != src->ndim)
+    if (t->ndim != src->ndim || t->dtype != src->dtype)
         return -1;
     for (int i = 0; i < t->ndim; i++) {
         if (t->shape[i] != src->shape[i])
@@ -5375,27 +5487,46 @@ int tensor_assign(Tensor* t, Tensor* src) {
 
     size_t nbytes = t->numel * cml_dtype_size(t->dtype);
 
-    /* Detach t from its lazy IR node before overwriting its data pointer.
-     * This prevents the old IR node from holding a dangling output pointer. */
     if (t->ir_node) {
         struct IRNode* old_node = (struct IRNode*)t->ir_node;
         if (old_node->output == t)
             old_node->output = NULL;
         t->ir_node    = NULL;
         t->ir_context = NULL;
+    } else if (t->ir_context) {
+        cml_ir_disown_detached(t);
+        t->ir_context = NULL;
     }
+
+    if (t->device != src->device && !src->is_contiguous)
+        return -1;
 
     tensor_release_data(t);
 
     if (t->device == src->device) {
-        t->data      = src->data;
-        t->owns_data = false;
+        t->data           = src->data;
+        t->owns_data      = false;
+        t->storage_offset = src->storage_offset;
+        t->is_contiguous  = src->is_contiguous;
+        if (t->strides && src->strides && t->ndim > 0)
+            memcpy(t->strides, src->strides, (size_t)t->ndim * sizeof(size_t));
+        tensor_storage_share(t, src);
     } else {
         t->data = cml_malloc(nbytes);
         if (!t->data)
             return -1;
-        memcpy(t->data, src->data, nbytes);
-        t->owns_data = true;
+        memcpy(t->data, (const char*)src->data + src->storage_offset * cml_dtype_size(src->dtype),
+               nbytes);
+        t->owns_data      = true;
+        t->storage_offset = 0;
+        t->is_contiguous  = true;
+        if (t->strides && t->ndim > 0) {
+            size_t st = 1;
+            for (int i = t->ndim - 1; i >= 0; i--) {
+                t->strides[i] = st;
+                st *= (size_t)t->shape[i];
+            }
+        }
     }
 
     t->is_executed = true;

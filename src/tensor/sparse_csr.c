@@ -2,6 +2,7 @@
 #include "tensor/tensor.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
+#include "tensor/dtype_access.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -78,6 +79,61 @@ static bool alloc_csr_triplet(int ptr_len, int nnz, DeviceType idx_dev, DeviceTy
 }
 
 /**
+ * Dense row-major copy of a 1-D tensor converted to `dtype` (readers index raw int32/float32).
+ * @param t (Tensor*)
+ * @param dtype (DType)
+ * @return (Tensor*)
+ */
+static Tensor* clone_as(Tensor* t, DType dtype) {
+    Tensor* dense = tensor_clone(t);
+    if (!dense || dense->dtype == dtype)
+        return dense;
+    TensorConfig cfg = (TensorConfig){
+        .dtype = dtype, .device = dense->device, .has_dtype = true, .has_device = true};
+    Tensor* out = tensor_empty(dense->shape, dense->ndim, &cfg);
+    if (out && out->numel > 0 && (tensor_ensure_executed(out) != 0 || !out->data)) {
+        tensor_free(out);
+        out = NULL;
+    }
+    if (out) {
+        for (size_t i = 0; i < dense->numel; i++) {
+            if (cml_dtype_is_int(dtype) && cml_dtype_is_int(dense->dtype))
+                cml_store_i64(out->data, i, dtype, cml_load_i64(dense->data, i, dense->dtype));
+            else
+                cml_store_f64(out->data, i, dtype, cml_load_f64(dense->data, i, dense->dtype));
+        }
+        out->requires_grad = dense->requires_grad;
+    }
+    tensor_free(dense);
+    return out;
+}
+
+/**
+ * Check compressed-format structure: ptr[0]==0, non-decreasing, ptr[n]==nnz, indices in [0, bound).
+ * @param ptr (const Tensor*)
+ * @param idx (const Tensor*)
+ * @param n (int)
+ * @param nnz (int)
+ * @param bound (int)
+ * @return (bool)
+ */
+static bool compressed_valid(const Tensor* ptr, const Tensor* idx, int n, int nnz, int bound) {
+    const int32_t* p = (const int32_t*)ptr->data;
+    const int32_t* x = (const int32_t*)idx->data;
+    if (!p || (nnz > 0 && !x))
+        return false;
+    if (p[0] != 0 || p[n] != nnz)
+        return false;
+    for (int r = 0; r < n; r++)
+        if (p[r + 1] < p[r])
+            return false;
+    for (int i = 0; i < nnz; i++)
+        if (x[i] < 0 || x[i] >= bound)
+            return false;
+    return true;
+}
+
+/**
  * Build a CSR tensor from cloned row pointers, column indices and values.
  * @param crow_indices (Tensor*)
  * @param col_indices (Tensor*)
@@ -110,12 +166,17 @@ SparseCSRData* sparse_csr_create(Tensor* crow_indices, Tensor* col_indices, Tens
         LOG_ERROR("sparse_csr_create: failed to allocate SparseCSRData");
         return NULL;
     }
-    csr->crow_indices = tensor_clone(crow_indices);
-    csr->col_indices  = tensor_clone(col_indices);
-    csr->values       = tensor_clone(values);
+    csr->crow_indices = clone_as(crow_indices, DTYPE_INT32);
+    csr->col_indices  = clone_as(col_indices, DTYPE_INT32);
+    csr->values       = clone_as(values, DTYPE_FLOAT32);
     if (!csr->crow_indices || !csr->col_indices || !csr->values) {
         sparse_csr_free(csr);
         LOG_ERROR("sparse_csr_create: failed to clone inputs");
+        return NULL;
+    }
+    if (!compressed_valid(csr->crow_indices, csr->col_indices, rows, col_indices->shape[0], cols)) {
+        sparse_csr_free(csr);
+        LOG_ERROR("sparse_csr_create: malformed crow_indices/col_indices");
         return NULL;
     }
     csr->rows = rows;
@@ -157,12 +218,17 @@ SparseCSCData* sparse_csc_create(Tensor* ccol_indices, Tensor* row_indices, Tens
         LOG_ERROR("sparse_csc_create: failed to allocate SparseCSCData");
         return NULL;
     }
-    csc->ccol_indices = tensor_clone(ccol_indices);
-    csc->row_indices  = tensor_clone(row_indices);
-    csc->values       = tensor_clone(values);
+    csc->ccol_indices = clone_as(ccol_indices, DTYPE_INT32);
+    csc->row_indices  = clone_as(row_indices, DTYPE_INT32);
+    csc->values       = clone_as(values, DTYPE_FLOAT32);
     if (!csc->ccol_indices || !csc->row_indices || !csc->values) {
         sparse_csc_free(csc);
         LOG_ERROR("sparse_csc_create: failed to clone inputs");
+        return NULL;
+    }
+    if (!compressed_valid(csc->ccol_indices, csc->row_indices, cols, row_indices->shape[0], rows)) {
+        sparse_csc_free(csc);
+        LOG_ERROR("sparse_csc_create: malformed ccol_indices/row_indices");
         return NULL;
     }
     csc->rows = rows;
@@ -364,10 +430,13 @@ Tensor* sparse_csr_to_dense(SparseCSRData* csr, const TensorConfig* config) {
     const float* vals_d;
     csr_arrays(csr, &crow_d, &cidx_d, &vals_d);
     tensor_ensure_executed(output);
-    float* out_d = (float*)output->data;
+    void* out_d = output->data;
     for (int r = 0; r < csr->rows; r++)
-        for (int p = crow_d[r]; p < crow_d[r + 1]; p++)
-            out_d[r * csr->cols + cidx_d[p]] += vals_d[p];
+        for (int p = crow_d[r]; p < crow_d[r + 1]; p++) {
+            size_t at = (size_t)r * (size_t)csr->cols + (size_t)cidx_d[p];
+            cml_store_f64(out_d, at, output->dtype,
+                          cml_load_f64(out_d, at, output->dtype) + (double)vals_d[p]);
+        }
     return output;
 }
 
@@ -425,7 +494,7 @@ static SparseCOOData* csr_to_coo_view(SparseCSRData* csr) {
         return NULL;
     }
     coo->indices     = indices;
-    coo->values      = csr->values; /* borrowed, not cloned */
+    coo->values      = csr->values;
     coo->nnz         = csr->nnz;
     coo->dense_ndim  = 2;
     coo->dense_shape = cml_calloc(2, sizeof(int));
@@ -477,7 +546,6 @@ Tensor* sparse_csr_matmul(SparseCSRData* csr, Tensor* dense) {
 
     bool any_grad = dense->requires_grad || (csr->values && csr->values->requires_grad);
     if (any_grad) {
-        /* the view shares csr->values, so the COO SpMM VJP lands grad on csr->values->grad */
         SparseCOOData* view = csr_to_coo_view(csr);
         if (!view) {
             LOG_ERROR("sparse_csr_matmul: failed to build COO view for autograd");
@@ -488,6 +556,10 @@ Tensor* sparse_csr_matmul(SparseCSRData* csr, Tensor* dense) {
         return out;
     }
 
+    if (dense->dtype != DTYPE_FLOAT32) {
+        LOG_ERROR("sparse_csr_matmul: only float32 dense operands are supported");
+        return NULL;
+    }
     int M = csr->rows, N = dense->shape[1];
     int out_shape[]     = {M, N};
     TensorConfig config = (TensorConfig){
@@ -504,15 +576,17 @@ Tensor* sparse_csr_matmul(SparseCSRData* csr, Tensor* dense) {
     const float* vals_d;
     csr_arrays(csr, &crow_d, &cidx_d, &vals_d);
     tensor_ensure_executed(output);
-    const float* dense_d = (const float*)dense->data;
+    const float* dense_d = (const float*)dense->data + dense->storage_offset;
     float* out_d         = (float*)output->data;
+    size_t ds0           = dense->strides ? dense->strides[0] : (size_t)N;
+    size_t ds1           = dense->strides ? dense->strides[1] : 1;
 
     for (int r = 0; r < M; r++) {
         for (int p = crow_d[r]; p < crow_d[r + 1]; p++) {
             int col = cidx_d[p];
             float v = vals_d[p];
             for (int n = 0; n < N; n++)
-                out_d[r * N + n] += v * dense_d[col * N + n];
+                out_d[(size_t)r * N + n] += v * dense_d[(size_t)col * ds0 + (size_t)n * ds1];
         }
     }
     return output;
@@ -534,6 +608,10 @@ Tensor* sparse_mv(SparseCSRData* csr, Tensor* vec) {
         LOG_ERROR("sparse_mv: vec must be 1D [cols]");
         return NULL;
     }
+    if (vec->dtype != DTYPE_FLOAT32) {
+        LOG_ERROR("sparse_mv: only float32 vectors are supported");
+        return NULL;
+    }
 
     int out_shape[]     = {csr->rows};
     TensorConfig config = (TensorConfig){
@@ -548,12 +626,13 @@ Tensor* sparse_mv(SparseCSRData* csr, Tensor* vec) {
     const float* vals_d;
     csr_arrays(csr, &crow_d, &cidx_d, &vals_d);
     tensor_ensure_executed(output);
-    const float* vec_d = (const float*)vec->data;
+    const float* vec_d = (const float*)vec->data + vec->storage_offset;
+    size_t vs          = vec->strides ? vec->strides[0] : 1;
     float* out_d       = (float*)output->data;
     for (int r = 0; r < csr->rows; r++) {
         float acc = 0.0f;
         for (int p = crow_d[r]; p < crow_d[r + 1]; p++)
-            acc += vals_d[p] * vec_d[cidx_d[p]];
+            acc += vals_d[p] * vec_d[(size_t)cidx_d[p] * vs];
         out_d[r] = acc;
     }
     return output;
@@ -699,7 +778,6 @@ SparseCSCData* sparse_transpose(SparseCSRData* csr) {
         LOG_ERROR("sparse_transpose: NULL input");
         return NULL;
     }
-    /* A^T's CSC column pointers are exactly A's crow_indices; its rows are A's columns */
     return sparse_csc_create(csr->crow_indices, csr->col_indices, csr->values, csr->cols,
                              csr->rows);
 }
@@ -716,6 +794,10 @@ Tensor* sparse_sum(SparseCSRData* csr, int dim, const TensorConfig* config) {
         LOG_ERROR("sparse_sum: NULL input");
         return NULL;
     }
+    if (dim > 1) {
+        LOG_ERROR("sparse_sum: dim %d out of range for a 2D tensor", dim);
+        return NULL;
+    }
     int out_len    = dim < 0 ? 1 : (dim == 0 ? csr->cols : csr->rows);
     int shape[]    = {out_len};
     Tensor* output = tensor_zeros(shape, 1, config);
@@ -730,16 +812,13 @@ Tensor* sparse_sum(SparseCSRData* csr, int dim, const TensorConfig* config) {
     const float* vals_d;
     csr_arrays(csr, &crow_d, &cidx_d, &vals_d);
     tensor_ensure_executed(output);
-    float* out_d = (float*)output->data;
+    void* out_d = output->data;
 
     for (int r = 0; r < csr->rows; r++) {
         for (int p = crow_d[r]; p < crow_d[r + 1]; p++) {
-            if (dim < 0)
-                out_d[0] += vals_d[p];
-            else if (dim == 0)
-                out_d[cidx_d[p]] += vals_d[p];
-            else
-                out_d[r] += vals_d[p];
+            size_t at = dim < 0 ? 0 : (dim == 0 ? (size_t)cidx_d[p] : (size_t)r);
+            cml_store_f64(out_d, at, output->dtype,
+                          cml_load_f64(out_d, at, output->dtype) + (double)vals_d[p]);
         }
     }
     return output;

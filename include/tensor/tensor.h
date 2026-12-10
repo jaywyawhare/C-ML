@@ -27,12 +27,12 @@ typedef enum {
     DTYPE_UINT16,
     DTYPE_UINT32,
     DTYPE_UINT64,
-    DTYPE_FLOAT8_E4M3,      // 1 sign, 4 exponent, 3 mantissa (range [-448, 448])
-    DTYPE_FLOAT8_E5M2,      // 1 sign, 5 exponent, 2 mantissa (range [-57344, 57344])
-    DTYPE_FLOAT8_E4M3_FNUZ, // FNUZ: no negative zero, no inf, bias=8 (AMD MI300)
-    DTYPE_FLOAT8_E5M2_FNUZ, // FNUZ: no negative zero, no inf, bias=16 (AMD MI300)
-    DTYPE_COMPLEX64,        // 2x float32 interleaved [re, im], element size 8 bytes
-    DTYPE_COMPLEX128,       // 2x float64 interleaved [re, im], element size 16 bytes
+    DTYPE_FLOAT8_E4M3,
+    DTYPE_FLOAT8_E5M2,
+    DTYPE_FLOAT8_E4M3_FNUZ,
+    DTYPE_FLOAT8_E5M2_FNUZ,
+    DTYPE_COMPLEX64,
+    DTYPE_COMPLEX128,
 } DType;
 
 struct IRNode;
@@ -43,79 +43,76 @@ typedef enum {
     CML_QUANT_NONE = 0,
     CML_QUANT_GGUF_Q8_0,
     CML_QUANT_GGUF_Q4_0,
-    CML_QUANT_AFFINE_INT8, /* per-tensor affine int8: q = round(x/scale)+zero_point */
-    CML_QUANT_AFFINE_INT4, /* per-tensor symmetric int4, packed 2/byte in quant_data */
-    CML_QUANT_NF4,         /* block-wise NF4, [scales | packed nibbles] in quant_data */
+    CML_QUANT_AFFINE_INT8,
+    CML_QUANT_AFFINE_INT4,
+    CML_QUANT_NF4,
 } CMLQuantType;
 
-/* Shared storage: keeps a data block alive while any view references it.
- * Attached lazily to the owning root tensor the first time a view is taken;
- * the block is freed when the last referencing tensor (owner or view) dies. */
 typedef struct CMLTensorStorage {
-    void* data;             /* The shared block (== owner's data pointer) */
-    size_t nbytes;          /* Payload bytes of the original allocation */
-    int refs;               /* Owner + live views sharing this block */
-    bool from_buffer_cache; /* Block came from cml_buffer_cache_alloc */
-    DeviceType device;      /* Device the block lives on */
+    void* data;
+    size_t nbytes;
+    int refs;
+    bool from_buffer_cache;
+    DeviceType device;
 } CMLTensorStorage;
 
 typedef struct Tensor {
-    // Shape info (computed from IR, not execution)
-    int* shape;        // Shape array
-    int ndim;          // Number of dimensions
-    size_t numel;      // Total number of elements
-    DType dtype;       // Data type
-    DeviceType device; // Device
+    int* shape;
+    int ndim;
+    size_t numel;
+    DType dtype;
+    DeviceType device;
 
-    // IR node reference (THE KEY!)
-    struct IRNode* ir_node; // Points to IR node in graph
-    CMLGraph_t ir_context;  // Which IR graph this belongs to
+    struct IRNode* ir_node;
+    CMLGraph_t ir_context;
 
-    /* Saved IR linkage for tensor_unrealize (gradient checkpointing).
-     * Populated by tensor_realize before it detaches the live ir_node. */
-    struct IRNode* saved_ir_node;
-    CMLGraph_t saved_ir_context;
-
-    // Execution state (lazy)
-    bool is_executed;       // Has this been executed?
-    void* data;             // NULL until executed (lazy!)
-    bool owns_data;         // Does this tensor own its data?
-    bool from_buffer_cache; // Data was allocated via cml_buffer_cache_alloc
+    bool is_executed;
+    void* data;
+    bool owns_data;
+    bool from_buffer_cache;
 
     bool requires_grad;
-    bool retains_grad;   /* PyTorch retain_grad(): keep .grad after backward */
-    struct Tensor* grad; // Gradient tensor (also lazy!)
+    bool retains_grad;
+    struct Tensor* grad;
 
-    int ref_count; // Reference counting (internal graph/API references)
-    /* External references held outside the C core (e.g. a Python/other-language
-     * wrapper that will free the tensor itself). While > 0, a graph teardown
-     * (cml_ir_free) must NOT free this tensor out from under its owner: it is
-     * detached from the graph and kept alive instead. See tensor_pin/
-     * tensor_release and tensor_free. */
+    int ref_count;
     int external_refs;
-    struct Tensor* base;       // Base tensor (if this is a view)
-    CMLTensorStorage* storage; // Shared storage block (owner + its views)
+    struct Tensor* base;
+    CMLTensorStorage* storage;
 
-    size_t* strides;       // Stride array (for efficient views)
-    size_t storage_offset; // Offset into data (for views/slices)
-    bool is_contiguous;    // Is memory layout contiguous?
+    size_t* strides;
+    size_t storage_offset;
+    bool is_contiguous;
     CMLBackendBuffer_t buffer_handle;
 
     void* user_data;
-    void* backward_hooks; /* TensorHookList*, owned by autograd */
+    void* backward_hooks;
 
     CMLQuantType quant_type;
     void* quant_data;
     size_t quant_data_bytes;
-    /* Affine-int8 dequant params (used when quant_type == CML_QUANT_AFFINE_INT8;
-     * the int8 weights live in ->data). dequant = (q - zero_point) * scale. */
     float quant_scale;
     int32_t quant_zero_point;
-    /* Block size for block-wise quant types (CML_QUANT_NF4); 0 otherwise. */
     int32_t quant_block_size;
+    uint64_t uid;
+    bool grad_released;
+    bool graph_internal;
+    struct Tensor** plan_slot;
 } Tensor;
 
 size_t cml_dtype_size(DType dtype);
+/**
+ * Stable first-use sequence id of a tensor, assigned on first call.
+ * @param t (Tensor*)
+ * @return (uint64_t)
+ */
+/**
+ * Allocate a zeroed Tensor struct stamped with its creation-order uid.
+ * @return (Tensor*)
+ */
+Tensor* tensor_struct_new(void);
+
+uint64_t cml_tensor_uid(Tensor* t);
 /**
  * Human-readable dtype name (e.g. "float32"); "unknown" if unrecognized.
  * @param dtype (DType)
@@ -153,9 +150,7 @@ size_t tensor_numel(int* shape, int ndim);
 bool tensor_nbytes_checked(size_t numel, DType dtype, size_t* out);
 
 /**
- * Precision-preserving element-wise dtype conversion of a raw buffer of n
- * elements (int->int lossless via int64, else via double). Returns 0 on
- * success, -1 if a dtype isn't directly supported (f16/bf16/fp8).
+ * Convert n elements between dtypes; return 0, or -1 for unsupported dtypes (f16/bf16/fp8).
  * @param src (const void*)
  * @param from (DType)
  * @param dst (void*)
@@ -176,12 +171,11 @@ size_t* compute_contiguous_strides(int* shape, int ndim);
 bool tensor_check_is_contiguous(int* shape, size_t* strides, int ndim);
 size_t tensor_compute_storage_size(int* shape, size_t* strides, int ndim);
 
-/* Defaults: dtype=DTYPE_FLOAT32, device=DEVICE_AUTO (auto-detected) */
 typedef struct TensorConfig {
-    DType dtype;       // Data type (use -1 or DTYPE_FLOAT32 for default)
-    DeviceType device; // Device (use DEVICE_AUTO for auto-detection)
-    bool has_dtype;    // Set to true if dtype is explicitly set
-    bool has_device;   // Set to true if device is explicitly set
+    DType dtype;
+    DeviceType device;
+    bool has_dtype;
+    bool has_device;
 } TensorConfig;
 
 Tensor* tensor_empty(int* shape, int ndim, const TensorConfig* config);
@@ -203,17 +197,14 @@ Tensor* tensor_create(DType dtype, DeviceType device, int ndim, const int* shape
 Tensor* tensor_zeros(int* shape, int ndim, const TensorConfig* config);
 Tensor* tensor_ones(int* shape, int ndim, const TensorConfig* config);
 Tensor* tensor_full(int* shape, int ndim, const TensorConfig* config, float value);
-Tensor* tensor_from_data(const void* data, int* shape, int ndim, const TensorConfig* config);
+Tensor* tensor_from_data(const void* data, const int* shape, int ndim, const TensorConfig* config);
 
 #include "tensor/tensor_views.h"
 
 void tensor_free(Tensor* t);
 
 /**
- * External-ownership refcount (for language bindings). tensor_pin() records that
- * an external owner holds this tensor; tensor_release() drops that hold and frees
- * the tensor if nothing else references it. While pinned, a graph teardown detaches
- * the tensor instead of freeing it, so the owner's later free is always safe.
+ * Record an external owner's hold on t so graph teardown detaches it instead of freeing it.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -221,20 +212,14 @@ void tensor_pin(Tensor* t);
 void tensor_release(Tensor* t);
 
 /**
- * Detach a tensor from the IR graph without freeing it: copy any borrowed
- * execution-plan data into an owned allocation and clear all links into the
- * graph. Graph teardown uses this for tensors an external owner still holds.
+ * Detach t from the IR graph, copying borrowed plan data into owned storage, without freeing it.
  * @param t (Tensor*)
  * @return (void)
  */
 void tensor_detach_keep(Tensor* t);
 
 /**
- * Shared-storage lifetime for views. tensor_storage_share() links `view` to
- * the storage block behind `src` (attaching one to src's root if needed), so
- * the block outlives the base temporary; call it once at view creation.
- * tensor_storage_release() drops a tensor's hold and frees the block when the
- * last reference goes - use it wherever owned data is freed or replaced.
+ * Link view to the storage block behind src so the block outlives the base tensor.
  * @param view (Tensor*)
  * @param src (Tensor*)
  * @return (void)
@@ -249,17 +234,16 @@ void tensor_storage_release(Tensor* t);
  */
 void tensor_storage_drop_if_detached(Tensor* t);
 /**
- * Release the buffer `t` holds through whichever allocator produced it (backend handle,
- * shared storage, execution buffer cache, host or device heap) and clear `t->data`.
- * Use it wherever a tensor's data is freed or replaced.
+ * Release t's data through the allocator that produced it and clear t->data.
  * @param t (Tensor*)
  * @return (void)
  */
 void tensor_release_data(Tensor* t);
 Tensor* tensor_clone(Tensor* t);
 float tensor_get_float(Tensor* t, size_t idx);
+void tensor_print(Tensor* t);
 void tensor_set_float(Tensor* t, size_t idx, float value);
-void* tensor_data_ptr(Tensor* t); /* Triggers lazy execution if needed */
+void* tensor_data_ptr(Tensor* t);
 size_t tensor_compute_offset(Tensor* t, int* indices);
 int tensor_ensure_executed(Tensor* t);
 CMLGraph_t tensor_get_ir_context(Tensor* t);
@@ -269,7 +253,6 @@ int* tensor_shape_copy(int* shape, int ndim);
 
 Tensor* tensor_from_flat(const float* data, int rows, int cols);
 
-/* TENSOR2D(2, 3, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f) */
 #define TENSOR2D(rows, cols, ...) tensor_from_array_2d((float[]){__VA_ARGS__}, rows, cols)
 
 Tensor* tensor_from_array_2d(const float* data, int rows, int cols);
@@ -384,8 +367,8 @@ Tensor* tensor_scatter_reduce(Tensor* self, int dim, Tensor* index, Tensor* src,
 Tensor* tensor_bitcast(Tensor* a, DType target_dtype);
 
 typedef struct {
-    Tensor* Q; // Orthogonal matrix [m, m] or [m, k] (reduced)
-    Tensor* R; // Upper triangular [m, n] or [k, n] (reduced)
+    Tensor* Q;
+    Tensor* R;
 } QRResult;
 
 /**
@@ -396,9 +379,9 @@ typedef struct {
 QRResult tensor_qr(Tensor* a);
 
 typedef struct {
-    Tensor* U;  // Left singular vectors [m, k]
-    Tensor* S;  // Singular values [k]
-    Tensor* Vt; // Right singular vectors transposed [k, n]
+    Tensor* U;
+    Tensor* S;
+    Tensor* Vt;
 } SVDResult;
 
 /**
@@ -446,8 +429,8 @@ float tensor_det(Tensor* a);
 Tensor* tensor_lstsq(Tensor* a, Tensor* b);
 
 typedef struct {
-    Tensor* values;  // Eigenvalues [n], ascending
-    Tensor* vectors; // Eigenvectors as columns [n, n]
+    Tensor* values;
+    Tensor* vectors;
 } EigResult;
 
 /**
@@ -503,8 +486,8 @@ Tensor* tensor_kron(Tensor* a, Tensor* b);
 Tensor* tensor_cross(Tensor* a, Tensor* b);
 
 typedef struct {
-    float sign;      // Sign of the determinant (-1, 0 or 1)
-    float logabsdet; // Natural log of the absolute determinant (-inf if singular)
+    float sign;
+    float logabsdet;
 } SlogdetResult;
 
 /**
@@ -714,9 +697,9 @@ float tensor_manhattan_distance(Tensor* a, Tensor* b);
 Tensor* tensor_cdist(Tensor* a, Tensor* b);
 
 typedef struct {
-    Tensor* components;               // Principal axes [k, features], largest variance first
-    Tensor* explained_variance_ratio; // Fraction of total variance per component [k]
-    Tensor* transformed;              // Centered input projected onto the components [samples, k]
+    Tensor* components;
+    Tensor* explained_variance_ratio;
+    Tensor* transformed;
 } PCAResult;
 
 /**
@@ -996,9 +979,9 @@ float tensor_hamming_distance(Tensor* a, Tensor* b);
 float tensor_mahalanobis_distance(Tensor* a, Tensor* b, Tensor* vi);
 
 typedef struct {
-    Tensor* centroids; // Cluster centers [k, features]
-    Tensor* labels;    // Assigned cluster index per sample [samples], as float
-    float inertia;     // Sum of squared distances of samples to their centroid
+    Tensor* centroids;
+    Tensor* labels;
+    float inertia;
 } KMeansResult;
 
 /**
@@ -1064,4 +1047,4 @@ int tensor_keccak(Tensor* t, uint8_t* out, size_t out_len);
 }
 #endif
 
-#endif // CML_TENSOR_H
+#endif
