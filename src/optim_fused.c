@@ -1,36 +1,35 @@
 #include "optim_fused.h"
+#include "optim.h"
+#include "optim/kernels.h"
 #include "cml.h"
 #include "alloc/cml_allocator.h"
-#include <math.h>
-#include <string.h>
 
 typedef struct {
     Tensor* param;
+    const float* grad;
     size_t off;
     size_t n;
 } FusedSlot;
 
 struct CMLFusedAdam {
+    ParameterGroup group;
     FusedSlot* slots;
     int nslots;
     size_t total;
     float* m;
     float* v;
-    float* gbuf;
-    float lr, beta1, beta2, eps, weight_decay;
-    long step;
 };
 
 /**
  * @brief Build a fused Adam over the given parameters with contiguous moments.
- * @param params Parameter**
- * @param n int
- * @param lr float
- * @param beta1 float
- * @param beta2 float
- * @param eps float
- * @param weight_decay float
- * @return CMLFusedAdam*
+ * @param params (Parameter**)
+ * @param n (int)
+ * @param lr (float)
+ * @param beta1 (float)
+ * @param beta2 (float)
+ * @param eps (float)
+ * @param weight_decay (float)
+ * @return (CMLFusedAdam*)
  */
 CMLFusedAdam* cml_fused_adam_create(Parameter** params, int n, float lr, float beta1, float beta2,
                                     float eps, float weight_decay) {
@@ -55,17 +54,15 @@ CMLFusedAdam* cml_fused_adam_create(Parameter** params, int n, float lr, float b
         total += p->tensor->numel;
         opt->nslots++;
     }
-    opt->total        = total;
-    opt->m            = (float*)cml_calloc(total ? total : 1, sizeof(float));
-    opt->v            = (float*)cml_calloc(total ? total : 1, sizeof(float));
-    opt->gbuf         = (float*)cml_calloc(total ? total : 1, sizeof(float));
-    opt->lr           = lr;
-    opt->beta1        = beta1 > 0.0f ? beta1 : 0.9f;
-    opt->beta2        = beta2 > 0.0f ? beta2 : 0.999f;
-    opt->eps          = eps > 0.0f ? eps : 1e-8f;
-    opt->weight_decay = weight_decay;
-    opt->step         = 0;
-    if (!opt->m || !opt->v || !opt->gbuf) {
+    opt->total              = total;
+    opt->m                  = (float*)cml_calloc(total ? total : 1, sizeof(float));
+    opt->v                  = (float*)cml_calloc(total ? total : 1, sizeof(float));
+    opt->group.lr           = lr;
+    opt->group.weight_decay = weight_decay;
+    opt->group.beta1        = beta1 > 0.0f ? beta1 : 0.9f;
+    opt->group.beta2        = beta2 > 0.0f ? beta2 : 0.999f;
+    opt->group.epsilon      = eps > 0.0f ? eps : 1e-8f;
+    if (!opt->m || !opt->v) {
         cml_fused_adam_free(opt);
         return NULL;
     }
@@ -73,71 +70,55 @@ CMLFusedAdam* cml_fused_adam_create(Parameter** params, int n, float lr, float b
 }
 
 /**
- * @brief Run one fused Adam step: gather grads, one flat update pass, scatter.
- * @param opt CMLFusedAdam*
- * @return int
+ * @brief Run one fused Adam step: realize every gradient, then one pass over the flat moments.
+ * @param opt (CMLFusedAdam*)
+ * @return (int)
  */
 int cml_fused_adam_step(CMLFusedAdam* opt) {
     if (!opt)
         return -1;
 
     for (int s = 0; s < opt->nslots; s++) {
-        Tensor* t    = opt->slots[s].param;
-        Tensor* grad = tensor_get_grad(t);
-        float* dst   = opt->gbuf + opt->slots[s].off;
-        if (grad && grad->data && grad->dtype == DTYPE_FLOAT32 && grad->numel == opt->slots[s].n)
-            memcpy(dst, grad->data, opt->slots[s].n * sizeof(float));
-        else
-            memset(dst, 0, opt->slots[s].n * sizeof(float));
+        FusedSlot* slot = &opt->slots[s];
+        Tensor* grad    = tensor_get_grad(slot->param);
+        slot->grad = (grad && grad->data && grad->dtype == DTYPE_FLOAT32 && grad->numel == slot->n)
+                         ? (const float*)grad->data
+                         : NULL;
     }
 
-    opt->step++;
-    const float b1 = opt->beta1, b2 = opt->beta2, eps = opt->eps;
-    const float bc1 = 1.0f - powf(b1, (float)opt->step);
-    const float bc2 = 1.0f - powf(b2, (float)opt->step);
+    const ParameterGroup* hp = &opt->group;
+    long step                = ++opt->group.step_count;
+    const float bc1          = optim_bias_correction(hp->beta1, step);
+    const float bc2          = optim_bias_correction(hp->beta2, step);
 
-    for (size_t k = 0; k < opt->total; k++) {
-        float g      = opt->gbuf[k];
-        float m      = b1 * opt->m[k] + (1.0f - b1) * g;
-        float v      = b2 * opt->v[k] + (1.0f - b2) * g * g;
-        opt->m[k]    = m;
-        opt->v[k]    = v;
-        float mhat   = m / bc1;
-        float vhat   = v / bc2;
-        opt->gbuf[k] = opt->lr * mhat / (sqrtf(vhat) + eps);
-    }
-
-    const float wd = opt->weight_decay;
     for (int s = 0; s < opt->nslots; s++) {
-        Tensor* t   = opt->slots[s].param;
-        float* pdat = (float*)t->data;
-        if (!pdat)
-            continue;
-        const float* delta = opt->gbuf + opt->slots[s].off;
-        size_t n           = opt->slots[s].n;
-        if (wd != 0.0f) {
-            for (size_t j = 0; j < n; j++)
-                pdat[j] = pdat[j] * (1.0f - opt->lr * wd) - delta[j];
-        } else {
-            for (size_t j = 0; j < n; j++)
-                pdat[j] -= delta[j];
+        FusedSlot* slot = &opt->slots[s];
+        float* p        = (float*)slot->param->data;
+        float* m        = opt->m + slot->off;
+        float* v        = opt->v + slot->off;
+        for (size_t j = 0; j < slot->n; j++) {
+            float d = optim_adamw_delta(slot->grad ? slot->grad[j] : 0.0f, &m[j], &v[j], NULL,
+                                        hp->beta1, hp->beta2, hp->epsilon, hp->lr, bc1, bc2);
+            if (p)
+                p[j] = optim_adamw_apply(p[j], d, hp->lr, hp->weight_decay, OPTIM_DECAY_SCALE);
         }
-        t->is_executed = true;
+        if (p)
+            slot->param->is_executed = true;
     }
     return 0;
 }
 
 /**
  * @brief Total number of scalar parameters under the optimizer (flat length).
- * @param opt const CMLFusedAdam*
- * @return size_t
+ * @param opt (const CMLFusedAdam*)
+ * @return (size_t)
  */
 size_t cml_fused_adam_numel(const CMLFusedAdam* opt) { return opt ? opt->total : 0; }
 
 /**
- * @brief Free a fused Adam and its moment/scratch arenas.
- * @param opt CMLFusedAdam*
- * @return void
+ * @brief Free a fused Adam and its flat moment arenas.
+ * @param opt (CMLFusedAdam*)
+ * @return (void)
  */
 void cml_fused_adam_free(CMLFusedAdam* opt) {
     if (!opt)
@@ -145,6 +126,5 @@ void cml_fused_adam_free(CMLFusedAdam* opt) {
     cml_free(opt->slots);
     cml_free(opt->m);
     cml_free(opt->v);
-    cml_free(opt->gbuf);
     cml_free(opt);
 }

@@ -6,10 +6,16 @@
 #include "nn/layers/sequential.h"
 #include "tensor/tensor.h"
 #include "autograd/forward_ops.h"
+#include "tensor/dtype_access.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include "alloc/cml_allocator.h"
 
 /**
@@ -31,7 +37,8 @@ int module_named_parameters(Module* module, NamedParameter** named_params, int* 
         return -1;
     }
 
-    NamedParameter* np = cml_malloc((size_t)total_params * sizeof(NamedParameter));
+    NamedParameter* np =
+        cml_malloc((size_t)(total_params > 0 ? total_params : 1) * sizeof(NamedParameter));
     if (!np) {
         cml_free(params);
         return -1;
@@ -49,7 +56,7 @@ int module_named_parameters(Module* module, NamedParameter** named_params, int* 
                 Parameter** child_params = NULL;
                 int child_num_params     = 0;
                 if (module_collect_parameters(child, &child_params, &child_num_params, true) == 0) {
-                    for (int j = 0; j < child_num_params; j++) {
+                    for (int j = 0; j < child_num_params && idx < total_params; j++) {
                         snprintf(name_buf, sizeof(name_buf), "%d.%s.%d", i, child->name, j);
                         np[idx].name      = cml_strdup(name_buf);
                         np[idx].parameter = child_params[j];
@@ -82,6 +89,7 @@ int module_named_parameters(Module* module, NamedParameter** named_params, int* 
         }
     }
 
+    cml_free(params);
     *named_params = np;
     *num_params   = idx;
     return 0;
@@ -106,32 +114,12 @@ void module_named_parameters_free(NamedParameter* named_params, int num_params) 
     cml_free(named_params);
 }
 
-// Binary format for model serialization:
-// - Magic number (4 bytes): "CMLM"
-// - Version (1 byte): 2
-// - Number of parameters (4 bytes): int
-// - For each parameter:
-//   - Name length (4 bytes): int
-//   - Name (name_length bytes): char array
-//   - Tensor data (using tensor serialization format)
-// - Number of buffers (4 bytes): int          [version 2+]
-// - For each buffer: same {name_len, name, tensor} layout
-//
-// Version 2 added the buffer section. Buffers are the non-trainable state a
-// layer keeps -- BatchNorm's running_mean/running_var above all -- and v1 saved
-// only parameters, so a trained model reloaded with fresh running stats and
-// eval-mode inference normalized against mean 0 / var 1. Silently wrong
-// predictions from a save/load that reported success. v1 files still load; they
-// simply carry no buffer section.
-
 #define MODEL_MAGIC "CMLM"
 #define MODEL_VERSION 2
 #define MODEL_VERSION_MIN 1
 
 /**
- * Walk the module chain the way DDP's buffer broadcast does (containers flatten
- * their children through ->next) and name each buffer "<module index>.<name>"
- * so two layers' running_mean do not collide.
+ * Collect every module buffer, named "<module index>.<name>".
  * @param module (Module*)
  * @param out (NamedBuffer**)
  * @param count (int*)
@@ -202,51 +190,158 @@ static int write_named_tensor(FILE* file, const char* name, Tensor* t) {
 }
 
 /**
- * Copy `src` into `dst` in place when shape and dtype agree, crossing devices if
- * needed. Returns false (having warned) on a mismatch.
+ * Render a shape as "[d0, d1, ...]" into `buf`.
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @param buf (char*)
+ * @param cap (size_t)
+ * @return (const char*)
+ */
+static const char* format_shape(const int* shape, int ndim, char* buf, size_t cap) {
+    size_t pos = (size_t)snprintf(buf, cap, "[");
+    for (int d = 0; d < ndim && pos < cap; d++)
+        pos += (size_t)snprintf(buf + pos, cap - pos, d ? ", %d" : "%d", shape[d]);
+    if (pos < cap)
+        snprintf(buf + pos, cap - pos, "]");
+    return buf;
+}
+
+/**
+ * Copy `src` into `dst` after checking that the shapes agree, converting element-wise when
+ * the dtypes differ and crossing devices as needed; logs `key` and both shapes on mismatch.
  * @param dst (Tensor*)
  * @param src (Tensor*)
- * @param what (const char*)
- * @return (bool)
+ * @param key (const char*)
+ * @return (int)
  */
-static bool copy_into_tensor(Tensor* dst, Tensor* src, const char* what) {
+int tensor_load_checked(Tensor* dst, Tensor* src, const char* key) {
     if (!dst || !src)
-        return false;
-    /* The destination may still be lazy, in which case ->data is NULL and there
-     * is nothing to copy into yet. */
+        return -1;
+    const char* what = key ? key : "tensor";
+    bool same_shape  = dst->ndim == src->ndim;
+    for (int d = 0; same_shape && d < dst->ndim; d++)
+        same_shape = dst->shape[d] == src->shape[d];
+    if (!same_shape) {
+        char want[160], got[160];
+        LOG_ERROR("shape mismatch for '%s': model %s, file %s", what,
+                  format_shape(dst->shape, dst->ndim, want, sizeof(want)),
+                  format_shape(src->shape, src->ndim, got, sizeof(got)));
+        return -1;
+    }
+    if (dst->dtype != src->dtype &&
+        (cml_dtype_is_complex(dst->dtype) || cml_dtype_is_complex(src->dtype))) {
+        LOG_ERROR("cannot convert '%s' from dtype %d to %d", what, (int)src->dtype,
+                  (int)dst->dtype);
+        return -1;
+    }
     tensor_ensure_executed(dst);
-    if (!dst->data)
-        return false;
-    if (dst->ndim != src->ndim || dst->dtype != src->dtype) {
-        LOG_WARNING("Shape or dtype mismatch for %s, skipping", what ? what : "tensor");
-        return false;
+    tensor_ensure_executed(src);
+    if (!dst->data || !src->data) {
+        LOG_ERROR("'%s' has no materialized data", what);
+        return -1;
     }
-    for (int d = 0; d < dst->ndim; d++) {
-        if (dst->shape[d] != src->shape[d]) {
-            LOG_WARNING("Shape mismatch for %s, skipping", what ? what : "tensor");
-            return false;
+
+    size_t src_bytes = 0, dst_bytes = 0;
+    if (!tensor_nbytes_checked(src->numel, src->dtype, &src_bytes) ||
+        !tensor_nbytes_checked(dst->numel, dst->dtype, &dst_bytes))
+        return -1;
+
+    void* src_stage = NULL;
+    void* dst_stage = NULL;
+    const void* s   = src->data;
+    void* d         = dst->data;
+    if (src->device != DEVICE_CPU) {
+        src_stage = cml_malloc(src_bytes);
+        if (!src_stage)
+            return -1;
+        device_copy_from_device(src_stage, src->data, src_bytes, src->device);
+        s = src_stage;
+    }
+    if (dst->device != DEVICE_CPU) {
+        dst_stage = cml_malloc(dst_bytes);
+        if (!dst_stage) {
+            cml_free(src_stage);
+            return -1;
         }
+        d = dst_stage;
     }
 
-    size_t nbytes = dst->numel * cml_dtype_size(dst->dtype);
-    if (src->device == DEVICE_CPU && dst->device == DEVICE_CPU) {
-        memcpy(dst->data, src->data, nbytes);
-        return true;
-    }
+    if (dst->dtype == src->dtype)
+        memcpy(d, s, dst_bytes);
+    else
+        for (size_t i = 0; i < dst->numel; i++)
+            cml_store_f64(d, i, dst->dtype, cml_load_f64(s, i, src->dtype));
 
-    void* cpu = cml_malloc(nbytes);
-    if (!cpu)
-        return false;
-    if (src->device == DEVICE_CPU)
-        memcpy(cpu, src->data, nbytes);
-    else
-        device_copy_from_device(cpu, src->data, nbytes, src->device);
-    if (dst->device == DEVICE_CPU)
-        memcpy(dst->data, cpu, nbytes);
-    else
-        device_copy_to_device(dst->data, cpu, nbytes, dst->device);
-    cml_free(cpu);
-    return true;
+    if (dst_stage)
+        device_copy_to_device(dst->data, dst_stage, dst_bytes, dst->device);
+    cml_free(src_stage);
+    cml_free(dst_stage);
+    dst->is_executed = true;
+    return 0;
+}
+
+/**
+ * Build the "<path>.tmp" staging path for an atomic save; caller frees.
+ * @param path (const char*)
+ * @return (char*)
+ */
+static char* atomic_tmp_path(const char* path) {
+    size_t len = strlen(path) + sizeof(".tmp");
+    char* tmp  = cml_malloc(len);
+    if (tmp)
+        snprintf(tmp, len, "%s.tmp", path);
+    return tmp;
+}
+
+/**
+ * Open "<path>.tmp" for binary writing as the staging file of an atomic save.
+ * @param path (const char*)
+ * @return (FILE*)
+ */
+FILE* cml_atomic_open(const char* path) {
+    if (!path)
+        return NULL;
+    char* tmp = atomic_tmp_path(path);
+    if (!tmp)
+        return NULL;
+    FILE* f = fopen(tmp, "wb");
+    if (!f)
+        LOG_ERROR("cannot open %s for writing", tmp);
+    cml_free(tmp);
+    return f;
+}
+
+/**
+ * Finish an atomic save: when `ok`, flush, fsync, close and rename "<path>.tmp" over `path`;
+ * otherwise (or on any failure) close and delete the staging file.
+ * @param f (FILE*)
+ * @param path (const char*)
+ * @param ok (bool)
+ * @return (int)
+ */
+int cml_atomic_commit(FILE* f, const char* path, bool ok) {
+    if (!f || !path)
+        return -1;
+    char* tmp = atomic_tmp_path(path);
+    ok        = ok && tmp && fflush(f) == 0 && !ferror(f);
+#ifdef _WIN32
+    ok = ok && _commit(_fileno(f)) == 0;
+#else
+    ok = ok && fsync(fileno(f)) == 0;
+#endif
+    ok = fclose(f) == 0 && ok;
+#ifdef _WIN32
+    if (ok)
+        remove(path);
+#endif
+    ok = ok && rename(tmp, path) == 0;
+    if (!ok) {
+        LOG_ERROR("failed to write %s", path);
+        if (tmp)
+            remove(tmp);
+    }
+    cml_free(tmp);
+    return ok ? 0 : -1;
 }
 
 /**
@@ -279,9 +374,6 @@ int module_save_stream(Module* module, FILE* file) {
         module_named_parameters_free(named_params, num_params);
         return -1;
     }
-    /* The header must declare how many records actually follow, so invalid
-     * entries are excluded up front - skipping them mid-loop would desync the
-     * loader's declared-vs-actual record count. */
     int num_valid_params = 0;
     for (int i = 0; i < num_params; i++) {
         if (named_params[i].parameter && named_params[i].parameter->tensor)
@@ -325,7 +417,6 @@ int module_save_stream(Module* module, FILE* file) {
 
     module_named_parameters_free(named_params, num_params);
 
-    /* Buffer section (version 2+). */
     NamedBuffer* buffers = NULL;
     int num_buffers      = 0;
     if (module_named_buffers(module, &buffers, &num_buffers) != 0) {
@@ -362,19 +453,12 @@ int module_save(Module* module, const char* filepath) {
         return -1;
     }
 
-    FILE* file = fopen(filepath, "wb");
-    if (!file) {
-        LOG_ERROR("Failed to open file for writing: %s", filepath);
+    FILE* file = cml_atomic_open(filepath);
+    if (!file)
         return -1;
-    }
 
     int result = module_save_stream(module, file);
-    fclose(file);
-
-    if (result == 0) {
-    }
-
-    return result;
+    return cml_atomic_commit(file, filepath, result == 0) == 0 ? result : -1;
 }
 
 /**
@@ -415,14 +499,19 @@ int module_load_stream(Module* module, FILE* file) {
         LOG_ERROR("Failed to read number of parameters");
         return -1;
     }
-    int num_params                = (int)num_params_int;
+    int num_params = (int)num_params_int;
+    if (num_params < 0) {
+        LOG_ERROR("Invalid parameter count %d", num_params);
+        return -1;
+    }
+    int rc                        = 0;
     NamedParameter* module_params = NULL;
     int module_num_params         = 0;
     if (module_named_parameters(module, &module_params, &module_num_params) != 0) {
         LOG_ERROR("Failed to get module parameters");
         return -1;
     }
-    for (int i = 0; i < num_params && i < module_num_params; i++) {
+    for (int i = 0; i < num_params; i++) {
         int32_t name_len_int;
         if (fread(&name_len_int, sizeof(int32_t), 1, file) != 1) {
             LOG_ERROR("Failed to read name length for parameter %d", i);
@@ -431,6 +520,11 @@ int module_load_stream(Module* module, FILE* file) {
         }
         int name_len = (int)name_len_int;
         char* name   = NULL;
+        if (name_len < 0) {
+            LOG_ERROR("Invalid name length for parameter %d", i);
+            module_named_parameters_free(module_params, module_num_params);
+            return -1;
+        }
         if (name_len > 0) {
             name = cml_malloc((size_t)name_len + 1);
             if (!name) {
@@ -469,49 +563,9 @@ int module_load_stream(Module* module, FILE* file) {
             target_param = module_params[i].parameter;
         }
 
-        if (target_param && target_param->tensor) {
-            bool shapes_match = true;
-            if (target_param->tensor->ndim != loaded_tensor->ndim) {
-                shapes_match = false;
-            } else {
-                for (int d = 0; d < target_param->tensor->ndim; d++) {
-                    if (target_param->tensor->shape[d] != loaded_tensor->shape[d]) {
-                        shapes_match = false;
-                        break;
-                    }
-                }
-            }
-
-            if (shapes_match && target_param->tensor->dtype == loaded_tensor->dtype) {
-                size_t data_size =
-                    target_param->tensor->numel * cml_dtype_size(target_param->tensor->dtype);
-                if (loaded_tensor->device == DEVICE_CPU &&
-                    target_param->tensor->device == DEVICE_CPU) {
-                    memcpy(target_param->tensor->data, loaded_tensor->data, data_size);
-                } else {
-                    void* cpu_buffer = cml_malloc(data_size);
-                    if (cpu_buffer) {
-                        if (loaded_tensor->device == DEVICE_CPU) {
-                            memcpy(cpu_buffer, loaded_tensor->data, data_size);
-                        } else {
-                            device_copy_from_device(cpu_buffer, loaded_tensor->data, data_size,
-                                                    loaded_tensor->device);
-                        }
-
-                        if (target_param->tensor->device == DEVICE_CPU) {
-                            memcpy(target_param->tensor->data, cpu_buffer, data_size);
-                        } else {
-                            device_copy_to_device(target_param->tensor->data, cpu_buffer, data_size,
-                                                  target_param->tensor->device);
-                        }
-                        cml_free(cpu_buffer);
-                    }
-                }
-            } else {
-                LOG_WARNING("Shape or dtype mismatch for parameter %s, skipping",
-                            name ? name : "unknown");
-            }
-        }
+        if (target_param && target_param->tensor &&
+            tensor_load_checked(target_param->tensor, loaded_tensor, name) != 0)
+            rc = -1;
 
         if (name) {
             cml_free(name);
@@ -521,9 +575,8 @@ int module_load_stream(Module* module, FILE* file) {
 
     module_named_parameters_free(module_params, module_num_params);
 
-    /* Buffer section: absent in version 1 files, which simply carry none. */
     if (version < 2)
-        return 0;
+        return rc;
 
     int32_t num_buffers_int = 0;
     if (fread(&num_buffers_int, sizeof(int32_t), 1, file) != 1) {
@@ -536,7 +589,6 @@ int module_load_stream(Module* module, FILE* file) {
     if (module_named_buffers(module, &module_buffers, &module_num_buffers) != 0)
         return -1;
 
-    int rc = 0;
     for (int i = 0; i < (int)num_buffers_int; i++) {
         int32_t name_len_int = 0;
         if (fread(&name_len_int, sizeof(int32_t), 1, file) != 1) {
@@ -546,6 +598,11 @@ int module_load_stream(Module* module, FILE* file) {
         }
         char* name   = NULL;
         int name_len = (int)name_len_int;
+        if (name_len < 0) {
+            LOG_ERROR("Invalid name length for buffer %d", i);
+            rc = -1;
+            break;
+        }
         if (name_len > 0) {
             name = cml_malloc((size_t)name_len + 1);
             if (!name) {
@@ -580,8 +637,8 @@ int module_load_stream(Module* module, FILE* file) {
             target = module_buffers[i].tensor;
         }
 
-        if (target)
-            copy_into_tensor(target, loaded, name);
+        if (target && tensor_load_checked(target, loaded, name) != 0)
+            rc = -1;
 
         cml_free(name);
         tensor_free(loaded);
@@ -618,16 +675,6 @@ int module_load(Module* module, const char* filepath) {
     return result;
 }
 
-// Binary format for tensor serialization:
-// - Magic number (4 bytes): "CMLT"
-// - Version (1 byte): 1
-// - DType (1 byte): enum value
-// - DeviceType (1 byte): enum value
-// - ndim (1 byte): number of dimensions
-// - shape (ndim * 4 bytes): int array
-// - numel (8 bytes): size_t
-// - data (numel * dtype_size bytes): raw data
-
 #define TENSOR_MAGIC "CMLT"
 #define TENSOR_VERSION 1
 
@@ -650,6 +697,10 @@ int tensor_write_stream(Tensor* tensor, FILE* file) {
     uint8_t version = TENSOR_VERSION;
     if (fwrite(&version, 1, 1, file) != 1) {
         LOG_ERROR("Failed to write version");
+        return -1;
+    }
+    if (tensor->ndim < 0 || tensor->ndim > 32 || tensor_ensure_executed(tensor) != 0) {
+        LOG_ERROR("Cannot serialize tensor with ndim %d", tensor->ndim);
         return -1;
     }
     uint8_t dtype = (uint8_t)tensor->dtype;
@@ -682,6 +733,13 @@ int tensor_write_stream(Tensor* tensor, FILE* file) {
             LOG_ERROR("Failed to make tensor contiguous");
             return -1;
         }
+    }
+    if (tensor_ensure_executed(contiguous_tensor) != 0 ||
+        (!contiguous_tensor->data && tensor->numel > 0)) {
+        LOG_ERROR("Tensor has no materialized data");
+        if (contiguous_tensor != tensor)
+            tensor_free(contiguous_tensor);
+        return -1;
     }
     size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);
     void* cpu_data   = NULL;
@@ -740,19 +798,12 @@ int tensor_write_file(Tensor* tensor, const char* filepath) {
         return -1;
     }
 
-    FILE* file = fopen(filepath, "wb");
-    if (!file) {
-        LOG_ERROR("Failed to open file for writing: %s", filepath);
+    FILE* file = cml_atomic_open(filepath);
+    if (!file)
         return -1;
-    }
 
     int result = tensor_write_stream(tensor, file);
-    fclose(file);
-
-    if (result == 0) {
-    }
-
-    return result;
+    return cml_atomic_commit(file, filepath, result == 0) == 0 ? result : -1;
 }
 
 /**
@@ -798,6 +849,10 @@ Tensor* tensor_read_stream(FILE* file) {
         return NULL;
     }
     DeviceType device = (DeviceType)device_val;
+    if (cml_dtype_size(dtype) == 0 || device_val >= (uint8_t)DEVICE_AUTO) {
+        LOG_ERROR("Invalid dtype %d or device %d in tensor stream", dtype_val, device_val);
+        return NULL;
+    }
     uint8_t ndim_val;
     if (fread(&ndim_val, 1, 1, file) != 1) {
         LOG_ERROR("Failed to read ndim");
@@ -805,11 +860,11 @@ Tensor* tensor_read_stream(FILE* file) {
     }
     int ndim = (int)ndim_val;
 
-    if (ndim <= 0 || ndim > 32) {
+    if (ndim > 32) {
         LOG_ERROR("Invalid ndim: %d", ndim);
         return NULL;
     }
-    int* shape = cml_malloc((size_t)ndim * sizeof(int));
+    int* shape = cml_malloc((size_t)(ndim > 0 ? ndim : 1) * sizeof(int));
     if (!shape) {
         LOG_ERROR("Failed to allocate shape array");
         return NULL;
@@ -820,9 +875,15 @@ Tensor* tensor_read_stream(FILE* file) {
         cml_free(shape);
         return NULL;
     }
-    size_t numel;
+    size_t numel, shape_numel, data_size;
     if (fread(&numel, sizeof(size_t), 1, file) != 1) {
         LOG_ERROR("Failed to read numel");
+        cml_free(shape);
+        return NULL;
+    }
+    if (!tensor_numel_checked(shape, ndim, &shape_numel) || shape_numel != numel ||
+        !tensor_nbytes_checked(numel, dtype, &data_size)) {
+        LOG_ERROR("Tensor stream numel %zu does not match its shape", numel);
         cml_free(shape);
         return NULL;
     }
@@ -834,8 +895,9 @@ Tensor* tensor_read_stream(FILE* file) {
         LOG_ERROR("Failed to create tensor");
         return NULL;
     }
-    size_t data_size = numel * cml_dtype_size(dtype);
-    void* cpu_data   = cml_malloc(data_size);
+    if (data_size == 0)
+        return tensor;
+    void* cpu_data = cml_malloc(data_size);
     if (!cpu_data) {
         LOG_ERROR("Failed to allocate CPU buffer");
         tensor_free(tensor);
@@ -891,47 +953,6 @@ Tensor* tensor_read_file(const char* filepath) {
     return tensor;
 }
 
-typedef struct SGDMomentumState {
-    Tensor* momentum_buffer;
-} SGDMomentumState;
-
-typedef struct AdamState {
-    Tensor* exp_avg;
-    Tensor* exp_avg_sq;
-    Tensor* max_exp_avg_sq;
-} AdamState;
-
-typedef struct RMSpropState {
-    Tensor* square_avg;
-} RMSpropState;
-
-typedef struct AdagradState {
-    Tensor* sum_sq_grad;
-} AdagradState;
-
-// Binary format for optimizer serialization:
-// - Magic number (4 bytes): "CMLO"
-// - Version (1 byte): 1
-// - Optimizer name length (4 bytes): int
-// - Optimizer name (name_length bytes): char array
-// - Number of parameter groups (4 bytes): int
-// - For each parameter group:
-//   - Learning rate (4 bytes): float
-//   - Weight decay (4 bytes): float
-//   - Momentum (4 bytes): float
-//   - Beta1 (4 bytes): float
-//   - Beta2 (4 bytes): float
-//   - Epsilon (4 bytes): float
-//   - Step count (4 bytes): int
-//   - Number of parameters (4 bytes): int
-//   - For each parameter:
-//     - Parameter index (4 bytes): int
-//     - State type (1 byte): uint8_t (0=none, 1=SGD, 2=Adam, 3=RMSprop, 4=Adagrad)
-//     - For SGD: momentum_buffer tensor
-//     - For Adam: exp_avg tensor, exp_avg_sq tensor, max_exp_avg_sq tensor (if amsgrad)
-//     - For RMSprop: square_avg tensor
-//     - For Adagrad: sum_sq_grad tensor
-
 #define OPTIMIZER_MAGIC "CMLO"
 #define OPTIMIZER_VERSION 1
 
@@ -944,9 +965,47 @@ typedef enum {
 } OptimizerStateType;
 
 /**
- * Write an optimizer to a "CMLO" stream: name, per-group hyperparameters and step
- * count, and each parameter's per-optimizer state (SGD/Adam/RMSprop/Adagrad). A state
- * marker is written only when its full payload follows, else NONE, so reads stay in sync.
+ * State marker that `optimizer`'s per-parameter state is saved under, or NONE.
+ * @param optimizer (const Optimizer*)
+ * @return (uint8_t)
+ */
+static uint8_t optimizer_state_type(const Optimizer* optimizer) {
+    if (!optimizer->name)
+        return OPTIMIZER_STATE_NONE;
+    if (strcmp(optimizer->name, "SGD") == 0)
+        return OPTIMIZER_STATE_SGD;
+    if (strcmp(optimizer->name, "Adam") == 0)
+        return OPTIMIZER_STATE_ADAM;
+    if (strcmp(optimizer->name, "RMSprop") == 0)
+        return OPTIMIZER_STATE_RMSPROP;
+    if (strcmp(optimizer->name, "Adagrad") == 0)
+        return OPTIMIZER_STATE_ADAGRAD;
+    return OPTIMIZER_STATE_NONE;
+}
+
+/**
+ * Number of tensors that follow a state marker, or -1 for an unknown marker.
+ * @param state_type (uint8_t)
+ * @param amsgrad (bool)
+ * @return (int)
+ */
+static int state_tensor_count(uint8_t state_type, bool amsgrad) {
+    switch (state_type) {
+    case OPTIMIZER_STATE_NONE:
+        return 0;
+    case OPTIMIZER_STATE_SGD:
+    case OPTIMIZER_STATE_RMSPROP:
+    case OPTIMIZER_STATE_ADAGRAD:
+        return 1;
+    case OPTIMIZER_STATE_ADAM:
+        return amsgrad ? 3 : 2;
+    default:
+        return -1;
+    }
+}
+
+/**
+ * Write an optimizer's hyperparameters, step count, and per-parameter state to a CMLO stream.
  * @param optimizer (Optimizer*)
  * @param file (FILE*)
  * @return (int)
@@ -983,6 +1042,8 @@ int optimizer_save_stream(Optimizer* optimizer, FILE* file) {
         LOG_ERROR("Failed to write number of parameter groups");
         return -1;
     }
+    uint8_t kind = optimizer_state_type(optimizer);
+    int count    = state_tensor_count(kind, optimizer->amsgrad);
     for (int g = 0; g < optimizer->num_param_groups; g++) {
         ParameterGroup* group = &optimizer->param_groups[g];
         if (fwrite(&group->lr, sizeof(float), 1, file) != 1 ||
@@ -1010,60 +1071,18 @@ int optimizer_save_stream(Optimizer* optimizer, FILE* file) {
                 LOG_ERROR("Failed to write parameter index");
                 return -1;
             }
-            uint8_t state_type = OPTIMIZER_STATE_NONE;
-            if (group->state) {
-                /* A typed marker must always be followed by its full payload,
-                 * or the loader's reads desync. Partial/absent state is saved
-                 * as NONE instead. */
-                if (strcmp(optimizer->name, "SGD") == 0) {
-                    SGDMomentumState** states = (SGDMomentumState**)group->state;
-                    if (states[i] && states[i]->momentum_buffer) {
-                        state_type = OPTIMIZER_STATE_SGD;
-                        if (fwrite(&state_type, 1, 1, file) != 1 ||
-                            tensor_write_stream(states[i]->momentum_buffer, file) != 0) {
-                            LOG_ERROR("Failed to write SGD state for parameter %d", i);
-                            return -1;
-                        }
-                    }
-                } else if (strcmp(optimizer->name, "Adam") == 0) {
-                    AdamState** states = (AdamState**)group->state;
-                    if (states[i] && states[i]->exp_avg && states[i]->exp_avg_sq &&
-                        (!optimizer->amsgrad || states[i]->max_exp_avg_sq)) {
-                        state_type = OPTIMIZER_STATE_ADAM;
-                        if (fwrite(&state_type, 1, 1, file) != 1 ||
-                            tensor_write_stream(states[i]->exp_avg, file) != 0 ||
-                            tensor_write_stream(states[i]->exp_avg_sq, file) != 0 ||
-                            (optimizer->amsgrad &&
-                             tensor_write_stream(states[i]->max_exp_avg_sq, file) != 0)) {
-                            LOG_ERROR("Failed to write Adam state for parameter %d", i);
-                            return -1;
-                        }
-                    }
-                } else if (strcmp(optimizer->name, "RMSprop") == 0) {
-                    RMSpropState** states = (RMSpropState**)group->state;
-                    if (states[i] && states[i]->square_avg) {
-                        state_type = OPTIMIZER_STATE_RMSPROP;
-                        if (fwrite(&state_type, 1, 1, file) != 1 ||
-                            tensor_write_stream(states[i]->square_avg, file) != 0) {
-                            LOG_ERROR("Failed to write RMSprop state for parameter %d", i);
-                            return -1;
-                        }
-                    }
-                } else if (strcmp(optimizer->name, "Adagrad") == 0) {
-                    AdagradState** states = (AdagradState**)group->state;
-                    if (states[i] && states[i]->sum_sq_grad) {
-                        state_type = OPTIMIZER_STATE_ADAGRAD;
-                        if (fwrite(&state_type, 1, 1, file) != 1 ||
-                            tensor_write_stream(states[i]->sum_sq_grad, file) != 0) {
-                            LOG_ERROR("Failed to write Adagrad state for parameter %d", i);
-                            return -1;
-                        }
-                    }
-                }
+            OptimizerParamState* st = group->state ? group->state[i] : NULL;
+            bool complete           = st && kind != OPTIMIZER_STATE_NONE;
+            for (int k = 0; complete && k < count; k++)
+                complete = st->buf[k] != NULL;
+            uint8_t state_type = complete ? kind : (uint8_t)OPTIMIZER_STATE_NONE;
+            if (fwrite(&state_type, 1, 1, file) != 1) {
+                LOG_ERROR("Failed to write state type");
+                return -1;
             }
-            if (state_type == OPTIMIZER_STATE_NONE) {
-                if (fwrite(&state_type, 1, 1, file) != 1) {
-                    LOG_ERROR("Failed to write state type");
+            for (int k = 0; complete && k < count; k++) {
+                if (tensor_write_stream(st->buf[k], file) != 0) {
+                    LOG_ERROR("Failed to write %s state for parameter %d", optimizer->name, i);
                     return -1;
                 }
             }
@@ -1085,19 +1104,95 @@ int optimizer_save(Optimizer* optimizer, const char* filepath) {
         return -1;
     }
 
-    FILE* file = fopen(filepath, "wb");
-    if (!file) {
-        LOG_ERROR("Failed to open file for writing: %s", filepath);
+    FILE* file = cml_atomic_open(filepath);
+    if (!file)
         return -1;
-    }
 
     int result = optimizer_save_stream(optimizer, file);
-    fclose(file);
+    return cml_atomic_commit(file, filepath, result == 0) == 0 ? result : -1;
+}
 
-    if (result == 0) {
+/**
+ * Read one optimizer-state tensor and require it to match the parameter's element count.
+ * @param file (FILE*)
+ * @param param (Parameter*)
+ * @return (Tensor*)
+ */
+static Tensor* read_state_tensor(FILE* file, Parameter* param) {
+    Tensor* t = tensor_read_stream(file);
+    if (t && param && param->tensor && t->numel != param->tensor->numel) {
+        LOG_ERROR("Optimizer state has %zu elements, parameter has %zu", t->numel,
+                  param->tensor->numel);
+        tensor_free(t);
+        return NULL;
     }
+    return t;
+}
 
-    return result;
+/**
+ * Read and discard the tensors that follow a state marker that is not being restored.
+ * @param file (FILE*)
+ * @param state_type (uint8_t)
+ * @param amsgrad (bool)
+ * @return (int)
+ */
+static int skip_state_payload(FILE* file, uint8_t state_type, bool amsgrad) {
+    int count = state_tensor_count(state_type, amsgrad);
+    if (count < 0)
+        return -1;
+    for (int k = 0; k < count; k++) {
+        Tensor* t = tensor_read_stream(file);
+        if (!t)
+            return -1;
+        tensor_free(t);
+    }
+    return 0;
+}
+
+/**
+ * Read `count` state tensors for parameter `idx` of `group`, replacing its current state slots.
+ * @param group (ParameterGroup*)
+ * @param idx (int)
+ * @param count (int)
+ * @param name (const char*)
+ * @param file (FILE*)
+ * @return (int)
+ */
+static int read_param_state(ParameterGroup* group, int idx, int count, const char* name,
+                            FILE* file) {
+    if (!group->state) {
+        group->state = cml_calloc((size_t)group->num_parameters, sizeof(OptimizerParamState*));
+        if (!group->state) {
+            LOG_ERROR("Failed to allocate %s state", name);
+            return -1;
+        }
+    }
+    OptimizerParamState* st = group->state[idx];
+    if (!st) {
+        st = cml_calloc(1, sizeof(OptimizerParamState));
+        if (!st) {
+            LOG_ERROR("Failed to allocate %s state for parameter %d", name, idx);
+            return -1;
+        }
+        group->state[idx] = st;
+    }
+    Parameter* param                        = group->parameters ? group->parameters[idx] : NULL;
+    Tensor* loaded[OPTIM_STATE_MAX_TENSORS] = {0};
+    for (int k = 0; k < count; k++) {
+        loaded[k] = read_state_tensor(file, param);
+        if (!loaded[k]) {
+            LOG_ERROR("Failed to read %s state for parameter %d", name, idx);
+            for (int j = 0; j < k; j++)
+                tensor_free(loaded[j]);
+            return -1;
+        }
+    }
+    for (int k = 0; k < count; k++) {
+        if (st->buf[k])
+            tensor_free(st->buf[k]);
+        st->buf[k] = loaded[k];
+    }
+    return 0;
 }
 
 /**
@@ -1138,6 +1233,10 @@ int optimizer_load_stream(Optimizer* optimizer, FILE* file) {
         return -1;
     }
     int name_len = (int)name_len_int;
+    if (name_len < 0) {
+        LOG_ERROR("Invalid optimizer name length");
+        return -1;
+    }
     if (name_len > 0) {
         char* saved_name = cml_malloc((size_t)name_len + 1);
         if (!saved_name) {
@@ -1172,6 +1271,8 @@ int optimizer_load_stream(Optimizer* optimizer, FILE* file) {
     }
     int groups_to_load =
         num_groups < optimizer->num_param_groups ? num_groups : optimizer->num_param_groups;
+    uint8_t kind = optimizer_state_type(optimizer);
+    int count    = state_tensor_count(kind, optimizer->amsgrad);
     for (int g = 0; g < groups_to_load; g++) {
         ParameterGroup* group = &optimizer->param_groups[g];
         float saved_lr, saved_weight_decay, saved_momentum, saved_beta1, saved_beta2, saved_epsilon;
@@ -1202,6 +1303,10 @@ int optimizer_load_stream(Optimizer* optimizer, FILE* file) {
             return -1;
         }
         int num_params = (int)num_params_int;
+        if (num_params < 0) {
+            LOG_ERROR("Invalid parameter count for group %d", g);
+            return -1;
+        }
 
         if (num_params != group->num_parameters) {
             LOG_WARNING("Parameter count mismatch for group %d: saved=%d, current=%d", g,
@@ -1219,154 +1324,19 @@ int optimizer_load_stream(Optimizer* optimizer, FILE* file) {
                 return -1;
             }
             if (param_idx >= 0 && param_idx < group->num_parameters) {
-                if (state_type == OPTIMIZER_STATE_SGD && strcmp(optimizer->name, "SGD") == 0) {
-                    if (!group->state) {
-                        SGDMomentumState** states =
-                            cml_malloc((size_t)group->num_parameters * sizeof(SGDMomentumState*));
-                        if (!states) {
-                            LOG_ERROR("Failed to allocate SGD state");
-                            return -1;
-                        }
-                        memset(states, 0,
-                               (size_t)group->num_parameters * sizeof(SGDMomentumState*));
-                        group->state = states;
-                    }
-
-                    SGDMomentumState** states = (SGDMomentumState**)group->state;
-                    if (!states[param_idx]) {
-                        states[param_idx] = cml_malloc(sizeof(SGDMomentumState));
-                        if (!states[param_idx]) {
-                            LOG_ERROR("Failed to allocate SGD state for parameter %d", param_idx);
-                            return -1;
-                        }
-                        states[param_idx]->momentum_buffer = NULL;
-                    }
-
-                    Tensor* momentum_buffer = tensor_read_stream(file);
-                    if (momentum_buffer) {
-                        if (states[param_idx]->momentum_buffer) {
-                            tensor_free(states[param_idx]->momentum_buffer);
-                        }
-                        states[param_idx]->momentum_buffer = momentum_buffer;
-                    }
-                } else if (state_type == OPTIMIZER_STATE_ADAM &&
-                           strcmp(optimizer->name, "Adam") == 0) {
-                    if (!group->state) {
-                        AdamState** states =
-                            cml_malloc((size_t)group->num_parameters * sizeof(AdamState*));
-                        if (!states) {
-                            LOG_ERROR("Failed to allocate Adam state");
-                            return -1;
-                        }
-                        memset(states, 0, (size_t)group->num_parameters * sizeof(AdamState*));
-                        group->state = states;
-                    }
-
-                    AdamState** states = (AdamState**)group->state;
-                    if (!states[param_idx]) {
-                        states[param_idx] = cml_malloc(sizeof(AdamState));
-                        if (!states[param_idx]) {
-                            LOG_ERROR("Failed to allocate Adam state for parameter %d", param_idx);
-                            return -1;
-                        }
-                        states[param_idx]->exp_avg        = NULL;
-                        states[param_idx]->exp_avg_sq     = NULL;
-                        states[param_idx]->max_exp_avg_sq = NULL;
-                    }
-
-                    Tensor* exp_avg        = tensor_read_stream(file);
-                    Tensor* exp_avg_sq     = tensor_read_stream(file);
-                    Tensor* max_exp_avg_sq = NULL;
-                    if (optimizer->amsgrad) {
-                        max_exp_avg_sq = tensor_read_stream(file);
-                    }
-
-                    if (exp_avg) {
-                        if (states[param_idx]->exp_avg) {
-                            tensor_free(states[param_idx]->exp_avg);
-                        }
-                        states[param_idx]->exp_avg = exp_avg;
-                    }
-                    if (exp_avg_sq) {
-                        if (states[param_idx]->exp_avg_sq) {
-                            tensor_free(states[param_idx]->exp_avg_sq);
-                        }
-                        states[param_idx]->exp_avg_sq = exp_avg_sq;
-                    }
-                    if (max_exp_avg_sq) {
-                        if (states[param_idx]->max_exp_avg_sq) {
-                            tensor_free(states[param_idx]->max_exp_avg_sq);
-                        }
-                        states[param_idx]->max_exp_avg_sq = max_exp_avg_sq;
-                    }
-                } else if (state_type == OPTIMIZER_STATE_RMSPROP &&
-                           strcmp(optimizer->name, "RMSprop") == 0) {
-                    if (!group->state) {
-                        RMSpropState** states =
-                            cml_malloc((size_t)group->num_parameters * sizeof(RMSpropState*));
-                        if (!states) {
-                            LOG_ERROR("Failed to allocate RMSprop state");
-                            return -1;
-                        }
-                        memset(states, 0, (size_t)group->num_parameters * sizeof(RMSpropState*));
-                        group->state = states;
-                    }
-
-                    RMSpropState** states = (RMSpropState**)group->state;
-                    if (!states[param_idx]) {
-                        states[param_idx] = cml_malloc(sizeof(RMSpropState));
-                        if (!states[param_idx]) {
-                            LOG_ERROR("Failed to allocate RMSprop state for parameter %d",
-                                      param_idx);
-                            return -1;
-                        }
-                        states[param_idx]->square_avg = NULL;
-                    }
-
-                    Tensor* square_avg = tensor_read_stream(file);
-                    if (square_avg) {
-                        if (states[param_idx]->square_avg) {
-                            tensor_free(states[param_idx]->square_avg);
-                        }
-                        states[param_idx]->square_avg = square_avg;
-                    }
-                } else if (state_type == OPTIMIZER_STATE_ADAGRAD &&
-                           strcmp(optimizer->name, "Adagrad") == 0) {
-                    if (!group->state) {
-                        AdagradState** states =
-                            cml_malloc((size_t)group->num_parameters * sizeof(AdagradState*));
-                        if (!states) {
-                            LOG_ERROR("Failed to allocate Adagrad state");
-                            return -1;
-                        }
-                        memset(states, 0, (size_t)group->num_parameters * sizeof(AdagradState*));
-                        group->state = states;
-                    }
-
-                    AdagradState** states = (AdagradState**)group->state;
-                    if (!states[param_idx]) {
-                        states[param_idx] = cml_malloc(sizeof(AdagradState));
-                        if (!states[param_idx]) {
-                            LOG_ERROR("Failed to allocate Adagrad state for parameter %d",
-                                      param_idx);
-                            return -1;
-                        }
-                        states[param_idx]->sum_sq_grad = NULL;
-                    }
-
-                    Tensor* sum_sq_grad = tensor_read_stream(file);
-                    if (sum_sq_grad) {
-                        if (states[param_idx]->sum_sq_grad) {
-                            tensor_free(states[param_idx]->sum_sq_grad);
-                        }
-                        states[param_idx]->sum_sq_grad = sum_sq_grad;
-                    }
-                } else {
+                if (state_type != OPTIMIZER_STATE_NONE && state_type == kind) {
+                    if (read_param_state(group, param_idx, count, optimizer->name, file) != 0)
+                        return -1;
+                } else if (state_type != OPTIMIZER_STATE_NONE) {
                     LOG_WARNING("Unknown state type %d for parameter %d, skipping", state_type,
                                 param_idx);
+                    if (skip_state_payload(file, state_type, optimizer->amsgrad) != 0)
+                        return -1;
                 }
             } else {
                 LOG_WARNING("Invalid parameter index %d, skipping state", param_idx);
+                if (skip_state_payload(file, state_type, optimizer->amsgrad) != 0)
+                    return -1;
             }
         }
     }
