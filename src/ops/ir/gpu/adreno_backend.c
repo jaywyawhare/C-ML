@@ -417,9 +417,7 @@ static const char* adreno_unary_expr(UOpType t) {
 }
 
 /**
- * OpenCL C expression for an elementwise binary op over a[idx],b[idx], or NULL.
- * Shares the C-like op table with Metal via cstyle; only NaN-propagating MAX,
- * which cstyle omits (it would change Metal's bespoke max), stays local.
+ * OpenCL C expression for an elementwise binary op over a[idx], b[idx], or NULL.
  * @param t (UOpType)
  * @return (const char*)
  */
@@ -456,12 +454,16 @@ static int adreno_dispatch_elementwise(CMLAdrenoBackend* backend, struct IRNode*
     else if (nin == 2)
         expr = adreno_binary_expr(node->type);
     if (!expr)
-        return 1; /* unsupported op */
+        return 1;
 
-    /* Only the no-broadcast case is handled by this simple 1:1 kernel. */
-    for (int i = 0; i < nin; i++)
-        if (!node->inputs[i] || node->inputs[i]->numel != out->numel)
+    if (out->dtype != DTYPE_FLOAT32)
+        return 1;
+    for (int i = 0; i < nin; i++) {
+        Tensor* in = node->inputs[i];
+        if (!in || in->numel != out->numel || in->dtype != DTYPE_FLOAT32 ||
+            in->quant_type != CML_QUANT_NONE || !in->is_contiguous || in->storage_offset != 0)
             return 1;
+    }
 
     size_t n = out->numel;
     if (n == 0)
@@ -481,21 +483,25 @@ static int adreno_dispatch_elementwise(CMLAdrenoBackend* backend, struct IRNode*
     }
 
     char src[1024], kname[32];
+    int w;
     snprintf(kname, sizeof(kname), "ew_%d", idx);
     if (nin == 1) {
-        snprintf(src, sizeof(src),
-                 "__kernel void %s(__global float* out, __global const float* a, uint n){\n"
-                 "  uint idx = get_global_id(0);\n"
-                 "  if (idx < n) out[idx] = %s;\n}\n",
-                 kname, expr);
+        w = snprintf(src, sizeof(src),
+                     "__kernel void %s(__global float* out, __global const float* a, uint n){\n"
+                     "  uint idx = get_global_id(0);\n"
+                     "  if (idx < n) out[idx] = %s;\n}\n",
+                     kname, expr);
     } else {
-        snprintf(src, sizeof(src),
-                 "__kernel void %s(__global float* out, __global const float* a, __global const "
-                 "float* b, uint n){\n"
-                 "  uint idx = get_global_id(0);\n"
-                 "  if (idx < n) out[idx] = %s;\n}\n",
-                 kname, expr);
+        w = snprintf(
+            src, sizeof(src),
+            "__kernel void %s(__global float* out, __global const float* a, __global const "
+            "float* b, uint n){\n"
+            "  uint idx = get_global_id(0);\n"
+            "  if (idx < n) out[idx] = %s;\n}\n",
+            kname, expr);
     }
+    if (w < 0 || (size_t)w >= sizeof(src))
+        return 1;
 
     const char* src_ptr = src;
     size_t src_len      = strlen(src);
@@ -505,7 +511,7 @@ static int adreno_dispatch_elementwise(CMLAdrenoBackend* backend, struct IRNode*
         LOG_ERROR("Adreno: create program failed (%d)", err);
         return -1;
     }
-    err = fn_clBuildProgram(prog, 0, NULL, "-cl-fast-relaxed-math", NULL, NULL);
+    err = fn_clBuildProgram(prog, 0, NULL, NULL, NULL, NULL);
     if (err != CL_SUCCESS) {
         LOG_ERROR("Adreno: build failed (%d)", err);
         fn_clReleaseProgram(prog);
@@ -600,8 +606,6 @@ int cml_adreno_execute(CMLAdrenoBackend* backend, CMLGraph_t ir) {
             continue;
         }
 
-        /* Try a real GPU elementwise dispatch; fall back to the CPU interpreter
-         * for unsupported ops / shapes (broadcast, matmul, reductions, ...). */
         int r = adreno_dispatch_elementwise(backend, node, node_idx);
         if (r == -1) {
             status = -1;

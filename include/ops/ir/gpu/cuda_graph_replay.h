@@ -1,9 +1,3 @@
-/*
- * CUDA Graph native capture and replay.
- * Wraps repeated kernel sequences in cudaGraphCreate/cudaGraphLaunch
- * to eliminate per-launch overhead on repeated execution patterns.
- */
-
 #ifndef CML_GPU_CUDA_GRAPH_REPLAY_H
 #define CML_GPU_CUDA_GRAPH_REPLAY_H
 
@@ -25,8 +19,8 @@ typedef struct CMLCUDAGraphBackend {
 
     CUresult (*cuStreamBeginCapture)(CUstream hStream, int mode);
     CUresult (*cuStreamEndCapture)(CUstream hStream, CUgraph* phGraph);
-    CUresult (*cuGraphInstantiate)(CUgraphExec* phExec, CUgraph hGraph, void* logBuffer,
-                                   size_t bufferSize);
+    CUresult (*cuGraphInstantiate)(CUgraphExec* phExec, CUgraph hGraph, CUgraphNode* phErrorNode,
+                                   char* logBuffer, size_t bufferSize);
     CUresult (*cuGraphLaunch)(CUgraphExec hExec, CUstream hStream);
     CUresult (*cuGraphExecDestroy)(CUgraphExec hExec);
     CUresult (*cuGraphDestroy)(CUgraph hGraph);
@@ -46,4 +40,4 @@ void cml_cuda_graph_free(CMLCapturedGraph* graph);
 }
 #endif
 
-#endif /* CML_GPU_CUDA_GRAPH_REPLAY_H */
+#endif

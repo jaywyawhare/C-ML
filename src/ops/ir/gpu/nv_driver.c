@@ -44,8 +44,6 @@ static uint32_t g_nv_next_handle = 0x10000;
 #define NV_IOCTL_RM_CONTROL _IOWR('F', NV_ESC_RM_CONTROL, NV_RM_CONTROL_PARAMS)
 #define NV_IOCTL_RM_FREE _IOWR('F', NV_ESC_RM_FREE, NV_RM_FREE_PARAMS)
 
-/* RM alloc parameter structures for specific classes */
-
 typedef struct {
     uint32_t hVASpace;
     uint32_t index;
@@ -387,10 +385,10 @@ static CMLNVBuffer* nv_alloc_gpu_buffer(CMLNVDriver* drv, size_t size, bool host
     mem_params.hVASpace = drv->vaspace_handle;
 
     if (host_visible) {
-        mem_params.attr  = 0x00010001; /* UNCACHED, HOST_MEMORY */
-        mem_params.flags = 0x00000001; /* PHYSICAL */
+        mem_params.attr  = 0x00010001;
+        mem_params.flags = 0x00000001;
     } else {
-        mem_params.attr  = 0x00020001; /* CACHED, VIDEO_MEMORY */
+        mem_params.attr  = 0x00020001;
         mem_params.flags = 0x00000002;
         buf->is_vram     = true;
     }
@@ -479,7 +477,7 @@ static int nv_setup_channel(CMLNVDriver* drv) {
 
     NV_CHANNEL_GROUP_ALLOC_PARAMS cg_params;
     memset(&cg_params, 0, sizeof(cg_params));
-    cg_params.engineType = 0x01; /* GR/COMPUTE */
+    cg_params.engineType = 0x01;
     cg_params.hVASpace   = drv->vaspace_handle;
 
     drv->channel_group_handle = g_nv_next_handle++;
@@ -705,7 +703,17 @@ static void nv_push_invalidate_caches(CMLNVPushbuf* pb) {
     pushbuf_emit(pb, 0x12);
 }
 
-#endif /* __linux__ */
+#endif
+
+/** PTX ISA version that first supports .target sm_<sm>. @param sm int @return const char* */
+static const char* nv_ptx_isa_for_sm(int sm) {
+    return sm >= 120   ? "8.7"
+           : sm >= 100 ? "8.6"
+           : sm >= 89  ? "7.8"
+           : sm >= 87  ? "7.4"
+           : sm >= 86  ? "7.1"
+                       : "7.0";
+}
 
 /**
  * Check for a usable NVIDIA GPU by opening /dev/nvidia0 (or querying the mock).
@@ -748,9 +756,7 @@ CMLNVDriver* cml_nv_driver_create(void) {
 }
 
 /**
- * Bring up the NV driver: open the nvidiactl/nvidia0/uvm devices, build the RM
- * client/device/subdevice hierarchy, query the GPU, and set up VA space, channel,
- * pushbuffer, and semaphore.
+ * Initialize the NV driver: open devices, create RM objects, VA space, channel and pushbuffer.
  * @param drv (CMLNVDriver*)
  * @return (int)
  */
@@ -784,7 +790,6 @@ int cml_nv_driver_init(CMLNVDriver* drv) {
         drv->fd_uvm = -1;
     }
 
-    /* RM hierarchy: client -> device -> subdevice */
     drv->client_handle = g_nv_next_handle++;
     if (nv_rm_alloc(drv->fd_ctl, 0, 0, &drv->client_handle, NV01_ROOT_CLIENT, NULL) != 0) {
         LOG_ERROR("NV driver: failed to create RM client");
@@ -1003,14 +1008,19 @@ int cml_nv_buffer_upload(CMLNVDriver* drv, CMLNVBuffer* dst, const void* src, si
         return 0;
     }
 
-    /* For device-local without host mapping, use staging + CE copy */
     CMLNVBuffer* staging = cml_nv_buffer_create(drv, n, true);
     if (!staging)
         return -1;
+    if (!staging->cpu_addr) {
+        cml_nv_buffer_free(drv, staging);
+        return -1;
+    }
 
     memcpy(staging->cpu_addr, src, n);
 
     int ret = cml_nv_buffer_copy(drv, dst, staging, n);
+    if (ret == 0)
+        ret = cml_nv_synchronize(drv);
     cml_nv_buffer_free(drv, staging);
     return ret;
 }
@@ -1037,15 +1047,17 @@ int cml_nv_buffer_download(CMLNVDriver* drv, CMLNVBuffer* src, void* dst, size_t
         return 0;
     }
 
-    cml_nv_synchronize(drv);
+    if (cml_nv_synchronize(drv) != 0)
+        return -1;
 
     CMLNVBuffer* staging = cml_nv_buffer_create(drv, n, true);
     if (!staging)
         return -1;
 
     int ret = cml_nv_buffer_copy(drv, staging, src, n);
+    if (ret == 0)
+        ret = cml_nv_synchronize(drv);
     if (ret == 0) {
-        cml_nv_synchronize(drv);
         if (staging->cpu_addr)
             memcpy(dst, staging->cpu_addr, n);
         else
@@ -1070,10 +1082,12 @@ int cml_nv_buffer_copy(CMLNVDriver* drv, CMLNVBuffer* dst, CMLNVBuffer* src, siz
         return -1;
     if (!drv->initialized)
         return -1;
+    if (n > dst->size || n > src->size || n > UINT32_MAX)
+        return -1;
 
 #ifdef __linux__
     CMLNVPushbuf* pb = &drv->pushbuf;
-    if (!pb->buf) {
+    if (!pb->buf || !drv->gpfifo.entries) {
         if (dst->cpu_addr && src->cpu_addr) {
             memcpy(dst->cpu_addr, src->cpu_addr, n);
             return 0;
@@ -1083,7 +1097,6 @@ int cml_nv_buffer_copy(CMLNVDriver* drv, CMLNVBuffer* dst, CMLNVBuffer* src, siz
 
     pushbuf_reset(pb);
 
-    /* CE copy: set src/dst addresses, line length, and launch */
     pushbuf_emit_method(pb, NVC0_SUBCHANNEL_COPY, NVC0B5_OFFSET_IN_UPPER, 4);
     pushbuf_emit(pb, (uint32_t)(src->gpu_va >> 32));
     pushbuf_emit(pb, (uint32_t)(src->gpu_va & 0xFFFFFFFF));
@@ -1097,7 +1110,7 @@ int cml_nv_buffer_copy(CMLNVDriver* drv, CMLNVBuffer* dst, CMLNVBuffer* src, siz
     pushbuf_emit(pb, 1);
 
     pushbuf_emit_method(pb, NVC0_SUBCHANNEL_COPY, NVC0B5_LAUNCH_DMA, 1);
-    pushbuf_emit(pb, 0x00000182); /* SRC_TYPE_PHYS | DST_TYPE_PHYS | PIPELINED */
+    pushbuf_emit(pb, 0x00000182);
 
     drv->semaphore_value++;
     nv_push_semaphore_release(pb, drv->semaphore_gpu_va, (uint32_t)drv->semaphore_value);
@@ -1136,28 +1149,49 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
         return NULL;
     }
 
-    char ptx_path[256];
-    char cubin_path[256];
-    snprintf(ptx_path, sizeof(ptx_path), "/tmp/cml_nv_%s.ptx", kernel_name);
-    snprintf(cubin_path, sizeof(cubin_path), "/tmp/cml_nv_%s.cubin", kernel_name);
-
-    FILE* ptx_file = fopen(ptx_path, "w");
-    if (!ptx_file) {
-        LOG_ERROR("NV driver: failed to write PTX temp file: %s", strerror(errno));
+    const char* tmp_root = getenv("TMPDIR");
+    if (!tmp_root || !tmp_root[0])
+        tmp_root = "/tmp";
+    char tmp_dir[512];
+    char ptx_path[600];
+    char cubin_path[600];
+    int dn = snprintf(tmp_dir, sizeof(tmp_dir), "%s/cml_nv_XXXXXX", tmp_root);
+    if (dn < 0 || (size_t)dn >= sizeof(tmp_dir) || strchr(tmp_dir, '\'') || !mkdtemp(tmp_dir)) {
+        LOG_ERROR("NV driver: failed to create temp dir under %s", tmp_root);
         cml_free(kernel->name);
         cml_free(kernel);
         return NULL;
     }
-    fputs(ptx_code, ptx_file);
-    fclose(ptx_file);
+    snprintf(ptx_path, sizeof(ptx_path), "%s/k.ptx", tmp_dir);
+    snprintf(cubin_path, sizeof(cubin_path), "%s/k.cubin", tmp_dir);
 
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "ptxas -arch=sm_%d -o %s %s 2>&1", sm, cubin_path, ptx_path);
+    FILE* ptx_file = fopen(ptx_path, "w");
+    if (!ptx_file) {
+        LOG_ERROR("NV driver: failed to write PTX temp file: %s", strerror(errno));
+        rmdir(tmp_dir);
+        cml_free(kernel->name);
+        cml_free(kernel);
+        return NULL;
+    }
+    int write_err = fputs(ptx_code, ptx_file) < 0;
+    write_err |= fclose(ptx_file) != 0;
+    if (write_err) {
+        LOG_ERROR("NV driver: failed to write PTX temp file %s", ptx_path);
+        unlink(ptx_path);
+        rmdir(tmp_dir);
+        cml_free(kernel->name);
+        cml_free(kernel);
+        return NULL;
+    }
+
+    char cmd[1400];
+    snprintf(cmd, sizeof(cmd), "ptxas -arch=sm_%d -o '%s' '%s' 2>&1", sm, cubin_path, ptx_path);
 
     FILE* proc = popen(cmd, "r");
     if (!proc) {
         LOG_ERROR("NV driver: failed to run ptxas: %s", strerror(errno));
         unlink(ptx_path);
+        rmdir(tmp_dir);
         cml_free(kernel->name);
         cml_free(kernel);
         return NULL;
@@ -1179,12 +1213,15 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
     if (status != 0) {
         LOG_ERROR("NV driver: ptxas failed (status %d): %s", status, output);
         unlink(cubin_path);
+        rmdir(tmp_dir);
         cml_free(kernel->name);
         cml_free(kernel);
         return NULL;
     }
 
     FILE* cubin_file = fopen(cubin_path, "rb");
+    unlink(cubin_path);
+    rmdir(tmp_dir);
     if (!cubin_file) {
         LOG_ERROR("NV driver: failed to read CUBIN file %s", cubin_path);
         cml_free(kernel->name);
@@ -1192,13 +1229,15 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
         return NULL;
     }
 
-    fseek(cubin_file, 0, SEEK_END);
-    long cubin_len = ftell(cubin_file);
-    fseek(cubin_file, 0, SEEK_SET);
+    long cubin_len = -1;
+    if (fseek(cubin_file, 0, SEEK_END) == 0) {
+        cubin_len = ftell(cubin_file);
+        if (fseek(cubin_file, 0, SEEK_SET) != 0)
+            cubin_len = -1;
+    }
 
     if (cubin_len <= 0) {
         fclose(cubin_file);
-        unlink(cubin_path);
         cml_free(kernel->name);
         cml_free(kernel);
         return NULL;
@@ -1207,7 +1246,6 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
     kernel->cubin_data = cml_malloc((size_t)cubin_len);
     if (!kernel->cubin_data) {
         fclose(cubin_file);
-        unlink(cubin_path);
         cml_free(kernel->name);
         cml_free(kernel);
         return NULL;
@@ -1216,14 +1254,12 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
     kernel->cubin_size = (size_t)cubin_len;
     if (fread(kernel->cubin_data, 1, kernel->cubin_size, cubin_file) != kernel->cubin_size) {
         fclose(cubin_file);
-        unlink(cubin_path);
         cml_free(kernel->cubin_data);
         cml_free(kernel->name);
         cml_free(kernel);
         return NULL;
     }
     fclose(cubin_file);
-    unlink(cubin_path);
 
     if (nv_parse_cubin(kernel->cubin_data, kernel->cubin_size, kernel_name, &kernel->meta) == 0) {
         kernel->num_regs   = (int)kernel->meta.num_registers;
@@ -1238,6 +1274,10 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
     if (drv && drv->initialized) {
         size_t code_alloc     = NV_ALIGN(kernel->cubin_size, 256);
         CMLNVBuffer* code_buf = cml_nv_buffer_create(drv, code_alloc, true);
+        if (code_buf && !code_buf->cpu_addr) {
+            cml_nv_buffer_free(drv, code_buf);
+            code_buf = NULL;
+        }
         if (code_buf) {
             memcpy(code_buf->cpu_addr, kernel->cubin_data, kernel->cubin_size);
 
@@ -1302,6 +1342,10 @@ CMLNVKernel* cml_nv_kernel_load_cubin(CMLNVDriver* drv, const void* cubin, size_
     if (drv && drv->initialized) {
         size_t code_alloc     = NV_ALIGN(size, 256);
         CMLNVBuffer* code_buf = cml_nv_buffer_create(drv, code_alloc, true);
+        if (code_buf && !code_buf->cpu_addr) {
+            cml_nv_buffer_free(drv, code_buf);
+            code_buf = NULL;
+        }
         if (code_buf) {
             memcpy(code_buf->cpu_addr, cubin, size);
             if (kernel->meta.code_offset > 0)
@@ -1344,9 +1388,7 @@ void cml_nv_kernel_free(CMLNVDriver* drv, CMLNVKernel* kernel) {
 }
 
 /**
- * Launch a kernel: build its QMD, pack arguments into constant buffer 0, emit the
- * dispatch methods into the pushbuffer, and submit via the GPFIFO with a semaphore
- * release.
+ * Launch a kernel by building its QMD, packing args and submitting via GPFIFO.
  * @param drv (CMLNVDriver*)
  * @param kernel (CMLNVKernel*)
  * @param grid (uint32_t[3])
@@ -1357,7 +1399,9 @@ void cml_nv_kernel_free(CMLNVDriver* drv, CMLNVKernel* kernel) {
  */
 int cml_nv_kernel_launch(CMLNVDriver* drv, CMLNVKernel* kernel, uint32_t grid[3], uint32_t block[3],
                          void** args, int num_args) {
-    if (!drv || !drv->initialized || !kernel)
+    if (!drv || !drv->initialized || !kernel || !grid || !block)
+        return -1;
+    if (num_args > 0 && !args)
         return -1;
 
     LOG_DEBUG("NV driver: launching kernel '%s' grid=[%u,%u,%u] block=[%u,%u,%u]", kernel->name,
@@ -1365,10 +1409,9 @@ int cml_nv_kernel_launch(CMLNVDriver* drv, CMLNVKernel* kernel, uint32_t grid[3]
 
 #ifdef __linux__
     CMLNVPushbuf* pb = &drv->pushbuf;
-    if (!pb->buf || !drv->gpfifo.entries)
+    if (!pb->buf || !drv->gpfifo.entries || !kernel->code_buffer)
         return -1;
 
-    /* Build QMD */
     NVQmd qmd;
     nv_qmd_init(&qmd, drv->gpu_arch);
     nv_qmd_set_program_address(&qmd, kernel->gpu_addr);
@@ -1378,27 +1421,30 @@ int cml_nv_kernel_launch(CMLNVDriver* drv, CMLNVKernel* kernel, uint32_t grid[3]
     nv_qmd_set_shared_memory(&qmd, (uint32_t)kernel->shared_mem);
     nv_qmd_set_barrier_count(&qmd, (uint32_t)kernel->bar_count);
 
-    /* Build CB0 (constant buffer 0) with kernel arguments */
     CMLNVBuffer* cb0_buf = NULL;
     if (args && num_args > 0) {
         size_t cb0_size = NV_ALIGN((size_t)num_args * 8, 256);
         cb0_buf         = cml_nv_buffer_create(drv, cb0_size, true);
-        if (cb0_buf) {
-            uint8_t* cb0_data = (uint8_t*)cb0_buf->cpu_addr;
-            size_t offset     = 0;
-            for (int i = 0; i < num_args; i++) {
-                if (args[i]) {
-                    memcpy(cb0_data + offset, args[i], 8);
-                }
-                offset += 8;
-            }
-            nv_qmd_set_constant_buffer(&qmd, 0, cb0_buf->gpu_va, (uint32_t)cb0_size);
+        if (!cb0_buf || !cb0_buf->cpu_addr) {
+            if (cb0_buf)
+                cml_nv_buffer_free(drv, cb0_buf);
+            return -1;
         }
+        uint8_t* cb0_data = (uint8_t*)cb0_buf->cpu_addr;
+        size_t offset     = 0;
+        for (int i = 0; i < num_args; i++) {
+            if (args[i]) {
+                memcpy(cb0_data + offset, args[i], 8);
+            }
+            offset += 8;
+        }
+        nv_qmd_set_constant_buffer(&qmd, 0, cb0_buf->gpu_va, (uint32_t)cb0_size);
     }
 
-    /* Allocate QMD in GPU-visible memory */
     CMLNVBuffer* qmd_buf = cml_nv_buffer_create(drv, NV_ALIGN(NV_QMD_BYTES, 256), true);
-    if (!qmd_buf) {
+    if (!qmd_buf || !qmd_buf->cpu_addr) {
+        if (qmd_buf)
+            cml_nv_buffer_free(drv, qmd_buf);
         if (cb0_buf)
             cml_nv_buffer_free(drv, cb0_buf);
         return -1;
@@ -1411,15 +1457,12 @@ int cml_nv_kernel_launch(CMLNVDriver* drv, CMLNVKernel* kernel, uint32_t grid[3]
 
     nv_push_invalidate_caches(pb);
 
-    /* Send QMD address and launch */
     pushbuf_emit_method(pb, NVC0_SUBCHANNEL_COMPUTE, NVC3C0_SEND_PCAS_A, 1);
     pushbuf_emit(pb, (uint32_t)(qmd_buf->gpu_va >> 8));
 
     pushbuf_emit_method(pb, NVC0_SUBCHANNEL_COMPUTE, NVC3C0_SEND_SIGNALING_PCAS_B, 1);
     pushbuf_emit(pb, 0x1);
 
-    /* Alternatively, inline the QMD data directly into the pushbuffer:
-     * This avoids a separate QMD buffer allocation. */
     pushbuf_emit_method(pb, NVC0_SUBCHANNEL_COMPUTE, NVC3C0_LOAD_INLINE_QMD_DATA(0), NV_QMD_DWORDS);
     pushbuf_emit_data(pb, qmd.data, NV_QMD_DWORDS);
 
@@ -1473,7 +1516,7 @@ int cml_nv_synchronize(CMLNVDriver* drv) {
             return -1;
         }
 
-        struct timespec ts = {0, 100000}; /* 100us */
+        struct timespec ts = {0, 100000};
         nanosleep(&ts, NULL);
     }
 
@@ -1491,6 +1534,8 @@ int cml_nv_synchronize(CMLNVDriver* drv) {
  * @return (char*)
  */
 char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm) {
+    if (!node)
+        return NULL;
     char* ptx         = NULL;
     const char* kname = "nv_auto_kernel";
     size_t buf_size   = 4096;
@@ -1510,25 +1555,15 @@ char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm) {
         ptx = (char*)cml_malloc(buf_size);
         if (!ptx)
             return NULL;
-        /* Single %, not %%: these strings are inserted through a "%s" argument,
-         * so they are NOT format-processed. Written with %% they reached the
-         * assembler as "%%f1", which is not valid PTX -- every kernel this
-         * generator emitted was malformed. The surrounding template is the
-         * format string, so it correctly keeps %%.
-         *
-         * Scratch registers %f2/%f3 are available (.reg .f32 %f<4> below); the
-         * result must end up in %f1. */
         const char* op_ptx;
         switch (node->type) {
         case UOP_NEG:
             op_ptx = "neg.f32 %f1, %f0;";
             break;
-        /* ex2 is 2**x, so e**x needs the log2(e) scale first. */
         case UOP_EXP:
             op_ptx = "mul.f32 %f2, %f0, 0f3FB8AA3B;\n"
                      "    ex2.approx.f32 %f1, %f2;";
             break;
-        /* lg2 is log2, so ln(x) = log2(x) * ln(2). */
         case UOP_LOG:
             op_ptx = "lg2.approx.f32 %f2, %f0;\n"
                      "    mul.f32 %f1, %f2, 0f3F317218;";
@@ -1548,7 +1583,6 @@ char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm) {
         case UOP_RECIP:
             op_ptx = "rcp.approx.f32 %f1, %f0;";
             break;
-        /* sigmoid(x) = 1/(1+exp(-x)); exp(-x) = ex2(-x*log2(e)) */
         case UOP_SIGMOID:
             op_ptx = "mul.f32 %f2, %f0, 0fBFB8AA3B;\n"
                      "    ex2.approx.f32 %f3, %f2;\n"
@@ -1562,7 +1596,6 @@ char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm) {
                      "    rcp.approx.f32 %f3, %f2;\n"
                      "    mul.f32 %f1, %f0, %f3;";
             break;
-        /* tanh(x) = 2*sigmoid(2x) - 1; sm_50 has no tanh.approx. */
         case UOP_TANH:
             op_ptx = "add.f32 %f2, %f0, %f0;\n"
                      "    mul.f32 %f3, %f2, 0fBFB8AA3B;\n"
@@ -1573,12 +1606,11 @@ char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm) {
                      "    sub.f32 %f1, %f3, 0f3F800000;";
             break;
         default:
-            /* TANH/SIGMOID/SILU used to land here and compile to a copy. */
             cml_free(ptx);
             return NULL;
         }
         snprintf(ptx, buf_size,
-                 ".version 7.0\n.target sm_%d\n.address_size 64\n\n"
+                 ".version %s\n.target sm_%d\n.address_size 64\n\n"
                  ".visible .entry %s(\n"
                  "    .param .u64 param_in,\n"
                  "    .param .u64 param_out,\n"
@@ -1605,7 +1637,7 @@ char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm) {
                  "    %s\n"
                  "    st.global.f32 [%%rd1], %%f1;\n"
                  "    ret;\n}\n",
-                 sm, kname, op_ptx);
+                 nv_ptx_isa_for_sm(sm), sm, kname, op_ptx);
         break;
     }
 
@@ -1616,7 +1648,6 @@ char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm) {
         ptx = (char*)cml_malloc(buf_size);
         if (!ptx)
             return NULL;
-        /* Single %: inserted via "%s", not format-processed. See the unary case. */
         const char* op_ptx;
         switch (node->type) {
         case UOP_ADD:
@@ -1632,12 +1663,11 @@ char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm) {
             op_ptx = "div.approx.f32 %f2, %f0, %f1;";
             break;
         default:
-            /* Emitting an add for an unhandled op would silently replace it. */
             cml_free(ptx);
             return NULL;
         }
         snprintf(ptx, buf_size,
-                 ".version 7.0\n.target sm_%d\n.address_size 64\n\n"
+                 ".version %s\n.target sm_%d\n.address_size 64\n\n"
                  ".visible .entry %s(\n"
                  "    .param .u64 param_a,\n"
                  "    .param .u64 param_b,\n"
@@ -1668,7 +1698,7 @@ char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm) {
                  "    %s\n"
                  "    st.global.f32 [%%rd2], %%f2;\n"
                  "    ret;\n}\n",
-                 sm, kname, op_ptx);
+                 nv_ptx_isa_for_sm(sm), sm, kname, op_ptx);
         break;
     }
 
@@ -1790,6 +1820,13 @@ static int nv_exec_launch(CMLNVDriver* drv, CMLNVKernel* kernel, uint32_t grid[3
     return cml_nv_kernel_launch(drv, kernel, grid, block, kargs, num_args);
 }
 
+/** True when t is a dense, offset-free float32 tensor with host data and numel elements. @param t
+ * const Tensor* @param numel size_t @return bool */
+static bool nv_dense_f32(const Tensor* t, size_t numel) {
+    return t && t->data && t->dtype == DTYPE_FLOAT32 && t->is_contiguous &&
+           t->storage_offset == 0 && t->numel == numel;
+}
+
 /**
  * Execute an IR graph node by node: generate and compile PTX for supported elementwise
  * ops, run them through the GPU upload/launch/download path, else CPU fallback.
@@ -1823,7 +1860,9 @@ int cml_nv_execute_graph(CMLNVDriver* drv, CMLGraph_t ir) {
         }
 
         bool gpu_ok = false;
-        char* ptx   = cml_nv_gen_ptx_for_node(node, sm);
+        char* ptx   = NULL;
+        if (output->dtype == DTYPE_FLOAT32 && output->numel > 0 && output->numel <= UINT32_MAX)
+            ptx = cml_nv_gen_ptx_for_node(node, sm);
 
         if (ptx) {
             CMLNVKernel* kernel = cml_nv_kernel_compile_ptx(drv, ptx, "nv_auto_kernel");
@@ -1835,29 +1874,29 @@ int cml_nv_execute_graph(CMLNVDriver* drv, CMLGraph_t ir) {
                 bool is_unary  = (node->num_inputs == 1);
                 bool is_binary = (node->num_inputs == 2);
 
-                if (is_unary && node->inputs && node->inputs[0]) {
+                if (is_unary && node->inputs && nv_dense_f32(node->inputs[0], numel)) {
                     Tensor* a    = node->inputs[0];
                     size_t bytes = numel * sizeof(float);
 
                     CMLNVBuffer* buf_in  = cml_nv_buffer_create(drv, bytes, true);
                     CMLNVBuffer* buf_out = cml_nv_buffer_create(drv, bytes, true);
 
-                    if (buf_in && buf_out && a->data) {
-                        nv_exec_upload(drv, buf_in, a->data, bytes);
-
-                        uint32_t n32          = (uint32_t)numel;
-                        void* kargs[]         = {&buf_in->gpu_va, &buf_out->gpu_va, &n32};
+                    if (buf_in && buf_out && nv_exec_upload(drv, buf_in, a->data, bytes) == 0) {
+                        uint64_t n_arg        = (uint64_t)numel;
+                        void* kargs[]         = {&buf_in->gpu_va, &buf_out->gpu_va, &n_arg};
                         uint32_t block_dim[3] = {256, 1, 1};
                         uint32_t grid_dim[3]  = {(uint32_t)((numel + 255) / 256), 1, 1};
 
-                        if (nv_exec_launch(drv, kernel, grid_dim, block_dim, kargs, 3) == 0) {
-                            nv_exec_sync(drv);
-                            if (!output->data)
+                        if (nv_exec_launch(drv, kernel, grid_dim, block_dim, kargs, 3) == 0 &&
+                            nv_exec_sync(drv) == 0) {
+                            if (!output->data) {
                                 output->data = cml_malloc(bytes);
-                            if (output->data) {
-                                nv_exec_download(drv, buf_out, output->data, bytes);
-                                gpu_ok = true;
+                                if (output->data)
+                                    output->owns_data = true;
                             }
+                            if (output->data &&
+                                nv_exec_download(drv, buf_out, output->data, bytes) == 0)
+                                gpu_ok = true;
                         }
                     }
 
@@ -1865,8 +1904,8 @@ int cml_nv_execute_graph(CMLNVDriver* drv, CMLGraph_t ir) {
                         cml_nv_buffer_free(drv, buf_in);
                     if (buf_out)
                         cml_nv_buffer_free(drv, buf_out);
-
-                } else if (is_binary && node->inputs && node->inputs[0] && node->inputs[1]) {
+                } else if (is_binary && node->inputs && nv_dense_f32(node->inputs[0], numel) &&
+                           nv_dense_f32(node->inputs[1], numel)) {
                     Tensor* a    = node->inputs[0];
                     Tensor* b    = node->inputs[1];
                     size_t bytes = numel * sizeof(float);
@@ -1875,23 +1914,24 @@ int cml_nv_execute_graph(CMLNVDriver* drv, CMLGraph_t ir) {
                     CMLNVBuffer* buf_b   = cml_nv_buffer_create(drv, bytes, true);
                     CMLNVBuffer* buf_out = cml_nv_buffer_create(drv, bytes, true);
 
-                    if (buf_a && buf_b && buf_out && a->data && b->data) {
-                        nv_exec_upload(drv, buf_a, a->data, bytes);
-                        nv_exec_upload(drv, buf_b, b->data, bytes);
-
-                        uint32_t n32  = (uint32_t)numel;
-                        void* kargs[] = {&buf_a->gpu_va, &buf_b->gpu_va, &buf_out->gpu_va, &n32};
+                    if (buf_a && buf_b && buf_out &&
+                        nv_exec_upload(drv, buf_a, a->data, bytes) == 0 &&
+                        nv_exec_upload(drv, buf_b, b->data, bytes) == 0) {
+                        uint64_t n_arg = (uint64_t)numel;
+                        void* kargs[]  = {&buf_a->gpu_va, &buf_b->gpu_va, &buf_out->gpu_va, &n_arg};
                         uint32_t block_dim[3] = {256, 1, 1};
                         uint32_t grid_dim[3]  = {(uint32_t)((numel + 255) / 256), 1, 1};
 
-                        if (nv_exec_launch(drv, kernel, grid_dim, block_dim, kargs, 4) == 0) {
-                            nv_exec_sync(drv);
-                            if (!output->data)
+                        if (nv_exec_launch(drv, kernel, grid_dim, block_dim, kargs, 4) == 0 &&
+                            nv_exec_sync(drv) == 0) {
+                            if (!output->data) {
                                 output->data = cml_malloc(bytes);
-                            if (output->data) {
-                                nv_exec_download(drv, buf_out, output->data, bytes);
-                                gpu_ok = true;
+                                if (output->data)
+                                    output->owns_data = true;
                             }
+                            if (output->data &&
+                                nv_exec_download(drv, buf_out, output->data, bytes) == 0)
+                                gpu_ok = true;
                         }
                     }
 
@@ -1910,7 +1950,10 @@ int cml_nv_execute_graph(CMLNVDriver* drv, CMLGraph_t ir) {
 
         if (!gpu_ok) {
             LOG_DEBUG("NV driver: GPU path failed for op %d, using CPU fallback", (int)node->type);
-            cpu_execute_node(node);
+            if (cpu_execute_node(node) != 0) {
+                LOG_ERROR("NV driver: CPU fallback failed for op %d", (int)node->type);
+                return -1;
+            }
         }
 
         node->is_executed = true;

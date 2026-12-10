@@ -34,7 +34,7 @@ static const char* g_mtl_static_kernels =
 "    device float* out      [[buffer(1)]],\n"
 "    constant uint& n       [[buffer(2)]],\n"
 "    uint i [[thread_position_in_grid]]) {\n"
-"    if (i < n) { float x = a[i]; out[i] = x > 0.0f ? x : 0.0f; }\n"
+"    if (i < n) { float x = a[i]; out[i] = x < 0.0f ? 0.0f : x; }\n"
 "}\n"
 "\n"
 "kernel void k_sigmoid(\n"
@@ -83,7 +83,8 @@ static const char* g_mtl_static_kernels =
 "    shmem[lid] = (i < n) ? in[i] : -INFINITY;\n"
 "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-"        if (lid < s) shmem[lid] = max(shmem[lid], shmem[lid + s]);\n"
+"        if (lid < s) { float x = shmem[lid], y = shmem[lid + s];\n"
+"            shmem[lid] = (x != x || y != y) ? x + y : (x > y ? x : y); }\n"
 "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    }\n"
 "    if (lid == 0) out[gid] = shmem[0];\n"
@@ -221,7 +222,7 @@ static const char* g_mtl_static_kernels =
 "        for (uint j = 0; j < 8; j++) {\n"
 "            uint col = gidC + tidC*8 + j;\n"
 "            float v = acc[i][j] + bias[col];\n"
-"            C[row * N + col] = v > 0.0f ? v : 0.0f;\n"
+"            C[row * N + col] = v < 0.0f ? 0.0f : v;\n"
 "        }\n"
 "    }\n"
 "}\n";
@@ -627,6 +628,7 @@ int cml_metal_upload(CMLMetalBackend* backend,
 
     @autoreleasepool {
         id<MTLBuffer> mtlBuf = (__bridge id<MTLBuffer>)dst_buffer;
+        if (size > [mtlBuf length]) { LOG_ERROR("Metal upload exceeds buffer length"); return -1; }
         void* contents = [mtlBuf contents];
         if (!contents) { LOG_ERROR("Metal buffer contents pointer is NULL"); return -1; }
         memcpy(contents, src_host, size);
@@ -644,6 +646,7 @@ int cml_metal_download(CMLMetalBackend* backend,
 
     @autoreleasepool {
         id<MTLBuffer> mtlBuf = (__bridge id<MTLBuffer>)(void*)src_buffer;
+        if (size > [mtlBuf length]) { LOG_ERROR("Metal download exceeds buffer length"); return -1; }
         const void* contents = [mtlBuf contents];
         if (!contents) { LOG_ERROR("Metal buffer contents pointer is NULL"); return -1; }
         memcpy(dst_host, contents, size);
@@ -662,31 +665,18 @@ static CMLMetalBufferEntry* mtl_find_cached_input(CMLMetalBackend* b,
     return NULL;
 }
 
-static CMLMetalBufferEntry* mtl_find_by_gpu(CMLMetalBackend* b, void* gpu_buf) {
+/** Release one cache entry not in use by the current graph run. @param b CMLMetalBackend* @return bool */
+static bool mtl_evict_one(CMLMetalBackend* b) {
     for (int i = 0; i < b->buffer_count; i++) {
-        if (b->buffers[i].gpu_buf == gpu_buf)
-            return &b->buffers[i];
-    }
-    return NULL;
-}
-
-static void mtl_evict_one(CMLMetalBackend* b) {
-    for (int i = 0; i < b->buffer_count; i++) {
-        if (!b->buffers[i].is_input) {
+        if (!b->buffers[i].valid) {
             if (b->buffers[i].gpu_buf) CFRelease((CFTypeRef)b->buffers[i].gpu_buf);
-            /* Shift array down */
             for (int j = i; j < b->buffer_count - 1; j++)
                 b->buffers[j] = b->buffers[j + 1];
             b->buffer_count--;
-            return;
+            return true;
         }
     }
-    if (b->buffer_count > 0) {
-        if (b->buffers[0].gpu_buf) CFRelease((CFTypeRef)b->buffers[0].gpu_buf);
-        for (int j = 0; j < b->buffer_count - 1; j++)
-            b->buffers[j] = b->buffers[j + 1];
-        b->buffer_count--;
-    }
+    return false;
 }
 
 void* cml_metal_get_or_upload_buffer(CMLMetalBackend* backend,
@@ -698,8 +688,21 @@ void* cml_metal_get_or_upload_buffer(CMLMetalBackend* backend,
         CMLMetalBufferEntry* cached = mtl_find_cached_input(backend, data_ptr, size);
         if (cached) return cached->gpu_buf;
 
-        if (backend->buffer_count >= CML_MTL_MAX_BUFFERS)
-            mtl_evict_one(backend);
+        for (int i = 0; i < backend->buffer_count; i++) {
+            CMLMetalBufferEntry* e = &backend->buffers[i];
+            if (!e->valid && e->gpu_buf && e->size == size) {
+                memcpy([(__bridge id<MTLBuffer>)e->gpu_buf contents], data_ptr, size);
+                e->data_ptr = data_ptr;
+                e->valid    = true;
+                e->is_input = is_input;
+                return e->gpu_buf;
+            }
+        }
+
+        if (backend->buffer_count >= CML_MTL_MAX_BUFFERS && !mtl_evict_one(backend)) {
+            LOG_ERROR("Metal: buffer cache full (%d live buffers)", backend->buffer_count);
+            return NULL;
+        }
 
         id<MTLDevice> device = (__bridge id<MTLDevice>)backend->device;
         id<MTLBuffer> buf = [device newBufferWithLength:size
@@ -730,15 +733,18 @@ void* cml_metal_alloc_output_buffer(CMLMetalBackend* backend,
     @autoreleasepool {
         for (int i = 0; i < backend->buffer_count; i++) {
             CMLMetalBufferEntry* e = &backend->buffers[i];
-            if (!e->is_input && !e->valid && e->gpu_buf && e->size == size) {
+            if (!e->valid && e->gpu_buf && e->size == size) {
                 e->data_ptr = tensor_key;
                 e->valid    = true;
+                e->is_input = false;
                 return e->gpu_buf;
             }
         }
 
-        if (backend->buffer_count >= CML_MTL_MAX_BUFFERS)
-            mtl_evict_one(backend);
+        if (backend->buffer_count >= CML_MTL_MAX_BUFFERS && !mtl_evict_one(backend)) {
+            LOG_ERROR("Metal: buffer cache full (%d live buffers)", backend->buffer_count);
+            return NULL;
+        }
 
         id<MTLDevice> device = (__bridge id<MTLDevice>)backend->device;
         id<MTLBuffer> buf = [device newBufferWithLength:size
@@ -765,12 +771,8 @@ void cml_metal_release_intermediate_buffers(CMLMetalBackend* backend) {
     if (!backend) return;
     for (int i = 0; i < backend->buffer_count; i++) {
         CMLMetalBufferEntry* e = &backend->buffers[i];
-        if (e->is_input) {
-            e->data_ptr = NULL; /* clear stale tensor pointer, keep buffer */
-        } else {
-            e->data_ptr = NULL;
-            e->valid    = false;
-        }
+        e->data_ptr = NULL;
+        e->valid    = false;
     }
 }
 
@@ -780,6 +782,7 @@ int cml_metal_download_buffer(CMLMetalBackend* backend,
 
     @autoreleasepool {
         id<MTLBuffer> mtlBuf = (__bridge id<MTLBuffer>)gpu_buf;
+        if (size > [mtlBuf length]) return -1;
         const void* contents = [mtlBuf contents];
         if (!contents) return -1;
         memcpy(dst, contents, size);

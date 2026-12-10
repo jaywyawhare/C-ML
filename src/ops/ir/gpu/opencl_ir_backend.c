@@ -1,10 +1,5 @@
-/*
- * OpenCL IR backend - executes CML IR graphs on GPU via OpenCL.
- * Uses static kernel strings compiled at init time.
- * Keeps intermediate buffers on GPU, only does D2H for final outputs.
- */
-
 #include "ops/ir/gpu/opencl_ir_backend.h"
+#include "core/cml_flags.h"
 #include "ops/ir/gpu/cstyle.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/ir.h"
@@ -196,7 +191,7 @@ static const char* g_ocl_kernel_src =
     "        for (int j = 0; j < 8; j++) {\n"
     "            int col = gidC + tidC * 8 + j;\n"
     "            float v = acc[i][j] + bias[col];\n"
-    "            C[row * N + col] = v < 0.0f ? 0.0f : v;\n" /* NaN-propagating relu */
+    "            C[row * N + col] = v < 0.0f ? 0.0f : v;\n"
     "        }\n"
     "    }\n"
     "}\n"
@@ -213,10 +208,6 @@ static const char* g_ocl_kernel_src =
     "    }\n"
     "}\n"
 
-    /* ew_add/sub/mul/div (broadcast binary) and ew_neg/exp/log/sqrt_k (unary) are
-     * generated at build time from the shared cstyle op table, appended to this
-     * source. The binary kernels keep on-device broadcast by passing cstyle the
-     * broadcast operand expressions a[sa?(i%sa):i]/b[sb?(i%sb):i]. */
     "__kernel void ew_relu(__global const float* x, __global float* out, int n) {\n"
     "    int i = get_global_id(0);\n"
     "    /* `x < 0 ? 0 : x`, not `x > 0 ? x : 0`: an ordered compare is false for\n"
@@ -260,8 +251,6 @@ static const char* g_ocl_kernel_src =
     "    }\n"
     "    if (lid == 0) out[get_group_id(0)] = scratch[0];\n"
     "}\n";
-
-/* ─── Buffer tracker helpers ───────────────────────────────────────────── */
 
 /**
  * Look up the tracked device buffer bound to a tensor, or NULL.
@@ -309,23 +298,18 @@ static cl_mem ocl_ensure_gpu(CMLOpenCLIRBackend* b, Tensor* t) {
 
     CMLOCLBufferEntry* e = ocl_find_buffer(b, t);
     if (e && e->valid) {
-        /* Leaf inputs (weights/activations) can be mutated in place between
-         * executions (e.g. an optimizer weight update) while keeping the same
-         * allocation, so the cached device copy may be stale - re-upload the
-         * current host contents (the buffer itself is still reused). Computed
-         * GPU-resident intermediates (is_input==false) live on the device and
-         * are never stale, so they are left untouched. */
-        if (e->is_input && e->size == bytes && t->data)
-            clEnqueueWriteBuffer(b->queue, e->gpu_buf, CL_FALSE, 0, bytes, t->data, 0, NULL, NULL);
+        if (e->is_input && e->size == bytes && t->data &&
+            clEnqueueWriteBuffer(b->queue, e->gpu_buf, CL_FALSE, 0, bytes, t->data, 0, NULL,
+                                 NULL) != CL_SUCCESS)
+            return NULL;
         return e->gpu_buf;
     }
 
     CMLOCLBufferEntry* cached = ocl_find_cached_input(b, t->data, bytes);
     if (cached) {
-        /* Same staleness concern for a buffer shared by data pointer. */
-        if (cached->size == bytes && t->data)
-            clEnqueueWriteBuffer(b->queue, cached->gpu_buf, CL_FALSE, 0, bytes, t->data, 0, NULL,
-                                 NULL);
+        if (clEnqueueWriteBuffer(b->queue, cached->gpu_buf, CL_FALSE, 0, bytes, t->data, 0, NULL,
+                                 NULL) != CL_SUCCESS)
+            return NULL;
         cached->tensor = t;
         return cached->gpu_buf;
     }
@@ -357,7 +341,7 @@ static cl_mem ocl_ensure_gpu(CMLOpenCLIRBackend* b, Tensor* t) {
 
     if (b->buffer_count >= CML_OCL_MAX_TRACKED_BUFFERS) {
         for (int i = 0; i < b->buffer_count; i++) {
-            if (b->buffers[i].is_input) {
+            if (b->buffers[i].is_input && !b->buffers[i].tensor) {
                 clReleaseMemObject(b->buffers[i].gpu_buf);
                 for (int j = i; j < b->buffer_count - 1; j++)
                     b->buffers[j] = b->buffers[j + 1];
@@ -381,7 +365,7 @@ static cl_mem ocl_ensure_gpu(CMLOpenCLIRBackend* b, Tensor* t) {
     e->gpu_buf  = buf;
     e->size     = bytes;
     e->valid    = true;
-    e->is_input = (t->ir_node == NULL); /* only cache leaf inputs across executions */
+    e->is_input = (t->ir_node == NULL);
     return buf;
 }
 
@@ -466,16 +450,13 @@ static int ocl_download(CMLOpenCLIRBackend* b, Tensor* t) {
  * @return (void)
  */
 static void ocl_release_intermediate_buffers(CMLOpenCLIRBackend* b) {
-    /* Keep all buffers for reuse (pooling). Just mark intermediates as invalid
-     * and clear tensor pointers so they can be reused by ocl_alloc_output. */
     for (int i = 0; i < b->buffer_count; i++) {
         if (b->buffers[i].is_input) {
-            b->buffers[i].tensor = NULL; /* prevent stale pointer match */
+            b->buffers[i].tensor = NULL;
         } else {
             b->buffers[i].tensor   = NULL;
             b->buffers[i].data_ptr = NULL;
             b->buffers[i].valid    = false;
-            /* Keep gpu_buf alive for reuse */
         }
     }
 }
@@ -492,8 +473,6 @@ static void ocl_release_all_buffers(CMLOpenCLIRBackend* b) {
     }
     b->buffer_count = 0;
 }
-
-/* ─── BEAM autotuner for GEMM kernels ─────────────────────────────────── */
 
 /**
  * Generate OpenCL source for a parameterized GEMM kernel.
@@ -519,7 +498,11 @@ static char* ocl_beam_generate_gemm(const CMLGemmVariantParams* p, int id) {
         return NULL;
     int off = 0;
 
-#define P(...) off += snprintf(buf + off, 16384 - off, __VA_ARGS__)
+#define P(...)                                                                                     \
+    do {                                                                                           \
+        if (off < 16384)                                                                           \
+            off += snprintf(buf + off, (size_t)(16384 - off), __VA_ARGS__);                        \
+    } while (0)
 
     P("#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable\n");
     P("__attribute__((intel_reqd_sub_group_size(8)))\n");
@@ -545,7 +528,6 @@ static char* ocl_beam_generate_gemm(const CMLGemmVariantParams* p, int id) {
     P("        int tK = t * %d;\n", p->tsk);
 
     if (p->transpose_a) {
-        /* Cooperative coalesced loading: As_T[col][row] = A[row, col] */
         P("        for (int l = 0; l < %d; l++) {\n", a_loads);
         P("            int idx = tid + l * %d;\n", wg_total);
         if (p->tsk == 16) {
@@ -601,6 +583,10 @@ static char* ocl_beam_generate_gemm(const CMLGemmVariantParams* p, int id) {
     P("}\n");
 
 #undef P
+    if (off >= 16384) {
+        cml_free(buf);
+        return NULL;
+    }
     return buf;
 }
 
@@ -631,17 +617,13 @@ static bool ocl_beam_params_valid(const CMLGemmVariantParams* p) {
 }
 
 /**
- * Compile all BEAM GEMM variants. Called during backend init.
- * Order matters: known-best configs first (128x128 8x8, 64x64 8x4/4x8)
- * so autotuning with early-exit finds the winner quickly.
+ * Compile all BEAM GEMM variants, known-best configs first.
  * @param b (CMLOpenCLIRBackend*)
  * @return (void)
  */
 static void ocl_beam_compile_variants(CMLOpenCLIRBackend* b) {
-    /* Priority order: large tiles first (for big GEMM), then small tiles */
     static const int tile_sizes[][2] = {{128, 128}, {128, 64}, {64, 128}, {64, 64}};
     static const int tsk_values[]    = {16, 8};
-    /* Priority: high-compute register blocks first */
     static const int reg_blocks[][2] = {{8, 8}, {8, 4}, {4, 8}, {4, 4}};
     static const int pad_values[]    = {0, 1};
 
@@ -654,15 +636,13 @@ static void ocl_beam_compile_variants(CMLOpenCLIRBackend* b) {
                     if (b->gemm_variant_count >= CML_OCL_MAX_GEMM_VARIANTS)
                         break;
 
-                    CMLGemmVariantParams p = {
-                        .tsm         = tile_sizes[ti][0],
-                        .tsn         = tile_sizes[ti][1],
-                        .tsk         = tsk_values[ki],
-                        .reg_m       = reg_blocks[ri][0],
-                        .reg_n       = reg_blocks[ri][1],
-                        .slm_pad     = pad_values[pi],
-                        .transpose_a = true /* always use A-transposed - proven faster */
-                    };
+                    CMLGemmVariantParams p = {.tsm         = tile_sizes[ti][0],
+                                              .tsn         = tile_sizes[ti][1],
+                                              .tsk         = tsk_values[ki],
+                                              .reg_m       = reg_blocks[ri][0],
+                                              .reg_n       = reg_blocks[ri][1],
+                                              .slm_pad     = pad_values[pi],
+                                              .transpose_a = true};
                     if (!ocl_beam_params_valid(&p))
                         continue;
 
@@ -678,11 +658,6 @@ static void ocl_beam_compile_variants(CMLOpenCLIRBackend* b) {
                     if (err != CL_SUCCESS)
                         continue;
 
-                    /* NOT -cl-fast-relaxed-math: it implies -cl-finite-math-only, which lets the
-                     * compiler assume NaN and Inf never occur. Under that assumption it may fold
-                     * a NaN-safe select straight back into fmax, so relu(NaN) returned 0 on the
-                     * GPU while the CPU returned NaN -- the same tensor, two different answers.
-                     * -cl-mad-enable keeps the fused multiply-add, which is the bulk of the win. */
                     err = clBuildProgram(prog, 1, &b->device, "-cl-mad-enable", NULL, NULL);
                     if (err != CL_SUCCESS) {
                         clReleaseProgram(prog);
@@ -750,11 +725,6 @@ static void ocl_beam_cache_store(CMLOpenCLIRBackend* b, int M, int N, int K, int
     b->gemm_cache[0].variant_idx = vidx;
 }
 
-/* GEMM tiles are multiples of at most 128, so this is divisible by every
- * variant's TSM/TSN/TSK. Large enough that big tiles get enough workgroups to
- * show their throughput (128x128 gives 64 groups here vs only 16 at 512),
- * small enough that calibration -- even with a few slow variants -- stays a
- * ~1-2s one-time cost. */
 #define CML_OCL_BEAM_CAL 1024
 
 /**
@@ -780,10 +750,7 @@ static double ocl_beam_time_once(CMLOpenCLIRBackend* b, cl_kernel kernel, const 
 }
 
 /**
- * Best-of-N GEMM runtime (ns) of one variant at the calibration size, on
- * dedicated buffers. Bails after the first timed launch if it is already >4x
- * `skip_ns` (a bad config -- register spill / poor occupancy), so a few slow
- * variants cannot blow up calibration time. Returns 1e18 on failure.
+ * Best-of-N runtime in ns of one GEMM variant at the calibration size; 1e18 on failure.
  * @param b (CMLOpenCLIRBackend*)
  * @param var (CMLGemmVariant*)
  * @param A (cl_mem)
@@ -807,12 +774,12 @@ static double ocl_beam_probe_variant(CMLOpenCLIRBackend* b, CMLGemmVariant* var,
 
     if (clEnqueueNDRangeKernel(b->profiling_queue, var->kernel, 2, NULL, global, var->local_size, 0,
                                NULL, NULL) != CL_SUCCESS)
-        return 1e18; /* warmup */
+        return 1e18;
     clFinish(b->profiling_queue);
 
     double best = ocl_beam_time_once(b, var->kernel, global, var->local_size);
     if (best > skip_ns * 4.0)
-        return best; /* clearly bad -- don't spend more launches */
+        return best;
     for (int r = 0; r < 2; r++) {
         double ns = ocl_beam_time_once(b, var->kernel, global, var->local_size);
         if (ns < best)
@@ -822,10 +789,7 @@ static double ocl_beam_probe_variant(CMLOpenCLIRBackend* b, CMLGemmVariant* var,
 }
 
 /**
- * Score every variant once at the calibration size. A tile config's *relative*
- * speed is essentially size-independent, so per-shape selection can reuse these
- * scores instead of re-probing at the real (possibly 4096+) size -- which made
- * autotuning unusably slow. Runs once per backend.
+ * Score every GEMM variant once at the calibration size for later per-shape selection.
  * @param b (CMLOpenCLIRBackend*)
  * @return (void)
  */
@@ -886,7 +850,7 @@ static void ocl_beam_calibrate(CMLOpenCLIRBackend* b) {
 static int ocl_beam_autotune(CMLOpenCLIRBackend* b, int M, int N, int K, cl_mem buf_a,
                              cl_mem buf_b) {
     (void)buf_a;
-    (void)buf_b; /* selection uses calibration scores, not the live buffers */
+    (void)buf_b;
 
     int cached = ocl_beam_cache_lookup(b, M, N, K);
     if (cached >= 0)
@@ -913,12 +877,6 @@ static int ocl_beam_autotune(CMLOpenCLIRBackend* b, int M, int N, int K, cl_mem 
         }
     }
 
-    /* When the hand-tuned V3 kernel applies (÷128 / ÷16) it is the best option
-     * at every size measured; the parameterized variants only ever match or lose
-     * to it, and single-size calibration cannot rank them reliably across sizes.
-     * So defer to V3 unconditionally here (return -1 -> the dispatcher's V3 path)
-     * -- enabling BEAM then never regresses. Autotuned variants are used only for
-     * ÷64 shapes V3 cannot handle, where they beat the naive fallback. */
     bool v3_applies = (M % 128 == 0 && N % 128 == 0 && K % 16 == 0);
     if (v3_applies) {
         LOG_INFO("BEAM: %dx%dx%d -> V3 hand-tuned (best beam cal %.1f GFLOPS)", M, N, K, best);
@@ -934,8 +892,6 @@ static int ocl_beam_autotune(CMLOpenCLIRBackend* b, int M, int N, int K, cl_mem 
     }
     return best_idx;
 }
-
-/* ─── Backend lifecycle ────────────────────────────────────────────────── */
 
 /**
  * Probe for an OpenCL platform exposing at least one GPU device.
@@ -1032,11 +988,6 @@ int cml_opencl_ir_backend_init(CMLOpenCLIRBackend* b) {
         return -1;
     }
 
-    /* Generate the elementwise kernels from the one shared cstyle op table (as
-     * Metal and Adreno do). The binary kernels keep on-device broadcast by
-     * passing cstyle the broadcast operand expressions, proving cstyle CAN serve
-     * the broadcast model once it is operand-parameterized rather than baking a
-     * fixed `[idx]` access. */
     const char* A2 = "a[sa ? (i % sa) : i]";
     const char* B2 = "b[sb ? (i % sb) : i]";
     char e_add[96], e_sub[96], e_mul[96], e_div[96];
@@ -1080,8 +1031,7 @@ int cml_opencl_ir_backend_init(CMLOpenCLIRBackend* b) {
     }
     const char* src = full;
     size_t len      = strlen(full);
-    /* clCreateProgramWithSource copies the source, so `full` can be freed after. */
-    b->program = clCreateProgramWithSource(b->context, 1, &src, &len, &err);
+    b->program      = clCreateProgramWithSource(b->context, 1, &src, &len, &err);
     cml_free(full);
     if (err != CL_SUCCESS) {
         LOG_ERROR("clCreateProgramWithSource failed: %d", err);
@@ -1123,24 +1073,14 @@ int cml_opencl_ir_backend_init(CMLOpenCLIRBackend* b) {
     GET_KERNEL(k_max_reduce, "reduce_max");
 #undef GET_KERNEL
 
-    b->k_mean_reduce = NULL; /* mean = sum / n, composed from sum_reduce */
+    b->k_mean_reduce = NULL;
 
     b->initialized = true;
 
-    int beam_width = 0;
-    {
-        const char* beam_env = getenv("BEAM");
-        if (beam_env)
-            beam_width = atoi(beam_env);
-        if (beam_width < 0)
-            beam_width = 0;
-    }
+    int beam_width = cml_flag(CML_FLAG_BEAM);
+    if (beam_width < 0)
+        beam_width = 0;
 
-    /* BEAM autotuning is opt-in (BEAM=<width>). It probes every GEMM variant
-     * with a blocking clFinish; a single bad config serializes badly, so
-     * auto-enabling stalled the first large matmul for minutes. Absent or
-     * BEAM=0 uses the fast V3/naive heuristic dispatch (BEAM=<large> tries all
-     * variants). */
     if (beam_width == 0) {
         b->beam_width = 0;
     } else {
@@ -1225,12 +1165,8 @@ void cml_opencl_ir_backend_free(CMLOpenCLIRBackend* b) {
     cml_free(b);
 }
 
-/* ─── Node execution helpers ───────────────────────────────────────────── */
-
 /**
- * 2D GEMM dispatch: BEAM autotuner -> V3 aligned kernel -> naive fallback.
- * Buffers may be sub-buffer views into a batched tensor (see the batched path),
- * so this must not assume base-of-allocation offsets.
+ * 2D GEMM dispatch: BEAM autotuner, then aligned V3 kernel, then naive fallback.
  * @param b (CMLOpenCLIRBackend*)
  * @param M (int)
  * @param N (int)
@@ -1245,7 +1181,6 @@ static int ocl_matmul_2d(CMLOpenCLIRBackend* b, int M, int N, int K, cl_mem buf_
     cl_kernel kernel;
     size_t global[2], local[2];
 
-    /* BEAM autotuner dispatch */
     if (b->beam_width > 0 && M >= 64 && N >= 64) {
         int vidx = ocl_beam_autotune(b, M, N, K, buf_a, buf_b);
         if (vidx >= 0) {
@@ -1268,14 +1203,12 @@ static int ocl_matmul_2d(CMLOpenCLIRBackend* b, int M, int N, int K, cl_mem buf_
     }
 
     if ((M % 128) == 0 && (N % 128) == 0 && (K % 16) == 0) {
-        /* V3 GEMM: float4 loads, A-transposed SLM, 8×8 register block. */
         kernel    = b->k_matmul;
         global[0] = (size_t)(N / 128) * 16;
         global[1] = (size_t)(M / 128) * 16;
         local[0]  = 16;
         local[1]  = 16;
     } else {
-        /* Naive fallback: one thread per output element (small or non-aligned). */
         kernel    = b->k_matmul_naive;
         global[0] = M;
         global[1] = N;
@@ -1300,10 +1233,7 @@ static int ocl_matmul_2d(CMLOpenCLIRBackend* b, int M, int N, int K, cl_mem buf_
 }
 
 /**
- * Batched matmul: loop over batch slices, running the 2D GEMM on sub-buffer
- * views. A 2D operand (batch count 1) is broadcast across all batches. Returns
- * -1 if a slice offset isn't device-aligned so the caller falls back to CPU
- * (correct, just unaccelerated) rather than failing.
+ * Batched matmul over sub-buffer slices; return -1 on unaligned offsets so the caller uses CPU.
  * @param b (CMLOpenCLIRBackend*)
  * @param a (Tensor*)
  * @param bb (Tensor*)
@@ -1328,9 +1258,15 @@ static int ocl_matmul_batched(CMLOpenCLIRBackend* b, Tensor* a, Tensor* bb, cl_m
         batch_b *= bb->shape[i];
     int64_t batches = batch_a > batch_b ? batch_a : batch_b;
     if (!((batch_a == batches || batch_a == 1) && (batch_b == batches || batch_b == 1)))
-        return -1; /* only scalar-batch broadcasting is supported */
+        return -1;
+    if (batch_a > 1 && batch_b > 1) {
+        if (a->ndim != bb->ndim)
+            return -1;
+        for (int i = 0; i < a->ndim - 2; i++)
+            if (a->shape[i] != bb->shape[i])
+                return -1;
+    }
 
-    /* Sub-buffer origins must satisfy CL_DEVICE_MEM_BASE_ADDR_ALIGN. */
     cl_uint align_bits = 0;
     if (clGetDeviceInfo(b->device, CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(align_bits), &align_bits,
                         NULL) != CL_SUCCESS ||
@@ -1347,7 +1283,7 @@ static int ocl_matmul_batched(CMLOpenCLIRBackend* b, Tensor* a, Tensor* bb, cl_m
         size_t off_b = (batch_b == 1 ? 0 : (size_t)g) * sb;
         size_t off_o = (size_t)g * so;
         if (off_a % align_bytes || off_b % align_bytes || off_o % align_bytes)
-            return -1; /* unaligned slice -> CPU fallback */
+            return -1;
 
         cl_int err          = CL_SUCCESS;
         cl_buffer_region ra = {off_a, sa}, rb = {off_b, sb}, ro = {off_o, so};
@@ -1393,26 +1329,53 @@ static int ocl_exec_matmul(CMLOpenCLIRBackend* b, struct IRNode* node, cl_mem bu
     Tensor* a  = node->inputs[0];
     Tensor* bb = node->inputs[1];
 
-    int M, K, N;
+    int M, K, N, Kb;
     if (a->ndim == 2 && bb->ndim == 2) {
-        M = a->shape[0];
-        K = a->shape[1];
-        N = bb->shape[1];
+        M  = a->shape[0];
+        K  = a->shape[1];
+        Kb = bb->shape[0];
+        N  = bb->shape[1];
     } else if (a->ndim == 1 && bb->ndim == 2) {
-        M = 1;
-        K = a->shape[0];
-        N = bb->shape[1];
+        M  = 1;
+        K  = a->shape[0];
+        Kb = bb->shape[0];
+        N  = bb->shape[1];
     } else if (a->ndim == 2 && bb->ndim == 1) {
-        M = a->shape[0];
-        K = a->shape[1];
-        N = 1;
+        M  = a->shape[0];
+        K  = a->shape[1];
+        Kb = bb->shape[0];
+        N  = 1;
     } else if (a->ndim >= 2 && bb->ndim >= 2) {
         return ocl_matmul_batched(b, a, bb, buf_a, buf_b, buf_out);
     } else {
-        return -1; /* unsupported rank combination -> CPU fallback */
+        return -1;
     }
+    if (K != Kb || (size_t)M * (size_t)N != node->output->numel)
+        return -1;
 
     return ocl_matmul_2d(b, M, N, K, buf_a, buf_b, buf_out);
+}
+
+/**
+ * True when `in` broadcasts to `out` by flat index modulo in->numel, i.e. its shape
+ * (ignoring leading 1s) equals the trailing dims of `out`.
+ * @param in (const Tensor*)
+ * @param out (const Tensor*)
+ * @return (bool)
+ */
+static bool ocl_trailing_broadcast_ok(const Tensor* in, const Tensor* out) {
+    if (in->numel == 0 || out->numel % in->numel != 0)
+        return false;
+    int lead = 0;
+    while (lead < in->ndim && in->shape[lead] == 1)
+        lead++;
+    int k = in->ndim - lead;
+    if (k > out->ndim)
+        return false;
+    for (int j = 0; j < k; j++)
+        if (in->shape[lead + j] != out->shape[out->ndim - k + j])
+            return false;
+    return true;
 }
 
 /**
@@ -1431,8 +1394,9 @@ static int ocl_exec_binary(CMLOpenCLIRBackend* b, cl_kernel kernel, struct IRNod
     Tensor* bb  = node->inputs[1];
     Tensor* out = node->output;
     int n       = (int)out->numel;
+    if (!ocl_trailing_broadcast_ok(a, out) || !ocl_trailing_broadcast_ok(bb, out))
+        return -1;
 
-    /* stride params: 0 = no broadcast (use i directly), >0 = modulo wrap */
     int sa = (a->numel == (size_t)n) ? 0 : (int)a->numel;
     int sb = (bb->numel == (size_t)n) ? 0 : (int)bb->numel;
 
@@ -1480,82 +1444,66 @@ static int ocl_exec_unary(CMLOpenCLIRBackend* b, cl_kernel kernel, cl_mem buf_in
  */
 static int ocl_exec_reduce(CMLOpenCLIRBackend* b, cl_kernel kernel, cl_mem buf_in, cl_mem buf_out,
                            int n, bool is_mean) {
-    /* Multi-pass reduction: reduce n elements via work-groups of 256 */
-    int wg_size = 256;
-    if (wg_size > (int)b->max_work_group_size)
-        wg_size = (int)b->max_work_group_size;
-
-    /* Round up to power of 2 for reduction */
-    int actual_wg = wg_size;
-    while (actual_wg > n)
-        actual_wg >>= 1;
-    if (actual_wg < 1)
-        actual_wg = 1;
-
-    int num_groups = (n + actual_wg - 1) / actual_wg;
-    size_t global  = (size_t)(num_groups * actual_wg);
-    size_t local   = (size_t)actual_wg;
+    int wg_size = 1;
+    while (wg_size * 2 <= 256 && wg_size * 2 <= (int)b->max_work_group_size)
+        wg_size *= 2;
 
     cl_int err;
+    cl_mem cur    = buf_in;
+    int cur_n     = n;
+    bool cur_temp = false;
 
-    if (num_groups == 1) {
-        /* Single pass - output directly */
-        clSetKernelArg(kernel, 0, sizeof(cl_mem), &buf_in);
-        clSetKernelArg(kernel, 1, sizeof(cl_mem), &buf_out);
-        clSetKernelArg(kernel, 2, local * sizeof(float), NULL);
-        clSetKernelArg(kernel, 3, sizeof(int), &n);
-        err = clEnqueueNDRangeKernel(b->queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL);
-        if (err != CL_SUCCESS)
-            return -1;
-    } else {
-        /* Multi-pass: first pass into temp, then reduce temp */
-        cl_mem temp =
-            clCreateBuffer(b->context, CL_MEM_READ_WRITE, num_groups * sizeof(float), NULL, &err);
-        if (err != CL_SUCCESS)
-            return -1;
+    for (;;) {
+        int wg = wg_size;
+        while (wg > cur_n && wg > 1)
+            wg >>= 1;
+        int groups    = (cur_n + wg - 1) / wg;
+        size_t global = (size_t)groups * (size_t)wg;
+        size_t local  = (size_t)wg;
 
-        clSetKernelArg(kernel, 0, sizeof(cl_mem), &buf_in);
-        clSetKernelArg(kernel, 1, sizeof(cl_mem), &temp);
-        clSetKernelArg(kernel, 2, local * sizeof(float), NULL);
-        clSetKernelArg(kernel, 3, sizeof(int), &n);
-        err = clEnqueueNDRangeKernel(b->queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL);
-        if (err != CL_SUCCESS) {
-            clReleaseMemObject(temp);
-            return -1;
+        cl_mem dst = buf_out;
+        if (groups > 1) {
+            dst = clCreateBuffer(b->context, CL_MEM_READ_WRITE, (size_t)groups * sizeof(float),
+                                 NULL, &err);
+            if (err != CL_SUCCESS) {
+                if (cur_temp)
+                    clReleaseMemObject(cur);
+                return -1;
+            }
         }
 
-        /* Second pass */
-        int n2  = num_groups;
-        int wg2 = actual_wg;
-        while (wg2 > n2)
-            wg2 >>= 1;
-        if (wg2 < 1)
-            wg2 = 1;
-        size_t global2 = (size_t)wg2;
-        size_t local2  = (size_t)wg2;
-
-        clSetKernelArg(kernel, 0, sizeof(cl_mem), &temp);
-        clSetKernelArg(kernel, 1, sizeof(cl_mem), &buf_out);
-        clSetKernelArg(kernel, 2, local2 * sizeof(float), NULL);
-        clSetKernelArg(kernel, 3, sizeof(int), &n2);
-        err = clEnqueueNDRangeKernel(b->queue, kernel, 1, NULL, &global2, &local2, 0, NULL, NULL);
-        clReleaseMemObject(temp);
-        if (err != CL_SUCCESS)
+        clSetKernelArg(kernel, 0, sizeof(cl_mem), &cur);
+        clSetKernelArg(kernel, 1, sizeof(cl_mem), &dst);
+        clSetKernelArg(kernel, 2, local * sizeof(float), NULL);
+        clSetKernelArg(kernel, 3, sizeof(int), &cur_n);
+        err = clEnqueueNDRangeKernel(b->queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL);
+        if (cur_temp)
+            clReleaseMemObject(cur);
+        if (err != CL_SUCCESS) {
+            if (dst != buf_out)
+                clReleaseMemObject(dst);
             return -1;
+        }
+        if (groups == 1)
+            break;
+        cur      = dst;
+        cur_n    = groups;
+        cur_temp = true;
     }
 
-    /* For mean: read back, divide, write back */
     if (is_mean && n > 0) {
         float result;
-        clEnqueueReadBuffer(b->queue, buf_out, CL_TRUE, 0, sizeof(float), &result, 0, NULL, NULL);
+        if (clEnqueueReadBuffer(b->queue, buf_out, CL_TRUE, 0, sizeof(float), &result, 0, NULL,
+                                NULL) != CL_SUCCESS)
+            return -1;
         result /= (float)n;
-        clEnqueueWriteBuffer(b->queue, buf_out, CL_TRUE, 0, sizeof(float), &result, 0, NULL, NULL);
+        if (clEnqueueWriteBuffer(b->queue, buf_out, CL_TRUE, 0, sizeof(float), &result, 0, NULL,
+                                 NULL) != CL_SUCCESS)
+            return -1;
     }
 
     return 0;
 }
-
-/* ─── Graph execution ──────────────────────────────────────────────────── */
 
 /**
  * True if the IR op has a GPU implementation (elementwise, matmul, reduce, view).
@@ -1600,6 +1548,103 @@ static bool is_view_op(UOpType type) {
 }
 
 /**
+ * Bring every GPU-resident (device-authoritative) input of `node` back to host memory and wait.
+ * @param b (CMLOpenCLIRBackend*)
+ * @param node (struct IRNode*)
+ * @return (void)
+ */
+static void ocl_inputs_to_host(CMLOpenCLIRBackend* b, struct IRNode* node) {
+    int downloaded = 0;
+    for (int i = 0; i < node->num_inputs; i++) {
+        Tensor* inp = node->inputs[i];
+        if (!inp)
+            continue;
+        CMLOCLBufferEntry* e = ocl_find_buffer(b, inp);
+        if (e && e->valid && !e->is_input && ocl_download(b, inp) == 0)
+            downloaded = 1;
+    }
+    if (downloaded)
+        clFinish(b->queue);
+}
+
+/**
+ * Drop the device copy of a tensor the CPU just (re)computed, so later GPU consumers re-upload
+ * the host result and the final D2H does not overwrite it with stale device contents.
+ * @param b (CMLOpenCLIRBackend*)
+ * @param t (Tensor*)
+ * @return (void)
+ */
+static void ocl_invalidate_device_copy(CMLOpenCLIRBackend* b, Tensor* t) {
+    CMLOCLBufferEntry* e = ocl_find_buffer(b, t);
+    if (e && !e->is_input) {
+        e->valid    = false;
+        e->tensor   = NULL;
+        e->data_ptr = NULL;
+    }
+}
+
+/**
+ * True when every tensor of `node` is float32 with an int-indexable size and the shapes match
+ * what the GPU kernels assume (same-size unary, full reductions to one element).
+ * @param node (struct IRNode*)
+ * @return (bool)
+ */
+static bool ocl_node_gpu_ok(struct IRNode* node) {
+    Tensor* out = node->output;
+    if (out->dtype != DTYPE_FLOAT32 || out->numel > (size_t)INT32_MAX)
+        return false;
+    for (int i = 0; i < node->num_inputs; i++) {
+        Tensor* inp = node->inputs[i];
+        if (!inp || inp->dtype != DTYPE_FLOAT32 || inp->numel > (size_t)INT32_MAX)
+            return false;
+    }
+    switch (node->type) {
+    case UOP_MATMUL:
+    case UOP_ADD:
+    case UOP_SUB:
+    case UOP_MUL:
+    case UOP_DIV:
+        return node->num_inputs == 2;
+    case UOP_NEG:
+    case UOP_EXP:
+    case UOP_LOG:
+    case UOP_SQRT:
+    case UOP_RELU:
+    case UOP_SIGMOID:
+    case UOP_TANH:
+        return node->num_inputs == 1 && node->inputs[0]->numel == out->numel;
+    case UOP_SUM:
+    case UOP_MEAN:
+    case UOP_MAX_REDUCE:
+        return node->num_inputs == 1 && out->numel == 1;
+    case UOP_FILL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/**
+ * True if any node after `from` reads tensor `t`, other than `skip_a`/`skip_b`.
+ * @param from (struct IRNode*)
+ * @param t (Tensor*)
+ * @param skip_a (struct IRNode*)
+ * @param skip_b (struct IRNode*)
+ * @return (bool)
+ */
+static bool ocl_tensor_used_later(struct IRNode* from, Tensor* t, struct IRNode* skip_a,
+                                  struct IRNode* skip_b) {
+    for (struct IRNode* n = from->next; n; n = n->next) {
+        if (n == skip_a || n == skip_b)
+            continue;
+        for (int i = 0; i < n->num_inputs; i++)
+            if (n->inputs[i] == t)
+                return true;
+    }
+    return false;
+}
+
+/**
  * Execute an IR graph on the GPU (keeping intermediates device-resident), with CPU fallback
  * per node; skips small graphs where launch overhead dominates and downloads only leaf outputs.
  * @param b (CMLOpenCLIRBackend*)
@@ -1610,8 +1655,6 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
     if (!b || !b->initialized || !ir)
         return -1;
 
-    /* Estimate total FLOPS. Skip GPU for small graphs where kernel launch
-     * overhead dominates - CPU is faster for MLP forward, small conv, etc. */
     {
         int64_t total_flops = 0;
         struct IRNode* scan = ir->head;
@@ -1628,7 +1671,6 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
             }
             scan = scan->next;
         }
-        /* Below 50M FLOPS, CPU is faster (avoids kernel launch + D2H/H2D overhead) */
         if (total_flops < 50000000LL)
             return -1;
     }
@@ -1647,42 +1689,30 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
 
         Tensor* out = node->output;
 
-        /* View ops: share the input buffer, just update tensor metadata */
         if (is_view_op(node->type)) {
-            /* Fall back to CPU for view ops - they're just metadata updates */
-            /* Ensure inputs have CPU data */
-            for (int i = 0; i < node->num_inputs; i++) {
-                Tensor* inp = node->inputs[i];
-                if (inp && !inp->data && ocl_find_buffer(b, inp)) {
-                    ocl_download(b, inp);
-                }
-            }
+            ocl_inputs_to_host(b, node);
             cpu_execute_node(node);
+            ocl_invalidate_device_copy(b, out);
             node->is_executed = true;
             out->is_executed  = true;
             node              = node->next;
             continue;
         }
 
-        /* Unsupported op: fall back to CPU */
         if (!is_gpu_supported(node->type)) {
-            /* D2H inputs if they're on GPU */
-            for (int i = 0; i < node->num_inputs; i++) {
-                Tensor* inp = node->inputs[i];
-                if (inp && !inp->data && ocl_find_buffer(b, inp)) {
-                    ocl_download(b, inp);
-                }
-            }
+            ocl_inputs_to_host(b, node);
             cpu_execute_node(node);
+            ocl_invalidate_device_copy(b, out);
             node->is_executed = true;
             out->is_executed  = true;
             node              = node->next;
             continue;
         }
 
-        /* FILL op */
+        if (!ocl_node_gpu_ok(node))
+            goto cpu_fallback;
+
         if (node->type == UOP_FILL) {
-            /* Allocate output on GPU and fill */
             cl_mem buf_out = ocl_alloc_output(b, out);
             if (!buf_out)
                 goto cpu_fallback;
@@ -1697,7 +1727,9 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
             clSetKernelArg(b->k_fill, 2, sizeof(int), &n);
 
             size_t global = (size_t)n;
-            clEnqueueNDRangeKernel(b->queue, b->k_fill, 1, NULL, &global, NULL, 0, NULL, NULL);
+            if (clEnqueueNDRangeKernel(b->queue, b->k_fill, 1, NULL, &global, NULL, 0, NULL,
+                                       NULL) != CL_SUCCESS)
+                goto cpu_fallback;
 
             node->is_executed = true;
             out->is_executed  = true;
@@ -1711,16 +1743,24 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
             struct IRNode* relu_n = add_n ? add_n->next : NULL;
             if (add_n && relu_n && add_n->type == UOP_ADD && !add_n->is_executed &&
                 relu_n->type == UOP_RELU && !relu_n->is_executed && add_n->num_inputs == 2 &&
-                relu_n->num_inputs == 1 && relu_n->output) {
-                Tensor* mm_out = out; /* matmul output */
+                relu_n->num_inputs == 1 && relu_n->output && add_n->output &&
+                (add_n->inputs[0] == out || add_n->inputs[1] == out) &&
+                add_n->inputs[0] != add_n->inputs[1] && relu_n->inputs[0] == add_n->output &&
+                add_n->output->numel == out->numel && relu_n->output->numel == out->numel &&
+                relu_n->output->dtype == DTYPE_FLOAT32 && ocl_node_gpu_ok(node) &&
+                !ocl_tensor_used_later(node, out, add_n, NULL) &&
+                !ocl_tensor_used_later(node, add_n->output, relu_n, NULL)) {
+                Tensor* mm_out = out;
                 Tensor* bias_t = (add_n->inputs[0] == mm_out) ? add_n->inputs[1] : add_n->inputs[0];
                 Tensor* final_out = relu_n->output;
                 Tensor *ta = node->inputs[0], *tb = node->inputs[1];
-                if (mm_out && mm_out->ndim == 2 && bias_t && ta && ta->ndim >= 2) {
+                if (mm_out && mm_out->ndim == 2 && bias_t && bias_t->dtype == DTYPE_FLOAT32 &&
+                    bias_t->ndim >= 1 && ta && ta->ndim == 2 && tb && tb->ndim == 2) {
                     int fM = mm_out->shape[0], fN = mm_out->shape[1];
                     int fK = ta->shape[ta->ndim - 1];
                     if ((fM % 128) == 0 && (fN % 128) == 0 && (fK % 16) == 0 &&
-                        (int)bias_t->numel == fN) {
+                        ta->shape[0] == fM && tb->shape[0] == fK && tb->shape[1] == fN &&
+                        (int)bias_t->numel == fN && bias_t->shape[bias_t->ndim - 1] == fN) {
                         cl_mem ba     = ocl_ensure_gpu(b, ta);
                         cl_mem bb2    = ocl_ensure_gpu(b, tb);
                         cl_mem bbias  = ocl_ensure_gpu(b, bias_t);
@@ -1753,7 +1793,6 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
             }
         }
 
-        /* Ensure inputs are on GPU */
         cl_mem bufs_in[8] = {0};
         bool input_ok     = true;
         for (int i = 0; i < node->num_inputs && i < 8; i++) {
@@ -1769,7 +1808,6 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
         if (!input_ok)
             goto cpu_fallback;
 
-        /* Allocate output on GPU (CPU-side alloc deferred to download) */
         cl_mem buf_out = ocl_alloc_output(b, out);
         if (!buf_out)
             goto cpu_fallback;
@@ -1837,38 +1875,21 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
         continue;
 
     cpu_fallback:
-        /* Download inputs, execute on CPU */
-        {
-            int downloaded = 0;
-            for (int i = 0; i < node->num_inputs; i++) {
-                Tensor* inp = node->inputs[i];
-                if (inp && !inp->data && ocl_find_buffer(b, inp)) {
-                    ocl_download(b, inp);
-                    downloaded = 1;
-                }
-            }
-            /* ocl_download enqueues a NON-blocking read; the CPU op below reads
-             * inp->data immediately, so we must finish the queue first or it
-             * reads stale/uninitialized host memory. */
-            if (downloaded)
-                clFinish(b->queue);
-        }
+        ocl_inputs_to_host(b, node);
         cpu_execute_node(node);
+        ocl_invalidate_device_copy(b, out);
         node->is_executed = true;
         out->is_executed  = true;
         node              = node->next;
         continue;
     }
 
-    /* D2H - only download leaf outputs (not consumed by later GPU nodes).
-     * Intermediates stay on GPU; they'll be downloaded on-demand if needed. */
     node = ir->head;
     while (node) {
         if (node->output && node->is_executed) {
             Tensor* t            = node->output;
             CMLOCLBufferEntry* e = ocl_find_buffer(b, t);
             if (e && e->valid) {
-                /* Check if this output feeds into any later executed node */
                 bool consumed        = false;
                 struct IRNode* later = node->next;
                 while (later) {
@@ -1891,14 +1912,12 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
         node = node->next;
     }
 
-    /* Flush and sync */
     clFinish(b->queue);
 
-    /* Release intermediate GPU buffers, keep input buffers cached */
     ocl_release_intermediate_buffers(b);
 
     ir->is_executed = true;
     return 0;
 }
 
-#endif /* CML_HAS_OPENCL */
+#endif

@@ -1,4 +1,3 @@
-
 #ifdef CML_HAS_LLVM_BACKEND
 
 #include "ops/ir/llvm/llvm_backend.h"
@@ -25,30 +24,23 @@
 #include <stdbool.h>
 #include "alloc/cml_allocator.h"
 
-/* Kernel cache: keyed by (op type + concrete shape) so every kernel is
- * shape-specialized - loop bounds and broadcast patterns are baked in as
- * compile-time constants and LLVM emits width-specific SIMD for each shape.
- * Open-addressed with a short linear-probe window; evict on a full window. */
 #define OP_CACHE_SIZE 1024
 #define OP_CACHE_PROBE 8
 
 typedef void (*kernel_fn_t)(void);
 
 typedef struct {
-    uint64_t key; /* 0 == empty slot */
+    uint64_t key;
+    int64_t dims[5];
     kernel_fn_t fn;
 } KernelCacheSlot;
 
 struct CMLLLVMBackend {
-    LLVMOrcLLJITRef jit; /* persistent; lives until destroy    */
+    LLVMOrcLLJITRef jit;
     LLVMTargetMachineRef tm;
-    /* No shared ctx: each kernel gets its own LLVMContextCreate() so the
-     * context lifetime is tied to the ORC TSC/TSM, not to the backend.
-     * LLVMOrcCreateNewThreadSafeContextFromLLVMContext transfers ownership,
-     * so a shared backend->ctx would become dangling after the first kernel. */
     bool initialized;
-    int kernel_count;                        /* for unique symbol names            */
-    KernelCacheSlot op_cache[OP_CACHE_SIZE]; /* keyed by shape signature */
+    int kernel_count;
+    KernelCacheSlot op_cache[OP_CACHE_SIZE];
 };
 
 /**
@@ -71,19 +63,20 @@ static uint64_t shape_key(UOpType type, int64_t a, int64_t b, int64_t c, int64_t
 }
 
 /**
- * Find the cached fn for key, or the slot index to insert into.
- * Returns the fn (non-NULL) on hit; on miss returns NULL and sets *slot to the
- * slot to populate (an empty slot within the probe window, else evict home).
+ * Look up a cached kernel; on miss return NULL and set *slot to the slot to fill.
  * @param b (struct CMLLLVMBackend*)
  * @param key (uint64_t)
+ * @param dims (const int64_t*)
  * @param slot (unsigned*)
  * @return (kernel_fn_t)
  */
-static kernel_fn_t cache_lookup(struct CMLLLVMBackend* b, uint64_t key, unsigned* slot) {
+static kernel_fn_t cache_lookup(struct CMLLLVMBackend* b, uint64_t key, const int64_t* dims,
+                                unsigned* slot) {
     unsigned home = (unsigned)(key % OP_CACHE_SIZE);
     for (unsigned p = 0; p < OP_CACHE_PROBE; p++) {
         unsigned idx = (home + p) % OP_CACHE_SIZE;
-        if (b->op_cache[idx].key == key) {
+        if (b->op_cache[idx].key == key &&
+            memcmp(b->op_cache[idx].dims, dims, sizeof(b->op_cache[idx].dims)) == 0) {
             *slot = idx;
             return b->op_cache[idx].fn;
         }
@@ -92,15 +85,11 @@ static kernel_fn_t cache_lookup(struct CMLLLVMBackend* b, uint64_t key, unsigned
             return NULL;
         }
     }
-    *slot = home; /* window full: evict the home slot (JIT'd code stays owned by ORC) */
+    *slot = home;
     return NULL;
 }
 
 static bool g_llvm_targets_initialized = false;
-
-/* -------------------------------------------------------------------------
- * Backend init / destroy
- * ---------------------------------------------------------------------- */
 
 CMLLLVMBackend* cml_llvm_backend_init(void) {
     if (!g_llvm_targets_initialized) {
@@ -125,7 +114,6 @@ CMLLLVMBackend* cml_llvm_backend_init(void) {
         return NULL;
     }
 
-    /* Use native CPU so LLVM emits AVX2/AVX-512/NEON/SVE as available. */
     char* cpu      = LLVMGetHostCPUName();
     char* features = LLVMGetHostCPUFeatures();
     b->tm = LLVMCreateTargetMachine(target, triple, cpu, features, LLVMCodeGenLevelAggressive,
@@ -140,7 +128,6 @@ CMLLLVMBackend* cml_llvm_backend_init(void) {
         return NULL;
     }
 
-    /* Single persistent LLJIT - all kernels share it. */
     LLVMErrorRef jit_err = LLVMOrcCreateLLJIT(&b->jit, NULL);
     if (jit_err) {
         char* msg = LLVMGetErrorMessage(jit_err);
@@ -171,10 +158,6 @@ void cml_llvm_backend_destroy(CMLLLVMBackend* backend) {
     cml_free(backend);
 }
 
-/* -------------------------------------------------------------------------
- * Attribute helpers
- * ---------------------------------------------------------------------- */
-
 /**
  * Add noalias to the first n_ptrs pointer parameters (0-indexed).
  * @param ctx (LLVMContextRef)
@@ -185,29 +168,23 @@ void cml_llvm_backend_destroy(CMLLLVMBackend* backend) {
 static void add_noalias(LLVMContextRef ctx, LLVMValueRef fn, unsigned n_ptrs) {
     unsigned kind = LLVMGetEnumAttributeKindForName("noalias", 7);
     if (!kind)
-        return; /* older LLVM that doesn't support it */
+        return;
     for (unsigned i = 0; i < n_ptrs; i++) {
         LLVMAttributeRef a = LLVMCreateEnumAttribute(ctx, kind, 0);
-        LLVMAddAttributeAtIndex(fn, i + 1 /* 1-indexed */, a);
+        LLVMAddAttributeAtIndex(fn, i + 1, a);
     }
 }
 
-/* -------------------------------------------------------------------------
- * Loop helpers
- * ---------------------------------------------------------------------- */
-
 typedef struct {
-    LLVMValueRef i;     /* phi (induction variable)   */
-    LLVMValueRef start; /* loop start value (for close_loop incoming) */
+    LLVMValueRef i;
+    LLVMValueRef start;
     LLVMBasicBlockRef body;
     LLVMBasicBlockRef exit;
     LLVMBasicBlockRef header;
 } LoopInfo;
 
 /**
- * Emit a counted loop with i in [start, end).  For threaded kernels start is a
- * runtime parameter (= chunk offset), so bcast_index(i, ...) sees the global
- * element index and the modulo broadcast is correct even when chunked.
+ * Emit a counted loop over i in [start, end).
  * @param bld (LLVMBuilderRef)
  * @param ctx (LLVMContextRef)
  * @param fn (LLVMValueRef)
@@ -286,11 +263,7 @@ static LLVMTypeRef elem_type(LLVMContextRef ctx, DType dt) {
 static int dtype_is_int_jit(DType dt) { return dt == DTYPE_INT32 || dt == DTYPE_INT64; }
 
 /**
- * Resolve an input's element index at loop position i for a shape known at
- * codegen time.  Broadcasting collapses to a constant here: in_n == out_n is a
- * straight index (no arithmetic), in_n == 1 is a constant-0 splat, and only the
- * genuinely-broadcast case emits a urem.  This is what lets LLVM vectorize the
- * common contiguous/scalar cases with no runtime broadcast branch.
+ * Emit an input's element index at loop position i for a shape known at codegen time.
  * @param bld (LLVMBuilderRef)
  * @param ctx (LLVMContextRef)
  * @param i (LLVMValueRef)
@@ -309,16 +282,7 @@ static LLVMValueRef bcast_index(LLVMBuilderRef bld, LLVMContextRef ctx, LLVMValu
 }
 
 /**
- * Is `urem` by the operand's element count the correct broadcast mapping?
- *
- * These kernels are shape-blind -- they receive element counts, not shapes -- so
- * the only broadcast they can express is "the operand tiles the output". That is
- * exact when the operand is a scalar, is already output-sized, or its shape is a
- * right-aligned suffix of the output's shape ([2,3] + [3]). It is WRONG whenever
- * a dimension has to stretch: for [2,3] + [2,1] the modulo walks the operand
- * 0,1,0,1,0,1 when it must be 0,0,0,1,1,1, so `x - mean(x, dim=1, keepdim=True)`
- * -- the shape at the centre of layernorm and softmax -- silently mixed rows.
- * Those nodes go to the interpreter, whose _broadcast_idx is shape-aware.
+ * Return true if indexing the operand by urem of its element count is a correct broadcast.
  * @param in (const Tensor*)
  * @param out (const Tensor*)
  * @return (bool)
@@ -336,10 +300,6 @@ static bool jit_bcast_is_exact(const Tensor* in, const Tensor* out) {
     }
     return true;
 }
-
-/* -------------------------------------------------------------------------
- * Intrinsic helpers
- * ---------------------------------------------------------------------- */
 
 #define INTR1(mod, name, name_len, f32)                                                            \
     LLVMGetIntrinsicDeclaration(mod, LLVMLookupIntrinsicID(name, name_len), (LLVMTypeRef[]){f32}, 1)
@@ -359,13 +319,8 @@ static LLVMValueRef call1(LLVMBuilderRef bld, LLVMTypeRef f32, LLVMValueRef intr
     return LLVMBuildCall2(bld, ft, intr, (LLVMValueRef[]){arg}, 1, res);
 }
 
-/* Declare an external C libm function: float name(float) */
 /**
- * Declare a libm scalar function matching the kernel's element type: `erff` for
- * float32, `erf` for float64. Declaring the float form while the call site types
- * the argument as double is an ABI mismatch -- the callee reads a garbage float
- * and the caller reads a garbage double back, which is how f64 erf/asin/acos/
- * atan returned zeros. `base` is the double-precision name.
+ * Declare the libm function matching the element type (e.g. erff for f32, erf for f64).
  * @param mod (LLVMModuleRef)
  * @param ctx (LLVMContextRef)
  * @param base (const char*)
@@ -387,29 +342,19 @@ static LLVMValueRef extern_libm(LLVMModuleRef mod, LLVMContextRef ctx, const cha
     return fn;
 }
 
-/* -------------------------------------------------------------------------
- * Binary elementwise: out[i] = op(in0[i%n0], in1[i%n1])
- * Shape-specialized: out_n/in0_n/in1_n are baked in as compile-time constants
- * so the trip count is fixed and broadcasting is resolved at codegen time.
- * Signature: void(ptr in0, ptr in1, ptr out, i64, i64, i64) - the three size
- * params are retained for ABI stability but unused (the shapes are constants).
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_binary_op(LLVMContextRef ctx, UOpType type, const char* fn_name,
                                      int64_t out_numel, int64_t in0_numel, int64_t in1_numel,
                                      DType dt) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
-    LLVMTypeRef f32    = elem_type(ctx, dt); /* element type (f32 or f64) */
+    LLVMTypeRef f32    = elem_type(ctx, dt);
     LLVMTypeRef ptr    = LLVMPointerTypeInContext(ctx, 0);
     LLVMTypeRef i64    = LLVMInt64TypeInContext(ctx);
     LLVMTypeRef void_t = LLVMVoidTypeInContext(ctx);
 
-    /* start/end are runtime parameters for threaded dispatch: the loop iterates
-     * i in [start, end) and writes to out[i - start].  bcast_index uses i
-     * directly, so the modulo broadcast is correct even when chunked. */
     LLVMTypeRef params[] = {ptr, ptr, ptr, i64, i64, i64, i64, i64};
     LLVMTypeRef fn_type  = LLVMFunctionType(void_t, params, 8, 0);
     LLVMValueRef fn      = LLVMAddFunction(mod, fn_name, fn_type);
-    add_noalias(ctx, fn, 3); /* in0, in1, out are noalias */
+    add_noalias(ctx, fn, 3);
 
     LLVMValueRef in0   = LLVMGetParam(fn, 0);
     LLVMValueRef in1   = LLVMGetParam(fn, 1);
@@ -433,8 +378,6 @@ static LLVMModuleRef build_binary_op(LLVMContextRef ctx, UOpType type, const cha
 
     LLVMValueRef result = NULL;
     if (dtype_is_int_jit(dt)) {
-        /* Integer arithmetic (i32/i64). Only add/sub/mul/div/max are routed to
-         * the JIT for integer dtypes (see the dispatch guard). */
         switch (type) {
         case UOP_ADD:
             result = LLVMBuildAdd(bld, v0, v1, "r");
@@ -446,12 +389,15 @@ static LLVMModuleRef build_binary_op(LLVMContextRef ctx, UOpType type, const cha
             result = LLVMBuildMul(bld, v0, v1, "r");
             break;
         case UOP_DIV: {
-            /* guard divide-by-zero: y==0 ? 0 : x/y (matches interpreter) */
             LLVMValueRef zero = LLVMConstInt(f32, 0, 0);
             LLVMValueRef isz  = LLVMBuildICmp(bld, LLVMIntEQ, v1, zero, "isz");
-            LLVMValueRef safe = LLVMBuildSelect(bld, isz, LLVMConstInt(f32, 1, 0), v1, "safe");
+            LLVMValueRef ism1 = LLVMBuildICmp(bld, LLVMIntEQ, v1, LLVMConstAllOnes(f32), "ism1");
+            LLVMValueRef bad  = LLVMBuildOr(bld, isz, ism1, "bad");
+            LLVMValueRef safe = LLVMBuildSelect(bld, bad, LLVMConstInt(f32, 1, 0), v1, "safe");
             LLVMValueRef q    = LLVMBuildSDiv(bld, v0, safe, "q");
-            result            = LLVMBuildSelect(bld, isz, zero, q, "r");
+            LLVMValueRef negx = LLVMBuildSub(bld, zero, v0, "negx");
+            LLVMValueRef qm1  = LLVMBuildSelect(bld, ism1, negx, q, "qm1");
+            result            = LLVMBuildSelect(bld, isz, zero, qm1, "r");
             break;
         }
         case UOP_MAX: {
@@ -460,8 +406,6 @@ static LLVMModuleRef build_binary_op(LLVMContextRef ctx, UOpType type, const cha
             break;
         }
         default:
-            /* Emitting an add for an op with no case would silently replace it.
-             * Abandon the kernel; the caller falls back to the interpreter. */
             LLVMDisposeBuilder(bld);
             LLVMDisposeModule(mod);
             return NULL;
@@ -478,11 +422,9 @@ static LLVMModuleRef build_binary_op(LLVMContextRef ctx, UOpType type, const cha
             result = LLVMBuildFMul(bld, v0, v1, "r");
             break;
         case UOP_DIV:
-            result = LLVMBuildFDiv(bld, v0, v1, "r"); /* IEEE: /0 = inf */
+            result = LLVMBuildFDiv(bld, v0, v1, "r");
             break;
         case UOP_MAX: {
-            /* NaN propagates (torch.maximum), so an ordered select is not enough:
-             * v0+v1 is NaN whenever either operand is. */
             LLVMValueRef cmp = LLVMBuildFCmp(bld, LLVMRealOGT, v0, v1, "gt");
             LLVMValueRef m   = LLVMBuildSelect(bld, cmp, v0, v1, "m");
             LLVMValueRef uno = LLVMBuildFCmp(bld, LLVMRealUNO, v0, v1, "uno");
@@ -507,9 +449,6 @@ static LLVMModuleRef build_binary_op(LLVMContextRef ctx, UOpType type, const cha
             return NULL;
         }
 
-    /* out is the full base pointer (jb_task does not offset it) and the inputs are
-     * read at absolute index i, so the result is written at i too. Using i - start
-     * would make every parallel chunk overwrite out[0..) and scramble the result. */
     LLVMValueRef gep_out = LLVMBuildGEP2(bld, f32, out, &loop.i, 1, "pout");
     LLVMBuildStore(bld, result, gep_out);
     close_loop(bld, &loop, entry);
@@ -520,14 +459,10 @@ static LLVMModuleRef build_binary_op(LLVMContextRef ctx, UOpType type, const cha
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Unary elementwise: out[i] = op(in[i%n_in])
- * Signature: void(ptr in, ptr out, i64 out_n, i64 in_n)
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char* fn_name,
                                     int64_t out_numel, int64_t in_numel, DType dt) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
-    LLVMTypeRef f32    = elem_type(ctx, dt); /* element type (f32 or f64) */
+    LLVMTypeRef f32    = elem_type(ctx, dt);
     LLVMTypeRef ptr    = LLVMPointerTypeInContext(ctx, 0);
     LLVMTypeRef i64    = LLVMInt64TypeInContext(ctx);
     LLVMTypeRef void_t = LLVMVoidTypeInContext(ctx);
@@ -535,7 +470,7 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
     LLVMTypeRef params[] = {ptr, ptr, i64, i64, i64, i64};
     LLVMTypeRef fn_type  = LLVMFunctionType(void_t, params, 6, 0);
     LLVMValueRef fn      = LLVMAddFunction(mod, fn_name, fn_type);
-    add_noalias(ctx, fn, 2); /* in, out are noalias */
+    add_noalias(ctx, fn, 2);
 
     LLVMValueRef in_p  = LLVMGetParam(fn, 0);
     LLVMValueRef out   = LLVMGetParam(fn, 1);
@@ -554,7 +489,6 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
 
     LLVMValueRef result = NULL;
     if (dtype_is_int_jit(dt)) {
-        /* Integer unary (i32/i64): only neg/abs/square are routed here. */
         LLVMValueRef zero = LLVMConstInt(f32, 0, 0);
         switch (type) {
         case UOP_NEG:
@@ -671,13 +605,10 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
         break;
 
     case UOP_ROUND:
-        /* llvm.round rounds halves away from zero; llvm.roundeven is the
-         * ties-to-even form numpy/PyTorch use. */
         result = call1(bld, f32, INTR1(mod, "llvm.roundeven", 14, f32), val, "r");
         break;
 
     case UOP_SIGN: {
-        /* sign(x) = (x>0) - (x<0) as float */
         LLVMValueRef gt = LLVMBuildFCmp(bld, LLVMRealOGT, val, zero_f, "gt");
         LLVMValueRef lt = LLVMBuildFCmp(bld, LLVMRealOLT, val, zero_f, "lt");
         LLVMValueRef gf = LLVMBuildUIToFP(bld, gt, f32, "gf");
@@ -687,15 +618,11 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
     }
 
     case UOP_RECIP: {
-        result = LLVMBuildFDiv(bld, one_f, val, "r"); /* IEEE: 1/0 = inf */
+        result = LLVMBuildFDiv(bld, one_f, val, "r");
         break;
     }
 
     case UOP_RELU: {
-        /* `x < 0 ? 0 : x`. The obvious `x > 0 ? x : 0` selects 0 for NaN, since
-         * an ordered compare is false on NaN -- that silently erases NaN, which
-         * is how a diverged tensor turns back into zeros. Identical for every
-         * finite value and still lowers to vmaxps-class code. */
         LLVMValueRef cmp = LLVMBuildFCmp(bld, LLVMRealOLT, val, zero_f, "lt");
         result           = LLVMBuildSelect(bld, cmp, zero_f, val, "r");
         break;
@@ -707,14 +634,12 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
         LLVMValueRef cl  = LLVMBuildSelect(bld, g0, zero_f, val, "cl");
         LLVMValueRef l6  = LLVMBuildFCmp(bld, LLVMRealOLT, cl, six, "l6");
         LLVMValueRef c6  = LLVMBuildSelect(bld, l6, cl, six, "c6");
-        /* NaN survived the lower clamp above but would be pinned to 6 here. */
         LLVMValueRef uno = LLVMBuildFCmp(bld, LLVMRealUNO, val, val, "isnan");
         result           = LLVMBuildSelect(bld, uno, val, c6, "r");
         break;
     }
 
     case UOP_SIGMOID: {
-        /* 1 / (1 + exp(-x)) */
         LLVMValueRef neg   = LLVMBuildFNeg(bld, val, "nx");
         LLVMValueRef e     = call1(bld, f32, INTR1(mod, "llvm.exp", 8, f32), neg, "e");
         LLVMValueRef denom = LLVMBuildFAdd(bld, one_f, e, "d");
@@ -723,14 +648,6 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
     }
 
     case UOP_TANH: {
-        /* Call libm rather than composing 2*sigmoid(2x)-1.
-         *
-         * That identity cancels catastrophically for small x: it evaluates
-         * 1 - 1, so tanh(1e-8) returned exactly 0 (100% relative error) and
-         * tanh(1e-6) was off by 7%, while the interpreter -- which calls tanhf
-         * -- was accurate to 2.7e-8. It also lost the sign of -0 and flushed
-         * denormals. Calling the same function the interpreter does keeps the
-         * two paths bit-comparable. */
         LLVMValueRef f = extern_libm(mod, ctx, "tanh", dt);
         LLVMTypeRef t  = LLVMFunctionType(f32, (LLVMTypeRef[]){f32}, 1, 0);
         result         = LLVMBuildCall2(bld, t, f, (LLVMValueRef[]){val}, 1, "r");
@@ -738,7 +655,6 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
     }
 
     case UOP_SILU: {
-        /* x * sigmoid(x) */
         LLVMValueRef neg   = LLVMBuildFNeg(bld, val, "nx");
         LLVMValueRef e     = call1(bld, f32, INTR1(mod, "llvm.exp", 8, f32), neg, "e");
         LLVMValueRef denom = LLVMBuildFAdd(bld, one_f, e, "d");
@@ -748,7 +664,6 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
     }
 
     case UOP_QUICK_GELU: {
-        /* QuickGELU: x * sigmoid(1.702 * x) */
         LLVMValueRef c     = LLVMConstReal(f32, 1.702f);
         LLVMValueRef cx    = LLVMBuildFMul(bld, c, val, "cx");
         LLVMValueRef neg   = LLVMBuildFNeg(bld, cx, "ncx");
@@ -760,20 +675,12 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
     }
 
     default:
-        /* No emission for this op. Abandon the kernel so the caller falls back
-         * to the interpreter, which has a kernel for every op and every dtype.
-         * Passing the input through would silently turn the op into an identity
-         * -- and because this path is also taken for f64, that is how an op the
-         * JIT cannot emit returned wrong values for non-f32 tensors. */
         LLVMDisposeBuilder(bld);
         LLVMDisposeModule(mod);
         return NULL;
     }
 
 store_result:;
-    /* out is the full base pointer (ju_task does not offset it) and the input is
-     * read at absolute index i, so the result is written at i too. Using i - start
-     * would make every parallel chunk overwrite out[0..) and scramble the result. */
     LLVMValueRef gep_out = LLVMBuildGEP2(bld, f32, out, &loop.i, 1, "pout");
     LLVMBuildStore(bld, result, gep_out);
     close_loop(bld, &loop, entry);
@@ -784,12 +691,6 @@ store_result:;
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Reduction: out[0] = reduce(in[0..n])
- * Signature: void(ptr in, ptr out, i64 n)
- * ---------------------------------------------------------------------- */
-/* The `void(ptr in, ptr out, i64 n)` kernel skeleton every generated module
- * starts from, together with the scalar types its body needs. */
 typedef struct {
     LLVMModuleRef mod;
     LLVMValueRef fn;
@@ -821,7 +722,7 @@ static LLVMKernel begin_unary_kernel(LLVMContextRef ctx, const char* fn_name) {
 }
 
 /**
- * Build a module computing a full-tensor reduction (SUM/MEAN/MAX) into out[0].
+ * Build a module computing a full-tensor MAX_REDUCE into out[0].
  * @param ctx (LLVMContextRef)
  * @param type (UOpType)
  * @param fn_name (const char*)
@@ -852,8 +753,7 @@ static LLVMModuleRef build_reduction(LLVMContextRef ctx, UOpType type, const cha
     LLVMValueRef zero_i64 = LLVMConstInt(i64, 0, 0);
     LLVMValueRef one_i64  = LLVMConstInt(i64, 1, 0);
 
-    float init_val    = (type == UOP_MAX_REDUCE) ? -3.402823466e+38f : 0.0f;
-    LLVMValueRef init = LLVMConstReal(f32, (double)init_val);
+    LLVMValueRef init = LLVMConstReal(f32, -INFINITY);
 
     LLVMPositionBuilderAtEnd(bld, entry);
     LLVMBuildBr(bld, loop);
@@ -865,22 +765,12 @@ static LLVMModuleRef build_reduction(LLVMContextRef ctx, UOpType type, const cha
     LLVMValueRef gep = LLVMBuildGEP2(bld, f32, in_p, &i, 1, "p");
     LLVMValueRef val = LLVMBuildLoad2(bld, f32, gep, "v");
 
-    LLVMValueRef new_acc;
-    switch (type) {
-    case UOP_MAX_REDUCE: {
-        LLVMValueRef cmp = LLVMBuildFCmp(bld, LLVMRealOGT, val, acc, "gt");
-        LLVMValueRef m   = LLVMBuildSelect(bld, cmp, val, acc, "mx");
-        /* An ordered compare is false for NaN, so a NaN element would simply be
-         * skipped and the reduction would report the largest finite value. */
-        LLVMValueRef uno = LLVMBuildFCmp(bld, LLVMRealUNO, val, acc, "uno");
-        LLVMValueRef sum = LLVMBuildFAdd(bld, val, acc, "nanprop");
-        new_acc          = LLVMBuildSelect(bld, uno, sum, m, "mxn");
-        break;
-    }
-    default: /* SUM, MEAN */
-        new_acc = LLVMBuildFAdd(bld, acc, val, "s");
-        break;
-    }
+    (void)type;
+    LLVMValueRef cmp     = LLVMBuildFCmp(bld, LLVMRealOGT, val, acc, "gt");
+    LLVMValueRef m       = LLVMBuildSelect(bld, cmp, val, acc, "mx");
+    LLVMValueRef uno     = LLVMBuildFCmp(bld, LLVMRealUNO, val, acc, "uno");
+    LLVMValueRef nanprop = LLVMBuildFAdd(bld, val, acc, "nanprop");
+    LLVMValueRef new_acc = LLVMBuildSelect(bld, uno, nanprop, m, "mxn");
 
     LLVMValueRef i_next = LLVMBuildAdd(bld, i, one_i64, "i.next");
     LLVMValueRef cond   = LLVMBuildICmp(bld, LLVMIntULT, i_next, n, "cond");
@@ -893,28 +783,14 @@ static LLVMModuleRef build_reduction(LLVMContextRef ctx, UOpType type, const cha
     LLVMAddIncoming(acc, acc_vals, i_bbs, 2);
 
     LLVMPositionBuilderAtEnd(bld, done);
-    LLVMValueRef final_val = new_acc;
-    if (type == UOP_MEAN) {
-        LLVMTypeRef f32t = LLVMFloatTypeInContext(ctx);
-        LLVMValueRef nf  = LLVMBuildUIToFP(bld, n, f32t, "nf");
-        final_val        = LLVMBuildFDiv(bld, new_acc, nf, "mean");
-    }
-
     LLVMValueRef out_gep = LLVMBuildGEP2(bld, f32, out_p, &zero_i64, 1, "outp");
-    LLVMBuildStore(bld, final_val, out_gep);
+    LLVMBuildStore(bld, new_acc, out_gep);
     LLVMBuildRetVoid(bld);
 
     LLVMDisposeBuilder(bld);
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Per-axis reduction: out[p] = reduce over `count` elements at stride `inner`
- * starting at base(p) = (p/inner)*count*inner + (p%inner), for p in [0, nout).
- * This is the same (outer,inner,count) formulation the interpreter uses; all
- * three are baked as constants. Same signature as the global reducer (the i64
- * param is ignored) so the dispatch call-through is uniform.
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_reduction_axis(LLVMContextRef ctx, UOpType type, const char* fn_name,
                                           int64_t outer, int64_t inner, int64_t count) {
     LLVMKernel k       = begin_unary_kernel(ctx, fn_name);
@@ -935,8 +811,8 @@ static LLVMModuleRef build_reduction_axis(LLVMContextRef ctx, UOpType type, cons
     LLVMValueRef c_cinner = LLVMConstInt(i64, (unsigned long long)(count * inner), 0);
     LLVMValueRef z        = LLVMConstInt(i64, 0, 0);
     LLVMValueRef one      = LLVMConstInt(i64, 1, 0);
-    float init_val        = (type == UOP_MAX_REDUCE) ? -3.402823466e+38f : 0.0f;
-    LLVMValueRef init     = LLVMConstReal(f32, (double)init_val);
+    LLVMValueRef init     = LLVMConstReal(f32, -INFINITY);
+    (void)type;
 
     LLVMBasicBlockRef entry  = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
     LLVMBasicBlockRef p_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "p.hdr");
@@ -968,14 +844,12 @@ static LLVMModuleRef build_reduction_axis(LLVMContextRef ctx, UOpType type, cons
     LLVMPositionBuilderAtEnd(bld, r_body);
     LLVMValueRef idx = LLVMBuildAdd(bld, base, LLVMBuildMul(bld, r, c_inner, "ri"), "idx");
     LLVMValueRef v   = LLVMBuildLoad2(bld, f32, LLVMBuildGEP2(bld, f32, in_p, &idx, 1, "gp"), "v");
-    LLVMValueRef nacc;
-    if (type == UOP_MAX_REDUCE) {
-        LLVMValueRef c = LLVMBuildFCmp(bld, LLVMRealOGT, v, acc, "gt");
-        nacc           = LLVMBuildSelect(bld, c, v, acc, "mx");
-    } else {
-        nacc = LLVMBuildFAdd(bld, acc, v, "s");
-    }
-    LLVMValueRef rnext = LLVMBuildAdd(bld, r, one, "rn");
+    LLVMValueRef c   = LLVMBuildFCmp(bld, LLVMRealOGT, v, acc, "gt");
+    LLVMValueRef m   = LLVMBuildSelect(bld, c, v, acc, "mx");
+    LLVMValueRef uno = LLVMBuildFCmp(bld, LLVMRealUNO, v, acc, "uno");
+    LLVMValueRef nanprop = LLVMBuildFAdd(bld, v, acc, "nanprop");
+    LLVMValueRef nacc    = LLVMBuildSelect(bld, uno, nanprop, m, "mxn");
+    LLVMValueRef rnext   = LLVMBuildAdd(bld, r, one, "rn");
     LLVMBuildBr(bld, r_hdr);
 
     LLVMValueRef r_in[]    = {z, rnext};
@@ -985,12 +859,7 @@ static LLVMModuleRef build_reduction_axis(LLVMContextRef ctx, UOpType type, cons
     LLVMAddIncoming(acc, acc_in, rb, 2);
 
     LLVMPositionBuilderAtEnd(bld, r_done);
-    LLVMValueRef final_v = acc;
-    if (type == UOP_MEAN) {
-        LLVMValueRef cf = LLVMBuildUIToFP(bld, c_count, f32, "cf");
-        final_v         = LLVMBuildFDiv(bld, acc, cf, "mean");
-    }
-    LLVMBuildStore(bld, final_v, LLVMBuildGEP2(bld, f32, out_p, &p, 1, "op"));
+    LLVMBuildStore(bld, acc, LLVMBuildGEP2(bld, f32, out_p, &p, 1, "op"));
     LLVMValueRef pnext = LLVMBuildAdd(bld, p, one, "pn");
     LLVMBuildBr(bld, p_hdr);
 
@@ -1004,16 +873,6 @@ static LLVMModuleRef build_reduction_axis(LLVMContextRef ctx, UOpType type, cons
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Fill: out[i] = val  (val passed at runtime - allows caching)
- * Signature: void(ptr out, i64 n, float val)
- *
- * The loop bound is the runtime n argument, NOT a baked element count: jv_run
- * parallelizes by invoking this kernel on sub-ranges (out + start, chunk), so a
- * kernel that looped over a compile-time total would write the whole tensor from
- * each worker's offset and overrun the buffer. n makes it size-agnostic, so one
- * cached kernel serves every fill.
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_fill_op(LLVMContextRef ctx, const char* fn_name) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
     LLVMTypeRef f32    = LLVMFloatTypeInContext(ctx);
@@ -1024,7 +883,7 @@ static LLVMModuleRef build_fill_op(LLVMContextRef ctx, const char* fn_name) {
     LLVMTypeRef params[] = {ptr, i64, f32};
     LLVMTypeRef fn_type  = LLVMFunctionType(void_t, params, 3, 0);
     LLVMValueRef fn      = LLVMAddFunction(mod, fn_name, fn_type);
-    add_noalias(ctx, fn, 1); /* out is noalias */
+    add_noalias(ctx, fn, 1);
 
     LLVMValueRef out   = LLVMGetParam(fn, 0);
     LLVMValueRef out_n = LLVMGetParam(fn, 1);
@@ -1045,9 +904,6 @@ static LLVMModuleRef build_fill_op(LLVMContextRef ctx, const char* fn_name) {
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Where: out[i] = cond[i] ? a[i] : b[i]
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_where_op(LLVMContextRef ctx, const char* fn_name, int64_t out_numel,
                                     int64_t cond_numel, int64_t a_numel, int64_t b_numel) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1084,12 +940,9 @@ static LLVMModuleRef build_where_op(LLVMContextRef ctx, const char* fn_name, int
     LLVMValueRef va = LLVMBuildLoad2(bld, f32, LLVMBuildGEP2(bld, f32, a_p, &ia, 1, "pa"), "va");
     LLVMValueRef vb = LLVMBuildLoad2(bld, f32, LLVMBuildGEP2(bld, f32, b_p, &ib, 1, "pb"), "vb");
 
-    LLVMValueRef is_true = LLVMBuildFCmp(bld, LLVMRealONE, vc, zf, "it");
+    LLVMValueRef is_true = LLVMBuildFCmp(bld, LLVMRealUNE, vc, zf, "it");
     LLVMValueRef result  = LLVMBuildSelect(bld, is_true, va, vb, "r");
 
-    /* out is the full base pointer (jw_task does not offset it) and the inputs are
-     * read at absolute index i, so the result is written at i too. Using i - start
-     * would make every parallel chunk overwrite out[0..) and scramble the result. */
     LLVMBuildStore(bld, result, LLVMBuildGEP2(bld, f32, out, &loop.i, 1, "pout"));
     close_loop(bld, &loop, entry);
 
@@ -1099,9 +952,6 @@ static LLVMModuleRef build_where_op(LLVMContextRef ctx, const char* fn_name, int
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Gather: out[i] = input[i*C + (int)indices[i]]
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_gather_op(LLVMContextRef ctx, const char* fn_name, int64_t n_rows,
                                      int64_t n_cols) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1142,9 +992,6 @@ static LLVMModuleRef build_gather_op(LLVMContextRef ctx, const char* fn_name, in
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * 2D permute (transpose): out[j*M+i] = in[i*N+j]
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_permute_2d(LLVMContextRef ctx, const char* fn_name, int64_t rows,
                                       int64_t cols) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1213,9 +1060,6 @@ static LLVMModuleRef build_permute_2d(LLVMContextRef ctx, const char* fn_name, i
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Expand (broadcast): out[i] = in[i % in_n]
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_expand_op(LLVMContextRef ctx, const char* fn_name, int64_t out_numel,
                                      int64_t in_numel) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1249,9 +1093,6 @@ static LLVMModuleRef build_expand_op(LLVMContextRef ctx, const char* fn_name, in
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Reshape: memcpy loop
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_reshape_op(LLVMContextRef ctx, const char* fn_name, int64_t n_elems) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
     LLVMTypeRef f32    = LLVMFloatTypeInContext(ctx);
@@ -1284,9 +1125,6 @@ static LLVMModuleRef build_reshape_op(LLVMContextRef ctx, const char* fn_name, i
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Matmul: C[m,n] = Σ_k A[m,k]*B[k,n]
- * ---------------------------------------------------------------------- */
 static LLVMModuleRef build_matmul_kernel(LLVMContextRef ctx, const char* fn_name, int64_t dim_m,
                                          int64_t dim_n, int64_t dim_k) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1376,43 +1214,29 @@ static LLVMModuleRef build_matmul_kernel(LLVMContextRef ctx, const char* fn_name
     return mod;
 }
 
-/* -------------------------------------------------------------------------
- * Compile + add to persistent JIT; return callable function pointer.
- * mod was created in a fresh per-kernel context (LLVMContextCreate).
- * We extract that context via LLVMGetModuleContext and transfer its
- * ownership to the TSC; the JIT then owns TSM→TSC→context.
- * ---------------------------------------------------------------------- */
 #if !defined(CML_HAVE_ORC_FROM_LLVM_CONTEXT) && !defined(CML_HAVE_ORC_TSC_GET_CONTEXT)
 #ifdef CML_ORC_DETECTED
 #error                                                                                             \
     "No usable ORC ThreadSafeContext C API on this LLVM (neither LLVMOrcCreateNewThreadSafeContextFromLLVMContext nor LLVMOrcThreadSafeContextGetContext compiled cleanly)"
 #else
-/* No detection ran (e.g. non-CMake build): assume the modern adopt API. */
 #define CML_HAVE_ORC_FROM_LLVM_CONTEXT 1
 #endif
 #endif
 
 /**
- * Open a per-kernel LLVM context to build a module in, plus the ThreadSafeContext
- * ORC will own. The ORC C-API for pairing an externally-built module with a TSC
- * differs across LLVM versions (see the CMake feature detection): the adopt call
- * LLVMOrcCreateNewThreadSafeContextFromLLVMContext builds in a plain context and
- * adopts it later; otherwise create the TSC up front and build in its own
- * context via LLVMOrcThreadSafeContextGetContext.
+ * Create a per-kernel LLVM context and the ThreadSafeContext ORC will own.
  * @param out_tsc (LLVMOrcThreadSafeContextRef*)
  * @return (LLVMContextRef)
  */
 static LLVMContextRef open_kernel_ctx(LLVMOrcThreadSafeContextRef* out_tsc) {
 #if defined(CML_HAVE_ORC_FROM_LLVM_CONTEXT)
-    *out_tsc = NULL; /* created in compile_and_lookup from the module ctx */
+    *out_tsc = NULL;
     return LLVMContextCreate();
 #else
     LLVMOrcThreadSafeContextRef tsc = LLVMOrcCreateNewThreadSafeContext();
     *out_tsc                        = tsc;
     if (!tsc)
         return NULL;
-    /* GetContext is deprecated on LLVM 18; it is the only pairing API there, so
-     * silence just this call rather than fail the -Werror build. */
     LLVMContextRef c;
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
@@ -1427,9 +1251,7 @@ static LLVMContextRef open_kernel_ctx(LLVMOrcThreadSafeContextRef* out_tsc) {
 }
 
 /**
- * Dispose an unused per-kernel context (module build failed before ORC adopted
- * it). Mirrors open_kernel_ctx's ownership: LLVM >= 19 owns the plain context
- * directly; LLVM 18's context is owned by the TSC.
+ * Dispose a per-kernel context that ORC never adopted.
  * @param ctx (LLVMContextRef)
  * @param tsc (LLVMOrcThreadSafeContextRef)
  * @return (void)
@@ -1461,9 +1283,9 @@ static kernel_fn_t compile_and_lookup(CMLLLVMBackend* backend, LLVMModuleRef mod
     if (LLVMVerifyModule(mod, LLVMReturnStatusAction, &err) != 0) {
         LOG_ERROR("LLVM: Module verification failed: %s", err ? err : "?");
         LLVMDisposeMessage(err);
+        LLVMContextRef mctx = LLVMGetModuleContext(mod);
         LLVMDisposeModule(mod);
-        if (tsc)
-            LLVMOrcDisposeThreadSafeContext(tsc);
+        dispose_kernel_ctx(mctx, tsc);
         return NULL;
     }
     LLVMDisposeMessage(err);
@@ -1490,14 +1312,11 @@ static kernel_fn_t compile_and_lookup(CMLLLVMBackend* backend, LLVMModuleRef mod
     }
 #endif
 
-    /* Pair the module with a ThreadSafeContext and transfer ownership to ORC
-     * (JIT owns TSM → TSC → context). LLVM >= 19 adopts the module's own context;
-     * LLVM 18 already built the module inside `tsc`'s context (open_kernel_ctx). */
 #if defined(CML_HAVE_ORC_FROM_LLVM_CONTEXT)
     tsc = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(LLVMGetModuleContext(mod));
 #endif
     LLVMOrcThreadSafeModuleRef tsm = LLVMOrcCreateNewThreadSafeModule(mod, tsc);
-    LLVMOrcDisposeThreadSafeContext(tsc); /* drop our ref; TSM keeps context alive */
+    LLVMOrcDisposeThreadSafeContext(tsc);
 
     LLVMOrcJITDylibRef jd = LLVMOrcLLJITGetMainJITDylib(backend->jit);
     LLVMErrorRef add_err  = LLVMOrcLLJITAddLLVMIRModule(backend->jit, jd, tsm);
@@ -1520,9 +1339,6 @@ static kernel_fn_t compile_and_lookup(CMLLLVMBackend* backend, LLVMModuleRef mod
     return (kernel_fn_t)(uintptr_t)addr;
 }
 
-/* -------------------------------------------------------------------------
- * Op classification
- * ---------------------------------------------------------------------- */
 static bool is_binary_op(UOpType t) {
     return t == UOP_ADD || t == UOP_SUB || t == UOP_MUL || t == UOP_DIV || t == UOP_MAX ||
            t == UOP_CMPLT || t == UOP_POW;
@@ -1569,21 +1385,12 @@ static bool is_unary_op(UOpType t) {
 }
 
 /**
- * True for the full-tensor reductions the JIT can build.
+ * True for the reductions the JIT builds; SUM/MEAN run on the shared pairwise kernel instead.
  * @param t (UOpType)
  * @return (bool)
  */
-static bool is_reduction(UOpType t) { return t == UOP_SUM || t == UOP_MEAN || t == UOP_MAX_REDUCE; }
+static bool is_reduction(UOpType t) { return t == UOP_MAX_REDUCE; }
 
-/* -------------------------------------------------------------------------
- * Per-node JIT execution
- * ---------------------------------------------------------------------- */
-/* ---- Threaded dispatch for elementwise JIT kernels --------------------
- * All threaded kernels (binary, unary, where) now take (start, end) as
- * their final two i64 parameters.  The loop iterates i in [start, end),
- * writes to out[i - start], and uses the global i for broadcast indexing
- * via bcast_index(i, in_numel, out_numel).  This makes threading correct
- * for broadcast operands without the old same-shape guard. */
 #define JIT_PARALLEL_MIN_ELEMS (1 << 16)
 
 typedef struct {
@@ -1765,9 +1572,7 @@ static void jw_run(void* fnv, float* cond, float* a, float* b, float* out, int64
 }
 
 /**
- * JIT-compile and run a single node: allocate its output, build/cache the
- * matching kernel, and dispatch it. Returns -1 for ops it cannot JIT so the
- * caller can fall back to the interpreter.
+ * JIT-compile and run one node; returns -1 for ops it cannot JIT.
  * @param backend (CMLLLVMBackend*)
  * @param node (struct IRNode*)
  * @return (int)
@@ -1778,34 +1583,21 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
 
     Tensor* out = node->output;
 
-    /* UOP_EXPAND (broadcast) produces a view whose data ALIASES the smaller
-     * source buffer (out->numel > input numel, owns_data==false).  Because
-     * out->data is already non-NULL, the allocation below is skipped and a JIT
-     * expand kernel would write out->numel elements into the small aliased
-     * buffer - a heap overflow that silently corrupts adjacent memory (JIT code
-     * is not sanitizer-instrumented).  The interpreter's UOP_EXPAND correctly
-     * allocates a fresh full-size buffer and broadcasts, so defer to it. */
     if (node->type == UOP_EXPAND)
         return cpu_execute_node(node);
 
     if (!out->data && out->numel > 0) {
-        /* Size by the actual dtype - f64/int kernels write 8 bytes/elem, not 4;
-         * sizeof(float) under-allocated and the kernel overflowed its output. */
         out->data = cml_buffer_cache_alloc(out->numel * cml_dtype_size(out->dtype));
         if (!out->data) {
             LOG_ERROR("LLVM: OOM for output tensor");
             return -1;
         }
         out->owns_data         = true;
-        out->from_buffer_cache = true; /* mirror interpreter: route free to cml_buffer_cache_free */
+        out->from_buffer_cache = true;
     }
 
     UOpType type = node->type;
 
-    /* The JIT emits typed kernels for float32 (all ops), float64 (elementwise
-     * binary/unary), and int32/int64 (a restricted elementwise set: add/sub/mul/
-     * div/max, neg/abs/square). Any other dtype/op, or mixed-dtype operands, go to
-     * the interpreter's dtype-generic path. */
     DType edt  = out->dtype;
     int f64_ok = (edt == DTYPE_FLOAT64) && (is_binary_op(type) || is_unary_op(type));
     int int_ok = (edt == DTYPE_INT32 || edt == DTYPE_INT64) &&
@@ -1818,28 +1610,24 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             return cpu_execute_node(node);
     }
 
-    /* Any operand needing a real (stretching) broadcast: these kernels index
-     * with urem over the element count and cannot express it. See
-     * jit_bcast_is_exact. */
+    for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
+        Tensor* _in = node->inputs[_i];
+        if (_in && (!_in->is_contiguous || _in->storage_offset != 0))
+            return cpu_execute_node(node);
+    }
+
     for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
         if (node->inputs[_i] && !jit_bcast_is_exact(node->inputs[_i], out))
             return cpu_execute_node(node);
     }
 
-    /* Ops that always go to the CPU interpreter (unsupported by the JIT). */
     if (type == UOP_CONV2D || type == UOP_STRIDE || type == UOP_SLICE)
         return cpu_execute_node(node);
 
-    /* Prefer BLAS for matmul when available; also defer quantized-weight matmul
-     * to the interpreter, which has the int8/GGUF dispatch (the JIT kernel would
-     * misread the int8 weight buffer as float32). */
     if (type == UOP_MATMUL) {
         if (node->num_inputs >= 2 && node->inputs[1] &&
             node->inputs[1]->quant_type != CML_QUANT_NONE)
             return cpu_execute_node(node);
-        /* Matmul with a fused epilogue (bias+activation): the JIT gemm kernel
-         * doesn't apply the epilogue, so defer to the interpreter, which runs
-         * the gemm (BLAS or naive) and then applies the epilogue in-place. */
         if (node->params)
             return cpu_execute_node(node);
         extern CMLBlasContext* get_blas_context(void);
@@ -1851,11 +1639,6 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
     if (type == UOP_FUSED_ELEMENTWISE)
         return cpu_execute_node(node);
 
-    /* ---- Gather the concrete shape signature ------------------------- *
-     * These sizes are baked into the kernel as compile-time constants, so a
-     * distinct shape gets its own specialized kernel.  The input-availability
-     * guards are hoisted here (the dispatch section below re-derives the same
-     * values); on failure we take the scalar CPU path exactly as before. */
     int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 
     if (is_binary_op(type)) {
@@ -1872,8 +1655,6 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
     } else if (is_reduction(type)) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
             return cpu_execute_node(node);
-        /* Compute the (outer, inner, count) reduction layout (global reduce is
-         * outer=inner=1, count=numel). s0=numel (global), s1/s2/s3=outer/inner/count. */
         Tensor* inp   = node->inputs[0];
         int64_t outer = 1, inner = 1, count = (int64_t)inp->numel;
         ReduceParams* rp = (ReduceParams*)node->params;
@@ -1891,8 +1672,7 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
                     outer *= (int64_t)inp->shape[d];
             }
         }
-        /* If the derived layout doesn't match the output size, fall back. */
-        if ((int64_t)out->numel != outer * inner)
+        if ((int64_t)out->numel != outer * inner || count <= 0 || inp->numel == 0)
             return cpu_execute_node(node);
         s0 = (int64_t)inp->numel;
         s1 = outer;
@@ -1903,13 +1683,13 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             return cpu_execute_node(node);
         Tensor* a = node->inputs[0];
         Tensor* b = node->inputs[1];
-        if (a->ndim < 2 || b->ndim < 2)
+        if (a->ndim < 2 || b->ndim < 2 || a->shape[a->ndim - 1] != b->shape[b->ndim - 2])
             return cpu_execute_node(node);
         s0 = (int64_t)a->shape[a->ndim - 2];
         s1 = (int64_t)b->shape[b->ndim - 1];
         s2 = (int64_t)a->shape[a->ndim - 1];
     } else if (type == UOP_FILL) {
-        s0 = 0; /* kernel is size-agnostic (loops runtime n), so one cached kernel serves all */
+        s0 = 0;
     } else if (type == UOP_WHERE) {
         if (node->num_inputs < 3 || !node->inputs[0]->data || !node->inputs[1]->data ||
             !node->inputs[2]->data)
@@ -1921,12 +1701,8 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
     } else if (type == UOP_GATHER) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
             return cpu_execute_node(node);
-        Tensor* inp = node->inputs[0];
-        Tensor* idx = node->inputs[1];
-        /* The JIT kernel implements exactly out[i] = input[i*C + idx[i]] for a 2D
-         * input [R,C], 1D indices [R], gathering the LAST dim, output [R]. Any
-         * other config (generic N-d gather, non-last dim) uses the interpreter,
-         * which also bounds-checks indices. */
+        Tensor* inp      = node->inputs[0];
+        Tensor* idx      = node->inputs[1];
         GatherParams* gp = (GatherParams*)node->params;
         int dim          = gp ? gp->dim : -1;
         if (dim < 0)
@@ -1934,12 +1710,15 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         if (inp->ndim != 2 || idx->ndim != 1 || dim != inp->ndim - 1 ||
             out->numel != (size_t)inp->shape[0] || idx->numel != (size_t)inp->shape[0])
             return cpu_execute_node(node);
+        const float* _ix = (const float*)idx->data;
+        for (size_t _k = 0; _k < idx->numel; _k++) {
+            float _v = _ix[_k];
+            if (!(_v >= 0.0f && _v < (float)inp->shape[1]) || _v != (float)(int64_t)_v)
+                return cpu_execute_node(node);
+        }
         s0 = (int64_t)out->numel;
         s1 = (int64_t)inp->shape[inp->ndim - 1];
     } else if (type == UOP_PERMUTE) {
-        /* build_permute_2d always transposes, so only take the JIT path for the
-         * real 2D transpose [1,0]. Identity and any other permute fall back to
-         * the general CPU kernel, which honors the permutation. */
         PermuteParams* _pp = (PermuteParams*)node->params;
         if (node->num_inputs < 1 || !node->inputs[0]->data || node->inputs[0]->ndim != 2 || !_pp ||
             !_pp->perm || _pp->num_dims != 2 || _pp->perm[0] != 1 || _pp->perm[1] != 0)
@@ -1956,18 +1735,16 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         return cpu_execute_node(node);
     }
 
-    /* ---- Shape-keyed kernel cache lookup ----------------------------- */
-    /* Fold the element dtype into the key so f32 and f64 kernels are distinct. */
-    uint64_t key   = shape_key(type, s0, s1, s2, s3) ^ ((uint64_t)edt * 0x9E3779B97F4A7C15ULL);
-    unsigned slot  = 0;
-    kernel_fn_t fn = cache_lookup(backend, key, &slot);
+    uint64_t key    = shape_key(type, s0, s1, s2, s3) ^ ((uint64_t)edt * 0x9E3779B97F4A7C15ULL);
+    int64_t dims[5] = {((int64_t)type << 8) | (int64_t)edt | (out->numel == 1 ? 1LL << 40 : 0), s0,
+                       s1, s2, s3};
+    unsigned slot   = 0;
+    kernel_fn_t fn  = cache_lookup(backend, key, dims, &slot);
 
     if (!fn) {
         char fn_name[64];
         snprintf(fn_name, sizeof(fn_name), "cml_k%d", backend->kernel_count++);
 
-        /* Fresh per-kernel context (see open_kernel_ctx); compile_and_lookup
-         * transfers its ownership to ORC (TSC → TSM → JIT). */
         LLVMOrcThreadSafeContextRef tsc = NULL;
         LLVMContextRef kern_ctx         = open_kernel_ctx(&tsc);
         if (!kern_ctx)
@@ -1981,9 +1758,9 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             mod = build_unary_op(kern_ctx, type, fn_name, s0, s1, edt);
         } else if (is_reduction(type)) {
             if (out->numel == 1)
-                mod = build_reduction(kern_ctx, type, fn_name, s0); /* global */
+                mod = build_reduction(kern_ctx, type, fn_name, s0);
             else
-                mod = build_reduction_axis(kern_ctx, type, fn_name, s1, s2, s3); /* per-axis */
+                mod = build_reduction_axis(kern_ctx, type, fn_name, s1, s2, s3);
         } else if (type == UOP_MATMUL) {
             mod = build_matmul_kernel(kern_ctx, fn_name, s0, s1, s2);
         } else if (type == UOP_FILL) {
@@ -2009,38 +1786,34 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         }
 
         fn = compile_and_lookup(backend, mod, tsc, fn_name);
-        /* context/tsc ownership transferred to JIT via compile_and_lookup; do not free. */
         if (!fn)
             return cpu_execute_node(node);
 
         backend->op_cache[slot].key = key;
-        backend->op_cache[slot].fn  = fn;
+        memcpy(backend->op_cache[slot].dims, dims, sizeof(dims));
+        backend->op_cache[slot].fn = fn;
         LOG_DEBUG(
             "LLVM: Compiled shape-specialized kernel op=%d shape=[%lld,%lld,%lld,%lld] ('%s')",
             type, (long long)s0, (long long)s1, (long long)s2, (long long)s3, fn_name);
     }
 
-    /* ---- Dispatch ----------------------------------------------------- */
     if (is_binary_op(type)) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
             return cpu_execute_node(node);
         jb_run((void*)fn, (float*)node->inputs[0]->data, (float*)node->inputs[1]->data,
                (float*)out->data, (int64_t)out->numel, (int64_t)node->inputs[0]->numel,
                (int64_t)node->inputs[1]->numel);
-
     } else if (is_unary_op(type)) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
             return cpu_execute_node(node);
         ju_run((void*)fn, (float*)node->inputs[0]->data, (float*)out->data, (int64_t)out->numel,
                (int64_t)node->inputs[0]->numel);
-
     } else if (is_reduction(type)) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
             return cpu_execute_node(node);
         typedef void (*rfn_t)(float*, float*, int64_t);
         ((rfn_t)(void*)fn)((float*)node->inputs[0]->data, (float*)out->data,
                            (int64_t)node->inputs[0]->numel);
-
     } else if (type == UOP_MATMUL) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
             return cpu_execute_node(node);
@@ -2048,10 +1821,6 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         Tensor* b = node->inputs[1];
         if (a->ndim < 2 || b->ndim < 2)
             return cpu_execute_node(node);
-        /* The JIT kernel computes a single [M,K]x[K,N] GEMM. Batched matmuls
-         * (out->numel != M*N, leading dims broadcast) must take the
-         * interpreter's batch-aware path instead of silently computing one
-         * wrong 2-D GEMM over the whole buffer. */
         size_t mn = (size_t)a->shape[a->ndim - 2] * (size_t)b->shape[b->ndim - 1];
         if (out->numel != mn)
             return cpu_execute_node(node);
@@ -2059,12 +1828,10 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         ((mfn_t)(void*)fn)((float*)a->data, (float*)b->data, (float*)out->data,
                            (int64_t)a->shape[a->ndim - 2], (int64_t)b->shape[b->ndim - 1],
                            (int64_t)a->shape[a->ndim - 1]);
-
     } else if (type == UOP_FILL) {
         FillParams* p = (FillParams*)node->params;
         float fv      = p ? p->value : 0.0f;
         jv_run((void*)fn, (float*)out->data, (int64_t)out->numel, fv);
-
     } else if (type == UOP_WHERE) {
         if (node->num_inputs < 3 || !node->inputs[0]->data || !node->inputs[1]->data ||
             !node->inputs[2]->data)
@@ -2073,7 +1840,6 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
                (float*)node->inputs[2]->data, (float*)out->data, (int64_t)out->numel,
                (int64_t)node->inputs[0]->numel, (int64_t)node->inputs[1]->numel,
                (int64_t)node->inputs[2]->numel);
-
     } else if (type == UOP_GATHER) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
             return cpu_execute_node(node);
@@ -2083,7 +1849,6 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         typedef void (*gfn_t)(float*, float*, float*, int64_t, int64_t);
         ((gfn_t)(void*)fn)((float*)inp->data, (float*)node->inputs[1]->data, (float*)out->data,
                            (int64_t)out->numel, (int64_t)inp->shape[inp->ndim - 1]);
-
     } else if (type == UOP_PERMUTE) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
             return cpu_execute_node(node);
@@ -2091,7 +1856,6 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         typedef void (*pfn_t)(float*, float*, int64_t, int64_t);
         ((pfn_t)(void*)fn)((float*)inp->data, (float*)out->data, (int64_t)inp->shape[0],
                            (int64_t)inp->shape[1]);
-
     } else if (type == UOP_RESHAPE || type == UOP_EXPAND) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
             return cpu_execute_node(node);
@@ -2105,9 +1869,6 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
     return 0;
 }
 
-/* -------------------------------------------------------------------------
- * Public graph execution
- * ---------------------------------------------------------------------- */
 /**
  * Execute a single node via the JIT (falls back to the interpreter internally
  * for unsupported ops / shapes). Public entry for the default execution path.
@@ -2134,7 +1895,11 @@ int cml_llvm_execute(CMLLLVMBackend* backend, CMLGraph_t ir) {
     while (node) {
         if (!node->is_executed) {
             if (llvm_execute_node(backend, node) != 0) {
-                cpu_execute_node(node);
+                if (cpu_execute_node(node) != 0) {
+                    LOG_ERROR("LLVM: node %s failed on JIT and interpreter",
+                              uop_type_to_string(node->type));
+                    return -1;
+                }
                 node->is_executed = true;
                 if (node->output)
                     node->output->is_executed = true;
@@ -2160,7 +1925,11 @@ int cml_llvm_execute_up_to(CMLLLVMBackend* backend, CMLGraph_t ir, struct IRNode
     while (node) {
         if (!node->is_executed) {
             if (llvm_execute_node(backend, node) != 0) {
-                cpu_execute_node(node);
+                if (cpu_execute_node(node) != 0) {
+                    LOG_ERROR("LLVM: node %s failed on JIT and interpreter",
+                              uop_type_to_string(node->type));
+                    return -1;
+                }
                 node->is_executed = true;
                 if (node->output)
                     node->output->is_executed = true;
@@ -2173,4 +1942,4 @@ int cml_llvm_execute_up_to(CMLLLVMBackend* backend, CMLGraph_t ir, struct IRNode
     return 0;
 }
 
-#endif /* CML_HAS_LLVM_BACKEND */
+#endif

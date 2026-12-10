@@ -1,6 +1,7 @@
 #include "ops/ir/gpu/wmma.h"
 #include "core/logging.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +32,6 @@ bool cml_wmma_available(void) {
     if (!backend || !backend->initialized) {
         return false;
     }
-    /* WMMA requires SM >= 7.0 (Volta) */
     int major = backend->compute_capability_major;
     int minor = backend->compute_capability_minor;
     return (major > 7) || (major == 7 && minor >= 0);
@@ -54,15 +54,6 @@ int cml_wmma_select_config(int M, int N, int K, WMMAConfig* config) {
 
     memset(config, 0, sizeof(WMMAConfig));
 
-    /*
-     * WMMA fragment sizes (for fp16 inputs, fp32 accumulator):
-     *   M16N16K16   -- default, well-balanced
-     *   M32N8K16    -- tall-thin output tiles
-     *   M8N32K16    -- wide-short output tiles
-     *
-     * Heuristic: prefer M16N16K16 unless the problem shape strongly
-     * favours one of the rectangular variants.
-     */
     if (M >= 16 && N >= 16) {
         config->fragment = WMMA_M16N16K16;
         config->M        = 16;
@@ -79,16 +70,10 @@ int cml_wmma_select_config(int M, int N, int K, WMMAConfig* config) {
         config->N        = 32;
         config->K        = 16;
     } else {
-        /* Problem too small for WMMA -- fall back */
         LOG_DEBUG("WMMA: Problem dimensions %dx%dx%d too small", M, N, K);
         return -1;
     }
 
-    /* Compute warp-level tiling.
-     * We assign one warp per output tile of size (config->M x config->N).
-     * block_m/n are the number of tiles along M/N covered by one thread
-     * block; block_k is the K-dimension tile size.
-     */
     config->warp_m  = 1;
     config->warp_n  = 1;
     config->block_m = config->M * config->warp_m;
@@ -98,7 +83,7 @@ int cml_wmma_select_config(int M, int N, int K, WMMAConfig* config) {
     LOG_DEBUG("WMMA config: fragment=%dx%dx%d  block=%dx%dx%d", config->M, config->N, config->K,
               config->block_m, config->block_n, config->block_k);
 
-    (void)K; /* K only used for logging / future heuristics */
+    (void)K;
     return 0;
 }
 
@@ -121,14 +106,17 @@ static void src_appendf(char** buf, size_t* cap, size_t* len, const char* fmt, .
     if (needed < 0)
         return;
 
-    while (*len + (size_t)needed + 1 > *cap) {
-        *cap *= 2;
-        char* tmp = (char*)cml_realloc(*buf, *cap);
+    if (*len + (size_t)needed + 1 > *cap) {
+        size_t new_cap = *cap;
+        while (*len + (size_t)needed + 1 > new_cap)
+            new_cap *= 2;
+        char* tmp = (char*)cml_realloc(*buf, new_cap);
         if (!tmp) {
             LOG_ERROR("wmma: realloc failed");
             return;
         }
         *buf = tmp;
+        *cap = new_cap;
     }
 
     va_start(ap, fmt);
@@ -266,6 +254,11 @@ int cml_wmma_matmul(const void* A, const void* B, void* C, int M, int N, int K) 
         LOG_WARNING("WMMA config selection failed for %dx%dx%d", M, N, K);
         return -1;
     }
+    if (M % config.M != 0 || N % config.N != 0 || K % config.K != 0) {
+        LOG_WARNING("WMMA: %dx%dx%d is not a multiple of the %dx%dx%d fragment", M, N, K, config.M,
+                    config.N, config.K);
+        return -1;
+    }
 
     char* kernel_src = cml_wmma_generate_kernel(&config, M, N, K);
     if (!kernel_src) {
@@ -281,16 +274,12 @@ int cml_wmma_matmul(const void* A, const void* B, void* C, int M, int N, int K) 
         return -1;
     }
 
-    /* Calculate launch configuration.
-     * One warp (32 threads) per output tile.
-     * Total warps needed = ceil(M/frag_m) * ceil(N/frag_n)
-     */
     int tiles_m       = (M + config.M - 1) / config.M;
     int tiles_n       = (N + config.N - 1) / config.N;
     int total_warps   = tiles_m * tiles_n;
     int total_threads = total_warps * 32;
 
-    int block_size = 256; /* must be multiple of 32 */
+    int block_size = 256;
     int grid_size  = (total_threads + block_size - 1) / block_size;
 
     cml_cuda_kernel_set_launch_config(kernel, grid_size, 1, 1, block_size, 1, 1);
@@ -310,7 +299,7 @@ int cml_wmma_matmul(const void* A, const void* B, void* C, int M, int N, int K) 
     return result;
 }
 
-#else /* !CML_HAS_CUDA */
+#else
 
 /**
  * Stub when CUDA is unavailable: WMMA never supported.
@@ -370,4 +359,4 @@ int cml_wmma_matmul(const void* A, const void* B, void* C, int M, int N, int K) 
     return -1;
 }
 
-#endif /* CML_HAS_CUDA */
+#endif

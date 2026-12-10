@@ -14,7 +14,6 @@
 #define SQTT_BUFFER_SIZE (4 * 1024 * 1024)
 #define KFD_IOCTL_BASE 'K'
 
-/* KFD performance counter ioctl (simplified) */
 #define KFD_IOC_GET_PERF_COUNTER _IOWR(KFD_IOCTL_BASE, 0x20, struct kfd_perf_counter_request)
 
 struct kfd_perf_counter_request {
@@ -23,7 +22,6 @@ struct kfd_perf_counter_request {
     uint64_t value;
 };
 
-/* SQTT (Shader Queue Thread Trace) ioctl structures */
 #define KFD_IOC_SQTT_START _IOW(KFD_IOCTL_BASE, 0x30, struct kfd_sqtt_request)
 #define KFD_IOC_SQTT_STOP _IOW(KFD_IOCTL_BASE, 0x31, struct kfd_sqtt_request)
 #define KFD_IOC_SQTT_READ _IOWR(KFD_IOCTL_BASE, 0x32, struct kfd_sqtt_request)
@@ -60,26 +58,26 @@ static int profile_ensure_capacity(CMLAMDProfile* prof) {
         new_cap = PROFILE_INITIAL_CAPACITY;
 
     uint64_t* ts = cml_realloc(prof->timestamps, (size_t)new_cap * sizeof(uint64_t));
-    uint32_t* wc = cml_realloc(prof->wave_counts, (size_t)new_cap * sizeof(uint32_t));
-    uint64_t* bc = cml_realloc(prof->busy_cycles, (size_t)new_cap * sizeof(uint64_t));
-    uint64_t* mr = cml_realloc(prof->mem_reads, (size_t)new_cap * sizeof(uint64_t));
-    uint64_t* mw = cml_realloc(prof->mem_writes, (size_t)new_cap * sizeof(uint64_t));
-
-    if (!ts || !wc || !bc || !mr || !mw) {
-        cml_free(ts);
-        cml_free(wc);
-        cml_free(bc);
-        cml_free(mr);
-        cml_free(mw);
+    if (!ts)
         return -1;
-    }
-
-    prof->timestamps  = ts;
+    prof->timestamps = ts;
+    uint32_t* wc     = cml_realloc(prof->wave_counts, (size_t)new_cap * sizeof(uint32_t));
+    if (!wc)
+        return -1;
     prof->wave_counts = wc;
+    uint64_t* bc      = cml_realloc(prof->busy_cycles, (size_t)new_cap * sizeof(uint64_t));
+    if (!bc)
+        return -1;
     prof->busy_cycles = bc;
-    prof->mem_reads   = mr;
-    prof->mem_writes  = mw;
-    prof->capacity    = new_cap;
+    uint64_t* mr      = cml_realloc(prof->mem_reads, (size_t)new_cap * sizeof(uint64_t));
+    if (!mr)
+        return -1;
+    prof->mem_reads = mr;
+    uint64_t* mw    = cml_realloc(prof->mem_writes, (size_t)new_cap * sizeof(uint64_t));
+    if (!mw)
+        return -1;
+    prof->mem_writes = mw;
+    prof->capacity   = new_cap;
     return 0;
 }
 
@@ -126,7 +124,6 @@ int cml_amd_profile_start(CMLAMDProfile* prof, CMLAMDriver* drv) {
     prof->timestamps[0] = get_timestamp_ns();
     prof->num_entries   = 1;
 
-    /* Read initial PMC values for baseline */
     uint64_t busy = 0, mem_r = 0, mem_w = 0;
     cml_amd_pmc_read(drv, 0x04, &busy);
     cml_amd_pmc_read(drv, 0x0A, &mem_r);
@@ -202,7 +199,6 @@ int cml_amd_pmc_read(CMLAMDriver* drv, uint32_t counter_id, uint64_t* value) {
 
     *value = 0;
 
-    /* Try debugfs first: /sys/kernel/debug/dri/0/amdgpu_pm_info */
     FILE* fp = fopen("/sys/kernel/debug/dri/0/amdgpu_pm_info", "r");
     if (fp) {
         char line[256];
@@ -228,7 +224,6 @@ int cml_amd_pmc_read(CMLAMDriver* drv, uint32_t counter_id, uint64_t* value) {
         return 0;
     }
 
-    /* Fallback: KFD perf counter ioctl */
     if (drv->fd_kfd >= 0) {
         struct kfd_perf_counter_request req = {
             .gpu_id = drv->gpu_id, .counter_id = counter_id, .value = 0};
@@ -279,9 +274,6 @@ CMLAMDSQTTTrace* cml_amd_sqtt_capture(CMLAMDriver* drv, int num_dispatches) {
         return trace;
     }
 
-    /* Wait for dispatches to complete - in practice the caller runs
-     * kernel launches between start and stop. Here we just issue stop. */
-
     struct kfd_sqtt_request stop_req = {
         .gpu_id = drv->gpu_id, .buffer_addr = 0, .buffer_size = 0, .num_dispatches = 0, .flags = 0};
 
@@ -294,7 +286,8 @@ CMLAMDSQTTTrace* cml_amd_sqtt_capture(CMLAMDriver* drv, int num_dispatches) {
                                         .flags          = 0};
 
     if (ioctl(drv->fd_kfd, KFD_IOC_SQTT_READ, &read_req) == 0) {
-        trace->size      = (size_t)read_req.buffer_size;
+        if (read_req.buffer_size < (uint64_t)trace->size)
+            trace->size = (size_t)read_req.buffer_size;
         trace->num_waves = (int)read_req.num_dispatches;
     }
 

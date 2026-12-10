@@ -29,11 +29,13 @@ static void buf_appendf(char** buf, size_t* cap, size_t* len,
 
     if (needed < 0) return;
 
-    while (*len + (size_t)needed + 1 > *cap) {
-        *cap *= 2;
-        char* tmp = (char*)realloc(*buf, *cap);
+    if (*len + (size_t)needed + 1 > *cap) {
+        size_t ncap = *cap;
+        while (*len + (size_t)needed + 1 > ncap) ncap *= 2;
+        char* tmp = (char*)realloc(*buf, ncap);
         if (!tmp) { LOG_ERROR("metal_codegen: realloc failed"); return; }
         *buf = tmp;
+        *cap = ncap;
     }
 
     va_start(ap, fmt);
@@ -98,7 +100,7 @@ char* cml_metal_generate_msl(struct IRNode* node) {
             "    uint idx [[thread_position_in_grid]]\n"
             ") {\n"
             "    if (idx >= n) return;\n"
-            "    float x = a[idx]; out[idx] = x > 0.0f ? x : 0.0f;\n"
+            "    float x = a[idx]; out[idx] = x < 0.0f ? 0.0f : x;\n"
             "}\n");
         return buf;
     }
@@ -141,7 +143,7 @@ char* cml_metal_generate_msl(struct IRNode* node) {
             ") {\n"
             "    if (idx >= n) return;\n"
             "    float x = a[idx];\n"
-            "    out[idx] = min(max(x, 0.0f), 6.0f);\n"
+            "    out[idx] = isnan(x) ? x : min(max(x, 0.0f), 6.0f);\n"
             "}\n");
         return buf;
     }
@@ -170,7 +172,7 @@ char* cml_metal_generate_msl(struct IRNode* node) {
             "    uint idx [[thread_position_in_grid]]\n"
             ") {\n"
             "    if (idx >= n) return;\n"
-            "    float scale = 1.0507f, alpha = 1.67326f;\n"
+            "    float scale = 1.0507009873554805f, alpha = 1.6732632423543772f;\n"
             "    float x = a[idx];\n"
             "    out[idx] = scale * (x > 0.0f ? x : alpha * (exp(x) - 1.0f));\n"
             "}\n");
@@ -202,7 +204,7 @@ char* cml_metal_generate_msl(struct IRNode* node) {
             ") {\n"
             "    if (idx >= n) return;\n"
             "    float x = a[idx];\n"
-            "    out[idx] = x * tanh(log(1.0f + exp(x)));\n"
+            "    out[idx] = x * tanh(max(x, 0.0f) + log(1.0f + exp(-fabs(x))));\n"
             "}\n");
         return buf;
     }
@@ -232,7 +234,8 @@ char* cml_metal_generate_msl(struct IRNode* node) {
             "    uint idx [[thread_position_in_grid]]\n"
             ") {\n"
             "    if (idx >= n) return;\n"
-            "    out[idx] = max(a[idx], b[idx]);\n"
+            "    float x = a[idx], y = b[idx];\n"
+            "    out[idx] = (x != x || y != y) ? x + y : (x > y ? x : y);\n"
             "}\n");
         return buf;
     }
@@ -319,7 +322,8 @@ char* cml_metal_generate_msl(struct IRNode* node) {
             "    shmem[lid] = (i < n) ? in[i] : -INFINITY;\n"
             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
             "    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-            "        if (lid < s) shmem[lid] = max(shmem[lid], shmem[lid + s]);\n"
+            "        if (lid < s) { float x = shmem[lid], y = shmem[lid + s];\n"
+            "            shmem[lid] = (x != x || y != y) ? x + y : (x > y ? x : y); }\n"
             "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
             "    }\n"
             "    if (lid == 0) out[gid] = shmem[0];\n"
@@ -364,7 +368,8 @@ char* cml_metal_generate_msl(struct IRNode* node) {
             "    shmem[lid] = (i < n) ? in[i] : INFINITY;\n"
             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
             "    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-            "        if (lid < s) shmem[lid] = min(shmem[lid], shmem[lid + s]);\n"
+            "        if (lid < s) { float x = shmem[lid], y = shmem[lid + s];\n"
+            "            shmem[lid] = (x != x || y != y) ? x + y : (x < y ? x : y); }\n"
             "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
             "    }\n"
             "    if (lid == 0) out[gid] = shmem[0];\n"
@@ -502,57 +507,55 @@ static void mtl_dyn_cache_insert(CMLMetalBackend* b, int uop_type, void* pso) {
 typedef struct {
     Tensor* tensor;
     void*   gpu_buf;  /* borrowed from backend buffer cache */
+    bool    dirty;
 } NodeBufEntry;
 
+typedef struct {
+    NodeBufEntry* e;
+    int n;
+    int cap;
+} LiveSet;
 
-static void* ensure_gpu(CMLMetalBackend* b,
-                         Tensor* t,
-                         NodeBufEntry* live, int* n_live) {
-    if (!t || !t->data) return NULL;
-    size_t bytes = t->numel * sizeof(float); /* only float32 supported on Metal */
-
-    for (int i = 0; i < *n_live; i++) {
-        if (live[i].tensor == t) return live[i].gpu_buf;
-    }
-
-    bool is_input = (t->ir_node == NULL);
-    void* gpu_buf = cml_metal_get_or_upload_buffer(b, t->data, bytes, is_input);
-
-    if (gpu_buf && *n_live < 512) {
-        live[*n_live].tensor  = t;
-        live[*n_live].gpu_buf = gpu_buf;
-        (*n_live)++;
-    }
-    return gpu_buf;
-}
-
-static void* alloc_output(CMLMetalBackend* b,
-                           Tensor* t,
-                           NodeBufEntry* live, int* n_live) {
-    if (!t) return NULL;
-    size_t bytes = t->numel * sizeof(float);
-
-    void* gpu_buf = cml_metal_alloc_output_buffer(b, (void*)t, bytes);
-    if (gpu_buf && *n_live < 512) {
-        live[*n_live].tensor  = t;
-        live[*n_live].gpu_buf = gpu_buf;
-        (*n_live)++;
-    }
-    return gpu_buf;
-}
-
-static void* find_gpu(NodeBufEntry* live, int n_live, Tensor* t) {
-    for (int i = 0; i < n_live; i++) {
-        if (live[i].tensor == t) return live[i].gpu_buf;
+static NodeBufEntry* find_gpu(LiveSet* l, Tensor* t) {
+    for (int i = 0; i < l->n; i++) {
+        if (l->e[i].tensor == t) return &l->e[i];
     }
     return NULL;
 }
 
-static int download_tensor(CMLMetalBackend* b,
-                            Tensor* t,
-                            NodeBufEntry* live, int n_live) {
-    void* gpu_buf = find_gpu(live, n_live, t);
-    if (!gpu_buf) return -1;
+/** Record or replace the GPU buffer bound to a tensor. @param l LiveSet* @param t Tensor* @param gpu_buf void* @param dirty bool @return bool */
+static bool live_put(LiveSet* l, Tensor* t, void* gpu_buf, bool dirty) {
+    NodeBufEntry* e = find_gpu(l, t);
+    if (!e) {
+        if (l->n >= l->cap) {
+            int ncap = l->cap * 2;
+            NodeBufEntry* tmp = (NodeBufEntry*)realloc(l->e, (size_t)ncap * sizeof(NodeBufEntry));
+            if (!tmp) return false;
+            l->e   = tmp;
+            l->cap = ncap;
+        }
+        e = &l->e[l->n++];
+        e->tensor = t;
+    }
+    e->gpu_buf = gpu_buf;
+    e->dirty   = dirty;
+    return true;
+}
+
+static void* ensure_gpu(CMLMetalBackend* b, Tensor* t, LiveSet* live) {
+    if (!t) return NULL;
+    NodeBufEntry* e = find_gpu(live, t);
+    if (e) return e->gpu_buf;
+    if (!t->data) return NULL;
+    size_t bytes = t->numel * sizeof(float); /* only float32 supported on Metal */
+
+    bool is_input = (t->ir_node == NULL);
+    void* gpu_buf = cml_metal_get_or_upload_buffer(b, t->data, bytes, is_input);
+    if (!gpu_buf || !live_put(live, t, gpu_buf, false)) return NULL;
+    return gpu_buf;
+}
+
+static int download_tensor(CMLMetalBackend* b, Tensor* t, NodeBufEntry* e) {
     size_t bytes = t->numel * sizeof(float);
     if (!t->data) {
         /* cml_malloc, not malloc: tensor_free releases owned data with
@@ -562,7 +565,35 @@ static int download_tensor(CMLMetalBackend* b,
         if (!t->data) return -1;
         t->owns_data = true;
     }
-    return cml_metal_download_buffer(b, gpu_buf, t->data, bytes);
+    if (cml_metal_download_buffer(b, e->gpu_buf, t->data, bytes) != 0) return -1;
+    e->dirty = false;
+    return 0;
+}
+
+/** Copy GPU-produced inputs of a node back to host memory before CPU execution. @param b CMLMetalBackend* @param node IRNode* @param live LiveSet* @return void */
+static void sync_inputs_to_host(CMLMetalBackend* b, struct IRNode* node, LiveSet* live) {
+    for (int i = 0; i < node->num_inputs; i++) {
+        Tensor* inp = node->inputs[i];
+        if (!inp) continue;
+        NodeBufEntry* e = find_gpu(live, inp);
+        if (e && e->dirty) download_tensor(b, inp, e);
+    }
+}
+
+/** True if a tensor can be bound as a dense float32 Metal buffer. @param t Tensor* @return bool */
+static bool mtl_tensor_ok(Tensor* t) {
+    return t && t->dtype == DTYPE_FLOAT32 && t->quant_type == CML_QUANT_NONE &&
+           t->is_contiguous && t->storage_offset == 0;
+}
+
+/** True if another node in the graph reads tensor t. @param graph CMLGraph_t @param t Tensor* @param except IRNode* @return bool */
+static bool mtl_used_elsewhere(CMLGraph_t graph, Tensor* t, struct IRNode* except) {
+    for (struct IRNode* n = graph->head; n; n = n->next) {
+        if (n == except) continue;
+        for (int i = 0; i < n->num_inputs; i++)
+            if (n->inputs[i] == t) return true;
+    }
+    return false;
 }
 
 static int exec_reduce(CMLMetalBackend* b,
@@ -572,61 +603,45 @@ static int exec_reduce(CMLMetalBackend* b,
                         void* buf_out,
                         size_t n,
                         bool is_mean) {
-    if (!pso) return -1;
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-value"
+    (void)b;
+    if (!pso || n == 0 || n > UINT32_MAX) return -1;
 
     @autoreleasepool {
         id<MTLCommandQueue>           queue    = (__bridge id<MTLCommandQueue>)cmd_queue;
         id<MTLComputePipelineState>   pipeline = (__bridge id<MTLComputePipelineState>)pso;
         id<MTLBuffer>                 mbuf_in  = (__bridge id<MTLBuffer>)buf_in;
         id<MTLBuffer>                 mbuf_out = (__bridge id<MTLBuffer>)buf_out;
-
-        NSUInteger lsize = REDUCE_WG;
-        while (lsize > n) lsize >>= 1;
-        if (lsize < 1) lsize = 1;
-
-        NSUInteger num_groups = (n + lsize - 1) / lsize;
+        id<MTLDevice>                 device   = [queue device];
 
         id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+        if (!cmdBuf || !enc) return -1;
         [enc setComputePipelineState:pipeline];
 
-        if (num_groups == 1) {
-            uint32_t un = (uint32_t)n;
-            [enc setBuffer:mbuf_in  offset:0 atIndex:0];
-            [enc setBuffer:mbuf_out offset:0 atIndex:1];
-            [enc setBytes:&un length:sizeof(un) atIndex:2];
-            [enc setThreadgroupMemoryLength:lsize * sizeof(float) atIndex:0];
-            MTLSize gs = MTLSizeMake(num_groups, 1, 1);
-            MTLSize ls = MTLSizeMake(lsize, 1, 1);
-            [enc dispatchThreadgroups:gs threadsPerThreadgroup:ls];
-        } else {
-            id<MTLDevice> device = [queue device];
-            id<MTLBuffer> tmp = [device newBufferWithLength:num_groups * sizeof(float)
-                                                    options:MTLResourceStorageModeShared];
-            uint32_t un = (uint32_t)n;
-            [enc setBuffer:mbuf_in offset:0 atIndex:0];
-            [enc setBuffer:tmp     offset:0 atIndex:1];
-            [enc setBytes:&un length:sizeof(un) atIndex:2];
-            [enc setThreadgroupMemoryLength:lsize * sizeof(float) atIndex:0];
-            MTLSize gs1 = MTLSizeMake(num_groups, 1, 1);
-            MTLSize ls1 = MTLSizeMake(lsize, 1, 1);
-            [enc dispatchThreadgroups:gs1 threadsPerThreadgroup:ls1];
+        id<MTLBuffer> cur = mbuf_in;
+        size_t cur_n = n;
+        do {
+            NSUInteger lsize = REDUCE_WG;
+            while (lsize > cur_n) lsize >>= 1;
+            if (lsize < 1) lsize = 1;
+            NSUInteger groups = (cur_n + lsize - 1) / lsize;
 
-            NSUInteger lsize2 = lsize;
-            while (lsize2 > num_groups) lsize2 >>= 1;
-            if (lsize2 < 1) lsize2 = 1;
-            uint32_t n2 = (uint32_t)num_groups;
-            [enc setBuffer:tmp      offset:0 atIndex:0];
-            [enc setBuffer:mbuf_out offset:0 atIndex:1];
-            [enc setBytes:&n2 length:sizeof(n2) atIndex:2];
-            [enc setThreadgroupMemoryLength:lsize2 * sizeof(float) atIndex:0];
-            MTLSize gs2 = MTLSizeMake(1, 1, 1);
-            MTLSize ls2 = MTLSizeMake(lsize2, 1, 1);
-            [enc dispatchThreadgroups:gs2 threadsPerThreadgroup:ls2];
-        }
+            id<MTLBuffer> dst = mbuf_out;
+            if (groups > 1) {
+                dst = [device newBufferWithLength:groups * sizeof(float)
+                                          options:MTLResourceStorageModeShared];
+                if (!dst) { [enc endEncoding]; return -1; }
+            }
+            uint32_t un = (uint32_t)cur_n;
+            [enc setBuffer:cur offset:0 atIndex:0];
+            [enc setBuffer:dst offset:0 atIndex:1];
+            [enc setBytes:&un length:sizeof(un) atIndex:2];
+            [enc setThreadgroupMemoryLength:lsize * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(lsize, 1, 1)];
+            cur   = dst;
+            cur_n = groups;
+        } while (cur_n > 1);
 
         [enc endEncoding];
         [cmdBuf commit];
@@ -634,7 +649,7 @@ static int exec_reduce(CMLMetalBackend* b,
 
         if ([cmdBuf error]) return -1;
 
-        if (is_mean && n > 0) {
+        if (is_mean) {
             float result;
             memcpy(&result, [mbuf_out contents], sizeof(float));
             result /= (float)n;
@@ -642,7 +657,6 @@ static int exec_reduce(CMLMetalBackend* b,
         }
     }
 
-#pragma clang diagnostic pop
     return 0;
 }
 
@@ -661,12 +675,47 @@ static bool is_gpu_supported(UOpType type) {
     case UOP_RELU6: case UOP_ELU: case UOP_SELU: case UOP_SILU:
     case UOP_MISH: case UOP_HARDSWISH:
     case UOP_SUM: case UOP_MAX_REDUCE: case UOP_MIN_REDUCE: case UOP_MEAN:
-    case UOP_FILL: case UOP_MAX: case UOP_WHERE: case UOP_GATHER:
-    case UOP_CONV2D: case UOP_PROD:
+    case UOP_FILL: case UOP_MAX: case UOP_WHERE:
+    case UOP_PROD:
         return true;
     default:
         return false;
     }
+}
+
+static bool is_full_reduce(UOpType type) {
+    return type == UOP_SUM || type == UOP_MEAN || type == UOP_MAX_REDUCE ||
+           type == UOP_MIN_REDUCE || type == UOP_PROD;
+}
+
+/** True if the Metal kernels support this node's operands and shapes. @param node IRNode* @return bool */
+static bool mtl_node_eligible(struct IRNode* node) {
+    Tensor* out = node->output;
+    if (out->dtype != DTYPE_FLOAT32 || node->num_inputs > 8) return false;
+    for (int i = 0; i < node->num_inputs; i++)
+        if (!mtl_tensor_ok(node->inputs[i])) return false;
+
+    if (node->type == UOP_MATMUL) {
+        if (node->num_inputs != 2) return false;
+        Tensor* a = node->inputs[0];
+        Tensor* bt = node->inputs[1];
+        return a->ndim == 2 && bt->ndim == 2 && out->ndim == 2 &&
+               a->shape[1] == bt->shape[0] && out->shape[0] == a->shape[0] &&
+               out->shape[1] == bt->shape[1];
+    }
+    if (is_full_reduce(node->type))
+        return node->num_inputs == 1 && out->numel == 1 && node->inputs[0]->numel > 0;
+    if (node->type == UOP_FILL) return node->num_inputs == 0;
+    if (node->type == UOP_ELU) {
+        ClampParams* cp = (ClampParams*)node->params;
+        if (cp && cp->min_val != 1.0f) return false;
+    }
+    int want = (node->type == UOP_WHERE) ? 3 : (cml_cstyle_binary_expr(node->type) ||
+                                                node->type == UOP_MAX) ? 2 : 1;
+    if (node->num_inputs != want) return false;
+    for (int i = 0; i < node->num_inputs; i++)
+        if (node->inputs[i]->numel != out->numel) return false;
+    return true;
 }
 
 
@@ -680,18 +729,10 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
         return -1;
     }
 
-    int    n_live = 0;
-    int    live_cap = 512;
-    NodeBufEntry* live = (NodeBufEntry*)calloc((size_t)live_cap, sizeof(NodeBufEntry));
-    if (!live) return -1;
-
-#define LIVE_GROW() \
-    do { if (n_live >= live_cap) { \
-        live_cap *= 2; \
-        NodeBufEntry* tmp2 = (NodeBufEntry*)realloc(live, (size_t)live_cap * sizeof(NodeBufEntry)); \
-        if (!tmp2) { free(live); return -1; } \
-        live = tmp2; \
-    } } while (0)
+    LiveSet live_set = { NULL, 0, 512 };
+    live_set.e = (NodeBufEntry*)calloc((size_t)live_set.cap, sizeof(NodeBufEntry));
+    if (!live_set.e) return -1;
+    LiveSet* live = &live_set;
 
     struct IRNode* node = graph->head;
 
@@ -708,13 +749,7 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
         Tensor* out = node->output;
 
         if (is_view_op(node->type)) {
-            for (int i = 0; i < node->num_inputs; i++) {
-                Tensor* inp = node->inputs[i];
-                if (inp && !inp->data) {
-                    void* gbuf = find_gpu(live, n_live, inp);
-                    if (gbuf) download_tensor(backend, inp, live, n_live);
-                }
-            }
+            sync_inputs_to_host(backend, node, live);
             cpu_execute_node(node);
             node->is_executed = true;
             out->is_executed  = true;
@@ -722,105 +757,85 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
             continue;
         }
 
-        if (!is_gpu_supported(node->type)) {
-            LOG_WARNING("Metal: unsupported op %d, falling back to CPU", (int)node->type);
-            for (int i = 0; i < node->num_inputs; i++) {
-                Tensor* inp = node->inputs[i];
-                if (inp && !inp->data) {
-                    void* gbuf = find_gpu(live, n_live, inp);
-                    if (gbuf) download_tensor(backend, inp, live, n_live);
-                }
-            }
-            cpu_execute_node(node);
-            node->is_executed = true;
-            out->is_executed  = true;
-            if (out->data && out->numel > 0) {
-                size_t bytes = out->numel * sizeof(float);
-                void* gbuf = cml_metal_get_or_upload_buffer(backend, out->data, bytes, false);
-                if (gbuf) {
-                    LIVE_GROW();
-                    live[n_live].tensor  = out;
-                    live[n_live].gpu_buf = gbuf;
-                    n_live++;
-                }
-            }
-            node = node->next;
-            continue;
+        if (!is_gpu_supported(node->type) || !mtl_node_eligible(node)) {
+            if (!is_gpu_supported(node->type))
+                LOG_WARNING("Metal: unsupported op %d, falling back to CPU", (int)node->type);
+            goto cpu_fallback;
         }
 
-        if (node->type == UOP_MATMUL && backend->k_matmul_fused_bias_relu &&
-            node->num_inputs >= 2 && node->inputs[0] && node->inputs[1]) {
+        if (node->type == UOP_MATMUL && backend->k_matmul_fused_bias_relu) {
             struct IRNode* add_n  = node->next;
             struct IRNode* relu_n = add_n ? add_n->next : NULL;
+            Tensor* mm_out = out;
 
-            if (add_n && relu_n &&
+            if (add_n && relu_n && add_n->output && relu_n->output &&
                 add_n->type  == UOP_ADD  && !add_n->is_executed &&
                 relu_n->type == UOP_RELU && !relu_n->is_executed &&
                 add_n->num_inputs == 2 && relu_n->num_inputs == 1 &&
-                relu_n->output) {
+                (add_n->inputs[0] == mm_out || add_n->inputs[1] == mm_out) &&
+                relu_n->inputs[0] == add_n->output &&
+                add_n->output->numel == mm_out->numel &&
+                relu_n->output->numel == mm_out->numel &&
+                relu_n->output->dtype == DTYPE_FLOAT32 &&
+                !mtl_used_elsewhere(graph, mm_out, add_n) &&
+                !mtl_used_elsewhere(graph, add_n->output, relu_n)) {
 
-                Tensor* mm_out    = out;
                 Tensor* bias_t    = (add_n->inputs[0] == mm_out) ? add_n->inputs[1]
                                                                   : add_n->inputs[0];
                 Tensor* final_out = relu_n->output;
                 Tensor* ta = node->inputs[0], *tb = node->inputs[1];
+                int fM = mm_out->shape[0], fN = mm_out->shape[1];
+                int fK = ta->shape[1];
 
-                if (mm_out && mm_out->ndim == 2 && bias_t && ta && ta->ndim >= 2) {
-                    int fM = mm_out->shape[0], fN = mm_out->shape[1];
-                    int fK = ta->shape[ta->ndim - 1];
+                if (mtl_tensor_ok(bias_t) && bias_t->ndim >= 1 &&
+                    bias_t->shape[bias_t->ndim - 1] == fN && (int)bias_t->numel == fN &&
+                    (fM % OPT_TILE) == 0 && (fN % OPT_TILE) == 0 && (fK % OPT_TSK) == 0 &&
+                    fM > 0 && fN > 0 && fK > 0) {
 
-                    if ((fM % OPT_TILE) == 0 && (fN % OPT_TILE) == 0 &&
-                        (fK % OPT_TSK)  == 0 && (int)bias_t->numel == fN) {
+                    void* ba    = ensure_gpu(backend, ta,     live);
+                    void* bb2   = ensure_gpu(backend, tb,     live);
+                    void* bbias = ensure_gpu(backend, bias_t, live);
+                    size_t final_bytes = final_out->numel * sizeof(float);
+                    void* bfinal = (ba && bb2 && bbias)
+                                       ? cml_metal_alloc_output_buffer(backend, (void*)final_out,
+                                                                       final_bytes)
+                                       : NULL;
+                    if (bfinal) {
+                        bool ok = false;
+                        @autoreleasepool {
+                            id<MTLCommandQueue> queue =
+                                (__bridge id<MTLCommandQueue>)backend->command_queue;
+                            id<MTLComputePipelineState> pso =
+                                (__bridge id<MTLComputePipelineState>)backend->k_matmul_fused_bias_relu;
 
-                        void* ba    = ensure_gpu(backend, ta,     live, &n_live);
-                        void* bb2   = ensure_gpu(backend, tb,     live, &n_live);
-                        void* bbias = ensure_gpu(backend, bias_t, live, &n_live);
-                        size_t final_bytes = final_out->numel * sizeof(float);
-                        void* bfinal = cml_metal_alloc_output_buffer(backend,
-                                                                      (void*)final_out,
-                                                                      final_bytes);
-                        if (ba && bb2 && bbias && bfinal) {
-                            @autoreleasepool {
-                                id<MTLCommandQueue> queue =
-                                    (__bridge id<MTLCommandQueue>)backend->command_queue;
-                                id<MTLComputePipelineState> pso =
-                                    (__bridge id<MTLComputePipelineState>)backend->k_matmul_fused_bias_relu;
-
-                                id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
-                                id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
-                                [enc setComputePipelineState:pso];
-                                [enc setBuffer:(__bridge id<MTLBuffer>)ba    offset:0 atIndex:0];
-                                [enc setBuffer:(__bridge id<MTLBuffer>)bb2   offset:0 atIndex:1];
-                                [enc setBuffer:(__bridge id<MTLBuffer>)bbias offset:0 atIndex:2];
-                                [enc setBuffer:(__bridge id<MTLBuffer>)bfinal offset:0 atIndex:3];
-                                uint32_t uM = (uint32_t)fM, uN = (uint32_t)fN, uK = (uint32_t)fK;
-                                [enc setBytes:&uM length:4 atIndex:4];
-                                [enc setBytes:&uN length:4 atIndex:5];
-                                [enc setBytes:&uK length:4 atIndex:6];
-                                [enc setThreadgroupMemoryLength:16*65*sizeof(float) atIndex:0];
-                                [enc setThreadgroupMemoryLength:16*65*sizeof(float) atIndex:1];
-                                MTLSize gs = MTLSizeMake((NSUInteger)(fN/OPT_TILE),
-                                                         (NSUInteger)(fM/OPT_TILE), 1);
-                                MTLSize ls = MTLSizeMake(OPT_REG, OPT_REG, 1);
-                                [enc dispatchThreadgroups:gs threadsPerThreadgroup:ls];
-                                [enc endEncoding];
-                                [cmdBuf commit];
-                                [cmdBuf waitUntilCompleted];
-
-                                if (![cmdBuf error]) {
-                                    LIVE_GROW();
-                                    live[n_live].tensor  = final_out;
-                                    live[n_live].gpu_buf = bfinal;
-                                    n_live++;
-
-                                    node->is_executed = out->is_executed        = true;
-                                    add_n->is_executed = true;
-                                    if (add_n->output) add_n->output->is_executed = true;
-                                    relu_n->is_executed = final_out->is_executed = true;
-                                    node = relu_n->next;
-                                    continue;
-                                }
-                            }
+                            id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+                            [enc setComputePipelineState:pso];
+                            [enc setBuffer:(__bridge id<MTLBuffer>)ba    offset:0 atIndex:0];
+                            [enc setBuffer:(__bridge id<MTLBuffer>)bb2   offset:0 atIndex:1];
+                            [enc setBuffer:(__bridge id<MTLBuffer>)bbias offset:0 atIndex:2];
+                            [enc setBuffer:(__bridge id<MTLBuffer>)bfinal offset:0 atIndex:3];
+                            uint32_t uM = (uint32_t)fM, uN = (uint32_t)fN, uK = (uint32_t)fK;
+                            [enc setBytes:&uM length:4 atIndex:4];
+                            [enc setBytes:&uN length:4 atIndex:5];
+                            [enc setBytes:&uK length:4 atIndex:6];
+                            [enc setThreadgroupMemoryLength:16*65*sizeof(float) atIndex:0];
+                            [enc setThreadgroupMemoryLength:16*65*sizeof(float) atIndex:1];
+                            MTLSize gs = MTLSizeMake((NSUInteger)(fN/OPT_TILE),
+                                                     (NSUInteger)(fM/OPT_TILE), 1);
+                            MTLSize ls = MTLSizeMake(OPT_REG, OPT_REG, 1);
+                            [enc dispatchThreadgroups:gs threadsPerThreadgroup:ls];
+                            [enc endEncoding];
+                            [cmdBuf commit];
+                            [cmdBuf waitUntilCompleted];
+                            ok = cmdBuf && ![cmdBuf error];
+                        }
+                        if (ok && live_put(live, final_out, bfinal, true)) {
+                            node->is_executed = out->is_executed = true;
+                            add_n->is_executed = add_n->output->is_executed = true;
+                            relu_n->is_executed = final_out->is_executed = true;
+                            node = relu_n->next;
+                            continue;
                         }
                     }
                 }
@@ -829,11 +844,8 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
 
         void* bufs_in[8] = {0};
         bool input_ok = true;
-        for (int i = 0; i < node->num_inputs && i < 8; i++) {
-            Tensor* inp = node->inputs[i];
-            if (!inp) continue;
-            LIVE_GROW();
-            bufs_in[i] = ensure_gpu(backend, inp, live, &n_live);
+        for (int i = 0; i < node->num_inputs; i++) {
+            bufs_in[i] = ensure_gpu(backend, node->inputs[i], live);
             if (!bufs_in[i]) { input_ok = false; break; }
         }
         if (!input_ok) goto cpu_fallback;
@@ -842,21 +854,17 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
             size_t out_bytes = out->numel * sizeof(float);
             void* gpu_out = cml_metal_alloc_output_buffer(backend, (void*)out, out_bytes);
             if (!gpu_out) goto cpu_fallback;
-            LIVE_GROW();
-            live[n_live].tensor  = out;
-            live[n_live].gpu_buf = gpu_out;
-            n_live++;
 
             int rc = 0;
 
             if (node->type == UOP_MATMUL) {
                 Tensor* a_t  = node->inputs[0];
                 Tensor* b_t  = node->inputs[1];
-                int M = (a_t->ndim >= 2) ? a_t->shape[0] : 1;
-                int K = (a_t->ndim >= 2) ? a_t->shape[a_t->ndim - 1] : (int)a_t->numel;
-                int N = (b_t->ndim >= 2) ? b_t->shape[b_t->ndim - 1] : 1;
+                int M = a_t->shape[0];
+                int K = a_t->shape[1];
+                int N = b_t->shape[1];
 
-                if (backend->k_matmul_opt &&
+                if (backend->k_matmul_opt && M > 0 && N > 0 && K > 0 &&
                     (M % OPT_TILE) == 0 && (N % OPT_TILE) == 0 && (K % OPT_TSK) == 0) {
                     @autoreleasepool {
                         id<MTLCommandQueue> queue =
@@ -883,9 +891,9 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                         [enc endEncoding];
                         [cmdBuf commit];
                         [cmdBuf waitUntilCompleted];
-                        rc = [cmdBuf error] ? -1 : 0;
+                        rc = (!cmdBuf || [cmdBuf error]) ? -1 : 0;
                     }
-                } else {
+                } else if (M > 0 && N > 0) {
                     char* msl = cml_metal_generate_msl(node);
                     if (!msl) { rc = -1; goto check_rc; }
                     CMLMetalKernel* k = cml_metal_compile_msl(backend, msl, "cml_kernel");
@@ -916,26 +924,20 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                         [enc endEncoding];
                         [cmdBuf commit];
                         [cmdBuf waitUntilCompleted];
-                        rc = [cmdBuf error] ? -1 : 0;
+                        rc = (!cmdBuf || [cmdBuf error]) ? -1 : 0;
                     }
                     cml_metal_kernel_free(k);
+                } else {
+                    rc = -1;
                 }
             } else if (node->type == UOP_SUM || node->type == UOP_MEAN) {
-                void* pso = (node->type == UOP_SUM) ? backend->k_sum_reduce
-                                                     : backend->k_sum_reduce;
-                if (!pso) { rc = -1; goto check_rc; }
-                int n_elem = (node->num_inputs >= 1 && node->inputs[0])
-                             ? (int)node->inputs[0]->numel : 0;
                 rc = exec_reduce(backend, backend->command_queue,
-                                 pso, bufs_in[0], gpu_out,
-                                 (size_t)n_elem, (node->type == UOP_MEAN));
+                                 backend->k_sum_reduce, bufs_in[0], gpu_out,
+                                 node->inputs[0]->numel, (node->type == UOP_MEAN));
             } else if (node->type == UOP_MAX_REDUCE) {
-                if (!backend->k_max_reduce) { rc = -1; goto check_rc; }
-                int n_elem = (node->num_inputs >= 1 && node->inputs[0])
-                             ? (int)node->inputs[0]->numel : 0;
                 rc = exec_reduce(backend, backend->command_queue,
                                  backend->k_max_reduce, bufs_in[0], gpu_out,
-                                 (size_t)n_elem, false);
+                                 node->inputs[0]->numel, false);
             } else {
                 void* static_pso = NULL;
                 switch (node->type) {
@@ -957,34 +959,26 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                         id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
                         [enc setComputePipelineState:pso];
 
-                        NSUInteger aidx = 0;
-
                         if (node->type == UOP_FILL) {
                             [enc setBuffer:(__bridge id<MTLBuffer>)gpu_out offset:0 atIndex:0];
-                            float val = node->params ? *(float*)node->params : 0.0f;
+                            float val = node->params ? ((FillParams*)node->params)->value : 0.0f;
                             uint32_t un = (uint32_t)out->numel;
                             [enc setBytes:&val length:sizeof(float) atIndex:1];
                             [enc setBytes:&un  length:sizeof(uint32_t) atIndex:2];
-                            NSUInteger gsize = ((NSUInteger)out->numel + 255) / 256;
-                            MTLSize gs = MTLSizeMake(gsize, 1, 1);
-                            MTLSize ls = MTLSizeMake(256, 1, 1);
-                            [enc dispatchThreadgroups:gs threadsPerThreadgroup:ls];
                         } else {
                             [enc setBuffer:(__bridge id<MTLBuffer>)bufs_in[0] offset:0 atIndex:0];
                             [enc setBuffer:(__bridge id<MTLBuffer>)gpu_out     offset:0 atIndex:1];
                             uint32_t un = (uint32_t)out->numel;
                             [enc setBytes:&un length:sizeof(uint32_t) atIndex:2];
-                            NSUInteger gsize = ((NSUInteger)out->numel + 255) / 256;
-                            MTLSize gs = MTLSizeMake(gsize, 1, 1);
-                            MTLSize ls = MTLSizeMake(256, 1, 1);
-                            [enc dispatchThreadgroups:gs threadsPerThreadgroup:ls];
                         }
-                        (void)aidx;
+                        NSUInteger gsize = ((NSUInteger)out->numel + 255) / 256;
+                        [enc dispatchThreadgroups:MTLSizeMake(gsize, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                         [enc endEncoding];
                         [cmdBuf commit];
                         [cmdBuf waitUntilCompleted];
-                        rc = [cmdBuf error] ? -1 : 0;
+                        rc = (!cmdBuf || [cmdBuf error]) ? -1 : 0;
                     }
                 } else {
                     void* cached_dpso = mtl_dyn_cache_lookup(backend, (int)node->type);
@@ -996,63 +990,56 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                         free(msl);
                         if (!k) { rc = -1; goto check_rc; }
                         mtl_dyn_cache_insert(backend, (int)node->type, k->pipeline);
-                        cml_metal_kernel_free(k);
                         cached_dpso = mtl_dyn_cache_lookup(backend, (int)node->type);
-                        if (!cached_dpso) { rc = -1; goto check_rc; }
+                        if (!cached_dpso) {
+                            cached_dpso = k->pipeline;
+                            CFRetain((CFTypeRef)cached_dpso);
+                        }
+                        cml_metal_kernel_free(k);
+                    } else {
+                        CFRetain((CFTypeRef)cached_dpso);
                     }
 
-                    @autoreleasepool {
-                        id<MTLCommandQueue> queue =
-                            (__bridge id<MTLCommandQueue>)backend->command_queue;
-                        id<MTLComputePipelineState> pso =
-                            (__bridge id<MTLComputePipelineState>)cached_dpso;
+                    if (is_full_reduce(node->type)) {
+                        rc = exec_reduce(backend, backend->command_queue, cached_dpso,
+                                         bufs_in[0], gpu_out, node->inputs[0]->numel, false);
+                    } else {
+                        @autoreleasepool {
+                            id<MTLCommandQueue> queue =
+                                (__bridge id<MTLCommandQueue>)backend->command_queue;
+                            id<MTLComputePipelineState> pso =
+                                (__bridge id<MTLComputePipelineState>)cached_dpso;
 
-                        id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
-                        id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
-                        [enc setComputePipelineState:pso];
+                            id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+                            [enc setComputePipelineState:pso];
 
-                        int bidx = 0;
-                        for (int i = 0; i < node->num_inputs && i < 8; i++) {
-                            if (!node->inputs[i]) continue;
-                            [enc setBuffer:(__bridge id<MTLBuffer>)bufs_in[i]
-                                   offset:0 atIndex:(NSUInteger)bidx++];
-                        }
-                        [enc setBuffer:(__bridge id<MTLBuffer>)gpu_out
-                               offset:0 atIndex:(NSUInteger)bidx++];
+                            NSUInteger bidx = 0;
+                            for (int i = 0; i < node->num_inputs; i++)
+                                [enc setBuffer:(__bridge id<MTLBuffer>)bufs_in[i]
+                                       offset:0 atIndex:bidx++];
+                            [enc setBuffer:(__bridge id<MTLBuffer>)gpu_out
+                                   offset:0 atIndex:bidx++];
 
-                        uint32_t un = (uint32_t)out->numel;
-                        [enc setBytes:&un length:sizeof(uint32_t) atIndex:(NSUInteger)bidx++];
+                            uint32_t un = (uint32_t)out->numel;
+                            [enc setBytes:&un length:sizeof(uint32_t) atIndex:bidx++];
 
-                        bool is_reduce = (node->type == UOP_MIN_REDUCE ||
-                                          node->type == UOP_PROD);
-                        if (is_reduce)
-                            [enc setThreadgroupMemoryLength:REDUCE_WG*sizeof(float) atIndex:0];
-
-                        if (is_reduce) {
-                            size_t n_elem = node->num_inputs >= 1 && node->inputs[0]
-                                            ? node->inputs[0]->numel : out->numel;
-                            NSUInteger lsize = REDUCE_WG;
-                            while (lsize > n_elem) lsize >>= 1;
-                            if (lsize < 1) lsize = 1;
-                            NSUInteger ng = (n_elem + lsize - 1) / lsize;
-                            [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(lsize, 1, 1)];
-                        } else {
                             NSUInteger ng = ((NSUInteger)out->numel + 255) / 256;
                             [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        }
 
-                        [enc endEncoding];
-                        [cmdBuf commit];
-                        [cmdBuf waitUntilCompleted];
-                        rc = [cmdBuf error] ? -1 : 0;
+                            [enc endEncoding];
+                            [cmdBuf commit];
+                            [cmdBuf waitUntilCompleted];
+                            rc = (!cmdBuf || [cmdBuf error]) ? -1 : 0;
+                        }
                     }
+                    CFRelease((CFTypeRef)cached_dpso);
                 }
             }
 
         check_rc:
-            if (rc != 0) goto cpu_fallback;
+            if (rc != 0 || !live_put(live, out, gpu_out, true)) goto cpu_fallback;
 
             node->is_executed = true;
             out->is_executed  = true;
@@ -1061,24 +1048,20 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
         }
 
     cpu_fallback:
-        for (int i = 0; i < node->num_inputs; i++) {
-            Tensor* inp = node->inputs[i];
-            if (inp && !inp->data) {
-                void* gbuf = find_gpu(live, n_live, inp);
-                if (gbuf) download_tensor(backend, inp, live, n_live);
-            }
-        }
+        sync_inputs_to_host(backend, node, live);
         cpu_execute_node(node);
         node->is_executed = true;
         out->is_executed  = true;
-        if (out->data && out->numel > 0) {
-            size_t bytes = out->numel * sizeof(float);
-            void* gbuf = cml_metal_get_or_upload_buffer(backend, out->data, bytes, false);
+        {
+            void* gbuf = NULL;
+            if (out->data && out->numel > 0 && out->dtype == DTYPE_FLOAT32)
+                gbuf = cml_metal_get_or_upload_buffer(backend, out->data,
+                                                      out->numel * sizeof(float), false);
             if (gbuf) {
-                LIVE_GROW();
-                live[n_live].tensor  = out;
-                live[n_live].gpu_buf = gbuf;
-                n_live++;
+                live_put(live, out, gbuf, false);
+            } else {
+                NodeBufEntry* stale = find_gpu(live, out);
+                if (stale) *stale = live->e[--live->n];
             }
         }
         node = node->next;
@@ -1089,29 +1072,19 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
     while (node) {
         if (node->output && node->is_executed) {
             Tensor* t = node->output;
-            void* gbuf = find_gpu(live, n_live, t);
-            if (gbuf) {
+            NodeBufEntry* e = find_gpu(live, t);
+            if (e && e->dirty) {
                 bool consumed = false;
-                struct IRNode* later = node->next;
-                while (later) {
-                    if (later->is_executed) {
+                if (!t->data) {
+                    for (struct IRNode* later = node->next; later && !consumed;
+                         later = later->next) {
+                        if (!later->is_executed) continue;
                         for (int i = 0; i < later->num_inputs; i++) {
                             if (later->inputs[i] == t) { consumed = true; break; }
                         }
                     }
-                    if (consumed) break;
-                    later = later->next;
                 }
-                if (!consumed) {
-                    size_t bytes = t->numel * sizeof(float);
-                    if (!t->data) {
-                        t->data = cml_malloc(bytes);
-                        if (t->data) t->owns_data = true;
-                    }
-                    if (t->data) {
-                        cml_metal_download_buffer(backend, gbuf, t->data, bytes);
-                    }
-                }
+                if (!consumed) download_tensor(backend, t, e);
             }
         }
         node = node->next;
@@ -1120,9 +1093,8 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
     cml_metal_release_intermediate_buffers(backend);
 
     graph->is_executed = true;
-    free(live);
+    free(live_set.e);
 
-#undef LIVE_GROW
     return 0;
 }
 

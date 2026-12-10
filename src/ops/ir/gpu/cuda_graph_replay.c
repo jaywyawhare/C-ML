@@ -4,10 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Runtime symbol loading. These headers (esp. windows.h, which defines inline
- * functions) must be included at file scope, not inside a function body, or GCC
- * treats their definitions as illegal nested functions. GET_SYM references the
- * local `lib`, so it is expanded at each call site. */
 #ifdef __linux__
 #include <dlfcn.h>
 #define GET_SYM(name) dlsym(lib, #name)
@@ -143,18 +139,15 @@ int cml_cuda_graph_end_capture(CMLCUDAGraphBackend* gb, CMLCapturedGraph* out) {
     }
 
     CUgraphExec exec = NULL;
-    err              = gb->cuGraphInstantiate(&exec, graph, NULL, 0);
+    err              = gb->cuGraphInstantiate(&exec, graph, NULL, NULL, 0);
     if (err != CUDA_SUCCESS || !exec) {
         LOG_ERROR("cuGraphInstantiate failed with error %d", err);
         gb->cuGraphDestroy(graph);
         return -1;
     }
 
-    out->backend_graph    = graph;
-    out->backend_instance = exec;
-    /* Store the destroy hooks so cml_cuda_graph_free can release the GPU
-     * resources without a live backend reference. CUgraph/CUgraphExec are void*
-     * and CUresult is int, so these match int(*)(void*). */
+    out->backend_graph            = graph;
+    out->backend_instance         = exec;
     out->backend_destroy_instance = (int (*)(void*))gb->cuGraphExecDestroy;
     out->backend_destroy_graph    = (int (*)(void*))gb->cuGraphDestroy;
     out->state                    = CML_CAPTURE_READY;
@@ -198,9 +191,6 @@ void cml_cuda_graph_free(CMLCapturedGraph* graph) {
     if (!graph)
         return;
 
-    /* Destroy the CUDA exec first, then the graph (exec depends on graph), using
-     * the hooks captured at instantiation. Previously this was a no-op, leaking
-     * the CUgraphExec + CUgraph on every teardown. */
     if (graph->backend_instance && graph->backend_destroy_instance) {
         graph->backend_destroy_instance(graph->backend_instance);
         graph->backend_instance = NULL;
@@ -210,8 +200,6 @@ void cml_cuda_graph_free(CMLCapturedGraph* graph) {
         graph->backend_graph = NULL;
     }
 }
-
-/* Integration hooks for graph_capture.c backend dispatch */
 
 typedef struct CUDAGraphCaptureCtx {
     CMLCUDAGraphBackend* gb;

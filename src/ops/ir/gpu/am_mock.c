@@ -42,7 +42,9 @@ void cml_am_mock_init(CMLAMMockGPU* config) {
     memset(&g_mock, 0, sizeof(g_mock));
 
     if (config) {
-        g_mock = *config;
+        g_mock                 = *config;
+        g_mock.alloc_table     = NULL;
+        g_mock.topology_dir[0] = '\0';
     } else {
         g_mock.gpu_id = 12345;
         snprintf(g_mock.name, sizeof(g_mock.name), "Mock RDNA3");
@@ -76,7 +78,7 @@ void cml_am_mock_shutdown(void) {
         return;
 
     for (int i = 0; i < g_mock.num_allocs; i++) {
-        free(g_mock.alloc_table[i]); /* posix_memalign'd in cml_am_mock_mmap - not cml_malloc */
+        free(g_mock.alloc_table[i]);
     }
     cml_free(g_mock.alloc_table);
     g_mock.alloc_table    = NULL;
@@ -97,22 +99,23 @@ CMLAMMockGPU* cml_am_mock_get(void) { return g_mock_active ? &g_mock : NULL; }
 /**
  * Record a mock mmap allocation, growing the tracking table as needed.
  * @param ptr (void*)
- * @return (void)
+ * @return (bool)
  */
-static void mock_track_alloc(void* ptr) {
+static bool mock_track_alloc(void* ptr) {
     if (!ptr)
-        return;
+        return false;
 
-    if (g_mock.num_allocs >= g_mock.alloc_capacity) {
-        int new_cap = g_mock.alloc_capacity * 2;
+    if (!g_mock.alloc_table || g_mock.num_allocs >= g_mock.alloc_capacity) {
+        int new_cap = g_mock.alloc_table ? g_mock.alloc_capacity * 2 : MOCK_ALLOC_INIT_CAP;
         void** tmp  = (void**)cml_realloc(g_mock.alloc_table, (size_t)new_cap * sizeof(void*));
         if (!tmp)
-            return;
+            return false;
         g_mock.alloc_table    = tmp;
         g_mock.alloc_capacity = new_cap;
     }
 
     g_mock.alloc_table[g_mock.num_allocs++] = ptr;
+    return true;
 }
 
 /**
@@ -129,8 +132,6 @@ static bool mock_untrack_alloc(void* ptr) {
     }
     return false;
 }
-
-/* Fake sysfs topology */
 
 /**
  * Write a string to a file, best-effort.
@@ -178,7 +179,6 @@ static void mock_create_topology(void) {
 
     char path[512];
 
-    /* CPU node (node 0) */
     snprintf(path, sizeof(path), "%s/topology/nodes/0", dir);
     mkpath(path, 0755);
 
@@ -188,7 +188,6 @@ static void mock_create_topology(void) {
     snprintf(path, sizeof(path), "%s/topology/nodes/0/gpu_id", dir);
     write_file(path, "0\n");
 
-    /* GPU node (node 1) */
     snprintf(path, sizeof(path), "%s/topology/nodes/1", dir);
     mkpath(path, 0755);
 
@@ -247,12 +246,10 @@ static void mock_remove_topology(void) {
 
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", g_mock.topology_dir);
-    if (system(cmd) != 0) { /* best-effort cleanup of the mock topology dir */
+    if (system(cmd) != 0) {
     }
     g_mock.topology_dir[0] = '\0';
 }
-
-/* Mock syscalls */
 
 /**
  * Intercept opens of /dev/kfd and the render node, returning fixed mock descriptors.
@@ -262,23 +259,24 @@ static void mock_remove_topology(void) {
  * @return (int)
  */
 int cml_am_mock_open(const char* path, int flags, ...) {
-    if (!g_mock_active) {
-        va_list ap;
-        va_start(ap, flags);
-        int mode = va_arg(ap, int);
-        va_end(ap);
-        return open(path, flags, mode);
+    if (g_mock_active) {
+        if (strcmp(path, "/dev/kfd") == 0)
+            return MOCK_FD_KFD;
+        if (strcmp(path, "/dev/dri/renderD128") == 0)
+            return MOCK_FD_DRM;
     }
 
-    if (strcmp(path, "/dev/kfd") == 0)
-        return MOCK_FD_KFD;
-    if (strcmp(path, "/dev/dri/renderD128") == 0)
-        return MOCK_FD_DRM;
-
-    va_list ap;
-    va_start(ap, flags);
-    int mode = va_arg(ap, int);
-    va_end(ap);
+    int mode = 0;
+#ifdef O_TMPFILE
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+#else
+    if (flags & O_CREAT) {
+#endif
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, int);
+        va_end(ap);
+    }
     return open(path, flags, mode);
 }
 
@@ -295,7 +293,6 @@ int cml_am_mock_close(int fd) {
     return close(fd);
 }
 
-/* KFD ioctl structures -- must match am_driver.c definitions */
 #define KFD_IOC_MAGIC 'K'
 #define KFD_IOWR(nr, type) _IOWR(KFD_IOC_MAGIC, nr, type)
 #define KFD_IOW(nr, type) _IOW(KFD_IOC_MAGIC, nr, type)
@@ -453,7 +450,10 @@ void* cml_am_mock_mmap(void* addr, size_t length, int prot, int flags, int fd, o
     if (posix_memalign(&ptr, 4096, aligned) != 0)
         return MAP_FAILED;
     memset(ptr, 0, aligned);
-    mock_track_alloc(ptr);
+    if (!mock_track_alloc(ptr)) {
+        free(ptr);
+        return MAP_FAILED;
+    }
     return ptr;
 }
 
@@ -469,7 +469,7 @@ int cml_am_mock_munmap(void* addr, size_t length) {
         return munmap(addr, length);
 
     if (mock_untrack_alloc(addr)) {
-        free(addr); /* posix_memalign'd in cml_am_mock_mmap - must not go through cml_free */
+        free(addr);
         return 0;
     }
 
@@ -499,8 +499,6 @@ FILE* cml_am_mock_fopen(const char* path, const char* mode) {
     return fopen(path, mode);
 }
 
-/* AQL auto-completion */
-
 /**
  * Count a completed AQL dispatch for test observation.
  * @return (void)
@@ -510,9 +508,6 @@ void cml_am_mock_complete_dispatch(void) {
         return;
     g_mock.dispatches_seen++;
 }
-
-/* Called from the mock when auto_complete is enabled.
- * Scans known signal addresses and writes completion values. */
 
 /**
  * Report the mock KFD/render device nodes as accessible; forward other paths.
@@ -551,4 +546,4 @@ DIR* cml_am_mock_opendir(const char* path) {
     return opendir(path);
 }
 
-#endif /* CML_AM_MOCK_GPU */
+#endif

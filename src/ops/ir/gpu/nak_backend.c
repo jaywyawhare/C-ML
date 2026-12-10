@@ -1,6 +1,6 @@
 #include "ops/ir/gpu/nak_backend.h"
 #include "core/logging.h"
-#include "alloc/cml_allocator.h" /* cml_calloc/cml_free used on all platforms */
+#include "alloc/cml_allocator.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +33,6 @@ typedef struct NAKFunctions {
 } NAKFunctions;
 
 static NAKFunctions g_nak_fns;
-static bool g_nak_fns_loaded = false;
 
 static const char* nak_lib_names[] = {"libnak.so", "libnak.so.0", "libnak.so.1", NULL};
 
@@ -63,9 +62,6 @@ static void* try_open_nak(void) {
  * @return (int)
  */
 static int load_nak_symbols(void* lib) {
-    if (g_nak_fns_loaded)
-        return 0;
-
 #define LOAD(field, name)                                                                          \
     do {                                                                                           \
         void* _s = dlsym(lib, name);                                                               \
@@ -81,7 +77,6 @@ static int load_nak_symbols(void* lib) {
     LOAD(from_spirv, "nak_from_spirv");
 
 #undef LOAD
-    g_nak_fns_loaded = true;
     return 0;
 }
 
@@ -221,7 +216,7 @@ int cml_nak_compile_spirv(CMLNAKBackend* nak, const void* spirv, size_t spirv_si
     return rc;
 }
 
-#else /* !CML_HAS_NAK */
+#else
 
 /**
  * Stub when NAK is not compiled in: never available.

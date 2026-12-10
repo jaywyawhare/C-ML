@@ -1,7 +1,3 @@
-/*
- * CUDA backend for JIT kernel execution via dynamic loading of the CUDA driver API.
- */
-
 #ifndef CML_GPU_CUDA_BACKEND_H
 #define CML_GPU_CUDA_BACKEND_H
 
@@ -16,7 +12,6 @@ extern "C" {
 struct Tensor;
 typedef struct Tensor Tensor;
 
-// CUDA types (avoid requiring cuda.h)
 typedef int CUdevice;
 typedef void* CUcontext;
 typedef void* CUmodule;
@@ -27,8 +22,8 @@ typedef void* CUevent;
 typedef int CUresult;
 
 typedef struct CMLCUDABackend {
-    void* cuda_lib;  // libcuda.so handle
-    void* nvrtc_lib; // libnvrtc.so handle
+    void* cuda_lib;
+    void* nvrtc_lib;
 
     CUdevice device;
     CUcontext context;
@@ -42,7 +37,6 @@ typedef struct CMLCUDABackend {
     int multiprocessor_count;
     int max_threads_per_block;
 
-    // CUDA driver API function pointers
     CUresult (*cuInit)(unsigned int flags);
     CUresult (*cuDeviceGet)(CUdevice* device, int ordinal);
     CUresult (*cuDeviceGetCount)(int* count);
@@ -70,7 +64,6 @@ typedef struct CMLCUDABackend {
     CUresult (*cuStreamSynchronize)(CUstream hStream);
     CUresult (*cuCtxSynchronize)(void);
 
-    // Event / async function pointers (for HCQ)
     CUresult (*cuEventCreate)(CUevent* phEvent, unsigned int Flags);
     CUresult (*cuEventDestroy)(CUevent hEvent);
     CUresult (*cuEventRecord)(CUevent hEvent, CUstream hStream);
@@ -81,15 +74,14 @@ typedef struct CMLCUDABackend {
     CUresult (*cuMemcpyDtoHAsync)(void* dst, CUdeviceptr src, size_t n, CUstream s);
     CUresult (*cuEventElapsedTime)(float* ms, CUevent start, CUevent end);
 
-    // NVRTC function pointers
-    void* (*nvrtcCreateProgram)(void** prog, const char* src, const char* name, int numHeaders,
-                                const char** headers, const char** includeNames);
-    void* (*nvrtcCompileProgram)(void* prog, int numOptions, const char** options);
-    void* (*nvrtcGetPTXSize)(void* prog, size_t* ptxSizeRet);
-    void* (*nvrtcGetPTX)(void* prog, char* ptx);
-    void* (*nvrtcDestroyProgram)(void** prog);
-    void* (*nvrtcGetProgramLog)(void* prog, char* log);
-    void* (*nvrtcGetProgramLogSize)(void* prog, size_t* logSizeRet);
+    int (*nvrtcCreateProgram)(void** prog, const char* src, const char* name, int numHeaders,
+                              const char** headers, const char** includeNames);
+    int (*nvrtcCompileProgram)(void* prog, int numOptions, const char** options);
+    int (*nvrtcGetPTXSize)(void* prog, size_t* ptxSizeRet);
+    int (*nvrtcGetPTX)(void* prog, char* ptx);
+    int (*nvrtcDestroyProgram)(void** prog);
+    int (*nvrtcGetProgramLog)(void* prog, char* log);
+    int (*nvrtcGetProgramLogSize)(void* prog, size_t* logSizeRet);
 } CMLCUDABackend;
 
 typedef struct CMLCUDAKernel {
@@ -135,4 +127,4 @@ int cml_cuda_download_tensor(CMLCUDABackend* backend, Tensor* tensor);
 }
 #endif
 
-#endif // CML_GPU_CUDA_BACKEND_H
+#endif

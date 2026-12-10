@@ -3,11 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-
-/*
- * QMD field manipulation helpers.
- * Fields are packed into 32-bit words at specific bit offsets.
- */
+#include <stdbool.h>
 
 /**
  * Pack val into the [lo:hi] bit range of the given QMD word, preserving other bits.
@@ -19,9 +15,7 @@
  * @return (void)
  */
 static void qmd_set_field(uint32_t* data, int word, int lo, int hi, uint32_t val) {
-    int width = hi - lo + 1;
-    /* 1U << 32 is undefined behaviour, so build the field mask without it when
-     * the field spans a full 32 bits. */
+    int width           = hi - lo + 1;
     uint32_t field_mask = (width >= 32) ? 0xFFFFFFFFu : ((1U << width) - 1);
     uint32_t mask       = field_mask << lo;
     data[word]          = (data[word] & ~mask) | ((val << lo) & mask);
@@ -36,35 +30,6 @@ static void qmd_set_field(uint32_t* data, int word, int lo, int hi, uint32_t val
  */
 static void qmd_set_word(uint32_t* data, int word, uint32_t val) { data[word] = val; }
 
-/*
- * QMD v03_00 (Turing/Ampere) layout:
- *   word 0: [1:0] outer_put_api_call_mode, [7:4] qmd_version, [13:8] qmd_major_version
- *   word 1: [5:0] qmd_group_id, [6] sm_global_caching, [8:7] api_visible_call_limit
- *   word 2: sampler_index, inner_put
- *   word 3: shared_memory_layout config
- *   word 8: program_address_lower
- *   word 9: program_address_upper
- *   word 12: grid_dim_x
- *   word 13: grid_dim_y
- *   word 14: grid_dim_z
- *   word 15: [15:0] block_dim_x
- *   word 16: [15:0] block_dim_y
- *   word 17: [15:0] block_dim_z
- *   word 18: [7:0] register_count
- *   word 19: shared_memory_size (bytes, aligned to 256)
- *   word 20: [5:0] barrier_count
- *   word 22: constant_buffer_valid (bitmask)
- *   word 24: cb0_address_lower
- *   word 25: cb0_address_upper
- *   word 26: [16:0] cb0_size
- *
- * QMD v04_00 (Hopper) has mostly the same layout with added fields:
- *   word 0: [7:4] qmd_version = 4
- *   word 30-31: additional SM config
- *   Grid/block/program/CB layout preserved from v03.
- */
-
-/* Turing/Ampere (QMD v03_00) */
 #define QMD3_OUTER_PUT_MODE_WORD 0
 #define QMD3_OUTER_PUT_MODE_LO 0
 #define QMD3_OUTER_PUT_MODE_HI 1
@@ -120,23 +85,9 @@ static void qmd_set_word(uint32_t* data, int word, uint32_t val) { data[word] = 
 #define QMD3_SASS_MINOR_LO 4
 #define QMD3_SASS_MINOR_HI 7
 
-/*
- * Constant buffer descriptors start at word 24.
- * Each CB uses 3 words: addr_lo, addr_hi, size.
- * CB0 = words 24-26, CB1 = words 27-29, etc.
- */
 #define QMD3_CB_BASE_WORD 24
 #define QMD3_CB_STRIDE 3
 
-/*
- * QMD v05_00 (Blackwell) layout differences from v04:
- *   word 0: [7:4] qmd_version = 5
- *   word 30: sm_disable_mask_lower
- *   word 31: sm_disable_mask_upper
- *   word 32: min_sm_config_shared_mem_size
- *   word 33: max_sm_config_shared_mem_size
- *   Grid/block/program/CB layout preserved from v03/v04.
- */
 #define QMD5_SM_DISABLE_MASK_LO_WORD 30
 #define QMD5_SM_DISABLE_MASK_HI_WORD 31
 #define QMD5_MIN_SM_SMEM_WORD 32
@@ -295,14 +246,6 @@ void nv_qmd_set_sass_version(NVQmd* qmd, uint32_t major, uint32_t minor) {
     qmd_set_field(qmd->data, QMD3_SASS_VERSION_WORD, QMD3_SASS_MINOR_LO, QMD3_SASS_MINOR_HI, minor);
 }
 
-/*
- * Minimal ELF parsing to extract kernel metadata from CUBIN files.
- * CUBIN is an ELF file with NVIDIA-specific sections:
- *   .text.<name>          - kernel machine code
- *   .nv.info.<name>       - kernel attributes (regs, smem, params)
- *   .nv.constant0.<name>  - constant buffer data
- */
-
 #define ELF_MAGIC 0x464C457F
 
 typedef struct {
@@ -335,10 +278,6 @@ typedef struct {
     uint64_t sh_entsize;
 } Elf64_Shdr_t;
 
-/*
- * NV info attribute types found in .nv.info.<kernel> sections.
- * These are 12-byte records: { uint32_t format; uint32_t attr; uint32_t value; }
- */
 #define EIATTR_REGCOUNT 0x1B
 #define EIATTR_MIN_STACK_SIZE 0x12
 #define EIATTR_FRAME_SIZE 0x11
@@ -353,25 +292,34 @@ typedef struct {
 #define EIATTR_SMEM_SIZE 0x0F
 #define EIATTR_BAR_COUNT 0x1F
 
+/** True when [off, off+len) lies inside a buffer of `size` bytes, without overflow. @param off
+ * uint64_t @param len uint64_t @param size size_t @return bool */
+static bool elf_range_ok(uint64_t off, uint64_t len, size_t size) {
+    return off <= (uint64_t)size && len <= (uint64_t)size - off;
+}
+
 /**
  * Return a pointer to the ELF section-header string table, or NULL if out of bounds.
  * @param data (const uint8_t*)
  * @param size (size_t)
  * @param ehdr (const Elf64_Ehdr_t*)
+ * @param strtab_size (uint64_t*)
  * @return (const char*)
  */
-static const char* elf_get_shstrtab(const uint8_t* data, size_t size, const Elf64_Ehdr_t* ehdr) {
+static const char* elf_get_shstrtab(const uint8_t* data, size_t size, const Elf64_Ehdr_t* ehdr,
+                                    uint64_t* strtab_size) {
     if (ehdr->e_shstrndx == 0 || ehdr->e_shstrndx >= ehdr->e_shnum)
         return NULL;
 
     uint64_t off = ehdr->e_shoff + (uint64_t)ehdr->e_shstrndx * ehdr->e_shentsize;
-    if (off + sizeof(Elf64_Shdr_t) > size)
+    if (off < ehdr->e_shoff || !elf_range_ok(off, sizeof(Elf64_Shdr_t), size))
         return NULL;
 
     const Elf64_Shdr_t* shstr = (const Elf64_Shdr_t*)(data + off);
-    if (shstr->sh_offset + shstr->sh_size > size)
+    if (shstr->sh_size == 0 || !elf_range_ok(shstr->sh_offset, shstr->sh_size, size))
         return NULL;
 
+    *strtab_size = shstr->sh_size;
     return (const char*)(data + shstr->sh_offset);
 }
 
@@ -386,15 +334,18 @@ static const char* elf_get_shstrtab(const uint8_t* data, size_t size, const Elf6
  */
 static const Elf64_Shdr_t* elf_find_section(const uint8_t* data, size_t size,
                                             const Elf64_Ehdr_t* ehdr, const char* shstrtab,
-                                            const char* name) {
+                                            uint64_t strtab_size, const char* name) {
+    size_t name_len = strlen(name);
     for (int i = 0; i < ehdr->e_shnum; i++) {
         uint64_t off = ehdr->e_shoff + (uint64_t)i * ehdr->e_shentsize;
-        if (off + sizeof(Elf64_Shdr_t) > size)
+        if (off < ehdr->e_shoff || !elf_range_ok(off, sizeof(Elf64_Shdr_t), size))
             continue;
 
         const Elf64_Shdr_t* sh = (const Elf64_Shdr_t*)(data + off);
-        const char* sname      = shstrtab + sh->sh_name;
-        if (strcmp(sname, name) == 0)
+        if (!elf_range_ok(sh->sh_name, (uint64_t)name_len + 1, (size_t)strtab_size))
+            continue;
+        const char* sname = shstrtab + sh->sh_name;
+        if (memcmp(sname, name, name_len) == 0 && sname[name_len] == '\0')
             return sh;
     }
     return NULL;
@@ -422,31 +373,40 @@ int nv_parse_cubin(const void* cubin, size_t size, const char* kernel_name, NVKe
 
     memset(meta, 0, sizeof(*meta));
 
-    const char* shstrtab = elf_get_shstrtab(data, size, ehdr);
+    uint64_t strtab_size = 0;
+    const char* shstrtab = elf_get_shstrtab(data, size, ehdr, &strtab_size);
     if (!shstrtab)
         return -1;
 
     char text_name[512];
     char info_name[512];
-    snprintf(text_name, sizeof(text_name), ".text.%s", kernel_name);
-    snprintf(info_name, sizeof(info_name), ".nv.info.%s", kernel_name);
+    int tn = snprintf(text_name, sizeof(text_name), ".text.%s", kernel_name);
+    int in = snprintf(info_name, sizeof(info_name), ".nv.info.%s", kernel_name);
+    if (tn < 0 || (size_t)tn >= sizeof(text_name) || in < 0 || (size_t)in >= sizeof(info_name))
+        return -1;
 
-    const Elf64_Shdr_t* text_sh = elf_find_section(data, size, ehdr, shstrtab, text_name);
+    const Elf64_Shdr_t* text_sh =
+        elf_find_section(data, size, ehdr, shstrtab, strtab_size, text_name);
     if (!text_sh) {
-        text_sh = elf_find_section(data, size, ehdr, shstrtab, ".text");
+        text_sh = elf_find_section(data, size, ehdr, shstrtab, strtab_size, ".text");
     }
+
+    if (text_sh && (text_sh->sh_size > UINT32_MAX ||
+                    !elf_range_ok(text_sh->sh_offset, text_sh->sh_size, size)))
+        return -1;
 
     if (text_sh) {
         meta->code_offset = text_sh->sh_offset;
         meta->code_size   = (uint32_t)text_sh->sh_size;
     }
 
-    const Elf64_Shdr_t* info_sh = elf_find_section(data, size, ehdr, shstrtab, info_name);
+    const Elf64_Shdr_t* info_sh =
+        elf_find_section(data, size, ehdr, shstrtab, strtab_size, info_name);
     if (!info_sh) {
-        info_sh = elf_find_section(data, size, ehdr, shstrtab, ".nv.info");
+        info_sh = elf_find_section(data, size, ehdr, shstrtab, strtab_size, ".nv.info");
     }
 
-    if (info_sh && info_sh->sh_offset + info_sh->sh_size <= size) {
+    if (info_sh && elf_range_ok(info_sh->sh_offset, info_sh->sh_size, size)) {
         const uint8_t* attr_data = data + info_sh->sh_offset;
         size_t attr_size         = (size_t)info_sh->sh_size;
         size_t pos               = 0;

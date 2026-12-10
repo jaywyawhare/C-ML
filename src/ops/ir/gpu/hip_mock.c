@@ -1,20 +1,3 @@
-/* Mock HIP runtime for validating ROCm backend / HCQ adapter code without
- * an AMD GPU.
- *
- * The real backend discovers HIP through dlopen("libamdhip64.so") and fills
- * its function-pointer table. This mock provides implementations for every
- * entry point that table references, with host-backed semantics:
- *
- *  - device memory is ordinary host memory (memcpy works in both directions)
- *  - allocations are tracked so tests can assert zero outstanding buffers
- *  - streams/events complete immediately but are journaled
- *  - every operation is recorded in an ordered journal that tests inspect
- *    to validate submission order (H2D -> launch -> D2H), buffer mapping,
- *    and event lifecycle.
- *
- * Enable by calling cml_rocm_backend_init_mock(), or automatically when
- * CML_HIP_MOCK=1 is set before cml_rocm_backend_init().
- */
 #include "ops/ir/gpu/hip_mock.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
@@ -28,7 +11,6 @@
 #define HIP_ERROR_OUT_OF_MEMORY 2
 #define HIP_ERROR_INVALID_VALUE 3
 
-/* mirrors rocm_backend.c's local constants */
 #define MOCK_MEMCPY_H2D 1
 #define MOCK_MEMCPY_D2H 2
 
@@ -54,9 +36,9 @@ typedef enum {
 
 typedef struct {
     MockOpKind kind;
-    size_t bytes;     /* memcpy/malloc payload */
-    uint32_t grid[3]; /* launch geometry */
-    char name[32];    /* kernel name / label */
+    size_t bytes;
+    uint32_t grid[3];
+    char name[32];
 } MockJournalEntry;
 
 typedef struct {
@@ -116,8 +98,6 @@ static void untrack_alloc(void* p) {
     }
 }
 
-/* --- implemented HIP surface -------------------------------------------- */
-
 /**
  * Mock hipInit: mark the mock driver initialized.
  * @param flags (unsigned int)
@@ -160,7 +140,7 @@ static hipError_t m_hipSetDevice(int id) {
  * @return (hipError_t)
  */
 static hipError_t m_hipGetDeviceProperties(void* prop, int deviceId) {
-    (void)prop; /* layout is opaque here; backend re-reads via its own copy */
+    (void)prop;
     (void)deviceId;
     return HIP_SUCCESS;
 }
@@ -267,9 +247,7 @@ static hipError_t m_hipDeviceSynchronize(void) {
 }
 
 /**
- * Code objects: HSACO blobs cannot execute on a CPU, so load succeeds
- * (validating the mapping/lifetime path) while launches are journaled with
- * their geometry instead of executed.
+ * Mock module load: succeeds without executing code; launches are journaled.
  * @param module (hipModule_t*)
  * @param image (const void*)
  * @return (hipError_t)
@@ -319,7 +297,7 @@ static hipError_t m_hipModuleGetFunction(hipFunction_t* fn, hipModule_t module, 
     static char fn_storage[64];
     memset(fn_storage, 0, sizeof(fn_storage));
     snprintf(fn_storage, sizeof(fn_storage), "%s", kname);
-    *fn = fn_storage; /* keep the name so launch can journal it */
+    *fn = fn_storage;
     journal(MOCK_OP_MODULE_GETFN, 0, kname);
     return HIP_SUCCESS;
 }
@@ -348,21 +326,14 @@ static hipError_t m_hipModuleLaunchKernel(hipFunction_t f, unsigned gx, unsigned
     (void)extra;
     if (!kernelParams)
         return HIP_ERROR_INVALID_VALUE;
-    for (int i = 0; kernelParams[i]; i++) {
-        if (!kernelParams[i])
-            return HIP_ERROR_INVALID_VALUE;
-    }
-    MockJournalEntry* e =
-        &g_mock.journal[g_mock.journal_len < MOCK_JOURNAL_CAP ? g_mock.journal_len
-                                                              : MOCK_JOURNAL_CAP - 1];
-    (void)e;
+    int before = g_mock.journal_len;
     journal(MOCK_OP_LAUNCH, 0, f ? (const char*)f : "kernel");
-    if (g_mock.journal_len > 0 && g_mock.journal[g_mock.journal_len - 1].kind == MOCK_OP_LAUNCH) {
+    if (g_mock.journal_len > before) {
         MockJournalEntry* last = &g_mock.journal[g_mock.journal_len - 1];
         last->grid[0]          = gx;
         last->grid[1]          = gy;
         last->grid[2]          = gz;
-        last->bytes            = ((size_t)bx << 16) | ((size_t)by << 8) | bz; /* stash block dims */
+        last->bytes            = ((size_t)bx << 16) | ((size_t)by << 8) | bz;
     }
     g_mock.launches++;
     return HIP_SUCCESS;
@@ -376,7 +347,7 @@ static hipError_t m_hipModuleLaunchKernel(hipFunction_t f, unsigned gx, unsigned
 static hipError_t m_hipEventCreate(void** event) {
     if (!event)
         return HIP_ERROR_INVALID_VALUE;
-    static char event_storage[16];
+    static char event_storage[16 * 4];
     static int event_counter;
     if (event_counter >= 16)
         event_counter = 0;
@@ -419,8 +390,6 @@ static hipError_t m_hipEventSynchronize(void* event) {
     return HIP_SUCCESS;
 }
 
-/* --- public mock API ----------------------------------------------------- */
-
 /**
  * Clear all mock state (allocations, journal, counters).
  * @return (void)
@@ -460,7 +429,7 @@ int cml_rocm_backend_init_mock(CMLROCmBackend* backend) {
     backend->hipEventDestroy        = m_hipEventDestroy;
     backend->hipEventRecord         = m_hipEventRecord;
     backend->hipEventSynchronize    = m_hipEventSynchronize;
-    backend->hip_lib                = NULL; /* no dlopen */
+    backend->hip_lib                = NULL;
     snprintf(backend->device_name, sizeof(backend->device_name), "%s", MOCK_DEVICE_NAME);
     backend->total_memory          = 1ull << 30;
     backend->multiprocessor_count  = 1;
@@ -470,12 +439,12 @@ int cml_rocm_backend_init_mock(CMLROCmBackend* backend) {
     if (err != HIP_SUCCESS)
         return -1;
     int count = 0;
-    backend->hipGetDeviceCount(&count);
-    if (count < 1)
+    if (backend->hipGetDeviceCount(&count) != HIP_SUCCESS || count < 1)
         return -1;
     backend->device = 0;
-    backend->hipSetDevice(0);
-    backend->hipStreamCreate(&backend->stream);
+    if (backend->hipSetDevice(0) != HIP_SUCCESS ||
+        backend->hipStreamCreate(&backend->stream) != HIP_SUCCESS)
+        return -1;
     backend->initialized = true;
 
     LOG_INFO("ROCm backend initialized against MOCK HIP driver");

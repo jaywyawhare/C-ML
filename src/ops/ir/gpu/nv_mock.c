@@ -44,20 +44,23 @@ static CMLNVMockGPU g_mock;
 static bool g_mock_active = false;
 
 /**
- * Record a mock mmap allocation, growing the tracking table as needed.
+ * Record a mock mmap allocation, growing the tracking table as needed; false if it cannot be
+ * tracked.
  * @param ptr (void*)
- * @return (void)
+ * @return (bool)
  */
-static void mock_track_alloc(void* ptr) {
-    if (g_mock.num_allocs >= g_mock.alloc_capacity) {
-        int new_cap      = g_mock.alloc_capacity * 2;
+static bool mock_track_alloc(void* ptr) {
+    if (!g_mock.alloc_table || g_mock.num_allocs >= g_mock.alloc_capacity) {
+        int new_cap =
+            g_mock.alloc_capacity > 0 ? g_mock.alloc_capacity * 2 : MOCK_INITIAL_ALLOC_CAP;
         void** new_table = (void**)cml_realloc(g_mock.alloc_table, (size_t)new_cap * sizeof(void*));
         if (!new_table)
-            return;
+            return false;
         g_mock.alloc_table    = new_table;
         g_mock.alloc_capacity = new_cap;
     }
     g_mock.alloc_table[g_mock.num_allocs++] = ptr;
+    return true;
 }
 
 /**
@@ -81,6 +84,12 @@ static bool mock_untrack_alloc(void* ptr) {
  * @return (void)
  */
 void cml_nv_mock_init(CMLNVMockGPU* config) {
+    CMLNVMockGPU cfg;
+    if (config) {
+        cfg    = *config;
+        config = &cfg;
+    }
+    cml_nv_mock_shutdown();
     memset(&g_mock, 0, sizeof(g_mock));
 
     if (config) {
@@ -122,7 +131,7 @@ void cml_nv_mock_shutdown(void) {
         return;
 
     for (int i = 0; i < g_mock.num_allocs; i++)
-        free(g_mock.alloc_table[i]); /* aligned_alloc'd in cml_nv_mock_mmap - not cml_malloc */
+        free(g_mock.alloc_table[i]);
 
     cml_free(g_mock.alloc_table);
     memset(&g_mock, 0, sizeof(g_mock));
@@ -336,7 +345,10 @@ void* cml_nv_mock_mmap(void* addr, size_t length, int prot, int flags, int fd, o
         return MAP_FAILED;
 
     memset(ptr, 0, aligned);
-    mock_track_alloc(ptr);
+    if (!mock_track_alloc(ptr)) {
+        free(ptr);
+        return MAP_FAILED;
+    }
     return ptr;
 }
 
@@ -351,11 +363,11 @@ int cml_nv_mock_munmap(void* addr, size_t length) {
         return munmap(addr, length);
 
     if (mock_untrack_alloc(addr)) {
-        free(addr); /* aligned_alloc'd in cml_nv_mock_mmap - must not go through cml_free */
+        free(addr);
         return 0;
     }
 
     return munmap(addr, length);
 }
 
-#endif /* CML_NV_MOCK_GPU */
+#endif

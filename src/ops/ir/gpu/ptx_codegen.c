@@ -15,6 +15,7 @@
 #define PTX_BUF_SIZE 8192
 #define CUDA_SRC_BUF_SIZE 16384
 #define PTX_BLOCK_SIZE 256
+#define PTX_MAX_NAME_LEN 256
 
 /**
  * Convert float to PTX hex literal (0fHHHHHHHH)
@@ -37,18 +38,21 @@ static void float_to_ptx_hex(float val, char* buf, int buf_size) {
  * @return (int)
  */
 static int ptx_write_header(char* buf, int buf_size, int sm_version) {
+    const char* isa = sm_version >= 120   ? "8.7"
+                      : sm_version >= 100 ? "8.6"
+                      : sm_version >= 89  ? "7.8"
+                      : sm_version >= 87  ? "7.4"
+                      : sm_version >= 86  ? "7.1"
+                                          : "7.0";
     return snprintf(buf, (size_t)buf_size,
-                    ".version 7.0\n"
+                    ".version %s\n"
                     ".target sm_%d\n"
                     ".address_size 64\n\n",
-                    sm_version);
+                    isa, sm_version);
 }
 
 /**
- * Write standard kernel prologue: entry point, register decls, thread ID calculation,
- * bounds check. Uses these registers:
- * %%r0 = tid.x, %%r1 = ctaid.x, %%r2 = ntid.x, %%r3 = gid
- * %%r4 = n (loaded from param), %%p0 = bounds predicate
+ * Write the unary kernel prologue: entry point, registers, global thread id, and bounds check.
  * @param buf (char*)
  * @param buf_size (int)
  * @param kernel_name (const char*)
@@ -293,20 +297,18 @@ void cml_ptx_codegen_destroy(CMLPTXCodegen* cg) { cml_free(cg); }
  * @return (char*)
  */
 char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) {
-    if (!cg || !kernel_name)
+    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
         return NULL;
 
     char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
     if (!ptx)
         return NULL;
 
-    /* Irrational activation constants are emitted as bit patterns rather than
-     * hand-encoded hex, so the values match the CPU path exactly. */
     char hex_gelu_k1[16], hex_gelu_k2[16], hex_qgelu_k[16], hex_leaky[16];
-    float_to_ptx_hex(0.7978845608f, hex_gelu_k1, sizeof(hex_gelu_k1)); /* sqrt(2/pi) */
+    float_to_ptx_hex(0.7978845608f, hex_gelu_k1, sizeof(hex_gelu_k1));
     float_to_ptx_hex(0.044715f, hex_gelu_k2, sizeof(hex_gelu_k2));
     float_to_ptx_hex(1.702f, hex_qgelu_k, sizeof(hex_qgelu_k));
-    float_to_ptx_hex(0.01f, hex_leaky, sizeof(hex_leaky)); /* default slope */
+    float_to_ptx_hex(0.01f, hex_leaky, sizeof(hex_leaky));
 
     int pos = 0;
     pos += ptx_write_header(ptx + pos, PTX_BUF_SIZE - pos, cg->sm_version);
@@ -320,16 +322,14 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    neg.f32 %%f1, %%f0;\n\n");
         break;
     case UOP_EXP:
-        // exp(x) = exp2(x * log2(e))
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    mul.f32 %%f1, %%f0, 0f3FB8AA3B;\n" // log2(e) = 1.4426950f
+                        "    mul.f32 %%f1, %%f0, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f1, %%f1;\n\n");
         break;
     case UOP_LOG:
-        // log(x) = log2(x) * ln(2)
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    lg2.approx.f32 %%f1, %%f0;\n"
-                        "    mul.f32 %%f1, %%f1, 0f3F317218;\n\n"); // ln(2) = 0.6931472f
+                        "    mul.f32 %%f1, %%f1, 0f3F317218;\n\n");
         break;
     case UOP_SQRT:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
@@ -347,32 +347,29 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
             snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    cos.approx.f32 %%f1, %%f0;\n\n");
         break;
     case UOP_TAN:
-        // tan(x) = sin(x) / cos(x)
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    sin.approx.f32 %%f2, %%f0;\n"
                         "    cos.approx.f32 %%f3, %%f0;\n"
                         "    div.approx.f32 %%f1, %%f2, %%f3;\n\n");
         break;
     case UOP_SIGMOID:
-        // sigmoid(x) = 1/(1+exp(-x)) = 1/(1+exp2(-x*log2e))
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    neg.f32 %%f1, %%f0;\n"
-                        "    mul.f32 %%f1, %%f1, 0f3FB8AA3B;\n" // log2(e)
+                        "    mul.f32 %%f1, %%f1, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f1, %%f1;\n"
-                        "    add.f32 %%f1, %%f1, 0f3F800000;\n" // 1.0f
+                        "    add.f32 %%f1, %%f1, 0f3F800000;\n"
                         "    rcp.approx.f32 %%f1, %%f1;\n\n");
         break;
     case UOP_TANH:
-        // tanh(x) = 2*sigmoid(2x) - 1
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    add.f32 %%f1, %%f0, %%f0;\n"           // 2x
-                        "    neg.f32 %%f1, %%f1;\n"                 // -2x
-                        "    mul.f32 %%f1, %%f1, 0f3FB8AA3B;\n"     // -2x * log2(e)
-                        "    ex2.approx.f32 %%f1, %%f1;\n"          // exp(-2x)
-                        "    add.f32 %%f1, %%f1, 0f3F800000;\n"     // 1 + exp(-2x)
-                        "    rcp.approx.f32 %%f1, %%f1;\n"          // sigmoid(2x)
-                        "    add.f32 %%f1, %%f1, %%f1;\n"           // 2*sigmoid(2x)
-                        "    sub.f32 %%f1, %%f1, 0f3F800000;\n\n"); // - 1
+                        "    add.f32 %%f1, %%f0, %%f0;\n"
+                        "    neg.f32 %%f1, %%f1;\n"
+                        "    mul.f32 %%f1, %%f1, 0f3FB8AA3B;\n"
+                        "    ex2.approx.f32 %%f1, %%f1;\n"
+                        "    add.f32 %%f1, %%f1, 0f3F800000;\n"
+                        "    rcp.approx.f32 %%f1, %%f1;\n"
+                        "    add.f32 %%f1, %%f1, %%f1;\n"
+                        "    sub.f32 %%f1, %%f1, 0f3F800000;\n\n");
         break;
     case UOP_RECIP:
         pos +=
@@ -387,77 +384,70 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    cvt.rpi.f32.f32 %%f1, %%f0;\n\n");
         break;
     case UOP_ELU:
-        // ELU: x > 0 ? x : exp(x) - 1  (alpha=1.0)
-        // exp(x) = ex2(x * log2e)
+
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.gt.f32 %%p1, %%f0, 0f00000000;\n"  // x > 0?
-                        "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n"      // x * log2(e)
-                        "    ex2.approx.f32 %%f2, %%f2;\n"           // exp(x)
-                        "    sub.f32 %%f2, %%f2, 0f3F800000;\n"      // exp(x) - 1
-                        "    selp.f32 %%f1, %%f0, %%f2, %%p1;\n\n"); // x > 0 ? x : exp(x)-1
+                        "    setp.gt.f32 %%p1, %%f0, 0f00000000;\n"
+                        "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n"
+                        "    ex2.approx.f32 %%f2, %%f2;\n"
+                        "    sub.f32 %%f2, %%f2, 0f3F800000;\n"
+                        "    selp.f32 %%f1, %%f0, %%f2, %%p1;\n\n");
         break;
     case UOP_SELU:
-        // SELU: scale * (x > 0 ? x : alpha*(exp(x)-1))
-        // scale = 1.0507 = 0f3F86592A, alpha = 1.67326 = 0f3FD62E30
+
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.gt.f32 %%p1, %%f0, 0f00000000;\n" // x > 0?
-                        "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n"     // x * log2(e)
-                        "    ex2.approx.f32 %%f2, %%f2;\n"          // exp(x)
-                        "    sub.f32 %%f2, %%f2, 0f3F800000;\n"     // exp(x) - 1
-                        "    mul.f32 %%f2, %%f2, 0f3FD62E30;\n"     // alpha*(exp(x)-1)
-                        "    selp.f32 %%f1, %%f0, %%f2, %%p1;\n"    // x > 0 ? x : alpha*(exp(x)-1)
-                        "    mul.f32 %%f1, %%f1, 0f3F86592A;\n\n"); // * scale
+                        "    setp.gt.f32 %%p1, %%f0, 0f00000000;\n"
+                        "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n"
+                        "    ex2.approx.f32 %%f2, %%f2;\n"
+                        "    sub.f32 %%f2, %%f2, 0f3F800000;\n"
+                        "    mul.f32 %%f2, %%f2, 0f3FD62E30;\n"
+                        "    selp.f32 %%f1, %%f0, %%f2, %%p1;\n"
+                        "    mul.f32 %%f1, %%f1, 0f3F86592A;\n\n");
         break;
     case UOP_SILU:
-        // SiLU: x * sigmoid(x) = x / (1 + exp(-x))
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    neg.f32 %%f2, %%f0;\n"             // -x
-                        "    mul.f32 %%f2, %%f2, 0f3FB8AA3B;\n" // -x * log2(e)
-                        "    ex2.approx.f32 %%f2, %%f2;\n"      // exp(-x)
-                        "    add.f32 %%f2, %%f2, 0f3F800000;\n" // 1 + exp(-x)
-                        "    rcp.approx.f32 %%f2, %%f2;\n"      // sigmoid(x)
-                        "    mul.f32 %%f1, %%f0, %%f2;\n\n");   // x * sigmoid(x)
+                        "    neg.f32 %%f2, %%f0;\n"
+                        "    mul.f32 %%f2, %%f2, 0f3FB8AA3B;\n"
+                        "    ex2.approx.f32 %%f2, %%f2;\n"
+                        "    add.f32 %%f2, %%f2, 0f3F800000;\n"
+                        "    rcp.approx.f32 %%f2, %%f2;\n"
+                        "    mul.f32 %%f1, %%f0, %%f2;\n\n");
         break;
     case UOP_MISH:
-        // Mish: x * tanh(softplus(x)) = x * tanh(log(1 + exp(x)))
-        // softplus(x) = log(1+exp(x)) = log2(1+exp2(x*log2e)) * ln2
-        // tanh(sp) = 2*sigmoid(2*sp) - 1
+
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    // softplus(x) = log(1 + exp(x))\n"
-                        "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n" // x * log2(e)
-                        "    ex2.approx.f32 %%f2, %%f2;\n"      // exp(x)
-                        "    add.f32 %%f2, %%f2, 0f3F800000;\n" // 1 + exp(x)
-                        "    lg2.approx.f32 %%f2, %%f2;\n"      // log2(1+exp(x))
-                        "    mul.f32 %%f2, %%f2, 0f3F317218;\n" // * ln(2) = softplus(x)
+                        "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n"
+                        "    ex2.approx.f32 %%f2, %%f2;\n"
+                        "    add.f32 %%f2, %%f2, 0f3F800000;\n"
+                        "    lg2.approx.f32 %%f2, %%f2;\n"
+                        "    mul.f32 %%f2, %%f2, 0f3F317218;\n"
                         "    // tanh(softplus) = 2*sigmoid(2*sp) - 1\n"
-                        "    add.f32 %%f3, %%f2, %%f2;\n"       // 2*sp
-                        "    neg.f32 %%f3, %%f3;\n"             // -2*sp
-                        "    mul.f32 %%f3, %%f3, 0f3FB8AA3B;\n" // -2*sp * log2(e)
-                        "    ex2.approx.f32 %%f3, %%f3;\n"      // exp(-2*sp)
-                        "    add.f32 %%f3, %%f3, 0f3F800000;\n" // 1 + exp(-2*sp)
-                        "    rcp.approx.f32 %%f3, %%f3;\n"      // sigmoid(2*sp)
-                        "    add.f32 %%f3, %%f3, %%f3;\n"       // 2*sigmoid(2*sp)
-                        "    sub.f32 %%f3, %%f3, 0f3F800000;\n" // tanh(sp)
-                        "    mul.f32 %%f1, %%f0, %%f3;\n\n");   // x * tanh(sp)
+                        "    add.f32 %%f3, %%f2, %%f2;\n"
+                        "    neg.f32 %%f3, %%f3;\n"
+                        "    mul.f32 %%f3, %%f3, 0f3FB8AA3B;\n"
+                        "    ex2.approx.f32 %%f3, %%f3;\n"
+                        "    add.f32 %%f3, %%f3, 0f3F800000;\n"
+                        "    rcp.approx.f32 %%f3, %%f3;\n"
+                        "    add.f32 %%f3, %%f3, %%f3;\n"
+                        "    sub.f32 %%f3, %%f3, 0f3F800000;\n"
+                        "    mul.f32 %%f1, %%f0, %%f3;\n\n");
         break;
     case UOP_HARDSWISH:
-        // HardSwish: x > 3 ? x : x < -3 ? 0 : x*(x+3)/6
-        // 3.0 = 0f40400000, -3.0 = 0fC0400000, 1/6 = 0f3E2AAAAB
+
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.gt.f32 %%p1, %%f0, 0f40400000;\n"    // x > 3?
-                        "    setp.lt.f32 %%p2, %%f0, 0fC0400000;\n"    // x < -3?
-                        "    add.f32 %%f2, %%f0, 0f40400000;\n"        // x + 3
-                        "    mul.f32 %%f2, %%f0, %%f2;\n"              // x * (x + 3)
-                        "    mul.f32 %%f2, %%f2, 0f3E2AAAAB;\n"        // x*(x+3) / 6
-                        "    selp.f32 %%f1, 0f00000000, %%f2, %%p2;\n" // x < -3 ? 0 : mid
-                        "    selp.f32 %%f1, %%f0, %%f1, %%p1;\n\n");   // x > 3 ? x : result
+                        "    setp.gt.f32 %%p1, %%f0, 0f40400000;\n"
+                        "    setp.lt.f32 %%p2, %%f0, 0fC0400000;\n"
+                        "    add.f32 %%f2, %%f0, 0f40400000;\n"
+                        "    mul.f32 %%f2, %%f0, %%f2;\n"
+                        "    mul.f32 %%f2, %%f2, 0f3E2AAAAB;\n"
+                        "    selp.f32 %%f1, 0f00000000, %%f2, %%p2;\n"
+                        "    selp.f32 %%f1, %%f0, %%f1, %%p1;\n\n");
         break;
     case UOP_SQUARE:
         pos +=
             snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    mul.f32 %%f1, %%f0, %%f0;\n\n");
         break;
     case UOP_RSQRT:
-        // 1/sqrt(x), matching the CPU path (no fabs, unlike UOP_SQRT)
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    rsqrt.approx.f32 %%f1, %%f0;\n\n");
         break;
@@ -470,16 +460,14 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
             snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    lg2.approx.f32 %%f1, %%f0;\n\n");
         break;
     case UOP_SIGN:
-        // (x>0)?1:(x<0?-1:0); NaN -> 0 (ordered compares are false for NaN)
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    setp.gt.f32 %%p1, %%f0, 0f00000000;\n"
                         "    setp.lt.f32 %%p2, %%f0, 0f00000000;\n"
                         "    mov.f32 %%f1, 0f00000000;\n"
-                        "    selp.f32 %%f1, 0fBF800000, %%f1, %%p2;\n"     // x<0 ? -1 : 0
-                        "    selp.f32 %%f1, 0f3F800000, %%f1, %%p1;\n\n"); // x>0 ? 1 : prev
+                        "    selp.f32 %%f1, 0fBF800000, %%f1, %%p2;\n"
+                        "    selp.f32 %%f1, 0f3F800000, %%f1, %%p1;\n\n");
         break;
     case UOP_LEAKY_RELU:
-        // x > 0 ? x : slope*x (default slope 0.01, as ELU's fixed alpha)
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    setp.gt.f32 %%p1, %%f0, 0f00000000;\n"
                         "    mul.f32 %%f2, %%f0, %s;\n"
@@ -487,90 +475,81 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         hex_leaky);
         break;
     case UOP_RELU6:
-        // clamp(x, 0, 6) with NaN passthrough; 6.0 = 0f40C00000
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.lt.f32 %%p1, %%f0, 0f00000000;\n" // x < 0
-                        "    setp.gt.f32 %%p2, %%f0, 0f40C00000;\n" // x > 6
+                        "    setp.lt.f32 %%p1, %%f0, 0f00000000;\n"
+                        "    setp.gt.f32 %%p2, %%f0, 0f40C00000;\n"
                         "    mov.f32 %%f1, %%f0;\n"
-                        "    selp.f32 %%f1, 0f00000000, %%f1, %%p1;\n"     // x<0 ? 0 : x
-                        "    selp.f32 %%f1, 0f40C00000, %%f1, %%p2;\n\n"); // x>6 ? 6 : prev
+                        "    selp.f32 %%f1, 0f00000000, %%f1, %%p1;\n"
+                        "    selp.f32 %%f1, 0f40C00000, %%f1, %%p2;\n\n");
         break;
     case UOP_HARD_TANH:
-        // clamp(x, -1, 1) with NaN passthrough
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.lt.f32 %%p1, %%f0, 0fBF800000;\n" // x < -1
-                        "    setp.gt.f32 %%p2, %%f0, 0f3F800000;\n" // x > 1
+                        "    setp.lt.f32 %%p1, %%f0, 0fBF800000;\n"
+                        "    setp.gt.f32 %%p2, %%f0, 0f3F800000;\n"
                         "    mov.f32 %%f1, %%f0;\n"
                         "    selp.f32 %%f1, 0fBF800000, %%f1, %%p1;\n"
                         "    selp.f32 %%f1, 0f3F800000, %%f1, %%p2;\n\n");
         break;
     case UOP_HARD_SIGMOID:
-        // min(max((x+3)/6, 0), 1); PTX min/max.f32 return the non-NaN operand,
-        // matching the CPU fmin/fmax. 3.0=0f40400000, 1/6=0f3E2AAAAB
+
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    add.f32 %%f1, %%f0, 0f40400000;\n"     // x + 3
-                        "    mul.f32 %%f1, %%f1, 0f3E2AAAAB;\n"     // (x+3)/6
-                        "    max.f32 %%f1, %%f1, 0f00000000;\n"     // max(., 0)
-                        "    min.f32 %%f1, %%f1, 0f3F800000;\n\n"); // min(., 1)
+                        "    add.f32 %%f1, %%f0, 0f40400000;\n"
+                        "    mul.f32 %%f1, %%f1, 0f3E2AAAAB;\n"
+                        "    max.f32 %%f1, %%f1, 0f00000000;\n"
+                        "    min.f32 %%f1, %%f1, 0f3F800000;\n\n");
         break;
     case UOP_QUICK_GELU:
-        // x * sigmoid(1.702*x) = x / (1 + exp(-1.702*x)); exp via ex2(y*log2e)
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    neg.f32 %%f2, %%f0;\n"             // -x
-                        "    mul.f32 %%f2, %%f2, %s;\n"         // -1.702x
-                        "    mul.f32 %%f2, %%f2, 0f3FB8AA3B;\n" // * log2(e)
-                        "    ex2.approx.f32 %%f2, %%f2;\n"      // exp(-1.702x)
-                        "    add.f32 %%f2, %%f2, 0f3F800000;\n" // 1 + exp(...)
-                        "    rcp.approx.f32 %%f2, %%f2;\n"      // sigmoid(1.702x)
+                        "    neg.f32 %%f2, %%f0;\n"
+                        "    mul.f32 %%f2, %%f2, %s;\n"
+                        "    mul.f32 %%f2, %%f2, 0f3FB8AA3B;\n"
+                        "    ex2.approx.f32 %%f2, %%f2;\n"
+                        "    add.f32 %%f2, %%f2, 0f3F800000;\n"
+                        "    rcp.approx.f32 %%f2, %%f2;\n"
                         "    mul.f32 %%f1, %%f0, %%f2;\n\n",
                         hex_qgelu_k);
         break;
     case UOP_GELU:
-        // 0.5*x*(1 + tanh(k1*(x + k2*x^3))), tanh via 2*sigmoid(2y)-1.
-        // k1 = sqrt(2/pi), k2 = 0.044715; matches the CPU tanh approximation.
+
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    mul.f32 %%f2, %%f0, %%f0;\n"       // x^2
-                        "    mul.f32 %%f2, %%f2, %%f0;\n"       // x^3
-                        "    mul.f32 %%f2, %%f2, %s;\n"         // k2*x^3
-                        "    add.f32 %%f2, %%f2, %%f0;\n"       // x + k2*x^3
-                        "    mul.f32 %%f2, %%f2, %s;\n"         // y = k1*(...)
-                        "    add.f32 %%f3, %%f2, %%f2;\n"       // 2y
-                        "    neg.f32 %%f3, %%f3;\n"             // -2y
-                        "    mul.f32 %%f3, %%f3, 0f3FB8AA3B;\n" // -2y*log2e
-                        "    ex2.approx.f32 %%f3, %%f3;\n"      // exp(-2y)
-                        "    add.f32 %%f3, %%f3, 0f3F800000;\n" // 1+exp(-2y)
-                        "    rcp.approx.f32 %%f3, %%f3;\n"      // sigmoid(2y)
-                        "    add.f32 %%f3, %%f3, %%f3;\n"       // 2*sigmoid
-                        "    sub.f32 %%f3, %%f3, 0f3F800000;\n" // tanh(y)
-                        "    add.f32 %%f3, %%f3, 0f3F800000;\n" // 1+tanh(y)
-                        "    mul.f32 %%f1, %%f0, 0f3F000000;\n" // 0.5x
-                        "    mul.f32 %%f1, %%f1, %%f3;\n\n",    // 0.5x*(1+tanh)
+                        "    mul.f32 %%f2, %%f0, %%f0;\n"
+                        "    mul.f32 %%f2, %%f2, %%f0;\n"
+                        "    mul.f32 %%f2, %%f2, %s;\n"
+                        "    add.f32 %%f2, %%f2, %%f0;\n"
+                        "    mul.f32 %%f2, %%f2, %s;\n"
+                        "    add.f32 %%f3, %%f2, %%f2;\n"
+                        "    neg.f32 %%f3, %%f3;\n"
+                        "    mul.f32 %%f3, %%f3, 0f3FB8AA3B;\n"
+                        "    ex2.approx.f32 %%f3, %%f3;\n"
+                        "    add.f32 %%f3, %%f3, 0f3F800000;\n"
+                        "    rcp.approx.f32 %%f3, %%f3;\n"
+                        "    add.f32 %%f3, %%f3, %%f3;\n"
+                        "    sub.f32 %%f3, %%f3, 0f3F800000;\n"
+                        "    add.f32 %%f3, %%f3, 0f3F800000;\n"
+                        "    mul.f32 %%f1, %%f0, 0f3F000000;\n"
+                        "    mul.f32 %%f1, %%f1, %%f3;\n\n",
                         hex_gelu_k2, hex_gelu_k1);
         break;
     case UOP_ROUND:
-        // round to nearest even, matching rintf/the CPU kernel
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    cvt.rni.f32.f32 %%f1, %%f0;\n\n");
         break;
     case UOP_LOG10:
-        // log10(x) = log2(x) / log2(10)
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    lg2.approx.f32 %%f1, %%f0;\n"
-                        "    mul.f32 %%f1, %%f1, 0f3E9A209B;\n\n"); // 1/log2(10)
+                        "    mul.f32 %%f1, %%f1, 0f3E9A209B;\n\n");
         break;
     case UOP_SINH:
-        // (exp(x) - exp(-x)) / 2, exp(x) = ex2(x*log2e)
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n" // x*log2e
-                        "    ex2.approx.f32 %%f2, %%f2;\n"      // exp(x)
+                        "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n"
+                        "    ex2.approx.f32 %%f2, %%f2;\n"
                         "    neg.f32 %%f3, %%f0;\n"
                         "    mul.f32 %%f3, %%f3, 0f3FB8AA3B;\n"
-                        "    ex2.approx.f32 %%f3, %%f3;\n" // exp(-x)
+                        "    ex2.approx.f32 %%f3, %%f3;\n"
                         "    sub.f32 %%f1, %%f2, %%f3;\n"
-                        "    mul.f32 %%f1, %%f1, 0f3F000000;\n\n"); // * 0.5
+                        "    mul.f32 %%f1, %%f1, 0f3F000000;\n\n");
         break;
     case UOP_COSH:
-        // (exp(x) + exp(-x)) / 2
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f2, %%f2;\n"
@@ -581,35 +560,32 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    mul.f32 %%f1, %%f1, 0f3F000000;\n\n");
         break;
     case UOP_ASINH:
-        // ln(x + sqrt(x*x + 1)) = log2(...) * ln2
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    mul.f32 %%f2, %%f0, %%f0;\n"       // x*x
-                        "    add.f32 %%f2, %%f2, 0f3F800000;\n" // x*x + 1
+                        "    mul.f32 %%f2, %%f0, %%f0;\n"
+                        "    add.f32 %%f2, %%f2, 0f3F800000;\n"
                         "    sqrt.approx.f32 %%f2, %%f2;\n"
-                        "    add.f32 %%f2, %%f2, %%f0;\n" // x + sqrt(x*x+1)
+                        "    add.f32 %%f2, %%f2, %%f0;\n"
                         "    lg2.approx.f32 %%f2, %%f2;\n"
-                        "    mul.f32 %%f1, %%f2, 0f3F317218;\n\n"); // * ln2
+                        "    mul.f32 %%f1, %%f2, 0f3F317218;\n\n");
         break;
     case UOP_ACOSH:
-        // ln(x + sqrt(x*x - 1)), defined for x >= 1
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    mul.f32 %%f2, %%f0, %%f0;\n"       // x*x
-                        "    sub.f32 %%f2, %%f2, 0f3F800000;\n" // x*x - 1
+                        "    mul.f32 %%f2, %%f0, %%f0;\n"
+                        "    sub.f32 %%f2, %%f2, 0f3F800000;\n"
                         "    sqrt.approx.f32 %%f2, %%f2;\n"
-                        "    add.f32 %%f2, %%f2, %%f0;\n" // x + sqrt(x*x-1)
+                        "    add.f32 %%f2, %%f2, %%f0;\n"
                         "    lg2.approx.f32 %%f2, %%f2;\n"
-                        "    mul.f32 %%f1, %%f2, 0f3F317218;\n\n"); // * ln2
+                        "    mul.f32 %%f1, %%f2, 0f3F317218;\n\n");
         break;
     case UOP_ATANH:
-        // 0.5 * ln((1+x)/(1-x)) = log2((1+x)/(1-x)) * (ln2 / 2)
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    add.f32 %%f2, %%f0, 0f3F800000;\n" // 1 + x
+                        "    add.f32 %%f2, %%f0, 0f3F800000;\n"
                         "    mov.f32 %%f3, 0f3F800000;\n"
-                        "    sub.f32 %%f3, %%f3, %%f0;\n" // 1 - x
+                        "    sub.f32 %%f3, %%f3, %%f0;\n"
                         "    rcp.approx.f32 %%f3, %%f3;\n"
-                        "    mul.f32 %%f2, %%f2, %%f3;\n" // (1+x)/(1-x)
+                        "    mul.f32 %%f2, %%f2, %%f3;\n"
                         "    lg2.approx.f32 %%f2, %%f2;\n"
-                        "    mul.f32 %%f1, %%f2, 0f3EB17218;\n\n"); // * ln2/2
+                        "    mul.f32 %%f1, %%f2, 0f3EB17218;\n\n");
         break;
     default:
         cml_free(ptx);
@@ -630,7 +606,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
  * @return (char*)
  */
 char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) {
-    if (!cg || !kernel_name)
+    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
         return NULL;
 
     char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
@@ -662,13 +638,18 @@ char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name)
                         "    div.approx.f32 %%f2, %%f0, %%f1;\n\n");
         break;
     case UOP_MAX:
-        pos +=
-            snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    max.f32 %%f2, %%f0, %%f1;\n\n");
+        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
+                        "    max.f32 %%f2, %%f0, %%f1;\n"
+                        "    setp.nan.f32 %%p1, %%f0, %%f1;\n"
+                        "    add.f32 %%f3, %%f0, %%f1;\n"
+                        "    selp.f32 %%f2, %%f3, %%f2, %%p1;\n\n");
         break;
     case UOP_MINIMUM:
-        // PTX min.f32 returns the non-NaN operand, as the existing MAX case
-        pos +=
-            snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    min.f32 %%f2, %%f0, %%f1;\n\n");
+        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
+                        "    min.f32 %%f2, %%f0, %%f1;\n"
+                        "    setp.nan.f32 %%p1, %%f0, %%f1;\n"
+                        "    add.f32 %%f3, %%f0, %%f1;\n"
+                        "    selp.f32 %%f2, %%f3, %%f2, %%p1;\n\n");
         break;
     case UOP_CMPGT:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
@@ -691,38 +672,33 @@ char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name)
                         "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
         break;
     case UOP_CMPNE:
-        // PTX setp.ne is true when either operand is NaN, matching C's a != b
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    setp.ne.f32 %%p1, %%f0, %%f1;\n"
                         "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
         break;
     case UOP_POW:
-        // pow(a,b) = exp2(b * log2(a))
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    lg2.approx.f32 %%f2, %%f0;\n"     // log2(a)
-                        "    mul.f32 %%f2, %%f1, %%f2;\n"      // b * log2(a)
-                        "    ex2.approx.f32 %%f2, %%f2;\n\n"); // 2^(b*log2(a))
+                        "    lg2.approx.f32 %%f2, %%f0;\n"
+                        "    mul.f32 %%f2, %%f1, %%f2;\n"
+                        "    ex2.approx.f32 %%f2, %%f2;\n\n");
         break;
     case UOP_CMPLT:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    setp.lt.f32 %%p1, %%f0, %%f1;\n"
-                        "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n"); // 1.0 : 0.0
+                        "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
         break;
     case UOP_MOD:
-        // mod(a, b) = a - b * floor(a / b). Must use div.rn (IEEE round-to-
-        // nearest), NOT div.approx: the ~2 ULP error of div.approx makes
-        // floor(a/b) off-by-one on exact quotients (e.g. floor(6/3) -> 1).
+
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    div.rn.f32 %%f2, %%f0, %%f1;\n"  // a / b (full precision)
-                        "    cvt.rmi.f32.f32 %%f2, %%f2;\n"   // floor(a / b)
-                        "    mul.f32 %%f2, %%f2, %%f1;\n"     // b * floor(a/b)
-                        "    sub.f32 %%f2, %%f0, %%f2;\n\n"); // a - b*floor(a/b)
+                        "    div.rn.f32 %%f2, %%f0, %%f1;\n"
+                        "    cvt.rmi.f32.f32 %%f2, %%f2;\n"
+                        "    mul.f32 %%f2, %%f2, %%f1;\n"
+                        "    sub.f32 %%f2, %%f0, %%f2;\n\n");
         break;
     case UOP_IDIV:
-        // idiv(a, b) = floor(a / b) - div.rn for the same reason as MOD.
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    div.rn.f32 %%f2, %%f0, %%f1;\n"    // a / b (full precision)
-                        "    cvt.rmi.f32.f32 %%f2, %%f2;\n\n"); // floor(a / b)
+                        "    div.rn.f32 %%f2, %%f0, %%f1;\n"
+                        "    cvt.rmi.f32.f32 %%f2, %%f2;\n\n");
         break;
     default:
         cml_free(ptx);
@@ -742,7 +718,7 @@ char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name)
  * @return (char*)
  */
 char* cml_ptx_gen_fill(CMLPTXCodegen* cg, float value, const char* kernel_name) {
-    if (!cg || !kernel_name)
+    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
         return NULL;
 
     char hex[16];
@@ -793,7 +769,7 @@ char* cml_ptx_gen_fill(CMLPTXCodegen* cg, float value, const char* kernel_name) 
  * @return (char*)
  */
 char* cml_ptx_gen_where(CMLPTXCodegen* cg, const char* kernel_name) {
-    if (!cg || !kernel_name)
+    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
         return NULL;
 
     char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
@@ -857,7 +833,7 @@ char* cml_ptx_gen_where(CMLPTXCodegen* cg, const char* kernel_name) {
  * @return (char*)
  */
 char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) {
-    if (!cg || !kernel_name)
+    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
         return NULL;
     if (op != UOP_SUM && op != UOP_MEAN && op != UOP_MAX_REDUCE && op != UOP_MIN_REDUCE &&
         op != UOP_PROD) {
@@ -871,7 +847,6 @@ char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_na
     int pos = 0;
     pos += ptx_write_header(ptx + pos, PTX_BUF_SIZE - pos, cg->sm_version);
 
-    // Atomic reduction: each thread processes one element and atomically updates output
     pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                     ".visible .entry %s(\n"
                     "    .param .u64 param_in,\n"
@@ -898,7 +873,6 @@ char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_na
                     kernel_name);
 
     if (op == UOP_MEAN) {
-        // Divide by n before atomic add
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    // Divide by n for mean\n"
                         "    cvt.rn.f32.u32 %%f1, %%r4;\n"
@@ -906,7 +880,6 @@ char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_na
     }
 
     if (op == UOP_SUM || op == UOP_MEAN) {
-        // atom.global.add.f32 is natively supported
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    // Atomic add to output\n"
                         "    ld.param.u64 %%rd4, [param_out];\n"
@@ -914,55 +887,58 @@ char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_na
                         "    ret;\n"
                         "}\n");
     } else if (op == UOP_MAX_REDUCE) {
-        // CAS loop for atomic max: load old, compute max, atomicCAS until success
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    // CAS loop for atomic max\n"
                         "    ld.param.u64 %%rd4, [param_out];\n"
-                        "    ld.global.f32 %%f1, [%%rd4];\n" // old = *out
-                        "    mov.b32 %%r5, %%f1;\n"          // old_bits
+                        "    ld.global.f32 %%f1, [%%rd4];\n"
+                        "    mov.b32 %%r5, %%f1;\n"
                         "CAS_MAX_%s:\n"
-                        "    max.f32 %%f2, %%f1, %%f0;\n" // desired = max(old, val)
-                        "    mov.b32 %%r6, %%f2;\n"       // desired_bits
+                        "    max.f32 %%f2, %%f1, %%f0;\n"
+                        "    setp.nan.f32 %%p2, %%f1, %%f0;\n"
+                        "    add.f32 %%f3, %%f1, %%f0;\n"
+                        "    selp.f32 %%f2, %%f3, %%f2, %%p2;\n"
+                        "    mov.b32 %%r6, %%f2;\n"
                         "    atom.global.cas.b32 %%r7, [%%rd4], %%r5, %%r6;\n"
-                        "    setp.ne.u32 %%p1, %%r7, %%r5;\n" // swapped?
-                        "    mov.b32 %%f1, %%r7;\n"           // old = returned
-                        "    mov.u32 %%r5, %%r7;\n"           // old_bits = returned
+                        "    setp.ne.u32 %%p1, %%r7, %%r5;\n"
+                        "    mov.b32 %%f1, %%r7;\n"
+                        "    mov.u32 %%r5, %%r7;\n"
                         "    @%%p1 bra CAS_MAX_%s;\n"
                         "    ret;\n"
                         "}\n",
                         kernel_name, kernel_name);
     } else if (op == UOP_MIN_REDUCE) {
-        // CAS loop for atomic min
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    // CAS loop for atomic min\n"
                         "    ld.param.u64 %%rd4, [param_out];\n"
-                        "    ld.global.f32 %%f1, [%%rd4];\n" // old = *out
-                        "    mov.b32 %%r5, %%f1;\n"          // old_bits
+                        "    ld.global.f32 %%f1, [%%rd4];\n"
+                        "    mov.b32 %%r5, %%f1;\n"
                         "CAS_MIN_%s:\n"
-                        "    min.f32 %%f2, %%f1, %%f0;\n" // desired = min(old, val)
-                        "    mov.b32 %%r6, %%f2;\n"       // desired_bits
+                        "    min.f32 %%f2, %%f1, %%f0;\n"
+                        "    setp.nan.f32 %%p2, %%f1, %%f0;\n"
+                        "    add.f32 %%f3, %%f1, %%f0;\n"
+                        "    selp.f32 %%f2, %%f3, %%f2, %%p2;\n"
+                        "    mov.b32 %%r6, %%f2;\n"
                         "    atom.global.cas.b32 %%r7, [%%rd4], %%r5, %%r6;\n"
-                        "    setp.ne.u32 %%p1, %%r7, %%r5;\n" // swapped?
-                        "    mov.b32 %%f1, %%r7;\n"           // old = returned
-                        "    mov.u32 %%r5, %%r7;\n"           // old_bits = returned
+                        "    setp.ne.u32 %%p1, %%r7, %%r5;\n"
+                        "    mov.b32 %%f1, %%r7;\n"
+                        "    mov.u32 %%r5, %%r7;\n"
                         "    @%%p1 bra CAS_MIN_%s;\n"
                         "    ret;\n"
                         "}\n",
                         kernel_name, kernel_name);
     } else if (op == UOP_PROD) {
-        // CAS loop for atomic mul
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    // CAS loop for atomic mul (product)\n"
                         "    ld.param.u64 %%rd4, [param_out];\n"
-                        "    ld.global.f32 %%f1, [%%rd4];\n" // old = *out
-                        "    mov.b32 %%r5, %%f1;\n"          // old_bits
+                        "    ld.global.f32 %%f1, [%%rd4];\n"
+                        "    mov.b32 %%r5, %%f1;\n"
                         "CAS_MUL_%s:\n"
-                        "    mul.f32 %%f2, %%f1, %%f0;\n" // desired = old * val
-                        "    mov.b32 %%r6, %%f2;\n"       // desired_bits
+                        "    mul.f32 %%f2, %%f1, %%f0;\n"
+                        "    mov.b32 %%r6, %%f2;\n"
                         "    atom.global.cas.b32 %%r7, [%%rd4], %%r5, %%r6;\n"
-                        "    setp.ne.u32 %%p1, %%r7, %%r5;\n" // swapped?
-                        "    mov.b32 %%f1, %%r7;\n"           // old = returned
-                        "    mov.u32 %%r5, %%r7;\n"           // old_bits = returned
+                        "    setp.ne.u32 %%p1, %%r7, %%r5;\n"
+                        "    mov.b32 %%f1, %%r7;\n"
+                        "    mov.u32 %%r5, %%r7;\n"
                         "    @%%p1 bra CAS_MUL_%s;\n"
                         "    ret;\n"
                         "}\n",
@@ -980,7 +956,7 @@ char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_na
  * @return (char*)
  */
 char* cml_ptx_gen_matmul(CMLPTXCodegen* cg, const char* kernel_name) {
-    if (!cg || !kernel_name)
+    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
         return NULL;
 
     char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
@@ -990,8 +966,6 @@ char* cml_ptx_gen_matmul(CMLPTXCodegen* cg, const char* kernel_name) {
     int pos = 0;
     pos += ptx_write_header(ptx + pos, PTX_BUF_SIZE - pos, cg->sm_version);
 
-    // Simple matmul: C[row][col] = sum_k A[row][k] * B[k][col]
-    // Grid: (M, N), each thread computes one output element
     pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                     ".visible .entry %s(\n"
                     "    .param .u64 param_a,\n"
@@ -1010,11 +984,11 @@ char* cml_ptx_gen_matmul(CMLPTXCodegen* cg, const char* kernel_name) {
                     "    mov.u32 %%r0, %%tid.x;\n"
                     "    mov.u32 %%r1, %%ctaid.x;\n"
                     "    mov.u32 %%r2, %%ntid.x;\n"
-                    "    mad.lo.u32 %%r3, %%r1, %%r2, %%r0;\n" // row
+                    "    mad.lo.u32 %%r3, %%r1, %%r2, %%r0;\n"
                     "    mov.u32 %%r4, %%tid.y;\n"
                     "    mov.u32 %%r5, %%ctaid.y;\n"
                     "    mov.u32 %%r6, %%ntid.y;\n"
-                    "    mad.lo.u32 %%r7, %%r5, %%r6, %%r4;\n" // col
+                    "    mad.lo.u32 %%r7, %%r5, %%r6, %%r4;\n"
                     "\n"
                     "    // Bounds check\n"
                     "    ld.param.u32 %%r8, [param_M];\n"
@@ -1071,15 +1045,13 @@ char* cml_ptx_gen_matmul(CMLPTXCodegen* cg, const char* kernel_name) {
  * @return (char*)
  */
 char* cml_ptx_gen_tiled_matmul(CMLPTXCodegen* cg, const char* kernel_name) {
-    if (!cg || !kernel_name)
+    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
         return NULL;
 
     char* src = (char*)cml_malloc(CUDA_SRC_BUF_SIZE);
     if (!src)
         return NULL;
 
-    // Generate CUDA C source for 16x16 tiled matmul using shared memory.
-    // This will be compiled via NVRTC (cml_cuda_compile_source).
     int pos = 0;
     pos += snprintf(src + pos, (size_t)(CUDA_SRC_BUF_SIZE - pos),
                     "#define TILE_SIZE 16\n\n"
@@ -1142,16 +1114,13 @@ char* cml_ptx_gen_tiled_matmul(CMLPTXCodegen* cg, const char* kernel_name) {
  * @return (char*)
  */
 char* cml_ptx_gen_conv2d(CMLPTXCodegen* cg, const char* kernel_name) {
-    if (!cg || !kernel_name)
+    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
         return NULL;
 
     char* src = (char*)cml_malloc(CUDA_SRC_BUF_SIZE);
     if (!src)
         return NULL;
 
-    // Generate CUDA C source for direct conv2d kernel.
-    // Layout: NCHW for input, OIHW for weight.
-    // Each thread computes one output element.
     int pos = 0;
     pos += snprintf(src + pos, (size_t)(CUDA_SRC_BUF_SIZE - pos),
                     "extern \"C\" __global__ void %s(\n"
@@ -1216,6 +1185,13 @@ char* cml_ptx_gen_conv2d(CMLPTXCodegen* cg, const char* kernel_name) {
     return src;
 }
 
+/** True when t is a dense, offset-free float32 tensor with host data and numel elements. @param t
+ * Tensor* @param numel size_t @return bool */
+static bool ptx_dense_f32(const Tensor* t, size_t numel) {
+    return t && t->data && t->dtype == DTYPE_FLOAT32 && t->is_contiguous &&
+           t->storage_offset == 0 && t->numel == numel && numel > 0 && numel <= INT32_MAX;
+}
+
 /**
  * Execute one IR node via PTX: generate the kernel, JIT it on the CUDA backend, upload
  * inputs, launch, and download the result. Returns -1 for unsupported ops (CPU fallback).
@@ -1229,6 +1205,8 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
 
     Tensor* out  = node->output;
     UOpType type = node->type;
+    if (out->dtype != DTYPE_FLOAT32 || out->numel == 0 || out->numel > INT32_MAX)
+        return -1;
 
     if (!out->data && out->numel > 0) {
         size_t sz = out->numel * sizeof(float);
@@ -1249,7 +1227,7 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
     int result           = -1;
 
     if (ptx_is_unary_op(type)) {
-        if (node->num_inputs < 1 || !node->inputs[0] || !node->inputs[0]->data)
+        if (node->num_inputs < 1 || !ptx_dense_f32(node->inputs[0], out->numel))
             return -1;
 
         ptx_code = cml_ptx_gen_unary(cg, type, fn_name);
@@ -1268,16 +1246,17 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!d_in || !d_out)
             goto unary_cleanup;
 
-        cml_cuda_memcpy_h2d(cuda, d_in, node->inputs[0]->data, in_bytes);
+        if (cml_cuda_memcpy_h2d(cuda, d_in, node->inputs[0]->data, in_bytes) != 0)
+            goto unary_cleanup;
 
         int32_t n    = (int32_t)out->numel;
         void* args[] = {&d_in, &d_out, &n};
         int grid     = ((int)out->numel + PTX_BLOCK_SIZE - 1) / PTX_BLOCK_SIZE;
         cml_cuda_kernel_set_launch_config(kernel, grid, 1, 1, PTX_BLOCK_SIZE, 1, 1);
         if (cml_cuda_launch_kernel(cuda, kernel, args, 3) == 0) {
-            cml_cuda_synchronize(cuda);
-            cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes);
-            result = 0;
+            if (cml_cuda_synchronize(cuda) == 0 &&
+                cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes) == 0)
+                result = 0;
         }
 
     unary_cleanup:
@@ -1294,8 +1273,8 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
     }
 
     if (ptx_is_binary_op(type)) {
-        if (node->num_inputs < 2 || !node->inputs[0] || !node->inputs[1] ||
-            !node->inputs[0]->data || !node->inputs[1]->data)
+        if (node->num_inputs < 2 || !ptx_dense_f32(node->inputs[0], out->numel) ||
+            !ptx_dense_f32(node->inputs[1], out->numel))
             return -1;
 
         ptx_code = cml_ptx_gen_binary(cg, type, fn_name);
@@ -1316,17 +1295,18 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!d_a || !d_b || !d_out)
             goto binary_cleanup;
 
-        cml_cuda_memcpy_h2d(cuda, d_a, node->inputs[0]->data, a_bytes);
-        cml_cuda_memcpy_h2d(cuda, d_b, node->inputs[1]->data, b_bytes);
+        if (cml_cuda_memcpy_h2d(cuda, d_a, node->inputs[0]->data, a_bytes) != 0 ||
+            cml_cuda_memcpy_h2d(cuda, d_b, node->inputs[1]->data, b_bytes) != 0)
+            goto binary_cleanup;
 
         int32_t n    = (int32_t)out->numel;
         void* args[] = {&d_a, &d_b, &d_out, &n};
         int grid     = ((int)out->numel + PTX_BLOCK_SIZE - 1) / PTX_BLOCK_SIZE;
         cml_cuda_kernel_set_launch_config(kernel, grid, 1, 1, PTX_BLOCK_SIZE, 1, 1);
         if (cml_cuda_launch_kernel(cuda, kernel, args, 4) == 0) {
-            cml_cuda_synchronize(cuda);
-            cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes);
-            result = 0;
+            if (cml_cuda_synchronize(cuda) == 0 &&
+                cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes) == 0)
+                result = 0;
         }
 
     binary_cleanup:
@@ -1345,7 +1325,8 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
     }
 
     if (ptx_is_reduction(type)) {
-        if (node->num_inputs < 1 || !node->inputs[0] || !node->inputs[0]->data)
+        if (out->numel != 1 || node->num_inputs < 1 || !node->inputs[0] ||
+            !ptx_dense_f32(node->inputs[0], node->inputs[0]->numel))
             return -1;
 
         ptx_code = cml_ptx_gen_reduction(cg, type, fn_name);
@@ -1364,31 +1345,27 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!d_in || !d_out)
             goto reduce_cleanup;
 
-        cml_cuda_memcpy_h2d(cuda, d_in, node->inputs[0]->data, in_bytes);
+        if (cml_cuda_memcpy_h2d(cuda, d_in, node->inputs[0]->data, in_bytes) != 0)
+            goto reduce_cleanup;
 
-        // Zero-init output for atomics (SUM/MEAN/PROD need identity init)
-        if (type == UOP_PROD) {
-            float one = 1.0f;
-            cml_cuda_memcpy_h2d(cuda, d_out, &one, sizeof(float));
-        } else if (type == UOP_MAX_REDUCE) {
-            float neg_inf = -INFINITY;
-            cml_cuda_memcpy_h2d(cuda, d_out, &neg_inf, sizeof(float));
-        } else if (type == UOP_MIN_REDUCE) {
-            float pos_inf = INFINITY;
-            cml_cuda_memcpy_h2d(cuda, d_out, &pos_inf, sizeof(float));
-        } else {
-            float zero = 0.0f;
-            cml_cuda_memcpy_h2d(cuda, d_out, &zero, sizeof(float));
-        }
+        float init = 0.0f;
+        if (type == UOP_PROD)
+            init = 1.0f;
+        else if (type == UOP_MAX_REDUCE)
+            init = -INFINITY;
+        else if (type == UOP_MIN_REDUCE)
+            init = INFINITY;
+        if (cml_cuda_memcpy_h2d(cuda, d_out, &init, sizeof(float)) != 0)
+            goto reduce_cleanup;
 
         int32_t n    = (int32_t)node->inputs[0]->numel;
         void* args[] = {&d_in, &d_out, &n};
         int grid     = ((int)node->inputs[0]->numel + PTX_BLOCK_SIZE - 1) / PTX_BLOCK_SIZE;
         cml_cuda_kernel_set_launch_config(kernel, grid, 1, 1, PTX_BLOCK_SIZE, 1, 1);
         if (cml_cuda_launch_kernel(cuda, kernel, args, 3) == 0) {
-            cml_cuda_synchronize(cuda);
-            cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes);
-            result = 0;
+            if (cml_cuda_synchronize(cuda) == 0 &&
+                cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes) == 0)
+                result = 0;
         }
 
     reduce_cleanup:
@@ -1427,9 +1404,9 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         int grid     = ((int)out->numel + PTX_BLOCK_SIZE - 1) / PTX_BLOCK_SIZE;
         cml_cuda_kernel_set_launch_config(kernel, grid, 1, 1, PTX_BLOCK_SIZE, 1, 1);
         if (cml_cuda_launch_kernel(cuda, kernel, args, 2) == 0) {
-            cml_cuda_synchronize(cuda);
-            cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes);
-            result = 0;
+            if (cml_cuda_synchronize(cuda) == 0 &&
+                cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes) == 0)
+                result = 0;
         }
 
     fill_cleanup:
@@ -1444,8 +1421,9 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
     }
 
     if (type == UOP_WHERE) {
-        if (node->num_inputs < 3 || !node->inputs[0] || !node->inputs[1] || !node->inputs[2] ||
-            !node->inputs[0]->data || !node->inputs[1]->data || !node->inputs[2]->data)
+        if (node->num_inputs < 3 || !ptx_dense_f32(node->inputs[0], out->numel) ||
+            !ptx_dense_f32(node->inputs[1], out->numel) ||
+            !ptx_dense_f32(node->inputs[2], out->numel))
             return -1;
 
         ptx_code = cml_ptx_gen_where(cg, fn_name);
@@ -1468,18 +1446,19 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!d_c || !d_a || !d_b || !d_out)
             goto where_cleanup;
 
-        cml_cuda_memcpy_h2d(cuda, d_c, node->inputs[0]->data, c_bytes);
-        cml_cuda_memcpy_h2d(cuda, d_a, node->inputs[1]->data, a_bytes);
-        cml_cuda_memcpy_h2d(cuda, d_b, node->inputs[2]->data, b_bytes);
+        if (cml_cuda_memcpy_h2d(cuda, d_c, node->inputs[0]->data, c_bytes) != 0 ||
+            cml_cuda_memcpy_h2d(cuda, d_a, node->inputs[1]->data, a_bytes) != 0 ||
+            cml_cuda_memcpy_h2d(cuda, d_b, node->inputs[2]->data, b_bytes) != 0)
+            goto where_cleanup;
 
         int32_t n    = (int32_t)out->numel;
         void* args[] = {&d_c, &d_a, &d_b, &d_out, &n};
         int grid     = ((int)out->numel + PTX_BLOCK_SIZE - 1) / PTX_BLOCK_SIZE;
         cml_cuda_kernel_set_launch_config(kernel, grid, 1, 1, PTX_BLOCK_SIZE, 1, 1);
         if (cml_cuda_launch_kernel(cuda, kernel, args, 5) == 0) {
-            cml_cuda_synchronize(cuda);
-            cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes);
-            result = 0;
+            if (cml_cuda_synchronize(cuda) == 0 &&
+                cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes) == 0)
+                result = 0;
         }
 
     where_cleanup:
@@ -1505,7 +1484,9 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
             return -1;
         Tensor* a = node->inputs[0];
         Tensor* b = node->inputs[1];
-        if (a->ndim < 2 || b->ndim < 2)
+        if (a->ndim != 2 || b->ndim != 2 || a->shape[1] != b->shape[0] ||
+            !ptx_dense_f32(a, a->numel) || !ptx_dense_f32(b, b->numel) ||
+            out->numel != (size_t)a->shape[0] * (size_t)b->shape[1])
             return -1;
 
         ptx_code = cml_ptx_gen_matmul(cg, fn_name);
@@ -1526,22 +1507,22 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!d_A || !d_B || !d_C)
             goto matmul_cleanup;
 
-        cml_cuda_memcpy_h2d(cuda, d_A, a->data, a_bytes);
-        cml_cuda_memcpy_h2d(cuda, d_B, b->data, b_bytes);
+        if (cml_cuda_memcpy_h2d(cuda, d_A, a->data, a_bytes) != 0 ||
+            cml_cuda_memcpy_h2d(cuda, d_B, b->data, b_bytes) != 0)
+            goto matmul_cleanup;
 
         int32_t M    = (int32_t)a->shape[a->ndim - 2];
         int32_t K    = (int32_t)a->shape[a->ndim - 1];
         int32_t N    = (int32_t)b->shape[b->ndim - 1];
         void* args[] = {&d_A, &d_B, &d_C, &M, &N, &K};
 
-        // 2D grid: blocks cover (M, N) with 16x16 thread blocks
         int grid_x = (M + 15) / 16;
         int grid_y = (N + 15) / 16;
         cml_cuda_kernel_set_launch_config(kernel, grid_x, grid_y, 1, 16, 16, 1);
         if (cml_cuda_launch_kernel(cuda, kernel, args, 6) == 0) {
-            cml_cuda_synchronize(cuda);
-            cml_cuda_memcpy_d2h(cuda, out->data, d_C, out_bytes);
-            result = 0;
+            if (cml_cuda_synchronize(cuda) == 0 &&
+                cml_cuda_memcpy_d2h(cuda, out->data, d_C, out_bytes) == 0)
+                result = 0;
         }
 
     matmul_cleanup:
@@ -1582,7 +1563,10 @@ int cml_ptx_execute_graph(CMLPTXCodegen* cg, CMLGraph_t ir) {
             if (rc != 0) {
                 LOG_WARNING("PTX codegen: Node op %d failed on GPU, using CPU fallback",
                             (int)node->type);
-                cpu_execute_node(node);
+                if (cpu_execute_node(node) != 0) {
+                    LOG_ERROR("PTX codegen: CPU fallback failed for node op %d", (int)node->type);
+                    return -1;
+                }
                 node->is_executed = true;
                 if (node->output)
                     node->output->is_executed = true;

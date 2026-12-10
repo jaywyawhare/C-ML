@@ -95,9 +95,7 @@ CMLGPUCodegen* cml_gpu_codegen_create(GPUTarget target, void* backend) {
  */
 void cml_gpu_codegen_destroy(CMLGPUCodegen* cg) { cml_free(cg); }
 
-// NVPTX calling convention for kernels
 #define CC_PTX_KERNEL 71
-// AMDGPU calling convention for kernels
 #define CC_AMDGPU_KERNEL 91
 
 /**
@@ -114,7 +112,6 @@ static LLVMValueRef emit_global_thread_id(LLVMBuilderRef bld, LLVMModuleRef mod,
     LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx);
 
     if (target == GPU_TARGET_CUDA) {
-        // NVPTX intrinsics
         LLVMTypeRef intr_type = LLVMFunctionType(i32, NULL, 0, 0);
 
         LLVMValueRef tid_fn = LLVMGetNamedFunction(mod, "llvm.nvvm.read.ptx.sreg.tid.x");
@@ -136,7 +133,6 @@ static LLVMValueRef emit_global_thread_id(LLVMBuilderRef bld, LLVMModuleRef mod,
         LLVMValueRef block_off = LLVMBuildMul(bld, ctaid, ntid, "block_off");
         return LLVMBuildAdd(bld, block_off, tid, "gid");
     } else {
-        // AMDGPU intrinsics
         LLVMTypeRef intr_type = LLVMFunctionType(i32, NULL, 0, 0);
 
         LLVMValueRef wid_fn = LLVMGetNamedFunction(mod, "llvm.amdgcn.workitem.id.x");
@@ -150,7 +146,6 @@ static LLVMValueRef emit_global_thread_id(LLVMBuilderRef bld, LLVMModuleRef mod,
         LLVMValueRef wid  = LLVMBuildCall2(bld, intr_type, wid_fn, NULL, 0, "wid");
         LLVMValueRef wgid = LLVMBuildCall2(bld, intr_type, gid_fn, NULL, 0, "wgid");
 
-        // blockDim is a compile-time constant for AMDGPU
         LLVMValueRef block_size = LLVMConstInt(i32, 256, 0);
         LLVMValueRef block_off  = LLVMBuildMul(bld, wgid, block_size, "block_off");
         return LLVMBuildAdd(bld, block_off, wid, "gid");
@@ -174,7 +169,6 @@ static void configure_gpu_module(LLVMModuleRef mod, LLVMValueRef fn, CMLGPUCodeg
                                "v64:64:64-v128:128:128-n16:32:64");
         LLVMSetFunctionCallConv(fn, CC_PTX_KERNEL);
 
-        // Add nvvm.annotations metadata: {fn, "kernel", i32 1}
         LLVMContextRef ctx = LLVMGetModuleContext(mod);
         LLVMValueRef md_vals[3];
         md_vals[0]           = fn;
@@ -213,19 +207,17 @@ static LLVMBasicBlockRef emit_bounds_check(LLVMBuilderRef bld, LLVMContextRef ct
     LLVMPositionBuilderAtEnd(bld, exit_bb);
     LLVMBuildRetVoid(bld);
 
-    // Position at body for caller to emit kernel logic
     LLVMPositionBuilderAtEnd(bld, body);
     return body;
 }
 
-// Binary: void kernel(ptr(1) in0, ptr(1) in1, ptr(1) out, i32 n, i32 n0, i32 n1)
 static LLVMModuleRef gpu_build_binary_op(LLVMContextRef ctx, UOpType type, const char* fn_name,
                                          CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
 
     LLVMTypeRef f32    = LLVMFloatTypeInContext(ctx);
     LLVMTypeRef i32    = LLVMInt32TypeInContext(ctx);
-    LLVMTypeRef ptr1   = LLVMPointerTypeInContext(ctx, 1); // addrspace(1)
+    LLVMTypeRef ptr1   = LLVMPointerTypeInContext(ctx, 1);
     LLVMTypeRef void_t = LLVMVoidTypeInContext(ctx);
 
     LLVMTypeRef params[] = {ptr1, ptr1, ptr1, i32, i32, i32};
@@ -247,11 +239,9 @@ static LLVMModuleRef gpu_build_binary_op(LLVMContextRef ctx, UOpType type, const
     LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
     emit_bounds_check(bld, ctx, fn, gid, n);
 
-    // Broadcast indices: i0 = gid % n0, i1 = gid % n1
     LLVMValueRef i0 = LLVMBuildURem(bld, gid, n0, "i0");
     LLVMValueRef i1 = LLVMBuildURem(bld, gid, n1, "i1");
 
-    // Extend to i64 for GEP
     LLVMTypeRef i64     = LLVMInt64TypeInContext(ctx);
     LLVMValueRef i0_64  = LLVMBuildZExt(bld, i0, i64, "i0_64");
     LLVMValueRef i1_64  = LLVMBuildZExt(bld, i1, i64, "i1_64");
@@ -273,16 +263,10 @@ static LLVMModuleRef gpu_build_binary_op(LLVMContextRef ctx, UOpType type, const
     case UOP_MUL:
         result = LLVMBuildFMul(bld, v0, v1, "mul");
         break;
-    case UOP_DIV: {
-        LLVMValueRef eps   = LLVMConstReal(f32, 1e-8);
-        LLVMValueRef denom = LLVMBuildFAdd(bld, v1, eps, "denom");
-        result             = LLVMBuildFDiv(bld, v0, denom, "div");
+    case UOP_DIV:
+        result = LLVMBuildFDiv(bld, v0, v1, "div");
         break;
-    }
     case UOP_MAX: {
-        /* NaN propagates (torch.maximum), so an ordered select is not enough --
-         * it is false for NaN and would return the other operand. v0+v1 is NaN
-         * whenever either operand is. */
         LLVMValueRef cmp = LLVMBuildFCmp(bld, LLVMRealOGT, v0, v1, "gt");
         LLVMValueRef m   = LLVMBuildSelect(bld, cmp, v0, v1, "max");
         LLVMValueRef uno = LLVMBuildFCmp(bld, LLVMRealUNO, v0, v1, "uno");
@@ -291,7 +275,6 @@ static LLVMModuleRef gpu_build_binary_op(LLVMContextRef ctx, UOpType type, const
         break;
     }
     case UOP_MINIMUM: {
-        /* NaN propagates (torch.minimum), mirroring the MAX case above. */
         LLVMValueRef cmp = LLVMBuildFCmp(bld, LLVMRealOLT, v0, v1, "lt");
         LLVMValueRef m   = LLVMBuildSelect(bld, cmp, v0, v1, "min");
         LLVMValueRef uno = LLVMBuildFCmp(bld, LLVMRealUNO, v0, v1, "uno");
@@ -325,7 +308,6 @@ static LLVMModuleRef gpu_build_binary_op(LLVMContextRef ctx, UOpType type, const
         break;
     }
     case UOP_CMPNE: {
-        /* C's a != b is true for NaN operands: use the unordered predicate. */
         LLVMValueRef cmp = LLVMBuildFCmp(bld, LLVMRealUNE, v0, v1, "ne");
         result           = LLVMBuildUIToFP(bld, cmp, f32, "cmpne");
         break;
@@ -341,7 +323,6 @@ static LLVMModuleRef gpu_build_binary_op(LLVMContextRef ctx, UOpType type, const
         break;
     }
     case UOP_IDIV: {
-        // Integer division on floats: floor(a / b)
         LLVMValueRef div           = LLVMBuildFDiv(bld, v0, v1, "fdiv");
         LLVMTypeRef floor_params[] = {f32};
         LLVMTypeRef floor_ft       = LLVMFunctionType(f32, floor_params, 1, 0);
@@ -352,25 +333,13 @@ static LLVMModuleRef gpu_build_binary_op(LLVMContextRef ctx, UOpType type, const
         result                    = LLVMBuildCall2(bld, floor_ft, floor_fn, floor_args, 1, "idiv");
         break;
     }
-    case UOP_MOD: {
-        // Modulo: a - floor(a/b) * b
-        LLVMValueRef div           = LLVMBuildFDiv(bld, v0, v1, "fdiv");
-        LLVMTypeRef floor_params[] = {f32};
-        LLVMTypeRef floor_ft       = LLVMFunctionType(f32, floor_params, 1, 0);
-        LLVMValueRef floor_fn      = LLVMGetNamedFunction(mod, "llvm.floor.f32");
-        if (!floor_fn)
-            floor_fn = LLVMAddFunction(mod, "llvm.floor.f32", floor_ft);
-        LLVMValueRef floor_args[] = {div};
-        LLVMValueRef floored      = LLVMBuildCall2(bld, floor_ft, floor_fn, floor_args, 1, "fl");
-        LLVMValueRef prod         = LLVMBuildFMul(bld, floored, v1, "prod");
-        result                    = LLVMBuildFSub(bld, v0, prod, "mod");
+    case UOP_MOD:
+        result = LLVMBuildFRem(bld, v0, v1, "mod");
         break;
-    }
     default:
-        /* No emitter for this op: return NULL so the caller falls back to the
-         * CPU path instead of silently computing a+b. */
         LOG_WARNING("GPU codegen: no binary emitter for op %d, deferring to CPU", type);
         LLVMDisposeBuilder(bld);
+        LLVMDisposeModule(mod);
         return NULL;
     }
 
@@ -382,9 +351,6 @@ static LLVMModuleRef gpu_build_binary_op(LLVMContextRef ctx, UOpType type, const
     return mod;
 }
 
-// Unary: void kernel(ptr(1) in, ptr(1) out, i32 n, i32 in_n)
-/* The scalar and address-space-1 pointer types every generated GPU kernel
- * declares. */
 typedef struct {
     LLVMTypeRef f32, i32, i64, ptr1, void_t;
 } GPUTypes;
@@ -465,18 +431,12 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
     case UOP_EXP:
         GPU_INTRINSIC1("llvm.exp.f32", val, "exp");
         break;
-    case UOP_LOG: {
-        LLVMValueRef eps  = LLVMConstReal(f32, 1e-8f);
-        LLVMValueRef safe = LLVMBuildFAdd(bld, val, eps, "safe");
-        GPU_INTRINSIC1("llvm.log.f32", safe, "log");
+    case UOP_LOG:
+        GPU_INTRINSIC1("llvm.log.f32", val, "log");
         break;
-    }
-    case UOP_SQRT: {
-        GPU_INTRINSIC1("llvm.fabs.f32", val, "absv");
-        LLVMValueRef abs_val = result;
-        GPU_INTRINSIC1("llvm.sqrt.f32", abs_val, "sqrt");
+    case UOP_SQRT:
+        GPU_INTRINSIC1("llvm.sqrt.f32", val, "sqrt");
         break;
-    }
     case UOP_ABS:
         GPU_INTRINSIC1("llvm.fabs.f32", val, "abs");
         break;
@@ -530,7 +490,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_ELU: {
-        // ELU: x > 0 ? x : alpha*(exp(x)-1), alpha=1.0
         LLVMValueRef alpha = LLVMConstReal(f32, 1.0);
         LLVMValueRef zero  = LLVMConstReal(f32, 0.0);
         LLVMValueRef one_f = LLVMConstReal(f32, 1.0);
@@ -543,7 +502,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_SELU: {
-        // SELU: scale*(x > 0 ? x : alpha*(exp(x)-1))
         LLVMValueRef scale = LLVMConstReal(f32, 1.0507009873554804934193349852946);
         LLVMValueRef alpha = LLVMConstReal(f32, 1.6732632423543772848170429916717);
         LLVMValueRef zero  = LLVMConstReal(f32, 0.0);
@@ -558,7 +516,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_SILU: {
-        // SiLU: x * sigmoid(x) = x / (1 + exp(-x))
         LLVMValueRef neg_v = LLVMBuildFNeg(bld, val, "neg");
         GPU_INTRINSIC1("llvm.exp.f32", neg_v, "expneg");
         LLVMValueRef expneg = result;
@@ -568,8 +525,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_MISH: {
-        // Mish: x * tanh(softplus(x)) = x * tanh(ln(1 + exp(x)))
-        // softplus(x) = max(x,0) + ln(1 + exp(-|x|)) (numerically stable)
         GPU_INTRINSIC1("llvm.fabs.f32", val, "absv");
         LLVMValueRef absv    = result;
         LLVMValueRef neg_abs = LLVMBuildFNeg(bld, absv, "negabs");
@@ -583,10 +538,9 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         LLVMValueRef cmp      = LLVMBuildFCmp(bld, LLVMRealOGT, val, zero, "gt0");
         LLVMValueRef max_val  = LLVMBuildSelect(bld, cmp, val, zero, "maxv");
         LLVMValueRef sp       = LLVMBuildFAdd(bld, max_val, log_part, "sp");
-        // tanh(sp) via 2*sigmoid(2*sp)-1
-        LLVMValueRef two     = LLVMConstReal(f32, 2.0);
-        LLVMValueRef two_sp  = LLVMBuildFMul(bld, two, sp, "2sp");
-        LLVMValueRef neg_2sp = LLVMBuildFNeg(bld, two_sp, "neg2sp");
+        LLVMValueRef two      = LLVMConstReal(f32, 2.0);
+        LLVMValueRef two_sp   = LLVMBuildFMul(bld, two, sp, "2sp");
+        LLVMValueRef neg_2sp  = LLVMBuildFNeg(bld, two_sp, "neg2sp");
         GPU_INTRINSIC1("llvm.exp.f32", neg_2sp, "e2sp");
         LLVMValueRef e2sp    = result;
         LLVMValueRef denom   = LLVMBuildFAdd(bld, one_f, e2sp, "denom");
@@ -597,7 +551,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_HARDSWISH: {
-        // HardSwish: x >= 3 ? x : x <= -3 ? 0 : x*(x+3)/6
         LLVMValueRef three     = LLVMConstReal(f32, 3.0);
         LLVMValueRef neg_three = LLVMConstReal(f32, -3.0);
         LLVMValueRef six       = LLVMConstReal(f32, 6.0);
@@ -612,8 +565,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_GELU: {
-        /* 0.5*x*(1 + tanh(0.7978845608*(x + 0.044715*x^3))), the tanh
-         * approximation the CPU path uses (execution_typed.c). */
         LLVMValueRef x2        = LLVMBuildFMul(bld, val, val, "x2");
         LLVMValueRef x3        = LLVMBuildFMul(bld, x2, val, "x3");
         LLVMValueRef c         = LLVMConstReal(f32, 0.044715);
@@ -621,11 +572,10 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         LLVMValueRef inner_sum = LLVMBuildFAdd(bld, val, cx3, "isum");
         LLVMValueRef k         = LLVMConstReal(f32, 0.7978845608);
         LLVMValueRef y         = LLVMBuildFMul(bld, k, inner_sum, "y");
-        /* tanh(y) = 2*sigmoid(2y) - 1 */
-        LLVMValueRef two   = LLVMConstReal(f32, 2.0);
-        LLVMValueRef one_f = LLVMConstReal(f32, 1.0);
-        LLVMValueRef two_y = LLVMBuildFMul(bld, two, y, "2y");
-        LLVMValueRef neg   = LLVMBuildFNeg(bld, two_y, "neg2y");
+        LLVMValueRef two       = LLVMConstReal(f32, 2.0);
+        LLVMValueRef one_f     = LLVMConstReal(f32, 1.0);
+        LLVMValueRef two_y     = LLVMBuildFMul(bld, two, y, "2y");
+        LLVMValueRef neg       = LLVMBuildFNeg(bld, two_y, "neg2y");
         GPU_INTRINSIC1("llvm.exp.f32", neg, "e");
         LLVMValueRef e      = result;
         LLVMValueRef denom  = LLVMBuildFAdd(bld, one_f, e, "denom");
@@ -639,7 +589,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_QUICK_GELU: {
-        /* x * sigmoid(1.702*x) = x / (1 + exp(-1.702*x)) */
         LLVMValueRef k   = LLVMConstReal(f32, 1.702);
         LLVMValueRef kx  = LLVMBuildFMul(bld, k, val, "kx");
         LLVMValueRef neg = LLVMBuildFNeg(bld, kx, "negkx");
@@ -651,8 +600,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_LEAKY_RELU: {
-        /* x > 0 ? x : 0.01*x. The default negative slope; the graph-level
-         * const param is not threaded into codegen (as with ELU's alpha). */
         LLVMValueRef zero  = LLVMConstReal(f32, 0.0);
         LLVMValueRef slope = LLVMConstReal(f32, 0.01);
         LLVMValueRef sx    = LLVMBuildFMul(bld, slope, val, "sx");
@@ -661,8 +608,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_HARD_SIGMOID: {
-        /* min(max((x+3)/6, 0), 1) with IEEE maxnum/minnum, matching the CPU
-         * fmin/fmax (returns the non-NaN operand). */
         LLVMValueRef three       = LLVMConstReal(f32, 3.0);
         LLVMValueRef six         = LLVMConstReal(f32, 6.0);
         LLVMValueRef zero        = LLVMConstReal(f32, 0.0);
@@ -684,8 +629,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_HARD_TANH: {
-        /* clamp(x, -1, 1) with NaN passthrough (isnan(x)?x). Ordered compares
-         * are false for NaN, so the value flows through unchanged. */
         LLVMValueRef lo = LLVMConstReal(f32, -1.0);
         LLVMValueRef hi = LLVMConstReal(f32, 1.0);
         LLVMValueRef lt = LLVMBuildFCmp(bld, LLVMRealOLT, val, lo, "lt");
@@ -695,7 +638,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_RELU6: {
-        /* clamp(x, 0, 6) with NaN passthrough, as UOP_HARD_TANH. */
         LLVMValueRef lo = LLVMConstReal(f32, 0.0);
         LLVMValueRef hi = LLVMConstReal(f32, 6.0);
         LLVMValueRef lt = LLVMBuildFCmp(bld, LLVMRealOLT, val, lo, "lt");
@@ -708,7 +650,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         result = LLVMBuildFMul(bld, val, val, "square");
         break;
     case UOP_RSQRT: {
-        /* 1/sqrt(x), matching the CPU path (no fabs, unlike UOP_SQRT). */
         GPU_INTRINSIC1("llvm.sqrt.f32", val, "sq");
         LLVMValueRef sq    = result;
         LLVMValueRef one_f = LLVMConstReal(f32, 1.0);
@@ -728,7 +669,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         GPU_INTRINSIC1("llvm.ceil.f32", val, "ceil");
         break;
     case UOP_SIGN: {
-        /* (x>0)?1:(x<0?-1:0); NaN → 0, matching the CPU path. */
         LLVMValueRef zero        = LLVMConstReal(f32, 0.0);
         LLVMValueRef one_f       = LLVMConstReal(f32, 1.0);
         LLVMValueRef neg_one     = LLVMConstReal(f32, -1.0);
@@ -739,10 +679,9 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     default:
-        /* No emitter for this op: return NULL so the caller falls back to the
-         * CPU path instead of silently emitting the identity function. */
         LOG_WARNING("GPU codegen: no unary emitter for op %d, deferring to CPU", type);
         LLVMDisposeBuilder(bld);
+        LLVMDisposeModule(mod);
         return NULL;
     }
 
@@ -756,7 +695,6 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
     return mod;
 }
 
-// Fill: void kernel(ptr(1) out, i32 n, float val)
 static LLVMModuleRef gpu_build_fill_op(LLVMContextRef ctx, const char* fn_name, float fill_value,
                                        CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -791,8 +729,6 @@ static LLVMModuleRef gpu_build_fill_op(LLVMContextRef ctx, const char* fn_name, 
     return mod;
 }
 
-// Where: void kernel(ptr(1) cond, ptr(1) a, ptr(1) b, ptr(1) out,
-//                     i32 n, i32 cn, i32 an, i32 bn)
 static LLVMModuleRef gpu_build_where_op(LLVMContextRef ctx, const char* fn_name,
                                         CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -841,7 +777,7 @@ static LLVMModuleRef gpu_build_where_op(LLVMContextRef ctx, const char* fn_name,
     LLVMValueRef vb = LLVMBuildLoad2(bld, f32, gep_b, "vb");
 
     LLVMValueRef zero_f  = LLVMConstReal(f32, 0.0);
-    LLVMValueRef is_true = LLVMBuildFCmp(bld, LLVMRealONE, vc, zero_f, "is_true");
+    LLVMValueRef is_true = LLVMBuildFCmp(bld, LLVMRealUNE, vc, zero_f, "is_true");
     LLVMValueRef result  = LLVMBuildSelect(bld, is_true, va, vb, "sel");
 
     LLVMValueRef gep_out = LLVMBuildGEP2(bld, f32, out, &gid_64, 1, "pout");
@@ -852,8 +788,6 @@ static LLVMModuleRef gpu_build_where_op(LLVMContextRef ctx, const char* fn_name,
     return mod;
 }
 
-// Reduction: void kernel(ptr(1) in, ptr(1) out, i32 n)
-// Uses naive atomicAdd to out[0]. Correct but not optimal.
 static LLVMModuleRef gpu_build_reduction(LLVMContextRef ctx, UOpType type, const char* fn_name,
                                          CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -883,66 +817,49 @@ static LLVMModuleRef gpu_build_reduction(LLVMContextRef ctx, UOpType type, const
     LLVMValueRef gep_in = LLVMBuildGEP2(bld, f32, in_p, &gid_64, 1, "pin");
     LLVMValueRef val    = LLVMBuildLoad2(bld, f32, gep_in, "val");
 
-    // For MEAN, divide each element by n before accumulating
     if (type == UOP_MEAN) {
         LLVMValueRef n_f = LLVMBuildUIToFP(bld, n, f32, "n_f");
         val              = LLVMBuildFDiv(bld, val, n_f, "mean_val");
     }
 
-    // atomicrmw fadd on out[0]
     LLVMValueRef zero_64 = LLVMConstInt(i64, 0, 0);
     LLVMValueRef out_gep = LLVMBuildGEP2(bld, f32, out_p, &zero_64, 1, "outp");
 
     if (type == UOP_SUM || type == UOP_MEAN) {
         LLVMBuildAtomicRMW(bld, LLVMAtomicRMWBinOpFAdd, out_gep, val, LLVMAtomicOrderingMonotonic,
                            0);
-    } else if (type == UOP_MAX_REDUCE || type == UOP_MIN_REDUCE) {
-        /* atomicrmw fmax/fmin use IEEE maxnum/minnum: a NaN element is simply
-         * dropped, so the reduction would report the largest finite value for a
-         * tensor that contains NaN. Store NaN outright when one appears, and
-         * otherwise take the ordinary atomic path. */
-        LLVMValueRef uno         = LLVMBuildFCmp(bld, LLVMRealUNO, val, val, "isnan");
-        LLVMBasicBlockRef cur    = LLVMGetInsertBlock(bld);
-        LLVMValueRef fn_cur      = LLVMGetBasicBlockParent(cur);
-        LLVMBasicBlockRef bb_nan = LLVMAppendBasicBlockInContext(ctx, fn_cur, "red.nan");
-        LLVMBasicBlockRef bb_ord = LLVMAppendBasicBlockInContext(ctx, fn_cur, "red.ord");
-        LLVMBasicBlockRef bb_end = LLVMAppendBasicBlockInContext(ctx, fn_cur, "red.end");
-        LLVMBuildCondBr(bld, uno, bb_nan, bb_ord);
-
-        LLVMPositionBuilderAtEnd(bld, bb_nan);
-        LLVMBuildAtomicRMW(bld, LLVMAtomicRMWBinOpXchg, out_gep, val, LLVMAtomicOrderingMonotonic,
-                           0);
-        LLVMBuildBr(bld, bb_end);
-
-        LLVMPositionBuilderAtEnd(bld, bb_ord);
-        LLVMBuildAtomicRMW(bld,
-                           type == UOP_MAX_REDUCE ? LLVMAtomicRMWBinOpFMax : LLVMAtomicRMWBinOpFMin,
-                           out_gep, val, LLVMAtomicOrderingMonotonic, 0);
-        LLVMBuildBr(bld, bb_end);
-
-        LLVMPositionBuilderAtEnd(bld, bb_end);
-    } else if (type == UOP_PROD) {
-        /* LLVM has no atomic float multiply, so accumulate the product with a
-         * compare-and-swap loop:  do { cur = out[0]; } while(!cas(out,cur,cur*val)).
-         * out[0] must be host-initialized to 1.0 (the product identity). */
+    } else if (type == UOP_PROD || type == UOP_MAX_REDUCE || type == UOP_MIN_REDUCE) {
         LLVMBasicBlockRef pre     = LLVMGetInsertBlock(bld);
         LLVMBasicBlockRef loop_bb = LLVMAppendBasicBlockInContext(ctx, fn, "cas_loop");
         LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(ctx, fn, "cas_done");
 
-        LLVMValueRef init = LLVMBuildLoad2(bld, f32, out_gep, "cur0");
+        LLVMValueRef init = LLVMBuildLoad2(bld, i32, out_gep, "cur0");
         LLVMBuildBr(bld, loop_bb);
 
         LLVMPositionBuilderAtEnd(bld, loop_bb);
-        LLVMValueRef cur     = LLVMBuildPhi(bld, f32, "cur");
-        LLVMValueRef desired = LLVMBuildFMul(bld, cur, val, "prod");
+        LLVMValueRef cur_bits = LLVMBuildPhi(bld, i32, "cur_bits");
+        LLVMValueRef cur      = LLVMBuildBitCast(bld, cur_bits, f32, "cur");
+        LLVMValueRef desired;
+        if (type == UOP_PROD) {
+            desired = LLVMBuildFMul(bld, cur, val, "prod");
+        } else {
+            LLVMValueRef better = LLVMBuildFCmp(
+                bld, type == UOP_MAX_REDUCE ? LLVMRealOGT : LLVMRealOLT, val, cur, "better");
+            LLVMValueRef pick    = LLVMBuildSelect(bld, better, val, cur, "pick");
+            LLVMValueRef val_nan = LLVMBuildFCmp(bld, LLVMRealUNO, val, val, "val_nan");
+            LLVMValueRef cur_nan = LLVMBuildFCmp(bld, LLVMRealUNO, cur, cur, "cur_nan");
+            LLVMValueRef nv      = LLVMBuildSelect(bld, val_nan, val, pick, "nv");
+            desired              = LLVMBuildSelect(bld, cur_nan, cur, nv, "minmax");
+        }
+        LLVMValueRef desired_bits = LLVMBuildBitCast(bld, desired, i32, "desired_bits");
         LLVMValueRef xchg =
-            LLVMBuildAtomicCmpXchg(bld, out_gep, cur, desired, LLVMAtomicOrderingMonotonic,
-                                   LLVMAtomicOrderingMonotonic, 0);
+            LLVMBuildAtomicCmpXchg(bld, out_gep, cur_bits, desired_bits,
+                                   LLVMAtomicOrderingMonotonic, LLVMAtomicOrderingMonotonic, 0);
         LLVMValueRef old           = LLVMBuildExtractValue(bld, xchg, 0, "old");
         LLVMValueRef ok            = LLVMBuildExtractValue(bld, xchg, 1, "ok");
         LLVMValueRef in_vals[]     = {init, old};
         LLVMBasicBlockRef in_bbs[] = {pre, loop_bb};
-        LLVMAddIncoming(cur, in_vals, in_bbs, 2);
+        LLVMAddIncoming(cur_bits, in_vals, in_bbs, 2);
         LLVMBuildCondBr(bld, ok, done_bb, loop_bb);
 
         LLVMPositionBuilderAtEnd(bld, done_bb);
@@ -953,8 +870,6 @@ static LLVMModuleRef gpu_build_reduction(LLVMContextRef ctx, UOpType type, const
     return mod;
 }
 
-// Matmul: void kernel(ptr(1) A, ptr(1) B, ptr(1) C, i32 M, i32 N, i32 K)
-// One thread per output element: C[row][col] = sum_k A[row][k] * B[k][col]
 static LLVMModuleRef gpu_build_matmul(LLVMContextRef ctx, const char* fn_name, CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
 
@@ -983,11 +898,9 @@ static LLVMModuleRef gpu_build_matmul(LLVMContextRef ctx, const char* fn_name, C
     LLVMValueRef total = LLVMBuildMul(bld, M, N, "total");
     emit_bounds_check(bld, ctx, fn, gid, total);
 
-    // row = gid / N, col = gid % N
     LLVMValueRef row = LLVMBuildUDiv(bld, gid, N, "row");
     LLVMValueRef col = LLVMBuildURem(bld, gid, N, "col");
 
-    // Inner loop over K
     LLVMBasicBlockRef k_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "k.hdr");
     LLVMBasicBlockRef k_body = LLVMAppendBasicBlockInContext(ctx, fn, "k.body");
     LLVMBasicBlockRef k_exit = LLVMAppendBasicBlockInContext(ctx, fn, "k.exit");
@@ -996,16 +909,15 @@ static LLVMModuleRef gpu_build_matmul(LLVMContextRef ctx, const char* fn_name, C
     LLVMValueRef one_i32  = LLVMConstInt(i32, 1, 0);
     LLVMValueRef zero_f32 = LLVMConstReal(f32, 0.0);
 
+    LLVMBasicBlockRef k_pre = LLVMGetInsertBlock(bld);
     LLVMBuildBr(bld, k_hdr);
 
-    // k header
     LLVMPositionBuilderAtEnd(bld, k_hdr);
     LLVMValueRef k_i    = LLVMBuildPhi(bld, i32, "k");
     LLVMValueRef acc    = LLVMBuildPhi(bld, f32, "acc");
     LLVMValueRef k_cond = LLVMBuildICmp(bld, LLVMIntULT, k_i, K, "k.cond");
     LLVMBuildCondBr(bld, k_cond, k_body, k_exit);
 
-    // k body: acc += A[row*K+k] * B[k*N+col]
     LLVMPositionBuilderAtEnd(bld, k_body);
     LLVMValueRef rk      = LLVMBuildMul(bld, row, K, "rk");
     LLVMValueRef rk_k    = LLVMBuildAdd(bld, rk, k_i, "rk_k");
@@ -1024,15 +936,12 @@ static LLVMModuleRef gpu_build_matmul(LLVMContextRef ctx, const char* fn_name, C
     LLVMValueRef k_next  = LLVMBuildAdd(bld, k_i, one_i32, "k.next");
     LLVMBuildBr(bld, k_hdr);
 
-    // Wire phi
-    // k_hdr's incoming: from body (after bounds check) and from k_body
     LLVMValueRef k_vals[]     = {zero_i32, k_next};
-    LLVMBasicBlockRef k_bbs[] = {LLVMGetPreviousBasicBlock(k_hdr), k_body};
+    LLVMBasicBlockRef k_bbs[] = {k_pre, k_body};
     LLVMAddIncoming(k_i, k_vals, k_bbs, 2);
     LLVMValueRef acc_vals[] = {zero_f32, new_acc};
     LLVMAddIncoming(acc, acc_vals, k_bbs, 2);
 
-    // k exit: store C[row*N+col] = acc
     LLVMPositionBuilderAtEnd(bld, k_exit);
     LLVMValueRef rc      = LLVMBuildMul(bld, row, N, "rc");
     LLVMValueRef rc_c    = LLVMBuildAdd(bld, rc, col, "rc_c");
@@ -1045,13 +954,6 @@ static LLVMModuleRef gpu_build_matmul(LLVMContextRef ctx, const char* fn_name, C
     return mod;
 }
 
-// Conv2D: void kernel(ptr(1) input, ptr(1) weight, ptr(1) bias, ptr(1) output,
-//                      i32 batch, i32 in_c, i32 in_h, i32 in_w,
-//                      i32 out_c, i32 out_h, i32 out_w,
-//                      i32 kernel_h, i32 kernel_w,
-//                      i32 stride_h, i32 stride_w,
-//                      i32 pad_h, i32 pad_w)
-// One thread per output element. Direct convolution with padding.
 static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
 
@@ -1060,17 +962,10 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     (void)f32;
     (void)i64;
 
-    // 17 params: 4 pointers + 13 i32s
-    LLVMTypeRef params[] = {
-        ptr1, ptr1, ptr1, ptr1, // input, weight, bias, output
-        i32,  i32,  i32,  i32,  // batch, in_c, in_h, in_w
-        i32,  i32,  i32,        // out_c, out_h, out_w
-        i32,  i32,              // kernel_h, kernel_w
-        i32,  i32,              // stride_h, stride_w
-        i32,  i32               // pad_h, pad_w
-    };
-    LLVMTypeRef fn_type = LLVMFunctionType(void_t, params, 17, 0);
-    LLVMValueRef fn     = LLVMAddFunction(mod, fn_name, fn_type);
+    LLVMTypeRef params[] = {ptr1, ptr1, ptr1, ptr1, i32, i32, i32, i32, i32,
+                            i32,  i32,  i32,  i32,  i32, i32, i32, i32};
+    LLVMTypeRef fn_type  = LLVMFunctionType(void_t, params, 17, 0);
+    LLVMValueRef fn      = LLVMAddFunction(mod, fn_name, fn_type);
     configure_gpu_module(mod, fn, cg);
 
     LLVMValueRef p_input  = LLVMGetParam(fn, 0);
@@ -1091,7 +986,7 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     LLVMValueRef p_ph     = LLVMGetParam(fn, 15);
     LLVMValueRef p_pw     = LLVMGetParam(fn, 16);
 
-    (void)p_batch; // used indirectly via total element count
+    (void)p_batch;
 
     LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
@@ -1099,7 +994,6 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
 
     LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
 
-    // total = batch * out_c * out_h * out_w (passed as grid size, recompute for bounds)
     LLVMValueRef oc_oh    = LLVMBuildMul(bld, p_out_c, p_out_h, "oc_oh");
     LLVMValueRef oc_oh_ow = LLVMBuildMul(bld, oc_oh, p_out_w, "oc_oh_ow");
     LLVMValueRef total    = LLVMBuildMul(bld, p_batch, oc_oh_ow, "total");
@@ -1108,40 +1002,28 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     LLVMValueRef zero_i32 = LLVMConstInt(i32, 0, 0);
     LLVMValueRef one_i32  = LLVMConstInt(i32, 1, 0);
 
-    // Decompose gid -> b, oc, oh, ow
-    // oh_ow = out_h * out_w
     LLVMValueRef oh_ow = LLVMBuildMul(bld, p_out_h, p_out_w, "oh_ow");
-    // oc_oh_ow already computed above
-    // b = gid / (out_c * out_h * out_w)
-    LLVMValueRef b_val = LLVMBuildUDiv(bld, gid, oc_oh_ow, "b");
-    // rem1 = gid % (out_c * out_h * out_w)
-    LLVMValueRef rem1 = LLVMBuildURem(bld, gid, oc_oh_ow, "rem1");
-    // oc = rem1 / (out_h * out_w)
+
+    LLVMValueRef b_val  = LLVMBuildUDiv(bld, gid, oc_oh_ow, "b");
+    LLVMValueRef rem1   = LLVMBuildURem(bld, gid, oc_oh_ow, "rem1");
     LLVMValueRef oc_val = LLVMBuildUDiv(bld, rem1, oh_ow, "oc");
-    // rem2 = rem1 % (out_h * out_w)
-    LLVMValueRef rem2 = LLVMBuildURem(bld, rem1, oh_ow, "rem2");
-    // oh = rem2 / out_w
+    LLVMValueRef rem2   = LLVMBuildURem(bld, rem1, oh_ow, "rem2");
     LLVMValueRef oh_val = LLVMBuildUDiv(bld, rem2, p_out_w, "oh");
-    // ow = rem2 % out_w
     LLVMValueRef ow_val = LLVMBuildURem(bld, rem2, p_out_w, "ow");
 
-    // acc = bias[oc]
     LLVMValueRef oc_64    = LLVMBuildZExt(bld, oc_val, i64, "oc_64");
     LLVMValueRef bias_gep = LLVMBuildGEP2(bld, f32, p_bias, &oc_64, 1, "bias_p");
     LLVMValueRef bias_val = LLVMBuildLoad2(bld, f32, bias_gep, "bias_v");
 
-    // Precompute: in_h_w = in_h * in_w, kh_kw = kernel_h * kernel_w
-    // ic_kh_kw = in_c * kernel_h * kernel_w
     LLVMValueRef in_hw    = LLVMBuildMul(bld, p_in_h, p_in_w, "in_hw");
     LLVMValueRef in_c_hw  = LLVMBuildMul(bld, p_in_c, in_hw, "in_c_hw");
     LLVMValueRef kh_kw    = LLVMBuildMul(bld, p_kh, p_kw, "kh_kw");
     LLVMValueRef ic_kh_kw = LLVMBuildMul(bld, p_in_c, kh_kw, "ic_kh_kw");
 
-    // Outer loop: ic
     LLVMBasicBlockRef ic_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "ic.hdr");
     LLVMBasicBlockRef ic_body = LLVMAppendBasicBlockInContext(ctx, fn, "ic.body");
     LLVMBasicBlockRef ic_exit = LLVMAppendBasicBlockInContext(ctx, fn, "ic.exit");
-    LLVMBasicBlockRef body_bb = LLVMGetInsertBlock(bld); // "body" from bounds check
+    LLVMBasicBlockRef body_bb = LLVMGetInsertBlock(bld);
 
     LLVMBuildBr(bld, ic_hdr);
 
@@ -1153,7 +1035,6 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
 
     LLVMPositionBuilderAtEnd(bld, ic_body);
 
-    // Middle loop: kh
     LLVMBasicBlockRef kh_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "kh.hdr");
     LLVMBasicBlockRef kh_body = LLVMAppendBasicBlockInContext(ctx, fn, "kh.body");
     LLVMBasicBlockRef kh_exit = LLVMAppendBasicBlockInContext(ctx, fn, "kh.exit");
@@ -1168,7 +1049,6 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
 
     LLVMPositionBuilderAtEnd(bld, kh_body);
 
-    // Inner loop: kw
     LLVMBasicBlockRef kw_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "kw.hdr");
     LLVMBasicBlockRef kw_body = LLVMAppendBasicBlockInContext(ctx, fn, "kw.body");
     LLVMBasicBlockRef kw_exit = LLVMAppendBasicBlockInContext(ctx, fn, "kw.exit");
@@ -1182,21 +1062,16 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     LLVMValueRef kw_cond_v = LLVMBuildICmp(bld, LLVMIntULT, kw_phi, p_kw, "kw.cond");
     LLVMBuildCondBr(bld, kw_cond_v, kw_body, kw_exit);
 
-    // kw body: compute ih, iw, bounds check, accumulate
     LLVMPositionBuilderAtEnd(bld, kw_body);
 
-    // ih = oh * stride_h - pad_h + kh  (signed arithmetic)
     LLVMValueRef oh_sh     = LLVMBuildMul(bld, oh_val, p_sh, "oh_sh");
     LLVMValueRef oh_sh_sub = LLVMBuildSub(bld, oh_sh, p_ph, "oh_sh_sub");
     LLVMValueRef ih_val    = LLVMBuildAdd(bld, oh_sh_sub, kh_phi, "ih");
 
-    // iw = ow * stride_w - pad_w + kw
     LLVMValueRef ow_sw     = LLVMBuildMul(bld, ow_val, p_sw, "ow_sw");
     LLVMValueRef ow_sw_sub = LLVMBuildSub(bld, ow_sw, p_pw, "ow_sw_sub");
     LLVMValueRef iw_val    = LLVMBuildAdd(bld, ow_sw_sub, kw_phi, "iw");
 
-    // Bounds check: ih >= 0 && ih < in_h && iw >= 0 && iw < in_w
-    // Using signed comparison (SGE, SLT) since ih/iw can be negative
     LLVMValueRef ih_ge0    = LLVMBuildICmp(bld, LLVMIntSGE, ih_val, zero_i32, "ih_ge0");
     LLVMValueRef ih_lt     = LLVMBuildICmp(bld, LLVMIntSLT, ih_val, p_in_h, "ih_lt");
     LLVMValueRef iw_ge0    = LLVMBuildICmp(bld, LLVMIntSGE, iw_val, zero_i32, "iw_ge0");
@@ -1208,10 +1083,8 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     LLVMBasicBlockRef kw_load = LLVMAppendBasicBlockInContext(ctx, fn, "kw.load");
     LLVMBuildCondBr(bld, in_bounds, kw_load, kw_pad);
 
-    // kw_load: load input and weight, accumulate
     LLVMPositionBuilderAtEnd(bld, kw_load);
 
-    // input[b*in_c*in_h*in_w + ic*in_h*in_w + ih*in_w + iw]
     LLVMValueRef b_off     = LLVMBuildMul(bld, b_val, in_c_hw, "b_off");
     LLVMValueRef ic_off    = LLVMBuildMul(bld, ic_phi, in_hw, "ic_off");
     LLVMValueRef ih_off    = LLVMBuildMul(bld, ih_val, p_in_w, "ih_off");
@@ -1222,7 +1095,6 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     LLVMValueRef in_gep    = LLVMBuildGEP2(bld, f32, p_input, &in_idx_64, 1, "in_p");
     LLVMValueRef in_val    = LLVMBuildLoad2(bld, f32, in_gep, "in_v");
 
-    // weight[oc*in_c*kernel_h*kernel_w + ic*kernel_h*kernel_w + kh*kernel_w + kw]
     LLVMValueRef oc_w_off = LLVMBuildMul(bld, oc_val, ic_kh_kw, "oc_w_off");
     LLVMValueRef ic_w_off = LLVMBuildMul(bld, ic_phi, kh_kw, "ic_w_off");
     LLVMValueRef kh_w_off = LLVMBuildMul(bld, kh_phi, p_kw, "kh_w_off");
@@ -1237,7 +1109,6 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     LLVMValueRef new_acc_load = LLVMBuildFAdd(bld, acc_kw, prod, "new_acc_load");
     LLVMBuildBr(bld, kw_pad);
 
-    // kw_pad: merge point for in-bounds / out-of-bounds
     LLVMPositionBuilderAtEnd(bld, kw_pad);
     LLVMValueRef acc_merge        = LLVMBuildPhi(bld, f32, "acc_merge");
     LLVMValueRef merge_vals[]     = {acc_kw, new_acc_load};
@@ -1247,38 +1118,32 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     LLVMValueRef kw_next = LLVMBuildAdd(bld, kw_phi, one_i32, "kw.next");
     LLVMBuildBr(bld, kw_hdr);
 
-    // Wire kw phi nodes
     LLVMValueRef kw_phi_vals[]     = {zero_i32, kw_next};
     LLVMBasicBlockRef kw_phi_bbs[] = {kh_body, kw_pad};
     LLVMAddIncoming(kw_phi, kw_phi_vals, kw_phi_bbs, 2);
     LLVMValueRef acc_kw_vals[] = {acc_kh, acc_merge};
     LLVMAddIncoming(acc_kw, acc_kw_vals, kw_phi_bbs, 2);
 
-    // kw exit: end of inner loop
     LLVMPositionBuilderAtEnd(bld, kw_exit);
     LLVMValueRef kh_next = LLVMBuildAdd(bld, kh_phi, one_i32, "kh.next");
     LLVMBuildBr(bld, kh_hdr);
 
-    // Wire kh phi nodes
     LLVMValueRef kh_phi_vals[]     = {zero_i32, kh_next};
     LLVMBasicBlockRef kh_phi_bbs[] = {ic_body, kw_exit};
     LLVMAddIncoming(kh_phi, kh_phi_vals, kh_phi_bbs, 2);
     LLVMValueRef acc_kh_vals[] = {acc_ic, acc_kw};
     LLVMAddIncoming(acc_kh, acc_kh_vals, kh_phi_bbs, 2);
 
-    // kh exit: end of middle loop
     LLVMPositionBuilderAtEnd(bld, kh_exit);
     LLVMValueRef ic_next = LLVMBuildAdd(bld, ic_phi, one_i32, "ic.next");
     LLVMBuildBr(bld, ic_hdr);
 
-    // Wire ic phi nodes
     LLVMValueRef ic_phi_vals[]     = {zero_i32, ic_next};
     LLVMBasicBlockRef ic_phi_bbs[] = {body_bb, kh_exit};
     LLVMAddIncoming(ic_phi, ic_phi_vals, ic_phi_bbs, 2);
     LLVMValueRef acc_ic_vals[] = {bias_val, acc_kh};
     LLVMAddIncoming(acc_ic, acc_ic_vals, ic_phi_bbs, 2);
 
-    // ic exit: store result to output[gid]
     LLVMPositionBuilderAtEnd(bld, ic_exit);
     LLVMValueRef gid_64  = LLVMBuildZExt(bld, gid, i64, "gid_64");
     LLVMValueRef out_gep = LLVMBuildGEP2(bld, f32, p_output, &gid_64, 1, "out_p");
@@ -1289,7 +1154,6 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     return mod;
 }
 
-// Gather: void kernel(ptr(1) input, ptr(1) indices, ptr(1) out, i32 N, i32 C)
 static LLVMModuleRef gpu_build_gather_op(LLVMContextRef ctx, const char* fn_name,
                                          CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1319,12 +1183,10 @@ static LLVMModuleRef gpu_build_gather_op(LLVMContextRef ctx, const char* fn_name
 
     LLVMValueRef gid_64 = LLVMBuildZExt(bld, gid, i64, "gid_64");
 
-    // idx = (int32_t)indices[gid]
     LLVMValueRef gep_idx = LLVMBuildGEP2(bld, f32, indices, &gid_64, 1, "pidx");
     LLVMValueRef idx_f   = LLVMBuildLoad2(bld, f32, gep_idx, "idx_f");
     LLVMValueRef idx     = LLVMBuildFPToSI(bld, idx_f, i32, "idx");
 
-    // offset = gid * C + idx
     LLVMValueRef row       = LLVMBuildMul(bld, gid, C_val, "row");
     LLVMValueRef offset    = LLVMBuildAdd(bld, row, idx, "offset");
     LLVMValueRef offset_64 = LLVMBuildZExt(bld, offset, i64, "offset_64");
@@ -1340,8 +1202,6 @@ static LLVMModuleRef gpu_build_gather_op(LLVMContextRef ctx, const char* fn_name
     return mod;
 }
 
-// Permute 2D: void kernel(ptr(1) in, ptr(1) out, i32 rows, i32 cols)
-// out[col*rows+row] = in[gid] where row=gid/cols, col=gid%cols
 static LLVMModuleRef gpu_build_permute_2d(LLVMContextRef ctx, const char* fn_name,
                                           CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1372,7 +1232,6 @@ static LLVMModuleRef gpu_build_permute_2d(LLVMContextRef ctx, const char* fn_nam
     LLVMValueRef row = LLVMBuildUDiv(bld, gid, cols, "row");
     LLVMValueRef col = LLVMBuildURem(bld, gid, cols, "col");
 
-    // out[col*rows+row] = in[row*cols+col] = in[gid]
     LLVMValueRef gid_64 = LLVMBuildZExt(bld, gid, i64, "gid_64");
     LLVMValueRef gep_in = LLVMBuildGEP2(bld, f32, in_p, &gid_64, 1, "pin");
     LLVMValueRef val    = LLVMBuildLoad2(bld, f32, gep_in, "v");
@@ -1387,7 +1246,6 @@ static LLVMModuleRef gpu_build_permute_2d(LLVMContextRef ctx, const char* fn_nam
     return mod;
 }
 
-// Expand: void kernel(ptr(1) in, ptr(1) out, i32 out_n, i32 in_n)
 static LLVMModuleRef gpu_build_expand_op(LLVMContextRef ctx, const char* fn_name,
                                          CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1429,7 +1287,6 @@ static LLVMModuleRef gpu_build_expand_op(LLVMContextRef ctx, const char* fn_name
     return mod;
 }
 
-// Reshape (memcpy): void kernel(ptr(1) in, ptr(1) out, i32 n)
 static LLVMModuleRef gpu_build_reshape_op(LLVMContextRef ctx, const char* fn_name,
                                           CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1475,7 +1332,6 @@ static LLVMModuleRef gpu_build_reshape_op(LLVMContextRef ctx, const char* fn_nam
  * @return (char*)
  */
 static char* emit_gpu_code(CMLGPUCodegen* cg, LLVMModuleRef mod, size_t* out_size) {
-    // Verify
     char* err = NULL;
     if (LLVMVerifyModule(mod, LLVMReturnStatusAction, &err) != 0) {
         LOG_ERROR("GPU codegen: Module verification failed: %s", err ? err : "unknown");
@@ -1502,12 +1358,11 @@ static char* emit_gpu_code(CMLGPUCodegen* cg, LLVMModuleRef mod, size_t* out_siz
         return NULL;
     }
 
-    // Emit code
     LLVMCodeGenFileType file_type;
     if (cg->target == GPU_TARGET_CUDA) {
-        file_type = LLVMAssemblyFile; // PTX is assembly text
+        file_type = LLVMAssemblyFile;
     } else {
-        file_type = LLVMObjectFile; // HSACO is ELF object
+        file_type = LLVMObjectFile;
     }
 
     LLVMMemoryBufferRef buf = NULL;
@@ -1523,8 +1378,13 @@ static char* emit_gpu_code(CMLGPUCodegen* cg, LLVMModuleRef mod, size_t* out_siz
     const char* data = LLVMGetBufferStart(buf);
 
     char* result = cml_malloc(size + 1);
+    if (!result) {
+        LLVMDisposeMemoryBuffer(buf);
+        LLVMDisposeTargetMachine(tm);
+        return NULL;
+    }
     memcpy(result, data, size);
-    result[size] = '\0'; // null-terminate for PTX text
+    result[size] = '\0';
 
     if (out_size)
         *out_size = size;
@@ -1615,25 +1475,10 @@ static void* gpu_upload(CMLGPUCodegen* cg, float* host_data, size_t numel) {
  * @return (void*)
  */
 static void* gpu_alloc_zero(CMLGPUCodegen* cg, size_t numel) {
-    size_t size  = numel * sizeof(float);
-    float* zeros = cml_calloc(numel, sizeof(float));
+    float* zeros = cml_calloc(numel ? numel : 1, sizeof(float));
     if (!zeros)
         return NULL;
-
-    void* dptr = NULL;
-    if (cg->target == GPU_TARGET_CUDA) {
-        CUdeviceptr cptr = cml_cuda_malloc(cg->cuda, size);
-        if (cptr) {
-            cml_cuda_memcpy_h2d(cg->cuda, cptr, zeros, size);
-            dptr = (void*)(uintptr_t)cptr;
-        }
-    } else {
-        hipDeviceptr_t hptr = cml_rocm_malloc(cg->rocm, size);
-        if (hptr) {
-            cml_rocm_memcpy_h2d(cg->rocm, hptr, zeros, size);
-            dptr = hptr;
-        }
-    }
+    void* dptr = gpu_upload(cg, zeros, numel);
     cml_free(zeros);
     return dptr;
 }
@@ -1646,27 +1491,12 @@ static void* gpu_alloc_zero(CMLGPUCodegen* cg, size_t numel) {
  * @return (void*)
  */
 static void* gpu_alloc_filled(CMLGPUCodegen* cg, size_t numel, float fill_val) {
-    size_t size = numel * sizeof(float);
-    float* buf  = cml_malloc(size);
+    float* buf = cml_calloc(numel ? numel : 1, sizeof(float));
     if (!buf)
         return NULL;
     for (size_t i = 0; i < numel; i++)
         buf[i] = fill_val;
-
-    void* dptr = NULL;
-    if (cg->target == GPU_TARGET_CUDA) {
-        CUdeviceptr cptr = cml_cuda_malloc(cg->cuda, size);
-        if (cptr) {
-            cml_cuda_memcpy_h2d(cg->cuda, cptr, buf, size);
-            dptr = (void*)(uintptr_t)cptr;
-        }
-    } else {
-        hipDeviceptr_t hptr = cml_rocm_malloc(cg->rocm, size);
-        if (hptr) {
-            cml_rocm_memcpy_h2d(cg->rocm, hptr, buf, size);
-            dptr = hptr;
-        }
-    }
+    void* dptr = gpu_upload(cg, buf, numel);
     cml_free(buf);
     return dptr;
 }
@@ -1718,29 +1548,147 @@ static int gpu_sync(CMLGPUCodegen* cg) {
 }
 
 /**
- * Emit code from `mod`, JIT-compile it on the active backend, and launch one grid sized to
- * `numel`; disposes the module and frees the code. Returns the launch status.
+ * True when `t` is a dense float32 buffer whose element count fits the kernels' i32 indexing.
+ * @param t Tensor*
+ * @return bool
+ */
+static bool gpu_tensor_ok(const Tensor* t) {
+    return t && t->dtype == DTYPE_FLOAT32 && t->numel <= (size_t)INT32_MAX && t->is_contiguous &&
+           t->storage_offset == 0;
+}
+
+/**
+ * True when reading `in` at flat index `gid % in->numel` equals broadcasting it to `out`.
+ * @param in Tensor*
+ * @param out Tensor*
+ * @return bool
+ */
+static bool gpu_modulo_broadcast_ok(const Tensor* in, const Tensor* out) {
+    if (!in || in->numel == 0)
+        return false;
+    if (in->numel == out->numel || in->numel == 1)
+        return true;
+    int lead = 0;
+    while (lead < in->ndim && in->shape[lead] == 1)
+        lead++;
+    int rem = in->ndim - lead;
+    if (rem > out->ndim)
+        return false;
+    for (int d = 0; d < rem; d++)
+        if (in->shape[lead + d] != out->shape[out->ndim - rem + d])
+            return false;
+    return true;
+}
+
+/**
+ * Check that a node's dtypes, shapes, and params match what the generated GPU kernel computes.
+ * @param node struct IRNode*
+ * @return bool
+ */
+static bool gpu_node_supported(struct IRNode* node) {
+    Tensor* out  = node->output;
+    UOpType type = node->type;
+    if (!gpu_tensor_ok(out) || out->numel == 0)
+        return false;
+    for (int i = 0; i < node->num_inputs; i++)
+        if (!gpu_tensor_ok(node->inputs[i]))
+            return false;
+
+    if (is_binary_op(type) || is_unary_op(type) || type == UOP_WHERE || type == UOP_EXPAND) {
+        int arity = type == UOP_WHERE ? 3 : is_binary_op(type) ? 2 : 1;
+        if (node->num_inputs < arity)
+            return false;
+        for (int i = 0; i < arity; i++)
+            if (!gpu_modulo_broadcast_ok(node->inputs[i], out))
+                return false;
+        return true;
+    }
+    if (is_reduction(type))
+        return node->num_inputs >= 1 && out->numel == 1 && node->inputs[0]->numel > 0;
+    if (type == UOP_MATMUL) {
+        if (node->num_inputs < 2)
+            return false;
+        Tensor* a = node->inputs[0];
+        Tensor* b = node->inputs[1];
+        return a->ndim == 2 && b->ndim == 2 && a->shape[1] == b->shape[0] &&
+               out->numel == (size_t)a->shape[0] * (size_t)b->shape[1];
+    }
+    if (type == UOP_CONV2D) {
+        Conv2DParams* cp = (Conv2DParams*)node->params;
+        if (!cp || node->num_inputs < 2 || cp->groups > 1)
+            return false;
+        if (cp->dilation && (cp->dilation[0] != 1 || cp->dilation[1] != 1))
+            return false;
+        Tensor* in = node->inputs[0];
+        Tensor* w  = node->inputs[1];
+        if (in->ndim != 4 || w->ndim != 4 || out->ndim != 4 || w->shape[1] != in->shape[1] ||
+            out->shape[0] != in->shape[0] || out->shape[1] != w->shape[0])
+            return false;
+        if (node->num_inputs >= 3 && node->inputs[2] &&
+            node->inputs[2]->numel != (size_t)w->shape[0])
+            return false;
+        return true;
+    }
+    if (type == UOP_GATHER) {
+        if (node->num_inputs < 2)
+            return false;
+        Tensor* in      = node->inputs[0];
+        Tensor* idx     = node->inputs[1];
+        GatherParams* p = (GatherParams*)node->params;
+        int dim         = p ? p->dim : -1;
+        if (dim < 0)
+            dim += in->ndim;
+        if (in->ndim != 2 || idx->ndim != 1 || dim != 1 || !idx->data ||
+            out->numel != (size_t)in->shape[0] || idx->numel < out->numel)
+            return false;
+        const float* iv = (const float*)idx->data;
+        for (size_t i = 0; i < out->numel; i++)
+            if (!(iv[i] >= 0.0f && iv[i] < (float)in->shape[1]))
+                return false;
+        return true;
+    }
+    if (type == UOP_PERMUTE) {
+        PermuteParams* p = (PermuteParams*)node->params;
+        return p && p->perm && p->num_dims == 2 && p->perm[0] == 1 && p->perm[1] == 0;
+    }
+    if (type == UOP_RESHAPE)
+        return node->num_inputs >= 1 && node->inputs[0]->numel == out->numel;
+    return true;
+}
+
+/**
+ * Wait for the launched kernel and copy its output back into `out`.
+ * @param cg CMLGPUCodegen*
+ * @param d_out void*
+ * @param out Tensor*
+ * @return int
+ */
+static int gpu_finish(CMLGPUCodegen* cg, void* d_out, Tensor* out) {
+    if (gpu_sync(cg) != 0)
+        return -1;
+    return gpu_download(cg, d_out, (float*)out->data, out->numel) == 0 ? 0 : -1;
+}
+
+/**
+ * JIT-compile @p modp and launch one grid over @p numel, always disposing the module.
  * @param cg (CMLGPUCodegen*)
- * @param mod (LLVMModuleRef)
+ * @param modp (LLVMModuleRef*)
  * @param fn_name (const char*)
  * @param numel (int)
  * @param args (void**)
  * @param num_args (int)
  * @return (int)
  */
-static int gpu_compile_and_launch(CMLGPUCodegen* cg, LLVMModuleRef mod, const char* fn_name,
+static int gpu_compile_and_launch(CMLGPUCodegen* cg, LLVMModuleRef* modp, const char* fn_name,
                                   int numel, void** args, int num_args) {
-    // Emit PTX/HSACO
     size_t code_size = 0;
-    char* code       = emit_gpu_code(cg, mod, &code_size);
-    if (!code) {
-        LLVMDisposeModule(mod);
+    char* code       = emit_gpu_code(cg, *modp, &code_size);
+    LLVMDisposeModule(*modp);
+    *modp = NULL;
+    if (!code)
         return -1;
-    }
 
     cml_process_replay_record(fn_name, code, code_size);
-
-    LLVMDisposeModule(mod);
 
     int block_size = cg->default_block_size;
     int grid_size  = (numel + block_size - 1) / block_size;
@@ -1786,12 +1734,10 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
     Tensor* out  = node->output;
     UOpType type = node->type;
 
-    // Unsupported ops fall back to CPU
-    if (type == UOP_STRIDE || type == UOP_SLICE) {
+    if (type == UOP_STRIDE || type == UOP_SLICE || !gpu_node_supported(node)) {
         return cpu_execute_node(node);
     }
 
-    // Allocate output host memory if needed
     if (!out->data && out->numel > 0) {
         size_t size = out->numel * sizeof(float);
         out->data   = cml_buffer_cache_alloc(size);
@@ -1816,10 +1762,6 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
     } else if (is_reduction(type)) {
         mod = gpu_build_reduction(ctx, type, fn_name, cg);
     } else if (type == UOP_MATMUL) {
-        /* WMMA Tensor Core path: when available and beneficial, generate
-         * a WMMA kernel instead of the scalar matmul. The WMMA kernel is
-         * compiled via NVRTC (separate path), so we fall through to the
-         * LLVM NVPTX matmul as the default. */
         mod = gpu_build_matmul(ctx, fn_name, cg);
     } else if (type == UOP_CONV2D) {
         mod = gpu_build_conv2d(ctx, fn_name, cg);
@@ -1853,7 +1795,6 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         return cpu_execute_node(node);
     }
 
-    // Execute on GPU: upload inputs, launch kernel, download output
     int result = -1;
 
     if (is_binary_op(type)) {
@@ -1870,12 +1811,8 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         int32_t n0   = (int32_t)node->inputs[0]->numel;
         int32_t n1   = (int32_t)node->inputs[1]->numel;
         void* args[] = {&d_in0, &d_in1, &d_out, &n, &n0, &n1};
-        if (gpu_compile_and_launch(cg, mod, fn_name, n, args, 6) == 0) {
-            mod = NULL; // consumed
-            gpu_sync(cg);
-            gpu_download(cg, d_out, (float*)out->data, out->numel);
-            result = 0;
-        }
+        if (gpu_compile_and_launch(cg, &mod, fn_name, n, args, 6) == 0)
+            result = gpu_finish(cg, d_out, out);
     binary_cleanup:
         gpu_free(cg, d_in0);
         gpu_free(cg, d_in1);
@@ -1892,12 +1829,8 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         int32_t n    = (int32_t)out->numel;
         int32_t in_n = (int32_t)node->inputs[0]->numel;
         void* args[] = {&d_in, &d_out, &n, &in_n};
-        if (gpu_compile_and_launch(cg, mod, fn_name, n, args, 4) == 0) {
-            mod = NULL;
-            gpu_sync(cg);
-            gpu_download(cg, d_out, (float*)out->data, out->numel);
-            result = 0;
-        }
+        if (gpu_compile_and_launch(cg, &mod, fn_name, n, args, 4) == 0)
+            result = gpu_finish(cg, d_out, out);
     unary_cleanup:
         gpu_free(cg, d_in);
         gpu_free(cg, d_out);
@@ -1908,24 +1841,20 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         void* d_in = gpu_upload(cg, (float*)node->inputs[0]->data, node->inputs[0]->numel);
         void* d_out;
         if (type == UOP_MIN_REDUCE)
-            d_out = gpu_alloc_filled(cg, out->numel, FLT_MAX);
+            d_out = gpu_alloc_filled(cg, out->numel, INFINITY);
         else if (type == UOP_MAX_REDUCE)
-            d_out = gpu_alloc_filled(cg, out->numel, -FLT_MAX);
+            d_out = gpu_alloc_filled(cg, out->numel, -INFINITY);
         else if (type == UOP_PROD)
-            d_out = gpu_alloc_filled(cg, out->numel, 1.0f); // product identity for the CAS loop
+            d_out = gpu_alloc_filled(cg, out->numel, 1.0f);
         else
-            d_out = gpu_alloc_zero(cg, out->numel); // zero-init for atomicAdd
+            d_out = gpu_alloc_zero(cg, out->numel);
         if (!d_in || !d_out)
             goto reduce_cleanup;
 
         int32_t n    = (int32_t)node->inputs[0]->numel;
         void* args[] = {&d_in, &d_out, &n};
-        if (gpu_compile_and_launch(cg, mod, fn_name, n, args, 3) == 0) {
-            mod = NULL;
-            gpu_sync(cg);
-            gpu_download(cg, d_out, (float*)out->data, out->numel);
-            result = 0;
-        }
+        if (gpu_compile_and_launch(cg, &mod, fn_name, n, args, 3) == 0)
+            result = gpu_finish(cg, d_out, out);
     reduce_cleanup:
         gpu_free(cg, d_in);
         gpu_free(cg, d_out);
@@ -1947,12 +1876,8 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         int32_t K    = (int32_t)a->shape[a->ndim - 1];
         int32_t N    = (int32_t)b->shape[b->ndim - 1];
         void* args[] = {&d_A, &d_B, &d_C, &M, &N, &K};
-        if (gpu_compile_and_launch(cg, mod, fn_name, M * N, args, 6) == 0) {
-            mod = NULL;
-            gpu_sync(cg);
-            gpu_download(cg, d_C, (float*)out->data, out->numel);
-            result = 0;
-        }
+        if (gpu_compile_and_launch(cg, &mod, fn_name, M * N, args, 6) == 0)
+            result = gpu_finish(cg, d_C, out);
     matmul_cleanup:
         gpu_free(cg, d_A);
         gpu_free(cg, d_B);
@@ -1964,8 +1889,8 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         if (!cp)
             goto fallback;
 
-        Tensor* input  = node->inputs[0]; // [batch, in_c, in_h, in_w]
-        Tensor* weight = node->inputs[1]; // [out_c, in_c, kh, kw]
+        Tensor* input  = node->inputs[0];
+        Tensor* weight = node->inputs[1];
         Tensor* bias_t = (node->num_inputs >= 3) ? node->inputs[2] : NULL;
 
         if (input->ndim < 4 || weight->ndim < 4)
@@ -1977,7 +1902,7 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         if (bias_t && bias_t->data) {
             d_bias = gpu_upload(cg, (float*)bias_t->data, bias_t->numel);
         } else {
-            d_bias = gpu_alloc_zero(cg, weight->shape[0]); // out_c zeros
+            d_bias = gpu_alloc_zero(cg, weight->shape[0]);
         }
         void* d_out = gpu_alloc_zero(cg, out->numel);
         if (!d_input || !d_weight || !d_bias || !d_out)
@@ -1992,25 +1917,18 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         int32_t out_w_val = (int32_t)out->shape[3];
         int32_t kh        = (int32_t)weight->shape[2];
         int32_t kw        = (int32_t)weight->shape[3];
-        /* stride[2]/padding[2] are fixed 2-element arrays, so [1] is always the
-         * real W value - do NOT fall back to [0] when it's 0 (that clobbered a
-         * legitimate asymmetric stride/pad of e.g. (1,0)). */
-        int32_t sh = cp->stride ? (int32_t)cp->stride[0] : 1;
-        int32_t sw = cp->stride ? (int32_t)cp->stride[1] : 1;
-        int32_t ph = cp->padding ? (int32_t)cp->padding[0] : 0;
-        int32_t pw = cp->padding ? (int32_t)cp->padding[1] : 0;
+        int32_t sh        = cp->stride ? (int32_t)cp->stride[0] : 1;
+        int32_t sw        = cp->stride ? (int32_t)cp->stride[1] : 1;
+        int32_t ph        = cp->padding ? (int32_t)cp->padding[0] : 0;
+        int32_t pw        = cp->padding ? (int32_t)cp->padding[1] : 0;
 
         void* args[] = {&d_input, &d_weight, &d_bias,    &d_out,     &batch,     &in_c,
                         &in_h,    &in_w,     &out_c_val, &out_h_val, &out_w_val, &kh,
                         &kw,      &sh,       &sw,        &ph,        &pw};
 
         int total_elems = batch * out_c_val * out_h_val * out_w_val;
-        if (gpu_compile_and_launch(cg, mod, fn_name, total_elems, args, 17) == 0) {
-            mod = NULL;
-            gpu_sync(cg);
-            gpu_download(cg, d_out, (float*)out->data, out->numel);
-            result = 0;
-        }
+        if (gpu_compile_and_launch(cg, &mod, fn_name, total_elems, args, 17) == 0)
+            result = gpu_finish(cg, d_out, out);
     conv2d_cleanup:
         gpu_free(cg, d_input);
         gpu_free(cg, d_weight);
@@ -2023,12 +1941,8 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
 
         int32_t n    = (int32_t)out->numel;
         void* args[] = {&d_out, &n};
-        if (gpu_compile_and_launch(cg, mod, fn_name, n, args, 2) == 0) {
-            mod = NULL;
-            gpu_sync(cg);
-            gpu_download(cg, d_out, (float*)out->data, out->numel);
-            result = 0;
-        }
+        if (gpu_compile_and_launch(cg, &mod, fn_name, n, args, 2) == 0)
+            result = gpu_finish(cg, d_out, out);
     fill_cleanup:
         gpu_free(cg, d_out);
     } else if (type == UOP_WHERE) {
@@ -2048,12 +1962,8 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         int32_t an   = (int32_t)node->inputs[1]->numel;
         int32_t bn   = (int32_t)node->inputs[2]->numel;
         void* args[] = {&d_c, &d_a, &d_b, &d_out, &n, &cn, &an, &bn};
-        if (gpu_compile_and_launch(cg, mod, fn_name, n, args, 8) == 0) {
-            mod = NULL;
-            gpu_sync(cg);
-            gpu_download(cg, d_out, (float*)out->data, out->numel);
-            result = 0;
-        }
+        if (gpu_compile_and_launch(cg, &mod, fn_name, n, args, 8) == 0)
+            result = gpu_finish(cg, d_out, out);
     where_cleanup:
         gpu_free(cg, d_c);
         gpu_free(cg, d_a);
@@ -2075,12 +1985,8 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         int32_t N    = (int32_t)out->numel;
         int32_t C    = (int32_t)input->shape[input->ndim - 1];
         void* args[] = {&d_input, &d_indices, &d_out, &N, &C};
-        if (gpu_compile_and_launch(cg, mod, fn_name, N, args, 5) == 0) {
-            mod = NULL;
-            gpu_sync(cg);
-            gpu_download(cg, d_out, (float*)out->data, out->numel);
-            result = 0;
-        }
+        if (gpu_compile_and_launch(cg, &mod, fn_name, N, args, 5) == 0)
+            result = gpu_finish(cg, d_out, out);
     gather_cleanup:
         gpu_free(cg, d_input);
         gpu_free(cg, d_indices);
@@ -2098,12 +2004,8 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         int32_t rows = (int32_t)inp->shape[0];
         int32_t cols = (int32_t)inp->shape[1];
         void* args[] = {&d_in, &d_out, &rows, &cols};
-        if (gpu_compile_and_launch(cg, mod, fn_name, rows * cols, args, 4) == 0) {
-            mod = NULL;
-            gpu_sync(cg);
-            gpu_download(cg, d_out, (float*)out->data, out->numel);
-            result = 0;
-        }
+        if (gpu_compile_and_launch(cg, &mod, fn_name, rows * cols, args, 4) == 0)
+            result = gpu_finish(cg, d_out, out);
     permute_cleanup:
         gpu_free(cg, d_in);
         gpu_free(cg, d_out);
@@ -2119,34 +2021,22 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
         if (type == UOP_RESHAPE) {
             int32_t n    = (int32_t)out->numel;
             void* args[] = {&d_in, &d_out, &n};
-            if (gpu_compile_and_launch(cg, mod, fn_name, n, args, 3) == 0) {
-                mod = NULL;
-                gpu_sync(cg);
-                gpu_download(cg, d_out, (float*)out->data, out->numel);
-                result = 0;
-            }
-        } else { // UOP_EXPAND
+            if (gpu_compile_and_launch(cg, &mod, fn_name, n, args, 3) == 0)
+                result = gpu_finish(cg, d_out, out);
+        } else {
             int32_t out_n = (int32_t)out->numel;
             int32_t in_n  = (int32_t)node->inputs[0]->numel;
             void* args[]  = {&d_in, &d_out, &out_n, &in_n};
-            if (gpu_compile_and_launch(cg, mod, fn_name, out_n, args, 4) == 0) {
-                mod = NULL;
-                gpu_sync(cg);
-                gpu_download(cg, d_out, (float*)out->data, out->numel);
-                result = 0;
-            }
+            if (gpu_compile_and_launch(cg, &mod, fn_name, out_n, args, 4) == 0)
+                result = gpu_finish(cg, d_out, out);
         }
     copy_cleanup:
         gpu_free(cg, d_in);
         gpu_free(cg, d_out);
     }
 
-    if (mod) {
-        // Module wasn't consumed (error path) - dispose it
-        LLVMDisposeModule(mod);
-    }
-
     if (result == 0) {
+        LLVMContextDispose(ctx);
         node->is_executed = true;
         out->is_executed  = true;
         return 0;
@@ -2155,6 +2045,7 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
 fallback:
     if (mod)
         LLVMDisposeModule(mod);
+    LLVMContextDispose(ctx);
     LOG_DEBUG("GPU codegen: Falling back to CPU for op %d", type);
     return cpu_execute_node(node);
 }
@@ -2220,4 +2111,4 @@ int cml_gpu_execute_up_to(CMLGPUCodegen* cg, CMLGraph_t ir, struct IRNode* targe
     return 0;
 }
 
-#endif // CML_HAS_LLVM_BACKEND
+#endif

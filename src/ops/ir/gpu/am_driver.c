@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <errno.h>
 #include <math.h>
 #include <dirent.h>
@@ -133,7 +134,6 @@ struct kfd_ioctl_unmap_memory_from_gpu_args {
 #define AMDKFD_IOC_MAP_MEMORY_TO_GPU KFD_IOWR(0x1A, struct kfd_ioctl_map_memory_to_gpu_args)
 #define AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU KFD_IOWR(0x1B, struct kfd_ioctl_unmap_memory_from_gpu_args)
 
-/* AQL packet types */
 #define AQL_PKT_TYPE_KERNEL_DISPATCH 1
 #define AQL_PKT_TYPE_BARRIER_AND 2
 #define AQL_PKT_TYPE_BARRIER_OR 3
@@ -146,7 +146,6 @@ struct kfd_ioctl_unmap_memory_from_gpu_args {
 #define AQL_FENCE_SCOPE_SYSTEM 3
 #define AQL_FENCE_SCOPE_AGENT 2
 
-/* SDMA packet opcodes */
 #define SDMA_OP_COPY 1
 #define SDMA_OP_FENCE 5
 #define SDMA_OP_TRAP 6
@@ -166,7 +165,6 @@ struct kfd_ioctl_unmap_memory_from_gpu_args {
 
 #define am_mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 
-/* SDMA packet structures */
 typedef struct __attribute__((packed)) {
     uint32_t op_subop;
     uint32_t count_minus_one;
@@ -189,7 +187,7 @@ typedef struct __attribute__((packed)) {
     uint32_t pad;
 } SDMATrapPacket;
 
-#endif /* __linux__ */
+#endif
 
 #ifdef __linux__
 
@@ -325,7 +323,7 @@ static int sysfs_read_u64(const char* path, uint64_t* val) {
     FILE* f = fopen(path, "r");
     if (!f)
         return -1;
-    int ret = (fscanf(f, "%lu", (unsigned long*)val) == 1) ? 0 : -1;
+    int ret = (fscanf(f, "%" SCNu64, val) == 1) ? 0 : -1;
     fclose(f);
     return ret;
 }
@@ -344,8 +342,6 @@ static int sysfs_read_u32(const char* path, uint32_t* val) {
     return ret;
 }
 
-/* Parse a single KFD topology node's properties file into key=value pairs.
- * Calls cb for each pair. Returns 0 on success. */
 typedef void (*prop_cb_t)(const char* key, const char* value, void* ctx);
 
 static int parse_topology_properties(const char* props_path, prop_cb_t cb, void* ctx) {
@@ -422,14 +418,14 @@ static void gpu_prop_cb(const char* key, const char* value, void* ctx) {
         uint32_t major = ver / 10000;
         uint32_t minor = (ver / 100) % 100;
         uint32_t step  = ver % 100;
-        snprintf(g->gfx_version, sizeof(g->gfx_version), "gfx%u%u%u", major, minor, step);
+        snprintf(g->gfx_version, sizeof(g->gfx_version), "gfx%u%x%x", major, minor, step);
     } else if (strcmp(key, "sdma_fw_version") == 0) {
         if (atoi(value) > 0)
             g->sdma_count++;
     }
 }
 
-#endif /* __linux__ */
+#endif
 
 /**
  * Walk the KFD sysfs topology nodes and return an allocated array of GPU (non-CPU)
@@ -474,11 +470,9 @@ int cml_am_enumerate_gpus(CMLAMGPUInfo** gpus, int* count) {
         if (parse_topology_properties(props_path, gpu_prop_cb, &pc) != 0)
             continue;
 
-        /* CPU nodes have cpu_cores_count > 0; skip them */
         if (pc.has_cpu_cores)
             continue;
 
-        /* Read gpu_id */
         char gpu_id_path[512];
         snprintf(gpu_id_path, sizeof(gpu_id_path), "%s/%s/gpu_id", topo_base, entry->d_name);
         uint32_t gid = 0;
@@ -642,33 +636,39 @@ static int am_init_aql_queue(CMLAMDriver* drv, CMLAMQueue* q) {
     void* ring_addr     = NULL;
     uint32_t ring_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
                           KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE;
+    uint64_t wptr_handle = 0, wptr_va = 0;
+    void* wptr_addr     = NULL;
+    uint64_t eop_handle = 0, eop_va = 0;
+    void* eop_addr = NULL;
 
     if (am_alloc_and_map(drv, AM_RING_SIZE_BYTES, ring_flags, &ring_handle, &ring_va, &ring_addr) !=
         0)
         return -1;
+    if (!ring_addr)
+        goto fail;
 
     q->ring      = (hsa_kernel_dispatch_packet_t*)ring_addr;
     q->ring_size = AM_RING_NUM_PACKETS;
 
-    uint64_t wptr_handle = 0, wptr_va = 0;
-    void* wptr_addr = NULL;
-    if (am_alloc_and_map(drv, AM_PAGE_SIZE, gtt_flags, &wptr_handle, &wptr_va, &wptr_addr) != 0)
-        return -1;
+    if (am_alloc_and_map(drv, AM_PAGE_SIZE, gtt_flags, &wptr_handle, &wptr_va, &wptr_addr) != 0) {
+        wptr_handle = 0;
+        goto fail;
+    }
+    if (!wptr_addr)
+        goto fail;
 
     q->write_dispatch_id = (volatile uint64_t*)wptr_addr;
     q->read_dispatch_id  = (volatile uint64_t*)((uint8_t*)wptr_addr + 64);
 
-    if (q->write_dispatch_id)
-        *q->write_dispatch_id = 0;
-    if (q->read_dispatch_id)
-        *q->read_dispatch_id = 0;
+    *q->write_dispatch_id = 0;
+    *q->read_dispatch_id  = 0;
 
-    uint64_t eop_handle = 0, eop_va = 0;
-    void* eop_addr = NULL;
     if (am_alloc_and_map(drv, AM_EOP_BUFFER_SIZE,
                          KFD_IOC_ALLOC_MEM_FLAGS_VRAM | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE,
-                         &eop_handle, &eop_va, &eop_addr) != 0)
-        return -1;
+                         &eop_handle, &eop_va, &eop_addr) != 0) {
+        eop_handle = 0;
+        goto fail;
+    }
 
     struct kfd_ioctl_create_queue_args cq = {0};
     cq.ring_base_address                  = ring_va;
@@ -676,7 +676,7 @@ static int am_init_aql_queue(CMLAMDriver* drv, CMLAMQueue* q) {
     cq.read_pointer_address               = wptr_va + 64;
     cq.ring_size                          = AM_RING_SIZE_BYTES;
     cq.gpu_id                             = drv->gpu_id;
-    cq.queue_type                         = KFD_IOC_QUEUE_TYPE_COMPUTE;
+    cq.queue_type                         = KFD_IOC_QUEUE_TYPE_COMPUTE_AQL;
     cq.queue_percentage                   = 100;
     cq.queue_priority                     = 7;
     cq.eop_buffer_address                 = eop_va;
@@ -684,7 +684,7 @@ static int am_init_aql_queue(CMLAMDriver* drv, CMLAMQueue* q) {
 
     if (kfd_ioctl(drv->fd_kfd, AMDKFD_IOC_CREATE_QUEUE, &cq) != 0) {
         LOG_ERROR("AM driver: CREATE_QUEUE failed");
-        return -1;
+        goto fail;
     }
 
     q->queue_id = cq.queue_id;
@@ -694,12 +694,26 @@ static int am_init_aql_queue(CMLAMDriver* drv, CMLAMQueue* q) {
 
     if (q->doorbell == MAP_FAILED) {
         LOG_ERROR("AM driver: failed to mmap doorbell: %s", strerror(errno));
-        q->doorbell = NULL;
-        return -1;
+        q->doorbell                            = NULL;
+        struct kfd_ioctl_destroy_queue_args dq = {.queue_id = cq.queue_id};
+        kfd_ioctl(drv->fd_kfd, AMDKFD_IOC_DESTROY_QUEUE, &dq);
+        q->queue_id = 0;
+        goto fail;
     }
 
     q->active = true;
     return 0;
+
+fail:
+    if (eop_handle)
+        am_free_and_unmap(drv, eop_handle, eop_addr, AM_EOP_BUFFER_SIZE);
+    if (wptr_handle)
+        am_free_and_unmap(drv, wptr_handle, wptr_addr, AM_PAGE_SIZE);
+    am_free_and_unmap(drv, ring_handle, ring_addr, AM_RING_SIZE_BYTES);
+    q->ring              = NULL;
+    q->write_dispatch_id = NULL;
+    q->read_dispatch_id  = NULL;
+    return -1;
 }
 #endif
 
@@ -717,7 +731,6 @@ int cml_am_driver_init(CMLAMDriver* drv) {
     if (drv->initialized)
         return 0;
 
-    /* Discover GPUs and pick the first one if gpu_id not set */
     if (drv->gpu_id == 0) {
         CMLAMGPUInfo* gpus = NULL;
         int gpu_count      = 0;
@@ -760,6 +773,9 @@ int cml_am_driver_init(CMLAMDriver* drv) {
         return -1;
     }
 
+    uint64_t sig_handle = 0, sig_va = 0;
+    void* sig_addr = NULL;
+
     struct kfd_ioctl_get_version_args ver = {0};
     if (kfd_ioctl(drv->fd_kfd, AMDKFD_IOC_GET_VERSION, &ver) != 0) {
         LOG_ERROR("AM driver: KFD GET_VERSION failed");
@@ -774,14 +790,12 @@ int cml_am_driver_init(CMLAMDriver* drv) {
         LOG_WARNING("AM driver: ACQUIRE_VM failed (non-fatal)");
     }
 
-    /* Signal memory */
-    uint64_t sig_handle = 0, sig_va = 0;
-    void* sig_addr     = NULL;
     uint32_t sig_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
                          KFD_IOC_ALLOC_MEM_FLAGS_COHERENT;
 
     if (am_alloc_and_map(drv, AM_PAGE_SIZE, sig_flags, &sig_handle, &sig_va, &sig_addr) != 0) {
         LOG_ERROR("AM driver: failed to allocate signal memory");
+        sig_handle = 0;
         goto fail;
     }
 
@@ -791,17 +805,14 @@ int cml_am_driver_init(CMLAMDriver* drv) {
     if (drv->signal)
         *drv->signal = AM_SIGNAL_INIT;
 
-    /* Primary AQL queue */
     if (am_init_aql_queue(drv, &drv->aql_queue) != 0) {
         LOG_ERROR("AM driver: failed to create primary AQL queue");
         goto fail;
     }
 
-    /* Also store as compute_queues[0] */
     drv->compute_queues[0]  = drv->aql_queue;
     drv->num_compute_queues = 1;
 
-    /* Attempt SDMA queue creation */
     if (cml_am_sdma_queue_create(drv) == 0) {
         drv->has_sdma = true;
         LOG_INFO("AM driver: SDMA queue created");
@@ -815,6 +826,10 @@ int cml_am_driver_init(CMLAMDriver* drv) {
     return 0;
 
 fail:
+    if (sig_handle)
+        am_free_and_unmap(drv, sig_handle, sig_addr, AM_PAGE_SIZE);
+    drv->signal        = NULL;
+    drv->signal_gpu_va = 0;
     if (drv->fd_drm >= 0) {
         close(drv->fd_drm);
         drv->fd_drm = -1;
@@ -846,7 +861,6 @@ void cml_am_driver_free(CMLAMDriver* drv) {
     if (drv->initialized) {
         cml_am_synchronize(drv);
 
-        /* Destroy compute queues */
         for (int i = 0; i < drv->num_compute_queues; i++) {
             CMLAMQueue* q = &drv->compute_queues[i];
             if (q->queue_id != 0) {
@@ -858,7 +872,6 @@ void cml_am_driver_free(CMLAMDriver* drv) {
             }
         }
 
-        /* Also destroy legacy aql_queue if it differs from compute_queues[0] */
         if (drv->aql_queue.queue_id != 0 &&
             (drv->num_compute_queues == 0 ||
              drv->aql_queue.queue_id != drv->compute_queues[0].queue_id)) {
@@ -869,7 +882,6 @@ void cml_am_driver_free(CMLAMDriver* drv) {
                 munmap((void*)drv->aql_queue.doorbell, AM_PAGE_SIZE);
         }
 
-        /* Destroy SDMA queue */
         if (drv->has_sdma && drv->sdma_queue.queue_id != 0) {
             struct kfd_ioctl_destroy_queue_args dq = {.queue_id =
                                                           (uint32_t)drv->sdma_queue.queue_id};
@@ -878,7 +890,6 @@ void cml_am_driver_free(CMLAMDriver* drv) {
                 munmap((void*)drv->sdma_queue.doorbell, AM_PAGE_SIZE);
         }
 
-        /* Free scratch */
         if (drv->has_scratch) {
             am_free_and_unmap(drv, drv->scratch.handle, NULL, drv->scratch.size);
         }
@@ -892,8 +903,6 @@ void cml_am_driver_free(CMLAMDriver* drv) {
 
     cml_free(drv);
 }
-
-/* Multi-queue */
 
 /**
  * Create an additional compute AQL queue at the given slot (no-op if already active).
@@ -934,8 +943,6 @@ int cml_am_create_compute_queue(CMLAMDriver* drv, int queue_index) {
 #endif
 }
 
-/* SDMA queue */
-
 /**
  * Allocate ring and pointer buffers and create an SDMA queue with its doorbell for
  * DMA copies. Non-fatal on failure; the driver falls back to CPU copies.
@@ -951,26 +958,29 @@ int cml_am_sdma_queue_create(CMLAMDriver* drv) {
                          KFD_IOC_ALLOC_MEM_FLAGS_COHERENT;
 
     uint64_t ring_handle = 0, ring_va = 0;
-    void* ring_addr = NULL;
+    void* ring_addr      = NULL;
+    uint64_t wptr_handle = 0, wptr_va = 0;
+    void* wptr_addr = NULL;
     if (am_alloc_and_map(drv, AM_SDMA_RING_SIZE, gtt_flags, &ring_handle, &ring_va, &ring_addr) !=
         0)
         return -1;
+    if (!ring_addr)
+        goto fail;
+
+    if (am_alloc_and_map(drv, AM_PAGE_SIZE, gtt_flags, &wptr_handle, &wptr_va, &wptr_addr) != 0) {
+        wptr_handle = 0;
+        goto fail;
+    }
+    if (!wptr_addr)
+        goto fail;
 
     drv->sdma_queue.ring      = (uint32_t*)ring_addr;
     drv->sdma_queue.ring_size = AM_SDMA_RING_SIZE;
-
-    uint64_t wptr_handle = 0, wptr_va = 0;
-    void* wptr_addr = NULL;
-    if (am_alloc_and_map(drv, AM_PAGE_SIZE, gtt_flags, &wptr_handle, &wptr_va, &wptr_addr) != 0)
-        return -1;
-
     drv->sdma_queue.write_ptr = (volatile uint64_t*)wptr_addr;
     drv->sdma_queue.read_ptr  = (volatile uint64_t*)((uint8_t*)wptr_addr + 64);
 
-    if (drv->sdma_queue.write_ptr)
-        *drv->sdma_queue.write_ptr = 0;
-    if (drv->sdma_queue.read_ptr)
-        *drv->sdma_queue.read_ptr = 0;
+    *drv->sdma_queue.write_ptr = 0;
+    *drv->sdma_queue.read_ptr  = 0;
 
     struct kfd_ioctl_create_queue_args cq = {0};
     cq.ring_base_address                  = ring_va;
@@ -984,7 +994,7 @@ int cml_am_sdma_queue_create(CMLAMDriver* drv) {
 
     if (kfd_ioctl(drv->fd_kfd, AMDKFD_IOC_CREATE_QUEUE, &cq) != 0) {
         LOG_DEBUG("AM driver: SDMA CREATE_QUEUE failed");
-        return -1;
+        goto fail;
     }
 
     drv->sdma_queue.queue_id = cq.queue_id;
@@ -994,12 +1004,24 @@ int cml_am_sdma_queue_create(CMLAMDriver* drv) {
 
     if (drv->sdma_queue.doorbell == MAP_FAILED) {
         LOG_ERROR("AM driver: SDMA doorbell mmap failed: %s", strerror(errno));
-        drv->sdma_queue.doorbell = NULL;
-        return -1;
+        drv->sdma_queue.doorbell               = NULL;
+        struct kfd_ioctl_destroy_queue_args dq = {.queue_id = cq.queue_id};
+        kfd_ioctl(drv->fd_kfd, AMDKFD_IOC_DESTROY_QUEUE, &dq);
+        drv->sdma_queue.queue_id = 0;
+        goto fail;
     }
 
     drv->sdma_queue.active = true;
     return 0;
+
+fail:
+    if (wptr_handle)
+        am_free_and_unmap(drv, wptr_handle, wptr_addr, AM_PAGE_SIZE);
+    am_free_and_unmap(drv, ring_handle, ring_addr, AM_SDMA_RING_SIZE);
+    drv->sdma_queue.ring      = NULL;
+    drv->sdma_queue.write_ptr = NULL;
+    drv->sdma_queue.read_ptr  = NULL;
+    return -1;
 #else
     (void)drv;
     return -1;
@@ -1029,7 +1051,6 @@ int cml_am_sdma_copy(CMLAMDriver* drv, uint64_t dst_va, uint64_t src_va, size_t 
     uint64_t wp          = *sq->write_ptr;
     uint32_t byte_offset = (uint32_t)(wp % sq->ring_size);
 
-    /* SDMA linear copy can do up to 2^26 - 1 bytes per packet. Split large copies. */
     size_t remaining = size;
     uint64_t src     = src_va;
     uint64_t dst     = dst_va;
@@ -1067,10 +1088,6 @@ int cml_am_sdma_copy(CMLAMDriver* drv, uint64_t dst_va, uint64_t src_va, size_t 
     am_mb();
     *sq->write_ptr = wp;
     am_mb();
-    /* SDMA doorbell/wptr are byte offsets on RDNA: amdgpu's
-     * sdma_v5_2_ring_set_wptr writes `ring->wptr << 2` (dword wptr -> bytes) to
-     * both the wptr register and the doorbell, so `wp` (accumulated in bytes)
-     * is the correct value here. */
     *sq->doorbell = (uint32_t)(wp);
 
     return 0;
@@ -1171,8 +1188,6 @@ int cml_am_sdma_synchronize(CMLAMDriver* drv) {
     return -1;
 #endif
 }
-
-/* Signal system */
 
 /**
  * Allocate a coherent GTT-backed completion signal initialized to `initial_value`.
@@ -1275,8 +1290,6 @@ int cml_am_signal_wait(CMLAMSignal* signal, uint64_t expected, uint64_t timeout_
 #endif
 }
 
-/* Barrier packets */
-
 #ifdef __linux__
 /**
  * Build the 16-bit AQL packet header for a barrier packet with system-scope
@@ -1314,6 +1327,8 @@ static int am_submit_barrier(CMLAMDriver* drv, int queue_idx, int pkt_type, CMLA
 
     if (num_deps > 5)
         num_deps = 5;
+    if (num_deps > 0 && !deps)
+        return -1;
 
     uint64_t write_idx = *q->write_dispatch_id;
     uint32_t slot      = (uint32_t)(write_idx % q->ring_size);
@@ -1394,8 +1409,6 @@ int cml_am_barrier_or(CMLAMDriver* drv, int queue_idx, CMLAMSignal** deps, int n
 #endif
 }
 
-/* Scratch and LDS */
-
 /**
  * Allocate (or reallocate) the VRAM scratch region sized for per-thread private
  * memory across the given wave count.
@@ -1457,7 +1470,6 @@ bool cml_am_validate_lds(CMLAMDriver* drv, uint32_t requested_bytes) {
 
     uint32_t max_lds = drv->gpu_info.lds_size_per_cu;
     if (max_lds == 0) {
-        /* Default to 64KB if topology didn't report it */
         max_lds = 65536;
     }
 
@@ -1473,8 +1485,6 @@ bool cml_am_validate_lds(CMLAMDriver* drv, uint32_t requested_bytes) {
     return false;
 #endif
 }
-
-/* Error recovery */
 
 /**
  * Heuristically detect a GPU hang: queue write pointer ahead of read while the GPU
@@ -1495,7 +1505,6 @@ int cml_am_check_gpu_hang(CMLAMDriver* drv) {
         return -1;
     }
 
-    /* Check if queue has progressed */
     CMLAMQueue* q = &drv->aql_queue;
     if (q->write_dispatch_id && q->read_dispatch_id) {
         uint64_t write = *q->write_dispatch_id;
@@ -1526,10 +1535,6 @@ int cml_am_gpu_reset(CMLAMDriver* drv) {
     if (!drv || !drv->initialized)
         return -1;
 
-    /* KFD does not expose a direct reset ioctl to userspace.
-     * The kernel handles GPU resets internally when it detects a hang.
-     * We can trigger a reset by writing to the amdgpu debugfs reset file
-     * if available and if we have root privileges. */
     const char* reset_path = "/sys/kernel/debug/dri/0/amdgpu_gpu_recover";
     int fd                 = open(reset_path, O_WRONLY);
     if (fd < 0) {
@@ -1546,7 +1551,6 @@ int cml_am_gpu_reset(CMLAMDriver* drv) {
     close(fd);
     LOG_WARNING("AM driver: GPU reset triggered");
 
-    /* Driver state is now invalid; mark as uninitialized */
     drv->initialized = false;
     return 0;
 #else
@@ -1565,7 +1569,6 @@ int cml_am_dump_wave_status(CMLAMDriver* drv) {
     if (!drv)
         return -1;
 
-    /* Read wave status from debugfs */
     const char* wave_path = "/sys/kernel/debug/dri/0/amdgpu_wave_status";
     FILE* f               = fopen(wave_path, "r");
     if (!f) {
@@ -1590,8 +1593,6 @@ int cml_am_dump_wave_status(CMLAMDriver* drv) {
     return -1;
 #endif
 }
-
-/* Buffer management */
 
 /**
  * Allocate a device buffer in VRAM or coherent GTT and map it, returning a handle
@@ -1633,7 +1634,7 @@ CMLAMBuffer* cml_am_buffer_create(CMLAMDriver* drv, size_t size, bool vram) {
     buf->gpu_va   = va;
     buf->cpu_addr = cpu_addr;
     buf->size     = size;
-    buf->handle   = (uint32_t)handle;
+    buf->handle   = handle;
 
     LOG_DEBUG("AM driver: buffer created gpu_va=0x%lx size=%zu vram=%d", (unsigned long)va, size,
               vram);
@@ -1658,7 +1659,7 @@ void cml_am_buffer_free(CMLAMDriver* drv, CMLAMBuffer* buf) {
 
 #ifdef __linux__
     if (drv->initialized) {
-        am_free_and_unmap(drv, (uint64_t)buf->handle, buf->cpu_addr, buf->size);
+        am_free_and_unmap(drv, buf->handle, buf->cpu_addr, buf->size);
     }
 #endif
 
@@ -1676,7 +1677,7 @@ void cml_am_buffer_free(CMLAMDriver* drv, CMLAMBuffer* buf) {
  */
 int cml_am_buffer_upload(CMLAMDriver* drv, CMLAMBuffer* dst, const void* src, size_t n) {
 #ifdef __linux__
-    if (!drv || !drv->initialized || !dst || !src || n == 0)
+    if (!drv || !drv->initialized || !dst || !src || n == 0 || n > dst->size)
         return -1;
 
     if (dst->cpu_addr) {
@@ -1685,27 +1686,24 @@ int cml_am_buffer_upload(CMLAMDriver* drv, CMLAMBuffer* dst, const void* src, si
         return 0;
     }
 
-    /* VRAM without CPU mapping: use SDMA if available, else staging */
     CMLAMBuffer* staging = cml_am_buffer_create(drv, n, false);
     if (!staging)
         return -1;
+    if (!staging->cpu_addr) {
+        cml_am_buffer_free(drv, staging);
+        return -1;
+    }
 
     memcpy(staging->cpu_addr, src, n);
     am_mb();
 
-    if (drv->has_sdma) {
-        int ret = cml_am_sdma_copy(drv, dst->gpu_va, staging->gpu_va, n);
-        if (ret == 0) {
-            cml_am_sdma_synchronize(drv);
-            cml_am_buffer_free(drv, staging);
-            return 0;
-        }
-    }
-
-    /* Fallback: remap dst's va to staging for GPU access */
-    dst->gpu_va = staging->gpu_va;
+    int ret = -1;
+    if (drv->has_sdma && cml_am_sdma_copy(drv, dst->gpu_va, staging->gpu_va, n) == 0)
+        ret = cml_am_sdma_synchronize(drv);
+    if (ret != 0)
+        LOG_WARNING("AM driver: VRAM upload failed (no CPU mapping and no working SDMA)");
     cml_am_buffer_free(drv, staging);
-    return 0;
+    return ret;
 #else
     (void)drv;
     (void)dst;
@@ -1726,7 +1724,7 @@ int cml_am_buffer_upload(CMLAMDriver* drv, CMLAMBuffer* dst, const void* src, si
  */
 int cml_am_buffer_download(CMLAMDriver* drv, CMLAMBuffer* src, void* dst, size_t n) {
 #ifdef __linux__
-    if (!drv || !drv->initialized || !src || !dst || n == 0)
+    if (!drv || !drv->initialized || !src || !dst || n == 0 || n > src->size)
         return -1;
 
     if (src->cpu_addr) {
@@ -1735,24 +1733,13 @@ int cml_am_buffer_download(CMLAMDriver* drv, CMLAMBuffer* src, void* dst, size_t
         return 0;
     }
 
-    /* VRAM: use SDMA to copy to a staging buffer */
     CMLAMBuffer* staging = cml_am_buffer_create(drv, n, false);
     if (!staging)
         return -1;
 
-    if (drv->has_sdma) {
-        int ret = cml_am_sdma_copy(drv, staging->gpu_va, src->gpu_va, n);
-        if (ret == 0) {
-            cml_am_sdma_synchronize(drv);
-            am_mb();
-            memcpy(dst, staging->cpu_addr, n);
-            cml_am_buffer_free(drv, staging);
-            return 0;
-        }
-    }
-
-    /* Fallback: try direct copy if staging has CPU addr */
-    if (staging->cpu_addr) {
+    if (staging->cpu_addr && drv->has_sdma &&
+        cml_am_sdma_copy(drv, staging->gpu_va, src->gpu_va, n) == 0 &&
+        cml_am_sdma_synchronize(drv) == 0) {
         am_mb();
         memcpy(dst, staging->cpu_addr, n);
         cml_am_buffer_free(drv, staging);
@@ -1771,9 +1758,6 @@ int cml_am_buffer_download(CMLAMDriver* drv, CMLAMBuffer* src, void* dst, size_t
 #endif
 }
 
-/* ELF parsing and kernel loading */
-
-/* ELF field reading macros (little-endian assumed for AMDGPU) */
 #define ELF_U16(elf, off) ((uint16_t)((elf)[off] | ((uint16_t)(elf)[(off) + 1] << 8)))
 #define ELF_U32(elf, off)                                                                          \
     ((uint32_t)((elf)[off] | ((uint32_t)(elf)[(off) + 1] << 8) |                                   \
@@ -1781,18 +1765,49 @@ int cml_am_buffer_download(CMLAMDriver* drv, CMLAMBuffer* src, void* dst, size_t
 #define ELF_U64(elf, off) ((uint64_t)ELF_U32(elf, off) | ((uint64_t)ELF_U32(elf, (off) + 4) << 32))
 #define ELF_I64(elf, off) ((int64_t)ELF_U64(elf, off))
 
+#ifdef __linux__
 /**
- * Parse an AMDGPU code-object ELF to locate the named kernel's descriptor in .text
- * (matching the symbol, honoring the ".kd" suffix) and copy it out.
+ * True when [off, off+size) lies inside a buffer of `total` bytes, without overflow.
+ * @param off (uint64_t)
+ * @param size (uint64_t)
+ * @param total (size_t)
+ * @return (bool)
+ */
+static bool elf_range_ok(uint64_t off, uint64_t size, size_t total) {
+    return off <= (uint64_t)total && size <= (uint64_t)total - off;
+}
+
+/**
+ * Bounded compare of the NUL-terminated string at tab[idx] against prefix+suffix.
+ * @param tab (const uint8_t*)
+ * @param tab_size (uint64_t)
+ * @param idx (uint64_t)
+ * @param prefix (const char*)
+ * @param suffix (const char*)
+ * @return (bool)
+ */
+static bool elf_str_eq(const uint8_t* tab, uint64_t tab_size, uint64_t idx, const char* prefix,
+                       const char* suffix) {
+    size_t plen = strlen(prefix), slen = strlen(suffix);
+    if (idx >= tab_size || plen + slen >= tab_size - idx)
+        return false;
+    return memcmp(tab + idx, prefix, plen) == 0 && memcmp(tab + idx + plen, suffix, slen) == 0 &&
+           tab[idx + plen + slen] == '\0';
+}
+
+/**
+ * Locate the named kernel's descriptor in an AMDGPU code-object ELF, returning its
+ * file offset and a copy of it. Without a name, the start of .text is used.
  * @param code_object (const void*)
  * @param code_size (size_t)
  * @param kernel_name (const char*)
  * @param kd (AMDGPUKernelDescriptor*)
+ * @param out_offset (uint64_t*)
  * @return (int)
  */
-int am_parse_kernel_descriptor(const void* code_object, size_t code_size, const char* kernel_name,
-                               AMDGPUKernelDescriptor* kd) {
-#ifdef __linux__
+static int am_find_kernel_descriptor(const void* code_object, size_t code_size,
+                                     const char* kernel_name, AMDGPUKernelDescriptor* kd,
+                                     uint64_t* out_offset) {
     if (!code_object || code_size < 64 || !kd)
         return -1;
 
@@ -1810,104 +1825,113 @@ int am_parse_kernel_descriptor(const void* code_object, size_t code_size, const 
 
     if (e_shoff == 0 || e_shnum == 0 || e_shentsize < 64)
         return -1;
-    if (e_shoff + (uint64_t)e_shnum * e_shentsize > code_size)
+    if (!elf_range_ok(e_shoff, (uint64_t)e_shnum * e_shentsize, code_size))
         return -1;
 
     const uint8_t* shstrtab = NULL;
     uint64_t shstrtab_size  = 0;
     if (e_shstrndx < e_shnum) {
-        const uint8_t* strhdr = elf + e_shoff + (uint64_t)e_shstrndx * e_shentsize;
-        uint64_t str_off      = ELF_U64(elf, (uint64_t)(strhdr - elf) + 24);
-        uint64_t str_size     = ELF_U64(elf, (uint64_t)(strhdr - elf) + 32);
-        if (str_off + str_size <= code_size) {
+        uint64_t str_hdr  = e_shoff + (uint64_t)e_shstrndx * e_shentsize;
+        uint64_t str_off  = ELF_U64(elf, str_hdr + 24);
+        uint64_t str_size = ELF_U64(elf, str_hdr + 32);
+        if (elf_range_ok(str_off, str_size, code_size)) {
             shstrtab      = elf + str_off;
             shstrtab_size = str_size;
         }
     }
 
-    /* Find .text section */
-    for (uint16_t i = 0; i < e_shnum; i++) {
-        uint64_t sh_base     = e_shoff + (uint64_t)i * e_shentsize;
-        uint32_t sh_name_idx = ELF_U32(elf, sh_base);
-        uint64_t sh_offset   = ELF_U64(elf, sh_base + 24);
-        uint64_t sh_size     = ELF_U64(elf, sh_base + 32);
+    uint64_t kd_offset = 0;
+    bool found         = false;
 
-        if (sh_offset + sh_size > code_size)
-            continue;
-
-        const char* sec_name = NULL;
-        if (shstrtab && sh_name_idx < shstrtab_size)
-            sec_name = (const char*)(shstrtab + sh_name_idx);
-
-        if (!sec_name || strcmp(sec_name, ".text") != 0)
-            continue;
-
-        /* Find the symbol for this kernel if name is provided */
-        uint64_t kd_offset = sh_offset;
-
-        if (kernel_name) {
-            /* Look through symtab to find the kernel symbol */
-            for (uint16_t j = 0; j < e_shnum; j++) {
+    if (kernel_name) {
+        for (int pass = 0; pass < 2 && !found; pass++) {
+            const char* suffix = pass == 0 ? ".kd" : "";
+            for (uint16_t j = 0; j < e_shnum && !found; j++) {
                 uint64_t sym_base = e_shoff + (uint64_t)j * e_shentsize;
                 uint32_t sym_type = ELF_U32(elf, sym_base + 4);
                 if (sym_type != 2 && sym_type != 11)
-                    continue; /* SHT_SYMTAB or SHT_DYNSYM */
+                    continue;
 
                 uint64_t sym_off     = ELF_U64(elf, sym_base + 24);
                 uint64_t sym_size    = ELF_U64(elf, sym_base + 32);
-                uint32_t sym_entsize = ELF_U32(elf, sym_base + 56);
                 uint32_t sym_link    = ELF_U32(elf, sym_base + 40);
+                uint64_t sym_entsize = ELF_U64(elf, sym_base + 56);
 
-                if (sym_entsize < 24 || sym_off + sym_size > code_size)
+                if (sym_entsize < 24 || !elf_range_ok(sym_off, sym_size, code_size))
+                    continue;
+                if (sym_link >= e_shnum)
                     continue;
 
-                /* Get string table for symbols */
-                const uint8_t* sym_strtab = NULL;
-                uint64_t sym_strtab_size  = 0;
-                if (sym_link < e_shnum) {
-                    uint64_t sl_base = e_shoff + (uint64_t)sym_link * e_shentsize;
-                    uint64_t sl_off  = ELF_U64(elf, sl_base + 24);
-                    uint64_t sl_size = ELF_U64(elf, sl_base + 32);
-                    if (sl_off + sl_size <= code_size) {
-                        sym_strtab      = elf + sl_off;
-                        sym_strtab_size = sl_size;
-                    }
-                }
-
-                if (!sym_strtab)
+                uint64_t sl_base = e_shoff + (uint64_t)sym_link * e_shentsize;
+                uint64_t sl_off  = ELF_U64(elf, sl_base + 24);
+                uint64_t sl_size = ELF_U64(elf, sl_base + 32);
+                if (!elf_range_ok(sl_off, sl_size, code_size))
                     continue;
+                const uint8_t* sym_strtab = elf + sl_off;
 
                 uint64_t num_syms = sym_size / sym_entsize;
-                for (uint64_t s = 0; s < num_syms; s++) {
-                    uint64_t se       = sym_off + s * sym_entsize;
+                for (uint64_t sidx = 0; sidx < num_syms; sidx++) {
+                    uint64_t se       = sym_off + sidx * sym_entsize;
                     uint32_t st_name  = ELF_U32(elf, se);
+                    uint16_t st_shndx = ELF_U16(elf, se + 6);
                     uint64_t st_value = ELF_U64(elf, se + 8);
 
-                    if (st_name >= sym_strtab_size)
+                    if (!elf_str_eq(sym_strtab, sl_size, st_name, kernel_name, suffix))
                         continue;
-                    const char* sname = (const char*)(sym_strtab + st_name);
+                    if (st_shndx == 0 || st_shndx >= e_shnum)
+                        continue;
 
-                    /* Match kernel name; AMDGPU appends ".kd" suffix */
-                    size_t nlen = strlen(kernel_name);
-                    if (strncmp(sname, kernel_name, nlen) == 0) {
-                        if (sname[nlen] == '\0' || strcmp(sname + nlen, ".kd") == 0) {
-                            kd_offset = sh_offset + st_value;
-                            goto found;
-                        }
-                    }
+                    uint64_t sec_base = e_shoff + (uint64_t)st_shndx * e_shentsize;
+                    uint64_t sec_addr = ELF_U64(elf, sec_base + 16);
+                    uint64_t sec_off  = ELF_U64(elf, sec_base + 24);
+                    if (st_value < sec_addr || st_value - sec_addr > (uint64_t)code_size)
+                        continue;
+                    kd_offset = sec_off + (st_value - sec_addr);
+                    found     = true;
+                    break;
                 }
             }
         }
+    } else {
+        for (uint16_t i = 0; i < e_shnum; i++) {
+            uint64_t sh_base     = e_shoff + (uint64_t)i * e_shentsize;
+            uint32_t sh_name_idx = ELF_U32(elf, sh_base);
+            uint64_t sh_offset   = ELF_U64(elf, sh_base + 24);
+            uint64_t sh_size     = ELF_U64(elf, sh_base + 32);
 
-    found:
-        if (kd_offset + sizeof(AMDGPUKernelDescriptor) > code_size)
-            return -1;
-
-        memcpy(kd, elf + kd_offset, sizeof(AMDGPUKernelDescriptor));
-        return 0;
+            if (!elf_range_ok(sh_offset, sh_size, code_size))
+                continue;
+            if (!shstrtab || !elf_str_eq(shstrtab, shstrtab_size, sh_name_idx, ".text", ""))
+                continue;
+            kd_offset = sh_offset;
+            found     = true;
+            break;
+        }
     }
 
-    return -1;
+    if (!found || !elf_range_ok(kd_offset, sizeof(AMDGPUKernelDescriptor), code_size))
+        return -1;
+
+    memcpy(kd, elf + kd_offset, sizeof(AMDGPUKernelDescriptor));
+    if (out_offset)
+        *out_offset = kd_offset;
+    return 0;
+}
+#endif
+
+/**
+ * Parse an AMDGPU code-object ELF to locate the named kernel's descriptor (matching
+ * the symbol, honoring the ".kd" suffix) and copy it out.
+ * @param code_object (const void*)
+ * @param code_size (size_t)
+ * @param kernel_name (const char*)
+ * @param kd (AMDGPUKernelDescriptor*)
+ * @return (int)
+ */
+int am_parse_kernel_descriptor(const void* code_object, size_t code_size, const char* kernel_name,
+                               AMDGPUKernelDescriptor* kd) {
+#ifdef __linux__
+    return am_find_kernel_descriptor(code_object, code_size, kernel_name, kd, NULL);
 #else
     (void)code_object;
     (void)code_size;
@@ -1949,6 +1973,7 @@ CMLAMKernel* cml_am_kernel_load(CMLAMDriver* drv, const void* code_object, size_
     if (cpu_addr) {
         memcpy(cpu_addr, code_object, code_size);
         am_mb();
+        munmap(cpu_addr, AM_PAGE_ALIGN(code_size));
     } else {
         am_free_and_unmap(drv, handle, cpu_addr, code_size);
         cml_free(kernel);
@@ -1960,21 +1985,17 @@ CMLAMKernel* cml_am_kernel_load(CMLAMDriver* drv, const void* code_object, size_
         memcpy(kernel->code_object, code_object, code_size);
     kernel->code_size = code_size;
     kernel->gpu_addr  = va;
-    kernel->handle    = (uint32_t)handle;
+    kernel->handle    = handle;
     kernel->name      = cml_strdup(kernel_name);
 
-    /* Try kernel descriptor parsing first */
     AMDGPUKernelDescriptor kd;
-    if (am_parse_kernel_descriptor(code_object, code_size, kernel_name, &kd) == 0) {
+    if (am_find_kernel_descriptor(code_object, code_size, kernel_name, &kd, &kernel->kd_offset) ==
+        0) {
         kernel->group_segment_size     = kd.group_segment_fixed_size;
         kernel->private_segment_size   = kd.private_segment_fixed_size;
         kernel->kernarg_size           = kd.kernarg_size;
         kernel->kern_code_entry_offset = kd.kernel_code_entry_byte_offset;
 
-        /* gfx10+ means the numeric part after "gfx" is >= 1000 (gfx10xx/11xx/
-         * 12xx are 4-digit; gfx9xx is 3-digit). atoi stops at any letter suffix
-         * (e.g. "gfx90a" -> 90). The prior char-compare wrongly classified all
-         * gfx9xx as gfx10+ ('9' >= '1'). */
         int gfx_num        = atoi(drv->gfx_version + 3);
         bool is_gfx10_plus = (gfx_num >= 1000);
         kernel->vgpr_count = amdgpu_vgpr_count(kd.compute_pgm_rsrc1, is_gfx10_plus);
@@ -1985,7 +2006,6 @@ CMLAMKernel* cml_am_kernel_load(CMLAMDriver* drv, const void* code_object, size_
             kernel->group_segment_size, kernel->private_segment_size, kernel->kernarg_size,
             kernel->vgpr_count, kernel->sgpr_count, (long)kernel->kern_code_entry_offset);
     } else {
-        /* Fallback: parse AMDGPU metadata note (msgpack) */
         kernel->group_segment_size   = 0;
         kernel->private_segment_size = 0;
         kernel->kernarg_size         = 0;
@@ -1993,21 +2013,19 @@ CMLAMKernel* cml_am_kernel_load(CMLAMDriver* drv, const void* code_object, size_
         const uint8_t* elf = (const uint8_t*)code_object;
         if (code_size >= 64 && elf[0] == 0x7f && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F' &&
             elf[4] == 2) {
-
             uint64_t e_shoff     = ELF_U64(elf, 40);
             uint16_t e_shentsize = ELF_U16(elf, 58);
             uint16_t e_shnum     = ELF_U16(elf, 60);
 
             if (e_shoff > 0 && e_shnum > 0 && e_shentsize >= 64 &&
-                e_shoff + (uint64_t)e_shnum * e_shentsize <= code_size) {
-
+                elf_range_ok(e_shoff, (uint64_t)e_shnum * e_shentsize, code_size)) {
                 for (uint16_t i = 0; i < e_shnum; i++) {
                     uint64_t sh_base   = e_shoff + (uint64_t)i * e_shentsize;
                     uint32_t sh_type   = ELF_U32(elf, sh_base + 4);
                     uint64_t sh_offset = ELF_U64(elf, sh_base + 24);
                     uint64_t sh_size   = ELF_U64(elf, sh_base + 32);
 
-                    if (sh_offset + sh_size > code_size)
+                    if (!elf_range_ok(sh_offset, sh_size, code_size))
                         continue;
                     if (sh_type != 7 || sh_size < 12)
                         continue;
@@ -2020,8 +2038,8 @@ CMLAMKernel* cml_am_kernel_load(CMLAMDriver* drv, const void* code_object, size_
                         uint32_t n_type   = ELF_U32(elf, pos + 8);
                         pos += 12;
 
-                        uint32_t name_aligned = (n_namesz + 3) & ~(uint32_t)3;
-                        uint32_t desc_aligned = (n_descsz + 3) & ~(uint32_t)3;
+                        uint64_t name_aligned = ((uint64_t)n_namesz + 3) & ~(uint64_t)3;
+                        uint64_t desc_aligned = ((uint64_t)n_descsz + 3) & ~(uint64_t)3;
                         if (pos + name_aligned + desc_aligned > end)
                             break;
 
@@ -2125,7 +2143,7 @@ void cml_am_kernel_free(CMLAMDriver* drv, CMLAMKernel* kernel) {
 
 #ifdef __linux__
     if (drv->initialized && kernel->handle) {
-        am_free_and_unmap(drv, (uint64_t)kernel->handle, NULL, kernel->code_size);
+        am_free_and_unmap(drv, kernel->handle, NULL, kernel->code_size);
     }
 #endif
 
@@ -2133,8 +2151,6 @@ void cml_am_kernel_free(CMLAMDriver* drv, CMLAMKernel* kernel) {
     cml_free(kernel->name);
     cml_free(kernel);
 }
-
-/* Kernel launch */
 
 #ifdef __linux__
 /**
@@ -2166,10 +2182,12 @@ static int am_launch_on_queue(CMLAMDriver* drv, CMLAMQueue* q, CMLAMKernel* kern
         if (am_alloc_and_map(drv, kernarg_size, ka_flags, &ka_handle, &ka_va, &ka_addr) != 0)
             return -1;
 
-        if (ka_addr) {
-            memcpy(ka_addr, kernarg, kernarg_size);
-            am_mb();
+        if (!ka_addr) {
+            am_free_and_unmap(drv, ka_handle, NULL, kernarg_size);
+            return -1;
         }
+        memcpy(ka_addr, kernarg, kernarg_size);
+        am_mb();
         kernarg_gpu_va = ka_va;
     }
 
@@ -2194,7 +2212,7 @@ static int am_launch_on_queue(CMLAMDriver* drv, CMLAMQueue* q, CMLAMKernel* kern
     pkt->grid_size_z          = grid[2] * block[2];
     pkt->private_segment_size = kernel->private_segment_size;
     pkt->group_segment_size   = kernel->group_segment_size;
-    pkt->kernel_object        = kernel->gpu_addr;
+    pkt->kernel_object        = kernel->gpu_addr + kernel->kd_offset;
     pkt->kernarg_address      = kernarg_gpu_va;
     pkt->reserved2            = 0;
     pkt->completion_signal    = completion_signal_va;
@@ -2304,8 +2322,6 @@ int cml_am_kernel_launch_on_queue(CMLAMDriver* drv, int queue_idx, CMLAMKernel* 
 #endif
 }
 
-/* Synchronization */
-
 /**
  * Wait for all submitted kernels to complete by polling the driver's completion
  * signal up to its expected value, with a backing-off sleep and timeout.
@@ -2349,12 +2365,8 @@ int cml_am_synchronize(CMLAMDriver* drv) {
 #endif
 }
 
-/* Graph execution */
-
 /**
- * Ops this CPU-side emulation genuinely implements. Anything else must not be
- * claimed: reporting success for an op it did not perform is how relu became a
- * copy on this path.
+ * Report whether the CPU-side AM emulation implements unary op @p t.
  * @param t (UOpType)
  * @return (bool)
  */
@@ -2451,19 +2463,20 @@ int cml_am_execute_graph(CMLAMDriver* drv, CMLGraph_t ir) {
             int num_in              = node->num_inputs;
             CMLAMBuffer* bufs_in[8] = {0};
             CMLAMBuffer* buf_out    = NULL;
-            bool alloc_ok           = true;
+            bool alloc_ok           = output->dtype == DTYPE_FLOAT32;
 
-            for (int i = 0; i < num_in && i < 8; i++) {
-                if (!node->inputs[i] || !node->inputs[i]->data) {
+            for (int i = 0; alloc_ok && i < num_in && i < 8; i++) {
+                Tensor* in = node->inputs[i];
+                if (!in || !in->data || in->dtype != DTYPE_FLOAT32 || in->numel != numel ||
+                    !in->is_contiguous || in->storage_offset != 0) {
                     alloc_ok = false;
                     break;
                 }
                 bufs_in[i] = cml_am_buffer_create(drv, bytes, false);
-                if (!bufs_in[i]) {
+                if (!bufs_in[i] || cml_am_buffer_upload(drv, bufs_in[i], in->data, bytes) != 0) {
                     alloc_ok = false;
                     break;
                 }
-                cml_am_buffer_upload(drv, bufs_in[i], node->inputs[i]->data, bytes);
             }
 
             if (alloc_ok) {
@@ -2472,12 +2485,6 @@ int cml_am_execute_graph(CMLAMDriver* drv, CMLGraph_t ir) {
                     alloc_ok = false;
             }
 
-            /* Claim the node only if this emulation actually implements its op.
-             * The condition used to be just the input count, so ANY one-input
-             * node -- relu, gelu, a reduction, a reshape -- fell into the switch
-             * below, hit `default: out[i] = a[i]`, and was reported as a
-             * successful GPU execution of a plain copy. For a reduction the
-             * output is smaller than the input, so it also read past the buffer. */
             if (alloc_ok && buf_out->cpu_addr &&
                 ((num_in == 1 && am_emu_unary_supported(node->type)) ||
                  (num_in == 2 && am_emu_binary_supported(node->type)))) {
@@ -2557,10 +2564,14 @@ int cml_am_execute_graph(CMLAMDriver* drv, CMLGraph_t ir) {
                 }
 
                 if (gpu_ok) {
-                    if (!output->data)
+                    if (!output->data) {
                         output->data = cml_malloc(bytes);
-                    if (output->data)
-                        cml_am_buffer_download(drv, buf_out, output->data, bytes);
+                        if (output->data)
+                            output->owns_data = true;
+                    }
+                    if (!output->data ||
+                        cml_am_buffer_download(drv, buf_out, output->data, bytes) != 0)
+                        gpu_ok = false;
                 }
             }
 

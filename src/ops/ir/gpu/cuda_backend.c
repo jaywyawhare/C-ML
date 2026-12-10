@@ -12,7 +12,6 @@
 #define CUDA_LIB_NAME "libcuda.so.1"
 #define NVRTC_LIB_NAME "libnvrtc.so"
 #elif defined(__APPLE__)
-// CUDA is not supported on modern macOS
 #define CUDA_LIB_NAME NULL
 #define NVRTC_LIB_NAME NULL
 #elif defined(_WIN32)
@@ -128,7 +127,7 @@ static void unload_library(void* lib) { (void)lib; }
  */
 bool cml_cuda_available(void) {
 #if defined(__APPLE__)
-    return false; // CUDA not supported on modern macOS
+    return false;
 #else
     if (!CUDA_LIB_NAME)
         return false;
@@ -205,7 +204,6 @@ static int load_cuda_functions(CMLCUDABackend* backend) {
     LOAD_FUNC(cuStreamSynchronize);
     LOAD_FUNC(cuCtxSynchronize);
 
-    /* Event and async transfer functions (best-effort, non-fatal) */
 #define LOAD_FUNC_OPTIONAL(name) backend->name = get_symbol(backend->cuda_lib, #name);
 
     LOAD_FUNC_OPTIONAL(cuEventCreate);
@@ -419,14 +417,15 @@ CMLCUDAKernel* cml_cuda_compile_source(CMLCUDABackend* backend, const char* cuda
         return NULL;
     }
 
-    if (!backend->nvrtcCreateProgram || !backend->nvrtcCompileProgram) {
+    if (!backend->nvrtcCreateProgram || !backend->nvrtcCompileProgram ||
+        !backend->nvrtcGetPTXSize || !backend->nvrtcGetPTX || !backend->nvrtcDestroyProgram) {
         LOG_ERROR("NVRTC not available for runtime compilation");
         return NULL;
     }
 
     void* prog = NULL;
-    backend->nvrtcCreateProgram(&prog, cuda_code, "cml_kernel.cu", 0, NULL, NULL);
-    if (!prog) {
+    if (backend->nvrtcCreateProgram(&prog, cuda_code, "cml_kernel.cu", 0, NULL, NULL) != 0 ||
+        !prog) {
         LOG_ERROR("nvrtcCreateProgram failed");
         return NULL;
     }
@@ -441,25 +440,38 @@ CMLCUDAKernel* cml_cuda_compile_source(CMLCUDABackend* backend, const char* cuda
     }
 
     const char* options[] = {arch_flag, "-default-device"};
-    void* result          = backend->nvrtcCompileProgram(prog, 2, options);
+    int result            = backend->nvrtcCompileProgram(prog, 2, options);
 
-    if (result) {
+    if (result != 0) {
         size_t log_size = 0;
-        backend->nvrtcGetProgramLogSize(prog, &log_size);
-        if (log_size > 1) {
+        if (backend->nvrtcGetProgramLogSize && backend->nvrtcGetProgramLog &&
+            backend->nvrtcGetProgramLogSize(prog, &log_size) == 0 && log_size > 1) {
             char* log = cml_malloc(log_size);
-            backend->nvrtcGetProgramLog(prog, log);
-            LOG_ERROR("NVRTC compilation failed:\n%s", log);
+            if (log && backend->nvrtcGetProgramLog(prog, log) == 0) {
+                log[log_size - 1] = '\0';
+                LOG_ERROR("NVRTC compilation failed:\n%s", log);
+            }
             cml_free(log);
+        } else {
+            LOG_ERROR("NVRTC compilation failed with error %d", result);
         }
         backend->nvrtcDestroyProgram(&prog);
         return NULL;
     }
 
     size_t ptx_size = 0;
-    backend->nvrtcGetPTXSize(prog, &ptx_size);
+    if (backend->nvrtcGetPTXSize(prog, &ptx_size) != 0 || ptx_size == 0) {
+        LOG_ERROR("nvrtcGetPTXSize failed (no PTX for %s)", arch_flag);
+        backend->nvrtcDestroyProgram(&prog);
+        return NULL;
+    }
     char* ptx = cml_malloc(ptx_size);
-    backend->nvrtcGetPTX(prog, ptx);
+    if (!ptx || backend->nvrtcGetPTX(prog, ptx) != 0) {
+        LOG_ERROR("nvrtcGetPTX failed");
+        cml_free(ptx);
+        backend->nvrtcDestroyProgram(&prog);
+        return NULL;
+    }
     backend->nvrtcDestroyProgram(&prog);
 
     cml_process_replay_record(kernel_name, ptx, ptx_size);
@@ -527,7 +539,7 @@ int cml_cuda_launch_kernel(CMLCUDABackend* backend, CMLCUDAKernel* kernel, void*
         return -1;
     }
 
-    (void)num_args; // Args passed via kernelParams
+    (void)num_args;
 
     CUresult err = backend->cuLaunchKernel(
         kernel->function, kernel->grid_dim[0], kernel->grid_dim[1], kernel->grid_dim[2],

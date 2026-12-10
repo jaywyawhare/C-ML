@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include "ops/ir/gpu/vk_shaders.h" /* embedded glslc-compiled SPIR-V: binary / unary / matmul */
+#include "ops/ir/gpu/vk_shaders.h"
 
 #include "core/dynlib.h"
 #ifdef __linux__
@@ -23,9 +23,8 @@
 #define VULKAN_LIB_NAME NULL
 #endif
 
-/* VkApplicationInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_APPLICATION_INFO = 0 */
+    uint32_t sType;
     const void* pNext;
     const char* pApplicationName;
     uint32_t applicationVersion;
@@ -34,9 +33,8 @@ typedef struct {
     uint32_t apiVersion;
 } VkApplicationInfo_t;
 
-/* VkInstanceCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     const VkApplicationInfo_t* pApplicationInfo;
@@ -46,9 +44,8 @@ typedef struct {
     const char* const* ppEnabledExtensionNames;
 } VkInstanceCreateInfo_t;
 
-/* VkDeviceQueueCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     uint32_t queueFamilyIndex;
@@ -56,9 +53,8 @@ typedef struct {
     const float* pQueuePriorities;
 } VkDeviceQueueCreateInfo_t;
 
-/* VkDeviceCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     uint32_t queueCreateInfoCount;
@@ -70,7 +66,6 @@ typedef struct {
     const void* pEnabledFeatures;
 } VkDeviceCreateInfo_t;
 
-/* VkPhysicalDeviceProperties (partial) */
 typedef struct {
     uint32_t apiVersion;
     uint32_t driverVersion;
@@ -79,11 +74,9 @@ typedef struct {
     uint32_t deviceType;
     char deviceName[256];
     uint8_t pipelineCacheUUID[16];
-    /* VkPhysicalDeviceLimits (504 bytes) + VkPhysicalDeviceSparseProperties (20 bytes) */
-    uint8_t _limits_and_sparse[1024]; /* padding for limits + sparse properties */
+    uint8_t _limits_and_sparse[1024];
 } VkPhysicalDeviceProperties_t;
 
-/* VkQueueFamilyProperties */
 typedef struct {
     VkFlags queueFlags;
     uint32_t queueCount;
@@ -93,19 +86,16 @@ typedef struct {
 
 #define VK_QUEUE_COMPUTE_BIT 0x00000002
 
-/* VkMemoryType */
 typedef struct {
     VkFlags propertyFlags;
     uint32_t heapIndex;
 } VkMemoryType_t;
 
-/* VkMemoryHeap */
 typedef struct {
     VkDeviceSize size;
     VkFlags flags;
 } VkMemoryHeap_t;
 
-/* VkPhysicalDeviceMemoryProperties */
 typedef struct {
     uint32_t memoryTypeCount;
     VkMemoryType_t memoryTypes[32];
@@ -117,9 +107,8 @@ typedef struct {
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x02
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x04
 
-/* VkBufferCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     VkDeviceSize size;
@@ -133,24 +122,21 @@ typedef struct {
 #define VK_BUFFER_USAGE_TRANSFER_DST_BIT 0x02
 #define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT 0x20
 
-/* VkMemoryRequirements */
 typedef struct {
     VkDeviceSize size;
     VkDeviceSize alignment;
     uint32_t memoryTypeBits;
 } VkMemoryRequirements_t;
 
-/* VkMemoryAllocateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5 */
+    uint32_t sType;
     const void* pNext;
     VkDeviceSize allocationSize;
     uint32_t memoryTypeIndex;
 } VkMemoryAllocateInfo_t;
 
-/* VkCommandPoolCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     uint32_t queueFamilyIndex;
@@ -158,18 +144,16 @@ typedef struct {
 
 #define VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT 0x02
 
-/* VkCommandBufferAllocateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40 */
+    uint32_t sType;
     const void* pNext;
     VkCommandPool commandPool;
-    uint32_t level; /* VK_COMMAND_BUFFER_LEVEL_PRIMARY = 0 */
+    uint32_t level;
     uint32_t commandBufferCount;
 } VkCommandBufferAllocateInfo_t;
 
-/* VkCommandBufferBeginInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     const void* pInheritanceInfo;
@@ -177,16 +161,14 @@ typedef struct {
 
 #define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x01
 
-/* VkFenceCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
 } VkFenceCreateInfo_t;
 
-/* VkSubmitInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_SUBMIT_INFO = 4 */
+    uint32_t sType;
     const void* pNext;
     uint32_t waitSemaphoreCount;
     const void* pWaitSemaphores;
@@ -197,16 +179,14 @@ typedef struct {
     const void* pSignalSemaphores;
 } VkSubmitInfo_t;
 
-/* VkShaderModuleCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     size_t codeSize;
     const uint32_t* pCode;
 } VkShaderModuleCreateInfo_t;
 
-/* VkDescriptorSetLayoutBinding */
 typedef struct {
     uint32_t binding;
     uint32_t descriptorType;
@@ -218,18 +198,16 @@ typedef struct {
 #define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER 7
 #define VK_SHADER_STAGE_COMPUTE_BIT 0x20
 
-/* VkDescriptorSetLayoutCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO = 32 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     uint32_t bindingCount;
     const VkDescriptorSetLayoutBinding_t* pBindings;
 } VkDescriptorSetLayoutCreateInfo_t;
 
-/* VkPipelineLayoutCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     uint32_t setLayoutCount;
@@ -238,20 +216,18 @@ typedef struct {
     const void* pPushConstantRanges;
 } VkPipelineLayoutCreateInfo_t;
 
-/* VkPipelineShaderStageCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
-    uint32_t stage; /* VK_SHADER_STAGE_COMPUTE_BIT */
+    uint32_t stage;
     VkShaderModule module;
     const char* pName;
     const void* pSpecializationInfo;
 } VkPipelineShaderStageCreateInfo_t;
 
-/* VkComputePipelineCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO = 29 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     VkPipelineShaderStageCreateInfo_t stage;
@@ -260,15 +236,13 @@ typedef struct {
     int32_t basePipelineIndex;
 } VkComputePipelineCreateInfo_t;
 
-/* VkDescriptorPoolSize */
 typedef struct {
     uint32_t type;
     uint32_t descriptorCount;
 } VkDescriptorPoolSize_t;
 
-/* VkDescriptorPoolCreateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO = 33 */
+    uint32_t sType;
     const void* pNext;
     VkFlags flags;
     uint32_t maxSets;
@@ -276,25 +250,22 @@ typedef struct {
     const VkDescriptorPoolSize_t* pPoolSizes;
 } VkDescriptorPoolCreateInfo_t;
 
-/* VkDescriptorSetAllocateInfo */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO = 34 */
+    uint32_t sType;
     const void* pNext;
     VkDescriptorPool descriptorPool;
     uint32_t descriptorSetCount;
     const VkDescriptorSetLayout* pSetLayouts;
 } VkDescriptorSetAllocateInfo_t;
 
-/* VkDescriptorBufferInfo */
 typedef struct {
     VkBuffer buffer;
     VkDeviceSize offset;
     VkDeviceSize range;
 } VkDescriptorBufferInfo_t;
 
-/* VkWriteDescriptorSet */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35 */
+    uint32_t sType;
     const void* pNext;
     VkDescriptorSet dstSet;
     uint32_t dstBinding;
@@ -306,16 +277,14 @@ typedef struct {
     const void* pTexelBufferView;
 } VkWriteDescriptorSet_t;
 
-/* VkBufferCopy */
 typedef struct {
     VkDeviceSize srcOffset;
     VkDeviceSize dstOffset;
     VkDeviceSize size;
 } VkBufferCopy_t;
 
-/* VkMemoryBarrier */
 typedef struct {
-    uint32_t sType; /* VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46 */
+    uint32_t sType;
     const void* pNext;
     VkFlags srcAccessMask;
     VkFlags dstAccessMask;
@@ -434,7 +403,6 @@ static int load_vulkan_functions(CMLVulkanBackend* backend) {
  */
 bool cml_vulkan_available(void) {
 #ifndef __linux__
-    /* Currently only Linux is supported for Vulkan dynamic loading */
     (void)VULKAN_LIB_NAME;
     return false;
 #else
@@ -506,15 +474,15 @@ int cml_vulkan_backend_init(CMLVulkanBackend* backend) {
     }
 
     VkApplicationInfo_t app_info = {0};
-    app_info.sType               = 0; /* VK_STRUCTURE_TYPE_APPLICATION_INFO */
+    app_info.sType               = 0;
     app_info.pApplicationName    = "C-ML";
     app_info.applicationVersion  = 1;
     app_info.pEngineName         = "C-ML";
     app_info.engineVersion       = 1;
-    app_info.apiVersion          = (1u << 22) | (2u << 12); /* VK_API_VERSION_1_2 */
+    app_info.apiVersion          = (1u << 22) | (2u << 12);
 
     VkInstanceCreateInfo_t inst_info = {0};
-    inst_info.sType                  = 1; /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO */
+    inst_info.sType                  = 1;
     inst_info.pApplicationInfo       = &app_info;
 
     VkResult res = backend->vkCreateInstance(&inst_info, NULL, &backend->instance);
@@ -536,8 +504,14 @@ int cml_vulkan_backend_init(CMLVulkanBackend* backend) {
     }
 
     VkPhysicalDevice* devices = (VkPhysicalDevice*)cml_calloc(dev_count, sizeof(VkPhysicalDevice));
+    if (!devices) {
+        backend->vkDestroyInstance(backend->instance, NULL);
+        vk_unload_library(backend->vulkan_lib);
+        backend->vulkan_lib = NULL;
+        return -1;
+    }
     backend->vkEnumeratePhysicalDevices(backend->instance, &dev_count, devices);
-    backend->physical_device = devices[0]; /* Use first device */
+    backend->physical_device = devices[0];
     cml_free(devices);
 
     VkPhysicalDeviceProperties_t props = {0};
@@ -556,19 +530,22 @@ int cml_vulkan_backend_init(CMLVulkanBackend* backend) {
 
     backend->total_memory = 0;
     for (uint32_t i = 0; i < mem_props.memoryHeapCount; i++) {
-        if (mem_props.memoryHeaps[i].flags & 0x01) /* VK_MEMORY_HEAP_DEVICE_LOCAL_BIT */
+        if (mem_props.memoryHeaps[i].flags & 0x01)
             backend->total_memory += mem_props.memoryHeaps[i].size;
     }
 
     uint32_t qf_count = 0;
     backend->vkGetPhysicalDeviceQueueFamilyProperties(backend->physical_device, &qf_count, NULL);
     VkQueueFamilyProperties_t* qf_props =
-        (VkQueueFamilyProperties_t*)cml_calloc(qf_count, sizeof(VkQueueFamilyProperties_t));
-    backend->vkGetPhysicalDeviceQueueFamilyProperties(backend->physical_device, &qf_count,
-                                                      qf_props);
+        qf_count
+            ? (VkQueueFamilyProperties_t*)cml_calloc(qf_count, sizeof(VkQueueFamilyProperties_t))
+            : NULL;
+    if (qf_props)
+        backend->vkGetPhysicalDeviceQueueFamilyProperties(backend->physical_device, &qf_count,
+                                                          qf_props);
 
     backend->compute_queue_family = UINT32_MAX;
-    for (uint32_t i = 0; i < qf_count; i++) {
+    for (uint32_t i = 0; qf_props && i < qf_count; i++) {
         if (qf_props[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
             backend->compute_queue_family = i;
             break;
@@ -586,13 +563,13 @@ int cml_vulkan_backend_init(CMLVulkanBackend* backend) {
 
     float queue_priority                 = 1.0f;
     VkDeviceQueueCreateInfo_t queue_info = {0};
-    queue_info.sType                     = 2; /* VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO */
+    queue_info.sType                     = 2;
     queue_info.queueFamilyIndex          = backend->compute_queue_family;
     queue_info.queueCount                = 1;
     queue_info.pQueuePriorities          = &queue_priority;
 
     VkDeviceCreateInfo_t dev_info = {0};
-    dev_info.sType                = 3; /* VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO */
+    dev_info.sType                = 3;
     dev_info.queueCreateInfoCount = 1;
     dev_info.pQueueCreateInfos    = &queue_info;
 
@@ -609,7 +586,7 @@ int cml_vulkan_backend_init(CMLVulkanBackend* backend) {
                               &backend->compute_queue);
 
     VkCommandPoolCreateInfo_t pool_info = {0};
-    pool_info.sType                     = 39; /* VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO */
+    pool_info.sType                     = 39;
     pool_info.flags                     = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool_info.queueFamilyIndex          = backend->compute_queue_family;
 
@@ -676,11 +653,11 @@ CMLVulkanBuffer* cml_vulkan_buffer_create(CMLVulkanBackend* backend, VkDeviceSiz
     buf->is_device_local = device_local;
 
     VkBufferCreateInfo_t buf_info = {0};
-    buf_info.sType                = 12; /* VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO */
+    buf_info.sType                = 12;
     buf_info.size                 = size;
     buf_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                      VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    buf_info.sharingMode = 0; /* VK_SHARING_MODE_EXCLUSIVE */
+    buf_info.sharingMode = 0;
 
     VkResult res = backend->vkCreateBuffer(backend->device, &buf_info, NULL, &buf->buffer);
     if (res != VK_SUCCESS) {
@@ -691,11 +668,24 @@ CMLVulkanBuffer* cml_vulkan_buffer_create(CMLVulkanBackend* backend, VkDeviceSiz
     VkMemoryRequirements_t mem_reqs = {0};
     backend->vkGetBufferMemoryRequirements(backend->device, buf->buffer, &mem_reqs);
 
+    VkPhysicalDeviceMemoryProperties_t mem_props = {0};
+    backend->vkGetPhysicalDeviceMemoryProperties(backend->physical_device, &mem_props);
+    uint32_t mem_type = find_memory_type(&mem_props, mem_reqs.memoryTypeBits,
+                                         device_local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                                                      : (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    if (mem_type == UINT32_MAX && device_local)
+        mem_type = find_memory_type(&mem_props, mem_reqs.memoryTypeBits, 0);
+    if (mem_type == UINT32_MAX) {
+        backend->vkDestroyBuffer(backend->device, buf->buffer, NULL);
+        cml_free(buf);
+        return NULL;
+    }
+
     VkMemoryAllocateInfo_t alloc_info = {0};
-    alloc_info.sType                  = 5; /* VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO */
+    alloc_info.sType                  = 5;
     alloc_info.allocationSize         = mem_reqs.size;
-    alloc_info.memoryTypeIndex =
-        device_local ? backend->memory_type_device_local : backend->memory_type_host_visible;
+    alloc_info.memoryTypeIndex        = mem_type;
 
     res = backend->vkAllocateMemory(backend->device, &alloc_info, NULL, &buf->memory);
     if (res != VK_SUCCESS) {
@@ -714,8 +704,10 @@ CMLVulkanBuffer* cml_vulkan_buffer_create(CMLVulkanBackend* backend, VkDeviceSiz
 
     if (!device_local) {
         res = backend->vkMapMemory(backend->device, buf->memory, 0, size, 0, &buf->mapped);
-        if (res != VK_SUCCESS) {
+        if (res != VK_SUCCESS || !buf->mapped) {
             buf->mapped = NULL;
+            cml_vulkan_buffer_free(backend, buf);
+            return NULL;
         }
     }
 
@@ -742,6 +734,54 @@ void cml_vulkan_buffer_free(CMLVulkanBackend* backend, CMLVulkanBuffer* buf) {
 }
 
 /**
+ * Record, submit and wait for a one-shot buffer-to-buffer copy; -1 on any Vulkan failure.
+ * @param backend (CMLVulkanBackend*)
+ * @param src (VkBuffer)
+ * @param dst (VkBuffer)
+ * @param size (size_t)
+ * @return (int)
+ */
+static int vk_copy_buffer_sync(CMLVulkanBackend* backend, VkBuffer src, VkBuffer dst, size_t size) {
+    VkCommandBufferAllocateInfo_t alloc_info = {0};
+    alloc_info.sType                         = 40;
+    alloc_info.commandPool                   = backend->command_pool;
+    alloc_info.level                         = 0;
+    alloc_info.commandBufferCount            = 1;
+
+    VkCommandBuffer cmd = NULL;
+    if (backend->vkAllocateCommandBuffers(backend->device, &alloc_info, &cmd) != VK_SUCCESS || !cmd)
+        return -1;
+
+    int rc                                = -1;
+    VkCommandBufferBeginInfo_t begin_info = {0};
+    begin_info.sType                      = 42;
+    begin_info.flags                      = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (backend->vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS)
+        goto out;
+
+    VkBufferCopy_t region = {0, 0, size};
+    backend->vkCmdCopyBuffer(cmd, src, dst, 1, &region);
+
+    if (backend->vkEndCommandBuffer(cmd) != VK_SUCCESS)
+        goto out;
+
+    VkSubmitInfo_t submit     = {0};
+    submit.sType              = 4;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers    = &cmd;
+
+    if (backend->vkQueueSubmit(backend->compute_queue, 1, &submit, NULL) != VK_SUCCESS)
+        goto out;
+    if (backend->vkQueueWaitIdle(backend->compute_queue) != VK_SUCCESS)
+        goto out;
+    rc = 0;
+
+out:
+    backend->vkFreeCommandBuffers(backend->device, backend->command_pool, 1, &cmd);
+    return rc;
+}
+
+/**
  * Upload host data: direct memcpy if mapped, else via a staging buffer and copy command.
  * @param backend (CMLVulkanBackend*)
  * @param dst (CMLVulkanBuffer*)
@@ -751,8 +791,10 @@ void cml_vulkan_buffer_free(CMLVulkanBackend* backend, CMLVulkanBuffer* buf) {
  */
 int cml_vulkan_buffer_upload(CMLVulkanBackend* backend, CMLVulkanBuffer* dst, const void* src,
                              size_t size) {
-    if (!backend || !dst || !src)
+    if (!backend || !dst || !src || size > dst->size)
         return -1;
+    if (size == 0)
+        return 0;
 
     if (dst->mapped) {
         memcpy(dst->mapped, src, size);
@@ -764,37 +806,9 @@ int cml_vulkan_buffer_upload(CMLVulkanBackend* backend, CMLVulkanBuffer* dst, co
         return -1;
 
     memcpy(staging->mapped, src, size);
-
-    VkCommandBufferAllocateInfo_t alloc_info = {0};
-    alloc_info.sType                         = 40;
-    alloc_info.commandPool                   = backend->command_pool;
-    alloc_info.level                         = 0; /* PRIMARY */
-    alloc_info.commandBufferCount            = 1;
-
-    VkCommandBuffer cmd = NULL;
-    backend->vkAllocateCommandBuffers(backend->device, &alloc_info, &cmd);
-
-    VkCommandBufferBeginInfo_t begin_info = {0};
-    begin_info.sType                      = 42;
-    begin_info.flags                      = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    backend->vkBeginCommandBuffer(cmd, &begin_info);
-
-    VkBufferCopy_t region = {0, 0, size};
-    backend->vkCmdCopyBuffer(cmd, staging->buffer, dst->buffer, 1, &region);
-
-    backend->vkEndCommandBuffer(cmd);
-
-    VkSubmitInfo_t submit     = {0};
-    submit.sType              = 4;
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers    = &cmd;
-
-    backend->vkQueueSubmit(backend->compute_queue, 1, &submit, NULL);
-    backend->vkQueueWaitIdle(backend->compute_queue);
-
-    backend->vkFreeCommandBuffers(backend->device, backend->command_pool, 1, &cmd);
+    int rc = vk_copy_buffer_sync(backend, staging->buffer, dst->buffer, size);
     cml_vulkan_buffer_free(backend, staging);
-    return 0;
+    return rc;
 }
 
 /**
@@ -807,8 +821,10 @@ int cml_vulkan_buffer_upload(CMLVulkanBackend* backend, CMLVulkanBuffer* dst, co
  */
 int cml_vulkan_buffer_download(CMLVulkanBackend* backend, CMLVulkanBuffer* src, void* dst,
                                size_t size) {
-    if (!backend || !src || !dst)
+    if (!backend || !src || !dst || size > src->size)
         return -1;
+    if (size == 0)
+        return 0;
 
     if (src->mapped) {
         memcpy(dst, src->mapped, size);
@@ -819,38 +835,11 @@ int cml_vulkan_buffer_download(CMLVulkanBackend* backend, CMLVulkanBuffer* src, 
     if (!staging)
         return -1;
 
-    VkCommandBufferAllocateInfo_t alloc_info = {0};
-    alloc_info.sType                         = 40;
-    alloc_info.commandPool                   = backend->command_pool;
-    alloc_info.level                         = 0;
-    alloc_info.commandBufferCount            = 1;
-
-    VkCommandBuffer cmd = NULL;
-    backend->vkAllocateCommandBuffers(backend->device, &alloc_info, &cmd);
-
-    VkCommandBufferBeginInfo_t begin_info = {0};
-    begin_info.sType                      = 42;
-    begin_info.flags                      = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    backend->vkBeginCommandBuffer(cmd, &begin_info);
-
-    VkBufferCopy_t region = {0, 0, size};
-    backend->vkCmdCopyBuffer(cmd, src->buffer, staging->buffer, 1, &region);
-
-    backend->vkEndCommandBuffer(cmd);
-
-    VkSubmitInfo_t submit     = {0};
-    submit.sType              = 4;
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers    = &cmd;
-
-    backend->vkQueueSubmit(backend->compute_queue, 1, &submit, NULL);
-    backend->vkQueueWaitIdle(backend->compute_queue);
-
-    memcpy(dst, staging->mapped, size);
-
-    backend->vkFreeCommandBuffers(backend->device, backend->command_pool, 1, &cmd);
+    int rc = vk_copy_buffer_sync(backend, src->buffer, staging->buffer, size);
+    if (rc == 0)
+        memcpy(dst, staging->mapped, size);
     cml_vulkan_buffer_free(backend, staging);
-    return 0;
+    return rc;
 }
 
 /**
@@ -875,6 +864,10 @@ CMLVulkanKernel* cml_vulkan_kernel_create(CMLVulkanBackend* backend, const uint3
         return NULL;
     kernel->num_buffers = num_buffers;
     kernel->name        = cml_strdup(entry_point ? entry_point : "main");
+    if (!kernel->name) {
+        cml_free(kernel);
+        return NULL;
+    }
 
     VkShaderModuleCreateInfo_t sm_info = {0};
     sm_info.sType                      = 16;
@@ -888,6 +881,8 @@ CMLVulkanKernel* cml_vulkan_kernel_create(CMLVulkanBackend* backend, const uint3
 
     VkDescriptorSetLayoutBinding_t* bindings = (VkDescriptorSetLayoutBinding_t*)cml_calloc(
         num_buffers, sizeof(VkDescriptorSetLayoutBinding_t));
+    if (!bindings)
+        goto fail;
     for (int i = 0; i < num_buffers; i++) {
         bindings[i].binding         = (uint32_t)i;
         bindings[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1036,13 +1031,17 @@ int cml_vulkan_kernel_dispatch(CMLVulkanBackend* backend, CMLVulkanKernel* kerne
 
     VkCommandBuffer cmd = NULL;
     VkResult res        = backend->vkAllocateCommandBuffers(backend->device, &alloc_info, &cmd);
-    if (res != VK_SUCCESS)
+    if (res != VK_SUCCESS || !cmd)
         return -1;
+
+    int rc        = -1;
+    VkFence fence = NULL;
 
     VkCommandBufferBeginInfo_t begin_info = {0};
     begin_info.sType                      = 42;
     begin_info.flags                      = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    backend->vkBeginCommandBuffer(cmd, &begin_info);
+    if (backend->vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS)
+        goto out;
 
     backend->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kernel->pipeline);
     backend->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kernel->pipeline_layout,
@@ -1059,28 +1058,34 @@ int cml_vulkan_kernel_dispatch(CMLVulkanBackend* backend, CMLVulkanKernel* kerne
                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
                                   0, 1, &barrier, 0, NULL, 0, NULL);
 
-    backend->vkEndCommandBuffer(cmd);
+    if (backend->vkEndCommandBuffer(cmd) != VK_SUCCESS)
+        goto out;
 
     VkFenceCreateInfo_t fence_info = {0};
     fence_info.sType               = 8;
-    VkFence fence                  = NULL;
-    backend->vkCreateFence(backend->device, &fence_info, NULL, &fence);
+    if (backend->vkCreateFence(backend->device, &fence_info, NULL, &fence) != VK_SUCCESS) {
+        fence = NULL;
+        goto out;
+    }
 
     VkSubmitInfo_t submit     = {0};
     submit.sType              = 4;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers    = &cmd;
 
-    backend->vkQueueSubmit(backend->compute_queue, 1, &submit, fence);
-    backend->vkWaitForFences(backend->device, 1, &fence, 1, UINT64_MAX);
+    if (backend->vkQueueSubmit(backend->compute_queue, 1, &submit, fence) != VK_SUCCESS)
+        goto out;
+    if (backend->vkWaitForFences(backend->device, 1, &fence, 1, UINT64_MAX) != VK_SUCCESS)
+        goto out;
+    rc = 0;
 
-    backend->vkDestroyFence(backend->device, fence, NULL);
+out:
+    if (fence)
+        backend->vkDestroyFence(backend->device, fence, NULL);
     backend->vkFreeCommandBuffers(backend->device, backend->command_pool, 1, &cmd);
-    return 0;
+    return rc;
 }
 
-/* Process-wide lazily-initialised Vulkan backend for the execution path.
- * Returns NULL if no Vulkan device is available (caller stays on CPU). */
 static CMLVulkanBackend* g_vk_backend = NULL;
 static int g_vk_backend_tried         = 0;
 
@@ -1104,9 +1109,7 @@ CMLVulkanBackend* cml_vulkan_get_backend(void) {
 }
 
 /**
- * Classify an IR node for GPU dispatch.
- * Returns: 1=binary elementwise, 2=unary elementwise, 3=matmul, 0=unsupported.
- * On a supported op, *op_code holds the shader's op selector.
+ * Classify an op for GPU dispatch: 1 binary, 2 unary, 3 matmul, 0 unsupported; sets *op_code.
  * @param t (UOpType)
  * @param num_inputs (int)
  * @param op_code (int*)
@@ -1129,9 +1132,6 @@ static int vk_classify(UOpType t, int num_inputs, int* op_code) {
             return 1;
         case UOP_DIV:
             *op_code = 3;
-            return 1;
-        case UOP_MAX:
-            *op_code = 4;
             return 1;
         default:
             return 0;
@@ -1180,9 +1180,30 @@ static int vk_classify(UOpType t, int num_inputs, int* op_code) {
 }
 
 /**
- * Execute a single IR node on the GPU (float32 only).  Uploads inputs, dispatches
- * the matching compute shader, downloads the result into node->output->data.
- * Returns 0 on success, -1 if the op/dtype is unsupported (caller falls back to CPU).
+ * True when `in` broadcasts to `out` by flat index modulo in->numel, i.e. its shape
+ * (ignoring leading 1s) equals the trailing dims of `out`; that is what the binary shader does.
+ * @param in (const Tensor*)
+ * @param out (const Tensor*)
+ * @return (bool)
+ */
+static bool vk_trailing_broadcast_ok(const Tensor* in, const Tensor* out) {
+    if (in->numel == 0 || out->numel % in->numel != 0)
+        return false;
+    int lead = 0;
+    while (lead < in->ndim && in->shape[lead] == 1)
+        lead++;
+    int k = in->ndim - lead;
+    if (k > out->ndim)
+        return false;
+    for (int j = 0; j < k; j++)
+        if (in->shape[lead + j] != out->shape[out->ndim - k + j])
+            return false;
+    return true;
+}
+
+/**
+ * Execute one float32 IR node on the GPU; 0 on success, -1 if unsupported (caller falls back to
+ * CPU).
  * @param backend (CMLVulkanBackend*)
  * @param node (struct IRNode*)
  * @return (int)
@@ -1195,9 +1216,6 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
     if (out->dtype != DTYPE_FLOAT32 || out->numel == 0)
         return -1;
 
-    /* A matmul carrying a fused epilogue (bias+activation, params != NULL) needs
-     * the epilogue applied after the gemm; the GPU gemm shader doesn't do that,
-     * so fall back to the CPU path which applies it in-place. */
     if (node->type == UOP_MATMUL && node->params)
         return -1;
 
@@ -1212,8 +1230,13 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
         return -1;
     if ((kind == 1 || kind == 3) && (!in1 || !in1->data || in1->dtype != DTYPE_FLOAT32))
         return -1;
+    if (out->numel > UINT32_MAX - 255u)
+        return -1;
+    if (kind == 2 && in0->numel != out->numel)
+        return -1;
+    if (kind == 1 && (!vk_trailing_broadcast_ok(in0, out) || !vk_trailing_broadcast_ok(in1, out)))
+        return -1;
 
-    /* matmul: 2D only, dims from shapes */
     uint32_t P[4] = {0, 0, 0, 0};
     uint32_t gx = 1, gy = 1;
     const uint32_t* spv = NULL;
@@ -1226,7 +1249,8 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
             return -1;
         uint32_t M = (uint32_t)out->shape[0], N = (uint32_t)out->shape[1];
         uint32_t K = (uint32_t)in0->shape[1];
-        if ((uint32_t)in1->shape[0] != K)
+        if ((uint32_t)in1->shape[0] != K || (uint32_t)in0->shape[0] != M ||
+            (uint32_t)in1->shape[1] != N)
             return -1;
         P[0]     = M;
         P[1]     = N;
@@ -1245,7 +1269,7 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
         spv      = VK_SPV_BINARY;
         spv_size = VK_SPV_BINARY_SIZE;
         num_bufs = 4;
-    } else { /* unary */
+    } else {
         P[0]     = (uint32_t)n;
         P[1]     = (uint32_t)op_code;
         gx       = ((uint32_t)n + 255u) / 256u;
@@ -1253,6 +1277,9 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
         spv_size = VK_SPV_UNARY_SIZE;
         num_bufs = 3;
     }
+
+    if (gx > 65535u || gy > 65535u)
+        return -1;
 
     if (!out->data) {
         out->data = cml_calloc(n, sizeof(float));
@@ -1274,10 +1301,13 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
     if (!b_in0 || !b_out || !b_par || (in1 && !b_in1))
         goto done;
 
-    cml_vulkan_buffer_upload(backend, b_in0, in0->data, in0->numel * sizeof(float));
-    if (b_in1)
-        cml_vulkan_buffer_upload(backend, b_in1, in1->data, in1->numel * sizeof(float));
-    cml_vulkan_buffer_upload(backend, b_par, P, sizeof(P));
+    if (cml_vulkan_buffer_upload(backend, b_in0, in0->data, in0->numel * sizeof(float)) != 0)
+        goto done;
+    if (b_in1 &&
+        cml_vulkan_buffer_upload(backend, b_in1, in1->data, in1->numel * sizeof(float)) != 0)
+        goto done;
+    if (cml_vulkan_buffer_upload(backend, b_par, P, sizeof(P)) != 0)
+        goto done;
 
     cml_vulkan_kernel_bind_buffer(backend, kernel, 0, b_in0);
     cml_vulkan_kernel_bind_buffer(backend, kernel, 1, b_out);
@@ -1288,9 +1318,10 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
         cml_vulkan_kernel_bind_buffer(backend, kernel, 3, b_par);
     }
 
-    cml_vulkan_kernel_dispatch(backend, kernel, gx, gy, 1);
-    cml_vulkan_synchronize(backend);
-    cml_vulkan_buffer_download(backend, b_out, out->data, n * sizeof(float));
+    if (cml_vulkan_kernel_dispatch(backend, kernel, gx, gy, 1) != 0)
+        goto done;
+    if (cml_vulkan_buffer_download(backend, b_out, out->data, n * sizeof(float)) != 0)
+        goto done;
     rc = 0;
 
 done:
@@ -1316,14 +1347,6 @@ int cml_vulkan_execute_graph(CMLVulkanBackend* backend, CMLGraph_t ir) {
     if (!backend || !backend->initialized || !ir)
         return -1;
 
-    /* Delegate to the validated per-node path. The previous inline
-     * reimplementation created kernels with a params/dims binding it never
-     * actually bound (so the generated shaders read an unbound `n`/M,N,K
-     * descriptor) and silently skipped any node it couldn't handle, leaving
-     * that node's output uncomputed. cml_vulkan_execute_node binds shader
-     * parameters correctly. If any node can't run on Vulkan we fail the whole
-     * graph so the dispatcher falls back to the CPU interpreter rather than
-     * returning partial/garbage results. */
     for (struct IRNode* node = ir->head; node; node = node->next) {
         if (node->is_executed && node->output && node->output->is_executed)
             continue;

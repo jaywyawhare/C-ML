@@ -8,29 +8,6 @@
 
 #define HVX_VECTOR_SIZE 128
 
-/*
- * Instruction encoding (32-bit):
- *   [31:28] opcode class
- *   [27:24] sub-opcode
- *   [23:19] rd/vd (destination register)
- *   [18:14] rs/vs (source register 1)
- *   [13:9]  rt/vt (source register 2)
- *   [8:0]   immediate / flags
- *
- * Opcode classes:
- *   0x0 = NOP
- *   0x1 = ALU (add, sub, and, or, xor, shl, shr)
- *   0x2 = Load (word from memory)
- *   0x3 = Store (word to memory)
- *   0x4 = Branch (conditional on predicate register)
- *   0x5 = Compare (sets predicate register)
- *   0x6 = Move immediate (low 16 bits)
- *   0x7 = HVX vector ops
- *   0x8 = HVX memory load
- *   0x9 = HVX memory store
- *   0xF = HALT
- */
-
 #define OP_NOP 0x0
 #define OP_ALU 0x1
 #define OP_LOAD 0x2
@@ -120,7 +97,7 @@ static inline int32_t int9_sign_extend(uint32_t v) {
  * @return (int)
  */
 static inline int bounds_check(CMLHexagonSim* sim, uint64_t addr, size_t size) {
-    if (addr + size > sim->mem_size) {
+    if (size > sim->mem_size || addr > sim->mem_size - size) {
         LOG_ERROR("Hexagon sim: OOB access at 0x%" PRIx64 " (size=%zu, mem=%zu)", addr, size,
                   sim->mem_size);
         return -1;
@@ -365,10 +342,10 @@ int cml_hexagon_sim_step(CMLHexagonSim* sim) {
                     int16_t r = a - b;
                     memcpy(dst + i, &r, 2);
                 } else {
-                    int32_t a, b;
+                    uint32_t a, b;
                     memcpy(&a, s1 + i, 4);
                     memcpy(&b, s2 + i, 4);
-                    int32_t r = a - b;
+                    uint32_t r = a - b;
                     memcpy(dst + i, &r, 4);
                 }
             }
@@ -494,10 +471,10 @@ int cml_hexagon_sim_hvx_vadd(CMLHexagonSim* sim, int vd, int vs, int vt, int ele
             int16_t r = a + b;
             memcpy(dst + i, &r, 2);
         } else {
-            int32_t a, b;
+            uint32_t a, b;
             memcpy(&a, s1 + i, 4);
             memcpy(&b, s2 + i, 4);
-            int32_t r = a + b;
+            uint32_t r = a + b;
             memcpy(dst + i, &r, 4);
         }
     }
@@ -534,10 +511,10 @@ int cml_hexagon_sim_hvx_vmpy(CMLHexagonSim* sim, int vd, int vs, int vt, int ele
             int16_t r = a * b;
             memcpy(dst + i, &r, 2);
         } else {
-            int32_t a, b;
+            uint32_t a, b;
             memcpy(&a, s1 + i, 4);
             memcpy(&b, s2 + i, 4);
-            int32_t r = a * b;
+            uint32_t r = a * b;
             memcpy(dst + i, &r, 4);
         }
     }

@@ -1,6 +1,6 @@
 #include "ops/ir/gpu/webgpu_backend.h"
 #include "core/logging.h"
-#include "alloc/cml_allocator.h" /* cml_calloc/cml_free used on all platforms */
+#include "alloc/cml_allocator.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -132,6 +132,7 @@ typedef uint64_t WGPUMapModeFlags;
 #define WGPU_BUFFER_USAGE_COPY_SRC 0x0004
 #define WGPU_BUFFER_USAGE_COPY_DST 0x0008
 #define WGPU_BUFFER_USAGE_MAP_READ 0x0001
+#define WGPU_BUFFER_USAGE_UNIFORM 0x0040
 
 typedef enum {
     WGPURequestAdapterStatus_Success = 0,
@@ -288,7 +289,7 @@ CMLWebGPUBackend* cml_webgpu_backend_create(void) {
 #undef WGPU_LOAD
 
     return backend;
-#endif /* WGPU_LIB_NAME */
+#endif
 }
 
 /**
@@ -390,18 +391,13 @@ void cml_webgpu_backend_free(CMLWebGPUBackend* backend) {
     if (!backend)
         return;
 
-    /*
-     * WebGPU objects are reference-counted internally; we release only what
-     * we explicitly acquired.  The instance is the root object.
-     */
-    if (backend->initialized) {
+    if (backend->instance) {
         typedef void (*PFN_release)(void*);
 
-        if (backend->instance && backend->fn_instance_release) {
+        if (backend->fn_instance_release) {
             PFN_release rel = (PFN_release)backend->fn_instance_release;
             rel(backend->instance);
         }
-        /* adapter, device, queue are owned by instance/adapter lifetime */
         backend->instance    = NULL;
         backend->adapter     = NULL;
         backend->device      = NULL;
@@ -431,32 +427,16 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
         return NULL;
     }
 
-    /*
-     * The wgpu-native C-API uses descriptor structs.  We construct them
-     * manually to avoid pulling in the full webgpu.h header.
-     *
-     * WGPUShaderModuleWGSLDescriptor contains:
-     *   - WGPUChainedStruct chain  (sType = 5 = WGPUSType_ShaderModuleWGSLDescriptor)
-     *   - const char* code
-     *
-     * WGPUShaderModuleDescriptor contains:
-     *   - const WGPUChainedStruct* nextInChain
-     *   - const char* label
-     */
-
-    /* Build packed descriptor structs on the stack.
-     * This is ABI-compatible with the webgpu.h definitions used by wgpu-native.
-     */
     struct {
-        const void* next; /* WGPUChainedStruct.next */
-        uint32_t sType;   /* WGPUChainedStruct.sType */
-        uint32_t pad;     /* alignment padding */
+        const void* next;
+        uint32_t sType;
+        uint32_t pad;
         const char* code;
     } wgsl_desc;
 
     memset(&wgsl_desc, 0, sizeof(wgsl_desc));
     wgsl_desc.next  = NULL;
-    wgsl_desc.sType = 5; /* WGPUSType_ShaderModuleWGSLDescriptor */
+    wgsl_desc.sType = 5;
     wgsl_desc.code  = wgsl_source;
 
     struct {
@@ -482,22 +462,10 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
         return NULL;
     }
 
-    /*
-     * Create compute pipeline.
-     * WGPUComputePipelineDescriptor {
-     *   nextInChain, label,
-     *   layout (NULL = auto),
-     *   compute: { nextInChain, module, entryPoint, ... }
-     * }
-     *
-     * We build this as a flat byte buffer because the exact padding depends
-     * on pointer size.  Using a simple struct with explicit fields:
-     */
     struct {
-        const void* nextInChain; /* NULL */
+        const void* nextInChain;
         const char* label;
-        WGPUPipelineLayout layout; /* NULL = auto */
-        /* WGPUProgrammableStageDescriptor compute: */
+        WGPUPipelineLayout layout;
         const void* compute_next;
         WGPUShaderModule compute_module;
         const char* compute_entryPoint;
@@ -508,7 +476,7 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
     memset(&pipeline_desc, 0, sizeof(pipeline_desc));
     pipeline_desc.nextInChain        = NULL;
     pipeline_desc.label              = entry_point;
-    pipeline_desc.layout             = NULL; /* auto layout */
+    pipeline_desc.layout             = NULL;
     pipeline_desc.compute_next       = NULL;
     pipeline_desc.compute_module     = shaderMod;
     pipeline_desc.compute_entryPoint = entry_point;
@@ -534,9 +502,8 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
         return NULL;
     }
 
-    kernel->pipeline      = pipeline;
-    kernel->shader_module = shaderMod;
-    /* bind_group_layout / pipeline_layout are auto-managed when layout is NULL */
+    kernel->pipeline          = pipeline;
+    kernel->shader_module     = shaderMod;
     kernel->bind_group_layout = NULL;
     kernel->pipeline_layout   = NULL;
     strncpy(kernel->name, entry_point, sizeof(kernel->name) - 1);
@@ -553,10 +520,6 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
 void cml_webgpu_kernel_free(CMLWebGPUKernel* kernel) {
     if (!kernel)
         return;
-    /* The pipeline and shader module are reference-counted internally by
-     * wgpu-native; dropping our handle is sufficient.  We do not call
-     * explicit release here to avoid double-free in case the caller
-     * still holds references through bind groups.  */
     cml_free(kernel);
 }
 
@@ -578,7 +541,7 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
         return -1;
     }
 
-    (void)buffer_sizes; /* sizes are embedded in the WGPUBuffer objects */
+    (void)buffer_sizes;
 
     typedef WGPUCommandEncoder (*PFN_createCmdEnc)(WGPUDevice, const void*);
     typedef WGPUComputePassEncoder (*PFN_beginPass)(WGPUCommandEncoder, const void*);
@@ -614,6 +577,11 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
     PFN_createBindGroup createBG = (PFN_createBindGroup)backend->fn_device_create_bind_group;
 
     WGPUBindGroup bind_group = NULL;
+
+    if (num_buffers > 0 && (!buffers || !setBG)) {
+        LOG_ERROR("WebGPU: cannot bind %d buffers", num_buffers);
+        return -1;
+    }
 
     if (getBGL && createBG && num_buffers > 0) {
         WGPUBindGroupLayout layout = getBGL((WGPUComputePipeline)kernel->pipeline, 0);
@@ -662,6 +630,11 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
         }
     }
 
+    if (num_buffers > 0 && !bind_group) {
+        LOG_ERROR("WebGPU: bind group creation failed");
+        return -1;
+    }
+
     WGPUCommandEncoder encoder = createEnc(backend->device, NULL);
     if (!encoder) {
         LOG_ERROR("Failed to create command encoder");
@@ -678,9 +651,6 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
 
     if (bind_group && setBG) {
         setBG(pass, 0, bind_group, 0, NULL);
-    } else if (num_buffers > 0 && setBG) {
-        WGPUBindGroup bg = (WGPUBindGroup)buffers[num_buffers - 1];
-        setBG(pass, 0, bg, 0, NULL);
     }
 
     dispatch(pass, (uint32_t)workgroup_count[0], (uint32_t)workgroup_count[1],
@@ -704,7 +674,7 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
 }
 
 /**
- * Create a storage buffer (STORAGE|COPY_SRC|COPY_DST) of `size` bytes.
+ * Create a storage/uniform buffer (STORAGE|UNIFORM|COPY_SRC|COPY_DST) of `size` bytes.
  * @param backend (CMLWebGPUBackend*)
  * @param size (size_t)
  * @return (void*)
@@ -730,8 +700,8 @@ void* cml_webgpu_alloc(CMLWebGPUBackend* backend, size_t size) {
 
     memset(&desc, 0, sizeof(desc));
     desc.label = "cml_buffer";
-    desc.usage =
-        WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_COPY_SRC | WGPU_BUFFER_USAGE_COPY_DST;
+    desc.usage = WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_UNIFORM |
+                 WGPU_BUFFER_USAGE_COPY_SRC | WGPU_BUFFER_USAGE_COPY_DST;
     desc.size             = (uint64_t)size;
     desc.mappedAtCreation = false;
 
@@ -795,17 +765,6 @@ int cml_webgpu_upload(CMLWebGPUBackend* backend, void* dst_buffer, const void* s
 int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buffer, size_t size) {
     if (!backend || !backend->initialized || !dst_host || !src_buffer || size == 0)
         return -1;
-
-    /* To download we need to:
-     *  1. Create a staging buffer with MAP_READ | COPY_DST
-     *  2. Copy from src_buffer to staging (via command encoder)
-     *  3. Map the staging buffer
-     *  4. memcpy to dst_host
-     *  5. Unmap staging buffer
-     *  6. Destroy staging buffer
-     *
-     * For this implementation we use an inline staging approach.
-     */
 
     typedef WGPUBuffer (*PFN_createBuffer)(WGPUDevice, const void*);
     typedef WGPUCommandEncoder (*PFN_createCmdEnc)(WGPUDevice, const void*);
@@ -873,13 +832,19 @@ int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buf
     copyBuf(enc, (WGPUBuffer)src_buffer, 0, staging, 0, (uint64_t)size);
 
     WGPUCommandBuffer cmdBuf = finishEnc(enc, NULL);
+    if (!cmdBuf) {
+        LOG_ERROR("WebGPU: failed to finish download command encoder");
+        if (destroyBuf)
+            destroyBuf(staging);
+        return -1;
+    }
     submitQ(backend->queue, 1, &cmdBuf);
 
     if (poll)
         poll(backend->device, true, NULL);
 
     MapUserData map_ud = {false, false};
-    mapAsync(staging, 0x0001 /* MAP_READ */, 0, size, buffer_map_cb, &map_ud);
+    mapAsync(staging, 0x0001, 0, size, buffer_map_cb, &map_ud);
 
     if (poll) {
         int attempts = 0;
@@ -914,7 +879,7 @@ int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buf
     return 0;
 }
 
-#else /* !CML_HAS_WEBGPU */
+#else
 
 /**
  * Fallback: WebGPU is never available when the backend is not compiled in.
@@ -1045,4 +1010,4 @@ int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buf
     return -1;
 }
 
-#endif /* CML_HAS_WEBGPU */
+#endif

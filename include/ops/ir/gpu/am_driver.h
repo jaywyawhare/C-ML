@@ -1,11 +1,3 @@
-/*
- * AMD userspace driver -- bypasses libamdhip64.so, direct KFD ioctl.
- *
- * Opens /dev/kfd directly, uses KFD ioctls for queue creation, memory
- * allocation, and AQL (Architected Queuing Language) packet submission.
- * Targets RDNA3/RDNA4 (gfx11.x) via LLVM AMDGPU codegen.
- */
-
 #ifndef CML_GPU_AM_DRIVER_H
 #define CML_GPU_AM_DRIVER_H
 
@@ -20,9 +12,9 @@ extern "C" {
 struct CMLGraph;
 typedef struct CMLGraph* CMLGraph_t;
 
-#define AM_GFX_MI300X 0x120100 /* gfx942 */
-#define AM_GFX_MI350 0x120200  /* gfx950 */
-#define AM_GFX_RDNA4 0x120300  /* gfx12  */
+#define AM_GFX_MI300X 0x120100
+#define AM_GFX_MI350 0x120200
+#define AM_GFX_RDNA4 0x120300
 
 typedef struct CMLAMChipletConfig {
     int num_xcd;
@@ -31,7 +23,6 @@ typedef struct CMLAMChipletConfig {
     bool unified_memory;
 } CMLAMChipletConfig;
 
-/* AQL dispatch packet (HSA spec, 64 bytes) */
 typedef struct __attribute__((aligned(64))) hsa_kernel_dispatch_packet_t {
     uint16_t header;
     uint16_t setup;
@@ -50,7 +41,6 @@ typedef struct __attribute__((aligned(64))) hsa_kernel_dispatch_packet_t {
     uint64_t completion_signal;
 } hsa_kernel_dispatch_packet_t;
 
-/* AQL barrier-AND packet (HSA spec, 64 bytes) */
 typedef struct __attribute__((aligned(64))) hsa_barrier_and_packet_t {
     uint16_t header;
     uint8_t reserved0[6];
@@ -59,7 +49,6 @@ typedef struct __attribute__((aligned(64))) hsa_barrier_and_packet_t {
     uint64_t completion_signal;
 } hsa_barrier_and_packet_t;
 
-/* AQL barrier-OR packet (HSA spec, 64 bytes) */
 typedef struct __attribute__((aligned(64))) hsa_barrier_or_packet_t {
     uint16_t header;
     uint8_t reserved0[6];
@@ -72,7 +61,7 @@ typedef struct CMLAMBuffer {
     uint64_t gpu_va;
     void* cpu_addr;
     size_t size;
-    uint32_t handle;
+    uint64_t handle;
     bool is_vram;
 } CMLAMBuffer;
 
@@ -80,7 +69,7 @@ typedef struct CMLAMKernel {
     void* code_object;
     size_t code_size;
     uint64_t gpu_addr;
-    uint32_t handle;
+    uint64_t handle;
     char* name;
     uint32_t group_segment_size;
     uint32_t private_segment_size;
@@ -88,6 +77,7 @@ typedef struct CMLAMKernel {
     uint32_t vgpr_count;
     uint32_t sgpr_count;
     int64_t kern_code_entry_offset;
+    uint64_t kd_offset;
 } CMLAMKernel;
 
 typedef struct CMLAMQueue {
@@ -101,7 +91,6 @@ typedef struct CMLAMQueue {
     bool active;
 } CMLAMQueue;
 
-/* SDMA (System DMA) queue for async H2D/D2H transfers */
 typedef struct CMLAMSDMAQueue {
     uint32_t* ring;
     uint32_t ring_size;
@@ -113,7 +102,6 @@ typedef struct CMLAMSDMAQueue {
     bool active;
 } CMLAMSDMAQueue;
 
-/* HSA-style signal backed by GPU-visible GTT memory */
 typedef struct CMLAMSignal {
     volatile uint64_t* value;
     uint64_t gpu_va;
@@ -121,7 +109,6 @@ typedef struct CMLAMSignal {
     uint64_t target;
 } CMLAMSignal;
 
-/* GPU information from KFD topology sysfs */
 typedef struct CMLAMGPUInfo {
     uint32_t gpu_id;
     char name[64];
@@ -143,7 +130,6 @@ typedef struct CMLAMGPUInfo {
     int node_id;
 } CMLAMGPUInfo;
 
-/* Scratch memory state */
 typedef struct CMLAMScratch {
     uint64_t gpu_va;
     uint64_t handle;
@@ -318,4 +304,4 @@ int cml_am_execute_graph(CMLAMDriver* drv, CMLGraph_t ir);
 }
 #endif
 
-#endif /* CML_GPU_AM_DRIVER_H */
+#endif

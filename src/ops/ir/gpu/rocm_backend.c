@@ -5,10 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include "alloc/cml_allocator.h"
 
 #ifdef __linux__
 #include <dlfcn.h>
-#include "alloc/cml_allocator.h"
 #define HIP_LIB_NAME "libamdhip64.so"
 #define HIPRTC_LIB_NAME "libhiprtc.so"
 #else
@@ -144,8 +144,6 @@ static int load_hip_functions(CMLROCmBackend* backend) {
     LOAD_FUNC(hipStreamSynchronize);
     LOAD_FUNC(hipDeviceSynchronize);
 
-    /* Optional: HCQ signal support. Absence is not fatal - the HCQ adapter
-     * falls back to stream-synchronize semantics. */
     LOAD_FUNC(hipEventCreate);
     LOAD_FUNC(hipEventDestroy);
     LOAD_FUNC(hipEventRecord);
@@ -153,8 +151,15 @@ static int load_hip_functions(CMLROCmBackend* backend) {
 
 #undef LOAD_FUNC
 
-    if (!backend->hipInit || !backend->hipModuleLaunchKernel) {
+    if (!backend->hipInit || !backend->hipGetDeviceCount || !backend->hipSetDevice ||
+        !backend->hipModuleLoadData || !backend->hipModuleUnload ||
+        !backend->hipModuleGetFunction || !backend->hipModuleLaunchKernel || !backend->hipMalloc ||
+        !backend->hipFree || !backend->hipMemcpy || !backend->hipStreamCreate ||
+        !backend->hipStreamDestroy || !backend->hipStreamSynchronize ||
+        !backend->hipDeviceSynchronize) {
         LOG_ERROR("Failed to load required HIP functions");
+        unload_library(backend->hip_lib);
+        backend->hip_lib = NULL;
         return -1;
     }
 
@@ -175,7 +180,6 @@ int cml_rocm_backend_init(CMLROCmBackend* backend, int device_ordinal) {
         return 0;
 
 #ifdef CML_HAS_HIP_MOCK
-    /* Mock driver: validates backend/HCQ code paths without an AMD GPU. */
     if (cml_hip_mock_enabled_from_env())
         return cml_rocm_backend_init_mock(backend);
 #endif
@@ -186,24 +190,36 @@ int cml_rocm_backend_init(CMLROCmBackend* backend, int device_ordinal) {
     hipError_t err = backend->hipInit(0);
     if (err != HIP_SUCCESS) {
         LOG_ERROR("hipInit failed with error %d", err);
-        return -1;
+        goto fail;
     }
 
     int device_count = 0;
-    backend->hipGetDeviceCount(&device_count);
-    if (device_count == 0 || device_ordinal >= device_count) {
+    if (backend->hipGetDeviceCount(&device_count) != HIP_SUCCESS || device_count <= 0 ||
+        device_ordinal < 0 || device_ordinal >= device_count) {
         LOG_ERROR("No ROCm devices found or invalid ordinal");
-        return -1;
+        goto fail;
     }
 
-    backend->hipSetDevice(device_ordinal);
+    if (backend->hipSetDevice(device_ordinal) != HIP_SUCCESS) {
+        LOG_ERROR("hipSetDevice(%d) failed", device_ordinal);
+        goto fail;
+    }
     backend->device = device_ordinal;
 
-    backend->hipStreamCreate(&backend->stream);
+    if (backend->hipStreamCreate(&backend->stream) != HIP_SUCCESS) {
+        LOG_ERROR("hipStreamCreate failed");
+        backend->stream = NULL;
+        goto fail;
+    }
     backend->initialized = true;
 
     LOG_INFO("ROCm backend initialized on device %d", device_ordinal);
     return 0;
+
+fail:
+    unload_library(backend->hip_lib);
+    backend->hip_lib = NULL;
+    return -1;
 }
 
 /**

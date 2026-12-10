@@ -21,7 +21,7 @@ static id<MTLCommandQueue> g_queue = nil;
 static bool g_mps_initialized = false;
 
 static size_t row_bytes(int cols) {
-    return cols * sizeof(float);
+    return (size_t)cols * sizeof(float);
 }
 
 bool cml_mps_init(void) {
@@ -58,6 +58,7 @@ bool cml_mps_available(void) {
 
 int cml_mps_matmul(const float* A, const float* B, float* C,
                     int M, int N, int K) {
+    if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0) return -1;
     if (!cml_mps_init()) return -1;
     
     @autoreleasepool {
@@ -65,9 +66,9 @@ int cml_mps_matmul(const float* A, const float* B, float* C,
         size_t BRowBytes = row_bytes(N);
         size_t CRowBytes = row_bytes(N);
         
-        size_t sizeA = M * ARowBytes;
-        size_t sizeB = K * BRowBytes;
-        size_t sizeC = M * CRowBytes;
+        size_t sizeA = (size_t)M * ARowBytes;
+        size_t sizeB = (size_t)K * BRowBytes;
+        size_t sizeC = (size_t)M * CRowBytes;
         
         id<MTLBuffer> bufA = [g_device newBufferWithBytes:A length:sizeA options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufB = [g_device newBufferWithBytes:B length:sizeB options:MTLResourceStorageModeShared];
@@ -128,6 +129,7 @@ int cml_mps_matmul(const float* A, const float* B, float* C,
 
 int cml_mps_matmul_fused_bias_relu(const float* A, const float* B, const float* bias,
                                     float* C, int M, int N, int K) {
+    if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0) return -1;
     if (!cml_mps_init()) return -1;
     
     @autoreleasepool {
@@ -135,9 +137,9 @@ int cml_mps_matmul_fused_bias_relu(const float* A, const float* B, const float* 
         size_t BRowBytes = row_bytes(N);
         size_t CRowBytes = row_bytes(N);
         
-        size_t sizeA = M * ARowBytes;
-        size_t sizeB = K * BRowBytes;
-        size_t sizeC = M * CRowBytes;
+        size_t sizeA = (size_t)M * ARowBytes;
+        size_t sizeB = (size_t)K * BRowBytes;
+        size_t sizeC = (size_t)M * CRowBytes;
         
         id<MTLBuffer> bufA = [g_device newBufferWithBytes:A length:sizeA options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufB = [g_device newBufferWithBytes:B length:sizeB options:MTLResourceStorageModeShared];
@@ -190,11 +192,12 @@ int cml_mps_matmul_fused_bias_relu(const float* A, const float* B, const float* 
             return -1;
         }
         
+        if (!bias) return -1;
         float* temp = (float*)[bufC contents];
-        for (int i = 0; i < M * N; i++) {
-            int row = i / N;
-            float val = temp[i] + bias[row];
-            C[i] = val > 0 ? val : 0;
+        size_t total = (size_t)M * (size_t)N;
+        for (size_t i = 0; i < total; i++) {
+            float val = temp[i] + bias[i % (size_t)N];
+            C[i] = val < 0.0f ? 0.0f : val;
         }
     }
     
@@ -203,7 +206,7 @@ int cml_mps_matmul_fused_bias_relu(const float* A, const float* B, const float* 
 
 int cml_mps_relu(const float* in, float* out, int n) {
     for (int i = 0; i < n; i++) {
-        out[i] = in[i] > 0 ? in[i] : 0;
+        out[i] = in[i] < 0.0f ? 0.0f : in[i];
     }
     return 0;
 }

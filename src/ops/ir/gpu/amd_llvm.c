@@ -62,10 +62,7 @@ static const char* detect_gpu_arch(void) {
     if (gfx_major == 0)
         return NULL;
 
-    if (gfx_stepping == 0)
-        snprintf(arch_buf, sizeof(arch_buf), "gfx%d%02d", gfx_major, gfx_minor);
-    else
-        snprintf(arch_buf, sizeof(arch_buf), "gfx%d%02d%02d", gfx_major, gfx_minor, gfx_stepping);
+    snprintf(arch_buf, sizeof(arch_buf), "gfx%d%x%x", gfx_major, gfx_minor, gfx_stepping);
 
     return arch_buf;
 }
@@ -290,7 +287,9 @@ int cml_amd_llvm_compile_ir(CMLAMDLLVMCompiler* comp, const char* ir_source, voi
         return -1;
     }
 
-    LLVMSetModuleDataLayout(mod, LLVMCreateTargetDataLayout(tm));
+    LLVMTargetDataRef data_layout = LLVMCreateTargetDataLayout(tm);
+    LLVMSetModuleDataLayout(mod, data_layout);
+    LLVMDisposeTargetData(data_layout);
 
     if (run_opt_passes(mod, tm, comp->opt_level) != 0) {
         LLVMDisposeModule(mod);
@@ -344,7 +343,9 @@ int cml_amd_llvm_compile_source(CMLAMDLLVMCompiler* comp, const char* source, vo
         return -1;
     }
 
-    LLVMSetModuleDataLayout(mod, LLVMCreateTargetDataLayout(tm));
+    LLVMTargetDataRef data_layout = LLVMCreateTargetDataLayout(tm);
+    LLVMSetModuleDataLayout(mod, data_layout);
+    LLVMDisposeTargetData(data_layout);
 
     LLVMTypeRef i32_ty        = LLVMInt32TypeInContext(ctx);
     LLVMTypeRef f32_ty        = LLVMFloatTypeInContext(ctx);

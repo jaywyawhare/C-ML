@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <math.h>
 #include "alloc/cml_allocator.h"
 
 #define WGSL_BUF_INIT_SIZE 4096
@@ -23,22 +24,32 @@
  * @return (void)
  */
 static void wgsl_appendf(char** buf, size_t* cap, size_t* len, const char* fmt, ...) {
+    if (!*buf)
+        return;
     va_list ap;
     va_start(ap, fmt);
     int needed = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
 
-    if (needed < 0)
+    if (needed < 0) {
+        cml_free(*buf);
+        *buf = NULL;
         return;
+    }
 
-    while (*len + (size_t)needed + 1 > *cap) {
-        *cap *= 2;
-        char* tmp = (char*)cml_realloc(*buf, *cap);
+    size_t new_cap = *cap;
+    while (*len + (size_t)needed + 1 > new_cap)
+        new_cap *= 2;
+    if (new_cap != *cap) {
+        char* tmp = (char*)cml_realloc(*buf, new_cap);
         if (!tmp) {
             LOG_ERROR("wgsl_codegen: realloc failed");
+            cml_free(*buf);
+            *buf = NULL;
             return;
         }
         *buf = tmp;
+        *cap = new_cap;
     }
 
     va_start(ap, fmt);
@@ -82,10 +93,11 @@ static char* wgsl_binary_kernel(UOpType type) {
         expr = "a[idx] * b[idx]";
         break;
     case UOP_DIV:
-        expr = "a[idx] / (b[idx] + 1e-8)";
+        expr = "a[idx] / b[idx]";
         break;
     case UOP_MAX:
-        expr = "max(a[idx], b[idx])";
+        expr = "select(select(b[idx], a[idx], a[idx] > b[idx]), a[idx] + b[idx], "
+               "a[idx] != a[idx] || b[idx] != b[idx])";
         break;
     case UOP_POW:
         expr = "pow(a[idx], b[idx])";
@@ -94,10 +106,10 @@ static char* wgsl_binary_kernel(UOpType type) {
         expr = "select(0.0, 1.0, a[idx] < b[idx])";
         break;
     case UOP_MOD:
-        expr = "a[idx] - floor(a[idx] / (b[idx] + 1e-8)) * b[idx]";
+        expr = "a[idx] % b[idx]";
         break;
     case UOP_IDIV:
-        expr = "floor(a[idx] / (b[idx] + 1e-8))";
+        expr = "floor(a[idx] / b[idx])";
         break;
     default:
         return NULL;
@@ -147,10 +159,10 @@ static char* wgsl_unary_kernel(UOpType type) {
         expr = "exp(a[idx])";
         break;
     case UOP_LOG:
-        expr = "log(a[idx] + 1e-8)";
+        expr = "log(a[idx])";
         break;
     case UOP_SQRT:
-        expr = "sqrt(abs(a[idx]))";
+        expr = "sqrt(a[idx])";
         break;
     case UOP_ABS:
         expr = "abs(a[idx])";
@@ -165,7 +177,7 @@ static char* wgsl_unary_kernel(UOpType type) {
         expr = "tan(a[idx])";
         break;
     case UOP_RECIP:
-        expr = "1.0 / (a[idx] + 1e-8)";
+        expr = "1.0 / a[idx]";
         break;
     case UOP_FLOOR:
         expr = "floor(a[idx])";
@@ -322,8 +334,8 @@ static char* wgsl_selu_kernel(void) {
                  "    if (idx >= params.n) {\n"
                  "        return;\n"
                  "    }\n"
-                 "    let scale = 1.0507;\n"
-                 "    let alpha = 1.67326;\n"
+                 "    let scale = 1.0507009873554805;\n"
+                 "    let alpha = 1.6732632423543772;\n"
                  "    let x = a[idx];\n"
                  "    result[idx] = scale * select(alpha * (exp(x) - 1.0), x, x > 0.0);\n"
                  "}\n");
@@ -493,7 +505,7 @@ static char* wgsl_where_kernel(void) {
 }
 
 /**
- * Emit the WGSL gather shader (result[idx] = input[indices[idx]*C + idx%C]).
+ * Emit the WGSL gather shader (result[idx] = input[idx*C + indices[idx]]).
  * @return (char*)
  */
 static char* wgsl_gather_kernel(void) {
@@ -519,7 +531,7 @@ static char* wgsl_gather_kernel(void) {
                  "    if (idx >= params.n) {\n"
                  "        return;\n"
                  "    }\n"
-                 "    result[idx] = input[u32(indices[idx]) * params.C + idx %% params.C];\n"
+                 "    result[idx] = input[idx * params.C + u32(indices[idx])];\n"
                  "}\n");
 
     return buf;
@@ -549,7 +561,7 @@ static char* wgsl_max_reduce_kernel(void) {
                  "    var old = atomicLoad(addr);\n"
                  "    loop {\n"
                  "        let old_f = bitcast<f32>(old);\n"
-                 "        if (old_f >= val) {\n"
+                 "        if (old_f != old_f || (val == val && old_f >= val)) {\n"
                  "            break;\n"
                  "        }\n"
                  "        let new_val = bitcast<u32>(val);\n"
@@ -597,7 +609,7 @@ static char* wgsl_min_reduce_kernel(void) {
                  "    var old = atomicLoad(addr);\n"
                  "    loop {\n"
                  "        let old_f = bitcast<f32>(old);\n"
-                 "        if (old_f <= val) {\n"
+                 "        if (old_f != old_f || (val == val && old_f <= val)) {\n"
                  "            break;\n"
                  "        }\n"
                  "        let new_val = bitcast<u32>(val);\n"
@@ -719,9 +731,6 @@ static char* wgsl_sum_kernel(void) {
     if (!buf)
         return NULL;
 
-    /* Note: WGSL does not have a native atomicAdd for f32 in storage buffers.
-     * We use an atomic<u32> with bitcast for a simple lock-free accumulator.
-     * A production implementation would use a two-pass tree reduction. */
     wgsl_appendf(&buf, &cap, &len,
                  "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
                  "@group(0) @binding(1) var<storage, read_write> result : array<atomic<u32>>;\n"
@@ -982,6 +991,155 @@ char* cml_wgsl_generate(struct IRNode* node) {
     return NULL;
 }
 
+typedef struct {
+    uint32_t params[16];
+    size_t params_bytes;
+    size_t workgroups[3];
+    int num_inputs;
+    bool has_init;
+    float init;
+} WGSLPlan;
+
+/**
+ * True for a dense float32 tensor with host data whose element count fits the shaders' u32 math.
+ * @param t Tensor*
+ * @return bool
+ */
+static bool wgsl_tensor_ok(const Tensor* t) {
+    return t && t->data && t->dtype == DTYPE_FLOAT32 && t->is_contiguous &&
+           t->storage_offset == 0 && t->numel > 0 && t->numel <= (size_t)UINT32_MAX;
+}
+
+/**
+ * Build the launch plan for `node`, rejecting shapes/params the generated WGSL cannot compute.
+ * @param node struct IRNode*
+ * @param plan WGSLPlan*
+ * @return int
+ */
+static int wgsl_plan_node(struct IRNode* node, WGSLPlan* plan) {
+    memset(plan, 0, sizeof(*plan));
+    Tensor* out = node->output;
+    if (!wgsl_tensor_ok(out))
+        return -1;
+    for (int i = 0; i < node->num_inputs; i++)
+        if (!wgsl_tensor_ok(node->inputs[i]))
+            return -1;
+
+    uint32_t n          = (uint32_t)out->numel;
+    plan->params[0]     = n;
+    plan->params_bytes  = 4;
+    plan->workgroups[0] = ((size_t)n + 255) / 256;
+    plan->workgroups[1] = 1;
+    plan->workgroups[2] = 1;
+    UOpType type        = node->type;
+
+    switch (type) {
+    case UOP_FILL: {
+        FillParams* fp = (FillParams*)node->params;
+        float v        = fp ? fp->value : 0.0f;
+        memcpy(&plan->params[1], &v, sizeof(v));
+        plan->params_bytes = 8;
+        plan->num_inputs   = 0;
+        return 0;
+    }
+    case UOP_SUM:
+    case UOP_MEAN:
+    case UOP_PROD:
+    case UOP_MAX_REDUCE:
+    case UOP_MIN_REDUCE: {
+        if (node->num_inputs < 1 || out->numel != 1)
+            return -1;
+        uint32_t in_n       = (uint32_t)node->inputs[0]->numel;
+        plan->params[0]     = in_n;
+        plan->workgroups[0] = ((size_t)in_n + 255) / 256;
+        plan->num_inputs    = 1;
+        plan->has_init      = true;
+        plan->init          = type == UOP_PROD         ? 1.0f
+                              : type == UOP_MAX_REDUCE ? -INFINITY
+                              : type == UOP_MIN_REDUCE ? INFINITY
+                                                       : 0.0f;
+        return 0;
+    }
+    case UOP_MATMUL: {
+        if (node->num_inputs < 2)
+            return -1;
+        Tensor* a = node->inputs[0];
+        Tensor* b = node->inputs[1];
+        if (a->ndim != 2 || b->ndim != 2 || a->shape[1] != b->shape[0] ||
+            out->numel != (size_t)a->shape[0] * (size_t)b->shape[1])
+            return -1;
+        plan->params[0]     = (uint32_t)a->shape[0];
+        plan->params[1]     = (uint32_t)b->shape[1];
+        plan->params[2]     = (uint32_t)a->shape[1];
+        plan->params_bytes  = 12;
+        plan->workgroups[0] = ((size_t)b->shape[1] + 15) / 16;
+        plan->workgroups[1] = ((size_t)a->shape[0] + 15) / 16;
+        plan->num_inputs    = 2;
+        return 0;
+    }
+    case UOP_CONV2D: {
+        Conv2DParams* cp = (Conv2DParams*)node->params;
+        if (!cp || node->num_inputs != 2 || cp->groups > 1)
+            return -1;
+        Tensor* in = node->inputs[0];
+        Tensor* w  = node->inputs[1];
+        int sh = cp->stride ? cp->stride[0] : 1, sw = cp->stride ? cp->stride[1] : 1;
+        int ph = cp->padding ? cp->padding[0] : 0, pw = cp->padding ? cp->padding[1] : 0;
+        if (sh != sw || ph != pw || sh <= 0 || ph < 0 ||
+            (cp->dilation && (cp->dilation[0] != 1 || cp->dilation[1] != 1)))
+            return -1;
+        if (in->ndim != 4 || w->ndim != 4 || out->ndim != 4 || w->shape[1] != in->shape[1] ||
+            out->shape[0] != in->shape[0] || out->shape[1] != w->shape[0])
+            return -1;
+        uint32_t vals[11] = {(uint32_t)in->shape[0],  (uint32_t)in->shape[1], (uint32_t)w->shape[0],
+                             (uint32_t)in->shape[2],  (uint32_t)in->shape[3], (uint32_t)w->shape[2],
+                             (uint32_t)w->shape[3],   (uint32_t)sh,           (uint32_t)ph,
+                             (uint32_t)out->shape[2], (uint32_t)out->shape[3]};
+        memcpy(plan->params, vals, sizeof(vals));
+        plan->params_bytes = sizeof(vals);
+        plan->num_inputs   = 2;
+        return 0;
+    }
+    case UOP_GATHER: {
+        if (node->num_inputs < 2)
+            return -1;
+        Tensor* in      = node->inputs[0];
+        Tensor* idx     = node->inputs[1];
+        GatherParams* p = (GatherParams*)node->params;
+        int dim         = p ? p->dim : -1;
+        if (dim < 0)
+            dim += in->ndim;
+        if (in->ndim != 2 || idx->ndim != 1 || dim != 1 || out->numel != (size_t)in->shape[0] ||
+            idx->numel < out->numel)
+            return -1;
+        const float* iv = (const float*)idx->data;
+        for (size_t i = 0; i < out->numel; i++)
+            if (!(iv[i] >= 0.0f && iv[i] < (float)in->shape[1]))
+                return -1;
+        plan->params[1]    = (uint32_t)in->shape[1];
+        plan->params_bytes = 8;
+        plan->num_inputs   = 2;
+        return 0;
+    }
+    default:
+        break;
+    }
+
+    int arity = type == UOP_WHERE ? 3
+                : (type == UOP_ADD || type == UOP_SUB || type == UOP_MUL || type == UOP_DIV ||
+                   type == UOP_MAX || type == UOP_POW || type == UOP_CMPLT || type == UOP_MOD ||
+                   type == UOP_IDIV)
+                    ? 2
+                    : 1;
+    if (node->num_inputs < arity)
+        return -1;
+    for (int i = 0; i < arity; i++)
+        if (node->inputs[i]->numel != out->numel)
+            return -1;
+    plan->num_inputs = arity;
+    return 0;
+}
+
 /**
  * Execute an IR graph on the WebGPU backend node by node: generate and compile WGSL,
  * upload inputs, launch one workgroup dispatch per node, and download outputs.
@@ -1001,6 +1159,12 @@ int cml_webgpu_execute_graph(CMLWebGPUBackend* backend, CMLGraph_t graph) {
 
     struct IRNode* node = graph->head;
     while (node) {
+        WGSLPlan plan;
+        if (wgsl_plan_node(node, &plan) != 0) {
+            LOG_ERROR("webgpu_execute_graph: unsupported shape/dtype for UOp %d", (int)node->type);
+            return -1;
+        }
+
         char* wgsl_src = cml_wgsl_generate(node);
         if (!wgsl_src) {
             LOG_ERROR("webgpu_execute_graph: codegen failed for UOp %d", (int)node->type);
@@ -1014,80 +1178,54 @@ int cml_webgpu_execute_graph(CMLWebGPUBackend* backend, CMLGraph_t graph) {
             return -1;
         }
 
-        int num_inputs       = node->num_inputs;
-        void** gpu_buffers   = NULL;
-        size_t* buffer_sizes = NULL;
-        size_t out_size      = 0;
-        int total_buffers    = num_inputs + 1; /* inputs + output */
-
-        if (node->output && node->output->data) {
-            out_size = 1;
-            for (int d = 0; d < node->output->ndim; d++) {
-                out_size *= (size_t)node->output->shape[d];
-            }
-            out_size *= sizeof(float);
-        }
-
-        gpu_buffers  = (void**)cml_calloc((size_t)total_buffers, sizeof(void*));
-        buffer_sizes = (size_t*)cml_calloc((size_t)total_buffers, sizeof(size_t));
-        if (!gpu_buffers || !buffer_sizes) {
-            cml_free(gpu_buffers);
-            cml_free(buffer_sizes);
-            cml_webgpu_kernel_free(kernel);
-            LOG_ERROR("webgpu_execute_graph: alloc failed");
-            return -1;
-        }
+        int num_inputs         = plan.num_inputs;
+        int out_slot           = num_inputs;
+        int total_buffers      = num_inputs + 2;
+        void* gpu_buffers[8]   = {0};
+        size_t buffer_sizes[8] = {0};
+        Tensor* out            = node->output;
+        size_t out_size        = out->numel * sizeof(float);
 
         int ok = 0;
-        for (int i = 0; i < num_inputs; i++) {
-            Tensor* t = node->inputs[i];
-            if (!t || !t->data) {
-                ok = -1;
-                break;
-            }
-            size_t sz = 1;
-            for (int d = 0; d < t->ndim; d++) {
-                sz *= (size_t)t->shape[d];
-            }
-            sz *= sizeof(float);
+        for (int i = 0; i < num_inputs && ok == 0; i++) {
+            Tensor* t       = node->inputs[i];
+            size_t sz       = t->numel * sizeof(float);
             buffer_sizes[i] = sz;
             gpu_buffers[i]  = cml_webgpu_alloc(backend, sz);
-            if (!gpu_buffers[i]) {
-                ok = -1;
-                break;
-            }
-            if (cml_webgpu_upload(backend, gpu_buffers[i], t->data, sz) != 0) {
-                ok = -1;
-                break;
-            }
-        }
-
-        if (ok == 0 && out_size > 0) {
-            buffer_sizes[num_inputs] = out_size;
-            gpu_buffers[num_inputs]  = cml_webgpu_alloc(backend, out_size);
-            if (!gpu_buffers[num_inputs])
+            if (!gpu_buffers[i] || cml_webgpu_upload(backend, gpu_buffers[i], t->data, sz) != 0)
                 ok = -1;
         }
 
         if (ok == 0) {
-            size_t n_elements    = out_size / sizeof(float);
-            size_t workgroups[3] = {(n_elements + 255) / 256, 1, 1};
-            ok = cml_webgpu_launch_kernel(backend, kernel, workgroups, gpu_buffers, buffer_sizes,
-                                          total_buffers);
+            buffer_sizes[out_slot] = out_size;
+            gpu_buffers[out_slot]  = cml_webgpu_alloc(backend, out_size);
+            if (!gpu_buffers[out_slot] ||
+                (plan.has_init &&
+                 cml_webgpu_upload(backend, gpu_buffers[out_slot], &plan.init, sizeof(float)) != 0))
+                ok = -1;
         }
 
-        if (ok == 0 && out_size > 0 && node->output && node->output->data) {
-            ok =
-                cml_webgpu_download(backend, node->output->data, gpu_buffers[num_inputs], out_size);
+        if (ok == 0) {
+            size_t psz                 = (plan.params_bytes + 15) & ~(size_t)15;
+            buffer_sizes[out_slot + 1] = psz;
+            gpu_buffers[out_slot + 1]  = cml_webgpu_alloc(backend, psz);
+            if (!gpu_buffers[out_slot + 1] ||
+                cml_webgpu_upload(backend, gpu_buffers[out_slot + 1], plan.params, psz) != 0)
+                ok = -1;
         }
+
+        if (ok == 0)
+            ok = cml_webgpu_launch_kernel(backend, kernel, plan.workgroups, gpu_buffers,
+                                          buffer_sizes, total_buffers);
+
+        if (ok == 0)
+            ok = cml_webgpu_download(backend, out->data, gpu_buffers[out_slot], out_size);
 
         for (int i = 0; i < total_buffers; i++) {
             if (gpu_buffers[i]) {
                 cml_webgpu_free(backend, gpu_buffers[i]);
             }
         }
-        cml_free(gpu_buffers);
-        cml_free(buffer_sizes);
         cml_webgpu_kernel_free(kernel);
 
         if (ok != 0) {
@@ -1096,6 +1234,7 @@ int cml_webgpu_execute_graph(CMLWebGPUBackend* backend, CMLGraph_t graph) {
         }
 
         node->is_executed = true;
+        out->is_executed  = true;
         node              = node->next;
     }
 

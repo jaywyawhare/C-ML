@@ -31,26 +31,35 @@ bool cml_xmx_available(void) {
         return false;
     }
 
-    void* platform         = NULL;
+    void* platforms[16]    = {0};
     unsigned num_platforms = 0;
-    if (pGetPlatformIDs(1, &platform, &num_platforms) != 0 || num_platforms == 0) {
+    if (pGetPlatformIDs(16, platforms, &num_platforms) != 0 || num_platforms == 0) {
         dlclose(ocl);
         return false;
     }
+    if (num_platforms > 16)
+        num_platforms = 16;
 
-    void* device         = NULL;
-    unsigned num_devices = 0;
-    /* CL_DEVICE_TYPE_GPU = 4 */
-    if (pGetDeviceIDs(platform, 4, 1, &device, &num_devices) != 0 || num_devices == 0) {
-        dlclose(ocl);
-        return false;
+    bool found = false;
+    for (unsigned p = 0; p < num_platforms && !found; p++) {
+        void* devices[16]    = {0};
+        unsigned num_devices = 0;
+        if (pGetDeviceIDs(platforms[p], 4, 16, devices, &num_devices) != 0 || num_devices == 0)
+            continue;
+        if (num_devices > 16)
+            num_devices = 16;
+        for (unsigned d = 0; d < num_devices && !found; d++) {
+            size_t len = 0;
+            if (pGetDeviceInfo(devices[d], 0x1060, 0, NULL, &len) != 0 || len == 0)
+                continue;
+            char* extensions = (char*)calloc(len + 1, 1);
+            if (!extensions)
+                continue;
+            if (pGetDeviceInfo(devices[d], 0x1060, len, extensions, NULL) == 0)
+                found = strstr(extensions, "cl_intel_subgroup_matrix_multiply_accumulate") != NULL;
+            free(extensions);
+        }
     }
-
-    char extensions[4096] = {0};
-    /* CL_DEVICE_EXTENSIONS = 0x1060 */
-    pGetDeviceInfo(device, 0x1060, sizeof(extensions) - 1, extensions, NULL);
-
-    bool found = (strstr(extensions, "cl_intel_subgroup_matrix_multiply_accumulate") != NULL);
 
     dlclose(ocl);
     return found;
