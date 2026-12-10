@@ -56,7 +56,6 @@ typedef struct {
  * @return (int)
  */
 static int read_dev_descriptor(int fd, usb3_dev_desc_t* desc) {
-    /* usbfs exposes the descriptor at the start of the device file */
     if (lseek(fd, 0, SEEK_SET) != 0)
         return -1;
     ssize_t n = read(fd, desc, sizeof(*desc));
@@ -140,7 +139,8 @@ static int scan_usb_bus(char* path, size_t path_size) {
                 continue;
 
             usb3_dev_desc_t desc;
-            if (read_dev_descriptor(fd, &desc) == 0 && desc.idVendor == ASM2464PD_VENDOR) {
+            if (read_dev_descriptor(fd, &desc) == 0 && desc.idVendor == ASM2464PD_VENDOR &&
+                desc.idProduct == ASM2464PD_PRODUCT) {
                 snprintf(path, path_size, "%.*s", (int)path_size - 1, dev_path);
                 close(fd);
                 closedir(devs);
@@ -267,13 +267,10 @@ int cml_usb3_gpu_scsi_cmd(CMLUSB3GPU* dev, const uint8_t* cdb, int cdb_len, void
     if (!cdb || cdb_len <= 0 || cdb_len > 16)
         return -1;
 
-    /* Build SCSI passthrough via usbfs control transfer.
-     * The ASM2464PD accepts vendor-specific SCSI commands over bulk endpoints. */
     uint8_t cmd_buf[16 + sizeof(uint32_t)];
     memset(cmd_buf, 0, sizeof(cmd_buf));
     memcpy(cmd_buf, cdb, (size_t)cdb_len);
 
-    /* Send command block */
     int ret = usb3_bulk_xfer(dev->fd, dev->ep_out, cmd_buf, (size_t)cdb_len, USB3_TIMEOUT_MS);
     if (ret < 0) {
         LOG_ERROR("USB3 GPU: SCSI cmd send failed");
@@ -289,7 +286,7 @@ int cml_usb3_gpu_scsi_cmd(CMLUSB3GPU* dev, const uint8_t* cdb, int cdb_len, void
                     chunk = USB3_MAX_PACKET;
                 ret = usb3_bulk_xfer(dev->fd, dev->ep_out, (uint8_t*)data + offset, chunk,
                                      USB3_TIMEOUT_MS);
-                if (ret < 0) {
+                if (ret < 0 || (size_t)ret != chunk) {
                     LOG_ERROR("USB3 GPU: SCSI write data failed at offset %zu", offset);
                     return -1;
                 }
@@ -303,7 +300,7 @@ int cml_usb3_gpu_scsi_cmd(CMLUSB3GPU* dev, const uint8_t* cdb, int cdb_len, void
                     chunk = USB3_MAX_PACKET;
                 ret = usb3_bulk_xfer(dev->fd, dev->ep_in, (uint8_t*)data + offset, chunk,
                                      USB3_TIMEOUT_MS);
-                if (ret < 0) {
+                if (ret < 0 || (size_t)ret != chunk) {
                     LOG_ERROR("USB3 GPU: SCSI read data failed at offset %zu", offset);
                     return -1;
                 }
@@ -465,7 +462,7 @@ int cml_usb3_gpu_download(CMLUSB3GPU* dev, uint64_t gpu_addr, void* data, size_t
     return 0;
 }
 
-#else /* !__linux__ */
+#else
 
 /**
  * Non-Linux stub: USB3 GPU bridge unavailable.
@@ -565,4 +562,4 @@ int cml_usb3_gpu_scsi_cmd(CMLUSB3GPU* dev, const uint8_t* cdb, int cdb_len, void
     return -1;
 }
 
-#endif /* __linux__ */
+#endif

@@ -15,7 +15,6 @@ struct CMLBackendBufferType {
     size_t max_size;
     bool is_host;
 
-    // Allocation function
     CMLBackendBuffer_t (*alloc_buffer)(struct CMLBackendBufferType* buft, size_t size);
 };
 
@@ -35,7 +34,7 @@ struct CMLBackendBuffer {
  * @return (CMLBackendBuffer_t)
  */
 static CMLBackendBuffer_t cpu_buffer_alloc(struct CMLBackendBufferType* buft, size_t size) {
-    (void)buft; // Unused
+    (void)buft;
     void* ptr = cml_malloc(size);
     if (!ptr) {
         LOG_ERROR("Failed to allocate CPU buffer of size %zu", size);
@@ -108,8 +107,6 @@ static CMLBackendBuffer_t metal_buffer_alloc(struct CMLBackendBufferType* buft, 
         return cpu_buffer_alloc(buft, size);
     }
 
-    // Metal uses unified memory on Apple Silicon, but we still use device_alloc
-    // which handles aligned allocation for Metal
     void* ptr = device_alloc(size, DEVICE_METAL);
     if (!ptr) {
         LOG_ERROR("Failed to allocate Metal buffer of size %zu", size);
@@ -168,33 +165,30 @@ static CMLBackendBuffer_t rocm_buffer_alloc(struct CMLBackendBufferType* buft, s
     return buffer;
 }
 
-static struct CMLBackendBufferType cpu_buffer_type = {.name      = "CPU",
-                                                      .device    = DEVICE_CPU,
-                                                      .alignment = 16, // 16-byte alignment for SIMD
-                                                      .max_size  = SIZE_MAX,
-                                                      .is_host   = true,
+static struct CMLBackendBufferType cpu_buffer_type = {.name         = "CPU",
+                                                      .device       = DEVICE_CPU,
+                                                      .alignment    = 16,
+                                                      .max_size     = SIZE_MAX,
+                                                      .is_host      = true,
                                                       .alloc_buffer = cpu_buffer_alloc};
 
-static struct CMLBackendBufferType cuda_buffer_type = {.name   = "CUDA",
-                                                       .device = DEVICE_CUDA,
-                                                       .alignment =
-                                                           256, // CUDA prefers 256-byte alignment
+static struct CMLBackendBufferType cuda_buffer_type = {.name         = "CUDA",
+                                                       .device       = DEVICE_CUDA,
+                                                       .alignment    = 256,
                                                        .max_size     = SIZE_MAX,
                                                        .is_host      = false,
                                                        .alloc_buffer = cuda_buffer_alloc};
 
-static struct CMLBackendBufferType metal_buffer_type = {
-    .name         = "Metal",
-    .device       = DEVICE_METAL,
-    .alignment    = 256, // Metal prefers 256-byte alignment
-    .max_size     = SIZE_MAX,
-    .is_host      = true, // Unified memory on Apple Silicon
-    .alloc_buffer = metal_buffer_alloc};
+static struct CMLBackendBufferType metal_buffer_type = {.name         = "Metal",
+                                                        .device       = DEVICE_METAL,
+                                                        .alignment    = 256,
+                                                        .max_size     = SIZE_MAX,
+                                                        .is_host      = true,
+                                                        .alloc_buffer = metal_buffer_alloc};
 
-static struct CMLBackendBufferType rocm_buffer_type = {.name   = "ROCm",
-                                                       .device = DEVICE_ROCM,
-                                                       .alignment =
-                                                           256, // ROCm prefers 256-byte alignment
+static struct CMLBackendBufferType rocm_buffer_type = {.name         = "ROCm",
+                                                       .device       = DEVICE_ROCM,
+                                                       .alignment    = 256,
                                                        .max_size     = SIZE_MAX,
                                                        .is_host      = false,
                                                        .alloc_buffer = rocm_buffer_alloc};
@@ -278,7 +272,6 @@ size_t cml_backend_buffer_type_get_alloc_size(CMLBackendBufferType_t buft, const
         return 0;
     size_t base_size = tensor->numel * cml_dtype_size(tensor->dtype);
     size_t alignment = ((struct CMLBackendBufferType*)buft)->alignment;
-    // Align to buffer alignment
     return (base_size + alignment - 1) & ~(alignment - 1);
 }
 
@@ -371,7 +364,7 @@ int cml_backend_buffer_init_tensor(CMLBackendBuffer_t buffer, Tensor* tensor) {
 
     tensor->data      = buffer->base;
     tensor->device    = buffer->device;
-    tensor->owns_data = false; // Buffer owns the memory
+    tensor->owns_data = false;
 
     return 0;
 }
@@ -419,6 +412,11 @@ size_t cml_backend_buffer_get_alloc_size(CMLBackendBuffer_t buffer, const Tensor
 void cml_backend_buffer_clear(CMLBackendBuffer_t buffer, uint8_t value) {
     if (!buffer || !buffer->base)
         return;
+    if (!cml_backend_buffer_is_host(buffer)) {
+        LOG_ERROR("cml_backend_buffer_clear: %s buffer is not host-accessible",
+                  cml_backend_buffer_name(buffer));
+        return;
+    }
     memset(buffer->base, value, buffer->size);
 }
 
@@ -430,7 +428,7 @@ void cml_backend_buffer_clear(CMLBackendBuffer_t buffer, uint8_t value) {
 bool cml_backend_buffer_is_host(CMLBackendBuffer_t buffer) {
     if (!buffer)
         return false;
-    return cml_backend_buffer_type_is_host(buffer->type);
+    return buffer->device == DEVICE_CPU || cml_backend_buffer_type_is_host(buffer->type);
 }
 
 /**
@@ -489,6 +487,10 @@ void cml_backend_tensor_copy(Tensor* src, Tensor* dst) {
         return;
 
     size_t size = src->numel * cml_dtype_size(src->dtype);
+    if (size > dst->numel * cml_dtype_size(dst->dtype)) {
+        LOG_ERROR("cml_backend_tensor_copy: destination smaller than source");
+        return;
+    }
 
     int result = device_copy(dst->data, src->data, size, dst->device, src->device);
     if (result != 0) {

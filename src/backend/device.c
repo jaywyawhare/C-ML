@@ -22,25 +22,18 @@
 #include <objc/message.h>
 #endif
 
-static pthread_mutex_t g_device_lock;
-static bool g_device_lock_initialized = false;
+static pthread_mutex_t g_device_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /**
- * Acquire the device-state lock if it has been initialized.
+ * Acquire the device-state lock.
  * @return (void)
  */
-static inline void device_lock(void) {
-    if (g_device_lock_initialized)
-        pthread_mutex_lock(&g_device_lock);
-}
+static inline void device_lock(void) { pthread_mutex_lock(&g_device_lock); }
 /**
- * Release the device-state lock if it has been initialized.
+ * Release the device-state lock.
  * @return (void)
  */
-static inline void device_unlock(void) {
-    if (g_device_lock_initialized)
-        pthread_mutex_unlock(&g_device_lock);
-}
+static inline void device_unlock(void) { pthread_mutex_unlock(&g_device_lock); }
 
 static DeviceType g_default_device = DEVICE_CPU;
 static DeviceType g_current_device = DEVICE_CPU;
@@ -49,9 +42,8 @@ static bool g_metal_available      = false;
 static bool g_rocm_available       = false;
 static bool g_device_initialized   = false;
 
-/* Simulated GPU state */
 #define SIM_GPU_MAX_DEVICES 16
-#define SIM_GPU_DEFAULT_MEMORY (4ULL * 1024 * 1024 * 1024) /* 4GB */
+#define SIM_GPU_DEFAULT_MEMORY (4ULL * 1024 * 1024 * 1024)
 
 typedef struct {
     bool active;
@@ -100,6 +92,8 @@ static void* g_rocm_lib       = NULL;
  * @return (bool)
  */
 static bool try_load_cuda(void) {
+    if (g_cuda_lib)
+        return true;
     const char* lib_paths[] = {
 #ifdef __linux__
         "libcudart.so", "libcudart.so.12", "libcudart.so.11",
@@ -182,14 +176,12 @@ static bool check_metal_available(void) {
      */
     return cml_metal_available();
 #elif defined(__APPLE__)
-    // Try to load Metal framework dynamically
     void* metal_framework =
         CML_DLOPEN("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
     if (!metal_framework) {
         return false;
     }
 
-    // Try to get MTLCreateSystemDefaultDevice function
     void* (*MTLCreateSystemDefaultDevice)(void) =
         (void* (*)(void))CML_DLSYM(metal_framework, "MTLCreateSystemDefaultDevice");
     if (MTLCreateSystemDefaultDevice) {
@@ -253,7 +245,7 @@ static bool try_load_rocm(void) {
  */
 static bool check_rocm_available(void) {
     if (g_rocm_lib) {
-        return true; // Already loaded
+        return true;
     }
     return try_load_rocm();
 }
@@ -335,17 +327,12 @@ bool device_detect_available(void) {
  * @return (void)
  */
 void device_init(void) {
-    if (g_device_initialized) {
-        return;
+    device_lock();
+    if (!g_device_initialized) {
+        device_detect_available();
+        g_device_initialized = true;
     }
-
-    if (!g_device_lock_initialized) {
-        pthread_mutex_init(&g_device_lock, NULL);
-        g_device_lock_initialized = true;
-    }
-
-    device_detect_available();
-    g_device_initialized = true;
+    device_unlock();
 }
 
 /**
@@ -363,11 +350,6 @@ void device_cleanup(void) {
     g_rocm_available     = false;
     g_device_initialized = false;
     device_unlock();
-
-    if (g_device_lock_initialized) {
-        pthread_mutex_destroy(&g_device_lock);
-        g_device_lock_initialized = false;
-    }
 }
 
 /**
@@ -393,17 +375,13 @@ DeviceType device_get_default(void) {
  * @return (void)
  */
 void device_set_default(DeviceType device) {
+    device_lock();
     if (!g_device_initialized) {
-        if (!g_device_lock_initialized) {
-            pthread_mutex_init(&g_device_lock, NULL);
-            g_device_lock_initialized = true;
-        }
         g_cuda_available     = check_cuda_available();
         g_metal_available    = check_metal_available();
         g_rocm_available     = check_rocm_available();
         g_device_initialized = true;
     }
-    device_lock();
     g_default_device = device;
     g_current_device = device;
     device_unlock();
@@ -557,8 +535,6 @@ void* device_alloc(size_t size, DeviceType device) {
         return NULL;
     }
 
-    /* MAX_BUFFER_SIZE caps a single allocation (0 = unlimited), matching
-     * tinygrad's guard against runaway buffer sizes. */
     int cap = cml_flag(CML_FLAG_MAX_BUFFER_SIZE);
     if (cap > 0 && size > (size_t)cap) {
         LOG_ERROR("Allocation of %zu bytes exceeds MAX_BUFFER_SIZE=%d", size, cap);
@@ -591,18 +567,9 @@ void* device_alloc(size_t size, DeviceType device) {
     case DEVICE_METAL:
 #ifdef __APPLE__
         if (g_metal_available) {
-            size_t alignment = 256; // Metal preferred alignment
-            if (size % alignment != 0) {
-                size = ((size / alignment) + 1) * alignment; // Round up to alignment
-            }
-
-            int result = posix_memalign(&ptr, alignment, size);
-            if (result != 0 || !ptr) {
-                LOG_ERROR("Failed to allocate %zu bytes for Metal (aligned memory, error: %d)",
-                          size, result);
-                ptr = NULL;
-            } else {
-            }
+            ptr = cml_aligned_alloc(size, 256);
+            if (!ptr)
+                LOG_ERROR("Failed to allocate %zu bytes for Metal (aligned memory)", size);
         } else {
             LOG_WARNING("Metal not available, falling back to CPU");
             ptr = cml_malloc(size);
@@ -632,19 +599,18 @@ void* device_alloc(size_t size, DeviceType device) {
         break;
 
     case DEVICE_OPENCL:
-        /* OpenCL device memory is cl_mem owned by the OpenCL IR backend; this
-         * host-pointer API cannot serve it. Fail loudly rather than silently
-         * handing back host memory the caller will treat as device-resident. */
         LOG_ERROR("device_alloc: DEVICE_OPENCL is not served by this API - "
                   "OpenCL buffers live in the OpenCL IR backend (cml_opencl_*)");
         return NULL;
 
     case DEVICE_SIM_GPU:
+        device_lock();
         if (g_sim_gpu_enabled && g_sim_gpu_current < g_sim_gpu_count) {
             SimGPUDevice* dev = &g_sim_gpus[g_sim_gpu_current];
-            if (dev->allocated + size > dev->total_memory) {
+            if (size > dev->total_memory - dev->allocated) {
                 LOG_ERROR("SimGPU[%d]: out of memory (alloc %zu, used %zu/%zu)", g_sim_gpu_current,
                           size, dev->allocated, dev->total_memory);
+                device_unlock();
                 return NULL;
             }
             ptr = cml_malloc(size);
@@ -653,7 +619,9 @@ void* device_alloc(size_t size, DeviceType device) {
                 LOG_DEBUG("SimGPU[%d]: allocated %zu bytes (%zu/%zu used)", g_sim_gpu_current, size,
                           dev->allocated, dev->total_memory);
             }
+            device_unlock();
         } else {
+            device_unlock();
             LOG_WARNING("SimGPU not available, falling back to CPU");
             ptr = cml_malloc(size);
         }
@@ -700,9 +668,10 @@ void device_free(void* ptr, DeviceType device) {
 
     case DEVICE_METAL:
 #ifdef __APPLE__
-        if (ptr) {
+        if (g_metal_available)
+            cml_aligned_free(ptr);
+        else
             cml_free(ptr);
-        }
 #else
         cml_free(ptr);
 #endif
@@ -721,8 +690,6 @@ void device_free(void* ptr, DeviceType device) {
         break;
 
     case DEVICE_OPENCL:
-        /* Nothing is ever allocated through device_alloc for OpenCL (it fails
-         * loudly), so a free here means the caller mixed APIs - say so. */
         LOG_WARNING("device_free: DEVICE_OPENCL pointer %p was not allocated "
                     "by device_alloc; ignoring",
                     ptr);

@@ -8,8 +8,6 @@
 
 #include "alloc/cml_allocator.h"
 
-/* mmap is POSIX, not Linux-only: gating it on __linux__ left macOS on the
- * no-mmap path. */
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -35,22 +33,40 @@ static char* make_tensor_path(const CMLDiskBackend* backend, const char* name) {
     return path;
 }
 
-/* Tensor file header for disk serialization */
 typedef struct {
-    char magic[8]; /* "CMLTENS\0" */
+    char magic[8];
     int32_t ndim;
     int32_t dtype;
     int32_t shape[8];
     uint64_t data_size;
 } DiskTensorHeader;
 
+/**
+ * Validate an untrusted header: ndim, dtype, positive dims, and data_size == numel * elem_size.
+ * @param hdr (const DiskTensorHeader*)
+ * @return (int)
+ */
+static int disk_header_valid(const DiskTensorHeader* hdr) {
+    if (memcmp(hdr->magic, "CMLTENS", 8) != 0 || hdr->ndim <= 0 || hdr->ndim > 8)
+        return 0;
+    if (hdr->dtype < 0 || hdr->dtype > (int32_t)DTYPE_COMPLEX128)
+        return 0;
+    uint64_t bytes = cml_dtype_size((DType)hdr->dtype);
+    if (bytes == 0)
+        return 0;
+    for (int i = 0; i < hdr->ndim; i++) {
+        if (hdr->shape[i] <= 0 || bytes > UINT64_MAX / (uint64_t)hdr->shape[i])
+            return 0;
+        bytes *= (uint64_t)hdr->shape[i];
+    }
+    return bytes == hdr->data_size && hdr->data_size <= (uint64_t)(SIZE_MAX - sizeof(*hdr));
+}
+
 #ifdef CML_HAS_IO_URING
 #include <liburing.h>
 
 #define CML_URING_DEPTH 32
 
-/* Ring plus per-request state cml_disk_wait needs: each in-flight read keeps
- * its fd open until completion and its expected size for short-read detection. */
 typedef struct {
     struct io_uring ring;
     int pending_fds[CML_URING_DEPTH];
@@ -135,7 +151,7 @@ void cml_disk_backend_free(CMLDiskBackend* backend) {
  * @return (int)
  */
 int cml_disk_save_tensor(CMLDiskBackend* backend, const char* name, Tensor* tensor) {
-    if (!backend || !name || !tensor || backend->read_only)
+    if (!backend || !name || !tensor || backend->read_only || tensor->ndim <= 0 || tensor->ndim > 8)
         return -1;
 
     char* path = make_tensor_path(backend, name);
@@ -147,7 +163,6 @@ int cml_disk_save_tensor(CMLDiskBackend* backend, const char* name, Tensor* tens
     if (!f)
         return -1;
 
-    /* Write header */
     DiskTensorHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, "CMLTENS", 8);
@@ -163,8 +178,6 @@ int cml_disk_save_tensor(CMLDiskBackend* backend, const char* name, Tensor* tens
         return -1;
     }
 
-    /* Write tensor data - raw bytes in the tensor's own dtype (was f32-only,
-     * silently truncating every other dtype to its first quarter). */
     if (tensor->data && tensor->numel > 0) {
         if (fwrite(tensor->data, elem_size, tensor->numel, f) != tensor->numel) {
             fclose(f);
@@ -199,36 +212,20 @@ Tensor* cml_disk_load_tensor(CMLDiskBackend* backend, const char* name) {
     if (!f)
         return NULL;
 
-    /* Read header */
     DiskTensorHeader hdr;
     if (fread(&hdr, sizeof(hdr), 1, f) != 1) {
         fclose(f);
         return NULL;
     }
 
-    if (memcmp(hdr.magic, "CMLTENS", 8) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    if (hdr.ndim <= 0 || hdr.ndim > 8) {
+    if (!disk_header_valid(&hdr)) {
         fclose(f);
         return NULL;
     }
 
-    /* Honor the dtype recorded in the header (the loader used to zero the
-     * config and read everything as f32). */
-    DType dtype = (DType)hdr.dtype;
-    if ((int)dtype < 0 || (int)dtype >= 32) {
-        fclose(f);
-        return NULL;
-    }
+    DType dtype      = (DType)hdr.dtype;
     size_t elem_size = cml_dtype_size(dtype);
-    if (elem_size == 0 || hdr.data_size % elem_size != 0) {
-        fclose(f);
-        return NULL;
-    }
 
-    /* Create tensor */
     int shape[8];
     for (int i = 0; i < hdr.ndim && i < 8; i++)
         shape[i] = hdr.shape[i];
@@ -241,6 +238,11 @@ Tensor* cml_disk_load_tensor(CMLDiskBackend* backend, const char* name) {
     }
 
     size_t elements = hdr.data_size / elem_size;
+    if (elements != t->numel) {
+        tensor_free(t);
+        fclose(f);
+        return NULL;
+    }
     if (t->data && elements > 0) {
         size_t read = fread(t->data, elem_size, elements, f);
         if (read != elements) {
@@ -272,12 +274,12 @@ CMLDiskTensor* cml_disk_mmap_tensor(CMLDiskBackend* backend, const char* name) {
     if (!path)
         return NULL;
 
-    /* Parse the header with stdio on every platform: the no-mmap path used to
-     * skip it, leaving ndim/data_size at 0 so cml_disk_tensor_to_tensor built
-     * an empty tensor instead of falling back to a file read. */
     DiskTensorHeader hdr;
     FILE* f   = fopen(path, "rb");
-    int valid = f && fread(&hdr, sizeof(hdr), 1, f) == 1 && memcmp(hdr.magic, "CMLTENS", 8) == 0;
+    int valid = f && fread(&hdr, sizeof(hdr), 1, f) == 1 && disk_header_valid(&hdr);
+    if (valid && (fseek(f, 0, SEEK_END) != 0 || ftell(f) < 0 ||
+                  (uint64_t)ftell(f) < sizeof(hdr) + hdr.data_size))
+        valid = 0;
     if (f)
         fclose(f);
     if (!valid) {
@@ -330,17 +332,21 @@ int cml_disk_tensor_read(CMLDiskTensor* dt, void* buffer, size_t offset, size_t 
 
     if (dt->is_mapped && dt->mmap_addr) {
         char* data_start = (char*)dt->mmap_addr + dt->file_offset;
-        if (offset + size > dt->data_size)
+        if (size > dt->data_size || offset > dt->data_size - size)
             return -1;
         memcpy(buffer, data_start + offset, size);
         return 0;
     }
 
-    /* Fallback: read from file */
+    if (size > dt->data_size || offset > dt->data_size - size)
+        return -1;
     FILE* f = fopen(dt->file_path, "rb");
     if (!f)
         return -1;
-    fseek(f, (long)(dt->file_offset + offset), SEEK_SET);
+    if (fseek(f, (long)(dt->file_offset + offset), SEEK_SET) != 0) {
+        fclose(f);
+        return -1;
+    }
     size_t read_count = fread(buffer, 1, size, f);
     fclose(f);
     return read_count == size ? 0 : -1;
@@ -385,13 +391,17 @@ Tensor* cml_disk_tensor_to_tensor(CMLDiskTensor* dt) {
     if (!dt)
         return NULL;
 
-    TensorConfig dtc = {0};
-    Tensor* t        = tensor_empty(dt->shape, dt->ndim, &dtc);
+    TensorConfig dtc = {
+        .dtype = dt->dtype, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* t = tensor_empty(dt->shape, dt->ndim, &dtc);
     if (!t)
         return NULL;
 
-    if (t->data && dt->data_size > 0) {
-        cml_disk_tensor_read(dt, t->data, 0, dt->data_size);
+    if (dt->data_size != t->numel * cml_dtype_size(dt->dtype) ||
+        (dt->data_size > 0 &&
+         (!t->data || cml_disk_tensor_read(dt, t->data, 0, dt->data_size) != 0))) {
+        tensor_free(t);
+        return NULL;
     }
     return t;
 }
@@ -412,7 +422,6 @@ int cml_disk_async_read(CMLDiskBackend* backend, const char* name, void* buffer,
 #ifdef CML_HAS_IO_URING
     if (backend->has_io_uring && backend->ring) {
         DiskUring* u = (DiskUring*)backend->ring;
-        /* Drain first if the ring is full so we never overflow the SQ. */
         if (u->num_pending >= CML_URING_DEPTH && cml_disk_wait(backend) != 0)
             return -1;
 
@@ -426,7 +435,6 @@ int cml_disk_async_read(CMLDiskBackend* backend, const char* name, void* buffer,
 
         struct io_uring_sqe* sqe = io_uring_get_sqe(&u->ring);
         if (!sqe) {
-            /* SQ momentarily full: flush and retry once. */
             io_uring_submit(&u->ring);
             sqe = io_uring_get_sqe(&u->ring);
             if (!sqe) {
@@ -451,7 +459,6 @@ int cml_disk_async_read(CMLDiskBackend* backend, const char* name, void* buffer,
     }
 #endif
 
-    /* Synchronous fallback: the read completes before returning. */
     char* path = make_tensor_path(backend, name);
     if (!path)
         return -1;
@@ -461,8 +468,10 @@ int cml_disk_async_read(CMLDiskBackend* backend, const char* name, void* buffer,
     if (!f)
         return -1;
 
-    /* Skip header */
-    fseek(f, (long)sizeof(DiskTensorHeader), SEEK_SET);
+    if (fseek(f, (long)sizeof(DiskTensorHeader), SEEK_SET) != 0) {
+        fclose(f);
+        return -1;
+    }
     size_t read_count = fread(buffer, 1, size, f);
     fclose(f);
 
@@ -514,7 +523,6 @@ int cml_disk_wait(CMLDiskBackend* backend) {
     }
 #endif
 
-    /* Synchronous fallback: reads already completed in cml_disk_async_read. */
     return 0;
 }
 

@@ -20,11 +20,6 @@
 #define CML_HAS_DLFCN 1
 #endif
 
-/* Wire format
- * Request:  [uint32 opcode][uint32 payload_size][payload...]
- * Response: [uint32 status][uint32 payload_size][payload...]
- */
-
 typedef struct {
     uint32_t opcode;
     uint32_t payload_size;
@@ -34,8 +29,6 @@ typedef struct {
     uint32_t status;
     uint32_t payload_size;
 } RespHeader;
-
-/* Reliable send/recv helpers */
 
 /**
  * Send exactly len bytes, retrying on partial sends and EINTR.
@@ -101,15 +94,17 @@ static int send_msg(int fd, uint32_t opcode, const void* payload, uint32_t paylo
 }
 
 /**
- * Receive a response header and payload, discarding any body the caller did
- * not provide a buffer for.
+ * Receive a response header and up to cap payload bytes, discarding the rest
+ * so a peer-supplied size can never overrun the caller's buffer.
  * @param fd (int)
  * @param status (uint32_t*)
  * @param payload (void*)
+ * @param cap (uint32_t)
  * @param payload_size (uint32_t*)
  * @return (int)
  */
-static int recv_resp(int fd, uint32_t* status, void* payload, uint32_t* payload_size) {
+static int recv_resp(int fd, uint32_t* status, void* payload, uint32_t cap,
+                     uint32_t* payload_size) {
     RespHeader rhdr;
     if (recv_all(fd, &rhdr, sizeof(rhdr)) != 0)
         return -1;
@@ -117,12 +112,12 @@ static int recv_resp(int fd, uint32_t* status, void* payload, uint32_t* payload_
     uint32_t psize = ntohl(rhdr.payload_size);
     if (payload_size)
         *payload_size = psize;
-    if (psize > 0 && payload) {
-        if (recv_all(fd, payload, psize) != 0)
-            return -1;
-    } else if (psize > 0) {
+    uint32_t keep = payload ? (psize < cap ? psize : cap) : 0;
+    if (keep > 0 && recv_all(fd, payload, keep) != 0)
+        return -1;
+    if (psize > keep) {
         uint8_t discard[4096];
-        uint32_t remaining = psize;
+        uint32_t remaining = psize - keep;
         while (remaining > 0) {
             uint32_t chunk = remaining < sizeof(discard) ? remaining : sizeof(discard);
             if (recv_all(fd, discard, chunk) != 0)
@@ -151,8 +146,6 @@ static int send_resp(int fd, uint32_t status, const void* payload, uint32_t payl
     }
     return 0;
 }
-
-/* Client */
 
 /**
  * Connect to a remote device server, handshake with a PING, and return the
@@ -215,7 +208,8 @@ CMLRemoteDevice* cml_remote_connect(const char* host, int port) {
     uint32_t status;
     uint64_t sid   = 0;
     uint32_t psize = 0;
-    if (recv_resp(dev->sock_fd, &status, &sid, &psize) != 0 || status != CML_REMOTE_STATUS_OK) {
+    if (recv_resp(dev->sock_fd, &status, &sid, sizeof(sid), &psize) != 0 ||
+        status != CML_REMOTE_STATUS_OK) {
         LOG_ERROR("remote_connect: ping response failed");
         close(dev->sock_fd);
         cml_free(dev);
@@ -271,7 +265,7 @@ uint64_t cml_remote_alloc(CMLRemoteDevice* dev, size_t size) {
     uint32_t status;
     uint64_t handle = 0;
     uint32_t psize  = 0;
-    if (recv_resp(dev->sock_fd, &status, &handle, &psize) != 0)
+    if (recv_resp(dev->sock_fd, &status, &handle, sizeof(handle), &psize) != 0)
         return 0;
 
     if (status != CML_REMOTE_STATUS_OK)
@@ -293,7 +287,7 @@ void cml_remote_free(CMLRemoteDevice* dev, uint64_t handle) {
         return;
 
     uint32_t status, psize = 0;
-    recv_resp(dev->sock_fd, &status, NULL, &psize);
+    recv_resp(dev->sock_fd, &status, NULL, 0, &psize);
 }
 
 /**
@@ -308,7 +302,9 @@ int cml_remote_upload(CMLRemoteDevice* dev, uint64_t handle, const void* data, s
     if (!cml_remote_is_connected(dev) || !data)
         return -1;
 
-    size_t hdr_size  = sizeof(handle) + sizeof(uint64_t);
+    size_t hdr_size = sizeof(handle) + sizeof(uint64_t);
+    if (n > UINT32_MAX - hdr_size)
+        return -1;
     size_t total     = hdr_size + n;
     uint8_t* payload = (uint8_t*)cml_malloc(total);
     if (!payload)
@@ -325,7 +321,7 @@ int cml_remote_upload(CMLRemoteDevice* dev, uint64_t handle, const void* data, s
         return -1;
 
     uint32_t status, psize = 0;
-    if (recv_resp(dev->sock_fd, &status, NULL, &psize) != 0)
+    if (recv_resp(dev->sock_fd, &status, NULL, 0, &psize) != 0)
         return -1;
     return (status == CML_REMOTE_STATUS_OK) ? 0 : -1;
 }
@@ -363,6 +359,7 @@ int cml_remote_download(CMLRemoteDevice* dev, uint64_t handle, void* data, size_
     size_t to_read = (resp_size < n) ? resp_size : n;
     if (recv_all(dev->sock_fd, data, to_read) != 0)
         return -1;
+    int short_read = to_read < n;
 
     if (resp_size > to_read) {
         uint8_t discard[4096];
@@ -375,7 +372,7 @@ int cml_remote_download(CMLRemoteDevice* dev, uint64_t handle, void* data, size_
         }
     }
 
-    return 0;
+    return short_read ? -1 : 0;
 }
 
 /**
@@ -391,14 +388,17 @@ int cml_remote_download(CMLRemoteDevice* dev, uint64_t handle, void* data, size_
  */
 int cml_remote_execute(CMLRemoteDevice* dev, const char* kernel_source, uint64_t* buffer_handles,
                        int num_buffers, uint32_t grid[3], uint32_t block[3]) {
-    if (!cml_remote_is_connected(dev) || !kernel_source)
+    if (!cml_remote_is_connected(dev) || !kernel_source || num_buffers < 0 ||
+        (num_buffers > 0 && !buffer_handles) || !grid || !block)
         return -1;
 
-    uint32_t src_len    = (uint32_t)strlen(kernel_source) + 1;
+    size_t src_bytes = strlen(kernel_source) + 1;
+    if (src_bytes > UINT32_MAX / 2 || (size_t)num_buffers > (UINT32_MAX / 2) / sizeof(uint64_t))
+        return -1;
+    uint32_t src_len    = (uint32_t)src_bytes;
     uint32_t num_buf    = (uint32_t)num_buffers;
     size_t handles_size = (size_t)num_buffers * sizeof(uint64_t);
 
-    /* payload: [src_len(4)][source][num_buf(4)][handles...][grid(12)][block(12)] */
     size_t total     = sizeof(uint32_t) + src_len + sizeof(uint32_t) + handles_size + 24;
     uint8_t* payload = (uint8_t*)cml_malloc(total);
     if (!payload)
@@ -424,12 +424,10 @@ int cml_remote_execute(CMLRemoteDevice* dev, const char* kernel_source, uint64_t
         return -1;
 
     uint32_t status, psize = 0;
-    if (recv_resp(dev->sock_fd, &status, NULL, &psize) != 0)
+    if (recv_resp(dev->sock_fd, &status, NULL, 0, &psize) != 0)
         return -1;
     return (status == CML_REMOTE_STATUS_OK) ? 0 : -1;
 }
-
-/* Server: allocation table */
 
 #define MAX_ALLOCS 4096
 
@@ -452,13 +450,9 @@ static uint64_t server_alloc(size_t size) {
     if (g_num_allocs >= MAX_ALLOCS)
         return 0;
 
-    DeviceType best = device_get_best_available();
-    void* ptr       = device_alloc(size, best);
-    if (!ptr) {
-        ptr = cml_malloc(size);
-        if (!ptr)
-            return 0;
-    }
+    void* ptr = cml_calloc(1, size ? size : 1);
+    if (!ptr)
+        return 0;
 
     uint64_t h                    = g_next_handle++;
     g_allocs[g_num_allocs].handle = h;
@@ -507,8 +501,6 @@ static void server_free_all(void) {
     }
     g_num_allocs = 0;
 }
-
-/* Server: handle one client */
 
 /**
  * Serve one client connection: read requests and dispatch ping/alloc/free/
@@ -568,7 +560,7 @@ static void handle_client(int client_fd) {
             memcpy(&h, payload, sizeof(h));
             memcpy(&data_len, payload + sizeof(h), sizeof(data_len));
             AllocEntry* entry = server_find(h);
-            if (!entry || data_len > entry->size) {
+            if (!entry || data_len > entry->size || data_len > (uint64_t)(psize - 16)) {
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
                 break;
             }
@@ -596,11 +588,6 @@ static void handle_client(int client_fd) {
         }
         case CML_REMOTE_OP_EXECUTE: {
 #ifdef CML_HAS_DLFCN
-            /* Parse payload:
-             * [src_len:uint32][kernel_source:src_len bytes]
-             * [num_buf:uint32][handles:num_buf*uint64]
-             * [grid:3*uint32][block:3*uint32]
-             */
             if (psize < 8) {
                 LOG_ERROR("remote_server: execute payload too small (%u bytes)", psize);
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
@@ -617,7 +604,6 @@ static void handle_client(int client_fd) {
             }
             char* kernel_src = (char*)(payload + off2);
             off2 += src_len2;
-            /* ensure NUL-terminated within payload */
             kernel_src[src_len2 - 1] = '\0';
 
             if (off2 + 4 > psize) {
@@ -635,14 +621,13 @@ static void handle_client(int client_fd) {
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
                 break;
             }
-            uint64_t* handles2 = (uint64_t*)(payload + off2);
+            const uint8_t* handles2 = payload + off2;
             off2 += handles_bytes;
             uint32_t grid2[3], block2[3];
             memcpy(grid2, payload + off2, 12);
             off2 += 12;
             memcpy(block2, payload + off2, 12);
 
-            /* Resolve handles to buffer pointers */
             float** bufs = NULL;
             if (num_buf2 > 0) {
                 bufs = (float**)cml_malloc((size_t)num_buf2 * sizeof(float*));
@@ -653,10 +638,11 @@ static void handle_client(int client_fd) {
                 }
                 int lookup_ok = 1;
                 for (uint32_t bi = 0; bi < num_buf2; bi++) {
-                    AllocEntry* ae = server_find(handles2[bi]);
+                    uint64_t hb;
+                    memcpy(&hb, handles2 + (size_t)bi * sizeof(uint64_t), sizeof(hb));
+                    AllocEntry* ae = server_find(hb);
                     if (!ae) {
-                        LOG_ERROR("remote_server: unknown handle 0x%llx",
-                                  (unsigned long long)handles2[bi]);
+                        LOG_ERROR("remote_server: unknown handle 0x%llx", (unsigned long long)hb);
                         lookup_ok = 0;
                         break;
                     }
@@ -669,30 +655,25 @@ static void handle_client(int client_fd) {
                 }
             }
 
-            /* Write kernel source to a temp file, compile with gcc/cc */
             char src_path[] = "/tmp/cml_kernel_XXXXXX.c";
             char so_path[]  = "/tmp/cml_kernel_XXXXXX.so";
 
-            /* Use mkstemp for the .c file, then build .so path from it */
-            int src_fd2 = mkstemps(src_path, 2); /* suffix len = 2 for ".c" */
+            int src_fd2 = mkstemps(src_path, 2);
             if (src_fd2 < 0) {
                 LOG_ERROR("remote_server: mkstemps failed: %s", strerror(errno));
                 cml_free(bufs);
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
                 break;
             }
-            /* Derive .so path by replacing the last 2 chars (.c) with .so */
             memcpy(so_path, src_path, sizeof(src_path));
             size_t slen       = strlen(so_path);
             so_path[slen - 2] = '.';
             so_path[slen - 1] = 's';
-            /* need one more char; so_path has room - adjust: use a local buf */
             char so_path2[64];
             snprintf(so_path2, sizeof(so_path2), "%.*s.so", (int)(slen - 2), so_path);
 
-            /* Write kernel source */
             size_t src_written = 0;
-            size_t src_total   = (size_t)(src_len2 - 1); /* exclude NUL */
+            size_t src_total   = (size_t)(src_len2 - 1);
             while (src_written < src_total) {
                 ssize_t nw = write(src_fd2, kernel_src + src_written, src_total - src_written);
                 if (nw <= 0)
@@ -701,7 +682,6 @@ static void handle_client(int client_fd) {
             }
             close(src_fd2);
 
-            /* Compile */
             char compile_cmd[512];
             snprintf(compile_cmd, sizeof(compile_cmd),
                      "gcc -O2 -shared -fPIC -o %s %s 2>/dev/null || "
@@ -718,7 +698,6 @@ static void handle_client(int client_fd) {
                 break;
             }
 
-            /* Load and call the kernel */
             void* dl = dlopen(so_path2, RTLD_NOW | RTLD_LOCAL);
             if (!dl) {
                 LOG_ERROR("remote_server: dlopen failed: %s", dlerror());
@@ -749,7 +728,6 @@ static void handle_client(int client_fd) {
             LOG_INFO("remote_server: kernel executed successfully (%u bufs)", num_buf2);
             send_resp(client_fd, CML_REMOTE_STATUS_OK, NULL, 0);
 #else
-            /* No dlopen support: no-op stub */
             LOG_INFO("remote_server: execute request (no-op: dlfcn unavailable)");
             send_resp(client_fd, CML_REMOTE_STATUS_OK, NULL, 0);
 #endif
@@ -763,8 +741,6 @@ static void handle_client(int client_fd) {
         cml_free(payload);
     }
 }
-
-/* Server lifecycle */
 
 /**
  * Create a listening server socket bound to the given port.
@@ -792,8 +768,17 @@ CMLRemoteServer* cml_remote_server_create(int port) {
 
     struct sockaddr_in addr = {0};
     addr.sin_family         = AF_INET;
-    addr.sin_addr.s_addr    = INADDR_ANY;
+    addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
     addr.sin_port           = htons((uint16_t)port);
+    const char* bind_addr   = getenv("CML_REMOTE_BIND");
+    if (bind_addr && *bind_addr && inet_pton(AF_INET, bind_addr, &addr.sin_addr) != 1) {
+        LOG_ERROR("remote_server: invalid CML_REMOTE_BIND address '%s'", bind_addr);
+        close(srv->listen_fd);
+        cml_free(srv);
+        return NULL;
+    }
+    if (addr.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+        LOG_WARNING("remote_server: listening on %s; clients can run code on this host", bind_addr);
 
     if (bind(srv->listen_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
         LOG_ERROR("remote_server: bind() port %d failed: %s", port, strerror(errno));

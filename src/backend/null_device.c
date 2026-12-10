@@ -4,10 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdint.h>
+#include "alloc/cml_allocator.h"
 
 #ifdef _POSIX_C_SOURCE
 #include <time.h>
-#include "alloc/cml_allocator.h"
 /**
  * Monotonic timestamp in microseconds for measuring dispatch overhead.
  * @return (double)
@@ -30,10 +31,7 @@ static double get_time_us(void) { return 0.0; }
  * @return (CMLNullDevice*)
  */
 CMLNullDevice* cml_null_device_create(void) {
-    return cml_null_device_create_with_spec((size_t)16 * 1024 * 1024 * 1024ULL, /* 16 GB */
-                                            900.0, /* ~900 GB/s (A100) */
-                                            19.5   /* ~19.5 TFLOPS (A100 FP32) */
-    );
+    return cml_null_device_create_with_spec((size_t)16 * 1024 * 1024 * 1024ULL, 900.0, 19.5);
 }
 
 /**
@@ -76,16 +74,14 @@ void* cml_null_device_alloc(CMLNullDevice* dev, size_t size) {
     if (!dev || !dev->initialized)
         return NULL;
 
-    /* Check simulated memory limit */
-    if (dev->current_allocated + size > dev->simulated_memory)
+    if (dev->current_allocated > dev->simulated_memory ||
+        size > dev->simulated_memory - dev->current_allocated)
         return NULL;
 
     dev->stats.num_allocs++;
     dev->stats.total_bytes_allocated += size;
     dev->current_allocated += size;
 
-    /* Return a dummy non-NULL pointer. We don't actually allocate.
-     * Use a sentinel value that's recognizable. */
     return (void*)(uintptr_t)(0xDEAD0000ULL + dev->stats.num_allocs);
 }
 
@@ -138,8 +134,7 @@ int cml_null_device_launch_kernel(CMLNullDevice* dev, const char* kernel_name, s
         return -1;
 
     double start = get_time_us();
-    /* No actual work - just measure dispatch overhead */
-    double end = get_time_us();
+    double end   = get_time_us();
 
     dev->stats.num_kernel_launches++;
     dev->stats.total_dispatch_time_us += (end - start);
@@ -158,8 +153,6 @@ int cml_null_device_execute(CMLNullDevice* dev, CMLGraph_t ir) {
 
     double start = get_time_us();
 
-    /* Walk IR graph, count ops without executing */
-    /* We access the graph node count through its public API */
     dev->stats.total_ops_dispatched++;
 
     double end = get_time_us();
@@ -203,7 +196,6 @@ double cml_null_device_estimate_time_ms(const CMLNullDevice* dev, size_t flops,
     if (!dev || !dev->initialized)
         return 0.0;
 
-    /* Roofline model: time = max(compute_time, memory_time) */
     double compute_time_ms = 0.0;
     double memory_time_ms  = 0.0;
 

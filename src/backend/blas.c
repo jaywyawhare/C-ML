@@ -31,8 +31,6 @@
 #include <windows.h>
 #include <direct.h>
 #define LIB_LOAD(path) LoadLibraryA(path)
-/* Cast FARPROC to void* so the typed-function-pointer assignments match the
- * POSIX dlsym() path (void* -> fn ptr) rather than warning under -Werror. */
 #define LIB_SYM(handle, name) ((void*)GetProcAddress((HMODULE)handle, name))
 #define LIB_CLOSE(handle) FreeLibrary((HMODULE)handle)
 #define mkdir(path, mode) _mkdir(path)
@@ -55,13 +53,11 @@ static inline void blas_lock(void) { pthread_mutex_lock(&g_blas_lock); }
  */
 static inline void blas_unlock(void) { pthread_mutex_unlock(&g_blas_lock); }
 
-static CMLBlasContext* g_blas_ctx = NULL;
+static CMLBlasContext* g_blas_ctx  = NULL;
+static pthread_mutex_t g_pack_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* ILP64 scipy_openblas64 paths - probed first on Linux because it is faster
- * than the system OpenBLAS (no OpenMP thread overhead, better-tuned kernels). */
 static const char* ilp64_library_paths[] = {
 #ifdef __linux__
-    "/home/arrry/.local/lib/python3.14/site-packages/numpy.libs/libscipy_openblas64_-32a4b2a6.so",
     "/usr/local/lib/python3/dist-packages/numpy.libs/libscipy_openblas64_.so",
     "libscipy_openblas64_.so",
 #endif
@@ -69,14 +65,19 @@ static const char* ilp64_library_paths[] = {
 
 static const char* blas_library_paths[] = {
 #ifdef __linux__
-    /* MKL (fastest on Intel, competitive on AMD) */
-    "libmkl_rt.so", "libmkl_rt.so.2", "libmkl_rt.so.1",
-    /* BLIS (often beats OpenBLAS, especially on AMD) */
-    "libblis.so", "libblis.so.4", "libblis.so.3",
-    /* OpenBLAS */
-    "libopenblas.so.0", "libopenblas.so",
-    /* ATLAS, reference BLAS */
-    "libatlas.so", "libcblas.so.3", "libcblas.so", "libblas.so.3", "libblas.so",
+    "libmkl_rt.so",
+    "libmkl_rt.so.2",
+    "libmkl_rt.so.1",
+    "libblis.so",
+    "libblis.so.4",
+    "libblis.so.3",
+    "libopenblas.so.0",
+    "libopenblas.so",
+    "libatlas.so",
+    "libcblas.so.3",
+    "libcblas.so",
+    "libblas.so.3",
+    "libblas.so",
 #elif defined(__APPLE__)
     "/System/Library/Frameworks/Accelerate.framework/Accelerate",
     "libopenblas.dylib",
@@ -178,7 +179,6 @@ static void tune_blas_threading(CMLBlasContext* ctx) {
     ctx->max_threads = default_thread_count();
     ctx->cur_threads = ctx->max_threads;
 
-    /* MKL: set threading via mkl_set_num_threads */
     void (*mkl_set_num_threads)(int) = LIB_SYM(ctx->lib_handle, "MKL_Set_Num_Threads");
     if (!mkl_set_num_threads)
         mkl_set_num_threads = LIB_SYM(ctx->lib_handle, "mkl_set_num_threads");
@@ -193,7 +193,6 @@ static void tune_blas_threading(CMLBlasContext* ctx) {
         return;
     }
 
-    /* OpenBLAS */
     void (*openblas_set)(int) = LIB_SYM(ctx->lib_handle, "openblas_set_num_threads");
     if (openblas_set) {
         if (!getenv("OPENBLAS_NUM_THREADS") && !getenv("OMP_NUM_THREADS")) {
@@ -204,7 +203,6 @@ static void tune_blas_threading(CMLBlasContext* ctx) {
         return;
     }
 
-    /* BLIS */
     void (*blis_set)(int) = LIB_SYM(ctx->lib_handle, "bli_thread_set_num_threads");
     if (blis_set) {
         if (!getenv("BLIS_NUM_THREADS") && !getenv("OMP_NUM_THREADS")) {
@@ -221,8 +219,6 @@ static void tune_blas_threading(CMLBlasContext* ctx) {
  * @return (CMLBlasContext*)
  */
 CMLBlasContext* cml_blas_init(void) {
-    /* CML_NO_BLAS forces the built-in (tiled) matmul path, skipping any external
-     * BLAS. Lets the dependency-free compute path be exercised directly. */
     if (getenv("CML_NO_BLAS"))
         return NULL;
 
@@ -236,7 +232,6 @@ CMLBlasContext* cml_blas_init(void) {
     if (env_blas && env_blas[0] != '\0') {
         ctx->lib_handle = LIB_LOAD(env_blas);
         if (ctx->lib_handle) {
-            /* Try ILP64 first (scipy_openblas64 layout) */
             if (load_ilp64_functions(ctx)) {
                 strncpy(ctx->lib_name, env_blas, sizeof(ctx->lib_name) - 1);
                 ctx->initialized = true;
@@ -260,8 +255,6 @@ CMLBlasContext* cml_blas_init(void) {
         LOG_WARNING("Failed to load BLAS from BLAS_LIB=%s, trying defaults", env_blas);
     }
 
-    /* Probe ILP64 paths before LP64 - scipy_openblas64 is significantly faster
-     * on Linux due to no OpenMP threading overhead. */
     for (int i = 0; ilp64_library_paths[i] != NULL; i++) {
         ctx->lib_handle = LIB_LOAD(ilp64_library_paths[i]);
         if (ctx->lib_handle) {
@@ -366,13 +359,11 @@ int cml_blas_get_num_threads(void) {
  * @return (CMLBlasContext*)
  */
 CMLBlasContext* cml_blas_get_context(void) {
-    /* Fast path: context already initialized - no lock needed */
     CMLBlasContext* ctx =
         atomic_load_explicit((_Atomic(CMLBlasContext*)*)&g_blas_ctx, memory_order_acquire);
     if (ctx)
         return ctx;
 
-    /* Slow path: first call, initialize under lock */
     blas_lock();
     ctx = atomic_load_explicit((_Atomic(CMLBlasContext*)*)&g_blas_ctx, memory_order_relaxed);
     if (!ctx) {
@@ -400,7 +391,6 @@ CMLBlasContext* cml_blas_get_context(void) {
  */
 static void sgemm_avx_small(const float* A, const float* B, float* C, int M, int N, int K,
                             float alpha, float beta) {
-    /* Apply beta to C */
     if (beta == 0.0f) {
         memset(C, 0, (size_t)M * N * sizeof(float));
     } else if (beta != 1.0f) {
@@ -413,13 +403,11 @@ static void sgemm_avx_small(const float* A, const float* B, float* C, int M, int
             C[i] *= beta;
     }
 
-    /* C += alpha * A @ B, using register blocking */
     for (int m = 0; m < M; m++) {
         for (int k = 0; k < K; k++) {
             __m256 a_mk = _mm256_set1_ps(alpha * A[m * K + k]);
             int n       = 0;
             for (; n + 16 <= N; n += 16) {
-                /* Process 16 elements (2x unrolled) */
                 __m256 c0 = _mm256_loadu_ps(C + m * N + n);
                 __m256 c1 = _mm256_loadu_ps(C + m * N + n + 8);
                 __m256 b0 = _mm256_loadu_ps(B + k * N + n);
@@ -444,7 +432,6 @@ static void sgemm_avx_small(const float* A, const float* B, float* C, int M, int
 #endif
                 _mm256_storeu_ps(C + m * N + n, c_val);
             }
-            /* Scalar tail */
             float a_scalar = alpha * A[m * K + k];
             for (; n < N; n++)
                 C[m * N + n] += a_scalar * B[k * N + n];
@@ -452,16 +439,12 @@ static void sgemm_avx_small(const float* A, const float* B, float* C, int M, int
     }
 }
 
-/* ── Cache-blocked GEMM with B-packing (Approach 2) ─────────────────────────
- * Three-level BLIS-style tiling: NC/KC/MC match L3/L2/L1 cache hierarchy.
- * Hot loop: 6×16 FMA micro-kernel, B is pre-packed into sequential [k][n]
- * layout so the inner loop has no strided reads. */
 #ifdef __FMA__
 #define PACKED_MR 6
-#define PACKED_NR 16   /* 2 × __m256 per k step */
-#define PACKED_MC 120  /* L1/L2: MC × KC A-panel fits alongside packed B */
-#define PACKED_KC 256  /* L2:    KC × NC B-panel ≤ ~256 KB */
-#define PACKED_NC 2048 /* L3:    NC multiple of NR for clean packing */
+#define PACKED_NR 16
+#define PACKED_MC 120
+#define PACKED_KC 256
+#define PACKED_NC 2048
 
 /**
  * Pack a (KC_cur × NR) column panel of B into sequential [k][n] order.
@@ -477,7 +460,7 @@ static void pack_B_panel(const float* src, float* dst, int KC_cur, int NR_cur, i
     for (int k = 0; k < KC_cur; k++) {
         int n = 0;
         for (; n < NR_cur; n++)
-            dst[k * PACKED_NR + n] = src[k * ldb + n];
+            dst[k * PACKED_NR + n] = src[(size_t)k * (size_t)ldb + (size_t)n];
         for (; n < PACKED_NR; n++)
             dst[k * PACKED_NR + n] = 0.0f;
     }
@@ -497,18 +480,14 @@ static void pack_A_panel(const float* src, float* dst, int MR_cur, int KC_cur, i
     for (int k = 0; k < KC_cur; k++) {
         int m = 0;
         for (; m < MR_cur; m++)
-            dst[k * PACKED_MR + m] = src[m * lda + k];
+            dst[k * PACKED_MR + m] = src[(size_t)m * (size_t)lda + (size_t)k];
         for (; m < PACKED_MR; m++)
             dst[k * PACKED_MR + m] = 0.0f;
     }
 }
 
 /**
- * 6×16 FMA micro-kernel.
- * A_p: [KC × MR] packed, stride PACKED_MR per k.
- * B_p: [KC × NR] packed, stride PACKED_NR per k.
- * Both are fully sequential - L1 cache never misses in the hot loop.
- * k loop unrolled ×4 to hide 4-cycle FMA latency (Haswell/Skylake).
+ * 6x16 FMA micro-kernel over packed A and B panels.
  * @param C (float*)
  * @param ldc (int)
  * @param A_p (const float*)
@@ -521,24 +500,7 @@ static void pack_A_panel(const float* src, float* dst, int MR_cur, int KC_cur, i
 static void sgemm_ukr_6x16(float* C, int ldc, const float* A_p, const float* B_p, int KC,
                            float alpha, float beta) {
     __m256 c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51;
-
-    if (beta == 0.0f) {
-        c00 = c01 = c10 = c11 = c20 = c21 = c30 = c31 = c40 = c41 = c50 = c51 = _mm256_setzero_ps();
-    } else {
-        __m256 vb = _mm256_set1_ps(beta);
-        c00       = _mm256_mul_ps(_mm256_loadu_ps(C + 0 * ldc + 0), vb);
-        c01       = _mm256_mul_ps(_mm256_loadu_ps(C + 0 * ldc + 8), vb);
-        c10       = _mm256_mul_ps(_mm256_loadu_ps(C + 1 * ldc + 0), vb);
-        c11       = _mm256_mul_ps(_mm256_loadu_ps(C + 1 * ldc + 8), vb);
-        c20       = _mm256_mul_ps(_mm256_loadu_ps(C + 2 * ldc + 0), vb);
-        c21       = _mm256_mul_ps(_mm256_loadu_ps(C + 2 * ldc + 8), vb);
-        c30       = _mm256_mul_ps(_mm256_loadu_ps(C + 3 * ldc + 0), vb);
-        c31       = _mm256_mul_ps(_mm256_loadu_ps(C + 3 * ldc + 8), vb);
-        c40       = _mm256_mul_ps(_mm256_loadu_ps(C + 4 * ldc + 0), vb);
-        c41       = _mm256_mul_ps(_mm256_loadu_ps(C + 4 * ldc + 8), vb);
-        c50       = _mm256_mul_ps(_mm256_loadu_ps(C + 5 * ldc + 0), vb);
-        c51       = _mm256_mul_ps(_mm256_loadu_ps(C + 5 * ldc + 8), vb);
-    }
+    c00 = c01 = c10 = c11 = c20 = c21 = c30 = c31 = c40 = c41 = c50 = c51 = _mm256_setzero_ps();
 
     int k = 0;
 #define UKR_STEP(kk)                                                                               \
@@ -576,40 +538,30 @@ static void sgemm_ukr_6x16(float* C, int ldc, const float* A_p, const float* B_p
     }
 #undef UKR_STEP
 
-    if (alpha == 1.0f) {
-        _mm256_storeu_ps(C + 0 * ldc + 0, c00);
-        _mm256_storeu_ps(C + 0 * ldc + 8, c01);
-        _mm256_storeu_ps(C + 1 * ldc + 0, c10);
-        _mm256_storeu_ps(C + 1 * ldc + 8, c11);
-        _mm256_storeu_ps(C + 2 * ldc + 0, c20);
-        _mm256_storeu_ps(C + 2 * ldc + 8, c21);
-        _mm256_storeu_ps(C + 3 * ldc + 0, c30);
-        _mm256_storeu_ps(C + 3 * ldc + 8, c31);
-        _mm256_storeu_ps(C + 4 * ldc + 0, c40);
-        _mm256_storeu_ps(C + 4 * ldc + 8, c41);
-        _mm256_storeu_ps(C + 5 * ldc + 0, c50);
-        _mm256_storeu_ps(C + 5 * ldc + 8, c51);
-    } else {
-        __m256 va = _mm256_set1_ps(alpha);
-        _mm256_storeu_ps(C + 0 * ldc + 0, _mm256_mul_ps(va, c00));
-        _mm256_storeu_ps(C + 0 * ldc + 8, _mm256_mul_ps(va, c01));
-        _mm256_storeu_ps(C + 1 * ldc + 0, _mm256_mul_ps(va, c10));
-        _mm256_storeu_ps(C + 1 * ldc + 8, _mm256_mul_ps(va, c11));
-        _mm256_storeu_ps(C + 2 * ldc + 0, _mm256_mul_ps(va, c20));
-        _mm256_storeu_ps(C + 2 * ldc + 8, _mm256_mul_ps(va, c21));
-        _mm256_storeu_ps(C + 3 * ldc + 0, _mm256_mul_ps(va, c30));
-        _mm256_storeu_ps(C + 3 * ldc + 8, _mm256_mul_ps(va, c31));
-        _mm256_storeu_ps(C + 4 * ldc + 0, _mm256_mul_ps(va, c40));
-        _mm256_storeu_ps(C + 4 * ldc + 8, _mm256_mul_ps(va, c41));
-        _mm256_storeu_ps(C + 5 * ldc + 0, _mm256_mul_ps(va, c50));
-        _mm256_storeu_ps(C + 5 * ldc + 8, _mm256_mul_ps(va, c51));
-    }
+    __m256 va = _mm256_set1_ps(alpha);
+    __m256 vb = _mm256_set1_ps(beta);
+#define UKR_STORE(off, acc)                                                                        \
+    _mm256_storeu_ps(                                                                              \
+        C + (off), beta == 0.0f                                                                    \
+                       ? _mm256_mul_ps(va, acc)                                                    \
+                       : _mm256_fmadd_ps(va, acc, _mm256_mul_ps(vb, _mm256_loadu_ps(C + (off)))))
+    UKR_STORE(0 * ldc + 0, c00);
+    UKR_STORE(0 * ldc + 8, c01);
+    UKR_STORE(1 * ldc + 0, c10);
+    UKR_STORE(1 * ldc + 8, c11);
+    UKR_STORE(2 * ldc + 0, c20);
+    UKR_STORE(2 * ldc + 8, c21);
+    UKR_STORE(3 * ldc + 0, c30);
+    UKR_STORE(3 * ldc + 8, c31);
+    UKR_STORE(4 * ldc + 0, c40);
+    UKR_STORE(4 * ldc + 8, c41);
+    UKR_STORE(5 * ldc + 0, c50);
+    UKR_STORE(5 * ldc + 8, c51);
+#undef UKR_STORE
 }
 
 /**
- * Edge micro-kernel for tiles smaller than MR×NR (boundaries only).
- * Routes through the full 6×16 kernel via a padded stack buffer to avoid
- * a separate scalar path.
+ * Edge micro-kernel for partial tiles, run through the 6x16 kernel via a padded buffer.
  * @param C (float*)
  * @param ldc (int)
  * @param A_p (const float*)
@@ -628,18 +580,15 @@ static void sgemm_ukr_edge(float* C, int ldc, const float* A_p, const float* B_p
     if (beta != 0.0f)
         for (int r = 0; r < MR_cur; r++)
             for (int c = 0; c < NR_cur; c++)
-                buf[r * PACKED_NR + c] = C[r * ldc + c] * beta;
-    sgemm_ukr_6x16(buf, PACKED_NR, A_p, B_p, KC, alpha, 1.0f);
+                buf[r * PACKED_NR + c] = C[r * ldc + c];
+    sgemm_ukr_6x16(buf, PACKED_NR, A_p, B_p, KC, alpha, beta);
     for (int r = 0; r < MR_cur; r++)
         for (int c = 0; c < NR_cur; c++)
             C[r * ldc + c] = buf[r * PACKED_NR + c];
 }
 
 /**
- * Three-level tiled GEMM: C = alpha*A*B + beta*C.
- * a_pack: ≥ PACKED_MC * PACKED_KC floats (aligned to 32 bytes).
- * b_pack: ≥ ceil(N/NR)*NR * PACKED_KC floats (aligned to 32 bytes).
- * Caller owns allocation and lifetime of both scratch buffers.
+ * Three-level tiled GEMM C = alpha*A*B + beta*C using caller-owned pack buffers.
  * @param A (const float*)
  * @param B (const float*)
  * @param C (float*)
@@ -665,24 +614,21 @@ static void sgemm_packed_avx(const float* A, const float* B, float* C, int M, in
             int KC_cur     = ((pc + kc) > K) ? (K - pc) : kc;
             float use_beta = (pc == 0) ? beta : 1.0f;
 
-            /* Pack B strip (KC_cur × NC_cur) into NR-wide panels */
             for (int jr = 0; jr < NC_cur; jr += PACKED_NR) {
                 int NR_cur = ((jr + PACKED_NR) > NC_cur) ? (NC_cur - jr) : PACKED_NR;
-                pack_B_panel(B + pc * N + jc + jr, b_pack + (jr / PACKED_NR) * KC_cur * PACKED_NR,
-                             KC_cur, NR_cur, N);
+                pack_B_panel(B + (size_t)pc * (size_t)N + (size_t)(jc + jr),
+                             b_pack + (jr / PACKED_NR) * KC_cur * PACKED_NR, KC_cur, NR_cur, N);
             }
 
             for (int ic = 0; ic < M; ic += mc) {
                 int MC_cur = ((ic + mc) > M) ? (M - ic) : mc;
 
-                /* Pack A strip (MC_cur × KC_cur) into MR-wide panels */
                 for (int ir = 0; ir < MC_cur; ir += PACKED_MR) {
                     int MR_cur = ((ir + PACKED_MR) > MC_cur) ? (MC_cur - ir) : PACKED_MR;
-                    pack_A_panel(A + (ic + ir) * K + pc,
+                    pack_A_panel(A + (size_t)(ic + ir) * (size_t)K + (size_t)pc,
                                  a_pack + (ir / PACKED_MR) * KC_cur * PACKED_MR, MR_cur, KC_cur, K);
                 }
 
-                /* Micro-kernel sweep over the MC × NC output tile */
                 for (int jr = 0; jr < NC_cur; jr += PACKED_NR) {
                     int NR_cur           = ((jr + PACKED_NR) > NC_cur) ? (NC_cur - jr) : PACKED_NR;
                     const float* B_panel = b_pack + (jr / PACKED_NR) * KC_cur * PACKED_NR;
@@ -690,7 +636,7 @@ static void sgemm_packed_avx(const float* A, const float* B, float* C, int M, in
                     for (int ir = 0; ir < MC_cur; ir += PACKED_MR) {
                         int MR_cur = ((ir + PACKED_MR) > MC_cur) ? (MC_cur - ir) : PACKED_MR;
                         const float* A_panel = a_pack + (ir / PACKED_MR) * KC_cur * PACKED_MR;
-                        float* C_tile        = C + (ic + ir) * N + (jc + jr);
+                        float* C_tile = C + (size_t)(ic + ir) * (size_t)N + (size_t)(jc + jr);
 
                         if (MR_cur == PACKED_MR && NR_cur == PACKED_NR)
                             sgemm_ukr_6x16(C_tile, N, A_panel, B_panel, KC_cur, alpha, use_beta);
@@ -704,38 +650,23 @@ static void sgemm_packed_avx(const float* A, const float* B, float* C, int M, in
     }
 }
 
-/* Threshold above which scipy_openblas64 beats the packed kernel.
- * Below this limit, even ILP64 BLAS has thread-spinup overhead that the
- * packed kernel avoids by staying single-threaded. */
 #define MEDIUM_GEMM_THRESHOLD (4LL * 1024 * 1024)
 
-#endif /* __FMA__ */
-#endif /* __AVX2__ || __AVX__ */
+#endif
+#endif
 
-/* Threshold: use AVX kernel for small matrices, BLAS for large ones.
- * Below this threshold, BLAS thread pool overhead > compute time. */
-/* AVX2 microkernel threshold: very small matrices always use it. */
 #define SMALL_GEMM_THRESHOLD (64 * 64 * 64)
 
-/* Inference batch threshold: also use AVX2 when M is small (batch ≤ 128) and
- * the weight footprint (N*K) fits in L2 cache (~256KB = 65536 floats).
- * Avoids OpenBLAS OpenMP thread-wake overhead for typical MLP inference shapes
- * (e.g. batch=64, 784→128 hits OpenBLAS OpenMP but AVX2 is 3× faster here). */
-/* Inference shapes: M≤128 (small batch), N×K ≤ 110K floats (weight fits in L2).
- * Covers MLP: batch=64, 784→128 (N*K=100352) and 128→10 (N*K=1280).
- * Excludes conv2d: M=16 but N*K=194400 stays on OpenBLAS. */
 #define INFERENCE_BATCH_THRESHOLD 128
 #define INFERENCE_WEIGHT_THRESHOLD 110000
 
-/* ── GEMM tile auto-tuning ──────────────────────────────────────────────
- * The packed 6×16 kernel's MC/KC/NC blocking was fixed at compile time.
- * With CML_AUTOTUNE=1 the first call for a (M,N,K) shape class measures a
- * small candidate set and caches the winner in ~/.cml/autotune.json keyed
- * by shape and CPU model, so the cost is paid once per machine. */
 #if defined(__AVX2__) || defined(__AVX__)
 #ifdef __FMA__
 
 #define AT_MAX_ENTRIES 64
+#define AT_MAX_MC 240
+#define AT_MAX_KC 512
+#define AT_MAX_NC 4096
 
 typedef struct {
     int M, N, K;
@@ -776,10 +707,12 @@ static void autotune_load(void) {
     FILE* f = fopen(path, "r");
     if (!f)
         return;
-    /* flat line format: M N K mc kc nc - one entry per line */
     int m, n, k, mc, kc, nc;
     while (g_at_count < AT_MAX_ENTRIES &&
            fscanf(f, "%d %d %d %d %d %d", &m, &n, &k, &mc, &kc, &nc) == 6) {
+        if (mc <= 0 || mc > AT_MAX_MC || mc % PACKED_MR || kc <= 0 || kc > AT_MAX_KC || nc <= 0 ||
+            nc > AT_MAX_NC || nc % PACKED_NR)
+            continue;
         g_at_cache[g_at_count++] = (AutotuneEntry){m, n, k, mc, kc, nc};
     }
     fclose(f);
@@ -817,16 +750,20 @@ static void autotune_save(int M, int N, int K, int mc, int kc, int nc) {
  * @return (bool)
  */
 static bool autotune_lookup(int M, int N, int K, int* mc, int* kc, int* nc) {
+    bool hit = false;
+    pthread_mutex_lock(&g_at_lock);
     autotune_load();
     for (int i = 0; i < g_at_count; i++) {
         if (g_at_cache[i].M == M && g_at_cache[i].N == N && g_at_cache[i].K == K) {
             *mc = g_at_cache[i].mc;
             *kc = g_at_cache[i].kc;
             *nc = g_at_cache[i].nc;
-            return true;
+            hit = true;
+            break;
         }
     }
-    return false;
+    pthread_mutex_unlock(&g_at_lock);
+    return hit;
 }
 
 /**
@@ -853,7 +790,7 @@ static void autotune_run(const float* A, const float* B, float* C, int M, int N,
     struct {
         int mc, kc, nc;
     } cands[] = {
-        {PACKED_MC, PACKED_KC, PACKED_NC}, /* compile-time default   */
+        {PACKED_MC, PACKED_KC, PACKED_NC},
         {60, 128, 1024},
         {240, 256, 4096},
         {120, 512, 2048},
@@ -888,8 +825,8 @@ static void autotune_run(const float* A, const float* B, float* C, int M, int N,
              *out_nc, best_t);
 }
 
-#endif /* __FMA__ */
-#endif /* __AVX2__ || __AVX__ */
+#endif
+#endif
 
 /**
  * Row-major single-precision GEMM C = alpha*A*B + beta*C. Routes small/medium
@@ -919,8 +856,6 @@ int cml_blas_sgemm(CMLBlasContext* ctx, const float* A, const float* B, float* C
         return -1;
     }
 
-    /* Small matrix fast path: AVX2 microkernel beats both LP64 and ILP64 BLAS
-     * for matrices small enough to avoid fork-join overhead. */
 #if defined(__AVX2__) || defined(__AVX__)
     {
         long long flops = (long long)M * N * K;
@@ -932,47 +867,59 @@ int cml_blas_sgemm(CMLBlasContext* ctx, const float* A, const float* B, float* C
             return 0;
         }
 #ifdef __FMA__
-        /* Medium-matrix path: packed 6×16 kernel.
-         * For ILP64: only use when both flops are small AND N fits in one NC-panel
-         * (N > PACKED_NC means ILP64's multi-threading beats the single-threaded
-         * packed kernel even at small flops - e.g. im2col GEMM M=16, N=7200, K=27).
-         * Without ILP64: always use packed (far better than LP64 OpenBLAS-OpenMP). */
         bool use_packed = !ctx->is_ilp64 || (flops < MEDIUM_GEMM_THRESHOLD && N <= PACKED_NC);
         if (use_packed) {
+            static int at_checked = -1;
+            if (at_checked < 0)
+                at_checked = getenv("CML_AUTOTUNE") != NULL ? 1 : 0;
+            int max_mc   = at_checked ? AT_MAX_MC : PACKED_MC;
+            int max_kc   = at_checked ? AT_MAX_KC : PACKED_KC;
+            int max_nc   = at_checked ? AT_MAX_NC : PACKED_NC;
             int nc_alloc = ((N + PACKED_NR - 1) / PACKED_NR) * PACKED_NR;
-            if (nc_alloc > PACKED_NC)
-                nc_alloc = PACKED_NC;
-            size_t need_a = (size_t)PACKED_MC * PACKED_KC * sizeof(float);
-            size_t need_b = (size_t)nc_alloc * PACKED_KC * sizeof(float);
-            /* Grow context-resident buffers lazily - amortises alloc across calls */
-            if (ctx->pack_a_size < need_a) {
-                cml_aligned_free(ctx->pack_a_buf);
-                ctx->pack_a_buf  = (float*)cml_aligned_alloc(need_a, 32);
-                ctx->pack_a_size = ctx->pack_a_buf ? need_a : 0;
-            }
-            if (ctx->pack_b_size < need_b) {
-                cml_aligned_free(ctx->pack_b_buf);
-                ctx->pack_b_buf  = (float*)cml_aligned_alloc(need_b, 32);
-                ctx->pack_b_size = ctx->pack_b_buf ? need_b : 0;
-            }
-            if (ctx->pack_a_buf && ctx->pack_b_buf) {
-                int mc = PACKED_MC, kc = PACKED_KC, nc = PACKED_NC;
-                static int at_checked = -1; /* -1 unknown, 0 off, 1 on */
-                if (at_checked < 0)
-                    at_checked = getenv("CML_AUTOTUNE") != NULL ? 1 : 0;
-                if (at_checked && !autotune_lookup(M, N, K, &mc, &kc, &nc)) {
-                    /* tune on the caller's buffers; C is scratch here */
-                    autotune_run(A, B, C, M, N, K, alpha, beta, ctx->pack_a_buf, ctx->pack_b_buf,
-                                 &mc, &kc, &nc);
+            if (nc_alloc > max_nc)
+                nc_alloc = max_nc;
+            size_t need_a = (size_t)max_mc * max_kc * sizeof(float);
+            size_t need_b = (size_t)nc_alloc * max_kc * sizeof(float);
+            bool shared   = pthread_mutex_trylock(&g_pack_lock) == 0;
+            float* pa     = NULL;
+            float* pb     = NULL;
+            if (shared) {
+                if (ctx->pack_a_size < need_a) {
+                    cml_aligned_free(ctx->pack_a_buf);
+                    ctx->pack_a_buf  = (float*)cml_aligned_alloc(need_a, 32);
+                    ctx->pack_a_size = ctx->pack_a_buf ? need_a : 0;
                 }
-                sgemm_packed_avx(A, B, C, M, N, K, alpha, beta, ctx->pack_a_buf, ctx->pack_b_buf,
-                                 mc, kc, nc);
-                return 0;
+                if (ctx->pack_b_size < need_b) {
+                    cml_aligned_free(ctx->pack_b_buf);
+                    ctx->pack_b_buf  = (float*)cml_aligned_alloc(need_b, 32);
+                    ctx->pack_b_size = ctx->pack_b_buf ? need_b : 0;
+                }
+                pa = ctx->pack_a_buf;
+                pb = ctx->pack_b_buf;
+            } else {
+                pa = (float*)cml_aligned_alloc(need_a, 32);
+                pb = (float*)cml_aligned_alloc(need_b, 32);
             }
+            if (pa && pb) {
+                int mc = PACKED_MC, kc = PACKED_KC, nc = PACKED_NC;
+                if (at_checked && beta == 0.0f && !autotune_lookup(M, N, K, &mc, &kc, &nc)) {
+                    autotune_run(A, B, C, M, N, K, alpha, beta, pa, pb, &mc, &kc, &nc);
+                }
+                sgemm_packed_avx(A, B, C, M, N, K, alpha, beta, pa, pb, mc, kc, nc);
+            }
+            bool ran = pa && pb;
+            if (shared) {
+                pthread_mutex_unlock(&g_pack_lock);
+            } else {
+                cml_aligned_free(pa);
+                cml_aligned_free(pb);
+            }
+            if (ran)
+                return 0;
         }
-#endif /* __FMA__ */
+#endif
     }
-#endif /* __AVX2__ || __AVX__ */
+#endif
 
     if (ctx->is_ilp64 && ctx->ilp64_sgemm) {
         int64_t ord = CML_BLAS_ROW_MAJOR, nt = CML_BLAS_NO_TRANS;
@@ -994,9 +941,7 @@ int cml_blas_sgemm(CMLBlasContext* ctx, const float* A, const float* B, float* C
 }
 
 /**
- * f64 GEMM: straight cblas_dgemm, row-major no-transpose. The f32 packing
- * fast paths do not apply (they are float-only microkernels); dgemm itself is
- * compute-bound enough that BLAS threading wins at every size we see.
+ * f64 GEMM via cblas_dgemm, row-major, no transpose.
  * @param ctx (CMLBlasContext*)
  * @param A (const double*)
  * @param B (const double*)
@@ -1015,7 +960,7 @@ int cml_blas_dgemm(CMLBlasContext* ctx, const double* A, const double* B, double
     if (!ctx || !ctx->initialized || !A || !B || !C || M <= 0 || N <= 0 || K <= 0)
         return -1;
     if (!ctx->cblas_dgemm)
-        return -1; /* ILP64 scipy_openblas64 build: no dgemm loaded */
+        return -1;
     ctx->cblas_dgemm(CML_BLAS_ROW_MAJOR, CML_BLAS_NO_TRANS, CML_BLAS_NO_TRANS, M, N, K, alpha, A, K,
                      B, N, beta, C, N);
     return 0;
@@ -1045,15 +990,6 @@ int cml_blas_sgemm_ex(CMLBlasContext* ctx, const float* A, const float* B, float
         return -1;
 
 #if defined(__AVX2__) || defined(__AVX__)
-    /* Small/thin-GEMM fast path (mirrors cml_blas_sgemm). Threaded BLAS pays a
-     * fork-join barrier per call that dwarfs the compute for small matrices -
-     * most painfully the im2col conv GEMM A[M,K] @ B[N,K]^T (e.g.
-     * [7200,27] @ [27,16]^T), which spends ~25ms in OpenBLAS exec_blas thread
-     * barriers versus microseconds single-threaded. cml_blas_sgemm has the
-     * single-threaded AVX/packed micro-kernels but only accepts row-major NN,
-     * so materialise any transposed operand into scratch and delegate. The
-     * transposed operand is bounded by the flops threshold, so the reorg is
-     * cheap relative to the barrier it avoids. */
     {
 #ifdef __FMA__
         const long long ex_fast_thresh = MEDIUM_GEMM_THRESHOLD;
@@ -1067,7 +1003,7 @@ int cml_blas_sgemm_ex(CMLBlasContext* ctx, const float* A, const float* B, float
             float* a_scratch = NULL;
             float* b_scratch = NULL;
             bool ok          = true;
-            if (transA) { /* A is [K,M] row-major -> want [M,K] */
+            if (transA) {
                 a_scratch = (float*)cml_aligned_alloc((size_t)M * K * sizeof(float), 32);
                 if (a_scratch) {
                     simd_transpose_f32(A, a_scratch, K, M);
@@ -1075,7 +1011,7 @@ int cml_blas_sgemm_ex(CMLBlasContext* ctx, const float* A, const float* B, float
                 } else
                     ok = false;
             }
-            if (ok && transB) { /* B is [N,K] row-major -> want [K,N] */
+            if (ok && transB) {
                 b_scratch = (float*)cml_aligned_alloc((size_t)K * N * sizeof(float), 32);
                 if (b_scratch) {
                     simd_transpose_f32(B, b_scratch, N, K);
@@ -1095,7 +1031,7 @@ int cml_blas_sgemm_ex(CMLBlasContext* ctx, const float* A, const float* B, float
             }
         }
     }
-#endif /* __AVX2__ || __AVX__ */
+#endif
 
     int ta  = transA ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS;
     int tb  = transB ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS;
@@ -1159,9 +1095,9 @@ int cml_blas_sgemv(CMLBlasContext* ctx, const float* A, const float* x, float* y
     for (int i = 0; i < M; i++) {
         float sum = 0.0f;
         for (int j = 0; j < N; j++) {
-            sum += A[i * N + j] * x[j];
+            sum += A[(size_t)i * (size_t)N + (size_t)j] * x[j];
         }
-        y[i] = alpha * sum + beta * y[i];
+        y[i] = beta == 0.0f ? alpha * sum : alpha * sum + beta * y[i];
     }
     return 0;
 }

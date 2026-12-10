@@ -1,15 +1,3 @@
-/*
- * cml_allocator.c
- *
- * Extremely fast general-purpose allocator for C-ML.
- * - Thread-cached size-class segregated freelists (rpmalloc / tcmalloc inspiration, simplified).
- * - Slabs carved from backing (malloc for portability + simplicity; hot path is pure freelist).
- * - Low contention: hot alloc/free usually no locks.
- * - 16B alignment base. Larger requests get better alignment opportunistically.
- * - Direct path (mmap style via libc or aligned) for huge allocations.
- * Goal: beat or match system malloc in throughput + much lower latency variance for ML workloads.
- */
-
 #include "alloc/cml_allocator.h"
 
 #include <stdlib.h>
@@ -19,13 +7,8 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdatomic.h>
-#include <stdio.h> /* only for optional stats print, remove if want zero dep */
+#include <stdio.h>
 
-/* System backing allocator for internal slab/large acquisition only.
- * We must NEVER call our own cml_* here for bootstrapping the allocator itself.
- * On Windows there is no posix_memalign and _aligned_malloc'd memory must be
- * freed with _aligned_free, so every system_* allocation goes through the
- * aligned pair to keep alloc/free consistent. */
 #ifdef _WIN32
 #include <malloc.h>
 /**
@@ -50,7 +33,7 @@ static inline void system_free(void* p) { _aligned_free(p); }
 static inline int system_posix_memalign(void** memptr, size_t alignment, size_t size) {
     void* q = _aligned_malloc(size ? size : 1, alignment);
     *memptr = q;
-    return q ? 0 : 12; /* 12 == ENOMEM */
+    return q ? 0 : 12;
 }
 #else
 /**
@@ -77,22 +60,19 @@ static inline int system_posix_memalign(void** memptr, size_t alignment, size_t 
 }
 #endif
 
-/* Tunables for "fast as fuck" */
-#define CML_SLAB_SIZE (256 * 1024) /* 256 KiB slabs - sweet spot for cache + TLB */
-#define CML_MAX_LOCAL_CACHE 64 /* max free objects kept per class in TLS before flushing batch */
-#define CML_LARGE_THRESHOLD (128 * 1024) /* >=128KiB: direct path */
+#define CML_SLAB_SIZE (256 * 1024)
+#define CML_MAX_LOCAL_CACHE 64
+#define CML_LARGE_THRESHOLD (128 * 1024)
 #define CML_MIN_ALIGN 16
-#define CML_HEADER_SIZE 16 /* 16B header => good default alignment for returned ptrs */
+#define CML_HEADER_SIZE 16
 
 _Static_assert(CML_HEADER_SIZE >= 16 && (CML_HEADER_SIZE % 16) == 0,
                "header must preserve alignment");
 
-/* Per-allocation header. Lives immediately before user pointer.
- * size is size_t so large tensors / buffers well beyond 4 GiB are representable. */
 typedef struct {
-    size_t size;        /* requested user bytes */
-    uint16_t class_idx; /* which size class (0xffff for large/direct) */
-    uint16_t magic;     /* 0xC4A1 for sanity */
+    size_t size;
+    uint16_t class_idx;
+    uint16_t magic;
 } AllocHeader;
 
 _Static_assert(sizeof(AllocHeader) <= CML_HEADER_SIZE, "AllocHeader must fit in CML_HEADER_SIZE");
@@ -117,20 +97,15 @@ static inline AllocHeader* header_from_user(void* user) {
  */
 static inline void* user_from_header(AllocHeader* h) { return (char*)h + CML_HEADER_SIZE; }
 
-/* Stats (best effort, not perfectly accurate under races) */
 static _Atomic size_t g_total_allocated_bytes = 0;
 static _Atomic size_t g_peak_allocated_bytes  = 0;
 static _Atomic size_t g_alloc_count           = 0;
 
-/* Fault injection: -1 = disabled, >=0 = fail after this many more allocs */
 static _Atomic long g_fault_countdown = -1;
-/* Monotonic allocation index (for pinpointing the failing site) */
-static _Atomic long g_alloc_index = 0;
+static _Atomic long g_alloc_index     = 0;
 
 /**
- * Consume one fault-injection tick: true when this allocation must fail (the countdown then
- * disarms itself), false otherwise. Shared by the pooled and passthrough allocators so
- * allocation-failure tests behave identically under ASAN.
+ * Consume one fault-injection tick; true when this allocation must fail.
  * @return (bool)
  */
 static bool fault_hit(void) {
@@ -169,12 +144,9 @@ static void stats_on_free(size_t size) {
     atomic_fetch_sub_explicit(&g_total_allocated_bytes, size, memory_order_relaxed);
 }
 
-/** Build with -DCML_ALLOC_PASSTHROUGH=ON (alongside ENABLE_SANITIZERS) to route every allocation
- *  straight to the system allocator. The pool hands out blocks from its own arenas, so a heap
- *  tool sees one giant valid mapping and cannot tell a use-after-free or an overflow from
- *  ordinary traffic; with this on, AddressSanitizer sees each allocation individually and
- *  reports the write that actually caused it. Diagnostics only: the pool is what makes per-node
- *  allocation cheap. */
+/**
+ * CML_ALLOC_PASSTHROUGH routes every allocation to the system allocator so ASAN sees each block.
+ */
 #if defined(CML_ALLOC_PASSTHROUGH) && CML_ALLOC_PASSTHROUGH
 #ifdef __APPLE__
 #include <malloc/malloc.h>
@@ -280,33 +252,13 @@ void cml_aligned_free(void* p) { cml_free(p); }
 void cml_allocator_flush_thread_cache(void) {}
 #else
 
-/* ---------------- Size classes ----------------
- * We use a compact table of increasing sizes. Good balance of internal fragmentation vs #classes.
- * Classes chosen so small objects (common for structs, nodes, small temps) have tight fits.
- */
 static const size_t SIZE_CLASSES[] = {
-    /* 0-15: 16B granularity for tiny */
-    16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256,
-    /* 16-23: 32B steps */
-    288, 320, 352, 384, 416, 448, 480, 512,
-    /* 24-29: 64B steps */
-    576, 640, 704, 768, 832, 896,
-    /* 30-33: 128B steps */
-    1024, 1152, 1280, 1408,
-    /* 34-37: 256B steps */
-    1536, 1792, 2048, 2304,
-    /* 38-41: 512B steps */
-    2560, 3072, 3584, 4096,
-    /* 42-45: 1KiB steps up to 8KiB */
-    4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192,
-    /* 50-53: 2KiB steps */
-    9216, 10240, 11264, 12288,
-    /* 54-57: 4KiB steps to 24KiB */
-    14336, 16384, 18432, 20480, 22528, 24576,
-    /* 60-62: bigger for "medium" */
-    28672, 32768, 40960,
-    /* last few before large threshold */
-    49152, 65536, 98304};
+    16,    32,    48,    64,    80,    96,    112,   128,   144,   160,   176,
+    192,   208,   224,   240,   256,   288,   320,   352,   384,   416,   448,
+    480,   512,   576,   640,   704,   768,   832,   896,   1024,  1152,  1280,
+    1408,  1536,  1792,  2048,  2304,  2560,  3072,  3584,  4096,  4608,  5120,
+    5632,  6144,  6656,  7168,  7680,  8192,  9216,  10240, 11264, 12288, 14336,
+    16384, 18432, 20480, 22528, 24576, 28672, 32768, 40960, 49152, 65536, 98304};
 #define NUM_SIZE_CLASSES (sizeof(SIZE_CLASSES) / sizeof(SIZE_CLASSES[0]))
 
 /**
@@ -318,13 +270,11 @@ static const size_t SIZE_CLASSES[] = {
 static inline int size_to_class(size_t size) {
     if (size <= SIZE_CLASSES[0])
         return 0;
-    /* Linear scan is fine: NUM_SIZE_CLASSES ~ 65, called only on slow paths or first alloc per
-     * size. */
     for (size_t i = 0; i < NUM_SIZE_CLASSES; ++i) {
         if (size <= SIZE_CLASSES[i])
             return i;
     }
-    return -1; /* large */
+    return -1;
 }
 
 /**
@@ -338,44 +288,31 @@ static inline size_t class_to_size(int cls) {
     return SIZE_CLASSES[cls];
 }
 
-/* ---------------- Slab + block structures ---------------- */
-
 typedef struct FreeNode {
     struct FreeNode* next;
 } FreeNode;
 
 typedef struct Slab {
     struct Slab* next;
-    void* system_base; /* original pointer from system_malloc; used for system_free */
+    void* system_base;
     uint32_t class_idx;
     uint32_t num_blocks;
     uint32_t used_blocks;
-    /* Without this pad the fields above total 28 bytes, so data[] -- and hence
-     * every AllocHeader and every user pointer carved from the slab -- landed
-     * on a 4-mod-8 address. That is undefined behaviour on the header's size_t
-     * and silently broke the alignment guarantee callers expect for double and
-     * for SIMD loads. Every size class is a multiple of 16, so a 32-byte slab
-     * header keeps every block 16-aligned. */
     uint32_t _pad;
-    char data[]; /* flexible: the carved blocks start here */
+    char data[];
 } Slab;
 
 _Static_assert(offsetof(Slab, data) % 16 == 0, "slab payload must start 16-byte aligned");
 
-/* Track live slabs so we can eventually system_free their original base.
- * Currently slabs are process-lifetime (standard for this style of allocator),
- * but we must not lose the system_malloc pointer after alignment. */
 static pthread_mutex_t g_slab_list_lock = PTHREAD_MUTEX_INITIALIZER;
 static Slab* g_slab_list                = NULL;
 
-/* One central freelist + mutex per size class */
 typedef struct {
     pthread_mutex_t lock;
     FreeNode* head;
-    size_t total_slabs; /* approx */
+    size_t total_slabs;
 } CentralBin;
 
-/* Thread-local cache */
 typedef struct {
     FreeNode* heads[NUM_SIZE_CLASSES];
     uint16_t counts[NUM_SIZE_CLASSES];
@@ -383,10 +320,8 @@ typedef struct {
 } ThreadCache;
 
 static CentralBin g_central[NUM_SIZE_CLASSES];
-static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool g_initialized          = false;
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 
-/* Thread local */
 static __thread ThreadCache tl_cache = {0};
 
 /**
@@ -404,13 +339,24 @@ static Slab* carve_new_slab(int cls);
 static void refill_from_central(int cls);
 static void flush_local_to_central(int cls, int keep);
 
-/* ---------------- Initialization ---------------- */
+static pthread_key_t g_tl_flush_key;
+
+/**
+ * Thread-exit destructor: return the exiting thread's cached blocks to the central bins.
+ * @param unused void*
+ * @return (void)
+ */
+static void tl_cache_thread_exit(void* unused) {
+    (void)unused;
+    cml_allocator_flush_thread_cache();
+}
 
 /**
  * Initialize every central bin's mutex and empty its freelist; run once at startup.
  * @return (void)
  */
 static void init_central_bins(void) {
+    pthread_key_create(&g_tl_flush_key, tl_cache_thread_exit);
     for (size_t i = 0; i < NUM_SIZE_CLASSES; ++i) {
         pthread_mutex_init(&g_central[i].lock, NULL);
         g_central[i].head        = NULL;
@@ -419,38 +365,26 @@ static void init_central_bins(void) {
 }
 
 /**
- * Idempotent one-time init of the central bins, serialized by g_init_lock.
+ * Idempotent one-time init of the central bins, serialized by pthread_once.
  * @return (void)
  */
-static void init_once(void) {
-    pthread_mutex_lock(&g_init_lock);
-    if (!g_initialized) {
-        init_central_bins();
-        g_initialized = true;
-    }
-    pthread_mutex_unlock(&g_init_lock);
-}
+static void init_once(void) { pthread_once(&g_init_once, init_central_bins); }
 
 /**
  * Ensure the global bins and this thread's TLS cache are initialized before use.
  * @return (void)
  */
 static inline void ensure_init(void) {
-    if (!g_initialized) {
-        init_once();
-    }
+    init_once();
     if (!tl_cache.initialized) {
         memset(&tl_cache, 0, sizeof(tl_cache));
         tl_cache.initialized = true;
+        pthread_setspecific(g_tl_flush_key, &tl_cache);
     }
 }
 
-/* ---------------- Slab carving ---------------- */
-
 /**
- * Carve a fresh CML_SLAB_SIZE slab for class `cls` from the system allocator, thread the
- * carved blocks onto the class's central freelist, and register the slab so its original
- * system_base is never lost (slabs are process-lifetime today). Returns NULL on OOM.
+ * Carve a new slab for class @p cls onto its central freelist and register it; NULL on OOM.
  * @param cls (int)
  * @return (Slab*)
  */
@@ -459,34 +393,27 @@ static Slab* carve_new_slab(int cls) {
     if (bin_size == 0)
         return NULL;
 
-    /* We allocate the slab header + data region with libc malloc.
-     * This cost is amortized over hundreds of objects per slab.
-     */
     size_t usable     = CML_SLAB_SIZE - sizeof(Slab);
     size_t num_blocks = usable / (CML_HEADER_SIZE + bin_size);
     if (num_blocks < 1) {
-        /* Extremely large class inside "small" path - fall back */
         num_blocks = 1;
     }
 
     size_t alloc_sz = sizeof(Slab) + num_blocks * (CML_HEADER_SIZE + bin_size);
-    /* Align the slab allocation a bit; keep the original system pointer so we can free it. */
-    void* raw = system_malloc(alloc_sz + 64);
+    void* raw       = system_malloc(alloc_sz + 64);
     if (!raw)
         return NULL;
 
-    /* Align start of Slab structure for cleanliness */
     uintptr_t base         = (uintptr_t)raw;
     uintptr_t aligned_base = (base + 63) & ~(uintptr_t)63;
     Slab* slab             = (Slab*)aligned_base;
 
     slab->next        = NULL;
-    slab->system_base = raw; /* MUST retain: system_free(raw), not system_free(slab) */
+    slab->system_base = raw;
     slab->class_idx   = (uint32_t)cls;
     slab->num_blocks  = (uint32_t)num_blocks;
     slab->used_blocks = 0;
 
-    /* Build intrusive free list for this slab directly into the central for this class */
     char* p         = (char*)slab->data;
     FreeNode* first = NULL;
     FreeNode* prev  = NULL;
@@ -509,7 +436,6 @@ static Slab* carve_new_slab(int cls) {
         p += CML_HEADER_SIZE + bin_size;
     }
 
-    /* Insert the whole chain into central under caller lock (or we can do it here) */
     if (first) {
         pthread_mutex_lock(&g_central[cls].lock);
         prev->next          = g_central[cls].head;
@@ -518,7 +444,6 @@ static Slab* carve_new_slab(int cls) {
         pthread_mutex_unlock(&g_central[cls].lock);
     }
 
-    /* Register slab so its system_base is never lost (process-lifetime today). */
     pthread_mutex_lock(&g_slab_list_lock);
     slab->next  = g_slab_list;
     g_slab_list = slab;
@@ -527,8 +452,6 @@ static Slab* carve_new_slab(int cls) {
     return slab;
 }
 
-/* ---------------- Refill / flush ---------------- */
-
 /**
  * Move a batch of free blocks from the class's central freelist into this thread's cache,
  * taking the central lock only for the splice.
@@ -536,8 +459,7 @@ static Slab* carve_new_slab(int cls) {
  * @return (void)
  */
 static void refill_from_central(int cls) {
-    /* Steal a batch from central into thread local */
-    const int want   = 32; /* batch size */
+    const int want   = 32;
     FreeNode* stolen = NULL;
     int got          = 0;
 
@@ -546,7 +468,6 @@ static void refill_from_central(int cls) {
     FreeNode* prev = NULL;
     while (cur && got < want) {
         FreeNode* next = cur->next;
-        /* unlink */
         if (prev)
             prev->next = next;
         else
@@ -577,7 +498,19 @@ static void flush_local_to_central(int cls, int keep) {
     if (!list || cnt <= (uint16_t)keep)
         return;
 
-    /* Detach the excess tail */
+    if (keep <= 0) {
+        tl_cache.heads[cls]  = NULL;
+        tl_cache.counts[cls] = 0;
+        FreeNode* f          = list;
+        while (f->next)
+            f = f->next;
+        pthread_mutex_lock(&g_central[cls].lock);
+        f->next             = g_central[cls].head;
+        g_central[cls].head = list;
+        pthread_mutex_unlock(&g_central[cls].lock);
+        return;
+    }
+
     FreeNode* keep_head = list;
     FreeNode* tail      = list;
     int keep_cnt        = 0;
@@ -587,7 +520,6 @@ static void flush_local_to_central(int cls, int keep) {
             tail = tail->next;
     }
     if (!tail) {
-        /* nothing to flush */
         return;
     }
     FreeNode* flush_head = tail->next;
@@ -596,9 +528,7 @@ static void flush_local_to_central(int cls, int keep) {
     tl_cache.counts[cls] = (uint16_t)keep_cnt;
 
     if (flush_head) {
-        /* Append flush list to central */
         pthread_mutex_lock(&g_central[cls].lock);
-        /* Find end of flush list to splice */
         FreeNode* f = flush_head;
         while (f->next)
             f = f->next;
@@ -608,12 +538,9 @@ static void flush_local_to_central(int cls, int keep) {
     }
 }
 
-/* ---------------- Allocation paths ---------------- */
-
 /**
- * Allocate one object of size class `cls` for a `user_size` request. Pops the thread-local
- * cache first (lockless fast path), else refills from central / carves a slab, and falls
- * back to a lone system_malloc block on OOM. Stamps the header and bumps stats.
+ * Allocate one object of class @p cls from the thread cache, central list, new slab, or system
+ * fallback.
  * @param cls (int)
  * @param user_size (size_t)
  * @return (void*)
@@ -621,7 +548,6 @@ static void flush_local_to_central(int cls, int keep) {
 static void* alloc_from_class(int cls, size_t user_size) {
     ensure_init();
 
-    /* Fast path: thread local */
     FreeNode* node = tl_cache.heads[cls];
     if (node) {
         tl_cache.heads[cls] = node->next;
@@ -635,21 +561,18 @@ static void* alloc_from_class(int cls, size_t user_size) {
         return user_from_header(hdr);
     }
 
-    /* Slow path: refill */
     if (tl_cache.counts[cls] == 0) {
         refill_from_central(cls);
     }
 
     node = tl_cache.heads[cls];
     if (!node) {
-        /* Still nothing: carve a new slab (this will also populate central) */
         (void)carve_new_slab(cls);
         refill_from_central(cls);
         node = tl_cache.heads[cls];
     }
 
     if (!node) {
-        /* OOM fallback: try libc directly for this bin size */
         size_t bin = class_to_size(cls);
         void* raw  = system_malloc(CML_HEADER_SIZE + bin);
         if (!raw)
@@ -658,6 +581,7 @@ static void* alloc_from_class(int cls, size_t user_size) {
         hdr->size        = user_size;
         hdr->class_idx   = (uint16_t)cls;
         hdr->magic       = ALLOC_MAGIC;
+        stats_on_alloc(user_size);
         return user_from_header(hdr);
     }
 
@@ -673,18 +597,12 @@ static void* alloc_from_class(int cls, size_t user_size) {
     return user_from_header(hdr);
 }
 
-/* Large-block cache. Large allocations otherwise hit the system allocator on
- * every alloc and free; ML workloads re-allocate the same big activation and
- * gradient buffers every step, so that round-trip is pure overhead. Keep a small
- * bounded LIFO of freed large blocks and reuse one whose backing is big enough
- * (but not wildly oversized, to limit waste). Overflow goes back to the system.
- * Entries stay reachable through this global, so they are not leaks at exit. */
 #define CML_LARGE_CACHE_MAX 64
 #define CML_LARGE_CACHE_BUDGET ((size_t)256 * 1024 * 1024)
 
 typedef struct {
-    void* raw;    /* header start, as returned by the system allocator */
-    size_t total; /* CML_HEADER_SIZE + requested bytes when it was cached */
+    void* raw;
+    size_t total;
 } LargeCacheEntry;
 
 static LargeCacheEntry g_large_cache[CML_LARGE_CACHE_MAX];
@@ -710,7 +628,7 @@ static void* large_cache_take(size_t need) {
     if (best >= 0) {
         found = g_large_cache[best].raw;
         g_large_cache_bytes -= g_large_cache[best].total;
-        g_large_cache[best] = g_large_cache[--g_large_cache_count]; /* swap-remove */
+        g_large_cache[best] = g_large_cache[--g_large_cache_count];
     }
     pthread_mutex_unlock(&g_large_cache_lock);
     return found;
@@ -746,12 +664,10 @@ static bool large_cache_put(void* raw, size_t total) {
  */
 static void* alloc_large(size_t size) {
     ensure_init();
-    /* Large: allocate with extra header using system backing (never our cml_*) */
+    if (size > SIZE_MAX - CML_HEADER_SIZE)
+        return NULL;
     size_t total = CML_HEADER_SIZE + size;
-    /* Reuse a cached block before touching the system allocator. A cached block
-     * is at least `total` bytes and keeps its original >=16B alignment. */
-    void* raw = large_cache_take(total);
-    /* Force good alignment for large data (64B) */
+    void* raw    = large_cache_take(total);
     if (!raw && system_posix_memalign(&raw, 64, total) != 0) {
         raw = system_malloc(total);
         if (!raw)
@@ -767,9 +683,7 @@ static void* alloc_large(size_t size) {
 }
 
 /**
- * Primary allocation entry point: 0 is treated as 1, requests >= CML_LARGE_THRESHOLD (or
- * beyond the largest size class) take the large/direct path, the rest go to a size class.
- * Also drives fault injection when armed. Returns NULL on failure.
+ * Allocate @p size bytes via a size class or the large path; NULL on failure.
  * @param size (size_t)
  * @return (void*)
  */
@@ -809,9 +723,7 @@ void* cml_calloc(size_t nmemb, size_t size) {
 }
 
 /**
- * Resize a block: NULL ptr acts as cml_malloc, size 0 frees and returns NULL. Shrinks in
- * place (no return to the freelist); grows by allocate-copy-free. Returns NULL and leaves
- * the original block intact on a foreign/corrupt header or allocation failure.
+ * Resize a block in place or by copy; NULL ptr allocates, size 0 frees, original kept on failure.
  * @param ptr (void*)
  * @param new_size (size_t)
  * @return (void*)
@@ -826,21 +738,16 @@ void* cml_realloc(void* ptr, size_t new_size) {
 
     AllocHeader* hdr = header_from_user(ptr);
     if (!hdr || hdr->magic != ALLOC_MAGIC) {
-        /* Not from us or corrupted. Fall back to libc behavior? */
-        /* For safety in mixed world we could abort or delegate, but assume all go through us. */
         return NULL;
     }
 
     size_t old_size = hdr->size;
     if (new_size <= old_size) {
-        /* Shrink: keep same block, just update header */
         hdr->size = new_size;
-        /* Note: we do not give memory back to freelist for shrink here (common & fast) */
         stats_on_free(old_size - new_size);
         return ptr;
     }
 
-    /* Grow: allocate new + copy */
     void* newp = cml_malloc(new_size);
     if (!newp)
         return NULL;
@@ -865,17 +772,15 @@ static void free_to_class(int cls, void* user_ptr, size_t user_size) {
     if (!hdr || hdr->magic != ALLOC_MAGIC)
         return;
 
-    /* Mark as freed for double-free detection (optional) */
     hdr->magic = 0xdead;
 
-    FreeNode* node      = (FreeNode*)user_ptr; /* user_ptr is exactly after header */
+    FreeNode* node      = (FreeNode*)user_ptr;
     node->next          = tl_cache.heads[cls];
     tl_cache.heads[cls] = node;
     tl_cache.counts[cls]++;
 
     stats_on_free(user_size);
 
-    /* If local cache is fat, flush some back to central (keeps memory bounded per thread) */
     if (tl_cache.counts[cls] > CML_MAX_LOCAL_CACHE) {
         flush_local_to_central(cls, CML_MAX_LOCAL_CACHE / 2);
     }
@@ -896,8 +801,6 @@ static void free_large(void* ptr) {
 
     stats_on_free(sz);
 
-    /* Offer the block to the cache for reuse; only truly free it when the cache
-     * is full. The raw header start is what the system allocator handed out. */
     if (!large_cache_put(hdr, CML_HEADER_SIZE + sz))
         system_free(hdr);
 }
@@ -914,7 +817,6 @@ void cml_free(void* ptr) {
 
     AllocHeader* hdr = header_from_user(ptr);
     if (!hdr || hdr->magic != ALLOC_MAGIC) {
-        /* Foreign pointer: ignore or optionally call system free. For purity we ignore. */
         return;
     }
 
@@ -945,9 +847,7 @@ char* cml_strdup(const char* s) {
 }
 
 /**
- * Allocate `size` bytes aligned to `alignment` (rounded up to a power of two, min
- * CML_MIN_ALIGN). Over-allocates and stores the offset back to the real block just before
- * the returned pointer; it MUST be released with cml_aligned_free, not cml_free.
+ * Allocate @p size bytes at a power-of-two alignment; release with cml_aligned_free.
  * @param size (size_t)
  * @param alignment (size_t)
  * @return (void*)
@@ -955,41 +855,34 @@ char* cml_strdup(const char* s) {
 void* cml_aligned_alloc(size_t size, size_t alignment) {
     if (alignment < CML_MIN_ALIGN)
         alignment = CML_MIN_ALIGN;
+    if (alignment > ((size_t)1 << (sizeof(size_t) * 8 - 2)))
+        return NULL;
     if ((alignment & (alignment - 1)) != 0) {
-        /* not power of 2: normalize */
         alignment--;
         alignment |= alignment >> 1;
         alignment |= alignment >> 2;
         alignment |= alignment >> 4;
         alignment |= alignment >> 8;
         alignment |= alignment >> 16;
+#if SIZE_MAX > 0xFFFFFFFFu
+        alignment |= alignment >> 32;
+#endif
         alignment++;
     }
 
-    /* We allocate extra space so we can store header + satisfy alignment */
     size_t header_and_pad = CML_HEADER_SIZE + alignment - 1;
-    void* raw             = cml_malloc(size + header_and_pad);
+    if (size > SIZE_MAX - header_and_pad)
+        return NULL;
+    void* raw = cml_malloc(size + header_and_pad);
     if (!raw)
         return NULL;
 
-    /* Find aligned user position after header */
     uintptr_t addr    = (uintptr_t)raw + CML_HEADER_SIZE;
     uintptr_t aligned = (addr + alignment - 1) & ~(alignment - 1);
 
-    /* We need to store the original base (raw) so free can find the header.
-     * To keep things simple we over-allocate in the header a "delta".
-     * For speed we store the delta to the real header start in the first bytes after padding.
-     * Simpler approach: use a slightly larger header area for aligned.
-     *
-     * For this impl we record the "backing header" by writing a small prefix right before the
-     * aligned user ptr. We will store at (aligned - 8) the distance back to our AllocHeader.
-     */
-    ptrdiff_t delta = (ptrdiff_t)(aligned - (uintptr_t)raw);
-    /* Store delta just before user data. We use 8 bytes for delta (fits in the alignment padding).
-     */
+    ptrdiff_t delta                                     = (ptrdiff_t)(aligned - (uintptr_t)raw);
     *((ptrdiff_t*)((char*)aligned - sizeof(ptrdiff_t))) = delta;
 
-    /* Return the aligned address. The header lives at (aligned - delta) */
     return (void*)aligned;
 }
 
@@ -1001,7 +894,6 @@ void* cml_aligned_alloc(size_t size, size_t alignment) {
 void cml_aligned_free(void* ptr) {
     if (!ptr)
         return;
-    /* Recover the original header using stored delta */
     ptrdiff_t delta = *((ptrdiff_t*)((char*)ptr - sizeof(ptrdiff_t)));
     void* real_user = (char*)ptr - delta;
     cml_free(real_user);
@@ -1022,7 +914,7 @@ void cml_allocator_flush_thread_cache(void) {
     }
 }
 
-#endif /* CML_ALLOC_PASSTHROUGH */
+#endif
 
 /**
  * Snapshot the best-effort allocator counters into any non-NULL out params (racy, not exact).

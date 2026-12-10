@@ -1,11 +1,11 @@
 #include "backend/usb_device.h"
 #include "core/logging.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include "core/dynlib.h"
 #include "alloc/cml_allocator.h"
 
-/* libusb descriptor structure (partial, matches libusb_device_descriptor layout) */
 #pragma pack(push, 1)
 typedef struct {
     uint8_t bLength;
@@ -25,19 +25,16 @@ typedef struct {
 } usb_device_descriptor_t;
 #pragma pack(pop)
 
-/* Known ML accelerator USB IDs */
 #define CORAL_VENDOR_1 0x1a6e
 #define CORAL_VENDOR_2 0x18d1
 #define CORAL_PRODUCT 0x089a
 #define NCS2_VENDOR 0x03e7
 #define NCS2_PRODUCT 0x2485
 
-/* Default bulk endpoints for ML accelerators */
 #define DEFAULT_ENDPOINT_IN 0x81
 #define DEFAULT_ENDPOINT_OUT 0x01
 #define DEFAULT_INTERFACE 0
 
-/* libusb function pointer types */
 typedef int (*libusb_init_fn)(void** ctx);
 typedef void (*libusb_exit_fn)(void* ctx);
 typedef ssize_t (*libusb_get_device_list_fn)(void* ctx, void*** list);
@@ -54,8 +51,8 @@ typedef uint8_t (*libusb_get_port_number_fn)(void* dev);
 typedef int (*libusb_get_string_descriptor_ascii_fn)(void* handle, uint8_t index, uint8_t* data,
                                                      int length);
 
-/* Loaded library and function pointers */
-static void* s_usb_lib = NULL;
+static void* s_usb_lib      = NULL;
+static void* s_usb_open_ctx = NULL;
 
 static libusb_init_fn fn_libusb_init                                               = NULL;
 static libusb_exit_fn fn_libusb_exit                                               = NULL;
@@ -206,7 +203,6 @@ int cml_usb_enumerate(CMLUSBDevice** devices, int* num_devices) {
         return -1;
     }
 
-    /* First pass: count matching devices */
     int matched = 0;
     for (ssize_t i = 0; i < count; i++) {
         usb_device_descriptor_t desc;
@@ -233,7 +229,6 @@ int cml_usb_enumerate(CMLUSBDevice** devices, int* num_devices) {
         return -1;
     }
 
-    /* Second pass: populate device structs */
     int idx = 0;
     for (ssize_t i = 0; i < count && idx < matched; i++) {
         usb_device_descriptor_t desc;
@@ -254,7 +249,6 @@ int cml_usb_enumerate(CMLUSBDevice** devices, int* num_devices) {
         d->endpoint_in   = DEFAULT_ENDPOINT_IN;
         d->endpoint_out  = DEFAULT_ENDPOINT_OUT;
 
-        /* Try to read product name and serial via a temporary handle */
         const char* known_name = identify_device(desc.idVendor, desc.idProduct);
         strncpy(d->product_name, known_name, sizeof(d->product_name) - 1);
 
@@ -320,22 +314,21 @@ int cml_usb_open(CMLUSBDevice* device) {
         s_usb_lib = lib;
     }
 
-    /*
-     * To open a specific device by vendor/product, we need to enumerate again
-     * and match on vid/pid plus bus/port to find the right libusb device object.
-     */
-    void* ctx = NULL;
-    int rc    = fn_libusb_init(&ctx);
-    if (rc < 0) {
-        LOG_ERROR("USB open: libusb_init failed (rc=%d)", rc);
-        return -1;
+    int rc = 0;
+    if (!s_usb_open_ctx) {
+        rc = fn_libusb_init(&s_usb_open_ctx);
+        if (rc < 0) {
+            s_usb_open_ctx = NULL;
+            LOG_ERROR("USB open: libusb_init failed (rc=%d)", rc);
+            return -1;
+        }
     }
+    void* ctx = s_usb_open_ctx;
 
     void** dev_list = NULL;
     ssize_t count   = fn_libusb_get_device_list(ctx, &dev_list);
     if (count < 0) {
         LOG_ERROR("USB open: libusb_get_device_list failed");
-        fn_libusb_exit(ctx);
         return -1;
     }
 
@@ -360,7 +353,6 @@ int cml_usb_open(CMLUSBDevice* device) {
         LOG_ERROR("USB open: device not found (vid=0x%04x, pid=0x%04x, bus=%d, port=%d)",
                   device->vendor_id, device->product_id, device->bus, device->port);
         fn_libusb_free_device_list(dev_list, 1);
-        fn_libusb_exit(ctx);
         return -1;
     }
 
@@ -369,7 +361,6 @@ int cml_usb_open(CMLUSBDevice* device) {
     if (rc != 0 || !handle) {
         LOG_ERROR("USB open: libusb_open failed (rc=%d)", rc);
         fn_libusb_free_device_list(dev_list, 1);
-        fn_libusb_exit(ctx);
         return -1;
     }
 
@@ -379,13 +370,10 @@ int cml_usb_open(CMLUSBDevice* device) {
                   device->interface_num);
         fn_libusb_close(handle);
         fn_libusb_free_device_list(dev_list, 1);
-        fn_libusb_exit(ctx);
         return -1;
     }
 
     fn_libusb_free_device_list(dev_list, 1);
-    /* Note: ctx is kept alive while device is open. In a full implementation,
-     * we would store ctx in the device struct for proper cleanup. */
 
     device->handle  = handle;
     device->is_open = true;
@@ -427,7 +415,7 @@ int cml_usb_send(CMLUSBDevice* device, const void* data, size_t size) {
         LOG_ERROR("USB send: device not open");
         return -1;
     }
-    if (!data || size == 0) {
+    if (!data || size == 0 || size > INT_MAX) {
         LOG_ERROR("USB send: invalid data or size");
         return -1;
     }
@@ -461,7 +449,7 @@ int cml_usb_recv(CMLUSBDevice* device, void* buffer, size_t size, int timeout_ms
         LOG_ERROR("USB recv: device not open");
         return -1;
     }
-    if (!buffer || size == 0) {
+    if (!buffer || size == 0 || size > INT_MAX) {
         LOG_ERROR("USB recv: invalid buffer or size");
         return -1;
     }

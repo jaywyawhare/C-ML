@@ -161,6 +161,7 @@ Profiler* profiler_create(void) {
     profiler->num_stats      = 0;
     profiler->stats_capacity = 0;
     profiler->stack_depth    = 0;
+    profiler->dropped_depth  = 0;
 
     return profiler;
 }
@@ -214,7 +215,6 @@ int profiler_start(Profiler* profiler, const char* name) {
     if (!profiler || !name || !profiler->enabled)
         return -1;
 
-    // Resize array if needed
     if (profiler->num_timers >= profiler->capacity) {
         int new_capacity   = profiler->capacity == 0 ? 8 : profiler->capacity * 2;
         Timer** new_timers = cml_realloc(profiler->timers, (size_t)new_capacity * sizeof(Timer*));
@@ -260,9 +260,7 @@ double profiler_stop(Profiler* profiler, int timer_id) {
 }
 
 /**
- * Print the aggregated scope table (when scopes were used) and/or the flat
- * per-timer table. The scope table is sorted by self (exclusive) time, since
- * that is what points at the real hot spot.
+ * Print the scope table sorted by self time and/or the flat per-timer table.
  * @param profiler (Profiler*)
  * @return (void)
  */
@@ -275,7 +273,6 @@ void profiler_print_report(Profiler* profiler) {
         for (int i = 0; i < profiler->num_stats; i++)
             sum_self += profiler->stats[i].self_ms;
 
-        /* Index array sorted by self_ms, descending (small N: insertion sort). */
         int order[profiler->num_stats];
         for (int i = 0; i < profiler->num_stats; i++)
             order[i] = i;
@@ -345,8 +342,6 @@ double profiler_get_total_time(Profiler* profiler, const char* name) {
     return total;
 }
 
-/* ---------------- Nestable aggregated scopes ---------------- */
-
 double cml_monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
@@ -382,20 +377,27 @@ static int profiler_stat_index(Profiler* profiler, const char* name) {
     if (!s->name)
         return -1;
     memcpy(s->name, name, len);
-    s->min_ms = 1e300; /* sentinel so the first call sets it */
+    s->min_ms = 1e300;
     return profiler->num_stats++;
 }
 
 int profiler_scope_begin(Profiler* profiler, const char* name) {
     if (!profiler || !name || !profiler->enabled)
         return -1;
+    if (profiler->dropped_depth > 0) {
+        profiler->dropped_depth++;
+        return -1;
+    }
     if (profiler->stack_depth >= CML_PROF_MAX_DEPTH) {
         LOG_WARNING("profiler: scope stack full (>%d), ignoring '%s'", CML_PROF_MAX_DEPTH, name);
+        profiler->dropped_depth++;
         return -1;
     }
     int si = profiler_stat_index(profiler, name);
-    if (si < 0)
+    if (si < 0) {
+        profiler->dropped_depth++;
         return -1;
+    }
 
     size_t bytes = 0, peak = 0, allocs = 0;
     cml_allocator_get_stats(&bytes, &peak, &allocs);
@@ -405,7 +407,7 @@ int profiler_scope_begin(Profiler* profiler, const char* name) {
     sc->child_ms       = 0.0;
     sc->alloc_at_start = allocs;
     sc->bytes_at_start = bytes;
-    sc->start_ms       = cml_monotonic_ms(); /* read the clock last so setup is not timed */
+    sc->start_ms       = cml_monotonic_ms();
     return 0;
 }
 
@@ -413,6 +415,10 @@ void profiler_scope_end(Profiler* profiler) {
     if (!profiler || !profiler->enabled)
         return;
     double end = cml_monotonic_ms();
+    if (profiler->dropped_depth > 0) {
+        profiler->dropped_depth--;
+        return;
+    }
     if (profiler->stack_depth <= 0) {
         LOG_WARNING("profiler: scope_end with no open scope");
         return;
@@ -422,9 +428,8 @@ void profiler_scope_end(Profiler* profiler) {
     double inclusive = end - sc->start_ms;
     double self      = inclusive - sc->child_ms;
     if (self < 0.0)
-        self = 0.0; /* clock jitter between parent and child reads */
+        self = 0.0;
 
-    /* This scope's inclusive time counts as child time for its parent. */
     if (profiler->stack_depth > 0)
         profiler->stack[profiler->stack_depth - 1].child_ms += inclusive;
 
@@ -475,16 +480,12 @@ int profiler_write_json(Profiler* profiler, const char* path) {
     return 0;
 }
 
-/* ---------------- Process-global default profiler ---------------- */
-
 static Profiler* g_default_profiler = NULL;
 
 Profiler* cml_profiler_default(void) {
     if (!g_default_profiler) {
         g_default_profiler = profiler_create();
         if (g_default_profiler) {
-            /* Off unless CML_PROFILE is set to something other than "0", so the
-             * CML_PROFILE_BEGIN/END macros are free in a normal build. */
             const char* env             = getenv("CML_PROFILE");
             g_default_profiler->enabled = env && env[0] && strcmp(env, "0") != 0;
         }

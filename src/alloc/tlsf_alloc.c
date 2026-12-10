@@ -1,21 +1,5 @@
-/*
- * TLSF (Two-Level Segregated Fit) memory allocator with timeline planning.
- *
- * O(1) alloc/free with bounded fragmentation. The two-level segregated free
- * list maps each free block into FL = floor(log2(size)) and SL = subdivision
- * within that power-of-two range.
- *
- * Memory layout: [Block Header | User Data] ... [Sentinel Header]
- * Block headers store prev_phys pointer and size (flag bits in 2 LSBs).
- * Free blocks store next_free/prev_free pointers in the user data area.
- *
- * Timeline planner uses greedy first-fit-by-offset to pack tensor lifetimes
- * into the smallest contiguous memory region.
- */
-
 #include "alloc/tlsf_alloc.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "alloc/cml_allocator.h"
@@ -43,10 +27,9 @@ static inline int tlsf_ffs(uint32_t x) {
 }
 
 #define BLOCK_HEADER_SIZE ((size_t)offsetof(TLSFBlock, next_free))
-#define MIN_USER_SIZE (sizeof(void*) * 2) /* Space for next_free + prev_free */
+#define MIN_USER_SIZE (sizeof(void*) * 2)
 #define MIN_BLOCK_TOTAL (BLOCK_HEADER_SIZE + MIN_USER_SIZE)
 
-/* Flags stored in the 2 LSBs of the size field */
 #define FLAG_FREE ((size_t)1)
 #define FLAG_PREVFREE ((size_t)2)
 #define FLAG_MASK (FLAG_FREE | FLAG_PREVFREE)
@@ -260,16 +243,13 @@ static void freelist_remove(CMLTLSFAllocator* a, TLSFBlock* block) {
 static TLSFBlock* try_split(CMLTLSFAllocator* a, TLSFBlock* block, size_t wanted) {
     size_t cur = block_get_size(block);
     if (cur < wanted + MIN_BLOCK_TOTAL) {
-        /* Not enough room for a remainder block */
         return NULL;
     }
 
     size_t remain_user = cur - wanted - BLOCK_HEADER_SIZE;
 
-    /* Shrink original */
     block_set_size(block, wanted);
 
-    /* Create remainder block right after */
     TLSFBlock* rest = block_next_phys(block);
     rest->prev_phys = block;
     rest->size      = 0;
@@ -277,7 +257,6 @@ static TLSFBlock* try_split(CMLTLSFAllocator* a, TLSFBlock* block, size_t wanted
     rest->next_free = NULL;
     rest->prev_free = NULL;
 
-    /* Fix up the block after 'rest' so its prev_phys points to rest */
     TLSFBlock* after = block_next_phys(rest);
     if (block_in_pool(a, after)) {
         after->prev_phys = rest;
@@ -354,10 +333,8 @@ static TLSFBlock* find_suitable(CMLTLSFAllocator* a, size_t size) {
     int fl, sl;
     mapping_search(size, &fl, &sl);
 
-    /* Try to find a block at [fl][sl] or a higher SL at the same FL */
     uint32_t sl_map = a->sl_bitmap[fl] & (~0U << sl);
     if (sl_map == 0) {
-        /* Nothing at this FL level; try higher FL */
         uint32_t fl_map = fl + 1 < TLSF_FL_INDEX_COUNT ? a->fl_bitmap & (~0U << (fl + 1)) : 0;
         if (fl_map == 0)
             return NULL;
@@ -369,7 +346,6 @@ static TLSFBlock* find_suitable(CMLTLSFAllocator* a, size_t size) {
     sl = tlsf_ffs(sl_map);
 
     TLSFBlock* block = a->blocks[fl][sl];
-    /* Walk the list to find one that actually fits */
     while (block && block_get_size(block) < size) {
         block = block->next_free;
     }
@@ -377,21 +353,18 @@ static TLSFBlock* find_suitable(CMLTLSFAllocator* a, size_t size) {
 }
 
 /**
- * Lay out a fresh pool: clear bitmaps and free lists, create one large free block spanning the
- * pool plus a zero-size used sentinel at the end, and insert the block. Returns -1 if the pool
- * is too small to hold a block and the sentinel.
+ * Lay out a fresh pool as one free block plus an end sentinel; returns -1 if the pool is too small.
  * @param a (CMLTLSFAllocator*)
  * @return (int)
  */
 static int init_pool(CMLTLSFAllocator* a) {
-    /* We need at least: one real block (header + min user) + sentinel (header only) */
+    a->pool_size &= ~(size_t)(TLSF_ALIGN - 1);
     if (a->pool_size < MIN_BLOCK_TOTAL + BLOCK_HEADER_SIZE) {
         return -1;
     }
 
     memset(a->pool, 0, a->pool_size);
 
-    /* Initialize bitmaps and free lists */
     a->fl_bitmap = 0;
     for (int i = 0; i < TLSF_FL_INDEX_COUNT; i++) {
         a->sl_bitmap[i] = 0;
@@ -400,10 +373,8 @@ static int init_pool(CMLTLSFAllocator* a) {
         }
     }
 
-    /* The sentinel takes BLOCK_HEADER_SIZE bytes at the end of the pool. */
     size_t user_size = a->pool_size - BLOCK_HEADER_SIZE - BLOCK_HEADER_SIZE;
 
-    /* First (and only) free block */
     TLSFBlock* first = (TLSFBlock*)a->pool;
     first->prev_phys = NULL;
     first->size      = 0;
@@ -411,17 +382,12 @@ static int init_pool(CMLTLSFAllocator* a) {
     first->next_free = NULL;
     first->prev_free = NULL;
 
-    /* Sentinel block: zero-size, marked used, sits right after the first block */
     TLSFBlock* sentinel = block_next_phys(first);
     sentinel->prev_phys = first;
-    sentinel->size      = 0; /* Zero size, used (FLAG_FREE not set) */
-    /* Mark sentinel as having a free previous block */
-    /* (will be updated properly by freelist_insert) */
+    sentinel->size      = 0;
 
-    /* Insert the first block into the free list */
     freelist_insert(a, first);
 
-    /* Mark sentinel's prev_free flag since first block is now free */
     block_set_prev_free(sentinel);
 
     return 0;
@@ -438,9 +404,6 @@ CMLTLSFAllocator* cml_tlsf_create(size_t pool_size) {
         return NULL;
     }
 
-    /* Allocate metadata and pool separately to avoid confusion with
-     * malloc's bookkeeping (the pool contains our own block headers
-     * which could alias malloc metadata if placed in the same allocation). */
     CMLTLSFAllocator* a = (CMLTLSFAllocator*)cml_calloc(1, sizeof(CMLTLSFAllocator));
     if (!a)
         return NULL;
@@ -478,8 +441,14 @@ CMLTLSFAllocator* cml_tlsf_create_with_pool(void* pool, size_t pool_size) {
     if (!a)
         return NULL;
 
-    a->pool      = pool;
-    a->pool_size = pool_size;
+    uintptr_t base    = (uintptr_t)pool;
+    uintptr_t aligned = align_up(base, TLSF_ALIGN);
+    if (aligned - base >= pool_size) {
+        cml_free(a);
+        return NULL;
+    }
+    a->pool      = (void*)aligned;
+    a->pool_size = pool_size - (size_t)(aligned - base);
     a->owns_pool = false;
 
     if (init_pool(a) != 0) {
@@ -506,18 +475,16 @@ void cml_tlsf_destroy(CMLTLSFAllocator* a) {
 }
 
 /**
- * O(1) allocation of at least `size` bytes (rounded to TLSF_ALIGN): find a fitting free block,
- * split off any excess, and return its user pointer. Returns NULL if size is 0 or the pool is
- * exhausted. Not thread-safe; the caller must serialize access to one allocator.
+ * Allocate at least size bytes in O(1); NULL if size is 0 or the pool is exhausted. Not
+ * thread-safe.
  * @param a (CMLTLSFAllocator*)
  * @param size (size_t)
  * @return (void*)
  */
 void* cml_tlsf_alloc(CMLTLSFAllocator* a, size_t size) {
-    if (!a || size == 0)
+    if (!a || size == 0 || size > a->pool_size)
         return NULL;
 
-    /* Round up and enforce minimum */
     size = align_up(size, TLSF_ALIGN);
     if (size < MIN_USER_SIZE)
         size = MIN_USER_SIZE;
@@ -528,13 +495,10 @@ void* cml_tlsf_alloc(CMLTLSFAllocator* a, size_t size) {
 
     freelist_remove(a, block);
 
-    /* Split off excess */
     TLSFBlock* rest = try_split(a, block, size);
     if (rest) {
-        /* rest is a new block, mark its prev (block) as used */
         block_set_prev_used(rest);
         freelist_insert(a, rest);
-        /* The block after rest needs to know rest is free */
         TLSFBlock* after_rest = block_next_phys(rest);
         if (block_in_pool(a, after_rest)) {
             block_set_prev_free(after_rest);
@@ -543,13 +507,11 @@ void* cml_tlsf_alloc(CMLTLSFAllocator* a, size_t size) {
 
     block_mark_used(block);
 
-    /* Next physical block: mark prev as used */
     TLSFBlock* next = block_next_phys(block);
     if (block_in_pool(a, next)) {
         block_set_prev_used(next);
     }
 
-    /* Stats */
     size_t alloc_sz = block_get_size(block);
     a->used_bytes += alloc_sz;
     if (a->used_bytes > a->peak_bytes)
@@ -560,19 +522,16 @@ void* cml_tlsf_alloc(CMLTLSFAllocator* a, size_t size) {
 }
 
 /**
- * Allocate `size` bytes whose user pointer is aligned to `alignment` (raised to a power of two,
- * at least TLSF_ALIGN). Over-allocates and carves a free gap block before the aligned block when
- * needed. Returns NULL on failure. Not thread-safe.
+ * Allocate size bytes aligned to alignment; NULL on failure. Not thread-safe.
  * @param a (CMLTLSFAllocator*)
  * @param size (size_t)
  * @param alignment (size_t)
  * @return (void*)
  */
 void* cml_tlsf_alloc_aligned(CMLTLSFAllocator* a, size_t size, size_t alignment) {
-    if (!a || size == 0)
+    if (!a || size == 0 || size > a->pool_size || alignment > a->pool_size)
         return NULL;
 
-    /* Ensure alignment is at least TLSF_ALIGN and a power of two */
     if (alignment < TLSF_ALIGN)
         alignment = TLSF_ALIGN;
     if ((alignment & (alignment - 1)) != 0) {
@@ -582,6 +541,9 @@ void* cml_tlsf_alloc_aligned(CMLTLSFAllocator* a, size_t size, size_t alignment)
         alignment |= alignment >> 4;
         alignment |= alignment >> 8;
         alignment |= alignment >> 16;
+#if SIZE_MAX > 0xFFFFFFFFu
+        alignment |= alignment >> 32;
+#endif
         alignment++;
     }
 
@@ -589,9 +551,6 @@ void* cml_tlsf_alloc_aligned(CMLTLSFAllocator* a, size_t size, size_t alignment)
     if (size < MIN_USER_SIZE)
         size = MIN_USER_SIZE;
 
-    /* Over-allocate to guarantee alignment.
-     * Worst case: we need (alignment - 1) extra bytes for alignment
-     * plus space for a gap block header. */
     size_t padded = size + alignment + MIN_BLOCK_TOTAL;
     padded        = align_up(padded, TLSF_ALIGN);
 
@@ -605,17 +564,13 @@ void* cml_tlsf_alloc_aligned(CMLTLSFAllocator* a, size_t size, size_t alignment)
     uintptr_t user_addr = (uintptr_t)user_ptr;
 
     if ((user_addr & (alignment - 1)) != 0) {
-        /* Need to align forward.
-         * Find the next aligned address that leaves enough room for a gap block. */
         uintptr_t base         = (uintptr_t)block;
         uintptr_t aligned_user = align_up(user_addr, alignment);
 
-        /* Make sure there's room for a gap block between block and aligned_user */
         while (aligned_user - base < MIN_BLOCK_TOTAL + BLOCK_HEADER_SIZE) {
             aligned_user += alignment;
         }
 
-        /* The aligned block header sits BLOCK_HEADER_SIZE before aligned_user */
         TLSFBlock* aligned_block = (TLSFBlock*)(aligned_user - BLOCK_HEADER_SIZE);
 
         size_t gap_bytes         = (uintptr_t)aligned_block - (uintptr_t)block;
@@ -623,25 +578,24 @@ void* cml_tlsf_alloc_aligned(CMLTLSFAllocator* a, size_t size, size_t alignment)
         size_t orig_size         = block_get_size(block);
         size_t aligned_user_size = orig_size - gap_bytes;
 
-        /* Set up the gap block (the original block shrinks) */
         block_set_size(block, gap_user);
 
-        /* Set up the aligned block */
         aligned_block->prev_phys = block;
         aligned_block->size      = 0;
         block_set_size(aligned_block, aligned_user_size);
         aligned_block->next_free = NULL;
         aligned_block->prev_free = NULL;
 
-        /* Insert the gap block back as free */
+        TLSFBlock* after_aligned = block_next_phys(aligned_block);
+        if (block_in_pool(a, after_aligned))
+            after_aligned->prev_phys = aligned_block;
+
         freelist_insert(a, block);
         block_set_prev_free(aligned_block);
 
         block = aligned_block;
-        /* Note: don't update after-block's prev_phys yet; try_split will handle it */
     }
 
-    /* Split off any excess at the end */
     TLSFBlock* rest = try_split(a, block, size);
     if (rest) {
         block_set_prev_used(rest);
@@ -680,26 +634,22 @@ void cml_tlsf_free(CMLTLSFAllocator* a, void* ptr) {
 
     TLSFBlock* block = user_to_block(ptr);
     if (block_is_free(block))
-        return; /* Double-free guard */
+        return;
 
     size_t freed = block_get_size(block);
 
     block_mark_free(block);
 
-    /* Tell the next physical block that we are now free */
     TLSFBlock* next = block_next_phys(block);
     if (block_in_pool(a, next)) {
         block_set_prev_free(next);
     }
 
-    /* Merge with adjacent free blocks */
     block = merge_next(a, block);
     block = merge_prev(a, block);
 
-    /* Insert the (possibly merged) block into the free list */
     freelist_insert(a, block);
 
-    /* Update the block after the merged region */
     next = block_next_phys(block);
     if (block_in_pool(a, next)) {
         block_set_prev_free(next);
@@ -710,9 +660,7 @@ void cml_tlsf_free(CMLTLSFAllocator* a, void* ptr) {
 }
 
 /**
- * Resize an allocation: NULL ptr acts as alloc, size 0 frees. Shrinks in place (splitting off
- * the tail), grows in place by absorbing a free next block when possible, else falls back to
- * allocate-copy-free. Returns NULL on failure, leaving the original block intact.
+ * Resize an allocation in place when possible, else allocate-copy-free; NULL on failure.
  * @param a (CMLTLSFAllocator*)
  * @param ptr (void*)
  * @param new_size (size_t)
@@ -728,6 +676,9 @@ void* cml_tlsf_realloc(CMLTLSFAllocator* a, void* ptr, size_t new_size) {
         return NULL;
     }
 
+    if (new_size > a->pool_size)
+        return NULL;
+
     TLSFBlock* block = user_to_block(ptr);
     size_t old_size  = block_get_size(block);
 
@@ -735,11 +686,11 @@ void* cml_tlsf_realloc(CMLTLSFAllocator* a, void* ptr, size_t new_size) {
     if (new_size < MIN_USER_SIZE)
         new_size = MIN_USER_SIZE;
 
-    /* Already big enough? */
     if (old_size >= new_size) {
         TLSFBlock* rest = try_split(a, block, new_size);
         if (rest) {
             block_set_prev_used(rest);
+            rest = merge_next(a, rest);
             freelist_insert(a, rest);
             TLSFBlock* after = block_next_phys(rest);
             if (block_in_pool(a, after)) {
@@ -750,7 +701,6 @@ void* cml_tlsf_realloc(CMLTLSFAllocator* a, void* ptr, size_t new_size) {
         return ptr;
     }
 
-    /* Try to expand into the next block if it is free */
     TLSFBlock* next = block_next_phys(block);
     if (block_in_pool(a, next) && block_is_free(next)) {
         size_t combined = old_size + BLOCK_HEADER_SIZE + block_get_size(next);
@@ -781,7 +731,6 @@ void* cml_tlsf_realloc(CMLTLSFAllocator* a, void* ptr, size_t new_size) {
         }
     }
 
-    /* Allocate new, copy, free old */
     void* new_ptr = cml_tlsf_alloc(a, new_size);
     if (!new_ptr)
         return NULL;
@@ -838,7 +787,6 @@ bool cml_tlsf_check(const CMLTLSFAllocator* a) {
     if (!a || !a->pool)
         return false;
 
-    /* Walk the physical block chain */
     TLSFBlock* block = (TLSFBlock*)a->pool;
     TLSFBlock* prev  = NULL;
 
@@ -848,13 +796,10 @@ bool cml_tlsf_check(const CMLTLSFAllocator* a) {
 
         size_t bsz = block_get_size(block);
 
-        /* Sentinel check: zero-size block that is not the first block */
         if (bsz == 0 && block != (TLSFBlock*)a->pool) {
-            /* This is the sentinel; it should be at the expected position */
             break;
         }
 
-        /* Consistency: if prev was free, block's FLAG_PREVFREE should be set */
         if (prev) {
             if (block_is_free(prev) != block_prev_is_free(block)) {
                 return false;
@@ -865,7 +810,6 @@ bool cml_tlsf_check(const CMLTLSFAllocator* a) {
         block = block_next_phys(block);
     }
 
-    /* Verify bitmap consistency */
     for (int fl = 0; fl < TLSF_FL_INDEX_COUNT; fl++) {
         bool fl_set = (a->fl_bitmap & (1U << fl)) != 0;
 
@@ -887,259 +831,4 @@ bool cml_tlsf_check(const CMLTLSFAllocator* a) {
     }
 
     return true;
-}
-
-/**
- * Create a timeline memory planner with room for `initial_capacity` records (defaulted to 16 if
- * non-positive). Returns NULL on OOM. Destroy with cml_timeline_planner_destroy.
- * @param initial_capacity (int)
- * @return (CMLTimelinePlanner*)
- */
-CMLTimelinePlanner* cml_timeline_planner_create(int initial_capacity) {
-    if (initial_capacity <= 0)
-        initial_capacity = 16;
-
-    CMLTimelinePlanner* p = (CMLTimelinePlanner*)cml_calloc(1, sizeof(CMLTimelinePlanner));
-    if (!p)
-        return NULL;
-
-    p->records =
-        (CMLTimelineRecord*)cml_calloc((size_t)initial_capacity, sizeof(CMLTimelineRecord));
-    if (!p->records) {
-        cml_free(p);
-        return NULL;
-    }
-
-    p->record_capacity = initial_capacity;
-    return p;
-}
-
-/**
- * Free a timeline planner and its record array. NULL-safe.
- * @param p (CMLTimelinePlanner*)
- * @return (void)
- */
-void cml_timeline_planner_destroy(CMLTimelinePlanner* p) {
-    if (!p)
-        return;
-    cml_free(p->records);
-    cml_free(p);
-}
-
-/**
- * Record a tensor's lifetime [alloc_time, free_time] and size (rounded to TLSF_ALIGN), growing
- * the record array as needed. Returns -1 on NULL planner, an inverted interval, or OOM.
- * @param p (CMLTimelinePlanner*)
- * @param tensor_id (int)
- * @param size (size_t)
- * @param alloc_time (int)
- * @param free_time (int)
- * @return (int)
- */
-int cml_timeline_planner_add(CMLTimelinePlanner* p, int tensor_id, size_t size, int alloc_time,
-                             int free_time) {
-    if (!p)
-        return -1;
-    if (alloc_time > free_time)
-        return -1;
-
-    if (p->num_records >= p->record_capacity) {
-        int new_cap            = p->record_capacity * 2;
-        CMLTimelineRecord* tmp = (CMLTimelineRecord*)cml_realloc(
-            p->records, (size_t)new_cap * sizeof(CMLTimelineRecord));
-        if (!tmp)
-            return -1;
-        p->records         = tmp;
-        p->record_capacity = new_cap;
-    }
-
-    CMLTimelineRecord* r = &p->records[p->num_records];
-    r->tensor_id         = tensor_id;
-    r->size              = align_up(size, TLSF_ALIGN);
-    r->offset            = 0;
-    r->alloc_time        = alloc_time;
-    r->free_time         = free_time;
-    p->num_records++;
-
-    if (free_time + 1 > p->num_steps)
-        p->num_steps = free_time + 1;
-
-    return 0;
-}
-
-/**
- * qsort comparator ordering records by alloc_time ascending, then by size descending.
- * @param a (const void*)
- * @param b (const void*)
- * @return (int)
- */
-static int timeline_cmp(const void* a, const void* b) {
-    const CMLTimelineRecord* ra = (const CMLTimelineRecord*)a;
-    const CMLTimelineRecord* rb = (const CMLTimelineRecord*)b;
-    if (ra->alloc_time != rb->alloc_time)
-        return ra->alloc_time - rb->alloc_time;
-    if (rb->size > ra->size)
-        return 1;
-    if (rb->size < ra->size)
-        return -1;
-    return 0;
-}
-
-/**
- * True if two records' lifetime intervals overlap (so they cannot share memory).
- * @param a (const CMLTimelineRecord*)
- * @param b (const CMLTimelineRecord*)
- * @return (bool)
- */
-static bool time_overlaps(const CMLTimelineRecord* a, const CMLTimelineRecord* b) {
-    return a->alloc_time <= b->free_time && b->alloc_time <= a->free_time;
-}
-
-/**
- * True if placing `rec` at `offset` would overlap `placed` both in time and in its byte range.
- * @param rec (const CMLTimelineRecord*)
- * @param offset (size_t)
- * @param placed (const CMLTimelineRecord*)
- * @return (bool)
- */
-static bool space_conflicts(const CMLTimelineRecord* rec, size_t offset,
-                            const CMLTimelineRecord* placed) {
-    if (!time_overlaps(rec, placed))
-        return false;
-    return offset < placed->offset + placed->size && placed->offset < offset + rec->size;
-}
-
-/**
- * Pack all recorded tensors into a single arena with greedy first-fit-by-offset: assign each
- * record the lowest offset that avoids space conflicts with already-placed records, then compute
- * total_required and peak_usage. Returns -1 if there is nothing to plan.
- * @param p (CMLTimelinePlanner*)
- * @return (int)
- */
-int cml_timeline_planner_solve(CMLTimelinePlanner* p) {
-    if (!p || p->num_records == 0)
-        return -1;
-
-    qsort(p->records, (size_t)p->num_records, sizeof(CMLTimelineRecord), timeline_cmp);
-
-    p->total_required = 0;
-
-    for (int i = 0; i < p->num_records; i++) {
-        CMLTimelineRecord* rec = &p->records[i];
-        size_t offset          = 0;
-        bool placed            = false;
-
-        while (!placed) {
-            bool conflict = false;
-            for (int j = 0; j < i; j++) {
-                if (space_conflicts(rec, offset, &p->records[j])) {
-                    size_t past = align_up(p->records[j].offset + p->records[j].size, TLSF_ALIGN);
-                    if (past > offset)
-                        offset = past;
-                    conflict = true;
-                    break;
-                }
-            }
-            if (!conflict)
-                placed = true;
-        }
-
-        rec->offset = offset;
-        size_t end  = offset + rec->size;
-        if (end > p->total_required)
-            p->total_required = end;
-    }
-
-    /* Compute peak concurrent usage */
-    p->peak_usage = 0;
-    for (int t = 0; t < p->num_steps; t++) {
-        size_t usage = 0;
-        for (int i = 0; i < p->num_records; i++) {
-            if (p->records[i].alloc_time <= t && p->records[i].free_time >= t) {
-                usage += p->records[i].size;
-            }
-        }
-        if (usage > p->peak_usage)
-            p->peak_usage = usage;
-    }
-
-    return 0;
-}
-
-/**
- * Find the planned record for a tensor id (including its solved offset), or NULL if absent.
- * The pointer aliases the planner's record array and is invalidated by further adds/solves.
- * @param p (const CMLTimelinePlanner*)
- * @param tensor_id (int)
- * @return (const CMLTimelineRecord*)
- */
-const CMLTimelineRecord* cml_timeline_planner_get(const CMLTimelinePlanner* p, int tensor_id) {
-    if (!p)
-        return NULL;
-    for (int i = 0; i < p->num_records; i++) {
-        if (p->records[i].tensor_id == tensor_id)
-            return &p->records[i];
-    }
-    return NULL;
-}
-
-/**
- * Total arena bytes the solved plan needs (valid after solve), or 0 if p is NULL.
- * @param p (const CMLTimelinePlanner*)
- * @return (size_t)
- */
-size_t cml_timeline_planner_total_memory(const CMLTimelinePlanner* p) {
-    return p ? p->total_required : 0;
-}
-
-/**
- * Peak concurrently-live bytes across the timeline (the lower bound the packing aims for), or 0
- * if p is NULL.
- * @param p (const CMLTimelinePlanner*)
- * @return (size_t)
- */
-size_t cml_timeline_planner_peak_usage(const CMLTimelinePlanner* p) {
-    return p ? p->peak_usage : 0;
-}
-
-/**
- * Print the plan to stdout: summary stats, a per-record table, and (for small timelines) an
- * ASCII occupancy chart. Diagnostic only; NULL-safe.
- * @param p (const CMLTimelinePlanner*)
- * @return (void)
- */
-void cml_timeline_planner_print(const CMLTimelinePlanner* p) {
-    if (!p) {
-        printf("Timeline planner: (null)\n");
-        return;
-    }
-
-    printf("Timeline Memory Plan\n");
-    printf("Records: %d, Steps: %d\n", p->num_records, p->num_steps);
-    printf("Total memory required: %zu bytes\n", p->total_required);
-    printf("Peak concurrent usage: %zu bytes\n", p->peak_usage);
-    printf("\n");
-
-    printf("  %-10s %-12s %-12s %-10s %-10s\n", "TensorID", "Size", "Offset", "Alloc", "Free");
-    printf("  %-10s %-12s %-12s %-10s %-10s\n", "--------", "----", "------", "-----", "----");
-
-    for (int i = 0; i < p->num_records; i++) {
-        const CMLTimelineRecord* r = &p->records[i];
-        printf("  %-10d %-12zu %-12zu %-10d %-10d\n", r->tensor_id, r->size, r->offset,
-               r->alloc_time, r->free_time);
-    }
-
-    if (p->num_steps > 0 && p->num_steps <= 100 && p->total_required > 0) {
-        printf("\nTimeline (rows=tensors, cols=time steps):\n");
-        for (int i = 0; i < p->num_records; i++) {
-            const CMLTimelineRecord* r = &p->records[i];
-            printf("  T%-3d [off=%4zu]: ", r->tensor_id, r->offset);
-            for (int t = 0; t < p->num_steps; t++) {
-                printf("%c", (t >= r->alloc_time && t <= r->free_time) ? '#' : '.');
-            }
-            printf("\n");
-        }
-    }
-
-    printf("\n");
 }

@@ -14,7 +14,7 @@ typedef struct Timer {
     struct timespec end_time;
     double elapsed_ms;
     bool is_running;
-    char* name; // Owned by this struct
+    char* name;
 } Timer;
 
 #define CML_PROF_MAX_DEPTH 64
@@ -22,22 +22,22 @@ typedef struct Timer {
 /** Aggregated timing and memory for every scope sharing a name. */
 typedef struct ProfileStat {
     char* name;
-    long count;          /* number of begin/end pairs */
-    double total_ms;     /* inclusive wall time (includes nested children) */
-    double self_ms;      /* exclusive wall time (children subtracted) */
-    double min_ms;       /* shortest single inclusive call */
-    double max_ms;       /* longest single inclusive call */
-    long alloc_count;    /* cml_* allocations made inside the scope */
-    long long net_bytes; /* net change in live allocator bytes inside the scope */
+    long count;
+    double total_ms;
+    double self_ms;
+    double min_ms;
+    double max_ms;
+    long alloc_count;
+    long long net_bytes;
 } ProfileStat;
 
 /** One open scope on the profiler's call stack (see profiler_scope_begin). */
 typedef struct ProfScope {
-    int stat;              /* index into Profiler.stats */
-    double start_ms;       /* monotonic start */
-    double child_ms;       /* inclusive time of direct children, for self time */
-    size_t alloc_at_start; /* allocator alloc_count snapshot at begin */
-    size_t bytes_at_start; /* allocator live-bytes snapshot at begin */
+    int stat;
+    double start_ms;
+    double child_ms;
+    size_t alloc_at_start;
+    size_t bytes_at_start;
 } ProfScope;
 
 typedef struct Profiler {
@@ -46,14 +46,12 @@ typedef struct Profiler {
     int capacity;
     bool enabled;
 
-    /* Aggregated, nestable scopes (profiler_scope_begin/end). Kept separate
-     * from the flat timer list above, which remains for one-shot start/stop
-     * timing. A Profiler instance is single-threaded; use one per thread. */
     ProfileStat* stats;
     int num_stats;
     int stats_capacity;
     ProfScope stack[CML_PROF_MAX_DEPTH];
     int stack_depth;
+    int dropped_depth;
 } Profiler;
 
 Timer* profiler_timer_create(const char* name);
@@ -78,12 +76,8 @@ double profiler_stop(Profiler* profiler, int timer_id);
 void profiler_print_report(Profiler* profiler);
 double profiler_get_total_time(Profiler* profiler, const char* name);
 
-/* --- Nestable aggregated scopes (inclusive vs self time + memory) --------- */
-
 /**
- * Open a scope named `name`. Every begin must be matched by one end; scopes
- * may nest up to CML_PROF_MAX_DEPTH. Stats accumulate per name. Returns 0, or
- * -1 if the profiler is disabled, the stack is full, or on allocation failure.
+ * Open a named, nestable profiling scope; returns 0 or -1.
  * @param profiler (Profiler*)
  * @param name (const char*)
  * @return (int)
@@ -91,9 +85,7 @@ double profiler_get_total_time(Profiler* profiler, const char* name);
 int profiler_scope_begin(Profiler* profiler, const char* name);
 
 /**
- * Close the innermost open scope, folding its inclusive time into its parent's
- * child time and updating the named stat (count, inclusive/self time, min/max,
- * and allocator activity recorded between its begin and end).
+ * Close the innermost scope and update its named stats.
  * @param profiler (Profiler*)
  * @return (void)
  */
@@ -116,9 +108,7 @@ const ProfileStat* profiler_find_stat(const Profiler* profiler, const char* name
 int profiler_write_json(Profiler* profiler, const char* path);
 
 /**
- * Process-global profiler, created on first use. Enabled iff $CML_PROFILE is
- * set to a non-zero value (or profiler_set_enabled is called on it). Intended
- * for the main thread.
+ * Return the process-global profiler, enabled when CML_PROFILE is non-zero.
  * @return (Profiler*)
  */
 Profiler* cml_profiler_default(void);
@@ -137,4 +127,4 @@ void cml_profiler_report(void);
 }
 #endif
 
-#endif // CML_CORE_PROFILING_H
+#endif

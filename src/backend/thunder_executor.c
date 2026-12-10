@@ -12,57 +12,19 @@ typedef struct {
 } ThunderOpMapping;
 
 static const ThunderOpMapping op_table[] = {
-    {"torch.add", UOP_ADD},
-    {"torch.sub", UOP_SUB},
-    {"torch.mul", UOP_MUL},
-    {"torch.div", UOP_DIV},
-    {"torch.matmul", UOP_MATMUL},
-    {"torch.neg", UOP_NEG},
-    {"torch.exp", UOP_EXP},
-    {"torch.log", UOP_LOG},
-    {"torch.sqrt", UOP_SQRT},
-    {"torch.abs", UOP_ABS},
-    {"torch.sin", UOP_SIN},
-    {"torch.cos", UOP_COS},
-    {"torch.tanh", UOP_TANH},
-    {"torch.sigmoid", UOP_SIGMOID},
-    {"torch.relu", UOP_RELU},
-    {"torch.sum", UOP_SUM},
-    {"torch.max", UOP_MAX_REDUCE},
-    {"torch.mean", UOP_MEAN},
-    {"torch.where", UOP_WHERE},
-    {"torch.pow", UOP_POW},
-    {"torch.sign", UOP_SIGN},
-    {"torch.floor", UOP_FLOOR},
-    {"torch.ceil", UOP_CEIL},
-    {"torch.round", UOP_ROUND},
-    {"torch.erf", UOP_ERF},
-    {"torch.rsqrt", UOP_RSQRT},
-    {"torch.reciprocal", UOP_RECIP},
-    {"torch.mm", UOP_MATMUL},
-    {"torch.bmm", UOP_MATMUL},
-    {"torch.relu6", UOP_RELU6},
-    /* torch.gelu and torch.leaky_relu decompose into other uops and have no
-     * dedicated UOpType, so they are intentionally absent from this table
-     * (thunder_lookup_op returns "unsupported" for unknown names).
-     *
-     * torch.reshape, torch.permute, torch.conv2d and torch.gather are absent for
-     * a different reason: their uops need attributes (target shape, permutation,
-     * stride/padding, gather dim) that a CMLThunderOp carries no field for, and
-     * they are not derivable from the input tensors. They used to sit in this
-     * table, which made thunder_lookup_op resolve them and then fail in the
-     * dispatch switch with a confusing "not implemented" -- a table entry is a
-     * claim the op is dispatchable. Re-add them together with an attribute field
-     * on CMLThunderOp, not before. */
-    {"torch.silu", UOP_SILU},
-    {"torch.mish", UOP_MISH},
-    {"torch.hardswish", UOP_HARDSWISH},
-    {"torch.selu", UOP_SELU},
-    {"torch.elu", UOP_ELU},
-    {"torch.log2", UOP_LOG2},
-    {"torch.exp2", UOP_EXP2},
-    {"torch.maximum", UOP_MAX},
-    {NULL, 0}};
+    {"torch.add", UOP_ADD},     {"torch.sub", UOP_SUB},         {"torch.mul", UOP_MUL},
+    {"torch.div", UOP_DIV},     {"torch.matmul", UOP_MATMUL},   {"torch.neg", UOP_NEG},
+    {"torch.exp", UOP_EXP},     {"torch.log", UOP_LOG},         {"torch.sqrt", UOP_SQRT},
+    {"torch.abs", UOP_ABS},     {"torch.sin", UOP_SIN},         {"torch.cos", UOP_COS},
+    {"torch.tanh", UOP_TANH},   {"torch.sigmoid", UOP_SIGMOID}, {"torch.relu", UOP_RELU},
+    {"torch.sum", UOP_SUM},     {"torch.max", UOP_MAX_REDUCE},  {"torch.mean", UOP_MEAN},
+    {"torch.where", UOP_WHERE}, {"torch.pow", UOP_POW},         {"torch.sign", UOP_SIGN},
+    {"torch.floor", UOP_FLOOR}, {"torch.ceil", UOP_CEIL},       {"torch.round", UOP_ROUND},
+    {"torch.erf", UOP_ERF},     {"torch.rsqrt", UOP_RSQRT},     {"torch.reciprocal", UOP_RECIP},
+    {"torch.mm", UOP_MATMUL},   {"torch.bmm", UOP_MATMUL},      {"torch.relu6", UOP_RELU6},
+    {"torch.silu", UOP_SILU},   {"torch.mish", UOP_MISH},       {"torch.hardswish", UOP_HARDSWISH},
+    {"torch.selu", UOP_SELU},   {"torch.elu", UOP_ELU},         {"torch.log2", UOP_LOG2},
+    {"torch.exp2", UOP_EXP2},   {"torch.maximum", UOP_MAX},     {NULL, 0}};
 
 /**
  * Map a Thunder torch.* op name to a UOpType, or (UOpType)-1 if unsupported.
@@ -157,7 +119,12 @@ int cml_thunder_execute(CMLThunderExecutor* exec, CMLThunderOp* ops, int num_ops
 
     for (int i = 0; i < num_ops; i++) {
         CMLThunderOp* op = &ops[i];
-        UOpType uop      = thunder_lookup_op(op->op_name);
+        if (!op->op_name || (op->num_inputs > 0 && !op->inputs) ||
+            (op->num_outputs > 0 && !op->outputs)) {
+            LOG_ERROR("[thunder] Malformed op at index %d", i);
+            return -1;
+        }
+        UOpType uop = thunder_lookup_op(op->op_name);
         if ((int)uop == -1) {
             LOG_ERROR("[thunder] Unsupported op: %s", op->op_name);
             return -1;
@@ -306,14 +273,10 @@ int cml_thunder_execute(CMLThunderExecutor* exec, CMLThunderOp* ops, int num_ops
                 result = uop_pow(inputs[0], inputs[1]);
             break;
         case UOP_MAX_REDUCE:
-            /* NULL ReduceParams reduces every axis, matching how SUM and MEAN
-             * are dispatched above. */
             if (op->num_inputs >= 1)
                 result = uop_max_reduce(inputs[0], NULL);
             break;
         case UOP_WHERE: {
-            /* uop_where takes its three operands in a params struct rather than
-             * as positional arguments. */
             if (op->num_inputs >= 3) {
                 WhereParams wp = {.cond = inputs[0], .a = inputs[1], .b = inputs[2]};
                 result         = uop_where(&wp);
@@ -331,9 +294,16 @@ int cml_thunder_execute(CMLThunderExecutor* exec, CMLThunderOp* ops, int num_ops
         }
 
         if (op->num_outputs > 0 && outputs[0]) {
-            Tensor* dst = outputs[0];
-            if (dst->data && result->data && dst->numel == result->numel)
-                memcpy(dst->data, result->data, dst->numel * sizeof(float));
+            Tensor* dst    = outputs[0];
+            void* src_data = tensor_data_ptr(result);
+            void* dst_data = tensor_data_ptr(dst);
+            if (!src_data || !dst_data || dst->numel != result->numel ||
+                dst->dtype != result->dtype) {
+                LOG_ERROR("[thunder] Output mismatch for %s", op->op_name);
+                tensor_free(result);
+                return -1;
+            }
+            memcpy(dst_data, src_data, dst->numel * cml_dtype_size(dst->dtype));
             tensor_free(result);
         } else if (op->num_outputs > 0) {
             outputs[0] = result;
