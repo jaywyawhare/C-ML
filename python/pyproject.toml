@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "c-ml"
-version = "0.0.3"
+dynamic = ["version"]
 description = "C-ML: A lightweight machine learning library with Python bindings"
 readme = "README.md"
 license = {text = "DBaJ-GPL"}
@@ -57,9 +57,12 @@ cml-viz = "cml.viz:main"
 where = ["."]
 include = ["cml*"]
 
+[tool.setuptools.dynamic]
+version = {attr = "cml.__version__"}
+
 [tool.setuptools.package-data]
-# build_cffi.py drops _cml_lib.<ext> directly into cml/, not a submodule
-"cml" = ["py.typed", "*.pyi", "*.so", "*.dylib", "*.dll"]
+# build_cffi.py compiles _cml_lib.<ext> directly into cml/ (.pyd on Windows)
+"cml" = ["py.typed", "*.pyi", "*.so", "*.pyd"]
 "cml.viz" = ["static/**/*"]
 
 [tool.pytest.ini_options]

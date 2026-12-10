@@ -34,14 +34,6 @@ python3 -c "import cml; cml.init(); print('ok'); cml.cleanup()"
 
 **Windows**: Use WSL2. Native builds require Visual Studio + CMake.
 
-## Library Path
-
-If you get `OSError: cannot find libcml.so`:
-
-```bash
-export LD_LIBRARY_PATH=/path/to/C-ML/build/lib:$LD_LIBRARY_PATH
-```
-
 ## Development Mode
 
 ```bash

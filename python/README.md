@@ -172,9 +172,7 @@ Supports: `DEVICE_CPU`, `DEVICE_CUDA`, `DEVICE_METAL`, `DEVICE_ROCM`.
 
 **`ImportError: CML bindings not found`** - Run `python3 cml/build_cffi.py` in the `python/` dir.
 
-**`OSError: cannot find libcml.so`** - Set `LD_LIBRARY_PATH=../../build/lib:$LD_LIBRARY_PATH`.
-
-**Version mismatch** - Rebuild both: `cd .. && make clean && make && cd python && python3 setup.py build_ext --inplace`.
+**Version mismatch** - Rebuild both: `cmake --build ../build --target cml_static && python3 cml/build_cffi.py`.
 
 ## Requirements
 

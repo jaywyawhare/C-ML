@@ -5,14 +5,6 @@ These wrap the C transform family in ``autograd/functional_transforms.h`` and
 C ``CMLTransformFn`` / ``CMLForwardFn`` callback via ``ffi.callback``, so the
 autodiff itself always runs in C (nothing is reimplemented in Python).
 
-Engine support mirrors the C layer. The backward engine is chosen once per
-process by ``GRAD_MODE`` (graph is the default):
-
-* ``grad``, ``vjp``, ``jacrev``, ``vmap``, ``functional_call`` -- reverse mode or
-  pure slicing; work on both the graph and eager engines.
-* ``jvp``, ``jacfwd``, ``hessian`` -- forward-over-reverse / reverse-over-reverse;
-  require the graph engine and raise ``RuntimeError`` under ``GRAD_MODE=eager``.
-
 Callback lifetime: input tensors are wrapped as non-owning ``Tensor.borrow``
 views; outputs produced inside a callback are held alive for the duration of the
 enclosing C call so the garbage collector cannot free them mid-transform.
@@ -26,18 +18,6 @@ from cml.core import Tensor
 
 _TRANSFORM_SIG = "Tensor*(Tensor**, int, void*)"
 _FORWARD_SIG = "Tensor*(Tensor*, void*)"
-
-
-def _uses_graph() -> bool:
-    return bool(lib.cml_autodiff_use_graph())
-
-
-def _require_graph(name: str) -> None:
-    if not _uses_graph():
-        raise RuntimeError(
-            f"cml.func.{name} requires the graph autodiff engine; it is unavailable "
-            "under GRAD_MODE=eager (forward/double-mode needs differentiable grads)"
-        )
 
 
 def _wrap(ptr):
@@ -124,7 +104,6 @@ def jvp(func: Callable[[Tensor], Tensor], primals, tangents):
     """Forward-mode Jacobian-vector product. ``primals``/``tangents`` are a
     single tensor or a 1-tuple of one (torch.func.jvp, single-input form).
     Requires the graph engine."""
-    _require_graph("jvp")
     x = primals[0] if isinstance(primals, (tuple, list)) else primals
     v = tangents[0] if isinstance(tangents, (tuple, list)) else tangents
     held: list = []
@@ -156,7 +135,6 @@ def jacfwd(func: Callable[[Tensor], Tensor], argnums: int = 0):
     forward mode (torch.func.jacfwd). Requires the graph engine."""
 
     def wrapped(*args: Tensor):
-        _require_graph("jacfwd")
         if argnums != 0 or len(args) != 1:
             raise ValueError("cml.func.jacfwd supports a single input (argnums=0)")
         held: list = []
@@ -174,7 +152,6 @@ def hessian(func: Callable[..., Tensor], argnums: int = 0):
     (torch.func.hessian). Requires the graph engine."""
 
     def wrapped(*args: Tensor):
-        _require_graph("hessian")
         held: list = []
         cb = _transform_callback(func, held)
         inarr = _in_array(args)

@@ -5,13 +5,12 @@ How to extend the Python bindings.
 ## Architecture
 
 ```
-include/*.h  →  _cml_cffi.py (cdef)  →  _cml_lib.so  →  Python wrappers  →  User code
+include/*.h  →  build_cffi.py (cdef)  →  _cml_lib.so  →  Python wrappers  →  User code
 ```
 
 | File | Role |
 |------|------|
-| `_cml_cffi.py` | C function/type declarations (CFFI cdef) |
-| `build_cffi.py` | Compiles `_cml_lib.so` from cdef + C headers |
+| `build_cffi.py` | C function/type declarations (CFFI cdef); compiles `_cml_lib` against `build/lib/libcml.a` |
 | `core.py` | `Tensor` class, init/cleanup, context managers |
 | `nn.py` | Layer wrappers (`Linear`, `Conv2d`, etc.) |
 | `optim.py` | Optimizer + LR scheduler wrappers |
@@ -21,14 +20,14 @@ include/*.h  →  _cml_cffi.py (cdef)  →  _cml_lib.so  →  Python wrappers  �
 
 ## Adding a New C Function
 
-1. Add the declaration to `_cml_cffi.py` inside `ffi.cdef("""...""")`
+1. Add the declaration to `build_cffi.py` inside `ffi.cdef("""...""")`
 2. Add the Python wrapper in the appropriate module
 3. Rebuild: `python3 cml/build_cffi.py`
 
 Example - wrapping `cml_nn_my_layer`:
 
 ```python
-# _cml_cffi.py
+# build_cffi.py
 MyLayer* cml_nn_my_layer(int param1, int param2, DType dtype, DeviceType device);
 
 # nn.py
@@ -54,13 +53,12 @@ See `optim.py` for `_collect_parameters` implementation.
 
 ```bash
 python3 -c "from cml._cml_lib import lib; print(dir(lib))"   # list available C functions
-export LD_LIBRARY_PATH=../build/lib:$LD_LIBRARY_PATH          # fix library path
-python3 build_cffi.py                                          # rebuild bindings
+python3 cml/build_cffi.py                                      # rebuild bindings
 ```
 
 ## Rules
 
-- Every C function in `cml.h` should have a declaration in `_cml_cffi.py`
+- Every C function in `cml.h` should have a declaration in `build_cffi.py`
 - Python wrappers should match C signatures exactly (don't invent parameters)
 - One `Tensor` class in `core.py` - no subclasses
 - Submodules own their domain: `nn.py` for layers, `optim.py` for optimizers, etc.
