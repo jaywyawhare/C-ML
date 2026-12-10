@@ -2,6 +2,7 @@
 
 #include "core/mlperf_logging.h"
 #include "backend/profiling.h"
+#include "core/logging.h"
 
 #include <stdio.h>
 #include <time.h>
@@ -17,10 +18,11 @@ void mlperf_log_event(const char* key, const char* value) {
     if (!key)
         return;
     double t = cml_monotonic_ms();
-    if (value)
-        printf(":::MLLOG {\"key\": \"%s\", \"value\": \"%s\", \"time_ms\": %.3f}\n", key, value, t);
-    else
-        printf(":::MLLOG {\"key\": \"%s\", \"value\": null, \"time_ms\": %.3f}\n", key, t);
+    fputs(":::MLLOG {\"key\": ", stdout);
+    cml_json_write_escaped(stdout, key);
+    fputs(", \"value\": ", stdout);
+    cml_json_write_escaped(stdout, value);
+    printf(", \"time_ms\": %.3f}\n", t);
     fflush(stdout);
 }
 
@@ -34,7 +36,9 @@ void mlperf_log_metric(const char* key, double value) {
     if (!key)
         return;
     double t = cml_monotonic_ms();
-    printf(":::MLLOG {\"key\": \"%s\", \"value\": %.6f, \"time_ms\": %.3f}\n", key, value, t);
+    fputs(":::MLLOG {\"key\": ", stdout);
+    cml_json_write_escaped(stdout, key);
+    printf(", \"value\": %.6f, \"time_ms\": %.3f}\n", value, t);
     fflush(stdout);
 }
 
@@ -47,8 +51,9 @@ void mlperf_log_start(const char* benchmark) {
     if (!benchmark)
         return;
     double t = cml_monotonic_ms();
-    printf(":::MLLOG {\"key\": \"run_start\", \"value\": \"%s\", \"time_ms\": %.3f}\n", benchmark,
-           t);
+    fputs(":::MLLOG {\"key\": \"run_start\", \"value\": ", stdout);
+    cml_json_write_escaped(stdout, benchmark);
+    printf(", \"time_ms\": %.3f}\n", t);
     fflush(stdout);
 }
 
@@ -62,8 +67,10 @@ void mlperf_log_end(const char* benchmark, const char* status) {
     if (!benchmark)
         return;
     double t = cml_monotonic_ms();
-    printf(":::MLLOG {\"key\": \"run_stop\", \"value\": \"%s\", \"status\": \"%s\", \"time_ms\": "
-           "%.3f}\n",
-           benchmark, status ? status : "success", t);
+    fputs(":::MLLOG {\"key\": \"run_stop\", \"value\": ", stdout);
+    cml_json_write_escaped(stdout, benchmark);
+    fputs(", \"status\": ", stdout);
+    cml_json_write_escaped(stdout, status ? status : "success");
+    printf(", \"time_ms\": %.3f}\n", t);
     fflush(stdout);
 }

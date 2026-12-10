@@ -67,15 +67,12 @@ static int extract_layer_info(Module* module, int layer_idx, LayerInfo* info) {
         info->out_features = linear->out_features;
         info->has_bias     = linear->use_bias;
 
-        if (linear->weight) {
+        if (linear->weight && linear->weight->tensor) {
             info->num_params += (int)linear->weight->tensor->numel;
         }
-        if (linear->bias && linear->use_bias) {
+        if (linear->bias && linear->bias->tensor && linear->use_bias) {
             info->num_params += (int)linear->bias->tensor->numel;
         }
-    } else if (strcmp(module->name, "Conv2d") == 0) {
-        info->num_params =
-            module->num_parameters > 0 ? (int)module->parameters[0]->tensor->numel : 0;
     } else if (strcmp(module->name, "ReLU") == 0 || strcmp(module->name, "Sigmoid") == 0 ||
                strcmp(module->name, "Tanh") == 0) {
         info->num_params = 0;

@@ -52,7 +52,7 @@ static int grad_wrt_input(Module* model, Tensor* input, int target_class, double
     cml_backward(out, seed, false, false);
     Tensor* g = tensor_get_grad(input);
     int rc    = -1;
-    if (g) {
+    if (g && g->dtype == DTYPE_FLOAT32 && g->numel == input->numel) {
         float* gd = (float*)tensor_data_ptr(g);
         if (gd) {
             for (size_t i = 0; i < input->numel; i++)
@@ -72,7 +72,7 @@ static int grad_wrt_input(Module* model, Tensor* input, int target_class, double
  * @return (Tensor*)
  */
 Tensor* cml_saliency(Module* model, Tensor* input, int target_class) {
-    if (!model || !input)
+    if (!model || !input || input->dtype != DTYPE_FLOAT32)
         return NULL;
     size_t n      = input->numel;
     double* accum = cml_calloc(n, sizeof(double));
@@ -83,10 +83,13 @@ Tensor* cml_saliency(Module* model, Tensor* input, int target_class) {
         return NULL;
     }
     Tensor* sal = tensor_empty(input->shape, input->ndim, &IFCFG);
-    if (sal) {
-        float* sd = (float*)tensor_data_ptr(sal);
+    float* sd   = sal ? (float*)tensor_data_ptr(sal) : NULL;
+    if (sd) {
         for (size_t i = 0; i < n; i++)
             sd[i] = (float)fabs(accum[i]);
+    } else if (sal) {
+        tensor_free(sal);
+        sal = NULL;
     }
     cml_free(accum);
     return sal;
@@ -102,7 +105,8 @@ Tensor* cml_saliency(Module* model, Tensor* input, int target_class) {
  */
 Tensor* cml_integrated_gradients(Module* model, Tensor* input, Tensor* baseline, int target_class,
                                  int steps) {
-    if (!model || !input || steps < 1)
+    if (!model || !input || steps < 1 || input->dtype != DTYPE_FLOAT32 ||
+        (baseline && baseline->dtype != DTYPE_FLOAT32))
         return NULL;
     if (baseline && baseline->numel != input->numel) {
         LOG_ERROR("cml_integrated_gradients: baseline shape must match input");
@@ -111,10 +115,10 @@ Tensor* cml_integrated_gradients(Module* model, Tensor* input, Tensor* baseline,
     size_t n          = input->numel;
     const float* in   = (const float*)tensor_data_ptr(input);
     const float* base = baseline ? (const float*)tensor_data_ptr(baseline) : NULL;
-    if (!in)
+    if (!in || (baseline && !base))
         return NULL;
 
-    double* accum = cml_calloc(n, sizeof(double)); /* summed gradient along the path */
+    double* accum = cml_calloc(n, sizeof(double));
     float* xd     = cml_malloc(n * sizeof(float));
     if (!accum || !xd) {
         cml_free(accum);
@@ -128,8 +132,11 @@ Tensor* cml_integrated_gradients(Module* model, Tensor* input, Tensor* baseline,
             xd[i]   = b + alpha * (in[i] - b);
         }
         Tensor* xs = tensor_from_data(xd, input->shape, input->ndim, &IFCFG);
-        if (!xs)
-            break;
+        if (!xs) {
+            cml_free(accum);
+            cml_free(xd);
+            return NULL;
+        }
         int rc = grad_wrt_input(model, xs, target_class, accum);
         tensor_free(xs);
         if (rc != 0) {
@@ -141,8 +148,12 @@ Tensor* cml_integrated_gradients(Module* model, Tensor* input, Tensor* baseline,
     cml_free(xd);
 
     Tensor* ig = tensor_empty(input->shape, input->ndim, &IFCFG);
-    if (ig) {
-        float* igd = (float*)tensor_data_ptr(ig);
+    float* igd = ig ? (float*)tensor_data_ptr(ig) : NULL;
+    if (ig && !igd) {
+        tensor_free(ig);
+        ig = NULL;
+    }
+    if (igd) {
         for (size_t i = 0; i < n; i++) {
             float b = base ? base[i] : 0.0f;
             igd[i]  = (in[i] - b) * (float)(accum[i] / (double)steps);

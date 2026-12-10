@@ -1,7 +1,5 @@
-/* CTC loss via the log-space forward-backward algorithm. Alpha and beta both include the
- * per-frame emission, so the per-frame class posterior used for the gradient is
- * (1 / (p * y)) * sum_s alpha_t(s) beta_t(s) over extended-label positions emitting that class. */
 #include "core/ctc.h"
+#include <limits.h>
 #include <math.h>
 #include "alloc/cml_allocator.h"
 #include "core/logging.h"
@@ -22,12 +20,19 @@ static float logaddexp(float a, float b) {
 
 float cml_ctc_loss(const float* log_probs, int T, int C, const int* targets, int target_len,
                    int blank, float* grad) {
-    if (!log_probs || T <= 0 || C <= 0 || target_len < 0 || blank < 0 || blank >= C) {
+    if (!log_probs || T <= 0 || C <= 0 || target_len < 0 || blank < 0 || blank >= C ||
+        (target_len > 0 && !targets) || target_len > (INT_MAX - 1) / 2) {
         LOG_ERROR("cml_ctc_loss: bad arguments");
         return INFINITY;
     }
+    for (int i = 0; i < target_len; i++) {
+        if (targets[i] < 0 || targets[i] >= C || targets[i] == blank) {
+            LOG_ERROR("cml_ctc_loss: target %d out of range or blank", targets[i]);
+            return INFINITY;
+        }
+    }
     int S     = 2 * target_len + 1;
-    int* l    = cml_malloc((size_t)S * sizeof(int)); /* extended label: blanks between targets */
+    int* l    = cml_malloc((size_t)S * sizeof(int));
     float* la = cml_malloc((size_t)T * S * sizeof(float));
     float* lb = cml_malloc((size_t)T * S * sizeof(float));
     if (!l || !la || !lb) {
@@ -38,7 +43,7 @@ float cml_ctc_loss(const float* log_probs, int T, int C, const int* targets, int
     }
     for (int i = 0; i < S; i++)
         l[i] = (i % 2 == 0) ? blank : targets[i / 2];
-    for (int i = 0; i < T * S; i++) {
+    for (size_t i = 0; i < (size_t)T * S; i++) {
         la[i] = -INFINITY;
         lb[i] = -INFINITY;
     }
@@ -79,7 +84,7 @@ float cml_ctc_loss(const float* log_probs, int T, int C, const int* targets, int
                 lb[(size_t)t * S + s] = b + LP(t, l[s]);
             }
         }
-        for (int i = 0; i < T * C; i++)
+        for (size_t i = 0; i < (size_t)T * C; i++)
             grad[i] = 0.0f;
         for (int t = 0; t < T; t++) {
             for (int k = 0; k < C; k++) {

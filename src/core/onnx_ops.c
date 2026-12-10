@@ -11,7 +11,7 @@
 #define TENSOR_MAP_SIZE 2048
 
 typedef struct {
-    char name[128];
+    char name[256];
     Tensor* tensor;
     bool occupied;
 } TensorMapEntry;
@@ -198,13 +198,7 @@ static const float* tensor_floats(Tensor* t, int* count) {
 }
 
 /**
- * Read element `i` of an integer-valued operand.
- *
- * ONNX passes shapes, axes, indices, pads and slice bounds as INT64 tensors.
- * Reading those bytes through a float* does not merely lose precision -- the low
- * four bytes of a small little-endian int64 are a float32 denormal, so 2 reads
- * back as 2.8e-45, i.e. zero. Every integer operand must go through its own
- * dtype, which is what this does.
+ * Read element i of an integer operand using its own dtype.
  * @param t (const Tensor*)
  * @param i (int)
  * @return (long long)
@@ -233,8 +227,10 @@ static long long operand_int(const Tensor* t, int i) {
         return (long long)((const uint8_t*)p)[i];
     case DTYPE_FLOAT64:
         return (long long)((const double*)p)[i];
-    default:
+    case DTYPE_FLOAT32:
         return (long long)((const float*)p)[i];
+    default:
+        return 0;
     }
 }
 
@@ -257,10 +253,7 @@ static bool operand_ints_ready(Tensor* t, int* count) {
 }
 
 /**
- * Numeric value of element `i`, whatever the operand's dtype. Range's
- * start/limit/delta are float in some models and INT64 in others, so they need
- * the dtype-aware read too -- read as float, an INT64 delta comes back as a
- * denormal and the op bails out as if the step were zero.
+ * Read element i of an operand as a double, whatever its dtype.
  * @param t (const Tensor*)
  * @param i (int)
  * @return (double)
@@ -440,7 +433,10 @@ static Tensor* op_reshape(const CMLONNXNode* n, TensorMap* m) {
     int inferred_idx = -1;
 
     for (int i = 0; i < new_ndim; i++) {
-        new_shape[i] = (int)operand_int(shape, i);
+        long long d = operand_int(shape, i);
+        if (d < -1 || d > INT_MAX || (d == -1 && inferred_idx >= 0))
+            return NULL;
+        new_shape[i] = (int)d;
         if (new_shape[i] == 0) {
             new_shape[i] = (i < x->ndim) ? x->shape[i] : 1;
         } else if (new_shape[i] == -1) {
@@ -454,7 +450,9 @@ static Tensor* op_reshape(const CMLONNXNode* n, TensorMap* m) {
             if (i != inferred_idx)
                 known *= (size_t)new_shape[i];
         }
-        new_shape[inferred_idx] = (known > 0) ? (int)(x->numel / known) : 1;
+        if (known == 0 || x->numel % known != 0 || x->numel / known > INT_MAX)
+            return NULL;
+        new_shape[inferred_idx] = (int)(x->numel / known);
     }
 
     ReshapeParams p = {.new_shape = new_shape, .new_ndim = new_ndim};
@@ -520,7 +518,7 @@ static Tensor* op_concat(const CMLONNXNode* n, TensorMap* m) {
 static Tensor* op_gemm(const CMLONNXNode* n, TensorMap* m) {
     Tensor* A = inp(n, m, 0);
     Tensor* B = inp(n, m, 1);
-    Tensor* C = inp(n, m, 2); /* optional bias */
+    Tensor* C = inp(n, m, 2);
     if (!A || !B)
         return NULL;
 
@@ -529,9 +527,6 @@ static Tensor* op_gemm(const CMLONNXNode* n, TensorMap* m) {
     int transA  = (int)attr_int(n, "transA", 0);
     int transB  = (int)attr_int(n, "transB", 0);
 
-    /* Transpose if needed. The permuted view must be materialized into a
-     * contiguous buffer before uop_matmul: feeding it a raw permute view
-     * yields silently wrong results. */
     if (transA) {
         int perm[2]      = {1, 0};
         PermuteParams pp = {.perm = perm, .num_dims = 2};
@@ -553,19 +548,13 @@ static Tensor* op_gemm(const CMLONNXNode* n, TensorMap* m) {
     if (!result)
         return NULL;
 
-    /* The alpha/beta scaling turns this into a three-level lazy chain
-     * (matmul -> mul -> add), and realizing such a chain from the tail
-     * currently yields zeros: the intermediate matmul is never executed.
-     * Materialize it up front so downstream ops see real data. */
     tensor_ensure_executed(result);
 
-    /* Scale by alpha if != 1 */
     if (fabsf(alpha - 1.0f) > 1e-7f) {
         Tensor* alpha_t = tensor_full((int[]){1}, 1, NULL, alpha);
         result          = uop_mul(result, alpha_t);
     }
 
-    /* Add bias scaled by beta */
     if (C) {
         if (fabsf(beta - 1.0f) > 1e-7f) {
             Tensor* beta_t = tensor_full((int[]){1}, 1, NULL, beta);
@@ -578,6 +567,24 @@ static Tensor* op_gemm(const CMLONNXNode* n, TensorMap* m) {
 }
 
 /**
+ * True when kernel, stride and dilation are positive and padding non-negative on both axes.
+ * @param ks (const int*)
+ * @param st (const int*)
+ * @param dl (const int*)
+ * @param pd (const int*)
+ * @return (bool)
+ */
+static bool window_params_valid(const int* ks, const int* st, const int* dl, const int* pd) {
+    for (int i = 0; i < 2; i++)
+        if (ks[i] < 1 || st[i] < 1 || dl[i] < 1 || pd[i] < 0) {
+            LOG_ERROR("onnx_ops: invalid kernel/stride/dilation/pad (%d,%d,%d,%d)", ks[i], st[i],
+                      dl[i], pd[i]);
+            return false;
+        }
+    return true;
+}
+
+/**
  * ONNX Conv (2-D): maps kernel_shape/strides/pads/dilations/group and auto_pad onto
  * Conv2DParams. Asymmetric or odd-split SAME padding is refused, not approximated.
  * @param n (const CMLONNXNode*)
@@ -587,7 +594,7 @@ static Tensor* op_gemm(const CMLONNXNode* n, TensorMap* m) {
 static Tensor* op_conv(const CMLONNXNode* n, TensorMap* m) {
     Tensor* x = inp(n, m, 0);
     Tensor* w = inp(n, m, 1);
-    Tensor* b = inp(n, m, 2); /* optional */
+    Tensor* b = inp(n, m, 2);
     if (!x || !w)
         return NULL;
 
@@ -610,7 +617,6 @@ static Tensor* op_conv(const CMLONNXNode* n, TensorMap* m) {
         ks[0] = (int)kernel_shape[0];
         ks[1] = (int)kernel_shape[1];
     } else if (w->ndim >= 4) {
-        /* Infer from weight shape: [OC, IC/g, kH, kW] */
         ks[0] = w->shape[2];
         ks[1] = w->shape[3];
     }
@@ -618,17 +624,12 @@ static Tensor* op_conv(const CMLONNXNode* n, TensorMap* m) {
         st[0] = (int)strides_v[0];
         st[1] = (int)strides_v[1];
     }
-    /* Parsed before the padding block below, which needs the effective kernel
-     * size to size SAME padding. */
     if (dilations && dcount >= 2) {
         dl[0] = (int)dilations[0];
         dl[1] = (int)dilations[1];
     }
-    /* auto_pad takes precedence over `pads` and is what TF-exported models
-     * carry; ignoring it left padding at 0 and silently produced the wrong
-     * output shape. Conv2DParams holds one pad per axis, so a SAME split that
-     * comes out odd -- or an explicitly asymmetric `pads` -- cannot be
-     * represented and is refused rather than approximated. */
+    if (!window_params_valid(ks, st, dl, pd))
+        return NULL;
     char auto_pad[32] = {0};
     bool has_auto     = attr_string(n, "auto_pad", auto_pad, sizeof(auto_pad));
     if (has_auto && strcmp(auto_pad, "NOTSET") != 0) {
@@ -659,7 +660,6 @@ static Tensor* op_conv(const CMLONNXNode* n, TensorMap* m) {
             return NULL;
         }
     } else if (pads && pcount >= 4) {
-        /* ONNX pads: [x1_begin, x2_begin, x1_end, x2_end]. */
         if (pads[0] != pads[2] || pads[1] != pads[3]) {
             LOG_ERROR("onnx_ops: Conv asymmetric pads [%lld,%lld,%lld,%lld] cannot be expressed",
                       (long long)pads[0], (long long)pads[1], (long long)pads[2],
@@ -672,6 +672,9 @@ static Tensor* op_conv(const CMLONNXNode* n, TensorMap* m) {
         pd[0] = (int)pads[0];
         pd[1] = (int)pads[1];
     }
+
+    if (!window_params_valid(ks, st, dl, pd))
+        return NULL;
 
     Conv2DParams params = {
         .kernel_size = ks,
@@ -712,16 +715,7 @@ static Tensor* op_batchnorm(const CMLONNXNode* n, TensorMap* m) {
 }
 
 /**
- * Fill Pool2DParams from a MaxPool/AveragePool node.
- *
- * Both importers used to reduce over the whole spatial extent, which is
- * GlobalMaxPool/GlobalAveragePool, not a windowed pool: MaxPool(kernel=2,
- * stride=2) over [1,1,4,4] returned [1,1,1,1] instead of [1,1,2,2], and every
- * downstream layer then saw the wrong shape. kernel_shape, strides, pads,
- * dilations and ceil_mode are all honoured now.
- *
- * Returns false (having logged) when the node cannot be represented, rather than
- * pooling something other than what the model asked for.
+ * Fill Pool2DParams from a MaxPool/AveragePool node; returns false if unsupported.
  * @param n (const CMLONNXNode*)
  * @param x (const Tensor*)
  * @param p (Pool2DParams*)
@@ -740,7 +734,6 @@ static bool pool_params_from_node(const CMLONNXNode* n, const Tensor* x, Pool2DP
     memset(p, 0, sizeof(*p));
     p->kernel_size[0] = (int)kernel_shape[0];
     p->kernel_size[1] = (int)kernel_shape[1];
-    /* ONNX defaults: strides and dilations 1, pads 0. */
     p->stride[0] = p->stride[1] = 1;
     p->dilation[0] = p->dilation[1] = 1;
 
@@ -758,15 +751,14 @@ static bool pool_params_from_node(const CMLONNXNode* n, const Tensor* x, Pool2DP
         p->dilation[1] = (int)dilations[1];
     }
 
+    if (!window_params_valid(p->kernel_size, p->stride, p->dilation, p->padding))
+        return false;
     char auto_pad[32] = {0};
     bool has_auto     = attr_string(n, "auto_pad", auto_pad, sizeof(auto_pad));
     if (has_auto && strcmp(auto_pad, "NOTSET") != 0) {
         if (strcmp(auto_pad, "VALID") == 0) {
             p->padding[0] = p->padding[1] = 0;
         } else if (strcmp(auto_pad, "SAME_UPPER") == 0 || strcmp(auto_pad, "SAME_LOWER") == 0) {
-            /* SAME keeps ceil(in/stride) outputs. Pool2DParams carries one pad
-             * per axis, so an odd total (which SAME splits unevenly) cannot be
-             * expressed. */
             for (int i = 0; i < 2; i++) {
                 int in     = x->shape[2 + i];
                 int eff_k  = (p->kernel_size[i] - 1) * p->dilation[i] + 1;
@@ -787,7 +779,6 @@ static bool pool_params_from_node(const CMLONNXNode* n, const Tensor* x, Pool2DP
             return false;
         }
     } else if (pads && pcount >= 4) {
-        /* ONNX pads: [x1_begin, x2_begin, x1_end, x2_end]. */
         if (pads[0] != pads[2] || pads[1] != pads[3]) {
             LOG_ERROR("onnx_ops: %s asymmetric pads [%lld,%lld,%lld,%lld] cannot be expressed", who,
                       (long long)pads[0], (long long)pads[1], (long long)pads[2],
@@ -798,16 +789,15 @@ static bool pool_params_from_node(const CMLONNXNode* n, const Tensor* x, Pool2DP
         p->padding[1] = (int)pads[1];
     }
 
+    if (!window_params_valid(p->kernel_size, p->stride, p->dilation, p->padding))
+        return false;
     p->ceil_mode         = attr_int(n, "ceil_mode", 0) != 0;
     p->count_include_pad = attr_int(n, "count_include_pad", 0) != 0;
     return true;
 }
 
 /**
- * ConvTranspose: the exporter emits it, so the importer has to read it back.
- * ConvTranspose2DParams carries one pad per axis, so asymmetric `pads` and the
- * odd-split SAME cases are refused rather than approximated -- same rule as Conv
- * and the pooling ops.
+ * Import an ONNX ConvTranspose node; asymmetric pads are refused.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
  * @return (Tensor*)
@@ -815,7 +805,7 @@ static bool pool_params_from_node(const CMLONNXNode* n, const Tensor* x, Pool2DP
 static Tensor* op_conv_transpose(const CMLONNXNode* n, TensorMap* m) {
     Tensor* x = inp(n, m, 0);
     Tensor* w = inp(n, m, 1);
-    Tensor* b = inp(n, m, 2); /* optional */
+    Tensor* b = inp(n, m, 2);
     if (!x || !w)
         return NULL;
     if (x->ndim != 4 || w->ndim != 4) {
@@ -825,7 +815,6 @@ static Tensor* op_conv_transpose(const CMLONNXNode* n, TensorMap* m) {
 
     ConvTranspose2DParams p;
     memset(&p, 0, sizeof(p));
-    /* Weight layout is [IC, OC/groups, kH, kW]. */
     p.kernel_size[0] = w->shape[2];
     p.kernel_size[1] = w->shape[3];
     p.stride[0] = p.stride[1] = 1;
@@ -878,6 +867,9 @@ static Tensor* op_conv_transpose(const CMLONNXNode* n, TensorMap* m) {
         LOG_ERROR("onnx_ops: grouped ConvTranspose not supported by importer");
         return NULL;
     }
+    if (!window_params_valid(p.kernel_size, p.stride, p.dilation, p.padding) ||
+        p.output_padding[0] < 0 || p.output_padding[1] < 0)
+        return NULL;
 
     return uop_conv_transpose2d(x, w, b, &p);
 }
@@ -955,8 +947,6 @@ static Tensor* op_greater_equal(const CMLONNXNode* n, TensorMap* m) {
  * @return (Tensor*)
  */
 static Tensor* op_hard_sigmoid(const CMLONNXNode* n, TensorMap* m) {
-    /* uop_hard_sigmoid hardcodes ONNX's default alpha=0.2, beta=0.5; a model
-     * carrying other values would be silently mis-evaluated. */
     float alpha = attr_float(n, "alpha", 0.2f);
     float beta  = attr_float(n, "beta", 0.5f);
     if (fabsf(alpha - 0.2f) > 1e-6f || fabsf(beta - 0.5f) > 1e-6f) {
@@ -1048,7 +1038,25 @@ static Tensor* op_flatten(const CMLONNXNode* n, TensorMap* m) {
     if (!x)
         return NULL;
     int axis = (int)attr_int(n, "axis", 1);
-    return uop_flatten(x, axis, x->ndim - 1);
+    if (axis < 0)
+        axis += x->ndim;
+    if (axis < 0 || axis > x->ndim)
+        return NULL;
+    size_t outer = 1;
+    for (int i = 0; i < axis; i++)
+        outer *= (size_t)x->shape[i];
+    if (outer > INT_MAX || (outer > 0 && x->numel / outer > INT_MAX))
+        return NULL;
+    int shp[2] = {(int)outer, outer > 0 ? (int)(x->numel / outer) : 0};
+    if (outer == 0) {
+        size_t inner = 1;
+        for (int i = axis; i < x->ndim; i++)
+            inner *= (size_t)x->shape[i];
+        if (inner > INT_MAX)
+            return NULL;
+        shp[1] = (int)inner;
+    }
+    return uop_reshape_to(x, shp, 2);
 }
 
 /**
@@ -1134,9 +1142,7 @@ static Tensor* op_unsqueeze(const CMLONNXNode* n, TensorMap* m) {
 
     int acount          = 0;
     const int64_t* axes = attr_ints(n, "axes", &acount);
-    /* Zero-filled: acount can exceed what the fallback paths below write when
-     * neither attribute nor input tensor is present. */
-    int axes_buf[8] = {0};
+    int axes_buf[8]     = {0};
 
     if (!axes || acount == 0) {
         Tensor* axes_tensor = inp(n, m, 1);
@@ -1147,19 +1153,21 @@ static Tensor* op_unsqueeze(const CMLONNXNode* n, TensorMap* m) {
         }
     } else {
         if (acount > 8)
-            acount = 8;
+            return NULL;
         for (int i = 0; i < acount; i++)
             axes_buf[i] = (int)axes[i];
     }
 
     int out_ndim = x->ndim + acount;
     if (out_ndim > 8)
-        out_ndim = 8;
+        return NULL;
 
     int new_shape[8];
     for (int i = 0; i < acount; i++) {
         if (axes_buf[i] < 0)
             axes_buf[i] += out_ndim;
+        if (axes_buf[i] < 0 || axes_buf[i] >= out_ndim)
+            return NULL;
     }
 
     for (int i = 1; i < acount; i++) {
@@ -1171,6 +1179,9 @@ static Tensor* op_unsqueeze(const CMLONNXNode* n, TensorMap* m) {
         }
         axes_buf[j + 1] = key;
     }
+    for (int i = 1; i < acount; i++)
+        if (axes_buf[i] == axes_buf[i - 1])
+            return NULL;
 
     int xi = 0;
     int ai = 0;
@@ -1204,19 +1215,16 @@ static Tensor* op_clip(const CMLONNXNode* n, TensorMap* m) {
     Tensor* min_t = inp(n, m, 1);
     Tensor* max_t = inp(n, m, 2);
 
+    int mcount = 0;
     if (min_t) {
-        tensor_ensure_executed(min_t);
-        float* d = (float*)tensor_data_ptr(min_t);
-        if (d)
-            min_val = d[0];
+        if (operand_ints_ready(min_t, &mcount) && mcount > 0)
+            min_val = (float)operand_num(min_t, 0);
     } else {
         min_val = attr_float(n, "min", -3.4e38f);
     }
     if (max_t) {
-        tensor_ensure_executed(max_t);
-        float* d = (float*)tensor_data_ptr(max_t);
-        if (d)
-            max_val = d[0];
+        if (operand_ints_ready(max_t, &mcount) && mcount > 0)
+            max_val = (float)operand_num(max_t, 0);
     } else {
         max_val = attr_float(n, "max", 3.4e38f);
     }
@@ -1251,33 +1259,49 @@ static Tensor* op_pad(const CMLONNXNode* n, TensorMap* m) {
         return NULL;
 
     Tensor* pads_t       = inp(n, m, 1);
-    float constant_value = 0.0f;
+    float constant_value = attr_float(n, "value", 0.0f);
 
     Tensor* cv = inp(n, m, 2);
-    if (cv) {
-        tensor_ensure_executed(cv);
-        float* d = (float*)tensor_data_ptr(cv);
-        if (d)
-            constant_value = d[0];
+    int ccount = 0;
+    if (cv && operand_ints_ready(cv, &ccount) && ccount > 0)
+        constant_value = (float)operand_num(cv, 0);
+
+    int pcount           = 0;
+    const int64_t* apads = NULL;
+    if (pads_t) {
+        if (!operand_ints_ready(pads_t, &pcount))
+            return NULL;
+    } else {
+        apads = attr_ints(n, "pads", &pcount);
+        if (!apads)
+            return x;
     }
+    if (pcount != 2 * x->ndim || x->ndim > 8) {
+        LOG_ERROR("onnx_ops: Pad expects %d pad values, got %d", 2 * x->ndim, pcount);
+        return NULL;
+    }
+    int pad_ndim = x->ndim;
 
-    if (!pads_t)
-        return x;
-
-    if (!operand_ints_ready(pads_t, NULL))
-        return x;
-
-    /* ONNX pads format: [x1_begin, x2_begin, ..., x1_end, x2_end, ...] */
-    int pad_ndim = (int)pads_t->numel / 2;
-    if (pad_ndim > x->ndim)
-        pad_ndim = x->ndim;
-
-    int pad_widths[16]; /* [before_0, after_0, before_1, after_1, ...] */
+    int pad_widths[16];
     for (int i = 0; i < pad_ndim; i++) {
-        pad_widths[2 * i]     = (int)operand_int(pads_t, i);            /* begin */
-        pad_widths[2 * i + 1] = (int)operand_int(pads_t, pad_ndim + i); /* end */
+        long long b = apads ? apads[i] : operand_int(pads_t, i);
+        long long e = apads ? apads[pad_ndim + i] : operand_int(pads_t, pad_ndim + i);
+        if (b < INT_MIN || b > INT_MAX || e < INT_MIN || e > INT_MAX)
+            return NULL;
+        pad_widths[2 * i]     = (int)b;
+        pad_widths[2 * i + 1] = (int)e;
     }
 
+    char mode[16] = "constant";
+    attr_string(n, "mode", mode, sizeof(mode));
+    if (strcmp(mode, "reflect") == 0)
+        return uop_pad_reflect(x, pad_widths, pad_ndim);
+    if (strcmp(mode, "edge") == 0)
+        return uop_pad_replicate(x, pad_widths, pad_ndim);
+    if (strcmp(mode, "constant") != 0) {
+        LOG_ERROR("onnx_ops: Pad mode '%s' not supported by importer", mode);
+        return NULL;
+    }
     return uop_pad(x, pad_widths, pad_ndim, constant_value);
 }
 
@@ -1322,21 +1346,25 @@ static Tensor* op_slice(const CMLONNXNode* n, TensorMap* m) {
         if (axis < 0 || axis >= x->ndim)
             continue;
 
-        int s      = (int)operand_int(starts_t, i);
-        int e      = (int)operand_int(ends_t, i);
-        int st_val = have_steps ? (int)operand_int(steps_t, i) : 1;
+        long long dim = x->shape[axis];
+        long long s   = operand_int(starts_t, i);
+        long long e   = operand_int(ends_t, i);
+        long long stv = have_steps ? operand_int(steps_t, i) : 1;
+        if (stv < 1 || stv > INT_MAX) {
+            LOG_ERROR("onnx_ops: Slice step %lld not supported by importer", stv);
+            return NULL;
+        }
+        int st_val = (int)stv;
 
         if (s < 0)
-            s += x->shape[axis];
+            s += dim;
         if (e < 0)
-            e += x->shape[axis];
-        if (s < 0)
-            s = 0;
-        if (e > x->shape[axis])
-            e = x->shape[axis];
+            e += dim;
+        s = s < 0 ? 0 : (s > dim ? dim : s);
+        e = e < 0 ? 0 : (e > dim ? dim : e);
 
-        start[axis] = s;
-        end[axis]   = e;
+        start[axis] = (int)s;
+        end[axis]   = (int)e;
         step[axis]  = st_val;
     }
 
@@ -1372,6 +1400,24 @@ static Tensor* op_cast(const CMLONNXNode* n, TensorMap* m) {
     case 3:
         target = DTYPE_INT8;
         break;
+    case 4:
+        target = DTYPE_UINT16;
+        break;
+    case 5:
+        target = DTYPE_INT16;
+        break;
+    case 9:
+        target = DTYPE_BOOL;
+        break;
+    case 12:
+        target = DTYPE_UINT32;
+        break;
+    case 13:
+        target = DTYPE_UINT64;
+        break;
+    case 16:
+        target = DTYPE_BFLOAT16;
+        break;
     case 6:
         target = DTYPE_INT32;
         break;
@@ -1385,8 +1431,8 @@ static Tensor* op_cast(const CMLONNXNode* n, TensorMap* m) {
         target = DTYPE_FLOAT64;
         break;
     default:
-        target = DTYPE_FLOAT32;
-        break;
+        LOG_ERROR("onnx_ops: Cast to ONNX type %d not supported by importer", to);
+        return NULL;
     }
 
     return tensor_cast(x, target);
@@ -1476,8 +1522,8 @@ static Tensor* op_constant(const CMLONNXNode* n, TensorMap* m) {
         return t;
     }
 
-    LOG_WARNING("onnx_ops: Constant node '%s' has no recognised value attribute", n->name);
-    return tensor_full((int[]){1}, 1, NULL, 0.0f);
+    LOG_ERROR("onnx_ops: Constant node '%s' has no recognised value attribute", n->name);
+    return NULL;
 }
 
 /**
@@ -1511,8 +1557,6 @@ static Tensor* op_expand(const CMLONNXNode* n, TensorMap* m) {
     if (!operand_ints_ready(shape_t, &count) || count < 1 || count > 8)
         return NULL;
 
-    /* Unidirectional (right-aligned) broadcast: lift the input to the output
-     * rank first so every output dim maps onto an input dim. */
     int shift = count - x->ndim;
     if (shift > 0) {
         int shp[8];
@@ -1522,7 +1566,7 @@ static Tensor* op_expand(const CMLONNXNode* n, TensorMap* m) {
         if (!x)
             return NULL;
     } else if (shift < 0) {
-        return NULL; /* ONNX forbids lowering the rank */
+        return NULL;
     }
 
     int shape[8];
@@ -1613,9 +1657,10 @@ static Tensor* op_range(const CMLONNXNode* n, TensorMap* m) {
     if (d0 == 0.0)
         return NULL;
 
-    int count = (int)ceil((l0 - s0) / d0);
-    if (count < 0)
-        count = 0;
+    double span = ceil((l0 - s0) / d0);
+    if (!(span < (double)INT_MAX))
+        return NULL;
+    int count = span > 0.0 ? (int)span : 0;
 
     int shape[1]     = {count};
     TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .has_dtype = true};
@@ -1649,9 +1694,6 @@ static Tensor* op_cumsum(const CMLONNXNode* n, TensorMap* m) {
         return NULL;
     int axis = (int)operand_int(axis_t, 0);
 
-    /* Compose the exclusive/reverse variants from the inclusive scan:
-     *   reverse   -> flip, scan, flip back
-     *   exclusive -> inclusive scan minus the element itself (sum_{j<i}) */
     Tensor* y = reverse ? tensor_flip(x, axis) : x;
     if (!y)
         return NULL;
@@ -1684,11 +1726,11 @@ static Tensor* op_scatter_nd(const CMLONNXNode* n, TensorMap* m) {
     if (q < 1 || q > data->ndim)
         return NULL;
 
-    size_t outer = 1; /* number of indexed slices */
+    size_t outer = 1;
     for (int i = 0; i < k - 1; i++)
         outer *= (size_t)idx->shape[i];
 
-    size_t slice_elems = 1; /* elements per indexed slice */
+    size_t slice_elems = 1;
     for (int i = q; i < data->ndim; i++)
         slice_elems *= (size_t)data->shape[i];
 
@@ -1715,7 +1757,7 @@ static Tensor* op_scatter_nd(const CMLONNXNode* n, TensorMap* m) {
         for (int t = 0; t < q; t++) {
             int ix = (int)operand_int(idx, (int)(e * (size_t)q + (size_t)t));
             if (ix < 0)
-                ix += data->shape[t]; /* negative indices wrap */
+                ix += data->shape[t];
             if (ix < 0 || ix >= data->shape[t]) {
                 LOG_ERROR("onnx_ops: ScatterND index out of range for dim %d", t);
                 cml_free(out);
@@ -1764,7 +1806,6 @@ static void resize_sample_coord(int in_size, int out_size, bool linear, ResizeCo
         u = (float)o * scale;
         break;
     case RESIZE_COORD_ALIGN_CORNERS:
-        /* Endpoints coincide; out_size==1 collapses to the first sample. */
         u = (out_size > 1) ? (float)o * (float)(in_size - 1) / (float)(out_size - 1) : 0.0f;
         break;
     case RESIZE_COORD_PYTORCH_HALF_PIXEL:
@@ -1784,7 +1825,7 @@ static void resize_sample_coord(int in_size, int out_size, bool linear, ResizeCo
             v = (int)ceilf(u);
         else if (strcmp(nearest_mode, "round_prefer_ceil") == 0)
             v = (int)ceilf(u - 0.5f);
-        else /* round_prefer_floor (ONNX default) */
+        else
             v = (int)floorf(u + 0.5f);
         if (v < 0)
             v = 0;
@@ -1855,18 +1896,24 @@ static Tensor* op_resize(const CMLONNXNode* n, TensorMap* m) {
     int out_shape[8];
     size_t out_numel = 1;
     for (int i = 0; i < x->ndim; i++) {
-        int od;
+        long long od;
         if (have_sizes && zcount == x->ndim) {
-            od = (int)operand_int(sizes_t, i);
+            od = operand_int(sizes_t, i);
         } else if (scales && scount == x->ndim) {
-            od = (int)floorf((float)x->shape[i] * scales[i]);
+            double v = floor((double)x->shape[i] * (double)scales[i]);
+            od       = (v >= 1.0 && v < (double)INT_MAX) ? (long long)v : (v >= 1.0 ? -1 : 0);
         } else {
             LOG_ERROR("onnx_ops: Resize needs valid 'scales' or 'sizes' input");
             return NULL;
         }
+        if (od > INT_MAX || od < 0 || x->shape[i] < 1 ||
+            (out_numel > 0 && (size_t)(od ? od : 1) > SIZE_MAX / sizeof(float) / out_numel)) {
+            LOG_ERROR("onnx_ops: Resize output dim %d is invalid", i);
+            return NULL;
+        }
         if (od < 1)
             od = 1;
-        out_shape[i] = od;
+        out_shape[i] = (int)od;
         out_numel *= (size_t)od;
     }
 
@@ -1893,8 +1940,6 @@ static Tensor* op_resize(const CMLONNXNode* n, TensorMap* m) {
                 two[ntwo++] = d;
         }
 
-        /* Linear interpolation sums over the corners that actually vary;
-         * every other dim contributes a single fixed index. */
         float val = 0.0f;
         for (int mask = 0; mask < (1 << ntwo); mask++) {
             float w    = 1.0f;
@@ -1946,18 +1991,25 @@ static int reduce_axes(const CMLONNXNode* n, TensorMap* m, int ndim, int* axes) 
         int acount = 0;
         if (!operand_ints_ready(axes_t, &acount))
             return -1;
-        for (int i = 0; i < acount && count < 8; i++)
+        if (acount > 8)
+            return -1;
+        for (int i = 0; i < acount; i++)
             axes[count++] = (int)operand_int(axes_t, i);
     } else {
         int acount        = 0;
         const int64_t* av = attr_ints(n, "axes", &acount);
-        for (int i = 0; av && i < acount && count < 8; i++)
+        if (acount > 8)
+            return -1;
+        for (int i = 0; av && i < acount; i++)
             axes[count++] = (int)av[i];
     }
 
-    for (int i = 0; i < count; i++)
+    for (int i = 0; i < count; i++) {
         if (axes[i] < 0)
             axes[i] += ndim;
+        if (axes[i] < 0 || axes[i] >= ndim)
+            return -1;
+    }
     return count;
 }
 
@@ -1991,7 +2043,7 @@ static Tensor* run_reduction(const CMLONNXNode* n, TensorMap* m, reduce_fn fn) {
     ReduceParams rp = {
         .dims     = axes,
         .num_dims = count,
-        .keepdim  = attr_int(n, "keepdim", 1) != 0,
+        .keepdim  = attr_int(n, "keepdims", 1) != 0,
     };
     return fn(x, &rp);
 }
@@ -2061,11 +2113,13 @@ static Tensor* arg_reduce(const CMLONNXNode* n, TensorMap* m, reduce_fn fn) {
     int axis = (int)attr_int(n, "axis", 0);
     if (axis < 0)
         axis += x->ndim;
+    if (axis < 0 || axis >= x->ndim)
+        return NULL;
 
     ReduceParams rp = {
         .dims     = &axis,
         .num_dims = 1,
-        .keepdim  = attr_int(n, "keepdim", 1) != 0,
+        .keepdim  = attr_int(n, "keepdims", 1) != 0,
     };
     return fn(x, &rp);
 }
@@ -2199,9 +2253,7 @@ static Tensor* split_piece(Tensor* x, int axis, int start, int end) {
 }
 
 /**
- * Multi-output: registers every piece in the tensor map itself and returns
- * output 0; cml_onnx_run skips its blanket single-result assignment when a
- * node declares more than one output.
+ * Import an ONNX Split node, registering every output in the map and returning output 0.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
  * @return (Tensor*)
@@ -2220,13 +2272,28 @@ static Tensor* op_split(const CMLONNXNode* n, TensorMap* m) {
     int num_out                     = n->num_outputs;
     int sizes[CML_ONNX_MAX_OUTPUTS] = {0};
 
-    int scount       = 0;
-    Tensor* splits_t = inp(n, m, 1);
-    if (operand_ints_ready(splits_t, &scount) && scount == num_out) {
-        for (int i = 0; i < num_out; i++)
-            sizes[i] = (int)operand_int(splits_t, i);
+    int scount            = 0;
+    Tensor* splits_t      = inp(n, m, 1);
+    const int64_t* asplit = attr_ints(n, "split", &scount);
+    if (splits_t || asplit) {
+        if (splits_t && !operand_ints_ready(splits_t, &scount))
+            return NULL;
+        if (scount != num_out)
+            return NULL;
+        long long total = 0;
+        for (int i = 0; i < num_out; i++) {
+            long long v = splits_t ? operand_int(splits_t, i) : asplit[i];
+            if (v < 0 || v > x->shape[axis])
+                return NULL;
+            sizes[i] = (int)v;
+            total += v;
+        }
+        if (total != x->shape[axis]) {
+            LOG_ERROR("onnx_ops: Split sizes sum to %lld, axis has %d", total, x->shape[axis]);
+            return NULL;
+        }
     } else {
-        int chunk     = (x->shape[axis] + num_out - 1) / num_out; /* ceil split */
+        int chunk     = (x->shape[axis] + num_out - 1) / num_out;
         int remaining = x->shape[axis];
         for (int i = 0; i < num_out; i++) {
             sizes[i] = (chunk < remaining) ? chunk : remaining;
@@ -2439,9 +2506,6 @@ static const OnnxOpEntry g_op_table[] = {
     {"Max", op_elw_max},
     {"Sum", op_sum_all},
     {"Mean", op_elw_mean},
-    /* These close a round-trip hole: the exporter emits all of them (see the
-     * UOp->ONNX map in onnx_export.c), but the importer could not parse them, so
-     * a CML-exported model failed to re-import with "unsupported op". */
     {"Sin", op_sin},
     {"Cos", op_cos},
     {"Less", op_less},
@@ -2510,7 +2574,6 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
         }
     }
 
-    /* Skip inputs that are also initializers (ONNX convention) */
     int input_idx = 0;
     for (int i = 0; i < g->num_inputs && input_idx < num_inputs; i++) {
         const char* iname = g->inputs[i].name;
@@ -2530,7 +2593,6 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
             return -2;
         }
 
-        /* Handlers index per-dimension scratch arrays sized for rank 8. */
         for (int j = 0; j < node->num_inputs; j++) {
             Tensor* t = inp(node, map, j);
             if (t && t->ndim > 8) {
@@ -2548,9 +2610,6 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
             return -3;
         }
 
-        /* Multi-output handlers (Split) register every output themselves;
-         * assigning `result` to all names would clobber the siblings with
-         * output 0. */
         if (node->num_outputs <= 1) {
             for (int j = 0; j < node->num_outputs; j++) {
                 if (node->outputs[j]) {

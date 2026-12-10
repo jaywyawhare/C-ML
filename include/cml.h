@@ -19,9 +19,6 @@
 #include "core/safetensors.h"
 #include "backend/profiling.h"
 #include "backend/backend_buffer.h"
-#include "alloc/graph_allocator.h"
-#include "core/computation_graph.h"
-#include "core/graph_context.h"
 #include "ops/uops.h"
 #include "ops/ir/ir.h"
 #include "ops/ir/export.h"
@@ -37,7 +34,6 @@
 #include "autograd/autograd.h"
 #include "autograd/loss_functions.h"
 #include "autograd/amp.h"
-#include "autograd/checkpointing.h"
 #include "autograd/forward_mode.h"
 #include "tensor/sparse_tensor.h"
 
@@ -89,7 +85,7 @@ Tensor* cml_empty(int* shape, int ndim, const TensorConfig* config);
 Tensor* cml_zeros(int* shape, int ndim, const TensorConfig* config);
 Tensor* cml_ones(int* shape, int ndim, const TensorConfig* config);
 Tensor* cml_full(int* shape, int ndim, const TensorConfig* config, float value);
-Tensor* cml_tensor(void* data, int* shape, int ndim, const TensorConfig* config);
+Tensor* cml_tensor(const void* data, const int* shape, int ndim, const TensorConfig* config);
 Tensor* cml_zeros_2d(int rows, int cols);
 Tensor* cml_ones_2d(int rows, int cols);
 Tensor* cml_empty_2d(int rows, int cols);
@@ -99,24 +95,19 @@ Tensor* cml_ones_1d(int size);
 Tensor* cml_empty_1d(int size);
 Tensor* cml_tensor_1d(const float* data, int size);
 
-/* 1-D FFT. cml_fft_1d transforms separate real/imag buffers in place (radix-2 for
- * power-of-two n, O(n^2) DFT otherwise); inverse!=0 = inverse (1/n normalized).
- * cml_fft transforms a complex signal tensor stored as [n,2] and returns [n,2]. */
 int cml_fft_1d(float* re, float* im, int n, int inverse);
 Tensor* cml_fft(Tensor* x, int inverse);
-Tensor* cml_fft2(Tensor* x, int inverse);                /* 2-D FFT of [H,W,2] complex image */
-Tensor* cml_rfft(Tensor* x);                             /* real-input FFT of [n] -> [n/2+1,2] */
-Tensor* cml_irfft(Tensor* x, int n);                     /* inverse real FFT of [n/2+1,2] -> [n] */
-Tensor* cml_convolve1d(Tensor* a, Tensor* b, int mode);  /* 0 full, 1 same, 2 valid */
-Tensor* cml_correlate1d(Tensor* a, Tensor* b, int mode); /* 0 full, 1 same, 2 valid */
+Tensor* cml_fft2(Tensor* x, int inverse);
+Tensor* cml_rfft(Tensor* x);
+Tensor* cml_irfft(Tensor* x, int n);
+Tensor* cml_convolve1d(Tensor* a, Tensor* b, int mode);
+Tensor* cml_correlate1d(Tensor* a, Tensor* b, int mode);
 Tensor* cml_histogram(Tensor* a, int bins, float lo, float hi);
 Tensor* cml_bincount(Tensor* a, int minlength);
 int cml_searchsorted(Tensor* sorted, float value, int right);
 Tensor* cml_interp1d(Tensor* x, Tensor* xp, Tensor* fp);
 
 Tensor* cml_add(Tensor* a, Tensor* b);
-/* In-place elementwise (eager): a op= b into a's realized buffer, no allocation.
- * f32 only; b matches a, is a scalar, or a trailing broadcast. Not autograd-tracked. */
 Tensor* cml_add_(Tensor* a, Tensor* b);
 Tensor* cml_sub_(Tensor* a, Tensor* b);
 Tensor* cml_mul_(Tensor* a, Tensor* b);
@@ -296,8 +287,6 @@ Tensor* cml_pad_replicate(Tensor* a, int* pad_widths, int num_dims);
 Tensor* cml_unfold(Tensor* a, int kernel_size, int stride);
 Tensor* cml_sort(Tensor* a, int dim, bool descending);
 Tensor* cml_topk(Tensor* a, int k, int dim, bool largest, bool sorted);
-/* Like cml_topk but also writes the k index tensor through indices_out
- * (NULL stores nothing). */
 Tensor* cml_topk_with_indices(Tensor* a, int k, int dim, bool largest, Tensor** indices_out);
 Tensor* cml_masked_select(Tensor* a, Tensor* mask);
 Tensor** cml_meshgrid(Tensor** tensors, int num_tensors, int* num_outputs);
@@ -518,28 +507,15 @@ bool cml_requires_grad(Tensor* t);
 void cml_set_requires_grad(Tensor* t, bool requires_grad);
 bool cml_is_leaf(Tensor* t);
 
-/*
- * Free all IR nodes from forward/backward passes.
- * Safe to call after optimizer step since gradients are already materialized.
- */
 void cml_reset_ir_context(void);
 
 /**
- * Soft reset: free IR nodes but keep the execution plan cache and buffer cache alive.
- * Use this between same-shape iterations (inference or a training loop) so each
- * step reuses the cached plan and kernels instead of re-planning from scratch.
- * Memory stays bounded; it is the faster default for a fixed-shape training loop.
+ * Free IR nodes but keep the plan and buffer caches for same-shape iterations.
  */
 void cml_reset_ir_graph_only(void);
 
-/* End-of-training-step boundary: detaches `keep` (typically the loss, so its
- * value stays readable) from the autograd graph, then discards the accumulated
- * graph so the next step starts fresh. Call once per optimizer step in a
- * hand-written training loop to avoid unbounded graph growth on reused
- * parameters. Safe to call with keep == NULL. */
 void cml_autograd_step_end(Tensor* keep);
 
-/* Post-step graph+plan-cache reset; call once per optimizer step (see cml.c). */
 void cml_autograd_reset_after_step(void);
 void cml_optim_realize_params(Optimizer* opt);
 
@@ -593,6 +569,7 @@ extern "C" {
 int cml_init(void);
 int cml_cleanup(void);
 void cml_register_cleanup_context(CleanupContext* ctx);
+void cml_unregister_cleanup_context(CleanupContext* ctx);
 void cml_get_version(int* major, int* minor, int* patch, const char** version_string);
 const char* cml_get_build_info(void);
 bool cml_is_initialized(void);
@@ -607,4 +584,4 @@ CMLGlobalErrorHandler cml_get_error_handler(void);
 }
 #endif
 
-#endif // CML_H
+#endif

@@ -8,8 +8,6 @@
 #include "core/model_architecture.h"
 #include "backend/device.h"
 #include "core/config.h"
-#include "core/computation_graph.h"
-#include "core/graph_context.h"
 #include "nn.h"
 #include "nn/layers.h"
 #include "nn/layers/sequential.h"
@@ -22,7 +20,6 @@
 #include "autograd/autograd.h"
 #include "autograd/loss_functions.h"
 #include "autograd/amp.h"
-#include "autograd/checkpointing.h"
 #include "tensor/sparse_tensor.h"
 #include "nn/layers/rnn.h"
 #include "nn/layers/conv_transpose3d.h"
@@ -168,9 +165,7 @@ void cml_track_dataset(Dataset* dataset) {
 }
 
 /**
- * Counterpart to cml_track_dataset, called from dataset_free. Without it a
- * dataset the caller frees itself stays in the tracking table, and the
- * at-exit sweep frees it a second time.
+ * Remove a dataset from the tracking table; called from dataset_free.
  * @param dataset (Dataset*)
  * @return (void)
  */
@@ -187,60 +182,44 @@ void cml_untrack_dataset(Dataset* dataset) {
 }
 
 /**
- * atexit handler: detach the IR context, then free every tracked resource.
+ * Release every tracked resource and global runtime state in dependency order.
  * @return (void)
  */
-static void cml_auto_cleanup(void) {
-    if (!g_cml_initialized) {
-        return;
-    }
-
-    // FIRST: Reset global IR context to detach all tensors from IR
-    // This must happen before freeing any tensors to prevent dangling pointers
+static void cml_teardown(void) {
+    threadpool_set_global(NULL);
     cml_ir_reset_global_context();
 
     if (g_cleanup_contexts) {
-        for (size_t i = 0; i < g_num_cleanup_contexts; i++) {
-            if (g_cleanup_contexts[i]) {
+        for (size_t i = 0; i < g_num_cleanup_contexts; i++)
+            if (g_cleanup_contexts[i])
                 cleanup_context_free(g_cleanup_contexts[i]);
-            }
-        }
         cml_free(g_cleanup_contexts);
         g_cleanup_contexts          = NULL;
         g_num_cleanup_contexts      = 0;
         g_cleanup_contexts_capacity = 0;
     }
-
     if (g_tracked_datasets) {
-        for (size_t i = 0; i < g_num_datasets; i++) {
-            if (g_tracked_datasets[i]) {
+        for (size_t i = 0; i < g_num_datasets; i++)
+            if (g_tracked_datasets[i])
                 dataset_free(g_tracked_datasets[i]);
-            }
-        }
         cml_free(g_tracked_datasets);
         g_tracked_datasets  = NULL;
         g_num_datasets      = 0;
         g_datasets_capacity = 0;
     }
-
     if (g_tracked_optimizers) {
-        for (size_t i = 0; i < g_num_optimizers; i++) {
-            if (g_tracked_optimizers[i]) {
+        for (size_t i = 0; i < g_num_optimizers; i++)
+            if (g_tracked_optimizers[i])
                 optimizer_free(g_tracked_optimizers[i]);
-            }
-        }
         cml_free(g_tracked_optimizers);
         g_tracked_optimizers  = NULL;
         g_num_optimizers      = 0;
         g_optimizers_capacity = 0;
     }
-
     if (g_tracked_modules) {
-        for (size_t i = 0; i < g_num_modules; i++) {
-            if (g_tracked_modules[i]) {
+        for (size_t i = 0; i < g_num_modules; i++)
+            if (g_tracked_modules[i])
                 module_free(g_tracked_modules[i]);
-            }
-        }
         cml_free(g_tracked_modules);
         g_tracked_modules  = NULL;
         g_num_modules      = 0;
@@ -248,21 +227,14 @@ static void cml_auto_cleanup(void) {
     }
 
     device_cleanup();
-
-    cml_graph_context_cleanup();
-
     training_metrics_cleanup_global();
-
     autograd_shutdown();
 
     if (CML_HAS_ERRORS()) {
-        printf("\nErrors occurred during execution\n");
+        fprintf(stderr, "\nErrors occurred during execution\n");
         error_stack_print_all();
-        printf("Last error: %s (code: %d)\n", CML_LAST_ERROR(), CML_LAST_ERROR_CODE());
-    } else {
-        printf("\nExecution completed successfully\n");
+        fprintf(stderr, "Last error: %s (code: %d)\n", CML_LAST_ERROR(), CML_LAST_ERROR_CODE());
     }
-
     error_stack_cleanup();
 
     cml_cleanup_buffer_cache();
@@ -270,6 +242,15 @@ static void cml_auto_cleanup(void) {
 
     g_cml_initialized = false;
     g_cml_init_count  = 0;
+}
+
+/**
+ * At-exit hook: tear the library down if the program never called cml_cleanup.
+ * @return (void)
+ */
+static void cml_auto_cleanup(void) {
+    if (g_cml_initialized)
+        cml_teardown();
 }
 
 /**
@@ -293,6 +274,22 @@ void cml_register_cleanup_context(CleanupContext* ctx) {
     }
 
     g_cleanup_contexts[g_num_cleanup_contexts++] = ctx;
+}
+
+/**
+ * Drop a cleanup context from the at-exit sweep so freeing it manually cannot double-free.
+ * @param ctx (CleanupContext*)
+ * @return (void)
+ */
+void cml_unregister_cleanup_context(CleanupContext* ctx) {
+    if (!ctx || !g_cleanup_contexts)
+        return;
+    for (size_t i = 0; i < g_num_cleanup_contexts; i++) {
+        if (g_cleanup_contexts[i] == ctx) {
+            g_cleanup_contexts[i] = NULL;
+            return;
+        }
+    }
 }
 
 /**
@@ -339,14 +336,8 @@ static void check_and_launch_viz(void) {
 
     char cmd[2048];
     snprintf(cmd, sizeof(cmd), "python \"%s\" \"%s\"", script_path, exe_path);
-    if (system(cmd) != 0) { /* best-effort launch of the viz script */
+    if (system(cmd) != 0) {
     }
-
-    // Note: On Windows, system() waits for the command to finish.
-    // If we want async, we'd need CreateProcess.
-    // For viz, blocking might be annoying if it doesn't return.
-    // However, the python script spawns subprocesses, so it might be okay
-    // if it returns quickly or if we want to block until viz is closed.
 
 #elif defined(__APPLE__)
     uint32_t size = sizeof(exe_path);
@@ -363,14 +354,11 @@ static void check_and_launch_viz(void) {
     char python_cmd[]                  = "python3";
     char* viz_argv[]                   = {python_cmd, script_buf, exe_path, NULL};
 
-    // Fork and exec to avoid blocking the main process if possible,
-    // or just use execvp if we want to replace (but we are in a constructor...)
-    // Wait, this is a constructor. We shouldn't replace the process!
     execvp("python3", viz_argv);
 
 #else
     char cmdline[4096] = {0};
-    char* args[64]     = {0}; // Max 64 arguments
+    char* args[64]     = {0};
     int argc           = 0;
 
     FILE* f = fopen("/proc/self/cmdline", "r");
@@ -380,7 +368,7 @@ static void check_and_launch_viz(void) {
 
         char* p   = cmdline;
         char* end = cmdline + cmdlen;
-        while (p < end && argc < 62) { // Leave room for python3 and script
+        while (p < end && argc < 62) {
             if (*p) {
                 args[argc++] = p;
                 p += strlen(p);
@@ -430,9 +418,7 @@ static const char* g_build_info = "C-ML Library\n"
                                   "Features: autograd, nn, optim, logging, memory_management";
 
 /**
- * Map the DEFAULT_FLOAT env var (FLOAT32/FLOAT/HALF/FLOAT16/BFLOAT16/FLOAT64/
- * DOUBLE) to a DType, mirroring tinygrad's DEFAULT_FLOAT. Falls back to
- * DTYPE_FLOAT32 when unset or unrecognized.
+ * Map the DEFAULT_FLOAT env var to a DType, defaulting to DTYPE_FLOAT32.
  * @return (DType)
  */
 static DType cml_default_float_from_env(void) {
@@ -469,14 +455,8 @@ int cml_init(void) {
 
     error_stack_init();
 
-    /* Read the central flag registry from the environment before anything else
-     * so DEBUG/NOOPT/etc. take effect for the rest of initialization. */
     cml_flags_init();
 
-    /* VIZ and NO_EXPORT ask for opposite things: one wants the dashboard files,
-     * the other guarantees none are written. Honouring a precedence rule would
-     * mean a run started with VIZ=1 silently producing nothing, with no hint
-     * why -- so reject the combination instead of quietly picking a winner. */
     if (cml_flag_enabled(CML_FLAG_VIZ) && cml_flag_enabled(CML_FLAG_NO_EXPORT)) {
         LOG_ERROR("VIZ=1 and NO_EXPORT=1 are mutually exclusive: VIZ asks for the "
                   "dashboard exports, NO_EXPORT guarantees no files are written. "
@@ -486,8 +466,6 @@ int cml_init(void) {
         return -1;
     }
 
-    /* DEBUG=n raises the log verbosity (default is ERROR-only):
-     *   0 -> ERROR (quiet), 1-2 -> INFO, >=3 -> DEBUG (everything). */
     int debug = cml_flag(CML_FLAG_DEBUG);
     cml_set_log_level(debug >= 3 ? LOG_LEVEL_DEBUG : debug >= 1 ? LOG_LEVEL_INFO : LOG_LEVEL_ERROR);
     if (debug >= 1)
@@ -495,7 +473,6 @@ int cml_init(void) {
 
     cml_set_default_device(DEVICE_CPU);
 
-    /* DEFAULT_FLOAT overrides the default float dtype (tinygrad-style). */
     cml_set_default_dtype(cml_default_float_from_env());
 
     cml_random_seed();
@@ -504,10 +481,6 @@ int cml_init(void) {
 
     training_metrics_init_global();
 
-    cml_graph_context_init();
-
-    /* Global worker pool for parallel elementwise/reduction kernels
-     * (simd_*_parallel). Thread count: CML_THREADS, else auto-detect. */
     {
         const char* threads_env = getenv("CML_THREADS");
         size_t threads   = (threads_env && atoi(threads_env) > 0) ? (size_t)atoi(threads_env) : 0;
@@ -556,78 +529,7 @@ int cml_cleanup(void) {
     }
 
     LOG_INFO("Cleaning up C-ML Library");
-
-    g_cml_initialized = false;
-    g_cml_init_count  = 0;
-
-    /* Stop workers before any teardown touches shared state.
-     * threadpool_set_global(NULL) destroys the previous pool. */
-    threadpool_set_global(NULL);
-
-    // Reset global IR context FIRST to detach all tensors from IR
-    // This must happen before freeing any tensors to prevent dangling pointers
-    cml_ir_reset_global_context();
-
-    cml_graph_context_cleanup();
-
-    if (g_tracked_datasets) {
-        for (size_t i = 0; i < g_num_datasets; i++) {
-            if (g_tracked_datasets[i]) {
-                dataset_free(g_tracked_datasets[i]);
-                g_tracked_datasets[i] = NULL;
-            }
-        }
-        cml_free(g_tracked_datasets);
-        g_tracked_datasets  = NULL;
-        g_num_datasets      = 0;
-        g_datasets_capacity = 0;
-    }
-
-    if (g_tracked_optimizers) {
-        for (size_t i = 0; i < g_num_optimizers; i++) {
-            if (g_tracked_optimizers[i]) {
-                optimizer_free(g_tracked_optimizers[i]);
-                g_tracked_optimizers[i] = NULL;
-            }
-        }
-        cml_free(g_tracked_optimizers);
-        g_tracked_optimizers  = NULL;
-        g_num_optimizers      = 0;
-        g_optimizers_capacity = 0;
-    }
-
-    if (g_tracked_modules) {
-        for (size_t i = 0; i < g_num_modules; i++) {
-            if (g_tracked_modules[i]) {
-                module_free(g_tracked_modules[i]);
-                g_tracked_modules[i] = NULL;
-            }
-        }
-        cml_free(g_tracked_modules);
-        g_tracked_modules  = NULL;
-        g_num_modules      = 0;
-        g_modules_capacity = 0;
-    }
-
-    device_cleanup();
-
-    training_metrics_cleanup_global();
-
-    autograd_shutdown();
-
-    if (CML_HAS_ERRORS()) {
-        printf("\nErrors occurred during execution\n");
-        error_stack_print_all();
-        printf("Last error: %s (code: %d)\n", CML_LAST_ERROR(), CML_LAST_ERROR_CODE());
-    } else {
-        printf("\nExecution completed successfully\n");
-    }
-
-    error_stack_cleanup();
-
-    cml_cleanup_buffer_cache();
-    cml_exec_pool_shutdown();
-
+    cml_teardown();
     LOG_INFO("C-ML Library cleanup completed");
     return 0;
 }
@@ -893,12 +795,12 @@ Tensor* cml_full(int* shape, int ndim, const TensorConfig* config, float value) 
 /**
  * Public API: tensor copied from a raw data buffer (-> tensor_from_data).
  * @param data (void*)
- * @param shape (int*)
+ * @param shape (const int*)
  * @param ndim (int)
  * @param config (const TensorConfig*)
  * @return (Tensor*)
  */
-Tensor* cml_tensor(void* data, int* shape, int ndim, const TensorConfig* config) {
+Tensor* cml_tensor(const void* data, const int* shape, int ndim, const TensorConfig* config) {
     return tensor_from_data(data, shape, ndim, config);
 }
 
@@ -1199,10 +1101,6 @@ Tensor* cml_transpose(Tensor* a, int dim1, int dim2) { return tensor_transpose(a
 Tensor* cml_reshape(Tensor* a, int* new_shape, int new_ndim) {
     if (!a || !new_shape || new_ndim <= 0)
         return NULL;
-    /* Route through uop_reshape so the reshape is a differentiable graph node
-     * (or an autograd-attached view), not a bare tensor_reshape view that
-     * severs the backward graph -- gradients would not reach producers of the
-     * reshaped tensor (e.g. attention/transformer blocks did not train). */
     ReshapeParams p = {.new_shape = new_shape, .new_ndim = new_ndim};
     return uop_reshape(a, &p);
 }
@@ -1787,15 +1685,6 @@ void cml_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool crea
     tensor_backward(tensor, gradient, retain_graph, create_graph);
 }
 
-/* End-of-training-step boundary. Detaches `keep` (typically the loss) from the
- * autograd graph - materializing its data so callers can still read it - and
- * then discards the accumulated forward/backward graph. Without this, a hand-
- * written training loop that reuses the same parameters piles every step's graph
- * onto them, so each backward re-traverses all prior steps (O(n^2) blow-up and
- * compounding gradients). The C convergence tests get this implicitly by freeing
- * the loss each step; this gives the same guarantee explicitly and is safe for
- * language bindings that keep the loss object alive (it's detached first, so the
- * reset never frees a tensor the caller still references). */
 /**
  * Declared in ops/ir/graph_cache.c - drops cached execution plans (whose tensor
  * pointers dangle once the graph is freed) without freeing the pooled buffers.
@@ -1805,26 +1694,19 @@ void cml_graph_cache_reset_global(void);
 
 void cml_autograd_step_end(Tensor* keep) {
     if (keep)
-        tensor_realize(keep); /* materialize + detach so the reset won't free it */
+        tensor_realize(keep);
     cml_autograd_reset_after_step();
 }
 
 /**
- * Post-optimizer-step graph reset. Frees the accumulated autograd graph AND
- * drops the execution-plan cache, which would otherwise keep pointers into this
- * step's freed intermediate buffers and be replayed (crash) for a differently-
- * allocated tensor of the same shape - e.g. a second model in the same process.
- * The pooled buffers themselves and the parameters' realized data are kept, so
- * this is safe to call every step (unlike the full cml_reset_ir_context).
+ * Free the autograd graph and execution-plan cache after an optimizer step, keeping pooled and
+ * parameter buffers.
  * @return (void)
  */
 void cml_autograd_reset_after_step(void) { cml_ir_reset_graph_only(); }
 
 /**
- * Materialize every parameter (and its gradient) into owned storage, so they no
- * longer borrow data from execution-plan buffers. Called before the plan cache
- * is dropped in a training step, which would otherwise free the buffers the
- * parameters point at.
+ * Copy every parameter and its gradient into owned storage so they stop borrowing plan buffers.
  * @param opt (Optimizer*)
  * @return (void)
  */
@@ -2172,21 +2054,19 @@ Tensor* cml_std(Tensor* a, int dim, bool unbiased, bool keepdim) {
 }
 
 /**
- * squeeze/unsqueeze are size-1-dim reshapes; route through cml_reshape so they
- * build a differentiable graph node rather than a bare view (which severed the
- * backward graph, as raw reshape did before its fix).
+ * Remove a size-1 dim via cml_reshape so the result stays differentiable.
  * @param a (Tensor*)
  * @param dim (int)
  * @return (Tensor*)
  */
 Tensor* cml_squeeze(Tensor* a, int dim) {
-    if (!a || a->ndim < 1)
+    if (!a || a->ndim < 1 || a->ndim > 17)
         return tensor_squeeze(a, dim);
     int nd = a->ndim;
     if (dim < 0)
         dim += nd;
-    if (dim < 0 || dim >= nd || a->shape[dim] != 1)
-        return cml_reshape(a, a->shape, nd); /* nothing to drop: identity reshape */
+    if (nd == 1 || dim < 0 || dim >= nd || a->shape[dim] != 1)
+        return cml_reshape(a, a->shape, nd);
     int shape[16], j = 0;
     for (int i = 0; i < nd; i++)
         if (i != dim)

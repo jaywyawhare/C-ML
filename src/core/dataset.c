@@ -181,9 +181,8 @@ static Batch* prefetch_queue_dequeue(PrefetchQueue* queue, int* batch_idx) {
 }
 
 /**
- * Materialize batch number `batch_idx` by gathering its shuffled sample rows
- * into fresh X/y tensors; returns NULL past the end or when dropping a short
- * final batch.
+ * Gather the shuffled rows of batch batch_idx into new X/y tensors; NULL past the end or for a
+ * dropped short batch.
  * @param loader (DataLoader*)
  * @param batch_idx (int)
  * @return (Batch*)
@@ -234,11 +233,11 @@ static Batch* load_batch_at_index(DataLoader* loader, int batch_idx) {
     if (X_data && y_data && dataset_X && dataset_y) {
         for (int i = 0; i < actual_batch_size; i++) {
             int sample_idx = loader->shuffled_indices[start_idx + i];
-            memcpy(X_data + i * loader->dataset->input_size,
-                   dataset_X + sample_idx * loader->dataset->input_size,
+            memcpy(X_data + (size_t)i * loader->dataset->input_size,
+                   dataset_X + (size_t)sample_idx * loader->dataset->input_size,
                    (size_t)loader->dataset->input_size * sizeof(float));
-            memcpy(y_data + i * loader->dataset->output_size,
-                   dataset_y + sample_idx * loader->dataset->output_size,
+            memcpy(y_data + (size_t)i * loader->dataset->output_size,
+                   dataset_y + (size_t)sample_idx * loader->dataset->output_size,
                    (size_t)loader->dataset->output_size * sizeof(float));
         }
     }
@@ -264,22 +263,19 @@ static void* worker_prefetch_batches(void* arg) {
 
     while (!queue->shutdown) {
         for (int i = 0; i < prefetch_count; i++) {
-            /* Shared atomic cursor: workers partition the epoch instead of
-             * each duplicating the same head of the batch sequence. */
             int batch_idx = atomic_fetch_add((_Atomic int*)&loader->prefetch_cursor, 1);
             if (batch_idx >= loader->total_batches) {
-                break; // No more batches
+                break;
             }
 
             Batch* batch = load_batch_at_index(loader, batch_idx);
-            if (batch) {
-                prefetch_queue_enqueue(queue, batch, batch_idx);
-            }
+            if (batch && prefetch_queue_enqueue(queue, batch, batch_idx) != 0)
+                batch_free(batch);
         }
         if (atomic_load((_Atomic int*)&loader->prefetch_cursor) >= loader->total_batches) {
             break;
         }
-        struct timespec ts = {0, 1000000}; // 1ms
+        struct timespec ts = {0, 1000000};
         nanosleep(&ts, NULL);
     }
 
@@ -378,7 +374,6 @@ int dataset_load_arrays(Dataset* dataset, float* X, float* y, int num_samples, i
         LOG_ERROR("Failed to create input tensor");
         return -1;
     }
-    /* Realize immediately: dataset tensors must survive IR graph resets. */
     tensor_realize(dataset->X);
 
     int y_shape[2] = {num_samples, output_size};
@@ -480,14 +475,11 @@ int dataset_get_statistics(Dataset* dataset, void* stats) {
         return -1;
     }
 
-    /* Compute statistics if not already present */
     if (!dataset->feature_means || !dataset->feature_stds || !dataset->feature_mins ||
         !dataset->feature_maxs) {
         cml_dataset_compute_stats(dataset);
     }
 
-    /* If caller provided a stats buffer, copy the four arrays into it.
-     * Layout: float[4][input_size] = { means, stds, mins, maxs } */
     if (stats && dataset->feature_means && dataset->feature_stds && dataset->feature_mins &&
         dataset->feature_maxs) {
         size_t sz  = (size_t)dataset->input_size * sizeof(float);
@@ -510,9 +502,6 @@ void dataset_free(Dataset* dataset) {
     if (!dataset)
         return;
 
-    /* Drop out of the at-exit tracking table first, mirroring module_free and
-     * optimizer_free. Without this a caller-freed dataset is freed a second
-     * time by cml_auto_cleanup. */
     extern void cml_untrack_dataset(Dataset*);
     cml_untrack_dataset(dataset);
 
@@ -552,6 +541,23 @@ void dataset_free(Dataset* dataset) {
         cml_free(dataset->filepath);
 
     cml_free(dataset);
+}
+
+/**
+ * Deep-copy a class-name array so each dataset owns (and frees) its own names.
+ * @param names (char**)
+ * @param count (int)
+ * @return (char**)
+ */
+static char** copy_class_names(char** names, int count) {
+    if (!names || count <= 0)
+        return NULL;
+    char** out = cml_calloc((size_t)count, sizeof(char*));
+    if (!out)
+        return NULL;
+    for (int i = 0; i < count; i++)
+        out[i] = names[i] ? cml_strdup(names[i]) : NULL;
+    return out;
 }
 
 /**
@@ -598,7 +604,7 @@ int dataset_split(Dataset* dataset, float train_ratio, Dataset** train_dataset,
     (*train_dataset)->device        = dataset->device;
     (*train_dataset)->num_classes   = dataset->num_classes;
     (*train_dataset)->is_normalized = dataset->is_normalized;
-    (*train_dataset)->class_names   = dataset->class_names;
+    (*train_dataset)->class_names   = copy_class_names(dataset->class_names, dataset->num_classes);
 
     (*val_dataset)->num_samples   = val_size;
     (*val_dataset)->input_size    = dataset->input_size;
@@ -607,9 +613,8 @@ int dataset_split(Dataset* dataset, float train_ratio, Dataset** train_dataset,
     (*val_dataset)->device        = dataset->device;
     (*val_dataset)->num_classes   = dataset->num_classes;
     (*val_dataset)->is_normalized = dataset->is_normalized;
-    (*val_dataset)->class_names   = dataset->class_names;
+    (*val_dataset)->class_names   = copy_class_names(dataset->class_names, dataset->num_classes);
 
-    /* Copy normalization statistics if present */
     if (dataset->feature_mins && dataset->feature_maxs) {
         size_t stat_sz                 = (size_t)dataset->input_size * sizeof(float);
         (*train_dataset)->feature_mins = cml_malloc(stat_sz);
@@ -674,12 +679,10 @@ int dataset_split(Dataset* dataset, float train_ratio, Dataset** train_dataset,
             return -1;
         }
 
-        for (int i = 0; i < train_size; i++) {
-            memcpy(train_X + i * dataset->input_size, source_X_data + i * dataset->input_size,
-                   (size_t)dataset->input_size * sizeof(float));
-            memcpy(train_y + i * dataset->output_size, source_y_data + i * dataset->output_size,
-                   (size_t)dataset->output_size * sizeof(float));
-        }
+        memcpy(train_X, source_X_data,
+               (size_t)train_size * (size_t)dataset->input_size * sizeof(float));
+        memcpy(train_y, source_y_data,
+               (size_t)train_size * (size_t)dataset->output_size * sizeof(float));
 
         TensorConfig train_config = {.dtype      = dataset->dtype,
                                      .device     = dataset->device,
@@ -714,13 +717,10 @@ int dataset_split(Dataset* dataset, float train_ratio, Dataset** train_dataset,
             return -1;
         }
 
-        for (int i = 0; i < val_size; i++) {
-            int src_idx = train_size + i;
-            memcpy(val_X + i * dataset->input_size, source_X_data + src_idx * dataset->input_size,
-                   (size_t)dataset->input_size * sizeof(float));
-            memcpy(val_y + i * dataset->output_size, source_y_data + src_idx * dataset->output_size,
-                   (size_t)dataset->output_size * sizeof(float));
-        }
+        memcpy(val_X, source_X_data + (size_t)train_size * dataset->input_size,
+               (size_t)val_size * (size_t)dataset->input_size * sizeof(float));
+        memcpy(val_y, source_y_data + (size_t)train_size * dataset->output_size,
+               (size_t)val_size * (size_t)dataset->output_size * sizeof(float));
 
         int val_input_shape[]   = {val_size, dataset->input_size};
         int val_target_shape[]  = {val_size, dataset->output_size};
@@ -750,6 +750,27 @@ int dataset_split(Dataset* dataset, float train_ratio, Dataset** train_dataset,
     }
 
     return 0;
+}
+
+/**
+ * Copy rows [start, start+count) of `src` (data `sx`/`sy`) into fresh X/y tensors on `dst`.
+ * @param src (const Dataset*)
+ * @param sx (const float*)
+ * @param sy (const float*)
+ * @param start (int)
+ * @param count (int)
+ * @param dst (Dataset*)
+ * @return (int)
+ */
+static int fill_slice(const Dataset* src, const float* sx, const float* sy, int start, int count,
+                      Dataset* dst) {
+    int x_shape[]    = {count, src->input_size};
+    int y_shape[]    = {count, src->output_size};
+    TensorConfig cfg = {
+        .dtype = src->dtype, .device = src->device, .has_dtype = true, .has_device = true};
+    dst->X = tensor_from_data(sx + (size_t)start * src->input_size, x_shape, 2, &cfg);
+    dst->y = tensor_from_data(sy + (size_t)start * src->output_size, y_shape, 2, &cfg);
+    return dst->X && dst->y ? 0 : -1;
 }
 
 /**
@@ -815,18 +836,12 @@ int dataset_split_three(Dataset* dataset, float train_ratio, float val_ratio,
     }
 
     if (dataset->X && dataset->y) {
-        int train_input_shape[]  = {train_size, dataset->input_size};
-        int train_target_shape[] = {train_size, dataset->output_size};
-
-        float* train_X_data = (float*)tensor_data_ptr(dataset->X);
-        float* train_y_data = (float*)tensor_data_ptr(dataset->y);
-
-        float* train_X =
-            cml_malloc((size_t)train_size * (size_t)dataset->input_size * sizeof(float));
-        float* train_y = cml_malloc((size_t)train_size * sizeof(float));
-
-        if (!train_X || !train_y) {
-            LOG_ERROR("Failed to allocate training data");
+        const float* sx = (const float*)tensor_data_ptr(dataset->X);
+        const float* sy = (const float*)tensor_data_ptr(dataset->y);
+        if (!sx || !sy || fill_slice(dataset, sx, sy, 0, train_size, *train_dataset) != 0 ||
+            fill_slice(dataset, sx, sy, train_size, val_size, *val_dataset) != 0 ||
+            fill_slice(dataset, sx, sy, train_size + val_size, test_size, *test_dataset) != 0) {
+            LOG_ERROR("Failed to build split datasets");
             dataset_free(*train_dataset);
             dataset_free(*val_dataset);
             dataset_free(*test_dataset);
@@ -835,90 +850,6 @@ int dataset_split_three(Dataset* dataset, float train_ratio, float val_ratio,
             *test_dataset  = NULL;
             return -1;
         }
-
-        for (int i = 0; i < train_size; i++) {
-            for (int j = 0; j < dataset->input_size; j++) {
-                train_X[i * dataset->input_size + j] = train_X_data[i * dataset->input_size + j];
-            }
-            train_y[i] = train_y_data[i];
-        }
-
-        TensorConfig train_config = {.dtype      = dataset->dtype,
-                                     .device     = dataset->device,
-                                     .has_dtype  = true,
-                                     .has_device = true};
-        (*train_dataset)->X       = tensor_from_data(train_X, train_input_shape, 2, &train_config);
-        (*train_dataset)->y       = tensor_from_data(train_y, train_target_shape, 2, &train_config);
-        cml_free(train_X);
-        cml_free(train_y);
-        int val_input_shape[]  = {val_size, dataset->input_size};
-        int val_target_shape[] = {val_size, dataset->output_size};
-
-        float* val_X = cml_malloc((size_t)val_size * (size_t)dataset->input_size * sizeof(float));
-        float* val_y = cml_malloc((size_t)val_size * sizeof(float));
-
-        if (!val_X || !val_y) {
-            LOG_ERROR("Failed to allocate validation data");
-            dataset_free(*train_dataset);
-            dataset_free(*val_dataset);
-            dataset_free(*test_dataset);
-            *train_dataset = NULL;
-            *val_dataset   = NULL;
-            *test_dataset  = NULL;
-            return -1;
-        }
-
-        for (int i = 0; i < val_size; i++) {
-            int src_idx = train_size + i;
-            for (int j = 0; j < dataset->input_size; j++) {
-                val_X[i * dataset->input_size + j] =
-                    train_X_data[src_idx * dataset->input_size + j];
-            }
-            val_y[i] = train_y_data[src_idx];
-        }
-
-        TensorConfig val_config = {.dtype      = dataset->dtype,
-                                   .device     = dataset->device,
-                                   .has_dtype  = true,
-                                   .has_device = true};
-        (*val_dataset)->X       = tensor_from_data(val_X, val_input_shape, 2, &val_config);
-        (*val_dataset)->y       = tensor_from_data(val_y, val_target_shape, 2, &val_config);
-        cml_free(val_X);
-        cml_free(val_y);
-        int test_input_shape[]  = {test_size, dataset->input_size};
-        int test_target_shape[] = {test_size, dataset->output_size};
-
-        float* test_X = cml_malloc((size_t)test_size * (size_t)dataset->input_size * sizeof(float));
-        float* test_y = cml_malloc((size_t)test_size * sizeof(float));
-
-        if (!test_X || !test_y) {
-            LOG_ERROR("Failed to allocate test data");
-            dataset_free(*train_dataset);
-            dataset_free(*val_dataset);
-            dataset_free(*test_dataset);
-            *train_dataset = NULL;
-            *val_dataset   = NULL;
-            *test_dataset  = NULL;
-            return -1;
-        }
-
-        for (int i = 0; i < test_size; i++) {
-            int src_idx = train_size + val_size + i;
-            for (int j = 0; j < dataset->input_size; j++) {
-                test_X[i * dataset->input_size + j] =
-                    train_X_data[src_idx * dataset->input_size + j];
-            }
-            test_y[i] = train_y_data[src_idx];
-        }
-
-        TensorConfig test_config = {.dtype      = dataset->dtype,
-                                    .device     = dataset->device,
-                                    .has_dtype  = true,
-                                    .has_device = true};
-        (*test_dataset)->X       = tensor_from_data(test_X, test_input_shape, 2, &test_config);
-        (*test_dataset)->y       = tensor_from_data(test_y, test_target_shape, 2, &test_config);
-        cml_free(test_X);
-        cml_free(test_y);
     }
     (*train_dataset)->num_samples = train_size;
     (*train_dataset)->input_size  = dataset->input_size;
@@ -975,7 +906,6 @@ int dataset_normalize(Dataset* dataset, const char* method) {
     }
 
     if (strcmp(method, "zscore") == 0) {
-        // Z-score normalization: (x - mean) / std
         if (!dataset->feature_means || !dataset->feature_stds) {
             LOG_ERROR("Feature statistics not available for Z-score normalization");
             return -1;
@@ -988,7 +918,7 @@ int dataset_normalize(Dataset* dataset, const char* method) {
             for (int j = 0; j < dataset->input_size; j++) {
                 float mean = dataset->feature_means[j];
                 float std  = dataset->feature_stds[j];
-                if (std > 1e-8f) { // Avoid division by zero
+                if (std > 1e-8f) {
                     int idx     = i * dataset->input_size + j;
                     X_data[idx] = (X_data[idx] - mean) / std;
                 }
@@ -996,9 +926,7 @@ int dataset_normalize(Dataset* dataset, const char* method) {
         }
 
         dataset->is_normalized = true;
-
     } else if (strcmp(method, "minmax") == 0) {
-        // Min-Max normalization: (x - min) / (max - min)
         if (!dataset->feature_mins || !dataset->feature_maxs) {
             LOG_ERROR("Feature statistics not available for Min-Max normalization");
             return -1;
@@ -1012,7 +940,7 @@ int dataset_normalize(Dataset* dataset, const char* method) {
                 float min_val = dataset->feature_mins[j];
                 float max_val = dataset->feature_maxs[j];
                 float range   = max_val - min_val;
-                if (range > 1e-8f) { // Avoid division by zero
+                if (range > 1e-8f) {
                     int idx     = i * dataset->input_size + j;
                     X_data[idx] = (X_data[idx] - min_val) / range;
                 }
@@ -1020,7 +948,6 @@ int dataset_normalize(Dataset* dataset, const char* method) {
         }
 
         dataset->is_normalized = true;
-
     } else {
         LOG_ERROR("Unknown normalization method: %s", method);
         return -1;
@@ -1226,8 +1153,8 @@ DataLoader* dataloader_create(Dataset* dataset, int batch_size, bool shuffle) {
     loader->batch_size      = batch_size;
     loader->shuffle         = shuffle;
     loader->drop_last       = false;
-    loader->num_workers     = 0; // Single-threaded by default
-    loader->prefetch_factor = 2; // Prefetch 2 batches by default
+    loader->num_workers     = 0;
+    loader->prefetch_factor = 2;
     loader->pin_memory      = false;
 
     loader->current_batch = 0;
@@ -1262,6 +1189,69 @@ DataLoader* dataloader_create(Dataset* dataset, int batch_size, bool shuffle) {
 }
 
 /**
+ * Signal the prefetch queue to shut down, join every worker, and drop queued batches,
+ * leaving the queue reusable for another epoch.
+ * @param loader (DataLoader*)
+ * @return (void)
+ */
+static void dataloader_stop_workers(DataLoader* loader) {
+    PrefetchQueue* queue = (PrefetchQueue*)loader->prefetch_queue;
+    if (!queue)
+        return;
+    pthread_mutex_lock(&queue->mutex);
+    queue->shutdown = true;
+    pthread_cond_broadcast(&queue->not_empty);
+    pthread_cond_broadcast(&queue->not_full);
+    pthread_mutex_unlock(&queue->mutex);
+
+    pthread_t* threads = (pthread_t*)loader->worker_threads;
+    for (int i = 0; threads && i < loader->num_active_workers; i++)
+        pthread_join(threads[i], NULL);
+    loader->num_active_workers = 0;
+
+    while (queue->size > 0) {
+        batch_free(queue->batches[queue->front]);
+        queue->front = (queue->front + 1) % queue->capacity;
+        queue->size--;
+    }
+    queue->front    = 0;
+    queue->rear     = 0;
+    queue->shutdown = false;
+}
+
+/**
+ * Launch the loader's prefetch workers over the current epoch.
+ * @param loader (DataLoader*)
+ * @return (void)
+ */
+static void dataloader_start_workers(DataLoader* loader) {
+    pthread_t* threads      = (pthread_t*)loader->worker_threads;
+    WorkerContext* contexts = (WorkerContext*)loader->worker_contexts;
+    for (int i = 0; i < loader->num_workers; i++) {
+        contexts[i].loader      = loader;
+        contexts[i].queue       = (PrefetchQueue*)loader->prefetch_queue;
+        contexts[i].worker_id   = i;
+        contexts[i].thread_pool = NULL;
+        if (pthread_create(&threads[loader->num_active_workers], NULL, worker_prefetch_batches,
+                           &contexts[i]) != 0)
+            LOG_WARNING("Failed to create worker thread %d", i);
+        else
+            loader->num_active_workers++;
+    }
+}
+
+/**
+ * Number of batches an epoch actually yields (the short tail is excluded under drop_last).
+ * @param loader (DataLoader*)
+ * @return (int)
+ */
+static int dataloader_epoch_batches(const DataLoader* loader) {
+    if (loader->drop_last && loader->dataset->num_samples % loader->batch_size != 0)
+        return loader->total_batches - 1;
+    return loader->total_batches;
+}
+
+/**
  * Stop any prefetch workers, join them, and free the loader and its buffers.
  * @param loader (DataLoader*)
  * @return (void)
@@ -1270,15 +1260,10 @@ void dataloader_free(DataLoader* loader) {
     if (!loader)
         return;
     if (loader->num_workers > 0 && loader->prefetch_queue) {
-        PrefetchQueue* queue = (PrefetchQueue*)loader->prefetch_queue;
-        prefetch_queue_free(queue);
-        if (loader->worker_threads) {
-            pthread_t* threads = (pthread_t*)loader->worker_threads;
-            for (int i = 0; i < loader->num_active_workers; i++) {
-                pthread_join(threads[i], NULL);
-            }
-            cml_free(threads);
-        }
+        dataloader_stop_workers(loader);
+        prefetch_queue_free((PrefetchQueue*)loader->prefetch_queue);
+        if (loader->worker_threads)
+            cml_free(loader->worker_threads);
 
         if (loader->worker_contexts) {
             cml_free(loader->worker_contexts);
@@ -1304,6 +1289,9 @@ int dataloader_reset(DataLoader* loader) {
     if (!loader)
         return -1;
 
+    bool workers = loader->num_workers > 0 && loader->prefetch_queue;
+    if (workers)
+        dataloader_stop_workers(loader);
     loader->current_batch = 0;
     loader->current_epoch++;
     atomic_store((_Atomic int*)&loader->prefetch_cursor, 0);
@@ -1314,6 +1302,8 @@ int dataloader_reset(DataLoader* loader) {
                    (size_t)loader->dataset->num_samples * sizeof(int));
         }
     }
+    if (workers)
+        dataloader_start_workers(loader);
 
     return 0;
 }
@@ -1329,15 +1319,17 @@ Batch* dataloader_next_batch(DataLoader* loader) {
         return NULL;
 
     if (loader->current_batch >= loader->total_batches) {
-        return NULL; // No more batches
+        return NULL;
     }
-    if (loader->num_workers > 0 && loader->prefetch_queue) {
+    if (loader->num_workers > 0 && loader->prefetch_queue && loader->num_active_workers > 0) {
+        if (loader->current_batch >= dataloader_epoch_batches(loader))
+            return NULL;
         PrefetchQueue* queue = (PrefetchQueue*)loader->prefetch_queue;
         int batch_idx;
         Batch* batch = prefetch_queue_dequeue(queue, &batch_idx);
 
         if (batch) {
-            loader->current_batch = batch_idx + 1;
+            loader->current_batch++;
             return batch;
         }
     }
@@ -1345,7 +1337,7 @@ Batch* dataloader_next_batch(DataLoader* loader) {
     int end_idx   = start_idx + loader->batch_size;
     if (end_idx > loader->dataset->num_samples) {
         if (loader->drop_last) {
-            return NULL; // Drop incomplete batch
+            return NULL;
         }
         end_idx = loader->dataset->num_samples;
     }
@@ -1534,21 +1526,9 @@ DataLoader* dataloader_create_with_workers(Dataset* dataset, int batch_size, boo
 
         loader->worker_threads  = threads;
         loader->worker_contexts = contexts;
-        for (int i = 0; i < num_workers; i++) {
-            contexts[i].loader      = loader;
-            contexts[i].queue       = queue;
-            contexts[i].worker_id   = i;
-            contexts[i].thread_pool = NULL;
-
-            if (pthread_create(&threads[i], NULL, worker_prefetch_batches, &contexts[i]) != 0) {
-                LOG_WARNING("Failed to create worker thread %d", i);
-            } else {
-                loader->num_active_workers++;
-            }
-        }
+        dataloader_start_workers(loader);
     } else {
         loader->num_workers = 0;
-        /* single-threaded fallback */
     }
 
     return loader;
@@ -1579,7 +1559,6 @@ int dataloader_get_batch_tensors(DataLoader* loader, Tensor*** batch_inputs,
         return 0;
     }
 
-    /* Clone tensors so returned pointers remain valid after batch_free(). */
     (*batch_inputs)[0]  = tensor_clone(batch_get_input(batch));
     (*batch_targets)[0] = tensor_clone(batch_get_targets(batch));
 
@@ -1742,7 +1721,7 @@ int transform_normalize(Dataset* dataset, float* mean, float* std) {
         for (int j = 0; j < dataset->input_size; j++) {
             float m = mean[j];
             float s = std[j];
-            if (s < 1e-8f) { // Avoid division by zero
+            if (s < 1e-8f) {
                 s = 1.0f;
             }
             int idx     = i * dataset->input_size + j;
@@ -1767,9 +1746,8 @@ int transform_normalize(Dataset* dataset, float* mean, float* std) {
 }
 
 /**
- * Build a new dataset from the rows of @p dataset at the given @p indices, copying the
- * feature/target rows and carrying over class and normalization metadata. Returns NULL
- * on a bad argument or allocation failure; the caller owns the result.
+ * Build a new dataset from the rows at indices, keeping class and normalization metadata; NULL on
+ * failure.
  * @param dataset (Dataset*)
  * @param indices (const int*)
  * @param count (int)
@@ -1803,9 +1781,7 @@ Dataset* dataset_gather(Dataset* dataset, const int* indices, int count) {
     }
     Dataset* ds = dataset_from_arrays(X, y, count, in, out);
     if (ds) {
-        ds->num_classes = dataset->num_classes;
-        /* class_names is left NULL (not shared) so each gathered set owns its own
-         * metadata and dataset_free never double-frees the parent's names. */
+        ds->num_classes   = dataset->num_classes;
         ds->is_normalized = dataset->is_normalized;
     }
     cml_free(X);
@@ -1813,7 +1789,6 @@ Dataset* dataset_gather(Dataset* dataset, const int* indices, int count) {
     return ds;
 }
 
-/* Deterministic in-place Fisher-Yates over idx[0..n) using a small LCG seeded by seed. */
 static void shuffle_indices(int* idx, int n, unsigned int seed) {
     unsigned int s = seed ? seed : 1u;
     for (int i = n - 1; i > 0; i--) {
@@ -1826,9 +1801,8 @@ static void shuffle_indices(int* idx, int n, unsigned int seed) {
 }
 
 /**
- * K-fold split: fold @p fold in [0,k) becomes the validation set and the rest the
- * training set. With @p shuffle the row order is permuted deterministically by @p seed
- * first. Writes new datasets to @p train and @p val (caller frees). Returns 0 on success.
+ * K-fold split of dataset into train and val (fold fold of k, optionally shuffled by seed); 0 on
+ * success.
  * @param dataset (Dataset*)
  * @param k (int)
  * @param fold (int)
@@ -1888,10 +1862,8 @@ int dataset_kfold(Dataset* dataset, int k, int fold, bool shuffle, unsigned int 
 }
 
 /**
- * Stratified k-fold: like dataset_kfold but each class's samples are distributed across
- * the folds (round-robin per class after a per-class deterministic shuffle), keeping the
- * class balance of every fold close to the whole. Uses the integer-rounded target of a
- * single-output dataset as the class. Returns 0 on success.
+ * Stratified k-fold split that keeps each fold's class balance close to the whole dataset; 0 on
+ * success.
  * @param dataset (Dataset*)
  * @param k (int)
  * @param fold (int)
@@ -1912,7 +1884,6 @@ int dataset_kfold_stratified(Dataset* dataset, int k, int fold, unsigned int see
     if (!ydat)
         return -1;
 
-    /* Assign each sample a fold: group by class, shuffle within class, round-robin. */
     int* order = cml_malloc((size_t)n * sizeof(int));
     int* sfold = cml_malloc((size_t)n * sizeof(int));
     if (!order || !sfold) {
@@ -1920,6 +1891,8 @@ int dataset_kfold_stratified(Dataset* dataset, int k, int fold, unsigned int see
         cml_free(sfold);
         return -1;
     }
+    for (int i = 0; i < n; i++)
+        sfold[i] = i % k;
     int nc = dataset->num_classes > 0 ? dataset->num_classes : 1;
     for (int c = 0; c < nc; c++) {
         int cnt = 0;

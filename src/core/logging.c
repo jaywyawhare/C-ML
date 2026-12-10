@@ -18,9 +18,7 @@ LogLevel g_log_level = LOG_LEVEL_ERROR;
 void cml_set_log_level(LogLevel level) { g_log_level = level; }
 
 /**
- * Format and emit a log record. Every ERROR is also pushed onto the thread-local
- * error stack so it stays queryable; records below the active level are suppressed
- * from stderr but errors are still recorded.
+ * Format and emit a log record, also recording errors on the thread-local error stack.
  * @param level (LogLevel)
  * @param file (const char*)
  * @param line (int)
@@ -37,10 +35,6 @@ void cml_log_message(LogLevel level, const char* file, int line, const char* fun
     vsnprintf(msg, sizeof(msg), format, args);
     va_end(args);
 
-    /* Unified error propagation: every ERROR is recorded in the thread-local
-     * error stack so failures are queryable via cml_get_last_error() /
-     * cml_get_last_error_code() regardless of a function's NULL/-1 return
-     * convention.  Re-entry guarded in case error_stack_push logs. */
     if (level == LOG_LEVEL_ERROR) {
         static __thread bool in_push = false;
         if (!in_push) {
@@ -54,14 +48,17 @@ void cml_log_message(LogLevel level, const char* file, int line, const char* fun
         return;
     }
 
-    time_t now         = time(NULL);
-    struct tm* tm_info = localtime(&now);
-    char time_str[20];
-    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+    if ((unsigned)level > LOG_LEVEL_ERROR)
+        level = LOG_LEVEL_ERROR;
+
+    time_t now = time(NULL);
+    struct tm tm_info;
+    char time_str[20] = "";
+    if (localtime_r(&now, &tm_info))
+        strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &tm_info);
 
     const char* level_str[] = {"DEBUG", "INFO", "WARNING", "ERROR"};
 
-    /* Color the level tag on a TTY unless NO_COLOR is set (tinygrad-style). */
     static const char* level_color[] = {"\033[90m", "\033[36m", "\033[33m", "\033[31m"};
     bool use_color = !cml_flag_enabled(CML_FLAG_NO_COLOR) && isatty(fileno(stderr));
 

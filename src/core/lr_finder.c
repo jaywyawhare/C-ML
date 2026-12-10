@@ -38,7 +38,6 @@ CMLLRFindResult* cml_lr_range_find(Module* model, DataLoader* loader, Optimizer*
         return NULL;
     }
 
-    /* Snapshot parameters so the sweep leaves the model unchanged. */
     Parameter** params = NULL;
     int np             = 0;
     if (module_collect_parameters(model, &params, &np, true) != 0 || np <= 0) {
@@ -54,25 +53,32 @@ CMLLRFindResult* cml_lr_range_find(Module* model, DataLoader* loader, Optimizer*
         cml_free(snap_n);
         return NULL;
     }
+    bool snap_ok = true;
     for (int i = 0; i < np; i++) {
         Tensor* t = params[i] ? params[i]->tensor : NULL;
         if (!t)
             continue;
-        float* d = (float*)tensor_data_ptr(t);
-        if (!d)
+        void* d = tensor_data_ptr(t);
+        if (!d) {
+            snap_ok = false;
             continue;
-        snap_n[i] = t->numel;
-        snap[i]   = cml_malloc(t->numel * sizeof(float));
+        }
+        snap_n[i] = t->numel * cml_dtype_size(t->dtype);
+        snap[i]   = cml_malloc(snap_n[i] ? snap_n[i] : 1);
         if (snap[i])
-            memcpy(snap[i], d, t->numel * sizeof(float));
+            memcpy(snap[i], d, snap_n[i]);
+        else
+            snap_ok = false;
     }
 
     float orig_lr = opt->num_param_groups > 0 ? opt->param_groups[0].lr : lr_min;
 
-    CMLLRFindResult* r = cml_malloc(sizeof(CMLLRFindResult));
+    CMLLRFindResult* r = snap_ok ? cml_malloc(sizeof(CMLLRFindResult)) : NULL;
     float* lrs         = cml_malloc((size_t)num_steps * sizeof(float));
     float* losses      = cml_malloc((size_t)num_steps * sizeof(float));
     if (!r || !lrs || !losses) {
+        if (!snap_ok)
+            LOG_ERROR("cml_lr_range_find: cannot snapshot parameters");
         cml_free(r);
         cml_free(lrs);
         cml_free(losses);
@@ -115,8 +121,6 @@ CMLLRFindResult* cml_lr_range_find(Module* model, DataLoader* loader, Optimizer*
     r->losses = losses;
     r->count  = count;
 
-    /* Suggested LR = steepest loss drop between consecutive points; fall back to the
-     * LR at the minimum recorded loss. */
     if (count == 0) {
         r->suggested_lr = lr_min;
         goto restore;
@@ -145,9 +149,9 @@ restore:
         Tensor* t = params[i] ? params[i]->tensor : NULL;
         if (!t || !snap[i])
             continue;
-        float* d = (float*)tensor_data_ptr(t);
-        if (d && snap_n[i] == t->numel)
-            memcpy(d, snap[i], t->numel * sizeof(float));
+        void* d = tensor_data_ptr(t);
+        if (d && snap_n[i] == t->numel * cml_dtype_size(t->dtype))
+            memcpy(d, snap[i], snap_n[i]);
         cml_free(snap[i]);
     }
     optimizer_set_lr(opt, orig_lr);

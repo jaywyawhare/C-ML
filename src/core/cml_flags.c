@@ -1,5 +1,6 @@
 #include "core/cml_flags.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -29,7 +30,7 @@ static int flag_value(const char* v) {
     char* end;
     long n = strtol(v, &end, 10);
     if (end != v)
-        return (int)n;
+        return n > INT_MAX ? INT_MAX : (n < INT_MIN ? INT_MIN : (int)n);
     return !(strcasecmp(v, "false") == 0 || strcasecmp(v, "no") == 0 || strcasecmp(v, "off") == 0);
 }
 

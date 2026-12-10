@@ -59,7 +59,6 @@ float cml_accuracy(const int* y_true, const int* y_pred, int n) {
     return (float)correct / (float)n;
 }
 
-/* TP/FP/FN for class c from the confusion matrix (row = true, col = pred). */
 static void class_counts(const CMLConfusionMatrix* cm, int c, long* tp, long* fp, long* fn,
                          long* support) {
     int k  = cm->num_classes;
@@ -67,10 +66,10 @@ static void class_counts(const CMLConfusionMatrix* cm, int c, long* tp, long* fp
     t = cm->counts[c * k + c];
     for (int i = 0; i < k; i++) {
         if (i != c)
-            f += cm->counts[i * k + c]; /* predicted c but truly i */
-        s += cm->counts[c * k + i];     /* truly c */
+            f += cm->counts[i * k + c];
+        s += cm->counts[c * k + i];
     }
-    m   = s - t; /* truly c, predicted otherwise */
+    m   = s - t;
     *tp = t;
     *fp = f;
     *fn = m;
@@ -78,7 +77,6 @@ static void class_counts(const CMLConfusionMatrix* cm, int c, long* tp, long* fp
         *support = s;
 }
 
-/* Shared precision/recall/F1 core. kind: 0 precision, 1 recall, 2 f1. */
 static float prf(const CMLConfusionMatrix* cm, CMLAverage average, float* per_class, int kind) {
     if (!cm)
         return 0.0f;
@@ -117,7 +115,7 @@ static float prf(const CMLConfusionMatrix* cm, CMLAverage average, float* per_cl
             acc += (double)v * (double)support;
             total_support += (double)support;
         } else {
-            acc += v; /* macro and per-class both average unweighted */
+            acc += v;
             wsum += 1.0;
         }
     }
@@ -156,7 +154,6 @@ float cml_f1_score(const CMLConfusionMatrix* cm, CMLAverage average, float* per_
     return prf(cm, average, per_class, 2);
 }
 
-/* Ascending comparator on the scores pointed at by paired index entries. */
 typedef struct {
     float score;
     int label;
@@ -193,14 +190,13 @@ float cml_roc_auc(const int* y_true, const float* y_score, int n) {
         return 0.5f;
     }
     qsort(sl, (size_t)n, sizeof(ScoreLabel), scorelabel_cmp);
-    /* Assign average ranks (1-based), summing ranks of positive samples. */
     double rank_sum_pos = 0.0;
     int i               = 0;
     while (i < n) {
         int j = i;
         while (j < n && sl[j].score == sl[i].score)
             j++;
-        double avg_rank = ((double)(i + 1) + (double)j) / 2.0; /* ranks i+1..j */
+        double avg_rank = ((double)(i + 1) + (double)j) / 2.0;
         for (int t = i; t < j; t++)
             if (sl[t].label)
                 rank_sum_pos += avg_rank;
@@ -288,8 +284,7 @@ float cml_top_k_accuracy(const float* logits, int n_samples, int n_classes, cons
             continue;
         const float* row = logits + (size_t)s * n_classes;
         float tv         = row[t];
-        /* In top-k iff fewer than k classes score strictly higher than the true class. */
-        int higher = 0;
+        int higher       = 0;
         for (int c = 0; c < n_classes; c++)
             if (row[c] > tv)
                 higher++;
@@ -357,7 +352,6 @@ float cml_average_precision(const int* y_true, const float* y_score, int n) {
         cml_free(sl);
         return 0.0f;
     }
-    /* Sort descending by score (reuse the ascending comparator, iterate in reverse). */
     qsort(sl, (size_t)n, sizeof(ScoreLabel), scorelabel_cmp);
     long tp = 0, fp = 0;
     double ap = 0.0, prev_recall = 0.0;
@@ -366,6 +360,8 @@ float cml_average_precision(const int* y_true, const float* y_score, int n) {
             tp++;
         else
             fp++;
+        if (i > 0 && sl[i - 1].score == sl[i].score)
+            continue;
         double recall    = (double)tp / (double)total_pos;
         double precision = (double)tp / (double)(tp + fp);
         ap += (recall - prev_recall) * precision;
@@ -375,8 +371,6 @@ float cml_average_precision(const int* y_true, const float* y_score, int n) {
     return (float)ap;
 }
 
-/* Clipped count of matching n-grams: for each candidate n-gram, consume one equal,
- * not-yet-consumed reference n-gram. Returns the number matched. */
 static int clipped_ngram_matches(const int* cand, int cl, const int* ref, int rl, int n) {
     int cand_ng = cl - n + 1, ref_ng = rl - n + 1;
     if (cand_ng <= 0 || ref_ng <= 0)
@@ -421,10 +415,10 @@ float cml_bleu(const int* candidate, int cand_len, const int* reference, int ref
     for (int n = 1; n <= max_n; n++) {
         int cand_ng = cand_len - n + 1;
         if (cand_ng <= 0)
-            return 0.0f; /* candidate too short for this n */
+            return 0.0f;
         int m = clipped_ngram_matches(candidate, cand_len, reference, ref_len, n);
         if (m == 0)
-            return 0.0f; /* zero precision collapses BLEU to 0 */
+            return 0.0f;
         log_sum += log((double)m / (double)cand_ng);
     }
     double geo = exp(log_sum / max_n);
@@ -441,7 +435,7 @@ float cml_bleu(const int* candidate, int cand_len, const int* reference, int ref
  * @return (int)
  */
 int cml_edit_distance(const int* a, int alen, const int* b, int blen) {
-    if (alen < 0 || blen < 0)
+    if (alen < 0 || blen < 0 || (alen > 0 && !a) || (blen > 0 && !b))
         return -1;
     if (alen == 0)
         return blen;
@@ -611,6 +605,8 @@ float cml_pearson(const float* x, const float* y, int n) {
  * @return (void)
  */
 void cml_rankdata(const float* v, int n, float* out) {
+    if (!v || !out || n <= 0)
+        return;
     ScoreLabel* sl = cml_malloc((size_t)n * sizeof(ScoreLabel));
     if (!sl)
         return;
@@ -624,7 +620,7 @@ void cml_rankdata(const float* v, int n, float* out) {
         int j = i;
         while (j + 1 < n && sl[j + 1].score == sl[i].score)
             j++;
-        float rank = (i + j) / 2.0f + 1.0f; /* average of 1-based ranks i+1..j+1 */
+        float rank = (i + j) / 2.0f + 1.0f;
         for (int k = i; k <= j; k++)
             out[sl[k].label] = rank;
         i = j + 1;
@@ -812,7 +808,7 @@ float cml_ndcg(const float* y_score, const float* y_true_rel, int n, int k) {
         ranked[i].label = i;
         ideal[i]        = y_true_rel[i];
     }
-    qsort(ranked, (size_t)n, sizeof(ScoreLabel), scorelabel_cmp); /* ascending; read from the top */
+    qsort(ranked, (size_t)n, sizeof(ScoreLabel), scorelabel_cmp);
     qsort(ideal, (size_t)n, sizeof(float), float_desc_cmp);
     double dcg = 0.0, idcg = 0.0;
     for (int r = 0; r < k; r++) {
@@ -853,7 +849,7 @@ int cml_roc_curve(const int* y_true, const float* y_score, int n, float** fpr, f
         cml_free(sl);
         return -1;
     }
-    qsort(sl, (size_t)n, sizeof(ScoreLabel), scorelabel_cmp); /* ascending; read from the top */
+    qsort(sl, (size_t)n, sizeof(ScoreLabel), scorelabel_cmp);
     int distinct = 1;
     for (int i = 1; i < n; i++)
         if (sl[i].score != sl[i - 1].score)
@@ -927,7 +923,7 @@ int cml_precision_recall_curve(const int* y_true, const float* y_score, int n, f
         cml_free(suf_pos);
         return -1;
     }
-    qsort(sl, (size_t)n, sizeof(ScoreLabel), scorelabel_cmp); /* ascending */
+    qsort(sl, (size_t)n, sizeof(ScoreLabel), scorelabel_cmp);
     suf_pos[n] = 0;
     for (int i = n - 1; i >= 0; i--)
         suf_pos[i] = suf_pos[i + 1] + sl[i].label;
@@ -948,7 +944,7 @@ int cml_precision_recall_curve(const int* y_true, const float* y_score, int n, f
     }
     int k = 0;
     for (int i = 0; i < n;) {
-        float s  = sl[i].score; /* first index of this distinct value = threshold */
+        float s  = sl[i].score;
         long tp  = suf_pos[i];
         long tot = n - i;
         pr[k]    = (float)tp / tot;

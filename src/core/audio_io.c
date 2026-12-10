@@ -1,5 +1,3 @@
-/* RIFF/WAVE PCM audio I/O. Reads 8/16/24/32-bit integer PCM and 32-bit float; writes
- * 16-bit PCM. Samples are exchanged as interleaved floats in [-1, 1]. Host is little-endian. */
 #include "core/audio_io.h"
 #include <math.h>
 #include <stdint.h>
@@ -41,7 +39,7 @@ static void write_u16_le(FILE* f, uint16_t v) {
 }
 
 float* cml_wav_load(const char* path, int* frames, int* channels, int* sample_rate) {
-    FILE* f = fopen(path, "rb");
+    FILE* f = path ? fopen(path, "rb") : NULL;
     if (!f) {
         LOG_ERROR("wav: cannot open '%s'", path);
         return NULL;
@@ -62,8 +60,8 @@ float* cml_wav_load(const char* path, int* frames, int* channels, int* sample_ra
         uint32_t sz = read_u32_le(ch + 4);
         if (memcmp(ch, "fmt ", 4) == 0) {
             unsigned char fb[16];
-            uint32_t want = sz < 16 ? sz : 16;
-            if (fread(fb, 1, want, f) != want)
+            uint32_t want = 16;
+            if (sz < want || fread(fb, 1, want, f) != want)
                 break;
             fmt  = read_u16_le(fb);
             nch  = read_u16_le(fb + 2);
@@ -79,9 +77,11 @@ float* cml_wav_load(const char* path, int* frames, int* channels, int* sample_ra
             fseek(f, sz, SEEK_CUR);
         }
         if (sz & 1)
-            fseek(f, 1, SEEK_CUR); /* chunks are word-aligned */
+            fseek(f, 1, SEEK_CUR);
     }
-    if (data_pos < 0 || nch == 0 || bits == 0 || (fmt != 1 && fmt != 3)) {
+    if (data_pos < 0 || nch == 0 || (fmt != 1 && fmt != 3) ||
+        (fmt == 1 && bits != 8 && bits != 16 && bits != 24 && bits != 32) ||
+        (fmt == 3 && bits != 32)) {
         LOG_ERROR("wav: unsupported or incomplete format");
         fclose(f);
         return NULL;
@@ -107,13 +107,13 @@ float* cml_wav_load(const char* path, int* frames, int* channels, int* sample_ra
         if (fmt == 3 && bits == 32) {
             memcpy(&v, p, 4);
         } else if (bits == 8) {
-            v = ((int)p[0] - 128) / 128.0f; /* unsigned */
+            v = ((int)p[0] - 128) / 128.0f;
         } else if (bits == 16) {
             v = (int16_t)read_u16_le(p) / 32768.0f;
         } else if (bits == 24) {
             int32_t s = (int32_t)(p[0] | p[1] << 8 | p[2] << 16);
             if (s & 0x800000)
-                s |= ~0xffffff; /* sign-extend */
+                s |= ~0xffffff;
             v = s / 8388608.0f;
         } else if (bits == 32) {
             v = (int32_t)read_u32_le(p) / 2147483648.0f;
@@ -153,7 +153,7 @@ int cml_wav_save(const char* path, const float* samples, int frames, int channel
     fwrite("WAVE", 1, 4, f);
     fwrite("fmt ", 1, 4, f);
     write_u32_le(f, 16);
-    write_u16_le(f, 1); /* PCM */
+    write_u16_le(f, 1);
     write_u16_le(f, (uint16_t)channels);
     write_u32_le(f, (uint32_t)sample_rate);
     write_u32_le(f, byte_rate);

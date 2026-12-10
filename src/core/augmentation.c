@@ -92,7 +92,8 @@ Tensor* augment_random_crop(Tensor* input, int crop_height, int crop_width) {
     int height   = input->shape[2];
     int width    = input->shape[3];
 
-    if (crop_height > height || crop_width > width) {
+    if (crop_height <= 0 || crop_width <= 0 || crop_height > height || crop_width > width ||
+        input->dtype != DTYPE_FLOAT32) {
         LOG_ERROR("Crop size exceeds input size");
         return NULL;
     }
@@ -109,6 +110,10 @@ Tensor* augment_random_crop(Tensor* input, int crop_height, int crop_width) {
 
     float* in_data  = (float*)tensor_data_ptr(input);
     float* out_data = (float*)tensor_data_ptr(output);
+    if (!in_data || !out_data) {
+        tensor_free(output);
+        return NULL;
+    }
 
     for (int b = 0; b < batch; b++) {
         for (int c = 0; c < channels; c++) {
@@ -127,8 +132,6 @@ Tensor* augment_random_crop(Tensor* input, int crop_height, int crop_width) {
     return output;
 }
 
-/* Random 4D [N,C,H,W] flip with probability `prob`; `horizontal` mirrors width,
- * else height. Returns a clone when the flip doesn't fire. */
 /**
  * Allocate an output matching `input`'s shape/dtype and hand back both data
  * pointers -- the opening move of every augmentation.
@@ -138,6 +141,10 @@ Tensor* augment_random_crop(Tensor* input, int crop_height, int crop_width) {
  * @return (Tensor*)
  */
 static Tensor* aug_alloc_like(Tensor* input, float** in_data, float** out_data) {
+    if (input->dtype != DTYPE_FLOAT32) {
+        LOG_ERROR("augmentation requires a float32 tensor");
+        return NULL;
+    }
     TensorConfig config = {
         .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
     Tensor* output = tensor_empty(input->shape, input->ndim, &config);
@@ -145,6 +152,10 @@ static Tensor* aug_alloc_like(Tensor* input, float** in_data, float** out_data) 
         return NULL;
     *in_data  = (float*)tensor_data_ptr(input);
     *out_data = (float*)tensor_data_ptr(output);
+    if (!*in_data || !*out_data) {
+        tensor_free(output);
+        return NULL;
+    }
     return output;
 }
 
@@ -240,6 +251,8 @@ Tensor* augment_random_rotation(Tensor* input, float angle_min, float angle_max)
     int channels = input->shape[1];
     int height   = input->shape[2];
     int width    = input->shape[3];
+    if ((rotation_90 & 1) && height != width)
+        is_90_multiple = false;
 
     float *in_data, *out_data;
     Tensor* output = aug_alloc_like(input, &in_data, &out_data);
@@ -262,13 +275,13 @@ Tensor* augment_random_rotation(Tensor* input, float angle_min, float angle_max)
                                 b * channels * height * width + c * height * width + h * width + w;
                             int out_idx;
 
-                            if (rotation == 1) { // 90 degrees
+                            if (rotation == 1) {
                                 out_idx = b * channels * height * width + c * height * width +
                                           w * height + (height - 1 - h);
-                            } else if (rotation == 2) { // 180 degrees
+                            } else if (rotation == 2) {
                                 out_idx = b * channels * height * width + c * height * width +
                                           (height - 1 - h) * width + (width - 1 - w);
-                            } else { // 270 degrees
+                            } else {
                                 out_idx = b * channels * height * width + c * height * width +
                                           (width - 1 - w) * height + h;
                             }
@@ -287,7 +300,6 @@ Tensor* augment_random_rotation(Tensor* input, float angle_min, float angle_max)
                         float x = (float)out_w - center_x;
                         float y = (float)out_h - center_y;
 
-                        /* inverse rotation */
                         float in_x = x * cos_a + y * sin_a + center_x;
                         float in_y = -x * sin_a + y * cos_a + center_y;
 
@@ -346,10 +358,14 @@ Tensor* augment_color_jitter(Tensor* input, float brightness, float contrast, fl
         return NULL;
     }
 
+    if (input->shape[1] < 1) {
+        LOG_ERROR("Color jitter requires at least one channel");
+        return NULL;
+    }
     float bright_factor   = 1.0f + (rand_float() * 2.0f - 1.0f) * brightness;
     float contrast_factor = 1.0f + (rand_float() * 2.0f - 1.0f) * contrast;
     float sat_factor      = 1.0f + (rand_float() * 2.0f - 1.0f) * saturation;
-    float hue_factor      = (rand_float() * 2.0f - 1.0f) * hue; // Hue shift in [-hue, +hue]
+    float hue_factor      = (rand_float() * 2.0f - 1.0f) * hue;
 
     float *in_data, *out_data;
     Tensor* output = aug_alloc_like(input, &in_data, &out_data);
@@ -360,6 +376,7 @@ Tensor* augment_color_jitter(Tensor* input, float brightness, float contrast, fl
     int channels = input->shape[1];
     int height   = input->shape[2];
     int width    = input->shape[3];
+    memcpy(out_data, in_data, input->numel * sizeof(float));
 
     for (int b = 0; b < batch; b++) {
         for (int h = 0; h < height; h++) {
@@ -500,7 +517,7 @@ Tensor* augment_normalize(Tensor* input, float* mean, float* std, int num_channe
             float m = mean[c];
             float s = std[c];
             if (fabsf(s) < 1e-6f)
-                s = 1.0f; // Avoid division by zero
+                s = 1.0f;
 
             for (int h = 0; h < height; h++) {
                 for (int w = 0; w < width; w++) {
@@ -601,9 +618,7 @@ static bool same_shape(const Tensor* a, const Tensor* b) {
 }
 
 /**
- * Zero a random size x size square (shared across channels) in each image of a 4D
- * NCHW batch -- the "cutout"/random-erasing regulariser. A box is clamped to the
- * image, so edge positions erase a smaller region. Returns a new tensor.
+ * Zero a random size x size square in each image of an NCHW batch; returns a new tensor.
  * @param input (Tensor*)
  * @param size (int)
  * @return (Tensor*)
@@ -681,10 +696,7 @@ Tensor* augment_mixup(Tensor* a, Tensor* b, float lambda) {
 }
 
 /**
- * CutMix: copy batch `a`, then paste the box [top, top+box_h) x [left, left+box_w)
- * from `b` over it (all channels). The label-mix weight is lambda = 1 - box_area /
- * (height*width). Both tensors must be 4D NCHW and identically shaped; the box is
- * clamped to the image. Returns a new tensor.
+ * CutMix: paste a box from `b` over a copy of `a` (both NCHW, same shape); returns a new tensor.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @param top (int)

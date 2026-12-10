@@ -25,17 +25,18 @@ int optimizer_load(Optimizer* optimizer, const char* filepath);
 int optimizer_save_stream(Optimizer* optimizer, FILE* file);
 int optimizer_load_stream(Optimizer* optimizer, FILE* file);
 
+int tensor_load_checked(Tensor* dst, Tensor* src, const char* key);
+FILE* cml_atomic_open(const char* path);
+int cml_atomic_commit(FILE* f, const char* path, bool ok);
+
 typedef struct NamedParameter {
-    char* name; // Non-const so we can allocate and free
+    char* name;
     Parameter* parameter;
 } NamedParameter;
 
 int module_named_parameters(Module* module, NamedParameter** named_params, int* num_params);
 void module_named_parameters_free(NamedParameter* named_params, int num_params);
 
-/* Non-trainable module state (BatchNorm running stats and friends), named
- * "<module index>.<buffer name>". Saving only parameters silently reset these on
- * load, so eval-mode inference normalized against a freshly-initialized module. */
 typedef struct NamedBuffer {
     char* name;
     Tensor* tensor;
@@ -48,4 +49,4 @@ void module_named_buffers_free(NamedBuffer* nb, int count);
 }
 #endif
 
-#endif // CML_CORE_SERIALIZATION_H
+#endif

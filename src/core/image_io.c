@@ -4,10 +4,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
-
-/* ---- DEFLATE inflate (RFC 1951), canonical-Huffman "puff" style ---------- */
 
 #define INFLATE_MAXBITS 15
 #define INFLATE_MAXLCODES 286
@@ -141,7 +140,7 @@ static int inf_codes(Inflater* s, const Huff* lh, const Huff* dh) {
         if (sym < 0)
             return -1;
         if (sym == 256)
-            return 0; /* end of block */
+            return 0;
         if (sym < 256) {
             if (inf_put(s, (unsigned char)sym) != 0)
                 return -1;
@@ -150,11 +149,17 @@ static int inf_codes(Inflater* s, const Huff* lh, const Huff* dh) {
         sym -= 257;
         if (sym >= 29)
             return -1;
-        int len  = LEN_BASE[sym] + inf_bits(s, LEN_EXTRA[sym]);
+        int len_extra = inf_bits(s, LEN_EXTRA[sym]);
+        if (len_extra < 0)
+            return -1;
+        int len  = LEN_BASE[sym] + len_extra;
         int dsym = inf_decode(s, dh);
         if (dsym < 0 || dsym >= 30)
             return -1;
-        int dist = DIST_BASE[dsym] + inf_bits(s, DIST_EXTRA[dsym]);
+        int dist_extra = inf_bits(s, DIST_EXTRA[dsym]);
+        if (dist_extra < 0)
+            return -1;
+        int dist = DIST_BASE[dsym] + dist_extra;
         if ((size_t)dist > s->outlen)
             return -1;
         for (int i = 0; i < len; i++)
@@ -222,16 +227,25 @@ static int inf_dynamic(Inflater* s) {
         } else if (sym == 16) {
             if (n == 0)
                 return -1;
-            int rep = 3 + inf_bits(s, 2);
+            int extra = inf_bits(s, 2);
+            if (extra < 0)
+                return -1;
+            int rep = 3 + extra;
             short v = lengths[n - 1];
             while (rep-- > 0 && n < hlit + hdist)
                 lengths[n++] = v;
         } else if (sym == 17) {
-            int rep = 3 + inf_bits(s, 3);
+            int extra = inf_bits(s, 3);
+            if (extra < 0)
+                return -1;
+            int rep = 3 + extra;
             while (rep-- > 0 && n < hlit + hdist)
                 lengths[n++] = 0;
-        } else { /* 18 */
-            int rep = 11 + inf_bits(s, 7);
+        } else {
+            int extra = inf_bits(s, 7);
+            if (extra < 0)
+                return -1;
+            int rep = 11 + extra;
             while (rep-- > 0 && n < hlit + hdist)
                 lengths[n++] = 0;
         }
@@ -261,15 +275,15 @@ unsigned char* cml_inflate(const unsigned char* data, size_t len, size_t* out_le
             return NULL;
         }
         int rc;
-        if (btype == 0) { /* stored */
+        if (btype == 0) {
             s.bitbuf = 0;
-            s.bitcnt = 0; /* align to byte boundary */
+            s.bitcnt = 0;
             if (s.incnt + 4 > s.inlen) {
                 cml_free(s.out);
                 return NULL;
             }
             int blen = s.in[s.incnt] | (s.in[s.incnt + 1] << 8);
-            s.incnt += 4; /* skip LEN + NLEN */
+            s.incnt += 4;
             if (s.incnt + (size_t)blen > s.inlen) {
                 cml_free(s.out);
                 return NULL;
@@ -302,13 +316,10 @@ unsigned char* cml_inflate(const unsigned char* data, size_t len, size_t* out_le
 unsigned char* cml_zlib_inflate(const unsigned char* data, size_t len, size_t* out_len) {
     if (!data || len < 6)
         return NULL;
-    /* 2-byte header (CMF/FLG); FDICT must be clear. 4-byte Adler trailer ignored. */
     if ((data[0] & 0x0f) != 8 || (data[1] & 0x20))
         return NULL;
     return cml_inflate(data + 2, len - 2 - 4, out_len);
 }
-
-/* ---- PNG decode (8-bit, no interlace/palette) ---------------------------- */
 
 static uint32_t be32(const unsigned char* p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
@@ -370,6 +381,11 @@ float* cml_image_load_png(const char* path, int* width, int* height, int* channe
         if (pos + 12 + clen > (size_t)fsz)
             break;
         if (memcmp(typ, "IHDR", 4) == 0) {
+            if (clen < 13 || be32(dat) > (1u << 24) || be32(dat + 4) > (1u << 24)) {
+                LOG_ERROR("cml_image_load_png: invalid IHDR");
+                ok = 0;
+                break;
+            }
             w             = (int)be32(dat);
             h             = (int)be32(dat + 4);
             int bitdepth  = dat[8];
@@ -383,16 +399,16 @@ float* cml_image_load_png(const char* path, int* width, int* height, int* channe
             switch (colortype) {
             case 0:
                 ch = 1;
-                break; /* grayscale */
+                break;
             case 2:
                 ch = 3;
-                break; /* RGB */
+                break;
             case 4:
                 ch = 2;
-                break; /* gray + alpha */
+                break;
             case 6:
                 ch = 4;
-                break; /* RGBA */
+                break;
             default:
                 LOG_ERROR("cml_image_load_png: palette/unsupported color type %d", colortype);
                 ok = 0;
@@ -411,7 +427,7 @@ float* cml_image_load_png(const char* path, int* width, int* height, int* channe
         } else if (memcmp(typ, "IEND", 4) == 0) {
             break;
         }
-        pos += 12 + clen; /* length + type + data + crc */
+        pos += 12 + clen;
     }
 
     float* out = NULL;
@@ -419,11 +435,12 @@ float* cml_image_load_png(const char* path, int* width, int* height, int* channe
         size_t raw_len     = 0;
         unsigned char* raw = cml_zlib_inflate(idat, idat_len, &raw_len);
         size_t stride      = (size_t)w * ch;
-        if (raw && raw_len >= (size_t)h * (stride + 1)) {
+        size_t raw_need    = 0;
+        if (raw && !__builtin_mul_overflow((size_t)h, stride + 1, &raw_need) &&
+            raw_len >= raw_need) {
             unsigned char* img = cml_malloc((size_t)h * stride);
             out                = cml_malloc((size_t)h * stride * sizeof(float));
             if (img && out) {
-                /* Unfilter each scanline (filter byte precedes its row). */
                 for (int y = 0; y < h; y++) {
                     const unsigned char* src = raw + (size_t)y * (stride + 1);
                     int ft                   = src[0];
@@ -476,8 +493,6 @@ float* cml_image_load_png(const char* path, int* width, int* height, int* channe
     return out;
 }
 
-/* ---- BMP I/O and image transforms (HWC float in [0,1]) ------------------- */
-
 /** Read a little-endian uint16 from a byte pointer.
  * @param p (const unsigned char*)
  * @return (uint16_t)
@@ -492,7 +507,7 @@ static uint32_t le32(const unsigned char* p) {
 }
 
 float* cml_image_load_bmp(const char* path, int* width, int* height, int* channels) {
-    FILE* f = fopen(path, "rb");
+    FILE* f = path ? fopen(path, "rb") : NULL;
     if (!f) {
         LOG_ERROR("cml_image_load_bmp: cannot open %s", path);
         return NULL;
@@ -509,17 +524,24 @@ float* cml_image_load_bmp(const char* path, int* width, int* height, int* channe
     uint16_t bpp    = le16(hdr + 28);
     uint32_t comp   = le32(hdr + 30);
     int top_down    = h_raw < 0;
-    int h           = top_down ? -h_raw : h_raw;
-    if ((bpp != 24 && bpp != 32) || comp != 0 || w <= 0 || h <= 0) {
+    int h           = top_down ? (h_raw == INT_MIN ? 0 : -h_raw) : h_raw;
+    if ((bpp != 24 && bpp != 32) || comp != 0 || w <= 0 || h <= 0 || w > (1 << 24) ||
+        h > (1 << 24)) {
         LOG_ERROR("cml_image_load_bmp: only uncompressed 24/32-bit BMPs are supported");
         fclose(f);
         return NULL;
     }
-    int bytepp         = bpp / 8;
-    int ch             = bytepp == 4 ? 4 : 3;
-    size_t row         = ((size_t)bytepp * w + 3) & ~(size_t)3;
-    unsigned char* raw = cml_malloc(row * h);
-    float* out         = cml_malloc((size_t)w * h * ch * sizeof(float));
+    int bytepp       = bpp / 8;
+    int ch           = bytepp == 4 ? 4 : 3;
+    size_t row       = ((size_t)bytepp * w + 3) & ~(size_t)3;
+    size_t raw_bytes = 0, out_bytes = 0;
+    if (__builtin_mul_overflow(row, (size_t)h, &raw_bytes) ||
+        __builtin_mul_overflow((size_t)w * (size_t)h, (size_t)ch * sizeof(float), &out_bytes)) {
+        fclose(f);
+        return NULL;
+    }
+    unsigned char* raw = cml_malloc(raw_bytes);
+    float* out         = cml_malloc(out_bytes);
     if (!raw || !out || fseek(f, (long)offset, SEEK_SET) != 0 ||
         fread(raw, 1, row * h, f) != row * h) {
         cml_free(raw);
@@ -529,14 +551,14 @@ float* cml_image_load_bmp(const char* path, int* width, int* height, int* channe
     }
     fclose(f);
     for (int y = 0; y < h; y++) {
-        int src_row            = top_down ? y : h - 1 - y; /* BMP rows are bottom-up by default */
+        int src_row            = top_down ? y : h - 1 - y;
         const unsigned char* p = raw + (size_t)src_row * row;
         for (int x = 0; x < w; x++) {
             const unsigned char* px = p + (size_t)x * bytepp;
             float* o                = out + ((size_t)y * w + x) * ch;
-            o[0]                    = px[2] / 255.0f; /* R (BMP stores BGR) */
-            o[1]                    = px[1] / 255.0f; /* G */
-            o[2]                    = px[0] / 255.0f; /* B */
+            o[0]                    = px[2] / 255.0f;
+            o[1]                    = px[1] / 255.0f;
+            o[2]                    = px[0] / 255.0f;
             if (ch == 4)
                 o[3] = px[3] / 255.0f;
         }
@@ -591,7 +613,7 @@ int cml_image_save_bmp(const char* path, const float* px, int width, int height,
     int ok                = fwrite(hdr, 1, 54, f) == 54;
     size_t pad            = row - (size_t)3 * width;
     unsigned char zero[3] = {0, 0, 0};
-    for (int y = height - 1; ok && y >= 0; y--) { /* bottom-up */
+    for (int y = height - 1; ok && y >= 0; y--) {
         for (int x = 0; x < width; x++) {
             const float* o       = px + ((size_t)y * width + x) * channels;
             unsigned char bgr[3] = {to_byte(o[2]), to_byte(o[1]), to_byte(o[0])};
@@ -647,7 +669,7 @@ float* cml_image_resize_bilinear(const float* px, int width, int height, int cha
     if (!out)
         return NULL;
     for (int y = 0; y < new_h; y++) {
-        float sy = ((y + 0.5f) * height / new_h) - 0.5f; /* half-pixel centers */
+        float sy = ((y + 0.5f) * height / new_h) - 0.5f;
         int y0   = (int)floorf(sy);
         float fy = sy - y0;
         int y0c  = y0 < 0 ? 0 : (y0 >= height ? height - 1 : y0);

@@ -57,9 +57,13 @@ int cml_tinyfs_store(CMLTinyFS* fs, const char* name, Tensor* tensor) {
     if (!fs || !fs->initialized || !name || !tensor)
         return -1;
 
-    size_t data_size = tensor->numel * sizeof(float);
+    if (tensor->ndim <= 0 || tensor->ndim > 8 || tensor_ensure_executed(tensor) != 0 ||
+        !tensor->data || tensor->device != DEVICE_CPU || !tensor->is_contiguous)
+        return -1;
+    size_t data_size = 0;
+    if (!tensor_nbytes_checked(tensor->numel, tensor->dtype, &data_size))
+        return -1;
 
-    /* Determine target shard based on hash of name */
     unsigned hash = 0;
     for (const char* p = name; *p; p++)
         hash = hash * 31 + (unsigned)*p;
@@ -75,16 +79,17 @@ int cml_tinyfs_store(CMLTinyFS* fs, const char* name, Tensor* tensor) {
     if (!f)
         return -1;
 
-    /* Header: ndim, shape, dtype */
-    fwrite(&tensor->ndim, sizeof(int), 1, f);
-    fwrite(tensor->shape, sizeof(int), (size_t)tensor->ndim, f);
     int dtype = (int)tensor->dtype;
-    fwrite(&dtype, sizeof(int), 1, f);
-    fwrite(&data_size, sizeof(size_t), 1, f);
-    if (tensor->data)
-        fwrite(tensor->data, 1, data_size, f);
-
-    fclose(f);
+    bool ok   = fwrite(&tensor->ndim, sizeof(int), 1, f) == 1 &&
+              fwrite(tensor->shape, sizeof(int), (size_t)tensor->ndim, f) == (size_t)tensor->ndim &&
+              fwrite(&dtype, sizeof(int), 1, f) == 1 &&
+              fwrite(&data_size, sizeof(size_t), 1, f) == 1 &&
+              fwrite(tensor->data, 1, data_size, f) == data_size;
+    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        remove(actual_path);
+        return -1;
+    }
     fs->shards[shard_id].size += data_size;
     return 0;
 }
@@ -134,16 +139,25 @@ Tensor* cml_tinyfs_load(CMLTinyFS* fs, const char* name) {
         return NULL;
     }
 
-    TensorConfig tc = {0};
-    Tensor* t       = tensor_empty(shape, ndim, &tc);
+    size_t numel = 0, nbytes = 0;
+    if (dtype < 0 || !tensor_numel_checked(shape, ndim, &numel) ||
+        !tensor_nbytes_checked(numel, (DType)dtype, &nbytes) || nbytes != data_size) {
+        fclose(f);
+        return NULL;
+    }
+
+    TensorConfig tc = {
+        .dtype = (DType)dtype, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* t = tensor_empty(shape, ndim, &tc);
     if (!t) {
         fclose(f);
         return NULL;
     }
 
-    if (t->data && data_size > 0) {
-        size_t read = fread(t->data, 1, data_size, f);
-        (void)read;
+    if (data_size > 0 && (!t->data || fread(t->data, 1, data_size, f) != data_size)) {
+        fclose(f);
+        tensor_free(t);
+        return NULL;
     }
 
     fclose(f);

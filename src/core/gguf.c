@@ -27,17 +27,16 @@ struct GGUFContext {
     FILE* file;
     char* filepath;
     bool is_write;
+    bool flushed;
     int num_tensors;
     int num_metadata;
     GGUFTensorInfo* tensors;
-    uint64_t data_offset; // Start of tensor data section
-    uint32_t alignment;   // Tensor data alignment (general.alignment)
-    // Tokenizer metadata (tokenizer.ggml.tokens / .merges), owned by ctx
+    uint64_t data_offset;
+    uint32_t alignment;
     char** tok_tokens;
     int num_tok_tokens;
     char** tok_merges;
     int num_tok_merges;
-    // Write buffer
     int write_count;
     uint8_t* write_data;
     size_t write_data_size;
@@ -209,9 +208,7 @@ static void free_string_list(char** items, int n) {
 }
 
 /**
- * Open a GGUF file for reading: validates the magic/version, captures the tokenizer
- * vocab and BPE merges from the metadata (skipping everything else), and records each
- * tensor's shape/type/offset/size. The data section is 32-byte aligned.
+ * Open a GGUF file, reading tokenizer metadata and tensor descriptors.
  * @param filepath (const char*)
  * @return (GGUFContext*)
  */
@@ -230,7 +227,8 @@ GGUFContext* gguf_open_read(const char* filepath) {
     }
 
     uint32_t version;
-    if (fread(&version, 4, 1, f) != 1) {
+    if (fread(&version, 4, 1, f) != 1 || (version != 2 && version != 3)) {
+        LOG_ERROR("gguf_open_read: unsupported GGUF version in %s", filepath);
         fclose(f);
         return NULL;
     }
@@ -266,13 +264,11 @@ GGUFContext* gguf_open_read(const char* filepath) {
     for (uint64_t i = 0; i < num_metadata; i++) {
         char* key = read_gguf_string(f);
         uint32_t val_type;
-        if (fread(&val_type, 4, 1, f) != 1) {
+        if (!key || fread(&val_type, 4, 1, f) != 1) {
             cml_free(key);
-            break;
+            goto malformed;
         }
 
-        /* Capture the tokenizer vocab and BPE merge list; everything else is
-         * skipped as before. */
         bool is_tokens = key && strcmp(key, "tokenizer.ggml.tokens") == 0;
         bool is_merges = key && strcmp(key, "tokenizer.ggml.merges") == 0;
         bool is_align  = key && strcmp(key, "general.alignment") == 0;
@@ -280,22 +276,24 @@ GGUFContext* gguf_open_read(const char* filepath) {
         if (is_align && val_type == GGUF_TYPE_UINT32) {
             uint32_t align;
             if (fread(&align, 4, 1, f) != 1)
-                break;
+                goto malformed;
             if (align && (align & (align - 1)) == 0)
                 ctx->alignment = align;
         } else if ((is_tokens || is_merges) && val_type == GGUF_TYPE_ARRAY) {
             uint32_t arr_type;
             uint64_t arr_len;
             if (fread(&arr_type, 4, 1, f) != 1 || fread(&arr_len, 8, 1, f) != 1)
-                break;
+                goto malformed;
             if (arr_type == GGUF_TYPE_STRING && arr_len > 0 && arr_len < 10000000ULL) {
                 char** items = cml_calloc((size_t)arr_len, sizeof(char*));
                 if (!items)
-                    break;
+                    goto malformed;
                 for (uint64_t k = 0; k < arr_len; k++) {
                     items[k] = read_gguf_string(f);
-                    if (!items[k])
-                        items[k] = cml_strdup("");
+                    if (!items[k]) {
+                        free_string_list(items, (int)arr_len);
+                        goto malformed;
+                    }
                 }
                 if (is_tokens) {
                     free_string_list(ctx->tok_tokens, ctx->num_tok_tokens);
@@ -307,10 +305,10 @@ GGUFContext* gguf_open_read(const char* filepath) {
                     ctx->num_tok_merges = (int)arr_len;
                 }
             } else if (!skip_gguf_array(f, arr_type, arr_len, 0)) {
-                break;
+                goto malformed;
             }
         } else if (!skip_gguf_value(f, val_type, 0)) {
-            break;
+            goto malformed;
         }
     }
 
@@ -324,25 +322,25 @@ GGUFContext* gguf_open_read(const char* filepath) {
         GGUFTensorInfo* info = &ctx->tensors[i];
         info->name           = read_gguf_string(f);
         uint32_t ndim;
-        if (fread(&ndim, 4, 1, f) != 1)
-            break;
+        if (!info->name || fread(&ndim, 4, 1, f) != 1)
+            goto malformed;
         if (ndim > GGUF_MAX_DIMS)
             goto malformed;
         info->ndim = (int)ndim;
         for (uint32_t d = 0; d < ndim; d++) {
             uint64_t dim;
             if (fread(&dim, 8, 1, f) != 1)
-                break;
+                goto malformed;
             if (dim > INT_MAX)
                 goto malformed;
             info->shape[ndim - 1 - d] = (int)dim;
         }
         uint32_t type;
         if (fread(&type, 4, 1, f) != 1)
-            break;
+            goto malformed;
         info->type = (GGUFTensorType)type;
         if (fread(&info->offset, 8, 1, f) != 1)
-            break;
+            goto malformed;
 
         size_t numel;
         DType dtype;
@@ -360,7 +358,9 @@ GGUFContext* gguf_open_read(const char* filepath) {
         }
     }
 
-    long pos         = ftell(f);
+    long pos = ftell(f);
+    if (pos < 0)
+        goto malformed;
     ctx->data_offset = ((uint64_t)pos + ctx->alignment - 1) & ~(uint64_t)(ctx->alignment - 1);
 
     return ctx;
@@ -393,6 +393,47 @@ GGUFContext* gguf_open_write(const char* filepath) {
 }
 
 /**
+ * Write a write context's header, tensor infos and buffered data to disk once.
+ * @param ctx (GGUFContext*)
+ * @return (int)
+ */
+static int gguf_flush(GGUFContext* ctx) {
+    if (!ctx->is_write || !ctx->filepath || ctx->write_count <= 0 || ctx->flushed)
+        return 0;
+    ctx->flushed = true;
+    FILE* f      = cml_atomic_open(ctx->filepath);
+    if (!f)
+        return -1;
+    uint32_t magic   = GGUF_MAGIC;
+    uint32_t version = GGUF_VERSION;
+    uint64_t nt      = ctx->write_count;
+    uint64_t nm      = 0;
+    bool ok          = fwrite(&magic, 4, 1, f) == 1 && fwrite(&version, 4, 1, f) == 1 &&
+              fwrite(&nt, 8, 1, f) == 1 && fwrite(&nm, 8, 1, f) == 1;
+
+    for (int i = 0; ok && i < ctx->write_count; i++) {
+        write_gguf_string(f, ctx->tensors[i].name);
+        uint32_t ndim = (uint32_t)ctx->tensors[i].ndim;
+        fwrite(&ndim, 4, 1, f);
+        for (int d = ctx->tensors[i].ndim - 1; d >= 0; d--) {
+            uint64_t dim = (uint64_t)ctx->tensors[i].shape[d];
+            fwrite(&dim, 8, 1, f);
+        }
+        uint32_t type = (uint32_t)ctx->tensors[i].type;
+        fwrite(&type, 4, 1, f);
+        ok = fwrite(&ctx->tensors[i].offset, 8, 1, f) == 1;
+    }
+
+    long pos     = ftell(f);
+    ok           = ok && pos >= 0;
+    long aligned = (pos + GGUF_DEFAULT_ALIGNMENT - 1) & ~(long)(GGUF_DEFAULT_ALIGNMENT - 1);
+    static const uint8_t zeros[GGUF_DEFAULT_ALIGNMENT] = {0};
+    ok = ok && fwrite(zeros, 1, (size_t)(aligned - pos), f) == (size_t)(aligned - pos);
+    ok = ok && fwrite(ctx->write_data, 1, ctx->write_data_size, f) == ctx->write_data_size;
+    return cml_atomic_commit(f, ctx->filepath, ok);
+}
+
+/**
  * Close the context. For write contexts, emits the header, tensor infos, 32-byte
  * alignment padding, and buffered data. Frees all owned resources.
  * @param ctx (GGUFContext*)
@@ -402,43 +443,7 @@ void gguf_close(GGUFContext* ctx) {
     if (!ctx)
         return;
 
-    if (ctx->is_write && ctx->filepath && ctx->write_count > 0) {
-        FILE* f = fopen(ctx->filepath, "wb");
-        if (f) {
-            uint32_t magic   = GGUF_MAGIC;
-            uint32_t version = GGUF_VERSION;
-            uint64_t nt      = ctx->write_count;
-            uint64_t nm      = 0;
-            fwrite(&magic, 4, 1, f);
-            fwrite(&version, 4, 1, f);
-            fwrite(&nt, 8, 1, f);
-            fwrite(&nm, 8, 1, f);
-
-            for (int i = 0; i < ctx->write_count; i++) {
-                write_gguf_string(f, ctx->tensors[i].name);
-                uint32_t ndim = (uint32_t)ctx->tensors[i].ndim;
-                fwrite(&ndim, 4, 1, f);
-                for (int d = ctx->tensors[i].ndim - 1; d >= 0; d--) {
-                    uint64_t dim = (uint64_t)ctx->tensors[i].shape[d];
-                    fwrite(&dim, 8, 1, f);
-                }
-                uint32_t type = (uint32_t)ctx->tensors[i].type;
-                fwrite(&type, 4, 1, f);
-                fwrite(&ctx->tensors[i].offset, 8, 1, f);
-            }
-
-            long pos     = ftell(f);
-            long aligned = (pos + GGUF_DEFAULT_ALIGNMENT - 1) & ~(long)(GGUF_DEFAULT_ALIGNMENT - 1);
-            while (pos < aligned) {
-                uint8_t z = 0;
-                fwrite(&z, 1, 1, f);
-                pos++;
-            }
-
-            fwrite(ctx->write_data, 1, ctx->write_data_size, f);
-            fclose(f);
-        }
-    }
+    gguf_flush(ctx);
 
     if (ctx->file)
         fclose(ctx->file);
@@ -508,6 +513,19 @@ const char* gguf_get_tensor_name(GGUFContext* ctx, int index) {
 }
 
 /**
+ * Index of the tensor called `name` in an opened-for-read file, or -1 if absent.
+ * @param ctx (GGUFContext*)
+ * @param name (const char*)
+ * @return (int)
+ */
+static int find_tensor(GGUFContext* ctx, const char* name) {
+    for (int i = 0; i < ctx->num_tensors; i++)
+        if (ctx->tensors[i].name && strcmp(ctx->tensors[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+/**
  * Read a named tensor. Quantized tensors are dequantized to float32 while the raw
  * blocks are retained on the tensor (quant_data) for requantized compute; NULL if absent.
  * @param ctx (GGUFContext*)
@@ -518,13 +536,7 @@ Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name) {
     if (!ctx || !name || ctx->is_write)
         return NULL;
 
-    int idx = -1;
-    for (int i = 0; i < ctx->num_tensors; i++) {
-        if (ctx->tensors[i].name && strcmp(ctx->tensors[i].name, name) == 0) {
-            idx = i;
-            break;
-        }
-    }
+    int idx = find_tensor(ctx, name);
     if (idx < 0)
         return NULL;
 
@@ -534,13 +546,12 @@ Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name) {
     long data_pos = (long)(ctx->data_offset + info->offset);
 
     if (gguf_type_is_quantized(info->type)) {
-        /* Quantized: read raw block data, dequantize to float32 */
         void* raw = cml_malloc(info->data_size);
         if (!raw)
             return NULL;
 
-        fseek(ctx->file, data_pos, SEEK_SET);
-        if (fread(raw, 1, info->data_size, ctx->file) != info->data_size) {
+        if (fseek(ctx->file, data_pos, SEEK_SET) != 0 ||
+            fread(raw, 1, info->data_size, ctx->file) != info->data_size) {
             cml_free(raw);
             return NULL;
         }
@@ -583,8 +594,8 @@ Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name) {
         return NULL;
     tensor_ensure_executed(t);
 
-    fseek(ctx->file, data_pos, SEEK_SET);
-    if (fread(t->data, 1, info->data_size, ctx->file) != info->data_size) {
+    if (fseek(ctx->file, data_pos, SEEK_SET) != 0 ||
+        fread(t->data, 1, info->data_size, ctx->file) != info->data_size) {
         tensor_free(t);
         return NULL;
     }
@@ -611,9 +622,15 @@ int gguf_write_tensor(GGUFContext* ctx, const char* name, Tensor* tensor) {
         return -1;
     }
 
-    tensor_ensure_executed(tensor);
-    if (!tensor->data)
+    Tensor* src = tensor->is_contiguous ? tensor : tensor_contiguous(tensor);
+    if (!src)
         return -1;
+    tensor_ensure_executed(src);
+    if (!src->data || src->device != DEVICE_CPU) {
+        if (src != tensor)
+            tensor_free(src);
+        return -1;
+    }
 
     size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);
     size_t offset =
@@ -621,14 +638,23 @@ int gguf_write_tensor(GGUFContext* ctx, const char* name, Tensor* tensor) {
 
     while (offset + data_size > ctx->write_data_cap) {
         uint8_t* grown = cml_realloc(ctx->write_data, ctx->write_data_cap * 2);
-        if (!grown)
+        if (!grown) {
+            if (src != tensor)
+                tensor_free(src);
             return -1;
+        }
         ctx->write_data = grown;
         ctx->write_data_cap *= 2;
     }
 
+    char* name_copy = cml_strdup(name);
+    if (!name_copy) {
+        if (src != tensor)
+            tensor_free(src);
+        return -1;
+    }
     GGUFTensorInfo* info = &ctx->tensors[ctx->write_count];
-    info->name           = cml_strdup(name);
+    info->name           = name_copy;
     info->ndim           = tensor->ndim;
     for (int d = 0; d < tensor->ndim; d++)
         info->shape[d] = tensor->shape[d];
@@ -637,7 +663,9 @@ int gguf_write_tensor(GGUFContext* ctx, const char* name, Tensor* tensor) {
     info->data_size = data_size;
 
     memset(ctx->write_data + ctx->write_data_size, 0, offset - ctx->write_data_size);
-    memcpy(ctx->write_data + offset, tensor->data, data_size);
+    memcpy(ctx->write_data + offset, src->data, data_size);
+    if (src != tensor)
+        tensor_free(src);
     ctx->write_data_size = offset + data_size;
     ctx->write_count++;
     return 0;
@@ -664,19 +692,24 @@ int module_save_gguf(Module* module, const char* filepath) {
         return -1;
     }
 
+    int rc = 0;
     for (int i = 0; i < num_params; i++) {
-        if (named_params[i].parameter && named_params[i].parameter->tensor) {
-            gguf_write_tensor(ctx, named_params[i].name, named_params[i].parameter->tensor);
-        }
+        if (named_params[i].parameter && named_params[i].parameter->tensor &&
+            gguf_write_tensor(ctx, named_params[i].name, named_params[i].parameter->tensor) != 0)
+            rc = -1;
     }
 
+    if (rc == 0 && gguf_flush(ctx) != 0)
+        rc = -1;
+    if (rc != 0)
+        ctx->flushed = true;
     gguf_close(ctx);
     module_named_parameters_free(named_params, num_params);
-    return 0;
+    return rc;
 }
 
 /**
- * Load a module's parameters from a GGUF file, copying only where element counts match.
+ * Load module parameters from a GGUF file; -1 on any missing or mismatched key.
  * @param module (Module*)
  * @param filepath (const char*)
  * @return (int)
@@ -696,19 +729,44 @@ int module_load_gguf(Module* module, const char* filepath) {
         return -1;
     }
 
-    for (int i = 0; i < num_params; i++) {
-        Tensor* loaded = gguf_read_tensor(ctx, named_params[i].name);
-        if (loaded && named_params[i].parameter && named_params[i].parameter->tensor) {
-            Tensor* target = named_params[i].parameter->tensor;
-            tensor_ensure_executed(target);
-            if (target->data && loaded->data && target->numel == loaded->numel) {
-                memcpy(target->data, loaded->data, target->numel * cml_dtype_size(target->dtype));
-            }
-            tensor_free(loaded);
-        }
+    bool* used = cml_calloc((size_t)ctx->num_tensors + 1, sizeof(bool));
+    if (!used) {
+        module_named_parameters_free(named_params, num_params);
+        gguf_close(ctx);
+        return -1;
     }
 
+    int rc = 0;
+    for (int i = 0; i < num_params; i++) {
+        Tensor* target = named_params[i].parameter ? named_params[i].parameter->tensor : NULL;
+        if (!target)
+            continue;
+        const char* key = named_params[i].name;
+        int idx         = find_tensor(ctx, key);
+        if (idx < 0) {
+            LOG_ERROR("module_load_gguf: missing key '%s'", key);
+            rc = -1;
+            continue;
+        }
+        used[idx]      = true;
+        Tensor* loaded = gguf_read_tensor(ctx, key);
+        if (!loaded) {
+            LOG_ERROR("module_load_gguf: cannot read key '%s'", key);
+            rc = -1;
+            continue;
+        }
+        if (tensor_load_checked(target, loaded, key) != 0)
+            rc = -1;
+        tensor_free(loaded);
+    }
+
+    for (int i = 0; i < ctx->num_tensors; i++)
+        if (!used[i])
+            LOG_WARNING("module_load_gguf: unexpected key '%s' in %s", ctx->tensors[i].name,
+                        filepath);
+
+    cml_free(used);
     gguf_close(ctx);
     module_named_parameters_free(named_params, num_params);
-    return 0;
+    return rc;
 }

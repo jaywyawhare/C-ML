@@ -47,7 +47,6 @@ uint64_t pb_read_varint(PBReader* reader) {
  */
 int64_t pb_read_svarint(PBReader* reader) {
     uint64_t n = pb_read_varint(reader);
-    /* Zigzag decode: (n >> 1) ^ -(n & 1) */
     return (int64_t)((n >> 1) ^ (-(n & 1)));
 }
 
@@ -131,12 +130,15 @@ bool pb_read_field(PBReader* reader, PBField* field) {
         return false;
 
     switch (field->wire_type) {
-
     case PB_WIRE_VARINT:
         field->value.varint = pb_read_varint(reader);
         break;
 
     case PB_WIRE_FIXED64:
+        if (reader->length - reader->pos < 8) {
+            reader->pos = reader->length;
+            return false;
+        }
         field->value.fixed64 = pb_read_fixed64(reader);
         break;
 
@@ -153,6 +155,10 @@ bool pb_read_field(PBReader* reader, PBField* field) {
     }
 
     case PB_WIRE_FIXED32:
+        if (reader->length - reader->pos < 4) {
+            reader->pos = reader->length;
+            return false;
+        }
         field->value.fixed32 = pb_read_fixed32(reader);
         break;
 

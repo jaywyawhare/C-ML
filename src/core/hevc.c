@@ -1,6 +1,7 @@
 #include "core/hevc.h"
 #include "core/logging.h"
 #include "core/error_stack.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include "alloc/cml_allocator.h"
@@ -15,11 +16,6 @@ struct CMLHEVCParser {
     size_t ring_len;
     size_t scan_pos;
     int64_t frame_count;
-    /* Set by cml_hevc_parser_end_of_stream(). A NAL is delimited by the *next*
-     * start code, so while more bytes may still arrive the trailing one cannot be
-     * emitted -- it might not be complete yet. Without this flag the last NAL in a
-     * buffer was simply never returned, which for a whole-file feed meant the
-     * slice data (the only NAL you actually decode) was unreachable. */
     bool eos;
 };
 
@@ -219,9 +215,7 @@ void cml_hevc_parser_end_of_stream(CMLHEVCParser* parser) {
 }
 
 /**
- * Extract the next complete NAL unit from the buffered stream, parsing its header
- * (type, temporal id). Consumed bytes are dropped from the ring buffer. Returns
- * NULL when no full NAL is available yet (or at end of stream).
+ * Extract and parse the next complete NAL unit from the buffered stream; NULL if none is available.
  * @param parser (CMLHEVCParser*)
  * @return (CMLHEVCNalUnit*)
  */
@@ -238,8 +232,6 @@ CMLHEVCNalUnit* cml_hevc_next_nal(CMLHEVCParser* parser) {
     size_t nal_start = first_pos + first_len;
 
     if (!find_start_code(parser->ring, parser->ring_len, nal_start, &second_pos, &second_len)) {
-        /* No following start code: this NAL runs to the end of what we have. Only
-         * safe to emit once the caller has said no more bytes are coming. */
         if (!parser->eos)
             return NULL;
         second_pos = parser->ring_len;
@@ -247,8 +239,6 @@ CMLHEVCNalUnit* cml_hevc_next_nal(CMLHEVCParser* parser) {
     }
 
     size_t nal_size = second_pos - nal_start;
-    /* Trailing zero bytes belong to the start-code prefix of nothing, or to
-     * cabac_zero_words; they are not part of the NAL payload. */
     while (nal_size > 0 && parser->ring[nal_start + nal_size - 1] == 0x00)
         nal_size--;
     if (nal_size < 2) {
@@ -332,22 +322,17 @@ int cml_hevc_parse_sps(const uint8_t* sps_data, size_t sps_size, int* width, int
     (void)sps_video_parameter_set_id;
     (void)sps_temporal_id_nesting_flag;
 
-    /* profile_tier_level: general_profile_space(2) + general_tier_flag(1) + general_profile_idc(5)
-     */
     bs_read_bits(&bs, 8);
-    /* general_profile_compatibility_flags (32 bits) */
     bs_read_bits(&bs, 32);
-    /* general_constraint_indicator_flags (48 bits) */
     bs_read_bits(&bs, 32);
     bs_read_bits(&bs, 16);
-    /* general_level_idc (8 bits) */
     bs_read_bits(&bs, 8);
 
+    uint32_t sub_layer_profile_present[8] = {0};
+    uint32_t sub_layer_level_present[8]   = {0};
     for (uint32_t i = 0; i < sps_max_sub_layers_minus1; i++) {
-        uint32_t sub_layer_profile_present = bs_read_bits(&bs, 1);
-        uint32_t sub_layer_level_present   = bs_read_bits(&bs, 1);
-        (void)sub_layer_profile_present;
-        (void)sub_layer_level_present;
+        sub_layer_profile_present[i] = bs_read_bits(&bs, 1);
+        sub_layer_level_present[i]   = bs_read_bits(&bs, 1);
     }
     if (sps_max_sub_layers_minus1 > 0) {
         for (uint32_t i = sps_max_sub_layers_minus1; i < 8; i++)
@@ -355,12 +340,14 @@ int cml_hevc_parse_sps(const uint8_t* sps_data, size_t sps_size, int* width, int
     }
 
     for (uint32_t i = 0; i < sps_max_sub_layers_minus1; i++) {
-        /* skip sub_layer profile_tier_level - simplified */
-        bs_read_bits(&bs, 8);
-        bs_read_bits(&bs, 32);
-        bs_read_bits(&bs, 32);
-        bs_read_bits(&bs, 16);
-        bs_read_bits(&bs, 8);
+        if (sub_layer_profile_present[i]) {
+            bs_read_bits(&bs, 8);
+            bs_read_bits(&bs, 32);
+            bs_read_bits(&bs, 32);
+            bs_read_bits(&bs, 16);
+        }
+        if (sub_layer_level_present[i])
+            bs_read_bits(&bs, 8);
     }
 
     uint32_t sps_seq_parameter_set_id = bs_read_ue(&bs);
@@ -368,7 +355,7 @@ int cml_hevc_parse_sps(const uint8_t* sps_data, size_t sps_size, int* width, int
 
     uint32_t chroma_format_idc = bs_read_ue(&bs);
     if (chroma_format_idc == 3) {
-        bs_read_bits(&bs, 1); /* separate_colour_plane_flag */
+        bs_read_bits(&bs, 1);
     }
 
     uint32_t pic_width  = bs_read_ue(&bs);
@@ -384,8 +371,20 @@ int cml_hevc_parse_sps(const uint8_t* sps_data, size_t sps_size, int* width, int
         int sub_width_c  = (chroma_format_idc == 1 || chroma_format_idc == 2) ? 2 : 1;
         int sub_height_c = (chroma_format_idc == 1) ? 2 : 1;
 
-        pic_width -= (left + right) * (uint32_t)sub_width_c;
-        pic_height -= (top + bottom) * (uint32_t)sub_height_c;
+        uint64_t crop_w = ((uint64_t)left + right) * (uint64_t)sub_width_c;
+        uint64_t crop_h = ((uint64_t)top + bottom) * (uint64_t)sub_height_c;
+        if (crop_w >= pic_width || crop_h >= pic_height) {
+            cml_free(rbsp);
+            return -1;
+        }
+        pic_width -= (uint32_t)crop_w;
+        pic_height -= (uint32_t)crop_h;
+    }
+
+    if (bs.bit_pos >= bs.size * 8 || pic_width == 0 || pic_height == 0 || pic_width > INT_MAX ||
+        pic_height > INT_MAX) {
+        cml_free(rbsp);
+        return -1;
     }
 
     *width  = (int)pic_width;
@@ -420,10 +419,6 @@ CMLHEVCFrame* cml_hevc_decode_iframe(CMLHEVCParser* parser, CMLHEVCNalUnit* nal)
     if (!rbsp)
         return NULL;
 
-    /* Frame reconstruction (slice header parsing, intra prediction, transform,
-     * deblocking) is not implemented - fail loudly instead of returning a
-     * fake frame that would silently corrupt any pipeline consuming it. The
-     * parser/NAL/SPS layers above are fully functional. */
     cml_free(rbsp);
     LOG_ERROR("[hevc] intra frame decoding is not implemented; NAL was parsed "
               "but no pixels can be produced");
@@ -442,11 +437,6 @@ void cml_hevc_frame_free(CMLHEVCFrame* frame) {
     cml_free(frame);
 }
 
-/* ---- Core integer transforms (H.265 §8.6.4) -------------------------------
- * DCT-II 4/8-point from the standard. These are column-orthogonal with equal
- * column norm, so inverse(forward(B)) == scale^2 * B exactly in integer
- * arithmetic -- an intrinsic correctness check needing no reference data. */
-
 static const int16_t HEVC_DCT4[16] = {
     64, 64, 64, 64, 83, 36, -36, -83, 64, -64, -64, 64, 36, -83, 83, -36,
 };
@@ -460,16 +450,12 @@ static const int16_t HEVC_DCT4[16] = {
  */
 const int16_t* cml_hevc_transform_matrix(int size, int dst) {
     if (dst)
-        return NULL; /* DST-VII is not exactly orthogonal; needs reference vectors */
+        return NULL;
     if (size == 4)
-        return HEVC_DCT4; /* exactly row-orthogonal -> intrinsically verifiable */
-    /* 8/16/32-point integer transforms are only approximately orthogonal (lossy
-     * by design), so they cannot be self-checked; they await spec reference
-     * vectors before being exposed. */
+        return HEVC_DCT4;
     return NULL;
 }
 
-/* out = A x B over int64 (A, B are n x n row-major). at/bt transpose flags. */
 /**
  * n x n integer matrix multiply over int64 with optional transpose of A or B.
  * @param A (const int64_t*)
@@ -513,13 +499,12 @@ static int hevc_transform(const int32_t* in, int32_t* out, int size, int dst, in
         M[i] = (int64_t)m[i];
         B[i] = (int64_t)in[i];
     }
-    /* forward:  R = M  * B * M^T ;  inverse: R = M^T * C * M */
     if (!inverse) {
-        hevc_mm(M, 0, B, 0, T, n); /* T = M * B   */
-        hevc_mm(T, 0, M, 1, R, n); /* R = T * M^T */
+        hevc_mm(M, 0, B, 0, T, n);
+        hevc_mm(T, 0, M, 1, R, n);
     } else {
-        hevc_mm(M, 1, B, 0, T, n); /* T = M^T * C */
-        hevc_mm(T, 0, M, 0, R, n); /* R = T * M   */
+        hevc_mm(M, 1, B, 0, T, n);
+        hevc_mm(T, 0, M, 0, R, n);
     }
     for (int i = 0; i < n * n; i++)
         out[i] = (int32_t)R[i];
@@ -550,12 +535,6 @@ int cml_hevc_inverse_transform(const int32_t* coeffs, int32_t* block, int size, 
     return hevc_transform(coeffs, block, size, dst, 1);
 }
 
-/* ---- Intra prediction (H.265 §8.4.4.2) ------------------------------------
- * Spec-defined integer prediction of an n x n block from decoded neighbours. All
- * tables and formulas are the standard's; the result is verifiable against the DC
- * average, the planar bilinear and the pure horizontal/vertical/diagonal cases. */
-
-/* intraPredAngle (spec Table 8-4), indexed by mode; modes 0/1 are planar/DC. */
 static const int HEVC_INTRA_ANGLE[35] = {
     0,   0,   32,  26,  21,  17, 13, 9,  5, 2, 0, -2, -5, -9, -13, -17, -21, -26,
     -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9,  13, 17, 21,  26,  32,
@@ -609,10 +588,8 @@ static int hevc_log2(int n) {
 }
 
 /**
- * Angular intra prediction along `angle` using `main` as the projected reference
- * row and `side` for the negative-angle extension; writes column-major when
- * `transpose` is set (the horizontal mode class). `main`/`side` hold 2n samples and
- * `corner` is p[-1][-1].
+ * Angular intra prediction from projected main/side reference samples, transposed for horizontal
+ * modes.
  * @param n (int)
  * @param angle (int)
  * @param main (const uint8_t*)
@@ -624,14 +601,14 @@ static int hevc_log2(int n) {
  */
 static void hevc_angular(int n, int angle, const uint8_t* main, const uint8_t* side, uint8_t corner,
                          int transpose, uint8_t* out) {
-    int ref_buf[4 * 32 + 1]; /* indices [-2n, 2n], offset by 2n */
+    int ref_buf[4 * 32 + 1];
     const int off = 2 * n;
     int* ref      = ref_buf + off;
     for (int i = 0; i <= 2 * n; i++)
         ref[i] = (i == 0) ? corner : main[i - 1];
-    if (angle < 0) {
-        int inv    = hevc_inv_angle(angle);
-        int minIdx = (n * angle) >> 5;
+    int minIdx = (n * angle) >> 5;
+    if (angle < 0 && minIdx < -1) {
+        int inv = hevc_inv_angle(angle);
         for (int x = -1; x >= minIdx; x--) {
             int k  = -1 + ((x * inv + 128) >> 8);
             ref[x] = (k < 0) ? corner : side[k];
@@ -670,7 +647,7 @@ int cml_hevc_intra_predict(int mode, int n, const uint8_t* top, const uint8_t* l
 
     int shift = hevc_log2(n) + 1;
 
-    if (mode == 0) { /* planar */
+    if (mode == 0) {
         for (int y = 0; y < n; y++)
             for (int x = 0; x < n; x++) {
                 int v = (n - 1 - x) * left[y] + (x + 1) * top[n] + (n - 1 - y) * top[x] +
@@ -680,7 +657,7 @@ int cml_hevc_intra_predict(int mode, int n, const uint8_t* top, const uint8_t* l
         return 0;
     }
 
-    if (mode == 1) { /* DC */
+    if (mode == 1) {
         int sum = n;
         for (int i = 0; i < n; i++)
             sum += top[i] + left[i];
@@ -688,7 +665,7 @@ int cml_hevc_intra_predict(int mode, int n, const uint8_t* top, const uint8_t* l
         for (int y = 0; y < n; y++)
             for (int x = 0; x < n; x++)
                 out[y * n + x] = (uint8_t)dc;
-        if (n < 32) { /* luma boundary smoothing */
+        if (n < 32) {
             out[0] = hevc_clip8((left[0] + 2 * dc + top[0] + 2) >> 2);
             for (int x = 1; x < n; x++)
                 out[x] = hevc_clip8((top[x] + 3 * dc + 2) >> 2);
@@ -698,7 +675,6 @@ int cml_hevc_intra_predict(int mode, int n, const uint8_t* top, const uint8_t* l
         return 0;
     }
 
-    /* angular: modes >= 18 project the row above, modes < 18 the column to the left */
     int angle = HEVC_INTRA_ANGLE[mode];
     if (mode >= 18)
         hevc_angular(n, angle, top, left, corner, 0, out);

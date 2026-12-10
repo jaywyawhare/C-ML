@@ -15,12 +15,6 @@
 #include <time.h>
 #include "alloc/cml_allocator.h"
 
-/* Per-training-loop state. Thread-local rather than process-global: each
- * thread running its own training loop gets an isolated metrics context, so
- * concurrent loops cannot tear each other's epoch/step state (previously
- * shared mutable globals with no synchronization). The auto-capture hooks all
- * fire on the training thread itself, so a single-threaded program sees the
- * exact same behavior as before. */
 static __thread TrainingMetrics* g_global_metrics = NULL;
 static __thread size_t g_current_epoch            = 0;
 static __thread double g_epoch_start_time         = 0.0;
@@ -29,18 +23,30 @@ static __thread bool g_zero_grad_called           = false;
 static __thread Module* g_current_model           = NULL;
 static __thread bool g_architecture_exported      = false;
 static __thread bool g_manual_epoch_control       = false;
-/* Set by classification losses; read once during the following loss capture. */
-static __thread Tensor* g_acc_pred   = NULL;
-static __thread Tensor* g_acc_target = NULL;
+static __thread Tensor* g_acc_pred                = NULL;
+static __thread Tensor* g_acc_target              = NULL;
 
-/* The live dashboard file the auto-capture hooks rewrite. */
 #define LIVE_METRICS_PATH "training.json"
 
 /**
- * Rewrite the live training.json from an auto-capture hook, at most once a second: the hooks
- * fire several times a step and every rewrite carries the whole history, so per-step writes
- * make a long run quadratic. The dashboard polls, and cleanup (also run atexit) writes the
- * final file.
+ * Whether the per-step hooks record anything: an explicit epoch schedule asked for metrics, or
+ * the dashboard is on. Otherwise a plain training loop would scan every parameter each step.
+ * @return (bool)
+ */
+static bool capturing_steps(void) { return g_manual_epoch_control || cml_viz_enabled(); }
+
+/**
+ * Write the global metrics to the dashboard's training.json; a no-op unless the dashboard is on.
+ * @param live (bool)
+ * @return (void)
+ */
+static void export_global(bool live) {
+    if (cml_viz_enabled())
+        training_metrics_export_json(g_global_metrics, LIVE_METRICS_PATH, live);
+}
+
+/**
+ * Rewrite the live training.json from an auto-capture hook, throttled to once a second.
  * @return (void)
  */
 static void export_live(void) {
@@ -49,7 +55,7 @@ static void export_live(void) {
     if (now_ms - last_ms < 1000.0)
         return;
     last_ms = now_ms;
-    training_metrics_export_json(g_global_metrics, LIVE_METRICS_PATH, true);
+    export_global(true);
 }
 
 /**
@@ -65,10 +71,7 @@ void training_metrics_note_prediction(Tensor* prediction, Tensor* target) {
 }
 
 /**
- * Classification accuracy from a prediction/logit tensor and its target.
- * Last dim of `pred` is the class dimension. `target` may be one-hot ([..,C])
- * or class indices ([..]). C==1 is treated as binary (threshold 0.5).
- * Returns -1.0f when accuracy is not well-defined for the given tensors.
+ * Classification accuracy of pred against one-hot or index targets; -1.0f when undefined.
  * @param pred (Tensor*)
  * @param target (Tensor*)
  * @return (float)
@@ -136,6 +139,23 @@ static double get_time_sec(void) {
  */
 TrainingMetrics* training_metrics_get_global(void) { return g_global_metrics; }
 /**
+ * Reallocate `*arr` to `count` elements of `elem` bytes, replacing it only on success.
+ * @param arr (void**)
+ * @param count (size_t)
+ * @param elem (size_t)
+ * @return (bool)
+ */
+static bool grow_array(void** arr, size_t count, size_t elem) {
+    if (!*arr)
+        return false;
+    void* grown = cml_realloc(*arr, count * elem);
+    if (!grown)
+        return false;
+    *arr = grown;
+    return true;
+}
+
+/**
  * Grow every per-epoch array to hold `num_epochs`, zero/INFINITY-filling the new
  * slots; no-op when already large enough. Returns 0 on success, -1 on failure.
  * @param metrics (TrainingMetrics*)
@@ -152,44 +172,31 @@ static int training_metrics_ensure_capacity(TrainingMetrics* metrics, size_t num
 
     size_t old_capacity = metrics->num_epochs;
     size_t new_capacity = num_epochs;
-    metrics->epoch_training_losses =
-        cml_realloc(metrics->epoch_training_losses, (size_t)new_capacity * sizeof(float));
-    metrics->epoch_training_accuracies =
-        cml_realloc(metrics->epoch_training_accuracies, (size_t)new_capacity * sizeof(float));
-    metrics->epoch_times = cml_realloc(metrics->epoch_times, (size_t)new_capacity * sizeof(float));
-    metrics->epoch_learning_rates =
-        cml_realloc(metrics->epoch_learning_rates, (size_t)new_capacity * sizeof(float));
-    if (metrics->epoch_validation_losses) {
-        metrics->epoch_validation_losses =
-            cml_realloc(metrics->epoch_validation_losses, (size_t)new_capacity * sizeof(float));
-        metrics->epoch_validation_accuracies =
-            cml_realloc(metrics->epoch_validation_accuracies, (size_t)new_capacity * sizeof(float));
-    }
-    if (metrics->epoch_testing_losses) {
-        metrics->epoch_testing_losses =
-            cml_realloc(metrics->epoch_testing_losses, (size_t)new_capacity * sizeof(float));
-        metrics->epoch_testing_accuracies =
-            cml_realloc(metrics->epoch_testing_accuracies, (size_t)new_capacity * sizeof(float));
-    }
-    /* The distribution arrays are indexed by epoch like every array above, so
-     * they have to grow in step or a longer-than-declared run writes past them. */
-    if (metrics->epoch_grad_dist) {
-        metrics->epoch_grad_dist   = cml_realloc(metrics->epoch_grad_dist,
-                                                 (size_t)new_capacity * sizeof(DistributionSummary));
-        metrics->epoch_weight_dist = cml_realloc(
-            metrics->epoch_weight_dist, (size_t)new_capacity * sizeof(DistributionSummary));
-        if (metrics->epoch_grad_dist && metrics->epoch_weight_dist) {
+    bool ok =
+        grow_array((void**)&metrics->epoch_training_losses, new_capacity, sizeof(float)) &&
+        grow_array((void**)&metrics->epoch_training_accuracies, new_capacity, sizeof(float)) &&
+        grow_array((void**)&metrics->epoch_times, new_capacity, sizeof(float)) &&
+        grow_array((void**)&metrics->epoch_learning_rates, new_capacity, sizeof(float));
+    if (ok && metrics->epoch_validation_losses)
+        ok = grow_array((void**)&metrics->epoch_validation_losses, new_capacity, sizeof(float)) &&
+             grow_array((void**)&metrics->epoch_validation_accuracies, new_capacity, sizeof(float));
+    if (ok && metrics->epoch_testing_losses)
+        ok = grow_array((void**)&metrics->epoch_testing_losses, new_capacity, sizeof(float)) &&
+             grow_array((void**)&metrics->epoch_testing_accuracies, new_capacity, sizeof(float));
+    if (ok && metrics->epoch_grad_dist) {
+        ok = grow_array((void**)&metrics->epoch_grad_dist, new_capacity,
+                        sizeof(DistributionSummary)) &&
+             grow_array((void**)&metrics->epoch_weight_dist, new_capacity,
+                        sizeof(DistributionSummary));
+        if (ok) {
             for (size_t i = old_capacity; i < new_capacity; i++) {
                 memset(&metrics->epoch_grad_dist[i], 0, sizeof(DistributionSummary));
                 memset(&metrics->epoch_weight_dist[i], 0, sizeof(DistributionSummary));
             }
         }
     }
-
-    if (!metrics->epoch_training_losses || !metrics->epoch_training_accuracies ||
-        !metrics->epoch_times || !metrics->epoch_learning_rates) {
+    if (!ok)
         return -1;
-    }
 
     for (size_t i = old_capacity; i < new_capacity; i++) {
         metrics->epoch_training_losses[i]     = 0.0f;
@@ -252,7 +259,7 @@ TrainingMetrics* training_metrics_create(size_t num_epochs) {
     metrics->loss_stability      = 0.0f;
     metrics->early_stopped       = false;
     metrics->expected_epochs     = num_epochs;
-    metrics->actual_epochs       = num_epochs; // Initially same as expected
+    metrics->actual_epochs       = num_epochs;
 
     if (!metrics->epoch_training_losses || !metrics->epoch_training_accuracies ||
         !metrics->epoch_times || !metrics->epoch_learning_rates) {
@@ -289,14 +296,10 @@ void training_metrics_start_epoch(TrainingMetrics* metrics) {
     metrics->epoch_start_time = clock();
 }
 
-/* Epoch of the last distribution snapshot; capture runs off the optimizer step, which fires
- * per batch, and keeps one snapshot per epoch. */
 static __thread size_t g_last_dist_epoch = (size_t)-1;
 
 /**
- * Summarise the parameters @p optimizer is training for @p epoch. They come from the optimizer
- * rather than a remembered model: it is the one object every training loop steps, and it cannot
- * have been freed underneath its own step.
+ * Summarise the distributions of the parameters optimizer is training for epoch.
  * @param metrics (TrainingMetrics*)
  * @param epoch (size_t)
  * @param optimizer (Optimizer*)
@@ -384,6 +387,11 @@ void training_metrics_record_epoch_full(TrainingMetrics* metrics, size_t epoch, 
                     metrics->epoch_testing_losses[i]     = INFINITY;
                     metrics->epoch_testing_accuracies[i] = INFINITY;
                 }
+            } else {
+                cml_free(metrics->epoch_testing_losses);
+                cml_free(metrics->epoch_testing_accuracies);
+                metrics->epoch_testing_losses     = NULL;
+                metrics->epoch_testing_accuracies = NULL;
             }
         }
         if (metrics->epoch_testing_losses && metrics->epoch_testing_accuracies) {
@@ -402,6 +410,11 @@ void training_metrics_record_epoch_full(TrainingMetrics* metrics, size_t epoch, 
                     metrics->epoch_validation_losses[i]     = INFINITY;
                     metrics->epoch_validation_accuracies[i] = INFINITY;
                 }
+            } else {
+                cml_free(metrics->epoch_validation_losses);
+                cml_free(metrics->epoch_validation_accuracies);
+                metrics->epoch_validation_losses     = NULL;
+                metrics->epoch_validation_accuracies = NULL;
             }
         }
         if (metrics->epoch_validation_losses && metrics->epoch_validation_accuracies) {
@@ -576,8 +589,6 @@ float* cml_tensor_float_buffer(Tensor* t, size_t* num_elements) {
     return data;
 }
 
-/* Number of buckets used to approximate quartiles. 512 keeps the quartile
- * estimate within ~0.2% of the value range while costing one int array. */
 #define DIST_BINS 512
 
 /**
@@ -597,8 +608,6 @@ static void dist_accumulate(void** parameters, int num_parameters, bool want_gra
         if (!param || !param->tensor)
             continue;
 
-        /* Quantized blocks are not numel elements of their dtype, and device memory is not
-         * host-readable, so neither can be summarised by value here. */
         Tensor* t = want_grad ? tensor_get_grad(param->tensor) : param->tensor;
         if (!t || t->quant_type != CML_QUANT_NONE ||
             (t->device != DEVICE_CPU && t->device != DEVICE_AUTO))
@@ -613,7 +622,7 @@ static void dist_accumulate(void** parameters, int num_parameters, bool want_gra
 typedef struct {
     float min, max;
     double sum, sumsq;
-    size_t count, zeros;
+    size_t count, zeros, nonfinite;
 } DistPass1;
 
 /**
@@ -628,6 +637,10 @@ static void dist_pass1(const void* data, size_t n, DType dt, void* ctx) {
     DistPass1* a = (DistPass1*)ctx;
     for (size_t i = 0; i < n; i++) {
         float v = (float)cml_load_f64(data, i, dt);
+        if (!isfinite(v)) {
+            a->nonfinite++;
+            continue;
+        }
         if (v < a->min)
             a->min = v;
         if (v > a->max)
@@ -636,13 +649,13 @@ static void dist_pass1(const void* data, size_t n, DType dt, void* ctx) {
         a->sumsq += (double)v * (double)v;
         if (v == 0.0f)
             a->zeros++;
+        a->count++;
     }
-    a->count += n;
 }
 
 typedef struct {
     int* bins;
-    float lo, scale; /* bin index = (v - lo) * scale */
+    float lo, scale;
 } DistPass2;
 
 /**
@@ -657,7 +670,10 @@ typedef struct {
 static void dist_pass2(const void* data, size_t n, DType dt, void* ctx) {
     DistPass2* h = (DistPass2*)ctx;
     for (size_t i = 0; i < n; i++) {
-        float pos = ((float)cml_load_f64(data, i, dt) - h->lo) * h->scale;
+        float v = (float)cml_load_f64(data, i, dt);
+        if (!isfinite(v))
+            continue;
+        float pos = (v - h->lo) * h->scale;
         int b     = pos >= 0.0f ? (pos < (float)DIST_BINS ? (int)pos : DIST_BINS - 1) : 0;
         h->bins[b]++;
     }
@@ -694,10 +710,23 @@ static float dist_quantile(const int* bins, size_t total, double q, float lo, fl
  */
 static void summarize_population(void** parameters, int num_parameters, bool want_grad,
                                  DistributionSummary* out) {
-    DistPass1 a = {.min = INFINITY, .max = -INFINITY, .sum = 0, .sumsq = 0, .count = 0, .zeros = 0};
+    DistPass1 a = {.min       = INFINITY,
+                   .max       = -INFINITY,
+                   .sum       = 0,
+                   .sumsq     = 0,
+                   .count     = 0,
+                   .zeros     = 0,
+                   .nonfinite = 0};
     dist_accumulate(parameters, num_parameters, want_grad, dist_pass1, &a);
-    if (a.count == 0)
+    size_t total = a.count + a.nonfinite;
+    if (total == 0)
         return;
+    out->frac_nonfinite = (float)((double)a.nonfinite / (double)total);
+    if (a.count == 0) {
+        out->min = out->max = out->mean = out->std = out->p25 = out->p50 = out->p75 = NAN;
+        out->frac_zero                                                              = 0.0f;
+        return;
+    }
 
     double mean    = a.sum / (double)a.count;
     double var     = a.sumsq / (double)a.count - mean * mean;
@@ -708,7 +737,7 @@ static void summarize_population(void** parameters, int num_parameters, bool wan
     out->frac_zero = (float)((double)a.zeros / (double)a.count);
 
     float range = a.max - a.min;
-    if (range <= 0.0f) { /* constant population: every quantile is that value */
+    if (range <= 0.0f) {
         out->p25 = out->p50 = out->p75 = a.min;
         return;
     }
@@ -772,9 +801,7 @@ static void export_epoch_series(FILE* f, const char* name, const float* series, 
 }
 
 /**
- * Emit the percentile bands as parallel arrays -- one array per band rather
- * than an array of objects, so the chart can bind a band directly without
- * re-walking the epochs.
+ * Write each percentile band of a distribution as its own JSON array.
  * @param f (FILE*)
  * @param name (const char*)
  * @param dist (const DistributionSummary*)
@@ -783,25 +810,36 @@ static void export_epoch_series(FILE* f, const char* name, const float* series, 
  */
 static void export_distribution_series(FILE* f, const char* name, const DistributionSummary* dist,
                                        size_t n) {
-    static const char* fields[] = {"min", "p25", "p50", "p75", "max", "mean", "std", "frac_zero"};
+    static const char* fields[] = {"min",  "p25", "p50",       "p75",           "max",
+                                   "mean", "std", "frac_zero", "frac_nonfinite"};
     fprintf(f, "  \"%s\": {", name);
-    for (int k = 0; k < 8; k++) {
+    for (int k = 0; k < 9; k++) {
         if (k > 0)
             fputs(", ", f);
         fprintf(f, "\"%s\": [", fields[k]);
         for (size_t i = 0; i < n && dist; i++) {
             const DistributionSummary* d = &dist[i];
-            const float vals[]           = {d->min, d->p25,  d->p50, d->p75,
-                                            d->max, d->mean, d->std, d->frac_zero};
+            const float vals[]           = {d->min,  d->p25, d->p50,       d->p75,           d->max,
+                                            d->mean, d->std, d->frac_zero, d->frac_nonfinite};
             float v                      = vals[k];
             if (i > 0)
                 fputs(", ", f);
-            fprintf(f, "%.8f", (isinf(v) || isnan(v)) ? 0.0 : (double)v);
+            if (isfinite(v))
+                fprintf(f, "%.8f", (double)v);
+            else
+                fputs("null", f);
         }
         fputs("]", f);
     }
     fputs("},\n", f);
 }
+
+/**
+ * A float as a JSON-safe double: NaN/Inf (a diverging run) become 0 since JSON has no literal.
+ * @param v (float)
+ * @return (double)
+ */
+static double json_num(float v) { return (isinf(v) || isnan(v)) ? 0.0 : (double)v; }
 
 /**
  * Write the metrics object as JSON to `path` via a temp-file rename.
@@ -813,10 +851,6 @@ static void export_distribution_series(FILE* f, const char* name, const Distribu
  */
 int training_metrics_export_json(const TrainingMetrics* metrics, const char* path,
                                  bool incremental) {
-    /* NO_EXPORT: every metrics file goes through here, so one guard covers the
-     * lot. This path is NOT VIZ-gated -- the auto-capture hooks rewrite
-     * training.json up to once a second, so an ordinary training run pays for a
-     * dashboard it never opens. */
     if (cml_flag_enabled(CML_FLAG_NO_EXPORT))
         return 0;
 
@@ -836,8 +870,8 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
 
     fprintf(f, "  \"total_params\": %d,\n", metrics->total_params);
     fprintf(f, "  \"trainable_params\": %d,\n", metrics->trainable_params);
-    fprintf(f, "  \"best_loss\": %.6f,\n", (double)metrics->best_loss);
-    fprintf(f, "  \"best_accuracy\": %.6f,\n", (double)metrics->best_accuracy);
+    fprintf(f, "  \"best_loss\": %.6f,\n", json_num(metrics->best_loss));
+    fprintf(f, "  \"best_accuracy\": %.6f,\n", json_num(metrics->best_accuracy));
     size_t current_epoch = 0;
     for (size_t i = 0; i < metrics->num_epochs; i++) {
         if (metrics->epoch_training_losses && metrics->epoch_training_losses[i] > 0.0f) {
@@ -960,18 +994,18 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
         fputs(",\n", f);
     }
     fprintf(f, "  \"gradient_norm\": %.8f,\n",
-            (double)(metrics->gradient_norm > 0.0f ? metrics->gradient_norm : 0.0f));
+            json_num(metrics->gradient_norm > 0.0f ? metrics->gradient_norm : 0.0f));
     fprintf(f, "  \"grad_norm\": %.8f,\n",
-            (double)(metrics->gradient_norm > 0.0f ? metrics->gradient_norm : 0.0f));
+            json_num(metrics->gradient_norm > 0.0f ? metrics->gradient_norm : 0.0f));
     fprintf(f, "  \"gradient_norm_avg\": %.8f,\n",
-            (double)(metrics->gradient_norm > 0.0f ? metrics->gradient_norm : 0.0f));
-    fprintf(f, "  \"loss_reduction_rate\": %.6f,\n", (double)loss_reduction_rate);
-    fprintf(f, "  \"loss_stability\": %.8f,\n", (double)loss_stability);
+            json_num(metrics->gradient_norm > 0.0f ? metrics->gradient_norm : 0.0f));
+    fprintf(f, "  \"loss_reduction_rate\": %.6f,\n", json_num(loss_reduction_rate));
+    fprintf(f, "  \"loss_stability\": %.8f,\n", json_num(loss_stability));
     fputs("  \"epoch_training_losses\": [", f);
     for (size_t i = 0; i < num_epochs_to_export; i++) {
         if (i > 0)
             fputs(", ", f);
-        fprintf(f, "%.6f", (double)metrics->epoch_training_losses[i]);
+        fprintf(f, "%.6f", json_num(metrics->epoch_training_losses[i]));
     }
     fputs("],\n", f);
 
@@ -979,12 +1013,10 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
     for (size_t i = 0; i < num_epochs_to_export; i++) {
         if (i > 0)
             fputs(", ", f);
-        fprintf(f, "%.6f", (double)metrics->epoch_training_accuracies[i]);
+        fprintf(f, "%.6f", json_num(metrics->epoch_training_accuracies[i]));
     }
     fputs("],\n", f);
 
-    /* Validation curves were tracked but never exported, so the dashboard could
-     * only ever plot the training split and overfitting was invisible. */
     export_epoch_series(f, "epoch_validation_losses", metrics->epoch_validation_losses,
                         num_epochs_to_export);
     export_epoch_series(f, "epoch_validation_accuracies", metrics->epoch_validation_accuracies,
@@ -994,19 +1026,14 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
                                metrics->has_distributions ? num_epochs_to_export : 0);
     export_distribution_series(f, "weight_distribution", metrics->epoch_weight_dist,
                                metrics->has_distributions ? num_epochs_to_export : 0);
-    // Find the last non-INFINITY test values (test is typically evaluated once at the end)
     float test_loss     = INFINITY;
     float test_accuracy = INFINITY;
     bool has_test_data  = false;
 
     if (metrics->epoch_testing_losses) {
-        // Find the last non-INFINITY value (check original values, not converted ones)
-        // Test is typically evaluated once at the end, so check all epochs (not just
-        // num_epochs_to_export) Search from the last epoch backwards to find test metrics
         for (size_t i = metrics->num_epochs; i > 0; i--) {
             size_t idx = i - 1;
-            // Check if value is set (not INFINITY and not NaN)
-            // Don't require > 0.0f since test loss could theoretically be 0
+
             if (!isinf(metrics->epoch_testing_losses[idx]) &&
                 !isnan(metrics->epoch_testing_losses[idx])) {
                 test_loss     = metrics->epoch_testing_losses[idx];
@@ -1020,9 +1047,6 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
             }
         }
 
-        // Export as single float values (preferred for UI)
-        // Only export if test data exists (skip null fields)
-        // Export both naming variants for UI compatibility (UI checks testing_loss first)
         if (has_test_data && !isinf(test_loss)) {
             fprintf(f, "  \"testing_loss\": %.6f,\n", (double)test_loss);
             fprintf(f, "  \"test_loss\": %.6f,\n", (double)test_loss);
@@ -1033,8 +1057,6 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
             fprintf(f, "  \"test_accuracy\": %.6f,\n", (double)test_accuracy);
         }
 
-        // Only export arrays if they have actual data (not all zeros)
-        // Skip arrays entirely if no test data exists to reduce JSON size
         if (has_test_data) {
             fputs("  \"epoch_testing_losses\": [", f);
             for (size_t i = 0; i < num_epochs_to_export; i++) {
@@ -1061,41 +1083,21 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
             fputs("],\n", f);
         }
     }
-    if (metrics->epoch_validation_losses) {
-        fputs("  \"epoch_validation_losses\": [", f);
-        for (size_t i = 0; i < num_epochs_to_export; i++) {
-            if (i > 0)
-                fputs(", ", f);
-            float val = (isinf(metrics->epoch_validation_losses[i]) ||
-                         isnan(metrics->epoch_validation_losses[i]))
-                            ? 0.0f
-                            : metrics->epoch_validation_losses[i];
-            fprintf(f, "%.6f", (double)val);
-        }
-        fputs("],\n", f);
-
-        fputs("  \"epoch_validation_accuracies\": [", f);
-        for (size_t i = 0; i < num_epochs_to_export; i++) {
-            if (i > 0)
-                fputs(", ", f);
-            float val = (isinf(metrics->epoch_validation_accuracies[i]) ||
-                         isnan(metrics->epoch_validation_accuracies[i]))
-                            ? 0.0f
-                            : metrics->epoch_validation_accuracies[i];
-            fprintf(f, "%.6f", (double)val);
-        }
-        fputs("],\n", f);
-    }
     if (metrics->model_summary && strstr(metrics->model_summary, "\"layers\"")) {
         fputs("  \"architecture\": ", f);
         cml_json_write_escaped(f, metrics->model_summary);
         fputs("\n", f);
     } else {
+        fputs("  \"architecture\": null\n", f);
     }
 
     fputs("}\n", f);
-    fclose(f);
-    rename(tmp_path, path);
+    bool ok = !ferror(f);
+    ok      = fclose(f) == 0 && ok;
+    if (!ok || rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        return -2;
+    }
 
     return 0;
 }
@@ -1273,9 +1275,6 @@ void training_metrics_free(TrainingMetrics* metrics) {
         cml_free(metrics->lr_schedule);
     if (metrics->lr_schedule_params)
         cml_free(metrics->lr_schedule_params);
-    /* Allocated by training_metrics_create alongside the per-epoch arrays but
-     * omitted here, so the global metrics object cml_init creates leaked its
-     * two distribution arrays on every run. */
     if (metrics->epoch_grad_dist)
         cml_free(metrics->epoch_grad_dist);
     if (metrics->epoch_weight_dist)
@@ -1284,9 +1283,8 @@ void training_metrics_free(TrainingMetrics* metrics) {
 }
 
 /**
- * Run one forward/backward/optimizer step, writing loss and accuracy to the
- * out-params and recording them (plus LR and gradient norm) on the optimizer's
- * metrics. Returns 0 on success, -1 on any failure.
+ * Run one forward/backward/optimizer step and record loss, accuracy, LR, and grad norm; 0 on
+ * success, -1 on failure.
  * @param model (Module*)
  * @param X (Tensor*)
  * @param y (Tensor*)
@@ -1319,9 +1317,11 @@ int training_metrics_step(Module* model, Tensor* X, Tensor* y, Tensor* (*loss_fn
     float* output_data = (float*)tensor_data_ptr(outputs);
     float* target_data = (float*)tensor_data_ptr(y);
     int correct        = 0;
-    int num_samples    = X->shape[0];
+    int num_samples    = X->ndim > 0 ? X->shape[0] : 1;
 
-    if (output_data && target_data) {
+    if (output_data && target_data && outputs->dtype == DTYPE_FLOAT32 &&
+        y->dtype == DTYPE_FLOAT32 && num_samples > 0 && outputs->numel >= (size_t)num_samples &&
+        y->numel >= (size_t)num_samples) {
         for (int i = 0; i < num_samples; i++) {
             float pred   = output_data[i];
             float target = target_data[i];
@@ -1339,8 +1339,7 @@ int training_metrics_step(Module* model, Tensor* X, Tensor* y, Tensor* (*loss_fn
         return -1;
     }
 
-    float* loss_data = (float*)tensor_data_ptr(loss);
-    *loss_out        = loss_data ? loss_data[0] : INFINITY;
+    *loss_out = (tensor_data_ptr(loss) && loss->numel > 0) ? tensor_get_float(loss, 0) : INFINITY;
     tensor_backward(loss, NULL, false, false);
     float grad_norm = 0.0f;
     if (metrics) {
@@ -1425,8 +1424,10 @@ void training_metrics_set_expected_epochs(size_t num_epochs) {
     g_manual_epoch_control = true;
     g_current_epoch        = 0;
     g_last_dist_epoch      = (size_t)-1;
-    if (num_epochs > g_global_metrics->num_epochs) {
-        training_metrics_ensure_capacity(g_global_metrics, num_epochs);
+    if (num_epochs > g_global_metrics->num_epochs &&
+        training_metrics_ensure_capacity(g_global_metrics, num_epochs) != 0) {
+        LOG_ERROR("training_metrics: cannot grow metrics to %zu epochs", num_epochs);
+        num_epochs = g_global_metrics->num_epochs;
     }
     g_global_metrics->expected_epochs = num_epochs;
     g_global_metrics->num_epochs      = num_epochs;
@@ -1450,7 +1451,7 @@ void training_metrics_mark_early_stop(size_t actual_epochs) {
     if (g_global_metrics->actual_epochs < g_global_metrics->num_epochs) {
         g_global_metrics->num_epochs = g_global_metrics->actual_epochs;
     }
-    training_metrics_export_json(g_global_metrics, LIVE_METRICS_PATH, false);
+    export_global(false);
 }
 
 /**
@@ -1464,11 +1465,6 @@ void training_metrics_register_model(Module* model) {
         return;
     g_current_model = model;
 
-    /* Fill in the parameter counts the dashboard shows. These have their own
-     * setters, but nothing called them, so every run reported "0 parameters"
-     * beside a correctly-exported architecture. Registering a model is the
-     * point at which they are knowable, so derive them here rather than making
-     * each training loop remember two more calls. */
     if (g_global_metrics) {
         Parameter** params = NULL;
         int num_params     = 0;
@@ -1500,7 +1496,6 @@ void training_metrics_register_model(Module* model) {
 void training_metrics_auto_export_architecture(Module* model) {
     if (!model)
         return;
-    /* Keep tracking the model (other paths need it) but write nothing. */
     if (cml_flag_enabled(CML_FLAG_NO_EXPORT)) {
         if (!g_current_model)
             g_current_model = model;
@@ -1523,7 +1518,7 @@ void training_metrics_auto_export_architecture(Module* model) {
                 long size = ftell(f);
                 fseek(f, 0, SEEK_SET);
 
-                if (size > 0 && size < 1024 * 1024) { // Limit to 1MB
+                if (size > 0 && size < 1024 * 1024) {
                     char* json_str = cml_malloc((size_t)size + 1);
                     if (json_str) {
                         size_t read    = fread(json_str, 1, (size_t)size, f);
@@ -1546,7 +1541,7 @@ void training_metrics_auto_export_architecture(Module* model) {
  * @return (void)
  */
 void training_metrics_auto_capture_loss(Tensor* loss_tensor) {
-    if (!g_global_metrics || !loss_tensor)
+    if (!g_global_metrics || !loss_tensor || !capturing_steps())
         return;
     if (g_current_model && !g_architecture_exported) {
         training_metrics_auto_export_architecture(g_current_model);
@@ -1592,11 +1587,8 @@ void training_metrics_auto_capture_loss(Tensor* loss_tensor) {
  * @return (void)
  */
 void training_metrics_auto_capture_optimizer(Optimizer* optimizer) {
-    if (!g_global_metrics || !optimizer)
+    if (!g_global_metrics || !optimizer || !capturing_steps())
         return;
-    /* Gradients are still attached here (zero_grad is a separate call), which is
-     * why the distribution snapshot is taken from this hook rather than at the
-     * epoch boundary where they have already been cleared. */
     capture_distributions_for_epoch(g_global_metrics, g_current_epoch, optimizer);
     if (g_current_model && !g_architecture_exported) {
         training_metrics_auto_export_architecture(g_current_model);
@@ -1656,7 +1648,7 @@ void training_metrics_forget(const void* obj) {
  */
 void training_metrics_init_global(void) {
     if (g_global_metrics)
-        return; // Already initialized
+        return;
     g_global_metrics = training_metrics_create(100);
     if (g_global_metrics)
         reset_capture_state();
@@ -1697,6 +1689,10 @@ void training_metrics_auto_capture_validation(float val_loss, float val_accuracy
             cml_malloc(g_global_metrics->num_epochs * sizeof(float));
         if (!g_global_metrics->epoch_validation_losses ||
             !g_global_metrics->epoch_validation_accuracies) {
+            cml_free(g_global_metrics->epoch_validation_losses);
+            cml_free(g_global_metrics->epoch_validation_accuracies);
+            g_global_metrics->epoch_validation_losses     = NULL;
+            g_global_metrics->epoch_validation_accuracies = NULL;
             return;
         }
         for (size_t i = 0; i < g_global_metrics->num_epochs; i++) {
@@ -1728,6 +1724,10 @@ void training_metrics_auto_capture_test(float test_loss, float test_accuracy) {
             cml_malloc(g_global_metrics->num_epochs * sizeof(float));
         if (!g_global_metrics->epoch_testing_losses ||
             !g_global_metrics->epoch_testing_accuracies) {
+            cml_free(g_global_metrics->epoch_testing_losses);
+            cml_free(g_global_metrics->epoch_testing_accuracies);
+            g_global_metrics->epoch_testing_losses     = NULL;
+            g_global_metrics->epoch_testing_accuracies = NULL;
             return;
         }
         for (size_t i = 0; i < g_global_metrics->num_epochs; i++) {
@@ -1774,16 +1774,17 @@ int training_metrics_evaluate_dataset(Module* model, Dataset* dataset,
         return -1;
     }
     float loss_value = INFINITY;
-    float* loss_data = (float*)tensor_data_ptr(loss);
-    if (loss_data) {
-        loss_value = loss_data[0];
+    if (tensor_data_ptr(loss) && loss->numel > 0) {
+        loss_value = tensor_get_float(loss, 0);
     }
     float* output_data = (float*)tensor_data_ptr(outputs);
     float* target_data = (float*)tensor_data_ptr(dataset->y);
     int correct        = 0;
     int num_samples    = dataset->num_samples;
 
-    if (output_data && target_data) {
+    if (output_data && target_data && outputs->dtype == DTYPE_FLOAT32 &&
+        dataset->y->dtype == DTYPE_FLOAT32 && num_samples > 0 &&
+        outputs->numel >= (size_t)num_samples && dataset->y->numel >= (size_t)num_samples) {
         for (int i = 0; i < num_samples; i++) {
             float pred   = output_data[i];
             float target = target_data[i];
@@ -1812,15 +1813,14 @@ void training_metrics_complete_epoch(void) {
     if (!g_global_metrics)
         return;
     size_t completed = g_current_epoch + 1;
-    if (completed > g_global_metrics->num_epochs) {
-        training_metrics_ensure_capacity(g_global_metrics, completed);
-    }
-    if (g_global_metrics->num_epochs < completed) {
-        g_global_metrics->num_epochs = completed;
+    if (completed > g_global_metrics->num_epochs &&
+        training_metrics_ensure_capacity(g_global_metrics, completed) != 0) {
+        LOG_ERROR("training_metrics: cannot grow metrics to %zu epochs", completed);
+        completed = g_global_metrics->num_epochs;
     }
     g_global_metrics->actual_epochs = completed;
     g_current_epoch++;
-    training_metrics_export_json(g_global_metrics, LIVE_METRICS_PATH, false);
+    export_global(false);
 }
 
 /**
@@ -1830,7 +1830,7 @@ void training_metrics_complete_epoch(void) {
  */
 void training_metrics_cleanup_global(void) {
     if (g_global_metrics) {
-        training_metrics_export_json(g_global_metrics, LIVE_METRICS_PATH, false);
+        export_global(false);
 
         training_metrics_free(g_global_metrics);
         g_global_metrics       = NULL;

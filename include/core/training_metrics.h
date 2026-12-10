@@ -11,61 +11,57 @@ typedef struct Optimizer Optimizer;
 typedef struct Tensor Tensor;
 typedef struct Dataset Dataset;
 
-/** Per-epoch shape of a parameter population (all weights, or all gradients).
- * A single gradient-norm scalar hides the failure modes that matter -- dead
- * units, a few exploding channels, a layer that stopped moving -- because they
- * all average out. Percentiles come from a fixed-bin histogram over [min,max]
- * rather than a sort, which would mean ordering every parameter in the model
- * once per epoch for a chart that only needs quartiles. */
+/**
+ * Per-epoch distribution summary of a parameter population, with percentiles from a fixed-bin
+ * histogram.
+ */
 typedef struct {
     float min, p25, p50, p75, max;
     float mean, std;
-    float frac_zero; /* share of exactly-zero entries: dead ReLUs, pruned weights */
+    float frac_zero;
+    float frac_nonfinite;
 } DistributionSummary;
 
 typedef struct {
-    float* epoch_training_losses;     // Array of training loss values per epoch
-    float* epoch_training_accuracies; // Array of training accuracy values per epoch
+    float* epoch_training_losses;
+    float* epoch_training_accuracies;
 
-    float* epoch_testing_losses;     // Array of testing loss values per epoch
-    float* epoch_testing_accuracies; // Array of testing accuracy values per epoch
+    float* epoch_testing_losses;
+    float* epoch_testing_accuracies;
 
-    float* epoch_validation_losses;     // Array of validation loss values per epoch
-    float* epoch_validation_accuracies; // Array of validation accuracy values per epoch
+    float* epoch_validation_losses;
+    float* epoch_validation_accuracies;
 
-    size_t num_epochs;    // Number of epochs
-    float best_loss;      // Best loss achieved
-    float best_accuracy;  // Best accuracy achieved
-    int total_params;     // Total number of parameters
-    int trainable_params; // Number of trainable parameters
-    char* model_summary;  // Model architecture summary
+    size_t num_epochs;
+    float best_loss;
+    float best_accuracy;
+    int total_params;
+    int trainable_params;
+    char* model_summary;
 
-    float* epoch_times;      // Array of time per epoch (in seconds)
-    float total_time;        // Total training time (in seconds)
-    double epoch_start_time; // Start time of current epoch (in seconds, monotonic)
+    float* epoch_times;
+    float total_time;
+    double epoch_start_time;
 
-    float learning_rate;         // Current learning rate
-    float* epoch_learning_rates; // Array of learning rate values per epoch (for LR schedule
-                                 // visualization)
-    char* lr_schedule;           // Learning rate scheduler name (e.g., "StepLR", "CosineAnnealing")
-    char* lr_schedule_params;    // LR scheduler parameters (e.g., "step_size=30,gamma=0.5")
-    float gradient_norm;         // Current gradient norm (for gradient health)
-    DistributionSummary* epoch_grad_dist;   // Per-epoch gradient distribution
-    DistributionSummary* epoch_weight_dist; // Per-epoch weight distribution
-    bool has_distributions;                 // Set once distributions are recorded
+    float learning_rate;
+    float* epoch_learning_rates;
+    char* lr_schedule;
+    char* lr_schedule_params;
+    float gradient_norm;
+    DistributionSummary* epoch_grad_dist;
+    DistributionSummary* epoch_weight_dist;
+    bool has_distributions;
 
-    float loss_reduction_rate; // Percentage reduction in loss
-    float loss_stability;      // Standard deviation of recent losses
+    float loss_reduction_rate;
+    float loss_stability;
 
-    bool early_stopped;     // Whether training was stopped early
-    size_t expected_epochs; // Original expected number of epochs (before early stopping)
-    size_t actual_epochs;   // Actual number of epochs completed (after early stopping)
+    bool early_stopped;
+    size_t expected_epochs;
+    size_t actual_epochs;
 } TrainingMetrics;
 
 /**
- * Materialised float data of `t` plus its element count; `numel` is recomputed
- * from the shape when the tensor has not cached it. NULL when `t` is not
- * float32 or has no data.
+ * Return the float32 data of `t` and its element count, or NULL if not float32 or without data.
  * @param t (Tensor*)
  * @param num_elements (size_t*)
  * @return (float*)
@@ -152,9 +148,7 @@ void training_metrics_auto_capture_loss(Tensor* loss_tensor);
 void training_metrics_auto_capture_optimizer(Optimizer* optimizer);
 
 /**
- * Classification losses call this with (prediction, target) so the metrics layer
- * can auto-compute per-epoch accuracy during loss capture. The pointers are kept
- * until the next loss capture reads them, or until either tensor is freed.
+ * Record (prediction, target) from a classification loss so per-epoch accuracy can be computed.
  * @param prediction (Tensor*)
  * @param target (Tensor*)
  * @return (void)
@@ -181,14 +175,9 @@ int training_metrics_evaluate_dataset(Module* model, Dataset* dataset,
 void training_metrics_mark_early_stop(size_t actual_epochs);
 
 /**
- * Close the current epoch: records it as completed, advances the epoch index and
- * exports. Call at the end of every epoch when using manual epoch control
- * (which training_metrics_set_expected_epochs turns on) -- otherwise the index
- * never moves and every epoch overwrites the first slot. Under automatic epoch
- * detection, call it once at the end of training, since tracking there
- * increments on the NEXT zero_grad call and the final epoch would be missed.
+ * Close the current epoch and export; required each epoch under manual epoch control.
  * @return (void)
  */
 void training_metrics_complete_epoch(void);
 
-#endif // CML_TRAINING_METRICS_H
+#endif

@@ -1,9 +1,3 @@
-/*
- * PyTorch saves models as ZIP archives containing:
- *   - archive/data.pkl (pickle-serialized state dict structure)
- *   - archive/data/0, archive/data/1, ... (raw tensor storage)
- */
-
 #include "core/pth_loader.h"
 #include "tensor/tensor.h"
 #include "nn.h"
@@ -12,6 +6,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <limits.h>
 #include "alloc/cml_allocator.h"
 
 #define ZIP_LOCAL_HEADER_SIG 0x04034b50
@@ -58,9 +53,7 @@ typedef struct {
 } PickleScanResult;
 
 /**
- * Scan the pickle stream for parameter-like string keys (opcodes SHORT_BINUNICODE
- * and BINUNICODE), keeping only names that look like tensor keys (.weight, .bias,
- * running stats, embeddings). A pragmatic substitute for a full pickle VM.
+ * Scan a pickle stream for tensor-like string keys (.weight, .bias, etc.).
  * @param data (const uint8_t*)
  * @param size (size_t)
  * @return (PickleScanResult*)
@@ -81,26 +74,24 @@ static PickleScanResult* scan_pickle_keys(const uint8_t* data, size_t size) {
     while (pos < size) {
         uint8_t op = data[pos++];
 
-        /* SHORT_BINUNICODE: 1-byte length + string */
         if (op == 0x8c && pos < size) {
             uint8_t len = data[pos++];
             if (pos + len <= size && len > 0) {
-                /* Check if this looks like a parameter key (contains '.weight' or '.bias') */
                 char* str = (char*)cml_malloc(len + 1);
                 if (str) {
                     memcpy(str, &data[pos], len);
                     str[len] = '\0';
 
-                    /* Keep strings that look like parameter keys */
                     if (strstr(str, ".weight") || strstr(str, ".bias") ||
                         strstr(str, ".running_mean") || strstr(str, ".running_var") ||
                         strstr(str, ".num_batches_tracked") || strstr(str, "embedding")) {
                         if (result->num_keys >= result->key_capacity) {
-                            result->key_capacity *= 2;
                             char** new_keys = (char**)cml_realloc(
-                                result->keys, (size_t)result->key_capacity * sizeof(char*));
-                            if (new_keys)
+                                result->keys, (size_t)result->key_capacity * 2 * sizeof(char*));
+                            if (new_keys) {
                                 result->keys = new_keys;
+                                result->key_capacity *= 2;
+                            }
                         }
                         if (result->num_keys < result->key_capacity)
                             result->keys[result->num_keys++] = str;
@@ -112,9 +103,7 @@ static PickleScanResult* scan_pickle_keys(const uint8_t* data, size_t size) {
                 }
                 pos += len;
             }
-        }
-        /* BINUNICODE: 4-byte length + string */
-        else if (op == 0x8d && pos + 4 <= size) {
+        } else if (op == 0x8d && pos + 4 <= size) {
             uint32_t len = read_u32_le(&data[pos]);
             pos += 4;
             if (pos + len <= size && len > 0 && len < 1024) {
@@ -156,9 +145,7 @@ static void free_pickle_result(PickleScanResult* result) {
 }
 
 /**
- * Load a PyTorch .pth file (an uncompressed ZIP of a data.pkl plus raw storages).
- * Walks the ZIP local headers, scans the pickle for keys, and pairs each key with
- * a data/N storage in order to build a state dict of float32 tensors.
+ * Load an uncompressed PyTorch .pth file into a float32 state dict.
  * @param path (const char*)
  * @return (CMLPthStateDict*)
  */
@@ -230,6 +217,10 @@ CMLPthStateDict* cml_pth_load(const char* path) {
 
         size_t header_size = 30;
         size_t data_start  = pos + header_size + fname_len + extra_len;
+        size_t span        = comp_size > 0 ? comp_size : uncomp_size;
+        if (data_start > (size_t)file_size || span > (size_t)file_size - data_start ||
+            (compression == 0 && uncomp_size > (size_t)file_size - data_start))
+            break;
 
         char fname[512];
         size_t copy_len = fname_len < 511 ? fname_len : 511;
@@ -237,6 +228,7 @@ CMLPthStateDict* cml_pth_load(const char* path) {
         fname[copy_len] = '\0';
 
         if (strstr(fname, ".pkl") && compression == 0 && uncomp_size > 0) {
+            free_pickle_result(pickle_keys);
             pickle_keys = scan_pickle_keys(&file_data[data_start], uncomp_size);
         }
 
@@ -252,13 +244,14 @@ CMLPthStateDict* cml_pth_load(const char* path) {
             }
         }
 
-        pos = data_start + (comp_size > 0 ? comp_size : uncomp_size);
+        pos = data_start + span;
     }
 
     if (pickle_keys) {
         int data_idx = 0;
         for (int i = 0; i < pickle_keys->num_keys && data_idx < data_file_count; i++) {
-            if (data_sizes[data_idx] == 0) {
+            if (data_sizes[data_idx] < sizeof(float) ||
+                data_sizes[data_idx] / sizeof(float) > (size_t)INT_MAX) {
                 data_idx++;
                 i--;
                 continue;
@@ -281,11 +274,14 @@ CMLPthStateDict* cml_pth_load(const char* path) {
             entry->storage_offset = data_offsets[data_idx];
 
             int shape[1]    = {(int)entry->num_elements};
-            TensorConfig tc = {0};
+            TensorConfig tc = {.dtype      = DTYPE_FLOAT32,
+                               .device     = DEVICE_CPU,
+                               .has_dtype  = true,
+                               .has_device = true};
             entry->tensor   = tensor_empty(shape, 1, &tc);
             if (entry->tensor && entry->tensor->data) {
                 memcpy(entry->tensor->data, &file_data[data_offsets[data_idx]],
-                       data_sizes[data_idx]);
+                       entry->num_elements * sizeof(float));
             }
 
             sd->num_entries++;
@@ -420,7 +416,7 @@ int cml_pth_load_into_module(const CMLPthStateDict* sd, struct Module* module) {
         if (!t)
             continue;
 
-        if (!param->tensor || param->tensor->numel != t->numel)
+        if (!param->tensor || param->tensor->numel != t->numel || param->tensor->dtype != t->dtype)
             continue;
 
         void* dst = tensor_data_ptr(param->tensor);

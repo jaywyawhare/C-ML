@@ -46,7 +46,6 @@ static char* dup_pb_string(const PBField* field) {
     return s;
 }
 
-/* ONNX TensorProto.DataType ids and the CML dtypes that share their byte layout. */
 static const struct {
     int onnx;
     DType dtype;
@@ -83,18 +82,6 @@ int cml_onnx_elem_type(DType dtype) {
     return 0;
 }
 
-/*
- * AttributeProto field numbers (onnx.proto):
- *   1: name           (string)
- *   2: f              (float)
- *   3: i              (int64)
- *   4: s              (bytes/string)
- *   5: t              (TensorProto, LEN)
- *   7: floats         (repeated float, packed)
- *   8: ints           (repeated int64, packed)
- *  20: type           (int32, AttributeType enum)
- */
-
 /**
  * Free what @p attr's value union owns and zero it, so another field can claim the union.
  * @param attr (CMLONNXAttribute*)
@@ -116,11 +103,11 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
     PBField f;
     while (pb_read_field(rd, &f)) {
         switch (f.field_number) {
-        case 1: /* name */
+        case 1:
             copy_pb_string(attr->name, sizeof(attr->name), &f);
             break;
 
-        case 2: /* f (float, stored as fixed32) */
+        case 2:
             if (f.wire_type == PB_WIRE_FIXED32) {
                 clear_attr_value(attr);
                 memcpy(&attr->value.f, &f.value.fixed32, sizeof(float));
@@ -128,13 +115,15 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
             }
             break;
 
-        case 3: /* i (int64, varint) */
-            clear_attr_value(attr);
-            attr->value.i = (int64_t)f.value.varint;
-            attr->type    = CML_ONNX_ATTR_INT;
+        case 3:
+            if (f.wire_type == PB_WIRE_VARINT) {
+                clear_attr_value(attr);
+                attr->value.i = (int64_t)f.value.varint;
+                attr->type    = CML_ONNX_ATTR_INT;
+            }
             break;
 
-        case 4: /* s (string / bytes) */
+        case 4:
             if (f.wire_type == PB_WIRE_LEN) {
                 clear_attr_value(attr);
                 size_t slen = f.value.bytes.length;
@@ -147,7 +136,7 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
             }
             break;
 
-        case 7: /* floats (packed repeated float) */
+        case 7:
             if (f.wire_type == PB_WIRE_LEN) {
                 clear_attr_value(attr);
                 int count               = (int)(f.value.bytes.length / sizeof(float));
@@ -163,12 +152,10 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
             }
             break;
 
-        case 8: /* ints (packed repeated int64 -- but also non-packed) */
+        case 8:
             if (f.wire_type == PB_WIRE_LEN) {
-                /* Packed encoding: each element is a varint */
                 clear_attr_value(attr);
-                PBReader sub = pb_reader_sub(&f);
-                /* First pass: count */
+                PBReader sub     = pb_reader_sub(&f);
                 PBReader counter = sub;
                 int count        = 0;
                 while (pb_reader_has_data(&counter)) {
@@ -184,7 +171,6 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
                 }
                 attr->type = CML_ONNX_ATTR_INTS;
             } else if (f.wire_type == PB_WIRE_VARINT) {
-                /* Non-packed single int in repeated field -- append */
                 if (attr->type != CML_ONNX_ATTR_INTS)
                     clear_attr_value(attr);
                 int cur      = attr->value.ints.count;
@@ -202,63 +188,52 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
     }
 }
 
-/*
- * NodeProto field numbers:
- *   1: input     (repeated string)
- *   2: output    (repeated string)
- *   3: name      (string)
- *   4: op_type   (string)
- *   5: attribute (repeated AttributeProto, LEN)
- */
-
-static void parse_node(PBReader* rd, CMLONNXNode* node) {
+static int parse_node(PBReader* rd, CMLONNXNode* node) {
     memset(node, 0, sizeof(*node));
+    int rc = 0;
 
     PBField f;
     while (pb_read_field(rd, &f)) {
         switch (f.field_number) {
-        case 1: /* input (repeated string) */
+        case 1:
             if (node->num_inputs < CML_ONNX_MAX_INPUTS) {
                 node->inputs[node->num_inputs] = dup_pb_string(&f);
                 node->num_inputs++;
+            } else {
+                rc = -1;
             }
             break;
 
-        case 2: /* output (repeated string) */
+        case 2:
             if (node->num_outputs < CML_ONNX_MAX_OUTPUTS) {
                 node->outputs[node->num_outputs] = dup_pb_string(&f);
                 node->num_outputs++;
+            } else {
+                rc = -1;
             }
             break;
 
-        case 3: /* name */
+        case 3:
             copy_pb_string(node->name, sizeof(node->name), &f);
             break;
 
-        case 4: /* op_type */
+        case 4:
             copy_pb_string(node->op_type, sizeof(node->op_type), &f);
             break;
 
-        case 5: /* attribute (LEN-delimited repeated) */
+        case 5:
             if (f.wire_type == PB_WIRE_LEN && node->num_attrs < CML_ONNX_MAX_ATTRS) {
                 PBReader sub = pb_reader_sub(&f);
                 parse_attribute(&sub, &node->attrs[node->num_attrs]);
                 node->num_attrs++;
+            } else if (f.wire_type == PB_WIRE_LEN) {
+                rc = -1;
             }
             break;
         }
     }
+    return rc;
 }
-
-/*
- * TensorProto field numbers:
- *   1: dims        (repeated int64)
- *   2: data_type   (int32)
- *   4: float_data  (packed repeated float)
- *   7: int64_data  (packed repeated int64)
- *   8: name        (string)
- *   9: raw_data    (bytes)
- */
 
 /**
  * Append one TensorProto dim; false once the rank passes 8 or a dim overflows int.
@@ -286,7 +261,7 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
     int dims[8];
     int ndim                = 0;
     bool malformed          = false;
-    int onnx_dtype          = 1; /* default FLOAT */
+    int onnx_dtype          = 1;
     const uint8_t* raw_data = NULL;
     size_t raw_len          = 0;
     float* float_data       = NULL;
@@ -297,7 +272,7 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
     PBField f;
     while (pb_read_field(rd, &f)) {
         switch (f.field_number) {
-        case 1: /* dims (repeated int64) */
+        case 1:
             if (f.wire_type == PB_WIRE_VARINT) {
                 malformed |= !append_dim(dims, &ndim, f.value.varint);
             } else if (f.wire_type == PB_WIRE_LEN) {
@@ -307,11 +282,11 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
             }
             break;
 
-        case 2: /* data_type */
+        case 2:
             onnx_dtype = (int)f.value.varint;
             break;
 
-        case 4: /* float_data (packed repeated float) */
+        case 4:
             if (f.wire_type == PB_WIRE_LEN) {
                 cml_free(float_data);
                 float_count = f.value.bytes.length / sizeof(float);
@@ -326,21 +301,15 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
             }
             break;
 
-        case 9: /* raw_data (bytes) */
+        case 9:
             if (f.wire_type == PB_WIRE_LEN) {
                 raw_data = f.value.bytes.data;
                 raw_len  = f.value.bytes.length;
             }
             break;
 
-        case 7: /* int64_data (packed repeated int64) */
+        case 7:
             if (f.wire_type == PB_WIRE_LEN) {
-                /* Decode into real int64 values, not floats. The tensor is built
-                 * with the declared dtype (INT64 here), so a float payload would
-                 * make the tensor lie about its own representation -- and every
-                 * consumer that reads a shape/axes/indices operand through its
-                 * dtype would then see garbage. The raw_data path below already
-                 * stores genuine int64 bytes; these two must agree. */
                 PBReader sub = pb_reader_sub(&f);
                 size_t count = 0;
                 while (pb_reader_has_data(&sub)) {
@@ -359,13 +328,12 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
             }
             break;
 
-        case 8: /* name */
+        case 8:
             copy_pb_string(init->name, sizeof(init->name), &f);
             break;
         }
     }
 
-    /* Scalar tensors with no dims */
     if (ndim == 0) {
         ndim    = 1;
         dims[0] = 1;
@@ -387,7 +355,6 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
         payload_len = float_count * sizeof(float);
     }
 
-    /* tensor_from_data copies numel * elem_size bytes, so the payload must be exactly that. */
     size_t numel, nbytes;
     malformed |= !tensor_numel_checked(dims, ndim, &numel) ||
                  !tensor_nbytes_checked(numel, dtype, &nbytes) ||
@@ -401,34 +368,13 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
     return malformed ? -1 : 0;
 }
 
-/*
- * ValueInfoProto:
- *   1: name   (string)
- *   2: type   (TypeProto, LEN)
- *
- * TypeProto:
- *   1: tensor_type (TypeProto.Tensor, LEN)
- *
- * TypeProto.Tensor:
- *   1: elem_type (int32 / varint)
- *   2: shape     (TensorShapeProto, LEN)
- *
- * TensorShapeProto:
- *   1: dim (repeated TensorShapeProto.Dimension, LEN)
- *
- * TensorShapeProto.Dimension:
- *   1: dim_value (int64)
- *   2: dim_param (string -- symbolic)
- */
-
 static void parse_tensor_shape_dim(PBReader* rd, int* dim_out) {
-    *dim_out = -1; /* dynamic / unknown */
+    *dim_out = -1;
     PBField f;
     while (pb_read_field(rd, &f)) {
-        if (f.field_number == 1) { /* dim_value */
+        if (f.field_number == 1) {
             *dim_out = (int)f.value.varint;
         }
-        /* field 2: dim_param (symbolic, ignored) */
     }
 }
 
@@ -441,7 +387,7 @@ static void parse_tensor_shape_dim(PBReader* rd, int* dim_out) {
 static void parse_tensor_shape(PBReader* rd, CMLONNXTensorInfo* info) {
     PBField f;
     while (pb_read_field(rd, &f)) {
-        if (f.field_number == 1 && f.wire_type == PB_WIRE_LEN) { /* dim */
+        if (f.field_number == 1 && f.wire_type == PB_WIRE_LEN) {
             PBReader sub = pb_reader_sub(&f);
             if (info->ndim < 8) {
                 parse_tensor_shape_dim(&sub, &info->shape[info->ndim]);
@@ -461,10 +407,10 @@ static void parse_tensor_type(PBReader* rd, CMLONNXTensorInfo* info) {
     PBField f;
     while (pb_read_field(rd, &f)) {
         switch (f.field_number) {
-        case 1: /* elem_type */
+        case 1:
             info->dtype = onnx_dtype_to_cml((int)f.value.varint);
             break;
-        case 2: /* shape */
+        case 2:
             if (f.wire_type == PB_WIRE_LEN) {
                 PBReader sub = pb_reader_sub(&f);
                 parse_tensor_shape(&sub, info);
@@ -485,7 +431,7 @@ static void parse_tensor_type(PBReader* rd, CMLONNXTensorInfo* info) {
 static void parse_type_proto(PBReader* rd, CMLONNXTensorInfo* info) {
     PBField f;
     while (pb_read_field(rd, &f)) {
-        if (f.field_number == 1 && f.wire_type == PB_WIRE_LEN) { /* tensor_type */
+        if (f.field_number == 1 && f.wire_type == PB_WIRE_LEN) {
             PBReader sub = pb_reader_sub(&f);
             parse_tensor_type(&sub, info);
         }
@@ -505,10 +451,10 @@ static void parse_value_info(PBReader* rd, CMLONNXTensorInfo* info) {
     PBField f;
     while (pb_read_field(rd, &f)) {
         switch (f.field_number) {
-        case 1: /* name */
+        case 1:
             copy_pb_string(info->name, sizeof(info->name), &f);
             break;
-        case 2: /* type (TypeProto) */
+        case 2:
             if (f.wire_type == PB_WIRE_LEN) {
                 PBReader sub = pb_reader_sub(&f);
                 parse_type_proto(&sub, info);
@@ -519,15 +465,6 @@ static void parse_value_info(PBReader* rd, CMLONNXTensorInfo* info) {
         }
     }
 }
-
-/*
- * GraphProto field numbers:
- *   1: node         (repeated NodeProto, LEN)
- *   2: name         (string)
- *   5: initializer  (repeated TensorProto, LEN)
- *  11: input        (repeated ValueInfoProto, LEN)
- *  12: output       (repeated ValueInfoProto, LEN)
- */
 
 static int parse_graph(PBReader* rd, CMLONNXGraph* graph) {
     memset(graph, 0, sizeof(*graph));
@@ -546,21 +483,33 @@ static int parse_graph(PBReader* rd, CMLONNXGraph* graph) {
     PBField f;
     while (pb_read_field(rd, &f)) {
         switch (f.field_number) {
-
-        case 1: /* node */
-            if (f.wire_type == PB_WIRE_LEN && graph->num_nodes < CML_ONNX_MAX_NODES) {
+        case 1:
+            if (f.wire_type == PB_WIRE_LEN) {
+                if (graph->num_nodes >= CML_ONNX_MAX_NODES) {
+                    LOG_ERROR("onnx: graph has more than %d nodes", CML_ONNX_MAX_NODES);
+                    return -1;
+                }
                 PBReader sub = pb_reader_sub(&f);
-                parse_node(&sub, &graph->nodes[graph->num_nodes]);
+                int node_rc  = parse_node(&sub, &graph->nodes[graph->num_nodes]);
                 graph->num_nodes++;
+                if (node_rc != 0) {
+                    LOG_ERROR("onnx: node '%s' exceeds the input/output/attribute limits",
+                              graph->nodes[graph->num_nodes - 1].name);
+                    return -1;
+                }
             }
             break;
 
-        case 2: /* name */
+        case 2:
             copy_pb_string(graph->name, sizeof(graph->name), &f);
             break;
 
-        case 5: /* initializer */
-            if (f.wire_type == PB_WIRE_LEN && graph->num_initializers < CML_ONNX_MAX_NODES) {
+        case 5:
+            if (f.wire_type == PB_WIRE_LEN) {
+                if (graph->num_initializers >= CML_ONNX_MAX_NODES) {
+                    LOG_ERROR("onnx: graph has more than %d initializers", CML_ONNX_MAX_NODES);
+                    return -1;
+                }
                 PBReader sub = pb_reader_sub(&f);
                 if (parse_tensor_proto(&sub, &graph->initializers[graph->num_initializers]) != 0)
                     return -1;
@@ -568,7 +517,7 @@ static int parse_graph(PBReader* rd, CMLONNXGraph* graph) {
             }
             break;
 
-        case 11: /* input */
+        case 11:
             if (f.wire_type == PB_WIRE_LEN && graph->num_inputs < CML_ONNX_MAX_INPUTS) {
                 PBReader sub = pb_reader_sub(&f);
                 parse_value_info(&sub, &graph->inputs[graph->num_inputs]);
@@ -576,7 +525,7 @@ static int parse_graph(PBReader* rd, CMLONNXGraph* graph) {
             }
             break;
 
-        case 12: /* output */
+        case 12:
             if (f.wire_type == PB_WIRE_LEN && graph->num_outputs < CML_ONNX_MAX_OUTPUTS) {
                 PBReader sub = pb_reader_sub(&f);
                 parse_value_info(&sub, &graph->outputs[graph->num_outputs]);
@@ -589,12 +538,6 @@ static int parse_graph(PBReader* rd, CMLONNXGraph* graph) {
     return 0;
 }
 
-/*
- * OpsetIdProto:
- *   1: domain   (string, "" = default ai.onnx)
- *   2: version  (int64)
- */
-
 static int64_t parse_opset(PBReader* rd) {
     int64_t version = 0;
     PBField f;
@@ -605,16 +548,6 @@ static int64_t parse_opset(PBReader* rd) {
     }
     return version;
 }
-
-/*
- * ModelProto field numbers:
- *   1: ir_version    (int64)
- *   2: producer_name (string)
- *   3: producer_version (string, ignored)
- *   4: domain        (string)
- *   7: graph         (GraphProto, LEN)
- *   8: opset_import  (repeated OpsetIdProto, LEN)
- */
 
 CMLONNXModel* cml_onnx_load_buffer(const uint8_t* data, size_t length) {
     if (!data || length == 0) {
@@ -629,29 +562,25 @@ CMLONNXModel* cml_onnx_load_buffer(const uint8_t* data, size_t length) {
     PBReader reader;
     pb_reader_init(&reader, data, length);
 
-    /* A ModelProto always carries at least one of these. Without the check the
-     * loader returns a zero-initialised model for input it could not parse at
-     * all -- a caller then sees a non-NULL "model" with no graph. */
     int saw_model_field = 0;
 
     PBField f;
     while (pb_read_field(&reader, &f)) {
         switch (f.field_number) {
-
-        case 1: /* ir_version */
+        case 1:
             model->ir_version = (int64_t)f.value.varint;
             saw_model_field   = 1;
             break;
 
-        case 2: /* producer_name */
+        case 2:
             copy_pb_string(model->producer_name, sizeof(model->producer_name), &f);
             break;
 
-        case 4: /* domain */
+        case 4:
             copy_pb_string(model->domain, sizeof(model->domain), &f);
             break;
 
-        case 7: /* graph (GraphProto) */
+        case 7:
             if (f.wire_type == PB_WIRE_LEN) {
                 PBReader sub = pb_reader_sub(&f);
                 if (parse_graph(&sub, &model->graph) != 0) {
@@ -663,7 +592,7 @@ CMLONNXModel* cml_onnx_load_buffer(const uint8_t* data, size_t length) {
             }
             break;
 
-        case 8: /* opset_import */
+        case 8:
             if (f.wire_type == PB_WIRE_LEN) {
                 PBReader sub = pb_reader_sub(&f);
                 int64_t v    = parse_opset(&sub);
@@ -676,8 +605,6 @@ CMLONNXModel* cml_onnx_load_buffer(const uint8_t* data, size_t length) {
         }
     }
 
-    /* Stopping before the end means pb_read_field hit a malformed tag or an
-     * out-of-range length, not a clean end of message. */
     if (reader.pos < reader.length || !saw_model_field) {
         LOG_ERROR("onnx: buffer is not a ModelProto (parsed %zu of %zu bytes)", reader.pos,
                   reader.length);

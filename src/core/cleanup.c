@@ -67,9 +67,6 @@ static int ensure_tensor_capacity(CleanupContext* ctx, size_t needed) {
     return 0;
 }
 
-/* ensure_dataset_capacity and ensure_memory_capacity will be added
-   when cleanup_register_dataset/cleanup_register_memory are implemented. */
-
 /**
  * Record a model to be freed on teardown; -1 on NULL args.
  * @param ctx (CleanupContext*)
@@ -124,10 +121,6 @@ int cleanup_register_tensor(CleanupContext* ctx, Tensor* tensor) {
         return -1;
     }
 
-    /* Lazy tensors must be realized and detached from the IR graph before
-     * they're handed off to the cleanup context for lifecycle management.
-     * Otherwise cml_ir_free and cleanup_clear_all would both call tensor_free
-     * on the same tensor. */
     if (tensor->ir_node) {
         tensor_realize(tensor);
     }
@@ -207,6 +200,7 @@ void cleanup_context_free(CleanupContext* ctx) {
     if (!ctx)
         return;
 
+    cml_unregister_cleanup_context(ctx);
     cleanup_clear_all(ctx);
     cml_free(ctx);
 }

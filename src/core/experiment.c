@@ -1,4 +1,3 @@
-/* experiment.c - see experiment.h. Dependency-free append-only run logger. */
 #include "core/experiment.h"
 #include "core/logging.h"
 
@@ -17,11 +16,11 @@
 #ifdef _WIN32
 #include <direct.h>
 #include <windows.h>
-#define mkdir(path, mode) _mkdir(path) /* Win32 mkdir takes no mode */
+#define mkdir(path, mode) _mkdir(path)
 #ifndef _SC_CLK_TCK
 #define _SC_CLK_TCK 2
 #endif
-#define sysconf(x) 100L /* no sysconf; CPU% uses /proc */
+#define sysconf(x) 100L
 #endif
 
 struct CMLRun {
@@ -30,15 +29,13 @@ struct CMLRun {
     FILE* events;
     FILE* console;
     pthread_mutex_t lock;
-    /* config assembled as inner JSON pairs: `"k":v,"k2":v2` */
     char* config_pairs;
     size_t config_len, config_cap;
-    char* summary_pairs; /* same, for the run-table summary */
+    char* summary_pairs;
     size_t summary_len, summary_cap;
-    char* tags; /* inner JSON array: "a","b" */
+    char* tags;
     size_t tags_len, tags_cap;
-    char* notes; /* raw, escaped at write time */
-    /* system-metric CPU tracking */
+    char* notes;
     double last_wall;
     double last_cpu;
     double start_time;
@@ -166,6 +163,30 @@ static void sappend(char** buf, size_t* len, size_t* cap, const char* frag) {
 }
 
 /**
+ * Write `src` as a JSON string body (no quotes) into `out`, escaping and truncating to fit.
+ * @param out (char*)
+ * @param cap (size_t)
+ * @param src (const char*)
+ * @return (const char*)
+ */
+static const char* json_escape_into(char* out, size_t cap, const char* src) {
+    size_t o = 0;
+    for (const char* p = src; *p && o + 7 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c < 0x20) {
+            o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c);
+        } else {
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = '\0';
+    return out;
+}
+
+/**
  * Append a `"key":value_json` pair to the run's config JSON buffer.
  * @param run (CMLRun*)
  * @param key (const char*)
@@ -175,9 +196,13 @@ static void sappend(char** buf, size_t* len, size_t* cap, const char* frag) {
 static void config_append(CMLRun* run, const char* key, const char* value_json) {
     if (!key || !value_json)
         return;
-    char pair[512];
-    snprintf(pair, sizeof(pair), "%s\"%s\":%s", (run->config_len > 0 ? "," : ""), key, value_json);
-    sappend(&run->config_pairs, &run->config_len, &run->config_cap, pair);
+    char ekey[256];
+    json_escape_into(ekey, sizeof(ekey), key);
+    sappend(&run->config_pairs, &run->config_len, &run->config_cap, run->config_len > 0 ? "," : "");
+    sappend(&run->config_pairs, &run->config_len, &run->config_cap, "\"");
+    sappend(&run->config_pairs, &run->config_len, &run->config_cap, ekey);
+    sappend(&run->config_pairs, &run->config_len, &run->config_cap, "\":");
+    sappend(&run->config_pairs, &run->config_len, &run->config_cap, value_json);
 }
 
 /**
@@ -213,13 +238,11 @@ static void read_git(char* out, size_t n) {
         }
     }
     fclose(h);
-    out[12] = '\0'; /* short sha */
+    out[12] = '\0';
 }
 
 /**
- * Start a new experiment run: allocate it, create its directory tree and log
- * files, capture host/OS/git/command metadata, seed config, and write the
- * initial meta.json. Returns the run handle, or NULL on failure.
+ * Start an experiment run: create its directories, logs and metadata; NULL on failure.
  * @param project (const char*)
  * @param name (const char*)
  * @param config_json (const char*)
@@ -255,7 +278,6 @@ CMLRun* cml_exp_run_init(const char* project, const char* name, const char* conf
     snprintf(cpath, sizeof(cpath), "%s/console.log", run->dir);
     run->console = fopen(cpath, "wb");
 
-    /* Run metadata (git commit, host, OS) - the run-overview page. */
 #ifdef _WIN32
     {
         DWORD _sz = (DWORD)sizeof(run->host);
@@ -274,7 +296,6 @@ CMLRun* cml_exp_run_init(const char* project, const char* name, const char* conf
         snprintf(run->os, sizeof(run->os), "%s %s", un.sysname, un.release);
 #endif
     read_git(run->git, sizeof(run->git));
-    /* Capture the launching command from /proc/self/cmdline (NUL-separated). */
     FILE* cl = fopen("/proc/self/cmdline", "rb");
     if (cl) {
         size_t n = fread(run->cmd, 1, sizeof(run->cmd) - 1, cl);
@@ -285,7 +306,6 @@ CMLRun* cml_exp_run_init(const char* project, const char* name, const char* conf
         fclose(cl);
     }
 
-    /* Seed config from the init object (strip outer braces, keep inner pairs). */
     if (config_json) {
         const char* s = config_json;
         while (*s == ' ' || *s == '{')
@@ -321,8 +341,10 @@ CMLRun* cml_exp_run_init(const char* project, const char* name, const char* conf
 void cml_exp_set_sweep(CMLRun* run, const char* sweep_id) {
     if (!run || !sweep_id)
         return;
+    pthread_mutex_lock(&run->lock);
     snprintf(run->sweep, sizeof(run->sweep), "%s", sweep_id);
     write_meta(run, "running");
+    pthread_mutex_unlock(&run->lock);
 }
 
 /**
@@ -393,11 +415,8 @@ void cml_exp_log_histogram(CMLRun* run, const char* name, long step, const float
     if (!counts)
         return;
     for (size_t i = 0; i < n; i++) {
-        int b = (int)(((double)values[i] - mn) / range * bins);
-        if (b < 0)
-            b = 0;
-        if (b >= bins)
-            b = bins - 1;
+        double pos = ((double)values[i] - mn) / range * bins;
+        int b      = pos >= 0 && pos < bins ? (int)pos : (pos >= bins ? bins - 1 : 0);
         counts[b]++;
     }
     pthread_mutex_lock(&run->lock);
@@ -437,7 +456,6 @@ void cml_exp_log_system(CMLRun* run, long step) {
     }
     FILE* stat = fopen("/proc/self/stat", "r");
     if (stat) {
-        /* field 14 = utime, 15 = stime (clock ticks) */
         long utime = 0, stime = 0;
         char buf[1024];
         if (fgets(buf, sizeof(buf), stat)) {
@@ -460,11 +478,13 @@ void cml_exp_log_system(CMLRun* run, long step) {
         double hz   = (double)sysconf(_SC_CLK_TCK);
         double cpu  = (utime + stime) / (hz > 0 ? hz : 100.0);
         double wall = now_sec();
-        double dw   = wall - run->last_wall;
+        pthread_mutex_lock(&run->lock);
+        double dw = wall - run->last_wall;
         if (dw > 1e-6)
             cpu_pct = (cpu - run->last_cpu) / dw * 100.0;
         run->last_wall = wall;
         run->last_cpu  = cpu;
+        pthread_mutex_unlock(&run->lock);
     }
     pthread_mutex_lock(&run->lock);
     fprintf(run->events,
@@ -487,11 +507,11 @@ void cml_exp_log_system(CMLRun* run, long step) {
  */
 void cml_exp_log_image(CMLRun* run, const char* name, long step, const unsigned char* rgb,
                        int width, int height) {
-    if (!run || !run->events || !rgb || width <= 0 || height <= 0)
+    if (!run || !run->events || !rgb || !name || width <= 0 || height <= 0)
         return;
     char fname[256];
     snprintf(fname, sizeof(fname), "media/%.200s_%ld.rgb", name, step);
-    char full[1282]; /* dir(1024) + "/" + fname(256) */
+    char full[1282];
     snprintf(full, sizeof(full), "%.1000s/%.255s", run->dir, fname);
     FILE* img = fopen(full, "wb");
     if (img) {
@@ -543,7 +563,7 @@ void cml_exp_log_artifact(CMLRun* run, const char* name, const char* type, const
                           const char* aliases) {
     if (!run || !run->events)
         return;
-    unsigned long long hash = 1469598103934665603ULL; /* FNV-1a 64 */
+    unsigned long long hash = 1469598103934665603ULL;
     long size               = 0;
     FILE* f                 = fopen(path ? path : "", "rb");
     if (f) {
@@ -580,8 +600,9 @@ void cml_exp_add_tag(CMLRun* run, const char* tag) {
     if (!run || !tag)
         return;
     pthread_mutex_lock(&run->lock);
-    char frag[160];
-    snprintf(frag, sizeof(frag), "%s\"%s\"", run->tags_len ? "," : "", tag);
+    char etag[128], frag[160];
+    snprintf(frag, sizeof(frag), "%s\"%s\"", run->tags_len ? "," : "",
+             json_escape_into(etag, sizeof(etag), tag));
     sappend(&run->tags, &run->tags_len, &run->tags_cap, frag);
     write_meta(run, "running");
     pthread_mutex_unlock(&run->lock);
@@ -629,8 +650,9 @@ void cml_exp_summary_set(CMLRun* run, const char* key, double value) {
     if (!run || !key)
         return;
     pthread_mutex_lock(&run->lock);
-    char frag[160];
-    snprintf(frag, sizeof(frag), "%s\"%s\":%.9g", run->summary_len ? "," : "", key, value);
+    char ekey[96], frag[160];
+    snprintf(frag, sizeof(frag), "%s\"%s\":%.9g", run->summary_len ? "," : "",
+             json_escape_into(ekey, sizeof(ekey), key), value);
     sappend(&run->summary_pairs, &run->summary_len, &run->summary_cap, frag);
     pthread_mutex_unlock(&run->lock);
 }
@@ -652,11 +674,11 @@ void cml_exp_alert(CMLRun* run, const char* level, const char* message) {
     cml_json_write_escaped(run->events, message);
     fprintf(run->events, ",\"wall\":%.3f}\n", now_sec());
     fflush(run->events);
-    pthread_mutex_unlock(&run->lock);
     if (run->console) {
         fprintf(run->console, "[alert:%s] %s\n", level ? level : "info", message ? message : "");
         fflush(run->console);
     }
+    pthread_mutex_unlock(&run->lock);
 }
 
 /**

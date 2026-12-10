@@ -1,6 +1,3 @@
-/* Format: [8-byte header_size][JSON header][raw tensor data]
- * JSON header maps tensor names to {dtype, shape, data_offsets: [start, end]} */
-
 #include "core/safetensors.h"
 #include "core/serialization.h"
 #include "core/logging.h"
@@ -26,10 +23,10 @@ struct SafeTensorsContext {
     FILE* file;
     char* filepath;
     bool is_write;
+    bool flushed;
     int num_tensors;
     SafeTensorInfo* tensors;
     uint64_t header_size;
-    // Write buffer
     int write_count;
     uint8_t* write_data;
     size_t write_data_size;
@@ -37,7 +34,7 @@ struct SafeTensorsContext {
 };
 
 /**
- * Map an internal DType to its safetensors type string (e.g. "F32", "BF16").
+ * Map an internal DType to its safetensors type string (e.g. "F32", "BF16"); NULL if none.
  * @param dtype (DType)
  * @return (const char*)
  */
@@ -78,53 +75,41 @@ static const char* dtype_to_safetensor_str(DType dtype) {
     case DTYPE_FLOAT8_E5M2_FNUZ:
         return "F8_E5M2FNUZ";
     default:
-        return "F32";
+        return NULL;
     }
 }
 
 /**
- * Map a safetensors type string back to a DType, defaulting to float32.
+ * Map a safetensors type string to a DType; false for a missing or unknown string.
  * @param str (const char*)
- * @return (DType)
+ * @param out (DType*)
+ * @return (bool)
  */
-static DType safetensor_str_to_dtype(const char* str) {
-    if (!str)
-        return DTYPE_FLOAT32;
-    if (strcmp(str, "F32") == 0)
-        return DTYPE_FLOAT32;
-    if (strcmp(str, "F64") == 0)
-        return DTYPE_FLOAT64;
-    if (strcmp(str, "F16") == 0)
-        return DTYPE_FLOAT16;
-    if (strcmp(str, "BF16") == 0)
-        return DTYPE_BFLOAT16;
-    if (strcmp(str, "I8") == 0)
-        return DTYPE_INT8;
-    if (strcmp(str, "U8") == 0)
-        return DTYPE_UINT8;
-    if (strcmp(str, "I16") == 0)
-        return DTYPE_INT16;
-    if (strcmp(str, "U16") == 0)
-        return DTYPE_UINT16;
-    if (strcmp(str, "I32") == 0)
-        return DTYPE_INT32;
-    if (strcmp(str, "I64") == 0)
-        return DTYPE_INT64;
-    if (strcmp(str, "U32") == 0)
-        return DTYPE_UINT32;
-    if (strcmp(str, "U64") == 0)
-        return DTYPE_UINT64;
-    if (strcmp(str, "BOOL") == 0)
-        return DTYPE_BOOL;
-    if (strcmp(str, "F8_E4M3") == 0)
-        return DTYPE_FLOAT8_E4M3;
-    if (strcmp(str, "F8_E5M2") == 0)
-        return DTYPE_FLOAT8_E5M2;
-    if (strcmp(str, "F8_E4M3FNUZ") == 0)
-        return DTYPE_FLOAT8_E4M3_FNUZ;
-    if (strcmp(str, "F8_E5M2FNUZ") == 0)
-        return DTYPE_FLOAT8_E5M2_FNUZ;
-    return DTYPE_FLOAT32;
+static bool safetensor_str_to_dtype(const char* str, DType* out) {
+    static const DType all[] = {DTYPE_FLOAT32,
+                                DTYPE_FLOAT64,
+                                DTYPE_FLOAT16,
+                                DTYPE_BFLOAT16,
+                                DTYPE_INT8,
+                                DTYPE_UINT8,
+                                DTYPE_INT16,
+                                DTYPE_UINT16,
+                                DTYPE_INT32,
+                                DTYPE_INT64,
+                                DTYPE_UINT32,
+                                DTYPE_UINT64,
+                                DTYPE_BOOL,
+                                DTYPE_FLOAT8_E4M3,
+                                DTYPE_FLOAT8_E5M2,
+                                DTYPE_FLOAT8_E4M3_FNUZ,
+                                DTYPE_FLOAT8_E5M2_FNUZ};
+    for (size_t i = 0; str && i < sizeof(all) / sizeof(all[0]); i++) {
+        if (strcmp(str, dtype_to_safetensor_str(all[i])) == 0) {
+            *out = all[i];
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -220,7 +205,7 @@ SafeTensorsContext* safetensors_open_read(const char* filepath) {
     if (header_size > 100 * 1024 * 1024) {
         fclose(f);
         return NULL;
-    } // Sanity check
+    }
 
     char* header = cml_malloc(header_size + 1);
     if (!header) {
@@ -256,7 +241,7 @@ SafeTensorsContext* safetensors_open_read(const char* filepath) {
     if (*p == '{')
         p++;
 
-    while (*p && *p != '}' && ctx->num_tensors < MAX_TENSORS) {
+    while (*p && *p != '}') {
         p = skip_ws(p);
         if (*p == '}')
             break;
@@ -267,7 +252,7 @@ SafeTensorsContext* safetensors_open_read(const char* filepath) {
         char* name = NULL;
         p          = parse_string(p, &name);
         if (!p || !name)
-            break;
+            goto malformed;
 
         if (strcmp(name, "__metadata__") == 0) {
             cml_free(name);
@@ -296,9 +281,9 @@ SafeTensorsContext* safetensors_open_read(const char* filepath) {
             p++;
         p = skip_ws(p);
 
-        if (*p != '{') {
+        if (*p != '{' || ctx->num_tensors >= MAX_TENSORS) {
             cml_free(name);
-            break;
+            goto malformed;
         }
         p++;
 
@@ -378,6 +363,12 @@ SafeTensorsContext* safetensors_open_read(const char* filepath) {
         }
         if (*p == '}')
             p++;
+        DType dtype;
+        if (!safetensor_str_to_dtype(info->dtype_str, &dtype)) {
+            LOG_ERROR("safetensors_open_read: '%s' has unsupported dtype '%s'", info->name,
+                      info->dtype_str ? info->dtype_str : "(none)");
+            goto malformed;
+        }
     }
 
     cml_free(header);
@@ -412,6 +403,62 @@ SafeTensorsContext* safetensors_open_write(const char* filepath) {
 }
 
 /**
+ * Write a write context's JSON header and buffered tensor data to disk once.
+ * @param ctx (SafeTensorsContext*)
+ * @return (int)
+ */
+static int safetensors_flush(SafeTensorsContext* ctx) {
+    if (!ctx->is_write || !ctx->filepath || ctx->write_count <= 0 || ctx->flushed)
+        return 0;
+    ctx->flushed    = true;
+    size_t json_cap = 4096;
+    char* json      = cml_malloc(json_cap);
+    if (!json)
+        return -1;
+    size_t pos  = 0;
+    bool ok     = true;
+    json[pos++] = '{';
+
+    for (int i = 0; ok && i < ctx->write_count; i++) {
+        SafeTensorInfo* info = &ctx->tensors[i];
+        size_t need = strlen(info->name) + strlen(info->dtype_str) + 96 + (size_t)info->ndim * 12;
+        while (ok && pos + need > json_cap) {
+            char* grown = cml_realloc(json, json_cap * 2);
+            ok          = grown != NULL;
+            if (ok) {
+                json = grown;
+                json_cap *= 2;
+            }
+        }
+        if (!ok)
+            break;
+        if (i > 0)
+            json[pos++] = ',';
+        pos += snprintf(json + pos, json_cap - pos, "\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                        info->name, info->dtype_str);
+        for (int d = 0; d < info->ndim; d++) {
+            if (d > 0)
+                json[pos++] = ',';
+            pos += snprintf(json + pos, json_cap - pos, "%d", info->shape[d]);
+        }
+        pos += snprintf(json + pos, json_cap - pos, "],\"data_offsets\":[%zu,%zu]}",
+                        info->data_start, info->data_end);
+    }
+    json[pos++] = '}';
+
+    int rc  = -1;
+    FILE* f = ok ? cml_atomic_open(ctx->filepath) : NULL;
+    if (f) {
+        uint64_t header_size = pos;
+        ok = fwrite(&header_size, 8, 1, f) == 1 && fwrite(json, 1, pos, f) == pos &&
+             fwrite(ctx->write_data, 1, ctx->write_data_size, f) == ctx->write_data_size;
+        rc = cml_atomic_commit(f, ctx->filepath, ok);
+    }
+    cml_free(json);
+    return rc;
+}
+
+/**
  * Close the context. For write contexts, first flushes the JSON header and
  * buffered tensor data to the file. Frees all owned resources.
  * @param ctx (SafeTensorsContext*)
@@ -421,55 +468,7 @@ void safetensors_close(SafeTensorsContext* ctx) {
     if (!ctx)
         return;
 
-    if (ctx->is_write && ctx->filepath && ctx->write_count > 0) {
-        size_t json_cap = 4096;
-        char* json      = cml_malloc(json_cap);
-        if (json) {
-            size_t pos  = 0;
-            bool ok     = true;
-            json[pos++] = '{';
-
-            for (int i = 0; ok && i < ctx->write_count; i++) {
-                SafeTensorInfo* info = &ctx->tensors[i];
-                /* Fixed JSON punctuation plus two %zu offsets fit in 96 bytes; each dim
-                 * takes at most 11 digits and a comma. */
-                size_t need =
-                    strlen(info->name) + strlen(info->dtype_str) + 96 + (size_t)info->ndim * 12;
-                while (ok && pos + need > json_cap) {
-                    char* grown = cml_realloc(json, json_cap * 2);
-                    ok          = grown != NULL;
-                    if (ok) {
-                        json = grown;
-                        json_cap *= 2;
-                    }
-                }
-                if (!ok)
-                    break;
-                if (i > 0)
-                    json[pos++] = ',';
-                pos += snprintf(json + pos, json_cap - pos, "\"%s\":{\"dtype\":\"%s\",\"shape\":[",
-                                info->name, info->dtype_str);
-                for (int d = 0; d < info->ndim; d++) {
-                    if (d > 0)
-                        json[pos++] = ',';
-                    pos += snprintf(json + pos, json_cap - pos, "%d", info->shape[d]);
-                }
-                pos += snprintf(json + pos, json_cap - pos, "],\"data_offsets\":[%zu,%zu]}",
-                                info->data_start, info->data_end);
-            }
-            json[pos++] = '}';
-
-            FILE* f = ok ? fopen(ctx->filepath, "wb") : NULL;
-            if (f) {
-                uint64_t header_size = pos;
-                fwrite(&header_size, 8, 1, f);
-                fwrite(json, 1, pos, f);
-                fwrite(ctx->write_data, 1, ctx->write_data_size, f);
-                fclose(f);
-            }
-            cml_free(json);
-        }
-    }
+    safetensors_flush(ctx);
 
     if (ctx->file)
         fclose(ctx->file);
@@ -506,6 +505,19 @@ const char* safetensors_get_tensor_name(SafeTensorsContext* ctx, int index) {
 }
 
 /**
+ * Index of the tensor called `name` in an opened-for-read file, or -1 if absent.
+ * @param ctx (SafeTensorsContext*)
+ * @param name (const char*)
+ * @return (int)
+ */
+static int find_tensor(SafeTensorsContext* ctx, const char* name) {
+    for (int i = 0; i < ctx->num_tensors; i++)
+        if (ctx->tensors[i].name && strcmp(ctx->tensors[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+/**
  * Read a named tensor's raw bytes from the file into a new Tensor; NULL if absent.
  * @param ctx (SafeTensorsContext*)
  * @param name (const char*)
@@ -515,19 +527,15 @@ Tensor* safetensors_read_tensor(SafeTensorsContext* ctx, const char* name) {
     if (!ctx || !name || ctx->is_write)
         return NULL;
 
-    int idx = -1;
-    for (int i = 0; i < ctx->num_tensors; i++) {
-        if (ctx->tensors[i].name && strcmp(ctx->tensors[i].name, name) == 0) {
-            idx = i;
-            break;
-        }
-    }
+    int idx = find_tensor(ctx, name);
     if (idx < 0)
         return NULL;
 
     SafeTensorInfo* info = &ctx->tensors[idx];
-    DType dtype          = safetensor_str_to_dtype(info->dtype_str);
-    size_t data_size     = info->data_end - info->data_start;
+    DType dtype;
+    if (!safetensor_str_to_dtype(info->dtype_str, &dtype))
+        return NULL;
+    size_t data_size = info->data_end - info->data_start;
 
     TensorConfig config = {
         .dtype = dtype, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -546,8 +554,8 @@ Tensor* safetensors_read_tensor(SafeTensorsContext* ctx, const char* name) {
     }
 
     long data_offset = 8 + (long)ctx->header_size + (long)info->data_start;
-    fseek(ctx->file, data_offset, SEEK_SET);
-    if (fread(t->data, 1, data_size, ctx->file) != data_size) {
+    if (fseek(ctx->file, data_offset, SEEK_SET) != 0 ||
+        fread(t->data, 1, data_size, ctx->file) != data_size) {
         tensor_free(t);
         return NULL;
     }
@@ -567,33 +575,65 @@ int safetensors_write_tensor(SafeTensorsContext* ctx, const char* name, Tensor* 
     if (ctx->write_count >= MAX_TENSORS || tensor->ndim > 8)
         return -1;
 
-    tensor_ensure_executed(tensor);
-    if (!tensor->data)
+    const char* dtype_str = dtype_to_safetensor_str(tensor->dtype);
+    if (!dtype_str) {
+        LOG_ERROR("safetensors_write_tensor: '%s' has dtype %d with no safetensors encoding", name,
+                  (int)tensor->dtype);
         return -1;
+    }
 
+    for (const char* c = name; *c; c++) {
+        if (*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) {
+            LOG_ERROR("safetensors_write_tensor: name '%s' needs JSON escaping", name);
+            return -1;
+        }
+    }
+
+    Tensor* src = tensor->is_contiguous ? tensor : tensor_contiguous(tensor);
+    if (!src)
+        return -1;
+    tensor_ensure_executed(src);
+    char* name_copy  = NULL;
+    char* dtype_copy = NULL;
     size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);
+    if (!src->data || src->device != DEVICE_CPU)
+        goto fail;
 
     while (ctx->write_data_size + data_size > ctx->write_data_cap) {
         uint8_t* grown = cml_realloc(ctx->write_data, ctx->write_data_cap * 2);
         if (!grown)
-            return -1;
+            goto fail;
         ctx->write_data = grown;
         ctx->write_data_cap *= 2;
     }
 
+    name_copy  = cml_strdup(name);
+    dtype_copy = cml_strdup(dtype_str);
+    if (!name_copy || !dtype_copy)
+        goto fail;
+
     SafeTensorInfo* info = &ctx->tensors[ctx->write_count];
-    info->name           = cml_strdup(name);
-    info->dtype_str      = cml_strdup(dtype_to_safetensor_str(tensor->dtype));
+    info->name           = name_copy;
+    info->dtype_str      = dtype_copy;
     info->ndim           = tensor->ndim;
     for (int d = 0; d < tensor->ndim; d++)
         info->shape[d] = tensor->shape[d];
     info->data_start = ctx->write_data_size;
     info->data_end   = ctx->write_data_size + data_size;
 
-    memcpy(ctx->write_data + ctx->write_data_size, tensor->data, data_size);
+    memcpy(ctx->write_data + ctx->write_data_size, src->data, data_size);
     ctx->write_data_size += data_size;
     ctx->write_count++;
+    if (src != tensor)
+        tensor_free(src);
     return 0;
+
+fail:
+    cml_free(name_copy);
+    cml_free(dtype_copy);
+    if (src != tensor)
+        tensor_free(src);
+    return -1;
 }
 
 /**
@@ -618,17 +658,14 @@ int module_save_safetensors(Module* module, const char* filepath) {
         return -1;
     }
 
+    int rc = 0;
     for (int i = 0; i < num_params; i++) {
-        if (named_params[i].parameter && named_params[i].parameter->tensor) {
-            safetensors_write_tensor(ctx, named_params[i].name, named_params[i].parameter->tensor);
-        }
+        if (named_params[i].parameter && named_params[i].parameter->tensor &&
+            safetensors_write_tensor(ctx, named_params[i].name,
+                                     named_params[i].parameter->tensor) != 0)
+            rc = -1;
     }
 
-    /* Buffers (BatchNorm running stats and the like) go in as ordinary named
-     * tensors under a "buffers." prefix, so they cannot collide with a parameter
-     * name. Saving only parameters left these at their freshly-initialized values
-     * on load, which silently changes eval-mode inference. Older files simply
-     * lack the keys and are skipped on load. */
     NamedBuffer* buffers = NULL;
     int num_buffers      = 0;
     if (module_named_buffers(module, &buffers, &num_buffers) == 0) {
@@ -637,19 +674,51 @@ int module_save_safetensors(Module* module, const char* filepath) {
             if (!buffers[i].tensor)
                 continue;
             snprintf(key, sizeof(key), "buffers.%s", buffers[i].name);
-            safetensors_write_tensor(ctx, key, buffers[i].tensor);
+            if (safetensors_write_tensor(ctx, key, buffers[i].tensor) != 0)
+                rc = -1;
         }
         module_named_buffers_free(buffers, num_buffers);
+    } else {
+        rc = -1;
     }
 
+    if (rc == 0 && safetensors_flush(ctx) != 0)
+        rc = -1;
+    if (rc != 0)
+        ctx->flushed = true;
     safetensors_close(ctx);
     module_named_parameters_free(named_params, num_params);
-    return 0;
+    return rc;
 }
 
 /**
- * Load parameters and buffers into a module from a safetensors file, copying only
- * where element counts match; missing buffer keys (older files) are skipped.
+ * Load the file tensor `key` into `target`, marking it used; -1 if it is absent or mismatched.
+ * @param ctx (SafeTensorsContext*)
+ * @param key (const char*)
+ * @param target (Tensor*)
+ * @param used (bool*)
+ * @return (int)
+ */
+static int load_key(SafeTensorsContext* ctx, const char* key, Tensor* target, bool* used) {
+    int idx = find_tensor(ctx, key);
+    if (idx < 0) {
+        LOG_ERROR("module_load_safetensors: missing key '%s'", key);
+        return -1;
+    }
+    used[idx]      = true;
+    Tensor* loaded = safetensors_read_tensor(ctx, key);
+    if (!loaded) {
+        LOG_ERROR("module_load_safetensors: cannot read key '%s'", key);
+        return -1;
+    }
+    int rc = tensor_load_checked(target, loaded, key);
+    tensor_free(loaded);
+    return rc;
+}
+
+/**
+ * Load module parameters and optional buffers from a safetensors file; returns -1 on a missing or
+ * mismatched key.
  * @param module (Module*)
  * @param filepath (const char*)
  * @return (int)
@@ -669,16 +738,18 @@ int module_load_safetensors(Module* module, const char* filepath) {
         return -1;
     }
 
+    bool* used = cml_calloc((size_t)ctx->num_tensors + 1, sizeof(bool));
+    if (!used) {
+        module_named_parameters_free(named_params, num_params);
+        safetensors_close(ctx);
+        return -1;
+    }
+
+    int rc = 0;
     for (int i = 0; i < num_params; i++) {
-        Tensor* loaded = safetensors_read_tensor(ctx, named_params[i].name);
-        if (loaded && named_params[i].parameter && named_params[i].parameter->tensor) {
-            Tensor* target = named_params[i].parameter->tensor;
-            tensor_ensure_executed(target);
-            if (target->data && loaded->data && target->numel == loaded->numel) {
-                memcpy(target->data, loaded->data, target->numel * cml_dtype_size(target->dtype));
-            }
-            tensor_free(loaded);
-        }
+        if (named_params[i].parameter && named_params[i].parameter->tensor &&
+            load_key(ctx, named_params[i].name, named_params[i].parameter->tensor, used) != 0)
+            rc = -1;
     }
 
     NamedBuffer* buffers = NULL;
@@ -689,19 +760,19 @@ int module_load_safetensors(Module* module, const char* filepath) {
             if (!buffers[i].tensor)
                 continue;
             snprintf(key, sizeof(key), "buffers.%s", buffers[i].name);
-            Tensor* loaded = safetensors_read_tensor(ctx, key);
-            if (!loaded)
-                continue; /* file predates buffer support */
-            Tensor* target = buffers[i].tensor;
-            tensor_ensure_executed(target);
-            if (target->data && loaded->data && target->numel == loaded->numel)
-                memcpy(target->data, loaded->data, target->numel * cml_dtype_size(target->dtype));
-            tensor_free(loaded);
+            if (find_tensor(ctx, key) >= 0 && load_key(ctx, key, buffers[i].tensor, used) != 0)
+                rc = -1;
         }
         module_named_buffers_free(buffers, num_buffers);
     }
 
+    for (int i = 0; i < ctx->num_tensors; i++)
+        if (!used[i])
+            LOG_WARNING("module_load_safetensors: unexpected key '%s' in %s", ctx->tensors[i].name,
+                        filepath);
+
+    cml_free(used);
     safetensors_close(ctx);
     module_named_parameters_free(named_params, num_params);
-    return 0;
+    return rc;
 }

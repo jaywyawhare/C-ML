@@ -1,6 +1,5 @@
-/* NumPy .npy reader/writer: magic + version + ASCII header dict + raw C-order data.
- * Little-endian host assumed; big-endian ('>') descriptors are rejected on load. */
 #include "core/npy_io.h"
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,8 +116,8 @@ int cml_tensor_save_npy(Tensor* t, const char* path) {
     if (off < 0 || off >= (int)sizeof dict)
         return -1;
 
-    size_t pre    = 10;                    /* magic(6) + version(2) + header-length(2) */
-    size_t base   = pre + (size_t)off + 1; /* trailing newline */
+    size_t pre    = 10;
+    size_t base   = pre + (size_t)off + 1;
     size_t padded = (base + 63) & ~(size_t)63;
     size_t npad   = padded - base;
     uint16_t hlen = (uint16_t)(padded - pre);
@@ -173,7 +172,7 @@ Tensor* cml_tensor_load_npy(const char* path) {
         }
         hlen = v;
     }
-    char* dict = cml_malloc(hlen + 1);
+    char* dict = hlen <= (1u << 20) ? cml_malloc(hlen + 1) : NULL;
     if (!dict || fread(dict, 1, hlen, f) != hlen) {
         cml_free(dict);
         fclose(f);
@@ -213,28 +212,39 @@ Tensor* cml_tensor_load_npy(const char* path) {
     int shape[NPY_MAX_DIMS];
     int ndim     = 0;
     size_t numel = 1;
+    bool bad     = false;
     if (paren) {
         char* q = paren + 1;
-        while (ndim < NPY_MAX_DIMS) {
+        while (!bad) {
             while (*q == ' ' || *q == ',')
                 q++;
             if (*q == ')' || *q == '\0')
                 break;
-            int v         = atoi(q);
-            shape[ndim++] = v;
-            numel *= (size_t)v;
+            char* end;
+            long v = strtol(q, &end, 10);
+            if (end == q || v < 0 || v > INT_MAX || ndim == NPY_MAX_DIMS) {
+                bad = true;
+                break;
+            }
+            shape[ndim++] = (int)v;
+            q             = end;
             while (*q && *q != ',' && *q != ')')
                 q++;
         }
     }
     if (ndim == 0) {
-        shape[ndim++] = 1; /* 0-d scalar -> 1-element vector */
-        numel         = 1;
+        shape[ndim++] = 1;
     }
     cml_free(dict);
 
-    size_t nbytes = numel * cml_dtype_size(dtype);
-    void* buf     = cml_malloc(nbytes ? nbytes : 1);
+    size_t nbytes = 0;
+    if (bad || !tensor_numel_checked(shape, ndim, &numel) ||
+        !tensor_nbytes_checked(numel, dtype, &nbytes)) {
+        LOG_ERROR("npy: invalid shape in '%s'", path);
+        fclose(f);
+        return NULL;
+    }
+    void* buf = cml_malloc(nbytes ? nbytes : 1);
     if (!buf || fread(buf, 1, nbytes, f) != nbytes) {
         cml_free(buf);
         fclose(f);
