@@ -29,10 +29,9 @@ int main(void) {
         cml_optim_zero_grad(opt);
         cml_backward(loss, NULL, false, false);
         cml_optim_step(opt);
-        cml_reset_ir_context();
-
         if (epoch % 10 == 0)
             printf("Epoch %3d  Loss: %.6f\n", epoch, tensor_get_float(loss, 0));
+        cml_reset_ir_context();
     }
 
     Tensor* pred = cml_nn_sequential_forward(model, test->X);

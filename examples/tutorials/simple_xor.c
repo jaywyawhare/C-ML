@@ -28,10 +28,10 @@ int main() {
     cml_init();
 
     float X_data[] = {
-        0.0f, 0.0f, // XOR(0,0) = 0
-        0.0f, 1.0f, // XOR(0,1) = 1
-        1.0f, 0.0f, // XOR(1,0) = 1
-        1.0f, 1.0f  // XOR(1,1) = 0
+        0.0f, 0.0f,
+        0.0f, 1.0f,
+        1.0f, 0.0f,
+        1.0f, 1.0f
     };
     float y_data[] = {0.0f, 1.0f, 1.0f, 0.0f};
 
@@ -53,11 +53,11 @@ int main() {
     cml_summary((Module*)model);
 
     Optimizer* optimizer = cml_optim_adam_for_model((Module*)model,
-                                                    0.01f,  // learning rate
-                                                    0.0f,   // weight decay
-                                                    0.9f,   // beta1
-                                                    0.999f, // beta2
-                                                    1e-8f   // epsilon
+                                                    0.01f,
+                                                    0.0f,
+                                                    0.9f,
+                                                    0.999f,
+                                                    1e-8f
     );
 
     printf("\nStarting training...\n");
@@ -79,10 +79,11 @@ int main() {
 
         training_metrics_auto_capture_train_accuracy(accuracy);
         cml_sleep_ms(5);
+        float loss_value = tensor_get_float(loss, 0);
         cml_reset_ir_context();
 
         if (epoch % 100 == 0 || epoch == epochs) {
-            printf("%d\t\t%.6f\n", epoch, tensor_get_float(loss, 0));
+            printf("%d\t\t%.6f\n", epoch, loss_value);
 
             Tensor* val_output      = cml_nn_sequential_forward(model, X);
             Tensor* val_loss_tensor = cml_nn_mse_loss(val_output, y);

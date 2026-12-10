@@ -24,14 +24,14 @@ static void train_with_scheduler(const char* name, Sequential* model,
         cml_optim_zero_grad(opt);
         cml_backward(loss, NULL, false, false);
         cml_optim_step(opt);
+        float loss_value = tensor_get_float(loss, 0);
         cml_reset_ir_context();
 
         float current_lr = lr_scheduler_get_lr(sched);
         if (epoch % 10 == 0 || epoch == 1)
-            printf("  Epoch %3d  Loss: %.6f  LR: %.6f\n",
-                   epoch, tensor_get_float(loss, 0), current_lr);
+            printf("  Epoch %3d  Loss: %.6f  LR: %.6f\n", epoch, loss_value, current_lr);
 
-        lr_scheduler_update(sched, tensor_get_float(loss, 0));
+        lr_scheduler_update(sched, loss_value);
     }
 }
 

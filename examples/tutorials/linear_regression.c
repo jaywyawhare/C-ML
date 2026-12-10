@@ -10,7 +10,6 @@ int main(void) {
 
     dataset_normalize(ds, "minmax");
 
-    /* Also normalize targets to [0,1] for stable training */
     float* y_data = (float*)tensor_data_ptr(ds->y);
     float y_min = y_data[0], y_max = y_data[0];
     for (int i = 1; i < ds->num_samples; i++) {
@@ -42,10 +41,9 @@ int main(void) {
         cml_optim_zero_grad(opt);
         cml_backward(loss, NULL, false, false);
         cml_optim_step(opt);
-        cml_reset_ir_context();
-
         if (epoch % 20 == 0 || epoch == 1)
             printf("Epoch %3d  Loss: %.6f\n", epoch, tensor_get_float(loss, 0));
+        cml_reset_ir_context();
     }
 
     Tensor* test_pred = cml_nn_sequential_forward(model, test->X);
