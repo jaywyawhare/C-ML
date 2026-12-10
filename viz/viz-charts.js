@@ -7,6 +7,12 @@ const VizCharts = (() => {
 
   // ── Shared config ──────────────────────────────────────────
   const MARGIN = { top: 10, right: 15, left: 50, bottom: 30 };
+  const plainTick = d3.format("~g"), sciTick = d3.format(".2~e");
+  /** Format a tick as a plain decimal in the readable range, scientific outside it. */
+  const tickLabel = v => {
+    const a = Math.abs(v);
+    return a === 0 || (a >= 1e-3 && a < 1e5) ? plainTick(v) : sciTick(v);
+  };
 
   /* Colour by ENTITY (not by chart or rank), so a series keeps one colour
      across loss and accuracy. Read live so the light and dark sets both apply. */
@@ -79,15 +85,16 @@ const VizCharts = (() => {
     const n = dist.p50.length;
     let idx = downsample(d3.range(n), o.maxPoints || 600);
 
-    const at = (arr, i) => (arr && arr[i] != null && isFinite(arr[i])) ? arr[i] : 0;
+    const at = (arr, i) => (arr && arr[i] != null && isFinite(arr[i])) ? arr[i] : NaN;
     const lo = idx.map(i => at(dist.min, i));
     const hi = idx.map(i => at(dist.max, i));
+    const yMin = d3.min(lo), yMax = d3.max(hi);
+    if (yMin == null || yMax == null) return;
 
     const svg = d3.select(container).append("svg").attr("width", W).attr("height", H);
     const g = svg.append("g").attr("transform", `translate(${MARGIN.left},${MARGIN.top})`);
 
     const x = d3.scaleLinear().domain([1, n]).range([0, w]);
-    const yMin = Math.min(...lo), yMax = Math.max(...hi);
     const pad = (yMax - yMin) * 0.05 || 1e-6;
     const y = d3.scaleLinear().domain([yMin - pad, yMax + pad]).range([h, 0]).nice();
 
@@ -98,11 +105,12 @@ const VizCharts = (() => {
     g.append("g").attr("class", "axis").attr("transform", `translate(0,${h})`)
       .call(d3.axisBottom(x).ticks(Math.min(n, 10)).tickFormat(d3.format("d")));
     g.append("g").attr("class", "axis")
-      .call(d3.axisLeft(y).ticks(6).tickFormat(d3.format(".2~e")));
+      .call(d3.axisLeft(y).ticks(6).tickFormat(tickLabel));
 
     const color = o.color || SERIES.training;
     const band = (loArr, hiArr, opacity) => {
       const area = d3.area()
+        .defined((d, k) => isFinite(loArr[k]) && isFinite(hiArr[k]))
         .x((d, k) => x(idx[k] + 1))
         .y0((d, k) => y(loArr[k]))
         .y1((d, k) => y(hiArr[k]))
@@ -114,6 +122,7 @@ const VizCharts = (() => {
     band(idx.map(i => at(dist.p25, i)), idx.map(i => at(dist.p75, i)), 0.35); // IQR
 
     const median = d3.line()
+      .defined(d => isFinite(at(dist.p50, d)))
       .x((d, k) => x(idx[k] + 1))
       .y((d, k) => y(at(dist.p50, d)))
       .curve(d3.curveMonotoneX);
@@ -341,17 +350,17 @@ const VizCharts = (() => {
 
         let lines = [`<b>Epoch: ${d.epoch}</b>`];
         if (visible.training && d[trainKey] != null) {
-          const v = isAccuracy ? `${d[trainKey].toFixed(2)}%` : d[trainKey].toFixed(6);
+          const v = isAccuracy ? `${d[trainKey].toFixed(2)}%` : d[trainKey].toPrecision(4);
           lines.push(`Training: ${v}`);
           trainDot.attr("cx", x(d.epoch)).attr("cy", y(d[trainKey])).style("display", null);
         }
         if (visible.testing && d[testKey] != null) {
-          const v = isAccuracy ? `${d[testKey].toFixed(2)}%` : d[testKey].toFixed(6);
+          const v = isAccuracy ? `${d[testKey].toFixed(2)}%` : d[testKey].toPrecision(4);
           lines.push(`Testing: ${v}`);
           testDot.attr("cx", x(d.epoch)).attr("cy", y(d[testKey])).style("display", null);
         }
         if (visible.validation && d[valKey] != null) {
-          const v = isAccuracy ? `${d[valKey].toFixed(2)}%` : d[valKey].toFixed(6);
+          const v = isAccuracy ? `${d[valKey].toFixed(2)}%` : d[valKey].toPrecision(4);
           lines.push(`Validation: ${v}`);
           valDot.attr("cx", x(d.epoch)).attr("cy", y(d[valKey])).style("display", null);
         }

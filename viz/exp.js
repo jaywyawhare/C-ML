@@ -43,6 +43,7 @@ const ALL_VIEW_IDS = SECTIONS.flatMap(s => s.views.map(v => v.id));
 
 const S = {
   runs: [],
+  label: {},
   color: {},                 // runId -> color
   selected: new Set(),
   tab: "Charts",
@@ -127,13 +128,49 @@ async function boot() {
       else if (e.key === "t") { setTheme(cmlTheme() === "dark" ? "light" : "dark"); boot(); }
     });
   }
-  await loadRuns();
-  render();
+  if (await loadRuns() !== false) render();
+}
+
+/** Show placeholder rows and a status panel while the run index loads. */
+function showRunsLoading() {
+  $("#run-count").textContent = "";
+  const list = $("#run-list");
+  list.innerHTML = "";
+  for (let i = 0; i < 9; i++) list.append(el("div", { class: "run-skel", style: { opacity: String(1 - i * 0.09) } }));
+  const content = $("#content");
+  content.innerHTML = "";
+  const panel = emptyState("Loading runs", "Reading the run index from .cml/experiments. Large histories take a moment the first time; later loads only re-read runs that changed.");
+  panel.querySelector(".empty-state-box").append(el("div", { class: "load-bar" }, el("span")));
+  content.append(panel);
+}
+
+/** Replace the run list with an error panel when the index cannot be fetched. */
+function showRunsError(err) {
+  $("#run-count").textContent = "";
+  $("#run-list").innerHTML = "";
+  const content = $("#content");
+  content.innerHTML = "";
+  const panel = emptyState("Could not load runs", `The experiment server did not answer /api/runs (${err && err.message ? err.message : err}). Check that viz/serve.py is running, then reload.`);
+  panel.querySelector(".empty-state-box").classList.add("is-error");
+  content.append(panel);
 }
 
 async function loadRuns() {
-  const runs = await api("/api/runs");
+  if (!S.runs.length) showRunsLoading();
+  let runs;
+  try {
+    runs = await api("/api/runs");
+  } catch (err) {
+    showRunsError(err);
+    return false;
+  }
   S.runs = runs;
+  const seen = {}, total = {};
+  runs.forEach(r => { total[r.name] = (total[r.name] || 0) + 1; });
+  runs.forEach(r => {
+    seen[r.name] = (seen[r.name] || 0) + 1;
+    S.label[r.id] = total[r.name] > 1 ? `${r.name} #${seen[r.name]}` : r.name;
+  });
   // Re-resolved on every boot so a theme switch picks up that set's steps.
   runs.forEach((r, i) => { S.color[r.id] = seriesColor(i); });
   // Default to a usable subset: selecting hundreds of runs at once makes the
@@ -186,11 +223,13 @@ function renderSidebar() {
     } },
       el("div", { class: "run-swatch", style: { background: on && !hidden ? S.color[r.id] : "var(--border-2)" } }),
       el("div", { class: "run-meta" },
-        el("div", { class: "run-name" }, star ? "★ " : "", r.name),
-        el("div", { class: "run-sub" }, `lr=${r.config.lr ?? "?"}  ${acc != null ? "acc " + (acc * 100).toFixed(1) + "%" : ""}`),
-        tags.length ? el("div", { class: "run-tags" }, ...tags) : null,
-        actions),
-      el("div", { class: "run-status " + (r.status || "") }, r.status || "?"));
+        el("div", { class: "run-line" },
+          el("span", { class: "run-name" }, star ? "★ " : "", S.label[r.id] || r.name),
+          el("span", { class: "run-dot " + (r.status || ""), title: r.status || "unknown" })),
+        el("div", { class: "run-line run-sub" },
+          el("span", { class: "run-sub-text" }, `lr=${r.config.lr ?? "?"}${acc != null ? "  ·  acc " + (acc * 100).toFixed(1) + "%" : ""}`),
+          ...tags)),
+      actions);
     list.append(item);
   });
   applyFilter();
@@ -395,7 +434,7 @@ function lineChart(container, seriesByRun, opts) {
       const CAP = 16;
       const head = `<b>${opts.xKey === "wall" ? "t" : "step"} ${fmtVal(rows[0].x)}</b>`;
       const body = rows.slice(0, CAP).map(r => {
-        const name = (S.runs.find(z => z.id === r.rid) || {}).name || r.rid;
+        const name = S.label[r.rid] || r.rid;
         return `<span class="tt-row"><i style="background:${S.color[r.rid]}"></i>${esc(name)}<b>${fmtVal(r.y)}</b></span>`;
       }).join("");
       const more = rows.length > CAP ? `<span class="tt-more">+${rows.length - CAP} more</span>` : "";
@@ -428,7 +467,7 @@ function legend(runIds) {
       class: "legend-item" + (off ? " off" : ""),
       title: off ? "Show in charts" : "Hide from charts",
       onclick: () => { off ? S.hidden.delete(rid) : S.hidden.add(rid); renderSidebar(); render(); },
-    }, el("i", { style: { background: off ? "var(--muted-2)" : S.color[rid] } }), r ? r.name : rid));
+    }, el("i", { style: { background: off ? "var(--muted-2)" : S.color[rid] } }), S.label[rid] || rid));
   });
   return l;
 }
@@ -440,7 +479,7 @@ function renderConfig(c) {
   const keys = [...new Set(runs.flatMap(r => Object.keys(r.config)))].sort();
   const table = el("table", { class: "grid" });
   const head = el("tr", {}, el("th", {}, "config"));
-  runs.forEach(r => head.append(el("th", {}, el("span", { style: { color: S.color[r.id] } }, "● "), r.name)));
+  runs.forEach(r => head.append(el("th", {}, el("span", { style: { color: S.color[r.id] } }, "● "), S.label[r.id] || r.name)));
   table.append(el("thead", {}, head));
   const body = el("tbody", {});
   keys.forEach(k => {
@@ -464,7 +503,7 @@ async function renderHistograms(c) {
   if (!keys.length) return c.append(el("div", { class: "empty" }, "No histograms logged for this run."));
   const sel = el("select", { class: "select", onchange: e => draw(e.target.value) });
   keys.forEach(k => sel.append(el("option", {}, k)));
-  const bar = el("div", { class: "controls" }, el("label", {}, `Run: ${run.name}`), el("label", {}, "Metric", sel));
+  const bar = el("div", { class: "controls" }, el("label", {}, `Run: ${S.label[run.id] || run.name}`), el("label", {}, "Metric", sel));
   c.append(bar);
   const host = el("div", { class: "card" });
   c.append(host);
@@ -529,7 +568,7 @@ async function renderMedia(c) {
   for (const r of runs) {
     const items = await api(`/api/media?run=${r.id}`);
     for (const it of items) {
-      const card = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), `${it.name}, ${r.name}`));
+      const card = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), `${it.name}, ${S.label[r.id] || r.name}`));
       if (it.kind === "image") {
         const cv = el("canvas", { width: it.w, height: it.h, class: "media-img",
           style: { width: Math.min(260, it.w * 3) + "px", height: "auto" } });
@@ -584,7 +623,7 @@ async function renderSweep(c) {
         .attr("stroke-width", 2).attr("opacity", 0.85)
         .attr("d", line(dims.map(k => [xs(k), ys[k](+r.config[k])])));
     });
-    host.append(el("div", { class: "legend" }, ...runs.map(r => el("span", {}, el("i", { style: { background: S.color[r.id] } }), r.name))));
+    host.append(el("div", { class: "legend" }, ...runs.map(r => el("span", {}, el("i", { style: { background: S.color[r.id] } }), S.label[r.id] || r.name))));
 
     // Hyperparameter importance (correlation with target metric)
     const imp = await api(`/api/importance?id=${encodeURIComponent(sid)}&target=best_val_accuracy`);
@@ -622,7 +661,7 @@ async function renderArtifacts(c) {
     arts.forEach(a => {
       any = true;
       body.append(el("tr", {},
-        el("td", {}, el("span", { style: { color: S.color[r.id] } }, "● "), r.name),
+        el("td", {}, el("span", { style: { color: S.color[r.id] } }, "● "), S.label[r.id] || r.name),
         el("td", {}, a.name), el("td", {}, el("span", { class: "badge" }, a.atype)),
         el("td", { style: { color: "var(--muted)" } }, a.path),
         el("td", {}, (a.size / 1024).toFixed(1) + " KB"),
@@ -640,7 +679,7 @@ async function renderTable(c) {
   const runs = t.runs;
   if (!runs.length) return c.append(el("div", { class: "empty" }, "No runs."));
   const cols = [
-    { k: "__name", label: "Run", get: r => r.name },
+    { k: "__name", label: "Run", get: r => S.label[r.id] || r.name },
     { k: "status", label: "State", get: r => r.status },
     { k: "__dur", label: "Duration", get: r => r.duration },
     ...t.config_keys.map(k => ({ k: "cfg:" + k, label: k, get: r => r.config[k] })),
@@ -667,7 +706,7 @@ async function renderTable(c) {
     const tr = el("tr", {});
     cols.forEach(col => {
       let v = col.get(r);
-      if (col.k === "__name") return tr.append(el("td", {}, el("span", { style: { color: S.color[r.id] } }, "● "), r.name));
+      if (col.k === "__name") return tr.append(el("td", {}, el("span", { style: { color: S.color[r.id] } }, "● "), S.label[r.id] || r.name));
       if (col.k === "status") return tr.append(el("td", {}, el("span", { class: "run-status " + (v || "") }, v || "?")));
       if (col.k === "__dur") return tr.append(el("td", {}, v ? v.toFixed(2) + "s" : " - "));
       if (typeof v === "number") v = Math.abs(v) < 1e-3 && v !== 0 ? v.toExponential(2) : (+v).toFixed(4);
@@ -725,7 +764,7 @@ async function renderLogs(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
   const sel = el("select", { class: "select", onchange: e => draw(e.target.value) });
-  runs.forEach(r => sel.append(el("option", { value: r.id }, r.name)));
+  runs.forEach(r => sel.append(el("option", { value: r.id }, S.label[r.id] || r.name)));
   c.append(el("div", { class: "controls" }, el("label", {}, "Run", sel)));
   const host = el("div", { class: "card" });
   c.append(host);

@@ -35,29 +35,33 @@ PORT = int(os.environ.get("PORT", "6969"))  # standalone fallback; normally embe
 _db_lock = threading.Lock()
 _db = None
 _last_sig = None
+_last_scan = 0.0
+SCAN_INTERVAL_S = 1.0
 
 
 def _scan_signature():
-    """Cheap change-detector: (path, mtime) of every events.jsonl + meta.json."""
-    sig = []
+    """Per-run change detector: {run_id: [meta mtime, meta size, events mtime, events size]}."""
+    sig = {}
     if not os.path.isdir(RUNS_DIR):
-        return tuple(sig)
+        return sig
     for rid in os.listdir(RUNS_DIR):
-        rd = os.path.join(RUNS_DIR, rid)
+        parts = []
         for fn in ("meta.json", "events.jsonl"):
-            p = os.path.join(rd, fn)
             try:
-                sig.append((p, os.path.getmtime(p)))
+                st = os.stat(os.path.join(RUNS_DIR, rid, fn))
+                parts += [st.st_mtime_ns, st.st_size]
             except OSError:
-                pass
-    return tuple(sorted(sig))
+                parts += [0, 0]
+        if any(parts):
+            sig[rid] = parts
+    return sig
 
 
 SCHEMA = """
     DROP TABLE IF EXISTS runs; DROP TABLE IF EXISTS alerts; DROP TABLE IF EXISTS scalars;
     DROP TABLE IF EXISTS hists; DROP TABLE IF EXISTS systemm; DROP TABLE IF EXISTS media;
     DROP TABLE IF EXISTS artifacts; DROP TABLE IF EXISTS curves; DROP TABLE IF EXISTS _meta;
-    DROP TABLE IF EXISTS richtables; DROP TABLE IF EXISTS uses;
+    DROP TABLE IF EXISTS richtables; DROP TABLE IF EXISTS uses; DROP TABLE IF EXISTS runsig;
     CREATE TABLE runs(id TEXT PRIMARY KEY, project TEXT, name TEXT, sweep TEXT,
                       status TEXT, config TEXT, created REAL, host TEXT, os TEXT,
                       git TEXT, notes TEXT, tags TEXT, start REAL, duration REAL,
@@ -74,119 +78,141 @@ SCHEMA = """
     CREATE TABLE richtables(run TEXT, name TEXT, columns TEXT, rows TEXT);
     CREATE TABLE uses(run TEXT, artifact TEXT, version TEXT);
     CREATE TABLE _meta(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE runsig(run TEXT PRIMARY KEY, mid TEXT, sig TEXT);
     CREATE INDEX ix_scalars ON scalars(run, name, step);
+    CREATE INDEX ix_alerts ON alerts(run); CREATE INDEX ix_hists ON hists(run);
+    CREATE INDEX ix_systemm ON systemm(run); CREATE INDEX ix_media ON media(run);
+    CREATE INDEX ix_artifacts ON artifacts(run); CREATE INDEX ix_curves ON curves(run);
+    CREATE INDEX ix_richtables ON richtables(run); CREATE INDEX ix_uses ON uses(run);
 """
 
+RUN_TABLES = ("alerts", "scalars", "hists", "systemm", "media", "artifacts", "curves",
+              "richtables", "uses")
 
-SCHEMA_VERSION = "4"  # bump when SCHEMA changes so stale on-disk DBs are discarded
+
+SCHEMA_VERSION = "5"  # bump when SCHEMA changes so stale on-disk DBs are discarded
 
 
-def _build_db(sig):
-    # Durable: persists to DB_PATH so it survives restarts; rebuilt only when
-    # the run files change. Self-heals a stale/corrupt on-disk DB.
-    def fresh():
-        try:
-            if os.path.isfile(DB_PATH):
-                os.remove(DB_PATH)
-            return sqlite3.connect(DB_PATH, check_same_thread=False)
-        except Exception:
-            return sqlite3.connect(":memory:", check_same_thread=False)
+def _open_db():
+    """Open the durable DB, recreating it when its schema version is stale or unreadable."""
     try:
         db = sqlite3.connect(DB_PATH, check_same_thread=False)
-        db.executescript(SCHEMA)
+        ver = db.execute("SELECT v FROM _meta WHERE k='schema'").fetchone()
+        if ver and ver[0] == SCHEMA_VERSION:
+            db.execute("SELECT 1 FROM runsig LIMIT 1")
+            return db
+        db.close()
     except Exception:
-        db = fresh()
-        db.executescript(SCHEMA)
+        pass
+    try:
+        if os.path.isfile(DB_PATH):
+            os.remove(DB_PATH)
+        db = sqlite3.connect(DB_PATH, check_same_thread=False)
+    except Exception:
+        db = sqlite3.connect(":memory:", check_same_thread=False)
+    db.executescript(SCHEMA)
     db.execute("INSERT INTO _meta VALUES('schema', ?)", (SCHEMA_VERSION,))
-    if not os.path.isdir(RUNS_DIR):
-        db.commit()
-        return db
-    for rid in sorted(os.listdir(RUNS_DIR)):
-        rd = os.path.join(RUNS_DIR, rid)
-        meta_p = os.path.join(rd, "meta.json")
-        if not os.path.isfile(meta_p):
-            continue
-        try:
-            meta = json.load(open(meta_p))
-        except Exception:
-            continue
-        created = meta.get("start") or os.path.getmtime(meta_p)
-        db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (meta.get("id", rid), meta.get("project"), meta.get("name"),
-                    meta.get("sweep"), meta.get("status"),
-                    json.dumps(meta.get("config", {})), created,
-                    meta.get("host"), meta.get("os"), meta.get("git"), meta.get("notes"),
-                    json.dumps(meta.get("tags", [])), meta.get("start", 0),
-                    meta.get("duration", 0), json.dumps(meta.get("summary", {})), meta.get("cmd")))
-        ev_p = os.path.join(rd, "events.jsonl")
-        if not os.path.isfile(ev_p):
-            continue
-        for line in open(ev_p):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                e = json.loads(line)
-            except Exception:
-                continue
-            t = e.get("t")
-            if t == "scalar":
-                db.execute("INSERT INTO scalars VALUES(?,?,?,?,?)",
-                           (rid, e["name"], e["step"], e["value"], e.get("wall", 0)))
-            elif t == "histogram":
-                db.execute("INSERT INTO hists VALUES(?,?,?,?,?,?)",
-                           (rid, e["name"], e["step"], e["min"], e["max"], json.dumps(e["counts"])))
-            elif t == "system":
-                db.execute("INSERT INTO systemm VALUES(?,?,?,?,?)",
-                           (rid, e["step"], e["cpu_pct"], e["rss_mb"], e.get("wall", 0)))
-            elif t == "image":
-                db.execute("INSERT INTO media VALUES(?,?,?,?,?,?,?,?)",
-                           (rid, "image", e["name"], e["step"], e["w"], e["h"], e["path"], None))
-            elif t == "table":
-                db.execute("INSERT INTO media VALUES(?,?,?,?,?,?,?,?)",
-                           (rid, "table", e["name"], e["step"], 0, 0, None, e["csv"]))
-            elif t == "artifact":
-                db.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?)",
-                           (rid, e["name"], e.get("atype"), e.get("path"),
-                            e.get("size", 0), e.get("hash"), e.get("aliases")))
-            elif t == "alert":
-                db.execute("INSERT INTO alerts VALUES(?,?,?,?)",
-                           (rid, e.get("level"), e.get("message"), e.get("wall", 0)))
-            elif t == "curve":
-                db.execute("INSERT INTO curves VALUES(?,?,?,?,?,?)",
-                           (rid, e["name"], e.get("xlabel"), e.get("ylabel"),
-                            json.dumps(e["xs"]), json.dumps(e["ys"])))
-            elif t == "richtable":
-                db.execute("INSERT INTO richtables VALUES(?,?,?,?)",
-                           (rid, e["name"], json.dumps(e["columns"]), json.dumps(e["rows"])))
-            elif t == "use_artifact":
-                db.execute("INSERT INTO uses VALUES(?,?,?)",
-                           (rid, e["name"], e.get("version")))
-    db.execute("INSERT INTO _meta VALUES('sig', ?)", (json.dumps(sig),))
     db.commit()
     return db
 
 
+def _ingest_run(db, rid):
+    """Insert one run's meta and events; returns the run id stored in the runs table."""
+    rd = os.path.join(RUNS_DIR, rid)
+    meta_p = os.path.join(rd, "meta.json")
+    meta_id = rid
+    if not os.path.isfile(meta_p):
+        return meta_id
+    try:
+        meta = json.load(open(meta_p))
+    except Exception:
+        return meta_id
+    meta_id = meta.get("id", rid)
+    created = meta.get("start") or os.path.getmtime(meta_p)
+    db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (meta.get("id", rid), meta.get("project"), meta.get("name"),
+                meta.get("sweep"), meta.get("status"),
+                json.dumps(meta.get("config", {})), created,
+                meta.get("host"), meta.get("os"), meta.get("git"), meta.get("notes"),
+                json.dumps(meta.get("tags", [])), meta.get("start", 0),
+                meta.get("duration", 0), json.dumps(meta.get("summary", {})), meta.get("cmd")))
+    ev_p = os.path.join(rd, "events.jsonl")
+    if not os.path.isfile(ev_p):
+        return meta_id
+    for line in open(ev_p):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        t = e.get("t")
+        if t == "scalar":
+            db.execute("INSERT INTO scalars VALUES(?,?,?,?,?)",
+                       (rid, e["name"], e["step"], e["value"], e.get("wall", 0)))
+        elif t == "histogram":
+            db.execute("INSERT INTO hists VALUES(?,?,?,?,?,?)",
+                       (rid, e["name"], e["step"], e["min"], e["max"], json.dumps(e["counts"])))
+        elif t == "system":
+            db.execute("INSERT INTO systemm VALUES(?,?,?,?,?)",
+                       (rid, e["step"], e["cpu_pct"], e["rss_mb"], e.get("wall", 0)))
+        elif t == "image":
+            db.execute("INSERT INTO media VALUES(?,?,?,?,?,?,?,?)",
+                       (rid, "image", e["name"], e["step"], e["w"], e["h"], e["path"], None))
+        elif t == "table":
+            db.execute("INSERT INTO media VALUES(?,?,?,?,?,?,?,?)",
+                       (rid, "table", e["name"], e["step"], 0, 0, None, e["csv"]))
+        elif t == "artifact":
+            db.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?)",
+                       (rid, e["name"], e.get("atype"), e.get("path"),
+                        e.get("size", 0), e.get("hash"), e.get("aliases")))
+        elif t == "alert":
+            db.execute("INSERT INTO alerts VALUES(?,?,?,?)",
+                       (rid, e.get("level"), e.get("message"), e.get("wall", 0)))
+        elif t == "curve":
+            db.execute("INSERT INTO curves VALUES(?,?,?,?,?,?)",
+                       (rid, e["name"], e.get("xlabel"), e.get("ylabel"),
+                        json.dumps(e["xs"]), json.dumps(e["ys"])))
+        elif t == "richtable":
+            db.execute("INSERT INTO richtables VALUES(?,?,?,?)",
+                       (rid, e["name"], json.dumps(e["columns"]), json.dumps(e["rows"])))
+        elif t == "use_artifact":
+            db.execute("INSERT INTO uses VALUES(?,?,?)",
+                       (rid, e["name"], e.get("version")))
+    return meta_id
+
+
+def _sync_db(db, sig):
+    """Re-ingest only runs whose files changed and drop runs that disappeared."""
+    stored = {r: (mid, s) for r, mid, s in db.execute("SELECT run, mid, sig FROM runsig")}
+    want = {rid: json.dumps(parts) for rid, parts in sig.items()}
+    stale = [r for r in stored if want.get(r) != stored[r][1]]
+    for rid in stale:
+        db.execute("DELETE FROM runs WHERE id = ?", (stored[rid][0],))
+        for table in RUN_TABLES:
+            db.execute(f"DELETE FROM {table} WHERE run = ?", (rid,))
+        db.execute("DELETE FROM runsig WHERE run = ?", (rid,))
+    for rid in sorted(want):
+        if rid in stored and stored[rid][1] == want[rid]:
+            continue
+        mid = _ingest_run(db, rid)
+        db.execute("INSERT OR REPLACE INTO runsig VALUES(?,?,?)", (rid, mid, want[rid]))
+    db.commit()
+
+
 def get_db():
-    global _db, _last_sig
+    global _db, _last_sig, _last_scan
     with _db_lock:
+        if _db is None:
+            _db = _open_db()
+        now = time.monotonic()
+        if _last_sig is not None and now - _last_scan < SCAN_INTERVAL_S:
+            return _db
         sig = _scan_signature()
-        # Reuse the durable on-disk DB across restarts when runs are unchanged.
-        if _db is None and os.path.isfile(DB_PATH):
-            try:
-                cand = sqlite3.connect(DB_PATH, check_same_thread=False)
-                stored = cand.execute("SELECT v FROM _meta WHERE k='sig'").fetchone()
-                ver = cand.execute("SELECT v FROM _meta WHERE k='schema'").fetchone()
-                # Reuse only if run files unchanged AND schema version matches.
-                if stored and stored[0] == json.dumps(sig) and ver and ver[0] == SCHEMA_VERSION:
-                    cand.execute("SELECT 1 FROM richtables LIMIT 1")  # sanity probe
-                    _db, _last_sig = cand, sig
-                    return _db
-                cand.close()
-            except Exception:
-                pass
-        if _db is None or sig != _last_sig:
-            _db = _build_db(sig)
+        _last_scan = now
+        if sig != _last_sig:
+            _sync_db(_db, sig)
             _last_sig = sig
         return _db
 
@@ -208,12 +234,23 @@ def _run_summary(rid):
     return {x["name"]: x["value"] for x in s}
 
 
+def _all_run_summaries():
+    """Last-step value of every scalar key for every run, in one grouped query."""
+    out = {}
+    for x in q("""SELECT s.run, s.name, s.value FROM scalars s
+                  JOIN (SELECT run, name, MAX(step) step FROM scalars GROUP BY run, name) m
+                  ON s.run = m.run AND s.name = m.name AND s.step = m.step"""):
+        out.setdefault(x["run"], {})[x["name"]] = x["value"]
+    return out
+
+
 def api_runs(_):
     rows = q("SELECT * FROM runs ORDER BY created")
+    latest = _all_run_summaries()
     for r in rows:
         r["config"] = json.loads(r["config"] or "{}")
         r["tags"] = json.loads(r["tags"] or "[]")
-        r["summary"] = {**json.loads(r["summary"] or "{}"), **_run_summary(r["id"])}
+        r["summary"] = {**json.loads(r["summary"] or "{}"), **latest.get(r["id"], {})}
     return rows
 
 

@@ -468,21 +468,23 @@ button { font-family: inherit; }
 
 .code-pane-body pre code {
   font-family: var(--mono);
-  display: block;
+  display: inline-block;
+  min-width: 100%;
 }
 
 .code-line {
   display: block;
   min-height: 1.55em;
   counter-increment: line;
-  padding-left: 3.5em;
+  margin: 0 calc(-1 * var(--sp-4));
+  padding: 0 var(--sp-4) 0 calc(3.5em + var(--sp-4));
   position: relative;
 }
 
 .code-line::before {
   content: counter(line);
   position: absolute;
-  left: 0;
+  left: var(--sp-4);
   width: 2.8em;
   text-align: right;
   color: var(--muted-2);
@@ -1555,7 +1557,7 @@ button { font-family: inherit; }
 .rw-diff {
   display: grid;
   grid-template-columns: 1fr auto 1fr;
-  align-items: center;
+  align-items: stretch;
   gap: var(--sp-4);
 }
 .rw-node {
@@ -1572,7 +1574,7 @@ button { font-family: inherit; }
 .rw-node-tag { font-size: var(--fs-100); color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
 .rw-node-op { font-family: var(--mono); font-size: var(--fs-400); color: var(--text); }
 .rw-node-name { font-family: var(--mono); font-size: var(--fs-200); color: var(--text-dim); word-break: break-all; }
-.rw-arrow { color: var(--muted); font-size: var(--fs-600); }
+.rw-arrow { color: var(--muted); font-size: var(--fs-600); align-self: center; }
 
 .rw-controls { display: flex; align-items: center; gap: var(--sp-2); }
 .rw-btn {
@@ -1588,9 +1590,12 @@ button { font-family: inherit; }
   cursor: pointer;
 }
 .rw-btn:hover { color: var(--text); background: var(--control-bg-hover); border-color: var(--control-border-hover); }
+.rw-btn:disabled { opacity: 0.45; cursor: default; pointer-events: none; }
 .rw-hint { color: var(--muted); font-size: var(--fs-200); margin-left: var(--sp-2); }
 
 @media (max-width: 900px) {
   .rw-layout { grid-template-columns: minmax(0, 1fr); }
   .rw-rail { max-height: 200px; }
 }
+
+.chart-sub.chart-warn { color: var(--err); }

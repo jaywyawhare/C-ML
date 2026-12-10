@@ -532,21 +532,10 @@ function renderGraphView() {
 
   const elements = toCytoscapeElements(graph);
   const nodeCount = Object.keys(graph).length;
-  const baseNodeSep = nodeCount < 10 ? 70 : nodeCount < 20 ? 50 : 35;
-  const baseRankSep = nodeCount < 10 ? 90 : nodeCount < 20 ? 65 : 50;
-  const spacing = {
-    nodeSep: baseNodeSep,
-    rankSep: baseRankSep,
-    edgeSep: Math.max(25, 50 - nodeCount),
-    padding: 35
-  };
 
   if (State._cyOps) {
     State._cyOps.json({ elements });
-    State._cyOps.layout({
-      name: "dagre", rankDir: "LR", ranker: "network-simplex",
-      ...spacing, fit: true, animate: true, animationDuration: 300
-    }).run();
+    State._cyOps.layout(opsLayoutOptions(nodeCount, true)).run();
     return;
   }
 
@@ -554,10 +543,7 @@ function renderGraphView() {
     container: document.getElementById("cy-ops"),
     elements,
     style: cytoscapeOpsStyle(),
-    layout: {
-      name: "dagre", rankDir: "LR", ranker: "network-simplex",
-      ...spacing, fit: true, animate: false
-    },
+    layout: opsLayoutOptions(nodeCount, false),
     minZoom: 0.2, maxZoom: 3, autoungrabify: true, boxSelectionEnabled: false
   });
 
@@ -584,6 +570,36 @@ function renderGraphView() {
   }
 }
 
+/** Layered left-to-right layout for the op graph; module scopes nest as real boxes. */
+function opsLayoutOptions(nodeCount, animate) {
+  const tight = nodeCount > 40;
+  return {
+    name: typeof cytoscapeElk !== "undefined" ? "elk" : "dagre",
+    rankDir: "LR", ranker: "network-simplex", nodeSep: tight ? 30 : 50, rankSep: tight ? 45 : 65,
+    elk: {
+      algorithm: "layered", "elk.direction": "RIGHT",
+      "elk.hierarchyHandling": "INCLUDE_CHILDREN", "elk.edgeRouting": "ORTHOGONAL",
+      "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
+      "elk.layered.crossingMinimization.strategy": "LAYER_SWEEP",
+      "elk.spacing.nodeNode": tight ? 14 : 22,
+      "elk.layered.spacing.nodeNodeBetweenLayers": tight ? 34 : 48,
+      "elk.spacing.edgeNode": 12, "elk.spacing.edgeEdge": 8,
+      "elk.padding": "[top=30,left=14,bottom=14,right=14]"
+    },
+    fit: true, padding: 30, animate, animationDuration: 300,
+    stop: ev => readableFit(ev.cy)
+  };
+}
+
+/** After a fit that would shrink labels below legibility, open at a readable zoom on the inputs. */
+function readableFit(cy) {
+  const MIN_ZOOM = 0.8;
+  if (!cy || cy.zoom() >= MIN_ZOOM || !cy.elements().length) return;
+  const bb = cy.elements().boundingBox();
+  cy.zoom(MIN_ZOOM);
+  cy.pan({ x: 28 - bb.x1 * MIN_ZOOM, y: cy.height() / 2 - ((bb.y1 + bb.y2) / 2) * MIN_ZOOM });
+}
+
 function cytoscapeOpsStyle() {
   return resolveTokens([
     { selector: "node", style: {
@@ -591,21 +607,22 @@ function cytoscapeOpsStyle() {
       "border-width": 1.5, "label": "data(label)", "text-wrap": "wrap", "text-max-width": "120px",
       "font-family": "IBM Plex Mono, ui-monospace, monospace", "font-size": 10, "font-weight": 500,
       "color": "var(--text)", "text-valign": "center", "text-halign": "center",
-      "width": "data(width)", "height": 32, "padding": "5px", "corner-radius": 3,
+      "height": 32, "padding": "5px", "corner-radius": 3,
+      "min-zoomed-font-size": 7,
       "transition-property": "background-color, border-width, border-color",
       "transition-duration": "0.15s"
     }},
+    { selector: "node[width]", style: { "width": "data(width)" }},
     { selector: "node.fused-cluster", style: {
       "background-color": "var(--ok)", "background-opacity": 0.04, "border-color": "var(--ok)",
-      "border-width": 1, "border-style": "dashed", "label": "", "shape": "round-rectangle", "padding": 12,
-      "width": "label", "height": "label"
+      "border-width": 1, "border-style": "dashed", "label": "", "shape": "round-rectangle", "padding": 12
     }},
     { selector: "node.scope-cluster", style: {
-      "background-color": "var(--bg-elev2)", "background-opacity": 1, "border-color": "var(--border-2)",
-      "border-width": 1, "border-style": "solid", "shape": "round-rectangle", "padding": 16,
-      "label": "data(label)", "text-valign": "top", "text-halign": "left", "text-margin-x": 16,
-      "font-family": "IBM Plex Mono, ui-monospace, monospace", "font-size": 10, "font-weight": 500,
-      "color": "var(--muted)", "text-margin-y": -4, "width": "label", "height": "label"
+      "background-color": "var(--bg-elev)", "background-opacity": 0.55, "border-color": "var(--border-2)",
+      "border-width": 1, "border-style": "solid", "shape": "round-rectangle", "padding": 14,
+      "label": "data(label)", "text-valign": "top", "text-halign": "center", "text-justification": "left",
+      "font-family": "IBM Plex Mono, ui-monospace, monospace", "font-size": 11, "font-weight": 500,
+      "color": "var(--text-dim)", "text-margin-y": 18, "min-zoomed-font-size": 6
     }},
     { selector: "node.dead", style: {
       "border-color": "var(--err)", "border-style": "dashed", "border-width": 1.5,
@@ -621,7 +638,7 @@ function cytoscapeOpsStyle() {
     }},
     { selector: "node:selected", style: { "border-color": "var(--accent)", "border-width": 2, "z-index": 999 }},
     { selector: "edge", style: {
-      "curve-style": "taxi", "taxi-turn": 15, "taxi-turn-min-distance": 8,
+      "curve-style": "taxi", "taxi-direction": "rightward", "taxi-turn": 15, "taxi-turn-min-distance": 8,
       "line-color": "var(--muted-2)", "line-style": "solid", "width": 1.25,
       "target-arrow-shape": "triangle", "target-arrow-color": "var(--muted-2)", "arrow-scale": 0.8,
       "font-size": 9, "color": "var(--muted)", "text-background-color": "var(--bg)",
@@ -724,7 +741,7 @@ function buildGraphControls() {
     () => {
       const c = cy(); if (!c) return;
       const n = c.nodes().length;
-      c.layout({
+      c.layout(c === State._cyOps ? opsLayoutOptions(n, true) : {
         name: "dagre", rankDir: "LR", ranker: "network-simplex",
         nodeSep: n < 10 ? 70 : n < 20 ? 50 : 35, rankSep: n < 10 ? 90 : n < 20 ? 65 : 50,
         edgeSep: Math.max(25, 50 - n), padding: 35, fit: true, animate: true, animationDuration: 300
@@ -1753,6 +1770,8 @@ function renderRewritesView() {
   const ctrl = el("div", { className: "rw-controls" });
   const mk = (label, dir) => {
     const b = el("button", { className: "rw-btn" }, label);
+    const target = State._rewriteIdx + dir;
+    b.disabled = target < 0 || target > list.length - 1;
     b.addEventListener("click", () => {
       State._rewriteIdx = Math.min(list.length - 1, Math.max(0, State._rewriteIdx + dir));
       renderRewritesView();
@@ -1811,7 +1830,7 @@ function renderProfileReadout(fg) {
     { label: "Total time",   value: fmtMs(total),          note: "across the whole run" },
     { label: "Executions",   value: execs.toLocaleString(), note: `${spans.length} distinct signatures` },
     { label: "Hottest",      value: hottest ? hottest.op : "--",
-      note: hottest ? `${pct(hottest.ms, total)} of total, ${(hottest.count || 1).toLocaleString()} calls` : "",
+      note: hottest ? `${pct(hottest.ms, total)} of total, ${(hottest.count || 1).toLocaleString()} ${(hottest.count || 1) === 1 ? "call" : "calls"}` : "",
       hot: true },
     { label: "Slowest call", value: hottest ? fmtMs(Math.max(...spans.map(s => s.max_ms || 0))) : "--",
       note: "single worst dispatch" },
@@ -2624,7 +2643,7 @@ function renderTrainingView() {
 
   // ── Metric Cards ───────────────────────────────────────────
   const pct = v => (v != null && isFinite(v)) ? (v * 100).toFixed(2) + "%" : "N/A";
-  const fx6 = v => (v != null && isFinite(v)) ? v.toFixed(6) : "N/A";
+  const fx6 = v => (v != null && isFinite(v)) ? v.toPrecision(4) : "N/A";
   const cards = el("div", { className: "metric-cards" });
 
   function addCard(label, value) {
@@ -2711,7 +2730,13 @@ function renderTrainingView() {
   mpTitle.appendChild(document.createTextNode("Run health"));
 
   // Convergence badge
+  const lastNonFinite = dist => {
+    const f = dist && dist.frac_nonfinite;
+    return Array.isArray(f) && f.length ? f[f.length - 1] : 0;
+  };
   const lossTrend = (() => {
+    if (lastNonFinite(d.weight_distribution) > 0 || lastNonFinite(d.grad_distribution) > 0)
+      return "nonfinite";
     if (completedTrainingLosses.length < 3) return "insufficient";
     const recent = completedTrainingLosses.slice(-5);
     const older = completedTrainingLosses.slice(-10, -5);
@@ -2724,8 +2749,8 @@ function renderTrainingView() {
     return "plateau";
   })();
   // Status hues always travel with a word, so the trend never rests on colour.
-  const trendColors = { improving: "var(--ok)", degrading: "var(--err)", plateau: "var(--warn)", insufficient: "var(--muted-2)" };
-  const trendLabels = { improving: "Converging", degrading: "Diverging", plateau: "Plateau", insufficient: "Warming up" };
+  const trendColors = { improving: "var(--ok)", degrading: "var(--err)", plateau: "var(--warn)", insufficient: "var(--muted-2)", nonfinite: "var(--err)" };
+  const trendLabels = { improving: "Converging", degrading: "Diverging", plateau: "Plateau", insufficient: "Warming up", nonfinite: "NaN/Inf in parameters" };
 
   const badge = el("div", { className: "convergence-badge" });
   badge.appendChild(el("span", { className: "convergence-dot", style: { background: trendColors[lossTrend] } }));
@@ -2939,19 +2964,29 @@ function makeCurveControls() {
    export predates them, so old runs render exactly as before. */
 function makeDistRow(d) {
   const row = el("div", { className: "charts-row dist-row" });
-  const mk = (id, title, sub) => {
+  const firstNonFinite = dist => {
+    const f = dist && dist.frac_nonfinite;
+    const i = Array.isArray(f) ? f.findIndex(v => v > 0) : -1;
+    return i < 0 ? null : { epoch: i + 1, pct: f[i] * 100 };
+  };
+  const mk = (id, title, sub, dist) => {
     const card = el("div", { className: "chart-card dist-panel" });
     const hdr = el("div", { className: "chart-header" });
     hdr.appendChild(el("h4", {}, title));
-    hdr.appendChild(el("span", { className: "chart-sub" }, sub));
+    const bad = firstNonFinite(dist);
+    if (bad)
+      hdr.appendChild(el("span", { className: "chart-sub chart-warn" },
+        `NaN/Inf from epoch ${bad.epoch} (${bad.pct < 0.1 ? "<0.1" : bad.pct.toFixed(1)}% of values), excluded`));
+    else
+      hdr.appendChild(el("span", { className: "chart-sub" }, sub));
     card.appendChild(hdr);
     card.appendChild(el("div", { className: "chart-area", id }));
     return card;
   };
   row.appendChild(mk("chart-grad-dist", "Gradient distribution",
-                     "range, interquartile band, median"));
+                     "range, interquartile band, median", d && d.grad_distribution));
   row.appendChild(mk("chart-weight-dist", "Weight distribution",
-                     "range, interquartile band, median"));
+                     "range, interquartile band, median", d && d.weight_distribution));
   return row;
 }
 

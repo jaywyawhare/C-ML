@@ -88,9 +88,18 @@ body.embed .topbar { padding-left: var(--sp-4); }
 .sidebar input:focus { outline: none; border-color: var(--accent); }
 
 .run-item {
-  display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3);
-  border-radius: var(--radius); cursor: pointer;
+  position: relative; display: flex; align-items: center; gap: var(--sp-2); padding: 6px var(--sp-2);
+  border-radius: var(--radius); cursor: pointer; border: 1px solid transparent;
 }
+.run-line { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.run-line .run-name { flex: 1; min-width: 0; }
+.run-line .tag { flex-shrink: 0; }
+.run-line.run-sub { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); }
+.run-sub-text { flex-shrink: 0; }
+.run-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--muted-2); }
+.run-dot.finished { background: var(--ok); }
+.run-dot.running { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
+.run-dot.crashed, .run-dot.failed { background: var(--err); }
 .run-item:hover { background: var(--bg-elev2); }
 /* .on means "plotted": that is the normal state, so it adds nothing; a run
  * taken off the charts recedes instead. */
@@ -174,9 +183,19 @@ table.grid tr:hover td { background: var(--bg-elev2); }
 .badge { font-variant-numeric: tabular-nums; color: var(--muted); font-size: var(--fs-200); }
 
 /* tags */
-.run-acts { display: flex; gap: var(--sp-2); margin-top: 4px; opacity: 0; transition: opacity var(--dur-1); }
-.run-item:hover .run-acts, .run-item:focus-within .run-acts { opacity: 1; }
-.run-act { cursor: pointer; color: var(--muted); font-size: var(--fs-200); line-height: 1; }
+.run-acts {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  display: flex; gap: 2px; padding: 2px; border-radius: var(--radius);
+  background: var(--control-bg); border: 1px solid var(--control-border); box-shadow: var(--shadow-1);
+  opacity: 0; pointer-events: none; transition: opacity var(--dur-1);
+}
+.run-item:hover .run-acts, .run-item:focus-within .run-acts { opacity: 1; pointer-events: auto; }
+.run-act {
+  cursor: pointer; color: var(--muted); font-size: var(--fs-200); line-height: 1;
+  width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: var(--radius-sm);
+}
+.run-act:hover { background: var(--bg-elev2); }
 .run-act:hover { color: var(--text); }
 .run-act.on { color: var(--accent); }
 .hidden-run { opacity: 0.45; }
@@ -269,3 +288,14 @@ pre.logs {
 .imp-track { flex: 1; height: 6px; background: var(--bg-elev2); border-radius: 1px; overflow: hidden; }
 .imp-fill { height: 100%; border-radius: 1px; }
 .imp-val { width: 52px; text-align: right; font-variant-numeric: tabular-nums; font-size: var(--fs-200); color: var(--muted); }
+
+.run-skel {
+  height: 40px; margin: 2px 0; border-radius: var(--radius);
+  background: linear-gradient(90deg, var(--bg-elev2) 0%, var(--bg-elev) 50%, var(--bg-elev2) 100%);
+  background-size: 200% 100%; animation: skel-sweep 1.4s ease-in-out infinite;
+}
+.load-bar { width: 220px; height: 3px; border-radius: 2px; background: var(--bg-elev2); overflow: hidden; }
+.load-bar span { display: block; width: 40%; height: 100%; background: var(--accent); border-radius: 2px; animation: load-slide 1.2s ease-in-out infinite; }
+@keyframes skel-sweep { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@keyframes load-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@media (prefers-reduced-motion: reduce) { .run-skel, .load-bar span { animation: none; } }
