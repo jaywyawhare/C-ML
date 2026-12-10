@@ -19,9 +19,7 @@ static uint32_t read_u32_be(FILE* f) {
 }
 
 /**
- * Load an IDX image file (magic 2051), normalizing pixels to [0,1]. Writes image
- * count and dimensions; returns a cml_malloc buffer of *n * rows * cols floats
- * (caller frees), or NULL on a bad magic or truncated file.
+ * Load an IDX image file (magic 2051) as floats in [0,1]; returns a caller-owned buffer, or NULL.
  * @param path (const char*)
  * @param n (int*)
  * @param rows (int*)
@@ -42,12 +40,19 @@ float* cml_idx_load_images(const char* path, int* n, int* rows, int* cols) {
         return NULL;
     }
 
-    *n    = (int)read_u32_be(f);
-    *rows = (int)read_u32_be(f);
-    *cols = (int)read_u32_be(f);
+    uint32_t un = read_u32_be(f), ur = read_u32_be(f), uc = read_u32_be(f);
+    if (un == 0 || ur == 0 || uc == 0 || un > INT32_MAX || ur > 65536 || uc > 65536 ||
+        (uint64_t)ur * uc > INT32_MAX || (uint64_t)un * ur * uc > SIZE_MAX / sizeof(float)) {
+        LOG_ERROR("[idx] Invalid image header: n=%u rows=%u cols=%u", un, ur, uc);
+        fclose(f);
+        return NULL;
+    }
+    *n    = (int)un;
+    *rows = (int)ur;
+    *cols = (int)uc;
 
     int px      = (*rows) * (*cols);
-    float* data = cml_malloc(sizeof(float) * (*n) * px);
+    float* data = cml_malloc(sizeof(float) * (size_t)(*n) * px);
     if (!data) {
         fclose(f);
         return NULL;
@@ -69,7 +74,7 @@ float* cml_idx_load_images(const char* path, int* n, int* rows, int* cols) {
             return NULL;
         }
         for (int j = 0; j < px; j++)
-            data[i * px + j] = buf[j] / 255.0f;
+            data[(size_t)i * px + j] = buf[j] / 255.0f;
     }
 
     cml_free(buf);
@@ -79,9 +84,7 @@ float* cml_idx_load_images(const char* path, int* n, int* rows, int* cols) {
 }
 
 /**
- * Load an IDX label file (magic 2049) as floats. Writes the count; returns a
- * cml_malloc buffer of *n floats (caller frees), or NULL on a bad magic or
- * truncated file.
+ * Load an IDX label file (magic 2049) as floats; returns a caller-owned buffer, or NULL.
  * @param path (const char*)
  * @param n (int*)
  * @return (float*)
@@ -100,9 +103,15 @@ float* cml_idx_load_labels(const char* path, int* n) {
         return NULL;
     }
 
-    *n = (int)read_u32_be(f);
+    uint32_t un = read_u32_be(f);
+    if (un == 0 || un > INT32_MAX) {
+        LOG_ERROR("[idx] Invalid label count: %u", un);
+        fclose(f);
+        return NULL;
+    }
+    *n = (int)un;
 
-    float* data = cml_malloc(sizeof(float) * (*n));
+    float* data = cml_malloc(sizeof(float) * (size_t)(*n));
     if (!data) {
         fclose(f);
         return NULL;

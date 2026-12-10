@@ -1,7 +1,3 @@
-/*
- * selective_build.c - Selective kernel build for embedded deployment
- */
-
 #include "torch/selective_build.h"
 #include "torch/pte.h"
 #include "core/logging.h"
@@ -37,6 +33,14 @@ static const struct {
     {"reshape", UOP_RESHAPE},
     {"transpose", UOP_PERMUTE},
     {"linear", UOP_LINEAR},
+    {"pow", UOP_POW},
+    {"max", UOP_MAX},
+    {"neg", UOP_NEG},
+    {"exp", UOP_EXP},
+    {"log", UOP_LOG},
+    {"sqrt", UOP_SQRT},
+    {"abs", UOP_ABS},
+    {"expand", UOP_EXPAND},
     {NULL, UOP_COUNT},
 };
 
@@ -48,8 +52,14 @@ static const struct {
 static UOpType selective_op_from_name(const char* name) {
     if (!name)
         return UOP_COUNT;
+    while (*name == ' ' || *name == '\t')
+        name++;
+    size_t len = strlen(name);
+    while (len > 0 && (name[len - 1] == ' ' || name[len - 1] == '\t'))
+        len--;
     for (int i = 0; g_selective_op_table[i].name; i++) {
-        if (strcasecmp(name, g_selective_op_table[i].name) == 0)
+        if (strlen(g_selective_op_table[i].name) == len &&
+            strncasecmp(name, g_selective_op_table[i].name, len) == 0)
             return g_selective_op_table[i].op;
     }
     return UOP_COUNT;
@@ -265,8 +275,10 @@ int torch_selective_build_save(const TorchSelectiveBuildConfig* cfg, const char*
                 fprintf(f, "%s\n", g_selective_op_table[i].name);
         }
     }
-    fclose(f);
-    return 0;
+    int failed = ferror(f);
+    if (fclose(f) != 0)
+        failed = 1;
+    return failed ? -1 : 0;
 }
 
 /**

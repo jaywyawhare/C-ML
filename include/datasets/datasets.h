@@ -11,10 +11,7 @@ extern "C" {
 Dataset* cml_dataset_load(const char* name);
 
 /**
- * Read CIFAR binary records from `f` into X/y starting at *offset: each record is
- * label_bytes label bytes then 3072 pixel bytes (normalized to [0,1]); the kept class
- * is label[label_index]. Stops at EOF or when *offset reaches max. (CIFAR-10 uses
- * label_bytes=1, index 0; CIFAR-100 uses label_bytes=2, index 1 for the fine label.)
+ * Read CIFAR binary records from @p f into X/y starting at *offset, up to @p max samples.
  * @param f (FILE*)
  * @param label_bytes (int)
  * @param label_index (int)
@@ -27,21 +24,19 @@ Dataset* cml_dataset_load(const char* name);
 void cml_cifar_read_batch(FILE* f, int label_bytes, int label_index, float* X, float* y, int max,
                           int* offset);
 
-/* How to read `/`- or `.`-separated dates. ISO `YYYY-MM-DD` is always accepted. */
 typedef enum {
-    CML_CSV_DATE_ISO = 0, /* only ISO 8601 dates are auto-parsed */
-    CML_CSV_DATE_DMY,     /* day/month/year */
-    CML_CSV_DATE_MDY,     /* month/day/year */
+    CML_CSV_DATE_ISO = 0,
+    CML_CSV_DATE_DMY,
+    CML_CSV_DATE_MDY,
 } CSVDateOrder;
 
-/* Options for cml_csv_parse_ex (see cml_csv_default_options for the defaults). */
 typedef struct {
-    int target_col;          /* label column; negative counts from the end */
-    int header;              /* -1 auto-detect, 0 none, 1 present */
-    char delimiter;          /* 0 to auto-detect, else the field separator */
-    CSVDateOrder date_order; /* reading of non-ISO dates */
-    int expand_datetime;     /* split date/time columns into numeric components */
-    int cyclical;            /* also emit sin/cos pairs for periodic components */
+    int target_col;
+    int header;
+    char delimiter;
+    CSVDateOrder date_order;
+    int expand_datetime;
+    int cyclical;
 } CSVParseOptions;
 
 /**
@@ -59,6 +54,22 @@ Dataset* cml_dataset_from_csv(const char* filepath, int target_col);
  * @return (const char*)
  */
 const char* cml_dataset_download(const char* url, const char* filename);
+
+/**
+ * Create a directory and its parents; 0 on success, -1 on failure.
+ * @param path (const char*)
+ * @return (int)
+ */
+int cml_dataset_mkdirs(const char* path);
+
+/**
+ * Fetch url into path via curl/wget without a shell; max_time_s <= 0 means no limit.
+ * @param url (const char*)
+ * @param path (const char*)
+ * @param max_time_s (int)
+ * @return (int)
+ */
+int cml_dataset_fetch_url(const char* url, const char* path, int max_time_s);
 
 const char* cml_dataset_cache_dir(void);
 
@@ -81,9 +92,7 @@ int cml_csv_parse(const char* filepath, int target_col, float** X_out, float** y
 CSVParseOptions cml_csv_default_options(void);
 
 /**
- * Like cml_csv_parse with full control. When feature_names_out is non-NULL it
- * receives num_features heap-allocated feature names (caller frees each, then the
- * array). All output arrays are cml_malloc'd. Returns 0 on success.
+ * Parse a CSV with full options; outputs are cml_malloc'd, returns 0 on success.
  * @param filepath (const char*)
  * @param opts (const CSVParseOptions*)
  * @param X_out (float**)
@@ -108,4 +117,4 @@ const float* cml_builtin_digits_labels(int* n);
 }
 #endif
 
-#endif /* CML_DATASETS_H */
+#endif

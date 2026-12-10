@@ -37,6 +37,56 @@ static int64_t i64_min(int64_t a, int64_t b) { return a < b ? a : b; }
 static int64_t i64_max(int64_t a, int64_t b) { return a > b ? a : b; }
 
 /**
+ * Saturating signed 64-bit addition.
+ * @param a (int64_t)
+ * @param b (int64_t)
+ * @return (int64_t)
+ */
+static int64_t i64_sat_add(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_add_overflow(a, b, &r))
+        return b > 0 ? INT64_MAX : INT64_MIN;
+    return r;
+}
+
+/**
+ * Saturating signed 64-bit multiplication.
+ * @param a (int64_t)
+ * @param b (int64_t)
+ * @return (int64_t)
+ */
+static int64_t i64_sat_mul(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_mul_overflow(a, b, &r))
+        return ((a < 0) != (b < 0)) ? INT64_MIN : INT64_MAX;
+    return r;
+}
+
+/**
+ * Saturating truncating signed 64-bit division (b != 0).
+ * @param a (int64_t)
+ * @param b (int64_t)
+ * @return (int64_t)
+ */
+static int64_t i64_sat_div(int64_t a, int64_t b) {
+    if (a == INT64_MIN && b == -1)
+        return INT64_MAX;
+    return a / b;
+}
+
+/**
+ * Largest |b| over the interval [b_min, b_max], saturated to INT64_MAX.
+ * @param b_min (int64_t)
+ * @param b_max (int64_t)
+ * @return (int64_t)
+ */
+static int64_t i64_abs_max(int64_t b_min, int64_t b_max) {
+    int64_t lo = b_min == INT64_MIN ? INT64_MAX : (b_min < 0 ? -b_min : b_min);
+    int64_t hi = b_max == INT64_MIN ? INT64_MAX : (b_max < 0 ? -b_max : b_max);
+    return i64_max(lo, hi);
+}
+
+/**
  * Fold a binary op over two concrete operands into `out`. Returns 1 on success and
  * 0 for division/modulo by zero or an op type that cannot be folded here.
  * @param type (SymExprType)
@@ -50,18 +100,16 @@ static int sym_fold_binop(SymExprType type, int64_t left, int64_t right, int64_t
         return 0;
     switch (type) {
     case SYM_ADD:
-        *out = left + right;
-        return 1;
+        return !__builtin_add_overflow(left, right, out);
     case SYM_MUL:
-        *out = left * right;
-        return 1;
+        return !__builtin_mul_overflow(left, right, out);
     case SYM_DIV:
-        if (right == 0)
+        if (right == 0 || (left == INT64_MIN && right == -1))
             return 0;
         *out = left / right;
         return 1;
     case SYM_MOD:
-        if (right == 0)
+        if (right == 0 || (left == INT64_MIN && right == -1))
             return 0;
         *out = left % right;
         return 1;
@@ -110,9 +158,7 @@ SymExpr* sym_var(const char* name, int64_t vmin, int64_t vmax) {
 }
 
 /**
- * Build a binary-op node over `a` and `b`, constant-folding when both are constants.
- * Returns NULL on a fold that is undefined (e.g. divide by zero) or on allocation
- * failure; otherwise retains both operands.
+ * Build a binary-op node, constant-folding when both operands are constants.
  * @param type (SymExprType)
  * @param a (SymExpr*)
  * @param b (SymExpr*)
@@ -183,9 +229,7 @@ SymExpr* sym_min_expr(SymExpr* a, SymExpr* b) { return sym_binop(SYM_MIN, a, b);
 SymExpr* sym_max_expr(SymExpr* a, SymExpr* b) { return sym_binop(SYM_MAX, a, b); }
 
 /**
- * Lower bound of an expression over its variables' ranges via interval arithmetic.
- * MUL/DIV test all four endpoint combinations to stay correct across negative ranges;
- * a DIV whose divisor range spans zero returns INT64_MIN as a conservative bound.
+ * Lower bound of an expression over its variable ranges via interval arithmetic.
  * @param e (const SymExpr*)
  * @return (int64_t)
  */
@@ -198,15 +242,14 @@ int64_t sym_expr_min(const SymExpr* e) {
     case SYM_VAR:
         return e->var.vmin;
     case SYM_ADD:
-        return sym_expr_min(e->binop.left) + sym_expr_min(e->binop.right);
+        return i64_sat_add(sym_expr_min(e->binop.left), sym_expr_min(e->binop.right));
     case SYM_MUL: {
-        // For MUL, consider all 4 combinations (handles negative ranges)
         int64_t a_min = sym_expr_min(e->binop.left);
         int64_t a_max = sym_expr_max(e->binop.left);
         int64_t b_min = sym_expr_min(e->binop.right);
         int64_t b_max = sym_expr_max(e->binop.right);
-        int64_t p1 = a_min * b_min, p2 = a_min * b_max;
-        int64_t p3 = a_max * b_min, p4 = a_max * b_max;
+        int64_t p1 = i64_sat_mul(a_min, b_min), p2 = i64_sat_mul(a_min, b_max);
+        int64_t p3 = i64_sat_mul(a_max, b_min), p4 = i64_sat_mul(a_max, b_max);
         return i64_min(i64_min(p1, p2), i64_min(p3, p4));
     }
     case SYM_DIV: {
@@ -214,22 +257,20 @@ int64_t sym_expr_min(const SymExpr* e) {
         int64_t b_max = sym_expr_max(e->binop.right);
         int64_t a_min = sym_expr_min(e->binop.left);
         int64_t a_max = sym_expr_max(e->binop.left);
-        // Avoid division by zero in bounds; if range includes 0, conservative
         if (b_min <= 0 && b_max >= 0)
             return INT64_MIN;
-        int64_t p1 = a_min / b_min, p2 = a_min / b_max;
-        int64_t p3 = a_max / b_min, p4 = a_max / b_max;
+        int64_t p1 = i64_sat_div(a_min, b_min), p2 = i64_sat_div(a_min, b_max);
+        int64_t p3 = i64_sat_div(a_max, b_min), p4 = i64_sat_div(a_max, b_max);
         return i64_min(i64_min(p1, p2), i64_min(p3, p4));
     }
     case SYM_MOD: {
-        int64_t b_max = sym_expr_max(e->binop.right);
-        if (b_max <= 0)
+        int64_t m = i64_abs_max(sym_expr_min(e->binop.right), sym_expr_max(e->binop.right));
+        if (m <= 0)
             return 0;
-        // Mod result is in [0, |b|-1] if a >= 0, else [-(|b|-1), 0]
         int64_t a_min = sym_expr_min(e->binop.left);
         if (a_min >= 0)
             return 0;
-        return -(b_max - 1);
+        return i64_max(a_min, -(m - 1));
     }
     case SYM_MIN:
         return i64_min(sym_expr_min(e->binop.left), sym_expr_min(e->binop.right));
@@ -240,9 +281,7 @@ int64_t sym_expr_min(const SymExpr* e) {
 }
 
 /**
- * Upper bound of an expression over its variables' ranges via interval arithmetic.
- * MUL/DIV test all four endpoint combinations to stay correct across negative ranges;
- * a DIV whose divisor range spans zero returns INT64_MAX as a conservative bound.
+ * Upper bound of an expression over its variable ranges via interval arithmetic.
  * @param e (const SymExpr*)
  * @return (int64_t)
  */
@@ -255,14 +294,14 @@ int64_t sym_expr_max(const SymExpr* e) {
     case SYM_VAR:
         return e->var.vmax;
     case SYM_ADD:
-        return sym_expr_max(e->binop.left) + sym_expr_max(e->binop.right);
+        return i64_sat_add(sym_expr_max(e->binop.left), sym_expr_max(e->binop.right));
     case SYM_MUL: {
         int64_t a_min = sym_expr_min(e->binop.left);
         int64_t a_max = sym_expr_max(e->binop.left);
         int64_t b_min = sym_expr_min(e->binop.right);
         int64_t b_max = sym_expr_max(e->binop.right);
-        int64_t p1 = a_min * b_min, p2 = a_min * b_max;
-        int64_t p3 = a_max * b_min, p4 = a_max * b_max;
+        int64_t p1 = i64_sat_mul(a_min, b_min), p2 = i64_sat_mul(a_min, b_max);
+        int64_t p3 = i64_sat_mul(a_max, b_min), p4 = i64_sat_mul(a_max, b_max);
         return i64_max(i64_max(p1, p2), i64_max(p3, p4));
     }
     case SYM_DIV: {
@@ -272,17 +311,17 @@ int64_t sym_expr_max(const SymExpr* e) {
         int64_t a_max = sym_expr_max(e->binop.left);
         if (b_min <= 0 && b_max >= 0)
             return INT64_MAX;
-        int64_t p1 = a_min / b_min, p2 = a_min / b_max;
-        int64_t p3 = a_max / b_min, p4 = a_max / b_max;
+        int64_t p1 = i64_sat_div(a_min, b_min), p2 = i64_sat_div(a_min, b_max);
+        int64_t p3 = i64_sat_div(a_max, b_min), p4 = i64_sat_div(a_max, b_max);
         return i64_max(i64_max(p1, p2), i64_max(p3, p4));
     }
     case SYM_MOD: {
-        int64_t b_max = sym_expr_max(e->binop.right);
-        if (b_max <= 0)
+        int64_t m = i64_abs_max(sym_expr_min(e->binop.right), sym_expr_max(e->binop.right));
+        if (m <= 0)
             return 0;
         int64_t a_max_val = sym_expr_max(e->binop.left);
-        if (a_max_val >= 0)
-            return b_max - 1;
+        if (a_max_val > 0)
+            return i64_min(a_max_val, m - 1);
         return 0;
     }
     case SYM_MIN:
@@ -294,9 +333,7 @@ int64_t sym_expr_max(const SymExpr* e) {
 }
 
 /**
- * Evaluate an expression to a concrete value given a variable name/value table.
- * Returns 0 on success, or -1 on an unbound variable or an undefined fold (e.g.
- * divide by zero).
+ * Evaluate an expression with the given variable bindings; returns 0 or -1.
  * @param e (const SymExpr*)
  * @param var_names (const char**)
  * @param values (const int64_t*)
@@ -347,13 +384,11 @@ SymExpr* sym_simplify(SymExpr* e) {
     if (!e)
         return NULL;
 
-    // Constants and vars are already simplified
     if (e->type == SYM_CONST || e->type == SYM_VAR) {
         sym_expr_retain(e);
         return e;
     }
 
-    // Recursively simplify children
     SymExpr* left  = sym_simplify(e->binop.left);
     SymExpr* right = sym_simplify(e->binop.right);
     if (!left || !right) {
@@ -364,7 +399,6 @@ SymExpr* sym_simplify(SymExpr* e) {
         return NULL;
     }
 
-    // Constant folding (both children are now constants)
     if (left->type == SYM_CONST && right->type == SYM_CONST) {
         int64_t result;
         bool valid = sym_fold_binop(e->type, left->const_val, right->const_val, &result);
@@ -375,10 +409,8 @@ SymExpr* sym_simplify(SymExpr* e) {
         return NULL;
     }
 
-    // Identity simplifications
     switch (e->type) {
     case SYM_ADD:
-        // x + 0 -> x, 0 + x -> x
         if (left->type == SYM_CONST && left->const_val == 0) {
             sym_expr_release(left);
             return right;
@@ -389,7 +421,6 @@ SymExpr* sym_simplify(SymExpr* e) {
         }
         break;
     case SYM_MUL:
-        // x * 1 -> x, 1 * x -> x
         if (left->type == SYM_CONST && left->const_val == 1) {
             sym_expr_release(left);
             return right;
@@ -398,28 +429,24 @@ SymExpr* sym_simplify(SymExpr* e) {
             sym_expr_release(right);
             return left;
         }
-        // x * 0 -> 0, 0 * x -> 0
         if (left->type == SYM_CONST && left->const_val == 0) {
             sym_expr_release(right);
-            return left; // already 0
+            return left;
         }
         if (right->type == SYM_CONST && right->const_val == 0) {
             sym_expr_release(left);
-            return right; // already 0
+            return right;
         }
         break;
     case SYM_DIV:
-        // x / 1 -> x
         if (right->type == SYM_CONST && right->const_val == 1) {
             sym_expr_release(right);
             return left;
         }
-        // 0 / x -> 0
         if (left->type == SYM_CONST && left->const_val == 0) {
             sym_expr_release(right);
-            return left; // already 0
+            return left;
         }
-        // Bound fold: 0 <= x < b  =>  x / b == 0 (b a positive constant).
         if (right->type == SYM_CONST && right->const_val > 0 && sym_expr_min(left) >= 0 &&
             sym_expr_max(left) < right->const_val) {
             sym_expr_release(left);
@@ -428,13 +455,11 @@ SymExpr* sym_simplify(SymExpr* e) {
         }
         break;
     case SYM_MOD:
-        // x % 1 -> 0
         if (right->type == SYM_CONST && right->const_val == 1) {
             sym_expr_release(left);
             sym_expr_release(right);
             return sym_const(0);
         }
-        // Bound fold: 0 <= x < b  =>  x % b == x (b a positive constant).
         if (right->type == SYM_CONST && right->const_val > 0 && sym_expr_min(left) >= 0 &&
             sym_expr_max(left) < right->const_val) {
             sym_expr_release(right);
@@ -445,17 +470,15 @@ SymExpr* sym_simplify(SymExpr* e) {
         break;
     }
 
-    // No simplification possible; rebuild node
     SymExpr* out = sym_alloc(e->type);
     if (!out) {
         sym_expr_release(left);
         sym_expr_release(right);
         return NULL;
     }
-    out->binop.left  = left; // already retained via sym_simplify
+    out->binop.left  = left;
     out->binop.right = right;
 
-    // General bound-collapse: a single-point interval is a constant.
     int64_t lo = sym_expr_min(out), hi = sym_expr_max(out);
     if (lo == hi && lo != INT64_MIN && lo != INT64_MAX) {
         SymExpr* folded = sym_const(lo);
@@ -524,8 +547,6 @@ int sym_expr_to_string(const SymExpr* e, char* buf, int buf_size) {
         case SYM_DIV:
             op = "/";
             break;
-        /* Single %: `op` is inserted through a "%s" conversion below, so it is
-         * not format-processed. Written "%%" it rendered as "(a %% b)". */
         case SYM_MOD:
             op = "%";
             break;
@@ -618,9 +639,7 @@ SymShape* sym_shape_from_concrete(const int* dims, int ndim) {
 }
 
 /**
- * Broadcast two shapes NumPy-style (right-aligned): a dim of 1 takes the other
- * operand's extent, two symbolic dims collapse to their max, and a symbolic paired
- * with a non-1 concrete keeps the symbolic. Returns NULL on an incompatible pair.
+ * Broadcast two symbolic shapes NumPy-style; NULL if incompatible.
  * @param a (const SymShape*)
  * @param b (const SymShape*)
  * @return (SymShape*)
@@ -649,21 +668,18 @@ SymShape* sym_shape_broadcast(const SymShape* a, const SymShape* b) {
         bool b_present = (bi >= 0 && bi < b->ndim);
 
         if (!a_present) {
-            // Only b present
             if (b->dims[bi].is_symbolic) {
                 out->dims[i] = sym_dim_symbolic(b->dims[bi].expr);
             } else {
                 out->dims[i] = sym_dim_concrete(b->dims[bi].concrete);
             }
         } else if (!b_present) {
-            // Only a present
             if (a->dims[ai].is_symbolic) {
                 out->dims[i] = sym_dim_symbolic(a->dims[ai].expr);
             } else {
                 out->dims[i] = sym_dim_concrete(a->dims[ai].concrete);
             }
         } else {
-            // Both present
             bool a_sym = a->dims[ai].is_symbolic;
             bool b_sym = b->dims[bi].is_symbolic;
 
@@ -677,31 +693,26 @@ SymShape* sym_shape_broadcast(const SymShape* a, const SymShape* b) {
                 } else if (bv == 1) {
                     out->dims[i] = sym_dim_concrete(av);
                 } else {
-                    // Incompatible
                     sym_shape_release(out);
                     return NULL;
                 }
             } else if (!a_sym && a->dims[ai].concrete == 1) {
-                // concrete 1 broadcasts to symbolic
                 if (b_sym) {
                     out->dims[i] = sym_dim_symbolic(b->dims[bi].expr);
                 } else {
                     out->dims[i] = sym_dim_concrete(b->dims[bi].concrete);
                 }
             } else if (!b_sym && b->dims[bi].concrete == 1) {
-                // concrete 1 broadcasts to symbolic
                 if (a_sym) {
                     out->dims[i] = sym_dim_symbolic(a->dims[ai].expr);
                 } else {
                     out->dims[i] = sym_dim_concrete(a->dims[ai].concrete);
                 }
             } else if (a_sym && b_sym) {
-                // Both symbolic: result is max(a, b)
                 SymExpr* mx  = sym_max_expr(a->dims[ai].expr, b->dims[bi].expr);
                 out->dims[i] = sym_dim_symbolic(mx);
-                sym_expr_release(mx); // sym_dim_symbolic retains
+                sym_expr_release(mx);
             } else {
-                // One symbolic, one non-1 concrete => use symbolic
                 SymExpr* sym_e = a_sym ? a->dims[ai].expr : b->dims[bi].expr;
                 out->dims[i]   = sym_dim_symbolic(sym_e);
             }
@@ -729,7 +740,8 @@ int sym_shape_eval(const SymShape* shape, const char** var_names, const int64_t*
     for (int i = 0; i < shape->ndim; i++) {
         if (shape->dims[i].is_symbolic) {
             int64_t val;
-            if (sym_eval(shape->dims[i].expr, var_names, values, num_vars, &val) != 0)
+            if (sym_eval(shape->dims[i].expr, var_names, values, num_vars, &val) != 0 ||
+                val < INT_MIN || val > INT_MAX)
                 return -1;
             out_dims[i] = (int)val;
         } else {
@@ -751,21 +763,25 @@ int sym_shape_to_string(const SymShape* shape, char* buf, int buf_size) {
         return 0;
 
     int written = 0;
-    written += snprintf(buf + written, (size_t)(buf_size - written), "(");
+#define SHAPE_REM() (written < buf_size ? buf_size - written : 0)
+#define SHAPE_DST() (written < buf_size ? buf + written : NULL)
+    written += snprintf(SHAPE_DST(), (size_t)SHAPE_REM(), "(");
 
     for (int i = 0; i < shape->ndim; i++) {
         if (i > 0)
-            written += snprintf(buf + written, (size_t)(buf_size - written), ", ");
+            written += snprintf(SHAPE_DST(), (size_t)SHAPE_REM(), ", ");
 
         if (shape->dims[i].is_symbolic) {
-            written += sym_expr_to_string(shape->dims[i].expr, buf + written, buf_size - written);
+            if (SHAPE_REM() > 0)
+                written += sym_expr_to_string(shape->dims[i].expr, buf + written, SHAPE_REM());
         } else {
-            written += snprintf(buf + written, (size_t)(buf_size - written), "%d",
-                                shape->dims[i].concrete);
+            written += snprintf(SHAPE_DST(), (size_t)SHAPE_REM(), "%d", shape->dims[i].concrete);
         }
     }
 
-    written += snprintf(buf + written, (size_t)(buf_size - written), ")");
+    written += snprintf(SHAPE_DST(), (size_t)SHAPE_REM(), ")");
+#undef SHAPE_REM
+#undef SHAPE_DST
     return written;
 }
 

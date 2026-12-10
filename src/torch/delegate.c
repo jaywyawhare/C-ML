@@ -1,7 +1,3 @@
-/*
- * delegate.c - Backend delegation for subgraph execution
- */
-
 #include "torch/delegate.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/context.h"
@@ -132,6 +128,10 @@ TorchDelegateRegistry* torch_delegate_registry(void) {
  * @return (void)
  */
 void torch_delegate_registry_free(void) {
+    for (int i = 0; i < g_registry.count; i++) {
+        if (g_registry.entries[i].destroy)
+            g_registry.entries[i].destroy(&g_registry.entries[i]);
+    }
     free(g_registry.entries);
     g_registry.entries  = NULL;
     g_registry.count    = 0;
@@ -151,15 +151,18 @@ int torch_delegate_register(TorchDelegate* delegate) {
         return -1;
 
     if (g_registry.count >= g_registry.capacity) {
-        g_registry.capacity *= 2;
+        int new_capacity = g_registry.capacity * 2;
         TorchDelegate* tmp =
-            realloc(g_registry.entries, (size_t)g_registry.capacity * sizeof(TorchDelegate));
+            realloc(g_registry.entries, (size_t)new_capacity * sizeof(TorchDelegate));
         if (!tmp)
             return -1;
-        g_registry.entries = tmp;
+        g_registry.entries  = tmp;
+        g_registry.capacity = new_capacity;
     }
 
-    g_registry.entries[g_registry.count++] = *delegate;
+    g_registry.entries[g_registry.count]                                  = *delegate;
+    g_registry.entries[g_registry.count].name[sizeof(delegate->name) - 1] = '\0';
+    g_registry.count++;
     return 0;
 }
 

@@ -36,6 +36,8 @@ static bool is_const_any(const SymExpr* e, int64_t* out) {
 static int64_t floordiv_i64(int64_t a, int64_t b) {
     if (b == 0)
         return 0;
+    if (a == INT64_MIN && b == -1)
+        return INT64_MAX;
     int64_t q = a / b;
     if ((a ^ b) < 0 && q * b != a)
         --q;
@@ -51,7 +53,10 @@ static int64_t floordiv_i64(int64_t a, int64_t b) {
 static int64_t ceildiv_i64(int64_t a, int64_t b) {
     if (b == 0)
         return 0;
-    return floordiv_i64(a + b - 1, b);
+    int64_t q = floordiv_i64(a, b);
+    int64_t prod;
+    bool exact = !__builtin_mul_overflow(q, b, &prod) && prod == a;
+    return (q != INT64_MAX && !exact) ? q + 1 : q;
 }
 
 /**
@@ -63,6 +68,8 @@ static int64_t ceildiv_i64(int64_t a, int64_t b) {
 static int64_t mod_pos_i64(int64_t a, int64_t b) {
     if (b == 0)
         return 0;
+    if (b == -1)
+        return 0;
     int64_t r = a % b;
     if (r < 0)
         r += (b > 0 ? b : -b);
@@ -70,9 +77,7 @@ static int64_t mod_pos_i64(int64_t a, int64_t b) {
 }
 
 /**
- * Floor-division node with algebraic simplification: folds constants, drops a /1 and
- * 0/x, cancels a matching constant factor, peels a divisible term off a sum when the
- * remainder is provably in [0, b), and flattens nested divisions. Falls back to sym_div.
+ * Build a simplified floor-division node, falling back to sym_div.
  * @param a (SymExpr*)
  * @param b (SymExpr*)
  * @return (SymExpr*)
@@ -82,6 +87,8 @@ SymExpr* sym_floordiv(SymExpr* a, SymExpr* b) {
         return NULL;
 
     int64_t av, bv;
+    if (is_const(b, 0))
+        return NULL;
     if (is_const_any(a, &av) && is_const_any(b, &bv))
         return sym_const(floordiv_i64(av, bv));
 
@@ -142,8 +149,10 @@ SymExpr* sym_floordiv(SymExpr* a, SymExpr* b) {
 
     if (is_const_any(b, &bv) && bv > 0 && a->type == SYM_DIV) {
         int64_t inner_b;
-        if (is_const_any(a->binop.right, &inner_b) && inner_b > 0) {
-            SymExpr* combined = sym_const(bv * inner_b);
+        int64_t prod;
+        if (is_const_any(a->binop.right, &inner_b) && inner_b > 0 &&
+            !__builtin_mul_overflow(bv, inner_b, &prod)) {
+            SymExpr* combined = sym_const(prod);
             SymExpr* result   = sym_floordiv(a->binop.left, combined);
             sym_expr_release(combined);
             return result;
@@ -177,10 +186,14 @@ SymExpr* sym_ceildiv(SymExpr* a, SymExpr* b) {
     if (!a || !b)
         return NULL;
     int64_t av, bv;
+    if (is_const(b, 0))
+        return NULL;
     if (is_const_any(a, &av) && is_const_any(b, &bv))
         return sym_const(ceildiv_i64(av, bv));
 
-    SymExpr* bm1    = sym_add(b, sym_const(-1));
+    SymExpr* neg1 = sym_const(-1);
+    SymExpr* bm1  = sym_add(b, neg1);
+    sym_expr_release(neg1);
     SymExpr* a_plus = sym_add(a, bm1);
     sym_expr_release(bm1);
     SymExpr* result = sym_floordiv(a_plus, b);
@@ -202,9 +215,7 @@ SymExpr* sym_ceildiv_const(SymExpr* a, int64_t b) {
 }
 
 /**
- * Non-negative modulo node with simplification: x%1 and 0%x fold to 0, multiples of `b`
- * vanish, a divisible term is dropped from a sum (recursing on the rest), and a value
- * already proven to lie in [0, b) is returned unchanged. Falls back to sym_mod.
+ * Build a simplified non-negative modulo node, falling back to sym_mod.
  * @param a (SymExpr*)
  * @param b (SymExpr*)
  * @return (SymExpr*)
@@ -213,6 +224,8 @@ SymExpr* sym_mod_pos(SymExpr* a, SymExpr* b) {
     if (!a || !b)
         return NULL;
     int64_t av, bv;
+    if (is_const(b, 0))
+        return NULL;
     if (is_const_any(a, &av) && is_const_any(b, &bv))
         return sym_const(mod_pos_i64(av, bv));
 
@@ -320,7 +333,6 @@ bool sym_divisible_by(const SymExpr* expr, int64_t divisor) {
  * @return (bool)
  */
 bool sym_divmod_exact(const SymExpr* expr, int64_t divisor) {
-
     return sym_divisible_by(expr, divisor);
 }
 
@@ -329,16 +341,25 @@ bool sym_divmod_exact(const SymExpr* expr, int64_t divisor) {
  * sym_mod_pos so divisibility rules apply; other ops are reconstructed unchanged.
  */
 /**
- * True if two expressions render identically (cheap structural equality).
+ * True if two expressions are structurally identical (vars match by name, as sym_eval binds).
  * @param a (const SymExpr*)
  * @param b (const SymExpr*)
  * @return (bool)
  */
 static bool exprs_equal(const SymExpr* a, const SymExpr* b) {
-    char ba[256] = {0}, bb[256] = {0};
-    sym_expr_to_string(a, ba, sizeof(ba));
-    sym_expr_to_string(b, bb, sizeof(bb));
-    return strcmp(ba, bb) == 0;
+    if (a == b)
+        return true;
+    if (!a || !b || a->type != b->type)
+        return false;
+    switch (a->type) {
+    case SYM_CONST:
+        return a->const_val == b->const_val;
+    case SYM_VAR:
+        return strcmp(a->var.name, b->var.name) == 0;
+    default:
+        return exprs_equal(a->binop.left, b->binop.left) &&
+               exprs_equal(a->binop.right, b->binop.right);
+    }
 }
 
 /**

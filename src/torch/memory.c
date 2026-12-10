@@ -1,15 +1,9 @@
-/*
- * memory.c - User-provided memory arenas for edge deployment
- */
-
 #include "torch/memory.h"
-#include "core/logging.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Windows has no C11 aligned_alloc; _aligned_malloc'd memory must be released
- * with _aligned_free, so the arena buffer uses the aligned pair there. */
 #ifdef _WIN32
 #include <malloc.h>
 #define aligned_alloc(align, size) _aligned_malloc((size), (align))
@@ -38,13 +32,12 @@ TorchMemoryOptions torch_memory_default_options(void) {
 }
 
 /**
- * Allocate an owned, aligned arena of `size` bytes plus its CML context and graph
- * allocator; returns NULL on bad size or allocation failure.
+ * Allocate an owned, aligned arena of `size` bytes; returns NULL on bad size or allocation failure.
  * @param size (size_t)
  * @return (TorchMemoryManager*)
  */
 TorchMemoryManager* torch_memory_create(size_t size) {
-    if (size == 0)
+    if (size == 0 || size > SIZE_MAX - (TORCH_MEMORY_ALIGN - 1))
         return NULL;
 
     TorchMemoryManager* mgr = calloc(1, sizeof(TorchMemoryManager));
@@ -61,23 +54,6 @@ TorchMemoryManager* torch_memory_create(size_t size) {
     mgr->arena_size  = aligned_size;
     mgr->bump_ptr    = (uint8_t*)mgr->arena_buffer;
     mgr->owns_buffer = true;
-
-    CMLContextParams params = {
-        .mem_size = size, .mem_buffer = mgr->arena_buffer, .no_alloc = false};
-    mgr->context = cml_context_new(params);
-    if (!mgr->context) {
-        TORCH_ALIGNED_FREE(mgr->arena_buffer);
-        free(mgr);
-        return NULL;
-    }
-    mgr->graph_allocator = cml_graph_allocator_new(cml_backend_buffer_type_for_device(DEVICE_CPU));
-    if (!mgr->graph_allocator) {
-        cml_context_free(mgr->context);
-        TORCH_ALIGNED_FREE(mgr->arena_buffer);
-        free(mgr);
-        return NULL;
-    }
-
     return mgr;
 }
 
@@ -99,35 +75,17 @@ TorchMemoryManager* torch_memory_from_buffer(void* buffer, size_t size) {
     mgr->arena_size   = size;
     mgr->bump_ptr     = (uint8_t*)buffer;
     mgr->owns_buffer  = false;
-
-    CMLContextParams params = {.mem_size = size, .mem_buffer = buffer, .no_alloc = false};
-    mgr->context            = cml_context_new(params);
-    if (!mgr->context) {
-        free(mgr);
-        return NULL;
-    }
-    mgr->graph_allocator = cml_graph_allocator_new(cml_backend_buffer_type_for_device(DEVICE_CPU));
-    if (!mgr->graph_allocator) {
-        cml_context_free(mgr->context);
-        free(mgr);
-        return NULL;
-    }
-
     return mgr;
 }
 
 /**
- * Destroy a memory manager, freeing its context, allocator, and owned buffer.
+ * Destroy a memory manager and its owned buffer.
  * @param mgr (TorchMemoryManager*)
  * @return (void)
  */
 void torch_memory_free(TorchMemoryManager* mgr) {
     if (!mgr)
         return;
-    if (mgr->graph_allocator)
-        cml_graph_allocator_free(mgr->graph_allocator);
-    if (mgr->context)
-        cml_context_free(mgr->context);
     if (mgr->owns_buffer && mgr->arena_buffer)
         TORCH_ALIGNED_FREE(mgr->arena_buffer);
     free(mgr);
@@ -143,9 +101,11 @@ void* torch_memory_alloc(TorchMemoryManager* mgr, size_t size) {
     if (!mgr || size == 0)
         return NULL;
 
-    size_t aligned = align_up(size, TORCH_MEMORY_ALIGN);
-    if (mgr->used_bytes + aligned > mgr->arena_size)
+    if (mgr->used_bytes > mgr->arena_size || size > mgr->arena_size - mgr->used_bytes)
         return NULL;
+    size_t aligned = align_up(size, TORCH_MEMORY_ALIGN);
+    if (aligned > mgr->arena_size - mgr->used_bytes)
+        aligned = mgr->arena_size - mgr->used_bytes;
 
     void* ptr = mgr->bump_ptr;
     mgr->bump_ptr += aligned;
@@ -191,22 +151,3 @@ void torch_memory_reset(TorchMemoryManager* mgr) {
     mgr->bump_ptr   = (uint8_t*)mgr->arena_buffer;
     mgr->used_bytes = 0;
 }
-
-/**
- * Pre-reserve graph buffers for a worst-case IR graph via the arena's allocator.
- * @param mgr (TorchMemoryManager*)
- * @param graph (CMLGraph_t)
- * @return (bool)
- */
-bool torch_memory_reserve_graph(TorchMemoryManager* mgr, CMLGraph_t graph) {
-    if (!mgr || !mgr->graph_allocator)
-        return false;
-    return cml_graph_allocator_reserve(mgr->graph_allocator, graph);
-}
-
-/**
- * Return the CML context backing this arena, for tensor creation against it.
- * @param mgr (TorchMemoryManager*)
- * @return (CMLContext_t)
- */
-CMLContext_t torch_memory_get_context(TorchMemoryManager* mgr) { return mgr ? mgr->context : NULL; }

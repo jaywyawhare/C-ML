@@ -1,13 +1,3 @@
-/*
- * torch_eager.c - Zero-IR eager execution for hot ops.
- *
- * Bypasses IR construction/teardown entirely: hot ops compute directly into
- * freshly allocated, materialized leaf tensors (tensor_create) using the SIMD
- * kernels and BLAS GEMM. This removes the ~8-12 heap allocations + string
- * copies + intern hashing each lazy op pays, and removes the need for any
- * IR context reset in inference loops (no IR accumulates).
- */
-
 #include "torch/torch_eager.h"
 #include "torch/torch_c.h"
 
@@ -105,10 +95,6 @@ int torch_realize(Tensor* t) {
     return tensor_realize(t);
 }
 
-/* ------------------------------------------------------------------ */
-/* Helpers                                                             */
-/* ------------------------------------------------------------------ */
-
 /**
  * True if a tensor is a float32 CPU tensor eligible for the eager fast path.
  * @param t (const Tensor*)
@@ -149,6 +135,18 @@ static inline bool same_shape(const Tensor* a, const Tensor* b) {
 }
 
 /**
+ * Realize a float32 tensor and return its first element, or NULL if it is not contiguous.
+ * @param t (Tensor*)
+ * @return (float*)
+ */
+static float* eager_f32_data(Tensor* t) {
+    float* base = (float*)tensor_data_ptr(t);
+    if (!base || !t->is_contiguous)
+        return NULL;
+    return base + t->storage_offset;
+}
+
+/**
  * Allocate a fresh materialized float32 output tensor shaped like `ref`.
  * @param ref (const Tensor*)
  * @return (Tensor*)
@@ -164,16 +162,11 @@ static Tensor* eager_alloc_like(const Tensor* ref) {
  * @return (void)
  */
 static inline void relu_inplace(float* x, size_t n) {
-    /* Auto-vectorizes to vmaxps under -O3 -march=native (no inline asm). */
     for (size_t i = 0; i < n; i++) {
         float v = x[i];
         x[i]    = v > 0.0f ? v : 0.0f;
     }
 }
-
-/* ------------------------------------------------------------------ */
-/* Eager binary / unary                                                */
-/* ------------------------------------------------------------------ */
 
 /**
  * Attempt eager compute of a binary op (matmul via BLAS, elementwise via SIMD);
@@ -193,7 +186,6 @@ Tensor* torch_eager_binary(int uop, Tensor* a, Tensor* b) {
         return NULL;
 
     if (uop == UOP_MATMUL) {
-        /* a: [.., M, K] (collapse leading dims into rows), b: [K, N] (2D). */
         if (a->ndim < 2 || b->ndim != 2 || a->ndim > TORCH_EAGER_MAX_DIMS)
             return NULL;
         int K = a->shape[a->ndim - 1];
@@ -210,8 +202,8 @@ Tensor* torch_eager_binary(int uop, Tensor* a, Tensor* b) {
             out_shape[i] = a->shape[i];
         out_shape[out_ndim - 1] = N;
 
-        float* ad = (float*)tensor_data_ptr(a);
-        float* bd = (float*)tensor_data_ptr(b);
+        float* ad = eager_f32_data(a);
+        float* bd = eager_f32_data(b);
         if (!ad || !bd)
             return NULL;
 
@@ -225,15 +217,14 @@ Tensor* torch_eager_binary(int uop, Tensor* a, Tensor* b) {
                 return out;
         }
         tensor_free(out);
-        return NULL; /* let lazy path handle (no BLAS) */
+        return NULL;
     }
 
-    /* Elementwise: only exact-shape match here; broadcasting → lazy path. */
     if (!same_shape(a, b))
         return NULL;
 
-    float* ad = (float*)tensor_data_ptr(a);
-    float* bd = (float*)tensor_data_ptr(b);
+    float* ad = eager_f32_data(a);
+    float* bd = eager_f32_data(b);
     if (!ad || !bd)
         return NULL;
 
@@ -277,7 +268,7 @@ Tensor* torch_eager_unary(int uop, Tensor* a) {
     if (!eager_cpu_f32(a))
         return NULL;
 
-    float* ad = (float*)tensor_data_ptr(a);
+    float* ad = eager_f32_data(a);
     if (!ad)
         return NULL;
 
@@ -305,10 +296,6 @@ Tensor* torch_eager_unary(int uop, Tensor* a) {
     return out;
 }
 
-/* ------------------------------------------------------------------ */
-/* Fused linear (matmul + bias [+ relu]) - single GEMM + one epilogue  */
-/* ------------------------------------------------------------------ */
-
 /**
  * Eager fused linear: one BLAS GEMM (input @ weight^T) plus a fused bias/relu
  * epilogue; NULL if inputs are ineligible so the caller uses the lazy path.
@@ -329,8 +316,8 @@ static Tensor* eager_linear(Tensor* input, Tensor* weight, Tensor* bias, bool fu
     if (input->ndim < 1 || weight->ndim != 2 || input->ndim > TORCH_EAGER_MAX_DIMS)
         return NULL;
 
-    int K = input->shape[input->ndim - 1]; /* in_features  */
-    int N = weight->shape[0];              /* out_features */
+    int K = input->shape[input->ndim - 1];
+    int N = weight->shape[0];
     if (K <= 0 || weight->shape[1] != K)
         return NULL;
     if (bias && bias->numel != (size_t)N)
@@ -345,9 +332,9 @@ static Tensor* eager_linear(Tensor* input, Tensor* weight, Tensor* bias, bool fu
         out_shape[i] = input->shape[i];
     out_shape[out_ndim - 1] = N;
 
-    float* xd = (float*)tensor_data_ptr(input);
-    float* wd = (float*)tensor_data_ptr(weight);
-    float* bd = bias ? (float*)tensor_data_ptr(bias) : NULL;
+    float* xd = eager_f32_data(input);
+    float* wd = eager_f32_data(weight);
+    float* bd = bias ? eager_f32_data(bias) : NULL;
     if (!xd || !wd || (bias && !bd))
         return NULL;
 
@@ -360,13 +347,11 @@ static Tensor* eager_linear(Tensor* input, Tensor* weight, Tensor* bias, bool fu
         return NULL;
     float* od = (float*)out->data;
 
-    /* out = input[rows,K] @ weight[N,K]^T  (single BLAS GEMM) */
     if (cml_blas_sgemm_ex(blas, xd, wd, od, (int)rows, N, K, 1.0f, 0.0f, false, true) != 0) {
         tensor_free(out);
         return NULL;
     }
 
-    /* Fused bias + relu epilogue: one pass over the output. */
     if (bd || fuse_relu) {
         for (size_t r = 0; r < rows; r++) {
             float* o = od + r * (size_t)N;
@@ -378,7 +363,7 @@ static Tensor* eager_linear(Tensor* input, Tensor* weight, Tensor* bias, bool fu
             } else if (bd) {
                 for (int j = 0; j < N; j++)
                     o[j] += bd[j];
-            } else { /* fuse_relu only */
+            } else {
                 for (int j = 0; j < N; j++) {
                     float v = o[j];
                     o[j]    = v > 0.0f ? v : 0.0f;

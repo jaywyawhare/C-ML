@@ -1,7 +1,3 @@
-/*
- * pte.c - C-ML PyTorch Edge (.cpte) portable program format
- */
-
 #include "torch/pte.h"
 #include "torch/selective_build.h"
 #include "torch/memory.h"
@@ -19,6 +15,7 @@
 #include "core/logging.h"
 #include "core/error_stack.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +28,8 @@
 #endif
 
 static int pte_materialize_constants(CMLPTEModel* model);
+
+#define PTE_MAX_SECTIONS 64u
 
 typedef struct {
     uint32_t type;
@@ -66,25 +65,7 @@ TorchPTEExportOptions torch_pte_default_export_options(void) {
  * @param dtype (DType)
  * @return (size_t)
  */
-static size_t pte_dtype_nbytes(DType dtype) {
-    switch (dtype) {
-    case DTYPE_FLOAT64:
-    case DTYPE_INT64:
-    case DTYPE_UINT64:
-        return 8;
-    case DTYPE_FLOAT16:
-    case DTYPE_BFLOAT16:
-    case DTYPE_INT16:
-    case DTYPE_UINT16:
-        return 2;
-    case DTYPE_INT8:
-    case DTYPE_UINT8:
-    case DTYPE_BOOL:
-        return 1;
-    default:
-        return 4;
-    }
-}
+static size_t pte_dtype_nbytes(DType dtype) { return cml_dtype_size(dtype); }
 
 /**
  * Lower the IR graph to the flat PTE instruction list, resolving each arg to an
@@ -106,7 +87,6 @@ static int pte_collect_ir(CMLGraph_t ir, CMLPTEInstruction** out_instrs, int* ou
     if (!instrs)
         return -1;
 
-    /* Map parameter tensors to constant indices (negative slot encoding) */
     StateDict* sd = module ? nn_get_state_dict(module, "") : NULL;
 
     int idx        = 0;
@@ -121,7 +101,6 @@ static int pte_collect_ir(CMLGraph_t ir, CMLPTEInstruction** out_instrs, int* ou
                 nn_state_dict_free(sd);
             return -1;
         }
-        /* Fail at export rather than shipping a program the runtime can't run. */
         int node_out_ndim = node->output ? node->output->ndim : node->output_ndim;
         if (!torch_pte_runtime_supports((UOpType)node->type) ||
             ((UOpType)node->type == UOP_PERMUTE && node_out_ndim > 2)) {
@@ -176,22 +155,23 @@ static int pte_collect_ir(CMLGraph_t ir, CMLPTEInstruction** out_instrs, int* ou
             Tensor* in = node->inputs[a];
             int slot   = 0;
 
-            /* Match against prior IR outputs */
             int pidx = 0;
             for (struct IRNode* prev = ir->head; prev && prev != node; prev = prev->next, pidx++) {
                 if (prev->output == in) {
-                    slot = 1 + pidx; /* +1: slot 0 reserved for graph input */
+                    slot = 1 + pidx;
                     break;
                 }
             }
 
-            /* Match against constants/parameters */
             if (slot == 0 && sd && in) {
-                for (int c = 0; c < sd->count; c++) {
+                for (int c = 0, k = 0; c < sd->count; c++) {
+                    if (!sd->entries[c].value)
+                        continue;
                     if (sd->entries[c].value == in) {
-                        slot = -(c + 1);
+                        slot = -(k + 1);
                         break;
                     }
+                    k++;
                 }
             }
 
@@ -232,7 +212,7 @@ static int pte_collect_constants(Module* module, CMLPTEConstant** out_consts, ui
     if (!sd)
         return -1;
 
-    CMLPTEConstant* consts = calloc((size_t)sd->count, sizeof(CMLPTEConstant));
+    CMLPTEConstant* consts = calloc(sd->count > 0 ? (size_t)sd->count : 1, sizeof(CMLPTEConstant));
     if (!consts) {
         nn_state_dict_free(sd);
         return -1;
@@ -243,11 +223,17 @@ static int pte_collect_constants(Module* module, CMLPTEConstant** out_consts, ui
         Tensor* t = sd->entries[i].value;
         if (!t)
             continue;
+        if (t->ndim > CML_PTE_MAX_SHAPE_DIMS) {
+            LOG_ERROR("PTE export: constant has %d dims (max %d)", t->ndim, CML_PTE_MAX_SHAPE_DIMS);
+            free(consts);
+            nn_state_dict_free(sd);
+            return -1;
+        }
         tensor_ensure_executed(t);
         total += t->numel * pte_dtype_nbytes(t->dtype);
     }
 
-    uint8_t* blob = total > 0 ? malloc(total) : NULL;
+    uint8_t* blob = total > 0 ? calloc(1, total) : NULL;
     if (total > 0 && !blob) {
         free(consts);
         nn_state_dict_free(sd);
@@ -272,7 +258,9 @@ static int pte_collect_constants(Module* module, CMLPTEConstant** out_consts, ui
         size_t nbytes = t->numel * pte_dtype_nbytes(t->dtype);
         c->nbytes     = nbytes;
         if (blob && t->data)
-            memcpy(blob + offset, t->data, nbytes);
+            memcpy(blob + offset,
+                   (const uint8_t*)t->data + t->storage_offset * pte_dtype_nbytes(t->dtype),
+                   nbytes);
         offset += nbytes;
     }
 
@@ -285,9 +273,7 @@ static int pte_collect_constants(Module* module, CMLPTEConstant** out_consts, ui
 }
 
 /**
- * Trace a module's forward on a sample input and serialize it to a .cpte program
- * (program, constants, memory plan, metadata) plus a selective-build manifest.
- * Returns 0 on success, -1 on failure.
+ * Trace a module and write it as a .cpte program plus selective-build manifest; returns 0 or -1.
  * @param module (Module*)
  * @param sample_input (Tensor*)
  * @param path (const char*)
@@ -301,9 +287,6 @@ int torch_pte_export_module(Module* module, Tensor* sample_input, const char* pa
 
     TorchPTEExportOptions o = opts ? *opts : torch_pte_default_export_options();
 
-    /* Realize lazy tensors before resetting the IR context: the reset will
-     * force-free any live IR node outputs, so a lazy sample_input would be
-     * destroyed before module_forward can use it. */
     if (sample_input->ir_node)
         tensor_realize(sample_input);
 
@@ -350,13 +333,12 @@ int torch_pte_export_module(Module* module, Tensor* sample_input, const char* pa
     meta.num_constants    = (uint32_t)num_consts;
     meta.arena_size       = plan.peak_bytes;
 
-    /* Build section payloads in memory */
     size_t prog_size       = (size_t)num_instrs * sizeof(CMLPTEInstruction);
     size_t const_meta_size = (size_t)num_consts * sizeof(CMLPTEConstant);
     size_t meta_size       = sizeof(CMLPTEMetadata);
     size_t plan_size       = sizeof(CMLPTEMemoryPlan);
 
-    uint32_t num_sections = 4u; /* METADATA always required; CONSTANTS may have size=0 */
+    uint32_t num_sections = 4u;
     PTEFileSection sections[4];
     memset(sections, 0, sizeof(sections));
 
@@ -410,24 +392,27 @@ int torch_pte_export_module(Module* module, Tensor* sample_input, const char* pa
     fwrite(&plan, 1, plan_size, f);
     fwrite(&meta, 1, meta_size, f);
 
-    if (ferror(f)) {
+    int write_failed = ferror(f);
+    if (fclose(f) != 0)
+        write_failed = 1;
+    if (write_failed) {
         LOG_ERROR("PTE export: write failed for %s", path);
-        fclose(f);
         pte_unlink(path);
         free(instrs);
         free(consts);
         free(const_data);
         return -1;
     }
-    fclose(f);
 
-    /* Write selective-build manifest alongside .cpte */
     TorchSelectiveBuildConfig sb = torch_selective_build_none();
     for (int i = 0; i < num_instrs; i++)
         torch_selective_build_enable_op(&sb, (UOpType)instrs[i].kernel_id);
     char sb_path[512];
-    snprintf(sb_path, sizeof(sb_path), "%s.kernels", path);
-    torch_selective_build_save(&sb, sb_path);
+    int sb_len = snprintf(sb_path, sizeof(sb_path), "%s.kernels", path);
+    if (sb_len > 0 && (size_t)sb_len < sizeof(sb_path))
+        torch_selective_build_save(&sb, sb_path);
+    else
+        LOG_WARNING("PTE export: path too long for kernel manifest: %s", path);
 
     if (o.aot_output_path) {
         AOTCompileOptions aot = cml_aot_default_options();
@@ -440,6 +425,78 @@ int torch_pte_export_module(Module* module, Tensor* sample_input, const char* pa
 
     LOG_INFO("PTE exported: %s (%u instructions, %u constants, arena=%llu bytes)", path,
              meta.num_instructions, meta.num_constants, (unsigned long long)meta.arena_size);
+    return 0;
+}
+
+/**
+ * Read exactly `size` bytes at `offset`, failing if the range lies outside the file.
+ * @param f (FILE*)
+ * @param file_size (uint64_t)
+ * @param offset (uint64_t)
+ * @param dst (void*)
+ * @param size (uint64_t)
+ * @return (int)
+ */
+static int pte_read_at(FILE* f, uint64_t file_size, uint64_t offset, void* dst, uint64_t size) {
+    if (offset > file_size || size > file_size - offset || offset > (uint64_t)LONG_MAX ||
+        size > SIZE_MAX)
+        return -1;
+    if (size == 0)
+        return 0;
+    if (fseek(f, (long)offset, SEEK_SET) != 0)
+        return -1;
+    return fread(dst, 1, (size_t)size, f) == (size_t)size ? 0 : -1;
+}
+
+/**
+ * Check that a loaded program's instructions, constants, and memory plan are self-consistent.
+ * @param model (const CMLPTEModel*)
+ * @return (int)
+ */
+static int pte_validate_model(const CMLPTEModel* model) {
+    uint32_t n  = model->meta.num_instructions;
+    uint32_t nc = model->meta.num_constants;
+
+    if (model->memory_plan.num_buffers > CML_PTE_MAX_MEMORY_BUFFERS)
+        return -1;
+
+    for (uint32_t i = 0; i < n; i++) {
+        const CMLPTEInstruction* ins = &model->instructions[i];
+        if (ins->kind != CML_PTE_INSTR_KERNEL && ins->kind != CML_PTE_INSTR_DELEGATE)
+            return -1;
+        if (ins->num_args > CML_PTE_MAX_INSTR_ARGS || ins->output_ndim < 0 ||
+            ins->output_ndim > CML_PTE_MAX_SHAPE_DIMS)
+            return -1;
+        for (int a = 0; a < ins->num_args; a++) {
+            int32_t slot = ins->arg_indices[a];
+            if (slot > 0 && (uint32_t)slot > i)
+                return -1;
+            if (slot == INT32_MIN)
+                return -1;
+        }
+    }
+
+    for (uint32_t c = 0; c < nc; c++) {
+        const CMLPTEConstant* k = &model->constants[c];
+        if (k->ndim < 0 || k->ndim > CML_PTE_MAX_SHAPE_DIMS || k->dtype < 0 ||
+            k->dtype > (int32_t)DTYPE_COMPLEX128)
+            return -1;
+        uint64_t numel = 1;
+        for (int d = 0; d < k->ndim; d++) {
+            if (k->shape[d] < 0)
+                return -1;
+            if (k->shape[d] > 0 && numel > (uint64_t)INT32_MAX / (uint64_t)k->shape[d])
+                return -1;
+            numel *= (uint64_t)k->shape[d];
+        }
+        if (k->nbytes > 0) {
+            if (k->nbytes != numel * pte_dtype_nbytes((DType)k->dtype))
+                return -1;
+            if (k->offset > model->constant_data_size ||
+                k->nbytes > model->constant_data_size - k->offset)
+                return -1;
+        }
+    }
     return 0;
 }
 
@@ -457,8 +514,19 @@ CMLPTEModel* torch_pte_load(const char* path) {
     if (!f)
         return NULL;
 
+    long end = -1;
+    if (fseek(f, 0, SEEK_END) == 0)
+        end = ftell(f);
+    if (end < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    uint64_t file_size = (uint64_t)end;
+
     PTEFileHeader hdr;
-    if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != CML_PTE_MAGIC) {
+    if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != CML_PTE_MAGIC ||
+        hdr.version != CML_PTE_VERSION || hdr.num_sections == 0 ||
+        hdr.num_sections > PTE_MAX_SECTIONS) {
         fclose(f);
         return NULL;
     }
@@ -481,86 +549,110 @@ CMLPTEModel* torch_pte_load(const char* path) {
         return NULL;
     }
     model->path = strdup(path);
+    if (!model->path)
+        goto fail;
 
-    /* Read metadata first */
+    uint32_t seen = 0;
+    for (uint32_t s = 0; s < hdr.num_sections; s++) {
+        uint32_t type = sections[s].type;
+        if (type < CML_PTE_SECTION_PROGRAM || type > CML_PTE_SECTION_METADATA)
+            continue;
+        if (seen & (1u << type))
+            goto fail;
+        seen |= 1u << type;
+        if (sections[s].offset > file_size || sections[s].size > file_size - sections[s].offset)
+            goto fail;
+    }
+    if (!(seen & (1u << CML_PTE_SECTION_METADATA)))
+        goto fail;
+
     for (uint32_t s = 0; s < hdr.num_sections; s++) {
         if (sections[s].type != CML_PTE_SECTION_METADATA)
             continue;
-        fseek(f, (long)sections[s].offset, SEEK_SET);
-        if (fread(&model->meta, 1, sizeof(CMLPTEMetadata), f) != sizeof(CMLPTEMetadata)) {
-            free(sections);
-            fclose(f);
-            torch_pte_free(model);
-            return NULL;
-        }
+        if (pte_read_at(f, file_size, sections[s].offset, &model->meta, sizeof(CMLPTEMetadata)) !=
+            0)
+            goto fail;
     }
+    model->meta.method_name[CML_PTE_MAX_METHOD_NAME - 1] = '\0';
+    if (model->meta.num_instructions > (uint32_t)INT_MAX ||
+        model->meta.num_constants > (uint32_t)INT_MAX)
+        goto fail;
+    if (model->meta.num_constants > 0 && !(seen & (1u << CML_PTE_SECTION_CONSTANTS)))
+        goto fail;
 
+    uint64_t num_program = 0;
     for (uint32_t s = 0; s < hdr.num_sections; s++) {
-        fseek(f, (long)sections[s].offset, SEEK_SET);
+        uint64_t off  = sections[s].offset;
+        uint64_t size = sections[s].size;
         if (sections[s].type == CML_PTE_SECTION_PROGRAM) {
-            int n = (int)(sections[s].size / sizeof(CMLPTEInstruction));
-            if (n > 0) {
-                model->instructions = calloc((size_t)n, sizeof(CMLPTEInstruction));
-                if (!model->instructions || fread(model->instructions, sizeof(CMLPTEInstruction),
-                                                  (size_t)n, f) != (size_t)n) {
-                    free(sections);
-                    fclose(f);
-                    torch_pte_free(model);
-                    return NULL;
-                }
+            if (size % sizeof(CMLPTEInstruction) != 0)
+                goto fail;
+            num_program = size / sizeof(CMLPTEInstruction);
+            if (num_program != model->meta.num_instructions)
+                goto fail;
+            if (num_program > 0) {
+                model->instructions = calloc((size_t)num_program, sizeof(CMLPTEInstruction));
+                if (!model->instructions ||
+                    pte_read_at(f, file_size, off, model->instructions, size) != 0)
+                    goto fail;
             }
         } else if (sections[s].type == CML_PTE_SECTION_CONSTANTS) {
-            uint32_t nc       = model->meta.num_constants;
-            size_t meta_bytes = (size_t)nc * sizeof(CMLPTEConstant);
+            uint32_t nc         = model->meta.num_constants;
+            uint64_t meta_bytes = (uint64_t)nc * sizeof(CMLPTEConstant);
+            if (meta_bytes > size)
+                goto fail;
             if (nc > 0) {
                 model->constants = calloc(nc, sizeof(CMLPTEConstant));
                 if (!model->constants ||
-                    fread(model->constants, sizeof(CMLPTEConstant), nc, f) != nc) {
-                    free(sections);
-                    fclose(f);
-                    torch_pte_free(model);
-                    return NULL;
-                }
+                    pte_read_at(f, file_size, off, model->constants, meta_bytes) != 0)
+                    goto fail;
             }
-            size_t data_bytes = sections[s].size > meta_bytes ? sections[s].size - meta_bytes : 0;
+            uint64_t data_bytes = size - meta_bytes;
             if (data_bytes > 0) {
-                model->constant_data = malloc(data_bytes);
-                if (!model->constant_data ||
-                    fread(model->constant_data, 1, data_bytes, f) != data_bytes) {
-                    free(sections);
-                    fclose(f);
-                    torch_pte_free(model);
-                    return NULL;
-                }
-                model->constant_data_size = data_bytes;
+                if (data_bytes > SIZE_MAX)
+                    goto fail;
+                model->constant_data = malloc((size_t)data_bytes);
+                if (!model->constant_data || pte_read_at(f, file_size, off + meta_bytes,
+                                                         model->constant_data, data_bytes) != 0)
+                    goto fail;
+                model->constant_data_size = (size_t)data_bytes;
             }
         } else if (sections[s].type == CML_PTE_SECTION_MEMORY_PLAN) {
-            if (fread(&model->memory_plan, 1, sizeof(CMLPTEMemoryPlan), f) !=
-                sizeof(CMLPTEMemoryPlan)) {
-                free(sections);
-                fclose(f);
-                torch_pte_free(model);
-                return NULL;
-            }
+            if (pte_read_at(f, file_size, off, &model->memory_plan, sizeof(CMLPTEMemoryPlan)) != 0)
+                goto fail;
         }
     }
+    if (num_program != model->meta.num_instructions)
+        goto fail;
 
     free(sections);
+    sections = NULL;
     fclose(f);
+    f = NULL;
+
+    if (pte_validate_model(model) != 0) {
+        LOG_ERROR("PTE load: %s is malformed", path);
+        goto fail;
+    }
 
     TorchSelectiveBuildConfig sb = torch_selective_build_none();
     for (uint32_t i = 0; i < model->meta.num_instructions; i++)
         torch_selective_build_enable_op(&sb, (UOpType)model->instructions[i].kernel_id);
     torch_selective_build_apply(&sb);
 
-    if (pte_materialize_constants(model) != 0) {
-        torch_pte_free(model);
-        return NULL;
-    }
+    if (pte_materialize_constants(model) != 0)
+        goto fail;
 
     LOG_INFO("PTE loaded: %s (%u instructions, %u constants)", path, model->meta.num_instructions,
              model->meta.num_constants);
     return model;
+
+fail:
+    free(sections);
+    if (f)
+        fclose(f);
+    torch_pte_free(model);
+    return NULL;
 }
 
 /**
@@ -582,7 +674,9 @@ static int pte_materialize_constants(CMLPTEModel* model) {
     for (int c = 0; c < nc; c++) {
         CMLPTEConstant* meta = &model->constants[c];
         cfg.dtype            = (DType)meta->dtype;
-        int shape[8];
+        int shape[CML_PTE_MAX_SHAPE_DIMS];
+        if (meta->ndim < 0 || meta->ndim > CML_PTE_MAX_SHAPE_DIMS)
+            return -1;
         for (int d = 0; d < meta->ndim; d++)
             shape[d] = meta->shape[d];
 
@@ -590,13 +684,14 @@ static int pte_materialize_constants(CMLPTEModel* model) {
         if (!t)
             return -1;
 
-        if (model->constant_data && meta->nbytes > 0 &&
-            meta->offset + meta->nbytes <= model->constant_data_size) {
+        model->constant_tensors[c] = t;
+        if (model->constant_data && meta->nbytes > 0 && meta->offset <= model->constant_data_size &&
+            meta->nbytes <= model->constant_data_size - meta->offset &&
+            meta->nbytes <= (uint64_t)t->numel * cml_dtype_size(t->dtype)) {
             void* dst = tensor_data_ptr(t);
             if (dst)
                 memcpy(dst, model->constant_data + meta->offset, (size_t)meta->nbytes);
         }
-        model->constant_tensors[c] = t;
     }
     return 0;
 }
@@ -672,9 +767,9 @@ static Tensor* pte_exec_kernel(UOpType op, Tensor** args, int num_args,
     case UOP_MEAN:
         return num_args >= 1 ? tensor_mean(args[0], -1, false) : NULL;
     case UOP_RESHAPE: {
-        if (num_args < 1 || ins->output_ndim <= 0)
+        if (num_args < 1 || ins->output_ndim <= 0 || ins->output_ndim > CML_PTE_MAX_SHAPE_DIMS)
             return NULL;
-        int shape[8];
+        int shape[CML_PTE_MAX_SHAPE_DIMS];
         for (int d = 0; d < ins->output_ndim; d++)
             shape[d] = ins->output_shape[d];
         return tensor_reshape(args[0], shape, ins->output_ndim);
@@ -698,8 +793,6 @@ static Tensor* pte_exec_kernel(UOpType op, Tensor** args, int num_args,
     case UOP_ABS:
         return num_args >= 1 ? uop_abs(args[0]) : NULL;
     case UOP_PERMUTE: {
-        /* The instruction doesn't carry the permutation; recover the common
-         * 2-D transpose from shapes and reject anything higher-rank. */
         if (num_args < 1 || !args[0])
             return NULL;
         if (args[0]->ndim == 2 && ins->output_ndim == 2)
@@ -708,7 +801,7 @@ static Tensor* pte_exec_kernel(UOpType op, Tensor** args, int num_args,
         return NULL;
     }
     case UOP_EXPAND: {
-        if (num_args < 1 || ins->output_ndim <= 0)
+        if (num_args < 1 || ins->output_ndim <= 0 || ins->output_ndim > CML_PTE_MAX_SHAPE_DIMS)
             return NULL;
         int shape[CML_PTE_MAX_SHAPE_DIMS];
         for (int d = 0; d < ins->output_ndim; d++)
@@ -761,7 +854,10 @@ bool torch_pte_runtime_supports(UOpType op) {
  *  write the final result to outputs[0]; returns 0 on success, -1 on failure. */
 __attribute__((hot)) int torch_pte_execute(CMLPTEModel* model, Tensor** inputs, int num_inputs,
                                            Tensor** outputs, int num_outputs) {
-    if (!model || !inputs || num_inputs < 1 || !outputs || num_outputs < 1)
+    if (!model || !inputs || !inputs[0] || num_inputs < 1 || !outputs || num_outputs < 1)
+        return -1;
+    if ((model->meta.num_instructions > 0 && !model->instructions) ||
+        model->meta.num_instructions > (uint32_t)INT_MAX)
         return -1;
 
     int n  = (int)model->meta.num_instructions;
@@ -774,33 +870,38 @@ __attribute__((hot)) int torch_pte_execute(CMLPTEModel* model, Tensor** inputs, 
             return -1;
     }
 
-    for (uint32_t i = 0; i < model->meta.num_instructions; i++) {
+    for (int i = 0; i < n; i++) {
         const CMLPTEInstruction* ins         = &model->instructions[i];
         Tensor* args[CML_PTE_MAX_INSTR_ARGS] = {0};
+        int num_args =
+            ins->num_args < CML_PTE_MAX_INSTR_ARGS ? ins->num_args : CML_PTE_MAX_INSTR_ARGS;
 
-        for (int a = 0; a < ins->num_args && a < CML_PTE_MAX_INSTR_ARGS; a++) {
-            int slot = ins->arg_indices[a];
+        for (int a = 0; a < num_args; a++) {
+            int64_t slot = ins->arg_indices[a];
             if (slot == 0)
                 args[a] = inputs[0];
-            else if (slot < 0 && model->constant_tensors && nc > 0) {
-                int cidx = -slot - 1;
-                if (cidx >= 0 && cidx < nc)
-                    args[a] = model->constant_tensors[cidx];
-            } else if (slot > 0 && slot <= n)
+            else if (slot < 0 && model->constant_tensors && -slot <= nc)
+                args[a] = model->constant_tensors[-slot - 1];
+            else if (slot > 0 && slot <= i)
                 args[a] = intermediates[slot - 1];
+            if (!args[a])
+                goto fail;
         }
 
         if (ins->kind == CML_PTE_INSTR_DELEGATE) {
             TorchDelegate* d = torch_delegate_find_by_backend((CMLBackendType)ins->delegate_id);
-            if (d && d->execute) {
-                Tensor* out = NULL;
-                d->execute(d, NULL, 0, args, ins->num_args, &out, 1);
-                intermediates[i] = out;
+            Tensor* out      = NULL;
+            if (!d || !d->execute || d->execute(d, NULL, 0, args, num_args, &out, 1) != 0) {
+                if (out)
+                    tensor_free(out);
+                goto fail;
             }
-            continue;
+            intermediates[i] = out;
+        } else {
+            intermediates[i] = pte_exec_kernel((UOpType)ins->kernel_id, args, num_args, ins);
         }
-
-        intermediates[i] = pte_exec_kernel((UOpType)ins->kernel_id, args, ins->num_args, ins);
+        if (!intermediates[i])
+            goto fail;
     }
 
     outputs[0] = n > 0 ? intermediates[n - 1] : inputs[0];
@@ -811,6 +912,14 @@ __attribute__((hot)) int torch_pte_execute(CMLPTEModel* model, Tensor** inputs, 
     }
 
     free(intermediates);
-    (void)nc;
     return outputs[0] ? 0 : -1;
+
+fail:
+    for (int i = 0; i < n; i++) {
+        if (intermediates[i])
+            tensor_free(intermediates[i]);
+    }
+    free(intermediates);
+    outputs[0] = NULL;
+    return -1;
 }

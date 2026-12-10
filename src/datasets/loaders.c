@@ -3,6 +3,7 @@
 #include "core/logging.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -11,9 +12,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * cml_malloc-backed strndup: strings produced here are released with cml_free
- * elsewhere in this file, so they must carry a cml AllocHeader (system strndup
- * does not, which makes cml_free over-read).
+ * strndup backed by cml_malloc so the result can be freed with cml_free.
  * @param s (const char*)
  * @param n (size_t)
  * @return (char*)
@@ -103,9 +102,7 @@ static int is_directory(const char* path) {
 }
 
 /**
- * Return a sorted, cml_malloc array of immediate subdirectory names (dotfiles
- * excluded), writing the count to *count. Caller frees each entry and the array;
- * returns NULL on allocation failure.
+ * Return a sorted cml_malloc array of subdirectory names (no dotfiles); NULL on allocation failure.
  * @param path (const char*)
  * @param count (int*)
  * @return (char**)
@@ -120,6 +117,10 @@ static char** list_subdirs(const char* path, int* count) {
     int cap     = 64;
     char** dirs = cml_malloc(cap * sizeof(char*));
     *count      = 0;
+    if (!dirs) {
+        closedir(d);
+        return NULL;
+    }
 
     struct dirent* ent;
     while ((ent = readdir(d)) != NULL) {
@@ -150,9 +151,7 @@ static char** list_subdirs(const char* path, int* count) {
 }
 
 /**
- * Return a sorted, cml_malloc array of full paths to regular files in a directory
- * that pass the optional filter, writing the count to *count. Caller frees each
- * entry and the array; returns NULL on allocation failure.
+ * Return a sorted cml_malloc array of regular file paths in a directory that pass filter.
  * @param path (const char*)
  * @param filter (int (*)(const char*))
  * @param count (int*)
@@ -168,6 +167,10 @@ static char** list_files_in_dir(const char* path, int (*filter)(const char*), in
     int cap      = 256;
     char** files = cml_malloc(cap * sizeof(char*));
     *count       = 0;
+    if (!files) {
+        closedir(d);
+        return NULL;
+    }
 
     struct dirent* ent;
     while ((ent = readdir(d)) != NULL) {
@@ -201,10 +204,7 @@ static char** list_files_in_dir(const char* path, int (*filter)(const char*), in
 }
 
 /**
- * Load a binary PPM (P6, 3-channel) or PGM (P5, 1-channel) image, nearest-neighbor
- * resizing to target_size x target_size (target_size <= 0 keeps native height) and
- * normalizing by maxval. Writes channel count to *out_channels; returns a cml_malloc
- * buffer the caller frees, or NULL on an unsupported/malformed file.
+ * Load a binary PPM/PGM image, resized to target_size and normalized; NULL on bad input.
  * @param path (const char*)
  * @param target_size (int)
  * @param out_channels (int*)
@@ -294,10 +294,7 @@ static float* load_ppm_image(const char* path, int target_size, int* out_channel
 }
 
 /**
- * Open an ImageNet-style folder where each subdirectory is a class, indexing every
- * image file into a loader (labels assigned by sorted class order; image_size <= 0
- * defaults to 224). Returns NULL if no classes or images are found; caller frees via
- * cml_imagenet_free.
+ * Open an ImageNet-style class-per-subdirectory folder; NULL if no images are found.
  * @param dir_path (const char*)
  * @param image_size (int)
  * @return (CMLImageNetLoader*)
@@ -357,6 +354,10 @@ CMLImageNetLoader* cml_imagenet_open(const char* dir_path, int image_size) {
         int nfiles   = 0;
         char** files = list_files_in_dir(class_path, is_image_file, &nfiles);
         for (int j = 0; j < nfiles; j++) {
+            if (loader->num_samples >= total) {
+                cml_free(files[j]);
+                continue;
+            }
             int idx                  = loader->num_samples++;
             loader->image_paths[idx] = files[j];
             loader->labels[idx]      = c;
@@ -374,16 +375,14 @@ CMLImageNetLoader* cml_imagenet_open(const char* dir_path, int image_size) {
 }
 
 /**
- * Decode up to batch_size images starting at offset into a Dataset (clamped to the
- * remaining samples). Unreadable images are left as zeros. Returns NULL for an
- * out-of-range offset or on allocation failure; caller owns the Dataset.
+ * Decode up to batch_size images starting at offset into a new Dataset.
  * @param loader (CMLImageNetLoader*)
  * @param offset (int)
  * @param batch_size (int)
  * @return (Dataset*)
  */
 Dataset* cml_imagenet_load_batch(CMLImageNetLoader* loader, int offset, int batch_size) {
-    if (!loader || offset < 0 || offset >= loader->num_samples)
+    if (!loader || offset < 0 || offset >= loader->num_samples || batch_size <= 0)
         return NULL;
 
     int actual_size = batch_size;
@@ -435,9 +434,6 @@ Dataset* cml_imagenet_load_batch(CMLImageNetLoader* loader, int offset, int batc
 void cml_imagenet_free(CMLImageNetLoader* loader) {
     if (!loader)
         return;
-    /* All allocations here go through the CML allocator (cml_strdup for the path
-     * strings, cml_malloc/cml_calloc for the arrays and struct), so everything is
-     * released with cml_free - no allocator mismatch. */
     for (int i = 0; i < loader->num_samples; i++)
         cml_free(loader->image_paths[i]);
     cml_free(loader->image_paths);
@@ -446,11 +442,7 @@ void cml_imagenet_free(CMLImageNetLoader* loader) {
 }
 
 /**
- * Recursively walk a directory collecting audio files and their transcripts into the
- * caller's growable paths/transcripts arrays (resized via *cap). Transcripts come
- * from a sibling .txt, else from a LibriSpeech-style <base>.trans.txt line keyed by
- * the file id; missing transcripts become empty strings. Arrays use cml_malloc and
- * are freed by the caller.
+ * Recursively collect audio files and their transcripts into the growable arrays.
  * @param dir (const char*)
  * @param paths (char***)
  * @param transcripts (char***)
@@ -491,8 +483,10 @@ static void collect_audio_recursive(const char* dir, char*** paths, char*** tran
             char** tmp_t = cml_realloc(*transcripts, *cap * sizeof(char*));
             if (tmp_t)
                 *transcripts = tmp_t;
-            if (!tmp_p || !tmp_t)
-                return; /* *paths and *transcripts freed by caller */
+            if (!tmp_p || !tmp_t) {
+                closedir(d);
+                return;
+            }
         }
 
         (*paths)[*count] = cml_strdup(full);
@@ -503,7 +497,7 @@ static void collect_audio_recursive(const char* dir, char*** paths, char*** tran
         if (ext) {
             size_t off = (size_t)(ext - txt_path);
             if (off + 5 <= sizeof(txt_path))
-                memcpy(ext, ".txt", 5); /* incl NUL, bounded */
+                memcpy(ext, ".txt", 5);
         }
 
         char* transcript = NULL;
@@ -564,9 +558,7 @@ static void collect_audio_recursive(const char* dir, char*** paths, char*** tran
 }
 
 /**
- * Open a LibriSpeech-style directory, recursively indexing audio files and their
- * transcripts (sample rate assumed 16 kHz). Returns NULL if no audio is found;
- * caller frees via cml_librispeech_free.
+ * Open a LibriSpeech-style directory of audio and transcripts; NULL if no audio is found.
  * @param dir_path (const char*)
  * @return (CMLLibriSpeechLoader*)
  */
@@ -578,6 +570,11 @@ CMLLibriSpeechLoader* cml_librispeech_open(const char* dir_path) {
     int count          = 0;
     char** paths       = cml_malloc(cap * sizeof(char*));
     char** transcripts = cml_malloc(cap * sizeof(char*));
+    if (!paths || !transcripts) {
+        cml_free(paths);
+        cml_free(transcripts);
+        return NULL;
+    }
 
     collect_audio_recursive(dir_path, &paths, &transcripts, &count, &cap);
 
@@ -589,10 +586,19 @@ CMLLibriSpeechLoader* cml_librispeech_open(const char* dir_path) {
     }
 
     CMLLibriSpeechLoader* loader = cml_calloc(1, sizeof(CMLLibriSpeechLoader));
-    loader->audio_paths          = paths;
-    loader->transcripts          = transcripts;
-    loader->num_samples          = count;
-    loader->sample_rate          = 16000;
+    if (!loader) {
+        for (int i = 0; i < count; i++) {
+            cml_free(paths[i]);
+            cml_free(transcripts[i]);
+        }
+        cml_free(paths);
+        cml_free(transcripts);
+        return NULL;
+    }
+    loader->audio_paths = paths;
+    loader->transcripts = transcripts;
+    loader->num_samples = count;
+    loader->sample_rate = 16000;
 
     LOG_INFO("[loaders] LibriSpeech: %d samples from %s", count, dir_path);
     return loader;
@@ -627,9 +633,7 @@ static char* json_skip_ws(char* p) {
 }
 
 /**
- * Parse a JSON string literal at p into a freshly allocated *out (escape sequences
- * are passed through verbatim, not unescaped). Returns the position after the closing
- * quote, or NULL if no valid string is present.
+ * Parse a JSON string literal into *out without unescaping; return the position after it or NULL.
  * @param p (char*)
  * @param out (char**)
  * @return (char*)
@@ -641,7 +645,7 @@ static char* json_parse_string(char* p, char** out) {
     p++;
     char* start = p;
     while (*p && *p != '"') {
-        if (*p == '\\')
+        if (*p == '\\' && p[1])
             p++;
         p++;
     }
@@ -662,7 +666,7 @@ static char* json_skip_value(char* p) {
     if (*p == '"') {
         p++;
         while (*p && *p != '"') {
-            if (*p == '\\')
+            if (*p == '\\' && p[1])
                 p++;
             p++;
         }
@@ -679,12 +683,13 @@ static char* json_skip_value(char* p) {
             else if (*p == '"') {
                 p++;
                 while (*p && *p != '"') {
-                    if (*p == '\\')
+                    if (*p == '\\' && p[1])
                         p++;
                     p++;
                 }
             }
-            p++;
+            if (*p)
+                p++;
         }
         return p;
     }
@@ -699,12 +704,13 @@ static char* json_skip_value(char* p) {
             else if (*p == '"') {
                 p++;
                 while (*p && *p != '"') {
-                    if (*p == '\\')
+                    if (*p == '\\' && p[1])
                         p++;
                     p++;
                 }
             }
-            p++;
+            if (*p)
+                p++;
         }
         return p;
     }
@@ -726,10 +732,7 @@ static char* json_expect(char* p, char c) {
 }
 
 /**
- * Parse a SQuAD JSON file into context/question/answer/answer_start arrays using a
- * lightweight hand-rolled scan over data[].paragraphs[].qas[] (first answer only).
- * Returns NULL on read error or if no QA pairs are found; caller frees via
- * cml_squad_free.
+ * Parse a SQuAD JSON file into context/question/answer arrays; NULL if no QA pairs are found.
  * @param json_path (const char*)
  * @return (CMLSQuADLoader*)
  */
@@ -743,11 +746,16 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
         return NULL;
     }
 
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
+    long fsize = -1;
+    if (fseek(f, 0, SEEK_END) == 0)
+        fsize = ftell(f);
     rewind(f);
+    if (fsize < 0) {
+        fclose(f);
+        return NULL;
+    }
 
-    char* buf = cml_malloc(fsize + 1);
+    char* buf = cml_malloc((size_t)fsize + 1);
     if (!buf) {
         fclose(f);
         return NULL;
@@ -766,8 +774,9 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
     char** questions   = cml_malloc(cap * sizeof(char*));
     char** answers     = cml_malloc(cap * sizeof(char*));
     int* answer_starts = cml_malloc(cap * sizeof(int));
+    if (!contexts || !questions || !answers || !answer_starts)
+        goto done;
 
-    /* Find "data" array */
     char* p = strstr(buf, "\"data\"");
     if (!p)
         goto done;
@@ -779,7 +788,6 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
     if (!p)
         goto done;
 
-    /* Iterate data array entries */
     while (p && *p) {
         p = json_skip_ws(p);
         if (*p == ']')
@@ -791,7 +799,6 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
             break;
         p++;
 
-        /* Find "paragraphs" in this entry */
         char* para_start = strstr(p, "\"paragraphs\"");
         if (!para_start) {
             p = json_skip_value(p - 1);
@@ -805,7 +812,6 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
         if (!p)
             break;
 
-        /* Iterate paragraphs */
         while (p && *p) {
             p = json_skip_ws(p);
             if (*p == ']') {
@@ -820,7 +826,6 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
             p++;
 
             char* context = NULL;
-            /* Find "context" */
             char* ctx_pos = strstr(p, "\"context\"");
             if (ctx_pos) {
                 char* cp = ctx_pos + 9;
@@ -830,7 +835,6 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
                 cp = json_parse_string(cp, &context);
             }
 
-            /* Find "qas" array */
             char* qas_pos = strstr(p, "\"qas\"");
             if (qas_pos && context) {
                 char* qp = qas_pos + 5;
@@ -903,11 +907,26 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
 
                     if (question && context) {
                         if (count >= cap) {
-                            cap *= 2;
-                            contexts      = cml_realloc(contexts, cap * sizeof(char*));
-                            questions     = cml_realloc(questions, cap * sizeof(char*));
-                            answers       = cml_realloc(answers, cap * sizeof(char*));
-                            answer_starts = cml_realloc(answer_starts, cap * sizeof(int));
+                            int ncap  = cap * 2;
+                            char** nc = cml_realloc(contexts, ncap * sizeof(char*));
+                            if (nc)
+                                contexts = nc;
+                            char** nq = cml_realloc(questions, ncap * sizeof(char*));
+                            if (nq)
+                                questions = nq;
+                            char** na = cml_realloc(answers, ncap * sizeof(char*));
+                            if (na)
+                                answers = na;
+                            int* ns = cml_realloc(answer_starts, ncap * sizeof(int));
+                            if (ns)
+                                answer_starts = ns;
+                            if (!nc || !nq || !na || !ns) {
+                                cml_free(question);
+                                cml_free(answer);
+                                cml_free(context);
+                                goto done;
+                            }
+                            cap = ncap;
                         }
                         contexts[count]      = cml_strdup(context);
                         questions[count]     = question;
@@ -919,7 +938,6 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
                         cml_free(answer);
                     }
 
-                    /* Skip to end of this qa object */
                     int depth = 1;
                     while (*qp && depth > 0) {
                         if (*qp == '{')
@@ -929,18 +947,18 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
                         else if (*qp == '"') {
                             qp++;
                             while (*qp && *qp != '"') {
-                                if (*qp == '\\')
+                                if (*qp == '\\' && qp[1])
                                     qp++;
                                 qp++;
                             }
                         }
-                        qp++;
+                        if (*qp)
+                            qp++;
                     }
                 }
             }
             cml_free(context);
 
-            /* Skip to end of this paragraph object */
             int depth = 1;
             while (*p && depth > 0) {
                 if (*p == '{')
@@ -950,26 +968,27 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
                 else if (*p == '"') {
                     p++;
                     while (*p && *p != '"') {
-                        if (*p == '\\')
+                        if (*p == '\\' && p[1])
                             p++;
                         p++;
                     }
                 }
-                p++;
+                if (*p)
+                    p++;
             }
         }
 
-        /* Skip to end of data entry */
         p = json_skip_ws(p);
         while (*p && *p != '}') {
             if (*p == '"') {
                 p++;
                 while (*p && *p != '"') {
-                    if (*p == '\\')
+                    if (*p == '\\' && p[1])
                         p++;
                     p++;
                 }
-                p++;
+                if (*p)
+                    p++;
             } else
                 p++;
         }
@@ -980,8 +999,15 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
 done:
     cml_free(buf);
 
-    if (count == 0) {
-        LOG_ERROR("[loaders] No QA pairs found in %s", json_path);
+    CMLSQuADLoader* loader = count > 0 ? cml_calloc(1, sizeof(CMLSQuADLoader)) : NULL;
+    if (!loader) {
+        if (count == 0)
+            LOG_ERROR("[loaders] No QA pairs found in %s", json_path);
+        for (int i = 0; i < count; i++) {
+            cml_free(contexts[i]);
+            cml_free(questions[i]);
+            cml_free(answers[i]);
+        }
         cml_free(contexts);
         cml_free(questions);
         cml_free(answers);
@@ -989,12 +1015,11 @@ done:
         return NULL;
     }
 
-    CMLSQuADLoader* loader = cml_calloc(1, sizeof(CMLSQuADLoader));
-    loader->contexts       = contexts;
-    loader->questions      = questions;
-    loader->answers        = answers;
-    loader->answer_starts  = answer_starts;
-    loader->num_samples    = count;
+    loader->contexts      = contexts;
+    loader->questions     = questions;
+    loader->answers       = answers;
+    loader->answer_starts = answer_starts;
+    loader->num_samples   = count;
 
     LOG_INFO("[loaders] SQuAD: %d QA pairs from %s", count, json_path);
     return loader;
@@ -1021,7 +1046,6 @@ void cml_squad_free(CMLSQuADLoader* loader) {
     cml_free(loader);
 }
 
-/* NIfTI-1 header (simplified, 348 bytes) */
 typedef struct {
     int sizeof_hdr;
     char pad1[36];
@@ -1037,10 +1061,7 @@ typedef struct {
 } NIfTI1Header;
 
 /**
- * Read a NIfTI-1 (.nii) volume into a float buffer, converting from FLOAT32, INT16,
- * UINT8, or INT32 voxel types. Writes per-axis sizes to dims_out and the rank to
- * *ndim_out. Returns a cml_malloc buffer the caller frees, or NULL on a bad header
- * or unsupported datatype.
+ * Read a NIfTI-1 volume into a float buffer and report its dims; NULL on bad header or dtype.
  * @param path (const char*)
  * @param dims_out (int*)
  * @param ndim_out (int*)
@@ -1070,15 +1091,26 @@ static float* nifti_read_volume(const char* path, int* dims_out, int* ndim_out) 
 
     size_t nvox = 1;
     for (int i = 1; i <= ndim; i++) {
+        if (hdr.dim[i] <= 0 || nvox > SIZE_MAX / sizeof(float) / (size_t)hdr.dim[i]) {
+            fclose(f);
+            return NULL;
+        }
         dims_out[i - 1] = hdr.dim[i];
         nvox *= (size_t)hdr.dim[i];
     }
     *ndim_out = ndim;
 
+    if (!(hdr.vox_offset >= 0.0f && hdr.vox_offset < 2147483647.0f)) {
+        fclose(f);
+        return NULL;
+    }
     long offset = (long)hdr.vox_offset;
     if (offset < 348)
         offset = 348;
-    fseek(f, offset, SEEK_SET);
+    if (fseek(f, offset, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
 
     float* data = cml_malloc(nvox * sizeof(float));
     if (!data) {
@@ -1086,13 +1118,13 @@ static float* nifti_read_volume(const char* path, int* dims_out, int* ndim_out) 
         return NULL;
     }
 
-    if (hdr.datatype == 16) { /* FLOAT32 */
+    if (hdr.datatype == 16) {
         if (fread(data, sizeof(float), nvox, f) != nvox) {
             cml_free(data);
             fclose(f);
             return NULL;
         }
-    } else if (hdr.datatype == 4) { /* INT16 */
+    } else if (hdr.datatype == 4) {
         short* raw = cml_malloc(nvox * sizeof(short));
         if (!raw || fread(raw, sizeof(short), nvox, f) != nvox) {
             cml_free(raw);
@@ -1103,7 +1135,7 @@ static float* nifti_read_volume(const char* path, int* dims_out, int* ndim_out) 
         for (size_t i = 0; i < nvox; i++)
             data[i] = (float)raw[i];
         cml_free(raw);
-    } else if (hdr.datatype == 2) { /* UINT8 */
+    } else if (hdr.datatype == 2) {
         unsigned char* raw = cml_malloc(nvox);
         if (!raw || fread(raw, 1, nvox, f) != nvox) {
             cml_free(raw);
@@ -1114,7 +1146,7 @@ static float* nifti_read_volume(const char* path, int* dims_out, int* ndim_out) 
         for (size_t i = 0; i < nvox; i++)
             data[i] = (float)raw[i];
         cml_free(raw);
-    } else if (hdr.datatype == 8) { /* INT32 */
+    } else if (hdr.datatype == 8) {
         int* raw = cml_malloc(nvox * sizeof(int));
         if (!raw || fread(raw, sizeof(int), nvox, f) != nvox) {
             cml_free(raw);
@@ -1158,7 +1190,7 @@ CMLKiTS19Loader* cml_kits19_open(const char* data_dir) {
     int cap = 256, count = 0;
     char** dirs = cml_malloc(cap * sizeof(char*));
 
-    DIR* d = opendir(data_dir);
+    DIR* d = dirs ? opendir(data_dir) : NULL;
     if (!d) {
         cml_free(dirs);
         return NULL;
@@ -1173,8 +1205,11 @@ CMLKiTS19Loader* cml_kits19_open(const char* data_dir) {
         if (!is_directory(full))
             continue;
         if (count >= cap) {
+            char** tmp = cml_realloc(dirs, cap * 2 * sizeof(char*));
+            if (!tmp)
+                break;
+            dirs = tmp;
             cap *= 2;
-            dirs = cml_realloc(dirs, cap * sizeof(char*));
         }
         dirs[count++] = cml_strdup(full);
     }
@@ -1211,9 +1246,7 @@ void cml_kits19_free(CMLKiTS19Loader* loader) {
 }
 
 /**
- * Load one KiTS19 case's imaging.nii and segmentation.nii into newly created tensors
- * (*volume, *segmentation). Returns 0 on success, -1 on bad arguments or a read
- * failure.
+ * Load one KiTS19 case's volume and segmentation tensors; return 0 or -1.
  * @param loader (CMLKiTS19Loader*)
  * @param case_idx (int)
  * @param volume (Tensor**)
@@ -1273,9 +1306,7 @@ static int is_text_file(const char* name) {
 }
 
 /**
- * Open an OpenImages dataset, indexing image files by their extension-stripped IDs and
- * stashing the images directory and annotations CSV path for later lookup. Returns
- * NULL if no images are found; caller frees via cml_openimages_free.
+ * Open an OpenImages dataset by indexing its image files; NULL if none are found.
  * @param images_dir (const char*)
  * @param annotations_csv (const char*)
  * @return (CMLOpenImagesLoader*)
@@ -1297,7 +1328,6 @@ CMLOpenImagesLoader* cml_openimages_open(const char* images_dir, const char* ann
         const char* base = strrchr(files[i], '/');
         base             = base ? base + 1 : files[i];
         const char* dot  = strrchr(base, '.');
-        /* keep allocator family consistent: always use cml_* so cml_openimages_free is safe */
         if (dot) {
             size_t n = (size_t)(dot - base);
             ids[i]   = cml_malloc(n + 1);
@@ -1339,9 +1369,7 @@ void cml_openimages_free(CMLOpenImagesLoader* loader) {
 }
 
 /**
- * Open a Wikipedia dump directory, indexing its text article files and summing their
- * total byte size. Returns NULL if no text files are found; caller frees via
- * cml_wikipedia_free.
+ * Open a Wikipedia dump directory by indexing its text files; NULL if none are found.
  * @param dump_dir (const char*)
  * @return (CMLWikipediaLoader*)
  */
@@ -1389,9 +1417,7 @@ void cml_wikipedia_free(CMLWikipediaLoader* loader) {
 }
 
 /**
- * Read up to buf_size-1 bytes of an article into buf, NUL-terminating it and writing
- * the byte count to *bytes_read. Returns 0 on success, -1 on bad arguments or if the
- * file cannot be opened.
+ * Read up to buf_size-1 bytes of an article into buf; return 0 or -1.
  * @param loader (CMLWikipediaLoader*)
  * @param article_idx (int)
  * @param buf (char*)
