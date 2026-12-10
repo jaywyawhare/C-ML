@@ -3,6 +3,7 @@
 #include "optim.h"
 #include "tensor/tensor.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,9 +14,6 @@
 #define CML_CKPT_MAGIC "CKP\0"
 #define CML_MODEL_VERSION 1
 
-/* Sanity caps for file-supplied counts: every length/rank/count below comes
- * straight off disk, so each read is bounded before it drives an allocation
- * or a loop. */
 #define CML_IO_MAX_NAME_LEN 4096
 #define CML_IO_MAX_NDIM 16
 #define CML_IO_MAX_PARAMS (1 << 20)
@@ -50,8 +48,6 @@ static bool io_read(FILE* f, void* buf, size_t n) {
  * @return (bool)
  */
 static bool io_skip(FILE* f, uint64_t n) {
-    /* Bounded skip: refuse to seek past what could plausibly be in the file
-     * (a corrupt size field would otherwise "skip" into next century). */
     long cur = ftell(f);
     if (cur < 0)
         return false;
@@ -73,18 +69,36 @@ static bool io_skip(FILE* f, uint64_t n) {
  * @return (bool)
  */
 static bool write_model_params(FILE* f, Module* model) {
-    int32_t num_params = model->num_parameters;
+    int32_t num_params = 0;
+    for (int i = 0; i < model->num_parameters; i++)
+        if (model->parameters[i] && model->parameters[i]->tensor)
+            num_params++;
+    for (int i = 0; i < model->num_buffers; i++)
+        if (model->buffers[i])
+            num_params++;
     if (!io_write(f, &num_params, sizeof(num_params)))
         return false;
 
-    for (int i = 0; i < model->num_parameters; i++) {
-        Parameter* param = model->parameters[i];
-        if (!param || !param->tensor)
-            continue;
+    int total = model->num_parameters + model->num_buffers;
+    for (int i = 0; i < total; i++) {
+        Tensor* t;
+        const char* name;
+        if (i < model->num_parameters) {
+            Parameter* param = model->parameters[i];
+            if (!param || !param->tensor)
+                continue;
+            t    = param->tensor;
+            name = param->name ? param->name : "";
+        } else {
+            int b = i - model->num_parameters;
+            if (!model->buffers[b])
+                continue;
+            t    = model->buffers[b];
+            name = (model->buffer_names && model->buffer_names[b]) ? model->buffer_names[b] : "";
+        }
 
-        Tensor* t = param->tensor;
-        tensor_ensure_executed(t);
-        const char* name   = param->name ? param->name : "";
+        if (tensor_ensure_executed(t) != 0)
+            return false;
         int32_t name_len   = (int32_t)strlen(name);
         int32_t dtype      = (int32_t)t->dtype;
         int32_t ndim       = t->ndim;
@@ -101,7 +115,7 @@ static bool write_model_params(FILE* f, Module* model) {
         if (!io_write(f, &data_size, sizeof(data_size)))
             return false;
         void* data = tensor_data_ptr(t);
-        if (data && !io_write(f, data, (size_t)data_size))
+        if (data_size > 0 && (!data || !io_write(f, data, (size_t)data_size)))
             return false;
     }
     return true;
@@ -117,19 +131,15 @@ int model_save(Module* model, const char* filepath) {
     if (!model || !filepath)
         return -1;
 
-    FILE* f = fopen(filepath, "wb");
-    if (!f) {
-        LOG_ERROR("Failed to open file for writing: %s", filepath);
+    FILE* f = cml_atomic_open(filepath);
+    if (!f)
         return -1;
-    }
-    bool ok          = io_write(f, "CML", 4); // magic (includes null terminator)
+    bool ok          = io_write(f, "CML", 4);
     uint32_t version = CML_MODEL_VERSION;
     ok               = ok && io_write(f, &version, sizeof(version));
     ok               = ok && write_model_params(f, model);
 
-    if (fclose(f) != 0)
-        ok = false;
-    if (!ok) {
+    if (cml_atomic_commit(f, filepath, ok) != 0) {
         LOG_ERROR("Failed to write model file: %s", filepath);
         return -1;
     }
@@ -137,9 +147,7 @@ int model_save(Module* model, const char* filepath) {
 }
 
 /**
- * Read one serialized parameter's header -- length-prefixed name, dtype and
- * rank -- returning the freshly allocated name, or NULL on malformed input or
- * allocation failure.
+ * Read a parameter header (name, dtype, rank); returns the allocated name or NULL on error.
  * @param f (FILE*)
  * @param dtype (int32_t*)
  * @param ndim (int32_t*)
@@ -160,6 +168,36 @@ static char* read_param_header(FILE* f, int32_t* dtype, int32_t* ndim) {
     }
     name[name_len] = '\0';
     return name;
+}
+
+/**
+ * Resolve a stored record name to the model's parameter or buffer tensor, or NULL if absent.
+ * @param model Module*
+ * @param name const char*
+ * @return Tensor*
+ */
+static Tensor* find_named_tensor(Module* model, const char* name) {
+    Parameter* param = module_get_parameter(model, name);
+    if (param && param->tensor)
+        return param->tensor;
+    return module_get_buffer(model, name);
+}
+
+/**
+ * True if a stored record's dtype and shape match the destination tensor exactly.
+ * @param t Tensor*
+ * @param dtype int32_t
+ * @param ndim int32_t
+ * @param dims const int32_t*
+ * @return bool
+ */
+static bool record_matches(Tensor* t, int32_t dtype, int32_t ndim, const int32_t* dims) {
+    if ((int32_t)t->dtype != dtype || t->ndim != ndim)
+        return false;
+    for (int d = 0; d < ndim; d++)
+        if (t->shape[d] != dims[d])
+            return false;
+    return true;
 }
 
 /**
@@ -209,11 +247,9 @@ int model_load(Module* model, const char* filepath) {
             return -1;
         }
 
-        /* Shapes are matched by parameter name, so the stored dims are read
-         * only to advance the stream (bounded by read_param_header). */
+        int32_t dims[CML_IO_MAX_NDIM];
         for (int d = 0; d < ndim; d++) {
-            int32_t dim;
-            if (!io_read(f, &dim, sizeof(dim))) {
+            if (!io_read(f, &dims[d], sizeof(dims[d]))) {
                 cml_free(name);
                 LOG_ERROR("Corrupt model file: truncated shape");
                 fclose(f);
@@ -229,16 +265,22 @@ int model_load(Module* model, const char* filepath) {
             return -1;
         }
 
-        Parameter* param = module_get_parameter(model, name);
-        bool consumed    = false;
-        if (param && param->tensor) {
-            tensor_ensure_executed(param->tensor);
-            void* data           = tensor_data_ptr(param->tensor);
-            size_t expected_size = param->tensor->numel * cml_dtype_size(param->tensor->dtype);
-            if (data && expected_size == (size_t)data_size && io_read(f, data, (size_t)data_size)) {
+        Tensor* dst   = find_named_tensor(model, name);
+        bool consumed = false;
+        if (dst) {
+            tensor_ensure_executed(dst);
+            void* data           = tensor_data_ptr(dst);
+            size_t expected_size = dst->numel * cml_dtype_size(dst->dtype);
+            if (data && expected_size == (size_t)data_size &&
+                record_matches(dst, dtype, ndim, dims)) {
+                if (!io_read(f, data, (size_t)data_size)) {
+                    LOG_ERROR("Corrupt model file: truncated parameter '%s' data", name);
+                    cml_free(name);
+                    fclose(f);
+                    return -1;
+                }
                 consumed = true;
             } else {
-                /* Size mismatch or unreadable tensor: skip the payload. */
                 consumed = io_skip(f, data_size);
                 if (consumed)
                     LOG_WARNING("Parameter '%s' size mismatch, skipping", name);
@@ -263,9 +305,7 @@ int model_load(Module* model, const char* filepath) {
 }
 
 /**
- * Save a training checkpoint: model params plus epoch, loss and (if given) the
- * optimizer's per-group hyperparameters and moment buffers, so training resumes
- * on the same trajectory.
+ * Save model params, epoch, loss and optional optimizer state to a checkpoint file.
  * @param model (Module*)
  * @param optimizer (Optimizer*)
  * @param epoch (int)
@@ -278,11 +318,9 @@ int model_save_checkpoint(Module* model, Optimizer* optimizer, int epoch, float 
     if (!model || !filepath)
         return -1;
 
-    FILE* f = fopen(filepath, "wb");
-    if (!f) {
-        LOG_ERROR("Failed to open checkpoint file: %s", filepath);
+    FILE* f = cml_atomic_open(filepath);
+    if (!f)
         return -1;
-    }
     bool ok          = io_write(f, "CKP", 4);
     uint32_t version = CML_MODEL_VERSION;
     ok               = ok && io_write(f, &version, sizeof(version));
@@ -302,15 +340,11 @@ int model_save_checkpoint(Module* model, Optimizer* optimizer, int epoch, float 
             ok                = io_write(f, &g->lr, sizeof(g->lr)) &&
                  io_write(f, &g->step_count, sizeof(g->step_count));
         }
-        /* Per-parameter moments (Adam m/v, momentum buffers, ...) so resuming
-         * matches the pre-checkpoint optimization trajectory. */
         if (ok)
-            optimizer_state_save(optimizer, f);
+            ok = optimizer_state_save(optimizer, f) == 0;
     }
 
-    if (fclose(f) != 0)
-        ok = false;
-    if (!ok) {
+    if (cml_atomic_commit(f, filepath, ok) != 0) {
         LOG_ERROR("Failed to write checkpoint file: %s", filepath);
         return -1;
     }
@@ -380,9 +414,9 @@ int model_load_checkpoint(Module* model, Optimizer* optimizer, int* epoch, float
             fclose(f);
             return -1;
         }
+        int32_t dims[CML_IO_MAX_NDIM];
         for (int d = 0; d < ndim; d++) {
-            int32_t dim;
-            if (!io_read(f, &dim, sizeof(dim))) {
+            if (!io_read(f, &dims[d], sizeof(dims[d]))) {
                 cml_free(name);
                 LOG_ERROR("Corrupt checkpoint: truncated shape");
                 fclose(f);
@@ -398,29 +432,29 @@ int model_load_checkpoint(Module* model, Optimizer* optimizer, int* epoch, float
             return -1;
         }
 
-        Parameter* param = module_get_parameter(model, name);
-        if (param && param->tensor) {
-            tensor_ensure_executed(param->tensor);
-            void* data      = tensor_data_ptr(param->tensor);
-            size_t expected = param->tensor->numel * cml_dtype_size(param->tensor->dtype);
-            if (data && expected == (size_t)data_size) {
+        Tensor* dst = find_named_tensor(model, name);
+        if (dst) {
+            tensor_ensure_executed(dst);
+            void* data      = tensor_data_ptr(dst);
+            size_t expected = dst->numel * cml_dtype_size(dst->dtype);
+            if (data && expected == (size_t)data_size && record_matches(dst, dtype, ndim, dims)) {
                 if (!io_read(f, data, (size_t)data_size)) {
-                    cml_free(name);
                     LOG_ERROR("Corrupt checkpoint: truncated parameter '%s' data", name);
+                    cml_free(name);
                     fclose(f);
                     return -1;
                 }
             } else if (!io_skip(f, data_size)) {
-                cml_free(name);
                 LOG_ERROR("Corrupt checkpoint: parameter '%s' extends past end of file", name);
+                cml_free(name);
                 fclose(f);
                 return -1;
             }
         } else if (!io_skip(f, data_size)) {
-            cml_free(name);
             LOG_ERROR("Corrupt checkpoint: unknown parameter '%s' extends past end of "
                       "file",
                       name);
+            cml_free(name);
             fclose(f);
             return -1;
         }

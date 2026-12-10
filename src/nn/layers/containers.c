@@ -15,7 +15,7 @@
  */
 static Tensor* module_list_forward(Module* module, Tensor* input) {
     (void)module;
-    return input; /* ModuleList doesn't define forward - user iterates */
+    return input;
 }
 
 /**
@@ -69,6 +69,25 @@ ModuleList* nn_module_list(void) {
 }
 
 /**
+ * Re-export a child's state buffers on a container under "<prefix>.<module>.<buffer>".
+ * @param container Module*
+ * @param module Module*
+ * @param prefix const char*
+ * @return void
+ */
+static void container_adopt_buffers(Module* container, Module* module, const char* prefix) {
+    for (int i = 0; i < module->num_buffers; i++) {
+        if (!module->buffers[i])
+            continue;
+        char name[256];
+        snprintf(name, sizeof(name), "%s.%s.%s", prefix, module->name,
+                 (module->buffer_names && module->buffer_names[i]) ? module->buffer_names[i]
+                                                                   : "buf");
+        module_add_buffer(container, module->buffers[i], name);
+    }
+}
+
+/**
  * Re-export `module`'s parameters on `list` under "<index>.<module>.<param>"
  * names, aliasing rather than copying the tensors.
  * @param list (ModuleList*)
@@ -96,6 +115,43 @@ static void module_list_adopt_params(ModuleList* list, Module* module, int index
 
     if (params)
         cml_free(params);
+
+    char prefix[32];
+    snprintf(prefix, sizeof(prefix), "%d", index);
+    container_adopt_buffers((Module*)list, module, prefix);
+}
+
+/**
+ * Drop every parameter alias a container holds so it can re-adopt its children.
+ * @param container Module*
+ * @return void
+ */
+static void container_clear_params(Module* container) {
+    for (int i = 0; i < container->num_parameters; i++) {
+        Parameter* p = container->parameters[i];
+        if (!p)
+            continue;
+        cml_free(p->name);
+        tensor_free(p->tensor);
+        cml_free(p);
+        container->parameters[i] = NULL;
+    }
+    container->num_parameters = 0;
+    for (int i = 0; i < container->num_buffers; i++)
+        cml_free(container->buffer_names[i]);
+    container->num_buffers = 0;
+}
+
+/**
+ * Re-adopt all children of a ModuleList so parameter names match the current indices.
+ * @param list ModuleList*
+ * @return void
+ */
+static void module_list_rebuild_params(ModuleList* list) {
+    container_clear_params((Module*)list);
+    for (int i = 0; i < list->num_modules; i++)
+        if (list->modules[i])
+            module_list_adopt_params(list, list->modules[i], i);
 }
 
 /**
@@ -118,7 +174,6 @@ int module_list_append(ModuleList* list, Module* module) {
         list->capacity = new_cap;
     }
 
-    /* Transfer ownership: the list is now responsible for freeing this child. */
     extern void cml_untrack_module(Module*);
     cml_untrack_module(module);
 
@@ -142,7 +197,6 @@ int module_list_insert(ModuleList* list, int index, Module* module) {
     if (!list || !module || index < 0 || index > list->num_modules)
         return -1;
 
-    /* Ensure capacity */
     if (list->num_modules >= list->capacity) {
         int new_cap       = list->capacity == 0 ? 8 : list->capacity * 2;
         Module** new_mods = cml_realloc(list->modules, (size_t)new_cap * sizeof(Module*));
@@ -152,17 +206,15 @@ int module_list_insert(ModuleList* list, int index, Module* module) {
         list->capacity = new_cap;
     }
 
-    /* Transfer ownership: the list is now responsible for freeing this child. */
     extern void cml_untrack_module(Module*);
     cml_untrack_module(module);
 
-    /* Shift right */
     for (int i = list->num_modules; i > index; i--) {
         list->modules[i] = list->modules[i - 1];
     }
     list->modules[index] = module;
     list->num_modules++;
-    module_list_adopt_params(list, module, index);
+    module_list_rebuild_params(list);
 
     return 0;
 }
@@ -190,11 +242,11 @@ int module_list_remove(ModuleList* list, int index) {
     if (!list || index < 0 || index >= list->num_modules)
         return -1;
 
-    /* Shift left (don't free the module - caller's responsibility) */
     for (int i = index; i < list->num_modules - 1; i++) {
         list->modules[i] = list->modules[i + 1];
     }
     list->num_modules--;
+    module_list_rebuild_params(list);
     return 0;
 }
 
@@ -213,7 +265,7 @@ int module_list_length(ModuleList* list) { return list ? list->num_modules : 0; 
  */
 static Tensor* module_dict_forward(Module* module, Tensor* input) {
     (void)module;
-    return input; /* ModuleDict doesn't define forward - user looks up by key */
+    return input;
 }
 
 /**
@@ -267,6 +319,9 @@ ModuleDict* nn_module_dict(void) {
     return dict;
 }
 
+static void module_dict_adopt_params(ModuleDict* dict, const char* key, Module* module);
+static void module_dict_rebuild_params(ModuleDict* dict);
+
 /**
  * Add a module under key, taking ownership and adopting its parameters; an existing key is
  * replaced (old module freed). Returns -1 on NULL args or allocation failure.
@@ -279,14 +334,15 @@ int module_dict_add(ModuleDict* dict, const char* key, Module* module) {
     if (!dict || !key || !module)
         return -1;
 
-    /* Transfer ownership: the dict is now responsible for freeing this child. */
     extern void cml_untrack_module(Module*);
     cml_untrack_module(module);
 
     for (int i = 0; i < dict->num_entries; i++) {
         if (strcmp(dict->entries[i].key, key) == 0) {
-            module_free(dict->entries[i].module);
+            Module* old             = dict->entries[i].module;
             dict->entries[i].module = module;
+            module_dict_rebuild_params(dict);
+            module_free(old);
             return 0;
         }
     }
@@ -305,6 +361,19 @@ int module_dict_add(ModuleDict* dict, const char* key, Module* module) {
     if (!dict->entries[dict->num_entries].key)
         return -1;
     dict->num_entries++;
+    module_dict_adopt_params(dict, key, module);
+
+    return 0;
+}
+
+/**
+ * Re-export a ModuleDict child's parameters under "<key>.<module>.<param>", aliasing tensors.
+ * @param dict ModuleDict*
+ * @param key const char*
+ * @param module Module*
+ * @return void
+ */
+static void module_dict_adopt_params(ModuleDict* dict, const char* key, Module* module) {
     Parameter** params = NULL;
     int num_params     = 0;
     if (module_collect_parameters(module, &params, &num_params, true) == 0) {
@@ -323,8 +392,19 @@ int module_dict_add(ModuleDict* dict, const char* key, Module* module) {
         if (params)
             cml_free(params);
     }
+    container_adopt_buffers((Module*)dict, module, key);
+}
 
-    return 0;
+/**
+ * Re-adopt all children of a ModuleDict after an entry was replaced or removed.
+ * @param dict ModuleDict*
+ * @return void
+ */
+static void module_dict_rebuild_params(ModuleDict* dict) {
+    container_clear_params((Module*)dict);
+    for (int i = 0; i < dict->num_entries; i++)
+        if (dict->entries[i].module)
+            module_dict_adopt_params(dict, dict->entries[i].key, dict->entries[i].module);
 }
 
 /**
@@ -358,11 +438,11 @@ int module_dict_remove(ModuleDict* dict, const char* key) {
     for (int i = 0; i < dict->num_entries; i++) {
         if (strcmp(dict->entries[i].key, key) == 0) {
             cml_free(dict->entries[i].key);
-            /* Don't free module - caller's responsibility */
             for (int j = i; j < dict->num_entries - 1; j++) {
                 dict->entries[j] = dict->entries[j + 1];
             }
             dict->num_entries--;
+            module_dict_rebuild_params(dict);
             return 0;
         }
     }

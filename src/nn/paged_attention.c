@@ -66,7 +66,6 @@ CMLPagedKVCache* cml_paged_kv_cache_create(int max_blocks, int max_sequences, in
         cache->blocks[i].value_data = (float*)cml_calloc(buf_floats, sizeof(float));
         if (!cache->blocks[i].key_data || !cache->blocks[i].value_data) {
             LOG_ERROR("cml_paged_kv_cache_create: block %d data allocation failed", i);
-            /* Clean up already-allocated blocks */
             for (int j = 0; j <= i; j++) {
                 cml_free(cache->blocks[j].key_data);
                 cml_free(cache->blocks[j].value_data);
@@ -91,7 +90,6 @@ CMLPagedKVCache* cml_paged_kv_cache_create(int max_blocks, int max_sequences, in
         cml_free(cache);
         return NULL;
     }
-    /* Push all block IDs onto the free list (top of stack = last element) */
     for (int i = 0; i < max_blocks; i++) {
         cache->free_list[i] = i;
     }
@@ -108,7 +106,6 @@ CMLPagedKVCache* cml_paged_kv_cache_create(int max_blocks, int max_sequences, in
         cml_free(cache);
         return NULL;
     }
-    /* Mark all sequence slots as unused (block_ids == NULL) */
     cache->num_sequences = 0;
 
     cache->total_allocated = 0;
@@ -130,7 +127,6 @@ void cml_paged_kv_cache_free(CMLPagedKVCache* cache) {
     if (!cache)
         return;
 
-    /* Free all sequence block tables */
     if (cache->sequences) {
         for (int i = 0; i < cache->max_sequences; i++) {
             cml_free(cache->sequences[i].block_ids);
@@ -138,7 +134,6 @@ void cml_paged_kv_cache_free(CMLPagedKVCache* cache) {
         cml_free(cache->sequences);
     }
 
-    /* Free block data */
     if (cache->blocks) {
         for (int i = 0; i < cache->num_blocks; i++) {
             cml_free(cache->blocks[i].key_data);
@@ -166,12 +161,10 @@ int cml_paged_cache_alloc_block(CMLPagedKVCache* cache) {
         return -1;
     }
 
-    /* Pop from top of stack */
     int block_id      = cache->free_list[--cache->free_count];
     CMLPageBlock* blk = &cache->blocks[block_id];
     blk->in_use       = true;
     blk->num_tokens   = 0;
-    /* Zero the buffers for a clean slate */
     memset(blk->key_data, 0, block_buf_size(cache) * sizeof(float));
     memset(blk->value_data, 0, block_buf_size(cache) * sizeof(float));
 
@@ -202,7 +195,6 @@ void cml_paged_cache_free_block(CMLPagedKVCache* cache, int block_id) {
     cache->blocks[block_id].in_use     = false;
     cache->blocks[block_id].num_tokens = 0;
 
-    /* Push back onto free list */
     cache->free_list[cache->free_count++] = block_id;
     cache->total_freed++;
 }
@@ -218,7 +210,6 @@ int cml_paged_cache_init_sequence(CMLPagedKVCache* cache) {
         return -1;
     }
 
-    /* Find a free slot (block_ids == NULL means unused) */
     int seq_id = -1;
     for (int i = 0; i < cache->max_sequences; i++) {
         if (cache->sequences[i].block_ids == NULL) {
@@ -234,7 +225,6 @@ int cml_paged_cache_init_sequence(CMLPagedKVCache* cache) {
         return -1;
     }
 
-    /* Allocate an initial block table with room for a few block IDs */
     int initial_capacity = 8;
     CMLBlockTable* bt    = &cache->sequences[seq_id];
     bt->block_ids        = (int*)cml_malloc((size_t)initial_capacity * sizeof(int));
@@ -273,7 +263,6 @@ void cml_paged_cache_free_sequence(CMLPagedKVCache* cache, int seq_id) {
         return;
     }
 
-    /* Return all blocks to the free pool */
     for (int i = 0; i < bt->num_blocks; i++) {
         cml_paged_cache_free_block(cache, bt->block_ids[i]);
     }
@@ -311,7 +300,6 @@ int cml_paged_cache_append(CMLPagedKVCache* cache, int seq_id, const float* key,
         return -1;
     }
 
-    /* Determine if we need a new block */
     bool need_new_block = (bt->num_blocks == 0);
     if (!need_new_block) {
         int tail_block_id = bt->block_ids[bt->num_blocks - 1];
@@ -327,7 +315,6 @@ int cml_paged_cache_append(CMLPagedKVCache* cache, int seq_id, const float* key,
             return -1;
         }
 
-        /* Grow block table if needed */
         if (bt->num_blocks >= bt->capacity) {
             int new_cap  = bt->capacity * 2;
             int* new_ids = (int*)cml_realloc(bt->block_ids, (size_t)new_cap * sizeof(int));
@@ -343,7 +330,6 @@ int cml_paged_cache_append(CMLPagedKVCache* cache, int seq_id, const float* key,
         bt->block_ids[bt->num_blocks++] = new_bid;
     }
 
-    /* Write token KV into the tail block */
     int tail_bid      = bt->block_ids[bt->num_blocks - 1];
     CMLPageBlock* blk = &cache->blocks[tail_bid];
     size_t kv_floats  = token_kv_size(cache);
@@ -358,9 +344,7 @@ int cml_paged_cache_append(CMLPagedKVCache* cache, int seq_id, const float* key,
 }
 
 /**
- * Core attention over one cache sequence, writing one batch row of output.
- * q_row points at this row's [seq_q, num_heads*head_dim] slice; out_row is the
- * matching output slice. Returns 0 on success.
+ * Paged GQA attention over one cache sequence, writing one batch row of output.
  * @param cache (CMLPagedKVCache*)
  * @param bt (CMLBlockTable*)
  * @param q_row (const float*)
@@ -386,22 +370,19 @@ static int paged_gqa_forward_seq(CMLPagedKVCache* cache, CMLBlockTable* bt, cons
     if (scale <= 0.0f)
         scale = 1.0f / sqrtf((float)head_dim);
 
-    /* Scratch for attention scores: [seq_q, kv_len] */
     float* scores = (float*)cml_malloc((size_t)seq_q * kv_len * sizeof(float));
     if (!scores) {
         LOG_ERROR("paged attention: scores allocation failed");
         return -1;
     }
 
-    size_t kv_stride = (size_t)num_kv_heads * head_dim; /* floats per token in a block */
+    size_t kv_stride = (size_t)num_kv_heads * head_dim;
 
-    /* For each query head */
     for (int h = 0; h < num_heads; h++) {
         int kv_h = h / groups;
 
-        /* Compute attention scores by iterating over paged blocks */
         for (int sq = 0; sq < seq_q; sq++) {
-            int token_idx = 0; /* running KV position across blocks */
+            int token_idx = 0;
             for (int bi = 0; bi < bt->num_blocks; bi++) {
                 int bid           = bt->block_ids[bi];
                 CMLPageBlock* blk = &cache->blocks[bid];
@@ -419,12 +400,8 @@ static int paged_gqa_forward_seq(CMLPagedKVCache* cache, CMLBlockTable* bt, cons
             }
         }
 
-        /* Apply causal mask */
         if (config->causal) {
             for (int sq = 0; sq < seq_q; sq++) {
-                /* In decode mode the query position is typically at the end of
-                   the KV sequence.  Map query position sq to its absolute
-                   position: kv_len - seq_q + sq  (last seq_q positions). */
                 int abs_pos = kv_len - seq_q + sq;
                 for (int sk = 0; sk < kv_len; sk++) {
                     if (sk > abs_pos) {
@@ -434,10 +411,8 @@ static int paged_gqa_forward_seq(CMLPagedKVCache* cache, CMLBlockTable* bt, cons
             }
         }
 
-        /* Softmax over kv_len */
         cml_softmax_rows_inplace(scores, seq_q, kv_len);
 
-        /* Weighted sum: gather V from paged blocks */
         for (int sq = 0; sq < seq_q; sq++) {
             int token_idx = 0;
             for (int bi = 0; bi < bt->num_blocks; bi++) {
@@ -509,8 +484,12 @@ static Tensor* paged_gqa_forward_impl(CMLPagedKVCache* cache, const int* seq_ids
 
     int batch = Q->shape[0];
     int seq_q = Q->shape[1];
+    if (Q->shape[2] != num_heads * head_dim) {
+        LOG_ERROR("cml_paged_gqa_forward: Q last dim %d != num_heads*head_dim %d", Q->shape[2],
+                  num_heads * head_dim);
+        return NULL;
+    }
 
-    /* Validate every sequence up-front so a bad id fails before any work. */
     for (int b = 0; b < batch; b++) {
         if (seq_ids[b] < 0 || seq_ids[b] >= cache->max_sequences ||
             !cache->sequences[seq_ids[b]].block_ids) {
@@ -543,7 +522,6 @@ static Tensor* paged_gqa_forward_impl(CMLPagedKVCache* cache, const int* seq_ids
         }
     }
 
-    /* Wrap output into a tensor [batch, seq_q, num_heads * head_dim] */
     int out_shape[]      = {batch, seq_q, num_heads * head_dim};
     TensorConfig out_cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -592,7 +570,6 @@ Tensor* cml_paged_gqa_forward(CMLPagedKVCache* cache, int seq_id, Tensor* Q,
         return NULL;
     }
 
-    /* Single-sequence API: every batch row attends to the same sequence. */
     int batch = Q ? Q->ndim == 3 ? Q->shape[0] : 0 : 0;
     int* ids  = (int*)cml_malloc((size_t)(batch > 0 ? batch : 1) * sizeof(int));
     if (!ids)

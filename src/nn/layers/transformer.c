@@ -5,6 +5,7 @@
 #include "tensor/tensor.h"
 #include "ops/uops.h"
 #include "core/logging.h"
+#include "autograd/autograd.h"
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
@@ -66,6 +67,29 @@ static Tensor* apply_layernorm(Tensor* x, Tensor* weight, Tensor* bias, float ep
 }
 
 /**
+ * Re-export a child module's parameters on parent under "<prefix>.<name>", aliasing the tensors.
+ * @param parent Module*
+ * @param child Module*
+ * @param prefix const char*
+ * @return int
+ */
+static int adopt_submodule_params(Module* parent, Module* child, const char* prefix) {
+    for (int i = 0; i < child->num_parameters; i++) {
+        Parameter* p = child->parameters[i];
+        if (!p || !p->tensor)
+            continue;
+        char pname[256];
+        snprintf(pname, sizeof(pname), "%s.%s", prefix, p->name ? p->name : "unnamed");
+        nn_tensor_param_alias(p->tensor);
+        if (module_add_parameter(parent, p->tensor, pname, p->requires_grad) != 0) {
+            p->tensor->ref_count--;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/**
  * Module-interface forward: self-attention with query=key=value=input and no mask.
  * @param module (Module*)
  * @param input (Tensor*)
@@ -100,7 +124,7 @@ static void mha_free(Module* module) {
  */
 MultiHeadAttention* nn_multihead_attention(int embed_dim, int num_heads, float dropout, DType dtype,
                                            DeviceType device) {
-    if (embed_dim % num_heads != 0) {
+    if (num_heads <= 0 || embed_dim <= 0 || embed_dim % num_heads != 0) {
         LOG_ERROR("embed_dim (%d) must be divisible by num_heads (%d)", embed_dim, num_heads);
         return NULL;
     }
@@ -175,10 +199,36 @@ MultiHeadAttention* nn_multihead_attention(int embed_dim, int num_heads, float d
 }
 
 /**
- * Core attention: project Q/K/V, split into heads, run scaled dot-product attention (optionally
- * masked/biased), then recombine and apply the output projection. Takes the flash-attention path
- * for long sequences when enabled and no bias is given. Expects 3D [batch, seq, embed_dim] inputs;
- * NULL on NULL args or rank mismatch.
+ * [seq_q, seq_k] causal mask, nonzero where key j is after query i (bottom-right aligned).
+ * @param seq_q (int)
+ * @param seq_k (int)
+ * @return (Tensor*)
+ */
+Tensor* nn_causal_mask(int seq_q, int seq_k) {
+    if (seq_q <= 0 || seq_k <= 0)
+        return NULL;
+    int shape[2]     = {seq_q, seq_k};
+    TensorConfig cfg = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* mask = tensor_empty(shape, 2, &cfg);
+    if (!mask)
+        return NULL;
+    float* data = (float*)tensor_data_ptr(mask);
+    if (!data) {
+        tensor_free(mask);
+        return NULL;
+    }
+    int q_off = seq_k > seq_q ? seq_k - seq_q : 0;
+    for (int i = 0; i < seq_q; i++)
+        for (int j = 0; j < seq_k; j++)
+            data[(size_t)i * seq_k + j] = j > i + q_off ? 1.0f : 0.0f;
+    mask->is_executed = true;
+    return mask;
+}
+
+/**
+ * Multi-head attention: project Q/K/V, run flash or SDPA attention per head, recombine and project
+ * out.
  * @param mha (MultiHeadAttention*)
  * @param query (Tensor*)
  * @param key (Tensor*)
@@ -205,15 +255,17 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
     int num_heads = mha->num_heads;
     int head_dim  = mha->head_dim;
 
-    /* Flash path has no attention-bias hook; fall through to standard SDPA
-     * whenever a bias is supplied. */
-    if (mha->use_flash && seq_q >= 512 && !attn_bias) {
-        Tensor* Q = uop_linear(query, mha->W_q->tensor, mha->b_q->tensor);
-        Tensor* K = uop_linear(key, mha->W_k->tensor, mha->b_k->tensor);
-        Tensor* V = uop_linear(value, mha->W_v->tensor, mha->b_v->tensor);
-        if (!Q || !K || !V)
-            return NULL;
+    Tensor* Q = uop_linear(query, mha->W_q->tensor, mha->b_q->tensor);
+    Tensor* K = uop_linear(key, mha->W_k->tensor, mha->b_k->tensor);
+    Tensor* V = uop_linear(value, mha->W_v->tensor, mha->b_v->tensor);
+    if (!Q || !K || !V)
+        return NULL;
 
+    bool track_grad =
+        autograd_is_grad_enabled() &&
+        (tensor_requires_grad(Q) || tensor_requires_grad(K) || tensor_requires_grad(V));
+
+    if (mha->use_flash && seq_q >= 512 && !attn_bias && !mask && !track_grad) {
         CMLGQAConfig gqa_cfg = {
             .num_heads    = num_heads,
             .num_kv_heads = num_heads,
@@ -234,14 +286,12 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
         return uop_linear(attn, mha->W_o->tensor, mha->b_o->tensor);
     }
 
-    /* Linear projections: [B, S, E] */
-    Tensor* Q = uop_linear(query, mha->W_q->tensor, mha->b_q->tensor);
-    Tensor* K = uop_linear(key, mha->W_k->tensor, mha->b_k->tensor);
-    Tensor* V = uop_linear(value, mha->W_v->tensor, mha->b_v->tensor);
-    if (!Q || !K || !V)
-        return NULL;
+    if (!mask && mha->flash_causal) {
+        mask = nn_causal_mask(seq_q, seq_k);
+        if (!mask)
+            return NULL;
+    }
 
-    /* Reshape [B, S, E] -> [B, S, H, D] -> permute -> [B, H, S, D] */
     int q_shape4[]    = {batch, seq_q, num_heads, head_dim};
     ReshapeParams qrp = {.new_shape = q_shape4, .new_ndim = 4};
     int k_shape4[]    = {batch, seq_k, num_heads, head_dim};
@@ -263,13 +313,11 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
     if (!Q_h || !K_h || !V_h)
         return NULL;
 
-    /* Scaled dot-product attention: [B, H, S_q, D] */
     Tensor* attn_out = uop_scaled_dot_product_attention_bias(Q_h, K_h, V_h, mask, attn_bias);
     if (!attn_out)
         return NULL;
 
-    /* [B, H, S_q, D] -> [B, S_q, H, D] -> [B, S_q, E] */
-    Tensor* attn_t = uop_permute(attn_out, &pp4); /* {0,2,1,3} is its own inverse */
+    Tensor* attn_t = uop_permute(attn_out, &pp4);
     if (!attn_t)
         return NULL;
 
@@ -313,9 +361,7 @@ Tensor* multihead_attention_forward_bias(MultiHeadAttention* mha, Tensor* query,
 }
 
 /**
- * torch.nn.TransformerEncoderLayer forward (post-norm): self-attention + residual + LN1, then
- * the FFN (Linear->ReLU->Linear) + residual + LN2. Expects 3D [batch, seq, d_model]; NULL on
- * rank mismatch or op failure.
+ * Post-norm encoder layer forward: self-attention, residual, LN1, then FFN, residual, LN2.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -329,7 +375,6 @@ static Tensor* encoder_layer_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    /* Self-attention + residual + LN1 */
     Tensor* attn = multihead_attention_forward(layer->self_attn, input, input, input, NULL);
     if (!attn)
         return NULL;
@@ -341,7 +386,6 @@ static Tensor* encoder_layer_forward(Module* module, Tensor* input) {
     if (!x1_ln)
         return NULL;
 
-    /* FFN: Linear1 -> ReLU -> Linear2 */
     Tensor* ff1 = uop_linear(x1_ln, layer->linear1_weight->tensor, layer->linear1_bias->tensor);
     if (!ff1)
         return NULL;
@@ -352,7 +396,6 @@ static Tensor* encoder_layer_forward(Module* module, Tensor* input) {
     if (!ff2)
         return NULL;
 
-    /* Residual + LN2 */
     Tensor* x2 = uop_add(x1_ln, ff2);
     if (!x2)
         return NULL;
@@ -396,9 +439,7 @@ static Parameter* add_named_param(Module* module, Tensor* tensor, const char* na
 }
 
 /**
- * Register the position-wise feed-forward pair shared by the encoder and
- * decoder layers: linear1 (d_model -> d_ff) and linear2 (d_ff -> d_model), Xavier weights and
- * zero biases. Returns -1 on any allocation failure.
+ * Register the FFN linear1/linear2 parameters with Xavier weights and zero biases.
  * @param module (Module*)
  * @param d_model (int)
  * @param dim_feedforward (int)
@@ -493,7 +534,8 @@ TransformerEncoderLayer* nn_transformer_encoder_layer(int d_model, int nhead, in
     layer->norm_eps        = 1e-5f;
 
     layer->self_attn = nn_multihead_attention(d_model, nhead, dropout, dtype, device);
-    if (!layer->self_attn) {
+    if (!layer->self_attn ||
+        adopt_submodule_params((Module*)layer, (Module*)layer->self_attn, "self_attn") != 0) {
         module_free((Module*)layer);
         return NULL;
     }
@@ -602,8 +644,11 @@ TransformerEncoder* nn_transformer_encoder(int d_model, int nhead, int dim_feedf
     for (int i = 0; i < num_layers; i++) {
         enc->layers[i] =
             nn_transformer_encoder_layer(d_model, nhead, dim_feedforward, dropout, dtype, device);
-        if (!enc->layers[i]) {
-            enc->num_layers = i;
+        char prefix[32];
+        snprintf(prefix, sizeof(prefix), "layers.%d", i);
+        if (!enc->layers[i] ||
+            adopt_submodule_params((Module*)enc, (Module*)enc->layers[i], prefix) != 0) {
+            enc->num_layers = enc->layers[i] ? i + 1 : i;
             module_free((Module*)enc);
             return NULL;
         }
@@ -651,9 +696,8 @@ static Tensor* decoder_layer_forward_wrapper(Module* module, Tensor* input) {
 }
 
 /**
- * torch.nn.TransformerDecoderLayer forward (post-norm): masked self-attention + residual + LN1;
- * cross-attention over `memory` + residual + LN2 (skipped when memory is NULL); FFN + residual +
- * LN3. Expects 3D tgt; NULL on NULL layer/tgt, rank mismatch, or op failure.
+ * Post-norm decoder layer forward: self-attention, cross-attention over memory (if any), FFN, each
+ * with residual and LayerNorm.
  * @param layer (TransformerDecoderLayer*)
  * @param tgt (Tensor*)
  * @param memory (Tensor*)
@@ -668,7 +712,6 @@ Tensor* transformer_decoder_layer_forward(TransformerDecoderLayer* layer, Tensor
     if (tgt->ndim != 3)
         return NULL;
 
-    /* Self-attention + residual + LN1 */
     Tensor* self_attn = multihead_attention_forward(layer->self_attn, tgt, tgt, tgt, tgt_mask);
     if (!self_attn)
         return NULL;
@@ -680,7 +723,6 @@ Tensor* transformer_decoder_layer_forward(TransformerDecoderLayer* layer, Tensor
     if (!x)
         return NULL;
 
-    /* Cross-attention + residual + LN2 (when memory provided) */
     if (memory) {
         Tensor* cross_attn =
             multihead_attention_forward(layer->cross_attn, x, memory, memory, memory_mask);
@@ -695,7 +737,6 @@ Tensor* transformer_decoder_layer_forward(TransformerDecoderLayer* layer, Tensor
             return NULL;
     }
 
-    /* FFN: Linear1 -> ReLU -> Linear2 + residual + LN3 */
     Tensor* ff1 = uop_linear(x, layer->linear1_weight->tensor, layer->linear1_bias->tensor);
     if (!ff1)
         return NULL;
@@ -758,14 +799,17 @@ TransformerDecoderLayer* nn_transformer_decoder_layer(int d_model, int nhead, in
     layer->dropout         = dropout;
     layer->norm_eps        = 1e-5f;
 
-    layer->self_attn = nn_multihead_attention(d_model, nhead, dropout, dtype, device);
-    if (!layer->self_attn) {
+    layer->cross_attn = NULL;
+    layer->self_attn  = nn_multihead_attention(d_model, nhead, dropout, dtype, device);
+    if (!layer->self_attn ||
+        adopt_submodule_params((Module*)layer, (Module*)layer->self_attn, "self_attn") != 0) {
         module_free((Module*)layer);
         return NULL;
     }
 
     layer->cross_attn = nn_multihead_attention(d_model, nhead, dropout, dtype, device);
-    if (!layer->cross_attn) {
+    if (!layer->cross_attn ||
+        adopt_submodule_params((Module*)layer, (Module*)layer->cross_attn, "cross_attn") != 0) {
         module_free((Module*)layer);
         return NULL;
     }
@@ -876,8 +920,11 @@ TransformerDecoder* nn_transformer_decoder(int d_model, int nhead, int dim_feedf
     for (int i = 0; i < num_layers; i++) {
         dec->layers[i] =
             nn_transformer_decoder_layer(d_model, nhead, dim_feedforward, dropout, dtype, device);
-        if (!dec->layers[i]) {
-            dec->num_layers = i;
+        char prefix[32];
+        snprintf(prefix, sizeof(prefix), "layers.%d", i);
+        if (!dec->layers[i] ||
+            adopt_submodule_params((Module*)dec, (Module*)dec->layers[i], prefix) != 0) {
+            dec->num_layers = dec->layers[i] ? i + 1 : i;
             module_free((Module*)dec);
             return NULL;
         }
@@ -981,18 +1028,17 @@ void kv_cache_reset(KVCache* cache) {
     if (!cache)
         return;
     cache->current_len = 0;
-    /* Realize and zero the cache tensors (mutable state cannot be lazy). */
     if (cache->key_cache) {
         tensor_ensure_executed(cache->key_cache);
         float* k = (float*)tensor_data_ptr(cache->key_cache);
         if (k)
-            memset(k, 0, cache->key_cache->numel * sizeof(float));
+            memset(k, 0, cache->key_cache->numel * cml_dtype_size(cache->key_cache->dtype));
     }
     if (cache->value_cache) {
         tensor_ensure_executed(cache->value_cache);
         float* v = (float*)tensor_data_ptr(cache->value_cache);
         if (v)
-            memset(v, 0, cache->value_cache->numel * sizeof(float));
+            memset(v, 0, cache->value_cache->numel * cml_dtype_size(cache->value_cache->dtype));
     }
 }
 
@@ -1029,9 +1075,7 @@ Tensor* flash_attention_forward(MultiHeadAttention* mha, Tensor* query, Tensor* 
 }
 
 /**
- * Incremental attention: append the projected K/V for this step into `cache`, then attend over the
- * full cached sequence. Falls back to plain attention when cache is NULL. NULL on NULL args or
- * cache overflow.
+ * Attention that appends this step's K/V to `cache` and attends over the cached sequence.
  * @param mha (MultiHeadAttention*)
  * @param query (Tensor*)
  * @param key (Tensor*)
@@ -1047,7 +1091,6 @@ Tensor* multihead_attention_forward_cached(MultiHeadAttention* mha, Tensor* quer
     if (!cache)
         return multihead_attention_forward(mha, query, key, value, mask);
 
-    /* KV cache involves mutable state so we materialize inputs first. */
     tensor_ensure_executed(query);
     tensor_ensure_executed(key);
     tensor_ensure_executed(value);
@@ -1071,7 +1114,6 @@ Tensor* multihead_attention_forward_cached(MultiHeadAttention* mha, Tensor* quer
         return NULL;
     }
 
-    /* Project Q, K, V eagerly so we can write K/V into the cache. */
     Tensor* Q_t = uop_linear(query, mha->W_q->tensor, mha->b_q->tensor);
     Tensor* K_t = uop_linear(key, mha->W_k->tensor, mha->b_k->tensor);
     Tensor* V_t = uop_linear(value, mha->W_v->tensor, mha->b_v->tensor);
@@ -1109,7 +1151,6 @@ Tensor* multihead_attention_forward_cached(MultiHeadAttention* mha, Tensor* quer
     cache->current_len = cur_pos + seq_k;
     int cached_len     = cache->current_len;
 
-    /* Build contiguous Q/K/V tensors for the lazy attention path. */
     int q4_shape[] = {batch, num_heads, seq_q, head_dim};
     float* Q_mh    = cml_malloc((size_t)batch * num_heads * seq_q * head_dim * sizeof(float));
     if (!Q_mh)
@@ -1148,9 +1189,9 @@ Tensor* multihead_attention_forward_cached(MultiHeadAttention* mha, Tensor* quer
     cml_free(Q_mh);
     int k4_shape[] = {batch, num_heads, cached_len, head_dim};
     Tensor* K_lazy = tensor_from_data(K_cached, k4_shape, 4, &cfg);
-    free(K_cached);
+    cml_free(K_cached);
     Tensor* V_lazy = tensor_from_data(V_cached, k4_shape, 4, &cfg);
-    free(V_cached);
+    cml_free(V_cached);
     if (!Q_lazy || !K_lazy || !V_lazy) {
         tensor_free(Q_lazy);
         tensor_free(K_lazy);

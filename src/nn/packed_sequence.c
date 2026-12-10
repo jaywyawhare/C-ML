@@ -12,8 +12,14 @@ CMLPackedSequence* cml_pack_padded_sequence(Tensor* input, const int* lengths, i
     int B = batch_size;
     int T = batch_first ? input->shape[1] : input->shape[0];
     int F = input->shape[2];
-    if ((batch_first ? input->shape[0] : input->shape[1]) != B)
+    if ((batch_first ? input->shape[0] : input->shape[1]) != B || input->dtype != DTYPE_FLOAT32)
         return NULL;
+    for (int i = 0; i < B; i++) {
+        if (lengths[i] <= 0 || lengths[i] > T)
+            return NULL;
+        if (enforce_sorted && i > 0 && lengths[i] > lengths[i - 1])
+            return NULL;
+    }
     if (tensor_ensure_executed(input) != 0)
         return NULL;
     const float* in = (const float*)tensor_data_ptr(input);
@@ -36,7 +42,6 @@ CMLPackedSequence* cml_pack_padded_sequence(Tensor* input, const int* lengths, i
     for (int i = 0; i < B; i++)
         p->sorted_indices[i] = i;
     if (!enforce_sorted) {
-        /* Stable descending sort of indices by length (insertion sort, B is small). */
         for (int i = 1; i < B; i++) {
             int key = p->sorted_indices[i];
             int j   = i - 1;

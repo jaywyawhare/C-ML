@@ -33,6 +33,8 @@ static Tensor* flatten_forward(Module* module, Tensor* input) {
 
     int new_ndim = input->ndim - (end - start);
     int new_shape[16];
+    if (new_ndim > 16)
+        return NULL;
     int idx = 0;
 
     for (int i = 0; i < start; i++)

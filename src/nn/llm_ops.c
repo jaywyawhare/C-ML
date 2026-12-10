@@ -96,13 +96,12 @@ static int hash_insert(int* table, int table_size, char** vocab, const char* key
             table[idx] = value;
             return 0;
         }
-        /* If the slot already maps to the same string, update */
         if (table[idx] >= 0 && strcmp(vocab[table[idx]], key) == 0) {
             table[idx] = value;
             return 0;
         }
     }
-    return -1; /* table full */
+    return -1;
 }
 
 /**
@@ -202,8 +201,6 @@ int cml_kv_cache_append(CMLKVCache* cache, Tensor* new_key, Tensor* new_value) {
     tensor_ensure_executed(new_key);
     tensor_ensure_executed(new_value);
 
-    /* new_key expected shape: [seq_len, num_kv_heads, head_dim] or
-     * [1, num_kv_heads, head_dim] for single-token append */
     int append_len = new_key->shape[0];
 
     float* k_cache_data = (float*)tensor_data_ptr(cache->key_cache);
@@ -217,8 +214,12 @@ int cml_kv_cache_append(CMLKVCache* cache, Tensor* new_key, Tensor* new_value) {
     }
 
     size_t row_size = (size_t)cache->num_kv_heads * cache->head_dim;
+    if (new_key->ndim < 1 || append_len <= 0 || new_key->numel != (size_t)append_len * row_size ||
+        new_value->numel != new_key->numel) {
+        LOG_ERROR("cml_kv_cache_append: K/V shape does not match cache row size");
+        return -1;
+    }
 
-    /* Sliding window: evict the oldest non-sink rows so sinks + the most recent window fit. */
     if (cache->window > 0) {
         int cap  = cache->num_sink + cache->window;
         int drop = cache->current_len + append_len - cap;
@@ -365,10 +366,18 @@ Tensor* cml_gqa_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* con
         return NULL;
     }
 
-    int groups = num_heads / num_kv_heads; /* how many Q heads share each KV head */
+    int groups = num_heads / num_kv_heads;
     int batch  = Q->shape[0];
     int seq_q  = Q->shape[1];
     int kv_len = K->shape[1];
+
+    if (Q->shape[2] != num_heads * head_dim || K->shape[2] != num_kv_heads * head_dim ||
+        V->shape[2] != num_kv_heads * head_dim || K->shape[0] != batch || V->shape[0] != batch ||
+        V->shape[1] != kv_len) {
+        LOG_ERROR("cml_gqa_forward: Q/K/V shapes do not match config");
+        return NULL;
+    }
+    int q_off = kv_len > seq_q ? kv_len - seq_q : 0;
 
     float scale = config->scale;
     if (scale <= 0.0f) {
@@ -384,7 +393,6 @@ Tensor* cml_gqa_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* con
         return NULL;
     }
 
-    /* Allocate output: [batch, seq_q, num_heads * head_dim] */
     size_t out_size = (size_t)batch * seq_q * num_heads * head_dim;
     float* output   = (float*)cml_calloc(out_size, sizeof(float));
     if (!output) {
@@ -392,7 +400,6 @@ Tensor* cml_gqa_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* con
         return NULL;
     }
 
-    /* Allocate scratch for attention scores: [seq_q, kv_len] per head */
     float* scores = (float*)cml_malloc((size_t)seq_q * kv_len * sizeof(float));
     if (!scores) {
         LOG_ERROR("cml_gqa_forward: scores allocation failed");
@@ -401,65 +408,84 @@ Tensor* cml_gqa_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* con
     }
 
     float* mask_data = NULL;
+    size_t mask_rs = 0, mask_bs = 0;
     if (mask) {
         tensor_ensure_executed(mask);
+        int bad = 0;
         if (mask->ndim == 2) {
             if (mask->shape[0] < seq_q || mask->shape[1] < kv_len) {
                 LOG_ERROR("cml_gqa_forward: 2D mask shape [%d,%d] too small for [%d,%d]",
                           mask->shape[0], mask->shape[1], seq_q, kv_len);
-                return NULL;
+                bad = 1;
             }
+            mask_rs = (size_t)mask->shape[1];
         } else if (mask->ndim == 3) {
             if (mask->shape[0] < batch || mask->shape[1] < seq_q || mask->shape[2] < kv_len) {
                 LOG_ERROR("cml_gqa_forward: 3D mask shape [%d,%d,%d] too small for [%d,%d,%d]",
                           mask->shape[0], mask->shape[1], mask->shape[2], batch, seq_q, kv_len);
-                return NULL;
+                bad = 1;
             }
+            mask_rs = (size_t)mask->shape[2];
+            mask_bs = (size_t)mask->shape[1] * mask->shape[2];
         } else {
             LOG_ERROR("cml_gqa_forward: mask must be 2D or 3D, got %dD", mask->ndim);
+            bad = 1;
+        }
+        mask_data = bad ? NULL : (float*)tensor_data_ptr(mask);
+        if (!mask_data) {
+            cml_free(scores);
+            cml_free(output);
             return NULL;
         }
-        mask_data = (float*)tensor_data_ptr(mask);
     }
 
-    /* Process each batch and each query head */
+    float* alibi = NULL;
+    if (config->use_alibi) {
+        alibi = (float*)cml_malloc((size_t)num_heads * sizeof(float));
+        if (!alibi) {
+            cml_free(scores);
+            cml_free(output);
+            return NULL;
+        }
+        cml_alibi_slopes(num_heads, alibi);
+    }
+
     for (int b = 0; b < batch; b++) {
         for (int h = 0; h < num_heads; h++) {
-            int kv_h = h / groups; /* which KV head this Q head uses */
+            int kv_h = h / groups;
 
-            /* Compute attention scores: Q[b, :, h, :] @ K[b, :, kv_h, :]^T */
             for (int sq = 0; sq < seq_q; sq++) {
                 for (int sk = 0; sk < kv_len; sk++) {
                     float dot = 0.0f;
                     for (int d = 0; d < head_dim; d++) {
-                        /* Q layout: [batch, seq_q, num_heads*head_dim] */
                         float q_val = q_data[((size_t)b * seq_q + sq) * num_heads * head_dim +
                                              h * head_dim + d];
-                        /* K layout: [batch, kv_len, num_kv_heads*head_dim] */
                         float k_val = k_data[((size_t)b * kv_len + sk) * num_kv_heads * head_dim +
                                              kv_h * head_dim + d];
                         dot += q_val * k_val;
                     }
-                    scores[sq * kv_len + sk] = dot * scale;
+                    float s = dot * scale;
+                    if (alibi)
+                        s += -alibi[h] * (float)(sq + q_off - sk);
+                    scores[sq * kv_len + sk] = s;
                 }
             }
 
-            /* Apply causal mask */
             if (config->causal) {
                 for (int sq = 0; sq < seq_q; sq++) {
                     for (int sk = 0; sk < kv_len; sk++) {
-                        if (sk > sq) {
+                        if (sk > sq + q_off) {
                             scores[sq * kv_len + sk] = -1e9f;
                         }
                     }
                 }
             }
 
-            /* Apply sliding window mask (symmetric: mask both past and future beyond window) */
             if (config->window_size > 0) {
                 for (int sq = 0; sq < seq_q; sq++) {
-                    for (int sk = 0; sk < kv_len; sk++) {
-                        int dist = sq - sk;
+                    for (int sk = config->num_sink_tokens > 0 ? config->num_sink_tokens : 0;
+                         sk < kv_len; sk++) {
+                        int dist = sq + q_off - sk;
                         if (dist < 0)
                             dist = -dist;
                         if (dist > config->window_size)
@@ -468,15 +494,14 @@ Tensor* cml_gqa_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* con
                 }
             }
 
-            /* Apply external mask if provided */
             if (mask_data) {
                 for (int sq = 0; sq < seq_q; sq++) {
                     for (int sk = 0; sk < kv_len; sk++) {
                         size_t mask_idx;
                         if (mask->ndim == 2) {
-                            mask_idx = (size_t)sq * kv_len + sk;
+                            mask_idx = (size_t)sq * mask_rs + sk;
                         } else {
-                            mask_idx = (size_t)b * seq_q * kv_len + sq * kv_len + sk;
+                            mask_idx = (size_t)b * mask_bs + (size_t)sq * mask_rs + sk;
                         }
                         if (mask_data[mask_idx] == 0.0f) {
                             scores[sq * kv_len + sk] = -1e9f;
@@ -485,10 +510,8 @@ Tensor* cml_gqa_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* con
                 }
             }
 
-            /* Softmax over kv_len dimension */
             cml_softmax_rows_inplace(scores, seq_q, kv_len);
 
-            /* Compute weighted sum: scores @ V[b, :, kv_h, :] */
             for (int sq = 0; sq < seq_q; sq++) {
                 for (int d = 0; d < head_dim; d++) {
                     float sum = 0.0f;
@@ -497,7 +520,6 @@ Tensor* cml_gqa_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* con
                                              kv_h * head_dim + d];
                         sum += scores[sq * kv_len + sk] * v_val;
                     }
-                    /* output layout: [batch, seq_q, num_heads * head_dim] */
                     output[((size_t)b * seq_q + sq) * num_heads * head_dim + h * head_dim + d] =
                         sum;
                 }
@@ -506,8 +528,8 @@ Tensor* cml_gqa_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* con
     }
 
     cml_free(scores);
+    cml_free(alibi);
 
-    /* Create output tensor */
     int out_shape[]      = {batch, seq_q, num_heads * head_dim};
     TensorConfig out_cfg = {
         .dtype = Q->dtype, .device = Q->device, .has_dtype = true, .has_device = true};
@@ -566,12 +588,9 @@ Tensor* cml_gqa_forward_cached(Tensor* Q, Tensor* K, Tensor* V, CMLKVCache* kv_c
         return NULL;
     }
 
-    /* Append new K, V to cache */
     tensor_ensure_executed(K);
     tensor_ensure_executed(V);
 
-    /* Reshape K from [batch, seq, kv_heads*head_dim] to [seq, kv_heads, head_dim]
-     * for cache append (assume batch=1 for autoregressive decoding) */
     int seq_new  = K->shape[1];
     int kv_heads = config->num_kv_heads;
     int head_dim = config->head_dim;
@@ -589,7 +608,6 @@ Tensor* cml_gqa_forward_cached(Tensor* Q, Tensor* K, Tensor* V, CMLKVCache* kv_c
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-    /* Get full cached K, V */
     Tensor* cached_k = cml_kv_cache_get_keys(kv_cache);
     Tensor* cached_v = cml_kv_cache_get_values(kv_cache);
 
@@ -601,7 +619,6 @@ Tensor* cml_gqa_forward_cached(Tensor* Q, Tensor* K, Tensor* V, CMLKVCache* kv_c
         return NULL;
     }
 
-    /* Reshape cached K, V to [1, cached_len, kv_heads*head_dim] for GQA */
     int cached_len = kv_cache->current_len;
     float* ck_data = (float*)tensor_data_ptr(cached_k);
     float* cv_data = (float*)tensor_data_ptr(cached_v);
@@ -621,7 +638,6 @@ Tensor* cml_gqa_forward_cached(Tensor* Q, Tensor* K, Tensor* V, CMLKVCache* kv_c
         return NULL;
     }
 
-    /* Run GQA with full cached KV (no external mask -- causal is in config) */
     Tensor* result = cml_gqa_forward(Q, full_k, full_v, config, NULL);
 
     tensor_free(full_k);
@@ -639,12 +655,8 @@ CMLFlashAttentionConfig cml_flash_attention_default_config(void) {
 }
 
 /**
- * Fold one KV tile into the FlashAttention online-softmax state of a Q tile: compute the
- * tile scores, update the running max, rescale the previous sum/accumulator, then add the
- * tile's weighted V. Masking uses the global positions q_pos0+qi and kv_pos0+ki, so the same
- * kernel serves local attention and ring attention over KV sharded across ranks. Query rows
- * read q_head[qi*q_stride + d]; KV rows read k_head/v_head[ki*kv_stride + d]. State buffers
- * (row_max[-1e30], row_sum[0], acc[0]) and scratch `scores`[tq_len*tkv_len] are caller-owned.
+ * Fold one KV tile into a Q tile's FlashAttention online-softmax state using global positions for
+ * masking.
  * @param row_max (float*)
  * @param row_sum (float*)
  * @param acc (float*)
@@ -683,7 +695,6 @@ void cml_flash_attention_fold_tile(float* row_max, float* row_sum, float* acc, f
                 s += -alibi_slope * (float)(sq - sk);
             if (causal && sk > sq)
                 s = -1e30f;
-            /* Sliding window, but the first num_sink "attention sink" tokens stay visible. */
             if (window_size > 0 && sk >= num_sink) {
                 int dist = sq - sk;
                 if (dist < 0)
@@ -740,7 +751,6 @@ void cml_alibi_slopes(int num_heads, float* out) {
     float base = powf(2.0f, -8.0f / (float)closest);
     for (int i = 0; i < closest; i++)
         out[i] = powf(base, (float)(i + 1));
-    /* Remaining heads interpolate with the slopes of the next power of two (odd powers). */
     float extra = powf(2.0f, -8.0f / (float)(2 * closest));
     for (int i = 0, idx = closest; idx < num_heads; i++, idx++)
         out[idx] = powf(extra, (float)(2 * i + 1));
@@ -786,6 +796,14 @@ Tensor* cml_gqa_flash_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfi
     int seq_q  = Q->shape[1];
     int kv_len = K->shape[1];
 
+    if (Q->shape[2] != num_heads * head_dim || K->shape[2] != num_kv_heads * head_dim ||
+        V->shape[2] != num_kv_heads * head_dim || K->shape[0] != batch || V->shape[0] != batch ||
+        V->shape[1] != kv_len) {
+        LOG_ERROR("cml_gqa_flash_forward: Q/K/V shapes do not match config");
+        return NULL;
+    }
+    int q_off = kv_len > seq_q ? kv_len - seq_q : 0;
+
     float scale = config->scale;
     if (scale <= 0.0f)
         scale = 1.0f / sqrtf((float)head_dim);
@@ -810,7 +828,6 @@ Tensor* cml_gqa_flash_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfi
     if (!output)
         return NULL;
 
-    /* Per-query-position online softmax state */
     float* row_max     = (float*)cml_malloc((size_t)tile_q * sizeof(float));
     float* row_sum     = (float*)cml_malloc((size_t)tile_q * sizeof(float));
     float* tile_scores = (float*)cml_malloc((size_t)tile_q * tile_kv * sizeof(float));
@@ -847,21 +864,18 @@ Tensor* cml_gqa_flash_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfi
             int kv_h          = h / groups;
             float alibi_slope = alibi ? alibi[h] : 0.0f;
 
-            /* Process Q in tiles */
             for (int tq_start = 0; tq_start < seq_q; tq_start += tile_q) {
                 int tq_end = tq_start + tile_q;
                 if (tq_end > seq_q)
                     tq_end = seq_q;
                 int tq_len = tq_end - tq_start;
 
-                /* Initialize online softmax accumulators */
                 for (int i = 0; i < tq_len; i++) {
                     row_max[i] = -1e30f;
                     row_sum[i] = 0.0f;
                 }
                 memset(acc, 0, (size_t)tq_len * head_dim * sizeof(float));
 
-                /* Process KV in tiles, folding each into the online-softmax state */
                 for (int tkv_start = 0; tkv_start < kv_len; tkv_start += tile_kv) {
                     int tkv_end = tkv_start + tile_kv;
                     if (tkv_end > kv_len)
@@ -877,13 +891,13 @@ Tensor* cml_gqa_flash_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfi
                         v_data +
                         (((size_t)b * kv_len + tkv_start) * num_kv_heads + kv_h) * head_dim;
 
-                    cml_flash_attention_fold_tile(
-                        row_max, row_sum, acc, tile_scores, q_head, num_heads * head_dim, tq_len,
-                        tq_start, k_head, v_head, num_kv_heads * head_dim, tkv_len, tkv_start,
-                        head_dim, scale, config->causal, window_size, num_sink, alibi_slope);
+                    cml_flash_attention_fold_tile(row_max, row_sum, acc, tile_scores, q_head,
+                                                  num_heads * head_dim, tq_len, tq_start + q_off,
+                                                  k_head, v_head, num_kv_heads * head_dim, tkv_len,
+                                                  tkv_start, head_dim, scale, config->causal,
+                                                  window_size, num_sink, alibi_slope);
                 }
 
-                /* Normalize by sum and write output */
                 for (int qi = 0; qi < tq_len; qi++) {
                     int sq        = tq_start + qi;
                     float inv_sum = (row_sum[qi] > 0.0f) ? 1.0f / row_sum[qi] : 0.0f;
@@ -982,9 +996,7 @@ Tensor* cml_gqa_flash_forward_cached(Tensor* Q, Tensor* K, Tensor* V, CMLKVCache
 }
 
 /**
- * Apply rotary position embeddings in place, rotating pairs within the last dim by
- * position-dependent angles. `start_pos` offsets positions for cached decoding.
- * Handles 2D/3D/4D layouts; returns the same tensor for chaining.
+ * Apply rotary position embeddings in place from start_pos; returns x.
  * @param x (Tensor*)
  * @param start_pos (int)
  * @param config (const CMLRoPEConfig*)
@@ -1014,7 +1026,6 @@ Tensor* cml_rope_forward(Tensor* x, int start_pos, const CMLRoPEConfig* config) 
     if (base <= 0.0f)
         base = 10000.0f;
 
-    /* Context-extension scaling: linear interpolates positions, NTK rescales the base. */
     float pos_scale = 1.0f;
     float factor    = config->scaling_factor;
     if (factor > 1.0f) {
@@ -1024,20 +1035,14 @@ Tensor* cml_rope_forward(Tensor* x, int start_pos, const CMLRoPEConfig* config) 
             base *= powf(factor, (float)dim / (float)(dim - 2));
     }
 
-    /* Compute the total number of vectors to apply RoPE to.
-     * The last dimension is head_dim and we rotate pairs within it.
-     * All other dimensions are "batch" dimensions. */
     int last_dim = x->shape[x->ndim - 1];
-    int rope_dim = dim < last_dim ? dim : last_dim; /* apply to first 'dim' elements */
+    int rope_dim = dim < last_dim ? dim : last_dim;
     int half_dim = rope_dim / 2;
 
-    /* Determine seq_len from the shape. For [batch, seq_len, num_heads, head_dim],
-     * seq_len is shape[1]. For [seq_len, head_dim], seq_len is shape[0]. */
     int seq_len;
-    size_t num_outer; /* number of independent sequences (batch * heads, etc.) */
+    size_t num_outer;
 
     if (x->ndim == 4) {
-        /* [batch, seq_len, num_heads, head_dim] */
         int batch_size = x->shape[0];
         seq_len        = x->shape[1];
         int num_heads  = x->shape[2];
@@ -1063,7 +1068,6 @@ Tensor* cml_rope_forward(Tensor* x, int start_pos, const CMLRoPEConfig* config) 
             }
         }
     } else if (x->ndim == 3) {
-        /* [batch, seq_len, dim] */
         int batch_size = x->shape[0];
         seq_len        = x->shape[1];
         num_outer      = (size_t)batch_size;
@@ -1085,7 +1089,6 @@ Tensor* cml_rope_forward(Tensor* x, int start_pos, const CMLRoPEConfig* config) 
             }
         }
     } else {
-        /* [seq_len, dim] -- simplest case */
         seq_len = x->shape[0];
         for (int s = 0; s < seq_len; s++) {
             int pos         = start_pos + s;
@@ -1103,7 +1106,7 @@ Tensor* cml_rope_forward(Tensor* x, int start_pos, const CMLRoPEConfig* config) 
         }
     }
 
-    return x; /* modified in-place, return same tensor for chaining */
+    return x;
 }
 
 /**
@@ -1147,7 +1150,6 @@ CMLMoELayer* cml_moe_create(const CMLMoEConfig* config) {
     TensorConfig tcfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-    /* Gate weight: [input_dim, num_experts] */
     int gate_shape[] = {input_dim, num_experts};
     moe->gate_weight = tensor_empty(gate_shape, 2, &tcfg);
     if (!moe->gate_weight) {
@@ -1157,7 +1159,6 @@ CMLMoELayer* cml_moe_create(const CMLMoEConfig* config) {
     }
     nn_init_xavier(moe->gate_weight, input_dim, num_experts);
 
-    /* Expert weights */
     moe->expert_w1 = (Tensor**)cml_calloc((size_t)num_experts, sizeof(Tensor*));
     moe->expert_w2 = (Tensor**)cml_calloc((size_t)num_experts, sizeof(Tensor*));
     if (!moe->expert_w1 || !moe->expert_w2) {
@@ -1236,6 +1237,12 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
         return NULL;
     }
 
+    if (input->shape[2] != moe->config.input_dim) {
+        LOG_ERROR("cml_moe_forward: input dim %d != config input_dim %d", input->shape[2],
+                  moe->config.input_dim);
+        return NULL;
+    }
+
     int batch        = input->shape[0];
     int seq_len      = input->shape[1];
     int input_dim    = moe->config.input_dim;
@@ -1252,14 +1259,12 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
         return NULL;
     }
 
-    /* Step 1: Compute gating scores [total_tokens, num_experts] */
     float* gate_scores = (float*)cml_calloc((size_t)total_tokens * num_experts, sizeof(float));
     if (!gate_scores) {
         LOG_ERROR("cml_moe_forward: allocation failed");
         return NULL;
     }
 
-    /* gate_scores = input @ gate_weight: [total_tokens, input_dim] @ [input_dim, num_experts] */
     for (int t = 0; t < total_tokens; t++) {
         for (int e = 0; e < num_experts; e++) {
             float sum = 0.0f;
@@ -1270,10 +1275,8 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
         }
     }
 
-    /* Step 2: Softmax to get routing probabilities */
     cml_softmax_rows_inplace(gate_scores, total_tokens, num_experts);
 
-    /* Step 3: Find top-k experts per token */
     int* top_k_indices   = (int*)cml_malloc((size_t)total_tokens * top_k * sizeof(int));
     float* top_k_weights = (float*)cml_malloc((size_t)total_tokens * top_k * sizeof(float));
     if (!top_k_indices || !top_k_weights) {
@@ -1287,7 +1290,6 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
     for (int t = 0; t < total_tokens; t++) {
         float* row = gate_scores + t * num_experts;
 
-        /* Simple selection of top-k by repeated argmax */
         bool* selected = (bool*)cml_calloc((size_t)num_experts, sizeof(bool));
         if (!selected) {
             cml_free(gate_scores);
@@ -1312,7 +1314,6 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
         }
         cml_free(selected);
 
-        /* Optionally re-normalize top-k weights to sum to 1 */
         if (moe->config.normalize_weights) {
             float w_sum = 0.0f;
             for (int ki = 0; ki < top_k; ki++) {
@@ -1329,7 +1330,6 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
 
     cml_free(gate_scores);
 
-    /* Step 4: Compute expert outputs and combine */
     float* output        = (float*)cml_calloc((size_t)total_tokens * input_dim, sizeof(float));
     float* expert_hidden = (float*)cml_malloc((size_t)hidden_dim * sizeof(float));
     float* expert_out    = (float*)cml_malloc((size_t)input_dim * sizeof(float));
@@ -1360,17 +1360,14 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
             if (!w1_data || !w2_data)
                 continue;
 
-            /* hidden = ReLU(input @ W1): [input_dim] @ [input_dim, hidden_dim] -> [hidden_dim] */
             for (int h = 0; h < hidden_dim; h++) {
                 float sum = 0.0f;
                 for (int d = 0; d < input_dim; d++) {
                     sum += token_in[d] * w1_data[d * hidden_dim + h];
                 }
-                /* ReLU */
                 expert_hidden[h] = sum > 0.0f ? sum : 0.0f;
             }
 
-            /* out = hidden @ W2: [hidden_dim] @ [hidden_dim, input_dim] -> [input_dim] */
             for (int d = 0; d < input_dim; d++) {
                 float sum = 0.0f;
                 for (int h = 0; h < hidden_dim; h++) {
@@ -1379,7 +1376,6 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
                 expert_out[d] = sum;
             }
 
-            /* Weighted accumulation */
             for (int d = 0; d < input_dim; d++) {
                 token_out[d] += weight * expert_out[d];
             }
@@ -1391,7 +1387,6 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
     cml_free(top_k_indices);
     cml_free(top_k_weights);
 
-    /* Create output tensor [batch, seq_len, input_dim] */
     int out_shape[]      = {batch, seq_len, input_dim};
     TensorConfig out_cfg = {
         .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
@@ -1430,6 +1425,11 @@ Tensor* cml_moe_get_routing(CMLMoELayer* moe, Tensor* input) {
 
     int input_dim   = moe->config.input_dim;
     int num_experts = moe->config.num_experts;
+    if (input->shape[input->ndim - 1] != input_dim) {
+        LOG_ERROR("cml_moe_get_routing: input dim %d != config input_dim %d",
+                  input->shape[input->ndim - 1], input_dim);
+        return NULL;
+    }
 
     float* in_data = (float*)tensor_data_ptr(input);
     float* gate_w  = (float*)tensor_data_ptr(moe->gate_weight);
@@ -1445,7 +1445,6 @@ Tensor* cml_moe_get_routing(CMLMoELayer* moe, Tensor* input) {
         return NULL;
     }
 
-    /* routing = input @ gate_weight */
     for (int t = 0; t < total_tokens; t++) {
         for (int e = 0; e < num_experts; e++) {
             float sum = 0.0f;
@@ -1456,7 +1455,6 @@ Tensor* cml_moe_get_routing(CMLMoELayer* moe, Tensor* input) {
         }
     }
 
-    /* Softmax */
     cml_softmax_rows_inplace(routing, total_tokens, num_experts);
 
     int out_shape[]      = {total_tokens, num_experts};
@@ -1496,7 +1494,6 @@ CMLTokenizer* cml_tokenizer_create(char** vocab, int vocab_size, char** merge_pa
     tok->pad_token_id = -1;
     tok->unk_token_id = -1;
 
-    /* Copy vocab strings */
     tok->vocab = (char**)cml_calloc((size_t)vocab_size, sizeof(char*));
     if (!tok->vocab) {
         LOG_ERROR("cml_tokenizer_create: failed to allocate vocab array");
@@ -1515,7 +1512,6 @@ CMLTokenizer* cml_tokenizer_create(char** vocab, int vocab_size, char** merge_pa
         }
     }
 
-    /* Build hash table: size = 2 * vocab_size for low load factor */
     tok->hash_size = vocab_size * 2;
     if (tok->hash_size < 64)
         tok->hash_size = 64;
@@ -1536,7 +1532,6 @@ CMLTokenizer* cml_tokenizer_create(char** vocab, int vocab_size, char** merge_pa
         }
     }
 
-    /* Copy merge rules */
     tok->num_merges = num_merges;
     if (num_merges > 0 && merge_pairs) {
         tok->merges = (CMLBPEMerge*)cml_calloc((size_t)num_merges, sizeof(CMLBPEMerge));
@@ -1554,9 +1549,8 @@ CMLTokenizer* cml_tokenizer_create(char** vocab, int vocab_size, char** merge_pa
                     cml_tokenizer_free(tok);
                     return NULL;
                 }
-                /* The merged token should exist in vocab; look it up */
                 int id = hash_lookup(tok->token_to_id, tok->hash_size, tok->vocab, merge_pairs[i]);
-                tok->merges[i].new_token_id = id; /* -1 if not found */
+                tok->merges[i].new_token_id = id;
             }
         }
     } else {
@@ -1614,8 +1608,6 @@ int* cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens) 
         return NULL;
     }
 
-    /* Step 1: Split text into initial character tokens.
-     * Each character becomes a separate token string. */
     int capacity  = text_len + 16;
     int count     = 0;
     char** tokens = (char**)cml_malloc((size_t)capacity * sizeof(char*));
@@ -1637,10 +1629,6 @@ int* cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens) 
         count++;
     }
 
-    /* Step 2: Iteratively apply BPE merges.
-     * For each merge rule (in priority order), scan the token list for
-     * adjacent pairs that concatenate to the merge's pair string,
-     * and merge them. */
     for (int m = 0; m < tok->num_merges && count > 1; m++) {
         if (!tok->merges[m].pair)
             continue;
@@ -1651,13 +1639,11 @@ int* cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens) 
         while (found && count > 1) {
             found = false;
             for (int i = 0; i < count - 1; i++) {
-                /* Check if tokens[i] + tokens[i+1] == merge_str */
                 size_t len_a = strlen(tokens[i]);
                 size_t len_b = strlen(tokens[i + 1]);
                 if (len_a + len_b != merge_len)
                     continue;
 
-                /* Build concatenated string to compare */
                 char* concat = (char*)cml_malloc(merge_len + 1);
                 if (!concat)
                     continue;
@@ -1666,17 +1652,15 @@ int* cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens) 
                 concat[merge_len] = '\0';
 
                 if (strcmp(concat, merge_str) == 0) {
-                    /* Merge: replace tokens[i] with the merged string, remove tokens[i+1] */
                     cml_free(tokens[i]);
                     tokens[i] = concat;
                     cml_free(tokens[i + 1]);
-                    /* Shift remaining tokens left */
                     for (int j = i + 1; j < count - 1; j++) {
                         tokens[j] = tokens[j + 1];
                     }
                     count--;
                     found = true;
-                    break; /* restart scan for this merge rule */
+                    break;
                 } else {
                     cml_free(concat);
                 }
@@ -1684,7 +1668,6 @@ int* cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens) 
         }
     }
 
-    /* Step 3: Convert token strings to IDs */
     int* ids = (int*)cml_malloc((size_t)count * sizeof(int));
     if (!ids) {
         for (int i = 0; i < count; i++)
@@ -1699,7 +1682,6 @@ int* cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens) 
         if (id >= 0) {
             ids[i] = id;
         } else {
-            /* Unknown token */
             ids[i] = tok->unk_token_id >= 0 ? tok->unk_token_id : 0;
         }
         cml_free(tokens[i]);
@@ -1723,7 +1705,6 @@ char* cml_tokenizer_decode(CMLTokenizer* tok, const int* tokens, int num_tokens)
         return NULL;
     }
 
-    /* First pass: compute total length */
     size_t total_len = 0;
     for (int i = 0; i < num_tokens; i++) {
         int id = tokens[i];
@@ -1738,7 +1719,6 @@ char* cml_tokenizer_decode(CMLTokenizer* tok, const int* tokens, int num_tokens)
         return NULL;
     }
 
-    /* Second pass: concatenate */
     size_t pos = 0;
     for (int i = 0; i < num_tokens; i++) {
         int id = tokens[i];
@@ -1782,7 +1762,6 @@ int cml_tokenizer_vocab_size(const CMLTokenizer* tok) {
     return tok->vocab_size;
 }
 
-/* Open-addressing slot for counting adjacent (a,b) token-id pairs during BPE training. */
 typedef struct {
     uint64_t key;
     int a, b, count, used;
@@ -1814,12 +1793,7 @@ static int bpe_pair_slot(BPEPairSlot* slots, int cap, int a, int b) {
 }
 
 /**
- * Train a byte-level BPE tokenizer on a corpus: start from the distinct characters, then
- * repeatedly merge the most frequent adjacent token pair until the vocabulary reaches
- * target_vocab_size (or no pair repeats). The merges are recorded in learned order, which
- * is the priority order cml_tokenizer_encode applies them in. Returns a ready-to-use
- * tokenizer (NULL on a bad argument or allocation failure); the caller frees it with
- * cml_tokenizer_free.
+ * Train a byte-level BPE tokenizer on a corpus up to target_vocab_size; NULL on error.
  * @param corpus (const char**)
  * @param num_docs (int)
  * @param target_vocab_size (int)
@@ -1844,7 +1818,6 @@ CMLTokenizer* cml_tokenizer_train(const char** corpus, int num_docs, int target_
     }
     int vocab_size = 0, num_merges = 0;
 
-    /* Initial vocabulary: one token per distinct byte in the corpus. */
     int byte_id[256];
     for (int i = 0; i < 256; i++)
         byte_id[i] = -1;
@@ -1862,7 +1835,6 @@ CMLTokenizer* cml_tokenizer_train(const char** corpus, int num_docs, int target_
         }
     }
 
-    /* Each document becomes a sequence of current token ids (initially byte ids). */
     for (int d = 0; d < num_docs; d++) {
         const char* s = corpus[d];
         int len       = s ? (int)strlen(s) : 0;
@@ -1870,8 +1842,15 @@ CMLTokenizer* cml_tokenizer_train(const char** corpus, int num_docs, int target_
         if (len == 0)
             continue;
         seqs[d] = cml_malloc((size_t)len * sizeof(int));
+        if (!seqs[d]) {
+            slen[d] = 0;
+            continue;
+        }
+        int w = 0;
         for (int i = 0; i < len; i++)
-            seqs[d][i] = byte_id[(unsigned char)s[i]];
+            if (byte_id[(unsigned char)s[i]] >= 0)
+                seqs[d][w++] = byte_id[(unsigned char)s[i]];
+        slen[d] = w;
     }
 
     while (vocab_size < target_vocab_size) {
@@ -1902,7 +1881,7 @@ CMLTokenizer* cml_tokenizer_train(const char** corpus, int num_docs, int target_
             }
         if (best < 0 || best_count < 2) {
             cml_free(slots);
-            break; /* nothing repeats -> further merges would not compress */
+            break;
         }
         int a = slots[best].a, b = slots[best].b;
         cml_free(slots);
@@ -1917,7 +1896,6 @@ CMLTokenizer* cml_tokenizer_train(const char** corpus, int num_docs, int target_
         vocab[vocab_size++]       = ns;
         merge_pairs[num_merges++] = cml_strdup(ns);
 
-        /* Replace every adjacent (a,b) with the new id, left to right. */
         for (int d = 0; d < num_docs; d++) {
             int w = 0;
             for (int i = 0; i < slen[d];) {

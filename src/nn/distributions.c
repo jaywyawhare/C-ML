@@ -3,9 +3,10 @@
 #include <math.h>
 
 #include "cml.h"
+#include "ops/uops.h"
 
-#define LOG_2PI 1.8378770664093453f       /* log(2*pi) */
-#define HALF_LOG_2PIE 1.4189385332046727f /* 0.5*log(2*pi*e) */
+#define LOG_2PI 1.8378770664093453f
+#define HALF_LOG_2PIE 1.4189385332046727f
 
 /**
  * Elementwise add of a scalar constant (autograd-safe: constant has no grad).
@@ -36,7 +37,7 @@ Tensor* cml_normal_rsample(Tensor* loc, Tensor* scale) {
     if (!loc || !scale)
         return NULL;
     TensorConfig cfg = cfg_of(loc);
-    Tensor* eps      = tensor_randn(loc->shape, loc->ndim, &cfg); /* detached noise */
+    Tensor* eps      = tensor_randn(loc->shape, loc->ndim, &cfg);
     if (!eps)
         return NULL;
     return cml_add(loc, cml_mul(scale, eps));
@@ -45,7 +46,7 @@ Tensor* cml_normal_rsample(Tensor* loc, Tensor* scale) {
 Tensor* cml_normal_log_prob(Tensor* loc, Tensor* scale, Tensor* value) {
     if (!loc || !scale || !value)
         return NULL;
-    Tensor* z    = cml_div(cml_sub(value, loc), scale); /* standardized */
+    Tensor* z    = cml_div(cml_sub(value, loc), scale);
     Tensor* quad = mul_c(cml_mul(z, z), -0.5f);
     return add_c(cml_sub(quad, cml_log(scale)), -0.5f * LOG_2PI);
 }
@@ -101,18 +102,18 @@ Tensor* cml_categorical_log_prob(Tensor* logits, Tensor* indices) {
     if (!logits || !indices || logits->ndim != 2)
         return NULL;
     int k           = logits->shape[1];
-    Tensor* logp    = cml_log(cml_softmax(logits, -1)); /* [N,K] */
-    Tensor* one_hot = cml_one_hot(indices, k);          /* [N,K], detached */
+    Tensor* logp    = uop_log_softmax_lastdim(logits);
+    Tensor* one_hot = cml_one_hot(indices, k);
     if (!one_hot)
         return NULL;
-    return cml_sum(cml_mul(one_hot, logp), -1, false); /* [N] */
+    return cml_sum(cml_mul(one_hot, logp), -1, false);
 }
 
 Tensor* cml_categorical_entropy(Tensor* logits) {
     if (!logits)
         return NULL;
     Tensor* p    = cml_softmax(logits, -1);
-    Tensor* plog = cml_mul(p, cml_log(p));
+    Tensor* plog = cml_mul(p, uop_log_softmax_lastdim(logits));
     return mul_c(cml_sum(plog, -1, false), -1.0f);
 }
 
@@ -124,7 +125,6 @@ Tensor* cml_gumbel_softmax(Tensor* logits, float tau, bool hard) {
     if (!u || tensor_ensure_executed(u) != 0)
         return NULL;
 
-    /* Gumbel noise g = -log(-log(u)) built as a detached constant. */
     Tensor* gnoise = cml_zeros(logits->shape, logits->ndim, &cfg);
     if (!gnoise)
         return NULL;
@@ -142,9 +142,6 @@ Tensor* cml_gumbel_softmax(Tensor* logits, float tau, bool hard) {
     if (!hard)
         return y;
 
-    /* Straight-through: forward value is one-hot(argmax(y)), gradient flows through
-     * the soft sample. Build the one-hot and the detached soft term as plain
-     * grad-free constants to avoid aliasing the lazy graph node y. */
     if (tensor_ensure_executed(y) != 0)
         return NULL;
     const float* yv = (const float*)tensor_data_ptr(y);
@@ -165,5 +162,5 @@ Tensor* cml_gumbel_softmax(Tensor* logits, float tau, bool hard) {
             sd[r * k + c] = yv[r * k + c];
         yhd[r * k + am] = 1.0f;
     }
-    return cml_add(yh, cml_sub(y, soft)); /* forward == yh, grad == d/d logits of y */
+    return cml_add(yh, cml_sub(y, soft));
 }

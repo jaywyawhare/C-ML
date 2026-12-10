@@ -20,14 +20,14 @@ typedef struct MultiHeadAttention {
     int num_heads;
     int head_dim;
     float dropout;
-    Parameter* W_q; // [embed_dim, embed_dim]
-    Parameter* W_k; // [embed_dim, embed_dim]
-    Parameter* W_v; // [embed_dim, embed_dim]
-    Parameter* W_o; // [embed_dim, embed_dim]
-    Parameter* b_q; // [embed_dim]
-    Parameter* b_k; // [embed_dim]
-    Parameter* b_v; // [embed_dim]
-    Parameter* b_o; // [embed_dim]
+    Parameter* W_q;
+    Parameter* W_k;
+    Parameter* W_v;
+    Parameter* W_o;
+    Parameter* b_q;
+    Parameter* b_k;
+    Parameter* b_v;
+    Parameter* b_o;
     bool use_flash;
     bool flash_causal;
     FlashAttentionConfig flash_config;
@@ -58,14 +58,14 @@ typedef struct TransformerEncoderLayer {
     int dim_feedforward;
     float dropout;
     MultiHeadAttention* self_attn;
-    Parameter* linear1_weight; // [dim_feedforward, d_model]
-    Parameter* linear1_bias;   // [dim_feedforward]
-    Parameter* linear2_weight; // [d_model, dim_feedforward]
-    Parameter* linear2_bias;   // [d_model]
-    Parameter* norm1_weight;   // [d_model]
-    Parameter* norm1_bias;     // [d_model]
-    Parameter* norm2_weight;   // [d_model]
-    Parameter* norm2_bias;     // [d_model]
+    Parameter* linear1_weight;
+    Parameter* linear1_bias;
+    Parameter* linear2_weight;
+    Parameter* linear2_bias;
+    Parameter* norm1_weight;
+    Parameter* norm1_bias;
+    Parameter* norm2_weight;
+    Parameter* norm2_bias;
     float norm_eps;
 } TransformerEncoderLayer;
 
@@ -78,8 +78,8 @@ typedef struct TransformerEncoder {
     int num_layers;
     int d_model;
     TransformerEncoderLayer** layers;
-    Parameter* norm_weight; // Final layer norm [d_model]
-    Parameter* norm_bias;   // Final layer norm [d_model]
+    Parameter* norm_weight;
+    Parameter* norm_bias;
     float norm_eps;
 } TransformerEncoder;
 
@@ -93,17 +93,17 @@ typedef struct TransformerDecoderLayer {
     int nhead;
     int dim_feedforward;
     float dropout;
-    MultiHeadAttention* self_attn;  // Self-attention
-    MultiHeadAttention* cross_attn; // Cross-attention (encoder-decoder)
-    Parameter* linear1_weight;      // [dim_feedforward, d_model]
-    Parameter* linear1_bias;        // [dim_feedforward]
-    Parameter* linear2_weight;      // [d_model, dim_feedforward]
-    Parameter* linear2_bias;        // [d_model]
-    Parameter* norm1_weight;        // [d_model] (after self-attn)
+    MultiHeadAttention* self_attn;
+    MultiHeadAttention* cross_attn;
+    Parameter* linear1_weight;
+    Parameter* linear1_bias;
+    Parameter* linear2_weight;
+    Parameter* linear2_bias;
+    Parameter* norm1_weight;
     Parameter* norm1_bias;
-    Parameter* norm2_weight; // [d_model] (after cross-attn)
+    Parameter* norm2_weight;
     Parameter* norm2_bias;
-    Parameter* norm3_weight; // [d_model] (after FFN)
+    Parameter* norm3_weight;
     Parameter* norm3_bias;
     float norm_eps;
 } TransformerDecoderLayer;
@@ -120,7 +120,7 @@ typedef struct TransformerDecoder {
     int num_layers;
     int d_model;
     TransformerDecoderLayer** layers;
-    Parameter* norm_weight; // Final layer norm [d_model]
+    Parameter* norm_weight;
     Parameter* norm_bias;
     float norm_eps;
 } TransformerDecoder;
@@ -130,8 +130,8 @@ TransformerDecoder* nn_transformer_decoder(int d_model, int nhead, int dim_feedf
                                            DeviceType device);
 
 typedef struct KVCache {
-    Tensor* key_cache;   // [batch, num_heads, max_seq_len, head_dim]
-    Tensor* value_cache; // [batch, num_heads, max_seq_len, head_dim]
+    Tensor* key_cache;
+    Tensor* value_cache;
     int max_seq_len;
     int current_len;
 } KVCache;
@@ -151,8 +151,10 @@ Tensor* multihead_attention_forward_cached(MultiHeadAttention* mha, Tensor* quer
 
 void multihead_attention_set_flash(MultiHeadAttention* mha, bool enabled, bool causal);
 
+Tensor* nn_causal_mask(int seq_q, int seq_k);
+
 #ifdef __cplusplus
 }
 #endif
 
-#endif // CML_NN_LAYERS_TRANSFORMER_H
+#endif

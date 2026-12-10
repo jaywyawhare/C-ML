@@ -1,5 +1,6 @@
 #include "nn/state.h"
 #include "core/safetensors.h"
+#include "core/serialization.h"
 #include "core/logging.h"
 #include <math.h>
 #include <stdlib.h>
@@ -131,6 +132,19 @@ static int collect_params(const Module* module, StateDict* sd, const char* prefi
         if (nn_state_dict_set(sd, key, p->tensor) != 0)
             return -1;
     }
+    for (int i = 0; i < module->num_buffers; ++i) {
+        Tensor* b = module->buffers[i];
+        if (!b)
+            continue;
+        const char* bn =
+            (module->buffer_names && module->buffer_names[i]) ? module->buffer_names[i] : "buffer";
+        if (prefix && prefix[0])
+            snprintf(key, sizeof(key), "%s.%s", prefix, bn);
+        else
+            snprintf(key, sizeof(key), "%s", bn);
+        if (nn_state_dict_set(sd, key, b) != 0)
+            return -1;
+    }
     Module* sub = module->next;
     int idx     = 0;
     while (sub) {
@@ -166,8 +180,8 @@ StateDict* nn_get_state_dict(const Module* module, const char* prefix) {
 }
 
 /**
- * Copy matching tensors from `sd` into `module`'s parameters by key. Mismatched
- * sizes are skipped; with `strict`, missing keys also make the call fail (-1).
+ * Copy tensors from `sd` into `module`'s parameters by key, converting dtypes. Shape
+ * mismatches always fail (-1); with `strict`, keys missing from either side also fail.
  * @param module (Module*)
  * @param sd (const StateDict*)
  * @param strict (bool)
@@ -183,26 +197,28 @@ int nn_load_state_dict(Module* module, const StateDict* sd, bool strict) {
     int rc = 0;
     for (int i = 0; i < sd->count; ++i) {
         const char* key = sd->entries[i].key;
-        Tensor* src     = sd->entries[i].value;
         Tensor* dst     = nn_state_dict_get(mod_sd, key);
         if (!dst) {
             if (strict) {
-                LOG_ERROR("nn_load_state_dict: key '%s' not found in module", key);
+                LOG_ERROR("nn_load_state_dict: unexpected key '%s' not found in module", key);
                 rc = -1;
+            } else {
+                LOG_WARNING("nn_load_state_dict: skipping unexpected key '%s'", key);
             }
             continue;
         }
-        if (src->numel != dst->numel) {
-            LOG_ERROR("nn_load_state_dict: size mismatch for key '%s': "
-                      "source %zu != dest %zu",
-                      key, src->numel, dst->numel);
+        if (tensor_load_checked(dst, sd->entries[i].value, key) != 0)
             rc = -1;
+    }
+    for (int i = 0; i < mod_sd->count; ++i) {
+        if (nn_state_dict_get(sd, mod_sd->entries[i].key))
             continue;
-        }
-        size_t byte_size = src->numel * cml_dtype_size(src->dtype);
-        if (dst->data && src->data) {
-            memcpy(dst->data, src->data, byte_size);
-            dst->is_executed = true;
+        if (strict) {
+            LOG_ERROR("nn_load_state_dict: missing key '%s'", mod_sd->entries[i].key);
+            rc = -1;
+        } else {
+            LOG_WARNING("nn_load_state_dict: key '%s' not in state dict, left unchanged",
+                        mod_sd->entries[i].key);
         }
     }
     nn_state_dict_free(mod_sd);
@@ -337,7 +353,7 @@ int nn_state_dict_lerp(StateDict* dst, const StateDict* src, float alpha) {
         Tensor* d = nn_state_dict_get(dst, src->entries[i].key);
         if (!s || !d || s->numel != d->numel)
             continue;
-        if (!s->data || !d->data)
+        if (s->dtype != DTYPE_FLOAT32 || d->dtype != DTYPE_FLOAT32 || !s->data || !d->data)
             continue;
         float* sf = (float*)s->data;
         float* df = (float*)d->data;
@@ -476,8 +492,8 @@ void cml_weight_avg_update_ema(CMLWeightAvg* wa, const Module* model) {
     StateDict* cur = nn_get_state_dict(model, NULL);
     if (!cur)
         return;
-    nn_state_dict_lerp(wa->avg, cur, 1.0f - wa->decay); /* dst = alpha*src + (1-alpha)*dst */
-    nn_state_dict_free(cur);                            /* refs live params; values untouched */
+    nn_state_dict_lerp(wa->avg, cur, 1.0f - wa->decay);
+    nn_state_dict_free(cur);
     wa->count++;
 }
 
@@ -492,7 +508,7 @@ void cml_weight_avg_update_swa(CMLWeightAvg* wa, const Module* model) {
     StateDict* cur = nn_get_state_dict(model, NULL);
     if (!cur)
         return;
-    float alpha = 1.0f / (float)(wa->count + 1); /* equal weight to each snapshot */
+    float alpha = 1.0f / (float)(wa->count + 1);
     nn_state_dict_lerp(wa->avg, cur, alpha);
     nn_state_dict_free(cur);
     wa->count++;

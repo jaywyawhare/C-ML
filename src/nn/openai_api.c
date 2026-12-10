@@ -4,6 +4,7 @@
 #include "nn/llama.h"
 #include "nn/llm_ops.h"
 #include "core/logging.h"
+#include "core/threefry.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -19,8 +20,6 @@
 
 #define HTTP_BUF_SIZE (256 * 1024)
 #define MAX_MESSAGES 64
-
-/* Minimal JSON helpers */
 
 /**
  * Point just past "key": in a flat JSON string, at the start of its value; NULL if absent.
@@ -173,8 +172,6 @@ static int parse_messages(const char* json, ChatMessage* msgs, int max_msgs) {
     return count;
 }
 
-/* HTTP helpers */
-
 /**
  * Read an HTTP request into `buf`, continuing until the body satisfies Content-Length.
  * @param fd (int)
@@ -249,10 +246,12 @@ static void send_http_response(int fd, int status_code, const char* status_text,
 static void send_sse_chunk(int fd, const char* data) {
     char buf[16384];
     int n = snprintf(buf, sizeof(buf), "data: %s\n\n", data);
+    if (n < 0)
+        return;
+    if ((size_t)n >= sizeof(buf))
+        n = (int)sizeof(buf) - 1;
     send(fd, buf, (size_t)n, MSG_NOSIGNAL);
 }
-
-/* Chat completion ID generator */
 
 /**
  * Format a unique "chatcmpl-<time>-<counter>" completion id into `buf`.
@@ -264,8 +263,6 @@ static void generate_id(char* buf, size_t size) {
     static int counter = 0;
     snprintf(buf, size, "chatcmpl-%ld-%d", (long)time(NULL), counter++);
 }
-
-/* Route handlers */
 
 /**
  * GET /health: respond with a small JSON ok status.
@@ -333,8 +330,13 @@ static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json
     for (int i = 0; i < num_msgs; i++) {
         int written = snprintf(prompt + prompt_off, sizeof(prompt) - prompt_off, "[%s]: %s\n",
                                msgs[i].role, msgs[i].content);
-        if (written > 0)
-            prompt_off += (size_t)written;
+        if (written < 0)
+            break;
+        prompt_off += (size_t)written;
+        if (prompt_off >= sizeof(prompt) - 1) {
+            prompt_off = sizeof(prompt) - 1;
+            break;
+        }
     }
 
     CMLGenerationConfig gen_config = cml_generation_default_config();
@@ -367,29 +369,37 @@ static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json
 
         int num_prompt_tokens = 0;
         int* prompt_tokens    = cml_tokenizer_encode(tokenizer, prompt, &num_prompt_tokens);
-        if (!prompt_tokens || num_prompt_tokens == 0) {
+        int max_new           = max_tokens > 0 ? max_tokens : 0;
+        int* history =
+            prompt_tokens && num_prompt_tokens > 0
+                ? (int*)cml_malloc(((size_t)num_prompt_tokens + (size_t)max_new) * sizeof(int))
+                : NULL;
+        if (!history) {
             send_sse_chunk(fd, "[DONE]");
             cml_free(prompt_tokens);
             return;
         }
+        memcpy(history, prompt_tokens, (size_t)num_prompt_tokens * sizeof(int));
+        int hist_len = num_prompt_tokens;
 
+        if (gen_config.seed != 0)
+            cml_rng_set_global_seed(gen_config.seed);
         cml_llama_reset(model);
 
-        for (int i = 0; i < max_tokens; i++) {
-            int seq_len = (i == 0) ? num_prompt_tokens : 1;
-            const int* input_tokens =
-                (i == 0) ? prompt_tokens : &prompt_tokens[num_prompt_tokens + i - 1];
+        for (int i = 0; i < max_new; i++) {
+            int seq_len             = (i == 0) ? num_prompt_tokens : 1;
+            const int* input_tokens = (i == 0) ? history : &history[hist_len - 1];
 
             Tensor* logits = cml_llama_forward(model, input_tokens, seq_len);
             if (!logits)
                 break;
 
-            int token_id =
-                cml_llama_sample_token(logits, &gen_config, prompt_tokens, num_prompt_tokens, NULL);
+            int token_id = cml_llama_sample_token(logits, &gen_config, history, hist_len, NULL);
             tensor_free(logits);
 
-            if (token_id == gen_config.eos_token_id)
+            if (token_id < 0 || token_id == gen_config.eos_token_id)
                 break;
+            history[hist_len++] = token_id;
 
             char* token_text = cml_tokenizer_decode(tokenizer, &token_id, 1);
             if (!token_text)
@@ -433,13 +443,27 @@ static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json
         send_sse_chunk(fd, done_json);
         send_sse_chunk(fd, "[DONE]");
 
+        cml_free(history);
         cml_free(prompt_tokens);
     } else {
         CMLGenerationResult* result = cml_llama_generate(model, prompt, &gen_config);
-        if (!result || !result->text) {
+        int prompt_tokens_count     = 0;
+        int* pt                     = cml_tokenizer_encode(tokenizer, prompt, &prompt_tokens_count);
+        cml_free(pt);
+        if (result && (prompt_tokens_count < 0 || prompt_tokens_count > result->num_tokens))
+            prompt_tokens_count = result->num_tokens;
+        int completion_tokens = result ? result->num_tokens - prompt_tokens_count : 0;
+        char* completion =
+            result ? (completion_tokens > 0
+                          ? cml_tokenizer_decode(tokenizer, result->token_ids + prompt_tokens_count,
+                                                 completion_tokens)
+                          : cml_strdup(""))
+                   : NULL;
+        if (!result || !completion) {
             const char* err = "{\"error\":{\"message\":\"Generation failed\","
                               "\"type\":\"server_error\"}}";
             send_http_response(fd, 500, "Internal Server Error", "application/json", err);
+            cml_free(completion);
             if (result)
                 cml_generation_result_free(result);
             return;
@@ -447,22 +471,19 @@ static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json
 
         char escaped[32768];
         size_t ei = 0;
-        for (size_t i = 0; result->text[i] && ei < sizeof(escaped) - 2; i++) {
-            if (result->text[i] == '"' || result->text[i] == '\\') {
+        for (size_t i = 0; completion[i] && ei < sizeof(escaped) - 2; i++) {
+            if (completion[i] == '"' || completion[i] == '\\') {
                 escaped[ei++] = '\\';
             }
-            if (result->text[i] == '\n') {
+            if (completion[i] == '\n') {
                 escaped[ei++] = '\\';
                 escaped[ei++] = 'n';
                 continue;
             }
-            escaped[ei++] = result->text[i];
+            escaped[ei++] = completion[i];
         }
         escaped[ei] = '\0';
-
-        int prompt_tokens_count = 0;
-        int* pt                 = cml_tokenizer_encode(tokenizer, prompt, &prompt_tokens_count);
-        cml_free(pt);
+        cml_free(completion);
 
         char resp[65536];
         snprintf(resp, sizeof(resp),
@@ -473,7 +494,7 @@ static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json
                  "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,"
                  "\"total_tokens\":%d}}",
                  comp_id, created, srv->model_name[0] ? srv->model_name : "cml-default", escaped,
-                 prompt_tokens_count, result->num_tokens, prompt_tokens_count + result->num_tokens);
+                 prompt_tokens_count, completion_tokens, result->num_tokens);
 
         send_http_response(fd, 200, "OK", "application/json", resp);
         cml_generation_result_free(result);
@@ -481,10 +502,7 @@ static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json
 }
 
 /**
- * The message array lives on the heap: 64 messages are ~0.5 MB, more than a
- * default macOS secondary-thread stack (512 KB), and the server normally runs
- * on its own thread. On the stack it overflowed (SIGBUS) once inlined into
- * handle_request, even for requests that never reach this handler.
+ * Handle a chat completions request, keeping the message array on the heap.
  * @param fd (int)
  * @param srv (CMLOpenAIServer*)
  * @param body_json (const char*)
@@ -501,8 +519,6 @@ static void handle_chat_completions(int fd, CMLOpenAIServer* srv, const char* bo
     chat_completions(fd, srv, body_json, msgs, num_msgs);
     cml_free(msgs);
 }
-
-/* Request dispatch */
 
 /**
  * Route a raw HTTP request to the health, models, chat-completions or CORS/404 handler.
@@ -543,8 +559,6 @@ static void handle_request(int fd, CMLOpenAIServer* srv, const char* request) {
                            "{\"error\":{\"message\":\"Not found\"}}");
     }
 }
-
-/* Server lifecycle */
 
 /**
  * Allocate an OpenAI-compatible server bound to `port` with default sampling settings.
@@ -667,9 +681,6 @@ int cml_openai_server_run(CMLOpenAIServer* srv) {
     }
 
     while (srv->running) {
-        /* Poll with a timeout instead of blocking in accept(): stop() cannot
-         * rely on shutdown() of a listening socket to wake accept() -- Linux
-         * does, macOS does not, so the server thread never exited there. */
         struct pollfd pfd = {.fd = srv->listen_fd, .events = POLLIN};
         int ready         = poll(&pfd, 1, 100);
         if (ready < 0 && errno != EINTR) {

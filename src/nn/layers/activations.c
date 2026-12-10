@@ -1,4 +1,3 @@
-
 #include "nn/layers/activations.h"
 #include "nn.h"
 #include "autograd/autograd.h"
@@ -64,6 +63,8 @@ ReLU* nn_relu(bool inplace) {
  */
 static Tensor* leaky_relu_forward(Module* module, Tensor* input) {
     LeakyReLU* leaky_relu = (LeakyReLU*)module;
+    if (!leaky_relu || !input)
+        return NULL;
 
     return uop_leaky_relu(input, leaky_relu->negative_slope);
 }
@@ -187,8 +188,8 @@ Tanh* nn_tanh(void) {
 }
 
 /**
- * torch.nn.GELU forward: the tanh approximation 0.5*x*(1+tanh(sqrt(2/pi)*x)). NULL on failure
- * of any intermediate op.
+ * torch.nn.GELU forward: exact 0.5*x*(1+erf(x/sqrt(2))), or with approximate the tanh form
+ * 0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x^3))). NULL on failure of any intermediate op.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -198,70 +199,28 @@ static Tensor* gelu_forward(Module* module, Tensor* input) {
 
     if (!gelu || !input)
         return NULL;
-    const float sqrt_2_pi = 0.7978845608f; // sqrt(2/π)
-    Tensor* scaled        = NULL;
-    Tensor* tanh_result   = NULL;
-    Tensor* one_plus_tanh = NULL;
-    Tensor* half          = NULL;
-    Tensor* output        = NULL;
 
-    int* input_shape    = input->shape;
-    int input_ndim      = input->ndim;
-    TensorConfig config = (TensorConfig){
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-    Tensor* ones = tensor_ones(input_shape, input_ndim, &config);
-    if (!ones)
-        return NULL;
+    int* shape     = input->shape;
+    int ndim       = input->ndim;
+    DType dt       = input->dtype;
+    DeviceType dev = input->device;
 
-    /* Lazy constants (was: eager tensor_ones + tensor_data_ptr fill loop). */
-    Tensor* half_const = uop_fill_ex(input_shape, input_ndim, 0.5f, input->dtype, input->device);
-    if (!half_const) {
-        tensor_free(ones);
-        return NULL;
+    Tensor* inner = NULL;
+    if (gelu->approximate) {
+        Tensor* cubic = uop_mul(uop_mul(input, input), input);
+        Tensor* arg = uop_add(input, uop_mul(uop_fill_ex(shape, ndim, 0.044715f, dt, dev), cubic));
+        inner       = uop_tanh(uop_mul(uop_fill_ex(shape, ndim, 0.7978845608f, dt, dev), arg));
+    } else {
+        inner = uop_erf(uop_mul(uop_fill_ex(shape, ndim, 0.70710678118f, dt, dev), input));
     }
-
-    Tensor* sqrt_const =
-        uop_fill_ex(input_shape, input_ndim, sqrt_2_pi, input->dtype, input->device);
-    if (!sqrt_const) {
-        tensor_free(ones);
-        tensor_free(half_const);
+    if (!inner)
         return NULL;
-    }
 
-    scaled = tensor_mul(sqrt_const, input);
-    tensor_free(sqrt_const);
-    if (!scaled) {
-        tensor_free(ones);
-        tensor_free(half_const);
-        return NULL;
-    }
-
-    tanh_result = tensor_tanh(scaled);
-    tensor_free(scaled);
-    if (!tanh_result) {
-        tensor_free(ones);
-        tensor_free(half_const);
-        return NULL;
-    }
-
-    one_plus_tanh = tensor_add(ones, tanh_result);
-    tensor_free(ones);
-    tensor_free(tanh_result);
-    if (!one_plus_tanh) {
-        tensor_free(half_const);
-        return NULL;
-    }
-
-    half = tensor_mul(half_const, one_plus_tanh);
-    tensor_free(half_const);
-    tensor_free(one_plus_tanh);
+    Tensor* one_plus = uop_add(uop_fill_ex(shape, ndim, 1.0f, dt, dev), inner);
+    Tensor* half     = uop_mul(uop_fill_ex(shape, ndim, 0.5f, dt, dev), one_plus);
     if (!half)
         return NULL;
-
-    output = tensor_mul(input, half);
-    tensor_free(half);
-
-    return output;
+    return uop_mul(input, half);
 }
 
 /**
@@ -352,6 +311,10 @@ static Tensor* log_softmax_forward(Module* module, Tensor* input) {
 
     if (!log_softmax || !input)
         return NULL;
+
+    int dim = log_softmax->dim < 0 ? log_softmax->dim + input->ndim : log_softmax->dim;
+    if (input->ndim > 0 && dim == input->ndim - 1)
+        return uop_log_softmax_lastdim(input);
 
     Tensor* softmax_result = tensor_softmax(input, log_softmax->dim);
     if (!softmax_result)

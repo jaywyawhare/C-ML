@@ -8,9 +8,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.GroupNorm forward: split the C channels into num_groups, normalize each group over
- * its channels and spatial dims per sample, then apply the optional per-channel affine.
- * Expects >=2D [N,C,...]; NULL on rank or channel mismatch.
+ * GroupNorm forward over [N,C,...] with optional per-channel affine; NULL on shape mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -183,6 +181,11 @@ static void groupnorm_free(Module* module) { cml_free(module); }
  */
 GroupNorm* nn_groupnorm(int num_groups, int num_channels, float eps, bool affine, DType dtype,
                         DeviceType device) {
+    if (num_groups <= 0 || num_channels <= 0) {
+        LOG_ERROR("GroupNorm: num_groups (%d) and num_channels (%d) must be positive", num_groups,
+                  num_channels);
+        return NULL;
+    }
     if (num_channels % num_groups != 0) {
         LOG_ERROR("num_channels (%d) must be divisible by num_groups (%d)", num_channels,
                   num_groups);

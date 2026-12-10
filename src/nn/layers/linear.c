@@ -39,7 +39,6 @@ Tensor* linear_forward(Module* module, Tensor* input) {
     if (linear->use_bias && bias_param && bias_param->tensor)
         bias = bias_param->tensor;
 
-    /* Single fused IR node: output = input @ weight^T + bias */
     Tensor* output = uop_linear(input, weight, bias);
     if (!output) {
         LOG_ERROR("Linear layer: uop_linear failed");
@@ -84,14 +83,11 @@ static void zeros_init(Tensor* tensor, int out_features) {
     if (!tensor)
         return;
 
-    float* data = (float*)tensor_data_ptr(tensor);
+    void* data = tensor_data_ptr(tensor);
     if (!data)
         return;
 
-    size_t numel = tensor->numel;
-    for (size_t i = 0; i < numel; i++) {
-        data[i] = 0.0f;
-    }
+    memset(data, 0, tensor->numel * cml_dtype_size(tensor->dtype));
 }
 
 /**

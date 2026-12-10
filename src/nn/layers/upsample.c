@@ -39,9 +39,6 @@ static Tensor* interpolate_nearest_4d(Tensor* input, int out_h, int out_w) {
     int in_h     = input->shape[2];
     int in_w     = input->shape[3];
 
-    /* Integer upscale = pure repeat -> reshape + expand + reshape (lazy, so it
-     * builds IR and is graph-autodiff differentiable). Non-integer nearest
-     * falls through to the eager reference below. */
     if (in_h > 0 && in_w > 0 && out_h % in_h == 0 && out_w % in_w == 0) {
         int kh = out_h / in_h, kw = out_w / in_w;
         int s6[6]        = {batch, channels, in_h, 1, in_w, 1};
@@ -59,7 +56,9 @@ static Tensor* interpolate_nearest_4d(Tensor* input, int out_h, int out_w) {
         return uop_reshape(t2, &r2);
     }
 
-    tensor_ensure_executed(input);
+    if (nn_eager_grad_unsupported(input, "interpolate non-integer nearest") ||
+        input->dtype != DTYPE_FLOAT32)
+        return NULL;
     int out_shape[]     = {batch, channels, out_h, out_w};
     TensorConfig config = (TensorConfig){
         .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
@@ -67,8 +66,12 @@ static Tensor* interpolate_nearest_4d(Tensor* input, int out_h, int out_w) {
     if (!output)
         return NULL;
 
-    float* in_data  = (float*)input->data;
-    float* out_data = (float*)output->data;
+    float* in_data  = (float*)tensor_data_ptr(input);
+    float* out_data = (float*)tensor_data_ptr(output);
+    if (!in_data || !out_data) {
+        tensor_free(output);
+        return NULL;
+    }
 
     float scale_h = (float)in_h / (float)out_h;
     float scale_w = (float)in_w / (float)out_w;
@@ -131,14 +134,20 @@ static inline float interp_src_coord(int o, float scale, int out, bool align_cor
  */
 static Tensor* interp_alloc_output(Tensor* input, int out_h, int out_w, float** in_data,
                                    float** out_data) {
+    if (input->dtype != DTYPE_FLOAT32)
+        return NULL;
     int out_shape[]     = {input->shape[0], input->shape[1], out_h, out_w};
     TensorConfig config = {
         .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
     Tensor* output = tensor_zeros(out_shape, 4, &config);
     if (!output)
         return NULL;
-    *in_data  = (float*)input->data;
-    *out_data = (float*)output->data;
+    *in_data  = (float*)tensor_data_ptr(input);
+    *out_data = (float*)tensor_data_ptr(output);
+    if (!*in_data || !*out_data) {
+        tensor_free(output);
+        return NULL;
+    }
     return output;
 }
 
@@ -152,6 +161,8 @@ static Tensor* interp_alloc_output(Tensor* input, int out_h, int out_w, float** 
  * @return (Tensor*)
  */
 static Tensor* interpolate_bilinear_4d(Tensor* input, int out_h, int out_w, bool align_corners) {
+    if (nn_eager_grad_unsupported(input, "interpolate bilinear"))
+        return NULL;
     int batch    = input->shape[0];
     int channels = input->shape[1];
     int in_h     = input->shape[2];
@@ -234,6 +245,8 @@ static inline int clamp_int(int v, int lo, int hi) {
  * @return (Tensor*)
  */
 static Tensor* interpolate_bicubic_4d(Tensor* input, int out_h, int out_w, bool align_corners) {
+    if (nn_eager_grad_unsupported(input, "interpolate bicubic"))
+        return NULL;
     int batch    = input->shape[0];
     int channels = input->shape[1];
     int in_h     = input->shape[2];
@@ -265,7 +278,6 @@ static Tensor* interpolate_bicubic_4d(Tensor* input, int out_h, int out_w, bool 
 
                     float val = 0.0f;
 
-                    /* 4x4 bicubic neighbourhood */
                     for (int j = -1; j <= 2; j++) {
                         float ky = bicubic_kernel(fh - j);
                         int sy   = clamp_int(h_floor + j, 0, in_h - 1);
@@ -346,6 +358,8 @@ Tensor* f_interpolate(Tensor* input, const int* output_size, int num_dims, Upsam
  * @return (Tensor*)
  */
 static Tensor* upsample_nearest_5d(Tensor* input, int out_d, int out_h, int out_w) {
+    if (nn_eager_grad_unsupported(input, "interpolate 5D nearest"))
+        return NULL;
     int N = input->shape[0], C = input->shape[1];
     int in_d = input->shape[2], in_h = input->shape[3], in_w = input->shape[4];
 
@@ -357,7 +371,7 @@ static Tensor* upsample_nearest_5d(Tensor* input, int out_d, int out_h, int out_
         return NULL;
     tensor_ensure_executed(output);
 
-    float* in_data  = (float*)tensor_data_ptr(input);
+    float* in_data  = input->dtype == DTYPE_FLOAT32 ? (float*)tensor_data_ptr(input) : NULL;
     float* out_data = (float*)tensor_data_ptr(output);
     if (!in_data || !out_data) {
         tensor_free(output);
@@ -405,7 +419,6 @@ Tensor* upsample_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    /* 5D path: [N, C, D, H, W] */
     if (input->ndim == 5) {
         int in_d = input->shape[2], in_h = input->shape[3], in_w = input->shape[4];
         int out_d, out_h, out_w;
@@ -436,7 +449,6 @@ Tensor* upsample_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    /* 4D path: [N, C, H, W] */
     int in_h = input->shape[2];
     int in_w = input->shape[3];
 
@@ -458,22 +470,8 @@ Tensor* upsample_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    /* For nearest and bilinear, delegate to tensor_interpolate when the mode
-     * maps directly.  Bicubic is handled locally. */
-    if (layer->mode == UPSAMPLE_NEAREST) {
-        int size[]     = {out_h, out_w};
-        Tensor* result = tensor_interpolate(input, size, 2, INTERP_NEAREST);
-        return result;
-    } else if (layer->mode == UPSAMPLE_BILINEAR) {
-        int size[]     = {out_h, out_w};
-        Tensor* result = tensor_interpolate(input, size, 2, INTERP_BILINEAR);
-        return result;
-    } else if (layer->mode == UPSAMPLE_BICUBIC) {
-        return interpolate_bicubic_4d(input, out_h, out_w, layer->align_corners);
-    }
-
-    LOG_ERROR("Upsample: unsupported mode %d", (int)layer->mode);
-    return NULL;
+    int size[] = {out_h, out_w};
+    return f_interpolate(input, size, 2, layer->mode, layer->align_corners);
 }
 
 /**

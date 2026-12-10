@@ -24,6 +24,15 @@ static Tensor* conv3d_forward(Module* module, Tensor* input) {
                   input->ndim);
         return NULL;
     }
+    if (!conv->weight || !conv->weight->tensor) {
+        LOG_ERROR("Conv3d missing weight parameter");
+        return NULL;
+    }
+    if (input->shape[1] != conv->in_channels) {
+        LOG_ERROR("Conv3d: input channels (%d) doesn't match expected (%d)", input->shape[1],
+                  conv->in_channels);
+        return NULL;
+    }
 
     Conv3DParams params = {
         .kernel_size = {conv->kernel_size[0], conv->kernel_size[1], conv->kernel_size[2]},

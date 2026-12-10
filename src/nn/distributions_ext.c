@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "cml.h"
+#include "ops/uops.h"
 #include "core/threefry.h"
 
 #define LOG_2PI 1.8378770664093453f
@@ -65,7 +66,7 @@ static TensorConfig cfg_of(Tensor* t) {
  * @return (Tensor*)
  */
 static Tensor* sampler_out(Tensor* t, float** od, size_t* n, CMLRNGState** rng) {
-    if (!t || tensor_ensure_executed(t) != 0)
+    if (!t || t->dtype != DTYPE_FLOAT32 || tensor_ensure_executed(t) != 0)
         return NULL;
     TensorConfig cfg = cfg_of(t);
     Tensor* out      = cml_zeros(t->shape, t->ndim, &cfg);
@@ -341,6 +342,8 @@ Tensor* cml_cauchy_entropy(Tensor* scale) { return scale ? add_c(cml_log(scale),
  * @return (float)
  */
 static float sample_gamma_scalar(CMLRNGState* rng, float shape) {
+    if (!(shape > 0.0f) || isinf(shape))
+        return NAN;
     if (shape < 1.0f) {
         float u;
         cml_rng_uniform(rng, &u, 1);
@@ -374,7 +377,8 @@ static float sample_gamma_scalar(CMLRNGState* rng, float shape) {
  * @return (Tensor*)
  */
 Tensor* cml_gamma_sample(Tensor* concentration, Tensor* rate) {
-    if (!rate || tensor_ensure_executed(rate) != 0)
+    if (!concentration || !rate || rate->dtype != DTYPE_FLOAT32 ||
+        rate->numel != concentration->numel || tensor_ensure_executed(rate) != 0)
         return NULL;
     float* od;
     size_t n;
@@ -450,7 +454,8 @@ Tensor* cml_gamma_entropy(Tensor* concentration, Tensor* rate) {
  * @return (Tensor*)
  */
 Tensor* cml_beta_sample(Tensor* c1, Tensor* c0) {
-    if (!c0 || tensor_ensure_executed(c0) != 0)
+    if (!c1 || !c0 || c0->dtype != DTYPE_FLOAT32 || c0->numel != c1->numel ||
+        tensor_ensure_executed(c0) != 0)
         return NULL;
     float* od;
     size_t n;
@@ -1052,7 +1057,6 @@ Tensor* cml_mvn_log_prob(Tensor* loc, Tensor* covariance, Tensor* value) {
     if (!z)
         return NULL;
     for (int r = 0; r < rows; r++) {
-        /* Forward substitution L z = (x - mu); maha = ||z||^2. */
         double maha = 0.0;
         for (int i = 0; i < d; i++) {
             double acc = (double)xv[r * d + i] - (double)mu[i];
@@ -1211,8 +1215,8 @@ static Tensor* kl_bernoulli(Tensor* p, Tensor* q) {
  */
 static Tensor* kl_categorical(Tensor* lp, Tensor* lq) {
     Tensor* p    = cml_softmax(lp, -1);
-    Tensor* logp = cml_log(p);
-    Tensor* logq = cml_log(cml_softmax(lq, -1));
+    Tensor* logp = uop_log_softmax_lastdim(lp);
+    Tensor* logq = uop_log_softmax_lastdim(lq);
     return cml_sum(cml_mul(p, cml_sub(logp, logq)), -1, false);
 }
 

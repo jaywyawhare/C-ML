@@ -4,10 +4,26 @@
 #include "autograd/forward_ops.h"
 #include "ops/uops.h"
 #include "core/logging.h"
+#include "autograd/autograd.h"
 #include <stdlib.h>
 #include <math.h>
 #include <float.h>
 #include "alloc/cml_allocator.h"
+
+/**
+ * True (after logging) when `input` needs grads the eager host loop behind `op` cannot produce.
+ * @param input (Tensor*)
+ * @param op (const char*)
+ * @return (bool)
+ */
+bool nn_eager_grad_unsupported(Tensor* input, const char* op) {
+    if (!autograd_is_grad_enabled() || !tensor_requires_grad(input))
+        return false;
+    LOG_ERROR("%s: this configuration runs an eager host loop with no backward; "
+              "run it under no_grad or pick a differentiable configuration",
+              op);
+    return true;
+}
 
 /**
  * Output size of one pooled spatial axis from the kernel/stride/padding/dilation; ceil_mode
@@ -24,8 +40,11 @@ static int pool2d_out_dim(int in_size, int kernel, int stride, int padding, int 
                           bool ceil_mode) {
     int numer = in_size + 2 * padding - dilation * (kernel - 1) - 1;
     int out   = numer / stride + 1;
-    if (ceil_mode && (numer % stride) != 0)
+    if (ceil_mode && (numer % stride) != 0) {
         out++;
+        if ((out - 1) * stride >= in_size + padding)
+            out--;
+    }
     return out;
 }
 
@@ -232,15 +251,11 @@ static Tensor* pool_alloc_output(Tensor* input, const int* shape, int ndim, floa
 static Tensor* maxpool3d_forward(Module* module, Tensor* input) {
     MaxPool3d* pool = (MaxPool3d*)module;
     if (!input || input->ndim != 5)
-        return NULL; // [N, C, D, H, W]
+        return NULL;
 
     int N = input->shape[0], C = input->shape[1];
     int D = input->shape[2], H = input->shape[3], W = input->shape[4];
 
-    /* Lazy, composed from the tested 2D pool - no new UOP. Max is separable, so
-     * a 3D max-pool == pool (H,W) then pool D. Each axis is placed in the 2D
-     * pool's spatial slot via reshape (no permute needed); backward is automatic
-     * from the reshape/pool grad rules. (dilation=1 path; eager fallback below.) */
     if (pool->dilation[0] == 1 && pool->dilation[1] == 1 && pool->dilation[2] == 1) {
         int s1[4]        = {N * C * D, 1, H, W};
         ReshapeParams r1 = {.new_shape = s1, .new_ndim = 4};
@@ -253,7 +268,7 @@ static Tensor* maxpool3d_forward(Module* module, Tensor* input) {
                             .dilation          = {1, 1},
                             .ceil_mode         = pool->ceil_mode,
                             .count_include_pad = false};
-        Tensor* y1       = uop_maxpool2d(x1, &pHW); /* [N*C*D, 1, oh, ow] */
+        Tensor* y1       = uop_maxpool2d(x1, &pHW);
         if (!y1 || y1->ndim != 4)
             return NULL;
         int oh = y1->shape[2], ow = y1->shape[3];
@@ -269,7 +284,7 @@ static Tensor* maxpool3d_forward(Module* module, Tensor* input) {
                            .dilation          = {1, 1},
                            .ceil_mode         = pool->ceil_mode,
                            .count_include_pad = false};
-        Tensor* y2      = uop_maxpool2d(x2, &pD); /* [N*C, 1, od, oh*ow] */
+        Tensor* y2      = uop_maxpool2d(x2, &pD);
         if (!y2 || y2->ndim != 4)
             return NULL;
         int od = y2->shape[2];
@@ -279,36 +294,21 @@ static Tensor* maxpool3d_forward(Module* module, Tensor* input) {
         return uop_reshape(y2, &r3);
     }
 
-    /* Eager fallback (dilation != 1). */
+    if (nn_eager_grad_unsupported(input, "MaxPool3d dilated") || input->dtype != DTYPE_FLOAT32)
+        return NULL;
     tensor_ensure_executed(input);
     float* in_data = (float*)input->data;
     if (!in_data)
         return NULL;
 
-    int out_d = (D + 2 * pool->padding[0] - pool->dilation[0] * (pool->kernel_size[0] - 1) - 1) /
-                    pool->stride[0] +
-                1;
-    int out_h = (H + 2 * pool->padding[1] - pool->dilation[1] * (pool->kernel_size[1] - 1) - 1) /
-                    pool->stride[1] +
-                1;
-    int out_w = (W + 2 * pool->padding[2] - pool->dilation[2] * (pool->kernel_size[2] - 1) - 1) /
-                    pool->stride[2] +
-                1;
-
-    if (pool->ceil_mode) {
-        if ((D + 2 * pool->padding[0] - pool->dilation[0] * (pool->kernel_size[0] - 1) - 1) %
-                pool->stride[0] !=
-            0)
-            out_d++;
-        if ((H + 2 * pool->padding[1] - pool->dilation[1] * (pool->kernel_size[1] - 1) - 1) %
-                pool->stride[1] !=
-            0)
-            out_h++;
-        if ((W + 2 * pool->padding[2] - pool->dilation[2] * (pool->kernel_size[2] - 1) - 1) %
-                pool->stride[2] !=
-            0)
-            out_w++;
-    }
+    int out_d = pool2d_out_dim(D, pool->kernel_size[0], pool->stride[0], pool->padding[0],
+                               pool->dilation[0], pool->ceil_mode);
+    int out_h = pool2d_out_dim(H, pool->kernel_size[1], pool->stride[1], pool->padding[1],
+                               pool->dilation[1], pool->ceil_mode);
+    int out_w = pool2d_out_dim(W, pool->kernel_size[2], pool->stride[2], pool->padding[2],
+                               pool->dilation[2], pool->ceil_mode);
+    if (out_d <= 0 || out_h <= 0 || out_w <= 0)
+        return NULL;
 
     int out_shape[] = {N, C, out_d, out_h, out_w};
     float* out_data;
@@ -399,7 +399,9 @@ MaxPool3d* nn_maxpool3d(int kernel_size, int stride, int padding, int dilation, 
 static Tensor* avgpool3d_forward(Module* module, Tensor* input) {
     AvgPool3d* pool = (AvgPool3d*)module;
     if (!input || input->ndim != 5)
-        return NULL; // [N, C, D, H, W]
+        return NULL;
+    if (nn_eager_grad_unsupported(input, "AvgPool3d") || input->dtype != DTYPE_FLOAT32)
+        return NULL;
 
     tensor_ensure_executed(input);
     float* in_data = (float*)input->data;
@@ -409,18 +411,14 @@ static Tensor* avgpool3d_forward(Module* module, Tensor* input) {
     int N = input->shape[0], C = input->shape[1];
     int D = input->shape[2], H = input->shape[3], W = input->shape[4];
 
-    int out_d = (D + 2 * pool->padding[0] - pool->kernel_size[0]) / pool->stride[0] + 1;
-    int out_h = (H + 2 * pool->padding[1] - pool->kernel_size[1]) / pool->stride[1] + 1;
-    int out_w = (W + 2 * pool->padding[2] - pool->kernel_size[2]) / pool->stride[2] + 1;
-
-    if (pool->ceil_mode) {
-        if ((D + 2 * pool->padding[0] - pool->kernel_size[0]) % pool->stride[0] != 0)
-            out_d++;
-        if ((H + 2 * pool->padding[1] - pool->kernel_size[1]) % pool->stride[1] != 0)
-            out_h++;
-        if ((W + 2 * pool->padding[2] - pool->kernel_size[2]) % pool->stride[2] != 0)
-            out_w++;
-    }
+    int out_d = pool2d_out_dim(D, pool->kernel_size[0], pool->stride[0], pool->padding[0], 1,
+                               pool->ceil_mode);
+    int out_h = pool2d_out_dim(H, pool->kernel_size[1], pool->stride[1], pool->padding[1], 1,
+                               pool->ceil_mode);
+    int out_w = pool2d_out_dim(W, pool->kernel_size[2], pool->stride[2], pool->padding[2], 1,
+                               pool->ceil_mode);
+    if (out_d <= 0 || out_h <= 0 || out_w <= 0)
+        return NULL;
 
     int out_shape[] = {N, C, out_d, out_h, out_w};
     float* out_data;
@@ -433,35 +431,30 @@ static Tensor* avgpool3d_forward(Module* module, Tensor* input) {
             for (int od = 0; od < out_d; od++) {
                 for (int oh = 0; oh < out_h; oh++) {
                     for (int ow = 0; ow < out_w; ow++) {
-                        float sum = 0.0f;
-                        int count = 0;
-                        for (int kd = 0; kd < pool->kernel_size[0]; kd++) {
-                            int id = od * pool->stride[0] - pool->padding[0] + kd;
-                            if (id < 0 || id >= D) {
-                                if (pool->count_include_pad)
-                                    count++;
-                                continue;
-                            }
-                            for (int kh = 0; kh < pool->kernel_size[1]; kh++) {
-                                int ih = oh * pool->stride[1] - pool->padding[1] + kh;
-                                if (ih < 0 || ih >= H) {
-                                    if (pool->count_include_pad)
-                                        count++;
-                                    continue;
-                                }
-                                for (int kw = 0; kw < pool->kernel_size[2]; kw++) {
-                                    int iw = ow * pool->stride[2] - pool->padding[2] + kw;
-                                    if (iw < 0 || iw >= W) {
-                                        if (pool->count_include_pad)
-                                            count++;
-                                        continue;
-                                    }
+                        int d0 = od * pool->stride[0] - pool->padding[0];
+                        int h0 = oh * pool->stride[1] - pool->padding[1];
+                        int w0 = ow * pool->stride[2] - pool->padding[2];
+                        int d1 = d0 + pool->kernel_size[0];
+                        int h1 = h0 + pool->kernel_size[1];
+                        int w1 = w0 + pool->kernel_size[2];
+                        if (d1 > D + pool->padding[0])
+                            d1 = D + pool->padding[0];
+                        if (h1 > H + pool->padding[1])
+                            h1 = H + pool->padding[1];
+                        if (w1 > W + pool->padding[2])
+                            w1 = W + pool->padding[2];
+                        int padded_count = (d1 - d0) * (h1 - h0) * (w1 - w0);
+                        float sum        = 0.0f;
+                        int count        = 0;
+                        for (int id = d0 < 0 ? 0 : d0; id < (d1 < D ? d1 : D); id++)
+                            for (int ih = h0 < 0 ? 0 : h0; ih < (h1 < H ? h1 : H); ih++)
+                                for (int iw = w0 < 0 ? 0 : w0; iw < (w1 < W ? w1 : W); iw++) {
                                     sum += in_data[n * C * D * H * W + c * D * H * W + id * H * W +
                                                    ih * W + iw];
                                     count++;
                                 }
-                            }
-                        }
+                        if (pool->count_include_pad)
+                            count = padded_count;
                         out_data[n * C * out_d * out_h * out_w + c * out_d * out_h * out_w +
                                  od * out_h * out_w + oh * out_w + ow] =
                             count > 0 ? sum / count : 0.0f;
@@ -518,11 +511,9 @@ AvgPool3d* nn_avgpool3d(int kernel_size, int stride, int padding, bool ceil_mode
 static Tensor* maxpool1d_forward(Module* module, Tensor* input) {
     MaxPool1d* pool = (MaxPool1d*)module;
     if (!input || input->ndim != 3)
-        return NULL; // [N, C, L]
+        return NULL;
     int N = input->shape[0], C = input->shape[1], L = input->shape[2];
 
-    /* Lazy path: 1D pooling == 2D pooling over a singleton height dim, reusing
-     * the (differentiable) uop_maxpool2d. The 2D lazy path needs dilation=1. */
     if (pool->dilation == 1) {
         int s4[4]        = {N, C, 1, L};
         ReshapeParams rp = {.new_shape = s4, .new_ndim = 4};
@@ -545,21 +536,16 @@ static Tensor* maxpool1d_forward(Module* module, Tensor* input) {
         return uop_reshape(y4, &rp2);
     }
 
-    /* Eager fallback for dilation != 1 (no lazy dilated-pool UOP yet). */
+    if (nn_eager_grad_unsupported(input, "MaxPool1d dilated") || input->dtype != DTYPE_FLOAT32)
+        return NULL;
     tensor_ensure_executed(input);
     float* in_data = (float*)input->data;
     if (!in_data)
         return NULL;
-    int out_l;
-    if (pool->ceil_mode)
-        out_l = (int)ceilf(
-            (float)(L + 2 * pool->padding - pool->dilation * (pool->kernel_size - 1) - 1) /
-                pool->stride +
-            1);
-    else
-        out_l =
-            (L + 2 * pool->padding - pool->dilation * (pool->kernel_size - 1) - 1) / pool->stride +
-            1;
+    int out_l = pool2d_out_dim(L, pool->kernel_size, pool->stride, pool->padding, pool->dilation,
+                               pool->ceil_mode);
+    if (out_l <= 0)
+        return NULL;
 
     int out_shape[] = {N, C, out_l};
     float* out_data;
@@ -628,11 +614,9 @@ MaxPool1d* nn_maxpool1d(int kernel_size, int stride, int padding, int dilation, 
 static Tensor* avgpool1d_forward(Module* module, Tensor* input) {
     AvgPool1d* pool = (AvgPool1d*)module;
     if (!input || input->ndim != 3)
-        return NULL; // [N, C, L]
+        return NULL;
     int N = input->shape[0], C = input->shape[1], L = input->shape[2];
 
-    /* Lazy: 1D avg-pool == 2D avg-pool over a singleton height dim, reusing the
-     * (differentiable) uop_avgpool2d (which honors count_include_pad). */
     int s4[4]        = {N, C, 1, L};
     ReshapeParams rp = {.new_shape = s4, .new_ndim = 4};
     Tensor* x4       = uop_reshape(input, &rp);
@@ -688,16 +672,28 @@ AvgPool1d* nn_avgpool1d(int kernel_size, int stride, int padding, bool ceil_mode
 }
 
 /**
- * Adaptive 2-D pooling over [N, C, H, W]: output cell `o` reduces the input
- * window [floor(o*in/out), ceil((o+1)*in/out)). `take_max` selects max-pooling
- * over average-pooling -- the only difference between the two layers. NULL on bad rank.
+ * Adaptive 2-D max or average pooling over [N, C, H, W]; NULL on bad rank.
  * @param input (Tensor*)
  * @param output_size (const int*)
  * @param take_max (bool)
  * @return (Tensor*)
  */
 static Tensor* adaptive_pool2d(Tensor* input, const int* output_size, bool take_max) {
-    if (!input || input->ndim != 4)
+    if (!input || input->ndim != 4 || output_size[0] <= 0 || output_size[1] <= 0)
+        return NULL;
+
+    if (input->shape[2] % output_size[0] == 0 && input->shape[3] % output_size[1] == 0) {
+        int kh = input->shape[2] / output_size[0], kw = input->shape[3] / output_size[1];
+        Pool2DParams p2 = {.kernel_size       = {kh, kw},
+                           .stride            = {kh, kw},
+                           .padding           = {0, 0},
+                           .dilation          = {1, 1},
+                           .ceil_mode         = false,
+                           .count_include_pad = false};
+        return take_max ? uop_maxpool2d(input, &p2) : uop_avgpool2d(input, &p2);
+    }
+    if (nn_eager_grad_unsupported(input, "adaptive pool2d non-divisible") ||
+        input->dtype != DTYPE_FLOAT32)
         return NULL;
 
     tensor_ensure_executed(input);
@@ -798,7 +794,31 @@ AdaptiveAvgPool2d* nn_adaptive_avgpool2d(int output_h, int output_w) {
  * @return (Tensor*)
  */
 static Tensor* adaptive_pool1d(Tensor* input, int out_l, bool take_max) {
-    if (!input || input->ndim != 3)
+    if (!input || input->ndim != 3 || out_l <= 0)
+        return NULL;
+
+    if (input->shape[2] % out_l == 0) {
+        int k            = input->shape[2] / out_l;
+        int s4[4]        = {input->shape[0], input->shape[1], 1, input->shape[2]};
+        ReshapeParams rp = {.new_shape = s4, .new_ndim = 4};
+        Tensor* x4       = uop_reshape(input, &rp);
+        if (!x4)
+            return NULL;
+        Pool2DParams p2 = {.kernel_size       = {1, k},
+                           .stride            = {1, k},
+                           .padding           = {0, 0},
+                           .dilation          = {1, 1},
+                           .ceil_mode         = false,
+                           .count_include_pad = false};
+        Tensor* y4      = take_max ? uop_maxpool2d(x4, &p2) : uop_avgpool2d(x4, &p2);
+        if (!y4)
+            return NULL;
+        int s3[3]         = {input->shape[0], input->shape[1], out_l};
+        ReshapeParams rp3 = {.new_shape = s3, .new_ndim = 3};
+        return uop_reshape(y4, &rp3);
+    }
+    if (nn_eager_grad_unsupported(input, "adaptive pool1d non-divisible") ||
+        input->dtype != DTYPE_FLOAT32)
         return NULL;
 
     tensor_ensure_executed(input);

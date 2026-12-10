@@ -25,8 +25,19 @@ static Tensor* prelu_forward(Module* module, Tensor* input) {
     if (!neg_part)
         return NULL;
 
+    Tensor* alpha = prelu->alpha->tensor;
+    if (prelu->num_parameters_ > 1) {
+        if (input->ndim < 2 || input->ndim > 8 || input->shape[1] != prelu->num_parameters_)
+            return NULL;
+        int chan_shape[8];
+        for (int i = 0; i < input->ndim; i++)
+            chan_shape[i] = (i == 1) ? input->shape[1] : 1;
+        alpha = uop_reshape_to(alpha, chan_shape, input->ndim);
+        if (!alpha)
+            return NULL;
+    }
     ExpandParams expand_params = {.new_shape = input->shape, .new_ndim = input->ndim};
-    Tensor* alpha_broadcast    = uop_expand(prelu->alpha->tensor, &expand_params);
+    Tensor* alpha_broadcast    = uop_expand(alpha, &expand_params);
     if (!alpha_broadcast)
         return NULL;
 

@@ -54,9 +54,7 @@ CMLSpeculativeConfig cml_speculative_default_config(void) {
 }
 
 /**
- * Softmax one logits row into probs[vocab] after applying the config's temperature and top-k /
- * top-p warpers via the shared logits-processor ops. The same warping on the target and draft rows
- * keeps the Leviathan accept/reject rule valid.
+ * Softmax one logits row into probs after temperature, top-k and top-p warping.
  * @param row (const float*)
  * @param vocab (int)
  * @param cfg (const CMLSpeculativeConfig*)
@@ -217,9 +215,7 @@ static int ngram_draft_fill(const int* hist, int hist_len, int ngram_n, int K, i
 }
 
 /**
- * One speculative step: draft K tokens with the draft model, verify them in a
- * single target forward, then accept/reject (greedy or Leviathan stochastic rule)
- * and append a correction or bonus token. Returns the accepted tokens and stats.
+ * Run one speculative decoding step: draft K tokens, verify with the target, accept or reject.
  * @param dec (CMLSpeculativeDecoder*)
  * @param prefix_tokens (const int*)
  * @param prefix_len (int)
@@ -245,7 +241,6 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
     int K             = dec->config.num_draft_tokens;
     float temperature = dec->config.temperature;
 
-    /* Allocate working buffer for prefix + K draft tokens. */
     int max_seq   = prefix_len + K;
     int* full_seq = (int*)cml_malloc((size_t)max_seq * sizeof(int));
     if (!full_seq) {
@@ -261,17 +256,14 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
         return NULL;
     }
 
-    /* Stochastic verification needs the draft distribution at each drafted position; prompt-lookup
-     * drafting has none, so it always uses greedy acceptance. */
     bool stochastic   = dec->config.stochastic_accept && dec->config.do_sample && !ngram_draft;
     float* draft_rows = NULL;
     if (stochastic) {
         draft_rows = (float*)cml_malloc((size_t)K * (size_t)dec->vocab_size * sizeof(float));
         if (!draft_rows)
-            stochastic = false; /* degrade to greedy acceptance */
+            stochastic = false;
     }
 
-    /* 1. Draft phase: fill K draft tokens from the context n-gram or the draft model. */
     double t_draft_start = cml_monotonic_ms();
 
     if (ngram_draft) {
@@ -285,14 +277,14 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
                 dec->draft_forward(dec->draft_model_ctx, full_seq, draft_seq_len);
             if (!draft_logits) {
                 LOG_WARNING("draft forward returned NULL at step %d", i);
-                K = i; /* Truncate to whatever we managed. */
+                K = i;
                 break;
             }
 
             if (stochastic) {
                 tensor_ensure_executed(draft_logits);
                 const float* d = (const float*)tensor_data_ptr(draft_logits);
-                if (d) {
+                if (d && draft_logits->numel >= (size_t)draft_seq_len * dec->vocab_size) {
                     memcpy(draft_rows + (size_t)i * dec->vocab_size,
                            d + (size_t)(draft_seq_len - 1) * dec->vocab_size,
                            (size_t)dec->vocab_size * sizeof(float));
@@ -312,13 +304,17 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
 
     double t_draft_end = cml_monotonic_ms();
 
-    /* 2. Verify phase: single target-model forward on prefix + K drafts. */
     double t_verify_start = cml_monotonic_ms();
 
     int verify_seq_len    = prefix_len + K;
     Tensor* target_logits = dec->target_forward(dec->target_model_ctx, full_seq, verify_seq_len);
     double t_verify_end   = cml_monotonic_ms();
 
+    if (target_logits && target_logits->numel < (size_t)verify_seq_len * dec->vocab_size) {
+        LOG_ERROR("target forward must return [seq_len, vocab] logits");
+        tensor_free(target_logits);
+        target_logits = NULL;
+    }
     if (!target_logits) {
         LOG_ERROR("target forward returned NULL");
         cml_free(full_seq);
@@ -327,16 +323,6 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
         return NULL;
     }
 
-    /* 3. Accept / reject each draft token.
-     *
-     * For draft position i (0-based), the target model's prediction is at
-     * logits row (prefix_len - 1 + i): the target predicts "next token
-     * given everything up to position prefix_len + i - 1".
-     *
-     * Greedy mode: accept iff the target argmax equals the draft token -
-     * the output is then exactly the target model's greedy decode.
-     * Stochastic mode (config.stochastic_accept): Leviathan et al. rule -
-     * accept with prob min(1, p/q), resample rejects from norm(max(0,p-q)). */
     int num_accepted     = 0;
     int correction_token = -1;
     int bonus_token      = -1;
@@ -370,7 +356,6 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
                 num_accepted++;
                 continue;
             }
-            /* Reject: resample from the normalized residual max(0, p - q). */
             double mass = 0.0;
             for (int j = 0; j < vocab; j++) {
                 p[j] = p[j] > q[j] ? p[j] - q[j] : 0.0f;
@@ -382,7 +367,6 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
                     p[j] *= inv;
                 correction_token = sample_from_probs(p, vocab);
             } else {
-                /* p <= q everywhere it matters: fall back to target argmax. */
                 correction_token = argmax_at_row(target_logits, target_row, vocab);
             }
             break;
@@ -403,14 +387,11 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
             if (target_argmax == draft_tokens[i]) {
                 num_accepted++;
             } else {
-                /* First mismatch: use target's prediction as correction. */
                 correction_token = target_argmax;
                 break;
             }
         }
 
-        /* If all K draft tokens accepted, take the bonus token from the
-         * target logits at the last position. */
         if (num_accepted == K) {
             int last_row = prefix_len + K - 1;
             bonus_token  = argmax_at_row(target_logits, last_row, dec->vocab_size);
@@ -420,7 +401,6 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
     cml_free(draft_rows);
     tensor_free(target_logits);
 
-    /* 4. Build the result: accepted draft tokens plus one correction or bonus token. */
     int total_output = num_accepted + 1;
 
     CMLSpeculativeResult* result =
@@ -439,18 +419,16 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
         return NULL;
     }
 
-    /* Copy accepted draft tokens. */
     for (int i = 0; i < num_accepted; i++) {
         result->accepted_tokens[i] = draft_tokens[i];
     }
 
-    /* Append correction or bonus token. */
     if (num_accepted == K) {
         result->accepted_tokens[num_accepted] = bonus_token;
-        result->num_accepted                  = num_accepted + 1; /* K drafts + 1 bonus */
+        result->num_accepted                  = num_accepted + 1;
     } else {
         result->accepted_tokens[num_accepted] = correction_token;
-        result->num_accepted                  = num_accepted + 1; /* accepted drafts + correction */
+        result->num_accepted                  = num_accepted + 1;
     }
 
     result->num_drafted     = K;
@@ -460,7 +438,6 @@ CMLSpeculativeResult* cml_speculative_decode_step(CMLSpeculativeDecoder* dec,
     result->verify_time_ms  = t_verify_end - t_verify_start;
     result->total_time_ms   = t_verify_end - t_draft_start;
 
-    /* Update decoder lifetime statistics. */
     dec->total_drafted += (size_t)K;
     dec->total_accepted += (size_t)num_accepted;
     dec->total_steps++;

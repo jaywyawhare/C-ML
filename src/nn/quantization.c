@@ -5,12 +5,12 @@
 
 /** Round-half-away-from-zero and clamp to [lo, hi]. */
 static int quant_round_clamp(float x, int lo, int hi) {
-    int v = (int)lrintf(x);
-    if (v < lo)
-        v = lo;
-    if (v > hi)
-        v = hi;
-    return v;
+    if (!(x > (float)lo))
+        return lo;
+    if (x > (float)hi)
+        return hi;
+    int v = (int)roundf(x);
+    return v < lo ? lo : (v > hi ? hi : v);
 }
 
 void cml_quantize_int8_row(const float* in, int rows, int cols, int8_t* q, float* scales) {

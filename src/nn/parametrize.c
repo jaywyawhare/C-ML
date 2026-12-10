@@ -38,10 +38,10 @@ Tensor* cml_nn_weight_norm(Tensor* v, Tensor* g, int dim) {
     if (!v2)
         return NULL;
 
-    Tensor* norm = cml_sqrt(cml_sum(cml_mul(v2, v2), 1, true)); /* [d,1] */
+    Tensor* norm = cml_sqrt(cml_sum(cml_mul(v2, v2), 1, true));
     int g_sh[2]  = {d, 1};
     Tensor* g2   = cml_reshape(g, g_sh, 2);
-    Tensor* w2   = cml_mul(v2, cml_div(g2, norm)); /* broadcast [d,r] */
+    Tensor* w2   = cml_mul(v2, cml_div(g2, norm));
     if (!w2)
         return NULL;
 
@@ -56,7 +56,7 @@ Tensor* cml_nn_spectral_norm(Tensor* W, Tensor* u, int n_power_iterations) {
         return NULL;
     int m = W->shape[0];
     int n = W->shape[1];
-    if (u->ndim != 1 || u->shape[0] != m)
+    if (u->ndim != 1 || u->shape[0] != m || W->dtype != DTYPE_FLOAT32 || u->dtype != DTYPE_FLOAT32)
         return NULL;
 
     if (tensor_ensure_executed(W) != 0)
@@ -70,8 +70,6 @@ Tensor* cml_nn_spectral_norm(Tensor* W, Tensor* u, int n_power_iterations) {
     if (!vbuf)
         return NULL;
 
-    /* Power iteration refines u (left) and v (right) singular vectors; detached
-     * from autograd so no gradient flows through the estimate itself. */
     for (int it = 0; it < n_power_iterations; it++) {
         float vn = 0.0f;
         for (int j = 0; j < n; j++) {
@@ -110,7 +108,7 @@ Tensor* cml_nn_spectral_norm(Tensor* W, Tensor* u, int n_power_iterations) {
     memcpy(tensor_data_ptr(u_row), ud, (size_t)m * sizeof(float));
     cml_free(vbuf);
 
-    Tensor* wv    = cml_matmul(W, v_col);  /* [m,1] */
-    Tensor* sigma = cml_matmul(u_row, wv); /* [1,1] = u^T W v */
-    return cml_div(W, sigma);              /* broadcast scalar */
+    Tensor* wv    = cml_matmul(W, v_col);
+    Tensor* sigma = cml_matmul(u_row, wv);
+    return cml_div(W, sigma);
 }

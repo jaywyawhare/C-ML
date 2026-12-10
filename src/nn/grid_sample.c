@@ -14,7 +14,7 @@ Tensor* cml_affine_grid(Tensor* theta, int N, int H, int W, bool align_corners) 
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = theta->device, .has_dtype = true, .has_device = true};
     int bt_sh[2] = {3, hw};
-    Tensor* bt   = cml_zeros(bt_sh, 2, &cfg); /* [x;y;1] per output location */
+    Tensor* bt   = cml_zeros(bt_sh, 2, &cfg);
     if (!bt)
         return NULL;
     float* b = (float*)tensor_data_ptr(bt);
@@ -34,11 +34,11 @@ Tensor* cml_affine_grid(Tensor* theta, int N, int H, int W, bool align_corners) 
     }
 
     int tf_sh[2] = {N * 2, 3};
-    Tensor* tf   = cml_reshape(theta, tf_sh, 2); /* [N*2, 3] */
-    Tensor* mm   = cml_matmul(tf, bt);           /* [N*2, HW] */
+    Tensor* tf   = cml_reshape(theta, tf_sh, 2);
+    Tensor* mm   = cml_matmul(tf, bt);
     int m_sh[3]  = {N, 2, hw};
     Tensor* m3   = cml_reshape(mm, m_sh, 3);
-    Tensor* mt   = cml_transpose(m3, 1, 2); /* [N, HW, 2] */
+    Tensor* mt   = cml_transpose(m3, 1, 2);
     int g_sh[4]  = {N, H, W, 2};
     return cml_reshape(mt, g_sh, 4);
 }
@@ -80,7 +80,8 @@ Tensor* cml_grid_sample(Tensor* input, Tensor* grid, CMLGridSampleMode mode, CML
         return NULL;
     int N = input->shape[0], C = input->shape[1], Hin = input->shape[2], Win = input->shape[3];
     int Hout = grid->shape[1], Wout = grid->shape[2];
-    if (grid->shape[0] != N || grid->shape[3] != 2)
+    if (grid->shape[0] != N || grid->shape[3] != 2 || input->dtype != DTYPE_FLOAT32 ||
+        grid->dtype != DTYPE_FLOAT32)
         return NULL;
 
     if (tensor_ensure_executed(input) != 0 || tensor_ensure_executed(grid) != 0)

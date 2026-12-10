@@ -6,6 +6,7 @@
 #include "ops/uops.h"
 #include "core/logging.h"
 #include "tensor/tensor.h"
+#include "tensor/dtype_access.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,9 +94,7 @@ CMLGenerationConfig cml_generation_default_config(void) {
 }
 
 /**
- * RMSNorm over the last dim: x * rsqrt(mean(x^2) + eps), scaled by `weight`.
- * One fused kernel (UOP_RMSNORM) instead of a materialized mul/mean/rsqrt chain,
- * so the lazy graph fuses it and realizes a single output.
+ * RMSNorm over the last dim scaled by @p weight, as one fused UOP_RMSNORM.
  * @param x (Tensor*)
  * @param weight (Tensor*)
  * @param eps (float)
@@ -119,29 +118,22 @@ static Tensor* swiglu_ffn(Tensor* x, Tensor* gate_proj, Tensor* up_proj, Tensor*
     if (!x || !gate_proj || !up_proj || !down_proj)
         return NULL;
 
-    /* gate_out = x @ gate_proj -> [seq_len, intermediate_size] */
     Tensor* gate_out = uop_matmul(x, gate_proj);
     if (!gate_out)
         return NULL;
 
-    /* gate_activated = silu(gate_out). No forced realize here or on `combined`:
-     * leaving them lazy lets the scheduler fuse silu(gate)*up and the gate/up
-     * matmul epilogues into one pass. Only the block output is realized. */
     Tensor* gate_activated = uop_silu(gate_out);
     if (!gate_activated)
         return NULL;
 
-    /* up_out = x @ up_proj -> [seq_len, intermediate_size] */
     Tensor* up_out = uop_matmul(x, up_proj);
     if (!up_out)
         return NULL;
 
-    /* combined = gate_activated * up_out */
     Tensor* combined = uop_mul(gate_activated, up_out);
     if (!combined)
         return NULL;
 
-    /* output = combined @ down_proj -> [seq_len, hidden_size] */
     Tensor* output = uop_matmul(combined, down_proj);
     if (output)
         tensor_ensure_executed(output);
@@ -161,15 +153,11 @@ static CMLLLaMALayer* llama_layer_create(const CMLLLaMAConfig* config) {
 
     int head_dim = config->hidden_size / config->num_heads;
 
-    /* Create KV cache for this layer */
     layer->kv_cache = cml_kv_cache_create(config->max_seq_len, config->num_kv_heads, head_dim);
     if (!layer->kv_cache) {
         cml_free(layer);
         return NULL;
     }
-
-    /* Weight tensors are set to NULL here; they get populated during weight loading
-     * or can be initialized with random values for testing */
 
     return layer;
 }
@@ -229,7 +217,6 @@ CMLLLaMAModel* cml_llama_create(const CMLLLaMAConfig* config) {
     model->weights_loaded  = false;
     model->current_seq_len = 0;
 
-    /* Allocate layer array */
     model->layers = (CMLLLaMALayer**)cml_calloc((size_t)config->num_layers, sizeof(CMLLLaMALayer*));
     if (!model->layers) {
         LOG_ERROR("cml_llama_create: layer array allocation failed");
@@ -237,12 +224,10 @@ CMLLLaMAModel* cml_llama_create(const CMLLLaMAConfig* config) {
         return NULL;
     }
 
-    /* Create each layer */
     for (int i = 0; i < config->num_layers; i++) {
         model->layers[i] = llama_layer_create(config);
         if (!model->layers[i]) {
             LOG_ERROR("cml_llama_create: layer %d creation failed", i);
-            /* Free previously created layers */
             for (int j = 0; j < i; j++) {
                 llama_layer_free(model->layers[j]);
             }
@@ -267,7 +252,6 @@ void cml_llama_free(CMLLLaMAModel* model) {
     if (!model)
         return;
 
-    /* Free layers */
     if (model->layers) {
         for (int i = 0; i < model->num_layers; i++) {
             llama_layer_free(model->layers[i]);
@@ -275,19 +259,52 @@ void cml_llama_free(CMLLLaMAModel* model) {
         cml_free(model->layers);
     }
 
-    /* Free embeddings and output weights */
     if (model->embed_tokens)
         tensor_free(model->embed_tokens);
     if (model->norm)
         tensor_free(model->norm);
-    if (model->lm_head)
+    if (model->lm_head && model->lm_head != model->embed_tokens)
         tensor_free(model->lm_head);
 
-    /* Free tokenizer */
     if (model->tokenizer)
         cml_tokenizer_free(model->tokenizer);
 
     cml_free(model);
+}
+
+/**
+ * Re-lay a GGUF [out, in] projection weight as the [in, out] tensor uop_matmul expects;
+ * quantized blocks keep their row layout, which the quantized kernels read as W^T.
+ * @param t Tensor* loaded weight (consumed)
+ * @return Tensor* transposed weight, or NULL on failure
+ */
+static Tensor* gguf_weight_in_out(Tensor* t) {
+    if (!t || t->ndim != 2 || tensor_ensure_executed(t) != 0 || !t->data) {
+        tensor_free(t);
+        return NULL;
+    }
+    int rows = t->shape[0], cols = t->shape[1];
+    int shape[2]     = {cols, rows};
+    TensorConfig cfg = {
+        .dtype = t->dtype, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* w = tensor_empty(shape, 2, &cfg);
+    if (!w || tensor_ensure_executed(w) != 0 || !w->data) {
+        tensor_free(w);
+        tensor_free(t);
+        return NULL;
+    }
+    for (int r = 0; r < rows; r++)
+        for (int c = 0; c < cols; c++)
+            cml_store_f64(w->data, (size_t)c * rows + r, w->dtype,
+                          cml_load_f64(t->data, (size_t)r * cols + c, t->dtype));
+    w->quant_type       = t->quant_type;
+    w->quant_data       = t->quant_data;
+    w->quant_data_bytes = t->quant_data_bytes;
+    t->quant_data       = NULL;
+    t->quant_data_bytes = 0;
+    t->quant_type       = CML_QUANT_NONE;
+    tensor_free(t);
+    return w;
 }
 
 /**
@@ -305,15 +322,15 @@ static int load_tensor_by_name(CMLLLaMAModel* model, GGUFContext* ctx, const cha
         return -1;
     }
 
-    /* Match model.embed_tokens.weight */
     if (strcmp(name, "model.embed_tokens.weight") == 0 || strcmp(name, "token_embd.weight") == 0) {
+        if (model->lm_head == model->embed_tokens)
+            model->lm_head = NULL;
         if (model->embed_tokens)
             tensor_free(model->embed_tokens);
         model->embed_tokens = t;
         return 0;
     }
 
-    /* Match model.norm.weight */
     if (strcmp(name, "model.norm.weight") == 0 || strcmp(name, "output_norm.weight") == 0) {
         if (model->norm)
             tensor_free(model->norm);
@@ -321,30 +338,28 @@ static int load_tensor_by_name(CMLLLaMAModel* model, GGUFContext* ctx, const cha
         return 0;
     }
 
-    /* Match lm_head.weight */
     if (strcmp(name, "lm_head.weight") == 0 || strcmp(name, "output.weight") == 0) {
-        if (model->lm_head)
+        t = gguf_weight_in_out(t);
+        if (!t)
+            return -1;
+        if (model->lm_head && model->lm_head != model->embed_tokens)
             tensor_free(model->lm_head);
         model->lm_head = t;
         return 0;
     }
 
-    /* Try to parse layer index: model.layers.N.xxx or blk.N.xxx */
     int layer_idx      = -1;
     const char* suffix = NULL;
 
-    /* Try "model.layers.N." format */
     if (strncmp(name, "model.layers.", 13) == 0) {
         const char* p = name + 13;
         layer_idx     = (int)strtol(p, (char**)&suffix, 10);
         if (suffix && *suffix == '.') {
-            suffix++; /* skip the dot */
+            suffix++;
         } else {
             layer_idx = -1;
         }
-    }
-    /* Try "blk.N." format (llama.cpp style) */
-    else if (strncmp(name, "blk.", 4) == 0) {
+    } else if (strncmp(name, "blk.", 4) == 0) {
         const char* p = name + 4;
         layer_idx     = (int)strtol(p, (char**)&suffix, 10);
         if (suffix && *suffix == '.') {
@@ -362,46 +377,55 @@ static int load_tensor_by_name(CMLLLaMAModel* model, GGUFContext* ctx, const cha
 
     CMLLLaMALayer* layer = model->layers[layer_idx];
 
-    /* Self-attention projections */
     if (strcmp(suffix, "self_attn.q_proj.weight") == 0 || strcmp(suffix, "attn_q.weight") == 0) {
+        if (!(t = gguf_weight_in_out(t)))
+            return -1;
         if (layer->q_proj)
             tensor_free(layer->q_proj);
         layer->q_proj = t;
     } else if (strcmp(suffix, "self_attn.k_proj.weight") == 0 ||
                strcmp(suffix, "attn_k.weight") == 0) {
+        if (!(t = gguf_weight_in_out(t)))
+            return -1;
         if (layer->k_proj)
             tensor_free(layer->k_proj);
         layer->k_proj = t;
     } else if (strcmp(suffix, "self_attn.v_proj.weight") == 0 ||
                strcmp(suffix, "attn_v.weight") == 0) {
+        if (!(t = gguf_weight_in_out(t)))
+            return -1;
         if (layer->v_proj)
             tensor_free(layer->v_proj);
         layer->v_proj = t;
     } else if (strcmp(suffix, "self_attn.o_proj.weight") == 0 ||
                strcmp(suffix, "attn_output.weight") == 0) {
+        if (!(t = gguf_weight_in_out(t)))
+            return -1;
         if (layer->o_proj)
             tensor_free(layer->o_proj);
         layer->o_proj = t;
-    }
-    /* FFN projections */
-    else if (strcmp(suffix, "mlp.gate_proj.weight") == 0 ||
-             strcmp(suffix, "ffn_gate.weight") == 0) {
+    } else if (strcmp(suffix, "mlp.gate_proj.weight") == 0 ||
+               strcmp(suffix, "ffn_gate.weight") == 0) {
+        if (!(t = gguf_weight_in_out(t)))
+            return -1;
         if (layer->gate_proj)
             tensor_free(layer->gate_proj);
         layer->gate_proj = t;
     } else if (strcmp(suffix, "mlp.up_proj.weight") == 0 || strcmp(suffix, "ffn_up.weight") == 0) {
+        if (!(t = gguf_weight_in_out(t)))
+            return -1;
         if (layer->up_proj)
             tensor_free(layer->up_proj);
         layer->up_proj = t;
     } else if (strcmp(suffix, "mlp.down_proj.weight") == 0 ||
                strcmp(suffix, "ffn_down.weight") == 0) {
+        if (!(t = gguf_weight_in_out(t)))
+            return -1;
         if (layer->down_proj)
             tensor_free(layer->down_proj);
         layer->down_proj = t;
-    }
-    /* Layer norms */
-    else if (strcmp(suffix, "input_layernorm.weight") == 0 ||
-             strcmp(suffix, "attn_norm.weight") == 0) {
+    } else if (strcmp(suffix, "input_layernorm.weight") == 0 ||
+               strcmp(suffix, "attn_norm.weight") == 0) {
         if (layer->input_layernorm)
             tensor_free(layer->input_layernorm);
         layer->input_layernorm = t;
@@ -456,9 +480,6 @@ int cml_llama_load_gguf(CMLLLaMAModel* model, const char* filepath) {
         }
     }
 
-    /* Wire the GGUF tokenizer metadata into a BPE tokenizer so generate()
-     * can encode prompts and decode output text. cml_tokenizer_create copies
-     * the strings, so this is safe across gguf_close. */
     if (!model->tokenizer) {
         char** tokens  = NULL;
         char** merges  = NULL;
@@ -477,7 +498,6 @@ int cml_llama_load_gguf(CMLLLaMAModel* model, const char* filepath) {
 
     gguf_close(ctx);
 
-    /* If lm_head is not provided, share embed_tokens (weight tying) */
     if (!model->lm_head && model->embed_tokens) {
         LOG_INFO("Weight tying: lm_head shares embed_tokens");
         model->lm_head = model->embed_tokens;
@@ -567,25 +587,28 @@ Tensor* cml_llama_layer_forward(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tens
     CMLRoPEConfig rope_cfg = {
         .dim = head_dim, .max_seq_len = cfg->max_seq_len, .base = cfg->rope_theta};
 
-    Tensor* Q_rope = cml_rope_forward(Q, start_pos, &rope_cfg);
-    Tensor* K_rope = cml_rope_forward(K, start_pos, &rope_cfg);
-    /* cml_rope_forward modifies in-place and returns the same pointer,
-     * so only free Q/K if rope returned a different (new) tensor */
-    if (Q_rope != Q)
-        tensor_free(Q);
-    if (K_rope != K)
-        tensor_free(K);
-
-    if (!Q_rope || !K_rope)
+    int rope_seq    = Q->shape[0];
+    int q_rope_4d[] = {1, rope_seq, cfg->num_heads, head_dim};
+    int k_rope_4d[] = {1, rope_seq, cfg->num_kv_heads, head_dim};
+    Tensor* Q_view  = tensor_reshape(Q, q_rope_4d, 4);
+    Tensor* K_view  = tensor_reshape(K, k_rope_4d, 4);
+    bool rope_ok    = Q_view && K_view && cml_rope_forward(Q_view, start_pos, &rope_cfg) &&
+                   cml_rope_forward(K_view, start_pos, &rope_cfg);
+    if (Q_view)
+        tensor_free(Q_view);
+    if (K_view)
+        tensor_free(K_view);
+    if (!rope_ok)
         return NULL;
+    Tensor* Q_rope = Q;
+    Tensor* K_rope = K;
 
     CMLGQAConfig gqa_cfg = {.num_heads    = cfg->num_heads,
                             .num_kv_heads = cfg->num_kv_heads,
                             .head_dim     = head_dim,
-                            .scale        = 0.0f, /* auto: 1/sqrt(head_dim) */
+                            .scale        = 0.0f,
                             .causal       = true};
 
-    /* GQA expects 3D [batch, seq, dim] -- add batch=1 dimension */
     int seq_len = Q_rope->shape[0];
     int q_3d[]  = {1, seq_len, Q_rope->shape[Q_rope->ndim - 1]};
     int k_3d[]  = {1, seq_len, K_rope->shape[K_rope->ndim - 1]};
@@ -603,7 +626,6 @@ Tensor* cml_llama_layer_forward(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tens
     if (!attn_out)
         return NULL;
 
-    /* Squeeze batch dimension: [1, seq, dim] -> [seq, dim] */
     int out_2d[]    = {attn_out->shape[1], attn_out->shape[2]};
     Tensor* attn_2d = tensor_reshape(attn_out, out_2d, 2);
 
@@ -687,12 +709,6 @@ Tensor* cml_llama_forward(CMLLLaMAModel* model, const int* token_ids, int seq_le
     if (model->lm_head && model->lm_head != model->embed_tokens) {
         logits = uop_matmul(hidden, model->lm_head);
     } else if (model->embed_tokens) {
-        /* Weight tying: use embed_tokens transposed.
-         * For simplicity, use matmul with embed_tokens directly;
-         * the embedding shape is [vocab_size, hidden_size], and hidden is
-         * [seq_len, hidden_size]. We need hidden @ embed^T = [seq_len, vocab_size].
-         * We compute this via the matmul of hidden [seq, hidden] x embed^T [hidden, vocab].
-         * We'll explicitly use permute to transpose embed. */
         PermuteParams pp = {.perm = (int[]){1, 0}, .num_dims = 2};
         Tensor* embed_t  = uop_permute(model->embed_tokens, &pp);
         if (embed_t) {
@@ -734,9 +750,7 @@ static float* llama_logits_last_row(Tensor* logits, int* out_vocab) {
 }
 
 /**
- * Pick the next token from the last position's logits: greedy argmax, or logit bias and the
- * history-dependent penalties followed by temperature and the top-k / typical / top-p / min-p
- * warpers. Writes the chosen token's log-probability to out_logprob when non-NULL.
+ * Sample the next token from the last position's logits using the generation config.
  * @param logits (Tensor*)
  * @param config (const CMLGenerationConfig*)
  * @param history (const int*)
@@ -754,7 +768,6 @@ int cml_llama_sample_token(Tensor* logits, const CMLGenerationConfig* config, co
     if (!token_logits)
         return -1;
 
-    /* Greedy decoding */
     if (!config->do_sample || config->temperature <= 0.0f) {
         int best_id    = 0;
         float best_val = token_logits[0];
@@ -782,8 +795,6 @@ int cml_llama_sample_token(Tensor* logits, const CMLGenerationConfig* config, co
     }
     memcpy(work, token_logits, (size_t)vocab_size * sizeof(float));
 
-    /* Logit bias and history-dependent penalties act on raw logits, then temperature and warpers.
-     */
     cml_logits_bias(work, vocab_size, config->logit_bias_ids, config->logit_bias_values,
                     config->logit_bias_count);
     cml_logits_repetition_penalty(work, vocab_size, history, history_len,
@@ -797,13 +808,13 @@ int cml_llama_sample_token(Tensor* logits, const CMLGenerationConfig* config, co
     cml_logits_typical(work, vocab_size, config->typical_p);
     cml_logits_top_p(work, vocab_size, config->top_p);
     cml_logits_min_p(work, vocab_size, config->min_p);
-    cml_softmax_row_temp(work, vocab_size, 1.0f, probs); /* masked logits -> 0 probability */
+    cml_softmax_row_temp(work, vocab_size, 1.0f, probs);
 
     float r;
     cml_rng_uniform(cml_rng_get_global(), &r, 1);
     float acc      = 0.0f;
     float best     = -1.0f;
-    int sampled_id = 0; /* falls back to the argmax if rounding leaves r past the total */
+    int sampled_id = 0;
     for (int i = 0; i < vocab_size; i++) {
         if (probs[i] > best) {
             best       = probs[i];
@@ -854,9 +865,8 @@ static bool generated_hits_stop(CMLTokenizer* tok, const int* gen_ids, int gen_l
 }
 
 /**
- * Tokenize `prompt`, prefill, then autoregressively decode up to max_new_tokens
- * (stopping on EOS, a stop sequence or the context limit), returning the token ids, decoded text,
- * per-token logprobs and timing.
+ * Tokenize @p prompt, prefill, and decode up to max_new_tokens, returning tokens, text, logprobs
+ * and timing.
  * @param model (CMLLLaMAModel*)
  * @param prompt (const char*)
  * @param config (const CMLGenerationConfig*)
@@ -905,15 +915,12 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
     result->token_logprobs = (float*)cml_malloc((size_t)config->max_new_tokens * sizeof(float));
     result->num_logprobs   = 0;
 
-    /* Copy prompt tokens into result */
     memcpy(result->token_ids, prompt_tokens, (size_t)num_prompt_tokens * sizeof(int));
     result->num_tokens = num_prompt_tokens;
 
-    /* A non-zero seed makes sampling reproducible across identical calls. */
     if (config->seed != 0)
         cml_rng_set_global_seed(config->seed);
 
-    /* Reset KV caches */
     cml_llama_reset(model);
 
     struct timespec ts_start, ts_end;
@@ -930,7 +937,6 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
     }
 
     for (int step = 0; step < config->max_new_tokens; step++) {
-        /* Hold EOS back until min_new_tokens have been produced. */
         if (step < config->min_new_tokens) {
             int vocab;
             float* row = llama_logits_last_row(logits, &vocab);
@@ -950,13 +956,11 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
             break;
         }
 
-        /* Append token */
         result->token_ids[result->num_tokens] = next_token;
         result->num_tokens++;
         if (result->token_logprobs)
             result->token_logprobs[result->num_logprobs++] = lp;
 
-        /* Check EOS */
         if (next_token == config->eos_token_id) {
             break;
         }
@@ -967,13 +971,11 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
             break;
         }
 
-        /* Check sequence length limit */
         if (model->current_seq_len >= model->config.max_seq_len) {
             LOG_WARNING("cml_llama_generate: max sequence length reached");
             break;
         }
 
-        /* Forward with single new token */
         logits = cml_llama_forward(model, &next_token, 1);
         if (!logits) {
             LOG_ERROR("cml_llama_generate: decode forward failed at step %d", step);
@@ -1033,7 +1035,6 @@ void cml_llama_reset(CMLLLaMAModel* model) {
     if (!model)
         return;
 
-    /* Reset all KV caches */
     for (int i = 0; i < model->num_layers; i++) {
         if (model->layers[i] && model->layers[i]->kv_cache) {
             cml_kv_cache_reset(model->layers[i]->kv_cache);

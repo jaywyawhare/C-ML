@@ -74,12 +74,17 @@ void cml_logits_repetition_penalty(float* logits, int n, const int* tokens, int 
                                    float penalty) {
     if (!logits || n <= 0 || !tokens || num_tokens <= 0 || penalty <= 0.0f || penalty == 1.0f)
         return;
+    unsigned char* seen = (unsigned char*)cml_calloc((size_t)n, sizeof(unsigned char));
+    if (!seen)
+        return;
     for (int t = 0; t < num_tokens; t++) {
         int id = tokens[t];
-        if (id < 0 || id >= n)
+        if (id < 0 || id >= n || seen[id])
             continue;
+        seen[id]   = 1;
         logits[id] = (logits[id] > 0.0f) ? logits[id] / penalty : logits[id] * penalty;
     }
+    cml_free(seen);
 }
 
 int cml_logits_top_k(float* logits, int n, int k) {
@@ -95,7 +100,6 @@ int cml_logits_top_k(float* logits, int n, int k) {
         iv[i].i = i;
     }
     qsort(iv, (size_t)n, sizeof(IdxVal), idxval_desc);
-    /* Keep everything >= the k-th largest value (ties at the threshold stay, matching HF). */
     float threshold = iv[k - 1].v;
     cml_free(iv);
     int kept = 0;
@@ -187,7 +191,6 @@ void cml_logits_frequency_presence_penalty(float* logits, int n, const int* hist
         return;
     if (frequency_penalty == 0.0f && presence_penalty == 0.0f)
         return;
-    /* `seen` flips to 1 on a token's first occurrence so presence is charged exactly once. */
     unsigned char* seen = (unsigned char*)cml_calloc((size_t)n, sizeof(unsigned char));
     if (!seen)
         return;
@@ -211,9 +214,8 @@ int cml_logits_no_repeat_ngram(float* logits, int n, const int* history, int his
     if (ngram_size <= 0 || !history || hist_len < ngram_size)
         return n;
     int prefix_len    = ngram_size - 1;
-    const int* prefix = history + hist_len - prefix_len; /* trailing (ngram_size-1) tokens */
+    const int* prefix = history + hist_len - prefix_len;
     int banned        = 0;
-    /* Scan every position whose n-gram could have been completed earlier in the history. */
     for (int i = 0; i + ngram_size <= hist_len; i++) {
         int match = 1;
         for (int j = 0; j < prefix_len; j++)
@@ -250,7 +252,6 @@ int cml_logits_typical(float* logits, int n, float typical_p) {
     for (int i = 0; i < n; i++)
         if (probs[i] > 0.0f)
             entropy -= probs[i] * logf(probs[i]);
-    /* Rank by absolute deviation of each token's surprisal (-log p) from the entropy. */
     for (int i = 0; i < n; i++) {
         float surprisal = (probs[i] > 0.0f) ? -logf(probs[i]) : 1e30f;
         iv[i].v         = fabsf(surprisal - entropy);

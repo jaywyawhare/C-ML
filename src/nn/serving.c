@@ -30,7 +30,6 @@ static CMLSequenceRequest* find_request(CMLServingContext* ctx, int request_id) 
     if (!ctx)
         return NULL;
 
-    /* Search the circular queue */
     for (int i = 0; i < ctx->queue_count; i++) {
         int idx = (ctx->queue_head + i) % ctx->queue_capacity;
         if (ctx->queue[idx] && ctx->queue[idx]->request_id == request_id) {
@@ -38,7 +37,6 @@ static CMLSequenceRequest* find_request(CMLServingContext* ctx, int request_id) 
         }
     }
 
-    /* Search the active batch */
     for (int i = 0; i < ctx->batch_size; i++) {
         if (ctx->active_batch[i] && ctx->active_batch[i]->request_id == request_id) {
             return ctx->active_batch[i];
@@ -97,7 +95,6 @@ CMLServingContext* cml_serving_create(const CMLServingConfig* config) {
 
     ctx->config = *config;
 
-    /* Clamp to hard maximums */
     if (ctx->config.max_batch_size <= 0)
         ctx->config.max_batch_size = 8;
     if (ctx->config.max_batch_size > CML_SERVING_MAX_BATCH)
@@ -108,7 +105,6 @@ CMLServingContext* cml_serving_create(const CMLServingConfig* config) {
     if (ctx->config.max_queue_size > CML_SERVING_MAX_QUEUE)
         ctx->config.max_queue_size = CML_SERVING_MAX_QUEUE;
 
-    /* Allocate circular queue */
     ctx->queue_capacity = ctx->config.max_queue_size;
     ctx->queue =
         (CMLSequenceRequest**)cml_calloc((size_t)ctx->queue_capacity, sizeof(CMLSequenceRequest*));
@@ -121,7 +117,6 @@ CMLServingContext* cml_serving_create(const CMLServingConfig* config) {
     ctx->queue_tail  = 0;
     ctx->queue_count = 0;
 
-    /* Allocate active batch array */
     ctx->active_batch = (CMLSequenceRequest**)cml_calloc((size_t)ctx->config.max_batch_size,
                                                          sizeof(CMLSequenceRequest*));
     if (!ctx->active_batch) {
@@ -132,7 +127,6 @@ CMLServingContext* cml_serving_create(const CMLServingConfig* config) {
     }
     ctx->batch_size = 0;
 
-    /* Stats start at zero (calloc) */
     ctx->next_request_id = 1;
     ctx->kv_cache        = NULL;
 
@@ -150,7 +144,6 @@ void cml_serving_free(CMLServingContext* ctx) {
     if (!ctx)
         return;
 
-    /* Free all queued requests */
     for (int i = 0; i < ctx->queue_count; i++) {
         int idx = (ctx->queue_head + i) % ctx->queue_capacity;
         free_request(ctx->queue[idx]);
@@ -158,7 +151,6 @@ void cml_serving_free(CMLServingContext* ctx) {
     }
     cml_free(ctx->queue);
 
-    /* Free all active requests */
     for (int i = 0; i < ctx->batch_size; i++) {
         free_request(ctx->active_batch[i]);
         ctx->active_batch[i] = NULL;
@@ -203,8 +195,6 @@ void cml_serving_set_model(CMLServingContext* ctx, CMLServingForwardFn forward_f
     LOG_INFO("Serving model attached (vocab=%d, eos=%d)", vocab_size, eos_token_id);
 }
 
-/* xorshift RNG for stochastic sampling (per-context determinism not required;
- * greedy decoding - temperature <= 0 - is fully deterministic). */
 /**
  * Next uniform float in [0,1) from a per-request xorshift state, advancing it in place.
  * @param state (uint32_t*)
@@ -237,9 +227,8 @@ static int serving_argmax(const float* logits, int n) {
 }
 
 /**
- * Sample a token id from logits for a request, applying its logit bias, history-dependent
- * penalties and the temperature / top-k / top-p / min-p warpers via the shared logits-processor
- * ops, drawing from the request's own RNG state. temperature <= 0 => greedy argmax.
+ * Sample a token from logits using the request's bias, penalties, warpers and RNG; greedy when
+ * temperature <= 0.
  * @param logits (const float*)
  * @param vocab (int)
  * @param req (CMLSequenceRequest*)
@@ -271,7 +260,7 @@ static int serving_sample(const float* logits, int vocab, CMLSequenceRequest* re
     cml_logits_top_k(work, vocab, req->top_k);
     cml_logits_top_p(work, vocab, req->top_p);
     cml_logits_min_p(work, vocab, req->min_p);
-    cml_softmax_row_temp(work, vocab, 1.0f, probs); /* masked logits -> 0 probability */
+    cml_softmax_row_temp(work, vocab, 1.0f, probs);
 
     float r    = serving_rand_uniform(&req->rng_state);
     float cum  = 0.0f;
@@ -303,7 +292,6 @@ static int serving_generate_one(CMLServingContext* ctx, CMLSequenceRequest* req)
 
     int rc;
     if (req->num_generated == 0) {
-        /* prefill: run the whole prompt, logits are for the next token */
         rc = ctx->forward_fn(ctx->model, req->prompt_tokens, req->num_prompt_tokens, 0, logits,
                              ctx->vocab_size);
         req->current_pos = req->num_prompt_tokens;
@@ -322,7 +310,6 @@ static int serving_generate_one(CMLServingContext* ctx, CMLSequenceRequest* req)
         return -1;
     }
 
-    /* History for the penalties is the prompt followed by everything generated so far. */
     int hist_len = req->num_prompt_tokens + req->num_generated;
     int* history = (int*)cml_malloc((size_t)hist_len * sizeof(int));
     if (history) {
@@ -334,10 +321,9 @@ static int serving_generate_one(CMLServingContext* ctx, CMLSequenceRequest* req)
     cml_free(history);
     cml_free(logits);
 
-    /* grow the generated-token buffer if needed */
     if (req->num_generated >= req->gen_capacity) {
         int new_cap = req->gen_capacity > 0 ? req->gen_capacity * 2 : 16;
-        int* grown  = (int*)realloc(req->generated_tokens, (size_t)new_cap * sizeof(int));
+        int* grown  = (int*)cml_realloc(req->generated_tokens, (size_t)new_cap * sizeof(int));
         if (!grown) {
             LOG_ERROR("serving_generate_one: token buffer grow failed");
             return -1;
@@ -376,14 +362,12 @@ int cml_serving_submit(CMLServingContext* ctx, const int* prompt_tokens, int num
         return -1;
     }
 
-    /* Check queue capacity */
     if (ctx->queue_count >= ctx->queue_capacity) {
         LOG_WARNING("cml_serving_submit: queue full (%d/%d)", ctx->queue_count,
                     ctx->queue_capacity);
         return -1;
     }
 
-    /* Allocate request */
     CMLSequenceRequest* req = (CMLSequenceRequest*)cml_calloc(1, sizeof(CMLSequenceRequest));
     if (!req) {
         LOG_ERROR("cml_serving_submit: request allocation failed");
@@ -414,7 +398,6 @@ int cml_serving_submit(CMLServingContext* ctx, const int* prompt_tokens, int num
     req->logit_bias_values    = NULL;
     req->logit_bias_count     = 0;
     req->seed                 = 0;
-    /* Per-request RNG: use the seed when set, else derive a distinct non-zero state from the id. */
     req->rng_state =
         req->seed ? (uint32_t)req->seed : (0x2545F491u ^ (uint32_t)req->request_id * 2654435761u);
     if (req->rng_state == 0)
@@ -423,7 +406,6 @@ int cml_serving_submit(CMLServingContext* ctx, const int* prompt_tokens, int num
     req->paged_seq_id = -1;
     req->current_pos  = 0;
 
-    /* Pre-allocate generated token buffer */
     req->gen_capacity     = req->max_new_tokens;
     req->generated_tokens = (int*)cml_calloc((size_t)req->gen_capacity, sizeof(int));
     if (!req->generated_tokens) {
@@ -438,7 +420,6 @@ int cml_serving_submit(CMLServingContext* ctx, const int* prompt_tokens, int num
     req->first_token_time_ms = 0.0;
     req->finish_time_ms      = 0.0;
 
-    /* Enqueue (circular buffer) */
     ctx->queue[ctx->queue_tail] = req;
     ctx->queue_tail             = (ctx->queue_tail + 1) % ctx->queue_capacity;
     ctx->queue_count++;
@@ -450,9 +431,7 @@ int cml_serving_submit(CMLServingContext* ctx, const int* prompt_tokens, int num
 }
 
 /**
- * Advance one scheduler step: admit queued requests into the batch, move them
- * through prefill to decoding, and generate one token per active sequence
- * (continuous batching). Returns the current batch size.
+ * Advance one continuous-batching scheduler step; returns the current batch size.
  * @param ctx (CMLServingContext*)
  * @return (int)
  */
@@ -460,17 +439,14 @@ int cml_serving_step(CMLServingContext* ctx) {
     if (!ctx)
         return 0;
 
-    /* Admit queued requests into the active batch */
     while (ctx->queue_count > 0 && ctx->batch_size < ctx->config.max_batch_size) {
         CMLSequenceRequest* req     = ctx->queue[ctx->queue_head];
         ctx->queue[ctx->queue_head] = NULL;
         ctx->queue_head             = (ctx->queue_head + 1) % ctx->queue_capacity;
         ctx->queue_count--;
 
-        /* Transition: QUEUED -> PREFILL */
         req->status = CML_SEQ_STATUS_PREFILL;
 
-        /* Place in active batch */
         ctx->active_batch[ctx->batch_size] = req;
         ctx->batch_size++;
         ctx->stats.active_sequences++;
@@ -478,15 +454,12 @@ int cml_serving_step(CMLServingContext* ctx) {
         LOG_DEBUG("Request %d admitted to batch (batch_size=%d)", req->request_id, ctx->batch_size);
     }
 
-    /* Transition any PREFILL requests to DECODING. */
     for (int i = 0; i < ctx->batch_size; i++) {
         CMLSequenceRequest* req = ctx->active_batch[i];
         if (req && req->status == CML_SEQ_STATUS_PREFILL)
             req->status = CML_SEQ_STATUS_DECODING;
     }
 
-    /* If a model forward callback is attached, advance every active DECODING
-     * request by one token (continuous batching: one step = one token/seq). */
     if (ctx->forward_fn && ctx->vocab_size > 0) {
         for (int i = 0; i < ctx->batch_size; i++) {
             CMLSequenceRequest* req = ctx->active_batch[i];
@@ -494,7 +467,6 @@ int cml_serving_step(CMLServingContext* ctx) {
                 serving_generate_one(ctx, req);
         }
     } else {
-        /* No model attached: mark first-token time so bookkeeping stays sane. */
         for (int i = 0; i < ctx->batch_size; i++) {
             CMLSequenceRequest* req = ctx->active_batch[i];
             if (req && req->first_token_time_ms == 0.0)
@@ -547,7 +519,6 @@ int cml_serving_finish_request(CMLServingContext* ctx, int request_id) {
     if (!ctx)
         return -1;
 
-    /* Search active batch for this request */
     int found_idx = -1;
     for (int i = 0; i < ctx->batch_size; i++) {
         if (ctx->active_batch[i] && ctx->active_batch[i]->request_id == request_id) {
@@ -565,20 +536,17 @@ int cml_serving_finish_request(CMLServingContext* ctx, int request_id) {
     req->status             = CML_SEQ_STATUS_FINISHED;
     req->finish_time_ms     = serving_time_ms();
 
-    /* Update stats */
     ctx->stats.completed_requests++;
     ctx->stats.total_tokens_generated += (size_t)req->num_generated;
     if (ctx->stats.active_sequences > 0)
         ctx->stats.active_sequences--;
 
-    /* Compute timing stats */
     double request_time_ms = req->finish_time_ms - req->submit_time_ms;
     ctx->stats.total_time_ms += request_time_ms;
 
     if (req->first_token_time_ms > 0.0) {
         double ttft = req->first_token_time_ms - req->submit_time_ms;
-        /* Running average of time-to-first-token */
-        size_t n = ctx->stats.completed_requests;
+        size_t n    = ctx->stats.completed_requests;
         ctx->stats.avg_time_to_first_token_ms =
             ((ctx->stats.avg_time_to_first_token_ms * (double)(n - 1)) + ttft) / (double)n;
     }
@@ -591,7 +559,6 @@ int cml_serving_finish_request(CMLServingContext* ctx, int request_id) {
     LOG_DEBUG("Request %d finished (%d tokens, %.1f ms)", request_id, req->num_generated,
               req->finish_time_ms - req->submit_time_ms);
 
-    /* Remove from active batch: swap with last element */
     free_request(req);
     ctx->active_batch[found_idx]           = ctx->active_batch[ctx->batch_size - 1];
     ctx->active_batch[ctx->batch_size - 1] = NULL;
@@ -604,12 +571,10 @@ int cml_serving_cancel(CMLServingContext* ctx, int request_id) {
     if (!ctx)
         return -1;
 
-    /* Active request: reuse the finish path (stats + batch eviction). */
     for (int i = 0; i < ctx->batch_size; i++)
         if (ctx->active_batch[i] && ctx->active_batch[i]->request_id == request_id)
             return cml_serving_finish_request(ctx, request_id);
 
-    /* Queued request: free it and close the gap, preserving FIFO order. */
     int found = -1;
     for (int i = 0; i < ctx->queue_count; i++) {
         int idx = (ctx->queue_head + i) % ctx->queue_capacity;

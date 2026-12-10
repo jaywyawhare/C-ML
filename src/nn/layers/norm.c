@@ -8,7 +8,6 @@
 #include <string.h>
 #include "alloc/cml_allocator.h"
 
-/* Deepest input rank the normalisation layers accept (BatchNorm3d, [N,C,D,H,W]). */
 #define NORM_MAX_NDIM 5
 
 /**
@@ -83,21 +82,20 @@ Tensor* nn_norm_rowwise(Tensor* x, int rows, int cols, float eps) {
 }
 
 /**
- * Recompute current_mean/current_var from this batch and fold them into the
- * running statistics. `input` is viewed as [batch, channels, spatial]; the
- * per-channel mean is taken over the spatial axis and then over the batch,
- * because uop_mean reduces a single axis at a time. Returns -1 on failure.
+ * Copy this batch's per-channel mean/var (graph tensors of C elements, realized here) into
+ * current_mean/current_var and fold them into the running statistics. Returns -1 on failure.
  * @param bn (BatchNormState*)
- * @param input (Tensor*)
+ * @param mean (Tensor*)
+ * @param var (Tensor*)
  * @param batch (int)
  * @param channels (int)
  * @param spatial (int)
  * @return (int)
  */
-static int batchnorm_update_stats(BatchNormState* bn, Tensor* input, int batch, int channels,
-                                  int spatial) {
+static int batchnorm_update_stats(BatchNormState* bn, Tensor* mean, Tensor* var, int batch,
+                                  int channels, int spatial) {
     TensorConfig config = {
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
+        .dtype = mean->dtype, .device = mean->device, .has_dtype = true, .has_device = true};
 
     if (!bn->current_mean) {
         int stat_shape[] = {channels};
@@ -107,48 +105,26 @@ static int batchnorm_update_stats(BatchNormState* bn, Tensor* input, int batch, 
             return -1;
     }
 
-    int grouped[]  = {batch, channels, spatial};
-    int per_chan[] = {1, channels, 1};
-    Tensor* x3     = uop_reshape_to(input, grouped, 3);
-    Tensor* mean   = uop_mean_dim(uop_mean_dim(x3, 2, false), 0, false);
-
+    float* var_data          = (float*)tensor_data_ptr(var);
     float* mean_data         = (float*)tensor_data_ptr(mean);
     float* current_mean_data = (float*)tensor_data_ptr(bn->current_mean);
-    if (!mean_data || !current_mean_data)
+    float* current_var_data  = (float*)tensor_data_ptr(bn->current_var);
+    if (!mean_data || !var_data || !current_mean_data || !current_var_data)
         return -1;
     memcpy(current_mean_data, mean_data, (size_t)channels * sizeof(float));
-
-    /* Centre against the materialised copy, not `mean`, so the statistics stay
-     * out of the gradient graph (as PyTorch's running stats do). */
-    Tensor* mean_broadcast =
-        uop_expand_to(uop_reshape_to(bn->current_mean, per_chan, 3), grouped, 3);
-    Tensor* diff = uop_sub(x3, mean_broadcast);
-    Tensor* var  = uop_mean_dim(uop_mean_dim(uop_mul(diff, diff), 2, false), 0, false);
-
-    float* var_data         = (float*)tensor_data_ptr(var);
-    float* current_var_data = (float*)tensor_data_ptr(bn->current_var);
-    if (!var_data || !current_var_data)
-        return -1;
     memcpy(current_var_data, var_data, (size_t)channels * sizeof(float));
 
     if (bn->track_running_stats && bn->running_mean && bn->running_var) {
         float* running_mean = (float*)tensor_data_ptr(bn->running_mean);
         float* running_var  = (float*)tensor_data_ptr(bn->running_var);
         if (running_mean && running_var) {
-            /* momentum weights the NEW batch statistic, the convention the
-             * documented "typical: 0.1" comes from (and the one PyTorch uses):
-             *
-             *     running = (1 - momentum) * running + momentum * batch
-             *
-             * The weights used to be the other way round, so momentum=0.1 put
-             * 0.9 on the incoming batch and the running stats tracked little
-             * more than the last batch seen -- the opposite of the intended
-             * smoothing, and wrong for any model ported from PyTorch. */
+            size_t n         = (size_t)batch * (size_t)spatial;
+            float var_unbias = n > 1 ? (float)n / (float)(n - 1) : 1.0f;
             for (int c = 0; c < channels; c++) {
                 running_mean[c] =
                     (1.0f - bn->momentum) * running_mean[c] + bn->momentum * current_mean_data[c];
-                running_var[c] =
-                    (1.0f - bn->momentum) * running_var[c] + bn->momentum * current_var_data[c];
+                running_var[c] = (1.0f - bn->momentum) * running_var[c] +
+                                 bn->momentum * current_var_data[c] * var_unbias;
             }
         }
     }
@@ -157,9 +133,7 @@ static int batchnorm_update_stats(BatchNormState* bn, Tensor* input, int batch, 
 }
 
 /**
- * Shared BatchNorm{1,2,3}d forward: in training, normalize with differentiable batch mean/var
- * (updating running stats as a side effect); in eval, normalize with the running stats. Applies
- * the affine. NULL on rank/channel mismatch or missing eval statistics.
+ * Shared BatchNorm forward: batch stats in training, running stats in eval, then the affine.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -187,7 +161,8 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
     for (int i = 2; i < input->ndim; i++)
         spatial *= input->shape[i];
 
-    bool training = module_is_training(module);
+    bool training        = module_is_training(module);
+    bool use_batch_stats = training || !bn->running_mean || !bn->running_var;
 
     int stat_shape[NORM_MAX_NDIM];
     channel_broadcast_shape(stat_shape, input->shape, input->ndim, 1);
@@ -197,27 +172,22 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
     Tensor* centered      = NULL;
     Tensor* std_broadcast = NULL;
 
-    if (training) {
-        /* Update running stats as a detached side effect (for eval), but compute
-         * the normalization's mean/var as differentiable uops of the input so the
-         * backward flows through the batch statistics -- treating them as
-         * constants gave a wrong (mean/var-invariance-violating) gradient.
-         * Reduce over [N, spatial] per channel via the proven single-dim keepdim
-         * reduces on a [N,C,S] view (multi-dim reduce keepdim mis-shapes here). */
-        if (batchnorm_update_stats(bn, input, batch, channels, spatial) != 0)
-            return NULL;
-
+    if (use_batch_stats) {
         int grouped[]     = {batch, channels, spatial};
         Tensor* x3        = uop_reshape_to(input, grouped, 3);
-        Tensor* mean      = uop_mean_dim(uop_mean_dim(x3, 2, true), 0, true); /* [1,C,1] */
+        Tensor* mean      = uop_mean_dim(uop_mean_dim(x3, 2, true), 0, true);
         Tensor* centered3 = uop_sub(x3, mean);
         Tensor* var = uop_mean_dim(uop_mean_dim(uop_mul(centered3, centered3), 2, true), 0, true);
+        if (!mean || !var)
+            return NULL;
+        if (training && batchnorm_update_stats(bn, mean, var, batch, channels, spatial) != 0)
+            return NULL;
 
         int one_shape[]    = {1};
         Tensor* eps_tensor = tensor_full(one_shape, 1, &config, bn->eps);
         if (!eps_tensor)
             return NULL;
-        Tensor* std3 = uop_sqrt(uop_add(var, eps_tensor)); /* [1,C,1] */
+        Tensor* std3 = uop_sqrt(uop_add(var, eps_tensor));
         tensor_free(eps_tensor);
 
         Tensor* normalized3 = uop_div(centered3, std3);
@@ -321,8 +291,6 @@ BatchNormState* nn_batchnorm_new(const char* name, int input_ndim, int num_featu
         if (nn_add_running_stats((Module*)bn, num_features, dtype, device, &bn->running_mean,
                                  &bn->running_var) != 0)
             return NULL;
-        /* Register in the module's buffer registry so DDP can broadcast the
-         * running stats from rank 0 at forward time (broadcast_buffers). */
         module_add_buffer((Module*)bn, bn->running_mean, "running_mean");
         module_add_buffer((Module*)bn, bn->running_var, "running_var");
     } else {
