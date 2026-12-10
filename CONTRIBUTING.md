@@ -39,7 +39,7 @@ cmake --install build --prefix /usr/local
 | `ENABLE_CUDA` | ON | Enable CUDA backend |
 | `ENABLE_ROCM` | ON | Enable ROCm/HIP backend |
 | `ENABLE_OPENCL` | ON | Enable OpenCL backend |
-| `ENABLE_DISTRIBUTED` | OFF | Enable distributed training |
+| `ENABLE_DISTRIBUTED` | ON | Build the distributed training sources |
 
 ## Code Style
 

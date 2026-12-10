@@ -20,7 +20,7 @@ forbidden='cblas\.h|mkl\.h|mkl_|openblas|Eigen/|eigen3|gsl/|<thrust/|cudnn\.h|cu
 
 # Files permitted their backend's own dependencies: GPU drivers/codegen, the
 # LLVM JIT, and optional-backend bridges. The portable core is everything else.
-allow='src/ops/ir/gpu/|src/ops/ir/llvm/|_backend\.|_backend\.m$|hcq_|src/distributed/.*_backend|src/backend/blas\.c|src/backend/opencl_backend\.c'
+allow='src/ops/ir/gpu/|src/ops/ir/llvm/|_backend\.|_backend\.m$|hcq_|src/distributed/.*_backend|src/backend/blas\.c'
 
 mapfile -t core < <(git ls-files 'src/**/*.c' 'src/**/*.h' 'src/*.c' 'src/*.h' 2>/dev/null |
     grep -Ev "$allow" || true)
@@ -58,7 +58,7 @@ echo "core subsystem line counts (portable path):"
 for d in tensor ops nn core autograd backend optim; do
     if [ -d "src/$d" ]; then
         n=$(git ls-files "src/$d/**/*.c" "src/$d/**/*.h" "src/$d/*.c" "src/$d/*.h" 2>/dev/null |
-            grep -Ev "$allow" | xargs -r wc -l 2>/dev/null | tail -1 | awk '{print $1}')
+            grep -Ev "$allow" | { xargs -r wc -l 2>/dev/null || true; } | tail -1 | awk '{print $1}')
         printf "  %-10s %8s\n" "$d" "${n:-0}"
     fi
 done

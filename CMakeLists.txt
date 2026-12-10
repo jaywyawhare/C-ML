@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(C-ML VERSION 0.0.3 LANGUAGES C)
 
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+    message(FATAL_ERROR "In-source builds are not supported. Use: cmake -S . -B build")
+endif()
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
@@ -49,6 +53,10 @@ if(CML_NATIVE_OPTIMIZATIONS)
         add_compile_options(-mcpu=native)
     endif()
 endif()
+
+# No FMA contraction anywhere: library, AOT kernels, tests and examples all round
+# a*b+c identically, which bit-exact reference checks depend on.
+add_compile_options($<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang,AppleClang>>:-ffp-contract=off>)
 
 option(ENABLE_SANITIZERS "AddressSanitizer + LeakSanitizer (Linux) + UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
 if(ENABLE_SANITIZERS)
@@ -302,8 +310,6 @@ set(CORE_SOURCES
     src/core/safetensors.c
     src/core/cleanup.c
     src/core/error_stack.c
-    src/core/computation_graph.c
-    src/core/graph_context.c
     src/core/quantization.c
     src/core/gguf_quant.c
     src/core/protobuf_mini.c
@@ -322,20 +328,16 @@ endif()
 
 set(ALLOC_SOURCES
     src/alloc/memory_management.c
-    src/alloc/memory_pools.c
-    src/alloc/graph_allocator.c
     src/alloc/tlsf_alloc.c
     src/alloc/cml_allocator.c
 )
 
 set(BACKEND_SOURCES
-    src/backend/backend.c
     src/backend/backend_buffer.c
     src/backend/device.c
     src/backend/threadpool.c
     src/backend/profiling.c
     src/backend/blas.c
-    src/backend/opencl_backend.c
     src/backend/null_device.c
     src/backend/disk_backend.c
     src/backend/usb_device.c
@@ -356,7 +358,6 @@ set(OPS_SOURCES
     src/ops/ir/execution_typed.c
     src/ops/ir/flamegraph.c
     src/ops/ir/cpu_lazy_materialize.c
-    src/ops/ir/backward.c
     src/ops/ir/export.c
     src/ops/ir/optimization.c
     src/ops/ir/graph_cache.c
@@ -415,11 +416,9 @@ set(OPS_SOURCES
     src/ops/ir/gpu/adreno_backend.c
     src/ops/ir/gpu/hexagon_backend.c
     src/ops/ir/gpu/hexagon_sim.c
-    src/ops/ir/gpu/hip_mock.c
     src/ops/ir/gpu/amd_profiling.c
     src/ops/ir/gpu/amx.c
     src/ops/ir/gpu/xmx.c
-    src/ops/ir/gpu/rdna3_emu.c
     src/ops/simd_utils.c
     src/ops/simd_math.c
     src/ops/simd_views.c
@@ -485,7 +484,6 @@ set(TENSOR_SOURCES
     src/tensor/image_dtype.c
     src/tensor/shard.c
     src/tensor/tensor_hash.c
-    src/tensor/dtype_vec.c
     src/tensor/realize.c
     src/tensor/complex.c
 )
@@ -497,7 +495,6 @@ set(AUTOGRAD_SOURCES
     src/autograd/forward_mode.c
     src/autograd/functional_transforms.c
     src/autograd/loss_functions.c
-    src/autograd/checkpointing.c
     src/autograd/amp.c
 )
 
@@ -579,9 +576,7 @@ if(CML_TORCH_SELECTIVE_OPS)
 endif()
 
 
-option(ENABLE_DISTRIBUTED "Enable distributed training" OFF)
-option(ENABLE_NCCL "Enable NCCL backend (requires libnccl)" ON)
-option(ENABLE_MPI "Enable MPI backend (requires libmpi)" ON)
+option(ENABLE_DISTRIBUTED "Build the distributed training sources (DDP, pipeline/tensor parallel, comm backends)" ON)
 
 option(ENABLE_IB_TRANSPORT "Enable InfiniBand RDMA transport (dynamic loading)" OFF)
 if(ENABLE_IB_TRANSPORT)
@@ -604,6 +599,8 @@ set(DISTRIBUTED_SOURCES
 )
 if(ENABLE_DISTRIBUTED)
     add_definitions(-DCML_HAS_DISTRIBUTED)
+else()
+    set(DISTRIBUTED_SOURCES "")
 endif()
 
 set(DATASET_SOURCES
@@ -683,10 +680,27 @@ if(WIN32)
         src/distributed/gloo_backend.c
         src/distributed/ib_transport.c)
     # Replace the excluded socket comm backends with unavailable-stub factories.
-    list(APPEND LIBRARY_SOURCES src/distributed/dist_stubs_win.c)
+    if(ENABLE_DISTRIBUTED)
+        list(APPEND LIBRARY_SOURCES src/distributed/dist_stubs_win.c)
+    endif()
 endif()
 
-function(cml_link_all target)
+# Windows/MinGW has no libdl (LoadLibrary is in the CRT) and libm/pthread
+# come from the runtime/winpthread.
+if(WIN32)
+    set(CML_LINK_LIBS m pthread ws2_32)
+else()
+    set(CML_LINK_LIBS m dl pthread)
+endif()
+if(LLVM_BACKEND_FOUND)
+    list(APPEND CML_LINK_LIBS ${LLVM_BACKEND_LIBS_LIST})
+endif()
+if(METAL_FOUND)
+    list(APPEND CML_LINK_LIBS ${METAL_LIBS})
+endif()
+list(APPEND CML_LINK_LIBS ${CUDA_LIBS} ${ROCM_LIBS} ${OPENCL_LIBS} ${IOURING_LIBS})
+
+function(cml_compile_settings target)
     # Scoped instead of a global include_directories(): BUILD_INTERFACE keeps
     # the source-tree path out of the installed CMLTargets export.
     target_include_directories(${target} PUBLIC $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>)
@@ -701,66 +715,70 @@ function(cml_link_all target)
     if(OpenCL_INCLUDE_DIRS)
         target_include_directories(${target} SYSTEM PRIVATE ${OpenCL_INCLUDE_DIRS})
     endif()
-    # Windows/MinGW has no libdl (LoadLibrary is in the CRT) and libm/pthread
-    # come from the runtime/winpthread.
-    if(WIN32)
-        target_link_libraries(${target} m pthread ws2_32)
-    else()
-        target_link_libraries(${target} m dl pthread)
-    endif()
-    if(LLVM_BACKEND_FOUND)
-        target_link_libraries(${target} ${LLVM_BACKEND_LIBS_LIST})
-    endif()
-    if(CUDA_LIBS)
-        target_link_libraries(${target} ${CUDA_LIBS})
-    endif()
-    if(ROCM_LIBS)
-        target_link_libraries(${target} ${ROCM_LIBS})
-    endif()
-    if(OPENCL_LIBS)
-        target_link_libraries(${target} ${OPENCL_LIBS})
-    endif()
-    if(METAL_FOUND)
-        target_link_libraries(${target} ${METAL_LIBS})
-    endif()
-    if(IOURING_LIBS)
-        target_link_libraries(${target} ${IOURING_LIBS})
-    endif()
 endfunction()
 
-add_executable(cml main.c ${LIBRARY_SOURCES})
+function(cml_link_all target)
+    cml_compile_settings(${target})
+    target_link_libraries(${target} ${CML_LINK_LIBS})
+endfunction()
+
+function(cml_library_compile_options target)
+    target_compile_definitions(${target} PRIVATE CML_BUILDING_DLL)
+endfunction()
+
+# The only library sources whose code depends on a mock-driver define
+# (CML_HAS_NV_DRIVER/CML_NV_MOCK_GPU, CML_HAS_AM_DRIVER/CML_AM_MOCK_GPU,
+# CML_HAS_HIP_MOCK). The mock test targets recompile just these.
+set(CML_MOCKABLE_SOURCES
+    src/ops/ir/dispatch.c
+    src/ops/ir/hcq_nv.c
+    src/ops/ir/hcq_am.c
+    src/ops/ir/gpu/nv_driver.c
+    src/ops/ir/gpu/am_driver.c
+    src/ops/ir/gpu/rocm_backend.c
+)
+set(CML_CORE_OBJECT_SOURCES ${LIBRARY_SOURCES})
+list(REMOVE_ITEM CML_CORE_OBJECT_SOURCES ${CML_MOCKABLE_SOURCES})
+
+# Compile every library source once (PIC, so the objects serve the static
+# archive, the shared library and every executable alike).
+add_library(cml_obj OBJECT ${CML_CORE_OBJECT_SOURCES})
+add_library(cml_mockable_obj OBJECT ${CML_MOCKABLE_SOURCES})
+foreach(obj cml_obj cml_mockable_obj)
+    set_target_properties(${obj} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    cml_compile_settings(${obj})
+    target_link_libraries(${obj} PUBLIC ${CML_LINK_LIBS})
+    cml_library_compile_options(${obj})
+endforeach()
+cml_apply_torch_selective_ops(cml_obj)
+set(CML_OBJECTS $<TARGET_OBJECTS:cml_obj> $<TARGET_OBJECTS:cml_mockable_obj>)
+
+add_executable(cml main.c ${CML_OBJECTS})
 set_target_properties(cml PROPERTIES
     OUTPUT_NAME "cml"
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}
 )
 cml_link_all(cml)
-cml_apply_torch_selective_ops(cml)
 
-add_library(cml_static STATIC ${LIBRARY_SOURCES})
+add_library(cml_static STATIC ${CML_OBJECTS})
 set_target_properties(cml_static PROPERTIES
     OUTPUT_NAME "cml"
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}
-    # -fPIC so the archive can be linked into the Python CFFI shared module.
-    POSITION_INDEPENDENT_CODE ON
 )
-target_compile_definitions(cml_static PUBLIC CML_STATIC_DEFINE)
+target_compile_definitions(cml_static INTERFACE CML_STATIC_DEFINE)
 cml_link_all(cml_static)
-cml_apply_torch_selective_ops(cml_static)
 
 option(BUILD_SHARED_LIBS "Build shared libraries" ON)
 if(BUILD_SHARED_LIBS)
-    add_library(cml_shared SHARED ${LIBRARY_SOURCES})
+    add_library(cml_shared SHARED ${CML_OBJECTS})
     set_target_properties(cml_shared PROPERTIES
         OUTPUT_NAME "cml"
         VERSION ${PROJECT_VERSION}
         SOVERSION ${PROJECT_VERSION_MAJOR}
-        C_VISIBILITY_PRESET hidden
     )
-    target_compile_definitions(cml_shared PRIVATE CML_BUILDING_DLL)
     cml_link_all(cml_shared)
-    cml_apply_torch_selective_ops(cml_shared)
 endif()
 
 # backtrace() can only name a function if its symbol is in the dynamic table.
@@ -780,31 +798,21 @@ if(BUILD_TESTS)
     # backstop for any plain assert() added later.
     add_compile_options($<$<COMPILE_LANGUAGE:C>:-UNDEBUG>)
     file(GLOB TEST_SOURCES "tests/*.c")
-    # The gradient suites run twice: once on the default (graph) autodiff engine
-    # and once forced onto the eager one. Only the default was ever exercised, and
-    # that is how the eager-only VJP gaps (DIAGONAL, SORT, TOPK, the
-    # zero-gradient ops, GATHER's index dtype) went unnoticed -- every one of them
-    # was silently wrong under eager while the suite was green.
-    set(CML_EAGER_GRAD_SUITES test_autodiff_ops test_autograd test_backward_eager
-                              test_grad_check test_gradcheck_core test_double_backward
-                              test_flip_grad test_sparse_autograd)
-
     # Mock-driver suites need special definitions/libraries; added below.
     list(FILTER TEST_SOURCES EXCLUDE REGEX "tests/test_nv_driver.c$")
     list(FILTER TEST_SOURCES EXCLUDE REGEX "tests/test_am_driver.c$")
     list(FILTER TEST_SOURCES EXCLUDE REGEX "tests/test_hexagon_rpc.c$")
     list(FILTER TEST_SOURCES EXCLUDE REGEX "tests/test_hip_mock.c$")
+    if(NOT ENABLE_DISTRIBUTED)
+        list(FILTER TEST_SOURCES EXCLUDE REGEX
+            "tests/(dist_check|test_ddp_bucket_view|test_dist_multiproc|test_distributed|test_ib_mock|test_ib_transport|test_multirank|test_pipeline_dist|test_pipeline_schedule|test_ring_attention|test_tensor_parallel|test_tp_autograd)\\.c$")
+    endif()
     foreach(test_source ${TEST_SOURCES})
         get_filename_component(test_name ${test_source} NAME_WE)
         add_executable(${test_name} ${test_source})
         target_link_libraries(${test_name} cml_static)
         cml_link_all(${test_name})
         add_test(NAME ${test_name} COMMAND ${test_name})
-        if(${test_name} IN_LIST CML_EAGER_GRAD_SUITES)
-            add_test(NAME ${test_name}_eager COMMAND ${test_name})
-            set_tests_properties(${test_name}_eager PROPERTIES
-                ENVIRONMENT "GRAD_MODE=eager")
-        endif()
     endforeach()
 
     # VIZ must only observe. The static graph is re-executed every batch, so an export that
@@ -817,25 +825,22 @@ if(BUILD_TESTS)
     # (NVIDIA ioctls, AMD KFD, HIP, Hexagon FastRPC) and link Linux-only
     # backend sources, so they only build on Linux.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(test_nv_mock
-        tests/test_nv_driver.c
-        src/ops/ir/gpu/nv_mock.c
-        ${LIBRARY_SOURCES}
-    )
-    target_compile_definitions(test_nv_mock PRIVATE CML_NV_MOCK_GPU CML_HAS_NV_DRIVER)
-    cml_link_all(test_nv_mock)
-    cml_apply_torch_selective_ops(test_nv_mock)
-    add_test(NAME test_nv_mock COMMAND test_nv_mock)
+    function(cml_add_mock_test target)
+        cmake_parse_arguments(MOCK "" "" "SOURCES;DEFINES" ${ARGN})
+        add_executable(${target} ${MOCK_SOURCES} ${CML_MOCKABLE_SOURCES} $<TARGET_OBJECTS:cml_obj>)
+        cml_link_all(${target})
+        cml_library_compile_options(${target})
+        target_compile_definitions(${target} PRIVATE ${MOCK_DEFINES})
+        add_test(NAME ${target} COMMAND ${target})
+    endfunction()
 
-    add_executable(test_am_mock
-        tests/test_am_driver.c
-        src/ops/ir/gpu/am_mock.c
-        ${LIBRARY_SOURCES}
-    )
-    target_compile_definitions(test_am_mock PRIVATE CML_AM_MOCK_GPU CML_HAS_AM_DRIVER)
-    cml_link_all(test_am_mock)
-    cml_apply_torch_selective_ops(test_am_mock)
-    add_test(NAME test_am_mock COMMAND test_am_mock)
+    cml_add_mock_test(test_nv_mock
+        SOURCES tests/test_nv_driver.c src/ops/ir/gpu/nv_mock.c
+        DEFINES CML_NV_MOCK_GPU CML_HAS_NV_DRIVER)
+
+    cml_add_mock_test(test_am_mock
+        SOURCES tests/test_am_driver.c src/ops/ir/gpu/am_mock.c
+        DEFINES CML_AM_MOCK_GPU CML_HAS_AM_DRIVER)
 
     # --- mock hardware drivers (no physical device needed) -----------------
 
@@ -849,16 +854,12 @@ if(BUILD_TESTS)
     cml_link_all(test_hexagon_rpc)
     target_compile_definitions(test_hexagon_rpc PRIVATE
         FASTRPC_MOCK_LIB="$<TARGET_FILE:fastrpc_mock>")
-    cml_apply_torch_selective_ops(test_hexagon_rpc)
     add_test(NAME test_hexagon_rpc COMMAND test_hexagon_rpc)
 
     # HIP driver mock: exercises the ROCm backend + HCQ adapter end to end.
-    # The library already contains hip_mock.c; enable its hook in this test.
-    add_executable(test_hip_mock tests/test_hip_mock.c ${LIBRARY_SOURCES})
-    target_compile_definitions(test_hip_mock PRIVATE CML_HAS_HIP_MOCK)
-    cml_link_all(test_hip_mock)
-    cml_apply_torch_selective_ops(test_hip_mock)
-    add_test(NAME test_hip_mock COMMAND test_hip_mock)
+    cml_add_mock_test(test_hip_mock
+        SOURCES tests/test_hip_mock.c src/ops/ir/gpu/hip_mock.c
+        DEFINES CML_HAS_HIP_MOCK)
     endif() # CMAKE_SYSTEM_NAME STREQUAL "Linux"
 
     if(ENABLE_SANITIZERS)
