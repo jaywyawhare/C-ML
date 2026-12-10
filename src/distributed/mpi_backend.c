@@ -6,13 +6,14 @@
 #include <string.h>
 #include "alloc/cml_allocator.h"
 
-/* MPI constants */
 #define CML_MPI_COMM_WORLD ((void*)0x44000000)
 #define CML_MPI_FLOAT 0x4c00040a
 #define CML_MPI_SUM 0x58000003
 #define CML_MPI_PROD 0x58000004
 #define CML_MPI_MAX 0x58000001
 #define CML_MPI_MIN 0x58000002
+#define CML_MPI_STATUS_IGNORE ((void*)1)
+#define CML_MPI_MAX_COUNT 2147483647u
 
 typedef struct {
     void* handle;
@@ -77,7 +78,8 @@ static int mpi_op_to_const(DistReduceOp op) {
  */
 static int mpi_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
     MPIContext* mpi = mpi_get_ctx(ctx);
-    if (!mpi || !mpi->MPI_Allreduce || !tensor || !tensor->data)
+    if (!mpi || !mpi->MPI_Allreduce || !tensor || !tensor->data ||
+        tensor->numel > CML_MPI_MAX_COUNT)
         return -1;
 
     int mpi_op = mpi_op_to_const(op);
@@ -114,7 +116,7 @@ static int mpi_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
  */
 static int mpi_broadcast(Tensor* tensor, int src_rank, void* ctx) {
     MPIContext* mpi = mpi_get_ctx(ctx);
-    if (!mpi || !mpi->MPI_Bcast || !tensor || !tensor->data)
+    if (!mpi || !mpi->MPI_Bcast || !tensor || !tensor->data || tensor->numel > CML_MPI_MAX_COUNT)
         return -1;
 
     return mpi->MPI_Bcast(tensor->data, (int)tensor->numel, CML_MPI_FLOAT, src_rank,
@@ -144,7 +146,8 @@ static int mpi_barrier(void* ctx) {
  */
 static int mpi_allgather(Tensor** output, Tensor* input, void* ctx) {
     MPIContext* mpi = mpi_get_ctx(ctx);
-    if (!mpi || !mpi->MPI_Allgather || !output || !input || !input->data)
+    if (!mpi || !mpi->MPI_Allgather || !output || !input || !input->data ||
+        input->numel > CML_MPI_MAX_COUNT)
         return -1;
 
     int world_size = cml_dist_get_world_size();
@@ -159,8 +162,9 @@ static int mpi_allgather(Tensor** output, Tensor* input, void* ctx) {
 
     if (result == 0) {
         for (int i = 0; i < world_size; i++) {
-            if (output[i] && output[i]->data) {
-                memcpy(output[i]->data, recvbuf + i * sendcount, sendcount * sizeof(float));
+            if (output[i] && output[i]->data && output[i]->numel >= (size_t)sendcount) {
+                memcpy(output[i]->data, recvbuf + (size_t)i * sendcount,
+                       (size_t)sendcount * sizeof(float));
             }
         }
     }
@@ -184,7 +188,10 @@ static int mpi_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, vo
         return -1;
 
     int world_size = cml_dist_get_world_size();
-    int chunk_size = (int)(input->numel / (size_t)world_size);
+    size_t chunk   = input->numel / (size_t)world_size;
+    if (chunk > CML_MPI_MAX_COUNT || output->numel < chunk)
+        return -1;
+    int chunk_size = (int)chunk;
     int mpi_op     = mpi_op_to_const(op);
 
     int* recvcounts = (int*)cml_malloc((size_t)world_size * sizeof(int));
@@ -219,7 +226,7 @@ static int mpi_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, vo
  */
 static int mpi_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
     MPIContext* mpi = mpi_get_ctx(ctx);
-    if (!mpi || !mpi->MPI_Send || !tensor || !tensor->data)
+    if (!mpi || !mpi->MPI_Send || !tensor || !tensor->data || tensor->numel > CML_MPI_MAX_COUNT)
         return -1;
 
     return mpi->MPI_Send(tensor->data, (int)tensor->numel, CML_MPI_FLOAT, dst_rank, tag,
@@ -237,30 +244,23 @@ static int mpi_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
  */
 static int mpi_recv(Tensor* tensor, int src_rank, int tag, void* ctx) {
     MPIContext* mpi = mpi_get_ctx(ctx);
-    if (!mpi || !mpi->MPI_Recv || !tensor || !tensor->data)
+    if (!mpi || !mpi->MPI_Recv || !tensor || !tensor->data || tensor->numel > CML_MPI_MAX_COUNT)
         return -1;
 
     return mpi->MPI_Recv(tensor->data, (int)tensor->numel, CML_MPI_FLOAT, src_rank, tag,
-                         CML_MPI_COMM_WORLD, NULL);
+                         CML_MPI_COMM_WORLD, CML_MPI_STATUS_IGNORE);
 }
 
-/* Async metadata, kept in its OWN allocation rather than packed into the
- * MPI_Request buffer. The previous code aliased recvbuf/tensor/numel into the
- * same 128-byte block MPI writes through as the request handle - MPI's writes
- * during Iallreduce/Wait could corrupt the packed pointers (and vice-versa).
- * `request` is a separate opaque buffer sized generously for any MPI_Request. */
 typedef struct MPIAsyncWork {
-    void* request;  /* opaque MPI_Request storage (MPI writes here) */
-    float* recvbuf; /* out-of-place result buffer */
-    Tensor* tensor; /* destination tensor */
+    void* request;
+    float* recvbuf;
+    Tensor* tensor;
     size_t numel;
-    int scale_ws; /* >0 → this was an AVG: divide by scale_ws after wait */
+    int scale_ws;
 } MPIAsyncWork;
 
 /**
- * Start a non-blocking all-reduce via MPI_Iallreduce, stashing the request and
- * out-of-place result buffer in the work's MPIAsyncWork. Falls back to a
- * synchronous, already-completed work if MPI_Iallreduce is unavailable.
+ * Start a non-blocking all-reduce via MPI_Iallreduce, or complete synchronously if unavailable.
  * @param tensor (Tensor*)
  * @param op (DistReduceOp)
  * @param ctx (void*)
@@ -268,7 +268,7 @@ typedef struct MPIAsyncWork {
  */
 static DistWork* mpi_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx) {
     MPIContext* mpi = mpi_get_ctx(ctx);
-    if (!mpi || !tensor || !tensor->data)
+    if (!mpi || !tensor || !tensor->data || tensor->numel > CML_MPI_MAX_COUNT)
         return NULL;
 
     DistWork* work = cml_calloc(1, sizeof(DistWork));
@@ -285,7 +285,7 @@ static DistWork* mpi_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx)
         }
 
         aw->recvbuf = (float*)cml_malloc(tensor->numel * sizeof(float));
-        aw->request = cml_calloc(1, 128); /* opaque MPI_Request storage */
+        aw->request = cml_calloc(1, 128);
         if (!aw->recvbuf || !aw->request) {
             cml_free(aw->recvbuf);
             cml_free(aw->request);
@@ -307,11 +307,10 @@ static DistWork* mpi_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx)
             return NULL;
         }
 
-        work->internal   = aw; /* freed by cml_dist_work_free after mpi_wait */
+        work->internal   = aw;
         work->completed  = false;
         work->error_code = 0;
     } else {
-        /* No non-blocking allreduce available: fall back to synchronous. */
         int result       = mpi_allreduce(tensor, op, ctx);
         work->completed  = true;
         work->error_code = result;
@@ -321,9 +320,7 @@ static DistWork* mpi_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx)
 }
 
 /**
- * Wait on an async all-reduce: MPI_Wait the request, copy the result back into
- * the tensor (applying AVG scaling if needed), and release the sub-allocations.
- * The work's MPIAsyncWork struct itself is freed later by cml_dist_work_free.
+ * Wait on an async all-reduce, copy the result into the tensor with AVG scaling, and free buffers.
  * @param work (DistWork*)
  * @return (int)
  */
@@ -338,7 +335,7 @@ static int mpi_wait(DistWork* work) {
     if (!mpi || !mpi->MPI_Wait || !aw)
         return -1;
 
-    int result = mpi->MPI_Wait(aw->request, NULL);
+    int result = mpi->MPI_Wait(aw->request, CML_MPI_STATUS_IGNORE);
 
     if (result == 0 && aw->recvbuf && aw->tensor && aw->tensor->data && aw->numel > 0) {
         memcpy(aw->tensor->data, aw->recvbuf, aw->numel * sizeof(float));
@@ -350,7 +347,6 @@ static int mpi_wait(DistWork* work) {
         }
     }
 
-    /* Release the sub-allocations now; cml_dist_work_free frees `aw` itself. */
     cml_free(aw->recvbuf);
     aw->recvbuf = NULL;
     cml_free(aw->request);
@@ -381,10 +377,6 @@ static int mpi_init(void* ctx, int world_size, int rank) {
         mpi->initialized = true;
     }
 
-    /* Validate the caller's rank/world against what MPI actually reports -
-     * the arguments used to be ignored entirely, so a stale or wrong launch
-     * configuration (e.g. mpirun -np 2 with a hard-coded world of 1) silently
-     * produced mismatched collectives instead of a clear error. */
     if (mpi->MPI_Comm_rank && mpi->MPI_Comm_size && mpi->initialized) {
         int real_rank = -1, real_size = 0;
         if (mpi->MPI_Comm_rank(CML_MPI_COMM_WORLD, &real_rank) != 0 ||
@@ -425,10 +417,7 @@ static void mpi_destroy(void* ctx) {
 }
 
 /**
- * Dynamically load libmpi, resolve the needed symbols, and build the ops table.
- * Returns NULL if MPI is absent, if Open MPI is detected (its pointer-handle ABI
- * is incompatible with this integer-handle binding), or if MPI_Allreduce is
- * missing - the caller then falls back to another backend.
+ * Load libmpi, resolve symbols and build the ops table; NULL if absent, Open MPI, or incomplete.
  * @return (DistCommOps*)
  */
 DistCommOps* cml_dist_create_mpi_backend(void) {
@@ -444,13 +433,6 @@ DistCommOps* cml_dist_create_mpi_backend(void) {
         return NULL;
     }
 
-    /* This binding hardcodes MPICH-family integer handle constants
-     * (CML_MPI_COMM_WORLD/FLOAT/SUM/...). OpenMPI instead uses POINTER handles
-     * (addresses of ompi_mpi_* globals) and 64-bit datatype/op handles, which
-     * do not fit these int-typed signatures - passing the MPICH constants to
-     * OpenMPI yields garbage handles and undefined behavior. Detect OpenMPI via
-     * one of its private globals and refuse rather than crash; the caller then
-     * falls back to the Gloo backend. */
     if (CML_DLSYM(handle, "ompi_mpi_comm_world")) {
         LOG_WARNING("MPI backend: detected Open MPI, whose pointer-based handle "
                     "ABI is not supported by this integer-handle binding; "

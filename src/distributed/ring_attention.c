@@ -9,9 +9,7 @@
 #include <string.h>
 
 /**
- * Fold one KV shard (all batch rows and heads) into the running online-softmax state of the
- * local Q, reusing the shared FlashAttention tile kernel. @p kv_pos0 is the shard's global
- * first-token position for causal/window masking.
+ * Fold one KV shard into the local Q's running online-softmax state.
  * @return (void)
  */
 static void ring_fold_shard(float* row_max, float* row_sum, float* acc, float* scores,
@@ -69,7 +67,6 @@ static Tensor* ring_attention_core(Tensor* Q, Tensor* K, Tensor* V, const CMLGQA
         return NULL;
     }
 
-    /* Single rank: the full sequence is local, so defer to the local flash kernel. */
     if (world <= 1) {
         CMLGQAConfig cfg              = *config;
         cfg.causal                    = causal;
@@ -85,13 +82,20 @@ static Tensor* ring_attention_core(Tensor* Q, Tensor* K, Tensor* V, const CMLGQA
 
     int batch     = Q->shape[0];
     int seq_q     = Q->shape[1];
-    int shard_len = K->shape[1]; /* equal across ranks (send/recv counts must match) */
-    float scale   = config->scale;
+    int shard_len = K->shape[1];
+    if (Q->dtype != DTYPE_FLOAT32 || K->dtype != DTYPE_FLOAT32 || V->dtype != DTYPE_FLOAT32 ||
+        Q->shape[2] != num_heads * head_dim || K->shape[2] != num_kv_heads * head_dim ||
+        V->shape[2] != num_kv_heads * head_dim || K->shape[0] != batch || V->shape[0] != batch ||
+        V->shape[1] != shard_len) {
+        LOG_ERROR("cml_ring_attention: Q/K/V shapes or dtypes do not match the config");
+        return NULL;
+    }
+    float scale = config->scale;
     if (scale <= 0.0f)
         scale = 1.0f / sqrtf((float)head_dim);
     int window   = config->window_size;
     int num_sink = config->num_sink_tokens;
-    int q_pos0   = rank * shard_len; /* global position of this rank's first query row */
+    int q_pos0   = rank * shard_len;
 
     float* q_data = (float*)tensor_data_ptr(Q);
     float* k_data = (float*)tensor_data_ptr(K);
@@ -101,7 +105,11 @@ static Tensor* ring_attention_core(Tensor* Q, Tensor* K, Tensor* V, const CMLGQA
 
     float alibi_storage[256];
     float* alibi = NULL;
-    if (config->use_alibi && num_heads <= (int)(sizeof(alibi_storage) / sizeof(float))) {
+    if (config->use_alibi) {
+        if (num_heads > (int)(sizeof(alibi_storage) / sizeof(float))) {
+            LOG_ERROR("cml_ring_attention: ALiBi supports at most 256 heads");
+            return NULL;
+        }
         cml_alibi_slopes(num_heads, alibi_storage);
         alibi = alibi_storage;
     }
@@ -136,7 +144,6 @@ static Tensor* ring_attention_core(Tensor* Q, Tensor* K, Tensor* V, const CMLGQA
         row_sum[i] = 0.0f;
     }
 
-    /* Fold the local shard first so the running max is real before any future (masked) shard. */
     ring_fold_shard(row_max, row_sum, acc, scores, q_data, seq_q, q_pos0, cur_k, cur_v, shard_len,
                     rank * shard_len, batch, num_heads, num_kv_heads, head_dim, scale, causal,
                     window, num_sink, alibi);
@@ -164,13 +171,11 @@ static Tensor* ring_attention_core(Tensor* Q, Tensor* K, Tensor* V, const CMLGQA
         if (rc != 0)
             break;
 
-        /* The shard received at this step originated at rank (rank - step). */
         int origin = (rank - step + world) % world;
         ring_fold_shard(row_max, row_sum, acc, scores, q_data, seq_q, q_pos0, nxt_k, nxt_v,
                         shard_len, origin * shard_len, batch, num_heads, num_kv_heads, head_dim,
                         scale, causal, window, num_sink, alibi);
 
-        /* Forward what we just received on the next step. */
         float* tk = cur_k;
         cur_k     = nxt_k;
         nxt_k     = tk;

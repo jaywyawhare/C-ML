@@ -11,29 +11,30 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>
 #include "alloc/cml_allocator.h"
 #include "sock_util.h"
 
 #define GLOO_DEFAULT_PORT_BASE 29500
 #define GLOO_DEFAULT_MASTER_ADDR "127.0.0.1"
 #define GLOO_MAX_CONNECT_RETRIES 50
-#define GLOO_CONNECT_RETRY_US 100000 /* 100ms */
+#define GLOO_CONNECT_RETRY_US 100000
+
+#ifdef MSG_NOSIGNAL
+#define GLOO_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define GLOO_SEND_FLAGS 0
+#endif
 
 typedef struct GlooContext {
     int rank;
     int world_size;
-    int listen_fd; /* Listening socket for this rank */
-    int* peer_fds; /* Array of connected socket fds, indexed by rank */
+    int listen_fd;
+    int* peer_fds;
     int port_base;
     char master_addr[256];
 } GlooContext;
 
-/*
- * File-static context pointer. This is necessary because distributed.c
- * currently passes NULL as the ctx argument to all backend ops. Once
- * distributed.c is updated to propagate backend_ctx properly, this
- * static can be removed and ctx parameters used directly.
- */
 static GlooContext* g_gloo_ctx = NULL;
 
 /**
@@ -60,7 +61,7 @@ static GlooContext* get_gloo_ctx(void* ctx) { return ctx ? (GlooContext*)ctx : g
 static void set_peer_sockopts(int fd) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    int bufsz = 4 << 20; /* 4 MiB: lift the TCP window so WAN bandwidth-delay doesn't throttle */
+    int bufsz = 4 << 20;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
 }
@@ -69,7 +70,7 @@ static int send_all(int fd, const void* buf, size_t len) {
     const char* p    = (const char*)buf;
     size_t remaining = len;
     while (remaining > 0) {
-        ssize_t n = send(fd, p, remaining, 0);
+        ssize_t n = send(fd, p, remaining, GLOO_SEND_FLAGS);
         if (n <= 0) {
             if (n < 0 && errno == EINTR)
                 continue;
@@ -274,10 +275,8 @@ static int gloo_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
     if (!tensor || !tensor->data)
         return -1;
 
-    /* In single-process mode, all-reduce is a no-op */
     DistProcessGroup* group = cml_dist_get_default_group();
     if (!group || group->world_size <= 1) {
-        /* Apply averaging if requested */
         if (op == DIST_REDUCE_AVG) {
             float* data = (float*)tensor->data;
             float scale = 1.0f / (float)(group ? group->world_size : 1);
@@ -287,7 +286,6 @@ static int gloo_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
         return 0;
     }
 
-    /* For multi-process: use ring all-reduce algorithm */
     int ret = cml_ring_allreduce((float*)tensor->data, tensor->numel, group->world_size,
                                  group->rank, op, group->ops, group->backend_ctx);
     if (ret != 0) {
@@ -299,8 +297,6 @@ static int gloo_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
     return 0;
 }
 
-/* Tags reserved for collectives (kept distinct from user send/recv tags, which
- * callers pass explicitly; the ring-allreduce uses [0, 2*world_size)). */
 #define GLOO_TAG_BCAST 1000001
 #define GLOO_TAG_GATHER 1000002
 
@@ -317,7 +313,6 @@ static int gloo_broadcast(Tensor* tensor, int src_rank, void* ctx) {
     if (!tensor || !tensor->data)
         return -1;
 
-    /* Single-process: nothing to broadcast */
     if (!gctx || gctx->world_size <= 1)
         return 0;
 
@@ -326,9 +321,6 @@ static int gloo_broadcast(Tensor* tensor, int src_rank, void* ctx) {
         return -1;
     }
 
-    /* Root fans the tensor out to every peer; everyone else receives from root.
-     * Sends are sequential and each is matched by that peer's single recv, so
-     * there is no deadlock. */
     if (gctx->rank == src_rank) {
         for (int peer = 0; peer < gctx->world_size; peer++) {
             if (peer == gctx->rank)
@@ -361,15 +353,18 @@ static int gloo_allgather(Tensor** output, Tensor* input, void* ctx) {
     int ws   = gctx ? gctx->world_size : 1;
     int rank = gctx ? gctx->rank : 0;
 
-    /* Place our own contribution at output[rank]. */
-    if (output[rank] && output[rank]->data)
+    if (output[rank] && output[rank]->data) {
+        if (output[rank]->numel != input->numel) {
+            LOG_ERROR("Gloo allgather: output[%d] numel %zu != input numel %zu", rank,
+                      output[rank]->numel, input->numel);
+            return -1;
+        }
         memcpy(output[rank]->data, input->data, input->numel * sizeof(float));
+    }
 
     if (!gctx || ws <= 1)
         return 0;
 
-    /* Exchange with every peer; the lower rank of each pair sends first so the
-     * blocking sockets never both block on send. */
     for (int peer = 0; peer < ws; peer++) {
         if (peer == rank)
             continue;
@@ -415,8 +410,6 @@ static int gloo_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, v
         return 0;
     }
 
-    /* Reduce the full input across all ranks, then keep this rank's slice.
-     * (Reuses the ring all-reduce, which is correct and deadlock-free.) */
     DistProcessGroup* group = cml_dist_get_default_group();
     if (!group || !group->ops)
         return -1;
@@ -455,8 +448,6 @@ static int gloo_barrier(void* ctx) {
     if (!gctx || gctx->world_size <= 1)
         return 0;
 
-    /* Rank 0 waits for a token from every peer, then releases them all. A raw
-     * one-byte handshake on the (idle, fully-drained) peer sockets. */
     char token = 1;
     int ws = gctx->world_size, rank = gctx->rank;
     if (rank == 0) {
@@ -506,9 +497,7 @@ static void gloo_peer_addr(const GlooContext* gctx, int peer, char* out, size_t 
 }
 
 /**
- * Bring up the peer mesh: read MASTER_ADDR/GLOO_PORT, listen on port_base+rank,
- * then connect to higher ranks and accept from lower ones for a deadlock-free,
- * deterministic full-mesh. Single-process mode skips all socket setup.
+ * Set up the full socket mesh between ranks; single-process mode skips sockets.
  * @param ctx (void*)
  * @param world_size (int)
  * @param rank (int)
@@ -522,11 +511,15 @@ static int gloo_init(void* ctx, int world_size, int rank) {
         return -1;
     }
 
+    if (world_size < 1 || rank < 0 || rank >= world_size) {
+        LOG_ERROR("Gloo init: invalid rank %d for world_size %d", rank, world_size);
+        return -1;
+    }
+
     GlooContext* gctx = g_gloo_ctx;
     gctx->rank        = rank;
     gctx->world_size  = world_size;
 
-    /* Read environment configuration */
     const char* addr_env = getenv("MASTER_ADDR");
     if (addr_env && addr_env[0] != '\0') {
         strncpy(gctx->master_addr, addr_env, sizeof(gctx->master_addr) - 1);
@@ -544,22 +537,24 @@ static int gloo_init(void* ctx, int world_size, int rank) {
     } else {
         gctx->port_base = GLOO_DEFAULT_PORT_BASE;
     }
+    if (gctx->port_base > 65535 - (world_size - 1)) {
+        LOG_ERROR("Gloo init: port range %d..%d exceeds 65535", gctx->port_base,
+                  gctx->port_base + world_size - 1);
+        return -1;
+    }
 
-    /* Allocate peer fd array */
     gctx->peer_fds = cml_calloc((size_t)world_size, sizeof(int));
     if (!gctx->peer_fds)
         return -1;
     for (int i = 0; i < world_size; i++)
         gctx->peer_fds[i] = -1;
 
-    /* Single-process mode: skip socket setup */
     if (world_size <= 1) {
         gctx->listen_fd = -1;
         LOG_INFO("Gloo backend initialized in single-process mode (rank %d/%d)", rank, world_size);
         return 0;
     }
 
-    /* Create listening socket on port_base + rank */
     gctx->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (gctx->listen_fd < 0) {
         LOG_ERROR("Gloo init: failed to create listen socket: %s", strerror(errno));
@@ -598,14 +593,6 @@ static int gloo_init(void* ctx, int world_size, int rank) {
 
     LOG_DEBUG("Gloo rank %d listening on port %d", rank, gctx->port_base + rank);
 
-    /*
-     * Connection protocol:
-     * - Each rank connects to all ranks with a higher index.
-     * - Each rank accepts connections from all ranks with a lower index.
-     * This avoids deadlocks and ensures a deterministic connection order.
-     */
-
-    /* Connect to all higher-ranked peers */
     for (int peer = rank + 1; peer < world_size; peer++) {
         struct sockaddr_in peer_addr;
         memset(&peer_addr, 0, sizeof(peer_addr));
@@ -626,7 +613,6 @@ static int gloo_init(void* ctx, int world_size, int rank) {
             goto cleanup_error;
         }
 
-        /* Send our rank so the peer knows who connected */
         if (send_all(sock, &rank, sizeof(rank)) != 0) {
             LOG_ERROR("Gloo init: failed to send rank to peer %d", peer);
             close(sock);
@@ -638,8 +624,13 @@ static int gloo_init(void* ctx, int world_size, int rank) {
         LOG_DEBUG("Gloo rank %d connected to rank %d", rank, peer);
     }
 
-    /* Accept connections from all lower-ranked peers */
     for (int i = 0; i < rank; i++) {
+        struct pollfd pfd = {.fd = gctx->listen_fd, .events = POLLIN};
+        int accept_ms     = GLOO_MAX_CONNECT_RETRIES * (GLOO_CONNECT_RETRY_US / 1000);
+        if (poll(&pfd, 1, accept_ms) <= 0) {
+            LOG_ERROR("Gloo init: no connection from a lower rank within %d ms", accept_ms);
+            goto cleanup_error;
+        }
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         int client_fd        = accept(gctx->listen_fd, (struct sockaddr*)&client_addr, &client_len);
@@ -648,7 +639,6 @@ static int gloo_init(void* ctx, int world_size, int rank) {
             goto cleanup_error;
         }
 
-        /* Receive the connecting peer's rank */
         int peer_rank = -1;
         if (recv_all(client_fd, &peer_rank, sizeof(peer_rank)) != 0) {
             LOG_ERROR("Gloo init: failed to receive peer rank");
@@ -656,8 +646,8 @@ static int gloo_init(void* ctx, int world_size, int rank) {
             goto cleanup_error;
         }
 
-        if (peer_rank < 0 || peer_rank >= world_size) {
-            LOG_ERROR("Gloo init: received invalid peer rank %d", peer_rank);
+        if (peer_rank < 0 || peer_rank >= rank || gctx->peer_fds[peer_rank] >= 0) {
+            LOG_ERROR("Gloo init: received invalid or duplicate peer rank %d", peer_rank);
             close(client_fd);
             goto cleanup_error;
         }
@@ -720,9 +710,7 @@ static void gloo_destroy(void* ctx) {
 }
 
 /**
- * Allocate the Gloo ops table and its context and wire up the op pointers. The
- * pure-CPU/socket backend always succeeds unless allocation fails (returns
- * NULL). Sockets are not opened until the init op runs.
+ * Allocate the Gloo ops table and context; NULL on allocation failure.
  * @return (DistCommOps*)
  */
 DistCommOps* cml_dist_create_gloo_backend(void) {

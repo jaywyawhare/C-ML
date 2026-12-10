@@ -23,14 +23,10 @@ typedef int ncclResult_t;
 typedef int ncclRedOp_t;
 typedef int ncclDataType_t;
 
-/* ncclDataType_t enum values (NCCL public ABI): ncclInt8=0 ... ncclFloat32=7.
- * The collectives here operate on float32 tensors, so they must pass 7 - the
- * previous hardcoded 0 meant ncclInt8, which reinterprets each 4-byte float as
- * four int8 elements and silently corrupts every reduction. */
 #define NCCL_FLOAT32 7
 
 typedef struct {
-    void* handle; /* dlopen handle */
+    void* handle;
     ncclResult_t (*ncclCommInitRank)(ncclComm_t*, int, void*, int);
     ncclResult_t (*ncclAllReduce)(const void*, void*, size_t, ncclDataType_t, ncclRedOp_t,
                                   ncclComm_t, void*);
@@ -47,17 +43,12 @@ typedef struct {
     ncclResult_t (*ncclGroupEnd)(void);
     ncclResult_t (*ncclCommGetAsyncError)(ncclComm_t, ncclResult_t*);
     ncclComm_t comm;
-    void* stream; /* CUDA stream (NULL = default stream) */
+    void* stream;
 
-    /* Resolved from libcudart so we can actually wait for a collective to finish
-     * on the stream before the host reads the result (e.g. the AVG post-scale).
-     * NULL if libcudart isn't present; callers fall back to the enqueue-order
-     * assumption. */
     void* cudart_handle;
     int (*cudaStreamSynchronize)(void* stream);
 } NCCLContext;
 
-/* Static context pointer (same pattern as MPI backend) */
 static NCCLContext* g_nccl_ctx = NULL;
 
 /**
@@ -86,9 +77,7 @@ static int send_all_bytes(int fd, const void* buf, size_t len) {
 }
 
 /**
- * Receive exactly @p len bytes from @p fd, looping over short reads and retrying
- * on EINTR. Used by the TCP unique-id bootstrap. Returns 0 on success, -1 on
- * error.
+ * Receive exactly @p len bytes from @p fd, retrying on short reads and EINTR.
  * @param fd (int)
  * @param buf (void*)
  * @param len (size_t)
@@ -112,9 +101,7 @@ static int recv_all_bytes(int fd, void* buf, size_t len) {
 }
 
 /**
- * Distribute NCCL's 128-byte unique ID to all ranks over a TCP side-channel:
- * rank 0 generates it and serves it on MASTER_ADDR:NCCL_PORT, other ranks
- * connect and fetch it. World size 1 just generates it locally.
+ * Distribute the NCCL unique ID to all ranks over TCP, served by rank 0 on MASTER_ADDR:NCCL_PORT.
  * @param nccl (NCCLContext*)
  * @param world_size (int)
  * @param rank (int)
@@ -141,7 +128,7 @@ static int nccl_exchange_unique_id(NCCLContext* nccl, int world_size, int rank, 
     const char* port_env = getenv("NCCL_PORT");
     if (port_env && port_env[0] != '\0') {
         int parsed = atoi(port_env);
-        if (parsed > 0) {
+        if (parsed > 0 && parsed <= 65535) {
             port = parsed;
         }
     }
@@ -258,13 +245,13 @@ static int nccl_map_reduce_op(DistReduceOp op) {
     switch (op) {
     case DIST_REDUCE_SUM:
     case DIST_REDUCE_AVG:
-        return 0; /* ncclSum */
+        return 0;
     case DIST_REDUCE_PRODUCT:
-        return 1; /* ncclProd */
+        return 1;
     case DIST_REDUCE_MAX:
-        return 2; /* ncclMax */
+        return 2;
     case DIST_REDUCE_MIN:
-        return 3; /* ncclMin */
+        return 3;
     }
     return 0;
 }
@@ -289,8 +276,6 @@ static int nccl_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
     int result = nccl->ncclAllReduce(tensor->data, tensor->data, tensor->numel, NCCL_FLOAT32,
                                      nccl_op, nccl->comm, nccl->stream);
 
-    /* Average if requested - must wait for the reduce to complete first, else
-     * we'd scale stale data. */
     if (op == DIST_REDUCE_AVG && result == 0) {
         nccl_stream_sync(nccl);
         float scale = 1.0f / (float)cml_dist_get_world_size();
@@ -339,14 +324,12 @@ static int nccl_allgather(Tensor** output, Tensor* input, void* ctx) {
     if (world_size <= 0)
         return -1;
 
-    /* Allocate flat gather buffer: world_size * input->numel elements */
     size_t chunk_size = input->numel;
     size_t total_size = chunk_size * (size_t)world_size;
     float* gather_buf = (float*)cml_malloc(total_size * sizeof(float));
     if (!gather_buf)
         return -1;
 
-    /* ncclAllGather: each rank sends chunk_size elements, receives world_size * chunk_size */
     int result = nccl->ncclAllGather(input->data, gather_buf, chunk_size, NCCL_FLOAT32, nccl->comm,
                                      nccl->stream);
 
@@ -354,8 +337,8 @@ static int nccl_allgather(Tensor** output, Tensor* input, void* ctx) {
         cml_free(gather_buf);
         return result;
     }
+    nccl_stream_sync(nccl);
 
-    /* Distribute gathered data into output tensors */
     for (int i = 0; i < world_size; i++) {
         if (output[i] && output[i]->data) {
             size_t copy_size = output[i]->numel < chunk_size ? output[i]->numel : chunk_size;
@@ -388,8 +371,8 @@ static int nccl_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, v
     int result = nccl->ncclReduceScatter(input->data, output->data, output->numel, NCCL_FLOAT32,
                                          nccl_op, nccl->comm, nccl->stream);
 
-    /* Average if requested */
     if (op == DIST_REDUCE_AVG && result == 0) {
+        nccl_stream_sync(nccl);
         float scale = 1.0f / (float)cml_dist_get_world_size();
         float* data = (float*)output->data;
         for (size_t i = 0; i < output->numel; i++)
@@ -412,10 +395,11 @@ static int nccl_barrier(void* ctx) {
     if (!nccl || !nccl->ncclAllReduce)
         return -1;
 
-    /* Standard NCCL barrier pattern: allreduce a single dummy element */
     float dummy = 0.0f;
-    return nccl->ncclAllReduce(&dummy, &dummy, 1, NCCL_FLOAT32, 0 /* ncclSum */, nccl->comm,
-                               nccl->stream);
+    int result  = nccl->ncclAllReduce(&dummy, &dummy, 1, NCCL_FLOAT32, 0, nccl->comm, nccl->stream);
+    if (result == 0)
+        nccl_stream_sync(nccl);
+    return result;
 }
 
 /**
@@ -428,7 +412,7 @@ static int nccl_barrier(void* ctx) {
  * @return (int)
  */
 static int nccl_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
-    (void)tag; /* NCCL does not support message tags */
+    (void)tag;
     NCCLContext* nccl = (NCCLContext*)ctx;
     if (!nccl)
         nccl = g_nccl_ctx;
@@ -442,12 +426,10 @@ static int nccl_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
     if (result != 0)
         return result;
 
-    result = nccl->ncclSend(tensor->data, tensor->numel, NCCL_FLOAT32, dst_rank, nccl->comm,
-                            nccl->stream);
-    if (result != 0)
-        return result;
-
-    return nccl->ncclGroupEnd();
+    result     = nccl->ncclSend(tensor->data, tensor->numel, NCCL_FLOAT32, dst_rank, nccl->comm,
+                                nccl->stream);
+    int end_rc = nccl->ncclGroupEnd();
+    return result != 0 ? result : end_rc;
 }
 
 /**
@@ -460,7 +442,7 @@ static int nccl_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
  * @return (int)
  */
 static int nccl_recv(Tensor* tensor, int src_rank, int tag, void* ctx) {
-    (void)tag; /* NCCL does not support message tags */
+    (void)tag;
     NCCLContext* nccl = (NCCLContext*)ctx;
     if (!nccl)
         nccl = g_nccl_ctx;
@@ -474,17 +456,12 @@ static int nccl_recv(Tensor* tensor, int src_rank, int tag, void* ctx) {
     if (result != 0)
         return result;
 
-    result = nccl->ncclRecv(tensor->data, tensor->numel, NCCL_FLOAT32, src_rank, nccl->comm,
-                            nccl->stream);
-    if (result != 0)
-        return result;
-
-    return nccl->ncclGroupEnd();
+    result     = nccl->ncclRecv(tensor->data, tensor->numel, NCCL_FLOAT32, src_rank, nccl->comm,
+                                nccl->stream);
+    int end_rc = nccl->ncclGroupEnd();
+    return result != 0 ? result : end_rc;
 }
 
-/* Deferred completion state for a truly-async collective: wait() syncs the
- * stream and applies any AVG post-scale, allowing compute/comm overlap
- * between the async launch and the wait. */
 typedef struct NCCLPendingWork {
     NCCLContext* nccl;
     Tensor* tensor;
@@ -492,9 +469,8 @@ typedef struct NCCLPendingWork {
 } NCCLPendingWork;
 
 /**
- * Launch an all-reduce without syncing the stream and return a pending work so
- * compute can overlap; nccl_wait() later syncs and applies AVG scaling. Falls
- * back to synchronous behavior if the pending state can't be allocated.
+ * Launch an all-reduce without a stream sync and return pending work; nccl_wait() syncs and applies
+ * AVG.
  * @param tensor (Tensor*)
  * @param op (DistReduceOp)
  * @param ctx (void*)
@@ -509,7 +485,6 @@ static DistWork* nccl_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx
 
     int nccl_op = nccl_map_reduce_op(op);
 
-    /* Launch the allreduce without synchronizing */
     int result = nccl->ncclAllReduce(tensor->data, tensor->data, tensor->numel, NCCL_FLOAT32,
                                      nccl_op, nccl->comm, nccl->stream);
 
@@ -523,11 +498,8 @@ static DistWork* nccl_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx
         return work;
     }
 
-    /* Leave the collective in flight; nccl_wait() syncs the stream. The
-     * caller must not read the buffer until wait() returns. */
     NCCLPendingWork* pending = (NCCLPendingWork*)cml_calloc(1, sizeof(NCCLPendingWork));
     if (!pending) {
-        /* Can't track completion: fall back to synchronous behavior. */
         nccl_stream_sync(nccl);
         if (op == DIST_REDUCE_AVG) {
             float scale = 1.0f / (float)cml_dist_get_world_size();
@@ -591,7 +563,6 @@ static int nccl_init(void* ctx, int world_size, int rank) {
     if (!nccl)
         return -1;
 
-    /* Bootstrap one shared unique ID across all ranks, then init communicator. */
     char unique_id[NCCL_UNIQUE_ID_BYTES];
     memset(unique_id, 0, sizeof(unique_id));
     if (nccl_exchange_unique_id(nccl, world_size, rank, unique_id) != 0) {
@@ -635,13 +606,11 @@ static void nccl_destroy(void* ctx) {
 }
 
 /**
- * Dynamically load libnccl (and optionally libcudart for real stream sync),
- * resolve the symbols, and build the ops table. Returns NULL if NCCL is absent
- * or ncclAllReduce is missing; the communicator is created later by the init op.
+ * Load libnccl (and optionally libcudart), resolve symbols and build the ops table; NULL if
+ * unavailable.
  * @return (DistCommOps*)
  */
 DistCommOps* cml_dist_create_nccl_backend(void) {
-    /* Try to load NCCL dynamically */
     void* handle = dlopen("libnccl.so", RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         handle = dlopen("libnccl.so.2", RTLD_NOW | RTLD_LOCAL);
@@ -658,9 +627,8 @@ DistCommOps* cml_dist_create_nccl_backend(void) {
     }
 
     nccl->handle = handle;
-    nccl->stream = NULL; /* default CUDA stream */
+    nccl->stream = NULL;
 
-    /* Optional: libcudart for real stream synchronization. */
     nccl->cudart_handle = dlopen("libcudart.so", RTLD_NOW | RTLD_LOCAL);
     if (!nccl->cudart_handle)
         nccl->cudart_handle = dlopen("libcudart.so.12", RTLD_NOW | RTLD_LOCAL);
@@ -669,7 +637,6 @@ DistCommOps* cml_dist_create_nccl_backend(void) {
     if (nccl->cudart_handle)
         *(void**)&nccl->cudaStreamSynchronize = dlsym(nccl->cudart_handle, "cudaStreamSynchronize");
 
-    /* Load function pointers */
     *(void**)&nccl->ncclCommInitRank      = dlsym(handle, "ncclCommInitRank");
     *(void**)&nccl->ncclAllReduce         = dlsym(handle, "ncclAllReduce");
     *(void**)&nccl->ncclBroadcast         = dlsym(handle, "ncclBroadcast");
@@ -686,6 +653,8 @@ DistCommOps* cml_dist_create_nccl_backend(void) {
     if (!nccl->ncclAllReduce) {
         LOG_WARNING("NCCL loaded but missing ncclAllReduce");
         dlclose(handle);
+        if (nccl->cudart_handle)
+            dlclose(nccl->cudart_handle);
         cml_free(nccl);
         return NULL;
     }
@@ -693,6 +662,8 @@ DistCommOps* cml_dist_create_nccl_backend(void) {
     DistCommOps* ops = cml_calloc(1, sizeof(DistCommOps));
     if (!ops) {
         dlclose(handle);
+        if (nccl->cudart_handle)
+            dlclose(nccl->cudart_handle);
         cml_free(nccl);
         return NULL;
     }

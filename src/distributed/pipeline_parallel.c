@@ -8,9 +8,8 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Create a pipeline over a copy of @p stages, allocating the per-stage,
- * per-micro-batch activation cache. Defaults to 4 micro-batches when @p config
- * is NULL. Returns NULL on bad args or allocation failure.
+ * Create a pipeline over a copy of the stages with a per-stage, per-micro-batch activation cache;
+ * NULL on error.
  * @param stages (PipelineStage*)
  * @param num_stages (int)
  * @param config (const PipelineConfig*)
@@ -52,8 +51,13 @@ CMLPipelineParallel* cml_pipeline_create(PipelineStage* stages, int num_stages,
 
     pipeline->num_micro_batches = pipeline->config.num_micro_batches;
     pipeline->group             = cml_dist_get_default_group();
+    if (pipeline->num_micro_batches <= 0) {
+        LOG_ERROR("Pipeline: invalid num_micro_batches=%d", pipeline->num_micro_batches);
+        cml_free(pipeline->stages);
+        cml_free(pipeline);
+        return NULL;
+    }
 
-    /* Allocate micro-batch output buffers: [num_stages][num_micro_batches] */
     pipeline->micro_batch_outputs = cml_calloc(num_stages, sizeof(Tensor**));
     if (!pipeline->micro_batch_outputs) {
         cml_free(pipeline->stages);
@@ -79,11 +83,8 @@ CMLPipelineParallel* cml_pipeline_create(PipelineStage* stages, int num_stages,
 }
 
 /**
- * 1F1B per-stage program: (P-1-s) warmup forwards, then one forward paired with
- * one backward, then the remaining backwards. Deeper stages warm up less, so by
- * the time stage 0 finishes its warmup the last stage is already retiring
- * backwards -- that is what caps the number of simultaneously live
- * activations.
+ * Fill one stage's 1F1B program: warmup forwards, paired forward/backward steps, then remaining
+ * backwards.
  * @param out (PipeUnit*)
  * @param stage (int)
  * @param P (int)
@@ -107,9 +108,8 @@ static void pipe_fill_stage_program(PipeUnit* out, int stage, int P, int M) {
 }
 
 /**
- * Build the forward/backward execution schedule as a caller-owned array of
- * 2*P*M units: a simple GPipe order, or a 1F1B interleaved order that retires
- * activations as early as dependencies allow. Writes the count to
+ * Build a caller-owned GPipe or 1F1B forward/backward schedule and write its unit count; NULL on
+ * error.
  * @p out_num_units; returns NULL on bad args, overflow, or a scheduling stall.
  * @param num_stages (int)
  * @param num_micro_batches (int)
@@ -132,8 +132,6 @@ PipeUnit* cml_pipeline_build_schedule(int num_stages, int num_micro_batches, boo
 
     int n = 0;
     if (!interleaved) {
-        /* GPipe: every forward stage-major, then every backward in reverse
-         * stage order. */
         for (int s = 0; s < P; s++)
             for (int m = 0; m < M; m++)
                 out[n++] = (PipeUnit){.stage = s, .micro_batch = m, .kind = PIPE_UNIT_FORWARD};
@@ -144,10 +142,6 @@ PipeUnit* cml_pipeline_build_schedule(int num_stages, int num_micro_batches, boo
         return out;
     }
 
-    /* Interleave by replaying each stage's 1F1B program, emitting whichever
-     * stage's next unit has its dependencies met. Backwards are preferred
-     * (deepest stage first) so activations retire as early as the dependency
-     * graph allows; forwards fill in otherwise. */
     PipeUnit* prog = cml_malloc((size_t)P * (size_t)(2 * M) * sizeof(PipeUnit));
     bool* f_done   = cml_calloc((size_t)P * (size_t)M, sizeof(bool));
     bool* b_done   = cml_calloc((size_t)P * (size_t)M, sizeof(bool));
@@ -199,7 +193,6 @@ PipeUnit* cml_pipeline_build_schedule(int num_stages, int num_micro_batches, boo
             progress = true;
         }
 
-        /* Bounds the loop: every iteration must retire a unit. */
         if (!progress) {
             LOG_ERROR("pipeline: 1F1B schedule stalled at %d/%d units (P=%d, M=%d)", n, total, P,
                       M);
@@ -232,7 +225,8 @@ PipeUnit* cml_pipeline_build_schedule(int num_stages, int num_micro_batches, boo
  * @return (Tensor*)
  */
 static Tensor* slice_batch_dim(Tensor* input, int start, int end) {
-    if (!input || start < 0 || end <= start || end > input->shape[0])
+    if (!input || input->ndim < 1 || input->dtype != DTYPE_FLOAT32 || start < 0 || end <= start ||
+        end > input->shape[0])
         return NULL;
 
     tensor_ensure_executed(input);
@@ -244,7 +238,7 @@ static Tensor* slice_batch_dim(Tensor* input, int start, int end) {
     size_t row_elems   = input->numel / (size_t)input->shape[0];
     size_t slice_elems = (size_t)slice_rows * row_elems;
     if (row_elems > 0 && slice_elems / row_elems != (size_t)slice_rows) {
-        return NULL; /* overflow */
+        return NULL;
     }
 
     float* slice_data = cml_malloc(slice_elems * sizeof(float));
@@ -253,7 +247,6 @@ static Tensor* slice_batch_dim(Tensor* input, int start, int end) {
 
     memcpy(slice_data, src + (size_t)start * row_elems, slice_elems * sizeof(float));
 
-    /* Build shape: same as input but dim 0 = slice_rows */
     int* shape = cml_malloc(input->ndim * sizeof(int));
     if (!shape) {
         cml_free(slice_data);
@@ -281,20 +274,25 @@ static Tensor* concat_batch_dim(Tensor** tensors, int count) {
     if (!tensors || count <= 0 || !tensors[0])
         return NULL;
 
-    /* Compute total batch size */
     size_t total_batch = 0;
     int ndim           = tensors[0]->ndim;
-    size_t row_elems   = tensors[0]->numel / (size_t)tensors[0]->shape[0];
+    if (ndim < 1 || tensors[0]->shape[0] <= 0)
+        return NULL;
+    size_t row_elems = tensors[0]->numel / (size_t)tensors[0]->shape[0];
 
     for (int i = 0; i < count; i++) {
-        if (!tensors[i])
+        if (!tensors[i] || tensors[i]->ndim != ndim || tensors[i]->dtype != DTYPE_FLOAT32 ||
+            tensors[i]->shape[0] < 0 ||
+            tensors[i]->numel != (size_t)tensors[i]->shape[0] * row_elems)
             return NULL;
         total_batch += (size_t)tensors[i]->shape[0];
     }
+    if (total_batch > INT_MAX)
+        return NULL;
 
     size_t total_elems = total_batch * row_elems;
     if (row_elems > 0 && total_elems / row_elems != total_batch) {
-        return NULL; /* overflow */
+        return NULL;
     }
     float* out_data = cml_malloc(total_elems * sizeof(float));
     if (!out_data)
@@ -330,9 +328,8 @@ static Tensor* concat_batch_dim(Tensor** tensors, int count) {
 }
 
 /**
- * Single-process pipeline forward: split @p input into micro-batches, run the
- * scheduled forward units caching each stage's outputs, and concatenate the
- * final stage's micro-batch outputs. Returns the combined output, or NULL.
+ * Single-process pipeline forward over micro-batches; returns the concatenated last-stage output,
+ * or NULL.
  * @param pipeline (CMLPipelineParallel*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -351,8 +348,6 @@ Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input) {
         return NULL;
     }
 
-    /* Release the previous invocation's cached outputs (owned by the
-     * pipeline) before caching the new ones, or repeated forwards leak. */
     for (int s = 0; s < num_stages; s++) {
         for (int mb = 0; mb < num_mb; mb++) {
             if (pipeline->micro_batch_outputs[s][mb])
@@ -365,7 +360,6 @@ Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input) {
     if (mb_size < 1)
         mb_size = 1;
 
-    /* Split input into micro-batches along dim 0 */
     Tensor** input_slices = cml_malloc(num_mb * sizeof(Tensor*));
     if (!input_slices)
         return NULL;
@@ -383,9 +377,6 @@ Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input) {
         }
     }
 
-    /* Run the forward units in the configured schedule order (GPipe or 1F1B).
-     * The schedule guarantees F(s-1,mb) precedes F(s,mb), so each unit's input
-     * is already cached by the time it runs. */
     int num_units = 0;
     PipeUnit* sched =
         cml_pipeline_build_schedule(num_stages, num_mb, pipeline->config.interleaved, &num_units);
@@ -417,18 +408,15 @@ Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input) {
             goto fwd_fail;
         }
 
-        /* Pinned: cached activations outlive the graph resets between steps. */
         tensor_pin(mb_output);
         pipeline->micro_batch_outputs[stage][mb] = mb_output;
     }
     cml_free(sched);
 
-    /* Free input slices (not needed after stage 0) */
     for (int mb = 0; mb < num_mb; mb++)
         tensor_free(input_slices[mb]);
     cml_free(input_slices);
 
-    /* Concatenate the final stage's micro-batch outputs along dim 0 */
     Tensor* final_output = concat_batch_dim(pipeline->micro_batch_outputs[num_stages - 1], num_mb);
 
     if (!final_output) {
@@ -446,10 +434,8 @@ fwd_fail:
 }
 
 /**
- * Single-process pipeline backward: slice @p grad_output per micro-batch and run
- * the scheduled backward units over the cached activations, seeding only the last
- * stage. Under 1F1B, a micro-batch's activations are freed once its backward
- * reaches stage 0. Returns 0 on success, -1 on error.
+ * Single-process pipeline backward over cached micro-batch activations; returns 0 on success, -1 on
+ * error.
  * @param pipeline (CMLPipelineParallel*)
  * @param grad_output (Tensor*)
  * @return (int)
@@ -472,7 +458,6 @@ int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output) {
     if (mb_size < 1)
         mb_size = 1;
 
-    /* Split grad_output into micro-batch gradients matching the forward split */
     Tensor** grad_slices = cml_malloc(num_mb * sizeof(Tensor*));
     if (!grad_slices)
         return -1;
@@ -490,10 +475,6 @@ int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output) {
         }
     }
 
-    /* Run the backward units in the configured schedule order. Both orders keep
-     * B(s+1,mb) before B(s,mb), so a stage's gradient has always arrived from
-     * downstream before it runs; they differ only in how early each backward is
-     * retired relative to the forwards. */
     bool interleaved = pipeline->config.interleaved;
     int num_units    = 0;
     PipeUnit* sched  = cml_pipeline_build_schedule(num_stages, num_mb, interleaved, &num_units);
@@ -517,22 +498,11 @@ int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output) {
             continue;
         }
 
-        /* Last stage is seeded with the sliced loss gradient (passed as the
-         * backward seed, which tensor_backward CLONES - so we retain
-         * ownership of the slice and free it below; the previous code raw-
-         * assigned it into mb_output->grad, leaving ownership unmanaged).
-         * Intermediate stages get NULL: their gradient already arrived via
-         * the autograd graph from the downstream stage. */
-        Tensor* seed = (stage == num_stages - 1) ? grad_slices[mb] : NULL;
-        tensor_backward(mb_output, seed, false, false);
+        if (stage == num_stages - 1)
+            tensor_backward(mb_output, grad_slices[mb], false, false);
 
         LOG_DEBUG("Pipeline backward: completed stage %d, micro-batch %d", stage, mb);
 
-        /* 1F1B retires a micro-batch the moment its backward reaches stage 0:
-         * every stage is done with it, so its cached activations are released
-         * here instead of being held until the next forward. That early release
-         * is the whole point of the schedule -- it also means an interleaved
-         * backward consumes the forward's cache (documented in the header). */
         if (interleaved && stage == 0) {
             for (int s = 0; s < num_stages; s++) {
                 if (pipeline->micro_batch_outputs[s][mb])
@@ -543,7 +513,6 @@ int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output) {
     }
     cml_free(sched);
 
-    /* We own the grad slices end-to-end (backward cloned them). */
     for (int mb = 0; mb < num_mb; mb++)
         tensor_free(grad_slices[mb]);
     cml_free(grad_slices);
@@ -552,27 +521,19 @@ int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output) {
     return 0;
 }
 
-/* ── True cross-rank pipeline parallelism ──────────────────────────────────
- * world_size == num_stages; rank r runs ONLY stage r and streams micro-batch
- * activations to r+1 / receives from r-1. Because the stages are separate
- * processes, they execute concurrently - real pipeline overlap.
- *
- * A fixed-size activation-shape header [ndim, dim0..dim7] (as floats) precedes
- * each activation so the receiver can allocate before the data arrives. Meta and
- * data use tags 2*mb and 2*mb+1 so distinct micro-batches never collide. */
 #define PIPE_META_LEN 9
 #define PIPE_MAX_NDIM 8
 
 /**
- * Send activation @p t to @p dst for micro-batch @p mb: a fixed-size shape
- * header on tag 2*mb, then the data on tag 2*mb+1, so the receiver can allocate
- * first and distinct micro-batches never collide.
+ * Send an activation for micro-batch mb: shape header on tag 2*mb, data on tag 2*mb+1.
  * @param t (Tensor*)
  * @param dst (int)
  * @param mb (int)
  * @return (int)
  */
 static int pipe_send_tensor(Tensor* t, int dst, int mb) {
+    if (!t || t->ndim < 1 || t->ndim > PIPE_MAX_NDIM || t->dtype != DTYPE_FLOAT32)
+        return -1;
     tensor_ensure_executed(t);
     if (!t->data)
         return -1;
@@ -599,9 +560,7 @@ static int pipe_send_tensor(Tensor* t, int dst, int mb) {
 }
 
 /**
- * Receive an activation from @p src for micro-batch @p mb: read the shape header
- * (tag 2*mb), allocate, then read the data (tag 2*mb+1). Returns a fresh
- * caller-owned tensor, or NULL on error. Counterpart to pipe_send_tensor.
+ * Receive an activation sent by pipe_send_tensor; returns a caller-owned tensor, or NULL on error.
  * @param src (int)
  * @param mb (int)
  * @return (Tensor*)
@@ -620,13 +579,16 @@ static Tensor* pipe_recv_tensor(int src, int mb) {
     if (cml_dist_recv(&mt, src, 2 * mb) != 0)
         return NULL;
 
-    int ndim = (int)meta[0];
-    if (ndim < 1 || ndim > PIPE_MAX_NDIM)
+    if (!(meta[0] >= 1.0f && meta[0] <= (float)PIPE_MAX_NDIM))
         return NULL;
+    int ndim = (int)meta[0];
     int shape[PIPE_MAX_NDIM];
     size_t numel = 0;
-    for (int i = 0; i < ndim; i++)
+    for (int i = 0; i < ndim; i++) {
+        if (!(meta[1 + i] >= 0.0f && meta[1 + i] <= 16777216.0f))
+            return NULL;
         shape[i] = (int)meta[1 + i];
+    }
     if (!tensor_numel_checked(shape, ndim, &numel))
         return NULL;
 
@@ -677,10 +639,8 @@ static void dist_free_cache(CMLPipelineParallel* p) {
 }
 
 /**
- * True cross-rank pipeline forward (world_size == num_stages): rank r runs only
- * stage r, receiving activations from r-1 and streaming to r+1. Caches inputs and
- * outputs for backward. Returns the concatenated output on the last rank, NULL
- * elsewhere (or on error).
+ * Cross-rank pipeline forward where rank r runs stage r; returns the output on the last rank, NULL
+ * elsewhere.
  * @param pipeline (CMLPipelineParallel*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -716,6 +676,10 @@ Tensor* cml_pipeline_dist_forward(CMLPipelineParallel* pipeline, Tensor* input) 
     int mb_size = (batch > 0) ? (batch / M > 0 ? batch / M : 1) : 0;
 
     Tensor** last_outputs = (rank == P - 1) ? cml_calloc((size_t)M, sizeof(Tensor*)) : NULL;
+    if (rank == P - 1 && !last_outputs) {
+        dist_free_cache(pipeline);
+        return NULL;
+    }
 
     for (int mb = 0; mb < M; mb++) {
         Tensor* x;
@@ -735,7 +699,6 @@ Tensor* cml_pipeline_dist_forward(CMLPipelineParallel* pipeline, Tensor* input) 
             goto fail;
         }
 
-        /* Grad on the stage input so backward can produce the upstream gradient. */
         tensor_set_requires_grad(x, true);
         Tensor* y = module_forward(stage, x);
         if (!y) {
@@ -755,7 +718,7 @@ Tensor* cml_pipeline_dist_forward(CMLPipelineParallel* pipeline, Tensor* input) 
                 goto fail;
             }
         } else {
-            last_outputs[mb] = tensor_clone(y); /* clone so cache stays owned for backward */
+            last_outputs[mb] = tensor_clone(y);
         }
     }
 
@@ -780,10 +743,8 @@ fail:
 }
 
 /**
- * True cross-rank pipeline backward: each rank backprops its cached stage over
- * all micro-batches, seeding the output gradient from @p grad_output on the last
- * rank or receiving it from r+1 otherwise, and streams the input gradient to r-1.
- * Must follow cml_pipeline_dist_forward. Returns 0 on success, -1 on error.
+ * Cross-rank pipeline backward following cml_pipeline_dist_forward; returns 0 on success, -1 on
+ * error.
  * @param pipeline (CMLPipelineParallel*)
  * @param grad_output (Tensor*)
  * @return (int)
@@ -819,8 +780,6 @@ int cml_pipeline_dist_backward(CMLPipelineParallel* pipeline, Tensor* grad_outpu
         if (!out || !in)
             return -1;
 
-        /* Gradient wrt this stage's output: sliced from the loss on the last
-         * rank, received from downstream otherwise. */
         Tensor* gout;
         if (rank == P - 1) {
             int start = mb * mb_size;
@@ -832,13 +791,9 @@ int cml_pipeline_dist_backward(CMLPipelineParallel* pipeline, Tensor* grad_outpu
         if (!gout)
             return -1;
 
-        /* Backprop the stage: seeds out->grad with gout, accumulates this
-         * stage's weight grads and computes in->grad (across micro-batches the
-         * weight grads accumulate, which is the intended behaviour). */
         tensor_backward(out, gout, false, false);
         tensor_free(gout);
 
-        /* Stream the input-gradient upstream (rank 0 has no upstream). */
         if (rank > 0) {
             if (!in->grad) {
                 LOG_ERROR("dist pipeline backward: no input grad at rank %d", rank);

@@ -29,11 +29,6 @@ typedef struct ibv_pd ibv_pd;
 typedef struct ibv_cq ibv_cq;
 typedef struct ibv_qp ibv_qp;
 
-/* Public libibverbs ABI layout for struct ibv_mr (stable for years). Defined
- * fully - rather than left opaque - so we can read the driver-assigned lkey/rkey
- * that ibv_reg_mr writes here. A work request whose SGE lkey doesn't match the
- * MR's real key is rejected by the HCA with a local-protection error, which is
- * why the previous lkey=0 made every send/recv fail on real hardware. */
 typedef struct ibv_mr {
     ibv_context* context;
     ibv_pd* pd;
@@ -266,19 +261,10 @@ bool cml_ib_available(void) {
     return found;
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
- * Mock verbs (IB_MOCK=1): a TCP-loopback emulation of the tiny verbs subset
- * this transport uses, so the RDMA data-path logic - MR key handling, the ring
- * all-reduce, parity-ordered send/recv, poll_completion - runs on a plain
- * socket mesh with no HCA. mock_post_send/recv ASSERT the work-request SGE lkey
- * is one that mock_reg_mr handed out, i.e. they fail loudly if the lkey ever
- * regresses to 0 (the exact bug this validates). One mock transport per
- * process; enable by setting IB_MOCK=1 before cml_ib_create.
- * ══════════════════════════════════════════════════════════════════════════ */
-static char MOCK_CTX, MOCK_PD, MOCK_CQ; /* non-NULL sentinels */
+static char MOCK_CTX, MOCK_PD, MOCK_CQ;
 static int mock_rank = -1, mock_ws = 0;
-static int* mock_fds          = NULL;   /* [rank] -> socket, self = -1 */
-static uint32_t mock_next_key = 0x1000; /* real keys start well above 0 */
+static int* mock_fds          = NULL;
+static uint32_t mock_next_key = 0x1000;
 #define MOCK_MAX_MR 512
 static uint32_t mock_keys[MOCK_MAX_MR];
 static int mock_num_keys     = 0;
@@ -667,7 +653,7 @@ static int mock_build_mesh(int rank, int ws) {
             return -1;
         }
         int pr = -1;
-        if (mock_recv_all(c, &pr, sizeof(pr)) != 0 || pr < 0 || pr >= ws) {
+        if (mock_recv_all(c, &pr, sizeof(pr)) != 0 || pr < 0 || pr >= rank || mock_fds[pr] >= 0) {
             close(c);
             close(lfd);
             return -1;
@@ -679,9 +665,7 @@ static int mock_build_mesh(int rank, int ws) {
 }
 
 /**
- * Reset mock state, build the TCP peer mesh, and point ib_api at the mock verbs
- * so the rest of the transport runs against the emulation. Returns -1 on mesh
- * setup failure.
+ * Install the mock verbs over a TCP peer mesh; returns -1 on mesh setup failure.
  * @param rank (int)
  * @param ws (int)
  * @return (int)
@@ -694,6 +678,7 @@ static int install_mock_ib_api(int rank, int ws) {
     mock_next_key = 0x1000;
     if (mock_build_mesh(rank, ws) != 0) {
         LOG_ERROR("MOCK IB: mesh setup failed");
+        mock_close_device(NULL);
         return -1;
     }
     ib_api.get_device_list  = mock_get_device_list;
@@ -718,10 +703,8 @@ static int install_mock_ib_api(int rank, int ws) {
 }
 
 /**
- * Create an IB transport: load real libibverbs (or install the mock verbs when
- * IB_MOCK is set), open the first device, and allocate a PD, CQ, and one RC QP
- * per peer. The mock path is marked already-connected; real QPs still need
- * cml_ib_connect. Returns NULL on any failure.
+ * Create an IB transport (real or IB_MOCK verbs) with a PD, CQ, and one RC QP per peer; NULL on
+ * failure.
  * @param rank (int)
  * @param world_size (int)
  * @return (CMLIBTransport*)
@@ -853,8 +836,6 @@ CMLIBTransport* cml_ib_create(int rank, int world_size) {
         }
     }
 
-    /* The mock's socket mesh is already established, so no real QP handshake is
-     * needed - mark connected and skip cml_ib_connect. */
     if (use_mock)
         ib->connected = true;
 
@@ -939,9 +920,7 @@ static int transition_qp_rts(CMLIBTransport* ib, int peer, uint32_t local_psn) {
 }
 
 /**
- * Exchange @p size bytes with one peer over a short-lived TCP connection: the
- * server binds and accepts, the client connects (with retry), both send then
- * fully receive. Used to swap QP connection info during the handshake.
+ * Swap size bytes with one peer over a short-lived TCP connection, used for QP info exchange.
  * @param addr (const char*)
  * @param is_server (int)
  * @param send_data (void*)
@@ -965,6 +944,8 @@ static int tcp_exchange(const char* addr, int is_server, void* send_data, void* 
     if (colon) {
         *colon = '\0';
         port   = atoi(colon + 1);
+        if (port <= 0 || port > 65535)
+            return -1;
     }
 
     char port_str[16];
@@ -1006,15 +987,24 @@ static int tcp_exchange(const char* addr, int is_server, void* send_data, void* 
             return -1;
     }
 
-    ssize_t n = send(fd, send_data, size, 0);
-    if (n != (ssize_t)size) {
-        close(fd);
-        return -1;
+    ssize_t n;
+    size_t sent = 0;
+    while (sent < size) {
+        n = send(fd, (const char*)send_data + sent, size - sent, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        sent += (size_t)n;
     }
 
     size_t recvd = 0;
     while (recvd < size) {
         n = recv(fd, (char*)recv_data + recvd, size - recvd, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
         if (n <= 0) {
             close(fd);
             return -1;
@@ -1027,9 +1017,7 @@ static int tcp_exchange(const char* addr, int is_server, void* send_data, void* 
 }
 
 /**
- * Connect every QP by running the INIT->RTR->RTS handshake against each peer,
- * exchanging QP info over TCP (@p peer_addrs, one per peer). A no-op for the
- * already-connected mock transport. Returns 0 on success, -1 on error.
+ * Bring every QP to RTS by exchanging QP info with each peer over TCP; 0 on success, -1 on error.
  * @param ib (CMLIBTransport*)
  * @param peer_addrs (const char**)
  * @param num_peers (int)
@@ -1038,7 +1026,6 @@ static int tcp_exchange(const char* addr, int is_server, void* send_data, void* 
 int cml_ib_connect(CMLIBTransport* ib, const char** peer_addrs, int num_peers) {
     if (!ib)
         return -1;
-    /* Mock transport is already connected via its socket mesh at create time. */
     if (ib->connected)
         return 0;
     if (!peer_addrs || num_peers != ib->world_size - 1)
@@ -1130,8 +1117,8 @@ void cml_ib_free(CMLIBTransport* ib) {
  * @return (int)
  */
 static int poll_completion(CMLIBTransport* ib, int timeout_ms) {
-    int elapsed = 0;
-    while (elapsed < timeout_ms) {
+    long elapsed = 0, limit = (long)timeout_ms * 10;
+    while (elapsed < limit) {
         ibv_wc wc;
         int n = ib_api.poll_cq(ib->cq, 1, &wc);
         if (n > 0) {
@@ -1164,6 +1151,8 @@ static int poll_completion(CMLIBTransport* ib, int timeout_ms) {
 int cml_ib_send(CMLIBTransport* ib, int peer, const void* buf, size_t size) {
     if (!ib || !ib->connected || peer < 0 || peer >= ib->world_size || peer == ib->rank)
         return -1;
+    if (!buf || size > UINT32_MAX)
+        return -1;
 
     ibv_mr* mr = ib_api.reg_mr(ib->pd, (void*)buf, size, IBV_ACCESS_LOCAL_WRITE);
     if (!mr) {
@@ -1171,11 +1160,7 @@ int cml_ib_send(CMLIBTransport* ib, int peer, const void* buf, size_t size) {
         return -1;
     }
 
-    ibv_sge sge = {
-        .addr   = (uint64_t)(uintptr_t)buf,
-        .length = (uint32_t)size,
-        .lkey   = mr->lkey /* real driver-assigned key */
-    };
+    ibv_sge sge = {.addr = (uint64_t)(uintptr_t)buf, .length = (uint32_t)size, .lkey = mr->lkey};
 
     ibv_send_wr wr;
     memset(&wr, 0, sizeof(wr));
@@ -1199,9 +1184,7 @@ int cml_ib_send(CMLIBTransport* ib, int peer, const void* buf, size_t size) {
 }
 
 /**
- * Blocking RDMA receive into @p buf from @p peer: register the buffer, post the
- * recv work request, wait for its completion, then deregister. Returns 0 on
- * success.
+ * Blocking RDMA receive of size bytes from peer into buf; 0 on success.
  * @param ib (CMLIBTransport*)
  * @param peer (int)
  * @param buf (void*)
@@ -1211,6 +1194,8 @@ int cml_ib_send(CMLIBTransport* ib, int peer, const void* buf, size_t size) {
 int cml_ib_recv(CMLIBTransport* ib, int peer, void* buf, size_t size) {
     if (!ib || !ib->connected || peer < 0 || peer >= ib->world_size || peer == ib->rank)
         return -1;
+    if (!buf || size > UINT32_MAX)
+        return -1;
 
     ibv_mr* mr = ib_api.reg_mr(ib->pd, buf, size, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     if (!mr) {
@@ -1218,11 +1203,7 @@ int cml_ib_recv(CMLIBTransport* ib, int peer, void* buf, size_t size) {
         return -1;
     }
 
-    ibv_sge sge = {
-        .addr   = (uint64_t)(uintptr_t)buf,
-        .length = (uint32_t)size,
-        .lkey   = mr->lkey /* real driver-assigned key */
-    };
+    ibv_sge sge = {.addr = (uint64_t)(uintptr_t)buf, .length = (uint32_t)size, .lkey = mr->lkey};
 
     ibv_recv_wr wr;
     memset(&wr, 0, sizeof(wr));
@@ -1244,13 +1225,7 @@ int cml_ib_recv(CMLIBTransport* ib, int peer, void* buf, size_t size) {
 }
 
 /**
- * Deadlock-free paired send/recv for a ring step. cml_ib_send blocks until its
- * RC send is acked, which requires the receiver to already have a recv posted -
- * so every rank sending first (the old order) deadlocks with no receives up.
- * Ordering by rank parity guarantees a pre-posted receive for each send. Since
- * each call blocks to completion, only one WR is outstanding at a time, so the
- * shared completion queue is unambiguous. Return codes are checked (they were
- * previously ignored, silently reducing garbage).
+ * Paired ring send/recv ordered by rank parity so every send meets a pre-posted receive.
  * @param ib (CMLIBTransport*)
  * @param right (int)
  * @param sbuf (const void*)
@@ -1278,9 +1253,8 @@ static int ib_ring_sendrecv(CMLIBTransport* ib, int right, const void* sbuf, siz
 }
 
 /**
- * Ring all-reduce-sum over @p buf (@p size bytes of @p elem_size elements)
- * across the transport's ranks: a reduce-scatter phase then an all-gather phase,
- * using parity-ordered paired send/recv. Returns 0 on success, -1 on error.
+ * Ring all-reduce-sum of buf across ranks (reduce-scatter then all-gather); 0 on success, -1 on
+ * error.
  * @param ib (CMLIBTransport*)
  * @param buf (void*)
  * @param size (size_t)
@@ -1288,7 +1262,8 @@ static int ib_ring_sendrecv(CMLIBTransport* ib, int right, const void* sbuf, siz
  * @return (int)
  */
 int cml_ib_allreduce(CMLIBTransport* ib, void* buf, size_t size, int elem_size) {
-    if (!ib || !ib->connected || !buf || size == 0 || elem_size <= 0)
+    if (!ib || !ib->connected || !buf || size == 0 || elem_size != (int)sizeof(float) ||
+        size % sizeof(float) != 0)
         return -1;
 
     int ws   = ib->world_size;
@@ -1381,9 +1356,8 @@ int cml_ib_barrier(CMLIBTransport* ib) {
 }
 
 /**
- * Register @p addr/@p size for local and remote RDMA access and return a reusable
- * handle exposing the driver-assigned lkey/rkey. NULL on failure. Avoids the
- * per-op registration cost of cml_ib_send/recv.
+ * Register addr/size for local and remote RDMA access and return a reusable handle; NULL on
+ * failure.
  * @param ib (CMLIBTransport*)
  * @param addr (void*)
  * @param size (size_t)
