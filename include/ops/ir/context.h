@@ -18,18 +18,6 @@ int cml_ir_enable_auto_capture(CMLGraph_t ir);
 void cml_ir_disable_auto_capture(void);
 CMLGraph_t cml_ir_get_auto_capture_context(void);
 
-UOpType cml_ir_optype_to_uoptype(OpType op_type, int num_inputs);
-
-/**
- * Called internally from tensor_* functions when auto-capture is enabled.
- * @param op_type (OpType)
- * @param inputs (Tensor**)
- * @param num_inputs (int)
- * @param params (void*)
- * @return (int)
- */
-int cml_ir_auto_capture_tensor_op(OpType op_type, Tensor** inputs, int num_inputs, void* params);
-
 /**
  * Returns the thread-local IR context used for lazy evaluation.
  * Creates a new one per thread if it doesn't exist.
@@ -64,6 +52,15 @@ void cml_ir_forget_tensor(Tensor* t);
 void cml_ir_disown_detached(Tensor* t);
 
 /**
+ * @brief Keep (true) or allow retiring (false) a graph's executed nodes; pin graphs that will be
+ * re-executed.
+ * @param ir (CMLGraph_t)
+ * @param retain (bool)
+ * @return (void)
+ */
+void cml_ir_set_retain_executed(CMLGraph_t ir, bool retain);
+
+/**
  * Frees the current global IR context and sets it to NULL.
  * Useful for clearing the graph after a training step.
  * @return (void)
@@ -89,4 +86,4 @@ void cml_ir_ensure_gradients_executed(CMLGraph_t ir);
 }
 #endif
 
-#endif // CML_OPS_IR_CONTEXT_H
+#endif

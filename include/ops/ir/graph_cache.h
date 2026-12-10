@@ -1,9 +1,3 @@
-/*
- * Graph caching for fast repeated execution.
- * Caches compiled execution plans so the same graph structure
- * can be executed repeatedly without rebuilding.
- */
-
 #ifndef CML_GRAPH_CACHE_H
 #define CML_GRAPH_CACHE_H
 
@@ -16,13 +10,13 @@ struct Tensor;
 typedef struct CMLGraph* CMLGraph_t;
 
 typedef struct CMLExecutionPlan {
-    struct IRNode** nodes; // Topologically sorted nodes
+    struct IRNode** nodes;
     size_t num_nodes;
-    float** buffers;      // Pre-allocated output buffers
-    size_t* buffer_sizes; // Buffer sizes in floats
+    float** buffers;
+    size_t* buffer_sizes;
     /** Parallel to @a buffers: output tensors that may borrow a buffer (evict / free detaches). */
     struct Tensor** output_tensors;
-    uint64_t signature; // Graph structure hash
+    uint64_t signature;
     bool valid;
 } CMLExecutionPlan;
 
@@ -30,7 +24,7 @@ typedef struct CMLGraphCacheEntry {
     uint64_t signature;
     CMLExecutionPlan* plan;
     struct CMLGraphCacheEntry* next;
-    size_t last_used; // For LRU eviction
+    size_t last_used;
 } CMLGraphCacheEntry;
 
 typedef struct CMLGraphCache {
@@ -67,6 +61,15 @@ void cml_graph_cache_reset_global(void);
  */
 void cml_graph_cache_forget_tensor(struct Tensor* t);
 
+/**
+ * Record @p t as the holder of plan slot @p idx.
+ * @param plan (CMLExecutionPlan*)
+ * @param idx (size_t)
+ * @param t (struct Tensor*)
+ * @return (void)
+ */
+void cml_plan_record_tensor(CMLExecutionPlan* plan, size_t idx, struct Tensor* t);
+
 int cml_execute_node_fast(struct IRNode* node, float* out_buf);
 
-#endif // CML_GRAPH_CACHE_H
+#endif

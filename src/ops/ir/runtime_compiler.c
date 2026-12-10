@@ -130,6 +130,8 @@ const CMLCompiledKernel* cml_runtime_compile_program(CMLRuntimeCompiler* rc,
         return NULL;
 
     uint64_t hash = hash_linear_program(prog);
+    hash          = cml_fnv1a_bytes(hash, &work_size, sizeof(work_size));
+    hash          = cml_fnv1a_bytes(hash, &rc->preferred_backend, sizeof(rc->preferred_backend));
 
     if (rc->enable_caching) {
         CMLCompiledKernel* cached = cache_lookup(rc, hash);
@@ -215,6 +217,38 @@ const CMLCompiledKernel* cml_runtime_compile_group(CMLRuntimeCompiler* rc,
 }
 
 /**
+ * True if the CPU interpreter in cml_runtime_execute_compiled implements @p op.
+ * @param op (UOpType)
+ * @return (bool)
+ */
+static bool interp_supports(UOpType op) {
+    switch (op) {
+    case UOP_ADD:
+    case UOP_SUB:
+    case UOP_MUL:
+    case UOP_DIV:
+    case UOP_NEG:
+    case UOP_EXP:
+    case UOP_LOG:
+    case UOP_LOG2:
+    case UOP_LOG10:
+    case UOP_EXP2:
+    case UOP_SQRT:
+    case UOP_RECIP:
+    case UOP_ABS:
+    case UOP_SIN:
+    case UOP_COS:
+    case UOP_TAN:
+    case UOP_POW:
+    case UOP_MAX:
+    case UOP_CMPLT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/**
  * Interpret a compiled C-backend kernel on the CPU: run its LOAD/COMPUTE/STORE ops over
  * every element with a small per-element vreg file.
  * @param kernel (const CMLCompiledKernel*)
@@ -236,39 +270,51 @@ int cml_runtime_execute_compiled(const CMLCompiledKernel* kernel, Tensor** input
     if (kernel->backend == CML_FUSED_BACKEND_C && kernel->work_size > 0) {
         size_t n  = kernel->work_size;
         int nregs = kernel->num_vregs > 0 ? kernel->num_vregs : 64;
-        if (nregs > 256)
-            nregs = 256;
+        if (nregs > 256) {
+            LOG_ERROR("Runtime execute: %d vregs exceed the interpreter's register file", nregs);
+            return -1;
+        }
 
         if (kernel->ops && kernel->num_ops > 0) {
+            int n_loads = 0, n_stores = 0;
+            for (int op_i = 0; op_i < kernel->num_ops; op_i++) {
+                if (kernel->ops[op_i].kind == LINOP_LOAD)
+                    n_loads++;
+                else if (kernel->ops[op_i].kind == LINOP_STORE)
+                    n_stores++;
+            }
+            if (n_loads > num_inputs || n_stores > num_outputs) {
+                LOG_ERROR("Runtime execute: program needs %d inputs/%d outputs, got %d/%d", n_loads,
+                          n_stores, num_inputs, num_outputs);
+                return -1;
+            }
+            for (int op_i = 0; op_i < kernel->num_ops; op_i++)
+                if (kernel->ops[op_i].kind == LINOP_COMPUTE &&
+                    !interp_supports(kernel->ops[op_i].uop))
+                    return -1;
+            for (int j = 0; j < n_loads; j++)
+                if (!inputs[j] || !inputs[j]->data || inputs[j]->dtype != DTYPE_FLOAT32 ||
+                    (size_t)inputs[j]->numel != n)
+                    return -1;
+            for (int j = 0; j < n_stores; j++)
+                if (!outputs[j] || !outputs[j]->data || outputs[j]->dtype != DTYPE_FLOAT32 ||
+                    (size_t)outputs[j]->numel != n)
+                    return -1;
+
             for (size_t i = 0; i < n; i++) {
                 float vregs[256] = {0};
                 int input_idx = 0, output_idx = 0;
 
                 for (int op_i = 0; op_i < kernel->num_ops; op_i++) {
                     const CMLLinearOp* op = &kernel->ops[op_i];
-                    if (op->is_eliminated)
-                        continue;
-
-                    int d = op->dest_reg;
+                    int d                 = op->dest_reg;
                     if (d < 0 || d >= nregs)
                         continue;
 
                     if (op->kind == LINOP_LOAD) {
-                        if (input_idx < num_inputs && inputs[input_idx] &&
-                            inputs[input_idx]->data && i < (size_t)inputs[input_idx]->numel) {
-                            vregs[d] = ((float*)inputs[input_idx]->data)[i];
-                        }
-                        input_idx++;
+                        vregs[d] = ((float*)inputs[input_idx++]->data)[i];
                     } else if (op->kind == LINOP_STORE) {
-                        float val =
-                            (op->num_srcs > 0 && op->src_regs[0] >= 0 && op->src_regs[0] < nregs)
-                                ? vregs[op->src_regs[0]]
-                                : 0.0f;
-                        if (output_idx < num_outputs && outputs[output_idx] &&
-                            outputs[output_idx]->data && i < (size_t)outputs[output_idx]->numel) {
-                            ((float*)outputs[output_idx]->data)[i] = val;
-                        }
-                        output_idx++;
+                        ((float*)outputs[output_idx++]->data)[i] = vregs[d];
                     } else if (op->kind == LINOP_COMPUTE) {
                         float a =
                             (op->num_srcs > 0 && op->src_regs[0] >= 0 && op->src_regs[0] < nregs)
@@ -290,7 +336,7 @@ int cml_runtime_execute_compiled(const CMLCompiledKernel* kernel, Tensor** input
                             vregs[d] = a * b;
                             break;
                         case UOP_DIV:
-                            vregs[d] = b != 0.0f ? a / b : 0.0f;
+                            vregs[d] = a / b;
                             break;
                         case UOP_NEG:
                             vregs[d] = -a;
@@ -299,22 +345,22 @@ int cml_runtime_execute_compiled(const CMLCompiledKernel* kernel, Tensor** input
                             vregs[d] = expf(a);
                             break;
                         case UOP_LOG:
-                            vregs[d] = a > 0.0f ? logf(a) : -INFINITY;
+                            vregs[d] = logf(a);
                             break;
                         case UOP_LOG2:
-                            vregs[d] = a > 0.0f ? log2f(a) : -INFINITY;
+                            vregs[d] = log2f(a);
                             break;
                         case UOP_LOG10:
-                            vregs[d] = a > 0.0f ? log10f(a) : -INFINITY;
+                            vregs[d] = log10f(a);
                             break;
                         case UOP_EXP2:
                             vregs[d] = exp2f(a);
                             break;
                         case UOP_SQRT:
-                            vregs[d] = a >= 0.0f ? sqrtf(a) : 0.0f;
+                            vregs[d] = sqrtf(a);
                             break;
                         case UOP_RECIP:
-                            vregs[d] = a != 0.0f ? 1.0f / a : 0.0f;
+                            vregs[d] = 1.0f / a;
                             break;
                         case UOP_ABS:
                             vregs[d] = fabsf(a);
@@ -339,33 +385,22 @@ int cml_runtime_execute_compiled(const CMLCompiledKernel* kernel, Tensor** input
                             break;
                         default:
                             vregs[d] = a;
-                            break; /* passthrough */
+                            break;
                         }
                     }
                 }
             }
         } else {
-            for (size_t i = 0; i < n; i++) {
-                float val = 0.0f;
-                if (num_inputs > 0 && inputs[0] && inputs[0]->data &&
-                    i < (size_t)inputs[0]->numel) {
-                    val = ((float*)inputs[0]->data)[i];
-                }
-                for (int j = 0; j < num_outputs; j++) {
-                    if (outputs[j] && outputs[j]->data && i < (size_t)outputs[j]->numel) {
-                        ((float*)outputs[j]->data)[i] = val;
-                    }
-                }
-            }
+            return -1;
         }
         LOG_DEBUG("Runtime execute: fused C kernel, %zu elements, %d in, %d out", n, num_inputs,
                   num_outputs);
         return 0;
     }
 
-    LOG_DEBUG("Runtime execute: %d inputs, %d outputs (backend=%d)", num_inputs, num_outputs,
-              kernel->backend);
-    return 0;
+    LOG_DEBUG("Runtime execute: no CPU interpreter for backend %d (%d inputs, %d outputs)",
+              kernel->backend, num_inputs, num_outputs);
+    return -1;
 }
 
 /**
@@ -393,48 +428,40 @@ int cml_runtime_execute_graph(CMLRuntimeCompiler* rc, CMLGraph_t ir) {
         if (!group)
             continue;
 
-        /* Try fused compilation and execution */
-        const CMLCompiledKernel* compiled = cml_runtime_compile_group(rc, group);
-        bool fused_executed               = false;
-
-        if (compiled && compiled->backend == CML_FUSED_BACKEND_C && compiled->work_size > 0 &&
-            group->num_nodes > 1) {
-            /* Collect input/output tensors for the fused group */
-            Tensor* fused_inputs[64]  = {0};
-            Tensor* fused_outputs[64] = {0};
+        bool fused_executed    = false;
+        CMLLinearProgram* prog = group->num_nodes > 1 ? cml_linearize_group(group) : NULL;
+        if (prog) {
+            size_t work_size = 0;
+            if (group->nodes[0] && group->nodes[0]->output) {
+                Tensor* t = group->nodes[0]->output;
+                work_size = 1;
+                for (int d = 0; d < t->ndim; d++)
+                    work_size *= (size_t)t->shape[d];
+            }
+            const CMLCompiledKernel* compiled = cml_runtime_compile_program(rc, prog, work_size);
+            Tensor* fused_inputs[64]          = {0};
+            Tensor* fused_outputs[64]         = {0};
             int n_in = 0, n_out = 0;
-
-            for (int j = 0; j < group->num_nodes; j++) {
-                struct IRNode* nd = group->nodes[j];
-                if (!nd)
-                    continue;
-
-                /* Gather external inputs */
-                for (int k = 0; k < nd->num_inputs && n_in < 64; k++) {
-                    if (nd->inputs && nd->inputs[k]) {
-                        /* Check if this input is produced by another node in the group */
-                        bool internal = false;
-                        for (int m = 0; m < group->num_nodes; m++) {
-                            if (group->nodes[m] && group->nodes[m]->output == nd->inputs[k]) {
-                                internal = true;
-                                break;
-                            }
-                        }
-                        if (!internal) {
-                            fused_inputs[n_in++] = nd->inputs[k];
-                        }
-                    }
-                }
-
-                /* Last node's output is the group output */
-                if (j == group->num_nodes - 1 && nd->output && n_out < 64) {
-                    fused_outputs[n_out++] = nd->output;
+            bool io_ok = true;
+            for (int k = 0; k < prog->num_ops && io_ok; k++) {
+                const CMLLinearOp* op = &prog->ops[k];
+                if (op->kind == LINOP_LOAD) {
+                    if (n_in < 64)
+                        fused_inputs[n_in++] = op->tensor;
+                    else
+                        io_ok = false;
+                } else if (op->kind == LINOP_STORE) {
+                    if (n_out < 64)
+                        fused_outputs[n_out++] = op->tensor;
+                    else
+                        io_ok = false;
                 }
             }
 
-            if (cml_runtime_execute_compiled(compiled, fused_inputs, n_in, fused_outputs, n_out) ==
-                0) {
-                /* Mark all nodes as executed */
+            if (io_ok && compiled && compiled->backend == CML_FUSED_BACKEND_C &&
+                compiled->work_size > 0 &&
+                cml_runtime_execute_compiled(compiled, fused_inputs, n_in, fused_outputs, n_out) ==
+                    0) {
                 for (int j = 0; j < group->num_nodes; j++) {
                     if (group->nodes[j]) {
                         group->nodes[j]->is_executed = true;
@@ -446,9 +473,9 @@ int cml_runtime_execute_graph(CMLRuntimeCompiler* rc, CMLGraph_t ir) {
                 fused_executed = true;
                 LOG_DEBUG("Fused execution of group %d (%d nodes)", idx, group->num_nodes);
             }
+            cml_linear_program_free(prog);
         }
 
-        /* CPU fallback: execute each node individually */
         if (!fused_executed) {
             for (int j = 0; j < group->num_nodes && rc_val == 0; j++) {
                 struct IRNode* node = group->nodes[j];

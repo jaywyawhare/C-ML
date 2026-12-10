@@ -1,24 +1,13 @@
-/*
- * Graph-level reverse-mode autodiff.
- *
- * Instead of the eager cpu_backward_node engine (which writes ->grad->data
- * directly), this computes gradients by walking the primitive UOP graph in
- * reverse and emitting each primitive's VJP as *more UOP nodes* into the same
- * lazy graph, via the ordinary uop_* builders. The result: every parameter's
- * ->grad becomes a lazy IR subgraph, realized (and fusable) alongside forward.
- *
- * Run AFTER cml_ir_decompose so we only need VJPs for the minimal primitive
- * set. Covered here: ADD MUL MAX MATMUL SUM RESHAPE PERMUTE EXPAND EXP LOG
- * RECIP SQRT SIN NEG; FILL/CONST/CMPLT contribute no gradient. Ops without a
- * rule yet are skipped (grad does not flow through them) - the eager engine
- * remains the default until coverage is complete.
- */
+#include <pthread.h>
+#include <stdatomic.h>
 #include "ops/ir/autodiff.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/decompose.h"
+#include "core/cml_flags.h"
 #include "ops/ir/pattern_matcher.h"
 #include "ops/uops.h"
 #include "tensor/tensor.h"
+#include "autograd/autograd.h"
 #include "core/logging.h"
 #include "core/error_stack.h"
 #include <stdlib.h>
@@ -26,38 +15,11 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Backward-mode selector: graph-level autodiff is now the DEFAULT (gradients
- * emitted as UOPs into the same lazy graph). The eager cpu_backward_node engine
- * remains available as a fallback via GRAD_MODE=eager (or =0). Cached.
+ * Return whether CML_STRICT_GRAD makes a missing VJP fail the backward pass.
  * @return (int)
  */
-int cml_autodiff_use_graph(void) {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* m = getenv("GRAD_MODE");
-        cached        = (m && (strcmp(m, "eager") == 0 || strcmp(m, "0") == 0)) ? 0 : 1;
-    }
-    return cached;
-}
+static int autodiff_strict_grad(void) { return cml_flag_enabled(CML_FLAG_STRICT_GRAD); }
 
-/**
- * Strict-gradient policy: when CML_STRICT_GRAD=1, a backward walk that
- * reaches an op with no VJP records an error and fails the backward instead
- * of silently producing no gradient - silent zero-flow is the single most
- * dangerous correctness class for users. Default off for backwards
- * compatibility with graphs that intentionally detach exotic ops.
- * @return (int)
- */
-static int autodiff_strict_grad(void) {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* s = getenv("CML_STRICT_GRAD");
-        cached        = (s && s[0] == '1') ? 1 : 0;
-    }
-    return cached;
-}
-
-/* ── value→grad map (linear scan; graphs are modest) ──────────────────── */
 typedef struct {
     Tensor* val;
     Tensor* grad;
@@ -65,7 +27,76 @@ typedef struct {
 typedef struct {
     GradPair* items;
     int count, cap;
+    int* slots;
+    int nslots;
+    bool oom;
+    long accums;
 } GradMap;
+
+/**
+ * Hash slot of a value tensor in a power-of-two table.
+ * @param v (Tensor*)
+ * @param nslots (int)
+ * @return (int)
+ */
+static int gm_hash(Tensor* v, int nslots) {
+    uintptr_t h = (uintptr_t)v;
+    h ^= h >> 17;
+    h *= (uintptr_t)0x9E3779B97F4A7C15ULL;
+    return (int)(h >> 7) & (nslots - 1);
+}
+
+/**
+ * Index of a value in the map's item array, or -1.
+ * @param m (GradMap*)
+ * @param v (Tensor*)
+ * @return (int)
+ */
+static int gm_find(GradMap* m, Tensor* v) {
+    if (!m->nslots)
+        return -1;
+    for (int h = gm_hash(v, m->nslots);; h = (h + 1) & (m->nslots - 1)) {
+        int i = m->slots[h];
+        if (i < 0)
+            return -1;
+        if (m->items[i].val == v)
+            return i;
+    }
+}
+
+/**
+ * Rebuild the hash index at twice the item capacity.
+ * @param m (GradMap*)
+ * @return (bool)
+ */
+static bool gm_rehash(GradMap* m) {
+    int n    = m->cap * 2;
+    int* tab = cml_malloc((size_t)n * sizeof(int));
+    if (!tab)
+        return false;
+    for (int i = 0; i < n; i++)
+        tab[i] = -1;
+    for (int i = 0; i < m->count; i++) {
+        int h = gm_hash(m->items[i].val, n);
+        while (tab[h] >= 0)
+            h = (h + 1) & (n - 1);
+        tab[h] = i;
+    }
+    cml_free(m->slots);
+    m->slots  = tab;
+    m->nslots = n;
+    return true;
+}
+
+/**
+ * Release a map's storage.
+ * @param m (GradMap*)
+ * @return (void)
+ */
+static void gm_free(GradMap* m) {
+    cml_free(m->items);
+    cml_free(m->slots);
+}
 
 /**
  * Look up the accumulated gradient for a value tensor, or NULL if none.
@@ -74,10 +105,8 @@ typedef struct {
  * @return (Tensor*)
  */
 static Tensor* gm_get(GradMap* m, Tensor* v) {
-    for (int i = 0; i < m->count; i++)
-        if (m->items[i].val == v)
-            return m->items[i].grad;
-    return NULL;
+    int i = gm_find(m, v);
+    return i >= 0 ? m->items[i].grad : NULL;
 }
 /**
  * Set (or insert) the gradient for a value tensor, growing the map as needed.
@@ -87,17 +116,31 @@ static Tensor* gm_get(GradMap* m, Tensor* v) {
  * @return (void)
  */
 static void gm_put(GradMap* m, Tensor* v, Tensor* g) {
-    for (int i = 0; i < m->count; i++)
-        if (m->items[i].val == v) {
-            m->items[i].grad = g;
+    int found = gm_find(m, v);
+    if (found >= 0) {
+        m->items[found].grad = g;
+        return;
+    }
+    if (m->count == m->cap) {
+        int ncap       = m->cap ? m->cap * 2 : 16;
+        GradPair* grow = cml_realloc(m->items, (size_t)ncap * sizeof(GradPair));
+        if (!grow) {
+            m->oom = true;
             return;
         }
-    if (m->count == m->cap) {
-        m->cap   = m->cap ? m->cap * 2 : 16;
-        m->items = cml_realloc(m->items, (size_t)m->cap * sizeof(GradPair));
+        m->items = grow;
+        m->cap   = ncap;
+        if (!gm_rehash(m)) {
+            m->oom = true;
+            return;
+        }
     }
     m->items[m->count].val  = v;
     m->items[m->count].grad = g;
+    int h                   = gm_hash(v, m->nslots);
+    while (m->slots[h] >= 0)
+        h = (h + 1) & (m->nslots - 1);
+    m->slots[h] = m->count;
     m->count++;
 }
 /**
@@ -110,11 +153,11 @@ static void gm_put(GradMap* m, Tensor* v, Tensor* g) {
 static void gm_accum(GradMap* m, Tensor* v, Tensor* contrib) {
     if (!contrib)
         return;
+    m->accums++;
     Tensor* g = gm_get(m, v);
     gm_put(m, v, g ? uop_add(g, contrib) : contrib);
 }
 
-/* ── param'd movement builders ────────────────────────────────────────── */
 /**
  * A constant shaped like `t`, for gradient expressions that need one.
  * @param t (Tensor*)
@@ -154,11 +197,7 @@ static Tensor* ad_expand(Tensor* x, const int* shape, int ndim) {
     return uop_expand(x, &p);
 }
 /**
- * Reverse cumulative sum along `dim`: revcum(x)[i] = sum over j >= i of x[j].
- *
- * The cumulative ops all need it and there is no flip primitive, so it is built
- * from the identity revcum = total - cumsum + x, which needs only a reduction
- * and a forward cumsum.
+ * Reverse cumulative sum along dim, computed as total - cumsum + x.
  * @param x (Tensor*)
  * @param dim (int)
  * @return (Tensor*)
@@ -168,7 +207,7 @@ static Tensor* ad_revcumsum(Tensor* x, int dim) {
         return NULL;
     int d[1]        = {dim};
     ReduceParams rp = {d, 1, true};
-    Tensor* total   = uop_sum(x, &rp); /* keepdim, broadcasts back */
+    Tensor* total   = uop_sum(x, &rp);
     if (!total)
         return NULL;
     Tensor* tot_b = ad_expand(total, x->shape, x->ndim);
@@ -213,13 +252,8 @@ static Tensor* ad_sum(Tensor* x, const int* dims, int ndims, bool keepdim) {
     p.keepdim  = keepdim;
     return uop_sum(x, &p);
 }
-/* transpose the last two axes of an ndim tensor */
 /**
- * Sum over several axes.
- *
- * The reduce kernels only implement num_dims == 1 -- a ReduceParams naming two
- * axes does not reduce both -- so this peels them one at a time. Highest axis
- * first, because dropping an axis shifts every index above it.
+ * Sum over several axes, one axis at a time from the highest down.
  * @param x (Tensor*)
  * @param axes (int*)
  * @param n (int)
@@ -230,7 +264,7 @@ static Tensor* ad_sum_axes(Tensor* x, int* axes, int n) {
         return x;
     int a[16];
     memcpy(a, axes, (size_t)n * sizeof(int));
-    for (int i = 0; i < n; i++) /* descending */
+    for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++)
             if (a[j] > a[i]) {
                 int t = a[i];
@@ -263,6 +297,49 @@ static Tensor* ad_transpose(Tensor* x, int ndim) {
 }
 
 /**
+ * Adjoint of one conv2d group via its im2col+matmul lowering: dx = col2im(g_mm @ w2), dw = (im^T @
+ * g_mm)^T.
+ * @param cp Conv2DParams*
+ * @param x Tensor*
+ * @param w Tensor*
+ * @param g Tensor*
+ * @param out Tensor*
+ * @param dx Tensor**
+ * @param dw Tensor**
+ * @return void
+ */
+static void conv2d_group_vjp(Conv2DParams* cp, Tensor* x, Tensor* w, Tensor* g, Tensor* out,
+                             Tensor** dx, Tensor** dw) {
+    int N = x->shape[0], Cin = x->shape[1], H = x->shape[2], Wd = x->shape[3];
+    int Cout = w->shape[0], kh = w->shape[2], kw = w->shape[3];
+    int sh = cp->stride ? cp->stride[0] : 1, sw = cp->stride ? cp->stride[1] : 1;
+    int ph = cp->padding ? cp->padding[0] : 0, pw = cp->padding ? cp->padding[1] : 0;
+    int dh = cp->dilation ? cp->dilation[0] : 1, dwl = cp->dilation ? cp->dilation[1] : 1;
+    int OH = out->shape[2], OW = out->shape[3];
+    int M = OH * OW, K = Cin * kh * kw;
+
+    int gp[4]      = {0, 2, 3, 1};
+    Tensor* g_nhwc = ad_permute(g, gp, 4);
+    int gmm_s[2]   = {N * M, Cout};
+    Tensor* g_mm   = ad_reshape(g_nhwc, gmm_s, 2);
+    int w2_s[2]    = {Cout, K};
+    Tensor* w2     = ad_reshape(w, w2_s, 2);
+
+    if (x->requires_grad) {
+        Tensor* grad_im  = uop_matmul(g_mm, w2);
+        Col2imParams cim = {kh, kw, sh, sw, ph, pw, dh, dwl, Cin, H, Wd};
+        *dx              = uop_col2im(grad_im, &cim);
+    }
+    if (w->requires_grad) {
+        Im2colParams ip = {kh, kw, sh, sw, ph, pw, dh, dwl};
+        Tensor* im      = uop_im2col(x, &ip);
+        Tensor* grad_wt = uop_matmul(ad_transpose(im, 2), g_mm);
+        int w_s[4]      = {Cout, Cin, kh, kw};
+        *dw             = ad_reshape(ad_transpose(grad_wt, 2), w_s, 4);
+    }
+}
+
+/**
  * Reduce `g` (whose shape == some broadcast of `tshape`) back down to tshape:
  * sum over any leading extra axes and any axis where the target size is 1.
  * @param g (Tensor*)
@@ -284,26 +361,48 @@ static Tensor* unbroadcast(Tensor* g, const int* tshape, int tndim) {
         if (same)
             return g;
     }
-    /* sum leading extra dims */
     int lead = gnd - tndim;
     for (int i = 0; i < lead; i++) {
         int d0[1] = {0};
-        g         = ad_sum(g, d0, 1, false); /* drop axis 0 */
+        g         = ad_sum(g, d0, 1, false);
     }
-    /* now g->ndim == tndim; sum axes where target is 1 but g is not */
     for (int i = 0; i < tndim; i++) {
         if (tshape[i] == 1 && g->shape[i] != 1) {
             int di[1] = {i};
-            g         = ad_sum(g, di, 1, true); /* keepdim to preserve rank */
+            g         = ad_sum(g, di, 1, true);
         }
     }
     return g;
 }
 
-/* Vector-Jacobian product for one op: accumulate each input's gradient from the
- * output gradient g. The derivative of an op is defined once here as a table
- * entry rather than a switch case, so the reverse pass dispatches through VJP[]
- * and new ops register by adding a row. */
+/**
+ * @brief Broadcast a reduce node's output-shaped tensor back over its input's shape.
+ * @param nd struct IRNode* reduce node (params are ReduceParams or NULL for a full reduce)
+ * @param t Tensor* tensor shaped like the reduce output (keepdim or not)
+ * @param a Tensor* the reduce input
+ * @return Tensor* t reshaped to keepdim form and expanded to a's shape
+ */
+static Tensor* ad_reduced_to_input(struct IRNode* nd, Tensor* t, Tensor* a) {
+    ReduceParams* rp = (ReduceParams*)nd->params;
+    int ks[16];
+    if (!t || a->ndim > 16)
+        return NULL;
+    for (int d = 0; d < a->ndim; d++)
+        ks[d] = a->shape[d];
+    if (rp && rp->dims && rp->num_dims > 0)
+        for (int k = 0; k < rp->num_dims; k++) {
+            int d = rp->dims[k];
+            if (d < 0)
+                d += a->ndim;
+            if (d >= 0 && d < a->ndim)
+                ks[d] = 1;
+        }
+    else
+        for (int d = 0; d < a->ndim; d++)
+            ks[d] = 1;
+    return ad_expand(ad_reshape(t, ks, a->ndim), a->shape, a->ndim);
+}
+
 typedef void (*CMLVjpFn)(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b);
 
 /** @brief d(a+b): grad flows unchanged to both. */
@@ -336,11 +435,11 @@ static void vjp_neg(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
     (void)b;
     gm_accum(m, a, uop_neg(g));
 }
-/** @brief d(A@B): dA = g@Bᵀ, dB = Aᵀ@g (last two axes transposed). */
+/** @brief d(A@B): dA = g@Bᵀ, dB = Aᵀ@g, each summed back over broadcast batch axes. */
 static void vjp_matmul(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
-    gm_accum(m, a, uop_matmul(g, ad_transpose(b, b->ndim)));
-    gm_accum(m, b, uop_matmul(ad_transpose(a, a->ndim), g));
+    gm_accum(m, a, unbroadcast(uop_matmul(g, ad_transpose(b, b->ndim)), a->shape, a->ndim));
+    gm_accum(m, b, unbroadcast(uop_matmul(ad_transpose(a, a->ndim), g), b->shape, b->ndim));
 }
 
 /** @brief d(e^a) = e^a = out. */
@@ -555,8 +654,13 @@ static void vjp_masked_fill(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a,
 static void vjp_trace(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
-    Tensor* eye = uop_eye_op(a->shape[a->ndim - 2], a->dtype, a->device);
-    Tensor* gb  = ad_expand(g, a->shape, a->ndim);
+    int r = a->shape[a->ndim - 2], c = a->shape[a->ndim - 1];
+    Tensor* eye = uop_eye_op(r > c ? r : c, a->dtype, a->device);
+    if (eye && r != c) {
+        int st[2] = {0, 0}, en[2] = {r, c};
+        eye = uop_shrink(eye, st, en, 2);
+    }
+    Tensor* gb = ad_expand(g, a->shape, a->ndim);
     if (eye && gb)
         gm_accum(m, a, uop_mul(gb, eye));
 }
@@ -586,10 +690,48 @@ static void vjp_logcumsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a
         gm_accum(m, a, uop_mul(uop_exp(a), r));
 }
 
-/** @brief d(cummax/cummin): grad to positions where input equals output. */
+/** @brief d(cummax/cummin): each g_j flows to the latest i <= j where x_i set the running extremum.
+ */
 static void vjp_cummax_min(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
-    gm_accum(m, a, uop_mul(g, uop_cmpeq(a, nd->output)));
+    CumsumParams* cp = (CumsumParams*)nd->params;
+    int nd_          = a->ndim;
+    int dim          = cp ? cp->dim : 0;
+    if (dim < 0)
+        dim += nd_;
+    if (dim < 0 || dim >= nd_ || nd_ + 1 > 16)
+        return;
+    int perm[16], inv[16], k = 0;
+    for (int d = 0; d < nd_; d++)
+        if (d != dim)
+            perm[k++] = d;
+    perm[nd_ - 1] = dim;
+    for (int d = 0; d < nd_; d++)
+        inv[perm[d]] = d;
+    Tensor* mask = ad_permute(uop_cmpeq(a, nd->output), perm, nd_);
+    Tensor* gp   = ad_permute(g, perm, nd_);
+    Tensor* seg  = mask ? uop_cumsum(mask, nd_ - 1) : NULL;
+    if (!mask || !gp || !seg)
+        return;
+    int n = mask->shape[nd_ - 1];
+    int col[16], row[16], sq[16];
+    for (int d = 0; d < nd_ - 1; d++)
+        col[d] = row[d] = sq[d] = mask->shape[d];
+    col[nd_ - 1] = n;
+    col[nd_]     = 1;
+    row[nd_ - 1] = 1;
+    row[nd_]     = n;
+    sq[nd_ - 1]  = n;
+    sq[nd_]      = n;
+    Tensor* si   = ad_expand(ad_reshape(seg, col, nd_ + 1), sq, nd_ + 1);
+    Tensor* sj   = ad_expand(ad_reshape(seg, row, nd_ + 1), sq, nd_ + 1);
+    Tensor* gj   = ad_expand(ad_reshape(gp, row, nd_ + 1), sq, nd_ + 1);
+    if (!si || !sj || !gj)
+        return;
+    int last[1] = {nd_};
+    Tensor* s   = ad_sum(uop_mul(uop_cmpeq(si, sj), gj), last, 1, false);
+    if (s)
+        gm_accum(m, a, ad_permute(uop_mul(mask, s), inv, nd_));
 }
 
 /** @brief d(tile): fold the repeated copies back together. */
@@ -772,23 +914,7 @@ static void vjp_tri(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
 /** @brief d(sum): broadcast the gradient back to the reduced input's shape. */
 static void vjp_sum(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
-    ReduceParams* rp = (ReduceParams*)nd->params;
-    int ks[16];
-    for (int d = 0; d < a->ndim; d++)
-        ks[d] = a->shape[d];
-    if (rp && rp->dims && rp->num_dims > 0)
-        for (int k = 0; k < rp->num_dims; k++) {
-            int d = rp->dims[k];
-            if (d < 0)
-                d += a->ndim;
-            if (d >= 0 && d < a->ndim)
-                ks[d] = 1;
-        }
-    else
-        for (int d = 0; d < a->ndim; d++)
-            ks[d] = 1;
-    Tensor* gk = ad_reshape(g, ks, a->ndim);
-    gm_accum(m, a, ad_expand(gk, a->shape, a->ndim));
+    gm_accum(m, a, ad_reduced_to_input(nd, g, a));
 }
 
 /** @brief d(permute): apply the inverse permutation to the gradient. */
@@ -984,24 +1110,8 @@ static void vjp_slice(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
 /** @brief d(prod): d/dx_i prod = prod / x_i (reduced, broadcast back). */
 static void vjp_prod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
-    Tensor* out      = nd->output;
-    ReduceParams* rp = (ReduceParams*)nd->params;
-    int ks[16];
-    for (int d = 0; d < a->ndim; d++)
-        ks[d] = a->shape[d];
-    if (rp && rp->dims && rp->num_dims > 0)
-        for (int k = 0; k < rp->num_dims; k++) {
-            int d = rp->dims[k];
-            if (d < 0)
-                d += a->ndim;
-            if (d >= 0 && d < a->ndim)
-                ks[d] = 1;
-        }
-    else
-        for (int d = 0; d < a->ndim; d++)
-            ks[d] = 1;
-    Tensor* ob = ad_expand(ad_reshape(out, ks, a->ndim), a->shape, a->ndim);
-    Tensor* gb = ad_expand(ad_reshape(g, ks, a->ndim), a->shape, a->ndim);
+    Tensor* ob = ad_reduced_to_input(nd, nd->output, a);
+    Tensor* gb = ad_reduced_to_input(nd, g, a);
     if (ob && gb)
         gm_accum(m, a, uop_mul(gb, uop_div(ob, a)));
 }
@@ -1009,8 +1119,8 @@ static void vjp_prod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
 /** @brief d(logsumexp): softmax(x) = e^(x - out). */
 static void vjp_logsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
-    Tensor* ob = ad_expand(nd->output, a->shape, a->ndim);
-    Tensor* gb = ad_expand(g, a->shape, a->ndim);
+    Tensor* ob = ad_reduced_to_input(nd, nd->output, a);
+    Tensor* gb = ad_reduced_to_input(nd, g, a);
     if (ob && gb)
         gm_accum(m, a, uop_mul(gb, uop_exp(uop_sub(a, ob))));
 }
@@ -1106,11 +1216,12 @@ static void vjp_stride(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
 }
 
-/** @brief d(pow): out=a^b; da = g*b*out/a, db = g*out*ln(a). */
+/** @brief d(pow): out=a^b; da = g*b*a^(b-1) (finite at a=0), db = g*out*ln(a). */
 static void vjp_pow(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     Tensor* out = nd->output;
     gm_accum(m, a,
-             unbroadcast(uop_mul(uop_mul(uop_mul(g, b), out), uop_recip(a)), a->shape, a->ndim));
+             unbroadcast(uop_mul(uop_mul(g, b), uop_pow(a, uop_sub(b, ad_k(b, 1.0f)))), a->shape,
+                         a->ndim));
     gm_accum(m, b, unbroadcast(uop_mul(uop_mul(g, out), uop_log(a)), b->shape, b->ndim));
 }
 
@@ -1129,34 +1240,12 @@ static void vjp_where(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
 /** @brief d(max_reduce): gradient flows to the max position(s). */
 static void vjp_max_reduce(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
-    ReduceParams* rp = (ReduceParams*)nd->params;
-    int ks[16];
-    for (int d = 0; d < a->ndim; d++)
-        ks[d] = a->shape[d];
-    if (rp && rp->dims && rp->num_dims > 0)
-        for (int k = 0; k < rp->num_dims; k++) {
-            int d = rp->dims[k];
-            if (d < 0)
-                d += a->ndim;
-            if (d >= 0 && d < a->ndim)
-                ks[d] = 1;
-        }
-    else
-        for (int d = 0; d < a->ndim; d++)
-            ks[d] = 1;
-    Tensor* ge   = ad_expand(ad_reshape(g, ks, a->ndim), a->shape, a->ndim);
-    Tensor* oe   = ad_expand(ad_reshape(nd->output, ks, a->ndim), a->shape, a->ndim);
-    Tensor* mask = uop_cmpge(a, oe);
-    gm_accum(m, a, uop_mul(ge, mask));
+    Tensor* ge = ad_reduced_to_input(nd, g, a);
+    Tensor* oe = ad_reduced_to_input(nd, nd->output, a);
+    if (ge && oe)
+        gm_accum(m, a, uop_mul(ge, uop_cmpge(a, oe)));
 }
 
-/* pm_gradient: each op's derivative is a rewrite rule dispatched through the
- * shared pattern matcher, not an array index. A rule pairs an op pattern
- * (matched via cml_pattern_match) with the VJP emitter above; the reverse pass
- * finds the rule whose pattern matches the forward node and fires it to emit
- * the input gradients as more UOP nodes into the same graph. An op index
- * (tinygrad's pdict) keeps dispatch O(1) while the match runs through the
- * matcher, so a gradient rule can later carry structural sub-patterns for free. */
 typedef struct {
     CMLPatternNode* pattern;
     CMLVjpFn fn;
@@ -1165,7 +1254,7 @@ typedef struct {
 static CMLGradRule g_grad_rules[UOP_COUNT];
 static int g_grad_rule_count = 0;
 static int g_grad_by_op[UOP_COUNT];
-static bool g_grad_pm_ready = false;
+static pthread_once_t g_grad_pm_once = PTHREAD_ONCE_INIT;
 
 /**
  * @brief Register one gradient rewrite rule (op pattern -> VJP emitter).
@@ -1184,9 +1273,7 @@ static void grad_rule_register(UOpType op, CMLVjpFn fn) {
  * @brief Build pm_gradient once: the registry of op-pattern -> VJP rules.
  * @return void
  */
-static void grad_pm_build(void) {
-    if (g_grad_pm_ready)
-        return;
+static void grad_pm_build_once(void) {
     for (int i = 0; i < UOP_COUNT; i++)
         g_grad_by_op[i] = -1;
     grad_rule_register(UOP_ADD, vjp_add);
@@ -1277,8 +1364,13 @@ static void grad_pm_build(void) {
     grad_rule_register(UOP_POW, vjp_pow);
     grad_rule_register(UOP_WHERE, vjp_where);
     grad_rule_register(UOP_MAX_REDUCE, vjp_max_reduce);
-    g_grad_pm_ready = true;
 }
+
+/**
+ * Build the gradient rule table exactly once across threads.
+ * @return void
+ */
+static void grad_pm_build(void) { pthread_once(&g_grad_pm_once, grad_pm_build_once); }
 
 /**
  * @brief Find the VJP emitter whose gradient rule matches @p nd, or NULL.
@@ -1319,13 +1411,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     (void)differentiable_grads;
     switch (nd->type) {
     case UOP_SPMM: {
-        /* C = A_coo @ B ([M,K] sparse COO times [K,N] dense), expressed
-         * with the primitive gather/mul/sum/scatter_add uops:
-         *   dA_values[m] = Σ_j g[row_m, j]·B[col_m, j]
-         *   dB           = Aᵀ g  (scatter-add of value-scaled gathered
-         *                          rows of g along axis 0)
-         * indices (input 0) is discrete; rows/cols (inputs 3/4) are eager
-         * int32 columns of it. */
         SpMMParams* spp = (SpMMParams*)nd->params;
         if (spp && nd->num_inputs >= 5) {
             Tensor* vals = nd->inputs[1];
@@ -1333,16 +1418,13 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
             Tensor* rows = nd->inputs[3];
             Tensor* cols = nd->inputs[4];
             if (vals->numel == 0) {
-                /* No entries contribute; publish explicit zeros rather
-                 * than routing through gathers of empty tensors (whose
-                 * zero-element kernels just log errors). */
                 gm_accum(m, vals,
                          uop_fill_ex(vals->shape, vals->ndim, 0.0f, vals->dtype, vals->device));
                 gm_accum(m, B, uop_fill_ex(B->shape, B->ndim, 0.0f, B->dtype, B->device));
                 break;
             }
-            Tensor* gr   = uop_gather(g, rows, 0); /* [nnz, N] */
-            Tensor* bc   = uop_gather(B, cols, 0); /* [nnz, N] */
+            Tensor* gr   = uop_gather(g, rows, 0);
+            Tensor* bc   = uop_gather(B, cols, 0);
             Tensor* prod = (gr && bc) ? uop_mul(gr, bc) : NULL;
             if (prod)
                 gm_accum(m, vals, uop_sum_dim(prod, 1, false));
@@ -1356,9 +1438,7 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         break;
     }
     case UOP_LINEAR: {
-        /* out = x @ Wᵀ + b, W=[N,K]. dX = g@W, dW = (flatten g)ᵀ @ (flatten x),
-         * db = sum(flatten g over rows). Flatten batch dims to rows. */
-        Tensor* W = b; /* inputs[1] */
+        Tensor* W = b;
         int Kf    = a->shape[a->ndim - 1];
         int Nf    = W->shape[0];
         int TR    = (int)(a->numel / (size_t)Kf);
@@ -1374,59 +1454,70 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         break;
     }
     case UOP_CONV2D: {
-        /* out = conv2d(x, w, bias), kept whole so the forward runs the direct
-         * / Winograd / im2col executor instead of a lowered im2col+matmul
-         * chain. The VJP is the adjoint of that equivalent lowering:
-         *   im = im2col(x) [N*M,K], w2 = reshape(w,[Cout,K])
-         *   mm = im @ w2ᵀ [N*M,Cout] -> out (reshape+permute to NCHW) + bias
-         * so dx = col2im(g_mm @ w2), dw = reshape((imᵀ @ g_mm)ᵀ),
-         * dbias = Σ_rows g_mm. groups==1 only (grouped convs stay on the
-         * eager path). */
         Conv2DParams* cp = (Conv2DParams*)nd->params;
-        Tensor* w        = b; /* inputs[1] */
+        Tensor* w        = b;
         if (!cp || !a || !w || a->ndim != 4 || w->ndim != 4)
             break;
-        if ((cp->groups > 0 ? cp->groups : 1) != 1)
+        int G    = cp->groups > 0 ? cp->groups : 1;
+        int Cin  = a->shape[1];
+        int Cout = w->shape[0];
+        if (Cin % G != 0 || Cout % G != 0 || w->shape[1] != Cin / G)
             break;
-        int N = a->shape[0], Cin = a->shape[1], H = a->shape[2], Wd = a->shape[3];
-        int Cout = w->shape[0], kh = w->shape[2], kw = w->shape[3];
-        int sh = cp->stride ? cp->stride[0] : 1, sw = cp->stride ? cp->stride[1] : 1;
-        int ph = cp->padding ? cp->padding[0] : 0, pw = cp->padding ? cp->padding[1] : 0;
-        int dh = cp->dilation ? cp->dilation[0] : 1, dw = cp->dilation ? cp->dilation[1] : 1;
-        int OH = out->shape[2], OW = out->shape[3];
-        int M = OH * OW, K = Cin * kh * kw;
-
-        int gp[4]      = {0, 2, 3, 1};
-        Tensor* g_nhwc = ad_permute(g, gp, 4); /* [N,OH,OW,Cout] */
-        int gmm_s[2]   = {N * M, Cout};
-        Tensor* g_mm   = ad_reshape(g_nhwc, gmm_s, 2); /* [N*M,Cout] */
 
         if (nd->num_inputs > 2 && nd->inputs[2]) {
-            int d0[1] = {0};
-            gm_accum(m, nd->inputs[2], ad_sum(g_mm, d0, 1, false));
+            int gp[4]    = {0, 2, 3, 1};
+            int gmm_s[2] = {g->shape[0] * g->shape[2] * g->shape[3], Cout};
+            int d0[1]    = {0};
+            gm_accum(m, nd->inputs[2],
+                     ad_sum(ad_reshape(ad_permute(g, gp, 4), gmm_s, 2), d0, 1, false));
+        }
+        if (G == 1) {
+            Tensor *dx = NULL, *dw = NULL;
+            conv2d_group_vjp(cp, a, w, g, out, &dx, &dw);
+            if (dx)
+                gm_accum(m, a, dx);
+            if (dw)
+                gm_accum(m, w, dw);
+            break;
         }
 
-        int w2_s[2] = {Cout, K};
-        Tensor* w2  = ad_reshape(w, w2_s, 2); /* [Cout,K] */
-
-        if (a->requires_grad) {
-            Tensor* grad_im  = uop_matmul(g_mm, w2); /* [N*M,K] */
-            Col2imParams cim = {kh, kw, sh, sw, ph, pw, dh, dw, Cin, H, Wd};
-            gm_accum(m, a, uop_col2im(grad_im, &cim));
+        int N = a->shape[0], H = a->shape[2], Wd = a->shape[3];
+        int Cin_g = Cin / G, Cout_g = Cout / G;
+        int kh = w->shape[2], kw = w->shape[3];
+        int OH = g->shape[2], OW = g->shape[3];
+        Tensor** dxs = cml_calloc((size_t)G, sizeof(Tensor*));
+        Tensor** dws = cml_calloc((size_t)G, sizeof(Tensor*));
+        if (!dxs || !dws) {
+            cml_free(dxs);
+            cml_free(dws);
+            break;
         }
-        if (w->requires_grad) {
-            Im2colParams ip = {kh, kw, sh, sw, ph, pw, dh, dw};
-            Tensor* im      = uop_im2col(a, &ip);                    /* [N*M,K] */
-            Tensor* grad_wt = uop_matmul(ad_transpose(im, 2), g_mm); /* [K,Cout] */
-            int w_s[4]      = {Cout, Cin, kh, kw};
-            gm_accum(m, w, ad_reshape(ad_transpose(grad_wt, 2), w_s, 4));
+        bool ok = true;
+        for (int gi = 0; gi < G && ok; gi++) {
+            int xs[4] = {0, gi * Cin_g, 0, 0}, xe[4] = {N, (gi + 1) * Cin_g, H, Wd};
+            int ws[4] = {gi * Cout_g, 0, 0, 0}, we[4] = {(gi + 1) * Cout_g, Cin_g, kh, kw};
+            int gs[4] = {0, gi * Cout_g, 0, 0}, ge[4] = {N, (gi + 1) * Cout_g, OH, OW};
+            Tensor* xg = uop_shrink(a, xs, xe, 4);
+            Tensor* wg = uop_shrink(w, ws, we, 4);
+            Tensor* gg = uop_shrink(g, gs, ge, 4);
+            if (!xg || !wg || !gg) {
+                ok = false;
+                break;
+            }
+            xg->requires_grad = a->requires_grad;
+            wg->requires_grad = w->requires_grad;
+            conv2d_group_vjp(cp, xg, wg, gg, gg, &dxs[gi], &dws[gi]);
+            ok = (!a->requires_grad || dxs[gi]) && (!w->requires_grad || dws[gi]);
         }
+        if (ok && a->requires_grad)
+            gm_accum(m, a, uop_cat(dxs, G, 1));
+        if (ok && w->requires_grad)
+            gm_accum(m, w, uop_cat(dws, G, 0));
+        cml_free(dxs);
+        cml_free(dws);
         break;
     }
     case UOP_GRU_CELL: {
-        /* Fused backward packs [dih(3H) | dhh(3H) | dhidden(H)] into [B,7H];
-         * slice it back to the three inputs. The ih/hh grads then flow on
-         * through the LINEAR VJPs that produced them. */
         Tensor* ih     = a;
         Tensor* hh     = b;
         Tensor* hidden = nd->num_inputs > 2 ? nd->inputs[2] : NULL;
@@ -1435,9 +1526,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         int B = hidden->shape[0];
         int H = hidden->shape[1];
         if (differentiable_grads) {
-            /* Differentiable primitive GRU backward for correct double-
-             * backward: recompute the gates, then the adjoints, concatenating
-             * the per-gate grads back into dih/dhh. */
             int sr[2] = {0, 0}, er[2] = {B, H};
             int sz[2] = {0, H}, ez[2] = {B, 2 * H};
             int sn[2] = {0, 2 * H}, en[2] = {B, 3 * H};
@@ -1477,8 +1565,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         break;
     }
     case UOP_LSTM_CELL: {
-        /* g is the grad of the packed [h_new | c_new] output; the fused
-         * backward returns [dgates(4H) | dc_prev(H)]. */
         Tensor* gates  = a;
         Tensor* c_prev = b;
         if (!gates || !c_prev)
@@ -1486,8 +1572,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         int B = c_prev->shape[0];
         int H = c_prev->shape[1];
         if (differentiable_grads) {
-            /* Differentiable primitive LSTM backward for correct double-
-             * backward. g is the grad of the packed [h_new | c_new] output. */
             int sgh[2] = {0, 0}, egh[2] = {B, H};
             int sgc[2] = {0, H}, egc[2] = {B, 2 * H};
             Tensor* gh = uop_shrink(g, sgh, egh, 2);
@@ -1525,9 +1609,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         break;
     }
     case UOP_RNN_CELL: {
-        /* da = g*(1-h_new^2) is the shared grad for both ih and hh. Fused
-         * kernel for 1st-order; differentiable primitive form under
-         * create_graph so double-backward stays correct. */
         Tensor* ih = a;
         Tensor* hh = b;
         if (!ih || !hh)
@@ -1544,7 +1625,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         break;
     }
     case UOP_LAYERNORM: {
-        /* Fused backward packs [dx (rows*D) | dgamma (D) | dbeta (D)]. */
         Tensor* x     = a;
         Tensor* gamma = (nd->num_inputs >= 3) ? nd->inputs[1] : NULL;
         Tensor* beta  = (nd->num_inputs >= 3) ? nd->inputs[2] : NULL;
@@ -1556,9 +1636,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         int rd                 = (int)(x->numel / (size_t)D);
 
         if (differentiable_grads) {
-            /* Differentiable primitive LN backward for correct double-backward
-             * (the fused UOP_LAYERNORM_BWD is monolithic). Recompute the
-             * normalization statistics from x. */
             int ld[1]       = {x->ndim - 1};
             ReduceParams rk = {ld, 1, true};
             Tensor* mean    = ad_expand(uop_mean(x, &rk), x->shape, x->ndim);
@@ -1595,8 +1672,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         break;
     }
     case UOP_RMSNORM: {
-        /* y = x * rsqrt(mean(x^2)+eps) * weight. Fused backward packs
-         * [dx (rows*D) | dweight (D)]. */
         Tensor* x      = a;
         Tensor* weight = (nd->num_inputs >= 2) ? nd->inputs[1] : NULL;
         if (!x || !weight)
@@ -1607,8 +1682,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         int rd                 = (int)(x->numel / (size_t)D);
 
         if (differentiable_grads) {
-            /* Differentiable primitive form for correct double-backward (the
-             * fused UOP_RMSNORM_BWD is monolithic). */
             int ld[1]       = {x->ndim - 1};
             ReduceParams rk = {ld, 1, true};
             Tensor* ms      = uop_mean(uop_mul(x, x), &rk);
@@ -1635,10 +1708,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         break;
     }
     case UOP_SDPA: {
-        /* Attention VJP, built from primitive (differentiable) ops so it is
-         * correct and supports higher-order. Recompute P = softmax(scale*q@k^T
-         * [+bias][mask]); then dq = dscores@k, dk = dscores^T@q, dv = P^T@g,
-         * where dscores = scale * maskgrad(softmax_bwd(g@v^T, P)). */
         SDPAUOpParams* sp = (SDPAUOpParams*)nd->params;
         if (nd->num_inputs < 3)
             break;
@@ -1652,7 +1721,10 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         float scale  = sp ? sp->scale : 1.0f;
         int swap[4]  = {0, 1, 3, 2};
         Tensor* kt   = ad_permute(k, swap, 4);
-        Tensor* sc   = uop_mul(uop_matmul(q, kt), ad_k(uop_matmul(q, kt), scale));
+        Tensor* qk   = uop_matmul(q, kt);
+        if (!qk)
+            break;
+        Tensor* sc = uop_mul(qk, ad_k(qk, scale));
         if (bias)
             sc = uop_add(sc, bias);
         if (mask)
@@ -1664,18 +1736,14 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         if (mask)
             ds = uop_masked_fill(ds, mask, 0.0f);
         Tensor* dscores = uop_mul(ds, ad_k(ds, scale));
-        gm_accum(m, q, uop_matmul(dscores, k));
-        gm_accum(m, k, uop_matmul(ad_permute(dscores, swap, 4), q));
-        gm_accum(m, v, dV);
+        gm_accum(m, q, unbroadcast(uop_matmul(dscores, k), q->shape, q->ndim));
+        gm_accum(m, k, unbroadcast(uop_matmul(ad_permute(dscores, swap, 4), q), k->shape, k->ndim));
+        gm_accum(m, v, unbroadcast(dV, v->shape, v->ndim));
         if (bias)
             gm_accum(m, bias, unbroadcast(ds, bias->shape, bias->ndim));
         break;
     }
     case UOP_SOFTMAX: {
-        /* dx = y*(g - rowsum(g*y)); out is the softmax output y. The fused
-         * backward kernel is fast but monolithic (no VJP of its own), so for
-         * create_graph (higher-order) emit the differentiable primitive form
-         * instead, keeping double-backward correct. */
         if (!a)
             break;
         Tensor* dx;
@@ -1691,8 +1759,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         break;
     }
     case UOP_LOG_SOFTMAX: {
-        /* dx = g - exp(y)*rowsum(g); out is the log-softmax output y.
-         * Primitive (differentiable) form under create_graph. */
         if (!a)
             break;
         Tensor* dx;
@@ -1707,21 +1773,7 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
             gm_accum(m, a, dx);
         break;
     }
-    /* ── Inverse trig / hyperbolic, erf, saturating activations ────────
-     * These had rules in the eager backward but not here, and this is the
-     * path tensor_backward takes -- so a model using any of them trained
-     * with no gradient and no error at all.
-     *
-     * The radicand is floored before the reciprocal square root, matching
-     * the eager versions: asin/acos at |x|=1 and acosh at x=1 have an
-     * infinite derivative, and clamping after would already have produced
-     * an inf to propagate. */
-    /* ROLL, FLIP, FLATTEN, UNFLATTEN, MASKED_FILL now dispatch through pm_gradient. */
-    /* ── Reductions ───────────────────────────────────────────────── */
-    /* ── Scatter: the destination keeps everything it was not overwritten
-     * at, and the source picks up the gradient at the positions it wrote. */
-    /* ── Permutations: send each output back where it came from ───── */
-    /* no gradient: constants and boolean-producing ops */
+
     case UOP_FILL:
     case UOP_CONST:
     case UOP_CMPLT:
@@ -1730,35 +1782,18 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     case UOP_CMPGT:
     case UOP_CMPEQ:
     case UOP_CMPNE:
-        /* A comparison is flat wherever it is differentiable, so no
-         * gradient flows through it.
-         *
-         * Emitting an explicit zero here instead would be closer to what
-         * other frameworks report, and would give sign() -- which lowers to
-         * (x>0)-(x<0) -- zeros rather than nothing. It is not done because
-         * feeding a fresh constant back into the gradient map from inside
-         * the backward walk expands the graph without bound and hangs. The
-         * ops that need zero-terminating do it directly (see FLOOR/CEIL/
-         * ROUND below). */
         break;
 
     case UOP_FUSED_ELEMENTWISE:
         if (1)
             break;
         else {
-            /* Differentiate the fused chain step by step. The fuser only ever
-             * records primitives with closed-form derivatives (see
-             * fused_eval_block), so the chain VJP is expressible with the
-             * same primitive uops: recompute each step's value, then walk the
-             * steps backwards accumulating local partials. */
             FusedElementwiseParams* fp = (FusedElementwiseParams*)nd->params;
             if (!fp || fp->num_steps <= 0)
                 break;
             int ns = fp->num_steps;
 
-            /* forward values of every step (as lazy uop subgraphs) */
             Tensor* val[256];
-            /* per-step gradient (lazily created on first contribution) */
             Tensor* gstep[256];
             for (int st = 0; st < ns; st++) {
                 val[st]   = NULL;
@@ -1768,9 +1803,7 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
 #define FE_OPERAND(ref)                                                                            \
     ((ref) >= 0 ? ((ref) < nd->num_inputs && nd->inputs[ref] ? nd->inputs[ref] : NULL)             \
                 : (-(ref) - 1 < ns ? val[-(ref) - 1] : NULL))
-            /* resolve an operand ref to its Tensor; external refs index node->inputs */
 
-            /* forward pass over the steps */
             bool fe_ok = true;
             for (int st = 0; st < ns && fe_ok; st++) {
                 Tensor* va = FE_OPERAND(fp->a[st]);
@@ -1843,7 +1876,7 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
                     r = ad_k(out, fp->konst[st]);
                     break;
                 default:
-                    fe_ok = false; /* unknown op: cannot differentiate */
+                    fe_ok = false;
                     break;
                 }
                 val[st] = r;
@@ -1853,7 +1886,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
             if (!fe_ok)
                 break;
 
-            /* backwards pass over the steps */
             gstep[ns - 1] = g;
             for (int st = ns - 1; st >= 0 && gstep[st]; st--) {
                 Tensor* gg = gstep[st];
@@ -1924,7 +1956,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
                     break;
                 }
                 case UOP_WHERE:
-                    /* refs: a=cond, b=then, c=else (mirrors fused_eval_block) */
                     if (vc)
                         cc = uop_mul(gg, uop_sub(ad_k(vc, 1.0f), vc));
                     if (vb)
@@ -1932,10 +1963,9 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
                     break;
                 case UOP_FILL:
                 default:
-                    break; /* constant / flat: no gradient */
+                    break;
                 }
 
-                /* accumulate into operands */
                 if (ca && fp->a[st] >= 0) {
                     Tensor* t = nd->inputs[fp->a[st]];
                     gm_accum(m, t, unbroadcast(ca, t->shape, t->ndim));
@@ -1965,44 +1995,112 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
 #undef FE_OPERAND
             break;
         }
-    default: {
-        /* Uncovered primitive: gradient does not flow (yet). Under the
-         * strict policy this is an error, not a silent zero. */
-        if (autodiff_strict_grad()) {
-            LOG_ERROR("autograd: no VJP for op '%s' - gradient would "
-                      "silently not flow (CML_STRICT_GRAD=1)",
-                      uop_type_to_string(nd->type));
-            error_stack_push(CM_NOT_IMPLEMENTED,
-                             "autograd: no VJP for this op under CML_STRICT_GRAD=1", __FILE__,
-                             __LINE__, __func__);
-            return -1;
-        }
+    default:
         break;
-    }
     }
     return 0;
 }
 
 /**
- * ── the reverse pass ───────────────────────────────────────────────────
+ * Drop NULL and repeated entries from the grad-publish log in place, keeping first occurrences in
+ * order.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+static void grad_publish_compact(CMLGraph_t ir) {
+    int n = ir->grad_publish_count;
+    if (n == 0)
+        return;
+    int nslots = 1;
+    while (nslots < 2 * n)
+        nslots <<= 1;
+    Tensor** set = cml_calloc((size_t)nslots, sizeof(Tensor*));
+    if (!set)
+        return;
+    int w = 0;
+    for (int i = 0; i < n; i++) {
+        Tensor* t = ir->grad_publish_log[i];
+        if (!t)
+            continue;
+        int h = gm_hash(t, nslots);
+        while (set[h] && set[h] != t)
+            h = (h + 1) & (nslots - 1);
+        if (set[h])
+            continue;
+        set[h]                    = t;
+        ir->grad_publish_log[w++] = t;
+    }
+    cml_free(set);
+    ir->grad_publish_count = w;
+}
+
+/**
+ * Report an op whose VJP emitted no gradient although an input needs one: error under
+ * CML_STRICT_GRAD, else warn once per op.
+ * @param nd struct IRNode*
+ * @return int
+ */
+static int report_dropped_grad(struct IRNode* nd) {
+    static _Atomic unsigned char warned[UOP_COUNT];
+    if (autodiff_strict_grad()) {
+        LOG_ERROR("autograd: no gradient for op '%s' (CML_STRICT_GRAD=1)",
+                  uop_type_to_string(nd->type));
+        error_stack_push(CM_NOT_IMPLEMENTED,
+                         "autograd: no gradient for this op under CML_STRICT_GRAD=1", __FILE__,
+                         __LINE__, __func__);
+        return -1;
+    }
+    if ((unsigned)nd->type < UOP_COUNT && !atomic_exchange(&warned[nd->type], 1))
+        LOG_WARNING("autograd: op '%s' produced no gradient for its inputs; they will not train",
+                    uop_type_to_string(nd->type));
+    return 0;
+}
+
+/**
+ * Whether an op is non-differentiable by definition (its inputs correctly get no gradient).
+ * @param type UOpType
+ * @return bool
+ */
+static bool op_has_zero_grad(UOpType type) {
+    switch (type) {
+    case UOP_FILL:
+    case UOP_CONST:
+    case UOP_CMPLT:
+    case UOP_CMPGE:
+    case UOP_CMPLE:
+    case UOP_CMPGT:
+    case UOP_CMPEQ:
+    case UOP_CMPNE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/**
+ * Whether any input of a node requires a gradient.
+ * @param nd struct IRNode*
+ * @return bool
+ */
+static bool node_inputs_need_grad(struct IRNode* nd) {
+    for (int i = 0; i < nd->num_inputs; i++)
+        if (nd->inputs[i] && nd->inputs[i]->requires_grad)
+            return true;
+    return false;
+}
+
+/**
+ * Build the reverse pass of @p loss_node into @p ir and publish each leaf's gradient.
  * @param ir (CMLGraph_t)
  * @param loss_node (struct IRNode*)
  * @param seed (Tensor*)
  * @param differentiable_grads (bool)
+ * @param vjp_first (uint64_t*)
  * @return (int)
  */
-int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool differentiable_grads) {
-    if (!ir || !loss_node || !loss_node->output)
-        return -1;
-
-    /* Ensure the FORWARD graph is fully decomposed to primitives before the
-     * reverse walk. The is_decomposed flag is sticky per context; if the
-     * context was realized early (e.g. weight init) any composites added
-     * afterward (TANH, SIGMOID, …) stay un-lowered and would have no VJP.
-     * Once backward nodes DO exist (double-backward) a whole-graph re-lower
-     * would corrupt them, so only ops appended after the previous pass's
-     * frontier are lowered instead. */
-    Tensor* loss_out        = loss_node->output; /* survives decompose (kept tensor) */
+static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed,
+                              bool differentiable_grads, uint64_t* vjp_first) {
+    Tensor* loss_out        = loss_node->output;
     bool had_backward_nodes = ir->has_backward_nodes;
     if (!ir->has_backward_nodes) {
         ir->is_decomposed = false;
@@ -2010,12 +2108,12 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
     } else if (ir->decomposed_frontier && ir->tail != ir->decomposed_frontier) {
         cml_ir_decompose_from(ir, ir->decomposed_frontier->next);
     }
-    ir->decomposed_frontier = NULL; /* refreshed at the end of this pass */
+    ir->decomposed_frontier = NULL;
+    *vjp_first              = ir->node_seq;
     struct IRNode* resolved = (struct IRNode*)loss_out->ir_node;
     if (resolved)
         loss_node = resolved;
 
-    /* collect nodes in forward (topological) order */
     int n = 0;
     for (struct IRNode* p = ir->head; p; p = p->next)
         n++;
@@ -2033,8 +2131,6 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
     GradMap map = {0};
     grad_pm_build();
 
-    /* seed: the caller's d loss / d loss, else ones (loss dtype: an fp32 seed zeroes out
-     * half/bf16 graphs - the executor drops mismatched-dtype grads) */
     Tensor* lo = loss_node->output;
     gm_put(&map, lo, seed ? seed : uop_fill_ex(lo->shape, lo->ndim, 1.0f, lo->dtype, lo->device));
 
@@ -2043,49 +2139,68 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
         Tensor* out       = nd->output;
         Tensor* g         = gm_get(&map, out);
         if (!g)
-            continue; /* nothing downstream needs this */
+            continue;
+
+        bool released = nd->grad_released;
+        for (int k = 0; !released && k < nd->num_inputs; k++)
+            released =
+                nd->inputs[k] && nd->inputs[k]->requires_grad && nd->inputs[k]->grad_released;
+        if (released) {
+            LOG_ERROR("autograd: backward through a graph a previous backward already released "
+                      "(pass retain_graph=true to backward the same graph twice)");
+            error_stack_push(CM_INVALID_ARGUMENT, "backward through a released graph", __FILE__,
+                             __LINE__, __func__);
+            gm_free(&map);
+            cml_free(nodes);
+            return -1;
+        }
 
         Tensor* a = nd->num_inputs > 0 ? nd->inputs[0] : NULL;
         Tensor* b = nd->num_inputs > 1 ? nd->inputs[1] : NULL;
 
-        /* pm_gradient: the op's derivative is a rule matched through the
-         * pattern matcher; on a match it emits the input gradients. */
-        CMLVjpFn gfn = grad_pm_match(ir, nd);
+        long accums_before = map.accums;
+        CMLVjpFn gfn       = grad_pm_match(ir, nd);
         if (gfn) {
             gfn(&map, nd, g, a, b);
-            continue;
-        }
-
-        if (vjp_default(&map, nd, g, a, b, differentiable_grads) != 0)
+        } else if (vjp_default(&map, nd, g, a, b, differentiable_grads) != 0) {
+            gm_free(&map);
+            cml_free(nodes);
             return -1;
+        }
+        if (map.accums == accums_before && !op_has_zero_grad(nd->type) &&
+            node_inputs_need_grad(nd) && report_dropped_grad(nd) != 0) {
+            gm_free(&map);
+            cml_free(nodes);
+            return -1;
+        }
+    }
+    if (map.oom) {
+        LOG_ERROR("autograd: out of memory growing the gradient map");
+        gm_free(&map);
+        cml_free(nodes);
+        return -1;
     }
 
-    /* publish: every value with requires_grad gets its lazy grad tensor.
-     * Pin the grad as an external reference of its parent value. A grad may be
-     * (or alias) a graph node output; without the pin, the graph teardown frees
-     * it while the surviving parent still holds it via ->grad and frees it again
-     * on destruction - a double free that corrupts the exec buffer cache across
-     * models. Pinning makes the teardown detach-and-keep it instead; the parent
-     * then owns it and releases the pin in tensor_free. Each parent takes a
-     * reference along with the pin, since tensor_release drops both: a grad
-     * shared by several parents (identity VJPs) must not lose the graph's own
-     * references when they let go. Release any prior grad (e.g. a parameter's
-     * grad from the previous step) first. */
     for (int i = 0; i < map.count; i++) {
         Tensor* v = map.items[i].val;
         if (v && v->requires_grad) {
-            /* record for the double-backward stale-grad sweep below */
+            if (ir->grad_publish_count == ir->grad_publish_cap)
+                grad_publish_compact(ir);
             if (ir->grad_publish_count == ir->grad_publish_cap) {
-                ir->grad_publish_cap = ir->grad_publish_cap ? ir->grad_publish_cap * 2 : 16;
-                ir->grad_publish_log = cml_realloc(ir->grad_publish_log,
-                                                   (size_t)ir->grad_publish_cap * sizeof(Tensor*));
+                int ncap      = ir->grad_publish_cap ? ir->grad_publish_cap * 2 : 16;
+                Tensor** grow = cml_realloc(ir->grad_publish_log, (size_t)ncap * sizeof(Tensor*));
+                if (grow) {
+                    ir->grad_publish_log = grow;
+                    ir->grad_publish_cap = ncap;
+                }
             }
-            ir->grad_publish_log[ir->grad_publish_count++] = v;
+            if (ir->grad_publish_count < ir->grad_publish_cap)
+                ir->grad_publish_log[ir->grad_publish_count++] = v;
 
             Tensor* newg = map.items[i].grad;
-            /* Honor the create_graph contract here, where the grad node's
-             * build-time-propagated requires_grad is still in our hands:
-             * constants (FILL seeds) stay inert either way. */
+            if (newg && v->grad && v->grad != newg && !v->grad->requires_grad &&
+                v->grad->numel == newg->numel && (tensor_is_leaf(v) || v->retains_grad))
+                newg = uop_add(v->grad, newg);
             struct IRNode* gn = newg ? newg->ir_node : NULL;
             if (newg && gn && gn->type != UOP_FILL && gn->type != UOP_CONST)
                 newg->requires_grad = differentiable_grads;
@@ -2101,12 +2216,6 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
         }
     }
 
-    /* Double-backward: a value that an EARLIER grad pass of this context
-     * gave a differentiable grad but that this pass never reached must not
-     * keep the stale grad - consumers would read d(previous root)/dv as if
-     * it were d(current root)/dv. Replace it with explicit zeros. Only
-     * values this context itself published are candidates; foreign/eager
-     * grads and non-requiring values are left alone. */
     if (had_backward_nodes) {
         for (int i = 0; i < ir->grad_publish_count; i++) {
             Tensor* t = ir->grad_publish_log[i];
@@ -2114,13 +2223,7 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
                 continue;
             if (t->grad->ir_context != ir)
                 continue;
-            bool touched = false;
-            for (int j = 0; j < map.count; j++)
-                if (map.items[j].val == t) {
-                    touched = true;
-                    break;
-                }
-            if (touched)
+            if (gm_find(&map, t) >= 0)
                 continue;
             Tensor* z = uop_fill_ex(t->shape, t->ndim, 0.0f, t->dtype, t->device);
             if (!z)
@@ -2132,16 +2235,34 @@ int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool diff
         }
     }
 
-    cml_free(map.items);
+    gm_free(&map);
     cml_free(nodes);
 
     ir->has_backward_nodes  = true;
     ir->decomposed_frontier = ir->tail;
 
-    /* NOTE: the VJPs may emit a few composite ops (NEG/SUB/CMPGE/COS…). We do
-     * NOT re-run cml_ir_decompose here - a second decompose pass over the mixed
-     * forward+backward graph corrupts references (e.g. zeroes MAX_REDUCE masks).
-     * The emitted composites execute correctly via the executor's own kernels;
-     * lowering the backward to pure primitives is deferred. */
     return 0;
+}
+
+/**
+ * Differentiate loss_node; grads are graph nodes only when differentiable_grads is set.
+ * @param ir (CMLGraph_t)
+ * @param loss_node (struct IRNode*)
+ * @param seed (Tensor*)
+ * @param differentiable_grads (bool)
+ * @return (int)
+ */
+int cml_ir_grad(CMLGraph_t ir, struct IRNode* loss_node, Tensor* seed, bool differentiable_grads) {
+    if (!ir || !loss_node || !loss_node->output)
+        return -1;
+    uint64_t vjp_first = 0;
+    int rc             = build_reverse_pass(ir, loss_node, seed, differentiable_grads, &vjp_first);
+    for (struct IRNode* n = ir->head; rc == 0 && !differentiable_grads && n; n = n->next) {
+        if (n->id <= vjp_first)
+            continue;
+        n->grad_inert = true;
+        if (n->output)
+            n->output->graph_internal = true;
+    }
+    return rc;
 }

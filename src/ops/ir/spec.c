@@ -52,100 +52,20 @@ static void spec_add_error(CMLSpecResult* r, int node_id, const char* msg, CMLSp
 }
 
 /**
- * True for ops that take exactly two tensor inputs.
+ * True for elementwise ops that take exactly two tensor inputs.
  * @param t (UOpType)
  * @return (bool)
  */
-static bool is_binary_op(UOpType t) {
-    switch (t) {
-    case UOP_ADD:
-    case UOP_SUB:
-    case UOP_MUL:
-    case UOP_DIV:
-    case UOP_MAX:
-    case UOP_CMPLT:
-    case UOP_POW:
-    case UOP_IDIV:
-    case UOP_MOD:
-    case UOP_MINIMUM:
-    case UOP_COPYSIGN:
-    case UOP_LOGADDEXP:
-    case UOP_LSHIFT:
-    case UOP_RSHIFT:
-    case UOP_LOGICAL_AND:
-    case UOP_LOGICAL_OR:
-    case UOP_CMPEQ:
-    case UOP_CMPNE:
-    case UOP_CMPLE:
-    case UOP_CMPGT:
-    case UOP_CMPGE:
-    case UOP_BITWISE_AND:
-    case UOP_BITWISE_OR:
-    case UOP_BITWISE_XOR:
-        return true;
-    default:
-        return false;
-    }
-}
+static bool is_binary_op(UOpType t) { return uop_kind(t) == CML_UOP_KIND_BINARY; }
 
 /**
- * True for ops that take exactly one tensor input.
+ * True for unary elementwise ops the spec checker holds to exactly one input.
  * @param t (UOpType)
  * @return (bool)
  */
 static bool is_unary_op(UOpType t) {
-    switch (t) {
-    case UOP_NEG:
-    case UOP_EXP:
-    case UOP_LOG:
-    case UOP_SQRT:
-    case UOP_RECIP:
-    case UOP_ABS:
-    case UOP_SIN:
-    case UOP_COS:
-    case UOP_TAN:
-    case UOP_TANH:
-    case UOP_SIGMOID:
-    case UOP_SIGN:
-    case UOP_FLOOR:
-    case UOP_CEIL:
-    case UOP_ROUND:
-    case UOP_LOG2:
-    case UOP_EXP2:
-    case UOP_ASIN:
-    case UOP_ACOS:
-    case UOP_ATAN:
-    case UOP_SQUARE:
-    case UOP_RSQRT:
-    case UOP_ERF:
-    case UOP_BITWISE_NOT:
-    case UOP_LOGICAL_NOT:
-    case UOP_LOG10:
-    case UOP_SINH:
-    case UOP_COSH:
-    case UOP_ASINH:
-    case UOP_ACOSH:
-    case UOP_ATANH:
-    case UOP_TRUNC:
-    case UOP_ISINF:
-    case UOP_ISNAN:
-    case UOP_ISFINITE:
-    case UOP_ERFC:
-    case UOP_RELU6:
-    case UOP_HARD_SIGMOID:
-    case UOP_HARD_TANH:
-    case UOP_QUICK_GELU:
-    case UOP_SOFTPLUS:
-    case UOP_SOFTSIGN:
-    case UOP_LOGSIGMOID:
-    case UOP_SELU:
-    case UOP_MISH:
-    case UOP_SILU:
-    case UOP_HARDSWISH:
-        return true;
-    default:
-        return false;
-    }
+    return uop_kind(t) == CML_UOP_KIND_UNARY && t != UOP_RELU && t != UOP_CELU && t != UOP_ELU &&
+           t != UOP_GELU && t != UOP_LEAKY_RELU && t != UOP_CLAMP;
 }
 
 /**
@@ -153,25 +73,7 @@ static bool is_unary_op(UOpType t) {
  * @param t (UOpType)
  * @return (bool)
  */
-static bool is_reduce_op(UOpType t) {
-    switch (t) {
-    case UOP_SUM:
-    case UOP_MAX_REDUCE:
-    case UOP_MEAN:
-    case UOP_PROD:
-    case UOP_ARGMAX:
-    case UOP_ARGMIN:
-    case UOP_MIN_REDUCE:
-    case UOP_VAR:
-    case UOP_STD:
-    case UOP_ANY:
-    case UOP_ALL:
-    case UOP_LOGSUMEXP:
-        return true;
-    default:
-        return false;
-    }
-}
+static bool is_reduce_op(UOpType t) { return uop_kind(t) == CML_UOP_KIND_REDUCE; }
 
 /**
  * True for any floating-point dtype, including the reduced-precision formats.
@@ -210,6 +112,8 @@ static void validate_tensor_level(CMLGraph_t graph, CMLSpecResult* result) {
     int visited_cap         = graph->node_count > 0 ? graph->node_count : 16;
     struct IRNode** visited = cml_calloc((size_t)visited_cap, sizeof(struct IRNode*));
     int num_visited         = 0;
+    if (!visited)
+        visited_cap = 0;
 
     while (node) {
         if ((int)node->type < 0 || node->type >= UOP_COUNT) {
@@ -270,17 +174,19 @@ static void validate_tensor_level(CMLGraph_t graph, CMLSpecResult* result) {
             }
         }
 
-        /* Cycle detection: check if this node appears in its own ancestry */
+        bool cycle = false;
         for (int v = 0; v < num_visited; v++) {
             if (visited[v] == node) {
                 spec_add_error(result, idx, "cycle detected in graph", CML_SPEC_TENSOR);
-                goto done_cycle;
+                cycle = true;
+                break;
             }
         }
+        if (cycle)
+            break;
         if (num_visited < visited_cap) {
             visited[num_visited++] = node;
         }
-    done_cycle:
 
         node = node->next;
         idx++;

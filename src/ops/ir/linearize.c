@@ -100,9 +100,7 @@ int alloc_vreg(LinearProgram* prog) {
 }
 
 /**
- * Lower a fusion group to a linear LOAD/COMPUTE/STORE program, reusing vregs
- * for already-produced or already-loaded tensors and skipping STOREs for
- * eliminated (fused-away) buffers.
+ * Lower a fusion group to a linear LOAD/COMPUTE/STORE program.
  * @param g (const CMLFusionGroup*)
  * @return (LinearProgram*)
  */
@@ -125,8 +123,9 @@ LinearProgram* linearize_group(const CMLFusionGroup* g) {
     Tensor* loaded_tensors[MAX_VIRTUAL_REGS];
     int loaded_vregs[MAX_VIRTUAL_REGS];
     int num_loaded = 0;
+    bool failed    = false;
 
-    for (int i = 0; i < g->num_nodes; i++) {
+    for (int i = 0; i < g->num_nodes && !failed; i++) {
         struct IRNode* node = g->nodes[i];
         if (!node)
             continue;
@@ -162,15 +161,20 @@ LinearProgram* linearize_group(const CMLFusionGroup* g) {
 
             if (src_reg < 0) {
                 src_reg = alloc_vreg(prog);
-                if (src_reg < 0)
+                if (src_reg < 0) {
+                    failed = true;
                     break;
+                }
 
                 LinearOp load_op;
                 memset(&load_op, 0, sizeof(load_op));
                 load_op.kind     = LINOP_LOAD;
                 load_op.dest_reg = src_reg;
                 load_op.tensor   = inp;
-                linear_program_emit(prog, load_op);
+                if (linear_program_emit(prog, load_op) != 0) {
+                    failed = true;
+                    break;
+                }
 
                 if (num_loaded < MAX_VIRTUAL_REGS) {
                     loaded_tensors[num_loaded] = inp;
@@ -182,14 +186,21 @@ LinearProgram* linearize_group(const CMLFusionGroup* g) {
             compute_op.src_regs[compute_op.num_srcs++] = src_reg;
         }
 
-        int dest = alloc_vreg(prog);
-        if (dest < 0)
+        if (failed)
             break;
+        int dest = alloc_vreg(prog);
+        if (dest < 0) {
+            failed = true;
+            break;
+        }
         compute_op.dest_reg      = dest;
         compute_op.is_eliminated = is_eliminated(g, i);
         node_vreg[i]             = dest;
 
-        linear_program_emit(prog, compute_op);
+        if (linear_program_emit(prog, compute_op) != 0) {
+            failed = true;
+            break;
+        }
 
         if (!compute_op.is_eliminated) {
             LinearOp store_op;
@@ -197,11 +208,16 @@ LinearProgram* linearize_group(const CMLFusionGroup* g) {
             store_op.kind     = LINOP_STORE;
             store_op.dest_reg = dest;
             store_op.tensor   = node->output;
-            linear_program_emit(prog, store_op);
+            if (linear_program_emit(prog, store_op) != 0)
+                failed = true;
         }
     }
 
     cml_free(node_vreg);
+    if (failed) {
+        linear_program_free(prog);
+        return NULL;
+    }
     return prog;
 }
 

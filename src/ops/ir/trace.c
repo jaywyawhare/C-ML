@@ -1,6 +1,7 @@
 #include "ops/ir/trace.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/execution.h"
+#include "ops/ir/context.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,7 @@ void cml_trace_set_active(CMLTrace* trace) { g_active_trace = trace; }
  */
 CMLTrace* cml_trace_create(void) {
     CMLTrace* trace = (CMLTrace*)cml_calloc(1, sizeof(CMLTrace));
-    return trace; /* NULL on allocation failure */
+    return trace;
 }
 
 /**
@@ -73,10 +74,7 @@ int cml_trace_end(CMLTrace* trace) {
         return -1;
 
     trace->is_recording = false;
-    /* A trace that hit the entry cap describes only part of the graph. Replaying
-     * it would silently skip the tail and leave stale outputs, so it is never
-     * marked complete -- and only complete traces are replayed or cached. */
-    trace->is_complete = !trace->truncated;
+    trace->is_complete  = !trace->truncated;
 
     return 0;
 }
@@ -99,9 +97,6 @@ int cml_trace_record_kernel(CMLTrace* trace, uint64_t kernel_hash, void* compile
     if (!trace || !trace->is_recording)
         return -1;
     if (trace->num_entries >= CML_TRACE_MAX_ENTRIES) {
-        /* Flag it: a trace that dropped entries describes only part of the graph,
-         * and cml_trace_end must not mark it complete. Without this a full trace
-         * was still cached and replayed, silently skipping the graph's tail. */
         trace->truncated = true;
         return -2;
     }
@@ -143,9 +138,6 @@ int cml_trace_record_memcpy(CMLTrace* trace, CMLTraceEntryType type, int src_slo
     if (!trace || !trace->is_recording)
         return -1;
     if (trace->num_entries >= CML_TRACE_MAX_ENTRIES) {
-        /* Flag it: a trace that dropped entries describes only part of the graph,
-         * and cml_trace_end must not mark it complete. Without this a full trace
-         * was still cached and replayed, silently skipping the graph's tail. */
         trace->truncated = true;
         return -2;
     }
@@ -195,7 +187,6 @@ int cml_trace_replay(CMLTrace* trace, void** tensor_ptrs, int num_tensors) {
         CMLTraceEntry* e = &trace->entries[i];
 
         switch (e->type) {
-
         case CML_TRACE_KERNEL: {
             if (!e->compiled_kernel)
                 return -3;
@@ -230,7 +221,7 @@ int cml_trace_replay(CMLTrace* trace, void** tensor_ptrs, int num_tensors) {
         }
 
         default:
-            return -6; /* unknown entry type */
+            return -6;
         }
     }
 
@@ -279,14 +270,14 @@ CMLTrace* cml_trace_cache_lookup(CMLTraceCache* cache, uint64_t graph_hash) {
         uint64_t slot = (idx + (uint64_t)probe) % CML_TRACE_CACHE_SIZE;
 
         if (!cache->entries[slot].occupied) {
-            return NULL; /* empty slot -> not found */
+            return NULL;
         }
         if (cache->entries[slot].hash == graph_hash) {
             return cache->entries[slot].trace;
         }
     }
 
-    return NULL; /* table full, not found */
+    return NULL;
 }
 
 /**
@@ -300,7 +291,7 @@ int cml_trace_cache_insert(CMLTraceCache* cache, uint64_t graph_hash, CMLTrace* 
     if (!cache || !trace)
         return -1;
     if (cache->count >= CML_TRACE_CACHE_SIZE)
-        return -2; /* full */
+        return -2;
 
     uint64_t idx = graph_hash % CML_TRACE_CACHE_SIZE;
 
@@ -324,7 +315,7 @@ int cml_trace_cache_insert(CMLTraceCache* cache, uint64_t graph_hash, CMLTrace* 
         }
     }
 
-    return -2; /* should not reach here if count < size */
+    return -2;
 }
 
 static CMLTraceCache* g_trace_cache = NULL;
@@ -338,6 +329,7 @@ static CMLTraceCache* g_trace_cache = NULL;
 int cml_ir_execute_traced(CMLGraph_t ir) {
     if (!ir)
         return -1;
+    cml_ir_set_retain_executed(ir, true);
 
     if (!g_trace_cache) {
         g_trace_cache = cml_trace_cache_create();
@@ -349,8 +341,7 @@ int cml_ir_execute_traced(CMLGraph_t ir) {
 
     CMLTrace* trace = cml_trace_cache_lookup(g_trace_cache, hash);
 
-    if (trace && trace->is_complete) {
-
+    if (trace && trace->is_complete && trace->num_entries > 0) {
         void* tensor_ptrs[CML_TRACE_MAX_ENTRIES];
         int n = cml_ir_output_slots(ir, tensor_ptrs, CML_TRACE_MAX_ENTRIES);
 
@@ -378,7 +369,9 @@ int cml_ir_execute_traced(CMLGraph_t ir) {
 
     trace->num_slots = cml_ir_output_slots(ir, trace->tensor_slots, CML_TRACE_MAX_ENTRIES);
 
-    cml_trace_cache_insert(g_trace_cache, hash, trace);
+    if (!trace->is_complete || trace->num_entries == 0 ||
+        cml_trace_cache_insert(g_trace_cache, hash, trace) != 0)
+        cml_trace_free(trace);
 
     return 0;
 }

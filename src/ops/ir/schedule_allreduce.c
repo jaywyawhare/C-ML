@@ -14,13 +14,27 @@
  * @return (AllReduceAlgo)
  */
 static AllReduceAlgo choose_algo(size_t bytes, int ndevices) {
-
     if (bytes >= 1024 * 1024)
         return AR_ALGO_RING;
 
     if (ndevices >= 4)
         return AR_ALGO_TREE;
     return AR_ALGO_RING;
+}
+
+/**
+ * Fill a step's chunk offset/size, clamped to the buffer so tiny buffers never underflow.
+ * @param buf_bytes (size_t)
+ * @param chunk_bytes (size_t)
+ * @param chunk_idx (int)
+ * @param step (AllReduceStep*)
+ * @return (void)
+ */
+static void ring_chunk(size_t buf_bytes, size_t chunk_bytes, int chunk_idx, AllReduceStep* step) {
+    size_t off         = (size_t)chunk_idx * chunk_bytes;
+    step->chunk_offset = off < buf_bytes ? off : buf_bytes;
+    size_t left        = buf_bytes - step->chunk_offset;
+    step->chunk_bytes  = chunk_bytes < left ? chunk_bytes : left;
 }
 
 /**
@@ -36,22 +50,19 @@ static int build_ring_steps(ScheduleAllReduce* ar) {
     size_t chunk_bytes = (buf_bytes + (size_t)(chunks - 1)) / (size_t)chunks;
     ar->chunk_count    = chunks;
 
-    int num_steps = 2 * (n - 1);
-    ar->steps     = cml_calloc((size_t)num_steps, sizeof(AllReduceStep));
+    int num_steps = 2 * n * (n - 1);
+    ar->steps     = cml_calloc((size_t)(num_steps > 0 ? num_steps : 1), sizeof(AllReduceStep));
     if (!ar->steps)
         return -1;
 
     int s = 0;
     for (int r = 0; r < n - 1; ++r) {
         for (int rank = 0; rank < n; ++rank) {
-            int chunk_idx             = ((rank - r - 1 + n) % n);
-            ar->steps[s].src_rank     = rank;
-            ar->steps[s].dst_rank     = (rank + 1) % n;
-            ar->steps[s].chunk_offset = (size_t)chunk_idx * chunk_bytes;
-            ar->steps[s].chunk_bytes  = (chunk_idx == chunks - 1)
-                                            ? buf_bytes - (size_t)(chunks - 1) * chunk_bytes
-                                            : chunk_bytes;
-            ar->steps[s].is_reduce    = true;
+            int chunk_idx         = ((rank - r - 1 + n) % n);
+            ar->steps[s].src_rank = rank;
+            ar->steps[s].dst_rank = (rank + 1) % n;
+            ring_chunk(buf_bytes, chunk_bytes, chunk_idx, &ar->steps[s]);
+            ar->steps[s].is_reduce = true;
             ++s;
             if (s >= num_steps)
                 break;
@@ -61,14 +72,11 @@ static int build_ring_steps(ScheduleAllReduce* ar) {
     }
     for (int r = 0; r < n - 1 && s < num_steps; ++r) {
         for (int rank = 0; rank < n && s < num_steps; ++rank) {
-            int chunk_idx             = ((rank - r + n) % n);
-            ar->steps[s].src_rank     = rank;
-            ar->steps[s].dst_rank     = (rank + 1) % n;
-            ar->steps[s].chunk_offset = (size_t)chunk_idx * chunk_bytes;
-            ar->steps[s].chunk_bytes  = (chunk_idx == chunks - 1)
-                                            ? buf_bytes - (size_t)(chunks - 1) * chunk_bytes
-                                            : chunk_bytes;
-            ar->steps[s].is_reduce    = false;
+            int chunk_idx         = ((rank - r + n) % n);
+            ar->steps[s].src_rank = rank;
+            ar->steps[s].dst_rank = (rank + 1) % n;
+            ring_chunk(buf_bytes, chunk_bytes, chunk_idx, &ar->steps[s]);
+            ar->steps[s].is_reduce = false;
             ++s;
         }
     }
@@ -84,7 +92,7 @@ static int build_ring_steps(ScheduleAllReduce* ar) {
 static int build_flat_steps(ScheduleAllReduce* ar) {
     int n     = ar->num_devices;
     int ns    = 2 * (n - 1);
-    ar->steps = cml_calloc((size_t)ns, sizeof(AllReduceStep));
+    ar->steps = cml_calloc((size_t)(ns > 0 ? ns : 1), sizeof(AllReduceStep));
     if (!ar->steps)
         return -1;
     int s = 0;
@@ -157,7 +165,6 @@ static int build_tree_steps(ScheduleAllReduce* ar) {
  * @return (int)
  */
 static int build_recursive_halving_steps(ScheduleAllReduce* ar) {
-
     int n = ar->num_devices;
     if (n <= 0 || (n & (n - 1)) != 0)
         return build_ring_steps(ar);
@@ -291,21 +298,10 @@ int schedule_allreduce_run(ScheduleAllReduce* ar) {
     if (!ar || !ar->input || !ar->input->data)
         return -1;
     if (ar->num_devices <= 1)
-        return 0; /* nothing to reduce */
+        return 0;
 
-    /* Single-process simulation. This module has ONE physical buffer, so the
-     * `num_devices` logical replicas all hold the same `input`; an all-reduce
-     * over identical replicas has a closed form applied in place:
-     *   SUM  -> x * num_devices
-     *   PROD -> x ^ num_devices
-     *   MAX/MIN -> unchanged (reduce of equal values)
-     *
-     * The previous implementation set dst_ptr = src_ptr and did `x += x`,
-     * doubling the buffer regardless of device count (data corruption). A true
-     * cross-device reduce needs one buffer per device; that is out of scope for
-     * this single-process planner, whose real job is the cost model below. */
     if (ar->input->dtype != DTYPE_FLOAT32)
-        return 0; /* only f32 modeled */
+        return 0;
 
     float* buf = (float*)ar->input->data;
     size_t n   = ar->input->numel;
@@ -327,10 +323,7 @@ int schedule_allreduce_run(ScheduleAllReduce* ar) {
 }
 
 /**
- * Insert the all-reduce's communication into a schedule as SCHED_COPY items so
- * the schedule's kernel/byte accounting reflects the injected collective. Grows
- * items + dependencies + dep_counts together to keep cml_schedule_free (which
- * iterates dependencies[0..num_items)) consistent.
+ * Insert the all-reduce's communication into a schedule as SCHED_COPY items.
  * @param sched (CMLSchedule*)
  * @param ar (ScheduleAllReduce*)
  * @return (int)
@@ -364,13 +357,12 @@ int schedule_allreduce_inject(CMLSchedule* sched, ScheduleAllReduce* ar) {
     for (int s = 0; s < add; ++s) {
         CMLScheduleItem* item = (CMLScheduleItem*)cml_calloc(1, sizeof(CMLScheduleItem));
         if (!item)
-            return -1; /* prior appends stay consistent; caller frees sched */
+            return -1;
         item->type         = SCHED_COPY;
         item->memory_bytes = ar->steps[s].chunk_bytes;
         item->device_id    = (ar->steps[s].dst_rank >= 0 && ar->steps[s].dst_rank < ar->num_devices)
                                  ? ar->device_ids[ar->steps[s].dst_rank]
                                  : 0;
-        /* ops / inputs / outputs stay NULL - sched_item_free frees NULLs safely. */
 
         int idx           = sched->num_items;
         sched->items[idx] = item;

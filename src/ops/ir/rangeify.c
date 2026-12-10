@@ -169,8 +169,10 @@ static RangeProgram* rangeify_node(struct IRNode* node) {
         return NULL;
 
     int range_ids[8];
-    if (ndim > 8)
-        ndim = 8;
+    if (ndim > 8) {
+        range_program_free(prog);
+        return NULL;
+    }
 
     for (int d = 0; d < ndim; d++) {
         int rid = range_program_add_range(prog, 0, shape[d], 1, d);
@@ -286,7 +288,7 @@ static int rangeify_movement_strides(struct IRNode* node, int64_t* sstrides, int
     if (!in || in->ndim <= 0 || in->ndim > RG_MAXDIM)
         return 0;
     int ond = node->output_ndim;
-    if (ond <= 0 || ond > RG_MAXDIM)
+    if (ond <= 0 || ond > RG_MAXDIM || !node->output_shape || !in->shape)
         return 0;
 
     int64_t ics[RG_MAXDIM];
@@ -298,15 +300,15 @@ static int rangeify_movement_strides(struct IRNode* node, int64_t* sstrides, int
         int64_t ocs[RG_MAXDIM];
         contig_strides64(node->output_shape, ond, ocs);
         for (int d = 0; d < ond; d++)
-            sstrides[d] = ocs[d]; /* contiguous reshape: flat reinterpret */
+            sstrides[d] = ocs[d];
         return 1;
     }
     case UOP_EXPAND: {
-        int off = ond - in->ndim; /* numpy broadcasting aligns on the right */
+        int off = ond - in->ndim;
         for (int d = 0; d < ond; d++) {
             int id = d - off;
             if (id < 0)
-                sstrides[d] = 0; /* new leading dim: broadcast */
+                sstrides[d] = 0;
             else
                 sstrides[d] = (in->shape[id] == 1 && node->output_shape[d] > 1) ? 0 : ics[id];
         }
@@ -314,7 +316,7 @@ static int rangeify_movement_strides(struct IRNode* node, int64_t* sstrides, int
     }
     case UOP_PERMUTE: {
         PermuteParams* p = (PermuteParams*)node->params;
-        if (!p || p->num_dims != ond)
+        if (!p || p->num_dims != ond || !p->perm)
             return 0;
         for (int d = 0; d < ond; d++) {
             if (p->perm[d] < 0 || p->perm[d] >= in->ndim)
@@ -325,7 +327,7 @@ static int rangeify_movement_strides(struct IRNode* node, int64_t* sstrides, int
     }
     case UOP_FLIP: {
         FlipParams* p = (FlipParams*)node->params;
-        if (!p || p->dim < 0 || p->dim >= ond || p->dim >= in->ndim)
+        if (!p || in->ndim != ond || p->dim < 0 || p->dim >= ond)
             return 0;
         for (int d = 0; d < ond; d++)
             sstrides[d] = ics[d];
@@ -335,7 +337,7 @@ static int rangeify_movement_strides(struct IRNode* node, int64_t* sstrides, int
     }
     case UOP_SHRINK: {
         ShrinkParams* p = (ShrinkParams*)node->params;
-        if (!p || p->num_dims != ond)
+        if (!p || p->num_dims != ond || in->ndim != ond || !p->starts)
             return 0;
         for (int d = 0; d < ond; d++) {
             sstrides[d] = ics[d];
@@ -397,9 +399,7 @@ static int range_program_execute_gather(const RangeProgram* prog, const float* i
 }
 
 /**
- * Execute a constant PAD via a RANGE loop with a validity guard: coords inside
- * the original region gather the input, coords in the padding take the fill
- * value (the Invalid-poison pattern). Returns 1 if handled, 0 otherwise.
+ * Execute a constant PAD via a guarded RANGE loop; returns 1 if handled.
  * @param node (struct IRNode*)
  * @return (int)
  */
@@ -408,7 +408,8 @@ static int rangeify_exec_pad(struct IRNode* node) {
     Tensor* in   = node->inputs[0];
     Tensor* out  = node->output;
     int ond      = node->output_ndim;
-    if (!p || p->mode != PAD_CONSTANT || p->num_dims != ond || in->ndim != ond || ond > RG_MAXDIM)
+    if (!p || !p->pad_widths || p->mode != PAD_CONSTANT || p->num_dims != ond || in->ndim != ond ||
+        ond > RG_MAXDIM)
         return 0;
 
     int64_t ics[RG_MAXDIM];
@@ -468,7 +469,21 @@ int cml_rangeify_exec_movement(struct IRNode* node) {
     if (!rangeify_movement_strides(node, sstrides, &offset))
         return 0;
 
-    int ond            = node->output_ndim;
+    int ond          = node->output_ndim;
+    int64_t in_numel = 1, lo = offset, hi = offset;
+    for (int d = 0; d < in->ndim; d++)
+        in_numel *= in->shape[d];
+    for (int d = 0; d < ond; d++) {
+        if (node->output_shape[d] <= 0)
+            return 0;
+        int64_t span = (int64_t)(node->output_shape[d] - 1) * sstrides[d];
+        if (span < 0)
+            lo += span;
+        else
+            hi += span;
+    }
+    if (lo < 0 || hi >= in_numel)
+        return 0;
     RangeProgram* prog = range_program_create();
     if (!prog)
         return 0;
@@ -502,10 +517,14 @@ int cml_rangeify_exec_movement(struct IRNode* node) {
  * @return (int)
  */
 static int invert_movement_coord(struct IRNode* op, const int* oc, int* in_coord) {
-    Tensor* in    = op->inputs[0];
+    Tensor* in = (op && op->inputs) ? op->inputs[0] : NULL;
+    if (!in || !in->shape || !op->output_shape)
+        return 0;
     int ond       = op->output_ndim;
     const int* os = op->output_shape;
     int ind       = in->ndim;
+    if (ond <= 0 || ond > RG_MAXDIM || ind <= 0 || ind > RG_MAXDIM)
+        return 0;
 
     switch (op->type) {
     case UOP_RESHAPE: {
@@ -522,7 +541,7 @@ static int invert_movement_coord(struct IRNode* op, const int* oc, int* in_coord
     }
     case UOP_PERMUTE: {
         PermuteParams* p = (PermuteParams*)op->params;
-        if (!p || p->num_dims != ond)
+        if (!p || p->num_dims != ond || !p->perm)
             return 0;
         for (int d = 0; d < ond; d++) {
             if (p->perm[d] < 0 || p->perm[d] >= ind)
@@ -536,14 +555,14 @@ static int invert_movement_coord(struct IRNode* op, const int* oc, int* in_coord
         for (int d = 0; d < ond; d++) {
             int id = d - off;
             if (id < 0)
-                continue; /* broadcast leading dim: no input coord */
+                continue;
             in_coord[id] = (in->shape[id] == 1 && os[d] > 1) ? 0 : oc[d];
         }
         return 1;
     }
     case UOP_FLIP: {
         FlipParams* p = (FlipParams*)op->params;
-        if (!p || p->dim < 0 || p->dim >= ond || p->dim >= ind)
+        if (!p || ind != ond || p->dim < 0 || p->dim >= ond)
             return 0;
         for (int d = 0; d < ind; d++)
             in_coord[d] = oc[d];
@@ -552,7 +571,7 @@ static int invert_movement_coord(struct IRNode* op, const int* oc, int* in_coord
     }
     case UOP_SHRINK: {
         ShrinkParams* p = (ShrinkParams*)op->params;
-        if (!p || p->num_dims != ond)
+        if (!p || p->num_dims != ond || ind != ond || !p->starts)
             return 0;
         for (int d = 0; d < ond; d++)
             in_coord[d] = oc[d] + p->starts[d];
@@ -564,10 +583,7 @@ static int invert_movement_coord(struct IRNode* op, const int* oc, int* in_coord
 }
 
 /**
- * Per-element base offsets for a movement chain (chain[0] outermost, chain[nc-1]
- * closest to the contiguous base), computed by inverting each op's coordinate
- * map -- the ShapeTracker-free replacement for shape_tracker_offsets. Returns 1
- * on success. offsets must hold prod(out_shape) entries.
+ * Compute per-element base offsets for a movement chain by inverting each op's coordinate map.
  * @param chain (struct IRNode**)
  * @param nc (int)
  * @param base (struct Tensor*)
@@ -631,15 +647,13 @@ int cml_range_sum_collapse(int64_t start, int64_t end, RangeSummandKind kind, in
     int64_t n = end - start;
     switch (kind) {
     case RG_SUMMAND_CONST:
-        *out = n * arg; /* sum of a constant */
+        *out = n * arg;
         return 1;
     case RG_SUMMAND_LINEAR: {
-        /* sum_{i=start}^{end-1} i = n*(start+end-1)/2 */
         *out = n * (start + end - 1) / 2;
         return 1;
     }
     case RG_SUMMAND_GATE: {
-        /* count of i in [start,end) with arg <= i < arg2 */
         int64_t lo = start > arg ? start : arg;
         int64_t hi = end < arg2 ? end : arg2;
         *out       = hi > lo ? hi - lo : 0;

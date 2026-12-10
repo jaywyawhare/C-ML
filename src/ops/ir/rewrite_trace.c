@@ -5,14 +5,12 @@
 #include <stdio.h>
 #include <string.h>
 
-/* One recorded rule application. Strings are owned copies: emitted nodes and
- * rules can be freed or renamed after the match, so the trace cannot borrow. */
 typedef struct {
     char* rule;
     char* op;
     char* from;
     char* to;
-    int pass; /* index into g_passes */
+    int pass;
     double dur_us;
 } TraceEvent;
 
@@ -102,8 +100,6 @@ void cml_rewrite_trace_reset(void) {
     g_cur_pass = -1;
 }
 
-/* ── JSON export ── */
-
 typedef struct {
     char* buf;
     size_t len;
@@ -126,7 +122,7 @@ static void buf_ensure(Buf* b, size_t extra) {
 static void buf_puts(Buf* b, const char* s) {
     size_t n = strlen(s);
     buf_ensure(b, n);
-    if (!b->buf)
+    if (!b->buf || b->len + n + 1 > b->cap)
         return;
     memcpy(b->buf + b->len, s, n);
     b->len += n;
@@ -196,5 +192,5 @@ char* cml_rewrite_trace_export_json(void) {
         buf_puts(&b, "]}");
     }
     buf_puts(&b, "]}");
-    return b.buf; /* caller frees */
+    return b.buf;
 }

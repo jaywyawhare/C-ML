@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include "alloc/cml_allocator.h"
 
-#define OPT_MAX_LOCAL_MEM 49152 /* 48 KiB typical GPU shared memory */
+#define OPT_MAX_LOCAL_MEM 49152
 #define OPT_MAX_WORKGROUP 1024
 #define OPT_MAX_VEC_WIDTH 16
 
@@ -113,8 +113,6 @@ static CMLOptList* opt_list_clone(const CMLOptList* src) {
     return dst;
 }
 
-/* ── Axis helpers ── */
-
 /**
  * Append a new loop axis of the given extent; returns its index or -1.
  * @param prog (LinearProgram*)
@@ -149,8 +147,6 @@ static int prog_get_axis_extent(const LinearProgram* prog, int axis) {
     return prog->loop_axes[axis];
 }
 
-/* ── Individual transform implementations ── */
-
 /**
  * Tile `axis` into local/shared memory: split the axis and emit the alloc + barrier,
  * honouring NOLOCALS and the shared-memory budget.
@@ -160,7 +156,6 @@ static int prog_get_axis_extent(const LinearProgram* prog, int axis) {
  * @return (int)
  */
 static int apply_local(int axis, int amount, LinearProgram* prog) {
-    /* NOLOCALS suppresses all local/shared-memory tiling. */
     if (cml_flag_enabled(CML_FLAG_NOLOCALS))
         return -1;
     int extent = prog_get_axis_extent(prog, axis);
@@ -179,11 +174,11 @@ static int apply_local(int axis, int amount, LinearProgram* prog) {
         return -1;
     }
 
-    int outer_extent      = extent / amount;
-    prog->loop_axes[axis] = outer_extent;
-    int inner_axis        = prog_add_axis(prog, amount);
+    int outer_extent = extent / amount;
+    int inner_axis   = prog_add_axis(prog, amount);
     if (inner_axis < 0)
         return -1;
+    prog->loop_axes[axis] = outer_extent;
 
     LinearOp alloc_op;
     memset(&alloc_op, 0, sizeof(alloc_op));
@@ -232,11 +227,6 @@ static int apply_group(int axis, int amount, LinearProgram* prog) {
         return -1;
     }
 
-    prog->loop_axes[axis] = group_extent;
-    int local_axis        = prog_add_axis(prog, local_extent);
-    if (local_axis < 0)
-        return -1;
-
     int dim = -1;
     for (int d = 0; d < 3; d++) {
         if (prog->group_dims[d] == 1) {
@@ -248,6 +238,10 @@ static int apply_group(int axis, int amount, LinearProgram* prog) {
         LOG_WARNING("OPT_GROUP: all 3 workgroup dimensions already used");
         return -1;
     }
+
+    if (prog_add_axis(prog, local_extent) < 0)
+        return -1;
+    prog->loop_axes[axis] = group_extent;
     prog->group_dims[dim] = local_extent;
 
     LOG_DEBUG("OPT_GROUP: axis %d split %d -> group(%d) * local(%d), dim=%d", axis, extent,
@@ -276,14 +270,12 @@ static int apply_unroll(int axis, int amount, LinearProgram* prog) {
     int new_extent        = extent / amount;
     prog->loop_axes[axis] = new_extent;
 
-    /* Find all LOOPs on this axis and replicate the body. */
     int orig_num = prog->num_ops;
     for (int i = 0; i < orig_num; i++) {
         LinearOp* op = &prog->ops[i];
         if (op->kind == LINOP_LOOP && op->loop_axis == axis) {
             op->loop_extent = new_extent;
 
-            /* Find the matching ENDLOOP. */
             int end   = -1;
             int depth = 1;
             for (int j = i + 1; j < orig_num; j++) {
@@ -305,7 +297,6 @@ static int apply_unroll(int axis, int amount, LinearProgram* prog) {
             if (body_len <= 0)
                 break;
 
-            /* Emit (amount - 1) copies of the body after the original body. */
             for (int u = 1; u < amount; u++) {
                 for (int b = 0; b < body_len; b++) {
                     LinearOp copy = prog->ops[i + 1 + b];
@@ -382,7 +373,7 @@ static int apply_padto(int axis, int amount, LinearProgram* prog) {
 
     int padded = ((extent + amount - 1) / amount) * amount;
     if (padded == extent)
-        return 0; /* already aligned */
+        return 0;
 
     prog->loop_axes[axis] = padded;
 
@@ -414,8 +405,6 @@ static int apply_nolocals(LinearProgram* prog) {
     LOG_DEBUG("OPT_NOLOCALS: stripped local memory ops, %d ops remain", dst);
     return 0;
 }
-
-/* ── Public apply ── */
 
 /**
  * Apply each transform in `opts` to `prog` in order, aborting on the first failure.
@@ -459,8 +448,6 @@ int cml_opt_apply(CMLOptList* opts, struct LinearProgram* prog) {
     return 0;
 }
 
-/* ── Enumeration ── */
-
 /**
  * Enumerate candidate opt lists (baseline, per-axis single transforms, selected two-opt
  * pairs, and a NOLOCALS variant) up to max_combinations, for the autotuner to search.
@@ -481,10 +468,13 @@ int cml_opt_enumerate(struct LinearProgram* prog, CMLOptList*** out_lists, int* 
         return -1;
     int count = 0;
 
-    /* Empty opt list (baseline). */
-    lists[count++] = cml_opt_list_create();
+    lists[0] = cml_opt_list_create();
+    if (!lists[0]) {
+        cml_free(lists);
+        return -1;
+    }
+    count = 1;
 
-    /* Single-opt transforms for each axis. */
     for (int ax = 0; ax < prog->num_axes && count < cap; ax++) {
         int extent = prog->loop_axes[ax];
         if (extent <= 1)
@@ -495,7 +485,8 @@ int cml_opt_enumerate(struct LinearProgram* prog, CMLOptList*** out_lists, int* 
                 continue;
             CMLOptList* l = cml_opt_list_create();
             cml_opt_list_add(l, OPT_UNROLL, ax, UNROLL_FACTORS[ti]);
-            lists[count++] = l;
+            if (l)
+                lists[count++] = l;
         }
 
         for (int vi = 0; vi < NUM_VEC_WIDTHS && count < cap; vi++) {
@@ -503,7 +494,8 @@ int cml_opt_enumerate(struct LinearProgram* prog, CMLOptList*** out_lists, int* 
                 continue;
             CMLOptList* l = cml_opt_list_create();
             cml_opt_list_add(l, OPT_UPCAST, ax, VEC_WIDTHS[vi]);
-            lists[count++] = l;
+            if (l)
+                lists[count++] = l;
         }
 
         for (int ti = 0; ti < NUM_TILE_FACTORS && count < cap; ti++) {
@@ -513,7 +505,8 @@ int cml_opt_enumerate(struct LinearProgram* prog, CMLOptList*** out_lists, int* 
                 continue;
             CMLOptList* l = cml_opt_list_create();
             cml_opt_list_add(l, OPT_GROUP, ax, TILE_FACTORS[ti]);
-            lists[count++] = l;
+            if (l)
+                lists[count++] = l;
         }
 
         for (int ti = 0; ti < NUM_TILE_FACTORS && count < cap; ti++) {
@@ -524,27 +517,30 @@ int cml_opt_enumerate(struct LinearProgram* prog, CMLOptList*** out_lists, int* 
                 continue;
             CMLOptList* l = cml_opt_list_create();
             cml_opt_list_add(l, OPT_LOCAL, ax, TILE_FACTORS[ti]);
-            lists[count++] = l;
+            if (l)
+                lists[count++] = l;
         }
 
         for (int pi = 0; pi < NUM_PAD_MULTIPLES && count < cap; pi++) {
             if (extent % PAD_MULTIPLES[pi] == 0)
-                continue; /* already aligned */
+                continue;
             CMLOptList* l = cml_opt_list_create();
             cml_opt_list_add(l, OPT_PADTO, ax, PAD_MULTIPLES[pi]);
-            lists[count++] = l;
+            if (l)
+                lists[count++] = l;
         }
     }
 
-    /* Two-opt combinations: UPCAST + UNROLL, GROUP + UPCAST. */
     int single_end = count;
     for (int a = 1; a < single_end && count < cap; a++) {
         for (int b = a + 1; b < single_end && count < cap; b++) {
+            if (lists[a]->num_opts < 1 || lists[b]->num_opts < 1)
+                continue;
             CMLOpt* oa = &lists[a]->opts[0];
             CMLOpt* ob = &lists[b]->opts[0];
 
             if (oa->axis == ob->axis)
-                continue; /* same axis conflicts */
+                continue;
 
             bool good_pair = (oa->type == OPT_UPCAST && ob->type == OPT_UNROLL) ||
                              (oa->type == OPT_UNROLL && ob->type == OPT_UPCAST) ||
@@ -562,15 +558,16 @@ int cml_opt_enumerate(struct LinearProgram* prog, CMLOptList*** out_lists, int* 
             if (!l)
                 continue;
             cml_opt_list_add(l, ob->type, ob->axis, ob->amount);
-            lists[count++] = l;
+            if (l)
+                lists[count++] = l;
         }
     }
 
-    /* NOLOCALS variant. */
     if (count < cap) {
         CMLOptList* l = cml_opt_list_create();
         cml_opt_list_add(l, OPT_NOLOCALS, 0, 0);
-        lists[count++] = l;
+        if (l)
+            lists[count++] = l;
     }
 
     *out_lists = lists;

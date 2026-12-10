@@ -1,10 +1,3 @@
-/*
- * Internal IR structure definitions (for ops module only).
- * Exposes the internal structure of IRNode and CMLGraph for use
- * within the ops module. External code should use the opaque types
- * and accessor functions.
- */
-
 #ifndef CML_OPS_IR_INTERNAL_H
 #define CML_OPS_IR_INTERNAL_H
 
@@ -16,18 +9,18 @@
 
 typedef enum {
     FUSION_NONE = 0,
-    FUSION_FMA,               // MUL + ADD -> FMA
-    FUSION_NEG_ADD,           // NEG + ADD -> SUB
-    FUSION_EXP_LOG,           // EXP + LOG -> identity
-    FUSION_MUL_DIV,           // MUL + DIV -> identity (if same operand)
-    FUSION_SQRT_MUL,          // SQRT + MUL -> sqrt_mul
-    FUSION_EXP_RECIP,         // EXP + RECIP -> exp_recip
-    FUSION_CHAIN_ELEMENTWISE, // Multiple elementwise ops
-    FUSION_REDUCE_ELEMENTWISE // Reduction + elementwise
+    FUSION_FMA,
+    FUSION_NEG_ADD,
+    FUSION_EXP_LOG,
+    FUSION_MUL_DIV,
+    FUSION_SQRT_MUL,
+    FUSION_EXP_RECIP,
+    FUSION_CHAIN_ELEMENTWISE,
+    FUSION_REDUCE_ELEMENTWISE
 } FusionType;
 
 typedef struct FusedKernel {
-    struct IRNode** ops; // Operations in this fused kernel
+    struct IRNode** ops;
     int num_ops;
     int capacity;
     FusionType fusion_type;
@@ -35,22 +28,18 @@ typedef struct FusedKernel {
 } FusedKernel;
 
 typedef struct BroadcastInfo {
-    int* broadcast_dims; // Which dimensions need broadcasting
+    int* broadcast_dims;
     int num_broadcast_dims;
     size_t* broadcast_strides;
 } BroadcastInfo;
 
 struct IRNode {
     UOpType type;
-    char** input_names;
+    struct IRNode** input_nodes;
     int num_inputs;
-    char* output_name;
-    char* scope; /* "Sequential/Linear" module path; NULL unless VIZ is on */
-    /* Folded C call stack at the moment this node was built, root-first and
-     * ';'-separated, e.g. "main;training_example;module_forward;nn_linear_forward".
-     * A lazy graph has no stack to sample at execution time -- by then everything
-     * runs from one executor loop -- so the meaningful stack is the one that
-     * *created* the node. Captured only under FLAMEGRAPH; NULL otherwise. */
+    int scratch_idx;
+    uint64_t id;
+    char* scope;
     char* build_stack;
     void* params;
     struct IRNode* next;
@@ -58,37 +47,38 @@ struct IRNode {
     uint64_t hash;
     int ref_count;
 
-    Tensor** inputs; // Input tensors (lazy)
-    Tensor* output;  // Output tensor (lazy facade)
+    Tensor** inputs;
+    Tensor* output;
 
     int** input_shapes;
     int* input_ndims;
-    int* output_shape; // Computed from broadcasting rule
+    int* output_shape;
     int output_ndim;
-    /* For zero-input creation ops (FILL, CONST, RAND, ARANGE, EYE, ALLOC):
-     * dtype/device are set explicitly here since there are no input tensors to
-     * infer from.  Zero value = DTYPE_FLOAT32 / DEVICE_CPU (correct defaults). */
     DType output_dtype;
     DeviceType output_device;
     BroadcastInfo* broadcast;
 
     bool requires_grad;
-    bool needs_input_grad[8];     // Which inputs need gradients
-    struct IRNode* backward_node; // Backward pass node (lazy)
-    struct IRNode* forward_node;  // Forward pass node (for backward execution)
+    bool needs_input_grad[8];
+    struct IRNode* backward_node;
+    struct IRNode* forward_node;
     void* saved_for_backward;
 
     bool is_executed;
+    bool retire_ready;
+    bool grad_released;
+    bool grad_inert;
+    uint64_t edge_refs;
     void* execution_result;
 
-    bool is_used;  // For dead code elimination
-    bool is_fused; // For operation fusion
+    bool is_used;
+    bool is_fused;
     FusionType fusion_type;
     FusedKernel* fused_kernel;
-    int use_count; // Number of nodes using this output
+    int use_count;
     struct IRNode** users;
     int users_capacity;
-    int chain_id; // ID for chained callables
+    int chain_id;
 };
 
 void cml_ir_free_node_params(struct IRNode* node);
@@ -123,23 +113,45 @@ void cml_ir_set_output_shape(struct IRNode* node, int* shape, int ndim);
  */
 void cml_ir_adopt_detached(CMLGraph_t ir, Tensor* t);
 
+/**
+ * Retire executed, materialized nodes that no grad-requiring value can reach.
+ * @param ir (CMLGraph_t)
+ * @return (int)
+ */
+int cml_ir_retire_executed(CMLGraph_t ir);
+void cml_ir_hand_off_edge_refs(struct IRNode* from, struct IRNode* first, struct IRNode* last);
+void cml_ir_release_grad_graph(struct IRNode* root);
+
+/**
+ * Mark the calling thread as inside an executor, so a nested realization never retires nodes.
+ * @return (void)
+ */
+void cml_ir_exec_enter(void);
+
+/**
+ * Leave the executor scope entered by cml_ir_exec_enter.
+ * @return (void)
+ */
+void cml_ir_exec_leave(void);
+
 struct CMLGraph {
     IRTarget target;
-    struct IRNode* head; // Forward graph (lazy)
+    struct IRNode* head;
     struct IRNode* tail;
-    struct IRNode* last_result;   // Last node from cml_ir_add_uop (may be interned)
-    struct IRNode* backward_head; // Backward graph (lazy)
+    struct IRNode* last_result;
+    struct IRNode* backward_head;
     int node_count;
-    int name_seq; // next "t%d" suffix; node_count shrinks when nodes fuse, so it cannot name them
+    uint64_t node_seq;
 
     bool is_executed;
     bool is_optimized;
-    bool is_view; // cml_ir_view copy: node outputs are borrowed, never released
+    bool is_view;
+    bool retain_executed;
+    int retire_watermark;
     Tensor** execution_results;
     int execution_results_count;
     int execution_results_capacity;
 
-    char** tensor_names;
     int tensor_count;
     int tensor_capacity;
     Tensor** tensor_refs;
@@ -148,23 +160,13 @@ struct CMLGraph {
 
     bool is_decomposed;
 
-    /* Set once cml_ir_grad has emitted VJP nodes into this context. A
-     * re-decompose over forward+backward nodes corrupts references (see the
-     * note at the end of autodiff.c), so a second grad pass (double-backward)
-     * lowers only nodes appended after decomposed_frontier. */
     bool has_backward_nodes;
     struct IRNode* decomposed_frontier;
 
-    /* Values that received a lazy grad from a grad pass of THIS context.
-     * Double-backward uses it to zero stale differentiable grads that a
-     * later pass never reached (see autodiff.c). */
     Tensor** grad_publish_log;
     int grad_publish_count;
     int grad_publish_cap;
 
-    /* Outputs of nodes the elementwise fuser folded away. The graph keeps owning them
-     * exactly like node outputs: teardown frees them, and tensor_free unlinks one a
-     * user releases first (cml_ir_forget_tensor). */
     Tensor** detached_outputs;
     int detached_count;
     int detached_cap;
@@ -172,7 +174,6 @@ struct CMLGraph {
     CMLInternTable* intern_table;
 };
 
-/* FNV-1a, shared by the graph hash and the node intern table. */
 #define CML_FNV_OFFSET_BASIS 0xcbf29ce484222325ULL
 #define CML_FNV_PRIME 0x100000001b3ULL
 
@@ -187,9 +188,7 @@ uint64_t cml_fnv1a_bytes(uint64_t hash, const void* data, size_t len);
 uint64_t cml_ir_graph_hash(CMLGraph_t ir);
 
 /**
- * Collect the output data pointers of `ir`'s forward nodes into `ptrs` (at most
- * `max`), one slot per node, NULL where a node has no realized output. Returns
- * how many slots were written -- the tensor binding a trace replay expects.
+ * Write the output data pointers of ir's forward nodes into ptrs; return the slot count.
  * @param ir (CMLGraph_t)
  * @param ptrs (void**)
  * @param max (int)
@@ -197,19 +196,62 @@ uint64_t cml_ir_graph_hash(CMLGraph_t ir);
  */
 int cml_ir_output_slots(CMLGraph_t ir, void** ptrs, int max);
 
-/* Graph-editing primitives shared by the IR rewrite passes (pattern matcher,
- * tree automaton, tensor-core opt, peephole optimizer). */
-struct IRNode* cml_ir_find_by_output(CMLGraph_t ir, const char* output_name);
 void cml_ir_unlink_node(CMLGraph_t ir, struct IRNode* node);
 
 /**
- * Repoint every input reference to `old_name` at `new_name`.
+ * Producer of @p node's input @p i, or NULL when that input comes from outside the graph.
+ * @param node (const struct IRNode*)
+ * @param i (int)
+ * @return (struct IRNode*)
+ */
+struct IRNode* cml_ir_producer(const struct IRNode* node, int i);
+
+/**
+ * True when input @p i of @p a and input @p j of @p b read the same value: the same producer, or
+ * the same tensor from outside the graph.
+ * @param a (const struct IRNode*)
+ * @param i (int)
+ * @param b (const struct IRNode*)
+ * @param j (int)
+ * @return (bool)
+ */
+bool cml_ir_same_input(const struct IRNode* a, int i, const struct IRNode* b, int j);
+
+/**
+ * Next unused node id of @p ir.
  * @param ir (CMLGraph_t)
- * @param old_name (const char*)
- * @param new_name (const char*)
+ * @return (uint64_t)
+ */
+uint64_t cml_ir_next_node_id(CMLGraph_t ir);
+
+/**
+ * Format @p node's display name ("t<id>") into @p buf.
+ * @param node (const struct IRNode*)
+ * @param buf (char*)
+ * @param size (size_t)
+ * @return (const char*)
+ */
+const char* cml_ir_node_label(const struct IRNode* node, char* buf, size_t size);
+
+/**
+ * Format the display name of @p node's input @p i into @p buf: its producer's name, "in<uid>" for
+ * a tensor from outside the graph, or "null".
+ * @param node (const struct IRNode*)
+ * @param i (int)
+ * @param buf (char*)
+ * @param size (size_t)
+ * @return (const char*)
+ */
+const char* cml_ir_input_label(const struct IRNode* node, int i, char* buf, size_t size);
+
+/**
+ * Repoint every input edge on @p old_node at @p new_node (NULL drops the edges).
+ * @param ir (CMLGraph_t)
+ * @param old_node (const struct IRNode*)
+ * @param new_node (struct IRNode*)
  * @return (void)
  */
-void cml_ir_replace_refs(CMLGraph_t ir, const char* old_name, const char* new_name);
+void cml_ir_replace_refs(CMLGraph_t ir, const struct IRNode* old_node, struct IRNode* new_node);
 
 /**
  * Splice `new_node` in just before `before`, or at the tail when `before` is
@@ -222,11 +264,7 @@ void cml_ir_replace_refs(CMLGraph_t ir, const char* old_name, const char* new_na
 void cml_ir_insert_before(CMLGraph_t ir, struct IRNode* new_node, struct IRNode* before);
 
 /**
- * Module scope tracking for the graph view. Without it graph.json is a flat
- * list of primitives -- after decomposition a real model is thousands of nodes
- * and no one can find anything. module_forward pushes/pops around every layer,
- * so nesting (Sequential/Linear) falls out for free. Only records under VIZ:
- * outside the dashboard the strdup per node is pure overhead.
+ * Push a module scope name for the graph view (recorded only under VIZ).
  * @param name (const char*)
  * @return (void)
  */
@@ -246,19 +284,11 @@ const char* cml_ir_scope_current(void);
  */
 void cml_lanes_of(const Tensor* t, int dim, size_t* outer, size_t* count, size_t* inner);
 
-/* The permutation the SORT/TOPK forward uses for one lane: `ord[0..k)` holds the
- * source positions in output order. Exposed so the backward scatters through the
- * *same* ordering the forward produced rather than a second implementation of
- * it (tie-breaking included). */
 void cml_lane_order(const void* src, DType dt, size_t base, size_t inner, size_t cnt, size_t k,
                     bool desc, size_t* ord);
 
 /**
- * Element of `in` read by flat output index `i` of a strided slice, addressed
- * through `layout` (normally `in` itself, which may be a view: its data points
- * at the base buffer, so its strides and storage_offset apply; or a contiguous
- * buffer of in's shape, such as its gradient). Returns false when the element
- * falls outside `in`. Shared by both forward kernels and the backward.
+ * Map flat output index i of a strided slice to its source offset in in; false if out of bounds.
  * @param in (const Tensor*)
  * @param layout (const Tensor*)
  * @param out (const Tensor*)
@@ -274,4 +304,4 @@ const char* uop_type_to_string(UOpType type);
 void free_fused_kernel(FusedKernel* kernel);
 int cpu_execute_node(struct IRNode* node);
 
-#endif // CML_OPS_IR_INTERNAL_H
+#endif

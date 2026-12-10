@@ -100,6 +100,8 @@ static void transition_grow(CMLAutomaton* aut);
 static void transition_insert(CMLAutomaton* aut, uint64_t key, int result_state) {
     if (aut->num_transitions * 2 >= aut->table_capacity)
         transition_grow(aut);
+    if (aut->table_capacity == 0 || !aut->transitions)
+        return;
 
     uint64_t idx = key % (uint64_t)aut->table_capacity;
     for (int probe = 0; probe < aut->table_capacity; probe++) {
@@ -128,7 +130,10 @@ static void transition_grow(CMLAutomaton* aut) {
     CMLTransition* old = aut->transitions;
 
     int new_cap          = old_cap < 16 ? 16 : old_cap * 2;
-    aut->transitions     = cml_calloc((size_t)new_cap, sizeof(CMLTransition));
+    CMLTransition* fresh = cml_calloc((size_t)new_cap, sizeof(CMLTransition));
+    if (!fresh)
+        return;
+    aut->transitions     = fresh;
     aut->table_capacity  = new_cap;
     aut->num_transitions = 0;
 
@@ -182,16 +187,16 @@ static void state_add_rule(CMLAutomaton* aut, int state_id, int rule_idx) {
             return;
     }
 
-    s->matched_rules = cml_realloc(s->matched_rules, (size_t)(s->num_matched + 1) * sizeof(int));
+    int* grown = cml_realloc(s->matched_rules, (size_t)(s->num_matched + 1) * sizeof(int));
+    if (!grown)
+        return;
+    s->matched_rules                 = grown;
     s->matched_rules[s->num_matched] = rule_idx;
     s->num_matched++;
 }
 
 /**
- * Build a state for a pattern subtree. Returns the state id that the
- * subtree transitions into. For CML_PAT_OP nodes this creates transitions
- * from child states to a new state; CML_PAT_ANY and CML_PAT_CAPTURE both
- * map to the wildcard state.
+ * Compile a pattern subtree into automaton states and return its state id.
  * @param aut (CMLAutomaton*)
  * @param pat (const CMLPatternNode*)
  * @param rule_idx (int)
@@ -209,6 +214,8 @@ static int compile_pattern_node(CMLAutomaton* aut, const CMLPatternNode* pat, in
         return aut->wildcard_state;
 
     case CML_PAT_OP: {
+        if (pat->num_inputs < 0 || pat->num_inputs > AUTOMATON_MAX_ARITY)
+            return AUTOMATON_DEAD_STATE;
         int child_states[AUTOMATON_MAX_ARITY];
         for (int i = 0; i < pat->num_inputs; i++) {
             child_states[i] = compile_pattern_node(aut, pat->inputs[i], rule_idx, false);
@@ -238,17 +245,6 @@ static int compile_pattern_node(CMLAutomaton* aut, const CMLPatternNode* pat, in
     }
 }
 
-/*
- * For patterns containing wildcards, we need to expand transitions so that
- * the wildcard state matches any actual child state. This generates
- * additional transitions for every (op, child-state-combo) that could arise
- * when wildcard positions are filled by concrete states.
- *
- * We iterate over all patterns and for each OP-node whose children include
- * a wildcard, we insert a transition for every currently-known concrete
- * state at that child position. This is repeated until no new transitions
- * are added (fixpoint).
- */
 typedef struct {
     int op_type;
     int arity;
@@ -283,12 +279,6 @@ static void expand_wildcard_transitions(CMLAutomaton* aut, PendingWildcard* pend
             if (!has_wildcard)
                 continue;
 
-            /* Enumerate all concrete states to substitute for wildcards.
-             * For simplicity we try each concrete state in each wildcard
-             * position independently (not full cartesian product -- that
-             * would be exponential). For the patterns in this codebase
-             * (arity <= 2, usually only leaves are wildcards) this is
-             * sufficient. */
             for (int c = 0; c < pw->arity; c++) {
                 if (pw->child_pattern_states[c] != aut->wildcard_state)
                     continue;
@@ -333,15 +323,15 @@ CMLAutomaton* cml_automaton_compile(CMLRewriteRegistry* registry) {
     aut->num_transitions = 0;
     aut->table_capacity  = 0;
 
-    /* State 0 = dead, state 1 = wildcard */
-    automaton_add_state(aut); /* dead */
-    automaton_add_state(aut); /* wildcard */
+    automaton_add_state(aut);
+    automaton_add_state(aut);
     aut->wildcard_state = AUTOMATON_WILDCARD_STATE;
 
-    /* Allocate pending wildcard records for expansion pass */
     int pending_cap          = registry->num_rules * AUTOMATON_MAX_ARITY;
     PendingWildcard* pending = cml_calloc((size_t)pending_cap, sizeof(PendingWildcard));
     int num_pending          = 0;
+    if (!pending)
+        pending_cap = 0;
 
     for (int r = 0; r < registry->num_rules; r++) {
         CMLRewriteRule* rule = &registry->rules[r];
@@ -351,8 +341,8 @@ CMLAutomaton* cml_automaton_compile(CMLRewriteRegistry* registry) {
         int root_state = compile_pattern_node(aut, rule->pattern, r, true);
         (void)root_state;
 
-        /* Record wildcard positions for root-level OP patterns */
-        if (rule->pattern->kind == CML_PAT_OP && num_pending < pending_cap) {
+        if (rule->pattern->kind == CML_PAT_OP && num_pending < pending_cap &&
+            rule->pattern->num_inputs >= 0 && rule->pattern->num_inputs <= AUTOMATON_MAX_ARITY) {
             PendingWildcard* pw = &pending[num_pending];
             pw->op_type         = (int)rule->pattern->op_type;
             pw->arity           = rule->pattern->num_inputs;
@@ -389,10 +379,7 @@ void cml_automaton_free(CMLAutomaton* automaton) {
 }
 
 /**
- * Compute the automaton state for a single IR node given its children's
- * states. Tries the exact (op, child_states) key first. If that misses
- * and some children have the wildcard state, falls back to wildcard
- * expansion by trying the wildcard state in each child position.
+ * Compute a node's automaton state from its children's states, with wildcard fallback.
  * @param aut (const CMLAutomaton*)
  * @param node (struct IRNode*)
  * @param child_states (const int*)
@@ -406,11 +393,9 @@ static int compute_node_state(const CMLAutomaton* aut, struct IRNode* node, cons
     if (state != AUTOMATON_DEAD_STATE)
         return state;
 
-    /* Try with wildcard in each position as fallback */
     int trial[AUTOMATON_MAX_ARITY];
     memcpy(trial, child_states, (size_t)arity * sizeof(int));
 
-    /* Single-wildcard fallback per position */
     for (int i = 0; i < arity; i++) {
         int saved = trial[i];
         trial[i]  = AUTOMATON_WILDCARD_STATE;
@@ -421,7 +406,6 @@ static int compute_node_state(const CMLAutomaton* aut, struct IRNode* node, cons
         trial[i] = saved;
     }
 
-    /* All-wildcard fallback */
     for (int i = 0; i < arity; i++)
         trial[i] = AUTOMATON_WILDCARD_STATE;
     key = transition_key((int)node->type, trial, arity);
@@ -445,7 +429,6 @@ int cml_automaton_rewrite(CMLAutomaton* automaton, struct CMLGraph* graph) {
     int total_rewrites = 0;
 
     for (int iter = 0; iter < max_iter; iter++) {
-        /* Phase 1: topological order (children before parents) */
         int cap              = graph->node_count > 0 ? graph->node_count : 16;
         struct IRNode** topo = cml_malloc((size_t)cap * sizeof(struct IRNode*));
         int* node_states     = cml_calloc((size_t)cap, sizeof(int));
@@ -460,9 +443,13 @@ int cml_automaton_rewrite(CMLAutomaton* automaton, struct CMLGraph* graph) {
         while (n) {
             if (topo_count >= cap) {
                 cap *= 2;
-                topo        = cml_realloc(topo, (size_t)cap * sizeof(struct IRNode*));
-                node_states = cml_realloc(node_states, (size_t)cap * sizeof(int));
-                if (!topo || !node_states) {
+                struct IRNode** nt = cml_realloc(topo, (size_t)cap * sizeof(struct IRNode*));
+                if (nt)
+                    topo = nt;
+                int* ns = nt ? cml_realloc(node_states, (size_t)cap * sizeof(int)) : NULL;
+                if (ns)
+                    node_states = ns;
+                if (!nt || !ns) {
                     cml_free(topo);
                     cml_free(node_states);
                     return -1;
@@ -474,10 +461,6 @@ int cml_automaton_rewrite(CMLAutomaton* automaton, struct CMLGraph* graph) {
             n = n->next;
         }
 
-        /* Phase 2: bottom-up state assignment.
-         * The graph is stored in topological order (producers before
-         * consumers) due to the way the IR builder appends nodes, so
-         * iterating forward assigns children before parents. */
         for (int i = 0; i < topo_count; i++) {
             struct IRNode* node                   = topo[i];
             int child_states[AUTOMATON_MAX_ARITY] = {0};
@@ -485,13 +468,10 @@ int cml_automaton_rewrite(CMLAutomaton* automaton, struct CMLGraph* graph) {
                 node->num_inputs < AUTOMATON_MAX_ARITY ? node->num_inputs : AUTOMATON_MAX_ARITY;
 
             for (int c = 0; c < arity; c++) {
-                if (!node->input_names[c])
-                    continue;
-                struct IRNode* producer = cml_ir_find_by_output(graph, node->input_names[c]);
+                struct IRNode* producer = cml_ir_producer(node, c);
                 if (!producer)
                     continue;
 
-                /* Find producer's index to get its state */
                 for (int j = 0; j < topo_count; j++) {
                     if (topo[j] == producer) {
                         child_states[c] = node_states[j];
@@ -503,7 +483,6 @@ int cml_automaton_rewrite(CMLAutomaton* automaton, struct CMLGraph* graph) {
             node_states[i] = compute_node_state(automaton, node, child_states, arity);
         }
 
-        /* Phase 3: apply rewrites for accepting states */
         int rewrites_this_pass = 0;
 
         for (int i = 0; i < topo_count; i++) {

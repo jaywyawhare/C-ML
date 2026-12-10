@@ -35,7 +35,7 @@ static int build_dependency_graph(CMLGraph_t ir) {
     node = ir->head;
     while (node) {
         for (int i = 0; i < node->num_inputs; i++) {
-            struct IRNode* producer = cml_ir_find_by_output(ir, node->input_names[i]);
+            struct IRNode* producer = cml_ir_producer(node, i);
             if (producer) {
                 if (producer->use_count >= producer->users_capacity) {
                     int new_capacity =
@@ -90,10 +90,6 @@ static void mark_reachable_nodes(CMLGraph_t ir) {
         ir->tail->is_used  = true;
     }
 
-    /* Additional roots: nodes whose output escaped the graph (pinned /
-     * externally referenced by a caller). Rooting only at the tail declares
-     * the producer of any intermediate tensor handed to the user dead in
-     * multi-output graphs - its "dead" node was holding live data. */
     node = ir->head;
     while (node) {
         if (!node->is_used && node->output && node->output->external_refs > 0) {
@@ -124,7 +120,7 @@ static void mark_reachable_nodes(CMLGraph_t ir) {
         struct IRNode* current = stack[--stack_top];
 
         for (int i = 0; i < current->num_inputs; i++) {
-            struct IRNode* producer = cml_ir_find_by_output(ir, current->input_names[i]);
+            struct IRNode* producer = cml_ir_producer(current, i);
             if (producer && !producer->is_used) {
                 producer->is_used = true;
                 if (stack_top >= stack_capacity) {
@@ -132,9 +128,11 @@ static void mark_reachable_nodes(CMLGraph_t ir) {
                     struct IRNode** new_stack =
                         cml_realloc(stack, (size_t)new_capacity * sizeof(struct IRNode*));
                     if (!new_stack) {
-                        LOG_ERROR("Failed to grow DCE stack; node will be kept as used");
-                        producer->is_used = true;
-                        continue;
+                        LOG_ERROR("Failed to grow DCE stack; marking all nodes as used");
+                        cml_free(stack);
+                        for (node = ir->head; node; node = node->next)
+                            node->is_used = true;
+                        return;
                     }
                     stack          = new_stack;
                     stack_capacity = new_capacity;
@@ -193,14 +191,12 @@ static int remove_dead_nodes(CMLGraph_t ir) {
  * @return (bool)
  */
 static bool node_uses_output(struct IRNode* node1, struct IRNode* node2) {
-    if (!node1 || !node2 || !node1->output_name)
+    if (!node1 || !node2)
         return false;
 
-    for (int i = 0; i < node2->num_inputs; i++) {
-        if (node2->input_names[i] && strcmp(node2->input_names[i], node1->output_name) == 0) {
+    for (int i = 0; i < node2->num_inputs; i++)
+        if (cml_ir_producer(node2, i) == node1)
             return true;
-        }
-    }
     return false;
 }
 
@@ -220,53 +216,40 @@ static bool can_fuse_operations(struct IRNode* node1, struct IRNode* node2,
     if (!node_uses_output(node1, node2))
         return false;
 
-    // Pattern 1: MUL + ADD -> FMA (Fused Multiply-Add)
     if (node1->type == UOP_MUL && node2->type == UOP_ADD) {
         *fusion_type = FUSION_FMA;
         return true;
     }
 
-    // Pattern 2: NEG + ADD -> SUB
     if (node1->type == UOP_NEG && node2->type == UOP_ADD) {
         *fusion_type = FUSION_NEG_ADD;
         return true;
     }
 
-    // Pattern 3: EXP + LOG -> identity (if same input)
     if (node1->type == UOP_EXP && node2->type == UOP_LOG) {
         *fusion_type = FUSION_EXP_LOG;
         return true;
     }
 
-    // Pattern 4: MUL + DIV -> identity (if same operand)
     if (node1->type == UOP_MUL && node2->type == UOP_DIV) {
-        // Check if dividing by same operand
         if (node1->num_inputs >= 1 && node2->num_inputs >= 2) {
-            // If MUL(a, b) and DIV(mul_result, a) or DIV(mul_result, b)
-            if ((node2->input_names[1] && node1->input_names[0] &&
-                 strcmp(node2->input_names[1], node1->input_names[0]) == 0) ||
-                (node2->input_names[1] && node1->input_names[1] &&
-                 strcmp(node2->input_names[1], node1->input_names[1]) == 0)) {
+            if (cml_ir_same_input(node2, 1, node1, 0) || cml_ir_same_input(node2, 1, node1, 1)) {
                 *fusion_type = FUSION_MUL_DIV;
                 return true;
             }
         }
     }
 
-    // Pattern 5: SQRT + MUL -> sqrt_mul
     if (node1->type == UOP_SQRT && node2->type == UOP_MUL) {
         *fusion_type = FUSION_SQRT_MUL;
         return true;
     }
 
-    // Pattern 6: EXP + RECIP -> exp_recip
     if (node1->type == UOP_EXP && node2->type == UOP_RECIP) {
         *fusion_type = FUSION_EXP_RECIP;
         return true;
     }
 
-    // Pattern 7: Elementwise chain (multiple elementwise ops in sequence)
-    // Check if both are elementwise and can be chained
     bool node1_is_elementwise =
         (node1->type == UOP_ADD || node1->type == UOP_SUB || node1->type == UOP_MUL ||
          node1->type == UOP_DIV || node1->type == UOP_EXP || node1->type == UOP_LOG ||
@@ -279,29 +262,24 @@ static bool can_fuse_operations(struct IRNode* node1, struct IRNode* node2,
          node2->type == UOP_ABS);
 
     if (node1_is_elementwise && node2_is_elementwise) {
-        // Check if node2 only uses node1's output (single consumer)
         if (node1->use_count == 1) {
             *fusion_type = FUSION_CHAIN_ELEMENTWISE;
             return true;
         }
     }
 
-    // Pattern 8: ADD + MUL -> can be fused for better cache locality
     if (node1->type == UOP_ADD && node2->type == UOP_MUL) {
-        // If ADD result is only used by MUL, can fuse
         if (node1->use_count == 1) {
             *fusion_type = FUSION_CHAIN_ELEMENTWISE;
             return true;
         }
     }
 
-    // Pattern 9: NEG + EXP -> exp(-x) (common in sigmoid/softmax)
     if (node1->type == UOP_NEG && node2->type == UOP_EXP) {
         *fusion_type = FUSION_CHAIN_ELEMENTWISE;
         return true;
     }
 
-    // Pattern 10: LOG + MUL -> log(x) * y (common in loss functions)
     if (node1->type == UOP_LOG && node2->type == UOP_MUL) {
         if (node1->use_count == 1) {
             *fusion_type = FUSION_CHAIN_ELEMENTWISE;
@@ -309,7 +287,6 @@ static bool can_fuse_operations(struct IRNode* node1, struct IRNode* node2,
         }
     }
 
-    // Pattern 11: Reduction + elementwise (e.g., SUM + DIV for mean)
     bool node1_is_reduction =
         (node1->type == UOP_SUM || node1->type == UOP_MEAN || node1->type == UOP_MAX_REDUCE);
     if (node1_is_reduction && node2_is_elementwise) {
@@ -360,8 +337,7 @@ static FusedKernel* create_fused_kernel(struct IRNode** ops, int num_ops, Fusion
 void free_fused_kernel(FusedKernel* kernel) {
     if (!kernel)
         return;
-    // CRITICAL: Clear fused_kernel pointers on all nodes in this kernel
-    // to prevent dangling pointers after this kernel is freed
+
     if (kernel->ops) {
         for (int i = 0; i < kernel->num_ops; i++) {
             if (kernel->ops[i]) {
@@ -374,22 +350,19 @@ void free_fused_kernel(FusedKernel* kernel) {
 }
 
 /**
- * Return the consumer input name that is not the producer's output (the other operand).
+ * True when @p consumer has an input not produced by @p producer (the other operand).
  * @param producer (struct IRNode*)
  * @param consumer (struct IRNode*)
- * @return (char*)
+ * @return (bool)
  */
-static char* find_other_input(struct IRNode* producer, struct IRNode* consumer) {
-    if (!producer || !consumer || !producer->output_name)
-        return NULL;
+static bool has_other_input(struct IRNode* producer, struct IRNode* consumer) {
+    if (!producer || !consumer || !consumer->input_nodes)
+        return false;
 
-    for (int i = 0; i < consumer->num_inputs; i++) {
-        if (consumer->input_names[i] &&
-            strcmp(consumer->input_names[i], producer->output_name) != 0) {
-            return consumer->input_names[i];
-        }
-    }
-    return NULL;
+    for (int i = 0; i < consumer->num_inputs; i++)
+        if (cml_ir_producer(consumer, i) != producer)
+            return true;
+    return false;
 }
 
 /**
@@ -423,10 +396,7 @@ static int apply_fusion(struct IRNode* node1, struct IRNode* node2, FusionType f
     case FUSION_NONE:
         break;
     case FUSION_FMA: {
-        // MUL + ADD -> FMA: a * b + c
-        char* other_input = find_other_input(node1, node2);
-        if (other_input && node1->num_inputs >= 2) {
-
+        if (has_other_input(node1, node2) && node1->num_inputs >= 2) {
             struct IRNode* ops[] = {node1, node2};
             FusedKernel* kernel  = create_fused_kernel(ops, 2, FUSION_FMA);
             if (kernel) {
@@ -437,30 +407,30 @@ static int apply_fusion(struct IRNode* node1, struct IRNode* node2, FusionType f
     }
 
     case FUSION_NEG_ADD: {
-        // NEG + ADD -> SUB: -a + b -> b - a
-        char* other_input = find_other_input(node1, node2);
-        if (other_input && node1->num_inputs >= 1) {
-            // Transform ADD to SUB
-            node2->type = UOP_SUB;
-            // Swap inputs
-            if (node2->input_names[0] && node1->output_name &&
-                strcmp(node2->input_names[0], node1->output_name) == 0) {
-                cml_free(node2->input_names[0]);
-                node2->input_names[0] = cml_malloc(32);
-                if (node2->input_names[0]) {
-                    strncpy(node2->input_names[0], other_input, 31);
-                    node2->input_names[0][31] = '\0';
-                }
-
-                if (node2->num_inputs >= 2) {
-                    cml_free(node2->input_names[1]);
-                    node2->input_names[1] = cml_malloc(32);
-                    if (node2->input_names[1] && node1->input_names[0]) {
-                        strncpy(node2->input_names[1], node1->input_names[0], 31);
-                        node2->input_names[1][31] = '\0';
-                    }
-                }
+        if (has_other_input(node1, node2) && node1->num_inputs >= 1 && node2->num_inputs == 2 &&
+            node1->input_nodes) {
+            int pos   = cml_ir_producer(node2, 0) == node1 ? 0 : 1;
+            int other = 1 - pos;
+            if (node2->inputs && !(node1->inputs && node1->inputs[0]))
+                break;
+            struct IRNode* new_lhs = cml_ir_producer(node2, other);
+            node2->input_nodes[1]  = cml_ir_producer(node1, 0);
+            node2->input_nodes[0]  = new_lhs;
+            node2->edge_refs       = 0;
+            if (node2->inputs) {
+                Tensor* lhs      = node2->inputs[other];
+                node2->inputs[0] = lhs;
+                node2->inputs[1] = node1->inputs[0];
             }
+            if (pos == 0 && node2->input_shapes && node2->input_ndims) {
+                int* sh                = node2->input_shapes[0];
+                node2->input_shapes[0] = node2->input_shapes[1];
+                node2->input_shapes[1] = sh;
+                int nd                 = node2->input_ndims[0];
+                node2->input_ndims[0]  = node2->input_ndims[1];
+                node2->input_ndims[1]  = nd;
+            }
+            node2->type          = UOP_SUB;
             struct IRNode* ops[] = {node1, node2};
             FusedKernel* kernel  = create_fused_kernel(ops, 2, FUSION_NEG_ADD);
             if (kernel) {
@@ -628,7 +598,7 @@ static int fuse_operations(CMLGraph_t ir) {
                 if (apply_fusion(node, user, fusion_type) == 0) {
                     fused++;
                 }
-                break; // Only fuse with first matching user
+                break;
             }
         }
 
@@ -648,8 +618,6 @@ static int reorder_for_cache_locality(CMLGraph_t ir) {
     if (!ir || ir->node_count <= 0)
         return -1;
 
-    /* Walk the linked list to get the real count - earlier passes
-       (CSE, DCE, fusion) can leave ir->node_count stale. */
     int actual_count = 0;
     for (struct IRNode* n = ir->head; n; n = n->next)
         actual_count++;
@@ -679,8 +647,7 @@ static int reorder_for_cache_locality(CMLGraph_t ir) {
     for (int i = 0; i < ir->node_count; i++) {
         in_degree[i] = 0;
         for (int j = 0; j < all_nodes[i]->num_inputs; j++) {
-            struct IRNode* producer = cml_ir_find_by_output(ir, all_nodes[i]->input_names[j]);
-            if (producer) {
+            if (cml_ir_producer(all_nodes[i], j)) {
                 in_degree[i]++;
             }
         }
@@ -719,8 +686,7 @@ static int reorder_for_cache_locality(CMLGraph_t ir) {
         for (int i = 0; i < ir->node_count; i++) {
             if (in_degree[i] > 0) {
                 for (int j = 0; j < all_nodes[i]->num_inputs; j++) {
-                    if (all_nodes[i]->input_names[j] && current->output_name &&
-                        strcmp(all_nodes[i]->input_names[j], current->output_name) == 0) {
+                    if (cml_ir_producer(all_nodes[i], j) == current) {
                         in_degree[i]--;
                         if (in_degree[i] == 0) {
                             queue[queue_back++] = all_nodes[i];
@@ -742,7 +708,6 @@ static int reorder_for_cache_locality(CMLGraph_t ir) {
     } else {
         LOG_WARNING("Topological sort incomplete: %d/%d nodes sorted (possible cycle?)",
                     sorted_count, ir->node_count);
-        // Don't reorder if sort failed
         cml_free(in_degree);
         cml_free(all_nodes);
         cml_free(queue);
@@ -784,8 +749,6 @@ int cml_ir_optimize(CMLGraph_t ir) {
         return -1;
     }
 
-    /* NOOPT keeps the structural passes above (needed for correct execution) but
-     * skips the optimizing transforms: rewrite rules, fusion, and reordering. */
     if (cml_flag_enabled(CML_FLAG_NOOPT)) {
         LOG_INFO("NOOPT set: skipping IR rewrite/fusion/reorder passes");
         return 0;
@@ -807,9 +770,6 @@ int cml_ir_optimize(CMLGraph_t ir) {
         }
     }
 
-    /* CML_Z3_VERIFY=1: formally check index bounds on the optimized graph.
-     * Requires libz3 at runtime; without it the verifier reports UNSUPPORTED
-     * and this is a no-op. Failures log loudly but don't abort execution. */
     {
         const char* z3_env = getenv("CML_Z3_VERIFY");
         if (z3_env && z3_env[0] == '1') {

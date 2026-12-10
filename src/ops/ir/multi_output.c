@@ -10,6 +10,7 @@
 typedef struct {
     Tensor* inputs[MAX_INPUTS_TRACKED];
     int num_inputs;
+    int overflow;
     CMLScheduleItemType type;
 } GroupSignature;
 
@@ -21,6 +22,7 @@ typedef struct {
  */
 static void collect_group_inputs(const CMLFusionGroup* g, GroupSignature* sig) {
     sig->num_inputs = 0;
+    sig->overflow   = 0;
     sig->type       = g->type;
 
     for (int i = 0; i < g->num_nodes; i++) {
@@ -50,8 +52,11 @@ static void collect_group_inputs(const CMLFusionGroup* g, GroupSignature* sig) {
                     break;
                 }
             }
-            if (!already_tracked && sig->num_inputs < MAX_INPUTS_TRACKED) {
-                sig->inputs[sig->num_inputs++] = inp;
+            if (!already_tracked) {
+                if (sig->num_inputs < MAX_INPUTS_TRACKED)
+                    sig->inputs[sig->num_inputs++] = inp;
+                else
+                    sig->overflow = 1;
             }
         }
     }
@@ -64,7 +69,7 @@ static void collect_group_inputs(const CMLFusionGroup* g, GroupSignature* sig) {
  * @return (int)
  */
 static int signatures_match(const GroupSignature* a, const GroupSignature* b) {
-    if (a->type != b->type)
+    if (a->type != b->type || a->overflow || b->overflow)
         return 0;
     if (a->num_inputs != b->num_inputs)
         return 0;
@@ -204,6 +209,8 @@ int cml_multi_output_fuse(CMLFusionSchedule* sched, int* merge_groups, int num_m
     for (int m = 0; m < num_merges; m++) {
         int gi = merge_groups[m * 2];
         int gj = merge_groups[m * 2 + 1];
+        if (gi < 0 || gj < 0 || gi >= sched->num_groups || gj >= sched->num_groups || gi == gj)
+            continue;
 
         CMLFusionGroup* primary   = sched->groups[gi];
         CMLFusionGroup* secondary = sched->groups[gj];
@@ -226,7 +233,7 @@ int cml_multi_output_fuse(CMLFusionSchedule* sched, int* merge_groups, int num_m
                 continue;
 
             if (primary->num_nodes >= primary->node_capacity) {
-                int nc = primary->node_capacity * 2;
+                int nc = primary->node_capacity > 0 ? primary->node_capacity * 2 : 8;
                 struct IRNode** tmp =
                     cml_realloc(primary->nodes, (size_t)nc * sizeof(struct IRNode*));
                 if (!tmp)
@@ -261,6 +268,8 @@ int cml_multi_output_fuse(CMLFusionSchedule* sched, int* merge_groups, int num_m
             for (int i = 0; i < write; i++)
                 sched->execution_order[i] = i;
             sched->num_ordered = write;
+        } else {
+            sched->num_ordered = 0;
         }
     }
 

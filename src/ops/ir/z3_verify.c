@@ -107,9 +107,7 @@ static void* z3_load_sym(const char* name) {
 #endif
 
 /**
- * Lazily dlopen libz3 and resolve its entry points (idempotent, cached).
- * Returns false and leaves the backend disabled if the library or any
- * required symbol is missing.
+ * Lazily dlopen libz3 and resolve its symbols; returns false if unavailable.
  * @return (bool)
  */
 static bool z3_try_load(void) {
@@ -159,7 +157,11 @@ static bool z3_try_load(void) {
     LOAD(mk_int, "Z3_mk_int");
 #undef LOAD
 
-    if (!z3.mk_config || !z3.mk_context || !z3.mk_solver || !z3.solver_check) {
+    if (!z3.mk_config || !z3.del_config || !z3.mk_context || !z3.del_context || !z3.mk_solver ||
+        !z3.solver_check || !z3.solver_push || !z3.solver_pop || !z3.solver_assert ||
+        !z3.mk_real_sort || !z3.mk_int_sort || !z3.mk_add || !z3.mk_sub || !z3.mk_mul ||
+        !z3.mk_div || !z3.mk_eq || !z3.mk_not || !z3.mk_lt || !z3.mk_ge || !z3.mk_and ||
+        !z3.mk_const || !z3.mk_string_symbol || !z3.mk_int) {
         LOG_DEBUG("Z3 loaded but missing required symbols");
 #if defined(__linux__) || defined(__APPLE__)
         dlclose(z3.lib);
@@ -195,21 +197,26 @@ CMLZ3Verifier* cml_z3_verifier_create(int timeout_ms) {
         return v;
 
     Z3_config cfg = z3.mk_config();
-    if (cfg && z3.set_param_value) {
+    if (!cfg)
+        return v;
+    if (z3.set_param_value) {
         char buf[32];
         snprintf(buf, sizeof(buf), "%d", timeout_ms);
         z3.set_param_value(cfg, "timeout", buf);
     }
     v->z3_context = z3.mk_context(cfg);
-    if (cfg)
-        z3.del_config(cfg);
+    z3.del_config(cfg);
 
     if (v->z3_context) {
         v->z3_solver = z3.mk_solver(v->z3_context);
-        if (v->z3_solver && z3.solver_inc_ref) {
-            z3.solver_inc_ref(v->z3_context, v->z3_solver);
+        if (v->z3_solver) {
+            if (z3.solver_inc_ref)
+                z3.solver_inc_ref(v->z3_context, v->z3_solver);
+            v->initialized = true;
+        } else {
+            z3.del_context(v->z3_context);
+            v->z3_context = NULL;
         }
-        v->initialized = true;
     }
 
     return v;
@@ -272,9 +279,6 @@ static Z3_ast z3_build_node_expr(Z3_context ctx, struct IRNode* node, Z3_ast* in
         Z3_ast args[2] = {zero, a};
         return z3.mk_sub(ctx, 2, args);
     }
-    /* Selection/compare ops over reals, via if-then-else. These appear in real
-     * graphs (relu as max, masks as where) and were previously unmodeled, so
-     * any rewrite touching them fell back to "unsupported". */
     case UOP_MAX:
         return (b && z3.mk_ite && z3.mk_ge) ? z3.mk_ite(ctx, z3.mk_ge(ctx, a, b), a, b) : NULL;
     case UOP_MINIMUM:
@@ -296,7 +300,6 @@ static Z3_ast z3_build_node_expr(Z3_context ctx, struct IRNode* node, Z3_ast* in
         return z3.mk_ite(ctx, z3.mk_ge(ctx, a, b), one, zero);
     }
     case UOP_WHERE: {
-        /* where(cond, x, y) = ite(cond != 0, x, y). */
         if (num_inputs < 3 || !z3.mk_ite || !z3.mk_eq || !z3.mk_not)
             return NULL;
         Z3_ast cond = input_exprs[0];
@@ -307,14 +310,12 @@ static Z3_ast z3_build_node_expr(Z3_context ctx, struct IRNode* node, Z3_ast* in
         return z3.mk_ite(ctx, z3.mk_not(ctx, z3.mk_eq(ctx, cond, zero)), x, y);
     }
     default:
-        return NULL; /* Op not modeled symbolically */
+        return NULL;
     }
 }
 
 /**
- * Walk the graph in order, assigning a fresh real variable to each leaf and
- * composing node expressions bottom-up. Returns the final node's expression
- * (the graph output) and reports how many leaf variables were introduced.
+ * Build a Z3 expression for the graph output, one real variable per leaf.
  * @param ctx (Z3_context)
  * @param ir (CMLGraph_t)
  * @param leaf_vars (Z3_ast*)
@@ -331,7 +332,6 @@ static Z3_ast z3_build_graph_expr(Z3_context ctx, CMLGraph_t ir, Z3_ast* leaf_va
     struct IRNode* node = g->head;
     *num_vars_used      = 0;
 
-    /* Map from node output names to Z3 expressions (simple linear scan) */
     Z3_ast node_exprs[256]        = {0};
     struct IRNode* node_list[256] = {0};
     int node_count                = 0;
@@ -342,7 +342,6 @@ static Z3_ast z3_build_graph_expr(Z3_context ctx, CMLGraph_t ir, Z3_ast* leaf_va
         node_list[node_count] = node;
 
         if (!node->inputs || node->num_inputs == 0) {
-            /* Leaf / constant node - assign a variable */
             if (*num_vars_used < max_vars) {
                 char name[32];
                 snprintf(name, sizeof(name), "x%d", *num_vars_used);
@@ -352,15 +351,14 @@ static Z3_ast z3_build_graph_expr(Z3_context ctx, CMLGraph_t ir, Z3_ast* leaf_va
                 (*num_vars_used)++;
             }
         } else {
-            /* Find input expressions */
             Z3_ast in_exprs[8] = {0};
             int found          = 0;
             for (int i = 0; i < node->num_inputs && i < 8; i++) {
-                /* Search backwards for the node that produced this input */
                 for (int j = 0; j < node_count; j++) {
                     if (node_list[j]->output == node->inputs[i]) {
                         in_exprs[i] = node_exprs[j];
-                        found++;
+                        if (in_exprs[i])
+                            found++;
                         break;
                     }
                 }
@@ -374,7 +372,8 @@ static Z3_ast z3_build_graph_expr(Z3_context ctx, CMLGraph_t ir, Z3_ast* leaf_va
         node = node->next;
     }
 
-    /* Return the last node's expression as the graph output */
+    if (node)
+        return NULL;
     return node_count > 0 ? node_exprs[node_count - 1] : NULL;
 }
 
@@ -409,13 +408,11 @@ CMLVerifyResult cml_z3_verify_equivalence(CMLZ3Verifier* v, CMLGraph_t original,
         return CML_VERIFY_UNSUPPORTED;
     }
 
-    /* Constrain: shared leaf variables are equal */
     for (int i = 0; i < nv_orig; i++) {
         Z3_ast eq = z3.mk_eq(ctx, vars_orig[i], vars_opt[i]);
         z3.solver_assert(ctx, solver, eq);
     }
 
-    /* Assert: outputs are NOT equal (we want to find a counterexample) */
     Z3_ast neq = z3.mk_not(ctx, z3.mk_eq(ctx, expr_orig, expr_opt));
     z3.solver_assert(ctx, solver, neq);
 
@@ -423,11 +420,9 @@ CMLVerifyResult cml_z3_verify_equivalence(CMLZ3Verifier* v, CMLGraph_t original,
     z3.solver_pop(ctx, solver, 1);
 
     if (result == Z3_L_FALSE) {
-        /* UNSAT means no counterexample exists -> graphs are equivalent */
         v->num_passed++;
         return CML_VERIFY_PASS;
     } else if (result == Z3_L_TRUE) {
-        /* SAT means a counterexample exists -> graphs differ */
         v->num_failed++;
         LOG_DEBUG("Z3: equivalence check FAILED (SAT - counterexample found)");
         return CML_VERIFY_FAIL;
@@ -461,7 +456,6 @@ CMLVerifyResult cml_z3_verify_bounds(CMLZ3Verifier* v, CMLGraph_t ir) {
     z3.solver_push(ctx, solver);
 
     while (node) {
-        /* For each node with an output shape, verify index bounds */
         if (node->output_shape && node->output_ndim > 0) {
             for (int d = 0; d < node->output_ndim; d++) {
                 int dim_size = node->output_shape[d];
@@ -471,7 +465,6 @@ CMLVerifyResult cml_z3_verify_bounds(CMLZ3Verifier* v, CMLGraph_t ir) {
                     break;
                 }
 
-                /* Create symbolic index and verify 0 <= idx < dim_size */
                 char name[32];
                 snprintf(name, sizeof(name), "idx_%d", d);
                 void* sym   = z3.mk_string_symbol(ctx, name);
@@ -479,7 +472,6 @@ CMLVerifyResult cml_z3_verify_bounds(CMLZ3Verifier* v, CMLGraph_t ir) {
                 Z3_ast zero = z3.mk_int(ctx, 0, int_sort);
                 Z3_ast size = z3.mk_int(ctx, dim_size, int_sort);
 
-                /* Assert idx >= 0 AND idx < size, check SAT */
                 Z3_ast bounds[2]    = {z3.mk_ge(ctx, idx, zero), z3.mk_lt(ctx, idx, size)};
                 Z3_ast valid_bounds = z3.mk_and(ctx, 2, bounds);
                 z3.solver_assert(ctx, solver, valid_bounds);
@@ -518,9 +510,6 @@ CMLVerifyResult cml_z3_verify_schedule(CMLZ3Verifier* v, CMLGraph_t ir, void* sc
     if (!v || !v->initialized || !ir)
         return CML_VERIFY_UNSUPPORTED;
 
-    /* Schedule verification: check that all dependencies are satisfied
-     * (i.e., producers execute before consumers in the schedule order).
-     * Delegates to bounds checking as a basic sanity check. */
     return cml_z3_verify_bounds(v, ir);
 }
 
@@ -543,7 +532,7 @@ void cml_z3_verifier_stats(const CMLZ3Verifier* v, int* checks, int* passed, int
         *failed = v->num_failed;
 }
 
-#else /* !CML_HAS_Z3 */
+#else
 
 /**
  * No-Z3 build: verification is always unavailable.
@@ -630,4 +619,4 @@ void cml_z3_verifier_stats(const CMLZ3Verifier* v, int* checks, int* passed, int
         *failed = v->num_failed;
 }
 
-#endif /* CML_HAS_Z3 */
+#endif

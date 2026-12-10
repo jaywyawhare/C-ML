@@ -4,19 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* -------------------------------------------------------------------------
- * CPU HCQ backend - synchronous, host==device address space.
- *
- * Previously the CPU path was open-coded as special-cases scattered through
- * hcq.c (~8 `if (backend != CML_HCQ_CPU)` branches). It is now a first-class
- * ops entry so every backend - CPU included - dispatches uniformly through
- * cml_hcq_backend_ops(). This is the reference implementation the GPU backends
- * converge onto, and it makes the queue/signal/pipeline machinery testable
- * without any GPU hardware.
- * ---------------------------------------------------------------------- */
-
-/* On the CPU backend, CMLHCQKernelDesc.compiled_kernel is cast to this and run
- * synchronously. */
 typedef void (*cml_cpu_kernel_fn)(void** args, int num_args);
 
 /**
@@ -105,7 +92,7 @@ static int hcq_cpu_memcpy_d2h(CMLHCQQueue* q, void* dst, const void* src, size_t
  */
 static int hcq_cpu_queue_synchronize(CMLHCQQueue* q) {
     if (q)
-        q->num_wait_signals = 0; /* synchronous - nothing to wait for */
+        q->num_wait_signals = 0;
     return 0;
 }
 
@@ -141,7 +128,7 @@ static void hcq_cpu_signal_destroy(CMLHCQSignal* s) {
  */
 static int hcq_cpu_signal_record(CMLHCQQueue* q, CMLHCQSignal* s) {
     (void)q;
-    s->signaled = true; /* synchronous - immediately ready */
+    s->signaled = true;
     s->timeline_value++;
     return 0;
 }
@@ -349,14 +336,16 @@ static CMLHCQQueue* hcq_am_queue_create(void) {
 }
 
 /**
- * No-op: the Vulkan path signals via fences recorded at submit time.
+ * Mark the signal reached: every Vulkan submit already waits on its own fence, so all prior
+ * work on the queue is complete at record time.
  * @param queue (CMLHCQQueue*)
  * @param signal (CMLHCQSignal*)
  * @return (int)
  */
 static int hcq_vulkan_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
     (void)queue;
-    (void)signal;
+    signal->signaled = true;
+    signal->timeline_value++;
     return 0;
 }
 
@@ -377,8 +366,6 @@ static int hcq_vulkan_queue_wait(CMLHCQQueue* queue, CMLHCQSignal* signal) {
  * @return (CMLHCQSignal*)
  */
 static CMLHCQSignal* hcq_vulkan_signal_create(void) {
-    /* Must use the CML allocator: hcq.c frees this wrapper with cml_free for the
-     * VULKAN/AM backends, so system calloc here would corrupt the heap. */
     CMLHCQSignal* s = cml_calloc(1, sizeof(CMLHCQSignal));
     if (!s)
         return NULL;

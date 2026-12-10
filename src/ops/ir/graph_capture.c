@@ -156,16 +156,6 @@ int cml_graph_capture_replay(CMLCapturedGraph* graph) {
 
     double start = cml_monotonic_ms();
 
-    /*
-     * In a full GPU implementation, this would call:
-     *   - cudaGraphLaunch(graph->backend_instance, stream)
-     *   - or MTLCommandBuffer commit + waitUntilCompleted
-     *
-     * For CPU fallback, we iterate and "execute" each node.
-     * The actual kernel dispatch is handled by the backend.
-     */
-    /* Substitute freshly-bound input buffers into the captured argument lists,
-     * so one capture replays against new inputs rather than the ones it recorded. */
     for (int k = 0; k < graph->num_subs; k++) {
         int ni = graph->sub_node[k], ai = graph->sub_arg[k], ii = graph->sub_in[k];
         if (ni < 0 || ni >= graph->num_nodes)
@@ -277,18 +267,18 @@ int cml_graph_capture_map_input_arg(CMLCapturedGraph* graph, int node_index, int
     if (!graph || node_index < 0 || arg_index < 0 || input_index < 0)
         return -1;
     if (graph->num_subs >= graph->sub_capacity) {
-        int nc   = graph->sub_capacity ? graph->sub_capacity * 2 : 8;
-        int* nn  = (int*)cml_realloc(graph->sub_node, (size_t)nc * sizeof(int));
-        int* na  = (int*)cml_realloc(graph->sub_arg, (size_t)nc * sizeof(int));
-        int* nin = (int*)cml_realloc(graph->sub_in, (size_t)nc * sizeof(int));
-        if (!nn || !na || !nin) {
-            cml_free(nn);
-            cml_free(na);
-            cml_free(nin);
+        int nc  = graph->sub_capacity ? graph->sub_capacity * 2 : 8;
+        int* nn = (int*)cml_realloc(graph->sub_node, (size_t)nc * sizeof(int));
+        if (!nn)
             return -1;
-        }
-        graph->sub_node     = nn;
-        graph->sub_arg      = na;
+        graph->sub_node = nn;
+        int* na         = (int*)cml_realloc(graph->sub_arg, (size_t)nc * sizeof(int));
+        if (!na)
+            return -1;
+        graph->sub_arg = na;
+        int* nin       = (int*)cml_realloc(graph->sub_in, (size_t)nc * sizeof(int));
+        if (!nin)
+            return -1;
         graph->sub_in       = nin;
         graph->sub_capacity = nc;
     }

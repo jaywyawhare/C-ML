@@ -15,7 +15,7 @@
  */
 static int device_for_tensor(const Tensor* t, const int* device_ids, int n) {
     if (!t)
-        return device_ids[0];
+        return 0;
     for (int i = 0; i < n; ++i)
         if ((int)t->device == device_ids[i])
             return i;
@@ -29,7 +29,6 @@ static int device_for_tensor(const Tensor* t, const int* device_ids, int n) {
  * @return (bool)
  */
 bool devices_p2p_capable(int dev_a, int dev_b) {
-
     (void)dev_a;
     (void)dev_b;
     return false;
@@ -59,23 +58,28 @@ MultiDeviceSchedule* multi_schedule_build(CMLSchedule* sched, const int* device_
         goto fail;
     memcpy(ms->device_ids, device_ids, (size_t)num_devices * sizeof(int));
 
+    int total_inputs = 0;
+    for (int i = 0; i < sched->num_items; ++i)
+        if (sched->items[i] && sched->items[i]->num_inputs > 0)
+            total_inputs += sched->items[i]->num_inputs;
+
     for (int d = 0; d < num_devices; ++d) {
         ms->device_schedules[d] = cml_calloc(1, sizeof(CMLSchedule));
         if (!ms->device_schedules[d])
             goto fail;
-        ms->device_schedules[d]->items =
-            cml_malloc((size_t)sched->num_items * sizeof(CMLScheduleItem*));
+        ms->device_schedules[d]->items = cml_malloc(
+            (size_t)(sched->num_items > 0 ? sched->num_items : 1) * sizeof(CMLScheduleItem*));
         if (!ms->device_schedules[d]->items)
             goto fail;
         ms->device_schedules[d]->item_capacity = sched->num_items;
     }
 
-    int max_xfer = sched->num_items * 2;
+    int max_xfer = total_inputs > 0 ? total_inputs : 1;
     ms->xfer_ops = cml_calloc((size_t)max_xfer, sizeof(CrossDeviceOp));
     if (!ms->xfer_ops)
         goto fail;
 
-    int max_steps = sched->num_items * 3;
+    int max_steps = total_inputs + sched->num_items + 1;
     ms->steps     = cml_malloc((size_t)max_steps * sizeof(ms->steps[0]));
     if (!ms->steps)
         goto fail;
@@ -170,26 +174,11 @@ int multi_schedule_run(MultiDeviceSchedule* ms) {
             if (!xfer->tensor || !xfer->tensor->data)
                 continue;
 
-            /* A cross-device relocation needs a destination buffer on the
-             * target device. This single-buffer planner has none, so the old
-             * code did device_copy(data, data, ...) - a self-copy that moved
-             * nothing while pretending to. Perform a copy only when there is a
-             * genuinely distinct destination (there isn't in-process); when
-             * the device backends materialize separate buffers this becomes a
-             * real transfer. For now, validate the transfer descriptor and
-             * account for it (see multi_schedule_xfer_bytes) rather than
-             * corrupt-or-noop silently. */
             if (xfer->src_device_id == xfer->dst_device_id)
-                continue; /* no relocation needed */
+                continue;
 
-            /* dst == src here (one buffer); skip the meaningless self-copy. A
-             * true executor would device_copy into the target-device buffer. */
             continue;
         } else {
-            /* Device-compute steps require a schedule executor, which does not
-             * exist (CMLSchedule is an analysis/cost structure, not runnable).
-             * Validate the step, then report that the schedule could not be run
-             * -- returning 0 here would claim these kernels executed. */
             int dev = ms->steps[s].device_or_xfer_idx;
             if (dev < 0 || dev >= ms->num_devices)
                 return -1;

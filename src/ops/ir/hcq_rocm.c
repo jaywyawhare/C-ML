@@ -1,14 +1,3 @@
-/* HCQ adapter for the ROCm (HIP) backend.
- *
- * Wraps the cml_rocm_* API (gpu/rocm_backend.c) in the CMLHCQBackendOps
- * contract so ROCm dispatches uniformly through cml_hcq_backend_ops(), like
- * CPU/CUDA/OpenCL/Vulkan/NV/AM. The HIP library is dlopen'd at runtime, so
- * this file compiles everywhere; without libamdhip64 the queue/signal
- * constructors fail gracefully and every operation reports -1.
- *
- * Signals use HIP events when the runtime provides them; otherwise they
- * degrade to stream-synchronize semantics (record == wait-for-submitted-work).
- */
 #include "ops/ir/hcq.h"
 #include "ops/ir/gpu/rocm_backend.h"
 #include "core/logging.h"
@@ -22,8 +11,8 @@ typedef struct {
 } ROCmQueueData;
 
 typedef struct {
-    CMLROCmBackend* backend; /* set at record time; needed for wait/destroy */
-    void* event;             /* HIP event, or NULL under sync semantics */
+    CMLROCmBackend* backend;
+    void* event;
 } ROCmSignalData;
 
 /**
@@ -104,8 +93,6 @@ int cml_hcq_rocm_submit_kernel(CMLHCQQueue* queue, const CMLHCQKernelDesc* desc)
     if (!backend)
         return -1;
 
-    /* The desc carries the launch geometry; the rocm kernel struct keeps its
-     * own copy that cml_rocm_launch_kernel reads. */
     CMLROCmKernel* kernel = (CMLROCmKernel*)desc->compiled_kernel;
     for (int i = 0; i < 3; i++) {
         kernel->grid_dim[i]  = (int)desc->grid[i];
@@ -143,7 +130,6 @@ int cml_hcq_rocm_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, size
 int cml_hcq_rocm_memcpy_d2h(CMLHCQQueue* queue, void* dst, const void* src, size_t bytes) {
     if (!queue || !dst || !src || bytes == 0)
         return -1;
-    /* rocm_backend's d2h predates the const qualifier on the ops contract. */
     return cml_rocm_memcpy_d2h(rocm_backend_of(queue), dst, (void*)(uintptr_t)src, bytes);
 }
 
@@ -161,8 +147,6 @@ int cml_hcq_rocm_queue_synchronize(CMLHCQQueue* queue) {
  * @return (CMLHCQSignal*)
  */
 CMLHCQSignal* cml_hcq_rocm_signal_create(void) {
-    /* Must use the CML allocator: hcq.c frees signal wrappers with cml_free,
-     * so system calloc here would corrupt the heap (see the Vulkan adapter). */
     CMLHCQSignal* signal = (CMLHCQSignal*)cml_calloc(1, sizeof(CMLHCQSignal));
     ROCmSignalData* sd   = (ROCmSignalData*)cml_calloc(1, sizeof(ROCmSignalData));
     if (!signal || !sd) {
@@ -222,7 +206,6 @@ int cml_hcq_rocm_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
             return -1;
         signal->signaled = false;
     } else {
-        /* No event support: record == wait for all submitted work. */
         if (cml_rocm_synchronize(backend) != 0)
             return -1;
         signal->signaled = true;
@@ -232,17 +215,22 @@ int cml_hcq_rocm_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
 }
 
 /**
- * No-op: the single in-order ROCm stream already orders prior submissions.
+ * Order the queue after the signal: free on the stream that recorded it, otherwise block the
+ * host on its event, since every ROCm queue owns a separate backend and stream.
  * @param queue (CMLHCQQueue*)
  * @param signal (CMLHCQSignal*)
  * @return (int)
  */
 int cml_hcq_rocm_queue_wait(CMLHCQQueue* queue, CMLHCQSignal* signal) {
-    /* A single in-order stream observes prior submissions by construction, so
-     * a cross-queue wait has nothing to enqueue; the dependency is already
-     * ordered. */
-    (void)queue;
-    (void)signal;
+    if (!queue || !signal)
+        return -1;
+    ROCmSignalData* sd = (ROCmSignalData*)signal->native_handle;
+    if (!sd || signal->signaled || !sd->event || sd->backend == rocm_backend_of(queue))
+        return 0;
+    if (!sd->backend || !sd->backend->hipEventSynchronize ||
+        sd->backend->hipEventSynchronize(sd->event) != 0)
+        return -1;
+    signal->signaled = true;
     return 0;
 }
 
@@ -253,7 +241,7 @@ int cml_hcq_rocm_queue_wait(CMLHCQQueue* queue, CMLHCQSignal* signal) {
  * @return (int)
  */
 int cml_hcq_rocm_signal_wait_cpu(CMLHCQSignal* signal, uint64_t timeout_ms) {
-    (void)timeout_ms; /* hipEventSynchronize blocks without a timeout knob */
+    (void)timeout_ms;
     if (!signal)
         return -1;
     ROCmSignalData* sd = (ROCmSignalData*)signal->native_handle;
@@ -262,7 +250,7 @@ int cml_hcq_rocm_signal_wait_cpu(CMLHCQSignal* signal, uint64_t timeout_ms) {
     if (signal->signaled)
         return 0;
     if (!sd->event || !sd->backend || !sd->backend->hipEventSynchronize)
-        return -1; /* nothing recorded, or no way to block on it */
+        return -1;
 
     if (sd->backend->hipEventSynchronize(sd->event) != 0)
         return -1;
@@ -270,7 +258,7 @@ int cml_hcq_rocm_signal_wait_cpu(CMLHCQSignal* signal, uint64_t timeout_ms) {
     return 0;
 }
 
-#else /* !__linux__ */
+#else
 
 /**
  * Stub: ROCm is Linux-only, so no queue can be created.
@@ -386,4 +374,4 @@ int cml_hcq_rocm_queue_synchronize(CMLHCQQueue* q) {
     return -1;
 }
 
-#endif /* __linux__ */
+#endif

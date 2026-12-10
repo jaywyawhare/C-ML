@@ -111,12 +111,7 @@ int cml_cpu_lazy_const(Tensor* out, const void* data, size_t data_size) {
 }
 
 /**
- * These draw from the library's own counter-based RNG, not libc rand().
- *
- * cml_manual_seed() seeds the global CMLRNGState; rand() is never seeded by it,
- * so seeding silently had no effect on any of these ops and a "fixed seed" run
- * was not reproducible. Layer init already used this RNG, which is why only the
- * uop_rand_* paths were affected.
+ * Fill out with uniform randoms from the library's counter-based RNG.
  * @param out (Tensor*)
  * @return (int)
  */
@@ -167,9 +162,8 @@ int cml_cpu_lazy_rand_normal(Tensor* out) {
 int cml_cpu_lazy_arange(Tensor* out, float start, float step) {
     if (!out || !out->data)
         return -1;
-    float val = start;
-    for (size_t i = 0; i < out->numel; i++, val += step)
-        cml_cpu_lazy_store_float_elem(out->data, i, out->dtype, val);
+    for (size_t i = 0; i < out->numel; i++)
+        cml_cpu_lazy_store_float_elem(out->data, i, out->dtype, start + (float)i * step);
     return 0;
 }
 
@@ -183,9 +177,11 @@ int cml_cpu_lazy_eye(Tensor* out, int n) {
     if (!out || !out->data || n <= 0)
         return -1;
     size_t esz = cml_dtype_size(out->dtype);
+    if ((size_t)n * (size_t)n > out->numel)
+        return -1;
     memset(out->data, 0, out->numel * esz);
-    for (int i = 0; i < n; i++)
-        cml_cpu_lazy_store_float_elem(out->data, (size_t)(i * n + i), out->dtype, 1.0f);
+    for (size_t i = 0; i < (size_t)n; i++)
+        cml_cpu_lazy_store_float_elem(out->data, i * (size_t)n + i, out->dtype, 1.0f);
     return 0;
 }
 
@@ -202,14 +198,14 @@ int cml_cpu_lazy_rand_int(Tensor* out, int low, int high) {
     CMLRNGState* rng = cml_rng_get_global();
     if (!rng)
         return -1;
-    uint32_t range = (uint32_t)(high - low);
+    uint32_t range = (uint32_t)((int64_t)high - (int64_t)low);
     uint32_t* tmp  = (uint32_t*)cml_malloc(out->numel * sizeof(uint32_t));
     if (!tmp)
         return -1;
     cml_rng_uint32(rng, tmp, out->numel);
     for (size_t i = 0; i < out->numel; i++)
         cml_cpu_lazy_store_float_elem(out->data, i, out->dtype,
-                                      (float)(low + (int)(tmp[i] % range)));
+                                      (float)((int64_t)low + (int64_t)(tmp[i] % range)));
     cml_free(tmp);
     return 0;
 }

@@ -10,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <stdatomic.h>
 #include "alloc/cml_allocator.h"
 
 static CMLTCConfig g_tc_config = {
@@ -23,20 +22,6 @@ static CMLTCConfig g_tc_config = {
     .allow_padding = true,
     .prefer_fp16   = false,
 };
-
-static atomic_int g_tc_counter = 0;
-
-/**
- * Generate a fresh unique name for a tensor-core-inserted node (`_tcN`).
- * @return (char*)
- */
-static char* tc_unique_name(void) {
-    int id     = atomic_fetch_add(&g_tc_counter, 1);
-    char* name = cml_malloc(32);
-    if (name)
-        snprintf(name, 32, "_tc%d", id);
-    return name;
-}
 
 /**
  * Install the global tensor-core eligibility/tiling configuration.
@@ -60,7 +45,6 @@ CMLTCConfig cml_tc_get_config(void) { return g_tc_config; }
  * @return (bool)
  */
 bool cml_tc_available(void) {
-    /* TC=0 disables tensor-core usage entirely (default TC=1). */
     if (!cml_flag_enabled(CML_FLAG_TC))
         return false;
     return cml_wmma_available() || cml_amx_available() || cml_xmx_available();
@@ -78,7 +62,6 @@ typedef enum {
  * @return (CMLTCHardware)
  */
 static CMLTCHardware tc_detect_hardware(void) {
-    /* TC_SELECT forces a specific backend (-1 auto): 1 WMMA, 2 AMX, 3 XMX. */
     int sel = cml_flag(CML_FLAG_TC_SELECT);
     if (sel >= TC_HW_NONE && sel <= TC_HW_XMX)
         return (CMLTCHardware)sel;
@@ -180,32 +163,38 @@ static void extract_matmul_dims(struct IRNode* node, int* m, int* n, int* k) {
     *n = shape_b[ndim_b - 1];
 }
 
-/** Build a UOP_PAD node that widens `src_name` to `padded_shape` for tile alignment. */
-static struct IRNode* create_pad_node(struct IRNode* src_node, const char* src_name,
-                                      int* padded_shape, int ndim) {
-    struct IRNode* pad = cml_calloc(1, sizeof(struct IRNode));
-    if (!pad)
+/**
+ * Build a single-input rewrite node of @p type reading @p src (NULL for a graph input).
+ * @param ir (CMLGraph_t)
+ * @param type (UOpType)
+ * @param src (struct IRNode*)
+ * @param shape (int*)
+ * @param ndim (int)
+ * @return (struct IRNode*)
+ */
+static struct IRNode* create_unary_node(CMLGraph_t ir, UOpType type, struct IRNode* src, int* shape,
+                                        int ndim) {
+    struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
+    if (!node)
         return NULL;
 
-    pad->type        = UOP_PAD;
-    pad->num_inputs  = 1;
-    pad->input_names = cml_malloc(sizeof(char*));
-    if (!pad->input_names) {
-        cml_free(pad);
+    node->type        = type;
+    node->num_inputs  = 1;
+    node->input_nodes = cml_malloc(sizeof(struct IRNode*));
+    if (!node->input_nodes) {
+        cml_free(node);
         return NULL;
     }
-    pad->input_names[0] = cml_strdup(src_name);
-    pad->output_name    = tc_unique_name();
-    pad->output_ndim    = ndim;
-    pad->output_shape   = tensor_shape_copy(padded_shape, ndim);
-
-    (void)src_node;
-    return pad;
+    node->input_nodes[0] = src;
+    node->id             = cml_ir_next_node_id(ir);
+    node->output_ndim    = ndim;
+    node->output_shape   = shape;
+    return node;
 }
 
-/** Build a fused tensor-core matmul node with a backend-selected WMMA config attached. */
-static struct IRNode* create_wmma_node(const char* a_name, const char* b_name, int m, int n, int k,
-                                       int* output_shape, int output_ndim) {
+/** Build a fused tensor-core matmul node; no params, since MATMUL params mean a fused epilogue. */
+static struct IRNode* create_wmma_node(CMLGraph_t ir, struct IRNode* a, struct IRNode* b, int m,
+                                       int n, int k, int* output_shape, int output_ndim) {
     struct IRNode* wmma = cml_calloc(1, sizeof(struct IRNode));
     if (!wmma)
         return NULL;
@@ -214,22 +203,19 @@ static struct IRNode* create_wmma_node(const char* a_name, const char* b_name, i
     wmma->is_fused    = true;
     wmma->fusion_type = FUSION_FMA;
     wmma->num_inputs  = 2;
-    wmma->input_names = cml_malloc(2 * sizeof(char*));
-    if (!wmma->input_names) {
+    wmma->input_nodes = cml_malloc(2 * sizeof(struct IRNode*));
+    if (!wmma->input_nodes) {
         cml_free(wmma);
         return NULL;
     }
-    wmma->input_names[0] = cml_strdup(a_name);
-    wmma->input_names[1] = cml_strdup(b_name);
-    wmma->output_name    = tc_unique_name();
+    wmma->input_nodes[0] = a;
+    wmma->input_nodes[1] = b;
+    wmma->id             = cml_ir_next_node_id(ir);
     wmma->output_ndim    = output_ndim;
     wmma->output_shape   = tensor_shape_copy(output_shape, output_ndim);
-
-    WMMAConfig* cfg = cml_calloc(1, sizeof(WMMAConfig));
-    if (cfg) {
-        cml_wmma_select_config(m, n, k, cfg);
-        wmma->params = cfg;
-    }
+    (void)m;
+    (void)n;
+    (void)k;
 
     return wmma;
 }
@@ -258,10 +244,8 @@ static int rewrite_matmul_to_wmma(CMLGraph_t ir, struct IRNode* node) {
     if (needs_pad && !g_tc_config.allow_padding)
         return 0;
 
-    const char* a_name  = node->input_names[0];
-    const char* b_name  = node->input_names[1];
-    const char* final_a = a_name;
-    const char* final_b = b_name;
+    struct IRNode* final_a = cml_ir_producer(node, 0);
+    struct IRNode* final_b = cml_ir_producer(node, 1);
 
     if (needs_pad && node->input_shapes && node->input_ndims) {
         int ndim_a = node->input_ndims[0];
@@ -273,11 +257,12 @@ static int rewrite_matmul_to_wmma(CMLGraph_t ir, struct IRNode* node) {
                 memcpy(padded_a, node->input_shapes[0], (size_t)ndim_a * sizeof(int));
                 padded_a[ndim_a - 2] = pm;
                 padded_a[ndim_a - 1] = pk;
-                struct IRNode* pad_a = create_pad_node(NULL, a_name, padded_a, ndim_a);
-                cml_free(padded_a);
+                struct IRNode* pad_a = create_unary_node(ir, UOP_PAD, final_a, padded_a, ndim_a);
                 if (pad_a) {
                     cml_ir_insert_before(ir, pad_a, node);
-                    final_a = pad_a->output_name;
+                    final_a = pad_a;
+                } else {
+                    cml_free(padded_a);
                 }
             }
         }
@@ -288,11 +273,12 @@ static int rewrite_matmul_to_wmma(CMLGraph_t ir, struct IRNode* node) {
                 memcpy(padded_b, node->input_shapes[1], (size_t)ndim_b * sizeof(int));
                 padded_b[ndim_b - 2] = pk;
                 padded_b[ndim_b - 1] = pn;
-                struct IRNode* pad_b = create_pad_node(NULL, b_name, padded_b, ndim_b);
-                cml_free(padded_b);
+                struct IRNode* pad_b = create_unary_node(ir, UOP_PAD, final_b, padded_b, ndim_b);
                 if (pad_b) {
                     cml_ir_insert_before(ir, pad_b, node);
-                    final_b = pad_b->output_name;
+                    final_b = pad_b;
+                } else {
+                    cml_free(padded_b);
                 }
             }
         }
@@ -312,41 +298,24 @@ static int rewrite_matmul_to_wmma(CMLGraph_t ir, struct IRNode* node) {
         out_shape[1] = pn;
     }
 
-    struct IRNode* wmma = create_wmma_node(final_a, final_b, pm, pn, pk, out_shape, out_ndim);
+    struct IRNode* wmma = create_wmma_node(ir, final_a, final_b, pm, pn, pk, out_shape, out_ndim);
     cml_free(out_shape);
     if (!wmma)
         return 0;
 
     cml_ir_insert_before(ir, wmma, node);
 
+    struct IRNode* successor = wmma;
     if (needs_pad && node->output_shape) {
         int* slice_shape = tensor_shape_copy(node->output_shape, out_ndim);
-        if (slice_shape) {
-            struct IRNode* slice = cml_calloc(1, sizeof(struct IRNode));
-            if (slice) {
-                slice->type        = UOP_SHRINK;
-                slice->num_inputs  = 1;
-                slice->input_names = cml_malloc(sizeof(char*));
-                if (slice->input_names) {
-                    slice->input_names[0] = cml_strdup(wmma->output_name);
-                    slice->output_name    = tc_unique_name();
-                    slice->output_ndim    = out_ndim;
-                    slice->output_shape   = slice_shape;
-                    cml_ir_insert_before(ir, slice, node);
-
-                    if (node->output_name)
-                        cml_ir_replace_refs(ir, node->output_name, slice->output_name);
-                } else {
-                    cml_free(slice_shape);
-                    cml_free(slice);
-                }
-            } else {
-                cml_free(slice_shape);
-            }
-        }
-    } else if (node->output_name) {
-        cml_ir_replace_refs(ir, node->output_name, wmma->output_name);
+        successor =
+            slice_shape ? create_unary_node(ir, UOP_SHRINK, wmma, slice_shape, out_ndim) : NULL;
+        if (successor)
+            cml_ir_insert_before(ir, successor, node);
+        else
+            cml_free(slice_shape);
     }
+    cml_ir_replace_refs(ir, node, successor);
 
     cml_ir_unlink_node(ir, node);
     cml_ir_destroy_node(ir, node);
@@ -358,31 +327,30 @@ static int rewrite_matmul_to_wmma(CMLGraph_t ir, struct IRNode* node) {
 /**
  * Recognize the SUM(MUL(EXPAND a, EXPAND b)) decomposition of a matmul and return its
  * two source operands via out_a/out_b.
- * @param ir (CMLGraph_t)
  * @param reduce_node (struct IRNode*)
  * @param out_a (struct IRNode**)
  * @param out_b (struct IRNode**)
  * @return (bool)
  */
-static bool is_fused_matmul_pattern(CMLGraph_t ir, struct IRNode* reduce_node,
-                                    struct IRNode** out_a, struct IRNode** out_b) {
+static bool is_fused_matmul_pattern(struct IRNode* reduce_node, struct IRNode** out_a,
+                                    struct IRNode** out_b) {
     if (!reduce_node || reduce_node->type != UOP_SUM || reduce_node->num_inputs != 1)
         return false;
 
-    struct IRNode* mul = cml_ir_find_by_output(ir, reduce_node->input_names[0]);
+    struct IRNode* mul = cml_ir_producer(reduce_node, 0);
     if (!mul || mul->type != UOP_MUL || mul->num_inputs != 2)
         return false;
 
-    struct IRNode* expand_a = cml_ir_find_by_output(ir, mul->input_names[0]);
-    struct IRNode* expand_b = cml_ir_find_by_output(ir, mul->input_names[1]);
+    struct IRNode* expand_a = cml_ir_producer(mul, 0);
+    struct IRNode* expand_b = cml_ir_producer(mul, 1);
 
     if (!expand_a || expand_a->type != UOP_EXPAND || expand_a->num_inputs != 1)
         return false;
     if (!expand_b || expand_b->type != UOP_EXPAND || expand_b->num_inputs != 1)
         return false;
 
-    *out_a = cml_ir_find_by_output(ir, expand_a->input_names[0]);
-    *out_b = cml_ir_find_by_output(ir, expand_b->input_names[0]);
+    *out_a = cml_ir_producer(expand_a, 0);
+    *out_b = cml_ir_producer(expand_b, 0);
 
     if (!*out_a || !*out_b)
         return false;
@@ -430,16 +398,14 @@ static int rewrite_fused_matmul(CMLGraph_t ir, struct IRNode* reduce_node, struc
         out_shape[1] = pn;
     }
 
-    struct IRNode* wmma =
-        create_wmma_node(src_a->output_name, src_b->output_name, pm, pn, pk, out_shape, out_ndim);
+    struct IRNode* wmma = create_wmma_node(ir, src_a, src_b, pm, pn, pk, out_shape, out_ndim);
     cml_free(out_shape);
     if (!wmma)
         return 0;
 
     cml_ir_insert_before(ir, wmma, reduce_node);
 
-    if (reduce_node->output_name)
-        cml_ir_replace_refs(ir, reduce_node->output_name, wmma->output_name);
+    cml_ir_replace_refs(ir, reduce_node, wmma);
     if (reduce_node->output) {
         reduce_node->output->ir_node    = wmma;
         reduce_node->output->ir_context = ir;
@@ -461,9 +427,6 @@ int cml_tc_optimize(CMLGraph_t graph) {
     if (!cml_tc_available())
         return 0;
 
-    /* TC_OPT raises how aggressively matmuls are pushed onto tensor cores
-     * (0 = default). 1 permits padding to reach TC tile sizes; 2 additionally
-     * prefers fp16 accumulation and halves the minimum eligible dimensions. */
     int tc_opt = cml_flag(CML_FLAG_TC_OPT);
     if (tc_opt >= 1) {
         g_tc_config.allow_padding = true;
@@ -475,8 +438,6 @@ int cml_tc_optimize(CMLGraph_t graph) {
         }
     }
 
-    /* Pad to the detected hardware's native tile, not a fixed 16: AMX is 32 and
-     * XMX is 8x16x8, so a hardcoded 16 padded those wrong. */
     CMLTCHardware hw = tc_detect_hardware();
     tc_get_tile_size(hw, &g_tc_config.tile_m, &g_tc_config.tile_n, &g_tc_config.tile_k);
 
@@ -491,7 +452,7 @@ int cml_tc_optimize(CMLGraph_t graph) {
         } else if (node->type == UOP_SUM) {
             struct IRNode* a = NULL;
             struct IRNode* b = NULL;
-            if (is_fused_matmul_pattern(graph, node, &a, &b))
+            if (is_fused_matmul_pattern(node, &a, &b))
                 rewrites += rewrite_fused_matmul(graph, node, a, b);
         }
 

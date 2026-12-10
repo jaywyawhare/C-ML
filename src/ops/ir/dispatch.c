@@ -81,6 +81,12 @@ static bool g_opencl_init_attempted         = false;
 
 static CMLDispatchContext* g_dispatch_ctx           = NULL;
 static CMLHCQQueue* g_hcq_queues[CML_BACKEND_COUNT] = {0};
+static int g_dispatch_live_contexts                 = 0;
+static CMLPTXCodegen* g_ptx_cg                      = NULL;
+#ifdef CML_HAS_LLVM_BACKEND
+static CMLGPUCodegen* g_gpu_cuda = NULL;
+static CMLGPUCodegen* g_gpu_rocm = NULL;
+#endif
 
 /**
  * Map a dispatch backend enum to its HCQ queue type (CPU backends have none).
@@ -190,6 +196,7 @@ CMLDispatchContext* cml_dispatch_create(void) {
     ctx->active      = CML_BACKEND_CPU_FALLBACK;
     ctx->initialized = false;
 
+    g_dispatch_live_contexts++;
     return ctx;
 }
 
@@ -233,6 +240,57 @@ void cml_dispatch_free(CMLDispatchContext* ctx) {
         ctx->cache = NULL;
     }
 
+#ifdef CML_HAS_METAL
+    if (ctx->backend_contexts[CML_BACKEND_METAL])
+        cml_metal_backend_free((CMLMetalBackend*)ctx->backend_contexts[CML_BACKEND_METAL]);
+#endif
+#ifdef CML_HAS_WEBGPU
+    if (ctx->backend_contexts[CML_BACKEND_WEBGPU])
+        cml_webgpu_backend_free((CMLWebGPUBackend*)ctx->backend_contexts[CML_BACKEND_WEBGPU]);
+#endif
+
+    bool was_global = (ctx == g_dispatch_ctx);
+    cml_free(ctx);
+    if (was_global)
+        g_dispatch_ctx = NULL;
+
+    if (g_dispatch_live_contexts > 0)
+        g_dispatch_live_contexts--;
+    if (g_dispatch_live_contexts > 0)
+        return;
+
+    if (g_ptx_cg) {
+        cml_ptx_codegen_destroy(g_ptx_cg);
+        g_ptx_cg = NULL;
+    }
+#ifdef CML_HAS_LLVM_BACKEND
+    if (g_gpu_cuda) {
+        cml_gpu_codegen_destroy(g_gpu_cuda);
+        g_gpu_cuda = NULL;
+    }
+    if (g_gpu_rocm) {
+        cml_gpu_codegen_destroy(g_gpu_rocm);
+        g_gpu_rocm = NULL;
+    }
+#endif
+
+    dispatch_destroy_hcq_queues();
+
+    g_cuda_init_attempted = false;
+    g_rocm_init_attempted = false;
+#ifdef CML_HAS_VULKAN
+    g_vulkan_init_attempted = false;
+#endif
+#ifdef CML_HAS_NV_DRIVER
+    g_nv_init_attempted = false;
+#endif
+#ifdef CML_HAS_AM_DRIVER
+    g_am_init_attempted = false;
+#endif
+#ifdef CML_HAS_OPENCL
+    g_opencl_init_attempted = false;
+#endif
+
     if (g_cuda_backend) {
         cml_cuda_backend_free(g_cuda_backend);
         g_cuda_backend = NULL;
@@ -269,13 +327,6 @@ void cml_dispatch_free(CMLDispatchContext* ctx) {
         g_opencl_backend = NULL;
     }
 #endif
-
-    dispatch_destroy_hcq_queues();
-
-    bool was_global = (ctx == g_dispatch_ctx);
-    cml_free(ctx);
-    if (was_global)
-        g_dispatch_ctx = NULL;
 }
 
 /**
@@ -302,7 +353,7 @@ int cml_dispatch_detect_backends(CMLDispatchContext* ctx) {
     if (!ctx)
         return 0;
 
-    int available = 1; // CPU fallback always available
+    int available = 1;
 
 #ifdef CML_HAS_LLVM_BACKEND
     ctx->backends[CML_BACKEND_CPU_LLVM].status       = CML_BACKEND_STATUS_AVAILABLE;
@@ -556,14 +607,6 @@ CMLBackendType cml_dispatch_get_best_backend(CMLDispatchContext* ctx) {
     if (!ctx)
         return CML_BACKEND_CPU_FALLBACK;
 
-    /*
-     * For CPU tensors, prefer CPU backends (LLVM JIT > BLAS fallback).
-     * GPU backends (Vulkan, etc.) add dispatch overhead that exceeds
-     * the compute time for CPU-resident data.  Only use GPU backends
-     * when tensors are on a GPU device.
-     */
-
-    /* GPU backends - only beneficial when data is already on device */
     if (cml_dispatch_backend_available(ctx, CML_BACKEND_NV))
         return CML_BACKEND_NV;
     if (cml_dispatch_backend_available(ctx, CML_BACKEND_CUDA))
@@ -579,11 +622,9 @@ CMLBackendType cml_dispatch_get_best_backend(CMLDispatchContext* ctx) {
     if (cml_dispatch_backend_available(ctx, CML_BACKEND_METAL))
         return CML_BACKEND_METAL;
 
-    /* CPU backends - prefer LLVM JIT over software Vulkan/WebGPU */
     if (cml_dispatch_backend_available(ctx, CML_BACKEND_CPU_LLVM))
         return CML_BACKEND_CPU_LLVM;
 
-    /* Software GPU backends - last resort before pure fallback */
     if (cml_dispatch_backend_available(ctx, CML_BACKEND_VULKAN))
         return CML_BACKEND_VULKAN;
     if (cml_dispatch_backend_available(ctx, CML_BACKEND_WEBGPU))
@@ -615,13 +656,8 @@ const char* cml_dispatch_backend_name(CMLBackendType backend) {
  * @param nout (int)
  * @return (int)
  */
-int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CMLGraph_t ir,
-                            Tensor** inputs, int nin, Tensor** outputs, int nout) {
-    /* inputs/outputs are accepted for signature parity with
-     * cml_dispatch_execute (and are consumed by the kernel-cache lookup
-     * below); graph execution itself drives every tensor through the IR, so
-     * explicit I/O lists would be dead here. Warn rather than let callers
-     * believe they were honored. */
+static int dispatch_execute_on_impl(CMLDispatchContext* ctx, CMLBackendType backend, CMLGraph_t ir,
+                                    Tensor** inputs, int nin, Tensor** outputs, int nout) {
     if ((inputs && nin > 0) || (outputs && nout > 0))
         LOG_WARNING("cml_dispatch_execute_on: explicit inputs/outputs are not "
                     "consumed by graph execution; the IR drives all tensors");
@@ -679,8 +715,6 @@ int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CML
     case CML_BACKEND_CUDA:
     case CML_BACKEND_ROCM: {
 #ifdef CML_HAS_LLVM_BACKEND
-        static CMLGPUCodegen* g_gpu_cuda = NULL;
-        static CMLGPUCodegen* g_gpu_rocm = NULL;
         CMLGPUCodegen** cg_ptr = (backend == CML_BACKEND_CUDA) ? &g_gpu_cuda : &g_gpu_rocm;
         if (!*cg_ptr) {
             GPUTarget tgt = (backend == CML_BACKEND_CUDA) ? GPU_TARGET_CUDA : GPU_TARGET_ROCM;
@@ -693,11 +727,8 @@ int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CML
                 return 0;
             }
         }
-        /* LLVM GPU codegen failed; fall through to PTX string codegen */
 #endif
-        /* PTX string codegen fallback (no LLVM dependency) */
         if (backend == CML_BACKEND_CUDA && g_cuda_backend && g_cuda_backend->initialized) {
-            static CMLPTXCodegen* g_ptx_cg = NULL;
             if (!g_ptx_cg) {
                 int sm = g_cuda_backend->compute_capability_major * 10 +
                          g_cuda_backend->compute_capability_minor;
@@ -776,10 +807,8 @@ int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CML
     case CML_BACKEND_NIR:
 #ifdef CML_HAS_NIR
     {
-        /* NIR compiles to SPIR-V, then executes via Vulkan */
         CMLNIRCompiler* nir = cml_nir_compiler_create(NIR_TARGET_NVK);
         if (nir && cml_nir_compile(nir, ir) == 0) {
-            /* Execute via Vulkan backend if available */
 #ifdef CML_HAS_VULKAN
             CMLVulkanBackend* vk = (CMLVulkanBackend*)ctx->backend_contexts[CML_BACKEND_VULKAN];
             if (vk) {
@@ -866,6 +895,26 @@ int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CML
 }
 
 /**
+ * Execute the IR graph on a specific backend inside an executor scope, so a realization a
+ * backend triggers mid-walk never retires nodes. Returns 0 on success, -1 on failure.
+ * @param ctx (CMLDispatchContext*)
+ * @param backend (CMLBackendType)
+ * @param ir (CMLGraph_t)
+ * @param inputs (Tensor**)
+ * @param nin (int)
+ * @param outputs (Tensor**)
+ * @param nout (int)
+ * @return (int)
+ */
+int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CMLGraph_t ir,
+                            Tensor** inputs, int nin, Tensor** outputs, int nout) {
+    cml_ir_exec_enter();
+    int rc = dispatch_execute_on_impl(ctx, backend, ir, inputs, nin, outputs, nout);
+    cml_ir_exec_leave();
+    return rc;
+}
+
+/**
  * Async entry point; graph execution is still synchronous, so this defers to
  * cml_dispatch_execute (HCQ queues cover async memcpy/submit on GPU backends).
  * @param ctx (CMLDispatchContext*)
@@ -878,8 +927,6 @@ int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CML
  */
 int cml_dispatch_execute_async(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs,
                                int num_inputs, Tensor** outputs, int num_outputs) {
-    /* Graph execution is still synchronous; HCQ queues are used for memcpy,
-     * kernel submit, and cml_dispatch_synchronize on GPU backends. */
     return cml_dispatch_execute(ctx, ir, inputs, num_inputs, outputs, num_outputs);
 }
 
@@ -1170,14 +1217,6 @@ CMLHCQQueue* cml_dispatch_get_hcq_queue(CMLBackendType backend) {
  */
 int cml_dispatch_execute_jit(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs,
                              int num_inputs, Tensor** outputs, int num_outputs) {
-    /*
-     * Route execution through the TinyJit layer.  On the first call for a
-     * given graph structure the graph is executed normally and the launch
-     * sequence is recorded.  Subsequent calls with the same structure replay
-     * the cached trace, skipping scheduling and code generation.
-     *
-     * Falls back to regular dispatch if the TinyJit path is unavailable.
-     */
     (void)inputs;
     (void)num_inputs;
     (void)outputs;
@@ -1200,7 +1239,6 @@ int cml_dispatch_execute_jit(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** in
         return 0;
     }
 
-    /* Fall back to normal dispatch */
     return cml_dispatch_execute(ctx, ir, inputs, num_inputs, outputs, num_outputs);
 }
 

@@ -61,36 +61,45 @@ double cml_beam_cuda_timing_fn(const CMLBeamVariant* variant, void* user_data) {
         return -1.0;
     }
 
-    for (int w = 0; w < CML_BEAM_DEFAULT_WARMUP; w++) {
-        cuda->cuLaunchKernel(kernel->function, (unsigned)kernel->grid_dim[0],
-                             (unsigned)kernel->grid_dim[1], (unsigned)kernel->grid_dim[2],
-                             (unsigned)kernel->block_dim[0], (unsigned)kernel->block_dim[1],
-                             (unsigned)kernel->block_dim[2], 0, cuda->stream, NULL, NULL);
+    int failed = 0;
+    for (int w = 0; w < CML_BEAM_DEFAULT_WARMUP && !failed; w++) {
+        failed |=
+            cuda->cuLaunchKernel(kernel->function, (unsigned)kernel->grid_dim[0],
+                                 (unsigned)kernel->grid_dim[1], (unsigned)kernel->grid_dim[2],
+                                 (unsigned)kernel->block_dim[0], (unsigned)kernel->block_dim[1],
+                                 (unsigned)kernel->block_dim[2], 0, cuda->stream, NULL, NULL) != 0;
     }
-    if (cuda->stream) {
-        cuda->cuStreamSynchronize(cuda->stream);
-    } else {
-        cuda->cuCtxSynchronize();
+    if (!failed)
+        failed |= (cuda->stream ? cuda->cuStreamSynchronize(cuda->stream)
+                                : cuda->cuCtxSynchronize()) != 0;
+
+    if (!failed)
+        failed |= cuda->cuEventRecord(start, cuda->stream) != 0;
+
+    for (int t = 0; t < CML_BEAM_DEFAULT_TIMING && !failed; t++) {
+        failed |=
+            cuda->cuLaunchKernel(kernel->function, (unsigned)kernel->grid_dim[0],
+                                 (unsigned)kernel->grid_dim[1], (unsigned)kernel->grid_dim[2],
+                                 (unsigned)kernel->block_dim[0], (unsigned)kernel->block_dim[1],
+                                 (unsigned)kernel->block_dim[2], 0, cuda->stream, NULL, NULL) != 0;
     }
-
-    cuda->cuEventRecord(start, cuda->stream);
-
-    for (int t = 0; t < CML_BEAM_DEFAULT_TIMING; t++) {
-        cuda->cuLaunchKernel(kernel->function, (unsigned)kernel->grid_dim[0],
-                             (unsigned)kernel->grid_dim[1], (unsigned)kernel->grid_dim[2],
-                             (unsigned)kernel->block_dim[0], (unsigned)kernel->block_dim[1],
-                             (unsigned)kernel->block_dim[2], 0, cuda->stream, NULL, NULL);
-    }
-
-    cuda->cuEventRecord(stop, cuda->stream);
-    cuda->cuEventSynchronize(stop);
 
     float elapsed_ms = 0.0f;
-    cuda->cuEventElapsedTime(&elapsed_ms, start, stop);
+    if (!failed)
+        failed |= cuda->cuEventRecord(stop, cuda->stream) != 0;
+    if (!failed)
+        failed |= cuda->cuEventSynchronize(stop) != 0;
+    if (!failed)
+        failed |= cuda->cuEventElapsedTime(&elapsed_ms, start, stop) != 0;
 
     cuda->cuEventDestroy(start);
     cuda->cuEventDestroy(stop);
     cml_cuda_kernel_free(cuda, kernel);
+
+    if (failed) {
+        LOG_DEBUG("BEAM CUDA timing: launch or event failure, rejecting variant");
+        return -1.0;
+    }
 
     double avg_us = (double)(elapsed_ms * 1000.0f) / (double)CML_BEAM_DEFAULT_TIMING;
 
@@ -101,7 +110,7 @@ double cml_beam_cuda_timing_fn(const CMLBeamVariant* variant, void* user_data) {
     return avg_us;
 }
 
-#else /* !CML_HAS_CUDA */
+#else
 
 #include "ops/ir/beam_search.h"
 
@@ -117,4 +126,4 @@ double cml_beam_cuda_timing_fn(const CMLBeamVariant* variant, void* user_data) {
     return -1.0;
 }
 
-#endif /* CML_HAS_CUDA */
+#endif

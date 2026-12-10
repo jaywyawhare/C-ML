@@ -1,22 +1,3 @@
-/* Typed (non-float32) CPU execution.
- *
- * Every kernel here is written once against the element accessors in
- * tensor/dtype_access.h instead of a concrete C type. Two compute domains cover
- * all dtypes:
- *
- *   f64 domain  - exact for f32/f16/bf16/fp8 and for int8/int16/int32, since
- *                 double represents every value of those types exactly. int64
- *                 is exact to 2^53.
- *   i64 domain  - used by the bit-level ops, where a float representation is
- *                 meaningless. Exact for every integer width.
- *
- * Layout ops use neither: they move whole elements by size, which is exact for
- * every dtype including int64 and fp8.
- *
- * This costs a switch per element, so it is deliberately kept off the float32
- * hot path -- callers reach it only via cml_exec_needs_typed().
- */
-
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdint.h>
@@ -32,8 +13,6 @@
 #include "alloc/cml_allocator.h"
 #include "ops/ir/cpu_lazy_materialize.h"
 #include "backend/backend_buffer.h"
-
-/* ---------------------------------------------------------------- helpers */
 
 static bool cml_exec_out_dtype_is_role(UOpType t);
 static size_t bcast_idx(const Tensor* inp, const Tensor* out, size_t flat_i);
@@ -92,11 +71,7 @@ void cml_lanes_of(const Tensor* t, int dim, size_t* outer, size_t* count, size_t
 }
 
 /**
- * Ops that already implement "handle the dtype or fail cleanly" inside the main
- * switch. matmul/conv run cpu_matmul_generic / cpu_conv2d_generic; the fused
- * softmax/recurrent/layernorm family computes in f32 and casts half
- * inputs/outputs at the boundary. Routing them here would shadow working code,
- * so they stay on their own path.
+ * Return true for ops whose main-switch kernel already handles or rejects non-f32 dtypes.
  * @param t (UOpType)
  * @return (bool)
  */
@@ -136,9 +111,6 @@ bool cml_exec_needs_typed(struct IRNode* node, Tensor* out) {
         return false;
     if (handles_own_dtype(node->type))
         return false;
-    /* Ops whose output dtype is fixed by their role (comparisons -> bool,
-     * argmax/argsort -> index) are judged on their inputs; their f32 kernels
-     * write the right thing for f32 inputs already. */
     for (int i = 0; i < node->num_inputs && node->inputs; i++) {
         Tensor* t = node->inputs[i];
         if (t && t->data && t->dtype != DTYPE_FLOAT32)
@@ -179,12 +151,8 @@ static bool cml_exec_out_dtype_is_role(UOpType t) {
     }
 }
 
-/* -------------------------------------------------- elementwise: f64 domain */
-
 /**
- * Every float-domain unary op, evaluated in double. Integer inputs promote to
- * double here and the result is stored back through the output dtype, which
- * matches the int->float promotion these ops imply mathematically.
+ * Evaluate a float-domain unary op in double.
  * @param type (UOpType)
  * @param x (double)
  * @param r (double*)
@@ -241,7 +209,7 @@ static int unary_f64(UOpType type, double x, double* r, struct IRNode* node) {
         return 0;
     case UOP_ROUND:
         *r = rint(x);
-        return 0; /* ties-to-even */
+        return 0;
     case UOP_TRUNC:
         *r = trunc(x);
         return 0;
@@ -296,8 +264,6 @@ static int unary_f64(UOpType type, double x, double* r, struct IRNode* node) {
     case UOP_ISFINITE:
         *r = isfinite(x) ? 1.0 : 0.0;
         return 0;
-    /* `x < 0 ? 0 : x`, not `x > 0 ? x : 0`: NaN fails both comparisons, so the
-     * second form returns 0 and hides it. Same result for finite values. */
     case UOP_RELU:
         *r = x < 0.0 ? 0.0 : x;
         return 0;
@@ -319,10 +285,6 @@ static int unary_f64(UOpType type, double x, double* r, struct IRNode* node) {
     case UOP_QUICK_GELU:
         *r = x * (1.0 / (1.0 + exp(-1.702 * x)));
         return 0;
-    /* Stable softplus: max(x,0) + log1p(exp(-|x|)).
-     * log(1 + y) loses most of y's significance when y is small -- softplus(-10)
-     * came out with 4e-4 relative error, four orders worse than float epsilon.
-     * log1p is exact there. */
     case UOP_SOFTPLUS:
         *r = fmax(x, 0.0) + log1p(exp(-fabs(x)));
         return 0;
@@ -351,11 +313,6 @@ static int unary_f64(UOpType type, double x, double* r, struct IRNode* node) {
         return 0;
     }
     case UOP_CELU: {
-        /* max(0,x) + min(0, a*(exp(x/a)-1)) is the textbook form, but fmax/fmin
-         * are IEEE maxNum/minNum: they return the *non*-NaN operand, so a NaN
-         * input came back as 0. The branch below is the same function for every
-         * alpha != 0 -- exactly one of the two terms is ever non-zero -- and it
-         * propagates NaN for free, like the ELU line above. */
         double alpha = cp ? (double)cp->min_val : 1.0;
         *r           = x > 0.0 ? x : alpha * (exp(x / alpha) - 1.0);
         return 0;
@@ -368,9 +325,7 @@ static int unary_f64(UOpType type, double x, double* r, struct IRNode* node) {
     case UOP_CLAMP: {
         double lo = cp ? (double)cp->min_val : -INFINITY;
         double hi = cp ? (double)cp->max_val : INFINITY;
-        /* fmax/fmin return the non-NaN operand by definition (IEEE maxNum), so
-         * clamping a NaN would silently yield the bound. */
-        *r = isnan(x) ? x : fmin(fmax(x, lo), hi);
+        *r        = isnan(x) ? x : fmin(fmax(x, lo), hi);
         return 0;
     }
     case UOP_LOGICAL_NOT:
@@ -406,7 +361,6 @@ static int binary_f64(UOpType type, double x, double y, double* r) {
     case UOP_POW:
         *r = pow(x, y);
         return 0;
-    /* NaN propagates, matching torch.maximum/minimum rather than IEEE maxNum. */
     case UOP_MAX:
         *r = (isnan(x) || isnan(y)) ? (x + y) : (x > y ? x : y);
         return 0;
@@ -416,9 +370,6 @@ static int binary_f64(UOpType type, double x, double y, double* r) {
     case UOP_MOD:
         *r = fmod(x, y);
         return 0;
-    /* floor, not trunc: UOP_IDIV is documented as floor(a/b) and the f32 path
-     * uses floorf. Truncating disagreed for negative operands (-1/2 gave 0
-     * instead of -1), so the same graph answered differently per dtype. */
     case UOP_IDIV:
         *r = (y != 0.0) ? floor(x / y) : 0.0;
         return 0;
@@ -459,8 +410,6 @@ static int binary_f64(UOpType type, double x, double y, double* r) {
     }
 }
 
-/* -------------------------------------------------- elementwise: i64 domain */
-
 /**
  * Bit-level ops. These have no meaningful float representation, so they run on
  * the integer accessors and reject float dtypes at the dispatch site.
@@ -487,7 +436,7 @@ static int binary_i64(UOpType type, int64_t x, int64_t y, int64_t* r) {
     case UOP_RSHIFT:
         *r = (y >= 0 && y < 64) ? (x >> y) : (x < 0 ? -1 : 0);
         return 0;
-    case UOP_IDIV: { /* floor division, see the f64 case */
+    case UOP_IDIV: {
         if (y == 0) {
             *r = 0;
             return 0;
@@ -517,9 +466,7 @@ static int is_bitwise_op(UOpType t) {
 }
 
 /**
- * Integer ops keep integer semantics on integer dtypes (C truncation for IDIV,
- * sign-following remainder for MOD); on float dtypes they fall to the f64
- * domain, where IDIV/MOD use trunc/fmod. Bitwise ops have no float form.
+ * Return whether an op on dtype dt should run with int64 semantics rather than f64.
  * @param t (UOpType)
  * @param dt (DType)
  * @return (int)
@@ -529,8 +476,6 @@ static int prefers_i64(UOpType t, DType dt) {
         return 0;
     return is_bitwise_op(t) || t == UOP_IDIV || t == UOP_MOD;
 }
-
-/* ---------------------------------------------------------- dispatch: unary */
 
 static int exec_unary(struct IRNode* node, Tensor* out) {
     Tensor* a = in_at(node, 0);
@@ -559,8 +504,6 @@ static int exec_unary(struct IRNode* node, Tensor* out) {
     return 0;
 }
 
-/* --------------------------------------------------------- dispatch: binary */
-
 static int exec_binary(struct IRNode* node, Tensor* out) {
     Tensor* a = in_at(node, 0);
     Tensor* b = in_at(node, 1);
@@ -582,7 +525,7 @@ static int exec_binary(struct IRNode* node, Tensor* out) {
         return 0;
     }
     if (is_bitwise_op(node->type))
-        return -1; /* undefined on float dtypes */
+        return -1;
 
     double probe;
     if (binary_f64(node->type, 1.0, 2.0, &probe) != 0)
@@ -597,15 +540,6 @@ static int exec_binary(struct IRNode* node, Tensor* out) {
     }
     return 0;
 }
-
-/* --------------------------------------------------------- layout / movement
- *
- * These ops relocate elements without inspecting their values, so they copy
- * `esz` bytes at a time. That is exact for every dtype -- including int64 and
- * the fp8 formats, which the f64 domain could not represent losslessly. Index,
- * mask and condition operands are read through the f64 accessor, since those
- * are numeric regardless of how they are stored.
- */
 
 #define ELEM_COPY(dst, di, src, si, esz)                                                           \
     memcpy((uint8_t*)(dst) + (di) * (esz), (const uint8_t*)(src) + (si) * (esz), (esz))
@@ -623,24 +557,18 @@ static size_t bcast_idx(const Tensor* inp, const Tensor* out, size_t flat_i) {
     if (inp->numel == out->numel)
         return flat_i;
 
-    size_t out_str[16], inp_str[16];
     int ond = out->ndim, ind = inp->ndim;
-    if (ond > 16 || ind > 16 || ond <= 0 || ind <= 0)
-        return 0;
-    out_str[ond - 1] = 1;
-    for (int d = ond - 2; d >= 0; d--)
-        out_str[d] = out_str[d + 1] * (size_t)out->shape[d + 1];
-    inp_str[ind - 1] = 1;
-    for (int d = ind - 2; d >= 0; d--)
-        inp_str[d] = inp_str[d + 1] * (size_t)inp->shape[d + 1];
-
-    size_t idx = 0, rem = flat_i;
-    for (int d = 0; d < ond; d++) {
-        size_t coord = rem / out_str[d];
-        rem %= out_str[d];
-        int id = d - (ond - ind); /* right-align input dims */
-        if (id >= 0 && inp->shape[id] > 1)
-            idx += coord * inp_str[id];
+    size_t idx = 0, rem = flat_i, in_stride = 1;
+    for (int d = ond - 1; d >= 0; d--) {
+        size_t extent = (size_t)out->shape[d];
+        size_t coord  = extent ? rem % extent : 0;
+        rem           = extent ? rem / extent : 0;
+        int id        = d - (ond - ind);
+        if (id >= 0 && id < ind) {
+            if (inp->shape[id] > 1)
+                idx += coord * in_stride;
+            in_stride *= (size_t)inp->shape[id];
+        }
     }
     return idx;
 }
@@ -658,10 +586,7 @@ static double num_at(struct IRNode* node, int i, size_t j) {
 }
 
 /**
- * Rank-agnostic index math for the layout kernels below. These mirror
- * pad_nd_f32/scatter_nd_f32/diagonal_nd_f32 in execution.c but move raw
- * elements, so one copy serves every dtype. Both paths were written with
- * ndim==1/2 special cases and no general arm; keep them general.
+ * Compute contiguous row-major strides for an n-d shape.
  * @param shape (const int*)
  * @param ndim (int)
  * @param st (size_t*)
@@ -821,9 +746,8 @@ static int diagonal_nd_typed(const void* ad, const Tensor* a, const Tensor* out,
 }
 
 /**
- * Non-float dtype path for the movement/layout ops (reshape, permute, slice,
- * ...): copy elements by index, element-size-generic, since the float kernels in
- * execution.c assume float32. Returns 0 on success, -1 if unsupported.
+ * Dtype-generic element copy for movement/layout ops on non-f32 tensors; 0 on success, -1 if
+ * unsupported.
  * @param node (struct IRNode*)
  * @param out (Tensor*)
  * @param od (void*)
@@ -838,9 +762,6 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
     size_t an      = a ? a->numel : 0;
 
     switch (node->type) {
-
-    /* --- creation: the lazy materializers already store through the output
-     * dtype, so they need no typed variant, only routing. --- */
     case UOP_FILL: {
         FillParams* p = (FillParams*)node->params;
         return cml_cpu_lazy_fill(out, p ? p->value : 0.0f);
@@ -868,16 +789,15 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         return p ? cml_cpu_lazy_rand_int(out, p->low, p->high) : -1;
     }
     case UOP_ALLOC:
-        return 0; /* buffer already allocated; contents are scratch */
+        return 0;
 
-    /* --- straight copies --- */
     case UOP_RESHAPE:
     case UOP_FLATTEN:
     case UOP_UNFLATTEN:
         if (!ad)
             return -1;
         if (od == ad)
-            return 0; /* view shares the buffer */
+            return 0;
         if (an == out->numel) {
             memcpy(od, ad, out->numel * esz);
             return 0;
@@ -902,8 +822,6 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
                 memcpy(od, ad, out->numel * esz);
             return 0;
         }
-        /* Output may alias the input buffer while being larger than it, so it
-         * needs storage of its own before the broadcast read/write. */
         if (od == ad) {
             void* nb = cml_buffer_cache_alloc(out->numel * esz);
             if (!nb)
@@ -1011,10 +929,6 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
     }
 
     case UOP_CAT: {
-        /* Was ndim 1/2 only; rank 3+ fell through to -1, so every non-f32
-         * concat on a higher-rank tensor failed the dispatcher. Each input
-         * contributes a contiguous run of `shape[dim] * inner` elements per
-         * outer slice, which is rank-agnostic. */
         CatParams* p = (CatParams*)node->params;
         int dim      = axis_of(p ? p->dim : 0, out->ndim);
         if (dim < 0 || node->num_inputs < 1)
@@ -1059,9 +973,6 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
     }
 
     case UOP_GATHER: {
-        /* out[o, j, k] = a[o, idx[j], k] - gather along `dim` with 1-D
-         * indices of any dtype (read through cml_load_i64). Mirrors the
-         * f32 kernel's layout in execution.c. */
         Tensor* idx = in_at(node, 1);
         if (!ad || !od || !idx || !idx->data || idx->numel == 0)
             return -1;
@@ -1104,6 +1015,8 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             return -1;
         size_t outer, cnt, inner;
         cml_lanes_of(a, dim, &outer, &cnt, &inner);
+        if (cnt == 0)
+            return 0;
         int s = (int)(((p->shift % (int)cnt) + (int)cnt) % (int)cnt);
         for (size_t o = 0; o < outer; o++)
             for (size_t j = 0; j < cnt; j++)
@@ -1211,6 +1124,8 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         int rows = a->shape[a->ndim - 2], cols = a->shape[a->ndim - 1];
         size_t plane = (size_t)rows * (size_t)cols;
         bool upper   = (node->type == UOP_TRIU);
+        if (plane == 0)
+            return 0;
         for (size_t b = 0; b < an / plane; b++)
             for (int r = 0; r < rows; r++)
                 for (int c = 0; c < cols; c++) {
@@ -1265,9 +1180,6 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         for (size_t i = 0; i < an && i < m->numel; i++)
             if (num_at(node, 1, i) != 0.0)
                 ELEM_COPY(od, cnt++, ad, i, esz);
-        /* Data-dependent length: tensor_data_ptr re-syncs the tensor's shape
-         * from the node after execution, so shrinking only `out` is undone
-         * and the caller sees stale elements past the real result. */
         for (size_t i = cnt; i < out->numel; i++)
             cml_store_f64(od, i, out->dtype, 0.0);
         if (node->output_shape && node->output_ndim == 1)
@@ -1293,7 +1205,7 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
 
     case UOP_PAD: {
         PadParams* p = (PadParams*)node->params;
-        if (!ad || !p || a->ndim <= 0 || a->ndim > 8)
+        if (!ad || !p || a->ndim <= 0 || a->ndim > 8 || out->ndim != a->ndim)
             return -1;
         pad_nd_typed(ad, a, out, od, p, esz);
         return 0;
@@ -1313,13 +1225,6 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
 static int exec_layout(struct IRNode* node, Tensor* out) {
     return layout_kernel(node, out, out->data);
 }
-
-/* ------------------------------------------------- reductions and ordering
- *
- * All of these run in the f64 domain and share the (outer, count, inner)
- * decomposition, so a single body handles any rank and any axis -- the f32
- * kernels these mirror only implement the 2-D and global cases.
- */
 
 /**
  * Reduce axis: the params' first dim, or -1 for a whole-tensor reduction.
@@ -1406,8 +1311,8 @@ static int exec_reduce_like(struct IRNode* node, Tensor* out) {
                     }
                 break;
             case UOP_LOGSUMEXP: {
-                double mx = -INFINITY;
-                for (size_t j = 0; j < cnt; j++) {
+                double mx = cml_load_f64(a->data, base, a->dtype);
+                for (size_t j = 1; j < cnt; j++) {
                     double v = cml_load_f64(a->data, base + j * inner, a->dtype);
                     if (v > mx)
                         mx = v;
@@ -1429,11 +1334,11 @@ static int exec_reduce_like(struct IRNode* node, Tensor* out) {
                     double d = cml_load_f64(a->data, base + j * inner, a->dtype) - mean;
                     v += d * d;
                 }
-                v /= (double)cnt; /* biased, matching the f32 kernel */
+                v /= (double)cnt;
                 acc = (t == UOP_STD) ? sqrt(v) : v;
                 break;
             }
-            default: { /* ARGMAX / ARGMIN */
+            default: {
                 bool want_max = (t == UOP_ARGMAX);
                 double best   = cml_load_f64(a->data, base, a->dtype);
                 size_t bi     = 0;
@@ -1503,14 +1408,14 @@ static int exec_cumulative(struct IRNode* node, Tensor* out) {
                     acc *= v;
                     break;
                 case UOP_CUMMAX:
-                    if (v > acc)
+                    if (v != v || v > acc)
                         acc = v;
                     break;
                 case UOP_CUMMIN:
-                    if (v < acc)
+                    if (v != v || v < acc)
                         acc = v;
                     break;
-                default: { /* logcumsumexp, running max for stability */
+                default: {
                     double mx = fmax(acc, v);
                     acc       = isinf(mx) && mx < 0 ? mx : mx + log(exp(acc - mx) + exp(v - mx));
                     break;
@@ -1523,9 +1428,7 @@ static int exec_cumulative(struct IRNode* node, Tensor* out) {
 }
 
 /**
- * Selection sort over one lane -- k passes for topk, full for sort. Matches the
- * f32 kernels' tie-breaking (first occurrence wins, since comparisons are
- * strict).
+ * Order one lane by selection sort (k passes for topk), first occurrence winning ties.
  * @param src (const void*)
  * @param dt (DType)
  * @param base (size_t)
@@ -1616,8 +1519,6 @@ static int exec_order(struct IRNode* node, Tensor* out) {
     return 0;
 }
 
-/* ------------------------------------------------------- remaining compute */
-
 static int exec_compute(struct IRNode* node, Tensor* out) {
     Tensor* a = in_at(node, 0);
     void* od  = out->data;
@@ -1625,7 +1526,6 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
         return -1;
 
     switch (node->type) {
-
     case UOP_NONZERO: {
         if (!a || !a->data)
             return -1;
@@ -1671,8 +1571,10 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
             return -1;
         if (a->ndim < 2 || w->ndim != 2)
             return -1;
-        size_t K    = (size_t)a->shape[a->ndim - 1];
-        size_t N    = (size_t)w->shape[0];
+        size_t K = (size_t)a->shape[a->ndim - 1];
+        size_t N = (size_t)w->shape[0];
+        if (K == 0 || (size_t)w->shape[1] != K)
+            return -1;
         size_t rows = a->numel / K;
         for (size_t m = 0; m < rows; m++)
             for (size_t n = 0; n < N; n++) {
@@ -1719,8 +1621,9 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                                 size_t si = (((size_t)n * C + c) * H + ih) * W + iw;
                                 double v  = cml_load_f64(a->data, si, a->dtype);
                                 if (is_max) {
-                                    if (v > acc)
+                                    if (v != v || v > acc || count == 0)
                                         acc = v;
+                                    count++;
                                 } else {
                                     acc += v;
                                     count++;
@@ -1729,7 +1632,7 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                         }
                         size_t oi = (((size_t)n * C + c) * OH + oh) * OW + ow;
                         cml_store_f64(od, oi, out->dtype,
-                                      is_max ? acc : (count ? acc / count : 0.0));
+                                      count ? (is_max ? acc : acc / count) : 0.0);
                     }
         return 0;
     }
@@ -1848,7 +1751,9 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
         Tensor* src         = in_at(node, 1);
         if (!a || !a->data || !src || !src->data || !p)
             return -1;
-        int dim      = p->dim;
+        int dim = axis_of(p->dim, src->ndim);
+        if (dim < 0)
+            return -1;
         size_t outer = 1, inner = 1;
         for (int d = 0; d < dim; d++)
             outer *= (size_t)src->shape[d];
@@ -2089,12 +1994,18 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
     }
 
     case UOP_FUSED_ELEMENTWISE: {
-        /* Same straight-line chain as the f32 kernel, evaluated one element at a
-         * time in double. Operand refs: >=0 external input, <0 prior step. */
         FusedElementwiseParams* p = (FusedElementwiseParams*)node->params;
         if (!p || p->num_steps <= 0 || p->num_steps > 256)
             return -1;
-        int ns       = p->num_steps;
+        int ns = p->num_steps;
+        if (!p->op || !p->a || !p->b || !p->c || !p->konst)
+            return -1;
+        for (int s = 0; s < ns; s++) {
+            int refs[3] = {p->a[s], p->b[s], p->c[s]};
+            for (int r = 0; r < 3; r++)
+                if (refs[r] != FUSED_UNUSED_REF && refs[r] < 0 && -refs[r] - 1 >= s)
+                    return -1;
+        }
         double* step = (double*)cml_malloc((size_t)ns * sizeof(double));
         if (!step)
             return -1;
@@ -2117,7 +2028,11 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                         continue;
                     size_t at = p->in_index && p->in_index[ref] ? (size_t)p->in_index[ref][i]
                                                                 : bidx(i, it->numel);
-                    *dst[r]   = cml_load_f64(it->data, at, it->dtype);
+                    if (at >= it->numel) {
+                        cml_free(step);
+                        return -1;
+                    }
+                    *dst[r] = cml_load_f64(it->data, at, it->dtype);
                 }
                 double r;
                 UOpType t = p->op[s];
@@ -2142,8 +2057,6 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
     }
 }
 
-/* ------------------------------------------------------------ entry point */
-
 static int dispatch(struct IRNode* node, Tensor* out) {
     if (exec_layout(node, out) == 0)
         return 0;
@@ -2163,11 +2076,7 @@ static int dispatch(struct IRNode* node, Tensor* out) {
 }
 
 /**
- * An output tensor is frequently a view sharing an input's buffer. Writing such
- * an output in place corrupts the source mid-kernel: a zero-fill of the
- * destination is a zero-fill of the input, and a sort writes lane elements it
- * has not read yet. Aliasing nodes are therefore computed into scratch and
- * copied back -- an extra copy on a path that is already the slow one.
+ * Return true when the output may alias an input buffer, so the node must compute into scratch.
  * @param node (struct IRNode*)
  * @return (bool)
  */
@@ -2176,12 +2085,37 @@ static bool writes_may_clobber_reads(struct IRNode* node) {
     case UOP_RESHAPE:
     case UOP_FLATTEN:
     case UOP_UNFLATTEN:
-        return false; /* identity when the buffer is shared */
+        return false;
     case UOP_EXPAND:
-        return false; /* allocates its own output before writing */
+        return false;
     default:
         return true;
     }
+}
+
+/**
+ * Detach a view output (SLICE/EXPAND) onto its own contiguous buffer so the kernel never writes
+ * through the view into the storage it aliases.
+ * @param out (Tensor*)
+ * @return (int)
+ */
+static int typed_unview_output(Tensor* out) {
+    void* nb = cml_buffer_cache_alloc(out->numel * cml_dtype_size(out->dtype));
+    if (!nb)
+        return -1;
+    out->data              = nb;
+    out->owns_data         = true;
+    out->from_buffer_cache = true;
+    out->storage_offset    = 0;
+    if (out->strides) {
+        size_t st = 1;
+        for (int d = out->ndim - 1; d >= 0; d--) {
+            out->strides[d] = st;
+            st *= (size_t)out->shape[d];
+        }
+    }
+    out->is_contiguous = true;
+    return 0;
 }
 
 /**
@@ -2200,6 +2134,12 @@ int cml_exec_typed(struct IRNode* node, Tensor* out) {
         if (node->inputs[i] && node->inputs[i]->data == out->data)
             aliases = true;
 
+    if ((node->type == UOP_SLICE || node->type == UOP_EXPAND) && (aliases || !out->owns_data)) {
+        if (typed_unview_output(out) != 0)
+            return -1;
+        aliases = false;
+    }
+
     if (!aliases || !writes_may_clobber_reads(node))
         return dispatch(node, out);
 
@@ -2208,10 +2148,8 @@ int cml_exec_typed(struct IRNode* node, Tensor* out) {
     void* tmp   = cml_malloc(out->numel * esz);
     if (!tmp)
         return -1;
-    out->data = tmp;
-    int rc    = dispatch(node, out);
-    /* A kernel may have swapped in a buffer of its own (EXPAND); copy back from
-     * wherever the result actually landed. */
+    out->data      = tmp;
+    int rc         = dispatch(node, out);
     void* produced = out->data;
     out->data      = saved;
     if (rc == 0 && produced)

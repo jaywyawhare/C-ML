@@ -1,14 +1,3 @@
-/* Fusion rules:
- *   elem -> elem  YES
- *   elem -> reduce YES (softmax as one kernel)
- *   reduce -> elem CONDITIONAL (allowed when reduce has single consumer whose
- *                   other inputs are the reduce's own inputs or constants)
- *   matmul/conv + elem YES (bias + activation)
- *   movement is free
- *
- * Buffer elimination: if every user of a producer lives in the same
- * fusion group, the intermediate buffer is eliminated (kept in registers). */
-
 #include "ops/ir/execution.h"
 #include "ops/ir/schedule.h"
 #include "ops/ir/memory_planner.h"
@@ -99,7 +88,7 @@ static CMLFusionGroup* fusion_group_create(void) {
         return NULL;
     }
 
-    g->type = SCHED_MOVEMENT; /* weakest type; promoted as nodes are added */
+    g->type = SCHED_MOVEMENT;
     return g;
 }
 
@@ -122,11 +111,9 @@ static int fusion_group_add_node(CMLFusionGroup* g, struct IRNode* node) {
     }
     g->nodes[g->num_nodes++] = node;
 
-    /* Update dominant type */
     CMLScheduleItemType kind = classify_fusion_op(node->type);
     g->type                  = dominant_type(g->type, kind);
 
-    /* Accumulate flops/memory estimates */
     size_t elems = node->output ? tensor_elems(node->output) : 0;
     switch (kind) {
     case SCHED_ELEMENTWISE:
@@ -154,7 +141,6 @@ static int fusion_group_add_node(CMLFusionGroup* g, struct IRNode* node) {
         break;
     }
 
-    /* Memory for inputs + output */
     if (node->output)
         g->total_memory += tensor_elems(node->output) * sizeof(float);
     for (int i = 0; i < node->num_inputs; i++) {
@@ -185,6 +171,31 @@ static void fusion_group_add_eliminated(CMLFusionGroup* g, int buffer_idx) {
     g->eliminated_buffers[g->num_eliminated++] = buffer_idx;
 }
 
+static void fusion_group_free(CMLFusionGroup* g);
+
+/**
+ * True when `consumer` is the only node in `graph` that reads `producer`'s output.
+ * @param graph (CMLGraph_t)
+ * @param producer (struct IRNode*)
+ * @param consumer (struct IRNode*)
+ * @return (bool)
+ */
+static bool fusion_sole_consumer(CMLGraph_t graph, struct IRNode* producer,
+                                 struct IRNode* consumer) {
+    int uses = 0, by_consumer = 0;
+    for (struct IRNode* p = graph->head; p; p = p->next) {
+        for (int k = 0; p->inputs && k < p->num_inputs; k++) {
+            if (p->inputs[k] != producer->output)
+                continue;
+            if (p != consumer)
+                return false;
+            uses++;
+            by_consumer = 1;
+        }
+    }
+    return uses > 0 && by_consumer;
+}
+
 /**
  * Append `group` to the schedule, growing the array as needed. A failed grow
  * drops the group rather than overrunning, as the inline version did.
@@ -196,8 +207,10 @@ static void fusion_push_group(CMLFusionSchedule* sched, CMLFusionGroup* group) {
     if (sched->num_groups >= sched->group_capacity) {
         int nc               = sched->group_capacity * 2;
         CMLFusionGroup** tmp = cml_realloc(sched->groups, (size_t)nc * sizeof(CMLFusionGroup*));
-        if (!tmp)
+        if (!tmp) {
+            fusion_group_free(group);
             return;
+        }
         sched->groups         = tmp;
         sched->group_capacity = nc;
     }
@@ -233,15 +246,11 @@ CMLFusionAnalysis cml_schedule_analyze_fusion(struct IRNode* a, struct IRNode* b
     if (!result.can_fuse)
         return result;
 
-    /* Estimate benefit: memory saved by not materializing intermediate */
     size_t a_out             = a->output ? tensor_elems(a->output) * sizeof(float) : 0;
     result.memory_saved      = a_out;
     result.eliminates_buffer = (a_out > 0);
 
-    /* Benefit heuristic: more memory saved -> higher benefit */
     if (a_out > 0) {
-        /* Rough: assume 10 GB/s bandwidth, 1 TFLOP/s compute
-         * Saving a_out bytes -> a_out / 10e9 seconds saved */
         result.benefit = 1.0f + (float)a_out / (1024.0f * 1024.0f);
     } else {
         result.benefit = 1.0f;
@@ -268,7 +277,6 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
     if (!sched)
         return NULL;
 
-    /* Handle NULL or empty graph */
     if (!graph || !graph->head || graph->node_count == 0) {
         sched->groups             = NULL;
         sched->num_groups         = 0;
@@ -282,7 +290,6 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
         return sched;
     }
 
-    /* Allocate group list */
     int cap       = graph->node_count < 16 ? 16 : graph->node_count;
     sched->groups = cml_calloc((size_t)cap, sizeof(CMLFusionGroup*));
     if (!sched->groups) {
@@ -297,7 +304,6 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
 
     CMLFusionGroup* cur = NULL;
 
-    /* Walk graph in topological order (head -> tail) */
     struct IRNode* node = graph->head;
     struct IRNode* prev = NULL;
 
@@ -306,12 +312,10 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
 
         CMLScheduleItemType kind = classify_fusion_op(node->type);
 
-        /* Movement is free -- always absorb into current group */
         if (kind == SCHED_MOVEMENT) {
             if (opts->enable_movement_fold && cur) {
                 fusion_group_add_node(cur, node);
             } else if (!cur) {
-                /* Start a new group just for the movement */
                 cur = fusion_group_create();
                 if (cur) {
                     cur->color = color++;
@@ -325,7 +329,6 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
             continue;
         }
 
-        /* Try to extend current group */
         if (cur && cur->num_nodes > 0 && opts->enable_fusion) {
             struct IRNode* last = cur->nodes[cur->num_nodes - 1];
             bool can_extend     = cml_schedule_can_fuse(last->type, node->type);
@@ -365,14 +368,10 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
                 }
             }
 
-            /* Respect max fused ops */
             if (can_extend && cur->num_nodes < opts->max_fused_ops) {
-                /* Check buffer elimination: if prev produced an output
-                 * and all its users are inside this group, eliminate it */
-                if (prev && prev->output) {
+                if (prev && prev->output && cur->nodes[cur->num_nodes - 1] == prev &&
+                    fusion_sole_consumer(graph, prev, node)) {
                     size_t saved = tensor_elems(prev->output) * sizeof(float);
-                    /* Heuristic: mark as eliminated (real check would
-                     * verify all users are in this group) */
                     fusion_group_add_eliminated(cur, cur->num_nodes - 1);
                     total_memory_saved += saved;
                 }
@@ -384,7 +383,6 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
             }
         }
 
-        /* Cannot extend -- flush current group and start new one */
         if (cur) {
             fusion_push_group(sched, cur);
         }
@@ -399,12 +397,10 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
         node = node->next;
     }
 
-    /* Flush last group */
     if (cur) {
         fusion_push_group(sched, cur);
     }
 
-    /* Build execution order */
     sched->execution_order = cml_calloc((size_t)sched->num_groups, sizeof(int));
     if (sched->execution_order) {
         if (opts->schedule_order == CML_SCHEDULE_ORDER_BFS && sched->num_groups > 1) {
@@ -504,7 +500,6 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
             cml_free(dep_counts);
             cml_free(in_degree);
 
-            /* Fall back to sequential order if BFS temporaries could not be allocated */
             if (!bfs_ok || sched->num_ordered == 0) {
                 for (int i = 0; i < sched->num_groups; i++) {
                     sched->execution_order[i] = i;
@@ -519,14 +514,12 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
         }
     }
 
-    /* Statistics */
     sched->total_ops_before   = total_ops;
     sched->total_groups_after = sched->num_groups;
     sched->fusion_ratio =
         (sched->num_groups > 0) ? (float)total_ops / (float)sched->num_groups : 0.0f;
     sched->memory_saved = total_memory_saved;
 
-    /* Build memory plan from fusion group buffer liveness */
     sched->memory_plan = NULL;
     if (sched->num_groups > 0) {
         int nb            = sched->num_groups;
@@ -543,7 +536,6 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
                 buf_first[i] = i;
                 buf_last[i]  = i;
 
-                /* Extend last_use to cover groups that consume this output */
                 for (int j = i + 1; j < nb; j++) {
                     CMLFusionGroup* consumer = sched->groups[j];
                     if (!consumer)
@@ -565,8 +557,6 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
                     }
                 }
             }
-            /* NO_MEMORY_PLANNER leaves memory_plan NULL, so buffers are allocated
-             * independently instead of sharing planner-assigned offsets. */
             sched->memory_plan = cml_flag_enabled(CML_FLAG_NO_MEMORY_PLANNER)
                                      ? NULL
                                      : cml_memory_plan_create(nb, buf_sizes, buf_first, buf_last);
@@ -672,14 +662,6 @@ int cml_ir_execute_fusion(CMLGraph_t ir) {
     if (!ir)
         return -1;
 
-    /* Pure-inference decompose: if this whole-graph execute is inference (no
-     * requires_grad node) and not yet decomposed, lower composites (RELU→MAX+FILL)
-     * so elementwise + epilogue fusion can collapse them. Restricted to inference
-     * because decomposing a training graph here (fwd+bwd, partially executed via
-     * this path) corrupts the buffer lifecycle - training graphs are already
-     * decomposed by the cml_ir_execute (backward) path anyway. Re-mark all nodes
-     * used since the new decomposed nodes weren't in the caller's DCE walk (a cold
-     * inference graph has no freed-tensor dead nodes to worry about). */
     if (!ir->is_decomposed) {
         int has_grad = 0;
         for (struct IRNode* p = ir->head; p; p = p->next)
@@ -694,14 +676,9 @@ int cml_ir_execute_fusion(CMLGraph_t ir) {
         }
     }
 
-    /* Real kernel fusion: collapse maximal single-use elementwise chains into
-     * UOP_FUSED_ELEMENTWISE nodes so cpu_execute_node runs each chain as ONE
-     * per-element loop with register-held intermediates (no intermediate buffer
-     * materialization). Safe wrt autodiff - only fuses use_count==1 edges. */
     int fused = cml_ir_fuse_elementwise(ir);
     if (fused > 0)
         LOG_DEBUG("Real fusion collapsed %d elementwise chain(s)", fused);
-    /* Fold bias+activation epilogues into their gemms (inference path too). */
     cml_ir_fuse_matmul_epilogue(ir);
 
     return cpu_execute_ir(ir);

@@ -41,9 +41,7 @@ static void remap_srcs(LinearOp* op, int old_reg, int new_reg) {
 }
 
 /**
- * Split op `i` into `lanes` scalar copies, one fresh vreg per lane, and point
- * later references to the original destination at the first lane's register.
- * `remap_store_dest` also rewrites stores that wrote to it.
+ * Split op `i` into `lanes` scalar copies with fresh vregs and remap later references to lane 0.
  * @param prog (struct LinearProgram*)
  * @param i (int)
  * @param lanes (int)
@@ -110,17 +108,14 @@ int cml_devectorize(struct LinearProgram* prog) {
         int expanded = vw;
 
         if (op->kind == LINOP_LOAD || op->kind == LINOP_COMPUTE) {
-            /* A compute result may also be the destination of a later store,
-               which a load's result never is. */
             if (scalarize_op(prog, i, expanded, op->kind == LINOP_COMPUTE) != 0)
                 return -1;
             i += expanded;
-
         } else if (op->kind == LINOP_STORE) {
+            LinearOp scalar0 = *op;
             if (ensure_capacity(prog, expanded - 1) != 0)
                 return -1;
 
-            LinearOp scalar0  = *op;
             scalar0.vec_width = 1;
             prog->ops[i]      = scalar0;
 
@@ -153,12 +148,12 @@ int cml_expand_groups(struct LinearProgram* prog) {
 
     int i = 0;
     while (i < prog->num_ops) {
-        LinearOp* op = &prog->ops[i];
-
-        if (op->kind == LINOP_LOOP && op->loop_extent > MAX_WORKGROUP_EXTENT) {
-            int extent     = op->loop_extent;
-            int chunk      = MAX_WORKGROUP_EXTENT;
-            int num_chunks = (extent + chunk - 1) / chunk;
+        if (prog->ops[i].kind == LINOP_LOOP && prog->ops[i].loop_extent > MAX_WORKGROUP_EXTENT) {
+            const LinearOp hdr = prog->ops[i];
+            const LinearOp* op = &hdr;
+            int extent         = op->loop_extent;
+            int chunk          = MAX_WORKGROUP_EXTENT;
+            int num_chunks     = (extent + chunk - 1) / chunk;
 
             if (num_chunks <= 1) {
                 i++;

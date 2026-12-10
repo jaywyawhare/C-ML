@@ -1,16 +1,3 @@
-/*
- * ONNX model export.
- *
- * Serializes a CML IR graph to the ONNX protobuf format (opset 12), reusing
- * the CMLONNXModel-era conventions the importer (onnx_ops.c) parses. The
- * exporter and importer are independent implementations, so a model is
- * validated by exporting it, parsing it back with cml_onnx_load_buffer, and
- * executing it with cml_onnx_run -- agreement with the original eager result
- * exercises both directions.
- *
- * Ops with no ONNX equivalent fail loudly with the UOp name rather than
- * emitting garbage.
- */
 #include "core/onnx.h"
 #include "ops/ir/ir.h"
 #include "ops/ir/internal.h"
@@ -21,8 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-
-/* ── minimal protobuf writer ──────────────────────────────────────────────── */
 
 typedef struct {
     uint8_t* data;
@@ -84,7 +69,7 @@ static bool pb_put(PBBuf* b, const void* p, size_t n) {
     if (!pb_reserve(b, n))
         return false;
     if (n && p)
-        memcpy(b->data + b->len, p, n); /* memcpy(_, NULL, 0) is UB */
+        memcpy(b->data + b->len, p, n);
     b->len += n;
     return true;
 }
@@ -199,26 +184,22 @@ static bool pb_field_packed_int64(PBBuf* b, int field, const int64_t* v, int n) 
     return ok;
 }
 
-/* ── ONNX constants ───────────────────────────────────────────────────────── */
-
 #define OATTR_FLOAT 1
 #define OATTR_INT 2
 #define OATTR_STRING 3
 #define OATTR_FLOATS 6
 #define OATTR_INTS 7
 
-/* ── export context ───────────────────────────────────────────────────────── */
-
 typedef struct {
     Tensor* t;
-    char name[64];
+    char* name;
 } TensorName;
 
 typedef struct {
-    PBBuf nodes;        /* repeated NodeProto      */
-    PBBuf initializers; /* repeated TensorProto    */
-    PBBuf vi_inputs;    /* ValueInfoProto, inputs  */
-    PBBuf vi_outputs;   /* ValueInfoProto, outputs */
+    PBBuf nodes;
+    PBBuf initializers;
+    PBBuf vi_inputs;
+    PBBuf vi_outputs;
 
     TensorName* names;
     int num_names;
@@ -271,9 +252,23 @@ static const char* intern_name(ExportCtx* c, Tensor* t, const char* name) {
         c->names     = nn;
         c->cap_names = nc;
     }
+    const char* base = name ? name : "";
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s", base);
+    for (int i = 0; base[0] && i < c->num_names; i++) {
+        if (strcmp(c->names[i].name, buf) == 0) {
+            snprintf(buf, sizeof(buf), "%s_%d", base, c->num_names);
+            break;
+        }
+    }
+    char* copy = strdup(buf);
+    if (!copy) {
+        ctx_error(c, "out of memory");
+        return NULL;
+    }
     TensorName* e = &c->names[c->num_names++];
     e->t          = t;
-    snprintf(e->name, sizeof(e->name), "%s", name ? name : "");
+    e->name       = copy;
     return e->name;
 }
 
@@ -323,20 +318,33 @@ static bool emit_initializer(ExportCtx* c, Tensor* t, const char* name) {
         ctx_error(c, "unsupported dtype %d for initializer", (int)t->dtype);
         return false;
     }
+    if (t->ndim > 8 || t->device != DEVICE_CPU) {
+        ctx_error(c, "initializer '%s' must be a CPU tensor of rank <= 8", name);
+        return false;
+    }
+    Tensor* src = (t->is_contiguous || t->numel == 0) ? t : tensor_contiguous(t);
+    if (!src || (src != t && (tensor_ensure_executed(src) != 0 || !src->data))) {
+        if (src && src != t)
+            tensor_free(src);
+        ctx_error(c, "cannot materialize initializer '%s'", name);
+        return false;
+    }
     PBBuf tp;
     pb_init(&tp);
     bool ok = true;
     if (t->ndim > 0) {
         int64_t dims[8];
-        for (int i = 0; i < t->ndim && i < 8; i++)
+        for (int i = 0; i < t->ndim; i++)
             dims[i] = t->shape[i];
         ok = pb_field_packed_int64(&tp, 1, dims, t->ndim);
     }
     ok = ok && pb_field_varint(&tp, 2, (uint64_t)et);
     ok = ok && pb_field_str(&tp, 8, name);
-    ok = ok && pb_field_len(&tp, 9, t->data, t->numel * cml_dtype_size(t->dtype));
+    ok = ok && pb_field_len(&tp, 9, src->data, t->numel * cml_dtype_size(t->dtype));
     ok = ok && pb_field_buf(&c->initializers, 5, &tp);
     pb_free(&tp);
+    if (src != t)
+        tensor_free(src);
     if (ok)
         c->num_initializers++;
     else
@@ -410,10 +418,6 @@ static bool emit_value_info(PBBuf* dst, int field, Tensor* t, const char* name) 
     return ok;
 }
 
-/* AttributeProto emitters. Attributes are collected individually and each is
- * written to the NodeProto as its own tag-5 length-delimited field; bundling
- * several messages under one header would produce a single malformed
- * AttributeProto. */
 #define ATTR_MAX 16
 
 typedef struct {
@@ -499,15 +503,15 @@ static bool emit_node_full(ExportCtx* c, const char* op_type, const char* const*
     pb_init(&nd);
     bool ok = true;
     for (int i = 0; i < nin; i++)
-        ok = ok && pb_field_str(&nd, 1, ins[i]); /* input (repeated) */
-    ok = ok && pb_field_str(&nd, 2, out_name);   /* output */
+        ok = ok && pb_field_str(&nd, 1, ins[i]);
+    ok = ok && pb_field_str(&nd, 2, out_name);
     char name[80];
     snprintf(name, sizeof(name), "%s_%d", op_type, c->num_nodes_emitted);
-    ok = ok && pb_field_str(&nd, 3, name);    /* name */
-    ok = ok && pb_field_str(&nd, 4, op_type); /* op_type */
+    ok = ok && pb_field_str(&nd, 3, name);
+    ok = ok && pb_field_str(&nd, 4, op_type);
     if (attrs)
         for (int i = 0; i < attrs->n; i++)
-            ok = ok && pb_field_buf(&nd, 5, &attrs->msgs[i]); /* attribute */
+            ok = ok && pb_field_buf(&nd, 5, &attrs->msgs[i]);
     ok = ok && pb_field_buf(&c->nodes, 1, &nd);
     pb_free(&nd);
     if (attrs)
@@ -534,8 +538,6 @@ static int norm_axis(int axis, int rank) {
     return axis;
 }
 
-/* ── op mapping ───────────────────────────────────────────────────────────── */
-
 /**
  * Map an IR UOp type to its ONNX op name; NULL for ops with no direct equivalent.
  * @param n (struct IRNode*)
@@ -543,7 +545,6 @@ static int norm_axis(int axis, int rank) {
  */
 static const char* map_uop(struct IRNode* n) {
     switch (n->type) {
-    /* elementwise binary */
     case UOP_ADD:
         return "Add";
     case UOP_SUB:
@@ -559,7 +560,6 @@ static const char* map_uop(struct IRNode* n) {
     case UOP_POW:
         return "Pow";
 
-    /* comparisons */
     case UOP_CMPLT:
         return "Less";
     case UOP_CMPGT:
@@ -571,7 +571,6 @@ static const char* map_uop(struct IRNode* n) {
     case UOP_CMPGE:
         return "GreaterOrEqual";
 
-    /* elementwise unary */
     case UOP_NEG:
         return "Neg";
     case UOP_EXP:
@@ -601,7 +600,6 @@ static const char* map_uop(struct IRNode* n) {
     case UOP_ERF:
         return "Erf";
 
-    /* activations */
     case UOP_RELU:
         return "Relu";
     case UOP_SOFTPLUS:
@@ -611,7 +609,6 @@ static const char* map_uop(struct IRNode* n) {
     case UOP_HARD_TANH:
         return "HardTanh";
 
-    /* matmul / movement / misc */
     case UOP_MATMUL:
         return "MatMul";
     case UOP_RESHAPE:
@@ -633,7 +630,6 @@ static const char* map_uop(struct IRNode* n) {
     case UOP_CLAMP:
         return "Clip";
 
-    /* conv/pool */
     case UOP_CONV2D:
         return "Conv";
     case UOP_MAXPOOL2D:
@@ -643,7 +639,6 @@ static const char* map_uop(struct IRNode* n) {
     case UOP_CONV_TRANSPOSE2D:
         return "ConvTranspose";
 
-    /* reductions */
     case UOP_SUM:
         return "ReduceSum";
     case UOP_MEAN:
@@ -661,9 +656,7 @@ static const char* map_uop(struct IRNode* n) {
 }
 
 /**
- * Rank of node input `i`. Prefers the `input_ndims` snapshot: the `inputs`
- * Tensor* array can be cleared once the graph is realized, and reading ndim
- * straight off it then yields 0. Returns 0 when neither is available.
+ * Rank of node input i, preferring the input_ndims snapshot; 0 if unknown.
  * @param n (struct IRNode*)
  * @param i (int)
  * @return (int)
@@ -692,7 +685,11 @@ static bool build_attrs(ExportCtx* c, struct IRNode* n, AttrList* attrs) {
             return false;
         }
         int64_t perm[8];
-        for (int i = 0; i < p->num_dims && i < 8; i++)
+        if (p->num_dims < 0 || p->num_dims > 8) {
+            ctx_error(c, "Permute rank %d exceeds 8", p->num_dims);
+            return false;
+        }
+        for (int i = 0; i < p->num_dims; i++)
             perm[i] = p->perm[i];
         return attr_ints(attrs, "perm", perm, p->num_dims);
     }
@@ -702,9 +699,6 @@ static bool build_attrs(ExportCtx* c, struct IRNode* n, AttrList* attrs) {
                attr_float_attr(attrs, "max", p ? p->max_val : 3.4e38f);
     }
     case UOP_FLATTEN: {
-        /* Only the flatten-to-the-end case reaches here; export_special has
-         * already lowered a partial range to Reshape. `axis` indexes the input's
-         * dims, so it normalizes against the input rank. */
         FlattenParams* p = (FlattenParams*)n->params;
         int axis         = p ? p->start_dim : 1;
         int in_rank      = input_rank(n, 0);
@@ -716,7 +710,7 @@ static bool build_attrs(ExportCtx* c, struct IRNode* n, AttrList* attrs) {
     }
     case UOP_GATHER: {
         GatherParams* p = (GatherParams*)n->params;
-        int rank        = n->inputs[0] ? n->inputs[0]->ndim : 0;
+        int rank        = input_rank(n, 0);
         return attr_int(attrs, "axis", norm_axis(p ? p->dim : 0, rank));
     }
     case UOP_SUM:
@@ -728,8 +722,12 @@ static bool build_attrs(ExportCtx* c, struct IRNode* n, AttrList* attrs) {
         bool ok         = attr_int(attrs, "keepdims", (p && p->keepdim) ? 1 : 0);
         if (p && p->dims && p->num_dims > 0) {
             int64_t axes[8];
-            int rank = n->inputs[0] ? n->inputs[0]->ndim : 0;
-            for (int i = 0; i < p->num_dims && i < 8; i++)
+            int rank = input_rank(n, 0);
+            if (p->num_dims > 8) {
+                ctx_error(c, "reduction over %d axes exceeds 8", p->num_dims);
+                return false;
+            }
+            for (int i = 0; i < p->num_dims; i++)
                 axes[i] = norm_axis(p->dims[i], rank);
             ok = attr_ints(attrs, "axes", axes, p->num_dims) && ok;
         }
@@ -750,9 +748,6 @@ static bool build_attrs(ExportCtx* c, struct IRNode* n, AttrList* attrs) {
                          4) &&
                attr_int(attrs, "group", p->groups);
     }
-    /* ConvTranspose was mapped to an ONNX op name but emitted with no attributes
-     * at all, so a loader fell back to defaults (kernel inferred, stride 1, no
-     * padding) and computed something else entirely. */
     case UOP_CONV_TRANSPOSE2D: {
         ConvTranspose2DParams* p = (ConvTranspose2DParams*)n->params;
         if (!p) {
@@ -808,7 +803,7 @@ static const char* ensure_one_scalar(ExportCtx* c) {
     if (existing)
         return "cml_one_f32";
 
-    TensorConfig cfg = {0};
+    TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .has_dtype = true};
     int s[1]         = {1};
     float v          = 1.0f;
     Tensor* one      = tensor_from_data(&v, s, 1, &cfg);
@@ -838,10 +833,6 @@ static const char* emit_shape_initializer(ExportCtx* c, const int* shape, int nd
     }
     for (int i = 0; i < ndim; i++)
         sv[i] = shape[i];
-    /* A shape operand is a 1-D int64 tensor holding `ndim` values, so TensorProto
-     * dims is [ndim] -- not the shape values themselves. Passing `sv` here
-     * declared a tensor of prod(sv) int64s while supplying only ndim of them, so
-     * the importer computed the wrong element count and Reshape failed. */
     int64_t dims[1] = {ndim};
     PBBuf tp;
     pb_init(&tp);
@@ -860,9 +851,7 @@ static const char* emit_shape_initializer(ExportCtx* c, const int* shape, int nd
 }
 
 /**
- * Emit a node whose operand set differs from the raw IR inputs.
- * Returns 0 = fully handled, -1 = error. `out_name` is the exported name of
- * this node's output tensor.
+ * Emit a node whose ONNX operands differ from its IR inputs; return 0 or -1.
  * @param c (ExportCtx*)
  * @param n (struct IRNode*)
  * @param in_names (const char* const*)
@@ -874,7 +863,6 @@ static int export_special(ExportCtx* c, struct IRNode* n, const char* const* in_
                           const char* out_name) {
     switch (n->type) {
     case UOP_LINEAR: {
-        /* Gemm(A, B, C?) with transB=1 */
         AttrList attrs = {0};
         bool ok        = attr_int(&attrs, "alpha", 1) && attr_int(&attrs, "beta", 1) &&
                   attr_int(&attrs, "transA", 0) && attr_int(&attrs, "transB", 1);
@@ -893,22 +881,13 @@ static int export_special(ExportCtx* c, struct IRNode* n, const char* const* in_
         return emit_node_full(c, "Mul", ins, 2, out_name, NULL) ? 0 : -1;
     }
     case UOP_FLATTEN: {
-        /* ONNX Flatten always collapses everything from `axis` to the end, so a
-         * flatten that stops short of the last dim has no single-op equivalent.
-         * The node's output shape is already known, though, so an explicit
-         * Reshape expresses it exactly. The full-tail case falls through to the
-         * generic path, which emits a plain Flatten with an `axis` attribute.
-         *
-         * end_dim indexes the INPUT's dims, so it must be compared against the
-         * input rank. The previous check compared it against the output rank,
-         * which only coincides when exactly two dims are being collapsed. */
         FlattenParams* p = (FlattenParams*)n->params;
         if (!p)
             return 1;
         int in_rank = input_rank(n, 0);
         int end     = p->end_dim < 0 ? p->end_dim + in_rank : p->end_dim;
         if (in_rank > 0 && end == in_rank - 1)
-            return 1; /* flattens to the end: a plain Flatten says it */
+            return 1;
         if (n->output_ndim <= 0 || !n->output_shape) {
             ctx_error(c, "Flatten missing output shape for Reshape lowering");
             return -1;
@@ -920,6 +899,30 @@ static int export_special(ExportCtx* c, struct IRNode* n, const char* const* in_
             return -1;
         const char* ins[2] = {in_names[0], shp};
         return emit_node_full(c, "Reshape", ins, 2, out_name, NULL) ? 0 : -1;
+    }
+    case UOP_SLICE: {
+        SliceParams* p = (SliceParams*)n->params;
+        if (!p || !p->start || !p->end || p->num_dims < 1 || p->num_dims > 8) {
+            ctx_error(c, "Slice missing params");
+            return -1;
+        }
+        int axes[8], steps[8];
+        for (int i = 0; i < p->num_dims; i++) {
+            axes[i]  = i;
+            steps[i] = p->step ? p->step[i] : 1;
+        }
+        char b0[96], b1[96], b2[96], b3[96];
+        snprintf(b0, sizeof(b0), "%s_starts", out_name);
+        snprintf(b1, sizeof(b1), "%s_ends", out_name);
+        snprintf(b2, sizeof(b2), "%s_axes", out_name);
+        snprintf(b3, sizeof(b3), "%s_steps", out_name);
+        if (!emit_shape_initializer(c, p->start, p->num_dims, b0) ||
+            !emit_shape_initializer(c, p->end, p->num_dims, b1) ||
+            !emit_shape_initializer(c, axes, p->num_dims, b2) ||
+            !emit_shape_initializer(c, steps, p->num_dims, b3))
+            return -1;
+        const char* ins[5] = {in_names[0], b0, b1, b2, b3};
+        return emit_node_full(c, "Slice", ins, 5, out_name, NULL) ? 0 : -1;
     }
     case UOP_RESHAPE:
     case UOP_EXPAND: {
@@ -940,7 +943,7 @@ static int export_special(ExportCtx* c, struct IRNode* n, const char* const* in_
                    : -1;
     }
     default:
-        return 1; /* generic emission */
+        return 1;
     }
 }
 
@@ -974,7 +977,6 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
 
     int rc = -1;
 
-    /* Walk head -> tail; producers precede consumers. */
     int idx          = 0;
     struct IRNode* n = ir->head;
     for (; n; n = n->next, idx++) {
@@ -982,8 +984,6 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
         if (!out)
             continue;
 
-        /* Zero-input creation ops become plain initializers when their value
-         * is already materialized (constants, fills, seeds). */
         if (n->num_inputs == 0) {
             if (out->data || (tensor_data_ptr(out) != NULL)) {
                 char nm[40];
@@ -999,12 +999,11 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
             goto done;
         }
 
-        /* Output name: prefer the node's own stable name, else generate. */
         const char* out_name = lookup_name(&c, out);
         if (!out_name) {
             char gen[48];
-            if (out->ir_node && out->ir_node->output_name && out->ir_node->output_name[0])
-                snprintf(gen, sizeof(gen), "%s", out->ir_node->output_name);
+            if (out->ir_node)
+                cml_ir_node_label(out->ir_node, gen, sizeof(gen));
             else
                 snprintf(gen, sizeof(gen), "n_%d", idx);
             out_name = intern_name(&c, out, gen);
@@ -1018,13 +1017,15 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
             goto done;
         }
         if (!op_type)
-            op_type = "Add"; /* placeholder; special-cased below */
+            op_type = "Add";
 
-        /* Resolve operand names. Producers were emitted earlier (head->tail),
-         * so their tensors are already registered under their exported names;
-         * eager leaves become graph inputs or initializers. */
         const char* in_names[CML_ONNX_MAX_INPUTS];
-        int nin = n->num_inputs < CML_ONNX_MAX_INPUTS ? n->num_inputs : CML_ONNX_MAX_INPUTS;
+        if (n->num_inputs > CML_ONNX_MAX_INPUTS) {
+            ctx_error(&c, "node %s has %d inputs (max %d)", out_name, n->num_inputs,
+                      CML_ONNX_MAX_INPUTS);
+            goto done;
+        }
+        int nin = n->num_inputs;
         for (int i = 0; i < nin; i++) {
             Tensor* t = n->inputs[i];
             if (!t) {
@@ -1034,10 +1035,8 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
             if (t->ir_node) {
                 const char* nm = lookup_name(&c, t);
                 if (!nm) {
-                    /* producer not yet visited (shared subgraph reordered?) --
-                     * register under the producer's stable name now; its own
-                     * emission will reuse the registration. */
-                    nm = intern_name(&c, t, t->ir_node->output_name ? t->ir_node->output_name : "");
+                    char gen[48];
+                    nm = intern_name(&c, t, cml_ir_node_label(t->ir_node, gen, sizeof(gen)));
                     if (!nm || nm[0] == '\0') {
                         ctx_error(&c, "unnamed producer for input %d", i);
                         goto done;
@@ -1074,7 +1073,6 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
         }
     }
 
-    /* Graph input value infos */
     for (int i = 0; i < num_inputs; i++) {
         Tensor* t = graph_inputs[i];
         if (!t) {
@@ -1083,13 +1081,11 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
         }
         char nm[32];
         snprintf(nm, sizeof(nm), "input_%d", i);
-        /* Reuse an already-interned name if the tensor has one; otherwise
-         * intern the input_%d name we just built. */
         const char* name = lookup_name(&c, t);
         if (!name) {
-            if (!intern_name(&c, t, nm))
+            name = intern_name(&c, t, nm);
+            if (!name)
                 goto done;
-            name = nm;
         }
         if (!emit_value_info(&c.vi_inputs, 11, t, name)) {
             ctx_error(&c, "value info failed for %s", name);
@@ -1097,17 +1093,15 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
         }
     }
 
-    /* Graph output value infos */
     for (int i = 0; i < num_outputs; i++) {
         Tensor* t = graph_outputs[i];
         if (!t) {
             ctx_error(&c, "NULL graph output %d", i);
             goto done;
         }
-        char on[32]; /* must outlive the if-block: nm may alias it below */
+        char on[32];
         const char* nm = lookup_name(&c, t);
         if (!nm) {
-            /* eager leaf output: identity-copy from an initializer */
             const char* ln = leaf_name(&c, t);
             if (!ln)
                 goto done;
@@ -1122,34 +1116,22 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
         }
     }
 
-    /* Assemble ModelProto */
     {
         PBBuf graph, opset, model;
         pb_init(&graph);
         pb_init(&opset);
         pb_init(&model);
 
-        /* The accumulators already hold fully-tagged repeated elements
-         * (each NodeProto/TensorProto/ValueInfoProto was written with its own
-         * field tag on emission), so they are appended verbatim -- wrapping
-         * them in pb_field_buf here would produce one giant sub-message. */
-        bool ok = pb_put(&graph, c.nodes.data, c.nodes.len) &&               /* node */
-                  pb_field_str(&graph, 2, "cml_graph") &&                    /* name */
-                  pb_put(&graph, c.initializers.data, c.initializers.len) && /* initializer */
-                  pb_put(&graph, c.vi_inputs.data, c.vi_inputs.len) &&       /* input */
-                  pb_put(&graph, c.vi_outputs.data, c.vi_outputs.len);       /* output */
+        bool ok = pb_put(&graph, c.nodes.data, c.nodes.len) &&
+                  pb_field_str(&graph, 2, "cml_graph") &&
+                  pb_put(&graph, c.initializers.data, c.initializers.len) &&
+                  pb_put(&graph, c.vi_inputs.data, c.vi_inputs.len) &&
+                  pb_put(&graph, c.vi_outputs.data, c.vi_outputs.len);
 
-        /* OperatorSetIdProto{domain=1 "", version=2}
-         *
-         * Opset 12, not 11: the exporter emits LessOrEqual and GreaterOrEqual
-         * (from UOP_CMPLE/UOP_CMPGE), which were introduced in 12. Declaring 11
-         * while using them makes strict external loaders reject the model. */
         ok = ok && pb_field_str(&opset, 1, "") && pb_field_varint(&opset, 2, 12);
 
-        ok = ok && pb_field_varint(&model, 1, 8) && /* ir_version */
-             pb_field_str(&model, 2, "cml") &&      /* producer_name */
-             pb_field_buf(&model, 7, &graph) &&     /* graph */
-             pb_field_buf(&model, 8, &opset);       /* opset_import */
+        ok = ok && pb_field_varint(&model, 1, 8) && pb_field_str(&model, 2, "cml") &&
+             pb_field_buf(&model, 7, &graph) && pb_field_buf(&model, 8, &opset);
 
         if (ok) {
             FILE* f = fopen(filepath, "wb");
@@ -1181,6 +1163,8 @@ done:
     pb_free(&c.initializers);
     pb_free(&c.vi_inputs);
     pb_free(&c.vi_outputs);
+    for (int i = 0; i < c.num_names; i++)
+        free(c.names[i].name);
     free(c.names);
     if (rc != 0)
         LOG_ERROR("onnx_export: export failed: %s", c.err[0] ? c.err : "unknown error");

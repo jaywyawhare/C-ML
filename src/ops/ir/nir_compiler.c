@@ -8,7 +8,6 @@
 #ifndef _WIN32
 #include <dlfcn.h>
 #else
-/* Minimal shim so the rest of the file compiles on Windows. */
 #include <windows.h>
 #define dlopen(path, flags) ((void*)LoadLibraryA(path))
 #define dlsym(handle, sym) ((void*)GetProcAddress((HMODULE)(handle), (sym)))
@@ -18,14 +17,7 @@
 #endif
 
 static const char* nir_target_names[] = {
-    "radeonsi",  /* NIR_TARGET_RADEONSI */
-    "iris",      /* NIR_TARGET_IRIS     */
-    "turnip",    /* NIR_TARGET_TURNIP   */
-    "panfrost",  /* NIR_TARGET_PANFROST */
-    "freedreno", /* NIR_TARGET_FREEDRENO */
-    "nvk",       /* NIR_TARGET_NVK      */
-    "radv",      /* NIR_TARGET_RADV     */
-    "llvmpipe",  /* NIR_TARGET_LLVMPIPE */
+    "radeonsi", "iris", "turnip", "panfrost", "freedreno", "nvk", "radv", "llvmpipe",
 };
 
 static const char* mesa_lib_names[] = {"libmesa_nir.so", "libmesa-nir.so", "libmesa_nir.so.0",
@@ -68,8 +60,6 @@ static int load_nir_symbols(CMLNIRCompiler* c) {
     if (!lib)
         return -1;
 
-    /* Cast through a union to avoid pedantic -Wpedantic warnings about
-     * converting between dlsym's void* and function pointers.           */
 #define LOAD_SYM(field, name)                                                                      \
     do {                                                                                           \
         void* _s = resolve(lib, name);                                                             \
@@ -100,8 +90,6 @@ bool cml_nir_available(void) {
     if (!lib)
         return false;
 
-    /* Check for at least one key symbol that proves this is a real Mesa
-     * NIR library and not some unrelated libmesa.                        */
     bool ok = (dlsym(lib, "nir_builder_init_simple_shader") != NULL);
     dlclose(lib);
     return ok;
@@ -125,11 +113,9 @@ CMLNIRCompiler* cml_nir_compiler_create(CMLNIRTarget target) {
 
     c->target = target;
 
-    /* Try to load Mesa */
     c->mesa_lib = try_open_mesa();
     if (!c->mesa_lib) {
         LOG_INFO("NIR: Mesa library not found -- compiler will be non-functional");
-        /* Still return a valid struct so create/free lifecycle is safe. */
         return c;
     }
 
@@ -141,7 +127,7 @@ CMLNIRCompiler* cml_nir_compiler_create(CMLNIRTarget target) {
     }
 
     c->initialized = true;
-    c->version     = 1; /* NIR version marker */
+    c->version     = 1;
     LOG_INFO("NIR: compiler ready for target %s", cml_nir_target_name(target));
     return c;
 }
@@ -160,8 +146,6 @@ void cml_nir_compiler_free(CMLNIRCompiler* compiler) {
         compiler->spirv_output = NULL;
     }
 
-    /* If a NIR shader was created we would call nir_shader_destroy here,
-     * but since we do not keep a persistent shader this is a no-op.     */
     compiler->nir_shader = NULL;
 
     if (compiler->mesa_lib) {
@@ -188,26 +172,15 @@ int cml_nir_emit_uop(CMLNIRCompiler* compiler, UOpType op, int num_inputs) {
         return -1;
     }
 
-    /*
-     * Map UOp to NIR builder call.  The actual builder pointer lives in
-     * compiler->nir_shader (cast to nir_builder*).  Because we do not
-     * have Mesa headers at compile-time we call through the resolved
-     * function pointers stored in the compiler struct.
-     *
-     * The 'inputs' are opaque nir_ssa_def* values tracked by the
-     * builder; we model them as void* here.
-     */
-    void* builder = compiler->nir_shader; /* nir_builder* */
-    (void)builder;                        /* used by NIR calls when wired up */
-    (void)num_inputs;                     /* validated per-op below */
+    void* builder = compiler->nir_shader;
+    (void)builder;
+    (void)num_inputs;
 
     switch (op) {
     case UOP_ADD:
         if (!compiler->nir_fadd)
             return -1;
-        /* Caller must have pushed two SSA defs; we use placeholders here
-         * because the real integration would wire up the SSA value stack. */
-        /* compiler->nir_fadd(builder, a, b); */
+
         return 0;
 
     case UOP_MUL:
@@ -216,11 +189,6 @@ int cml_nir_emit_uop(CMLNIRCompiler* compiler, UOpType op, int num_inputs) {
         return 0;
 
     case UOP_EXP:
-        /*
-         * NIR does not have a native exp(x).  We lower it to:
-         *   exp(x) = exp2(x * log2(e))
-         * where log2(e) = 1.4426950408889634.
-         */
         if (!compiler->nir_fexp2 || !compiler->nir_fmul)
             return -1;
         return 0;
@@ -231,13 +199,11 @@ int cml_nir_emit_uop(CMLNIRCompiler* compiler, UOpType op, int num_inputs) {
         return 0;
 
     case UOP_GATHER:
-        /* Maps to nir_intrinsic_load_ssbo */
         if (!compiler->nir_load_ssbo)
             return -1;
         return 0;
 
     case UOP_FILL:
-        /* Maps to nir_intrinsic_store_ssbo */
         if (!compiler->nir_store_ssbo)
             return -1;
         return 0;
@@ -267,16 +233,14 @@ int cml_nir_compile(CMLNIRCompiler* compiler, CMLGraph_t ir) {
         return -1;
     }
 
-    /* Free any previous SPIR-V output */
     if (compiler->spirv_output) {
         cml_free(compiler->spirv_output);
         compiler->spirv_output = NULL;
         compiler->spirv_size   = 0;
     }
 
-    /* MESA_SHADER_COMPUTE = 5 in Mesa's gl_shader_stage enum */
-    void* builder = compiler->nir_builder_init_simple_shader(
-        NULL, compiler->compiler_options, /*MESA_SHADER_COMPUTE*/ 5, "cml_kernel");
+    void* builder =
+        compiler->nir_builder_init_simple_shader(NULL, compiler->compiler_options, 5, "cml_kernel");
     if (!builder) {
         LOG_ERROR("NIR: nir_builder_init_simple_shader failed");
         return -1;
@@ -298,8 +262,15 @@ int cml_nir_compile(CMLNIRCompiler* compiler, CMLGraph_t ir) {
         return -1;
     }
 
-    /* Take ownership of the SPIR-V blob */
-    compiler->spirv_output = (uint32_t*)spirv;
+    uint32_t* owned = (uint32_t*)cml_malloc(spirv_size);
+    if (!owned) {
+        free(spirv);
+        compiler->nir_shader = NULL;
+        return -1;
+    }
+    memcpy(owned, spirv, spirv_size);
+    free(spirv);
+    compiler->spirv_output = owned;
     compiler->spirv_size   = spirv_size;
     compiler->nir_shader   = NULL;
 

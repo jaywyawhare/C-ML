@@ -13,7 +13,10 @@
 
 static CMLKernelFreeFn g_kernel_free_fns[CML_KERNEL_BACKEND_COUNT] = {0};
 
-static CMLKernelCache* g_default_cache = NULL;
+static CMLKernelCache* g_default_cache     = NULL;
+static pthread_once_t g_default_cache_once = PTHREAD_ONCE_INIT;
+
+static int evict_lru_locked(CMLKernelCache* cache);
 
 /**
  * Seed value for an FNV-1a hash.
@@ -99,7 +102,6 @@ static void free_entry(CMLKernelEntry* entry) {
     if (!entry)
         return;
 
-    // Call backend-specific free function
     if (entry->compiled && g_kernel_free_fns[entry->backend]) {
         g_kernel_free_fns[entry->backend](entry->compiled);
     }
@@ -165,12 +167,10 @@ uint64_t cml_kernel_cache_compute_hash(CMLGraph_t ir, Tensor** inputs, int num_i
                                        CMLKernelBackend backend) {
     uint64_t hash = fnv1a_hash_init();
 
-    // Hash backend type
     hash = fnv1a_hash_int(hash, (int)backend);
 
     hash = fnv1a_hash_int(hash, num_inputs);
 
-    // Hash input tensor shapes and dtypes
     for (int i = 0; i < num_inputs; i++) {
         if (inputs && inputs[i]) {
             Tensor* t = inputs[i];
@@ -182,7 +182,6 @@ uint64_t cml_kernel_cache_compute_hash(CMLGraph_t ir, Tensor** inputs, int num_i
         }
     }
 
-    // Hash IR structure
     if (ir) {
         hash = fnv1a_hash_size(hash, ir->node_count);
 
@@ -261,23 +260,20 @@ CMLKernelEntry* cml_kernel_cache_lookup_ir(CMLKernelCache* cache, CMLGraph_t ir,
  */
 int cml_kernel_cache_insert(CMLKernelCache* cache, uint64_t hash, CMLKernelBackend backend,
                             void* compiled, size_t memory_size) {
-    if (!cache || !compiled)
+    if (!cache || !compiled || (int)backend < 0 || backend >= CML_KERNEL_BACKEND_COUNT)
         return -1;
 
     pthread_mutex_lock(&cache->lock);
 
-    if (cache->max_entries > 0 && cache->count >= cache->max_entries) {
-        pthread_mutex_unlock(&cache->lock);
-        cml_kernel_cache_evict_lru(cache);
-        pthread_mutex_lock(&cache->lock);
+    while (cache->max_entries > 0 && cache->count >= cache->max_entries) {
+        if (evict_lru_locked(cache) != 0)
+            break;
     }
 
-    if (cache->max_memory > 0 && cache->total_memory + memory_size > cache->max_memory) {
-        pthread_mutex_unlock(&cache->lock);
-        while (cache->total_memory + memory_size > cache->max_memory && cache->count > 0) {
-            cml_kernel_cache_evict_lru(cache);
-        }
-        pthread_mutex_lock(&cache->lock);
+    while (cache->max_memory > 0 && cache->total_memory + memory_size > cache->max_memory &&
+           cache->count > 0) {
+        if (evict_lru_locked(cache) != 0)
+            break;
     }
 
     CMLKernelEntry* entry = (CMLKernelEntry*)cml_calloc(1, sizeof(CMLKernelEntry));
@@ -388,11 +384,21 @@ int cml_kernel_cache_remove(CMLKernelCache* cache, uint64_t hash) {
  * @return (int)
  */
 int cml_kernel_cache_evict_lru(CMLKernelCache* cache) {
-    if (!cache || cache->count == 0)
+    if (!cache)
         return -1;
 
     pthread_mutex_lock(&cache->lock);
+    int rc = evict_lru_locked(cache);
+    pthread_mutex_unlock(&cache->lock);
+    return rc;
+}
 
+/**
+ * Evict the single least-recently-used entry; the caller must hold cache->lock.
+ * @param cache (CMLKernelCache*)
+ * @return (int)
+ */
+static int evict_lru_locked(CMLKernelCache* cache) {
     CMLKernelEntry* lru_entry = NULL;
     size_t lru_bucket         = 0;
     uint64_t oldest_time      = UINT64_MAX;
@@ -409,10 +415,8 @@ int cml_kernel_cache_evict_lru(CMLKernelCache* cache) {
         }
     }
 
-    if (!lru_entry) {
-        pthread_mutex_unlock(&cache->lock);
+    if (!lru_entry)
         return -1;
-    }
 
     CMLKernelEntry** pp = &cache->buckets[lru_bucket];
     while (*pp != lru_entry) {
@@ -425,8 +429,6 @@ int cml_kernel_cache_evict_lru(CMLKernelCache* cache) {
     cache->evictions++;
 
     free_entry(lru_entry);
-
-    pthread_mutex_unlock(&cache->lock);
 
     return 0;
 }
@@ -442,17 +444,21 @@ int cml_kernel_cache_enforce_limits(CMLKernelCache* cache) {
 
     int evicted = 0;
 
+    pthread_mutex_lock(&cache->lock);
+
     while (cache->max_entries > 0 && cache->count > cache->max_entries) {
-        if (cml_kernel_cache_evict_lru(cache) != 0)
+        if (evict_lru_locked(cache) != 0)
             break;
         evicted++;
     }
 
     while (cache->max_memory > 0 && cache->total_memory > cache->max_memory) {
-        if (cml_kernel_cache_evict_lru(cache) != 0)
+        if (evict_lru_locked(cache) != 0)
             break;
         evicted++;
     }
+
+    pthread_mutex_unlock(&cache->lock);
 
     return evicted;
 }
@@ -555,13 +561,17 @@ void cml_kernel_cache_set_free_fn(CMLKernelBackend backend, CMLKernelFreeFn free
 }
 
 /**
+ * One-time constructor for the process-wide default kernel cache.
+ * @return (void)
+ */
+static void default_cache_init(void) { g_default_cache = cml_kernel_cache_create(256); }
+
+/**
  * Lazily-created process-wide default kernel cache.
  * @return (CMLKernelCache*)
  */
 CMLKernelCache* cml_kernel_cache_get_default(void) {
-    if (!g_default_cache) {
-        g_default_cache = cml_kernel_cache_create(256);
-    }
+    pthread_once(&g_default_cache_once, default_cache_init);
     return g_default_cache;
 }
 

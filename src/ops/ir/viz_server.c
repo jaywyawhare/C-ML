@@ -19,6 +19,7 @@ typedef SOCKET sock_t;
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/time.h>
 typedef int sock_t;
 #define SOCK_INVALID (-1)
 #define sock_close close
@@ -172,7 +173,7 @@ char* viz_graph_to_json(CMLGraph_t ir) {
         nodes[cnt++] = cur;
     n = cnt;
 
-    size_t cap = (size_t)(n * 256) + 2048;
+    size_t cap = (size_t)n * 256 + 2048;
     char* buf  = cml_malloc(cap);
     if (!buf) {
         cml_free(nodes);
@@ -183,8 +184,20 @@ char* viz_graph_to_json(CMLGraph_t ir) {
 #define A(...)                                                                                     \
     do {                                                                                           \
         int _r = snprintf(buf + pos, cap - pos, __VA_ARGS__);                                      \
-        if (_r > 0)                                                                                \
-            pos += (size_t)_r;                                                                     \
+        if (_r < 0)                                                                                \
+            goto fail;                                                                             \
+        if ((size_t)_r >= cap - pos) {                                                             \
+            size_t _nc = (cap * 2 > pos + (size_t)_r + 1) ? cap * 2 : pos + (size_t)_r + 1024;     \
+            char* _nb  = cml_realloc(buf, _nc);                                                    \
+            if (!_nb)                                                                              \
+                goto fail;                                                                         \
+            buf = _nb;                                                                             \
+            cap = _nc;                                                                             \
+            _r  = snprintf(buf + pos, cap - pos, __VA_ARGS__);                                     \
+            if (_r < 0)                                                                            \
+                goto fail;                                                                         \
+        }                                                                                          \
+        pos += (size_t)_r;                                                                         \
     } while (0)
 
     A("{\"nodes\":[");
@@ -234,6 +247,10 @@ char* viz_graph_to_json(CMLGraph_t ir) {
 #undef A
     cml_free(nodes);
     return buf;
+fail:
+    cml_free(nodes);
+    cml_free(buf);
+    return NULL;
 }
 
 /**
@@ -305,7 +322,7 @@ VizServer* viz_server_start(CMLGraph_t ir, int port) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port        = htons((uint16_t)port);
 
     if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
@@ -317,7 +334,10 @@ VizServer* viz_server_start(CMLGraph_t ir, int port) {
     if (port == 0) {
         struct sockaddr_in b;
         socklen_t l = sizeof(b);
-        getsockname(fd, (struct sockaddr*)&b, &l);
+        if (getsockname(fd, (struct sockaddr*)&b, &l) != 0) {
+            sock_close(fd);
+            return NULL;
+        }
         port = ntohs(b.sin_port);
     }
 
@@ -349,6 +369,30 @@ void viz_server_update(VizServer* srv, CMLGraph_t ir) {
 }
 
 /**
+ * Send all of @p len bytes, retrying partial writes; never raises SIGPIPE.
+ * @param fd (sock_t)
+ * @param data (const char*)
+ * @param len (size_t)
+ * @return (int)
+ */
+static int send_all(sock_t fd, const char* data, size_t len) {
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    while (len > 0) {
+        int chunk = len > (size_t)(1 << 20) ? (1 << 20) : (int)len;
+        int r     = (int)send(fd, data, chunk, flags);
+        if (r <= 0)
+            return -1;
+        data += r;
+        len -= (size_t)r;
+    }
+    return 0;
+}
+
+/**
  * Read and discard the request, then send the cached HTML page and close.
  * @param srv (VizServer*)
  * @param cfd (sock_t)
@@ -356,7 +400,23 @@ void viz_server_update(VizServer* srv, CMLGraph_t ir) {
  */
 static void handle_request(VizServer* srv, sock_t cfd) {
     char req[1024];
-    recv(cfd, req, sizeof(req) - 1, 0);
+#ifdef _WIN32
+    u_long blocking = 0;
+    ioctlsocket(cfd, FIONBIO, &blocking);
+    DWORD tmo = 2000;
+#else
+    int fl = fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0)
+        fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+    struct timeval tmo = {2, 0};
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+#endif
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof(tmo));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tmo, sizeof(tmo));
+    (void)recv(cfd, req, sizeof(req) - 1, 0);
     const char* json = srv->json_cache ? srv->json_cache : "{}";
     size_t pre_len   = strlen(VIZ_HTML_PRE);
     size_t json_len  = strlen(json);
@@ -367,10 +427,9 @@ static void handle_request(VizServer* srv, sock_t cfd) {
                         "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n"
                         "Content-Length: %zu\r\nConnection: close\r\n\r\n",
                         body_len);
-    send(cfd, hdr, hlen, 0);
-    send(cfd, VIZ_HTML_PRE, (int)pre_len, 0);
-    send(cfd, json, (int)json_len, 0);
-    send(cfd, VIZ_HTML_POST, (int)post_len, 0);
+    if (hlen > 0 && (size_t)hlen < sizeof(hdr) && send_all(cfd, hdr, (size_t)hlen) == 0 &&
+        send_all(cfd, VIZ_HTML_PRE, pre_len) == 0 && send_all(cfd, json, json_len) == 0)
+        (void)send_all(cfd, VIZ_HTML_POST, post_len);
     sock_close(cfd);
 }
 
@@ -389,6 +448,7 @@ int viz_server_poll(VizServer* srv) {
     while ((cfd = accept(srv->listen_fd, (struct sockaddr*)&ca, &cl)) != SOCK_INVALID) {
         handle_request(srv, cfd);
         ++handled;
+        cl = sizeof(ca);
     }
     return handled;
 }

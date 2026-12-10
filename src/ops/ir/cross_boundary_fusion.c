@@ -8,16 +8,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Softmax + CrossEntropy pattern:
- * Forward: exp(x) -> sum(exp(x)) -> div -> softmax output
- * Backward: softmax(x) - one_hot(target)
- *
- * The fused kernel computes softmax in the forward pass and holds the
- * result in registers. The backward pass becomes a single subtraction.
- *
- * Detection: look for EXP -> SUM -> RECIP -> MUL chain (softmax decomposition)
- * followed by a backward node that consumes the softmax output and a
- * one-hot target to produce gradients via SUB.
+ * Match an EXP, SUM, RECIP, MUL softmax chain for softmax and cross-entropy fusion.
  * @param node (struct IRNode*)
  * @param chain_len (int*)
  * @return (bool)
@@ -49,11 +40,7 @@ static bool match_softmax_sequence(struct IRNode* node, int* chain_len) {
 }
 
 /**
- * LayerNorm pattern:
- * Forward: mean(x) -> sub -> square -> mean -> add(eps) -> rsqrt -> mul -> scale+bias
- * Backward: needs mean and variance, which we keep in registers
- *
- * Detection: MEAN -> SUB chain with the SUB feeding into SQUARE -> MEAN -> RSQRT.
+ * Match a MEAN, SUB, SQUARE, MEAN, RSQRT LayerNorm chain.
  * @param node (struct IRNode*)
  * @param chain_len (int*)
  * @return (bool)
@@ -91,15 +78,7 @@ static bool match_layernorm_sequence(struct IRNode* node, int* chain_len) {
 }
 
 /**
- * GELU pattern (approximate):
- * x * sigmoid(1.702 * x)  -- this is UOP_QUICK_GELU
- * or: x * 0.5 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
- *
- * For the backward pass, the sigmoid intermediate is needed.
- * If we detect QUICK_GELU or a MUL -> SIGMOID chain, we can
- * fuse forward+backward to reuse the sigmoid value.
- *
- * Detection: MUL node whose one input feeds through SIGMOID.
+ * Match QUICK_GELU or a MUL fed through SIGMOID for GELU fusion.
  * @param node (struct IRNode*)
  * @param chain_len (int*)
  * @return (bool)
@@ -124,16 +103,10 @@ static bool match_gelu_sequence(struct IRNode* node, int* chain_len) {
     if (node->num_inputs < 2 || !node->inputs)
         return false;
 
-    /* Check if either input is a SIGMOID node in the graph */
     for (int i = 0; i < node->num_inputs; i++) {
         struct IRNode* cur = NULL;
-        /* Walk backward through the graph to find the producing node */
-        /* The input tensor's producing node would have type SIGMOID */
-        /* Since we don't have direct producer pointers on tensors,
-         * we check the previous node in the linked list */
+
         if (node->inputs[i]) {
-            /* Heuristic: check if the backward_node or forward_node
-             * points to a sigmoid-type operation */
             cur = node->forward_node;
             if (cur && cur->type == UOP_SIGMOID) {
                 *chain_len = 2;
@@ -146,10 +119,7 @@ static bool match_gelu_sequence(struct IRNode* node, int* chain_len) {
 }
 
 /**
- * Check if a forward node's output is consumed only by its
- * corresponding backward node(s). This is the primary criterion
- * for cross-boundary fusion: if no other forward node needs the
- * intermediate, we can keep it in registers.
+ * Whether a forward node's output is consumed only by backward nodes.
  * @param fwd_node (struct IRNode*)
  * @return (bool)
  */
@@ -162,8 +132,6 @@ static bool output_only_consumed_by_backward(struct IRNode* fwd_node) {
         if (!user)
             continue;
         if (!user->backward_node && !user->forward_node) {
-            /* User is neither marked as backward nor has forward link:
-             * it's another forward consumer -> cannot fuse */
             return false;
         }
     }
@@ -182,7 +150,7 @@ static int find_node_index_in_schedule(CMLFusionSchedule* sched, struct IRNode* 
         CMLFusionGroup* group = sched->groups[g];
         if (!group)
             continue;
-        for (int n = 0; n < group->num_nodes; n++) {
+        for (int n = 0; n < group->num_nodes && n < 1000; n++) {
             if (group->nodes[n] == node)
                 return g * 1000 + n;
         }
@@ -217,7 +185,7 @@ int cml_cross_boundary_analyze(CMLFusionSchedule* sched, CMLCrossBoundaryFusion*
         if (!group)
             continue;
 
-        for (int n = 0; n < group->num_nodes; n++) {
+        for (int n = 0; n < group->num_nodes && n < 1000; n++) {
             struct IRNode* node = group->nodes[n];
             if (!node || node->is_fused)
                 continue;
@@ -239,7 +207,6 @@ int cml_cross_boundary_analyze(CMLFusionSchedule* sched, CMLCrossBoundaryFusion*
             if (!output_only_consumed_by_backward(node))
                 continue;
 
-            /* Find the backward consumer */
             int bwd_idx = -1;
             if (node->backward_node) {
                 bwd_idx = find_node_index_in_schedule(sched, node->backward_node);
@@ -283,11 +250,7 @@ int cml_cross_boundary_analyze(CMLFusionSchedule* sched, CMLCrossBoundaryFusion*
 }
 
 /**
- * Apply cross-boundary fusions by merging forward+backward schedule items.
- * For each fusion:
- * - Mark forward nodes as fused with their backward counterparts
- * - Set fusion metadata so the codegen can emit combined kernels
- * - Update memory estimates (register-kept intermediates save bandwidth)
+ * Apply cross-boundary fusions by marking forward nodes fused with their backward counterparts.
  * @param sched (CMLFusionSchedule*)
  * @param fusions (CMLCrossBoundaryFusion*)
  * @param count (int)
@@ -307,7 +270,8 @@ int cml_cross_boundary_fuse(CMLFusionSchedule* sched, CMLCrossBoundaryFusion* fu
         int bwd_group = f->backward_node_idx / 1000;
         int bwd_node  = f->backward_node_idx % 1000;
 
-        if (fwd_group >= sched->num_groups || bwd_group >= sched->num_groups)
+        if (f->forward_node_idx < 0 || f->backward_node_idx < 0 || fwd_group >= sched->num_groups ||
+            bwd_group >= sched->num_groups)
             continue;
 
         CMLFusionGroup* fg = sched->groups[fwd_group];
@@ -342,11 +306,9 @@ int cml_cross_boundary_fuse(CMLFusionSchedule* sched, CMLCrossBoundaryFusion* fu
         bwd->is_fused    = true;
         bwd->fusion_type = ftype;
 
-        /* Link forward and backward nodes for codegen */
         fwd->backward_node = bwd;
         bwd->forward_node  = fwd;
 
-        /* Estimate memory savings from register-kept intermediates */
         if (fwd->output) {
             size_t elems = fwd->output->numel;
             size_t saved = elems * sizeof(float);
@@ -383,18 +345,14 @@ CMLCrossBoundaryStats cml_cross_boundary_stats(const CMLCrossBoundaryFusion* fus
     for (int i = 0; i < count; i++) {
         switch (fusions[i].pattern_type) {
         case CBF_SOFTMAX_CE:
-            /* Softmax+CE fusion saves the softmax intermediate buffer
-             * and reduces backward to a single subtraction */
             stats.memory_saved += 4096 * sizeof(float);
             stats.flops_saved += 4096 * 3;
             break;
         case CBF_LAYERNORM_BWD:
-            /* Keeping mean/var in registers saves two buffers */
             stats.memory_saved += 2 * 256 * sizeof(float);
             stats.flops_saved += 256 * 4;
             break;
         case CBF_GELU_BWD:
-            /* Reusing sigmoid saves one buffer and one exp() call */
             stats.memory_saved += 4096 * sizeof(float);
             stats.flops_saved += 4096;
             break;

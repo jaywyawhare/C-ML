@@ -8,103 +8,19 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * True for unary/binary element-wise UOps (the fuseable per-element kernels).
+ * True for the fuseable per-element UOps; RELU, GELU and LEAKY_RELU are excluded.
  * @param type (UOpType)
  * @return (bool)
  */
 bool cml_schedule_is_elementwise(UOpType type) {
-    switch (type) {
-
-    case UOP_ADD:
-    case UOP_SUB:
-    case UOP_MUL:
-    case UOP_DIV:
-    case UOP_MAX:
-    case UOP_CMPLT:
-    case UOP_POW:
-
-    case UOP_NEG:
-    case UOP_EXP:
-    case UOP_LOG:
-    case UOP_SQRT:
-    case UOP_RECIP:
-    case UOP_ABS:
-    case UOP_SIN:
-    case UOP_COS:
-    case UOP_TAN:
-    case UOP_TANH:
-    case UOP_SIGMOID:
-
-    case UOP_SIGN:
-    case UOP_FLOOR:
-    case UOP_CEIL:
-    case UOP_ROUND:
-    case UOP_LOG2:
-    case UOP_EXP2:
-    case UOP_ASIN:
-    case UOP_ACOS:
-    case UOP_ATAN:
-    case UOP_SQUARE:
-    case UOP_RSQRT:
-    case UOP_ERF:
-    case UOP_CLAMP:
-
-    case UOP_LOG10:
-    case UOP_SINH:
-    case UOP_COSH:
-    case UOP_ASINH:
-    case UOP_ACOSH:
-    case UOP_ATANH:
-    case UOP_TRUNC:
-    case UOP_ISINF:
-    case UOP_ISNAN:
-    case UOP_ISFINITE:
-    case UOP_LOGICAL_NOT:
-    case UOP_ERFC:
-
-    case UOP_IDIV:
-    case UOP_MOD:
-    case UOP_MINIMUM:
-    case UOP_COPYSIGN:
-    case UOP_LOGADDEXP:
-    case UOP_LERP:
-
-    case UOP_BITWISE_AND:
-    case UOP_BITWISE_OR:
-    case UOP_BITWISE_XOR:
-    case UOP_BITWISE_NOT:
-    case UOP_LSHIFT:
-    case UOP_RSHIFT:
-
-    case UOP_LOGICAL_AND:
-    case UOP_LOGICAL_OR:
-
-    case UOP_CMPEQ:
-    case UOP_CMPNE:
-    case UOP_CMPLE:
-    case UOP_CMPGT:
-    case UOP_CMPGE:
-
-    case UOP_WHERE:
-    case UOP_FILL:
-    case UOP_MASKED_FILL:
-
-    case UOP_RELU6:
-    case UOP_HARD_SIGMOID:
-    case UOP_HARD_TANH:
-    case UOP_CELU:
-    case UOP_QUICK_GELU:
-    case UOP_SOFTPLUS:
-    case UOP_SOFTSIGN:
-    case UOP_LOGSIGMOID:
-    case UOP_ELU:
-    case UOP_SELU:
-    case UOP_MISH:
-    case UOP_SILU:
-    case UOP_HARDSWISH:
+    switch (uop_kind(type)) {
+    case CML_UOP_KIND_UNARY:
+        return type != UOP_RELU && type != UOP_GELU && type != UOP_LEAKY_RELU;
+    case CML_UOP_KIND_BINARY:
+    case CML_UOP_KIND_TERNARY:
         return true;
     default:
-        return false;
+        return type == UOP_FILL || type == UOP_MASKED_FILL;
     }
 }
 
@@ -113,48 +29,14 @@ bool cml_schedule_is_elementwise(UOpType type) {
  * @param type (UOpType)
  * @return (bool)
  */
-bool cml_schedule_is_reduction(UOpType type) {
-    switch (type) {
-    case UOP_SUM:
-    case UOP_MAX_REDUCE:
-    case UOP_MEAN:
-    case UOP_PROD:
-    case UOP_ARGMAX:
-    case UOP_ARGMIN:
-    case UOP_MIN_REDUCE:
-    case UOP_VAR:
-    case UOP_STD:
-    case UOP_ANY:
-    case UOP_ALL:
-    case UOP_LOGSUMEXP:
-        return true;
-    default:
-        return false;
-    }
-}
+bool cml_schedule_is_reduction(UOpType type) { return uop_kind(type) == CML_UOP_KIND_REDUCE; }
 
 /**
  * True for view/movement UOps (reshape/permute/slice/cat/...).
  * @param type (UOpType)
  * @return (bool)
  */
-bool cml_schedule_is_movement(UOpType type) {
-    switch (type) {
-    case UOP_RESHAPE:
-    case UOP_PERMUTE:
-    case UOP_EXPAND:
-    case UOP_STRIDE:
-    case UOP_SLICE:
-    case UOP_FLATTEN:
-    case UOP_UNFLATTEN:
-    case UOP_SHRINK:
-    case UOP_CAT:
-    case UOP_STACK:
-        return true;
-    default:
-        return false;
-    }
-}
+bool cml_schedule_is_movement(UOpType type) { return uop_kind(type) == CML_UOP_KIND_MOVEMENT; }
 
 /**
  * Classify a UOp into its schedule item category (matmul/conv/elem/reduce/movement/custom).
@@ -289,11 +171,6 @@ static void compute_item_io(CMLScheduleItem* item) {
     if (!item || item->num_ops == 0)
         return;
 
-    /* A kernel IS a scope. Both boundaries come from the one generic
-     * buffer-to-placeholder operation: input placeholders are the external
-     * inputs, output placeholders are the buffers produced here but consumed
-     * elsewhere (or final results) -- exactly the set other scopes depend on.
-     * There is no separate hand-rolled boundary computation any more. */
     CMLScope* sc = cml_scope_create(item->ops, item->num_ops);
     if (!sc || cml_scope_placeholderize(sc) != 0) {
         cml_scope_free(sc);
@@ -326,9 +203,6 @@ static void compute_item_io(CMLScheduleItem* item) {
     item->outputs     = ext_out;
     item->num_outputs = num_out;
 
-    /* A scope with no boundary output (everything it makes is consumed inside)
-     * still needs a representative output for device placement: use its last
-     * node's result. */
     if (num_out == 0) {
         for (int i = item->num_ops - 1; i >= 0; i--) {
             if (item->ops[i] && item->ops[i]->output) {
@@ -395,7 +269,6 @@ static void estimate_item_cost(CMLScheduleItem* item) {
             break;
 
         case SCHED_MATMUL: {
-
             Tensor* a = (nd->inputs && nd->num_inputs > 0) ? nd->inputs[0] : NULL;
             Tensor* b = (nd->inputs && nd->num_inputs > 1) ? nd->inputs[1] : NULL;
             if (a && b && a->ndim >= 2 && b->ndim >= 2) {
@@ -408,7 +281,6 @@ static void estimate_item_cost(CMLScheduleItem* item) {
         }
 
         case SCHED_CONV: {
-
             if (nd->output && nd->output->ndim >= 4 && nd->inputs && nd->num_inputs > 1 &&
                 nd->inputs[1] && nd->inputs[1]->ndim >= 4) {
                 Tensor* w     = nd->inputs[1];
@@ -449,19 +321,19 @@ static void estimate_item_cost(CMLScheduleItem* item) {
 }
 
 /**
- * Append `item` to the schedule, growing the array as needed. A failed grow
- * silently drops the item rather than overrunning, matching the previous
- * inline behaviour.
+ * Append an item to the schedule, dropping it if the array cannot grow.
  * @param sched (CMLSchedule*)
  * @param item (CMLScheduleItem*)
  * @return (void)
  */
 static void sched_push(CMLSchedule* sched, CMLScheduleItem* item) {
     if (sched->num_items >= sched->item_capacity) {
-        int nc                = sched->item_capacity * 2;
+        int nc                = sched->item_capacity > 0 ? sched->item_capacity * 2 : 16;
         CMLScheduleItem** tmp = cml_realloc(sched->items, (size_t)nc * sizeof(CMLScheduleItem*));
-        if (!tmp)
+        if (!tmp) {
+            sched_item_free(item);
             return;
+        }
         sched->items         = tmp;
         sched->item_capacity = nc;
     }
@@ -591,10 +463,8 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
 
         if (kind == SCHED_MOVEMENT) {
             if (opts->enable_movement_fold && cur) {
-
                 sched_item_add_op(cur, node);
             } else {
-
                 CMLScheduleItem* mv = sched_item_create(SCHED_MOVEMENT);
                 if (mv) {
                     sched_item_add_op(mv, node);
@@ -617,7 +487,6 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
             }
 
             if (cur) {
-
                 sched_push(sched, cur);
             }
             cur = sched_item_create(SCHED_ELEMENTWISE);
@@ -628,14 +497,11 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
         }
 
         if (kind == SCHED_REDUCE) {
-
             if (cur) {
                 if (opts->enable_fusion && cur->type == SCHED_ELEMENTWISE &&
                     cur->num_ops < opts->max_fused_ops) {
-
                     CMLScheduleItem* red = sched_item_create(SCHED_REDUCE);
                     if (red) {
-
                         for (int i = 0; i < cur->num_ops; i++) {
                             sched_item_add_op(red, cur->ops[i]);
                         }
@@ -643,16 +509,18 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
                         sched_item_free(cur);
                         cur = NULL;
                         sched_push(sched, red);
+                    } else {
+                        sched_push(sched, cur);
+                        cur = NULL;
+                        sched_push_single(sched, SCHED_REDUCE, node);
                     }
                 } else {
-
                     sched_push(sched, cur);
                     cur = NULL;
 
                     sched_push_single(sched, SCHED_REDUCE, node);
                 }
             } else {
-
                 sched_push_single(sched, SCHED_REDUCE, node);
             }
             node = node->next;
@@ -704,7 +572,6 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
 
     build_dependencies(sched);
 
-    /* Materialize the schedule as a scope tree (program root + kernel children). */
     sched->scope_tree = cml_scope_from_schedule(sched);
 
     sched->total_ops     = total_ops;

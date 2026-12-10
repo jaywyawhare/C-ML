@@ -83,9 +83,7 @@ int cml_hcq_cuda_submit_kernel(CMLHCQQueue* queue, const CMLHCQKernelDesc* desc)
     CUresult err = cuda->cuLaunchKernel(fn, (unsigned int)desc->grid[0],
                                         (unsigned int)desc->grid[1], (unsigned int)desc->grid[2],
                                         (unsigned int)desc->block[0], (unsigned int)desc->block[1],
-                                        (unsigned int)desc->block[2], 0, /* sharedMemBytes */
-                                        stream, desc->args, NULL         /* extra */
-    );
+                                        (unsigned int)desc->block[2], 0, stream, desc->args, NULL);
     if (err != 0) {
         LOG_ERROR("CUDA HCQ: cuLaunchKernel failed (CUresult=%d)", err);
         return -1;
@@ -263,7 +261,7 @@ int cml_hcq_cuda_queue_wait(CMLHCQQueue* queue, CMLHCQSignal* signal) {
 int cml_hcq_cuda_signal_wait_cpu(CMLHCQSignal* signal, uint64_t timeout_ms) {
     if (!signal)
         return -1;
-    (void)timeout_ms; /* cuEventSynchronize does not support timeout */
+    (void)timeout_ms;
 
     CMLCUDABackend* cuda = cml_dispatch_get_cuda_backend();
     if (!cuda) {
@@ -304,4 +302,4 @@ int cml_hcq_cuda_queue_synchronize(CMLHCQQueue* queue) {
     return 0;
 }
 
-#endif /* CML_HAS_CUDA */
+#endif

@@ -36,9 +36,7 @@ CMLValidateOpts cml_validate_default_opts(void) {
 static void push_diag(CMLValidateDiag* diags, int max_diags, int* count, CMLValidateCode code,
                       int node_idx, const char* fmt, ...) {
     (*count)++;
-    if (!diags)
-        return;
-    if (max_diags > 0 && (*count) > max_diags)
+    if (!diags || max_diags <= 0 || (*count) > max_diags)
         return;
     CMLValidateDiag* d = &diags[(*count) - 1];
     d->code            = code;
@@ -68,80 +66,6 @@ static struct IRNode** collect_nodes(CMLGraph_t ir, int* out_count) {
 }
 
 /**
- * Expected input count for an op, or -1 if the op has no fixed arity.
- * @param t (UOpType)
- * @return (int)
- */
-static int expected_inputs(UOpType t) {
-    switch (t) {
-    case UOP_ADD:
-    case UOP_SUB:
-    case UOP_MUL:
-    case UOP_DIV:
-    case UOP_MAX:
-    case UOP_CMPLT:
-    case UOP_POW:
-    case UOP_MATMUL:
-    case UOP_CONV2D:
-    case UOP_WHERE:
-        return 2;
-    case UOP_NEG:
-    case UOP_EXP:
-    case UOP_LOG:
-    case UOP_SQRT:
-    case UOP_RECIP:
-    case UOP_ABS:
-    case UOP_SIN:
-    case UOP_COS:
-    case UOP_TAN:
-    case UOP_TANH:
-    case UOP_SIGMOID:
-    case UOP_SIGN:
-    case UOP_FLOOR:
-    case UOP_CEIL:
-    case UOP_ROUND:
-    case UOP_LOG2:
-    case UOP_EXP2:
-    case UOP_ASIN:
-    case UOP_ACOS:
-    case UOP_ATAN:
-    case UOP_SQUARE:
-    case UOP_RSQRT:
-    case UOP_ERF:
-        return 1;
-    case UOP_SUM:
-    case UOP_MEAN:
-    case UOP_MAX_REDUCE:
-    case UOP_PROD:
-    case UOP_ARGMAX:
-    case UOP_ARGMIN:
-    case UOP_CUMSUM:
-        return 1;
-    case UOP_RESHAPE:
-    case UOP_PERMUTE:
-    case UOP_EXPAND:
-    case UOP_STRIDE:
-    case UOP_SLICE:
-        return 1;
-    case UOP_FILL:
-        return 0;
-    case UOP_CLAMP:
-        return 1;
-    case UOP_GATHER:
-        return 2;
-    default:
-        return -1;
-    }
-}
-
-/**
- * True if the op takes exactly two inputs.
- * @param t (UOpType)
- * @return (bool)
- */
-static bool is_binary(UOpType t) { return expected_inputs(t) == 2; }
-
-/**
  * Three-color DFS over the data dependency edges; records a diagnostic and
  * returns true if a back-edge (cycle) is found.
  * @param arr (struct IRNode**)
@@ -165,16 +89,13 @@ static bool dfs_has_cycle(struct IRNode** arr, int n, uint8_t* color, int idx,
     color[idx]          = 1;
     struct IRNode* node = arr[idx];
     for (int s = 0; s < node->num_inputs; ++s) {
-        Tensor* inp = node->inputs ? node->inputs[s] : NULL;
-        if (!inp || !inp->ir_node)
+        struct IRNode* prod = cml_ir_producer(node, s);
+        if (!prod)
             continue;
-        for (int j = 0; j < n; ++j) {
-            if (arr[j] == (struct IRNode*)inp->ir_node) {
-                if (dfs_has_cycle(arr, n, color, j, diags, max_diags, ndiags))
-                    return true;
-                break;
-            }
-        }
+        int j = prod->scratch_idx;
+        if (j >= 0 && j < n && arr[j] == prod &&
+            dfs_has_cycle(arr, n, color, j, diags, max_diags, ndiags))
+            return true;
     }
     color[idx] = 2;
     return false;
@@ -232,7 +153,7 @@ CMLValidateCode cml_validate_graph(CMLGraph_t ir, const CMLValidateOpts* opts,
 
     for (int i = 0; i < num_nodes; ++i) {
         struct IRNode* n = nodes[i];
-        int exp          = expected_inputs(n->type);
+        int exp          = uop_arity(n->type);
         if (exp >= 0 && n->num_inputs < exp) {
             RECORD(CML_VALID_MISSING_INPUT, i, "Node %d (%s): has %d inputs, expected %d", i,
                    uop_type_to_string(n->type), n->num_inputs, exp);
@@ -248,11 +169,15 @@ CMLValidateCode cml_validate_graph(CMLGraph_t ir, const CMLValidateOpts* opts,
     }
 
     if (opts->check_cycles) {
+        for (int i = 0; i < num_nodes; ++i)
+            nodes[i]->scratch_idx = i;
         uint8_t* color = cml_calloc((size_t)num_nodes, 1);
         if (color) {
             for (int i = 0; i < num_nodes; ++i)
-                if (color[i] == 0)
-                    dfs_has_cycle(nodes, num_nodes, color, i, diags, max_diag_count, &ndiags);
+                if (color[i] == 0 &&
+                    dfs_has_cycle(nodes, num_nodes, color, i, diags, max_diag_count, &ndiags) &&
+                    first == CML_VALID_OK)
+                    first = CML_VALID_CYCLE;
             cml_free(color);
         }
     }
@@ -260,16 +185,20 @@ CMLValidateCode cml_validate_graph(CMLGraph_t ir, const CMLValidateOpts* opts,
     if (opts->check_dtypes) {
         for (int i = 0; i < num_nodes; ++i) {
             struct IRNode* n = nodes[i];
-            if (!is_binary(n->type))
+            if (uop_kind(n->type) != CML_UOP_KIND_BINARY)
                 continue;
             if (n->num_inputs < 2 || !n->inputs)
                 continue;
             Tensor* a = n->inputs[0];
             Tensor* b = n->inputs[1];
-            if (a && b && a->dtype != b->dtype) {
+            if (!a || !b || !n->output)
+                continue;
+            DType want = cml_promote_dtype(a->dtype, b->dtype);
+            DType got  = n->output->dtype;
+            if (got != want && got != DTYPE_BOOL) {
                 RECORD(CML_VALID_DTYPE_MISMATCH, i,
-                       "Node %d (%s): input dtypes mismatch (%d vs %d)", i,
-                       uop_type_to_string(n->type), a->dtype, b->dtype);
+                       "Node %d (%s): output dtype %d is neither bool nor promote(%d, %d) = %d", i,
+                       uop_type_to_string(n->type), got, a->dtype, b->dtype, want);
             }
         }
     }
@@ -304,7 +233,7 @@ bool cml_validate_graph_or_die(CMLGraph_t ir) {
     int ndiags         = 0;
     CMLValidateCode rc = cml_validate_graph(ir, NULL, diags, 32, &ndiags);
     if (rc != CML_VALID_OK) {
-        cml_validate_print_diags(diags, ndiags);
+        cml_validate_print_diags(diags, ndiags < 32 ? ndiags : 32);
         LOG_ERROR("IR graph validation failed: %s", cml_validate_code_str(rc));
         return false;
     }

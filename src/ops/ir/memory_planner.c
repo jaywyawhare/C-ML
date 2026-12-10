@@ -1,13 +1,8 @@
-/*
- * Schedule-level memory planner.
- * Performs liveness analysis on scheduled buffers and assigns them to
- * physical memory slots via greedy graph coloring, minimizing peak usage.
- */
-
 #include "ops/ir/memory_planner.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include "alloc/cml_allocator.h"
 
 typedef struct {
@@ -15,8 +10,6 @@ typedef struct {
     size_t size;
 } BufferEntry;
 
-/* Byte alignment for each buffer slot's base offset. 256 covers 128-bit vector
- * loads on every backend and keeps unrelated slots off a shared cache line. */
 #define CML_MEM_SLOT_ALIGN 256
 
 /**
@@ -97,7 +90,6 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
     for (int i = 0; i < num_buffers; i++)
         naive_total += sizes[i];
 
-    /* Sort buffers by decreasing size for greedy coloring */
     BufferEntry* sorted = cml_malloc((size_t)num_buffers * sizeof(BufferEntry));
     if (!sorted) {
         cml_memory_plan_free(plan);
@@ -109,20 +101,12 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
     }
     qsort(sorted, (size_t)num_buffers, sizeof(BufferEntry), cmp_by_size_desc);
 
-    /*
-     * Slots: each slot has a size (the largest buffer assigned to it) and
-     * a list of assigned buffer indices for conflict checking.
-     *
-     * We cap at num_buffers slots (worst case: no reuse).
-     */
     int num_slots      = 0;
     size_t* slot_sizes = cml_calloc((size_t)num_buffers, sizeof(size_t));
     int* slot_owner    = cml_malloc((size_t)num_buffers * sizeof(int));
-    /* For each slot, track the merged lifetime [earliest first_use, latest last_use] */
-    int* slot_first = cml_malloc((size_t)num_buffers * sizeof(int));
-    int* slot_last  = cml_malloc((size_t)num_buffers * sizeof(int));
-    /* Per-buffer slot assignment */
-    int* buf_slot = cml_malloc((size_t)num_buffers * sizeof(int));
+    int* slot_first    = cml_malloc((size_t)num_buffers * sizeof(int));
+    int* slot_last     = cml_malloc((size_t)num_buffers * sizeof(int));
+    int* buf_slot      = cml_malloc((size_t)num_buffers * sizeof(int));
 
     if (!slot_sizes || !slot_owner || !slot_first || !slot_last || !buf_slot) {
         cml_free(sorted);
@@ -135,12 +119,6 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
         return NULL;
     }
 
-    /*
-     * Track per-slot buffer lists so we can check conflicts against all
-     * buffers in a slot, not just the merged interval. Merged intervals
-     * are overly conservative when a slot hosts multiple non-overlapping
-     * buffers with a gap between them.
-     */
     int** slot_bufs  = cml_calloc((size_t)num_buffers, sizeof(int*));
     int* slot_nbuf   = cml_calloc((size_t)num_buffers, sizeof(int));
     int* slot_bufcap = cml_calloc((size_t)num_buffers, sizeof(int));
@@ -159,7 +137,8 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
         return NULL;
     }
 
-    for (int si = 0; si < num_buffers; si++) {
+    bool oom = false;
+    for (int si = 0; si < num_buffers && !oom; si++) {
         int idx   = sorted[si].index;
         size_t sz = sizes[idx];
         int fu    = first_use[idx];
@@ -172,7 +151,6 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
             if (slot_sizes[s] < sz)
                 continue;
 
-            /* Check conflict against every buffer already in this slot */
             int conflict = 0;
             for (int bi = 0; bi < slot_nbuf[s]; bi++) {
                 int other = slot_bufs[s][bi];
@@ -195,20 +173,20 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
             buf_slot[idx]               = best_slot;
             plan->buffer_reuse_map[idx] = slot_owner[best_slot];
 
-            /* Extend merged interval */
             if (fu < slot_first[best_slot])
                 slot_first[best_slot] = fu;
             if (lu > slot_last[best_slot])
                 slot_last[best_slot] = lu;
 
-            /* Append to slot's buffer list */
             if (slot_nbuf[best_slot] >= slot_bufcap[best_slot]) {
                 int nc   = slot_bufcap[best_slot] ? slot_bufcap[best_slot] * 2 : 4;
                 int* tmp = cml_realloc(slot_bufs[best_slot], (size_t)nc * sizeof(int));
-                if (tmp) {
-                    slot_bufs[best_slot]   = tmp;
-                    slot_bufcap[best_slot] = nc;
+                if (!tmp) {
+                    oom = true;
+                    break;
                 }
+                slot_bufs[best_slot]   = tmp;
+                slot_bufcap[best_slot] = nc;
             }
             slot_bufs[best_slot][slot_nbuf[best_slot]++] = idx;
         } else {
@@ -219,17 +197,32 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
             slot_last[s]  = lu;
             buf_slot[idx] = s;
 
-            slot_bufcap[s] = 4;
-            slot_bufs[s]   = cml_malloc(4 * sizeof(int));
-            slot_nbuf[s]   = 1;
-            if (slot_bufs[s])
-                slot_bufs[s][0] = idx;
+            slot_bufs[s] = cml_malloc(4 * sizeof(int));
+            if (!slot_bufs[s]) {
+                oom = true;
+                break;
+            }
+            slot_bufcap[s]  = 4;
+            slot_nbuf[s]    = 1;
+            slot_bufs[s][0] = idx;
         }
     }
+    if (oom) {
+        for (int s = 0; s < num_slots; s++)
+            cml_free(slot_bufs[s]);
+        cml_free(slot_bufs);
+        cml_free(slot_nbuf);
+        cml_free(slot_bufcap);
+        cml_free(sorted);
+        cml_free(slot_sizes);
+        cml_free(slot_owner);
+        cml_free(slot_first);
+        cml_free(slot_last);
+        cml_free(buf_slot);
+        cml_memory_plan_free(plan);
+        return NULL;
+    }
 
-    /* Compute offsets: pack slots contiguously, each slot start aligned so a
-     * buffer's base is suitable for 128-bit/vector loads and two slots never
-     * share a cache line (false sharing across unrelated buffers). */
     size_t offset = 0;
     for (int s = 0; s < num_slots; s++) {
         offset = mem_align_up(offset, CML_MEM_SLOT_ALIGN);
@@ -243,7 +236,6 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
     plan->total_memory = offset;
     plan->saved_memory = (naive_total > offset) ? naive_total - offset : 0;
 
-    /* Peak memory: max sum of alive buffer sizes at any schedule step */
     int min_step = first_use[0], max_step = last_use[0];
     for (int i = 1; i < num_buffers; i++) {
         if (first_use[i] < min_step)
@@ -324,9 +316,7 @@ void cml_memory_plan_print(const CMLMemoryPlan* plan) {
 }
 
 /**
- * Serialize the plan as the viz memory graph: a rectangle per buffer plus a
- * per-timestep live-bytes curve whose maximum equals peak_memory. The caller
- * frees the returned JSON.
+ * Serialize the memory plan as viz JSON; caller frees.
  * @param plan (const CMLMemoryPlan*)
  * @return (char*)
  */
@@ -340,15 +330,13 @@ char* cml_memory_plan_export_json(const CMLMemoryPlan* plan) {
             last_t = plan->buffer_last_use[i];
     int nsteps = last_t + 1;
 
-    /* Per-timestep live bytes, counting each physical slot once (a reused buffer
-     * shares its owner's slot), so the curve's peak matches peak_memory. */
     size_t* live = (size_t*)cml_calloc((size_t)nsteps, sizeof(size_t));
     if (!live)
         return NULL;
     for (int t = 0; t < nsteps; t++) {
         for (int i = 0; i < plan->num_buffers; i++) {
             if (plan->buffer_reuse_map[i] >= 0)
-                continue; /* counted under its slot owner */
+                continue;
             size_t end    = plan->buffer_offsets[i] + plan->buffer_sizes[i];
             int live_here = 0;
             for (int j = 0; j < plan->num_buffers; j++) {

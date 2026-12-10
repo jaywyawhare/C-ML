@@ -42,7 +42,6 @@ CMLBeamSearchCtx* cml_beam_search_create(void) {
         return NULL;
     }
 
-    /* Read beam width from the central flag registry; fall back to default. */
     int w           = cml_flag(CML_FLAG_BEAM);
     ctx->beam_width = (w > 0) ? w : CML_BEAM_DEFAULT_WIDTH;
 
@@ -51,7 +50,6 @@ CMLBeamSearchCtx* cml_beam_search_create(void) {
     ctx->cache_count    = 0;
     ctx->num_candidates = 0;
 
-    /* Ensure the cache is empty. */
     for (int i = 0; i < 256; i++) {
         ctx->cache[i].occupied = false;
     }
@@ -83,20 +81,14 @@ int cml_beam_search_lookup(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, CMLBeamC
     if (!ctx || !best_out)
         return -1;
 
-    /* IGNORE_BEAM_CACHE forces a fresh search by treating every lookup as a miss. */
     if (cml_flag_enabled(CML_FLAG_IGNORE_BEAM_CACHE))
         return -1;
 
     int slot = cache_slot(kernel_hash);
 
-    /*
-     * Linear probe starting from the hashed slot.  The cache is small (256
-     * entries) so a full scan in the worst case is still fast.
-     */
     for (int i = 0; i < 256; i++) {
         int idx = (slot + i) % 256;
         if (!ctx->cache[idx].occupied) {
-            /* Empty slot -- not found. */
             return -1;
         }
         if (ctx->cache[idx].hash == kernel_hash) {
@@ -107,7 +99,7 @@ int cml_beam_search_lookup(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, CMLBeamC
         }
     }
 
-    return -1; /* Cache full and key not found. */
+    return -1;
 }
 
 /**
@@ -125,15 +117,10 @@ int cml_beam_search_store(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, const CML
 
     int slot = cache_slot(kernel_hash);
 
-    /*
-     * Linear probe: find an empty slot or the existing entry with the same
-     * hash (overwrite with potentially better result).
-     */
     for (int i = 0; i < 256; i++) {
         int idx = (slot + i) % 256;
 
         if (!ctx->cache[idx].occupied) {
-            /* Empty slot -- insert. */
             ctx->cache[idx].hash     = kernel_hash;
             ctx->cache[idx].config   = *config;
             ctx->cache[idx].time_us  = time_us;
@@ -146,7 +133,6 @@ int cml_beam_search_store(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, const CML
         }
 
         if (ctx->cache[idx].hash == kernel_hash) {
-            /* Existing entry -- update if the new time is better. */
             if (time_us < ctx->cache[idx].time_us) {
                 ctx->cache[idx].config  = *config;
                 ctx->cache[idx].time_us = time_us;
@@ -164,12 +150,7 @@ int cml_beam_search_store(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, const CML
 }
 
 /**
- * Compute a heuristic score for a candidate configuration.
- *
- * Lower is better.  The heuristic prefers block sizes close to
- * sqrt(total_elements) (a reasonable initial approximation for occupancy),
- * multiplied by penalties for excessively large unroll or vec_width
- * relative to the problem size.
+ * Heuristic score for a candidate config (lower is better).
  * @param cfg (const CMLBeamConfig*)
  * @param total_elements (size_t)
  * @return (double)
@@ -178,16 +159,8 @@ static double heuristic_score(const CMLBeamConfig* cfg, size_t total_elements) {
     double ideal_block = sqrt((double)total_elements);
     double block_dist  = fabs((double)cfg->block_size_x - ideal_block);
 
-    /*
-     * Normalize block_dist so that it contributes roughly equally regardless
-     * of problem size.
-     */
     double norm_dist = block_dist / (ideal_block + 1.0);
 
-    /*
-     * Penalize configurations whose effective parallelism (block * vec * unroll)
-     * overshoots total_elements by a lot -- they waste work on guard checks.
-     */
     double effective =
         (double)cfg->block_size_x * (double)cfg->vec_width * (double)cfg->unroll_factor;
     double overshoot_penalty = 0.0;
@@ -199,12 +172,7 @@ static double heuristic_score(const CMLBeamConfig* cfg, size_t total_elements) {
 }
 
 /**
- * Estimate execution time for a candidate on the CPU.
- *
- * Since there is no actual GPU to time, we use a simple throughput model:
- * time ~ total_elements / (block_size * vec_width * unroll_factor)
- *
- * The result is in arbitrary units -- only the *relative* ordering matters.
+ * Estimate relative CPU execution time of a candidate config with a throughput model.
  * @param cfg (const CMLBeamConfig*)
  * @param total_elements (size_t)
  * @return (double)
@@ -235,9 +203,7 @@ static int cmp_beam_result(const void* a, const void* b) {
 }
 
 /**
- * Enumerate the block-size x unroll x vector-width search space into `out`,
- * seeding each candidate's time with its heuristic score so the caller can
- * rank them before (optionally) measuring for real. Returns the count.
+ * Enumerate block-size x unroll x vector-width candidates into out, seeded with heuristic scores.
  * @param out (CMLBeamResult*)
  * @param total_elements (size_t)
  * @return (int)
@@ -247,9 +213,6 @@ static int generate_candidates(CMLBeamResult* out, size_t total_elements) {
     for (int bi = 0; bi < NUM_BLOCK_SIZES && num < CML_BEAM_MAX_CANDIDATES; bi++) {
         for (int ui = 0; ui < NUM_UNROLL_FACTORS && num < CML_BEAM_MAX_CANDIDATES; ui++) {
             for (int vi = 0; vi < NUM_VEC_WIDTHS && num < CML_BEAM_MAX_CANDIDATES; vi++) {
-                /* Prune register-heavy configs up front: each thread holds
-                 * roughly unroll * vec live values, so past a cap it spills and
-                 * times poorly. Skipping them keeps the search on viable kernels. */
                 if (UNROLL_FACTORS[ui] * VEC_WIDTHS[vi] > CML_BEAM_MAX_UPCAST)
                     continue;
 
@@ -300,7 +263,6 @@ int cml_beam_search_tune(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, size_t tot
     (void)ndim;
     (void)shape;
 
-    /* 1. Check cache first. */
     if (cml_beam_search_lookup(ctx, kernel_hash, best_out) == 0) {
         LOG_DEBUG("BEAM tune: using cached result for hash 0x%016llx",
                   (unsigned long long)kernel_hash);
@@ -310,7 +272,6 @@ int cml_beam_search_tune(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, size_t tot
     LOG_INFO("BEAM tune: searching for hash 0x%016llx (total_elements=%zu)",
              (unsigned long long)kernel_hash, total_elements);
 
-    /* 2. Generate all candidate configurations. */
     CMLBeamResult all_candidates[CML_BEAM_MAX_CANDIDATES];
     int num_all = generate_candidates(all_candidates, total_elements);
 
@@ -319,7 +280,6 @@ int cml_beam_search_tune(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, size_t tot
         return -1;
     }
 
-    /* 3. Quick filter: sort by heuristic score and keep top beam_width. */
     qsort(all_candidates, (size_t)num_all, sizeof(CMLBeamResult), cmp_beam_result);
 
     int keep = ctx->beam_width;
@@ -330,11 +290,9 @@ int cml_beam_search_tune(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, size_t tot
 
     LOG_DEBUG("BEAM tune: generated %d candidates, keeping top %d", num_all, keep);
 
-    /* Copy the survivors into the context's candidate array. */
     memcpy(ctx->candidates, all_candidates, (size_t)keep * sizeof(CMLBeamResult));
     ctx->num_candidates = keep;
 
-    /* 4. Estimate execution time for each surviving candidate (CPU model). */
     for (int i = 0; i < keep; i++) {
         ctx->candidates[i].time_us = estimate_time_cpu(&ctx->candidates[i].config, total_elements);
         LOG_DEBUG("  candidate %d: block=%d unroll=%d vec=%d -> est %.2f us", i,
@@ -342,7 +300,6 @@ int cml_beam_search_tune(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, size_t tot
                   ctx->candidates[i].config.vec_width, ctx->candidates[i].time_us);
     }
 
-    /* 5. Pick the best (lowest estimated time). */
     int best_idx = 0;
     for (int i = 1; i < keep; i++) {
         if (ctx->candidates[i].time_us < ctx->candidates[best_idx].time_us) {
@@ -357,7 +314,6 @@ int cml_beam_search_tune(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, size_t tot
              (unsigned long long)kernel_hash, best_out->block_size_x, best_out->unroll_factor,
              best_out->vec_width, ctx->candidates[best_idx].time_us);
 
-    /* 6. Store in cache. */
     cml_beam_search_store(ctx, kernel_hash, best_out, ctx->candidates[best_idx].time_us);
     return 0;
 }
@@ -380,19 +336,16 @@ int cml_beam_search_tune_hw(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, size_t 
         return -1;
     }
 
-    /* 1. Check cache first. */
     if (cml_beam_search_lookup(ctx, kernel_hash, best_out) == 0) {
         return 0;
     }
 
-    /* 2. Generate candidate configs (same as heuristic path). */
     CMLBeamResult all_candidates[CML_BEAM_MAX_CANDIDATES];
     int num_all = generate_candidates(all_candidates, total_elements);
 
     if (num_all == 0)
         return -1;
 
-    /* 3. Heuristic pre-filter: keep top beam_width * 2 candidates. */
     qsort(all_candidates, (size_t)num_all, sizeof(CMLBeamResult), cmp_beam_result);
 
     int pre_filter = ctx->beam_width * 2;
@@ -401,7 +354,6 @@ int cml_beam_search_tune_hw(CMLBeamSearchCtx* ctx, uint64_t kernel_hash, size_t 
 
     LOG_INFO("BEAM hw tune: %d candidates -> pre-filter to %d", num_all, pre_filter);
 
-    /* 4. Time each surviving candidate on hardware. */
     int best_idx     = -1;
     double best_time = 1e18;
 
@@ -454,12 +406,10 @@ int cml_beam_cache_save(CMLBeamSearchCtx* ctx, const char* path) {
         return -1;
     }
 
-    /* Write header: magic + count */
-    uint32_t magic = 0x424D4348; /* "BMCH" */
+    uint32_t magic = 0x424D4348;
     fwrite(&magic, sizeof(magic), 1, fp);
     fwrite(&ctx->cache_count, sizeof(ctx->cache_count), 1, fp);
 
-    /* Write occupied entries */
     for (int i = 0; i < 256; i++) {
         if (!ctx->cache[i].occupied)
             continue;
@@ -468,7 +418,10 @@ int cml_beam_cache_save(CMLBeamSearchCtx* ctx, const char* path) {
         fwrite(&ctx->cache[i].time_us, sizeof(double), 1, fp);
     }
 
-    fclose(fp);
+    if (ferror(fp) | fclose(fp)) {
+        LOG_ERROR("BEAM cache save: write to %s failed", path);
+        return -1;
+    }
     LOG_INFO("BEAM cache saved: %d entries to %s", ctx->cache_count, path);
     return 0;
 }
@@ -563,7 +516,6 @@ int cml_beam_search_tune_opt(CMLBeamSearchCtx* ctx, uint64_t kernel_hash,
         keep = num_configs;
 
     for (int i = 0; i < keep; i++) {
-        /* Build a config from the opt list. */
         CMLBeamConfig cfg;
         memset(&cfg, 0, sizeof(cfg));
 
@@ -573,6 +525,8 @@ int cml_beam_search_tune_opt(CMLBeamSearchCtx* ctx, uint64_t kernel_hash,
         cfg.unroll_factor = 1;
         cfg.vec_width     = 1;
 
+        if (!opt_lists[i])
+            continue;
         for (int j = 0; j < opt_lists[i]->num_opts; j++) {
             CMLOpt* o = &opt_lists[i]->opts[j];
             switch (o->type) {

@@ -1,3 +1,4 @@
+#include "core/cml_flags.h"
 #include "ops/ir/tiny_jit.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/trace.h"
@@ -68,24 +69,7 @@ void cml_tinyjit_free(CMLTinyJit* jit) {
     cml_free(jit);
 }
 
-/* ---- Opt-in CPU replay (TINYJIT_REPLAY=1) ------------------------------------
- * Replay executes the *live* graph by a plain head->next walk of
- * cpu_execute_node, skipping cpu_execute_ir's DCE marking and scheduler
- * dispatch. Because it drives the real per-node kernels over the real nodes,
- * there is no serialized trace to go stale (no copied params, no slot binding,
- * no IRNode* outliving its graph) -- the hazards that made a serialized CPU
- * trace unsafe. A shape is only ever replayed after a self-check proves the
- * walk reproduces the scheduled execution bit-for-bit, so a graph whose correct
- * result depends on the scheduler's ordering is poisoned, not mis-run. Off by
- * default: the standard path is byte-for-byte unchanged. */
-static int cml_tinyjit_replay_enabled(void) {
-    static int v = -1;
-    if (v < 0) {
-        const char* e = getenv("TINYJIT_REPLAY");
-        v             = (e && e[0] == '1') ? 1 : 0;
-    }
-    return v;
-}
+static int cml_tinyjit_replay_enabled(void) { return cml_flag_enabled(CML_FLAG_TINYJIT_REPLAY); }
 
 /**
  * Execute the live graph by a plain head->next walk of the per-node CPU kernels.
@@ -103,9 +87,8 @@ static int cml_tinyjit_plain_walk(CMLGraph_t ir) {
 }
 
 /**
- * Recompute every node into scratch buffers and require bit-identical results
- * against the just-produced real outputs. The live outputs are swapped out and
- * restored, so a failed check never corrupts the current execution.
+ * Recompute the graph into scratch buffers and check the results are bit-identical to the live
+ * outputs.
  * @param ir (CMLGraph_t)
  * @return (bool)
  */
@@ -164,7 +147,6 @@ static bool cml_tinyjit_verify(CMLGraph_t ir) {
         }
     }
 
-    /* Restore the real outputs; free whatever the walk left behind. */
     idx = 0;
     for (struct IRNode* nd = ir->head; nd; nd = nd->next, idx++) {
         if (!sv[idx].real)
@@ -220,10 +202,11 @@ static CMLJitEntry* cml_tinyjit_insert(CMLTinyJit* jit, uint64_t hash, const int
     for (int probe = 0; probe < CML_JIT_CACHE_SIZE; probe++) {
         CMLJitEntry* e = &jit->entries[(idx + (uint64_t)probe) % CML_JIT_CACHE_SIZE];
         if (!e->occupied) {
-            e->graph_hash   = hash;
-            e->trace        = NULL;
-            e->shape_len    = sig_len;
-            e->replay_state = 0;
+            e->graph_hash      = hash;
+            e->trace           = NULL;
+            e->records_nothing = false;
+            e->shape_len       = sig_len;
+            e->replay_state    = 0;
             memcpy(e->shape_sig, sig, sizeof(int) * (size_t)sig_len);
             e->occupied = true;
             jit->count++;
@@ -253,7 +236,7 @@ static int cml_tinyjit_cpu_replay(CMLTinyJit* jit, CMLGraph_t ir) {
             jit->hits++;
             return 0;
         }
-        e->replay_state = 2; /* unexpected walk failure -> never replay again */
+        e->replay_state = 2;
     }
 
     int rc = cml_ir_execute(ir);
@@ -269,9 +252,7 @@ static int cml_tinyjit_cpu_replay(CMLTinyJit* jit, CMLGraph_t ir) {
 }
 
 /**
- * Execute a graph through the JIT: replay a cached complete trace on a hit
- * (or run directly for a known-empty graph), else record a trace during
- * execution and cache it, negatively caching graphs that record nothing.
+ * Execute a graph through the JIT, replaying a cached trace on a hit or recording one on a miss.
  * @param jit (CMLTinyJit*)
  * @param ir (CMLGraph_t)
  * @return (int)
@@ -294,7 +275,7 @@ int cml_tinyjit_execute(CMLTinyJit* jit, CMLGraph_t ir) {
         CMLJitEntry* entry = &jit->entries[slot];
 
         if (!entry->occupied)
-            break; /* empty slot -> not cached */
+            break;
 
         if (entry->graph_hash == hash) {
             if (!shape_matches(entry, sig, sig_len)) {
@@ -308,17 +289,6 @@ int cml_tinyjit_execute(CMLTinyJit* jit, CMLGraph_t ir) {
                 break;
             }
 
-            /* Only replay a trace that actually captured work. An empty trace
-             * would "replay" as a no-op and leave the outputs at their first-run
-             * values, so num_entries>0 is what keeps replay faithful; a graph that
-             * recorded nothing falls through and re-executes for real.
-             *
-             * The CPU executor records its node order (CML_TRACE_CPU_NODE), so
-             * replay skips the graph walk, DCE, fusion decisions and scheduling and
-             * re-runs just those nodes. A truncated trace is never marked complete,
-             * so it cannot be replayed in part. */
-            /* Known to record nothing: run it directly rather than paying for
-             * another trace allocation and hash on every execute. */
             if (entry->records_nothing)
                 return cml_ir_execute(ir);
 
@@ -358,16 +328,6 @@ int cml_tinyjit_execute(CMLTinyJit* jit, CMLGraph_t ir) {
 
     trace->num_slots = cml_ir_output_slots(ir, trace->tensor_slots, CML_TRACE_MAX_ENTRIES);
 
-    /* Don't cache an empty or truncated trace: an empty one would "replay" as a
-     * no-op and a truncated one would skip the graph's tail, either way returning
-     * stale outputs. Leaving it uncached means the next call re-executes for real.
-     *
-     * An EMPTY trace is also worth remembering as such. The CPU path records
-     * nothing, so without a negative entry every execute re-allocated a CMLTrace
-     * and re-hashed the graph to rediscover that -- pure overhead on the default
-     * path (about 37% of a small step, measured). A truncated trace is not
-     * negatively cached: it recorded work, just not all of it, and a different
-     * run could fit. */
     if (trace->num_entries == 0 || !trace->is_complete) {
         bool empty = (trace->num_entries == 0);
         cml_trace_free(trace);
@@ -398,8 +358,9 @@ int cml_tinyjit_execute(CMLTinyJit* jit, CMLGraph_t ir) {
             CMLJitEntry* entry = &jit->entries[slot];
 
             if (!entry->occupied) {
-                entry->graph_hash = hash;
-                entry->trace      = trace;
+                entry->graph_hash      = hash;
+                entry->trace           = trace;
+                entry->records_nothing = false;
                 memcpy(entry->shape_sig, sig, sizeof(int) * (size_t)sig_len);
                 entry->shape_len = sig_len;
                 entry->occupied  = true;

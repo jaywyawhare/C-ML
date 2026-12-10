@@ -51,30 +51,12 @@ static KernelKind classify_program(const struct LinearProgram* prog) {
         if (prog->ops[i].kind != LINOP_COMPUTE)
             continue;
         UOpType uop = prog->ops[i].uop;
-        switch (uop) {
-        case UOP_SUM:
-        case UOP_MAX_REDUCE:
-        case UOP_MEAN:
-        case UOP_PROD:
-        case UOP_MIN_REDUCE:
-        case UOP_VAR:
-        case UOP_STD:
-        case UOP_ANY:
-        case UOP_ALL:
-        case UOP_LOGSUMEXP:
-        case UOP_ARGMAX:
-        case UOP_ARGMIN:
-            has_reduce = true;
-            break;
-        case UOP_MATMUL:
+        if (uop == UOP_MATMUL)
             has_matmul = true;
-            break;
-        case UOP_CONV2D:
+        else if (uop == UOP_CONV2D)
             has_conv = true;
-            break;
-        default:
-            break;
-        }
+        else if (uop_kind(uop) == CML_UOP_KIND_REDUCE)
+            has_reduce = true;
     }
 
     if (has_matmul)

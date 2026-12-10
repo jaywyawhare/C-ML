@@ -19,19 +19,30 @@ static TensorConfig cfg_of(Tensor* t) {
  * @return (Tensor*)
  */
 static Tensor* detach_copy(Tensor* src) {
-    if (tensor_ensure_executed(src) != 0)
+    if (!src || tensor_ensure_executed(src) != 0)
         return NULL;
     TensorConfig cfg = cfg_of(src);
     Tensor* out      = cml_zeros(src->shape, src->ndim, &cfg);
     if (!out)
         return NULL;
-    memcpy(tensor_data_ptr(out), tensor_data_ptr(src),
-           tensor_numel(src->shape, src->ndim) * sizeof(float));
+    float* od = (float*)tensor_data_ptr(out);
+    void* sd  = tensor_data_ptr(src);
+    if (!od || !sd) {
+        tensor_free(out);
+        return NULL;
+    }
+    size_t numel = tensor_numel(src->shape, src->ndim);
+    if (src->dtype == DTYPE_FLOAT32 && tensor_is_contiguous(src)) {
+        memcpy(od, sd, numel * sizeof(float));
+    } else {
+        for (size_t i = 0; i < numel; i++)
+            od[i] = tensor_get_float(src, i);
+    }
     return out;
 }
 
 Tensor* cml_jvp(CMLForwardFn f, void* ctx, Tensor* x, Tensor* v) {
-    if (!f || !x || !v || !cml_autodiff_use_graph())
+    if (!f || !x || !v)
         return NULL;
 
     tensor_zero_grad(x);
@@ -40,7 +51,6 @@ Tensor* cml_jvp(CMLForwardFn f, void* ctx, Tensor* x, Tensor* v) {
     if (!y)
         return NULL;
 
-    /* Cotangent variable u: differentiating <J^T u, v> = <u, J v> w.r.t. u gives J v. */
     TensorConfig cfg = cfg_of(y);
     Tensor* u        = tensor_ones(y->shape, y->ndim, &cfg);
     if (!u)
@@ -48,12 +58,12 @@ Tensor* cml_jvp(CMLForwardFn f, void* ctx, Tensor* x, Tensor* v) {
     u->requires_grad = true;
 
     ReduceParams rp = {0};
-    Tensor* s1      = uop_sum(uop_mul(y, u), &rp); /* <y, u> */
+    Tensor* s1      = uop_sum(uop_mul(y, u), &rp);
     tensor_backward(s1, NULL, true, true);
     if (!x->grad || !x->grad->requires_grad)
         return NULL;
 
-    Tensor* s2 = uop_sum(uop_mul(x->grad, v), &rp); /* <J^T u, v> */
+    Tensor* s2 = uop_sum(uop_mul(x->grad, v), &rp);
     tensor_zero_grad(u);
     tensor_backward(s2, NULL, false, false);
     if (!u->grad)
@@ -62,7 +72,7 @@ Tensor* cml_jvp(CMLForwardFn f, void* ctx, Tensor* x, Tensor* v) {
 }
 
 Tensor* cml_jacfwd(CMLForwardFn f, void* ctx, Tensor* x) {
-    if (!f || !x || !cml_autodiff_use_graph())
+    if (!f || !x)
         return NULL;
 
     size_t nx        = tensor_numel(x->shape, x->ndim);
@@ -71,6 +81,10 @@ Tensor* cml_jacfwd(CMLForwardFn f, void* ctx, Tensor* x) {
     if (!e)
         return NULL;
     float* ed = (float*)tensor_data_ptr(e);
+    if (!ed) {
+        tensor_free(e);
+        return NULL;
+    }
 
     Tensor* jac = NULL;
     size_t ny   = 0;
@@ -79,18 +93,31 @@ Tensor* cml_jacfwd(CMLForwardFn f, void* ctx, Tensor* x) {
         ed[j]       = 1.0f;
         Tensor* col = cml_jvp(f, ctx, x, e);
         if (!col)
-            return jac;
+            goto fail;
         if (!jac) {
             ny         = tensor_numel(col->shape, col->ndim);
             int jsh[2] = {(int)ny, (int)nx};
             jac        = cml_zeros(jsh, 2, &cfg);
-            if (!jac)
-                return NULL;
+            if (!jac) {
+                tensor_free(col);
+                goto fail;
+            }
+        }
+        if (tensor_numel(col->shape, col->ndim) != ny) {
+            tensor_free(col);
+            goto fail;
         }
         const float* cd = (const float*)tensor_data_ptr(col);
         float* jd       = (float*)tensor_data_ptr(jac);
         for (size_t i = 0; i < ny; i++)
-            jd[i * nx + j] = cd[i]; /* column j = J e_j */
+            jd[i * nx + j] = cd[i];
+        tensor_free(col);
     }
+    tensor_free(e);
     return jac;
+
+fail:
+    tensor_free(jac);
+    tensor_free(e);
+    return NULL;
 }

@@ -41,35 +41,25 @@ static uint64_t hash_combine(uint64_t h, uint64_t val) {
 }
 
 /**
- * Cache signature keyed on the graph's tail node (its output), so it stays
- * stable as further nodes are appended between forward passes.
+ * Plan-cache signature over every node (type, output shape and dtype, arity), matching the
+ * positional buffer assignment.
  * @param ir (CMLGraph_t)
  * @return (uint64_t)
  */
 uint64_t cml_graph_compute_signature(CMLGraph_t ir) {
-    if (!ir)
+    if (!ir || !ir->head)
         return 0;
-
     uint64_t hash = CML_FNV_OFFSET_BASIS;
-
-    /* Compute signature from TAIL node only (the output of the graph).
-     * This allows caching even when new nodes are added to the IR between forward passes.
-     * The actual computation being benchmarked is always rooted at ir->tail. */
-    struct IRNode* node = ir->tail;
-    if (!node)
-        return 0;
-
-    hash = hash_combine(hash, (uint64_t)node->type);
-
-    if (node->output) {
-        hash = hash_combine(hash, (uint64_t)node->output->ndim);
-        for (int i = 0; i < node->output->ndim; i++) {
-            hash = hash_combine(hash, (uint64_t)node->output->shape[i]);
+    for (struct IRNode* node = ir->head; node; node = node->next) {
+        hash = hash_combine(hash, (uint64_t)node->type);
+        hash = hash_combine(hash, (uint64_t)node->num_inputs);
+        if (node->output) {
+            hash = hash_combine(hash, (uint64_t)node->output->dtype);
+            hash = hash_combine(hash, (uint64_t)node->output->ndim);
+            for (int i = 0; i < node->output->ndim; i++)
+                hash = hash_combine(hash, (uint64_t)node->output->shape[i]);
         }
     }
-
-    hash = hash_combine(hash, (uint64_t)node->num_inputs);
-
     return hash;
 }
 
@@ -273,21 +263,13 @@ CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir) {
     while (node && idx < plan->num_nodes) {
         plan->nodes[idx] = node;
 
-        /* Only plan-cache nodes that OWN a full numel*elemsize buffer.  Movement
-         * ops (UOP_EXPAND/RESHAPE/PERMUTE/...) alias a smaller source buffer with
-         * an enlarged numel and owns_data=false; copying numel*elemsize out of them
-         * over-reads the aliased buffer (heap-buffer-overflow).  Skipping them just
-         * means they re-alias on a cache hit - cheap and correct. */
         if (node->output && node->output->numel > 0 && node->output->owns_data &&
             (int)node->output->dtype >= 0 && (int)node->output->dtype < 32 &&
             node->output->numel < ((size_t)1 << 40)) {
-            /* buffer_sizes holds BYTES (numel * dtype size), not element count, so
-             * the plan buffer and its memcpy/rebind are correct for every dtype -
-             * sizeof(float) over-read int16/f16 sources and under-copied f64/i64. */
             size_t nbytes = (size_t)node->output->numel * cml_dtype_size(node->output->dtype);
-            plan->buffer_sizes[idx]   = nbytes;
-            plan->output_tensors[idx] = node->output;
-            plan->buffers[idx]        = cml_aligned_alloc(cml_alloc_size_aligned(nbytes, 32), 32);
+            plan->buffer_sizes[idx] = nbytes;
+            cml_plan_record_tensor(plan, idx, node->output);
+            plan->buffers[idx] = cml_aligned_alloc(cml_alloc_size_aligned(nbytes, 32), 32);
             if (!plan->buffers[idx]) {
                 cml_free_execution_plan(plan);
                 return NULL;
@@ -318,11 +300,20 @@ static void free_execution_plan_impl(CMLExecutionPlan* plan, bool detach_tensor_
     if (plan->buffers) {
         for (size_t i = 0; i < plan->num_nodes; i++) {
             if (plan->buffers[i]) {
+                Tensor* t = plan->output_tensors ? plan->output_tensors[i] : NULL;
+                if (t && t->plan_slot == &plan->output_tensors[i])
+                    t->plan_slot = NULL;
                 if (detach_tensor_buffers) {
-                    Tensor* t = plan->output_tensors ? plan->output_tensors[i] : NULL;
                     if (t && t->data == plan->buffers[i]) {
-                        t->data        = NULL;
-                        t->is_executed = false;
+                        void* owned = cml_malloc(plan->buffer_sizes[i]);
+                        if (owned) {
+                            memcpy(owned, plan->buffers[i], plan->buffer_sizes[i]);
+                            t->data      = owned;
+                            t->owns_data = true;
+                        } else {
+                            t->data        = NULL;
+                            t->is_executed = false;
+                        }
                     }
                 }
                 cml_aligned_free(plan->buffers[i]);
@@ -345,6 +336,26 @@ static void free_execution_plan_impl(CMLExecutionPlan* plan, bool detach_tensor_
 void cml_free_execution_plan(CMLExecutionPlan* plan) { free_execution_plan_impl(plan, true); }
 
 /**
+ * True when @p in reaches @p out's elements as in[i % numel]: same size, scalar, or a trailing-dim
+ * tile.
+ * @param in (const Tensor*)
+ * @param out (const Tensor*)
+ * @return (bool)
+ */
+static bool fast_bcast_ok(const Tensor* in, const Tensor* out) {
+    if (!in || !out || in->dtype != DTYPE_FLOAT32)
+        return false;
+    if (in->numel == out->numel || in->numel == 1)
+        return true;
+    if (!in->shape || !out->shape || in->ndim <= 0 || in->ndim > out->ndim || in->numel == 0)
+        return false;
+    for (int i = 0; i < in->ndim; i++)
+        if (in->shape[i] != out->shape[out->ndim - in->ndim + i])
+            return false;
+    return true;
+}
+
+/**
  * Fast-path CPU execution of a single supported node into @p out_buf;
  * returns -1 for unhandled op types.
  * @param node (struct IRNode*)
@@ -352,8 +363,13 @@ void cml_free_execution_plan(CMLExecutionPlan* plan) { free_execution_plan_impl(
  * @return (int)
  */
 int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
-    if (!node || !out_buf)
+    if (!node || !out_buf || !node->output || node->output->dtype != DTYPE_FLOAT32)
         return -1;
+    for (int k = 0; k < node->num_inputs; k++)
+        if (!node->inputs || !node->inputs[k] || !fast_bcast_ok(node->inputs[k], node->output))
+            if (node->type != UOP_MATMUL && node->type != UOP_LINEAR && node->type != UOP_SUM &&
+                node->type != UOP_MEAN && node->type != UOP_MAX_REDUCE)
+                return -1;
 
     float* in1   = NULL;
     float* in2   = NULL;
@@ -413,8 +429,7 @@ int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
             simd_div_f32(in1, in2, out_buf, out_n);
         } else {
             for (size_t i = 0; i < out_n; i++) {
-                float denom = in2[in2_n == 1 ? 0 : i % in2_n];
-                out_buf[i]  = in1[in1_n == 1 ? 0 : i % in1_n] / (denom != 0.0f ? denom : 1e-8f);
+                out_buf[i] = in1[in1_n == 1 ? 0 : i % in1_n] / in2[in2_n == 1 ? 0 : i % in2_n];
             }
         }
         break;
@@ -466,16 +481,17 @@ int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
             return -1;
         Tensor* a = node->inputs[0];
         Tensor* b = node->inputs[1];
-        if (a->ndim < 2 || b->ndim < 2)
+        if (a->ndim != 2 || b->ndim != 2 || a->dtype != DTYPE_FLOAT32 || b->dtype != DTYPE_FLOAT32)
             return -1;
 
         int M = a->shape[a->ndim - 2];
         int K = a->shape[a->ndim - 1];
         int N = b->shape[b->ndim - 1];
+        if (b->shape[0] != K || out_n != (size_t)M * (size_t)N)
+            return -1;
 
         memset(out_buf, 0, out_n * sizeof(float));
 
-        // Try BLAS
         CMLBlasContext* blas = cml_blas_get_context();
         if (blas && blas->initialized) {
             if (cml_blas_sgemm(blas, in1, in2, out_buf, M, N, K, 1.0f, 0.0f) == 0) {
@@ -483,7 +499,6 @@ int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
             }
         }
 
-        // Fallback: blocked matmul
         const int BLOCK = 32;
         for (int i0 = 0; i0 < M; i0 += BLOCK) {
             for (int j0 = 0; j0 < N; j0 += BLOCK) {
@@ -510,10 +525,16 @@ int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
             return -1;
         Tensor* input_t  = node->inputs[0];
         Tensor* weight_t = node->inputs[1];
-        if (!input_t || !weight_t || input_t->ndim < 2 || weight_t->ndim != 2)
+        if (!input_t || !weight_t || input_t->ndim < 2 || weight_t->ndim != 2 ||
+            input_t->dtype != DTYPE_FLOAT32 || weight_t->dtype != DTYPE_FLOAT32)
             return -1;
-        int K                = input_t->shape[input_t->ndim - 1];
-        int N                = weight_t->shape[0];
+        int K = input_t->shape[input_t->ndim - 1];
+        int N = weight_t->shape[0];
+        if (K <= 0 || weight_t->shape[1] != K || out_n != (input_t->numel / (size_t)K) * N)
+            return -1;
+        if (node->num_inputs >= 3 && node->inputs[2] &&
+            (node->inputs[2]->dtype != DTYPE_FLOAT32 || node->inputs[2]->numel != (size_t)N))
+            return -1;
         size_t total_rows    = input_t->numel / (size_t)K;
         CMLBlasContext* blas = cml_blas_get_context();
         if (blas && blas->initialized) {
@@ -539,22 +560,12 @@ int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
     }
 
     case UOP_SUM: {
-        if (!in1)
+        if (!in1 || node->inputs[0]->dtype != DTYPE_FLOAT32)
             return -1;
         ReduceParams* params = (ReduceParams*)node->params;
-        if (!params || params->num_dims == 0) {
-            // Sum all
-            float sum = 0.0f;
-            for (size_t i = 0; i < in1_n; i++) {
-                sum += in1[i];
-            }
-            out_buf[0] = sum;
-        } else {
-            memset(out_buf, 0, out_n * sizeof(float));
-            for (size_t i = 0; i < in1_n; i++) {
-                out_buf[i % out_n] += in1[i];
-            }
-        }
+        if (params && params->num_dims > 0)
+            return -1;
+        out_buf[0] = simd_sum_float(in1, in1_n);
         break;
     }
 
@@ -564,17 +575,14 @@ int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
         for (size_t i = 0; i < out_n; i++) {
             float v1   = in1[in1_n == 1 ? 0 : i % in1_n];
             float v2   = in2[in2_n == 1 ? 0 : i % in2_n];
-            out_buf[i] = v1 > v2 ? v1 : v2;
+            out_buf[i] = ((v1 != v1) || (v2 != v2)) ? (v1 + v2) : (v1 > v2 ? v1 : v2);
         }
         break;
     }
 
     case UOP_RESHAPE:
-    case UOP_PERMUTE:
     case UOP_EXPAND:
-    case UOP_STRIDE:
-    case UOP_SLICE:
-        if (!in1)
+        if (!in1 || (node->type == UOP_RESHAPE && in1_n != out_n))
             return -1;
         if (in1_n == out_n) {
             memcpy(out_buf, in1, out_n * sizeof(float));
@@ -603,17 +611,17 @@ int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
         if (!in1)
             return -1;
         for (size_t i = 0; i < out_n; i++) {
-            float v    = in1[i % in1_n];
-            out_buf[i] = 1.0f / (v != 0.0f ? v : 1e-8f);
+            out_buf[i] = 1.0f / in1[i % in1_n];
         }
         break;
 
     case UOP_MEAN: {
-        if (!in1)
+        if (!in1 || node->inputs[0]->dtype != DTYPE_FLOAT32)
             return -1;
         ReduceParams* params = (ReduceParams*)node->params;
+        if (params && params->num_dims > 0)
+            return -1;
         if (!params || params->num_dims == 0) {
-            // Mean all
             float sum = 0.0f;
             for (size_t i = 0; i < in1_n; i++) {
                 sum += in1[i];
@@ -633,11 +641,11 @@ int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
     }
 
     case UOP_MAX_REDUCE: {
-        if (!in1)
+        if (!in1 || in1_n == 0 || node->inputs[0]->dtype != DTYPE_FLOAT32 || out_n != 1)
             return -1;
         float max_val = in1[0];
         for (size_t i = 1; i < in1_n; i++) {
-            if (in1[i] > max_val)
+            if (in1[i] != in1[i] || in1[i] > max_val)
                 max_val = in1[i];
         }
         out_buf[0] = max_val;
@@ -645,7 +653,7 @@ int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
     }
 
     case UOP_WHERE: {
-        if (node->num_inputs < 3)
+        if (node->num_inputs < 3 || !node->inputs[0] || !node->inputs[1] || !node->inputs[2])
             return -1;
         float* cond = (float*)node->inputs[0]->data;
         float* a    = (float*)node->inputs[1]->data;
@@ -743,9 +751,6 @@ void cml_graph_cache_print_stats(CMLGraphCache* cache) {
  * @return (void)
  */
 void cml_graph_cache_reset_global(void) {
-    /* Clear all cached entries whose tensor pointers would become dangling
-     * after the IR graph is freed.  Keep the cache struct and hit/miss
-     * counters alive so that callers holding a CMLGraphCache* remain valid. */
     if (!g_graph_cache)
         return;
 
@@ -768,20 +773,20 @@ void cml_graph_cache_reset_global(void) {
  * @return (void)
  */
 void cml_graph_cache_forget_tensor(Tensor* t) {
-    if (!g_graph_cache || !t)
+    if (!t || !t->plan_slot)
         return;
+    if (*t->plan_slot == t)
+        *t->plan_slot = NULL;
+    t->plan_slot = NULL;
+}
 
-    for (size_t b = 0; b < g_graph_cache->num_buckets; b++) {
-        CMLGraphCacheEntry* entry = g_graph_cache->buckets[b];
-        while (entry) {
-            CMLExecutionPlan* plan = entry->plan;
-            if (plan && plan->output_tensors) {
-                for (size_t i = 0; i < plan->num_nodes; i++) {
-                    if (plan->output_tensors[i] == t)
-                        plan->output_tensors[i] = NULL;
-                }
-            }
-            entry = entry->next;
-        }
-    }
+void cml_plan_record_tensor(CMLExecutionPlan* plan, size_t idx, Tensor* t) {
+    Tensor** slot = &plan->output_tensors[idx];
+    if (*slot && *slot != t && (*slot)->plan_slot == slot)
+        (*slot)->plan_slot = NULL;
+    if (t && t->plan_slot && t->plan_slot != slot && *t->plan_slot == t)
+        *t->plan_slot = NULL;
+    *slot = t;
+    if (t)
+        t->plan_slot = slot;
 }

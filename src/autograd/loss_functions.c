@@ -11,7 +11,18 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
+#include <float.h>
 #include <string.h>
+
+/**
+ * Natural log floored at -100 (as torch BCE does); the input is first floored at FLT_MIN so a
+ * saturated 0 yields a zero gradient instead of 0 * inf = NaN in backward.
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* clamped_log(Tensor* x) {
+    return uop_clamp(uop_log(uop_clamp(x, FLT_MIN, INFINITY)), -100.0f, INFINITY);
+}
 
 /**
  * Mean squared error, mean((input - target)^2), as a differentiable graph. Allows scalar
@@ -98,7 +109,7 @@ Tensor* tensor_bce_loss(Tensor* input, Tensor* target) {
     TensorConfig config = (TensorConfig){
         .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
 
-    Tensor* log_input = uop_log(input);
+    Tensor* log_input = clamped_log(input);
     if (!log_input)
         return NULL;
 
@@ -110,7 +121,7 @@ Tensor* tensor_bce_loss(Tensor* input, Tensor* target) {
     if (!one_minus_input)
         return NULL;
 
-    Tensor* log_1_minus_input = uop_log(one_minus_input);
+    Tensor* log_1_minus_input = clamped_log(one_minus_input);
     if (!log_1_minus_input)
         return NULL;
 
@@ -174,9 +185,6 @@ Tensor* tensor_cross_entropy_loss(Tensor* input, Tensor* target) {
         return NULL;
     }
 
-    /* Fused log-softmax (x - logsumexp) is more numerically stable than
-     * log(softmax(x)) and is one op instead of two. The kernel computes in f32
-     * and casts half inputs/outputs at the boundary, so it handles all dtypes. */
     Tensor* log_softmax = uop_log_softmax_lastdim(input);
     if (!log_softmax)
         return NULL;
@@ -216,13 +224,6 @@ Tensor* tensor_huber_loss(Tensor* input, Tensor* target, float delta) {
     TensorConfig config = (TensorConfig){
         .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
 
-    /* huber(d) = 0.5*a^2 + delta*(|d| - a), where a = clamp(|d|, 0, delta).
-     *   quadratic region (|d| <= delta): a = |d| -> 0.5*d^2
-     *   linear region    (|d|  > delta): a = delta -> delta*|d| - 0.5*delta^2
-     * This clamp form is used instead of where(|d|<delta, quad, lin): the
-     * where/cmplt branch-select produced wrong values *and* gradients (it did
-     * not pick the quadratic branch), while clamp has a correct, verified
-     * gradient. Verified against torch.nn.functional.huber_loss on both passes. */
     Tensor* diff = uop_sub(input, target);
     if (!diff)
         return NULL;
@@ -419,7 +420,7 @@ Tensor* tensor_focal_loss(Tensor* input, Tensor* target, float alpha, float gamm
     if (!focal_weight)
         return NULL;
 
-    Tensor* ce = uop_neg(uop_log(p_t));
+    Tensor* ce = uop_neg(clamped_log(p_t));
     if (!ce)
         return NULL;
 
@@ -449,9 +450,7 @@ Tensor* tensor_focal_loss(Tensor* input, Tensor* target, float alpha, float gamm
 }
 
 /**
- * Soft Dice loss 1 - (2*sum(p*y) + eps) / (sum(p) + sum(y) + eps) over probabilities p and
- * target masks y; eps (non-positive falls back to 1) smooths the empty-mask case. Shape mismatch
- * errors.
+ * Soft Dice loss 1 - (2*sum(p*y) + eps) / (sum(p) + sum(y) + eps).
  * @param input (Tensor*)
  * @param target (Tensor*)
  * @param eps (float)
@@ -624,7 +623,7 @@ Tensor* tensor_kl_div_loss(Tensor* input, Tensor* target) {
         CML_ERR_NULL("KL Divergence Loss: shape mismatch");
     }
 
-    Tensor* log_target = uop_log(target);
+    Tensor* log_target = clamped_log(target);
     if (!log_target)
         return NULL;
 
@@ -649,37 +648,23 @@ Tensor* tensor_kl_div_loss(Tensor* input, Tensor* target) {
 }
 
 /**
- * Per-sample sparse cross-entropy over the last axis:
- * -input[target] + log(sum(exp(input))). When `log_sum_exp_out` is non-NULL the
- * log-sum-exp term is returned through it (the smoothing variant reuses it).
+ * Per-sample sparse cross-entropy over the last axis, optionally returning the log-softmax.
  * @param input (Tensor*)
  * @param target (Tensor*)
- * @param log_sum_exp_out (Tensor**)
+ * @param log_softmax_out (Tensor**)
  * @return (Tensor*)
  */
-static Tensor* ce_loss_per_sample(Tensor* input, Tensor* target, Tensor** log_sum_exp_out) {
-    Tensor* target_logits = uop_gather(input, target, -1);
-    if (!target_logits)
+static Tensor* ce_loss_per_sample(Tensor* input, Tensor* target, Tensor** log_softmax_out) {
+    Tensor* log_softmax = uop_log_softmax_lastdim(input);
+    if (!log_softmax)
         return NULL;
+    if (log_softmax_out)
+        *log_softmax_out = log_softmax;
 
-    Tensor* exp_logits = uop_exp(input);
-    if (!exp_logits)
+    Tensor* gathered = uop_gather(log_softmax, target, -1);
+    if (!gathered)
         return NULL;
-
-    int sum_dims[]          = {input->ndim - 1};
-    ReduceParams sum_params = {.dims = sum_dims, .num_dims = 1, .keepdim = false};
-
-    Tensor* sum_exp = uop_sum(exp_logits, &sum_params);
-    if (!sum_exp)
-        return NULL;
-
-    Tensor* log_sum_exp = uop_log(sum_exp);
-    if (!log_sum_exp)
-        return NULL;
-    if (log_sum_exp_out)
-        *log_sum_exp_out = log_sum_exp;
-
-    return uop_add(uop_neg(target_logits), log_sum_exp);
+    return uop_neg(gathered);
 }
 
 /**
@@ -922,11 +907,6 @@ Tensor* tensor_cross_entropy_loss_smooth(Tensor* input, Tensor* target, float la
         return NULL;
     }
 
-    int num_classes = input->shape[input->ndim - 1];
-
-    /* Fused log-softmax (x - logsumexp) is more numerically stable than
-     * log(softmax(x)) and is one op instead of two. The kernel computes in f32
-     * and casts half inputs/outputs at the boundary, so it handles all dtypes. */
     Tensor* log_softmax = uop_log_softmax_lastdim(input);
     if (!log_softmax)
         return NULL;
@@ -949,17 +929,7 @@ Tensor* tensor_cross_entropy_loss_smooth(Tensor* input, Tensor* target, float la
         return NULL;
 
     ReduceParams all_reduce = {0};
-    Tensor* sum_neg_log     = uop_mean(neg_log_softmax, &all_reduce);
-    if (!sum_neg_log)
-        return NULL;
-
-    int scalar_shape[] = {1};
-    float inv_k        = 1.0f / (float)num_classes;
-    Tensor* inv_k_t    = uop_fill(scalar_shape, 1, inv_k);
-    if (!inv_k_t)
-        return NULL;
-
-    Tensor* uniform_loss = uop_mul(sum_neg_log, inv_k_t);
+    Tensor* uniform_loss    = uop_mean(neg_log_softmax, &all_reduce);
     if (!uniform_loss)
         return NULL;
 
@@ -967,9 +937,7 @@ Tensor* tensor_cross_entropy_loss_smooth(Tensor* input, Tensor* target, float la
 }
 
 /**
- * Sparse cross-entropy with label smoothing in [0,1], reusing the log-sum-exp term to form
- * the uniform-target loss and blending (1-eps)*ce + eps*uniform. Delegates to the plain
- * sparse CE when eps is 0; errors on bad args.
+ * Sparse cross-entropy with label smoothing in [0, 1].
  * @param input (Tensor*)
  * @param target (Tensor*)
  * @param label_smoothing (float)
@@ -1009,10 +977,8 @@ Tensor* tensor_sparse_cross_entropy_loss_smooth(Tensor* input, Tensor* target,
         return NULL;
     }
 
-    int num_classes = input->shape[input->ndim - 1];
-
-    Tensor* log_sum_exp     = NULL;
-    Tensor* loss_per_sample = ce_loss_per_sample(input, target, &log_sum_exp);
+    Tensor* log_softmax     = NULL;
+    Tensor* loss_per_sample = ce_loss_per_sample(input, target, &log_softmax);
     if (!loss_per_sample)
         return NULL;
 
@@ -1021,37 +987,12 @@ Tensor* tensor_sparse_cross_entropy_loss_smooth(Tensor* input, Tensor* target,
     if (!ce_loss)
         return NULL;
 
-    int sum_dims[]            = {input->ndim - 1};
-    ReduceParams class_reduce = {.dims = sum_dims, .num_dims = 1, .keepdim = false};
-    Tensor* input_sum         = uop_sum(input, &class_reduce);
-    if (!input_sum)
-        return NULL;
-
-    int scalar_shape[] = {1};
-    float k_f          = (float)num_classes;
-    Tensor* k_t        = uop_fill(scalar_shape, 1, k_f);
-    if (!k_t)
-        return NULL;
-
-    Tensor* scaled_lse = uop_mul(k_t, log_sum_exp);
-    if (!scaled_lse)
-        return NULL;
-
-    Tensor* uniform_per_sample = uop_sub(scaled_lse, input_sum);
-    if (!uniform_per_sample)
-        return NULL;
-
-    float inv_k     = 1.0f / k_f;
-    Tensor* inv_k_t = uop_fill(scalar_shape, 1, inv_k);
-    if (!inv_k_t)
-        return NULL;
-
-    Tensor* uniform_scaled = uop_mul(inv_k_t, uniform_per_sample);
-    if (!uniform_scaled)
+    Tensor* neg_log_softmax = uop_neg(log_softmax);
+    if (!neg_log_softmax)
         return NULL;
 
     ReduceParams uniform_mean = {0};
-    Tensor* uniform_loss      = uop_mean(uniform_scaled, &uniform_mean);
+    Tensor* uniform_loss      = uop_mean(neg_log_softmax, &uniform_mean);
     if (!uniform_loss)
         return NULL;
 

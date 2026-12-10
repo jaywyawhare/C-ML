@@ -2,10 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include "alloc/cml_allocator.h"
 
 #ifdef _POSIX_C_SOURCE
 #include <time.h>
-#include "alloc/cml_allocator.h"
 /**
  * Monotonic timestamp in milliseconds for event ordering.
  * @return (double)

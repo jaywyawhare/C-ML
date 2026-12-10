@@ -1,9 +1,3 @@
-/*
- * Ahead-of-Time (AOT) compilation for CML models.
- * Compiles CML IR graphs to native shared libraries (.so/.dylib/.dll)
- * that can be loaded and executed without any compilation dependency at runtime.
- */
-
 #ifndef CML_AOT_H
 #define CML_AOT_H
 
@@ -17,11 +11,11 @@ extern "C" {
 #endif
 
 typedef enum {
-    AOT_FORMAT_OBJECT,      /* .o object file */
-    AOT_FORMAT_SHARED_LIB,  /* .so / .dylib shared library */
-    AOT_FORMAT_STATIC_LIB,  /* .a static library */
-    AOT_FORMAT_HEADER_ONLY, /* .h header with function declarations */
-    AOT_FORMAT_LLVM_IR      /* .ll LLVM IR text */
+    AOT_FORMAT_OBJECT,
+    AOT_FORMAT_SHARED_LIB,
+    AOT_FORMAT_STATIC_LIB,
+    AOT_FORMAT_HEADER_ONLY,
+    AOT_FORMAT_LLVM_IR
 } AOTOutputFormat;
 
 typedef enum {
@@ -29,26 +23,26 @@ typedef enum {
     AOT_OPT_O1 = 1,
     AOT_OPT_O2 = 2,
     AOT_OPT_O3 = 3,
-    AOT_OPT_Os = 4 /* Optimize for size */
+    AOT_OPT_Os = 4
 } AOTOptLevel;
 
 typedef struct {
-    const char* target_triple; /* e.g. "x86_64-unknown-linux-gnu" (NULL = host) */
-    const char* cpu;           /* e.g. "skylake" (NULL = generic) */
-    const char* features;      /* e.g. "+avx2,+fma" (NULL = default) */
+    const char* target_triple;
+    const char* cpu;
+    const char* features;
     AOTOptLevel opt_level;
-    bool include_weights;      /* Bundle weights into the binary */
-    bool generate_header;      /* Generate companion .h file */
-    const char* function_name; /* Entry point name (default: "cml_model_forward") */
+    bool include_weights;
+    bool generate_header;
+    const char* function_name;
     AOTOutputFormat format;
-    bool position_independent; /* -fPIC (default: true for shared libs) */
-    bool runtime_index_maps; /* Read fused index maps from trailing inputs instead of baking them */
+    bool position_independent;
+    bool runtime_index_maps;
 } AOTCompileOptions;
 
 typedef struct CMLAOTModel {
     int ref_count;
-    void* handle;     /* dlopen handle */
-    void* forward_fn; /* Function pointer to forward pass */
+    void* handle;
+    void* forward_fn;
     const char* path;
     int num_inputs;
     int num_outputs;
@@ -57,6 +51,8 @@ typedef struct CMLAOTModel {
     int** output_shapes;
     int* output_ndims;
     bool weights_bundled;
+    char* cache_key;
+    size_t cache_key_len;
 } CMLAOTModel;
 
 AOTCompileOptions cml_aot_default_options(void);
@@ -92,4 +88,4 @@ int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* 
 }
 #endif
 
-#endif /* CML_AOT_H */
+#endif

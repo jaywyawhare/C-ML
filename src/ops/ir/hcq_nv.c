@@ -260,7 +260,7 @@ int cml_hcq_nv_signal_wait_cpu(CMLHCQSignal* signal, uint64_t timeout_ms) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         deadline = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
-        deadline += timeout_ms;
+        deadline = timeout_ms > UINT64_MAX - deadline ? UINT64_MAX : deadline + timeout_ms;
     }
 
     uint32_t target = (uint32_t)sd->target_value;
@@ -302,7 +302,7 @@ int cml_hcq_nv_queue_synchronize(CMLHCQQueue* queue) {
     return cml_nv_synchronize(nv);
 }
 
-#else /* !CML_HAS_NV_DRIVER */
+#else
 
 /**
  * Stub: no NV driver compiled in, so no queue can be created.
@@ -418,4 +418,4 @@ int cml_hcq_nv_queue_synchronize(CMLHCQQueue* q) {
     return -1;
 }
 
-#endif /* CML_HAS_NV_DRIVER */
+#endif

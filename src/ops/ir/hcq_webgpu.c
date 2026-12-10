@@ -1,17 +1,3 @@
-/* HCQ adapter for the WebGPU (wgpu-native) backend.
- *
- * Wraps the cml_webgpu_* API (gpu/webgpu_backend.c) in the CMLHCQBackendOps
- * contract so WebGPU dispatches uniformly through cml_hcq_backend_ops(). The
- * wgpu-native library is dlopen'd at runtime and the whole backend compiles
- * to graceful stubs without CML_HAS_WEBGPU, so this adapter follows the
- * hcq_nv.c pattern: real implementation under the define, -1/NULL stubs
- * otherwise.
- *
- * WGPU has no host-visible timeline semaphore in this binding, so signals are
- * synchronous: record drains the queue (device poll + queue submit is already
- * ordered) and marks the signal ready. memcpy_d2h maps through the backend's
- * synchronous download wrapper.
- */
 #include "ops/ir/hcq.h"
 #include "ops/ir/gpu/webgpu_backend.h"
 #include "core/logging.h"
@@ -98,10 +84,8 @@ int cml_hcq_webgpu_submit_kernel(CMLHCQQueue* queue, const CMLHCQKernelDesc* des
         return -1;
 
     size_t wg[3] = {desc->grid[0], desc->grid[1], desc->grid[2]};
-    /* Buffer sizes live in the WGPUBuffer objects; the backend tolerates a
-     * NULL sizes array. */
-    int rc = cml_webgpu_launch_kernel(backend, (CMLWebGPUKernel*)desc->compiled_kernel, wg,
-                                      desc->args, NULL, desc->num_args);
+    int rc       = cml_webgpu_launch_kernel(backend, (CMLWebGPUKernel*)desc->compiled_kernel, wg,
+                                            desc->args, NULL, desc->num_args);
     if (rc == 0)
         ((WebGPUQueueData*)queue->native_handle)->submit_count++;
     return rc;
@@ -144,17 +128,16 @@ int cml_hcq_webgpu_queue_synchronize(CMLHCQQueue* queue) {
     CMLWebGPUBackend* backend = webgpu_backend_of(queue);
     if (!backend || !backend->initialized)
         return -1;
-    /* Drain the queue: an empty submit is fenced by device poll. */
     if (backend->fn_queue_submit && backend->fn_device_poll) {
-        void (*queue_submit)(void*, void*) = (void (*)(void*, void*))backend->fn_queue_submit;
-        /* wgpuDevicePoll(device, wait, options) */
-        unsigned int (*device_poll)(void*, int, const void*) =
-            (unsigned int (*)(void*, int, const void*))backend->fn_device_poll;
+        void (*queue_submit)(void*, size_t, const void*) =
+            (void (*)(void*, size_t, const void*))backend->fn_queue_submit;
+        bool (*device_poll)(void*, bool, const void*) =
+            (bool (*)(void*, bool, const void*))backend->fn_device_poll;
         void* device = backend->device;
         void* queue  = backend->queue;
         if (device && queue) {
-            queue_submit(queue, NULL);         /* WGPUQueueSubmit(q, 0, NULL) - fence */
-            if (!device_poll(device, 1, NULL)) /* wait for the fence */
+            queue_submit(queue, 0, NULL);
+            if (!device_poll(device, true, NULL))
                 return -1;
             return 0;
         }
@@ -167,8 +150,6 @@ int cml_hcq_webgpu_queue_synchronize(CMLHCQQueue* queue) {
  * @return (CMLHCQSignal*)
  */
 CMLHCQSignal* cml_hcq_webgpu_signal_create(void) {
-    /* Must use the CML allocator: hcq.c frees signal wrappers with cml_free,
-     * so system calloc here would corrupt the heap (see the Vulkan adapter). */
     CMLHCQSignal* signal = (CMLHCQSignal*)cml_calloc(1, sizeof(CMLHCQSignal));
     if (!signal)
         return NULL;
@@ -197,8 +178,6 @@ void cml_hcq_webgpu_signal_destroy(CMLHCQSignal* signal) {
 int cml_hcq_webgpu_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
     if (!queue || !signal)
         return -1;
-    /* Synchronous semantics: everything submitted so far is complete once the
-     * queue drains. */
     if (cml_hcq_webgpu_queue_synchronize(queue) != 0)
         return -1;
     signal->signaled = true;
@@ -214,7 +193,7 @@ int cml_hcq_webgpu_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
  */
 int cml_hcq_webgpu_queue_wait(CMLHCQQueue* queue, CMLHCQSignal* signal) {
     (void)queue;
-    (void)signal; /* work is already ordered through the single WGPUQueue */
+    (void)signal;
     return 0;
 }
 
@@ -231,7 +210,7 @@ int cml_hcq_webgpu_signal_wait_cpu(CMLHCQSignal* signal, uint64_t timeout_ms) {
     return signal->signaled ? 0 : -1;
 }
 
-#else /* !CML_HAS_WEBGPU */
+#else
 
 /**
  * Stub: WebGPU not compiled in, so no queue can be created.
@@ -347,4 +326,4 @@ int cml_hcq_webgpu_queue_synchronize(CMLHCQQueue* q) {
     return -1;
 }
 
-#endif /* CML_HAS_WEBGPU */
+#endif

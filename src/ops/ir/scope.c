@@ -2,11 +2,12 @@
 #include "ops/ir/internal.h"
 #include "ops/ir/schedule.h"
 #include "alloc/cml_allocator.h"
+#include <stdatomic.h>
 
 struct CMLScope {
     struct IRNode** nodes;
     int num_nodes;
-    struct IRNode** owned_nodes; /* non-NULL when the scope owns its node array */
+    struct IRNode** owned_nodes;
     CMLPlaceholder* placeholders;
     int num_placeholders;
     int placeholder_cap;
@@ -15,10 +16,7 @@ struct CMLScope {
     int child_cap;
 };
 
-/* Monotonic define_global slot counter, shared so placeholders are globally
- * unique across every scope in a program, matching tinygrad's globally unique
- * define_global indices. */
-static int g_scope_global_index = 0;
+static atomic_int g_scope_global_index = 0;
 
 /**
  * Create a scope over a set of IR nodes (borrowed, not owned).
@@ -110,18 +108,15 @@ static int add_placeholder(CMLScope* s, struct Tensor* t, int is_input) {
         s->placeholder_cap = ncap;
     }
     s->placeholders[s->num_placeholders].buffer       = t;
-    s->placeholders[s->num_placeholders].global_index = g_scope_global_index++;
+    s->placeholders[s->num_placeholders].global_index = atomic_fetch_add(&g_scope_global_index, 1);
     s->placeholders[s->num_placeholders].is_input     = is_input ? true : false;
     s->num_placeholders++;
     return 0;
 }
 
 /**
- * Replace every boundary buffer with a placeholder; the one generic operation,
- * applied identically at any scope level. A scope input is a node input not
- * produced inside; a scope output is a node output not consumed inside. Both
- * become define_global placeholders. Children are placeholderized first so the
- * recursion bottoms out, mirroring pushing the same rewrite through every level.
+ * Replace every scope boundary buffer with a define_global placeholder, recursing into children
+ * first.
  * @param scope (CMLScope*)
  * @return (int)
  */
@@ -132,7 +127,7 @@ int cml_scope_placeholderize(CMLScope* scope) {
         if (cml_scope_placeholderize(scope->children[c]) != 0)
             return -1;
 
-    scope->num_placeholders = 0; /* idempotent recompute */
+    scope->num_placeholders = 0;
     for (int i = 0; i < scope->num_nodes; i++) {
         struct IRNode* n = scope->nodes[i];
         if (!n)
@@ -203,10 +198,7 @@ void cml_scope_free(CMLScope* scope) {
 }
 
 /**
- * Build the scope tree of a real schedule: the whole program is the parent
- * scope, each scheduled kernel is a child scope over its ops, and the one
- * placeholder mechanism is run over the tree. This applies "a kernel is just a
- * scope" to the live scheduler's own output rather than to synthetic nodes.
+ * Build a scope tree from a schedule, one child per kernel, and placeholderize it.
  * @param sched (const CMLSchedule*)
  * @return (CMLScope*)
  */
@@ -237,7 +229,7 @@ CMLScope* cml_scope_from_schedule(const CMLSchedule* sched) {
         cml_free(all);
         return NULL;
     }
-    parent->owned_nodes = all; /* freed with the scope */
+    parent->owned_nodes = all;
 
     for (int i = 0; i < sched->num_items; i++) {
         CMLScheduleItem* it = sched->items[i];

@@ -1,18 +1,3 @@
-/*
- * Real elementwise kernel fusion.
- *
- * Collapses a maximal tree of primitive elementwise ops (all producing the same
- * output shape, connected by single-use edges) into ONE UOP_FUSED_ELEMENTWISE
- * node. cpu_execute_node then runs the whole chain as a single per-element loop
- * with register-held intermediates - the intermediate tensor buffers are never
- * materialized.
- *
- * Safety: an internal edge is only fused when the producer's output is used by
- * exactly one node (its consumer in the chain). A forward intermediate that a
- * backward VJP also reads therefore has use_count >= 2 and is left materialized,
- * so fusion never breaks autodiff. Run AFTER decompose (and after autodiff has
- * emitted the backward graph).
- */
 #include "ops/ir/ir.h"
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
@@ -26,25 +11,12 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Fusion is an optimization, so it is off whenever optimization is off.
- *
- * This lives at the entry to the fusers rather than at their call sites: the
- * execute paths reach them from three places, and gating each one separately
- * had already gone wrong -- NOOPT=1 skipped the passes in cml_ir_optimize but
- * the whole-graph execute paths fused anyway, so "optimization disabled" runs
- * still executed fused kernels. Gate the transform, not the callers.
+ * Whether fusion is enabled; off whenever optimization is off.
  * @return (int)
  */
 int cml_ir_fusion_enabled(void) {
-    static int checked = 0;
-    static int enabled = 0;
-    if (!checked) {
-        const char* env = getenv("FUSION_SCHEDULER");
-        enabled         = !(env && env[0] == '0') && !cml_flag_enabled(CML_FLAG_DISABLE_FUSION) &&
-                  !cml_flag_enabled(CML_FLAG_NOOPT);
-        checked = 1;
-    }
-    return enabled;
+    return cml_flag_enabled(CML_FLAG_FUSION_SCHEDULER) &&
+           !cml_flag_enabled(CML_FLAG_DISABLE_FUSION) && !cml_flag_enabled(CML_FLAG_NOOPT);
 }
 
 /**
@@ -92,7 +64,12 @@ int cml_fuse_elementwise_supported(UOpType t) {
  * @return (int)
  */
 static int find_idx(struct IRNode** nodes, int n, struct IRNode* p) {
-    for (int i = 0; i < n; i++)
+    if (!p)
+        return -1;
+    int i = p->scratch_idx;
+    if (i >= 0 && i < n && nodes[i] == p)
+        return i;
+    for (i = 0; i < n; i++)
         if (nodes[i] == p)
             return i;
     return -1;
@@ -123,10 +100,7 @@ static size_t node_numel(struct IRNode* n) {
 }
 
 /**
- * True if `in` broadcasts over `rootnode`'s output shape via contiguous
- * trailing-dim tiling, so out[i] = in[i % in->numel] is the correct numpy
- * broadcast (e.g. a bias [N] over [M,N]). Requires in's dims to equal the
- * trailing dims of the output - every fused executor uses exactly i%numel.
+ * True if `in` broadcasts over rootnode's output by trailing-dim tiling (out[i] = in[i % numel]).
  * @param rootnode (struct IRNode*)
  * @param in (Tensor*)
  * @return (int)
@@ -144,12 +118,6 @@ static int is_trailing_bcast(struct IRNode* rootnode, Tensor* in) {
     return 1;
 }
 
-/* When set, the fuser may fuse requires_grad forward chains too, relying solely
- * on use_count to keep backward-needed intermediates materialized. This is only
- * safe when the WHOLE fwd+bwd graph is present (so use_count reflects backward
- * refs) and forward is not yet realized. tensor_backward sets it around the
- * combined-graph execute; it is 0 (conservative) everywhere else - a lone
- * forward realization must never fuse differentiable nodes. */
 static __thread int g_fe_allow_grad = 0;
 /**
  * Toggle whether requires_grad forward chains may be fused (set only around fwd+bwd execute).
@@ -160,12 +128,8 @@ void cml_ir_fuse_set_allow_grad(int on) { g_fe_allow_grad = on ? 1 : 0; }
 
 #define FE_ST_MAXDIM 16
 
-/* Count of movement inputs fused into an elementwise kernel; lets tests confirm
- * the CML_ST_FUSE path engaged. */
 long cml_st_fuse_hits = 0;
 
-/* Opt-in (CML_ST_FUSE_REPORT): print the fusion hit count when any program that
- * links the library exits, whether or not it called cml_init. */
 __attribute__((destructor)) static void cml_st_fuse_report(void) {
     if (getenv("CML_ST_FUSE_REPORT"))
         fprintf(stderr, "[CML_ST_FUSE_REPORT] movement-fusion hits: %ld\n", cml_st_fuse_hits);
@@ -179,20 +143,11 @@ static int is_movement_uop_fe(int type) {
 
 /** Whether to route a movement input through the ShapeTracker. On by default;
  * opt out with CML_ST_FUSE=0. */
-static int fe_st_fuse_enabled(void) {
-    static int e = -1;
-    if (e < 0) {
-        const char* v = getenv("CML_ST_FUSE");
-        e             = (v && v[0] == '0') ? 0 : 1;
-    }
-    return e;
-}
+static int fe_st_fuse_enabled(void) { return cml_flag_enabled(CML_FLAG_ST_FUSE); }
 
 /**
- * If `in` is the output of a single pure-view movement op over a contiguous
- * float32 base, build the per-output-element base offset map and return the base
- * so a fused kernel can read the movement input without materializing it. Masked
- * movements (pad) and non-contiguous bases are declined. Returns 1 on success.
+ * Build a base offset map for a pure-view movement input over a contiguous float32 base; returns 1
+ * on success.
  * @param in (Tensor*)
  * @param onumel (int64_t)
  * @param base_out (Tensor**)
@@ -205,7 +160,6 @@ static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out
     if (!fe_st_fuse_enabled() || !in || !in->ir_node)
         return 0;
 
-    /* Walk the movement chain from `in` down to the first non-movement tensor. */
     struct IRNode* chain[FE_ST_MAXCHAIN];
     int nc       = 0;
     Tensor* base = in;
@@ -231,7 +185,6 @@ static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out
     int64_t* idx = cml_malloc((size_t)onumel * sizeof(int64_t));
     if (!idx)
         return 0;
-    /* ShapeTracker-free per-element offsets by inverting the movement chain. */
     if (!cml_rangeify_chain_offsets(chain, nc, base, in_node->output_shape, in_node->output_ndim,
                                     idx)) {
         cml_free(idx);
@@ -246,16 +199,14 @@ static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out
 }
 
 /**
- * Collapse maximal single-use, same-shape f32 elementwise trees into UOP_FUSED_ELEMENTWISE
- * nodes (intermediates kept in registers), restarting until fixpoint. Returns #fusions.
+ * Perform at most one elementwise fusion on @p ir; returns 1 if a group was fused, else 0.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
-int cml_ir_fuse_elementwise(CMLGraph_t ir) {
+static int fuse_elementwise_once(CMLGraph_t ir) {
     if (!ir || !ir->head || !cml_ir_fusion_enabled())
         return 0;
 
-    /* index nodes + count graph-internal uses of each node's output */
     int n = 0;
     for (struct IRNode* p = ir->head; p; p = p->next)
         n++;
@@ -267,11 +218,13 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
         return 0;
     {
         int i = 0;
-        for (struct IRNode* p = ir->head; p; p = p->next)
-            nodes[i++] = p;
+        for (struct IRNode* p = ir->head; p; p = p->next) {
+            nodes[i]       = p;
+            p->scratch_idx = i++;
+        }
     }
 
-    int* use = cml_calloc((size_t)n, sizeof(int)); /* # graph nodes consuming node i */
+    int* use = cml_calloc((size_t)n, sizeof(int));
     if (!use) {
         cml_free(nodes);
         return 0;
@@ -288,23 +241,20 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
         }
     }
 
-    char* consumed  = cml_calloc((size_t)n, 1); /* node folded into a fused kernel */
+    char* consumed  = cml_calloc((size_t)n, 1);
     int fused_count = 0;
+    if (!consumed) {
+        cml_free(nodes);
+        cml_free(use);
+        return 0;
+    }
 
-    /* Process consumers before producers so a chain's root is handled first. */
     for (int r = n - 1; r >= 0; r--) {
         struct IRNode* root = nodes[r];
         if (consumed[r] || !cml_fuse_elementwise_supported(root->type))
             continue;
         if (root->is_executed || (root->output && root->output->is_executed))
             continue;
-        /* Never fuse a differentiable node UNLESS the whole fwd+bwd graph is
-         * present (g_fe_allow_grad, set by tensor_backward around the combined
-         * execute). Otherwise forward realization runs BEFORE cml_ir_grad and a
-         * fused forward node would be opaque to autodiff. With the flag set,
-         * use_count below is the real guard: a forward intermediate a backward
-         * VJP reads has use>=2 and stays materialized. Inference forwards
-         * (requires_grad=false) and backward VJP chains fuse either way. */
         if (root->requires_grad && !g_fe_allow_grad)
             continue;
         if (!node_is_f32(root))
@@ -313,13 +263,10 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
         if (onumel == 0)
             continue;
 
-        /* Collect the maximal fusable set feeding `root` via single-use,
-         * same-numel internal edges. members[] in reverse-collection order. */
         struct IRNode* members[256];
         int m        = 0;
         members[m++] = root;
         consumed[r]  = 1;
-        /* BFS: for each member, pull in producers that qualify. */
         for (int qi = 0; qi < m; qi++) {
             struct IRNode* cur = members[qi];
             for (int k = 0; k < cur->num_inputs && cur->inputs; k++) {
@@ -335,19 +282,15 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
                 if (!cml_fuse_elementwise_supported(prod->type))
                     continue;
                 if (!node_is_f32(prod))
-                    continue; /* fused kernel is f32-only */
+                    continue;
                 if (prod->requires_grad && !g_fe_allow_grad)
-                    continue; /* see root guard */
-                /* Already-materialized producer: its buffer is the source of truth
-                 * (may have been mutated after realization, e.g. zeros() then
-                 * filled). Read it as an external input rather than recomputing
-                 * from the op's params (a FILL konst would give a stale value). */
+                    continue;
                 if (prod->is_executed || (prod->output && prod->output->is_executed))
                     continue;
                 if (use[pid] != 1)
-                    continue; /* used elsewhere -> keep materialized */
+                    continue;
                 if (node_numel(prod) != onumel)
-                    continue; /* different shape -> external broadcast input */
+                    continue;
                 if (m >= 256)
                     break;
                 consumed[pid] = 1;
@@ -356,9 +299,8 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
         }
         if (m < 2) {
             continue;
-        } /* nothing to fuse (single node) */
+        }
 
-        /* Order members topologically = ascending graph position. */
         for (int i = 0; i < m; i++)
             for (int j = i + 1; j < m; j++)
                 if (find_idx(nodes, n, members[j]) < find_idx(nodes, n, members[i])) {
@@ -367,10 +309,8 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
                     members[j]       = t;
                 }
 
-        /* step index of each member = its position in `members` (topo). */
-        /* Build external input list + operand refs. */
         Tensor* ext[32];
-        const char* ext_name[32];
+        struct IRNode* ext_src[32];
         int num_ext  = 0;
         UOpType* ops = cml_malloc((size_t)m * sizeof(UOpType));
         int* aa      = cml_malloc((size_t)m * sizeof(int));
@@ -408,12 +348,8 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
                             }
                     }
                     if (internal >= 0) {
-                        ref[k] = -(internal + 1); /* prior step */
+                        ref[k] = -(internal + 1);
                     } else {
-                        /* external input - every executor broadcasts via i%numel.
-                         * Correct for full-size, scalar, OR a contiguous trailing
-                         * broadcast (bias [N] over [M,N]). Any other partial
-                         * broadcast (e.g. leading-dim [M,1]) is NOT i%n and aborts. */
                         size_t en = in ? in->numel : 0;
                         if (en != onumel && en != 1 &&
                             !(en > 0 && onumel % en == 0 && is_trailing_bcast(root, in))) {
@@ -435,9 +371,9 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
                                 ok = 0;
                                 break;
                             }
-                            idx               = num_ext;
-                            ext_name[num_ext] = nd->input_names ? nd->input_names[k] : NULL;
-                            ext[num_ext++]    = in;
+                            idx              = num_ext;
+                            ext_src[num_ext] = cml_ir_producer(nd, k);
+                            ext[num_ext++]   = in;
                         }
                         ref[k] = idx;
                     }
@@ -476,7 +412,6 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
         fp->num_in    = 0;
         fp->in_index  = NULL;
 
-        /* Create the fused node (not yet linked) with external inputs. */
         struct IRNode* fnode = cml_calloc(1, sizeof(struct IRNode));
         if (!fnode) {
             cml_free(fp);
@@ -487,13 +422,7 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
             cml_free(kk);
             continue;
         }
-        fnode->type = UOP_FUSED_ELEMENTWISE;
-        /* Inherit provenance from the chain. The fused node is manufactured by
-         * this pass, long after the model was built, so it has no creation stack
-         * or module scope of its own -- and being the single hottest node in a
-         * run, it would otherwise be the one frame the profile cannot attribute.
-         * The root alone is not enough: it is often itself a lowered node from
-         * decompose, so take the first member that carries provenance. */
+        fnode->type        = UOP_FUSED_ELEMENTWISE;
         fnode->build_stack = NULL;
         fnode->scope       = NULL;
         for (int mi = 0; mi < m; mi++) {
@@ -504,18 +433,26 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
         }
         fnode->num_inputs  = num_ext;
         fnode->params      = fp;
-        fnode->inputs      = cml_malloc((size_t)num_ext * sizeof(Tensor*));
-        fnode->input_names = cml_calloc((size_t)num_ext, sizeof(char*));
+        fnode->inputs      = cml_malloc((size_t)(num_ext ? num_ext : 1) * sizeof(Tensor*));
+        fnode->input_nodes = cml_calloc((size_t)(num_ext ? num_ext : 1), sizeof(struct IRNode*));
+        if (!fnode->inputs) {
+            cml_free(fnode->input_nodes);
+            cml_free(fnode->build_stack);
+            cml_free(fnode->scope);
+            cml_free(fnode);
+            cml_free(fp);
+            cml_free(ops);
+            cml_free(aa);
+            cml_free(bb);
+            cml_free(cc);
+            cml_free(kk);
+            continue;
+        }
         for (int e = 0; e < num_ext; e++) {
             fnode->inputs[e] = ext[e];
-            if (fnode->input_names && ext_name[e])
-                fnode->input_names[e] = cml_strdup(ext_name[e]);
+            if (fnode->input_nodes)
+                fnode->input_nodes[e] = ext_src[e];
         }
-        /* Movement fusion: redirect any external input that is a single movement
-         * op over a contiguous base to that base, reading it through a per-element
-         * offset map so the movement never materializes for this kernel. A fused
-         * movement whose output is single-use (consumed only by this group) is
-         * then dead and removed with the members below. */
         struct IRNode* dead_mv[32];
         int ndead = 0;
         if (fe_st_fuse_enabled()) {
@@ -534,10 +471,6 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
                         fnode->inputs[e] = base;
                         fp->in_index[e]  = idx;
                         cml_st_fuse_hits++;
-                        /* Only drop a lone single-use movement. Removing chain
-                         * intermediates is unsafe (a later backward VJP can still
-                         * read one), so for a multi-op chain we compose the index
-                         * but leave the chain materialized. */
                         if (nchain == 1) {
                             int mvid = find_idx(nodes, n, chain[0]);
                             if (mvid >= 0 && use[mvid] == 1 && ndead < 32)
@@ -549,25 +482,21 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
                 }
             }
         }
-        /* fnode stands in for root, so consumers that name root now name fnode. */
-        fnode->output_name = root->output_name;
-        root->output_name  = NULL;
-        int ond            = root->output ? root->output->ndim : root->output_ndim;
-        int* osh           = root->output ? root->output->shape : root->output_shape;
+        fnode->id = root->id;
+        int ond   = root->output ? root->output->ndim : root->output_ndim;
+        int* osh  = root->output ? root->output->shape : root->output_shape;
         if (osh && ond > 0) {
             fnode->output_shape = tensor_shape_copy(osh, ond);
             fnode->output_ndim  = ond;
         }
         fnode->requires_grad = root->requires_grad;
+        fnode->grad_inert    = root->grad_inert;
 
-        /* Take over root's output tensor so downstream references stay valid. */
         Tensor* out   = root->output;
         fnode->output = out;
         if (out)
             out->ir_node = fnode;
 
-        /* Splice fnode into the list in place of root; unlink all members. */
-        /* First, mark members for removal and find list neighbours of root. */
         struct IRNode* prev = NULL;
         for (struct IRNode* p = ir->head; p && p != root; p = p->next)
             prev = p;
@@ -580,12 +509,6 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
         if (ir->tail == root)
             ir->tail = fnode;
 
-        /* Re-walk and unlink every consumed member still in the list. Member output
-         * tensors are not freed here: a caller may still hold one (an intermediate
-         * returned by cml_mul that it later tensor_free()s). They are detached
-         * (ir_node=NULL) so nothing dereferences the freed node, and adopted by the
-         * graph, which frees them at teardown exactly like node outputs. root's output
-         * was transferred to fnode above, so its shell is freed with output NULLed. */
         struct IRNode* pp    = NULL;
         struct IRNode* cnode = ir->head;
         while (cnode) {
@@ -613,33 +536,32 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
             if (ir->tail == cnode)
                 ir->tail = pp;
             if (cnode == root) {
-                cnode->output = NULL; /* transferred to fnode */
+                cnode->output = NULL;
             } else if (cnode->output) {
                 cnode->output->ir_node = NULL;
                 cml_ir_adopt_detached(ir, cnode->output);
                 cnode->output = NULL;
             }
+            cml_ir_replace_refs(ir, cnode, cnode == root ? fnode : NULL);
+            cml_ir_hand_off_edge_refs(cnode, fnode, fnode);
             cml_ir_destroy_node(ir, cnode);
             cnode = nx;
         }
 
-        /* root was spliced out of the list before the walk, so the loop above
-         * never visited it - free its orphaned shell here. Its output tensor was
-         * transferred to fnode, so NULL it first. */
         root->output = NULL;
+        cml_ir_replace_refs(ir, root, fnode);
+        cml_ir_hand_off_edge_refs(root, fnode, fnode);
         cml_ir_destroy_node(ir, root);
 
         ir->node_count -= (m - 1);
         fused_count++;
-        /* rebuild the index (positions shifted) */
         n = 0;
         for (struct IRNode* p = ir->head; p; p = p->next)
             n++;
-        /* nodes[]/use[]/consumed[] are now stale; restart the whole pass. */
         cml_free(nodes);
         cml_free(use);
         cml_free(consumed);
-        return fused_count + cml_ir_fuse_elementwise(ir); /* re-run until fixpoint */
+        return fused_count;
     }
 
     cml_free(nodes);
@@ -649,18 +571,24 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
 }
 
 /**
- * ── Matmul epilogue fusion ───────────────────────────────────────────────
- * Fold a bias-add + activation chain (already collapsed by the elementwise
- * fuser into ONE UOP_FUSED_ELEMENTWISE that reads the gemm output) INTO the
- * matmul node, so it is applied in-place to the M*N result - eliminating the
- * separate elementwise kernel's extra read+write pass over the output. The
- * epilogue is stored as a FusedElementwiseParams on the matmul node's params
- * (MATMUL_ACC_REF = the gemm result); every backend (BLAS, interpreter, JIT)
- * applies it. Runs AFTER cml_ir_fuse_elementwise. Returns #matmuls fused.
+ * Collapse maximal single-use, same-shape f32 elementwise trees into UOP_FUSED_ELEMENTWISE
+ * nodes (intermediates kept in registers), restarting until fixpoint. Returns #fusions.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
-int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
+int cml_ir_fuse_elementwise(CMLGraph_t ir) {
+    int total = 0;
+    while (fuse_elementwise_once(ir) > 0)
+        total++;
+    return total;
+}
+
+/**
+ * Fold a fused bias/activation epilogue into its matmul node; returns the number of matmuls fused.
+ * @param ir (CMLGraph_t)
+ * @return (int)
+ */
+static int fuse_matmul_epilogue_once(CMLGraph_t ir) {
     if (!ir || !ir->head || !cml_ir_fusion_enabled())
         return 0;
     int n = 0;
@@ -674,8 +602,10 @@ int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
         return 0;
     {
         int i = 0;
-        for (struct IRNode* p = ir->head; p; p = p->next)
-            nodes[i++] = p;
+        for (struct IRNode* p = ir->head; p; p = p->next) {
+            nodes[i]       = p;
+            p->scratch_idx = i++;
+        }
     }
     int* use = cml_calloc((size_t)n, sizeof(int));
     if (!use) {
@@ -698,17 +628,13 @@ int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
     for (int i = 0; i < n; i++) {
         struct IRNode* M = nodes[i];
         if (M->type != UOP_MATMUL || M->params)
-            continue; /* plain gemm only */
+            continue;
         if (M->is_executed || (M->output && M->output->is_executed))
             continue;
-        /* Inference only: folding bias+activation into the gemm eliminates the
-         * pre-activation intermediate, which the backward pass (e.g. relu's VJP)
-         * needs. Never fold a differentiable matmul/epilogue. */
         if (M->requires_grad)
             continue;
         if (use[i] != 1 || !M->output)
-            continue; /* single consumer */
-        /* find the unique consumer F */
+            continue;
         struct IRNode* F = NULL;
         int mi           = -1;
         for (int j = 0; j < n && !F; j++) {
@@ -723,18 +649,21 @@ int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
         if (!F || F->type != UOP_FUSED_ELEMENTWISE || !F->params)
             continue;
         if (F->requires_grad)
-            continue; /* inference only (see above) */
+            continue;
         if (!F->output || !node_is_f32(F) || !node_is_f32(M))
             continue;
         if (node_numel(F) != node_numel(M))
-            continue; /* epilogue is elementwise over the gemm output */
+            continue;
         FusedElementwiseParams* sf = (FusedElementwiseParams*)F->params;
         if (F->num_inputs > 33 || sf->num_steps <= 0)
             continue;
+        int has_index_map = 0;
+        for (int k = 0; sf->in_index && k < sf->num_in; k++)
+            if (sf->in_index[k])
+                has_index_map = 1;
+        if (has_index_map)
+            continue;
 
-        /* Build the epilogue: copy F's chain, remap operand refs. The input at
-         * index mi (the gemm output) becomes MATMUL_ACC_REF; other external
-         * inputs are re-indexed to the matmul's appended epilogue inputs. */
         int ns                     = sf->num_steps;
         FusedElementwiseParams* ep = cml_malloc(sizeof(FusedElementwiseParams));
         if (!ep)
@@ -766,7 +695,6 @@ int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
         }
 #undef REMAP
 
-        /* Append F's non-gemm inputs (bias, etc.) to M's inputs after A,B. */
         int num_epi    = F->num_inputs - 1;
         Tensor** newin = cml_malloc((size_t)(2 + num_epi) * sizeof(Tensor*));
         if (!newin) {
@@ -778,49 +706,41 @@ int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
             cml_free(ep);
             continue;
         }
-        /* input_names is indexed [0..num_inputs) by free_ir_node, so it grows with the
-         * inputs: the gemm operands keep their names and the epilogue's move over from F. */
-        char** newnames = cml_calloc((size_t)(2 + num_epi), sizeof(char*));
-        newin[0]        = M->inputs[0];
-        newin[1]        = M->inputs[1];
-        int w           = 2;
+        struct IRNode** newsrc = cml_calloc((size_t)(2 + num_epi), sizeof(struct IRNode*));
+        newin[0]               = M->inputs[0];
+        newin[1]               = M->inputs[1];
+        int w                  = 2;
         for (int k = 0; k < F->num_inputs; k++)
             if (k != mi) {
-                if (newnames && F->input_names) {
-                    newnames[w]       = F->input_names[k];
-                    F->input_names[k] = NULL;
-                }
+                if (newsrc)
+                    newsrc[w] = cml_ir_producer(F, k);
                 newin[w++] = F->inputs[k];
             }
+        if (newsrc) {
+            newsrc[0] = cml_ir_producer(M, 0);
+            newsrc[1] = cml_ir_producer(M, 1);
+        }
         cml_free(M->inputs);
         M->inputs = newin;
-        if (M->input_names) {
-            for (int k = 0; k < M->num_inputs; k++) {
-                if (newnames && k < 2)
-                    newnames[k] = M->input_names[k];
-                else
-                    cml_free(M->input_names[k]);
-            }
-            cml_free(M->input_names);
-        }
-        M->input_names = newnames;
+        M->edge_refs &= 3;
+        cml_free(M->input_nodes);
+        M->input_nodes = newsrc;
         M->num_inputs  = 2 + num_epi;
         M->params      = ep;
 
-        /* M now produces F's output (downstream references stay valid). The old
-         * gemm-output tensor was single-use (only F); detach it. */
-        if (M->output)
+        if (M->output) {
             M->output->ir_node = NULL;
+            cml_ir_adopt_detached(ir, M->output);
+        }
         M->output = F->output;
         if (M->output)
             M->output->ir_node = M;
         cml_ir_set_output_shape(M, F->output_shape, F->output_ndim);
         F->output_shape = NULL;
-        cml_free(M->output_name);
-        M->output_name = F->output_name;
-        F->output_name = NULL;
+        M->id           = F->id;
+        cml_ir_replace_refs(ir, M, NULL);
+        cml_ir_replace_refs(ir, F, M);
 
-        /* Unlink + free F's shell (its output was transferred to M). */
         struct IRNode* prev = NULL;
         for (struct IRNode* p = ir->head; p && p != F; p = p->next)
             prev = p;
@@ -831,16 +751,29 @@ int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
         if (ir->tail == F)
             ir->tail = prev;
         F->output = NULL;
+        cml_ir_hand_off_edge_refs(F, M, M);
         cml_ir_destroy_node(ir, F);
 
         ir->node_count -= 1;
         fused++;
         cml_free(nodes);
         cml_free(use);
-        return fused + cml_ir_fuse_matmul_epilogue(ir); /* indices shifted; restart */
+        return fused;
     }
 
     cml_free(nodes);
     cml_free(use);
     return fused;
+}
+
+/**
+ * Fold bias+activation epilogues into plain matmuls until fixpoint; returns #matmuls fused.
+ * @param ir (CMLGraph_t)
+ * @return (int)
+ */
+int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
+    int total = 0;
+    while (fuse_matmul_epilogue_once(ir) > 0)
+        total++;
+    return total;
 }

@@ -2,6 +2,7 @@
 #include "autograd/autograd.h"
 #include "nn.h"
 #include "tensor/tensor.h"
+#include "autograd/forward_ops.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include <string.h>
@@ -9,12 +10,12 @@
 #include <float.h>
 #include "alloc/cml_allocator.h"
 
-static AutocastContext g_autocast_ctx = {.enabled = false, .target_dtype = DTYPE_FLOAT16};
+static _Thread_local AutocastContext g_autocast_ctx = {.enabled      = false,
+                                                       .target_dtype = DTYPE_FLOAT16};
 
 /**
  * Target-dtype selector: read once from CML_AMP_DTYPE ("bf16"/"bfloat16"
- * selects BFLOAT16), cached like GRAD_MODE in autodiff.c. Default stays
- * FLOAT16 for backward compatibility.
+ * selects BFLOAT16). Default stays FLOAT16.
  * @return (int)
  */
 static int autocast_env_dtype(void) {
@@ -99,32 +100,6 @@ DType autocast_get_dtype(void) {
 }
 
 /**
- * True for numerically sensitive ops (softmax, losses, log/exp/pow) that must stay fp32
- * even under autocast to avoid overflow or loss of precision.
- * @param op (OpType)
- * @return (bool)
- */
-bool autocast_should_keep_float32(OpType op) {
-    switch (op) {
-    /* Numerically sensitive operations that need full precision */
-    case OP_SOFTMAX:
-    case OP_LOG_SOFTMAX:
-    case OP_MSE_LOSS:
-    case OP_MAE_LOSS:
-    case OP_BCE_LOSS:
-    case OP_CROSS_ENTROPY_LOSS:
-    case OP_HUBER_LOSS:
-    case OP_KL_DIV_LOSS:
-    case OP_LOG:
-    case OP_EXP:
-    case OP_POW:
-        return true;
-    default:
-        return false;
-    }
-}
-
-/**
  * Allocate a loss-scale controller; non-positive arguments fall back to defaults
  * (scale 65536, growth 2x, backoff 0.5x, interval 2000). Returns NULL on OOM.
  * @param init_scale (float)
@@ -175,46 +150,20 @@ Tensor* grad_scaler_scale(GradScaler* scaler, Tensor* loss) {
         return NULL;
     }
 
-    tensor_ensure_executed(loss);
-
-    /* bf16 shares fp32's 8-bit exponent range, so gradients cannot underflow
-     * the way they do in fp16 - loss scaling is unnecessary (a no-op). */
     if (autocast_get_dtype() == DTYPE_BFLOAT16)
         return loss;
 
     int scalar_shape[]  = {1};
     TensorConfig config = (TensorConfig){
-        .dtype = loss->dtype, .device = loss->device, .has_dtype = true, .has_device = true};
+        .dtype = DTYPE_FLOAT32, .device = loss->device, .has_dtype = true, .has_device = true};
     Tensor* scale_tensor = tensor_full(scalar_shape, 1, &config, scaler->scale_factor);
     if (!scale_tensor) {
         LOG_ERROR("grad_scaler_scale: failed to create scale tensor");
         return NULL;
     }
 
-    tensor_ensure_executed(scale_tensor);
-
-    Tensor* scaled = tensor_empty(loss->shape, loss->ndim, &config);
-    if (!scaled) {
-        tensor_free(scale_tensor);
-        return NULL;
-    }
-
-    float* loss_data   = (float*)loss->data;
-    float* scaled_data = (float*)scaled->data;
-    float sf           = scaler->scale_factor;
-
-    if (!loss_data || !scaled_data) {
-        tensor_free(scaled);
-        tensor_free(scale_tensor);
-        return NULL;
-    }
-
-    for (size_t i = 0; i < loss->numel; i++) {
-        scaled_data[i] = loss_data[i] * sf;
-    }
-
+    Tensor* scaled = tensor_mul(loss, scale_tensor);
     tensor_free(scale_tensor);
-
     return scaled;
 }
 
@@ -233,8 +182,6 @@ void grad_scaler_unscale(GradScaler* scaler, Parameter** params, int num_params)
     }
 
     scaler->found_inf = false;
-    /* Mirror grad_scaler_scale: under bf16 the loss was never scaled, so
-     * unscale by 1.0 and keep only the inf/nan detection. */
     float inv_scale = (autocast_get_dtype() == DTYPE_BFLOAT16) ? 1.0f : 1.0f / scaler->scale_factor;
 
     for (int p = 0; p < num_params; p++) {
@@ -250,10 +197,15 @@ void grad_scaler_unscale(GradScaler* scaler, Parameter** params, int num_params)
         if (!grad_data)
             continue;
 
+        bool f32 = grad->dtype == DTYPE_FLOAT32 && tensor_is_contiguous(grad);
         for (size_t i = 0; i < grad->numel; i++) {
-            grad_data[i] *= inv_scale;
+            float v = (f32 ? grad_data[i] : tensor_get_float(grad, i)) * inv_scale;
+            if (f32)
+                grad_data[i] = v;
+            else
+                tensor_set_float(grad, i, v);
 
-            if (isinf(grad_data[i]) || isnan(grad_data[i])) {
+            if (isinf(v) || isnan(v)) {
                 scaler->found_inf = true;
             }
         }

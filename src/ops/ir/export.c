@@ -7,6 +7,8 @@
 #include <string.h>
 #include "alloc/cml_allocator.h"
 
+#define SNIP_LABEL_LEN 32
+
 /**
  * Append a JSON-escaped, quoted string to the growable buffer.
  * @param buffer (char**)
@@ -19,14 +21,16 @@ static void append_json_string(char** buffer, size_t* offset, size_t* capacity, 
     if (!str)
         str = "";
 
-    // Ensure capacity (worst case: every char needs escaping as \uXXXX)
     size_t needed = strlen(str) * 6 + 10;
-    while (*offset + needed >= *capacity) {
-        *capacity *= 2;
-        char* new_buffer = cml_realloc(*buffer, *capacity);
+    if (*offset + needed >= *capacity) {
+        size_t new_cap = *capacity ? *capacity : 64;
+        while (*offset + needed >= new_cap)
+            new_cap *= 2;
+        char* new_buffer = cml_realloc(*buffer, new_cap);
         if (!new_buffer)
             return;
-        *buffer = new_buffer;
+        *buffer   = new_buffer;
+        *capacity = new_cap;
     }
 
     (*buffer)[(*offset)++] = '"';
@@ -61,7 +65,10 @@ static void append_json_string(char** buffer, size_t* offset, size_t* capacity, 
             (*buffer)[(*offset)++] = 'f';
             break;
         default:
-            (*buffer)[(*offset)++] = *p;
+            if ((unsigned char)*p < 0x20)
+                *offset += (size_t)sprintf(*buffer + *offset, "\\u%04x", (unsigned char)*p);
+            else
+                (*buffer)[(*offset)++] = *p;
             break;
         }
     }
@@ -91,24 +98,59 @@ static void append_format(char** buffer, size_t* offset, size_t* capacity, const
         return;
     }
 
-    // Ensure capacity
-    while (*offset + (size_t)needed + 1 >= *capacity) {
-        *capacity *= 2;
-        char* new_buffer = cml_realloc(*buffer, *capacity);
+    if (*offset + (size_t)needed + 1 >= *capacity) {
+        size_t new_cap = *capacity ? *capacity : 64;
+        while (*offset + (size_t)needed + 1 >= new_cap)
+            new_cap *= 2;
+        char* new_buffer = cml_realloc(*buffer, new_cap);
         if (!new_buffer) {
             va_end(args);
             return;
         }
-        *buffer = new_buffer;
+        *buffer   = new_buffer;
+        *capacity = new_cap;
     }
 
-    // Write formatted string
     int written = vsnprintf(*buffer + *offset, *capacity - *offset, fmt, args);
     if (written > 0) {
         *offset += (size_t)written;
     }
 
     va_end(args);
+}
+
+/**
+ * Name of @p node's input @p i formatted into @p buf, or @p dflt when the node has no such input.
+ * @param node (const struct IRNode*)
+ * @param i (int)
+ * @param dflt (const char*)
+ * @param buf (char*)
+ * @return (const char*)
+ */
+static const char* snip_name(const struct IRNode* node, int i, const char* dflt, char* buf) {
+    if (i < node->num_inputs)
+        return cml_ir_input_label(node, i, buf, SNIP_LABEL_LEN);
+    return dflt;
+}
+
+/**
+ * printf-style append into a fixed buffer, truncating instead of overrunning it.
+ * @param code (char*)
+ * @param cap (size_t)
+ * @param off (int*)
+ * @param fmt (const char*)
+ * @param ... variadic arguments
+ * @return (void)
+ */
+static void snip_append(char* code, size_t cap, int* off, const char* fmt, ...) {
+    if ((size_t)*off >= cap)
+        return;
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(code + *off, cap - (size_t)*off, fmt, args);
+    va_end(args);
+    if (n > 0)
+        *off = ((size_t)*off + (size_t)n >= cap) ? (int)(cap - 1) : *off + n;
 }
 
 /**
@@ -127,202 +169,200 @@ static char* generate_kernel_code_snippet(struct IRNode* node) {
 
     int offset          = 0;
     const char* op_name = uop_type_to_string(node->type);
+    char in[3][SNIP_LABEL_LEN];
+    char out[SNIP_LABEL_LEN];
 
-    offset += snprintf(code + offset, buffer_size - (size_t)offset, "// %s: %s = ", op_name,
-                       node->output_name ? node->output_name : "out");
+    snip_append(code, buffer_size, &offset, "// %s: %s = ", op_name,
+                cml_ir_node_label(node, out, sizeof(out)));
 
     switch (node->type) {
     case UOP_ADD:
         if (node->num_inputs >= 2) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "%s + %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "inputs[0][i] + inputs[1][i];\n}",
-                               node->input_names[0], node->input_names[1]);
+            snip_append(code, buffer_size, &offset,
+                        "%s + %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "inputs[0][i] + inputs[1][i];\n}",
+                        snip_name(node, 0, "x", in[0]), snip_name(node, 1, "x", in[1]));
         }
         break;
     case UOP_MUL:
         if (node->num_inputs >= 2) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "%s * %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "inputs[0][i] * inputs[1][i];\n}",
-                               node->input_names[0], node->input_names[1]);
+            snip_append(code, buffer_size, &offset,
+                        "%s * %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "inputs[0][i] * inputs[1][i];\n}",
+                        snip_name(node, 0, "x", in[0]), snip_name(node, 1, "x", in[1]));
         }
         break;
     case UOP_EXP:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "exp(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "expf(inputs[0][i]);\n}",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "exp(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "expf(inputs[0][i]);\n}",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_LOG:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "log(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "logf(inputs[0][i]);\n}",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "log(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "logf(inputs[0][i]);\n}",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_SQRT:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "sqrt(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "sqrtf(inputs[0][i]);\n}",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "sqrt(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "sqrtf(inputs[0][i]);\n}",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_SUB:
         if (node->num_inputs >= 2) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "%s - %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "inputs[0][i] - inputs[1][i];\n}",
-                               node->input_names[0], node->input_names[1]);
+            snip_append(code, buffer_size, &offset,
+                        "%s - %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "inputs[0][i] - inputs[1][i];\n}",
+                        snip_name(node, 0, "x", in[0]), snip_name(node, 1, "x", in[1]));
         }
         break;
     case UOP_DIV:
         if (node->num_inputs >= 2) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "%s / %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "inputs[0][i] / inputs[1][i];\n}",
-                               node->input_names[0], node->input_names[1]);
+            snip_append(code, buffer_size, &offset,
+                        "%s / %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "inputs[0][i] / inputs[1][i];\n}",
+                        snip_name(node, 0, "x", in[0]), snip_name(node, 1, "x", in[1]));
         }
         break;
     case UOP_NEG:
         if (node->num_inputs >= 1) {
-            offset += snprintf(
-                code + offset, buffer_size - (size_t)offset,
+            snip_append(
+                code, buffer_size, &offset,
                 "-(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = -inputs[0][i];\n}",
-                node->input_names[0]);
+                snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_RECIP:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "1.0f / %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = 1.0f "
-                               "/ inputs[0][i];\n}",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "1.0f / %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = 1.0f "
+                        "/ inputs[0][i];\n}",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_SUM:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "sum(%s)\nfloat sum = 0.0f;\nfor (int i = 0; i < n; i++) {\n    sum "
-                               "+= inputs[0][i];\n}\noutputs[0][0] = sum;",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "sum(%s)\nfloat sum = 0.0f;\nfor (int i = 0; i < n; i++) {\n    sum "
+                        "+= inputs[0][i];\n}\noutputs[0][0] = sum;",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_MEAN:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "mean(%s)\nfloat sum = 0.0f;\nfor (int i = 0; i < n; i++) {\n    "
-                               "sum += inputs[0][i];\n}\noutputs[0][0] = sum / n;",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "mean(%s)\nfloat sum = 0.0f;\nfor (int i = 0; i < n; i++) {\n    "
+                        "sum += inputs[0][i];\n}\noutputs[0][0] = sum / n;",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_MAX:
         if (node->num_inputs >= 2) {
-            offset +=
-                snprintf(code + offset, buffer_size - (size_t)offset,
-                         "max(%s, %s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                         "((inputs[0][i] != inputs[0][i]) || (inputs[1][i] != inputs[1][i])) ? "
-                         "(inputs[0][i] + inputs[1][i]) : "
-                         "fmaxf(inputs[0][i], inputs[1][i]);\n}",
-                         node->input_names[0], node->input_names[1]);
+            snip_append(code, buffer_size, &offset,
+                        "max(%s, %s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "((inputs[0][i] != inputs[0][i]) || (inputs[1][i] != inputs[1][i])) ? "
+                        "(inputs[0][i] + inputs[1][i]) : "
+                        "fmaxf(inputs[0][i], inputs[1][i]);\n}",
+                        snip_name(node, 0, "x", in[0]), snip_name(node, 1, "x", in[1]));
         }
         break;
     case UOP_MAX_REDUCE:
         if (node->num_inputs >= 1) {
-            offset +=
-                snprintf(code + offset, buffer_size - (size_t)offset,
-                         "max_reduce(%s)\nfloat m = inputs[0][0];\nfor (int i = 1; i < n; i++) {\n "
-                         "   if (inputs[0][i] != inputs[0][i] || inputs[0][i] > m) m = "
-                         "inputs[0][i];\n}\noutputs[0][0] = m;",
-                         node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "max_reduce(%s)\nfloat m = inputs[0][0];\nfor (int i = 1; i < n; i++) {\n "
+                        "   if (inputs[0][i] != inputs[0][i] || inputs[0][i] > m) m = "
+                        "inputs[0][i];\n}\noutputs[0][0] = m;",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_SIGMOID:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "sigmoid(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "1.0f / (1.0f + expf(-inputs[0][i]));\n}",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "sigmoid(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "1.0f / (1.0f + expf(-inputs[0][i]));\n}",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_TANH:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "tanh(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "tanhf(inputs[0][i]);\n}",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "tanh(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "tanhf(inputs[0][i]);\n}",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_SIN:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "sin(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "sinf(inputs[0][i]);\n}",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "sin(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "sinf(inputs[0][i]);\n}",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_COS:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "cos(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "cosf(inputs[0][i]);\n}",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "cos(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "cosf(inputs[0][i]);\n}",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_ABS:
         if (node->num_inputs >= 1) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "abs(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "fabsf(inputs[0][i]);\n}",
-                               node->input_names[0]);
+            snip_append(code, buffer_size, &offset,
+                        "abs(%s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "fabsf(inputs[0][i]);\n}",
+                        snip_name(node, 0, "x", in[0]));
         }
         break;
     case UOP_CMPLT:
         if (node->num_inputs >= 2) {
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "%s < %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                               "inputs[0][i] < inputs[1][i] ? 1.0f : 0.0f;\n}",
-                               node->input_names[0], node->input_names[1]);
+            snip_append(code, buffer_size, &offset,
+                        "%s < %s\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "inputs[0][i] < inputs[1][i] ? 1.0f : 0.0f;\n}",
+                        snip_name(node, 0, "x", in[0]), snip_name(node, 1, "x", in[1]));
         }
         break;
     case UOP_WHERE:
         if (node->num_inputs >= 3) {
-            offset +=
-                snprintf(code + offset, buffer_size - (size_t)offset,
-                         "where(%s, %s, %s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                         "inputs[0][i] != 0.0f ? inputs[1][i] : inputs[2][i];\n}",
-                         node->input_names[0], node->input_names[1], node->input_names[2]);
+            snip_append(code, buffer_size, &offset,
+                        "where(%s, %s, %s)\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                        "inputs[0][i] != 0.0f ? inputs[1][i] : inputs[2][i];\n}",
+                        snip_name(node, 0, "x", in[0]), snip_name(node, 1, "x", in[1]),
+                        snip_name(node, 2, "x", in[2]));
         }
         break;
     case UOP_MATMUL:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "matmul(%s, %s)\n// BLAS: cblas_sgemm(CblasRowMajor, CblasNoTrans, "
-                           "CblasNoTrans, M, N, K, 1.0f, A, K, B, N, 0.0f, C, N);",
-                           node->input_names[0] ? node->input_names[0] : "A",
-                           node->input_names[1] ? node->input_names[1] : "B");
+        snip_append(code, buffer_size, &offset,
+                    "matmul(%s, %s)\n// BLAS: cblas_sgemm(CblasRowMajor, CblasNoTrans, "
+                    "CblasNoTrans, M, N, K, 1.0f, A, K, B, N, 0.0f, C, N);",
+                    snip_name(node, 0, "A", in[0]), snip_name(node, 1, "B", in[1]));
         break;
     case UOP_CONV2D:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "conv2d(%s, %s)\n// 2D convolution: output = input * kernel",
-                           node->input_names[0] ? node->input_names[0] : "input",
-                           node->input_names[1] ? node->input_names[1] : "kernel");
+        snip_append(code, buffer_size, &offset,
+                    "conv2d(%s, %s)\n// 2D convolution: output = input * kernel",
+                    snip_name(node, 0, "input", in[0]), snip_name(node, 1, "kernel", in[1]));
         break;
     case UOP_RESHAPE:
     case UOP_PERMUTE:
     case UOP_EXPAND:
     case UOP_SLICE:
     case UOP_STRIDE:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "%s(%s)\n// View operation (no data copy in contiguous case)", op_name,
-                           node->input_names[0] ? node->input_names[0] : "tensor");
+        snip_append(code, buffer_size, &offset,
+                    "%s(%s)\n// View operation (no data copy in contiguous case)", op_name,
+                    snip_name(node, 0, "tensor", in[0]));
         break;
     default:
-        offset += snprintf(
-            code + offset, buffer_size - (size_t)offset,
+        snip_append(
+            code, buffer_size, &offset,
             "%s(...)\n// Generic: for (int i = 0; i < n; i++) outputs[0][i] = op(inputs[...][i]);",
             op_name);
         break;
@@ -352,79 +392,82 @@ static char* generate_fused_kernel_code(FusedKernel* kernel) {
         if (kernel->num_ops >= 2) {
             struct IRNode* mul = kernel->ops[0];
             struct IRNode* add = kernel->ops[1];
-            offset +=
-                snprintf(code + offset, buffer_size - (size_t)offset,
-                         "// Fused FMA: %s = %s * %s + ...\nfor (int i = 0; i < n; i++) {\n    "
-                         "outputs[0][i] = fmaf(inputs[0][i], inputs[1][i], inputs[2][i]);\n}",
-                         add->output_name ? add->output_name : "out",
-                         mul->input_names[0] ? mul->input_names[0] : "a",
-                         mul->input_names[1] ? mul->input_names[1] : "b");
+            char in[2][SNIP_LABEL_LEN];
+            char out[SNIP_LABEL_LEN];
+            snip_append(code, buffer_size, &offset,
+                        "// Fused FMA: %s = %s * %s + ...\nfor (int i = 0; i < n; i++) {\n    "
+                        "outputs[0][i] = fmaf(inputs[0][i], inputs[1][i], inputs[2][i]);\n}",
+                        cml_ir_node_label(add, out, sizeof(out)), snip_name(mul, 0, "a", in[0]),
+                        snip_name(mul, 1, "b", in[1]));
         }
         break;
     case FUSION_CHAIN_ELEMENTWISE:
-        offset +=
-            snprintf(code + offset, buffer_size - (size_t)offset,
-                     "// Fused chained kernel: %d operations\nfor (int i = 0; i < n; i++) {\n",
-                     kernel->num_ops);
+        snip_append(code, buffer_size, &offset,
+                    "// Fused chained kernel: %d operations\nfor (int i = 0; i < n; i++) {\n",
+                    kernel->num_ops);
         for (int i = 0; i < kernel->num_ops && i < 5; i++) {
             struct IRNode* op   = kernel->ops[i];
             const char* op_name = uop_type_to_string(op->type);
-            offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                               "    float t%d = /* %s */;\n", i, op_name);
+            snip_append(code, buffer_size, &offset, "    float t%d = /* %s */;\n", i, op_name);
         }
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "    outputs[0][i] = t%d;\n}", kernel->num_ops - 1);
+        snip_append(code, buffer_size, &offset, "    outputs[0][i] = t%d;\n}", kernel->num_ops - 1);
         break;
     case FUSION_NEG_ADD:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "// Fused NEG+ADD -> SUB\nfor (int i = 0; i < n; i++) {\n    "
-                           "outputs[0][i] = inputs[1][i] - inputs[0][i];\n}");
+        snip_append(code, buffer_size, &offset,
+                    "// Fused NEG+ADD -> SUB\nfor (int i = 0; i < n; i++) {\n    "
+                    "outputs[0][i] = inputs[1][i] - inputs[0][i];\n}");
         break;
     case FUSION_EXP_LOG:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "// Fused EXP+LOG -> identity (cancels out)\nfor (int i = 0; i < n; "
-                           "i++) {\n    outputs[0][i] = inputs[0][i];\n}");
+        snip_append(code, buffer_size, &offset,
+                    "// Fused EXP+LOG -> identity (cancels out)\nfor (int i = 0; i < n; "
+                    "i++) {\n    outputs[0][i] = inputs[0][i];\n}");
         break;
     case FUSION_MUL_DIV:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "// Fused MUL+DIV -> identity (if same operand)\nfor (int i = 0; i < n; "
-                           "i++) {\n    outputs[0][i] = inputs[0][i];\n}");
+        snip_append(code, buffer_size, &offset,
+                    "// Fused MUL+DIV -> identity (if same operand)\nfor (int i = 0; i < n; "
+                    "i++) {\n    outputs[0][i] = inputs[0][i];\n}");
         break;
     case FUSION_SQRT_MUL:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "// Fused SQRT+MUL\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                           "sqrtf(inputs[0][i]) * inputs[1][i];\n}");
+        snip_append(code, buffer_size, &offset,
+                    "// Fused SQRT+MUL\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
+                    "sqrtf(inputs[0][i]) * inputs[1][i];\n}");
         break;
     case FUSION_EXP_RECIP:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "// Fused EXP+RECIP -> exp(-x)\nfor (int i = 0; i < n; i++) {\n    "
-                           "outputs[0][i] = expf(-inputs[0][i]);\n}");
+        snip_append(code, buffer_size, &offset,
+                    "// Fused EXP+RECIP -> exp(-x)\nfor (int i = 0; i < n; i++) {\n    "
+                    "outputs[0][i] = expf(-inputs[0][i]);\n}");
         break;
     case FUSION_REDUCE_ELEMENTWISE:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "// Fused reduction + elementwise: %d operations\n// Performs reduction "
-                           "then applies elementwise ops",
-                           kernel->num_ops);
+        snip_append(code, buffer_size, &offset,
+                    "// Fused reduction + elementwise: %d operations\n// Performs reduction "
+                    "then applies elementwise ops",
+                    kernel->num_ops);
         break;
     case FUSION_NONE:
     default:
-        offset += snprintf(code + offset, buffer_size - (size_t)offset,
-                           "// Unfused kernel: %d operations\nfor (int i = 0; i < n; i++) {\n    "
-                           "// Sequential operations\n}",
-                           kernel->num_ops);
+        snip_append(code, buffer_size, &offset,
+                    "// Unfused kernel: %d operations\nfor (int i = 0; i < n; i++) {\n    "
+                    "// Sequential operations\n}",
+                    kernel->num_ops);
         break;
     }
 
     return code;
 }
 
-/** Producer of @p node's input @p i within @p ir: the node its tensor is bound to, else the node
- *  named by its input name (rewrite-emitted nodes and cml_ir_view copies have names only). */
+/**
+ * Producer of @p node's input @p i within @p ir: the node its tensor is bound to, else its producer
+ * edge (rewrite-emitted nodes and cml_ir_view copies have edges only).
+ * @param ir (CMLGraph_t)
+ * @param node (const struct IRNode*)
+ * @param i (int)
+ * @return (struct IRNode*)
+ */
 static struct IRNode* input_producer(CMLGraph_t ir, const struct IRNode* node, int i) {
     Tensor* t = node->inputs ? node->inputs[i] : NULL;
     if (t && t->ir_node && t->ir_context == ir)
         return t->ir_node;
-    return node->input_names ? cml_ir_find_by_output(ir, node->input_names[i]) : NULL;
+    return cml_ir_producer(node, i);
 }
 
 /**
@@ -458,14 +501,11 @@ static void analyze_usage(CMLGraph_t ir) {
         node     = node->next;
     }
 
-    // Also mark any node that has no users? No, that's opposite.
-    // We assume the last node is the output (loss).
     nodes[count - 1]->is_used = true;
 
     for (int i = count - 1; i >= 0; i--) {
         struct IRNode* curr = nodes[i];
 
-        // If node is used (or is a side-effect node, though we don't have those yet)
         if (curr->is_used) {
             for (int j = 0; j < curr->num_inputs; j++) {
                 struct IRNode* producer = input_producer(ir, curr, j);
@@ -502,11 +542,10 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
 
     append_format(&buffer, &offset, &capacity, "{");
 
-    // Count nodes and fusion structure.
     int total_nodes   = 0;
     int dead_nodes    = 0;
-    int fused_groups  = 0; // number of fused kernels (each collapses several ops)
-    int fused_members = 0; // total ops belonging to some fused kernel
+    int fused_groups  = 0;
+    int fused_members = 0;
 
     struct IRNode* node = ir->head;
     while (node) {
@@ -521,9 +560,6 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
         node = node->next;
     }
 
-    // Unoptimized view: one kernel per node; nothing removed; fusion is only an
-    // opportunity. Optimized view: dead code removed and fused groups collapsed
-    // to a single kernel - this is what makes the before/after differ.
     int shown_kernels =
         optimized ? (total_nodes - dead_nodes) - (fused_members - fused_groups) : total_nodes;
     append_format(&buffer, &offset, &capacity,
@@ -540,16 +576,16 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
 
     while (node) {
         if (optimized && !node->is_used && node->use_count == 0) {
-            node = node->next; // optimized view removes dead code
+            node = node->next;
             continue;
         }
         if (optimized && node->fused_kernel && node->fused_kernel->ops[0] != node) {
-            node = node->next; // optimized view collapses fused members into the head
+            node = node->next;
             continue;
         }
-        // A node renders AS a fused kernel only in the optimized view; the
-        // unoptimized view shows every op as its own standalone kernel.
+
         bool as_fused = optimized && node->fused_kernel && node->fused_kernel->ops[0] == node;
+        char label[SNIP_LABEL_LEN];
 
         if (!first_kernel) {
             append_format(&buffer, &offset, &capacity, ",");
@@ -589,88 +625,58 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
         append_format(&buffer, &offset, &capacity, "\"inputs\":[");
 
         if (as_fused) {
-            // For fused kernels, collect ALL unique inputs from all ops
-            // that are not produced by previous ops in the chain
             FusedKernel* fk = node->fused_kernel;
-            char* inputs[64];
+            struct IRNode* in_op[64];
+            int in_idx[64];
             int num_inputs = 0;
-
-            // Track produced outputs to identify internal edges
-            char* produced[64];
-            int num_produced = 0;
 
             for (int i = 0; i < fk->num_ops; i++) {
                 struct IRNode* op = fk->ops[i];
-
-                // Add inputs if not already produced internally
                 for (int j = 0; j < op->num_inputs; j++) {
-                    char* input = op->input_names ? op->input_names[j] : NULL;
-                    if (!input)
+                    struct IRNode* producer = cml_ir_producer(op, j);
+                    bool is_internal        = false;
+                    for (int k = 0; producer && k < i && k < 64; k++)
+                        is_internal |= fk->ops[k] == producer;
+                    if (is_internal)
                         continue;
-                    bool is_internal = false;
-                    for (int k = 0; k < num_produced; k++) {
-                        if (produced[k] && strcmp(input, produced[k]) == 0) {
-                            is_internal = true;
-                            break;
-                        }
+                    bool exists = false;
+                    for (int k = 0; k < num_inputs && !exists; k++)
+                        exists = cml_ir_same_input(op, j, in_op[k], in_idx[k]);
+                    if (!exists && num_inputs < 64) {
+                        in_op[num_inputs]    = op;
+                        in_idx[num_inputs++] = j;
                     }
-
-                    if (!is_internal) {
-                        bool exists = false;
-                        for (int k = 0; k < num_inputs; k++) {
-                            if (inputs[k] && strcmp(input, inputs[k]) == 0) {
-                                exists = true;
-                                break;
-                            }
-                        }
-                        if (!exists && num_inputs < 64) {
-                            inputs[num_inputs++] = input;
-                        }
-                    }
-                }
-
-                // Record output as produced
-                if (op->output_name && num_produced < 64) {
-                    produced[num_produced++] = op->output_name;
                 }
             }
 
             for (int i = 0; i < num_inputs; i++) {
                 if (i > 0)
                     append_format(&buffer, &offset, &capacity, ",");
-                append_json_string(&buffer, &offset, &capacity, inputs[i]);
+                append_json_string(&buffer, &offset, &capacity,
+                                   cml_ir_input_label(in_op[i], in_idx[i], label, sizeof(label)));
             }
         } else {
-            // Single op
             for (int i = 0; i < node->num_inputs; i++) {
                 if (i > 0)
                     append_format(&buffer, &offset, &capacity, ",");
                 append_json_string(&buffer, &offset, &capacity,
-                                   node->input_names ? node->input_names[i] : NULL);
+                                   cml_ir_input_label(node, i, label, sizeof(label)));
             }
         }
         append_format(&buffer, &offset, &capacity, "],");
 
         append_format(&buffer, &offset, &capacity, "\"output\":");
-        if (as_fused) {
-            // For fused kernel, output is the output of the LAST op
-            FusedKernel* fk = node->fused_kernel;
-            if (fk->num_ops > 0) {
-                append_json_string(&buffer, &offset, &capacity,
-                                   fk->ops[fk->num_ops - 1]->output_name);
-            } else {
-                append_json_string(&buffer, &offset, &capacity, node->output_name);
-            }
-        } else {
-            append_json_string(&buffer, &offset, &capacity, node->output_name);
-        }
+        FusedKernel* out_fk = as_fused ? node->fused_kernel : NULL;
+        struct IRNode* last =
+            out_fk && out_fk->num_ops > 0 ? out_fk->ops[out_fk->num_ops - 1] : node;
+        append_json_string(&buffer, &offset, &capacity,
+                           cml_ir_node_label(last, label, sizeof(label)));
         append_format(&buffer, &offset, &capacity, ",");
 
         append_format(&buffer, &offset, &capacity, "\"isDead\":%s,\"isFused\":%s",
                       (!optimized && !node->is_used && node->use_count == 0) ? "true" : "false",
                       as_fused ? "true" : "false");
 
-        // Fused Kernel ID (for grouping) - only meaningful in the optimized view
         if (as_fused) {
             append_format(&buffer, &offset, &capacity, ",\"fusedKernelId\":\"%p\"",
                           (void*)node->fused_kernel);
@@ -693,12 +699,14 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
                 for (int j = 0; j < sub->num_inputs; j++) {
                     if (j > 0)
                         append_format(&buffer, &offset, &capacity, ",");
-                    append_json_string(&buffer, &offset, &capacity, sub->input_names[j]);
+                    append_json_string(&buffer, &offset, &capacity,
+                                       cml_ir_input_label(sub, j, label, sizeof(label)));
                 }
                 append_format(&buffer, &offset, &capacity, "],");
 
                 append_format(&buffer, &offset, &capacity, "\"output\":");
-                append_json_string(&buffer, &offset, &capacity, sub->output_name);
+                append_json_string(&buffer, &offset, &capacity,
+                                   cml_ir_node_label(sub, label, sizeof(label)));
 
                 append_format(&buffer, &offset, &capacity, "}");
             }
@@ -725,7 +733,7 @@ char* cml_ir_export_graph_json(CMLGraph_t ir) {
     if (!ir)
         return NULL;
 
-    char* buffer = cml_malloc(1024 * 1024); // 1MB buffer
+    char* buffer = cml_malloc(1024 * 1024);
     if (!buffer)
         return NULL;
 
@@ -737,14 +745,6 @@ char* cml_ir_export_graph_json(CMLGraph_t ir) {
     struct IRNode* node = ir->head;
     int node_idx        = 0;
     bool first_node     = true;
-
-    // First pass: Map pointers to indices for edge generation
-    // We need to know the index of each input node
-    // Since we don't have a hash map, we'll do a linear search or assume topological order?
-    // Linear search is O(N^2) but N is small (30-50 nodes).
-    // Better: We can just use the fact that inputs must be prior nodes.
-    // But we need their indices.
-    // Let's create a temporary array of pointers to map back.
 
     int node_count      = 0;
     struct IRNode* temp = ir->head;
@@ -776,7 +776,6 @@ char* cml_ir_export_graph_json(CMLGraph_t ir) {
         append_format(&buffer, &offset, &capacity, "\"label\":");
         append_json_string(&buffer, &offset, &capacity, uop_type_to_string(node->type));
 
-        // Flags
         bool is_dead  = (!node->is_used && node->use_count == 0);
         bool is_fused = (node->fused_kernel != NULL);
 
@@ -788,13 +787,11 @@ char* cml_ir_export_graph_json(CMLGraph_t ir) {
             append_json_string(&buffer, &offset, &capacity, node->scope);
         }
 
-        // Fused ID
         if (node->fused_kernel) {
             append_format(&buffer, &offset, &capacity, ",\"fusedKernelId\":\"%p\"",
                           (void*)node->fused_kernel);
         }
 
-        // Output tensor shape and dtype, so the viewer can inspect each node.
         if (node->output) {
             append_format(&buffer, &offset, &capacity, ",\"dtype\":\"%s\"",
                           cml_dtype_to_string(node->output->dtype));
@@ -815,7 +812,6 @@ char* cml_ir_export_graph_json(CMLGraph_t ir) {
             if (input_node) {
                 int input_idx = -1;
 
-                // Reverse search is likely faster as inputs are usually recent
                 for (int j = node_idx - 1; j >= 0; j--) {
                     if (nodes[j] == input_node) {
                         input_idx = j;

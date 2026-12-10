@@ -11,12 +11,12 @@ extern "C" {
 #endif
 
 typedef enum {
-    IR_TARGET_C,      // Plain C (scalar)
-    IR_TARGET_C_SIMD, // C with SIMD intrinsics
-    IR_TARGET_CUDA,   // CUDA kernels
-    IR_TARGET_METAL,  // Metal shaders
-    IR_TARGET_OPENCL, // OpenCL kernels
-    IR_TARGET_WGSL,   // WebGPU shaders
+    IR_TARGET_C,
+    IR_TARGET_C_SIMD,
+    IR_TARGET_CUDA,
+    IR_TARGET_METAL,
+    IR_TARGET_OPENCL,
+    IR_TARGET_WGSL,
 } IRTarget;
 
 typedef struct CMLGraph* CMLGraph_t;
@@ -52,16 +52,24 @@ char* cml_ir_to_string(CMLGraph_t ir);
  */
 int cml_ir_compute_broadcast_shape(struct IRNode* node);
 
+/**
+ * Format a shape as "[d0, d1, ...]" into buf, truncating to size.
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @param buf (char*)
+ * @param size (size_t)
+ * @return (const char*)
+ */
+const char* cml_shape_format(const int* shape, int ndim, char* buf, size_t size);
+
 #ifdef __cplusplus
 }
 #endif
 
-// Include modular headers
 #include "ops/ir/execution.h"
 #include "ops/ir/optimization.h"
-#include "ops/ir/backward.h"
 #include "ops/ir/context.h"
 #include "ops/ir/export.h"
 #include "ops/ir/decompose.h"
 
-#endif // CML_CORE_IR_H
+#endif

@@ -99,8 +99,6 @@ int cml_hcq_am_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, size_t
     }
 
     if (drv->has_sdma) {
-        /* dst is a GPU VA; src is host memory.
-         * Allocate a GTT staging buffer, copy host data in, then SDMA to dst. */
         CMLAMBuffer* staging = cml_am_buffer_create(drv, bytes, false);
         if (!staging)
             return -1;
@@ -176,7 +174,6 @@ int cml_hcq_am_signal_create(CMLHCQSignal* signal) {
 
     CMLAMSignal* am_sig = cml_am_signal_create(drv, 0);
     if (!am_sig) {
-        /* Fallback to shared driver signal */
         signal->native_handle  = (void*)drv->signal;
         signal->timeline_value = drv->signal_value;
         signal->signaled       = false;
@@ -229,7 +226,6 @@ int cml_hcq_am_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
     if (!q || !q->ring || !q->write_dispatch_id || !q->doorbell)
         return -1;
 
-    /* Determine signal GPU VA */
     uint64_t comp_signal;
     CMLAMSignal* am_sig = (CMLAMSignal*)signal->native_handle;
     if (am_sig && am_sig != (CMLAMSignal*)(void*)drv->signal) {
@@ -328,29 +324,31 @@ int cml_hcq_am_signal_wait(CMLHCQSignal* signal, uint64_t timeout_ms) {
 
     CMLAMSignal* am_sig = (CMLAMSignal*)signal->native_handle;
     if (am_sig && am_sig != (CMLAMSignal*)(void*)drv->signal) {
-        uint64_t timeout_ns = timeout_ms * 1000000ULL;
-        int ret             = cml_am_signal_wait(am_sig, signal->timeline_value, timeout_ns);
+        uint64_t timeout_ns =
+            timeout_ms > UINT64_MAX / 1000000ULL ? UINT64_MAX : timeout_ms * 1000000ULL;
+        int ret = cml_am_signal_wait(am_sig, signal->timeline_value, timeout_ns);
         if (ret == 0)
             signal->signaled = true;
         return ret;
     }
 
-    /* Fallback: poll shared driver signal */
     if (!drv->signal)
         return -1;
 
     uint64_t expected   = signal->timeline_value;
-    uint64_t timeout_us = timeout_ms * 1000ULL;
+    uint64_t timeout_us = timeout_ms > UINT64_MAX / 1000ULL ? UINT64_MAX : timeout_ms * 1000ULL;
     uint64_t elapsed    = 0;
     uint64_t poll_us    = 10;
 
-    while (elapsed < timeout_us) {
+    for (;;) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         uint64_t current = *drv->signal;
         if (current >= expected) {
             signal->signaled = true;
             return 0;
         }
+        if (elapsed >= timeout_us)
+            break;
 
         usleep((useconds_t)poll_us);
         elapsed += poll_us;
@@ -377,7 +375,7 @@ int cml_hcq_am_synchronize(CMLHCQQueue* queue) {
     return cml_am_synchronize(drv);
 }
 
-#else /* !CML_HAS_AM_DRIVER */
+#else
 
 #include <stddef.h>
 #include <stdint.h>
@@ -496,4 +494,4 @@ int cml_hcq_am_synchronize(CMLHCQQueue* q) {
     return -1;
 }
 
-#endif /* CML_HAS_AM_DRIVER */
+#endif

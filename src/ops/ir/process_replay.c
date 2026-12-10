@@ -42,7 +42,7 @@ static uint64_t fnv1a(const void* data, size_t len) {
 static void ensure_dir(const char* path) {
     struct stat st;
     if (stat(path, &st) != 0) {
-        mkdir(path, 0755);
+        mkdir(path, 0700);
     }
 }
 
@@ -81,21 +81,29 @@ void cml_process_replay_disable(void) {
  * One-time lazy init: enable replay from PROCESS_REPLAY[_DIR] env vars.
  * @return (void)
  */
-static void check_env_init(void) {
-    static bool checked = false;
-    if (checked)
-        return;
-    checked = true;
-
+static void check_env_init_once(void) {
     const char* env = getenv("PROCESS_REPLAY");
     if (!env || env[0] == '\0')
         return;
 
     const char* dir = getenv("PROCESS_REPLAY_DIR");
-    if (!dir || dir[0] == '\0')
-        dir = "/tmp/cml_process_replay";
+    static char fallback[512];
+    if (!dir || dir[0] == '\0') {
+        const char* tmp = getenv("TMPDIR");
+        snprintf(fallback, sizeof(fallback), "%s/cml_process_replay", tmp && tmp[0] ? tmp : "/tmp");
+        dir = fallback;
+    }
 
     cml_process_replay_enable(dir);
+}
+
+/**
+ * Run the env-var check exactly once, safely across threads.
+ * @return (void)
+ */
+static void check_env_init(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, check_env_init_once);
 }
 
 /**
@@ -107,6 +115,8 @@ static void check_env_init(void) {
  */
 void cml_process_replay_record(const char* kernel_name, const char* source, size_t source_len) {
     check_env_init();
+    if (!source && source_len > 0)
+        return;
 
     pthread_mutex_lock(&g_replay_lock);
     if (!g_replay_enabled) {

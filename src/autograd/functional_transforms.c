@@ -31,8 +31,19 @@ static Tensor* detach_copy(Tensor* src) {
     Tensor* out      = cml_zeros(src->shape, src->ndim, &cfg);
     if (!out)
         return NULL;
-    memcpy(tensor_data_ptr(out), tensor_data_ptr(src),
-           tensor_numel(src->shape, src->ndim) * sizeof(float));
+    float* od = (float*)tensor_data_ptr(out);
+    void* sd  = tensor_data_ptr(src);
+    if (!od || !sd) {
+        tensor_free(out);
+        return NULL;
+    }
+    size_t numel = tensor_numel(src->shape, src->ndim);
+    if (src->dtype == DTYPE_FLOAT32 && tensor_is_contiguous(src)) {
+        memcpy(od, sd, numel * sizeof(float));
+    } else {
+        for (size_t i = 0; i < numel; i++)
+            od[i] = tensor_get_float(src, i);
+    }
     return out;
 }
 
@@ -62,7 +73,7 @@ Tensor* cml_grad(CMLTransformFn f, void* ud, Tensor** inputs, int n, int argnum)
     Tensor* y = f(inputs, n, ud);
     if (!y)
         return NULL;
-    tensor_backward(y, NULL, false, false); /* unit seed: f must be scalar-valued */
+    tensor_backward(y, NULL, false, false);
     if (!x->grad)
         return NULL;
     return detach_copy(x->grad);
@@ -101,7 +112,7 @@ int cml_grad_multi(CMLTransformFn f, void* ud, Tensor** inputs, int n, const int
 struct CMLVjp {
     CMLTransformFn f;
     void* ud;
-    Tensor** inputs; /* borrowed */
+    Tensor** inputs;
     int n;
 };
 
@@ -128,8 +139,13 @@ CMLVjp* cml_vjp(CMLTransformFn f, void* ud, Tensor** inputs, int n, Tensor** out
             return NULL;
     }
     CMLVjp* v = (CMLVjp*)malloc(sizeof(CMLVjp));
-    if (!v)
+    if (!v) {
+        if (output) {
+            tensor_free(*output);
+            *output = NULL;
+        }
         return NULL;
+    }
     v->f      = f;
     v->ud     = ud;
     v->inputs = inputs;
@@ -149,7 +165,7 @@ int cml_vjp_fn(CMLVjp* vjp, Tensor* cotangent, Tensor** grads_out) {
         return -1;
     for (int i = 0; i < vjp->n; i++)
         prep_input(vjp->inputs[i]);
-    Tensor* y = vjp->f(vjp->inputs, vjp->n, vjp->ud); /* re-run so each cotangent is fresh */
+    Tensor* y = vjp->f(vjp->inputs, vjp->n, vjp->ud);
     if (!y)
         return -1;
     tensor_backward(y, cotangent, false, false);
@@ -180,7 +196,7 @@ Tensor* cml_jacrev(CMLTransformFn f, void* ud, Tensor** inputs, int n, int argnu
     Tensor* x = inputs[argnum];
     size_t nx = tensor_numel(x->shape, x->ndim);
 
-    prep_input(x); /* probe once for the output size */
+    prep_input(x);
     Tensor* y0 = f(inputs, n, ud);
     if (!y0)
         return NULL;
@@ -196,25 +212,34 @@ Tensor* cml_jacrev(CMLTransformFn f, void* ud, Tensor** inputs, int n, int argnu
     for (size_t i = 0; i < ny; i++) {
         prep_input(x);
         Tensor* yi = f(inputs, n, ud);
-        if (!yi)
-            return jac;
+        if (!yi || tensor_numel(yi->shape, yi->ndim) != ny)
+            goto fail;
         TensorConfig ycfg = cfg_of(yi);
         Tensor* basis     = cml_zeros(yi->shape, yi->ndim, &ycfg);
-        if (!basis)
-            return jac;
+        if (!basis || !tensor_data_ptr(basis))
+            goto fail;
         ((float*)tensor_data_ptr(basis))[i] = 1.0f;
 
         tensor_backward(yi, basis, false, false);
         if (!x->grad)
-            return jac;
+            goto fail;
         Tensor* g = detach_copy(x->grad);
         if (!g)
-            return jac;
+            goto fail;
+        if (tensor_numel(g->shape, g->ndim) != nx) {
+            tensor_free(g);
+            goto fail;
+        }
         const float* gd = (const float*)tensor_data_ptr(g);
         for (size_t j = 0; j < nx; j++)
-            jd[i * nx + j] = gd[j]; /* row i = d y_i / d x_j */
+            jd[i * nx + j] = gd[j];
+        tensor_free(g);
     }
     return jac;
+
+fail:
+    tensor_free(jac);
+    return NULL;
 }
 
 typedef struct {
@@ -237,7 +262,7 @@ static Tensor* hess_grad_transform(Tensor** inputs, int n, void* ud) {
     Tensor* y = h->f(inputs, n, h->ud);
     if (!y)
         return NULL;
-    tensor_backward(y, NULL, true, true); /* create_graph: grad must be re-differentiable */
+    tensor_backward(y, NULL, true, true);
     if (!x->grad || !x->grad->requires_grad)
         return NULL;
     return x->grad;
@@ -255,11 +280,6 @@ static Tensor* hess_grad_transform(Tensor** inputs, int n, void* ud) {
 Tensor* cml_hessian(CMLTransformFn f, void* ud, Tensor** inputs, int n, int argnum) {
     if (!f || !inputs || argnum < 0 || argnum >= n)
         return NULL;
-    if (!cml_autodiff_use_graph()) { /* reverse-over-reverse needs differentiable grads */
-        LOG_ERROR("cml_hessian requires the graph autodiff engine (unset GRAD_MODE=eager); "
-                  "reverse-over-reverse needs differentiable gradients");
-        return NULL;
-    }
     HessCtx h = {.f = f, .ud = ud, .argnum = argnum};
     return cml_jacrev(hess_grad_transform, &h, inputs, n, argnum);
 }
@@ -296,6 +316,13 @@ static Tensor* select_along_axis(Tensor* src, int axis, int idx) {
     size_t inner  = prod_range(sh, axis + 1, d);
     if ((size_t)idx >= axdim)
         return NULL;
+    Tensor* dense = NULL;
+    if (src->dtype != DTYPE_FLOAT32 || !tensor_is_contiguous(src)) {
+        dense = detach_copy(src);
+        if (!dense)
+            return NULL;
+        src = dense;
+    }
 
     int one  = 1;
     int* nsh = NULL;
@@ -314,15 +341,18 @@ static Tensor* select_along_axis(Tensor* src, int axis, int idx) {
     }
     TensorConfig cfg = cfg_of(src);
     Tensor* out      = cml_zeros(nsh, nd, &cfg);
-    if (nd != 1 || nsh != &one)
+    if (nsh != &one)
         free(nsh);
-    if (!out)
+    if (!out) {
+        tensor_free(dense);
         return NULL;
+    }
 
     const float* s = (const float*)tensor_data_ptr(src);
     float* o       = (float*)tensor_data_ptr(out);
     for (size_t ov = 0; ov < outer; ov++)
         memcpy(o + ov * inner, s + (ov * axdim + (size_t)idx) * inner, inner * sizeof(float));
+    tensor_free(dense);
     return out;
 }
 
@@ -350,7 +380,7 @@ Tensor* cml_vmap(CMLTransformFn f, void* ud, Tensor** inputs, int n, const int* 
             if (batch < 0)
                 batch = b;
             else if (batch != b)
-                return NULL; /* ragged mapped axes */
+                return NULL;
         }
     }
     if (batch <= 0)
@@ -380,6 +410,9 @@ Tensor* cml_vmap(CMLTransformFn f, void* ud, Tensor** inputs, int n, const int* 
         if (b == 0) {
             sndim        = outs[0]->ndim;
             sample_numel = tensor_numel(outs[0]->shape, outs[0]->ndim);
+        } else if (outs[b]->ndim != sndim ||
+                   memcmp(outs[b]->shape, outs[0]->shape, (size_t)sndim * sizeof(int)) != 0) {
+            goto done;
         }
     }
 
@@ -445,12 +478,12 @@ Tensor* cml_functional_call(Module* module, const StateDict* params, Tensor* inp
             continue;
         swapped[ns] = p;
         saved[ns]   = p->tensor;
-        p->tensor   = params->entries[i].value; /* pointer swap only, no free */
+        p->tensor   = params->entries[i].value;
         ns++;
     }
 
     Tensor* out  = module_forward(module, input);
-    Tensor* copy = detach_copy(out); /* realize while swapped params are live */
+    Tensor* copy = detach_copy(out);
 
     for (int i = 0; i < ns; i++)
         swapped[i]->tensor = saved[i];

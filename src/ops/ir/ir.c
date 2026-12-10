@@ -1,6 +1,6 @@
-
 #ifndef _WIN32
 #include <execinfo.h>
+#include <pthread.h>
 #endif
 #include "ops/ir/flamegraph.h"
 
@@ -25,326 +25,45 @@ static int cml_stack_is_internal(const char* folded);
 #include <math.h>
 #include "alloc/cml_allocator.h"
 
+#define CML_UOP_NAME_ENTRY(e, name, kind, arity) name,
+#define CML_UOP_KIND_ENTRY(e, name, kind, arity) CML_UOP_KIND_##kind,
+#define CML_UOP_ARITY_ENTRY(e, name, kind, arity) arity,
+#define CML_IR_RETIRE_MIN_NODES 64
+
+enum { RETIRE_SEEN = 1, RETIRE_GRAD = 2, RETIRE_DROP = 4, RETIRE_TAINT = 8 };
+static const char* const g_uop_names[UOP_COUNT]   = {CML_UOP_LIST(CML_UOP_NAME_ENTRY)};
+static const unsigned char g_uop_kinds[UOP_COUNT] = {CML_UOP_LIST(CML_UOP_KIND_ENTRY)};
+static const signed char g_uop_arities[UOP_COUNT] = {CML_UOP_LIST(CML_UOP_ARITY_ENTRY)};
+#undef CML_UOP_NAME_ENTRY
+#undef CML_UOP_KIND_ENTRY
+#undef CML_UOP_ARITY_ENTRY
+
 /**
  * Human-readable name for a UOp type; used in profiles, graph export and logs.
  * @param type (UOpType)
  * @return (const char*)
  */
 const char* uop_type_to_string(UOpType type) {
-    switch (type) {
-    case UOP_ADD:
-        return "ADD";
-    case UOP_SUB:
-        return "SUB";
-    case UOP_MUL:
-        return "MUL";
-    case UOP_DIV:
-        return "DIV";
-    case UOP_MAX:
-        return "MAX";
-    case UOP_NEG:
-        return "NEG";
-    case UOP_EXP:
-        return "EXP";
-    case UOP_LOG:
-        return "LOG";
-    case UOP_SQRT:
-        return "SQRT";
-    case UOP_RECIP:
-        return "RECIP";
-    case UOP_ABS:
-        return "ABS";
-    case UOP_SIN:
-        return "SIN";
-    case UOP_COS:
-        return "COS";
-    case UOP_TAN:
-        return "TAN";
-    case UOP_POW:
-        return "POW";
-    case UOP_SUM:
-        return "SUM";
-    case UOP_MAX_REDUCE:
-        return "MAX_REDUCE";
-    case UOP_MEAN:
-        return "MEAN";
-    case UOP_MATMUL:
-        return "MATMUL";
-    case UOP_CONV2D:
-        return "CONV2D";
-    case UOP_WHERE:
-        return "WHERE";
-    case UOP_CMPLT:
-        return "CMPLT";
-    case UOP_FILL:
-        return "FILL";
-    case UOP_GATHER:
-        return "GATHER";
-    case UOP_RESHAPE:
-        return "RESHAPE";
-    case UOP_PERMUTE:
-        return "PERMUTE";
-    case UOP_EXPAND:
-        return "EXPAND";
-    case UOP_STRIDE:
-        return "STRIDE";
-    case UOP_SLICE:
-        return "SLICE";
-    case UOP_SIGN:
-        return "SIGN";
-    case UOP_FLOOR:
-        return "FLOOR";
-    case UOP_CEIL:
-        return "CEIL";
-    case UOP_ROUND:
-        return "ROUND";
-    case UOP_LOG2:
-        return "LOG2";
-    case UOP_EXP2:
-        return "EXP2";
-    case UOP_ASIN:
-        return "ASIN";
-    case UOP_ACOS:
-        return "ACOS";
-    case UOP_ATAN:
-        return "ATAN";
-    case UOP_SQUARE:
-        return "SQUARE";
-    case UOP_RSQRT:
-        return "RSQRT";
-    case UOP_ERF:
-        return "ERF";
-    case UOP_CLAMP:
-        return "CLAMP";
-    case UOP_PROD:
-        return "PROD";
-    case UOP_ARGMAX:
-        return "ARGMAX";
-    case UOP_ARGMIN:
-        return "ARGMIN";
-    case UOP_CUMSUM:
-        return "CUMSUM";
-    case UOP_TRIU:
-        return "TRIU";
-    case UOP_TRIL:
-        return "TRIL";
-    case UOP_PAD:
-        return "PAD";
-    case UOP_SORT:
-        return "SORT";
-    case UOP_ARGSORT:
-        return "ARGSORT";
-    case UOP_TOPK:
-        return "TOPK";
-    case UOP_CUMPROD:
-        return "CUMPROD";
-    case UOP_BITWISE_AND:
-        return "BITWISE_AND";
-    case UOP_BITWISE_OR:
-        return "BITWISE_OR";
-    case UOP_BITWISE_XOR:
-        return "BITWISE_XOR";
-    case UOP_BITWISE_NOT:
-        return "BITWISE_NOT";
-    case UOP_NONZERO:
-        return "NONZERO";
-    case UOP_MASKED_FILL:
-        return "MASKED_FILL";
-    case UOP_LOG10:
-        return "LOG10";
-    case UOP_SINH:
-        return "SINH";
-    case UOP_COSH:
-        return "COSH";
-    case UOP_ASINH:
-        return "ASINH";
-    case UOP_ACOSH:
-        return "ACOSH";
-    case UOP_ATANH:
-        return "ATANH";
-    case UOP_TRUNC:
-        return "TRUNC";
-    case UOP_ISINF:
-        return "ISINF";
-    case UOP_ISNAN:
-        return "ISNAN";
-    case UOP_ISFINITE:
-        return "ISFINITE";
-    case UOP_LOGICAL_NOT:
-        return "LOGICAL_NOT";
-    case UOP_IDIV:
-        return "IDIV";
-    case UOP_MOD:
-        return "MOD";
-    case UOP_MINIMUM:
-        return "MINIMUM";
-    case UOP_COPYSIGN:
-        return "COPYSIGN";
-    case UOP_LOGADDEXP:
-        return "LOGADDEXP";
-    case UOP_LSHIFT:
-        return "LSHIFT";
-    case UOP_RSHIFT:
-        return "RSHIFT";
-    case UOP_LOGICAL_AND:
-        return "LOGICAL_AND";
-    case UOP_LOGICAL_OR:
-        return "LOGICAL_OR";
-    case UOP_CMPEQ:
-        return "CMPEQ";
-    case UOP_CMPNE:
-        return "CMPNE";
-    case UOP_CMPLE:
-        return "CMPLE";
-    case UOP_CMPGT:
-        return "CMPGT";
-    case UOP_CMPGE:
-        return "CMPGE";
-    case UOP_MIN_REDUCE:
-        return "MIN_REDUCE";
-    case UOP_VAR:
-        return "VAR";
-    case UOP_STD:
-        return "STD";
-    case UOP_ANY:
-        return "ANY";
-    case UOP_ALL:
-        return "ALL";
-    case UOP_LOGSUMEXP:
-        return "LOGSUMEXP";
-    case UOP_CUMMAX:
-        return "CUMMAX";
-    case UOP_CUMMIN:
-        return "CUMMIN";
-    case UOP_CAT:
-        return "CAT";
-    case UOP_STACK:
-        return "STACK";
-    case UOP_SCATTER:
-        return "SCATTER";
-    case UOP_ROLL:
-        return "ROLL";
-    case UOP_FLATTEN:
-        return "FLATTEN";
-    case UOP_UNFLATTEN:
-        return "UNFLATTEN";
-    case UOP_DIAG:
-        return "DIAG";
-    case UOP_ONE_HOT:
-        return "ONE_HOT";
-    case UOP_ERFC:
-        return "ERFC";
-    case UOP_LOGCUMSUMEXP:
-        return "LOGCUMSUMEXP";
-    case UOP_LERP:
-        return "LERP";
-    case UOP_TILE:
-        return "TILE";
-    case UOP_REPEAT_INTERLEAVE:
-        return "REPEAT_INTERLEAVE";
-    case UOP_TRACE:
-        return "TRACE";
-    case UOP_SHRINK:
-        return "SHRINK";
-    case UOP_RELU6:
-        return "RELU6";
-    case UOP_HARD_SIGMOID:
-        return "HARD_SIGMOID";
-    case UOP_HARD_TANH:
-        return "HARD_TANH";
-    case UOP_CELU:
-        return "CELU";
-    case UOP_QUICK_GELU:
-        return "QUICK_GELU";
-    case UOP_SOFTPLUS:
-        return "SOFTPLUS";
-    case UOP_SOFTSIGN:
-        return "SOFTSIGN";
-    case UOP_LOGSIGMOID:
-        return "LOGSIGMOID";
-    case UOP_UNFOLD:
-        return "UNFOLD";
-    case UOP_FOLD:
-        return "FOLD";
-    case UOP_IM2COL:
-        return "IM2COL";
-    case UOP_COL2IM:
-        return "COL2IM";
-    case UOP_SCATTER_ADD:
-        return "SCATTER_ADD";
-    case UOP_SPMM:
-        return "SPMM";
-    case UOP_FUSED_ELEMENTWISE:
-        return "FUSED_ELEMENTWISE";
-    case UOP_CONST:
-        return "CONST";
-    case UOP_RAND_UNIFORM:
-        return "RAND_UNIFORM";
-    case UOP_RAND_NORMAL:
-        return "RAND_NORMAL";
-    case UOP_ARANGE_OP:
-        return "ARANGE_OP";
-    case UOP_EYE_OP:
-        return "EYE_OP";
-    case UOP_RAND_INT:
-        return "RAND_INT";
-    case UOP_COUNT:
-        return "COUNT";
-    case UOP_RELU:
-        return "RELU";
-    case UOP_LEAKY_RELU:
-        return "LEAKY_RELU";
-    case UOP_GELU:
-        return "GELU";
-    case UOP_SILU:
-        return "SILU";
-    case UOP_ELU:
-        return "ELU";
-    case UOP_SELU:
-        return "SELU";
-    case UOP_MISH:
-        return "MISH";
-    case UOP_HARDSWISH:
-        return "HARDSWISH";
-    case UOP_LINEAR:
-        return "LINEAR";
-    case UOP_ALLOC:
-        return "ALLOC";
-    case UOP_CHUNK:
-        return "CHUNK";
-    case UOP_SPLIT:
-        return "SPLIT";
-    case UOP_DIAGONAL:
-        return "DIAGONAL";
-    case UOP_MASKED_SELECT:
-        return "MASKED_SELECT";
-    case UOP_MESHGRID:
-        return "MESHGRID";
-    /* These were missing, so every one of them printed as "UNKNOWN" wherever a
-     * uop is named -- the profile, the kernel studio, the graph export and the
-     * logs. A run using sigmoid or an optimizer step had unlabelled nodes. */
-    case UOP_TANH:
-        return "TANH";
-    case UOP_SIGMOID:
-        return "SIGMOID";
-    case UOP_MAXPOOL2D:
-        return "MAXPOOL2D";
-    case UOP_AVGPOOL2D:
-        return "AVGPOOL2D";
-    case UOP_CONV3D:
-        return "CONV3D";
-    case UOP_CONV_TRANSPOSE2D:
-        return "CONV_TRANSPOSE2D";
-    case UOP_CONV_TRANSPOSE3D:
-        return "CONV_TRANSPOSE3D";
-    case UOP_SGD_STEP:
-        return "SGD_STEP";
-    case UOP_ADAM_STEP:
-        return "ADAM_STEP";
-    default:
-        return "UNKNOWN";
-    }
+    if ((unsigned)type < UOP_COUNT)
+        return g_uop_names[type];
+    return type == UOP_COUNT ? "COUNT" : "UNKNOWN";
 }
+
+/**
+ * Intrinsic class of a UOp type from CML_UOP_LIST.
+ * @param type (UOpType)
+ * @return (CMLUOpKind)
+ */
+CMLUOpKind uop_kind(UOpType type) {
+    return (unsigned)type < UOP_COUNT ? (CMLUOpKind)g_uop_kinds[type] : CML_UOP_KIND_OTHER;
+}
+
+/**
+ * Fixed tensor input count of a UOp type, or -1 when it varies or the type is out of range.
+ * @param type (UOpType)
+ * @return (int)
+ */
+int uop_arity(UOpType type) { return (unsigned)type < UOP_COUNT ? g_uop_arities[type] : -1; }
 
 /**
  * Allocate an empty IR graph for @p target, explicitly zeroing every field
@@ -363,15 +82,15 @@ CMLGraph_t cml_ir_new(IRTarget target) {
     ir->last_result   = NULL;
     ir->backward_head = NULL;
     ir->node_count    = 0;
-    ir->name_seq      = 0;
+    ir->node_seq      = 0;
 
     ir->is_executed   = false;
     ir->is_optimized  = false;
     ir->is_view       = false;
     ir->is_decomposed = false;
-    /* Allocator blocks are recycled without zeroing (see cml_malloc), so
-     * every field must be set explicitly -- a stale has_backward_nodes from
-     * a freed context made the next context skip its forward decompose. */
+
+    ir->retain_executed            = false;
+    ir->retire_watermark           = CML_IR_RETIRE_MIN_NODES;
     ir->has_backward_nodes         = false;
     ir->decomposed_frontier        = NULL;
     ir->grad_publish_log           = NULL;
@@ -384,7 +103,6 @@ CMLGraph_t cml_ir_new(IRTarget target) {
     ir->execution_results_count    = 0;
     ir->execution_results_capacity = 0;
 
-    ir->tensor_names         = NULL;
     ir->tensor_count         = 0;
     ir->tensor_capacity      = 0;
     ir->tensor_refs          = NULL;
@@ -437,7 +155,7 @@ void cml_ir_free_node_params(struct IRNode* node) {
     case UOP_ERF:
     case UOP_COUNT:
         break;
-    case UOP_ELU: /* ELU/CLAMP both store ClampParams */
+    case UOP_ELU:
     case UOP_CLAMP: {
         ClampParams* p = (ClampParams*)node->params;
         if (p)
@@ -640,7 +358,7 @@ void cml_ir_free_node_params(struct IRNode* node) {
         }
         break;
     }
-    case UOP_DIAGONAL: /* DIAG/DIAGONAL both store DiagParams */
+    case UOP_DIAGONAL:
     case UOP_DIAG: {
         DiagParams* p = (DiagParams*)node->params;
         if (p)
@@ -742,8 +460,6 @@ void cml_ir_free_node_params(struct IRNode* node) {
         break;
     }
     case UOP_MATMUL: {
-        /* Plain matmul has no params; a fused epilogue (cml_ir_fuse_matmul_epilogue)
-         * attaches a FusedElementwiseParams to be freed here. */
         FusedElementwiseParams* p = (FusedElementwiseParams*)node->params;
         if (p) {
             cml_free(p->op);
@@ -889,7 +605,6 @@ void cml_ir_free_node_params(struct IRNode* node) {
     case UOP_RMSNORM:
     case UOP_RMSNORM_BWD:
     case UOP_SDPA:
-        /* Flat FlipParams / LayerNormUOpParams / SDPAUOpParams. */
         cml_free(node->params);
         break;
     default:
@@ -912,17 +627,11 @@ static void free_ir_node(struct IRNode* node) {
 
     cml_ir_release_node_storage(node);
 
-    /* execution_result is owned by the tensor -- do not free here */
     cml_free(node);
 }
 
 /**
- * Canonical teardown of a node's owned storage, WITHOUT freeing the node
- * itself and without ref_count accounting. This is the single source of
- * truth for which fields a node owns (params, scope, build_stack, per-input
- * shape arrays, ...); custom free paths must call this instead of open-coding
- * the field list - the DCE removal path used to hand-roll it and leaked
- * params/scope/build_stack/input_shapes on every removed node.
+ * Release everything a node owns without freeing the node or touching ref_count.
  * @param node (struct IRNode*)
  * @return (void)
  */
@@ -930,31 +639,8 @@ void cml_ir_release_node_storage(struct IRNode* node) {
     if (!node)
         return;
 
-    if (node->num_inputs < 0 || node->num_inputs > 1000) {
-        fprintf(stderr,
-                "WARNING: free_ir_node: invalid num_inputs=%d, skipping input_names cleanup\n",
-                node->num_inputs);
-        node->input_names = NULL; // Prevent invalid access
-    }
-
-    if (node->input_names && node->num_inputs >= 0 && node->num_inputs <= 1000) {
-        for (int i = 0; i < node->num_inputs; i++) {
-            if (node->input_names[i]) {
-                cml_free(node->input_names[i]);
-                node->input_names[i] = NULL;
-            }
-        }
-        cml_free(node->input_names);
-        node->input_names = NULL;
-    } else if (node->input_names) {
-        cml_free(node->input_names);
-        node->input_names = NULL;
-    }
-
-    if (node->output_name) {
-        cml_free(node->output_name);
-        node->output_name = NULL;
-    }
+    cml_free(node->input_nodes);
+    node->input_nodes = NULL;
     if (node->scope) {
         cml_free(node->scope);
         node->scope = NULL;
@@ -1013,10 +699,7 @@ void cml_ir_release_node_storage(struct IRNode* node) {
 }
 
 /**
- * Free @p node after it was unlinked from @p ir: drop it from the CSE table (it keys on node
- * identity, so a stale entry is dereferenced by the next lookup), move the graph's last-result
- * and lowering-frontier pointers off it, detach any output tensor still bound to it, and release
- * everything it owns.
+ * Free an unlinked node, clearing CSE, last-result, frontier and output-tensor references to it.
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @return (void)
@@ -1032,7 +715,6 @@ void cml_ir_destroy_node(CMLGraph_t ir, struct IRNode* node) {
         cml_intern_remove(ir->intern_table, node);
         if (ir->last_result == node)
             ir->last_result = NULL;
-        /* Passes only remove lowered nodes, so everything still listed is lowered too. */
         if (ir->decomposed_frontier == node)
             ir->decomposed_frontier = ir->tail;
     }
@@ -1040,13 +722,6 @@ void cml_ir_destroy_node(CMLGraph_t ir, struct IRNode* node) {
     cml_free(node);
 }
 
-/* Pointers destroyed by the output phases of cml_ir_free.
- *
- * A tensor can be reachable both as node->output and as an ir->tensor_refs
- * entry. The output phases force ref_count to 1 and free unconditionally, so
- * the tensor_refs pass would then read (tr->ir_context) and free an object that
- * is already gone. A freed pointer cannot be tested, so the identities have to
- * be recorded while they are still valid. */
 typedef struct {
     Tensor** p;
     int n, cap;
@@ -1112,10 +787,8 @@ static bool freed_set_contains(const FreedSet* fs, Tensor* t) {
 }
 
 /**
- * Release a graph-owned output during teardown. A pinned tensor (external owner, or a value
- * holding its published grad) is detached and kept, with ref_count matched to the pin count so
- * each owner's tensor_release lands at zero; this graph's consumer refs (cml_ir_add_uop) are
- * never returned in teardown and would otherwise leak a parameter grad per step.
+ * Release a graph-owned output on teardown, detaching pinned tensors with ref_count set to the pin
+ * count.
  * @param freed (FreedSet*)
  * @param out (Tensor*)
  * @return (void)
@@ -1128,6 +801,32 @@ static void release_graph_output(FreedSet* freed, Tensor* out) {
     } else {
         out->ref_count = 1;
         tensor_free(out);
+    }
+}
+
+/**
+ * Move the input refs held by @p from onto the first replacement node that reads the same tensor,
+ * or drop them.
+ * @param from (struct IRNode*)
+ * @param first (struct IRNode*)
+ * @param last (struct IRNode*)
+ * @return (void)
+ */
+void cml_ir_hand_off_edge_refs(struct IRNode* from, struct IRNode* first, struct IRNode* last) {
+    for (int i = 0; from && from->edge_refs && i < from->num_inputs && i < 64; i++) {
+        if (!(from->edge_refs & (1ull << i)))
+            continue;
+        from->edge_refs &= ~(1ull << i);
+        Tensor* t  = from->inputs[i];
+        bool moved = false;
+        for (struct IRNode* n = first; n && !moved; n = n == last ? NULL : n->next)
+            for (int j = 0; n->inputs && j < n->num_inputs && j < 64 && !moved; j++)
+                if (n->inputs[j] == t && !(n->edge_refs & (1ull << j))) {
+                    n->edge_refs |= 1ull << j;
+                    moved = true;
+                }
+        if (!moved)
+            tensor_free(t);
     }
 }
 
@@ -1151,11 +850,307 @@ void cml_ir_adopt_detached(CMLGraph_t ir, Tensor* t) {
 }
 
 /**
- * Copy @p ir's node list for passes that rewrite a graph in place (cml_ir_optimize's rewrites
- * emit nodes the executor cannot run, and its DCE detaches live tensors). The copy owns its
- * names, shapes and FILL constants (the only params the rewrite rules read), links nodes by
- * name only (an executed node's input tensors may already be freed), and borrows output tensors
- * read-only.
+ * Whether @p node is on a live gradient path that autodiff may still expand.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+static bool retire_taints_grad(const struct IRNode* node) {
+    if (node->grad_inert)
+        return false;
+    if (node->requires_grad && !node->grad_released)
+        return true;
+    if (node->requires_grad || (node->output && node->output->requires_grad))
+        return false;
+    for (int i = 0; i < node->num_inputs; i++) {
+        const struct IRNode* p = cml_ir_producer(node, i);
+        if (p && (!(p->scratch_idx & RETIRE_SEEN) || (p->scratch_idx & RETIRE_TAINT)))
+            return true;
+    }
+    return false;
+}
+
+/**
+ * Whether @p node must stay: it is on a live gradient path, or it creates a leaf whose grad a
+ * later backward will still accumulate.
+ * @param node (const struct IRNode*)
+ * @param taint (bool)
+ * @return (bool)
+ */
+static bool retire_keeps_for_grad(const struct IRNode* node, bool taint) {
+    if (taint)
+        return true;
+    return !node->requires_grad && node->output && node->output->requires_grad;
+}
+
+/**
+ * Whether @p node could be retired right now: executed with its output materialized (or gone),
+ * off every grad path, and not shared with a fused kernel or a forward/backward pairing.
+ * @param ir (CMLGraph_t)
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+static bool retire_candidate(CMLGraph_t ir, const struct IRNode* node) {
+    const Tensor* out = node->output;
+    if (!node->is_executed || (node->scratch_idx & RETIRE_GRAD) || node->fused_kernel ||
+        node->forward_node || node->backward_node)
+        return false;
+    if (!out)
+        return true;
+    return out->ir_node == node && (!out->ir_context || out->ir_context == ir) &&
+           out->is_executed && (out->data || out->numel == 0);
+}
+
+/**
+ * Mark @p root and its grad-requiring ancestors released after a non-retaining backward and drop
+ * non-leaf grads.
+ * @param root (struct IRNode*)
+ * @return (void)
+ */
+void cml_ir_release_grad_graph(struct IRNode* root) {
+    if (!root || root->grad_released || !root->requires_grad)
+        return;
+    int cap = 64, top = 0;
+    struct IRNode** stack = cml_malloc((size_t)cap * sizeof(struct IRNode*));
+    if (!stack)
+        return;
+    root->grad_released = true;
+    stack[top++]        = root;
+    while (top > 0) {
+        struct IRNode* n = stack[--top];
+        for (int i = 0; i < n->num_inputs; i++) {
+            struct IRNode* p = cml_ir_producer(n, i);
+            if (!p || p->grad_released || !p->requires_grad)
+                continue;
+            if (top == cap) {
+                struct IRNode** grown = cml_realloc(stack, (size_t)cap * 2 * sizeof(*stack));
+                if (!grown)
+                    break;
+                stack = grown;
+                cap *= 2;
+            }
+            p->grad_released = true;
+            stack[top++]     = p;
+            Tensor* out      = p->output;
+            if (out && out->grad && !out->retains_grad && !tensor_is_leaf(out)) {
+                tensor_release(out->grad);
+                out->grad = NULL;
+            }
+        }
+    }
+    cml_free(stack);
+}
+
+/**
+ * Drop the slots tensor_free emptied from @p ir's adopted-output list.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+static void compact_detached(CMLGraph_t ir) {
+    int w = 0;
+    for (int i = 0; i < ir->detached_count; i++)
+        if (ir->detached_outputs[i])
+            ir->detached_outputs[w++] = ir->detached_outputs[i];
+    ir->detached_count = w;
+}
+
+/**
+ * Order tensors by address for bsearch.
+ * @param a (const void*)
+ * @param b (const void*)
+ * @return (int)
+ */
+static int tensor_ptr_cmp(const void* a, const void* b) {
+    uintptr_t x = (uintptr_t)*(Tensor* const*)a, y = (uintptr_t)*(Tensor* const*)b;
+    return x < y ? -1 : x > y;
+}
+
+/**
+ * Drop the graph's reference on every external input and graph-internal adopted output no
+ * surviving node still reads; a tensor is freed only if nothing else holds it.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+static void prune_unread(CMLGraph_t ir) {
+    int cap = 0;
+    for (struct IRNode* n = ir->head; n; n = n->next)
+        cap += n->num_inputs;
+    Tensor** live = cap ? cml_malloc((size_t)cap * sizeof(Tensor*)) : NULL;
+    if (cap && !live)
+        return;
+    int nl = 0;
+    for (struct IRNode* n = ir->head; n; n = n->next)
+        for (int i = 0; n->inputs && i < n->num_inputs; i++)
+            if (n->inputs[i] && !(n->input_nodes && n->input_nodes[i]))
+                live[nl++] = n->inputs[i];
+    if (nl > 1)
+        qsort(live, (size_t)nl, sizeof(Tensor*), tensor_ptr_cmp);
+    int w = 0;
+    for (int i = 0; i < ir->tensor_count; i++) {
+        Tensor* t = ir->tensor_refs[i];
+        if (!t)
+            continue;
+        if (nl && bsearch(&t, live, (size_t)nl, sizeof(Tensor*), tensor_ptr_cmp)) {
+            ir->tensor_refs[w++] = t;
+            continue;
+        }
+        tensor_free(t);
+    }
+    ir->tensor_count      = w;
+    ir->tensor_refs_count = w;
+    for (int i = 0; i < ir->detached_count; i++) {
+        Tensor* t = ir->detached_outputs[i];
+        if (!t || !t->graph_internal ||
+            (nl && bsearch(&t, live, (size_t)nl, sizeof(Tensor*), tensor_ptr_cmp)))
+            continue;
+        ir->detached_outputs[i] = NULL;
+        tensor_free(t);
+    }
+    compact_detached(ir);
+    cml_free(live);
+}
+
+typedef struct {
+    Tensor* t;
+    struct IRNode* node;
+    int idx;
+} EdgeSlot;
+
+/**
+ * Order edge slots by tensor address for bsearch.
+ * @param a (const void*)
+ * @param b (const void*)
+ * @return (int)
+ */
+static int edge_slot_cmp(const void* a, const void* b) {
+    uintptr_t x = (uintptr_t)((const EdgeSlot*)a)->t, y = (uintptr_t)((const EdgeSlot*)b)->t;
+    return x < y ? -1 : x > y;
+}
+
+/**
+ * Hand input refs of RETIRE_DROP nodes to surviving readers or drop them; keeps them on OOM.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+static void retire_release_edges(CMLGraph_t ir) {
+    int cap = 0;
+    for (struct IRNode* n = ir->head; n; n = n->next)
+        if (!(n->scratch_idx & RETIRE_DROP))
+            cap += n->num_inputs < 64 ? n->num_inputs : 64;
+    EdgeSlot* slots = cap ? cml_malloc((size_t)cap * sizeof(EdgeSlot)) : NULL;
+    if (cap && !slots)
+        return;
+    int ns = 0;
+    for (struct IRNode* n = ir->head; n; n = n->next)
+        for (int i = 0; !(n->scratch_idx & RETIRE_DROP) && n->inputs && i < n->num_inputs && i < 64;
+             i++)
+            if (n->inputs[i] && !(n->edge_refs & (1ull << i)))
+                slots[ns++] = (EdgeSlot){n->inputs[i], n, i};
+    if (ns > 1)
+        qsort(slots, (size_t)ns, sizeof(EdgeSlot), edge_slot_cmp);
+    for (struct IRNode* n = ir->head; n; n = n->next) {
+        for (int i = 0; (n->scratch_idx & RETIRE_DROP) && i < n->num_inputs && i < 64; i++) {
+            if (!(n->edge_refs & (1ull << i)))
+                continue;
+            n->edge_refs &= ~(1ull << i);
+            EdgeSlot key = {n->inputs[i], NULL, 0};
+            EdgeSlot* hit =
+                ns ? bsearch(&key, slots, (size_t)ns, sizeof(EdgeSlot), edge_slot_cmp) : NULL;
+            while (hit && hit > slots && hit[-1].t == key.t)
+                hit--;
+            bool moved = false;
+            for (; hit && hit < slots + ns && hit->t == key.t && !moved; hit++)
+                if (!(hit->node->edge_refs & (1ull << hit->idx))) {
+                    hit->node->edge_refs |= 1ull << hit->idx;
+                    moved = true;
+                }
+            if (!moved)
+                tensor_free(key.t);
+        }
+    }
+    cml_free(slots);
+}
+
+/**
+ * Retire executed nodes that no later work can read, adopting their outputs into the graph.
+ * @param ir (CMLGraph_t)
+ * @return (int)
+ */
+int cml_ir_retire_executed(CMLGraph_t ir) {
+    if (!ir || ir->retain_executed || ir->is_view || ir->backward_head)
+        return 0;
+
+    for (struct IRNode* n = ir->head; n; n = n->next)
+        n->scratch_idx = 0;
+
+    struct IRNode* survivor = NULL;
+    int dropped             = 0;
+    for (struct IRNode* n = ir->head; n; n = n->next) {
+        bool taint     = retire_taints_grad(n);
+        n->scratch_idx = RETIRE_SEEN | (taint ? RETIRE_TAINT : 0) |
+                         (retire_keeps_for_grad(n, taint) ? RETIRE_GRAD : 0);
+        bool was_ready  = n->retire_ready;
+        n->retire_ready = retire_candidate(ir, n);
+        bool drop       = was_ready && n->retire_ready;
+        if (drop && n == ir->decomposed_frontier) {
+            if (survivor)
+                ir->decomposed_frontier = survivor;
+            else
+                drop = false;
+        }
+        if (drop) {
+            n->scratch_idx |= RETIRE_DROP;
+            dropped++;
+        } else {
+            survivor = n;
+        }
+    }
+
+    if (dropped) {
+        retire_release_edges(ir);
+        for (struct IRNode* n = ir->head; n; n = n->next) {
+            if (n->scratch_idx & RETIRE_DROP)
+                continue;
+            for (int i = 0; n->input_nodes && i < n->num_inputs; i++)
+                if (n->input_nodes[i] && (n->input_nodes[i]->scratch_idx & RETIRE_DROP))
+                    n->input_nodes[i] = NULL;
+        }
+
+        struct IRNode** link = &ir->head;
+        struct IRNode* next  = NULL;
+        int count            = 0;
+        ir->tail             = NULL;
+        for (struct IRNode* n = ir->head; n; n = next) {
+            next = n->next;
+            if (!(n->scratch_idx & RETIRE_DROP)) {
+                *link    = n;
+                link     = &n->next;
+                ir->tail = n;
+                count++;
+                continue;
+            }
+            Tensor* out = n->output;
+            if (out) {
+                out->grad_released = n->grad_released;
+                out->ir_node       = NULL;
+                out->ir_context    = ir;
+                cml_ir_adopt_detached(ir, out);
+                n->output = NULL;
+            }
+            cml_ir_destroy_node(ir, n);
+        }
+        *link          = NULL;
+        ir->node_count = count;
+        prune_unread(ir);
+    }
+
+    ir->retire_watermark =
+        ir->node_count + (ir->node_count / 2 > CML_IR_RETIRE_MIN_NODES ? ir->node_count / 2
+                                                                       : CML_IR_RETIRE_MIN_NODES);
+    return dropped;
+}
+
+/**
+ * Copy the node list of @p ir for in-place rewrite passes, borrowing output tensors read-only.
  * @param ir (CMLGraph_t)
  * @return (CMLGraph_t)
  */
@@ -1163,14 +1158,29 @@ CMLGraph_t cml_ir_view(CMLGraph_t ir) {
     CMLGraph_t view = ir ? cml_ir_new(ir->target) : NULL;
     if (!view)
         return NULL;
-    view->is_view = true;
+    view->is_view  = true;
+    view->node_seq = ir->node_seq;
 
-    for (struct IRNode* src = ir->head; src; src = src->next) {
+    int count = 0;
+    for (struct IRNode* src = ir->head; src; src = src->next)
+        src->scratch_idx = count++;
+    struct IRNode** srcs = cml_malloc((size_t)(count ? 2 * count : 1) * sizeof(struct IRNode*));
+    if (!srcs) {
+        cml_ir_free(view);
+        return NULL;
+    }
+    struct IRNode** copies = srcs + count;
+
+    int k = 0;
+    for (struct IRNode* src = ir->head; src; src = src->next, k++) {
         struct IRNode* n = cml_calloc(1, sizeof(struct IRNode));
         if (!n) {
+            cml_free(srcs);
             cml_ir_free(view);
             return NULL;
         }
+        srcs[k]   = src;
+        copies[k] = n;
         if (view->tail)
             view->tail->next = n;
         else
@@ -1179,6 +1189,7 @@ CMLGraph_t cml_ir_view(CMLGraph_t ir) {
         view->node_count++;
 
         n->type          = src->type;
+        n->id            = src->id;
         n->num_inputs    = src->num_inputs;
         n->ref_count     = 1;
         n->chain_id      = -1;
@@ -1188,16 +1199,10 @@ CMLGraph_t cml_ir_view(CMLGraph_t ir) {
         n->requires_grad = src->requires_grad;
         n->is_executed   = src->is_executed;
         memcpy(n->needs_input_grad, src->needs_input_grad, sizeof(n->needs_input_grad));
-        n->output_name = cml_strdup(src->output_name);
-        n->scope       = cml_strdup(src->scope);
+        n->scope = cml_strdup(src->scope);
         if (src->output_shape) {
             n->output_shape = tensor_shape_copy(src->output_shape, src->output_ndim);
             n->output_ndim  = src->output_ndim;
-        }
-        if (src->num_inputs > 0 && src->input_names) {
-            n->input_names = cml_calloc((size_t)src->num_inputs, sizeof(char*));
-            for (int i = 0; n->input_names && i < src->num_inputs; i++)
-                n->input_names[i] = cml_strdup(src->input_names[i]);
         }
         if (src->type == UOP_FILL && src->params) {
             FillParams* fp = cml_malloc(sizeof(FillParams));
@@ -1208,13 +1213,25 @@ CMLGraph_t cml_ir_view(CMLGraph_t ir) {
             }
         }
     }
+
+    for (k = 0; k < count; k++) {
+        struct IRNode* src = srcs[k];
+        struct IRNode* n   = copies[k];
+        if (src->num_inputs <= 0 || !src->input_nodes)
+            continue;
+        n->input_nodes = cml_calloc((size_t)src->num_inputs, sizeof(struct IRNode*));
+        for (int i = 0; n->input_nodes && i < src->num_inputs; i++) {
+            struct IRNode* p = src->input_nodes[i];
+            if (p && p->scratch_idx >= 0 && p->scratch_idx < count && srcs[p->scratch_idx] == p)
+                n->input_nodes[i] = copies[p->scratch_idx];
+        }
+    }
+    cml_free(srcs);
     return view;
 }
 
 /**
- * Tear down an IR graph: free forward/backward output tensors, tensor refs,
- * nodes, intern table and bookkeeping, guarding tensors reachable twice from
- * being freed a second time.
+ * Free an IR graph and everything it owns, freeing shared tensors only once.
  * @param ir (CMLGraph_t)
  * @return (void)
  */
@@ -1228,9 +1245,6 @@ void cml_ir_free(CMLGraph_t ir) {
     freed.cap      = 64;
     freed.p        = cml_malloc((size_t)freed.cap * sizeof(Tensor*));
 
-    /* Phase 1: Free forward output tensors.
-     * Do not auto-execute pending nodes during teardown: lazy tensors can be
-     * freed safely without materializing their outputs. */
     struct IRNode* node = ir->head;
     int node_idx        = 0;
     while (node) {
@@ -1246,7 +1260,6 @@ void cml_ir_free(CMLGraph_t ir) {
         node_idx++;
     }
 
-    /* Phase 1b: Free backward output tensors */
     node     = ir->backward_head;
     node_idx = 0;
     while (node) {
@@ -1262,8 +1275,6 @@ void cml_ir_free(CMLGraph_t ir) {
         node_idx++;
     }
 
-    /* Phase 1c: outputs of fused-away nodes. tensor_free NULLs each slot as it frees it, so
-     * every entry is read before its release. */
     for (int i = 0; i < ir->detached_count; i++)
         if (ir->detached_outputs[i])
             release_graph_output(&freed, ir->detached_outputs[i]);
@@ -1278,15 +1289,10 @@ void cml_ir_free(CMLGraph_t ir) {
         for (int i = 0; i < ir->tensor_refs_count; i++) {
             if (ir->tensor_refs[i]) {
                 Tensor* tr = ir->tensor_refs[i];
-                /* Already destroyed as a node output above: the pointer is
-                 * dangling, so it must not be dereferenced or freed again. */
-                if (freed_set_contains(&freed, tr)) {
+                if (!freed.p || freed_set_contains(&freed, tr)) {
                     ir->tensor_refs[i] = NULL;
                     continue;
                 }
-                /* Only detach from THIS graph's context. Do NOT clear ir_node
-                 * before tensor_free - tensor_free needs ir_node to clear the
-                 * original node's output pointer when ref_count reaches 0. */
                 if (tr->ir_context == ir)
                     tr->ir_context = NULL;
                 tensor_free(tr);
@@ -1303,16 +1309,12 @@ void cml_ir_free(CMLGraph_t ir) {
     cml_intern_table_free(ir->intern_table);
     ir->intern_table = NULL;
 
-    /* A fused kernel is owned by its first op but points back into every member, and list order
-     * need not put the owner first (cache-locality reordering runs after fusion), so release the
-     * kernels while all members are still alive. */
     struct IRNode* lists[] = {ir->head, ir->backward_head};
     for (int l = 0; l < 2; l++)
         for (node = lists[l]; node; node = node->next)
             if (node->fused_kernel && node->fused_kernel->ops && node->fused_kernel->ops[0] == node)
                 free_fused_kernel(node->fused_kernel);
 
-    /* Phase 2: free all nodes (safe now that tensor pointers are cleared) */
     node     = ir->head;
     node_idx = 0;
     while (node) {
@@ -1346,20 +1348,8 @@ void cml_ir_free(CMLGraph_t ir) {
     }
     ir->backward_head = NULL;
 
-    if (ir->tensor_names) {
-        for (int i = 0; i < ir->tensor_count; i++) {
-            if (ir->tensor_names[i]) {
-                cml_free(ir->tensor_names[i]);
-                ir->tensor_names[i] = NULL;
-            }
-        }
-        cml_free(ir->tensor_names);
-        ir->tensor_names = NULL;
-        ir->tensor_count = 0;
-    }
+    ir->tensor_count = 0;
 
-    /* Log of values that received lazy grads (see autodiff.c publish). The
-     * entries are plain Tensor* borrows owned elsewhere - only the array. */
     if (ir->grad_publish_log) {
         cml_free(ir->grad_publish_log);
         ir->grad_publish_log   = NULL;
@@ -1377,23 +1367,28 @@ void cml_ir_free(CMLGraph_t ir) {
 }
 
 /**
- * Undo refcount bumps on inputs wired as lazy tensors in this IR graph.
- * @param ir (CMLGraph_t)
+ * Whether reusing interned @p existing keeps grad flags consistent with the current grad mode and
+ * inputs.
+ * @param existing (const struct IRNode*)
  * @param inputs (Tensor**)
  * @param n (int)
- * @return (void)
+ * @return (bool)
  */
-static void cml_ir_release_same_graph_input_refs(CMLGraph_t ir, Tensor** inputs, int n) {
-    for (int j = 0; j < n; j++) {
-        Tensor* u = inputs[j];
-        if (u && u->ir_node && u->ir_context == ir && u->ir_node->output_name)
-            u->ref_count--;
-    }
+static bool intern_grad_matches(const struct IRNode* existing, Tensor** inputs, int n) {
+    bool any = false;
+    for (int i = 0; i < n; i++)
+        any |= inputs[i] && inputs[i]->requires_grad;
+    if (existing->requires_grad != (any && autograd_is_grad_enabled()))
+        return false;
+    for (int i = 0; existing->requires_grad && i < n; i++)
+        if ((inputs[i] && inputs[i]->requires_grad) != existing->needs_input_grad[i])
+            return false;
+    return true;
 }
 
 /**
- * Append a uop node to @p ir (or reuse an interned equivalent), naming inputs
- * and output and taking input refcounts. Returns 0 on success, -1 on failure.
+ * Append a uop node to @p ir (or reuse an interned equivalent), linking each input to its
+ * producer in @p ir and taking input refcounts. Returns 0 on success, -1 on failure.
  * @param ir (CMLGraph_t)
  * @param type (UOpType)
  * @param inputs (Tensor**)
@@ -1407,16 +1402,8 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
         return -1;
     }
 
-    /* Canonicalize commutative operand order so a+b and b+a intern to one node.
-     * Safe only for truly symmetric elementwise ops (add/mul): the result,
-     * broadcast shape, and per-input gradients are order-independent. The sort
-     * key is the producer node's pointer (leaf tensors by their own pointer). */
     if ((type == UOP_ADD || type == UOP_MUL) && num_inputs == 2 && inputs[0] && inputs[1]) {
-        const void* k0 =
-            inputs[0]->ir_node ? (const void*)inputs[0]->ir_node : (const void*)inputs[0];
-        const void* k1 =
-            inputs[1]->ir_node ? (const void*)inputs[1]->ir_node : (const void*)inputs[1];
-        if ((uintptr_t)k1 < (uintptr_t)k0) {
+        if (cml_tensor_uid(inputs[1]) < cml_tensor_uid(inputs[0])) {
             Tensor* tmp = inputs[0];
             inputs[0]   = inputs[1];
             inputs[1]   = tmp;
@@ -1424,11 +1411,6 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     }
 
     if (ir->intern_table && num_inputs >= 0) {
-        /* CSE: parameterized movement/reduce ops intern when their params
-           serialize (cml_node_params_serialize); other param ops and zero-input
-           ops (e.g. FILL) are skipped to avoid conflating distinct constants.
-           Executed nodes are never reused -- input data or tensor pointers may
-           have been recycled by malloc. */
         unsigned char pbuf[512];
         size_t plen = params ? cml_node_params_serialize((int)type, params, pbuf, sizeof(pbuf)) : 0;
         bool can_intern = (num_inputs > 0) && (params == NULL || plen > 0);
@@ -1448,7 +1430,8 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
             struct IRNode* existing =
                 cml_intern_lookup_ex(ir->intern_table, hash, (int)type, dtype, input_nodes,
                                      raw_inputs_arr, lookup_count, plen ? pbuf : NULL, plen);
-            if (existing && existing->output && !existing->is_executed) {
+            if (existing && existing->output && !existing->is_executed &&
+                intern_grad_matches(existing, inputs, lookup_count)) {
                 existing->ref_count++;
                 ir->last_result = existing;
                 if (params) {
@@ -1462,21 +1445,23 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
         }
     }
 
-    struct IRNode* node = cml_malloc(sizeof(struct IRNode));
+    struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
     if (!node)
         return -1;
 
     node->type       = type;
     node->num_inputs = num_inputs;
 
-    if (num_inputs == 0) {
-        node->input_names = NULL;
-    } else {
-        node->input_names = cml_malloc((size_t)num_inputs * sizeof(char*));
-        if (!node->input_names) {
+    if (num_inputs > 0) {
+        node->input_nodes = cml_calloc((size_t)num_inputs, sizeof(struct IRNode*));
+        node->inputs      = cml_malloc((size_t)num_inputs * sizeof(Tensor*));
+        if (!node->input_nodes || !node->inputs) {
+            cml_free(node->input_nodes);
+            cml_free(node->inputs);
             cml_free(node);
             return -1;
         }
+        memcpy(node->inputs, inputs, (size_t)num_inputs * sizeof(Tensor*));
     }
 
     if (ir->tensor_count + num_inputs > ir->tensor_capacity) {
@@ -1486,123 +1471,41 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
         }
 
         Tensor** new_refs = cml_realloc(ir->tensor_refs, (size_t)new_capacity * sizeof(Tensor*));
-        char** new_names  = cml_realloc(ir->tensor_names, (size_t)new_capacity * sizeof(char*));
-
-        if (!new_refs || !new_names) {
-            if (new_refs)
-                cml_free(new_refs);
-            if (new_names)
-                cml_free(new_names);
-            cml_free(node->input_names);
+        if (!new_refs) {
+            cml_free(node->input_nodes);
+            cml_free(node->inputs);
             cml_free(node);
             return -1;
         }
-
         ir->tensor_refs          = new_refs;
-        ir->tensor_names         = new_names;
         ir->tensor_capacity      = new_capacity;
         ir->tensor_refs_capacity = new_capacity;
     }
 
     for (int i = 0; i < num_inputs; i++) {
-        Tensor* t  = inputs[i];
-        char* name = NULL;
-
-        if (t) {
-            if (t->ir_node && t->ir_context == ir && t->ir_node->output_name) {
-                name = cml_strdup(t->ir_node->output_name);
-                if (!name) {
-                    cml_ir_release_same_graph_input_refs(ir, inputs, i);
-                    for (int j = 0; j < i; j++)
-                        cml_free(node->input_names[j]);
-                    cml_free(node->input_names);
-                    cml_free(node);
-                    return -1;
-                }
-                t->ref_count++;
-            } else {
-                for (int j = 0; j < ir->tensor_count; j++) {
-                    if (ir->tensor_refs[j] == t) {
-                        name = cml_strdup(ir->tensor_names[j]);
-                        break;
-                    }
-                }
-
-                if (!name) {
-                    char* new_name = cml_malloc(32);
-                    if (!new_name) {
-                        cml_ir_release_same_graph_input_refs(ir, inputs, i);
-                        for (int j = 0; j < i; j++)
-                            cml_free(node->input_names[j]);
-                        cml_free(node->input_names);
-                        cml_free(node);
-                        return -1;
-                    }
-                    snprintf(new_name, 32, "t%d", ir->name_seq++);
-                    ir->tensor_refs[ir->tensor_count] = t;
-                    t->ref_count++;
-                    ir->tensor_names[ir->tensor_count] = new_name;
-                    name                               = cml_strdup(new_name);
-                    if (!name) {
-                        cml_free(new_name);
-                        ir->tensor_refs[ir->tensor_count] = NULL;
-                        t->ref_count--;
-                        cml_ir_release_same_graph_input_refs(ir, inputs, i);
-                        for (int j = 0; j < i; j++)
-                            cml_free(node->input_names[j]);
-                        cml_free(node->input_names);
-                        cml_free(node);
-                        return -1;
-                    }
-                    ir->tensor_count++;
-                    ir->tensor_refs_count = ir->tensor_count;
-                }
-            }
-        } else {
-            name = cml_strdup("null");
+        Tensor* t = inputs[i];
+        if (!t)
+            continue;
+        if (t->ir_node && t->ir_context == ir) {
+            node->input_nodes[i] = t->ir_node;
+            t->ref_count++;
+            if (i < 64)
+                node->edge_refs |= 1ull << i;
+            continue;
         }
-
-        if (!name) {
-            cml_ir_release_same_graph_input_refs(ir, inputs, i);
-            for (int j = 0; j < i; j++)
-                cml_free(node->input_names[j]);
-            cml_free(node->input_names);
-            cml_free(node);
-            return -1;
+        bool known = false;
+        for (int j = 0; j < ir->tensor_count && !known; j++)
+            known = ir->tensor_refs[j] == t;
+        if (!known) {
+            ir->tensor_refs[ir->tensor_count++] = t;
+            ir->tensor_refs_count               = ir->tensor_count;
+            t->ref_count++;
         }
-        node->input_names[i] = name;
     }
 
-    char* output_name = cml_malloc(32);
-    if (!output_name) {
-        cml_ir_release_same_graph_input_refs(ir, inputs, num_inputs);
-        for (int i = 0; i < num_inputs; i++)
-            cml_free(node->input_names[i]);
-        cml_free(node->input_names);
-        cml_free(node);
-        return -1;
-    }
-    snprintf(output_name, 32, "t%d", ir->name_seq++);
-    node->output_name = output_name;
-
+    node->id     = cml_ir_next_node_id(ir);
     node->params = params;
     node->next   = NULL;
-
-    if (num_inputs > 0) {
-        node->inputs = cml_malloc((size_t)num_inputs * sizeof(Tensor*));
-        if (!node->inputs) {
-            cml_ir_release_same_graph_input_refs(ir, inputs, num_inputs);
-            for (int i = 0; i < num_inputs; i++) {
-                cml_free(node->input_names[i]);
-            }
-            cml_free(node->input_names);
-            cml_free(node);
-            return -1;
-        }
-        memcpy(node->inputs, inputs, (size_t)num_inputs * sizeof(Tensor*));
-    } else {
-        node->inputs = NULL;
-    }
     node->output = NULL;
 
     node->input_shapes = NULL;
@@ -1616,8 +1519,9 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
 
     for (int i = 0; i < num_inputs; i++) {
         if (inputs[i] && inputs[i]->requires_grad) {
-            node->requires_grad       = true;
-            node->needs_input_grad[i] = true;
+            node->requires_grad = true;
+            if (i < (int)(sizeof(node->needs_input_grad) / sizeof(node->needs_input_grad[0])))
+                node->needs_input_grad[i] = true;
         }
     }
 
@@ -1646,13 +1550,6 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     }
     if (cml_flame_enabled()) {
         node->build_stack = cml_capture_build_stack();
-        /* Nodes manufactured by a rewrite pass (decompose lowering a composite,
-         * the fuser collapsing a chain) are created from inside the executor, so
-         * their own stack says "cml_ir_execute > cml_ir_decompose" -- true, and
-         * useless: it attributes the work to the compiler rather than to the
-         * layer whose op is being rewritten. Inherit from the first input, which
-         * is the node being rewritten and already carries the model's stack.
-         * Doing it here covers every pass, including ones not written yet. */
         if (cml_stack_is_internal(node->build_stack)) {
             const char* inherited = NULL;
             for (int i = 0; i < num_inputs && !inherited; i++) {
@@ -1737,26 +1634,31 @@ char* cml_ir_to_string(CMLGraph_t ir) {
     if (!str)
         return NULL;
 
-    int offset = 0;
-    offset += snprintf(str + offset, (size_t)buffer_size - (size_t)offset,
-                       "IR (target: %d, nodes: %d):\n", ir->target, ir->node_count);
+    size_t offset = 0;
+#define IR_STR_APPEND(...)                                                                         \
+    do {                                                                                           \
+        if (offset < buffer_size) {                                                                \
+            int _r = snprintf(str + offset, buffer_size - offset, __VA_ARGS__);                    \
+            if (_r > 0)                                                                            \
+                offset += (size_t)_r;                                                              \
+            if (offset >= buffer_size)                                                             \
+                offset = buffer_size - 1;                                                          \
+        }                                                                                          \
+    } while (0)
+    IR_STR_APPEND("IR (target: %d, nodes: %d):\n", ir->target, ir->node_count);
 
     struct IRNode* node = ir->head;
     size_t idx          = 0;
-    while (node && offset < (int)(buffer_size - 100)) {
-        const char* op_name = uop_type_to_string(node->type);
-        offset += snprintf(str + offset, (size_t)buffer_size - (size_t)offset, "  %zu: %s(", idx++,
-                           op_name);
-
-        for (int i = 0; i < node->num_inputs; i++) {
-            offset += snprintf(str + offset, (size_t)buffer_size - (size_t)offset, "%s%s",
-                               i > 0 ? ", " : "", node->input_names[i]);
-        }
-
-        offset += snprintf(str + offset, (size_t)buffer_size - (size_t)offset, ") -> %s\n",
-                           node->output_name);
+    while (node && offset < buffer_size - 100) {
+        char label[32];
+        IR_STR_APPEND("  %zu: %s(", idx++, uop_type_to_string(node->type));
+        for (int i = 0; i < node->num_inputs; i++)
+            IR_STR_APPEND("%s%s", i > 0 ? ", " : "",
+                          cml_ir_input_label(node, i, label, sizeof(label)));
+        IR_STR_APPEND(") -> %s\n", cml_ir_node_label(node, label, sizeof(label)));
         node = node->next;
     }
+#undef IR_STR_APPEND
 
     return str;
 }
@@ -1805,14 +1707,49 @@ void cml_ir_set_output_shape(struct IRNode* node, int* shape, int ndim) {
 }
 
 /**
+ * Format a shape as "[d0, d1, ...]" into buf, truncating to size.
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @param buf (char*)
+ * @param size (size_t)
+ * @return (const char*)
+ */
+const char* cml_shape_format(const int* shape, int ndim, char* buf, size_t size) {
+    if (!buf || size == 0)
+        return "";
+    size_t pos = (size_t)snprintf(buf, size, "[");
+    for (int i = 0; shape && i < ndim && pos < size; i++)
+        pos += (size_t)snprintf(buf + pos, size - pos, i ? ", %d" : "%d", shape[i]);
+    if (pos < size)
+        snprintf(buf + pos, size - pos, "]");
+    return buf;
+}
+
+/**
+ * Free the per-input shape copies gathered by cml_ir_compute_broadcast_shape.
+ * @param shapes (int**)
+ * @param ndims (int*)
+ * @param count (int)
+ * @return (void)
+ */
+static void ir_free_input_shapes(int** shapes, int* ndims, int count) {
+    for (int j = 0; shapes && j < count; j++)
+        cml_free(shapes[j]);
+    cml_free(shapes);
+    cml_free(ndims);
+}
+
+/**
  * Compute and store the broadcasted output shape for a multi-input node;
- * returns -1 on shape mismatch or allocation failure.
+ * logs the operand shapes and failing dim and returns -1 on mismatch or allocation failure.
  * @param node (struct IRNode*)
  * @return (int)
  */
 int cml_ir_compute_broadcast_shape(struct IRNode* node) {
-    if (!node || node->num_inputs < 2)
+    if (!node || node->num_inputs < 2) {
+        LOG_ERROR("Broadcast needs a node with at least two inputs");
         return -1;
+    }
 
     if (node->input_shapes) {
         for (int i = 0; i < node->num_inputs; i++)
@@ -1823,38 +1760,27 @@ int cml_ir_compute_broadcast_shape(struct IRNode* node) {
     cml_free(node->input_ndims);
     node->input_ndims = NULL;
 
-    int** input_shapes = cml_malloc((size_t)node->num_inputs * sizeof(int*));
-    if (!input_shapes)
-        return -1;
+    const char* op = uop_type_to_string(node->type);
 
-    int* input_ndims = cml_malloc((size_t)node->num_inputs * sizeof(int));
-    if (!input_ndims) {
-        cml_free(input_shapes);
+    int** input_shapes = cml_calloc((size_t)node->num_inputs, sizeof(int*));
+    int* input_ndims   = cml_malloc((size_t)node->num_inputs * sizeof(int));
+    if (!input_shapes || !input_ndims) {
+        LOG_ERROR("%s: out of memory computing broadcast shape", op);
+        ir_free_input_shapes(input_shapes, input_ndims, 0);
         return -1;
     }
 
     for (int i = 0; i < node->num_inputs; i++) {
-        if (!node->inputs[i]) {
-            for (int j = 0; j < i; j++)
-                cml_free(input_shapes[j]);
-            cml_free(input_shapes);
-            cml_free(input_ndims);
-            return -1;
-        }
         const int* src = NULL;
-        if (!ir_tensor_resolve_shape(node->inputs[i], &src, &input_ndims[i])) {
-            for (int j = 0; j < i; j++)
-                cml_free(input_shapes[j]);
-            cml_free(input_shapes);
-            cml_free(input_ndims);
+        if (!node->inputs[i] || !ir_tensor_resolve_shape(node->inputs[i], &src, &input_ndims[i])) {
+            LOG_ERROR("%s: cannot resolve the shape of input %d for broadcasting", op, i);
+            ir_free_input_shapes(input_shapes, input_ndims, i);
             return -1;
         }
         input_shapes[i] = tensor_shape_copy((int*)src, input_ndims[i]);
         if (!input_shapes[i]) {
-            for (int j = 0; j < i; j++)
-                cml_free(input_shapes[j]);
-            cml_free(input_shapes);
-            cml_free(input_ndims);
+            LOG_ERROR("%s: out of memory computing broadcast shape", op);
+            ir_free_input_shapes(input_shapes, input_ndims, i);
             return -1;
         }
     }
@@ -1867,29 +1793,33 @@ int cml_ir_compute_broadcast_shape(struct IRNode* node) {
 
     int* output_shape = cml_malloc((size_t)max_ndim * sizeof(int));
     if (!output_shape) {
-        for (int j = 0; j < node->num_inputs; j++)
-            cml_free(input_shapes[j]);
-        cml_free(input_shapes);
-        cml_free(input_ndims);
+        LOG_ERROR("%s: out of memory computing broadcast shape", op);
+        ir_free_input_shapes(input_shapes, input_ndims, node->num_inputs);
         return -1;
     }
 
     for (int d = 0; d < max_ndim; d++) {
         int max_dim = 1;
+        int max_src = 0;
         for (int i = 0; i < node->num_inputs; i++) {
             int dim_idx = input_ndims[i] - max_ndim + d;
-            if (dim_idx >= 0) {
-                int dim = input_shapes[i][dim_idx];
-                if (dim != 1 && max_dim != 1 && dim != max_dim) {
-                    cml_free(output_shape);
-                    for (int j = 0; j < node->num_inputs; j++)
-                        cml_free(input_shapes[j]);
-                    cml_free(input_shapes);
-                    cml_free(input_ndims);
-                    return -1;
-                }
-                if (dim > max_dim)
-                    max_dim = dim;
+            if (dim_idx < 0)
+                continue;
+            int dim = input_shapes[i][dim_idx];
+            if (dim != 1 && max_dim != 1 && dim != max_dim) {
+                char sa[128], sb[128];
+                LOG_ERROR(
+                    "%s: shapes %s and %s are not broadcastable (dim %d: %d vs %d)", op,
+                    cml_shape_format(input_shapes[max_src], input_ndims[max_src], sa, sizeof(sa)),
+                    cml_shape_format(input_shapes[i], input_ndims[i], sb, sizeof(sb)), d - max_ndim,
+                    max_dim, dim);
+                cml_free(output_shape);
+                ir_free_input_shapes(input_shapes, input_ndims, node->num_inputs);
+                return -1;
+            }
+            if (dim > max_dim) {
+                max_dim = dim;
+                max_src = i;
             }
         }
         output_shape[d] = max_dim;
@@ -1902,14 +1832,75 @@ int cml_ir_compute_broadcast_shape(struct IRNode* node) {
     return 0;
 }
 
-/** Linear scan for the node producing @p output_name. */
-struct IRNode* cml_ir_find_by_output(CMLGraph_t ir, const char* output_name) {
-    if (!ir || !output_name)
+/**
+ * Producer of @p node's input @p i, or NULL when that input comes from outside the graph.
+ * @param node (const struct IRNode*)
+ * @param i (int)
+ * @return (struct IRNode*)
+ */
+struct IRNode* cml_ir_producer(const struct IRNode* node, int i) {
+    if (!node || !node->input_nodes || i < 0 || i >= node->num_inputs)
         return NULL;
-    for (struct IRNode* node = ir->head; node; node = node->next)
-        if (node->output_name && strcmp(node->output_name, output_name) == 0)
-            return node;
-    return NULL;
+    return node->input_nodes[i];
+}
+
+/**
+ * True when input @p i of @p a and input @p j of @p b read the same value: the same producer, or
+ * the same tensor from outside the graph.
+ * @param a (const struct IRNode*)
+ * @param i (int)
+ * @param b (const struct IRNode*)
+ * @param j (int)
+ * @return (bool)
+ */
+bool cml_ir_same_input(const struct IRNode* a, int i, const struct IRNode* b, int j) {
+    struct IRNode* pa = cml_ir_producer(a, i);
+    struct IRNode* pb = cml_ir_producer(b, j);
+    if (pa || pb)
+        return pa == pb;
+    Tensor* ta = (a && a->inputs && i >= 0 && i < a->num_inputs) ? a->inputs[i] : NULL;
+    Tensor* tb = (b && b->inputs && j >= 0 && j < b->num_inputs) ? b->inputs[j] : NULL;
+    return ta && ta == tb;
+}
+
+/**
+ * Next unused node id of @p ir.
+ * @param ir (CMLGraph_t)
+ * @return (uint64_t)
+ */
+uint64_t cml_ir_next_node_id(CMLGraph_t ir) { return ir ? ++ir->node_seq : 0; }
+
+/**
+ * Format @p node's display name ("t<id>") into @p buf.
+ * @param node (const struct IRNode*)
+ * @param buf (char*)
+ * @param size (size_t)
+ * @return (const char*)
+ */
+const char* cml_ir_node_label(const struct IRNode* node, char* buf, size_t size) {
+    snprintf(buf, size, "t%llu", node ? (unsigned long long)node->id : 0ULL);
+    return buf;
+}
+
+/**
+ * Format the display name of @p node's input @p i into @p buf: its producer's name, "in<uid>" for
+ * a tensor from outside the graph, or "null".
+ * @param node (const struct IRNode*)
+ * @param i (int)
+ * @param buf (char*)
+ * @param size (size_t)
+ * @return (const char*)
+ */
+const char* cml_ir_input_label(const struct IRNode* node, int i, char* buf, size_t size) {
+    struct IRNode* producer = cml_ir_producer(node, i);
+    if (producer)
+        return cml_ir_node_label(producer, buf, size);
+    Tensor* t = (node && node->inputs && i >= 0 && i < node->num_inputs) ? node->inputs[i] : NULL;
+    if (t)
+        snprintf(buf, size, "in%llu", (unsigned long long)cml_tensor_uid(t));
+    else
+        snprintf(buf, size, "null");
+    return buf;
 }
 
 /**
@@ -1942,23 +1933,19 @@ void cml_ir_unlink_node(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * Rewrite every input reference to @p old_name so it points at @p new_name.
+ * Repoint every input edge on @p old_node at @p new_node (NULL drops the edges).
  * @param ir (CMLGraph_t)
- * @param old_name (const char*)
- * @param new_name (const char*)
+ * @param old_node (const struct IRNode*)
+ * @param new_node (struct IRNode*)
  * @return (void)
  */
-void cml_ir_replace_refs(CMLGraph_t ir, const char* old_name, const char* new_name) {
-    if (!ir || !old_name || !new_name)
+void cml_ir_replace_refs(CMLGraph_t ir, const struct IRNode* old_node, struct IRNode* new_node) {
+    if (!ir || !old_node)
         return;
-    for (struct IRNode* n = ir->head; n; n = n->next) {
-        for (int i = 0; i < n->num_inputs; i++) {
-            if (n->input_names[i] && strcmp(n->input_names[i], old_name) == 0) {
-                cml_free(n->input_names[i]);
-                n->input_names[i] = cml_strdup(new_name);
-            }
-        }
-    }
+    for (struct IRNode* n = ir->head; n; n = n->next)
+        for (int i = 0; n->input_nodes && i < n->num_inputs; i++)
+            if (n->input_nodes[i] == old_node)
+                n->input_nodes[i] = new_node;
 }
 
 /**
@@ -2004,32 +1991,16 @@ void cml_ir_insert_before(CMLGraph_t ir, struct IRNode* new_node, struct IRNode*
     ir->node_count++;
 }
 
-/* ── Module scope stack (graph view) ─────────────────────────────────────── */
-
 #define IR_SCOPE_MAX_DEPTH 32
 #define IR_SCOPE_MAX_LEN 256
 
 static _Thread_local char g_scope_path[IR_SCOPE_MAX_LEN];
-static _Thread_local int g_scope_ends[IR_SCOPE_MAX_DEPTH]; /* path length after each push */
+static _Thread_local int g_scope_ends[IR_SCOPE_MAX_DEPTH];
 static _Thread_local int g_scope_depth = 0;
 
-/* Folded call stack of whoever is building this node.
- *
- * The flame graph's depth has to come from somewhere, and a lazy graph offers
- * nothing at execution time: every kernel is dispatched from the same executor
- * loop, so sampling there yields one stack for the whole program. The stack that
- * carries meaning is the one that BUILT the node -- module_forward, the layer's
- * forward, the uop helper -- so it is captured here, at construction.
- *
- * Addresses are resolved to names immediately because the strings are shared:
- * identical stacks are interned, so the resolve cost is paid once per distinct
- * call path (tens of them), not once per node.
- */
-#define CML_BT_MAX 40 /* deepest stack kept */
-#define CML_BT_SKIP 2 /* this function + cml_ir_add_uop itself */
+#define CML_BT_MAX 40
+#define CML_BT_SKIP 2
 
-/* Interned stacks: a small table keyed on the raw address vector, so the common
- * case (thousands of nodes from a handful of call paths) costs one memcmp. */
 typedef struct {
     void* addrs[CML_BT_MAX];
     int n;
@@ -2037,14 +2008,12 @@ typedef struct {
 } BtEntry;
 static BtEntry g_bt[64];
 static int g_bt_n = 0;
+#ifndef _WIN32
+static pthread_mutex_t g_bt_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 /**
- * "/path/bin(function+0x2e) [0x...]" -> "function", or empty when the frame has
- * no symbol. Static functions are absent from the dynamic table even with
- * -rdynamic, and for those backtrace_symbols reports only the object path --
- * emitting that would put the binary's own name in the stack once per
- * unresolved frame, which reads like a real function and is not one. An empty
- * name drops the frame instead.
+ * Extract the function name from a backtrace_symbols frame, or empty when it has no symbol.
  * @param raw (const char*)
  * @param out (char*)
  * @param cap (size_t)
@@ -2056,7 +2025,7 @@ static void bt_symbol(const char* raw, char* out, size_t cap) {
     const char* plus = open ? strchr(open, '+') : NULL;
     const char* end  = plus ? plus : (open ? strchr(open, ')') : NULL);
     if (!open || !end || end <= open + 1)
-        return; /* "/path/bin() [0x..]" -- no symbol */
+        return;
     size_t n = (size_t)(end - open - 1);
     if (n >= cap)
         n = cap - 1;
@@ -2072,19 +2041,10 @@ static void bt_symbol(const char* raw, char* out, size_t cap) {
  */
 static int bt_is_noise(const char* fn) {
     static const char* skip[] = {
-        "cml_ir_add_uop",
-        "cml_ir_create_node",
-        "ir_node_create",
-        "uop_binary_ex",
-        "uop_unary_noparam",
-        "uop_reduce_ex",
-        "finish_source_node",
-        "attach_movement_op",
-        /* Process entry: true of every stack, so it distinguishes nothing. */
-        "_start",
-        "__libc_start_main",
-        "__libc_start_call_main",
-        NULL,
+        "cml_ir_add_uop",     "cml_ir_create_node",     "ir_node_create",
+        "uop_binary_ex",      "uop_unary_noparam",      "uop_reduce_ex",
+        "finish_source_node", "attach_movement_op",     "_start",
+        "__libc_start_main",  "__libc_start_call_main", NULL,
     };
     for (int i = 0; skip[i]; i++)
         if (strcmp(fn, skip[i]) == 0)
@@ -2125,23 +2085,27 @@ static int cml_stack_is_internal(const char* folded) {
  */
 static char* cml_capture_build_stack(void) {
 #ifdef _WIN32
-    return NULL; /* no execinfo/backtrace on Windows; flame graph omits stacks */
+    return NULL;
 #else
     void* addrs[CML_BT_MAX];
     int n = backtrace(addrs, CML_BT_MAX);
     if (n <= CML_BT_SKIP)
         return NULL;
 
+    pthread_mutex_lock(&g_bt_lock);
     for (int i = 0; i < g_bt_n; i++) {
-        if (g_bt[i].n == n && memcmp(g_bt[i].addrs, addrs, (size_t)n * sizeof(void*)) == 0)
-            return g_bt[i].folded ? cml_strdup(g_bt[i].folded) : NULL;
+        if (g_bt[i].n == n && memcmp(g_bt[i].addrs, addrs, (size_t)n * sizeof(void*)) == 0) {
+            char* hit = g_bt[i].folded ? cml_strdup(g_bt[i].folded) : NULL;
+            pthread_mutex_unlock(&g_bt_lock);
+            return hit;
+        }
     }
+    pthread_mutex_unlock(&g_bt_lock);
 
     char** syms = backtrace_symbols(addrs, n);
     if (!syms)
         return NULL;
 
-    /* backtrace() is innermost-first; a flame graph reads root-first. */
     char buf[2048];
     size_t len = 0;
     for (int i = n - 1; i >= CML_BT_SKIP; i--) {
@@ -2158,18 +2122,21 @@ static char* cml_capture_build_stack(void) {
         len += strlen(fn);
     }
     buf[len] = '\0';
-    free(syms); /* backtrace_symbols uses malloc, not the pool allocator */
+    free(syms);
     if (!len)
         return NULL;
 
+    pthread_mutex_lock(&g_bt_lock);
     if (g_bt_n < (int)(sizeof(g_bt) / sizeof(g_bt[0]))) {
-        BtEntry* e = &g_bt[g_bt_n++];
+        BtEntry* e = &g_bt[g_bt_n];
         memcpy(e->addrs, addrs, (size_t)n * sizeof(void*));
         e->n      = n;
         e->folded = cml_strdup(buf);
+        g_bt_n++;
     }
+    pthread_mutex_unlock(&g_bt_lock);
     return cml_strdup(buf);
-#endif /* _WIN32 */
+#endif
 }
 
 /**

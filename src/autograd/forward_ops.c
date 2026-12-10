@@ -213,25 +213,14 @@ Tensor* tensor_softmax(Tensor* a, int dim) {
 }
 
 /**
- * Resolve a reduction axis for the uop_*_dim family.
- *
- * -1 is this API's long-standing sentinel for "reduce every axis" -- NOT "the
- * last axis" as in PyTorch. Callers depend on it (zoo/clip.c reduces a loss to a
- * scalar with dim=-1, as does torch/pte.c), so it is preserved.
- *
- * What was wrong: the old guard `dim < a->ndim ? dim : -1` tested only the upper
- * bound, so every other negative axis fell through unchanged and hit the same
- * reduce-all sentinel downstream. `sum(x, -2)` on a [2,3] tensor silently
- * returned a scalar instead of reducing axis 0. Those now count from the end,
- * and a genuinely out-of-range axis still falls back to reduce-all rather than
- * indexing past the shape.
+ * Resolve a reduction axis: -1 reduces all axes, other negatives count from the end.
  * @param a (const Tensor*)
  * @param dim (int)
  * @return (int)
  */
 static int resolve_reduce_dim(const Tensor* a, int dim) {
     if (dim == -1)
-        return -1; /* documented reduce-all sentinel */
+        return -1;
     if (dim < 0)
         dim += a->ndim;
     return (dim >= 0 && dim < a->ndim) ? dim : -1;
@@ -287,14 +276,14 @@ Tensor* tensor_min(Tensor* a, int dim, bool keepdim) {
     if (!a)
         return NULL;
 
-    /* min(a) = -max(-a) */
     Tensor* neg_a = uop_neg(a);
     if (!neg_a)
         return NULL;
 
     ReduceParams params;
     int* dims = NULL;
-    if (dim >= 0 && dim < a->ndim) {
+    dim       = resolve_reduce_dim(a, dim);
+    if (dim >= 0) {
         dims = cml_malloc(sizeof(int));
         if (!dims) {
             tensor_free(neg_a);
@@ -371,8 +360,8 @@ Tensor* tensor_transpose(Tensor* a, int dim0, int dim1) {
 }
 
 /**
- * Batched matrix multiply recorded into the lazy graph; batch dims come from a, the matrix
- * dims from a's rows and b's columns. Requires both operands be at least 2D.
+ * Batched matrix multiply recorded into the lazy graph; batch dims broadcast numpy-style, and
+ * each operand's batch must equal the broadcast batch or be a single shared matrix.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -380,27 +369,65 @@ Tensor* tensor_transpose(Tensor* a, int dim0, int dim1) {
 Tensor* tensor_matmul(Tensor* a, Tensor* b) {
     if (!a || !b)
         return NULL;
+    char sa[128], sb[128];
     if (a->ndim < 2 || b->ndim < 2) {
-        CML_ERR_NULL("MatMul requires at least 2D tensors");
+        LOG_ERROR("matmul: requires at least 2D operands, got %s @ %s",
+                  cml_shape_format(a->shape, a->ndim, sa, sizeof(sa)),
+                  cml_shape_format(b->shape, b->ndim, sb, sizeof(sb)));
+        return NULL;
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
+    if (a->shape[a->ndim - 1] != b->shape[b->ndim - 2]) {
+        LOG_ERROR("matmul: contraction dim mismatch %s @ %s (%d vs %d)",
+                  cml_shape_format(a->shape, a->ndim, sa, sizeof(sa)),
+                  cml_shape_format(b->shape, b->ndim, sb, sizeof(sb)), a->shape[a->ndim - 1],
+                  b->shape[b->ndim - 2]);
         return NULL;
-    Tensor* inputs[] = {a, b};
-    if (cml_ir_add_uop(ir, UOP_MATMUL, inputs, 2, NULL) != 0)
-        return NULL;
-    struct IRNode* node = cml_ir_get_tail(ir);
-    int batch_dims      = (a->ndim > 2) ? a->ndim - 2 : 0;
-    int out_ndim        = batch_dims + 2;
-    cml_ir_set_output_shape(node, cml_malloc((size_t)out_ndim * sizeof(int)), out_ndim);
-    if (!node->output_shape) {
+    }
+    int a_batch_ndim = a->ndim - 2;
+    int b_batch_ndim = b->ndim - 2;
+    int batch_dims   = a_batch_ndim > b_batch_ndim ? a_batch_ndim : b_batch_ndim;
+    int out_ndim     = batch_dims + 2;
+    int* out_shape   = cml_malloc((size_t)out_ndim * sizeof(int));
+    if (!out_shape) {
         CML_ERR_NULL("Failed to allocate output shape for matmul");
     }
-    for (int i = 0; i < batch_dims; i++) {
-        node->output_shape[i] = a->shape[i];
+    size_t a_batch = 1, b_batch = 1, out_batch = 1;
+    for (int d = 0; d < batch_dims; d++) {
+        int ai = d - (batch_dims - a_batch_ndim);
+        int bi = d - (batch_dims - b_batch_ndim);
+        int ad = ai >= 0 ? a->shape[ai] : 1;
+        int bd = bi >= 0 ? b->shape[bi] : 1;
+        if (ad != bd && ad != 1 && bd != 1) {
+            LOG_ERROR("matmul: batch dims of %s @ %s are not broadcastable (dim %d: %d vs %d)",
+                      cml_shape_format(a->shape, a->ndim, sa, sizeof(sa)),
+                      cml_shape_format(b->shape, b->ndim, sb, sizeof(sb)), d - out_ndim, ad, bd);
+            cml_free(out_shape);
+            return NULL;
+        }
+        out_shape[d] = ad > bd ? ad : bd;
+        a_batch *= (size_t)ad;
+        b_batch *= (size_t)bd;
+        out_batch *= (size_t)out_shape[d];
     }
-    node->output_shape[out_ndim - 2] = a->shape[a->ndim - 2];
-    node->output_shape[out_ndim - 1] = b->shape[b->ndim - 1];
+    if ((a_batch != 1 && a_batch != out_batch) || (b_batch != 1 && b_batch != out_batch)) {
+        LOG_ERROR("matmul: partial batch broadcast %s @ %s is unsupported; each operand's batch "
+                  "must match the result or be a single matrix",
+                  cml_shape_format(a->shape, a->ndim, sa, sizeof(sa)),
+                  cml_shape_format(b->shape, b->ndim, sb, sizeof(sb)));
+        cml_free(out_shape);
+        return NULL;
+    }
+    out_shape[out_ndim - 2] = a->shape[a->ndim - 2];
+    out_shape[out_ndim - 1] = b->shape[b->ndim - 1];
+
+    CMLGraph_t ir    = cml_ir_get_or_create_context();
+    Tensor* inputs[] = {a, b};
+    if (!ir || cml_ir_add_uop(ir, UOP_MATMUL, inputs, 2, NULL) != 0) {
+        cml_free(out_shape);
+        return NULL;
+    }
+    struct IRNode* node = cml_ir_get_tail(ir);
+    cml_ir_set_output_shape(node, out_shape, out_ndim);
     if (a->requires_grad || b->requires_grad) {
         node->requires_grad       = true;
         node->needs_input_grad[0] = a->requires_grad;
@@ -452,16 +479,9 @@ Tensor* tensor_var(Tensor* a, int dim, bool unbiased, bool keepdim) {
             return NULL;
         }
 
-        size_t N;
-        if (dim < 0) {
-            N = a->numel;
-        } else {
-            N = (size_t)a->shape[dim];
-        }
-
-        float n_minus_1 = (float)(N - 1);
-        if (n_minus_1 <= 0.0f)
-            n_minus_1 = 1.0f; // Guard against division by zero
+        int rdim        = resolve_reduce_dim(a, dim);
+        size_t N        = rdim < 0 ? a->numel : (size_t)a->shape[rdim];
+        float n_minus_1 = N > 1 ? (float)(N - 1) : 1.0f;
 
         int scalar_shape[] = {1};
         Tensor* divisor    = tensor_full(scalar_shape, 1, NULL, n_minus_1);
@@ -626,7 +646,7 @@ Tensor* tensor_sort(Tensor* a, int dim, bool descending) {
  * @return (Tensor*)
  */
 Tensor* tensor_topk(Tensor* a, int k, int dim, bool largest, bool sorted) {
-    (void)sorted; // topk always returns sorted
+    (void)sorted;
     if (!a)
         return NULL;
     return uop_topk(a, k, dim, largest, NULL);
@@ -685,7 +705,9 @@ Tensor* tensor_lerp(Tensor* a, Tensor* b, float weight) {
     Tensor* w = uop_fill(a->shape, a->ndim, weight);
     if (!w)
         return NULL;
-    return uop_lerp(a, b, w);
+    Tensor* result = uop_lerp(a, b, w);
+    tensor_free(w);
+    return result;
 }
 
 /**

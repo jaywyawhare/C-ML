@@ -170,7 +170,6 @@ static char* default_path(void) {
  * @return (bool)
  */
 bool cml_disk_cache_enabled(void) {
-    /* CACHELEVEL < 2 disables the on-disk cache (0 none, 1 memory only). */
     if (cml_flag(CML_FLAG_CACHELEVEL) < 2)
         return false;
     const char* env = getenv("DISK_CACHE");
@@ -207,6 +206,8 @@ CMLDiskCache* cml_disk_cache_open(const char* path) {
 
     if (sql.open(path, &cache->db) != SQLITE_OK) {
         LOG_ERROR("Failed to open disk cache: %s", path);
+        if (cache->db)
+            sql.close(cache->db);
         cml_free(cache);
         cml_free(alloc_path);
         return NULL;
@@ -326,7 +327,7 @@ static void reset_stmt(sqlite3_stmt* stmt) {
  * @return (int)
  */
 int cml_disk_cache_put(CMLDiskCache* cache, uint64_t hash, const void* data, size_t size) {
-    if (!cache || !data || size == 0)
+    if (!cache || !data || size == 0 || size > (size_t)INT32_MAX)
         return -1;
 
     reset_stmt(cache->stmt_put);

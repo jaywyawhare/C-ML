@@ -7,7 +7,6 @@
 
 extern CMLVulkanBackend* cml_dispatch_get_vulkan_backend(void);
 
-/* ── Vulkan structure type constants (matching vulkan_core.h) ── */
 #define VK_STYPE_CMD_BUF_ALLOC_INFO 40
 #define VK_STYPE_CMD_BUF_BEGIN_INFO 42
 #define VK_STYPE_SUBMIT_INFO 4
@@ -24,8 +23,6 @@ extern CMLVulkanBackend* cml_dispatch_get_vulkan_backend(void);
 #define VK_PIPELINE_STAGE_TRANSFER 0x1000
 #define VK_ACCESS_TRANSFER_WRITE 0x1000
 #define VK_ACCESS_TRANSFER_READ 0x0800
-
-/* ── Inline Vulkan struct layouts ── */
 
 typedef struct {
     uint32_t sType;
@@ -97,8 +94,6 @@ typedef struct {
     uint32_t dstAccessMask;
 } HCQ_VkMemoryBarrier;
 
-/* ── Helper: one-shot command buffer submit and wait ── */
-
 static int vk_submit_and_wait(CMLVulkanBackend* vk, VkCommandBuffer cmd) {
     VkResult res;
 
@@ -106,14 +101,12 @@ static int vk_submit_and_wait(CMLVulkanBackend* vk, VkCommandBuffer cmd) {
     if (res != VK_SUCCESS)
         return -1;
 
-    /* Create fence */
     HCQ_VkFenceCreateInfo fence_ci = {VK_STYPE_FENCE_CREATE_INFO, NULL, 0};
     VkFence fence                  = NULL;
     res                            = vk->vkCreateFence(vk->device, &fence_ci, NULL, &fence);
     if (res != VK_SUCCESS)
         return -1;
 
-    /* Submit */
     HCQ_VkSubmitInfo submit = {.sType                = VK_STYPE_SUBMIT_INFO,
                                .pNext                = NULL,
                                .waitSemaphoreCount   = 0,
@@ -130,13 +123,10 @@ static int vk_submit_and_wait(CMLVulkanBackend* vk, VkCommandBuffer cmd) {
         return -1;
     }
 
-    /* Wait (UINT64_MAX timeout) */
     res = vk->vkWaitForFences(vk->device, 1, &fence, 1, UINT64_MAX);
     vk->vkDestroyFence(vk->device, fence, NULL);
     return (res == VK_SUCCESS) ? 0 : -1;
 }
-
-/* ── Helper: allocate and begin a one-time command buffer ── */
 
 static VkCommandBuffer vk_begin_one_time_cmd(CMLVulkanBackend* vk) {
     HCQ_VkCmdBufAllocInfo alloc_info = {.sType              = VK_STYPE_CMD_BUF_ALLOC_INFO,
@@ -163,8 +153,6 @@ static VkCommandBuffer vk_begin_one_time_cmd(CMLVulkanBackend* vk) {
     return cmd;
 }
 
-/* ── Helper: create a host-visible staging buffer ── */
-
 static int vk_create_staging_buffer(CMLVulkanBackend* vk, size_t bytes, uint32_t usage_bits,
                                     VkBuffer* out_buf, VkDeviceMemory* out_mem) {
     HCQ_VkBufferCreateInfo buf_ci = {.sType                 = VK_STYPE_BUFFER_CREATE_INFO,
@@ -172,7 +160,7 @@ static int vk_create_staging_buffer(CMLVulkanBackend* vk, size_t bytes, uint32_t
                                      .flags                 = 0,
                                      .size                  = (uint64_t)bytes,
                                      .usage                 = usage_bits,
-                                     .sharingMode           = 0, /* VK_SHARING_MODE_EXCLUSIVE */
+                                     .sharingMode           = 0,
                                      .queueFamilyIndexCount = 0,
                                      .pQueueFamilyIndices   = NULL};
 
@@ -213,7 +201,6 @@ int cml_hcq_vulkan_queue_init(CMLHCQQueue* queue) {
     if (!vk || !vk->initialized)
         return -1;
 
-    /* Use the backend's compute queue as the native handle */
     queue->native_handle = vk->compute_queue;
     queue->active        = true;
     return 0;
@@ -251,18 +238,14 @@ int cml_hcq_vulkan_submit_kernel(CMLHCQQueue* queue, const CMLHCQKernelDesc* des
     if (!cmd)
         return -1;
 
-    /* Bind compute pipeline */
     vk->vkCmdBindPipeline(cmd, VK_BIND_POINT_COMPUTE, kernel->pipeline);
 
-    /* Bind descriptor sets */
     vk->vkCmdBindDescriptorSets(cmd, VK_BIND_POINT_COMPUTE, kernel->pipeline_layout, 0, 1,
                                 &kernel->desc_set, 0, NULL);
 
-    /* Dispatch */
     vk->vkCmdDispatch(cmd, (uint32_t)desc->grid[0], (uint32_t)desc->grid[1],
                       (uint32_t)desc->grid[2]);
 
-    /* Submit, wait, clean up */
     int rc = vk_submit_and_wait(vk, cmd);
     vk->vkFreeCommandBuffers(vk->device, vk->command_pool, 1, &cmd);
     return rc;
@@ -286,13 +269,11 @@ int cml_hcq_vulkan_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, si
 
     VkBuffer dst_buf = (VkBuffer)dst;
 
-    /* Create host-visible staging buffer */
     VkBuffer staging           = NULL;
     VkDeviceMemory staging_mem = NULL;
     if (vk_create_staging_buffer(vk, bytes, VK_BUF_USAGE_TRANSFER_SRC, &staging, &staging_mem) != 0)
         return -1;
 
-    /* Map, copy host data into staging, unmap */
     void* mapped = NULL;
     VkResult res = vk->vkMapMemory(vk->device, staging_mem, 0, (uint64_t)bytes, 0, &mapped);
     if (res != VK_SUCCESS) {
@@ -303,7 +284,6 @@ int cml_hcq_vulkan_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, si
     memcpy(mapped, src, bytes);
     vk->vkUnmapMemory(vk->device, staging_mem);
 
-    /* Record copy command */
     VkCommandBuffer cmd = vk_begin_one_time_cmd(vk);
     if (!cmd) {
         vk->vkFreeMemory(vk->device, staging_mem, NULL);
@@ -314,11 +294,9 @@ int cml_hcq_vulkan_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, si
     HCQ_VkBufferCopy region = {0, 0, (uint64_t)bytes};
     vk->vkCmdCopyBuffer(cmd, staging, dst_buf, 1, &region);
 
-    /* Submit and wait */
     int rc = vk_submit_and_wait(vk, cmd);
     vk->vkFreeCommandBuffers(vk->device, vk->command_pool, 1, &cmd);
 
-    /* Clean up staging */
     vk->vkFreeMemory(vk->device, staging_mem, NULL);
     vk->vkDestroyBuffer(vk->device, staging, NULL);
     return rc;
@@ -342,13 +320,11 @@ int cml_hcq_vulkan_memcpy_d2h(CMLHCQQueue* queue, void* dst, const void* src, si
 
     VkBuffer src_buf = (VkBuffer)src;
 
-    /* Create host-visible staging buffer */
     VkBuffer staging           = NULL;
     VkDeviceMemory staging_mem = NULL;
     if (vk_create_staging_buffer(vk, bytes, VK_BUF_USAGE_TRANSFER_DST, &staging, &staging_mem) != 0)
         return -1;
 
-    /* Record copy command: device buffer -> staging */
     VkCommandBuffer cmd = vk_begin_one_time_cmd(vk);
     if (!cmd) {
         vk->vkFreeMemory(vk->device, staging_mem, NULL);
@@ -359,7 +335,6 @@ int cml_hcq_vulkan_memcpy_d2h(CMLHCQQueue* queue, void* dst, const void* src, si
     HCQ_VkBufferCopy region = {0, 0, (uint64_t)bytes};
     vk->vkCmdCopyBuffer(cmd, src_buf, staging, 1, &region);
 
-    /* Submit and wait */
     int rc = vk_submit_and_wait(vk, cmd);
     vk->vkFreeCommandBuffers(vk->device, vk->command_pool, 1, &cmd);
 
@@ -369,7 +344,6 @@ int cml_hcq_vulkan_memcpy_d2h(CMLHCQQueue* queue, void* dst, const void* src, si
         return -1;
     }
 
-    /* Map staging, copy to host, unmap */
     void* mapped = NULL;
     VkResult res = vk->vkMapMemory(vk->device, staging_mem, 0, (uint64_t)bytes, 0, &mapped);
     if (res != VK_SUCCESS) {
@@ -380,7 +354,6 @@ int cml_hcq_vulkan_memcpy_d2h(CMLHCQQueue* queue, void* dst, const void* src, si
     memcpy(dst, mapped, bytes);
     vk->vkUnmapMemory(vk->device, staging_mem);
 
-    /* Clean up staging */
     vk->vkFreeMemory(vk->device, staging_mem, NULL);
     vk->vkDestroyBuffer(vk->device, staging, NULL);
     return 0;
@@ -396,13 +369,12 @@ int cml_hcq_vulkan_signal_create(CMLHCQSignal* signal) {
     if (!vk || !vk->initialized || !signal)
         return -1;
 
-    /* Use a VkFence as the signal primitive */
     typedef struct {
         uint32_t sType;
         const void* pNext;
         uint32_t flags;
     } VkFenceCI;
-    VkFenceCI ci = {8, NULL, 0}; /* VK_STRUCTURE_TYPE_FENCE_CREATE_INFO */
+    VkFenceCI ci = {8, NULL, 0};
 
     void* fence = NULL;
     int res     = vk->vkCreateFence(vk->device, &ci, NULL, &fence);
@@ -439,14 +411,17 @@ void cml_hcq_vulkan_signal_destroy(CMLHCQSignal* signal) {
 int cml_hcq_vulkan_signal_wait(CMLHCQSignal* signal, uint64_t timeout_ms) {
     if (!signal || !signal->native_handle)
         return -1;
+    if (signal->signaled)
+        return 0;
 
     CMLVulkanBackend* vk = cml_dispatch_get_vulkan_backend();
     if (!vk || !vk->initialized)
         return -1;
 
-    uint64_t timeout_ns = timeout_ms * 1000000ULL;
-    void* fence         = signal->native_handle;
-    int res             = vk->vkWaitForFences(vk->device, 1, &fence, 1, timeout_ns);
+    uint64_t timeout_ns =
+        timeout_ms > UINT64_MAX / 1000000ULL ? UINT64_MAX : timeout_ms * 1000000ULL;
+    void* fence = signal->native_handle;
+    int res     = vk->vkWaitForFences(vk->device, 1, &fence, 1, timeout_ns);
     if (res == 0) {
         signal->signaled = true;
         return 0;
@@ -467,9 +442,8 @@ int cml_hcq_vulkan_synchronize(CMLHCQQueue* queue) {
     return cml_vulkan_synchronize(vk);
 }
 
-#else /* !CML_HAS_VULKAN */
+#else
 
-/* Stubs when Vulkan is not compiled in */
 /**
  * Stub: no Vulkan backend, so the queue cannot bind.
  * @param q (CMLHCQQueue*)
@@ -562,4 +536,4 @@ int cml_hcq_vulkan_synchronize(CMLHCQQueue* q) {
     return -1;
 }
 
-#endif /* CML_HAS_VULKAN */
+#endif

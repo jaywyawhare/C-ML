@@ -7,6 +7,7 @@
 
 #include <stdlib.h>
 #include <stdbool.h>
+#include "alloc/cml_allocator.h"
 
 #ifdef __APPLE__
 #include <OpenCL/opencl.h>
@@ -15,7 +16,6 @@
 #define CL_TARGET_OPENCL_VERSION 300
 #endif
 #include <CL/cl.h>
-#include "alloc/cml_allocator.h"
 #endif
 
 static struct {
@@ -52,7 +52,6 @@ static int ensure_ocl_init(void) {
 
     err = clGetDeviceIDs(g_ocl_ctx.platform, CL_DEVICE_TYPE_GPU, 1, &g_ocl_ctx.device, NULL);
     if (err != CL_SUCCESS) {
-        /* Fall back to the default device type */
         err =
             clGetDeviceIDs(g_ocl_ctx.platform, CL_DEVICE_TYPE_DEFAULT, 1, &g_ocl_ctx.device, NULL);
         if (err != CL_SUCCESS) {
@@ -138,14 +137,13 @@ int cml_hcq_opencl_submit_kernel(CMLHCQQueue* queue, const CMLHCQKernelDesc* des
     cl_command_queue cq = (cl_command_queue)queue->native_handle;
     cl_kernel kernel    = (cl_kernel)desc->compiled_kernel;
 
-    cl_int err = clEnqueueNDRangeKernel(cq, kernel, 3, /* work_dim */
-                                        NULL,          /* global_work_offset */
-                                        desc->grid,    /* global_work_size */
-                                        desc->block,   /* local_work_size */
-                                        0,             /* num_events_in_wait_list */
-                                        NULL,          /* event_wait_list */
-                                        NULL           /* event */
-    );
+    bool have_local = desc->block[0] && desc->block[1] && desc->block[2];
+    size_t global[3];
+    for (int d = 0; d < 3; d++)
+        global[d] = have_local ? desc->grid[d] * desc->block[d] : desc->grid[d];
+
+    cl_int err = clEnqueueNDRangeKernel(cq, kernel, 3, NULL, global,
+                                        have_local ? desc->block : NULL, 0, NULL, NULL);
     if (err != CL_SUCCESS) {
         LOG_ERROR("OpenCL HCQ: clEnqueueNDRangeKernel failed (err=%d)", err);
         return -1;
@@ -155,7 +153,7 @@ int cml_hcq_opencl_submit_kernel(CMLHCQQueue* queue, const CMLHCQKernelDesc* des
 }
 
 /**
- * Non-blocking host-to-device write into a cl_mem buffer.
+ * Blocking host-to-device write into a cl_mem buffer.
  * @param queue (CMLHCQQueue*)
  * @param dst (void*)
  * @param src (const void*)
@@ -168,9 +166,7 @@ int cml_hcq_opencl_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, si
 
     cl_command_queue cq = (cl_command_queue)queue->native_handle;
 
-    cl_int err = clEnqueueWriteBuffer(cq, (cl_mem)dst, CL_FALSE, /* non-blocking */
-                                      0,                         /* offset */
-                                      bytes, src, 0, NULL, NULL);
+    cl_int err = clEnqueueWriteBuffer(cq, (cl_mem)dst, CL_TRUE, 0, bytes, src, 0, NULL, NULL);
     if (err != CL_SUCCESS) {
         LOG_ERROR("OpenCL HCQ: clEnqueueWriteBuffer failed (err=%d)", err);
         return -1;
@@ -193,9 +189,7 @@ int cml_hcq_opencl_memcpy_d2h(CMLHCQQueue* queue, void* dst, const void* src, si
 
     cl_command_queue cq = (cl_command_queue)queue->native_handle;
 
-    cl_int err = clEnqueueReadBuffer(cq, (cl_mem)src, CL_FALSE, /* non-blocking */
-                                     0,                         /* offset */
-                                     bytes, dst, 0, NULL, NULL);
+    cl_int err = clEnqueueReadBuffer(cq, (cl_mem)src, CL_FALSE, 0, bytes, dst, 0, NULL, NULL);
     if (err != CL_SUCCESS) {
         LOG_ERROR("OpenCL HCQ: clEnqueueReadBuffer failed (err=%d)", err);
         return -1;
@@ -216,7 +210,7 @@ CMLHCQSignal* cml_hcq_opencl_signal_create(void) {
     }
 
     signal->backend       = CML_HCQ_OPENCL;
-    signal->native_handle = NULL; /* created lazily on signal_record */
+    signal->native_handle = NULL;
     signal->signaled      = false;
     return signal;
 }
@@ -250,7 +244,6 @@ int cml_hcq_opencl_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
     if (!queue || !signal)
         return -1;
 
-    /* Release any previously recorded event */
     if (signal->native_handle) {
         clReleaseEvent((cl_event)signal->native_handle);
         signal->native_handle = NULL;
@@ -303,7 +296,7 @@ int cml_hcq_opencl_queue_wait(CMLHCQQueue* queue, CMLHCQSignal* signal) {
 int cml_hcq_opencl_signal_wait_cpu(CMLHCQSignal* signal, uint64_t timeout_ms) {
     if (!signal)
         return -1;
-    (void)timeout_ms; /* clWaitForEvents does not support timeout */
+    (void)timeout_ms;
 
     cl_event evt = (cl_event)signal->native_handle;
     if (!evt) {
@@ -338,4 +331,4 @@ int cml_hcq_opencl_queue_synchronize(CMLHCQQueue* queue) {
     return 0;
 }
 
-#endif /* CML_HAS_OPENCL */
+#endif

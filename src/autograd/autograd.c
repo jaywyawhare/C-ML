@@ -20,7 +20,7 @@ AutogradEngine* global_autograd_engine = NULL;
 
 static pthread_mutex_t g_autograd_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool g_autograd_initialized           = false;
-static pthread_mutex_t g_hook_lock           = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local bool tl_grad_disabled   = false;
 
 /**
  * Allocate and default-initialize the global engine exactly once; caller holds the init
@@ -37,12 +37,7 @@ static void autograd_init_once(void) {
         return;
     }
 
-    global_autograd_engine->enabled           = true;
-    global_autograd_engine->grad_mode         = true;
     global_autograd_engine->anomaly_detection = false;
-    global_autograd_engine->deterministic     = false;
-    global_autograd_engine->create_graph      = false;
-    global_autograd_engine->accumulate_grad   = true;
     global_autograd_engine->lock_initialized  = false;
 
     pthread_mutex_init(&global_autograd_engine->lock, NULL);
@@ -90,27 +85,17 @@ AutogradEngine* autograd_get_engine(void) {
 }
 
 /**
- * Set grad-tracking mode under the engine lock.
+ * Set this thread's grad-tracking mode.
  * @param enabled (bool)
  * @return (void)
  */
-void autograd_set_grad_mode(bool enabled) {
-    AutogradEngine* engine = autograd_get_engine();
-    if (engine->lock_initialized)
-        pthread_mutex_lock(&engine->lock);
-    engine->grad_mode = enabled;
-    if (engine->lock_initialized)
-        pthread_mutex_unlock(&engine->lock);
-}
+void autograd_set_grad_mode(bool enabled) { tl_grad_disabled = !enabled; }
 
 /**
- * True only when both grad mode and the engine itself are enabled.
+ * Whether ops built on this thread record gradients.
  * @return (bool)
  */
-bool autograd_is_grad_enabled(void) {
-    AutogradEngine* engine = autograd_get_engine();
-    return engine->grad_mode && engine->enabled;
-}
+bool autograd_is_grad_enabled(void) { return !tl_grad_disabled; }
 
 /**
  * Enter a no-grad region by disabling grad mode (pair with autograd_no_grad_exit).
@@ -166,8 +151,6 @@ void tensor_set_requires_grad(Tensor* t, bool requires_grad) {
 bool tensor_is_leaf(Tensor* t) {
     if (!t)
         return false;
-    /* A leaf tensor has no IR node, or is a zero-input creation op
-     * (FILL, CONST, RAND, etc.) - i.e., not computed from other tensors. */
     if (!t->ir_node)
         return true;
     struct IRNode* node = (struct IRNode*)t->ir_node;
@@ -401,8 +384,8 @@ void autograd_free_module_hooks(Module* module) {
 }
 
 /**
- * Zero a tensor's gradient, in place when a buffer exists (to avoid reallocation in
- * backward), otherwise freeing the grad tensor.
+ * Drop a tensor's gradient (set to none), so the next backward publishes a fresh one instead of
+ * accumulating into it.
  * @param tensor (Tensor*)
  * @return (void)
  */
@@ -410,19 +393,14 @@ void tensor_zero_grad(Tensor* tensor) {
     if (!tensor)
         return;
 
-    if (tensor->grad && tensor->grad->data) {
-        /* Zero in-place instead of freeing - avoids reallocation in backward */
-        memset(tensor->grad->data, 0, tensor->grad->numel * cml_dtype_size(tensor->grad->dtype));
-    } else if (tensor->grad) {
+    if (tensor->grad) {
         tensor_release(tensor->grad);
         tensor->grad = NULL;
     }
 }
 
 /**
- * Add new_grad into the tensor's gradient (cloning on first contribution), with optional
- * anomaly checking, then mirror the result onto the producing node's output so the next
- * backward node can read it. No-op unless the tensor requires grad.
+ * Accumulate new_grad into tensor's gradient and mirror it onto the producing node's output.
  * @param tensor (Tensor*)
  * @param new_grad (Tensor*)
  * @return (void)
@@ -448,7 +426,6 @@ void tensor_accumulate_grad(Tensor* tensor, Tensor* new_grad) {
         autograd_check_anomaly(tensor->grad, "gradient accumulation");
     }
 
-    /* Propagate gradient to ir_node->output so the next backward node can find it */
     if (tensor->ir_node && tensor->ir_node->output && tensor->ir_node->output != tensor) {
         if (!tensor->ir_node->output->grad) {
             tensor->ir_node->output->grad = tensor_clone(tensor->grad);
@@ -464,59 +441,30 @@ void tensor_accumulate_grad(Tensor* tensor, Tensor* new_grad) {
 Tensor* tensor_get_grad(Tensor* tensor) { return tensor ? tensor->grad : NULL; }
 
 /**
- * Entry point for reverse-mode autodiff from a (usually scalar) tensor: seeds the gradient
- * (defaulting to ones), builds and runs the backward pass via either the graph or eager
- * engine, fires backward hooks, frees non-retained intermediate grads, and optionally
- * exports the graph for visualization. create_graph is honored only by the graph engine.
+ * Reverse-mode autodiff from a (usually scalar) tensor; returns 0 on success, -1 on failure.
  * @param tensor (Tensor*)
  * @param gradient (Tensor*)
  * @param retain_graph (bool)
  * @param create_graph (bool)
- * @return (void)
+ * @return (int)
  */
-void tensor_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool create_graph) {
-    /* The eager engine writes gradients as plain data, not graph nodes -
-     * there is nothing to differentiate through a second time. */
-    int graph_mode = cml_autodiff_use_graph();
-    if (create_graph && !graph_mode) {
-        LOG_WARNING("tensor_backward: create_graph is not supported by the "
-                    "eager engine (GRAD_MODE=eager); ignoring");
-        create_graph = false;
-    }
-    (void)retain_graph;
-
+int tensor_backward_ex(Tensor* tensor, Tensor* gradient, bool retain_graph, bool create_graph) {
     if (!tensor) {
         LOG_ERROR("Cannot compute gradients for NULL tensor");
-        return;
+        return -1;
     }
 
     if (!autograd_is_grad_enabled()) {
         LOG_WARNING("Gradient computation is disabled");
-        return;
+        return -1;
     }
 
     if (!tensor->requires_grad) {
         LOG_WARNING("Tensor does not require gradients");
-        return;
-    }
-
-    /* Eager autodiff needs the forward realized before it can read activations.
-     * Graph autodiff DEFERS realization: cml_ir_grad builds the backward into the
-     * still-lazy forward graph, then the whole fwd+bwd graph is fused + realized
-     * together (below) - this is what lets forward elementwise chains fuse
-     * (training-forward fusion), with use_count keeping backward-needed
-     * intermediates materialized. Metrics capture moves after the execute. */
-    if (!graph_mode) {
-        if (tensor_ensure_executed(tensor) != 0) {
-            LOG_ERROR("Failed to execute tensor for backward pass");
-            return;
-        }
-        training_metrics_auto_capture_loss(tensor);
+        return -1;
     }
 
     if (!gradient) {
-        /* For scalar tensors (loss), set grad = 1.0 directly instead of
-         * allocating a tensor_ones each call */
         if (tensor->numel == 1) {
             if (!tensor->grad) {
                 TensorConfig config = (TensorConfig){.dtype      = tensor->dtype,
@@ -538,14 +486,14 @@ void tensor_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool c
             Tensor* ones_grad   = tensor_ones(tensor->shape, tensor->ndim, &config);
             if (!ones_grad) {
                 LOG_ERROR("Failed to initialize gradient");
-                return;
+                return -1;
             }
             if (!tensor->grad) {
                 tensor->grad = tensor_clone(ones_grad);
                 if (!tensor->grad) {
                     LOG_ERROR("Failed to clone gradient");
                     tensor_free(ones_grad);
-                    return;
+                    return -1;
                 }
             } else {
                 tensor_accumulate_grad(tensor, ones_grad);
@@ -560,47 +508,25 @@ void tensor_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool c
         }
     }
 
-    if (graph_mode) {
-        /* Graph-level autodiff: emit VJPs as UOPs into the still-lazy graph, then
-         * fuse + realize the whole fwd+bwd graph together. allow_grad lets the
-         * fuser fuse forward chains (use_count keeps backward-needed intermediates
-         * materialized); it is cleared right after so no lone forward realization
-         * ever fuses differentiable nodes. */
-        /* Strict-gradient policy: a -1 here means CML_STRICT_GRAD=1 caught an
-         * op with no VJP - do not execute a backward graph missing gradient
-         * terms (it would silently train on partial gradients). */
-        if (cml_ir_grad(tensor->ir_context, tensor->ir_node, gradient, create_graph) != 0) {
-            LOG_ERROR("tensor_backward: gradient construction failed "
-                      "(missing VJP under CML_STRICT_GRAD=1?)");
-            return;
-        }
-        /* With create_graph the backward subgraph must keep its node
-         * identities: fusion rewrites VJP chains into single
-         * UOP_FUSED_ELEMENTWISE nodes, which a second grad pass cannot seed
-         * through correctly. Slower first execute, correct re-differentiation. */
-        if (!create_graph)
-            cml_ir_fuse_set_allow_grad(1);
-        cml_ir_execute(tensor->ir_context);
-        if (!create_graph)
-            cml_ir_fuse_set_allow_grad(0);
-        training_metrics_auto_capture_loss(tensor);
-    } else {
-        if (cml_ir_build_backward(tensor->ir_context, tensor->ir_node) != 0) {
-            LOG_ERROR("Failed to build backward graph");
-            return;
-        }
-        /* Root at THIS tensor's node: previously execute_backward re-rooted at
-         * ir->tail, so calling backward on an earlier tensor silently
-         * back-propagated whatever node was built last. */
-        if (cml_ir_execute_backward_from(tensor->ir_context, tensor->ir_node) != 0) {
-            LOG_ERROR("Failed to execute backward pass");
-            return;
-        }
+    if (cml_ir_grad(tensor->ir_context, tensor->ir_node, gradient, create_graph) != 0) {
+        LOG_ERROR("tensor_backward: gradient construction failed "
+                  "(missing VJP under CML_STRICT_GRAD=1?)");
+        return -1;
     }
+    bool fuse_grad = !create_graph && !retain_graph;
+    if (fuse_grad)
+        cml_ir_fuse_set_allow_grad(1);
+    int exec_rc = cml_ir_execute(tensor->ir_context);
+    if (fuse_grad)
+        cml_ir_fuse_set_allow_grad(0);
+    if (exec_rc != 0) {
+        LOG_ERROR("tensor_backward: executing the backward graph failed");
+        return -1;
+    }
+    training_metrics_auto_capture_loss(tensor);
+    if (!retain_graph && !create_graph)
+        cml_ir_release_grad_graph(tensor->ir_node);
 
-    /* Drive any custom autograd functions: the engine deposited d(loss)/d(custom
-     * output) into each custom output's .grad; the sweep converts that into input
-     * gradients via the user backward. No-op when no custom nodes are registered. */
     cml_autograd_custom_backward_sweep(create_graph);
 
     if (tensor->backward_hooks && tensor->grad) {
@@ -624,19 +550,11 @@ void tensor_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool c
         CMLGraph_t viz_ir = tensor->ir_context;
 
         if (viz_ir) {
-            /* The graph is structurally identical on every step of a training
-             * loop, and the dashboard only ever shows the latest. Exporting per
-             * step rewrote the same files hundreds of times; do it once per
-             * distinct graph shape instead, and at most once a second, since a
-             * loop that never resets its graph has a new, larger shape each step. */
             static uint64_t last_exported_hash = 0;
             static double last_export_ms       = -1e9;
             uint64_t graph_hash                = cml_ir_graph_hash(viz_ir);
             double now_ms                      = cml_monotonic_ms();
 
-            /* The optimizer rewrites in place, and its rewrites and DCE leave tensors
-             * nothing to compute them, so the dashboard's optimized graph comes from a
-             * copy: VIZ executes exactly the graph a run without it would. */
             CMLGraph_t view = graph_hash != last_exported_hash && now_ms - last_export_ms >= 1000.0
                                   ? cml_ir_view(viz_ir)
                                   : NULL;
@@ -644,14 +562,10 @@ void tensor_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool c
                 last_exported_hash = graph_hash;
                 last_export_ms     = now_ms;
 
-                /* Unoptimized analysis first -- it must be captured before the
-                 * optimizer removes dead code and folds fusion groups. */
                 char* kernel_json_raw = cml_ir_export_kernel_analysis(view, false);
 
                 cml_ir_optimize(view);
 
-                /* Post-optimization: dead/fused flags are now populated, which
-                 * is what the graph view colours by. */
                 char* kernel_json_opt = cml_ir_export_kernel_analysis(view, true);
                 char* graph_json      = cml_ir_export_graph_json(view);
                 cml_ir_free(view);
@@ -694,14 +608,21 @@ void tensor_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool c
 
             tensor_ensure_executed(tensor);
             cml_ir_ensure_gradients_executed(viz_ir);
-
-            tensor->ir_context = NULL;
-        }
-    } else {
-        if (tensor->ir_context) {
-            tensor->ir_context = NULL;
         }
     }
+    return 0;
+}
+
+/**
+ * Reverse-mode autodiff from a (usually scalar) tensor, discarding the status.
+ * @param tensor (Tensor*)
+ * @param gradient (Tensor*)
+ * @param retain_graph (bool)
+ * @param create_graph (bool)
+ * @return (void)
+ */
+void tensor_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool create_graph) {
+    (void)tensor_backward_ex(tensor, gradient, retain_graph, create_graph);
 }
 
 /**
@@ -743,9 +664,7 @@ bool tensor_can_broadcast_shapes(int* shape1, int ndim1, int* shape2, int ndim2)
 }
 
 /**
- * Compute the broadcast shape of two shapes (each dim the max of the aligned pair).
- * Returns a newly allocated shape and writes its rank to out_ndim; NULL for the 0-D/0-D
- * case or on error. Caller frees the result.
+ * Return the broadcast shape of two shapes and write its rank to out_ndim; caller frees.
  * @param shape1 (int*)
  * @param ndim1 (int)
  * @param shape2 (int*)
@@ -786,7 +705,7 @@ int* broadcast_shapes(int* shape1, int ndim1, int* shape2, int ndim2, int* out_n
         int dim1 = (idx1 >= 0 && idx1 < ndim1) ? shape1[idx1] : 1;
         int dim2 = (idx2 >= 0 && idx2 < ndim2) ? shape2[idx2] : 1;
 
-        result[max_ndim - 1 - i] = dim1 > dim2 ? dim1 : dim2;
+        result[max_ndim - 1 - i] = dim1 == 1 ? dim2 : dim1;
     }
 
     *out_ndim = max_ndim;
@@ -807,7 +726,10 @@ int* broadcast_multi_shapes(int** shapes, int* ndims, int num_shapes, int* out_n
         return NULL;
 
     if (num_shapes == 1) {
-        return tensor_shape_copy(shapes[0], ndims[0]);
+        int* result = tensor_shape_copy(shapes[0], ndims[0]);
+        if (result)
+            *out_ndim = ndims[0];
+        return result;
     }
 
     int* result      = tensor_shape_copy(shapes[0], ndims[0]);
@@ -869,28 +791,22 @@ void tensor_compute_grad_for_broadcast(Tensor* grad_output, int* original_shape,
         return;
     }
 
-    float* grad_out_data = (float*)grad_output->data;
-    float* grad_in_data  = (float*)(*grad_input)->data;
+    bool fast            = grad_output->dtype == DTYPE_FLOAT32 && tensor_is_contiguous(grad_output);
+    float* grad_out_data = (float*)tensor_data_ptr(grad_output);
+    float* grad_in_data  = (float*)tensor_data_ptr(*grad_input);
+    size_t* in_strides   = cml_malloc((size_t)(ndim > 0 ? ndim : 1) * sizeof(size_t));
 
-    size_t* out_strides = cml_malloc((size_t)grad_output->ndim * sizeof(size_t));
-    size_t* in_strides  = cml_malloc((size_t)ndim * sizeof(size_t));
-
-    if (!out_strides || !in_strides) {
-        if (out_strides)
-            cml_free(out_strides);
-        if (in_strides)
-            cml_free(in_strides);
+    if (!grad_out_data || !grad_in_data || !in_strides) {
+        cml_free(in_strides);
+        tensor_free(*grad_input);
+        *grad_input = NULL;
         return;
     }
 
-    out_strides[grad_output->ndim - 1] = 1;
-    for (int i = grad_output->ndim - 2; i >= 0; i--) {
-        out_strides[i] = out_strides[i + 1] * (size_t)grad_output->shape[i + 1];
-    }
-
-    in_strides[ndim - 1] = 1;
-    for (int i = ndim - 2; i >= 0; i--) {
-        in_strides[i] = in_strides[i + 1] * (size_t)original_shape[i + 1];
+    if (ndim > 0) {
+        in_strides[ndim - 1] = 1;
+        for (int i = ndim - 2; i >= 0; i--)
+            in_strides[i] = in_strides[i + 1] * (size_t)original_shape[i + 1];
     }
 
     for (size_t i = 0; i < grad_output->numel; i++) {
@@ -904,17 +820,20 @@ void tensor_compute_grad_for_broadcast(Tensor* grad_output, int* original_shape,
             int in_d = d - (grad_output->ndim - ndim);
             if (in_d >= 0 && in_d < ndim) {
                 if (original_shape[in_d] == 1) {
-                    /* broadcast dim: accumulate at index 0 */
                 } else if (original_shape[in_d] == grad_output->shape[d]) {
                     in_idx += coord * in_strides[in_d];
                 }
             }
         }
 
-        grad_in_data[in_idx] += grad_out_data[i];
+        if (fast)
+            grad_in_data[in_idx] += grad_out_data[i];
+        else
+            tensor_set_float(*grad_input, in_idx,
+                             tensor_get_float(*grad_input, in_idx) +
+                                 tensor_get_float(grad_output, i));
     }
 
-    cml_free(out_strides);
     cml_free(in_strides);
 }
 
@@ -975,7 +894,7 @@ void autograd_print_graph(Tensor* tensor) {
 #include "alloc/cml_allocator.h"
 
 typedef struct {
-    const void** keys; // Stores const pointers for comparison only
+    const void** keys;
     int* ids;
     int size;
     int cap;
@@ -1033,9 +952,7 @@ static int map_get_or_insert(PtrIdMap* m, const void* key, int next_id) {
 }
 
 /**
- * Export the IR graph reachable from root as JSON (nodes with labels, dead/fused flags, and
- * input edges) to path. Dead nodes are detected via optimizer flags, or a reachability walk
- * when the graph is unoptimized. Returns 0, or a negative code on error.
+ * Export the IR graph reachable from root as JSON to path; return 0 or a negative code.
  * @param root (Tensor*)
  * @param path (const char*)
  * @return (int)
@@ -1049,10 +966,6 @@ int autograd_export_json(Tensor* root, const char* path) {
         return -2;
     }
 
-    /* The root's own node may have been detached by an optimization pass
-     * (e.g. fusion rewires outputs and clears ->ir_node) when execution ran
-     * inside backward. Fall back to the graph tail: exporting the graph the
-     * tensor belongs to is still meaningful. */
     struct IRNode* export_root = root->ir_node ? root->ir_node : root->ir_context->tail;
     if (!export_root) {
         LOG_WARNING("Cannot export graph: empty IR context");
@@ -1176,44 +1089,4 @@ int autograd_export_json(Tensor* root, const char* path) {
     map_free(&idmap);
     map_free(&reachable);
     return 0;
-}
-
-#define MAX_TENSOR_HOOKS 1024
-
-typedef struct TensorHookEntry {
-    Tensor* tensor;
-    TensorHookFn hook_fn;
-    bool active;
-} TensorHookEntry;
-
-static TensorHookEntry g_tensor_hooks[MAX_TENSOR_HOOKS];
-static int g_tensor_hook_count = 0;
-
-/**
- * Register a tensor hook in the fixed-size global table under the hook lock; warns and drops
- * the registration once MAX_TENSOR_HOOKS is reached.
- * @param tensor (Tensor*)
- * @param hook_fn (TensorHookFn)
- * @return (void)
- */
-void tensor_register_hook(Tensor* tensor, TensorHookFn hook_fn) {
-    if (!tensor || !hook_fn) {
-        LOG_ERROR("Cannot register hook: NULL tensor or hook function");
-        return;
-    }
-
-    pthread_mutex_lock(&g_hook_lock);
-
-    if (g_tensor_hook_count >= MAX_TENSOR_HOOKS) {
-        pthread_mutex_unlock(&g_hook_lock);
-        LOG_WARNING("Maximum tensor hooks reached (%d), cannot register more", MAX_TENSOR_HOOKS);
-        return;
-    }
-
-    g_tensor_hooks[g_tensor_hook_count].tensor  = tensor;
-    g_tensor_hooks[g_tensor_hook_count].hook_fn = hook_fn;
-    g_tensor_hooks[g_tensor_hook_count].active  = true;
-    g_tensor_hook_count++;
-
-    pthread_mutex_unlock(&g_hook_lock);
 }

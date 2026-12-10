@@ -9,9 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <stdatomic.h>
 #include <time.h>
+#include <math.h>
 #include "alloc/cml_allocator.h"
+#include "tensor/dtype_access.h"
 
 /**
  * Monotonic microsecond clock for per-match rewrite timing.
@@ -21,22 +22,6 @@ static double rw_now_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
-}
-
-/** Counter for generating unique output names for replacement nodes. */
-static atomic_int g_rewrite_counter = 0;
-
-/**
- * Generate a unique name prefixed with "_rw" for rewrite-emitted nodes.
- * @return (char*)
- */
-static char* rewrite_unique_name(void) {
-    int id     = atomic_fetch_add(&g_rewrite_counter, 1);
-    char* name = cml_malloc(32);
-    if (name) {
-        snprintf(name, 32, "_rw%d", id);
-    }
-    return name;
 }
 
 /**
@@ -53,7 +38,6 @@ static int record_capture(CMLMatchResult* result, const char* name, struct IRNod
     if (result->num_captures >= CML_PATTERN_MAX_CAPTURES)
         return -1;
 
-    /* Check for duplicate capture name -- if already captured, the node must match. */
     for (int i = 0; i < result->num_captures; i++) {
         if (strcmp(result->captures[i].name, name) == 0) {
             return (result->captures[i].node == node) ? 0 : -1;
@@ -82,38 +66,29 @@ bool cml_pattern_match(CMLGraph_t ir, const CMLPatternNode* pattern, struct IRNo
 
     switch (pattern->kind) {
     case CML_PAT_ANY:
-        /* Wildcard -- always matches any node. */
         return true;
 
     case CML_PAT_OP_ANY:
-        /* Op-type match with optional sources: bind nothing, ignore inputs. */
         return node->type == pattern->op_type;
 
     case CML_PAT_CAPTURE:
-        /* Capture -- matches any node and records it by name. */
         return record_capture(result, pattern->capture_name, node) == 0;
 
     case CML_PAT_CONST:
-        /* Constant -- matches a FILL whose value equals const_val. */
         return cml_pattern_match_const(node, pattern->const_val);
 
     case CML_PAT_OP: {
-        /* Must match the UOpType. */
         if (node->type != pattern->op_type)
             return false;
 
-        /* Number of pattern inputs must match the node's input count. */
         if (pattern->num_inputs != node->num_inputs)
             return false;
 
-        /* Recursively match each input sub-pattern against the
-         * producer of the corresponding input_name in the graph. */
         for (int i = 0; i < pattern->num_inputs; i++) {
             if (!pattern->inputs[i])
                 return false;
 
-            /* Find the producer node for this input. */
-            struct IRNode* producer = cml_ir_find_by_output(ir, node->input_names[i]);
+            struct IRNode* producer = cml_ir_producer(node, i);
             if (!producer)
                 return false;
 
@@ -249,7 +224,7 @@ void cml_pattern_free(CMLPatternNode* node) {
  */
 CMLRewriteRegistry* cml_rewrite_registry_create(void) {
     CMLRewriteRegistry* reg = cml_calloc(1, sizeof(CMLRewriteRegistry));
-    return reg; /* num_rules is 0 thanks to calloc */
+    return reg;
 }
 
 /**
@@ -263,7 +238,6 @@ void cml_rewrite_registry_free(CMLRewriteRegistry* reg) {
 
     for (int i = 0; i < reg->num_rules; i++) {
         cml_pattern_free(reg->rules[i].pattern);
-        /* emit function pointer and name string literal are not owned */
     }
     cml_free(reg);
 }
@@ -286,7 +260,6 @@ int cml_rewrite_register(CMLRewriteRegistry* reg, CMLPatternNode* pattern, CMLEm
         return -1;
     }
 
-    /* Find insertion index to keep rules sorted by descending priority. */
     int idx = reg->num_rules;
     for (int i = 0; i < reg->num_rules; i++) {
         if (priority > reg->rules[i].priority) {
@@ -295,7 +268,6 @@ int cml_rewrite_register(CMLRewriteRegistry* reg, CMLPatternNode* pattern, CMLEm
         }
     }
 
-    /* Shift rules to make room. */
     if (idx < reg->num_rules) {
         memmove(&reg->rules[idx + 1], &reg->rules[idx],
                 (size_t)(reg->num_rules - idx) * sizeof(CMLRewriteRule));
@@ -320,18 +292,20 @@ int cml_rewrite_register(CMLRewriteRegistry* reg, CMLPatternNode* pattern, CMLEm
 bool cml_rewrite_fire(CMLGraph_t ir, const CMLRewriteRule* rule, const CMLMatchResult* match) {
     struct IRNode* node        = match->matched_root;
     bool trace                 = cml_rewrite_trace_enabled();
-    const char* from_name      = trace ? node->output_name : NULL;
     const char* op_name        = trace ? uop_type_to_string(node->type) : NULL;
     double t0                  = trace ? rw_now_us() : 0.0;
     struct IRNode* replacement = rule->emit(ir, match);
     if (!replacement || replacement == node)
         return false;
 
-    if (!replacement->output_name)
-        replacement->output_name = rewrite_unique_name();
-    if (trace)
-        cml_rewrite_trace_record(rule->name, op_name, from_name, replacement->output_name,
-                                 rw_now_us() - t0);
+    if (!replacement->id)
+        replacement->id = cml_ir_next_node_id(ir);
+    if (trace) {
+        char from_name[32], to_name[32];
+        cml_rewrite_trace_record(
+            rule->name, op_name, cml_ir_node_label(node, from_name, sizeof(from_name)),
+            cml_ir_node_label(replacement, to_name, sizeof(to_name)), rw_now_us() - t0);
+    }
 
     struct IRNode* scan = ir->head;
     while (scan && scan != replacement)
@@ -339,8 +313,8 @@ bool cml_rewrite_fire(CMLGraph_t ir, const CMLRewriteRule* rule, const CMLMatchR
     if (!scan)
         cml_ir_insert_before(ir, replacement, node);
 
-    if (node->output_name && replacement->output_name)
-        cml_ir_replace_refs(ir, node->output_name, replacement->output_name);
+    cml_ir_replace_refs(ir, node, replacement);
+    cml_ir_hand_off_edge_refs(node, replacement, replacement);
 
     cml_ir_unlink_node(ir, node);
     cml_ir_destroy_node(ir, node);
@@ -361,7 +335,6 @@ int cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iterations
     if (reg->num_rules == 0)
         return 0;
 
-    /* Try automaton-accelerated path first */
     CMLAutomaton* aut = cml_automaton_compile(reg);
     if (aut) {
         int result = cml_automaton_rewrite(aut, ir);
@@ -369,7 +342,6 @@ int cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iterations
         return result;
     }
 
-    /* Fallback: linear matching */
     int max_iter       = (max_iterations > 0) ? max_iterations : CML_REWRITE_DEFAULT_MAX_ITER;
     int total_rewrites = 0;
     bool converged     = false;
@@ -379,14 +351,12 @@ int cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iterations
 
         struct IRNode* node = ir->head;
         while (node) {
-            struct IRNode* next_node = node->next; /* save in case node is removed */
+            struct IRNode* next_node = node->next;
             bool matched             = false;
 
-            /* Try every rule (already sorted by descending priority). */
             for (int r = 0; r < reg->num_rules && !matched; r++) {
                 CMLRewriteRule* rule = &reg->rules[r];
 
-                /* Prepare match result. */
                 CMLMatchResult result;
                 memset(&result, 0, sizeof(result));
                 result.matched_root = node;
@@ -419,34 +389,31 @@ int cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iterations
 
 /** Create a standalone UOP_FILL node of @p value, taking its shape from @p shape_donor. */
 static struct IRNode* make_fill_node(CMLGraph_t ir, float value, struct IRNode* shape_donor) {
-    (void)ir;
     struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
     if (!node)
         return NULL;
 
-    node->type        = UOP_FILL;
-    node->num_inputs  = 0;
-    node->input_names = NULL;
-    node->output_name = rewrite_unique_name();
-    node->next        = NULL;
+    node->type       = UOP_FILL;
+    node->num_inputs = 0;
+    node->id         = cml_ir_next_node_id(ir);
+    node->next       = NULL;
 
     FillParams* fp = cml_malloc(sizeof(FillParams));
     if (!fp) {
-        cml_free(node->output_name);
         cml_free(node);
         return NULL;
     }
 
-    fp->value = value;
+    fp->value  = value;
+    fp->dtype  = (shape_donor && shape_donor->output) ? shape_donor->output->dtype : DTYPE_FLOAT32;
+    fp->device = (shape_donor && shape_donor->output) ? shape_donor->output->device : DEVICE_CPU;
 
-    /* Copy shape from the shape_donor if available. */
     if (shape_donor && shape_donor->output_shape && shape_donor->output_ndim > 0) {
         fp->ndim           = shape_donor->output_ndim;
         fp->shape          = tensor_shape_copy(shape_donor->output_shape, fp->ndim);
         node->output_shape = tensor_shape_copy(shape_donor->output_shape, fp->ndim);
         node->output_ndim  = fp->ndim;
     } else {
-        /* Scalar: shape = {1} */
         fp->ndim  = 1;
         fp->shape = cml_malloc(sizeof(int));
         if (fp->shape)
@@ -461,6 +428,27 @@ static struct IRNode* make_fill_node(CMLGraph_t ir, float value, struct IRNode* 
     return node;
 }
 
+/**
+ * @brief True when @p x can stand in for @p root: same output shape (no broadcast) and dtype.
+ * @param x const struct IRNode* candidate replacement
+ * @param root const struct IRNode* node being replaced
+ * @return bool
+ */
+static bool same_result_type(const struct IRNode* x, const struct IRNode* root) {
+    if (!x || !root || x->output_ndim != root->output_ndim)
+        return false;
+    if (root->output_ndim > 0) {
+        if (!x->output_shape || !root->output_shape)
+            return false;
+        for (int i = 0; i < root->output_ndim; i++)
+            if (x->output_shape[i] != root->output_shape[i])
+                return false;
+    }
+    if (x->output && root->output && x->output->dtype != root->output->dtype)
+        return false;
+    return true;
+}
+
 /** x * 1 -> x: return the non-constant operand. */
 static struct IRNode* emit_mul_one(CMLGraph_t ir, const CMLMatchResult* m) {
     (void)ir;
@@ -468,17 +456,30 @@ static struct IRNode* emit_mul_one(CMLGraph_t ir, const CMLMatchResult* m) {
     if (!root || root->type != UOP_MUL || root->num_inputs != 2)
         return NULL;
 
-    /* Find producer of each operand. */
-    struct IRNode* lhs = cml_ir_find_by_output(ir, root->input_names[0]);
-    struct IRNode* rhs = cml_ir_find_by_output(ir, root->input_names[1]);
+    struct IRNode* lhs = cml_ir_producer(root, 0);
+    struct IRNode* rhs = cml_ir_producer(root, 1);
     if (!lhs || !rhs)
         return NULL;
 
-    if (cml_pattern_match_const(rhs, 1.0f))
+    if (cml_pattern_match_const(rhs, 1.0f) && same_result_type(lhs, root))
         return lhs;
-    if (cml_pattern_match_const(lhs, 1.0f))
+    if (cml_pattern_match_const(lhs, 1.0f) && same_result_type(rhs, root))
         return rhs;
     return NULL;
+}
+
+/**
+ * @brief x + z == x bit-exactly: always for integer x, for floats only when z is -0 (-0 + +0 is
+ * +0).
+ * @param zero const struct IRNode* the FILL(+-0) operand
+ * @param x const struct IRNode* the other operand
+ * @return bool
+ */
+static bool add_zero_is_identity(const struct IRNode* zero, const struct IRNode* x) {
+    const FillParams* fp = (const FillParams*)zero->params;
+    if (x->output && !cml_dtype_is_float(x->output->dtype))
+        return true;
+    return fp && fp->value == 0.0f && signbit(fp->value);
 }
 
 /** x + 0 -> x: return the non-zero operand. */
@@ -488,78 +489,59 @@ static struct IRNode* emit_add_zero(CMLGraph_t ir, const CMLMatchResult* m) {
     if (!root || root->type != UOP_ADD || root->num_inputs != 2)
         return NULL;
 
-    struct IRNode* lhs = cml_ir_find_by_output(ir, root->input_names[0]);
-    struct IRNode* rhs = cml_ir_find_by_output(ir, root->input_names[1]);
+    struct IRNode* lhs = cml_ir_producer(root, 0);
+    struct IRNode* rhs = cml_ir_producer(root, 1);
     if (!lhs || !rhs)
         return NULL;
 
-    if (cml_pattern_match_const(rhs, 0.0f))
+    if (cml_pattern_match_const(rhs, 0.0f) && same_result_type(lhs, root) &&
+        add_zero_is_identity(rhs, lhs))
         return lhs;
-    if (cml_pattern_match_const(lhs, 0.0f))
+    if (cml_pattern_match_const(lhs, 0.0f) && same_result_type(rhs, root) &&
+        add_zero_is_identity(lhs, rhs))
         return rhs;
     return NULL;
 }
 
-/** x - x -> FILL(0). */
+/** x - x -> FILL(0): disabled, since inf - inf and NaN - NaN are NaN, not 0. */
 static struct IRNode* emit_sub_self(CMLGraph_t ir, const CMLMatchResult* m) {
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_SUB || root->num_inputs != 2)
-        return NULL;
-
-    /* Both inputs reference the same producer. */
-    if (!root->input_names[0] || !root->input_names[1])
-        return NULL;
-    if (strcmp(root->input_names[0], root->input_names[1]) != 0)
-        return NULL;
-
-    return make_fill_node(ir, 0.0f, root);
+    (void)ir;
+    (void)m;
+    return NULL;
 }
 
-/** exp(log(x)) -> x. */
+/** exp(log(x)) -> x: disabled, since exp(log(x)) is NaN for x < 0. */
 static struct IRNode* emit_exp_log(CMLGraph_t ir, const CMLMatchResult* m) {
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_EXP || root->num_inputs != 1)
-        return NULL;
-
-    struct IRNode* inner = cml_ir_find_by_output(ir, root->input_names[0]);
-    if (!inner || inner->type != UOP_LOG || inner->num_inputs != 1)
-        return NULL;
-
-    /* Return the input to LOG -- that is, x. */
-    struct IRNode* x = cml_ir_find_by_output(ir, inner->input_names[0]);
-    return x;
+    (void)ir;
+    (void)m;
+    return NULL;
 }
 
 /** neg(neg(x)) -> x. */
 static struct IRNode* emit_neg_neg(CMLGraph_t ir, const CMLMatchResult* m) {
+    (void)ir;
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_NEG || root->num_inputs != 1)
         return NULL;
 
-    struct IRNode* inner = cml_ir_find_by_output(ir, root->input_names[0]);
+    struct IRNode* inner = cml_ir_producer(root, 0);
     if (!inner || inner->type != UOP_NEG || inner->num_inputs != 1)
         return NULL;
 
-    struct IRNode* x = cml_ir_find_by_output(ir, inner->input_names[0]);
+    struct IRNode* x = cml_ir_producer(inner, 0);
     return x;
 }
 
-/*
- * Note: The codebase has no UOP_RELU enum value; ReLU is decomposed into
- * max(x, 0) using UOP_MAX.  UOP_RELU6 is the closest activation op in the
- * enum, so the idempotent rule is expressed for RELU6 instead.
- */
-
 static struct IRNode* emit_relu6_relu6(CMLGraph_t ir, const CMLMatchResult* m) {
+    (void)ir;
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_RELU6 || root->num_inputs != 1)
         return NULL;
 
-    struct IRNode* inner = cml_ir_find_by_output(ir, root->input_names[0]);
+    struct IRNode* inner = cml_ir_producer(root, 0);
     if (!inner || inner->type != UOP_RELU6)
         return NULL;
 
-    /* relu6(relu6(x)) == relu6(x) -- return the inner node directly. */
     return inner;
 }
 
@@ -582,8 +564,8 @@ static struct IRNode* emit_fold_add(CMLGraph_t ir, const CMLMatchResult* m) {
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_ADD || root->num_inputs != 2)
         return NULL;
-    struct IRNode* lhs = cml_ir_find_by_output(ir, root->input_names[0]);
-    struct IRNode* rhs = cml_ir_find_by_output(ir, root->input_names[1]);
+    struct IRNode* lhs = cml_ir_producer(root, 0);
+    struct IRNode* rhs = cml_ir_producer(root, 1);
     float a, b;
     if (!get_fill_value(lhs, &a) || !get_fill_value(rhs, &b))
         return NULL;
@@ -595,8 +577,8 @@ static struct IRNode* emit_fold_sub(CMLGraph_t ir, const CMLMatchResult* m) {
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_SUB || root->num_inputs != 2)
         return NULL;
-    struct IRNode* lhs = cml_ir_find_by_output(ir, root->input_names[0]);
-    struct IRNode* rhs = cml_ir_find_by_output(ir, root->input_names[1]);
+    struct IRNode* lhs = cml_ir_producer(root, 0);
+    struct IRNode* rhs = cml_ir_producer(root, 1);
     float a, b;
     if (!get_fill_value(lhs, &a) || !get_fill_value(rhs, &b))
         return NULL;
@@ -608,8 +590,8 @@ static struct IRNode* emit_fold_mul(CMLGraph_t ir, const CMLMatchResult* m) {
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_MUL || root->num_inputs != 2)
         return NULL;
-    struct IRNode* lhs = cml_ir_find_by_output(ir, root->input_names[0]);
-    struct IRNode* rhs = cml_ir_find_by_output(ir, root->input_names[1]);
+    struct IRNode* lhs = cml_ir_producer(root, 0);
+    struct IRNode* rhs = cml_ir_producer(root, 1);
     float a, b;
     if (!get_fill_value(lhs, &a) || !get_fill_value(rhs, &b))
         return NULL;
@@ -621,13 +603,13 @@ static struct IRNode* emit_fold_div(CMLGraph_t ir, const CMLMatchResult* m) {
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_DIV || root->num_inputs != 2)
         return NULL;
-    struct IRNode* lhs = cml_ir_find_by_output(ir, root->input_names[0]);
-    struct IRNode* rhs = cml_ir_find_by_output(ir, root->input_names[1]);
+    struct IRNode* lhs = cml_ir_producer(root, 0);
+    struct IRNode* rhs = cml_ir_producer(root, 1);
     float a, b;
     if (!get_fill_value(lhs, &a) || !get_fill_value(rhs, &b))
         return NULL;
     if (b == 0.0f)
-        return NULL; /* avoid div-by-zero */
+        return NULL;
     return make_fill_node(ir, a / b, root);
 }
 
@@ -636,7 +618,7 @@ static struct IRNode* emit_fold_neg(CMLGraph_t ir, const CMLMatchResult* m) {
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_NEG || root->num_inputs != 1)
         return NULL;
-    struct IRNode* inner = cml_ir_find_by_output(ir, root->input_names[0]);
+    struct IRNode* inner = cml_ir_producer(root, 0);
     float a;
     if (!get_fill_value(inner, &a))
         return NULL;
@@ -648,53 +630,43 @@ static struct IRNode* emit_mul_two(CMLGraph_t ir, const CMLMatchResult* m) {
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_MUL || root->num_inputs != 2)
         return NULL;
-    struct IRNode* lhs = cml_ir_find_by_output(ir, root->input_names[0]);
-    struct IRNode* rhs = cml_ir_find_by_output(ir, root->input_names[1]);
+    struct IRNode* lhs = cml_ir_producer(root, 0);
+    struct IRNode* rhs = cml_ir_producer(root, 1);
     if (!lhs || !rhs)
         return NULL;
 
-    /* Check if either operand is FILL(2) */
-    const char* x_name = NULL;
+    struct IRNode* x = NULL;
     if (cml_pattern_match_const(rhs, 2.0f))
-        x_name = root->input_names[0];
+        x = lhs;
     else if (cml_pattern_match_const(lhs, 2.0f))
-        x_name = root->input_names[1];
-    if (!x_name)
+        x = rhs;
+    if (!x)
         return NULL;
 
-    /* Create ADD(x, x) */
     struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
     if (!node)
         return NULL;
     node->type        = UOP_ADD;
     node->num_inputs  = 2;
-    node->input_names = cml_malloc(2 * sizeof(char*));
-    if (!node->input_names) {
+    node->input_nodes = cml_malloc(2 * sizeof(struct IRNode*));
+    if (!node->input_nodes) {
         cml_free(node);
         return NULL;
     }
-    node->input_names[0] = cml_strdup(x_name);
-    node->input_names[1] = cml_strdup(x_name);
-    node->output_name    = rewrite_unique_name();
+    node->input_nodes[0] = x;
+    node->input_nodes[1] = x;
+    node->id             = cml_ir_next_node_id(ir);
     node->output_ndim    = root->output_ndim;
     if (root->output_shape && root->output_ndim > 0)
         node->output_shape = tensor_shape_copy(root->output_shape, root->output_ndim);
     return node;
 }
 
-/** x * 0 -> FILL(0). */
+/** x * 0 -> FILL(0): disabled, since NaN*0 and inf*0 are NaN and -x*0 is -0. */
 static struct IRNode* emit_mul_zero(CMLGraph_t ir, const CMLMatchResult* m) {
     (void)ir;
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_MUL || root->num_inputs != 2)
-        return NULL;
-    struct IRNode* lhs = cml_ir_find_by_output(ir, root->input_names[0]);
-    struct IRNode* rhs = cml_ir_find_by_output(ir, root->input_names[1]);
-    if (!lhs || !rhs)
-        return NULL;
-    if (!cml_pattern_match_const(rhs, 0.0f) && !cml_pattern_match_const(lhs, 0.0f))
-        return NULL;
-    return make_fill_node(ir, 0.0f, root);
+    (void)m;
+    return NULL;
 }
 
 /** x / c -> x * (1/c) for constant c, skipping c in {0, 1}. */
@@ -702,19 +674,20 @@ static struct IRNode* emit_div_const(CMLGraph_t ir, const CMLMatchResult* m) {
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_DIV || root->num_inputs != 2)
         return NULL;
-    struct IRNode* rhs = cml_ir_find_by_output(ir, root->input_names[1]);
+    struct IRNode* rhs = cml_ir_producer(root, 1);
     float b;
     if (!get_fill_value(rhs, &b))
         return NULL;
-    if (b == 0.0f || b == 1.0f)
-        return NULL; /* skip trivial or unsafe */
+    if (b == 0.0f || b == 1.0f || !isfinite(b))
+        return NULL;
+    int bexp;
+    if (fabsf(frexpf(b, &bexp)) != 0.5f || !isfinite(1.0f / b) || 1.0f / b == 0.0f)
+        return NULL;
 
-    /* Create FILL(1/b) node */
     struct IRNode* recip_node = make_fill_node(ir, 1.0f / b, root);
     if (!recip_node)
         return NULL;
 
-    /* Create MUL(x, recip) node */
     cml_ir_insert_before(ir, recip_node, root);
 
     struct IRNode* mul_node = cml_calloc(1, sizeof(struct IRNode));
@@ -722,14 +695,14 @@ static struct IRNode* emit_div_const(CMLGraph_t ir, const CMLMatchResult* m) {
         return NULL;
     mul_node->type        = UOP_MUL;
     mul_node->num_inputs  = 2;
-    mul_node->input_names = cml_malloc(2 * sizeof(char*));
-    if (!mul_node->input_names) {
+    mul_node->input_nodes = cml_malloc(2 * sizeof(struct IRNode*));
+    if (!mul_node->input_nodes) {
         cml_free(mul_node);
         return NULL;
     }
-    mul_node->input_names[0] = cml_strdup(root->input_names[0]);
-    mul_node->input_names[1] = cml_strdup(recip_node->output_name);
-    mul_node->output_name    = rewrite_unique_name();
+    mul_node->input_nodes[0] = cml_ir_producer(root, 0);
+    mul_node->input_nodes[1] = recip_node;
+    mul_node->id             = cml_ir_next_node_id(ir);
     mul_node->output_ndim    = root->output_ndim;
     if (root->output_shape && root->output_ndim > 0)
         mul_node->output_shape = tensor_shape_copy(root->output_shape, root->output_ndim);
@@ -738,29 +711,21 @@ static struct IRNode* emit_div_const(CMLGraph_t ir, const CMLMatchResult* m) {
 
 /** log(exp(x)) -> x. */
 static struct IRNode* emit_log_exp(CMLGraph_t ir, const CMLMatchResult* m) {
+    (void)ir;
     struct IRNode* root = m->matched_root;
     if (!root || root->type != UOP_LOG || root->num_inputs != 1)
         return NULL;
-    struct IRNode* inner = cml_ir_find_by_output(ir, root->input_names[0]);
+    struct IRNode* inner = cml_ir_producer(root, 0);
     if (!inner || inner->type != UOP_EXP || inner->num_inputs != 1)
         return NULL;
-    return cml_ir_find_by_output(ir, inner->input_names[0]);
+    return cml_ir_producer(inner, 0);
 }
 
-/** sqrt(x) * sqrt(x) -> x. */
+/** sqrt(x) * sqrt(x) -> x: disabled, since the product is NaN for x < 0 and rounds otherwise. */
 static struct IRNode* emit_sqrt_sq(CMLGraph_t ir, const CMLMatchResult* m) {
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_MUL || root->num_inputs != 2)
-        return NULL;
-    /* Both operands must be the same SQRT node */
-    if (!root->input_names[0] || !root->input_names[1])
-        return NULL;
-    if (strcmp(root->input_names[0], root->input_names[1]) != 0)
-        return NULL;
-    struct IRNode* sq = cml_ir_find_by_output(ir, root->input_names[0]);
-    if (!sq || sq->type != UOP_SQRT || sq->num_inputs != 1)
-        return NULL;
-    return cml_ir_find_by_output(ir, sq->input_names[0]);
+    (void)ir;
+    (void)m;
+    return NULL;
 }
 
 /**
@@ -812,77 +777,66 @@ CMLRewriteRegistry* cml_rewrite_builtin_rules(void) {
     if (!reg)
         return NULL;
 
-    /* Rule 1: x * 1 -> x  (priority 100) */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
         if (pat)
             cml_rewrite_register(reg, pat, emit_mul_one, 100, "mul_one");
     }
 
-    /* Rule 2: x + 0 -> x  (priority 100) */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_ADD);
         if (pat)
             cml_rewrite_register(reg, pat, emit_add_zero, 100, "add_zero");
     }
 
-    /* Rule 3: x - x -> 0  (priority 90) */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_SUB);
         if (pat)
             cml_rewrite_register(reg, pat, emit_sub_self, 90, "sub_self");
     }
 
-    /* Rule 4: exp(log(x)) -> x  (priority 80) */
     {
         CMLPatternNode* pat = make_unary_chain_pattern(UOP_EXP, UOP_LOG);
         if (pat)
             cml_rewrite_register(reg, pat, emit_exp_log, 80, "exp_log");
     }
 
-    /* Rule 5: neg(neg(x)) -> x  (priority 80) */
     {
         CMLPatternNode* pat = make_unary_chain_pattern(UOP_NEG, UOP_NEG);
         if (pat)
             cml_rewrite_register(reg, pat, emit_neg_neg, 80, "neg_neg");
     }
 
-    /* Rule 6: relu6(relu6(x)) -> relu6(x)  (priority 70) */
     {
         CMLPatternNode* pat = make_unary_chain_pattern(UOP_RELU6, UOP_RELU6);
         if (pat)
             cml_rewrite_register(reg, pat, emit_relu6_relu6, 70, "relu6_relu6");
     }
 
-    /* Rule 7: FILL(a) + FILL(b) -> FILL(a+b) */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_ADD);
         if (pat)
             cml_rewrite_register(reg, pat, emit_fold_add, 120, "fold_add");
     }
 
-    /* Rule 8: FILL(a) - FILL(b) -> FILL(a-b) */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_SUB);
         if (pat)
             cml_rewrite_register(reg, pat, emit_fold_sub, 120, "fold_sub");
     }
 
-    /* Rule 9: FILL(a) * FILL(b) -> FILL(a*b) */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
         if (pat)
             cml_rewrite_register(reg, pat, emit_fold_mul, 120, "fold_mul");
     }
 
-    /* Rule 10: FILL(a) / FILL(b) -> FILL(a/b) */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_DIV);
         if (pat)
             cml_rewrite_register(reg, pat, emit_fold_div, 120, "fold_div");
     }
 
-    /* Rule 11: NEG(FILL(a)) -> FILL(-a) */
     {
         CMLPatternNode* x = cml_pattern_capture("x");
         if (x) {
@@ -893,35 +847,30 @@ CMLRewriteRegistry* cml_rewrite_builtin_rules(void) {
         }
     }
 
-    /* Rule 12: x * 2 -> x + x */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
         if (pat)
             cml_rewrite_register(reg, pat, emit_mul_two, 95, "mul_two");
     }
 
-    /* Rule 13: x * 0 -> FILL(0) */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
         if (pat)
             cml_rewrite_register(reg, pat, emit_mul_zero, 95, "mul_zero");
     }
 
-    /* Rule 14: x / const -> x * (1/const) */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_DIV);
         if (pat)
             cml_rewrite_register(reg, pat, emit_div_const, 95, "div_const");
     }
 
-    /* Rule 15: log(exp(x)) -> x */
     {
         CMLPatternNode* pat = make_unary_chain_pattern(UOP_LOG, UOP_EXP);
         if (pat)
             cml_rewrite_register(reg, pat, emit_log_exp, 80, "log_exp");
     }
 
-    /* Rule 16: sqrt(x) * sqrt(x) -> x */
     {
         CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
         if (pat)
@@ -931,9 +880,7 @@ CMLRewriteRegistry* cml_rewrite_builtin_rules(void) {
 }
 
 /**
- * Mark-and-sweep DCE: starting from output nodes (the tail of the graph
- * and any nodes with live tensor references), mark all reachable nodes
- * via input_names, then remove unmarked nodes.
+ * Mark-and-sweep dead code elimination from output and live-referenced nodes.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -941,7 +888,6 @@ int cml_rewrite_dce(CMLGraph_t ir) {
     if (!ir || !ir->head)
         return 0;
 
-    /* Count nodes for allocation */
     int count        = 0;
     struct IRNode* n = ir->head;
     while (n) {
@@ -951,7 +897,6 @@ int cml_rewrite_dce(CMLGraph_t ir) {
     if (count == 0)
         return 0;
 
-    /* Build node array for indexed access + visited flags */
     struct IRNode** nodes = cml_malloc((size_t)count * sizeof(struct IRNode*));
     bool* marked          = cml_calloc((size_t)count, sizeof(bool));
     if (!nodes || !marked) {
@@ -963,12 +908,11 @@ int cml_rewrite_dce(CMLGraph_t ir) {
     int idx = 0;
     n       = ir->head;
     while (n) {
-        nodes[idx++] = n;
-        n            = n->next;
+        n->scratch_idx = idx;
+        nodes[idx++]   = n;
+        n              = n->next;
     }
 
-    /* Mark phase: start from tail + any node with a live tensor reference */
-    /* Use a simple worklist approach */
     int* worklist = cml_malloc((size_t)count * sizeof(int));
     int wl_head = 0, wl_tail = 0;
     if (!worklist) {
@@ -978,7 +922,6 @@ int cml_rewrite_dce(CMLGraph_t ir) {
     }
 
     for (int i = 0; i < count; i++) {
-        /* Mark output nodes and nodes with live tensor references */
         bool is_live = (nodes[i] == ir->tail) ||
                        (nodes[i]->output && nodes[i]->output->ir_node == nodes[i]) ||
                        (nodes[i]->use_count > 0);
@@ -988,27 +931,20 @@ int cml_rewrite_dce(CMLGraph_t ir) {
         }
     }
 
-    /* BFS backwards through input dependencies */
     while (wl_head < wl_tail) {
         int ci             = worklist[wl_head++];
         struct IRNode* cur = nodes[ci];
 
         for (int inp = 0; inp < cur->num_inputs; inp++) {
-            if (!cur->input_names[inp])
-                continue;
-            /* Find producer by output_name */
-            for (int j = 0; j < count; j++) {
-                if (!marked[j] && nodes[j]->output_name &&
-                    strcmp(nodes[j]->output_name, cur->input_names[inp]) == 0) {
-                    marked[j]           = true;
-                    worklist[wl_tail++] = j;
-                    break;
-                }
+            struct IRNode* producer = cml_ir_producer(cur, inp);
+            int j                   = producer ? producer->scratch_idx : -1;
+            if (j >= 0 && j < count && nodes[j] == producer && !marked[j]) {
+                marked[j]           = true;
+                worklist[wl_tail++] = j;
             }
         }
     }
 
-    /* Sweep phase: remove unmarked nodes */
     int removed = 0;
     for (int i = 0; i < count; i++) {
         if (!marked[i]) {

@@ -121,9 +121,6 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
         return out;
     }
 
-    /* Detach the output into a concrete leaf so the engine's reverse pass treats
-     * it as a differentiable leaf and deposits d(loss)/d(output) into out->grad,
-     * which the sweep then consumes. */
     realize_if_lazy(out);
     out->ir_node       = NULL;
     out->ir_context    = NULL;
@@ -193,8 +190,6 @@ static void run_node_backward(CustomNode* node) {
         realize_if_lazy(g);
         tensor_accumulate_grad(in, g);
 
-        /* Built-in producer upstream of the custom op: push the input gradient
-         * on through its own subgraph. First-order only. */
         if (in->ir_node && in->ir_context && !tensor_is_leaf(in) && in->grad) {
             if (cml_ir_grad(in->ir_context, in->ir_node, in->grad, false) == 0)
                 cml_ir_execute(in->ir_context);
@@ -206,8 +201,11 @@ static void run_node_backward(CustomNode* node) {
 }
 
 void cml_autograd_custom_backward_sweep(bool create_graph) {
-    if (!g_nodes_head)
+    pthread_mutex_lock(&g_nodes_lock);
+    if (!g_nodes_head) {
+        pthread_mutex_unlock(&g_nodes_lock);
         return;
+    }
 
     if (create_graph && !g_warned_double_backward) {
         LOG_WARNING("custom autograd function: create_graph (double-backward) is not "
@@ -215,55 +213,60 @@ void cml_autograd_custom_backward_sweep(bool create_graph) {
         g_warned_double_backward = true;
     }
 
-    pthread_mutex_lock(&g_nodes_lock);
+    CustomNode* head = g_nodes_head;
+    g_nodes_head     = NULL;
+    g_nodes_tail     = NULL;
+    pthread_mutex_unlock(&g_nodes_lock);
 
-    /* Registration order is topological (a node is appended after its inputs
-     * exist), so processing in reverse is a valid reverse-topological order:
-     * gradients accumulated into inputs that are earlier custom outputs are
-     * reached later in this same pass. */
     int count = 0;
-    for (CustomNode* p = g_nodes_head; p; p = p->next)
+    for (CustomNode* p = head; p; p = p->next)
         count++;
     CustomNode** arr = cml_malloc((size_t)count * sizeof(CustomNode*));
     if (!arr) {
-        pthread_mutex_unlock(&g_nodes_lock);
         LOG_ERROR("custom backward sweep: allocation failed");
-        return;
-    }
-    int idx = 0;
-    for (CustomNode* p = g_nodes_head; p; p = p->next)
-        arr[idx++] = p;
+    } else {
+        int idx = 0;
+        for (CustomNode* p = head; p; p = p->next)
+            arr[idx++] = p;
 
-    for (int i = count - 1; i >= 0; i--) {
-        CustomNode* node = arr[i];
-        if (node->consumed || !node->output->grad)
-            continue;
-        run_node_backward(node);
-        node->consumed = true;
+        for (int i = count - 1; i >= 0; i--) {
+            CustomNode* node = arr[i];
+            if (node->consumed || !node->output->grad)
+                continue;
+            run_node_backward(node);
+            node->consumed = true;
+        }
+        cml_free(arr);
     }
 
-    CustomNode* prev = NULL;
-    CustomNode* cur  = g_nodes_head;
+    CustomNode* keep_head = NULL;
+    CustomNode* keep_tail = NULL;
+    CustomNode* cur       = head;
     while (cur) {
         CustomNode* next = cur->next;
         if (cur->consumed) {
-            if (prev)
-                prev->next = next;
-            else
-                g_nodes_head = next;
-            if (g_nodes_tail == cur)
-                g_nodes_tail = prev;
             ctx_free(cur->ctx);
             if (cur->inputs)
                 cml_free(cur->inputs);
             cml_free(cur);
         } else {
-            prev = cur;
+            cur->next = NULL;
+            if (keep_tail)
+                keep_tail->next = cur;
+            else
+                keep_head = cur;
+            keep_tail = cur;
         }
         cur = next;
     }
 
-    cml_free(arr);
+    pthread_mutex_lock(&g_nodes_lock);
+    if (keep_head) {
+        keep_tail->next = g_nodes_head;
+        if (!g_nodes_tail)
+            g_nodes_tail = keep_tail;
+        g_nodes_head = keep_head;
+    }
     pthread_mutex_unlock(&g_nodes_lock);
 }
 
