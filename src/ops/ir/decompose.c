@@ -208,7 +208,13 @@ static void pending_discard(CMLGraph_t ir) {
 }
 
 /**
- * Create a FILL node for a constant scalar broadcast to given shape.
+ * Create a FILL node for a constant scalar broadcast to the given shape.
+ * @param ir CMLGraph_t - graph
+ * @param shape int* - output shape, NULL for a scalar
+ * @param ndim int - rank
+ * @param value float - fill value
+ * @param dtype DType - output dtype
+ * @return struct IRNode* - NULL on failure
  */
 static struct IRNode* insert_fill_node_dt(CMLGraph_t ir, int* shape, int ndim, float value,
                                           DType dtype) {
@@ -222,7 +228,8 @@ static struct IRNode* insert_fill_node_dt(CMLGraph_t ir, int* shape, int ndim, f
         cml_free(params);
         return NULL;
     }
-    memcpy(params->shape, shape, (size_t)ndim * sizeof(int));
+    if (ndim > 0)
+        memcpy(params->shape, shape, (size_t)ndim * sizeof(int));
 
     struct IRNode* node = create_primitive_node(ir, UOP_FILL, NULL, 0, params, shape, ndim);
     if (node && node->output)
