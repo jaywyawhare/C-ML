@@ -14,6 +14,11 @@ DIST_REDUCE_MIN = 3
 DIST_REDUCE_AVG = 4
 
 
+def is_available():
+    """Whether libcml was built with distributed support, like ``torch.distributed.is_available``."""
+    return hasattr(lib, "cml_dist_init")
+
+
 def init_process_group(backend="gloo", world_size=-1, rank=-1):
     """Initialize the process group, mirroring ``torch.distributed.init_process_group``.
 
@@ -21,6 +26,8 @@ def init_process_group(backend="gloo", world_size=-1, rank=-1):
     the environment. Unknown backend names fall back to Gloo."""
     backend_map = {"nccl": DIST_BACKEND_NCCL, "mpi": DIST_BACKEND_MPI, "gloo": DIST_BACKEND_GLOO}
     backend_id = backend_map.get(backend.lower(), DIST_BACKEND_GLOO)
+    if not is_available():
+        raise RuntimeError("libcml was built without distributed support (ENABLE_DISTRIBUTED=OFF)")
 
     result = lib.cml_dist_init(backend_id, world_size, rank)
     if result != 0:

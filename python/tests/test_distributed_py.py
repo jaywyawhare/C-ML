@@ -23,6 +23,9 @@ from cml import nn
 from cml import distributed as dist
 from cml._cml_lib import ffi
 
+if not dist.is_available():
+    pytest.skip("libcml built without distributed support", allow_module_level=True)
+
 
 @pytest.fixture
 def process_group():

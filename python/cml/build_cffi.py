@@ -119,6 +119,102 @@ if sys.platform == "darwin":
                     "-framework", "MetalPerformanceShaders",
                     "-framework", "OpenCL"]
 
+def _has_distributed(lib):
+    """Whether the archive was built with ENABLE_DISTRIBUTED, read from its CMake cache.
+
+    Args:
+        lib (str): path to libcml.a inside a CMake build tree.
+
+    Returns:
+        bool: False only when the cache records ENABLE_DISTRIBUTED=OFF.
+    """
+    cache = os.path.join(os.path.dirname(os.path.dirname(lib)), "CMakeCache.txt")
+    if not os.path.exists(cache):
+        return True
+    with open(cache, encoding="utf-8") as f:
+        return "ENABLE_DISTRIBUTED:BOOL=OFF" not in f.read()
+
+
+_DISTRIBUTED = _has_distributed(_STATIC_LIB)
+
+_DISTRIBUTED_CDEF = """
+    typedef enum {
+        DIST_BACKEND_NCCL = 0,
+        DIST_BACKEND_MPI,
+        DIST_BACKEND_GLOO,
+        DIST_BACKEND_COUNT
+    } DistBackendType;
+
+    typedef enum {
+        DIST_REDUCE_SUM = 0,
+        DIST_REDUCE_PRODUCT,
+        DIST_REDUCE_MAX,
+        DIST_REDUCE_MIN,
+        DIST_REDUCE_AVG
+    } DistReduceOp;
+
+    int cml_dist_init(DistBackendType backend, int world_size, int rank);
+    void cml_dist_destroy(void);
+    int cml_dist_get_rank(void);
+    int cml_dist_get_world_size(void);
+    bool cml_dist_is_initialized(void);
+    int cml_dist_allreduce(Tensor* tensor, DistReduceOp op);
+    int cml_dist_barrier(void);
+
+
+    // distributed/data_parallel.h - bucketed DDP
+    typedef struct {
+        size_t bucket_size_bytes;
+        bool broadcast_buffers;
+        bool find_unused_parameters;
+        int gradient_as_bucket_view;
+    } DDPConfig;
+
+    typedef struct CMLDataParallel CMLDataParallel;
+
+    DDPConfig cml_ddp_default_config(void);
+    CMLDataParallel* cml_ddp_create(Module* module, const DDPConfig* config);
+    Tensor* cml_ddp_forward(CMLDataParallel* ddp, Tensor* input);
+    Tensor* cml_ddp_shard_input(CMLDataParallel* ddp, Tensor* full_batch);
+    int cml_ddp_sync_gradients(CMLDataParallel* ddp);
+    void cml_ddp_free(CMLDataParallel* ddp);
+
+
+    // distributed/pipeline_parallel.h - GPipe / 1F1B pipeline
+    typedef struct PipelineStage {
+        Module* module;
+        int device_id;
+        DeviceType device;
+        int stage_id;
+    } PipelineStage;
+
+    typedef struct {
+        int num_micro_batches;
+        int num_stages;
+        bool interleaved;
+    } PipelineConfig;
+
+    typedef struct CMLPipelineParallel CMLPipelineParallel;
+
+    typedef enum { PIPE_UNIT_FORWARD = 0, PIPE_UNIT_BACKWARD = 1 } PipeUnitKind;
+
+    typedef struct {
+        int stage;
+        int micro_batch;
+        PipeUnitKind kind;
+    } PipeUnit;
+
+    CMLPipelineParallel* cml_pipeline_create(PipelineStage* stages, int num_stages,
+                                             const PipelineConfig* config);
+    PipeUnit* cml_pipeline_build_schedule(int num_stages, int num_micro_batches, bool interleaved,
+                                          int* out_num_units);
+    Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input);
+    int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output);
+    void cml_pipeline_free(CMLPipelineParallel* pipeline);
+
+
+"""
+
 ffi = FFI()
 
 ffi.cdef(
@@ -1035,81 +1131,6 @@ ffi.cdef(
 
     int model_load(Module* model, const char* filepath);
 
-    typedef enum {
-        DIST_BACKEND_NCCL = 0,
-        DIST_BACKEND_MPI,
-        DIST_BACKEND_GLOO,
-        DIST_BACKEND_COUNT
-    } DistBackendType;
-
-    typedef enum {
-        DIST_REDUCE_SUM = 0,
-        DIST_REDUCE_PRODUCT,
-        DIST_REDUCE_MAX,
-        DIST_REDUCE_MIN,
-        DIST_REDUCE_AVG
-    } DistReduceOp;
-
-    int cml_dist_init(DistBackendType backend, int world_size, int rank);
-    void cml_dist_destroy(void);
-    int cml_dist_get_rank(void);
-    int cml_dist_get_world_size(void);
-    bool cml_dist_is_initialized(void);
-    int cml_dist_allreduce(Tensor* tensor, DistReduceOp op);
-    int cml_dist_barrier(void);
-
-
-    // distributed/data_parallel.h - bucketed DDP
-    typedef struct {
-        size_t bucket_size_bytes;
-        bool broadcast_buffers;
-        bool find_unused_parameters;
-        int gradient_as_bucket_view;
-    } DDPConfig;
-
-    typedef struct CMLDataParallel CMLDataParallel;
-
-    DDPConfig cml_ddp_default_config(void);
-    CMLDataParallel* cml_ddp_create(Module* module, const DDPConfig* config);
-    Tensor* cml_ddp_forward(CMLDataParallel* ddp, Tensor* input);
-    Tensor* cml_ddp_shard_input(CMLDataParallel* ddp, Tensor* full_batch);
-    int cml_ddp_sync_gradients(CMLDataParallel* ddp);
-    void cml_ddp_free(CMLDataParallel* ddp);
-
-
-    // distributed/pipeline_parallel.h - GPipe / 1F1B pipeline
-    typedef struct PipelineStage {
-        Module* module;
-        int device_id;
-        DeviceType device;
-        int stage_id;
-    } PipelineStage;
-
-    typedef struct {
-        int num_micro_batches;
-        int num_stages;
-        bool interleaved;
-    } PipelineConfig;
-
-    typedef struct CMLPipelineParallel CMLPipelineParallel;
-
-    typedef enum { PIPE_UNIT_FORWARD = 0, PIPE_UNIT_BACKWARD = 1 } PipeUnitKind;
-
-    typedef struct {
-        int stage;
-        int micro_batch;
-        PipeUnitKind kind;
-    } PipeUnit;
-
-    CMLPipelineParallel* cml_pipeline_create(PipelineStage* stages, int num_stages,
-                                             const PipelineConfig* config);
-    PipeUnit* cml_pipeline_build_schedule(int num_stages, int num_micro_batches, bool interleaved,
-                                          int* out_num_units);
-    Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input);
-    int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output);
-    void cml_pipeline_free(CMLPipelineParallel* pipeline);
-
-
     // torch/torch_c.h - PyTorch-like C API
     typedef struct TorchTensorOptions {
         DType dtype;
@@ -1395,6 +1416,8 @@ ffi.cdef(
     void nn_state_dict_free(StateDict* sd);
 """
 )
+if _DISTRIBUTED:
+    ffi.cdef(_DISTRIBUTED_CDEF)
 
 ffi.set_source(
     "cml._cml_lib",
@@ -1410,11 +1433,17 @@ ffi.set_source(
     #include "autograd/functional_transforms.h"
     #include "autograd/forward_mode.h"
     #include "torch/torch_c.h"
+    #include "core/onnx.h"
+    """
+    + (
+        """
     #include "distributed/distributed.h"
     #include "distributed/data_parallel.h"
     #include "distributed/pipeline_parallel.h"
-    #include "core/onnx.h"
-    """,
+    """
+        if _DISTRIBUTED
+        else ""
+    ),
     include_dirs=[_INCLUDE_DIR],
     # CML_STATIC_DEFINE makes CML_API expand to nothing so the headers don't
     # mark functions __declspec(dllimport) on Windows (we link libcml.a

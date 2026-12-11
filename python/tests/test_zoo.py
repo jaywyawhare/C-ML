@@ -35,6 +35,7 @@ def test_mlp_mnist_creation():
 def test_distributed_api():
     """Test distributed API structure."""
     from cml import distributed
+    assert hasattr(distributed, 'is_available')
     assert hasattr(distributed, 'init_process_group')
     assert hasattr(distributed, 'get_rank')
     assert hasattr(distributed, 'get_world_size')
