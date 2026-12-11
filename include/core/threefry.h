@@ -19,3 +19,5 @@ void cml_rng_set_global_seed(uint64_t seed);
 CMLRNGState* cml_rng_get_global(void);
 
 CMLRNGState cml_rng_fork(CMLRNGState* state);
+
+CMLRNGState cml_rng_reserve(size_t n, size_t per_block);

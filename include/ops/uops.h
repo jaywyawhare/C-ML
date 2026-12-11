@@ -2,6 +2,7 @@
 #define CML_CORE_UOPS_H
 
 #include "tensor/tensor.h"
+#include "core/threefry.h"
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -513,6 +514,7 @@ typedef struct {
 typedef struct {
     DType dtype;
     DeviceType device;
+    CMLRNGState rng;
 } RandParams;
 
 typedef struct {
@@ -534,6 +536,7 @@ typedef struct {
     int high;
     DType dtype;
     DeviceType device;
+    CMLRNGState rng;
 } RandIntParams;
 
 typedef struct {

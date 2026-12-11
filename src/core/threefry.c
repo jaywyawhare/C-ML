@@ -155,6 +155,19 @@ CMLRNGState* cml_rng_get_global(void) {
 }
 
 /**
+ * Snapshot the global RNG for n values packed per_block per counter, then advance past them.
+ * @param n (size_t)
+ * @param per_block (size_t)
+ * @return (CMLRNGState)
+ */
+CMLRNGState cml_rng_reserve(size_t n, size_t per_block) {
+    CMLRNGState* g   = cml_rng_get_global();
+    CMLRNGState snap = *g;
+    g->counter += (n + per_block - 1) / per_block;
+    return snap;
+}
+
+/**
  * Derive an independent child stream from `state`, advancing the parent's counter.
  * @param state (CMLRNGState*)
  * @return (CMLRNGState)

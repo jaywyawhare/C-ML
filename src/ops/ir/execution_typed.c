@@ -781,12 +781,16 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         return p ? cml_cpu_lazy_eye(out, p->n) : -1;
     }
     case UOP_RAND_UNIFORM:
-        return cml_cpu_lazy_rand_uniform(out);
-    case UOP_RAND_NORMAL:
-        return cml_cpu_lazy_rand_normal(out);
+    case UOP_RAND_NORMAL: {
+        RandParams* p = (RandParams*)node->params;
+        if (!p)
+            return -1;
+        return node->type == UOP_RAND_UNIFORM ? cml_cpu_lazy_rand_uniform(out, p->rng)
+                                              : cml_cpu_lazy_rand_normal(out, p->rng);
+    }
     case UOP_RAND_INT: {
         RandIntParams* p = (RandIntParams*)node->params;
-        return p ? cml_cpu_lazy_rand_int(out, p->low, p->high) : -1;
+        return p ? cml_cpu_lazy_rand_int(out, p->low, p->high, p->rng) : -1;
     }
     case UOP_ALLOC:
         return 0;

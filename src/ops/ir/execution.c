@@ -5502,13 +5502,15 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
     }
 
     case UOP_RAND_UNIFORM: {
-        if (cml_cpu_lazy_rand_uniform(out) != 0)
+        RandParams* p = (RandParams*)node->params;
+        if (!p || cml_cpu_lazy_rand_uniform(out, p->rng) != 0)
             return -1;
         break;
     }
 
     case UOP_RAND_NORMAL: {
-        if (cml_cpu_lazy_rand_normal(out) != 0)
+        RandParams* p = (RandParams*)node->params;
+        if (!p || cml_cpu_lazy_rand_normal(out, p->rng) != 0)
             return -1;
         break;
     }
@@ -5535,7 +5537,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         RandIntParams* p = (RandIntParams*)node->params;
         if (!p)
             return -1;
-        if (cml_cpu_lazy_rand_int(out, p->low, p->high) != 0)
+        if (cml_cpu_lazy_rand_int(out, p->low, p->high, p->rng) != 0)
             return -1;
         break;
     }

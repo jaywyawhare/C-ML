@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 #include "core/threefry.h"
+#include "cml.h"
 #include "test_harness.h"
 
 static int test_deterministic(void) {
@@ -131,6 +132,55 @@ static int test_normal_single(void) {
     return fabsf(val) < 10.0f;
 }
 
+/**
+ * Draw two lazy random tensors and realize them in the given order.
+ * @param a_first (bool)
+ * @param a (float*)
+ * @param b (float*)
+ * @param c (float*)
+ * @return (int)
+ */
+static int draw_pair(bool a_first, float* a, float* b, float* c) {
+    int shape[]      = {5};
+    TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .has_dtype = true};
+    cml_rng_set_global_seed(42);
+    Tensor* ta = tensor_rand(shape, 1, &cfg);
+    Tensor* tb = tensor_randn(shape, 1, &cfg);
+    Tensor* tc = tensor_randint(0, 1000, shape, 1, &cfg);
+    if (!ta || !tb || !tc)
+        return 0;
+    Tensor* order[3] = {a_first ? ta : tc, tb, a_first ? tc : ta};
+    for (int i = 0; i < 3; i++)
+        tensor_ensure_executed(order[i]);
+    memcpy(a, tensor_data_ptr(ta), sizeof(float) * 5);
+    memcpy(b, tensor_data_ptr(tb), sizeof(float) * 5);
+    memcpy(c, tensor_data_ptr(tc), sizeof(float) * 5);
+    tensor_free(ta);
+    tensor_free(tb);
+    tensor_free(tc);
+    cml_reset_ir_context();
+    return 1;
+}
+
+static int test_lazy_draw_order_independent(void) {
+    float a1[5], b1[5], c1[5], a2[5], b2[5], c2[5];
+    if (!draw_pair(true, a1, b1, c1) || !draw_pair(false, a2, b2, c2))
+        return 0;
+    return memcmp(a1, a2, sizeof(a1)) == 0 && memcmp(b1, b2, sizeof(b1)) == 0 &&
+           memcmp(c1, c2, sizeof(c1)) == 0 && memcmp(a1, b1, sizeof(a1)) != 0;
+}
+
+static int test_lazy_draw_consumes_at_creation(void) {
+    int shape[]      = {4};
+    TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .has_dtype = true};
+    cml_rng_set_global_seed(7);
+    Tensor* t        = tensor_rand(shape, 1, &cfg);
+    uint64_t counter = cml_rng_get_global()->counter;
+    tensor_free(t);
+    cml_reset_ir_context();
+    return counter == 2;
+}
+
 int main(void) {
     printf("Threefry PRNG Tests\n");
 
@@ -144,6 +194,8 @@ int main(void) {
     TEST(global_state);
     TEST(single_element);
     TEST(normal_single);
+    TEST(lazy_draw_order_independent);
+    TEST(lazy_draw_consumes_at_creation);
 
     return TEST_SUMMARY();
 }

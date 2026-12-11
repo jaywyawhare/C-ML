@@ -83,9 +83,14 @@ void cml_cpu_lazy_store_float_elem(void* base, size_t i, DType dt, float v) {
 int cml_cpu_lazy_fill(Tensor* out, float value) {
     if (!out || !out->data || out->numel == 0)
         return -1;
-    void* p = out->data;
+    if (out->dtype == DTYPE_FLOAT32) {
+        float* p = (float*)out->data;
+        for (size_t i = 0; i < out->numel; i++)
+            p[i] = value;
+        return 0;
+    }
     for (size_t i = 0; i < out->numel; i++)
-        cml_cpu_lazy_store_float_elem(p, i, out->dtype, value);
+        cml_cpu_lazy_store_float_elem(out->data, i, out->dtype, value);
     return 0;
 }
 
@@ -111,20 +116,24 @@ int cml_cpu_lazy_const(Tensor* out, const void* data, size_t data_size) {
 }
 
 /**
- * Fill out with uniform randoms from the library's counter-based RNG.
+ * Fill out from a float generator, writing float32 outputs in place and converting otherwise.
  * @param out (Tensor*)
+ * @param rng (CMLRNGState)
+ * @param gen (void (*)(CMLRNGState*, float*, size_t))
  * @return (int)
  */
-int cml_cpu_lazy_rand_uniform(Tensor* out) {
+static int lazy_rand_floats(Tensor* out, CMLRNGState rng,
+                            void (*gen)(CMLRNGState*, float*, size_t)) {
     if (!out || !out->data)
         return -1;
-    CMLRNGState* rng = cml_rng_get_global();
-    if (!rng)
-        return -1;
+    if (out->dtype == DTYPE_FLOAT32) {
+        gen(&rng, (float*)out->data, out->numel);
+        return 0;
+    }
     float* tmp = (float*)cml_malloc(out->numel * sizeof(float));
     if (!tmp)
         return -1;
-    cml_rng_uniform(rng, tmp, out->numel);
+    gen(&rng, tmp, out->numel);
     for (size_t i = 0; i < out->numel; i++)
         cml_cpu_lazy_store_float_elem(out->data, i, out->dtype, tmp[i]);
     cml_free(tmp);
@@ -132,24 +141,23 @@ int cml_cpu_lazy_rand_uniform(Tensor* out) {
 }
 
 /**
- * Fill `out` with standard-normal samples from the library's global RNG.
+ * Fill out with U(0,1) samples drawn from the RNG state captured at op creation.
  * @param out (Tensor*)
+ * @param rng (CMLRNGState)
  * @return (int)
  */
-int cml_cpu_lazy_rand_normal(Tensor* out) {
-    if (!out || !out->data)
-        return -1;
-    CMLRNGState* rng = cml_rng_get_global();
-    if (!rng)
-        return -1;
-    float* tmp = (float*)cml_malloc(out->numel * sizeof(float));
-    if (!tmp)
-        return -1;
-    cml_rng_normal(rng, tmp, out->numel);
-    for (size_t i = 0; i < out->numel; i++)
-        cml_cpu_lazy_store_float_elem(out->data, i, out->dtype, tmp[i]);
-    cml_free(tmp);
-    return 0;
+int cml_cpu_lazy_rand_uniform(Tensor* out, CMLRNGState rng) {
+    return lazy_rand_floats(out, rng, cml_rng_uniform);
+}
+
+/**
+ * Fill out with N(0,1) samples drawn from the RNG state captured at op creation.
+ * @param out (Tensor*)
+ * @param rng (CMLRNGState)
+ * @return (int)
+ */
+int cml_cpu_lazy_rand_normal(Tensor* out, CMLRNGState rng) {
+    return lazy_rand_floats(out, rng, cml_rng_normal);
 }
 
 /**
@@ -190,19 +198,17 @@ int cml_cpu_lazy_eye(Tensor* out, int n) {
  * @param out (Tensor*)
  * @param low (int)
  * @param high (int)
+ * @param rng (CMLRNGState)
  * @return (int)
  */
-int cml_cpu_lazy_rand_int(Tensor* out, int low, int high) {
+int cml_cpu_lazy_rand_int(Tensor* out, int low, int high, CMLRNGState rng) {
     if (!out || !out->data || high <= low)
-        return -1;
-    CMLRNGState* rng = cml_rng_get_global();
-    if (!rng)
         return -1;
     uint32_t range = (uint32_t)((int64_t)high - (int64_t)low);
     uint32_t* tmp  = (uint32_t*)cml_malloc(out->numel * sizeof(uint32_t));
     if (!tmp)
         return -1;
-    cml_rng_uint32(rng, tmp, out->numel);
+    cml_rng_uint32(&rng, tmp, out->numel);
     for (size_t i = 0; i < out->numel; i++)
         cml_cpu_lazy_store_float_elem(out->data, i, out->dtype,
                                       (float)((int64_t)low + (int64_t)(tmp[i] % range)));

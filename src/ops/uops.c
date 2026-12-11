@@ -1657,6 +1657,7 @@ Tensor* uop_rand_uniform(int* shape, int ndim, DType dtype, DeviceType device) {
         return NULL;
     params->dtype  = dtype;
     params->device = device;
+    params->rng    = cml_rng_reserve(tensor_numel(shape, ndim), 2);
 
     if (cml_ir_add_uop(ir, UOP_RAND_UNIFORM, NULL, 0, params) != 0) {
         cml_free(params);
@@ -1688,6 +1689,7 @@ Tensor* uop_rand_normal(int* shape, int ndim, DType dtype, DeviceType device) {
         return NULL;
     params->dtype  = dtype;
     params->device = device;
+    params->rng    = cml_rng_reserve(tensor_numel(shape, ndim), 2);
 
     if (cml_ir_add_uop(ir, UOP_RAND_NORMAL, NULL, 0, params) != 0) {
         cml_free(params);
@@ -1833,6 +1835,7 @@ Tensor* uop_rand_int(int low, int high, int* shape, int ndim, DType dtype, Devic
     params->high   = high;
     params->dtype  = dtype;
     params->device = device;
+    params->rng    = cml_rng_reserve(tensor_numel(shape, ndim), 4);
 
     if (cml_ir_add_uop(ir, UOP_RAND_INT, NULL, 0, params) != 0) {
         cml_free(params);

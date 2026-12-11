@@ -107,6 +107,10 @@ Tensor* tensor_randn(int* shape, int ndim, const TensorConfig* config);
 
 Fills tensor with samples from a standard normal distribution (mean=0, std=1).
 
+Random tensors are lazy, but each one reserves its slice of the global RNG stream when it is
+created. Values depend only on the seed and the order the tensors were created, never on when
+they execute, so `cml_manual_seed` followed by the same calls always reproduces the same values.
+
 ### Example
 
 ```c

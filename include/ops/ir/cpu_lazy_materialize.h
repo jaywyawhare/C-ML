@@ -2,6 +2,7 @@
 #define CML_CPU_LAZY_MATERIALIZE_H
 
 #include "tensor/tensor.h"
+#include "core/threefry.h"
 #include <stddef.h>
 
 /**
@@ -22,18 +23,20 @@ int cml_cpu_lazy_fill(Tensor* out, float value);
 int cml_cpu_lazy_const(Tensor* out, const void* data, size_t data_size);
 
 /**
- * @brief Uniform random [0,1) per element, cast/stored per `out->dtype`.
+ * Fill out with U(0,1) samples drawn from the RNG state captured at op creation.
  * @param out (Tensor*)
+ * @param rng (CMLRNGState)
  * @return (int)
  */
-int cml_cpu_lazy_rand_uniform(Tensor* out);
+int cml_cpu_lazy_rand_uniform(Tensor* out, CMLRNGState rng);
 
 /**
- * @brief Standard normal per element, stored per `out->dtype`.
+ * Fill out with N(0,1) samples drawn from the RNG state captured at op creation.
  * @param out (Tensor*)
+ * @param rng (CMLRNGState)
  * @return (int)
  */
-int cml_cpu_lazy_rand_normal(Tensor* out);
+int cml_cpu_lazy_rand_normal(Tensor* out, CMLRNGState rng);
 
 /**
  * @brief Arange: out[i] = start + i*step in `out->dtype`.
@@ -57,9 +60,10 @@ int cml_cpu_lazy_eye(Tensor* out, int n);
  * @param out (Tensor*)
  * @param low (int)
  * @param high (int)
+ * @param rng (CMLRNGState)
  * @return (int)
  */
-int cml_cpu_lazy_rand_int(Tensor* out, int low, int high);
+int cml_cpu_lazy_rand_int(Tensor* out, int low, int high, CMLRNGState rng);
 
 /**
  * @brief Store float `v` as dtype `dt` at logical index `i` in a dense row-major buffer.

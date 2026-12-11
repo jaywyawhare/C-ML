@@ -322,8 +322,10 @@ static void test_reset_does_not_materialize_pending_rand(void) {
     cml_reset_ir_context();
 
     cml_manual_seed(1234);
-    Tensor* b = tensor_rand(shape, 1, &cfg);
-    float* bd = b ? (float*)tensor_data_ptr(b) : NULL;
+    Tensor* skipped = tensor_rand(shape, 1, &cfg);
+    Tensor* b       = tensor_rand(shape, 1, &cfg);
+    float* bd       = b ? (float*)tensor_data_ptr(b) : NULL;
+    tensor_free(skipped);
     if (!bd) {
         ok = 0;
     } else {
@@ -340,7 +342,7 @@ static void test_reset_does_not_materialize_pending_rand(void) {
             }
         }
     }
-    CHECK("reset leaves RNG stream untouched by pending rand", ok);
+    CHECK("rand stream position depends on creation, not execution or reset", ok);
 }
 
 static void test_permute_does_not_force_source_execution(void) {
