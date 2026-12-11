@@ -130,8 +130,13 @@ typedef struct {
     int N, K, lda, ldb, ldc, M;
 } AmxSwArgs;
 
-/** Software matmul over row blocks [start, end): each C element sums k ascending from 0.0f. @param
- * data void* @param start size_t @param end size_t @return void */
+/**
+ * Software matmul over row blocks [start, end): each C element sums k ascending from 0.0f.
+ * @param data void*
+ * @param start size_t
+ * @param end size_t
+ * @return void
+ */
 static void amx_sw_rows(void* data, size_t start, size_t end) {
     const AmxSwArgs* g = data;
     float acc[AMX_SW_ROWS][AMX_SW_COLS];

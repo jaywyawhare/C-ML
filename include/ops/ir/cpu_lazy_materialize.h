@@ -53,7 +53,7 @@ int cml_cpu_lazy_arange(Tensor* out, float start, float step);
 int cml_cpu_lazy_eye(Tensor* out, int n);
 
 /**
- * @brief Random integers in [low, high) per element.
+ * Fill out with integers in [low, high) drawn from the RNG state captured at op creation.
  * @param out (Tensor*)
  * @param low (int)
  * @param high (int)

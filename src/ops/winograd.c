@@ -195,12 +195,6 @@ bool winograd_applicable(int kernel_h, int kernel_w, int stride_h, int stride_w,
 }
 
 /**
- * Pick F(2x2,3x3) for small spatial sizes (h<=8 or w<=8), else F(4x4,3x3).
- * @param height (int)
- * @param width (int)
- * @return (WinogradConfig)
- */
-/**
  * Return true when Winograd F(2,3) should beat direct convolution for this shape.
  * @param in_channels (int)
  * @param out_channels (int)
@@ -217,6 +211,12 @@ bool winograd_beneficial(int in_channels, int out_channels, int height, int widt
     return work >= 4096;
 }
 
+/**
+ * Pick F(2x2,3x3) for small spatial sizes (h<=8 or w<=8), else F(4x4,3x3).
+ * @param height (int)
+ * @param width (int)
+ * @return (WinogradConfig)
+ */
 WinogradConfig winograd_select_variant(int height, int width) {
     WinogradConfig cfg;
     cfg.kernel_size = 3;

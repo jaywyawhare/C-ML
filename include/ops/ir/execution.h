@@ -126,8 +126,8 @@ int cml_fuse_elementwise_supported(UOpType t);
 void cml_ir_fuse_set_allow_grad(int on);
 
 /**
- * Fold a single-use elementwise epilogue into its producing matmul; returns the number of matmuls
- * fused.
+ * Fold single-use producers into their consumers: 2-D transposes and bias/activation epilogues
+ * into matmuls, elementwise prologues into single-axis reductions. Returns #folds.
  * @param ir (CMLGraph_t)
  * @return (int)
  */

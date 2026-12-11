@@ -1,8 +1,15 @@
 #include "ops/ir/gpu/cstyle.h"
 #include <stdio.h>
 
-/** Apply a binary expression. @param type UOpType @param a const char* @param b const char* @param
- * out char* @param cap size_t @return int */
+/**
+ * Apply a binary expression.
+ * @param type UOpType
+ * @param a const char*
+ * @param b const char*
+ * @param out char*
+ * @param cap size_t
+ * @return int
+ */
 int cml_cstyle_binary_apply(UOpType type, const char* a, const char* b, char* out, size_t cap) {
     const char* fmt = (const char*)0;
     switch (type) {
@@ -60,8 +67,14 @@ int cml_cstyle_binary_apply(UOpType type, const char* a, const char* b, char* ou
     return (w > 0 && (size_t)w < cap) ? w : 0;
 }
 
-/** Apply a unary expression. @param type UOpType @param a const char* @param out char* @param cap
- * size_t @return int */
+/**
+ * Apply a unary expression.
+ * @param type UOpType
+ * @param a const char*
+ * @param out char*
+ * @param cap size_t
+ * @return int
+ */
 int cml_cstyle_unary_apply(UOpType type, const char* a, char* out, size_t cap) {
     const char* fmt = (const char*)0;
     switch (type) {
@@ -145,8 +158,16 @@ const char* cml_cstyle_unary_expr(UOpType type) {
     return buf[type];
 }
 
-/** Apply a ternary expression. @param type UOpType @param a const char* @param b const char* @param
- * c const char* @param out char* @param cap size_t @return int */
+/**
+ * Apply a ternary expression.
+ * @param type UOpType
+ * @param a const char*
+ * @param b const char*
+ * @param c const char*
+ * @param out char*
+ * @param cap size_t
+ * @return int
+ */
 int cml_cstyle_ternary_apply(UOpType type, const char* a, const char* b, const char* c, char* out,
                              size_t cap) {
     if (type != UOP_WHERE)

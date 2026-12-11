@@ -337,10 +337,6 @@ bool sym_divmod_exact(const SymExpr* expr, int64_t divisor) {
 }
 
 /**
- * Rebuild the expression bottom-up, routing DIV/MOD nodes through sym_floordiv and
- * sym_mod_pos so divisibility rules apply; other ops are reconstructed unchanged.
- */
-/**
  * True if two expressions are structurally identical (vars match by name, as sym_eval binds).
  * @param a (const SymExpr*)
  * @param b (const SymExpr*)
@@ -418,6 +414,11 @@ static SymExpr* try_divmod_recombine(SymExpr* l, SymExpr* r) {
     return NULL;
 }
 
+/**
+ * Rebuild an expression bottom-up, routing DIV/MOD through the divisibility-aware builders.
+ * @param e (SymExpr*)
+ * @return (SymExpr*)
+ */
 SymExpr* sym_simplify_divmod(SymExpr* e) {
     if (!e)
         return NULL;

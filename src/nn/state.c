@@ -363,11 +363,6 @@ int nn_state_dict_lerp(StateDict* dst, const StateDict* src, float alpha) {
     return 0;
 }
 
-/** Create a weight-average tracker seeded with a clone of @p model's current weights.
- * @param model (const Module*)
- * @param decay (float)
- * @return (CMLWeightAvg*)
- */
 /** Clone @p module's current weights into a StateDict that owns its tensors.
  * @param module (const Module*)
  * @return (StateDict*)
@@ -464,6 +459,12 @@ void cml_checkpoint_free(CMLCheckpoint* ckpt) {
     cml_free(ckpt);
 }
 
+/**
+ * Create a weight-average tracker seeded with a clone of the model's current weights.
+ * @param model (const Module*)
+ * @param decay (float)
+ * @return (CMLWeightAvg*)
+ */
 CMLWeightAvg* cml_weight_avg_create(const Module* model, float decay) {
     if (!model)
         return NULL;

@@ -111,9 +111,10 @@ static inline CMLLLaMAModel* build_tiny_model(void) {
 }
 
 /**
- * Realize a model's lazily-materialized random weights with a throwaway forward, so later
- * RNG-seeded sampling isn't desynced by weight materialization drawing from the same global RNG.
+ * Run a throwaway forward so weights are materialized before anything is timed.
  * @param m (CMLLLaMAModel*)
+ * @param prompt (const int*)
+ * @param plen (int)
  * @return (void)
  */
 static inline void warmup_tiny_model(CMLLLaMAModel* m, const int* prompt, int plen) {

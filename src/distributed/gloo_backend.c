@@ -45,14 +45,6 @@ static GlooContext* g_gloo_ctx = NULL;
  */
 static GlooContext* get_gloo_ctx(void* ctx) { return ctx ? (GlooContext*)ctx : g_gloo_ctx; }
 
-/**
- * Send exactly @p len bytes on @p fd, looping over short writes and retrying on
- * EINTR. Returns 0 on success, -1 on error or peer close.
- * @param fd (int)
- * @param buf (const void*)
- * @param len (size_t)
- * @return (int)
- */
 /** Tune a peer socket for all-reduce: disable Nagle (low latency for the ring's small messages)
  * and enlarge the send/recv buffers (high throughput for large tensors over high-latency links).
  * @param fd (int)
@@ -66,6 +58,13 @@ static void set_peer_sockopts(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
 }
 
+/**
+ * Send exactly len bytes, retrying short writes and EINTR; 0 on success, -1 on error.
+ * @param fd (int)
+ * @param buf (const void*)
+ * @param len (size_t)
+ * @return (int)
+ */
 static int send_all(int fd, const void* buf, size_t len) {
     const char* p    = (const char*)buf;
     size_t remaining = len;

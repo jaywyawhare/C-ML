@@ -497,8 +497,7 @@ void module_set_training(Module* module, bool training) {
 bool module_is_training(Module* module) { return module && module->training; }
 
 /**
- * Reset each parameter's gradient: free any existing grad and re-zero it for
- * parameters that require grad.
+ * Set every parameter's gradient to none.
  * @param module (Module*)
  * @return (void)
  */

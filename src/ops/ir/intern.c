@@ -107,17 +107,6 @@ uint64_t cml_intern_hash_node(int op_type, int dtype, struct IRNode** inputs, in
 #include "alloc/cml_allocator.h"
 
 /**
- * Like cml_intern_hash_node but distinguishes leaf tensors by pointer identity.
- * @param op_type (int)
- * @param dtype (int)
- * @param inputs (struct IRNode**)
- * @param raw_inputs (Tensor**)
- * @param num_inputs (int)
- * @param arg_bytes (const void*)
- * @param arg_len (size_t)
- * @return (uint64_t)
- */
-/**
  * Serialize a parameterized op's meaningful params into out for interning;
  * returns bytes written, or 0 if the op is not covered (caller then skips CSE).
  * @param op_type int - UOpType
@@ -196,6 +185,17 @@ size_t cml_node_params_serialize(int op_type, const void* params, unsigned char*
 #undef CAS_PUT
 }
 
+/**
+ * Like cml_intern_hash_node but distinguishes leaf tensors by pointer identity.
+ * @param op_type (int)
+ * @param dtype (int)
+ * @param inputs (struct IRNode**)
+ * @param raw_inputs (Tensor**)
+ * @param num_inputs (int)
+ * @param arg_bytes (const void*)
+ * @param arg_len (size_t)
+ * @return (uint64_t)
+ */
 uint64_t cml_intern_hash_node_ex(int op_type, int dtype, struct IRNode** inputs,
                                  Tensor** raw_inputs, int num_inputs, const void* arg_bytes,
                                  size_t arg_len) {

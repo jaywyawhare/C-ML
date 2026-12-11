@@ -259,7 +259,11 @@ static void aot_emit_reduce(FILE* cf, const char* name, const char* O, const cha
     fprintf(cf, "      }\n");
 }
 
-/** Return a native buffer type. @param dtype DType @return const char* */
+/**
+ * Return a native buffer type.
+ * @param dtype DType
+ * @return const char*
+ */
 static const char* aot_dtype_name(DType dtype) {
     switch (dtype) {
     case DTYPE_FLOAT32:
@@ -296,8 +300,11 @@ static const char* aot_dtype_name(DType dtype) {
     }
 }
 
-/** Return the dtype_convert.h widening function for a packed float dtype. @param dtype DType
- * @return const char* */
+/**
+ * Return the dtype_convert.h widening function for a packed float dtype.
+ * @param dtype DType
+ * @return const char*
+ */
 static const char* aot_dtype_widen(DType dtype) {
     switch (dtype) {
     case DTYPE_FLOAT16:
@@ -317,8 +324,11 @@ static const char* aot_dtype_widen(DType dtype) {
     }
 }
 
-/** Return the dtype_convert.h narrowing function for a packed float dtype. @param dtype DType
- * @return const char* */
+/**
+ * Return the dtype_convert.h narrowing function for a packed float dtype.
+ * @param dtype DType
+ * @return const char*
+ */
 static const char* aot_dtype_narrow(DType dtype) {
     switch (dtype) {
     case DTYPE_FLOAT16:
@@ -338,8 +348,13 @@ static const char* aot_dtype_narrow(DType dtype) {
     }
 }
 
-/** Check fused inputs against an output: supported dtypes, no self-input, only exact elementwise
- * aliasing. @param node struct IRNode* @param output Tensor* @return bool */
+/**
+ * Check fused inputs against an output: supported dtypes, no self-input, only exact elementwise
+ * aliasing.
+ * @param node struct IRNode*
+ * @param output Tensor*
+ * @return bool
+ */
 static bool aot_fused_operands_ok(struct IRNode* node, Tensor* output) {
     FusedElementwiseParams* fp = node->params;
     for (int k = 0; k < node->num_inputs; k++) {
@@ -360,9 +375,15 @@ static bool aot_fused_operands_ok(struct IRNode* node, Tensor* output) {
     return true;
 }
 
-/** Emit a fused elementwise loop; index maps are baked when index_base < 0, else read from
- * inputs[index_base..]. @param cf FILE* @param map AotBufMap* @param node struct IRNode* @param
- * index_base int @return bool */
+/**
+ * Emit a fused elementwise loop; index maps are baked when index_base < 0, else read from
+ * inputs[index_base..].
+ * @param cf FILE*
+ * @param map AotBufMap*
+ * @param node struct IRNode*
+ * @param index_base int
+ * @return bool
+ */
 static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int index_base) {
     FusedElementwiseParams* fp = node ? node->params : NULL;
     if (!node || node->type != UOP_FUSED_ELEMENTWISE || !node->output ||
@@ -500,8 +521,14 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
 #endif
 
 #ifdef CML_HAS_LLVM_BACKEND
-/** Write the complete C source for a graph to cf. @param cf FILE* @param ir CMLGraph_t @param opts
- * const AOTCompileOptions* @param func_name const char* @return bool */
+/**
+ * Write the complete C source for a graph to cf.
+ * @param cf FILE*
+ * @param ir CMLGraph_t
+ * @param opts const AOTCompileOptions*
+ * @param func_name const char*
+ * @return bool
+ */
 static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* opts,
                             const char* func_name) {
     AotBufMap map = {0};
@@ -1522,8 +1549,13 @@ typedef struct {
     int n;
 } AotFusedLaunch;
 
-/** Run a fused kernel over output elements [start, end). @param data void* @param start size_t
- * @param end size_t @return void */
+/**
+ * Run a fused kernel over output elements [start, end).
+ * @param data void*
+ * @param start size_t
+ * @param end size_t
+ * @return void
+ */
 static void aot_fused_chunk(void* data, size_t start, size_t end) {
     AotFusedLaunch* L  = data;
     AotMemRef out      = L->out;
@@ -1538,14 +1570,25 @@ static void aot_fused_chunk(void* data, size_t start, size_t end) {
 static CMLKernelCache* g_aot_cache;
 static pthread_mutex_t g_aot_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/** Release a cached model. @param model void* @return void */
+/**
+ * Release a cached model.
+ * @param model void*
+ * @return void
+ */
 static void aot_kernel_free(void* model) { cml_aot_free(model); }
 
-/** Release cached compiled models at exit. @return void */
+/**
+ * Release cached compiled models at exit.
+ * @return void
+ */
 static void aot_cache_free(void) { cml_kernel_cache_free(g_aot_cache); }
 #endif
 
-/** Compile fusion. @param node struct IRNode* @return CMLAOTModel* */
+/**
+ * Compile fusion.
+ * @param node struct IRNode*
+ * @return CMLAOTModel*
+ */
 CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
 #ifdef CML_HAS_LLVM_BACKEND
     if (!node || node->type != UOP_FUSED_ELEMENTWISE || !node->output)
@@ -1612,8 +1655,13 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
 #endif
 }
 
-/** Run a compiled fused kernel with distinct inputs; 1 when buffers no longer allow it. @param
- * model CMLAOTModel* @param node struct IRNode* @param output Tensor* @return int */
+/**
+ * Run a compiled fused kernel with distinct inputs; 1 when buffers no longer allow it.
+ * @param model CMLAOTModel*
+ * @param node struct IRNode*
+ * @param output Tensor*
+ * @return int
+ */
 int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* output) {
 #ifdef CML_HAS_LLVM_BACKEND
     if (!model || !model->forward_fn || !node || !output || node->num_inputs <= 0 ||

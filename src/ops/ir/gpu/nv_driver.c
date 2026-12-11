@@ -705,7 +705,11 @@ static void nv_push_invalidate_caches(CMLNVPushbuf* pb) {
 
 #endif
 
-/** PTX ISA version that first supports .target sm_<sm>. @param sm int @return const char* */
+/**
+ * PTX ISA version that first supports .target sm_<sm>.
+ * @param sm int
+ * @return const char*
+ */
 static const char* nv_ptx_isa_for_sm(int sm) {
     return sm >= 120   ? "8.7"
            : sm >= 100 ? "8.6"
@@ -1820,8 +1824,12 @@ static int nv_exec_launch(CMLNVDriver* drv, CMLNVKernel* kernel, uint32_t grid[3
     return cml_nv_kernel_launch(drv, kernel, grid, block, kargs, num_args);
 }
 
-/** True when t is a dense, offset-free float32 tensor with host data and numel elements. @param t
- * const Tensor* @param numel size_t @return bool */
+/**
+ * True when t is a dense, offset-free float32 tensor with host data and numel elements.
+ * @param t const Tensor*
+ * @param numel size_t
+ * @return bool
+ */
 static bool nv_dense_f32(const Tensor* t, size_t numel) {
     return t && t->data && t->dtype == DTYPE_FLOAT32 && t->is_contiguous &&
            t->storage_offset == 0 && t->numel == numel;

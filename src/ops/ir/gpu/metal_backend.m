@@ -665,7 +665,11 @@ static CMLMetalBufferEntry* mtl_find_cached_input(CMLMetalBackend* b,
     return NULL;
 }
 
-/** Release one cache entry not in use by the current graph run. @param b CMLMetalBackend* @return bool */
+/**
+ * Release one cache entry not in use by the current graph run.
+ * @param b CMLMetalBackend*
+ * @return bool
+ */
 static bool mtl_evict_one(CMLMetalBackend* b) {
     for (int i = 0; i < b->buffer_count; i++) {
         if (!b->buffers[i].valid) {

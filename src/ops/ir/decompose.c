@@ -3083,13 +3083,6 @@ static int decompose_conv_transpose3d(CMLGraph_t ir, struct IRNode* node) {
     return 0;
 }
 
-/**
- * Run the decomposition pass from `start` to a fixpoint, repeatedly lowering
- * composite ops to primitives (since some rules emit further composites).
- * @param ir (CMLGraph_t)
- * @param start (struct IRNode*)
- * @return (int)
- */
 typedef int (*CMLDecomposeFn)(CMLGraph_t ir, struct IRNode* node);
 typedef bool (*CMLLowerGuardFn)(const struct IRNode* node);
 
@@ -3256,6 +3249,12 @@ static CMLDecomposeFn lower_pm_match(CMLGraph_t ir, struct IRNode* node) {
     return NULL;
 }
 
+/**
+ * Lower composite ops from start to a fixpoint, since some rules emit further composites.
+ * @param ir (CMLGraph_t)
+ * @param start (struct IRNode*)
+ * @return (int)
+ */
 static int decompose_scan(CMLGraph_t ir, struct IRNode* start) {
     LOG_DEBUG("Running IR decomposition pass");
     lower_pm_build();

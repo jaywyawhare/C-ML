@@ -873,8 +873,8 @@ static void fast_broadcast_f32(float* out, const float* in, Tensor* inp, Tensor*
 }
 
 /**
- * Broadcast pattern detection for 2D binary ops.
- * Returns: 0=use generic, 1=[R,C]op[1,C] (row broadcast), 2=[R,C]op[R,1] (col broadcast)
+ * Classify a binary op's broadcast: 1 = b repeats per row, 3 = a repeats per row, 2 = 2-D [R,C]
+ * op [R,1], 0 = generic.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @param out (Tensor*)
@@ -1623,6 +1623,7 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
  * @param i0 (size_t)
  * @param bs (int)
  * @param splat (float*)
+ * @param in_index (int64_t* const*)
  * @return (const float*)
  */
 static inline const float* fused_operand_block(int ref, const float* const* ind,
@@ -2693,11 +2694,6 @@ static float* unview_output(Tensor* out, const float* in_data) {
 }
 
 /**
- * Execute one IR node on the CPU interpreter by dispatching on node->type.
- * @param node (struct IRNode*)
- * @return (int)
- */
-/**
  * @brief Report whether a uop is a pure movement op.
  * @param type int
  * @return int
@@ -2884,6 +2880,11 @@ static int try_binary_act(struct IRNode* node, Tensor* out, float* out_data, con
 static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float* in1_data,
                         float* in2_data, size_t in1_numel, size_t in2_numel);
 
+/**
+ * Execute one IR node on the CPU interpreter by dispatching on node->type.
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
 int cpu_execute_node(struct IRNode* node) {
     if (!node || !node->output) {
         return -1;
@@ -6472,8 +6473,11 @@ static bool exec_output_nonfinite(struct IRNode* node, int* first_error) {
     return false;
 }
 
-/** Run lowered steps, reporting the first failing step. @param prog const CMLExecProgram* @return
- * int */
+/**
+ * Run lowered steps, reporting the first failing step.
+ * @param prog const CMLExecProgram*
+ * @return int
+ */
 static int cml_run_program(const CMLExecProgram* prog) {
     int first_error     = 0;
     const int debug     = cml_flag(CML_FLAG_DEBUG);

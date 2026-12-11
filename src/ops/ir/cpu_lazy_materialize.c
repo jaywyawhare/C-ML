@@ -186,7 +186,7 @@ int cml_cpu_lazy_eye(Tensor* out, int n) {
 }
 
 /**
- * Fill `out` with uniform random integers in [low, high) from the global RNG.
+ * Fill out with integers in [low, high) drawn from the RNG state captured at op creation.
  * @param out (Tensor*)
  * @param low (int)
  * @param high (int)

@@ -767,7 +767,9 @@ static int fuse_matmul_epilogue_once(CMLGraph_t ir) {
 }
 
 /**
- * Fold bias+activation epilogues into plain matmuls until fixpoint; returns #matmuls fused.
+ * Fold single-use producers into their consumers until fixpoint: 2-D transposes and
+ * bias/activation epilogues into matmuls, elementwise prologues into single-axis reductions.
+ * Returns #folds.
  * @param ir (CMLGraph_t)
  * @return (int)
  */

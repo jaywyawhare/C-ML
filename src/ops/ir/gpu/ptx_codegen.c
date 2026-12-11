@@ -1185,8 +1185,12 @@ char* cml_ptx_gen_conv2d(CMLPTXCodegen* cg, const char* kernel_name) {
     return src;
 }
 
-/** True when t is a dense, offset-free float32 tensor with host data and numel elements. @param t
- * Tensor* @param numel size_t @return bool */
+/**
+ * True when t is a dense, offset-free float32 tensor with host data and numel elements.
+ * @param t Tensor*
+ * @param numel size_t
+ * @return bool
+ */
 static bool ptx_dense_f32(const Tensor* t, size_t numel) {
     return t && t->data && t->dtype == DTYPE_FLOAT32 && t->is_contiguous &&
            t->storage_offset == 0 && t->numel == numel && numel > 0 && numel <= INT32_MAX;

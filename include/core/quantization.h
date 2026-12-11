@@ -63,11 +63,17 @@ int cml_qmatmul_affine_int8(const float* x, const int8_t* w, float scale, int32_
  * @return (Tensor*)
  */
 Tensor* cml_quantize_weight_int4(Tensor* weight);
+
+/**
+ * Quantize a weight to blockwise NF4 in ->quant_data for the fused 4-bit matmul.
+ * @param weight (Tensor*)
+ * @param block_size (int)
+ * @return (Tensor*)
+ */
 Tensor* cml_quantize_weight_nf4(Tensor* weight, int block_size);
 
 /**
- * y[M,N] = scale * ( x[M,K] @ unpack(w_packed)[K,N] - zero_point * rowsum(x) )
- * with signed 4-bit w.  Returns 0 on success, -1 on bad args.
+ * Compute y = scale * (x @ unpack_int4(w_packed) - zero_point * rowsum(x)); 0 on success.
  * @param x (const float*)
  * @param w_packed (const uint8_t*)
  * @param scale (float)
@@ -100,8 +106,7 @@ int cml_qmatmul_nf4(const float* x, const uint8_t* w_packed, const float* scales
 extern const float CML_NF4_TABLE[16];
 
 /**
- * Each uint8 stores two NF4 values (high nibble + low nibble).
- * Block size determines granularity of scale factors.
+ * Pack a tensor into NF4 nibble pairs with one absmax scale per block.
  * @param tensor (Tensor*)
  * @param block_size (int)
  * @param out_scales (float**)
@@ -110,6 +115,15 @@ extern const float CML_NF4_TABLE[16];
  */
 Tensor* cml_quantize_nf4(Tensor* tensor, int block_size, float** out_scales, int* out_num_scales);
 
+/**
+ * Unpack an NF4 tensor back to float32 using its block scales.
+ * @param nf4_tensor (Tensor*)
+ * @param scales (const float*)
+ * @param num_scales (int)
+ * @param block_size (int)
+ * @param original_numel (size_t)
+ * @return (Tensor*)
+ */
 Tensor* cml_dequantize_nf4(Tensor* nf4_tensor, const float* scales, int num_scales, int block_size,
                            size_t original_numel);
 

@@ -674,6 +674,8 @@ CMLFlashAttentionConfig cml_flash_attention_default_config(void) {
  * @param scale (float)
  * @param causal (bool)
  * @param window_size (int)
+ * @param num_sink (int)
+ * @param alibi_slope (float)
  * @return (void)
  */
 void cml_flash_attention_fold_tile(float* row_max, float* row_sum, float* acc, float* scores,

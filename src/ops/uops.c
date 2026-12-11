@@ -2029,8 +2029,6 @@ Tensor* uop_gelu(Tensor* x) {
     return uop_mul(x, scaled);
 }
 
-/** Numerically-stable softmax along `dim`, composed from max/exp/sum uops; the reduced
- *  max and sum are broadcast back via explicit EXPAND so the VJP is exact. */
 /**
  * Fused softmax over the last dim: y = exp(x-max)/sum(exp(x-max)) per row.
  * @param x (Tensor*)
@@ -2150,6 +2148,12 @@ Tensor* uop_log_softmax_bwd(Tensor* grad_y, Tensor* y) {
     return tensor_from_ir_node(node, ir);
 }
 
+/**
+ * Numerically stable softmax along dim, composed from max/exp/sum uops.
+ * @param x (Tensor*)
+ * @param dim (int)
+ * @return (Tensor*)
+ */
 Tensor* uop_softmax(Tensor* x, int dim) {
     if (!x) {
         CML_ERR_NULL("NULL tensor input to uop_softmax");
@@ -4303,8 +4307,6 @@ Tensor* uop_pad_replicate(Tensor* a, int* pad_widths, int num_dims) {
     return uop_pad_impl(a, pad_widths, num_dims, PAD_REPLICATE, 0.0f);
 }
 
-/** Scaled dot-product attention softmax(q k^T / sqrt(d_k) + mask + bias) v, composed from
- *  primitive uops; `mask` and `attn_bias` are optional additive terms. */
 /**
  * Fused scaled-dot-product attention (UOP_SDPA). q,k,v are [B,H,S,D].
  * @param q (Tensor*)
@@ -4362,6 +4364,15 @@ Tensor* uop_sdpa(Tensor* q, Tensor* k, Tensor* v, Tensor* mask, Tensor* bias, fl
     return tensor_from_ir_node(node, ir);
 }
 
+/**
+ * Scaled dot-product attention composed from primitive uops with optional additive mask and bias.
+ * @param q (Tensor*)
+ * @param k (Tensor*)
+ * @param v (Tensor*)
+ * @param mask (Tensor*)
+ * @param attn_bias (Tensor*)
+ * @return (Tensor*)
+ */
 Tensor* uop_scaled_dot_product_attention_bias(Tensor* q, Tensor* k, Tensor* v, Tensor* mask,
                                               Tensor* attn_bias) {
     if (!q || !k || !v)

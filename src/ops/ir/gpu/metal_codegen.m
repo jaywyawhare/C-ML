@@ -523,7 +523,14 @@ static NodeBufEntry* find_gpu(LiveSet* l, Tensor* t) {
     return NULL;
 }
 
-/** Record or replace the GPU buffer bound to a tensor. @param l LiveSet* @param t Tensor* @param gpu_buf void* @param dirty bool @return bool */
+/**
+ * Record or replace the GPU buffer bound to a tensor.
+ * @param l LiveSet*
+ * @param t Tensor*
+ * @param gpu_buf void*
+ * @param dirty bool
+ * @return bool
+ */
 static bool live_put(LiveSet* l, Tensor* t, void* gpu_buf, bool dirty) {
     NodeBufEntry* e = find_gpu(l, t);
     if (!e) {
@@ -570,7 +577,13 @@ static int download_tensor(CMLMetalBackend* b, Tensor* t, NodeBufEntry* e) {
     return 0;
 }
 
-/** Copy GPU-produced inputs of a node back to host memory before CPU execution. @param b CMLMetalBackend* @param node IRNode* @param live LiveSet* @return void */
+/**
+ * Copy GPU-produced inputs of a node back to host memory before CPU execution.
+ * @param b CMLMetalBackend*
+ * @param node IRNode*
+ * @param live LiveSet*
+ * @return void
+ */
 static void sync_inputs_to_host(CMLMetalBackend* b, struct IRNode* node, LiveSet* live) {
     for (int i = 0; i < node->num_inputs; i++) {
         Tensor* inp = node->inputs[i];
@@ -580,13 +593,23 @@ static void sync_inputs_to_host(CMLMetalBackend* b, struct IRNode* node, LiveSet
     }
 }
 
-/** True if a tensor can be bound as a dense float32 Metal buffer. @param t Tensor* @return bool */
+/**
+ * True if a tensor can be bound as a dense float32 Metal buffer.
+ * @param t Tensor*
+ * @return bool
+ */
 static bool mtl_tensor_ok(Tensor* t) {
     return t && t->dtype == DTYPE_FLOAT32 && t->quant_type == CML_QUANT_NONE &&
            t->is_contiguous && t->storage_offset == 0;
 }
 
-/** True if another node in the graph reads tensor t. @param graph CMLGraph_t @param t Tensor* @param except IRNode* @return bool */
+/**
+ * True if another node in the graph reads tensor t.
+ * @param graph CMLGraph_t
+ * @param t Tensor*
+ * @param except IRNode*
+ * @return bool
+ */
 static bool mtl_used_elsewhere(CMLGraph_t graph, Tensor* t, struct IRNode* except) {
     for (struct IRNode* n = graph->head; n; n = n->next) {
         if (n == except) continue;
@@ -688,7 +711,11 @@ static bool is_full_reduce(UOpType type) {
            type == UOP_MIN_REDUCE || type == UOP_PROD;
 }
 
-/** True if the Metal kernels support this node's operands and shapes. @param node IRNode* @return bool */
+/**
+ * True if the Metal kernels support this node's operands and shapes.
+ * @param node IRNode*
+ * @return bool
+ */
 static bool mtl_node_eligible(struct IRNode* node) {
     Tensor* out = node->output;
     if (out->dtype != DTYPE_FLOAT32 || node->num_inputs > 8) return false;

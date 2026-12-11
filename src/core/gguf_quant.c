@@ -75,9 +75,6 @@ static void dequantize_q8_0(const void* src, float* dst, size_t num_blocks) {
 }
 
 /**
- * Q4_K: 256-element super-blocks of 4-bit quants with packed 6-bit sub-block scales and mins.
- */
-/**
  * Unpack the 12-byte packed 6-bit sub-block scales and mins used by K-quants.
  * @param sc_raw (const uint8_t*)
  * @param sc (uint8_t*)

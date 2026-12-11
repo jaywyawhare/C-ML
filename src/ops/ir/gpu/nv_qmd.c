@@ -292,8 +292,13 @@ typedef struct {
 #define EIATTR_SMEM_SIZE 0x0F
 #define EIATTR_BAR_COUNT 0x1F
 
-/** True when [off, off+len) lies inside a buffer of `size` bytes, without overflow. @param off
- * uint64_t @param len uint64_t @param size size_t @return bool */
+/**
+ * True when [off, off+len) lies inside a buffer of `size` bytes, without overflow.
+ * @param off uint64_t
+ * @param len uint64_t
+ * @param size size_t
+ * @return bool
+ */
 static bool elf_range_ok(uint64_t off, uint64_t len, size_t size) {
     return off <= (uint64_t)size && len <= (uint64_t)size - off;
 }
@@ -329,6 +334,7 @@ static const char* elf_get_shstrtab(const uint8_t* data, size_t size, const Elf6
  * @param size (size_t)
  * @param ehdr (const Elf64_Ehdr_t*)
  * @param shstrtab (const char*)
+ * @param strtab_size (uint64_t)
  * @param name (const char*)
  * @return (const Elf64_Shdr_t*)
  */

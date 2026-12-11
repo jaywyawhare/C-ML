@@ -114,7 +114,6 @@ static const char VIZ_HTML_POST[] =
     "});\n"
     "</script></body></html>\n";
 
-/** Short human-readable name for a dtype, used in the JSON node payload. */
 /**
  * Group an op into a coarse class (elemwise/reduce/movement/matmul) for coloring.
  * @param op (UOpType)

@@ -102,16 +102,16 @@ typedef struct Tensor {
 
 size_t cml_dtype_size(DType dtype);
 /**
- * Stable first-use sequence id of a tensor, assigned on first call.
- * @param t (Tensor*)
- * @return (uint64_t)
- */
-/**
  * Allocate a zeroed Tensor struct stamped with its creation-order uid.
  * @return (Tensor*)
  */
 Tensor* tensor_struct_new(void);
 
+/**
+ * Stable first-use sequence id of a tensor, assigned on first call.
+ * @param t (Tensor*)
+ * @return (uint64_t)
+ */
 uint64_t cml_tensor_uid(Tensor* t);
 /**
  * Human-readable dtype name (e.g. "float32"); "unknown" if unrecognized.
