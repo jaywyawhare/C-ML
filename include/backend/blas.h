@@ -55,10 +55,6 @@ typedef struct CMLBlasContext {
     int max_threads;
     int cur_threads;
 
-    float* pack_a_buf;
-    size_t pack_a_size;
-    float* pack_b_buf;
-    size_t pack_b_size;
 } CMLBlasContext;
 
 bool cml_blas_available(void);

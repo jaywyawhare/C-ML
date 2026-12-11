@@ -88,4 +88,3 @@ graph between models. Training parity against PyTorch is pinned by
 | `CML_THREADS=n` | worker threads for elementwise kernels (default: all cores; `1` disables) |
 | `CML_STRICT_GRAD=1` | fail loudly when an op has no gradient rule |
 | `BACKEND=opencl/vulkan/...` | force an execution backend |
-| `CML_AUTOTUNE=1` | auto-tune GEMM tile sizes (cached in ~/.cml) |
