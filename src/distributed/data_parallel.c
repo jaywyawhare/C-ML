@@ -242,7 +242,7 @@ static bool ddp_alias_grad_to_slot(Tensor* g, float* slot, size_t numel) {
         return false;
     if (g->buffer_handle)
         return false;
-    if (g->device != DEVICE_CPU && g->device != DEVICE_AUTO)
+    if (!device_is_host(g->device))
         return false;
 
     if (tensor_realize(g) != 0 || !g->data)

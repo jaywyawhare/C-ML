@@ -53,6 +53,13 @@ bool device_rocm_available(void);
 int device_rocm_get_count(void);
 
 /**
+ * Whether memory allocated for a device is plain host memory the CPU can read.
+ * @param device DeviceType - device the data was allocated for
+ * @return bool - true for CPU, AUTO, Metal, SimGPU and unavailable CUDA/ROCm
+ */
+bool device_is_host(DeviceType device);
+
+/**
  * If DEVICE_AUTO is set, returns the best available device
  * @return (DeviceType)
  */

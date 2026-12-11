@@ -609,8 +609,7 @@ static void dist_accumulate(void** parameters, int num_parameters, bool want_gra
             continue;
 
         Tensor* t = want_grad ? tensor_get_grad(param->tensor) : param->tensor;
-        if (!t || t->quant_type != CML_QUANT_NONE ||
-            (t->device != DEVICE_CPU && t->device != DEVICE_AUTO))
+        if (!t || t->quant_type != CML_QUANT_NONE || !device_is_host(t->device))
             continue;
 
         const void* data = tensor_data_ptr(t);

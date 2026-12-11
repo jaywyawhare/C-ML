@@ -1142,6 +1142,30 @@ static int test_gguf_serialization(void) {
     }
 }
 
+/**
+ * A tensor on a device whose memory is host memory (Metal) serializes like a CPU one.
+ * @return int - 1 on pass
+ */
+static int test_gguf_host_device_tensor(void) {
+    const char* path         = "/tmp/test_cml_metal.gguf";
+    const TensorConfig metal = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_METAL, .has_dtype = true, .has_device = true};
+    int shape[]    = {2, 2};
+    float data[]   = {1, 2, 3, 4};
+    Tensor* t      = tensor_from_data(data, shape, 2, &metal);
+    GGUFContext* w = gguf_open_write(path);
+    int ok         = t && t->device == DEVICE_METAL && w && gguf_write_tensor(w, "m", t) == 0;
+    gguf_close(w);
+    tensor_free(t);
+    GGUFContext* r = ok ? gguf_open_read(path) : NULL;
+    Tensor* back   = r ? gguf_read_tensor(r, "m") : NULL;
+    ok             = ok && back && APPROX(tensor_get_float(back, 3), 4.0f);
+    tensor_free(back);
+    gguf_close(r);
+    remove(path);
+    return ok && device_is_host(DEVICE_METAL) && !device_is_host(DEVICE_OPENCL);
+}
+
 static int test_safetensors_serialization(void) {
     const char* path = "/tmp/test_cml.safetensors";
 
@@ -1400,6 +1424,7 @@ int main(void) {
     TEST(transformer_decoder_layer);
     TEST(transformer_decoder);
     TEST(gguf_serialization);
+    TEST(gguf_host_device_tensor);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);
     TEST(safetensors_rejects_malformed);

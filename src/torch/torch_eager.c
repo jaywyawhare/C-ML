@@ -101,7 +101,7 @@ int torch_realize(Tensor* t) {
  * @return (bool)
  */
 static inline bool eager_cpu_f32(const Tensor* t) {
-    return t && t->dtype == DTYPE_FLOAT32 && (t->device == DEVICE_CPU || t->device == DEVICE_AUTO);
+    return t && t->dtype == DTYPE_FLOAT32 && device_is_host(t->device);
 }
 
 /**

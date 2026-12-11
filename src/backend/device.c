@@ -283,6 +283,24 @@ bool device_metal_available(void) { return g_metal_available; }
 bool device_rocm_available(void) { return g_rocm_available; }
 
 /**
+ * Whether memory allocated for a device is plain host memory the CPU can read.
+ * @param device DeviceType - device the data was allocated for
+ * @return bool - true for CPU, AUTO, Metal, SimGPU and unavailable CUDA/ROCm
+ */
+bool device_is_host(DeviceType device) {
+    switch (device) {
+    case DEVICE_CUDA:
+        return !g_cuda_available;
+    case DEVICE_ROCM:
+        return !g_rocm_available;
+    case DEVICE_OPENCL:
+        return false;
+    default:
+        return true;
+    }
+}
+
+/**
  * Number of ROCm devices (1 when available, else 0).
  * @return (int)
  */

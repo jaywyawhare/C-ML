@@ -318,8 +318,8 @@ static bool emit_initializer(ExportCtx* c, Tensor* t, const char* name) {
         ctx_error(c, "unsupported dtype %d for initializer", (int)t->dtype);
         return false;
     }
-    if (t->ndim > 8 || t->device != DEVICE_CPU) {
-        ctx_error(c, "initializer '%s' must be a CPU tensor of rank <= 8", name);
+    if (t->ndim > 8 || !device_is_host(t->device)) {
+        ctx_error(c, "initializer '%s' must be a host tensor of rank <= 8", name);
         return false;
     }
     Tensor* src = (t->is_contiguous || t->numel == 0) ? t : tensor_contiguous(t);

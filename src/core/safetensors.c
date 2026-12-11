@@ -596,7 +596,7 @@ int safetensors_write_tensor(SafeTensorsContext* ctx, const char* name, Tensor* 
     char* name_copy  = NULL;
     char* dtype_copy = NULL;
     size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);
-    if (!src->data || src->device != DEVICE_CPU)
+    if (!src->data || !device_is_host(src->device))
         goto fail;
 
     while (ctx->write_data_size + data_size > ctx->write_data_cap) {

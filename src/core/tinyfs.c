@@ -58,7 +58,7 @@ int cml_tinyfs_store(CMLTinyFS* fs, const char* name, Tensor* tensor) {
         return -1;
 
     if (tensor->ndim <= 0 || tensor->ndim > 8 || tensor_ensure_executed(tensor) != 0 ||
-        !tensor->data || tensor->device != DEVICE_CPU || !tensor->is_contiguous)
+        !tensor->data || !device_is_host(tensor->device) || !tensor->is_contiguous)
         return -1;
     size_t data_size = 0;
     if (!tensor_nbytes_checked(tensor->numel, tensor->dtype, &data_size))

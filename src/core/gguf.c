@@ -840,7 +840,8 @@ int gguf_write_tensor(GGUFContext* ctx, const char* name, Tensor* tensor) {
     if (!src)
         return -1;
     tensor_ensure_executed(src);
-    if (!src->data || src->device != DEVICE_CPU) {
+    if (!src->data || !device_is_host(src->device)) {
+        LOG_ERROR("gguf_write_tensor: '%s' has no host data", name);
         if (src != tensor)
             tensor_free(src);
         return -1;

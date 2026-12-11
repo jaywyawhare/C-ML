@@ -124,11 +124,11 @@ static float* optim_param_buffers(ParameterGroup* group, int i, float** grad_dat
         return NULL;
 
     if (param->tensor->dtype != DTYPE_FLOAT32 || grad->dtype != DTYPE_FLOAT32 ||
-        param->tensor->device != DEVICE_CPU || grad->device != DEVICE_CPU) {
+        !device_is_host(param->tensor->device) || !device_is_host(grad->device)) {
         static bool warned = false;
         if (!warned) {
             warned = true;
-            LOG_ERROR("Optimizer step: this optimizer only updates float32 CPU parameters; "
+            LOG_ERROR("Optimizer step: this optimizer only updates float32 host parameters; "
                       "skipping '%s' (dtype %d, device %d)",
                       param->name ? param->name : "unnamed", (int)param->tensor->dtype,
                       (int)param->tensor->device);
