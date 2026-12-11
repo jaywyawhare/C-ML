@@ -2049,11 +2049,12 @@ int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* 
                 if (already)
                     continue;
                 if (seen_cnt == seen_cap) {
-                    seen_cap    = seen_cap ? seen_cap * 2 : 16;
-                    Tensor** ns = realloc(seen, (size_t)seen_cap * sizeof(Tensor*));
+                    int ncap    = seen_cap ? seen_cap * 2 : 16;
+                    Tensor** ns = realloc(seen, (size_t)ncap * sizeof(Tensor*));
                     if (!ns)
                         break;
-                    seen = ns;
+                    seen     = ns;
+                    seen_cap = ncap;
                 }
                 seen[seen_cnt++] = in;
                 num_inputs++;
