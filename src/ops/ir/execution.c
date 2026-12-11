@@ -3096,12 +3096,16 @@ int cpu_execute_node(struct IRNode* node) {
 
     for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
         Tensor* inp = node->inputs[_i];
-        if (inp && !inp->data && !inp->quant_data && !inp->ir_node) {
-            if (inp->numel > 0) {
-                size_t sz      = inp->numel * cml_dtype_size(inp->dtype);
-                inp->data      = cml_calloc(1, sz);
-                inp->owns_data = true;
+        if (inp && !inp->data && !inp->quant_data && !inp->ir_node && inp->numel > 0) {
+            if (inp->ir_context) {
+                LOG_ERROR("input was fused into its consumer; tensor_pin it before execution to "
+                          "reuse it");
+                return -1;
             }
+            inp->data = cml_calloc(1, inp->numel * cml_dtype_size(inp->dtype));
+            if (!inp->data)
+                return -1;
+            inp->owns_data = true;
         }
     }
 

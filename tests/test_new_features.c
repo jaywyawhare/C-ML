@@ -13,6 +13,7 @@
 #include "core/safetensors.h"
 #include "core/serialization.h"
 #include "core/npy_io.h"
+#include "cml.h"
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
@@ -1281,6 +1282,32 @@ static int test_grouped_winograd_conv(void) {
     return ok;
 }
 
+/**
+ * Reusing an intermediate that was fused away fails loudly instead of reading zeros.
+ * @return int - 1 on pass
+ */
+static int test_fused_away_input_errors(void) {
+    int s[]    = {4};
+    float a[4] = {1, 2, 3, 4}, b[4] = {2, 2, 2, 2};
+    Tensor* A  = tensor_from_data(a, s, 1, &cpu_f32);
+    Tensor* B  = tensor_from_data(b, s, 1, &cpu_f32);
+    Tensor* c  = tensor_mul(A, B);
+    Tensor* o1 = tensor_full(s, 1, &cpu_f32, 1.0f);
+    Tensor* d  = tensor_add(c, o1);
+    int ok     = APPROX(tensor_get_float(d, 0), 3.0f);
+    Tensor* o2 = tensor_full(s, 1, &cpu_f32, 2.0f);
+    Tensor* e  = tensor_mul(c, o2);
+    ok         = ok && (c->data || tensor_ensure_executed(e) != 0);
+    tensor_free(e);
+    tensor_free(o2);
+    tensor_free(d);
+    tensor_free(o1);
+    tensor_free(c);
+    tensor_free(B);
+    tensor_free(A);
+    return ok;
+}
+
 static int test_safetensors_serialization(void) {
     const char* path = "/tmp/test_cml.safetensors";
 
@@ -1543,6 +1570,7 @@ int main(void) {
     TEST(writers_respect_view_offset);
     TEST(gather_row_pick_3d);
     TEST(grouped_winograd_conv);
+    TEST(fused_away_input_errors);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);
     TEST(safetensors_rejects_malformed);
