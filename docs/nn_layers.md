@@ -100,12 +100,9 @@ int sequential_get_length(Sequential* seq);
 Sequential* model = nn_sequential();
 
 // Fluent chaining
-model = sequential_add_chain(model,
-    (Module*)nn_linear(784, 128, dtype, device, true),
-    (Module*)nn_relu(false),
-    (Module*)nn_linear(128, 10, dtype, device, true),
-    NULL
-);
+model = sequential_add_chain(model, (Module*)nn_linear(784, 128, dtype, device, true));
+model = sequential_add_chain(model, (Module*)nn_relu(false));
+model = sequential_add_chain(model, (Module*)nn_linear(128, 10, dtype, device, true));
 
 // Or add one at a time
 sequential_add(model, (Module*)nn_relu(false));

@@ -79,12 +79,9 @@ int main() {
     DType dtype = cml_get_default_dtype();
 
     Sequential* model = cml_nn_sequential();
-    model = sequential_add_chain(model,
-        (Module*)cml_nn_linear(784, 128, dtype, device, true),
-        (Module*)cml_nn_relu(false),
-        (Module*)cml_nn_linear(128, 10, dtype, device, true),
-        NULL
-    );
+    cml_nn_sequential_add(model, (Module*)cml_nn_linear(2, 16, dtype, device, true));
+    cml_nn_sequential_add(model, (Module*)cml_nn_relu(false));
+    cml_nn_sequential_add(model, (Module*)cml_nn_linear(16, 1, dtype, device, true));
 
     Optimizer* optimizer = cml_optim_adam_for_model((Module*)model,
         0.001f, 0.0f, 0.9f, 0.999f, 1e-8f);
