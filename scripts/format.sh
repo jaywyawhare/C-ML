@@ -37,7 +37,7 @@ staged_files() {
 if [ "$scope" = "--staged" ]; then
     mapfile -t files < <(staged_files)
 else
-    mapfile -t files < <(tracked_files)
+    mapfile -t files < <(tracked_files | while read -r f; do [ -f "$f" ] && echo "$f"; done)
 fi
 
 if [ "${#files[@]}" -eq 0 ]; then
@@ -46,25 +46,17 @@ fi
 
 case "$mode" in
 check)
-    bad=0
-    for f in "${files[@]}"; do
-        [ -f "$f" ] || continue
-        if ! clang-format --dry-run --Werror "$f" >/dev/null 2>&1; then
-            echo "not formatted: $f"
-            bad=$((bad + 1))
-        fi
-    done
-    if [ "$bad" -ne 0 ]; then
-        echo "non-conforming files: $bad" >&2
+    mapfile -t bad < <(printf '%s\0' "${files[@]}" | xargs -0 -r -n 64 -P 4 \
+        clang-format --dry-run 2>&1 | grep -oE '^[^:]+\.(c|h):' | sed 's/:$//' | sort -u)
+    if [ "${#bad[@]}" -ne 0 ]; then
+        printf 'not formatted: %s\n' "${bad[@]}"
+        echo "non-conforming files: ${#bad[@]}" >&2
         echo "fix with: scripts/format.sh fix" >&2
         exit 1
     fi
     ;;
 fix)
-    for f in "${files[@]}"; do
-        [ -f "$f" ] || continue
-        clang-format -i "$f"
-    done
+    printf '%s\0' "${files[@]}" | xargs -0 -r -n 64 -P 4 clang-format -i
     ;;
 *)
     echo "usage: scripts/format.sh [check|fix] [--staged]" >&2

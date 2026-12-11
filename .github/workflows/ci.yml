@@ -111,6 +111,34 @@ jobs:
       - name: Build examples
         run: cmake --build build -j$(nproc)
 
+  bisectable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: bisectable-${{ runner.os }}
+          max-size: 500M
+
+      - name: Build the library at every new commit
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git rev-parse HEAD~1)
+          fi
+          for c in $(git rev-list --reverse "$BASE..HEAD"); do
+            git checkout -q "$c"
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF \
+              -DCML_NATIVE_OPTIMIZATIONS=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache >/dev/null
+            cmake --build build -j$(nproc) --target cml_static || {
+              echo "commit $c does not build"; exit 1; }
+          done
+
   sanitizers:
     # AddressSanitizer + UndefinedBehaviorSanitizer build - catches heap
     # corruption, use-after-free, allocator mismatches, and UB that the plain
@@ -194,12 +222,6 @@ jobs:
       - name: Install clang-format (pinned)
         run: python -m pip install "clang-format==20.1.7"
       - name: Check formatting
-        run: |
-          bad=0
-          while IFS= read -r f; do
-            if ! clang-format --dry-run --Werror "$f" >/dev/null 2>&1; then
-              echo "not formatted: $f"; bad=$((bad+1))
-            fi
-          done < <(git ls-files 'src/*.c' 'src/**/*.c' 'include/**/*.h' 'tests/*.c' 'tests/**/*.c' 'src/**/*.h' 'tests/**/*.h')
-          echo "non-conforming files: $bad"
-          test "$bad" -eq 0
+        run: scripts/format.sh check
+      - name: Check docblocks
+        run: scripts/check_docblocks.py

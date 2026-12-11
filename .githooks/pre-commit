@@ -12,6 +12,12 @@ if ! "$root/scripts/format.sh" check --staged; then
     exit 1
 fi
 
+if ! "$root/scripts/check_docblocks.py"; then
+    echo >&2
+    echo "pre-commit: a docblock no longer matches its function (see above)." >&2
+    exit 1
+fi
+
 if ! "$root/scripts/check_sovereign.sh"; then
     echo >&2
     echo "pre-commit: the portable core gained a third-party dependency (see above)." >&2
