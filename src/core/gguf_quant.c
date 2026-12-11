@@ -270,54 +270,73 @@ size_t gguf_quant_type_size(GGUFTensorType type) {
     }
 }
 
+typedef void (*DequantFn)(const void* src, float* dst, size_t num_blocks);
+
+typedef struct {
+    DequantFn fn;
+    const uint8_t* src;
+    float* dst;
+    size_t type_size;
+    int block_size;
+} DequantJob;
+
 /**
- * Dispatch to the per-type dequantizer; numel must be a multiple of the block size.
- * Returns -1 for unsupported types or a mis-sized element count.
- * @param type (GGUFTensorType)
- * @param src (const void*)
- * @param dst (float*)
- * @param numel (size_t)
- * @return (int)
+ * Dequantize blocks [start, end) of a DequantJob.
+ * @param data void* - DequantJob
+ * @param start size_t - first block
+ * @param end size_t - one past the last block
+ * @return void
+ */
+static void dequantize_blocks(void* data, size_t start, size_t end) {
+    const DequantJob* job = data;
+    job->fn(job->src + start * job->type_size, job->dst + start * (size_t)job->block_size,
+            end - start);
+}
+
+/**
+ * Dispatch to the per-type dequantizer, threaded over blocks for large tensors; numel must be
+ * a multiple of the block size.
+ * @param type GGUFTensorType - block format
+ * @param src const void* - raw blocks
+ * @param dst float* - numel outputs
+ * @param numel size_t - element count
+ * @return int - 0 on success, -1 for unsupported types or a mis-sized element count
  */
 int gguf_dequantize(GGUFTensorType type, const void* src, float* dst, size_t numel) {
-    if (!src || !dst || numel == 0) {
-        return -1;
-    }
-
     const int block_size = gguf_quant_block_size(type);
-    if (block_size == 0) {
+    if (!src || !dst || numel == 0 || block_size == 0 || numel % (size_t)block_size != 0)
         return -1;
-    }
 
-    if (numel % (size_t)block_size != 0) {
-        return -1;
-    }
-
-    const size_t num_blocks = numel / (size_t)block_size;
-
+    DequantFn fn;
     switch ((int)type) {
     case GGUF_TENSOR_Q4_0:
-        dequantize_q4_0(src, dst, num_blocks);
+        fn = dequantize_q4_0;
         break;
     case GGUF_TENSOR_Q4_1:
-        dequantize_q4_1(src, dst, num_blocks);
+        fn = dequantize_q4_1;
         break;
     case GGUF_TENSOR_Q8_0:
-        dequantize_q8_0(src, dst, num_blocks);
+        fn = dequantize_q8_0;
         break;
     case GGUF_TENSOR_Q4_K:
-        dequantize_q4_k(src, dst, num_blocks);
+        fn = dequantize_q4_k;
         break;
     case GGUF_TENSOR_Q5_K:
-        dequantize_q5_k(src, dst, num_blocks);
+        fn = dequantize_q5_k;
         break;
     case GGUF_TENSOR_Q6_K:
-        dequantize_q6_k(src, dst, num_blocks);
+        fn = dequantize_q6_k;
         break;
     default:
         return -1;
     }
 
+    const size_t num_blocks = numel / (size_t)block_size;
+    DequantJob job          = {fn, src, dst, gguf_quant_type_size(type), block_size};
+    if (numel < ((size_t)1 << 20))
+        dequantize_blocks(&job, 0, num_blocks);
+    else
+        threadpool_parallel_for(NULL, dequantize_blocks, &job, num_blocks);
     return 0;
 }
 

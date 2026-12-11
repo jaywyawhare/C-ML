@@ -124,6 +124,40 @@ static void test_q4_0_dequantize(void) {
     printf(" PASS\n");
 }
 
+/**
+ * Threaded dequantization of a large tensor matches per-block dequantization bit for bit.
+ * @return void
+ */
+static void test_threaded_dequantize_matches_blocks(void) {
+    printf("  test_threaded_dequantize_matches_blocks...");
+    const GGUFTensorType types[] = {GGUF_TENSOR_Q4_K, GGUF_TENSOR_Q8_0, GGUF_TENSOR_Q6_K};
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+        const size_t bs = (size_t)gguf_quant_block_size(types[t]);
+        const size_t ts = gguf_quant_type_size(types[t]);
+        const size_t nb = ((size_t)1 << 21) / bs;
+        uint8_t* raw    = malloc(nb * ts);
+        float* whole    = malloc(nb * bs * sizeof(float));
+        float* one      = malloc(bs * sizeof(float));
+        REQUIRE(raw && whole && one);
+        uint32_t r = 12345u;
+        for (size_t i = 0; i < nb * ts; i++)
+            raw[i] = (uint8_t)((r = r * 1103515245u + 12345u) >> 16);
+        for (size_t b = 0; b < nb; b++) {
+            uint16_t d = float_to_fp16(0.01f);
+            memcpy(raw + b * ts + (types[t] == GGUF_TENSOR_Q6_K ? ts - 2 : 0), &d, 2);
+        }
+        REQUIRE(gguf_dequantize(types[t], raw, whole, nb * bs) == 0);
+        for (size_t b = 0; b < nb; b++) {
+            REQUIRE(gguf_dequantize(types[t], raw + b * ts, one, bs) == 0);
+            REQUIRE(memcmp(one, whole + b * bs, bs * sizeof(float)) == 0);
+        }
+        free(raw);
+        free(whole);
+        free(one);
+    }
+    printf(" PASS\n");
+}
+
 int main(void) {
     printf("GGUF Quantization Tests\n");
 
@@ -132,6 +166,7 @@ int main(void) {
     test_type_size();
     test_q8_0_dequantize();
     test_q4_0_dequantize();
+    test_threaded_dequantize_matches_blocks();
 
     printf("All GGUF quantization tests passed.\n");
     return 0;
