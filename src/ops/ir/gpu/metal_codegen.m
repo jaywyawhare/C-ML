@@ -1017,11 +1017,8 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                         free(msl);
                         if (!k) { rc = -1; goto check_rc; }
                         mtl_dyn_cache_insert(backend, (int)node->type, k->pipeline);
-                        cached_dpso = mtl_dyn_cache_lookup(backend, (int)node->type);
-                        if (!cached_dpso) {
-                            cached_dpso = k->pipeline;
-                            CFRetain((CFTypeRef)cached_dpso);
-                        }
+                        cached_dpso = k->pipeline;
+                        CFRetain((CFTypeRef)cached_dpso);
                         cml_metal_kernel_free(k);
                     } else {
                         CFRetain((CFTypeRef)cached_dpso);
