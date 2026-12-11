@@ -12,6 +12,7 @@
 #include "core/gguf.h"
 #include "core/safetensors.h"
 #include "core/serialization.h"
+#include "core/npy_io.h"
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
@@ -1166,6 +1167,43 @@ static int test_gguf_host_device_tensor(void) {
     return ok && device_is_host(DEVICE_METAL) && !device_is_host(DEVICE_OPENCL);
 }
 
+/**
+ * Writers save a sliced view's own rows, not the start of its base buffer.
+ * @return int - 1 on pass
+ */
+static int test_writers_respect_view_offset(void) {
+    int shape[]       = {4, 3};
+    float data[12]    = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    Tensor* x         = tensor_from_data(data, shape, 2, &cpu_f32);
+    int tshape[]      = {2, 3};
+    size_t tstrides[] = {3, 1};
+    Tensor* tail      = tensor_as_strided(x, tshape, 2, tstrides, 6);
+    int ok            = tail != NULL && tail->storage_offset == 6;
+
+    GGUFContext* w = ok ? gguf_open_write("/tmp/test_cml_view.gguf") : NULL;
+    ok             = ok && w && gguf_write_tensor(w, "t", tail) == 0;
+    gguf_close(w);
+    GGUFContext* r = ok ? gguf_open_read("/tmp/test_cml_view.gguf") : NULL;
+    Tensor* g      = r ? gguf_read_tensor(r, "t") : NULL;
+    ok = ok && g && APPROX(tensor_get_float(g, 0), 6.0f) && APPROX(tensor_get_float(g, 5), 11.0f);
+    tensor_free(g);
+    gguf_close(r);
+
+    ok        = ok && cml_tensor_save_npy(tail, "/tmp/test_cml_view.npy") == 0;
+    Tensor* v = ok ? cml_tensor_load_npy("/tmp/test_cml_view.npy") : NULL;
+    ok = ok && v && APPROX(tensor_get_float(v, 0), 6.0f) && APPROX(tensor_get_float(v, 5), 11.0f);
+    tensor_free(v);
+
+    ok = ok && device_move_tensor(tail, DEVICE_METAL) == 0 && tail->storage_offset == 0 &&
+         APPROX(((float*)tail->data)[0], 6.0f) && APPROX(((float*)tail->data)[5], 11.0f);
+
+    remove("/tmp/test_cml_view.gguf");
+    remove("/tmp/test_cml_view.npy");
+    tensor_free(tail);
+    tensor_free(x);
+    return ok;
+}
+
 static int test_safetensors_serialization(void) {
     const char* path = "/tmp/test_cml.safetensors";
 
@@ -1425,6 +1463,7 @@ int main(void) {
     TEST(transformer_decoder);
     TEST(gguf_serialization);
     TEST(gguf_host_device_tensor);
+    TEST(writers_respect_view_offset);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);
     TEST(safetensors_rejects_malformed);

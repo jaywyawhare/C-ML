@@ -875,26 +875,41 @@ int device_move_tensor(Tensor* tensor, DeviceType device) {
         return 0;
     }
 
-    size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);
-
-    void* new_data = device_alloc(data_size, device);
-    if (!new_data) {
-        LOG_ERROR("Failed to allocate memory on target device");
+    bool host = device_is_host(tensor->device);
+    if (!host && (!tensor->is_contiguous || tensor->storage_offset != 0)) {
+        LOG_ERROR("Cannot move a strided view off a non-host device");
+        return -1;
+    }
+    Tensor* src = host ? tensor_dense(tensor) : tensor;
+    if (!src || !src->data) {
+        if (src && src != tensor)
+            tensor_free(src);
+        LOG_ERROR("Cannot move a tensor without data");
         return -1;
     }
 
-    int result = device_copy(new_data, tensor->data, data_size, device, tensor->device);
+    size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);
+    size_t* strides  = compute_contiguous_strides(tensor->shape, tensor->ndim);
+    void* new_data   = strides ? device_alloc(data_size, device) : NULL;
+    int result = new_data ? device_copy(new_data, src->data, data_size, device, src->device) : -1;
+    if (src != tensor)
+        tensor_free(src);
     if (result != 0) {
         device_free(new_data, device);
-        LOG_ERROR("Failed to copy tensor data to target device");
+        cml_free(strides);
+        LOG_ERROR("Failed to move tensor data to target device");
         return -1;
     }
 
     tensor_release_data(tensor);
+    cml_free(tensor->strides);
 
-    tensor->data      = new_data;
-    tensor->device    = device;
-    tensor->owns_data = true;
+    tensor->data           = new_data;
+    tensor->device         = device;
+    tensor->owns_data      = true;
+    tensor->strides        = strides;
+    tensor->storage_offset = 0;
+    tensor->is_contiguous  = true;
 
     LOG_DEBUG("Moved tensor to device: %s", device_get_name(device));
     return 0;

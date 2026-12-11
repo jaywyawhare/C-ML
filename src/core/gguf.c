@@ -836,11 +836,8 @@ int gguf_write_tensor(GGUFContext* ctx, const char* name, Tensor* tensor) {
         return -1;
     }
 
-    Tensor* src = tensor->is_contiguous ? tensor : tensor_contiguous(tensor);
-    if (!src)
-        return -1;
-    tensor_ensure_executed(src);
-    if (!src->data || !device_is_host(src->device)) {
+    Tensor* src = tensor_dense(tensor);
+    if (!src || !src->data || !device_is_host(src->device)) {
         LOG_ERROR("gguf_write_tensor: '%s' has no host data", name);
         if (src != tensor)
             tensor_free(src);

@@ -253,6 +253,7 @@ void tensor_storage_drop_if_detached(Tensor* t);
  */
 void tensor_release_data(Tensor* t);
 Tensor* tensor_clone(Tensor* t);
+Tensor* tensor_dense(Tensor* t);
 float tensor_get_float(Tensor* t, size_t idx);
 void tensor_print(Tensor* t);
 void tensor_set_float(Tensor* t, size_t idx, float value);

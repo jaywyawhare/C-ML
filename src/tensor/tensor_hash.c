@@ -12,14 +12,9 @@
  * @return (const uint8_t*)
  */
 static const uint8_t* hash_bytes(Tensor* t, Tensor** tmp) {
-    *tmp = NULL;
-    tensor_ensure_executed(t);
-    if (!t->data)
-        return NULL;
-    if (t->is_contiguous || !t->strides)
-        return (const uint8_t*)t->data + t->storage_offset * cml_dtype_size(t->dtype);
-    *tmp = tensor_clone(t);
-    return *tmp ? (const uint8_t*)(*tmp)->data : NULL;
+    Tensor* dense = tensor_dense(t);
+    *tmp          = dense != t ? dense : NULL;
+    return dense ? (const uint8_t*)dense->data : NULL;
 }
 
 /**

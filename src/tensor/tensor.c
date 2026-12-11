@@ -1314,6 +1314,22 @@ void tensor_free(Tensor* t) {
 }
 
 /**
+ * Materialize t and return it when its elements start at data[0] in order, else a dense copy.
+ * @param t Tensor* - tensor to read
+ * @return Tensor* - t itself or a copy the caller frees; NULL if t has no data
+ */
+Tensor* tensor_dense(Tensor* t) {
+    if (!t)
+        return NULL;
+    tensor_ensure_executed(t);
+    if (!t->data && t->numel > 0)
+        return NULL;
+    if (t->is_contiguous && t->storage_offset == 0)
+        return t;
+    return tensor_clone(t);
+}
+
+/**
  * Deep-copy `t` into a fresh contiguous, owned tensor (materializing it first),
  * carrying over requires_grad. NULL on error.
  * @param t (Tensor*)

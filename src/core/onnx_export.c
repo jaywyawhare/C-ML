@@ -322,10 +322,8 @@ static bool emit_initializer(ExportCtx* c, Tensor* t, const char* name) {
         ctx_error(c, "initializer '%s' must be a host tensor of rank <= 8", name);
         return false;
     }
-    Tensor* src = (t->is_contiguous || t->numel == 0) ? t : tensor_contiguous(t);
-    if (!src || (src != t && (tensor_ensure_executed(src) != 0 || !src->data))) {
-        if (src && src != t)
-            tensor_free(src);
+    Tensor* src = tensor_dense(t);
+    if (!src) {
         ctx_error(c, "cannot materialize initializer '%s'", name);
         return false;
     }

@@ -6,6 +6,7 @@
 #include <string.h>
 #include "alloc/cml_allocator.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 
 #define NPY_MAX_DIMS 32
 
@@ -102,8 +103,7 @@ int cml_tensor_save_npy(Tensor* t, const char* path) {
         LOG_ERROR("npy: unsupported dtype for save");
         return -1;
     }
-    void* data = tensor_data_ptr(t);
-    if (!data)
+    if (!device_is_host(t->device))
         return -1;
 
     char dict[512];
@@ -115,6 +115,12 @@ int cml_tensor_save_npy(Tensor* t, const char* path) {
     off += snprintf(dict + off, sizeof dict - off, "), }");
     if (off < 0 || off >= (int)sizeof dict)
         return -1;
+    Tensor* src = tensor_dense(t);
+    if (!src || (!src->data && t->numel > 0)) {
+        if (src && src != t)
+            tensor_free(src);
+        return -1;
+    }
 
     size_t pre    = 10;
     size_t base   = pre + (size_t)off + 1;
@@ -122,9 +128,10 @@ int cml_tensor_save_npy(Tensor* t, const char* path) {
     size_t npad   = padded - base;
     uint16_t hlen = (uint16_t)(padded - pre);
 
-    FILE* f = fopen(path, "wb");
+    FILE* f = cml_atomic_open(path);
     if (!f) {
-        LOG_ERROR("npy: cannot open '%s' for writing", path);
+        if (src != t)
+            tensor_free(src);
         return -1;
     }
     unsigned char ver[2] = {1, 0};
@@ -135,11 +142,14 @@ int cml_tensor_save_npy(Tensor* t, const char* path) {
         ok = fputc(' ', f) != EOF;
     ok            = ok && fputc('\n', f) != EOF;
     size_t nbytes = t->numel * cml_dtype_size(t->dtype);
-    ok            = ok && fwrite(data, 1, nbytes, f) == nbytes;
-    fclose(f);
-    if (!ok)
+    ok            = ok && fwrite(src->data, 1, nbytes, f) == nbytes;
+    if (src != t)
+        tensor_free(src);
+    if (cml_atomic_commit(f, path, ok) != 0) {
         LOG_ERROR("npy: write failed for '%s'", path);
-    return ok ? 0 : -1;
+        return -1;
+    }
+    return 0;
 }
 
 Tensor* cml_tensor_load_npy(const char* path) {

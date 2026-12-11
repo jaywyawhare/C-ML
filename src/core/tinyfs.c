@@ -8,6 +8,7 @@
 #include <dirent.h>
 #endif
 #include "alloc/cml_allocator.h"
+#include "core/serialization.h"
 
 /**
  * Create a sharded tensor store rooted at base_path; shard paths are precomputed.
@@ -57,12 +58,17 @@ int cml_tinyfs_store(CMLTinyFS* fs, const char* name, Tensor* tensor) {
     if (!fs || !fs->initialized || !name || !tensor)
         return -1;
 
-    if (tensor->ndim <= 0 || tensor->ndim > 8 || tensor_ensure_executed(tensor) != 0 ||
-        !tensor->data || !device_is_host(tensor->device) || !tensor->is_contiguous)
+    if (tensor->ndim <= 0 || tensor->ndim > 8 || !device_is_host(tensor->device))
         return -1;
     size_t data_size = 0;
     if (!tensor_nbytes_checked(tensor->numel, tensor->dtype, &data_size))
         return -1;
+    Tensor* src = tensor_dense(tensor);
+    if (!src || !src->data) {
+        if (src && src != tensor)
+            tensor_free(src);
+        return -1;
+    }
 
     unsigned hash = 0;
     for (const char* p = name; *p; p++)
@@ -75,21 +81,23 @@ int cml_tinyfs_store(CMLTinyFS* fs, const char* name, Tensor* tensor) {
     char actual_path[512];
     snprintf(actual_path, sizeof(actual_path), "%s/%s.tfs", fs->base_path, name);
 
-    FILE* f = fopen(actual_path, "wb");
-    if (!f)
+    FILE* f = cml_atomic_open(actual_path);
+    if (!f) {
+        if (src != tensor)
+            tensor_free(src);
         return -1;
+    }
 
     int dtype = (int)tensor->dtype;
     bool ok   = fwrite(&tensor->ndim, sizeof(int), 1, f) == 1 &&
               fwrite(tensor->shape, sizeof(int), (size_t)tensor->ndim, f) == (size_t)tensor->ndim &&
               fwrite(&dtype, sizeof(int), 1, f) == 1 &&
               fwrite(&data_size, sizeof(size_t), 1, f) == 1 &&
-              fwrite(tensor->data, 1, data_size, f) == data_size;
-    ok = fclose(f) == 0 && ok;
-    if (!ok) {
-        remove(actual_path);
+              fwrite(src->data, 1, data_size, f) == data_size;
+    if (src != tensor)
+        tensor_free(src);
+    if (cml_atomic_commit(f, actual_path, ok) != 0)
         return -1;
-    }
     fs->shards[shard_id].size += data_size;
     return 0;
 }

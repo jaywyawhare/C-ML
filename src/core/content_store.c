@@ -125,29 +125,32 @@ static CasEntry* cas_find(const CMLContentStore* store, CMLCasKey key) {
 int cml_cas_put(CMLContentStore* store, Tensor* t, CMLCasKey* out_key) {
     if (!store || !t || t->ndim <= 0 || t->ndim > CAS_MAXDIM)
         return -1;
-    if (tensor_ensure_executed(t) != 0)
+    if (!device_is_host(t->device))
         return -1;
-    void* data = tensor_data_ptr(t);
-    if (!data)
+    Tensor* src = tensor_dense(t);
+    if (!src || !src->data) {
+        if (src && src != t)
+            tensor_free(src);
         return -1;
+    }
     size_t nbytes = t->numel * cml_dtype_size(t->dtype);
-    CMLCasKey key = cml_cas_hash_bytes(data, nbytes);
+    CMLCasKey key = cml_cas_hash_bytes(src->data, nbytes);
     if (out_key)
         *out_key = key;
 
-    CasEntry* existing = cas_find(store, key);
-    if (existing)
-        return 0;
-
-    CasEntry* e = (CasEntry*)cml_calloc(1, sizeof(CasEntry));
+    CasEntry* e = cas_find(store, key) ? NULL : (CasEntry*)cml_calloc(1, sizeof(CasEntry));
+    void* bytes = e ? cml_malloc(nbytes ? nbytes : 1) : NULL;
+    if (bytes)
+        memcpy(bytes, src->data, nbytes);
+    if (src != t)
+        tensor_free(src);
     if (!e)
-        return -1;
-    e->bytes = cml_malloc(nbytes ? nbytes : 1);
-    if (!e->bytes) {
+        return cas_find(store, key) ? 0 : -1;
+    if (!bytes) {
         cml_free(e);
         return -1;
     }
-    memcpy(e->bytes, data, nbytes);
+    e->bytes  = bytes;
     e->key    = key;
     e->ndim   = t->ndim;
     e->dtype  = t->dtype;

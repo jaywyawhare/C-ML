@@ -726,19 +726,9 @@ int tensor_write_stream(Tensor* tensor, FILE* file) {
         LOG_ERROR("Failed to write numel");
         return -1;
     }
-    Tensor* contiguous_tensor = tensor;
-    if (!tensor->is_contiguous) {
-        contiguous_tensor = tensor_contiguous(tensor);
-        if (!contiguous_tensor) {
-            LOG_ERROR("Failed to make tensor contiguous");
-            return -1;
-        }
-    }
-    if (tensor_ensure_executed(contiguous_tensor) != 0 ||
-        (!contiguous_tensor->data && tensor->numel > 0)) {
+    Tensor* contiguous_tensor = tensor_dense(tensor);
+    if (!contiguous_tensor) {
         LOG_ERROR("Tensor has no materialized data");
-        if (contiguous_tensor != tensor)
-            tensor_free(contiguous_tensor);
         return -1;
     }
     size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);

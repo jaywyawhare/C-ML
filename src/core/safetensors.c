@@ -589,10 +589,9 @@ int safetensors_write_tensor(SafeTensorsContext* ctx, const char* name, Tensor* 
         }
     }
 
-    Tensor* src = tensor->is_contiguous ? tensor : tensor_contiguous(tensor);
+    Tensor* src = tensor_dense(tensor);
     if (!src)
         return -1;
-    tensor_ensure_executed(src);
     char* name_copy  = NULL;
     char* dtype_copy = NULL;
     size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);
