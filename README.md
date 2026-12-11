@@ -111,12 +111,13 @@ See the [Python guide](python/README.md) for the PyTorch-style API.
 
 CI runs every GPU path through the CPU reference backend, mocks and emulators.
 Driver calls are only proven correct on real hardware, so the GPU backends are
-marked accordingly. Status as of 2026-08:
+marked accordingly. Status as of 2026-12:
 
 | Backend | Status | What that means |
 |:--|:--|:--|
 | CPU: SIMD, BLAS, LLVM JIT | **Stable** | Default backend; the full test suite runs on it |
 | HCQ queues, signals, pipelines | **Stable** | Same dispatch path for every backend, tested on the CPU reference |
+| Metal | **Hardware-tested** | Full test suite passes on Apple silicon, including Metal dispatch |
 | CUDA, ROCm, OpenCL, Vulkan, WebGPU | **Build-verified** | Compile everywhere, load at runtime and fail cleanly without hardware; not yet validated on a GPU |
 | NV (RM ioctl), AMD (KFD) drivers | **Experimental** | Covered by mock tests; real ioctl paths need hardware |
 | Multi-GPU: peer copy, device placement | **Simulated** | Runs on the device simulator only |

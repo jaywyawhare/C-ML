@@ -9,6 +9,7 @@ suboptimal, what changed, how it was verified, and what is still a known limitat
 |---|---|
 | Full test suite (default configuration, includes distributed) | 317 / 317 pass, 0 build warnings |
 | Same suite under AddressSanitizer + UndefinedBehaviorSanitizer | 317 / 317 pass, 0 sanitizer reports |
+| Full test suite on macOS (Apple silicon, Metal on), Release build | 313 / 313 pass, 0 build warnings; Metal dispatch clean under `NSZombieEnabled` |
 | clang static analyzer (`scan-build`) over the library | 46 reports: 2 real bugs fixed, 44 traced to invariants that rule them out |
 | Python bindings, including the PyTorch parity sweep | 405 / 405 pass with distributed on; 203 pass and the distributed module skips with it off |
 | TLA+ models (IR reset, HCQ signalling, ring all-reduce) | each correct spec holds and each broken variant is refuted |
@@ -123,8 +124,8 @@ suboptimal, what changed, how it was verified, and what is still a known limitat
 
 ## Known limitations
 
-- **GPU backends are validated through codegen, mocks and interpreters, not on every device.**
-  Metal, CUDA, ROCm and WebGPU kernels are checked by codegen tests, mock drivers and the PTX
+- **GPU backends other than Metal are validated through codegen, mocks and interpreters.**
+  CUDA, ROCm and WebGPU kernels are checked by codegen tests, mock drivers and the PTX
   interpreter; this review ran no kernel on those GPUs.
 - **HEVC intra-frame decoding is not implemented.** `cml_hevc_decode_iframe` parses the NAL and
   fails with `CM_NOT_IMPLEMENTED` instead of returning unvalidated pixels; it stays that way until
