@@ -1104,6 +1104,48 @@ static void test_fused_f32_sweep(void) {
 #endif
 }
 
+/** Bake module weights into the binary and match the interpreter. @return void */
+static void test_module_weights(void) {
+    printf("test_module_weights\n");
+    Sequential* model = cml_nn_sequential();
+    cml_nn_sequential_add(model, (Module*)cml_nn_linear(4, 3, DTYPE_FLOAT32, DEVICE_CPU, true));
+    cml_nn_sequential_add(model, (Module*)cml_nn_relu(false));
+    cml_nn_sequential_add(model, (Module*)cml_nn_linear(3, 2, DTYPE_FLOAT32, DEVICE_CPU, true));
+    cml_nn_module_set_training((Module*)model, false);
+
+    float xdata[8] = {0.5f, -1.0f, 2.0f, 0.25f, -0.75f, 1.5f, 0.1f, -2.0f};
+    int xs[2]      = {2, 4};
+    Tensor* x      = tensor_from_data(xdata, xs, 2, NULL);
+    cml_ir_reset_global_context();
+    Tensor* ref     = cml_nn_module_forward((Module*)model, x);
+    const float* rp = ref ? (const float*)tensor_data_ptr(ref) : NULL;
+    float want[4]   = {0};
+    REQUIRE(rp != NULL);
+    memcpy(want, rp, sizeof(want));
+
+    AOTCompileOptions opts = cml_aot_default_options();
+    opts.include_weights   = true;
+    REQUIRE(cml_aot_compile(cml_ir_get_or_create_context(), "/tmp/cml_aot_test_w.so", &opts) == -1);
+    const char* so = "/tmp/cml_aot_test_weights.so";
+    REQUIRE(cml_aot_compile_module((Module*)model, x, so, &opts) == 0);
+    CMLAOTModel* aot = cml_aot_load(so);
+    REQUIRE(aot != NULL);
+
+    float outbuf[4] = {0};
+    int os[2]       = {2, 2};
+    Tensor* ot      = tensor_from_data(outbuf, os, 2, NULL);
+    Tensor* ins[1]  = {x};
+    Tensor* outs[1] = {ot};
+    REQUIRE(cml_aot_execute(aot, ins, 1, outs, 1) == 0);
+    for (int i = 0; i < 4; i++) {
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "weights[%d]", i);
+        check_close(lbl, ((const float*)ot->data)[i], want[i]);
+    }
+    cml_aot_free(aot);
+    remove(so);
+}
+
 int main(void) {
 #ifndef CML_HAS_LLVM_BACKEND
     printf("SKIP: AOT compilation needs the LLVM backend (built without it)\n");
@@ -1130,6 +1172,7 @@ int main(void) {
     test_nan_constant_bits();
     test_expand_broadcast();
     test_multidim_reduce();
+    test_module_weights();
 
     return TEST_SUMMARY();
 }

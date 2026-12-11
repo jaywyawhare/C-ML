@@ -352,7 +352,7 @@ int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* 
 | `features` | e.g. `"+avx2,+fma"` (NULL = default) |
 | `opt_level` | `AOT_OPT_O0` through `AOT_OPT_O3`, plus `AOT_OPT_Os` |
 | `format` | `AOT_FORMAT_OBJECT`, `SHARED_LIB`, `STATIC_LIB`, `HEADER_ONLY`, `LLVM_IR` |
-| `include_weights` | Bundle weights into the binary |
+| `include_weights` | Bake module parameters into the binary as read-only data (`cml_aot_compile_module` only); only the sample input stays a runtime argument |
 | `generate_header` | Emit companion `.h` file |
 
 ### TinyJit (Capture-and-Replay) - **NOT INTEGRATED**
@@ -423,7 +423,7 @@ AOTCompileOptions opts = cml_aot_default_options();
 opts.opt_level = AOT_OPT_O3;
 opts.include_weights = true;
 opts.format = AOT_FORMAT_SHARED_LIB;
-cml_aot_compile(ir, "model.so", &opts);
+cml_aot_compile_module((Module*)net, sample_input, "model.so", &opts);
 
 CMLAOTModel* model = cml_aot_load("model.so");
 cml_aot_execute(model, inputs, 1, outputs, 1);

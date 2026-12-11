@@ -9,6 +9,7 @@
 #include "core/cml_flags.h"
 #include "alloc/cml_allocator.h"
 #include "nn.h"
+#include "nn/state.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -73,7 +74,7 @@ static const char* aot_tmp_dir(void) {
     return dir;
 }
 
-enum { AOT_KIND_INPUT = 0, AOT_KIND_OUTPUT = 1, AOT_KIND_INTERMEDIATE = 2 };
+enum { AOT_KIND_INPUT = 0, AOT_KIND_OUTPUT = 1, AOT_KIND_INTERMEDIATE = 2, AOT_KIND_WEIGHT = 3 };
 
 typedef struct {
     Tensor* t;
@@ -124,6 +125,42 @@ static AotBuf* aot_map_add(AotBufMap* m, Tensor* t, int kind, int index) {
 }
 
 /**
+ * Report whether t is one of the tensors to bake into the binary.
+ * @param t Tensor* - graph input
+ * @param consts Tensor* const* - tensors to bake
+ * @param n int - number of consts
+ * @return bool - true if t is baked
+ */
+static bool aot_is_const(Tensor* t, Tensor* const* consts, int n) {
+    for (int i = 0; i < n; i++)
+        if (consts[i] == t)
+            return true;
+    return false;
+}
+
+/**
+ * Emit a baked weight as an aligned read-only byte array named w<index>.
+ * @param cf FILE* - generated source
+ * @param b AotBuf* - weight buffer entry
+ * @return bool - false if the tensor has no contiguous host data
+ */
+static bool aot_emit_weight(FILE* cf, AotBuf* b) {
+    Tensor* t = b->t;
+    if (!t->data || !tensor_is_contiguous(t)) {
+        LOG_ERROR("AOT: weight %d has no contiguous host data to bundle", b->index);
+        return false;
+    }
+    size_t nbytes            = t->numel * cml_dtype_size(t->dtype);
+    const unsigned char* src = t->data;
+    fprintf(cf, "static const unsigned char w%d[%zu] __attribute__((aligned(64))) = {", b->index,
+            nbytes ? nbytes : 1);
+    for (size_t i = 0; i < nbytes; i++)
+        fprintf(cf, "%s%u", i % 32 ? "," : (i ? ",\n" : "\n"), src[i]);
+    fprintf(cf, "%s};\n", nbytes ? "\n" : "0");
+    return true;
+}
+
+/**
  * Writes the C pointer expression for tensor t into buf.
  * @param m (AotBufMap*)
  * @param t (Tensor*)
@@ -143,6 +180,9 @@ static void aot_ptr_expr(AotBufMap* m, Tensor* t, char* buf, size_t n) {
         break;
     case AOT_KIND_OUTPUT:
         snprintf(buf, n, "outputs[0]->aligned");
+        break;
+    case AOT_KIND_WEIGHT:
+        snprintf(buf, n, "((float*)w%d)", b->index);
         break;
     default:
         snprintf(buf, n, "t%d", b->index);
@@ -527,10 +567,12 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
  * @param ir CMLGraph_t
  * @param opts const AOTCompileOptions*
  * @param func_name const char*
+ * @param consts Tensor* const* - graph inputs baked as read-only data
+ * @param num_consts int - number of consts
  * @return bool
  */
 static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* opts,
-                            const char* func_name) {
+                            const char* func_name, Tensor* const* consts, int num_consts) {
     AotBufMap map = {0};
 
     struct IRNode* tail = NULL;
@@ -550,12 +592,15 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
         }
     }
 
-    int num_inputs = 0;
+    int num_inputs = 0, num_weights = 0;
     for (struct IRNode* nd = ir->head; nd; nd = nd->next) {
         for (int k = 0; k < nd->num_inputs; k++) {
             Tensor* in = (nd->inputs) ? nd->inputs[k] : NULL;
-            if (in && !aot_map_find(&map, in) &&
-                !aot_map_add(&map, in, AOT_KIND_INPUT, num_inputs++)) {
+            if (!in || aot_map_find(&map, in))
+                continue;
+            bool baked = aot_is_const(in, consts, num_consts);
+            if (!aot_map_add(&map, in, baked ? AOT_KIND_WEIGHT : AOT_KIND_INPUT,
+                             baked ? num_weights++ : num_inputs++)) {
                 free(map.items);
                 return false;
             }
@@ -595,6 +640,12 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
     fprintf(cf, "    int64_t sizes[8];\n");
     fprintf(cf, "    int64_t strides[8];\n");
     fprintf(cf, "} MemRef;\n\n");
+    for (int i = 0; i < map.count; i++) {
+        if (map.items[i].kind == AOT_KIND_WEIGHT && !aot_emit_weight(cf, &map.items[i])) {
+            free(map.items);
+            return false;
+        }
+    }
 
     fprintf(cf, "static inline float _cml_sigmoid(float x){ return 1.0f/(1.0f+expf(-x)); }\n");
     fprintf(cf, "/* max(x,0) + log1p(exp(-|x|)): log1pf(expf(x)) alone overflows to inf\n"
@@ -1377,7 +1428,18 @@ static int aot_run_tool(const char* tool, const char* cmd, const char* cleanup_p
 }
 #endif
 
-int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOptions* options) {
+/**
+ * Compile an IR graph to output_path, baking the listed tensors into the binary.
+ * @param ir CMLGraph_t - traced graph
+ * @param output_path const char* - destination file
+ * @param options const AOTCompileOptions* - compile options or NULL
+ * @param consts Tensor* const* - graph inputs to bake as read-only data
+ * @param num_consts int - number of consts
+ * @return int - 0 on success
+ */
+static int aot_compile_graph(CMLGraph_t ir, const char* output_path,
+                             const AOTCompileOptions* options, Tensor* const* consts,
+                             int num_consts) {
 #ifdef CML_HAS_LLVM_BACKEND
     if (!ir || !output_path) {
         LOG_ERROR("Invalid arguments to cml_aot_compile");
@@ -1421,7 +1483,7 @@ int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOpti
         return -1;
     }
 
-    bool emit_ok = aot_emit_source(cf, ir, &opts, func_name);
+    bool emit_ok = aot_emit_source(cf, ir, &opts, func_name, consts, num_consts);
     fclose(cf);
 
     if (emit_ok && cml_flag(CML_FLAG_DEBUG) >= 4) {
@@ -1523,9 +1585,26 @@ int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOpti
     (void)ir;
     (void)output_path;
     (void)options;
+    (void)consts;
+    (void)num_consts;
     LOG_ERROR("AOT compilation requires LLVM backend support");
     return -1;
 #endif
+}
+
+/**
+ * AOT-compile an IR graph whose inputs all stay runtime arguments.
+ * @param ir CMLGraph_t - traced graph
+ * @param output_path const char* - destination file
+ * @param options const AOTCompileOptions* - compile options or NULL
+ * @return int - 0 on success, -1 if include_weights is set (needs a module)
+ */
+int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOptions* options) {
+    if (options && options->include_weights) {
+        LOG_ERROR("AOT: include_weights needs the module; use cml_aot_compile_module");
+        return -1;
+    }
+    return aot_compile_graph(ir, output_path, options, NULL, 0);
 }
 
 #ifdef CML_HAS_LLVM_BACKEND
@@ -1601,7 +1680,7 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
     char* source            = NULL;
     size_t source_len       = 0;
     FILE* mem               = open_memstream(&source, &source_len);
-    bool emitted            = mem && aot_emit_source(mem, &graph, &opts, opts.function_name);
+    bool emitted = mem && aot_emit_source(mem, &graph, &opts, opts.function_name, NULL, 0);
     if (mem)
         fclose(mem);
     if (!emitted) {
@@ -1720,13 +1799,12 @@ int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* outpu
 }
 
 /**
- * Trace a module's forward pass on a sample input to capture its IR, then
- * AOT-compile that graph to `output_path`.
- * @param module (struct Module*)
- * @param sample_input (Tensor*)
- * @param output_path (const char*)
- * @param options (const AOTCompileOptions*)
- * @return (int)
+ * Trace a module's forward pass on a sample input and AOT-compile the graph.
+ * @param module struct Module* - model to trace
+ * @param sample_input Tensor* - input fixing the traced shapes
+ * @param output_path const char* - destination file
+ * @param options const AOTCompileOptions* - include_weights bakes the parameters
+ * @return int - 0 on success
  */
 int cml_aot_compile_module(struct Module* module, Tensor* sample_input, const char* output_path,
                            const AOTCompileOptions* options) {
@@ -1749,8 +1827,22 @@ int cml_aot_compile_module(struct Module* module, Tensor* sample_input, const ch
         LOG_ERROR("No IR captured during forward pass");
         return -1;
     }
+    if (!options || !options->include_weights)
+        return aot_compile_graph(ir, output_path, options, NULL, 0);
 
-    return cml_aot_compile(ir, output_path, options);
+    StateDict* sd = nn_get_state_dict(module, "");
+    if (!sd)
+        return -1;
+    Tensor** consts = calloc(sd->count > 0 ? (size_t)sd->count : 1, sizeof(Tensor*));
+    int rc          = -1;
+    if (consts) {
+        for (int i = 0; i < sd->count; i++)
+            consts[i] = sd->entries[i].value;
+        rc = aot_compile_graph(ir, output_path, options, consts, sd->count);
+    }
+    free(consts);
+    nn_state_dict_free(sd);
+    return rc;
 }
 
 /**
