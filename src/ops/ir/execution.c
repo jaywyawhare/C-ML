@@ -3034,9 +3034,9 @@ static int matmul_gguf_q4k(struct IRNode* node, const float* x, float* out) {
     if (a->shape[a->ndim - 1] != K || a->numel % (size_t)K)
         return -1;
     int M = (int)(a->numel / (size_t)K);
-    if (M > 4 && b->data)
+    if (M > 12 && b->data)
         return 1;
-    if (M <= 4)
+    if (M <= 12)
         return gguf_q4_k_matmul(x, b->quant_data, out, M, K, N) == 0 ? 0 : -1;
     float* w = cml_malloc((size_t)N * (size_t)K * sizeof(float));
     int rc   = w && gguf_dequantize(GGUF_TENSOR_Q4_K, b->quant_data, w, (size_t)N * K) == 0 &&

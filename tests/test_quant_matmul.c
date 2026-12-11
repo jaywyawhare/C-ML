@@ -472,6 +472,7 @@ int main(void) {
     check("q4_k_kernel_3x512x33_serial", test_q4_k_kernel(3, 512, 33));
     check("q4_k_kernel_2x1024x96_threaded", test_q4_k_kernel(2, 1024, 96));
     check("q4_k_quant_only_decode_2x512x24", test_q4_k_quant_only(2, 512, 24));
-    check("q4_k_quant_only_prefill_9x512x24", test_q4_k_quant_only(9, 512, 24));
+    check("q4_k_quant_only_kernel_9x512x24", test_q4_k_quant_only(9, 512, 24));
+    check("q4_k_quant_only_dequant_16x512x24", test_q4_k_quant_only(16, 512, 24));
     return TEST_SUMMARY();
 }
