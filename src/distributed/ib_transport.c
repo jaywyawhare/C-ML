@@ -737,48 +737,36 @@ CMLIBTransport* cml_ib_create(int rank, int world_size) {
 
     int num_devs          = 0;
     ibv_device** dev_list = ib_api.get_device_list(&num_devs);
+    ibv_context* ctx      = NULL;
+    ibv_pd* pd            = NULL;
+    ibv_cq* cq            = NULL;
+    CMLIBTransport* ib    = NULL;
     if (!dev_list || num_devs == 0) {
         LOG_ERROR("No InfiniBand devices found");
-        dlclose(lib);
-        return NULL;
+        goto fail;
     }
-
-    ibv_context* ctx = ib_api.open_device(dev_list[0]);
+    ctx = ib_api.open_device(dev_list[0]);
     ib_api.free_device_list(dev_list);
     if (!ctx) {
         LOG_ERROR("Failed to open IB device");
-        dlclose(lib);
-        return NULL;
+        goto fail;
     }
-
-    ibv_pd* pd = ib_api.alloc_pd(ctx);
+    pd = ib_api.alloc_pd(ctx);
     if (!pd) {
         LOG_ERROR("Failed to allocate protection domain");
-        ib_api.close_device(ctx);
-        dlclose(lib);
-        return NULL;
+        goto fail;
     }
-
     int cq_size = 256 * (world_size - 1);
     if (cq_size < 16)
         cq_size = 16;
-    ibv_cq* cq = ib_api.create_cq(ctx, cq_size, NULL, NULL, 0);
+    cq = ib_api.create_cq(ctx, cq_size, NULL, NULL, 0);
     if (!cq) {
         LOG_ERROR("Failed to create completion queue");
-        ib_api.dealloc_pd(pd);
-        ib_api.close_device(ctx);
-        dlclose(lib);
-        return NULL;
+        goto fail;
     }
-
-    CMLIBTransport* ib = cml_calloc(1, sizeof(CMLIBTransport));
-    if (!ib) {
-        ib_api.destroy_cq(cq);
-        ib_api.dealloc_pd(pd);
-        ib_api.close_device(ctx);
-        dlclose(lib);
-        return NULL;
-    }
+    ib = cml_calloc(1, sizeof(CMLIBTransport));
+    if (!ib)
+        goto fail;
 
     ib->ib_ctx     = ctx;
     ib->pd         = pd;
@@ -842,6 +830,17 @@ CMLIBTransport* cml_ib_create(int rank, int world_size) {
     LOG_INFO("IB transport created%s: rank %d/%d, %d QPs", use_mock ? " (MOCK)" : "", rank,
              world_size, world_size - 1);
     return ib;
+
+fail:
+    if (cq)
+        ib_api.destroy_cq(cq);
+    if (pd)
+        ib_api.dealloc_pd(pd);
+    if (ctx)
+        ib_api.close_device(ctx);
+    if (lib)
+        dlclose(lib);
+    return NULL;
 }
 
 typedef struct {
