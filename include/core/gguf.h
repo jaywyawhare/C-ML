@@ -57,7 +57,7 @@ typedef struct GGUFTokenizer {
     int num_merges;
     float* scores;
     int num_scores;
-    char* model;
+    const char* model;
     int bos_id;
     int eos_id;
     int unk_id;
@@ -72,6 +72,23 @@ typedef struct GGUFTokenizer {
  * @return const GGUFTokenizer* - NULL when the file has no vocab; unset ids and flags are -1
  */
 const GGUFTokenizer* gguf_get_tokenizer(GGUFContext* ctx);
+
+/**
+ * Read a numeric or boolean metadata value.
+ * @param ctx GGUFContext* - file opened for read
+ * @param key const char* - metadata key
+ * @param out double* - receives the value
+ * @return bool - false if absent or a string
+ */
+bool gguf_get_number(GGUFContext* ctx, const char* key, double* out);
+
+/**
+ * Borrow a string metadata value.
+ * @param ctx GGUFContext* - file opened for read
+ * @param key const char* - metadata key
+ * @return const char* - NULL if absent or not a string
+ */
+const char* gguf_get_string(GGUFContext* ctx, const char* key);
 Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name);
 int gguf_write_tensor(GGUFContext* ctx, const char* name, Tensor* tensor);
 int module_save_gguf(Module* module, const char* filepath);

@@ -23,6 +23,12 @@ typedef struct GGUFTensorInfo {
     size_t data_size;
 } GGUFTensorInfo;
 
+typedef struct {
+    char* key;
+    double num;
+    char* str;
+} GGUFScalar;
+
 struct GGUFContext {
     FILE* file;
     char* filepath;
@@ -34,6 +40,8 @@ struct GGUFContext {
     uint64_t data_offset;
     uint32_t alignment;
     GGUFTokenizer tok;
+    GGUFScalar* kv;
+    int num_kv;
     int write_count;
     uint8_t* write_data;
     size_t write_data_size;
@@ -205,6 +213,51 @@ static void free_string_list(char** items, int n) {
 }
 
 /**
+ * Convert a little-endian GGUF scalar to double.
+ * @param raw const unsigned char* - value bytes
+ * @param type uint32_t - fixed-size GGUF type
+ * @return double - the value
+ */
+static double gguf_scalar_value(const unsigned char* raw, uint32_t type) {
+    union {
+        uint8_t u8;
+        int8_t i8;
+        uint16_t u16;
+        int16_t i16;
+        uint32_t u32;
+        int32_t i32;
+        float f32;
+        uint64_t u64;
+        int64_t i64;
+        double f64;
+    } v;
+    memcpy(&v, raw, gguf_scalar_size(type));
+    switch (type) {
+    case GGUF_TYPE_UINT8:
+    case GGUF_TYPE_BOOL:
+        return v.u8;
+    case GGUF_TYPE_INT8:
+        return v.i8;
+    case GGUF_TYPE_UINT16:
+        return v.u16;
+    case GGUF_TYPE_INT16:
+        return v.i16;
+    case GGUF_TYPE_UINT32:
+        return v.u32;
+    case GGUF_TYPE_INT32:
+        return v.i32;
+    case GGUF_TYPE_FLOAT32:
+        return v.f32;
+    case GGUF_TYPE_UINT64:
+        return (double)v.u64;
+    case GGUF_TYPE_INT64:
+        return (double)v.i64;
+    default:
+        return v.f64;
+    }
+}
+
+/**
  * Read a GGUF string array into a newly allocated list.
  * @param f FILE* - positioned after the array header
  * @param n uint64_t - element count
@@ -223,7 +276,8 @@ static char** read_string_array(FILE* f, uint64_t n) {
 }
 
 /**
- * Read one metadata value, keeping alignment and tokenizer keys and skipping the rest.
+ * Read one metadata value: scalars are kept by key, tokenizer arrays are parsed, other arrays
+ * are skipped.
  * @param f FILE* - positioned at the value
  * @param key const char* - metadata key
  * @param type uint32_t - value type
@@ -232,49 +286,32 @@ static char** read_string_array(FILE* f, uint64_t n) {
  */
 static bool read_metadata_value(FILE* f, const char* key, uint32_t type, GGUFContext* ctx) {
     GGUFTokenizer* tok = &ctx->tok;
-    int* id            = NULL;
-    if (strcmp(key, "tokenizer.ggml.bos_token_id") == 0)
-        id = &tok->bos_id;
-    else if (strcmp(key, "tokenizer.ggml.eos_token_id") == 0)
-        id = &tok->eos_id;
-    else if (strcmp(key, "tokenizer.ggml.unknown_token_id") == 0)
-        id = &tok->unk_id;
-    else if (strcmp(key, "tokenizer.ggml.padding_token_id") == 0)
-        id = &tok->pad_id;
-    else if (strcmp(key, "tokenizer.ggml.add_bos_token") == 0)
-        id = &tok->add_bos;
-    else if (strcmp(key, "tokenizer.ggml.add_space_prefix") == 0)
-        id = &tok->add_space_prefix;
-
-    if (id && (type == GGUF_TYPE_UINT32 || type == GGUF_TYPE_INT32)) {
-        uint32_t v;
-        if (fread(&v, 4, 1, f) != 1)
+    if (type != GGUF_TYPE_ARRAY) {
+        GGUFScalar v = {0};
+        if (type == GGUF_TYPE_STRING) {
+            v.str = read_gguf_string(f);
+            if (!v.str)
+                return false;
+        } else {
+            unsigned char raw[8];
+            size_t width = gguf_scalar_size(type);
+            if (!width || fread(raw, width, 1, f) != 1)
+                return false;
+            v.num = gguf_scalar_value(raw, type);
+        }
+        GGUFScalar* grown = cml_realloc(ctx->kv, (size_t)(ctx->num_kv + 1) * sizeof(GGUFScalar));
+        v.key             = cml_strdup(key);
+        if (!grown || !v.key) {
+            if (grown)
+                ctx->kv = grown;
+            cml_free(v.key);
+            cml_free(v.str);
             return false;
-        *id = v <= INT_MAX ? (int)v : -1;
+        }
+        ctx->kv                = grown;
+        ctx->kv[ctx->num_kv++] = v;
         return true;
     }
-    if (id && type == GGUF_TYPE_BOOL) {
-        uint8_t v;
-        if (fread(&v, 1, 1, f) != 1)
-            return false;
-        *id = v != 0;
-        return true;
-    }
-    if (strcmp(key, "general.alignment") == 0 && type == GGUF_TYPE_UINT32) {
-        uint32_t align;
-        if (fread(&align, 4, 1, f) != 1)
-            return false;
-        if (align && (align & (align - 1)) == 0)
-            ctx->alignment = align;
-        return true;
-    }
-    if (strcmp(key, "tokenizer.ggml.model") == 0 && type == GGUF_TYPE_STRING) {
-        cml_free(tok->model);
-        tok->model = read_gguf_string(f);
-        return tok->model != NULL;
-    }
-    if (type != GGUF_TYPE_ARRAY)
-        return skip_gguf_value(f, type, 0);
 
     uint32_t arr_type;
     uint64_t n;
@@ -311,6 +348,57 @@ static bool read_metadata_value(FILE* f, const char* key, uint32_t type, GGUFCon
         return true;
     }
     return skip_gguf_array(f, arr_type, n, 0);
+}
+
+/**
+ * Find a scalar metadata entry by key.
+ * @param ctx GGUFContext* - file opened for read
+ * @param key const char* - metadata key
+ * @return const GGUFScalar* - NULL if absent
+ */
+static const GGUFScalar* find_scalar(GGUFContext* ctx, const char* key) {
+    for (int i = 0; ctx && key && i < ctx->num_kv; i++)
+        if (strcmp(ctx->kv[i].key, key) == 0)
+            return &ctx->kv[i];
+    return NULL;
+}
+
+/**
+ * Read a numeric or boolean metadata value.
+ * @param ctx GGUFContext* - file opened for read
+ * @param key const char* - metadata key
+ * @param out double* - receives the value
+ * @return bool - false if absent or a string
+ */
+bool gguf_get_number(GGUFContext* ctx, const char* key, double* out) {
+    const GGUFScalar* v = find_scalar(ctx, key);
+    if (!v || v->str)
+        return false;
+    *out = v->num;
+    return true;
+}
+
+/**
+ * Borrow a string metadata value.
+ * @param ctx GGUFContext* - file opened for read
+ * @param key const char* - metadata key
+ * @return const char* - NULL if absent or not a string
+ */
+const char* gguf_get_string(GGUFContext* ctx, const char* key) {
+    const GGUFScalar* v = find_scalar(ctx, key);
+    return v ? v->str : NULL;
+}
+
+/**
+ * Integer metadata value, or fallback when absent.
+ * @param ctx GGUFContext* - file opened for read
+ * @param key const char* - metadata key
+ * @param fallback int - value when absent
+ * @return int - the value
+ */
+static int scalar_int(GGUFContext* ctx, const char* key, int fallback) {
+    double v;
+    return gguf_get_number(ctx, key, &v) && v >= 0 && v <= INT_MAX ? (int)v : fallback;
 }
 
 /**
@@ -366,12 +454,6 @@ GGUFContext* gguf_open_read(const char* filepath) {
     ctx->num_tensors  = (int)num_tensors;
     ctx->num_metadata = (int)num_metadata;
     ctx->alignment    = GGUF_DEFAULT_ALIGNMENT;
-    ctx->tok          = (GGUFTokenizer){.bos_id           = -1,
-                                        .eos_id           = -1,
-                                        .unk_id           = -1,
-                                        .pad_id           = -1,
-                                        .add_bos          = -1,
-                                        .add_space_prefix = -1};
 
     for (uint64_t i = 0; i < num_metadata; i++) {
         char* key = read_gguf_string(f);
@@ -386,6 +468,9 @@ GGUFContext* gguf_open_read(const char* filepath) {
         if (!ok)
             goto malformed;
     }
+    int align = scalar_int(ctx, "general.alignment", 0);
+    if (align > 0 && (align & (align - 1)) == 0)
+        ctx->alignment = (uint32_t)align;
 
     ctx->tensors = cml_calloc(num_tensors, sizeof(GGUFTensorInfo));
     if (!ctx->tensors) {
@@ -531,7 +616,11 @@ void gguf_close(GGUFContext* ctx) {
     free_string_list(ctx->tok.tokens, ctx->tok.num_tokens);
     free_string_list(ctx->tok.merges, ctx->tok.num_merges);
     cml_free(ctx->tok.scores);
-    cml_free(ctx->tok.model);
+    for (int i = 0; i < ctx->num_kv; i++) {
+        cml_free(ctx->kv[i].key);
+        cml_free(ctx->kv[i].str);
+    }
+    cml_free(ctx->kv);
     cml_free(ctx->filepath);
     cml_free(ctx->write_data);
     cml_free(ctx);
@@ -543,7 +632,17 @@ void gguf_close(GGUFContext* ctx) {
  * @return const GGUFTokenizer* - NULL when the file has no vocab
  */
 const GGUFTokenizer* gguf_get_tokenizer(GGUFContext* ctx) {
-    return ctx && ctx->tok.tokens && ctx->tok.num_tokens > 0 ? &ctx->tok : NULL;
+    if (!ctx || !ctx->tok.tokens || ctx->tok.num_tokens <= 0)
+        return NULL;
+    GGUFTokenizer* t    = &ctx->tok;
+    t->model            = gguf_get_string(ctx, "tokenizer.ggml.model");
+    t->bos_id           = scalar_int(ctx, "tokenizer.ggml.bos_token_id", -1);
+    t->eos_id           = scalar_int(ctx, "tokenizer.ggml.eos_token_id", -1);
+    t->unk_id           = scalar_int(ctx, "tokenizer.ggml.unknown_token_id", -1);
+    t->pad_id           = scalar_int(ctx, "tokenizer.ggml.padding_token_id", -1);
+    t->add_bos          = scalar_int(ctx, "tokenizer.ggml.add_bos_token", -1);
+    t->add_space_prefix = scalar_int(ctx, "tokenizer.ggml.add_space_prefix", -1);
+    return t;
 }
 
 /**
