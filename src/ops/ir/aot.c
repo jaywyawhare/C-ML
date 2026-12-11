@@ -477,7 +477,7 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
             continue;
         }
         int arity = op == UOP_WHERE ? 3 : binary ? 2 : 1;
-        char operands[3][128], expr[2048];
+        char operands[3][256], expr[2048];
         int refs[3] = {fp->a[step], fp->b[step], fp->c[step]};
         if ((arity < 3 && refs[2] != FUSED_UNUSED_REF) ||
             (arity < 2 && refs[1] != FUSED_UNUSED_REF))
