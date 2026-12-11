@@ -2,6 +2,7 @@
 #include "core/logging.h"
 #include "ops/uops.h"
 #include "tensor/tensor.h"
+#include "tensor/tensor_views.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1244,7 +1245,7 @@ static Tensor* op_gather(const CMLONNXNode* n, TensorMap* m) {
     if (!x || !indices)
         return NULL;
     int axis = (int)attr_int(n, "axis", 0);
-    return uop_gather(x, indices, axis);
+    return tensor_index_select(x, axis, indices);
 }
 
 /**

@@ -1204,6 +1204,35 @@ static int test_writers_respect_view_offset(void) {
     return ok;
 }
 
+/**
+ * GATHER along an inner dim picks one element per row, as cross-entropy needs for [B,T,C].
+ * @return int - 1 on pass
+ */
+static int test_gather_row_pick_3d(void) {
+    int shape[]       = {2, 2, 3};
+    float data[12]    = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    int ishape[]      = {4};
+    float idx[4]      = {0, 1, 2, 0};
+    int32_t idata[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    TensorConfig i32  = {
+         .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* x           = tensor_from_data(data, shape, 3, &cpu_f32);
+    Tensor* xi          = tensor_from_data(idata, shape, 3, &i32);
+    Tensor* ix          = tensor_from_data(idx, ishape, 1, &cpu_f32);
+    Tensor* g           = uop_gather(x, ix, 2);
+    Tensor* gi          = uop_gather(xi, ix, 2);
+    const float want[4] = {0, 4, 8, 9};
+    int ok              = g && gi && g->numel == 4 && gi->numel == 4;
+    for (int i = 0; ok && i < 4; i++)
+        ok = APPROX(tensor_get_float(g, i), want[i]) && APPROX(tensor_get_float(gi, i), want[i]);
+    tensor_free(g);
+    tensor_free(gi);
+    tensor_free(ix);
+    tensor_free(xi);
+    tensor_free(x);
+    return ok;
+}
+
 static int test_safetensors_serialization(void) {
     const char* path = "/tmp/test_cml.safetensors";
 
@@ -1464,6 +1493,7 @@ int main(void) {
     TEST(gguf_serialization);
     TEST(gguf_host_device_tensor);
     TEST(writers_respect_view_offset);
+    TEST(gather_row_pick_3d);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);
     TEST(safetensors_rejects_malformed);

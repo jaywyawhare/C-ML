@@ -1873,6 +1873,13 @@ Tensor* uop_gather(Tensor* input, Tensor* indices, int dim) {
         return NULL;
     }
 
+    size_t outer = 1;
+    for (int d = 0; d < gather_dim; d++)
+        outer *= (size_t)input->shape[d];
+    if (outer != 1 && (size_t)indices->numel != outer) {
+        CML_ERR_NULL("uop_gather: indices must hold one index per row before dim");
+    }
+
     int tail     = input->ndim - 1 - gather_dim;
     int out_ndim = indices->ndim + tail;
     if (out_ndim <= 0) {

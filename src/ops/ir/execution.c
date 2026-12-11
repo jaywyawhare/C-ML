@@ -3657,46 +3657,31 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         if (dim < 0)
             dim = input->ndim + dim;
 
-        if (input->ndim == 2 && indices->ndim == 1 && dim == 1) {
-            size_t n_rows = (size_t)input->shape[0];
-            size_t n_cols = (size_t)input->shape[1];
-            for (size_t i = 0; i < n_rows && i < out->numel; i++) {
-                int idx = cml_index_read(indices, i);
-                if (idx < 0 || idx >= (int)n_cols) {
-                    LOG_ERROR("UOP_GATHER: index %d out of bounds [0, %zu)", idx, n_cols);
-                    return -1;
-                }
-                out_data[i] = input_data[i * n_cols + (size_t)idx];
-            }
-        } else {
-            if (dim < 0 || dim >= input->ndim) {
-                LOG_ERROR("UOP_GATHER: dim %d out of range for %d-dim input", dim, input->ndim);
+        if (dim < 0 || dim >= input->ndim) {
+            LOG_ERROR("UOP_GATHER: dim %d out of range for %d-dim input", dim, input->ndim);
+            return -1;
+        }
+        size_t outer_size = 1, inner_size = 1;
+        for (int d = 0; d < dim; d++)
+            outer_size *= (size_t)input->shape[d];
+        for (int d = dim + 1; d < input->ndim; d++)
+            inner_size *= (size_t)input->shape[d];
+        size_t dim_size = (size_t)input->shape[dim];
+        size_t picks    = outer_size == 1 ? indices->numel : outer_size;
+        if ((outer_size != 1 && indices->numel != outer_size) || picks * inner_size != out->numel) {
+            LOG_ERROR("UOP_GATHER: %zu indices do not match %zu rows", indices->numel, outer_size);
+            return -1;
+        }
+        for (size_t j = 0; j < picks; j++) {
+            int idx = cml_index_read(indices, j);
+            if (idx < 0 || idx >= (int)dim_size) {
+                LOG_ERROR("UOP_GATHER: index %d out of bounds [0, %zu)", idx, dim_size);
                 return -1;
             }
-
-            size_t outer_size = 1, inner_size = 1;
-            for (int d = 0; d < dim; d++)
-                outer_size *= (size_t)input->shape[d];
-            for (int d = dim + 1; d < input->ndim; d++)
-                inner_size *= (size_t)input->shape[d];
-            size_t dim_size = (size_t)input->shape[dim];
-
-            size_t out_idx = 0;
-            for (size_t o = 0; o < outer_size; o++) {
-                for (size_t j = 0; j < indices->numel; j++) {
-                    int idx = cml_index_read(indices, j);
-                    if (idx < 0 || idx >= (int)dim_size) {
-                        LOG_ERROR("UOP_GATHER: index %d out of bounds [0, %zu)", idx, dim_size);
-                        return -1;
-                    }
-                    for (size_t k = 0; k < inner_size; k++) {
-                        size_t src = o * dim_size * inner_size + (size_t)idx * inner_size + k;
-                        if (out_idx < out->numel) {
-                            out_data[out_idx++] = input_data[src];
-                        }
-                    }
-                }
-            }
+            size_t row = outer_size == 1 ? 0 : j;
+            for (size_t k = 0; k < inner_size; k++)
+                out_data[j * inner_size + k] =
+                    input_data[(row * dim_size + (size_t)idx) * inner_size + k];
         }
         break;
     }

@@ -994,18 +994,19 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             inner *= (size_t)a->shape[d];
         size_t dim_size = (size_t)a->shape[dim];
 
-        size_t oi = 0;
-        for (size_t o = 0; o < outer; o++) {
-            for (size_t j = 0; j < idx->numel; j++) {
-                int64_t iv = cml_load_i64(idx->data, j, idx->dtype);
-                if (iv < 0 || (size_t)iv >= dim_size) {
-                    LOG_ERROR("typed GATHER: index %lld out of bounds [0, %zu)", (long long)iv,
-                              dim_size);
-                    return -1;
-                }
-                for (size_t k = 0; k < inner && oi < out->numel; k++, oi++)
-                    ELEM_COPY(od, oi, ad, o * dim_size * inner + (size_t)iv * inner + k, esz);
+        size_t picks = outer == 1 ? idx->numel : outer;
+        if ((outer != 1 && idx->numel != outer) || picks * inner != out->numel)
+            return -1;
+        for (size_t j = 0; j < picks; j++) {
+            int64_t iv = cml_load_i64(idx->data, j, idx->dtype);
+            if (iv < 0 || (size_t)iv >= dim_size) {
+                LOG_ERROR("typed GATHER: index %lld out of bounds [0, %zu)", (long long)iv,
+                          dim_size);
+                return -1;
             }
+            size_t row = outer == 1 ? 0 : j;
+            for (size_t k = 0; k < inner; k++)
+                ELEM_COPY(od, j * inner + k, ad, (row * dim_size + (size_t)iv) * inner + k, esz);
         }
         return 0;
     }

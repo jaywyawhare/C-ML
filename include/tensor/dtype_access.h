@@ -48,9 +48,11 @@ static inline bool cml_dtype_direct(DType d) {
            cml_dtype_is_int(d);
 }
 
+static inline double cml_load_f64(const void* p, size_t i, DType d);
+
 /**
  * Load element `i` of buffer `p` typed as `d` as an int64, widening any integer
- * width exactly; non-integer dtypes yield 0.
+ * width exactly; floats truncate toward zero, other dtypes yield 0.
  * @param p (const void*)
  * @param i (size_t)
  * @param d (DType)
@@ -76,6 +78,10 @@ static inline int64_t cml_load_i64(const void* p, size_t i, DType d) {
     case DTYPE_UINT64:
         return (int64_t)((const uint64_t*)p)[i];
     default:
+        if (cml_dtype_is_float(d)) {
+            double v = cml_load_f64(p, i, d);
+            return v >= -9.2e18 && v <= 9.2e18 ? (int64_t)v : 0;
+        }
         return 0;
     }
 }
