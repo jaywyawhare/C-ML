@@ -101,4 +101,13 @@ if [ -n "$lib" ] && command -v readelf >/dev/null 2>&1; then
     fi
     echo "sovereign check: link deps clean ($lib)"
 fi
+leaks=$(git ls-files 'include/*.h' 'include/**/*.h' |
+    xargs grep -nE '#[[:space:]]*define[[:space:]]+_(POSIX_C|XOPEN|GNU|DEFAULT|BSD|DARWIN_C)_SOURCE' || true)
+if [ -n "$leaks" ]; then
+    echo "SOVEREIGN VIOLATION: a public header defines a feature-test macro:" >&2
+    echo "$leaks" >&2
+    echo "It leaks into every includer and hides BSD names such as INADDR_LOOPBACK on macOS." >&2
+    echo "Define it at the top of the .c file that needs it instead." >&2
+    exit 1
+fi
 echo "sovereign check: clean ($(printf '%s\n' "${core[@]}" | grep -c . ) portable core files, 0 forbidden deps)"

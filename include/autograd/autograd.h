@@ -1,10 +1,6 @@
 #ifndef CML_AUTOGRAD_H
 #define CML_AUTOGRAD_H
 
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
-
 #include "core/logging.h"
 #include "alloc/memory_management.h"
 #include "tensor/tensor.h"
