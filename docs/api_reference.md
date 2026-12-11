@@ -210,6 +210,13 @@ wrapper) hold a tensor safely across a graph teardown. While a tensor is pinned,
 under the owner; the eventual `tensor_release()` performs the real free. See
 [Memory Management → Tensor Reference Counting and External Ownership](memory_management.md#tensor-reference-counting-and-external-ownership).
 
+On the CPU, the fusion scheduler may fold an intermediate result into its only
+consumer: elementwise chains collapse into one kernel, a bias/activation chain
+runs inside the matmul, and an elementwise producer feeding a last-axis
+`sum`/`mean`/`max` runs row by row inside the reduction. A folded intermediate
+is never written, so reading it afterwards fails. `tensor_pin()` an intermediate
+before execution if you need to read it later; pinned results are never folded.
+
 ### Example
 
 ```c

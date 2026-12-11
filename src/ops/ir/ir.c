@@ -116,6 +116,27 @@ CMLGraph_t cml_ir_new(IRTarget target) {
 }
 
 /**
+ * Free a fused elementwise step program and its index maps.
+ * @param p (FusedElementwiseParams*)
+ * @return (void)
+ */
+static void fused_params_free(FusedElementwiseParams* p) {
+    if (!p)
+        return;
+    cml_free(p->op);
+    cml_free(p->a);
+    cml_free(p->b);
+    cml_free(p->c);
+    cml_free(p->konst);
+    if (p->in_index) {
+        for (int i = 0; i < p->num_in; i++)
+            cml_free(p->in_index[i]);
+        cml_free(p->in_index);
+    }
+    cml_free(p);
+}
+
+/**
  * Free the op-specific params struct owned by @p node, dispatching on node type.
  * @param node (struct IRNode*)
  * @return (void)
@@ -161,20 +182,6 @@ void cml_ir_free_node_params(struct IRNode* node) {
         ClampParams* p = (ClampParams*)node->params;
         if (p)
             cml_free(p);
-        break;
-    }
-    case UOP_PROD:
-    case UOP_ARGMAX:
-    case UOP_ARGMIN:
-    case UOP_SUM:
-    case UOP_MAX_REDUCE:
-    case UOP_MEAN: {
-        ReduceParams* p = (ReduceParams*)node->params;
-        if (p) {
-            if (p->dims)
-                cml_free(p->dims);
-            cml_free(p);
-        }
         break;
     }
     case UOP_CUMSUM: {
@@ -306,6 +313,12 @@ void cml_ir_free_node_params(struct IRNode* node) {
             cml_free(p);
         break;
     }
+    case UOP_PROD:
+    case UOP_ARGMAX:
+    case UOP_ARGMIN:
+    case UOP_SUM:
+    case UOP_MAX_REDUCE:
+    case UOP_MEAN:
     case UOP_MIN_REDUCE:
     case UOP_VAR:
     case UOP_STD:
@@ -314,8 +327,7 @@ void cml_ir_free_node_params(struct IRNode* node) {
     case UOP_LOGSUMEXP: {
         ReduceParams* p = (ReduceParams*)node->params;
         if (p) {
-            if (p->dims)
-                cml_free(p->dims);
+            cml_free(p->dims);
             cml_free(p);
         }
         break;
@@ -443,35 +455,10 @@ void cml_ir_free_node_params(struct IRNode* node) {
             cml_free(p);
         break;
     }
-    case UOP_FUSED_ELEMENTWISE: {
-        FusedElementwiseParams* p = (FusedElementwiseParams*)node->params;
-        if (p) {
-            cml_free(p->op);
-            cml_free(p->a);
-            cml_free(p->b);
-            cml_free(p->c);
-            cml_free(p->konst);
-            if (p->in_index) {
-                for (int i = 0; i < p->num_in; i++)
-                    cml_free(p->in_index[i]);
-                cml_free(p->in_index);
-            }
-            cml_free(p);
-        }
+    case UOP_FUSED_ELEMENTWISE:
+    case UOP_MATMUL:
+        fused_params_free((FusedElementwiseParams*)node->params);
         break;
-    }
-    case UOP_MATMUL: {
-        FusedElementwiseParams* p = (FusedElementwiseParams*)node->params;
-        if (p) {
-            cml_free(p->op);
-            cml_free(p->a);
-            cml_free(p->b);
-            cml_free(p->c);
-            cml_free(p->konst);
-            cml_free(p);
-        }
-        break;
-    }
     case UOP_MAXPOOL2D:
     case UOP_AVGPOOL2D: {
         Pool2DParams* p = (Pool2DParams*)node->params;
@@ -696,6 +683,8 @@ void cml_ir_release_node_storage(struct IRNode* node) {
         free_fused_kernel(node->fused_kernel);
     }
 
+    fused_params_free(node->prologue);
+    node->prologue = NULL;
     cml_ir_free_node_params(node);
 }
 
@@ -1749,6 +1738,25 @@ static void ir_free_input_shapes(int** shapes, int* ndims, int count) {
 }
 
 /**
+ * Replace a node's input list, freeing the old inputs, producers and recorded input shapes.
+ * @param node (struct IRNode*)
+ * @param inputs (Tensor**)
+ * @param input_nodes (struct IRNode**)
+ * @param n (int)
+ * @return (void)
+ */
+void cml_ir_set_inputs(struct IRNode* node, Tensor** inputs, struct IRNode** input_nodes, int n) {
+    ir_free_input_shapes(node->input_shapes, node->input_ndims, node->num_inputs);
+    node->input_shapes = NULL;
+    node->input_ndims  = NULL;
+    cml_free(node->inputs);
+    cml_free(node->input_nodes);
+    node->inputs      = inputs;
+    node->input_nodes = input_nodes;
+    node->num_inputs  = n;
+}
+
+/**
  * Compute and store the broadcasted output shape for a multi-input node;
  * logs the operand shapes and failing dim and returns -1 on mismatch or allocation failure.
  * @param node (struct IRNode*)
@@ -2072,7 +2080,7 @@ static int cml_stack_is_internal(const char* folded) {
     static const char* passes[] = {
         "cml_ir_decompose",
         "cml_ir_fuse_elementwise",
-        "cml_ir_fuse_matmul_epilogue",
+        "cml_ir_fuse_into_consumers",
         "cml_ir_optimize",
         "cml_ir_execute",
         "cpu_execute_ir",

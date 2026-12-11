@@ -363,7 +363,8 @@ static bool fast_bcast_ok(const Tensor* in, const Tensor* out) {
  * @return (int)
  */
 int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
-    if (!node || !out_buf || !node->output || node->output->dtype != DTYPE_FLOAT32)
+    if (!node || !out_buf || !node->output || node->output->dtype != DTYPE_FLOAT32 ||
+        cml_ir_node_host_fused(node))
         return -1;
     for (int k = 0; k < node->num_inputs; k++)
         if (!node->inputs || !node->inputs[k] || !fast_bcast_ok(node->inputs[k], node->output))

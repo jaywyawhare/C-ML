@@ -215,6 +215,11 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
     if (!t)
         return NULL;
 
+    if (!t->ir_node && t->ir_context && !t->data && t->numel > 0) {
+        *rc = -1;
+        CML_ERR_NULL(
+            "tensor was fused into its consumer; tensor_pin it before execution to read it");
+    }
     if (!t->ir_node || !t->ir_context) {
         return t->data;
     }

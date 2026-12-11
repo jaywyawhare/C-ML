@@ -1216,7 +1216,7 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
     if (out->dtype != DTYPE_FLOAT32 || out->numel == 0)
         return -1;
 
-    if (node->type == UOP_MATMUL && node->params)
+    if (cml_ir_node_host_fused(node))
         return -1;
 
     int op_code = 0;

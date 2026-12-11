@@ -1621,14 +1621,13 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             return cpu_execute_node(node);
     }
 
-    if (type == UOP_CONV2D || type == UOP_STRIDE || type == UOP_SLICE)
+    if (type == UOP_CONV2D || type == UOP_STRIDE || type == UOP_SLICE ||
+        cml_ir_node_host_fused(node))
         return cpu_execute_node(node);
 
     if (type == UOP_MATMUL) {
         if (node->num_inputs >= 2 && node->inputs[1] &&
             node->inputs[1]->quant_type != CML_QUANT_NONE)
-            return cpu_execute_node(node);
-        if (node->params)
             return cpu_execute_node(node);
         extern CMLBlasContext* get_blas_context(void);
         CMLBlasContext* blas = get_blas_context();

@@ -1,5 +1,6 @@
 #include "ops/ir/ir.h"
 #include "ops/ir/internal.h"
+#include "ops/ir/intern.h"
 #include "ops/uops.h"
 #include "tensor/tensor.h"
 #include "ops/ir/rangeify.h"
@@ -106,16 +107,53 @@ static size_t node_numel(struct IRNode* n) {
  * @return (int)
  */
 static int is_trailing_bcast(struct IRNode* rootnode, Tensor* in) {
-    if (!in || !in->shape || in->ndim <= 0)
+    if (!in)
         return 0;
     int ond  = rootnode->output ? rootnode->output->ndim : rootnode->output_ndim;
     int* osh = rootnode->output ? rootnode->output->shape : rootnode->output_shape;
-    if (!osh || ond <= 0 || in->ndim > ond)
-        return 0;
-    for (int i = 0; i < in->ndim; i++)
-        if (in->shape[i] != osh[ond - in->ndim + i])
-            return 0;
-    return 1;
+    return tensor_trailing_bcast_numel(in->shape, in->ndim, osh, ond) == in->numel;
+}
+
+/**
+ * Whether a node's output may be folded away: nothing pinned it for reading after execution.
+ * @param n (const struct IRNode*)
+ * @return (bool)
+ */
+static bool absorbable(const struct IRNode* n) {
+    return n->output && n->output->external_refs == 0;
+}
+
+/**
+ * Whether an op reduces with a slab kernel that can take an elementwise prologue.
+ * @param t (UOpType)
+ * @return (bool)
+ */
+static bool is_slab_reduce(UOpType t) {
+    return t == UOP_SUM || t == UOP_MEAN || t == UOP_MAX_REDUCE;
+}
+
+/**
+ * Whether an op runs bit-identically as a lone fused step and in the plain interpreter.
+ * @param t (UOpType)
+ * @return (bool)
+ */
+static bool fuse_alone_exact(UOpType t) {
+    return t == UOP_ADD || t == UOP_SUB || t == UOP_MUL || t == UOP_NEG || t == UOP_ABS;
+}
+
+/**
+ * Count the input edges of a fusion group that read tensor t.
+ * @param members (struct IRNode* const*)
+ * @param m (int)
+ * @param t (const Tensor*)
+ * @return (int)
+ */
+static int member_reads(struct IRNode* const* members, int m, const Tensor* t) {
+    int reads = 0;
+    for (int s = 0; s < m; s++)
+        for (int k = 0; members[s]->inputs && k < members[s]->num_inputs; k++)
+            reads += members[s]->inputs[k] == t;
+    return reads;
 }
 
 static __thread int g_fe_allow_grad = 0;
@@ -224,19 +262,22 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
         }
     }
 
-    int* use = cml_calloc((size_t)n, sizeof(int));
+    int* use = cml_calloc((size_t)n * 2, sizeof(int));
     if (!use) {
         cml_free(nodes);
         return 0;
     }
+    int* feeds_reduce = use + n;
     for (int i = 0; i < n; i++) {
         struct IRNode* nd = nodes[i];
         for (int k = 0; k < nd->num_inputs && nd->inputs; k++) {
             Tensor* in = nd->inputs[k];
             if (in && in->ir_node) {
                 int pid = find_idx(nodes, n, (struct IRNode*)in->ir_node);
-                if (pid >= 0)
+                if (pid >= 0) {
                     use[pid]++;
+                    feeds_reduce[pid] |= is_slab_reduce(nd->type);
+                }
             }
         }
     }
@@ -287,7 +328,7 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
                     continue;
                 if (prod->is_executed || (prod->output && prod->output->is_executed))
                     continue;
-                if (use[pid] != 1)
+                if (use[pid] != 1 || !absorbable(prod))
                     continue;
                 if (node_numel(prod) != onumel)
                     continue;
@@ -297,9 +338,9 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
                 members[m++]  = prod;
             }
         }
-        if (m < 2) {
+        if (m < 2 && !(use[r] == 1 && feeds_reduce[r] && fuse_alone_exact(root->type) &&
+                       !root->requires_grad))
             continue;
-        }
 
         for (int i = 0; i < m; i++)
             for (int j = i + 1; j < m; j++)
@@ -473,7 +514,8 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
                         cml_st_fuse_hits++;
                         if (nchain == 1) {
                             int mvid = find_idx(nodes, n, chain[0]);
-                            if (mvid >= 0 && use[mvid] == 1 && ndead < 32)
+                            if (mvid >= 0 && absorbable(chain[0]) && ndead < 32 &&
+                                use[mvid] == member_reads(members, m, chain[0]->output))
                                 dead_mv[ndead++] = chain[0];
                         }
                     } else {
@@ -584,22 +626,245 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
 }
 
 /**
- * Fold a fused bias/activation epilogue into its matmul node; returns the number of matmuls fused.
+ * Whether a fused node reads any operand through a movement index map.
+ * @param sf (const FusedElementwiseParams*)
+ * @return (bool)
+ */
+static bool fused_has_index_map(const FusedElementwiseParams* sf) {
+    for (int k = 0; sf->in_index && k < sf->num_in; k++)
+        if (sf->in_index[k])
+            return true;
+    return false;
+}
+
+/**
+ * Whether a node may still be rewritten: not executed and off the gradient path.
+ * @param n (const struct IRNode*)
+ * @return (bool)
+ */
+static bool node_foldable(const struct IRNode* n) {
+    return n && n->output && !n->is_executed && !n->output->is_executed && !n->requires_grad;
+}
+
+/**
+ * Unlink a folded-away node from the graph list and free it.
+ * @param ir (CMLGraph_t)
+ * @param F (struct IRNode*)
+ * @param heir (struct IRNode*)
+ * @return (void)
+ */
+static void unlink_folded(CMLGraph_t ir, struct IRNode* F, struct IRNode* heir) {
+    struct IRNode* prev = NULL;
+    for (struct IRNode* p = ir->head; p && p != F; p = p->next)
+        prev = p;
+    if (prev)
+        prev->next = F->next;
+    else
+        ir->head = F->next;
+    if (ir->tail == F)
+        ir->tail = prev;
+    cml_ir_replace_refs(ir, F, heir);
+    F->output = NULL;
+    cml_ir_hand_off_edge_refs(F, heir, heir);
+    cml_ir_destroy_node(ir, F);
+    ir->node_count -= 1;
+}
+
+/**
+ * Fold the fused bias/activation consumer F into matmul M as an epilogue.
+ * @param ir (CMLGraph_t)
+ * @param M (struct IRNode*)
+ * @param F (struct IRNode*)
+ * @param mi (int)
+ * @return (bool)
+ */
+static bool fold_matmul_epilogue(CMLGraph_t ir, struct IRNode* M, struct IRNode* F, int mi) {
+    if (M->type != UOP_MATMUL || M->params || F->type != UOP_FUSED_ELEMENTWISE || !F->params)
+        return false;
+    if (!node_is_f32(F) || !node_is_f32(M) || node_numel(F) != node_numel(M))
+        return false;
+    FusedElementwiseParams* sf = (FusedElementwiseParams*)F->params;
+    if (F->num_inputs > 33 || sf->num_steps <= 0 || fused_has_index_map(sf))
+        return false;
+
+    int ns                     = sf->num_steps;
+    int num_epi                = F->num_inputs - 1;
+    FusedElementwiseParams* ep = cml_calloc(1, sizeof(FusedElementwiseParams));
+    Tensor** newin             = cml_malloc((size_t)(2 + num_epi) * sizeof(Tensor*));
+    if (ep) {
+        ep->num_steps = ns;
+        ep->op        = cml_malloc((size_t)ns * sizeof(UOpType));
+        ep->a         = cml_malloc((size_t)ns * sizeof(int));
+        ep->b         = cml_malloc((size_t)ns * sizeof(int));
+        ep->c         = cml_malloc((size_t)ns * sizeof(int));
+        ep->konst     = cml_malloc((size_t)ns * sizeof(float));
+    }
+    if (!ep || !newin || !ep->op || !ep->a || !ep->b || !ep->c || !ep->konst) {
+        if (ep) {
+            cml_free(ep->op);
+            cml_free(ep->a);
+            cml_free(ep->b);
+            cml_free(ep->c);
+            cml_free(ep->konst);
+        }
+        cml_free(ep);
+        cml_free(newin);
+        return false;
+    }
+#define REMAP(r) ((r) < 0 ? (r) : ((r) == mi ? MATMUL_ACC_REF : ((r) > mi ? (r) - 1 : (r))))
+    for (int s = 0; s < ns; s++) {
+        ep->op[s]    = sf->op[s];
+        ep->konst[s] = sf->konst[s];
+        ep->a[s]     = REMAP(sf->a[s]);
+        ep->b[s]     = REMAP(sf->b[s]);
+        ep->c[s]     = REMAP(sf->c[s]);
+    }
+#undef REMAP
+
+    struct IRNode** newsrc = cml_calloc((size_t)(2 + num_epi), sizeof(struct IRNode*));
+    newin[0]               = M->inputs[0];
+    newin[1]               = M->inputs[1];
+    int w                  = 2;
+    for (int k = 0; k < F->num_inputs; k++)
+        if (k != mi) {
+            if (newsrc)
+                newsrc[w] = cml_ir_producer(F, k);
+            newin[w++] = F->inputs[k];
+        }
+    if (newsrc) {
+        newsrc[0] = cml_ir_producer(M, 0);
+        newsrc[1] = cml_ir_producer(M, 1);
+    }
+    cml_ir_set_inputs(M, newin, newsrc, 2 + num_epi);
+    M->edge_refs &= 3;
+    M->params = ep;
+
+    M->output->ir_node = NULL;
+    cml_ir_adopt_detached(ir, M->output);
+    M->output          = F->output;
+    M->output->ir_node = M;
+    cml_ir_set_output_shape(M, F->output_shape, F->output_ndim);
+    F->output_shape = NULL;
+    M->id           = F->id;
+    cml_ir_replace_refs(ir, M, NULL);
+    unlink_folded(ir, F, M);
+    return true;
+}
+
+/**
+ * Fold the elementwise producer F into its single-axis SUM, MEAN or MAX_REDUCE consumer R.
+ * @param ir (CMLGraph_t)
+ * @param F (struct IRNode*)
+ * @param R (struct IRNode*)
+ * @return (bool)
+ */
+static bool fold_reduce_prologue(CMLGraph_t ir, struct IRNode* F, struct IRNode* R) {
+    if (!is_slab_reduce(R->type))
+        return false;
+    const ReduceParams* rp = (const ReduceParams*)R->params;
+    if (!rp || R->prologue || rp->num_dims != 1 || !rp->dims || R->num_inputs != 1)
+        return false;
+    FusedElementwiseParams* sf = (FusedElementwiseParams*)F->params;
+    if (F->type != UOP_FUSED_ELEMENTWISE || !sf || sf->num_steps <= 0)
+        return false;
+    if (F->num_inputs > 32 || !node_is_f32(F) || !node_is_f32(R))
+        return false;
+    for (int k = 0; k < F->num_inputs; k++)
+        if (!F->inputs[k] || F->inputs[k]->dtype != DTYPE_FLOAT32)
+            return false;
+    Tensor* mid  = F->output;
+    size_t outer = 0, len = 0, inner = 0;
+    if (!cml_reduce_axis_split(mid->shape, mid->ndim, rp, &outer, &len, &inner) || len == 0 ||
+        inner == 0 || node_numel(R) != outer * inner)
+        return false;
+
+    bool held_mid = R->edge_refs & 1;
+    cml_intern_remove(ir->intern_table, R);
+    R->prologue       = sf;
+    R->prologue_len   = len;
+    R->prologue_inner = inner;
+    F->params         = NULL;
+    cml_ir_set_inputs(R, F->inputs, F->input_nodes, F->num_inputs);
+    R->edge_refs   = F->edge_refs;
+    F->inputs      = NULL;
+    F->input_nodes = NULL;
+    F->num_inputs  = 0;
+    F->edge_refs   = 0;
+
+    mid->ir_node = NULL;
+    cml_ir_adopt_detached(ir, mid);
+    unlink_folded(ir, F, NULL);
+    if (held_mid)
+        tensor_free(mid);
+    return true;
+}
+
+/**
+ * Fold a single-use 2-D transpose into the plain matmul reading it, as a GEMM transpose flag.
+ * @param ir (CMLGraph_t)
+ * @param P (struct IRNode*)
+ * @param M (struct IRNode*)
+ * @param k (int)
+ * @return (bool)
+ */
+static bool fold_matmul_transpose(CMLGraph_t ir, struct IRNode* P, struct IRNode* M, int k) {
+    if (P->type != UOP_PERMUTE || M->type != UOP_MATMUL || M->params || k > 1 ||
+        (M->gemm_trans & (1u << k)) || P->num_inputs != 1 || !P->inputs || M->num_inputs != 2)
+        return false;
+    const PermuteParams* pp = (const PermuteParams*)P->params;
+    Tensor* base            = P->inputs[0];
+    Tensor* other           = M->inputs[1 - k];
+    if (!pp || pp->num_dims != 2 || !pp->perm || pp->perm[0] != 1 || pp->perm[1] != 0 || !base ||
+        base->ndim != 2 || !base->is_contiguous || base->storage_offset != 0 || !other ||
+        other->ndim != 2 || !node_is_f32(M) || base->dtype != DTYPE_FLOAT32 ||
+        other->dtype != DTYPE_FLOAT32 || other->quant_type != CML_QUANT_NONE ||
+        base->quant_type != CML_QUANT_NONE)
+        return false;
+
+    Tensor* mid  = P->output;
+    bool held    = M->edge_refs & (1ull << k);
+    M->inputs[k] = base;
+    if (M->input_nodes)
+        M->input_nodes[k] = cml_ir_producer(P, 0);
+    M->edge_refs &= ~(1ull << k);
+    if (P->edge_refs & 1) {
+        M->edge_refs |= 1ull << k;
+        P->edge_refs = 0;
+    }
+    M->gemm_trans |= (unsigned char)(1u << k);
+    cml_intern_remove(ir->intern_table, M);
+
+    mid->ir_node = NULL;
+    cml_ir_adopt_detached(ir, mid);
+    unlink_folded(ir, P, NULL);
+    if (held)
+        tensor_free(mid);
+    return true;
+}
+
+/**
+ * Fold one single-use producer into its consumer (matmul transpose or epilogue, reduce prologue).
  * @param ir (CMLGraph_t)
  * @return (int)
  */
-static int fuse_matmul_epilogue_once(CMLGraph_t ir) {
+static int fuse_into_consumer_once(CMLGraph_t ir) {
     if (!ir || !ir->head || !cml_ir_fusion_enabled())
         return 0;
-    int n = 0;
-    for (struct IRNode* p = ir->head; p; p = p->next)
-        n++;
-    if (n < 2)
+    int n          = 0;
+    bool candidate = false;
+    for (struct IRNode* p = ir->head; p; p = p->next, n++)
+        candidate = candidate || ((p->type == UOP_FUSED_ELEMENTWISE || p->type == UOP_PERMUTE) &&
+                                  node_foldable(p));
+    if (n < 2 || !candidate)
         return 0;
 
     struct IRNode** nodes = cml_malloc((size_t)n * sizeof(struct IRNode*));
-    if (!nodes)
+    int* use              = cml_calloc((size_t)n * 3, sizeof(int));
+    if (!nodes || !use) {
+        cml_free(nodes);
+        cml_free(use);
         return 0;
+    }
     {
         int i = 0;
         for (struct IRNode* p = ir->head; p; p = p->next) {
@@ -607,158 +872,33 @@ static int fuse_matmul_epilogue_once(CMLGraph_t ir) {
             p->scratch_idx = i++;
         }
     }
-    int* use = cml_calloc((size_t)n, sizeof(int));
-    if (!use) {
-        cml_free(nodes);
-        return 0;
-    }
+    int* cons   = use + n;
+    int* cons_k = use + 2 * (size_t)n;
     for (int i = 0; i < n; i++) {
         struct IRNode* nd = nodes[i];
         for (int k = 0; k < nd->num_inputs && nd->inputs; k++) {
             Tensor* in = nd->inputs[k];
             if (in && in->ir_node) {
                 int pid = find_idx(nodes, n, (struct IRNode*)in->ir_node);
-                if (pid >= 0)
-                    use[pid]++;
+                if (pid >= 0 && use[pid]++ == 0) {
+                    cons[pid]   = i;
+                    cons_k[pid] = k;
+                }
             }
         }
     }
 
     int fused = 0;
-    for (int i = 0; i < n; i++) {
-        struct IRNode* M = nodes[i];
-        if (M->type != UOP_MATMUL || M->params)
+    for (int i = 0; i < n && !fused; i++) {
+        struct IRNode* P = nodes[i];
+        if (use[i] != 1 || !node_foldable(P) || !absorbable(P))
             continue;
-        if (M->is_executed || (M->output && M->output->is_executed))
+        struct IRNode* C = nodes[cons[i]];
+        int k            = cons_k[i];
+        if (!node_foldable(C) || C->inputs[k] != P->output)
             continue;
-        if (M->requires_grad)
-            continue;
-        if (use[i] != 1 || !M->output)
-            continue;
-        struct IRNode* F = NULL;
-        int mi           = -1;
-        for (int j = 0; j < n && !F; j++) {
-            struct IRNode* c = nodes[j];
-            for (int k = 0; k < c->num_inputs && c->inputs; k++)
-                if (c->inputs[k] == M->output) {
-                    F  = c;
-                    mi = k;
-                    break;
-                }
-        }
-        if (!F || F->type != UOP_FUSED_ELEMENTWISE || !F->params)
-            continue;
-        if (F->requires_grad)
-            continue;
-        if (!F->output || !node_is_f32(F) || !node_is_f32(M))
-            continue;
-        if (node_numel(F) != node_numel(M))
-            continue;
-        FusedElementwiseParams* sf = (FusedElementwiseParams*)F->params;
-        if (F->num_inputs > 33 || sf->num_steps <= 0)
-            continue;
-        int has_index_map = 0;
-        for (int k = 0; sf->in_index && k < sf->num_in; k++)
-            if (sf->in_index[k])
-                has_index_map = 1;
-        if (has_index_map)
-            continue;
-
-        int ns                     = sf->num_steps;
-        FusedElementwiseParams* ep = cml_malloc(sizeof(FusedElementwiseParams));
-        if (!ep)
-            continue;
-        ep->num_steps = ns;
-        ep->num_in    = 0;
-        ep->in_index  = NULL;
-        ep->op        = cml_malloc((size_t)ns * sizeof(UOpType));
-        ep->a         = cml_malloc((size_t)ns * sizeof(int));
-        ep->b         = cml_malloc((size_t)ns * sizeof(int));
-        ep->c         = cml_malloc((size_t)ns * sizeof(int));
-        ep->konst     = cml_malloc((size_t)ns * sizeof(float));
-        if (!ep->op || !ep->a || !ep->b || !ep->c || !ep->konst) {
-            cml_free(ep->op);
-            cml_free(ep->a);
-            cml_free(ep->b);
-            cml_free(ep->c);
-            cml_free(ep->konst);
-            cml_free(ep);
-            continue;
-        }
-#define REMAP(r) ((r) < 0 ? (r) : ((r) == mi ? MATMUL_ACC_REF : ((r) > mi ? (r) - 1 : (r))))
-        for (int s = 0; s < ns; s++) {
-            ep->op[s]    = sf->op[s];
-            ep->konst[s] = sf->konst[s];
-            ep->a[s]     = REMAP(sf->a[s]);
-            ep->b[s]     = REMAP(sf->b[s]);
-            ep->c[s]     = REMAP(sf->c[s]);
-        }
-#undef REMAP
-
-        int num_epi    = F->num_inputs - 1;
-        Tensor** newin = cml_malloc((size_t)(2 + num_epi) * sizeof(Tensor*));
-        if (!newin) {
-            cml_free(ep->op);
-            cml_free(ep->a);
-            cml_free(ep->b);
-            cml_free(ep->c);
-            cml_free(ep->konst);
-            cml_free(ep);
-            continue;
-        }
-        struct IRNode** newsrc = cml_calloc((size_t)(2 + num_epi), sizeof(struct IRNode*));
-        newin[0]               = M->inputs[0];
-        newin[1]               = M->inputs[1];
-        int w                  = 2;
-        for (int k = 0; k < F->num_inputs; k++)
-            if (k != mi) {
-                if (newsrc)
-                    newsrc[w] = cml_ir_producer(F, k);
-                newin[w++] = F->inputs[k];
-            }
-        if (newsrc) {
-            newsrc[0] = cml_ir_producer(M, 0);
-            newsrc[1] = cml_ir_producer(M, 1);
-        }
-        cml_free(M->inputs);
-        M->inputs = newin;
-        M->edge_refs &= 3;
-        cml_free(M->input_nodes);
-        M->input_nodes = newsrc;
-        M->num_inputs  = 2 + num_epi;
-        M->params      = ep;
-
-        if (M->output) {
-            M->output->ir_node = NULL;
-            cml_ir_adopt_detached(ir, M->output);
-        }
-        M->output = F->output;
-        if (M->output)
-            M->output->ir_node = M;
-        cml_ir_set_output_shape(M, F->output_shape, F->output_ndim);
-        F->output_shape = NULL;
-        M->id           = F->id;
-        cml_ir_replace_refs(ir, M, NULL);
-        cml_ir_replace_refs(ir, F, M);
-
-        struct IRNode* prev = NULL;
-        for (struct IRNode* p = ir->head; p && p != F; p = p->next)
-            prev = p;
-        if (prev)
-            prev->next = F->next;
-        else
-            ir->head = F->next;
-        if (ir->tail == F)
-            ir->tail = prev;
-        F->output = NULL;
-        cml_ir_hand_off_edge_refs(F, M, M);
-        cml_ir_destroy_node(ir, F);
-
-        ir->node_count -= 1;
-        fused++;
-        cml_free(nodes);
-        cml_free(use);
-        return fused;
+        fused = fold_matmul_transpose(ir, P, C, k) || fold_matmul_epilogue(ir, P, C, k) ||
+                fold_reduce_prologue(ir, P, C);
     }
 
     cml_free(nodes);
@@ -773,9 +913,55 @@ static int fuse_matmul_epilogue_once(CMLGraph_t ir) {
  * @param ir (CMLGraph_t)
  * @return (int)
  */
-int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir) {
+int cml_ir_fuse_into_consumers(CMLGraph_t ir) {
     int total = 0;
-    while (fuse_matmul_epilogue_once(ir) > 0)
+    while (fuse_into_consumer_once(ir) > 0)
         total++;
     return total;
+}
+
+/**
+ * Split a single-axis reduce over an input of rank >= 2 into outer, axis length and inner extents.
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @param rp (const ReduceParams*)
+ * @param outer (size_t*)
+ * @param len (size_t*)
+ * @param inner (size_t*)
+ * @return (bool)
+ */
+bool cml_reduce_axis_split(const int* shape, int ndim, const ReduceParams* rp, size_t* outer,
+                           size_t* len, size_t* inner) {
+    if (!shape || !rp || rp->num_dims != 1 || !rp->dims || ndim < 2)
+        return false;
+    int d = rp->dims[0] < 0 ? rp->dims[0] + ndim : rp->dims[0];
+    if (d < 0 || d >= ndim)
+        return false;
+    *outer = 1;
+    *inner = 1;
+    for (int i = 0; i < d; i++)
+        *outer *= (size_t)shape[i];
+    for (int i = d + 1; i < ndim; i++)
+        *inner *= (size_t)shape[i];
+    *len = (size_t)shape[d];
+    return true;
+}
+
+/**
+ * Fused elementwise prologue folded into a SUM, MEAN or MAX_REDUCE node, or NULL.
+ * @param node (const struct IRNode*)
+ * @return (const FusedElementwiseParams*)
+ */
+const FusedElementwiseParams* cml_ir_reduce_prologue(const struct IRNode* node) {
+    return node ? node->prologue : NULL;
+}
+
+/**
+ * Whether a node carries a folded epilogue or prologue that only the CPU interpreter runs.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+bool cml_ir_node_host_fused(const struct IRNode* node) {
+    return node && ((node->type == UOP_MATMUL && (node->params || node->gemm_trans)) ||
+                    cml_ir_reduce_prologue(node));
 }

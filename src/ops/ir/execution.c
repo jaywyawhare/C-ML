@@ -1665,10 +1665,14 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
             splat[j] = v;
         return splat;
     }
-    if (i0 + (size_t)bs <= n)
-        return d + i0;
-    for (int j = 0; j < bs; j++)
-        splat[j] = d[(i0 + (size_t)j) % n];
+    size_t p = i0 % n;
+    if (p + (size_t)bs <= n)
+        return d + p;
+    for (int j = 0; j < bs; j++) {
+        splat[j] = d[p];
+        if (++p == n)
+            p = 0;
+    }
     return splat;
 }
 
@@ -1795,80 +1799,13 @@ static void fused_eval_block(UOpType t, const float* pa, const float* pb, const 
 }
 
 /**
- * Scalar evaluation of one fused op (matmul epilogue, applied per output element
- * after the gemm). Mirrors fused_eval_block.
- * @param t (UOpType)
- * @param a (float)
- * @param b (float)
- * @param c (float)
- * @param k (float)
- * @return (float)
- */
-static inline float fe_scalar_eval(UOpType t, float a, float b, float c, float k) {
-    if (a != a && (t == UOP_ADD || t == UOP_SUB || t == UOP_MUL || t == UOP_DIV || t == UOP_MAX ||
-                   t == UOP_MINIMUM))
-        return a + a;
-    switch (t) {
-    case UOP_ADD:
-        return a + b;
-    case UOP_SUB:
-        return a - b;
-    case UOP_MUL:
-        return a * b;
-    case UOP_DIV:
-        return a / b;
-    case UOP_MAX:
-        return b != b ? b + b : (a > b ? a : b);
-    case UOP_MINIMUM:
-        return b != b ? b + b : (a < b ? a : b);
-    case UOP_POW:
-        return powf(a, b);
-    case UOP_NEG:
-        return -a;
-    case UOP_RECIP:
-        return 1.0f / a;
-    case UOP_EXP:
-        return expf(a);
-    case UOP_LOG:
-        return logf(a);
-    case UOP_SQRT:
-        return sqrtf(a);
-    case UOP_SIN:
-        return sinf(a);
-    case UOP_COS:
-        return cosf(a);
-    case UOP_ABS:
-        return fabsf(a);
-    case UOP_RELU:
-        return a < 0.0f ? 0.0f : a;
-    case UOP_CMPLT:
-        return a < b ? 1.0f : 0.0f;
-    case UOP_CMPLE:
-        return a <= b ? 1.0f : 0.0f;
-    case UOP_CMPGT:
-        return a > b ? 1.0f : 0.0f;
-    case UOP_CMPGE:
-        return a >= b ? 1.0f : 0.0f;
-    case UOP_CMPEQ:
-        return a == b ? 1.0f : 0.0f;
-    case UOP_CMPNE:
-        return a != b ? 1.0f : 0.0f;
-    case UOP_WHERE:
-        return a != 0.0f ? b : c;
-    case UOP_FILL:
-        return k;
-    default:
-        return 0.0f;
-    }
-}
-
-/**
  * Check every fused step's operand refs against the op's arity, prior steps and the input count.
  * @param fp (const FusedElementwiseParams*)
  * @param ni (int)
+ * @param acc_ok (bool)
  * @return (bool)
  */
-static bool fused_refs_valid(const FusedElementwiseParams* fp, int ni) {
+static bool fused_refs_valid(const FusedElementwiseParams* fp, int ni, bool acc_ok) {
     for (int s = 0; s < fp->num_steps; s++) {
         UOpType t   = fp->op[s];
         int arity   = t == UOP_FILL    ? 0
@@ -1885,6 +1822,8 @@ static bool fused_refs_valid(const FusedElementwiseParams* fp, int ni) {
                     return false;
                 continue;
             }
+            if (r == MATMUL_ACC_REF && acc_ok)
+                continue;
             if (r < 0 ? (-r - 1 >= s) : (r >= ni))
                 return false;
         }
@@ -1893,50 +1832,237 @@ static bool fused_refs_valid(const FusedElementwiseParams* fp, int ni) {
 }
 
 /**
+ * Validate a fused step program and bind its external operands from node inputs.
+ * @param node (const struct IRNode*)
+ * @param fp (const FusedElementwiseParams*)
+ * @param first (int)
+ * @param acc_ok (bool)
+ * @param ind (const float**)
+ * @param innum (size_t*)
+ * @return (int)
+ */
+static int fused_bind(const struct IRNode* node, const FusedElementwiseParams* fp, int first,
+                      bool acc_ok, const float** ind, size_t* innum) {
+    int ne = node->num_inputs - first;
+    if (!fp || fp->num_steps <= 0 || fp->num_steps > 256 || ne < 0 || ne > 32 ||
+        (ne > 0 && !node->inputs) || !fp->op || !fp->a || !fp->b || !fp->c || !fp->konst ||
+        !fused_refs_valid(fp, ne, acc_ok))
+        return -1;
+    for (int s = 0; s < fp->num_steps; s++)
+        if (!cml_fuse_elementwise_supported(fp->op[s])) {
+            LOG_ERROR("fused f32 elementwise: unsupported op %s", uop_type_to_string(fp->op[s]));
+            return -1;
+        }
+    for (int k = 0; k < ne; k++) {
+        Tensor* it = node->inputs[first + k];
+        ind[k]     = it ? (const float*)it->data : NULL;
+        innum[k]   = it ? it->numel : 0;
+    }
+    return ne;
+}
+
+/**
+ * Check every movement index map of a fused program stays inside its source buffer.
+ * @param fp (const FusedElementwiseParams*)
+ * @param ni (int)
+ * @param innum (const size_t*)
+ * @param total (size_t)
+ * @return (bool)
+ */
+static bool fused_index_maps_valid(const FusedElementwiseParams* fp, int ni, const size_t* innum,
+                                   size_t total) {
+    for (int k = 0; fp->in_index && k < ni; k++) {
+        if (k >= fp->num_in || !fp->in_index[k])
+            continue;
+        for (size_t i = 0; i < total; i++)
+            if (fp->in_index[k][i] < 0 || (uint64_t)fp->in_index[k][i] >= innum[k])
+                return false;
+    }
+    return true;
+}
+
+/**
+ * Run every fused step over one block starting at flat index i0, writing the last step to dst.
+ * @param fp (const FusedElementwiseParams*)
+ * @param ind (const float* const*)
+ * @param innum (const size_t*)
+ * @param tmp (float*)
+ * @param i0 (size_t)
+ * @param bs (int)
+ * @param acc (const float*)
+ * @param dst (float*)
+ * @return (void)
+ */
+static void fused_run_block(const FusedElementwiseParams* fp, const float* const* ind,
+                            const size_t* innum, float* tmp, size_t i0, int bs, const float* acc,
+                            float* dst) {
+    float sa[FE_BLK], sb[FE_BLK], sc[FE_BLK];
+    int ns = fp->num_steps;
+    for (int s = 0; s < ns; s++) {
+        const float* pa =
+            fp->a[s] == MATMUL_ACC_REF
+                ? acc
+                : fused_operand_block(fp->a[s], ind, innum, tmp, i0, bs, sa, fp->in_index);
+        const float* pb =
+            fp->b[s] == MATMUL_ACC_REF
+                ? acc
+                : fused_operand_block(fp->b[s], ind, innum, tmp, i0, bs, sb, fp->in_index);
+        const float* pc =
+            fp->c[s] == MATMUL_ACC_REF
+                ? acc
+                : fused_operand_block(fp->c[s], ind, innum, tmp, i0, bs, sc, fp->in_index);
+        float* out = s == ns - 1 ? dst : tmp + (size_t)s * FE_BLK;
+        fused_eval_block(fp->op[s], pa, pb, pc, fp->konst[s], out, bs);
+    }
+}
+
+/**
+ * Evaluate a fused program over flat indices [start, start + n) into dst, block by block.
+ * @param fp (const FusedElementwiseParams*)
+ * @param ind (const float* const*)
+ * @param innum (const size_t*)
+ * @param tmp (float*)
+ * @param start (size_t)
+ * @param n (size_t)
+ * @param dst (float*)
+ * @param dst_is_acc (bool)
+ * @return (void)
+ */
+static void fused_eval_range(const FusedElementwiseParams* fp, const float* const* ind,
+                             const size_t* innum, float* tmp, size_t start, size_t n, float* dst,
+                             bool dst_is_acc) {
+    for (size_t j = 0; j < n; j += FE_BLK) {
+        int bs = (int)((n - j) < FE_BLK ? (n - j) : (size_t)FE_BLK);
+        fused_run_block(fp, ind, innum, tmp, start + j, bs, dst_is_acc ? dst + j : NULL, dst + j);
+    }
+}
+
+/**
  * Apply a matmul epilogue (bias add and activation chain) in place over the GEMM output.
  * @param node (struct IRNode*)
  * @param out_data (float*)
  * @param total (size_t)
+ * @return (int)
+ */
+static int cml_apply_matmul_epilogue(struct IRNode* node, float* out_data, size_t total) {
+    const FusedElementwiseParams* fp = (const FusedElementwiseParams*)node->params;
+    const float* ind[32];
+    size_t innum[32];
+    if (!out_data || fused_bind(node, fp, 2, true, ind, innum) < 0)
+        return -1;
+    float* tmp = (float*)cml_malloc((size_t)fp->num_steps * FE_BLK * sizeof(float));
+    if (!tmp)
+        return -1;
+    fused_eval_range(fp, ind, innum, tmp, 0, total, out_data, true);
+    cml_free(tmp);
+    return 0;
+}
+
+/**
+ * Run a 2-D f32 matmul whose operands were folded from transposes, reading them in place.
+ * @param node (struct IRNode*)
+ * @param out_data (float*)
+ * @return (int)
+ */
+static int matmul_transposed_f32(struct IRNode* node, float* out_data) {
+    Tensor* a = node->inputs[0];
+    Tensor* b = node->inputs[1];
+    bool ta   = node->gemm_trans & 1;
+    bool tb   = node->gemm_trans & 2;
+    if (!out_data || a->ndim != 2 || b->ndim != 2 || a->dtype != DTYPE_FLOAT32 ||
+        b->dtype != DTYPE_FLOAT32 || !a->data || !b->data)
+        return -1;
+    int M  = ta ? a->shape[1] : a->shape[0];
+    int K  = ta ? a->shape[0] : a->shape[1];
+    int N  = tb ? b->shape[0] : b->shape[1];
+    int Kb = tb ? b->shape[1] : b->shape[0];
+    if (K != Kb || node->output->numel != (size_t)M * (size_t)N)
+        return -1;
+    const float* A = (const float*)a->data;
+    const float* B = (const float*)b->data;
+    if (cml_blas_sgemm_ex(get_blas_context(), A, B, out_data, M, N, K, 1.0f, 0.0f, ta, tb) == 0)
+        return 0;
+    for (int i = 0; i < M; i++)
+        for (int j = 0; j < N; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; k++)
+                acc += A[ta ? (size_t)k * M + i : (size_t)i * K + k] *
+                       B[tb ? (size_t)j * K + k : (size_t)k * N + j];
+            out_data[(size_t)i * N + j] = acc;
+        }
+    return 0;
+}
+
+/**
+ * Reduce a [len, w] slab with row stride `stride` down its columns for SUM, MEAN or MAX_REDUCE.
+ * @param t (UOpType)
+ * @param in (const float*)
+ * @param len (size_t)
+ * @param w (size_t)
+ * @param stride (size_t)
+ * @param out (float*)
  * @return (void)
  */
-void cml_apply_matmul_epilogue(struct IRNode* node, float* out_data, size_t total) {
-    FusedElementwiseParams* fp = (FusedElementwiseParams*)node->params;
-    if (!fp || fp->num_steps <= 0 || fp->num_steps > 256 || !out_data)
-        return;
-    int ne = node->num_inputs - 2;
-    if (ne > 33)
-        ne = 33;
-    const float* ein[33];
-    size_t enm[33];
-    for (int k = 0; k < ne && k < 33; k++) {
-        Tensor* it = node->inputs[2 + k];
-        ein[k]     = it ? (const float*)it->data : NULL;
-        enm[k]     = it ? it->numel : 0;
-    }
-    int ns = fp->num_steps;
-    for (size_t i = 0; i < total; i++) {
-        float reg[256];
-        for (int s = 0; s < ns; s++) {
-            int refs[3] = {fp->a[s], fp->b[s], fp->c[s]};
-            float v[3];
-            for (int t = 0; t < 3; t++) {
-                int r = refs[t];
-                if (r == FUSED_UNUSED_REF)
-                    v[t] = 0.0f;
-                else if (r == MATMUL_ACC_REF)
-                    v[t] = out_data[i];
-                else if (r < 0)
-                    v[t] = (-r - 1 < s) ? reg[-r - 1] : 0.0f;
-                else {
-                    const float* d = (r < ne) ? ein[r] : NULL;
-                    size_t nn      = (r < ne) ? enm[r] : 0;
-                    v[t]           = (d && nn) ? d[i % nn] : 0.0f;
-                }
+static void reduce_slab_f32(UOpType t, const float* in, size_t len, size_t w, size_t stride,
+                            float* out) {
+    if (t == UOP_MAX_REDUCE) {
+        for (size_t c = 0; c < w; c++) {
+            float mx = in[c];
+            for (size_t r = 1; r < len; r++) {
+                float v = in[r * stride + c];
+                if (v != v || v > mx)
+                    mx = v;
             }
-            reg[s] = fe_scalar_eval(fp->op[s], v[0], v[1], v[2], fp->konst ? fp->konst[s] : 0.0f);
+            out[c] = mx;
         }
-        out_data[i] = reg[ns - 1];
+        return;
     }
+    if (w == 1 && stride == 1)
+        out[0] = simd_sum_float(in, len);
+    else
+        simd_sum_float_columns(in, len, w, stride, out);
+    if (t == UOP_MEAN && len > 0)
+        for (size_t c = 0; c < w; c++)
+            out[c] /= (float)len;
+}
+
+/**
+ * Evaluate a folded elementwise prologue slab by slab and reduce each slab over its axis.
+ * @param node (struct IRNode*)
+ * @param out_data (float*)
+ * @param total (size_t)
+ * @return (int)
+ */
+static int cml_apply_reduce_prologue(struct IRNode* node, float* out_data, size_t total) {
+    const FusedElementwiseParams* fp = node->prologue;
+    size_t len = node->prologue_len, inner = node->prologue_inner;
+    const float* ind[32];
+    size_t innum[32];
+    int ni = fused_bind(node, fp, 0, false, ind, innum);
+    if (!out_data || ni < 0 || len == 0 || inner == 0 || total % inner ||
+        !fused_index_maps_valid(fp, ni, innum, total * len))
+        return -1;
+    size_t outer   = total / inner;
+    size_t width   = inner < 64 ? inner : 64;
+    size_t scratch = (size_t)fp->num_steps * FE_BLK;
+    float* tmp     = (float*)cml_malloc((scratch + len * width) * sizeof(float));
+    if (!tmp)
+        return -1;
+    float* slab = tmp + scratch;
+    for (size_t o = 0; o < outer; o++) {
+        for (size_t c0 = 0; c0 < inner; c0 += width) {
+            size_t w = inner - c0 < width ? inner - c0 : width;
+            if (inner == 1)
+                fused_eval_range(fp, ind, innum, tmp, o * len, len, slab, false);
+            else
+                for (size_t r = 0; r < len; r++)
+                    fused_eval_range(fp, ind, innum, tmp, (o * len + r) * inner + c0, w,
+                                     slab + r * w, false);
+            reduce_slab_f32(node->type, slab, len, w, w, out_data + o * inner + c0);
+        }
+    }
+    cml_free(tmp);
+    return 0;
 }
 
 typedef struct {
@@ -2919,6 +3045,18 @@ int cpu_execute_node(struct IRNode* node) {
 
     float* out_data = (float*)out->data;
 
+    if (cml_ir_reduce_prologue(node)) {
+        if (out->dtype != DTYPE_FLOAT32 ||
+            cml_apply_reduce_prologue(node, out_data, out->numel) != 0) {
+            LOG_ERROR("reduce prologue: invalid fused params");
+            return -1;
+        }
+        tensor_storage_drop_if_detached(out);
+        node->is_executed = true;
+        out->is_executed  = true;
+        return 0;
+    }
+
     float* in1_data  = NULL;
     float* in2_data  = NULL;
     size_t in1_numel = 0;
@@ -3176,122 +3314,24 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
 
     case UOP_SUM:
-    case UOP_MEAN: {
-        if (!in1_data)
+    case UOP_MEAN:
+    case UOP_MAX_REDUCE: {
+        if (!in1_data || (node->type == UOP_MAX_REDUCE && in1_numel == 0))
             return -1;
-        ReduceParams* rp = (ReduceParams*)node->params;
-        Tensor* inp      = node->inputs[0];
-
-        if (rp && rp->num_dims == 1 && inp->ndim >= 2) {
-            int reduce_dim = rp->dims[0];
-            if (reduce_dim < 0)
-                reduce_dim += inp->ndim;
-
-            if (inp->ndim == 2) {
-                int rows = inp->shape[0];
-                int cols = inp->shape[1];
-                if (reduce_dim == 1) {
-                    for (int r = 0; r < rows; r++) {
-                        float acc =
-                            simd_sum_float(in1_data + (size_t)r * (size_t)cols, (size_t)cols);
-                        if (node->type == UOP_MEAN && cols > 0)
-                            acc /= (float)cols;
-                        out_data[r] = acc;
-                    }
-                } else {
-                    simd_sum_float_columns(in1_data, (size_t)rows, (size_t)cols, (size_t)cols,
-                                           out_data);
-                    if (node->type == UOP_MEAN && rows > 0)
-                        for (int c = 0; c < cols; c++)
-                            out_data[c] /= (float)rows;
-                }
-            } else {
-                int rdim        = reduce_dim;
-                int reduce_size = inp->shape[rdim];
-                size_t inner    = 1;
-                for (int d = rdim + 1; d < inp->ndim; d++)
-                    inner *= (size_t)inp->shape[d];
-                size_t outer = 1;
-                for (int d = 0; d < rdim; d++)
-                    outer *= (size_t)inp->shape[d];
-
-                for (size_t o = 0; o < outer; o++) {
-                    float* orow       = out_data + o * inner;
-                    const float* irow = in1_data + o * (size_t)reduce_size * inner;
-                    simd_sum_float_columns(irow, (size_t)reduce_size, inner, inner, orow);
-                    if (node->type == UOP_MEAN && reduce_size > 0)
-                        for (size_t i = 0; i < inner; i++)
-                            orow[i] /= (float)reduce_size;
-                }
-            }
+        Tensor* inp  = node->inputs[0];
+        size_t outer = 0, len = 0, inner = 0;
+        if (cml_reduce_axis_split(inp->shape, inp->ndim, (const ReduceParams*)node->params, &outer,
+                                  &len, &inner)) {
+            for (size_t o = 0; o < outer; o++)
+                reduce_slab_f32(node->type, in1_data + o * len * inner, len, inner, inner,
+                                out_data + o * inner);
+        } else if (node->type == UOP_MAX_REDUCE) {
+            out_data[0] = simd_max_float(in1_data, in1_numel);
         } else {
             float sum = simd_sum_float(in1_data, in1_numel);
-            if (node->type == UOP_MEAN && in1_numel > 0) {
+            if (node->type == UOP_MEAN && in1_numel > 0)
                 sum /= (float)in1_numel;
-            }
             out_data[0] = sum;
-        }
-        break;
-    }
-
-    case UOP_MAX_REDUCE: {
-        if (!in1_data || in1_numel == 0)
-            return -1;
-        ReduceParams* rp = (ReduceParams*)node->params;
-        Tensor* inp      = node->inputs[0];
-
-        if (rp && rp->num_dims == 1 && inp->ndim >= 2) {
-            int reduce_dim = rp->dims[0];
-            if (reduce_dim < 0)
-                reduce_dim += inp->ndim;
-
-            if (inp->ndim == 2) {
-                int rows = inp->shape[0];
-                int cols = inp->shape[1];
-                if (reduce_dim == 1) {
-                    for (int r = 0; r < rows; r++) {
-                        float mx = in1_data[r * cols];
-                        for (int c = 1; c < cols; c++) {
-                            float v = in1_data[r * cols + c];
-                            if (v != v || v > mx)
-                                mx = v;
-                        }
-                        out_data[r] = mx;
-                    }
-                } else {
-                    for (int c = 0; c < cols; c++) {
-                        float mx = in1_data[c];
-                        for (int r = 1; r < rows; r++) {
-                            float v = in1_data[r * cols + c];
-                            if (v != v || v > mx)
-                                mx = v;
-                        }
-                        out_data[c] = mx;
-                    }
-                }
-            } else {
-                int reduce_size = inp->shape[reduce_dim];
-                size_t inner    = 1;
-                for (int d = reduce_dim + 1; d < inp->ndim; d++)
-                    inner *= (size_t)inp->shape[d];
-                size_t outer = 1;
-                for (int d = 0; d < reduce_dim; d++)
-                    outer *= (size_t)inp->shape[d];
-                for (size_t o = 0; o < outer; o++) {
-                    for (size_t i = 0; i < inner; i++) {
-                        size_t base = o * (size_t)reduce_size * inner + i;
-                        float mx    = in1_data[base];
-                        for (int r = 1; r < reduce_size; r++) {
-                            float v = in1_data[base + (size_t)r * inner];
-                            if (v != v || v > mx)
-                                mx = v;
-                        }
-                        out_data[o * inner + i] = mx;
-                    }
-                }
-            }
-        } else {
-            out_data[0] = simd_max_float(in1_data, in1_numel);
         }
         break;
     }
@@ -3303,6 +3343,11 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         Tensor* b = node->inputs[1];
         if (a->ndim < 2 || b->ndim < 2)
             return -1;
+        if (node->gemm_trans) {
+            if (matmul_transposed_f32(node, out_data) != 0)
+                return -1;
+            break;
+        }
 
         int M = a->shape[a->ndim - 2];
         int K = a->shape[a->ndim - 1];
@@ -3402,20 +3447,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             }
 
             if (use_blas && batch == 1 && !a_bcast && !b_bcast) {
-                struct IRNode* b_node = b->ir_node;
-                PermuteParams* bpp =
-                    b_node && b_node->type == UOP_PERMUTE ? (PermuteParams*)b_node->params : NULL;
-                if (bpp && bpp->perm && bpp->perm[0] == 1 && bpp->perm[1] == 0 &&
-                    b_node->num_inputs == 1 && b_node->inputs[0] && b_node->inputs[0]->ndim == 2 &&
-                    b_node->inputs[0]->is_contiguous && b_node->inputs[0]->storage_offset == 0) {
-                    Tensor* b_orig     = b_node->inputs[0];
-                    float* b_orig_data = (float*)b_orig->data;
-                    if (!b_orig_data)
-                        b_orig_data = (float*)tensor_data_ptr(b_orig);
-                    if (b_orig_data && cml_blas_sgemm_ex(blas, in1_data, b_orig_data, out_data, M,
-                                                         N, K, 1.0f, 0.0f, false, true) == 0)
-                        break;
-                }
                 if (cml_blas_sgemm(blas, in1_data, in2_data, out_data, M, N, K, 1.0f, 0.0f) != 0)
                     LOG_WARNING("BLAS sgemm failed, falling back to naive matmul");
                 else
@@ -6236,57 +6267,19 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
     }
 
     case UOP_FUSED_ELEMENTWISE: {
-        FusedElementwiseParams* fp = (FusedElementwiseParams*)node->params;
-        if (!fp || fp->num_steps <= 0 || fp->num_steps > 256)
-            return -1;
-        for (int s = 0; s < fp->num_steps; s++) {
-            if (!cml_fuse_elementwise_supported(fp->op[s])) {
-                LOG_ERROR("fused f32 elementwise: unsupported op %s",
-                          uop_type_to_string(fp->op[s]));
-                return -1;
-            }
-        }
-        int ni = node->num_inputs;
-        if (ni < 0 || ni > 32 || (ni > 0 && !node->inputs) || !fp->op || !fp->a || !fp->b ||
-            !fp->c || !fp->konst || !out_data)
-            return -1;
+        const FusedElementwiseParams* fp = (const FusedElementwiseParams*)node->params;
         const float* ind[32];
         size_t innum[32];
-        for (int k = 0; k < ni; k++) {
-            Tensor* it = node->inputs[k];
-            ind[k]     = it ? (const float*)it->data : NULL;
-            innum[k]   = it ? it->numel : 0;
-        }
-        int ns       = fp->num_steps;
-        size_t total = out->numel;
-        if (!fused_refs_valid(fp, ni))
+        int ni = fused_bind(node, fp, 0, false, ind, innum);
+        if (ni < 0 || !out_data)
             return -1;
-        if (fp->in_index) {
-            for (int k = 0; k < ni; k++) {
-                if (!fp->in_index[k])
-                    continue;
-                for (size_t i = 0; i < total; i++)
-                    if (fp->in_index[k][i] < 0 || (uint64_t)fp->in_index[k][i] >= innum[k])
-                        return -1;
-            }
-        }
-        float* tmp = (float*)cml_malloc((size_t)ns * FE_BLK * sizeof(float));
+        size_t total = out->numel;
+        if (!fused_index_maps_valid(fp, ni, innum, total))
+            return -1;
+        float* tmp = (float*)cml_malloc((size_t)fp->num_steps * FE_BLK * sizeof(float));
         if (!tmp)
             return -1;
-        float sa[FE_BLK], sb[FE_BLK], sc[FE_BLK];
-        for (size_t i0 = 0; i0 < total; i0 += FE_BLK) {
-            int bs = (int)((total - i0) < FE_BLK ? (total - i0) : (size_t)FE_BLK);
-            for (int s = 0; s < ns; s++) {
-                const float* pa =
-                    fused_operand_block(fp->a[s], ind, innum, tmp, i0, bs, sa, fp->in_index);
-                const float* pb =
-                    fused_operand_block(fp->b[s], ind, innum, tmp, i0, bs, sb, fp->in_index);
-                const float* pc =
-                    fused_operand_block(fp->c[s], ind, innum, tmp, i0, bs, sc, fp->in_index);
-                float* dst = (s == ns - 1) ? (out_data + i0) : (tmp + (size_t)s * FE_BLK);
-                fused_eval_block(fp->op[s], pa, pb, pc, fp->konst[s], dst, bs);
-            }
-        }
+        fused_eval_range(fp, ind, innum, tmp, 0, total, out_data, false);
         cml_free(tmp);
         break;
     }
@@ -6297,8 +6290,10 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         return -1;
     }
 
-    if (node->type == UOP_MATMUL && node->params && out->dtype == DTYPE_FLOAT32 && out_data) {
-        cml_apply_matmul_epilogue(node, out_data, out->numel);
+    if (node->type == UOP_MATMUL && node->params && out->dtype == DTYPE_FLOAT32 && out_data &&
+        cml_apply_matmul_epilogue(node, out_data, out->numel) != 0) {
+        LOG_ERROR("matmul epilogue: invalid fused params");
+        return -1;
     }
 
     tensor_storage_drop_if_detached(out);
@@ -6808,7 +6803,7 @@ static int ir_execute_cpu_impl(CMLGraph_t ir) {
 
     if (cml_ir_use_fusion_scheduler()) {
         cml_ir_fuse_elementwise(ir);
-        cml_ir_fuse_matmul_epilogue(ir);
+        cml_ir_fuse_into_consumers(ir);
     }
 
     if (cml_tinyjit_active() && !g_in_jit) {

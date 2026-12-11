@@ -42,6 +42,10 @@ struct IRNode {
     char* scope;
     char* build_stack;
     void* params;
+    FusedElementwiseParams* prologue;
+    size_t prologue_len;
+    size_t prologue_inner;
+    unsigned char gemm_trans;
     struct IRNode* next;
 
     uint64_t hash;
@@ -120,6 +124,16 @@ void cml_ir_adopt_detached(CMLGraph_t ir, Tensor* t);
  */
 int cml_ir_retire_executed(CMLGraph_t ir);
 void cml_ir_hand_off_edge_refs(struct IRNode* from, struct IRNode* first, struct IRNode* last);
+
+/**
+ * Replace a node's input list, freeing the old inputs, producers and recorded input shapes.
+ * @param node (struct IRNode*)
+ * @param inputs (Tensor**)
+ * @param input_nodes (struct IRNode**)
+ * @param n (int)
+ * @return (void)
+ */
+void cml_ir_set_inputs(struct IRNode* node, Tensor** inputs, struct IRNode** input_nodes, int n);
 void cml_ir_release_grad_graph(struct IRNode* root);
 
 /**

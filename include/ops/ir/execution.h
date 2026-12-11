@@ -131,7 +131,34 @@ void cml_ir_fuse_set_allow_grad(int on);
  * @param ir (CMLGraph_t)
  * @return (int)
  */
-int cml_ir_fuse_matmul_epilogue(CMLGraph_t ir);
+int cml_ir_fuse_into_consumers(CMLGraph_t ir);
+
+/**
+ * Split a single-axis reduce over an input of rank >= 2 into outer, axis length and inner extents.
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @param rp (const ReduceParams*)
+ * @param outer (size_t*)
+ * @param len (size_t*)
+ * @param inner (size_t*)
+ * @return (bool)
+ */
+bool cml_reduce_axis_split(const int* shape, int ndim, const ReduceParams* rp, size_t* outer,
+                           size_t* len, size_t* inner);
+
+/**
+ * Fused elementwise prologue folded into a SUM, MEAN or MAX_REDUCE node, or NULL.
+ * @param node (const struct IRNode*)
+ * @return (const FusedElementwiseParams*)
+ */
+const FusedElementwiseParams* cml_ir_reduce_prologue(const struct IRNode* node);
+
+/**
+ * Whether a node carries a folded epilogue or prologue that only the CPU interpreter runs.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+bool cml_ir_node_host_fused(const struct IRNode* node);
 
 /**
  * Mark every op node as not executed so the next cml_ir_execute re-runs it; leaf buffers are kept.

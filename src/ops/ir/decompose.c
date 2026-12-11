@@ -3277,7 +3277,7 @@ static int decompose_scan(CMLGraph_t ir, struct IRNode* start) {
             g_last_chain_tail = NULL;
             g_pending_n       = 0;
 
-            CMLDecomposeFn dfn = lower_pm_match(ir, node);
+            CMLDecomposeFn dfn = cml_ir_node_host_fused(node) ? NULL : lower_pm_match(ir, node);
             if (dfn) {
                 int counter_before = atomic_load(&g_decompose_counter);
                 bool grad_mode     = autograd_is_grad_enabled();

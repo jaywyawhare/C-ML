@@ -679,7 +679,7 @@ int cml_ir_execute_fusion(CMLGraph_t ir) {
     int fused = cml_ir_fuse_elementwise(ir);
     if (fused > 0)
         LOG_DEBUG("Real fusion collapsed %d elementwise chain(s)", fused);
-    cml_ir_fuse_matmul_epilogue(ir);
+    cml_ir_fuse_into_consumers(ir);
 
     return cpu_execute_ir(ir);
 }
