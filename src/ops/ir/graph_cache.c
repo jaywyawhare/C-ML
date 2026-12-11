@@ -89,8 +89,6 @@ CMLGraphCache* cml_graph_cache_create(size_t max_entries) {
     return cache;
 }
 
-static void free_execution_plan_impl(CMLExecutionPlan* plan, bool detach_tensor_buffers);
-
 /**
  * Free the cache and every cached execution plan.
  * @param cache (CMLGraphCache*)
@@ -104,7 +102,7 @@ void cml_graph_cache_destroy(CMLGraphCache* cache) {
         CMLGraphCacheEntry* entry = cache->buckets[i];
         while (entry) {
             CMLGraphCacheEntry* next = entry->next;
-            free_execution_plan_impl(entry->plan, false);
+            cml_free_execution_plan(entry->plan);
             cml_free(entry);
             entry = next;
         }
@@ -175,7 +173,7 @@ static void evict_lru_entry(CMLGraphCache* cache) {
         } else {
             cache->buckets[oldest_bucket] = oldest_entry->next;
         }
-        free_execution_plan_impl(oldest_entry->plan, true);
+        cml_free_execution_plan(oldest_entry->plan);
         cml_free(oldest_entry);
         cache->count--;
         cml_cpu_execute_cache_reset();
@@ -287,13 +285,29 @@ CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir) {
 }
 
 /**
- * Free a plan; when @p detach_tensor_buffers, also unbind buffers still owned
- * by their output tensors before releasing them.
+ * Give t its own copy of plan buffer i if it still reads from it.
+ * @param plan CMLExecutionPlan* - plan owning the buffer
+ * @param i size_t - buffer slot
+ * @param t Tensor* - tensor that may point into the slot, or NULL
+ * @return void
+ */
+static void plan_detach_tensor(CMLExecutionPlan* plan, size_t i, Tensor* t) {
+    if (!t || t->data != plan->buffers[i])
+        return;
+    void* owned = cml_malloc(plan->buffer_sizes[i]);
+    if (owned)
+        memcpy(owned, plan->buffers[i], plan->buffer_sizes[i]);
+    t->data        = owned;
+    t->owns_data   = owned != NULL;
+    t->is_executed = owned != NULL;
+}
+
+/**
+ * Free an execution plan, copying out any buffer a live output tensor still points into.
  * @param plan (CMLExecutionPlan*)
- * @param detach_tensor_buffers (bool)
  * @return (void)
  */
-static void free_execution_plan_impl(CMLExecutionPlan* plan, bool detach_tensor_buffers) {
+void cml_free_execution_plan(CMLExecutionPlan* plan) {
     if (!plan)
         return;
 
@@ -303,19 +317,7 @@ static void free_execution_plan_impl(CMLExecutionPlan* plan, bool detach_tensor_
                 Tensor* t = plan->output_tensors ? plan->output_tensors[i] : NULL;
                 if (t && t->plan_slot == &plan->output_tensors[i])
                     t->plan_slot = NULL;
-                if (detach_tensor_buffers) {
-                    if (t && t->data == plan->buffers[i]) {
-                        void* owned = cml_malloc(plan->buffer_sizes[i]);
-                        if (owned) {
-                            memcpy(owned, plan->buffers[i], plan->buffer_sizes[i]);
-                            t->data      = owned;
-                            t->owns_data = true;
-                        } else {
-                            t->data        = NULL;
-                            t->is_executed = false;
-                        }
-                    }
-                }
+                plan_detach_tensor(plan, i, t);
                 cml_aligned_free(plan->buffers[i]);
             }
         }
@@ -327,13 +329,6 @@ static void free_execution_plan_impl(CMLExecutionPlan* plan, bool detach_tensor_
     cml_free(plan->buffer_sizes);
     cml_free(plan);
 }
-
-/**
- * Free an execution plan, detaching its buffers from output tensors.
- * @param plan (CMLExecutionPlan*)
- * @return (void)
- */
-void cml_free_execution_plan(CMLExecutionPlan* plan) { free_execution_plan_impl(plan, true); }
 
 /**
  * True when @p in reaches @p out's elements as in[i % numel]: same size, scalar, or a trailing-dim
@@ -696,6 +691,9 @@ int cml_execute_plan(CMLExecutionPlan* plan, Tensor** inputs, size_t num_inputs)
     for (size_t i = 0; i < plan->num_nodes; i++) {
         struct IRNode* node = plan->nodes[i];
         float* out_buf      = plan->buffers[i];
+        Tensor* out         = node->output;
+        if (out && plan->output_tensors[i] != out)
+            plan_detach_tensor(plan, i, plan->output_tensors[i]);
 
         int ret = cml_execute_node_fast(node, out_buf);
         if (ret != 0) {
@@ -703,9 +701,13 @@ int cml_execute_plan(CMLExecutionPlan* plan, Tensor** inputs, size_t num_inputs)
             return -1;
         }
 
-        if (node->output) {
-            node->output->data        = out_buf;
-            node->output->is_executed = true;
+        if (out) {
+            if (out->data != out_buf)
+                tensor_release_data(out);
+            out->data        = out_buf;
+            out->owns_data   = false;
+            out->is_executed = true;
+            cml_plan_record_tensor(plan, i, out);
         }
     }
 
@@ -759,7 +761,7 @@ void cml_graph_cache_reset_global(void) {
         CMLGraphCacheEntry* entry = g_graph_cache->buckets[i];
         while (entry) {
             CMLGraphCacheEntry* next = entry->next;
-            free_execution_plan_impl(entry->plan, false);
+            cml_free_execution_plan(entry->plan);
             cml_free(entry);
             entry = next;
         }
