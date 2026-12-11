@@ -6,6 +6,7 @@
 
 #include "cml.h"
 #include "nn/llama.h"
+#include "core/gguf.h"
 #include "core/threefry.h"
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
@@ -556,7 +557,7 @@ static int test_gguf_sentencepiece_tokenizer(void) {
     if (!f)
         return 0;
     uint32_t magic = 0x46554747, version = 3, t_str = 8, t_f32 = 6, t_u32 = 4, t_bool = 7;
-    uint64_t n_tensors = 0, n_kv = 5;
+    uint64_t n_tensors = 0, n_kv = 11;
     fwrite(&magic, 4, 1, f);
     fwrite(&version, 4, 1, f);
     fwrite(&n_tensors, 8, 1, f);
@@ -577,7 +578,27 @@ static int test_gguf_sentencepiece_tokenizer(void) {
     put_str(f, "tokenizer.ggml.add_bos_token");
     fwrite(&t_bool, 4, 1, f);
     fwrite(&yes, 1, 1, f);
+    put_str(f, "general.architecture");
+    fwrite(&t_str, 4, 1, f);
+    put_str(f, "llama");
+    const char* hp_keys[] = {"llama.embedding_length", "llama.block_count",
+                             "llama.feed_forward_length", "llama.attention.head_count",
+                             "llama.attention.head_count_kv"};
+    uint32_t hp[]         = {32, 2, 64, 4, 2};
+    for (int i = 0; i < 5; i++) {
+        put_str(f, hp_keys[i]);
+        fwrite(&t_u32, 4, 1, f);
+        fwrite(&hp[i], 4, 1, f);
+    }
     fclose(f);
+
+    CMLLLaMAConfig read;
+    if (cml_llama_config_from_gguf(path, &read) != 0 || read.vocab_size != N ||
+        read.hidden_size != 32 || read.num_layers != 2 || read.intermediate_size != 64 ||
+        read.num_heads != 4 || read.num_kv_heads != 2 || read.max_seq_len != 2048) {
+        remove(path);
+        return 0;
+    }
 
     CMLLLaMAConfig cfg   = tiny_test_config();
     CMLLLaMAModel* model = cml_llama_create(&cfg);
@@ -600,6 +621,28 @@ static int test_gguf_sentencepiece_tokenizer(void) {
         cml_free(ids);
     }
     cml_llama_free(model);
+    return ok;
+}
+
+/** A weight whose shape disagrees with the config fails the load. @return int */
+static int test_gguf_shape_mismatch(void) {
+    const char* path   = "/tmp/cml_test_shape.gguf";
+    CMLLLaMAConfig cfg = tiny_test_config();
+    int good[2]        = {cfg.intermediate_size, cfg.hidden_size};
+    int bad[2]         = {cfg.hidden_size, cfg.intermediate_size};
+    int ok             = 1;
+    for (int k = 0; k < 2; k++) {
+        GGUFContext* w = gguf_open_write(path);
+        Tensor* t      = tensor_zeros(k ? bad : good, 2, NULL);
+        ok             = ok && w && t && gguf_write_tensor(w, "blk.0.ffn_gate.weight", t) == 0;
+        gguf_close(w);
+        tensor_free(t);
+        CMLLLaMAModel* model = cml_llama_create(&cfg);
+        int rc               = model ? cml_llama_load_gguf(model, path) : -1;
+        ok = ok && (k ? rc == -1 : rc == 0 && model->layers[0]->gate_proj->shape[0] == 32);
+        cml_llama_free(model);
+    }
+    remove(path);
     return ok;
 }
 
@@ -634,6 +677,7 @@ int main(void) {
     TEST(model_reset);
     TEST(print_config);
     TEST(gguf_sentencepiece_tokenizer);
+    TEST(gguf_shape_mismatch);
 
     return TEST_SUMMARY();
 }

@@ -8,6 +8,7 @@
 #include "tensor/tensor.h"
 #include "tensor/dtype_access.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -307,140 +308,196 @@ static Tensor* gguf_weight_in_out(Tensor* t) {
     return w;
 }
 
+typedef struct {
+    const char* hf;
+    const char* gguf;
+    size_t slot;
+    bool transpose;
+    char rows;
+    char cols;
+} LlamaLayerWeight;
+
+/** Layer weights by name: 'h' hidden, 'q' q_dim, 'k' kv_dim, 'i' intermediate, 0 for 1-D. */
+static const LlamaLayerWeight LLAMA_LAYER_WEIGHTS[] = {
+    {"self_attn.q_proj.weight", "attn_q.weight", offsetof(CMLLLaMALayer, q_proj), true, 'h', 'q'},
+    {"self_attn.k_proj.weight", "attn_k.weight", offsetof(CMLLLaMALayer, k_proj), true, 'h', 'k'},
+    {"self_attn.v_proj.weight", "attn_v.weight", offsetof(CMLLLaMALayer, v_proj), true, 'h', 'k'},
+    {"self_attn.o_proj.weight", "attn_output.weight", offsetof(CMLLLaMALayer, o_proj), true, 'q',
+     'h'},
+    {"mlp.gate_proj.weight", "ffn_gate.weight", offsetof(CMLLLaMALayer, gate_proj), true, 'h', 'i'},
+    {"mlp.up_proj.weight", "ffn_up.weight", offsetof(CMLLLaMALayer, up_proj), true, 'h', 'i'},
+    {"mlp.down_proj.weight", "ffn_down.weight", offsetof(CMLLLaMALayer, down_proj), true, 'i', 'h'},
+    {"input_layernorm.weight", "attn_norm.weight", offsetof(CMLLLaMALayer, input_layernorm), false,
+     'h', 0},
+    {"post_attention_layernorm.weight", "ffn_norm.weight",
+     offsetof(CMLLLaMALayer, post_attn_layernorm), false, 'h', 0},
+};
+
 /**
- * Read one GGUF tensor and bind it to the matching model/layer weight slot,
- * accepting both HF (model.layers.N.*) and llama.cpp (blk.N.*) naming.
- * @param model (CMLLLaMAModel*)
- * @param ctx (GGUFContext*)
- * @param name (const char*)
- * @return (int)
+ * Size of a symbolic weight dimension under the model config.
+ * @param cfg const CMLLLaMAConfig* - model config
+ * @param d char - 'h', 'q', 'k', 'i' or 'v' (vocab)
+ * @return int - the size
+ */
+static int llama_dim(const CMLLLaMAConfig* cfg, char d) {
+    int head_dim = cfg->hidden_size / cfg->num_heads;
+    switch (d) {
+    case 'q':
+        return cfg->num_heads * head_dim;
+    case 'k':
+        return cfg->num_kv_heads * head_dim;
+    case 'i':
+        return cfg->intermediate_size;
+    case 'v':
+        return cfg->vocab_size;
+    default:
+        return cfg->hidden_size;
+    }
+}
+
+/**
+ * Check a loaded weight against its expected shape.
+ * @param t Tensor* - weight in model layout
+ * @param cfg const CMLLLaMAConfig* - model config
+ * @param rows char - first dimension symbol
+ * @param cols char - second dimension symbol, 0 for 1-D
+ * @return bool - true if the shape matches
+ */
+static bool llama_shape_ok(const Tensor* t, const CMLLLaMAConfig* cfg, char rows, char cols) {
+    if (!cols)
+        return t->ndim == 1 && t->shape[0] == llama_dim(cfg, rows);
+    return t->ndim == 2 && t->shape[0] == llama_dim(cfg, rows) &&
+           t->shape[1] == llama_dim(cfg, cols);
+}
+
+/**
+ * Store t into *slot after an optional transpose and a shape check.
+ * @param slot Tensor** - destination, freed if occupied
+ * @param t Tensor* - weight read from the file
+ * @param w const LlamaLayerWeight* - layout of the weight
+ * @param cfg const CMLLLaMAConfig* - model config
+ * @param name const char* - tensor name for errors
+ * @return int - 0 on success, -2 on a shape mismatch
+ */
+static int llama_bind(Tensor** slot, Tensor* t, const LlamaLayerWeight* w,
+                      const CMLLLaMAConfig* cfg, const char* name) {
+    if (w->transpose && !(t = gguf_weight_in_out(t)))
+        return -2;
+    if (!llama_shape_ok(t, cfg, w->rows, w->cols)) {
+        LOG_ERROR("GGUF: tensor '%s' has shape [%d%s%d] but the config expects [%d, %d]", name,
+                  t->shape[0], t->ndim > 1 ? ", " : "", t->ndim > 1 ? t->shape[1] : 0,
+                  llama_dim(cfg, w->rows), w->cols ? llama_dim(cfg, w->cols) : 0);
+        tensor_free(t);
+        return -2;
+    }
+    if (*slot)
+        tensor_free(*slot);
+    *slot = t;
+    return 0;
+}
+
+/**
+ * Read one GGUF tensor and bind it to the matching weight slot, accepting HF
+ * (model.layers.N.*) and llama.cpp (blk.N.*) naming.
+ * @param model CMLLLaMAModel* - destination model
+ * @param ctx GGUFContext* - open file
+ * @param name const char* - tensor name
+ * @return int - 0 bound, -1 unknown name, -2 unreadable or wrong shape
  */
 static int load_tensor_by_name(CMLLLaMAModel* model, GGUFContext* ctx, const char* name) {
-    Tensor* t = gguf_read_tensor(ctx, name);
-    if (!t) {
-        LOG_WARNING("GGUF: tensor '%s' not found, skipping", name);
-        return -1;
-    }
+    const CMLLLaMAConfig* cfg           = &model->config;
+    static const LlamaLayerWeight embed = {NULL, NULL, 0, false, 'v', 'h'};
+    static const LlamaLayerWeight norm  = {NULL, NULL, 0, false, 'h', 0};
+    static const LlamaLayerWeight head  = {NULL, NULL, 0, true, 'h', 'v'};
+    Tensor* t                           = gguf_read_tensor(ctx, name);
+    if (!t)
+        return -2;
 
     if (strcmp(name, "model.embed_tokens.weight") == 0 || strcmp(name, "token_embd.weight") == 0) {
         if (model->lm_head == model->embed_tokens)
             model->lm_head = NULL;
-        if (model->embed_tokens)
-            tensor_free(model->embed_tokens);
-        model->embed_tokens = t;
-        return 0;
+        return llama_bind(&model->embed_tokens, t, &embed, cfg, name);
     }
-
-    if (strcmp(name, "model.norm.weight") == 0 || strcmp(name, "output_norm.weight") == 0) {
-        if (model->norm)
-            tensor_free(model->norm);
-        model->norm = t;
-        return 0;
-    }
-
+    if (strcmp(name, "model.norm.weight") == 0 || strcmp(name, "output_norm.weight") == 0)
+        return llama_bind(&model->norm, t, &norm, cfg, name);
     if (strcmp(name, "lm_head.weight") == 0 || strcmp(name, "output.weight") == 0) {
-        t = gguf_weight_in_out(t);
-        if (!t)
-            return -1;
-        if (model->lm_head && model->lm_head != model->embed_tokens)
-            tensor_free(model->lm_head);
-        model->lm_head = t;
-        return 0;
+        if (model->lm_head == model->embed_tokens)
+            model->lm_head = NULL;
+        return llama_bind(&model->lm_head, t, &head, cfg, name);
     }
 
-    int layer_idx      = -1;
     const char* suffix = NULL;
-
-    if (strncmp(name, "model.layers.", 13) == 0) {
-        const char* p = name + 13;
-        layer_idx     = (int)strtol(p, (char**)&suffix, 10);
-        if (suffix && *suffix == '.') {
-            suffix++;
-        } else {
+    int layer_idx      = -1;
+    const char* p      = strncmp(name, "model.layers.", 13) == 0 ? name + 13
+                         : strncmp(name, "blk.", 4) == 0         ? name + 4
+                                                                 : NULL;
+    if (p) {
+        layer_idx = (int)strtol(p, (char**)&suffix, 10);
+        if (suffix == p || *suffix != '.')
             layer_idx = -1;
-        }
-    } else if (strncmp(name, "blk.", 4) == 0) {
-        const char* p = name + 4;
-        layer_idx     = (int)strtol(p, (char**)&suffix, 10);
-        if (suffix && *suffix == '.') {
+        else
             suffix++;
-        } else {
-            layer_idx = -1;
-        }
     }
-
-    if (layer_idx < 0 || layer_idx >= model->num_layers || !suffix) {
+    if (layer_idx < 0 || layer_idx >= model->num_layers) {
         LOG_WARNING("GGUF: unrecognized tensor name '%s'", name);
         tensor_free(t);
         return -1;
     }
 
-    CMLLLaMALayer* layer = model->layers[layer_idx];
-
-    if (strcmp(suffix, "self_attn.q_proj.weight") == 0 || strcmp(suffix, "attn_q.weight") == 0) {
-        if (!(t = gguf_weight_in_out(t)))
-            return -1;
-        if (layer->q_proj)
-            tensor_free(layer->q_proj);
-        layer->q_proj = t;
-    } else if (strcmp(suffix, "self_attn.k_proj.weight") == 0 ||
-               strcmp(suffix, "attn_k.weight") == 0) {
-        if (!(t = gguf_weight_in_out(t)))
-            return -1;
-        if (layer->k_proj)
-            tensor_free(layer->k_proj);
-        layer->k_proj = t;
-    } else if (strcmp(suffix, "self_attn.v_proj.weight") == 0 ||
-               strcmp(suffix, "attn_v.weight") == 0) {
-        if (!(t = gguf_weight_in_out(t)))
-            return -1;
-        if (layer->v_proj)
-            tensor_free(layer->v_proj);
-        layer->v_proj = t;
-    } else if (strcmp(suffix, "self_attn.o_proj.weight") == 0 ||
-               strcmp(suffix, "attn_output.weight") == 0) {
-        if (!(t = gguf_weight_in_out(t)))
-            return -1;
-        if (layer->o_proj)
-            tensor_free(layer->o_proj);
-        layer->o_proj = t;
-    } else if (strcmp(suffix, "mlp.gate_proj.weight") == 0 ||
-               strcmp(suffix, "ffn_gate.weight") == 0) {
-        if (!(t = gguf_weight_in_out(t)))
-            return -1;
-        if (layer->gate_proj)
-            tensor_free(layer->gate_proj);
-        layer->gate_proj = t;
-    } else if (strcmp(suffix, "mlp.up_proj.weight") == 0 || strcmp(suffix, "ffn_up.weight") == 0) {
-        if (!(t = gguf_weight_in_out(t)))
-            return -1;
-        if (layer->up_proj)
-            tensor_free(layer->up_proj);
-        layer->up_proj = t;
-    } else if (strcmp(suffix, "mlp.down_proj.weight") == 0 ||
-               strcmp(suffix, "ffn_down.weight") == 0) {
-        if (!(t = gguf_weight_in_out(t)))
-            return -1;
-        if (layer->down_proj)
-            tensor_free(layer->down_proj);
-        layer->down_proj = t;
-    } else if (strcmp(suffix, "input_layernorm.weight") == 0 ||
-               strcmp(suffix, "attn_norm.weight") == 0) {
-        if (layer->input_layernorm)
-            tensor_free(layer->input_layernorm);
-        layer->input_layernorm = t;
-    } else if (strcmp(suffix, "post_attention_layernorm.weight") == 0 ||
-               strcmp(suffix, "ffn_norm.weight") == 0) {
-        if (layer->post_attn_layernorm)
-            tensor_free(layer->post_attn_layernorm);
-        layer->post_attn_layernorm = t;
-    } else {
-        LOG_WARNING("GGUF: unrecognized layer suffix '%s' for layer %d", suffix, layer_idx);
-        tensor_free(t);
-        return -1;
+    for (size_t i = 0; i < sizeof(LLAMA_LAYER_WEIGHTS) / sizeof(LLAMA_LAYER_WEIGHTS[0]); i++) {
+        const LlamaLayerWeight* w = &LLAMA_LAYER_WEIGHTS[i];
+        if (strcmp(suffix, w->hf) == 0 || strcmp(suffix, w->gguf) == 0)
+            return llama_bind((Tensor**)((char*)model->layers[layer_idx] + w->slot), t, w, cfg,
+                              name);
     }
+    LOG_WARNING("GGUF: unrecognized layer suffix '%s' for layer %d", suffix, layer_idx);
+    tensor_free(t);
+    return -1;
+}
 
-    return 0;
+/**
+ * Read a LLaMA config from GGUF metadata (general.architecture "llama").
+ * @param filepath const char* - GGUF file
+ * @param out CMLLLaMAConfig* - receives the config
+ * @return int - 0 on success, -1 if unreadable or not a LLaMA file
+ */
+int cml_llama_config_from_gguf(const char* filepath, CMLLLaMAConfig* out) {
+    GGUFContext* ctx = filepath && out ? gguf_open_read(filepath) : NULL;
+    if (!ctx)
+        return -1;
+    const char* arch    = gguf_get_string(ctx, "general.architecture");
+    double v[8]         = {0};
+    const char* keys[8] = {"embedding_length",        "block_count",
+                           "feed_forward_length",     "attention.head_count",
+                           "attention.head_count_kv", "context_length",
+                           "rope.freq_base",          "attention.layer_norm_rms_epsilon"};
+    bool have[8];
+    for (int i = 0; i < 8; i++) {
+        char key[96];
+        snprintf(key, sizeof(key), "llama.%s", keys[i]);
+        have[i] = gguf_get_number(ctx, key, &v[i]);
+    }
+    const GGUFTokenizer* tok = gguf_get_tokenizer(ctx);
+    double vocab             = 0;
+    bool ok = arch && strcmp(arch, "llama") == 0 && have[0] && have[1] && have[2] && have[3] &&
+              (gguf_get_number(ctx, "llama.vocab_size", &vocab) || tok);
+    if (ok) {
+        *out = (CMLLLaMAConfig){.vocab_size        = vocab > 0 ? (int)vocab : tok->num_tokens,
+                                .hidden_size       = (int)v[0],
+                                .num_layers        = (int)v[1],
+                                .intermediate_size = (int)v[2],
+                                .num_heads         = (int)v[3],
+                                .num_kv_heads      = have[4] ? (int)v[4] : (int)v[3],
+                                .max_seq_len       = have[5] ? (int)v[5] : 2048,
+                                .rope_theta        = have[6] ? (float)v[6] : 10000.0f,
+                                .rms_norm_eps      = have[7] ? (float)v[7] : 1e-5f};
+        ok   = out->num_heads > 0 && out->num_kv_heads > 0 &&
+             out->hidden_size % out->num_heads == 0 && out->num_heads % out->num_kv_heads == 0;
+    }
+    if (!ok)
+        LOG_ERROR("cml_llama_config_from_gguf: '%s' is not a complete LLaMA GGUF", filepath);
+    gguf_close(ctx);
+    return ok ? 0 : -1;
 }
 
 /**
@@ -509,11 +566,15 @@ int cml_llama_load_gguf(CMLLLaMAModel* model, const char* filepath) {
         if (!name)
             continue;
 
-        if (load_tensor_by_name(model, ctx, name) == 0) {
-            loaded++;
-        } else {
-            skipped++;
+        int rc = load_tensor_by_name(model, ctx, name);
+        if (rc == -2) {
+            gguf_close(ctx);
+            return -1;
         }
+        if (rc == 0)
+            loaded++;
+        else
+            skipped++;
     }
 
     if (!model->tokenizer)

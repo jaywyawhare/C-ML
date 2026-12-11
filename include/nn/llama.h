@@ -100,6 +100,14 @@ void cml_llama_free(CMLLLaMAModel* model);
 
 int cml_llama_load_gguf(CMLLLaMAModel* model, const char* filepath);
 
+/**
+ * Read a LLaMA config from GGUF metadata (general.architecture "llama").
+ * @param filepath const char* - GGUF file
+ * @param out CMLLLaMAConfig* - receives the config
+ * @return int - 0 on success, -1 if unreadable or not a LLaMA file
+ */
+int cml_llama_config_from_gguf(const char* filepath, CMLLLaMAConfig* out);
+
 Tensor* cml_llama_forward(CMLLLaMAModel* model, const int* token_ids, int seq_len);
 Tensor* cml_llama_layer_forward(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tensor* hidden,
                                 int start_pos);

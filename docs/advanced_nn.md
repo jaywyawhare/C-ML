@@ -309,6 +309,7 @@ Complete LLaMA model implementation with GQA, SwiGLU FFN, RMSNorm, RoPE, and KV 
 CMLLLaMAConfig cml_llama_config_7b(void);   // 7B parameters
 CMLLLaMAConfig cml_llama_config_13b(void);  // 13B parameters
 CMLLLaMAConfig cml_llama_config_70b(void);  // 70B parameters
+int cml_llama_config_from_gguf(const char* path, CMLLLaMAConfig* out); // read from llama.* metadata
 ```
 
 Key config fields: `vocab_size`, `hidden_size`, `intermediate_size`, `num_layers`, `num_heads`, `num_kv_heads`, `max_seq_len`, `rope_theta`, `rms_norm_eps`, `tensor_parallel_size`, `tensor_parallel_rank`.
@@ -319,7 +320,7 @@ Key config fields: `vocab_size`, `hidden_size`, `intermediate_size`, `num_layers
 CMLLLaMAModel* cml_llama_create(const CMLLLaMAConfig* config);
 void           cml_llama_free(CMLLLaMAModel* model);
 
-int cml_llama_load_gguf(CMLLLaMAModel* model, const char* filepath);
+int cml_llama_load_gguf(CMLLLaMAModel* model, const char* filepath); // -1 on a shape mismatch
 
 Tensor* cml_llama_forward(CMLLLaMAModel* model, const int* token_ids, int seq_len);
 
@@ -377,9 +378,10 @@ int  cml_logits_typical(float* logits, int n, float typical_p);
 ```c
 #include "nn/llama.h"
 
-CMLLLaMAConfig cfg = cml_llama_config_7b();
+CMLLLaMAConfig cfg;
+cml_llama_config_from_gguf("stories15M.gguf", &cfg);
 CMLLLaMAModel* model = cml_llama_create(&cfg);
-cml_llama_load_gguf(model, "llama-7b.gguf");
+cml_llama_load_gguf(model, "stories15M.gguf");
 
 CMLGenerationConfig gen_cfg = cml_generation_default_config();
 gen_cfg.max_new_tokens = 128;

@@ -598,8 +598,12 @@ int cml_openai_server_load_model(CMLOpenAIServer* srv, const char* model_path) {
     basename             = basename ? basename + 1 : model_path;
     strncpy(srv->model_name, basename, sizeof(srv->model_name) - 1);
 
-    CMLLLaMAConfig config = cml_llama_config_7b();
-    CMLLLaMAModel* model  = cml_llama_create(&config);
+    CMLLLaMAConfig config;
+    if (cml_llama_config_from_gguf(model_path, &config) != 0) {
+        LOG_ERROR("openai_api: cannot read a LLaMA config from %s", model_path);
+        return -1;
+    }
+    CMLLLaMAModel* model = cml_llama_create(&config);
     if (!model) {
         LOG_ERROR("openai_api: failed to create model");
         return -1;

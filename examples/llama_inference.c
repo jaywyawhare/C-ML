@@ -16,9 +16,6 @@ static void print_usage(const char* prog) {
     printf("  --top-p <f>             Nucleus sampling threshold (default: 0.9)\n");
     printf("  --greedy                Use greedy decoding (no sampling)\n");
     printf("  -s, --seed <n>          Random seed\n");
-    printf("  --7b                    Use 7B model config (default)\n");
-    printf("  --13b                   Use 13B model config\n");
-    printf("  --70b                   Use 70B model config\n");
     printf("  -h, --help              Show this help message\n");
     printf("\nExample:\n");
     printf("  %s model.gguf -p \"Once upon a time\" -t 0.7 -n 128\n", prog);
@@ -45,7 +42,6 @@ int main(int argc, char* argv[]) {
     float top_p = 0.9f;
     bool greedy = false;
     unsigned int seed = (unsigned int)time(NULL);
-    int model_size = 7;
 
     for (int i = 2; i < argc; i++) {
         if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--prompt") == 0) && i + 1 < argc) {
@@ -62,12 +58,6 @@ int main(int argc, char* argv[]) {
             greedy = true;
         } else if ((strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--seed") == 0) && i + 1 < argc) {
             seed = (unsigned int)atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--7b") == 0) {
-            model_size = 7;
-        } else if (strcmp(argv[i], "--13b") == 0) {
-            model_size = 13;
-        } else if (strcmp(argv[i], "--70b") == 0) {
-            model_size = 70;
         } else {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             print_usage(argv[0]);
@@ -84,10 +74,10 @@ int main(int argc, char* argv[]) {
     }
 
     CMLLLaMAConfig config;
-    switch (model_size) {
-        case 13:  config = cml_llama_config_13b(); break;
-        case 70:  config = cml_llama_config_70b(); break;
-        default:  config = cml_llama_config_7b();  break;
+    if (cml_llama_config_from_gguf(model_path, &config) != 0) {
+        fprintf(stderr, "Error: '%s' is not a LLaMA GGUF model\n", model_path);
+        cml_cleanup();
+        return 1;
     }
 
     printf("LLaMA Inference (C-ML)\n\n");
