@@ -53,8 +53,7 @@ static inline void blas_lock(void) { pthread_mutex_lock(&g_blas_lock); }
  */
 static inline void blas_unlock(void) { pthread_mutex_unlock(&g_blas_lock); }
 
-static CMLBlasContext* g_blas_ctx  = NULL;
-static pthread_mutex_t g_pack_lock = PTHREAD_MUTEX_INITIALIZER;
+static CMLBlasContext* g_blas_ctx = NULL;
 
 static const char* ilp64_library_paths[] = {
 #ifdef __linux__
@@ -662,6 +661,7 @@ static void sgemm_packed_avx(const float* A, const float* B, float* C, int M, in
 
 #if defined(__AVX2__) || defined(__AVX__)
 #ifdef __FMA__
+static pthread_mutex_t g_pack_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define AT_MAX_ENTRIES 64
 #define AT_MAX_MC 240
