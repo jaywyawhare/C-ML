@@ -1,5 +1,6 @@
 #include "core/gguf.h"
 #include "core/gguf_quant.h"
+#include "tensor/dtype_access.h"
 #include "core/serialization.h"
 #include "core/logging.h"
 #include <limits.h>
@@ -678,86 +679,142 @@ static int find_tensor(GGUFContext* ctx, const char* name) {
 }
 
 /**
- * Read a named tensor. Quantized tensors are dequantized to float32; Q8_0, Q4_0 and Q4_K also
- * keep their raw blocks (quant_data) for the quantized matmul kernels. NULL if absent.
- * @param ctx (GGUFContext*)
- * @param name (const char*)
- * @return (Tensor*)
+ * Quantized type a matmul kernel reads straight from GGUF blocks, or CML_QUANT_NONE.
+ * @param type GGUFTensorType - tensor type in the file
+ * @return CMLQuantType - matching kernel type
  */
-Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name) {
+static CMLQuantType gguf_matmul_quant(GGUFTensorType type) {
+    switch (type) {
+    case GGUF_TENSOR_Q8_0:
+        return CML_QUANT_GGUF_Q8_0;
+    case GGUF_TENSOR_Q4_0:
+        return CML_QUANT_GGUF_Q4_0;
+    case GGUF_TENSOR_Q4_K:
+        return CML_QUANT_GGUF_Q4_K;
+    default:
+        return CML_QUANT_NONE;
+    }
+}
+
+/**
+ * Executed CPU tensor of the given shape, optionally without a data buffer.
+ * @param shape const int* - dimensions
+ * @param ndim int - rank
+ * @param dtype DType - element type
+ * @param with_data bool - false to leave data NULL
+ * @return Tensor* - NULL on failure
+ */
+static Tensor* gguf_new_tensor(const int* shape, int ndim, DType dtype, bool with_data) {
+    TensorConfig config = {
+        .dtype = dtype, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* t = tensor_empty((int*)shape, ndim, &config);
+    if (!t || tensor_ensure_executed(t) != 0 || !t->data) {
+        tensor_free(t);
+        return NULL;
+    }
+    if (!with_data)
+        tensor_release_data(t);
+    return t;
+}
+
+/**
+ * Read a named tensor; for a linear weight, lay [out, in] out as [in, out] and attach the
+ * raw blocks a quantized matmul kernel reads, dropping the float copy for Q4_K.
+ * @param ctx GGUFContext* - file opened for read
+ * @param name const char* - tensor name
+ * @param linear bool - true for a projection weight
+ * @return Tensor* - NULL if absent or unreadable
+ */
+static Tensor* gguf_read(GGUFContext* ctx, const char* name, bool linear) {
     if (!ctx || !name || ctx->is_write)
         return NULL;
-
     int idx = find_tensor(ctx, name);
     if (idx < 0)
         return NULL;
-
     GGUFTensorInfo* info = &ctx->tensors[idx];
-    if (info->offset > (uint64_t)LONG_MAX - ctx->data_offset)
+    if (info->offset > (uint64_t)LONG_MAX - ctx->data_offset || (linear && info->ndim != 2))
         return NULL;
     long data_pos = (long)(ctx->data_offset + info->offset);
 
-    if (gguf_type_is_quantized(info->type)) {
-        void* raw = cml_malloc(info->data_size);
-        if (!raw)
-            return NULL;
-
-        if (fseek(ctx->file, data_pos, SEEK_SET) != 0 ||
-            fread(raw, 1, info->data_size, ctx->file) != info->data_size) {
-            cml_free(raw);
-            return NULL;
-        }
-
-        TensorConfig config = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        Tensor* t = tensor_empty(info->shape, info->ndim, &config);
-        if (!t) {
-            cml_free(raw);
-            return NULL;
-        }
-        tensor_ensure_executed(t);
-
-        if (gguf_dequantize(info->type, raw, (float*)t->data, t->numel) != 0) {
-            cml_free(raw);
-            tensor_free(t);
-            return NULL;
-        }
-
-        if (info->type == GGUF_TENSOR_Q8_0) {
-            t->quant_type = CML_QUANT_GGUF_Q8_0;
-        } else if (info->type == GGUF_TENSOR_Q4_0) {
-            t->quant_type = CML_QUANT_GGUF_Q4_0;
-        } else if (info->type == GGUF_TENSOR_Q4_K) {
-            t->quant_type = CML_QUANT_GGUF_Q4_K;
-        } else {
-            cml_free(raw);
-            return t;
-        }
-        t->quant_data       = raw;
-        t->quant_data_bytes = info->data_size;
-        return t;
-    }
-
-    DType dtype;
-    if (!gguf_type_to_dtype(info->type, &dtype)) {
+    bool quantized = gguf_type_is_quantized(info->type);
+    DType dtype    = DTYPE_FLOAT32;
+    if (!quantized && !gguf_type_to_dtype(info->type, &dtype)) {
         LOG_ERROR("gguf_read_tensor: '%s' has unsupported GGUF tensor type %d", name,
                   (int)info->type);
         return NULL;
     }
-    TensorConfig config = {
-        .dtype = dtype, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_empty(info->shape, info->ndim, &config);
-    if (!t)
+    void* raw = cml_malloc(info->data_size);
+    if (!raw || fseek(ctx->file, data_pos, SEEK_SET) != 0 ||
+        fread(raw, 1, info->data_size, ctx->file) != info->data_size) {
+        cml_free(raw);
         return NULL;
-    tensor_ensure_executed(t);
+    }
 
-    if (fseek(ctx->file, data_pos, SEEK_SET) != 0 ||
-        fread(t->data, 1, info->data_size, ctx->file) != info->data_size) {
+    CMLQuantType qt  = linear ? gguf_matmul_quant(info->type) : CML_QUANT_NONE;
+    int out_shape[2] = {linear ? info->shape[1] : 0, linear ? info->shape[0] : 0};
+    if (qt == CML_QUANT_GGUF_Q4_K) {
+        Tensor* w = gguf_new_tensor(out_shape, 2, DTYPE_FLOAT32, false);
+        if (!w) {
+            cml_free(raw);
+            return NULL;
+        }
+        w->quant_type       = qt;
+        w->quant_data       = raw;
+        w->quant_data_bytes = info->data_size;
+        return w;
+    }
+
+    Tensor* t = gguf_new_tensor(info->shape, info->ndim, dtype, true);
+    if (!t || (quantized && gguf_dequantize(info->type, raw, (float*)t->data, t->numel) != 0)) {
+        cml_free(raw);
         tensor_free(t);
         return NULL;
     }
-    return t;
+    if (!quantized)
+        memcpy(t->data, raw, info->data_size);
+    if (!linear) {
+        cml_free(raw);
+        return t;
+    }
+
+    Tensor* w = gguf_new_tensor(out_shape, 2, t->dtype, true);
+    if (!w) {
+        cml_free(raw);
+        tensor_free(t);
+        return NULL;
+    }
+    int rows = info->shape[0], cols = info->shape[1];
+    for (int r = 0; r < rows; r++)
+        for (int c = 0; c < cols; c++)
+            cml_store_f64(w->data, (size_t)c * rows + r, w->dtype,
+                          cml_load_f64(t->data, (size_t)r * cols + c, t->dtype));
+    tensor_free(t);
+    if (qt == CML_QUANT_NONE) {
+        cml_free(raw);
+        return w;
+    }
+    w->quant_type       = qt;
+    w->quant_data       = raw;
+    w->quant_data_bytes = info->data_size;
+    return w;
 }
+
+/**
+ * Read a named tensor; quantized tensors are dequantized to float32. NULL if absent.
+ * @param ctx (GGUFContext*)
+ * @param name (const char*)
+ * @return (Tensor*)
+ */
+Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name) { return gguf_read(ctx, name, false); }
+
+/**
+ * Read a GGUF [out, in] projection weight as the [in, out] tensor matmul expects; Q8_0, Q4_0
+ * and Q4_K keep their raw blocks for the quantized kernels, Q4_K without a float copy.
+ * @param ctx GGUFContext* - file opened for read
+ * @param name const char* - tensor name
+ * @return Tensor* - NULL if absent, not 2-D, or unreadable
+ */
+Tensor* gguf_read_linear(GGUFContext* ctx, const char* name) { return gguf_read(ctx, name, true); }
 
 /**
  * Append a tensor's raw bytes to the write buffer, recording its metadata; -1 on error.

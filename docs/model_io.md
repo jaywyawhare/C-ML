@@ -126,7 +126,8 @@ GGUF (GPT-Generated Unified Format) is the standard format used by llama.cpp and
 | `gguf_close(GGUFContext*)` | Close and free context |
 | `gguf_get_num_tensors(GGUFContext*)` | Number of tensors in the file |
 | `gguf_get_tensor_name(GGUFContext*, int)` | Get tensor name by index |
-| `gguf_read_tensor(GGUFContext*, const char*)` | Read a tensor by name |
+| `gguf_read_tensor(GGUFContext*, const char*)` | Read a tensor by name, dequantized to float32 |
+| `gguf_read_linear(GGUFContext*, const char*)` | Read an `[out, in]` projection weight as `[in, out]` for matmul; Q8_0, Q4_0 and Q4_K keep their blocks for the quantized kernels |
 | `gguf_write_tensor(GGUFContext*, const char*, Tensor*)` | Write a tensor |
 | `module_save_gguf(Module*, const char*)` | Save an entire module to GGUF |
 | `module_load_gguf(Module*, const char*)` | Load an entire module from GGUF |

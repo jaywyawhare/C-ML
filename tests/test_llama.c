@@ -7,6 +7,7 @@
 #include "cml.h"
 #include "nn/llama.h"
 #include "core/gguf.h"
+#include "core/gguf_quant.h"
 #include "core/threefry.h"
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
@@ -646,6 +647,103 @@ static int test_gguf_shape_mismatch(void) {
     return ok;
 }
 
+/**
+ * Write tensor info for a 2-D GGUF tensor. @param f FILE* @param name const char*
+ * @param in uint64_t @param out uint64_t @param type uint32_t @param off uint64_t @return void
+ */
+static void put_tensor_info(FILE* f, const char* name, uint64_t in, uint64_t out, uint32_t type,
+                            uint64_t off) {
+    uint32_t nd = 2;
+    put_str(f, name);
+    fwrite(&nd, 4, 1, f);
+    fwrite(&in, 8, 1, f);
+    fwrite(&out, 8, 1, f);
+    fwrite(&type, 4, 1, f);
+    fwrite(&off, 8, 1, f);
+}
+
+/**
+ * gguf_read_tensor returns plain float; gguf_read_linear returns [in, out] with raw blocks,
+ * and a Q4_K weight without a float copy that matmul still reads correctly.
+ * @return int
+ */
+static int test_gguf_read_linear(void) {
+    const char* path = "/tmp/cml_test_linear.gguf";
+    enum { IN8 = 32, OUT8 = 2, IN4 = 256, OUT4 = 3 };
+    uint8_t q8[OUT8 * 34], q4[OUT4 * 144];
+    uint32_t r = 7;
+    for (size_t i = 0; i < sizeof q8; i++)
+        q8[i] = (uint8_t)(r = r * 1103515245u + 12345u) >> 3;
+    for (size_t i = 0; i < sizeof q4; i++)
+        q4[i] = (uint8_t)((r = r * 1103515245u + 12345u) >> 16);
+    for (int b = 0; b < OUT8; b++) {
+        q8[b * 34]     = 0x00;
+        q8[b * 34 + 1] = 0x24;
+    }
+    for (int b = 0; b < OUT4; b++) {
+        q4[b * 144 + 1] = 0x24;
+        q4[b * 144 + 3] = 0x20;
+    }
+    FILE* f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    uint32_t magic = 0x46554747, version = 3;
+    uint64_t n_tensors = 2, n_kv = 0;
+    fwrite(&magic, 4, 1, f);
+    fwrite(&version, 4, 1, f);
+    fwrite(&n_tensors, 8, 1, f);
+    fwrite(&n_kv, 8, 1, f);
+    put_tensor_info(f, "q8", IN8, OUT8, 8, 0);
+    put_tensor_info(f, "q4k", IN4, OUT4, 12, 96);
+    static const uint8_t zeros[32];
+    long pos = ftell(f);
+    fwrite(zeros, 1, (size_t)((32 - pos % 32) % 32), f);
+    fwrite(q8, 1, sizeof q8, f);
+    fwrite(zeros, 1, 96 - sizeof q8, f);
+    fwrite(q4, 1, sizeof q4, f);
+    fclose(f);
+
+    float d8[OUT8 * IN8], d4[OUT4 * IN4];
+    GGUFContext* ctx = gguf_open_read(path);
+    int ok           = ctx && gguf_dequantize(GGUF_TENSOR_Q8_0, q8, d8, OUT8 * IN8) == 0 &&
+             gguf_dequantize(GGUF_TENSOR_Q4_K, q4, d4, OUT4 * IN4) == 0;
+    Tensor* plain = ok ? gguf_read_tensor(ctx, "q8") : NULL;
+    Tensor* lin8  = ok ? gguf_read_linear(ctx, "q8") : NULL;
+    Tensor* lin4  = ok ? gguf_read_linear(ctx, "q4k") : NULL;
+    gguf_close(ctx);
+    remove(path);
+    ok = plain && lin8 && lin4 && plain->shape[0] == OUT8 && plain->shape[1] == IN8 &&
+         plain->quant_type == CML_QUANT_NONE && !plain->quant_data &&
+         memcmp(plain->data, d8, sizeof d8) == 0 && lin8->shape[0] == IN8 &&
+         lin8->shape[1] == OUT8 && lin8->quant_type == CML_QUANT_GGUF_Q8_0 && lin8->quant_data &&
+         lin4->shape[0] == IN4 && lin4->shape[1] == OUT4 && !lin4->data &&
+         lin4->quant_type == CML_QUANT_GGUF_Q4_K && lin4->quant_data;
+    for (int o = 0; ok && o < OUT8; o++)
+        for (int i = 0; i < IN8; i++)
+            ok = ok && ((float*)lin8->data)[i * OUT8 + o] == d8[o * IN8 + i];
+
+    float xd[IN4];
+    for (int i = 0; i < IN4; i++)
+        xd[i] = (float)((i * 37) % 17 - 8) / 8.0f;
+    Tensor* x = ok ? tensor_from_data(xd, (int[]){1, IN4}, 2, NULL) : NULL;
+    Tensor* y = x ? tensor_matmul(x, lin4) : NULL;
+    ok        = ok && y && tensor_ensure_executed(y) == 0 && y->data;
+    for (int o = 0; ok && o < OUT4; o++) {
+        double ref = 0, mag = 0;
+        for (int i = 0; i < IN4; i++) {
+            ref += (double)xd[i] * d4[o * IN4 + i];
+            mag += fabs((double)xd[i] * d4[o * IN4 + i]);
+        }
+        ok = fabs(((float*)y->data)[o] - ref) <= 1e-4 * mag + 1e-6;
+    }
+    tensor_free(y);
+    tensor_free(x);
+    tensor_free(plain);
+    tensor_free(lin8);
+    tensor_free(lin4);
+    return ok;
+}
+
 int main(void) {
     printf("test_llama\n\n");
 
@@ -678,6 +776,7 @@ int main(void) {
     TEST(print_config);
     TEST(gguf_sentencepiece_tokenizer);
     TEST(gguf_shape_mismatch);
+    TEST(gguf_read_linear);
 
     return TEST_SUMMARY();
 }
