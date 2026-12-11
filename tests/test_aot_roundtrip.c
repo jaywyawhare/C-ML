@@ -685,10 +685,10 @@ static void test_fused_dtypes(void) {
 #endif
 }
 
+#ifdef CML_HAS_LLVM_BACKEND
 /** Compare fused execution and cache reuse with interpreter bytes. @param node struct IRNode*
  * @param got Tensor* @return void */
 static void check_fused_roundtrip(struct IRNode* node, Tensor* got) {
-#ifdef CML_HAS_LLVM_BACKEND
     Tensor* expected = node->output;
     size_t bytes     = expected->numel * cml_dtype_size(expected->dtype);
     REQUIRE(cpu_execute_node(node) == 0);
@@ -711,11 +711,8 @@ static void check_fused_roundtrip(struct IRNode* node, Tensor* got) {
     cml_graph_cache_reset_global();
     cml_cpu_execute_cache_reset();
     node->output = expected;
-#else
-    (void)node;
-    (void)got;
-#endif
 }
+#endif
 
 /** Verify guarded typed floor division across native dtypes. @return void */
 static void test_fused_idiv(void) {
@@ -895,11 +892,11 @@ static void test_fused_typed_index(void) {
 #endif
 }
 
+#ifdef CML_HAS_LLVM_BACKEND
 /** Run an aliased fused node through the interpreter, the kernel and LOWER/RUN, comparing bytes.
  * @param node struct IRNode* @param buf void* @param orig const void* @param bytes size_t @return
  * void */
 static void check_fused_alias(struct IRNode* node, void* buf, const void* orig, size_t bytes) {
-#ifdef CML_HAS_LLVM_BACKEND
     void* want = malloc(bytes);
     REQUIRE(want != NULL);
     memcpy(buf, orig, bytes);
@@ -919,13 +916,8 @@ static void check_fused_alias(struct IRNode* node, void* buf, const void* orig, 
     cml_graph_cache_reset_global();
     cml_cpu_execute_cache_reset();
     free(want);
-#else
-    (void)node;
-    (void)buf;
-    (void)orig;
-    (void)bytes;
-#endif
 }
+#endif
 
 /** Verify duplicate input slots and exact output aliasing compile bit-identically. @return void */
 static void test_fused_aliasing(void) {
