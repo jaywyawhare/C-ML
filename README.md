@@ -102,9 +102,9 @@ See the [Python guide](python/README.md) for the PyTorch-style API.
 | **Layers** | 28 layers: Linear, Conv1d/2d/3d, ConvTranspose, RNN, LSTM, GRU, Transformer, BatchNorm, LayerNorm, RMSNorm, pooling, Dropout, PixelShuffle |
 | **Training** | 11 optimizers · 13 losses · 8 LR schedulers · gradient checkpointing · DDP · pipeline and tensor parallelism |
 | **LLMs** | LLaMA 7B–70B · LoRA / QLoRA · Flash Attention · GQA · ALiBi · RoPE scaling · paged and sliding-window KV cache · MoE · ring attention · speculative decoding · continuous-batching server |
-| **Compiler** | IR with 5 fusion patterns · linearization · codegen to C, PTX, SPIR-V, WGSL and MSL · AOT and JIT · kernel cache |
+| **Compiler** | IR with 9 fusion patterns plus user-defined ones · linearization · codegen to C, PTX, SPIR-V, WGSL and MSL · AOT and JIT · kernel cache |
 | **Runtime** | LLVM JIT with shape-specialized SIMD and an interpreter fallback · f32, f64, f16, bf16 and int dtypes · BLAS · TLSF allocator · memory and thread pools |
-| **Model I/O** | GGUF · SafeTensors · ONNX · PyTorch checkpoints · int8, int4 and NF4 quantization |
+| **Model I/O** | GGUF · SafeTensors · ONNX · PyTorch checkpoints · int8, int4 and NF4 quantization · quantized GGUF matmul (Q8_0, Q4_0, Q4_K) |
 | **Python** | CFFI bindings · NumPy interop · operator overloading |
 
 ## Backend status

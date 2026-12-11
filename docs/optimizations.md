@@ -1048,8 +1048,8 @@ void cml_graph_cache_print_stats(CMLGraphCache* cache);
 void cml_kernel_cache_print_stats(CMLKernelCache* cache);
 double cml_kernel_cache_hit_rate(CMLKernelCache* cache);
 
-// BLAS status
-void cml_blas_print_status(CMLBlasContext* ctx);
+// BLAS library in use
+const char* cml_blas_get_library_name(CMLBlasContext* ctx);
 
 // SIMD capabilities
 void cml_print_simd_caps(void);
@@ -1067,9 +1067,9 @@ void cml_print_simd_caps(void);
 ### Performance Tuning
 
 1. **Check SIMD support**: `cml_print_simd_caps()`
-1. **Verify BLAS loading**: `cml_blas_print_status(NULL)`
+1. **Verify BLAS loading**: `cml_blas_get_library_name(cml_blas_get_context())`
 1. **Monitor cache hit rates**: `cml_kernel_cache_hit_rate()`
-1. **Use `make fast`** for CPU-specific builds
+1. **Keep `CML_NATIVE_OPTIMIZATIONS=ON`** (the default) for `-march=native` builds
 
 ### Training
 
@@ -1081,7 +1081,7 @@ void cml_print_simd_caps(void);
 
 ```c
 cml_print_simd_caps();
-cml_blas_print_status(NULL);
+printf("BLAS: %s\n", cml_blas_get_library_name(cml_blas_get_context()));
 cml_graph_cache_print_stats(NULL);
 cml_kernel_cache_print_stats(NULL);
 ```

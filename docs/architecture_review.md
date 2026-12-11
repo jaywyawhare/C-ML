@@ -66,6 +66,13 @@ suboptimal, what changed, how it was verified, and what is still a known limitat
   BLAS; anything above 64^3 flops now routes to BLAS (`ca4d1e6f`).
 - BLAS defaults to half the online CPUs, measured fastest on hybrid P/E-core parts under load
   (`c5796828`).
+- macOS runs exposed three bugs the Linux suite could not reach. Buffer-cache memory was freed
+  by the device allocator instead of the cache, and Metal tensors took a GPU allocation path
+  though the CPU executor writes them; both now use plain host memory (`21fec58e`). Writers,
+  optimizers and metrics accepted only `DEVICE_CPU`, so Metal tensors (host memory on Apple
+  silicon) were rejected or skipped; `device_is_host` is now the single test (`52e7e71f`). The
+  Metal dynamic-kernel cache released a freshly compiled pipeline it did not own, found with
+  `NSZombieEnabled` (`eb19afee`).
 
 ### `core`: GGUF, ONNX, training loop, metrics (22k lines)
 

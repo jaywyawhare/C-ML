@@ -55,7 +55,7 @@ C-ML is a production-ready machine learning library written in pure C, providing
 - **[Python Bindings](python_installation.md)** - CFFI install, NumPy, packaging
 - **[Miscellaneous](miscellaneous.md)** - Sparse tensors, SIMD, Winograd, augmentation, symbolic, CMake integration
 - **[External Dependencies](EXTERNAL_DEPENDENCIES.md)** - Build dependencies
-- **[License](license.md)** - MIT terms
+- **[License](../LICENSE.md)** - DBaJ-NC-CFL, non-commercial
 
 ## Quick Start
 
@@ -206,7 +206,7 @@ We welcome contributions! Please see the main [README](https://github.com/jaywya
 
 ## License
 
-MIT License - see [LICENSE](../LICENSE) file for details.
+[DBaJ-NC-CFL](../LICENSE.md), the "Don't Be a Jerk" non-commercial license.
 
 
 **Need help?** Open an [issue](https://github.com/jaywyawhare/C-ML/issues) or check the [API Reference](api_reference.md).
