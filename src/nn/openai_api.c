@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include "alloc/cml_allocator.h"
@@ -163,9 +164,9 @@ static int parse_messages(const char* json, ChatMessage* msgs, int max_msgs) {
         const char* role_p    = json_find_key(buf, "role");
         const char* content_p = json_find_key(buf, "content");
 
-        json_read_string(role_p, msgs[count].role, sizeof(msgs[count].role));
-        json_read_string(content_p, msgs[count].content, sizeof(msgs[count].content));
-        count++;
+        if (json_read_string(role_p, msgs[count].role, sizeof(msgs[count].role)) >= 0 &&
+            json_read_string(content_p, msgs[count].content, sizeof(msgs[count].content)) >= 0)
+            count++;
 
         arr = obj_end + 1;
     }
@@ -573,11 +574,12 @@ CMLOpenAIServer* cml_openai_server_create(int port) {
     if (!srv)
         return NULL;
 
-    srv->port        = port;
-    srv->listen_fd   = -1;
-    srv->max_tokens  = 256;
-    srv->temperature = 0.8f;
-    srv->top_p       = 0.9f;
+    srv->port             = port;
+    srv->listen_fd        = -1;
+    srv->max_tokens       = 256;
+    srv->client_timeout_s = 30;
+    srv->temperature      = 0.8f;
+    srv->top_p            = 0.9f;
 
     return srv;
 }
@@ -706,8 +708,11 @@ int cml_openai_server_run(CMLOpenAIServer* srv) {
             continue;
         }
 
-        int flag = 1;
+        int flag                = 1;
+        struct timeval io_limit = {.tv_sec = srv->client_timeout_s, .tv_usec = 0};
         setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &io_limit, sizeof(io_limit));
+        setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_limit, sizeof(io_limit));
 
         int n = recv_http_request(client_fd, buf, HTTP_BUF_SIZE);
         if (n > 0) {

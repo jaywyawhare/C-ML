@@ -19,6 +19,7 @@ typedef struct CMLOpenAIServer {
     void* model;
     void* tokenizer;
     int max_tokens;
+    int client_timeout_s;
     float temperature;
     float top_p;
     char model_name[128];
