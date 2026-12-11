@@ -1026,6 +1026,30 @@ static int test_kv_cache_survives_ir_reset(void) {
     return ok;
 }
 
+/** SentencePiece with a merge list ranks pairs by merge order, not score. @return int */
+static int test_tokenizer_sentencepiece_merge_rank(void) {
+    char* vocab[]      = {"<unk>", "<s>", "\xe2\x96\x81", "a", "b", "c", "ab", "bc"};
+    float scores[8]    = {0};
+    char* orders[2][2] = {{"b c", "a b"}, {"a b", "b c"}};
+    int want[2][4]     = {{1, 2, 3, 7}, {1, 2, 6, 5}};
+    for (int k = 0; k < 2; k++) {
+        CMLTokenizer* tok = cml_tokenizer_create(vocab, 8, orders[k], 2);
+        if (!tok)
+            return 0;
+        cml_tokenizer_set_special(tok, 1, -1, -1, 0);
+        int n    = 0;
+        int* ids = cml_tokenizer_set_sentencepiece(tok, scores, true, true) == 0
+                       ? cml_tokenizer_encode(tok, "abc", &n)
+                       : NULL;
+        int ok   = ids && n == 4 && memcmp(ids, want[k], sizeof(want[k])) == 0;
+        cml_free(ids);
+        cml_tokenizer_free(tok);
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
 int main(void) {
     printf("test_llm_ops\n\n");
 
@@ -1057,6 +1081,7 @@ int main(void) {
     TEST(tokenizer_vocab_size);
     TEST(tokenizer_unknown_token);
     TEST(tokenizer_bpe_merge);
+    TEST(tokenizer_sentencepiece_merge_rank);
 
     return TEST_SUMMARY();
 }

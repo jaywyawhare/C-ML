@@ -1588,6 +1588,8 @@ void cml_tokenizer_free(CMLTokenizer* tok) {
 
     cml_free(tok->token_to_id);
     cml_free(tok->scores);
+    cml_free(tok->merge_rank);
+    cml_free(tok->merge_keys);
     cml_free(tok);
 }
 
@@ -1608,7 +1610,35 @@ static int spm_lookup(CMLTokenizer* tok, const char* s, size_t n, char* buf) {
 }
 
 /**
- * SentencePiece BPE encode: merge the best-scoring adjacent pair until none is in the vocab.
+ * Priority of merging the n1 bytes at a with the n2 bytes that follow; higher merges first.
+ * @param tok CMLTokenizer* - SentencePiece tokenizer
+ * @param a const char* - left piece, contiguous with the right piece
+ * @param n1 size_t - left length
+ * @param n2 size_t - right length
+ * @param buf char* - scratch of at least n1 + n2 + 2 bytes
+ * @param prio double* - receives the priority
+ * @return bool - false if the pair cannot merge
+ */
+static bool spm_pair(CMLTokenizer* tok, const char* a, size_t n1, size_t n2, char* buf,
+                     double* prio) {
+    int id = spm_lookup(tok, a, n1 + n2, buf);
+    if (id < 0)
+        return false;
+    if (!tok->merge_rank) {
+        *prio = tok->scores[id];
+        return true;
+    }
+    memcpy(buf, a, n1);
+    buf[n1] = ' ';
+    memcpy(buf + n1 + 1, a + n1, n2);
+    buf[n1 + n2 + 1] = '\0';
+    int rank         = hash_lookup(tok->merge_rank, 2 * tok->num_merges, tok->merge_keys, buf);
+    *prio            = -(double)rank;
+    return rank >= 0;
+}
+
+/**
+ * SentencePiece BPE encode: merge the best-ranked adjacent pair until none can merge.
  * @param tok CMLTokenizer* - tokenizer with scores
  * @param text const char* - UTF-8 input
  * @param num_tokens int* - receives the id count
@@ -1618,7 +1648,7 @@ static int* spm_encode(CMLTokenizer* tok, const char* text, int* num_tokens) {
     size_t tl   = strlen(text);
     size_t cap  = (tl + 1) * 3 + 1;
     char* norm  = cml_malloc(cap);
-    char* buf   = cml_malloc(cap);
+    char* buf   = cml_malloc(cap + 2);
     size_t* beg = cml_malloc(cap * sizeof(size_t));
     int* ids    = cml_malloc((cap * 2 + 1) * sizeof(int));
     size_t nl   = 0;
@@ -1653,13 +1683,14 @@ static int* spm_encode(CMLTokenizer* tok, const char* text, int* num_tokens) {
     beg[n] = nl;
 
     for (;;) {
-        int best         = -1;
-        float best_score = 0.0f;
+        int best    = -1;
+        double high = 0.0, prio;
         for (int i = 0; i + 1 < n; i++) {
-            int id = spm_lookup(tok, norm + beg[i], beg[i + 2] - beg[i], buf);
-            if (id >= 0 && (best < 0 || tok->scores[id] > best_score)) {
-                best       = i;
-                best_score = tok->scores[id];
+            if (spm_pair(tok, norm + beg[i], beg[i + 1] - beg[i], beg[i + 2] - beg[i + 1], buf,
+                         &prio) &&
+                (best < 0 || prio > high)) {
+                best = i;
+                high = prio;
             }
         }
         if (best < 0)
@@ -1733,6 +1764,26 @@ int cml_tokenizer_set_sentencepiece(CMLTokenizer* tok, const float* scores, bool
     if (!copy)
         return -1;
     memcpy(copy, scores, (size_t)tok->vocab_size * sizeof(float));
+    if (tok->num_merges > 0 && !tok->merge_rank) {
+        int size        = 2 * tok->num_merges;
+        tok->merge_rank = cml_malloc((size_t)size * sizeof(int));
+        tok->merge_keys = cml_malloc((size_t)tok->num_merges * sizeof(char*));
+        if (!tok->merge_rank || !tok->merge_keys) {
+            cml_free(tok->merge_rank);
+            cml_free(tok->merge_keys);
+            tok->merge_rank = NULL;
+            tok->merge_keys = NULL;
+            cml_free(copy);
+            return -1;
+        }
+        for (int i = 0; i < size; i++)
+            tok->merge_rank[i] = HASH_EMPTY;
+        for (int i = tok->num_merges - 1; i >= 0; i--) {
+            tok->merge_keys[i] = tok->merges[i].pair;
+            if (tok->merge_keys[i])
+                hash_insert(tok->merge_rank, size, tok->merge_keys, tok->merge_keys[i], i);
+        }
+    }
     cml_free(tok->scores);
     tok->scores           = copy;
     tok->add_bos          = add_bos;

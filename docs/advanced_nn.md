@@ -236,7 +236,8 @@ int           cml_tokenizer_set_sentencepiece(CMLTokenizer* tok, const float* sc
 ```
 
 `cml_tokenizer_set_sentencepiece` switches to SentencePiece BPE (LLaMA): merges ranked by
-score, spaces as `U+2581`, unknown bytes as `<0xXX>` tokens. `cml_llama_load_gguf` does this
+the `"a b"` merge list when the vocab has one, else by score; spaces as `U+2581`; unknown
+bytes as `<0xXX>` tokens. Verified id-for-id against `sentencepiece` on the TinyLlama vocab. `cml_llama_load_gguf` does this
 automatically for `tokenizer.ggml.model = "llama"` and rejects other tokenizer models.
 
 
