@@ -148,6 +148,7 @@ struct CMLGraph {
     bool is_view;
     bool retain_executed;
     int retire_watermark;
+    bool growth_warned;
     Tensor** execution_results;
     int execution_results_count;
     int execution_results_capacity;

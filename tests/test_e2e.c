@@ -59,8 +59,6 @@ static int test_seed_reproducible(void) {
     c.do_sample           = true;
     c.temperature         = 1.0f;
 
-    warmup_tiny_model(m, prompt, 3);
-
     cml_rng_set_global_seed(777);
     int na = tiny_decode(m, prompt, 3, &c, 6, a, NULL);
     cml_rng_set_global_seed(777);

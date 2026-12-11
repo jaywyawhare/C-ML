@@ -505,24 +505,9 @@ void module_zero_grad(Module* module) {
     if (!module)
         return;
 
-    for (int i = 0; i < module->num_parameters; i++) {
-        if (module->parameters[i] && module->parameters[i]->tensor) {
-            Tensor* tensor = module->parameters[i]->tensor;
-
-            if (tensor->grad) {
-                tensor_release(tensor->grad);
-                tensor->grad = NULL;
-            }
-
-            if (tensor->requires_grad) {
-                TensorConfig config = (TensorConfig){.dtype      = tensor->dtype,
-                                                     .device     = tensor->device,
-                                                     .has_dtype  = true,
-                                                     .has_device = true};
-                tensor->grad        = tensor_zeros(tensor->shape, tensor->ndim, &config);
-            }
-        }
-    }
+    for (int i = 0; i < module->num_parameters; i++)
+        if (module->parameters[i])
+            tensor_zero_grad(module->parameters[i]->tensor);
 
     LOG_DEBUG("Zeroed gradients for module '%s'", module->name);
 }

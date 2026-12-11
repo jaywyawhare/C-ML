@@ -3,6 +3,7 @@
 #include "nn/llm_ops.h"
 #include "nn.h"
 #include "tensor/tensor.h"
+#include "tensor/realize.h"
 #include "ops/uops.h"
 #include "core/logging.h"
 #include "autograd/autograd.h"
@@ -995,7 +996,9 @@ KVCache* kv_cache_create(int batch, int num_heads, int max_seq_len, int head_dim
     }
 
     cache->value_cache = tensor_zeros(shape, 4, &config);
-    if (!cache->value_cache) {
+    if (!cache->value_cache || tensor_realize(cache->key_cache) != 0 ||
+        tensor_realize(cache->value_cache) != 0) {
+        tensor_free(cache->value_cache);
         tensor_free(cache->key_cache);
         cml_free(cache);
         return NULL;

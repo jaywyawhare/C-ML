@@ -39,10 +39,6 @@ static Tensor* sequential_forward(Module* module, Tensor* input) {
         output = next_output;
     }
 
-    if (output && output != input) {
-        tensor_ensure_executed(output);
-    }
-
     return output;
 }
 

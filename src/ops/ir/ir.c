@@ -29,6 +29,7 @@ static int cml_stack_is_internal(const char* folded);
 #define CML_UOP_KIND_ENTRY(e, name, kind, arity) CML_UOP_KIND_##kind,
 #define CML_UOP_ARITY_ENTRY(e, name, kind, arity) arity,
 #define CML_IR_RETIRE_MIN_NODES 64
+#define CML_IR_GROWTH_WARN (1 << 16)
 
 enum { RETIRE_SEEN = 1, RETIRE_GRAD = 2, RETIRE_DROP = 4, RETIRE_TAINT = 8 };
 static const char* const g_uop_names[UOP_COUNT]   = {CML_UOP_LIST(CML_UOP_NAME_ENTRY)};
@@ -1141,6 +1142,14 @@ int cml_ir_retire_executed(CMLGraph_t ir) {
         *link          = NULL;
         ir->node_count = count;
         prune_unread(ir);
+    }
+
+    if (!ir->growth_warned && ir->node_count + ir->detached_count > CML_IR_GROWTH_WARN) {
+        ir->growth_warned = true;
+        fprintf(stderr,
+                "WARNING: IR graph holds %d nodes and %d unfreed results after execution; "
+                "tensor_free op results you no longer need or call cml_reset_ir_graph_only()\n",
+                ir->node_count, ir->detached_count);
     }
 
     ir->retire_watermark =

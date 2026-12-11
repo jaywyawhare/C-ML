@@ -6,6 +6,7 @@
 
 #include "cml.h"
 #include "nn/llm_ops.h"
+#include "nn/layers/transformer.h"
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
@@ -990,6 +991,41 @@ static int test_tokenizer_bpe_merge(void) {
     return 1;
 }
 
+static int test_kv_cache_survives_ir_reset(void) {
+    CMLKVCache* cache = cml_kv_cache_create(16, 2, 4);
+    KVCache* mcache   = kv_cache_create(1, 2, 16, 4, DTYPE_FLOAT32, DEVICE_CPU);
+    if (!cache || !mcache)
+        return 0;
+    int ok = !cache->key_cache->ir_node && cache->key_cache->owns_data &&
+             !mcache->value_cache->ir_node && mcache->value_cache->owns_data;
+
+    int kv_shape[]   = {3, 2, 4};
+    TensorConfig cfg = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* new_k = tensor_ones(kv_shape, 3, &cfg);
+    Tensor* new_v = tensor_ones(kv_shape, 3, &cfg);
+    ok            = ok && cml_kv_cache_append(cache, new_k, new_v) == 3;
+    tensor_free(new_k);
+    tensor_free(new_v);
+
+    cml_reset_ir_context();
+
+    const float* kd = (const float*)cache->key_cache->data;
+    ok = ok && kd && kd[0] == 1.0f && kd[3 * 2 * 4 - 1] == 1.0f && kd[3 * 2 * 4] == 0.0f;
+    const float* md = (const float*)mcache->key_cache->data;
+    ok              = ok && md && md[0] == 0.0f;
+
+    new_k = tensor_ones(kv_shape, 3, &cfg);
+    new_v = tensor_ones(kv_shape, 3, &cfg);
+    ok    = ok && cml_kv_cache_append(cache, new_k, new_v) == 6;
+    tensor_free(new_k);
+    tensor_free(new_v);
+
+    kv_cache_free(mcache);
+    cml_kv_cache_free(cache);
+    return ok;
+}
+
 int main(void) {
     printf("test_llm_ops\n\n");
 
@@ -998,6 +1034,7 @@ int main(void) {
     TEST(kv_cache_get_keys);
     TEST(kv_cache_reset);
     TEST(kv_cache_window);
+    TEST(kv_cache_survives_ir_reset);
 
     TEST(gqa_basic);
     TEST(gqa_grouped);

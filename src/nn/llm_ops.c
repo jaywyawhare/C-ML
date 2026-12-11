@@ -2,6 +2,7 @@
 #include "nn/init.h"
 #include "core/threefry.h"
 #include "tensor/tensor.h"
+#include "tensor/realize.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include <string.h>
@@ -158,7 +159,8 @@ CMLKVCache* cml_kv_cache_create(int max_seq_len, int num_kv_heads, int head_dim)
     cache->key_cache   = tensor_zeros(shape, 3, &cfg);
     cache->value_cache = tensor_zeros(shape, 3, &cfg);
 
-    if (!cache->key_cache || !cache->value_cache) {
+    if (!cache->key_cache || !cache->value_cache || tensor_realize(cache->key_cache) != 0 ||
+        tensor_realize(cache->value_cache) != 0) {
         LOG_ERROR("cml_kv_cache_create: failed to allocate cache tensors");
         if (cache->key_cache)
             tensor_free(cache->key_cache);

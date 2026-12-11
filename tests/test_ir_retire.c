@@ -266,6 +266,28 @@ static void test_training_loop_bounded(void) {
     cml_reset_ir_context();
 }
 
+/**
+ * A loop that never frees its results trips the one-time growth warning.
+ * @return (void)
+ */
+static void test_unfreed_results_warn(void) {
+    cml_reset_ir_context();
+    float d[2]  = {1.0f, 2.0f};
+    int shape[] = {2};
+    Tensor* x   = cml_tensor(d, shape, 1, NULL);
+    tensor_ensure_executed(x);
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    bool before   = ir->growth_warned;
+    Tensor* y     = x;
+    for (int i = 0; i < (1 << 16) + 512; i++) {
+        y = cml_add(y, x);
+        tensor_ensure_executed(y);
+    }
+    CHECK("no warning before growth", !before);
+    CHECK("unfreed results trigger the growth warning", ir->growth_warned);
+    cml_reset_ir_context();
+}
+
 int main(void) {
     cml_init();
     printf("=== IR executed-node retirement ===\n");
@@ -273,5 +295,6 @@ int main(void) {
     test_pinned_graph_reexecutes();
     test_backward_consumes_graph();
     test_training_loop_bounded();
+    test_unfreed_results_warn();
     return TEST_SUMMARY();
 }
