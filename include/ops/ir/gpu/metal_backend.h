@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ops/uops.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -93,7 +95,7 @@ void cml_metal_release_intermediate_buffers(CMLMetalBackend* backend);
 
 int cml_metal_download_buffer(CMLMetalBackend* backend, void* gpu_buf, void* dst, size_t size);
 
-char* cml_metal_generate_msl(struct IRNode* node);
+char* cml_metal_generate_msl(UOpType type);
 
 int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph);
 

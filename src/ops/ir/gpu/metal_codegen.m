@@ -44,10 +44,12 @@ static void buf_appendf(char** buf, size_t* cap, size_t* len,
     *len += (size_t)needed;
 }
 
-
-char* cml_metal_generate_msl(struct IRNode* node) {
-    if (!node) { LOG_ERROR("metal_codegen: NULL node"); return NULL; }
-
+/**
+ * Emit the MSL source for one op; depends only on the op type, so it is safe to cache by type.
+ * @param type UOpType - op to generate
+ * @return char* - malloc'd MSL source, NULL if unsupported
+ */
+char* cml_metal_generate_msl(UOpType type) {
     size_t cap = MSL_BUF_SIZE;
     size_t len = 0;
     char* buf = (char*)malloc(cap);
@@ -58,7 +60,6 @@ char* cml_metal_generate_msl(struct IRNode* node) {
         "#include <metal_stdlib>\n"
         "using namespace metal;\n\n");
 
-    UOpType type = node->type;
 
     const char* bin_expr = cml_cstyle_binary_expr(type);
     if (bin_expr) {
@@ -921,7 +922,7 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                         rc = (!cmdBuf || [cmdBuf error]) ? -1 : 0;
                     }
                 } else if (M > 0 && N > 0) {
-                    char* msl = cml_metal_generate_msl(node);
+                    char* msl = cml_metal_generate_msl(node->type);
                     if (!msl) { rc = -1; goto check_rc; }
                     CMLMetalKernel* k = cml_metal_compile_msl(backend, msl, "cml_kernel");
                     free(msl);
@@ -1011,7 +1012,7 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                     void* cached_dpso = mtl_dyn_cache_lookup(backend, (int)node->type);
 
                     if (!cached_dpso) {
-                        char* msl = cml_metal_generate_msl(node);
+                        char* msl = cml_metal_generate_msl(node->type);
                         if (!msl) { rc = -1; goto check_rc; }
                         CMLMetalKernel* k = cml_metal_compile_msl(backend, msl, "cml_kernel");
                         free(msl);
