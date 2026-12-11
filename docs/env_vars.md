@@ -99,7 +99,7 @@ cml_flag_pop(CML_FLAG_DEBUG, prev);
 These are read directly by their subsystems rather than through the registry:
 
 - **Device selection:** `BACKEND` (e.g. `interp`), `AMD_ARCH`, `USE_VULKAN`, `NAK_LIB`, `BLAS_LIB`
-- **Threads:** `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `BLIS_NUM_THREADS`
+- **Threads:** `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `BLIS_NUM_THREADS` (BLAS defaults to half the online CPUs when none is set)
 - **Caching / paths:** `CACHE_DIR`, `DISK_CACHE`, `CML_EXP_DIR`
 - **Fusion scheduler:** `FUSION_SCHEDULER`
 - **Visualizer:** `VIZ_SCRIPT`, `VIZ_LAUNCHED`

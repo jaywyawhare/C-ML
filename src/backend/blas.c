@@ -152,17 +152,16 @@ static bool load_ilp64_functions(CMLBlasContext* ctx) {
 }
 
 /**
- * Number of online CPU cores to use as the default BLAS thread count.
- * @return (int)
+ * Default BLAS thread count: half the online CPUs, since spinning on every SMT sibling
+ * oversubscribes the cores and was 4-8x slower for decode-sized GEMMs.
+ * @return int - at least 1
  */
 static int default_thread_count(void) {
-    int ncores = 1;
+    int ncpus = 1;
 #ifdef __linux__
-    ncores = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncores < 1)
-        ncores = 1;
+    ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
 #endif
-    return ncores;
+    return ncpus > 1 ? ncpus / 2 : 1;
 }
 
 /**
