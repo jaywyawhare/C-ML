@@ -141,6 +141,18 @@ bool tensor_numel_checked(const int* shape, int ndim, size_t* out);
 size_t tensor_numel(int* shape, int ndim);
 
 /**
+ * Elements per repeat when a shape tiles an output by trailing-dim broadcast, allowing leading 1s;
+ * 0 when it does not.
+ * @param in_shape (const int*)
+ * @param in_ndim (int)
+ * @param out_shape (const int*)
+ * @param out_ndim (int)
+ * @return (size_t)
+ */
+size_t tensor_trailing_bcast_numel(const int* in_shape, int in_ndim, const int* out_shape,
+                                   int out_ndim);
+
+/**
  * numel * cml_dtype_size(dtype), checked against SIZE_MAX overflow.
  * @param numel (size_t)
  * @param dtype (DType)

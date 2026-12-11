@@ -446,6 +446,29 @@ size_t tensor_numel(int* shape, int ndim) {
 }
 
 /**
+ * Elements per repeat when a shape tiles an output by trailing-dim broadcast (out[i] = in[i % n]),
+ * allowing leading 1s; 0 when it does not.
+ * @param in_shape (const int*)
+ * @param in_ndim (int)
+ * @param out_shape (const int*)
+ * @param out_ndim (int)
+ * @return (size_t)
+ */
+size_t tensor_trailing_bcast_numel(const int* in_shape, int in_ndim, const int* out_shape,
+                                   int out_ndim) {
+    if (!in_shape || !out_shape || in_ndim <= 0 || in_ndim > out_ndim)
+        return 0;
+    size_t n = 1;
+    int d    = 1;
+    for (; d <= in_ndim && in_shape[in_ndim - d] == out_shape[out_ndim - d]; d++)
+        n *= (size_t)out_shape[out_ndim - d];
+    for (; d <= in_ndim; d++)
+        if (in_shape[in_ndim - d] != 1)
+            return 0;
+    return n;
+}
+
+/**
  * Byte size of `numel` elements of `dtype` into `*out`, guarding overflow.
  * Returns false on an unknown dtype or overflow.
  * @param numel (size_t)

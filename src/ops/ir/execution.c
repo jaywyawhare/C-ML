@@ -884,18 +884,25 @@ static void fast_broadcast_f32(float* out, const float* in, Tensor* inp, Tensor*
  */
 static inline int _detect_broadcast_2d(Tensor* a, Tensor* b, Tensor* out, size_t* rows,
                                        size_t* cols) {
-    if (out->ndim != 2)
+    if (out->ndim < 1 || out->numel == 0 || !out->is_contiguous)
         return 0;
-    *rows = (size_t)out->shape[0];
-    *cols = (size_t)out->shape[1];
-
-    if (a->numel == out->numel) {
-        if (b->ndim == 2 && b->shape[0] == 1 && (size_t)b->shape[1] == *cols)
-            return 1;
-        if (b->ndim == 1 && (size_t)b->shape[0] == *cols)
-            return 1;
-        if (b->ndim == 2 && (size_t)b->shape[0] == *rows && b->shape[1] == 1)
-            return 2;
+    Tensor* full  = a->numel == out->numel ? a : b->numel == out->numel ? b : NULL;
+    Tensor* small = full == a ? b : a;
+    if (!full || small->numel == out->numel || !full->is_contiguous)
+        return 0;
+    size_t c = small->is_contiguous
+                   ? tensor_trailing_bcast_numel(small->shape, small->ndim, out->shape, out->ndim)
+                   : 0;
+    if (c && c == small->numel) {
+        *cols = c;
+        *rows = out->numel / c;
+        return small == b ? 1 : 3;
+    }
+    if (out->ndim == 2 && small == b && b->ndim == 2 && b->shape[0] == out->shape[0] &&
+        b->shape[1] == 1 && b->is_contiguous) {
+        *rows = (size_t)out->shape[0];
+        *cols = (size_t)out->shape[1];
+        return 2;
     }
     return 0;
 }
@@ -2856,6 +2863,9 @@ static int try_binary_act(struct IRNode* node, Tensor* out, float* out_data, con
         if (bcast == 1)
             for (size_t r = 0; r < rows; r++)
                 e->row(in1_data + r * cols, in2_data, out_data + r * cols, cols);
+        else if (bcast == 3)
+            for (size_t r = 0; r < rows; r++)
+                e->row(in1_data, in2_data + r * cols, out_data + r * cols, cols);
         else if (bcast == 2)
             e->col(in1_data, in2_data, out_data, rows, cols);
         else {
