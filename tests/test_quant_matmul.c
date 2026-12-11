@@ -63,20 +63,23 @@ static int test_gemm_primitive(void) {
 
 /**
  * End-to-end: quantize weight, matmul via tensor API, compare to f32 ref.
+ * @param B (int)
  * @param M (int)
  * @param K (int)
  * @param N (int)
  * @return (int)
  */
-static int test_end_to_end(int M, int K, int N) {
-    float* xd = malloc(sizeof(float) * M * K);
+static int test_end_to_end(int B, int M, int K, int N) {
+    int R     = B * M;
+    float* xd = malloc(sizeof(float) * R * K);
     float* wd = malloc(sizeof(float) * K * N);
-    for (int i = 0; i < M * K; i++)
+    for (int i = 0; i < R * K; i++)
         xd[i] = randf(-2.0f, 2.0f);
     for (int i = 0; i < K * N; i++)
         wd[i] = randf(-1.0f, 1.0f);
 
-    Tensor* x  = tensor_from_data(xd, (int[]){M, K}, 2, &cpu_f32);
+    Tensor* x  = B > 1 ? tensor_from_data(xd, (int[]){B, M, K}, 3, &cpu_f32)
+                       : tensor_from_data(xd, (int[]){M, K}, 2, &cpu_f32);
     Tensor* w  = tensor_from_data(wd, (int[]){K, N}, 2, &cpu_f32);
     Tensor* wq = cml_quantize_weight_int8(w, true);
     if (!wq || wq->quant_type != CML_QUANT_AFFINE_INT8) {
@@ -88,7 +91,7 @@ static int test_end_to_end(int M, int K, int N) {
 
     Tensor* y = uop_matmul(x, wq);
     tensor_ensure_executed(y);
-    if (!y || !y->data || y->numel != (size_t)M * N) {
+    if (!y || !y->data || y->numel != (size_t)R * N) {
         free(xd);
         free(wd);
         return 0;
@@ -96,7 +99,7 @@ static int test_end_to_end(int M, int K, int N) {
     float* yd = (float*)y->data;
 
     int ok = 1;
-    for (int m = 0; m < M && ok; m++) {
+    for (int m = 0; m < R && ok; m++) {
         float xabs = 0;
         for (int k = 0; k < K; k++)
             xabs += fabsf(xd[m * K + k]);
@@ -457,9 +460,10 @@ static int test_q4_k_quant_only(int M, int K, int N) {
 int main(void) {
     printf("=== AUDIT #19: affine-int8 + packed int4/NF4 matmul ===\n");
     check("gemm_primitive_exact", test_gemm_primitive());
-    check("end_to_end_8x16x8", test_end_to_end(8, 16, 8));
-    check("end_to_end_1x64x32", test_end_to_end(1, 64, 32));
-    check("end_to_end_17x33x9", test_end_to_end(17, 33, 9));
+    check("end_to_end_8x16x8", test_end_to_end(1, 8, 16, 8));
+    check("end_to_end_1x64x32", test_end_to_end(1, 1, 64, 32));
+    check("end_to_end_17x33x9", test_end_to_end(1, 17, 33, 9));
+    check("end_to_end_batched_3x4x16x8", test_end_to_end(3, 4, 16, 8));
     check("memory_footprint_4x", test_memory_footprint());
     check("int4_gemm_primitive_exact", test_int4_gemm_primitive());
     check("int4_end_to_end_8x16x8", test_int4_end_to_end(8, 16, 8));

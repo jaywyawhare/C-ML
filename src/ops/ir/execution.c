@@ -597,8 +597,7 @@ static int winograd_conv2d_blas(CMLBlasContext* blas, const float* input, const 
 
         for (int oc = 0; oc < oc_pg; oc++) {
             for (int ic = 0; ic < ic_pg; ic++) {
-                const float* w =
-                    weight + ((size_t)(oc_start + oc) * in_channels + (ic_start + ic)) * 9;
+                const float* w = weight + ((size_t)(oc_start + oc) * ic_pg + ic) * 9;
                 float U[16];
                 wino_f23_weight_transform(w, U);
                 for (int p = 0; p < 16; p++)
@@ -3433,19 +3432,24 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             return -1;
         }
 
+        int QM = b->numel == (size_t)K * (size_t)N ? (int)(a->numel / (size_t)K) : -1;
+        if (b->quant_type != CML_QUANT_NONE && QM < 0) {
+            LOG_ERROR("quantized matmul: weights must be a single [K, N] matrix");
+            return -1;
+        }
         if (b->quant_type == CML_QUANT_GGUF_Q8_0 && b->quant_data) {
-            if (gguf_q8_0_matmul(in1_data, b->quant_data, out_data, M, K, N) == 0)
+            if (gguf_q8_0_matmul(in1_data, b->quant_data, out_data, QM, K, N) == 0)
                 break;
         } else if (b->quant_type == CML_QUANT_GGUF_Q4_0 && b->quant_data) {
-            if (gguf_q4_0_matmul(in1_data, b->quant_data, out_data, M, K, N) == 0)
+            if (gguf_q4_0_matmul(in1_data, b->quant_data, out_data, QM, K, N) == 0)
                 break;
         } else if (b->quant_type == CML_QUANT_AFFINE_INT8 && b->data) {
             if (cml_qmatmul_affine_int8(in1_data, (const int8_t*)b->data, b->quant_scale,
-                                        b->quant_zero_point, out_data, M, K, N) == 0)
+                                        b->quant_zero_point, out_data, QM, K, N) == 0)
                 break;
         } else if (b->quant_type == CML_QUANT_AFFINE_INT4 && b->quant_data) {
             if (cml_qmatmul_affine_int4(in1_data, (const uint8_t*)b->quant_data, b->quant_scale,
-                                        b->quant_zero_point, out_data, M, K, N) == 0)
+                                        b->quant_zero_point, out_data, QM, K, N) == 0)
                 break;
         } else if (b->quant_type == CML_QUANT_NF4 && b->quant_data && b->quant_block_size > 0) {
             size_t wn = (size_t)K * (size_t)N;
@@ -3453,8 +3457,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                 (int)((wn + (size_t)b->quant_block_size - 1) / (size_t)b->quant_block_size);
             const uint8_t* blob = (const uint8_t*)b->quant_data;
             if (cml_qmatmul_nf4(in1_data, blob + (size_t)num_scales * sizeof(float),
-                                (const float*)blob, num_scales, b->quant_block_size, out_data, M, K,
-                                N) == 0)
+                                (const float*)blob, num_scales, b->quant_block_size, out_data, QM,
+                                K, N) == 0)
                 break;
         }
 

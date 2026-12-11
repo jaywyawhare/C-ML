@@ -1233,6 +1233,54 @@ static int test_gather_row_pick_3d(void) {
     return ok;
 }
 
+/**
+ * Grouped 3x3 conv through the Winograd path matches a direct reference.
+ * @return int - 1 on pass
+ */
+static int test_grouped_winograd_conv(void) {
+    enum { G = 2, C = 32, H = 6, W = 6, CPG = C / G };
+    static float in[C * H * W], wt[C * CPG * 9], ref[C * H * W];
+    for (int i = 0; i < C * H * W; i++)
+        in[i] = (float)((i * 7) % 11) * 0.1f - 0.5f;
+    for (int i = 0; i < C * CPG * 9; i++)
+        wt[i] = (float)((i * 5) % 13) * 0.05f - 0.3f;
+    for (int oc = 0; oc < C; oc++)
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                float acc = 0;
+                int g     = oc / CPG;
+                for (int ic = 0; ic < CPG; ic++)
+                    for (int ky = 0; ky < 3; ky++)
+                        for (int kx = 0; kx < 3; kx++) {
+                            int iy = y + ky - 1, ix = x + kx - 1;
+                            if (iy < 0 || iy >= H || ix < 0 || ix >= W)
+                                continue;
+                            acc += in[((g * CPG + ic) * H + iy) * W + ix] *
+                                   wt[((oc * CPG + ic) * 3 + ky) * 3 + kx];
+                        }
+                ref[(oc * H + y) * W + x] = acc;
+            }
+    int ishape[] = {1, C, H, W}, wshape[] = {C, CPG, 3, 3};
+    Tensor* xi = tensor_from_data(in, ishape, 4, &cpu_f32);
+    Tensor* wi = tensor_from_data(wt, wshape, 4, &cpu_f32);
+    int ks[2] = {3, 3}, st[2] = {1, 1}, pd[2] = {1, 1}, dl[2] = {1, 1};
+    Conv2DParams p = {.kernel_size  = ks,
+                      .stride       = st,
+                      .padding      = pd,
+                      .dilation     = dl,
+                      .groups       = G,
+                      .bias         = false,
+                      .use_winograd = true};
+    Tensor* y      = uop_conv2d(xi, wi, NULL, &p);
+    int ok         = y && tensor_ensure_executed(y) == 0 && y->numel == (size_t)C * H * W;
+    for (int i = 0; ok && i < C * H * W; i++)
+        ok = fabsf(((float*)y->data)[i] - ref[i]) < 1e-3f;
+    tensor_free(y);
+    tensor_free(wi);
+    tensor_free(xi);
+    return ok;
+}
+
 static int test_safetensors_serialization(void) {
     const char* path = "/tmp/test_cml.safetensors";
 
@@ -1494,6 +1542,7 @@ int main(void) {
     TEST(gguf_host_device_tensor);
     TEST(writers_respect_view_offset);
     TEST(gather_row_pick_3d);
+    TEST(grouped_winograd_conv);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);
     TEST(safetensors_rejects_malformed);
