@@ -200,7 +200,7 @@ static void bench_matmul(int size, int iterations) {
 static void bench_kernel_cache(int iterations) {
     printf("\nKernel Cache (iterations=%d)\n\n", iterations);
 
-    CMLKernelCache* cache = cml_kernel_cache_create(1000);
+    CMLKernelCache* cache = cml_kernel_cache_create((size_t)iterations);
     if (!cache) {
         printf("Failed to create cache\n");
         return;
