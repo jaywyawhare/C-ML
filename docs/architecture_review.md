@@ -10,6 +10,8 @@ suboptimal, what changed, how it was verified, and what is still a known limitat
 | Full test suite (default configuration, includes distributed) | 317 / 317 pass, 0 build warnings |
 | Same suite under AddressSanitizer + UndefinedBehaviorSanitizer | 317 / 317 pass, 0 sanitizer reports |
 | clang static analyzer (`scan-build`) over the library | 46 reports: 2 real bugs fixed, 44 traced to invariants that rule them out |
+| Python bindings, including the PyTorch parity sweep | 405 / 405 pass with distributed on; 203 pass and the distributed module skips with it off |
+| TLA+ models (IR reset, HCQ signalling, ring all-reduce) | each correct spec holds and each broken variant is refuted |
 | Model regression, greedy decoding | byte-identical before and after on stories15M (f32, Q4_0, Q8_0) and TinyLlama 1.1B Q4_K_M |
 | Every commit builds; every function carries a docblock | enforced by `scripts/check_docblocks.py` and the pre-commit hook |
 
@@ -103,8 +105,12 @@ suboptimal, what changed, how it was verified, and what is still a known limitat
 
 ### Bindings, examples, docs, build
 
-- Python bindings synced with the C API (`c76feb5e`); examples updated (`e067b478`); stale and
-  orphan docblocks repaired (`ca5faa6e`); Sequential docs fixed (`c324767c`).
+- Python bindings synced with the C API (`c76feb5e`). They declared the distributed API
+  unconditionally, so `import cml` failed against a library built with
+  `ENABLE_DISTRIBUTED=OFF`; the declarations now follow the build option and
+  `cml.distributed.is_available()` reports it.
+- Examples updated (`e067b478`); stale and orphan docblocks repaired (`ca5faa6e`); Sequential
+  docs fixed (`c324767c`).
 - Public headers may not define feature-test macros; `scripts/check_sovereign.sh` fails the
   build if one does (`f2bbb1a5`, which fixed the macOS build).
 
