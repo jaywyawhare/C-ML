@@ -1202,15 +1202,12 @@ void tensor_storage_release(Tensor* t) {
     if (--s->refs > 0)
         return;
 
-    if (s->device == DEVICE_CPU || s->device == DEVICE_AUTO) {
-        if (s->from_buffer_cache) {
-            cml_buffer_cache_free(s->data, s->nbytes);
-        } else {
-            cml_free(s->data);
-        }
-    } else {
+    if (s->from_buffer_cache)
+        cml_buffer_cache_free(s->data, s->nbytes);
+    else if (s->device == DEVICE_CPU || s->device == DEVICE_AUTO)
+        cml_free(s->data);
+    else
         device_free(s->data, s->device);
-    }
     cml_free(s);
 }
 
@@ -1243,10 +1240,10 @@ void tensor_release_data(Tensor* t) {
     } else if (t->storage) {
         tensor_storage_release(t);
     } else if (t->owns_data && t->data) {
-        if (t->device != DEVICE_CPU && t->device != DEVICE_AUTO)
-            device_free(t->data, t->device);
-        else if (t->from_buffer_cache)
+        if (t->from_buffer_cache)
             cml_buffer_cache_free(t->data, t->numel * cml_dtype_size(t->dtype));
+        else if (t->device != DEVICE_CPU && t->device != DEVICE_AUTO)
+            device_free(t->data, t->device);
         else
             cml_free(t->data);
     }

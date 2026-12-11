@@ -565,19 +565,10 @@ void* device_alloc(size_t size, DeviceType device) {
         break;
 
     case DEVICE_METAL:
-#ifdef __APPLE__
-        if (g_metal_available) {
-            ptr = cml_aligned_alloc(size, 256);
-            if (!ptr)
-                LOG_ERROR("Failed to allocate %zu bytes for Metal (aligned memory)", size);
-        } else {
-            LOG_WARNING("Metal not available, falling back to CPU");
-            ptr = cml_malloc(size);
-        }
-#else
+#ifndef __APPLE__
         LOG_WARNING("Metal not available on this platform, falling back to CPU");
-        ptr = cml_malloc(size);
 #endif
+        ptr = cml_malloc(size);
         break;
 
     case DEVICE_ROCM:
@@ -667,14 +658,7 @@ void device_free(void* ptr, DeviceType device) {
         break;
 
     case DEVICE_METAL:
-#ifdef __APPLE__
-        if (g_metal_available)
-            cml_aligned_free(ptr);
-        else
-            cml_free(ptr);
-#else
         cml_free(ptr);
-#endif
         break;
 
     case DEVICE_ROCM:
