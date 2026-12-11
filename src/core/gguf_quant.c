@@ -1,7 +1,11 @@
 #include "core/gguf_quant.h"
+#include "backend/threadpool.h"
 #include "tensor/dtype_convert.h"
 #include <string.h>
 #include <stdlib.h>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 /**
  * Dequantize Q4_0 blocks: 32 nibbles per block, value = (q - 8) * d.
@@ -389,5 +393,112 @@ int gguf_q4_0_matmul(const float* x, const void* w_q4, float* y, int m, int k, i
             y[mi * n + ni] = acc;
         }
     }
+    return 0;
+}
+
+typedef struct {
+    const float* x;
+    const float* xsum;
+    const BlockQ4_K* w;
+    float* y;
+    int m;
+    int k;
+    int n;
+} Q4KMatmul;
+
+/**
+ * Dot product of 32 unsigned nibbles (low or high half of each byte) with 32 floats.
+ * @param q const uint8_t* - 32 packed bytes
+ * @param x const float* - 32 activations
+ * @param shift int - 0 for low nibbles, 4 for high
+ * @return float - sum of nibble * x
+ */
+static float q4k_dot32(const uint8_t* q, const float* x, int shift) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 acc        = _mm256_setzero_ps();
+    const __m256i low = _mm256_set1_epi32(0x0F);
+    for (int l = 0; l < 32; l += 8) {
+        __m128i bytes = _mm_loadl_epi64((const __m128i*)(q + l));
+        __m256i v = _mm256_and_si256(_mm256_srli_epi32(_mm256_cvtepu8_epi32(bytes), shift), low);
+        acc       = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v), _mm256_loadu_ps(x + l), acc);
+    }
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    h        = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    h        = _mm_add_ss(h, _mm_movehdup_ps(h));
+    return _mm_cvtss_f32(h);
+#else
+    float acc = 0.0f;
+    for (int l = 0; l < 32; l++)
+        acc += (float)((q[l] >> shift) & 0x0F) * x[l];
+    return acc;
+#endif
+}
+
+/**
+ * Compute output columns [start, end) of a Q4_K matmul.
+ * @param data void* - Q4KMatmul job
+ * @param start size_t - first output column
+ * @param end size_t - one past the last output column
+ * @return void
+ */
+static void q4k_matmul_cols(void* data, size_t start, size_t end) {
+    const Q4KMatmul* job = data;
+    const int kb         = job->k / QK_K;
+    for (size_t ni = start; ni < end; ni++) {
+        const BlockQ4_K* row = job->w + ni * (size_t)kb;
+        for (int mi = 0; mi < job->m; mi++) {
+            const float* x    = job->x + (size_t)mi * job->k;
+            const float* xsum = job->xsum + (size_t)mi * (job->k / 32);
+            float acc         = 0.0f;
+            for (int b = 0; b < kb; b++) {
+                const BlockQ4_K* blk = &row[b];
+                const float d        = fp16_to_float(blk->d);
+                const float dmin     = fp16_to_float(blk->dmin);
+                uint8_t sc[8], mn[8];
+                unpack_k_scales(blk->scales, sc, mn);
+                for (int j = 0; j < 4; j++) {
+                    const uint8_t* q  = blk->qs + j * 32;
+                    const float* xb   = x + b * QK_K + j * 64;
+                    const float* sums = xsum + b * 8 + j * 2;
+                    acc += d * (float)sc[2 * j] * q4k_dot32(q, xb, 0) -
+                           dmin * (float)mn[2 * j] * sums[0];
+                    acc += d * (float)sc[2 * j + 1] * q4k_dot32(q, xb + 32, 4) -
+                           dmin * (float)mn[2 * j + 1] * sums[1];
+                }
+            }
+            job->y[(size_t)mi * job->n + ni] = acc;
+        }
+    }
+}
+
+/**
+ * y[m,n] = x[m,k] * W^T with W in Q4_K blocks, threaded over output columns.
+ * @param x const float* - activations [m, k]
+ * @param w_q4k const void* - weights, n rows of k/256 blocks
+ * @param y float* - output [m, n]
+ * @param m int - rows of x
+ * @param k int - reduction length, a multiple of 256
+ * @param n int - output columns
+ * @return int - 0 on success, -1 on bad dims or allocation failure
+ */
+int gguf_q4_k_matmul(const float* x, const void* w_q4k, float* y, int m, int k, int n) {
+    if (!x || !w_q4k || !y || m <= 0 || k <= 0 || n <= 0 || (k % QK_K) != 0)
+        return -1;
+    float* xsum = malloc((size_t)m * (size_t)(k / 32) * sizeof(float));
+    if (!xsum)
+        return -1;
+    for (int mi = 0; mi < m; mi++)
+        for (int c = 0; c < k / 32; c++) {
+            float s = 0.0f;
+            for (int l = 0; l < 32; l++)
+                s += x[(size_t)mi * k + c * 32 + l];
+            xsum[(size_t)mi * (k / 32) + c] = s;
+        }
+    Q4KMatmul job = {x, xsum, (const BlockQ4_K*)w_q4k, y, m, k, n};
+    if ((size_t)n * (size_t)k < 65536)
+        q4k_matmul_cols(&job, 0, (size_t)n);
+    else
+        threadpool_parallel_for(NULL, q4k_matmul_cols, &job, (size_t)n);
+    free(xsum);
     return 0;
 }

@@ -275,7 +275,8 @@ void cml_llama_free(CMLLLaMAModel* model) {
 
 /**
  * Re-lay a GGUF [out, in] projection weight as the [in, out] tensor uop_matmul expects;
- * quantized blocks keep their row layout, which the quantized kernels read as W^T.
+ * quantized blocks keep their row layout, which the quantized kernels read as W^T; Q4_K
+ * weights drop their f32 copy and are read only by the Q4_K matmul.
  * @param t Tensor* loaded weight (consumed)
  * @return Tensor* transposed weight, or NULL on failure
  */
@@ -285,6 +286,14 @@ static Tensor* gguf_weight_in_out(Tensor* t) {
         return NULL;
     }
     int rows = t->shape[0], cols = t->shape[1];
+    if (t->quant_type == CML_QUANT_GGUF_Q4_K && t->quant_data) {
+        tensor_release_data(t);
+        t->shape[0]   = cols;
+        t->shape[1]   = rows;
+        t->strides[0] = rows;
+        t->strides[1] = 1;
+        return t;
+    }
     int shape[2]     = {cols, rows};
     TensorConfig cfg = {
         .dtype = t->dtype, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};

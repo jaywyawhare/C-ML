@@ -81,6 +81,18 @@ int gguf_dequantize(GGUFTensorType type, const void* src, float* dst, size_t num
 int gguf_q8_0_matmul(const float* x, const void* w_q8, float* y, int m, int k, int n);
 int gguf_q4_0_matmul(const float* x, const void* w_q4, float* y, int m, int k, int n);
 
+/**
+ * y[m,n] = x[m,k] * W^T with W in Q4_K blocks, threaded over output columns.
+ * @param x const float* - activations [m, k]
+ * @param w_q4k const void* - weights, n rows of k/256 blocks
+ * @param y float* - output [m, n]
+ * @param m int - rows of x
+ * @param k int - reduction length, a multiple of 256
+ * @param n int - output columns
+ * @return int - 0 on success, -1 on bad dims or allocation failure
+ */
+int gguf_q4_k_matmul(const float* x, const void* w_q4k, float* y, int m, int k, int n);
+
 #ifdef __cplusplus
 }
 #endif

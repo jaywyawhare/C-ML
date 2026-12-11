@@ -957,11 +957,15 @@ const FusedElementwiseParams* cml_ir_reduce_prologue(const struct IRNode* node) 
 }
 
 /**
- * Whether a node carries a folded epilogue or prologue that only the CPU interpreter runs.
+ * Whether a node only the CPU interpreter can run: a folded epilogue or prologue, or a
+ * matmul whose weight is stored quantized without float data.
  * @param node (const struct IRNode*)
  * @return (bool)
  */
 bool cml_ir_node_host_fused(const struct IRNode* node) {
-    return node && ((node->type == UOP_MATMUL && (node->params || node->gemm_trans)) ||
+    return node && ((node->type == UOP_MATMUL &&
+                     (node->params || node->gemm_trans ||
+                      (node->num_inputs > 1 && node->inputs[1] && node->inputs[1]->quant_data &&
+                       !node->inputs[1]->data))) ||
                     cml_ir_reduce_prologue(node));
 }

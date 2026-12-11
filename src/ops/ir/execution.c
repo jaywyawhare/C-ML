@@ -3017,6 +3017,39 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                         float* in2_data, size_t in1_numel, size_t in2_numel);
 
 /**
+ * Matmul against a Q4_K weight: the block kernel for up to 4 rows, else BLAS on a
+ * dequantized copy when the weight keeps no float data.
+ * @param node struct IRNode* - MATMUL node
+ * @param x const float* - activations
+ * @param out float* - output
+ * @return int - 0 done, 1 not applicable, -1 on failure
+ */
+static int matmul_gguf_q4k(struct IRNode* node, const float* x, float* out) {
+    Tensor* a = node->inputs[0];
+    Tensor* b = node->num_inputs > 1 ? node->inputs[1] : NULL;
+    if (!b || b->quant_type != CML_QUANT_GGUF_Q4_K || !b->quant_data || node->gemm_trans ||
+        b->ndim != 2 || a->dtype != DTYPE_FLOAT32 || node->output->dtype != DTYPE_FLOAT32)
+        return 1;
+    int K = b->shape[0], N = b->shape[1];
+    if (a->shape[a->ndim - 1] != K || a->numel % (size_t)K)
+        return -1;
+    int M = (int)(a->numel / (size_t)K);
+    if (M > 4 && b->data)
+        return 1;
+    if (M <= 4)
+        return gguf_q4_k_matmul(x, b->quant_data, out, M, K, N) == 0 ? 0 : -1;
+    float* w = cml_malloc((size_t)N * (size_t)K * sizeof(float));
+    int rc   = w && gguf_dequantize(GGUF_TENSOR_Q4_K, b->quant_data, w, (size_t)N * K) == 0 &&
+                     cml_blas_sgemm_ex(NULL, x, w, out, M, N, K, 1.0f, 0.0f, false, true) == 0
+                   ? 0
+                   : -1;
+    if (rc != 0 && w)
+        rc = gguf_q4_k_matmul(x, b->quant_data, out, M, K, N) == 0 ? 0 : -1;
+    cml_free(w);
+    return rc;
+}
+
+/**
  * Execute one IR node on the CPU interpreter by dispatching on node->type.
  * @param node (struct IRNode*)
  * @return (int)
@@ -3064,7 +3097,7 @@ int cpu_execute_node(struct IRNode* node) {
 
     for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
         Tensor* inp = node->inputs[_i];
-        if (inp && !inp->data && !inp->ir_node) {
+        if (inp && !inp->data && !inp->quant_data && !inp->ir_node) {
             if (inp->numel > 0) {
                 size_t sz      = inp->numel * cml_dtype_size(inp->dtype);
                 inp->data      = cml_calloc(1, sz);
@@ -3337,6 +3370,12 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
     }
 
     case UOP_MATMUL: {
+        int qrc = in1_data ? matmul_gguf_q4k(node, in1_data, out_data) : 1;
+        if (qrc <= 0) {
+            if (qrc < 0)
+                return -1;
+            break;
+        }
         if (!in1_data || !in2_data)
             return -1;
         Tensor* a = node->inputs[0];

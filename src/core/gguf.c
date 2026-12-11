@@ -678,8 +678,8 @@ static int find_tensor(GGUFContext* ctx, const char* name) {
 }
 
 /**
- * Read a named tensor. Quantized tensors are dequantized to float32; Q8_0 and Q4_0 also keep
- * their raw blocks (quant_data) for the quantized matmul kernels. NULL if absent.
+ * Read a named tensor. Quantized tensors are dequantized to float32; Q8_0, Q4_0 and Q4_K also
+ * keep their raw blocks (quant_data) for the quantized matmul kernels. NULL if absent.
  * @param ctx (GGUFContext*)
  * @param name (const char*)
  * @return (Tensor*)
@@ -727,6 +727,8 @@ Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name) {
             t->quant_type = CML_QUANT_GGUF_Q8_0;
         } else if (info->type == GGUF_TENSOR_Q4_0) {
             t->quant_type = CML_QUANT_GGUF_Q4_0;
+        } else if (info->type == GGUF_TENSOR_Q4_K) {
+            t->quant_type = CML_QUANT_GGUF_Q4_K;
         } else {
             cml_free(raw);
             return t;

@@ -7,6 +7,7 @@
 #include "test_harness.h"
 #include "ops/uops.h"
 #include "core/quantization.h"
+#include "core/gguf_quant.h"
 
 static const TensorConfig cpu_f32 = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -350,6 +351,109 @@ static int test_int4_memory_footprint(void) {
     return ok;
 }
 
+/**
+ * Random Q4_K weight for N output rows of K inputs, with its dequantized [N, K] copy.
+ * @param K int - input dim, multiple of 256
+ * @param N int - output dim
+ * @param wf float** - receives the dequantized weight (malloc)
+ * @return BlockQ4_K* - cml_malloc'd blocks
+ */
+static BlockQ4_K* random_q4_k(int K, int N, float** wf) {
+    size_t nb    = (size_t)N * (size_t)(K / QK_K);
+    BlockQ4_K* b = cml_malloc(nb * sizeof(BlockQ4_K));
+    uint8_t* raw = (uint8_t*)b;
+    for (size_t i = 0; i < nb * sizeof(BlockQ4_K); i++)
+        raw[i] = (uint8_t)(randf(0.0f, 256.0f));
+    for (size_t i = 0; i < nb; i++) {
+        b[i].d    = (uint16_t)(0x2000 | ((uint16_t)randf(0.0f, 1023.0f)));
+        b[i].dmin = (uint16_t)(0x1C00 | ((uint16_t)randf(0.0f, 1023.0f)));
+    }
+    *wf = malloc(sizeof(float) * (size_t)N * (size_t)K);
+    gguf_dequantize(GGUF_TENSOR_Q4_K, b, *wf, (size_t)N * (size_t)K);
+    return b;
+}
+
+/**
+ * True when y matches x * wf^T, accumulated in double, to a relative 1e-4.
+ * @param x const float* - [M, K]
+ * @param wf const float* - [N, K]
+ * @param y const float* - [M, N]
+ * @param M int
+ * @param K int
+ * @param N int
+ * @return int
+ */
+static int q4_k_matches(const float* x, const float* wf, const float* y, int M, int K, int N) {
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) {
+            double ref = 0, mag = 0;
+            for (int k = 0; k < K; k++) {
+                ref += (double)x[m * K + k] * wf[(size_t)n * K + k];
+                mag += fabs((double)x[m * K + k] * wf[(size_t)n * K + k]);
+            }
+            if (fabs(y[m * N + n] - ref) > 1e-4 * mag + 1e-6)
+                return 0;
+        }
+    return 1;
+}
+
+/**
+ * gguf_q4_k_matmul against the dequantized reference, serial and threaded.
+ * @param M int
+ * @param K int
+ * @param N int
+ * @return int
+ */
+static int test_q4_k_kernel(int M, int K, int N) {
+    float* wf;
+    BlockQ4_K* w = random_q4_k(K, N, &wf);
+    float* x     = malloc(sizeof(float) * M * K);
+    float* y     = malloc(sizeof(float) * M * N);
+    for (int i = 0; i < M * K; i++)
+        x[i] = randf(-1.0f, 1.0f);
+    int ok = gguf_q4_k_matmul(x, w, y, M, K, N) == 0 && q4_k_matches(x, wf, y, M, K, N);
+    cml_free(w);
+    free(wf);
+    free(x);
+    free(y);
+    return ok;
+}
+
+/**
+ * uop_matmul on a quant-only Q4_K [K, N] weight; the weight must stay without f32 data.
+ * @param M int
+ * @param K int
+ * @param N int
+ * @return int
+ */
+static int test_q4_k_quant_only(int M, int K, int N) {
+    float* wf;
+    BlockQ4_K* blocks = random_q4_k(K, N, &wf);
+    float* xd         = malloc(sizeof(float) * M * K);
+    for (int i = 0; i < M * K; i++)
+        xd[i] = randf(-1.0f, 1.0f);
+    Tensor* x = tensor_from_data(xd, (int[]){M, K}, 2, &cpu_f32);
+    Tensor* w = tensor_empty((int[]){K, N}, 2, &cpu_f32);
+    int ok    = x && w && tensor_ensure_executed(w) == 0;
+    if (ok) {
+        tensor_release_data(w);
+        w->quant_type       = CML_QUANT_GGUF_Q4_K;
+        w->quant_data       = blocks;
+        w->quant_data_bytes = (size_t)N * (K / QK_K) * sizeof(BlockQ4_K);
+        blocks              = NULL;
+        Tensor* y           = uop_matmul(x, w);
+        ok                  = y && tensor_ensure_executed(y) == 0 && y->data &&
+             q4_k_matches(xd, wf, (const float*)y->data, M, K, N) && !w->data;
+        tensor_free(y);
+    }
+    cml_free(blocks);
+    tensor_free(x);
+    tensor_free(w);
+    free(xd);
+    free(wf);
+    return ok;
+}
+
 int main(void) {
     printf("=== AUDIT #19: affine-int8 + packed int4/NF4 matmul ===\n");
     check("gemm_primitive_exact", test_gemm_primitive());
@@ -364,5 +468,10 @@ int main(void) {
     check("nf4_end_to_end_8x16x8_b16", test_nf4_end_to_end(8, 16, 8, 16));
     check("nf4_end_to_end_4x32x16_b64", test_nf4_end_to_end(4, 32, 16, 64));
     check("nf4_end_to_end_2x17x9_b8", test_nf4_end_to_end(2, 17, 9, 8));
+    check("q4_k_kernel_1x256x40", test_q4_k_kernel(1, 256, 40));
+    check("q4_k_kernel_3x512x33_serial", test_q4_k_kernel(3, 512, 33));
+    check("q4_k_kernel_2x1024x96_threaded", test_q4_k_kernel(2, 1024, 96));
+    check("q4_k_quant_only_decode_2x512x24", test_q4_k_quant_only(2, 512, 24));
+    check("q4_k_quant_only_prefill_9x512x24", test_q4_k_quant_only(9, 512, 24));
     return TEST_SUMMARY();
 }

@@ -46,6 +46,7 @@ typedef enum {
     CML_QUANT_AFFINE_INT8,
     CML_QUANT_AFFINE_INT4,
     CML_QUANT_NF4,
+    CML_QUANT_GGUF_Q4_K,
 } CMLQuantType;
 
 typedef struct CMLTensorStorage {

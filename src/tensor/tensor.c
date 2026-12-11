@@ -215,6 +215,10 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
     if (!t)
         return NULL;
 
+    if (!t->data && t->quant_data && t->numel > 0) {
+        *rc = -1;
+        CML_ERR_NULL("tensor is stored quantized; only matmul reads it");
+    }
     if (!t->ir_node && t->ir_context && !t->data && t->numel > 0) {
         *rc = -1;
         CML_ERR_NULL(
