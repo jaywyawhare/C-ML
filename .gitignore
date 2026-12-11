@@ -193,3 +193,7 @@ python/*.egg
 
 # Per-machine speed-tracking history (scripts/speed_track.sh)
 benchmarks/speed_history.jsonl
+
+# TLC model-checker output (verification/run.sh)
+verification/tla/*_TTrace_*.tla
+verification/tla/states/
