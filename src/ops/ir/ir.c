@@ -67,8 +67,7 @@ CMLUOpKind uop_kind(UOpType type) {
 int uop_arity(UOpType type) { return (unsigned)type < UOP_COUNT ? g_uop_arities[type] : -1; }
 
 /**
- * Allocate an empty IR graph for @p target, explicitly zeroing every field
- * (the pool allocator recycles blocks without clearing them).
+ * Allocate a zeroed IR graph for @p target; the pool allocator recycles blocks uncleared.
  * @param target (IRTarget)
  * @return (CMLGraph_t)
  */
@@ -76,41 +75,10 @@ CMLGraph_t cml_ir_new(IRTarget target) {
     CMLGraph_t ir = cml_malloc(sizeof(struct CMLGraph));
     if (!ir)
         return NULL;
-
-    ir->target        = target;
-    ir->head          = NULL;
-    ir->tail          = NULL;
-    ir->last_result   = NULL;
-    ir->backward_head = NULL;
-    ir->node_count    = 0;
-    ir->node_seq      = 0;
-
-    ir->is_executed   = false;
-    ir->is_optimized  = false;
-    ir->is_view       = false;
-    ir->is_decomposed = false;
-
-    ir->retain_executed            = false;
-    ir->retire_watermark           = CML_IR_RETIRE_MIN_NODES;
-    ir->has_backward_nodes         = false;
-    ir->decomposed_frontier        = NULL;
-    ir->grad_publish_log           = NULL;
-    ir->grad_publish_count         = 0;
-    ir->grad_publish_cap           = 0;
-    ir->detached_outputs           = NULL;
-    ir->detached_count             = 0;
-    ir->detached_cap               = 0;
-    ir->execution_results          = NULL;
-    ir->execution_results_count    = 0;
-    ir->execution_results_capacity = 0;
-
-    ir->tensor_count         = 0;
-    ir->tensor_capacity      = 0;
-    ir->tensor_refs          = NULL;
-    ir->tensor_refs_count    = 0;
-    ir->tensor_refs_capacity = 0;
-
-    ir->intern_table = cml_intern_table_create();
+    memset(ir, 0, sizeof(*ir));
+    ir->target           = target;
+    ir->retire_watermark = CML_IR_RETIRE_MIN_NODES;
+    ir->intern_table     = cml_intern_table_create();
 
     return ir;
 }
