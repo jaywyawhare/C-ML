@@ -231,7 +231,13 @@ void          cml_tokenizer_free(CMLTokenizer* tok);
 int*          cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens);
 char*         cml_tokenizer_decode(CMLTokenizer* tok, const int* tokens, int num_tokens);
 void          cml_tokenizer_set_special(CMLTokenizer* tok, int bos, int eos, int pad, int unk);
+int           cml_tokenizer_set_sentencepiece(CMLTokenizer* tok, const float* scores,
+                                              bool add_bos, bool add_space_prefix);
 ```
+
+`cml_tokenizer_set_sentencepiece` switches to SentencePiece BPE (LLaMA): merges ranked by
+score, spaces as `U+2581`, unknown bytes as `<0xXX>` tokens. `cml_llama_load_gguf` does this
+automatically for `tokenizer.ggml.model = "llama"` and rejects other tokenizer models.
 
 
 ## Paged Attention

@@ -444,6 +444,42 @@ static int load_tensor_by_name(CMLLLaMAModel* model, GGUFContext* ctx, const cha
 }
 
 /**
+ * Build the tokenizer described by GGUF metadata: SentencePiece for "llama", plain BPE when
+ * no model is named.
+ * @param g const GGUFTokenizer* - borrowed metadata, may be NULL
+ * @return CMLTokenizer* - NULL when absent or of an unsupported kind
+ */
+static CMLTokenizer* llama_tokenizer_from_gguf(const GGUFTokenizer* g) {
+    if (!g) {
+        LOG_WARNING("GGUF file has no tokenizer.ggml.tokens metadata; "
+                    "generate() will return token IDs without text");
+        return NULL;
+    }
+    bool spm = g->model && strcmp(g->model, "llama") == 0;
+    if (g->model && !spm) {
+        LOG_WARNING("GGUF tokenizer model '%s' is not supported; only 'llama' (SentencePiece)",
+                    g->model);
+        return NULL;
+    }
+    if (spm && (!g->scores || g->num_scores != g->num_tokens)) {
+        LOG_WARNING("GGUF SentencePiece tokenizer has %d scores for %d tokens", g->num_scores,
+                    g->num_tokens);
+        return NULL;
+    }
+    CMLTokenizer* tok = cml_tokenizer_create(g->tokens, g->num_tokens, g->merges, g->num_merges);
+    if (!tok)
+        return NULL;
+    cml_tokenizer_set_special(tok, g->bos_id, g->eos_id, g->pad_id, g->unk_id);
+    if (spm && cml_tokenizer_set_sentencepiece(tok, g->scores, g->add_bos != 0,
+                                               g->add_space_prefix != 0) != 0) {
+        cml_tokenizer_free(tok);
+        return NULL;
+    }
+    LOG_INFO("Loaded GGUF tokenizer: %d tokens (%s)", g->num_tokens, spm ? "SentencePiece" : "BPE");
+    return tok;
+}
+
+/**
  * Load all weights and tokenizer metadata from a GGUF file into `model`, tying
  * lm_head to the embeddings when the file omits an output projection.
  * @param model (CMLLLaMAModel*)
@@ -480,21 +516,8 @@ int cml_llama_load_gguf(CMLLLaMAModel* model, const char* filepath) {
         }
     }
 
-    if (!model->tokenizer) {
-        char** tokens  = NULL;
-        char** merges  = NULL;
-        int num_tokens = 0, num_merges = 0;
-        if (gguf_get_tokenizer(ctx, &tokens, &num_tokens, &merges, &num_merges) == 0) {
-            model->tokenizer = cml_tokenizer_create(tokens, num_tokens, merges, num_merges);
-            if (model->tokenizer)
-                LOG_INFO("Loaded GGUF tokenizer: %d tokens, %d merges", num_tokens, num_merges);
-            else
-                LOG_WARNING("GGUF tokenizer metadata present but tokenizer creation failed");
-        } else {
-            LOG_WARNING("GGUF file has no tokenizer.ggml.tokens metadata; "
-                        "generate() will return token IDs without text");
-        }
-    }
+    if (!model->tokenizer)
+        model->tokenizer = llama_tokenizer_from_gguf(gguf_get_tokenizer(ctx));
 
     gguf_close(ctx);
 

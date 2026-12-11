@@ -1587,7 +1587,157 @@ void cml_tokenizer_free(CMLTokenizer* tok) {
     }
 
     cml_free(tok->token_to_id);
+    cml_free(tok->scores);
     cml_free(tok);
+}
+
+#define SPM_SPACE "\xe2\x96\x81"
+
+/**
+ * Look up the vocab id of the n bytes at s.
+ * @param tok CMLTokenizer* - tokenizer
+ * @param s const char* - piece start
+ * @param n size_t - piece length
+ * @param buf char* - scratch of at least n + 1 bytes
+ * @return int - id, or -1 if absent
+ */
+static int spm_lookup(CMLTokenizer* tok, const char* s, size_t n, char* buf) {
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    return hash_lookup(tok->token_to_id, tok->hash_size, tok->vocab, buf);
+}
+
+/**
+ * SentencePiece BPE encode: merge the best-scoring adjacent pair until none is in the vocab.
+ * @param tok CMLTokenizer* - tokenizer with scores
+ * @param text const char* - UTF-8 input
+ * @param num_tokens int* - receives the id count
+ * @return int* - malloc'd ids, NULL on failure
+ */
+static int* spm_encode(CMLTokenizer* tok, const char* text, int* num_tokens) {
+    size_t tl   = strlen(text);
+    size_t cap  = (tl + 1) * 3 + 1;
+    char* norm  = cml_malloc(cap);
+    char* buf   = cml_malloc(cap);
+    size_t* beg = cml_malloc(cap * sizeof(size_t));
+    int* ids    = cml_malloc((cap * 2 + 1) * sizeof(int));
+    size_t nl   = 0;
+    *num_tokens = 0;
+    if (!norm || !buf || !beg || !ids) {
+        cml_free(norm);
+        cml_free(buf);
+        cml_free(beg);
+        cml_free(ids);
+        return NULL;
+    }
+    if (tok->add_space_prefix) {
+        memcpy(norm, SPM_SPACE, 3);
+        nl = 3;
+    }
+    for (size_t i = 0; i < tl; i++) {
+        if (text[i] == ' ') {
+            memcpy(norm + nl, SPM_SPACE, 3);
+            nl += 3;
+        } else {
+            norm[nl++] = text[i];
+        }
+    }
+
+    int n = 0;
+    for (size_t i = 0; i < nl; n++) {
+        beg[n]             = i;
+        unsigned char lead = (unsigned char)norm[i];
+        size_t w           = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+        i += w < nl - i ? w : nl - i;
+    }
+    beg[n] = nl;
+
+    for (;;) {
+        int best         = -1;
+        float best_score = 0.0f;
+        for (int i = 0; i + 1 < n; i++) {
+            int id = spm_lookup(tok, norm + beg[i], beg[i + 2] - beg[i], buf);
+            if (id >= 0 && (best < 0 || tok->scores[id] > best_score)) {
+                best       = i;
+                best_score = tok->scores[id];
+            }
+        }
+        if (best < 0)
+            break;
+        memmove(&beg[best + 1], &beg[best + 2], (size_t)(n - best - 1) * sizeof(size_t));
+        n--;
+    }
+
+    int count = 0;
+    if (tok->add_bos && tok->bos_token_id >= 0)
+        ids[count++] = tok->bos_token_id;
+    int unk = tok->unk_token_id >= 0 ? tok->unk_token_id : 0;
+    for (int i = 0; i < n; i++) {
+        int id = spm_lookup(tok, norm + beg[i], beg[i + 1] - beg[i], buf);
+        if (id >= 0) {
+            ids[count++] = id;
+            continue;
+        }
+        for (size_t k = beg[i]; k < beg[i + 1]; k++) {
+            char byte[8];
+            snprintf(byte, sizeof(byte), "<0x%02X>", (unsigned char)norm[k]);
+            id           = hash_lookup(tok->token_to_id, tok->hash_size, tok->vocab, byte);
+            ids[count++] = id >= 0 ? id : unk;
+        }
+    }
+    cml_free(norm);
+    cml_free(buf);
+    cml_free(beg);
+    *num_tokens = count;
+    return ids;
+}
+
+/**
+ * Decode one SentencePiece piece into out: byte tokens become their byte, U+2581 a space.
+ * @param piece const char* - vocab string
+ * @param out char* - destination with room for strlen(piece) bytes
+ * @return size_t - bytes written
+ */
+static size_t spm_piece(const char* piece, char* out) {
+    unsigned int byte;
+    char end;
+    if (strlen(piece) == 6 && sscanf(piece, "<0x%2X%c", &byte, &end) == 2 && end == '>') {
+        out[0] = (char)byte;
+        return 1;
+    }
+    size_t n = 0;
+    for (const char* p = piece; *p;) {
+        if (strncmp(p, SPM_SPACE, 3) == 0) {
+            out[n++] = ' ';
+            p += 3;
+        } else {
+            out[n++] = *p++;
+        }
+    }
+    return n;
+}
+
+/**
+ * Switch tok to SentencePiece BPE: score-ranked merges, U+2581 spaces, byte fallback.
+ * @param tok CMLTokenizer* - tokenizer to switch
+ * @param scores const float* - one merge score per vocab entry
+ * @param add_bos bool - prepend the BOS id when encoding
+ * @param add_space_prefix bool - prepend a space before encoding
+ * @return int - 0 on success, -1 on bad arguments or allocation failure
+ */
+int cml_tokenizer_set_sentencepiece(CMLTokenizer* tok, const float* scores, bool add_bos,
+                                    bool add_space_prefix) {
+    if (!tok || !scores)
+        return -1;
+    float* copy = cml_malloc((size_t)tok->vocab_size * sizeof(float));
+    if (!copy)
+        return -1;
+    memcpy(copy, scores, (size_t)tok->vocab_size * sizeof(float));
+    cml_free(tok->scores);
+    tok->scores           = copy;
+    tok->add_bos          = add_bos;
+    tok->add_space_prefix = add_space_prefix;
+    return 0;
 }
 
 /**
@@ -1611,6 +1761,8 @@ int* cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens) 
         *num_tokens = 0;
         return NULL;
     }
+    if (tok->scores)
+        return spm_encode(tok, text, num_tokens);
 
     int capacity  = text_len + 16;
     int count     = 0;
@@ -1726,13 +1878,19 @@ char* cml_tokenizer_decode(CMLTokenizer* tok, const int* tokens, int num_tokens)
     size_t pos = 0;
     for (int i = 0; i < num_tokens; i++) {
         int id = tokens[i];
-        if (id >= 0 && id < tok->vocab_size && tok->vocab[id]) {
+        if (id < 0 || id >= tok->vocab_size || !tok->vocab[id])
+            continue;
+        if (!tok->scores) {
             size_t len = strlen(tok->vocab[id]);
             memcpy(result + pos, tok->vocab[id], len);
             pos += len;
+        } else if (id != tok->bos_token_id && id != tok->eos_token_id && id != tok->pad_token_id) {
+            pos += spm_piece(tok->vocab[id], result + pos);
         }
     }
     result[pos] = '\0';
+    if (tok->scores && tok->add_space_prefix && tokens[0] == tok->bos_token_id && result[0] == ' ')
+        memmove(result, result + 1, pos);
 
     return result;
 }

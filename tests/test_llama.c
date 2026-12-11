@@ -509,6 +509,100 @@ static int test_model_gqa_config(void) {
     return 1;
 }
 
+/** Append a GGUF string (u64 length + bytes). @param f FILE* @param str const char* @return void */
+static void put_str(FILE* f, const char* str) {
+    uint64_t n = strlen(str);
+    fwrite(&n, 8, 1, f);
+    fwrite(str, 1, n, f);
+}
+
+/** Append a GGUF array header. @param f FILE* @param key const char* @param type uint32_t
+ * @param n uint64_t @return void */
+static void put_array(FILE* f, const char* key, uint32_t type, uint64_t n) {
+    uint32_t arr = 9;
+    put_str(f, key);
+    fwrite(&arr, 4, 1, f);
+    fwrite(&type, 4, 1, f);
+    fwrite(&n, 8, 1, f);
+}
+
+/** Load a SentencePiece vocab from GGUF metadata and check encode/decode. @return int */
+static int test_gguf_sentencepiece_tokenizer(void) {
+    const char* vocab[] = {"<unk>",
+                           "<s>",
+                           "</s>",
+                           "<0x21>",
+                           "\xe2\x96\x81",
+                           "h",
+                           "i",
+                           "\xe2\x96\x81h",
+                           "\xe2\x96\x81hi",
+                           "hi",
+                           "t",
+                           "\xe2\x96\x81t",
+                           "e",
+                           "a",
+                           "b",
+                           "c",
+                           "ab",
+                           "bc",
+                           "<0xC3>",
+                           "<0xA9>"};
+    float scores[]      = {0,   0,  0,   0,   -10, -10, -10, -1, -0.5f, -2,
+                           -10, -3, -10, -10, -10, -10, 0,   1,  0,     0};
+    enum { N = sizeof(vocab) / sizeof(vocab[0]) };
+    const char* path = "/tmp/cml_test_spm.gguf";
+    FILE* f          = fopen(path, "wb");
+    if (!f)
+        return 0;
+    uint32_t magic = 0x46554747, version = 3, t_str = 8, t_f32 = 6, t_u32 = 4, t_bool = 7;
+    uint64_t n_tensors = 0, n_kv = 5;
+    fwrite(&magic, 4, 1, f);
+    fwrite(&version, 4, 1, f);
+    fwrite(&n_tensors, 8, 1, f);
+    fwrite(&n_kv, 8, 1, f);
+    put_str(f, "tokenizer.ggml.model");
+    fwrite(&t_str, 4, 1, f);
+    put_str(f, "llama");
+    put_array(f, "tokenizer.ggml.tokens", t_str, N);
+    for (int i = 0; i < N; i++)
+        put_str(f, vocab[i]);
+    put_array(f, "tokenizer.ggml.scores", t_f32, N);
+    fwrite(scores, sizeof(float), N, f);
+    uint32_t bos = 1;
+    put_str(f, "tokenizer.ggml.bos_token_id");
+    fwrite(&t_u32, 4, 1, f);
+    fwrite(&bos, 4, 1, f);
+    uint8_t yes = 1;
+    put_str(f, "tokenizer.ggml.add_bos_token");
+    fwrite(&t_bool, 4, 1, f);
+    fwrite(&yes, 1, 1, f);
+    fclose(f);
+
+    CMLLLaMAConfig cfg   = tiny_test_config();
+    CMLLLaMAModel* model = cml_llama_create(&cfg);
+    int ok               = model && cml_llama_load_gguf(model, path) == 0 && model->tokenizer;
+    remove(path);
+    struct {
+        const char* text;
+        int ids[8];
+        int n;
+    } cases[] = {{"hi te!", {1, 8, 11, 12, 3}, 5},
+                 {"abc", {1, 4, 13, 17}, 4},
+                 {"\xc3\xa9", {1, 4, 18, 19}, 4}};
+    for (size_t c = 0; ok && c < sizeof(cases) / sizeof(cases[0]); c++) {
+        int n    = 0;
+        int* ids = cml_tokenizer_encode(model->tokenizer, cases[c].text, &n);
+        ok = ids && n == cases[c].n && memcmp(ids, cases[c].ids, (size_t)n * sizeof(int)) == 0;
+        char* back = ok ? cml_tokenizer_decode(model->tokenizer, ids, n) : NULL;
+        ok         = back && strcmp(back, cases[c].text) == 0;
+        cml_free(back);
+        cml_free(ids);
+    }
+    cml_llama_free(model);
+    return ok;
+}
+
 int main(void) {
     printf("test_llama\n\n");
 
@@ -539,6 +633,7 @@ int main(void) {
 
     TEST(model_reset);
     TEST(print_config);
+    TEST(gguf_sentencepiece_tokenizer);
 
     return TEST_SUMMARY();
 }

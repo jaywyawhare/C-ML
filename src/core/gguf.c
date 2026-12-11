@@ -33,10 +33,7 @@ struct GGUFContext {
     GGUFTensorInfo* tensors;
     uint64_t data_offset;
     uint32_t alignment;
-    char** tok_tokens;
-    int num_tok_tokens;
-    char** tok_merges;
-    int num_tok_merges;
+    GGUFTokenizer tok;
     int write_count;
     uint8_t* write_data;
     size_t write_data_size;
@@ -208,6 +205,115 @@ static void free_string_list(char** items, int n) {
 }
 
 /**
+ * Read a GGUF string array into a newly allocated list.
+ * @param f FILE* - positioned after the array header
+ * @param n uint64_t - element count
+ * @return char** - NULL on failure
+ */
+static char** read_string_array(FILE* f, uint64_t n) {
+    char** items = cml_calloc((size_t)n, sizeof(char*));
+    for (uint64_t k = 0; items && k < n; k++) {
+        items[k] = read_gguf_string(f);
+        if (!items[k]) {
+            free_string_list(items, (int)n);
+            return NULL;
+        }
+    }
+    return items;
+}
+
+/**
+ * Read one metadata value, keeping alignment and tokenizer keys and skipping the rest.
+ * @param f FILE* - positioned at the value
+ * @param key const char* - metadata key
+ * @param type uint32_t - value type
+ * @param ctx GGUFContext* - receives recognised values
+ * @return bool - false on a truncated or malformed value
+ */
+static bool read_metadata_value(FILE* f, const char* key, uint32_t type, GGUFContext* ctx) {
+    GGUFTokenizer* tok = &ctx->tok;
+    int* id            = NULL;
+    if (strcmp(key, "tokenizer.ggml.bos_token_id") == 0)
+        id = &tok->bos_id;
+    else if (strcmp(key, "tokenizer.ggml.eos_token_id") == 0)
+        id = &tok->eos_id;
+    else if (strcmp(key, "tokenizer.ggml.unknown_token_id") == 0)
+        id = &tok->unk_id;
+    else if (strcmp(key, "tokenizer.ggml.padding_token_id") == 0)
+        id = &tok->pad_id;
+    else if (strcmp(key, "tokenizer.ggml.add_bos_token") == 0)
+        id = &tok->add_bos;
+    else if (strcmp(key, "tokenizer.ggml.add_space_prefix") == 0)
+        id = &tok->add_space_prefix;
+
+    if (id && (type == GGUF_TYPE_UINT32 || type == GGUF_TYPE_INT32)) {
+        uint32_t v;
+        if (fread(&v, 4, 1, f) != 1)
+            return false;
+        *id = v <= INT_MAX ? (int)v : -1;
+        return true;
+    }
+    if (id && type == GGUF_TYPE_BOOL) {
+        uint8_t v;
+        if (fread(&v, 1, 1, f) != 1)
+            return false;
+        *id = v != 0;
+        return true;
+    }
+    if (strcmp(key, "general.alignment") == 0 && type == GGUF_TYPE_UINT32) {
+        uint32_t align;
+        if (fread(&align, 4, 1, f) != 1)
+            return false;
+        if (align && (align & (align - 1)) == 0)
+            ctx->alignment = align;
+        return true;
+    }
+    if (strcmp(key, "tokenizer.ggml.model") == 0 && type == GGUF_TYPE_STRING) {
+        cml_free(tok->model);
+        tok->model = read_gguf_string(f);
+        return tok->model != NULL;
+    }
+    if (type != GGUF_TYPE_ARRAY)
+        return skip_gguf_value(f, type, 0);
+
+    uint32_t arr_type;
+    uint64_t n;
+    if (fread(&arr_type, 4, 1, f) != 1 || fread(&n, 8, 1, f) != 1)
+        return false;
+    bool sized = n > 0 && n < 10000000ULL;
+    if (sized && arr_type == GGUF_TYPE_STRING && strcmp(key, "tokenizer.ggml.tokens") == 0) {
+        char** items = read_string_array(f, n);
+        if (!items)
+            return false;
+        free_string_list(tok->tokens, tok->num_tokens);
+        tok->tokens     = items;
+        tok->num_tokens = (int)n;
+        return true;
+    }
+    if (sized && arr_type == GGUF_TYPE_STRING && strcmp(key, "tokenizer.ggml.merges") == 0) {
+        char** items = read_string_array(f, n);
+        if (!items)
+            return false;
+        free_string_list(tok->merges, tok->num_merges);
+        tok->merges     = items;
+        tok->num_merges = (int)n;
+        return true;
+    }
+    if (sized && arr_type == GGUF_TYPE_FLOAT32 && strcmp(key, "tokenizer.ggml.scores") == 0) {
+        float* scores = cml_malloc((size_t)n * sizeof(float));
+        if (!scores || fread(scores, sizeof(float), (size_t)n, f) != (size_t)n) {
+            cml_free(scores);
+            return false;
+        }
+        cml_free(tok->scores);
+        tok->scores     = scores;
+        tok->num_scores = (int)n;
+        return true;
+    }
+    return skip_gguf_array(f, arr_type, n, 0);
+}
+
+/**
  * Open a GGUF file, reading tokenizer metadata and tensor descriptors.
  * @param filepath (const char*)
  * @return (GGUFContext*)
@@ -260,6 +366,12 @@ GGUFContext* gguf_open_read(const char* filepath) {
     ctx->num_tensors  = (int)num_tensors;
     ctx->num_metadata = (int)num_metadata;
     ctx->alignment    = GGUF_DEFAULT_ALIGNMENT;
+    ctx->tok          = (GGUFTokenizer){.bos_id           = -1,
+                                        .eos_id           = -1,
+                                        .unk_id           = -1,
+                                        .pad_id           = -1,
+                                        .add_bos          = -1,
+                                        .add_space_prefix = -1};
 
     for (uint64_t i = 0; i < num_metadata; i++) {
         char* key = read_gguf_string(f);
@@ -269,47 +381,10 @@ GGUFContext* gguf_open_read(const char* filepath) {
             goto malformed;
         }
 
-        bool is_tokens = key && strcmp(key, "tokenizer.ggml.tokens") == 0;
-        bool is_merges = key && strcmp(key, "tokenizer.ggml.merges") == 0;
-        bool is_align  = key && strcmp(key, "general.alignment") == 0;
+        bool ok = read_metadata_value(f, key, val_type, ctx);
         cml_free(key);
-        if (is_align && val_type == GGUF_TYPE_UINT32) {
-            uint32_t align;
-            if (fread(&align, 4, 1, f) != 1)
-                goto malformed;
-            if (align && (align & (align - 1)) == 0)
-                ctx->alignment = align;
-        } else if ((is_tokens || is_merges) && val_type == GGUF_TYPE_ARRAY) {
-            uint32_t arr_type;
-            uint64_t arr_len;
-            if (fread(&arr_type, 4, 1, f) != 1 || fread(&arr_len, 8, 1, f) != 1)
-                goto malformed;
-            if (arr_type == GGUF_TYPE_STRING && arr_len > 0 && arr_len < 10000000ULL) {
-                char** items = cml_calloc((size_t)arr_len, sizeof(char*));
-                if (!items)
-                    goto malformed;
-                for (uint64_t k = 0; k < arr_len; k++) {
-                    items[k] = read_gguf_string(f);
-                    if (!items[k]) {
-                        free_string_list(items, (int)arr_len);
-                        goto malformed;
-                    }
-                }
-                if (is_tokens) {
-                    free_string_list(ctx->tok_tokens, ctx->num_tok_tokens);
-                    ctx->tok_tokens     = items;
-                    ctx->num_tok_tokens = (int)arr_len;
-                } else {
-                    free_string_list(ctx->tok_merges, ctx->num_tok_merges);
-                    ctx->tok_merges     = items;
-                    ctx->num_tok_merges = (int)arr_len;
-                }
-            } else if (!skip_gguf_array(f, arr_type, arr_len, 0)) {
-                goto malformed;
-            }
-        } else if (!skip_gguf_value(f, val_type, 0)) {
+        if (!ok)
             goto malformed;
-        }
     }
 
     ctx->tensors = cml_calloc(num_tensors, sizeof(GGUFTensorInfo));
@@ -453,44 +528,22 @@ void gguf_close(GGUFContext* ctx) {
         }
         cml_free(ctx->tensors);
     }
-    free_string_list(ctx->tok_tokens, ctx->num_tok_tokens);
-    free_string_list(ctx->tok_merges, ctx->num_tok_merges);
+    free_string_list(ctx->tok.tokens, ctx->tok.num_tokens);
+    free_string_list(ctx->tok.merges, ctx->tok.num_merges);
+    cml_free(ctx->tok.scores);
+    cml_free(ctx->tok.model);
     cml_free(ctx->filepath);
     cml_free(ctx->write_data);
     cml_free(ctx);
 }
 
 /**
- * Hand back the context-owned tokenizer vocab and merge lists (borrowed, not copied);
- * -1 if no tokenizer metadata was present.
- * @param ctx (GGUFContext*)
- * @param tokens_out (char***)
- * @param num_tokens_out (int*)
- * @param merges_out (char***)
- * @param num_merges_out (int*)
- * @return (int)
+ * Borrow the tokenizer metadata owned by ctx.
+ * @param ctx GGUFContext* - file opened for read
+ * @return const GGUFTokenizer* - NULL when the file has no vocab
  */
-int gguf_get_tokenizer(GGUFContext* ctx, char*** tokens_out, int* num_tokens_out,
-                       char*** merges_out, int* num_merges_out) {
-    if (tokens_out)
-        *tokens_out = NULL;
-    if (num_tokens_out)
-        *num_tokens_out = 0;
-    if (merges_out)
-        *merges_out = NULL;
-    if (num_merges_out)
-        *num_merges_out = 0;
-    if (!ctx || !ctx->tok_tokens || ctx->num_tok_tokens <= 0)
-        return -1;
-    if (tokens_out)
-        *tokens_out = ctx->tok_tokens;
-    if (num_tokens_out)
-        *num_tokens_out = ctx->num_tok_tokens;
-    if (merges_out)
-        *merges_out = ctx->tok_merges;
-    if (num_merges_out)
-        *num_merges_out = ctx->num_tok_merges;
-    return 0;
+const GGUFTokenizer* gguf_get_tokenizer(GGUFContext* ctx) {
+    return ctx && ctx->tok.tokens && ctx->tok.num_tokens > 0 ? &ctx->tok : NULL;
 }
 
 /**

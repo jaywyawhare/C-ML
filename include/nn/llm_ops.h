@@ -227,6 +227,9 @@ typedef struct CMLTokenizer {
     int eos_token_id;
     int pad_token_id;
     int unk_token_id;
+    float* scores;
+    bool add_bos;
+    bool add_space_prefix;
 } CMLTokenizer;
 
 CMLTokenizer* cml_tokenizer_create(char** vocab, int vocab_size, char** merge_pairs,
@@ -248,6 +251,17 @@ int* cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens);
 char* cml_tokenizer_decode(CMLTokenizer* tok, const int* tokens, int num_tokens);
 
 void cml_tokenizer_set_special(CMLTokenizer* tok, int bos, int eos, int pad, int unk);
+
+/**
+ * Switch tok to SentencePiece BPE: score-ranked merges, U+2581 spaces, byte fallback.
+ * @param tok CMLTokenizer* - tokenizer to switch
+ * @param scores const float* - one merge score per vocab entry
+ * @param add_bos bool - prepend the BOS id when encoding
+ * @param add_space_prefix bool - prepend a space before encoding
+ * @return int - 0 on success, -1 on bad arguments or allocation failure
+ */
+int cml_tokenizer_set_sentencepiece(CMLTokenizer* tok, const float* scores, bool add_bos,
+                                    bool add_space_prefix);
 
 int cml_tokenizer_vocab_size(const CMLTokenizer* tok);
 

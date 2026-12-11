@@ -50,17 +50,28 @@ GGUFContext* gguf_open_write(const char* filepath);
 void gguf_close(GGUFContext* ctx);
 int gguf_get_num_tensors(GGUFContext* ctx);
 const char* gguf_get_tensor_name(GGUFContext* ctx, int index);
+typedef struct GGUFTokenizer {
+    char** tokens;
+    int num_tokens;
+    char** merges;
+    int num_merges;
+    float* scores;
+    int num_scores;
+    char* model;
+    int bos_id;
+    int eos_id;
+    int unk_id;
+    int pad_id;
+    int add_bos;
+    int add_space_prefix;
+} GGUFTokenizer;
+
 /**
- * Return the tokenizer tokens and merges owned by ctx; 0 when a vocab is present, -1 otherwise.
- * @param ctx (GGUFContext*)
- * @param tokens_out (char***)
- * @param num_tokens_out (int*)
- * @param merges_out (char***)
- * @param num_merges_out (int*)
- * @return (int)
+ * Borrow the tokenizer metadata owned by ctx.
+ * @param ctx GGUFContext* - file opened for read
+ * @return const GGUFTokenizer* - NULL when the file has no vocab; unset ids and flags are -1
  */
-int gguf_get_tokenizer(GGUFContext* ctx, char*** tokens_out, int* num_tokens_out,
-                       char*** merges_out, int* num_merges_out);
+const GGUFTokenizer* gguf_get_tokenizer(GGUFContext* ctx);
 Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name);
 int gguf_write_tensor(GGUFContext* ctx, const char* name, Tensor* tensor);
 int module_save_gguf(Module* module, const char* filepath);
