@@ -205,7 +205,7 @@ static uint32_t emit_ext_import(SPIRVBuilder* b) {
     uint32_t id = spirv_builder_alloc_id(b);
     emit_op(b, SpvOpExtInstImport, 6);
     spirv_builder_emit(b, id);
-    spirv_builder_emit(b, 0x534C4C47);
+    spirv_builder_emit(b, 0x4C534C47);
     spirv_builder_emit(b, 0x6474732E);
     spirv_builder_emit(b, 0x3035342E);
     spirv_builder_emit(b, 0x00000000);
@@ -824,6 +824,7 @@ uint32_t* cml_spirv_gen_unary(CMLSPIRVCodegen* cg, UOpType op, const char* name,
     emit_pointer_type(b, id_ptr_in_u3, SpvStorageClassInput, id_uint3);
 
     emit_uint_constant_id(b, id_uint, id_const_0, 0);
+    uint32_t id_one = emit_float_constant(b, id_float, 1.0f);
     emit_variable(b, id_ptr_sb_in, id_var_in, SpvStorageClassStorageBuffer);
     emit_variable(b, id_ptr_sb_out, id_var_out, SpvStorageClassStorageBuffer);
     emit_variable(b, id_ptr_sb_p, id_var_p, SpvStorageClassStorageBuffer);
@@ -912,7 +913,6 @@ uint32_t* cml_spirv_gen_unary(CMLSPIRVCodegen* cg, UOpType op, const char* name,
         spirv_builder_emit(b, id_val);
         break;
     case UOP_RECIP: {
-        uint32_t id_one = emit_float_constant(b, id_float, 1.0f);
         emit_op(b, SpvOpFDiv, 5);
         spirv_builder_emit(b, id_float);
         spirv_builder_emit(b, id_result);
@@ -1162,7 +1162,7 @@ uint32_t* cml_spirv_gen_binary(CMLSPIRVCodegen* cg, UOpType op, const char* name
 uint32_t* cml_spirv_gen_reduction(CMLSPIRVCodegen* cg, UOpType op, const char* name,
                                   size_t* out_size) {
     (void)name;
-    if (!cg || !out_size)
+    if (!cg || !out_size || (op != UOP_SUM && op != UOP_MEAN))
         return NULL;
 
     SpirvCoreIds ids;
@@ -1600,17 +1600,17 @@ uint32_t* cml_spirv_gen_matmul(CMLSPIRVCodegen* cg, const char* name, size_t* ou
     spirv_builder_emit(b, 0);
     spirv_builder_emit(b, id_lbl_loop_cont);
 
-    emit_op(b, SpvOpLoopMerge, 4);
-    spirv_builder_emit(b, id_lbl_loop_end);
-    spirv_builder_emit(b, id_lbl_loop_cont);
-    spirv_builder_emit(b, 0);
-
     uint32_t id_cmp_k = spirv_builder_alloc_id(b);
     emit_op(b, SpvOpULessThan, 5);
     spirv_builder_emit(b, id_bool);
     spirv_builder_emit(b, id_cmp_k);
     spirv_builder_emit(b, id_k);
     spirv_builder_emit(b, id_K);
+
+    emit_op(b, SpvOpLoopMerge, 4);
+    spirv_builder_emit(b, id_lbl_loop_end);
+    spirv_builder_emit(b, id_lbl_loop_cont);
+    spirv_builder_emit(b, 0);
 
     emit_op(b, SpvOpBranchConditional, 4);
     spirv_builder_emit(b, id_cmp_k);
