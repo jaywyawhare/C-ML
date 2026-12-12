@@ -1403,7 +1403,7 @@ Tensor* tensor_from_flat(const float* data, int rows, int cols) {
     if (!buf)
         return NULL;
     for (size_t i = 0; i < n; i++)
-        cml_cpu_lazy_store_float_elem(buf, i, dtype, data[i]);
+        cml_store_f64(buf, i, dtype, data[i]);
     Tensor* out = uop_const(buf, n * esz, shape, 2, dtype, device);
     cml_free(buf);
     return out;
@@ -1545,11 +1545,11 @@ Tensor* tensor_linspace(float start, float end, int steps, const TensorConfig* c
     if (!buf)
         return NULL;
     if (steps == 1) {
-        cml_cpu_lazy_store_float_elem(buf, 0, dtype, start);
+        cml_store_f64(buf, 0, dtype, start);
     } else {
         float step = (end - start) / (float)(steps - 1);
         for (int i = 0; i < steps; i++)
-            cml_cpu_lazy_store_float_elem(buf, (size_t)i, dtype, start + (float)i * step);
+            cml_store_f64(buf, (size_t)i, dtype, start + (float)i * step);
     }
     Tensor* out = uop_const(buf, (size_t)steps * esz, shape, 1, dtype, device);
     cml_free(buf);
@@ -2060,7 +2060,7 @@ Tensor* tensor_randperm(int n, const TensorConfig* config) {
     if (!buf)
         return NULL;
     for (int i = 0; i < n; i++)
-        cml_cpu_lazy_store_float_elem(buf, (size_t)i, dtype, (float)i);
+        cml_store_f64(buf, (size_t)i, dtype, (float)i);
     for (int i = n - 1; i > 0; i--) {
         int j = rand() % (i + 1);
         uint8_t tmp[16];

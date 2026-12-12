@@ -5,74 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include "tensor/dtype_convert.h"
-
-/**
- * Store float `v` at element `i` of `base`, converting to the tensor's dtype.
- * @param base (void*)
- * @param i (size_t)
- * @param dt (DType)
- * @param v (float)
- * @return (void)
- */
-void cml_cpu_lazy_store_float_elem(void* base, size_t i, DType dt, float v) {
-    switch (dt) {
-    case DTYPE_FLOAT32:
-        ((float*)base)[i] = v;
-        break;
-    case DTYPE_FLOAT64:
-        ((double*)base)[i] = (double)v;
-        break;
-    case DTYPE_INT32:
-        ((int32_t*)base)[i] = (int32_t)v;
-        break;
-    case DTYPE_INT64:
-        ((int64_t*)base)[i] = (int64_t)v;
-        break;
-    case DTYPE_BOOL:
-        ((uint8_t*)base)[i] = (uint8_t)(fabsf(v) > 1e-9f);
-        break;
-    case DTYPE_FLOAT16:
-        ((uint16_t*)base)[i] = float_to_fp16(v);
-        break;
-    case DTYPE_BFLOAT16:
-        ((uint16_t*)base)[i] = float_to_bf16(v);
-        break;
-    case DTYPE_INT8:
-        ((int8_t*)base)[i] = (int8_t)v;
-        break;
-    case DTYPE_UINT8:
-        ((uint8_t*)base)[i] = (uint8_t)v;
-        break;
-    case DTYPE_INT16:
-        ((int16_t*)base)[i] = (int16_t)v;
-        break;
-    case DTYPE_UINT16:
-        ((uint16_t*)base)[i] = (uint16_t)v;
-        break;
-    case DTYPE_UINT32:
-        ((uint32_t*)base)[i] = (uint32_t)v;
-        break;
-    case DTYPE_UINT64:
-        ((uint64_t*)base)[i] = (uint64_t)v;
-        break;
-    case DTYPE_FLOAT8_E4M3:
-        ((uint8_t*)base)[i] = float_to_fp8_e4m3(v);
-        break;
-    case DTYPE_FLOAT8_E5M2:
-        ((uint8_t*)base)[i] = float_to_fp8_e5m2(v);
-        break;
-    case DTYPE_FLOAT8_E4M3_FNUZ:
-        ((uint8_t*)base)[i] = float_to_fp8e4m3fnuz(v);
-        break;
-    case DTYPE_FLOAT8_E5M2_FNUZ:
-        ((uint8_t*)base)[i] = float_to_fp8e5m2fnuz(v);
-        break;
-    default:
-        ((float*)base)[i] = v;
-        break;
-    }
-}
+#include "tensor/dtype_access.h"
 
 /**
  * Materialize a FILL: write `value` to every element of `out` in its dtype.
@@ -90,7 +23,7 @@ int cml_cpu_lazy_fill(Tensor* out, float value) {
         return 0;
     }
     for (size_t i = 0; i < out->numel; i++)
-        cml_cpu_lazy_store_float_elem(out->data, i, out->dtype, value);
+        cml_store_f64(out->data, i, out->dtype, value);
     return 0;
 }
 
@@ -135,7 +68,7 @@ static int lazy_rand_floats(Tensor* out, CMLRNGState rng,
         return -1;
     gen(&rng, tmp, out->numel);
     for (size_t i = 0; i < out->numel; i++)
-        cml_cpu_lazy_store_float_elem(out->data, i, out->dtype, tmp[i]);
+        cml_store_f64(out->data, i, out->dtype, tmp[i]);
     cml_free(tmp);
     return 0;
 }
@@ -171,7 +104,7 @@ int cml_cpu_lazy_arange(Tensor* out, float start, float step) {
     if (!out || !out->data)
         return -1;
     for (size_t i = 0; i < out->numel; i++)
-        cml_cpu_lazy_store_float_elem(out->data, i, out->dtype, start + (float)i * step);
+        cml_store_f64(out->data, i, out->dtype, start + (float)i * step);
     return 0;
 }
 
@@ -189,7 +122,7 @@ int cml_cpu_lazy_eye(Tensor* out, int n) {
         return -1;
     memset(out->data, 0, out->numel * esz);
     for (size_t i = 0; i < (size_t)n; i++)
-        cml_cpu_lazy_store_float_elem(out->data, i * (size_t)n + i, out->dtype, 1.0f);
+        cml_store_f64(out->data, i * (size_t)n + i, out->dtype, 1.0f);
     return 0;
 }
 
@@ -210,8 +143,7 @@ int cml_cpu_lazy_rand_int(Tensor* out, int low, int high, CMLRNGState rng) {
         return -1;
     cml_rng_uint32(&rng, tmp, out->numel);
     for (size_t i = 0; i < out->numel; i++)
-        cml_cpu_lazy_store_float_elem(out->data, i, out->dtype,
-                                      (float)((int64_t)low + (int64_t)(tmp[i] % range)));
+        cml_store_f64(out->data, i, out->dtype, (double)((int64_t)low + (int64_t)(tmp[i] % range)));
     cml_free(tmp);
     return 0;
 }

@@ -65,14 +65,4 @@ int cml_cpu_lazy_eye(Tensor* out, int n);
  */
 int cml_cpu_lazy_rand_int(Tensor* out, int low, int high, CMLRNGState rng);
 
-/**
- * @brief Store float `v` as dtype `dt` at logical index `i` in a dense row-major buffer.
- * @param base (void*)
- * @param i (size_t)
- * @param dt (DType)
- * @param v (float)
- * @return (void)
- */
-void cml_cpu_lazy_store_float_elem(void* base, size_t i, DType dt, float v);
-
 #endif

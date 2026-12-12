@@ -131,7 +131,7 @@ static inline void cml_store_i64(void* p, size_t i, DType d, int64_t v) {
 
 /**
  * Load element `i` of buffer `p` typed as `d` as a double, converting from any
- * float representation; integer dtypes fall back to the i64 path.
+ * float representation (complex: the real part); integers use the i64 path.
  * @param p (const void*)
  * @param i (size_t)
  * @param d (DType)
@@ -155,6 +155,10 @@ static inline double cml_load_f64(const void* p, size_t i, DType d) {
         return (double)fp8e4m3fnuz_to_float(((const uint8_t*)p)[i]);
     case DTYPE_FLOAT8_E5M2_FNUZ:
         return (double)fp8e5m2fnuz_to_float(((const uint8_t*)p)[i]);
+    case DTYPE_COMPLEX64:
+        return (double)((const float*)p)[2 * i];
+    case DTYPE_COMPLEX128:
+        return ((const double*)p)[2 * i];
     default:
         return (double)cml_load_i64(p, i, d);
     }
@@ -162,7 +166,8 @@ static inline double cml_load_f64(const void* p, size_t i, DType d) {
 
 /**
  * Store double `v` into element `i` of buffer `p` typed as `d`, converting to
- * the target representation (bool stores truthiness; integers truncate).
+ * the target representation (bool stores truthiness; integers truncate; complex gets a zero
+ * imaginary part).
  * @param p (void*)
  * @param i (size_t)
  * @param d (DType)
@@ -197,6 +202,14 @@ static inline void cml_store_f64(void* p, size_t i, DType d, double v) {
         break;
     case DTYPE_FLOAT8_E5M2_FNUZ:
         ((uint8_t*)p)[i] = float_to_fp8e5m2fnuz((float)v);
+        break;
+    case DTYPE_COMPLEX64:
+        ((float*)p)[2 * i]     = (float)v;
+        ((float*)p)[2 * i + 1] = 0.0f;
+        break;
+    case DTYPE_COMPLEX128:
+        ((double*)p)[2 * i]     = v;
+        ((double*)p)[2 * i + 1] = 0.0;
         break;
     default: {
         if (d == DTYPE_UINT64 && v >= 9223372036854775808.0) {

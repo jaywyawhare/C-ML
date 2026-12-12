@@ -1808,6 +1808,21 @@ static int test_integer_min_and_idiv_edges(void) {
 }
 
 /**
+ * Filling a complex tensor writes the value as the real part with a zero imaginary part.
+ * @return int - 1 on pass
+ */
+static int test_complex_fill(void) {
+    TensorConfig cc = {
+        .dtype = DTYPE_COMPLEX64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    int s2[]       = {2};
+    Tensor* t      = tensor_full(s2, 1, &cc, 3.0f);
+    const float* d = t ? (const float*)tensor_data_ptr(t) : NULL;
+    int ok         = d && d[0] == 3.0f && d[1] == 0.0f && d[2] == 3.0f && d[3] == 0.0f;
+    tensor_free(t);
+    return ok;
+}
+
+/**
  * Reusing an intermediate that was fused away fails loudly instead of reading zeros.
  * @return int - 1 on pass
  */
@@ -2113,6 +2128,7 @@ int main(void) {
     TEST(large_cache_keeps_capacity);
     TEST(cat_stack_scatter_typed);
     TEST(integer_min_and_idiv_edges);
+    TEST(complex_fill);
     TEST(fused_away_input_errors);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);
