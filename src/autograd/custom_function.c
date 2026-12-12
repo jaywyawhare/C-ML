@@ -80,13 +80,17 @@ void cml_autograd_ctx_set_data(CMLAutogradContext* ctx, void* p) {
 void* cml_autograd_ctx_get_data(CMLAutogradContext* ctx) { return ctx ? ctx->data : NULL; }
 
 /**
- * Materialize a lazy tensor so a callback can read its data.
- * @param t (Tensor*)
+ * Free a node, dropping the references it holds on its output and inputs.
+ * @param node (CustomNode*)
  * @return (void)
  */
-static void realize_if_lazy(Tensor* t) {
-    if (t && t->ir_node && !t->is_executed)
-        tensor_realize(t);
+static void node_free(CustomNode* node) {
+    ctx_free(node->ctx);
+    for (int i = 0; i < node->n_inputs; i++)
+        tensor_free(node->inputs[i]);
+    cml_free(node->inputs);
+    tensor_free(node->output);
+    cml_free(node);
 }
 
 Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd, Tensor** inputs,
@@ -97,7 +101,8 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
     }
 
     for (int i = 0; i < n_inputs; i++)
-        realize_if_lazy(inputs[i]);
+        if (inputs[i] && tensor_ensure_executed(inputs[i]) != 0)
+            return NULL;
 
     CMLAutogradContext* ctx = cml_calloc(1, sizeof(CMLAutogradContext));
     if (!ctx) {
@@ -121,10 +126,10 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
         return out;
     }
 
-    realize_if_lazy(out);
-    out->ir_node       = NULL;
-    out->ir_context    = NULL;
-    out->is_executed   = true;
+    if (tensor_realize(out) != 0) {
+        ctx_free(ctx);
+        return out;
+    }
     out->requires_grad = true;
 
     CustomNode* node = cml_calloc(1, sizeof(CustomNode));
@@ -138,8 +143,12 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
         ctx_free(ctx);
         return out;
     }
-    if (n_inputs > 0)
-        memcpy(in_copy, inputs, (size_t)n_inputs * sizeof(Tensor*));
+    for (int i = 0; i < n_inputs; i++) {
+        in_copy[i] = inputs[i];
+        if (in_copy[i])
+            in_copy[i]->ref_count++;
+    }
+    out->ref_count++;
 
     node->output    = out;
     node->inputs    = in_copy;
@@ -169,9 +178,8 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
  */
 static void run_node_backward(CustomNode* node) {
     Tensor* go = node->output->grad;
-    if (!go)
+    if (!go || tensor_ensure_executed(go) != 0)
         return;
-    realize_if_lazy(go);
 
     Tensor** grad_inputs =
         node->n_inputs > 0 ? cml_calloc((size_t)node->n_inputs, sizeof(Tensor*)) : NULL;
@@ -185,14 +193,13 @@ static void run_node_backward(CustomNode* node) {
     for (int j = 0; j < node->n_inputs; j++) {
         Tensor* in = node->inputs[j];
         Tensor* g  = grad_inputs ? grad_inputs[j] : NULL;
-        if (!in || !g || !in->requires_grad)
+        if (!in || !g || !in->requires_grad || tensor_ensure_executed(g) != 0)
             continue;
-        realize_if_lazy(g);
-        tensor_accumulate_grad(in, g);
-
-        if (in->ir_node && in->ir_context && !tensor_is_leaf(in) && in->grad) {
-            if (cml_ir_grad(in->ir_context, in->ir_node, in->grad, false) == 0)
+        if (in->ir_node && in->ir_context && !tensor_is_leaf(in)) {
+            if (cml_ir_grad(in->ir_context, in->ir_node, g, false) == 0)
                 cml_ir_execute(in->ir_context);
+        } else {
+            tensor_accumulate_grad(in, g);
         }
     }
 
@@ -244,11 +251,8 @@ void cml_autograd_custom_backward_sweep(bool create_graph) {
     CustomNode* cur       = head;
     while (cur) {
         CustomNode* next = cur->next;
-        if (cur->consumed) {
-            ctx_free(cur->ctx);
-            if (cur->inputs)
-                cml_free(cur->inputs);
-            cml_free(cur);
+        if (cur->consumed || cur->output->ref_count <= 1) {
+            node_free(cur);
         } else {
             cur->next = NULL;
             if (keep_tail)
@@ -275,10 +279,7 @@ void cml_autograd_custom_reset(void) {
     CustomNode* cur = g_nodes_head;
     while (cur) {
         CustomNode* next = cur->next;
-        ctx_free(cur->ctx);
-        if (cur->inputs)
-            cml_free(cur->inputs);
-        cml_free(cur);
+        node_free(cur);
         cur = next;
     }
     g_nodes_head = NULL;

@@ -179,6 +179,42 @@ static int test_custom_muladd(void) {
     return ok;
 }
 
+/**
+ * A custom op on a lazy intermediate passes its gradient through to the upstream parameter,
+ * also when the intermediate feeds another path, and freeing an unused output is safe.
+ * @return int - 1 on pass
+ */
+static int test_custom_upstream_grad(void) {
+    float w_data[] = {0.5f, -1.0f, 2.0f};
+    float a_data[] = {2.0f, 3.0f, -1.0f};
+    Tensor* w      = cml_tensor_1d(w_data, 3);
+    Tensor* a      = cml_tensor_1d(a_data, 3);
+    REQUIRE(w && a);
+    cml_set_requires_grad(w, true);
+    Tensor* x        = cml_mul(w, a);
+    Tensor* inputs[] = {x};
+    Tensor* y    = cml_autograd_function_apply(square_forward, square_backward, inputs, 1, NULL);
+    Tensor* dead = cml_autograd_function_apply(square_forward, square_backward, inputs, 1, NULL);
+    tensor_free(dead);
+    Tensor* sy   = cml_sum(y, 0, false);
+    Tensor* sx   = cml_sum(x, 0, false);
+    Tensor* loss = cml_add(sy, sx);
+    cml_backward(loss, NULL, false, false);
+    int ok = w->grad != NULL;
+    for (int i = 0; ok && i < 3; i++) {
+        float xv = w_data[i] * a_data[i];
+        ok &= APPROX_EQ(tensor_get_float(w->grad, i), (2.0f * xv + 1.0f) * a_data[i]);
+    }
+    tensor_free(loss);
+    tensor_free(sx);
+    tensor_free(sy);
+    tensor_free(y);
+    tensor_free(x);
+    tensor_free(a);
+    tensor_free(w);
+    return ok;
+}
+
 int main(void) {
     printf("Custom Autograd Function Tests\n");
     cml_init();
@@ -186,6 +222,7 @@ int main(void) {
     TEST(custom_square_mixed);
     TEST(custom_square_finite_diff);
     TEST(custom_muladd);
+    TEST(custom_upstream_grad);
 
     cml_autograd_custom_reset();
     return TEST_SUMMARY();
