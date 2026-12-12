@@ -808,22 +808,16 @@ static int dispatch_execute_on_impl(CMLDispatchContext* ctx, CMLBackendType back
 #ifdef CML_HAS_NIR
     {
         CMLNIRCompiler* nir = cml_nir_compiler_create(NIR_TARGET_NVK);
-        if (nir && cml_nir_compile(nir, ir) == 0) {
+        int r               = nir ? cml_nir_compile(nir, ir) : -1;
+        cml_nir_compiler_free(nir);
 #ifdef CML_HAS_VULKAN
-            CMLVulkanBackend* vk = (CMLVulkanBackend*)ctx->backend_contexts[CML_BACKEND_VULKAN];
-            if (vk) {
-                int r = cml_vulkan_execute_graph(vk, ir);
-                cml_nir_compiler_free(nir);
-                if (r == 0) {
-                    ctx->executions_total++;
-                    return 0;
-                }
-            }
-#endif
-            cml_nir_compiler_free(nir);
-        } else if (nir) {
-            cml_nir_compiler_free(nir);
+        CMLVulkanBackend* vk = (CMLVulkanBackend*)ctx->backend_contexts[CML_BACKEND_VULKAN];
+        if (r == 0 && vk && cml_vulkan_execute_graph(vk, ir) == 0) {
+            ctx->executions_total++;
+            return 0;
         }
+#endif
+        (void)r;
         LOG_DEBUG("NIR backend execution failed");
         return -1;
     }
