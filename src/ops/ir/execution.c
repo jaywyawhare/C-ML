@@ -5460,28 +5460,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_STRIDE: {
-        if (!in1_data)
-            return -1;
-        StrideParams* sp = node->params ? (StrideParams*)node->params : NULL;
-        if (sp && sp->new_strides && sp->num_dims == out->ndim) {
-            for (size_t i = 0; i < out->numel; i++) {
-                size_t src = 0;
-                size_t rem = i;
-                for (int d = out->ndim - 1; d >= 0; d--) {
-                    size_t coord = rem % (size_t)out->shape[d];
-                    rem /= (size_t)out->shape[d];
-                    src += coord * (size_t)sp->new_strides[d];
-                }
-                out_data[i] = (src < in1_numel) ? in1_data[src] : 0.0f;
-            }
-        } else {
-            size_t n = out->numel < in1_numel ? out->numel : in1_numel;
-            memcpy(out_data, in1_data, n * sizeof(float));
-        }
-        break;
-    }
-
     case UOP_SLICE: {
         if (!in1_data)
             return -1;

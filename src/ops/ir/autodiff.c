@@ -1209,13 +1209,6 @@ static void vjp_masked_select(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* 
     }
 }
 
-/** @brief d(stride): a restride is a relayout of the same elements. */
-static void vjp_stride(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
-    (void)b;
-    if (a->numel == nd->output->numel)
-        gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
-}
-
 /** @brief d(pow): out=a^b; da = g*b*a^(b-1) (finite at a=0), db = g*out*ln(a). */
 static void vjp_pow(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     Tensor* out = nd->output;
@@ -1360,7 +1353,6 @@ static void grad_pm_build_once(void) {
     grad_rule_register(UOP_TOPK, vjp_topk);
     grad_rule_register(UOP_SCATTER_ADD, vjp_scatter_add);
     grad_rule_register(UOP_MASKED_SELECT, vjp_masked_select);
-    grad_rule_register(UOP_STRIDE, vjp_stride);
     grad_rule_register(UOP_POW, vjp_pow);
     grad_rule_register(UOP_WHERE, vjp_where);
     grad_rule_register(UOP_MAX_REDUCE, vjp_max_reduce);

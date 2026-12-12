@@ -861,65 +861,6 @@ Tensor* uop_expand(Tensor* a, ExpandParams* params) {
 }
 
 /**
- * Reinterpret `a` with caller-supplied strides (same shape) as a strided view, and
- * record a UOP_STRIDE node so the view participates in the graph.
- * @param a (Tensor*)
- * @param params (StrideParams*)
- * @return (Tensor*)
- */
-Tensor* uop_stride(Tensor* a, StrideParams* params) {
-    if (!a || !params || !params->new_strides) {
-        CML_ERR_NULL("NULL input to uop_stride");
-    }
-
-    if (params->num_dims != a->ndim) {
-        LOG_ERROR("Stride: num_dims (%d) must match tensor ndim (%d)", params->num_dims, a->ndim);
-        error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
-                         __func__);
-        return NULL;
-    }
-
-    Tensor* result =
-        tensor_as_strided(a, a->shape, a->ndim, params->new_strides, a->storage_offset);
-
-    if (result) {
-        CMLGraph_t ir = cml_ir_get_or_create_context();
-        if (ir) {
-            StrideParams* new_params = cml_malloc(sizeof(StrideParams));
-            if (new_params) {
-                new_params->num_dims    = params->num_dims;
-                new_params->new_strides = cml_malloc((size_t)params->num_dims * sizeof(size_t));
-                if (new_params->new_strides) {
-                    memcpy(new_params->new_strides, params->new_strides,
-                           (size_t)params->num_dims * sizeof(size_t));
-
-                    Tensor* inputs[] = {a};
-                    if (cml_ir_add_uop(ir, UOP_STRIDE, inputs, 1, new_params) == 0) {
-                        struct IRNode* node = cml_ir_get_tail(ir);
-                        cml_ir_set_output_shape(
-                            node, tensor_shape_copy(result->shape, result->ndim), result->ndim);
-                        if (a->requires_grad) {
-                            node->requires_grad       = true;
-                            node->needs_input_grad[0] = true;
-                        }
-                        result->ir_node    = node;
-                        result->ir_context = ir;
-                        node->output       = result;
-                    } else {
-                        cml_free(new_params->new_strides);
-                        cml_free(new_params);
-                    }
-                } else {
-                    cml_free(new_params);
-                }
-            }
-        }
-    }
-
-    return result;
-}
-
-/**
  * Slice each axis by [start,end) with positive `step` as a strided view (no copy);
  * negative indices wrap, bounds are clamped, and step < 1 is rejected.
  * @param a (Tensor*)

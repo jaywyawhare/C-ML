@@ -919,29 +919,6 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         return 0;
     }
 
-    case UOP_STRIDE: {
-        StrideParams* p = (StrideParams*)node->params;
-        if (!ad)
-            return -1;
-        if (!p || !p->new_strides || p->num_dims != out->ndim) {
-            size_t n = out->numel < an ? out->numel : an;
-            memcpy(od, ad, n * esz);
-            return 0;
-        }
-        memset(od, 0, out->numel * esz);
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t src = 0, rem = i;
-            for (int d = out->ndim - 1; d >= 0; d--) {
-                size_t coord = rem % (size_t)out->shape[d];
-                rem /= (size_t)out->shape[d];
-                src += coord * p->new_strides[d];
-            }
-            if (src < an)
-                ELEM_COPY(od, i, ad, src, esz);
-        }
-        return 0;
-    }
-
     case UOP_CAT:
     case UOP_STACK: {
         bool stack = node->type == UOP_STACK;

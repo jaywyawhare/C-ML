@@ -263,7 +263,6 @@ typedef struct {
 Tensor* uop_reshape(Tensor* a, ReshapeParams* params);
 Tensor* uop_permute(Tensor* a, PermuteParams* params);
 Tensor* uop_expand(Tensor* a, ExpandParams* params);
-Tensor* uop_stride(Tensor* a, StrideParams* params);
 Tensor* uop_slice(Tensor* a, SliceParams* params);
 Tensor* uop_matmul(Tensor* a, Tensor* b);
 Tensor* uop_linear(Tensor* input, Tensor* weight, Tensor* bias);
