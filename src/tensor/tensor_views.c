@@ -4,6 +4,7 @@
 #include "tensor/tensor_views.h"
 #include "tensor/tensor_manipulation.h"
 #include "autograd/forward_ops.h"
+#include "autograd/autograd.h"
 #include "ops/uops.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
@@ -40,14 +41,28 @@ Tensor* tensor_contiguous(Tensor* t) {
 }
 
 /**
- * Reshape t; returns a view when contiguous, else a reshaped copy, or NULL on numel mismatch or
- * OOM.
+ * Reshape t, recording a differentiable reshape when t tracks gradients.
  * @param t (Tensor*)
  * @param new_shape (int*)
  * @param new_ndim (int)
  * @return (Tensor*)
  */
 Tensor* tensor_reshape(Tensor* t, int* new_shape, int new_ndim) {
+    if (t && new_shape && t->requires_grad && autograd_is_grad_enabled()) {
+        ReshapeParams params = {.new_shape = new_shape, .new_ndim = new_ndim};
+        return uop_reshape(t, &params);
+    }
+    return tensor_reshape_view(t, new_shape, new_ndim);
+}
+
+/**
+ * Reshape without autograd: a storage view when contiguous, else a reshaped copy; NULL on error.
+ * @param t (Tensor*)
+ * @param new_shape (int*)
+ * @param new_ndim (int)
+ * @return (Tensor*)
+ */
+Tensor* tensor_reshape_view(Tensor* t, int* new_shape, int new_ndim) {
     if (!t || !new_shape || new_ndim <= 0) {
         LOG_ERROR("Invalid arguments to tensor_reshape");
         return NULL;
@@ -110,7 +125,7 @@ Tensor* tensor_reshape(Tensor* t, int* new_shape, int new_ndim) {
     if (!contiguous)
         return NULL;
 
-    Tensor* reshaped = tensor_reshape(contiguous, new_shape, new_ndim);
+    Tensor* reshaped = tensor_reshape_view(contiguous, new_shape, new_ndim);
     tensor_free(contiguous);
 
     return reshaped;
@@ -128,7 +143,7 @@ Tensor* tensor_view(Tensor* t, int* new_shape, int new_ndim) {
 }
 
 /**
- * Create a non-owning strided view over t's storage; the caller must keep strides in bounds.
+ * Strided view over t's storage, detached from autograd; the caller keeps strides in bounds.
  * @param t (Tensor*)
  * @param shape (int*)
  * @param ndim (int)
@@ -137,6 +152,27 @@ Tensor* tensor_view(Tensor* t, int* new_shape, int new_ndim) {
  * @return (Tensor*)
  */
 Tensor* tensor_as_strided(Tensor* t, int* shape, int ndim, size_t* strides, size_t storage_offset) {
+    Tensor* view = tensor_strided_view(t, shape, ndim, strides, storage_offset);
+    if (view && view->requires_grad) {
+        view->requires_grad = false;
+        if (autograd_is_grad_enabled())
+            LOG_WARNING(
+                "tensor_as_strided: the view is detached; gradients do not flow through it");
+    }
+    return view;
+}
+
+/**
+ * Non-owning strided view over t's storage that inherits requires_grad for uops to attach a node.
+ * @param t (Tensor*)
+ * @param shape (int*)
+ * @param ndim (int)
+ * @param strides (size_t*)
+ * @param storage_offset (size_t)
+ * @return (Tensor*)
+ */
+Tensor* tensor_strided_view(Tensor* t, int* shape, int ndim, size_t* strides,
+                            size_t storage_offset) {
     if (!t || !shape || !strides || ndim <= 0) {
         LOG_ERROR("Invalid arguments to tensor_as_strided");
         return NULL;
@@ -178,8 +214,6 @@ Tensor* tensor_as_strided(Tensor* t, int* shape, int ndim, size_t* strides, size
     view->base          = t->base ? t->base : t;
     view->storage       = NULL;
     tensor_storage_share(view, t);
-
-    LOG_DEBUG("Created custom strided view");
 
     return view;
 }

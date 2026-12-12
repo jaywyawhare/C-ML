@@ -1508,6 +1508,33 @@ static int test_dataloader_worker_order(void) {
 }
 
 /**
+ * Gradients flow through tensor_reshape and tensor_squeeze.
+ * @return int - 1 on pass
+ */
+static int test_reshape_keeps_grad(void) {
+    float xv[6] = {1, 2, 3, 4, 5, 6};
+    int xs[] = {2, 3, 1}, ys[] = {3, 2};
+    Tensor* x        = tensor_from_data(xv, xs, 3, &cpu_f32);
+    x->requires_grad = true;
+    Tensor* sq       = tensor_squeeze(x, 2);
+    Tensor* y        = sq ? tensor_reshape(sq, ys, 2) : NULL;
+    Tensor* yy       = y ? tensor_mul(y, y) : NULL;
+    Tensor* loss     = yy ? tensor_sum(yy, -1, false) : NULL;
+    int ok           = loss && tensor_backward_ex(loss, NULL, false, false) == 0;
+    Tensor* g        = ok ? tensor_get_grad(x) : NULL;
+    const float* gd = g && tensor_ensure_executed(g) == 0 ? (const float*)tensor_data_ptr(g) : NULL;
+    ok              = gd != NULL;
+    for (int i = 0; ok && i < 6; i++)
+        ok = APPROX(gd[i], 2.0f * xv[i]);
+    tensor_free(loss);
+    tensor_free(yy);
+    tensor_free(y);
+    tensor_free(sq);
+    tensor_free(x);
+    return ok;
+}
+
+/**
  * Dtype promotion is symmetric over every pair and matches PyTorch on mixed cases.
  * @return int - 1 on pass
  */
@@ -1869,6 +1896,7 @@ int main(void) {
     TEST(wine_labels_zero_based);
     TEST(nifti_header_layout);
     TEST(dataloader_worker_order);
+    TEST(reshape_keeps_grad);
     TEST(promote_dtype_symmetric);
     TEST(unflatten_overflow_and_failed_exec);
     TEST(large_cache_keeps_capacity);

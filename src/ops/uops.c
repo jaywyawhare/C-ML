@@ -9,6 +9,7 @@
 #include "core/error_codes.h"
 #include "tensor/tensor.h"
 #include "autograd/autograd.h"
+#include "tensor/tensor_views.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -671,7 +672,7 @@ Tensor* uop_reshape(Tensor* a, ReshapeParams* params) {
         return tensor_from_ir_node(node, ir);
     }
 
-    Tensor* result = tensor_reshape(a, params->new_shape, params->new_ndim);
+    Tensor* result = tensor_reshape_view(a, params->new_shape, params->new_ndim);
 
     attach_movement_op(a, result, UOP_RESHAPE, params);
 
@@ -849,7 +850,7 @@ Tensor* uop_expand(Tensor* a, ExpandParams* params) {
     }
 
     Tensor* result =
-        tensor_as_strided(a, params->new_shape, params->new_ndim, new_strides, a->storage_offset);
+        tensor_strided_view(a, params->new_shape, params->new_ndim, new_strides, a->storage_offset);
 
     cml_free(broadcast_shape);
     cml_free(new_strides);
@@ -1001,7 +1002,7 @@ Tensor* uop_slice(Tensor* a, SliceParams* params) {
         new_strides[i] = strides[i] * (size_t)step;
     }
 
-    Tensor* result = tensor_as_strided(a, new_shape, a->ndim, new_strides, storage_offset);
+    Tensor* result = tensor_strided_view(a, new_shape, a->ndim, new_strides, storage_offset);
 
     cml_free(new_shape);
     cml_free(new_strides);

@@ -9,7 +9,10 @@ extern "C" {
 
 Tensor* tensor_view(Tensor* t, int* new_shape, int new_ndim);
 Tensor* tensor_as_strided(Tensor* t, int* shape, int ndim, size_t* strides, size_t storage_offset);
+Tensor* tensor_strided_view(Tensor* t, int* shape, int ndim, size_t* strides,
+                            size_t storage_offset);
 Tensor* tensor_reshape(Tensor* t, int* new_shape, int new_ndim);
+Tensor* tensor_reshape_view(Tensor* t, int* new_shape, int new_ndim);
 Tensor* tensor_contiguous(Tensor* t);
 
 Tensor* tensor_permute(Tensor* t, int* dims, int ndim);
