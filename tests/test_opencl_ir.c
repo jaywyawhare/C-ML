@@ -11,6 +11,7 @@
 #ifdef CML_HAS_OPENCL
 #include "ops/ir/gpu/opencl_ir_backend.h"
 #include "alloc/cml_allocator.h"
+#include "core/cml_flags.h"
 #include "test_harness.h"
 
 static float max_abs_diff(float* a, float* b, int n) {
@@ -27,6 +28,16 @@ static float max_abs_diff(float* a, float* b, int n) {
  * Run an op on CPU, then on GPU (via BACKEND=opencl), compare results
  * @return (void)
  */
+static float max_rel_diff(const float* ref, const float* got, int n) {
+    float m = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float d = fabsf(ref[i] - got[i]) / (1.0f + fabsf(ref[i]));
+        if (d > m)
+            m = d;
+    }
+    return m;
+}
+
 static void test_matmul(void) {
     printf("Testing MATMUL on GPU...\n");
     int M = 64, K = 128, N = 64;
@@ -157,10 +168,10 @@ static void test_gpu_unary_validation(void) {
         setenv("BACKEND", "opencl", 1);
         t          = tensor_from_data(in, shape, 1, &cfg);
         r          = ops[k].fn(t);
-        float diff = max_abs_diff(cpu, (float*)tensor_data_ptr(r), n);
+        float diff = max_rel_diff(cpu, (float*)tensor_data_ptr(r), n);
         char lbl[64];
         snprintf(lbl, sizeof(lbl), "GPU %s vs CPU", ops[k].name);
-        CHECK(lbl, diff < 1e-3f);
+        CHECK(lbl, diff < 1e-5f);
         tensor_free(t);
         tensor_free(r);
         cml_reset_ir_context();
@@ -207,6 +218,30 @@ static void test_gpu_reduction_validation(void) {
         cml_reset_ir_context();
         unsetenv("BACKEND");
     }
+    cml_free(data);
+}
+
+static void test_gpu_max_reduce_nan(void) {
+    printf("Testing GPU max_reduce NaN propagation...\n");
+    int n = 4096, shape[] = {n};
+    TensorConfig cfg = {0};
+    float* data      = cml_malloc(n * sizeof(float));
+    int ok           = 1;
+    int nan_at[]     = {0, 1, 300, n - 1};
+    for (size_t k = 0; k < sizeof(nan_at) / sizeof(nan_at[0]); k++) {
+        for (int i = 0; i < n; i++)
+            data[i] = (float)(i % 97);
+        data[nan_at[k]] = NAN;
+        setenv("BACKEND", "opencl", 1);
+        Tensor* t = tensor_from_data(data, shape, 1, &cfg);
+        Tensor* r = uop_max_reduce(t, NULL);
+        ok        = ok && isnan(((float*)tensor_data_ptr(r))[0]);
+        tensor_free(t);
+        tensor_free(r);
+        cml_reset_ir_context();
+        unsetenv("BACKEND");
+    }
+    CHECK("GPU max_reduce returns NaN wherever it sits", ok);
     cml_free(data);
 }
 
@@ -351,11 +386,13 @@ int main(void) {
         return 0;
     }
     printf("OpenCL GPU detected\n\n");
+    cml_flag_push(CML_FLAG_OPENCL_MIN_FLOPS, 0);
 
     test_matmul();
     test_batched_matmul();
     test_gpu_unary_validation();
     test_gpu_reduction_validation();
+    test_gpu_max_reduce_nan();
     test_elementwise();
     test_large_matmul_perf();
 

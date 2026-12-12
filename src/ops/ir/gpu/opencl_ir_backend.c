@@ -243,10 +243,10 @@ static const char* g_ocl_kernel_src =
     "    scratch[lid] = (gid < n) ? x[gid] : -INFINITY;\n"
     "    barrier(CLK_LOCAL_MEM_FENCE);\n"
     "    for (int s = get_local_size(0) / 2; s > 0; s >>= 1) {\n"
-    "        /* `!(a <= b)` is true when either is NaN, so NaN wins the reduction\n"
-    "           instead of being skipped by an ordered compare. */\n"
-    "        if (lid < s && !(scratch[lid + s] <= scratch[lid]))\n"
-    "            scratch[lid] = scratch[lid + s];\n"
+    "        if (lid < s) {\n"
+    "            float a = scratch[lid], v = scratch[lid + s];\n"
+    "            scratch[lid] = (isnan(a) || isnan(v)) ? a + v : fmax(a, v);\n"
+    "        }\n"
     "        barrier(CLK_LOCAL_MEM_FENCE);\n"
     "    }\n"
     "    if (lid == 0) out[get_group_id(0)] = scratch[0];\n"
@@ -1671,7 +1671,7 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
             }
             scan = scan->next;
         }
-        if (total_flops < 50000000LL)
+        if (total_flops < (int64_t)cml_flag(CML_FLAG_OPENCL_MIN_FLOPS))
             return -1;
     }
 

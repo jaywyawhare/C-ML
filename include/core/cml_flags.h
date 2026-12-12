@@ -26,6 +26,8 @@ extern "C" {
     X(CHECK_NAN, "CHECK_NAN", 0, "Fail the run at the first op producing a NaN or Inf output")     \
     X(VALIDATE_WITH_CPU, "VALIDATE_WITH_CPU", 0,                                                   \
       "Re-run graphs on CPU and diff results against the active backend")                          \
+    X(OPENCL_MIN_FLOPS, "OPENCL_MIN_FLOPS", 50000000,                                              \
+      "Smallest graph (FLOPs) BACKEND=opencl runs on the GPU; smaller graphs stay on CPU")         \
     X(CACHELEVEL, "CACHELEVEL", 2, "Kernel cache level: 0 none, 1 memory, 2 memory+disk")          \
                                                                                                    \
     X(JIT, "JIT", 1, "JIT control: 0 off, 1 on, 2 on but graphs disabled")                         \

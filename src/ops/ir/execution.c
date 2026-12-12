@@ -6856,23 +6856,27 @@ int cml_ir_execute_cpu(CMLGraph_t ir) {
 }
 
 /**
- * Resolve BACKEND= once via the dispatch parser; returns CML_BACKEND_CPU_FALLBACK when unset or
- * invalid.
+ * Resolve BACKEND= via the dispatch parser whenever its value changes; returns
+ * CML_BACKEND_CPU_FALLBACK when unset or invalid.
  * @param out_backend (CMLBackendType*)
  * @param out_ctx (CMLDispatchContext**)
  * @return (int)
  */
 static int ir_resolve_env_backend(CMLBackendType* out_backend, CMLDispatchContext** out_ctx) {
-    static int resolved             = 0;
-    static CMLBackendType backend   = CML_BACKEND_CPU_FALLBACK;
-    static CMLDispatchContext* rctx = NULL;
-    if (!resolved) {
-        const char* env = getenv("BACKEND");
+    static __thread int resolved             = 0;
+    static __thread char seen[32]            = {0};
+    static __thread CMLBackendType backend   = CML_BACKEND_CPU_FALLBACK;
+    static __thread CMLDispatchContext* rctx = NULL;
+    const char* env                          = getenv("BACKEND");
+    if (!resolved || strncmp(seen, env ? env : "", sizeof(seen) - 1) != 0) {
+        backend = CML_BACKEND_CPU_FALLBACK;
+        rctx    = NULL;
         if (env) {
             rctx = cml_dispatch_get_global();
             if (rctx && cml_dispatch_set_from_env(rctx) == 0)
                 backend = rctx->preferred;
         }
+        snprintf(seen, sizeof(seen), "%s", env ? env : "");
         resolved = 1;
     }
     *out_backend = backend;
