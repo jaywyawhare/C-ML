@@ -44,6 +44,7 @@ static bool g_device_initialized   = false;
 
 #define SIM_GPU_MAX_DEVICES 16
 #define SIM_GPU_DEFAULT_MEMORY (4ULL * 1024 * 1024 * 1024)
+#define SIM_GPU_HDR 16
 
 typedef struct {
     bool active;
@@ -612,29 +613,30 @@ void* device_alloc(size_t size, DeviceType device) {
                   "OpenCL buffers live in the OpenCL IR backend (cml_opencl_*)");
         return NULL;
 
-    case DEVICE_SIM_GPU:
+    case DEVICE_SIM_GPU: {
+        if (size > SIZE_MAX - SIM_GPU_HDR)
+            return NULL;
         device_lock();
-        if (g_sim_gpu_enabled && g_sim_gpu_current < g_sim_gpu_count) {
-            SimGPUDevice* dev = &g_sim_gpus[g_sim_gpu_current];
-            if (size > dev->total_memory - dev->allocated) {
-                LOG_ERROR("SimGPU[%d]: out of memory (alloc %zu, used %zu/%zu)", g_sim_gpu_current,
-                          size, dev->allocated, dev->total_memory);
-                device_unlock();
-                return NULL;
-            }
-            ptr = cml_malloc(size);
-            if (ptr) {
-                dev->allocated += size;
-                LOG_DEBUG("SimGPU[%d]: allocated %zu bytes (%zu/%zu used)", g_sim_gpu_current, size,
-                          dev->allocated, dev->total_memory);
-            }
+        int idx = g_sim_gpu_enabled && g_sim_gpu_current < g_sim_gpu_count ? g_sim_gpu_current : -1;
+        if (idx >= 0 && size > g_sim_gpus[idx].total_memory - g_sim_gpus[idx].allocated) {
+            LOG_ERROR("SimGPU[%d]: out of memory (alloc %zu, used %zu/%zu)", idx, size,
+                      g_sim_gpus[idx].allocated, g_sim_gpus[idx].total_memory);
             device_unlock();
-        } else {
-            device_unlock();
-            LOG_WARNING("SimGPU not available, falling back to CPU");
-            ptr = cml_malloc(size);
+            return NULL;
         }
+        char* block = cml_malloc(size + SIM_GPU_HDR);
+        if (block) {
+            ((size_t*)block)[0] = size;
+            ((size_t*)block)[1] = (size_t)(idx + 1);
+            ptr                 = block + SIM_GPU_HDR;
+            if (idx >= 0)
+                g_sim_gpus[idx].allocated += size;
+        }
+        device_unlock();
+        if (idx < 0)
+            LOG_WARNING("SimGPU not available, falling back to CPU");
         break;
+    }
 
     case DEVICE_AUTO:
         return device_alloc(size, device_get_best_available());
@@ -697,9 +699,17 @@ void device_free(void* ptr, DeviceType device) {
                     ptr);
         break;
 
-    case DEVICE_SIM_GPU:
-        cml_free(ptr);
+    case DEVICE_SIM_GPU: {
+        char* block = (char*)ptr - SIM_GPU_HDR;
+        size_t size = ((size_t*)block)[0];
+        int idx     = (int)((size_t*)block)[1] - 1;
+        device_lock();
+        if (idx >= 0 && idx < g_sim_gpu_count && g_sim_gpus[idx].allocated >= size)
+            g_sim_gpus[idx].allocated -= size;
+        device_unlock();
+        cml_free(block);
         break;
+    }
 
     case DEVICE_AUTO:
         device_free(ptr, device_get_best_available());
@@ -907,6 +917,7 @@ int device_move_tensor(Tensor* tensor, DeviceType device) {
     tensor->data           = new_data;
     tensor->device         = device;
     tensor->owns_data      = true;
+    tensor->device_data    = true;
     tensor->strides        = strides;
     tensor->storage_offset = 0;
     tensor->is_contiguous  = true;

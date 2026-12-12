@@ -54,6 +54,7 @@ typedef struct CMLTensorStorage {
     size_t nbytes;
     int refs;
     bool from_buffer_cache;
+    bool device_data;
     DeviceType device;
 } CMLTensorStorage;
 
@@ -71,6 +72,7 @@ typedef struct Tensor {
     void* data;
     bool owns_data;
     bool from_buffer_cache;
+    bool device_data;
 
     bool requires_grad;
     bool retains_grad;

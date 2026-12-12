@@ -1032,14 +1032,14 @@ CMLGraph_t tensor_get_ir_context(Tensor* t) { return t ? t->ir_context : NULL; }
 bool tensor_is_scalar(Tensor* t) { return t && t->ndim == 0; }
 
 /**
- * True if `t`'s current layout is dense row-major.
+ * True if `t` is dense row-major starting at its data pointer (no storage offset).
  * @param t (Tensor*)
  * @return (bool)
  */
 bool tensor_is_contiguous(Tensor* t) {
     if (!t)
         return false;
-    return t->is_contiguous;
+    return t->is_contiguous && t->storage_offset == 0;
 }
 
 /**
@@ -1184,6 +1184,7 @@ static CMLTensorStorage* tensor_storage_attach(Tensor* owner) {
     s->nbytes            = owner->numel * cml_dtype_size(owner->dtype);
     s->refs              = 1;
     s->from_buffer_cache = owner->from_buffer_cache;
+    s->device_data       = owner->device_data;
     s->device            = owner->device;
     owner->storage       = s;
     return s;
@@ -1222,10 +1223,10 @@ void tensor_storage_release(Tensor* t) {
 
     if (s->from_buffer_cache)
         cml_buffer_cache_free(s->data, s->nbytes);
-    else if (s->device == DEVICE_CPU || s->device == DEVICE_AUTO)
-        cml_free(s->data);
-    else
+    else if (s->device_data)
         device_free(s->data, s->device);
+    else
+        cml_free(s->data);
     cml_free(s);
 }
 
@@ -1260,13 +1261,14 @@ void tensor_release_data(Tensor* t) {
     } else if (t->owns_data && t->data) {
         if (t->from_buffer_cache)
             cml_buffer_cache_free(t->data, t->numel * cml_dtype_size(t->dtype));
-        else if (t->device != DEVICE_CPU && t->device != DEVICE_AUTO)
+        else if (t->device_data)
             device_free(t->data, t->device);
         else
             cml_free(t->data);
     }
     t->data              = NULL;
     t->from_buffer_cache = false;
+    t->device_data       = false;
 }
 
 /**
@@ -5528,8 +5530,8 @@ Tensor* tensor_from_url(const char* url) {
 }
 
 /**
- * Overwrite t's data with src's (same shape), detaching t from its IR node; 0 on success, -1 on
- * error.
+ * Overwrite t's data with src's (same shape), sharing storage when src owns it and copying
+ * otherwise; detaches t from its IR node. 0 on success, -1 on error.
  * @param t (Tensor*)
  * @param src (Tensor*)
  * @return (int)
@@ -5561,9 +5563,6 @@ int tensor_assign(Tensor* t, Tensor* src) {
         t->ir_context = NULL;
     }
 
-    if (t->device != src->device && !src->is_contiguous)
-        return -1;
-
     tensor_release_data(t);
 
     if (t->device == src->device) {
@@ -5574,24 +5573,40 @@ int tensor_assign(Tensor* t, Tensor* src) {
         if (t->strides && src->strides && t->ndim > 0)
             memcpy(t->strides, src->strides, (size_t)t->ndim * sizeof(size_t));
         tensor_storage_share(t, src);
-    } else {
-        t->data = cml_malloc(nbytes);
-        if (!t->data)
-            return -1;
-        memcpy(t->data, (const char*)src->data + src->storage_offset * cml_dtype_size(src->dtype),
-               nbytes);
-        t->owns_data      = true;
-        t->storage_offset = 0;
-        t->is_contiguous  = true;
-        if (t->strides && t->ndim > 0) {
-            size_t st = 1;
-            for (int i = t->ndim - 1; i >= 0; i--) {
-                t->strides[i] = st;
-                st *= (size_t)t->shape[i];
-            }
+        if (t->storage)
+            goto done;
+        t->data = NULL;
+    }
+
+    Tensor* dense = src->device_data ? src : tensor_dense(src);
+    if (!dense || (src->device_data && (!src->is_contiguous || src->storage_offset != 0))) {
+        if (dense && dense != src)
+            tensor_free(dense);
+        return -1;
+    }
+    t->data = cml_malloc(nbytes ? nbytes : 1);
+    int rc  = t->data ? device_copy(t->data, dense->data, nbytes, DEVICE_CPU,
+                                   src->device_data ? src->device : DEVICE_CPU)
+                      : -1;
+    if (dense != src)
+        tensor_free(dense);
+    if (rc != 0) {
+        cml_free(t->data);
+        t->data = NULL;
+        return -1;
+    }
+    t->owns_data      = true;
+    t->storage_offset = 0;
+    t->is_contiguous  = true;
+    if (t->strides && t->ndim > 0) {
+        size_t st = 1;
+        for (int i = t->ndim - 1; i >= 0; i--) {
+            t->strides[i] = st;
+            st *= (size_t)t->shape[i];
         }
     }
 
+done:
     t->is_executed = true;
     return 0;
 }
@@ -5619,7 +5634,14 @@ int tensor_assign_data(Tensor* t, const void* data, size_t nbytes) {
         t->owns_data = true;
     }
 
-    memcpy(t->data, data, nbytes);
+    if (tensor_is_contiguous(t)) {
+        memcpy(t->data, data, nbytes);
+    } else {
+        size_t esz = cml_dtype_size(t->dtype);
+        for (size_t i = 0; i < nbytes / esz; i++)
+            memcpy((char*)t->data + tensor_flat_offset(t, i) * esz, (const char*)data + i * esz,
+                   esz);
+    }
     t->is_executed = true;
     return 0;
 }

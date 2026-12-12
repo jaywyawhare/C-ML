@@ -1535,6 +1535,21 @@ static int test_reshape_keeps_grad(void) {
 }
 
 /**
+ * Host buffers of tensors tagged with an accelerator device are freed by the host allocator.
+ * @return int - 1 on pass
+ */
+static int test_device_tagged_host_buffer_freed(void) {
+    size_t before = 0, after = 0, peak = 0, count = 0;
+    int shape[] = {1 << 20};
+    cml_allocator_get_stats(&before, &peak, &count);
+    Tensor* t = tensor_create(DTYPE_FLOAT32, DEVICE_OPENCL, 1, shape, false);
+    int ok    = t && t->data;
+    tensor_free(t);
+    cml_allocator_get_stats(&after, &peak, &count);
+    return ok && after < before + ((size_t)1 << 20);
+}
+
+/**
  * Dtype promotion is symmetric over every pair and matches PyTorch on mixed cases.
  * @return int - 1 on pass
  */
@@ -1550,6 +1565,72 @@ static int test_promote_dtype_symmetric(void) {
            cml_promote_dtype(DTYPE_COMPLEX64, DTYPE_FLOAT64) == DTYPE_COMPLEX128 &&
            cml_promote_dtype(DTYPE_BOOL, DTYPE_UINT8) == DTYPE_UINT8 &&
            cml_promote_dtype(DTYPE_INT64, DTYPE_INT8) == DTYPE_INT64;
+}
+
+/**
+ * tensor_assign copies from a borrowed buffer instead of aliasing memory it does not own.
+ * @return int - 1 on pass
+ */
+static int test_assign_copies_borrowed(void) {
+    float blob[3] = {1, 2, 3}, init[3] = {0};
+    int shape[]    = {3};
+    Tensor* src    = tensor_from_blob(blob, shape, 1, &cpu_f32);
+    Tensor* dst    = tensor_from_data(init, shape, 1, &cpu_f32);
+    int ok         = src && dst && tensor_assign(dst, src) == 0;
+    blob[0]        = 99.0f;
+    const float* d = ok ? (const float*)tensor_data_ptr(dst) : NULL;
+    ok             = d && d != blob && d[0] == 1.0f && d[2] == 3.0f;
+    tensor_free(dst);
+    tensor_free(src);
+    return ok;
+}
+
+/**
+ * Offset views read and write their own window, and broadcast grads reduce to 0-d too.
+ * @return int - 1 on pass
+ */
+static int test_offset_view_fast_paths(void) {
+    float base[6] = {0, 1, 2, 3, 4, 5};
+    int bs[] = {6}, vs[] = {3}, one[] = {1};
+    size_t st[]     = {1};
+    Tensor* b       = tensor_from_data(base, bs, 1, &cpu_f32);
+    Tensor* v       = b ? tensor_as_strided(b, vs, 1, st, 2) : NULL;
+    float w[3]      = {7, 8, 9};
+    int ok          = v && tensor_assign_data(v, w, sizeof(w)) == 0;
+    const float* bd = ok ? (const float*)tensor_data_ptr(b) : NULL;
+    ok = bd && bd[0] == 0 && bd[1] == 1 && bd[2] == 7 && bd[3] == 8 && bd[4] == 9 && bd[5] == 5;
+    Tensor* g = NULL;
+    if (ok)
+        tensor_compute_grad_for_broadcast(v, one, 1, &g);
+    ok = ok && g && ((const float*)tensor_data_ptr(g))[0] == 24.0f;
+    tensor_free(g);
+    g = NULL;
+    if (ok)
+        tensor_compute_grad_for_broadcast(v, NULL, 0, &g);
+    ok        = ok && g && g->ndim == 0 && ((const float*)tensor_data_ptr(g))[0] == 24.0f;
+    int bad[] = {2}, out_nd = -1;
+    ok = ok && broadcast_shapes(vs, 1, bad, 1, &out_nd) == NULL;
+    tensor_free(g);
+    tensor_free(v);
+    tensor_free(b);
+    return ok;
+}
+
+/**
+ * Freed SimGPU allocations return their bytes to the simulated device budget.
+ * @return int - 1 on pass
+ */
+static int test_sim_gpu_budget_released(void) {
+    if (device_sim_gpu_enable(1, (size_t)1 << 20) != 0)
+        return 0;
+    int ok = 1;
+    for (int i = 0; ok && i < 8; i++) {
+        void* p = device_alloc((size_t)600 << 10, DEVICE_SIM_GPU);
+        ok      = p != NULL;
+        device_free(p, DEVICE_SIM_GPU);
+    }
+    device_sim_gpu_disable();
+    return ok;
 }
 
 /**
@@ -1897,7 +1978,11 @@ int main(void) {
     TEST(nifti_header_layout);
     TEST(dataloader_worker_order);
     TEST(reshape_keeps_grad);
+    TEST(device_tagged_host_buffer_freed);
     TEST(promote_dtype_symmetric);
+    TEST(assign_copies_borrowed);
+    TEST(offset_view_fast_paths);
+    TEST(sim_gpu_budget_released);
     TEST(unflatten_overflow_and_failed_exec);
     TEST(large_cache_keeps_capacity);
     TEST(fused_away_input_errors);

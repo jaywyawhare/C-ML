@@ -634,13 +634,8 @@ void tensor_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool c
  * @return (bool)
  */
 bool tensor_can_broadcast_shapes(int* shape1, int ndim1, int* shape2, int ndim2) {
-    if (!shape1 || !shape2)
+    if (ndim1 < 0 || ndim2 < 0 || (ndim1 > 0 && !shape1) || (ndim2 > 0 && !shape2))
         return false;
-
-    if (ndim1 == 0 && ndim2 == 0)
-        return true;
-    if (ndim1 == 0 || ndim2 == 0)
-        return true;
 
     int max_ndim = ndim1 > ndim2 ? ndim1 : ndim2;
 
@@ -673,28 +668,11 @@ bool tensor_can_broadcast_shapes(int* shape1, int ndim1, int* shape2, int ndim2)
  * @return (int*)
  */
 int* broadcast_shapes(int* shape1, int ndim1, int* shape2, int ndim2, int* out_ndim) {
-    if (!shape1 || !shape2 || !out_ndim)
+    if (!out_ndim || !tensor_can_broadcast_shapes(shape1, ndim1, shape2, ndim2))
         return NULL;
-
-    if (ndim1 == 0 && ndim2 == 0) {
-        *out_ndim = 0;
-        return NULL;
-    }
-    if (ndim1 == 0) {
-        int* result = tensor_shape_copy(shape2, ndim2);
-        if (result)
-            *out_ndim = ndim2;
-        return result;
-    }
-    if (ndim2 == 0) {
-        int* result = tensor_shape_copy(shape1, ndim1);
-        if (result)
-            *out_ndim = ndim1;
-        return result;
-    }
 
     int max_ndim = ndim1 > ndim2 ? ndim1 : ndim2;
-    int* result  = cml_malloc((size_t)max_ndim * sizeof(int));
+    int* result  = cml_malloc((size_t)(max_ndim > 0 ? max_ndim : 1) * sizeof(int));
     if (!result)
         return NULL;
 
@@ -725,18 +703,12 @@ int* broadcast_multi_shapes(int** shapes, int* ndims, int num_shapes, int* out_n
     if (!shapes || !ndims || num_shapes <= 0 || !out_ndim)
         return NULL;
 
-    if (num_shapes == 1) {
-        int* result = tensor_shape_copy(shapes[0], ndims[0]);
-        if (result)
-            *out_ndim = ndims[0];
-        return result;
-    }
-
-    int* result      = tensor_shape_copy(shapes[0], ndims[0]);
     int current_ndim = ndims[0];
-
+    int* result      = cml_malloc((size_t)(current_ndim > 0 ? current_ndim : 1) * sizeof(int));
     if (!result)
         return NULL;
+    if (current_ndim > 0)
+        memcpy(result, shapes[0], (size_t)current_ndim * sizeof(int));
 
     for (int i = 1; i < num_shapes; i++) {
         int* new_result =
@@ -764,7 +736,7 @@ int* broadcast_multi_shapes(int** shapes, int* ndims, int num_shapes, int* out_n
  */
 void tensor_compute_grad_for_broadcast(Tensor* grad_output, int* original_shape, int ndim,
                                        Tensor** grad_input) {
-    if (!grad_output || !original_shape || !grad_input)
+    if (!grad_output || !grad_input || ndim < 0 || (ndim > 0 && !original_shape))
         return;
 
     if (grad_output->ndim == ndim) {
@@ -781,15 +753,14 @@ void tensor_compute_grad_for_broadcast(Tensor* grad_output, int* original_shape,
         }
     }
 
-    TensorConfig config = (TensorConfig){.dtype      = grad_output->dtype,
-                                         .device     = grad_output->device,
-                                         .has_dtype  = true,
-                                         .has_device = true};
-    *grad_input         = tensor_zeros(original_shape, ndim, &config);
+    int scalar_shape[1] = {1};
+    *grad_input         = tensor_create(grad_output->dtype, DEVICE_CPU, ndim,
+                                ndim > 0 ? original_shape : scalar_shape, false);
     if (!*grad_input) {
         LOG_ERROR("Failed to create gradient tensor for broadcast");
         return;
     }
+    memset((*grad_input)->data, 0, (*grad_input)->numel * cml_dtype_size((*grad_input)->dtype));
 
     bool fast            = grad_output->dtype == DTYPE_FLOAT32 && tensor_is_contiguous(grad_output);
     float* grad_out_data = (float*)tensor_data_ptr(grad_output);
