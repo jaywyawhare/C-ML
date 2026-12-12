@@ -47,6 +47,56 @@ static int test_run_sum_scales_by_device_count(void) {
 }
 
 /**
+ * Executing the plan's steps over distinct per-rank buffers leaves every rank with the sum.
+ * @param algo (AllReduceAlgo)
+ * @param n (int)
+ * @param numel (int)
+ * @return (int)
+ */
+static int plan_reduces_to_sum(AllReduceAlgo algo, int n, int numel) {
+    float base[16]        = {0};
+    Tensor* t             = mk1d(base, numel);
+    int devs[8]           = {0, 1, 2, 3, 4, 5, 6, 7};
+    ScheduleAllReduce* ar = t ? schedule_allreduce_build(t, AR_OP_SUM, algo, devs, n) : NULL;
+    float buf[8][16];
+    for (int r = 0; r < n; r++)
+        for (int i = 0; i < numel; i++)
+            buf[r][i] = (float)((r + 1) * 100 + i);
+    int ok = ar != NULL;
+    for (int s = 0; ok && s < ar->num_steps; s++) {
+        const AllReduceStep* st = &ar->steps[s];
+        size_t off = st->chunk_offset / sizeof(float), cnt = st->chunk_bytes / sizeof(float);
+        ok = st->src_rank >= 0 && st->src_rank < n && st->dst_rank >= 0 && st->dst_rank < n &&
+             off + cnt <= (size_t)numel;
+        for (size_t i = off; ok && i < off + cnt; i++)
+            buf[st->dst_rank][i] =
+                st->is_reduce ? buf[st->dst_rank][i] + buf[st->src_rank][i] : buf[st->src_rank][i];
+    }
+    for (int r = 0; ok && r < n; r++)
+        for (int i = 0; ok && i < numel; i++) {
+            float want = 0;
+            for (int q = 0; q < n; q++)
+                want += (float)((q + 1) * 100 + i);
+            ok = fabsf(buf[r][i] - want) <= EPS;
+        }
+    schedule_allreduce_free(ar);
+    tensor_free(t);
+    return ok;
+}
+
+/**
+ * Every algorithm's step plan computes the all-reduce, including uneven buffer splits.
+ * @return (int)
+ */
+static int test_plans_compute_allreduce(void) {
+    return plan_reduces_to_sum(AR_ALGO_RING, 3, 10) && plan_reduces_to_sum(AR_ALGO_FLAT, 4, 10) &&
+           plan_reduces_to_sum(AR_ALGO_TREE, 4, 10) && plan_reduces_to_sum(AR_ALGO_TREE, 3, 7) &&
+           plan_reduces_to_sum(AR_ALGO_RECURSIVE_HALVING, 4, 10) &&
+           plan_reduces_to_sum(AR_ALGO_RECURSIVE_HALVING, 8, 13) &&
+           plan_reduces_to_sum(AR_ALGO_RECURSIVE_HALVING, 2, 5);
+}
+
+/**
  * inject appends one SCHED_COPY item per all-reduce step; free stays consistent.
  * @return (int)
  */
@@ -106,5 +156,6 @@ int main(void) {
     printf("Schedule all-reduce planner tests:\n");
     TEST(test_run_sum_scales_by_device_count);
     TEST(test_inject_appends_copy_items);
+    TEST(test_plans_compute_allreduce);
     return TEST_SUMMARY();
 }

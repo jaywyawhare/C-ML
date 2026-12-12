@@ -47,7 +47,9 @@ static int build_ring_steps(ScheduleAllReduce* ar) {
     size_t buf_bytes = ar->buffer_bytes;
 
     int chunks         = n;
-    size_t chunk_bytes = (buf_bytes + (size_t)(chunks - 1)) / (size_t)chunks;
+    size_t esz         = cml_dtype_size(ar->input->dtype);
+    size_t numel       = buf_bytes / esz;
+    size_t chunk_bytes = (numel + (size_t)(chunks - 1)) / (size_t)chunks * esz;
     ar->chunk_count    = chunks;
 
     int num_steps = 2 * n * (n - 1);
@@ -160,57 +162,78 @@ static int build_tree_steps(ScheduleAllReduce* ar) {
 }
 
 /**
- * Build recursive-halving/doubling steps (power-of-two ranks only; else fall back to ring).
+ * Append one transfer of elements [lo, lo+len) from src to dst.
+ * @param ar (ScheduleAllReduce*)
+ * @param src (int)
+ * @param dst (int)
+ * @param lo (size_t)
+ * @param len (size_t)
+ * @param reduce (bool)
+ * @return (void)
+ */
+static void push_elem_step(ScheduleAllReduce* ar, int src, int dst, size_t lo, size_t len,
+                           bool reduce) {
+    size_t esz        = cml_dtype_size(ar->input->dtype);
+    AllReduceStep* st = &ar->steps[ar->num_steps++];
+    st->src_rank      = src;
+    st->dst_rank      = dst;
+    st->chunk_offset  = lo * esz;
+    st->chunk_bytes   = len * esz;
+    st->is_reduce     = reduce;
+}
+
+/**
+ * Build Rabenseifner steps: recursive-halving reduce-scatter then recursive-doubling all-gather
+ * between partners rank^d (power-of-two ranks only; else fall back to ring).
  * @param ar (ScheduleAllReduce*)
  * @return (int)
  */
 static int build_recursive_halving_steps(ScheduleAllReduce* ar) {
     int n = ar->num_devices;
-    if (n <= 0 || (n & (n - 1)) != 0)
+    if (n <= 1 || (n & (n - 1)) != 0)
         return build_ring_steps(ar);
 
     int rounds = 0;
-    int tmp    = n;
-    while (tmp > 1) {
+    while ((1 << rounds) < n)
         rounds++;
-        tmp >>= 1;
-    }
 
-    int ns    = rounds * (n / 2) * 2;
-    ar->steps = cml_calloc((size_t)(ns + 1), sizeof(AllReduceStep));
-    if (!ar->steps)
+    size_t numel = ar->buffer_bytes / cml_dtype_size(ar->input->dtype);
+    size_t* lo   = cml_calloc((size_t)n * 4, sizeof(size_t));
+    ar->steps    = cml_calloc((size_t)(2 * rounds * n), sizeof(AllReduceStep));
+    if (!lo || !ar->steps) {
+        cml_free(lo);
         return -1;
+    }
+    size_t* len  = lo + n;
+    size_t* nlo  = lo + 2 * n;
+    size_t* nlen = lo + 3 * n;
+    for (int r = 0; r < n; r++)
+        len[r] = numel;
 
-    int s = 0;
-    for (int r = 0; r < rounds && s < ns; ++r) {
-        int stride   = n >> (r + 1);
-        size_t chunk = ar->buffer_bytes >> (r + 1);
-        for (int rank = 0; rank < n && s < ns; rank += 2 * stride) {
-            for (int i = 0; i < stride && s < ns; ++i) {
-                ar->steps[s].src_rank     = rank + i + stride;
-                ar->steps[s].dst_rank     = rank + i;
-                ar->steps[s].chunk_offset = (size_t)(rank + i + stride) * chunk;
-                ar->steps[s].chunk_bytes  = chunk;
-                ar->steps[s].is_reduce    = true;
-                ++s;
-            }
+    ar->num_steps = 0;
+    for (int d = n >> 1; d >= 1; d >>= 1) {
+        for (int r = 0; r < n; r++) {
+            size_t half   = len[r] / 2;
+            bool low      = (r & d) == 0;
+            nlo[r]        = low ? lo[r] : lo[r] + half;
+            nlen[r]       = low ? half : len[r] - half;
+            size_t out_lo = low ? lo[r] + half : lo[r];
+            push_elem_step(ar, r, r ^ d, out_lo, len[r] - nlen[r], true);
         }
+        memcpy(lo, nlo, (size_t)n * sizeof(size_t));
+        memcpy(len, nlen, (size_t)n * sizeof(size_t));
     }
-    for (int r = rounds - 1; r >= 0 && s < ns; --r) {
-        int stride   = n >> (r + 1);
-        size_t chunk = ar->buffer_bytes >> (r + 1);
-        for (int rank = 0; rank < n && s < ns; rank += 2 * stride) {
-            for (int i = 0; i < stride && s < ns; ++i) {
-                ar->steps[s].src_rank     = rank + i;
-                ar->steps[s].dst_rank     = rank + i + stride;
-                ar->steps[s].chunk_offset = (size_t)(rank + i) * chunk;
-                ar->steps[s].chunk_bytes  = chunk;
-                ar->steps[s].is_reduce    = false;
-                ++s;
-            }
+    for (int d = 1; d < n; d <<= 1) {
+        for (int r = 0; r < n; r++) {
+            int p   = r ^ d;
+            nlo[r]  = lo[r] < lo[p] ? lo[r] : lo[p];
+            nlen[r] = len[r] + len[p];
+            push_elem_step(ar, r, p, lo[r], len[r], false);
         }
+        memcpy(lo, nlo, (size_t)n * sizeof(size_t));
+        memcpy(len, nlen, (size_t)n * sizeof(size_t));
     }
-    ar->num_steps   = s;
+    cml_free(lo);
     ar->chunk_count = n;
     return 0;
 }
