@@ -83,10 +83,35 @@ static int test_fused_matches_reference(void) {
     return ok;
 }
 
+static int test_missing_grad_leaves_param(void) {
+    float wa[3] = {0.5f, -0.2f, 0.1f};
+    float wb[2] = {0.3f, -0.4f};
+    float gb[2] = {0.1f, 0.2f};
+    Tensor* ta  = mk(wa, 3);
+    Tensor* tb  = mk(wb, 2);
+    tensor_ensure_executed(ta);
+    tensor_ensure_executed(tb);
+    Parameter pa         = {.tensor = ta, .requires_grad = true, .name = NULL};
+    Parameter pb         = {.tensor = tb, .requires_grad = true, .name = NULL};
+    Parameter* params[2] = {&pa, &pb};
+    CMLFusedAdam* opt    = cml_fused_adam_create(params, 2, 0.1f, 0.9f, 0.999f, 1e-8f, 0.5f);
+    set_grad(tb, gb, 2);
+    int ok      = opt && cml_fused_adam_step(opt) == 0;
+    float* pa_d = (float*)ta->data;
+    for (int i = 0; ok && i < 3; i++)
+        ok = pa_d[i] == wa[i];
+    ok = ok && ((float*)tb->data)[0] != wb[0];
+    cml_fused_adam_free(opt);
+    tensor_free(ta);
+    tensor_free(tb);
+    return ok;
+}
+
 int main(void) {
     cml_init();
     printf("=== fused Adam vs per-parameter AdamW reference ===\n");
     TEST(fused_matches_reference);
+    TEST(missing_grad_leaves_param);
     cml_cleanup();
     return TEST_SUMMARY();
 }

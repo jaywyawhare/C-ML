@@ -5,6 +5,7 @@
 #include <string.h>
 #include "tensor/tensor.h"
 #include "ops/uops.h"
+#include "tensor/tensor_manipulation.h"
 #include "ops/ir/internal.h"
 #include "nn/layers.h"
 #include "optim.h"
@@ -16,6 +17,12 @@
 #include "cml.h"
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
+#include "datasets/datasets.h"
+#include "core/dataset.h"
+#include "datasets/loaders.h"
+#include "backend/device.h"
+#include <sys/stat.h>
+#include <unistd.h>
 
 static const TensorConfig cpu_f32 = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -329,6 +336,63 @@ static int test_muon_optimizer(void) {
     cml_free(param->name);
     cml_free(param);
     return changed;
+}
+
+/**
+ * Muon equalizes a gradient's singular values and leaves the gradient itself untouched.
+ * @return int - 1 on pass
+ */
+static int test_muon_orthogonalizes(void) {
+    int shape[]           = {2, 2};
+    float gd[4]           = {3.0f, 0.0f, 0.0f, 0.5f};
+    Tensor* weight        = tensor_zeros(shape, 2, &cpu_f32);
+    weight->requires_grad = true;
+    weight->grad          = tensor_from_data(gd, shape, 2, &cpu_f32);
+    Parameter param       = {.tensor = weight, .name = "w", .requires_grad = true};
+    Parameter* params[]   = {&param};
+    Optimizer* opt        = optim_muon(params, 1, 1.0f, 0.0f, 0.0f, false);
+    int ok                = opt != NULL;
+    if (ok)
+        optimizer_step(opt);
+    float d0 = -tensor_get_float(weight, 0), d1 = -tensor_get_float(weight, 3);
+    ok = ok && d0 > 0.5f && d0 < 1.5f && d1 > 0.5f && d1 < 1.5f &&
+         fabsf(tensor_get_float(weight, 1)) < 1e-4f &&
+         APPROX(tensor_get_float(weight->grad, 0), 3.0f) &&
+         APPROX(tensor_get_float(weight->grad, 3), 0.5f);
+    optimizer_free(opt);
+    Tensor* g    = weight->grad;
+    weight->grad = NULL;
+    tensor_free(g);
+    tensor_free(weight);
+    return ok;
+}
+
+/**
+ * Global grad-norm clipping applies to every optimizer, not only Adam.
+ * @return int - 1 on pass
+ */
+static int test_grad_clip_all_optimizers(void) {
+    int shape[]           = {2};
+    float gd[2]           = {6.0f, 8.0f};
+    Tensor* weight        = tensor_zeros(shape, 1, &cpu_f32);
+    weight->requires_grad = true;
+    weight->grad          = tensor_from_data(gd, shape, 1, &cpu_f32);
+    Parameter param       = {.tensor = weight, .name = "w", .requires_grad = true};
+    Parameter* params[]   = {&param};
+    Optimizer* opt        = optim_sgd(params, 1, 1.0f, 0.0f, 0.0f);
+    int ok                = opt != NULL;
+    if (ok) {
+        optimizer_set_grad_clip_norm(opt, 1.0f);
+        optimizer_step(opt);
+    }
+    ok = ok && APPROX(tensor_get_float(weight, 0), -0.6f) &&
+         APPROX(tensor_get_float(weight, 1), -0.8f);
+    optimizer_free(opt);
+    Tensor* g    = weight->grad;
+    weight->grad = NULL;
+    tensor_free(g);
+    tensor_free(weight);
+    return ok;
 }
 
 static int test_tensor_cast(void) {
@@ -1540,6 +1604,8 @@ int main(void) {
     TEST(dtype_uint32);
     TEST(dtype_uint64);
     TEST(muon_optimizer);
+    TEST(muon_orthogonalizes);
+    TEST(grad_clip_all_optimizers);
     TEST(tensor_cast);
     TEST(tensor_contiguous);
     TEST(tensor_from_blob);

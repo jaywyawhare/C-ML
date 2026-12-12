@@ -414,7 +414,6 @@ static void lamb_param(const Optimizer* optimizer, const ParameterGroup* group,
         if (wd > 0.0f)
             update += wd * p[j];
         update_norm += update * update;
-        g[j] = update;
     }
     update_norm = sqrtf(update_norm);
 
@@ -422,8 +421,12 @@ static void lamb_param(const Optimizer* optimizer, const ParameterGroup* group,
     if (param_norm > 0.0f && update_norm > 0.0f)
         trust_ratio = param_norm / update_norm;
 
-    for (size_t j = 0; j < n; j++)
-        p[j] -= lr * trust_ratio * g[j];
+    for (size_t j = 0; j < n; j++) {
+        float update = (m[j] / bc1) / (sqrtf(v[j] / bc2) + eps);
+        if (wd > 0.0f)
+            update += wd * p[j];
+        p[j] -= lr * trust_ratio * update;
+    }
 }
 
 /**
@@ -482,24 +485,73 @@ static void lars_param(const Optimizer* optimizer, const ParameterGroup* group,
 }
 
 /**
- * Scale a vector to unit L2 norm (the 1-D Newton-Schulz orthogonalization used by Muon).
- * @param data (float*)
- * @param numel (size_t)
- * @return (void)
+ * Row-major C = A @ op(B) through BLAS, or plain loops when no BLAS is loaded.
+ * @param A const float* - M x K
+ * @param B const float* - K x N, or N x K when tb
+ * @param C float* - M x N result
+ * @param M int - rows of A
+ * @param N int - columns of C
+ * @param K int - inner dimension
+ * @param tb bool - use B transposed
+ * @return void
  */
-static void newton_schulz_inplace(float* data, size_t numel) {
-    float norm = 0.0f;
-    for (size_t i = 0; i < numel; i++)
-        norm += data[i] * data[i];
-    norm = sqrtf(norm);
-    if (norm > 1e-8f) {
-        for (size_t i = 0; i < numel; i++)
-            data[i] /= norm;
-    }
+static void muon_gemm(const float* A, const float* B, float* C, int M, int N, int K, bool tb) {
+    if (cml_blas_sgemm_ex(NULL, A, B, C, M, N, K, 1.0f, 0.0f, false, tb) == 0)
+        return;
+    for (int i = 0; i < M; i++)
+        for (int j = 0; j < N; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; k++)
+                acc += A[(size_t)i * K + k] * (tb ? B[(size_t)j * K + k] : B[(size_t)k * N + j]);
+            C[(size_t)i * N + j] = acc;
+        }
 }
 
 /**
- * Muon update of one parameter: (Nesterov) momentum, orthogonalized, then stepped.
+ * Orthogonalize a rows x cols matrix in place with 5 quintic Newton-Schulz iterations (Muon).
+ * @param G float* - matrix, replaced by its approximate orthogonal factor
+ * @param rows int - row count
+ * @param cols int - column count
+ * @return int - 0 on success, -1 if scratch allocation fails
+ */
+static int muon_orthogonalize(float* G, int rows, int cols) {
+    const float a = 3.4445f, b = -4.7750f, c = 2.0315f;
+    bool tr = rows > cols;
+    int r = tr ? cols : rows, k = tr ? rows : cols;
+    size_t rk = (size_t)r * k, rr = (size_t)r * r;
+    float* X = cml_malloc((rk + 2 * rr + rk) * sizeof(float));
+    if (!X)
+        return -1;
+    float *A = X + rk, *B = A + rr, *Y = B + rr;
+    float norm = 0.0f;
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < cols; j++) {
+            float v                                       = G[(size_t)i * cols + j];
+            X[tr ? (size_t)j * k + i : (size_t)i * k + j] = v;
+            norm += v * v;
+        }
+    norm = sqrtf(norm) + 1e-7f;
+    for (size_t i = 0; i < rk; i++)
+        X[i] /= norm;
+    for (int step = 0; step < 5; step++) {
+        muon_gemm(X, X, A, r, r, k, true);
+        muon_gemm(A, A, B, r, r, r, false);
+        for (size_t i = 0; i < rr; i++)
+            B[i] = b * A[i] + c * B[i];
+        muon_gemm(B, X, Y, r, k, r, false);
+        for (size_t i = 0; i < rk; i++)
+            X[i] = a * X[i] + Y[i];
+    }
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < cols; j++)
+            G[(size_t)i * cols + j] = X[tr ? (size_t)j * k + i : (size_t)i * k + j];
+    cml_free(X);
+    return 0;
+}
+
+/**
+ * Muon update of one parameter: decoupled decay, (Nesterov) momentum, Newton-Schulz
+ * orthogonalization for matrices scaled by sqrt(max(1, rows/cols)), then the step.
  * @param optimizer (const Optimizer*)
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
@@ -513,31 +565,27 @@ static void muon_param(const Optimizer* optimizer, const ParameterGroup* group,
                        OptimizerParamState* s, float* p, float* g, size_t n, int step) {
     (void)step;
     float* buf = (float*)tensor_data_ptr(s->buf[0]);
-    if (!buf)
+    float* upd = buf ? cml_malloc(n * sizeof(float)) : NULL;
+    if (!upd)
         return;
     float lr = group->lr, wd = group->weight_decay, momentum = group->momentum;
     bool nesterov = optimizer->amsgrad;
 
-    if (wd > 0.0f) {
-        for (size_t j = 0; j < n; j++)
-            g[j] += wd * p[j];
-    }
-    for (size_t j = 0; j < n; j++)
+    for (size_t j = 0; j < n; j++) {
         buf[j] = momentum * buf[j] + g[j];
-
-    float* update = cml_malloc(n * sizeof(float));
-    if (!update)
-        return;
-    if (nesterov) {
-        for (size_t j = 0; j < n; j++)
-            update[j] = g[j] + momentum * buf[j];
-    } else {
-        memcpy(update, buf, n * sizeof(float));
+        upd[j] = nesterov ? g[j] + momentum * buf[j] : buf[j];
     }
-    newton_schulz_inplace(update, n);
+    float scale     = 1.0f;
+    const Tensor* t = s->buf[0];
+    if (t->ndim >= 2 && t->shape[0] > 0) {
+        int rows = t->shape[0];
+        int cols = (int)(n / (size_t)rows);
+        if (muon_orthogonalize(upd, rows, cols) == 0 && rows > cols)
+            scale = sqrtf((float)rows / (float)cols);
+    }
     for (size_t j = 0; j < n; j++)
-        p[j] -= lr * update[j];
-    cml_free(update);
+        p[j] = p[j] * (1.0f - lr * wd) - lr * scale * upd[j];
+    cml_free(upd);
 }
 
 static const OptimAlgo OPTIM_ALGOS[] = {
@@ -892,6 +940,17 @@ static void optim_fuse_realize_grads(Optimizer* optimizer) {
 }
 
 /**
+ * Clip every parameter group's gradients to the optimizer's global norm, if one is set.
+ * @param optimizer Optimizer* - optimizer whose grads are clipped
+ * @return void
+ */
+static void optimizer_apply_grad_clip(Optimizer* optimizer) {
+    if (optimizer->grad_clip_norm > 0.0f)
+        optimizer_clip_grad_norm(optimizer->param_groups, optimizer->num_param_groups,
+                                 optimizer->grad_clip_norm);
+}
+
+/**
  * Run the optimizer's update, then the StepLR decay and metrics capture.
  * @param optimizer (Optimizer*)
  * @return (void)
@@ -901,6 +960,7 @@ void optimizer_step(Optimizer* optimizer) {
         return;
 
     optim_fuse_realize_grads(optimizer);
+    optimizer_apply_grad_clip(optimizer);
     optimizer->step(optimizer);
     optimizer_apply_lr_schedule(optimizer);
     training_metrics_auto_capture_optimizer(optimizer);
@@ -1250,6 +1310,7 @@ int optimizer_step_inplace(Optimizer* optimizer) {
         optimizer_step(optimizer);
         return 0;
     }
+    optimizer_apply_grad_clip(optimizer);
     sgd_step_host(optimizer);
     return 1;
 }
@@ -1284,17 +1345,13 @@ static bool adam_can_step_inplace(Optimizer* optimizer) {
 }
 
 /**
- * Adam update: optional global grad clipping, then in place or via uop_adam_step IR nodes.
+ * Adam update, in place or via uop_adam_step IR nodes.
  * @param optimizer (Optimizer*)
  * @return (void)
  */
 static void adam_step(Optimizer* optimizer) {
     if (!optimizer)
         return;
-
-    if (optimizer->grad_clip_norm > 0.0f)
-        optimizer_clip_grad_norm(optimizer->param_groups, optimizer->num_param_groups,
-                                 optimizer->grad_clip_norm);
 
     bool inplace = !cml_flag_enabled(CML_FLAG_FUSE_OPTIM) && adam_can_step_inplace(optimizer);
 

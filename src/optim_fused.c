@@ -46,7 +46,8 @@ CMLFusedAdam* cml_fused_adam_create(Parameter** params, int n, float lr, float b
     size_t total = 0;
     for (int i = 0; i < n; i++) {
         Parameter* p = params[i];
-        if (!p || !p->tensor || p->tensor->dtype != DTYPE_FLOAT32)
+        if (!p || !p->tensor || p->tensor->dtype != DTYPE_FLOAT32 ||
+            !device_is_host(p->tensor->device))
             continue;
         opt->slots[opt->nslots].param = p->tensor;
         opt->slots[opt->nslots].off   = total;
@@ -81,9 +82,9 @@ int cml_fused_adam_step(CMLFusedAdam* opt) {
     for (int s = 0; s < opt->nslots; s++) {
         FusedSlot* slot = &opt->slots[s];
         Tensor* grad    = tensor_get_grad(slot->param);
-        slot->grad = (grad && grad->data && grad->dtype == DTYPE_FLOAT32 && grad->numel == slot->n)
-                         ? (const float*)grad->data
-                         : NULL;
+        bool usable     = grad && grad->dtype == DTYPE_FLOAT32 && grad->numel == slot->n &&
+                      device_is_host(grad->device);
+        slot->grad = usable ? (const float*)tensor_data_ptr(grad) : NULL;
     }
 
     const ParameterGroup* hp = &opt->group;
@@ -93,17 +94,17 @@ int cml_fused_adam_step(CMLFusedAdam* opt) {
 
     for (int s = 0; s < opt->nslots; s++) {
         FusedSlot* slot = &opt->slots[s];
-        float* p        = (float*)slot->param->data;
-        float* m        = opt->m + slot->off;
-        float* v        = opt->v + slot->off;
+        float* p        = (float*)tensor_data_ptr(slot->param);
+        if (!p || !slot->grad)
+            continue;
+        float* m = opt->m + slot->off;
+        float* v = opt->v + slot->off;
         for (size_t j = 0; j < slot->n; j++) {
-            float d = optim_adamw_delta(slot->grad ? slot->grad[j] : 0.0f, &m[j], &v[j], NULL,
-                                        hp->beta1, hp->beta2, hp->epsilon, hp->lr, bc1, bc2);
-            if (p)
-                p[j] = optim_adamw_apply(p[j], d, hp->lr, hp->weight_decay, OPTIM_DECAY_SCALE);
+            float d = optim_adamw_delta(slot->grad[j], &m[j], &v[j], NULL, hp->beta1, hp->beta2,
+                                        hp->epsilon, hp->lr, bc1, bc2);
+            p[j]    = optim_adamw_apply(p[j], d, hp->lr, hp->weight_decay, OPTIM_DECAY_SCALE);
         }
-        if (p)
-            slot->param->is_executed = true;
+        slot->param->is_executed = true;
     }
     return 0;
 }
