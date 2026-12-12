@@ -489,6 +489,12 @@ const CMLHIPMockEntry* cml_hip_mock_journal_at(int i) {
 int cml_hip_mock_outstanding_allocs(void) { return g_mock.num_allocs; }
 
 /**
+ * Whether the mock stream is currently alive (created and not yet destroyed).
+ * @return (bool)
+ */
+bool cml_hip_mock_stream_alive(void) { return g_mock.stream_created; }
+
+/**
  * Total number of kernel launches issued against the mock.
  * @return (uint64_t)
  */

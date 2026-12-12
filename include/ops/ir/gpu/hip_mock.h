@@ -50,6 +50,7 @@ void cml_hip_mock_reset(void);
 int cml_hip_mock_journal_len(void);
 const CMLHIPMockEntry* cml_hip_mock_journal_at(int i);
 int cml_hip_mock_outstanding_allocs(void);
+bool cml_hip_mock_stream_alive(void);
 uint64_t cml_hip_mock_launches(void);
 
 #endif

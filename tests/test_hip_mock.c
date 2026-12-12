@@ -14,6 +14,7 @@
  */
 extern CMLROCmBackend* cml_hcq_rocm_queue_backend(CMLHCQQueue* queue);
 extern void cml_hcq_rocm_signal_destroy(CMLHCQSignal* signal);
+extern int cml_hcq_rocm_signal_wait_cpu(CMLHCQSignal* signal, uint64_t timeout_ms);
 
 static int test_roundtrip_and_order(void) {
     setenv("CML_HIP_MOCK", "1", 1);
@@ -98,6 +99,23 @@ static int test_roundtrip_and_order(void) {
     return 1;
 }
 
+/**
+ * A signal keeps its recording queue's backend alive past queue destroy.
+ * @return (int)
+ */
+static int test_signal_outlives_queue(void) {
+    setenv("CML_HIP_MOCK", "1", 1);
+    cml_hip_mock_reset();
+    CMLHCQQueue* q    = cml_hcq_rocm_queue_create();
+    CMLHCQSignal* sig = cml_hcq_rocm_signal_create();
+    if (!q || !sig || cml_hcq_rocm_signal_record(q, sig) != 0)
+        return 0;
+    cml_hcq_rocm_queue_destroy(q);
+    int ok = cml_hip_mock_stream_alive() && cml_hcq_rocm_signal_wait_cpu(sig, 0) == 0;
+    cml_hcq_rocm_signal_destroy(sig);
+    return ok && !cml_hip_mock_stream_alive();
+}
+
 static int test_event_lifecycle(void) {
     cml_hip_mock_reset();
     CMLROCmBackend b;
@@ -136,6 +154,7 @@ int main(void) {
     printf("=== hip mock driver ===\n");
     TEST(roundtrip_and_order);
     TEST(event_lifecycle);
+    TEST(signal_outlives_queue);
     TEST(double_init_is_noop);
     return TEST_SUMMARY();
 }

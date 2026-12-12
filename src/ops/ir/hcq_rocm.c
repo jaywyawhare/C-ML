@@ -8,12 +8,38 @@
 typedef struct {
     CMLROCmBackend* backend;
     uint64_t submit_count;
+    int refs;
 } ROCmQueueData;
 
 typedef struct {
-    CMLROCmBackend* backend;
+    ROCmQueueData* owner;
     void* event;
 } ROCmSignalData;
+
+/**
+ * Drop one reference to queue data, freeing the backend with the last one.
+ * @param qd (ROCmQueueData*)
+ * @return (void)
+ */
+static void queue_data_release(ROCmQueueData* qd) {
+    if (!qd || --qd->refs > 0)
+        return;
+    cml_rocm_backend_free(qd->backend);
+    cml_free(qd);
+}
+
+/**
+ * Destroy a signal's event through the backend that created it and drop that backend.
+ * @param sd (ROCmSignalData*)
+ * @return (void)
+ */
+static void signal_detach(ROCmSignalData* sd) {
+    if (sd->event && sd->owner && sd->owner->backend->hipEventDestroy)
+        sd->owner->backend->hipEventDestroy(sd->event);
+    sd->event = NULL;
+    queue_data_release(sd->owner);
+    sd->owner = NULL;
+}
 
 /**
  * Unwrap the ROCm backend stored in a queue's native handle (NULL-safe).
@@ -56,6 +82,7 @@ CMLHCQQueue* cml_hcq_rocm_queue_create(void) {
     }
 
     qd->backend          = backend;
+    qd->refs             = 1;
     queue->backend       = CML_HCQ_ROCM;
     queue->native_handle = qd;
     queue->active        = true;
@@ -70,11 +97,7 @@ CMLHCQQueue* cml_hcq_rocm_queue_create(void) {
 void cml_hcq_rocm_queue_destroy(CMLHCQQueue* queue) {
     if (!queue)
         return;
-    ROCmQueueData* qd = (ROCmQueueData*)queue->native_handle;
-    if (qd) {
-        cml_rocm_backend_free(qd->backend);
-        cml_free(qd);
-    }
+    queue_data_release((ROCmQueueData*)queue->native_handle);
     queue->native_handle = NULL;
     queue->active        = false;
     cml_free(queue);
@@ -170,8 +193,7 @@ void cml_hcq_rocm_signal_destroy(CMLHCQSignal* signal) {
         return;
     ROCmSignalData* sd = (ROCmSignalData*)signal->native_handle;
     if (sd) {
-        if (sd->event && sd->backend && sd->backend->hipEventDestroy)
-            sd->backend->hipEventDestroy(sd->event);
+        signal_detach(sd);
         cml_free(sd);
     }
     signal->native_handle = NULL;
@@ -187,11 +209,17 @@ void cml_hcq_rocm_signal_destroy(CMLHCQSignal* signal) {
 int cml_hcq_rocm_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
     if (!queue || !signal)
         return -1;
-    CMLROCmBackend* backend = rocm_backend_of(queue);
+    ROCmQueueData* qd       = (ROCmQueueData*)queue->native_handle;
+    CMLROCmBackend* backend = qd ? qd->backend : NULL;
     ROCmSignalData* sd      = (ROCmSignalData*)signal->native_handle;
     if (!backend || !sd)
         return -1;
 
+    if (sd->owner != qd) {
+        signal_detach(sd);
+        sd->owner = qd;
+        qd->refs++;
+    }
     if (backend->hipEventCreate && backend->hipEventRecord && !sd->event) {
         void* ev = NULL;
         if (backend->hipEventCreate(&ev) == 0)
@@ -199,7 +227,6 @@ int cml_hcq_rocm_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
         else
             LOG_WARNING("ROCm HCQ: hipEventCreate failed; using sync semantics");
     }
-    sd->backend = backend;
 
     if (sd->event) {
         if (backend->hipEventRecord(sd->event, backend->stream) != 0)
@@ -225,10 +252,10 @@ int cml_hcq_rocm_queue_wait(CMLHCQQueue* queue, CMLHCQSignal* signal) {
     if (!queue || !signal)
         return -1;
     ROCmSignalData* sd = (ROCmSignalData*)signal->native_handle;
-    if (!sd || signal->signaled || !sd->event || sd->backend == rocm_backend_of(queue))
+    if (!sd || signal->signaled || !sd->event || sd->owner->backend == rocm_backend_of(queue))
         return 0;
-    if (!sd->backend || !sd->backend->hipEventSynchronize ||
-        sd->backend->hipEventSynchronize(sd->event) != 0)
+    if (!sd->owner->backend->hipEventSynchronize ||
+        sd->owner->backend->hipEventSynchronize(sd->event) != 0)
         return -1;
     signal->signaled = true;
     return 0;
@@ -249,10 +276,10 @@ int cml_hcq_rocm_signal_wait_cpu(CMLHCQSignal* signal, uint64_t timeout_ms) {
         return -1;
     if (signal->signaled)
         return 0;
-    if (!sd->event || !sd->backend || !sd->backend->hipEventSynchronize)
+    if (!sd->event || !sd->owner->backend->hipEventSynchronize)
         return -1;
 
-    if (sd->backend->hipEventSynchronize(sd->event) != 0)
+    if (sd->owner->backend->hipEventSynchronize(sd->event) != 0)
         return -1;
     signal->signaled = true;
     return 0;
