@@ -4,6 +4,7 @@
 #include "cml.h"
 #include "ops/ir/schedule.h"
 #include "ops/ir/ir.h"
+#include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "tensor/tensor.h"
 #include "alloc/cml_allocator.h"
@@ -272,6 +273,29 @@ static int test_schedule_no_fusion(void) {
     return ok;
 }
 
+static int test_schedule_unfolded_movement_follows_producer(void) {
+    CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
+    Tensor* a      = make_tensor(4, 4);
+    Tensor* ins[2] = {a, a};
+    cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
+    Tensor* sum   = tensor_from_ir_node(cml_ir_get_tail(g), g);
+    Tensor* mv[1] = {sum};
+    cml_ir_add_uop(g, UOP_NEG, mv, 1, NULL);
+    Tensor* neg   = tensor_from_ir_node(cml_ir_get_tail(g), g);
+    Tensor* rs[1] = {neg};
+    cml_ir_add_uop(g, UOP_RESHAPE, rs, 1, NULL);
+
+    CMLScheduleOptions opts   = cml_schedule_default_options();
+    opts.enable_movement_fold = false;
+    CMLSchedule* s            = cml_schedule_create(g, &opts);
+    int ok = s && cml_schedule_num_kernels(s) == 2 && s->items[0]->ops[0]->type == UOP_ADD &&
+             s->items[1]->ops[0]->type == UOP_RESHAPE;
+    cml_schedule_free(s);
+    cml_ir_free(g);
+    tensor_free(a);
+    return ok;
+}
+
 static int test_schedule_print(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
     Tensor* a      = make_tensor(2, 2);
@@ -428,6 +452,7 @@ int main(void) {
     RUN_TEST(test_schedule_matmul_bias_fused);
     RUN_TEST(test_schedule_fusion_ratio);
     RUN_TEST(test_schedule_no_fusion);
+    RUN_TEST(test_schedule_unfolded_movement_follows_producer);
     RUN_TEST(test_schedule_print);
     RUN_TEST(test_schedule_to_string);
     RUN_TEST(test_schedule_free_null);

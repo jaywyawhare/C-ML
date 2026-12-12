@@ -465,6 +465,10 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
             if (opts->enable_movement_fold && cur) {
                 sched_item_add_op(cur, node);
             } else {
+                if (cur) {
+                    sched_push(sched, cur);
+                    cur = NULL;
+                }
                 CMLScheduleItem* mv = sched_item_create(SCHED_MOVEMENT);
                 if (mv) {
                     sched_item_add_op(mv, node);
