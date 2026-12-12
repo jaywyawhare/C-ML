@@ -26,7 +26,7 @@ static size_t cml_alloc_size_aligned(size_t size, size_t alignment) {
     return (size + alignment - 1) & ~(alignment - 1);
 }
 
-static CMLGraphCache* g_graph_cache = NULL;
+static _Thread_local CMLGraphCache* g_graph_cache = NULL;
 
 /**
  * Fold @p val into an FNV-style running hash.
@@ -715,7 +715,7 @@ int cml_execute_plan(CMLExecutionPlan* plan, Tensor** inputs, size_t num_inputs)
 }
 
 /**
- * Lazily-created process-wide default graph cache.
+ * Lazily-created per-thread default graph cache, matching the per-thread IR context.
  * @return (CMLGraphCache*)
  */
 CMLGraphCache* cml_get_graph_cache(void) {
