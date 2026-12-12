@@ -8,6 +8,7 @@
 #ifdef CML_HAS_AM_DRIVER
 
 #include "ops/ir/gpu/am_driver.h"
+#include "alloc/cml_allocator.h"
 
 #include <stdlib.h>
 #include <stdbool.h>
@@ -77,8 +78,21 @@ int cml_hcq_am_submit_kernel(CMLHCQQueue* queue, const CMLHCQKernelDesc* desc) {
     uint32_t block[3] = {(uint32_t)desc->block[0], (uint32_t)desc->block[1],
                          (uint32_t)desc->block[2]};
 
-    return cml_am_kernel_launch(drv, kernel, grid, block, desc->args,
-                                (uint32_t)(desc->num_args * sizeof(void*)));
+    if (desc->num_args < 0 || (desc->num_args > 0 && !desc->args))
+        return -1;
+    uint64_t* kernarg = NULL;
+    if (desc->num_args > 0) {
+        kernarg = cml_calloc((size_t)desc->num_args, sizeof(uint64_t));
+        if (!kernarg)
+            return -1;
+        for (int i = 0; i < desc->num_args; i++)
+            if (desc->args[i])
+                memcpy(&kernarg[i], desc->args[i], sizeof(uint64_t));
+    }
+    int ret = cml_am_kernel_launch(drv, kernel, grid, block, kernarg,
+                                   (uint32_t)((size_t)desc->num_args * sizeof(uint64_t)));
+    cml_free(kernarg);
+    return ret;
 }
 
 /**
