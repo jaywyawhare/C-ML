@@ -33,7 +33,6 @@ word as `1`. An empty value leaves the flag at its default. `DEFAULT_FLOAT` take
 | `JIT` | `0` - `2` | `1` | JIT control: `0` off, `1`/`2` on |
 | `TC` | `0`/`1` | `1` | Use tensor cores when available |
 | `TC_SELECT` | `-1`+ | `-1` | Select a specific tensor-core config (`-1` auto) |
-| `TC_OPT` | `0` - `2` | `0` | Tensor-core optimization aggressiveness |
 | `TRANSCENDENTAL` | `0` - `2` | `1` | Transcendental ops: `2` uses a fast polynomial `exp` on the CPU reference path; `0`/`1` keep libm |
 | `NOLOCALS` | `0`/`1` | `0` | Disable use of local/shared memory in kernels |
 | `SPLIT_REDUCEOP` | `0`/`1` | `1` | Split large reduce ops for parallelism |

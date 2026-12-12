@@ -31,7 +31,6 @@ extern "C" {
     X(JIT, "JIT", 1, "JIT control: 0 off, 1 on, 2 on but graphs disabled")                         \
     X(TC, "TC", 1, "Use tensor cores when available")                                              \
     X(TC_SELECT, "TC_SELECT", -1, "Select a specific tensor-core config (-1 auto)")                \
-    X(TC_OPT, "TC_OPT", 0, "Tensor-core optimization aggressiveness (0-2)")                        \
     X(TRANSCENDENTAL, "TRANSCENDENTAL", 1,                                                         \
       "Transcendental ops: 0 hardware, 1 auto, 2 always polynomial approximation")                 \
     X(NOLOCALS, "NOLOCALS", 0, "Disable use of local/shared memory in kernels")                    \

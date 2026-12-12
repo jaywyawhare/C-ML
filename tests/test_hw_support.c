@@ -3,7 +3,6 @@
 #include "ops/ir/gpu/am_driver.h"
 #include "ops/ir/gpu/amx.h"
 #include "ops/ir/gpu/xmx.h"
-#include "ops/ir/tc_opt.h"
 #include "core/logging.h"
 
 #include <stdio.h>
@@ -194,25 +193,6 @@ static int test_xmx_config(void) {
     return 1;
 }
 
-static int test_tc_available(void) {
-    cml_tc_available();
-    return 1;
-}
-
-static int test_tc_config_roundtrip(void) {
-    CMLTCConfig original = cml_tc_get_config();
-    CMLTCConfig custom   = {
-          .min_m = 32, .min_n = 32, .min_k = 32, .allow_padding = false, .prefer_fp16 = true};
-    cml_tc_set_config(&custom);
-    CMLTCConfig got = cml_tc_get_config();
-    if (got.min_m != 32 || got.min_n != 32 || got.min_k != 32)
-        return 0;
-    if (got.allow_padding != false || got.prefer_fp16 != true)
-        return 0;
-    cml_tc_set_config(&original);
-    return 1;
-}
-
 int main(void) {
     printf("=== Hardware Support Tests ===\n\n");
 
@@ -240,10 +220,6 @@ int main(void) {
 
     printf("\n[Intel XMX]\n");
     TEST(xmx_config);
-
-    printf("\n[Tensor Core Optimization]\n");
-    TEST(tc_available);
-    TEST(tc_config_roundtrip);
 
     return TEST_SUMMARY();
 }

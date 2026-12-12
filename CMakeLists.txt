@@ -383,7 +383,6 @@ set(OPS_SOURCES
     src/ops/ir/hcq_webgpu.c
     src/ops/ir/beam_search.c
     src/ops/ir/opt_transforms.c
-    src/ops/ir/tc_opt.c
     src/ops/ir/heuristic_opt.c
     src/ops/ir/trace.c
     src/ops/ir/tiny_jit.c
