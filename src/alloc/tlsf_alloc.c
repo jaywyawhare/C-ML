@@ -151,11 +151,10 @@ static void mapping_insert(size_t size, int* fl, int* sl) {
         f = tlsf_fls(size);
     }
     int s = (int)((size >> (f > 4 ? f - 4 : 0)) & (TLSF_SL_INDEX_COUNT - 1));
-
-    if (f >= TLSF_FL_INDEX_COUNT)
+    if (f >= TLSF_FL_INDEX_COUNT) {
         f = TLSF_FL_INDEX_COUNT - 1;
-    if (s >= TLSF_SL_INDEX_COUNT)
         s = TLSF_SL_INDEX_COUNT - 1;
+    }
 
     *fl = f;
     *sl = s;
@@ -362,8 +361,6 @@ static int init_pool(CMLTLSFAllocator* a) {
     if (a->pool_size < MIN_BLOCK_TOTAL + BLOCK_HEADER_SIZE) {
         return -1;
     }
-
-    memset(a->pool, 0, a->pool_size);
 
     a->fl_bitmap = 0;
     for (int i = 0; i < TLSF_FL_INDEX_COUNT; i++) {

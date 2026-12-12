@@ -1508,6 +1508,28 @@ static int test_dataloader_worker_order(void) {
 }
 
 /**
+ * A cached large block keeps its full capacity after serving a smaller request.
+ * @return int - 1 on pass
+ */
+static int test_large_cache_keeps_capacity(void) {
+    size_t big = (size_t)1 << 20, small = big * 6 / 10;
+    void* a = cml_malloc(big);
+    if (!a)
+        return 0;
+    cml_free(a);
+    void* b = cml_malloc(small);
+    if (b != a) {
+        cml_free(b);
+        return 1;
+    }
+    cml_free(b);
+    void* c = cml_malloc(big);
+    int ok  = c == a;
+    cml_free(c);
+    return ok;
+}
+
+/**
  * Reusing an intermediate that was fused away fails loudly instead of reading zeros.
  * @return int - 1 on pass
  */
@@ -1801,6 +1823,7 @@ int main(void) {
     TEST(wine_labels_zero_based);
     TEST(nifti_header_layout);
     TEST(dataloader_worker_order);
+    TEST(large_cache_keeps_capacity);
     TEST(fused_away_input_errors);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);

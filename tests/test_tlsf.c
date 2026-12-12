@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/mman.h>
 
 #include "alloc/tlsf_alloc.h"
 #include "alloc/cml_allocator.h"
@@ -397,6 +398,27 @@ static int test_many_alloc_free_cycles(void) {
     return 1;
 }
 
+/**
+ * A pool above 4 GiB keeps its oversized free block findable for smaller requests.
+ * @return int - 1 on pass
+ */
+static int test_huge_pool_block_found(void) {
+    size_t pool_size = (size_t)6 << 30;
+    void* pool       = mmap(NULL, pool_size, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (pool == MAP_FAILED)
+        return 1;
+    CMLTLSFAllocator* a = cml_tlsf_create_with_pool(pool, pool_size);
+    void* p             = a ? cml_tlsf_alloc(a, (size_t)3 << 30) : NULL;
+    int ok              = p != NULL && cml_tlsf_check(a);
+    if (p)
+        cml_tlsf_free(a, p);
+    if (a)
+        cml_tlsf_destroy(a);
+    munmap(pool, pool_size);
+    return ok;
+}
+
 int main(void) {
     printf("TLSF Allocator Tests\n\n");
 
@@ -415,6 +437,7 @@ int main(void) {
     RUN_TEST(test_alloc_zero_returns_null);
     RUN_TEST(test_free_null_safe);
     RUN_TEST(test_many_alloc_free_cycles);
+    RUN_TEST(test_huge_pool_block_found);
 
     return TEST_SUMMARY();
 }

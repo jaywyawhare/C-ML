@@ -73,6 +73,7 @@ typedef struct {
     size_t size;
     uint16_t class_idx;
     uint16_t magic;
+    uint32_t slack;
 } AllocHeader;
 
 _Static_assert(sizeof(AllocHeader) <= CML_HEADER_SIZE, "AllocHeader must fit in CML_HEADER_SIZE");
@@ -611,22 +612,25 @@ static size_t g_large_cache_bytes         = 0;
 static pthread_mutex_t g_large_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /**
- * Take a cached block with `need <= total <= 2*need` (tightest fit), or NULL.
- * The 2x cap keeps a large block from being wasted on a much smaller request.
+ * Take a cached block with `need <= total <= 2*need` (tightest fit) whose spare bytes fit the
+ * header's slack field, reporting its real size; NULL if none.
  * @param need (size_t)
+ * @param total_out (size_t*)
  * @return (void*)
  */
-static void* large_cache_take(size_t need) {
+static void* large_cache_take(size_t need, size_t* total_out) {
     void* found = NULL;
     pthread_mutex_lock(&g_large_cache_lock);
     int best = -1;
     for (int i = 0; i < g_large_cache_count; i++) {
         size_t t = g_large_cache[i].total;
-        if (t >= need && t <= need * 2 && (best < 0 || t < g_large_cache[best].total))
+        if (t >= need && t - need <= UINT32_MAX && t / 2 <= need &&
+            (best < 0 || t < g_large_cache[best].total))
             best = i;
     }
     if (best >= 0) {
-        found = g_large_cache[best].raw;
+        found      = g_large_cache[best].raw;
+        *total_out = g_large_cache[best].total;
         g_large_cache_bytes -= g_large_cache[best].total;
         g_large_cache[best] = g_large_cache[--g_large_cache_count];
     }
@@ -666,8 +670,9 @@ static void* alloc_large(size_t size) {
     ensure_init();
     if (size > SIZE_MAX - CML_HEADER_SIZE)
         return NULL;
-    size_t total = CML_HEADER_SIZE + size;
-    void* raw    = large_cache_take(total);
+    size_t total    = CML_HEADER_SIZE + size;
+    size_t capacity = total;
+    void* raw       = large_cache_take(total, &capacity);
     if (!raw && system_posix_memalign(&raw, 64, total) != 0) {
         raw = system_malloc(total);
         if (!raw)
@@ -677,6 +682,7 @@ static void* alloc_large(size_t size) {
     hdr->size        = size;
     hdr->class_idx   = 0xffff;
     hdr->magic       = ALLOC_MAGIC;
+    hdr->slack       = (uint32_t)(capacity - total);
 
     stats_on_alloc(size);
     return user_from_header(hdr);
@@ -801,7 +807,7 @@ static void free_large(void* ptr) {
 
     stats_on_free(sz);
 
-    if (!large_cache_put(hdr, CML_HEADER_SIZE + sz))
+    if (!large_cache_put(hdr, CML_HEADER_SIZE + sz + hdr->slack))
         system_free(hdr);
 }
 
