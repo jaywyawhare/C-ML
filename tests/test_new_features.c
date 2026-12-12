@@ -1874,6 +1874,26 @@ static int test_duplicate_views_share_values(void) {
     return ok;
 }
 
+/**
+ * Max reduce, argmax and argmin propagate a NaN wherever it sits.
+ * @return int - 1 on pass
+ */
+static int test_reductions_propagate_nan(void) {
+    int s[]    = {5};
+    float d[5] = {1, 7, NAN, 3, -2};
+    Tensor* t  = tensor_from_data(d, s, 1, &cpu_f32);
+    Tensor* mx = uop_max_reduce(t, NULL);
+    Tensor* am = uop_argmax(t, NULL);
+    Tensor* an = uop_argmin(t, NULL);
+    int ok = mx && am && an && isnan(tensor_get_float(mx, 0)) && tensor_get_float(am, 0) == 2.0f &&
+             tensor_get_float(an, 0) == 2.0f;
+    tensor_free(an);
+    tensor_free(am);
+    tensor_free(mx);
+    tensor_free(t);
+    return ok;
+}
+
 static int test_safetensors_serialization(void) {
     const char* path = "/tmp/test_cml.safetensors";
 
@@ -2157,6 +2177,7 @@ int main(void) {
     TEST(complex_fill);
     TEST(fused_away_input_errors);
     TEST(duplicate_views_share_values);
+    TEST(reductions_propagate_nan);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);
     TEST(safetensors_rejects_malformed);

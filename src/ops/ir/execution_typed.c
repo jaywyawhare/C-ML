@@ -1346,7 +1346,7 @@ static int exec_reduce_like(struct IRNode* node, Tensor* out) {
                 size_t bi     = 0;
                 for (size_t j = 1; j < cnt; j++) {
                     double v = cml_load_f64(a->data, base + j * inner, a->dtype);
-                    if (want_max ? (v > best) : (v < best)) {
+                    if (best == best && (v != v || (want_max ? v > best : v < best))) {
                         best = v;
                         bi   = j;
                     }

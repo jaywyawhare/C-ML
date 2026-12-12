@@ -2170,8 +2170,9 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, int dim, float* 
                 double best = in[base];
                 size_t bi   = 0;
                 for (size_t j = 1; j < count; j++) {
-                    double v   = in[base + j * inner];
-                    int better = (kind == RAX_ARGMAX) ? (v > best) : (v < best);
+                    double v = in[base + j * inner];
+                    int better =
+                        best == best && (v != v || (kind == RAX_ARGMAX ? v > best : v < best));
                     if (better) {
                         best = v;
                         bi   = j;

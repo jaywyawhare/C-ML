@@ -97,26 +97,10 @@ float simd_max_float(const float* data, size_t count) {
     if (!data || count == 0)
         return 0.0f;
     float max_val = data[0];
-    for (size_t i = 1; i < count; i++)
-        if (data[i] > max_val)
+    for (size_t i = 1; i < count && max_val == max_val; i++)
+        if (data[i] != data[i] || data[i] > max_val)
             max_val = data[i];
     return max_val;
-}
-
-/**
- * Minimum element of a contiguous float buffer; returns 0 for NULL/empty input.
- * @param data (const float*)
- * @param count (size_t)
- * @return (float)
- */
-float simd_min_float(const float* data, size_t count) {
-    if (!data || count == 0)
-        return 0.0f;
-    float min_val = data[0];
-    for (size_t i = 1; i < count; i++)
-        if (data[i] < min_val)
-            min_val = data[i];
-    return min_val;
 }
 
 /**
