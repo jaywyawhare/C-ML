@@ -50,6 +50,7 @@ typedef struct CMLAOTModel {
     int* input_ndims;
     int** output_shapes;
     int* output_ndims;
+    DType output_dtype;
     bool weights_bundled;
     char* cache_key;
     size_t cache_key_len;

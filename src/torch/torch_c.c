@@ -1060,13 +1060,20 @@ __attribute__((hot)) Tensor* torch_runtime_forward(TorchRuntimeModule* runtime, 
         return module_forward(runtime->eager_module, input);
 
     case TORCH_RUNTIME_AOT: {
-        if (!runtime->aot_model)
+        CMLAOTModel* m = runtime->aot_model;
+        if (!m || m->num_outputs < 1 || !m->output_shapes || !m->output_ndims) {
+            LOG_ERROR("AOT model exports no output shape");
             return NULL;
-        Tensor* inputs[] = {input};
-        Tensor* outputs[1];
-        if (cml_aot_execute(runtime->aot_model, inputs, 1, outputs, 1) != 0)
+        }
+        Tensor* out       = tensor_create(m->output_dtype, DEVICE_CPU, m->output_ndims[0],
+                                          m->output_shapes[0], false);
+        Tensor* inputs[]  = {input};
+        Tensor* outputs[] = {out};
+        if (!out || cml_aot_execute(m, inputs, 1, outputs, 1) != 0) {
+            tensor_free(out);
             return NULL;
-        return outputs[0];
+        }
+        return out;
     }
 
     case TORCH_RUNTIME_PTE: {

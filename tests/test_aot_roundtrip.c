@@ -1,5 +1,6 @@
 #include "cml.h"
 #include "ops/ir/aot.h"
+#include "torch/torch_c.h"
 #include "ops/ir/gpu/cstyle.h"
 #include "ops/ir/context.h"
 #include "ops/ir/internal.h"
@@ -1138,6 +1139,79 @@ static void test_module_weights(void) {
     remove(so);
 }
 
+/**
+ * out = x + row with x:[2,3], row:[3] broadcast across rows (two graph inputs).
+ * @return (void)
+ */
+static void test_row_broadcast(void) {
+    printf("test_row_broadcast\n");
+    cml_ir_reset_global_context();
+    float xd[6] = {1, 2, 3, 4, 5, 6}, rd[3] = {10, 20, 30};
+    int xs[2] = {2, 3}, rs[1] = {3};
+    Tensor* x   = tensor_from_data(xd, xs, 2, NULL);
+    Tensor* r   = tensor_from_data(rd, rs, 1, NULL);
+    Tensor* out = uop_add(x, r);
+    (void)out;
+    AOTCompileOptions opts = cml_aot_default_options();
+    opts.format            = AOT_FORMAT_SHARED_LIB;
+    const char* so         = "/tmp/cml_aot_test_rowb.so";
+    CMLAOTModel* model =
+        cml_aot_compile(cml_ir_get_or_create_context(), so, &opts) == 0 ? cml_aot_load(so) : NULL;
+    float ob[6]     = {0};
+    Tensor* ot      = tensor_from_data(ob, xs, 2, NULL);
+    Tensor* ins[2]  = {x, r};
+    Tensor* outs[1] = {ot};
+    if (!model || cml_aot_execute(model, ins, 2, outs, 1) != 0) {
+        printf("  FAIL compile/execute\n");
+        tests_run++;
+        if (model)
+            cml_aot_free(model);
+        return;
+    }
+    const float* got = (const float*)ot->data;
+    for (int i = 0; i < 6; i++) {
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "rowb[%d]", i);
+        check_close(lbl, got[i], xd[i] + rd[i % 3]);
+    }
+    cml_aot_free(model);
+}
+
+/**
+ * torch_runtime_forward on a loaded AOT library allocates the exported output shape.
+ * @return (void)
+ */
+static void test_runtime_forward_shape(void) {
+    printf("test_runtime_forward_shape\n");
+    cml_ir_reset_global_context();
+    float xd[6] = {-1, 2, -3, 4, -5, 6};
+    int xs[2]   = {2, 3};
+    Tensor* x   = tensor_from_data(xd, xs, 2, NULL);
+    Tensor* out = uop_relu(x);
+    (void)out;
+    AOTCompileOptions opts = cml_aot_default_options();
+    opts.format            = AOT_FORMAT_SHARED_LIB;
+    const char* so         = "/tmp/cml_aot_test_rt.so";
+    TorchRuntimeModule* rt = cml_aot_compile(cml_ir_get_or_create_context(), so, &opts) == 0
+                                 ? torch_runtime_load_aot(so)
+                                 : NULL;
+    float in2[6]           = {3, -1, 0, -2, 5, -4};
+    Tensor* x2             = tensor_from_data(in2, xs, 2, NULL);
+    Tensor* y              = rt ? torch_runtime_forward(rt, x2) : NULL;
+    if (y && y->ndim == 2 && y->shape[0] == 2 && y->shape[1] == 3) {
+        const float* yd = (const float*)y->data;
+        for (int i = 0; i < 6; i++)
+            check_close("rt", yd[i], in2[i] > 0 ? in2[i] : 0);
+    } else {
+        printf("  FAIL runtime forward shape\n");
+        tests_run++;
+    }
+    tensor_free(y);
+    tensor_free(x2);
+    if (rt)
+        torch_runtime_free(rt);
+}
+
 int main(void) {
 #ifndef CML_HAS_LLVM_BACKEND
     printf("SKIP: AOT compilation needs the LLVM backend (built without it)\n");
@@ -1165,6 +1239,8 @@ int main(void) {
     test_expand_broadcast();
     test_multidim_reduce();
     test_module_weights();
+    test_row_broadcast();
+    test_runtime_forward_shape();
 
     return TEST_SUMMARY();
 }
