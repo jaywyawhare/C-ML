@@ -28,10 +28,10 @@ static int autocast_env_dtype(void) {
     return cached;
 }
 
-static bool g_dtype_resolved = false;
+static _Thread_local bool g_dtype_resolved = false;
 
 /**
- * Latch the env-selected target dtype into the global context once, on first use.
+ * Latch the env-selected target dtype into this thread's context once, on first use.
  * @return (void)
  */
 static void autocast_resolve_dtype(void) {

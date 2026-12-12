@@ -1,8 +1,12 @@
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/wait.h>
 
 #include "cml.h"
 #include "autograd/amp.h"
@@ -203,9 +207,43 @@ static int test_scaler_noop_under_bf16(void) {
     return noop && scales_fp16;
 }
 
+/**
+ * Thread body: report the autocast dtype a fresh thread resolves.
+ * @param out (void*) - DType* result
+ * @return (void*)
+ */
+static void* amp_thread_dtype(void* out) {
+    *(DType*)out = autocast_get_dtype();
+    return NULL;
+}
+
+/**
+ * A thread that never set a dtype resolves CML_AMP_DTYPE even after another thread pinned one.
+ * @return (int)
+ */
+static int test_amp_dtype_per_thread(void) {
+    pid_t pid = fork();
+    if (pid < 0)
+        return 0;
+    if (pid == 0) {
+        setenv("CML_AMP_DTYPE", "bf16", 1);
+        autocast_set_dtype(DTYPE_FLOAT16);
+        DType seen = DTYPE_FLOAT16;
+        pthread_t th;
+        if (pthread_create(&th, NULL, amp_thread_dtype, &seen) != 0)
+            _exit(2);
+        pthread_join(th, NULL);
+        _exit(seen == DTYPE_BFLOAT16 && autocast_get_dtype() == DTYPE_FLOAT16 ? 0 : 1);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
 int main(void) {
     printf("test_amp_bf16\n\n");
 
+    TEST(amp_dtype_per_thread);
     TEST(amp_dtype_api);
     TEST(amp_env_default);
     TEST(bf16_training);
