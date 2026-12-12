@@ -991,6 +991,8 @@ char* cml_wgsl_generate(struct IRNode* node) {
     return NULL;
 }
 
+#define WGSL_MAX_WORKGROUPS 65535
+
 typedef struct {
     uint32_t params[16];
     size_t params_bytes;
@@ -1160,7 +1162,8 @@ int cml_webgpu_execute_graph(CMLWebGPUBackend* backend, CMLGraph_t graph) {
     struct IRNode* node = graph->head;
     while (node) {
         WGSLPlan plan;
-        if (wgsl_plan_node(node, &plan) != 0) {
+        if (wgsl_plan_node(node, &plan) != 0 || plan.workgroups[0] > WGSL_MAX_WORKGROUPS ||
+            plan.workgroups[1] > WGSL_MAX_WORKGROUPS || plan.workgroups[2] > WGSL_MAX_WORKGROUPS) {
             LOG_ERROR("webgpu_execute_graph: unsupported shape/dtype for UOp %d", (int)node->type);
             return -1;
         }
