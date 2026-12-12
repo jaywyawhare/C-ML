@@ -209,7 +209,8 @@ static int test_promote_fnuz(void) {
         return 0;
 
     DType r3 = cml_promote_dtype(DTYPE_FLOAT8_E4M3_FNUZ, DTYPE_FLOAT8_E5M2_FNUZ);
-    if (r3 != DTYPE_FLOAT8_E4M3_FNUZ && r3 != DTYPE_FLOAT8_E5M2_FNUZ)
+    if (r3 != DTYPE_FLOAT16 ||
+        cml_promote_dtype(DTYPE_FLOAT8_E5M2_FNUZ, DTYPE_FLOAT8_E4M3_FNUZ) != r3)
         return 0;
 
     return 1;

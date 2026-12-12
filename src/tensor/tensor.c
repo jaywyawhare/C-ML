@@ -374,44 +374,63 @@ const char* cml_dtype_to_string(DType dtype) {
 }
 
 /**
- * Type-promotion result for a binary op: the higher-ranked of the two dtypes
- * along the bool < uint < int < float hierarchy.
+ * True for the unsigned integer dtypes.
+ * @param d (DType)
+ * @return (bool)
+ */
+static bool dtype_is_unsigned(DType d) {
+    return d == DTYPE_UINT8 || d == DTYPE_UINT16 || d == DTYPE_UINT32 || d == DTYPE_UINT64;
+}
+
+/**
+ * Signed integer dtype of the given byte width.
+ * @param bytes (size_t)
+ * @return (DType)
+ */
+static DType dtype_signed_of_size(size_t bytes) {
+    return bytes <= 1   ? DTYPE_INT8
+           : bytes == 2 ? DTYPE_INT16
+           : bytes == 4 ? DTYPE_INT32
+                        : DTYPE_INT64;
+}
+
+/**
+ * Symmetric binary-op type promotion: the smallest dtype that holds both operands' values,
+ * following PyTorch (fp16 with bf16 gives fp32, uint8 with int8 gives int16).
  * @param dtype1 (DType)
  * @param dtype2 (DType)
  * @return (DType)
  */
 DType cml_promote_dtype(DType dtype1, DType dtype2) {
-    if (dtype1 == dtype2) {
+    if (dtype1 == dtype2 || dtype2 == DTYPE_BOOL)
         return dtype1;
+    if (dtype1 == DTYPE_BOOL)
+        return dtype2;
+
+    bool c1 = cml_dtype_is_complex(dtype1), c2 = cml_dtype_is_complex(dtype2);
+    if (c1 || c2) {
+        bool wide = dtype1 == DTYPE_COMPLEX128 || dtype2 == DTYPE_COMPLEX128 ||
+                    dtype1 == DTYPE_FLOAT64 || dtype2 == DTYPE_FLOAT64;
+        return wide ? DTYPE_COMPLEX128 : DTYPE_COMPLEX64;
     }
 
-    int rank1 = 0, rank2 = 0;
+    bool f1 = cml_dtype_is_float(dtype1), f2 = cml_dtype_is_float(dtype2);
+    if (f1 != f2)
+        return f1 ? dtype1 : dtype2;
+    size_t s1 = cml_dtype_size(dtype1), s2 = cml_dtype_size(dtype2);
+    if (f1) {
+        if (s1 != s2)
+            return s1 > s2 ? dtype1 : dtype2;
+        return s1 == 1 ? DTYPE_FLOAT16 : DTYPE_FLOAT32;
+    }
 
-    static const int dtype_rank[] = {
-        [DTYPE_FLOAT32]          = 9,
-        [DTYPE_FLOAT64]          = 10,
-        [DTYPE_INT32]            = 5,
-        [DTYPE_INT64]            = 7,
-        [DTYPE_BOOL]             = 0,
-        [DTYPE_FLOAT16]          = 8,
-        [DTYPE_BFLOAT16]         = 8,
-        [DTYPE_INT8]             = 2,
-        [DTYPE_UINT8]            = 1,
-        [DTYPE_INT16]            = 3,
-        [DTYPE_UINT16]           = 3,
-        [DTYPE_UINT32]           = 5,
-        [DTYPE_UINT64]           = 6,
-        [DTYPE_FLOAT8_E4M3]      = 8,
-        [DTYPE_FLOAT8_E5M2]      = 8,
-        [DTYPE_FLOAT8_E4M3_FNUZ] = 8,
-        [DTYPE_FLOAT8_E5M2_FNUZ] = 8,
-        [DTYPE_COMPLEX64]        = 11,
-        [DTYPE_COMPLEX128]       = 12,
-    };
-    rank1 = ((unsigned)dtype1 <= DTYPE_COMPLEX128) ? dtype_rank[dtype1] : 0;
-    rank2 = ((unsigned)dtype2 <= DTYPE_COMPLEX128) ? dtype_rank[dtype2] : 0;
-
-    return (rank1 > rank2) ? dtype1 : dtype2;
+    bool u1 = dtype_is_unsigned(dtype1), u2 = dtype_is_unsigned(dtype2);
+    if (u1 == u2)
+        return s1 >= s2 ? dtype1 : dtype2;
+    size_t su = u1 ? s1 : s2, ss = u1 ? s2 : s1;
+    if (ss > su)
+        return u1 ? dtype2 : dtype1;
+    return su >= 8 ? DTYPE_FLOAT64 : dtype_signed_of_size(su * 2);
 }
 
 /**

@@ -1508,6 +1508,24 @@ static int test_dataloader_worker_order(void) {
 }
 
 /**
+ * Dtype promotion is symmetric over every pair and matches PyTorch on mixed cases.
+ * @return int - 1 on pass
+ */
+static int test_promote_dtype_symmetric(void) {
+    for (int a = 0; a <= DTYPE_COMPLEX128; a++)
+        for (int b = 0; b <= DTYPE_COMPLEX128; b++)
+            if (cml_promote_dtype((DType)a, (DType)b) != cml_promote_dtype((DType)b, (DType)a))
+                return 0;
+    return cml_promote_dtype(DTYPE_FLOAT16, DTYPE_BFLOAT16) == DTYPE_FLOAT32 &&
+           cml_promote_dtype(DTYPE_UINT8, DTYPE_INT8) == DTYPE_INT16 &&
+           cml_promote_dtype(DTYPE_UINT16, DTYPE_INT16) == DTYPE_INT32 &&
+           cml_promote_dtype(DTYPE_INT32, DTYPE_FLOAT16) == DTYPE_FLOAT16 &&
+           cml_promote_dtype(DTYPE_COMPLEX64, DTYPE_FLOAT64) == DTYPE_COMPLEX128 &&
+           cml_promote_dtype(DTYPE_BOOL, DTYPE_UINT8) == DTYPE_UINT8 &&
+           cml_promote_dtype(DTYPE_INT64, DTYPE_INT8) == DTYPE_INT64;
+}
+
+/**
  * Unflatten rejects sizes whose product overflows int and a failed execution yields no data.
  * @return int - 1 on pass
  */
@@ -1851,6 +1869,7 @@ int main(void) {
     TEST(wine_labels_zero_based);
     TEST(nifti_header_layout);
     TEST(dataloader_worker_order);
+    TEST(promote_dtype_symmetric);
     TEST(unflatten_overflow_and_failed_exec);
     TEST(large_cache_keeps_capacity);
     TEST(fused_away_input_errors);
