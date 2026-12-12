@@ -88,6 +88,30 @@ static int consumed_inside(const CMLScope* s, const struct Tensor* t) {
 }
 
 /**
+ * True if a node of parent that is not part of s reads tensor t.
+ * @param parent (const CMLScope*)
+ * @param s (const CMLScope*)
+ * @param t (const struct Tensor*)
+ * @return (int)
+ */
+static int consumed_outside(const CMLScope* parent, const CMLScope* s, const struct Tensor* t) {
+    if (!parent)
+        return 0;
+    for (int i = 0; i < parent->num_nodes; i++) {
+        struct IRNode* n = parent->nodes[i];
+        if (!n)
+            continue;
+        int mine = 0;
+        for (int j = 0; j < s->num_nodes && !mine; j++)
+            mine = s->nodes[j] == n;
+        for (int e = 0; !mine && e < n->num_inputs && n->inputs; e++)
+            if (n->inputs[e] == t)
+                return 1;
+    }
+    return 0;
+}
+
+/**
  * Append a placeholder for buffer t, unless one already exists for it.
  * @param s (CMLScope*)
  * @param t (struct Tensor*)
@@ -115,16 +139,15 @@ static int add_placeholder(CMLScope* s, struct Tensor* t, int is_input) {
 }
 
 /**
- * Replace every scope boundary buffer with a define_global placeholder, recursing into children
- * first.
+ * Placeholderize scope; an output is a boundary when nothing inside reads it or a parent node
+ * outside it does.
  * @param scope (CMLScope*)
+ * @param parent (const CMLScope*)
  * @return (int)
  */
-int cml_scope_placeholderize(CMLScope* scope) {
-    if (!scope)
-        return -1;
+static int placeholderize_within(CMLScope* scope, const CMLScope* parent) {
     for (int c = 0; c < scope->num_children; c++)
-        if (cml_scope_placeholderize(scope->children[c]) != 0)
+        if (placeholderize_within(scope->children[c], scope) != 0)
             return -1;
 
     scope->num_placeholders = 0;
@@ -138,11 +161,36 @@ int cml_scope_placeholderize(CMLScope* scope) {
                 if (add_placeholder(scope, in, 1) != 0)
                     return -1;
         }
-        if (n->output && !consumed_inside(scope, n->output))
+        if (n->output &&
+            (!consumed_inside(scope, n->output) || consumed_outside(parent, scope, n->output)))
             if (add_placeholder(scope, n->output, 0) != 0)
                 return -1;
     }
     return 0;
+}
+
+/**
+ * Replace every scope boundary buffer with a define_global placeholder, recursing into children
+ * first.
+ * @param scope (CMLScope*)
+ * @return (int)
+ */
+int cml_scope_placeholderize(CMLScope* scope) {
+    if (!scope)
+        return -1;
+    return placeholderize_within(scope, NULL);
+}
+
+/**
+ * Child scope i, or NULL when out of range.
+ * @param scope (const CMLScope*)
+ * @param i (int)
+ * @return (const CMLScope*)
+ */
+const CMLScope* cml_scope_child(const CMLScope* scope, int i) {
+    if (!scope || i < 0 || i >= scope->num_children)
+        return NULL;
+    return scope->children[i];
 }
 
 /**

@@ -296,6 +296,30 @@ static int test_schedule_unfolded_movement_follows_producer(void) {
     return ok;
 }
 
+static int test_schedule_shared_intermediate_is_output(void) {
+    CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
+    Tensor* a      = make_tensor(4, 4);
+    Tensor* ins[2] = {a, a};
+    cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
+    Tensor* t0     = tensor_from_ir_node(cml_ir_get_tail(g), g);
+    Tensor* neg[1] = {t0};
+    cml_ir_add_uop(g, UOP_NEG, neg, 1, NULL);
+    tensor_from_ir_node(cml_ir_get_tail(g), g);
+    Tensor* mm[2] = {t0, a};
+    cml_ir_add_uop(g, UOP_MATMUL, mm, 2, NULL);
+
+    CMLSchedule* s = cml_schedule_create(g, NULL);
+    int ok         = s && cml_schedule_num_kernels(s) == 2 && s->items[0]->num_ops == 2;
+    int has_t0     = 0;
+    for (int i = 0; ok && i < s->items[0]->num_outputs; i++)
+        has_t0 |= s->items[0]->outputs[i] == t0;
+    ok = ok && has_t0 && s->dep_counts[1] == 1 && s->dependencies[1][0] == 0;
+    cml_schedule_free(s);
+    cml_ir_free(g);
+    tensor_free(a);
+    return ok;
+}
+
 static int test_schedule_print(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
     Tensor* a      = make_tensor(2, 2);
@@ -453,6 +477,7 @@ int main(void) {
     RUN_TEST(test_schedule_fusion_ratio);
     RUN_TEST(test_schedule_no_fusion);
     RUN_TEST(test_schedule_unfolded_movement_follows_producer);
+    RUN_TEST(test_schedule_shared_intermediate_is_output);
     RUN_TEST(test_schedule_print);
     RUN_TEST(test_schedule_to_string);
     RUN_TEST(test_schedule_free_null);

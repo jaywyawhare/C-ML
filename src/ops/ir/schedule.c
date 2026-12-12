@@ -165,17 +165,13 @@ static void sched_item_free(CMLScheduleItem* item) {
  * Compute an item's external inputs and produced outputs (tensors made inside the item are
  * treated as local).
  * @param item (CMLScheduleItem*)
+ * @param sc (const CMLScope*)
  * @return (void)
  */
-static void compute_item_io(CMLScheduleItem* item) {
-    if (!item || item->num_ops == 0)
+static void compute_item_io(CMLScheduleItem* item, const CMLScope* sc) {
+    if (!item || item->num_ops == 0 || !sc)
         return;
 
-    CMLScope* sc = cml_scope_create(item->ops, item->num_ops);
-    if (!sc || cml_scope_placeholderize(sc) != 0) {
-        cml_scope_free(sc);
-        return;
-    }
     int np = cml_scope_num_placeholders(sc);
 
     Tensor** ext_in  = cml_calloc((size_t)(np > 0 ? np : 1), sizeof(Tensor*));
@@ -183,7 +179,6 @@ static void compute_item_io(CMLScheduleItem* item) {
     if (!ext_in || !ext_out) {
         cml_free(ext_in);
         cml_free(ext_out);
-        cml_scope_free(sc);
         return;
     }
     int num_in = 0, num_out = 0;
@@ -196,7 +191,6 @@ static void compute_item_io(CMLScheduleItem* item) {
         else
             ext_out[num_out++] = p->buffer;
     }
-    cml_scope_free(sc);
 
     item->inputs      = ext_in;
     item->num_inputs  = num_in;
@@ -561,10 +555,14 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
         cur = NULL;
     }
 
+    sched->scope_tree = cml_scope_from_schedule(sched);
+
     size_t grand_flops = 0;
     size_t peak_mem    = 0;
+    int child          = 0;
     for (int i = 0; i < sched->num_items; i++) {
-        compute_item_io(sched->items[i]);
+        if (sched->items[i]->num_ops > 0)
+            compute_item_io(sched->items[i], cml_scope_child(sched->scope_tree, child++));
         if (opts->estimate_costs) {
             estimate_item_cost(sched->items[i]);
             grand_flops += sched->items[i]->flops;
@@ -575,8 +573,6 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
     }
 
     build_dependencies(sched);
-
-    sched->scope_tree = cml_scope_from_schedule(sched);
 
     sched->total_ops     = total_ops;
     sched->total_kernels = sched->num_items;

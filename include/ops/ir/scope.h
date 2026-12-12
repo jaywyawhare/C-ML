@@ -50,6 +50,14 @@ int cml_scope_placeholderize(CMLScope* scope);
 int cml_scope_num_placeholders(const CMLScope* scope);
 
 /**
+ * @brief Child scope i, or NULL when out of range.
+ * @param scope const CMLScope*
+ * @param i int
+ * @return const CMLScope*
+ */
+const CMLScope* cml_scope_child(const CMLScope* scope, int i);
+
+/**
  * @brief Access a placeholder by index, or NULL.
  * @param scope const CMLScope*
  * @param i int
