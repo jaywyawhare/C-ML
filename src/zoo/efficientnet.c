@@ -130,13 +130,9 @@ static void add_mbconv(Sequential* model, int in_ch, int out_ch, int expand_rati
         sequential_add(block->features, (Module*)nn_silu());
     }
 
-    Conv2d* dw =
-        nn_conv2d(expanded, expanded, kernel_size, stride, padding, 1, false, dtype, device);
-    if (dw) {
-        dw->groups = expanded;
-        nn_init_kaiming(dw->weight->tensor, 1, kernel_size * kernel_size);
-    }
-    sequential_add(block->features, (Module*)dw);
+    sequential_add(block->features,
+                   (Module*)nn_conv2d_grouped(expanded, expanded, kernel_size, stride, padding, 1,
+                                              expanded, false, dtype, device));
     sequential_add(block->features,
                    (Module*)nn_batchnorm2d(expanded, 1e-5f, 0.1f, true, true, dtype, device));
     sequential_add(block->features, (Module*)nn_silu());

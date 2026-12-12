@@ -3,6 +3,7 @@
 #include <math.h>
 #include "tensor/tensor.h"
 #include "nn.h"
+#include "alloc/cml_allocator.h"
 #include "zoo/zoo.h"
 #include "test_harness.h"
 
@@ -118,12 +119,29 @@ static int test_vit_configs(void) {
     return 1;
 }
 
+/**
+ * Total number of parameter elements in a module tree.
+ * @param m Module* - root module
+ * @return size_t - summed numel
+ */
+static size_t count_parameter_elements(Module* m) {
+    Parameter** p = NULL;
+    int n         = 0;
+    size_t total  = 0;
+    if (module_collect_parameters(m, &p, &n, true) != 0)
+        return 0;
+    for (int i = 0; i < n; i++)
+        total += p[i]->tensor->numel;
+    cml_free(p);
+    return total;
+}
+
 static int test_convnext_tiny(void) {
     ConvNeXtConfig cfg = cml_zoo_convnext_config_tiny();
     Module* m          = cml_zoo_convnext_create(&cfg, 1000, DTYPE_FLOAT32, DEVICE_CPU);
     if (!m)
         return 0;
-    if (module_get_total_parameters(m) <= 0) {
+    if (count_parameter_elements(m) != 28589128) {
         module_free(m);
         return 0;
     }

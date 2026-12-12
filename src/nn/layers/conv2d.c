@@ -38,14 +38,8 @@ static Tensor* conv2d_forward(Module* module, Tensor* input) {
 
     Tensor* weight = weight_param->tensor;
 
-    int in_channels        = input->shape[1];
-    int out_channels       = weight->shape[0];
-    int weight_in_channels = weight->shape[1];
-    if (in_channels != weight_in_channels) {
-        LOG_ERROR("Conv2d: input channels (%d) doesn't match weight in_channels (%d)", in_channels,
-                  weight_in_channels);
-        return NULL;
-    }
+    int in_channels  = input->shape[1];
+    int out_channels = weight->shape[0];
     if (in_channels != conv2d->in_channels || out_channels != conv2d->out_channels) {
         LOG_ERROR("Conv2d: weight dimensions don't match layer configuration");
         return NULL;
@@ -94,34 +88,27 @@ static void conv2d_free(Module* module) {
 }
 
 /**
- * Default weight initializer: Kaiming/He with fan-in over in_channels * kernel area.
- * @param tensor (Tensor*)
- * @param in_channels (int)
- * @param out_channels (int)
- * @param kernel_size (int)
- * @return (void)
- */
-static void kaiming_init(Tensor* tensor, int in_channels, int out_channels, int kernel_size) {
-    (void)out_channels;
-    nn_init_kaiming(tensor, in_channels, kernel_size * kernel_size);
-}
-
-/**
- * Construct a square-kernel Conv2d (groups=1); weight is Kaiming-init, bias (zeros) added when
- * use_bias. Returns NULL on failure.
+ * Construct a square-kernel grouped Conv2d with weight [out, in/groups, k, k], Kaiming-init.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param kernel_size (int)
  * @param stride (int)
  * @param padding (int)
  * @param dilation (int)
+ * @param groups (int)
  * @param use_bias (bool)
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (Conv2d*)
  */
-Conv2d* nn_conv2d(int in_channels, int out_channels, int kernel_size, int stride, int padding,
-                  int dilation, bool use_bias, DType dtype, DeviceType device) {
+Conv2d* nn_conv2d_grouped(int in_channels, int out_channels, int kernel_size, int stride,
+                          int padding, int dilation, int groups, bool use_bias, DType dtype,
+                          DeviceType device) {
+    if (groups < 1 || in_channels % groups != 0 || out_channels % groups != 0) {
+        LOG_ERROR("Conv2d: channels (%d -> %d) not divisible by groups (%d)", in_channels,
+                  out_channels, groups);
+        return NULL;
+    }
     Conv2d* conv2d = cml_malloc(sizeof(Conv2d));
     if (!conv2d)
         return NULL;
@@ -142,8 +129,8 @@ Conv2d* nn_conv2d(int in_channels, int out_channels, int kernel_size, int stride
     conv2d->dilation[0]    = dilation;
     conv2d->dilation[1]    = dilation;
     conv2d->use_bias       = use_bias;
-    conv2d->groups         = 1;
-    int weight_shape[]     = {out_channels, in_channels, kernel_size, kernel_size};
+    conv2d->groups         = groups;
+    int weight_shape[]     = {out_channels, in_channels / groups, kernel_size, kernel_size};
     TensorConfig config =
         (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
     Tensor* weight = tensor_empty(weight_shape, 4, &config);
@@ -151,7 +138,7 @@ Conv2d* nn_conv2d(int in_channels, int out_channels, int kernel_size, int stride
         module_free((Module*)conv2d);
         return NULL;
     }
-    kaiming_init(weight, in_channels, out_channels, kernel_size);
+    nn_init_kaiming(weight, in_channels / groups, kernel_size * kernel_size);
 
     if (module_add_parameter((Module*)conv2d, weight, "weight", true) != 0) {
         tensor_free(weight);
@@ -169,4 +156,23 @@ Conv2d* nn_conv2d(int in_channels, int out_channels, int kernel_size, int stride
     }
 
     return conv2d;
+}
+
+/**
+ * Construct a square-kernel Conv2d with groups=1.
+ * @param in_channels (int)
+ * @param out_channels (int)
+ * @param kernel_size (int)
+ * @param stride (int)
+ * @param padding (int)
+ * @param dilation (int)
+ * @param use_bias (bool)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (Conv2d*)
+ */
+Conv2d* nn_conv2d(int in_channels, int out_channels, int kernel_size, int stride, int padding,
+                  int dilation, bool use_bias, DType dtype, DeviceType device) {
+    return nn_conv2d_grouped(in_channels, out_channels, kernel_size, stride, padding, dilation, 1,
+                             use_bias, dtype, device);
 }

@@ -44,22 +44,6 @@ ConvNeXtConfig cml_zoo_convnext_config_large(void) {
     return cfg;
 }
 
-/**
- * Build a 7x7 depthwise conv (groups == channels) with same-size padding.
- * @param channels (int)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (Conv2d*)
- */
-static Conv2d* depthwise_conv7x7(int channels, DType dtype, DeviceType device) {
-    Conv2d* conv = nn_conv2d(channels, channels, 7, 1, 3, 1, true, dtype, device);
-    if (conv) {
-        conv->groups = channels;
-        nn_init_kaiming(conv->weight->tensor, 1, 7 * 7);
-    }
-    return conv;
-}
-
 typedef struct {
     Module base;
     Conv2d* dwconv;
@@ -139,7 +123,7 @@ static Module* create_convnext_block(int dim, DType dtype, DeviceType device) {
 
     int hidden = dim * 4;
 
-    block->dwconv      = depthwise_conv7x7(dim, dtype, device);
+    block->dwconv      = nn_conv2d_grouped(dim, dim, 7, 1, 3, 1, dim, true, dtype, device);
     block->path        = nn_sequential();
     block->layer_scale = NULL;
     if (!block->dwconv || !block->path) {

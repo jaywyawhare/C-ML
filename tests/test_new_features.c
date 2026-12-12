@@ -1347,6 +1347,41 @@ static int test_grouped_winograd_conv(void) {
 }
 
 /**
+ * Depthwise Conv2d layer holds a [C,1,k,k] weight and convolves each channel alone.
+ * @return int - 1 on pass
+ */
+static int test_depthwise_conv_layer(void) {
+    enum { C = 4, H = 5, W = 5 };
+    float in[C * H * W];
+    for (int i = 0; i < C * H * W; i++)
+        in[i] = (float)((i * 7) % 11) * 0.1f - 0.5f;
+    Conv2d* conv = nn_conv2d_grouped(C, C, 3, 1, 1, 1, C, false, DTYPE_FLOAT32, DEVICE_CPU);
+    int ok = conv && conv->weight->tensor->shape[0] == C && conv->weight->tensor->shape[1] == 1;
+    int ishape[]    = {1, C, H, W};
+    Tensor* x       = tensor_from_data(in, ishape, 4, &cpu_f32);
+    Tensor* y       = ok ? module_forward((Module*)conv, x) : NULL;
+    ok              = ok && y && tensor_ensure_executed(y) == 0 && y->numel == (size_t)C * H * W;
+    const float* wt = ok ? (const float*)tensor_data_ptr(conv->weight->tensor) : NULL;
+    for (int c = 0; ok && c < C; c++)
+        for (int yy = 0; ok && yy < H; yy++)
+            for (int xx = 0; ok && xx < W; xx++) {
+                float acc = 0;
+                for (int ky = 0; ky < 3; ky++)
+                    for (int kx = 0; kx < 3; kx++) {
+                        int iy = yy + ky - 1, ix = xx + kx - 1;
+                        if (iy >= 0 && iy < H && ix >= 0 && ix < W)
+                            acc += in[(c * H + iy) * W + ix] * wt[(c * 3 + ky) * 3 + kx];
+                    }
+                ok = fabsf(((float*)y->data)[(c * H + yy) * W + xx] - acc) < 1e-4f;
+            }
+    tensor_free(y);
+    tensor_free(x);
+    if (conv)
+        module_free((Module*)conv);
+    return ok;
+}
+
+/**
  * Reusing an intermediate that was fused away fails loudly instead of reading zeros.
  * @return int - 1 on pass
  */
@@ -1636,6 +1671,7 @@ int main(void) {
     TEST(writers_respect_view_offset);
     TEST(gather_row_pick_3d);
     TEST(grouped_winograd_conv);
+    TEST(depthwise_conv_layer);
     TEST(fused_away_input_errors);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);
