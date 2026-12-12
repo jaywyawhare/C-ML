@@ -441,6 +441,10 @@ static int binary_i64(UOpType type, int64_t x, int64_t y, int64_t* r) {
             *r = 0;
             return 0;
         }
+        if (y == -1) {
+            *r = (int64_t)(0 - (uint64_t)x);
+            return 0;
+        }
         int64_t q = x / y;
         if ((x % y != 0) && ((x < 0) != (y < 0)))
             q--;
@@ -448,7 +452,7 @@ static int binary_i64(UOpType type, int64_t x, int64_t y, int64_t* r) {
         return 0;
     }
     case UOP_MOD:
-        *r = (y != 0) ? x % y : 0;
+        *r = (y != 0 && y != -1) ? x % y : 0;
         return 0;
     default:
         return -1;
@@ -649,48 +653,54 @@ static void pad_nd_typed(const void* ad, const Tensor* a, const Tensor* out, voi
 }
 
 /**
- * Dtype-generic N-D scatter writing source values into the base tensor at index positions.
+ * Dtype-generic N-D scatter: copy the base, then write src at the same coordinates as each
+ * index element, with the index value replacing the coordinate along `dim`.
  * @param node (struct IRNode*)
  * @param ad (const void*)
  * @param idx_t (const Tensor*)
- * @param src (const void*)
+ * @param src_t (const Tensor*)
  * @param out (const Tensor*)
  * @param od (void*)
  * @param dim (int)
  * @param esz (size_t)
- * @return (void)
+ * @return (int)
  */
-static void scatter_nd_typed(struct IRNode* node, const void* ad, const Tensor* idx_t,
-                             const void* src, const Tensor* out, void* od, int dim, size_t esz) {
+static int scatter_nd_typed(struct IRNode* node, const void* ad, const Tensor* idx_t,
+                            const Tensor* src_t, const Tensor* out, void* od, int dim, size_t esz) {
     int nd = out->ndim;
-    memcpy(od, ad, out->numel * esz);
-    if (nd <= 0 || nd > 8 || dim < 0 || dim >= nd)
-        return;
+    if (nd <= 0 || nd > 8 || dim < 0 || dim >= nd || idx_t->ndim != nd || src_t->ndim != nd)
+        return -1;
+    for (int d = 0; d < nd; d++)
+        if (idx_t->shape[d] > src_t->shape[d] || (d != dim && idx_t->shape[d] > out->shape[d]))
+            return -1;
+    if (od != ad)
+        memcpy(od, ad, out->numel * esz);
 
-    size_t out_str[8];
+    size_t out_str[8], src_str[8];
     strides_nd(out->shape, nd, out_str);
+    strides_nd(src_t->shape, nd, src_str);
+    bool same = src_t->dtype == out->dtype;
 
     for (size_t j = 0; j < idx_t->numel; j++) {
-        size_t rem = j, off = 0;
-        int ok = 1;
-        for (int d = idx_t->ndim - 1; d >= 0; d--) {
+        size_t rem = j, off = 0, soff = 0;
+        for (int d = nd - 1; d >= 0; d--) {
             size_t c = rem % (size_t)idx_t->shape[d];
             rem /= (size_t)idx_t->shape[d];
-            if (d >= nd) {
-                ok = 0;
-                break;
-            }
-            if (d == dim)
-                c = (size_t)(int)num_at(node, 1, j);
-            if (c >= (size_t)out->shape[d]) {
-                ok = 0;
-                break;
+            soff += c * src_str[d];
+            if (d == dim) {
+                double v = num_at(node, 1, j);
+                if (!(v >= 0.0 && v < (double)out->shape[d]))
+                    return -1;
+                c = (size_t)v;
             }
             off += c * out_str[d];
         }
-        if (ok && off < out->numel)
-            ELEM_COPY(od, off, src, j, esz);
+        if (same)
+            ELEM_COPY(od, off, src_t->data, soff, esz);
+        else
+            cml_store_f64(od, off, out->dtype, cml_load_f64(src_t->data, soff, src_t->dtype));
     }
+    return 0;
 }
 
 /**
@@ -932,9 +942,12 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         return 0;
     }
 
-    case UOP_CAT: {
-        CatParams* p = (CatParams*)node->params;
-        int dim      = axis_of(p ? p->dim : 0, out->ndim);
+    case UOP_CAT:
+    case UOP_STACK: {
+        bool stack = node->type == UOP_STACK;
+        int pdim   = stack ? (node->params ? ((StackParams*)node->params)->dim : 0)
+                           : (node->params ? ((CatParams*)node->params)->dim : 0);
+        int dim    = axis_of(pdim, out->ndim);
         if (dim < 0 || node->num_inputs < 1)
             return -1;
 
@@ -948,14 +961,22 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         size_t placed = 0;
         for (int t = 0; t < node->num_inputs; t++) {
             Tensor* s = in_at(node, t);
-            if (!s || !s->data || s->ndim != out->ndim)
+            if (!s || !s->data || s->ndim != out->ndim - (stack ? 1 : 0))
                 return -1;
-            size_t cnt = (size_t)s->shape[dim];
+            size_t cnt = stack ? 1 : (size_t)s->shape[dim];
             if (placed + cnt > out_count)
                 return -1;
-            for (size_t o = 0; o < outer; o++)
-                memcpy((uint8_t*)od + (o * out_count * inner + placed * inner) * esz,
-                       (const uint8_t*)s->data + (o * cnt * inner) * esz, cnt * inner * esz);
+            size_t run = cnt * inner;
+            for (size_t o = 0; o < outer; o++) {
+                size_t dst = (o * out_count + placed) * inner, from = o * run;
+                if (s->dtype == out->dtype)
+                    memcpy((uint8_t*)od + dst * esz, (const uint8_t*)s->data + from * esz,
+                           run * esz);
+                else
+                    for (size_t k = 0; k < run; k++)
+                        cml_store_f64(od, dst + k, out->dtype,
+                                      cml_load_f64(s->data, from + k, s->dtype));
+            }
             placed += cnt;
         }
         return (placed == out_count) ? 0 : -1;
@@ -971,9 +992,8 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             int dim          = p ? p->dim : 0;
             if (dim < 0)
                 dim += out->ndim;
-            scatter_nd_typed(node, ad, idx, src->data, out, od, dim, esz);
+            return scatter_nd_typed(node, ad, idx, src, out, od, dim, esz);
         }
-        return 0;
     }
 
     case UOP_GATHER: {

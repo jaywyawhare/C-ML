@@ -2543,54 +2543,6 @@ static void diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* ou
 }
 
 /**
- * Rank-agnostic scatter: copy `base`, then write src[j] at index[j] along `dim`.
- * @param base (const float*)
- * @param idx (const float*)
- * @param src (const float*)
- * @param idx_t (const Tensor*)
- * @param out_t (const Tensor*)
- * @param dim (int)
- * @param out (float*)
- * @return (void)
- */
-static void scatter_nd_f32(const float* base, const float* idx, const float* src,
-                           const Tensor* idx_t, const Tensor* out_t, int dim, float* out) {
-    int nd = out_t->ndim;
-    if (nd <= 0 || nd > 8 || dim < 0 || dim >= nd)
-        return;
-    memcpy(out, base, out_t->numel * sizeof(float));
-
-    size_t out_str[8];
-    size_t acc = 1;
-    for (int d = nd - 1; d >= 0; d--) {
-        out_str[d] = acc;
-        acc *= (size_t)out_t->shape[d];
-    }
-
-    for (size_t j = 0; j < idx_t->numel; j++) {
-        size_t rem = j, off = 0;
-        int ok = 1;
-        for (int d = idx_t->ndim - 1; d >= 0; d--) {
-            size_t c = rem % (size_t)idx_t->shape[d];
-            rem /= (size_t)idx_t->shape[d];
-            if (d >= nd) {
-                ok = 0;
-                break;
-            }
-            if (d == dim)
-                c = (size_t)(int)idx[j];
-            if (c >= (size_t)out_t->shape[d]) {
-                ok = 0;
-                break;
-            }
-            off += c * out_str[d];
-        }
-        if (ok && off < out_t->numel)
-            out[off] = src[j];
-    }
-}
-
-/**
  * nonzero: one row of `ndim` coordinates per non-zero element, unused rows
  * filled with -1. Returns the number of elements written.
  * @param in (const float*)
@@ -4367,19 +4319,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
     }
 
     case UOP_SCATTER: {
-        if (!in1_data || !in2_data)
+        if (cml_exec_typed(node, out) != 0)
             return -1;
-        ScatterParams* sp = (ScatterParams*)node->params;
-        int sdim          = sp ? sp->dim : 0;
-        float* src_data   = NULL;
-        if (node->num_inputs >= 3 && node->inputs[2])
-            src_data = (float*)node->inputs[2]->data;
-        if (!src_data)
-            return -1;
-
-        if (sdim < 0)
-            sdim += out->ndim;
-        scatter_nd_f32(in1_data, in2_data, src_data, node->inputs[1], out, sdim, out_data);
         break;
     }
 

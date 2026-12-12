@@ -3220,15 +3220,16 @@ static void lower_pm_build_once(void) {
     lower_rule_register(UOP_CELU, decompose_celu);
     lower_rule_register(UOP_SOFTSIGN, decompose_softsign);
     lower_rule_register(UOP_ERFC, decompose_erfc);
-    g_lower_rules[g_lower_by_op[UOP_SIGN]].guard      = lower_guard_no_grad;
-    g_lower_rules[g_lower_by_op[UOP_SIGMOID]].guard   = lower_guard_float_no_grad;
-    g_lower_rules[g_lower_by_op[UOP_AVGPOOL2D]].guard = lower_guard_float;
-    g_lower_rules[g_lower_by_op[UOP_MEAN]].guard      = lower_guard_f32_class;
-    g_lower_rules[g_lower_by_op[UOP_VAR]].guard       = lower_guard_f32_class;
-    g_lower_rules[g_lower_by_op[UOP_STD]].guard       = lower_guard_f32_class;
-    g_lower_rules[g_lower_by_op[UOP_DIV]].guard       = lower_guard_float;
-    g_lower_rules[g_lower_by_op[UOP_IDIV]].guard      = lower_guard_float;
-    g_lower_rules[g_lower_by_op[UOP_MOD]].guard       = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_SIGN]].guard       = lower_guard_no_grad;
+    g_lower_rules[g_lower_by_op[UOP_SIGMOID]].guard    = lower_guard_float_no_grad;
+    g_lower_rules[g_lower_by_op[UOP_AVGPOOL2D]].guard  = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_MEAN]].guard       = lower_guard_f32_class;
+    g_lower_rules[g_lower_by_op[UOP_VAR]].guard        = lower_guard_f32_class;
+    g_lower_rules[g_lower_by_op[UOP_STD]].guard        = lower_guard_f32_class;
+    g_lower_rules[g_lower_by_op[UOP_DIV]].guard        = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_IDIV]].guard       = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_MOD]].guard        = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_MIN_REDUCE]].guard = lower_guard_float;
 }
 
 /**

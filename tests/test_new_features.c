@@ -1737,6 +1737,77 @@ static int test_large_cache_keeps_capacity(void) {
 }
 
 /**
+ * Mixed-dtype cat and stack convert values, and scatter reads src at the index coordinates.
+ * @return int - 1 on pass
+ */
+static int test_cat_stack_scatter_typed(void) {
+    TensorConfig ci = {
+        .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    int s2[] = {2}, s33[] = {3, 3}, s23[] = {2, 3}, s21[] = {2, 1};
+    float fa[2]   = {0.5f, 1.5f};
+    int32_t ia[2] = {7, -3}, ib[2] = {4, 5};
+    Tensor* f         = tensor_from_data(fa, s2, 1, &cpu_f32);
+    Tensor* i         = tensor_from_data(ia, s2, 1, &ci);
+    Tensor* j         = tensor_from_data(ib, s2, 1, &ci);
+    Tensor *cat_in[2] = {f, i}, *stk_in[2] = {i, j};
+    Tensor* c  = tensor_concat(cat_in, 2, 0);
+    Tensor* st = tensor_stack(stk_in, 2, 1);
+    int ok     = c && st && tensor_get_float(c, 2) == 7.0f && tensor_get_float(c, 3) == -3.0f &&
+             tensor_get_float(c, 1) == 1.5f && st->shape[0] == 2 && st->shape[1] == 2 &&
+             tensor_get_float(st, 0) == 7.0f && tensor_get_float(st, 1) == 4.0f &&
+             tensor_get_float(st, 3) == 5.0f;
+    float zeros[9] = {0}, src[6] = {1, 2, 3, 4, 5, 6}, idx[2] = {1, 2};
+    Tensor* base = tensor_from_data(zeros, s33, 2, &cpu_f32);
+    Tensor* sv   = tensor_from_data(src, s23, 2, &cpu_f32);
+    Tensor* iv   = tensor_from_data(idx, s21, 2, &cpu_f32);
+    Tensor* sc   = uop_scatter(base, 0, iv, sv);
+    ok           = ok && sc && tensor_get_float(sc, 3) == 1.0f && tensor_get_float(sc, 6) == 4.0f &&
+         tensor_get_float(sc, 7) == 0.0f;
+    tensor_free(sc);
+    tensor_free(iv);
+    tensor_free(sv);
+    tensor_free(base);
+    tensor_free(st);
+    tensor_free(c);
+    tensor_free(j);
+    tensor_free(i);
+    tensor_free(f);
+    return ok;
+}
+
+/**
+ * Integer min-reduce works on unsigned values and IDIV/MOD by -1 do not trap on INT64_MIN.
+ * @return int - 1 on pass
+ */
+static int test_integer_min_and_idiv_edges(void) {
+    TensorConfig cu = {
+        .dtype = DTYPE_UINT8, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    TensorConfig cl = {
+        .dtype = DTYPE_INT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    int s3[] = {3}, s1[] = {1};
+    uint8_t u[3] = {5, 0, 9};
+    int64_t a[1] = {INT64_MIN}, m1[1] = {-1};
+    ReduceParams all  = {0};
+    Tensor* ut        = tensor_from_data(u, s3, 1, &cu);
+    Tensor* mn        = ut ? uop_min_reduce(ut, &all) : NULL;
+    int ok            = mn && tensor_get_float(mn, 0) == 0.0f;
+    Tensor* at        = tensor_from_data(a, s1, 1, &cl);
+    Tensor* bt        = tensor_from_data(m1, s1, 1, &cl);
+    Tensor* q         = (at && bt) ? uop_idiv(at, bt) : NULL;
+    Tensor* r         = (at && bt) ? uop_mod(at, bt) : NULL;
+    const int64_t* qd = q ? (const int64_t*)tensor_data_ptr(q) : NULL;
+    const int64_t* rd = r ? (const int64_t*)tensor_data_ptr(r) : NULL;
+    ok                = ok && qd && rd && qd[0] == INT64_MIN && rd[0] == 0;
+    tensor_free(r);
+    tensor_free(q);
+    tensor_free(bt);
+    tensor_free(at);
+    tensor_free(mn);
+    tensor_free(ut);
+    return ok;
+}
+
+/**
  * Reusing an intermediate that was fused away fails loudly instead of reading zeros.
  * @return int - 1 on pass
  */
@@ -2040,6 +2111,8 @@ int main(void) {
     TEST(sim_gpu_budget_released);
     TEST(unflatten_overflow_and_failed_exec);
     TEST(large_cache_keeps_capacity);
+    TEST(cat_stack_scatter_typed);
+    TEST(integer_min_and_idiv_edges);
     TEST(fused_away_input_errors);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);

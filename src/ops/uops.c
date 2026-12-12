@@ -3069,8 +3069,12 @@ Tensor* uop_stack(Tensor** tensors, int num_tensors, int dim) {
  * @return (Tensor*)
  */
 Tensor* uop_scatter(Tensor* a, int dim, Tensor* index, Tensor* src) {
-    if (!a || !index || !src || (dim = resolve_axis(dim, a->ndim)) < 0)
+    if (!a || !index || !src || (dim = resolve_axis(dim, a->ndim)) < 0 || index->ndim != a->ndim ||
+        src->ndim != a->ndim)
         return NULL;
+    for (int d = 0; d < a->ndim; d++)
+        if (index->shape[d] > src->shape[d] || (d != dim && index->shape[d] > a->shape[d]))
+            return NULL;
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
