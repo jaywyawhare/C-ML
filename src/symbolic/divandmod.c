@@ -77,7 +77,43 @@ static int64_t mod_pos_i64(int64_t a, int64_t b) {
 }
 
 /**
- * Build a simplified floor-division node, falling back to sym_div.
+ * Floor modulo for a positive divisor as truncating nodes: ((a % b) + b) % b.
+ * @param a (SymExpr*)
+ * @param b (SymExpr*)
+ * @return (SymExpr*)
+ */
+static SymExpr* floor_mod_node(SymExpr* a, SymExpr* b) {
+    SymExpr* t = sym_mod(a, b);
+    SymExpr* u = sym_add(t, b);
+    SymExpr* r = sym_mod(u, b);
+    sym_expr_release(t);
+    sym_expr_release(u);
+    return r;
+}
+
+/**
+ * Floor division for a positive divisor as truncating nodes: (a - floor_mod(a, b)) / b.
+ * @param a (SymExpr*)
+ * @param b (SymExpr*)
+ * @return (SymExpr*)
+ */
+static SymExpr* floor_div_node(SymExpr* a, SymExpr* b) {
+    if (sym_expr_min(a) >= 0)
+        return sym_div(a, b);
+    SymExpr* m    = floor_mod_node(a, b);
+    SymExpr* neg1 = sym_const(-1);
+    SymExpr* nm   = sym_mul(m, neg1);
+    SymExpr* d    = sym_add(a, nm);
+    SymExpr* r    = sym_div(d, b);
+    sym_expr_release(m);
+    sym_expr_release(neg1);
+    sym_expr_release(nm);
+    sym_expr_release(d);
+    return r;
+}
+
+/**
+ * Build a simplified floor-division node; NULL unless b is constant or provably positive.
  * @param a (SymExpr*)
  * @param b (SymExpr*)
  * @return (SymExpr*)
@@ -91,6 +127,8 @@ SymExpr* sym_floordiv(SymExpr* a, SymExpr* b) {
         return NULL;
     if (is_const_any(a, &av) && is_const_any(b, &bv))
         return sym_const(floordiv_i64(av, bv));
+    if (sym_expr_min(b) <= 0)
+        return NULL;
 
     if (is_const(b, 1)) {
         sym_expr_retain(a);
@@ -151,7 +189,7 @@ SymExpr* sym_floordiv(SymExpr* a, SymExpr* b) {
         int64_t inner_b;
         int64_t prod;
         if (is_const_any(a->binop.right, &inner_b) && inner_b > 0 &&
-            !__builtin_mul_overflow(bv, inner_b, &prod)) {
+            sym_expr_min(a->binop.left) >= 0 && !__builtin_mul_overflow(bv, inner_b, &prod)) {
             SymExpr* combined = sym_const(prod);
             SymExpr* result   = sym_floordiv(a->binop.left, combined);
             sym_expr_release(combined);
@@ -159,7 +197,7 @@ SymExpr* sym_floordiv(SymExpr* a, SymExpr* b) {
         }
     }
 
-    return sym_div(a, b);
+    return floor_div_node(a, b);
 }
 
 /**
@@ -215,7 +253,7 @@ SymExpr* sym_ceildiv_const(SymExpr* a, int64_t b) {
 }
 
 /**
- * Build a simplified non-negative modulo node, falling back to sym_mod.
+ * Build a simplified non-negative modulo node; NULL unless b is constant or provably positive.
  * @param a (SymExpr*)
  * @param b (SymExpr*)
  * @return (SymExpr*)
@@ -228,6 +266,8 @@ SymExpr* sym_mod_pos(SymExpr* a, SymExpr* b) {
         return NULL;
     if (is_const_any(a, &av) && is_const_any(b, &bv))
         return sym_const(mod_pos_i64(av, bv));
+    if (sym_expr_min(b) <= 0)
+        return NULL;
 
     if (is_const(b, 1))
         return sym_const(0);
@@ -278,7 +318,7 @@ SymExpr* sym_mod_pos(SymExpr* a, SymExpr* b) {
         }
     }
 
-    return sym_mod(a, b);
+    return sym_expr_min(a) >= 0 ? sym_mod(a, b) : floor_mod_node(a, b);
 }
 
 /**
@@ -415,6 +455,16 @@ static SymExpr* try_divmod_recombine(SymExpr* l, SymExpr* r) {
 }
 
 /**
+ * True when truncating and floor division agree: a >= 0 and b > 0 over all bounds.
+ * @param a (const SymExpr*)
+ * @param b (const SymExpr*)
+ * @return (bool)
+ */
+static bool trunc_is_floor(const SymExpr* a, const SymExpr* b) {
+    return sym_expr_min(a) >= 0 && sym_expr_min(b) > 0;
+}
+
+/**
  * Rebuild an expression bottom-up, routing DIV/MOD through the divisibility-aware builders.
  * @param e (SymExpr*)
  * @return (SymExpr*)
@@ -444,10 +494,10 @@ SymExpr* sym_simplify_divmod(SymExpr* e) {
             rebuilt = sym_mul(sl, sr);
             break;
         case SYM_DIV:
-            rebuilt = sym_floordiv(sl, sr);
+            rebuilt = trunc_is_floor(sl, sr) ? sym_floordiv(sl, sr) : sym_div(sl, sr);
             break;
         case SYM_MOD:
-            rebuilt = sym_mod_pos(sl, sr);
+            rebuilt = trunc_is_floor(sl, sr) ? sym_mod_pos(sl, sr) : sym_mod(sl, sr);
             break;
         case SYM_MIN:
             rebuilt = sym_min_expr(sl, sr);

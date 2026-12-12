@@ -1,4 +1,5 @@
 #include "symbolic/symbolic.h"
+#include "symbolic/divandmod.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -608,6 +609,54 @@ static void test_div_by_zero_returns_null(void) {
     PASS();
 }
 
+static int64_t ref_floor(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    return (a % b != 0 && (a < 0) != (b < 0)) ? q - 1 : q;
+}
+
+static int eval_at(const SymExpr* e, int64_t x, int64_t* out) {
+    const char* names[1] = {"x"};
+    int64_t vals[1]      = {x};
+    return sym_eval(e, names, vals, 1, out);
+}
+
+static void test_divmod_signed_semantics(void) {
+    TEST(divmod_signed_semantics);
+    SymExpr* x  = sym_var("x", -9, 9);
+    SymExpr* c2 = sym_const(2);
+    SymExpr* c3 = sym_const(3);
+    SymExpr* fd = sym_floordiv(x, c3);
+    SymExpr* fm = sym_mod_pos(x, c3);
+    SymExpr* td = sym_div(x, c2);
+    SymExpr* nd = sym_floordiv(td, c2);
+    SymExpr* tm = sym_mod(x, c3);
+    SymExpr* st = sym_simplify_divmod(td);
+    SymExpr* sm = sym_simplify_divmod(tm);
+    ASSERT_TRUE(fd && fm && nd && st && sm);
+    for (int64_t v = -9; v <= 9; v++) {
+        int64_t r;
+        ASSERT_TRUE(eval_at(fd, v, &r) == 0);
+        ASSERT_EQ(r, ref_floor(v, 3));
+        ASSERT_TRUE(eval_at(fm, v, &r) == 0);
+        ASSERT_EQ(r, v - 3 * ref_floor(v, 3));
+        ASSERT_TRUE(eval_at(nd, v, &r) == 0);
+        ASSERT_EQ(r, ref_floor(v / 2, 2));
+        ASSERT_TRUE(eval_at(st, v, &r) == 0);
+        ASSERT_EQ(r, v / 2);
+        ASSERT_TRUE(eval_at(sm, v, &r) == 0);
+        ASSERT_EQ(r, v % 3);
+    }
+    SymExpr* cm2  = sym_const(-2);
+    SymExpr* fd_c = sym_floordiv(c3, cm2);
+    ASSERT_TRUE(fd_c && fd_c->const_val == -2);
+    SymExpr* fd_neg = sym_floordiv(c3, x);
+    ASSERT_TRUE(fd_neg == NULL);
+    SymExpr* nodes[] = {x, c2, c3, cm2, fd, fm, td, nd, tm, st, sm, fd_c};
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++)
+        sym_expr_release(nodes[i]);
+    PASS();
+}
+
 int main(void) {
     printf("\nSymbolic Shapes Tests\n\n");
 
@@ -656,6 +705,7 @@ int main(void) {
 
     test_shape_broadcast_incompatible();
     test_div_by_zero_returns_null();
+    test_divmod_signed_semantics();
 
     return TEST_SUMMARY();
 }
