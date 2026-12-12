@@ -324,7 +324,7 @@ int cml_hcq_pipeline_synchronize(CMLHCQPipeline* pipeline) {
     }
 
     CMLHCQSignal* last = pipeline->stage_signals[pipeline->num_stages - 1];
-    int ret            = cml_hcq_signal_wait_cpu(last, 0);
+    int ret            = cml_hcq_signal_wait_cpu(last, UINT64_MAX);
     if (ret != 0) {
         LOG_ERROR("Pipeline synchronize failed on last stage signal");
         return ret;
