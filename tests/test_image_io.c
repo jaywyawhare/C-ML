@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 #include "alloc/cml_allocator.h"
 #include "core/image_io.h"
 #include "test_harness.h"
@@ -30,9 +31,11 @@ static const unsigned char PNG_EXPECT[] = {10,  20,  30,  40,  50,  60,  70,  80
 
 static int test_inflate_raw(void) {
     size_t n           = 0;
-    unsigned char* out = cml_inflate(RAW_DEFLATE, sizeof RAW_DEFLATE, &n);
+    unsigned char* out = cml_inflate(RAW_DEFLATE, sizeof RAW_DEFLATE, SIZE_MAX, &n);
     int ok             = out && n == sizeof PAYLOAD && memcmp(out, PAYLOAD, n) == 0;
     cml_free(out);
+    size_t m = 0;
+    ok       = ok && cml_inflate(RAW_DEFLATE, sizeof RAW_DEFLATE, sizeof PAYLOAD - 1, &m) == NULL;
     return ok;
 }
 

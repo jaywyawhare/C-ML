@@ -22,6 +22,7 @@ typedef struct {
     unsigned char* out;
     size_t outlen;
     size_t outcap;
+    size_t outmax;
 } Inflater;
 
 typedef struct {
@@ -60,13 +61,17 @@ static int inf_bits(Inflater* s, int need) {
     return val;
 }
 
-/** Append one byte to the output buffer, growing it as needed. Returns 0 on success.
+/** Append one byte to the output buffer, growing it up to outmax. Returns 0 on success.
  * @param s (Inflater*)
  * @param c (unsigned char)
  * @return (int) */
 static int inf_put(Inflater* s, unsigned char c) {
+    if (s->outlen >= s->outmax)
+        return -1;
     if (s->outlen >= s->outcap) {
-        size_t nc           = s->outcap ? s->outcap * 2 : 256;
+        size_t nc = s->outcap ? s->outcap * 2 : 256;
+        if (nc > s->outmax)
+            nc = s->outmax;
         unsigned char* nout = cml_realloc(s->out, nc);
         if (!nout)
             return -1;
@@ -256,16 +261,17 @@ static int inf_dynamic(Inflater* s) {
     return inf_codes(s, &lh, &dh);
 }
 
-/** Inflate a raw DEFLATE stream.
+/** Inflate a raw DEFLATE stream of at most max_out bytes.
  * @param data (const unsigned char*)
  * @param len (size_t)
+ * @param max_out (size_t)
  * @param out_len (size_t*)
  * @return (unsigned char*)
  */
-unsigned char* cml_inflate(const unsigned char* data, size_t len, size_t* out_len) {
+unsigned char* cml_inflate(const unsigned char* data, size_t len, size_t max_out, size_t* out_len) {
     if (!data || !out_len)
         return NULL;
-    Inflater s = {.in = data, .inlen = len};
+    Inflater s = {.in = data, .inlen = len, .outmax = max_out};
     int final  = 0;
     do {
         final     = inf_bit(&s);
@@ -307,18 +313,20 @@ unsigned char* cml_inflate(const unsigned char* data, size_t len, size_t* out_le
     return s.out ? s.out : (unsigned char*)cml_calloc(1, 1);
 }
 
-/** Inflate a zlib stream (RFC 1950 wrapper around DEFLATE).
+/** Inflate a zlib stream (RFC 1950 wrapper around DEFLATE) of at most max_out bytes.
  * @param data (const unsigned char*)
  * @param len (size_t)
+ * @param max_out (size_t)
  * @param out_len (size_t*)
  * @return (unsigned char*)
  */
-unsigned char* cml_zlib_inflate(const unsigned char* data, size_t len, size_t* out_len) {
+unsigned char* cml_zlib_inflate(const unsigned char* data, size_t len, size_t max_out,
+                                size_t* out_len) {
     if (!data || len < 6)
         return NULL;
     if ((data[0] & 0x0f) != 8 || (data[1] & 0x20))
         return NULL;
-    return cml_inflate(data + 2, len - 2 - 4, out_len);
+    return cml_inflate(data + 2, len - 2 - 4, max_out, out_len);
 }
 
 static uint32_t be32(const unsigned char* p) {
@@ -433,11 +441,12 @@ float* cml_image_load_png(const char* path, int* width, int* height, int* channe
     float* out = NULL;
     if (ok && w > 0 && h > 0 && ch > 0 && idat) {
         size_t raw_len     = 0;
-        unsigned char* raw = cml_zlib_inflate(idat, idat_len, &raw_len);
         size_t stride      = (size_t)w * ch;
         size_t raw_need    = 0;
-        if (raw && !__builtin_mul_overflow((size_t)h, stride + 1, &raw_need) &&
-            raw_len >= raw_need) {
+        unsigned char* raw = __builtin_mul_overflow((size_t)h, stride + 1, &raw_need)
+                                 ? NULL
+                                 : cml_zlib_inflate(idat, idat_len, raw_need, &raw_len);
+        if (raw && raw_len == raw_need) {
             unsigned char* img = cml_malloc((size_t)h * stride);
             out                = cml_malloc((size_t)h * stride * sizeof(float));
             if (img && out) {

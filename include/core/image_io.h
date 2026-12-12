@@ -8,24 +8,25 @@ extern "C" {
 #endif
 
 /**
- * Inflate a raw DEFLATE stream (RFC 1951) into a freshly allocated buffer; sets *out_len.
- * Returns the buffer (caller frees with cml_free) or NULL on malformed input.
+ * Inflate a raw DEFLATE stream (RFC 1951); NULL if malformed or longer than max_out bytes.
  * @param data (const unsigned char*)
  * @param len (size_t)
+ * @param max_out (size_t)
  * @param out_len (size_t*)
  * @return (unsigned char*)
  */
-unsigned char* cml_inflate(const unsigned char* data, size_t len, size_t* out_len);
+unsigned char* cml_inflate(const unsigned char* data, size_t len, size_t max_out, size_t* out_len);
 
 /**
- * Inflate a zlib stream (RFC 1950: 2-byte header + DEFLATE + Adler-32) into a freshly
- * allocated buffer; sets *out_len. Returns the buffer (caller frees) or NULL.
+ * Inflate a zlib stream (RFC 1950); NULL if malformed or longer than max_out bytes.
  * @param data (const unsigned char*)
  * @param len (size_t)
+ * @param max_out (size_t)
  * @param out_len (size_t*)
  * @return (unsigned char*)
  */
-unsigned char* cml_zlib_inflate(const unsigned char* data, size_t len, size_t* out_len);
+unsigned char* cml_zlib_inflate(const unsigned char* data, size_t len, size_t max_out,
+                                size_t* out_len);
 
 /**
  * Load an 8-bit non-interlaced, non-palette PNG into a [0,1] HWC float buffer; caller frees with
