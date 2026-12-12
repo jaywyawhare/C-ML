@@ -25,6 +25,7 @@ typedef struct PrefetchQueue {
     int size;
     int front;
     int rear;
+    int next_index;
     pthread_mutex_t mutex;
     pthread_cond_t not_empty;
     pthread_cond_t not_full;
@@ -60,11 +61,12 @@ static PrefetchQueue* prefetch_queue_create(int capacity) {
         return NULL;
     }
 
-    queue->capacity = capacity;
-    queue->size     = 0;
-    queue->front    = 0;
-    queue->rear     = 0;
-    queue->shutdown = false;
+    queue->capacity   = capacity;
+    queue->size       = 0;
+    queue->front      = 0;
+    queue->rear       = 0;
+    queue->next_index = 0;
+    queue->shutdown   = false;
 
     pthread_mutex_init(&queue->mutex, NULL);
     pthread_cond_init(&queue->not_empty, NULL);
@@ -113,19 +115,21 @@ static void prefetch_queue_free(PrefetchQueue* queue) {
 }
 
 /**
- * Block until there is room, then push a batch; returns -1 if shutting down.
+ * Wait for batch_idx's turn and for room, then push it (a NULL batch only passes the turn);
+ * returns -1 if shutting down.
  * @param queue (PrefetchQueue*)
  * @param batch (Batch*)
  * @param batch_idx (int)
  * @return (int)
  */
 static int prefetch_queue_enqueue(PrefetchQueue* queue, Batch* batch, int batch_idx) {
-    if (!queue || !batch)
+    if (!queue)
         return -1;
 
     pthread_mutex_lock(&queue->mutex);
 
-    while (queue->size >= queue->capacity && !queue->shutdown) {
+    while ((batch_idx != queue->next_index || (batch && queue->size >= queue->capacity)) &&
+           !queue->shutdown) {
         pthread_cond_wait(&queue->not_full, &queue->mutex);
     }
 
@@ -134,12 +138,15 @@ static int prefetch_queue_enqueue(PrefetchQueue* queue, Batch* batch, int batch_
         return -1;
     }
 
-    queue->batches[queue->rear]       = batch;
-    queue->batch_indices[queue->rear] = batch_idx;
-    queue->rear                       = (queue->rear + 1) % queue->capacity;
-    queue->size++;
-
-    pthread_cond_signal(&queue->not_empty);
+    if (batch) {
+        queue->batches[queue->rear]       = batch;
+        queue->batch_indices[queue->rear] = batch_idx;
+        queue->rear                       = (queue->rear + 1) % queue->capacity;
+        queue->size++;
+        pthread_cond_signal(&queue->not_empty);
+    }
+    queue->next_index++;
+    pthread_cond_broadcast(&queue->not_full);
     pthread_mutex_unlock(&queue->mutex);
 
     return 0;
@@ -174,7 +181,7 @@ static Batch* prefetch_queue_dequeue(PrefetchQueue* queue, int* batch_idx) {
     queue->front = (queue->front + 1) % queue->capacity;
     queue->size--;
 
-    pthread_cond_signal(&queue->not_full);
+    pthread_cond_broadcast(&queue->not_full);
     pthread_mutex_unlock(&queue->mutex);
 
     return batch;
@@ -249,8 +256,8 @@ static Batch* load_batch_at_index(DataLoader* loader, int batch_idx) {
     return batch;
 }
 /**
- * Worker thread body: pull batch indices off the shared atomic cursor, load
- * each batch, and enqueue it until the epoch's batches are exhausted.
+ * Worker thread body: claim batch indices from the shared cursor, load them in parallel and
+ * enqueue them in index order until the epoch's batches are exhausted.
  * @param arg (void*)
  * @return (void*)
  */
@@ -269,7 +276,7 @@ static void* worker_prefetch_batches(void* arg) {
             }
 
             Batch* batch = load_batch_at_index(loader, batch_idx);
-            if (batch && prefetch_queue_enqueue(queue, batch, batch_idx) != 0)
+            if (prefetch_queue_enqueue(queue, batch, batch_idx) != 0 && batch)
                 batch_free(batch);
         }
         if (atomic_load((_Atomic int*)&loader->prefetch_cursor) >= loader->total_batches) {
@@ -1214,9 +1221,10 @@ static void dataloader_stop_workers(DataLoader* loader) {
         queue->front = (queue->front + 1) % queue->capacity;
         queue->size--;
     }
-    queue->front    = 0;
-    queue->rear     = 0;
-    queue->shutdown = false;
+    queue->front      = 0;
+    queue->rear       = 0;
+    queue->next_index = 0;
+    queue->shutdown   = false;
 }
 
 /**

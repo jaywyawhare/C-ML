@@ -284,7 +284,7 @@ static Dataset* load_iris(void) {
 }
 
 /**
- * Download and parse the UCI Wine dataset (first column is the class label).
+ * Download and parse the UCI Wine dataset; the 1-based first-column label becomes 0-based.
  * Returns NULL on failure.
  * @return (Dataset*)
  */
@@ -299,6 +299,11 @@ static Dataset* load_wine(void) {
     int n = 0, nf = 0, nc = 0;
     if (cml_csv_parse(path, 0, &X, &y, &n, &nf, &nc, NULL) != 0)
         return NULL;
+    for (int i = 0; i < n; i++) {
+        y[i] -= 1.0f;
+        if ((int)y[i] + 1 > nc)
+            nc = (int)y[i] + 1;
+    }
 
     Dataset* ds = dataset_from_arrays(X, y, n, nf, 1);
     if (ds) {

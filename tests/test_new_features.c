@@ -1382,6 +1382,132 @@ static int test_depthwise_conv_layer(void) {
 }
 
 /**
+ * Wine labels load 0-based with three classes.
+ * @return int - 1 on pass
+ */
+static int test_wine_labels_zero_based(void) {
+    char dir[] = "/tmp/cml_wine_XXXXXX";
+    if (!mkdtemp(dir))
+        return 0;
+    char path[64];
+    snprintf(path, sizeof(path), "%s/wine.data", dir);
+    FILE* f = fopen(path, "w");
+    if (!f)
+        return 0;
+    fputs("1,0.5,1.5\n2,0.25,2.5\n3,0.75,3.5\n2,0.1,0.2\n", f);
+    fclose(f);
+    cml_dataset_set_cache_dir(dir);
+    Dataset* ds    = cml_dataset_load("wine");
+    int ok         = ds && ds->num_classes == 3 && ds->num_samples == 4;
+    const float* y = ok ? (const float*)tensor_data_ptr(ds->y) : NULL;
+    ok             = ok && y && y[0] == 0.0f && y[1] == 1.0f && y[2] == 2.0f && y[3] == 1.0f;
+    if (ds)
+        dataset_free(ds);
+    remove(path);
+    rmdir(dir);
+    return ok;
+}
+
+/**
+ * Write a 348-byte NIfTI-1 float32 volume with the given dims, offset and scaling.
+ * @param path const char* - output file
+ * @param dims const short* - nx, ny, nz
+ * @param vox float - vox_offset
+ * @param slope float - scl_slope
+ * @param inter float - scl_inter
+ * @param data const float* - voxels, x fastest
+ * @return int - 0 on success
+ */
+static int write_nifti(const char* path, const short* dims, float vox, float slope, float inter,
+                       const float* data) {
+    unsigned char hdr[352] = {0};
+    int sz                 = 348;
+    short dim[8]           = {3, dims[0], dims[1], dims[2], 1, 1, 1, 1};
+    short dtype = 16, bitpix = 32;
+    memcpy(hdr, &sz, 4);
+    memcpy(hdr + 40, dim, sizeof(dim));
+    memcpy(hdr + 70, &dtype, 2);
+    memcpy(hdr + 72, &bitpix, 2);
+    memcpy(hdr + 108, &vox, 4);
+    memcpy(hdr + 112, &slope, 4);
+    memcpy(hdr + 116, &inter, 4);
+    memcpy(hdr + 344, "n+1", 4);
+    FILE* f = fopen(path, "wb");
+    if (!f)
+        return -1;
+    size_t n = (size_t)dims[0] * dims[1] * dims[2];
+    int ok   = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr) && fwrite(data, 4, n, f) == n;
+    return (fclose(f) == 0 && ok) ? 0 : -1;
+}
+
+/**
+ * KiTS19 NIfTI volumes honor vox_offset and scaling and load as [z, y, x].
+ * @return int - 1 on pass
+ */
+static int test_nifti_header_layout(void) {
+    char root[] = "/tmp/cml_kits_XXXXXX";
+    if (!mkdtemp(root))
+        return 0;
+    char dir[64], img[96], seg[96];
+    snprintf(dir, sizeof(dir), "%s/case_00000", root);
+    snprintf(img, sizeof(img), "%s/imaging.nii", dir);
+    snprintf(seg, sizeof(seg), "%s/segmentation.nii", dir);
+    float vox[24];
+    for (int i = 0; i < 24; i++)
+        vox[i] = (float)i;
+    short dims[3] = {4, 3, 2};
+    int ok        = mkdir(dir, 0700) == 0 && write_nifti(img, dims, 352.0f, 2.0f, 1.0f, vox) == 0 &&
+             write_nifti(seg, dims, 352.0f, 0.0f, 0.0f, vox) == 0;
+    CMLKiTS19Loader* ld = ok ? cml_kits19_open(root) : NULL;
+    Tensor *v = NULL, *g = NULL;
+    ok = ld && cml_kits19_load_case(ld, 0, &v, &g) == 0 && v->ndim == 3 && v->shape[0] == 2 &&
+         v->shape[1] == 3 && v->shape[2] == 4;
+    const float* vd = ok ? (const float*)tensor_data_ptr(v) : NULL;
+    const float* gd = ok ? (const float*)tensor_data_ptr(g) : NULL;
+    for (int i = 0; ok && i < 24; i++)
+        ok = vd[i] == 2.0f * (float)i + 1.0f && gd[i] == (float)i;
+    tensor_free(v);
+    tensor_free(g);
+    if (ld)
+        cml_kits19_free(ld);
+    remove(img);
+    remove(seg);
+    rmdir(dir);
+    rmdir(root);
+    return ok;
+}
+
+/**
+ * Multi-worker dataloader yields batches in index order every epoch.
+ * @return int - 1 on pass
+ */
+static int test_dataloader_worker_order(void) {
+    enum { N = 256, B = 4 };
+    float X[N], y[N];
+    for (int i = 0; i < N; i++) {
+        X[i] = (float)i;
+        y[i] = (float)i;
+    }
+    Dataset* ds    = dataset_from_arrays(X, y, N, 1, 1);
+    DataLoader* dl = ds ? dataloader_create_with_workers(ds, B, false, 4) : NULL;
+    int ok         = dl != NULL;
+    for (int epoch = 0; ok && epoch < 2; epoch++) {
+        if (epoch)
+            ok = dataloader_reset(dl) == 0;
+        for (int b = 0; ok && b < N / B; b++) {
+            Batch* batch = dataloader_next_batch(dl);
+            ok           = batch && batch->batch_index == b &&
+                 ((float*)tensor_data_ptr(batch->X))[0] == (float)(b * B);
+            if (batch)
+                batch_free(batch);
+        }
+    }
+    if (dl)
+        dataloader_free(dl);
+    return ok;
+}
+
+/**
  * Reusing an intermediate that was fused away fails loudly instead of reading zeros.
  * @return int - 1 on pass
  */
@@ -1672,6 +1798,9 @@ int main(void) {
     TEST(gather_row_pick_3d);
     TEST(grouped_winograd_conv);
     TEST(depthwise_conv_layer);
+    TEST(wine_labels_zero_based);
+    TEST(nifti_header_layout);
+    TEST(dataloader_worker_order);
     TEST(fused_away_input_errors);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);

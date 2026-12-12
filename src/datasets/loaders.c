@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <math.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <ctype.h>
@@ -1053,15 +1054,19 @@ typedef struct {
     char pad2[14];
     short datatype;
     short bitpix;
-    char pad3[38];
+    short slice_start;
     float pixdim[8];
     float vox_offset;
-    char pad4[120];
+    float scl_slope;
+    float scl_inter;
+    char pad3[224];
     char magic[4];
 } NIfTI1Header;
 
+_Static_assert(sizeof(NIfTI1Header) == 348, "NIfTI-1 header is 348 bytes");
+
 /**
- * Read a NIfTI-1 volume into a float buffer and report its dims; NULL on bad header or dtype.
+ * Read a NIfTI-1 volume, scaled by scl_slope/scl_inter, with dims in C order (slowest first).
  * @param path (const char*)
  * @param dims_out (int*)
  * @param ndim_out (int*)
@@ -1095,7 +1100,7 @@ static float* nifti_read_volume(const char* path, int* dims_out, int* ndim_out) 
             fclose(f);
             return NULL;
         }
-        dims_out[i - 1] = hdr.dim[i];
+        dims_out[ndim - i] = hdr.dim[i];
         nvox *= (size_t)hdr.dim[i];
     }
     *ndim_out = ndim;
@@ -1164,6 +1169,10 @@ static float* nifti_read_volume(const char* path, int* dims_out, int* ndim_out) 
     }
 
     fclose(f);
+    if (hdr.scl_slope != 0.0f && isfinite(hdr.scl_slope) && isfinite(hdr.scl_inter) &&
+        (hdr.scl_slope != 1.0f || hdr.scl_inter != 0.0f))
+        for (size_t i = 0; i < nvox; i++)
+            data[i] = data[i] * hdr.scl_slope + hdr.scl_inter;
     return data;
 }
 
