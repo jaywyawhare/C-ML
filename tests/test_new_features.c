@@ -1508,6 +1508,29 @@ static int test_dataloader_worker_order(void) {
 }
 
 /**
+ * In-place ops broadcast a column operand per row and reject non-broadcastable shapes.
+ * @return int - 1 on pass
+ */
+static int test_inplace_broadcast(void) {
+    float av[12] = {0}, bv[3] = {1, 2, 3}, cv[6] = {0};
+    int as[] = {3, 4}, bs[] = {3, 1}, cs[] = {3, 2}, ds[] = {2, 3};
+    Tensor* a       = tensor_from_data(av, as, 2, &cpu_f32);
+    Tensor* b       = tensor_from_data(bv, bs, 2, &cpu_f32);
+    Tensor* c       = tensor_from_data(cv, cs, 2, &cpu_f32);
+    Tensor* d       = tensor_from_data(cv, ds, 2, &cpu_f32);
+    int ok          = tensor_add_(a, b) == a;
+    const float* ad = ok ? (const float*)tensor_data_ptr(a) : NULL;
+    for (int i = 0; ok && i < 12; i++)
+        ok = ad[i] == bv[i / 4];
+    ok = ok && tensor_add_(d, c) == NULL;
+    tensor_free(a);
+    tensor_free(b);
+    tensor_free(c);
+    tensor_free(d);
+    return ok;
+}
+
+/**
  * Gradients flow through tensor_reshape and tensor_squeeze.
  * @return int - 1 on pass
  */
@@ -1613,6 +1636,36 @@ static int test_offset_view_fast_paths(void) {
     tensor_free(g);
     tensor_free(v);
     tensor_free(b);
+    return ok;
+}
+
+/**
+ * cml_resample matches scipy.signal.resample's Nyquist handling for same, down and up sizes.
+ * @return int - 1 on pass
+ */
+static int test_resample_nyquist(void) {
+    float x[8] = {1, 2, 3, 4, 5, 6, 7, 8}, alt[8] = {1, -1, 1, -1, 1, -1, 1, -1};
+    float down[] = {2.5f, 3.085786f, 4.5f, 7.914214f};
+    float up[]   = {1.0f, 0.896629f, 2.793204f, 3.0f, 3.525255f, 4.36073f,
+                    5.0f, 5.87132f,  5.974745f, 7.0f, 8.706796f, 5.87132f};
+    int shape[]  = {8};
+    Tensor* tx   = tensor_from_data(x, shape, 1, &cpu_f32);
+    Tensor* ta   = tensor_from_data(alt, shape, 1, &cpu_f32);
+    Tensor* same = cml_resample(ta, 8);
+    Tensor* d    = cml_resample(tx, 4);
+    Tensor* u    = cml_resample(tx, 12);
+    int ok       = same && d && u;
+    for (int i = 0; ok && i < 8; i++)
+        ok = fabsf(((float*)tensor_data_ptr(same))[i] - alt[i]) < 1e-4f;
+    for (int i = 0; ok && i < 4; i++)
+        ok = fabsf(((float*)tensor_data_ptr(d))[i] - down[i]) < 1e-4f;
+    for (int i = 0; ok && i < 12; i++)
+        ok = fabsf(((float*)tensor_data_ptr(u))[i] - up[i]) < 1e-4f;
+    tensor_free(same);
+    tensor_free(d);
+    tensor_free(u);
+    tensor_free(tx);
+    tensor_free(ta);
     return ok;
 }
 
@@ -1977,11 +2030,13 @@ int main(void) {
     TEST(wine_labels_zero_based);
     TEST(nifti_header_layout);
     TEST(dataloader_worker_order);
+    TEST(inplace_broadcast);
     TEST(reshape_keeps_grad);
     TEST(device_tagged_host_buffer_freed);
     TEST(promote_dtype_symmetric);
     TEST(assign_copies_borrowed);
     TEST(offset_view_fast_paths);
+    TEST(resample_nyquist);
     TEST(sim_gpu_budget_released);
     TEST(unflatten_overflow_and_failed_exec);
     TEST(large_cache_keeps_capacity);

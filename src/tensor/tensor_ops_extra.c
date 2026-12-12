@@ -457,6 +457,8 @@ Tensor* tensor_einsum(const char* equation, Tensor** tensors, int num_tensors) {
 
 typedef enum { CML_IP_ADD, CML_IP_SUB, CML_IP_MUL, CML_IP_DIV } CMLInplaceKind;
 
+#define CML_INPLACE_MAX_DIMS 16
+
 /**
  * Shared implementation of the in-place binary ops (see the block above): realize
  * both operands, then apply `k` to `a`'s f32 buffer. Returns `a`, or NULL on error.
@@ -485,8 +487,24 @@ static Tensor* cml_inplace_binary(Tensor* a, Tensor* b, CMLInplaceKind k) {
     const float* bd = dense_f32(b, &btmp);
     if (!bd)
         return NULL;
-    size_t an = a->numel, bn = b->numel;
-    if (bn == an) {
+    size_t an                            = a->numel;
+    size_t bstride[CML_INPLACE_MAX_DIMS] = {0};
+    bool same                            = b->ndim == a->ndim;
+    bool ok                              = b->ndim <= a->ndim && a->ndim <= CML_INPLACE_MAX_DIMS;
+    size_t st                            = 1;
+    for (int d = 1; ok && d <= b->ndim; d++) {
+        int bs = b->shape[b->ndim - d], as = a->shape[a->ndim - d];
+        ok                   = bs == as || bs == 1;
+        same                 = same && bs == as;
+        bstride[a->ndim - d] = bs == 1 ? 0 : st;
+        st *= (size_t)bs;
+    }
+    if (!ok) {
+        LOG_ERROR("in-place: operand does not broadcast to the destination shape");
+        tensor_free(btmp);
+        return NULL;
+    }
+    if (same) {
         switch (k) {
         case CML_IP_ADD:
             simd_add_f32(ad, bd, ad, an);
@@ -501,30 +519,31 @@ static Tensor* cml_inplace_binary(Tensor* a, Tensor* b, CMLInplaceKind k) {
             simd_div_f32(ad, bd, ad, an);
             break;
         }
-    } else if (bn == 1) {
-        float s = bd[0];
+    } else if (b->numel == 1) {
+        float sv = bd[0];
         switch (k) {
         case CML_IP_ADD:
-            simd_add_scalar_f32(ad, s, ad, an);
+            simd_add_scalar_f32(ad, sv, ad, an);
             break;
         case CML_IP_SUB:
-            simd_add_scalar_f32(ad, -s, ad, an);
+            simd_add_scalar_f32(ad, -sv, ad, an);
             break;
         case CML_IP_MUL:
-            simd_mul_scalar_f32(ad, s, ad, an);
+            simd_mul_scalar_f32(ad, sv, ad, an);
             break;
         case CML_IP_DIV:
-            simd_mul_scalar_f32(ad, (s != 0.0f) ? 1.0f / s : 0.0f, ad, an);
+            for (size_t i = 0; i < an; i++)
+                ad[i] /= sv;
             break;
         }
     } else {
-        if (bn == 0 || an % bn != 0) {
-            LOG_ERROR("in-place: incompatible shapes");
-            tensor_free(btmp);
-            return NULL;
-        }
         for (size_t i = 0; i < an; i++) {
-            float bv = bd[i % bn];
+            size_t rem = i, bi = 0;
+            for (int d = a->ndim - 1; d >= 0; d--) {
+                bi += (rem % (size_t)a->shape[d]) * bstride[d];
+                rem /= (size_t)a->shape[d];
+            }
+            float bv = bd[bi];
             switch (k) {
             case CML_IP_ADD:
                 ad[i] += bv;
@@ -1544,12 +1563,10 @@ Tensor* cml_resample(Tensor* x, int num) {
         yd[2 * k]     = rd[2 * k];
         yd[2 * k + 1] = rd[2 * k + 1];
     }
-    if (N % 2 == 0) {
-        int kn = N / 2;
-        if (kn < out_bins) {
-            yd[2 * kn] *= 0.5f;
-            yd[2 * kn + 1] *= 0.5f;
-        }
+    if (N % 2 == 0 && num != n && N / 2 < out_bins) {
+        float f = num < n ? 2.0f : 0.5f;
+        yd[N] *= f;
+        yd[N + 1] *= f;
     }
     Y->is_executed = true;
     tensor_free(R);
