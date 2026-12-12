@@ -164,6 +164,10 @@ static void test_from_blob_null_rejected(void) {
     REQUIRE(torch_from_blob(NULL, shape, 2, &opts) == NULL);
     REQUIRE(torch_has_error());
     torch_clear_error();
+    float blob[4] = {1, 2, 3, 4};
+    Tensor* alias = torch_from_blob(blob, shape, 2, &opts);
+    REQUIRE(alias && tensor_data_ptr(alias) == (void*)blob);
+    tensor_free(alias);
     printf(" PASSED\n");
 }
 

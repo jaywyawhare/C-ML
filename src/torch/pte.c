@@ -635,10 +635,15 @@ CMLPTEModel* torch_pte_load(const char* path) {
         goto fail;
     }
 
-    TorchSelectiveBuildConfig sb = torch_selective_build_none();
-    for (uint32_t i = 0; i < model->meta.num_instructions; i++)
-        torch_selective_build_enable_op(&sb, (UOpType)model->instructions[i].kernel_id);
-    torch_selective_build_apply(&sb);
+    for (uint32_t i = 0; i < model->meta.num_instructions; i++) {
+        const CMLPTEInstruction* ins = &model->instructions[i];
+        if (ins->kind != CML_PTE_INSTR_DELEGATE &&
+            !torch_selective_build_is_op_enabled((UOpType)ins->kernel_id)) {
+            LOG_ERROR("PTE load: %s needs op %d, disabled by the selective build", path,
+                      (int)ins->kernel_id);
+            goto fail;
+        }
+    }
 
     if (pte_materialize_constants(model) != 0)
         goto fail;
@@ -732,6 +737,46 @@ size_t torch_pte_get_required_arena_size(const CMLPTEModel* model) {
 }
 
 /**
+ * Run SUM/MEAN over the single axis that maps the input shape onto the recorded output shape.
+ * @param a (Tensor*)
+ * @param ins (const CMLPTEInstruction*)
+ * @param mean (bool)
+ * @return (Tensor*)
+ */
+static Tensor* pte_exec_reduce(Tensor* a, const CMLPTEInstruction* ins, bool mean) {
+    size_t out_numel = 1;
+    for (int d = 0; d < ins->output_ndim; d++)
+        out_numel *= (size_t)ins->output_shape[d];
+    int dim = -2, keepdim = 0;
+    if (out_numel == 1) {
+        dim     = -1;
+        keepdim = ins->output_ndim == a->ndim;
+    }
+    for (int d = 0; dim == -2 && d < a->ndim; d++) {
+        for (int keep = 0; keep < 2 && dim == -2; keep++) {
+            if (ins->output_ndim != a->ndim - 1 + keep)
+                continue;
+            bool match = true;
+            for (int k = 0, o = 0; match && k < a->ndim; k++) {
+                if (k == d && !keep)
+                    continue;
+                int want = k == d ? 1 : a->shape[k];
+                match    = ins->output_shape[o++] == want;
+            }
+            if (match) {
+                dim     = d;
+                keepdim = keep;
+            }
+        }
+    }
+    if (dim == -2) {
+        LOG_ERROR("PTE execute: reduction output shape is not a single-axis reduce");
+        return NULL;
+    }
+    return mean ? tensor_mean(a, dim, keepdim) : tensor_sum(a, dim, keepdim);
+}
+
+/**
  * Dispatch one PTE instruction: map its UOpType to the matching tensor op for the
  * linear interpreter. Returns NULL for disabled or unsupported ops.
  * @param op (UOpType)
@@ -763,9 +808,9 @@ static Tensor* pte_exec_kernel(UOpType op, Tensor** args, int num_args,
     case UOP_TANH:
         return num_args >= 1 ? tensor_tanh(args[0]) : NULL;
     case UOP_SUM:
-        return num_args >= 1 ? tensor_sum(args[0], -1, false) : NULL;
+        return num_args >= 1 ? pte_exec_reduce(args[0], ins, false) : NULL;
     case UOP_MEAN:
-        return num_args >= 1 ? tensor_mean(args[0], -1, false) : NULL;
+        return num_args >= 1 ? pte_exec_reduce(args[0], ins, true) : NULL;
     case UOP_RESHAPE: {
         if (num_args < 1 || ins->output_ndim <= 0 || ins->output_ndim > CML_PTE_MAX_SHAPE_DIMS)
             return NULL;

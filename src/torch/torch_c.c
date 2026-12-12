@@ -485,7 +485,7 @@ Tensor* torch_from_blob(void* data, int* shape, int ndim, const TorchTensorOptio
     }
     TensorConfig scratch;
     const TensorConfig* cfg = torch_resolve_config(opts, &scratch);
-    Tensor* t               = tensor_from_data(data, shape, ndim, cfg);
+    Tensor* t               = tensor_from_blob(data, shape, ndim, cfg);
     if (t && opts && opts->requires_grad)
         t->requires_grad = true;
     return t;

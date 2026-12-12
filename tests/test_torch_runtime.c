@@ -124,6 +124,7 @@ static void test_pte_roundtrip(void) {
     REQUIRE(rt != NULL);
     REQUIRE(torch_runtime_get_kind(rt) == TORCH_RUNTIME_PTE);
     REQUIRE(torch_runtime_has_memory(rt) || torch_runtime_pte_arena_size(rt) == 0);
+    REQUIRE(torch_selective_build_is_op_enabled(UOP_DIV));
 
     Tensor* out = torch_runtime_forward(rt, sample);
     REQUIRE(out != NULL);
@@ -182,6 +183,37 @@ static void test_pte_export_without_weights(void) {
     printf(" PASSED\n");
 }
 
+static void test_pte_reduction_axis(void) {
+    printf("  test_pte_reduction_axis...");
+    float data[6]               = {1, 2, 3, 4, 5, 6};
+    int shape[]                 = {2, 3};
+    Tensor* x                   = tensor_from_data(data, shape, 2, NULL);
+    CMLPTEInstruction ins       = {0};
+    ins.kind                    = CML_PTE_INSTR_KERNEL;
+    ins.kernel_id               = UOP_SUM;
+    ins.num_args                = 1;
+    ins.arg_indices[0]          = 0;
+    ins.output_ndim             = 1;
+    ins.output_shape[0]         = 2;
+    CMLPTEModel model           = {0};
+    model.meta.num_instructions = 1;
+    model.instructions          = &ins;
+    Tensor* out                 = NULL;
+    REQUIRE(torch_pte_execute(&model, &x, 1, &out, 1) == 0);
+    REQUIRE(out && out->numel == 2);
+    const float* o = (const float*)tensor_data_ptr(out);
+    REQUIRE(o[0] == 6.0f && o[1] == 15.0f);
+    tensor_free(out);
+    ins.kernel_id       = UOP_MEAN;
+    ins.output_shape[0] = 3;
+    REQUIRE(torch_pte_execute(&model, &x, 1, &out, 1) == 0);
+    o = (const float*)tensor_data_ptr(out);
+    REQUIRE(out->numel == 3 && o[0] == 2.5f && o[2] == 4.5f);
+    tensor_free(out);
+    tensor_free(x);
+    printf(" PASSED\n");
+}
+
 int main(void) {
     torch_init();
     printf("Running torch runtime tests:\n");
@@ -192,6 +224,7 @@ int main(void) {
     test_delegate();
     test_pte_roundtrip();
     test_pte_export_without_weights();
+    test_pte_reduction_axis();
 
     torch_cleanup();
     printf("All torch runtime tests passed.\n");
