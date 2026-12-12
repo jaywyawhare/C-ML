@@ -221,3 +221,15 @@ def test_bce_training_converges():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_torch_reductions_use_torch_dim_semantics():
+    from cml.torch import tensor as ct
+
+    x = cml.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    np.testing.assert_allclose(ct.sum(x, -1).numpy(), [6.0, 15.0])
+    np.testing.assert_allclose(ct.mean(x, -2).numpy(), [2.5, 3.5, 4.5])
+    np.testing.assert_allclose(ct.max(x, 1, keepdim=True).numpy(), [[3.0], [6.0]])
+    assert ct.sum(x).numpy().sum() == pytest.approx(21.0)
+    with pytest.raises(IndexError):
+        ct.sum(x, 2)

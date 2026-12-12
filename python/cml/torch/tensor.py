@@ -195,9 +195,13 @@ def softmax(a: Tensor, dim: int = -1) -> Tensor:
 
 def _reduction(c_fn):
     """Build a dim-reduction op bound to native ``c_fn`` (e.g. ``torch_sum``)."""
-    def op(a: Tensor, dim: int = -1, keepdim: bool = False) -> Tensor:
-        """Reduce ``a`` over ``dim`` via the bound native op, optionally keeping the reduced dim."""
-        return _make_tensor(c_fn(a._tensor, dim, keepdim))
+    def op(a: Tensor, dim: Optional[int] = None, keepdim: bool = False) -> Tensor:
+        """Reduce ``a`` over ``dim`` (all dims when None); negative dims count from the end."""
+        if dim is None:
+            return _make_tensor(c_fn(a._tensor, -1, keepdim))
+        if not -a.ndim <= dim < a.ndim:
+            raise IndexError(f"dim {dim} out of range for {a.ndim}-D tensor")
+        return _make_tensor(c_fn(a._tensor, dim % a.ndim, keepdim))
     return op
 
 
