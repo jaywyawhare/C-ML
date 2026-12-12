@@ -1496,6 +1496,7 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     node->saved_for_backward = NULL;
 
     node->is_executed      = false;
+    node->exec_failed      = false;
     node->execution_result = NULL;
 
     node->is_used        = false;
@@ -1785,13 +1786,15 @@ int cml_ir_compute_broadcast_shape(struct IRNode* node) {
 
     for (int d = 0; d < max_ndim; d++) {
         int max_dim = 1;
-        int max_src = 0;
+        int max_src = -1;
         for (int i = 0; i < node->num_inputs; i++) {
             int dim_idx = input_ndims[i] - max_ndim + d;
             if (dim_idx < 0)
                 continue;
             int dim = input_shapes[i][dim_idx];
-            if (dim != 1 && max_dim != 1 && dim != max_dim) {
+            if (dim == 1)
+                continue;
+            if (max_src >= 0 && dim != max_dim) {
                 char sa[128], sb[128];
                 LOG_ERROR(
                     "%s: shapes %s and %s are not broadcastable (dim %d: %d vs %d)", op,
@@ -1802,10 +1805,8 @@ int cml_ir_compute_broadcast_shape(struct IRNode* node) {
                 ir_free_input_shapes(input_shapes, input_ndims, node->num_inputs);
                 return -1;
             }
-            if (dim > max_dim) {
-                max_dim = dim;
-                max_src = i;
-            }
+            max_dim = dim;
+            max_src = i;
         }
         output_shape[d] = max_dim;
     }

@@ -3217,11 +3217,13 @@ Tensor* uop_unflatten(Tensor* a, int dim, int* sizes, int num_sizes) {
     if (dim < 0 || dim >= a->ndim)
         return NULL;
 
-    int product = 1;
+    long long product = 1;
     for (int i = 0; i < num_sizes; i++) {
         if (sizes[i] < 0)
             return NULL;
         product *= sizes[i];
+        if (product > a->shape[dim])
+            return NULL;
     }
     if (product != a->shape[dim])
         return NULL;

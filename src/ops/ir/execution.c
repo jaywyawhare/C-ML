@@ -1482,6 +1482,18 @@ static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, 
     case DTYPE_INT8:
         CML_MATMUL_T(int8_t, int64_t);
         return 0;
+    case DTYPE_UINT8:
+        CML_MATMUL_T(uint8_t, uint64_t);
+        return 0;
+    case DTYPE_UINT16:
+        CML_MATMUL_T(uint16_t, uint64_t);
+        return 0;
+    case DTYPE_UINT32:
+        CML_MATMUL_T(uint32_t, uint64_t);
+        return 0;
+    case DTYPE_UINT64:
+        CML_MATMUL_T(uint64_t, uint64_t);
+        return 0;
     default:
         return -1;
     }
@@ -1609,6 +1621,24 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
         return 0;
     case DTYPE_INT32:
         CML_CONV_T(int32_t, int64_t);
+        return 0;
+    case DTYPE_INT16:
+        CML_CONV_T(int16_t, int64_t);
+        return 0;
+    case DTYPE_INT8:
+        CML_CONV_T(int8_t, int64_t);
+        return 0;
+    case DTYPE_UINT8:
+        CML_CONV_T(uint8_t, uint64_t);
+        return 0;
+    case DTYPE_UINT16:
+        CML_CONV_T(uint16_t, uint64_t);
+        return 0;
+    case DTYPE_UINT32:
+        CML_CONV_T(uint32_t, uint64_t);
+        return 0;
+    case DTYPE_UINT64:
+        CML_CONV_T(uint64_t, uint64_t);
         return 0;
     default:
         return -1;
@@ -3064,7 +3094,13 @@ int cpu_execute_node(struct IRNode* node) {
         return -1;
     }
 
-    if (!out->data && out->numel > 0) {
+    if (out->numel == 0) {
+        node->is_executed = true;
+        out->is_executed  = true;
+        return 0;
+    }
+
+    if (!out->data) {
         size_t size = out->numel * cml_dtype_size(out->dtype);
         out->data   = cml_buffer_cache_alloc(size);
         if (!out->data) {
@@ -6513,6 +6549,40 @@ static bool exec_output_nonfinite(struct IRNode* node, int* first_error) {
 }
 
 /**
+ * Whether any input of `node` comes from a node whose execution failed.
+ * @param node struct IRNode*
+ * @return bool
+ */
+static bool exec_inputs_failed(const struct IRNode* node) {
+    for (int k = 0; k < node->num_inputs && node->inputs; k++) {
+        Tensor* in = node->inputs[k];
+        if (in && in->ir_node && in->ir_node != node && in->ir_node->exec_failed)
+            return true;
+    }
+    return false;
+}
+
+/**
+ * Mark `node` failed so it is not retried and its consumers fail too, logging unless quiet.
+ * @param node struct IRNode*
+ * @param quiet bool - the cause was already reported
+ * @param first_error int* first error slot to fill
+ * @return void
+ */
+static void exec_record_failure(struct IRNode* node, bool quiet, int* first_error) {
+    node->exec_failed = true;
+    node->is_executed = true;
+    if (!quiet) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "execution failed for %s", uop_type_to_string(node->type));
+        LOG_ERROR("%s", msg);
+        CML_ERR(CM_OPERATION_FAILED, msg);
+    }
+    if (*first_error == 0)
+        *first_error = -1;
+}
+
+/**
  * Run lowered steps, reporting the first failing step.
  * @param prog const CMLExecProgram*
  * @return int
@@ -6525,11 +6595,16 @@ static int cml_run_program(const CMLExecProgram* prog) {
         const CMLExecStep* step = &prog->steps[i];
         struct IRNode* node     = step->node;
 
-        if (node->is_executed && node->output && node->output->is_executed)
+        if (node->exec_failed || (node->is_executed && node->output && node->output->is_executed))
             continue;
 
         if (!node->output)
             continue;
+
+        if (exec_inputs_failed(node)) {
+            exec_record_failure(node, true, &first_error);
+            continue;
+        }
 
         const int _flame       = cml_flame_enabled();
         const double _flame_t0 = (_flame || debug >= 2) ? cml_monotonic_ms() : 0.0;
@@ -6574,17 +6649,12 @@ static int cml_run_program(const CMLExecProgram* prog) {
             _rc = cpu_execute_node(node);
             break;
         }
-        if (_rc != 0) {
-            char msg[128];
-            snprintf(msg, sizeof(msg), "execution failed for %s (step %zu)",
-                     uop_type_to_string(node->type), i);
-            LOG_ERROR("%s", msg);
-            CML_ERR(CM_OPERATION_FAILED, msg);
-            if (first_error == 0)
-                first_error = _rc;
-        }
-        if (_rc == 0 && check_nan && exec_output_nonfinite(node, &first_error))
+        if (_rc != 0)
+            exec_record_failure(node, false, &first_error);
+        else if (check_nan && exec_output_nonfinite(node, &first_error)) {
+            exec_record_failure(node, true, &first_error);
             _rc = -1;
+        }
         if (_flame)
             cml_flame_record(node, cml_monotonic_ms() - _flame_t0);
         if (debug >= 2)
@@ -6776,6 +6846,7 @@ void cml_ir_clear_executed(CMLGraph_t ir) {
         if (p->num_inputs <= 0)
             continue;
         p->is_executed = false;
+        p->exec_failed = false;
         if (p->output)
             p->output->is_executed = false;
     }
@@ -7031,21 +7102,15 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
     while (node) {
         if (node->is_used && !node->is_executed && node->output) {
             const double t0 = debug >= 2 ? cml_monotonic_ms() : 0.0;
-            int rc          = cpu_execute_node(node);
+            bool upstream   = exec_inputs_failed(node);
+            int rc          = upstream ? -1 : cpu_execute_node(node);
             bool nonfinite  = rc == 0 && check_nan && exec_output_nonfinite(node, &first_error);
             if (debug >= 2)
                 exec_debug_step(step, node, CML_DISPATCH_CPU, cml_monotonic_ms() - t0,
                                 nonfinite ? -1 : rc);
             step++;
-            if (rc != 0) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "execution failed for %s",
-                         uop_type_to_string(node->type));
-                LOG_ERROR("%s", msg);
-                CML_ERR(CM_OPERATION_FAILED, msg);
-                if (first_error == 0)
-                    first_error = rc;
-            }
+            if (rc != 0 || nonfinite)
+                exec_record_failure(node, upstream || nonfinite, &first_error);
             g_total_nodes_executed++;
         }
         if (node == target_node)

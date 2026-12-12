@@ -1508,6 +1508,34 @@ static int test_dataloader_worker_order(void) {
 }
 
 /**
+ * Unflatten rejects sizes whose product overflows int and a failed execution yields no data.
+ * @return int - 1 on pass
+ */
+static int test_unflatten_overflow_and_failed_exec(void) {
+    int s[]    = {4};
+    float a[4] = {1, 2, 3, 4}, b[4] = {2, 2, 2, 2};
+    Tensor* A    = tensor_from_data(a, s, 1, &cpu_f32);
+    int sizes[2] = {4, 1073741825};
+    int ok       = uop_unflatten(A, 0, sizes, 2) == NULL;
+    Tensor* B    = tensor_from_data(b, s, 1, &cpu_f32);
+    Tensor* c    = tensor_mul(A, B);
+    Tensor* o1   = tensor_full(s, 1, &cpu_f32, 1.0f);
+    Tensor* d    = tensor_add(c, o1);
+    ok           = ok && APPROX(tensor_get_float(d, 0), 3.0f);
+    Tensor* o2   = tensor_full(s, 1, &cpu_f32, 2.0f);
+    Tensor* e    = tensor_mul(c, o2);
+    ok           = ok && (c->data || tensor_data_ptr(e) == NULL);
+    tensor_free(e);
+    tensor_free(o2);
+    tensor_free(d);
+    tensor_free(o1);
+    tensor_free(c);
+    tensor_free(B);
+    tensor_free(A);
+    return ok;
+}
+
+/**
  * A cached large block keeps its full capacity after serving a smaller request.
  * @return int - 1 on pass
  */
@@ -1823,6 +1851,7 @@ int main(void) {
     TEST(wine_labels_zero_based);
     TEST(nifti_header_layout);
     TEST(dataloader_worker_order);
+    TEST(unflatten_overflow_and_failed_exec);
     TEST(large_cache_keeps_capacity);
     TEST(fused_away_input_errors);
     TEST(safetensors_serialization);

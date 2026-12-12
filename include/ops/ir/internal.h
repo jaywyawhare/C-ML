@@ -69,6 +69,7 @@ struct IRNode {
     void* saved_for_backward;
 
     bool is_executed;
+    bool exec_failed;
     bool retire_ready;
     bool grad_released;
     bool grad_inert;

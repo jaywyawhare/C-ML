@@ -151,7 +151,14 @@ static int phase_reductions_inner(void) {
         run(R[i].f(a, &pn));
         tensor_free(a);
         a = mk_empty();
-        run(R[i].f(a, &all));
+        if (R[i].f == uop_max_reduce || R[i].f == uop_min_reduce) {
+            Tensor* r = R[i].f(a, &all);
+            if (r && tensor_data_ptr(r))
+                g_fail++;
+            tensor_free(r);
+        } else {
+            run(R[i].f(a, &all));
+        }
         tensor_free(a);
     }
 

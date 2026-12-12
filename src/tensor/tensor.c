@@ -229,8 +229,13 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
     }
 
     if (!t->is_executed) {
-        int ret = cml_ir_execute_up_to(t->ir_context, t->ir_node);
-        *rc     = ret;
+        int ret          = cml_ir_execute_up_to(t->ir_context, t->ir_node);
+        struct IRNode* m = t->ir_node;
+        if (m && m->exec_failed)
+            ret = -1;
+        else if (ret != 0 && m && m->is_executed && t->data)
+            ret = 0;
+        *rc = ret;
         if (ret == 0) {
             t->is_executed = true;
 
@@ -255,13 +260,7 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
                 }
             }
         } else {
-            LOG_WARNING("IR execution failed, returning zero-initialized data");
-            if (!t->data && t->numel > 0) {
-                size_t size = t->numel * cml_dtype_size(t->dtype);
-                t->data     = cml_calloc(1, size);
-            }
-            t->is_executed = true;
-            return t->data;
+            return NULL;
         }
     }
 
@@ -270,7 +269,7 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
 
 /**
  * Return `t`'s data pointer, forcing lazy execution (and refreshing shape from
- * the IR node) if needed. Allocates zeroed data as a fallback if execution fails.
+ * the IR node) if needed; NULL if execution fails.
  * @param t (Tensor*)
  * @return (void*)
  */
