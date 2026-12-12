@@ -944,7 +944,7 @@ Tensor* tensor_read_file(const char* filepath) {
 }
 
 #define OPTIMIZER_MAGIC "CMLO"
-#define OPTIMIZER_VERSION 1
+#define OPTIMIZER_VERSION 2
 
 typedef enum {
     OPTIMIZER_STATE_NONE    = 0,
@@ -1065,8 +1065,10 @@ int optimizer_save_stream(Optimizer* optimizer, FILE* file) {
             bool complete           = st && kind != OPTIMIZER_STATE_NONE;
             for (int k = 0; complete && k < count; k++)
                 complete = st->buf[k] != NULL;
-            uint8_t state_type = complete ? kind : (uint8_t)OPTIMIZER_STATE_NONE;
-            if (fwrite(&state_type, 1, 1, file) != 1) {
+            uint8_t state_type  = complete ? kind : (uint8_t)OPTIMIZER_STATE_NONE;
+            uint8_t saved_count = (uint8_t)count;
+            if (fwrite(&state_type, 1, 1, file) != 1 ||
+                (complete && fwrite(&saved_count, 1, 1, file) != 1)) {
                 LOG_ERROR("Failed to write state type");
                 return -1;
             }
@@ -1120,14 +1122,12 @@ static Tensor* read_state_tensor(FILE* file, Parameter* param) {
 }
 
 /**
- * Read and discard the tensors that follow a state marker that is not being restored.
+ * Read and discard `count` state tensors that are not being restored.
  * @param file (FILE*)
- * @param state_type (uint8_t)
- * @param amsgrad (bool)
+ * @param count (int)
  * @return (int)
  */
-static int skip_state_payload(FILE* file, uint8_t state_type, bool amsgrad) {
-    int count = state_tensor_count(state_type, amsgrad);
+static int skip_state_payload(FILE* file, int count) {
     if (count < 0)
         return -1;
     for (int k = 0; k < count; k++) {
@@ -1140,7 +1140,7 @@ static int skip_state_payload(FILE* file, uint8_t state_type, bool amsgrad) {
 }
 
 /**
- * Read `count` state tensors for parameter `idx` of `group`, replacing its current state slots.
+ * Read `count` state tensors for parameter `idx` of `group`; slots past `count` are cleared.
  * @param group (ParameterGroup*)
  * @param idx (int)
  * @param count (int)
@@ -1177,7 +1177,7 @@ static int read_param_state(ParameterGroup* group, int idx, int count, const cha
             return -1;
         }
     }
-    for (int k = 0; k < count; k++) {
+    for (int k = 0; k < OPTIM_STATE_MAX_TENSORS; k++) {
         if (st->buf[k])
             tensor_free(st->buf[k]);
         st->buf[k] = loaded[k];
@@ -1213,7 +1213,7 @@ int optimizer_load_stream(Optimizer* optimizer, FILE* file) {
         return -1;
     }
 
-    if (version != OPTIMIZER_VERSION) {
+    if (version != 1 && version != OPTIMIZER_VERSION) {
         LOG_ERROR("Unsupported version: %d (expected %d)", version, OPTIMIZER_VERSION);
         return -1;
     }
@@ -1309,25 +1309,28 @@ int optimizer_load_stream(Optimizer* optimizer, FILE* file) {
                 return -1;
             }
             uint8_t state_type;
+            uint8_t saved_count = 0;
             if (fread(&state_type, 1, 1, file) != 1) {
                 LOG_ERROR("Failed to read state type");
                 return -1;
             }
-            if (param_idx >= 0 && param_idx < group->num_parameters) {
-                if (state_type != OPTIMIZER_STATE_NONE && state_type == kind) {
-                    if (read_param_state(group, param_idx, count, optimizer->name, file) != 0)
-                        return -1;
-                } else if (state_type != OPTIMIZER_STATE_NONE) {
-                    LOG_WARNING("Unknown state type %d for parameter %d, skipping", state_type,
-                                param_idx);
-                    if (skip_state_payload(file, state_type, optimizer->amsgrad) != 0)
-                        return -1;
-                }
-            } else {
-                LOG_WARNING("Invalid parameter index %d, skipping state", param_idx);
-                if (skip_state_payload(file, state_type, optimizer->amsgrad) != 0)
+            int stored = state_tensor_count(state_type, optimizer->amsgrad);
+            if (version >= 2 && state_type != OPTIMIZER_STATE_NONE) {
+                if (fread(&saved_count, 1, 1, file) != 1 || saved_count > OPTIM_STATE_MAX_TENSORS) {
+                    LOG_ERROR("Failed to read state tensor count");
                     return -1;
+                }
+                stored = saved_count;
             }
+            bool restore = param_idx >= 0 && param_idx < group->num_parameters &&
+                           state_type != OPTIMIZER_STATE_NONE && state_type == kind;
+            int take = restore ? (stored < count ? stored : count) : 0;
+            if (!restore && state_type != OPTIMIZER_STATE_NONE)
+                LOG_WARNING("Skipping state type %d for parameter %d", state_type, param_idx);
+            if (restore && read_param_state(group, param_idx, take, optimizer->name, file) != 0)
+                return -1;
+            if (skip_state_payload(file, stored - take) != 0)
+                return -1;
         }
     }
 

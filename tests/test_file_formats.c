@@ -256,6 +256,46 @@ static int test_optimizer_serialization(void) {
     return ok;
 }
 
+static int test_optimizer_amsgrad_checkpoint(void) {
+    Tensor* w[2]         = {tensor_ones((int[]){3}, 1, &cfg), tensor_ones((int[]){2}, 1, &cfg)};
+    Tensor* g[2]         = {tensor_ones((int[]){3}, 1, &cfg), tensor_ones((int[]){2}, 1, &cfg)};
+    static char nm[2][2] = {"a", "b"};
+    Parameter par[2];
+    Parameter* ps[2];
+    for (int i = 0; i < 2; i++) {
+        memset(&par[i], 0, sizeof(par[i]));
+        par[i].tensor        = w[i];
+        par[i].requires_grad = true;
+        par[i].name          = nm[i];
+        ps[i]                = &par[i];
+        w[i]->grad           = g[i];
+    }
+    Optimizer* src = optim_adam(ps, 2, 0.1f, 0.0f, 0.9f, 0.999f, 1e-8f);
+    int ok         = src != NULL;
+    if (ok) {
+        optimizer_set_amsgrad(src, true);
+        optimizer_step(src);
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/ams.bin", TMP_DIR);
+    ok &= ok && optimizer_save(src, path) == 0;
+    Optimizer* dst = ok ? optim_adam(ps, 2, 0.1f, 0.0f, 0.9f, 0.999f, 1e-8f) : NULL;
+    ok &= dst && optimizer_load(dst, path) == 0;
+    ok &= ok && dst->param_groups[0].state && dst->param_groups[0].state[1] &&
+          dst->param_groups[0].state[1]->buf[1] &&
+          dst->param_groups[0].state[1]->buf[1]->numel == 2;
+    if (dst)
+        optimizer_free(dst);
+    if (src)
+        optimizer_free(src);
+    for (int i = 0; i < 2; i++) {
+        w[i]->grad = NULL;
+        tensor_free(g[i]);
+        tensor_free(w[i]);
+    }
+    return ok;
+}
+
 int main(void) {
     setup_dir();
     cml_init();
@@ -265,6 +305,7 @@ int main(void) {
     TEST(dataset_lifecycle);
     TEST(tensor_serialization_roundtrip_and_garbage);
     TEST(optimizer_serialization);
+    TEST(optimizer_amsgrad_checkpoint);
 
     cml_cleanup();
     return TEST_SUMMARY();
