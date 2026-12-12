@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "alloc/cml_allocator.h"
+#include "tensor/dtype_access.h"
 
 /**
  * Copy a protobuf string field into a fixed buffer, truncating and NUL-terminating.
@@ -71,18 +72,6 @@ static DType onnx_dtype_to_cml(int onnx_dtype) {
 }
 
 /**
- * ONNX TensorProto.DataType for @p dtype, or 0 when ONNX has no equivalent.
- * @param dtype (DType)
- * @return (int)
- */
-int cml_onnx_elem_type(DType dtype) {
-    for (size_t i = 0; i < ONNX_DTYPE_COUNT; i++)
-        if (ONNX_DTYPES[i].dtype == dtype)
-            return ONNX_DTYPES[i].onnx;
-    return 0;
-}
-
-/**
  * Free what @p attr's value union owns and zero it, so another field can claim the union.
  * @param attr (CMLONNXAttribute*)
  * @return (void)
@@ -97,6 +86,228 @@ static void clear_attr_value(CMLONNXAttribute* attr) {
     memset(&attr->value, 0, sizeof(attr->value));
 }
 
+/**
+ * Append one TensorProto dim; false once the rank passes 8 or a dim overflows int.
+ * @param dims (int*)
+ * @param ndim (int*)
+ * @param dim (uint64_t)
+ * @return (bool)
+ */
+static bool append_dim(int* dims, int* ndim, uint64_t dim) {
+    if (*ndim >= 8 || dim > INT_MAX)
+        return false;
+    dims[(*ndim)++] = (int)dim;
+    return true;
+}
+
+typedef enum { PBV_NONE, PBV_FLOAT, PBV_INT, PBV_HALF_BITS } PBValueKind;
+
+typedef struct {
+    int64_t* v;
+    size_t n, cap;
+    PBValueKind kind;
+} PBValues;
+
+/**
+ * Append one value (a double's bits for PBV_FLOAT), restarting when the kind changes.
+ * @param pv (PBValues*)
+ * @param kind (PBValueKind)
+ * @param bits (int64_t)
+ * @return (bool)
+ */
+static bool pbv_push(PBValues* pv, PBValueKind kind, int64_t bits) {
+    if (pv->kind != kind) {
+        pv->n    = 0;
+        pv->kind = kind;
+    }
+    if (pv->n == pv->cap) {
+        size_t cap     = pv->cap ? pv->cap * 2 : 16;
+        int64_t* grown = (int64_t*)cml_realloc(pv->v, cap * sizeof(int64_t));
+        if (!grown)
+            return false;
+        pv->v   = grown;
+        pv->cap = cap;
+    }
+    pv->v[pv->n++] = bits;
+    return true;
+}
+
+/**
+ * Read a repeated numeric TensorProto field, packed or one element per field.
+ * @param pv (PBValues*)
+ * @param f (const PBField*)
+ * @param kind (PBValueKind)
+ * @param wire (int)
+ * @return (bool)
+ */
+static bool pbv_read(PBValues* pv, const PBField* f, PBValueKind kind, int wire) {
+    if (f->wire_type == PB_WIRE_LEN) {
+        PBReader sub = pb_reader_sub(f);
+        while (pb_reader_has_data(&sub)) {
+            int64_t bits;
+            if (wire == PB_WIRE_VARINT) {
+                bits = (int64_t)pb_read_varint(&sub);
+            } else {
+                double d =
+                    wire == PB_WIRE_FIXED32 ? (double)pb_read_float(&sub) : pb_read_double(&sub);
+                memcpy(&bits, &d, sizeof(bits));
+            }
+            if (!pbv_push(pv, kind, bits))
+                return false;
+        }
+        return true;
+    }
+    if ((int)f->wire_type != wire)
+        return true;
+    int64_t bits = 0;
+    if (wire == PB_WIRE_VARINT) {
+        bits = (int64_t)f->value.varint;
+    } else {
+        double d;
+        if (wire == PB_WIRE_FIXED32) {
+            float fl;
+            memcpy(&fl, &f->value.fixed32, sizeof(fl));
+            d = fl;
+        } else {
+            memcpy(&d, &f->value.fixed64, sizeof(d));
+        }
+        memcpy(&bits, &d, sizeof(bits));
+    }
+    return pbv_push(pv, kind, bits);
+}
+
+/**
+ * Write collected typed values into a dtype buffer of @p n elements.
+ * @param pv (const PBValues*)
+ * @param buf (void*)
+ * @param n (size_t)
+ * @param dtype (DType)
+ * @return (void)
+ */
+static void pbv_store(const PBValues* pv, void* buf, size_t n, DType dtype) {
+    for (size_t i = 0; i < n; i++) {
+        int64_t bits = pv->v[i];
+        if (pv->kind == PBV_FLOAT) {
+            double d;
+            memcpy(&d, &bits, sizeof(d));
+            cml_store_f64(buf, i, dtype, d);
+        } else if (pv->kind == PBV_HALF_BITS &&
+                   (dtype == DTYPE_FLOAT16 || dtype == DTYPE_BFLOAT16)) {
+            ((uint16_t*)buf)[i] = (uint16_t)bits;
+        } else if (cml_dtype_is_float(dtype)) {
+            cml_store_f64(buf, i, dtype, (double)bits);
+        } else {
+            cml_store_i64(buf, i, dtype, bits);
+        }
+    }
+}
+
+/**
+ * Parse a TensorProto into @p init; -1 when dims or payload are malformed or data is external.
+ * @param rd (PBReader*)
+ * @param init (CMLONNXInitializer*)
+ * @return (int)
+ */
+static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
+    memset(init, 0, sizeof(*init));
+
+    int dims[8];
+    int ndim                = 0;
+    bool malformed          = false;
+    bool external           = false;
+    int onnx_dtype          = 1;
+    const uint8_t* raw_data = NULL;
+    size_t raw_len          = 0;
+    PBValues vals           = {0};
+
+    PBField f;
+    while (pb_read_field(rd, &f)) {
+        switch (f.field_number) {
+        case 1:
+            if (f.wire_type == PB_WIRE_VARINT) {
+                malformed |= !append_dim(dims, &ndim, f.value.varint);
+            } else if (f.wire_type == PB_WIRE_LEN) {
+                PBReader sub = pb_reader_sub(&f);
+                while (pb_reader_has_data(&sub))
+                    malformed |= !append_dim(dims, &ndim, pb_read_varint(&sub));
+            }
+            break;
+        case 2:
+            onnx_dtype = (int)f.value.varint;
+            break;
+        case 4:
+            malformed |= !pbv_read(&vals, &f, PBV_FLOAT, PB_WIRE_FIXED32);
+            break;
+        case 5:
+            malformed |= !pbv_read(&vals, &f, PBV_HALF_BITS, PB_WIRE_VARINT);
+            break;
+        case 7:
+        case 11:
+            malformed |= !pbv_read(&vals, &f, PBV_INT, PB_WIRE_VARINT);
+            break;
+        case 10:
+            malformed |= !pbv_read(&vals, &f, PBV_FLOAT, PB_WIRE_FIXED64);
+            break;
+        case 8:
+            copy_pb_string(init->name, sizeof(init->name), &f);
+            break;
+        case 9:
+            if (f.wire_type == PB_WIRE_LEN) {
+                raw_data = f.value.bytes.data;
+                raw_len  = f.value.bytes.length;
+            }
+            break;
+        case 13:
+            external = true;
+            break;
+        case 14:
+            external |= f.wire_type == PB_WIRE_VARINT && f.value.varint == 1;
+            break;
+        }
+    }
+
+    if (external) {
+        LOG_ERROR("ONNX: tensor '%s' uses external data, which is not supported", init->name);
+        cml_free(vals.v);
+        return -1;
+    }
+    if (ndim == 0) {
+        ndim    = 1;
+        dims[0] = 1;
+    }
+
+    DType dtype      = onnx_dtype_to_cml(onnx_dtype);
+    TensorConfig cfg = {.dtype = dtype, .has_dtype = true};
+
+    size_t numel, nbytes;
+    malformed |= !tensor_numel_checked(dims, ndim, &numel) ||
+                 !tensor_nbytes_checked(numel, dtype, &nbytes) ||
+                 (raw_data && raw_len > 0 && raw_len != nbytes) ||
+                 (!(raw_data && raw_len > 0) && vals.n > 0 && vals.n != numel);
+    if (!malformed) {
+        if (raw_data && raw_len > 0) {
+            init->tensor = tensor_from_data(raw_data, dims, ndim, &cfg);
+        } else if (vals.n > 0) {
+            void* buf = cml_malloc(nbytes ? nbytes : 1);
+            if (buf) {
+                pbv_store(&vals, buf, numel, dtype);
+                init->tensor = tensor_from_data(buf, dims, ndim, &cfg);
+                cml_free(buf);
+            }
+        } else {
+            init->tensor = tensor_zeros(dims, ndim, &cfg);
+        }
+    }
+    cml_free(vals.v);
+    return malformed ? -1 : 0;
+}
+
+/**
+ * Parse an AttributeProto: scalar, string, tensor, floats and ints values.
+ * @param rd (PBReader*)
+ * @param attr (CMLONNXAttribute*)
+ * @return (void)
+ */
 static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
     memset(attr, 0, sizeof(*attr));
 
@@ -136,18 +347,37 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
             }
             break;
 
-        case 7:
+        case 5:
             if (f.wire_type == PB_WIRE_LEN) {
                 clear_attr_value(attr);
-                int count               = (int)(f.value.bytes.length / sizeof(float));
-                attr->value.floats.data = (float*)cml_malloc(sizeof(float) * (size_t)count);
-                if (attr->value.floats.data) {
-                    PBReader sub = pb_reader_sub(&f);
-                    for (int i = 0; i < count; i++) {
-                        attr->value.floats.data[i] = pb_read_float(&sub);
-                    }
-                    attr->value.floats.count = count;
+                PBReader sub = pb_reader_sub(&f);
+                CMLONNXInitializer t;
+                if (parse_tensor_proto(&sub, &t) == 0 && t.tensor) {
+                    attr->value.tensor = t.tensor;
+                    attr->type         = CML_ONNX_ATTR_TENSOR;
                 }
+            }
+            break;
+
+        case 7:
+            if (f.wire_type == PB_WIRE_LEN || f.wire_type == PB_WIRE_FIXED32) {
+                if (attr->type != CML_ONNX_ATTR_FLOATS)
+                    clear_attr_value(attr);
+                PBValues vals = {0};
+                pbv_read(&vals, &f, PBV_FLOAT, PB_WIRE_FIXED32);
+                int cur      = attr->value.floats.count;
+                float* grown = (float*)cml_realloc(attr->value.floats.data,
+                                                   sizeof(float) * (size_t)(cur + (int)vals.n + 1));
+                if (grown) {
+                    for (size_t k = 0; k < vals.n; k++) {
+                        double d;
+                        memcpy(&d, &vals.v[k], sizeof(d));
+                        grown[cur + (int)k] = (float)d;
+                    }
+                    attr->value.floats.data  = grown;
+                    attr->value.floats.count = cur + (int)vals.n;
+                }
+                cml_free(vals.v);
                 attr->type = CML_ONNX_ATTR_FLOATS;
             }
             break;
@@ -188,6 +418,12 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
     }
 }
 
+/**
+ * Parse a NodeProto's inputs, outputs, name, op type and attributes; -1 past capacity.
+ * @param rd (PBReader*)
+ * @param node (CMLONNXNode*)
+ * @return (int)
+ */
 static int parse_node(PBReader* rd, CMLONNXNode* node) {
     memset(node, 0, sizeof(*node));
     int rc = 0;
@@ -236,136 +472,15 @@ static int parse_node(PBReader* rd, CMLONNXNode* node) {
 }
 
 /**
- * Append one TensorProto dim; false once the rank passes 8 or a dim overflows int.
- * @param dims (int*)
- * @param ndim (int*)
- * @param dim (uint64_t)
- * @return (bool)
- */
-static bool append_dim(int* dims, int* ndim, uint64_t dim) {
-    if (*ndim >= 8 || dim > INT_MAX)
-        return false;
-    dims[(*ndim)++] = (int)dim;
-    return true;
-}
-
-/**
- * Parse a TensorProto into @p init; returns -1 when its dims or payload size are malformed.
- * @param rd (PBReader*)
- * @param init (CMLONNXInitializer*)
+ * ONNX TensorProto.DataType for @p dtype, or 0 when ONNX has no equivalent.
+ * @param dtype (DType)
  * @return (int)
  */
-static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
-    memset(init, 0, sizeof(*init));
-
-    int dims[8];
-    int ndim                = 0;
-    bool malformed          = false;
-    int onnx_dtype          = 1;
-    const uint8_t* raw_data = NULL;
-    size_t raw_len          = 0;
-    float* float_data       = NULL;
-    size_t float_count      = 0;
-    int64_t* i64_data       = NULL;
-    size_t i64_count        = 0;
-
-    PBField f;
-    while (pb_read_field(rd, &f)) {
-        switch (f.field_number) {
-        case 1:
-            if (f.wire_type == PB_WIRE_VARINT) {
-                malformed |= !append_dim(dims, &ndim, f.value.varint);
-            } else if (f.wire_type == PB_WIRE_LEN) {
-                PBReader sub = pb_reader_sub(&f);
-                while (pb_reader_has_data(&sub))
-                    malformed |= !append_dim(dims, &ndim, pb_read_varint(&sub));
-            }
-            break;
-
-        case 2:
-            onnx_dtype = (int)f.value.varint;
-            break;
-
-        case 4:
-            if (f.wire_type == PB_WIRE_LEN) {
-                cml_free(float_data);
-                float_count = f.value.bytes.length / sizeof(float);
-                float_data  = (float*)cml_malloc(sizeof(float) * (float_count ? float_count : 1));
-                if (float_data) {
-                    PBReader sub = pb_reader_sub(&f);
-                    for (size_t i = 0; i < float_count; i++)
-                        float_data[i] = pb_read_float(&sub);
-                } else {
-                    float_count = 0;
-                }
-            }
-            break;
-
-        case 9:
-            if (f.wire_type == PB_WIRE_LEN) {
-                raw_data = f.value.bytes.data;
-                raw_len  = f.value.bytes.length;
-            }
-            break;
-
-        case 7:
-            if (f.wire_type == PB_WIRE_LEN) {
-                PBReader sub = pb_reader_sub(&f);
-                size_t count = 0;
-                while (pb_reader_has_data(&sub)) {
-                    pb_read_varint(&sub);
-                    count++;
-                }
-                sub = pb_reader_sub(&f);
-                cml_free(i64_data);
-                i64_count = 0;
-                i64_data  = (int64_t*)cml_malloc(sizeof(int64_t) * (count ? count : 1));
-                if (i64_data) {
-                    for (size_t i = 0; i < count; i++)
-                        i64_data[i] = (int64_t)pb_read_varint(&sub);
-                    i64_count = count;
-                }
-            }
-            break;
-
-        case 8:
-            copy_pb_string(init->name, sizeof(init->name), &f);
-            break;
-        }
-    }
-
-    if (ndim == 0) {
-        ndim    = 1;
-        dims[0] = 1;
-    }
-
-    DType dtype      = onnx_dtype_to_cml(onnx_dtype);
-    TensorConfig cfg = {.dtype = dtype, .has_dtype = true};
-
-    const void* payload = NULL;
-    size_t payload_len  = 0;
-    if (raw_data && raw_len > 0) {
-        payload     = raw_data;
-        payload_len = raw_len;
-    } else if (i64_data && i64_count > 0) {
-        payload     = i64_data;
-        payload_len = i64_count * sizeof(int64_t);
-    } else if (float_data && float_count > 0) {
-        payload     = float_data;
-        payload_len = float_count * sizeof(float);
-    }
-
-    size_t numel, nbytes;
-    malformed |= !tensor_numel_checked(dims, ndim, &numel) ||
-                 !tensor_nbytes_checked(numel, dtype, &nbytes) ||
-                 (payload && payload_len != nbytes);
-    if (!malformed)
-        init->tensor =
-            payload ? tensor_from_data(payload, dims, ndim, &cfg) : tensor_zeros(dims, ndim, &cfg);
-
-    cml_free(float_data);
-    cml_free(i64_data);
-    return malformed ? -1 : 0;
+int cml_onnx_elem_type(DType dtype) {
+    for (size_t i = 0; i < ONNX_DTYPE_COUNT; i++)
+        if (ONNX_DTYPES[i].dtype == dtype)
+            return ONNX_DTYPES[i].onnx;
+    return 0;
 }
 
 static void parse_tensor_shape_dim(PBReader* rd, int* dim_out) {

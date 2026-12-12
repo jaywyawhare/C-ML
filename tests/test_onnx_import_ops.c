@@ -1263,6 +1263,96 @@ static void test_bool_initializer_and_attr_reuse(void) {
     cml_onnx_free(model);
 }
 
+static void test_typed_initializer_fields(void) {
+    printf("Test: TensorProto int32/double/unpacked/fp16/external\n");
+    int64_t d3[1] = {3}, d2[1] = {2}, d1[1] = {1};
+    Buf tmp = {.n = 0}, i32 = {.n = 0}, f64 = {.n = 0}, unp = {.n = 0}, h16 = {.n = 0};
+    bw_packed_i64(&tmp, d3, 1);
+    bw_len(&i32, 1, tmp.d, tmp.n);
+    bw_uv(&i32, 2, 6);
+    int64_t iv[3] = {1, -2, 3};
+    tmp.n         = 0;
+    bw_packed_i64(&tmp, iv, 3);
+    bw_len(&i32, 5, tmp.d, tmp.n);
+    bw_str(&i32, 8, "I");
+    tmp.n = 0;
+    bw_packed_i64(&tmp, d2, 1);
+    bw_len(&f64, 1, tmp.d, tmp.n);
+    bw_uv(&f64, 2, 11);
+    double dv[2] = {0.5, -4.25};
+    bw_len(&f64, 10, dv, sizeof(dv));
+    bw_str(&f64, 8, "D");
+    bw_len(&unp, 1, tmp.d, tmp.n);
+    bw_uv(&unp, 2, 1);
+    bw_f32(&unp, 4, 7.0f);
+    bw_f32(&unp, 4, -1.5f);
+    bw_str(&unp, 8, "U");
+    tmp.n = 0;
+    bw_packed_i64(&tmp, d1, 1);
+    bw_len(&h16, 1, tmp.d, tmp.n);
+    bw_uv(&h16, 2, 10);
+    bw_uv(&h16, 5, 0x3C00);
+    bw_str(&h16, 8, "H");
+    Buf inits[4]       = {i32, f64, unp, h16};
+    const char* outs[] = {"I"};
+    Buf mm             = make_model(NULL, 0, inits, 4, outs, 1);
+    CMLONNXModel* m    = cml_onnx_load_buffer(mm.d, mm.n);
+    CHECK("typed inits: load", m != NULL);
+    bool ok = m && m->graph.num_initializers == 4;
+    for (int i = 0; ok && i < 4; i++) {
+        Tensor* t = m->graph.initializers[i].tensor;
+        ok        = t && tensor_ensure_executed(t) == 0;
+    }
+    if (ok) {
+        const int32_t* a  = (const int32_t*)tensor_data_ptr(m->graph.initializers[0].tensor);
+        const double* b   = (const double*)tensor_data_ptr(m->graph.initializers[1].tensor);
+        const float* c    = (const float*)tensor_data_ptr(m->graph.initializers[2].tensor);
+        const uint16_t* h = (const uint16_t*)tensor_data_ptr(m->graph.initializers[3].tensor);
+        CHECK("typed inits: int32_data", a[0] == 1 && a[1] == -2 && a[2] == 3);
+        CHECK("typed inits: double_data", b[0] == 0.5 && b[1] == -4.25);
+        CHECK("typed inits: unpacked float_data", c[0] == 7.0f && c[1] == -1.5f);
+        CHECK("typed inits: fp16 bits", h[0] == 0x3C00);
+    } else {
+        CHECK("typed inits: tensors", false);
+    }
+    if (m)
+        cml_onnx_free(m);
+
+    Buf ext = {.n = 0};
+    tmp.n   = 0;
+    bw_packed_i64(&tmp, d1, 1);
+    bw_len(&ext, 1, tmp.d, tmp.n);
+    bw_uv(&ext, 2, 1);
+    bw_str(&ext, 8, "E");
+    bw_uv(&ext, 14, 1);
+    Buf mm2          = make_model(NULL, 0, &ext, 1, outs, 1);
+    CMLONNXModel* m2 = cml_onnx_load_buffer(mm2.d, mm2.n);
+    CHECK("external data rejected", m2 == NULL);
+    if (m2)
+        cml_onnx_free(m2);
+    cml_reset_ir_context();
+}
+
+static void test_constant_tensor_attr(void) {
+    printf("Test: Constant value tensor attribute\n");
+    int64_t d2[1] = {2};
+    float cv[2]   = {10.0f, 20.0f};
+    Buf t         = init_f32("", d2, 1, cv, 2);
+    Buf attr      = {.n = 0};
+    bw_str(&attr, 1, "value");
+    bw_len(&attr, 5, t.d, t.n);
+    const char* cout[] = {"C"};
+    const char* ains[] = {"X", "C"};
+    const char* outs[] = {"Y"};
+    Buf nodes[2]       = {make_node("Constant", NULL, 0, cout, 1, &attr, 1),
+                          make_node("Add", ains, 2, outs, 1, NULL, 0)};
+    float xd[2]        = {1.0f, 2.0f};
+    RunResult rr       = run_model(nodes, 2, NULL, 0, d2, 1, xd, outs, 1);
+    float ref[2]       = {11.0f, 22.0f};
+    CHECK("constant tensor: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 2));
+    FREE_MODEL(rr);
+}
+
 int main(void) {
     printf("=== ONNX Import Op Coverage Tests ===\n\n");
 
@@ -1292,6 +1382,8 @@ int main(void) {
     test_unsupported_op_rejected();
     test_malformed_model_rejected();
     test_bool_initializer_and_attr_reuse();
+    test_typed_initializer_fields();
+    test_constant_tensor_attr();
 
     return TEST_SUMMARY();
 }

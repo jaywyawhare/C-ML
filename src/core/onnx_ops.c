@@ -2549,6 +2549,63 @@ static onnx_op_fn find_op_handler(const char* op_type) {
 }
 
 /**
+ * True if @p t belongs to the model (initializer or attribute) or the caller (graph input).
+ * @param g (const CMLONNXGraph*)
+ * @param t (const Tensor*)
+ * @param inputs (Tensor**)
+ * @param num_inputs (int)
+ * @return (bool)
+ */
+static bool onnx_tensor_is_borrowed(const CMLONNXGraph* g, const Tensor* t, Tensor** inputs,
+                                    int num_inputs) {
+    for (int i = 0; i < num_inputs; i++)
+        if (inputs[i] == t)
+            return true;
+    for (int i = 0; i < g->num_initializers; i++)
+        if (g->initializers[i].tensor == t)
+            return true;
+    for (int i = 0; i < g->num_nodes; i++)
+        for (int a = 0; a < g->nodes[i].num_attrs; a++)
+            if (g->nodes[i].attrs[a].type == CML_ONNX_ATTR_TENSOR &&
+                g->nodes[i].attrs[a].value.tensor == t)
+                return true;
+    return false;
+}
+
+/**
+ * Free node results that are not outputs, not borrowed and share no storage with an output.
+ * @param g (const CMLONNXGraph*)
+ * @param produced (Tensor**)
+ * @param n (int)
+ * @param inputs (Tensor**)
+ * @param num_inputs (int)
+ * @param outputs (Tensor**)
+ * @param num_outputs (int)
+ * @return (void)
+ */
+static void onnx_free_intermediates(const CMLONNXGraph* g, Tensor** produced, int n,
+                                    Tensor** inputs, int num_inputs, Tensor** outputs,
+                                    int num_outputs) {
+    for (int i = 0; i < n; i++) {
+        Tensor* t = produced[i];
+        if (!t || onnx_tensor_is_borrowed(g, t, inputs, num_inputs))
+            continue;
+        bool keep = false;
+        for (int j = 0; !keep && j < i; j++)
+            keep = produced[j] == t;
+        const char* lo = (const char*)t->data;
+        const char* hi = lo ? lo + t->numel * cml_dtype_size(t->dtype) : NULL;
+        for (int o = 0; !keep && o < num_outputs; o++) {
+            Tensor* out = outputs[o];
+            keep        = out == t ||
+                   (lo && out && (const char*)out->data >= lo && (const char*)out->data < hi);
+        }
+        if (!keep)
+            tensor_free(t);
+    }
+}
+
+/**
  * Execute a loaded model: seed the tensor map with initializers and inputs, run each
  * node in order, then collect graph outputs. Returns 0, or a negative code on error.
  * @param model (CMLONNXModel*)
@@ -2566,8 +2623,14 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
     CMLONNXGraph* g = &model->graph;
 
     TensorMap* map = (TensorMap*)cml_calloc(1, sizeof(TensorMap));
-    if (!map)
+    Tensor** produced =
+        (Tensor**)cml_calloc((size_t)(g->num_nodes ? g->num_nodes : 1), sizeof(Tensor*));
+    int rc = 0;
+    if (!map || !produced) {
+        cml_free(map);
+        cml_free(produced);
         return -1;
+    }
 
     for (int i = 0; i < g->num_initializers; i++) {
         if (g->initializers[i].name[0] && g->initializers[i].tensor) {
@@ -2590,8 +2653,8 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
         onnx_op_fn handler = find_op_handler(node->op_type);
         if (!handler) {
             LOG_ERROR("onnx_ops: unsupported op '%s' (node '%s')", node->op_type, node->name);
-            cml_free(map);
-            return -2;
+            rc = -2;
+            goto done;
         }
 
         for (int j = 0; j < node->num_inputs; j++) {
@@ -2599,17 +2662,18 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
             if (t && t->ndim > 8) {
                 LOG_ERROR("onnx_ops: node '%s' input %d has rank %d (max 8)", node->name, j,
                           t->ndim);
-                cml_free(map);
-                return -3;
+                rc = -3;
+                goto done;
             }
         }
 
         Tensor* result = handler(node, map);
         if (!result) {
             LOG_ERROR("onnx_ops: op '%s' (node '%s') returned NULL", node->op_type, node->name);
-            cml_free(map);
-            return -3;
+            rc = -3;
+            goto done;
         }
+        produced[i] = result;
 
         if (node->num_outputs <= 1) {
             for (int j = 0; j < node->num_outputs; j++) {
@@ -2624,18 +2688,24 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
     for (int i = 0; i < g->num_outputs && i < num_outputs; i++) {
         Tensor* t  = tensor_map_get(map, g->outputs[i].name);
         outputs[i] = t;
-        if (t)
+        if (t && tensor_ensure_executed(t) == 0)
             copied++;
     }
-
-    cml_free(map);
-
     if (copied == 0 && num_outputs > 0) {
         LOG_ERROR("onnx_ops: no graph outputs were produced");
-        return -4;
+        rc = -4;
     }
 
-    return 0;
+done:
+    onnx_free_intermediates(g, produced, g->num_nodes, inputs, num_inputs, outputs,
+                            rc == 0 ? (num_outputs < g->num_outputs ? num_outputs : g->num_outputs)
+                                    : 0);
+    if (rc != 0)
+        for (int i = 0; i < num_outputs; i++)
+            outputs[i] = NULL;
+    cml_free(produced);
+    cml_free(map);
+    return rc;
 }
 
 /**
