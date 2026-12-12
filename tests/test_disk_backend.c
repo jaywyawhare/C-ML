@@ -4,6 +4,8 @@
 #include <sys/stat.h>
 #include "backend/disk_backend.h"
 #include "tensor/tensor.h"
+#include "tensor/tensor_views.h"
+#include "ops/uops.h"
 #include "test_harness.h"
 
 #define RUN_TEST(test)                                                                             \
@@ -249,6 +251,37 @@ static int test_async_read(void) {
     return ok;
 }
 
+static int test_save_lazy_and_view(void) {
+    setup_test_dir();
+    CMLDiskBackend* b = cml_disk_backend_create(TEST_DIR, CML_DISK_SYNC);
+    if (!b)
+        return 0;
+    float av[4] = {1, 2, 3, 4}, bv[4] = {10, 20, 30, 40}, base[6] = {0, 1, 2, 3, 4, 5};
+    int shape[] = {4}, bs[] = {6}, vs[] = {3};
+    size_t st[]     = {1};
+    TensorConfig tc = {0};
+    Tensor* x       = tensor_from_data(av, shape, 1, &tc);
+    Tensor* y       = tensor_from_data(bv, shape, 1, &tc);
+    Tensor* sum     = uop_add(x, y);
+    Tensor* bt      = tensor_from_data(base, bs, 1, &tc);
+    Tensor* v       = tensor_as_strided(bt, vs, 1, st, 2);
+    int ok          = sum && v && cml_disk_save_tensor(b, "lazy", sum) == 0 &&
+             cml_disk_save_tensor(b, "view", v) == 0;
+    Tensor* l1 = ok ? cml_disk_load_tensor(b, "lazy") : NULL;
+    Tensor* l2 = ok ? cml_disk_load_tensor(b, "view") : NULL;
+    ok         = l1 && l2 && ((float*)l1->data)[0] == 11.0f && ((float*)l1->data)[3] == 44.0f &&
+         ((float*)l2->data)[0] == 2.0f && ((float*)l2->data)[2] == 4.0f;
+    tensor_free(l1);
+    tensor_free(l2);
+    tensor_free(v);
+    tensor_free(bt);
+    tensor_free(sum);
+    tensor_free(y);
+    tensor_free(x);
+    cml_disk_backend_free(b);
+    return ok;
+}
+
 int main(void) {
     printf("Disk Backend Tests\n");
     setup_test_dir();
@@ -262,6 +295,7 @@ int main(void) {
     RUN_TEST(test_print_no_crash);
     RUN_TEST(test_free_null);
     RUN_TEST(test_async_read);
+    RUN_TEST(test_save_lazy_and_view);
 
     return TEST_SUMMARY();
 }

@@ -1,4 +1,6 @@
 #include "backend/disk_backend.h"
+#include "core/serialization.h"
+#include "backend/device.h"
 #include "core/logging.h"
 
 #include <stdlib.h>
@@ -144,7 +146,8 @@ void cml_disk_backend_free(CMLDiskBackend* backend) {
 }
 
 /**
- * Serialize a tensor to "<name>.cml_tensor" with a header plus raw dtype bytes.
+ * Atomically write a host tensor (executed and densified) to "<name>.cml_tensor": header plus raw
+ * dtype bytes.
  * @param backend (CMLDiskBackend*)
  * @param name (const char*)
  * @param tensor (Tensor*)
@@ -154,14 +157,19 @@ int cml_disk_save_tensor(CMLDiskBackend* backend, const char* name, Tensor* tens
     if (!backend || !name || !tensor || backend->read_only || tensor->ndim <= 0 || tensor->ndim > 8)
         return -1;
 
+    if (!device_is_host(tensor->device))
+        return -1;
+    Tensor* dense = tensor_dense(tensor);
+    if (!dense)
+        return -1;
     char* path = make_tensor_path(backend, name);
-    if (!path)
+    FILE* f    = path ? cml_atomic_open(path) : NULL;
+    if (!f) {
+        cml_free(path);
+        if (dense != tensor)
+            tensor_free(dense);
         return -1;
-
-    FILE* f = fopen(path, "wb");
-    cml_free(path);
-    if (!f)
-        return -1;
+    }
 
     DiskTensorHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -173,19 +181,15 @@ int cml_disk_save_tensor(CMLDiskBackend* backend, const char* name, Tensor* tens
     size_t elem_size = cml_dtype_size(tensor->dtype);
     hdr.data_size    = tensor->numel * elem_size;
 
-    if (fwrite(&hdr, sizeof(hdr), 1, f) != 1) {
-        fclose(f);
+    bool ok =
+        fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+        (tensor->numel == 0 || fwrite(dense->data, elem_size, tensor->numel, f) == tensor->numel);
+    if (dense != tensor)
+        tensor_free(dense);
+    int rc = cml_atomic_commit(f, path, ok);
+    cml_free(path);
+    if (!ok || rc != 0)
         return -1;
-    }
-
-    if (tensor->data && tensor->numel > 0) {
-        if (fwrite(tensor->data, elem_size, tensor->numel, f) != tensor->numel) {
-            fclose(f);
-            return -1;
-        }
-    }
-
-    fclose(f);
 
     backend->bytes_written += sizeof(hdr) + hdr.data_size;
     backend->num_writes++;
@@ -449,12 +453,7 @@ int cml_disk_async_read(CMLDiskBackend* backend, const char* name, void* buffer,
         io_uring_prep_read(sqe, fd, buffer, (unsigned)size,
                            (unsigned long long)sizeof(DiskTensorHeader));
         io_uring_sqe_set_data64(sqe, (unsigned long long)slot);
-
-        if (io_uring_submit(&u->ring) < 0) {
-            close(fd);
-            u->num_pending--;
-            return -1;
-        }
+        io_uring_submit(&u->ring);
         return 0;
     }
 #endif
@@ -497,7 +496,13 @@ int cml_disk_wait(CMLDiskBackend* backend) {
         int outstanding = u->num_pending;
         for (int done = 0; done < outstanding; done++) {
             struct io_uring_cqe* cqe = NULL;
-            if (io_uring_wait_cqe(&u->ring, &cqe) < 0 || !cqe) {
+            int r;
+            while ((r = io_uring_peek_cqe(&u->ring, &cqe)) == -EAGAIN) {
+                r = io_uring_submit_and_wait(&u->ring, 1);
+                if (r < 0 && r != -EINTR && r != -EAGAIN && r != -EBUSY)
+                    break;
+            }
+            if (r < 0 || !cqe) {
                 rc = -1;
                 break;
             }
