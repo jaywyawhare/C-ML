@@ -95,7 +95,7 @@ static int ptx_write_prologue_binary(char* buf, int buf_size, const char* kernel
                     "    .param .u64 param_out,\n"
                     "    .param .u32 param_n\n"
                     ") {\n"
-                    "    .reg .pred %%p<4>;\n"
+                    "    .reg .pred %%p<8>;\n"
                     "    .reg .b32 %%r<16>;\n"
                     "    .reg .b64 %%rd<12>;\n"
                     "    .reg .f32 %%f<12>;\n\n"
@@ -399,9 +399,9 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    mul.f32 %%f2, %%f0, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f2, %%f2;\n"
                         "    sub.f32 %%f2, %%f2, 0f3F800000;\n"
-                        "    mul.f32 %%f2, %%f2, 0f3FD62E30;\n"
+                        "    mul.f32 %%f2, %%f2, 0f3FD62D7D;\n"
                         "    selp.f32 %%f1, %%f0, %%f2, %%p1;\n"
-                        "    mul.f32 %%f1, %%f1, 0f3F86592A;\n\n");
+                        "    mul.f32 %%f1, %%f1, 0f3F867D5F;\n\n");
         break;
     case UOP_SILU:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
@@ -678,9 +678,24 @@ char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name)
         break;
     case UOP_POW:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    lg2.approx.f32 %%f2, %%f0;\n"
+                        "    abs.f32 %%f3, %%f0;\n"
+                        "    lg2.approx.f32 %%f2, %%f3;\n"
                         "    mul.f32 %%f2, %%f1, %%f2;\n"
-                        "    ex2.approx.f32 %%f2, %%f2;\n\n");
+                        "    ex2.approx.f32 %%f2, %%f2;\n"
+                        "    cvt.rzi.f32.f32 %%f4, %%f1;\n"
+                        "    setp.eq.f32 %%p1, %%f4, %%f1;\n"
+                        "    mul.f32 %%f5, %%f1, 0f3F000000;\n"
+                        "    cvt.rzi.f32.f32 %%f6, %%f5;\n"
+                        "    setp.ne.f32 %%p2, %%f6, %%f5;\n"
+                        "    neg.f32 %%f7, %%f2;\n"
+                        "    selp.f32 %%f7, %%f7, %%f2, %%p2;\n"
+                        "    selp.f32 %%f7, %%f7, 0f7FC00000, %%p1;\n"
+                        "    setp.lt.f32 %%p3, %%f0, 0f00000000;\n"
+                        "    selp.f32 %%f2, %%f7, %%f2, %%p3;\n"
+                        "    setp.eq.f32 %%p4, %%f1, 0f00000000;\n"
+                        "    setp.eq.f32 %%p5, %%f0, 0f3F800000;\n"
+                        "    selp.f32 %%f2, 0f3F800000, %%f2, %%p4;\n"
+                        "    selp.f32 %%f2, 0f3F800000, %%f2, %%p5;\n\n");
         break;
     case UOP_CMPLT:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
@@ -691,9 +706,9 @@ char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name)
 
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    div.rn.f32 %%f2, %%f0, %%f1;\n"
-                        "    cvt.rmi.f32.f32 %%f2, %%f2;\n"
-                        "    mul.f32 %%f2, %%f2, %%f1;\n"
-                        "    sub.f32 %%f2, %%f0, %%f2;\n\n");
+                        "    cvt.rzi.f32.f32 %%f2, %%f2;\n"
+                        "    neg.f32 %%f2, %%f2;\n"
+                        "    fma.rn.f32 %%f2, %%f2, %%f1, %%f0;\n\n");
         break;
     case UOP_IDIV:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
@@ -1232,6 +1247,10 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
 
     if (ptx_is_unary_op(type)) {
         if (node->num_inputs < 1 || !ptx_dense_f32(node->inputs[0], out->numel))
+            return -1;
+        const ClampParams* cp = (const ClampParams*)node->params;
+        if (cp && ((type == UOP_ELU && cp->min_val != 1.0f) ||
+                   (type == UOP_LEAKY_RELU && cp->min_val != 0.01f)))
             return -1;
 
         ptx_code = cml_ptx_gen_unary(cg, type, fn_name);

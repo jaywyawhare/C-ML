@@ -264,7 +264,7 @@ static void test_binary_mod(void) {
     char* ptx         = cml_ptx_gen_binary(cg, UOP_MOD, "kernel_mod");
     ASSERT_NOT_NULL(ptx);
     ASSERT_CONTAINS(ptx, "div.rn.f32");
-    ASSERT_CONTAINS(ptx, "cvt.rmi.f32.f32");
+    ASSERT_CONTAINS(ptx, "cvt.rzi.f32.f32");
     if (strstr(ptx, "div.approx.f32")) {
         FAIL("MOD still uses div.approx");
         cml_free(ptx);

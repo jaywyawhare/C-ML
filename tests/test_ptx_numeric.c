@@ -57,6 +57,9 @@ static float r_silu(float x) { return x * r_sigmoid(x); }
 static float r_quick_gelu(float x) { return x * r_sigmoid(1.702f * x); }
 static float r_leaky_relu(float x) { return x >= 0 ? x : 0.01f * x; }
 static float r_elu(float x) { return x >= 0 ? x : (expf(x) - 1.0f); }
+static float r_selu(float x) {
+    return 1.0507009873554805f * (x > 0 ? x : 1.6732632423543772f * (expf(x) - 1.0f));
+}
 static float r_mish(float x) { return x * tanhf(logf(1.0f + expf(x))); }
 static float r_hardswish(float x) { return x * r_hard_sigmoid(x); }
 /**
@@ -102,6 +105,7 @@ static const UnaryCase UNARY[] = {
     {UOP_QUICK_GELU, "quick_gelu", r_quick_gelu, -3.0f, 3.0f},
     {UOP_LEAKY_RELU, "leaky_relu", r_leaky_relu, -3.0f, 3.0f},
     {UOP_ELU, "elu", r_elu, -2.0f, 2.0f},
+    {UOP_SELU, "selu", r_selu, -2.0f, 2.0f},
     {UOP_MISH, "mish", r_mish, -2.0f, 2.0f},
     {UOP_HARDSWISH, "hardswish", r_hardswish, -4.0f, 4.0f},
     {UOP_GELU, "gelu", r_gelu, -2.0f, 2.0f},
@@ -132,12 +136,14 @@ static float r_cmple(float a, float b) { return a <= b ? 1.0f : 0.0f; }
 static float r_cmpge(float a, float b) { return a >= b ? 1.0f : 0.0f; }
 static float r_cmpeq(float a, float b) { return a == b ? 1.0f : 0.0f; }
 static float r_cmpne(float a, float b) { return a != b ? 1.0f : 0.0f; }
+static float r_mod(float a, float b) { return fmodf(a, b); }
 
 static const BinaryCase BINARY[] = {
     {UOP_ADD, "add", r_add},       {UOP_SUB, "sub", r_sub},       {UOP_MUL, "mul", r_mul},
     {UOP_DIV, "div", r_div},       {UOP_MAX, "max", r_max},       {UOP_MINIMUM, "minimum", r_min},
     {UOP_CMPLT, "cmplt", r_cmplt}, {UOP_CMPGT, "cmpgt", r_cmpgt}, {UOP_CMPLE, "cmple", r_cmple},
     {UOP_CMPGE, "cmpge", r_cmpge}, {UOP_CMPEQ, "cmpeq", r_cmpeq}, {UOP_CMPNE, "cmpne", r_cmpne},
+    {UOP_MOD, "mod", r_mod},
 };
 
 static int run_unary(const UnaryCase* c) {
@@ -204,6 +210,42 @@ static int run_binary(const BinaryCase* c) {
         if (!close_enough(out[i], want)) {
             printf("(i=%d a=%g b=%g got=%g want=%g) ", i, (double)a[i], (double)b[i],
                    (double)out[i], (double)want);
+            ok = 0;
+        }
+    }
+    cml_free(ptx);
+    return ok;
+}
+
+/**
+ * pow matches powf on negative bases with integer exponents, zero exponents and unit bases.
+ * @return (int)
+ */
+static int test_pow_edges(void) {
+    char* ptx = cml_ptx_gen_binary(g_cg, UOP_POW, "k");
+    if (!ptx)
+        return 0;
+    float a[N], b[N], out[N];
+    static const float bases[] = {-2.0f, -1.5f, -0.5f, 0.0f, 0.5f, 1.0f, 3.0f};
+    static const float exps[]  = {-3.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 3.0f, 0.5f, NAN};
+    for (int i = 0; i < N; i++) {
+        a[i]   = bases[i % 7];
+        b[i]   = exps[(i / 7) % 9];
+        out[i] = -12345.0f;
+    }
+    PtxiState st;
+    memset(&st, 0, sizeof(st));
+    ptxi_add_buffer(&st, "a", a, N);
+    ptxi_add_buffer(&st, "b", b, N);
+    ptxi_add_buffer(&st, "out", out, N);
+    int ok = ptxi_run(&st, ptx, N, BLOCK);
+    if (!ok)
+        printf("(%s) ", st.err);
+    for (int i = 0; i < N && ok; i++) {
+        float want = powf(a[i], b[i]);
+        if (!close_enough(out[i], want)) {
+            printf("(a=%g b=%g got=%g want=%g) ", (double)a[i], (double)b[i], (double)out[i],
+                   (double)want);
             ok = 0;
         }
     }
@@ -304,6 +346,7 @@ int main(void) {
     TEST(interpreter_rejects_unknown);
     TEST(bounds_guard);
     TEST(fill_value);
+    TEST(pow_edges);
 
     printf("\nUnary ops vs CPU reference:\n");
     for (size_t i = 0; i < sizeof(UNARY) / sizeof(UNARY[0]); i++) {
