@@ -454,8 +454,7 @@ static int mock_modify_qp(ibv_qp* q, ibv_qp_attr* a, int m) {
     return 0;
 }
 /**
- * Mock ibv_reg_mr: allocate an MR with a unique nonzero lkey/rkey and record it
- * so mock_key_known can validate later work requests.
+ * Mock ibv_reg_mr: allocate an MR with a unique nonzero key recorded until deregistration.
  * @param p (ibv_pd*)
  * @param addr (void*)
  * @param len (size_t)
@@ -465,6 +464,8 @@ static int mock_modify_qp(ibv_qp* q, ibv_qp_attr* a, int m) {
 static ibv_mr* mock_reg_mr(ibv_pd* p, void* addr, size_t len, int access) {
     (void)p;
     (void)access;
+    if (mock_num_keys >= MOCK_MAX_MR)
+        return NULL;
     ibv_mr* mr = (ibv_mr*)cml_calloc(1, sizeof(ibv_mr));
     if (!mr)
         return NULL;
@@ -473,16 +474,22 @@ static ibv_mr* mock_reg_mr(ibv_pd* p, void* addr, size_t len, int access) {
     mr->lkey   = mock_next_key;
     mr->rkey   = mock_next_key;
     mock_next_key++;
-    if (mock_num_keys < MOCK_MAX_MR)
-        mock_keys[mock_num_keys++] = mr->lkey;
+    mock_keys[mock_num_keys++] = mr->lkey;
     return mr;
 }
 /**
- * Mock ibv_dereg_mr: free the mock MR (the key stays recorded).
+ * Mock ibv_dereg_mr: forget the MR's key and free it.
  * @param mr (ibv_mr*)
  * @return (int)
  */
 static int mock_dereg_mr(ibv_mr* mr) {
+    if (!mr)
+        return -1;
+    for (int i = 0; i < mock_num_keys; i++)
+        if (mock_keys[i] == mr->lkey) {
+            mock_keys[i] = mock_keys[--mock_num_keys];
+            break;
+        }
     cml_free(mr);
     return 0;
 }

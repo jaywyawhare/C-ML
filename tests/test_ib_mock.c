@@ -36,6 +36,17 @@ static int run_rank(int rank) {
             fails |= 1;
         }
 
+    for (int it = 0; it < 100 && !fails; it++) {
+        float ones[2 * WS];
+        for (int i = 0; i < 2 * WS; i++)
+            ones[i] = 1.0f;
+        if (cml_ib_allreduce(ib, ones, sizeof(ones), (int)sizeof(float)) != 0 ||
+            fabsf(ones[2 * WS - 1] - (float)WS) > 1e-4f) {
+            fprintf(stderr, "[rank %d] repeated allreduce %d failed\n", rank, it);
+            fails |= 4;
+        }
+    }
+
     if (cml_ib_barrier(ib) != 0) {
         fprintf(stderr, "[rank %d] barrier failed\n", rank);
         fails |= 2;
