@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <limits.h>
 #include "alloc/cml_allocator.h"
 
@@ -53,7 +54,23 @@ typedef struct {
 } PickleScanResult;
 
 /**
- * Scan a pickle stream for tensor-like string keys (.weight, .bias, etc.).
+ * True if a pickled string names a state-dict tensor (weight, bias, norm stats, embedding).
+ * @param s (const uint8_t*)
+ * @param len (size_t)
+ * @return (bool)
+ */
+static bool pickle_is_tensor_key(const uint8_t* s, size_t len) {
+    char buf[1024];
+    memcpy(buf, s, len);
+    buf[len] = '\0';
+    return strstr(buf, ".weight") || strstr(buf, ".bias") || strstr(buf, ".running_mean") ||
+           strstr(buf, ".running_var") || strstr(buf, ".num_batches_tracked") ||
+           strstr(buf, "embedding");
+}
+
+/**
+ * Scan a pickle stream for tensor-like string keys in SHORT_BINUNICODE, BINUNICODE and
+ * BINUNICODE8 opcodes.
  * @param data (const uint8_t*)
  * @param size (size_t)
  * @return (PickleScanResult*)
@@ -73,56 +90,37 @@ static PickleScanResult* scan_pickle_keys(const uint8_t* data, size_t size) {
     size_t pos = 0;
     while (pos < size) {
         uint8_t op = data[pos++];
-
-        if (op == 0x8c && pos < size) {
-            uint8_t len = data[pos++];
-            if (pos + len <= size && len > 0) {
-                char* str = (char*)cml_malloc(len + 1);
-                if (str) {
-                    memcpy(str, &data[pos], len);
-                    str[len] = '\0';
-
-                    if (strstr(str, ".weight") || strstr(str, ".bias") ||
-                        strstr(str, ".running_mean") || strstr(str, ".running_var") ||
-                        strstr(str, ".num_batches_tracked") || strstr(str, "embedding")) {
-                        if (result->num_keys >= result->key_capacity) {
-                            char** new_keys = (char**)cml_realloc(
-                                result->keys, (size_t)result->key_capacity * 2 * sizeof(char*));
-                            if (new_keys) {
-                                result->keys = new_keys;
-                                result->key_capacity *= 2;
-                            }
-                        }
-                        if (result->num_keys < result->key_capacity)
-                            result->keys[result->num_keys++] = str;
-                        else
-                            cml_free(str);
-                    } else {
-                        cml_free(str);
-                    }
-                }
-                pos += len;
-            }
-        } else if (op == 0x8d && pos + 4 <= size) {
-            uint32_t len = read_u32_le(&data[pos]);
-            pos += 4;
-            if (pos + len <= size && len > 0 && len < 1024) {
-                char* str = (char*)cml_malloc(len + 1);
-                if (str) {
-                    memcpy(str, &data[pos], len);
-                    str[len] = '\0';
-                    if (strstr(str, ".weight") || strstr(str, ".bias")) {
-                        if (result->num_keys < result->key_capacity)
-                            result->keys[result->num_keys++] = str;
-                        else
-                            cml_free(str);
-                    } else {
-                        cml_free(str);
-                    }
-                }
-                pos += len;
-            }
+        size_t hdr = op == 0x8c ? 1 : op == 0x58 ? 4 : op == 0x8d ? 8 : 0;
+        if (!hdr || pos + hdr > size)
+            continue;
+        uint64_t len = 0;
+        for (size_t b = 0; b < hdr; b++)
+            len |= (uint64_t)data[pos + b] << (8 * b);
+        size_t start = pos + hdr;
+        if (len == 0 || len >= 1024 || len > size - start)
+            continue;
+        bool printable = true;
+        for (size_t b = 0; printable && b < len; b++)
+            printable = data[start + b] >= 0x20 && data[start + b] < 0x7f;
+        if (!printable)
+            continue;
+        pos = start + len;
+        if (!pickle_is_tensor_key(&data[start], (size_t)len))
+            continue;
+        if (result->num_keys >= result->key_capacity) {
+            char** grown =
+                (char**)cml_realloc(result->keys, (size_t)result->key_capacity * 2 * sizeof(char*));
+            if (!grown)
+                break;
+            result->keys = grown;
+            result->key_capacity *= 2;
         }
+        char* str = (char*)cml_malloc((size_t)len + 1);
+        if (!str)
+            break;
+        memcpy(str, &data[start], (size_t)len);
+        str[len]                         = '\0';
+        result->keys[result->num_keys++] = str;
     }
 
     return result;
