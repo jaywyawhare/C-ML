@@ -213,39 +213,18 @@ static Tensor* uop_unary_noparam(Tensor* x, UOpType type, bool differentiable) {
 }
 
 /**
- * Record a reshape/expand that produced result from a by binding an IR node to result.
+ * Bind a caller-built view to the node just added for it, or return the interned twin's output.
+ * @param ir (CMLGraph_t)
  * @param a (Tensor*)
  * @param result (Tensor*)
- * @param type (UOpType)
- * @param params (ShapeParams*)
- * @return (void)
+ * @return (Tensor*)
  */
-static void attach_movement_op(Tensor* a, Tensor* result, UOpType type, ShapeParams* params) {
-    if (!result)
-        return;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return;
-
-    ShapeParams* copy = cml_malloc(sizeof(ShapeParams));
-    if (!copy)
-        return;
-    copy->new_ndim  = params->new_ndim;
-    copy->new_shape = cml_malloc((size_t)params->new_ndim * sizeof(int));
-    if (!copy->new_shape) {
-        cml_free(copy);
-        return;
-    }
-    memcpy(copy->new_shape, params->new_shape, (size_t)params->new_ndim * sizeof(int));
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, type, inputs, 1, copy) != 0) {
-        cml_free(copy->new_shape);
-        cml_free(copy);
-        return;
-    }
-
+static Tensor* bind_view_to_tail(CMLGraph_t ir, Tensor* a, Tensor* result) {
     struct IRNode* node = cml_ir_get_tail(ir);
+    if (node->output && node->output != result) {
+        tensor_free(result);
+        return tensor_from_ir_node(node, ir);
+    }
     cml_ir_set_output_shape(node, tensor_shape_copy(result->shape, result->ndim), result->ndim);
     if (a->requires_grad) {
         node->requires_grad       = true;
@@ -254,6 +233,42 @@ static void attach_movement_op(Tensor* a, Tensor* result, UOpType type, ShapePar
     result->ir_node    = node;
     result->ir_context = ir;
     node->output       = result;
+    return result;
+}
+
+/**
+ * Record a reshape/expand that produced result from a; returns the tensor bound to the node.
+ * @param a (Tensor*)
+ * @param result (Tensor*)
+ * @param type (UOpType)
+ * @param params (ShapeParams*)
+ * @return (Tensor*)
+ */
+static Tensor* attach_movement_op(Tensor* a, Tensor* result, UOpType type, ShapeParams* params) {
+    if (!result)
+        return NULL;
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    if (!ir)
+        return result;
+
+    ShapeParams* copy = cml_malloc(sizeof(ShapeParams));
+    if (!copy)
+        return result;
+    copy->new_ndim  = params->new_ndim;
+    copy->new_shape = cml_malloc((size_t)params->new_ndim * sizeof(int));
+    if (!copy->new_shape) {
+        cml_free(copy);
+        return result;
+    }
+    memcpy(copy->new_shape, params->new_shape, (size_t)params->new_ndim * sizeof(int));
+
+    Tensor* inputs[] = {a};
+    if (cml_ir_add_uop(ir, type, inputs, 1, copy) != 0) {
+        cml_free(copy->new_shape);
+        cml_free(copy);
+        return result;
+    }
+    return bind_view_to_tail(ir, a, result);
 }
 
 /**
@@ -674,9 +689,7 @@ Tensor* uop_reshape(Tensor* a, ReshapeParams* params) {
 
     Tensor* result = tensor_reshape_view(a, params->new_shape, params->new_ndim);
 
-    attach_movement_op(a, result, UOP_RESHAPE, params);
-
-    return result;
+    return attach_movement_op(a, result, UOP_RESHAPE, params);
 }
 
 /**
@@ -855,9 +868,7 @@ Tensor* uop_expand(Tensor* a, ExpandParams* params) {
     cml_free(broadcast_shape);
     cml_free(new_strides);
 
-    attach_movement_op(a, result, UOP_EXPAND, params);
-
-    return result;
+    return attach_movement_op(a, result, UOP_EXPAND, params);
 }
 
 /**
@@ -974,16 +985,7 @@ Tensor* uop_slice(Tensor* a, SliceParams* params) {
 
                     Tensor* inputs[] = {a};
                     if (cml_ir_add_uop(ir, UOP_SLICE, inputs, 1, new_params) == 0) {
-                        struct IRNode* node = cml_ir_get_tail(ir);
-                        cml_ir_set_output_shape(
-                            node, tensor_shape_copy(result->shape, result->ndim), result->ndim);
-                        if (a->requires_grad) {
-                            node->requires_grad       = true;
-                            node->needs_input_grad[0] = true;
-                        }
-                        result->ir_node    = node;
-                        result->ir_context = ir;
-                        node->output       = result;
+                        result = bind_view_to_tail(ir, a, result);
                     } else {
                         cml_free(new_params->start);
                         cml_free(new_params->end);

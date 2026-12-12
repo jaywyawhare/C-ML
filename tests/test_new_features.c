@@ -1848,6 +1848,32 @@ static int test_fused_away_input_errors(void) {
     return ok;
 }
 
+/**
+ * Two identical lazy views of one tensor both read the computed values.
+ * @return int - 1 on pass
+ */
+static int test_duplicate_views_share_values(void) {
+    int s1[] = {1}, s3[] = {3};
+    float v    = 2.0f;
+    Tensor* A  = tensor_from_data(&v, s1, 1, &cpu_f32);
+    Tensor* c  = tensor_add(A, A);
+    Tensor* e1 = uop_expand_to(c, s3, 1);
+    Tensor* e2 = uop_expand_to(c, s3, 1);
+    Tensor* r1 = uop_reshape_to(c, s1, 1);
+    Tensor* r2 = uop_reshape_to(c, s1, 1);
+    int ok     = e1 && e2 && r1 && r2;
+    for (int i = 0; ok && i < 3; i++)
+        ok = APPROX(tensor_get_float(e1, i), 4.0f) && APPROX(tensor_get_float(e2, i), 4.0f);
+    ok = ok && APPROX(tensor_get_float(r1, 0), 4.0f) && APPROX(tensor_get_float(r2, 0), 4.0f);
+    tensor_free(r2);
+    tensor_free(r1);
+    tensor_free(e2);
+    tensor_free(e1);
+    tensor_free(c);
+    tensor_free(A);
+    return ok;
+}
+
 static int test_safetensors_serialization(void) {
     const char* path = "/tmp/test_cml.safetensors";
 
@@ -2130,6 +2156,7 @@ int main(void) {
     TEST(integer_min_and_idiv_edges);
     TEST(complex_fill);
     TEST(fused_away_input_errors);
+    TEST(duplicate_views_share_values);
     TEST(safetensors_serialization);
     TEST(gguf_spec_layout);
     TEST(safetensors_rejects_malformed);
