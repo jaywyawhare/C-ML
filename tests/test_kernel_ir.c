@@ -96,8 +96,7 @@ static bool agree(const CMLKernelIR* k, char* ptx, const Job* job, const float* 
         for (size_t i = 0; i < out->numel; i++)
             out->data[i] = -12345.0f;
         if (target == 0) {
-            const char* err = kir_run(k, job->bufs, job->params, job->grid[0] * job->block[0],
-                                      job->grid[1] * job->block[1]);
+            const char* err = kir_run(k, job->bufs, job->params, job->grid, job->block);
             if (err)
                 printf("(%s) ", err);
             ok = !err;
@@ -209,7 +208,7 @@ static int test_fill(void) {
 }
 
 static int test_matmul(void) {
-    enum { M = 19, N = 13, K = 21 };
+    enum { M = 19, N = 13, K = 21, T = CML_KIR_MATMUL_TILE };
     float a[M * K], b[K * N], out[M * N], want[M * N];
     for (int i = 0; i < M * K; i++)
         a[i] = (float)(i * 7 % 23) * 0.1f - 1.0f;
@@ -222,7 +221,7 @@ static int test_matmul(void) {
                 acc += a[r * K + i] * b[i * N + c];
             want[r * N + c] = acc;
         }
-    Job job = {{{a, M * K}, {b, K * N}, {out, M * N}}, {M, N, K}, {2, 1}, {BLOCK, BLOCK}};
+    Job job = {{{a, M * K}, {b, K * N}, {out, M * N}}, {M, N, K, 2}, {1, 2}, {T, T}};
     CMLKernelIR k;
     cml_kir_build_matmul(&k);
     return agree(&k, cml_ptx_gen_matmul(g_cg, "k"), &job, want);
@@ -230,7 +229,7 @@ static int test_matmul(void) {
 
 static int test_matmul_empty_inner(void) {
     float none[1], out[4], want[4] = {0};
-    Job job = {{{none, 1}, {none, 1}, {out, 4}}, {2, 2, 0}, {1, 1}, {2, 2}};
+    Job job = {{{none, 1}, {none, 1}, {out, 4}}, {2, 2, 0, 0}, {1, 1}, {BLOCK, BLOCK}};
     CMLKernelIR k;
     cml_kir_build_matmul(&k);
     return agree(&k, cml_ptx_gen_matmul(g_cg, "k"), &job, want);
@@ -286,6 +285,31 @@ static int find_op(const CMLKernelIR* k, CMLKirOp op) {
 }
 
 /**
+ * Removing either barrier of the matmul must be reported as a data race.
+ * @return (int)
+ */
+static int test_missing_barrier_is_a_race(void) {
+    enum { T = CML_KIR_MATMUL_TILE, N = 2 * T };
+    static float a[N * N], b[N * N], out[N * N];
+    const KirBuffer bufs[]  = {{a, N * N}, {b, N * N}, {out, N * N}};
+    const uint32_t params[] = {N, N, N, 2}, grid[] = {2, 2}, block[] = {T, T};
+    CMLKernelIR k;
+    cml_kir_build_matmul(&k);
+    if (kir_run(&k, bufs, params, grid, block))
+        return 0;
+    for (int i = 0; i < k.num_insts; i++) {
+        if (k.insts[i].op != CML_KIR_BARRIER)
+            continue;
+        CMLKernelIR broken = k;
+        broken.insts[i]    = (CMLKirInst){.op = CML_KIR_CONST_U32, .type = CML_KIR_U32};
+        const char* err    = kir_run(&broken, bufs, params, grid, block);
+        if (!err || !strstr(err, "data race"))
+            return 0;
+    }
+    return 1;
+}
+
+/**
  * The verifier must reject each way of breaking a valid kernel, and the printers must refuse it.
  * @return (int)
  */
@@ -312,6 +336,12 @@ static int test_verifier_rejects(void) {
     ok                                       = ok && cml_kir_verify(&k);
     k                                        = good; /* a loop closed as an if */
     k.insts[find_op(&k, CML_KIR_ENDLOOP)].op = CML_KIR_ENDIF;
+    ok                                       = ok && cml_kir_verify(&k);
+    k                                        = good; /* a barrier only some threads reach */
+    k.insts[find_op(&k, CML_KIR_SET)]        = (CMLKirInst){.op = CML_KIR_BARRIER};
+    ok                                       = ok && cml_kir_verify(&k);
+    k                                        = good; /* group memory the kernel does not declare */
+    k.shared_size                            = 0;
     ok                                       = ok && cml_kir_verify(&k);
     k                                        = good; /* a missing closing bracket */
     k.num_insts--;
@@ -348,6 +378,7 @@ int main(void) {
     TEST(fill);
     TEST(matmul);
     TEST(matmul_empty_inner);
+    TEST(missing_barrier_is_a_race);
     TEST(verifier_rejects);
     TEST(small_buffer_fails);
 

@@ -122,6 +122,9 @@ static void ptx_inst(KirText* t, const CMLKernelIR* k, int i, int open) {
         put(t, "    mad.lo.u32 %%r%d, %%r%d, %%r%d, %%r%d;\n", i, tmp, tmp + 1, i);
         break;
     }
+    case CML_KIR_LOCAL_ID:
+        put(t, "    mov.u32 %%r%d, %%tid.%c;\n", i, in->imm.u ? 'y' : 'x');
+        break;
     case CML_KIR_FMOD:
         put(t, "    div.rn.f32 %%f%d, %%f%d, %%f%d;\n", i, s[0], s[1]);
         put(t, "    cvt.rzi.f32.f32 %%f%d, %%f%d;\n", i, i);
@@ -140,13 +143,22 @@ static void ptx_inst(KirText* t, const CMLKernelIR* k, int i, int open) {
         break;
     case CML_KIR_LOAD:
     case CML_KIR_STORE:
+    case CML_KIR_SHARED_LOAD:
+    case CML_KIR_SHARED_STORE: {
+        bool shared       = in->op == CML_KIR_SHARED_LOAD || in->op == CML_KIR_SHARED_STORE;
+        const char* space = shared ? "shared" : "global";
+        int base          = tmp + (shared ? CML_KIR_MAX_ARGS : (int)in->imm.u);
         put(t, "    cvt.u64.u32 %%rd%d, %%r%d;\n", i, s[0]);
         put(t, "    shl.b64 %%rd%d, %%rd%d, 2;\n", i, i);
-        put(t, "    add.u64 %%rd%d, %%rd%d, %%rd%d;\n", i, tmp + (int)in->imm.u, i);
-        if (in->op == CML_KIR_LOAD)
-            put(t, "    ld.global.f32 %%f%d, [%%rd%d];\n", i, i);
+        put(t, "    add.u64 %%rd%d, %%rd%d, %%rd%d;\n", i, base, i);
+        if (in->type == CML_KIR_F32)
+            put(t, "    ld.%s.f32 %%f%d, [%%rd%d];\n", space, i, i);
         else
-            put(t, "    st.global.f32 [%%rd%d], %%f%d;\n", i, s[1]);
+            put(t, "    st.%s.f32 [%%rd%d], %%f%d;\n", space, i, s[1]);
+        break;
+    }
+    case CML_KIR_BARRIER:
+        put(t, "    bar.sync 0;\n");
         break;
     case CML_KIR_VAR:
         put(t, "    mov.f32 %%f%d, %%f%d;\n", i, s[0]);
@@ -187,7 +199,7 @@ int cml_kir_print_ptx(const CMLKernelIR* k, const char* name, char* buf, size_t 
     if (!printable(k))
         return -1;
     KirText t = {buf, cap, 0, cap == 0};
-    int regs  = k->num_insts + CML_KIR_MAX_ARGS;
+    int regs  = k->num_insts + CML_KIR_MAX_ARGS + 1;
     int open[CML_KIR_MAX_INSTS];
     int depth = 0;
 
@@ -199,6 +211,10 @@ int cml_kir_print_ptx(const CMLKernelIR* k, const char* name, char* buf, size_t 
         put(&t, "    .param .u32 param_%s%s\n", k->params[i], i + 1 < k->num_params ? "," : "");
     put(&t, ") {\n    .reg .pred %%p<%d>;\n    .reg .b32 %%r<%d>;\n", regs, regs);
     put(&t, "    .reg .b64 %%rd<%d>;\n    .reg .f32 %%f<%d>;\n\n", regs, regs);
+    if (k->shared_size) {
+        put(&t, "    .shared .align 4 .b8 group_mem[%d];\n", k->shared_size * 4);
+        put(&t, "    mov.u64 %%rd%d, group_mem;\n", k->num_insts + CML_KIR_MAX_ARGS);
+    }
     for (int i = 0; i < k->num_buffers; i++)
         put(&t, "    ld.param.u64 %%rd%d, [param_%s];\n", k->num_insts + i, k->buffers[i]);
 
@@ -251,6 +267,18 @@ static void msl_inst(KirText* t, const CMLKernelIR* k, int i) {
         break;
     case CML_KIR_GLOBAL_ID:
         put(t, "gid.%c;\n", in->imm.u ? 'y' : 'x');
+        break;
+    case CML_KIR_LOCAL_ID:
+        put(t, "lid.%c;\n", in->imm.u ? 'y' : 'x');
+        break;
+    case CML_KIR_SHARED_LOAD:
+        put(t, "group_mem[v%d];\n", s[0]);
+        break;
+    case CML_KIR_SHARED_STORE:
+        put(t, "group_mem[v%d] = v%d;\n", s[0], s[1]);
+        break;
+    case CML_KIR_BARRIER:
+        put(t, "threadgroup_barrier(mem_flags::mem_threadgroup);\n");
         break;
     case CML_KIR_FMA:
         put(t, "fma(v%d, v%d, v%d);\n", s[0], s[1], s[2]);
@@ -313,7 +341,10 @@ int cml_kir_print_msl(const CMLKernelIR* k, const char* name, char* buf, size_t 
         put(&t, "    device float* buf_%s [[buffer(%d)]],\n", k->buffers[i], i);
     for (int i = 0; i < k->num_params; i++)
         put(&t, "    constant uint& param_%s [[buffer(%d)]],\n", k->params[i], k->num_buffers + i);
+    put(&t, "    uint3 lid [[thread_position_in_threadgroup]],\n");
     put(&t, "    uint3 gid [[thread_position_in_grid]]) {\n");
+    if (k->shared_size)
+        put(&t, "    threadgroup float group_mem[%d];\n", k->shared_size);
     for (int i = 0; i < k->num_insts; i++)
         msl_inst(&t, k, i);
     put(&t, "}\n");

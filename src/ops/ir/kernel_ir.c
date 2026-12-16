@@ -15,21 +15,23 @@ typedef struct {
 #define N CML_KIR_NONE
 
 static const KirOpInfo g_kir_ops[CML_KIR_OP_COUNT] = {
-    [CML_KIR_CONST_U32] = {U, 0, {N}},    [CML_KIR_CONST_F32] = {F, 0, {N}},
-    [CML_KIR_PARAM] = {U, 0, {N}},        [CML_KIR_GLOBAL_ID] = {U, 0, {N}},
-    [CML_KIR_UADD] = {U, 2, {U, U}},      [CML_KIR_UMUL] = {U, 2, {U, U}},
-    [CML_KIR_ULT] = {B, 2, {U, U}},       [CML_KIR_FADD] = {F, 2, {F, F}},
-    [CML_KIR_FSUB] = {F, 2, {F, F}},      [CML_KIR_FMUL] = {F, 2, {F, F}},
-    [CML_KIR_FDIV] = {F, 2, {F, F}},      [CML_KIR_FMA] = {F, 3, {F, F, F}},
-    [CML_KIR_FMOD] = {F, 2, {F, F}},      [CML_KIR_FLOORDIV] = {F, 2, {F, F}},
-    [CML_KIR_POW] = {F, 2, {F, F}},       [CML_KIR_FLT] = {B, 2, {F, F}},
-    [CML_KIR_FLE] = {B, 2, {F, F}},       [CML_KIR_FGT] = {B, 2, {F, F}},
-    [CML_KIR_FGE] = {B, 2, {F, F}},       [CML_KIR_FEQ] = {B, 2, {F, F}},
-    [CML_KIR_FNE] = {B, 2, {F, F}},       [CML_KIR_OR] = {B, 2, {B, B}},
-    [CML_KIR_SELECT] = {F, 3, {B, F, F}}, [CML_KIR_LOAD] = {F, 1, {U}},
-    [CML_KIR_STORE] = {N, 2, {U, F}},     [CML_KIR_VAR] = {F, 1, {F}},
-    [CML_KIR_SET] = {N, 2, {F, F}},       [CML_KIR_LOOP] = {U, 1, {U}},
-    [CML_KIR_ENDLOOP] = {N, 0, {N}},      [CML_KIR_IF] = {N, 1, {B}},
+    [CML_KIR_CONST_U32] = {U, 0, {N}},       [CML_KIR_CONST_F32] = {F, 0, {N}},
+    [CML_KIR_PARAM] = {U, 0, {N}},           [CML_KIR_GLOBAL_ID] = {U, 0, {N}},
+    [CML_KIR_LOCAL_ID] = {U, 0, {N}},        [CML_KIR_SHARED_LOAD] = {F, 1, {U}},
+    [CML_KIR_SHARED_STORE] = {N, 2, {U, F}}, [CML_KIR_BARRIER] = {N, 0, {N}},
+    [CML_KIR_UADD] = {U, 2, {U, U}},         [CML_KIR_UMUL] = {U, 2, {U, U}},
+    [CML_KIR_ULT] = {B, 2, {U, U}},          [CML_KIR_FADD] = {F, 2, {F, F}},
+    [CML_KIR_FSUB] = {F, 2, {F, F}},         [CML_KIR_FMUL] = {F, 2, {F, F}},
+    [CML_KIR_FDIV] = {F, 2, {F, F}},         [CML_KIR_FMA] = {F, 3, {F, F, F}},
+    [CML_KIR_FMOD] = {F, 2, {F, F}},         [CML_KIR_FLOORDIV] = {F, 2, {F, F}},
+    [CML_KIR_POW] = {F, 2, {F, F}},          [CML_KIR_FLT] = {B, 2, {F, F}},
+    [CML_KIR_FLE] = {B, 2, {F, F}},          [CML_KIR_FGT] = {B, 2, {F, F}},
+    [CML_KIR_FGE] = {B, 2, {F, F}},          [CML_KIR_FEQ] = {B, 2, {F, F}},
+    [CML_KIR_FNE] = {B, 2, {F, F}},          [CML_KIR_OR] = {B, 2, {B, B}},
+    [CML_KIR_SELECT] = {F, 3, {B, F, F}},    [CML_KIR_LOAD] = {F, 1, {U}},
+    [CML_KIR_STORE] = {N, 2, {U, F}},        [CML_KIR_VAR] = {F, 1, {F}},
+    [CML_KIR_SET] = {N, 2, {F, F}},          [CML_KIR_LOOP] = {U, 1, {U}},
+    [CML_KIR_ENDLOOP] = {N, 0, {N}},         [CML_KIR_IF] = {N, 1, {B}},
     [CML_KIR_ENDIF] = {N, 0, {N}},
 };
 
@@ -268,35 +270,74 @@ void cml_kir_build_fill(CMLKernelIR* k, float value) {
 }
 
 /**
- * Build c[M,N] = a[M,K] x b[K,N], one thread per output; grid axis 0 is the row, axis 1 the column.
+ * Append buffer[r * cols + c] where r < rows and c < cols, else 0.
+ * @param k (CMLKernelIR*)
+ * @param buffer (uint32_t)
+ * @param r (int)
+ * @param rows (int)
+ * @param c (int)
+ * @param cols (int)
+ * @return (int)
+ */
+static int load_or_zero(CMLKernelIR* k, uint32_t buffer, int r, int rows, int c, int cols) {
+    int v = emit(k, CML_KIR_VAR, const_f32(k, 0.0f), 0, 0);
+    emit(k, CML_KIR_IF, emit(k, CML_KIR_ULT, r, rows, 0), 0, 0);
+    emit(k, CML_KIR_IF, emit(k, CML_KIR_ULT, c, cols, 0), 0, 0);
+    emit(k, CML_KIR_SET, v, emit_imm(k, CML_KIR_LOAD, buffer, umad(k, r, cols, c), 0), 0);
+    emit(k, CML_KIR_ENDIF, 0, 0, 0);
+    emit(k, CML_KIR_ENDIF, 0, 0, 0);
+    return v;
+}
+
+/**
+ * Build c[M,N] = a[M,K] x b[K,N] with grid axis 0 the column and axis 1 the row. Each group of
+ * CML_KIR_MATMUL_TILE squared threads copies one tile of a and b at a time into group memory.
+ * The tiles parameter is ceil(K / CML_KIR_MATMUL_TILE).
  * @param k (CMLKernelIR*)
  * @return (void)
  */
 void cml_kir_build_matmul(CMLKernelIR* k) {
     static const char* const buffers[] = {"a", "b", "c"};
-    static const char* const params[]  = {"M", "N", "K"};
+    static const char* const params[]  = {"M", "N", "K", "tiles"};
     memset(k, 0, sizeof(*k));
     memcpy(k->buffers, buffers, sizeof(buffers));
     memcpy(k->params, params, sizeof(params));
     k->num_buffers = 3;
-    k->num_params  = 3;
+    k->num_params  = 4;
+    k->shared_size = 2 * CML_KIR_MATMUL_TILE * CML_KIR_MATMUL_TILE;
 
-    int row   = emit_imm(k, CML_KIR_GLOBAL_ID, 0, 0, 0);
-    int col   = emit_imm(k, CML_KIR_GLOBAL_ID, 1, 0, 0);
-    int rows  = emit_imm(k, CML_KIR_PARAM, 0, 0, 0);
-    int cols  = emit_imm(k, CML_KIR_PARAM, 1, 0, 0);
-    int inner = emit_imm(k, CML_KIR_PARAM, 2, 0, 0);
-    emit(k, CML_KIR_IF, emit(k, CML_KIR_ULT, row, rows, 0), 0, 0);
-    emit(k, CML_KIR_IF, emit(k, CML_KIR_ULT, col, cols, 0), 0, 0);
+    int col    = emit_imm(k, CML_KIR_GLOBAL_ID, 0, 0, 0);
+    int row    = emit_imm(k, CML_KIR_GLOBAL_ID, 1, 0, 0);
+    int x      = emit_imm(k, CML_KIR_LOCAL_ID, 0, 0, 0);
+    int y      = emit_imm(k, CML_KIR_LOCAL_ID, 1, 0, 0);
+    int rows   = emit_imm(k, CML_KIR_PARAM, 0, 0, 0);
+    int cols   = emit_imm(k, CML_KIR_PARAM, 1, 0, 0);
+    int inner  = emit_imm(k, CML_KIR_PARAM, 2, 0, 0);
+    int tiles  = emit_imm(k, CML_KIR_PARAM, 3, 0, 0);
+    int tile   = emit_imm(k, CML_KIR_CONST_U32, CML_KIR_MATMUL_TILE, 0, 0);
+    int b_base = emit_imm(k, CML_KIR_CONST_U32, CML_KIR_MATMUL_TILE * CML_KIR_MATMUL_TILE, 0, 0);
+    int a_slot = umad(k, y, tile, x);
+    int b_slot = emit(k, CML_KIR_UADD, a_slot, b_base, 0);
+    int b_col  = emit(k, CML_KIR_UADD, b_base, x, 0);
+    int acc    = emit(k, CML_KIR_VAR, const_f32(k, 0.0f), 0, 0);
 
-    int acc = emit(k, CML_KIR_VAR, const_f32(k, 0.0f), 0, 0);
-    int i   = emit(k, CML_KIR_LOOP, inner, 0, 0);
-    int a   = emit_imm(k, CML_KIR_LOAD, 0, umad(k, row, inner, i), 0);
-    int b   = emit_imm(k, CML_KIR_LOAD, 1, umad(k, i, cols, col), 0);
+    int t = emit(k, CML_KIR_LOOP, tiles, 0, 0);
+    int a = load_or_zero(k, 0, row, rows, umad(k, t, tile, x), inner);
+    int b = load_or_zero(k, 1, umad(k, t, tile, y), inner, col, cols);
+    emit(k, CML_KIR_SHARED_STORE, a_slot, a, 0);
+    emit(k, CML_KIR_SHARED_STORE, b_slot, b, 0);
+    emit(k, CML_KIR_BARRIER, 0, 0, 0);
+    int i = emit(k, CML_KIR_LOOP, tile, 0, 0);
+    a     = emit(k, CML_KIR_SHARED_LOAD, umad(k, y, tile, i), 0, 0);
+    b     = emit(k, CML_KIR_SHARED_LOAD, umad(k, i, tile, b_col), 0, 0);
     emit(k, CML_KIR_SET, acc, emit(k, CML_KIR_FMA, a, b, acc), 0);
     emit(k, CML_KIR_ENDLOOP, 0, 0, 0);
-    emit_imm(k, CML_KIR_STORE, 2, umad(k, row, cols, col), acc);
+    emit(k, CML_KIR_BARRIER, 0, 0, 0);
+    emit(k, CML_KIR_ENDLOOP, 0, 0, 0);
 
+    emit(k, CML_KIR_IF, emit(k, CML_KIR_ULT, row, rows, 0), 0, 0);
+    emit(k, CML_KIR_IF, emit(k, CML_KIR_ULT, col, cols, 0), 0, 0);
+    emit_imm(k, CML_KIR_STORE, 2, umad(k, row, cols, col), acc);
     emit(k, CML_KIR_ENDIF, 0, 0, 0);
     emit(k, CML_KIR_ENDIF, 0, 0, 0);
 }
@@ -369,7 +410,8 @@ bool cml_kir_build_reduce(CMLKernelIR* k, UOpType op) {
 int cml_kir_num_srcs(CMLKirOp op) { return g_kir_ops[op].num_srcs; }
 
 /**
- * Check types, operand scope, argument indices and bracket nesting; NULL if valid, else the reason.
+ * Check types, operand scope, argument indices, bracket nesting and that every thread reaches
+ * every barrier; NULL if valid, else the reason.
  * @param k (const CMLKernelIR*)
  * @return (const char*)
  */
@@ -400,6 +442,7 @@ const char* cml_kir_verify(const CMLKernelIR* k) {
                 return "parameter index out of range";
             break;
         case CML_KIR_GLOBAL_ID:
+        case CML_KIR_LOCAL_ID:
             if (in->imm.u > 1)
                 return "grid axis out of range";
             break;
@@ -407,6 +450,20 @@ const char* cml_kir_verify(const CMLKernelIR* k) {
         case CML_KIR_STORE:
             if (in->imm.u >= (uint32_t)k->num_buffers)
                 return "buffer index out of range";
+            break;
+        case CML_KIR_SHARED_LOAD:
+        case CML_KIR_SHARED_STORE:
+            if (k->shared_size <= 0)
+                return "kernel has no group memory";
+            break;
+        case CML_KIR_BARRIER:
+            for (int d = 0; d < depth; d++) {
+                const CMLKirInst* outer = &k->insts[open[d]];
+                CMLKirOp extent         = k->insts[outer->src[0]].op;
+                if (outer->op != CML_KIR_LOOP ||
+                    (extent != CML_KIR_PARAM && extent != CML_KIR_CONST_U32))
+                    return "barrier that some threads of a group may not reach";
+            }
             break;
         case CML_KIR_SET:
             if (k->insts[in->src[0]].op != CML_KIR_VAR)

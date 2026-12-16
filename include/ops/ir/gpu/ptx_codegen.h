@@ -47,7 +47,6 @@ char* cml_ptx_gen_matmul(CMLPTXCodegen* cg, const char* kernel_name);
  * @param kernel_name (const char*)
  * @return (char*)
  */
-char* cml_ptx_gen_tiled_matmul(CMLPTXCodegen* cg, const char* kernel_name);
 char* cml_ptx_gen_conv2d(CMLPTXCodegen* cg, const char* kernel_name);
 
 int cml_ptx_execute_graph(CMLPTXCodegen* cg, CMLGraph_t ir);

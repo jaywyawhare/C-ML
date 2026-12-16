@@ -115,23 +115,11 @@ static void test_cuda_codegen(void) {
     CMLPTXCodegen* cg = cml_ptx_codegen_create(75, NULL);
     ASSERT(cg != NULL, "PTX codegen create");
 
-    char* cuda_src = cml_ptx_gen_tiled_matmul(cg, "matmul_kernel");
-    ASSERT(cuda_src != NULL, "matmul CUDA source");
-    printf("  Generated CUDA source for matmul (%zu bytes)\n", strlen(cuda_src));
-
-    FILE* f = fopen("/tmp/cml_matmul.cu", "w");
-    if (f) {
-        fprintf(f, "%s", cuda_src);
-        fclose(f);
-        printf("  CUDA source saved to /tmp/cml_matmul.cu\n");
-    }
-    cml_free(cuda_src);
-
-    cuda_src = cml_ptx_gen_conv2d(cg, "conv2d_kernel");
+    char* cuda_src = cml_ptx_gen_conv2d(cg, "conv2d_kernel");
     ASSERT(cuda_src != NULL, "conv2d CUDA source");
     printf("  Generated CUDA source for conv2d (%zu bytes)\n", strlen(cuda_src));
 
-    f = fopen("/tmp/cml_conv2d.cu", "w");
+    FILE* f = fopen("/tmp/cml_conv2d.cu", "w");
     if (f) {
         fprintf(f, "%s", cuda_src);
         fclose(f);

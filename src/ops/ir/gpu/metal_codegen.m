@@ -15,7 +15,6 @@
 
 #define MSL_BUF_SIZE 4096
 
-#define TILE_SIZE     16
 #define OPT_TILE      64
 #define OPT_REG       8
 #define OPT_TSK       16
@@ -60,6 +59,9 @@ char* cml_metal_generate_msl(UOpType type) {
     bool has_kir = cml_kir_build_binary(&kir, type) || cml_kir_build_reduce(&kir, type);
     if (type == UOP_WHERE) {
         cml_kir_build_where(&kir);
+        has_kir = true;
+    } else if (type == UOP_MATMUL) {
+        cml_kir_build_matmul(&kir);
         has_kir = true;
     }
     if (has_kir) {
@@ -266,37 +268,6 @@ char* cml_metal_generate_msl(UOpType type) {
         return buf;
     }
 
-    if (type == UOP_MATMUL) {
-        buf_appendf(&buf, &cap, &len,
-            "kernel void cml_kernel(\n"
-            "    device const float* A  [[buffer(0)]],\n"
-            "    device const float* B  [[buffer(1)]],\n"
-            "    device float* C        [[buffer(2)]],\n"
-            "    constant uint& M       [[buffer(3)]],\n"
-            "    constant uint& N       [[buffer(4)]],\n"
-            "    constant uint& K       [[buffer(5)]],\n"
-            "    uint2 tid [[thread_position_in_threadgroup]],\n"
-            "    uint2 gid [[threadgroup_position_in_grid]]\n"
-            ") {\n"
-            "    threadgroup float As[16][16];\n"
-            "    threadgroup float Bs[16][16];\n"
-            "    uint row = gid.y * 16 + tid.y;\n"
-            "    uint col = gid.x * 16 + tid.x;\n"
-            "    float acc = 0.0f;\n"
-            "    uint num_tiles = (K + 15) / 16;\n"
-            "    for (uint t = 0; t < num_tiles; t++) {\n"
-            "        uint a_col = t * 16 + tid.x;\n"
-            "        uint b_row = t * 16 + tid.y;\n"
-            "        As[tid.y][tid.x] = (row < M && a_col < K) ? A[row * K + a_col] : 0.0f;\n"
-            "        Bs[tid.y][tid.x] = (b_row < K && col < N) ? B[b_row * N + col] : 0.0f;\n"
-            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "        for (uint k = 0; k < 16; k++) acc += As[tid.y][k] * Bs[k][tid.x];\n"
-            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    }\n"
-            "    if (row < M && col < N) C[row * N + col] = acc;\n"
-            "}\n");
-        return buf;
-    }
 
     if (type == UOP_CONV2D) {
         buf_appendf(&buf, &cap, &len,
@@ -365,6 +336,27 @@ static void mtl_dyn_cache_insert(CMLMetalBackend* b, int uop_type, void* pso) {
     b->dyn_cache[b->dyn_cache_count].uop_type = uop_type;
     b->dyn_cache[b->dyn_cache_count].pso      = pso;
     b->dyn_cache_count++;
+}
+
+/**
+ * The pipeline generated for an op type, compiled on first use; the caller releases it.
+ * @param b CMLMetalBackend*
+ * @param type UOpType
+ * @return void*
+ */
+static void* mtl_dyn_pipeline(CMLMetalBackend* b, UOpType type) {
+    void* pso = mtl_dyn_cache_lookup(b, (int)type);
+    if (pso) return (void*)CFRetain((CFTypeRef)pso);
+
+    char* msl = cml_metal_generate_msl(type);
+    if (!msl) return NULL;
+    CMLMetalKernel* k = cml_metal_compile_msl(b, msl, "cml_kernel");
+    free(msl);
+    if (!k) return NULL;
+    mtl_dyn_cache_insert(b, (int)type, k->pipeline);
+    pso = (void*)CFRetain((CFTypeRef)k->pipeline);
+    cml_metal_kernel_free(k);
+    return pso;
 }
 
 
@@ -784,17 +776,14 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                         rc = (!cmdBuf || [cmdBuf error]) ? -1 : 0;
                     }
                 } else if (M > 0 && N > 0) {
-                    char* msl = cml_metal_generate_msl(node->type);
-                    if (!msl) { rc = -1; goto check_rc; }
-                    CMLMetalKernel* k = cml_metal_compile_msl(backend, msl, "cml_kernel");
-                    free(msl);
-                    if (!k) { rc = -1; goto check_rc; }
+                    void* dpso = mtl_dyn_pipeline(backend, node->type);
+                    if (!dpso) { rc = -1; goto check_rc; }
 
                     @autoreleasepool {
                         id<MTLCommandQueue> queue =
                             (__bridge id<MTLCommandQueue>)backend->command_queue;
                         id<MTLComputePipelineState> pso =
-                            (__bridge id<MTLComputePipelineState>)k->pipeline;
+                            (__bridge id<MTLComputePipelineState>)dpso;
 
                         id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
@@ -806,17 +795,19 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                         [enc setBytes:&uM length:4 atIndex:3];
                         [enc setBytes:&uN length:4 atIndex:4];
                         [enc setBytes:&uK length:4 atIndex:5];
-                        size_t ng_x = ((size_t)N + 15) / 16;
-                        size_t ng_y = ((size_t)M + 15) / 16;
-                        MTLSize gs = MTLSizeMake(ng_x, ng_y, 1);
-                        MTLSize ls = MTLSizeMake(16, 16, 1);
+                        const NSUInteger T = CML_KIR_MATMUL_TILE;
+                        uint32_t tiles = (uint32_t)(((NSUInteger)K + T - 1) / T);
+                        [enc setBytes:&tiles length:4 atIndex:6];
+                        MTLSize gs = MTLSizeMake(((NSUInteger)N + T - 1) / T,
+                                                 ((NSUInteger)M + T - 1) / T, 1);
+                        MTLSize ls = MTLSizeMake(T, T, 1);
                         [enc dispatchThreadgroups:gs threadsPerThreadgroup:ls];
                         [enc endEncoding];
                         [cmdBuf commit];
                         [cmdBuf waitUntilCompleted];
                         rc = (!cmdBuf || [cmdBuf error]) ? -1 : 0;
                     }
-                    cml_metal_kernel_free(k);
+                    CFRelease((CFTypeRef)dpso);
                 } else {
                     rc = -1;
                 }
@@ -863,21 +854,8 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                         rc = (!cmdBuf || [cmdBuf error]) ? -1 : 0;
                     }
                 } else {
-                    void* cached_dpso = mtl_dyn_cache_lookup(backend, (int)node->type);
-
-                    if (!cached_dpso) {
-                        char* msl = cml_metal_generate_msl(node->type);
-                        if (!msl) { rc = -1; goto check_rc; }
-                        CMLMetalKernel* k = cml_metal_compile_msl(backend, msl, "cml_kernel");
-                        free(msl);
-                        if (!k) { rc = -1; goto check_rc; }
-                        mtl_dyn_cache_insert(backend, (int)node->type, k->pipeline);
-                        cached_dpso = k->pipeline;
-                        CFRetain((CFTypeRef)cached_dpso);
-                        cml_metal_kernel_free(k);
-                    } else {
-                        CFRetain((CFTypeRef)cached_dpso);
-                    }
+                    void* cached_dpso = mtl_dyn_pipeline(backend, node->type);
+                    if (!cached_dpso) { rc = -1; goto check_rc; }
 
                     if (is_full_reduce(node->type)) {
                         rc = exec_reduce(backend, backend->command_queue, cached_dpso,
