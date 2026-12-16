@@ -201,7 +201,7 @@ static int ptxi_exec_line(PtxiState* st, char* line) {
     int na     = ptxi_split(args_buf, a);
 
     char db;
-    int di;
+    int di       = 0;
     bool has_dst = na > 0 && ptxi_reg(a[0], &db, &di);
 
 #define NEED(k)                                                                                    \

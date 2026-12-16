@@ -880,9 +880,9 @@ static void test_fused_typed_index(void) {
             REQUIRE(cpu_execute_node(&node) == 0);
             size_t size = cml_dtype_size(dt);
             for (int i = 0; i < N; i++) {
-                uint64_t want = 0;
-                cml_store_f64(&want, 0, dt, -cml_load_f64(xd, (size_t)maps[m][i], dt));
-                REQUIRE(memcmp(&want, (char*)expected + (size_t)i * size, size) == 0);
+                uint64_t want[2] = {0}; /* complex128 stores two doubles */
+                cml_store_f64(want, 0, dt, -cml_load_f64(xd, (size_t)maps[m][i], dt));
+                REQUIRE(memcmp(want, (char*)expected + (size_t)i * size, size) == 0);
             }
             check_fused_roundtrip(&node, &got);
             ops[0] = UOP_ADD;
