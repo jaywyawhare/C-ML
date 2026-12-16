@@ -74,6 +74,43 @@ static void check_reductions(void) {
         cml_free(data);
     }
 }
+
+/** 2D matmul through BACKEND=metal matches a plain loop for sizes that are not whole tiles. */
+static void check_matmul(void) {
+    static const int dims[][3] = {{1, 1, 1}, {3, 17, 5}, {16, 16, 16}, {33, 47, 65}, {64, 64, 64}};
+    for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); d++) {
+        int m = dims[d][0], n = dims[d][1], k = dims[d][2];
+        int sa[] = {m, k}, sb[] = {k, n};
+        TensorConfig cfg = {0};
+        float* a         = (float*)cml_malloc((size_t)(m * k) * sizeof(float));
+        float* b         = (float*)cml_malloc((size_t)(k * n) * sizeof(float));
+        REQUIRE(a != NULL && b != NULL);
+        for (int i = 0; i < m * k; i++)
+            a[i] = (float)(i * 7 % 23) * 0.1f - 1.0f;
+        for (int i = 0; i < k * n; i++)
+            b[i] = (float)(i * 5 % 19) * 0.1f - 0.9f;
+        setenv("BACKEND", "metal", 1);
+        Tensor* ta = tensor_from_data(a, sa, 2, &cfg);
+        Tensor* tb = tensor_from_data(b, sb, 2, &cfg);
+        Tensor* tc = uop_matmul(ta, tb);
+        float* got = (float*)tensor_data_ptr(tc);
+        REQUIRE(got != NULL);
+        for (int r = 0; r < m; r++)
+            for (int c = 0; c < n; c++) {
+                float want = 0.0f;
+                for (int i = 0; i < k; i++)
+                    want += a[r * k + i] * b[i * n + c];
+                REQUIRE(fabsf(got[r * n + c] - want) <= 1e-4f);
+            }
+        tensor_free(ta);
+        tensor_free(tb);
+        tensor_free(tc);
+        cml_reset_ir_context();
+        unsetenv("BACKEND");
+        cml_free(a);
+        cml_free(b);
+    }
+}
 #endif
 
 int main(void) {
@@ -134,6 +171,10 @@ int main(void) {
 
         printf("  test_metal_reductions...");
         check_reductions();
+        printf(" PASS\n");
+
+        printf("  test_metal_matmul...");
+        check_matmul();
         printf(" PASS\n");
 
         printf("  test_metal_backend_free...");

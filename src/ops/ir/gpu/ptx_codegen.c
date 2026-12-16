@@ -606,7 +606,7 @@ char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_na
 }
 
 /**
- * Generate PTX source for a naive (one-thread-per-output) matmul kernel.
+ * Generate PTX source for a tiled matmul kernel.
  * @param cg (CMLPTXCodegen*)
  * @param kernel_name (const char*)
  * @return (char*)
@@ -615,75 +615,6 @@ char* cml_ptx_gen_matmul(CMLPTXCodegen* cg, const char* kernel_name) {
     CMLKernelIR k;
     cml_kir_build_matmul(&k);
     return ptx_from_kir(cg, &k, kernel_name);
-}
-
-/**
- * Generate PTX source for a shared-memory tiled matmul kernel.
- * @param cg (CMLPTXCodegen*)
- * @param kernel_name (const char*)
- * @return (char*)
- */
-char* cml_ptx_gen_tiled_matmul(CMLPTXCodegen* cg, const char* kernel_name) {
-    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
-        return NULL;
-
-    char* src = (char*)cml_malloc(CUDA_SRC_BUF_SIZE);
-    if (!src)
-        return NULL;
-
-    int pos = 0;
-    pos += snprintf(src + pos, (size_t)(CUDA_SRC_BUF_SIZE - pos),
-                    "#define TILE_SIZE 16\n\n"
-                    "extern \"C\" __global__ void %s(\n"
-                    "    const float* __restrict__ A,\n"
-                    "    const float* __restrict__ B,\n"
-                    "    float* __restrict__ C,\n"
-                    "    int M, int N, int K)\n"
-                    "{\n"
-                    "    __shared__ float As[TILE_SIZE][TILE_SIZE];\n"
-                    "    __shared__ float Bs[TILE_SIZE][TILE_SIZE];\n"
-                    "\n"
-                    "    int row = blockIdx.y * TILE_SIZE + threadIdx.y;\n"
-                    "    int col = blockIdx.x * TILE_SIZE + threadIdx.x;\n"
-                    "\n"
-                    "    float acc = 0.0f;\n"
-                    "    int numTiles = (K + TILE_SIZE - 1) / TILE_SIZE;\n"
-                    "\n"
-                    "    for (int t = 0; t < numTiles; t++) {\n"
-                    "        int aCol = t * TILE_SIZE + threadIdx.x;\n"
-                    "        int bRow = t * TILE_SIZE + threadIdx.y;\n"
-                    "\n"
-                    "        // Load tile from A into shared memory\n"
-                    "        if (row < M && aCol < K)\n"
-                    "            As[threadIdx.y][threadIdx.x] = A[row * K + aCol];\n"
-                    "        else\n"
-                    "            As[threadIdx.y][threadIdx.x] = 0.0f;\n"
-                    "\n"
-                    "        // Load tile from B into shared memory\n"
-                    "        if (bRow < K && col < N)\n"
-                    "            Bs[threadIdx.y][threadIdx.x] = B[bRow * N + col];\n"
-                    "        else\n"
-                    "            Bs[threadIdx.y][threadIdx.x] = 0.0f;\n"
-                    "\n"
-                    "        __syncthreads();\n"
-                    "\n"
-                    "        // Compute partial dot product for this tile\n"
-                    "        for (int k = 0; k < TILE_SIZE; k++) {\n"
-                    "            acc += As[threadIdx.y][k] * Bs[k][threadIdx.x];\n"
-                    "        }\n"
-                    "\n"
-                    "        __syncthreads();\n"
-                    "    }\n"
-                    "\n"
-                    "    // Write result\n"
-                    "    if (row < M && col < N) {\n"
-                    "        C[row * N + col] = acc;\n"
-                    "    }\n"
-                    "}\n",
-                    kernel_name);
-
-    cg->kernel_count++;
-    return src;
 }
 
 /**
@@ -1084,15 +1015,15 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
             cml_cuda_memcpy_h2d(cuda, d_B, b->data, b_bytes) != 0)
             goto matmul_cleanup;
 
-        int32_t M    = (int32_t)a->shape[a->ndim - 2];
-        int32_t K    = (int32_t)a->shape[a->ndim - 1];
-        int32_t N    = (int32_t)b->shape[b->ndim - 1];
-        void* args[] = {&d_A, &d_B, &d_C, &M, &N, &K};
+        int32_t M     = (int32_t)a->shape[a->ndim - 2];
+        int32_t K     = (int32_t)a->shape[a->ndim - 1];
+        int32_t N     = (int32_t)b->shape[b->ndim - 1];
+        const int T   = CML_KIR_MATMUL_TILE;
+        int32_t tiles = (K + T - 1) / T;
+        void* args[]  = {&d_A, &d_B, &d_C, &M, &N, &K, &tiles};
 
-        int grid_x = (M + 15) / 16;
-        int grid_y = (N + 15) / 16;
-        cml_cuda_kernel_set_launch_config(kernel, grid_x, grid_y, 1, 16, 16, 1);
-        if (cml_cuda_launch_kernel(cuda, kernel, args, 6) == 0) {
+        cml_cuda_kernel_set_launch_config(kernel, (N + T - 1) / T, (M + T - 1) / T, 1, T, T, 1);
+        if (cml_cuda_launch_kernel(cuda, kernel, args, 7) == 0) {
             if (cml_cuda_synchronize(cuda) == 0 &&
                 cml_cuda_memcpy_d2h(cuda, out->data, d_C, out_bytes) == 0)
                 result = 0;

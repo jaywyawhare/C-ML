@@ -14,6 +14,7 @@
 #define PTXI_MAX_PARAMS 8
 #define PTXI_ADDR_SHIFT 40
 #define PTXI_MAX_STEPS 1000000
+#define PTXI_SHARED_ID PTXI_MAX_BUFS /* buffer id in the address of group memory */
 
 typedef struct {
     const char* name;
@@ -40,7 +41,8 @@ typedef struct {
 
     uint32_t tid[2], ctaid[2], ntid[2];
     const uint32_t* scalars; /* values for the scalar params in order; NULL passes n to each */
-    char label[32];          /* target of the branch just taken */
+    PtxiBuffer shared;
+    char label[32]; /* target of the branch just taken */
     char err[256];
 } PtxiState;
 
@@ -146,10 +148,11 @@ static int ptxi_split(char* s, char* out[4]) {
     return n;
 }
 
-static bool ptxi_decode_addr(PtxiState* st, uint64_t addr, float** slot) {
-    int bi       = (int)(addr >> PTXI_ADDR_SHIFT);
-    uint64_t off = addr & (((uint64_t)1 << PTXI_ADDR_SHIFT) - 1);
-    if (bi < 0 || bi >= st->num_bufs || !st->bufs[bi].data) {
+static bool ptxi_decode_addr(PtxiState* st, bool shared, uint64_t addr, float** slot) {
+    int bi                = (int)(addr >> PTXI_ADDR_SHIFT);
+    uint64_t off          = addr & (((uint64_t)1 << PTXI_ADDR_SHIFT) - 1);
+    const PtxiBuffer* buf = bi == PTXI_SHARED_ID ? &st->shared : &st->bufs[bi % PTXI_MAX_BUFS];
+    if (shared != (bi == PTXI_SHARED_ID) || (!shared && bi >= st->num_bufs) || !buf->data) {
         snprintf(st->err, sizeof(st->err), "bad buffer id %d in address", bi);
         return false;
     }
@@ -159,12 +162,12 @@ static bool ptxi_decode_addr(PtxiState* st, uint64_t addr, float** slot) {
         return false;
     }
     size_t i = (size_t)(off / sizeof(float));
-    if (i >= st->bufs[bi].numel) {
+    if (i >= buf->numel) {
         snprintf(st->err, sizeof(st->err), "out-of-range access: elem %zu of %zu in '%s'", i,
-                 st->bufs[bi].numel, st->bufs[bi].name);
+                 buf->numel, buf->name);
         return false;
     }
-    *slot = &st->bufs[bi].data[i];
+    *slot = &buf->data[i];
     return true;
 }
 
@@ -193,6 +196,8 @@ static int ptxi_exec_line(PtxiState* st, char* line) {
         return 0;
     if (line[strlen(line) - 1] == ':')
         return 1;
+    if (strncmp(line, "bar.sync ", 9) == 0)
+        return 3;
     if (strncmp(line, "bra ", 4) == 0) {
         snprintf(st->label, sizeof(st->label), "%s:", line + 4);
         return 2;
@@ -245,6 +250,10 @@ static int ptxi_exec_line(PtxiState* st, char* line) {
             st->r[di] = st->ntid[axis];
             return 1;
         }
+        if (st->shared.name && strcmp(a[1], st->shared.name) == 0 && has_dst && db == 'd') {
+            st->rd[di] = (uint64_t)PTXI_SHARED_ID << PTXI_ADDR_SHIFT;
+            return 1;
+        }
         if (!has_dst) {
             snprintf(st->err, sizeof(st->err), "mov to non-register");
             return -1;
@@ -281,18 +290,18 @@ static int ptxi_exec_line(PtxiState* st, char* line) {
         return 1;
     }
 
-    if (strncmp(op, "ld.global.f32", 13) == 0) {
+    if (strncmp(op, "ld.global.f32", 13) == 0 || strncmp(op, "ld.shared.f32", 13) == 0) {
         NEED(2);
         float* slot = NULL;
-        if (!ptxi_decode_addr(st, ptxi_operand_u64(st, a[1]), &slot))
+        if (!ptxi_decode_addr(st, op[3] == 's', ptxi_operand_u64(st, a[1]), &slot))
             return -1;
         DSTF(*slot);
         return 1;
     }
-    if (strncmp(op, "st.global.f32", 13) == 0) {
+    if (strncmp(op, "st.global.f32", 13) == 0 || strncmp(op, "st.shared.f32", 13) == 0) {
         NEED(2);
         float* slot = NULL;
-        if (!ptxi_decode_addr(st, ptxi_operand_u64(st, a[0]), &slot))
+        if (!ptxi_decode_addr(st, op[3] == 's', ptxi_operand_u64(st, a[0]), &slot))
             return -1;
         *slot = ptxi_operand_f(st, a[1]);
         return 1;
@@ -591,21 +600,30 @@ static bool ptxi_bind_params(PtxiState* st, const char* ptx, uint32_t n) {
     return true;
 }
 
+typedef struct {
+    uint32_t r[PTXI_MAX_REG];
+    uint64_t rd[PTXI_MAX_REG];
+    float f[PTXI_MAX_REG];
+    bool p[PTXI_MAX_REG];
+    const char* at; /* where to resume; NULL once the thread has returned */
+} PtxiThread;
+
 /**
- * Run one thread from the start of the kernel body until it returns.
+ * Run one thread until it returns or reaches a barrier.
  * @param st (PtxiState*)
  * @param body (const char*)
+ * @param th (PtxiThread*)
  * @return (bool)
  */
-static bool ptxi_run_thread(PtxiState* st, const char* body) {
-    memset(st->r, 0, sizeof(st->r));
-    memset(st->rd, 0, sizeof(st->rd));
-    memset(st->f, 0, sizeof(st->f));
-    memset(st->p, 0, sizeof(st->p));
+static bool ptxi_run_thread(PtxiState* st, const char* body, PtxiThread* th) {
+    memcpy(st->r, th->r, sizeof(st->r));
+    memcpy(st->rd, th->rd, sizeof(st->rd));
+    memcpy(st->f, th->f, sizeof(st->f));
+    memcpy(st->p, th->p, sizeof(st->p));
 
     char buf[256];
-    const char* q = body;
-    for (int step = 0; *q; step++) {
+    const char* q = th->at;
+    for (int step = 0; q && *q; step++) {
         if (step >= PTXI_MAX_STEPS) {
             snprintf(st->err, sizeof(st->err), "thread did not finish");
             return false;
@@ -622,23 +640,27 @@ static bool ptxi_run_thread(PtxiState* st, const char* body) {
         int rc = ptxi_exec_line(st, buf);
         if (rc < 0)
             return false;
+        q = rc == 0 || !nl ? NULL : nl + 1;
         if (rc == 2) {
             q = strstr(body, st->label);
             if (!q) {
                 snprintf(st->err, sizeof(st->err), "no such label");
                 return false;
             }
-            continue;
         }
-        if (rc == 0 || !nl)
+        if (rc == 3)
             break;
-        q = nl + 1;
     }
+    th->at = q;
+    memcpy(th->r, st->r, sizeof(st->r));
+    memcpy(th->rd, st->rd, sizeof(st->rd));
+    memcpy(th->f, st->f, sizeof(st->f));
+    memcpy(th->p, st->p, sizeof(st->p));
     return true;
 }
 
 /**
- * Run a kernel over a 2D grid of blocks, one thread at a time.
+ * Run a kernel over a 2D grid of blocks; the threads of a block run in turn between barriers.
  * @param st (PtxiState*)
  * @param ptx (const char*)
  * @param n (uint32_t)
@@ -657,17 +679,45 @@ static bool ptxi_run_grid(PtxiState* st, const char* ptx, uint32_t n, const uint
         snprintf(st->err, sizeof(st->err), "no kernel body");
         return false;
     }
-    for (uint32_t i = 0; i < grid[0] * grid[1] * block[0] * block[1]; i++) {
-        uint32_t threads = block[0] * block[1], t = i % threads, b = i / threads;
-        for (int axis = 0; axis < 2; axis++) {
-            st->ntid[axis]  = block[axis];
-            st->tid[axis]   = axis ? t / block[0] : t % block[0];
-            st->ctaid[axis] = axis ? b / grid[0] : b % grid[0];
+    body++;
+
+    uint32_t threads = block[0] * block[1];
+    PtxiThread* th   = (PtxiThread*)malloc(threads * sizeof(*th));
+    char name[32]    = {0};
+    size_t bytes     = 0;
+    const char* decl = strstr(body, ".shared ");
+    bool ok          = th != NULL;
+    if (decl)
+        ok = ok && sscanf(decl, ".shared .align 4 .b8 %31[^[][%zu]", name, &bytes) == 2;
+    float* shared = (float*)malloc(bytes + sizeof(float));
+    st->shared    = (PtxiBuffer){decl ? name : NULL, shared, bytes / sizeof(float)};
+    ok            = ok && shared;
+
+    for (uint32_t b = 0; b < grid[0] * grid[1] && ok; b++) {
+        memset(th, 0, threads * sizeof(*th));
+        for (uint32_t t = 0; t < threads; t++)
+            th[t].at = body;
+        for (size_t i = 0; i < st->shared.numel; i++)
+            shared[i] = NAN;
+        while (ok && th[0].at) {
+            for (uint32_t t = 0; t < threads && ok; t++) {
+                for (int axis = 0; axis < 2; axis++) {
+                    st->ntid[axis]  = block[axis];
+                    st->tid[axis]   = axis ? t / block[0] : t % block[0];
+                    st->ctaid[axis] = axis ? b / grid[0] : b % grid[0];
+                }
+                ok = ptxi_run_thread(st, body, &th[t]);
+                if (ok && th[t].at != th[0].at) {
+                    snprintf(st->err, sizeof(st->err), "threads stopped at different barriers");
+                    ok = false;
+                }
+            }
         }
-        if (!ptxi_run_thread(st, body + 1))
-            return false;
     }
-    return true;
+    free(th);
+    free(shared);
+    st->shared = (PtxiBuffer){0};
+    return ok;
 }
 
 static void ptxi_add_buffer(PtxiState* st, const char* name, float* data, size_t numel) {

@@ -9,6 +9,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -22,20 +23,36 @@ typedef union {
     bool b;
 } KirValue;
 
+typedef struct {
+    KirValue v[CML_KIR_MAX_INSTS];
+    int pc;
+} KirThread;
+
+typedef struct {
+    const CMLKernelIR* k;
+    const KirBuffer* bufs;
+    const uint32_t* params;
+    int close[CML_KIR_MAX_INSTS]; /* the matching bracket of each loop and if */
+    float* shared;
+    int* writer; /* thread that wrote each group memory element since the last barrier, or -1 */
+    int* reader; /* likewise for reads, or -2 for several threads */
+} KirGroup;
+
 /**
- * Run one thread; NULL on success, else the reason it stopped.
- * @param k (const CMLKernelIR*)
- * @param bufs (const KirBuffer*)
- * @param params (const uint32_t*)
+ * Run one thread to its next barrier or the end; NULL on success, else the reason it stopped.
+ * @param g (KirGroup*)
+ * @param th (KirThread*)
+ * @param id (int)
  * @param gid (const uint32_t[2])
- * @param close (const int*)
+ * @param lid (const uint32_t[2])
  * @return (const char*)
  */
-static const char* kir_run_thread(const CMLKernelIR* k, const KirBuffer* bufs,
-                                  const uint32_t* params, const uint32_t gid[2], const int* close) {
-    KirValue v[CML_KIR_MAX_INSTS];
-    memset(v, 0, sizeof(v));
-    for (int i = 0; i < k->num_insts; i++) {
+static const char* kir_run_thread(KirGroup* g, KirThread* th, int id, const uint32_t gid[2],
+                                  const uint32_t lid[2]) {
+    const CMLKernelIR* k = g->k;
+    const int* close     = g->close;
+    KirValue* v          = th->v;
+    for (int i = th->pc; i < k->num_insts; i++) {
         const CMLKirInst* in = &k->insts[i];
         KirValue a = v[in->src[0]], b = v[in->src[1]], c = v[in->src[2]];
         switch (in->op) {
@@ -46,10 +63,33 @@ static const char* kir_run_thread(const CMLKernelIR* k, const KirBuffer* bufs,
             v[i].f = in->imm.f;
             break;
         case CML_KIR_PARAM:
-            v[i].u = params[in->imm.u];
+            v[i].u = g->params[in->imm.u];
             break;
         case CML_KIR_GLOBAL_ID:
             v[i].u = gid[in->imm.u];
+            break;
+        case CML_KIR_LOCAL_ID:
+            v[i].u = lid[in->imm.u];
+            break;
+        case CML_KIR_BARRIER:
+            th->pc = i + 1;
+            return NULL;
+        case CML_KIR_SHARED_LOAD:
+            if (a.u >= (uint32_t)k->shared_size)
+                return "group memory load out of range";
+            if (g->writer[a.u] >= 0 && g->writer[a.u] != id)
+                return "data race: read of another thread's write with no barrier between";
+            g->reader[a.u] = g->reader[a.u] == -1 || g->reader[a.u] == id ? id : -2;
+            v[i].f         = g->shared[a.u];
+            break;
+        case CML_KIR_SHARED_STORE:
+            if (a.u >= (uint32_t)k->shared_size)
+                return "group memory store out of range";
+            if ((g->writer[a.u] >= 0 && g->writer[a.u] != id) ||
+                (g->reader[a.u] != -1 && g->reader[a.u] != id))
+                return "data race: write to an element another thread used with no barrier between";
+            g->writer[a.u] = id;
+            g->shared[a.u] = b.f;
             break;
         case CML_KIR_UADD:
             v[i].u = a.u + b.u;
@@ -109,14 +149,14 @@ static const char* kir_run_thread(const CMLKernelIR* k, const KirBuffer* bufs,
             v[i].f = a.b ? b.f : c.f;
             break;
         case CML_KIR_LOAD:
-            if (a.u >= bufs[in->imm.u].numel)
+            if (a.u >= g->bufs[in->imm.u].numel)
                 return "load out of range";
-            v[i].f = bufs[in->imm.u].data[a.u];
+            v[i].f = g->bufs[in->imm.u].data[a.u];
             break;
         case CML_KIR_STORE:
-            if (a.u >= bufs[in->imm.u].numel)
+            if (a.u >= g->bufs[in->imm.u].numel)
                 return "store out of range";
-            bufs[in->imm.u].data[a.u] = b.f;
+            g->bufs[in->imm.u].data[a.u] = b.f;
             break;
         case CML_KIR_VAR:
             v[i].f = a.f;
@@ -145,34 +185,67 @@ static const char* kir_run_thread(const CMLKernelIR* k, const KirBuffer* bufs,
             return "unknown op";
         }
     }
+    th->pc = k->num_insts;
     return NULL;
 }
 
 /**
- * Verify a kernel and run every thread of a grid; NULL on success, else the reason it failed.
+ * Verify a kernel and run it over a grid of groups; NULL on success, else the reason it failed.
+ * Threads of a group run one after another between barriers, and unsynchronised use of group
+ * memory by two threads is an error.
  * @param k (const CMLKernelIR*)
  * @param bufs (const KirBuffer*)
  * @param params (const uint32_t*)
- * @param threads_x (uint32_t)
- * @param threads_y (uint32_t)
+ * @param grid (const uint32_t[2])
+ * @param block (const uint32_t[2])
  * @return (const char*)
  */
 static const char* kir_run(const CMLKernelIR* k, const KirBuffer* bufs, const uint32_t* params,
-                           uint32_t threads_x, uint32_t threads_y) {
+                           const uint32_t grid[2], const uint32_t block[2]) {
     const char* err = cml_kir_verify(k);
-    int close[CML_KIR_MAX_INSTS], open[CML_KIR_MAX_INSTS], depth = 0;
-    for (int i = 0; i < k->num_insts && !err; i++) {
+    if (err)
+        return err;
+    KirGroup g = {.k = k, .bufs = bufs, .params = params};
+    int open[CML_KIR_MAX_INSTS], depth = 0;
+    for (int i = 0; i < k->num_insts; i++) {
         CMLKirOp op = k->insts[i].op;
         if (op == CML_KIR_LOOP || op == CML_KIR_IF)
             open[depth++] = i;
         if (op == CML_KIR_ENDLOOP || op == CML_KIR_ENDIF) {
-            close[i]           = open[--depth];
-            close[open[depth]] = i;
+            g.close[i]           = open[--depth];
+            g.close[open[depth]] = i;
         }
     }
-    for (uint32_t y = 0; y < threads_y; y++)
-        for (uint32_t x = 0; x < threads_x && !err; x++)
-            err = kir_run_thread(k, bufs, params, (const uint32_t[2]){x, y}, close);
+
+    int threads   = (int)(block[0] * block[1]);
+    size_t cells  = (size_t)k->shared_size + 1;
+    KirThread* th = (KirThread*)malloc((size_t)threads * sizeof(*th));
+    g.shared      = (float*)malloc(cells * sizeof(float));
+    g.writer      = (int*)malloc(cells * sizeof(int));
+    g.reader      = (int*)malloc(cells * sizeof(int));
+    if (!th || !g.shared || !g.writer || !g.reader)
+        err = "out of memory";
+    for (uint32_t group = 0; group < grid[0] * grid[1] && !err; group++) {
+        memset(th, 0, (size_t)threads * sizeof(*th));
+        for (size_t c = 0; c < cells; c++)
+            g.shared[c] = NAN;
+        while (!err && th[0].pc < k->num_insts) {
+            memset(g.writer, 0xff, cells * sizeof(int));
+            memset(g.reader, 0xff, cells * sizeof(int));
+            for (int t = 0; t < threads && !err; t++) {
+                uint32_t lid[2] = {(uint32_t)t % block[0], (uint32_t)t / block[0]};
+                uint32_t gid[2] = {group % grid[0] * block[0] + lid[0],
+                                   group / grid[0] * block[1] + lid[1]};
+                err             = kir_run_thread(&g, &th[t], t, gid, lid);
+                if (!err && th[t].pc != th[0].pc)
+                    err = "threads of a group stopped at different barriers";
+            }
+        }
+    }
+    free(th);
+    free(g.shared);
+    free(g.writer);
+    free(g.reader);
     return err;
 }
 
