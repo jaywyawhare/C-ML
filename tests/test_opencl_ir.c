@@ -245,6 +245,80 @@ static void test_gpu_max_reduce_nan(void) {
     cml_free(data);
 }
 
+/**
+ * Pinned intermediates keep their values when the GPU graph consumes them.
+ * @return void
+ */
+static void test_gpu_pinned_intermediates(void) {
+    printf("Testing GPU pinned intermediates...\n");
+    TensorConfig cfg = {0};
+    int ok           = 1;
+
+    int n = 4096, shape1[] = {n};
+    float* x = cml_malloc(n * sizeof(float));
+    for (int i = 0; i < n; i++)
+        x[i] = (float)(i % 13) - 6.0f;
+    setenv("BACKEND", "opencl", 1);
+    Tensor* tx = tensor_from_data(x, shape1, 1, &cfg);
+    Tensor* sq = uop_mul(tx, tx);
+    tensor_pin(sq);
+    Tensor* r   = uop_add(sq, tx);
+    float* rd   = tensor_data_ptr(r);
+    float* sqd  = tensor_data_ptr(sq);
+    int elem_ok = rd && sqd;
+    for (int i = 0; elem_ok && i < n; i++)
+        elem_ok = sqd[i] == x[i] * x[i] && rd[i] == x[i] * x[i] + x[i];
+    CHECK("pinned elementwise intermediate is readable", elem_ok);
+    ok = ok && elem_ok;
+    tensor_free(r);
+    tensor_free(sq);
+    tensor_free(tx);
+    cml_reset_ir_context();
+
+    int M = 128, N = 128, K = 16;
+    int sa[] = {M, K}, sb[] = {K, N}, sbias[] = {N};
+    float* a    = cml_malloc((size_t)M * K * sizeof(float));
+    float* bm   = cml_malloc((size_t)K * N * sizeof(float));
+    float* bias = cml_malloc((size_t)N * sizeof(float));
+    for (int i = 0; i < M * K; i++)
+        a[i] = (float)((i % 7) - 3);
+    for (int i = 0; i < K * N; i++)
+        bm[i] = (float)((i % 5) - 2);
+    for (int j = 0; j < N; j++)
+        bias[j] = (float)((j % 9) - 4);
+    Tensor* ta  = tensor_from_data(a, sa, 2, &cfg);
+    Tensor* tb  = tensor_from_data(bm, sb, 2, &cfg);
+    Tensor* tbs = tensor_from_data(bias, sbias, 1, &cfg);
+    Tensor* mm  = uop_matmul(ta, tb);
+    tensor_pin(mm);
+    Tensor* biased = uop_add(mm, tbs);
+    Tensor* act    = uop_relu(biased);
+    float* actd    = tensor_data_ptr(act);
+    float* mmd     = tensor_data_ptr(mm);
+    int mm_ok      = actd && mmd;
+    for (int i = 0; mm_ok && i < M; i++)
+        for (int j = 0; mm_ok && j < N; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; k++)
+                acc += a[i * K + k] * bm[k * N + j];
+            float want = acc + bias[j] > 0.0f ? acc + bias[j] : 0.0f;
+            mm_ok      = mmd[i * N + j] == acc && actd[i * N + j] == want;
+        }
+    CHECK("pinned matmul under bias+relu is readable", mm_ok);
+    tensor_free(act);
+    tensor_free(biased);
+    tensor_free(mm);
+    tensor_free(ta);
+    tensor_free(tb);
+    tensor_free(tbs);
+    cml_reset_ir_context();
+    unsetenv("BACKEND");
+    cml_free(x);
+    cml_free(a);
+    cml_free(bm);
+    cml_free(bias);
+}
+
 static void test_elementwise(void) {
     printf("Testing elementwise ops on GPU...\n");
     int n       = 1024;
@@ -393,6 +467,7 @@ int main(void) {
     test_gpu_unary_validation();
     test_gpu_reduction_validation();
     test_gpu_max_reduce_nan();
+    test_gpu_pinned_intermediates();
     test_elementwise();
     test_large_matmul_perf();
 

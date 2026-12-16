@@ -289,7 +289,7 @@ static CMLOCLBufferEntry* ocl_find_cached_input(CMLOpenCLIRBackend* b, void* dat
  * @return (cl_mem)
  */
 static cl_mem ocl_ensure_gpu(CMLOpenCLIRBackend* b, Tensor* t) {
-    if (!t || !t->data)
+    if (!t)
         return NULL;
 
     size_t bytes = t->numel * cml_dtype_size(t->dtype);
@@ -304,6 +304,8 @@ static cl_mem ocl_ensure_gpu(CMLOpenCLIRBackend* b, Tensor* t) {
             return NULL;
         return e->gpu_buf;
     }
+    if (!t->data)
+        return NULL;
 
     CMLOCLBufferEntry* cached = ocl_find_cached_input(b, t->data, bytes);
     if (cached) {
@@ -1625,7 +1627,7 @@ static bool ocl_node_gpu_ok(struct IRNode* node) {
 }
 
 /**
- * True if any node after `from` reads tensor `t`, other than `skip_a`/`skip_b`.
+ * True if `t` is pinned or any node after `from` other than `skip_a`/`skip_b` reads it.
  * @param from (struct IRNode*)
  * @param t (Tensor*)
  * @param skip_a (struct IRNode*)
@@ -1634,6 +1636,8 @@ static bool ocl_node_gpu_ok(struct IRNode* node) {
  */
 static bool ocl_tensor_used_later(struct IRNode* from, Tensor* t, struct IRNode* skip_a,
                                   struct IRNode* skip_b) {
+    if (t->external_refs > 0)
+        return true;
     for (struct IRNode* n = from->next; n; n = n->next) {
         if (n == skip_a || n == skip_b)
             continue;
@@ -1905,7 +1909,7 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
                         break;
                     later = later->next;
                 }
-                if (!consumed)
+                if (!consumed || t->external_refs > 0)
                     ocl_download(b, t);
             }
         }
