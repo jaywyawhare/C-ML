@@ -1280,41 +1280,40 @@ static int ocl_matmul_batched(CMLOpenCLIRBackend* b, Tensor* a, Tensor* bb, cl_m
     size_t sb = (size_t)Kb * N * sizeof(float);
     size_t so = (size_t)M * N * sizeof(float);
 
-    for (int64_t g = 0; g < batches; g++) {
-        size_t off_a = (batch_a == 1 ? 0 : (size_t)g) * sa;
-        size_t off_b = (batch_b == 1 ? 0 : (size_t)g) * sb;
-        size_t off_o = (size_t)g * so;
-        if (off_a % align_bytes || off_b % align_bytes || off_o % align_bytes)
-            return -1;
+    cl_mem* subs = cml_malloc((size_t)batches * 3 * sizeof(cl_mem));
+    if (!subs)
+        return -1;
+    int64_t nsubs = 0;
+    int rc        = 0;
 
-        cl_int err          = CL_SUCCESS;
-        cl_buffer_region ra = {off_a, sa}, rb = {off_b, sb}, ro = {off_o, so};
-        cl_mem sub_a =
-            clCreateSubBuffer(buf_a, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &ra, &err);
-        if (err != CL_SUCCESS)
-            return -1;
-        cl_mem sub_b =
-            clCreateSubBuffer(buf_b, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rb, &err);
-        if (err != CL_SUCCESS) {
-            clReleaseMemObject(sub_a);
-            return -1;
+    for (int64_t g = 0; g < batches && rc == 0; g++) {
+        cl_mem parents[3]           = {buf_a, buf_b, buf_out};
+        cl_buffer_region regions[3] = {{(batch_a == 1 ? 0 : (size_t)g) * sa, sa},
+                                       {(batch_b == 1 ? 0 : (size_t)g) * sb, sb},
+                                       {(size_t)g * so, so}};
+        cl_mem* sub                 = &subs[nsubs];
+        for (int i = 0; i < 3 && rc == 0; i++) {
+            cl_int err = CL_MISALIGNED_SUB_BUFFER_OFFSET;
+            if (regions[i].origin % align_bytes == 0)
+                sub[i] = clCreateSubBuffer(parents[i], CL_MEM_READ_WRITE,
+                                           CL_BUFFER_CREATE_TYPE_REGION, &regions[i], &err);
+            if (err == CL_SUCCESS)
+                nsubs++;
+            else
+                rc = -1;
         }
-        cl_mem sub_o =
-            clCreateSubBuffer(buf_out, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &ro, &err);
-        if (err != CL_SUCCESS) {
-            clReleaseMemObject(sub_a);
-            clReleaseMemObject(sub_b);
-            return -1;
-        }
-
-        int rc = ocl_matmul_2d(b, M, N, K, sub_a, sub_b, sub_o);
-        clReleaseMemObject(sub_a);
-        clReleaseMemObject(sub_b);
-        clReleaseMemObject(sub_o);
-        if (rc != 0)
-            return -1;
+        if (rc == 0)
+            rc = ocl_matmul_2d(b, M, N, K, sub[0], sub[1], sub[2]);
     }
-    return 0;
+
+#ifdef __APPLE__
+    /* Apple's driver frees a released sub-buffer even while a queued kernel still uses it. */
+    clFinish(b->queue);
+#endif
+    for (int64_t i = 0; i < nsubs; i++)
+        clReleaseMemObject(subs[i]);
+    cml_free(subs);
+    return rc;
 }
 
 /**
