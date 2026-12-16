@@ -14,6 +14,11 @@
 #define BLOCK 8
 #define TOL 2e-5f
 
+static bool ptxi_run(PtxiState* st, const char* ptx, uint32_t n, uint32_t block) {
+    const uint32_t grid[2] = {(n + block - 1) / block, 1}, blocks[2] = {block, 1};
+    return ptxi_run_grid(st, ptx, n, grid, blocks);
+}
+
 static CMLPTXCodegen* g_cg;
 
 static bool close_enough(float got, float want) {

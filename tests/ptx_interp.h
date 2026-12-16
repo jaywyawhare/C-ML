@@ -9,10 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PTXI_MAX_REG 64
+#define PTXI_MAX_REG 256
 #define PTXI_MAX_BUFS 8
 #define PTXI_MAX_PARAMS 8
 #define PTXI_ADDR_SHIFT 40
+#define PTXI_MAX_STEPS 1000000
 
 typedef struct {
     const char* name;
@@ -37,7 +38,9 @@ typedef struct {
     float f[PTXI_MAX_REG];
     bool p[PTXI_MAX_REG];
 
-    uint32_t tid, ctaid, ntid;
+    uint32_t tid[2], ctaid[2], ntid[2];
+    const uint32_t* scalars; /* values for the scalar params in order; NULL passes n to each */
+    char label[32];          /* target of the branch just taken */
     char err[256];
 } PtxiState;
 
@@ -186,6 +189,12 @@ static int ptxi_exec_line(PtxiState* st, char* line) {
 
     if (strncmp(line, "ret", 3) == 0)
         return 0;
+    if (line[strlen(line) - 1] == ':')
+        return 1;
+    if (strncmp(line, "bra ", 4) == 0) {
+        snprintf(st->label, sizeof(st->label), "%s:", line + 4);
+        return 2;
+    }
 
     char op[48]  = {0};
     char* sp     = strchr(line, ' ');
@@ -220,16 +229,18 @@ static int ptxi_exec_line(PtxiState* st, char* line) {
 
     if (strncmp(op, "mov.", 4) == 0) {
         NEED(2);
-        if (strstr(a[1], "%tid.x")) {
-            st->r[di] = st->tid;
+        const char* dot = strchr(a[1], '.');
+        int axis        = dot && dot[1] == 'y';
+        if (strstr(a[1], "%tid.")) {
+            st->r[di] = st->tid[axis];
             return 1;
         }
-        if (strstr(a[1], "%ctaid.x")) {
-            st->r[di] = st->ctaid;
+        if (strstr(a[1], "%ctaid.")) {
+            st->r[di] = st->ctaid[axis];
             return 1;
         }
-        if (strstr(a[1], "%ntid.x")) {
-            st->r[di] = st->ntid;
+        if (strstr(a[1], "%ntid.")) {
+            st->r[di] = st->ntid[axis];
             return 1;
         }
         if (!has_dst) {
@@ -410,6 +421,19 @@ static int ptxi_exec_line(PtxiState* st, char* line) {
         return 1;
     }
 
+    if (strncmp(op, "or.pred", 7) == 0) {
+        NEED(3);
+        char bx, by;
+        int x, y;
+        if (!has_dst || db != 'p' || !ptxi_reg(a[1], &bx, &x) || bx != 'p' ||
+            !ptxi_reg(a[2], &by, &y) || by != 'p') {
+            snprintf(st->err, sizeof(st->err), "%s needs predicates", op);
+            return -1;
+        }
+        st->p[di] = st->p[x] || st->p[y];
+        return 1;
+    }
+
     if (strncmp(op, "add.f32", 7) == 0) {
         NEED(3);
         DSTF(ptxi_operand_f(st, a[1]) + ptxi_operand_f(st, a[2]));
@@ -531,6 +555,7 @@ static bool ptxi_bind_params(PtxiState* st, const char* ptx, uint32_t n) {
     list[len] = '\0';
 
     int bi    = 0;
+    int si    = 0;
     char* tok = strtok(list, ",");
     while (tok && st->num_params < PTXI_MAX_PARAMS) {
         char* t     = ptxi_trim(tok);
@@ -551,7 +576,7 @@ static bool ptxi_bind_params(PtxiState* st, const char* ptx, uint32_t n) {
             p->scalar    = 0;
         } else {
             p->buf_index = -1;
-            p->scalar    = n;
+            p->scalar    = st->scalars ? st->scalars[si++] : n;
         }
         tok = strtok(NULL, ",");
     }
@@ -564,7 +589,63 @@ static bool ptxi_bind_params(PtxiState* st, const char* ptx, uint32_t n) {
     return true;
 }
 
-static bool ptxi_run(PtxiState* st, const char* ptx, uint32_t n, uint32_t block) {
+/**
+ * Run one thread from the start of the kernel body until it returns.
+ * @param st (PtxiState*)
+ * @param body (const char*)
+ * @return (bool)
+ */
+static bool ptxi_run_thread(PtxiState* st, const char* body) {
+    memset(st->r, 0, sizeof(st->r));
+    memset(st->rd, 0, sizeof(st->rd));
+    memset(st->f, 0, sizeof(st->f));
+    memset(st->p, 0, sizeof(st->p));
+
+    char buf[256];
+    const char* q = body;
+    for (int step = 0; *q; step++) {
+        if (step >= PTXI_MAX_STEPS) {
+            snprintf(st->err, sizeof(st->err), "thread did not finish");
+            return false;
+        }
+        const char* nl = strchr(q, '\n');
+        size_t l       = nl ? (size_t)(nl - q) : strlen(q);
+        if (l >= sizeof(buf)) {
+            snprintf(st->err, sizeof(st->err), "line too long");
+            return false;
+        }
+        memcpy(buf, q, l);
+        buf[l] = '\0';
+
+        int rc = ptxi_exec_line(st, buf);
+        if (rc < 0)
+            return false;
+        if (rc == 2) {
+            q = strstr(body, st->label);
+            if (!q) {
+                snprintf(st->err, sizeof(st->err), "no such label");
+                return false;
+            }
+            continue;
+        }
+        if (rc == 0 || !nl)
+            break;
+        q = nl + 1;
+    }
+    return true;
+}
+
+/**
+ * Run a kernel over a 2D grid of blocks, one thread at a time.
+ * @param st (PtxiState*)
+ * @param ptx (const char*)
+ * @param n (uint32_t)
+ * @param grid (const uint32_t[2])
+ * @param block (const uint32_t[2])
+ * @return (bool)
+ */
+static bool ptxi_run_grid(PtxiState* st, const char* ptx, uint32_t n, const uint32_t grid[2],
+                          const uint32_t block[2]) {
     st->err[0] = '\0';
     if (!ptxi_bind_params(st, ptx, n))
         return false;
@@ -574,40 +655,15 @@ static bool ptxi_run(PtxiState* st, const char* ptx, uint32_t n, uint32_t block)
         snprintf(st->err, sizeof(st->err), "no kernel body");
         return false;
     }
-
-    uint32_t grid = (n + block - 1) / block;
-    for (uint32_t b = 0; b < grid; b++) {
-        for (uint32_t t = 0; t < block; t++) {
-            memset(st->r, 0, sizeof(st->r));
-            memset(st->rd, 0, sizeof(st->rd));
-            memset(st->f, 0, sizeof(st->f));
-            memset(st->p, 0, sizeof(st->p));
-            st->tid   = t;
-            st->ctaid = b;
-            st->ntid  = block;
-
-            char buf[256];
-            const char* q = body + 1;
-            while (*q) {
-                const char* nl = strchr(q, '\n');
-                size_t l       = nl ? (size_t)(nl - q) : strlen(q);
-                if (l >= sizeof(buf)) {
-                    snprintf(st->err, sizeof(st->err), "line too long");
-                    return false;
-                }
-                memcpy(buf, q, l);
-                buf[l] = '\0';
-
-                int rc = ptxi_exec_line(st, buf);
-                if (rc < 0)
-                    return false;
-                if (rc == 0)
-                    break;
-                if (!nl)
-                    break;
-                q = nl + 1;
-            }
+    for (uint32_t i = 0; i < grid[0] * grid[1] * block[0] * block[1]; i++) {
+        uint32_t threads = block[0] * block[1], t = i % threads, b = i / threads;
+        for (int axis = 0; axis < 2; axis++) {
+            st->ntid[axis]  = block[axis];
+            st->tid[axis]   = axis ? t / block[0] : t % block[0];
+            st->ctaid[axis] = axis ? b / grid[0] : b % grid[0];
         }
+        if (!ptxi_run_thread(st, body + 1))
+            return false;
     }
     return true;
 }

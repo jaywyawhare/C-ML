@@ -1,6 +1,7 @@
 #include "ops/ir/gpu/ptx_codegen.h"
 #include "ops/ir/gpu/cuda_backend.h"
 #include "ops/ir/internal.h"
+#include "ops/ir/kernel_ir.h"
 #include "ops/ir/execution.h"
 #include "tensor/tensor.h"
 #include "core/logging.h"
@@ -80,36 +81,6 @@ static int ptx_write_prologue_unary(char* buf, int buf_size, const char* kernel_
 }
 
 /**
- * Write the binary-kernel prologue (two input params, entry, reg decls, gid, bounds check);
- * returns bytes written.
- * @param buf (char*)
- * @param buf_size (int)
- * @param kernel_name (const char*)
- * @return (int)
- */
-static int ptx_write_prologue_binary(char* buf, int buf_size, const char* kernel_name) {
-    return snprintf(buf, (size_t)buf_size,
-                    ".visible .entry %s(\n"
-                    "    .param .u64 param_a,\n"
-                    "    .param .u64 param_b,\n"
-                    "    .param .u64 param_out,\n"
-                    "    .param .u32 param_n\n"
-                    ") {\n"
-                    "    .reg .pred %%p<8>;\n"
-                    "    .reg .b32 %%r<16>;\n"
-                    "    .reg .b64 %%rd<12>;\n"
-                    "    .reg .f32 %%f<12>;\n\n"
-                    "    mov.u32 %%r0, %%tid.x;\n"
-                    "    mov.u32 %%r1, %%ctaid.x;\n"
-                    "    mov.u32 %%r2, %%ntid.x;\n"
-                    "    mad.lo.u32 %%r3, %%r1, %%r2, %%r0;\n"
-                    "    ld.param.u32 %%r4, [param_n];\n"
-                    "    setp.ge.u32 %%p0, %%r3, %%r4;\n"
-                    "    @%%p0 ret;\n\n",
-                    kernel_name);
-}
-
-/**
  * Write PTX that loads the unary input element into %%f0; returns bytes written.
  * @param buf (char*)
  * @param buf_size (int)
@@ -137,41 +108,6 @@ static int ptx_write_store_unary(char* buf, int buf_size) {
                     "    ld.param.u64 %%rd4, [param_out];\n"
                     "    add.u64 %%rd5, %%rd4, %%rd2;\n"
                     "    st.global.f32 [%%rd5], %%f1;\n"
-                    "    ret;\n"
-                    "}\n");
-}
-
-/**
- * Write PTX that loads both binary inputs into %%f0/%%f1; returns bytes written.
- * @param buf (char*)
- * @param buf_size (int)
- * @return (int)
- */
-static int ptx_write_load_binary(char* buf, int buf_size) {
-    return snprintf(buf, (size_t)buf_size,
-                    "    // Load inputs\n"
-                    "    ld.param.u64 %%rd0, [param_a];\n"
-                    "    ld.param.u64 %%rd1, [param_b];\n"
-                    "    cvt.u64.u32 %%rd2, %%r3;\n"
-                    "    shl.b64 %%rd3, %%rd2, 2;\n"
-                    "    add.u64 %%rd4, %%rd0, %%rd3;\n"
-                    "    add.u64 %%rd5, %%rd1, %%rd3;\n"
-                    "    ld.global.f32 %%f0, [%%rd4];\n"
-                    "    ld.global.f32 %%f1, [%%rd5];\n\n");
-}
-
-/**
- * Write PTX that stores %%f2 to the binary output and returns; returns bytes written.
- * @param buf (char*)
- * @param buf_size (int)
- * @return (int)
- */
-static int ptx_write_store_binary(char* buf, int buf_size) {
-    return snprintf(buf, (size_t)buf_size,
-                    "    // Store output\n"
-                    "    ld.param.u64 %%rd6, [param_out];\n"
-                    "    add.u64 %%rd7, %%rd6, %%rd3;\n"
-                    "    st.global.f32 [%%rd7], %%f2;\n"
                     "    ret;\n"
                     "}\n");
 }
@@ -598,6 +534,28 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
 }
 
 /**
+ * Print a kernel IR program as a PTX module; caller frees, NULL on failure.
+ * @param cg (CMLPTXCodegen*)
+ * @param k (const CMLKernelIR*)
+ * @param kernel_name (const char*)
+ * @return (char*)
+ */
+static char* ptx_from_kir(CMLPTXCodegen* cg, const CMLKernelIR* k, const char* kernel_name) {
+    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
+        return NULL;
+    char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
+    if (!ptx)
+        return NULL;
+    int pos = ptx_write_header(ptx, PTX_BUF_SIZE, cg->sm_version);
+    if (cml_kir_print_ptx(k, kernel_name, ptx + pos, (size_t)(PTX_BUF_SIZE - pos)) < 0) {
+        cml_free(ptx);
+        return NULL;
+    }
+    cg->kernel_count++;
+    return ptx;
+}
+
+/**
  * Generate PTX source for an element-wise binary-op kernel; NULL for unsupported ops.
  * Caller owns the returned string.
  * @param cg (CMLPTXCodegen*)
@@ -606,123 +564,8 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
  * @return (char*)
  */
 char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) {
-    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
-        return NULL;
-
-    char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
-    if (!ptx)
-        return NULL;
-
-    int pos = 0;
-    pos += ptx_write_header(ptx + pos, PTX_BUF_SIZE - pos, cg->sm_version);
-    pos += ptx_write_prologue_binary(ptx + pos, PTX_BUF_SIZE - pos, kernel_name);
-    pos += ptx_write_load_binary(ptx + pos, PTX_BUF_SIZE - pos);
-
-    pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    // Compute\n");
-
-    switch (op) {
-    case UOP_ADD:
-        pos +=
-            snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    add.f32 %%f2, %%f0, %%f1;\n\n");
-        break;
-    case UOP_SUB:
-        pos +=
-            snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    sub.f32 %%f2, %%f0, %%f1;\n\n");
-        break;
-    case UOP_MUL:
-        pos +=
-            snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    mul.f32 %%f2, %%f0, %%f1;\n\n");
-        break;
-    case UOP_DIV:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    div.approx.f32 %%f2, %%f0, %%f1;\n\n");
-        break;
-    case UOP_MAX:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    max.f32 %%f2, %%f0, %%f1;\n"
-                        "    setp.nan.f32 %%p1, %%f0, %%f1;\n"
-                        "    add.f32 %%f3, %%f0, %%f1;\n"
-                        "    selp.f32 %%f2, %%f3, %%f2, %%p1;\n\n");
-        break;
-    case UOP_MINIMUM:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    min.f32 %%f2, %%f0, %%f1;\n"
-                        "    setp.nan.f32 %%p1, %%f0, %%f1;\n"
-                        "    add.f32 %%f3, %%f0, %%f1;\n"
-                        "    selp.f32 %%f2, %%f3, %%f2, %%p1;\n\n");
-        break;
-    case UOP_CMPGT:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.gt.f32 %%p1, %%f0, %%f1;\n"
-                        "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
-        break;
-    case UOP_CMPGE:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.ge.f32 %%p1, %%f0, %%f1;\n"
-                        "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
-        break;
-    case UOP_CMPLE:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.le.f32 %%p1, %%f0, %%f1;\n"
-                        "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
-        break;
-    case UOP_CMPEQ:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.eq.f32 %%p1, %%f0, %%f1;\n"
-                        "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
-        break;
-    case UOP_CMPNE:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.neu.f32 %%p1, %%f0, %%f1;\n"
-                        "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
-        break;
-    case UOP_POW:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    abs.f32 %%f3, %%f0;\n"
-                        "    lg2.approx.f32 %%f2, %%f3;\n"
-                        "    mul.f32 %%f2, %%f1, %%f2;\n"
-                        "    ex2.approx.f32 %%f2, %%f2;\n"
-                        "    cvt.rzi.f32.f32 %%f4, %%f1;\n"
-                        "    setp.eq.f32 %%p1, %%f4, %%f1;\n"
-                        "    mul.f32 %%f5, %%f1, 0f3F000000;\n"
-                        "    cvt.rzi.f32.f32 %%f6, %%f5;\n"
-                        "    setp.ne.f32 %%p2, %%f6, %%f5;\n"
-                        "    neg.f32 %%f7, %%f2;\n"
-                        "    selp.f32 %%f7, %%f7, %%f2, %%p2;\n"
-                        "    selp.f32 %%f7, %%f7, 0f7FC00000, %%p1;\n"
-                        "    setp.lt.f32 %%p3, %%f0, 0f00000000;\n"
-                        "    selp.f32 %%f2, %%f7, %%f2, %%p3;\n"
-                        "    setp.eq.f32 %%p4, %%f1, 0f00000000;\n"
-                        "    setp.eq.f32 %%p5, %%f0, 0f3F800000;\n"
-                        "    selp.f32 %%f2, 0f3F800000, %%f2, %%p4;\n"
-                        "    selp.f32 %%f2, 0f3F800000, %%f2, %%p5;\n\n");
-        break;
-    case UOP_CMPLT:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.lt.f32 %%p1, %%f0, %%f1;\n"
-                        "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
-        break;
-    case UOP_MOD:
-
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    div.rn.f32 %%f2, %%f0, %%f1;\n"
-                        "    cvt.rzi.f32.f32 %%f2, %%f2;\n"
-                        "    neg.f32 %%f2, %%f2;\n"
-                        "    fma.rn.f32 %%f2, %%f2, %%f1, %%f0;\n\n");
-        break;
-    case UOP_IDIV:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    div.rn.f32 %%f2, %%f0, %%f1;\n"
-                        "    cvt.rmi.f32.f32 %%f2, %%f2;\n\n");
-        break;
-    default:
-        cml_free(ptx);
-        return NULL;
-    }
-
-    pos += ptx_write_store_binary(ptx + pos, PTX_BUF_SIZE - pos);
-    cg->kernel_count++;
-    return ptx;
+    CMLKernelIR k;
+    return cml_kir_build_binary(&k, op) ? ptx_from_kir(cg, &k, kernel_name) : NULL;
 }
 
 /**
@@ -733,48 +576,9 @@ char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name)
  * @return (char*)
  */
 char* cml_ptx_gen_fill(CMLPTXCodegen* cg, float value, const char* kernel_name) {
-    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
-        return NULL;
-
-    char hex[16];
-    float_to_ptx_hex(value, hex, sizeof(hex));
-
-    char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
-    if (!ptx)
-        return NULL;
-
-    int pos = 0;
-    pos += ptx_write_header(ptx + pos, PTX_BUF_SIZE - pos, cg->sm_version);
-
-    pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                    ".visible .entry %s(\n"
-                    "    .param .u64 param_out,\n"
-                    "    .param .u32 param_n\n"
-                    ") {\n"
-                    "    .reg .pred %%p<2>;\n"
-                    "    .reg .b32 %%r<8>;\n"
-                    "    .reg .b64 %%rd<4>;\n"
-                    "    .reg .f32 %%f<2>;\n\n"
-                    "    mov.u32 %%r0, %%tid.x;\n"
-                    "    mov.u32 %%r1, %%ctaid.x;\n"
-                    "    mov.u32 %%r2, %%ntid.x;\n"
-                    "    mad.lo.u32 %%r3, %%r1, %%r2, %%r0;\n"
-                    "    ld.param.u32 %%r4, [param_n];\n"
-                    "    setp.ge.u32 %%p0, %%r3, %%r4;\n"
-                    "    @%%p0 ret;\n\n"
-                    "    // Fill with constant\n"
-                    "    mov.f32 %%f0, %s;\n"
-                    "    ld.param.u64 %%rd0, [param_out];\n"
-                    "    cvt.u64.u32 %%rd1, %%r3;\n"
-                    "    shl.b64 %%rd2, %%rd1, 2;\n"
-                    "    add.u64 %%rd3, %%rd0, %%rd2;\n"
-                    "    st.global.f32 [%%rd3], %%f0;\n"
-                    "    ret;\n"
-                    "}\n",
-                    kernel_name, hex);
-
-    cg->kernel_count++;
-    return ptx;
+    CMLKernelIR k;
+    cml_kir_build_fill(&k, value);
+    return ptx_from_kir(cg, &k, kernel_name);
 }
 
 /**
@@ -784,60 +588,9 @@ char* cml_ptx_gen_fill(CMLPTXCodegen* cg, float value, const char* kernel_name) 
  * @return (char*)
  */
 char* cml_ptx_gen_where(CMLPTXCodegen* cg, const char* kernel_name) {
-    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
-        return NULL;
-
-    char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
-    if (!ptx)
-        return NULL;
-
-    int pos = 0;
-    pos += ptx_write_header(ptx + pos, PTX_BUF_SIZE - pos, cg->sm_version);
-
-    pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                    ".visible .entry %s(\n"
-                    "    .param .u64 param_cond,\n"
-                    "    .param .u64 param_a,\n"
-                    "    .param .u64 param_b,\n"
-                    "    .param .u64 param_out,\n"
-                    "    .param .u32 param_n\n"
-                    ") {\n"
-                    "    .reg .pred %%p<4>;\n"
-                    "    .reg .b32 %%r<8>;\n"
-                    "    .reg .b64 %%rd<12>;\n"
-                    "    .reg .f32 %%f<8>;\n\n"
-                    "    mov.u32 %%r0, %%tid.x;\n"
-                    "    mov.u32 %%r1, %%ctaid.x;\n"
-                    "    mov.u32 %%r2, %%ntid.x;\n"
-                    "    mad.lo.u32 %%r3, %%r1, %%r2, %%r0;\n"
-                    "    ld.param.u32 %%r4, [param_n];\n"
-                    "    setp.ge.u32 %%p0, %%r3, %%r4;\n"
-                    "    @%%p0 ret;\n\n"
-                    "    // Load cond, a, b\n"
-                    "    cvt.u64.u32 %%rd0, %%r3;\n"
-                    "    shl.b64 %%rd1, %%rd0, 2;\n"
-                    "    ld.param.u64 %%rd2, [param_cond];\n"
-                    "    add.u64 %%rd3, %%rd2, %%rd1;\n"
-                    "    ld.global.f32 %%f0, [%%rd3];\n"
-                    "    ld.param.u64 %%rd4, [param_a];\n"
-                    "    add.u64 %%rd5, %%rd4, %%rd1;\n"
-                    "    ld.global.f32 %%f1, [%%rd5];\n"
-                    "    ld.param.u64 %%rd6, [param_b];\n"
-                    "    add.u64 %%rd7, %%rd6, %%rd1;\n"
-                    "    ld.global.f32 %%f2, [%%rd7];\n\n"
-                    "    // where: out = cond != 0 ? a : b\n"
-                    "    setp.neu.f32 %%p1, %%f0, 0f00000000;\n"
-                    "    selp.f32 %%f3, %%f1, %%f2, %%p1;\n\n"
-                    "    // Store\n"
-                    "    ld.param.u64 %%rd8, [param_out];\n"
-                    "    add.u64 %%rd9, %%rd8, %%rd1;\n"
-                    "    st.global.f32 [%%rd9], %%f3;\n"
-                    "    ret;\n"
-                    "}\n",
-                    kernel_name);
-
-    cg->kernel_count++;
-    return ptx;
+    CMLKernelIR k;
+    cml_kir_build_where(&k);
+    return ptx_from_kir(cg, &k, kernel_name);
 }
 
 /**
@@ -971,86 +724,9 @@ char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_na
  * @return (char*)
  */
 char* cml_ptx_gen_matmul(CMLPTXCodegen* cg, const char* kernel_name) {
-    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
-        return NULL;
-
-    char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
-    if (!ptx)
-        return NULL;
-
-    int pos = 0;
-    pos += ptx_write_header(ptx + pos, PTX_BUF_SIZE - pos, cg->sm_version);
-
-    pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                    ".visible .entry %s(\n"
-                    "    .param .u64 param_a,\n"
-                    "    .param .u64 param_b,\n"
-                    "    .param .u64 param_c,\n"
-                    "    .param .u32 param_M,\n"
-                    "    .param .u32 param_N,\n"
-                    "    .param .u32 param_K\n"
-                    ") {\n"
-                    "    .reg .pred %%p<4>;\n"
-                    "    .reg .b32 %%r<32>;\n"
-                    "    .reg .b64 %%rd<16>;\n"
-                    "    .reg .f32 %%f<8>;\n\n"
-                    "    // Thread indices: row = blockIdx.x * blockDim.x + threadIdx.x\n"
-                    "    //                 col = blockIdx.y * blockDim.y + threadIdx.y\n"
-                    "    mov.u32 %%r0, %%tid.x;\n"
-                    "    mov.u32 %%r1, %%ctaid.x;\n"
-                    "    mov.u32 %%r2, %%ntid.x;\n"
-                    "    mad.lo.u32 %%r3, %%r1, %%r2, %%r0;\n"
-                    "    mov.u32 %%r4, %%tid.y;\n"
-                    "    mov.u32 %%r5, %%ctaid.y;\n"
-                    "    mov.u32 %%r6, %%ntid.y;\n"
-                    "    mad.lo.u32 %%r7, %%r5, %%r6, %%r4;\n"
-                    "\n"
-                    "    // Bounds check\n"
-                    "    ld.param.u32 %%r8, [param_M];\n"
-                    "    ld.param.u32 %%r9, [param_N];\n"
-                    "    ld.param.u32 %%r10, [param_K];\n"
-                    "    setp.ge.u32 %%p0, %%r3, %%r8;\n"
-                    "    @%%p0 ret;\n"
-                    "    setp.ge.u32 %%p1, %%r7, %%r9;\n"
-                    "    @%%p1 ret;\n\n"
-                    "    // Accumulator\n"
-                    "    mov.f32 %%f0, 0f00000000;\n"
-                    "    mov.u32 %%r11, 0;\n\n"
-                    "LOOP_%s:\n"
-                    "    setp.ge.u32 %%p2, %%r11, %%r10;\n"
-                    "    @%%p2 bra DONE_%s;\n\n"
-                    "    // A[row][k]: offset = (row * K + k) * 4\n"
-                    "    ld.param.u64 %%rd0, [param_a];\n"
-                    "    mad.lo.u32 %%r12, %%r3, %%r10, %%r11;\n"
-                    "    cvt.u64.u32 %%rd1, %%r12;\n"
-                    "    shl.b64 %%rd2, %%rd1, 2;\n"
-                    "    add.u64 %%rd3, %%rd0, %%rd2;\n"
-                    "    ld.global.f32 %%f1, [%%rd3];\n\n"
-                    "    // B[k][col]: offset = (k * N + col) * 4\n"
-                    "    ld.param.u64 %%rd4, [param_b];\n"
-                    "    mad.lo.u32 %%r13, %%r11, %%r9, %%r7;\n"
-                    "    cvt.u64.u32 %%rd5, %%r13;\n"
-                    "    shl.b64 %%rd6, %%rd5, 2;\n"
-                    "    add.u64 %%rd7, %%rd4, %%rd6;\n"
-                    "    ld.global.f32 %%f2, [%%rd7];\n\n"
-                    "    // Accumulate\n"
-                    "    fma.rn.f32 %%f0, %%f1, %%f2, %%f0;\n"
-                    "    add.u32 %%r11, %%r11, 1;\n"
-                    "    bra LOOP_%s;\n\n"
-                    "DONE_%s:\n"
-                    "    // Store C[row][col]\n"
-                    "    ld.param.u64 %%rd8, [param_c];\n"
-                    "    mad.lo.u32 %%r14, %%r3, %%r9, %%r7;\n"
-                    "    cvt.u64.u32 %%rd9, %%r14;\n"
-                    "    shl.b64 %%rd10, %%rd9, 2;\n"
-                    "    add.u64 %%rd11, %%rd8, %%rd10;\n"
-                    "    st.global.f32 [%%rd11], %%f0;\n"
-                    "    ret;\n"
-                    "}\n",
-                    kernel_name, kernel_name, kernel_name, kernel_name, kernel_name);
-
-    cg->kernel_count++;
-    return ptx;
+    CMLKernelIR k;
+    cml_kir_build_matmul(&k);
+    return ptx_from_kir(cg, &k, kernel_name);
 }
 
 /**

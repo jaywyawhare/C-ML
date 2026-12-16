@@ -228,7 +228,7 @@ static void test_binary_max(void) {
     CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
     char* ptx         = cml_ptx_gen_binary(cg, UOP_MAX, "kernel_max");
     ASSERT_NOT_NULL(ptx);
-    ASSERT_CONTAINS(ptx, "max.f32");
+    ASSERT_CONTAINS(ptx, "setp.gt.f32");
     cml_free(ptx);
     cml_ptx_codegen_destroy(cg);
     PASS();
@@ -482,9 +482,9 @@ static void test_new_binary_ops(void) {
         const char* name;
         const char* sig;
     } cases[] = {
-        {UOP_MINIMUM, "ptx_minimum", "min.f32"}, {UOP_CMPGT, "ptx_cmpgt", "setp.gt.f32"},
-        {UOP_CMPGE, "ptx_cmpge", "setp.ge.f32"}, {UOP_CMPLE, "ptx_cmple", "setp.le.f32"},
-        {UOP_CMPEQ, "ptx_cmpeq", "setp.eq.f32"}, {UOP_CMPNE, "ptx_cmpne", "setp.neu.f32"},
+        {UOP_MINIMUM, "ptx_minimum", "setp.lt.f32"}, {UOP_CMPGT, "ptx_cmpgt", "setp.gt.f32"},
+        {UOP_CMPGE, "ptx_cmpge", "setp.ge.f32"},     {UOP_CMPLE, "ptx_cmple", "setp.le.f32"},
+        {UOP_CMPEQ, "ptx_cmpeq", "setp.eq.f32"},     {UOP_CMPNE, "ptx_cmpne", "setp.neu.f32"},
     };
     CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

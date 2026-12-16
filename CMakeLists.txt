@@ -391,6 +391,8 @@ set(OPS_SOURCES
     src/ops/ir/fusion_schedule.c
     src/ops/ir/fuse_elementwise.c
     src/ops/ir/linearize.c
+    src/ops/ir/kernel_ir.c
+    src/ops/ir/kernel_ir_print.c
     src/ops/ir/rangeify.c
     src/ops/ir/fused_codegen.c
     src/ops/ir/runtime_compiler.c
