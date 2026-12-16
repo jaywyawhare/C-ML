@@ -1,5 +1,6 @@
 #include "ops/ir/gpu/metal_backend.h"
 #include "ops/ir/internal.h"
+#include "ops/ir/kernel_ir.h"
 #include "ops/uops.h"
 #include "ops/ir/gpu/cstyle.h"
 #include "core/logging.h"
@@ -56,26 +57,21 @@ char* cml_metal_generate_msl(UOpType type) {
     if (!buf) return NULL;
     buf[0] = '\0';
 
+    CMLKernelIR kir;
+    bool has_kir = cml_kir_build_binary(&kir, type);
+    if (type == UOP_WHERE) {
+        cml_kir_build_where(&kir);
+        has_kir = true;
+    }
+    if (has_kir) {
+        if (cml_kir_print_msl(&kir, "cml_kernel", buf, cap) >= 0) return buf;
+        free(buf);
+        return NULL;
+    }
+
     buf_appendf(&buf, &cap, &len,
         "#include <metal_stdlib>\n"
         "using namespace metal;\n\n");
-
-
-    const char* bin_expr = cml_cstyle_binary_expr(type);
-    if (bin_expr) {
-        buf_appendf(&buf, &cap, &len,
-            "kernel void cml_kernel(\n"
-            "    device const float* a [[buffer(0)]],\n"
-            "    device const float* b [[buffer(1)]],\n"
-            "    device float* out     [[buffer(2)]],\n"
-            "    constant uint& n      [[buffer(3)]],\n"
-            "    uint idx [[thread_position_in_grid]]\n"
-            ") {\n"
-            "    if (idx >= n) return;\n"
-            "    out[idx] = %s;\n"
-            "}\n", bin_expr);
-        return buf;
-    }
 
     const char* un_expr = cml_cstyle_unary_expr(type);
     if (un_expr) {
@@ -251,22 +247,6 @@ char* cml_metal_generate_msl(UOpType type) {
             ") {\n"
             "    if (idx >= n) return;\n"
             "    out[idx] = val;\n"
-            "}\n");
-        return buf;
-    }
-
-    if (type == UOP_WHERE) {
-        buf_appendf(&buf, &cap, &len,
-            "kernel void cml_kernel(\n"
-            "    device const float* cond [[buffer(0)]],\n"
-            "    device const float* a    [[buffer(1)]],\n"
-            "    device const float* b    [[buffer(2)]],\n"
-            "    device float* out        [[buffer(3)]],\n"
-            "    constant uint& n         [[buffer(4)]],\n"
-            "    uint idx [[thread_position_in_grid]]\n"
-            ") {\n"
-            "    if (idx >= n) return;\n"
-            "    out[idx] = cond[idx] != 0.0f ? a[idx] : b[idx];\n"
             "}\n");
         return buf;
     }
