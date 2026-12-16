@@ -15,21 +15,22 @@ typedef struct {
 #define N CML_KIR_NONE
 
 static const KirOpInfo g_kir_ops[CML_KIR_OP_COUNT] = {
-    [CML_KIR_CONST_F32] = {F, 0, {N}},   [CML_KIR_PARAM] = {U, 0, {N}},
-    [CML_KIR_GLOBAL_ID] = {U, 0, {N}},   [CML_KIR_UADD] = {U, 2, {U, U}},
-    [CML_KIR_UMUL] = {U, 2, {U, U}},     [CML_KIR_ULT] = {B, 2, {U, U}},
-    [CML_KIR_FADD] = {F, 2, {F, F}},     [CML_KIR_FSUB] = {F, 2, {F, F}},
-    [CML_KIR_FMUL] = {F, 2, {F, F}},     [CML_KIR_FDIV] = {F, 2, {F, F}},
-    [CML_KIR_FMA] = {F, 3, {F, F, F}},   [CML_KIR_FMOD] = {F, 2, {F, F}},
-    [CML_KIR_FLOORDIV] = {F, 2, {F, F}}, [CML_KIR_POW] = {F, 2, {F, F}},
-    [CML_KIR_FLT] = {B, 2, {F, F}},      [CML_KIR_FLE] = {B, 2, {F, F}},
-    [CML_KIR_FGT] = {B, 2, {F, F}},      [CML_KIR_FGE] = {B, 2, {F, F}},
-    [CML_KIR_FEQ] = {B, 2, {F, F}},      [CML_KIR_FNE] = {B, 2, {F, F}},
-    [CML_KIR_OR] = {B, 2, {B, B}},       [CML_KIR_SELECT] = {F, 3, {B, F, F}},
-    [CML_KIR_LOAD] = {F, 1, {U}},        [CML_KIR_STORE] = {N, 2, {U, F}},
-    [CML_KIR_VAR] = {F, 1, {F}},         [CML_KIR_SET] = {N, 2, {F, F}},
-    [CML_KIR_LOOP] = {U, 1, {U}},        [CML_KIR_ENDLOOP] = {N, 0, {N}},
-    [CML_KIR_IF] = {N, 1, {B}},          [CML_KIR_ENDIF] = {N, 0, {N}},
+    [CML_KIR_CONST_U32] = {U, 0, {N}},    [CML_KIR_CONST_F32] = {F, 0, {N}},
+    [CML_KIR_PARAM] = {U, 0, {N}},        [CML_KIR_GLOBAL_ID] = {U, 0, {N}},
+    [CML_KIR_UADD] = {U, 2, {U, U}},      [CML_KIR_UMUL] = {U, 2, {U, U}},
+    [CML_KIR_ULT] = {B, 2, {U, U}},       [CML_KIR_FADD] = {F, 2, {F, F}},
+    [CML_KIR_FSUB] = {F, 2, {F, F}},      [CML_KIR_FMUL] = {F, 2, {F, F}},
+    [CML_KIR_FDIV] = {F, 2, {F, F}},      [CML_KIR_FMA] = {F, 3, {F, F, F}},
+    [CML_KIR_FMOD] = {F, 2, {F, F}},      [CML_KIR_FLOORDIV] = {F, 2, {F, F}},
+    [CML_KIR_POW] = {F, 2, {F, F}},       [CML_KIR_FLT] = {B, 2, {F, F}},
+    [CML_KIR_FLE] = {B, 2, {F, F}},       [CML_KIR_FGT] = {B, 2, {F, F}},
+    [CML_KIR_FGE] = {B, 2, {F, F}},       [CML_KIR_FEQ] = {B, 2, {F, F}},
+    [CML_KIR_FNE] = {B, 2, {F, F}},       [CML_KIR_OR] = {B, 2, {B, B}},
+    [CML_KIR_SELECT] = {F, 3, {B, F, F}}, [CML_KIR_LOAD] = {F, 1, {U}},
+    [CML_KIR_STORE] = {N, 2, {U, F}},     [CML_KIR_VAR] = {F, 1, {F}},
+    [CML_KIR_SET] = {N, 2, {F, F}},       [CML_KIR_LOOP] = {U, 1, {U}},
+    [CML_KIR_ENDLOOP] = {N, 0, {N}},      [CML_KIR_IF] = {N, 1, {B}},
+    [CML_KIR_ENDIF] = {N, 0, {N}},
 };
 
 #undef U
@@ -298,6 +299,66 @@ void cml_kir_build_matmul(CMLKernelIR* k) {
 
     emit(k, CML_KIR_ENDIF, 0, 0, 0);
     emit(k, CML_KIR_ENDIF, 0, 0, 0);
+}
+
+/**
+ * Build one pass of a reduction: out[i] folds in[i], in[i + out_n], in[i + 2 out_n], ...
+ * With out_n = ceil(n / CML_KIR_REDUCE_FOLD) a pass shrinks n to out_n; repeat until one value is
+ * left. Thread i only touches elements congruent to i, so in and out may be the same buffer. MEAN
+ * builds the sum, and the caller divides by the element count.
+ * @param k (CMLKernelIR*)
+ * @param op (UOpType)
+ * @return (bool)
+ */
+bool cml_kir_build_reduce(CMLKernelIR* k, UOpType op) {
+    static const char* const buffers[] = {"in", "out"};
+    float start;
+    switch (op) {
+    case UOP_SUM:
+    case UOP_MEAN:
+        start = 0.0f;
+        break;
+    case UOP_PROD:
+        start = 1.0f;
+        break;
+    case UOP_MAX_REDUCE:
+        start = -INFINITY;
+        break;
+    case UOP_MIN_REDUCE:
+        start = INFINITY;
+        break;
+    default:
+        return false;
+    }
+    memset(k, 0, sizeof(*k));
+    memcpy(k->buffers, buffers, sizeof(buffers));
+    k->num_buffers = 2;
+    k->params[0]   = "n";
+    k->params[1]   = "out_n";
+    k->num_params  = 2;
+
+    int gid   = emit_imm(k, CML_KIR_GLOBAL_ID, 0, 0, 0);
+    int n     = emit_imm(k, CML_KIR_PARAM, 0, 0, 0);
+    int out_n = emit_imm(k, CML_KIR_PARAM, 1, 0, 0);
+    int fold  = emit_imm(k, CML_KIR_CONST_U32, CML_KIR_REDUCE_FOLD, 0, 0);
+    emit(k, CML_KIR_IF, emit(k, CML_KIR_ULT, gid, out_n, 0), 0, 0);
+    int acc = emit(k, CML_KIR_VAR, const_f32(k, start), 0, 0);
+    int at  = umad(k, emit(k, CML_KIR_LOOP, fold, 0, 0), out_n, gid);
+    emit(k, CML_KIR_IF, emit(k, CML_KIR_ULT, at, n, 0), 0, 0);
+    int x = emit_imm(k, CML_KIR_LOAD, 0, at, 0);
+    int v;
+    if (op == UOP_MAX_REDUCE)
+        v = pick_keep_nan(k, CML_KIR_FGT, acc, x);
+    else if (op == UOP_MIN_REDUCE)
+        v = pick_keep_nan(k, CML_KIR_FLT, acc, x);
+    else
+        v = emit(k, op == UOP_PROD ? CML_KIR_FMUL : CML_KIR_FADD, acc, x, 0);
+    emit(k, CML_KIR_SET, acc, v, 0);
+    emit(k, CML_KIR_ENDIF, 0, 0, 0);
+    emit(k, CML_KIR_ENDLOOP, 0, 0, 0);
+    emit_imm(k, CML_KIR_STORE, 1, gid, acc);
+    emit(k, CML_KIR_ENDIF, 0, 0, 0);
+    return true;
 }
 
 /**

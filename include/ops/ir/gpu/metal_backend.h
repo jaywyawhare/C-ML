@@ -43,8 +43,6 @@ typedef struct CMLMetalBackend {
     void* k_relu;
     void* k_sigmoid;
     void* k_tanh_k;
-    void* k_sum_reduce;
-    void* k_max_reduce;
     void* k_matmul_opt;
     void* k_matmul_fused_bias_relu;
 

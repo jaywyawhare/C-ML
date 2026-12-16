@@ -105,6 +105,9 @@ static void ptx_inst(KirText* t, const CMLKernelIR* k, int i, int open) {
         return;
     }
     switch (in->op) {
+    case CML_KIR_CONST_U32:
+        put(t, "    mov.u32 %%r%d, %u;\n", i, in->imm.u);
+        break;
     case CML_KIR_CONST_F32:
         put(t, "    mov.f32 %%f%d, 0f%08X;\n", i, in->imm.u);
         break;
@@ -237,6 +240,9 @@ static void msl_inst(KirText* t, const CMLKernelIR* k, int i) {
         return;
     }
     switch (in->op) {
+    case CML_KIR_CONST_U32:
+        put(t, "%uu;\n", in->imm.u);
+        break;
     case CML_KIR_CONST_F32:
         put(t, "as_type<float>(0x%08Xu);\n", in->imm.u);
         break;

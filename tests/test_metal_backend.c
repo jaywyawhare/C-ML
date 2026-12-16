@@ -34,6 +34,46 @@ static void check_max_keeps_nan(void) {
     cml_reset_ir_context();
     unsetenv("BACKEND");
 }
+
+/** Whole-tensor reductions run through BACKEND=metal match a plain loop at pass-boundary sizes. */
+static void check_reductions(void) {
+    static const int sizes[] = {1, 2, 15, 16, 17, 255, 256, 257, 4096, 4097, 100003};
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        int n            = sizes[s];
+        int shape[]      = {n};
+        TensorConfig cfg = {0};
+        float* data      = (float*)cml_malloc((size_t)n * sizeof(float));
+        REQUIRE(data != NULL);
+        double sum = 0.0, prod = 1.0;
+        float lo = INFINITY, hi = -INFINITY;
+        for (int i = 0; i < n; i++) {
+            data[i] = 1.0f + (float)((i * 7) % 13 - 6) * 1e-4f;
+            sum += data[i];
+            prod *= data[i];
+            lo = fminf(lo, data[i]);
+            hi = fmaxf(hi, data[i]);
+        }
+        setenv("BACKEND", "metal", 1);
+        Tensor* t           = tensor_from_data(data, shape, 1, &cfg);
+        Tensor* r[]         = {uop_sum(t, NULL), uop_mean(t, NULL), uop_prod(t, NULL),
+                               uop_max_reduce(t, NULL), uop_min_reduce(t, NULL)};
+        const double want[] = {sum, sum / n, prod, hi, lo};
+        /* A hundred thousand float products drift by up to 5e-4 in any order. */
+        const double tol[] = {1e-5, 1e-5, 1e-3, 0.0, 0.0};
+        for (int i = 0; i < 5; i++) {
+            float* got = (float*)tensor_data_ptr(r[i]);
+            REQUIRE(got != NULL);
+            if (fabs(got[0] - want[i]) > tol[i] * fabs(want[i]))
+                printf(" n=%d op=%d got=%g want=%g", n, i, (double)got[0], want[i]);
+            REQUIRE(fabs(got[0] - want[i]) <= tol[i] * fabs(want[i]));
+            tensor_free(r[i]);
+        }
+        tensor_free(t);
+        cml_reset_ir_context();
+        unsetenv("BACKEND");
+        cml_free(data);
+    }
+}
 #endif
 
 int main(void) {
@@ -90,6 +130,10 @@ int main(void) {
 
         printf("  test_metal_max_keeps_nan...");
         check_max_keeps_nan();
+        printf(" PASS\n");
+
+        printf("  test_metal_reductions...");
+        check_reductions();
         printf(" PASS\n");
 
         printf("  test_metal_backend_free...");

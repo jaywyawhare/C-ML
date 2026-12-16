@@ -53,43 +53,6 @@ static const char* g_mtl_static_kernels =
 "    if (i < n) out[i] = tanh(a[i]);\n"
 "}\n"
 "\n"
-"kernel void k_sum_reduce(\n"
-"    device const float* in     [[buffer(0)]],\n"
-"    device float* out          [[buffer(1)]],\n"
-"    constant uint& n           [[buffer(2)]],\n"
-"    threadgroup float* shmem   [[threadgroup(0)]],\n"
-"    uint lid  [[thread_position_in_threadgroup]],\n"
-"    uint gid  [[threadgroup_position_in_grid]],\n"
-"    uint lsize [[threads_per_threadgroup]]) {\n"
-"    uint i = gid * lsize + lid;\n"
-"    shmem[lid] = (i < n) ? in[i] : 0.0f;\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-"        if (lid < s) shmem[lid] += shmem[lid + s];\n"
-"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    }\n"
-"    if (lid == 0) out[gid] = shmem[0];\n"
-"}\n"
-"\n"
-"kernel void k_max_reduce(\n"
-"    device const float* in     [[buffer(0)]],\n"
-"    device float* out          [[buffer(1)]],\n"
-"    constant uint& n           [[buffer(2)]],\n"
-"    threadgroup float* shmem   [[threadgroup(0)]],\n"
-"    uint lid  [[thread_position_in_threadgroup]],\n"
-"    uint gid  [[threadgroup_position_in_grid]],\n"
-"    uint lsize [[threads_per_threadgroup]]) {\n"
-"    uint i = gid * lsize + lid;\n"
-"    shmem[lid] = (i < n) ? in[i] : -INFINITY;\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-"        if (lid < s) { float x = shmem[lid], y = shmem[lid + s];\n"
-"            shmem[lid] = (x != x || y != y) ? x + y : (x > y ? x : y); }\n"
-"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    }\n"
-"    if (lid == 0) out[gid] = shmem[0];\n"
-"}\n"
-"\n"
 "kernel void k_matmul_opt(\n"
 "    device const float* A      [[buffer(0)]],\n"
 "    device const float* B      [[buffer(1)]],\n"
@@ -264,8 +227,6 @@ enum {
     PSO_RELU,
     PSO_SIGMOID,
     PSO_TANH,
-    PSO_SUM_REDUCE,
-    PSO_MAX_REDUCE,
     PSO_MATMUL_OPT,
     PSO_MATMUL_FUSED_BIAS_RELU,
     PSO_COUNT
@@ -273,7 +234,7 @@ enum {
 
 static const char* const g_pso_names[PSO_COUNT] = {
     "k_fill",       "k_relu",       "k_sigmoid",    "k_tanh_k",
-    "k_sum_reduce", "k_max_reduce", "k_matmul_opt", "k_matmul_fused_bias_relu",
+    "k_matmul_opt", "k_matmul_fused_bias_relu",
 };
 
 /**
@@ -386,8 +347,7 @@ int cml_metal_backend_init(CMLMetalBackend* backend) {
         id<MTLComputePipelineState> const* psos = shared_static_psos(device);
         void** fields[PSO_COUNT] = {
             &backend->k_fill,       &backend->k_relu,       &backend->k_sigmoid,
-            &backend->k_tanh_k,     &backend->k_sum_reduce, &backend->k_max_reduce,
-            &backend->k_matmul_opt, &backend->k_matmul_fused_bias_relu,
+            &backend->k_tanh_k,     &backend->k_matmul_opt, &backend->k_matmul_fused_bias_relu,
         };
         for (int i = 0; i < PSO_COUNT; i++)
             if (psos[i])
@@ -430,8 +390,6 @@ void cml_metal_backend_free(CMLMetalBackend* backend) {
             REL_PSO(k_relu);
             REL_PSO(k_sigmoid);
             REL_PSO(k_tanh_k);
-            REL_PSO(k_sum_reduce);
-            REL_PSO(k_max_reduce);
             REL_PSO(k_matmul_opt);
             REL_PSO(k_matmul_fused_bias_relu);
 #undef REL_PSO

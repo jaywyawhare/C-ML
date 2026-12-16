@@ -19,7 +19,6 @@
 #define OPT_TILE      64
 #define OPT_REG       8
 #define OPT_TSK       16
-#define REDUCE_WG    256
 
 static void buf_appendf(char** buf, size_t* cap, size_t* len,
                          const char* fmt, ...) {
@@ -58,7 +57,7 @@ char* cml_metal_generate_msl(UOpType type) {
     buf[0] = '\0';
 
     CMLKernelIR kir;
-    bool has_kir = cml_kir_build_binary(&kir, type);
+    bool has_kir = cml_kir_build_binary(&kir, type) || cml_kir_build_reduce(&kir, type);
     if (type == UOP_WHERE) {
         cml_kir_build_where(&kir);
         has_kir = true;
@@ -263,119 +262,6 @@ char* cml_metal_generate_msl(UOpType type) {
             ") {\n"
             "    if (idx >= n) return;\n"
             "    out[idx] = input[(int)indices[idx] * C + idx %% C];\n"
-            "}\n");
-        return buf;
-    }
-
-    if (type == UOP_SUM) {
-        buf_appendf(&buf, &cap, &len,
-            "kernel void cml_kernel(\n"
-            "    device const float* in     [[buffer(0)]],\n"
-            "    device float* out          [[buffer(1)]],\n"
-            "    constant uint& n           [[buffer(2)]],\n"
-            "    threadgroup float* shmem   [[threadgroup(0)]],\n"
-            "    uint lid  [[thread_position_in_threadgroup]],\n"
-            "    uint gid  [[threadgroup_position_in_grid]],\n"
-            "    uint lsize [[threads_per_threadgroup]]) {\n"
-            "    uint i = gid * lsize + lid;\n"
-            "    shmem[lid] = (i < n) ? in[i] : 0.0f;\n"
-            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-            "        if (lid < s) shmem[lid] += shmem[lid + s];\n"
-            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    }\n"
-            "    if (lid == 0) out[gid] = shmem[0];\n"
-            "}\n");
-        return buf;
-    }
-
-    if (type == UOP_MAX_REDUCE) {
-        buf_appendf(&buf, &cap, &len,
-            "kernel void cml_kernel(\n"
-            "    device const float* in     [[buffer(0)]],\n"
-            "    device float* out          [[buffer(1)]],\n"
-            "    constant uint& n           [[buffer(2)]],\n"
-            "    threadgroup float* shmem   [[threadgroup(0)]],\n"
-            "    uint lid  [[thread_position_in_threadgroup]],\n"
-            "    uint gid  [[threadgroup_position_in_grid]],\n"
-            "    uint lsize [[threads_per_threadgroup]]) {\n"
-            "    uint i = gid * lsize + lid;\n"
-            "    shmem[lid] = (i < n) ? in[i] : -INFINITY;\n"
-            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-            "        if (lid < s) { float x = shmem[lid], y = shmem[lid + s];\n"
-            "            shmem[lid] = (x != x || y != y) ? x + y : (x > y ? x : y); }\n"
-            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    }\n"
-            "    if (lid == 0) out[gid] = shmem[0];\n"
-            "}\n");
-        return buf;
-    }
-
-    if (type == UOP_MEAN) {
-        /* mean = sum then divide; generate same kernel as SUM, division done in executor */
-        buf_appendf(&buf, &cap, &len,
-            "kernel void cml_kernel(\n"
-            "    device const float* in     [[buffer(0)]],\n"
-            "    device float* out          [[buffer(1)]],\n"
-            "    constant uint& n           [[buffer(2)]],\n"
-            "    threadgroup float* shmem   [[threadgroup(0)]],\n"
-            "    uint lid  [[thread_position_in_threadgroup]],\n"
-            "    uint gid  [[threadgroup_position_in_grid]],\n"
-            "    uint lsize [[threads_per_threadgroup]]) {\n"
-            "    uint i = gid * lsize + lid;\n"
-            "    shmem[lid] = (i < n) ? in[i] : 0.0f;\n"
-            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-            "        if (lid < s) shmem[lid] += shmem[lid + s];\n"
-            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    }\n"
-            "    if (lid == 0) out[gid] = shmem[0];\n"
-            "}\n");
-        return buf;
-    }
-
-    if (type == UOP_MIN_REDUCE) {
-        buf_appendf(&buf, &cap, &len,
-            "kernel void cml_kernel(\n"
-            "    device const float* in     [[buffer(0)]],\n"
-            "    device float* out          [[buffer(1)]],\n"
-            "    constant uint& n           [[buffer(2)]],\n"
-            "    threadgroup float* shmem   [[threadgroup(0)]],\n"
-            "    uint lid  [[thread_position_in_threadgroup]],\n"
-            "    uint gid  [[threadgroup_position_in_grid]],\n"
-            "    uint lsize [[threads_per_threadgroup]]) {\n"
-            "    uint i = gid * lsize + lid;\n"
-            "    shmem[lid] = (i < n) ? in[i] : INFINITY;\n"
-            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-            "        if (lid < s) { float x = shmem[lid], y = shmem[lid + s];\n"
-            "            shmem[lid] = (x != x || y != y) ? x + y : (x < y ? x : y); }\n"
-            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    }\n"
-            "    if (lid == 0) out[gid] = shmem[0];\n"
-            "}\n");
-        return buf;
-    }
-
-    if (type == UOP_PROD) {
-        buf_appendf(&buf, &cap, &len,
-            "kernel void cml_kernel(\n"
-            "    device const float* in     [[buffer(0)]],\n"
-            "    device float* out          [[buffer(1)]],\n"
-            "    constant uint& n           [[buffer(2)]],\n"
-            "    threadgroup float* shmem   [[threadgroup(0)]],\n"
-            "    uint lid  [[thread_position_in_threadgroup]],\n"
-            "    uint gid  [[threadgroup_position_in_grid]],\n"
-            "    uint lsize [[threads_per_threadgroup]]) {\n"
-            "    uint i = gid * lsize + lid;\n"
-            "    shmem[lid] = (i < n) ? in[i] : 1.0f;\n"
-            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    for (uint s = lsize / 2; s > 0; s >>= 1) {\n"
-            "        if (lid < s) shmem[lid] *= shmem[lid + s];\n"
-            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "    }\n"
-            "    if (lid == 0) out[gid] = shmem[0];\n"
             "}\n");
         return buf;
     }
@@ -608,7 +494,7 @@ static int exec_reduce(CMLMetalBackend* b,
                         size_t n,
                         bool is_mean) {
     (void)b;
-    if (!pso || n == 0 || n > UINT32_MAX) return -1;
+    if (!pso || n == 0 || n > UINT32_MAX - CML_KIR_REDUCE_FOLD) return -1;
 
     @autoreleasepool {
         id<MTLCommandQueue>           queue    = (__bridge id<MTLCommandQueue>)cmd_queue;
@@ -622,29 +508,25 @@ static int exec_reduce(CMLMetalBackend* b,
         if (!cmdBuf || !enc) return -1;
         [enc setComputePipelineState:pipeline];
 
+        uint32_t cur_n = (uint32_t)n;
         id<MTLBuffer> cur = mbuf_in;
-        size_t cur_n = n;
+        id<MTLBuffer> tmp = nil;
         do {
-            NSUInteger lsize = REDUCE_WG;
-            while (lsize > cur_n) lsize >>= 1;
-            if (lsize < 1) lsize = 1;
-            NSUInteger groups = (cur_n + lsize - 1) / lsize;
-
-            id<MTLBuffer> dst = mbuf_out;
-            if (groups > 1) {
-                dst = [device newBufferWithLength:groups * sizeof(float)
-                                          options:MTLResourceStorageModeShared];
-                if (!dst) { [enc endEncoding]; return -1; }
+            uint32_t out_n = (cur_n + CML_KIR_REDUCE_FOLD - 1) / CML_KIR_REDUCE_FOLD;
+            if (out_n > 1 && !tmp) {
+                tmp = [device newBufferWithLength:out_n * sizeof(float)
+                                          options:MTLResourceStorageModePrivate];
+                if (!tmp) { [enc endEncoding]; return -1; }
             }
-            uint32_t un = (uint32_t)cur_n;
+            id<MTLBuffer> dst = out_n > 1 ? tmp : mbuf_out;
             [enc setBuffer:cur offset:0 atIndex:0];
             [enc setBuffer:dst offset:0 atIndex:1];
-            [enc setBytes:&un length:sizeof(un) atIndex:2];
-            [enc setThreadgroupMemoryLength:lsize * sizeof(float) atIndex:0];
-            [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(lsize, 1, 1)];
+            [enc setBytes:&cur_n length:sizeof(cur_n) atIndex:2];
+            [enc setBytes:&out_n length:sizeof(out_n) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((out_n + 255) / 256, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             cur   = dst;
-            cur_n = groups;
+            cur_n = out_n;
         } while (cur_n > 1);
 
         [enc endEncoding];
@@ -938,14 +820,6 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                 } else {
                     rc = -1;
                 }
-            } else if (node->type == UOP_SUM || node->type == UOP_MEAN) {
-                rc = exec_reduce(backend, backend->command_queue,
-                                 backend->k_sum_reduce, bufs_in[0], gpu_out,
-                                 node->inputs[0]->numel, (node->type == UOP_MEAN));
-            } else if (node->type == UOP_MAX_REDUCE) {
-                rc = exec_reduce(backend, backend->command_queue,
-                                 backend->k_max_reduce, bufs_in[0], gpu_out,
-                                 node->inputs[0]->numel, false);
             } else {
                 void* static_pso = NULL;
                 switch (node->type) {
@@ -1007,7 +881,8 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
 
                     if (is_full_reduce(node->type)) {
                         rc = exec_reduce(backend, backend->command_queue, cached_dpso,
-                                         bufs_in[0], gpu_out, node->inputs[0]->numel, false);
+                                         bufs_in[0], gpu_out, node->inputs[0]->numel,
+                                         node->type == UOP_MEAN);
                     } else {
                         @autoreleasepool {
                             id<MTLCommandQueue> queue =
