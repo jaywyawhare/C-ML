@@ -276,6 +276,25 @@ static const char* const g_pso_names[PSO_COUNT] = {
     "k_sum_reduce", "k_max_reduce", "k_matmul_opt", "k_matmul_fused_bias_relu",
 };
 
+/**
+ * Compile options that keep NaN and Inf semantics, which Metal's default fast math drops.
+ * @return (MTLCompileOptions*)
+ */
+static MTLCompileOptions* nan_safe_compile_options(void) {
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+        return opts;
+    }
+#endif
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    return opts;
+}
+
 /** The static compute pipelines, compiled from g_mtl_static_kernels once per
  *  process (dispatch_once). Indexed by the PSO_* enum. */
 static id<MTLComputePipelineState> const* shared_static_psos(id<MTLDevice> device) {
@@ -284,7 +303,9 @@ static id<MTLComputePipelineState> const* shared_static_psos(id<MTLDevice> devic
     dispatch_once(&once, ^{
         NSString* src = [NSString stringWithUTF8String:g_mtl_static_kernels];
         NSError* err = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+        id<MTLLibrary> lib = [device newLibraryWithSource:src
+                                                  options:nan_safe_compile_options()
+                                                    error:&err];
         if (!lib) {
             LOG_ERROR("Metal static library compile failed: %s",
                       err ? [[err localizedDescription] UTF8String] : "unknown");
@@ -446,7 +467,7 @@ CMLMetalKernel* cml_metal_compile_msl(CMLMetalBackend* backend,
         NSString* src = [NSString stringWithUTF8String:msl_source];
         NSError* error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:src
-                                                      options:nil
+                                                      options:nan_safe_compile_options()
                                                         error:&error];
         if (!library) {
             LOG_ERROR("Metal library compilation failed: %s",

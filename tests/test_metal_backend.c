@@ -1,10 +1,40 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "test_require.h"
 
 #include "ops/ir/gpu/metal_backend.h"
+#include "cml.h"
+#include "ops/uops.h"
+#include "tensor/tensor.h"
 #include "alloc/cml_allocator.h"
+
+#ifdef CML_HAS_METAL
+/** max on the GPU returns NaN when either input is NaN, as on the CPU. */
+static void check_max_keeps_nan(void) {
+    float a[4] = {NAN, 1.0f, -3.0f, 2.0f}, b[4] = {1.0f, NAN, -5.0f, 7.0f};
+    int shape[]      = {4};
+    TensorConfig cfg = {0};
+
+    setenv("BACKEND", "metal", 1);
+    Tensor* ta = tensor_from_data(a, shape, 1, &cfg);
+    Tensor* tb = tensor_from_data(b, shape, 1, &cfg);
+    Tensor* tm = uop_max(ta, tb);
+    float* out = (float*)tensor_data_ptr(tm);
+    REQUIRE(out != NULL);
+    REQUIRE(isnan(out[0]));
+    REQUIRE(isnan(out[1]));
+    REQUIRE(out[2] == -3.0f);
+    REQUIRE(out[3] == 7.0f);
+
+    tensor_free(ta);
+    tensor_free(tb);
+    tensor_free(tm);
+    cml_reset_ir_context();
+    unsetenv("BACKEND");
+}
+#endif
 
 int main(void) {
     printf("Metal Backend Tests\n");
@@ -56,6 +86,10 @@ int main(void) {
         cml_free(host_data);
         cml_free(host_out);
         cml_metal_free(backend, buffer);
+        printf(" PASS\n");
+
+        printf("  test_metal_max_keeps_nan...");
+        check_max_keeps_nan();
         printf(" PASS\n");
 
         printf("  test_metal_backend_free...");
