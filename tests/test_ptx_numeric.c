@@ -253,6 +253,45 @@ static int test_pow_edges(void) {
     return ok;
 }
 
+/**
+ * NaN compares unequal and counts as a true condition, as in C and the LLVM codegen.
+ * @return (int)
+ */
+static int test_nan_not_equal(void) {
+    float a[4] = {NAN, 1.0f, 2.0f, 0.0f}, b[4] = {1.0f, NAN, 2.0f, 5.0f};
+    float ne[4] = {-1.0f, -1.0f, -1.0f, -1.0f}, sel[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+    float yes[4] = {10.0f, 10.0f, 10.0f, 10.0f}, no[4] = {20.0f, 20.0f, 20.0f, 20.0f};
+    static const float want_ne[4]  = {1.0f, 1.0f, 0.0f, 1.0f};
+    static const float want_sel[4] = {10.0f, 10.0f, 10.0f, 20.0f};
+
+    char* cmp   = cml_ptx_gen_binary(g_cg, UOP_CMPNE, "k");
+    char* where = cml_ptx_gen_where(g_cg, "k");
+    PtxiState st;
+    memset(&st, 0, sizeof(st));
+    ptxi_add_buffer(&st, "a", a, 4);
+    ptxi_add_buffer(&st, "b", b, 4);
+    ptxi_add_buffer(&st, "out", ne, 4);
+    int ok = cmp && where && ptxi_run(&st, cmp, 4, 4);
+
+    memset(&st, 0, sizeof(st));
+    ptxi_add_buffer(&st, "cond", a, 4);
+    ptxi_add_buffer(&st, "a", yes, 4);
+    ptxi_add_buffer(&st, "b", no, 4);
+    ptxi_add_buffer(&st, "out", sel, 4);
+    ok = ok && ptxi_run(&st, where, 4, 4);
+    if (!ok)
+        printf("(%s) ", st.err);
+    for (int i = 0; i < 4 && ok; i++)
+        if (ne[i] != want_ne[i] || sel[i] != want_sel[i]) {
+            printf("(i=%d ne=%g want=%g where=%g want=%g) ", i, (double)ne[i], (double)want_ne[i],
+                   (double)sel[i], (double)want_sel[i]);
+            ok = 0;
+        }
+    cml_free(cmp);
+    cml_free(where);
+    return ok;
+}
+
 static int test_fill_value(void) {
     char* ptx = cml_ptx_gen_fill(g_cg, 3.25f, "k");
     if (!ptx) {
@@ -347,6 +386,7 @@ int main(void) {
     TEST(bounds_guard);
     TEST(fill_value);
     TEST(pow_edges);
+    TEST(nan_not_equal);
 
     printf("\nUnary ops vs CPU reference:\n");
     for (size_t i = 0; i < sizeof(UNARY) / sizeof(UNARY[0]); i++) {
