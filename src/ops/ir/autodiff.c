@@ -740,7 +740,7 @@ static void vjp_tile(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     Tensor* out    = nd->output;
     TileParams* tp = (TileParams*)nd->params;
     if (tp && tp->repeats && a->ndim <= 8 && a->ndim == out->ndim) {
-        int vs[16], sd[8], nsd = 0;
+        int vs[16] = {0}, sd[8], nsd = 0;
         for (int d = 0; d < a->ndim; d++) {
             vs[2 * d]     = tp->repeats[d];
             vs[2 * d + 1] = a->shape[d];
