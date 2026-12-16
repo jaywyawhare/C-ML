@@ -237,6 +237,42 @@ static int test_matmul_empty_inner(void) {
 }
 
 /**
+ * One pass of every reduction, with and without a NaN, where the last folds run past the input.
+ * @return (void)
+ */
+static void check_reductions(void) {
+    static const struct {
+        UOpType op;
+        const char* name;
+    } ops[] = {{UOP_SUM, "sum"},
+               {UOP_MEAN, "mean (sum)"},
+               {UOP_PROD, "prod"},
+               {UOP_MAX_REDUCE, "max_reduce"},
+               {UOP_MIN_REDUCE, "min_reduce"}};
+    enum { N = 37, OUT = (N + CML_KIR_REDUCE_FOLD - 1) / CML_KIR_REDUCE_FOLD };
+    for (size_t o = 0; o < sizeof(ops) / sizeof(ops[0]); o++) {
+        float in[N], out[OUT], want[OUT];
+        for (int i = 0; i < N; i++)
+            in[i] = i == 20 ? NAN : (float)(i * 7 % 11) * 0.25f - 1.1f;
+        for (int i = 0; i < OUT; i++) {
+            want[i] = in[i];
+            for (int j = i + OUT; j < N; j += OUT) {
+                float x = want[i], y = in[j];
+                want[i] = ops[o].op == UOP_PROD         ? x * y
+                          : ops[o].op == UOP_MAX_REDUCE ? ref_binary(UOP_MAX, x, y)
+                          : ops[o].op == UOP_MIN_REDUCE ? ref_binary(UOP_MINIMUM, x, y)
+                                                        : x + y;
+            }
+        }
+        Job job = {{{in, N}, {out, OUT}}, {N, OUT}, {1, 1}, {BLOCK, 1}};
+        CMLKernelIR k;
+        bool ok = cml_kir_build_reduce(&k, ops[o].op) &&
+                  agree(&k, cml_ptx_gen_reduction(g_cg, ops[o].op, "k"), &job, want);
+        CHECK(ops[o].name, ok);
+    }
+}
+
+/**
  * Position of the first instruction with the given op.
  * @param k (const CMLKernelIR*)
  * @param op (CMLKirOp)
@@ -307,6 +343,7 @@ int main(void) {
     printf("Kernel IR: interpreter vs PTX%s\n\n", g_metal ? " vs Metal GPU" : "");
 
     check_binary_ops();
+    check_reductions();
     TEST(where);
     TEST(fill);
     TEST(matmul);

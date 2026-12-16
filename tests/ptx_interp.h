@@ -82,9 +82,11 @@ static bool ptxi_reg(const char* tok, char* bank, int* idx) {
 }
 
 static int ptxi_param_index(PtxiState* st, const char* tok) {
-    for (int i = 0; i < st->num_params; i++)
-        if (strstr(tok, st->params[i].name))
+    for (int i = 0; i < st->num_params; i++) {
+        size_t len = strlen(st->params[i].name);
+        if (tok[0] == '[' && strncmp(tok + 1, st->params[i].name, len) == 0 && tok[len + 1] == ']')
             return i;
+    }
     return -1;
 }
 

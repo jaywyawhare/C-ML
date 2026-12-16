@@ -327,7 +327,7 @@ static void test_reduction_sum(void) {
     char* ptx         = cml_ptx_gen_reduction(cg, UOP_SUM, "kernel_sum");
     ASSERT_NOT_NULL(ptx);
     assert_ptx_common(ptx, "kernel_sum");
-    ASSERT_CONTAINS(ptx, "atom.global.add.f32");
+    ASSERT_CONTAINS(ptx, "add.f32");
     cml_free(ptx);
     cml_ptx_codegen_destroy(cg);
     PASS();
@@ -338,8 +338,7 @@ static void test_reduction_mean(void) {
     CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
     char* ptx         = cml_ptx_gen_reduction(cg, UOP_MEAN, "kernel_mean");
     ASSERT_NOT_NULL(ptx);
-    ASSERT_CONTAINS(ptx, "atom.global.add.f32");
-    ASSERT_CONTAINS(ptx, "div.approx.f32");
+    ASSERT_CONTAINS(ptx, "add.f32");
     cml_free(ptx);
     cml_ptx_codegen_destroy(cg);
     PASS();

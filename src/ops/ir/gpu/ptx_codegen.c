@@ -601,120 +601,8 @@ char* cml_ptx_gen_where(CMLPTXCodegen* cg, const char* kernel_name) {
  * @return (char*)
  */
 char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) {
-    if (!cg || !kernel_name || strlen(kernel_name) > PTX_MAX_NAME_LEN)
-        return NULL;
-    if (op != UOP_SUM && op != UOP_MEAN && op != UOP_MAX_REDUCE && op != UOP_MIN_REDUCE &&
-        op != UOP_PROD) {
-        return NULL;
-    }
-
-    char* ptx = (char*)cml_malloc(PTX_BUF_SIZE);
-    if (!ptx)
-        return NULL;
-
-    int pos = 0;
-    pos += ptx_write_header(ptx + pos, PTX_BUF_SIZE - pos, cg->sm_version);
-
-    pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                    ".visible .entry %s(\n"
-                    "    .param .u64 param_in,\n"
-                    "    .param .u64 param_out,\n"
-                    "    .param .u32 param_n\n"
-                    ") {\n"
-                    "    .reg .pred %%p<4>;\n"
-                    "    .reg .b32 %%r<16>;\n"
-                    "    .reg .b64 %%rd<8>;\n"
-                    "    .reg .f32 %%f<8>;\n\n"
-                    "    mov.u32 %%r0, %%tid.x;\n"
-                    "    mov.u32 %%r1, %%ctaid.x;\n"
-                    "    mov.u32 %%r2, %%ntid.x;\n"
-                    "    mad.lo.u32 %%r3, %%r1, %%r2, %%r0;\n"
-                    "    ld.param.u32 %%r4, [param_n];\n"
-                    "    setp.ge.u32 %%p0, %%r3, %%r4;\n"
-                    "    @%%p0 ret;\n\n"
-                    "    // Load element\n"
-                    "    ld.param.u64 %%rd0, [param_in];\n"
-                    "    cvt.u64.u32 %%rd1, %%r3;\n"
-                    "    shl.b64 %%rd2, %%rd1, 2;\n"
-                    "    add.u64 %%rd3, %%rd0, %%rd2;\n"
-                    "    ld.global.f32 %%f0, [%%rd3];\n\n",
-                    kernel_name);
-
-    if (op == UOP_MEAN) {
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    // Divide by n for mean\n"
-                        "    cvt.rn.f32.u32 %%f1, %%r4;\n"
-                        "    div.approx.f32 %%f0, %%f0, %%f1;\n\n");
-    }
-
-    if (op == UOP_SUM || op == UOP_MEAN) {
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    // Atomic add to output\n"
-                        "    ld.param.u64 %%rd4, [param_out];\n"
-                        "    atom.global.add.f32 %%f2, [%%rd4], %%f0;\n"
-                        "    ret;\n"
-                        "}\n");
-    } else if (op == UOP_MAX_REDUCE) {
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    // CAS loop for atomic max\n"
-                        "    ld.param.u64 %%rd4, [param_out];\n"
-                        "    ld.global.f32 %%f1, [%%rd4];\n"
-                        "    mov.b32 %%r5, %%f1;\n"
-                        "CAS_MAX_%s:\n"
-                        "    max.f32 %%f2, %%f1, %%f0;\n"
-                        "    setp.nan.f32 %%p2, %%f1, %%f0;\n"
-                        "    add.f32 %%f3, %%f1, %%f0;\n"
-                        "    selp.f32 %%f2, %%f3, %%f2, %%p2;\n"
-                        "    mov.b32 %%r6, %%f2;\n"
-                        "    atom.global.cas.b32 %%r7, [%%rd4], %%r5, %%r6;\n"
-                        "    setp.ne.u32 %%p1, %%r7, %%r5;\n"
-                        "    mov.b32 %%f1, %%r7;\n"
-                        "    mov.u32 %%r5, %%r7;\n"
-                        "    @%%p1 bra CAS_MAX_%s;\n"
-                        "    ret;\n"
-                        "}\n",
-                        kernel_name, kernel_name);
-    } else if (op == UOP_MIN_REDUCE) {
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    // CAS loop for atomic min\n"
-                        "    ld.param.u64 %%rd4, [param_out];\n"
-                        "    ld.global.f32 %%f1, [%%rd4];\n"
-                        "    mov.b32 %%r5, %%f1;\n"
-                        "CAS_MIN_%s:\n"
-                        "    min.f32 %%f2, %%f1, %%f0;\n"
-                        "    setp.nan.f32 %%p2, %%f1, %%f0;\n"
-                        "    add.f32 %%f3, %%f1, %%f0;\n"
-                        "    selp.f32 %%f2, %%f3, %%f2, %%p2;\n"
-                        "    mov.b32 %%r6, %%f2;\n"
-                        "    atom.global.cas.b32 %%r7, [%%rd4], %%r5, %%r6;\n"
-                        "    setp.ne.u32 %%p1, %%r7, %%r5;\n"
-                        "    mov.b32 %%f1, %%r7;\n"
-                        "    mov.u32 %%r5, %%r7;\n"
-                        "    @%%p1 bra CAS_MIN_%s;\n"
-                        "    ret;\n"
-                        "}\n",
-                        kernel_name, kernel_name);
-    } else if (op == UOP_PROD) {
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    // CAS loop for atomic mul (product)\n"
-                        "    ld.param.u64 %%rd4, [param_out];\n"
-                        "    ld.global.f32 %%f1, [%%rd4];\n"
-                        "    mov.b32 %%r5, %%f1;\n"
-                        "CAS_MUL_%s:\n"
-                        "    mul.f32 %%f2, %%f1, %%f0;\n"
-                        "    mov.b32 %%r6, %%f2;\n"
-                        "    atom.global.cas.b32 %%r7, [%%rd4], %%r5, %%r6;\n"
-                        "    setp.ne.u32 %%p1, %%r7, %%r5;\n"
-                        "    mov.b32 %%f1, %%r7;\n"
-                        "    mov.u32 %%r5, %%r7;\n"
-                        "    @%%p1 bra CAS_MUL_%s;\n"
-                        "    ret;\n"
-                        "}\n",
-                        kernel_name, kernel_name);
-    }
-
-    cg->kernel_count++;
-    return ptx;
+    CMLKernelIR k;
+    return cml_kir_build_reduce(&k, op) ? ptx_from_kir(cg, &k, kernel_name) : NULL;
 }
 
 /**
@@ -1037,41 +925,27 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!kernel)
             return -1;
 
-        size_t in_bytes   = node->inputs[0]->numel * sizeof(float);
-        size_t out_bytes  = out->numel * sizeof(float);
-        CUdeviceptr d_in  = cml_cuda_malloc(cuda, in_bytes);
-        CUdeviceptr d_out = cml_cuda_malloc(cuda, out_bytes);
-        if (!d_in || !d_out)
-            goto reduce_cleanup;
-
-        if (cml_cuda_memcpy_h2d(cuda, d_in, node->inputs[0]->data, in_bytes) != 0)
-            goto reduce_cleanup;
-
-        float init = 0.0f;
-        if (type == UOP_PROD)
-            init = 1.0f;
-        else if (type == UOP_MAX_REDUCE)
-            init = -INFINITY;
-        else if (type == UOP_MIN_REDUCE)
-            init = INFINITY;
-        if (cml_cuda_memcpy_h2d(cuda, d_out, &init, sizeof(float)) != 0)
-            goto reduce_cleanup;
-
-        int32_t n    = (int32_t)node->inputs[0]->numel;
-        void* args[] = {&d_in, &d_out, &n};
-        int grid     = ((int)node->inputs[0]->numel + PTX_BLOCK_SIZE - 1) / PTX_BLOCK_SIZE;
-        cml_cuda_kernel_set_launch_config(kernel, grid, 1, 1, PTX_BLOCK_SIZE, 1, 1);
-        if (cml_cuda_launch_kernel(cuda, kernel, args, 3) == 0) {
-            if (cml_cuda_synchronize(cuda) == 0 &&
-                cml_cuda_memcpy_d2h(cuda, out->data, d_out, out_bytes) == 0)
-                result = 0;
+        size_t n         = node->inputs[0]->numel;
+        size_t in_bytes  = n * sizeof(float);
+        CUdeviceptr d_in = n > 0 && n <= INT32_MAX ? cml_cuda_malloc(cuda, in_bytes) : 0;
+        bool ok = d_in && cml_cuda_memcpy_h2d(cuda, d_in, node->inputs[0]->data, in_bytes) == 0;
+        uint32_t left = (uint32_t)n;
+        while (ok && left > 1) {
+            uint32_t out_n = (left + CML_KIR_REDUCE_FOLD - 1) / CML_KIR_REDUCE_FOLD;
+            void* args[]   = {&d_in, &d_in, &left, &out_n};
+            int grid       = (int)((out_n + PTX_BLOCK_SIZE - 1) / PTX_BLOCK_SIZE);
+            cml_cuda_kernel_set_launch_config(kernel, grid, 1, 1, PTX_BLOCK_SIZE, 1, 1);
+            ok = cml_cuda_launch_kernel(cuda, kernel, args, 4) == 0 &&
+                 cml_cuda_synchronize(cuda) == 0;
+            left = out_n;
         }
-
-    reduce_cleanup:
+        if (ok && cml_cuda_memcpy_d2h(cuda, out->data, d_in, sizeof(float)) == 0) {
+            if (type == UOP_MEAN)
+                *(float*)out->data /= (float)n;
+            result = 0;
+        }
         if (d_in)
             cml_cuda_free(cuda, d_in);
-        if (d_out)
-            cml_cuda_free(cuda, d_out);
         cml_cuda_kernel_free(cuda, kernel);
         if (result == 0) {
             node->is_executed = true;

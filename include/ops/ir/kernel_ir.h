@@ -19,6 +19,7 @@ extern "C" {
 
 #define CML_KIR_MAX_INSTS 128
 #define CML_KIR_MAX_ARGS 8
+#define CML_KIR_REDUCE_FOLD 16 /* inputs one thread of a reduction pass folds */
 
 typedef enum {
     CML_KIR_NONE,
@@ -28,6 +29,7 @@ typedef enum {
 } CMLKirType;
 
 typedef enum {
+    CML_KIR_CONST_U32, /* imm.u */
     CML_KIR_CONST_F32, /* imm.f */
     CML_KIR_PARAM,     /* scalar parameter number imm.u */
     CML_KIR_GLOBAL_ID, /* thread position in the whole grid on axis imm.u (0 or 1) */
@@ -85,6 +87,7 @@ bool cml_kir_build_binary(CMLKernelIR* k, UOpType op);
 void cml_kir_build_where(CMLKernelIR* k);
 void cml_kir_build_fill(CMLKernelIR* k, float value);
 void cml_kir_build_matmul(CMLKernelIR* k);
+bool cml_kir_build_reduce(CMLKernelIR* k, UOpType op);
 
 int cml_kir_num_srcs(CMLKirOp op);
 const char* cml_kir_verify(const CMLKernelIR* k);

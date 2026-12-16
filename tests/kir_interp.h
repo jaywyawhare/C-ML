@@ -39,6 +39,9 @@ static const char* kir_run_thread(const CMLKernelIR* k, const KirBuffer* bufs,
         const CMLKirInst* in = &k->insts[i];
         KirValue a = v[in->src[0]], b = v[in->src[1]], c = v[in->src[2]];
         switch (in->op) {
+        case CML_KIR_CONST_U32:
+            v[i].u = in->imm.u;
+            break;
         case CML_KIR_CONST_F32:
             v[i].f = in->imm.f;
             break;
