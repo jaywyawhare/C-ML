@@ -315,7 +315,7 @@ static void test_where(void) {
     assert_ptx_common(ptx, "kernel_where");
     ASSERT_CONTAINS(ptx, "param_cond");
     ASSERT_CONTAINS(ptx, "selp.f32");
-    ASSERT_CONTAINS(ptx, "setp.ne.f32");
+    ASSERT_CONTAINS(ptx, "setp.neu.f32");
     cml_free(ptx);
     cml_ptx_codegen_destroy(cg);
     PASS();
@@ -484,7 +484,7 @@ static void test_new_binary_ops(void) {
     } cases[] = {
         {UOP_MINIMUM, "ptx_minimum", "min.f32"}, {UOP_CMPGT, "ptx_cmpgt", "setp.gt.f32"},
         {UOP_CMPGE, "ptx_cmpge", "setp.ge.f32"}, {UOP_CMPLE, "ptx_cmple", "setp.le.f32"},
-        {UOP_CMPEQ, "ptx_cmpeq", "setp.eq.f32"}, {UOP_CMPNE, "ptx_cmpne", "setp.ne.f32"},
+        {UOP_CMPEQ, "ptx_cmpeq", "setp.eq.f32"}, {UOP_CMPNE, "ptx_cmpne", "setp.neu.f32"},
     };
     CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

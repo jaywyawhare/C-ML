@@ -673,7 +673,7 @@ char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name)
         break;
     case UOP_CMPNE:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    setp.ne.f32 %%p1, %%f0, %%f1;\n"
+                        "    setp.neu.f32 %%p1, %%f0, %%f1;\n"
                         "    selp.f32 %%f2, 0f3F800000, 0f00000000, %%p1;\n\n");
         break;
     case UOP_POW:
@@ -826,7 +826,7 @@ char* cml_ptx_gen_where(CMLPTXCodegen* cg, const char* kernel_name) {
                     "    add.u64 %%rd7, %%rd6, %%rd1;\n"
                     "    ld.global.f32 %%f2, [%%rd7];\n\n"
                     "    // where: out = cond != 0 ? a : b\n"
-                    "    setp.ne.f32 %%p1, %%f0, 0f00000000;\n"
+                    "    setp.neu.f32 %%p1, %%f0, 0f00000000;\n"
                     "    selp.f32 %%f3, %%f1, %%f2, %%p1;\n\n"
                     "    // Store\n"
                     "    ld.param.u64 %%rd8, [param_out];\n"

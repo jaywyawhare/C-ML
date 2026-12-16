@@ -366,8 +366,10 @@ static int ptxi_exec_line(PtxiState* st, char* line) {
                 res = x <= y;
             else if (strstr(op, "setp.eq"))
                 res = x == y;
-            else if (strstr(op, "setp.ne"))
+            else if (strstr(op, "setp.neu"))
                 res = x != y;
+            else if (strstr(op, "setp.ne"))
+                res = x < y || x > y;
             else if (strstr(op, "setp.nan"))
                 res = isnan(x) || isnan(y);
             else {
@@ -533,7 +535,7 @@ static bool ptxi_bind_params(PtxiState* st, const char* ptx, uint32_t n) {
     while (tok && st->num_params < PTXI_MAX_PARAMS) {
         char* t     = ptxi_trim(tok);
         bool is_u64 = strstr(t, ".u64") != NULL;
-        char* name = t + strlen(t);
+        char* name  = t + strlen(t);
         while (name > t && !isspace((unsigned char)name[-1]))
             name--;
 
