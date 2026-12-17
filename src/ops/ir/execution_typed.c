@@ -15,7 +15,7 @@
 #include "backend/backend_buffer.h"
 
 static bool cml_exec_out_dtype_is_role(UOpType t);
-static size_t bcast_idx(const Tensor* inp, const Tensor* out, size_t flat_i);
+static size_t cml_bcast_index(const Tensor* inp, const Tensor* out, size_t flat_i);
 
 /**
  * Broadcast an index into an operand of `n` elements (0 when the operand is scalar/empty).
@@ -68,6 +68,37 @@ void cml_lanes_of(const Tensor* t, int dim, size_t* outer, size_t* count, size_t
     *outer = o;
     *count = (size_t)t->shape[dim];
     *inner = n;
+}
+
+/**
+ * nonzero for any input dtype: one row of `ndim` coordinates per non-zero element, unused rows
+ * filled with -1. Returns the number of coordinates written.
+ * @param inp (const Tensor*)
+ * @param out (void*)
+ * @param odt (DType)
+ * @param out_numel (size_t)
+ * @return (size_t)
+ */
+size_t cml_nonzero_nd(const Tensor* inp, void* out, DType odt, size_t out_numel) {
+    int nd = inp->ndim;
+    if (nd <= 0 || nd > 8)
+        return 0;
+    size_t w = 0;
+    for (size_t i = 0; i < inp->numel; i++) {
+        if (cml_load_f64(inp->data, i, inp->dtype) == 0.0)
+            continue;
+        if (w + (size_t)nd > out_numel)
+            break;
+        size_t rem = i;
+        for (int d = nd - 1; d >= 0; d--) {
+            cml_store_f64(out, w + (size_t)d, odt, (double)(rem % (size_t)inp->shape[d]));
+            rem /= (size_t)inp->shape[d];
+        }
+        w += (size_t)nd;
+    }
+    for (size_t i = w; i < out_numel; i++)
+        cml_store_f64(out, i, odt, -1.0);
+    return w;
 }
 
 /**
@@ -411,16 +442,90 @@ static int binary_f64(UOpType type, double x, double y, double* r) {
 }
 
 /**
- * Bit-level ops. These have no meaningful float representation, so they run on
- * the integer accessors and reject float dtypes at the dispatch site.
+ * Integer power by squaring with wrapping multiplication; negative exponents give 0 except for
+ * bases 1 and -1, matching torch integer pow.
+ * @param x (int64_t)
+ * @param y (int64_t)
+ * @return (int64_t)
+ */
+static int64_t ipow_wrap(int64_t x, int64_t y) {
+    if (y < 0)
+        return x == 1 ? 1 : x == -1 ? ((y & 1) ? -1 : 1) : 0;
+    uint64_t base = (uint64_t)x, acc = 1;
+    for (uint64_t e = (uint64_t)y; e; e >>= 1) {
+        if (e & 1)
+            acc *= base;
+        base *= base;
+    }
+    return (int64_t)acc;
+}
+
+/**
+ * Evaluate one binary op with exact integer semantics: arithmetic wraps modulo 2^64 and the store
+ * truncates to the output width; division truncates and yields 0 for a zero divisor, like the
+ * typed fast path. `uns` selects unsigned comparison and division for uint64 operands.
  * @param type (UOpType)
  * @param x (int64_t)
  * @param y (int64_t)
+ * @param uns (bool)
  * @param r (int64_t*)
  * @return (int)
  */
-static int binary_i64(UOpType type, int64_t x, int64_t y, int64_t* r) {
+static int binary_i64(UOpType type, int64_t x, int64_t y, bool uns, int64_t* r) {
+    uint64_t ux = (uint64_t)x, uy = (uint64_t)y;
+    bool lt = uns ? ux < uy : x < y;
+    bool gt = uns ? ux > uy : x > y;
     switch (type) {
+    case UOP_ADD:
+        *r = (int64_t)(ux + uy);
+        return 0;
+    case UOP_SUB:
+        *r = (int64_t)(ux - uy);
+        return 0;
+    case UOP_MUL:
+        *r = (int64_t)(ux * uy);
+        return 0;
+    case UOP_DIV:
+        if (y == 0)
+            *r = 0;
+        else if (uns)
+            *r = (int64_t)(ux / uy);
+        else
+            *r = y == -1 ? (int64_t)(0 - ux) : x / y;
+        return 0;
+    case UOP_POW:
+        *r = ipow_wrap(x, y);
+        return 0;
+    case UOP_MAX:
+        *r = gt ? x : y;
+        return 0;
+    case UOP_MINIMUM:
+        *r = lt ? x : y;
+        return 0;
+    case UOP_CMPLT:
+        *r = lt;
+        return 0;
+    case UOP_CMPGT:
+        *r = gt;
+        return 0;
+    case UOP_CMPLE:
+        *r = !gt;
+        return 0;
+    case UOP_CMPGE:
+        *r = !lt;
+        return 0;
+    case UOP_CMPEQ:
+        *r = x == y;
+        return 0;
+    case UOP_CMPNE:
+        *r = x != y;
+        return 0;
+    case UOP_LOGICAL_AND:
+        *r = x != 0 && y != 0;
+        return 0;
+    case UOP_LOGICAL_OR:
+        *r = x != 0 || y != 0;
+        return 0;
     case UOP_BITWISE_AND:
         *r = x & y;
         return 0;
@@ -431,18 +536,25 @@ static int binary_i64(UOpType type, int64_t x, int64_t y, int64_t* r) {
         *r = x ^ y;
         return 0;
     case UOP_LSHIFT:
-        *r = (y >= 0 && y < 64) ? (int64_t)((uint64_t)x << y) : 0;
+        *r = (y >= 0 && y < 64) ? (int64_t)(ux << y) : 0;
         return 0;
     case UOP_RSHIFT:
-        *r = (y >= 0 && y < 64) ? (x >> y) : (x < 0 ? -1 : 0);
+        if (uns)
+            *r = (y >= 0 && y < 64) ? (int64_t)(ux >> y) : 0;
+        else
+            *r = (y >= 0 && y < 64) ? (x >> y) : (x < 0 ? -1 : 0);
         return 0;
     case UOP_IDIV: {
         if (y == 0) {
             *r = 0;
             return 0;
         }
+        if (uns) {
+            *r = (int64_t)(ux / uy);
+            return 0;
+        }
         if (y == -1) {
-            *r = (int64_t)(0 - (uint64_t)x);
+            *r = (int64_t)(0 - ux);
             return 0;
         }
         int64_t q = x / y;
@@ -452,7 +564,10 @@ static int binary_i64(UOpType type, int64_t x, int64_t y, int64_t* r) {
         return 0;
     }
     case UOP_MOD:
-        *r = (y != 0 && y != -1) ? x % y : 0;
+        if (uns)
+            *r = y != 0 ? (int64_t)(ux % uy) : 0;
+        else
+            *r = (y != 0 && y != -1) ? x % y : 0;
         return 0;
     default:
         return -1;
@@ -478,7 +593,8 @@ static int is_bitwise_op(UOpType t) {
 static int prefers_i64(UOpType t, DType dt) {
     if (!cml_dtype_is_int(dt))
         return 0;
-    return is_bitwise_op(t) || t == UOP_IDIV || t == UOP_MOD;
+    int64_t probe;
+    return binary_i64(t, 4, 2, false, &probe) == 0;
 }
 
 static int exec_unary(struct IRNode* node, Tensor* out) {
@@ -491,7 +607,7 @@ static int exec_unary(struct IRNode* node, Tensor* out) {
             return -1;
         for (size_t i = 0; i < out->numel; i++)
             cml_store_i64(out->data, i, out->dtype,
-                          ~cml_load_i64(a->data, bcast_idx(a, out, i), a->dtype));
+                          ~cml_load_i64(a->data, cml_bcast_index(a, out, i), a->dtype));
         return 0;
     }
 
@@ -500,7 +616,7 @@ static int exec_unary(struct IRNode* node, Tensor* out) {
         return -1;
 
     for (size_t i = 0; i < out->numel; i++) {
-        double x = cml_load_f64(a->data, bcast_idx(a, out, i), a->dtype), r;
+        double x = cml_load_f64(a->data, cml_bcast_index(a, out, i), a->dtype), r;
         if (unary_f64(node->type, x, &r, node) != 0)
             return -1;
         cml_store_f64(out->data, i, out->dtype, r);
@@ -514,16 +630,14 @@ static int exec_binary(struct IRNode* node, Tensor* out) {
     if (!a || !b || !a->data || !b->data || !out->data)
         return -1;
 
-    if (prefers_i64(node->type, a->dtype) && prefers_i64(node->type, b->dtype)) {
-        int64_t probe;
-        if (binary_i64(node->type, 4, 2, &probe) != 0)
-            return -1;
+    if (prefers_i64(node->type, a->dtype) && prefers_i64(node->type, b->dtype) &&
+        (cml_dtype_is_int(out->dtype) || out->dtype == DTYPE_BOOL)) {
+        bool uns = a->dtype == DTYPE_UINT64 || b->dtype == DTYPE_UINT64;
         for (size_t i = 0; i < out->numel; i++) {
-            int64_t x = cml_load_i64(a->data, bcast_idx(a, out, i), a->dtype);
-            int64_t y = cml_load_i64(b->data, bcast_idx(b, out, i), b->dtype);
+            int64_t x = cml_load_i64(a->data, cml_bcast_index(a, out, i), a->dtype);
+            int64_t y = cml_load_i64(b->data, cml_bcast_index(b, out, i), b->dtype);
             int64_t r;
-            if (binary_i64(node->type, x, y, &r) != 0)
-                return -1;
+            binary_i64(node->type, x, y, uns, &r);
             cml_store_i64(out->data, i, out->dtype, r);
         }
         return 0;
@@ -535,8 +649,8 @@ static int exec_binary(struct IRNode* node, Tensor* out) {
     if (binary_f64(node->type, 1.0, 2.0, &probe) != 0)
         return -1;
     for (size_t i = 0; i < out->numel; i++) {
-        double x = cml_load_f64(a->data, bcast_idx(a, out, i), a->dtype);
-        double y = cml_load_f64(b->data, bcast_idx(b, out, i), b->dtype);
+        double x = cml_load_f64(a->data, cml_bcast_index(a, out, i), a->dtype);
+        double y = cml_load_f64(b->data, cml_bcast_index(b, out, i), b->dtype);
         double r;
         if (binary_f64(node->type, x, y, &r) != 0)
             return -1;
@@ -547,35 +661,6 @@ static int exec_binary(struct IRNode* node, Tensor* out) {
 
 #define ELEM_COPY(dst, di, src, si, esz)                                                           \
     memcpy((uint8_t*)(dst) + (di) * (esz), (const uint8_t*)(src) + (si) * (esz), (esz))
-
-/**
- * Broadcast source index for `flat_i`, mirroring _broadcast_idx in execution.c.
- * @param inp (const Tensor*)
- * @param out (const Tensor*)
- * @param flat_i (size_t)
- * @return (size_t)
- */
-static size_t bcast_idx(const Tensor* inp, const Tensor* out, size_t flat_i) {
-    if (inp->numel == 1)
-        return 0;
-    if (inp->numel == out->numel)
-        return flat_i;
-
-    int ond = out->ndim, ind = inp->ndim;
-    size_t idx = 0, rem = flat_i, in_stride = 1;
-    for (int d = ond - 1; d >= 0; d--) {
-        size_t extent = (size_t)out->shape[d];
-        size_t coord  = extent ? rem % extent : 0;
-        rem           = extent ? rem / extent : 0;
-        int id        = d - (ond - ind);
-        if (id >= 0 && id < ind) {
-            if (inp->shape[id] > 1)
-                idx += coord * in_stride;
-            in_stride *= (size_t)inp->shape[id];
-        }
-    }
-    return idx;
-}
 
 /**
  * Read operand `i` element `j` as a number, whatever its dtype.
@@ -846,7 +931,7 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             od                     = nb;
         }
         for (size_t i = 0; i < out->numel; i++)
-            ELEM_COPY(od, i, ad, bcast_idx(a, out, i), esz);
+            ELEM_COPY(od, i, ad, cml_bcast_index(a, out, i), esz);
         return 0;
     }
 
@@ -1148,9 +1233,9 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         if (!c || !x || !y || !c->data || !x->data || !y->data)
             return -1;
         for (size_t i = 0; i < out->numel; i++) {
-            bool t    = num_at(node, 0, bcast_idx(c, out, i)) != 0.0;
+            bool t    = num_at(node, 0, cml_bcast_index(c, out, i)) != 0.0;
             Tensor* s = t ? x : y;
-            size_t si = bcast_idx(s, out, i);
+            size_t si = cml_bcast_index(s, out, i);
             if (s->dtype == out->dtype)
                 ELEM_COPY(od, i, s->data, si, esz);
             else
@@ -1166,10 +1251,10 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             return -1;
         double fv = p ? (double)p->value : 0.0;
         for (size_t i = 0; i < out->numel; i++) {
-            if (num_at(node, 1, bcast_idx(m, out, i)) != 0.0)
+            if (num_at(node, 1, cml_bcast_index(m, out, i)) != 0.0)
                 cml_store_f64(od, i, out->dtype, fv);
             else
-                ELEM_COPY(od, i, ad, bcast_idx(a, out, i), esz);
+                ELEM_COPY(od, i, ad, cml_bcast_index(a, out, i), esz);
         }
         return 0;
     }
@@ -1528,28 +1613,11 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
         return -1;
 
     switch (node->type) {
-    case UOP_NONZERO: {
+    case UOP_NONZERO:
         if (!a || !a->data)
             return -1;
-        int idx = 0;
-        if (a->ndim == 1) {
-            for (size_t i = 0; i < a->numel; i++)
-                if (num_at(node, 0, i) != 0.0 && idx < (int)out->numel)
-                    cml_store_f64(od, (size_t)idx++, out->dtype, (double)i);
-        } else if (a->ndim == 2) {
-            int cols = a->shape[1];
-            for (size_t i = 0; i < a->numel; i++)
-                if (num_at(node, 0, i) != 0.0 && idx + 1 < (int)out->numel) {
-                    cml_store_f64(od, (size_t)idx++, out->dtype, (double)((int)i / cols));
-                    cml_store_f64(od, (size_t)idx++, out->dtype, (double)((int)i % cols));
-                }
-        } else {
-            return -1;
-        }
-        for (int i = idx; i < (int)out->numel; i++)
-            cml_store_f64(od, (size_t)i, out->dtype, -1.0);
+        cml_nonzero_nd(a, od, out->dtype, out->numel);
         return 0;
-    }
 
     case UOP_LERP: {
         Tensor* b  = in_at(node, 1);
@@ -1558,9 +1626,9 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
             return -1;
         bool tensor_t = tt && tt->data;
         for (size_t i = 0; i < out->numel; i++) {
-            double x = num_at(node, 0, bcast_idx(a, out, i));
-            double y = num_at(node, 1, bcast_idx(b, out, i));
-            double w = tensor_t ? num_at(node, 2, bcast_idx(tt, out, i)) : 0.5;
+            double x = num_at(node, 0, cml_bcast_index(a, out, i));
+            double y = num_at(node, 1, cml_bcast_index(b, out, i));
+            double w = tensor_t ? num_at(node, 2, cml_bcast_index(tt, out, i)) : 0.5;
             cml_store_f64(od, i, out->dtype, x + w * (y - x));
         }
         return 0;

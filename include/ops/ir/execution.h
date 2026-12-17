@@ -83,14 +83,6 @@ void cml_cleanup_buffer_cache(void);
 void cml_exec_pool_shutdown(void);
 
 /**
- * On first call: records kernel launch sequence.
- * On subsequent calls with same graph structure: replays without re-scheduling.
- * @param ir (CMLGraph_t)
- * @return (int)
- */
-int cml_ir_execute_traced(CMLGraph_t ir);
-
-/**
  * Fused CPU scheduler entrypoint.
  * @param ir (CMLGraph_t)
  * @return (int)

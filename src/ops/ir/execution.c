@@ -13,7 +13,6 @@
 
 #define CML_MATMUL_MAX_BLOCK 256
 #include "ops/ir/tiny_jit.h"
-#include "ops/ir/trace.h"
 #include "ops/ir/graph_cache.h"
 #include "ops/ir/schedule.h"
 #include "ops/ir/beam_search.h"
@@ -59,39 +58,41 @@
 static CMLBlasContext* g_exec_blas_ctx = NULL;
 
 #ifdef CML_HAS_LLVM_BACKEND
-static CMLLLVMBackend* g_llvm_backend = NULL;
+static CMLLLVMBackend* g_llvm_backend     = NULL;
+static pthread_once_t g_llvm_backend_once = PTHREAD_ONCE_INIT;
+static int g_jit_flags_enabled            = 1;
+
+/**
+ * Create the LLVM backend and read the JIT flags; runs once per process.
+ * @return (void)
+ */
+static void llvm_backend_once(void) {
+    g_llvm_backend = cml_llvm_backend_init();
+    if (cml_flag_enabled(CML_FLAG_DISABLE_JIT) || cml_flag(CML_FLAG_JIT) == 0 ||
+        cml_flag_enabled(CML_FLAG_VALIDATE_WITH_CPU))
+        g_jit_flags_enabled = 0;
+}
 
 /**
  * Return the process-wide LLVM JIT backend, initializing it on first use.
  * @return (CMLLLVMBackend*)
  */
 CMLLLVMBackend* cml_get_llvm_backend(void) {
-    if (!g_llvm_backend) {
-        g_llvm_backend = cml_llvm_backend_init();
-    }
+    pthread_once(&g_llvm_backend_once, llvm_backend_once);
     return g_llvm_backend;
 }
 
 /**
- * Report whether the LLVM JIT path is enabled; DISABLE_JIT=1 or BACKEND=interp forces the
- * interpreter.
+ * Report whether the LLVM JIT path is enabled; DISABLE_JIT=1, JIT=0 or BACKEND=interp forces
+ * the interpreter. BACKEND is read on every call so it agrees with the dispatch target.
  * @return (int)
  */
 static int cml_ir_use_jit(void) {
-    static int checked = 0, enabled = 1;
-    if (!checked) {
-        if (cml_flag_enabled(CML_FLAG_DISABLE_JIT))
-            enabled = 0;
-        if (cml_flag(CML_FLAG_JIT) == 0)
-            enabled = 0;
-        if (cml_flag_enabled(CML_FLAG_VALIDATE_WITH_CPU))
-            enabled = 0;
-        const char* be = getenv("BACKEND");
-        if (be && (strcasecmp(be, "interp") == 0 || strcasecmp(be, "interpreter") == 0))
-            enabled = 0;
-        checked = 1;
-    }
-    return enabled;
+    pthread_once(&g_llvm_backend_once, llvm_backend_once);
+    if (!g_jit_flags_enabled)
+        return 0;
+    const char* be = getenv("BACKEND");
+    return !(be && (strcasecmp(be, "interp") == 0 || strcasecmp(be, "interpreter") == 0));
 }
 #endif
 
@@ -117,14 +118,14 @@ static int cml_ir_use_vulkan(void) {
 #define BUFFER_CACHE_MAX_PER_BUCKET 32
 
 typedef struct CachedBuffer {
-    void* data;
     struct CachedBuffer* next;
 } CachedBuffer;
+
+#define BUCKET_SIZE(i) ((size_t)1 << ((i) + BUFFER_CACHE_MIN_BUCKET))
 
 typedef struct {
     CachedBuffer* free_list;
     int count;
-    size_t bucket_size;
 } BufferBucket;
 
 typedef struct {
@@ -133,7 +134,6 @@ typedef struct {
     size_t cache_misses;
     size_t bytes_cached;
     size_t bytes_allocated;
-    bool initialized;
 } BufferCache;
 
 static BufferCache g_buffer_cache        = {0};
@@ -208,22 +208,6 @@ static int get_bucket_index(size_t size) {
 }
 
 /**
- * Initialize the per-size free lists of the buffer cache (idempotent).
- * @return (void)
- */
-static void init_buffer_cache(void) {
-    if (g_buffer_cache.initialized)
-        return;
-
-    for (int i = 0; i < BUFFER_CACHE_NUM_BUCKETS; i++) {
-        g_buffer_cache.buckets[i].free_list   = NULL;
-        g_buffer_cache.buckets[i].count       = 0;
-        g_buffer_cache.buckets[i].bucket_size = (size_t)1 << (i + BUFFER_CACHE_MIN_BUCKET);
-    }
-    g_buffer_cache.initialized = true;
-}
-
-/**
  * Allocate a scratch buffer, reusing a cached same-bucket buffer when available.
  * @param size (size_t)
  * @return (void*)
@@ -231,8 +215,6 @@ static void init_buffer_cache(void) {
 void* cml_buffer_cache_alloc(size_t size) {
     if (size == 0)
         return NULL;
-
-    init_buffer_cache();
 
     int bucket_idx = get_bucket_index(size);
     if (bucket_idx < 0) {
@@ -250,18 +232,14 @@ void* cml_buffer_cache_alloc(size_t size) {
         CachedBuffer* cached = bucket->free_list;
         bucket->free_list    = cached->next;
         bucket->count--;
-
-        void* data = cached->data;
         g_buffer_cache.cache_hits++;
-        g_buffer_cache.bytes_cached -= bucket->bucket_size;
+        g_buffer_cache.bytes_cached -= BUCKET_SIZE(bucket_idx);
         pthread_mutex_unlock(&g_exec_alloc_lock);
-
-        cml_free(cached);
-        return data;
+        return cached;
     }
 
     g_buffer_cache.cache_misses++;
-    size_t alloc_size = bucket->bucket_size;
+    size_t alloc_size = BUCKET_SIZE(bucket_idx);
     g_buffer_cache.bytes_allocated += alloc_size;
     pthread_mutex_unlock(&g_exec_alloc_lock);
     return exec_pool_alloc(alloc_size);
@@ -277,16 +255,8 @@ void cml_buffer_cache_free(void* ptr, size_t size) {
     if (!ptr)
         return;
 
-    init_buffer_cache();
-
     int bucket_idx = get_bucket_index(size);
     if (bucket_idx < 0) {
-        exec_pool_free(ptr, size);
-        return;
-    }
-
-    CachedBuffer* cached = (CachedBuffer*)cml_malloc(sizeof(CachedBuffer));
-    if (!cached) {
         exec_pool_free(ptr, size);
         return;
     }
@@ -296,16 +266,15 @@ void cml_buffer_cache_free(void* ptr, size_t size) {
 
     if (bucket->count >= BUFFER_CACHE_MAX_PER_BUCKET) {
         pthread_mutex_unlock(&g_exec_alloc_lock);
-        cml_free(cached);
-        exec_pool_free(ptr, bucket->bucket_size);
+        exec_pool_free(ptr, BUCKET_SIZE(bucket_idx));
         return;
     }
 
-    cached->data      = ptr;
-    cached->next      = bucket->free_list;
-    bucket->free_list = cached;
+    CachedBuffer* cached = ptr;
+    cached->next         = bucket->free_list;
+    bucket->free_list    = cached;
     bucket->count++;
-    g_buffer_cache.bytes_cached += bucket->bucket_size;
+    g_buffer_cache.bytes_cached += BUCKET_SIZE(bucket_idx);
     pthread_mutex_unlock(&g_exec_alloc_lock);
 }
 
@@ -314,29 +283,21 @@ void cml_buffer_cache_free(void* ptr, size_t size) {
  * @return (void)
  */
 void cml_cleanup_buffer_cache(void) {
-    if (!g_buffer_cache.initialized)
-        return;
-
     CachedBuffer* lists[BUFFER_CACHE_NUM_BUCKETS];
-    size_t sizes[BUFFER_CACHE_NUM_BUCKETS];
     pthread_mutex_lock(&g_exec_alloc_lock);
     for (int i = 0; i < BUFFER_CACHE_NUM_BUCKETS; i++) {
-        BufferBucket* bucket = &g_buffer_cache.buckets[i];
-        lists[i]             = bucket->free_list;
-        sizes[i]             = bucket->bucket_size;
-        bucket->free_list    = NULL;
-        bucket->count        = 0;
+        lists[i]                            = g_buffer_cache.buckets[i].free_list;
+        g_buffer_cache.buckets[i].free_list = NULL;
+        g_buffer_cache.buckets[i].count     = 0;
     }
     g_buffer_cache.bytes_cached = 0;
-    g_buffer_cache.initialized  = false;
     pthread_mutex_unlock(&g_exec_alloc_lock);
 
     for (int i = 0; i < BUFFER_CACHE_NUM_BUCKETS; i++) {
         CachedBuffer* current = lists[i];
         while (current) {
             CachedBuffer* next = current->next;
-            exec_pool_free(current->data, sizes[i]);
-            cml_free(current);
+            exec_pool_free(current, BUCKET_SIZE(i));
             current = next;
         }
     }
@@ -366,19 +327,12 @@ void cml_exec_pool_shutdown(void) {
  */
 void cml_print_buffer_cache_stats(void) {
     pthread_mutex_lock(&g_exec_alloc_lock);
-    if (!g_buffer_cache.initialized) {
-        pthread_mutex_unlock(&g_exec_alloc_lock);
-        printf("Buffer Cache Stats:\n  (Not initialized)\n");
-        return;
-    }
-
     size_t total_cached = 0;
     int total_buffers   = 0;
     for (int i = 0; i < BUFFER_CACHE_NUM_BUCKETS; i++) {
         if (g_buffer_cache.buckets[i].count > 0) {
             total_buffers += g_buffer_cache.buckets[i].count;
-            total_cached +=
-                (size_t)g_buffer_cache.buckets[i].count * g_buffer_cache.buckets[i].bucket_size;
+            total_cached += (size_t)g_buffer_cache.buckets[i].count * BUCKET_SIZE(i);
         }
     }
     size_t hits   = g_buffer_cache.cache_hits;
@@ -700,38 +654,6 @@ static int winograd_conv2d_blas(CMLBlasContext* blas, const float* input, const 
     return 0;
 }
 
-/**
- * Map an output flat index to the matching input flat index under numpy broadcasting.
- * @param inp (Tensor*)
- * @param out_t (Tensor*)
- * @param flat_i (size_t)
- * @return (size_t)
- */
-static inline size_t _broadcast_idx(Tensor* inp, Tensor* out_t, size_t flat_i) {
-    if (inp->numel == 1)
-        return 0;
-    if (inp->numel == out_t->numel)
-        return flat_i;
-
-    size_t idx       = 0;
-    size_t remaining = flat_i;
-    size_t in_stride = 1;
-    int ndim         = out_t->ndim;
-    int inp_ndim     = inp->ndim;
-    for (int d = ndim - 1; d >= 0; d--) {
-        size_t extent = (size_t)out_t->shape[d];
-        size_t coord  = extent ? remaining % extent : 0;
-        remaining     = extent ? remaining / extent : 0;
-        int inp_d     = d - (ndim - inp_ndim);
-        if (inp_d >= 0 && inp_d < inp_ndim) {
-            if (inp->shape[inp_d] > 1)
-                idx += coord * in_stride;
-            in_stride *= (size_t)inp->shape[inp_d];
-        }
-    }
-    return idx;
-}
-
 typedef struct {
     size_t src;
     size_t coord[8];
@@ -818,7 +740,7 @@ static void fast_broadcast_f32(float* out, const float* in, Tensor* inp, Tensor*
     int inp_ndim = inp->ndim;
     if (ndim <= 0 || ndim > 8 || inp_ndim > 8) {
         for (size_t i = 0; i < n; i++)
-            out[i] = in[_broadcast_idx(inp, out_t, i)];
+            out[i] = in[cml_bcast_index(inp, out_t, i)];
         return;
     }
 
@@ -1027,7 +949,7 @@ static size_t* build_bcast_map(Tensor* in, Tensor* out) {
             m[i] = bcast_iter_next(&it);
     } else {
         for (size_t i = 0; i < out->numel; i++)
-            m[i] = _broadcast_idx(in, out, i);
+            m[i] = cml_bcast_index(in, out, i);
     }
     return m;
 }
@@ -1066,6 +988,12 @@ static int cpu_binary_generic(UOpType type, const void* in1, size_t in1_n, const
         CML_BINARY_INT(int8_t);
     case DTYPE_UINT8:
         CML_BINARY_INT(uint8_t);
+    case DTYPE_UINT16:
+        CML_BINARY_INT(uint16_t);
+    case DTYPE_UINT32:
+        CML_BINARY_INT(uint32_t);
+    case DTYPE_UINT64:
+        CML_BINARY_INT(uint64_t);
     default:
         return -1;
     }
@@ -1113,7 +1041,7 @@ static int is_elementwise_unary(UOpType t) {
         CML_UNARY_MAP(CTYPE, (CTYPE)(0 - (uint64_t)x));                                            \
         return 0;                                                                                  \
     case UOP_ABS:                                                                                  \
-        CML_UNARY_MAP(CTYPE, x < 0 ? (CTYPE)(0 - (uint64_t)x) : x);                                \
+        CML_UNARY_MAP(CTYPE, (x > 0 || x == 0) ? x : (CTYPE)(0 - (uint64_t)x));                    \
         return 0;                                                                                  \
     case UOP_SQUARE:                                                                               \
         CML_UNARY_MAP(CTYPE, (CTYPE)((uint64_t)x * (uint64_t)x));                                  \
@@ -1227,6 +1155,14 @@ static int cpu_unary_generic(UOpType type, const void* in, size_t in_n, void* ou
         CML_UNARY_INT(int16_t);
     case DTYPE_INT8:
         CML_UNARY_INT(int8_t);
+    case DTYPE_UINT8:
+        CML_UNARY_INT(uint8_t);
+    case DTYPE_UINT16:
+        CML_UNARY_INT(uint16_t);
+    case DTYPE_UINT32:
+        CML_UNARY_INT(uint32_t);
+    case DTYPE_UINT64:
+        CML_UNARY_INT(uint64_t);
     default:
         return -1;
     }
@@ -2339,26 +2275,6 @@ static int sort_axis_f32(const float* in, const Tensor* inp, int dim, bool desce
 }
 
 /**
- * Decompose a tensor into (outer, count, inner) lanes around `dim` for the movement kernels.
- * @param t (const Tensor*)
- * @param dim (int)
- * @param outer (size_t*)
- * @param count (size_t*)
- * @param inner (size_t*)
- * @return (void)
- */
-static void movement_lanes(const Tensor* t, int dim, size_t* outer, size_t* count, size_t* inner) {
-    size_t o = 1, n = 1;
-    for (int i = 0; i < dim; i++)
-        o *= (size_t)t->shape[i];
-    for (int i = dim + 1; i < t->ndim; i++)
-        n *= (size_t)t->shape[i];
-    *outer = o;
-    *count = (size_t)t->shape[dim];
-    *inner = n;
-}
-
-/**
  * f32 circular shift of elements along one axis by `shift`.
  * @param in (const float*)
  * @param inp (const Tensor*)
@@ -2373,7 +2289,7 @@ static void roll_axis_f32(const float* in, const Tensor* inp, int shift, int dim
     if (dim < 0 || dim >= inp->ndim)
         return;
     size_t outer, count, inner;
-    movement_lanes(inp, dim, &outer, &count, &inner);
+    cml_lanes_of(inp, dim, &outer, &count, &inner);
     if (count == 0)
         return;
     size_t s = (size_t)(((shift % (int)count) + (int)count) % (int)count);
@@ -2397,7 +2313,7 @@ static void flip_axis_f32(const float* in, const Tensor* inp, int dim, float* ou
     if (dim < 0 || dim >= inp->ndim)
         return;
     size_t outer, count, inner;
-    movement_lanes(inp, dim, &outer, &count, &inner);
+    cml_lanes_of(inp, dim, &outer, &count, &inner);
     if (count == 0)
         return;
     for (size_t o = 0; o < outer; o++)
@@ -2422,7 +2338,7 @@ static void repeat_interleave_axis_f32(const float* in, const Tensor* inp, int r
     if (dim < 0 || dim >= inp->ndim || reps <= 0)
         return;
     size_t outer, count, inner;
-    movement_lanes(inp, dim, &outer, &count, &inner);
+    cml_lanes_of(inp, dim, &outer, &count, &inner);
     for (size_t o = 0; o < outer; o++)
         for (size_t j = 0; j < count; j++)
             for (int r = 0; r < reps; r++)
@@ -2541,37 +2457,6 @@ static void diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* ou
         }
         out[i] = in[src + r * in_str[dim1] + c * in_str[dim2]];
     }
-}
-
-/**
- * nonzero: one row of `ndim` coordinates per non-zero element, unused rows
- * filled with -1. Returns the number of elements written.
- * @param in (const float*)
- * @param inp (const Tensor*)
- * @param out_numel (size_t)
- * @param out (float*)
- * @return (size_t)
- */
-static size_t nonzero_nd_f32(const float* in, const Tensor* inp, size_t out_numel, float* out) {
-    int nd = inp->ndim;
-    if (nd <= 0 || nd > 8)
-        return 0;
-    size_t w = 0;
-    for (size_t i = 0; i < inp->numel; i++) {
-        if (in[i] == 0.0f)
-            continue;
-        if (w + (size_t)nd > out_numel)
-            break;
-        size_t rem = i;
-        for (int d = nd - 1; d >= 0; d--) {
-            out[w + (size_t)d] = (float)(rem % (size_t)inp->shape[d]);
-            rem /= (size_t)inp->shape[d];
-        }
-        w += (size_t)nd;
-    }
-    for (size_t i = w; i < out_numel; i++)
-        out[i] = -1.0f;
-    return w;
 }
 
 #define UNARY_CASE(uop, expr)                                                                      \
@@ -2986,8 +2871,8 @@ static int try_binary_act(struct IRNode* node, Tensor* out, float* out_data, con
                 }
             } else {
                 for (size_t i = 0; i < out->numel; i++)
-                    out_data[i] = e->scalar(in1_data[_broadcast_idx(node->inputs[0], out, i)],
-                                            in2_data[_broadcast_idx(node->inputs[1], out, i)]);
+                    out_data[i] = e->scalar(in1_data[cml_bcast_index(node->inputs[0], out, i)],
+                                            in2_data[cml_bcast_index(node->inputs[1], out, i)]);
             }
         }
         return 1;
@@ -3107,7 +2992,7 @@ int cpu_execute_node(struct IRNode* node) {
         in2_numel = node->inputs[1]->numel;
     }
 
-#define BROADCAST_IDX(tensor_ptr, out_ptr, flat_i) _broadcast_idx(tensor_ptr, out_ptr, flat_i)
+#define BROADCAST_IDX(tensor_ptr, out_ptr, flat_i) cml_bcast_index(tensor_ptr, out_ptr, flat_i)
 
     if (node->num_inputs >= 1 && node->inputs && node->inputs[0] && node->inputs[0]->numel == 0 &&
         out->numel > 0 && out->data) {
@@ -3979,7 +3864,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
     case UOP_NONZERO: {
         if (!in1_data)
             return -1;
-        nonzero_nd_f32(in1_data, node->inputs[0], out->numel, out_data);
+        cml_nonzero_nd(node->inputs[0], out_data, DTYPE_FLOAT32, out->numel);
         break;
     }
 
@@ -6293,11 +6178,11 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
 
 #undef UNARY_CASE
 
-static size_t g_cpu_exec_calls       = 0;
-static size_t g_total_nodes_executed = 0;
+static _Thread_local size_t g_cpu_exec_calls       = 0;
+static _Thread_local size_t g_total_nodes_executed = 0;
 
-static uint64_t g_cpu_exec_last_sig           = 0;
-static CMLExecutionPlan* g_cpu_exec_last_plan = NULL;
+static _Thread_local uint64_t g_cpu_exec_last_sig           = 0;
+static _Thread_local CMLExecutionPlan* g_cpu_exec_last_plan = NULL;
 
 /**
  * Reset the cached last-graph signature and execution plan.
@@ -6591,8 +6476,8 @@ static int cml_run_program(const CMLExecProgram* prog) {
  * @return bool
  */
 static bool plan_signature_seen_before(uint64_t sig) {
-    static uint64_t seen[8];
-    static int next;
+    static _Thread_local uint64_t seen[8];
+    static _Thread_local int next;
     for (int i = 0; i < 8; i++)
         if (seen[i] == sig)
             return true;
@@ -6804,8 +6689,8 @@ int cml_in_eager_realize(void) { return g_eager_realize_depth > 0; }
  */
 static void retire_after_execute(CMLGraph_t ir) {
     if (!ir || g_exec_depth > 0 || g_in_jit || ir->node_count < ir->retire_watermark ||
-        cml_in_eager_realize() || cml_tinyjit_active() || cml_trace_get_active() ||
-        cml_viz_enabled() || ir == cml_ir_get_auto_capture_context())
+        cml_in_eager_realize() || cml_tinyjit_active() || cml_viz_enabled() ||
+        ir == cml_ir_get_auto_capture_context())
         return;
     cml_ir_retire_executed(ir);
 }

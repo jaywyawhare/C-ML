@@ -51,7 +51,7 @@ extern "C" {
     X(VIZ, "VIZ", 0, "Launch the graph/kernel visualizer")                                         \
     X(FLAMEGRAPH, "FLAMEGRAPH", 0, "Capture per-node timings into flamegraph.json (VIZ implies)")  \
     X(REWRITE_TRACE, "REWRITE_TRACE", 0, "Record rewrite-rule firings (VIZ implies)")              \
-    X(TINYJIT, "TINYJIT", 0, "Route CPU executes through TinyJit trace capture")                   \
+    X(TINYJIT, "TINYJIT", 0, "Route CPU executes through TinyJit verified replay")                 \
     X(TINYJIT_REPLAY, "TINYJIT_REPLAY", 0, "Replay verified graph shapes by a plain node walk")    \
     X(FUSION_SCHEDULER, "FUSION_SCHEDULER", 1, "Elementwise fusion scheduler (0 disables)")        \
     X(ST_FUSE, "CML_ST_FUSE", 1, "Fuse movement inputs into elementwise kernels")                  \

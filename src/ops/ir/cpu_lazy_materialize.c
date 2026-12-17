@@ -104,7 +104,7 @@ int cml_cpu_lazy_arange(Tensor* out, float start, float step) {
     if (!out || !out->data)
         return -1;
     for (size_t i = 0; i < out->numel; i++)
-        cml_store_f64(out->data, i, out->dtype, start + (float)i * step);
+        cml_store_f64(out->data, i, out->dtype, (double)start + (double)i * (double)step);
     return 0;
 }
 

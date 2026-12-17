@@ -300,6 +300,36 @@ const char* cml_ir_scope_current(void);
  */
 void cml_lanes_of(const Tensor* t, int dim, size_t* outer, size_t* count, size_t* inner);
 
+/**
+ * Map an output flat index to the matching input flat index under numpy broadcasting.
+ * @param inp (const Tensor*)
+ * @param out (const Tensor*)
+ * @param flat_i (size_t)
+ * @return (size_t)
+ */
+static inline size_t cml_bcast_index(const Tensor* inp, const Tensor* out, size_t flat_i) {
+    if (inp->numel == 1)
+        return 0;
+    if (inp->numel == out->numel)
+        return flat_i;
+    size_t idx = 0, rem = flat_i, in_stride = 1;
+    int ond = out->ndim, ind = inp->ndim;
+    for (int d = ond - 1; d >= 0; d--) {
+        size_t extent = (size_t)out->shape[d];
+        size_t coord  = extent ? rem % extent : 0;
+        rem           = extent ? rem / extent : 0;
+        int id        = d - (ond - ind);
+        if (id >= 0 && id < ind) {
+            if (inp->shape[id] > 1)
+                idx += coord * in_stride;
+            in_stride *= (size_t)inp->shape[id];
+        }
+    }
+    return idx;
+}
+
+size_t cml_nonzero_nd(const Tensor* inp, void* out, DType odt, size_t out_numel);
+
 void cml_lane_order(const void* src, DType dt, size_t base, size_t inner, size_t cnt, size_t k,
                     bool desc, size_t* ord);
 
