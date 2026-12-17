@@ -109,7 +109,7 @@ static void fused_params_free(FusedElementwiseParams* p) {
  * @param node (struct IRNode*)
  * @return (void)
  */
-void cml_ir_free_node_params(struct IRNode* node) {
+static void cml_ir_free_node_params(struct IRNode* node) {
     if (!node || !node->params)
         return;
 
@@ -570,28 +570,11 @@ void cml_ir_free_node_params(struct IRNode* node) {
 }
 
 /**
- * Drop one reference to @p node, releasing its storage and the node when it hits zero.
- * @param node (struct IRNode*)
- * @return (void)
- */
-static void free_ir_node(struct IRNode* node) {
-    if (!node)
-        return;
-
-    if (--node->ref_count > 0)
-        return;
-
-    cml_ir_release_node_storage(node);
-
-    cml_free(node);
-}
-
-/**
  * Release everything a node owns without freeing the node or touching ref_count.
  * @param node (struct IRNode*)
  * @return (void)
  */
-void cml_ir_release_node_storage(struct IRNode* node) {
+static void cml_ir_release_node_storage(struct IRNode* node) {
     if (!node)
         return;
 
@@ -656,6 +639,23 @@ void cml_ir_release_node_storage(struct IRNode* node) {
     fused_params_free(node->prologue);
     node->prologue = NULL;
     cml_ir_free_node_params(node);
+}
+
+/**
+ * Drop one reference to @p node, releasing its storage and the node when it hits zero.
+ * @param node (struct IRNode*)
+ * @return (void)
+ */
+static void free_ir_node(struct IRNode* node) {
+    if (!node)
+        return;
+
+    if (--node->ref_count > 0)
+        return;
+
+    cml_ir_release_node_storage(node);
+
+    cml_free(node);
 }
 
 /**
@@ -770,7 +770,7 @@ static void release_graph_output(FreedSet* freed, Tensor* out) {
  * @param i (int)
  * @return (bool)
  */
-bool cml_edge_ref_has(const struct IRNode* n, int i) {
+static bool cml_edge_ref_has(const struct IRNode* n, int i) {
     if (i < 64)
         return (n->edge_refs >> i) & 1;
     int k = i - 64;
@@ -784,7 +784,7 @@ bool cml_edge_ref_has(const struct IRNode* n, int i) {
  * @param i (int)
  * @return (bool)
  */
-bool cml_edge_ref_set(struct IRNode* n, int i) {
+static bool cml_edge_ref_set(struct IRNode* n, int i) {
     if (i < 64) {
         n->edge_refs |= 1ull << i;
         return true;
@@ -805,7 +805,7 @@ bool cml_edge_ref_set(struct IRNode* n, int i) {
  * @param i (int)
  * @return (void)
  */
-void cml_edge_ref_clear(struct IRNode* n, int i) {
+static void cml_edge_ref_clear(struct IRNode* n, int i) {
     if (i < 64) {
         n->edge_refs &= ~(1ull << i);
         return;
@@ -820,7 +820,7 @@ void cml_edge_ref_clear(struct IRNode* n, int i) {
  * @param n (const struct IRNode*)
  * @return (bool)
  */
-bool cml_edge_refs_any(const struct IRNode* n) {
+static bool cml_edge_refs_any(const struct IRNode* n) {
     if (n->edge_refs)
         return true;
     for (int w = 0; n->edge_refs_ext && w < (n->num_inputs - 64 + 63) / 64; w++)
@@ -854,6 +854,113 @@ void cml_ir_hand_off_edge_refs(struct IRNode* from, struct IRNode* first, struct
 }
 
 /**
+ * Bytes of a tensor list with @p cap entries followed by its position index of 2 * cap int slots.
+ * @param cap (int)
+ * @return (size_t)
+ */
+static size_t ref_list_bytes(int cap) { return (size_t)cap * (sizeof(Tensor*) + 2 * sizeof(int)); }
+
+/**
+ * Position index trailing a tensor list of capacity @p cap: each slot is a list position + 1, or 0.
+ * @param list (Tensor**)
+ * @param cap (int)
+ * @return (int*)
+ */
+static int* ref_list_index(Tensor** list, int cap) { return (int*)(list + cap); }
+
+/**
+ * Home slot of @p t in a position index of @p nslots slots (a power of two).
+ * @param t (const Tensor*)
+ * @param nslots (int)
+ * @return (int)
+ */
+static int ref_list_home(const Tensor* t, int nslots) {
+    uint64_t h = (uint64_t)(uintptr_t)t * 0x9E3779B97F4A7C15ULL;
+    return (int)(h >> 32) & (nslots - 1);
+}
+
+/**
+ * Record list position @p pos in the position index of @p list.
+ * @param list (Tensor**)
+ * @param cap (int)
+ * @param pos (int)
+ * @return (void)
+ */
+static void ref_list_index_put(Tensor** list, int cap, int pos) {
+    int* slots = ref_list_index(list, cap);
+    int mask   = 2 * cap - 1;
+    int h      = ref_list_home(list[pos], 2 * cap);
+    while (slots[h])
+        h = (h + 1) & mask;
+    slots[h] = pos + 1;
+}
+
+/**
+ * Rebuild the position index of @p list over its first @p count entries, skipping NULL ones.
+ * @param list (Tensor**)
+ * @param count (int)
+ * @param cap (int)
+ * @return (void)
+ */
+static void ref_list_reindex(Tensor** list, int count, int cap) {
+    if (!list || cap <= 0)
+        return;
+    memset(ref_list_index(list, cap), 0, (size_t)cap * 2 * sizeof(int));
+    for (int i = 0; i < count; i++)
+        if (list[i])
+            ref_list_index_put(list, cap, i);
+}
+
+/**
+ * Whether @p t is in @p list in expected O(1); with @p clear, NULL every entry holding it.
+ * @param list (Tensor**)
+ * @param cap (int)
+ * @param t (const Tensor*)
+ * @param clear (bool)
+ * @return (bool)
+ */
+static bool ref_list_find(Tensor** list, int cap, const Tensor* t, bool clear) {
+    if (!list || cap <= 0)
+        return false;
+    int* slots = ref_list_index(list, cap);
+    int mask   = 2 * cap - 1;
+    bool found = false;
+    for (int h = ref_list_home(t, 2 * cap); slots[h]; h = (h + 1) & mask) {
+        if (list[slots[h] - 1] != t)
+            continue;
+        if (!clear)
+            return true;
+        list[slots[h] - 1] = NULL;
+        found              = true;
+    }
+    return found;
+}
+
+/**
+ * Grow an indexed tensor list holding @p count entries to at least @p need, rebuilding its index;
+ * false on OOM.
+ * @param list (Tensor***)
+ * @param count (int)
+ * @param cap (int*)
+ * @param need (int)
+ * @return (bool)
+ */
+static bool ref_list_reserve(Tensor*** list, int count, int* cap, int need) {
+    if (need <= *cap)
+        return true;
+    int ncap = *cap ? *cap * 2 : 16;
+    while (ncap < need)
+        ncap *= 2;
+    Tensor** grown = cml_realloc(*list, ref_list_bytes(ncap));
+    if (!grown)
+        return false;
+    *list = grown;
+    *cap  = ncap;
+    ref_list_reindex(grown, count, ncap);
+    return true;
+}
+
+/**
  * Hand the output of a node the fuser folded away to @p ir, which then frees it at teardown
  * like any node output. On OOM the tensor is simply left unowned.
  * @param ir (CMLGraph_t)
@@ -861,15 +968,23 @@ void cml_ir_hand_off_edge_refs(struct IRNode* from, struct IRNode* first, struct
  * @return (void)
  */
 void cml_ir_adopt_detached(CMLGraph_t ir, Tensor* t) {
-    if (ir->detached_count == ir->detached_cap) {
-        int cap        = ir->detached_cap ? ir->detached_cap * 2 : 16;
-        Tensor** grown = cml_realloc(ir->detached_outputs, (size_t)cap * sizeof(Tensor*));
-        if (!grown)
-            return;
-        ir->detached_outputs = grown;
-        ir->detached_cap     = cap;
-    }
-    ir->detached_outputs[ir->detached_count++] = t;
+    if (!ref_list_reserve(&ir->detached_outputs, ir->detached_count, &ir->detached_cap,
+                          ir->detached_count + 1))
+        return;
+    ir->detached_outputs[ir->detached_count] = t;
+    ref_list_index_put(ir->detached_outputs, ir->detached_cap, ir->detached_count++);
+}
+
+/**
+ * Remove @p t from the adopted-output list of the graph that owns it (a fused-away or retired
+ * output: no node, but still an ir_context), so that graph's teardown no longer frees it.
+ * @param t (Tensor*)
+ * @return (void)
+ */
+void cml_ir_disown_detached(Tensor* t) {
+    CMLGraph_t owner = t && !t->ir_node ? t->ir_context : NULL;
+    if (owner)
+        ref_list_find(owner->detached_outputs, owner->detached_cap, t, true);
 }
 
 /**
@@ -974,6 +1089,7 @@ static void compact_detached(CMLGraph_t ir) {
         if (ir->detached_outputs[i])
             ir->detached_outputs[w++] = ir->detached_outputs[i];
     ir->detached_count = w;
+    ref_list_reindex(ir->detached_outputs, w, ir->detached_cap);
 }
 
 /**
@@ -1020,6 +1136,7 @@ static void prune_unread(CMLGraph_t ir) {
     }
     ir->tensor_count      = w;
     ir->tensor_refs_count = w;
+    ref_list_reindex(ir->tensor_refs, w, ir->tensor_capacity);
     for (int i = 0; i < ir->detached_count; i++) {
         Tensor* t = ir->detached_outputs[i];
         if (!t || !t->graph_internal ||
@@ -1416,7 +1533,8 @@ static bool intern_grad_matches(const struct IRNode* existing, Tensor** inputs, 
 
 /**
  * Append a uop node to @p ir (or reuse an interned equivalent), linking each input to its
- * producer in @p ir and taking input refcounts. Returns 0 on success, -1 on failure.
+ * producer in @p ir and taking input refcounts. ADD/MUL operands are stored in tensor-uid order in
+ * node->inputs; @p inputs itself is never reordered. Returns 0 on success, -1 on failure.
  * @param ir (CMLGraph_t)
  * @param type (UOpType)
  * @param inputs (Tensor**)
@@ -1430,46 +1548,39 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
         return -1;
     }
 
-    if ((type == UOP_ADD || type == UOP_MUL) && num_inputs == 2 && inputs[0] && inputs[1]) {
-        if (cml_tensor_uid(inputs[1]) < cml_tensor_uid(inputs[0])) {
-            Tensor* tmp = inputs[0];
-            inputs[0]   = inputs[1];
-            inputs[1]   = tmp;
-        }
+    Tensor* canon[2];
+    if ((type == UOP_ADD || type == UOP_MUL) && num_inputs == 2 && inputs[0] && inputs[1] &&
+        cml_tensor_uid(inputs[1]) < cml_tensor_uid(inputs[0])) {
+        canon[0] = inputs[1];
+        canon[1] = inputs[0];
+        inputs   = canon;
     }
 
-    if (ir->intern_table && num_inputs >= 0) {
-        unsigned char pbuf[512];
-        size_t plen = params ? cml_node_params_serialize((int)type, params, pbuf, sizeof(pbuf)) : 0;
-        bool can_intern = (num_inputs > 0) && (params == NULL || plen > 0);
-        if (can_intern) {
-            struct IRNode* input_nodes[8];
-            Tensor* raw_inputs_arr[8];
-            int lookup_count = num_inputs < 8 ? num_inputs : 8;
-            for (int i = 0; i < lookup_count; i++) {
-                input_nodes[i]    = (inputs[i] && inputs[i]->ir_node) ? inputs[i]->ir_node : NULL;
-                raw_inputs_arr[i] = inputs[i];
-            }
+    struct IRNode* input_nodes[8];
+    int key_count = num_inputs < 8 ? num_inputs : 8;
+    for (int i = 0; i < key_count; i++)
+        input_nodes[i] = (inputs[i] && inputs[i]->ir_node) ? inputs[i]->ir_node : NULL;
+    int dtype = (num_inputs > 0 && inputs[0]) ? (int)inputs[0]->dtype : 0;
+    unsigned char pbuf[512];
+    size_t plen = params ? cml_node_params_serialize((int)type, params, pbuf, sizeof(pbuf)) : 0;
+    const void* pkey = plen ? pbuf : NULL;
+    uint64_t hash =
+        cml_intern_hash_node((int)type, dtype, input_nodes, inputs, key_count, pkey, plen);
 
-            int dtype     = (num_inputs > 0 && inputs[0]) ? (int)inputs[0]->dtype : 0;
-            uint64_t hash = cml_intern_hash_node_ex((int)type, dtype, input_nodes, raw_inputs_arr,
-                                                    lookup_count, plen ? pbuf : NULL, plen);
-
-            struct IRNode* existing =
-                cml_intern_lookup_ex(ir->intern_table, hash, (int)type, dtype, input_nodes,
-                                     raw_inputs_arr, lookup_count, plen ? pbuf : NULL, plen);
-            if (existing && existing->output && !existing->is_executed &&
-                intern_grad_matches(existing, inputs, lookup_count)) {
-                existing->ref_count++;
-                ir->last_result = existing;
-                if (params) {
-                    struct IRNode tmp = {0};
-                    tmp.type          = type;
-                    tmp.params        = params;
-                    cml_ir_free_node_params(&tmp);
-                }
-                return 0;
+    if (ir->intern_table && num_inputs > 0 && (params == NULL || plen > 0)) {
+        struct IRNode* existing = cml_intern_lookup(ir->intern_table, hash, (int)type, dtype,
+                                                    input_nodes, inputs, key_count, pkey, plen);
+        if (existing && existing->output && !existing->is_executed &&
+            intern_grad_matches(existing, inputs, key_count)) {
+            existing->ref_count++;
+            ir->last_result = existing;
+            if (params) {
+                struct IRNode tmp = {0};
+                tmp.type          = type;
+                tmp.params        = params;
+                cml_ir_free_node_params(&tmp);
             }
+            return 0;
         }
     }
 
@@ -1492,23 +1603,14 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
         memcpy(node->inputs, inputs, (size_t)num_inputs * sizeof(Tensor*));
     }
 
-    if (ir->tensor_count + num_inputs > ir->tensor_capacity) {
-        int new_capacity = ir->tensor_capacity == 0 ? 16 : ir->tensor_capacity * 2;
-        while (new_capacity < ir->tensor_count + num_inputs) {
-            new_capacity *= 2;
-        }
-
-        Tensor** new_refs = cml_realloc(ir->tensor_refs, (size_t)new_capacity * sizeof(Tensor*));
-        if (!new_refs) {
-            cml_free(node->input_nodes);
-            cml_free(node->inputs);
-            cml_free(node);
-            return -1;
-        }
-        ir->tensor_refs          = new_refs;
-        ir->tensor_capacity      = new_capacity;
-        ir->tensor_refs_capacity = new_capacity;
+    if (!ref_list_reserve(&ir->tensor_refs, ir->tensor_count, &ir->tensor_capacity,
+                          ir->tensor_count + num_inputs)) {
+        cml_free(node->input_nodes);
+        cml_free(node->inputs);
+        cml_free(node);
+        return -1;
     }
+    ir->tensor_refs_capacity = ir->tensor_capacity;
 
     for (int i = 0; i < num_inputs; i++) {
         Tensor* t = inputs[i];
@@ -1520,12 +1622,10 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
                 t->ref_count++;
             continue;
         }
-        bool known = false;
-        for (int j = 0; j < ir->tensor_count && !known; j++)
-            known = ir->tensor_refs[j] == t;
-        if (!known) {
-            ir->tensor_refs[ir->tensor_count++] = t;
-            ir->tensor_refs_count               = ir->tensor_count;
+        if (!ref_list_find(ir->tensor_refs, ir->tensor_capacity, t, false)) {
+            ir->tensor_refs[ir->tensor_count] = t;
+            ref_list_index_put(ir->tensor_refs, ir->tensor_capacity, ir->tensor_count++);
+            ir->tensor_refs_count = ir->tensor_count;
             t->ref_count++;
         }
     }
@@ -1594,18 +1694,7 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     } else {
         node->build_stack = NULL;
     }
-    {
-        struct IRNode* input_nodes[8];
-        int hash_count = num_inputs < 8 ? num_inputs : 8;
-        for (int i = 0; i < hash_count; i++)
-            input_nodes[i] = (inputs[i] && inputs[i]->ir_node) ? inputs[i]->ir_node : NULL;
-
-        int dtype = (num_inputs > 0 && inputs[0]) ? (int)inputs[0]->dtype : 0;
-        unsigned char pbuf[512];
-        size_t plen = params ? cml_node_params_serialize((int)type, params, pbuf, sizeof(pbuf)) : 0;
-        node->hash  = cml_intern_hash_node_ex((int)type, dtype, input_nodes, inputs, hash_count,
-                                             plen ? pbuf : NULL, plen);
-    }
+    node->hash = hash;
 
     if (ir->intern_table)
         cml_intern_insert(ir->intern_table, node);
@@ -2108,16 +2197,9 @@ static int cml_stack_is_internal(const char* folded) {
     if (!folded || !*folded)
         return 1;
     static const char* passes[] = {
-        "cml_ir_decompose",
-        "cml_ir_fuse_elementwise",
-        "cml_ir_fuse_into_consumers",
-        "cml_ir_optimize",
-        "cml_ir_execute",
-        "cpu_execute_ir",
-        "cml_ir_execute_fusion",
-        "cml_ir_reexecute",
-        "cml_ir_execute_up_to",
-        NULL,
+        "cml_ir_decompose", "cml_ir_fuse_elementwise", "cml_ir_fuse_into_consumers",
+        "cml_ir_optimize",  "cml_ir_execute",          "cpu_execute_ir",
+        "cml_ir_reexecute", "cml_ir_execute_up_to",    NULL,
     };
     for (int i = 0; passes[i]; i++)
         if (strstr(folded, passes[i]))

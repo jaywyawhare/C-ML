@@ -64,20 +64,6 @@ uint64_t cml_ir_graph_hash(CMLGraph_t ir) {
 }
 
 /**
- * Collect up to @p max node output data pointers into @p ptrs; returns the count.
- * @param ir (CMLGraph_t)
- * @param ptrs (void**)
- * @param max (int)
- * @return (int)
- */
-int cml_ir_output_slots(CMLGraph_t ir, void** ptrs, int max) {
-    int n = 0;
-    for (struct IRNode* node = ir ? ir->head : NULL; node && n < max; node = node->next)
-        ptrs[n++] = (node->output && node->output->data) ? node->output->data : NULL;
-    return n;
-}
-
-/**
  * Fold a uint64 into an FNV-1a hash.
  * @param h (uint64_t)
  * @param v (uint64_t)
@@ -92,31 +78,6 @@ static uint64_t fnv1a_u64(uint64_t h, uint64_t v) { return cml_fnv1a_bytes(h, &v
  * @return (uint64_t)
  */
 static uint64_t fnv1a_i32(uint64_t h, int v) { return cml_fnv1a_bytes(h, &v, sizeof(v)); }
-
-/**
- * Hash a node's op/dtype/input hashes (+optional arg bytes) for hash-consing.
- * @param op_type (int)
- * @param dtype (int)
- * @param inputs (struct IRNode**)
- * @param num_inputs (int)
- * @param arg_bytes (const void*)
- * @param arg_len (size_t)
- * @return (uint64_t)
- */
-uint64_t cml_intern_hash_node(int op_type, int dtype, struct IRNode** inputs, int num_inputs,
-                              const void* arg_bytes, size_t arg_len) {
-    uint64_t h = FNV_OFFSET_BASIS;
-    h          = fnv1a_i32(h, op_type);
-    h          = fnv1a_i32(h, dtype);
-    h          = fnv1a_i32(h, num_inputs);
-    for (int i = 0; i < num_inputs; i++) {
-        uint64_t input_hash = inputs[i] ? inputs[i]->hash : 0;
-        h                   = fnv1a_u64(h, input_hash);
-    }
-    if (arg_bytes && arg_len > 0)
-        h = cml_fnv1a_bytes(h, arg_bytes, arg_len);
-    return h;
-}
 
 #include "tensor/tensor.h"
 #include "alloc/cml_allocator.h"
@@ -201,7 +162,8 @@ size_t cml_node_params_serialize(int op_type, const void* params, unsigned char*
 }
 
 /**
- * Like cml_intern_hash_node but distinguishes leaf tensors by pointer identity.
+ * Hash a node's op, dtype, input node hashes (leaf inputs by tensor identity) and optional arg
+ * bytes for hash-consing.
  * @param op_type (int)
  * @param dtype (int)
  * @param inputs (struct IRNode**)
@@ -211,9 +173,8 @@ size_t cml_node_params_serialize(int op_type, const void* params, unsigned char*
  * @param arg_len (size_t)
  * @return (uint64_t)
  */
-uint64_t cml_intern_hash_node_ex(int op_type, int dtype, struct IRNode** inputs,
-                                 Tensor** raw_inputs, int num_inputs, const void* arg_bytes,
-                                 size_t arg_len) {
+uint64_t cml_intern_hash_node(int op_type, int dtype, struct IRNode** inputs, Tensor** raw_inputs,
+                              int num_inputs, const void* arg_bytes, size_t arg_len) {
     uint64_t h = FNV_OFFSET_BASIS;
     h          = fnv1a_i32(h, op_type);
     h          = fnv1a_i32(h, dtype);
@@ -233,47 +194,8 @@ uint64_t cml_intern_hash_node_ex(int op_type, int dtype, struct IRNode** inputs,
 }
 
 /**
- * Structural equality of an interned node against a candidate key.
- * @param node (struct IRNode*)
- * @param hash (uint64_t)
- * @param op_type (int)
- * @param dtype (int)
- * @param inputs (struct IRNode**)
- * @param num_inputs (int)
- * @param arg_bytes (const void*)
- * @param arg_len (size_t)
- * @return (int)
- */
-static int entries_match(struct IRNode* node, uint64_t hash, int op_type, int dtype,
-                         struct IRNode** inputs, int num_inputs, const void* arg_bytes,
-                         size_t arg_len) {
-    if (node->hash != hash)
-        return 0;
-    if ((int)node->type != op_type)
-        return 0;
-    if (node->num_inputs != num_inputs)
-        return 0;
-
-    for (int i = 0; i < num_inputs; i++) {
-        struct IRNode* a = (node->inputs && node->inputs[i]) ? node->inputs[i]->ir_node : NULL;
-        struct IRNode* b = inputs ? inputs[i] : NULL;
-        if (a != b)
-            return 0;
-    }
-
-    if (arg_len > 0 && arg_bytes) {
-        unsigned char tmp[512];
-        size_t tn = cml_node_params_serialize(op_type, node->params, tmp, sizeof(tmp));
-        if (tn != arg_len || memcmp(tmp, arg_bytes, arg_len) != 0)
-            return 0;
-    }
-
-    (void)dtype;
-    return 1;
-}
-
-/**
- * entries_match variant that also compares leaf tensor identity.
+ * Structural equality of an interned node against a candidate key, comparing leaf tensors by
+ * identity.
  * @param node (struct IRNode*)
  * @param hash (uint64_t)
  * @param op_type (int)
@@ -285,9 +207,9 @@ static int entries_match(struct IRNode* node, uint64_t hash, int op_type, int dt
  * @param arg_len (size_t)
  * @return (int)
  */
-static int entries_match_ex(struct IRNode* node, uint64_t hash, int op_type, int dtype,
-                            struct IRNode** inputs, Tensor** raw_inputs, int num_inputs,
-                            const void* arg_bytes, size_t arg_len) {
+static int entries_match(struct IRNode* node, uint64_t hash, int op_type, int dtype,
+                         struct IRNode** inputs, Tensor** raw_inputs, int num_inputs,
+                         const void* arg_bytes, size_t arg_len) {
     if (node->hash != hash)
         return 0;
     if ((int)node->type != op_type)
@@ -386,10 +308,10 @@ static int intern_resize(CMLInternTable* table) {
     return 0;
 }
 
-/** Find an interned node matching the key by linear probing, or NULL. */
+/** Find an interned node matching the key (leaf inputs by tensor identity), or NULL. */
 struct IRNode* cml_intern_lookup(CMLInternTable* table, uint64_t hash, int op_type, int dtype,
-                                 struct IRNode** inputs, int num_inputs, const void* arg_bytes,
-                                 size_t arg_len) {
+                                 struct IRNode** inputs, Tensor** raw_inputs, int num_inputs,
+                                 const void* arg_bytes, size_t arg_len) {
     if (!table || table->count == 0)
         return NULL;
 
@@ -398,28 +320,8 @@ struct IRNode* cml_intern_lookup(CMLInternTable* table, uint64_t hash, int op_ty
         CMLInternEntry* e = &table->entries[idx];
         if (!e->node)
             return NULL;
-        if (e->hash == hash &&
-            entries_match(e->node, hash, op_type, dtype, inputs, num_inputs, arg_bytes, arg_len))
-            return e->node;
-        idx = (idx + 1) & (table->capacity - 1);
-    }
-    return NULL;
-}
-
-/** Find an interned node matching the key including leaf identity, or NULL. */
-struct IRNode* cml_intern_lookup_ex(CMLInternTable* table, uint64_t hash, int op_type, int dtype,
-                                    struct IRNode** inputs, Tensor** raw_inputs, int num_inputs,
-                                    const void* arg_bytes, size_t arg_len) {
-    if (!table || table->count == 0)
-        return NULL;
-
-    size_t idx = probe_index(hash, table->capacity);
-    for (size_t probes = 0; probes < table->capacity; probes++) {
-        CMLInternEntry* e = &table->entries[idx];
-        if (!e->node)
-            return NULL;
-        if (e->hash == hash && entries_match_ex(e->node, hash, op_type, dtype, inputs, raw_inputs,
-                                                num_inputs, arg_bytes, arg_len))
+        if (e->hash == hash && entries_match(e->node, hash, op_type, dtype, inputs, raw_inputs,
+                                             num_inputs, arg_bytes, arg_len))
             return e->node;
         idx = (idx + 1) & (table->capacity - 1);
     }

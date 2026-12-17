@@ -31,20 +31,20 @@ static int test_free_null(void) {
 }
 
 static int test_hash_deterministic(void) {
-    uint64_t h1 = cml_intern_hash_node(0, 0, NULL, 0, NULL, 0);
-    uint64_t h2 = cml_intern_hash_node(0, 0, NULL, 0, NULL, 0);
+    uint64_t h1 = cml_intern_hash_node(0, 0, NULL, NULL, 0, NULL, 0);
+    uint64_t h2 = cml_intern_hash_node(0, 0, NULL, NULL, 0, NULL, 0);
     return h1 == h2;
 }
 
 static int test_hash_varies_by_op(void) {
-    uint64_t h1 = cml_intern_hash_node(0, 0, NULL, 0, NULL, 0);
-    uint64_t h2 = cml_intern_hash_node(1, 0, NULL, 0, NULL, 0);
+    uint64_t h1 = cml_intern_hash_node(0, 0, NULL, NULL, 0, NULL, 0);
+    uint64_t h2 = cml_intern_hash_node(1, 0, NULL, NULL, 0, NULL, 0);
     return h1 != h2;
 }
 
 static int test_hash_varies_by_dtype(void) {
-    uint64_t h1 = cml_intern_hash_node(0, 0, NULL, 0, NULL, 0);
-    uint64_t h2 = cml_intern_hash_node(0, 1, NULL, 0, NULL, 0);
+    uint64_t h1 = cml_intern_hash_node(0, 0, NULL, NULL, 0, NULL, 0);
+    uint64_t h2 = cml_intern_hash_node(0, 1, NULL, NULL, 0, NULL, 0);
     return h1 != h2;
 }
 
@@ -56,7 +56,7 @@ static int test_insert_lookup(void) {
     struct IRNode node;
     memset(&node, 0, sizeof(node));
     node.type      = UOP_ADD;
-    node.hash      = cml_intern_hash_node(UOP_ADD, 0, NULL, 0, NULL, 0);
+    node.hash      = cml_intern_hash_node(UOP_ADD, 0, NULL, NULL, 0, NULL, 0);
     node.ref_count = 1;
 
     if (cml_intern_insert(table, &node) != 0) {
@@ -68,7 +68,7 @@ static int test_insert_lookup(void) {
         return 0;
     }
 
-    struct IRNode* found = cml_intern_lookup(table, node.hash, UOP_ADD, 0, NULL, 0, NULL, 0);
+    struct IRNode* found = cml_intern_lookup(table, node.hash, UOP_ADD, 0, NULL, NULL, 0, NULL, 0);
     cml_intern_table_free(table);
     return found == &node;
 }
@@ -78,8 +78,8 @@ static int test_lookup_miss(void) {
     if (!table)
         return 0;
 
-    uint64_t hash        = cml_intern_hash_node(UOP_MUL, 0, NULL, 0, NULL, 0);
-    struct IRNode* found = cml_intern_lookup(table, hash, UOP_MUL, 0, NULL, 0, NULL, 0);
+    uint64_t hash        = cml_intern_hash_node(UOP_MUL, 0, NULL, NULL, 0, NULL, 0);
+    struct IRNode* found = cml_intern_lookup(table, hash, UOP_MUL, 0, NULL, NULL, 0, NULL, 0);
     cml_intern_table_free(table);
     return found == NULL;
 }
@@ -92,7 +92,7 @@ static int test_remove(void) {
     struct IRNode node;
     memset(&node, 0, sizeof(node));
     node.type      = UOP_SUB;
-    node.hash      = cml_intern_hash_node(UOP_SUB, 0, NULL, 0, NULL, 0);
+    node.hash      = cml_intern_hash_node(UOP_SUB, 0, NULL, NULL, 0, NULL, 0);
     node.ref_count = 1;
 
     cml_intern_insert(table, &node);
@@ -103,7 +103,7 @@ static int test_remove(void) {
         return 0;
     }
 
-    struct IRNode* found = cml_intern_lookup(table, node.hash, UOP_SUB, 0, NULL, 0, NULL, 0);
+    struct IRNode* found = cml_intern_lookup(table, node.hash, UOP_SUB, 0, NULL, NULL, 0, NULL, 0);
     cml_intern_table_free(table);
     return found == NULL;
 }
@@ -128,7 +128,7 @@ static int test_many_inserts_trigger_resize(void) {
 
     for (int i = 0; i < 100; i++) {
         nodes[i].type      = (UOpType)(i % UOP_COUNT);
-        nodes[i].hash      = cml_intern_hash_node(i, i, NULL, 0, NULL, 0);
+        nodes[i].hash      = cml_intern_hash_node(i, i, NULL, NULL, 0, NULL, 0);
         nodes[i].ref_count = 1;
         if (cml_intern_insert(table, &nodes[i]) != 0) {
             cml_intern_table_free(table);
@@ -147,7 +147,7 @@ static int test_many_inserts_trigger_resize(void) {
 
     for (int i = 0; i < 100; i++) {
         struct IRNode* found =
-            cml_intern_lookup(table, nodes[i].hash, nodes[i].type, i, NULL, 0, NULL, 0);
+            cml_intern_lookup(table, nodes[i].hash, nodes[i].type, i, NULL, NULL, 0, NULL, 0);
         if (found != &nodes[i]) {
             cml_intern_table_free(table);
             return 0;
@@ -265,6 +265,59 @@ static int test_commutative_cse(void) {
     return ok;
 }
 
+/** @brief Each external input is recorded and referenced once, across index growth. */
+static int test_tensor_refs_dedup(void) {
+    CMLGraph_t graph = cml_ir_new(IR_TARGET_C);
+    if (!graph)
+        return 0;
+    enum { N = 40 };
+    int shape[]      = {4};
+    TensorConfig cfg = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* xs[N];
+    int before[N];
+    for (int i = 0; i < N; i++) {
+        xs[i]     = tensor_zeros(shape, 1, &cfg);
+        before[i] = xs[i] ? xs[i]->ref_count : 0;
+    }
+    int ok = 1;
+    for (int i = 0; i < N && ok; i++) {
+        Tensor* one[]  = {xs[i]};
+        Tensor* pair[] = {xs[i], xs[(i + 1) % N]};
+        ok             = xs[i] && cml_ir_add_uop(graph, UOP_NEG, one, 1, NULL) == 0 &&
+             cml_ir_add_uop(graph, UOP_SUB, pair, 2, NULL) == 0;
+    }
+    ok = ok && graph->tensor_refs_count == N;
+    for (int i = 0; i < N && ok; i++)
+        ok = xs[i]->ref_count == before[i] + 1;
+    cml_ir_free(graph);
+    for (int i = 0; i < N; i++)
+        tensor_free(xs[i]);
+    return ok;
+}
+
+/** @brief ADD stores operands in uid order without reordering the caller's array. */
+static int test_add_keeps_caller_order(void) {
+    CMLGraph_t graph = cml_ir_new(IR_TARGET_C);
+    if (!graph)
+        return 0;
+    int shape[]      = {4};
+    TensorConfig cfg = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* a           = tensor_zeros(shape, 1, &cfg);
+    Tensor* b           = tensor_zeros(shape, 1, &cfg);
+    int ok              = a && b && cml_tensor_uid(a) < cml_tensor_uid(b);
+    Tensor* inputs[]    = {b, a};
+    ok                  = ok && cml_ir_add_uop(graph, UOP_ADD, inputs, 2, NULL) == 0;
+    struct IRNode* tail = ok ? cml_ir_get_tail(graph) : NULL;
+    ok                  = ok && inputs[0] == b && inputs[1] == a && tail && tail->inputs[0] == a &&
+         tail->inputs[1] == b;
+    cml_ir_free(graph);
+    tensor_free(a);
+    tensor_free(b);
+    return ok;
+}
+
 int main(void) {
     printf("test_intern\n\n");
 
@@ -283,6 +336,8 @@ int main(void) {
     TEST(ref_count_on_graph_free);
     TEST(param_cse_dedup);
     TEST(commutative_cse);
+    TEST(tensor_refs_dedup);
+    TEST(add_keeps_caller_order);
 
     return TEST_SUMMARY();
 }

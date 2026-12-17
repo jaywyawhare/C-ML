@@ -87,14 +87,6 @@ struct IRNode {
     int chain_id;
 };
 
-void cml_ir_free_node_params(struct IRNode* node);
-/**
- * Canonical teardown of a node's owned storage (params/scope/build_stack/
- * shapes/...) without freeing the node or touching ref_count.
- * @param node (struct IRNode*)
- * @return (void)
- */
-void cml_ir_release_node_storage(struct IRNode* node);
 /**
  * Free an unlinked node: leave the CSE table, move the graph's last-result and frontier pointers
  * off it, detach its output tensor, release its storage.
@@ -126,11 +118,6 @@ void cml_ir_adopt_detached(CMLGraph_t ir, Tensor* t);
  */
 int cml_ir_retire_executed(CMLGraph_t ir);
 void cml_ir_hand_off_edge_refs(struct IRNode* from, struct IRNode* first, struct IRNode* last);
-
-bool cml_edge_ref_has(const struct IRNode* n, int i);
-bool cml_edge_ref_set(struct IRNode* n, int i);
-void cml_edge_ref_clear(struct IRNode* n, int i);
-bool cml_edge_refs_any(const struct IRNode* n);
 
 /**
  * Replace a node's input list, freeing the old inputs, producers and recorded input shapes.
@@ -208,15 +195,6 @@ uint64_t cml_fnv1a_bytes(uint64_t hash, const void* data, size_t len);
  * @return (uint64_t)
  */
 uint64_t cml_ir_graph_hash(CMLGraph_t ir);
-
-/**
- * Write the output data pointers of ir's forward nodes into ptrs; return the slot count.
- * @param ir (CMLGraph_t)
- * @param ptrs (void**)
- * @param max (int)
- * @return (int)
- */
-int cml_ir_output_slots(CMLGraph_t ir, void** ptrs, int max);
 
 void cml_ir_unlink_node(CMLGraph_t ir, struct IRNode* node);
 

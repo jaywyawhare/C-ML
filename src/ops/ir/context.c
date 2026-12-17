@@ -99,20 +99,6 @@ void cml_ir_forget_tensor(Tensor* t) {
 }
 
 /**
- * Remove @p t from the adopted-output list of the graph that owns it (a fused-away or retired
- * output: no node, but still an ir_context), so that graph's teardown no longer frees it.
- * @param t (Tensor*)
- * @return (void)
- */
-void cml_ir_disown_detached(Tensor* t) {
-    CMLGraph_t owner = t && !t->ir_node ? t->ir_context : NULL;
-    if (owner)
-        for (int i = 0; i < owner->detached_count; i++)
-            if (owner->detached_outputs[i] == t)
-                owner->detached_outputs[i] = NULL;
-}
-
-/**
  * Pin @p ir against retirement of executed nodes (or unpin it). Every feature that re-runs an
  * existing graph sets this before the graph first executes.
  * @param ir (CMLGraph_t)
