@@ -1018,7 +1018,9 @@ Tensor* cml_qat_fake_quant(Tensor* tensor, const QuantParams* params) {
         LOG_ERROR("cml_qat_fake_quant: failed to detach correction term");
         return NULL;
     }
-    return uop_add(tensor, corr_leaf);
+    Tensor* out = uop_add(tensor, corr_leaf);
+    tensor_free(corr_leaf);
+    return out;
 }
 
 /**

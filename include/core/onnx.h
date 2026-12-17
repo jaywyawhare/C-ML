@@ -98,6 +98,8 @@ bool cml_onnx_op_supported(const char* op_type);
  * @return (int)
  */
 int cml_onnx_elem_type(DType dtype);
+/** @brief Run @p model; on success the caller owns one reference to each outputs[i] (tensor_free
+ * it). */
 int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** outputs,
                  int num_outputs);
 int cml_onnx_list_supported_ops(const char*** ops_out, int* count_out);

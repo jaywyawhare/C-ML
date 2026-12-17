@@ -292,6 +292,7 @@ cml_onnx_run(onnx, inputs, 1, outputs, 1);
 
 // Use outputs[0] ...
 
+tensor_free(outputs[0]); // the caller owns each output
 cml_onnx_free(onnx);
 ```
 

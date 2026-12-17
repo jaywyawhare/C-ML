@@ -573,16 +573,23 @@ static Tensor* op_gemm(const CMLONNXNode* n, TensorMap* m) {
         B                = uop_permute(B, &pp);
         B                = B ? tensor_contiguous(B) : NULL;
     }
-    if ((transA || transB) && (!A || !B))
+    if (!A || !B) {
+        if (transA)
+            tensor_free(A);
+        if (transB)
+            tensor_free(B);
         return NULL;
-    if (!A || !B)
-        return NULL;
+    }
 
     Tensor* result = uop_matmul(A, B);
+    if (result)
+        tensor_ensure_executed(result);
+    if (transA)
+        tensor_free(A);
+    if (transB)
+        tensor_free(B);
     if (!result)
         return NULL;
-
-    tensor_ensure_executed(result);
 
     if (fabsf(alpha - 1.0f) > 1e-7f) {
         Tensor* alpha_t = tensor_full((int[]){1}, 1, NULL, alpha);
@@ -1732,14 +1739,13 @@ static Tensor* op_cumsum(const CMLONNXNode* n, TensorMap* m) {
     if (!y)
         return NULL;
     Tensor* c = uop_cumsum(y, axis);
-    if (!c)
-        return NULL;
-    if (exclusive) {
+    if (c && exclusive)
         c = uop_sub(c, y);
-        if (!c)
-            return NULL;
-    }
-    return reverse ? tensor_flip(c, axis) : c;
+    if (!reverse)
+        return c;
+    Tensor* out = c ? tensor_flip(c, axis) : NULL;
+    tensor_free(y);
+    return out;
 }
 
 /**
@@ -2644,6 +2650,29 @@ static void onnx_free_intermediates(const CMLONNXGraph* g, Tensor** produced, in
 }
 
 /**
+ * Give the caller one reference per output slot, retaining borrowed and repeated outputs.
+ * @param g (const CMLONNXGraph*)
+ * @param inputs (Tensor**)
+ * @param num_inputs (int)
+ * @param outputs (Tensor**)
+ * @param num_outputs (int)
+ * @return (void)
+ */
+static void onnx_ref_outputs(const CMLONNXGraph* g, Tensor** inputs, int num_inputs,
+                             Tensor** outputs, int num_outputs) {
+    for (int o = 0; o < num_outputs; o++) {
+        Tensor* t = outputs[o];
+        if (!t)
+            continue;
+        bool repeated = false;
+        for (int j = 0; !repeated && j < o; j++)
+            repeated = outputs[j] == t;
+        if (repeated || onnx_tensor_is_borrowed(g, t, inputs, num_inputs))
+            t->ref_count++;
+    }
+}
+
+/**
  * True if @p name is read by any node from index @p from on, or is a graph output.
  * @param g (const CMLONNXGraph*)
  * @param from (int)
@@ -2765,6 +2794,9 @@ done:
     if (rc != 0)
         for (int i = 0; i < num_outputs; i++)
             outputs[i] = NULL;
+    else
+        onnx_ref_outputs(g, inputs, num_inputs, outputs,
+                         num_outputs < g->num_outputs ? num_outputs : g->num_outputs);
     cml_free(map->owned);
     cml_free(map->entries);
     return rc;
