@@ -384,7 +384,6 @@ set(OPS_SOURCES
     src/ops/ir/beam_search.c
     src/ops/ir/opt_transforms.c
     src/ops/ir/heuristic_opt.c
-    src/ops/ir/trace.c
     src/ops/ir/tiny_jit.c
     src/ops/ir/beam_cuda_timing.c
     src/ops/ir/schedule.c

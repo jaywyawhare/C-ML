@@ -1,7 +1,6 @@
 #include "core/cml_flags.h"
 #include "ops/ir/tiny_jit.h"
 #include "ops/ir/internal.h"
-#include "ops/ir/trace.h"
 #include "ops/ir/execution.h"
 #include "tensor/tensor.h"
 #include "core/logging.h"
@@ -61,15 +60,8 @@ CMLTinyJit* cml_tinyjit_create(void) {
 void cml_tinyjit_free(CMLTinyJit* jit) {
     if (!jit)
         return;
-    for (int i = 0; i < CML_JIT_CACHE_SIZE; i++) {
-        if (jit->entries[i].occupied && jit->entries[i].trace) {
-            cml_trace_free(jit->entries[i].trace);
-        }
-    }
     cml_free(jit);
 }
-
-static int cml_tinyjit_replay_enabled(void) { return cml_flag_enabled(CML_FLAG_TINYJIT_REPLAY); }
 
 /**
  * Execute the live graph by a plain head->next walk of the per-node CPU kernels.
@@ -202,11 +194,9 @@ static CMLJitEntry* cml_tinyjit_insert(CMLTinyJit* jit, uint64_t hash, const int
     for (int probe = 0; probe < CML_JIT_CACHE_SIZE; probe++) {
         CMLJitEntry* e = &jit->entries[(idx + (uint64_t)probe) % CML_JIT_CACHE_SIZE];
         if (!e->occupied) {
-            e->graph_hash      = hash;
-            e->trace           = NULL;
-            e->records_nothing = false;
-            e->shape_len       = sig_len;
-            e->replay_state    = 0;
+            e->graph_hash   = hash;
+            e->shape_len    = sig_len;
+            e->replay_state = 0;
             memcpy(e->shape_sig, sig, sizeof(int) * (size_t)sig_len);
             e->occupied = true;
             jit->count++;
@@ -217,42 +207,9 @@ static CMLJitEntry* cml_tinyjit_insert(CMLTinyJit* jit, uint64_t hash, const int
 }
 
 /**
- * CPU replay path: replay a verified shape via plain walk, otherwise execute
- * normally and mark the entry replayable only after a bit-exact self-check.
- * @param jit (CMLTinyJit*)
- * @param ir (CMLGraph_t)
- * @return (int)
- */
-static int cml_tinyjit_cpu_replay(CMLTinyJit* jit, CMLGraph_t ir) {
-    uint64_t hash = cml_ir_graph_hash(ir);
-    int sig[32];
-    int sig_len = 0;
-    compute_shape_sig(ir, sig, &sig_len, 32);
-
-    CMLJitEntry* e = cml_tinyjit_find(jit, hash, sig, sig_len);
-
-    if (e && e->replay_state == 1) {
-        if (cml_tinyjit_plain_walk(ir) == 0) {
-            jit->hits++;
-            return 0;
-        }
-        e->replay_state = 2;
-    }
-
-    int rc = cml_ir_execute(ir);
-    if (rc != 0)
-        return rc;
-    jit->misses++;
-
-    if (!e)
-        e = cml_tinyjit_insert(jit, hash, sig, sig_len);
-    if (e && e->replay_state == 0)
-        e->replay_state = cml_tinyjit_verify(ir) ? 1 : 2;
-    return 0;
-}
-
-/**
- * Execute a graph through the JIT, replaying a cached trace on a hit or recording one on a miss.
+ * Execute a graph through the JIT: replay a shape verified bit-exact by a plain node walk,
+ * otherwise execute normally and verify the shape for later replay. Entries are never removed, so
+ * linear probing needs no tombstones.
  * @param jit (CMLTinyJit*)
  * @param ir (CMLGraph_t)
  * @return (int)
@@ -260,118 +217,27 @@ static int cml_tinyjit_cpu_replay(CMLTinyJit* jit, CMLGraph_t ir) {
 int cml_tinyjit_execute(CMLTinyJit* jit, CMLGraph_t ir) {
     if (!jit || !ir)
         return -1;
-
-    if (cml_tinyjit_replay_enabled())
-        return cml_tinyjit_cpu_replay(jit, ir);
-
     uint64_t hash = cml_ir_graph_hash(ir);
     int sig[32];
     int sig_len = 0;
     compute_shape_sig(ir, sig, &sig_len, 32);
-
-    uint64_t idx = hash % CML_JIT_CACHE_SIZE;
-    for (int probe = 0; probe < CML_JIT_CACHE_SIZE; probe++) {
-        uint64_t slot      = (idx + (uint64_t)probe) % CML_JIT_CACHE_SIZE;
-        CMLJitEntry* entry = &jit->entries[slot];
-
-        if (!entry->occupied)
-            break;
-
-        if (entry->graph_hash == hash) {
-            if (!shape_matches(entry, sig, sig_len)) {
-                LOG_DEBUG("TinyJit: shape mismatch for hash 0x%016llx, re-recording",
-                          (unsigned long long)hash);
-                cml_trace_free(entry->trace);
-                entry->trace    = NULL;
-                entry->occupied = false;
-                jit->count--;
-                jit->invalidations++;
-                break;
-            }
-
-            if (entry->records_nothing)
-                return cml_ir_execute(ir);
-
-            if (entry->trace && entry->trace->is_complete && entry->trace->num_entries > 0) {
-                void* tensor_ptrs[CML_TRACE_MAX_ENTRIES];
-                int n = cml_ir_output_slots(ir, tensor_ptrs, CML_TRACE_MAX_ENTRIES);
-
-                int rc = cml_trace_replay(entry->trace, tensor_ptrs, n);
-                if (rc == 0) {
-                    jit->hits++;
-                    return 0;
-                }
-            }
-            break;
+    CMLJitEntry* e = cml_tinyjit_find(jit, hash, sig, sig_len);
+    if (e && e->replay_state == 1) {
+        if (cml_tinyjit_plain_walk(ir) == 0) {
+            jit->hits++;
+            return 0;
         }
+        e->replay_state = 2;
+        jit->invalidations++;
     }
-
-    jit->misses++;
-
-    CMLTrace* trace = cml_trace_create();
-    if (!trace)
-        return -2;
-
-    cml_trace_begin(trace, hash);
-    cml_trace_set_active(trace);
-
     int rc = cml_ir_execute(ir);
-
-    cml_trace_set_active(NULL);
-
-    if (rc != 0) {
-        cml_trace_free(trace);
+    if (rc != 0)
         return rc;
-    }
-
-    cml_trace_end(trace);
-
-    trace->num_slots = cml_ir_output_slots(ir, trace->tensor_slots, CML_TRACE_MAX_ENTRIES);
-
-    if (trace->num_entries == 0 || !trace->is_complete) {
-        bool empty = (trace->num_entries == 0);
-        cml_trace_free(trace);
-        if (empty && jit->count < CML_JIT_CACHE_SIZE) {
-            idx = hash % CML_JIT_CACHE_SIZE;
-            for (int probe = 0; probe < CML_JIT_CACHE_SIZE; probe++) {
-                uint64_t slot      = (idx + (uint64_t)probe) % CML_JIT_CACHE_SIZE;
-                CMLJitEntry* entry = &jit->entries[slot];
-                if (!entry->occupied) {
-                    entry->graph_hash      = hash;
-                    entry->trace           = NULL;
-                    entry->records_nothing = true;
-                    memcpy(entry->shape_sig, sig, sizeof(int) * (size_t)sig_len);
-                    entry->shape_len = sig_len;
-                    entry->occupied  = true;
-                    jit->count++;
-                    break;
-                }
-            }
-        }
-        return rc;
-    }
-
-    if (jit->count < CML_JIT_CACHE_SIZE) {
-        idx = hash % CML_JIT_CACHE_SIZE;
-        for (int probe = 0; probe < CML_JIT_CACHE_SIZE; probe++) {
-            uint64_t slot      = (idx + (uint64_t)probe) % CML_JIT_CACHE_SIZE;
-            CMLJitEntry* entry = &jit->entries[slot];
-
-            if (!entry->occupied) {
-                entry->graph_hash      = hash;
-                entry->trace           = trace;
-                entry->records_nothing = false;
-                memcpy(entry->shape_sig, sig, sizeof(int) * (size_t)sig_len);
-                entry->shape_len = sig_len;
-                entry->occupied  = true;
-                jit->count++;
-                LOG_DEBUG("TinyJit: cached trace for hash 0x%016llx", (unsigned long long)hash);
-                return 0;
-            }
-        }
-    }
-
-    cml_trace_free(trace);
+    jit->misses++;
+    if (!e)
+        e = cml_tinyjit_insert(jit, hash, sig, sig_len);
+    if (e && e->replay_state == 0)
+        e->replay_state = cml_tinyjit_verify(ir) ? 1 : 2;
     return 0;
 }
 

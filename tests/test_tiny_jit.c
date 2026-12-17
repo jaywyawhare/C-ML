@@ -6,7 +6,6 @@
 #include "cml.h"
 #include "ops/ir/ir.h"
 #include "ops/ir/tiny_jit.h"
-#include "ops/ir/trace.h"
 #include "ops/uops.h"
 #include "test_harness.h"
 #include "test_require.h"
@@ -77,10 +76,10 @@ static int test_execute_is_correct(void) {
 }
 
 /**
- * An empty CPU trace is never replayed.
+ * The first execute verifies the shape; later executes replay it and still see input updates.
  * @return (int)
  */
-static int test_never_replays_an_empty_trace(void) {
+static int test_replay_engages_and_tracks_inputs(void) {
     cml_reset_ir_context();
     Tensor* x = NULL;
     Tensor* y = build_graph(&x, NELT, 2.0f);
@@ -92,17 +91,16 @@ static int test_never_replays_an_empty_trace(void) {
     CMLTinyJit* jit = cml_tinyjit_create();
     REQUIRE(jit);
 
-    int ok = cml_tinyjit_execute(jit, y->ir_context) == 0;
-    ok     = ok && cml_tinyjit_execute(jit, y->ir_context) == 0;
+    int ok    = cml_tinyjit_execute(jit, y->ir_context) == 0 && values_ok(y, NELT, 2.0f);
+    float* xd = (float*)x->data;
+    for (int i = 0; ok && i < NELT; i++)
+        xd[i] = 7.0f + (float)i;
+    ok = ok && cml_tinyjit_execute(jit, y->ir_context) == 0 && values_ok(y, NELT, 7.0f);
 
     size_t hits = 0, misses = 0, inval = 0;
     cml_tinyjit_stats(jit, &hits, &misses, &inval);
-    if (ok && hits != 0) {
-        printf("(replayed a trace it should not have: hits=%zu) ", hits);
-        ok = 0;
-    }
-    if (ok && misses == 0) {
-        printf("(no misses recorded at all) ");
+    if (ok && (hits != 1 || misses != 1)) {
+        printf("(hits=%zu misses=%zu) ", hits, misses);
         ok = 0;
     }
 
@@ -138,91 +136,6 @@ static int test_repeated_execution_stays_correct(void) {
     return ok;
 }
 
-/**
- * A trace truncated at the entry cap is not marked complete.
- * @return (int)
- */
-static int test_truncated_trace_is_not_complete(void) {
-    CMLTrace* t = cml_trace_create();
-    REQUIRE(t);
-
-    cml_trace_begin(t, 0x1234);
-    size_t grid[3] = {1, 1, 1}, block[3] = {1, 1, 1};
-    int args[1] = {0};
-
-    int refused = 0;
-    for (int i = 0; i < CML_TRACE_MAX_ENTRIES + 1; i++) {
-        int rc =
-            cml_trace_record_kernel(t, (uint64_t)i, (void*)(uintptr_t)0x1, grid, block, args, 1);
-        if (rc != 0)
-            refused++;
-    }
-    cml_trace_end(t);
-
-    int ok =
-        refused == 1 && t->truncated && !t->is_complete && t->num_entries == CML_TRACE_MAX_ENTRIES;
-    if (!ok)
-        printf("(refused=%d truncated=%d complete=%d entries=%d) ", refused, (int)t->truncated,
-               (int)t->is_complete, t->num_entries);
-
-    cml_trace_free(t);
-    return ok;
-}
-
-/**
- * A trace within the cap is complete and replayable.
- * @return (int)
- */
-static int test_untruncated_trace_is_complete(void) {
-    CMLTrace* t = cml_trace_create();
-    REQUIRE(t);
-    cml_trace_begin(t, 0x5678);
-    cml_trace_end(t);
-    int ok = !t->truncated && t->is_complete && t->num_entries == 0;
-    cml_trace_free(t);
-    return ok;
-}
-
-/**
- * A graph that records nothing is negatively cached and still produces correct results without
- * replay.
- * @return (int)
- */
-static int test_empty_trace_is_negatively_cached(void) {
-    cml_reset_ir_context();
-    Tensor* x = NULL;
-    Tensor* y = build_graph(&x, NELT, 4.0f);
-    if (!y) {
-        cml_reset_ir_context();
-        return 0;
-    }
-
-    CMLTinyJit* jit = cml_tinyjit_create();
-    REQUIRE(jit);
-
-    int ok = 1;
-    for (int r = 0; r < 8 && ok; r++) {
-        ok = cml_tinyjit_execute(jit, y->ir_context) == 0;
-        ok = ok && values_ok(y, NELT, 4.0f);
-    }
-
-    size_t hits = 0, misses = 0, inval = 0;
-    cml_tinyjit_stats(jit, &hits, &misses, &inval);
-
-    if (ok && hits != 0) {
-        printf("(reported a replay: hits=%zu) ", hits);
-        ok = 0;
-    }
-    if (ok && misses > 2) {
-        printf("(record attempted per execute: misses=%zu of 8 calls, inval=%zu) ", misses, inval);
-        ok = 0;
-    }
-
-    cml_tinyjit_free(jit);
-    cml_reset_ir_context();
-    return ok;
-}
-
 static int test_bad_args(void) {
     CMLTinyJit* jit = cml_tinyjit_create();
     REQUIRE(jit);
@@ -234,18 +147,15 @@ static int test_bad_args(void) {
 }
 
 int main(void) {
-    printf("TinyJit Trace/Replay Tests\n\n");
+    printf("TinyJit Replay Tests\n\n");
 
     printf("Execution:\n");
     TEST(bad_args);
     TEST(execute_is_correct);
     TEST(repeated_execution_stays_correct);
 
-    printf("\nThe fallback stays honest:\n");
-    TEST(never_replays_an_empty_trace);
-    TEST(empty_trace_is_negatively_cached);
-    TEST(truncated_trace_is_not_complete);
-    TEST(untruncated_trace_is_complete);
+    printf("\nReplay:\n");
+    TEST(replay_engages_and_tracks_inputs);
 
     return TEST_SUMMARY();
 }

@@ -1199,44 +1199,6 @@ CMLHCQQueue* cml_dispatch_get_hcq_queue(CMLBackendType backend) {
 }
 
 /**
- * Execute via the TinyJit capture-and-replay trace, falling back to regular dispatch when
- * the traced path is unavailable.
- * @param ctx (CMLDispatchContext*)
- * @param ir (CMLGraph_t)
- * @param inputs (Tensor**)
- * @param num_inputs (int)
- * @param outputs (Tensor**)
- * @param num_outputs (int)
- * @return (int)
- */
-int cml_dispatch_execute_jit(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs,
-                             int num_inputs, Tensor** outputs, int num_outputs) {
-    (void)inputs;
-    (void)num_inputs;
-    (void)outputs;
-    (void)num_outputs;
-
-    if (!ctx)
-        ctx = cml_dispatch_get_global();
-    if (!ctx || !ir)
-        return -1;
-
-    /**
-     * Try traced execution (capture-and-replay)
-     * @param ir (CMLGraph_t)
-     * @return (int)
-     */
-    extern int cml_ir_execute_traced(CMLGraph_t ir);
-    int rc = cml_ir_execute_traced(ir);
-    if (rc == 0) {
-        ctx->executions_total++;
-        return 0;
-    }
-
-    return cml_dispatch_execute(ctx, ir, inputs, num_inputs, outputs, num_outputs);
-}
-
-/**
  * Apply the BACKEND environment variable as the preferred backend; returns 0 when unset or
  * applied, -1 on an unknown value.
  * @param ctx (CMLDispatchContext*)

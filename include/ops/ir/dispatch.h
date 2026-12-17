@@ -106,9 +106,6 @@ struct CMLOpenCLIRBackend* cml_dispatch_get_opencl_backend(void);
 struct CMLHCQQueue;
 struct CMLHCQQueue* cml_dispatch_get_hcq_queue(CMLBackendType backend);
 
-int cml_dispatch_execute_jit(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs,
-                             int num_inputs, Tensor** outputs, int num_outputs);
-
 void cml_dispatch_print_status(CMLDispatchContext* ctx);
 void cml_dispatch_synchronize(CMLDispatchContext* ctx);
 int cml_dispatch_set_from_env(CMLDispatchContext* ctx);

@@ -2,7 +2,6 @@
 #define CML_OPS_IR_TINY_JIT_H
 
 #include "ops/ir/ir.h"
-#include "ops/ir/trace.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -15,13 +14,11 @@ extern "C" {
 
 typedef struct {
     uint64_t graph_hash;
-    CMLTrace* trace;
 
     int shape_sig[32];
     int shape_len;
 
     bool occupied;
-    bool records_nothing;
 
     signed char replay_state;
 } CMLJitEntry;
@@ -39,8 +36,7 @@ CMLTinyJit* cml_tinyjit_create(void);
 void cml_tinyjit_free(CMLTinyJit* jit);
 
 /**
- * First call: execute normally + record trace.
- * Subsequent calls: replay cached trace if graph hash + shapes match.
+ * Execute a graph, replaying it by a plain node walk once its shape has been verified bit-exact.
  * @param jit (CMLTinyJit*)
  * @param ir (CMLGraph_t)
  * @return (int)
