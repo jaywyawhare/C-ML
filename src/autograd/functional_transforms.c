@@ -7,6 +7,7 @@
 #include "autograd/forward_mode.h"
 #include "cml.h"
 #include "ops/ir/autodiff.h"
+#include "ops/uops.h"
 
 /**
  * Grad-free float32 config matching a tensor's device.
@@ -56,6 +57,42 @@ static void prep_input(Tensor* x) {
     x->requires_grad = true;
 }
 
+typedef struct {
+    bool requires_grad;
+    Tensor* grad;
+} SavedGradState;
+
+/**
+ * Set a caller's tensor aside for a transform: stash its gradient and requires_grad, then track it.
+ * @param x (Tensor*)
+ * @return (SavedGradState)
+ */
+static SavedGradState grad_state_stash(Tensor* x) {
+    SavedGradState s = {.requires_grad = x->requires_grad, .grad = x->grad};
+    x->grad          = NULL;
+    x->requires_grad = true;
+    return s;
+}
+
+/**
+ * Drop the gradient a transform left on x and put back the caller's stashed state.
+ * @param x (Tensor*)
+ * @param s (SavedGradState)
+ * @return (void)
+ */
+static void grad_state_restore(Tensor* x, SavedGradState s) {
+    tensor_zero_grad(x);
+    x->grad          = s.grad;
+    x->requires_grad = s.requires_grad;
+}
+
+/**
+ * Detached float32 copy of x's gradient, or NULL when it has none.
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* grad_copy(Tensor* x) { return x->grad ? detach_copy(x->grad) : NULL; }
+
 /**
  * Gradient of a scalar-output f w.r.t. inputs[argnum] (reverse mode).
  * @param f (CMLTransformFn)
@@ -68,15 +105,14 @@ static void prep_input(Tensor* x) {
 Tensor* cml_grad(CMLTransformFn f, void* ud, Tensor** inputs, int n, int argnum) {
     if (!f || !inputs || argnum < 0 || argnum >= n)
         return NULL;
-    Tensor* x = inputs[argnum];
-    prep_input(x);
-    Tensor* y = f(inputs, n, ud);
-    if (!y)
-        return NULL;
-    tensor_backward(y, NULL, false, false);
-    if (!x->grad)
-        return NULL;
-    return detach_copy(x->grad);
+    Tensor* x         = inputs[argnum];
+    SavedGradState st = grad_state_stash(x);
+    Tensor* y         = f(inputs, n, ud);
+    Tensor* g         = NULL;
+    if (y && tensor_backward_ex(y, NULL, false, false) == 0)
+        g = grad_copy(x);
+    grad_state_restore(x, st);
+    return g;
 }
 
 /**
@@ -94,19 +130,22 @@ int cml_grad_multi(CMLTransformFn f, void* ud, Tensor** inputs, int n, const int
                    int num_argnums, Tensor** grads_out) {
     if (!f || !inputs || !argnums || !grads_out || num_argnums <= 0)
         return -1;
-    for (int k = 0; k < num_argnums; k++) {
-        int a = argnums[k];
-        if (a < 0 || a >= n)
-            return -1;
-        prep_input(inputs[a]);
-    }
-    Tensor* y = f(inputs, n, ud);
-    if (!y)
-        return -1;
-    tensor_backward(y, NULL, false, false);
     for (int k = 0; k < num_argnums; k++)
-        grads_out[k] = detach_copy(inputs[argnums[k]]->grad);
-    return 0;
+        if (argnums[k] < 0 || argnums[k] >= n)
+            return -1;
+    SavedGradState* st = malloc((size_t)num_argnums * sizeof(SavedGradState));
+    if (!st)
+        return -1;
+    for (int k = 0; k < num_argnums; k++)
+        st[k] = grad_state_stash(inputs[argnums[k]]);
+    Tensor* y = f(inputs, n, ud);
+    int rc    = y && tensor_backward_ex(y, NULL, false, false) == 0 ? 0 : -1;
+    for (int k = 0; k < num_argnums; k++)
+        grads_out[k] = rc == 0 ? grad_copy(inputs[argnums[k]]) : NULL;
+    for (int k = num_argnums - 1; k >= 0; k--)
+        grad_state_restore(inputs[argnums[k]], st[k]);
+    free(st);
+    return rc;
 }
 
 struct CMLVjp {
@@ -128,9 +167,17 @@ struct CMLVjp {
 CMLVjp* cml_vjp(CMLTransformFn f, void* ud, Tensor** inputs, int n, Tensor** output) {
     if (!f || !inputs || n <= 0)
         return NULL;
-    for (int i = 0; i < n; i++)
+    bool* req = malloc((size_t)n * sizeof(bool));
+    if (!req)
+        return NULL;
+    for (int i = 0; i < n; i++) {
+        req[i]                   = inputs[i]->requires_grad;
         inputs[i]->requires_grad = true;
+    }
     Tensor* y = f(inputs, n, ud);
+    for (int i = 0; i < n; i++)
+        inputs[i]->requires_grad = req[i];
+    free(req);
     if (!y)
         return NULL;
     if (output) {
@@ -163,15 +210,19 @@ CMLVjp* cml_vjp(CMLTransformFn f, void* ud, Tensor** inputs, int n, Tensor** out
 int cml_vjp_fn(CMLVjp* vjp, Tensor* cotangent, Tensor** grads_out) {
     if (!vjp || !cotangent || !grads_out)
         return -1;
-    for (int i = 0; i < vjp->n; i++)
-        prep_input(vjp->inputs[i]);
-    Tensor* y = vjp->f(vjp->inputs, vjp->n, vjp->ud);
-    if (!y)
+    SavedGradState* st = malloc((size_t)vjp->n * sizeof(SavedGradState));
+    if (!st)
         return -1;
-    tensor_backward(y, cotangent, false, false);
     for (int i = 0; i < vjp->n; i++)
-        grads_out[i] = detach_copy(vjp->inputs[i]->grad);
-    return 0;
+        st[i] = grad_state_stash(vjp->inputs[i]);
+    Tensor* y = vjp->f(vjp->inputs, vjp->n, vjp->ud);
+    int rc    = y && tensor_backward_ex(y, cotangent, false, false) == 0 ? 0 : -1;
+    for (int i = 0; i < vjp->n; i++)
+        grads_out[i] = rc == 0 ? grad_copy(vjp->inputs[i]) : NULL;
+    for (int i = vjp->n - 1; i >= 0; i--)
+        grad_state_restore(vjp->inputs[i], st[i]);
+    free(st);
+    return rc;
 }
 
 /**
@@ -193,21 +244,22 @@ void cml_vjp_free(CMLVjp* vjp) { free(vjp); }
 Tensor* cml_jacrev(CMLTransformFn f, void* ud, Tensor** inputs, int n, int argnum) {
     if (!f || !inputs || argnum < 0 || argnum >= n)
         return NULL;
-    Tensor* x = inputs[argnum];
-    size_t nx = tensor_numel(x->shape, x->ndim);
+    Tensor* x         = inputs[argnum];
+    size_t nx         = tensor_numel(x->shape, x->ndim);
+    SavedGradState st = grad_state_stash(x);
+    Tensor* jac       = NULL;
 
-    prep_input(x);
     Tensor* y0 = f(inputs, n, ud);
     if (!y0)
-        return NULL;
+        goto fail;
     size_t ny = tensor_numel(y0->shape, y0->ndim);
 
     TensorConfig cfg = cfg_of(x);
     int jsh[2]       = {(int)ny, (int)nx};
-    Tensor* jac      = cml_zeros(jsh, 2, &cfg);
-    if (!jac)
-        return NULL;
-    float* jd = (float*)tensor_data_ptr(jac);
+    jac              = cml_zeros(jsh, 2, &cfg);
+    float* jd        = jac ? (float*)tensor_data_ptr(jac) : NULL;
+    if (!jd)
+        goto fail;
 
     for (size_t i = 0; i < ny; i++) {
         prep_input(x);
@@ -235,10 +287,12 @@ Tensor* cml_jacrev(CMLTransformFn f, void* ud, Tensor** inputs, int n, int argnu
             jd[i * nx + j] = gd[j];
         tensor_free(g);
     }
+    grad_state_restore(x, st);
     return jac;
 
 fail:
     tensor_free(jac);
+    grad_state_restore(x, st);
     return NULL;
 }
 
@@ -490,4 +544,96 @@ Tensor* cml_functional_call(Module* module, const StateDict* params, Tensor* inp
     free(swapped);
     free(saved);
     return copy;
+}
+
+/**
+ * Forward-mode JVP J*v via double VJP; x's gradient and requires_grad are left as the caller had
+ * them.
+ * @param f (CMLForwardFn)
+ * @param ctx (void*)
+ * @param x (Tensor*)
+ * @param v (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* cml_jvp(CMLForwardFn f, void* ctx, Tensor* x, Tensor* v) {
+    if (!f || !x || !v)
+        return NULL;
+
+    SavedGradState st = grad_state_stash(x);
+    Tensor* out       = NULL;
+    Tensor* y         = f(x, ctx);
+    TensorConfig cfg  = y ? cfg_of(y) : cfg_of(x);
+    Tensor* u         = y ? tensor_ones(y->shape, y->ndim, &cfg) : NULL;
+    if (u) {
+        u->requires_grad = true;
+        ReduceParams rp  = {0};
+        Tensor* s1       = uop_sum(uop_mul(y, u), &rp);
+        if (s1 && tensor_backward_ex(s1, NULL, true, true) == 0 && x->grad &&
+            x->grad->requires_grad) {
+            Tensor* s2 = uop_sum(uop_mul(x->grad, v), &rp);
+            tensor_zero_grad(u);
+            if (s2 && tensor_backward_ex(s2, NULL, false, false) == 0)
+                out = grad_copy(u);
+        }
+    }
+    grad_state_restore(x, st);
+    return out;
+}
+
+/**
+ * Full Jacobian via forward mode, column j being J*e_j.
+ * @param f (CMLForwardFn)
+ * @param ctx (void*)
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* cml_jacfwd(CMLForwardFn f, void* ctx, Tensor* x) {
+    if (!f || !x)
+        return NULL;
+
+    size_t nx        = tensor_numel(x->shape, x->ndim);
+    TensorConfig cfg = cfg_of(x);
+    Tensor* e        = cml_zeros(x->shape, x->ndim, &cfg);
+    if (!e)
+        return NULL;
+    float* ed = (float*)tensor_data_ptr(e);
+    if (!ed) {
+        tensor_free(e);
+        return NULL;
+    }
+
+    Tensor* jac = NULL;
+    size_t ny   = 0;
+    for (size_t j = 0; j < nx; j++) {
+        memset(ed, 0, nx * sizeof(float));
+        ed[j]       = 1.0f;
+        Tensor* col = cml_jvp(f, ctx, x, e);
+        if (!col)
+            goto fail;
+        if (!jac) {
+            ny         = tensor_numel(col->shape, col->ndim);
+            int jsh[2] = {(int)ny, (int)nx};
+            jac        = cml_zeros(jsh, 2, &cfg);
+            if (!jac) {
+                tensor_free(col);
+                goto fail;
+            }
+        }
+        if (tensor_numel(col->shape, col->ndim) != ny) {
+            tensor_free(col);
+            goto fail;
+        }
+        const float* cd = (const float*)tensor_data_ptr(col);
+        float* jd       = (float*)tensor_data_ptr(jac);
+        for (size_t i = 0; i < ny; i++)
+            jd[i * nx + j] = cd[i];
+        tensor_free(col);
+    }
+    tensor_free(e);
+    return jac;
+
+fail:
+    tensor_free(jac);
+    tensor_free(e);
+    return NULL;
 }

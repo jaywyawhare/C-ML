@@ -213,176 +213,6 @@ void tensor_retain_grad(Tensor* t) {
     t->retains_grad = true;
 }
 
-typedef struct {
-    TensorBackwardHook* hooks;
-    int num_hooks;
-    int capacity;
-} TensorHookList;
-
-typedef struct {
-    ModuleBackwardHook* hooks;
-    int num_hooks;
-    int capacity;
-} ModuleHookList;
-
-/**
- * Return the tensor's backward-hook list, lazily allocating it; NULL on OOM.
- * @param t (Tensor*)
- * @return (TensorHookList*)
- */
-static TensorHookList* get_tensor_hooks(Tensor* t) {
-    if (!t->backward_hooks) {
-        t->backward_hooks = calloc(1, sizeof(TensorHookList));
-        if (!t->backward_hooks) {
-            LOG_ERROR("Failed to allocate tensor hook list");
-            return NULL;
-        }
-    }
-    return (TensorHookList*)t->backward_hooks;
-}
-
-/**
- * Return the module's backward-hook list, lazily allocating it; NULL on OOM.
- * @param module (Module*)
- * @return (ModuleHookList*)
- */
-static ModuleHookList* get_module_hooks(Module* module) {
-    if (!module->backward_hooks) {
-        module->backward_hooks = calloc(1, sizeof(ModuleHookList));
-        if (!module->backward_hooks) {
-            LOG_ERROR("Failed to allocate module hook list");
-            return NULL;
-        }
-    }
-    return (ModuleHookList*)module->backward_hooks;
-}
-
-/**
- * Append a hook, doubling capacity as needed; returns 0, or -1 on realloc failure.
- * @param list (TensorHookList*)
- * @param hook (TensorBackwardHook)
- * @return (int)
- */
-static int hook_list_append_tensor(TensorHookList* list, TensorBackwardHook hook) {
-    if (list->num_hooks >= list->capacity) {
-        int new_cap = list->capacity == 0 ? 4 : list->capacity * 2;
-        TensorBackwardHook* new_hooks =
-            realloc(list->hooks, (size_t)new_cap * sizeof(TensorBackwardHook));
-        if (!new_hooks) {
-            LOG_ERROR("Failed to grow tensor hook list");
-            return -1;
-        }
-        list->hooks    = new_hooks;
-        list->capacity = new_cap;
-    }
-    list->hooks[list->num_hooks++] = hook;
-    return 0;
-}
-
-/**
- * Append a hook, doubling capacity as needed; returns 0, or -1 on realloc failure.
- * @param list (ModuleHookList*)
- * @param hook (ModuleBackwardHook)
- * @return (int)
- */
-static int hook_list_append_module(ModuleHookList* list, ModuleBackwardHook hook) {
-    if (list->num_hooks >= list->capacity) {
-        int new_cap = list->capacity == 0 ? 4 : list->capacity * 2;
-        ModuleBackwardHook* new_hooks =
-            realloc(list->hooks, (size_t)new_cap * sizeof(ModuleBackwardHook));
-        if (!new_hooks) {
-            LOG_ERROR("Failed to grow module hook list");
-            return -1;
-        }
-        list->hooks    = new_hooks;
-        list->capacity = new_cap;
-    }
-    list->hooks[list->num_hooks++] = hook;
-    return 0;
-}
-
-/**
- * Register a hook fired on this tensor's gradient during backward; returns 0, or -1 on
- * invalid args or allocation failure.
- * @param t (Tensor*)
- * @param hook (TensorBackwardHook)
- * @return (int)
- */
-int tensor_register_backward_hook(Tensor* t, TensorBackwardHook hook) {
-    if (!t || !hook) {
-        LOG_ERROR("Invalid arguments to tensor_register_backward_hook");
-        return -1;
-    }
-
-    TensorHookList* hooks = get_tensor_hooks(t);
-    if (!hooks)
-        return -1;
-
-    return hook_list_append_tensor(hooks, hook);
-}
-
-/**
- * Clear all registered backward hooks on a tensor, keeping the allocated list.
- * @param t (Tensor*)
- * @return (void)
- */
-void tensor_remove_hooks(Tensor* t) {
-    if (!t || !t->backward_hooks)
-        return;
-
-    TensorHookList* hooks = (TensorHookList*)t->backward_hooks;
-    hooks->num_hooks      = 0;
-}
-
-/**
- * Register a module backward hook; returns 0, or -1 on invalid args or allocation failure.
- * @param module (struct Module*)
- * @param hook (ModuleBackwardHook)
- * @return (int)
- */
-int module_register_backward_hook(struct Module* module, ModuleBackwardHook hook) {
-    if (!module || !hook) {
-        LOG_ERROR("Invalid arguments to module_register_backward_hook");
-        return -1;
-    }
-
-    ModuleHookList* hooks = get_module_hooks(module);
-    if (!hooks)
-        return -1;
-
-    return hook_list_append_module(hooks, hook);
-}
-
-/**
- * Free a tensor's backward-hook list and null the handle.
- * @param t (Tensor*)
- * @return (void)
- */
-void autograd_free_tensor_hooks(Tensor* t) {
-    if (!t || !t->backward_hooks)
-        return;
-
-    TensorHookList* hooks = (TensorHookList*)t->backward_hooks;
-    free(hooks->hooks);
-    free(hooks);
-    t->backward_hooks = NULL;
-}
-
-/**
- * Free a module's backward-hook list and null the handle.
- * @param module (Module*)
- * @return (void)
- */
-void autograd_free_module_hooks(Module* module) {
-    if (!module || !module->backward_hooks)
-        return;
-
-    ModuleHookList* hooks = (ModuleHookList*)module->backward_hooks;
-    free(hooks->hooks);
-    free(hooks);
-    module->backward_hooks = NULL;
-}
-
 /**
  * Drop a tensor's gradient (set to none), so the next backward publishes a fresh one instead of
  * accumulating into it.
@@ -400,27 +230,30 @@ void tensor_zero_grad(Tensor* tensor) {
 }
 
 /**
- * Accumulate new_grad into tensor's gradient and mirror it onto the producing node's output.
+ * Add new_grad into tensor's gradient with a lazy add and mirror it onto the producing node's
+ * output.
  * @param tensor (Tensor*)
  * @param new_grad (Tensor*)
  * @return (void)
  */
 void tensor_accumulate_grad(Tensor* tensor, Tensor* new_grad) {
-    if (!tensor || !new_grad)
+    if (!tensor || !new_grad || !tensor->requires_grad)
         return;
-
-    if (!tensor->requires_grad)
+    if (new_grad->numel != tensor->numel) {
+        LOG_ERROR("tensor_accumulate_grad: gradient has %zu elements, tensor has %zu",
+                  new_grad->numel, tensor->numel);
         return;
-
-    if (!tensor->grad) {
-        tensor->grad = tensor_clone(new_grad);
-    } else {
-        for (size_t i = 0; i < tensor->grad->numel && i < new_grad->numel; i++) {
-            float old_val = tensor_get_float(tensor->grad, i);
-            float new_val = tensor_get_float(new_grad, i);
-            tensor_set_float(tensor->grad, i, old_val + new_val);
-        }
     }
+
+    Tensor* sum = tensor->grad ? uop_add(tensor->grad, new_grad) : tensor_clone(new_grad);
+    if (!sum || tensor_ensure_executed(sum) != 0) {
+        LOG_ERROR("tensor_accumulate_grad: failed to accumulate gradient");
+        tensor_free(sum);
+        return;
+    }
+    if (tensor->grad)
+        tensor_release(tensor->grad);
+    tensor->grad = sum;
 
     if (autograd_get_engine()->anomaly_detection) {
         autograd_check_anomaly(tensor->grad, "gradient accumulation");
@@ -439,6 +272,69 @@ void tensor_accumulate_grad(Tensor* tensor, Tensor* new_grad) {
  * @return (Tensor*)
  */
 Tensor* tensor_get_grad(Tensor* tensor) { return tensor ? tensor->grad : NULL; }
+
+/**
+ * Write graph.json, kernels.json and rewrites.json for the viz dashboard when the graph changed,
+ * checking at most once a second.
+ * @param viz_ir (CMLGraph_t)
+ * @return (void)
+ */
+static void viz_export_graph(CMLGraph_t viz_ir) {
+    static uint64_t last_exported_hash = 0;
+    static double last_check_ms        = -1e9;
+    double now_ms                      = cml_monotonic_ms();
+    if (!viz_ir || now_ms - last_check_ms < 1000.0)
+        return;
+    last_check_ms       = now_ms;
+    uint64_t graph_hash = cml_ir_graph_hash(viz_ir);
+    CMLGraph_t view     = graph_hash != last_exported_hash ? cml_ir_view(viz_ir) : NULL;
+    if (view) {
+        last_exported_hash = graph_hash;
+
+        char* kernel_json_raw = cml_ir_export_kernel_analysis(view, false);
+
+        cml_ir_optimize(view);
+
+        char* kernel_json_opt = cml_ir_export_kernel_analysis(view, true);
+        char* graph_json      = cml_ir_export_graph_json(view);
+        cml_ir_free(view);
+
+        if (graph_json) {
+            FILE* gf = fopen("graph.json", "w");
+            if (gf) {
+                fputs(graph_json, gf);
+                fclose(gf);
+                LOG_INFO("VIZ exported graph to graph.json");
+            }
+            cml_free(graph_json);
+        } else {
+            LOG_WARNING("VIZ graph export produced no output");
+        }
+
+        if (kernel_json_raw) {
+            FILE* f = fopen("kernels.json", "w");
+            if (f) {
+                fprintf(f, "{\"unoptimized\":%s,\"optimized\":%s}", kernel_json_raw,
+                        kernel_json_opt ? kernel_json_opt : "{}");
+                fclose(f);
+                LOG_INFO("VIZ exported kernels to kernels.json");
+            }
+            cml_free(kernel_json_raw);
+        }
+        cml_free(kernel_json_opt);
+
+        char* rewrites_json = cml_rewrite_trace_export_json();
+        if (rewrites_json) {
+            FILE* rf = fopen("rewrites.json", "w");
+            if (rf) {
+                fputs(rewrites_json, rf);
+                fclose(rf);
+                LOG_INFO("VIZ exported rewrites to rewrites.json");
+            }
+            cml_free(rewrites_json);
+        }
+    }
+}
 
 /**
  * Reverse-mode autodiff from a (usually scalar) tensor; returns 0 on success, -1 on failure.
@@ -464,50 +360,6 @@ int tensor_backward_ex(Tensor* tensor, Tensor* gradient, bool retain_graph, bool
         return -1;
     }
 
-    if (!gradient) {
-        if (tensor->numel == 1) {
-            if (!tensor->grad) {
-                TensorConfig config = (TensorConfig){.dtype      = tensor->dtype,
-                                                     .device     = tensor->device,
-                                                     .has_dtype  = true,
-                                                     .has_device = true};
-                tensor->grad        = tensor_empty(tensor->shape, tensor->ndim, &config);
-                if (tensor->grad && tensor->grad->data)
-                    memset(tensor->grad->data, 0,
-                           tensor->grad->numel * cml_dtype_size(tensor->grad->dtype));
-            }
-            if (tensor->grad && tensor->grad->data)
-                tensor_set_float(tensor->grad, 0, 1.0f);
-        } else {
-            TensorConfig config = (TensorConfig){.dtype      = tensor->dtype,
-                                                 .device     = tensor->device,
-                                                 .has_dtype  = true,
-                                                 .has_device = true};
-            Tensor* ones_grad   = tensor_ones(tensor->shape, tensor->ndim, &config);
-            if (!ones_grad) {
-                LOG_ERROR("Failed to initialize gradient");
-                return -1;
-            }
-            if (!tensor->grad) {
-                tensor->grad = tensor_clone(ones_grad);
-                if (!tensor->grad) {
-                    LOG_ERROR("Failed to clone gradient");
-                    tensor_free(ones_grad);
-                    return -1;
-                }
-            } else {
-                tensor_accumulate_grad(tensor, ones_grad);
-            }
-            tensor_free(ones_grad);
-        }
-    } else {
-        if (!tensor->grad) {
-            tensor->grad = tensor_clone(gradient);
-        } else {
-            tensor_accumulate_grad(tensor, gradient);
-        }
-    }
-
     if (cml_ir_grad(tensor->ir_context, tensor->ir_node, gradient, create_graph) != 0) {
         LOG_ERROR("tensor_backward: gradient construction failed "
                   "(missing VJP under CML_STRICT_GRAD=1?)");
@@ -524,16 +376,9 @@ int tensor_backward_ex(Tensor* tensor, Tensor* gradient, bool retain_graph, bool
         return -1;
     }
     training_metrics_auto_capture_loss(tensor);
-    cml_autograd_custom_backward_sweep(create_graph);
+    cml_autograd_custom_backward_sweep(retain_graph, create_graph);
     if (!retain_graph && !create_graph)
         cml_ir_release_grad_graph(tensor->ir_node);
-
-    if (tensor->backward_hooks && tensor->grad) {
-        TensorHookList* hook_list = (TensorHookList*)tensor->backward_hooks;
-        for (int i = 0; i < hook_list->num_hooks; i++) {
-            hook_list->hooks[i](tensor->grad);
-        }
-    }
 
     if (tensor->ir_context && tensor->ir_context->tensor_refs) {
         for (int i = 0; i < tensor->ir_context->tensor_refs_count; i++) {
@@ -545,70 +390,8 @@ int tensor_backward_ex(Tensor* tensor, Tensor* gradient, bool retain_graph, bool
         }
     }
 
-    if (cml_viz_enabled()) {
-        CMLGraph_t viz_ir = tensor->ir_context;
-
-        if (viz_ir) {
-            static uint64_t last_exported_hash = 0;
-            static double last_export_ms       = -1e9;
-            uint64_t graph_hash                = cml_ir_graph_hash(viz_ir);
-            double now_ms                      = cml_monotonic_ms();
-
-            CMLGraph_t view = graph_hash != last_exported_hash && now_ms - last_export_ms >= 1000.0
-                                  ? cml_ir_view(viz_ir)
-                                  : NULL;
-            if (view) {
-                last_exported_hash = graph_hash;
-                last_export_ms     = now_ms;
-
-                char* kernel_json_raw = cml_ir_export_kernel_analysis(view, false);
-
-                cml_ir_optimize(view);
-
-                char* kernel_json_opt = cml_ir_export_kernel_analysis(view, true);
-                char* graph_json      = cml_ir_export_graph_json(view);
-                cml_ir_free(view);
-
-                if (graph_json) {
-                    FILE* gf = fopen("graph.json", "w");
-                    if (gf) {
-                        fputs(graph_json, gf);
-                        fclose(gf);
-                        LOG_INFO("VIZ exported graph to graph.json");
-                    }
-                    cml_free(graph_json);
-                } else {
-                    LOG_WARNING("VIZ graph export produced no output");
-                }
-
-                if (kernel_json_raw) {
-                    FILE* f = fopen("kernels.json", "w");
-                    if (f) {
-                        fprintf(f, "{\"unoptimized\":%s,\"optimized\":%s}", kernel_json_raw,
-                                kernel_json_opt ? kernel_json_opt : "{}");
-                        fclose(f);
-                        LOG_INFO("VIZ exported kernels to kernels.json");
-                    }
-                    cml_free(kernel_json_raw);
-                }
-                cml_free(kernel_json_opt);
-
-                char* rewrites_json = cml_rewrite_trace_export_json();
-                if (rewrites_json) {
-                    FILE* rf = fopen("rewrites.json", "w");
-                    if (rf) {
-                        fputs(rewrites_json, rf);
-                        fclose(rf);
-                        LOG_INFO("VIZ exported rewrites to rewrites.json");
-                    }
-                    cml_free(rewrites_json);
-                }
-            }
-
-            tensor_ensure_executed(tensor);
-            cml_ir_ensure_gradients_executed(viz_ir);
-        }
-    }
+    if (cml_viz_enabled() && !cml_flag_enabled(CML_FLAG_NO_EXPORT))
+        viz_export_graph(tensor->ir_context);
     return 0;
 }
 

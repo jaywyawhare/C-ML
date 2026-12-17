@@ -294,19 +294,15 @@ typedef struct FreeNode {
 } FreeNode;
 
 typedef struct Slab {
-    struct Slab* next;
     void* system_base;
     uint32_t class_idx;
     uint32_t num_blocks;
     uint32_t used_blocks;
-    uint32_t _pad;
+    uint32_t _pad[3];
     char data[];
 } Slab;
 
 _Static_assert(offsetof(Slab, data) % 16 == 0, "slab payload must start 16-byte aligned");
-
-static pthread_mutex_t g_slab_list_lock = PTHREAD_MUTEX_INITIALIZER;
-static Slab* g_slab_list                = NULL;
 
 typedef struct {
     pthread_mutex_t lock;
@@ -385,7 +381,7 @@ static inline void ensure_init(void) {
 }
 
 /**
- * Carve a new slab for class @p cls onto its central freelist and register it; NULL on OOM.
+ * Carve a new slab for class @p cls onto its central freelist; NULL on OOM.
  * @param cls (int)
  * @return (Slab*)
  */
@@ -409,7 +405,6 @@ static Slab* carve_new_slab(int cls) {
     uintptr_t aligned_base = (base + 63) & ~(uintptr_t)63;
     Slab* slab             = (Slab*)aligned_base;
 
-    slab->next        = NULL;
     slab->system_base = raw;
     slab->class_idx   = (uint32_t)cls;
     slab->num_blocks  = (uint32_t)num_blocks;
@@ -444,11 +439,6 @@ static Slab* carve_new_slab(int cls) {
         g_central[cls].total_slabs++;
         pthread_mutex_unlock(&g_central[cls].lock);
     }
-
-    pthread_mutex_lock(&g_slab_list_lock);
-    slab->next  = g_slab_list;
-    g_slab_list = slab;
-    pthread_mutex_unlock(&g_slab_list_lock);
 
     return slab;
 }

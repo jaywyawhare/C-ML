@@ -38,10 +38,13 @@ typedef struct Module {
 
     bool training;
     void* user_data;
-    void* backward_hooks;
 
     const char* version;
     const char* description;
+
+    struct Module** children;
+    int num_children;
+    int children_capacity;
 } Module;
 
 int module_add_buffer(Module* module, Tensor* tensor, const char* name);
@@ -106,6 +109,10 @@ Parameter* module_get_parameter(Module* module, const char* name);
 int module_set_parameter(Module* module, const char* name, Tensor* tensor);
 
 Tensor* module_forward(Module* module, Tensor* input);
+
+int module_add_child(Module* parent, Module* child);
+
+int module_adopt(Module* parent, Module* child, const char* prefix);
 
 void module_set_training(Module* module, bool training);
 

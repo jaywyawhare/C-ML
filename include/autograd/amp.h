@@ -12,11 +12,6 @@ typedef struct Parameter Parameter;
 extern "C" {
 #endif
 
-typedef struct AutocastContext {
-    bool enabled;
-    DType target_dtype;
-} AutocastContext;
-
 typedef struct GradScaler {
     float scale_factor;
     float growth_factor;
@@ -25,11 +20,6 @@ typedef struct GradScaler {
     int growth_step;
     bool found_inf;
 } GradScaler;
-
-void autocast_enter(DType target_dtype);
-void autocast_exit(void);
-bool autocast_is_enabled(void);
-AutocastContext* autocast_get_context(void);
 
 /**
  * Target-dtype selection: defaults to DTYPE_FLOAT16; CML_AMP_DTYPE=bf16

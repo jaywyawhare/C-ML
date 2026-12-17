@@ -5,7 +5,6 @@
 #include "ops/ir/internal.h"
 #include "tensor/realize.h"
 #include "core/logging.h"
-#include "alloc/memory_management.h"
 #include "alloc/cml_allocator.h"
 #include <stdlib.h>
 #include <string.h>
@@ -35,26 +34,46 @@ static pthread_mutex_t g_nodes_lock  = PTHREAD_MUTEX_INITIALIZER;
 static bool g_warned_double_backward = false;
 
 /**
- * Free a context's saved-tensor array (not the tensors) and the context itself.
+ * Take a reference on t that also survives graph teardown (detached instead of freed).
+ * @param t (Tensor*)
+ * @return (void)
+ */
+static void hold(Tensor* t) {
+    if (!t)
+        return;
+    t->ref_count++;
+    tensor_pin(t);
+}
+
+/**
+ * Drop the saved tensors and their array, leaving the context empty.
+ * @param ctx (CMLAutogradContext*)
+ * @return (void)
+ */
+static void ctx_drop_saved(CMLAutogradContext* ctx) {
+    for (int i = 0; i < ctx->n_saved; i++)
+        tensor_release(ctx->saved[i]);
+    cml_free(ctx->saved);
+    ctx->saved   = NULL;
+    ctx->n_saved = 0;
+}
+
+/**
+ * Release a context's saved tensors and free the context.
  * @param ctx (CMLAutogradContext*)
  * @return (void)
  */
 static void ctx_free(CMLAutogradContext* ctx) {
     if (!ctx)
         return;
-    if (ctx->saved)
-        cml_free(ctx->saved);
+    ctx_drop_saved(ctx);
     cml_free(ctx);
 }
 
 void cml_autograd_ctx_save(CMLAutogradContext* ctx, Tensor** tensors, int n) {
     if (!ctx)
         return;
-    if (ctx->saved) {
-        cml_free(ctx->saved);
-        ctx->saved = NULL;
-    }
-    ctx->n_saved = 0;
+    ctx_drop_saved(ctx);
     if (!tensors || n <= 0)
         return;
     ctx->saved = cml_malloc((size_t)n * sizeof(Tensor*));
@@ -62,7 +81,10 @@ void cml_autograd_ctx_save(CMLAutogradContext* ctx, Tensor** tensors, int n) {
         LOG_ERROR("cml_autograd_ctx_save: allocation failed");
         return;
     }
-    memcpy(ctx->saved, tensors, (size_t)n * sizeof(Tensor*));
+    for (int i = 0; i < n; i++) {
+        ctx->saved[i] = tensors[i];
+        hold(tensors[i]);
+    }
     ctx->n_saved = n;
 }
 
@@ -87,9 +109,9 @@ void* cml_autograd_ctx_get_data(CMLAutogradContext* ctx) { return ctx ? ctx->dat
 static void node_free(CustomNode* node) {
     ctx_free(node->ctx);
     for (int i = 0; i < node->n_inputs; i++)
-        tensor_free(node->inputs[i]);
+        tensor_release(node->inputs[i]);
     cml_free(node->inputs);
-    tensor_free(node->output);
+    tensor_release(node->output);
     cml_free(node);
 }
 
@@ -145,10 +167,9 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
     }
     for (int i = 0; i < n_inputs; i++) {
         in_copy[i] = inputs[i];
-        if (in_copy[i])
-            in_copy[i]->ref_count++;
+        hold(in_copy[i]);
     }
-    out->ref_count++;
+    hold(out);
 
     node->output    = out;
     node->inputs    = in_copy;
@@ -172,7 +193,7 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
 }
 
 /**
- * Run one node's backward and accumulate the resulting input gradients.
+ * Run one node's backward, route each input gradient upstream, then free those gradients.
  * @param node (CustomNode*)
  * @return (void)
  */
@@ -192,7 +213,7 @@ static void run_node_backward(CustomNode* node) {
 
     for (int j = 0; j < node->n_inputs; j++) {
         Tensor* in = node->inputs[j];
-        Tensor* g  = grad_inputs ? grad_inputs[j] : NULL;
+        Tensor* g  = grad_inputs[j];
         if (!in || !g || !in->requires_grad || tensor_ensure_executed(g) != 0)
             continue;
         if (in->ir_node && in->ir_context && !tensor_is_leaf(in)) {
@@ -203,11 +224,23 @@ static void run_node_backward(CustomNode* node) {
         }
     }
 
-    if (grad_inputs)
-        cml_free(grad_inputs);
+    for (int j = 0; j < node->n_inputs; j++) {
+        Tensor* g = grad_inputs[j];
+        bool seen = !g || g == go;
+        for (int k = 0; k < j && !seen; k++)
+            seen = grad_inputs[k] == g;
+        if (!seen)
+            tensor_free(g);
+    }
+    cml_free(grad_inputs);
+
+    if (!node->output->retains_grad) {
+        node->output->grad = NULL;
+        tensor_release(go);
+    }
 }
 
-void cml_autograd_custom_backward_sweep(bool create_graph) {
+void cml_autograd_custom_backward_sweep(bool retain_graph, bool create_graph) {
     pthread_mutex_lock(&g_nodes_lock);
     if (!g_nodes_head) {
         pthread_mutex_unlock(&g_nodes_lock);
@@ -251,10 +284,11 @@ void cml_autograd_custom_backward_sweep(bool create_graph) {
     CustomNode* cur       = head;
     while (cur) {
         CustomNode* next = cur->next;
-        if (cur->consumed || cur->output->ref_count <= 1) {
+        if ((cur->consumed && !retain_graph) || cur->output->ref_count <= 1) {
             node_free(cur);
         } else {
-            cur->next = NULL;
+            cur->consumed = false;
+            cur->next     = NULL;
             if (keep_tail)
                 keep_tail->next = cur;
             else

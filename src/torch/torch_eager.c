@@ -17,9 +17,10 @@
 
 #include <stdatomic.h>
 
-static _Atomic bool g_torch_eager        = false;
-static _Atomic int g_inference_depth     = 0;
-static _Atomic bool g_saved_grad_enabled = true;
+static _Atomic bool g_torch_eager             = false;
+static _Atomic int g_inference_threads        = 0;
+static _Thread_local int tl_inference_depth   = 0;
+static _Thread_local bool tl_saved_grad_state = true;
 
 /**
  * Enable or disable process-global zero-IR eager execution of hot ops.
@@ -31,45 +32,37 @@ void torch_set_eager_mode(bool enabled) {
 }
 
 /**
- * Query whether zero-IR eager execution is currently enabled.
+ * Query whether zero-IR eager execution is on: set globally, or while any thread is inside
+ * torch_inference_mode.
  * @return (bool)
  */
 bool torch_is_eager_mode(void) {
-    return atomic_load_explicit(&g_torch_eager, memory_order_relaxed);
+    return atomic_load_explicit(&g_torch_eager, memory_order_relaxed) ||
+           atomic_load_explicit(&g_inference_threads, memory_order_relaxed) > 0;
 }
 
 /**
- * torch.inference_mode(): depth-tracked toggle of eager + no_grad, restoring the
- * prior grad state when the outermost scope exits.
+ * torch.inference_mode(): per-thread depth-tracked eager + no_grad scope; the outermost exit on a
+ * thread restores that thread's prior grad state.
  * @param enabled (bool)
  * @return (void)
  */
 void torch_inference_mode(bool enabled) {
     if (enabled) {
-        int prev = atomic_fetch_add_explicit(&g_inference_depth, 1, memory_order_acq_rel);
-        if (prev == 0) {
-            atomic_store_explicit(&g_saved_grad_enabled, torch_is_grad_enabled(),
-                                  memory_order_relaxed);
-            atomic_store_explicit(&g_torch_eager, true, memory_order_relaxed);
+        if (tl_inference_depth++ == 0) {
+            tl_saved_grad_state = torch_is_grad_enabled();
+            atomic_fetch_add_explicit(&g_inference_threads, 1, memory_order_acq_rel);
             torch_no_grad();
         }
-    } else {
-        int expected = atomic_load_explicit(&g_inference_depth, memory_order_acquire);
-        do {
-            if (expected <= 0)
-                return;
-        } while (!atomic_compare_exchange_weak_explicit(&g_inference_depth, &expected, expected - 1,
-                                                        memory_order_acq_rel,
-                                                        memory_order_acquire));
-        int remaining = expected - 1;
-        if (remaining == 0) {
-            atomic_store_explicit(&g_torch_eager, false, memory_order_relaxed);
-            if (atomic_load_explicit(&g_saved_grad_enabled, memory_order_relaxed))
-                torch_enable_grad();
-            else
-                torch_no_grad();
-        }
+        return;
     }
+    if (tl_inference_depth <= 0 || --tl_inference_depth > 0)
+        return;
+    atomic_fetch_sub_explicit(&g_inference_threads, 1, memory_order_acq_rel);
+    if (tl_saved_grad_state)
+        torch_enable_grad();
+    else
+        torch_no_grad();
 }
 
 /**
@@ -177,7 +170,7 @@ static inline void relu_inplace(float* x, size_t n) {
  * @return (Tensor*)
  */
 Tensor* torch_eager_binary(int uop, Tensor* a, Tensor* b) {
-    if (!g_torch_eager || !a || !b)
+    if (!torch_is_eager_mode() || !a || !b)
         return NULL;
     Tensor* ins[2] = {a, b};
     if (!eager_grad_safe(ins, 2))
@@ -261,7 +254,7 @@ Tensor* torch_eager_binary(int uop, Tensor* a, Tensor* b) {
  * @return (Tensor*)
  */
 Tensor* torch_eager_unary(int uop, Tensor* a) {
-    if (!g_torch_eager || !a)
+    if (!torch_is_eager_mode() || !a)
         return NULL;
     if (!eager_grad_safe(&a, 1))
         return NULL;

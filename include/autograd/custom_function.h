@@ -22,7 +22,8 @@ typedef Tensor* (*CMLCustomForward)(CMLAutogradContext* ctx, Tensor** inputs, in
 
 /**
  * User backward: write the gradient w.r.t. each input into grad_inputs (a NULL
- * entry is treated as a zero gradient for that input).
+ * entry is treated as a zero gradient for that input). Each entry must be a new
+ * tensor or grad_output itself; the library takes ownership of new tensors.
  * @param ctx (CMLAutogradContext*)
  * @param grad_output (Tensor*)
  * @param grad_inputs (Tensor**)
@@ -46,7 +47,7 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
                                     int n_inputs, void* user_data);
 
 /**
- * Stash tensors on the context for the backward to read.
+ * Stash tensors on the context for the backward to read; the context holds a reference on each.
  * @param ctx (CMLAutogradContext*)
  * @param tensors (Tensor**)
  * @param n (int)
@@ -80,14 +81,14 @@ void* cml_autograd_ctx_get_data(CMLAutogradContext* ctx);
 /**
  * Run any pending custom backward functions; invoked by tensor_backward after
  * the reverse pass. A no-op when no custom nodes are registered.
+ * @param retain_graph (bool)
  * @param create_graph (bool)
  * @return (void)
  */
-void cml_autograd_custom_backward_sweep(bool create_graph);
+void cml_autograd_custom_backward_sweep(bool retain_graph, bool create_graph);
 
 /**
- * Drop every registered custom node (frees node bookkeeping and contexts, not
- * the user's tensors).
+ * Drop every registered custom node, releasing the references it holds on its tensors.
  * @return (void)
  */
 void cml_autograd_custom_reset(void);

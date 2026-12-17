@@ -469,7 +469,6 @@ set(AUTOGRAD_SOURCES
     src/autograd/autograd.c
     src/autograd/custom_function.c
     src/autograd/forward_ops.c
-    src/autograd/forward_mode.c
     src/autograd/functional_transforms.c
     src/autograd/loss_functions.c
     src/autograd/amp.c

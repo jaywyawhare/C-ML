@@ -18,7 +18,6 @@
 #include "ops/ir/cpu_lazy_materialize.h"
 #include "ops/ir/graph_cache.h"
 #include "ops/uops.h"
-#include "backend/backend_buffer.h"
 #include "core/logging.h"
 #include "core/training_metrics.h"
 #include "core/cml_flags.h"
@@ -136,7 +135,6 @@ Tensor* tensor_create(DType dtype, DeviceType device, int ndim, const int* shape
     t->is_contiguous     = true;
     t->buffer_handle     = NULL;
     t->user_data         = NULL;
-    t->backward_hooks    = NULL;
     t->retains_grad      = false;
     t->quant_type        = CML_QUANT_NONE;
     t->quant_data        = NULL;
@@ -208,7 +206,7 @@ static int tensor_refresh_shape_from_node(Tensor* t, struct IRNode* node);
  * Realize `t` and return its data, storing the executor's result in *rc.
  * @param t Tensor* tensor to realize
  * @param rc int* receives 0 or the first execution error
- * @return void* data pointer (zeroed fallback when execution fails)
+ * @return void* data pointer, or NULL when execution fails or produced no data
  */
 static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
     *rc = 0;
@@ -244,7 +242,8 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
                 (n->output_ndim != t->ndim || !t->shape ||
                  memcmp(t->shape, n->output_shape, (size_t)n->output_ndim * sizeof(int)) != 0)) {
                 if (tensor_refresh_shape_from_node(t, n) != 0) {
-                    *rc = -1;
+                    t->is_executed = false;
+                    *rc            = -1;
                     return NULL;
                 }
                 t->is_contiguous  = true;
@@ -252,12 +251,9 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
             }
 
             if (!t->data && t->numel > 0) {
-                size_t size = t->numel * cml_dtype_size(t->dtype);
-                t->data     = cml_calloc(1, size);
-                if (!t->data) {
-                    *rc = -1;
-                    CML_ERR_NULL("Failed to allocate data after execution");
-                }
+                t->is_executed = false;
+                *rc            = -1;
+                CML_ERR_NULL("execution completed without producing the tensor's data");
             }
         } else {
             return NULL;
@@ -461,15 +457,14 @@ bool tensor_numel_checked(const int* shape, int ndim, size_t* out) {
 }
 
 /**
- * Element count of `shape`; unchecked convenience wrapper returning 1 on failure.
+ * Element count of `shape`; 0 when the shape is invalid or its product overflows.
  * @param shape (int*)
  * @param ndim (int)
  * @return (size_t)
  */
 size_t tensor_numel(int* shape, int ndim) {
-    size_t numel = 1;
-    tensor_numel_checked(shape, ndim, &numel);
-    return numel;
+    size_t numel = 0;
+    return tensor_numel_checked(shape, ndim, &numel) ? numel : 0;
 }
 
 /**
@@ -986,7 +981,6 @@ Tensor* tensor_from_ir_node(struct IRNode* node, CMLGraph_t ir_context) {
     t->is_contiguous     = true;
     t->buffer_handle     = NULL;
     t->user_data         = NULL;
-    t->backward_hooks    = NULL;
     t->retains_grad      = false;
     t->quant_type        = CML_QUANT_NONE;
     t->quant_data        = NULL;
@@ -1100,6 +1094,47 @@ Tensor* tensor_from_data(const void* data, const int* shape, int ndim, const Ten
 }
 
 /**
+ * Mark t as a dense row-major layout starting at data[0], rewriting its strides in place.
+ * @param t (Tensor*)
+ * @return (void)
+ */
+static void tensor_set_contiguous_layout(Tensor* t) {
+    t->storage_offset = 0;
+    t->is_contiguous  = true;
+    size_t st         = 1;
+    for (int d = t->ndim - 1; t->strides && d >= 0; d--) {
+        t->strides[d] = st;
+        st *= (size_t)t->shape[d];
+    }
+}
+
+/**
+ * Copy t's borrowed or strided data into a private contiguous buffer it owns, dropping any
+ * shared-storage hold; 0 on success (or when t already owns its data), -1 on OOM.
+ * @param t (Tensor*)
+ * @return (int)
+ */
+int tensor_make_owned_contiguous(Tensor* t) {
+    if (!t || !t->data || t->owns_data)
+        return 0;
+    size_t esz  = cml_dtype_size(t->dtype);
+    void* owned = cml_malloc(t->numel ? t->numel * esz : 1);
+    if (!owned)
+        return -1;
+    if (t->is_contiguous || !t->strides)
+        memcpy(owned, (const char*)t->data + t->storage_offset * esz, t->numel * esz);
+    else
+        for (size_t i = 0; i < t->numel; i++)
+            memcpy((char*)owned + i * esz, (const char*)t->data + tensor_flat_offset(t, i) * esz,
+                   esz);
+    t->data      = owned;
+    t->owns_data = true;
+    tensor_set_contiguous_layout(t);
+    tensor_storage_release(t);
+    return 0;
+}
+
+/**
  * Detach a tensor from the IR graph without freeing it, copying borrowed plan data into owned
  * storage.
  * @param t (Tensor*)
@@ -1108,28 +1143,8 @@ Tensor* tensor_from_data(const void* data, const int* shape, int ndim, const Ten
 void tensor_detach_keep(Tensor* t) {
     if (!t)
         return;
-    if (t->data && !t->owns_data) {
-        size_t esz    = cml_dtype_size(t->dtype);
-        size_t nbytes = t->numel * esz;
-        void* owned   = cml_malloc(nbytes);
-        if (owned) {
-            for (size_t i = 0; i < t->numel; i++)
-                memcpy((char*)owned + i * esz,
-                       (const char*)t->data + tensor_flat_offset(t, i) * esz, esz);
-            t->data           = owned;
-            t->owns_data      = true;
-            t->storage_offset = 0;
-            t->is_contiguous  = true;
-            if (t->strides && t->ndim > 0) {
-                size_t st = 1;
-                for (int d = t->ndim - 1; d >= 0; d--) {
-                    t->strides[d] = st;
-                    st *= (size_t)t->shape[d];
-                }
-            }
-        } else {
-            t->data = NULL;
-        }
+    if (tensor_make_owned_contiguous(t) != 0) {
+        t->data = NULL;
         tensor_storage_release(t);
     }
     if (t->ir_node) {
@@ -1254,9 +1269,10 @@ void tensor_release_data(Tensor* t) {
     if (!t)
         return;
     if (t->buffer_handle) {
-        cml_backend_buffer_free(t->buffer_handle);
+        device_free(t->buffer_handle, t->device);
         t->buffer_handle = NULL;
-    } else if (t->storage) {
+    }
+    if (t->storage) {
         tensor_storage_release(t);
     } else if (t->owns_data && t->data) {
         if (t->from_buffer_cache)
@@ -1272,7 +1288,7 @@ void tensor_release_data(Tensor* t) {
 }
 
 /**
- * Drop a reference to t and free its data, grad, hooks, and metadata at zero; externally held
+ * Drop a reference to t and free its data, grad, and metadata at zero; externally held
  * tensors are detached instead.
  * @param t (Tensor*)
  * @return (void)
@@ -1320,8 +1336,6 @@ void tensor_free(Tensor* t) {
         cml_free(t->user_data);
         t->user_data = NULL;
     }
-
-    autograd_free_tensor_hooks(t);
 
     if (t->quant_data) {
         cml_free(t->quant_data);
@@ -2041,7 +2055,8 @@ Tensor* tensor_from_blob(void* data, int* shape, int ndim, const TensorConfig* c
 }
 
 /**
- * 1-D tensor holding a random permutation of 0..n-1 (Fisher-Yates). NULL on n <= 0 or OOM.
+ * 1-D tensor holding a random permutation of 0..n-1 (Fisher-Yates on the global threefry stream).
+ * NULL on n <= 0 or OOM.
  * @param n (int)
  * @param config (const TensorConfig*)
  * @return (Tensor*)
@@ -2061,8 +2076,11 @@ Tensor* tensor_randperm(int n, const TensorConfig* config) {
         return NULL;
     for (int i = 0; i < n; i++)
         cml_store_f64(buf, (size_t)i, dtype, (float)i);
+    CMLRNGState rng = cml_rng_reserve((size_t)n, 1);
     for (int i = n - 1; i > 0; i--) {
-        int j = rand() % (i + 1);
+        uint32_t w[2];
+        cml_rng_uint32(&rng, w, 2);
+        int j = (int)((((uint64_t)w[0] << 32) | w[1]) % (uint64_t)(i + 1));
         uint8_t tmp[16];
         memcpy(tmp, (uint8_t*)buf + (size_t)i * esz, esz);
         memcpy((uint8_t*)buf + (size_t)i * esz, (uint8_t*)buf + (size_t)j * esz, esz);
@@ -4822,11 +4840,11 @@ static Tensor* elementwise_map(Tensor* a, float (*fn)(float)) {
 }
 
 /**
- * Complementary error function erfc applied element-wise.
+ * Complementary error function erfc applied element-wise (lazy, via uop_erfc).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* tensor_erfc(Tensor* a) { return elementwise_map(a, erfcf); }
+Tensor* tensor_erfc(Tensor* a) { return uop_erfc(a); }
 
 /**
  * Natural log of the absolute gamma function applied element-wise.
@@ -5595,16 +5613,8 @@ int tensor_assign(Tensor* t, Tensor* src) {
         t->data = NULL;
         return -1;
     }
-    t->owns_data      = true;
-    t->storage_offset = 0;
-    t->is_contiguous  = true;
-    if (t->strides && t->ndim > 0) {
-        size_t st = 1;
-        for (int i = t->ndim - 1; i >= 0; i--) {
-            t->strides[i] = st;
-            st *= (size_t)t->shape[i];
-        }
-    }
+    t->owns_data = true;
+    tensor_set_contiguous_layout(t);
 
 done:
     t->is_executed = true;

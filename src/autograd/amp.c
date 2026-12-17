@@ -10,8 +10,7 @@
 #include <float.h>
 #include "alloc/cml_allocator.h"
 
-static _Thread_local AutocastContext g_autocast_ctx = {.enabled      = false,
-                                                       .target_dtype = DTYPE_FLOAT16};
+static _Thread_local DType g_autocast_dtype = DTYPE_FLOAT16;
 
 /**
  * Target-dtype selector: read once from CML_AMP_DTYPE ("bf16"/"bfloat16"
@@ -31,63 +30,31 @@ static int autocast_env_dtype(void) {
 static _Thread_local bool g_dtype_resolved = false;
 
 /**
- * Latch the env-selected target dtype into this thread's context once, on first use.
+ * Latch the env-selected AMP dtype into this thread once, on first use.
  * @return (void)
  */
 static void autocast_resolve_dtype(void) {
     if (!g_dtype_resolved) {
-        g_autocast_ctx.target_dtype = (DType)autocast_env_dtype();
-        g_dtype_resolved            = true;
+        g_autocast_dtype = (DType)autocast_env_dtype();
+        g_dtype_resolved = true;
     }
 }
 
 /**
- * Enable autocast and pin the target low-precision dtype for the enclosing region.
- * @param target_dtype (DType)
- * @return (void)
- */
-void autocast_enter(DType target_dtype) {
-    autocast_resolve_dtype();
-    g_autocast_ctx.enabled      = true;
-    g_autocast_ctx.target_dtype = target_dtype;
-    g_dtype_resolved            = true;
-}
-
-/**
- * Leave the autocast region; the pinned target dtype is left untouched.
- * @return (void)
- */
-void autocast_exit(void) { g_autocast_ctx.enabled = false; }
-
-/**
- * Whether ops should currently be cast to the autocast target dtype.
- * @return (bool)
- */
-bool autocast_is_enabled(void) { return g_autocast_ctx.enabled; }
-
-/**
- * Return the shared autocast context, resolving the env dtype first.
- * @return (AutocastContext*)
- */
-AutocastContext* autocast_get_context(void) {
-    autocast_resolve_dtype();
-    return &g_autocast_ctx;
-}
-
-/**
- * Target dtype selected by CML_AMP_DTYPE, independent of whether autocast is on.
+ * AMP dtype selected by CML_AMP_DTYPE.
  * @return (DType)
  */
 DType autocast_default_dtype(void) { return (DType)autocast_env_dtype(); }
 
 /**
- * Override the autocast target dtype, marking it resolved so env lookup is skipped.
+ * Override this thread's AMP dtype (read by GradScaler), marking it resolved so env lookup is
+ * skipped.
  * @param dtype (DType)
  * @return (void)
  */
 void autocast_set_dtype(DType dtype) {
-    g_autocast_ctx.target_dtype = dtype;
-    g_dtype_resolved            = true;
+    g_autocast_dtype = dtype;
+    g_dtype_resolved = true;
 }
 
 /**
@@ -96,7 +63,7 @@ void autocast_set_dtype(DType dtype) {
  */
 DType autocast_get_dtype(void) {
     autocast_resolve_dtype();
-    return g_autocast_ctx.target_dtype;
+    return g_autocast_dtype;
 }
 
 /**

@@ -2,7 +2,6 @@
 #define CML_AUTOGRAD_H
 
 #include "core/logging.h"
-#include "alloc/memory_management.h"
 #include "tensor/tensor.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -37,15 +36,6 @@ struct Tensor* tensor_detach(struct Tensor* t);
 void tensor_detach_inplace(struct Tensor* t);
 void tensor_retain_grad(struct Tensor* t);
 
-typedef void (*TensorBackwardHook)(struct Tensor* grad);
-struct Module;
-typedef void (*ModuleBackwardHook)(struct Module* module, struct Tensor* grad);
-
-int tensor_register_backward_hook(struct Tensor* t, TensorBackwardHook hook);
-void tensor_remove_hooks(struct Tensor* t);
-void autograd_free_tensor_hooks(struct Tensor* t);
-void autograd_free_module_hooks(struct Module* module);
-int module_register_backward_hook(struct Module* module, ModuleBackwardHook hook);
 void tensor_accumulate_grad(struct Tensor* tensor, struct Tensor* new_grad);
 struct Tensor* tensor_get_grad(struct Tensor* tensor);
 

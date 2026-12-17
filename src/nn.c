@@ -64,12 +64,15 @@ int module_add_buffer(Module* module, Tensor* tensor, const char* name) {
     if (module->num_buffers >= module->buffers_capacity) {
         int new_capacity     = module->buffers_capacity == 0 ? 4 : module->buffers_capacity * 2;
         Tensor** new_buffers = cml_realloc(module->buffers, (size_t)new_capacity * sizeof(Tensor*));
-        char** new_names = cml_realloc(module->buffer_names, (size_t)new_capacity * sizeof(char*));
-        if (!new_buffers || !new_names) {
+        if (new_buffers)
+            module->buffers = new_buffers;
+        char** new_names =
+            new_buffers ? cml_realloc(module->buffer_names, (size_t)new_capacity * sizeof(char*))
+                        : NULL;
+        if (!new_names) {
             LOG_ERROR("Failed to grow buffer registry for module '%s'", module->name);
             return -1;
         }
-        module->buffers          = new_buffers;
         module->buffer_names     = new_names;
         module->buffers_capacity = new_capacity;
     }
@@ -124,9 +127,11 @@ int module_init(Module* module, const char* name, ForwardFn forward, FreeFn free
     module->num_buffers         = 0;
     module->buffers_capacity    = 0;
     module->next                = NULL;
-    module->training            = false;
+    module->children            = NULL;
+    module->num_children        = 0;
+    module->children_capacity   = 0;
+    module->training            = true;
     module->user_data           = NULL;
-    module->backward_hooks      = NULL;
     module->version             = "1.0.0";
     module->description         = "Module";
 
@@ -208,7 +213,9 @@ void module_free(Module* module) {
     }
     module->num_buffers = 0;
 
-    autograd_free_module_hooks(module);
+    cml_free(module->children);
+    module->children     = NULL;
+    module->num_children = 0;
 
     if (specialized_free) {
         specialized_free(module);
@@ -478,15 +485,81 @@ Tensor* module_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Set the module's train/eval flag.
+ * Register `child` as a submodule of `parent` (borrowed; the parent's own free hook owns it) so
+ * mode changes propagate. Registering the same child twice is a no-op. -1 on error.
+ * @param parent (Module*)
+ * @param child (Module*)
+ * @return (int)
+ */
+int module_add_child(Module* parent, Module* child) {
+    if (!parent || !child || parent == child)
+        return -1;
+    for (int i = 0; i < parent->num_children; i++)
+        if (parent->children[i] == child)
+            return 0;
+    if (parent->num_children >= parent->children_capacity) {
+        int cap        = parent->children_capacity ? parent->children_capacity * 2 : 4;
+        Module** grown = (Module**)cml_realloc(parent->children, (size_t)cap * sizeof(Module*));
+        if (!grown)
+            return -1;
+        parent->children          = grown;
+        parent->children_capacity = cap;
+    }
+    parent->children[parent->num_children++] = child;
+    return 0;
+}
+
+/**
+ * Register `child` as a submodule of `parent` and re-export its parameters on the parent as
+ * "<prefix>.<param>", aliasing the tensors. -1 if any step fails.
+ * @param parent (Module*)
+ * @param child (Module*)
+ * @param prefix (const char*)
+ * @return (int)
+ */
+int module_adopt(Module* parent, Module* child, const char* prefix) {
+    if (!parent || !child || !prefix)
+        return -1;
+    int rc = module_add_child(parent, child);
+
+    Parameter** params = NULL;
+    int num_params     = 0;
+    if (module_collect_parameters(child, &params, &num_params, true) != 0)
+        return -1;
+    for (int i = 0; i < num_params; i++) {
+        if (!params[i] || !params[i]->tensor)
+            continue;
+        char name[512];
+        int len = snprintf(name, sizeof(name), "%s.%s", prefix,
+                           params[i]->name ? params[i]->name : "unnamed");
+        if (len < 0 || (size_t)len >= sizeof(name)) {
+            LOG_ERROR("module_adopt: parameter name too long under '%s'", prefix);
+            rc = -1;
+            continue;
+        }
+        Tensor* pt = params[i]->tensor;
+        nn_tensor_param_alias(pt);
+        if (module_add_parameter(parent, pt, name, params[i]->requires_grad) != 0) {
+            pt->ref_count--;
+            rc = -1;
+        }
+    }
+    cml_free(params);
+    return rc;
+}
+
+/**
+ * Set the train/eval flag on the module and, recursively, on every registered submodule.
  * @param module (Module*)
  * @param training (bool)
  * @return (void)
  */
 void module_set_training(Module* module, bool training) {
-    if (module) {
-        module->training = training;
-    }
+    if (!module)
+        return;
+    module->training = training;
+    for (int i = 0; i < module->num_children; i++)
+        module_set_training(module->children[i], training);
 }
 
 /**

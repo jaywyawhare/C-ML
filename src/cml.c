@@ -51,21 +51,51 @@ static bool g_cml_initialized       = false;
 static int g_cml_init_count         = 0;
 static bool g_cml_atexit_registered = false;
 
-static CleanupContext** g_cleanup_contexts = NULL;
-static size_t g_num_cleanup_contexts       = 0;
-static size_t g_cleanup_contexts_capacity  = 0;
+typedef struct {
+    void** items;
+    size_t count;
+    size_t capacity;
+} PtrTable;
 
-static Module** g_tracked_modules = NULL;
-static size_t g_num_modules       = 0;
-static size_t g_modules_capacity  = 0;
+static PtrTable g_cleanup_contexts;
+static PtrTable g_tracked_modules;
+static PtrTable g_tracked_optimizers;
+static PtrTable g_tracked_datasets;
 
-static Optimizer** g_tracked_optimizers = NULL;
-static size_t g_num_optimizers          = 0;
-static size_t g_optimizers_capacity     = 0;
+/**
+ * @brief Append a pointer to a tracking table, growing it as needed.
+ */
+static void ptr_table_add(PtrTable* t, void* p) {
+    if (t->count >= t->capacity) {
+        size_t new_capacity = t->capacity == 0 ? 16 : t->capacity * 2;
+        void** items        = cml_realloc(t->items, new_capacity * sizeof(void*));
+        if (!items)
+            return;
+        t->items    = items;
+        t->capacity = new_capacity;
+    }
+    t->items[t->count++] = p;
+}
 
-static Dataset** g_tracked_datasets = NULL;
-static size_t g_num_datasets        = 0;
-static size_t g_datasets_capacity   = 0;
+/**
+ * @brief Clear a pointer's slot in a tracking table so teardown skips it.
+ */
+static void ptr_table_remove(PtrTable* t, const void* p) {
+    for (size_t i = 0; i < t->count; i++) {
+        if (t->items[i] == p) {
+            t->items[i] = NULL;
+            return;
+        }
+    }
+}
+
+/**
+ * @brief Free a tracking table's storage and reset it to empty.
+ */
+static void ptr_table_reset(PtrTable* t) {
+    cml_free(t->items);
+    *t = (PtrTable){0};
+}
 
 /**
  * Register a module for automatic teardown at cleanup/at-exit.
@@ -73,19 +103,8 @@ static size_t g_datasets_capacity   = 0;
  * @return (void)
  */
 void cml_track_module(Module* module) {
-    if (!module || !g_cml_initialized)
-        return;
-
-    if (g_num_modules >= g_modules_capacity) {
-        size_t new_capacity = g_modules_capacity == 0 ? 16 : g_modules_capacity * 2;
-        Module** new_modules =
-            cml_realloc(g_tracked_modules, (size_t)new_capacity * sizeof(Module*));
-        if (!new_modules)
-            return;
-        g_tracked_modules  = new_modules;
-        g_modules_capacity = new_capacity;
-    }
-    g_tracked_modules[g_num_modules++] = module;
+    if (module && g_cml_initialized)
+        ptr_table_add(&g_tracked_modules, module);
 }
 
 /**
@@ -93,17 +112,7 @@ void cml_track_module(Module* module) {
  * @param module (Module*)
  * @return (void)
  */
-void cml_untrack_module(Module* module) {
-    if (!module || !g_tracked_modules)
-        return;
-
-    for (size_t i = 0; i < g_num_modules; i++) {
-        if (g_tracked_modules[i] == module) {
-            g_tracked_modules[i] = NULL;
-            return;
-        }
-    }
-}
+void cml_untrack_module(Module* module) { ptr_table_remove(&g_tracked_modules, module); }
 
 /**
  * Register an optimizer for automatic teardown at cleanup/at-exit.
@@ -111,19 +120,8 @@ void cml_untrack_module(Module* module) {
  * @return (void)
  */
 void cml_track_optimizer(Optimizer* optimizer) {
-    if (!optimizer || !g_cml_initialized)
-        return;
-
-    if (g_num_optimizers >= g_optimizers_capacity) {
-        size_t new_capacity = g_optimizers_capacity == 0 ? 16 : g_optimizers_capacity * 2;
-        Optimizer** new_optimizers =
-            cml_realloc(g_tracked_optimizers, (size_t)new_capacity * sizeof(Optimizer*));
-        if (!new_optimizers)
-            return;
-        g_tracked_optimizers  = new_optimizers;
-        g_optimizers_capacity = new_capacity;
-    }
-    g_tracked_optimizers[g_num_optimizers++] = optimizer;
+    if (optimizer && g_cml_initialized)
+        ptr_table_add(&g_tracked_optimizers, optimizer);
 }
 
 /**
@@ -132,15 +130,7 @@ void cml_track_optimizer(Optimizer* optimizer) {
  * @return (void)
  */
 void cml_untrack_optimizer(Optimizer* optimizer) {
-    if (!optimizer || !g_tracked_optimizers)
-        return;
-
-    for (size_t i = 0; i < g_num_optimizers; i++) {
-        if (g_tracked_optimizers[i] == optimizer) {
-            g_tracked_optimizers[i] = NULL;
-            return;
-        }
-    }
+    ptr_table_remove(&g_tracked_optimizers, optimizer);
 }
 
 /**
@@ -149,19 +139,8 @@ void cml_untrack_optimizer(Optimizer* optimizer) {
  * @return (void)
  */
 void cml_track_dataset(Dataset* dataset) {
-    if (!dataset || !g_cml_initialized)
-        return;
-
-    if (g_num_datasets >= g_datasets_capacity) {
-        size_t new_capacity = g_datasets_capacity == 0 ? 16 : g_datasets_capacity * 2;
-        Dataset** new_datasets =
-            cml_realloc(g_tracked_datasets, (size_t)new_capacity * sizeof(Dataset*));
-        if (!new_datasets)
-            return;
-        g_tracked_datasets  = new_datasets;
-        g_datasets_capacity = new_capacity;
-    }
-    g_tracked_datasets[g_num_datasets++] = dataset;
+    if (dataset && g_cml_initialized)
+        ptr_table_add(&g_tracked_datasets, dataset);
 }
 
 /**
@@ -169,17 +148,7 @@ void cml_track_dataset(Dataset* dataset) {
  * @param dataset (Dataset*)
  * @return (void)
  */
-void cml_untrack_dataset(Dataset* dataset) {
-    if (!dataset || !g_tracked_datasets)
-        return;
-
-    for (size_t i = 0; i < g_num_datasets; i++) {
-        if (g_tracked_datasets[i] == dataset) {
-            g_tracked_datasets[i] = NULL;
-            return;
-        }
-    }
-}
+void cml_untrack_dataset(Dataset* dataset) { ptr_table_remove(&g_tracked_datasets, dataset); }
 
 /**
  * Release every tracked resource and global runtime state in dependency order.
@@ -189,42 +158,22 @@ static void cml_teardown(void) {
     threadpool_set_global(NULL);
     cml_ir_reset_global_context();
 
-    if (g_cleanup_contexts) {
-        for (size_t i = 0; i < g_num_cleanup_contexts; i++)
-            if (g_cleanup_contexts[i])
-                cleanup_context_free(g_cleanup_contexts[i]);
-        cml_free(g_cleanup_contexts);
-        g_cleanup_contexts          = NULL;
-        g_num_cleanup_contexts      = 0;
-        g_cleanup_contexts_capacity = 0;
-    }
-    if (g_tracked_datasets) {
-        for (size_t i = 0; i < g_num_datasets; i++)
-            if (g_tracked_datasets[i])
-                dataset_free(g_tracked_datasets[i]);
-        cml_free(g_tracked_datasets);
-        g_tracked_datasets  = NULL;
-        g_num_datasets      = 0;
-        g_datasets_capacity = 0;
-    }
-    if (g_tracked_optimizers) {
-        for (size_t i = 0; i < g_num_optimizers; i++)
-            if (g_tracked_optimizers[i])
-                optimizer_free(g_tracked_optimizers[i]);
-        cml_free(g_tracked_optimizers);
-        g_tracked_optimizers  = NULL;
-        g_num_optimizers      = 0;
-        g_optimizers_capacity = 0;
-    }
-    if (g_tracked_modules) {
-        for (size_t i = 0; i < g_num_modules; i++)
-            if (g_tracked_modules[i])
-                module_free(g_tracked_modules[i]);
-        cml_free(g_tracked_modules);
-        g_tracked_modules  = NULL;
-        g_num_modules      = 0;
-        g_modules_capacity = 0;
-    }
+    for (size_t i = 0; i < g_cleanup_contexts.count; i++)
+        if (g_cleanup_contexts.items[i])
+            cleanup_context_free(g_cleanup_contexts.items[i]);
+    ptr_table_reset(&g_cleanup_contexts);
+    for (size_t i = 0; i < g_tracked_datasets.count; i++)
+        if (g_tracked_datasets.items[i])
+            dataset_free(g_tracked_datasets.items[i]);
+    ptr_table_reset(&g_tracked_datasets);
+    for (size_t i = 0; i < g_tracked_optimizers.count; i++)
+        if (g_tracked_optimizers.items[i])
+            optimizer_free(g_tracked_optimizers.items[i]);
+    ptr_table_reset(&g_tracked_optimizers);
+    for (size_t i = 0; i < g_tracked_modules.count; i++)
+        if (g_tracked_modules.items[i])
+            module_free(g_tracked_modules.items[i]);
+    ptr_table_reset(&g_tracked_modules);
 
     device_cleanup();
     training_metrics_cleanup_global();
@@ -259,21 +208,8 @@ static void cml_auto_cleanup(void) {
  * @return (void)
  */
 void cml_register_cleanup_context(CleanupContext* ctx) {
-    if (!ctx)
-        return;
-
-    if (g_num_cleanup_contexts >= g_cleanup_contexts_capacity) {
-        size_t new_capacity =
-            g_cleanup_contexts_capacity == 0 ? 16 : g_cleanup_contexts_capacity * 2;
-        CleanupContext** new_contexts =
-            cml_realloc(g_cleanup_contexts, (size_t)new_capacity * sizeof(CleanupContext*));
-        if (!new_contexts)
-            return;
-        g_cleanup_contexts          = new_contexts;
-        g_cleanup_contexts_capacity = new_capacity;
-    }
-
-    g_cleanup_contexts[g_num_cleanup_contexts++] = ctx;
+    if (ctx)
+        ptr_table_add(&g_cleanup_contexts, ctx);
 }
 
 /**
@@ -282,14 +218,7 @@ void cml_register_cleanup_context(CleanupContext* ctx) {
  * @return (void)
  */
 void cml_unregister_cleanup_context(CleanupContext* ctx) {
-    if (!ctx || !g_cleanup_contexts)
-        return;
-    for (size_t i = 0; i < g_num_cleanup_contexts; i++) {
-        if (g_cleanup_contexts[i] == ctx) {
-            g_cleanup_contexts[i] = NULL;
-            return;
-        }
-    }
+    ptr_table_remove(&g_cleanup_contexts, ctx);
 }
 
 /**
@@ -3623,22 +3552,6 @@ Tensor* cml_f_pixel_unshuffle(Tensor* input, int downscale_factor) {
     return f_pixel_unshuffle(input, downscale_factor);
 }
 
-/**
- * Public API: enter a mixed-precision autocast scope (-> autocast_enter).
- * @param target_dtype (DType)
- * @return (void)
- */
-void cml_autocast_enter(DType target_dtype) { autocast_enter(target_dtype); }
-/**
- * Public API: exit the autocast scope (-> autocast_exit).
- * @return (void)
- */
-void cml_autocast_exit(void) { autocast_exit(); }
-/**
- * Public API: whether autocast is active (-> autocast_is_enabled).
- * @return (bool)
- */
-bool cml_autocast_is_enabled(void) { return autocast_is_enabled(); }
 /**
  * Public API: the default autocast dtype (-> autocast_default_dtype).
  * @return (DType)

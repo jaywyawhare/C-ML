@@ -10,9 +10,6 @@
 extern "C" {
 #endif
 
-struct CMLBackendBuffer;
-typedef struct CMLBackendBuffer* CMLBackendBuffer_t;
-
 typedef enum {
     DTYPE_FLOAT32,
     DTYPE_FLOAT64,
@@ -86,10 +83,9 @@ typedef struct Tensor {
     size_t* strides;
     size_t storage_offset;
     bool is_contiguous;
-    CMLBackendBuffer_t buffer_handle;
+    void* buffer_handle;
 
     void* user_data;
-    void* backward_hooks;
 
     CMLQuantType quant_type;
     void* quant_data;
@@ -135,8 +131,7 @@ DType cml_promote_dtype(DType dtype1, DType dtype2);
 bool tensor_numel_checked(const int* shape, int ndim, size_t* out);
 
 /**
- * Unchecked legacy wrapper: partial product if a dim is negative. Prefer
- * tensor_numel_checked on unvalidated shapes.
+ * Element count of a shape; 0 when the shape is invalid or its product overflows.
  * @param shape (int*)
  * @param ndim (int)
  * @return (size_t)
@@ -225,6 +220,13 @@ void tensor_free(Tensor* t);
  */
 void tensor_pin(Tensor* t);
 void tensor_release(Tensor* t);
+
+/**
+ * Copy t's borrowed or strided data into a private contiguous buffer it owns; 0 on success.
+ * @param t (Tensor*)
+ * @return (int)
+ */
+int tensor_make_owned_contiguous(Tensor* t);
 
 /**
  * Detach t from the IR graph, copying borrowed plan data into owned storage, without freeing it.

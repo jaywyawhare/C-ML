@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include "alloc/cml_allocator.h"
 #include "tensor/dtype_access.h"
+#include "core/threefry.h"
 
 /**
  * Dense row-major float32 data of a realized float32 tensor; strided views are copied into `*tmp`.
@@ -100,7 +101,8 @@ Tensor* tensor_logaddexp(Tensor* a, Tensor* b) {
 }
 
 /**
- * Sample category indices from 1-D or batched 2-D probabilities; NULL on bad args.
+ * Sample category indices from 1-D or batched 2-D probabilities using the global threefry stream;
+ * NULL on bad args.
  * @param probs (Tensor*)
  * @param num_samples (int)
  * @param replacement (bool)
@@ -151,6 +153,7 @@ Tensor* tensor_multinomial(Tensor* probs, int num_samples, bool replacement) {
     }
 
     int32_t* out_data = (int32_t*)tensor_data_ptr(output);
+    CMLRNGState rng   = cml_rng_reserve((size_t)batch_size * (size_t)num_samples, 1);
 
     for (int b = 0; b < batch_size; b++) {
         float total = 0.0f;
@@ -181,7 +184,8 @@ Tensor* tensor_multinomial(Tensor* probs, int num_samples, bool replacement) {
         }
 
         for (int s = 0; s < num_samples; s++) {
-            float u      = (float)rand() / (float)RAND_MAX;
+            float u;
+            cml_rng_uniform(&rng, &u, 1);
             int selected = num_categories - 1;
 
             if (!replacement && used) {
@@ -197,17 +201,16 @@ Tensor* tensor_multinomial(Tensor* probs, int num_samples, bool replacement) {
                 for (int c = 0; c < num_categories; c++) {
                     if (used[c])
                         continue;
+                    selected   = c;
                     size_t idx = batched ? (size_t)b * num_categories + c : (size_t)c;
                     acc += tensor_get_float(probs, idx);
-                    if (acc >= target) {
-                        selected = c;
+                    if (acc > target)
                         break;
-                    }
                 }
                 used[selected] = true;
             } else {
                 for (int c = 0; c < num_categories; c++) {
-                    if (u <= cumsum[c]) {
+                    if (u < cumsum[c]) {
                         selected = c;
                         break;
                     }
@@ -454,14 +457,36 @@ Tensor* tensor_einsum(const char* equation, Tensor** tensors, int num_tensors) {
 
 #include "tensor/realize.h"
 #include "ops/simd_math.h"
+#include "ops/ir/internal.h"
+#include "ops/ir/context.h"
+#include "ops/ir/execution.h"
 
 typedef enum { CML_IP_ADD, CML_IP_SUB, CML_IP_MUL, CML_IP_DIV } CMLInplaceKind;
 
 #define CML_INPLACE_MAX_DIMS 16
 
 /**
- * Shared implementation of the in-place binary ops (see the block above): realize
- * both operands, then apply `k` to `a`'s f32 buffer. Returns `a`, or NULL on error.
+ * Execute graph `ir` when one of its pending nodes still reads `t`, so a later in-place write to
+ * `t` cannot change what that node computes; 0 on success.
+ * @param ir (CMLGraph_t)
+ * @param t (Tensor*)
+ * @return (int)
+ */
+static int inplace_flush_readers(CMLGraph_t ir, Tensor* t) {
+    for (struct IRNode* n = ir ? ir->head : NULL; n; n = n->next) {
+        if (n->is_executed)
+            continue;
+        for (int i = 0; i < n->num_inputs; i++)
+            if (n->inputs[i] == t)
+                return cml_ir_execute(ir);
+    }
+    return 0;
+}
+
+/**
+ * Shared implementation of the in-place binary ops (see the block above): run pending graph nodes
+ * that read `a`, realize both operands, then apply `k` to `a`'s f32 buffer. Returns `a`, or NULL
+ * on error.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @param k (CMLInplaceKind)
@@ -470,6 +495,12 @@ typedef enum { CML_IP_ADD, CML_IP_SUB, CML_IP_MUL, CML_IP_DIV } CMLInplaceKind;
 static Tensor* cml_inplace_binary(Tensor* a, Tensor* b, CMLInplaceKind k) {
     if (!a || !b)
         return NULL;
+    CMLGraph_t current = cml_ir_get_or_create_context();
+    if (inplace_flush_readers(a->ir_context, a) != 0 ||
+        (current != a->ir_context && inplace_flush_readers(current, a) != 0)) {
+        LOG_ERROR("in-place: failed to run pending ops that read the destination");
+        return NULL;
+    }
     if (tensor_realize(a) != 0 || tensor_realize(b) != 0)
         return NULL;
     if (!a->data || !b->data)

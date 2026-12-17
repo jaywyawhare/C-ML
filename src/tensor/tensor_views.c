@@ -41,14 +41,16 @@ Tensor* tensor_contiguous(Tensor* t) {
 }
 
 /**
- * Reshape t, recording a differentiable reshape when t tracks gradients.
+ * Reshape t: a lazy reshape uop when t tracks gradients or is still unexecuted, else a view.
  * @param t (Tensor*)
  * @param new_shape (int*)
  * @param new_ndim (int)
  * @return (Tensor*)
  */
 Tensor* tensor_reshape(Tensor* t, int* new_shape, int new_ndim) {
-    if (t && new_shape && t->requires_grad && autograd_is_grad_enabled()) {
+    bool lazy =
+        t && ((t->requires_grad && autograd_is_grad_enabled()) || (t->ir_node && !t->is_executed));
+    if (lazy && new_shape) {
         ReshapeParams params = {.new_shape = new_shape, .new_ndim = new_ndim};
         return uop_reshape(t, &params);
     }
@@ -56,7 +58,8 @@ Tensor* tensor_reshape(Tensor* t, int* new_shape, int new_ndim) {
 }
 
 /**
- * Reshape without autograd: a storage view when contiguous, else a reshaped copy; NULL on error.
+ * Reshape without autograd: a view sharing t's refcounted storage when t is contiguous and its
+ * storage can be shared, else a reshaped copy; NULL on error.
  * @param t (Tensor*)
  * @param new_shape (int*)
  * @param new_ndim (int)
@@ -74,11 +77,13 @@ Tensor* tensor_reshape_view(Tensor* t, int* new_shape, int new_ndim) {
         return NULL;
     }
 
-    if (t->ir_node && (!t->is_executed || !t->data)) {
-        tensor_ensure_executed(t);
+    if (tensor_ensure_executed(t) != 0 || (!t->data && t->numel > 0)) {
+        LOG_ERROR("tensor_reshape: failed to materialize the source tensor");
+        return NULL;
     }
 
-    if (can_reshape_as_view(t, new_shape, new_ndim)) {
+    bool shareable = t->storage || (t->owns_data && !t->buffer_handle);
+    if (shareable && can_reshape_as_view(t, new_shape, new_ndim)) {
         Tensor* view = tensor_struct_new();
         if (!view) {
             LOG_ERROR("Failed to allocate memory for tensor view");
@@ -120,7 +125,7 @@ Tensor* tensor_reshape_view(Tensor* t, int* new_shape, int new_ndim) {
         return view;
     }
 
-    LOG_DEBUG("Reshape requires copy (non-contiguous tensor)");
+    LOG_DEBUG("Reshape requires copy (non-contiguous or borrowed storage)");
     Tensor* contiguous = tensor_contiguous(t);
     if (!contiguous)
         return NULL;

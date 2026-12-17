@@ -631,7 +631,7 @@ Tensor* tensor_kl_div_loss(Tensor* input, Tensor* target) {
     if (!term1)
         return NULL;
 
-    Tensor* log_input = uop_log(input);
+    Tensor* log_input = clamped_log(input);
     if (!log_input)
         return NULL;
 

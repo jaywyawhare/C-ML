@@ -32,8 +32,6 @@ static DType amp_env_expected_dtype(void) {
  * @return (int)
  */
 static int test_bf16_training(void) {
-    if (autocast_is_enabled())
-        return 0;
     autocast_set_dtype(DTYPE_BFLOAT16);
     if (autocast_get_dtype() != DTYPE_BFLOAT16)
         return 0;
@@ -103,32 +101,11 @@ static int test_bf16_training(void) {
 }
 
 static int test_amp_dtype_api(void) {
-    if (autocast_is_enabled())
-        return 0;
-
     if (autocast_default_dtype() != amp_env_expected_dtype())
         return 0;
-    autocast_enter(DTYPE_FLOAT16);
-    if (autocast_get_dtype() != DTYPE_FLOAT16) {
-        autocast_exit();
-        return 0;
-    }
-    autocast_exit();
-
     autocast_set_dtype(DTYPE_BFLOAT16);
     if (autocast_get_dtype() != DTYPE_BFLOAT16)
         return 0;
-
-    AutocastContext* ctx = autocast_get_context();
-    if (!ctx || ctx->target_dtype != DTYPE_BFLOAT16)
-        return 0;
-
-    autocast_enter(DTYPE_FLOAT32);
-    if (autocast_get_dtype() != DTYPE_FLOAT32) {
-        autocast_exit();
-        return 0;
-    }
-    autocast_exit();
 
     autocast_set_dtype(DTYPE_FLOAT16);
     return autocast_get_dtype() == DTYPE_FLOAT16;
@@ -143,8 +120,6 @@ static int test_amp_env_default(void) {
 }
 
 static int test_scaler_noop_under_bf16(void) {
-    if (autocast_is_enabled())
-        return 0;
     autocast_set_dtype(DTYPE_BFLOAT16);
 
     GradScaler* scaler = grad_scaler_create(65536.0f, 2.0f, 0.5f, 2000);

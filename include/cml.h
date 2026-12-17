@@ -4,7 +4,6 @@
 #include "core/export.h"
 
 #include "core/logging.h"
-#include "alloc/memory_management.h"
 #include "alloc/cml_allocator.h"
 #include "core/error_codes.h"
 #include "core/error_stack.h"
@@ -18,13 +17,11 @@
 #include "core/gguf.h"
 #include "core/safetensors.h"
 #include "backend/profiling.h"
-#include "backend/backend_buffer.h"
 #include "ops/uops.h"
 #include "ops/ir/ir.h"
 #include "ops/ir/export.h"
 #include "ops/ir/optimization.h"
 #include "ops/ir/aot.h"
-#include "ops/simd_views.h"
 
 #include "ops/ir/fusion_patterns.h"
 
@@ -59,7 +56,6 @@
 #include "backend/null_device.h"
 #include "backend/disk_backend.h"
 #include "core/pth_loader.h"
-#include "core/tinyfs.h"
 #include "nn/llm_ops.h"
 #include "nn/sampling.h"
 #include "nn/quantization.h"
@@ -524,9 +520,6 @@ void cml_kernel_cache_stats(size_t* hits, size_t* misses, size_t* count, size_t*
 double cml_kernel_cache_hit_rate(void);
 void cml_kernel_cache_print_stats(void);
 
-void cml_autocast_enter(DType target_dtype);
-void cml_autocast_exit(void);
-bool cml_autocast_is_enabled(void);
 DType cml_autocast_default_dtype(void);
 void cml_autocast_set_dtype(DType dtype);
 DType cml_autocast_get_dtype(void);
