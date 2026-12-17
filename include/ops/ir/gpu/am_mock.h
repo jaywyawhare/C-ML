@@ -32,7 +32,6 @@ typedef struct CMLAMMockGPU {
     int alloc_capacity;
 
     bool auto_complete;
-    int dispatches_seen;
     int sdma_copies_seen;
 
     char topology_dir[256];
@@ -41,7 +40,6 @@ typedef struct CMLAMMockGPU {
 void cml_am_mock_init(CMLAMMockGPU* config);
 void cml_am_mock_shutdown(void);
 CMLAMMockGPU* cml_am_mock_get(void);
-void cml_am_mock_complete_dispatch(void);
 
 int cml_am_mock_open(const char* path, int flags, ...);
 int cml_am_mock_close(int fd);

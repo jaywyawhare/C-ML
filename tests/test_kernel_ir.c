@@ -190,6 +190,25 @@ static void check_binary_ops(void) {
     }
 }
 
+/**
+ * PTX mod must equal C fmod exactly where the quotient is far too large for a float.
+ * @return (int)
+ */
+static int test_mod_large_quotient(void) {
+    float a[] = {1e30f, -1e30f, 3.4e38f, 16777217.0f, 1e-38f, -7.5e20f, 5.0f};
+    float b[] = {3.0f, 7.0f, 1e-30f, 0.1f, 3e-45f, -0.3f, 1e-40f};
+    enum { N = sizeof(a) / sizeof(a[0]) };
+    float out[N];
+    Job job = {{{a, N}, {b, N}, {out, N}}, {N}, {1, 1}, {BLOCK, 1}};
+    CMLKernelIR k;
+    char* ptx = cml_ptx_gen_binary(g_cg, UOP_MOD, "k");
+    bool ok   = cml_kir_build_binary(&k, UOP_MOD) && run_ptx(&k, ptx, &job);
+    for (int i = 0; i < N && ok; i++)
+        ok = out[i] == fmodf(a[i], b[i]);
+    cml_free(ptx);
+    return ok;
+}
+
 static int test_where(void) {
     float cond[] = {NAN, 0.0f, -0.0f, 1.0f, -3.0f}, a[] = {1, 2, 3, NAN, 5}, b[] = {6, 7, 8, 9, 10};
     float want[] = {1, 7, 8, NAN, 5}, out[5];
@@ -374,6 +393,7 @@ int main(void) {
 
     check_binary_ops();
     check_reductions();
+    TEST(mod_large_quotient);
     TEST(where);
     TEST(fill);
     TEST(matmul);

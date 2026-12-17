@@ -81,7 +81,36 @@ static char* wgsl_buf_new(size_t* cap, size_t* len) {
  * @return (char*)
  */
 static char* wgsl_binary_kernel(UOpType type) {
-    const char* expr = NULL;
+    static const char* const fmod_fn = "fn cml_fmod(a : f32, b : f32) -> f32 {\n"
+                                       "    var x = abs(a);\n"
+                                       "    let y = abs(b);\n"
+                                       "    if (!(x <= 3.4028234e38) || !(y > 0.0)) {\n"
+                                       "        return a % b;\n"
+                                       "    }\n"
+                                       "    if (x < y) {\n"
+                                       "        return a;\n"
+                                       "    }\n"
+                                       "    var s = y;\n"
+                                       "    loop {\n"
+                                       "        let h = s + s;\n"
+                                       "        if (!(h <= x)) {\n"
+                                       "            break;\n"
+                                       "        }\n"
+                                       "        s = h;\n"
+                                       "    }\n"
+                                       "    loop {\n"
+                                       "        if (x >= s) {\n"
+                                       "            x = x - s;\n"
+                                       "        }\n"
+                                       "        s = s * 0.5;\n"
+                                       "        if (!(s >= y)) {\n"
+                                       "            break;\n"
+                                       "        }\n"
+                                       "    }\n"
+                                       "    return select(x, -x, a < 0.0);\n"
+                                       "}\n\n";
+    const char* prelude              = "";
+    const char* expr                 = NULL;
     switch (type) {
     case UOP_ADD:
         expr = "a[idx] + b[idx]";
@@ -106,7 +135,8 @@ static char* wgsl_binary_kernel(UOpType type) {
         expr = "select(0.0, 1.0, a[idx] < b[idx])";
         break;
     case UOP_MOD:
-        expr = "a[idx] % b[idx]";
+        prelude = fmod_fn;
+        expr    = "cml_fmod(a[idx], b[idx])";
         break;
     case UOP_IDIV:
         expr = "floor(a[idx] / b[idx])";
@@ -130,6 +160,7 @@ static char* wgsl_binary_kernel(UOpType type) {
                  "};\n"
                  "@group(0) @binding(3) var<uniform> params : Params;\n"
                  "\n"
+                 "%s"
                  "@compute @workgroup_size(256)\n"
                  "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
                  "    let idx = gid.x;\n"
@@ -138,7 +169,7 @@ static char* wgsl_binary_kernel(UOpType type) {
                  "    }\n"
                  "    result[idx] = %s;\n"
                  "}\n",
-                 expr);
+                 prelude, expr);
 
     return buf;
 }
@@ -279,10 +310,13 @@ static char* wgsl_tanh_kernel(void) {
 }
 
 /**
- * Emit the WGSL ELU activation compute shader.
+ * Emit the WGSL ELU activation compute shader with `alpha` baked in bit-exactly.
+ * @param alpha (float)
  * @return (char*)
  */
-static char* wgsl_elu_kernel(void) {
+static char* wgsl_elu_kernel(float alpha) {
+    uint32_t alpha_bits;
+    memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
     size_t cap, len;
     char* buf = wgsl_buf_new(&cap, &len);
     if (!buf)
@@ -303,8 +337,11 @@ static char* wgsl_elu_kernel(void) {
                  "    if (idx >= params.n) {\n"
                  "        return;\n"
                  "    }\n"
-                 "    result[idx] = select(exp(a[idx]) - 1.0, a[idx], a[idx] > 0.0);\n"
-                 "}\n");
+                 "    let alpha = bitcast<f32>(0x%08Xu);\n"
+                 "    let x = a[idx];\n"
+                 "    result[idx] = select(alpha * (exp(x) - 1.0), x, x > 0.0);\n"
+                 "}\n",
+                 alpha_bits);
 
     return buf;
 }
@@ -434,7 +471,7 @@ static char* wgsl_hardswish_kernel(void) {
         "        return;\n"
         "    }\n"
         "    let x = a[idx];\n"
-        "    result[idx] = select(select(0.0, x * (x + 3.0) / 6.0, x >= -3.0), x, x >= 3.0);\n"
+        "    result[idx] = select(select(x * (x + 3.0) / 6.0, 0.0, x <= -3.0), x, x >= 3.0);\n"
         "}\n");
 
     return buf;
@@ -954,8 +991,10 @@ char* cml_wgsl_generate(struct IRNode* node) {
         return wgsl_sigmoid_kernel();
     if (type == UOP_TANH)
         return wgsl_tanh_kernel();
-    if (type == UOP_ELU)
-        return wgsl_elu_kernel();
+    if (type == UOP_ELU) {
+        const ClampParams* cp = (const ClampParams*)node->params;
+        return wgsl_elu_kernel(cp ? cp->min_val : 1.0f);
+    }
     if (type == UOP_SELU)
         return wgsl_selu_kernel();
     if (type == UOP_SILU)
@@ -1135,6 +1174,8 @@ static int wgsl_plan_node(struct IRNode* node, WGSLPlan* plan) {
                     : 1;
     if (node->num_inputs < arity)
         return -1;
+    if (type == UOP_ELU && node->params && !isfinite(((ClampParams*)node->params)->min_val))
+        return -1;
     for (int i = 0; i < arity; i++)
         if (node->inputs[i]->numel != out->numel)
             return -1;
@@ -1229,7 +1270,7 @@ int cml_webgpu_execute_graph(CMLWebGPUBackend* backend, CMLGraph_t graph) {
                 cml_webgpu_free(backend, gpu_buffers[i]);
             }
         }
-        cml_webgpu_kernel_free(kernel);
+        cml_webgpu_kernel_free(backend, kernel);
 
         if (ok != 0) {
             LOG_ERROR("webgpu_execute_graph: execution failed for UOp %d", (int)node->type);

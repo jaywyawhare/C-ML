@@ -112,12 +112,10 @@ void cml_nv_mock_init(CMLNVMockGPU* config) {
     if (g_mock.name[0] == '\0')
         snprintf(g_mock.name, sizeof(g_mock.name), "CML Mock GPU (Turing)");
 
-    g_mock.next_handle          = 1;
-    g_mock.alloc_capacity       = MOCK_INITIAL_ALLOC_CAP;
-    g_mock.alloc_table          = (void**)cml_calloc((size_t)g_mock.alloc_capacity, sizeof(void*));
-    g_mock.num_allocs           = 0;
-    g_mock.last_semaphore       = NULL;
-    g_mock.last_semaphore_value = 0;
+    g_mock.next_handle    = 1;
+    g_mock.alloc_capacity = MOCK_INITIAL_ALLOC_CAP;
+    g_mock.alloc_table    = (void**)cml_calloc((size_t)g_mock.alloc_capacity, sizeof(void*));
+    g_mock.num_allocs     = 0;
 
     g_mock_active = true;
 }
@@ -143,19 +141,6 @@ void cml_nv_mock_shutdown(void) {
  * @return (CMLNVMockGPU*)
  */
 CMLNVMockGPU* cml_nv_mock_get(void) { return g_mock_active ? &g_mock : NULL; }
-
-/**
- * Signal the last-recorded semaphore to simulate kernel completion.
- * @return (void)
- */
-void cml_nv_mock_complete_kernel(void) {
-    if (!g_mock_active)
-        return;
-    if (g_mock.last_semaphore) {
-        *g_mock.last_semaphore = g_mock.last_semaphore_value;
-        __sync_synchronize();
-    }
-}
 
 /**
  * True if the fd is one of the synthetic control/device/UVM descriptors.

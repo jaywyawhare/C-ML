@@ -1,5 +1,6 @@
 #include "ops/ir/gpu/vulkan_backend.h"
 #include "ops/ir/gpu/spirv_codegen.h"
+#include "ops/ir/gpu/gpu_match.h"
 #include "ops/ir/ir.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/schedule.h"
@@ -1180,28 +1181,6 @@ static int vk_classify(UOpType t, int num_inputs, int* op_code) {
 }
 
 /**
- * True when `in` broadcasts to `out` by flat index modulo in->numel, i.e. its shape
- * (ignoring leading 1s) equals the trailing dims of `out`; that is what the binary shader does.
- * @param in (const Tensor*)
- * @param out (const Tensor*)
- * @return (bool)
- */
-static bool vk_trailing_broadcast_ok(const Tensor* in, const Tensor* out) {
-    if (in->numel == 0 || out->numel % in->numel != 0)
-        return false;
-    int lead = 0;
-    while (lead < in->ndim && in->shape[lead] == 1)
-        lead++;
-    int k = in->ndim - lead;
-    if (k > out->ndim)
-        return false;
-    for (int j = 0; j < k; j++)
-        if (in->shape[lead + j] != out->shape[out->ndim - k + j])
-            return false;
-    return true;
-}
-
-/**
  * Execute one float32 IR node on the GPU; 0 on success, -1 if unsupported (caller falls back to
  * CPU).
  * @param backend (CMLVulkanBackend*)
@@ -1234,7 +1213,7 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
         return -1;
     if (kind == 2 && in0->numel != out->numel)
         return -1;
-    if (kind == 1 && (!vk_trailing_broadcast_ok(in0, out) || !vk_trailing_broadcast_ok(in1, out)))
+    if (kind == 1 && (!cml_gpu_modulo_bcast_ok(in0, out) || !cml_gpu_modulo_bcast_ok(in1, out)))
         return -1;
 
     uint32_t P[4] = {0, 0, 0, 0};

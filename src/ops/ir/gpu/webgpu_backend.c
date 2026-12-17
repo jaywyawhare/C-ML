@@ -146,6 +146,21 @@ typedef enum {
     WGPUBufferMapAsyncStatus_Success = 0,
 } WGPUBufferMapAsyncStatus;
 
+/**
+ * Drop one reference to a wgpu object through the named wgpu*Release entry point, if present.
+ * @param backend (CMLWebGPUBackend*)
+ * @param release_sym (const char*)
+ * @param handle (void*)
+ * @return (void)
+ */
+static void wgpu_release(CMLWebGPUBackend* backend, const char* release_sym, void* handle) {
+    if (!handle)
+        return;
+    void (*release)(void*) = (void (*)(void*))wgpu_get_symbol(backend->lib_handle, release_sym);
+    if (release)
+        release(handle);
+}
+
 typedef struct {
     WGPUAdapter adapter;
     bool done;
@@ -312,7 +327,6 @@ int cml_webgpu_backend_init(CMLWebGPUBackend* backend) {
         WGPUAdapter, const void*, void (*)(WGPURequestDeviceStatus, WGPUDevice, const char*, void*),
         void*);
     typedef WGPUQueue (*PFN_wgpuDeviceGetQueue)(WGPUDevice);
-    typedef bool (*PFN_wgpuDevicePoll)(WGPUDevice, bool, const void*);
 
     if (!backend->fn_create_instance) {
         LOG_ERROR("WebGPU: wgpuCreateInstance not loaded");
@@ -334,13 +348,6 @@ int cml_webgpu_backend_init(CMLWebGPUBackend* backend) {
         return -1;
     }
     reqAdapter(backend->instance, NULL, adapter_request_cb, &adapter_ud);
-
-    if (backend->fn_device_poll) {
-        int attempts = 0;
-        while (!adapter_ud.done && attempts < 1000) {
-            attempts++;
-        }
-    }
     if (!adapter_ud.adapter) {
         LOG_ERROR("WebGPU adapter request failed");
         return -1;
@@ -355,11 +362,6 @@ int cml_webgpu_backend_init(CMLWebGPUBackend* backend) {
         return -1;
     }
     reqDevice(backend->adapter, NULL, device_request_cb, &device_ud);
-
-    int attempts = 0;
-    while (!device_ud.done && attempts < 1000) {
-        attempts++;
-    }
     if (!device_ud.device) {
         LOG_ERROR("WebGPU device request failed");
         return -1;
@@ -487,18 +489,22 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
     PFN_createPipeline createPL = (PFN_createPipeline)backend->fn_device_create_compute_pipeline;
     if (!createPL) {
         LOG_ERROR("WebGPU: wgpuDeviceCreateComputePipeline not loaded");
+        wgpu_release(backend, "wgpuShaderModuleRelease", shaderMod);
         return NULL;
     }
 
     WGPUComputePipeline pipeline = createPL(backend->device, &pipeline_desc);
     if (!pipeline) {
         LOG_ERROR("wgpuDeviceCreateComputePipeline failed");
+        wgpu_release(backend, "wgpuShaderModuleRelease", shaderMod);
         return NULL;
     }
 
     CMLWebGPUKernel* kernel = (CMLWebGPUKernel*)cml_calloc(1, sizeof(CMLWebGPUKernel));
     if (!kernel) {
         LOG_ERROR("Failed to allocate CMLWebGPUKernel");
+        wgpu_release(backend, "wgpuComputePipelineRelease", pipeline);
+        wgpu_release(backend, "wgpuShaderModuleRelease", shaderMod);
         return NULL;
     }
 
@@ -513,13 +519,18 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
 }
 
 /**
- * Free the kernel wrapper; the pipeline/module are reference-counted by wgpu-native.
+ * Release the kernel's pipeline and shader module, then free the wrapper.
+ * @param backend (CMLWebGPUBackend*)
  * @param kernel (CMLWebGPUKernel*)
  * @return (void)
  */
-void cml_webgpu_kernel_free(CMLWebGPUKernel* kernel) {
+void cml_webgpu_kernel_free(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel) {
     if (!kernel)
         return;
+    if (backend) {
+        wgpu_release(backend, "wgpuComputePipelineRelease", kernel->pipeline);
+        wgpu_release(backend, "wgpuShaderModuleRelease", kernel->shader_module);
+    }
     cml_free(kernel);
 }
 
@@ -576,7 +587,12 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
         backend->lib_handle, "wgpuComputePipelineGetBindGroupLayout");
     PFN_createBindGroup createBG = (PFN_createBindGroup)backend->fn_device_create_bind_group;
 
-    WGPUBindGroup bind_group = NULL;
+    WGPUBindGroupLayout layout  = NULL;
+    WGPUBindGroup bind_group    = NULL;
+    WGPUCommandEncoder encoder  = NULL;
+    WGPUComputePassEncoder pass = NULL;
+    WGPUCommandBuffer cmdBuf    = NULL;
+    int rc                      = -1;
 
     if (num_buffers > 0 && (!buffers || !setBG)) {
         LOG_ERROR("WebGPU: cannot bind %d buffers", num_buffers);
@@ -584,7 +600,7 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
     }
 
     if (getBGL && createBG && num_buffers > 0) {
-        WGPUBindGroupLayout layout = getBGL((WGPUComputePipeline)kernel->pipeline, 0);
+        layout = getBGL((WGPUComputePipeline)kernel->pipeline, 0);
         if (layout) {
             struct BindGroupEntry {
                 const void* nextInChain;
@@ -606,7 +622,7 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
                     entries[i].binding     = (uint32_t)i;
                     entries[i].buffer      = (WGPUBuffer)buffers[i];
                     entries[i].offset      = 0;
-                    entries[i].size        = buffer_sizes ? buffer_sizes[i] : 0;
+                    entries[i].size        = buffer_sizes ? buffer_sizes[i] : UINT64_MAX;
                     entries[i].sampler     = NULL;
                     entries[i].textureView = NULL;
                 }
@@ -632,19 +648,19 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
 
     if (num_buffers > 0 && !bind_group) {
         LOG_ERROR("WebGPU: bind group creation failed");
-        return -1;
+        goto done;
     }
 
-    WGPUCommandEncoder encoder = createEnc(backend->device, NULL);
+    encoder = createEnc(backend->device, NULL);
     if (!encoder) {
         LOG_ERROR("Failed to create command encoder");
-        return -1;
+        goto done;
     }
 
-    WGPUComputePassEncoder pass = beginPass(encoder, NULL);
+    pass = beginPass(encoder, NULL);
     if (!pass) {
         LOG_ERROR("Failed to begin compute pass");
-        return -1;
+        goto done;
     }
 
     setPipe(pass, (WGPUComputePipeline)kernel->pipeline);
@@ -658,10 +674,10 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
 
     endPass(pass);
 
-    WGPUCommandBuffer cmdBuf = finish(encoder, NULL);
+    cmdBuf = finish(encoder, NULL);
     if (!cmdBuf) {
         LOG_ERROR("Failed to finish command encoder");
-        return -1;
+        goto done;
     }
 
     submit(backend->queue, 1, &cmdBuf);
@@ -669,8 +685,15 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
     if (poll) {
         poll(backend->device, true, NULL);
     }
+    rc = 0;
 
-    return 0;
+done:
+    wgpu_release(backend, "wgpuCommandBufferRelease", cmdBuf);
+    wgpu_release(backend, "wgpuComputePassEncoderRelease", pass);
+    wgpu_release(backend, "wgpuCommandEncoderRelease", encoder);
+    wgpu_release(backend, "wgpuBindGroupRelease", bind_group);
+    wgpu_release(backend, "wgpuBindGroupLayoutRelease", layout);
+    return rc;
 }
 
 /**
@@ -714,7 +737,7 @@ void* cml_webgpu_alloc(CMLWebGPUBackend* backend, size_t size) {
 }
 
 /**
- * Destroy a WebGPU buffer.
+ * Destroy a WebGPU buffer's memory and drop its handle.
  * @param backend (CMLWebGPUBackend*)
  * @param buffer (void*)
  * @return (void)
@@ -728,6 +751,7 @@ void cml_webgpu_free(CMLWebGPUBackend* backend, void* buffer) {
     if (destroy) {
         destroy((WGPUBuffer)buffer);
     }
+    wgpu_release(backend, "wgpuBufferRelease", buffer);
 }
 
 /**
@@ -814,29 +838,24 @@ int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buf
         return -1;
     }
 
-    WGPUCommandEncoder enc = createEnc(backend->device, NULL);
-    if (!enc) {
-        if (destroyBuf)
-            destroyBuf(staging);
-        return -1;
-    }
+    int rc                   = -1;
+    WGPUCommandBuffer cmdBuf = NULL;
+    WGPUCommandEncoder enc   = createEnc(backend->device, NULL);
+    if (!enc)
+        goto done;
 
     PFN_copyBufToBuf copyBuf = (PFN_copyBufToBuf)wgpu_get_symbol(
         backend->lib_handle, "wgpuCommandEncoderCopyBufferToBuffer");
     if (!copyBuf) {
         LOG_ERROR("WebGPU: wgpuCommandEncoderCopyBufferToBuffer not found");
-        if (destroyBuf)
-            destroyBuf(staging);
-        return -1;
+        goto done;
     }
     copyBuf(enc, (WGPUBuffer)src_buffer, 0, staging, 0, (uint64_t)size);
 
-    WGPUCommandBuffer cmdBuf = finishEnc(enc, NULL);
+    cmdBuf = finishEnc(enc, NULL);
     if (!cmdBuf) {
         LOG_ERROR("WebGPU: failed to finish download command encoder");
-        if (destroyBuf)
-            destroyBuf(staging);
-        return -1;
+        goto done;
     }
     submitQ(backend->queue, 1, &cmdBuf);
 
@@ -856,27 +875,25 @@ int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buf
 
     if (!map_ud.success) {
         LOG_ERROR("WebGPU buffer map failed");
-        if (destroyBuf)
-            destroyBuf(staging);
-        return -1;
+        goto done;
     }
 
     void* mapped = getMapped(staging, 0, size);
     if (mapped) {
         memcpy(dst_host, mapped, size);
+        rc = 0;
     } else {
         LOG_ERROR("wgpuBufferGetMappedRange returned NULL");
-        unmap(staging);
-        if (destroyBuf)
-            destroyBuf(staging);
-        return -1;
     }
-
     unmap(staging);
+
+done:
+    wgpu_release(backend, "wgpuCommandBufferRelease", cmdBuf);
+    wgpu_release(backend, "wgpuCommandEncoderRelease", enc);
     if (destroyBuf)
         destroyBuf(staging);
-
-    return 0;
+    wgpu_release(backend, "wgpuBufferRelease", staging);
+    return rc;
 }
 
 #else
@@ -927,10 +944,14 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
 
 /**
  * Fallback stub when WebGPU support is not compiled in.
+ * @param backend (CMLWebGPUBackend*)
  * @param kernel (CMLWebGPUKernel*)
  * @return (void)
  */
-void cml_webgpu_kernel_free(CMLWebGPUKernel* kernel) { (void)kernel; }
+void cml_webgpu_kernel_free(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel) {
+    (void)backend;
+    (void)kernel;
+}
 
 /**
  * Fallback stub when WebGPU support is not compiled in.

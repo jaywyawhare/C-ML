@@ -1,6 +1,7 @@
 #include "ops/ir/gpu/opencl_ir_backend.h"
 #include "core/cml_flags.h"
 #include "ops/ir/gpu/cstyle.h"
+#include "ops/ir/gpu/gpu_match.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/ir.h"
 #include "ops/uops.h"
@@ -1358,28 +1359,6 @@ static int ocl_exec_matmul(CMLOpenCLIRBackend* b, struct IRNode* node, cl_mem bu
 }
 
 /**
- * True when `in` broadcasts to `out` by flat index modulo in->numel, i.e. its shape
- * (ignoring leading 1s) equals the trailing dims of `out`.
- * @param in (const Tensor*)
- * @param out (const Tensor*)
- * @return (bool)
- */
-static bool ocl_trailing_broadcast_ok(const Tensor* in, const Tensor* out) {
-    if (in->numel == 0 || out->numel % in->numel != 0)
-        return false;
-    int lead = 0;
-    while (lead < in->ndim && in->shape[lead] == 1)
-        lead++;
-    int k = in->ndim - lead;
-    if (k > out->ndim)
-        return false;
-    for (int j = 0; j < k; j++)
-        if (in->shape[lead + j] != out->shape[out->ndim - k + j])
-            return false;
-    return true;
-}
-
-/**
  * Launch an elementwise binary kernel, passing modulo strides for broadcast operands.
  * @param b (CMLOpenCLIRBackend*)
  * @param kernel (cl_kernel)
@@ -1395,7 +1374,7 @@ static int ocl_exec_binary(CMLOpenCLIRBackend* b, cl_kernel kernel, struct IRNod
     Tensor* bb  = node->inputs[1];
     Tensor* out = node->output;
     int n       = (int)out->numel;
-    if (!ocl_trailing_broadcast_ok(a, out) || !ocl_trailing_broadcast_ok(bb, out))
+    if (!cml_gpu_modulo_bcast_ok(a, out) || !cml_gpu_modulo_bcast_ok(bb, out))
         return -1;
 
     int sa = (a->numel == (size_t)n) ? 0 : (int)a->numel;
@@ -1626,28 +1605,6 @@ static bool ocl_node_gpu_ok(struct IRNode* node) {
 }
 
 /**
- * True if `t` is pinned or any node after `from` other than `skip_a`/`skip_b` reads it.
- * @param from (struct IRNode*)
- * @param t (Tensor*)
- * @param skip_a (struct IRNode*)
- * @param skip_b (struct IRNode*)
- * @return (bool)
- */
-static bool ocl_tensor_used_later(struct IRNode* from, Tensor* t, struct IRNode* skip_a,
-                                  struct IRNode* skip_b) {
-    if (t->external_refs > 0)
-        return true;
-    for (struct IRNode* n = from->next; n; n = n->next) {
-        if (n == skip_a || n == skip_b)
-            continue;
-        for (int i = 0; i < n->num_inputs; i++)
-            if (n->inputs[i] == t)
-                return true;
-    }
-    return false;
-}
-
-/**
  * Execute an IR graph on the GPU (keeping intermediates device-resident), with CPU fallback
  * per node; skips small graphs where launch overhead dominates and downloads only leaf outputs.
  * @param b (CMLOpenCLIRBackend*)
@@ -1679,6 +1636,7 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
     }
 
     struct IRNode* node = ir->head;
+    int status          = 0;
 
     while (node) {
         if (node->is_executed && node->output && node->output->is_executed) {
@@ -1694,7 +1652,10 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
 
         if (is_view_op(node->type)) {
             ocl_inputs_to_host(b, node);
-            cpu_execute_node(node);
+            if (cpu_execute_node(node) != 0) {
+                status = -1;
+                break;
+            }
             ocl_invalidate_device_copy(b, out);
             node->is_executed = true;
             out->is_executed  = true;
@@ -1704,7 +1665,10 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
 
         if (!is_gpu_supported(node->type)) {
             ocl_inputs_to_host(b, node);
-            cpu_execute_node(node);
+            if (cpu_execute_node(node) != 0) {
+                status = -1;
+                break;
+            }
             ocl_invalidate_device_copy(b, out);
             node->is_executed = true;
             out->is_executed  = true;
@@ -1740,58 +1704,41 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
             continue;
         }
 
-        if (node->type == UOP_MATMUL && b->k_matmul_fused_bias_relu && node->num_inputs >= 2 &&
-            node->inputs[0] && node->inputs[1]) {
-            struct IRNode* add_n  = node->next;
-            struct IRNode* relu_n = add_n ? add_n->next : NULL;
-            if (add_n && relu_n && add_n->type == UOP_ADD && !add_n->is_executed &&
-                relu_n->type == UOP_RELU && !relu_n->is_executed && add_n->num_inputs == 2 &&
-                relu_n->num_inputs == 1 && relu_n->output && add_n->output &&
-                (add_n->inputs[0] == out || add_n->inputs[1] == out) &&
-                add_n->inputs[0] != add_n->inputs[1] && relu_n->inputs[0] == add_n->output &&
-                add_n->output->numel == out->numel && relu_n->output->numel == out->numel &&
-                relu_n->output->dtype == DTYPE_FLOAT32 && ocl_node_gpu_ok(node) &&
-                !ocl_tensor_used_later(node, out, add_n, NULL) &&
-                !ocl_tensor_used_later(node, add_n->output, relu_n, NULL)) {
-                Tensor* mm_out = out;
-                Tensor* bias_t = (add_n->inputs[0] == mm_out) ? add_n->inputs[1] : add_n->inputs[0];
-                Tensor* final_out = relu_n->output;
-                Tensor *ta = node->inputs[0], *tb = node->inputs[1];
-                if (mm_out && mm_out->ndim == 2 && bias_t && bias_t->dtype == DTYPE_FLOAT32 &&
-                    bias_t->ndim >= 1 && ta && ta->ndim == 2 && tb && tb->ndim == 2) {
-                    int fM = mm_out->shape[0], fN = mm_out->shape[1];
-                    int fK = ta->shape[ta->ndim - 1];
-                    if ((fM % 128) == 0 && (fN % 128) == 0 && (fK % 16) == 0 &&
-                        ta->shape[0] == fM && tb->shape[0] == fK && tb->shape[1] == fN &&
-                        (int)bias_t->numel == fN && bias_t->shape[bias_t->ndim - 1] == fN) {
-                        cl_mem ba     = ocl_ensure_gpu(b, ta);
-                        cl_mem bb2    = ocl_ensure_gpu(b, tb);
-                        cl_mem bbias  = ocl_ensure_gpu(b, bias_t);
-                        cl_mem bfinal = ocl_alloc_output(b, final_out);
-                        if (ba && bb2 && bbias && bfinal) {
-                            size_t gs[2] = {(size_t)(fN / 128) * 16, (size_t)(fM / 128) * 16};
-                            size_t ls[2] = {16, 16};
-                            clSetKernelArg(b->k_matmul_fused_bias_relu, 0, sizeof(cl_mem), &ba);
-                            clSetKernelArg(b->k_matmul_fused_bias_relu, 1, sizeof(cl_mem), &bb2);
-                            clSetKernelArg(b->k_matmul_fused_bias_relu, 2, sizeof(cl_mem), &bbias);
-                            clSetKernelArg(b->k_matmul_fused_bias_relu, 3, sizeof(cl_mem), &bfinal);
-                            clSetKernelArg(b->k_matmul_fused_bias_relu, 4, sizeof(int), &fM);
-                            clSetKernelArg(b->k_matmul_fused_bias_relu, 5, sizeof(int), &fN);
-                            clSetKernelArg(b->k_matmul_fused_bias_relu, 6, sizeof(int), &fK);
-                            cl_int ferr =
-                                clEnqueueNDRangeKernel(b->queue, b->k_matmul_fused_bias_relu, 2,
-                                                       NULL, gs, ls, 0, NULL, NULL);
-                            if (ferr == CL_SUCCESS) {
-                                node->is_executed = out->is_executed = true;
-                                add_n->is_executed                   = true;
-                                if (add_n->output)
-                                    add_n->output->is_executed = true;
-                                relu_n->is_executed = final_out->is_executed = true;
-                                node                                         = relu_n->next;
-                                continue;
-                            }
-                        }
-                    }
+        struct IRNode *add_n = NULL, *relu_n = NULL;
+        Tensor* bias_t = b->k_matmul_fused_bias_relu
+                             ? cml_gpu_match_matmul_bias_relu(node, &add_n, &relu_n)
+                             : NULL;
+        Tensor* ta     = bias_t ? node->inputs[0] : NULL;
+        Tensor* tb     = bias_t ? node->inputs[1] : NULL;
+        if (bias_t && ta && ta->ndim == 2 && tb && tb->ndim == 2) {
+            Tensor* final_out = relu_n->output;
+            int fM = out->shape[0], fN = out->shape[1];
+            int fK    = ta->shape[1];
+            cl_mem ba = NULL, bb2 = NULL, bbias = NULL, bfinal = NULL;
+            if ((fM % 128) == 0 && (fN % 128) == 0 && (fK % 16) == 0 && ta->shape[0] == fM &&
+                tb->shape[0] == fK && tb->shape[1] == fN) {
+                ba     = ocl_ensure_gpu(b, ta);
+                bb2    = ocl_ensure_gpu(b, tb);
+                bbias  = ocl_ensure_gpu(b, bias_t);
+                bfinal = ocl_alloc_output(b, final_out);
+            }
+            if (ba && bb2 && bbias && bfinal) {
+                size_t gs[2] = {(size_t)(fN / 128) * 16, (size_t)(fM / 128) * 16};
+                size_t ls[2] = {16, 16};
+                clSetKernelArg(b->k_matmul_fused_bias_relu, 0, sizeof(cl_mem), &ba);
+                clSetKernelArg(b->k_matmul_fused_bias_relu, 1, sizeof(cl_mem), &bb2);
+                clSetKernelArg(b->k_matmul_fused_bias_relu, 2, sizeof(cl_mem), &bbias);
+                clSetKernelArg(b->k_matmul_fused_bias_relu, 3, sizeof(cl_mem), &bfinal);
+                clSetKernelArg(b->k_matmul_fused_bias_relu, 4, sizeof(int), &fM);
+                clSetKernelArg(b->k_matmul_fused_bias_relu, 5, sizeof(int), &fN);
+                clSetKernelArg(b->k_matmul_fused_bias_relu, 6, sizeof(int), &fK);
+                if (clEnqueueNDRangeKernel(b->queue, b->k_matmul_fused_bias_relu, 2, NULL, gs, ls,
+                                           0, NULL, NULL) == CL_SUCCESS) {
+                    node->is_executed = out->is_executed = true;
+                    add_n->is_executed = add_n->output->is_executed = true;
+                    relu_n->is_executed = final_out->is_executed = true;
+                    node                                         = relu_n->next;
+                    continue;
                 }
             }
         }
@@ -1879,7 +1826,10 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
 
     cpu_fallback:
         ocl_inputs_to_host(b, node);
-        cpu_execute_node(node);
+        if (cpu_execute_node(node) != 0) {
+            status = -1;
+            break;
+        }
         ocl_invalidate_device_copy(b, out);
         node->is_executed = true;
         out->is_executed  = true;
@@ -1919,8 +1869,9 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
 
     ocl_release_intermediate_buffers(b);
 
-    ir->is_executed = true;
-    return 0;
+    if (status == 0)
+        ir->is_executed = true;
+    return status;
 }
 
 #endif

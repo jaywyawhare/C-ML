@@ -15,7 +15,6 @@ C-ML supports multiple GPU and accelerator backends for compute kernel execution
 | [WebGPU](#webgpu-backend) | Any wgpu-native GPU | WGSL | `ENABLE_WEBGPU` | OFF |
 | [Metal](#metal-backend) | Apple GPUs (macOS) | MSL | `ENABLE_METAL` | ON (macOS) |
 | [OpenCL](#opencl-backend) | Any OpenCL device | OpenCL C | `ENABLE_OPENCL` | ON |
-| [Adreno](#adreno-backend) | Qualcomm Adreno GPUs | OpenCL / Vulkan | - | - |
 | [Hexagon](#hexagon-backend) | Qualcomm Hexagon DSP | HVX intrinsics | - | - |
 
 **Header directory:** `include/ops/ir/gpu/` (GPU-specific), `include/backend/` (OpenCL)
@@ -371,7 +370,7 @@ void              cml_webgpu_backend_free(CMLWebGPUBackend* backend);
 CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend,
                                            const char* wgsl_source,
                                            const char* entry_point);
-void cml_webgpu_kernel_free(CMLWebGPUKernel* kernel);
+void cml_webgpu_kernel_free(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel);
 
 // Execution
 int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
@@ -565,26 +564,6 @@ int                 cml_opencl_execute_graph(CMLOpenCLIRBackend* backend, CMLGra
 ### Buffer Management
 
 The backend tracks up to 512 GPU buffers (`CML_OCL_MAX_TRACKED_BUFFERS`). Leaf input tensors are cached across graph executions by CPU data pointer, avoiding redundant H2D uploads when the same tensor is reused. Intermediate tensors are pooled and reused within a session.
-
-
-## Adreno Backend
-
-**Header:** `include/ops/ir/gpu/adreno_backend.h`
-**Hardware:** Qualcomm Adreno GPUs (Snapdragon SoCs - Adreno 730, 740, 750, etc.)
-**Target:** Mobile inference on Android devices
-
-Uses OpenCL (or Vulkan) under the hood for Adreno GPU compute. Reports GPU version, global memory size, max allocation size, compute units, and max work group size.
-
-### API
-
-```c
-bool              cml_adreno_available(void);
-CMLAdrenoBackend* cml_adreno_backend_create(void);
-int               cml_adreno_backend_init(CMLAdrenoBackend* backend);
-void              cml_adreno_backend_free(CMLAdrenoBackend* backend);
-int               cml_adreno_execute(CMLAdrenoBackend* backend, CMLGraph_t ir);
-const char*       cml_adreno_device_info(const CMLAdrenoBackend* backend);
-```
 
 
 ## Hexagon Backend

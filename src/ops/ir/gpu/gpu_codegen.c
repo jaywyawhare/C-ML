@@ -1,6 +1,7 @@
 #ifdef CML_HAS_LLVM_BACKEND
 
 #include "ops/ir/gpu/gpu_codegen.h"
+#include "ops/ir/gpu/gpu_match.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/execution.h"
 #include "ops/ir/process_replay.h"
@@ -372,15 +373,16 @@ static GPUTypes gpu_types(LLVMContextRef ctx) {
 
 /**
  * Build an LLVM module for an element-wise unary kernel: void kernel(ptr in, ptr out, i32 n).
- * NULL if `type` is not a supported unary op.
+ * NULL if `type` is not a supported unary op. `param` is ELU's alpha or LeakyReLU's slope.
  * @param ctx (LLVMContextRef)
  * @param type (UOpType)
  * @param fn_name (const char*)
+ * @param param (float)
  * @param cg (CMLGPUCodegen*)
  * @return (LLVMModuleRef)
  */
 static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const char* fn_name,
-                                        CMLGPUCodegen* cg) {
+                                        float param, CMLGPUCodegen* cg) {
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(fn_name, ctx);
 
     GPUTypes t      = gpu_types(ctx);
@@ -490,7 +492,7 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
         break;
     }
     case UOP_ELU: {
-        LLVMValueRef alpha = LLVMConstReal(f32, 1.0);
+        LLVMValueRef alpha = LLVMConstReal(f32, (double)param);
         LLVMValueRef zero  = LLVMConstReal(f32, 0.0);
         LLVMValueRef one_f = LLVMConstReal(f32, 1.0);
         LLVMValueRef cmp   = LLVMBuildFCmp(bld, LLVMRealOGT, val, zero, "gt0");
@@ -601,31 +603,23 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
     }
     case UOP_LEAKY_RELU: {
         LLVMValueRef zero  = LLVMConstReal(f32, 0.0);
-        LLVMValueRef slope = LLVMConstReal(f32, 0.01);
+        LLVMValueRef slope = LLVMConstReal(f32, (double)param);
         LLVMValueRef sx    = LLVMBuildFMul(bld, slope, val, "sx");
         LLVMValueRef cmp   = LLVMBuildFCmp(bld, LLVMRealOGT, val, zero, "gt0");
         result             = LLVMBuildSelect(bld, cmp, val, sx, "leaky");
         break;
     }
     case UOP_HARD_SIGMOID: {
-        LLVMValueRef three       = LLVMConstReal(f32, 3.0);
-        LLVMValueRef six         = LLVMConstReal(f32, 6.0);
-        LLVMValueRef zero        = LLVMConstReal(f32, 0.0);
-        LLVMValueRef one_f       = LLVMConstReal(f32, 1.0);
-        LLVMValueRef xp3         = LLVMBuildFAdd(bld, val, three, "xp3");
-        LLVMValueRef s           = LLVMBuildFDiv(bld, xp3, six, "s");
-        LLVMTypeRef bin_params[] = {f32, f32};
-        LLVMTypeRef bin_ft       = LLVMFunctionType(f32, bin_params, 2, 0);
-        LLVMValueRef maxn        = LLVMGetNamedFunction(mod, "llvm.maxnum.f32");
-        if (!maxn)
-            maxn = LLVMAddFunction(mod, "llvm.maxnum.f32", bin_ft);
-        LLVMValueRef minn = LLVMGetNamedFunction(mod, "llvm.minnum.f32");
-        if (!minn)
-            minn = LLVMAddFunction(mod, "llvm.minnum.f32", bin_ft);
-        LLVMValueRef mx_args[] = {s, zero};
-        LLVMValueRef mx        = LLVMBuildCall2(bld, bin_ft, maxn, mx_args, 2, "mx");
-        LLVMValueRef mn_args[] = {mx, one_f};
-        result                 = LLVMBuildCall2(bld, bin_ft, minn, mn_args, 2, "hsig");
+        LLVMValueRef three = LLVMConstReal(f32, 3.0);
+        LLVMValueRef six   = LLVMConstReal(f32, 6.0);
+        LLVMValueRef zero  = LLVMConstReal(f32, 0.0);
+        LLVMValueRef one_f = LLVMConstReal(f32, 1.0);
+        LLVMValueRef xp3   = LLVMBuildFAdd(bld, val, three, "xp3");
+        LLVMValueRef s     = LLVMBuildFDiv(bld, xp3, six, "s");
+        LLVMValueRef lt    = LLVMBuildFCmp(bld, LLVMRealOLT, s, zero, "lt");
+        LLVMValueRef t1    = LLVMBuildSelect(bld, lt, zero, s, "t1");
+        LLVMValueRef gt    = LLVMBuildFCmp(bld, LLVMRealOGT, t1, one_f, "gt");
+        result             = LLVMBuildSelect(bld, gt, one_f, t1, "hsig");
         break;
     }
     case UOP_HARD_TANH: {
@@ -1558,29 +1552,6 @@ static bool gpu_tensor_ok(const Tensor* t) {
 }
 
 /**
- * True when reading `in` at flat index `gid % in->numel` equals broadcasting it to `out`.
- * @param in Tensor*
- * @param out Tensor*
- * @return bool
- */
-static bool gpu_modulo_broadcast_ok(const Tensor* in, const Tensor* out) {
-    if (!in || in->numel == 0)
-        return false;
-    if (in->numel == out->numel || in->numel == 1)
-        return true;
-    int lead = 0;
-    while (lead < in->ndim && in->shape[lead] == 1)
-        lead++;
-    int rem = in->ndim - lead;
-    if (rem > out->ndim)
-        return false;
-    for (int d = 0; d < rem; d++)
-        if (in->shape[lead + d] != out->shape[out->ndim - rem + d])
-            return false;
-    return true;
-}
-
-/**
  * Check that a node's dtypes, shapes, and params match what the generated GPU kernel computes.
  * @param node struct IRNode*
  * @return bool
@@ -1599,7 +1570,7 @@ static bool gpu_node_supported(struct IRNode* node) {
         if (node->num_inputs < arity)
             return false;
         for (int i = 0; i < arity; i++)
-            if (!gpu_modulo_broadcast_ok(node->inputs[i], out))
+            if (!cml_gpu_modulo_bcast_ok(node->inputs[i], out))
                 return false;
         return true;
     }
@@ -1758,7 +1729,11 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
     if (is_binary_op(type)) {
         mod = gpu_build_binary_op(ctx, type, fn_name, cg);
     } else if (is_unary_op(type)) {
-        mod = gpu_build_unary_op(ctx, type, fn_name, cg);
+        const ClampParams* cp = (const ClampParams*)node->params;
+        float param           = type == UOP_ELU          ? (cp ? cp->min_val : 1.0f)
+                                : type == UOP_LEAKY_RELU ? (cp ? cp->min_val : 0.01f)
+                                                         : 0.0f;
+        mod                   = gpu_build_unary_op(ctx, type, fn_name, param, cg);
     } else if (is_reduction(type)) {
         mod = gpu_build_reduction(ctx, type, fn_name, cg);
     } else if (type == UOP_MATMUL) {
@@ -2051,8 +2026,27 @@ fallback:
 }
 
 /**
- * Execute every unexecuted node of an IR graph on the GPU, falling back to CPU per node
- * on failure.
+ * Execute unexecuted nodes in order through `target` (every node when NULL); -1 at the first node
+ * that fails on both the GPU and its CPU fallback.
+ * @param cg (CMLGPUCodegen*)
+ * @param ir (CMLGraph_t)
+ * @param target (struct IRNode*)
+ * @return (int)
+ */
+static int gpu_execute_through(CMLGPUCodegen* cg, CMLGraph_t ir, struct IRNode* target) {
+    for (struct IRNode* node = ir->head; node; node = node->next) {
+        if (!node->is_executed && gpu_execute_node(cg, node) != 0) {
+            LOG_ERROR("GPU codegen: op %d failed on the GPU and on the CPU", (int)node->type);
+            return -1;
+        }
+        if (node == target)
+            break;
+    }
+    return 0;
+}
+
+/**
+ * Execute every unexecuted node of an IR graph on the GPU, with a CPU fallback per node.
  * @param cg (CMLGPUCodegen*)
  * @param ir (CMLGraph_t)
  * @return (int)
@@ -2060,23 +2054,8 @@ fallback:
 int cml_gpu_execute(CMLGPUCodegen* cg, CMLGraph_t ir) {
     if (!cg || !ir || !cg->initialized)
         return -1;
-
-    LOG_DEBUG("GPU codegen: Executing IR graph");
-
-    struct IRNode* node = ir->head;
-    while (node) {
-        if (!node->is_executed) {
-            if (gpu_execute_node(cg, node) != 0) {
-                LOG_WARNING("GPU codegen: Node execution failed, using CPU fallback");
-                cpu_execute_node(node);
-                node->is_executed = true;
-                if (node->output)
-                    node->output->is_executed = true;
-            }
-        }
-        node = node->next;
-    }
-
+    if (gpu_execute_through(cg, ir, NULL) != 0)
+        return -1;
     ir->is_executed = true;
     return 0;
 }
@@ -2091,24 +2070,7 @@ int cml_gpu_execute(CMLGPUCodegen* cg, CMLGraph_t ir) {
 int cml_gpu_execute_up_to(CMLGPUCodegen* cg, CMLGraph_t ir, struct IRNode* target) {
     if (!cg || !ir || !target || !cg->initialized)
         return -1;
-
-    struct IRNode* node = ir->head;
-    while (node) {
-        if (!node->is_executed) {
-            if (gpu_execute_node(cg, node) != 0) {
-                LOG_WARNING("GPU codegen: Node execution failed, using CPU fallback");
-                cpu_execute_node(node);
-                node->is_executed = true;
-                if (node->output)
-                    node->output->is_executed = true;
-            }
-        }
-        if (node == target)
-            break;
-        node = node->next;
-    }
-
-    return 0;
+    return gpu_execute_through(cg, ir, target);
 }
 
 #endif

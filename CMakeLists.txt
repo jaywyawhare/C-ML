@@ -405,7 +405,6 @@ set(OPS_SOURCES
     src/ops/ir/gpu/nv_driver.c
     src/ops/ir/gpu/nv_qmd.c
     src/ops/ir/gpu/am_driver.c
-    src/ops/ir/gpu/adreno_backend.c
     src/ops/ir/gpu/hexagon_backend.c
     src/ops/ir/gpu/hexagon_sim.c
     src/ops/ir/gpu/amd_profiling.c
@@ -426,6 +425,7 @@ endif()
 list(APPEND OPS_SOURCES src/ops/ir/gpu/webgpu_backend.c)
 list(APPEND OPS_SOURCES src/ops/ir/gpu/lds_tiling.c)
 list(APPEND OPS_SOURCES src/ops/ir/gpu/cstyle.c)
+list(APPEND OPS_SOURCES src/ops/ir/gpu/gpu_match.c)
 list(APPEND OPS_SOURCES src/ops/ir/scope.c)
 
 list(APPEND OPS_SOURCES
@@ -447,7 +447,6 @@ if(LLVM_BACKEND_FOUND)
     list(APPEND OPS_SOURCES
         src/ops/ir/llvm/llvm_backend.c
         src/ops/ir/gpu/gpu_codegen.c
-        src/ops/ir/gpu/amd_llvm.c
     )
 endif()
 

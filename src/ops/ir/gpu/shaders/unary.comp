@@ -8,7 +8,7 @@ void main() {
     if (i >= n) return;
     float x = a[i];
     float r;
-    if      (op == 0u) r = max(x, 0.0);
+    if      (op == 0u) r = x < 0.0 ? 0.0 : x;
     else if (op == 1u) r = -x;
     else if (op == 2u) r = exp(x);
     else if (op == 3u) r = sqrt(x);

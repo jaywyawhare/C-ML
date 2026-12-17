@@ -500,16 +500,6 @@ FILE* cml_am_mock_fopen(const char* path, const char* mode) {
 }
 
 /**
- * Count a completed AQL dispatch for test observation.
- * @return (void)
- */
-void cml_am_mock_complete_dispatch(void) {
-    if (!g_mock_active)
-        return;
-    g_mock.dispatches_seen++;
-}
-
-/**
  * Report the mock KFD/render device nodes as accessible; forward other paths.
  * @param path (const char*)
  * @param mode (int)

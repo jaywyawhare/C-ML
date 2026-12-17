@@ -1,6 +1,7 @@
 #ifdef CML_HAS_LLVM_BACKEND
 
 #include "ops/ir/llvm/llvm_backend.h"
+#include "ops/ir/gpu/gpu_match.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/execution.h"
 #include "ops/ir/process_replay.h"
@@ -285,26 +286,6 @@ static LLVMValueRef bcast_index(LLVMBuilderRef bld, LLVMContextRef ctx, LLVMValu
     if (in_n == 1)
         return LLVMConstInt(i64, 0, 0);
     return LLVMBuildURem(bld, i, LLVMConstInt(i64, (unsigned long long)in_n, 0), "bidx");
-}
-
-/**
- * Return true if indexing the operand by urem of its element count is a correct broadcast.
- * @param in (const Tensor*)
- * @param out (const Tensor*)
- * @return (bool)
- */
-static bool jit_bcast_is_exact(const Tensor* in, const Tensor* out) {
-    if (!in || !out)
-        return false;
-    if (in->numel == out->numel || in->numel == 1)
-        return true;
-    if (in->ndim > out->ndim)
-        return false;
-    for (int k = 1; k <= in->ndim; k++) {
-        if (in->shape[in->ndim - k] != out->shape[out->ndim - k])
-            return false;
-    }
-    return true;
 }
 
 #define INTR1(mod, name, name_len, f32)                                                            \
@@ -1623,7 +1604,7 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
     }
 
     for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
-        if (node->inputs[_i] && !jit_bcast_is_exact(node->inputs[_i], out))
+        if (node->inputs[_i] && !cml_gpu_modulo_bcast_ok(node->inputs[_i], out))
             return JIT_UNHANDLED;
     }
 

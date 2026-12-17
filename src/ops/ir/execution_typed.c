@@ -12,7 +12,6 @@
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
 #include "ops/ir/cpu_lazy_materialize.h"
-#include "backend/backend_buffer.h"
 
 static bool cml_exec_out_dtype_is_role(UOpType t);
 static size_t cml_bcast_index(const Tensor* inp, const Tensor* out, size_t flat_i);

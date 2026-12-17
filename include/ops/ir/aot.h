@@ -10,6 +10,8 @@
 extern "C" {
 #endif
 
+struct Module;
+
 typedef enum {
     AOT_FORMAT_OBJECT,
     AOT_FORMAT_SHARED_LIB,

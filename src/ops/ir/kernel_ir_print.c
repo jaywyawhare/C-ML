@@ -74,6 +74,43 @@ static void ptx_pow(KirText* t, int d, int a, int b, int tmp) {
 }
 
 /**
+ * Print the PTX for exact C fmod by subtracting |b| times falling powers of two from |a|.
+ * @param t (KirText*)
+ * @param d (int)
+ * @param a (int)
+ * @param b (int)
+ * @param tmp (int)
+ * @return (void)
+ */
+static void ptx_fmod(KirText* t, int d, int a, int b, int tmp) {
+    int x = tmp, y = tmp + 1, s = tmp + 2, h = tmp + 3, p = tmp;
+    put(t, "    abs.f32 %%f%d, %%f%d;\n", x, a);
+    put(t, "    abs.f32 %%f%d, %%f%d;\n", y, b);
+    put(t, "    mov.f32 %%f%d, 0f7FC00000;\n", d);
+    put(t, "    setp.lt.f32 %%p%d, %%f%d, 0f7F800000;\n", p, x);
+    put(t, "    @!%%p%d bra FMOD%d_DONE;\n", p, d);
+    put(t, "    setp.gt.f32 %%p%d, %%f%d, 0f00000000;\n", p, y);
+    put(t, "    @!%%p%d bra FMOD%d_DONE;\n", p, d);
+    put(t, "    mov.f32 %%f%d, %%f%d;\n", d, a);
+    put(t, "    setp.lt.f32 %%p%d, %%f%d, %%f%d;\n", p, x, y);
+    put(t, "    @%%p%d bra FMOD%d_DONE;\n", p, d);
+    put(t, "    mov.f32 %%f%d, %%f%d;\nFMOD%d_UP:\n", s, y, d);
+    put(t, "    add.f32 %%f%d, %%f%d, %%f%d;\n", h, s, s);
+    put(t, "    setp.le.f32 %%p%d, %%f%d, %%f%d;\n", p, h, x);
+    put(t, "    @!%%p%d bra FMOD%d_DOWN;\n", p, d);
+    put(t, "    mov.f32 %%f%d, %%f%d;\n", s, h);
+    put(t, "    bra FMOD%d_UP;\nFMOD%d_DOWN:\n", d, d);
+    put(t, "    setp.ge.f32 %%p%d, %%f%d, %%f%d;\n", p, x, s);
+    put(t, "    @%%p%d sub.f32 %%f%d, %%f%d, %%f%d;\n", p, x, x, s);
+    put(t, "    mul.f32 %%f%d, %%f%d, 0f3F000000;\n", s, s);
+    put(t, "    setp.ge.f32 %%p%d, %%f%d, %%f%d;\n", p, s, y);
+    put(t, "    @%%p%d bra FMOD%d_DOWN;\n", p, d);
+    put(t, "    neg.f32 %%f%d, %%f%d;\n", h, x);
+    put(t, "    setp.lt.f32 %%p%d, %%f%d, 0f00000000;\n", p, a);
+    put(t, "    selp.f32 %%f%d, %%f%d, %%f%d, %%p%d;\nFMOD%d_DONE:\n", d, h, x, p, d);
+}
+
+/**
  * Print one instruction as PTX; value i lives in register i of the bank for its type.
  * @param t (KirText*)
  * @param k (const CMLKernelIR*)
@@ -83,13 +120,13 @@ static void ptx_pow(KirText* t, int d, int a, int b, int tmp) {
  */
 static void ptx_inst(KirText* t, const CMLKernelIR* k, int i, int open) {
     static const char* const simple[CML_KIR_OP_COUNT] = {
-        [CML_KIR_UADD] = "add.u32 %r",        [CML_KIR_UMUL] = "mul.lo.u32 %r",
-        [CML_KIR_ULT] = "setp.lt.u32 %p",     [CML_KIR_FADD] = "add.f32 %f",
-        [CML_KIR_FSUB] = "sub.f32 %f",        [CML_KIR_FMUL] = "mul.f32 %f",
-        [CML_KIR_FDIV] = "div.approx.f32 %f", [CML_KIR_FMA] = "fma.rn.f32 %f",
-        [CML_KIR_FLT] = "setp.lt.f32 %p",     [CML_KIR_FLE] = "setp.le.f32 %p",
-        [CML_KIR_FGT] = "setp.gt.f32 %p",     [CML_KIR_FGE] = "setp.ge.f32 %p",
-        [CML_KIR_FEQ] = "setp.eq.f32 %p",     [CML_KIR_FNE] = "setp.neu.f32 %p",
+        [CML_KIR_UADD] = "add.u32 %r",    [CML_KIR_UMUL] = "mul.lo.u32 %r",
+        [CML_KIR_ULT] = "setp.lt.u32 %p", [CML_KIR_FADD] = "add.f32 %f",
+        [CML_KIR_FSUB] = "sub.f32 %f",    [CML_KIR_FMUL] = "mul.f32 %f",
+        [CML_KIR_FDIV] = "div.rn.f32 %f", [CML_KIR_FMA] = "fma.rn.f32 %f",
+        [CML_KIR_FLT] = "setp.lt.f32 %p", [CML_KIR_FLE] = "setp.le.f32 %p",
+        [CML_KIR_FGT] = "setp.gt.f32 %p", [CML_KIR_FGE] = "setp.ge.f32 %p",
+        [CML_KIR_FEQ] = "setp.eq.f32 %p", [CML_KIR_FNE] = "setp.neu.f32 %p",
         [CML_KIR_OR] = "or.pred %p",
     };
     static const char bank[] = {[CML_KIR_U32] = 'r', [CML_KIR_F32] = 'f', [CML_KIR_BOOL] = 'p'};
@@ -126,10 +163,7 @@ static void ptx_inst(KirText* t, const CMLKernelIR* k, int i, int open) {
         put(t, "    mov.u32 %%r%d, %%tid.%c;\n", i, in->imm.u ? 'y' : 'x');
         break;
     case CML_KIR_FMOD:
-        put(t, "    div.rn.f32 %%f%d, %%f%d, %%f%d;\n", i, s[0], s[1]);
-        put(t, "    cvt.rzi.f32.f32 %%f%d, %%f%d;\n", i, i);
-        put(t, "    neg.f32 %%f%d, %%f%d;\n", i, i);
-        put(t, "    fma.rn.f32 %%f%d, %%f%d, %%f%d, %%f%d;\n", i, i, s[1], s[0]);
+        ptx_fmod(t, i, s[0], s[1], tmp);
         break;
     case CML_KIR_FLOORDIV:
         put(t, "    div.rn.f32 %%f%d, %%f%d, %%f%d;\n", i, s[0], s[1]);

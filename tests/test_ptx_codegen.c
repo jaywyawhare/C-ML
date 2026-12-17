@@ -132,7 +132,7 @@ static void test_unary_sqrt(void) {
     CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
     char* ptx         = cml_ptx_gen_unary(cg, UOP_SQRT, "kernel_sqrt");
     ASSERT_NOT_NULL(ptx);
-    ASSERT_CONTAINS(ptx, "sqrt.approx.f32");
+    ASSERT_CONTAINS(ptx, "sqrt.rn.f32");
     cml_free(ptx);
     cml_ptx_codegen_destroy(cg);
     PASS();
@@ -179,7 +179,7 @@ static void test_unary_sigmoid(void) {
     assert_ptx_common(ptx, "kernel_sigmoid");
     ASSERT_CONTAINS(ptx, "neg.f32");
     ASSERT_CONTAINS(ptx, "ex2.approx.f32");
-    ASSERT_CONTAINS(ptx, "rcp.approx.f32");
+    ASSERT_CONTAINS(ptx, "rcp.rn.f32");
     cml_free(ptx);
     cml_ptx_codegen_destroy(cg);
     PASS();
@@ -191,7 +191,7 @@ static void test_unary_tanh(void) {
     char* ptx         = cml_ptx_gen_unary(cg, UOP_TANH, "kernel_tanh");
     ASSERT_NOT_NULL(ptx);
     ASSERT_CONTAINS(ptx, "ex2.approx.f32");
-    ASSERT_CONTAINS(ptx, "rcp.approx.f32");
+    ASSERT_CONTAINS(ptx, "rcp.rn.f32");
     ASSERT_CONTAINS(ptx, "sub.f32");
     cml_free(ptx);
     cml_ptx_codegen_destroy(cg);
@@ -259,14 +259,13 @@ static void test_binary_pow(void) {
 }
 
 static void test_binary_mod(void) {
-    TEST(binary_mod_div_rn);
+    TEST(binary_mod_exact);
     CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
     char* ptx         = cml_ptx_gen_binary(cg, UOP_MOD, "kernel_mod");
     ASSERT_NOT_NULL(ptx);
-    ASSERT_CONTAINS(ptx, "div.rn.f32");
-    ASSERT_CONTAINS(ptx, "cvt.rzi.f32.f32");
-    if (strstr(ptx, "div.approx.f32")) {
-        FAIL("MOD still uses div.approx");
+    ASSERT_CONTAINS(ptx, "sub.f32");
+    if (strstr(ptx, "div.")) {
+        FAIL("MOD still rounds a quotient");
         cml_free(ptx);
         cml_ptx_codegen_destroy(cg);
         return;
@@ -443,15 +442,15 @@ static void test_new_unary_ops(void) {
         const char* name;
         const char* sig;
     } cases[] = {
-        {UOP_TAN, "ptx_tan", "div.approx.f32"},
+        {UOP_TAN, "ptx_tan", "div.rn.f32"},
         {UOP_GELU, "ptx_gelu", "ex2.approx.f32"},
-        {UOP_QUICK_GELU, "ptx_quick_gelu", "rcp.approx.f32"},
+        {UOP_QUICK_GELU, "ptx_quick_gelu", "rcp.rn.f32"},
         {UOP_LEAKY_RELU, "ptx_leaky_relu", "selp.f32"},
-        {UOP_HARD_SIGMOID, "ptx_hard_sigmoid", "min.f32"},
+        {UOP_HARD_SIGMOID, "ptx_hard_sigmoid", "selp.f32"},
         {UOP_HARD_TANH, "ptx_hard_tanh", "selp.f32"},
         {UOP_RELU6, "ptx_relu6", "selp.f32"},
         {UOP_SQUARE, "ptx_square", "mul.f32"},
-        {UOP_RSQRT, "ptx_rsqrt", "rsqrt.approx.f32"},
+        {UOP_RSQRT, "ptx_rsqrt", "sqrt.rn.f32"},
         {UOP_EXP2, "ptx_exp2", "ex2.approx.f32"},
         {UOP_LOG2, "ptx_log2", "lg2.approx.f32"},
         {UOP_SIGN, "ptx_sign", "selp.f32"},

@@ -95,6 +95,40 @@ static void test_wgsl_generate_exp(void) {
     printf(" PASS\n");
 }
 
+/**
+ * ELU bakes its alpha, hardswish keeps NaN, and mod uses the exact fmod helper.
+ * @return (void)
+ */
+static void test_wgsl_semantics(void) {
+    printf("  test_wgsl_semantics...");
+    struct IRNode node;
+    ClampParams cp = {.min_val = 0.5f};
+
+    memset(&node, 0, sizeof(node));
+    node.type   = UOP_ELU;
+    node.params = &cp;
+    char* wgsl  = cml_wgsl_generate(&node);
+    REQUIRE(wgsl != NULL);
+    REQUIRE(strstr(wgsl, "bitcast<f32>(0x3F000000u)") != NULL);
+    cml_free(wgsl);
+
+    memset(&node, 0, sizeof(node));
+    node.type = UOP_HARDSWISH;
+    wgsl      = cml_wgsl_generate(&node);
+    REQUIRE(wgsl != NULL);
+    REQUIRE(strstr(wgsl, "select(x * (x + 3.0) / 6.0, 0.0, x <= -3.0)") != NULL);
+    cml_free(wgsl);
+
+    memset(&node, 0, sizeof(node));
+    node.type = UOP_MOD;
+    wgsl      = cml_wgsl_generate(&node);
+    REQUIRE(wgsl != NULL);
+    REQUIRE(strstr(wgsl, "result[idx] = cml_fmod(a[idx], b[idx]);") != NULL);
+    cml_free(wgsl);
+
+    printf(" PASS\n");
+}
+
 static void test_webgpu_availability(void) {
     printf("  test_webgpu_availability...");
     bool available = cml_webgpu_available();
@@ -135,6 +169,7 @@ int main(void) {
     test_wgsl_is_not_c();
     test_wgsl_generate_mul();
     test_wgsl_generate_exp();
+    test_wgsl_semantics();
     test_webgpu_availability();
 
 #ifdef CML_HAS_WEBGPU

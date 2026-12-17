@@ -65,7 +65,7 @@ void cml_webgpu_backend_free(CMLWebGPUBackend* backend);
 
 CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* wgsl_source,
                                          const char* entry_point);
-void cml_webgpu_kernel_free(CMLWebGPUKernel* kernel);
+void cml_webgpu_kernel_free(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel);
 
 int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
                              size_t workgroup_count[3], void** buffers, size_t* buffer_sizes,

@@ -148,6 +148,8 @@ static bool ptx_is_unary_op(UOpType t) {
     case UOP_EXP2:
     case UOP_LOG2:
     case UOP_SIGN:
+    case UOP_ROUND:
+    case UOP_LOG10:
         return true;
     default:
         return false;
@@ -268,8 +270,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    mul.f32 %%f1, %%f1, 0f3F317218;\n\n");
         break;
     case UOP_SQRT:
-        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    sqrt.approx.f32 %%f1, %%f0;\n\n");
+        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    sqrt.rn.f32 %%f1, %%f0;\n\n");
         break;
     case UOP_ABS:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    abs.f32 %%f1, %%f0;\n\n");
@@ -286,7 +287,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    sin.approx.f32 %%f2, %%f0;\n"
                         "    cos.approx.f32 %%f3, %%f0;\n"
-                        "    div.approx.f32 %%f1, %%f2, %%f3;\n\n");
+                        "    div.rn.f32 %%f1, %%f2, %%f3;\n\n");
         break;
     case UOP_SIGMOID:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
@@ -294,7 +295,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    mul.f32 %%f1, %%f1, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f1, %%f1;\n"
                         "    add.f32 %%f1, %%f1, 0f3F800000;\n"
-                        "    rcp.approx.f32 %%f1, %%f1;\n\n");
+                        "    rcp.rn.f32 %%f1, %%f1;\n\n");
         break;
     case UOP_TANH:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
@@ -303,13 +304,12 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    mul.f32 %%f1, %%f1, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f1, %%f1;\n"
                         "    add.f32 %%f1, %%f1, 0f3F800000;\n"
-                        "    rcp.approx.f32 %%f1, %%f1;\n"
+                        "    rcp.rn.f32 %%f1, %%f1;\n"
                         "    add.f32 %%f1, %%f1, %%f1;\n"
                         "    sub.f32 %%f1, %%f1, 0f3F800000;\n\n");
         break;
     case UOP_RECIP:
-        pos +=
-            snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    rcp.approx.f32 %%f1, %%f0;\n\n");
+        pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos), "    rcp.rn.f32 %%f1, %%f0;\n\n");
         break;
     case UOP_FLOOR:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
@@ -345,7 +345,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    mul.f32 %%f2, %%f2, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f2, %%f2;\n"
                         "    add.f32 %%f2, %%f2, 0f3F800000;\n"
-                        "    rcp.approx.f32 %%f2, %%f2;\n"
+                        "    rcp.rn.f32 %%f2, %%f2;\n"
                         "    mul.f32 %%f1, %%f0, %%f2;\n\n");
         break;
     case UOP_MISH:
@@ -363,7 +363,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    mul.f32 %%f3, %%f3, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f3, %%f3;\n"
                         "    add.f32 %%f3, %%f3, 0f3F800000;\n"
-                        "    rcp.approx.f32 %%f3, %%f3;\n"
+                        "    rcp.rn.f32 %%f3, %%f3;\n"
                         "    add.f32 %%f3, %%f3, %%f3;\n"
                         "    sub.f32 %%f3, %%f3, 0f3F800000;\n"
                         "    mul.f32 %%f1, %%f0, %%f3;\n\n");
@@ -385,7 +385,8 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
         break;
     case UOP_RSQRT:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
-                        "    rsqrt.approx.f32 %%f1, %%f0;\n\n");
+                        "    sqrt.rn.f32 %%f1, %%f0;\n"
+                        "    rcp.rn.f32 %%f1, %%f1;\n\n");
         break;
     case UOP_EXP2:
         pos +=
@@ -430,9 +431,11 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
 
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    add.f32 %%f1, %%f0, 0f40400000;\n"
-                        "    mul.f32 %%f1, %%f1, 0f3E2AAAAB;\n"
-                        "    max.f32 %%f1, %%f1, 0f00000000;\n"
-                        "    min.f32 %%f1, %%f1, 0f3F800000;\n\n");
+                        "    div.rn.f32 %%f1, %%f1, 0f40C00000;\n"
+                        "    setp.lt.f32 %%p1, %%f1, 0f00000000;\n"
+                        "    setp.gt.f32 %%p2, %%f1, 0f3F800000;\n"
+                        "    selp.f32 %%f1, 0f00000000, %%f1, %%p1;\n"
+                        "    selp.f32 %%f1, 0f3F800000, %%f1, %%p2;\n\n");
         break;
     case UOP_QUICK_GELU:
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
@@ -441,7 +444,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    mul.f32 %%f2, %%f2, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f2, %%f2;\n"
                         "    add.f32 %%f2, %%f2, 0f3F800000;\n"
-                        "    rcp.approx.f32 %%f2, %%f2;\n"
+                        "    rcp.rn.f32 %%f2, %%f2;\n"
                         "    mul.f32 %%f1, %%f0, %%f2;\n\n",
                         hex_qgelu_k);
         break;
@@ -458,7 +461,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    mul.f32 %%f3, %%f3, 0f3FB8AA3B;\n"
                         "    ex2.approx.f32 %%f3, %%f3;\n"
                         "    add.f32 %%f3, %%f3, 0f3F800000;\n"
-                        "    rcp.approx.f32 %%f3, %%f3;\n"
+                        "    rcp.rn.f32 %%f3, %%f3;\n"
                         "    add.f32 %%f3, %%f3, %%f3;\n"
                         "    sub.f32 %%f3, %%f3, 0f3F800000;\n"
                         "    add.f32 %%f3, %%f3, 0f3F800000;\n"
@@ -499,7 +502,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    mul.f32 %%f2, %%f0, %%f0;\n"
                         "    add.f32 %%f2, %%f2, 0f3F800000;\n"
-                        "    sqrt.approx.f32 %%f2, %%f2;\n"
+                        "    sqrt.rn.f32 %%f2, %%f2;\n"
                         "    add.f32 %%f2, %%f2, %%f0;\n"
                         "    lg2.approx.f32 %%f2, %%f2;\n"
                         "    mul.f32 %%f1, %%f2, 0f3F317218;\n\n");
@@ -508,7 +511,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
         pos += snprintf(ptx + pos, (size_t)(PTX_BUF_SIZE - pos),
                         "    mul.f32 %%f2, %%f0, %%f0;\n"
                         "    sub.f32 %%f2, %%f2, 0f3F800000;\n"
-                        "    sqrt.approx.f32 %%f2, %%f2;\n"
+                        "    sqrt.rn.f32 %%f2, %%f2;\n"
                         "    add.f32 %%f2, %%f2, %%f0;\n"
                         "    lg2.approx.f32 %%f2, %%f2;\n"
                         "    mul.f32 %%f1, %%f2, 0f3F317218;\n\n");
@@ -518,7 +521,7 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name) 
                         "    add.f32 %%f2, %%f0, 0f3F800000;\n"
                         "    mov.f32 %%f3, 0f3F800000;\n"
                         "    sub.f32 %%f3, %%f3, %%f0;\n"
-                        "    rcp.approx.f32 %%f3, %%f3;\n"
+                        "    rcp.rn.f32 %%f3, %%f3;\n"
                         "    mul.f32 %%f2, %%f2, %%f3;\n"
                         "    lg2.approx.f32 %%f2, %%f2;\n"
                         "    mul.f32 %%f1, %%f2, 0f3EB17218;\n\n");

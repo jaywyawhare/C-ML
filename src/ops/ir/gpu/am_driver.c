@@ -2527,8 +2527,8 @@ int cml_am_execute_graph(CMLAMDriver* drv, CMLGraph_t ir) {
                             out_ptr[i] = a[i] / (1.0f + expf(-a[i]));
                             break;
                         case UOP_RELU6: {
-                            float v    = a[i] > 0 ? a[i] : 0;
-                            out_ptr[i] = v < 6.0f ? v : 6.0f;
+                            float v    = a[i] < 0 ? 0 : a[i];
+                            out_ptr[i] = v > 6.0f ? 6.0f : v;
                             break;
                         }
                         default:
@@ -2585,7 +2585,10 @@ int cml_am_execute_graph(CMLAMDriver* drv, CMLGraph_t ir) {
 
         if (!gpu_ok) {
             LOG_DEBUG("AM driver: CPU fallback for op %d", (int)node->type);
-            cpu_execute_node(node);
+            if (cpu_execute_node(node) != 0) {
+                LOG_ERROR("AM driver: CPU fallback failed for op %d", (int)node->type);
+                return -1;
+            }
         }
 
         node->is_executed = true;

@@ -24,8 +24,6 @@ typedef struct CMLNVMockGPU {
     int num_allocs;
     int alloc_capacity;
 
-    volatile uint32_t* last_semaphore;
-    uint32_t last_semaphore_value;
     bool auto_complete;
 } CMLNVMockGPU;
 
@@ -33,8 +31,6 @@ void cml_nv_mock_init(CMLNVMockGPU* config);
 void cml_nv_mock_shutdown(void);
 
 CMLNVMockGPU* cml_nv_mock_get(void);
-
-void cml_nv_mock_complete_kernel(void);
 
 int cml_nv_mock_open(const char* path, int flags, ...);
 int cml_nv_mock_close(int fd);

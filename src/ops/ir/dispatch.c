@@ -709,20 +709,6 @@ static int dispatch_execute_on_impl(CMLDispatchContext* ctx, CMLBackendType back
 
     case CML_BACKEND_CUDA:
     case CML_BACKEND_ROCM: {
-#ifdef CML_HAS_LLVM_BACKEND
-        CMLGPUCodegen** cg_ptr = (backend == CML_BACKEND_CUDA) ? &g_gpu_cuda : &g_gpu_rocm;
-        if (!*cg_ptr) {
-            GPUTarget tgt = (backend == CML_BACKEND_CUDA) ? GPU_TARGET_CUDA : GPU_TARGET_ROCM;
-            *cg_ptr       = cml_gpu_codegen_create(tgt, ctx->backend_contexts[backend]);
-        }
-        if (*cg_ptr) {
-            int r = cml_gpu_execute(*cg_ptr, ir);
-            if (r == 0) {
-                ctx->executions_total++;
-                return 0;
-            }
-        }
-#endif
         if (backend == CML_BACKEND_CUDA && g_cuda_backend && g_cuda_backend->initialized) {
             if (!g_ptx_cg) {
                 int sm = g_cuda_backend->compute_capability_major * 10 +
@@ -738,6 +724,20 @@ static int dispatch_execute_on_impl(CMLDispatchContext* ctx, CMLBackendType back
             }
             LOG_DEBUG("PTX string codegen: graph execution unavailable");
         }
+#ifdef CML_HAS_LLVM_BACKEND
+        CMLGPUCodegen** cg_ptr = (backend == CML_BACKEND_CUDA) ? &g_gpu_cuda : &g_gpu_rocm;
+        if (!*cg_ptr) {
+            GPUTarget tgt = (backend == CML_BACKEND_CUDA) ? GPU_TARGET_CUDA : GPU_TARGET_ROCM;
+            *cg_ptr       = cml_gpu_codegen_create(tgt, ctx->backend_contexts[backend]);
+        }
+        if (*cg_ptr) {
+            int r = cml_gpu_execute(*cg_ptr, ir);
+            if (r == 0) {
+                ctx->executions_total++;
+                return 0;
+            }
+        }
+#endif
         LOG_DEBUG("GPU backend %s: no codegen path available", backend_names[backend]);
         return -1;
     }
