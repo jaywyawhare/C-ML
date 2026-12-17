@@ -8,11 +8,6 @@
 extern "C" {
 #endif
 
-typedef enum {
-    OPTIM_DECAY_SUBTRACT,
-    OPTIM_DECAY_SCALE,
-} OptimDecayForm;
-
 /**
  * @brief Adam bias correction 1 - beta^step.
  * @param beta (float)
@@ -97,7 +92,8 @@ static inline float optim_adam_update(float p, float g, float* m, float* v, floa
 }
 
 /**
- * @brief AdamW direction lr * mhat / (sqrt(vhat) + eps) for one element, updating its moments.
+ * @brief AdamW direction lr * mhat / (sqrt(vhat) + eps) for one element, updating its moments;
+ * with vmax (AMSGrad) vhat comes from the running max of the raw second moment.
  * @param g (float)
  * @param m (float*)
  * @param v (float*)
@@ -113,13 +109,12 @@ static inline float optim_adam_update(float p, float g, float* m, float* v, floa
 static inline float optim_adamw_delta(float g, float* m, float* v, float* vmax, float b1, float b2,
                                       float eps, float lr, float bc1, float bc2) {
     optim_adam_moments(m, v, g, b1, b2);
-    float mhat = *m / bc1;
-    float vhat = *v / bc2;
+    float vraw = *v;
     if (vmax) {
-        *vmax = fmaxf(*vmax, vhat);
-        vhat  = *vmax;
+        *vmax = isnan(*v) ? *v : fmaxf(*vmax, *v);
+        vraw  = *vmax;
     }
-    return lr * mhat / (sqrtf(vhat) + eps);
+    return lr * (*m / bc1) / (sqrtf(vraw / bc2) + eps);
 }
 
 /**
@@ -128,14 +123,10 @@ static inline float optim_adamw_delta(float g, float* m, float* v, float* vmax, 
  * @param delta (float)
  * @param lr (float)
  * @param wd (float)
- * @param form (OptimDecayForm)
  * @return (float)
  */
-static inline float optim_adamw_apply(float p, float delta, float lr, float wd,
-                                      OptimDecayForm form) {
-    if (form == OPTIM_DECAY_SCALE)
-        return wd != 0.0f ? p * (1.0f - lr * wd) - delta : p - delta;
-    if (wd > 0.0f)
+static inline float optim_adamw_apply(float p, float delta, float lr, float wd) {
+    if (wd != 0.0f)
         p -= lr * wd * p;
     return p - delta;
 }

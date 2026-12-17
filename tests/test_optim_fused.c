@@ -28,7 +28,8 @@ static void ref_adamw(float* p, float* m, float* v, const float* g, int n, float
         float mh   = m[i] / bc1;
         float vh   = v[i] / bc2;
         float delt = lr * mh / (sqrtf(vh) + eps);
-        p[i]       = p[i] * (1.0f - lr * wd) - delt;
+        p[i] -= lr * wd * p[i];
+        p[i] -= delt;
     }
 }
 

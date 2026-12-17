@@ -48,6 +48,7 @@ typedef struct Optimizer {
 
     float grad_clip_norm;
     bool amsgrad;
+    bool nesterov;
 
     int lr_scheduler_step_size;
     float lr_scheduler_gamma;

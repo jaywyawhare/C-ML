@@ -48,6 +48,7 @@ int optimizer_init(Optimizer* optimizer, const char* name, StepFn step, ZeroGrad
     optimizer->param_groups_capacity  = 0;
     optimizer->grad_clip_norm         = 0.0f;
     optimizer->amsgrad                = false;
+    optimizer->nesterov               = false;
     optimizer->lr_scheduler_step_size = 0;
     optimizer->lr_scheduler_gamma     = 1.0f;
     optimizer->training_metrics       = NULL;
@@ -153,8 +154,8 @@ static float* optim_param_buffers(ParameterGroup* group, int i, float** grad_dat
  */
 static bool optim_host_ready(const Tensor* param, const Tensor* grad) {
     return grad && grad->data && param->data && param->dtype == DTYPE_FLOAT32 &&
-           grad->dtype == DTYPE_FLOAT32 && param->device == DEVICE_CPU &&
-           grad->device == DEVICE_CPU;
+           grad->dtype == DTYPE_FLOAT32 && device_is_host(param->device) &&
+           device_is_host(grad->device);
 }
 
 /**
@@ -222,7 +223,7 @@ static void adamw_param(const Optimizer* optimizer, const ParameterGroup* group,
     for (size_t j = 0; j < n; j++) {
         float d = optim_adamw_delta(g[j], &m[j], &v[j], vmax ? &vmax[j] : NULL, b1, b2, eps, lr,
                                     bc1, bc2);
-        p[j]    = optim_adamw_apply(p[j], d, lr, wd, OPTIM_DECAY_SUBTRACT);
+        p[j]    = optim_adamw_apply(p[j], d, lr, wd);
     }
 }
 
@@ -569,7 +570,7 @@ static void muon_param(const Optimizer* optimizer, const ParameterGroup* group,
     if (!upd)
         return;
     float lr = group->lr, wd = group->weight_decay, momentum = group->momentum;
-    bool nesterov = optimizer->amsgrad;
+    bool nesterov = optimizer->nesterov;
 
     for (size_t j = 0; j < n; j++) {
         buf[j] = momentum * buf[j] + g[j];
@@ -617,8 +618,9 @@ static const OptimAlgo* optim_algo(const char* name) {
 }
 
 /**
- * Per-parameter state of `group`, zero-allocated on first use; NULL when the algorithm keeps
- * no state for this group (momentum off) or allocation failed.
+ * Per-parameter state of `group`, zero-allocated on first use (the AMSGrad max slot also once
+ * amsgrad is turned on later); NULL when the algorithm keeps no state for this group (momentum
+ * off) or allocation failed.
  * @param optimizer (Optimizer*)
  * @param group (ParameterGroup*)
  * @return (OptimizerParamState**)
@@ -627,30 +629,37 @@ static OptimizerParamState** optim_group_state(Optimizer* optimizer, ParameterGr
     const OptimAlgo* algo = optim_algo(optimizer->name);
     if (!algo || (algo->momentum_state && group->momentum <= 0.0f))
         return NULL;
-    if (group->state)
-        return group->state;
 
-    OptimizerParamState** states =
-        cml_calloc((size_t)group->num_parameters, sizeof(OptimizerParamState*));
-    if (!states) {
-        LOG_ERROR("Failed to allocate %s state", algo->name);
-        return NULL;
+    if (!group->state) {
+        OptimizerParamState** states =
+            cml_calloc((size_t)group->num_parameters, sizeof(OptimizerParamState*));
+        if (!states) {
+            LOG_ERROR("Failed to allocate %s state", algo->name);
+            return NULL;
+        }
+        for (int i = 0; i < group->num_parameters; i++) {
+            Parameter* param = group->parameters[i];
+            if (!param || !param->tensor)
+                continue;
+            OptimizerParamState* s = cml_calloc(1, sizeof(OptimizerParamState));
+            if (!s)
+                continue;
+            for (int k = 0; k < algo->ninit; k++)
+                s->buf[k] = optim_zeros_like(param->tensor);
+            states[i] = s;
+        }
+        group->state = states;
     }
-    for (int i = 0; i < group->num_parameters; i++) {
-        Parameter* param = group->parameters[i];
-        if (!param || !param->tensor)
-            continue;
-        OptimizerParamState* s = cml_calloc(1, sizeof(OptimizerParamState));
-        if (!s)
-            continue;
-        for (int k = 0; k < algo->ninit; k++)
-            s->buf[k] = optim_zeros_like(param->tensor);
-        if (algo->nslots == OPTIM_STATE_MAX_TENSORS && optimizer->amsgrad)
-            s->buf[OPTIM_STATE_MAX_TENSORS - 1] = optim_zeros_like(param->tensor);
-        states[i] = s;
+
+    if (algo->nslots == OPTIM_STATE_MAX_TENSORS && optimizer->amsgrad) {
+        for (int i = 0; i < group->num_parameters; i++) {
+            OptimizerParamState* s = group->state[i];
+            Parameter* param       = group->parameters[i];
+            if (s && !s->buf[OPTIM_STATE_MAX_TENSORS - 1] && param && param->tensor)
+                s->buf[OPTIM_STATE_MAX_TENSORS - 1] = optim_zeros_like(param->tensor);
+        }
     }
-    group->state = states;
-    return states;
+    return group->state;
 }
 
 /**
@@ -1087,31 +1096,31 @@ void optimizer_set_grad_clip_norm(Optimizer* optimizer, float norm) {
  * @return (float)
  */
 float optimizer_clip_grad_norm(const ParameterGroup* groups, int num_groups, float max_norm) {
-    float sumsq = 0.0f;
+    double sumsq = 0.0;
     for (int g = 0; g < num_groups; g++)
         for (int i = 0; i < groups[g].num_parameters; i++) {
             Parameter* p   = groups[g].parameters[i];
             Tensor* grad   = p && p->tensor ? tensor_get_grad(p->tensor) : NULL;
             const void* gd = grad ? tensor_data_ptr(grad) : NULL;
             for (size_t j = 0; gd && j < grad->numel; j++) {
-                float v = (float)cml_load_f64(gd, j, grad->dtype);
+                double v = cml_load_f64(gd, j, grad->dtype);
                 sumsq += v * v;
             }
         }
-    float norm = sqrtf(sumsq);
-    if (max_norm <= 0.0f || norm <= max_norm)
-        return norm;
+    double norm = sqrt(sumsq);
+    if (max_norm <= 0.0f || norm <= (double)max_norm)
+        return (float)norm;
 
-    float scale = max_norm / (norm + 1e-6f);
+    double scale = (double)max_norm / (norm + 1e-6);
     for (int g = 0; g < num_groups; g++)
         for (int i = 0; i < groups[g].num_parameters; i++) {
             Parameter* p = groups[g].parameters[i];
             Tensor* grad = p && p->tensor ? tensor_get_grad(p->tensor) : NULL;
             void* gd     = grad ? tensor_data_ptr(grad) : NULL;
             for (size_t j = 0; gd && j < grad->numel; j++)
-                cml_store_f64(gd, j, grad->dtype, (float)cml_load_f64(gd, j, grad->dtype) * scale);
+                cml_store_f64(gd, j, grad->dtype, cml_load_f64(gd, j, grad->dtype) * scale);
         }
-    return norm;
+    return (float)norm;
 }
 
 /**
@@ -1707,7 +1716,7 @@ Optimizer* optim_lars(Parameter** parameters, int num_parameters, float lr, floa
 }
 
 /**
- * Create a Muon optimizer; momentum defaults to 0.95 and `nesterov` is stored in amsgrad.
+ * Create a Muon optimizer; momentum defaults to 0.95.
  * @param parameters (Parameter**)
  * @param num_parameters (int)
  * @param lr (float)
@@ -1724,7 +1733,7 @@ Optimizer* optim_muon(Parameter** parameters, int num_parameters, float lr, floa
     if (group)
         group->momentum = momentum > 0.0f ? momentum : 0.95f;
     if (optimizer)
-        optimizer->amsgrad = nesterov;
+        optimizer->nesterov = nesterov;
     return optimizer;
 }
 

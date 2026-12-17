@@ -21,7 +21,8 @@ struct CMLFusedAdam {
 };
 
 /**
- * @brief Build a fused Adam over the given parameters with contiguous moments.
+ * @brief Build a fused AdamW (decoupled weight decay) over the given parameters with contiguous
+ * moments.
  * @param params (Parameter**)
  * @param n (int)
  * @param lr (float)
@@ -71,7 +72,7 @@ CMLFusedAdam* cml_fused_adam_create(Parameter** params, int n, float lr, float b
 }
 
 /**
- * @brief Run one fused Adam step: realize every gradient, then one pass over the flat moments.
+ * @brief Run one fused AdamW step: realize every gradient, then one pass over the flat moments.
  * @param opt (CMLFusedAdam*)
  * @return (int)
  */
@@ -102,7 +103,7 @@ int cml_fused_adam_step(CMLFusedAdam* opt) {
         for (size_t j = 0; j < slot->n; j++) {
             float d = optim_adamw_delta(slot->grad[j], &m[j], &v[j], NULL, hp->beta1, hp->beta2,
                                         hp->epsilon, hp->lr, bc1, bc2);
-            p[j]    = optim_adamw_apply(p[j], d, hp->lr, hp->weight_decay, OPTIM_DECAY_SCALE);
+            p[j]    = optim_adamw_apply(p[j], d, hp->lr, hp->weight_decay);
         }
         slot->param->is_executed = true;
     }
