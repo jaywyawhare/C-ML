@@ -30,18 +30,6 @@ static size_t cml_alloc_size_aligned(size_t size, size_t alignment) {
 static _Thread_local CMLGraphCache* g_graph_cache = NULL;
 
 /**
- * Fold @p val into an FNV-style running hash.
- * @param h (uint64_t)
- * @param val (uint64_t)
- * @return (uint64_t)
- */
-static uint64_t hash_combine(uint64_t h, uint64_t val) {
-    h ^= val;
-    h *= CML_FNV_PRIME;
-    return h;
-}
-
-/**
  * Allocate a graph execution-plan cache holding up to @p max_entries plans.
  * @param max_entries (size_t)
  * @return (CMLGraphCache*)

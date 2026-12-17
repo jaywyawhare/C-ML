@@ -64,13 +64,14 @@ void cml_tinyjit_free(CMLTinyJit* jit) {
 }
 
 /**
- * Execute the live graph by a plain head->next walk of the per-node CPU kernels.
+ * Execute the live graph's op nodes by a plain head->next walk of the per-node CPU kernels; leaves
+ * keep their (possibly user-updated) data.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
 static int cml_tinyjit_plain_walk(CMLGraph_t ir) {
     for (struct IRNode* node = ir->head; node; node = node->next) {
-        if (!node->output)
+        if (!node->output || node->num_inputs <= 0)
             continue;
         if (cpu_execute_node(node) != 0)
             return -1;
@@ -107,7 +108,7 @@ static bool cml_tinyjit_verify(CMLGraph_t ir) {
     for (struct IRNode* nd = ir->head; nd; nd = nd->next, idx++) {
         Tensor* o   = nd->output;
         sv[idx].out = o;
-        if (!o || !o->data || o->numel == 0)
+        if (!o || !o->data || o->numel == 0 || nd->num_inputs <= 0)
             continue;
         size_t bytes  = o->numel * cml_dtype_size(o->dtype);
         void* scratch = cml_buffer_cache_alloc(bytes);
@@ -207,9 +208,10 @@ static CMLJitEntry* cml_tinyjit_insert(CMLTinyJit* jit, uint64_t hash, const int
 }
 
 /**
- * Execute a graph through the JIT: replay a shape verified bit-exact by a plain node walk,
- * otherwise execute normally and verify the shape for later replay. Entries are never removed, so
- * linear probing needs no tombstones.
+ * Execute a graph through the JIT: pin it and reset executed flags so every call recomputes from
+ * current inputs, then replay a shape verified bit-exact by a plain node walk, otherwise execute
+ * normally and verify the shape for later replay. Entries are never removed, so linear probing
+ * needs no tombstones.
  * @param jit (CMLTinyJit*)
  * @param ir (CMLGraph_t)
  * @return (int)
@@ -217,6 +219,7 @@ static CMLJitEntry* cml_tinyjit_insert(CMLTinyJit* jit, uint64_t hash, const int
 int cml_tinyjit_execute(CMLTinyJit* jit, CMLGraph_t ir) {
     if (!jit || !ir)
         return -1;
+    cml_ir_clear_executed(ir);
     uint64_t hash = cml_ir_graph_hash(ir);
     int sig[32];
     int sig_len = 0;
@@ -234,6 +237,12 @@ int cml_tinyjit_execute(CMLTinyJit* jit, CMLGraph_t ir) {
     if (rc != 0)
         return rc;
     jit->misses++;
+    uint64_t run_hash = cml_ir_graph_hash(ir);
+    if (run_hash != hash) {
+        hash = run_hash;
+        compute_shape_sig(ir, sig, &sig_len, 32);
+        e = cml_tinyjit_find(jit, hash, sig, sig_len);
+    }
     if (!e)
         e = cml_tinyjit_insert(jit, hash, sig, sig_len);
     if (e && e->replay_state == 0)

@@ -122,7 +122,12 @@ void cml_process_replay_record(const char* kernel_name, const char* source, size
     name[n] = '\0';
 
     char path[4224];
-    snprintf(path, sizeof(path), "%s/%s%s", g_output_dir, name, KERNEL_FILE_EXT);
+    int plen = snprintf(path, sizeof(path), "%s/%s%s", g_output_dir, name, KERNEL_FILE_EXT);
+    if (plen < 0 || (size_t)plen >= sizeof(path)) {
+        LOG_WARNING("Process replay: output path too long for %s", name);
+        pthread_mutex_unlock(&g_replay_lock);
+        return;
+    }
 
     FILE* f = fopen(path, "wb");
     if (!f) {
