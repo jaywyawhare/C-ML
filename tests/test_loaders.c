@@ -219,6 +219,41 @@ static int test_librispeech_open(void) {
     return 1;
 }
 
+/**
+ * SQuAD strings are JSON-decoded (escapes, \uXXXX), unanswerable questions get "", keys inside
+ * strings are not mistaken for structure, and malformed JSON is rejected.
+ * @return (int)
+ */
+static int test_squad_escapes_and_malformed(void) {
+    char path[768];
+    snprintf(path, sizeof(path), "%s/squad_esc.json", tmpdir);
+    FILE* f = fopen(path, "w");
+    if (!f)
+        return 0;
+    fprintf(f,
+            "{\"version\": \"\\\"data\\\"\", \"data\": [{\"paragraphs\": [{\"qas\": [{"
+            "\"question\": \"Who said \\\"caf\\u00e9\\\"?\", \"answers\": [{\"answer_start\": 4, "
+            "\"text\": \"Bob\\n\"}]}, {\"question\": \"none?\", \"answers\": []}], "
+            "\"context\": \"Ask Bob\\n about \\\"qas\\\"\"}]}]}");
+    fclose(f);
+    CMLSQuADLoader* loader = cml_squad_open(path);
+    int ok                 = loader && loader->num_samples == 2 &&
+             strcmp(loader->questions[0], "Who said \"caf\xC3\xA9\"?") == 0 &&
+             strcmp(loader->answers[0], "Bob\n") == 0 && loader->answer_starts[0] == 4 &&
+             strcmp(loader->contexts[0], "Ask Bob\n about \"qas\"") == 0 &&
+             strcmp(loader->answers[1], "") == 0 && loader->answer_starts[1] == 0;
+    cml_squad_free(loader);
+
+    f = fopen(path, "w");
+    if (!f)
+        return 0;
+    fprintf(f, "{\"data\": [{\"paragraphs\": [{\"context\": \"c\", \"qas\": [{\"question\": \"q\"");
+    fclose(f);
+    ok = ok && cml_squad_open(path) == NULL;
+    remove(path);
+    return ok;
+}
+
 static int test_imagenet_null_safety(void) {
     if (cml_imagenet_open(NULL, 224) != NULL)
         return 0;
@@ -248,6 +283,7 @@ int main(void) {
     TEST(imagenet_load_batch);
     TEST(load_image_folder);
     TEST(squad_open);
+    TEST(squad_escapes_and_malformed);
     TEST(librispeech_open);
     TEST(imagenet_null_safety);
     TEST(squad_null_safety);

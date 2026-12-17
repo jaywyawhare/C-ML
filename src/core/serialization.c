@@ -132,8 +132,10 @@ int module_named_buffers(Module* module, NamedBuffer** out, int* count) {
     *count = 0;
 
     int total = 0;
-    for (Module* m = module; m; m = m->next)
+    for (Module* m = module; m; m = m->next) {
+        module_sync(m);
         total += m->num_buffers;
+    }
     if (total == 0)
         return 0;
 

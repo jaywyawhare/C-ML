@@ -1,6 +1,7 @@
 #include "core/safetensors.h"
 #include "core/serialization.h"
 #include "core/logging.h"
+#include "core/json.h"
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -113,75 +114,54 @@ static bool safetensor_str_to_dtype(const char* str, DType* out) {
 }
 
 /**
- * Advance past JSON whitespace and return the new position.
- * @param p (char*)
- * @return (char*)
+ * Index of the tensor called `name` in an opened-for-read file, or -1 if absent.
+ * @param ctx (SafeTensorsContext*)
+ * @param name (const char*)
+ * @return (int)
  */
-static char* skip_ws(char* p) {
-    while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')
-        p++;
-    return p;
+static int find_tensor(SafeTensorsContext* ctx, const char* name) {
+    for (int i = 0; i < ctx->num_tensors; i++)
+        if (ctx->tensors[i].name && strcmp(ctx->tensors[i].name, name) == 0)
+            return i;
+    return -1;
 }
 
 /**
- * Advance over a JSON string body (just past its opening quote), honoring escapes; returns
- * the closing quote, or the terminating NUL of an unterminated string.
- * @param p (char*)
- * @return (char*)
+ * Fill `info` from one tensor entry of the header; false unless it has a known dtype, a shape of
+ * at most 8 non-negative int dims and two ordered non-negative data_offsets.
+ * @param entry (const CMLJsonValue*)
+ * @param name (const char*)
+ * @param info (SafeTensorInfo*)
+ * @return (bool)
  */
-static char* scan_string(char* p) {
-    while (*p && *p != '"') {
-        if (*p == '\\' && p[1])
-            p++;
-        p++;
+static bool parse_tensor_info(const CMLJsonValue* entry, const char* name, SafeTensorInfo* info) {
+    const CMLJsonValue* shape   = cml_json_get(entry, "shape");
+    const CMLJsonValue* offsets = cml_json_get(entry, "data_offsets");
+    const char* dtype_str       = cml_json_string(cml_json_get(entry, "dtype"));
+    DType dtype;
+    int64_t start, end;
+    if (!safetensor_str_to_dtype(dtype_str, &dtype)) {
+        LOG_ERROR("safetensors_open_read: '%s' has unsupported dtype '%s'", name,
+                  dtype_str ? dtype_str : "(none)");
+        return false;
     }
-    return p;
-}
-
-/**
- * Parse a JSON string literal into a newly allocated buffer; NULL if not a string.
- * @param p (char*)
- * @param out (char**)
- * @return (char*)
- */
-static char* parse_string(char* p, char** out) {
-    if (*p != '"')
-        return NULL;
-    char* start = p + 1;
-    p           = scan_string(start);
-    size_t len  = p - start;
-    *out        = cml_malloc(len + 1);
-    if (!*out)
-        return NULL;
-    memcpy(*out, start, len);
-    (*out)[len] = '\0';
-    if (*p == '"')
-        p++;
-    return p;
-}
-
-/**
- * Parse a signed decimal integer and return the position past it; magnitudes beyond
- * INT64_MAX saturate so a hostile header cannot trigger signed overflow.
- * @param p (char*)
- * @param out (int64_t*)
- * @return (char*)
- */
-static char* parse_int(char* p, int64_t* out) {
-    *out    = 0;
-    int neg = 0;
-    if (*p == '-') {
-        neg = 1;
-        p++;
+    if (!shape || shape->type != CML_JSON_ARRAY || shape->count > 8 || !offsets ||
+        offsets->type != CML_JSON_ARRAY || offsets->count != 2 ||
+        !cml_json_int64(cml_json_at(offsets, 0), &start) ||
+        !cml_json_int64(cml_json_at(offsets, 1), &end) || start < 0 || end < start)
+        return false;
+    for (size_t d = 0; d < shape->count; d++) {
+        int64_t dim;
+        if (!cml_json_int64(cml_json_at(shape, d), &dim) || dim < 0 || dim > INT_MAX)
+            return false;
+        info->shape[d] = (int)dim;
     }
-    while (*p >= '0' && *p <= '9') {
-        int digit = *p - '0';
-        *out      = *out > (INT64_MAX - digit) / 10 ? INT64_MAX : *out * 10 + digit;
-        p++;
-    }
-    if (neg)
-        *out = -*out;
-    return p;
+    info->ndim       = (int)shape->count;
+    info->data_start = (size_t)start;
+    info->data_end   = (size_t)end;
+    info->name       = cml_strdup(name);
+    info->dtype_str  = cml_strdup(dtype_str);
+    return info->name && info->dtype_str;
 }
 
 /**
@@ -237,147 +217,29 @@ SafeTensorsContext* safetensors_open_read(const char* filepath) {
         return NULL;
     }
 
-    char* p = header;
-    p       = skip_ws(p);
-    if (*p == '{')
-        p++;
-
-    while (*p && *p != '}') {
-        p = skip_ws(p);
-        if (*p == '}')
-            break;
-        if (*p == ',')
-            p++;
-        p = skip_ws(p);
-
-        char* name = NULL;
-        p          = parse_string(p, &name);
-        if (!p || !name)
-            goto malformed;
-
-        if (strcmp(name, "__metadata__") == 0) {
-            cml_free(name);
-            p = skip_ws(p);
-            if (*p == ':')
-                p++;
-            p         = skip_ws(p);
-            int depth = 0;
-            while (*p) {
-                if (*p == '"')
-                    p = scan_string(p + 1);
-                else if (*p == '{')
-                    depth++;
-                else if (*p == '}')
-                    depth--;
-                if (*p)
-                    p++;
-                if (depth <= 0)
-                    break;
-            }
-            continue;
-        }
-
-        p = skip_ws(p);
-        if (*p == ':')
-            p++;
-        p = skip_ws(p);
-
-        if (*p != '{' || ctx->num_tensors >= MAX_TENSORS) {
-            cml_free(name);
-            goto malformed;
-        }
-        p++;
-
-        SafeTensorInfo* info = &ctx->tensors[ctx->num_tensors++];
-        info->name           = name;
-
-        while (*p && *p != '}') {
-            p = skip_ws(p);
-            if (*p == ',')
-                p++;
-            p = skip_ws(p);
-            if (*p == '}')
-                break;
-
-            char* key = NULL;
-            p         = parse_string(p, &key);
-            if (!p)
-                goto malformed;
-            p = skip_ws(p);
-            if (*p == ':')
-                p++;
-            p = skip_ws(p);
-
-            if (strcmp(key, "dtype") == 0) {
-                char* dtype_str = NULL;
-                p               = parse_string(p, &dtype_str);
-                if (!p) {
-                    cml_free(key);
-                    goto malformed;
-                }
-                cml_free(info->dtype_str);
-                info->dtype_str = dtype_str;
-            } else if (strcmp(key, "shape") == 0) {
-                if (*p == '[')
-                    p++;
-                info->ndim = 0;
-                while (*p && *p != ']') {
-                    p = skip_ws(p);
-                    if (*p == ',')
-                        p++;
-                    p = skip_ws(p);
-                    if (*p == ']')
-                        break;
-                    int64_t dim;
-                    char* digits = p;
-                    p            = parse_int(p, &dim);
-                    if (p == digits || dim < 0 || dim > INT_MAX || info->ndim == 8) {
-                        cml_free(key);
-                        goto malformed;
-                    }
-                    info->shape[info->ndim++] = (int)dim;
-                }
-                if (*p == ']')
-                    p++;
-            } else if (strcmp(key, "data_offsets") == 0) {
-                if (*p == '[')
-                    p++;
-                p = skip_ws(p);
-                int64_t start, end;
-                p = parse_int(p, &start);
-                p = skip_ws(p);
-                if (*p == ',')
-                    p++;
-                p = skip_ws(p);
-                p = parse_int(p, &end);
-                p = skip_ws(p);
-                if (*p == ']')
-                    p++;
-                if (start < 0 || end < start) {
-                    cml_free(key);
-                    goto malformed;
-                }
-                info->data_start = (size_t)start;
-                info->data_end   = (size_t)end;
-            }
-            cml_free(key);
-        }
-        if (*p == '}')
-            p++;
-        DType dtype;
-        if (!safetensor_str_to_dtype(info->dtype_str, &dtype)) {
-            LOG_ERROR("safetensors_open_read: '%s' has unsupported dtype '%s'", info->name,
-                      info->dtype_str ? info->dtype_str : "(none)");
-            goto malformed;
-        }
-    }
-
+    char err[128];
+    CMLJsonValue* root = cml_json_parse(header, header_size, err, sizeof(err));
     cml_free(header);
+    if (!root || root->type != CML_JSON_OBJECT) {
+        LOG_ERROR("safetensors_open_read: header of %s is not a JSON object (%s)", filepath,
+                  root ? "wrong type" : err);
+        goto malformed;
+    }
+    for (size_t m = 0; m < root->count; m++) {
+        const char* name = cml_json_key_at(root, m);
+        if (strcmp(name, "__metadata__") == 0)
+            continue;
+        if (strlen(name) != root->key_lengths[m] || find_tensor(ctx, name) >= 0 ||
+            ctx->num_tensors >= MAX_TENSORS ||
+            !parse_tensor_info(&root->items[m], name, &ctx->tensors[ctx->num_tensors++]))
+            goto malformed;
+    }
+    cml_json_free(root);
     return ctx;
 
 malformed:
     LOG_ERROR("safetensors_open_read: malformed header in %s", filepath);
-    cml_free(header);
+    cml_json_free(root);
     safetensors_close(ctx);
     return NULL;
 }
@@ -503,19 +365,6 @@ const char* safetensors_get_tensor_name(SafeTensorsContext* ctx, int index) {
     if (!ctx || index < 0 || index >= ctx->num_tensors)
         return NULL;
     return ctx->tensors[index].name;
-}
-
-/**
- * Index of the tensor called `name` in an opened-for-read file, or -1 if absent.
- * @param ctx (SafeTensorsContext*)
- * @param name (const char*)
- * @return (int)
- */
-static int find_tensor(SafeTensorsContext* ctx, const char* name) {
-    for (int i = 0; i < ctx->num_tensors; i++)
-        if (ctx->tensors[i].name && strcmp(ctx->tensors[i].name, name) == 0)
-            return i;
-    return -1;
 }
 
 /**

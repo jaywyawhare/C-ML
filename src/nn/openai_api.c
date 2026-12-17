@@ -4,6 +4,7 @@
 #include "nn/llama.h"
 #include "nn/llm_ops.h"
 #include "core/logging.h"
+#include "core/json.h"
 #include "core/threefry.h"
 
 #include <arpa/inet.h>
@@ -24,222 +25,6 @@
 
 #define HTTP_BUF_SIZE (256 * 1024)
 #define MAX_MESSAGES 64
-
-/**
- * Return the position just past the JSON string literal starting at `p` (a '"'), or NULL.
- * @param p (const char*)
- * @return (const char*)
- */
-static const char* json_skip_string(const char* p) {
-    for (p++; *p && *p != '"'; p++) {
-        if (*p == '\\' && !*++p)
-            return NULL;
-    }
-    return *p ? p + 1 : NULL;
-}
-
-/**
- * Return the position just past the JSON value starting at `p`, or NULL if it is malformed.
- * @param p (const char*)
- * @return (const char*)
- */
-static const char* json_skip_value(const char* p) {
-    if (*p == '"')
-        return json_skip_string(p);
-    if (*p != '{' && *p != '[') {
-        while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\n' &&
-               *p != '\r')
-            p++;
-        return p;
-    }
-    int depth = 0;
-    while (*p) {
-        if (*p == '"') {
-            p = json_skip_string(p);
-            if (!p)
-                return NULL;
-            continue;
-        }
-        if (*p == '{' || *p == '[')
-            depth++;
-        else if ((*p == '}' || *p == ']') && --depth == 0)
-            return p + 1;
-        p++;
-    }
-    return NULL;
-}
-
-/**
- * Skip JSON whitespace starting at `p`.
- * @param p (const char*)
- * @return (const char*)
- */
-static const char* json_skip_ws(const char* p) {
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-        p++;
-    return p;
-}
-
-/**
- * Value position of the top-level `key` of the JSON object at `json`, or NULL if absent.
- * @param json (const char*)
- * @param key (const char*)
- * @return (const char*)
- */
-static const char* json_find_key(const char* json, const char* key) {
-    size_t klen = strlen(key);
-    int depth   = 0;
-    for (const char* p = json_skip_ws(json); *p;) {
-        if (*p == '"') {
-            const char* end = json_skip_string(p);
-            if (!end)
-                return NULL;
-            const char* q = json_skip_ws(end);
-            if (depth == 1 && *q == ':' && (size_t)(end - p - 2) == klen &&
-                strncmp(p + 1, key, klen) == 0)
-                return json_skip_ws(q + 1);
-            p = end;
-            continue;
-        }
-        if (*p == '{' || *p == '[')
-            depth++;
-        else if ((*p == '}' || *p == ']') && --depth <= 0)
-            return NULL;
-        else if (depth == 0)
-            return NULL;
-        p++;
-    }
-    return NULL;
-}
-
-/**
- * Parse four hex digits at `p` into `out`; returns 0 on success.
- * @param p (const char*)
- * @param out (unsigned*)
- * @return (int)
- */
-static int json_hex4(const char* p, unsigned* out) {
-    unsigned v = 0;
-    for (int i = 0; i < 4; i++) {
-        char c = p[i];
-        v <<= 4;
-        if (c >= '0' && c <= '9')
-            v |= (unsigned)(c - '0');
-        else if (c >= 'a' && c <= 'f')
-            v |= (unsigned)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F')
-            v |= (unsigned)(c - 'A' + 10);
-        else
-            return -1;
-    }
-    *out = v;
-    return 0;
-}
-
-/**
- * Append `cp` as UTF-8 to `out` if it fits in `out_size - 1`; returns bytes written or -1.
- * @param out (char*)
- * @param i (size_t)
- * @param out_size (size_t)
- * @param cp (unsigned)
- * @return (int)
- */
-static int json_put_utf8(char* out, size_t i, size_t out_size, unsigned cp) {
-    char b[4];
-    int n;
-    if (cp < 0x80) {
-        b[0] = (char)cp;
-        n    = 1;
-    } else if (cp < 0x800) {
-        b[0] = (char)(0xC0 | (cp >> 6));
-        b[1] = (char)(0x80 | (cp & 0x3F));
-        n    = 2;
-    } else if (cp < 0x10000) {
-        b[0] = (char)(0xE0 | (cp >> 12));
-        b[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        b[2] = (char)(0x80 | (cp & 0x3F));
-        n    = 3;
-    } else {
-        b[0] = (char)(0xF0 | (cp >> 18));
-        b[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        b[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        b[3] = (char)(0x80 | (cp & 0x3F));
-        n    = 4;
-    }
-    if (i + (size_t)n >= out_size)
-        return -1;
-    memcpy(out + i, b, (size_t)n);
-    return n;
-}
-
-/**
- * Decode the JSON string literal at `p` into `out` (truncating at `out_size`); -1 if not a valid
- * string.
- * @param p (const char*)
- * @param out (char*)
- * @param out_size (size_t)
- * @return (int)
- */
-static int json_read_string(const char* p, char* out, size_t out_size) {
-    if (!p || *p != '"' || out_size == 0 || !json_skip_string(p))
-        return -1;
-    p++;
-    size_t i = 0;
-    while (*p != '"') {
-        unsigned cp = (unsigned char)*p++;
-        if (cp == '\\') {
-            char e = *p++;
-            switch (e) {
-            case 'n':
-                cp = '\n';
-                break;
-            case 't':
-                cp = '\t';
-                break;
-            case 'r':
-                cp = '\r';
-                break;
-            case 'b':
-                cp = '\b';
-                break;
-            case 'f':
-                cp = '\f';
-                break;
-            case '"':
-            case '\\':
-            case '/':
-                cp = (unsigned char)e;
-                break;
-            case 'u': {
-                unsigned lo;
-                if (json_hex4(p, &cp) != 0)
-                    return -1;
-                p += 4;
-                if (cp >= 0xD800 && cp < 0xDC00 && p[0] == '\\' && p[1] == 'u' &&
-                    json_hex4(p + 2, &lo) == 0 && lo >= 0xDC00 && lo < 0xE000) {
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    p += 6;
-                } else if (cp >= 0xD800 && cp < 0xE000) {
-                    cp = 0xFFFD;
-                }
-                break;
-            }
-            default:
-                return -1;
-            }
-            int n = json_put_utf8(out, i, out_size, cp);
-            if (n < 0)
-                break;
-            i += (size_t)n;
-            continue;
-        }
-        if (i + 1 >= out_size)
-            break;
-        out[i++] = (char)cp;
-    }
-    out[i] = '\0';
-    return 0;
-}
 
 /**
  * JSON-escape `s` into a new cml_malloc'd string (quotes, backslashes, all control bytes).
@@ -309,96 +94,66 @@ static char* json_format(const char* fmt, ...) {
 }
 
 /**
- * Parse a number at `p` as a float, falling back to `def` if `p` is NULL or non-numeric.
- * @param p (const char*)
- * @param def (float)
- * @return (float)
- */
-static float json_read_float(const char* p, float def) {
-    if (!p)
-        return def;
-    char* end;
-    float v = strtof(p, &end);
-    return (end != p && isfinite(v)) ? v : def;
-}
-
-/**
- * Parse an integer at `p` (saturated to int range), falling back to `def` if absent or non-numeric.
- * @param p (const char*)
+ * Integer field `key` of `body`, saturated to int range; `def` if absent or not a number.
+ * @param body (const CMLJsonValue*)
+ * @param key (const char*)
  * @param def (int)
  * @return (int)
  */
-static int json_read_int(const char* p, int def) {
-    if (!p)
+static int req_int(const CMLJsonValue* body, const char* key, int def) {
+    double d;
+    if (!cml_json_number(cml_json_get(body, key), &d))
         return def;
-    char* end;
-    long long v = strtoll(p, &end, 10);
-    if (end == p)
-        return def;
-    if (v > INT_MAX)
+    if (d >= (double)INT_MAX)
         return INT_MAX;
-    if (v < INT_MIN)
+    if (d <= (double)INT_MIN)
         return INT_MIN;
-    return (int)v;
+    return (int)d;
 }
 
 /**
- * Parse a JSON true/false at `p`, falling back to `def` otherwise.
- * @param p (const char*)
+ * Float field `key` of `body`; `def` if absent, not a number, or not finite as a float.
+ * @param body (const CMLJsonValue*)
+ * @param key (const char*)
+ * @param def (float)
+ * @return (float)
+ */
+static float req_float(const CMLJsonValue* body, const char* key, float def) {
+    double d;
+    if (!cml_json_number(cml_json_get(body, key), &d))
+        return def;
+    float f = (float)d;
+    return isfinite(f) ? f : def;
+}
+
+/**
+ * Boolean field `key` of `body`; `def` if absent or not a boolean.
+ * @param body (const CMLJsonValue*)
+ * @param key (const char*)
  * @param def (bool)
  * @return (bool)
  */
-static bool json_read_bool(const char* p, bool def) {
-    if (!p)
-        return def;
-    if (strncmp(p, "true", 4) == 0)
-        return true;
-    if (strncmp(p, "false", 5) == 0)
-        return false;
-    return def;
+static bool req_bool(const CMLJsonValue* body, const char* key, bool def) {
+    bool b;
+    return cml_json_bool(cml_json_get(body, key), &b) ? b : def;
 }
 
-typedef struct {
-    char role[32];
-    char content[8192];
-} ChatMessage;
-
 /**
- * Parse the top-level "messages" array into `msgs`; returns the count, or -1 if malformed.
- * @param json (const char*)
- * @param msgs (ChatMessage*)
- * @param max_msgs (int)
+ * Number of entries of the "messages" array, or -1 unless it holds 1..MAX_MESSAGES objects
+ * with string "role" and "content".
+ * @param messages (const CMLJsonValue*)
  * @return (int)
  */
-static int parse_messages(const char* json, ChatMessage* msgs, int max_msgs) {
-    const char* p = json_find_key(json, "messages");
-    if (!p || *p != '[')
+static int count_messages(const CMLJsonValue* messages) {
+    if (!messages || messages->type != CML_JSON_ARRAY || messages->count > MAX_MESSAGES)
         return -1;
-    p         = json_skip_ws(p + 1);
-    int count = 0;
-    while (*p && *p != ']') {
-        const char* end = json_skip_value(p);
-        if (!end || end == p)
-            return -1;
-        if (*p == '{') {
-            if (count >= max_msgs)
-                return -1;
-            if (json_read_string(json_find_key(p, "role"), msgs[count].role,
-                                 sizeof(msgs[count].role)) != 0 ||
-                json_read_string(json_find_key(p, "content"), msgs[count].content,
-                                 sizeof(msgs[count].content)) != 0)
-                return -1;
-            count++;
-        } else {
-            return -1;
-        }
-        p = json_skip_ws(end);
-        if (*p == ',')
-            p = json_skip_ws(p + 1);
-        else if (*p != ']')
+    for (size_t i = 0; i < messages->count; i++) {
+        const CMLJsonValue* m = cml_json_at(messages, i);
+        if (!cml_json_string(cml_json_get(m, "role")) ||
+            !cml_json_string(cml_json_get(m, "content")))
             return -1;
     }
-    return *p == ']' ? count : -1;
+    return (int)messages->count;
 }
 
 /**
@@ -682,13 +437,10 @@ static void full_completion(int fd, CMLLLaMAModel* model, CMLTokenizer* tokenize
  * either as SSE token chunks (stream) or one JSON completion.
  * @param fd (int)
  * @param srv (CMLOpenAIServer*)
- * @param body_json (const char*)
- * @param msgs (const ChatMessage*)
- * @param num_msgs (int)
+ * @param body (const CMLJsonValue*)
  * @return (void)
  */
-static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json,
-                             const ChatMessage* msgs, int num_msgs) {
+static void chat_completions(int fd, CMLOpenAIServer* srv, const CMLJsonValue* body) {
     CMLLLaMAModel* model    = (CMLLLaMAModel*)srv->model;
     CMLTokenizer* tokenizer = (CMLTokenizer*)srv->tokenizer;
 
@@ -696,13 +448,15 @@ static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json
         send_error(fd, 503, "Service Unavailable", "Model not loaded", "server_error");
         return;
     }
+    const CMLJsonValue* msgs = cml_json_get(body, "messages");
+    int num_msgs             = count_messages(msgs);
     if (num_msgs <= 0) {
         send_error(fd, 400, "Bad Request", "messages must be a non-empty array of objects",
                    "invalid_request_error");
         return;
     }
 
-    int max_tokens = json_read_int(json_find_key(body_json, "max_tokens"), srv->max_tokens);
+    int max_tokens = req_int(body, "max_tokens", srv->max_tokens);
     if (max_tokens < 1) {
         send_error(fd, 400, "Bad Request", "max_tokens must be a positive integer",
                    "invalid_request_error");
@@ -712,29 +466,27 @@ static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json
         max_tokens = model->config.max_seq_len;
 
     CMLGenerationConfig gen_config = cml_generation_default_config();
-    gen_config.temperature =
-        json_read_float(json_find_key(body_json, "temperature"), srv->temperature);
-    gen_config.top_p     = json_read_float(json_find_key(body_json, "top_p"), srv->top_p);
-    gen_config.top_k     = json_read_int(json_find_key(body_json, "top_k"), 0);
-    gen_config.min_p     = json_read_float(json_find_key(body_json, "min_p"), 0.0f);
-    gen_config.typical_p = json_read_float(json_find_key(body_json, "typical_p"), 0.0f);
-    gen_config.repetition_penalty =
-        json_read_float(json_find_key(body_json, "repetition_penalty"), 1.0f);
-    gen_config.frequency_penalty =
-        json_read_float(json_find_key(body_json, "frequency_penalty"), 0.0f);
-    gen_config.presence_penalty =
-        json_read_float(json_find_key(body_json, "presence_penalty"), 0.0f);
-    int seed                  = json_read_int(json_find_key(body_json, "seed"), 0);
-    gen_config.seed           = (uint64_t)(seed > 0 ? seed : 0);
-    gen_config.max_new_tokens = max_tokens;
-    gen_config.do_sample      = (gen_config.temperature > 0.0f);
-    bool stream               = json_read_bool(json_find_key(body_json, "stream"), false);
+    gen_config.temperature         = req_float(body, "temperature", srv->temperature);
+    gen_config.top_p               = req_float(body, "top_p", srv->top_p);
+    gen_config.top_k               = req_int(body, "top_k", 0);
+    gen_config.min_p               = req_float(body, "min_p", 0.0f);
+    gen_config.typical_p           = req_float(body, "typical_p", 0.0f);
+    gen_config.repetition_penalty  = req_float(body, "repetition_penalty", 1.0f);
+    gen_config.frequency_penalty   = req_float(body, "frequency_penalty", 0.0f);
+    gen_config.presence_penalty    = req_float(body, "presence_penalty", 0.0f);
+    int seed                       = req_int(body, "seed", 0);
+    gen_config.seed                = (uint64_t)(seed > 0 ? seed : 0);
+    gen_config.max_new_tokens      = max_tokens;
+    gen_config.do_sample           = (gen_config.temperature > 0.0f);
+    bool stream                    = req_bool(body, "stream", false);
 
     char prompt[32768] = {0};
     size_t prompt_off  = 0;
     for (int i = 0; i < num_msgs && prompt_off < sizeof(prompt) - 1; i++) {
+        const CMLJsonValue* m = cml_json_at(msgs, (size_t)i);
         int written = snprintf(prompt + prompt_off, sizeof(prompt) - prompt_off, "[%s]: %s\n",
-                               msgs[i].role, msgs[i].content);
+                               cml_json_string(cml_json_get(m, "role")),
+                               cml_json_string(cml_json_get(m, "content")));
         if (written < 0)
             break;
         prompt_off += (size_t)written;
@@ -758,21 +510,20 @@ static void chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json
 }
 
 /**
- * Handle a chat completions request, keeping the message array on the heap.
+ * Parse a chat completions request body as JSON and answer it, or reply 400 if it is not an object.
  * @param fd (int)
  * @param srv (CMLOpenAIServer*)
  * @param body_json (const char*)
  * @return (void)
  */
 static void handle_chat_completions(int fd, CMLOpenAIServer* srv, const char* body_json) {
-    ChatMessage* msgs = (ChatMessage*)cml_malloc(MAX_MESSAGES * sizeof(*msgs));
-    if (!msgs) {
-        send_error(fd, 500, "Internal Server Error", "out of memory", "server_error");
-        return;
-    }
-    int num_msgs = parse_messages(body_json, msgs, MAX_MESSAGES);
-    chat_completions(fd, srv, body_json, msgs, num_msgs);
-    cml_free(msgs);
+    CMLJsonValue* body = cml_json_parse(body_json, strlen(body_json), NULL, 0);
+    if (!body || body->type != CML_JSON_OBJECT)
+        send_error(fd, 400, "Bad Request", "request body must be a JSON object",
+                   "invalid_request_error");
+    else
+        chat_completions(fd, srv, body);
+    cml_json_free(body);
 }
 
 /**

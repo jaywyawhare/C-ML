@@ -3,6 +3,7 @@
 #include "core/logging.h"
 #include "core/image_io.h"
 #include "core/serialization.h"
+#include "core/json.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -642,117 +643,51 @@ void cml_librispeech_free(CMLLibriSpeechLoader* loader) {
 }
 
 /**
- * Advance past JSON whitespace (space, tab, CR, LF) and return the new position.
- * @param p (char*)
- * @return (char*)
+ * Visit every (context, question) pair under SQuAD `data`; counts them when `out` is NULL,
+ * otherwise appends copies to `out`. Returns the count, or -1 on allocation failure.
+ * @param data (const CMLJsonValue*)
+ * @param out (CMLSQuADLoader*)
+ * @return (long)
  */
-static char* json_skip_ws(char* p) {
-    while (*p && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t'))
-        p++;
-    return p;
-}
-
-/**
- * Parse a JSON string literal into *out without unescaping; return the position after it or NULL.
- * @param p (char*)
- * @param out (char**)
- * @return (char*)
- */
-static char* json_parse_string(char* p, char** out) {
-    p = json_skip_ws(p);
-    if (*p != '"')
-        return NULL;
-    p++;
-    char* start = p;
-    while (*p && *p != '"') {
-        if (*p == '\\' && p[1])
-            p++;
-        p++;
-    }
-    if (*p != '"')
-        return NULL;
-    *out = cml_strndup_(start, (size_t)(p - start));
-    return p + 1;
-}
-
-/**
- * Skip one JSON value (string, brace/bracket-balanced object or array, or a bare
- * literal) and return the position just past it, respecting quotes and escapes.
- * @param p (char*)
- * @return (char*)
- */
-static char* json_skip_value(char* p) {
-    p = json_skip_ws(p);
-    if (*p == '"') {
-        p++;
-        while (*p && *p != '"') {
-            if (*p == '\\' && p[1])
-                p++;
-            p++;
-        }
-        return *p == '"' ? p + 1 : p;
-    }
-    if (*p == '{') {
-        int depth = 1;
-        p++;
-        while (*p && depth > 0) {
-            if (*p == '{')
-                depth++;
-            else if (*p == '}')
-                depth--;
-            else if (*p == '"') {
-                p++;
-                while (*p && *p != '"') {
-                    if (*p == '\\' && p[1])
-                        p++;
-                    p++;
+static long squad_collect(const CMLJsonValue* data, CMLSQuADLoader* out) {
+    long n = 0;
+    for (size_t a = 0; a < cml_json_count(data); a++) {
+        const CMLJsonValue* paras = cml_json_get(cml_json_at(data, a), "paragraphs");
+        for (size_t p = 0; p < cml_json_count(paras); p++) {
+            const CMLJsonValue* para = cml_json_at(paras, p);
+            const char* context      = cml_json_string(cml_json_get(para, "context"));
+            const CMLJsonValue* qas  = context ? cml_json_get(para, "qas") : NULL;
+            for (size_t q = 0; q < cml_json_count(qas); q++) {
+                const CMLJsonValue* qa = cml_json_at(qas, q);
+                const char* question   = cml_json_string(cml_json_get(qa, "question"));
+                if (!question)
+                    continue;
+                if (out) {
+                    const CMLJsonValue* ans = cml_json_at(cml_json_get(qa, "answers"), 0);
+                    const char* text        = cml_json_string(cml_json_get(ans, "text"));
+                    int64_t start           = 0;
+                    if (!cml_json_int64(cml_json_get(ans, "answer_start"), &start) ||
+                        start < INT_MIN || start > INT_MAX)
+                        start = 0;
+                    int i                 = out->num_samples;
+                    out->contexts[i]      = cml_strdup(context);
+                    out->questions[i]     = cml_strdup(question);
+                    out->answers[i]       = cml_strdup(text ? text : "");
+                    out->answer_starts[i] = (int)start;
+                    out->num_samples++;
+                    if (!out->contexts[i] || !out->questions[i] || !out->answers[i])
+                        return -1;
                 }
+                n++;
             }
-            if (*p)
-                p++;
         }
-        return p;
     }
-    if (*p == '[') {
-        int depth = 1;
-        p++;
-        while (*p && depth > 0) {
-            if (*p == '[')
-                depth++;
-            else if (*p == ']')
-                depth--;
-            else if (*p == '"') {
-                p++;
-                while (*p && *p != '"') {
-                    if (*p == '\\' && p[1])
-                        p++;
-                    p++;
-                }
-            }
-            if (*p)
-                p++;
-        }
-        return p;
-    }
-    while (*p && *p != ',' && *p != '}' && *p != ']')
-        p++;
-    return p;
+    return n;
 }
 
 /**
- * Skip whitespace and consume the expected character c, returning the position after
- * it, or NULL if the next non-space character does not match.
- * @param p (char*)
- * @param c (char)
- * @return (char*)
- */
-static char* json_expect(char* p, char c) {
-    p = json_skip_ws(p);
-    return (*p == c) ? p + 1 : NULL;
-}
-
-/**
- * Parse a SQuAD JSON file into context/question/answer arrays; NULL if no QA pairs are found.
+ * Parse a SQuAD JSON file into context/question/answer arrays (first answer of each question,
+ * "" when unanswerable); NULL if the file is malformed or holds no QA pairs.
  * @param json_path (const char*)
  * @return (CMLSQuADLoader*)
  */
@@ -760,266 +695,42 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
     if (!json_path)
         return NULL;
 
-    char* buf = (char*)cml_read_file(json_path, SIZE_MAX, NULL);
+    size_t len = 0;
+    char* buf  = (char*)cml_read_file(json_path, SIZE_MAX, &len);
     if (!buf) {
         LOG_ERROR("[loaders] Cannot read SQuAD file: %s", json_path);
         return NULL;
     }
-
-    int cap            = 4096;
-    int count          = 0;
-    char** contexts    = cml_malloc(cap * sizeof(char*));
-    char** questions   = cml_malloc(cap * sizeof(char*));
-    char** answers     = cml_malloc(cap * sizeof(char*));
-    int* answer_starts = cml_malloc(cap * sizeof(int));
-    if (!contexts || !questions || !answers || !answer_starts)
-        goto done;
-
-    char* p = strstr(buf, "\"data\"");
-    if (!p)
-        goto done;
-    p += 6;
-    p = json_skip_ws(p);
-    if (*p == ':')
-        p++;
-    p = json_expect(p, '[');
-    if (!p)
-        goto done;
-
-    while (p && *p) {
-        p = json_skip_ws(p);
-        if (*p == ']')
-            break;
-        if (*p == ',')
-            p++;
-        p = json_skip_ws(p);
-        if (*p != '{')
-            break;
-        p++;
-
-        char* para_start = strstr(p, "\"paragraphs\"");
-        if (!para_start) {
-            p = json_skip_value(p - 1);
-            continue;
-        }
-        p = para_start + 12;
-        p = json_skip_ws(p);
-        if (*p == ':')
-            p++;
-        p = json_expect(p, '[');
-        if (!p)
-            break;
-
-        while (p && *p) {
-            p = json_skip_ws(p);
-            if (*p == ']') {
-                p++;
-                break;
-            }
-            if (*p == ',')
-                p++;
-            p = json_skip_ws(p);
-            if (*p != '{')
-                break;
-            p++;
-
-            char* context = NULL;
-            char* ctx_pos = strstr(p, "\"context\"");
-            if (ctx_pos) {
-                char* cp = ctx_pos + 9;
-                cp       = json_skip_ws(cp);
-                if (*cp == ':')
-                    cp++;
-                cp = json_parse_string(cp, &context);
-            }
-
-            char* qas_pos = strstr(p, "\"qas\"");
-            if (qas_pos && context) {
-                char* qp = qas_pos + 5;
-                qp       = json_skip_ws(qp);
-                if (*qp == ':')
-                    qp++;
-                qp = json_expect(qp, '[');
-                if (!qp) {
-                    p = json_skip_value(p - 1);
-                    continue;
-                }
-
-                while (qp && *qp) {
-                    qp = json_skip_ws(qp);
-                    if (*qp == ']') {
-                        qp++;
-                        break;
-                    }
-                    if (*qp == ',')
-                        qp++;
-                    qp = json_skip_ws(qp);
-                    if (*qp != '{')
-                        break;
-                    qp++;
-
-                    char* question = NULL;
-                    char* answer   = NULL;
-                    int ans_start  = 0;
-
-                    char* q_pos = strstr(qp, "\"question\"");
-                    if (q_pos) {
-                        char* qq = q_pos + 10;
-                        qq       = json_skip_ws(qq);
-                        if (*qq == ':')
-                            qq++;
-                        json_parse_string(qq, &question);
-                    }
-
-                    char* ans_pos = strstr(qp, "\"answers\"");
-                    if (ans_pos) {
-                        char* ap = ans_pos + 9;
-                        ap       = json_skip_ws(ap);
-                        if (*ap == ':')
-                            ap++;
-                        ap = json_expect(ap, '[');
-                        if (ap) {
-                            ap = json_skip_ws(ap);
-                            if (*ap == '{') {
-                                ap++;
-                                char* text_pos = strstr(ap, "\"text\"");
-                                if (text_pos) {
-                                    char* tp = text_pos + 6;
-                                    tp       = json_skip_ws(tp);
-                                    if (*tp == ':')
-                                        tp++;
-                                    json_parse_string(tp, &answer);
-                                }
-                                char* start_pos = strstr(ap, "\"answer_start\"");
-                                if (start_pos) {
-                                    char* sp = start_pos + 14;
-                                    sp       = json_skip_ws(sp);
-                                    if (*sp == ':')
-                                        sp++;
-                                    sp        = json_skip_ws(sp);
-                                    ans_start = (int)strtol(sp, NULL, 10);
-                                }
-                            }
-                        }
-                    }
-
-                    if (question && context) {
-                        if (count >= cap) {
-                            int ncap  = cap * 2;
-                            char** nc = cml_realloc(contexts, ncap * sizeof(char*));
-                            if (nc)
-                                contexts = nc;
-                            char** nq = cml_realloc(questions, ncap * sizeof(char*));
-                            if (nq)
-                                questions = nq;
-                            char** na = cml_realloc(answers, ncap * sizeof(char*));
-                            if (na)
-                                answers = na;
-                            int* ns = cml_realloc(answer_starts, ncap * sizeof(int));
-                            if (ns)
-                                answer_starts = ns;
-                            if (!nc || !nq || !na || !ns) {
-                                cml_free(question);
-                                cml_free(answer);
-                                cml_free(context);
-                                goto done;
-                            }
-                            cap = ncap;
-                        }
-                        contexts[count]      = cml_strdup(context);
-                        questions[count]     = question;
-                        answers[count]       = answer ? answer : cml_strdup("");
-                        answer_starts[count] = ans_start;
-                        count++;
-                    } else {
-                        cml_free(question);
-                        cml_free(answer);
-                    }
-
-                    int depth = 1;
-                    while (*qp && depth > 0) {
-                        if (*qp == '{')
-                            depth++;
-                        else if (*qp == '}')
-                            depth--;
-                        else if (*qp == '"') {
-                            qp++;
-                            while (*qp && *qp != '"') {
-                                if (*qp == '\\' && qp[1])
-                                    qp++;
-                                qp++;
-                            }
-                        }
-                        if (*qp)
-                            qp++;
-                    }
-                }
-            }
-            cml_free(context);
-
-            int depth = 1;
-            while (*p && depth > 0) {
-                if (*p == '{')
-                    depth++;
-                else if (*p == '}')
-                    depth--;
-                else if (*p == '"') {
-                    p++;
-                    while (*p && *p != '"') {
-                        if (*p == '\\' && p[1])
-                            p++;
-                        p++;
-                    }
-                }
-                if (*p)
-                    p++;
-            }
-        }
-
-        p = json_skip_ws(p);
-        while (*p && *p != '}') {
-            if (*p == '"') {
-                p++;
-                while (*p && *p != '"') {
-                    if (*p == '\\' && p[1])
-                        p++;
-                    p++;
-                }
-                if (*p)
-                    p++;
-            } else
-                p++;
-        }
-        if (*p == '}')
-            p++;
-    }
-
-done:
+    char err[128];
+    CMLJsonValue* root = cml_json_parse(buf, len, err, sizeof(err));
     cml_free(buf);
-
-    CMLSQuADLoader* loader = count > 0 ? cml_calloc(1, sizeof(CMLSQuADLoader)) : NULL;
-    if (!loader) {
-        if (count == 0)
-            LOG_ERROR("[loaders] No QA pairs found in %s", json_path);
-        for (int i = 0; i < count; i++) {
-            cml_free(contexts[i]);
-            cml_free(questions[i]);
-            cml_free(answers[i]);
-        }
-        cml_free(contexts);
-        cml_free(questions);
-        cml_free(answers);
-        cml_free(answer_starts);
+    if (!root) {
+        LOG_ERROR("[loaders] Malformed SQuAD JSON in %s: %s", json_path, err);
         return NULL;
     }
 
-    loader->contexts      = contexts;
-    loader->questions     = questions;
-    loader->answers       = answers;
-    loader->answer_starts = answer_starts;
-    loader->num_samples   = count;
-
-    LOG_INFO("[loaders] SQuAD: %d QA pairs from %s", count, json_path);
+    const CMLJsonValue* data = cml_json_get(root, "data");
+    long count               = squad_collect(data, NULL);
+    if (count <= 0 || count > INT_MAX) {
+        LOG_ERROR("[loaders] No QA pairs found in %s", json_path);
+        cml_json_free(root);
+        return NULL;
+    }
+    CMLSQuADLoader* loader = cml_calloc(1, sizeof(CMLSQuADLoader));
+    if (loader) {
+        loader->contexts      = cml_calloc((size_t)count, sizeof(char*));
+        loader->questions     = cml_calloc((size_t)count, sizeof(char*));
+        loader->answers       = cml_calloc((size_t)count, sizeof(char*));
+        loader->answer_starts = cml_calloc((size_t)count, sizeof(int));
+    }
+    if (!loader || !loader->contexts || !loader->questions || !loader->answers ||
+        !loader->answer_starts || squad_collect(data, loader) != count) {
+        cml_squad_free(loader);
+        cml_json_free(root);
+        return NULL;
+    }
+    cml_json_free(root);
+    LOG_INFO("[loaders] SQuAD: %d QA pairs from %s", loader->num_samples, json_path);
     return loader;
 }
 

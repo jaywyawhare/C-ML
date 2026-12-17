@@ -302,6 +302,7 @@ set(CORE_SOURCES
     src/core/serialization.c
     src/core/gguf.c
     src/core/safetensors.c
+    src/core/json.c
     src/core/cleanup.c
     src/core/error_stack.c
     src/core/quantization.c

@@ -120,6 +120,7 @@ int nn_state_dict_remove(StateDict* sd, const char* key) {
 static int collect_params(const Module* module, StateDict* sd, const char* prefix) {
     if (!module || !sd)
         return -1;
+    module_sync((Module*)module);
     char key[256];
     for (int i = 0; i < module->num_parameters; ++i) {
         Parameter* p = module->parameters[i];

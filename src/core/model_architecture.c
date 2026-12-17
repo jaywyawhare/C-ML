@@ -30,22 +30,6 @@ ModelArchitecture* model_architecture_create(void) {
 }
 
 /**
- * Write a minimally-escaped JSON string literal (quotes and backslashes).
- * @param f (FILE*)
- * @param str (const char*)
- * @return (void)
- */
-static void write_json_string(FILE* f, const char* str) {
-    fputc('"', f);
-    for (const char* p = str; *p; p++) {
-        if (*p == '"' || *p == '\\')
-            fputc('\\', f);
-        fputc(*p, f);
-    }
-    fputc('"', f);
-}
-
-/**
  * Populate a LayerInfo from a module, special-casing Linear/Conv2d/activations
  * for shapes and parameter counts.
  * @param module (Module*)
@@ -207,7 +191,7 @@ int model_architecture_export_json(const ModelArchitecture* arch, const char* pa
         fputs("    {\n", f);
         fprintf(f, "      \"index\": %d,\n", layer->layer_index);
         fprintf(f, "      \"type\": ");
-        write_json_string(f, layer->type);
+        cml_json_write_escaped(f, layer->type);
         fputs(",\n", f);
 
         if (layer->in_features > 0 && layer->out_features > 0) {

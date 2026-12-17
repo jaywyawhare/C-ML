@@ -69,6 +69,7 @@ static bool io_skip(FILE* f, uint64_t n) {
  * @return (bool)
  */
 static bool write_model_params(FILE* f, Module* model) {
+    module_sync(model);
     int32_t num_params = 0;
     for (int i = 0; i < model->num_parameters; i++)
         if (model->parameters[i] && model->parameters[i]->tensor)
