@@ -1951,7 +1951,8 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
             }
     map.live = live.oom ? NULL : &live;
 
-    Tensor* lo = loss_node->output;
+    Tensor* lo             = loss_node->output;
+    ir->graph_owns_results = true;
     gm_put(&map, lo, seed ? seed : uop_fill_ex(lo->shape, lo->ndim, 1.0f, lo->dtype, lo->device));
 
     for (int i = n - 1; i >= 0; i--) {
@@ -1970,6 +1971,7 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
                       "(pass retain_graph=true to backward the same graph twice)");
             error_stack_push(CM_INVALID_ARGUMENT, "backward through a released graph", __FILE__,
                              __LINE__, __func__);
+            ir->graph_owns_results = false;
             gm_free(&map);
             gm_free(&live);
             cml_free(nodes);
@@ -1984,6 +1986,7 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
         if (gfn) {
             gfn(&map, nd, g, a, b);
         } else if (vjp_default(&map, nd, g, a, b, differentiable_grads) != 0) {
+            ir->graph_owns_results = false;
             gm_free(&map);
             gm_free(&live);
             cml_free(nodes);
@@ -1991,12 +1994,14 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
         }
         if (map.accums == accums_before && !op_has_zero_grad(nd->type) &&
             node_inputs_need_grad(nd) && report_dropped_grad(nd) != 0) {
+            ir->graph_owns_results = false;
             gm_free(&map);
             gm_free(&live);
             cml_free(nodes);
             return -1;
         }
     }
+    ir->graph_owns_results = false;
     gm_free(&live);
     map.live = NULL;
     if (map.oom) {

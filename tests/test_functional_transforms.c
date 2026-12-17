@@ -216,6 +216,8 @@ static void test_functional_call(void) {
 
     printf("  functional_call swaps params and restores: ok\n");
     nn_state_dict_free(sd);
+    module_free((Module*)ref);
+    module_free((Module*)lin);
 }
 
 int main(void) {

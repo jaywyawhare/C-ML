@@ -1143,6 +1143,8 @@ static void prune_unread(CMLGraph_t ir) {
             (nl && bsearch(&t, live, (size_t)nl, sizeof(Tensor*), tensor_ptr_cmp)))
             continue;
         ir->detached_outputs[i] = NULL;
+        if (t->ref_count > 1 || t->external_refs > 0)
+            t->ir_context = NULL;
         tensor_free(t);
     }
     compact_detached(ir);

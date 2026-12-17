@@ -170,6 +170,7 @@ struct CMLGraph {
     bool is_decomposed;
 
     bool has_backward_nodes;
+    bool graph_owns_results;
     struct IRNode* decomposed_frontier;
 
     Tensor** grad_publish_log;

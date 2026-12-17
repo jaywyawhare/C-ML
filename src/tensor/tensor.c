@@ -903,7 +903,8 @@ Tensor* tensor_from_ir_node(struct IRNode* node, CMLGraph_t ir_context) {
     }
 
     if (node->output) {
-        node->output->ref_count++;
+        if (!ir_context->graph_owns_results)
+            node->output->ref_count++;
         if (node->output_shape)
             tensor_refresh_shape_from_node(node->output, node);
         node->output->ir_node    = node;

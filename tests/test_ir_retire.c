@@ -130,6 +130,10 @@ static void test_retire_loop_and_grad(void) {
     CHECK("realize detaches a graph-owned value", tensor_realize(kept) == 0 && !kept->ir_context);
     cml_reset_ir_context();
     CHECK("realized value survives the reset", matches(kept, kept_ref));
+    tensor_free(kept);
+    tensor_free(x);
+    tensor_free(half);
+    tensor_free(W);
 }
 
 /**
@@ -168,13 +172,19 @@ static void test_pinned_graph_reexecutes(void) {
     cml_ir_reexecute(ir);
     CHECK("pinned graph re-executes on new input", matches(y, yb));
     cml_reset_ir_context();
+    tensor_free(X);
+    tensor_free(one);
 
-    ir = cml_ir_get_or_create_context();
-    tensor_data_ptr(cml_add(cml_tensor_1d(xa, 4), cml_tensor_1d(on, 4)));
+    ir         = cml_ir_get_or_create_context();
+    Tensor* fa = cml_tensor_1d(xa, 4);
+    Tensor* fb = cml_tensor_1d(on, 4);
+    tensor_data_ptr(cml_add(fa, fb));
     CHECK("fresh graph is not pinned", !ir->retain_executed);
     cml_ir_clear_executed(ir);
     CHECK("cml_ir_clear_executed pins the graph", ir->retain_executed);
     cml_reset_ir_context();
+    tensor_free(fa);
+    tensor_free(fb);
 }
 
 /**
@@ -203,6 +213,8 @@ static void test_backward_consumes_graph(void) {
           tensor_backward_ex(loss, NULL, false, false) != 0);
     CHECK("failed pass leaves the gradient alone", W->grad && matches(W->grad, g2));
     cml_reset_ir_context();
+    tensor_free(W);
+    tensor_free(X);
 
     W = cml_tensor_1d(w, 4);
     X = cml_tensor_1d(xv, 4);
@@ -216,6 +228,8 @@ static void test_backward_consumes_graph(void) {
     CHECK("non-leaf gradient dropped", sq->grad == NULL);
     CHECK("retain_grad keeps a non-leaf gradient", kept->grad != NULL);
     cml_reset_ir_context();
+    tensor_free(W);
+    tensor_free(X);
 }
 
 /**
@@ -286,6 +300,7 @@ static void test_unfreed_results_warn(void) {
     CHECK("no warning before growth", !before);
     CHECK("unfreed results trigger the growth warning", ir->growth_warned);
     cml_reset_ir_context();
+    tensor_free(x);
 }
 
 int main(void) {
