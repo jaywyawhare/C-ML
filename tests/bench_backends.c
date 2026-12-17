@@ -105,7 +105,6 @@ static void bench_matmul(int size, int iterations) {
 
         if (cml_dispatch_backend_available(ctx, CML_BACKEND_CPU_LLVM)) {
             cml_dispatch_set_preferred(ctx, CML_BACKEND_CPU_LLVM);
-            cml_dispatch_enable_cache(ctx, 100);
 
             CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
             cml_ir_set_global_context(ir);
@@ -131,7 +130,7 @@ static void bench_matmul(int size, int iterations) {
             }
 
             size_t cache_hits = 0, cache_misses = 0, cache_size = 0;
-            cml_dispatch_cache_stats(ctx, &cache_hits, &cache_misses, &cache_size);
+            cml_kernel_cache_stats(&cache_hits, &cache_misses, NULL, &cache_size);
 
             printf(
                 "  CPU LLVM JIT:    %8.2f ms avg (%.2f ms total) [cache: %zu hits, %zu misses]\n",
@@ -152,7 +151,6 @@ static void bench_matmul(int size, int iterations) {
 
         if (cml_dispatch_backend_available(ctx, CML_BACKEND_CUDA)) {
             cml_dispatch_set_preferred(ctx, CML_BACKEND_CUDA);
-            cml_dispatch_enable_cache(ctx, 100);
 
             CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
             cml_ir_set_global_context(ir);
@@ -178,7 +176,7 @@ static void bench_matmul(int size, int iterations) {
             }
 
             size_t cache_hits = 0, cache_misses = 0, cache_size = 0;
-            cml_dispatch_cache_stats(ctx, &cache_hits, &cache_misses, &cache_size);
+            cml_kernel_cache_stats(&cache_hits, &cache_misses, NULL, &cache_size);
 
             printf(
                 "  CUDA:            %8.2f ms avg (%.2f ms total) [cache: %zu hits, %zu misses]\n",

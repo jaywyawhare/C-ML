@@ -21,7 +21,6 @@ typedef enum CMLBackendType {
     CML_BACKEND_CUDA,
     CML_BACKEND_AM,
     CML_BACKEND_ROCM,
-    CML_BACKEND_NIR,
     CML_BACKEND_METAL,
     CML_BACKEND_VULKAN,
     CML_BACKEND_WEBGPU,
@@ -55,11 +54,7 @@ typedef struct CMLDispatchContext {
 
     CMLBackendInfo backends[CML_BACKEND_COUNT];
 
-    struct CMLKernelCache* cache;
-
     size_t executions_total;
-    size_t cache_hits;
-    size_t cache_misses;
     size_t fallbacks_used;
 
     bool initialized;
@@ -84,11 +79,6 @@ int cml_dispatch_execute(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs
 int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CMLGraph_t ir,
                             Tensor** inputs, int num_inputs, Tensor** outputs, int num_outputs);
 CMLBackendType cml_dispatch_select_backend(CMLDispatchContext* ctx, CMLGraph_t ir);
-
-int cml_dispatch_enable_cache(CMLDispatchContext* ctx, size_t max_entries);
-void cml_dispatch_disable_cache(CMLDispatchContext* ctx);
-void cml_dispatch_clear_cache(CMLDispatchContext* ctx);
-void cml_dispatch_cache_stats(CMLDispatchContext* ctx, size_t* hits, size_t* misses, size_t* size);
 
 int cml_dispatch_execute_async(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs,
                                int num_inputs, Tensor** outputs, int num_outputs);

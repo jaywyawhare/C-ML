@@ -29,10 +29,6 @@
 #include "ops/ir/gpu/am_driver.h"
 #endif
 
-#ifdef CML_HAS_NIR
-#include "ops/ir/nir_compiler.h"
-#endif
-
 #ifdef CML_HAS_METAL
 #include "ops/ir/gpu/metal_backend.h"
 #endif
@@ -53,6 +49,7 @@
 #include <strings.h>
 #include <stdio.h>
 #include "alloc/cml_allocator.h"
+#include <pthread.h>
 
 static CMLCUDABackend* g_cuda_backend = NULL;
 static bool g_cuda_init_attempted     = false;
@@ -79,7 +76,30 @@ static CMLOpenCLIRBackend* g_opencl_backend = NULL;
 static bool g_opencl_init_attempted         = false;
 #endif
 
-static CMLDispatchContext* g_dispatch_ctx           = NULL;
+static CMLDispatchContext* g_dispatch_ctx = NULL;
+static pthread_mutex_t g_dispatch_lock;
+static pthread_once_t g_dispatch_lock_once = PTHREAD_ONCE_INIT;
+
+/**
+ * Create the recursive lock that guards the global context and backend singletons.
+ * @return (void)
+ */
+static void dispatch_lock_init(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_dispatch_lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+/**
+ * Take the dispatch lock (recursive, so backend probes may re-enter the dispatcher).
+ * @return (void)
+ */
+static void dispatch_lock(void) {
+    pthread_once(&g_dispatch_lock_once, dispatch_lock_init);
+    pthread_mutex_lock(&g_dispatch_lock);
+}
 static CMLHCQQueue* g_hcq_queues[CML_BACKEND_COUNT] = {0};
 static int g_dispatch_live_contexts                 = 0;
 static CMLPTXCodegen* g_ptx_cg                      = NULL;
@@ -135,8 +155,23 @@ static void dispatch_destroy_hcq_queues(void) {
 }
 
 static const char* backend_names[] = {
-    "CPU (Interpreter)", "CPU (LLVM JIT)", "NV (Userspace)", "CUDA",   "AM (Userspace)", "ROCm",
-    "NIR (Mesa)",        "Metal",          "Vulkan",         "WebGPU", "OpenCL",
+    "CPU (Interpreter)",
+    "CPU (LLVM JIT)",
+    "NV (Userspace)",
+    "CUDA",
+    "AM (Userspace)",
+    "ROCm",
+    "Metal",
+    "Vulkan",
+    "WebGPU",
+    "OpenCL",
+};
+
+/** Backends in preference order: hardware GPUs, then the LLVM JIT, then software GPU paths. */
+static const CMLBackendType k_backend_priority[CML_BACKEND_COUNT] = {
+    CML_BACKEND_NV,     CML_BACKEND_CUDA,         CML_BACKEND_AM,       CML_BACKEND_ROCM,
+    CML_BACKEND_OPENCL, CML_BACKEND_METAL,        CML_BACKEND_CPU_LLVM, CML_BACKEND_VULKAN,
+    CML_BACKEND_WEBGPU, CML_BACKEND_CPU_FALLBACK,
 };
 
 static const char* backend_descriptions[] = {
@@ -146,7 +181,6 @@ static const char* backend_descriptions[] = {
     "NVIDIA CUDA GPU acceleration",
     "AMD userspace driver (KFD ioctl)",
     "AMD ROCm GPU acceleration",
-    "Mesa NIR multi-vendor GPU",
     "Apple Metal GPU acceleration",
     "Vulkan/SPIR-V compute",
     "WebGPU via wgpu-native",
@@ -179,18 +213,9 @@ CMLDispatchContext* cml_dispatch_create(void) {
     ctx->backends[CML_BACKEND_CPU_FALLBACK].status       = CML_BACKEND_STATUS_AVAILABLE;
     ctx->backends[CML_BACKEND_CPU_FALLBACK].device_count = 1;
 
-    ctx->fallback_chain[0]  = CML_BACKEND_NV;
-    ctx->fallback_chain[1]  = CML_BACKEND_CUDA;
-    ctx->fallback_chain[2]  = CML_BACKEND_AM;
-    ctx->fallback_chain[3]  = CML_BACKEND_ROCM;
-    ctx->fallback_chain[4]  = CML_BACKEND_NIR;
-    ctx->fallback_chain[5]  = CML_BACKEND_METAL;
-    ctx->fallback_chain[6]  = CML_BACKEND_VULKAN;
-    ctx->fallback_chain[7]  = CML_BACKEND_OPENCL;
-    ctx->fallback_chain[8]  = CML_BACKEND_WEBGPU;
-    ctx->fallback_chain[9]  = CML_BACKEND_CPU_LLVM;
-    ctx->fallback_chain[10] = CML_BACKEND_CPU_FALLBACK;
-    ctx->fallback_count     = 11;
+    for (size_t i = 0; i < CML_BACKEND_COUNT; i++)
+        ctx->fallback_chain[i] = k_backend_priority[i];
+    ctx->fallback_count = CML_BACKEND_COUNT;
 
     ctx->preferred   = CML_BACKEND_CPU_LLVM;
     ctx->active      = CML_BACKEND_CPU_FALLBACK;
@@ -217,10 +242,6 @@ int cml_dispatch_init(CMLDispatchContext* ctx) {
 
     cml_dispatch_set_from_env(ctx);
 
-    if (!ctx->cache) {
-        ctx->cache = (struct CMLKernelCache*)cml_kernel_cache_create(256);
-    }
-
     LOG_INFO("Dispatch initialized. Active backend: %s", backend_names[ctx->active]);
     return 0;
 }
@@ -231,14 +252,7 @@ int cml_dispatch_init(CMLDispatchContext* ctx) {
  * @param ctx (CMLDispatchContext*)
  * @return (void)
  */
-void cml_dispatch_free(CMLDispatchContext* ctx) {
-    if (!ctx)
-        return;
-
-    if (ctx->cache) {
-        cml_kernel_cache_free((CMLKernelCache*)ctx->cache);
-        ctx->cache = NULL;
-    }
+static void dispatch_free_locked(CMLDispatchContext* ctx) {
 
 #ifdef CML_HAS_METAL
     if (ctx->backend_contexts[CML_BACKEND_METAL])
@@ -330,17 +344,32 @@ void cml_dispatch_free(CMLDispatchContext* ctx) {
 }
 
 /**
+ * Free a dispatch context under the dispatch lock.
+ * @param ctx (CMLDispatchContext*)
+ * @return (void)
+ */
+void cml_dispatch_free(CMLDispatchContext* ctx) {
+    if (!ctx)
+        return;
+    dispatch_lock();
+    dispatch_free_locked(ctx);
+    pthread_mutex_unlock(&g_dispatch_lock);
+}
+
+/**
  * Lazily create and initialize the process-wide dispatch context.
  * @return (CMLDispatchContext*)
  */
 CMLDispatchContext* cml_dispatch_get_global(void) {
+    dispatch_lock();
     if (!g_dispatch_ctx) {
         g_dispatch_ctx = cml_dispatch_create();
-        if (g_dispatch_ctx) {
+        if (g_dispatch_ctx)
             cml_dispatch_init(g_dispatch_ctx);
-        }
     }
-    return g_dispatch_ctx;
+    CMLDispatchContext* ctx = g_dispatch_ctx;
+    pthread_mutex_unlock(&g_dispatch_lock);
+    return ctx;
 }
 
 /**
@@ -349,9 +378,28 @@ CMLDispatchContext* cml_dispatch_get_global(void) {
  * @param ctx (CMLDispatchContext*)
  * @return (int)
  */
+static int dispatch_detect_locked(CMLDispatchContext* ctx);
+
+/**
+ * Probe every compiled-in backend under the dispatch lock.
+ * @param ctx (CMLDispatchContext*)
+ * @return (int)
+ */
 int cml_dispatch_detect_backends(CMLDispatchContext* ctx) {
     if (!ctx)
         return 0;
+    dispatch_lock();
+    int n = dispatch_detect_locked(ctx);
+    pthread_mutex_unlock(&g_dispatch_lock);
+    return n;
+}
+
+/**
+ * Probe body of cml_dispatch_detect_backends; the caller holds the dispatch lock.
+ * @param ctx (CMLDispatchContext*)
+ * @return (int)
+ */
+static int dispatch_detect_locked(CMLDispatchContext* ctx) {
 
     int available = 1;
 
@@ -498,15 +546,6 @@ int cml_dispatch_detect_backends(CMLDispatchContext* ctx) {
     }
 #endif
 
-#ifdef CML_HAS_NIR
-    if (cml_nir_available()) {
-        ctx->backends[CML_BACKEND_NIR].status       = CML_BACKEND_STATUS_AVAILABLE;
-        ctx->backends[CML_BACKEND_NIR].device_count = 1;
-        available++;
-        LOG_INFO("NIR/Mesa backend available");
-    }
-#endif
-
 #ifdef CML_HAS_METAL
     if (cml_metal_available()) {
         CMLMetalBackend* metal = cml_metal_backend_create();
@@ -607,29 +646,9 @@ CMLBackendType cml_dispatch_get_best_backend(CMLDispatchContext* ctx) {
     if (!ctx)
         return CML_BACKEND_CPU_FALLBACK;
 
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_NV))
-        return CML_BACKEND_NV;
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_CUDA))
-        return CML_BACKEND_CUDA;
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_AM))
-        return CML_BACKEND_AM;
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_ROCM))
-        return CML_BACKEND_ROCM;
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_OPENCL))
-        return CML_BACKEND_OPENCL;
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_NIR))
-        return CML_BACKEND_NIR;
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_METAL))
-        return CML_BACKEND_METAL;
-
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_CPU_LLVM))
-        return CML_BACKEND_CPU_LLVM;
-
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_VULKAN))
-        return CML_BACKEND_VULKAN;
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_WEBGPU))
-        return CML_BACKEND_WEBGPU;
-
+    for (size_t i = 0; i < CML_BACKEND_COUNT; i++)
+        if (cml_dispatch_backend_available(ctx, k_backend_priority[i]))
+            return k_backend_priority[i];
     return CML_BACKEND_CPU_FALLBACK;
 }
 
@@ -664,30 +683,6 @@ static int dispatch_execute_on_impl(CMLDispatchContext* ctx, CMLBackendType back
 
     if (!ctx || !ir)
         return -1;
-
-    if (ctx->cache) {
-        CMLKernelBackend kbackend = CML_KERNEL_CPU_FALLBACK;
-        switch (backend) {
-        case CML_BACKEND_CUDA:
-            kbackend = CML_KERNEL_CUDA;
-            break;
-        case CML_BACKEND_ROCM:
-            kbackend = CML_KERNEL_ROCM;
-            break;
-        case CML_BACKEND_METAL:
-            kbackend = CML_KERNEL_METAL;
-            break;
-        case CML_BACKEND_WEBGPU:
-            kbackend = CML_KERNEL_WEBGPU;
-            break;
-        case CML_BACKEND_CPU_LLVM:
-            kbackend = CML_KERNEL_CPU_LLVM;
-            break;
-        default:
-            break;
-        }
-        (void)cml_kernel_cache_lookup_ir((CMLKernelCache*)ctx->cache, ir, inputs, nin, kbackend);
-    }
 
     switch (backend) {
     case CML_BACKEND_CPU_FALLBACK: {
@@ -801,28 +796,6 @@ static int dispatch_execute_on_impl(CMLDispatchContext* ctx, CMLBackendType back
     }
 #else
         LOG_DEBUG("AM driver not compiled");
-        return -1;
-#endif
-
-    case CML_BACKEND_NIR:
-#ifdef CML_HAS_NIR
-    {
-        CMLNIRCompiler* nir = cml_nir_compiler_create(NIR_TARGET_NVK);
-        int r               = nir ? cml_nir_compile(nir, ir) : -1;
-        cml_nir_compiler_free(nir);
-#ifdef CML_HAS_VULKAN
-        CMLVulkanBackend* vk = (CMLVulkanBackend*)ctx->backend_contexts[CML_BACKEND_VULKAN];
-        if (r == 0 && vk && cml_vulkan_execute_graph(vk, ir) == 0) {
-            ctx->executions_total++;
-            return 0;
-        }
-#endif
-        (void)r;
-        LOG_DEBUG("NIR backend execution failed");
-        return -1;
-    }
-#else
-        LOG_DEBUG("NIR backend not compiled");
         return -1;
 #endif
 
@@ -1002,68 +975,6 @@ CMLBackendType cml_dispatch_select_backend(CMLDispatchContext* ctx, CMLGraph_t i
 }
 
 /**
- * (Re)create the kernel cache with `max_entries` capacity. Returns 0 on success.
- * @param ctx (CMLDispatchContext*)
- * @param max_entries (size_t)
- * @return (int)
- */
-int cml_dispatch_enable_cache(CMLDispatchContext* ctx, size_t max_entries) {
-    if (!ctx)
-        return -1;
-    if (ctx->cache)
-        cml_kernel_cache_free((CMLKernelCache*)ctx->cache);
-    ctx->cache = (struct CMLKernelCache*)cml_kernel_cache_create(max_entries);
-    return ctx->cache ? 0 : -1;
-}
-
-/**
- * Free and detach the kernel cache.
- * @param ctx (CMLDispatchContext*)
- * @return (void)
- */
-void cml_dispatch_disable_cache(CMLDispatchContext* ctx) {
-    if (!ctx || !ctx->cache)
-        return;
-    cml_kernel_cache_free((CMLKernelCache*)ctx->cache);
-    ctx->cache = NULL;
-}
-
-/**
- * Drop all cached kernels without destroying the cache.
- * @param ctx (CMLDispatchContext*)
- * @return (void)
- */
-void cml_dispatch_clear_cache(CMLDispatchContext* ctx) {
-    if (!ctx || !ctx->cache)
-        return;
-    kernel_cache_clear((CMLKernelCache*)ctx->cache);
-}
-
-/**
- * Report hit/miss counts and cache size, from the live kernel cache when present.
- * @param ctx (CMLDispatchContext*)
- * @param hits (size_t*)
- * @param misses (size_t*)
- * @param size (size_t*)
- * @return (void)
- */
-void cml_dispatch_cache_stats(CMLDispatchContext* ctx, size_t* hits, size_t* misses, size_t* size) {
-    if (!ctx)
-        return;
-    if (ctx->cache) {
-        size_t count = 0;
-        kernel_cache_stats((CMLKernelCache*)ctx->cache, hits, misses, &count, size);
-    } else {
-        if (hits)
-            *hits = ctx->cache_hits;
-        if (misses)
-            *misses = ctx->cache_misses;
-        if (size)
-            *size = 0;
-    }
-}
-
-/**
  * Print the context's backend table and execution statistics to stdout.
  * @param ctx (CMLDispatchContext*)
  * @return (void)
@@ -1107,8 +1018,6 @@ void cml_dispatch_print_status(CMLDispatchContext* ctx) {
 
     printf("\nStatistics:\n");
     printf("  Total executions: %zu\n", ctx->executions_total);
-    printf("  Cache hits: %zu\n", ctx->cache_hits);
-    printf("  Cache misses: %zu\n", ctx->cache_misses);
     printf("  Fallbacks used: %zu\n", ctx->fallbacks_used);
     printf("\n");
 }
@@ -1233,8 +1142,6 @@ int cml_dispatch_set_from_env(CMLDispatchContext* ctx) {
     } else if (strcasecmp(env, "am") == 0 || strcasecmp(env, "am_driver") == 0 ||
                strcasecmp(env, "kfd") == 0) {
         backend = CML_BACKEND_AM;
-    } else if (strcasecmp(env, "nir") == 0 || strcasecmp(env, "mesa") == 0) {
-        backend = CML_BACKEND_NIR;
     } else if (strcasecmp(env, "webgpu") == 0 || strcasecmp(env, "wgpu") == 0) {
         backend = CML_BACKEND_WEBGPU;
     } else if (strcasecmp(env, "opencl") == 0 || strcasecmp(env, "cl") == 0) {

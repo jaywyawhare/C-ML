@@ -274,12 +274,6 @@ if(ENABLE_AM_DRIVER)
     message(STATUS "AM userspace driver enabled")
 endif()
 
-option(ENABLE_NIR "Enable Mesa NIR multi-vendor GPU backend" OFF)
-if(ENABLE_NIR)
-    add_definitions(-DCML_HAS_NIR)
-    message(STATUS "NIR/Mesa backend enabled (dynamic loading)")
-endif()
-
 option(ENABLE_ONNX "Enable ONNX model loading and execution" ON)
 if(ENABLE_ONNX)
     add_definitions(-DCML_HAS_ONNX)
@@ -396,8 +390,6 @@ set(OPS_SOURCES
     src/ops/ir/fused_codegen.c
     src/ops/ir/runtime_compiler.c
     src/ops/ir/graph_capture.c
-    src/ops/ir/nir_compiler.c
-    src/ops/ir/hcq_nir.c
     src/ops/ir/z3_verify.c
     src/ops/ir/compiler_viz.c
     src/ops/ir/process_replay.c
@@ -441,20 +433,6 @@ list(APPEND OPS_SOURCES
     src/ops/ir/gpu/spirv_codegen.c
     src/ops/ir/gpu/opencl_ir_backend.c
 )
-
-if(ENABLE_NIR)
-    # nir_compiler.c / hcq_nir.c are always compiled (test_nir_compiler links
-    # them unconditionally); the option activates their dispatch integration
-    # via CML_HAS_NIR. The old `list(APPEND ...)` here double-compiled both TUs.
-    add_definitions(-DCML_HAS_NIR)
-endif()
-
-option(ENABLE_NAK "Enable NAK (Nouveau Architecture Kompiler) backend" OFF)
-if(ENABLE_NAK)
-    add_definitions(-DCML_HAS_NAK)
-    message(STATUS "NAK backend enabled (dynamic loading)")
-endif()
-list(APPEND OPS_SOURCES src/ops/ir/gpu/nak_backend.c)
 
 # fusion_schedule.c / linearize.c are already in the OPS_SOURCES base list.
 list(APPEND OPS_SOURCES src/ops/ir/spec.c src/ops/ir/late_passes.c)
@@ -1106,6 +1084,6 @@ message(STATUS "")
 message(STATUS "C-ML ${PROJECT_VERSION} (${CMAKE_BUILD_TYPE})")
 message(STATUS "  LLVM: ${LLVM_BACKEND_FOUND}  CUDA: ${CUDAToolkit_FOUND}  ROCm: ${hip_FOUND}  Metal: ${METAL_FOUND}")
 message(STATUS "  Vulkan: ${ENABLE_VULKAN}  WebGPU: ${ENABLE_WEBGPU}  OpenCL: ${OpenCL_FOUND}")
-message(STATUS "  NV Driver: ${ENABLE_NV_DRIVER}  AM Driver: ${ENABLE_AM_DRIVER}  NIR: ${ENABLE_NIR}  NAK: ${ENABLE_NAK}")
+message(STATUS "  NV Driver: ${ENABLE_NV_DRIVER}  AM Driver: ${ENABLE_AM_DRIVER}")
 message(STATUS "  Tests: ${BUILD_TESTS}  Examples: ${BUILD_EXAMPLES}  Sim: ${BUILD_SIM}  Fuzz: ${BUILD_FUZZ}  Distributed: ${ENABLE_DISTRIBUTED}  IB: ${ENABLE_IB_TRANSPORT}")
 message(STATUS "")

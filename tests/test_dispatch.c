@@ -306,7 +306,7 @@ static int test_statistics(void) {
 
     cml_dispatch_init(ctx);
 
-    if (ctx->executions_total != 0 || ctx->cache_hits != 0 || ctx->cache_misses != 0) {
+    if (ctx->executions_total != 0 || ctx->fallbacks_used != 0) {
         cml_dispatch_free(ctx);
         return 0;
     }
