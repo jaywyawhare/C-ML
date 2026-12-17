@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <stdbool.h>
+#include <pthread.h>
 #include "alloc/cml_allocator.h"
 
 #define OP_CACHE_SIZE 1024
@@ -40,8 +41,11 @@ struct CMLLLVMBackend {
     LLVMTargetMachineRef tm;
     bool initialized;
     int kernel_count;
+    pthread_mutex_t lock;
     KernelCacheSlot op_cache[OP_CACHE_SIZE];
 };
+
+#define JIT_UNHANDLED 1
 
 /**
  * FNV-1a over (type, up to four shape dims). key 0 is reserved for "empty".
@@ -102,6 +106,7 @@ CMLLLVMBackend* cml_llvm_backend_init(void) {
     CMLLLVMBackend* b = cml_calloc(1, sizeof(CMLLLVMBackend));
     if (!b)
         return NULL;
+    pthread_mutex_init(&b->lock, NULL);
 
     char* triple = LLVMGetDefaultTargetTriple();
     LLVMTargetRef target;
@@ -155,6 +160,7 @@ void cml_llvm_backend_destroy(CMLLLVMBackend* backend) {
         LLVMOrcDisposeLLJIT(backend->jit);
     if (backend->tm)
         LLVMDisposeTargetMachine(backend->tm);
+    pthread_mutex_destroy(&backend->lock);
     cml_free(backend);
 }
 
@@ -1584,7 +1590,7 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
     Tensor* out = node->output;
 
     if (node->type == UOP_EXPAND)
-        return cpu_execute_node(node);
+        return JIT_UNHANDLED;
 
     if (!out->data && out->numel > 0) {
         out->data = cml_buffer_cache_alloc(out->numel * cml_dtype_size(out->dtype));
@@ -1604,56 +1610,56 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
                  (type == UOP_ADD || type == UOP_SUB || type == UOP_MUL || type == UOP_DIV ||
                   type == UOP_MAX || type == UOP_NEG || type == UOP_ABS || type == UOP_SQUARE);
     if (edt != DTYPE_FLOAT32 && !f64_ok && !int_ok)
-        return cpu_execute_node(node);
+        return JIT_UNHANDLED;
     for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
         if (node->inputs[_i] && node->inputs[_i]->dtype != edt)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
     }
 
     for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
         Tensor* _in = node->inputs[_i];
         if (_in && (!_in->is_contiguous || _in->storage_offset != 0))
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
     }
 
     for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
         if (node->inputs[_i] && !jit_bcast_is_exact(node->inputs[_i], out))
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
     }
 
     if (type == UOP_CONV2D || type == UOP_STRIDE || type == UOP_SLICE ||
         cml_ir_node_host_fused(node))
-        return cpu_execute_node(node);
+        return JIT_UNHANDLED;
 
     if (type == UOP_MATMUL) {
         if (node->num_inputs >= 2 && node->inputs[1] &&
             node->inputs[1]->quant_type != CML_QUANT_NONE)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         extern CMLBlasContext* get_blas_context(void);
         CMLBlasContext* blas = get_blas_context();
         if (blas && blas->initialized)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
     }
 
     if (type == UOP_FUSED_ELEMENTWISE)
-        return cpu_execute_node(node);
+        return JIT_UNHANDLED;
 
     int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 
     if (is_binary_op(type)) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         s0 = (int64_t)out->numel;
         s1 = (int64_t)node->inputs[0]->numel;
         s2 = (int64_t)node->inputs[1]->numel;
     } else if (is_unary_op(type)) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         s0 = (int64_t)out->numel;
         s1 = (int64_t)node->inputs[0]->numel;
     } else if (is_reduction(type)) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         Tensor* inp   = node->inputs[0];
         int64_t outer = 1, inner = 1, count = (int64_t)inp->numel;
         ReduceParams* rp = (ReduceParams*)node->params;
@@ -1672,18 +1678,18 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             }
         }
         if ((int64_t)out->numel != outer * inner || count <= 0 || inp->numel == 0)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         s0 = (int64_t)inp->numel;
         s1 = outer;
         s2 = inner;
         s3 = count;
     } else if (type == UOP_MATMUL) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         Tensor* a = node->inputs[0];
         Tensor* b = node->inputs[1];
         if (a->ndim < 2 || b->ndim < 2 || a->shape[a->ndim - 1] != b->shape[b->ndim - 2])
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         s0 = (int64_t)a->shape[a->ndim - 2];
         s1 = (int64_t)b->shape[b->ndim - 1];
         s2 = (int64_t)a->shape[a->ndim - 1];
@@ -1692,14 +1698,14 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
     } else if (type == UOP_WHERE) {
         if (node->num_inputs < 3 || !node->inputs[0]->data || !node->inputs[1]->data ||
             !node->inputs[2]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         s0 = (int64_t)out->numel;
         s1 = (int64_t)node->inputs[0]->numel;
         s2 = (int64_t)node->inputs[1]->numel;
         s3 = (int64_t)node->inputs[2]->numel;
     } else if (type == UOP_GATHER) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         Tensor* inp      = node->inputs[0];
         Tensor* idx      = node->inputs[1];
         GatherParams* gp = (GatherParams*)node->params;
@@ -1708,12 +1714,12 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             dim += inp->ndim;
         if (inp->ndim != 2 || idx->ndim != 1 || dim != inp->ndim - 1 ||
             out->numel != (size_t)inp->shape[0] || idx->numel != (size_t)inp->shape[0])
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         const float* _ix = (const float*)idx->data;
         for (size_t _k = 0; _k < idx->numel; _k++) {
             float _v = _ix[_k];
             if (!(_v >= 0.0f && _v < (float)inp->shape[1]) || _v != (float)(int64_t)_v)
-                return cpu_execute_node(node);
+                return JIT_UNHANDLED;
         }
         s0 = (int64_t)out->numel;
         s1 = (int64_t)inp->shape[inp->ndim - 1];
@@ -1721,24 +1727,25 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         PermuteParams* _pp = (PermuteParams*)node->params;
         if (node->num_inputs < 1 || !node->inputs[0]->data || node->inputs[0]->ndim != 2 || !_pp ||
             !_pp->perm || _pp->num_dims != 2 || _pp->perm[0] != 1 || _pp->perm[1] != 0)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         s0 = (int64_t)node->inputs[0]->shape[0];
         s1 = (int64_t)node->inputs[0]->shape[1];
     } else if (type == UOP_RESHAPE || type == UOP_EXPAND) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         s0 = (int64_t)out->numel;
         s1 = (int64_t)node->inputs[0]->numel;
     } else {
         LOG_DEBUG("LLVM: Unsupported op %d, CPU fallback", type);
-        return cpu_execute_node(node);
+        return JIT_UNHANDLED;
     }
 
     uint64_t key    = shape_key(type, s0, s1, s2, s3) ^ ((uint64_t)edt * 0x9E3779B97F4A7C15ULL);
     int64_t dims[5] = {((int64_t)type << 8) | (int64_t)edt | (out->numel == 1 ? 1LL << 40 : 0), s0,
                        s1, s2, s3};
     unsigned slot   = 0;
-    kernel_fn_t fn  = cache_lookup(backend, key, dims, &slot);
+    pthread_mutex_lock(&backend->lock);
+    kernel_fn_t fn = cache_lookup(backend, key, dims, &slot);
 
     if (!fn) {
         char fn_name[64];
@@ -1746,8 +1753,10 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
 
         LLVMOrcThreadSafeContextRef tsc = NULL;
         LLVMContextRef kern_ctx         = open_kernel_ctx(&tsc);
-        if (!kern_ctx)
-            return cpu_execute_node(node);
+        if (!kern_ctx) {
+            pthread_mutex_unlock(&backend->lock);
+            return JIT_UNHANDLED;
+        }
 
         LLVMModuleRef mod = NULL;
 
@@ -1774,19 +1783,19 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             mod = build_reshape_op(kern_ctx, fn_name, s0);
         } else if (type == UOP_EXPAND) {
             mod = build_expand_op(kern_ctx, fn_name, s0, s1);
-        } else {
-            dispose_kernel_ctx(kern_ctx, tsc);
-            return cpu_execute_node(node);
         }
 
         if (!mod) {
             dispose_kernel_ctx(kern_ctx, tsc);
-            return cpu_execute_node(node);
+            pthread_mutex_unlock(&backend->lock);
+            return JIT_UNHANDLED;
         }
 
         fn = compile_and_lookup(backend, mod, tsc, fn_name);
-        if (!fn)
-            return cpu_execute_node(node);
+        if (!fn) {
+            pthread_mutex_unlock(&backend->lock);
+            return JIT_UNHANDLED;
+        }
 
         backend->op_cache[slot].key = key;
         memcpy(backend->op_cache[slot].dims, dims, sizeof(dims));
@@ -1795,34 +1804,35 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             "LLVM: Compiled shape-specialized kernel op=%d shape=[%lld,%lld,%lld,%lld] ('%s')",
             type, (long long)s0, (long long)s1, (long long)s2, (long long)s3, fn_name);
     }
+    pthread_mutex_unlock(&backend->lock);
 
     if (is_binary_op(type)) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         jb_run((void*)fn, (float*)node->inputs[0]->data, (float*)node->inputs[1]->data,
                (float*)out->data, (int64_t)out->numel, (int64_t)node->inputs[0]->numel,
                (int64_t)node->inputs[1]->numel);
     } else if (is_unary_op(type)) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         ju_run((void*)fn, (float*)node->inputs[0]->data, (float*)out->data, (int64_t)out->numel,
                (int64_t)node->inputs[0]->numel);
     } else if (is_reduction(type)) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         typedef void (*rfn_t)(float*, float*, int64_t);
         ((rfn_t)(void*)fn)((float*)node->inputs[0]->data, (float*)out->data,
                            (int64_t)node->inputs[0]->numel);
     } else if (type == UOP_MATMUL) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         Tensor* a = node->inputs[0];
         Tensor* b = node->inputs[1];
         if (a->ndim < 2 || b->ndim < 2)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         size_t mn = (size_t)a->shape[a->ndim - 2] * (size_t)b->shape[b->ndim - 1];
         if (out->numel != mn)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         typedef void (*mfn_t)(float*, float*, float*, int64_t, int64_t, int64_t);
         ((mfn_t)(void*)fn)((float*)a->data, (float*)b->data, (float*)out->data,
                            (int64_t)a->shape[a->ndim - 2], (int64_t)b->shape[b->ndim - 1],
@@ -1834,30 +1844,30 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
     } else if (type == UOP_WHERE) {
         if (node->num_inputs < 3 || !node->inputs[0]->data || !node->inputs[1]->data ||
             !node->inputs[2]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         jw_run((void*)fn, (float*)node->inputs[0]->data, (float*)node->inputs[1]->data,
                (float*)node->inputs[2]->data, (float*)out->data, (int64_t)out->numel,
                (int64_t)node->inputs[0]->numel, (int64_t)node->inputs[1]->numel,
                (int64_t)node->inputs[2]->numel);
     } else if (type == UOP_GATHER) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         Tensor* inp = node->inputs[0];
         if (inp->ndim < 2)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         typedef void (*gfn_t)(float*, float*, float*, int64_t, int64_t);
         ((gfn_t)(void*)fn)((float*)inp->data, (float*)node->inputs[1]->data, (float*)out->data,
                            (int64_t)out->numel, (int64_t)inp->shape[inp->ndim - 1]);
     } else if (type == UOP_PERMUTE) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         Tensor* inp = node->inputs[0];
         typedef void (*pfn_t)(float*, float*, int64_t, int64_t);
         ((pfn_t)(void*)fn)((float*)inp->data, (float*)out->data, (int64_t)inp->shape[0],
                            (int64_t)inp->shape[1]);
     } else if (type == UOP_RESHAPE || type == UOP_EXPAND) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
-            return cpu_execute_node(node);
+            return JIT_UNHANDLED;
         typedef void (*cfn_t)(float*, float*, int64_t, int64_t);
         ((cfn_t)(void*)fn)((float*)node->inputs[0]->data, (float*)out->data, (int64_t)out->numel,
                            (int64_t)node->inputs[0]->numel);
@@ -1869,8 +1879,7 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
 }
 
 /**
- * Execute a single node via the JIT (falls back to the interpreter internally
- * for unsupported ops / shapes). Public entry for the default execution path.
+ * Execute a single node via the JIT; nonzero means the caller must run it elsewhere.
  * @param backend (CMLLLVMBackend*)
  * @param node (struct IRNode*)
  * @return (int)
@@ -1893,15 +1902,10 @@ int cml_llvm_execute(CMLLLVMBackend* backend, CMLGraph_t ir) {
     struct IRNode* node = ir->head;
     while (node) {
         if (!node->is_executed) {
-            if (llvm_execute_node(backend, node) != 0) {
-                if (cpu_execute_node(node) != 0) {
-                    LOG_ERROR("LLVM: node %s failed on JIT and interpreter",
-                              uop_type_to_string(node->type));
-                    return -1;
-                }
-                node->is_executed = true;
-                if (node->output)
-                    node->output->is_executed = true;
+            if (llvm_execute_node(backend, node) != 0 && cpu_execute_node(node) != 0) {
+                LOG_ERROR("LLVM: node %s failed on JIT and interpreter",
+                          uop_type_to_string(node->type));
+                return -1;
             }
         }
         node = node->next;
@@ -1923,15 +1927,10 @@ int cml_llvm_execute_up_to(CMLLLVMBackend* backend, CMLGraph_t ir, struct IRNode
     struct IRNode* node = ir->head;
     while (node) {
         if (!node->is_executed) {
-            if (llvm_execute_node(backend, node) != 0) {
-                if (cpu_execute_node(node) != 0) {
-                    LOG_ERROR("LLVM: node %s failed on JIT and interpreter",
-                              uop_type_to_string(node->type));
-                    return -1;
-                }
-                node->is_executed = true;
-                if (node->output)
-                    node->output->is_executed = true;
+            if (llvm_execute_node(backend, node) != 0 && cpu_execute_node(node) != 0) {
+                LOG_ERROR("LLVM: node %s failed on JIT and interpreter",
+                          uop_type_to_string(node->type));
+                return -1;
             }
         }
         if (node == target_node)
