@@ -506,6 +506,7 @@ set(NN_SOURCES
     src/nn/state.c
     src/nn/parametrize.c
     src/nn/grid_sample.c
+    src/nn/roi_ops.c
     src/nn/distributions.c
     src/nn/distributions_ext.c
     src/nn/packed_sequence.c
