@@ -4,6 +4,7 @@
 #include "nn.h"
 #include "tensor/tensor.h"
 #include "optim.h"
+#include <stdint.h>
 #include <stdio.h>
 
 #ifdef __cplusplus
@@ -26,6 +27,34 @@ int optimizer_save_stream(Optimizer* optimizer, FILE* file);
 int optimizer_load_stream(Optimizer* optimizer, FILE* file);
 
 int tensor_load_checked(Tensor* dst, Tensor* src, const char* key);
+bool cml_stream_has_bytes(FILE* file, uint64_t need);
+uint8_t* cml_read_file(const char* path, size_t max_len, size_t* out_len);
+
+/**
+ * Little-endian uint16 at @p p.
+ * @param p (const uint8_t*)
+ * @return (uint16_t)
+ */
+static inline uint16_t cml_rd_le16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+/**
+ * Little-endian uint32 at @p p.
+ * @param p (const uint8_t*)
+ * @return (uint32_t)
+ */
+static inline uint32_t cml_rd_le32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/**
+ * Little-endian uint64 at @p p.
+ * @param p (const uint8_t*)
+ * @return (uint64_t)
+ */
+static inline uint64_t cml_rd_le64(const uint8_t* p) {
+    return (uint64_t)cml_rd_le32(p) | ((uint64_t)cml_rd_le32(p + 4) << 32);
+}
+
 FILE* cml_atomic_open(const char* path);
 int cml_atomic_commit(FILE* f, const char* path, bool ok);
 

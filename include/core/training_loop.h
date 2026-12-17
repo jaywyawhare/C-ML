@@ -62,6 +62,9 @@ typedef struct LRScheduler {
 
     int last_epoch;
     float current_lr;
+
+    float* base_lrs;
+    int num_base_lrs;
 } LRScheduler;
 
 LRScheduler* lr_scheduler_step(Optimizer* optimizer, int step_size, float gamma);

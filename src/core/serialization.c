@@ -114,6 +114,8 @@ void module_named_parameters_free(NamedParameter* named_params, int num_params) 
     cml_free(named_params);
 }
 
+static Tensor* tensor_read_stream_on(FILE* file, bool saved_device);
+
 #define MODEL_MAGIC "CMLM"
 #define MODEL_VERSION 2
 #define MODEL_VERSION_MIN 1
@@ -462,8 +464,79 @@ int module_save(Module* module, const char* filepath) {
 }
 
 /**
- * Load a module from a "CMLM" stream, matching records to parameters by name (then
- * index) and copying only on shape/dtype agreement; v1 files (no buffers) are accepted.
+ * Read count named tensor records into targets by name (or index when unnamed); fails on I/O
+ * errors, shape mismatches, or targets left unloaded.
+ * @param file (FILE*)
+ * @param count (int)
+ * @param targets (NamedBuffer*)
+ * @param num_targets (int)
+ * @param what (const char*)
+ * @return (int)
+ */
+static int load_named_records(FILE* file, int count, NamedBuffer* targets, int num_targets,
+                              const char* what) {
+    bool* loaded = cml_calloc((size_t)(num_targets > 0 ? num_targets : 1), 1);
+    if (!loaded)
+        return -1;
+    int rc = 0;
+    for (int i = 0; i < count; i++) {
+        int32_t name_len = 0;
+        if (fread(&name_len, sizeof(int32_t), 1, file) != 1 || name_len < 0) {
+            LOG_ERROR("Failed to read name length for %s %d", what, i);
+            rc = -1;
+            break;
+        }
+        char* name = NULL;
+        if (name_len > 0) {
+            name = cml_malloc((size_t)name_len + 1);
+            if (!name || fread(name, 1, (size_t)name_len, file) != (size_t)name_len) {
+                LOG_ERROR("Failed to read name for %s %d", what, i);
+                cml_free(name);
+                rc = -1;
+                break;
+            }
+            name[name_len] = '\0';
+        }
+        Tensor* record = tensor_read_stream_on(file, false);
+        if (!record) {
+            LOG_ERROR("Failed to read tensor for %s %d", what, i);
+            cml_free(name);
+            rc = -1;
+            break;
+        }
+        int target = -1;
+        if (name) {
+            for (int j = 0; j < num_targets; j++)
+                if (targets[j].name && strcmp(targets[j].name, name) == 0) {
+                    target = j;
+                    break;
+                }
+        } else if (i < num_targets) {
+            target = i;
+        }
+        if (target < 0 || !targets[target].tensor)
+            LOG_WARNING("Ignoring unexpected %s record '%s'", what, name ? name : "(unnamed)");
+        else if (tensor_load_checked(targets[target].tensor, record, name) != 0)
+            rc = -1;
+        else
+            loaded[target] = true;
+        cml_free(name);
+        tensor_free(record);
+    }
+    for (int j = 0; rc == 0 && j < num_targets; j++) {
+        if (targets[j].tensor && !loaded[j]) {
+            LOG_ERROR("Missing %s '%s' in model file", what,
+                      targets[j].name ? targets[j].name : "(unnamed)");
+            rc = -1;
+        }
+    }
+    cml_free(loaded);
+    return rc;
+}
+
+/**
+ * Load a module from a "CMLM" stream, staging records on the CPU and copying them onto each
+ * parameter's own device; fails when a parameter (or, for v2, a buffer) has no record.
  * @param module (Module*)
  * @param file (FILE*)
  * @return (int)
@@ -494,156 +567,42 @@ int module_load_stream(Module* module, FILE* file) {
                   MODEL_VERSION);
         return -1;
     }
-    int32_t num_params_int;
-    if (fread(&num_params_int, sizeof(int32_t), 1, file) != 1) {
+    int32_t num_params = 0;
+    if (fread(&num_params, sizeof(int32_t), 1, file) != 1 || num_params < 0) {
         LOG_ERROR("Failed to read number of parameters");
         return -1;
     }
-    int num_params = (int)num_params_int;
-    if (num_params < 0) {
-        LOG_ERROR("Invalid parameter count %d", num_params);
-        return -1;
-    }
-    int rc                        = 0;
     NamedParameter* module_params = NULL;
     int module_num_params         = 0;
     if (module_named_parameters(module, &module_params, &module_num_params) != 0) {
         LOG_ERROR("Failed to get module parameters");
         return -1;
     }
-    for (int i = 0; i < num_params; i++) {
-        int32_t name_len_int;
-        if (fread(&name_len_int, sizeof(int32_t), 1, file) != 1) {
-            LOG_ERROR("Failed to read name length for parameter %d", i);
-            module_named_parameters_free(module_params, module_num_params);
-            return -1;
-        }
-        int name_len = (int)name_len_int;
-        char* name   = NULL;
-        if (name_len < 0) {
-            LOG_ERROR("Invalid name length for parameter %d", i);
-            module_named_parameters_free(module_params, module_num_params);
-            return -1;
-        }
-        if (name_len > 0) {
-            name = cml_malloc((size_t)name_len + 1);
-            if (!name) {
-                LOG_ERROR("Failed to allocate name buffer");
-                module_named_parameters_free(module_params, module_num_params);
-                return -1;
-            }
-
-            size_t name_len_size = (size_t)name_len;
-            if (fread(name, 1, name_len_size, file) != name_len_size) {
-                LOG_ERROR("Failed to read name for parameter %d", i);
-                cml_free(name);
-                module_named_parameters_free(module_params, module_num_params);
-                return -1;
-            }
-            name[name_len] = '\0';
-        }
-        Tensor* loaded_tensor = tensor_read_stream(file);
-        if (!loaded_tensor) {
-            LOG_ERROR("Failed to read tensor for parameter %d", i);
-            if (name) {
-                cml_free(name);
-            }
-            module_named_parameters_free(module_params, module_num_params);
-            return -1;
-        }
-        Parameter* target_param = NULL;
-        if (name) {
-            for (int j = 0; j < module_num_params; j++) {
-                if (module_params[j].name && strcmp(module_params[j].name, name) == 0) {
-                    target_param = module_params[j].parameter;
-                    break;
-                }
-            }
-        } else if (i < module_num_params) {
-            target_param = module_params[i].parameter;
-        }
-
-        if (target_param && target_param->tensor &&
-            tensor_load_checked(target_param->tensor, loaded_tensor, name) != 0)
-            rc = -1;
-
-        if (name) {
-            cml_free(name);
-        }
-        tensor_free(loaded_tensor);
+    NamedBuffer* param_targets =
+        cml_calloc((size_t)(module_num_params > 0 ? module_num_params : 1), sizeof(NamedBuffer));
+    int rc = param_targets ? 0 : -1;
+    for (int j = 0; param_targets && j < module_num_params; j++) {
+        param_targets[j].name = module_params[j].name;
+        param_targets[j].tensor =
+            module_params[j].parameter ? module_params[j].parameter->tensor : NULL;
     }
-
+    if (param_targets)
+        rc = load_named_records(file, num_params, param_targets, module_num_params, "parameter");
+    cml_free(param_targets);
     module_named_parameters_free(module_params, module_num_params);
-
-    if (version < 2)
+    if (rc != 0 || version < 2)
         return rc;
 
-    int32_t num_buffers_int = 0;
-    if (fread(&num_buffers_int, sizeof(int32_t), 1, file) != 1) {
+    int32_t num_buffers = 0;
+    if (fread(&num_buffers, sizeof(int32_t), 1, file) != 1 || num_buffers < 0) {
         LOG_ERROR("Failed to read number of buffers");
         return -1;
     }
-
     NamedBuffer* module_buffers = NULL;
     int module_num_buffers      = 0;
     if (module_named_buffers(module, &module_buffers, &module_num_buffers) != 0)
         return -1;
-
-    for (int i = 0; i < (int)num_buffers_int; i++) {
-        int32_t name_len_int = 0;
-        if (fread(&name_len_int, sizeof(int32_t), 1, file) != 1) {
-            LOG_ERROR("Failed to read name length for buffer %d", i);
-            rc = -1;
-            break;
-        }
-        char* name   = NULL;
-        int name_len = (int)name_len_int;
-        if (name_len < 0) {
-            LOG_ERROR("Invalid name length for buffer %d", i);
-            rc = -1;
-            break;
-        }
-        if (name_len > 0) {
-            name = cml_malloc((size_t)name_len + 1);
-            if (!name) {
-                rc = -1;
-                break;
-            }
-            if (fread(name, 1, (size_t)name_len, file) != (size_t)name_len) {
-                LOG_ERROR("Failed to read name for buffer %d", i);
-                cml_free(name);
-                rc = -1;
-                break;
-            }
-            name[name_len] = '\0';
-        }
-
-        Tensor* loaded = tensor_read_stream(file);
-        if (!loaded) {
-            LOG_ERROR("Failed to read tensor for buffer %d", i);
-            cml_free(name);
-            rc = -1;
-            break;
-        }
-
-        Tensor* target = NULL;
-        if (name) {
-            for (int j = 0; j < module_num_buffers; j++)
-                if (module_buffers[j].name && strcmp(module_buffers[j].name, name) == 0) {
-                    target = module_buffers[j].tensor;
-                    break;
-                }
-        } else if (i < module_num_buffers) {
-            target = module_buffers[i].tensor;
-        }
-
-        if (target && tensor_load_checked(target, loaded, name) != 0)
-            rc = -1;
-
-        cml_free(name);
-        tensor_free(loaded);
-    }
-
+    rc = load_named_records(file, num_buffers, module_buffers, module_num_buffers, "buffer");
     module_named_buffers_free(module_buffers, module_num_buffers);
     return rc;
 }
@@ -668,10 +627,6 @@ int module_load(Module* module, const char* filepath) {
 
     int result = module_load_stream(module, file);
     fclose(file);
-
-    if (result == 0) {
-    }
-
     return result;
 }
 
@@ -797,12 +752,66 @@ int tensor_write_file(Tensor* tensor, const char* filepath) {
 }
 
 /**
- * Read a tensor from a "CMLT" stream, allocating it and copying data to its device;
- * NULL on bad magic/version or I/O failure.
+ * True unless the stream is seekable and holds fewer than @p need bytes past the cursor, so
+ * loaders can reject header-declared sizes before allocating for them.
  * @param file (FILE*)
+ * @param need (uint64_t)
+ * @return (bool)
+ */
+bool cml_stream_has_bytes(FILE* file, uint64_t need) {
+    off_t pos = ftello(file);
+    if (pos < 0 || fseeko(file, 0, SEEK_END) != 0)
+        return true;
+    off_t end = ftello(file);
+    if (fseeko(file, pos, SEEK_SET) != 0)
+        return false;
+    return end >= pos && (uint64_t)(end - pos) >= need;
+}
+
+/**
+ * Read a whole file into a new NUL-terminated buffer (the NUL is not counted in @p out_len);
+ * NULL on I/O failure, when the file exceeds @p max_len bytes, or out of memory.
+ * @param path (const char*)
+ * @param max_len (size_t)
+ * @param out_len (size_t*)
+ * @return (uint8_t*)
+ */
+uint8_t* cml_read_file(const char* path, size_t max_len, size_t* out_len) {
+    if (out_len)
+        *out_len = 0;
+    FILE* f = path ? fopen(path, "rb") : NULL;
+    if (!f)
+        return NULL;
+    off_t size = -1;
+    if (fseeko(f, 0, SEEK_END) == 0)
+        size = ftello(f);
+    if (size < 0 || (uint64_t)size > (uint64_t)max_len || (uint64_t)size >= SIZE_MAX ||
+        fseeko(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n     = (size_t)size;
+    uint8_t* buf = (uint8_t*)cml_malloc(n + 1);
+    if (!buf || fread(buf, 1, n, f) != n) {
+        cml_free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    buf[n] = 0;
+    if (out_len)
+        *out_len = n;
+    return buf;
+}
+
+/**
+ * Read a "CMLT" tensor onto its saved device, or onto the CPU when @p saved_device is false;
+ * the payload size is checked against the stream before anything is allocated.
+ * @param file (FILE*)
+ * @param saved_device (bool)
  * @return (Tensor*)
  */
-Tensor* tensor_read_stream(FILE* file) {
+static Tensor* tensor_read_stream_on(FILE* file, bool saved_device) {
     if (!file) {
         LOG_ERROR("Invalid arguments to tensor_read_stream");
         return NULL;
@@ -877,6 +886,13 @@ Tensor* tensor_read_stream(FILE* file) {
         cml_free(shape);
         return NULL;
     }
+    if (!cml_stream_has_bytes(file, data_size)) {
+        LOG_ERROR("Tensor stream is truncated: header declares %zu data bytes", data_size);
+        cml_free(shape);
+        return NULL;
+    }
+    if (!saved_device)
+        device = DEVICE_CPU;
     TensorConfig config = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
     Tensor* tensor      = tensor_empty(shape, ndim, &config);
     cml_free(shape);
@@ -918,6 +934,14 @@ Tensor* tensor_read_stream(FILE* file) {
 }
 
 /**
+ * Read a tensor from a "CMLT" stream, allocating it and copying data to its saved device;
+ * NULL on bad magic/version, a truncated payload or I/O failure.
+ * @param file (FILE*)
+ * @return (Tensor*)
+ */
+Tensor* tensor_read_stream(FILE* file) { return tensor_read_stream_on(file, true); }
+
+/**
  * Load a tensor from a file via tensor_read_stream.
  * @param filepath (const char*)
  * @return (Tensor*)
@@ -936,10 +960,6 @@ Tensor* tensor_read_file(const char* filepath) {
 
     Tensor* tensor = tensor_read_stream(file);
     fclose(file);
-
-    if (tensor) {
-    }
-
     return tensor;
 }
 

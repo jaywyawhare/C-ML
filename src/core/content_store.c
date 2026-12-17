@@ -37,6 +37,48 @@ CMLCasKey cml_cas_hash_bytes(const void* data, size_t bytes) {
 }
 
 /**
+ * @brief Key a tensor by dtype, rank, shape and bytes, so equal bytes under another shape or
+ * dtype never share an entry.
+ * @param dtype DType
+ * @param ndim int
+ * @param shape const int*
+ * @param data const void*
+ * @param bytes size_t
+ * @return CMLCasKey
+ */
+static CMLCasKey cas_tensor_key(DType dtype, int ndim, const int* shape, const void* data,
+                                size_t bytes) {
+    int64_t hdr[2 + CAS_MAXDIM] = {(int64_t)dtype, (int64_t)ndim};
+    for (int i = 0; i < ndim; i++)
+        hdr[2 + i] = shape[i];
+    size_t hlen = (size_t)(2 + ndim) * sizeof(int64_t);
+    CMLCasKey k;
+    k.hi = cml_fnv1a_bytes(cml_fnv1a_bytes(CML_FNV_OFFSET_BASIS, hdr, hlen), data, bytes);
+    k.lo = cml_fnv1a_bytes(
+        cml_fnv1a_bytes(cml_fnv1a_bytes(CML_FNV_OFFSET_BASIS ^ (uint64_t)bytes, data, bytes), hdr,
+                        hlen),
+        &bytes, sizeof(bytes));
+    return k;
+}
+
+/**
+ * @brief True when entry e holds exactly this dtype, shape and byte content.
+ * @param e const CasEntry*
+ * @param t const Tensor*
+ * @param data const void*
+ * @param nbytes size_t
+ * @return int
+ */
+static int cas_entry_matches(const CasEntry* e, const Tensor* t, const void* data, size_t nbytes) {
+    if (e->dtype != t->dtype || e->ndim != t->ndim || e->nbytes != nbytes)
+        return 0;
+    for (int i = 0; i < t->ndim; i++)
+        if (e->shape[i] != t->shape[i])
+            return 0;
+    return memcmp(e->bytes, data, nbytes) == 0;
+}
+
+/**
  * @brief Write a key as 32 lowercase hex chars plus NUL into out (>=33 bytes).
  * @param key CMLCasKey
  * @param out char*
@@ -116,7 +158,8 @@ static CasEntry* cas_find(const CMLContentStore* store, CMLCasKey key) {
 }
 
 /**
- * @brief Store a tensor's realized bytes by content hash, deduped; writes the key.
+ * @brief Store a tensor's realized bytes keyed by dtype, shape and content, deduped; writes the
+ * key. A key hit whose stored content differs (a hash collision) fails instead of aliasing.
  * @param store CMLContentStore*
  * @param t Tensor*
  * @param out_key CMLCasKey*
@@ -134,19 +177,23 @@ int cml_cas_put(CMLContentStore* store, Tensor* t, CMLCasKey* out_key) {
         return -1;
     }
     size_t nbytes = t->numel * cml_dtype_size(t->dtype);
-    CMLCasKey key = cml_cas_hash_bytes(src->data, nbytes);
-    if (out_key)
-        *out_key = key;
-
-    CasEntry* e = cas_find(store, key) ? NULL : (CasEntry*)cml_calloc(1, sizeof(CasEntry));
-    void* bytes = e ? cml_malloc(nbytes ? nbytes : 1) : NULL;
+    CMLCasKey key = cas_tensor_key(t->dtype, t->ndim, t->shape, src->data, nbytes);
+    CasEntry* hit = cas_find(store, key);
+    int hit_ok    = hit && cas_entry_matches(hit, t, src->data, nbytes);
+    CasEntry* e   = hit ? NULL : (CasEntry*)cml_calloc(1, sizeof(CasEntry));
+    void* bytes   = e ? cml_malloc(nbytes ? nbytes : 1) : NULL;
     if (bytes)
         memcpy(bytes, src->data, nbytes);
     if (src != t)
         tensor_free(src);
-    if (!e)
-        return cas_find(store, key) ? 0 : -1;
-    if (!bytes) {
+    if (hit) {
+        if (!hit_ok)
+            return -1;
+        if (out_key)
+            *out_key = key;
+        return 0;
+    }
+    if (!e || !bytes) {
         cml_free(e);
         return -1;
     }
@@ -163,6 +210,8 @@ int cml_cas_put(CMLContentStore* store, Tensor* t, CMLCasKey* out_key) {
     store->buckets[b] = e;
     store->count++;
     store->payload_bytes += nbytes;
+    if (out_key)
+        *out_key = key;
     return 0;
 }
 

@@ -232,16 +232,32 @@ static const char* ctx_error(ExportCtx* c, const char* fmt, ...) {
 }
 
 /**
- * Pointer-keyed registry: returns existing name for t, or registers `name`.
+ * True if @p name is already registered in the export name table.
+ * @param c (const ExportCtx*)
+ * @param name (const char*)
+ * @return (bool)
+ */
+static bool name_taken(const ExportCtx* c, const char* name) {
+    for (int i = 0; i < c->num_names; i++)
+        if (strcmp(c->names[i].name, name) == 0)
+            return true;
+    return false;
+}
+
+/**
+ * Pointer-keyed registry: returns the existing name for a non-NULL t, else registers a unique
+ * heap copy of name+suffix (suffix may be NULL), appending _N on collision; never truncates.
  * @param c (ExportCtx*)
  * @param t (Tensor*)
  * @param name (const char*)
+ * @param suffix (const char*)
  * @return (const char*)
  */
-static const char* intern_name(ExportCtx* c, Tensor* t, const char* name) {
-    for (int i = 0; i < c->num_names; i++)
-        if (c->names[i].t == t)
-            return c->names[i].name;
+static const char* intern_name(ExportCtx* c, Tensor* t, const char* name, const char* suffix) {
+    if (t)
+        for (int i = 0; i < c->num_names; i++)
+            if (c->names[i].t == t)
+                return c->names[i].name;
     if (c->num_names == c->cap_names) {
         int nc         = c->cap_names ? c->cap_names * 2 : 32;
         TensorName* nn = (TensorName*)realloc(c->names, (size_t)nc * sizeof(TensorName));
@@ -253,19 +269,16 @@ static const char* intern_name(ExportCtx* c, Tensor* t, const char* name) {
         c->cap_names = nc;
     }
     const char* base = name ? name : "";
-    char buf[96];
-    snprintf(buf, sizeof(buf), "%s", base);
-    for (int i = 0; base[0] && i < c->num_names; i++) {
-        if (strcmp(c->names[i].name, buf) == 0) {
-            snprintf(buf, sizeof(buf), "%s_%d", base, c->num_names);
-            break;
-        }
-    }
-    char* copy = strdup(buf);
+    const char* sfx  = suffix ? suffix : "";
+    size_t cap       = strlen(base) + strlen(sfx) + 24;
+    char* copy       = (char*)malloc(cap);
     if (!copy) {
         ctx_error(c, "out of memory");
         return NULL;
     }
+    snprintf(copy, cap, "%s%s", base, sfx);
+    for (int k = c->num_names; copy[0] && name_taken(c, copy); k++)
+        snprintf(copy, cap, "%s%s_%d", base, sfx, k);
     TensorName* e = &c->names[c->num_names++];
     e->t          = t;
     e->name       = copy;
@@ -279,6 +292,8 @@ static const char* intern_name(ExportCtx* c, Tensor* t, const char* name) {
  * @return (const char*)
  */
 static const char* lookup_name(ExportCtx* c, Tensor* t) {
+    if (!t)
+        return NULL;
     for (int i = 0; i < c->num_names; i++)
         if (c->names[i].t == t)
             return c->names[i].name;
@@ -366,12 +381,12 @@ static const char* leaf_name(ExportCtx* c, Tensor* t) {
         for (int i = 0; i < c->num_user_inputs; i++) {
             if (c->user_inputs[i] == t) {
                 snprintf(buf, sizeof(buf), "input_%d", i);
-                return intern_name(c, t, buf);
+                return intern_name(c, t, buf, NULL);
             }
         }
     }
     snprintf(buf, sizeof(buf), "init_%d", c->num_initializers);
-    const char* nm = intern_name(c, t, buf);
+    const char* nm = intern_name(c, t, buf, NULL);
     if (!nm) {
         ctx_error(c, "out of memory");
         return NULL;
@@ -811,7 +826,7 @@ static const char* ensure_one_scalar(ExportCtx* c) {
     }
     if (!emit_initializer(c, one, "cml_one_f32"))
         return NULL;
-    return intern_name(c, one, "cml_one_f32");
+    return intern_name(c, one, "cml_one_f32", NULL);
 }
 
 /**
@@ -890,9 +905,9 @@ static int export_special(ExportCtx* c, struct IRNode* n, const char* const* in_
             ctx_error(c, "Flatten missing output shape for Reshape lowering");
             return -1;
         }
-        char buf[80];
-        snprintf(buf, sizeof(buf), "%s_shape", out_name);
-        const char* shp = emit_shape_initializer(c, n->output_shape, n->output_ndim, buf);
+        const char* buf = intern_name(c, NULL, out_name, "_shape");
+        const char* shp =
+            buf ? emit_shape_initializer(c, n->output_shape, n->output_ndim, buf) : NULL;
         if (!shp)
             return -1;
         const char* ins[2] = {in_names[0], shp};
@@ -909,12 +924,11 @@ static int export_special(ExportCtx* c, struct IRNode* n, const char* const* in_
             axes[i]  = i;
             steps[i] = p->step ? p->step[i] : 1;
         }
-        char b0[96], b1[96], b2[96], b3[96];
-        snprintf(b0, sizeof(b0), "%s_starts", out_name);
-        snprintf(b1, sizeof(b1), "%s_ends", out_name);
-        snprintf(b2, sizeof(b2), "%s_axes", out_name);
-        snprintf(b3, sizeof(b3), "%s_steps", out_name);
-        if (!emit_shape_initializer(c, p->start, p->num_dims, b0) ||
+        const char* b0 = intern_name(c, NULL, out_name, "_starts");
+        const char* b1 = intern_name(c, NULL, out_name, "_ends");
+        const char* b2 = intern_name(c, NULL, out_name, "_axes");
+        const char* b3 = intern_name(c, NULL, out_name, "_steps");
+        if (!b0 || !b1 || !b2 || !b3 || !emit_shape_initializer(c, p->start, p->num_dims, b0) ||
             !emit_shape_initializer(c, p->end, p->num_dims, b1) ||
             !emit_shape_initializer(c, axes, p->num_dims, b2) ||
             !emit_shape_initializer(c, steps, p->num_dims, b3))
@@ -929,9 +943,8 @@ static int export_special(ExportCtx* c, struct IRNode* n, const char* const* in_
             ctx_error(c, "%s missing shape params", n->type == UOP_RESHAPE ? "Reshape" : "Expand");
             return -1;
         }
-        char buf[80];
-        snprintf(buf, sizeof(buf), "%s_shape", out_name);
-        const char* shp = emit_shape_initializer(c, p->new_shape, p->new_ndim, buf);
+        const char* buf = intern_name(c, NULL, out_name, "_shape");
+        const char* shp = buf ? emit_shape_initializer(c, p->new_shape, p->new_ndim, buf) : NULL;
         if (!shp)
             return -1;
         const char* ins[2] = {in_names[0], shp};
@@ -988,7 +1001,7 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
                 snprintf(nm, sizeof(nm), "const_%d", idx);
                 if (!emit_initializer(&c, out, nm))
                     goto done;
-                if (!intern_name(&c, out, nm))
+                if (!intern_name(&c, out, nm, NULL))
                     goto done;
                 continue;
             }
@@ -1004,7 +1017,7 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
                 cml_ir_node_label(out->ir_node, gen, sizeof(gen));
             else
                 snprintf(gen, sizeof(gen), "n_%d", idx);
-            out_name = intern_name(&c, out, gen);
+            out_name = intern_name(&c, out, gen, NULL);
         }
         if (!out_name)
             goto done;
@@ -1034,7 +1047,7 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
                 const char* nm = lookup_name(&c, t);
                 if (!nm) {
                     char gen[48];
-                    nm = intern_name(&c, t, cml_ir_node_label(t->ir_node, gen, sizeof(gen)));
+                    nm = intern_name(&c, t, cml_ir_node_label(t->ir_node, gen, sizeof(gen)), NULL);
                     if (!nm || nm[0] == '\0') {
                         ctx_error(&c, "unnamed producer for input %d", i);
                         goto done;
@@ -1081,7 +1094,7 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
         snprintf(nm, sizeof(nm), "input_%d", i);
         const char* name = lookup_name(&c, t);
         if (!name) {
-            name = intern_name(&c, t, nm);
+            name = intern_name(&c, t, nm, NULL);
             if (!name)
                 goto done;
         }

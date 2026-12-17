@@ -36,6 +36,7 @@ typedef struct {
     const uint8_t* data;
     size_t length;
     size_t pos;
+    bool error;
 } PBReader;
 
 void pb_reader_init(PBReader* reader, const uint8_t* data, size_t length);

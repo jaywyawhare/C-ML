@@ -9,16 +9,16 @@
 #include <math.h>
 #include "alloc/cml_allocator.h"
 
-#define TENSOR_MAP_SIZE 2048
-
 typedef struct {
-    char name[256];
+    const char* name;
     Tensor* tensor;
-    bool occupied;
 } TensorMapEntry;
 
 typedef struct {
-    TensorMapEntry entries[TENSOR_MAP_SIZE];
+    TensorMapEntry* entries;
+    size_t cap, count;
+    Tensor** owned;
+    size_t n_owned, cap_owned;
 } TensorMap;
 
 /**
@@ -36,51 +36,84 @@ static uint32_t tensor_map_hash(const char* name) {
 }
 
 /**
- * Look up a tensor by name via linear probing; NULL if absent or name empty.
+ * Slot holding @p name, or the empty slot where it would go (capacity is a power of two).
+ * @param entries (TensorMapEntry*)
+ * @param cap (size_t)
+ * @param name (const char*)
+ * @return (TensorMapEntry*)
+ */
+static TensorMapEntry* tensor_map_slot(TensorMapEntry* entries, size_t cap, const char* name) {
+    size_t i = tensor_map_hash(name) & (cap - 1);
+    while (entries[i].name && strcmp(entries[i].name, name) != 0)
+        i = (i + 1) & (cap - 1);
+    return &entries[i];
+}
+
+/**
+ * Look up a tensor by name; NULL if absent or name empty.
  * @param map (TensorMap*)
  * @param name (const char*)
  * @return (Tensor*)
  */
 static Tensor* tensor_map_get(TensorMap* map, const char* name) {
-    if (!name || !name[0])
+    if (!name || !name[0] || !map->cap)
         return NULL;
-    uint32_t idx = tensor_map_hash(name) % TENSOR_MAP_SIZE;
-    for (int probe = 0; probe < TENSOR_MAP_SIZE; probe++) {
-        uint32_t slot = (idx + (uint32_t)probe) % TENSOR_MAP_SIZE;
-        if (!map->entries[slot].occupied)
-            return NULL;
-        if (strcmp(map->entries[slot].name, name) == 0) {
-            return map->entries[slot].tensor;
-        }
-    }
-    return NULL;
+    return tensor_map_slot(map->entries, map->cap, name)->tensor;
 }
 
 /**
- * Insert or overwrite the tensor bound to @p name; logs an error if the map is full.
+ * Bind @p name (borrowed from the model, which outlives the map) to @p t, growing the table
+ * to keep it at most half full; false when out of memory.
  * @param map (TensorMap*)
  * @param name (const char*)
  * @param t (Tensor*)
- * @return (void)
+ * @return (bool)
  */
-static void tensor_map_set(TensorMap* map, const char* name, Tensor* t) {
+static bool tensor_map_set(TensorMap* map, const char* name, Tensor* t) {
     if (!name || !name[0])
-        return;
-    uint32_t idx = tensor_map_hash(name) % TENSOR_MAP_SIZE;
-    for (int probe = 0; probe < TENSOR_MAP_SIZE; probe++) {
-        uint32_t slot = (idx + (uint32_t)probe) % TENSOR_MAP_SIZE;
-        if (!map->entries[slot].occupied || strcmp(map->entries[slot].name, name) == 0) {
-            size_t len = strlen(name);
-            if (len >= sizeof(map->entries[slot].name))
-                len = sizeof(map->entries[slot].name) - 1;
-            memcpy(map->entries[slot].name, name, len);
-            map->entries[slot].name[len] = '\0';
-            map->entries[slot].tensor    = t;
-            map->entries[slot].occupied  = true;
-            return;
+        return true;
+    if ((map->count + 1) * 2 > map->cap) {
+        size_t cap            = map->cap ? map->cap * 2 : 64;
+        TensorMapEntry* grown = (TensorMapEntry*)cml_calloc(cap, sizeof(TensorMapEntry));
+        if (!grown) {
+            LOG_ERROR("onnx_ops: out of memory growing the tensor map");
+            return false;
         }
+        for (size_t i = 0; i < map->cap; i++)
+            if (map->entries[i].name)
+                *tensor_map_slot(grown, cap, map->entries[i].name) = map->entries[i];
+        cml_free(map->entries);
+        map->entries = grown;
+        map->cap     = cap;
     }
-    LOG_ERROR("onnx_ops: tensor map full");
+    TensorMapEntry* e = tensor_map_slot(map->entries, map->cap, name);
+    if (!e->name) {
+        e->name = name;
+        map->count++;
+    }
+    e->tensor = t;
+    return true;
+}
+
+/**
+ * Record a tensor produced while running the graph so it can be released afterwards.
+ * @param map (TensorMap*)
+ * @param t (Tensor*)
+ * @return (bool)
+ */
+static bool tensor_map_own(TensorMap* map, Tensor* t) {
+    if (map->n_owned == map->cap_owned) {
+        size_t cap     = map->cap_owned ? map->cap_owned * 2 : 64;
+        Tensor** grown = (Tensor**)cml_realloc(map->owned, cap * sizeof(Tensor*));
+        if (!grown) {
+            LOG_ERROR("onnx_ops: out of memory tracking node results");
+            return false;
+        }
+        map->owned     = grown;
+        map->cap_owned = cap;
+    }
+    map->owned[map->n_owned++] = t;
+    return true;
 }
 
 /**
@@ -2254,7 +2287,8 @@ static Tensor* split_piece(Tensor* x, int axis, int start, int end) {
 }
 
 /**
- * Import an ONNX Split node, registering every output in the map and returning output 0.
+ * Import an ONNX Split node: every piece is owned by the map, outputs 1.. are bound here and
+ * output 0 is returned for the caller to bind.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
  * @return (Tensor*)
@@ -2311,10 +2345,14 @@ static Tensor* op_split(const CMLONNXNode* n, TensorMap* m) {
         Tensor* piece = split_piece(x, axis, start, end);
         if (!piece)
             return NULL;
-        if (!first)
+        if (!tensor_map_own(m, piece)) {
+            tensor_free(piece);
+            return NULL;
+        }
+        if (i == 0)
             first = piece;
-        if (n->outputs[i])
-            tensor_map_set(m, n->outputs[i], piece);
+        else if (!tensor_map_set(m, n->outputs[i], piece))
+            return NULL;
         start = end;
     }
     return first;
@@ -2606,6 +2644,24 @@ static void onnx_free_intermediates(const CMLONNXGraph* g, Tensor** produced, in
 }
 
 /**
+ * True if @p name is read by any node from index @p from on, or is a graph output.
+ * @param g (const CMLONNXGraph*)
+ * @param from (int)
+ * @param name (const char*)
+ * @return (bool)
+ */
+static bool onnx_name_consumed(const CMLONNXGraph* g, int from, const char* name) {
+    for (int i = from; i < g->num_nodes; i++)
+        for (int j = 0; j < g->nodes[i].num_inputs; j++)
+            if (g->nodes[i].inputs[j] && strcmp(g->nodes[i].inputs[j], name) == 0)
+                return true;
+    for (int i = 0; i < g->num_outputs; i++)
+        if (g->outputs[i].name && strcmp(g->outputs[i].name, name) == 0)
+            return true;
+    return false;
+}
+
+/**
  * Execute a loaded model: seed the tensor map with initializers and inputs, run each
  * node in order, then collect graph outputs. Returns 0, or a negative code on error.
  * @param model (CMLONNXModel*)
@@ -2622,19 +2678,15 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
 
     CMLONNXGraph* g = &model->graph;
 
-    TensorMap* map = (TensorMap*)cml_calloc(1, sizeof(TensorMap));
-    Tensor** produced =
-        (Tensor**)cml_calloc((size_t)(g->num_nodes ? g->num_nodes : 1), sizeof(Tensor*));
-    int rc = 0;
-    if (!map || !produced) {
-        cml_free(map);
-        cml_free(produced);
-        return -1;
-    }
+    TensorMap mapv = {0};
+    TensorMap* map = &mapv;
+    int rc         = 0;
 
     for (int i = 0; i < g->num_initializers; i++) {
-        if (g->initializers[i].name[0] && g->initializers[i].tensor) {
-            tensor_map_set(map, g->initializers[i].name, g->initializers[i].tensor);
+        if (g->initializers[i].tensor &&
+            !tensor_map_set(map, g->initializers[i].name, g->initializers[i].tensor)) {
+            rc = -1;
+            goto done;
         }
     }
 
@@ -2643,7 +2695,10 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
         const char* iname = g->inputs[i].name;
         if (tensor_map_get(map, iname) != NULL)
             continue;
-        tensor_map_set(map, iname, inputs[input_idx]);
+        if (!tensor_map_set(map, iname, inputs[input_idx])) {
+            rc = -1;
+            goto done;
+        }
         input_idx++;
     }
 
@@ -2673,13 +2728,20 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
             rc = -3;
             goto done;
         }
-        produced[i] = result;
+        if (!tensor_map_own(map, result) ||
+            (node->num_outputs > 0 && !tensor_map_set(map, node->outputs[0], result))) {
+            rc = -1;
+            goto done;
+        }
 
-        if (node->num_outputs <= 1) {
-            for (int j = 0; j < node->num_outputs; j++) {
-                if (node->outputs[j]) {
-                    tensor_map_set(map, node->outputs[j], result);
-                }
+        for (int j = 1; j < node->num_outputs; j++) {
+            const char* oname = node->outputs[j];
+            if (oname && oname[0] && !tensor_map_get(map, oname) &&
+                onnx_name_consumed(g, i + 1, oname)) {
+                LOG_ERROR("onnx_ops: op '%s' (node '%s') does not produce output %d ('%s')",
+                          node->op_type, node->name, j, oname);
+                rc = -2;
+                goto done;
             }
         }
     }
@@ -2697,14 +2759,14 @@ int cml_onnx_run(CMLONNXModel* model, Tensor** inputs, int num_inputs, Tensor** 
     }
 
 done:
-    onnx_free_intermediates(g, produced, g->num_nodes, inputs, num_inputs, outputs,
+    onnx_free_intermediates(g, map->owned, (int)map->n_owned, inputs, num_inputs, outputs,
                             rc == 0 ? (num_outputs < g->num_outputs ? num_outputs : g->num_outputs)
                                     : 0);
     if (rc != 0)
         for (int i = 0; i < num_outputs; i++)
             outputs[i] = NULL;
-    cml_free(produced);
-    cml_free(map);
+    cml_free(map->owned);
+    cml_free(map->entries);
     return rc;
 }
 

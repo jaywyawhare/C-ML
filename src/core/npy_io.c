@@ -254,6 +254,11 @@ Tensor* cml_tensor_load_npy(const char* path) {
         fclose(f);
         return NULL;
     }
+    if (!cml_stream_has_bytes(f, nbytes)) {
+        LOG_ERROR("npy: '%s' is shorter than its header declares", path);
+        fclose(f);
+        return NULL;
+    }
     void* buf = cml_malloc(nbytes ? nbytes : 1);
     if (!buf || fread(buf, 1, nbytes, f) != nbytes) {
         cml_free(buf);

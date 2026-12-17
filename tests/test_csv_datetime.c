@@ -44,6 +44,23 @@ static int test_header_keeps_every_row(void) {
 }
 
 /**
+ * Quoted fields keep embedded delimiters and escaped quotes, and CRLF line endings parse.
+ * @return (int)
+ */
+static int test_quoted_fields_and_crlf(void) {
+    write_csv("quoted.csv", "x,name,y\r\n1.5,\"a,b\",0\r\n2.5,\"say \"\"hi\"\"\",1\r\n"
+                            "3.5,\"a,b\",0\r\n");
+    float *X = NULL, *y = NULL;
+    int n = 0, nf = 0, nc = 0;
+    int rc = cml_csv_parse(csv_path("quoted.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
+    int ok = rc == 0 && n == 3 && nf == 2 && X[0] == 1.5f && X[1] == 0.0f && X[3] == 1.0f &&
+             X[5] == 0.0f && y[1] == 1.0f;
+    cml_free(X);
+    cml_free(y);
+    return ok;
+}
+
+/**
  * A headerless file whose first column is an ISO date must keep its first row,
  * rather than mistaking it for a header.
  * @return (int)
@@ -173,6 +190,7 @@ int main(void) {
     printf("=== CSV date/time parsing ===\n");
     TEST(header_keeps_every_row);
     TEST(leading_date_is_not_a_header);
+    TEST(quoted_fields_and_crlf);
     TEST(date_and_text_expansion);
     TEST(datetime_and_time);
     TEST(cyclical_and_disable);

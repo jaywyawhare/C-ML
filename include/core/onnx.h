@@ -12,7 +12,6 @@ extern "C" {
 
 #define CML_ONNX_MAX_INPUTS 32
 #define CML_ONNX_MAX_OUTPUTS 32
-#define CML_ONNX_MAX_NODES 512
 #define CML_ONNX_MAX_ATTRS 16
 
 typedef enum {
@@ -25,13 +24,13 @@ typedef enum {
 } CMLONNXAttrType;
 
 typedef struct {
-    char name[64];
+    char* name;
     CMLONNXAttrType type;
     union {
         int64_t i;
         float f;
         struct {
-            char data[256];
+            char* data;
             size_t len;
         } s;
         struct {
@@ -47,25 +46,25 @@ typedef struct {
 } CMLONNXAttribute;
 
 typedef struct {
-    char op_type[64];
+    char* op_type;
     char* inputs[CML_ONNX_MAX_INPUTS];
     int num_inputs;
     char* outputs[CML_ONNX_MAX_OUTPUTS];
     int num_outputs;
     CMLONNXAttribute attrs[CML_ONNX_MAX_ATTRS];
     int num_attrs;
-    char name[128];
+    char* name;
 } CMLONNXNode;
 
 typedef struct {
-    char name[128];
+    char* name;
     int shape[8];
     int ndim;
     DType dtype;
 } CMLONNXTensorInfo;
 
 typedef struct {
-    char name[128];
+    char* name;
     Tensor* tensor;
 } CMLONNXInitializer;
 
@@ -78,14 +77,14 @@ typedef struct {
     int num_outputs;
     CMLONNXInitializer* initializers;
     int num_initializers;
-    char name[128];
+    char* name;
 } CMLONNXGraph;
 
 typedef struct {
     int64_t ir_version;
     int64_t opset_version;
-    char producer_name[128];
-    char domain[64];
+    char* producer_name;
+    char* domain;
     CMLONNXGraph graph;
 } CMLONNXModel;
 

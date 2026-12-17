@@ -1,5 +1,6 @@
 #include "datasets/datasets.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -51,7 +52,12 @@ float* cml_idx_load_images(const char* path, int* n, int* rows, int* cols) {
     *rows = (int)ur;
     *cols = (int)uc;
 
-    int px      = (*rows) * (*cols);
+    int px = (*rows) * (*cols);
+    if (!cml_stream_has_bytes(f, (uint64_t)un * (uint64_t)px)) {
+        LOG_ERROR("[idx] Image file is shorter than its header declares: %s", path);
+        fclose(f);
+        return NULL;
+    }
     float* data = cml_malloc(sizeof(float) * (size_t)(*n) * px);
     if (!data) {
         fclose(f);
@@ -106,6 +112,11 @@ float* cml_idx_load_labels(const char* path, int* n) {
     uint32_t un = read_u32_be(f);
     if (un == 0 || un > INT32_MAX) {
         LOG_ERROR("[idx] Invalid label count: %u", un);
+        fclose(f);
+        return NULL;
+    }
+    if (!cml_stream_has_bytes(f, un)) {
+        LOG_ERROR("[idx] Label file is shorter than its header declares: %s", path);
         fclose(f);
         return NULL;
     }

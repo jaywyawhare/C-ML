@@ -391,15 +391,20 @@ static void fill_datetime(const char* raw, ColKind kind, const CSVParseOptions* 
 }
 
 /**
- * Guess the field delimiter of a line by majority count: tab, then semicolon,
- * otherwise defaulting to comma.
+ * Guess the field delimiter of a line by majority count outside quoted fields: tab, then
+ * semicolon, otherwise defaulting to comma.
  * @param line (const char*)
  * @return (char)
  */
 static char detect_delimiter(const char* line) {
     int commas = 0, semicolons = 0, tabs = 0;
+    int quoted = 0;
     for (const char* p = line; *p; p++) {
-        if (*p == ',')
+        if (*p == '"')
+            quoted = !quoted;
+        else if (quoted)
+            continue;
+        else if (*p == ',')
             commas++;
         else if (*p == ';')
             semicolons++;
@@ -414,7 +419,9 @@ static char detect_delimiter(const char* line) {
 }
 
 /**
- * Split a line by delimiter, return field count. Fields written into fields[]
+ * Split a line (trailing CR/LF stripped) into fields in place, unquoting RFC 4180 quoted fields
+ * ("" is an escaped quote); returns the field count, or -1 for an unterminated quote, text after
+ * a closing quote, or more than max_fields fields.
  * @param line (char*)
  * @param delim (char)
  * @param fields (char**)
@@ -422,27 +429,64 @@ static char detect_delimiter(const char* line) {
  * @return (int)
  */
 static int split_line(char* line, char delim, char** fields, int max_fields) {
-    int count = 0;
-    char* p   = line;
-
     size_t len = strlen(line);
     while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
         line[--len] = '\0';
-
     if (len == 0)
         return 0;
 
-    while (p && count < max_fields) {
-        fields[count++] = p;
-        char* next      = strchr(p, delim);
-        if (next) {
-            *next = '\0';
-            p     = next + 1;
+    int count = 0;
+    char* r   = line;
+    for (;;) {
+        if (count == max_fields)
+            return -1;
+        char* w         = r;
+        fields[count++] = w;
+        if (*r == '"') {
+            r++;
+            for (;;) {
+                if (*r == '\0')
+                    return -1;
+                if (*r == '"') {
+                    if (r[1] != '"') {
+                        r++;
+                        break;
+                    }
+                    r++;
+                }
+                *w++ = *r++;
+            }
+            if (*r != delim && *r != '\0')
+                return -1;
         } else {
-            break;
+            while (*r && *r != delim)
+                r++;
+            w = r;
         }
+        char end = *r;
+        *w       = '\0';
+        if (end == '\0')
+            break;
+        r++;
     }
     return count;
+}
+
+/**
+ * Read one line into buf; 1 on success, 0 at end of file, -1 when the line does not fit.
+ * @param f (FILE*)
+ * @param buf (char*)
+ * @param n (int)
+ * @return (int)
+ */
+static int read_line(FILE* f, char* buf, int n) {
+    if (!fgets(buf, n, f))
+        return 0;
+    if (!strchr(buf, '\n') && !feof(f)) {
+        LOG_ERROR("[csv] Line longer than %d bytes", n - 1);
+        return -1;
+    }
+    return 1;
 }
 
 typedef struct {
@@ -452,7 +496,7 @@ typedef struct {
 
 /**
  * Return the index of a (whitespace-trimmed) label, inserting it if new. Returns
- * -1 on an empty label or when the fixed MAX_LABELS table is full.
+ * -1 on an empty label, a label over 127 bytes, or when the MAX_LABELS table is full.
  * @param lm (LabelMap*)
  * @param s (const char*)
  * @return (int)
@@ -460,10 +504,11 @@ typedef struct {
 static int label_map_get_or_add(LabelMap* lm, const char* s) {
     while (*s == ' ')
         s++;
+    if (strlen(s) > 127)
+        return -1;
     char trimmed[128];
-    strncpy(trimmed, s, 127);
-    trimmed[127] = '\0';
-    size_t tlen  = strlen(trimmed);
+    strcpy(trimmed, s);
+    size_t tlen = strlen(trimmed);
     while (tlen > 0 &&
            (trimmed[tlen - 1] == ' ' || trimmed[tlen - 1] == '\r' || trimmed[tlen - 1] == '\n'))
         trimmed[--tlen] = '\0';
@@ -512,7 +557,7 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
     char line[MAX_LINE];
     char* fields[MAX_COLS];
 
-    if (!fgets(line, sizeof(line), f)) {
+    if (read_line(f, line, MAX_LINE) != 1) {
         fclose(f);
         return -1;
     }
@@ -522,6 +567,11 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
     char first_buf[MAX_LINE];
     snprintf(first_buf, sizeof(first_buf), "%s", line);
     int fcount = split_line(first_buf, delim, fields, MAX_COLS);
+    if (fcount < 0) {
+        LOG_ERROR("[csv] Malformed first line in %s", filepath);
+        fclose(f);
+        return -1;
+    }
     int has_header;
     if (o.header >= 0)
         has_header = o.header;
@@ -539,7 +589,7 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
     long data_offset = has_header ? ftell(f) : 0;
 
     char data_line[MAX_LINE];
-    if (fseek(f, data_offset, SEEK_SET) != 0 || !fgets(data_line, sizeof(data_line), f)) {
+    if (fseek(f, data_offset, SEEK_SET) != 0 || read_line(f, data_line, MAX_LINE) != 1) {
         fclose(f);
         return -1;
     }
@@ -590,9 +640,15 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
         return -1;
     }
     int line_count = 0;
-    while (fgets(line, sizeof(line), f))
+    int rl;
+    while ((rl = read_line(f, line, MAX_LINE)) == 1)
         if (strlen(line) > 1)
             line_count++;
+    if (rl < 0) {
+        cml_free(colmaps);
+        fclose(f);
+        return -1;
+    }
 
     float* X          = cml_malloc(sizeof(float) * (size_t)line_count * (size_t)nfeat);
     float* y          = cml_malloc(sizeof(float) * (size_t)line_count);
@@ -621,7 +677,7 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
     }
 
     int row = 0;
-    while (fgets(line, sizeof(line), f) && row < line_count) {
+    while (row < line_count && read_line(f, line, MAX_LINE) == 1) {
         if (strlen(line) < 2)
             continue;
         char parse_buf[MAX_LINE];
@@ -629,6 +685,10 @@ int cml_csv_parse_ex(const char* filepath, const CSVParseOptions* opts, float** 
         parse_buf[MAX_LINE - 1] = '\0';
 
         int nc = split_line(parse_buf, delim, fields, MAX_COLS);
+        if (nc < 0) {
+            LOG_WARNING("[csv] Skipping malformed row after sample %d in %s", row, filepath);
+            continue;
+        }
         if (nc < total_cols)
             continue;
 

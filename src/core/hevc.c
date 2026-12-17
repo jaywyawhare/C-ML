@@ -14,7 +14,8 @@ struct CMLHEVCParser {
     uint8_t* ring;
     size_t ring_cap;
     size_t ring_len;
-    size_t scan_pos;
+    size_t head;
+    size_t search_pos;
     int64_t frame_count;
     bool eos;
 };
@@ -157,7 +158,8 @@ CMLHEVCParser* cml_hevc_parser_create(void) {
     }
     p->ring_cap    = HEVC_RING_INITIAL_CAP;
     p->ring_len    = 0;
-    p->scan_pos    = 0;
+    p->head        = 0;
+    p->search_pos  = 0;
     p->frame_count = 0;
     return p;
 }
@@ -175,7 +177,25 @@ void cml_hevc_parser_free(CMLHEVCParser* parser) {
 }
 
 /**
- * Append bitstream bytes to the ring buffer, growing it as needed; -1 on error.
+ * Drop consumed bytes from the front of the buffer once they are at least half of it (or room is
+ * needed), so each byte is moved O(1) times amortized.
+ * @param parser (CMLHEVCParser*)
+ * @param incoming (size_t)
+ * @return (void)
+ */
+static void hevc_compact(CMLHEVCParser* parser, size_t incoming) {
+    size_t h = parser->head;
+    if (h == 0 || (h < parser->ring_len / 2 && parser->ring_len + incoming <= parser->ring_cap))
+        return;
+    memmove(parser->ring, parser->ring + h, parser->ring_len - h);
+    parser->ring_len -= h;
+    parser->search_pos = parser->search_pos > h ? parser->search_pos - h : 0;
+    parser->head       = 0;
+}
+
+/**
+ * Append bitstream bytes to the buffer, compacting consumed bytes and growing as needed; -1 on
+ * error.
  * @param parser (CMLHEVCParser*)
  * @param data (const uint8_t*)
  * @param size (size_t)
@@ -185,6 +205,9 @@ int cml_hevc_parser_feed(CMLHEVCParser* parser, const uint8_t* data, size_t size
     if (!parser || !data || size == 0)
         return -1;
 
+    hevc_compact(parser, size);
+    if (size > SIZE_MAX / 2 - parser->ring_len)
+        return -1;
     size_t needed = parser->ring_len + size;
     if (needed > parser->ring_cap) {
         size_t new_cap = parser->ring_cap;
@@ -215,72 +238,61 @@ void cml_hevc_parser_end_of_stream(CMLHEVCParser* parser) {
 }
 
 /**
- * Extract and parse the next complete NAL unit from the buffered stream; NULL if none is available.
+ * Extract and parse the next complete NAL unit from the buffered stream; NULL if none is
+ * available. Scanning resumes where the previous call stopped, so total work is linear.
  * @param parser (CMLHEVCParser*)
  * @return (CMLHEVCNalUnit*)
  */
 CMLHEVCNalUnit* cml_hevc_next_nal(CMLHEVCParser* parser) {
-    if (!parser || parser->ring_len < 4)
+    if (!parser)
         return NULL;
 
-    size_t first_pos, second_pos;
-    int first_len, second_len;
-
-    if (!find_start_code(parser->ring, parser->ring_len, parser->scan_pos, &first_pos, &first_len))
-        return NULL;
-
-    size_t nal_start = first_pos + first_len;
-
-    if (!find_start_code(parser->ring, parser->ring_len, nal_start, &second_pos, &second_len)) {
-        if (!parser->eos)
+    for (;;) {
+        size_t first_pos, second_pos;
+        int first_len, second_len;
+        if (!find_start_code(parser->ring, parser->ring_len, parser->head, &first_pos,
+                             &first_len)) {
+            if (parser->ring_len > parser->head + 3)
+                parser->head = parser->ring_len - 3;
             return NULL;
-        second_pos = parser->ring_len;
-        second_len = 0;
+        }
+        parser->head = first_pos;
+
+        size_t nal_start = first_pos + first_len;
+        size_t from      = parser->search_pos > nal_start ? parser->search_pos : nal_start;
+        if (!find_start_code(parser->ring, parser->ring_len, from, &second_pos, &second_len)) {
+            if (!parser->eos) {
+                parser->search_pos =
+                    parser->ring_len > nal_start + 3 ? parser->ring_len - 3 : nal_start;
+                return NULL;
+            }
+            second_pos = parser->ring_len;
+        }
+        parser->head       = second_pos;
+        parser->search_pos = 0;
+
+        size_t nal_size = second_pos - nal_start;
+        while (nal_size > 0 && parser->ring[nal_start + nal_size - 1] == 0x00)
+            nal_size--;
+        if (nal_size < 2)
+            continue;
+
+        CMLHEVCNalUnit* nal = (CMLHEVCNalUnit*)cml_calloc(1, sizeof(CMLHEVCNalUnit));
+        uint8_t* nal_data   = nal ? (uint8_t*)cml_malloc(nal_size) : NULL;
+        if (!nal_data) {
+            cml_free(nal);
+            return NULL;
+        }
+        memcpy(nal_data, parser->ring + nal_start, nal_size);
+
+        int nal_type              = (nal_data[0] >> 1) & 0x3F;
+        int nuh_temporal_id_plus1 = nal_data[1] & 0x07;
+        nal->data                 = nal_data;
+        nal->size                 = nal_size;
+        nal->type                 = nal_type;
+        nal->temporal_id          = nuh_temporal_id_plus1 > 0 ? nuh_temporal_id_plus1 - 1 : 0;
+        return nal;
     }
-
-    size_t nal_size = second_pos - nal_start;
-    while (nal_size > 0 && parser->ring[nal_start + nal_size - 1] == 0x00)
-        nal_size--;
-    if (nal_size < 2) {
-        parser->scan_pos = second_pos;
-        return NULL;
-    }
-
-    CMLHEVCNalUnit* nal = (CMLHEVCNalUnit*)cml_calloc(1, sizeof(CMLHEVCNalUnit));
-    if (!nal)
-        return NULL;
-
-    uint8_t* nal_data = (uint8_t*)cml_malloc(nal_size);
-    if (!nal_data) {
-        cml_free(nal);
-        return NULL;
-    }
-    memcpy(nal_data, parser->ring + nal_start, nal_size);
-
-    uint8_t byte0             = nal_data[0];
-    uint8_t byte1             = nal_data[1];
-    int forbidden             = (byte0 >> 7) & 1;
-    int nal_type              = (byte0 >> 1) & 0x3F;
-    int nuh_layer_id          = ((byte0 & 1) << 5) | ((byte1 >> 3) & 0x1F);
-    int nuh_temporal_id_plus1 = byte1 & 0x07;
-    (void)forbidden;
-    (void)nuh_layer_id;
-
-    nal->data        = nal_data;
-    nal->size        = nal_size;
-    nal->type        = nal_type;
-    nal->temporal_id = nuh_temporal_id_plus1 > 0 ? nuh_temporal_id_plus1 - 1 : 0;
-
-    parser->scan_pos = second_pos;
-
-    size_t consumed = second_pos;
-    if (consumed > 0 && consumed <= parser->ring_len) {
-        memmove(parser->ring, parser->ring + consumed, parser->ring_len - consumed);
-        parser->ring_len -= consumed;
-        parser->scan_pos = 0;
-    }
-
-    return nal;
 }
 
 /**

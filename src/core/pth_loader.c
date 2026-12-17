@@ -1,6 +1,8 @@
 #include "core/pth_loader.h"
 #include "tensor/tensor.h"
 #include "nn.h"
+#include "core/logging.h"
+#include "core/serialization.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -15,42 +17,9 @@
 #define ZIP_END_CENTRAL_SIG 0x06054b50
 
 typedef struct {
-    uint32_t signature;
-    uint16_t version_needed;
-    uint16_t flags;
-    uint16_t compression;
-    uint16_t mod_time;
-    uint16_t mod_date;
-    uint32_t crc32;
-    uint32_t compressed_size;
-    uint32_t uncompressed_size;
-    uint16_t filename_len;
-    uint16_t extra_len;
-} __attribute__((packed)) ZipLocalHeader;
-
-/**
- * Read a little-endian uint32 from a byte pointer.
- * @param p (const uint8_t*)
- * @return (uint32_t)
- */
-static uint32_t read_u32_le(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-/**
- * Read a little-endian uint16 from a byte pointer.
- * @param p (const uint8_t*)
- * @return (uint16_t)
- */
-static uint16_t read_u16_le(const uint8_t* p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
-
-typedef struct {
     char** keys;
     int num_keys;
     int key_capacity;
-    int* storage_dtypes;
-    size_t* storage_sizes;
-    int num_storages;
 } PickleScanResult;
 
 /**
@@ -137,13 +106,40 @@ static void free_pickle_result(PickleScanResult* result) {
     for (int i = 0; i < result->num_keys; i++)
         cml_free(result->keys[i]);
     cml_free(result->keys);
-    cml_free(result->storage_dtypes);
-    cml_free(result->storage_sizes);
     cml_free(result);
 }
 
+typedef struct {
+    size_t offset;
+    size_t size;
+} PthStorage;
+
 /**
- * Load an uncompressed PyTorch .pth file into a float32 state dict.
+ * Record archive member data/<idx> in a growable storage table; false when out of memory.
+ * @param st (PthStorage**)
+ * @param count (int*)
+ * @param idx (int)
+ * @param offset (size_t)
+ * @param size (size_t)
+ * @return (bool)
+ */
+static bool pth_add_storage(PthStorage** st, int* count, int idx, size_t offset, size_t size) {
+    if (idx >= *count) {
+        PthStorage* grown = (PthStorage*)cml_realloc(*st, (size_t)(idx + 1) * sizeof(PthStorage));
+        if (!grown)
+            return false;
+        memset(grown + *count, 0, (size_t)(idx + 1 - *count) * sizeof(PthStorage));
+        *st    = grown;
+        *count = idx + 1;
+    }
+    (*st)[idx].offset = offset;
+    (*st)[idx].size   = size;
+    return true;
+}
+
+/**
+ * Load an uncompressed (stored) PyTorch .pth zip archive into a float32 state dict, pairing the
+ * i-th tensor key with storage data/i. NULL for malformed, compressed or ZIP64 archives.
  * @param path (const char*)
  * @return (CMLPthStateDict*)
  */
@@ -151,143 +147,110 @@ CMLPthStateDict* cml_pth_load(const char* path) {
     if (!path)
         return NULL;
 
-    FILE* f = fopen(path, "rb");
-    if (!f)
-        return NULL;
-
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (file_size <= 0 || file_size > (long)(2ULL * 1024 * 1024 * 1024)) {
-        fclose(f);
-        return NULL;
-    }
-
-    uint8_t* file_data = (uint8_t*)cml_malloc((size_t)file_size);
-    if (!file_data) {
-        fclose(f);
-        return NULL;
-    }
-
-    size_t read_size = fread(file_data, 1, (size_t)file_size, f);
-    fclose(f);
-    if (read_size != (size_t)file_size) {
-        cml_free(file_data);
-        return NULL;
-    }
-
-    CMLPthStateDict* sd = (CMLPthStateDict*)cml_calloc(1, sizeof(CMLPthStateDict));
-    if (!sd) {
-        cml_free(file_data);
-        return NULL;
-    }
-
-    sd->entry_capacity = 64;
-    sd->entries        = (CMLPthEntry*)cml_calloc((size_t)sd->entry_capacity, sizeof(CMLPthEntry));
-    if (!sd->entries) {
-        cml_free(sd);
+    size_t file_size   = 0;
+    uint8_t* file_data = cml_read_file(path, (size_t)2 * 1024 * 1024 * 1024, &file_size);
+    if (!file_data || file_size == 0) {
+        LOG_ERROR("pth: cannot read '%s'", path);
         cml_free(file_data);
         return NULL;
     }
 
     PickleScanResult* pickle_keys = NULL;
-    int data_file_count           = 0;
-
-    size_t data_offsets[256];
-    size_t data_sizes[256];
-    memset(data_offsets, 0, sizeof(data_offsets));
-    memset(data_sizes, 0, sizeof(data_sizes));
+    PthStorage* storages          = NULL;
+    int num_storages              = 0;
+    bool bad                      = false;
 
     size_t pos = 0;
-    while (pos + sizeof(ZipLocalHeader) < (size_t)file_size) {
-        uint32_t sig = read_u32_le(&file_data[pos]);
-        if (sig != ZIP_LOCAL_HEADER_SIG)
+    while (!bad && pos + 30 <= file_size && cml_rd_le32(&file_data[pos]) == ZIP_LOCAL_HEADER_SIG) {
+        uint16_t flags       = cml_rd_le16(&file_data[pos + 6]);
+        uint16_t compression = cml_rd_le16(&file_data[pos + 8]);
+        uint32_t comp_size   = cml_rd_le32(&file_data[pos + 18]);
+        uint32_t uncomp_size = cml_rd_le32(&file_data[pos + 22]);
+        uint16_t fname_len   = cml_rd_le16(&file_data[pos + 26]);
+        uint16_t extra_len   = cml_rd_le16(&file_data[pos + 28]);
+
+        size_t data_start = pos + 30 + fname_len + extra_len;
+        if ((flags & 0x08) || comp_size == 0xFFFFFFFFu || uncomp_size == 0xFFFFFFFFu ||
+            data_start > file_size || comp_size > file_size - data_start) {
+            LOG_ERROR("pth: '%s' uses a data descriptor, ZIP64 or a truncated member", path);
+            bad = true;
             break;
+        }
+        const char* fname = (const char*)&file_data[pos + 30];
+        const char* end   = fname + fname_len;
+        const char* base  = fname;
+        for (const char* c = fname; c < end; c++)
+            if (*c == '/')
+                base = c + 1;
+        bool is_pkl  = end - base > 4 && memcmp(end - 4, ".pkl", 4) == 0;
+        bool is_data = base - fname >= 5 && memcmp(base - 5, "data/", 5) == 0 && base < end &&
+                       (base - fname == 5 || base[-6] == '/');
 
-        uint16_t version = read_u16_le(&file_data[pos + 4]);
-        (void)version;
-        uint16_t compression = read_u16_le(&file_data[pos + 8]);
-        uint32_t comp_size   = read_u32_le(&file_data[pos + 18]);
-        uint32_t uncomp_size = read_u32_le(&file_data[pos + 22]);
-        uint16_t fname_len   = read_u16_le(&file_data[pos + 26]);
-        uint16_t extra_len   = read_u16_le(&file_data[pos + 28]);
-
-        size_t header_size = 30;
-        size_t data_start  = pos + header_size + fname_len + extra_len;
-        size_t span        = comp_size > 0 ? comp_size : uncomp_size;
-        if (data_start > (size_t)file_size || span > (size_t)file_size - data_start ||
-            (compression == 0 && uncomp_size > (size_t)file_size - data_start))
+        if ((is_pkl || is_data) && (compression != 0 || comp_size != uncomp_size)) {
+            LOG_ERROR("pth: '%s' has compressed members, which are not supported", path);
+            bad = true;
             break;
-
-        char fname[512];
-        size_t copy_len = fname_len < 511 ? fname_len : 511;
-        memcpy(fname, &file_data[pos + header_size], copy_len);
-        fname[copy_len] = '\0';
-
-        if (strstr(fname, ".pkl") && compression == 0 && uncomp_size > 0) {
+        }
+        if (is_pkl && strncmp(base, "data.pkl", (size_t)(end - base)) == 0) {
             free_pickle_result(pickle_keys);
             pickle_keys = scan_pickle_keys(&file_data[data_start], uncomp_size);
-        }
-
-        char* data_part = strstr(fname, "data/");
-        if (data_part && compression == 0 && uncomp_size > 0) {
-            char* num_str = data_part + 5;
-            int idx       = atoi(num_str);
-            if (idx >= 0 && idx < 256) {
-                data_offsets[idx] = data_start;
-                data_sizes[idx]   = uncomp_size;
-                if (idx >= data_file_count)
-                    data_file_count = idx + 1;
+            bad         = !pickle_keys;
+        } else if (is_data) {
+            int idx = 0;
+            for (const char* c = base; !bad && c < end; c++) {
+                bad = *c < '0' || *c > '9' || idx > (INT_MAX - 9) / 10;
+                idx = idx * 10 + (*c - '0');
             }
+            if (bad)
+                LOG_ERROR("pth: '%s' has a malformed storage name", path);
+            else if (!pth_add_storage(&storages, &num_storages, idx, data_start, uncomp_size))
+                bad = true;
         }
-
-        pos = data_start + span;
+        pos = data_start + comp_size;
     }
 
-    if (pickle_keys) {
-        int data_idx = 0;
-        for (int i = 0; i < pickle_keys->num_keys && data_idx < data_file_count; i++) {
-            if (data_sizes[data_idx] < sizeof(float) ||
-                data_sizes[data_idx] / sizeof(float) > (size_t)INT_MAX) {
-                data_idx++;
-                i--;
-                continue;
-            }
-
-            if (sd->num_entries >= sd->entry_capacity) {
-                sd->entry_capacity *= 2;
-                CMLPthEntry* new_entries = (CMLPthEntry*)cml_realloc(
-                    sd->entries, (size_t)sd->entry_capacity * sizeof(CMLPthEntry));
-                if (!new_entries)
-                    break;
-                sd->entries = new_entries;
-            }
-
-            CMLPthEntry* entry = &sd->entries[sd->num_entries];
-            memset(entry, 0, sizeof(*entry));
-            strncpy(entry->key, pickle_keys->keys[i], CML_PTH_MAX_KEY_LEN - 1);
-            entry->original_dtype = DTYPE_FLOAT32;
-            entry->num_elements   = data_sizes[data_idx] / sizeof(float);
-            entry->storage_offset = data_offsets[data_idx];
-
-            int shape[1]    = {(int)entry->num_elements};
-            TensorConfig tc = {.dtype      = DTYPE_FLOAT32,
-                               .device     = DEVICE_CPU,
-                               .has_dtype  = true,
-                               .has_device = true};
-            entry->tensor   = tensor_empty(shape, 1, &tc);
-            if (entry->tensor && entry->tensor->data) {
-                memcpy(entry->tensor->data, &file_data[data_offsets[data_idx]],
-                       entry->num_elements * sizeof(float));
-            }
-
-            sd->num_entries++;
-            data_idx++;
+    CMLPthStateDict* sd = bad || !pickle_keys ? NULL : cml_calloc(1, sizeof(CMLPthStateDict));
+    int n_entries =
+        sd ? (pickle_keys->num_keys < num_storages ? pickle_keys->num_keys : num_storages) : 0;
+    if (sd) {
+        sd->entry_capacity = n_entries > 0 ? n_entries : 1;
+        sd->entries = (CMLPthEntry*)cml_calloc((size_t)sd->entry_capacity, sizeof(CMLPthEntry));
+        if (!sd->entries) {
+            cml_free(sd);
+            sd = NULL;
         }
-        free_pickle_result(pickle_keys);
     }
 
+    for (int i = 0; sd && i < n_entries; i++) {
+        size_t size = storages[i].size;
+        if (size % sizeof(float) != 0 || size / sizeof(float) > (size_t)INT_MAX ||
+            strlen(pickle_keys->keys[i]) >= CML_PTH_MAX_KEY_LEN) {
+            LOG_WARNING("pth: skipping '%s' (storage %d is not a float32 array)",
+                        pickle_keys->keys[i], i);
+            continue;
+        }
+        CMLPthEntry* entry = &sd->entries[sd->num_entries];
+        memset(entry, 0, sizeof(*entry));
+        strcpy(entry->key, pickle_keys->keys[i]);
+        entry->original_dtype = DTYPE_FLOAT32;
+        entry->num_elements   = size / sizeof(float);
+        entry->storage_offset = storages[i].offset;
+
+        int shape[1]    = {(int)entry->num_elements};
+        TensorConfig tc = {
+            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+        entry->tensor = tensor_empty(shape, 1, &tc);
+        if (!entry->tensor || !entry->tensor->data) {
+            cml_pth_free(sd);
+            sd = NULL;
+            break;
+        }
+        memcpy(entry->tensor->data, &file_data[storages[i].offset], size);
+        sd->num_entries++;
+    }
+
+    free_pickle_result(pickle_keys);
+    cml_free(storages);
     cml_free(file_data);
     return sd;
 }

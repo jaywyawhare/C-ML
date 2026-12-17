@@ -11,7 +11,7 @@ struct Module;
 extern "C" {
 #endif
 
-#define CML_PTH_MAX_KEY_LEN 256
+#define CML_PTH_MAX_KEY_LEN 1024
 
 typedef struct CMLPthEntry {
     char key[CML_PTH_MAX_KEY_LEN];

@@ -1,6 +1,7 @@
 #include "core/onnx.h"
 #include "core/protobuf_mini.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,66 +10,111 @@
 #include "tensor/dtype_access.h"
 
 /**
- * Copy a protobuf string field into a fixed buffer, truncating and NUL-terminating.
- * @param dst (char*)
- * @param dst_size (size_t)
- * @param field (const PBField*)
- * @return (void)
- */
-static void copy_pb_string(char* dst, size_t dst_size, const PBField* field) {
-    size_t len      = 0;
-    const char* src = pb_field_string(field, &len);
-    if (!src || len == 0) {
-        dst[0] = '\0';
-        return;
-    }
-    if (len >= dst_size)
-        len = dst_size - 1;
-    memcpy(dst, src, len);
-    dst[len] = '\0';
-}
-
-/**
- * Heap-duplicate a protobuf string field as a C string; NULL when empty/absent.
+ * Heap-duplicate a protobuf string field in full as a C string ("" when empty or not LEN);
+ * NULL only when out of memory.
  * @param field (const PBField*)
  * @return (char*)
  */
 static char* dup_pb_string(const PBField* field) {
     size_t len      = 0;
     const char* src = pb_field_string(field, &len);
-    if (!src || len == 0)
-        return NULL;
-
-    char* s = (char*)cml_malloc(len + 1);
+    char* s         = (char*)cml_malloc(len + 1);
     if (!s)
         return NULL;
-    memcpy(s, src, len);
+    if (src && len)
+        memcpy(s, src, len);
     s[len] = '\0';
     return s;
+}
+
+/**
+ * Replace the heap string at @p dst with a full copy of @p field; false when out of memory.
+ * @param dst (char**)
+ * @param field (const PBField*)
+ * @return (bool)
+ */
+static bool set_pb_string(char** dst, const PBField* field) {
+    char* s = dup_pb_string(field);
+    if (!s)
+        return false;
+    cml_free(*dst);
+    *dst = s;
+    return true;
+}
+
+/**
+ * Give an absent string field an empty heap string so callers never see NULL; false on OOM.
+ * @param s (char**)
+ * @return (bool)
+ */
+static bool ensure_str(char** s) {
+    if (!*s)
+        *s = (char*)cml_calloc(1, 1);
+    return *s != NULL;
+}
+
+/**
+ * Make room for element @p count of a growable array whose capacity is implicitly
+ * max(16, next power of two >= count); new slots are zeroed. False on OOM or overflow.
+ * @param arr (void**)
+ * @param count (int)
+ * @param elem (size_t)
+ * @return (bool)
+ */
+static bool grow_slot(void** arr, int count, size_t elem) {
+    if (count > 0 && (count < 16 || (count & (count - 1)) != 0))
+        return true;
+    if (count >= INT_MAX / 2)
+        return false;
+    size_t cap = count ? (size_t)count * 2 : 16;
+    void* p    = cml_realloc(*arr, cap * elem);
+    if (!p)
+        return false;
+    memset((char*)p + (size_t)count * elem, 0, (cap - (size_t)count) * elem);
+    *arr = p;
+    return true;
 }
 
 static const struct {
     int onnx;
     DType dtype;
 } ONNX_DTYPES[] = {
-    {1, DTYPE_FLOAT32},   {2, DTYPE_UINT8},    {3, DTYPE_INT8},    {4, DTYPE_UINT16},
-    {5, DTYPE_INT16},     {6, DTYPE_INT32},    {7, DTYPE_INT64},   {9, DTYPE_BOOL},
-    {10, DTYPE_FLOAT16},  {11, DTYPE_FLOAT64}, {12, DTYPE_UINT32}, {13, DTYPE_UINT64},
+    {1, DTYPE_FLOAT32},
+    {2, DTYPE_UINT8},
+    {3, DTYPE_INT8},
+    {4, DTYPE_UINT16},
+    {5, DTYPE_INT16},
+    {6, DTYPE_INT32},
+    {7, DTYPE_INT64},
+    {9, DTYPE_BOOL},
+    {10, DTYPE_FLOAT16},
+    {11, DTYPE_FLOAT64},
+    {12, DTYPE_UINT32},
+    {13, DTYPE_UINT64},
+    {14, DTYPE_COMPLEX64},
+    {15, DTYPE_COMPLEX128},
     {16, DTYPE_BFLOAT16},
+    {17, DTYPE_FLOAT8_E4M3},
+    {18, DTYPE_FLOAT8_E4M3_FNUZ},
+    {19, DTYPE_FLOAT8_E5M2},
+    {20, DTYPE_FLOAT8_E5M2_FNUZ},
 };
 
 #define ONNX_DTYPE_COUNT (sizeof(ONNX_DTYPES) / sizeof(ONNX_DTYPES[0]))
 
 /**
- * Map an ONNX TensorProto.DataType enum to the CML DType; defaults to FLOAT32.
+ * Map an ONNX TensorProto.DataType enum to the CML DType; false when CML has no equivalent.
  * @param onnx_dtype (int)
- * @return (DType)
+ * @param out (DType*)
+ * @return (bool)
  */
-static DType onnx_dtype_to_cml(int onnx_dtype) {
+static bool onnx_dtype_to_cml(int onnx_dtype, DType* out) {
     for (size_t i = 0; i < ONNX_DTYPE_COUNT; i++)
-        if (ONNX_DTYPES[i].onnx == onnx_dtype)
-            return ONNX_DTYPES[i].dtype;
-    return DTYPE_FLOAT32;
+        if (ONNX_DTYPES[i].onnx == onnx_dtype) {
+            *out = ONNX_DTYPES[i].dtype;
+            return true;
+        }
+    return false;
 }
 
 /**
@@ -77,7 +123,9 @@ static DType onnx_dtype_to_cml(int onnx_dtype) {
  * @return (void)
  */
 static void clear_attr_value(CMLONNXAttribute* attr) {
-    if (attr->type == CML_ONNX_ATTR_INTS)
+    if (attr->type == CML_ONNX_ATTR_STRING)
+        cml_free(attr->value.s.data);
+    else if (attr->type == CML_ONNX_ATTR_INTS)
         cml_free(attr->value.ints.data);
     else if (attr->type == CML_ONNX_ATTR_FLOATS)
         cml_free(attr->value.floats.data);
@@ -152,7 +200,7 @@ static bool pbv_read(PBValues* pv, const PBField* f, PBValueKind kind, int wire)
                     wire == PB_WIRE_FIXED32 ? (double)pb_read_float(&sub) : pb_read_double(&sub);
                 memcpy(&bits, &d, sizeof(bits));
             }
-            if (!pbv_push(pv, kind, bits))
+            if (sub.error || !pbv_push(pv, kind, bits))
                 return false;
         }
         return true;
@@ -191,9 +239,12 @@ static void pbv_store(const PBValues* pv, void* buf, size_t n, DType dtype) {
             double d;
             memcpy(&d, &bits, sizeof(d));
             cml_store_f64(buf, i, dtype, d);
-        } else if (pv->kind == PBV_HALF_BITS &&
-                   (dtype == DTYPE_FLOAT16 || dtype == DTYPE_BFLOAT16)) {
+        } else if (pv->kind == PBV_HALF_BITS && cml_dtype_is_float(dtype) &&
+                   cml_dtype_size(dtype) == 2) {
             ((uint16_t*)buf)[i] = (uint16_t)bits;
+        } else if (pv->kind == PBV_HALF_BITS && cml_dtype_is_float(dtype) &&
+                   cml_dtype_size(dtype) == 1) {
+            ((uint8_t*)buf)[i] = (uint8_t)bits;
         } else if (cml_dtype_is_float(dtype)) {
             cml_store_f64(buf, i, dtype, (double)bits);
         } else {
@@ -230,6 +281,7 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
                 PBReader sub = pb_reader_sub(&f);
                 while (pb_reader_has_data(&sub))
                     malformed |= !append_dim(dims, &ndim, pb_read_varint(&sub));
+                malformed |= sub.error;
             }
             break;
         case 2:
@@ -249,7 +301,7 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
             malformed |= !pbv_read(&vals, &f, PBV_FLOAT, PB_WIRE_FIXED64);
             break;
         case 8:
-            copy_pb_string(init->name, sizeof(init->name), &f);
+            malformed |= !set_pb_string(&init->name, &f);
             break;
         case 9:
             if (f.wire_type == PB_WIRE_LEN) {
@@ -266,8 +318,10 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
         }
     }
 
+    malformed |= rd->error || !ensure_str(&init->name);
     if (external) {
-        LOG_ERROR("ONNX: tensor '%s' uses external data, which is not supported", init->name);
+        LOG_ERROR("ONNX: tensor '%s' uses external data, which is not supported",
+                  init->name ? init->name : "");
         cml_free(vals.v);
         return -1;
     }
@@ -276,10 +330,15 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
         dims[0] = 1;
     }
 
-    DType dtype      = onnx_dtype_to_cml(onnx_dtype);
+    DType dtype = DTYPE_FLOAT32;
+    if (!onnx_dtype_to_cml(onnx_dtype, &dtype)) {
+        LOG_ERROR("ONNX: tensor '%s' has unsupported data type %d", init->name ? init->name : "",
+                  onnx_dtype);
+        malformed = true;
+    }
     TensorConfig cfg = {.dtype = dtype, .has_dtype = true};
 
-    size_t numel, nbytes;
+    size_t numel = 0, nbytes = 0;
     malformed |= !tensor_numel_checked(dims, ndim, &numel) ||
                  !tensor_nbytes_checked(numel, dtype, &nbytes) ||
                  (raw_data && raw_len > 0 && raw_len != nbytes) ||
@@ -303,19 +362,21 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
 }
 
 /**
- * Parse an AttributeProto: scalar, string, tensor, floats and ints values.
+ * Parse an AttributeProto: scalar, string, tensor, floats and ints values; -1 when malformed
+ * or out of memory.
  * @param rd (PBReader*)
  * @param attr (CMLONNXAttribute*)
- * @return (void)
+ * @return (int)
  */
-static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
+static int parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
     memset(attr, 0, sizeof(*attr));
+    bool bad = false;
 
     PBField f;
     while (pb_read_field(rd, &f)) {
         switch (f.field_number) {
         case 1:
-            copy_pb_string(attr->name, sizeof(attr->name), &f);
+            bad |= !set_pb_string(&attr->name, &f);
             break;
 
         case 2:
@@ -337,13 +398,10 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
         case 4:
             if (f.wire_type == PB_WIRE_LEN) {
                 clear_attr_value(attr);
-                size_t slen = f.value.bytes.length;
-                if (slen >= sizeof(attr->value.s.data))
-                    slen = sizeof(attr->value.s.data) - 1;
-                memcpy(attr->value.s.data, f.value.bytes.data, slen);
-                attr->value.s.data[slen] = '\0';
-                attr->value.s.len        = slen;
-                attr->type               = CML_ONNX_ATTR_STRING;
+                attr->value.s.data = dup_pb_string(&f);
+                attr->value.s.len  = f.value.bytes.length;
+                attr->type         = CML_ONNX_ATTR_STRING;
+                bad |= !attr->value.s.data;
             }
             break;
 
@@ -355,7 +413,12 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
                 if (parse_tensor_proto(&sub, &t) == 0 && t.tensor) {
                     attr->value.tensor = t.tensor;
                     attr->type         = CML_ONNX_ATTR_TENSOR;
+                } else {
+                    bad = true;
+                    if (t.tensor)
+                        tensor_free(t.tensor);
                 }
+                cml_free(t.name);
             }
             break;
 
@@ -364,7 +427,7 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
                 if (attr->type != CML_ONNX_ATTR_FLOATS)
                     clear_attr_value(attr);
                 PBValues vals = {0};
-                pbv_read(&vals, &f, PBV_FLOAT, PB_WIRE_FIXED32);
+                bad |= !pbv_read(&vals, &f, PBV_FLOAT, PB_WIRE_FIXED32);
                 int cur      = attr->value.floats.count;
                 float* grown = (float*)cml_realloc(attr->value.floats.data,
                                                    sizeof(float) * (size_t)(cur + (int)vals.n + 1));
@@ -392,6 +455,7 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
                     pb_read_varint(&counter);
                     count++;
                 }
+                bad |= counter.error;
                 attr->value.ints.data = (int64_t*)cml_malloc(sizeof(int64_t) * (size_t)count);
                 if (attr->value.ints.data) {
                     for (int i = 0; i < count; i++) {
@@ -416,10 +480,13 @@ static void parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
             break;
         }
     }
+    bad |= rd->error || !ensure_str(&attr->name);
+    return bad ? -1 : 0;
 }
 
 /**
- * Parse a NodeProto's inputs, outputs, name, op type and attributes; -1 past capacity.
+ * Parse a NodeProto's inputs, outputs, name, op type and attributes; -1 past capacity,
+ * on malformed input or out of memory.
  * @param rd (PBReader*)
  * @param node (CMLONNXNode*)
  * @return (int)
@@ -434,7 +501,8 @@ static int parse_node(PBReader* rd, CMLONNXNode* node) {
         case 1:
             if (node->num_inputs < CML_ONNX_MAX_INPUTS) {
                 node->inputs[node->num_inputs] = dup_pb_string(&f);
-                node->num_inputs++;
+                if (!node->inputs[node->num_inputs++])
+                    rc = -1;
             } else {
                 rc = -1;
             }
@@ -443,31 +511,36 @@ static int parse_node(PBReader* rd, CMLONNXNode* node) {
         case 2:
             if (node->num_outputs < CML_ONNX_MAX_OUTPUTS) {
                 node->outputs[node->num_outputs] = dup_pb_string(&f);
-                node->num_outputs++;
+                if (!node->outputs[node->num_outputs++])
+                    rc = -1;
             } else {
                 rc = -1;
             }
             break;
 
         case 3:
-            copy_pb_string(node->name, sizeof(node->name), &f);
+            if (!set_pb_string(&node->name, &f))
+                rc = -1;
             break;
 
         case 4:
-            copy_pb_string(node->op_type, sizeof(node->op_type), &f);
+            if (!set_pb_string(&node->op_type, &f))
+                rc = -1;
             break;
 
         case 5:
             if (f.wire_type == PB_WIRE_LEN && node->num_attrs < CML_ONNX_MAX_ATTRS) {
                 PBReader sub = pb_reader_sub(&f);
-                parse_attribute(&sub, &node->attrs[node->num_attrs]);
-                node->num_attrs++;
+                if (parse_attribute(&sub, &node->attrs[node->num_attrs++]) != 0)
+                    rc = -1;
             } else if (f.wire_type == PB_WIRE_LEN) {
                 rc = -1;
             }
             break;
         }
     }
+    if (rd->error || !ensure_str(&node->name) || !ensure_str(&node->op_type))
+        rc = -1;
     return rc;
 }
 
@@ -483,6 +556,12 @@ int cml_onnx_elem_type(DType dtype) {
     return 0;
 }
 
+/**
+ * Read a TensorShapeProto.Dimension's dim_value into @p dim_out (-1 when symbolic).
+ * @param rd (PBReader*)
+ * @param dim_out (int*)
+ * @return (void)
+ */
 static void parse_tensor_shape_dim(PBReader* rd, int* dim_out) {
     *dim_out = -1;
     PBField f;
@@ -523,7 +602,8 @@ static void parse_tensor_type(PBReader* rd, CMLONNXTensorInfo* info) {
     while (pb_read_field(rd, &f)) {
         switch (f.field_number) {
         case 1:
-            info->dtype = onnx_dtype_to_cml((int)f.value.varint);
+            if (!onnx_dtype_to_cml((int)f.value.varint, &info->dtype))
+                info->dtype = DTYPE_FLOAT32;
             break;
         case 2:
             if (f.wire_type == PB_WIRE_LEN) {
@@ -554,20 +634,21 @@ static void parse_type_proto(PBReader* rd, CMLONNXTensorInfo* info) {
 }
 
 /**
- * Parse a ValueInfoProto (graph input/output): name plus its tensor type/shape.
+ * Parse a ValueInfoProto (graph input/output): name plus its tensor type/shape; -1 on OOM.
  * @param rd (PBReader*)
  * @param info (CMLONNXTensorInfo*)
- * @return (void)
+ * @return (int)
  */
-static void parse_value_info(PBReader* rd, CMLONNXTensorInfo* info) {
+static int parse_value_info(PBReader* rd, CMLONNXTensorInfo* info) {
     memset(info, 0, sizeof(*info));
     info->dtype = DTYPE_FLOAT32;
+    bool bad    = false;
 
     PBField f;
     while (pb_read_field(rd, &f)) {
         switch (f.field_number) {
         case 1:
-            copy_pb_string(info->name, sizeof(info->name), &f);
+            bad |= !set_pb_string(&info->name, &f);
             break;
         case 2:
             if (f.wire_type == PB_WIRE_LEN) {
@@ -579,80 +660,73 @@ static void parse_value_info(PBReader* rd, CMLONNXTensorInfo* info) {
             break;
         }
     }
+    bad |= rd->error || !ensure_str(&info->name);
+    return bad ? -1 : 0;
 }
 
+/**
+ * Parse a GraphProto into growable node, initializer and value-info arrays; -1 on error.
+ * @param rd (PBReader*)
+ * @param graph (CMLONNXGraph*)
+ * @return (int)
+ */
 static int parse_graph(PBReader* rd, CMLONNXGraph* graph) {
     memset(graph, 0, sizeof(*graph));
 
-    graph->nodes  = (CMLONNXNode*)cml_calloc(CML_ONNX_MAX_NODES, sizeof(CMLONNXNode));
-    graph->inputs = (CMLONNXTensorInfo*)cml_calloc(CML_ONNX_MAX_INPUTS, sizeof(CMLONNXTensorInfo));
-    graph->outputs =
-        (CMLONNXTensorInfo*)cml_calloc(CML_ONNX_MAX_OUTPUTS, sizeof(CMLONNXTensorInfo));
-    graph->initializers =
-        (CMLONNXInitializer*)cml_calloc(CML_ONNX_MAX_NODES, sizeof(CMLONNXInitializer));
-
-    if (!graph->nodes || !graph->inputs || !graph->outputs || !graph->initializers) {
-        return -1;
-    }
-
     PBField f;
     while (pb_read_field(rd, &f)) {
+        if (f.wire_type != PB_WIRE_LEN)
+            continue;
+        PBReader sub = pb_reader_sub(&f);
         switch (f.field_number) {
         case 1:
-            if (f.wire_type == PB_WIRE_LEN) {
-                if (graph->num_nodes >= CML_ONNX_MAX_NODES) {
-                    LOG_ERROR("onnx: graph has more than %d nodes", CML_ONNX_MAX_NODES);
-                    return -1;
-                }
-                PBReader sub = pb_reader_sub(&f);
-                int node_rc  = parse_node(&sub, &graph->nodes[graph->num_nodes]);
-                graph->num_nodes++;
-                if (node_rc != 0) {
-                    LOG_ERROR("onnx: node '%s' exceeds the input/output/attribute limits",
-                              graph->nodes[graph->num_nodes - 1].name);
-                    return -1;
-                }
+            if (!grow_slot((void**)&graph->nodes, graph->num_nodes, sizeof(CMLONNXNode)))
+                return -1;
+            if (parse_node(&sub, &graph->nodes[graph->num_nodes++]) != 0) {
+                LOG_ERROR("onnx: node '%s' is malformed or exceeds the input/output/attribute "
+                          "limits",
+                          graph->nodes[graph->num_nodes - 1].name
+                              ? graph->nodes[graph->num_nodes - 1].name
+                              : "");
+                return -1;
             }
             break;
 
         case 2:
-            copy_pb_string(graph->name, sizeof(graph->name), &f);
+            if (!set_pb_string(&graph->name, &f))
+                return -1;
             break;
 
         case 5:
-            if (f.wire_type == PB_WIRE_LEN) {
-                if (graph->num_initializers >= CML_ONNX_MAX_NODES) {
-                    LOG_ERROR("onnx: graph has more than %d initializers", CML_ONNX_MAX_NODES);
-                    return -1;
-                }
-                PBReader sub = pb_reader_sub(&f);
-                if (parse_tensor_proto(&sub, &graph->initializers[graph->num_initializers]) != 0)
-                    return -1;
-                graph->num_initializers++;
-            }
+            if (!grow_slot((void**)&graph->initializers, graph->num_initializers,
+                           sizeof(CMLONNXInitializer)) ||
+                parse_tensor_proto(&sub, &graph->initializers[graph->num_initializers++]) != 0)
+                return -1;
             break;
 
         case 11:
-            if (f.wire_type == PB_WIRE_LEN && graph->num_inputs < CML_ONNX_MAX_INPUTS) {
-                PBReader sub = pb_reader_sub(&f);
-                parse_value_info(&sub, &graph->inputs[graph->num_inputs]);
-                graph->num_inputs++;
-            }
+            if (!grow_slot((void**)&graph->inputs, graph->num_inputs, sizeof(CMLONNXTensorInfo)) ||
+                parse_value_info(&sub, &graph->inputs[graph->num_inputs++]) != 0)
+                return -1;
             break;
 
         case 12:
-            if (f.wire_type == PB_WIRE_LEN && graph->num_outputs < CML_ONNX_MAX_OUTPUTS) {
-                PBReader sub = pb_reader_sub(&f);
-                parse_value_info(&sub, &graph->outputs[graph->num_outputs]);
-                graph->num_outputs++;
-            }
+            if (!grow_slot((void**)&graph->outputs, graph->num_outputs,
+                           sizeof(CMLONNXTensorInfo)) ||
+                parse_value_info(&sub, &graph->outputs[graph->num_outputs++]) != 0)
+                return -1;
             break;
         }
     }
 
-    return 0;
+    return rd->error || !ensure_str(&graph->name) ? -1 : 0;
 }
 
+/**
+ * Highest opset version declared by an OperatorSetIdProto.
+ * @param rd (PBReader*)
+ * @return (int64_t)
+ */
 static int64_t parse_opset(PBReader* rd) {
     int64_t version = 0;
     PBField f;
@@ -688,11 +762,17 @@ CMLONNXModel* cml_onnx_load_buffer(const uint8_t* data, size_t length) {
             break;
 
         case 2:
-            copy_pb_string(model->producer_name, sizeof(model->producer_name), &f);
+            if (!set_pb_string(&model->producer_name, &f)) {
+                cml_onnx_free(model);
+                return NULL;
+            }
             break;
 
         case 4:
-            copy_pb_string(model->domain, sizeof(model->domain), &f);
+            if (!set_pb_string(&model->domain, &f)) {
+                cml_onnx_free(model);
+                return NULL;
+            }
             break;
 
         case 7:
@@ -720,7 +800,9 @@ CMLONNXModel* cml_onnx_load_buffer(const uint8_t* data, size_t length) {
         }
     }
 
-    if (reader.pos < reader.length || !saw_model_field) {
+    if (reader.error || reader.pos < reader.length || !saw_model_field ||
+        !ensure_str(&model->producer_name) || !ensure_str(&model->domain) ||
+        !ensure_str(&model->graph.name)) {
         LOG_ERROR("onnx: buffer is not a ModelProto (parsed %zu of %zu bytes)", reader.pos,
                   reader.length);
         cml_onnx_free(model);
@@ -743,38 +825,15 @@ CMLONNXModel* cml_onnx_load(const char* filepath) {
     if (!filepath)
         return NULL;
 
-    FILE* fp = fopen(filepath, "rb");
-    if (!fp) {
-        LOG_ERROR("onnx: cannot open file '%s'", filepath);
-        return NULL;
-    }
-
-    fseek(fp, 0, SEEK_END);
-    long fsize = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-
-    if (fsize <= 0) {
-        LOG_ERROR("onnx: empty or unreadable file '%s'", filepath);
-        fclose(fp);
-        return NULL;
-    }
-
-    uint8_t* buf = (uint8_t*)cml_malloc((size_t)fsize);
-    if (!buf) {
-        fclose(fp);
-        return NULL;
-    }
-
-    size_t n = fread(buf, 1, (size_t)fsize, fp);
-    fclose(fp);
-
-    if ((long)n != fsize) {
-        LOG_ERROR("onnx: short read on '%s'", filepath);
+    size_t fsize = 0;
+    uint8_t* buf = cml_read_file(filepath, SIZE_MAX, &fsize);
+    if (!buf || fsize == 0) {
+        LOG_ERROR("onnx: cannot read file '%s'", filepath);
         cml_free(buf);
         return NULL;
     }
 
-    CMLONNXModel* model = cml_onnx_load_buffer(buf, (size_t)fsize);
+    CMLONNXModel* model = cml_onnx_load_buffer(buf, fsize);
     cml_free(buf);
     return model;
 }
@@ -799,8 +858,12 @@ void cml_onnx_free(CMLONNXModel* model) {
             for (int j = 0; j < nd->num_outputs; j++) {
                 cml_free(nd->outputs[j]);
             }
-            for (int j = 0; j < nd->num_attrs; j++)
+            for (int j = 0; j < nd->num_attrs; j++) {
                 clear_attr_value(&nd->attrs[j]);
+                cml_free(nd->attrs[j].name);
+            }
+            cml_free(nd->name);
+            cml_free(nd->op_type);
         }
         cml_free(g->nodes);
     }
@@ -810,12 +873,20 @@ void cml_onnx_free(CMLONNXModel* model) {
             if (g->initializers[i].tensor) {
                 tensor_free(g->initializers[i].tensor);
             }
+            cml_free(g->initializers[i].name);
         }
         cml_free(g->initializers);
     }
 
+    for (int i = 0; g->inputs && i < g->num_inputs; i++)
+        cml_free(g->inputs[i].name);
+    for (int i = 0; g->outputs && i < g->num_outputs; i++)
+        cml_free(g->outputs[i].name);
     cml_free(g->inputs);
     cml_free(g->outputs);
+    cml_free(g->name);
+    cml_free(model->producer_name);
+    cml_free(model->domain);
 
     cml_free(model);
 }

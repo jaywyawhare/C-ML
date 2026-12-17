@@ -202,7 +202,8 @@ SafeTensorsContext* safetensors_open_read(const char* filepath) {
         fclose(f);
         return NULL;
     }
-    if (header_size > 100 * 1024 * 1024) {
+    if (header_size > 100 * 1024 * 1024 || !cml_stream_has_bytes(f, header_size)) {
+        LOG_ERROR("safetensors_open_read: invalid header size in %s", filepath);
         fclose(f);
         return NULL;
     }

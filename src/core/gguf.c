@@ -102,7 +102,7 @@ static char* read_gguf_string(FILE* f) {
     uint64_t len;
     if (fread(&len, 8, 1, f) != 1)
         return NULL;
-    if (len > 65536)
+    if (len > 65536 || !cml_stream_has_bytes(f, len))
         return NULL;
     char* str = cml_malloc(len + 1);
     if (!str)
@@ -265,6 +265,8 @@ static double gguf_scalar_value(const unsigned char* raw, uint32_t type) {
  * @return char** - NULL on failure
  */
 static char** read_string_array(FILE* f, uint64_t n) {
+    if (!cml_stream_has_bytes(f, n * sizeof(uint64_t)))
+        return NULL;
     char** items = cml_calloc((size_t)n, sizeof(char*));
     for (uint64_t k = 0; items && k < n; k++) {
         items[k] = read_gguf_string(f);
@@ -338,7 +340,9 @@ static bool read_metadata_value(FILE* f, const char* key, uint32_t type, GGUFCon
         return true;
     }
     if (sized && arr_type == GGUF_TYPE_FLOAT32 && strcmp(key, "tokenizer.ggml.scores") == 0) {
-        float* scores = cml_malloc((size_t)n * sizeof(float));
+        float* scores = cml_stream_has_bytes(f, n * sizeof(float))
+                            ? cml_malloc((size_t)n * sizeof(float))
+                            : NULL;
         if (!scores || fread(scores, sizeof(float), (size_t)n, f) != (size_t)n) {
             cml_free(scores);
             return false;
@@ -473,7 +477,9 @@ GGUFContext* gguf_open_read(const char* filepath) {
     if (align > 0 && (align & (align - 1)) == 0)
         ctx->alignment = (uint32_t)align;
 
-    ctx->tensors = cml_calloc(num_tensors, sizeof(GGUFTensorInfo));
+    ctx->tensors = cml_stream_has_bytes(f, num_tensors * 24)
+                       ? cml_calloc(num_tensors, sizeof(GGUFTensorInfo))
+                       : NULL;
     if (!ctx->tensors) {
         gguf_close(ctx);
         return NULL;
@@ -743,9 +749,13 @@ static Tensor* gguf_read(GGUFContext* ctx, const char* name, bool linear) {
                   (int)info->type);
         return NULL;
     }
+    if (fseek(ctx->file, data_pos, SEEK_SET) != 0 ||
+        !cml_stream_has_bytes(ctx->file, info->data_size)) {
+        LOG_ERROR("gguf_read_tensor: '%s' data lies past the end of the file", name);
+        return NULL;
+    }
     void* raw = cml_malloc(info->data_size);
-    if (!raw || fseek(ctx->file, data_pos, SEEK_SET) != 0 ||
-        fread(raw, 1, info->data_size, ctx->file) != info->data_size) {
+    if (!raw || fread(raw, 1, info->data_size, ctx->file) != info->data_size) {
         cml_free(raw);
         return NULL;
     }

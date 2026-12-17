@@ -29,6 +29,9 @@ void cml_set_log_level(LogLevel level) { g_log_level = level; }
  */
 void cml_log_message(LogLevel level, const char* file, int line, const char* func,
                      const char* format, ...) {
+    if (level < g_log_level && level != LOG_LEVEL_ERROR)
+        return;
+
     char msg[512];
     va_list args;
     va_start(args, format);

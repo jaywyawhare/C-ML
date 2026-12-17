@@ -159,9 +159,20 @@ typedef struct {
     int label;
 } ScoreLabel;
 
-static int scorelabel_cmp(const void* a, const void* b) {
-    float x = ((const ScoreLabel*)a)->score, y = ((const ScoreLabel*)b)->score;
+/** @brief Total ascending float order that ranks NaN above every number and equal to other NaNs. */
+static int float_total_cmp(float x, float y) {
+    int xn = isnan(x), yn = isnan(y);
+    if (xn || yn)
+        return xn - yn;
     return (x > y) - (x < y);
+}
+
+/** @brief True when two scores fall in the same tie group, treating all NaNs as one value. */
+static int score_same(float x, float y) { return float_total_cmp(x, y) == 0; }
+
+/** @brief Ascending qsort comparator over ScoreLabel scores using the NaN-total order. */
+static int scorelabel_cmp(const void* a, const void* b) {
+    return float_total_cmp(((const ScoreLabel*)a)->score, ((const ScoreLabel*)b)->score);
 }
 
 /** Binary ROC AUC via the rank-sum (Mann-Whitney U) identity, averaging tied ranks.
@@ -194,7 +205,7 @@ float cml_roc_auc(const int* y_true, const float* y_score, int n) {
     int i               = 0;
     while (i < n) {
         int j = i;
-        while (j < n && sl[j].score == sl[i].score)
+        while (j < n && score_same(sl[j].score, sl[i].score))
             j++;
         double avg_rank = ((double)(i + 1) + (double)j) / 2.0;
         for (int t = i; t < j; t++)
@@ -360,7 +371,7 @@ float cml_average_precision(const int* y_true, const float* y_score, int n) {
             tp++;
         else
             fp++;
-        if (i > 0 && sl[i - 1].score == sl[i].score)
+        if (i > 0 && score_same(sl[i - 1].score, sl[i].score))
             continue;
         double recall    = (double)tp / (double)total_pos;
         double precision = (double)tp / (double)(tp + fp);
@@ -618,7 +629,7 @@ void cml_rankdata(const float* v, int n, float* out) {
     int i = 0;
     while (i < n) {
         int j = i;
-        while (j + 1 < n && sl[j + 1].score == sl[i].score)
+        while (j + 1 < n && score_same(sl[j + 1].score, sl[i].score))
             j++;
         float rank = (i + j) / 2.0f + 1.0f;
         for (int k = i; k <= j; k++)
@@ -671,12 +682,9 @@ float cml_expected_calibration_error(const float* confidences, const int* correc
         return 0.0f;
     }
     for (int i = 0; i < n; i++) {
-        float c = confidences[i];
-        int b   = (int)(c * n_bins);
-        if (b >= n_bins)
-            b = n_bins - 1;
-        if (b < 0)
-            b = 0;
+        float c  = confidences[i];
+        float bf = c * (float)n_bins;
+        int b    = !(bf > 0.0f) ? 0 : bf >= (float)n_bins ? n_bins - 1 : (int)bf;
         sum_conf[b] += c;
         sum_acc[b] += correct[i] ? 1.0 : 0.0;
         count[b]++;
@@ -693,8 +701,7 @@ float cml_expected_calibration_error(const float* confidences, const int* correc
 
 /** Descending comparator over floats for qsort (used to build the ideal NDCG ordering). */
 static int float_desc_cmp(const void* a, const void* b) {
-    float x = *(const float*)a, y = *(const float*)b;
-    return (x < y) - (x > y);
+    return float_total_cmp(*(const float*)b, *(const float*)a);
 }
 
 /** Multi-class cross-entropy (log loss): mean -log of the clipped probability of the true class.
@@ -852,7 +859,7 @@ int cml_roc_curve(const int* y_true, const float* y_score, int n, float** fpr, f
     qsort(sl, (size_t)n, sizeof(ScoreLabel), scorelabel_cmp);
     int distinct = 1;
     for (int i = 1; i < n; i++)
-        if (sl[i].score != sl[i - 1].score)
+        if (!score_same(sl[i].score, sl[i - 1].score))
             distinct++;
     int np   = distinct + 1;
     float* f = cml_malloc((size_t)np * sizeof(float));
@@ -872,7 +879,7 @@ int cml_roc_curve(const int* y_true, const float* y_score, int n, float** fpr, f
     int pt = 1;
     for (int i = n - 1; i >= 0;) {
         float s = sl[i].score;
-        while (i >= 0 && sl[i].score == s) {
+        while (i >= 0 && score_same(sl[i].score, s)) {
             if (sl[i].label)
                 tp++;
             else
@@ -929,7 +936,7 @@ int cml_precision_recall_curve(const int* y_true, const float* y_score, int n, f
         suf_pos[i] = suf_pos[i + 1] + sl[i].label;
     int distinct = 1;
     for (int i = 1; i < n; i++)
-        if (sl[i].score != sl[i - 1].score)
+        if (!score_same(sl[i].score, sl[i - 1].score))
             distinct++;
     float* pr = cml_malloc((size_t)(distinct + 1) * sizeof(float));
     float* rc = cml_malloc((size_t)(distinct + 1) * sizeof(float));
@@ -952,7 +959,7 @@ int cml_precision_recall_curve(const int* y_true, const float* y_score, int n, f
         th[k]    = s;
         k++;
         int j = i;
-        while (j < n && sl[j].score == s)
+        while (j < n && score_same(sl[j].score, s))
             j++;
         i = j;
     }

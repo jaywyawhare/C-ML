@@ -75,11 +75,13 @@ static size_t pte_dtype_nbytes(DType dtype) { return cml_dtype_size(dtype); }
  * @param out_count (int*)
  * @param plan (CMLPTEMemoryPlan*)
  * @param module (Module*)
+ * @param input (Tensor*) traced sample input, the only tensor mapped to slot 0
+ * @param output (Tensor*) forward result, which must be the last traced op
  * @return (int)
  */
 static int pte_collect_ir(CMLGraph_t ir, CMLPTEInstruction** out_instrs, int* out_count,
-                          CMLPTEMemoryPlan* plan, Module* module) {
-    if (!ir || !out_instrs || !out_count)
+                          CMLPTEMemoryPlan* plan, Module* module, Tensor* input, Tensor* output) {
+    if (!ir || !out_instrs || !out_count || !input || !output)
         return -1;
 
     int cap                   = ir->node_count > 0 ? ir->node_count : 16;
@@ -163,7 +165,7 @@ static int pte_collect_ir(CMLGraph_t ir, CMLPTEInstruction** out_instrs, int* ou
                 }
             }
 
-            if (slot == 0 && sd && in) {
+            if (slot == 0 && sd && in && in != input) {
                 for (int c = 0, k = 0; c < sd->count; c++) {
                     if (!sd->entries[c].value)
                         continue;
@@ -174,6 +176,15 @@ static int pte_collect_ir(CMLGraph_t ir, CMLPTEInstruction** out_instrs, int* ou
                     k++;
                 }
             }
+            if (slot == 0 && in != input) {
+                LOG_ERROR("PTE export: argument %d of op %s is not the input, an earlier op or a "
+                          "module parameter - refusing export",
+                          a, uop_type_to_string(node->type));
+                free(instrs);
+                if (sd)
+                    nn_state_dict_free(sd);
+                return -1;
+            }
 
             ins->arg_indices[a] = slot;
         }
@@ -183,6 +194,13 @@ static int pte_collect_ir(CMLGraph_t ir, CMLPTEInstruction** out_instrs, int* ou
 
     if (sd)
         nn_state_dict_free(sd);
+
+    struct IRNode* tail = cml_ir_get_tail(ir);
+    if (!tail || tail->output != output) {
+        LOG_ERROR("PTE export: forward output is not the last traced op - refusing export");
+        free(instrs);
+        return -1;
+    }
 
     if (plan) {
         plan->num_buffers       = 1;
@@ -306,8 +324,8 @@ int torch_pte_export_module(Module* module, Tensor* sample_input, const char* pa
     CMLPTEInstruction* instrs = NULL;
     int num_instrs            = 0;
     CMLPTEMemoryPlan plan     = {0};
-    if (pte_collect_ir(ir, &instrs, &num_instrs, o.compute_memory_plan ? &plan : NULL, module) !=
-        0) {
+    if (pte_collect_ir(ir, &instrs, &num_instrs, o.compute_memory_plan ? &plan : NULL, module,
+                       sample_input, output) != 0) {
         LOG_ERROR("PTE export: IR collection failed");
         return -1;
     }

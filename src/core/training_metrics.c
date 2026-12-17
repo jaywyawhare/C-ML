@@ -7,6 +7,7 @@
 #include "autograd/autograd.h"
 #include "optim.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include "tensor/dtype_access.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1511,23 +1512,12 @@ void training_metrics_auto_export_architecture(Module* model) {
         g_architecture_exported = true;
         g_current_model         = model;
         if (g_global_metrics) {
-            FILE* f = fopen(arch_path, "rb");
-            if (f) {
-                fseek(f, 0, SEEK_END);
-                long size = ftell(f);
-                fseek(f, 0, SEEK_SET);
-
-                if (size > 0 && size < 1024 * 1024) {
-                    char* json_str = cml_malloc((size_t)size + 1);
-                    if (json_str) {
-                        size_t read    = fread(json_str, 1, (size_t)size, f);
-                        json_str[read] = '\0';
-                        training_metrics_set_summary(g_global_metrics, json_str);
-
-                        cml_free(json_str);
-                    }
-                }
-                fclose(f);
+            size_t size    = 0;
+            char* json_str = (char*)cml_read_file(arch_path, 1024 * 1024 - 1, &size);
+            if (json_str) {
+                if (size > 0)
+                    training_metrics_set_summary(g_global_metrics, json_str);
+                cml_free(json_str);
                 export_live();
             }
         }

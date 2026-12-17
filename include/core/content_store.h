@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /**
- * Content-addressable tensor store keyed by a 128-bit hash of the tensor bytes.
+ * Content-addressable tensor store keyed by a 128-bit hash of dtype, shape and tensor bytes.
  */
 typedef struct CMLCasKey {
     uint64_t hi;
@@ -57,7 +57,7 @@ CMLContentStore* cml_cas_create(void);
 void cml_cas_free(CMLContentStore* store);
 
 /**
- * @brief Store a tensor's realized bytes by content hash, deduped; writes the key.
+ * @brief Store a tensor by dtype/shape/content hash, deduped; fails on a hash collision.
  * @param store CMLContentStore*
  * @param t Tensor*
  * @param out_key CMLCasKey*

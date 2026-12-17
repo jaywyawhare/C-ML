@@ -1,5 +1,6 @@
 #include "core/image_io.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include "alloc/cml_allocator.h"
 #include <math.h>
 #include <stdio.h>
@@ -350,25 +351,13 @@ static int paeth(int a, int b, int c) {
 float* cml_image_load_png(const char* path, int* width, int* height, int* channels) {
     if (!path || !width || !height || !channels)
         return NULL;
-    FILE* f = fopen(path, "rb");
-    if (!f) {
-        LOG_ERROR("cml_image_load_png: cannot open %s", path);
-        return NULL;
-    }
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fsz < 8) {
-        fclose(f);
-        return NULL;
-    }
-    unsigned char* buf = cml_malloc((size_t)fsz);
-    if (!buf || fread(buf, 1, (size_t)fsz, f) != (size_t)fsz) {
-        fclose(f);
+    size_t fsz         = 0;
+    unsigned char* buf = cml_read_file(path, SIZE_MAX, &fsz);
+    if (!buf || fsz < 8) {
+        LOG_ERROR("cml_image_load_png: cannot read %s", path);
         cml_free(buf);
         return NULL;
     }
-    fclose(f);
 
     static const unsigned char SIG[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     if (memcmp(buf, SIG, 8) != 0) {
@@ -382,11 +371,11 @@ float* cml_image_load_png(const char* path, int* width, int* height, int* channe
     size_t idat_len     = 0;
     size_t pos          = 8;
     int ok              = 1;
-    while (pos + 8 <= (size_t)fsz) {
+    while (pos + 8 <= fsz) {
         uint32_t clen            = be32(buf + pos);
         const unsigned char* typ = buf + pos + 4;
         const unsigned char* dat = buf + pos + 8;
-        if (pos + 12 + clen > (size_t)fsz)
+        if (pos + 12 + clen > fsz)
             break;
         if (memcmp(typ, "IHDR", 4) == 0) {
             if (clen < 13 || be32(dat) > (1u << 24) || be32(dat + 4) > (1u << 24)) {
@@ -502,19 +491,13 @@ float* cml_image_load_png(const char* path, int* width, int* height, int* channe
     return out;
 }
 
-/** Read a little-endian uint16 from a byte pointer.
- * @param p (const unsigned char*)
- * @return (uint16_t)
+/** Load an uncompressed 24/32-bit BMP into an HWC float buffer in [0,1].
+ * @param path (const char*)
+ * @param width (int*)
+ * @param height (int*)
+ * @param channels (int*)
+ * @return (float*)
  */
-static uint16_t le16(const unsigned char* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
-/** Read a little-endian uint32 from a byte pointer.
- * @param p (const unsigned char*)
- * @return (uint32_t)
- */
-static uint32_t le32(const unsigned char* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 float* cml_image_load_bmp(const char* path, int* width, int* height, int* channels) {
     FILE* f = path ? fopen(path, "rb") : NULL;
     if (!f) {
@@ -527,11 +510,11 @@ float* cml_image_load_bmp(const char* path, int* width, int* height, int* channe
         fclose(f);
         return NULL;
     }
-    uint32_t offset = le32(hdr + 10);
-    int w           = (int)le32(hdr + 18);
-    int h_raw       = (int)le32(hdr + 22);
-    uint16_t bpp    = le16(hdr + 28);
-    uint32_t comp   = le32(hdr + 30);
+    uint32_t offset = cml_rd_le32(hdr + 10);
+    int w           = (int)cml_rd_le32(hdr + 18);
+    int h_raw       = (int)cml_rd_le32(hdr + 22);
+    uint16_t bpp    = cml_rd_le16(hdr + 28);
+    uint32_t comp   = cml_rd_le32(hdr + 30);
     int top_down    = h_raw < 0;
     int h           = top_down ? (h_raw == INT_MIN ? 0 : -h_raw) : h_raw;
     if ((bpp != 24 && bpp != 32) || comp != 0 || w <= 0 || h <= 0 || w > (1 << 24) ||
@@ -549,10 +532,14 @@ float* cml_image_load_bmp(const char* path, int* width, int* height, int* channe
         fclose(f);
         return NULL;
     }
+    if (fseek(f, (long)offset, SEEK_SET) != 0 || !cml_stream_has_bytes(f, raw_bytes)) {
+        LOG_ERROR("cml_image_load_bmp: pixel data is truncated");
+        fclose(f);
+        return NULL;
+    }
     unsigned char* raw = cml_malloc(raw_bytes);
     float* out         = cml_malloc(out_bytes);
-    if (!raw || !out || fseek(f, (long)offset, SEEK_SET) != 0 ||
-        fread(raw, 1, row * h, f) != row * h) {
+    if (!raw || !out || fread(raw, 1, raw_bytes, f) != raw_bytes) {
         cml_free(raw);
         cml_free(out);
         fclose(f);

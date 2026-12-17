@@ -14,30 +14,52 @@ void pb_reader_init(PBReader* reader, const uint8_t* data, size_t length) {
     reader->data   = data;
     reader->length = length;
     reader->pos    = 0;
+    reader->error  = false;
 }
 
 /**
- * Decode a base-128 varint, advancing the cursor; stops at 64 bits to bound bad input.
+ * Mark the reader malformed and move the cursor to the end so every loop over it stops.
+ * @param reader (PBReader*)
+ * @return (void)
+ */
+static void pb_fail(PBReader* reader) {
+    reader->error = true;
+    reader->pos   = reader->length;
+}
+
+/**
+ * True when at least @p n unread bytes remain; otherwise fails the reader.
+ * @param reader (PBReader*)
+ * @param n (size_t)
+ * @return (bool)
+ */
+static bool pb_need(PBReader* reader, size_t n) {
+    if (reader->error || reader->pos > reader->length || reader->length - reader->pos < n) {
+        pb_fail(reader);
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Decode a base-128 varint, advancing the cursor; a truncated or over-long (more than 10
+ * bytes) varint fails the reader and returns 0.
  * @param reader (PBReader*)
  * @return (uint64_t)
  */
 uint64_t pb_read_varint(PBReader* reader) {
     uint64_t result = 0;
-    int shift       = 0;
 
-    while (reader->pos < reader->length) {
+    for (int shift = 0; shift < 70; shift += 7) {
+        if (!pb_need(reader, 1))
+            return 0;
         uint8_t byte = reader->data[reader->pos++];
         result |= (uint64_t)(byte & 0x7F) << shift;
-        if ((byte & 0x80) == 0) {
-            break;
-        }
-        shift += 7;
-        if (shift >= 64) {
-            break;
-        }
+        if ((byte & 0x80) == 0)
+            return result;
     }
-
-    return result;
+    pb_fail(reader);
+    return 0;
 }
 
 /**
@@ -51,12 +73,13 @@ int64_t pb_read_svarint(PBReader* reader) {
 }
 
 /**
- * Read a little-endian fixed 32-bit field; returns 0 if fewer than 4 bytes remain.
+ * Read a little-endian fixed 32-bit field; fails the reader and returns 0 if fewer than 4
+ * bytes remain.
  * @param reader (PBReader*)
  * @return (uint32_t)
  */
 uint32_t pb_read_fixed32(PBReader* reader) {
-    if (reader->pos + 4 > reader->length)
+    if (!pb_need(reader, 4))
         return 0;
 
     uint32_t v = 0;
@@ -69,12 +92,13 @@ uint32_t pb_read_fixed32(PBReader* reader) {
 }
 
 /**
- * Read a little-endian fixed 64-bit field; returns 0 if fewer than 8 bytes remain.
+ * Read a little-endian fixed 64-bit field; fails the reader and returns 0 if fewer than 8
+ * bytes remain.
  * @param reader (PBReader*)
  * @return (uint64_t)
  */
 uint64_t pb_read_fixed64(PBReader* reader) {
-    if (reader->pos + 8 > reader->length)
+    if (!pb_need(reader, 8))
         return 0;
 
     uint64_t v = 0;
@@ -119,15 +143,17 @@ double pb_read_double(PBReader* reader) {
 bool pb_read_field(PBReader* reader, PBField* field) {
     if (!reader || !field)
         return false;
-    if (reader->pos >= reader->length)
+    if (reader->error || reader->pos >= reader->length)
         return false;
 
     uint64_t tag        = pb_read_varint(reader);
     field->field_number = (uint32_t)(tag >> 3);
     field->wire_type    = (PBWireType)(tag & 7);
 
-    if (field->field_number == 0)
+    if (reader->error || field->field_number == 0 || tag >> 32) {
+        pb_fail(reader);
         return false;
+    }
 
     switch (field->wire_type) {
     case PB_WIRE_VARINT:
@@ -135,17 +161,15 @@ bool pb_read_field(PBReader* reader, PBField* field) {
         break;
 
     case PB_WIRE_FIXED64:
-        if (reader->length - reader->pos < 8) {
-            reader->pos = reader->length;
-            return false;
-        }
         field->value.fixed64 = pb_read_fixed64(reader);
         break;
 
     case PB_WIRE_LEN: {
         uint64_t len = pb_read_varint(reader);
-        if (len > reader->length - reader->pos) {
-            reader->pos = reader->length;
+        if (reader->error)
+            return false;
+        if (len > (uint64_t)(reader->length - reader->pos)) {
+            pb_fail(reader);
             return false;
         }
         field->value.bytes.data   = reader->data + reader->pos;
@@ -155,18 +179,15 @@ bool pb_read_field(PBReader* reader, PBField* field) {
     }
 
     case PB_WIRE_FIXED32:
-        if (reader->length - reader->pos < 4) {
-            reader->pos = reader->length;
-            return false;
-        }
         field->value.fixed32 = pb_read_fixed32(reader);
         break;
 
     default:
+        pb_fail(reader);
         return false;
     }
 
-    return true;
+    return !reader->error;
 }
 
 /**
@@ -183,7 +204,8 @@ PBReader pb_reader_sub(const PBField* field) {
         sub.data   = NULL;
         sub.length = 0;
     }
-    sub.pos = 0;
+    sub.pos   = 0;
+    sub.error = false;
     return sub;
 }
 
@@ -212,5 +234,5 @@ const char* pb_field_string(const PBField* field, size_t* out_len) {
 bool pb_reader_has_data(const PBReader* reader) {
     if (!reader)
         return false;
-    return reader->pos < reader->length;
+    return !reader->error && reader->pos < reader->length;
 }

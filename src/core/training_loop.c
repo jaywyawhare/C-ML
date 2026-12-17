@@ -19,6 +19,36 @@
 #include "alloc/cml_allocator.h"
 
 /**
+ * Snapshot every param group's current LR as its base for absolute (cosine, polynomial,
+ * warmup) schedules; false when out of memory.
+ * @param scheduler (LRScheduler*)
+ * @return (bool)
+ */
+static bool lr_capture_base(LRScheduler* scheduler) {
+    Optimizer* opt = scheduler->optimizer;
+    int n          = opt ? opt->num_param_groups : 0;
+    if (n <= 0)
+        return true;
+    scheduler->base_lrs = cml_malloc((size_t)n * sizeof(float));
+    if (!scheduler->base_lrs)
+        return false;
+    for (int i = 0; i < n; i++)
+        scheduler->base_lrs[i] = opt->param_groups[i].lr;
+    scheduler->num_base_lrs = n;
+    return true;
+}
+
+/**
+ * Base LR of param group i (groups added after the scheduler use its initial_lr).
+ * @param scheduler (const LRScheduler*)
+ * @param i (int)
+ * @return (float)
+ */
+static float lr_base(const LRScheduler* scheduler, int i) {
+    return i < scheduler->num_base_lrs ? scheduler->base_lrs[i] : scheduler->initial_lr;
+}
+
+/**
  * Create a step scheduler that multiplies the LR by `gamma` every `step_size` epochs.
  * @param optimizer (Optimizer*)
  * @param step_size (int)
@@ -127,6 +157,10 @@ LRScheduler* lr_scheduler_cosine(Optimizer* optimizer, int T_max, float eta_min)
     } else {
         scheduler->initial_lr = 0.001f;
     }
+    if (!lr_capture_base(scheduler)) {
+        cml_free(scheduler);
+        return NULL;
+    }
 
     return scheduler;
 }
@@ -162,6 +196,10 @@ LRScheduler* lr_scheduler_polynomial(Optimizer* optimizer, int total_iters, floa
         scheduler->initial_lr = optimizer->param_groups[0].lr;
         scheduler->current_lr = scheduler->initial_lr;
     }
+    if (!lr_capture_base(scheduler)) {
+        cml_free(scheduler);
+        return NULL;
+    }
 
     return scheduler;
 }
@@ -191,11 +229,15 @@ LRScheduler* lr_scheduler_warmup(LRScheduler* inner, int warmup_steps, float war
     scheduler->warmup_start_factor = warmup_start_factor;
     scheduler->last_epoch          = 0;
 
+    if (!lr_capture_base(scheduler)) {
+        cml_free(scheduler);
+        return NULL;
+    }
     if (scheduler->optimizer && scheduler->optimizer->num_param_groups > 0) {
         scheduler->initial_lr = scheduler->optimizer->param_groups[0].lr;
         scheduler->current_lr = scheduler->initial_lr * warmup_start_factor;
         for (int i = 0; i < scheduler->optimizer->num_param_groups; i++) {
-            scheduler->optimizer->param_groups[i].lr = scheduler->current_lr;
+            scheduler->optimizer->param_groups[i].lr = lr_base(scheduler, i) * warmup_start_factor;
         }
     }
 
@@ -204,7 +246,8 @@ LRScheduler* lr_scheduler_warmup(LRScheduler* inner, int warmup_steps, float war
 
 /**
  * Advance the scheduler one epoch, applying its policy to every optimizer param group
- * (using `metric` for plateau-style schedules); returns the new learning rate.
+ * (absolute schedules scale each group's own base LR; `metric` drives plateau-style
+ * schedules); returns group 0's new learning rate.
  * @param scheduler (LRScheduler*)
  * @param metric (float)
  * @return (float)
@@ -267,10 +310,9 @@ float lr_scheduler_update(LRScheduler* scheduler, float metric) {
             progress = 0.0f;
 
         float cosine_factor = (1.0f + cosf((float)M_PI * progress)) / 2.0f;
-        float new_lr =
-            scheduler->eta_min + (scheduler->initial_lr - scheduler->eta_min) * cosine_factor;
         for (int i = 0; i < scheduler->optimizer->num_param_groups; i++) {
-            scheduler->optimizer->param_groups[i].lr = new_lr;
+            scheduler->optimizer->param_groups[i].lr =
+                scheduler->eta_min + (lr_base(scheduler, i) - scheduler->eta_min) * cosine_factor;
         }
         break;
     }
@@ -314,11 +356,10 @@ float lr_scheduler_update(LRScheduler* scheduler, float metric) {
         if (progress > 1.0f)
             progress = 1.0f;
 
-        float decay  = powf(1.0f - progress, scheduler->power);
-        float new_lr = (scheduler->initial_lr - scheduler->min_lr) * decay + scheduler->min_lr;
-
+        float decay = powf(1.0f - progress, scheduler->power);
         for (int i = 0; i < scheduler->optimizer->num_param_groups; i++) {
-            scheduler->optimizer->param_groups[i].lr = new_lr;
+            scheduler->optimizer->param_groups[i].lr =
+                (lr_base(scheduler, i) - scheduler->min_lr) * decay + scheduler->min_lr;
         }
         break;
     }
@@ -327,10 +368,8 @@ float lr_scheduler_update(LRScheduler* scheduler, float metric) {
             float t = (float)scheduler->last_epoch / (float)scheduler->warmup_steps;
             float factor =
                 scheduler->warmup_start_factor + (1.0f - scheduler->warmup_start_factor) * t;
-            float new_lr = scheduler->initial_lr * factor;
-
             for (int i = 0; i < scheduler->optimizer->num_param_groups; i++) {
-                scheduler->optimizer->param_groups[i].lr = new_lr;
+                scheduler->optimizer->param_groups[i].lr = lr_base(scheduler, i) * factor;
             }
         } else if (scheduler->inner_scheduler) {
             lr_scheduler_update(scheduler->inner_scheduler, metric);
@@ -377,6 +416,7 @@ void lr_scheduler_free(LRScheduler* scheduler) {
     if (scheduler->milestones) {
         cml_free(scheduler->milestones);
     }
+    cml_free(scheduler->base_lrs);
     if (scheduler->inner_scheduler) {
         lr_scheduler_free(scheduler->inner_scheduler);
     }

@@ -6,19 +6,8 @@
 #include <string.h>
 #include "alloc/cml_allocator.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 
-/** Read a little-endian uint32 from a byte pointer.
- * @param p (const uint8_t*)
- * @return (uint32_t)
- */
-static uint32_t read_u32_le(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-/** Read a little-endian uint16 from a byte pointer.
- * @param p (const uint8_t*)
- * @return (uint16_t)
- */
-static uint16_t read_u16_le(const uint8_t* p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 /** Write a little-endian uint32 to a stream.
  * @param f (FILE*)
  * @param v (uint32_t)
@@ -57,16 +46,16 @@ float* cml_wav_load(const char* path, int* frames, int* channels, int* sample_ra
     uint32_t data_size = 0;
     unsigned char ch[8];
     while (fread(ch, 1, 8, f) == 8) {
-        uint32_t sz = read_u32_le(ch + 4);
+        uint32_t sz = cml_rd_le32(ch + 4);
         if (memcmp(ch, "fmt ", 4) == 0) {
             unsigned char fb[16];
             uint32_t want = 16;
             if (sz < want || fread(fb, 1, want, f) != want)
                 break;
-            fmt  = read_u16_le(fb);
-            nch  = read_u16_le(fb + 2);
-            rate = read_u32_le(fb + 4);
-            bits = read_u16_le(fb + 14);
+            fmt  = cml_rd_le16(fb);
+            nch  = cml_rd_le16(fb + 2);
+            rate = cml_rd_le32(fb + 4);
+            bits = cml_rd_le16(fb + 14);
             if (sz > want)
                 fseek(f, sz - want, SEEK_CUR);
         } else if (memcmp(ch, "data", 4) == 0) {
@@ -86,10 +75,15 @@ float* cml_wav_load(const char* path, int* frames, int* channels, int* sample_ra
         fclose(f);
         return NULL;
     }
-    int bytes_per      = bits / 8;
-    size_t total       = data_size / bytes_per;
+    int bytes_per = bits / 8;
+    size_t total  = data_size / bytes_per;
+    if (fseek(f, data_pos, SEEK_SET) != 0 || !cml_stream_has_bytes(f, data_size)) {
+        LOG_ERROR("wav: data chunk is truncated");
+        fclose(f);
+        return NULL;
+    }
     unsigned char* raw = cml_malloc(data_size ? data_size : 1);
-    if (!raw || fseek(f, data_pos, SEEK_SET) != 0 || fread(raw, 1, data_size, f) != data_size) {
+    if (!raw || fread(raw, 1, data_size, f) != data_size) {
         cml_free(raw);
         fclose(f);
         return NULL;
@@ -109,14 +103,14 @@ float* cml_wav_load(const char* path, int* frames, int* channels, int* sample_ra
         } else if (bits == 8) {
             v = ((int)p[0] - 128) / 128.0f;
         } else if (bits == 16) {
-            v = (int16_t)read_u16_le(p) / 32768.0f;
+            v = (int16_t)cml_rd_le16(p) / 32768.0f;
         } else if (bits == 24) {
             int32_t s = (int32_t)(p[0] | p[1] << 8 | p[2] << 16);
             if (s & 0x800000)
                 s |= ~0xffffff;
             v = s / 8388608.0f;
         } else if (bits == 32) {
-            v = (int32_t)read_u32_le(p) / 2147483648.0f;
+            v = (int32_t)cml_rd_le32(p) / 2147483648.0f;
         } else {
             cml_free(raw);
             cml_free(out);

@@ -1,6 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "datasets/loaders.h"
 #include "core/logging.h"
+#include "core/image_io.h"
+#include "core/serialization.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -28,8 +31,8 @@ static char* cml_strndup_(const char* s, size_t n) {
 }
 
 /**
- * Return non-zero if the filename has a recognized image extension (case-insensitive
- * ppm/pgm/raw/bmp/jpg/jpeg/png).
+ * Return non-zero if the filename has an image extension this module can decode
+ * (case-insensitive ppm/pgm/bmp/png).
  * @param name (const char*)
  * @return (int)
  */
@@ -39,9 +42,7 @@ static int is_image_file(const char* name) {
         return 0;
     ext++;
     return (strcasecmp(ext, "ppm") == 0 || strcasecmp(ext, "pgm") == 0 ||
-            strcasecmp(ext, "raw") == 0 || strcasecmp(ext, "bmp") == 0 ||
-            strcasecmp(ext, "jpg") == 0 || strcasecmp(ext, "jpeg") == 0 ||
-            strcasecmp(ext, "png") == 0);
+            strcasecmp(ext, "bmp") == 0 || strcasecmp(ext, "png") == 0);
 }
 
 /**
@@ -205,92 +206,110 @@ static char** list_files_in_dir(const char* path, int (*filter)(const char*), in
 }
 
 /**
- * Load a binary PPM/PGM image, resized to target_size and normalized; NULL on bad input.
+ * Read one PNM header integer, skipping whitespace and # comments and consuming the single
+ * whitespace byte that ends it; false on malformed input.
+ * @param f (FILE*)
+ * @param out (int*)
+ * @return (bool)
+ */
+static bool pnm_int(FILE* f, int* out) {
+    int c = fgetc(f);
+    for (;;) {
+        if (c == '#')
+            while (c != '\n' && c != EOF)
+                c = fgetc(f);
+        else if (c != EOF && isspace(c))
+            c = fgetc(f);
+        else
+            break;
+    }
+    if (c < '0' || c > '9')
+        return false;
+    long v = 0;
+    while (c >= '0' && c <= '9') {
+        v = v * 10 + (c - '0');
+        if (v > INT_MAX)
+            return false;
+        c = fgetc(f);
+    }
+    if (c == EOF || !isspace(c))
+        return false;
+    *out = (int)v;
+    return true;
+}
+
+/**
+ * Load an 8-bit binary PPM (P6) or PGM (P5) as an HWC float buffer in [0,1]; NULL on bad input.
  * @param path (const char*)
- * @param target_size (int)
- * @param out_channels (int*)
+ * @param width (int*)
+ * @param height (int*)
+ * @param channels (int*)
  * @return (float*)
  */
-static float* load_ppm_image(const char* path, int target_size, int* out_channels) {
+static float* load_pnm_image(const char* path, int* width, int* height, int* channels) {
     FILE* f = fopen(path, "rb");
     if (!f)
         return NULL;
-
-    char magic[4];
-    if (!fgets(magic, sizeof(magic), f)) {
-        fclose(f);
-        return NULL;
-    }
-
-    int is_p6 = (magic[0] == 'P' && magic[1] == '6');
-    int is_p5 = (magic[0] == 'P' && magic[1] == '5');
-    if (!is_p6 && !is_p5) {
-        fclose(f);
-        return NULL;
-    }
-
-    int channels  = is_p6 ? 3 : 1;
-    *out_channels = channels;
-
-    char line[256];
+    int m0 = fgetc(f), m1 = fgetc(f);
+    int ch = (m0 == 'P' && m1 == '6') ? 3 : (m0 == 'P' && m1 == '5') ? 1 : 0;
     int w = 0, h = 0, maxval = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (line[0] == '#')
-            continue;
-        if (w == 0) {
-            if (sscanf(line, "%d %d", &w, &h) == 2)
-                continue;
-        }
-        if (maxval == 0) {
-            sscanf(line, "%d", &maxval);
-            break;
-        }
-    }
-
-    if (w <= 0 || h <= 0 || maxval <= 0) {
+    size_t count = 0;
+    if (!ch || !pnm_int(f, &w) || !pnm_int(f, &h) || !pnm_int(f, &maxval) || w <= 0 || h <= 0 ||
+        maxval <= 0 || maxval > 255 || __builtin_mul_overflow((size_t)w, (size_t)h, &count) ||
+        __builtin_mul_overflow(count, (size_t)ch, &count) || !cml_stream_has_bytes(f, count)) {
         fclose(f);
         return NULL;
     }
-
-    size_t pixel_count = (size_t)w * h * channels;
-    unsigned char* raw = cml_malloc(pixel_count);
-    if (!raw) {
-        fclose(f);
-        return NULL;
-    }
-    if (fread(raw, 1, pixel_count, f) != pixel_count) {
+    unsigned char* raw = cml_malloc(count);
+    float* out         = cml_malloc(count * sizeof(float));
+    if (!raw || !out || fread(raw, 1, count, f) != count) {
         cml_free(raw);
+        cml_free(out);
         fclose(f);
         return NULL;
     }
     fclose(f);
+    for (size_t i = 0; i < count; i++)
+        out[i] = raw[i] / (float)maxval;
+    cml_free(raw);
+    *width    = w;
+    *height   = h;
+    *channels = ch;
+    return out;
+}
 
-    int ts     = target_size > 0 ? target_size : h;
-    float* out = cml_malloc((size_t)ts * ts * channels * sizeof(float));
-    if (!out) {
-        cml_free(raw);
+/**
+ * Decode a PPM/PGM/PNG/BMP image to size x size x 3 floats in [0,1]: gray is replicated, alpha
+ * dropped and the image bilinearly resized. NULL when the file cannot be decoded.
+ * @param path (const char*)
+ * @param size (int)
+ * @return (float*)
+ */
+static float* load_image_rgb(const char* path, int size) {
+    const char* ext = strrchr(path, '.');
+    int w = 0, h = 0, ch = 0;
+    float* px = NULL;
+    if (ext && strcasecmp(ext, ".png") == 0)
+        px = cml_image_load_png(path, &w, &h, &ch);
+    else if (ext && strcasecmp(ext, ".bmp") == 0)
+        px = cml_image_load_bmp(path, &w, &h, &ch);
+    else
+        px = load_pnm_image(path, &w, &h, &ch);
+    if (!px || ch < 1 || ch > 4) {
+        cml_free(px);
         return NULL;
     }
-
-    float scale_y = (float)h / ts;
-    float scale_x = (float)w / ts;
-
-    for (int y = 0; y < ts; y++) {
-        for (int x = 0; x < ts; x++) {
-            int sy = (int)(y * scale_y);
-            int sx = (int)(x * scale_x);
-            if (sy >= h)
-                sy = h - 1;
-            if (sx >= w)
-                sx = w - 1;
-            for (int c = 0; c < channels; c++) {
-                float v = raw[(sy * w + sx) * channels + c] / (float)maxval;
-                out[(y * ts + x) * channels + c] = v;
-            }
-        }
-    }
-
-    cml_free(raw);
+    size_t n   = (size_t)w * (size_t)h;
+    float* rgb = cml_malloc(n * 3 * sizeof(float));
+    if (rgb)
+        for (size_t i = 0; i < n; i++)
+            for (int c = 0; c < 3; c++)
+                rgb[i * 3 + c] = px[i * ch + (ch >= 3 ? c : 0)];
+    cml_free(px);
+    if (!rgb || (w == size && h == size))
+        return rgb;
+    float* out = cml_image_resize_bilinear(rgb, w, h, 3, size, size);
+    cml_free(rgb);
     return out;
 }
 
@@ -376,7 +395,8 @@ CMLImageNetLoader* cml_imagenet_open(const char* dir_path, int image_size) {
 }
 
 /**
- * Decode up to batch_size images starting at offset into a new Dataset.
+ * Decode up to batch_size images starting at offset into a new Dataset; NULL if any image
+ * cannot be decoded.
  * @param loader (CMLImageNetLoader*)
  * @param offset (int)
  * @param batch_size (int)
@@ -402,22 +422,21 @@ Dataset* cml_imagenet_load_batch(CMLImageNetLoader* loader, int offset, int batc
         return NULL;
     }
 
-    int loaded = 0;
     for (int i = 0; i < actual_size; i++) {
         int idx       = offset + i;
-        int ch        = 0;
-        float* pixels = load_ppm_image(loader->image_paths[idx], img_size, &ch);
-        if (pixels) {
-            int src_feat = ch * img_size * img_size;
-            if (src_feat <= feat)
-                memcpy(X + (size_t)loaded * feat, pixels, src_feat * sizeof(float));
-            cml_free(pixels);
+        float* pixels = load_image_rgb(loader->image_paths[idx], img_size);
+        if (!pixels) {
+            LOG_ERROR("[loaders] Cannot decode image %s", loader->image_paths[idx]);
+            cml_free(X);
+            cml_free(y);
+            return NULL;
         }
-        y[loaded] = (float)loader->labels[idx];
-        loaded++;
+        memcpy(X + (size_t)i * feat, pixels, (size_t)feat * sizeof(float));
+        cml_free(pixels);
+        y[i] = (float)loader->labels[idx];
     }
 
-    Dataset* ds = dataset_from_arrays(X, y, loaded, feat, 1);
+    Dataset* ds = dataset_from_arrays(X, y, actual_size, feat, 1);
     if (ds) {
         ds->name        = "imagenet_batch";
         ds->num_classes = loader->num_classes;
@@ -741,33 +760,11 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
     if (!json_path)
         return NULL;
 
-    FILE* f = fopen(json_path, "r");
-    if (!f) {
-        LOG_ERROR("[loaders] Cannot open SQuAD file: %s", json_path);
-        return NULL;
-    }
-
-    long fsize = -1;
-    if (fseek(f, 0, SEEK_END) == 0)
-        fsize = ftell(f);
-    rewind(f);
-    if (fsize < 0) {
-        fclose(f);
-        return NULL;
-    }
-
-    char* buf = cml_malloc((size_t)fsize + 1);
+    char* buf = (char*)cml_read_file(json_path, SIZE_MAX, NULL);
     if (!buf) {
-        fclose(f);
+        LOG_ERROR("[loaders] Cannot read SQuAD file: %s", json_path);
         return NULL;
     }
-    if ((long)fread(buf, 1, fsize, f) != fsize) {
-        cml_free(buf);
-        fclose(f);
-        return NULL;
-    }
-    buf[fsize] = '\0';
-    fclose(f);
 
     int cap            = 4096;
     int count          = 0;
