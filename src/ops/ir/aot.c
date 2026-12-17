@@ -5,6 +5,7 @@
 #include "ops/ir/internal.h"
 #include "ops/ir/execution.h"
 #include "ops/ir/context.h"
+#include "ops/ir/index_map.h"
 #include "core/logging.h"
 #include "core/cml_flags.h"
 #include "alloc/cml_allocator.h"
@@ -24,6 +25,7 @@
 #include <sys/wait.h>
 
 extern const char cml_dtype_convert_src[];
+extern const char cml_index_map_src[];
 
 #ifdef CML_HAS_LLVM_BACKEND
 #include "ops/ir/llvm/llvm_backend.h"
@@ -435,7 +437,7 @@ static bool aot_fused_operands_ok(struct IRNode* node, Tensor* output) {
                                   : src - dst < output->numel * cml_dtype_size(output->dtype);
         bool exact   = src == dst && in->numel == output->numel &&
                      cml_dtype_size(in->dtype) == cml_dtype_size(output->dtype) &&
-                     !(fp->in_index && fp->in_index[k]);
+                     !(fp->in_map && fp->in_map[k]);
         if (overlap && !exact)
             return false;
     }
@@ -443,19 +445,17 @@ static bool aot_fused_operands_ok(struct IRNode* node, Tensor* output) {
 }
 
 /**
- * Whether every movement index map of a fused node stays inside its operand.
+ * Whether every movement index map of a fused node is well formed and stays inside its operand.
  * @param node struct IRNode*
  * @return bool
  */
 static bool aot_fused_index_maps_ok(struct IRNode* node) {
     FusedElementwiseParams* fp = node->params;
-    for (int k = 0; fp->in_index && k < node->num_inputs; k++) {
-        if (!fp->in_index[k])
-            continue;
-        for (size_t i = 0; i < node->output->numel; i++)
-            if (fp->in_index[k][i] < 0 || (uint64_t)fp->in_index[k][i] >= node->inputs[k]->numel)
-                return false;
-    }
+    if (fp->in_map && fp->num_in < node->num_inputs)
+        return false;
+    for (int k = 0; fp->in_map && k < node->num_inputs; k++)
+        if (fp->in_map[k] && !cml_ixmap_valid(fp->in_map[k], (int64_t)node->inputs[k]->numel))
+            return false;
     return true;
 }
 
@@ -483,20 +483,20 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
     if (!aot_fused_index_maps_ok(node))
         return false;
     fprintf(cf, "    {\n");
-    if (fp->in_index) {
-        for (int k = 0; k < node->num_inputs; k++) {
-            if (!fp->in_index[k])
-                continue;
-            if (index_base >= 0) {
-                fprintf(cf, "    const int64_t* ix%d = (const int64_t*)inputs[%d]->aligned;\n", k,
-                        index_base++);
-            } else {
-                fprintf(cf, "    static const int64_t ix%d[%zu] = {", k, node->output->numel);
-                for (size_t i = 0; i < node->output->numel; i++)
-                    fprintf(cf, "%s%lld", i ? "," : "", (long long)fp->in_index[k][i]);
-                fprintf(cf, "};\n");
-            }
+    const char* start = index_base >= 0 ? "outputs[0]->sizes[1]" : "0";
+    for (int k = 0; fp->in_map && k < node->num_inputs; k++) {
+        if (!fp->in_map[k])
+            continue;
+        if (index_base >= 0) {
+            fprintf(cf, "    const int64_t* m%d = (const int64_t*)inputs[%d]->aligned;\n", k,
+                    index_base++);
+        } else {
+            fprintf(cf, "    static const int64_t m%d[] = {", k);
+            for (int64_t w = 0; w < fp->in_map[k][0]; w++)
+                fprintf(cf, "%s%lld", w ? "," : "", (long long)fp->in_map[k][w]);
+            fprintf(cf, "};\n");
         }
+        fprintf(cf, "    CmlIxCursor c%d;\n    cml_ixmap_seek(m%d, &c%d, %s);\n", k, k, k, start);
     }
     const char* compute_type = typed ? "double" : "float";
     if (index_base >= 0)
@@ -504,6 +504,9 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
                 "    for (int64_t i = outputs[0]->sizes[1]; i < outputs[0]->sizes[2]; i++) {\n");
     else
         fprintf(cf, "    for (int64_t i = 0; i < %zu; i++) {\n", node->output->numel);
+    for (int k = 0; fp->in_map && k < node->num_inputs; k++)
+        if (fp->in_map[k])
+            fprintf(cf, "        const int64_t x%d = cml_ixmap_at(m%d, &c%d);\n", k, k, k);
     for (int step = 0; step < fp->num_steps; step++) {
         UOpType op  = fp->op[step];
         bool binary = cml_cstyle_binary_expr(op) != NULL;
@@ -535,8 +538,8 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
                 aot_ptr_expr(map, node->inputs[ref], ptr, sizeof(ptr));
                 Tensor* in = node->inputs[ref];
                 char at[32];
-                if (fp->in_index && fp->in_index[ref])
-                    snprintf(at, sizeof(at), "ix%d[i]", ref);
+                if (fp->in_map && fp->in_map[ref])
+                    snprintf(at, sizeof(at), "x%d", ref);
                 else if (in->numel == node->output->numel)
                     snprintf(at, sizeof(at), "i");
                 else if (in->numel == 1)
@@ -591,11 +594,15 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
                                      : "(int64_t)";
         const char* narrow     = aot_dtype_narrow(node->output->dtype);
         if (narrow)
-            fprintf(cf, "        ((%s*)%s)[i] = %s((float)r%d);\n    } }\n",
+            fprintf(cf, "        ((%s*)%s)[i] = %s((float)r%d);\n",
                     aot_dtype_name(node->output->dtype), out, narrow, fp->num_steps - 1);
         else
-            fprintf(cf, "        ((%s*)%s)[i] = %s(r%d %s);\n    } }\n",
-                    aot_dtype_name(node->output->dtype), out, cast, fp->num_steps - 1, conversion);
+            fprintf(cf, "        ((%s*)%s)[i] = %s(r%d %s);\n", aot_dtype_name(node->output->dtype),
+                    out, cast, fp->num_steps - 1, conversion);
+        for (int k = 0; fp->in_map && k < node->num_inputs; k++)
+            if (fp->in_map[k])
+                fprintf(cf, "        cml_ixmap_next(m%d, &c%d);\n", k, k);
+        fprintf(cf, "    } }\n");
     }
     return true;
 }
@@ -668,6 +675,8 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
     fprintf(cf, "#include <string.h>\n");
     fprintf(cf, "#include <stdlib.h>\n\n");
     fputs(cml_dtype_convert_src, cf);
+    fputs("\n", cf);
+    fputs(cml_index_map_src, cf);
     fputs("\n", cf);
     const char* math_ops[] = {"exp", "log", "sqrt", "sin", "cos", "fabs"};
     for (size_t k = 0; k < sizeof(math_ops) / sizeof(math_ops[0]); k++)
@@ -1828,7 +1837,8 @@ static char* aot_fused_key(struct IRNode* node, size_t* len_out) {
     char* w = key;
 #define AOT_KEY_PUT(ptr, n)                                                                        \
     do {                                                                                           \
-        memcpy(w, (ptr), (n));                                                                     \
+        if ((n) > 0)                                                                               \
+            memcpy(w, (ptr), (n));                                                                 \
         w += (n);                                                                                  \
     } while (0)
     int head[5] = {(int)out->dtype, out->ndim, ni, ns, fp->konst != NULL};
@@ -1843,7 +1853,7 @@ static char* aot_fused_key(struct IRNode* node, size_t* len_out) {
                 first = j;
                 break;
             }
-        int desc[3] = {(int)in->dtype, first, fp->in_index && fp->in_index[k]};
+        int desc[3] = {(int)in->dtype, first, fp->in_map && fp->in_map[k]};
         AOT_KEY_PUT(desc, sizeof(desc));
         AOT_KEY_PUT(&in->numel, sizeof(size_t));
     }
@@ -1998,11 +2008,11 @@ int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* outpu
         L.n++;
     }
     FusedElementwiseParams* fp = node->params;
-    for (int k = 0; k < node->num_inputs && fp->in_index; k++) {
-        if (!fp->in_index[k])
+    for (int k = 0; k < node->num_inputs && fp->in_map; k++) {
+        if (!fp->in_map[k])
             continue;
-        L.desc[L.n].allocated = L.desc[L.n].aligned = (float*)(void*)fp->in_index[k];
-        L.desc[L.n].sizes[0]                        = (int64_t)output->numel;
+        L.desc[L.n].allocated = L.desc[L.n].aligned = (float*)(void*)fp->in_map[k];
+        L.desc[L.n].sizes[0]                        = fp->in_map[k][0];
         L.desc[L.n].strides[0]                      = 1;
         L.n++;
     }

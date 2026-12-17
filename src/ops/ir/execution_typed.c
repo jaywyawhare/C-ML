@@ -12,6 +12,7 @@
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
 #include "ops/ir/cpu_lazy_materialize.h"
+#include "ops/ir/index_map.h"
 
 static bool cml_exec_out_dtype_is_role(UOpType t);
 static size_t cml_bcast_index(const Tensor* inp, const Tensor* out, size_t flat_i);
@@ -2090,6 +2091,20 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                 if (refs[r] != FUSED_UNUSED_REF && refs[r] < 0 && -refs[r] - 1 >= s)
                     return -1;
         }
+        int nmap = p->in_map ? p->num_in : 0;
+        if (nmap > 32)
+            return -1;
+        CmlIxCursor cur[32];
+        uint32_t live = 0;
+        for (int k = 0; k < nmap; k++) {
+            Tensor* it = in_at(node, k);
+            if (!p->in_map[k] || !it || !it->data || it->numel == 0)
+                continue;
+            if (!cml_ixmap_valid(p->in_map[k], (int64_t)it->numel))
+                return -1;
+            cml_ixmap_seek(p->in_map[k], &cur[k], 0);
+            live |= 1u << k;
+        }
         double* step = (double*)cml_malloc((size_t)ns * sizeof(double));
         if (!step)
             return -1;
@@ -2110,8 +2125,9 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                     Tensor* it = in_at(node, ref);
                     if (!it || !it->data || it->numel == 0)
                         continue;
-                    size_t at = p->in_index && p->in_index[ref] ? (size_t)p->in_index[ref][i]
-                                                                : bidx(i, it->numel);
+                    size_t at = ref < nmap && (live >> ref & 1u)
+                                    ? (size_t)cml_ixmap_at(p->in_map[ref], &cur[ref])
+                                    : bidx(i, it->numel);
                     if (at >= it->numel) {
                         cml_free(step);
                         return -1;
@@ -2131,6 +2147,9 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                 step[s] = r;
             }
             cml_store_f64(od, i, out->dtype, step[ns - 1]);
+            for (int k = 0; k < nmap; k++)
+                if (live >> k & 1u)
+                    cml_ixmap_next(p->in_map[k], &cur[k]);
         }
         cml_free(step);
         return 0;

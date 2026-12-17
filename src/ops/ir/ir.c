@@ -97,10 +97,10 @@ static void fused_params_free(FusedElementwiseParams* p) {
     cml_free(p->b);
     cml_free(p->c);
     cml_free(p->konst);
-    if (p->in_index) {
+    if (p->in_map) {
         for (int i = 0; i < p->num_in; i++)
-            cml_free(p->in_index[i]);
-        cml_free(p->in_index);
+            cml_free(p->in_map[i]);
+        cml_free(p->in_map);
     }
     cml_free(p);
 }

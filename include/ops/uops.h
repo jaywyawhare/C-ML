@@ -1068,7 +1068,7 @@ typedef struct {
     int* c;
     float* konst;
     int num_in;
-    int64_t** in_index;
+    int64_t** in_map;
 } FusedElementwiseParams;
 
 #define MATMUL_ACC_REF (-2000000)

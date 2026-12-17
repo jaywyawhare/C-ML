@@ -11,6 +11,7 @@
 #include "ops/ir/gpu/lds_tiling.h"
 #include "ops/ir/gpu/amx.h"
 #include "ops/ir/rangeify.h"
+#include "ops/ir/index_map.h"
 
 #define CML_MATMUL_MAX_BLOCK 256
 #include "ops/ir/tiny_jit.h"
@@ -1595,26 +1596,30 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
  * @param i0 (size_t)
  * @param bs (int)
  * @param splat (float*)
- * @param in_index (int64_t* const*)
+ * @param in_map (int64_t* const*)
  * @return (const float*)
  */
 static inline const float* fused_operand_block(int ref, const float* const* ind,
                                                const size_t* innum, const float* tmp, size_t i0,
-                                               int bs, float* splat, int64_t* const* in_index) {
+                                               int bs, float* splat, int64_t* const* in_map) {
     if (ref == FUSED_UNUSED_REF)
         return NULL;
     if (ref < 0)
         return tmp + (size_t)(-ref - 1) * FE_BLK;
-    if (in_index && in_index[ref]) {
-        const float* b     = ind[ref];
-        const int64_t* idx = in_index[ref];
+    if (in_map && in_map[ref]) {
+        const float* b   = ind[ref];
+        const int64_t* m = in_map[ref];
         if (!b) {
             for (int j = 0; j < bs; j++)
                 splat[j] = 0.0f;
             return splat;
         }
-        for (int j = 0; j < bs; j++)
-            splat[j] = b[idx[i0 + (size_t)j]];
+        CmlIxCursor cur;
+        cml_ixmap_seek(m, &cur, (int64_t)i0);
+        for (int j = 0; j < bs; j++) {
+            splat[j] = b[cml_ixmap_at(m, &cur)];
+            cml_ixmap_next(m, &cur);
+        }
         return splat;
     }
     const float* d = ind[ref];
@@ -1827,22 +1832,16 @@ static int fused_bind(const struct IRNode* node, const FusedElementwiseParams* f
 }
 
 /**
- * Check every movement index map of a fused program stays inside its source buffer.
+ * Check every movement index map of a fused program is well formed and stays inside its source.
  * @param fp (const FusedElementwiseParams*)
  * @param ni (int)
  * @param innum (const size_t*)
- * @param total (size_t)
  * @return (bool)
  */
-static bool fused_index_maps_valid(const FusedElementwiseParams* fp, int ni, const size_t* innum,
-                                   size_t total) {
-    for (int k = 0; fp->in_index && k < ni; k++) {
-        if (k >= fp->num_in || !fp->in_index[k])
-            continue;
-        for (size_t i = 0; i < total; i++)
-            if (fp->in_index[k][i] < 0 || (uint64_t)fp->in_index[k][i] >= innum[k])
-                return false;
-    }
+static bool fused_index_maps_valid(const FusedElementwiseParams* fp, int ni, const size_t* innum) {
+    for (int k = 0; fp->in_map && k < ni; k++)
+        if (k < fp->num_in && fp->in_map[k] && !cml_ixmap_valid(fp->in_map[k], (int64_t)innum[k]))
+            return false;
     return true;
 }
 
@@ -1867,15 +1866,15 @@ static void fused_run_block(const FusedElementwiseParams* fp, const float* const
         const float* pa =
             fp->a[s] == MATMUL_ACC_REF
                 ? acc
-                : fused_operand_block(fp->a[s], ind, innum, tmp, i0, bs, sa, fp->in_index);
+                : fused_operand_block(fp->a[s], ind, innum, tmp, i0, bs, sa, fp->in_map);
         const float* pb =
             fp->b[s] == MATMUL_ACC_REF
                 ? acc
-                : fused_operand_block(fp->b[s], ind, innum, tmp, i0, bs, sb, fp->in_index);
+                : fused_operand_block(fp->b[s], ind, innum, tmp, i0, bs, sb, fp->in_map);
         const float* pc =
             fp->c[s] == MATMUL_ACC_REF
                 ? acc
-                : fused_operand_block(fp->c[s], ind, innum, tmp, i0, bs, sc, fp->in_index);
+                : fused_operand_block(fp->c[s], ind, innum, tmp, i0, bs, sc, fp->in_map);
         float* out = s == ns - 1 ? dst : tmp + (size_t)s * FE_BLK;
         fused_eval_block(fp->op[s], pa, pb, pc, fp->konst[s], out, bs);
     }
@@ -2005,7 +2004,7 @@ static int cml_apply_reduce_prologue(struct IRNode* node, float* out_data, size_
     size_t innum[32];
     int ni = fused_bind(node, fp, 0, false, ind, innum);
     if (!out_data || ni < 0 || len == 0 || inner == 0 || total % inner ||
-        !fused_index_maps_valid(fp, ni, innum, total * len))
+        !fused_index_maps_valid(fp, ni, innum))
         return -1;
     size_t outer   = total / inner;
     size_t width   = inner < 64 ? inner : 64;
@@ -6153,7 +6152,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         if (ni < 0 || !out_data)
             return -1;
         size_t total = out->numel;
-        if (!fused_index_maps_valid(fp, ni, innum, total))
+        if (!fused_index_maps_valid(fp, ni, innum))
             return -1;
         float* tmp = (float*)cml_malloc((size_t)fp->num_steps * FE_BLK * sizeof(float));
         if (!tmp)

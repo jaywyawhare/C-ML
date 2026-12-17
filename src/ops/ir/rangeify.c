@@ -1,4 +1,5 @@
 #include "ops/ir/rangeify.h"
+#include "ops/ir/index_map.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/schedule.h"
 #include "ops/uops.h"
@@ -632,56 +633,97 @@ static int chain_views(struct IRNode** chain, int nc, struct Tensor* base, const
 }
 
 /**
- * Compute per-element base offsets for a movement chain by walking its composed strided view with
- * an incremental counter, unravelling only at reshapes of non-contiguous views.
+ * Append one strided view to a compact index map with unit dims dropped and contiguous adjacent
+ * dims merged, skipping it when it is the identity on [*lo, *hi], the indices it can receive;
+ * updates [*lo, *hi] to the offsets it can yield.
+ * @param m (int64_t*)
+ * @param shape (const int*)
+ * @param v (const int64_t*)
+ * @param off (int64_t)
+ * @param ndim (int)
+ * @param lo (int64_t*)
+ * @param hi (int64_t*)
+ * @return (void)
+ */
+static void ixmap_push(int64_t* m, const int* shape, const int64_t* v, int64_t off, int ndim,
+                       int64_t* lo, int64_t* hi) {
+    int64_t sh[RG_MAXDIM], st[RG_MAXDIM];
+    int nd = 0;
+    for (int d = 0; d < ndim; d++) {
+        if (shape[d] == 1)
+            continue;
+        if (nd > 0 && st[nd - 1] == v[d] * shape[d]) {
+            sh[nd - 1] *= shape[d];
+            st[nd - 1] = v[d];
+            continue;
+        }
+        sh[nd]   = shape[d];
+        st[nd++] = v[d];
+    }
+    if (off == 0 && nd == 1 && st[0] == 1 && *lo >= 0 && *hi < sh[0])
+        return;
+    int64_t* w = m + m[0];
+    w[0]       = nd;
+    w[1]       = off;
+    *lo = *hi = off;
+    for (int d = 0; d < nd; d++) {
+        w[2 + d]      = sh[d];
+        w[2 + nd + d] = st[d];
+        *(st[d] < 0 ? lo : hi) += (sh[d] - 1) * st[d];
+    }
+    m[0] += 2 + 2 * nd;
+    m[1]++;
+}
+
+/**
+ * Compact index map (see ops/ir/index_map.h) of the base offsets a movement chain reads for each
+ * flat index of out_shape: the composed strided view, then one view per reshape of a
+ * non-contiguous view, nearest the base last. Caller frees with cml_free; NULL when the chain is
+ * malformed or reads outside its base.
  * @param chain (struct IRNode**)
  * @param nc (int)
  * @param base (struct Tensor*)
  * @param out_shape (const int*)
  * @param out_ndim (int)
- * @param offsets (int64_t*)
- * @return (int)
+ * @return (int64_t*)
  */
-int cml_rangeify_chain_offsets(struct IRNode** chain, int nc, struct Tensor* base,
-                               const int* out_shape, int out_ndim, int64_t* offsets) {
-    if (!chain || nc <= 0 || !base || !out_shape || out_ndim <= 0 || out_ndim > RG_MAXDIM ||
-        !offsets || base->ndim > RG_MAXDIM)
-        return 0;
+int64_t* cml_rangeify_chain_map(struct IRNode** chain, int nc, struct Tensor* base,
+                                const int* out_shape, int out_ndim) {
+    if (!chain || nc <= 0 || !base || !base->shape || base->ndim <= 0 || base->ndim > RG_MAXDIM ||
+        !out_shape || out_ndim <= 0 || out_ndim > RG_MAXDIM)
+        return NULL;
     int64_t total = 1;
     for (int d = 0; d < out_ndim; d++)
         total *= out_shape[d];
     if (total <= 0)
-        return 1;
-    if (base->ndim <= 0 || !base->shape)
-        return 0;
-
+        return NULL;
     RgSegment top, segs[RG_MAXSEG];
     int nseg = 0;
     if (!chain_views(chain, nc, base, out_shape, out_ndim, &top, segs, &nseg))
-        return 0;
-
-    int coord[RG_MAXDIM] = {0};
-    int64_t addr         = top.o;
-    for (int64_t k = 0; k < total; k++) {
-        int64_t a = addr;
-        for (int s = nseg - 1; s >= 0; s--) {
-            int64_t o = segs[s].o;
-            for (int d = segs[s].ndim - 1; d >= 0; d--) {
-                o += (a % segs[s].shape[d]) * segs[s].v[d];
-                a /= segs[s].shape[d];
-            }
-            a = o;
-        }
-        offsets[k] = a;
-        for (int d = out_ndim - 1; d >= 0; d--) {
-            addr += top.v[d];
-            if (++coord[d] < out_shape[d])
-                break;
-            coord[d] = 0;
-            addr -= top.v[d] * out_shape[d];
-        }
+        return NULL;
+    int64_t* m = cml_malloc(CML_IXMAP_MAXWORDS * sizeof(int64_t));
+    if (!m)
+        return NULL;
+    m[0]       = 2;
+    m[1]       = 0;
+    int64_t lo = 0, hi = total - 1;
+    ixmap_push(m, out_shape, top.v, top.o, out_ndim, &lo, &hi);
+    for (int s = nseg - 1; s >= 0; s--)
+        ixmap_push(m, segs[s].shape, segs[s].v, segs[s].o, segs[s].ndim, &lo, &hi);
+    if (m[1] == 0) {
+        m[0] = 6;
+        m[1] = 1;
+        m[2] = 1;
+        m[3] = 0;
+        m[4] = total;
+        m[5] = 1;
     }
-    return 1;
+    if (!cml_ixmap_valid(m, (int64_t)base->numel)) {
+        cml_free(m);
+        return NULL;
+    }
+    int64_t* fit = cml_realloc(m, (size_t)m[0] * sizeof(int64_t));
+    return fit ? fit : m;
 }
 
 /**

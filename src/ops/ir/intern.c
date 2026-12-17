@@ -77,10 +77,9 @@ uint64_t cml_ir_graph_hash(CMLGraph_t ir) {
  * Fold a fused elementwise program (steps, operand refs, constants, index maps) into @p h.
  * @param h (uint64_t)
  * @param p (const FusedElementwiseParams*)
- * @param numel (size_t) - elements each index map covers
  * @return (uint64_t)
  */
-static uint64_t fused_code_hash(uint64_t h, const FusedElementwiseParams* p, size_t numel) {
+static uint64_t fused_code_hash(uint64_t h, const FusedElementwiseParams* p) {
     int present = p != NULL;
     CODE_FOLD(present);
     if (!p)
@@ -92,8 +91,8 @@ static uint64_t fused_code_hash(uint64_t h, const FusedElementwiseParams* p, siz
     CODE_FOLD_ARR(p->c, p->num_steps);
     CODE_FOLD_ARR(p->konst, p->num_steps);
     CODE_FOLD(p->num_in);
-    for (int k = 0; p->in_index && k < p->num_in; k++)
-        CODE_FOLD_ARR(p->in_index[k], numel);
+    for (int k = 0; p->in_map && k < p->num_in; k++)
+        CODE_FOLD_ARR(p->in_map[k], p->in_map[k] ? p->in_map[k][0] : 0);
     return h;
 }
 
@@ -105,8 +104,7 @@ static uint64_t fused_code_hash(uint64_t h, const FusedElementwiseParams* p, siz
  * @return (uint64_t)
  */
 static uint64_t node_code_hash(uint64_t h, const struct IRNode* node) {
-    size_t numel = node->output ? node->output->numel : 0;
-    h            = fused_code_hash(h, node->prologue, numel * node->prologue_len);
+    h = fused_code_hash(h, node->prologue);
     CODE_FOLD(node->prologue_len);
     CODE_FOLD(node->prologue_inner);
     CODE_FOLD(node->gemm_trans);
@@ -332,7 +330,7 @@ static uint64_t node_code_hash(uint64_t h, const struct IRNode* node) {
     }
     case UOP_FUSED_ELEMENTWISE:
     case UOP_MATMUL:
-        h = fused_code_hash(h, params, numel);
+        h = fused_code_hash(h, params);
         break;
     case UOP_MAXPOOL2D:
     case UOP_AVGPOOL2D: {

@@ -6,6 +6,7 @@
 #include "ops/ir/internal.h"
 #include "ops/ir/execution.h"
 #include "ops/ir/graph_cache.h"
+#include "ops/ir/index_map.h"
 #include "test_require.h"
 #include <stdint.h>
 #include <string.h>
@@ -597,20 +598,28 @@ static void test_fused_bits(void) {
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
     ar[0]              = 0;
     int64_t* index[]   = {NULL, NULL};
-    fp.in_index        = index;
+    fp.in_map          = index;
+    fp.num_in          = 2;
     CMLAOTModel* plain = cml_aot_compile_fused(&node);
     REQUIRE(plain != NULL);
     cml_aot_free(plain);
-    int64_t offsets[N];
+    int64_t maps[4][10] = {
+        {6, 1, 1, N - 1, N, -1},
+        {6, 1, 1, 0, 3, 1},
+        {10, 2, 1, 0, N, 7, 1, 0, N, 1},
+        {8, 1, 2, 0, N, 3, 1, 0},
+    };
     for (int mode = 0; mode < 4; mode++) {
+        int64_t offsets[N];
+        cml_ixmap_offsets(maps[mode], 0, N, offsets);
         for (int i = 0; i < N; i++)
-            offsets[i] = mode == 0   ? N - 1 - i
-                         : mode == 1 ? i % 3
-                         : mode == 2 ? (i * 7) % N
-                                     : (i / 3) % N;
+            REQUIRE(offsets[i] == (mode == 0   ? N - 1 - i
+                                   : mode == 1 ? i % 3
+                                   : mode == 2 ? (i * 7) % N
+                                               : (i / 3) % N));
         x.numel  = N;
-        index[0] = offsets;
-        index[1] = mode == 1 ? NULL : offsets;
+        index[0] = maps[mode];
+        index[1] = mode == 1 ? NULL : maps[mode];
         y.numel  = N;
         for (size_t k = 0; k <= sizeof(ops) / sizeof(ops[0]); k++) {
             size_t count = sizeof(ops) / sizeof(ops[0]);
@@ -637,13 +646,20 @@ static void test_fused_bits(void) {
             }
         }
     }
-    offsets[0] = -1;
+    index[0]   = maps[0];
+    maps[0][3] = -1;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
-    offsets[0] = N;
+    REQUIRE(cpu_execute_node(&node) != 0);
+    maps[0][3] = N;
     REQUIRE(cml_aot_compile_fused(&node) == NULL);
-    offsets[0]  = 0;
-    fp.in_index = NULL;
-    chain[0]    = UOP_NEG;
+    REQUIRE(cpu_execute_node(&node) != 0);
+    maps[0][3] = N - 1;
+    maps[0][0] = 7;
+    REQUIRE(cml_aot_compile_fused(&node) == NULL);
+    maps[0][0] = 6;
+    fp.in_map  = NULL;
+    fp.num_in  = 0;
+    chain[0]   = UOP_NEG;
     br[0] = cr[0] = FUSED_UNUSED_REF;
     void* saved   = out.data;
     out.data      = a + 1;
@@ -895,19 +911,21 @@ static void test_fused_typed_index(void) {
     enum { N = 1031 };
     DType types[] = {DTYPE_FLOAT64, DTYPE_INT32, DTYPE_UINT64, DTYPE_FLOAT16, DTYPE_FLOAT8_E4M3};
     uint64_t xd[N], yd[N], expected[N], result[N];
-    int64_t forward[N], reverse[N], strided[N];
-    for (int i = 0; i < N; i++) {
-        reverse[i] = N - 1 - i;
-        strided[i] = (i * 7) % N;
-        forward[i] = i / 3;
-    }
-    int64_t* maps[] = {reverse, strided, forward};
+    int64_t reverse[] = {6, 1, 1, N - 1, N, -1}, strided[] = {10, 2, 1, 0, N, 7, 1, 0, N, 1},
+            forward[] = {8, 1, 2, 0, N, 3, 1, 0};
+    int64_t* maps[]   = {reverse, strided, forward};
     UOpType ops[1];
     int ar[] = {0}, br[1], cr[] = {FUSED_UNUSED_REF};
     float konst[]             = {0};
     int64_t* index[2]         = {NULL, NULL};
-    FusedElementwiseParams fp = {
-        .num_steps = 1, .op = ops, .a = ar, .b = br, .c = cr, .konst = konst, .in_index = index};
+    FusedElementwiseParams fp = {.num_steps = 1,
+                                 .op        = ops,
+                                 .a         = ar,
+                                 .b         = br,
+                                 .c         = cr,
+                                 .konst     = konst,
+                                 .num_in    = 2,
+                                 .in_map    = index};
     for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
         DType dt           = types[t];
         Tensor x           = {.data = xd, .dtype = dt, .numel = N};
@@ -932,7 +950,9 @@ static void test_fused_typed_index(void) {
             size_t size = cml_dtype_size(dt);
             for (int i = 0; i < N; i++) {
                 uint64_t want[2] = {0}; /* complex128 stores two doubles */
-                cml_store_f64(want, 0, dt, -cml_load_f64(xd, (size_t)maps[m][i], dt));
+                int64_t at;
+                cml_ixmap_offsets(maps[m], i, 1, &at);
+                cml_store_f64(want, 0, dt, -cml_load_f64(xd, (size_t)at, dt));
                 REQUIRE(memcmp(want, (char*)expected + (size_t)i * size, size) == 0);
             }
             check_fused_roundtrip(&node, &got);

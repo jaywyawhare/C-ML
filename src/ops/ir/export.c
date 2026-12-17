@@ -385,18 +385,22 @@ static const FusedElementwiseParams* node_fused_program(const struct IRNode* nod
 }
 
 /**
- * Name one operand reference of a fused step: an external input, an earlier step or the matmul
- * accumulator.
+ * Name one operand reference of a fused step: an external input (gathered through its index map
+ * when it has one), an earlier step or the matmul accumulator.
+ * @param fp (const FusedElementwiseParams*)
  * @param ref (int)
  * @param buf (char*)
  * @param cap (size_t)
  * @return (const char*)
  */
-static const char* fused_ref_name(int ref, char* buf, size_t cap) {
+static const char* fused_ref_name(const FusedElementwiseParams* fp, int ref, char* buf,
+                                  size_t cap) {
     if (ref == MATMUL_ACC_REF)
         snprintf(buf, cap, "acc");
     else if (ref < 0)
         snprintf(buf, cap, "r%d", -ref - 1);
+    else if (fp->in_map && ref < fp->num_in && fp->in_map[ref])
+        snprintf(buf, cap, "in%d[map%d(i)]", ref, ref);
     else
         snprintf(buf, cap, "in%d[i]", ref);
     return buf;
@@ -410,7 +414,7 @@ static const char* fused_ref_name(int ref, char* buf, size_t cap) {
 static char* generate_fused_kernel_code(const FusedElementwiseParams* fp) {
     if (!fp || fp->num_steps <= 0 || !fp->op || !fp->a || !fp->b || !fp->c)
         return NULL;
-    size_t buffer_size = 256 + (size_t)fp->num_steps * 96;
+    size_t buffer_size = 256 + (size_t)fp->num_steps * 160;
     char* code         = cml_malloc(buffer_size);
     if (!code)
         return NULL;
@@ -424,13 +428,13 @@ static char* generate_fused_kernel_code(const FusedElementwiseParams* fp) {
                         fp->konst ? (double)fp->konst[s] : 0.0);
             continue;
         }
-        char x[3][24];
+        char x[3][40];
         int refs[3] = {fp->a[s], fp->b[s], fp->c[s]};
         snip_append(code, buffer_size, &offset, "    float r%d = %s(", s,
                     uop_type_to_string(fp->op[s]));
         for (int k = 0; k < 3 && refs[k] != FUSED_UNUSED_REF; k++)
             snip_append(code, buffer_size, &offset, "%s%s", k ? ", " : "",
-                        fused_ref_name(refs[k], x[k], sizeof(x[k])));
+                        fused_ref_name(fp, refs[k], x[k], sizeof(x[k])));
         snip_append(code, buffer_size, &offset, ");\n");
     }
     snip_append(code, buffer_size, &offset, "    outputs[0][i] = r%d;\n}", fp->num_steps - 1);
@@ -608,7 +612,7 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
             append_format(&buffer, &offset, &capacity, ",\"ops\":[");
             for (int s = 0; s < fp->num_steps; s++) {
                 int refs[3] = {fp->a[s], fp->b[s], fp->c[s]};
-                char x[24];
+                char x[40];
                 if (s > 0)
                     append_format(&buffer, &offset, &capacity, ",");
                 append_format(&buffer, &offset, &capacity, "{\"type\":");
@@ -618,7 +622,7 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
                     if (k > 0)
                         append_format(&buffer, &offset, &capacity, ",");
                     append_json_string(&buffer, &offset, &capacity,
-                                       fused_ref_name(refs[k], x, sizeof(x)));
+                                       fused_ref_name(fp, refs[k], x, sizeof(x)));
                 }
                 snprintf(x, sizeof(x), "r%d", s);
                 append_format(&buffer, &offset, &capacity, "],\"output\":");

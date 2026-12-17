@@ -183,18 +183,20 @@ static int is_movement_uop_fe(int type) {
  * opt out with CML_ST_FUSE=0. */
 static int fe_st_fuse_enabled(void) { return cml_flag_enabled(CML_FLAG_ST_FUSE); }
 
+#define FE_ST_MAXCHAIN 8
 /**
- * Build a base offset map for a pure-view movement input over a contiguous float32 base; returns 1
- * on success.
+ * Build the compact base index map (ops/ir/index_map.h) of a pure-view movement input over a
+ * contiguous float32 base; returns 1 on success.
  * @param in (Tensor*)
  * @param onumel (int64_t)
  * @param base_out (Tensor**)
- * @param idx_out (int64_t**)
+ * @param map_out (int64_t**)
+ * @param chain_out (struct IRNode**)
+ * @param nchain_out (int*)
  * @return (int)
  */
-#define FE_ST_MAXCHAIN 8
-static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out, int64_t** idx_out,
-                                   struct IRNode** chain_out, int* nchain_out) {
+static int fe_build_movement_map(Tensor* in, int64_t onumel, Tensor** base_out, int64_t** map_out,
+                                 struct IRNode** chain_out, int* nchain_out) {
     if (!fe_st_fuse_enabled() || !in || !in->ir_node)
         return 0;
 
@@ -220,16 +222,12 @@ static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out
         onum_chk *= in_node->output_shape[d];
     if (onum_chk != onumel)
         return 0;
-    int64_t* idx = cml_malloc((size_t)onumel * sizeof(int64_t));
-    if (!idx)
+    int64_t* map =
+        cml_rangeify_chain_map(chain, nc, base, in_node->output_shape, in_node->output_ndim);
+    if (!map)
         return 0;
-    if (!cml_rangeify_chain_offsets(chain, nc, base, in_node->output_shape, in_node->output_ndim,
-                                    idx)) {
-        cml_free(idx);
-        return 0;
-    }
     *base_out = base;
-    *idx_out  = idx;
+    *map_out  = map;
     for (int i = 0; i < nc; ++i)
         chain_out[i] = chain[i];
     *nchain_out = nc;
@@ -530,7 +528,7 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
         fp->c         = cc;
         fp->konst     = kk;
         fp->num_in    = 0;
-        fp->in_index  = NULL;
+        fp->in_map    = NULL;
 
         struct IRNode* fnode = cml_calloc(1, sizeof(struct IRNode));
         if (!fnode) {
@@ -578,18 +576,18 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
         if (fe_st_fuse_enabled()) {
             for (int e = 0; e < num_ext; e++) {
                 Tensor* base = NULL;
-                int64_t* idx = NULL;
+                int64_t* map = NULL;
                 struct IRNode* chain[FE_ST_MAXCHAIN];
                 int nchain = 0;
-                if (fe_build_movement_index(fnode->inputs[e], (int64_t)onumel, &base, &idx, chain,
-                                            &nchain)) {
-                    if (!fp->in_index) {
-                        fp->in_index = cml_calloc((size_t)num_ext, sizeof(int64_t*));
-                        fp->num_in   = num_ext;
+                if (fe_build_movement_map(fnode->inputs[e], (int64_t)onumel, &base, &map, chain,
+                                          &nchain)) {
+                    if (!fp->in_map) {
+                        fp->in_map = cml_calloc((size_t)num_ext, sizeof(int64_t*));
+                        fp->num_in = num_ext;
                     }
-                    if (fp->in_index) {
+                    if (fp->in_map) {
                         fnode->inputs[e] = base;
-                        fp->in_index[e]  = idx;
+                        fp->in_map[e]    = map;
                         cml_st_fuse_hits++;
                         if (nchain == 1) {
                             int mvid = find_idx(nodes, n, chain[0]);
@@ -598,7 +596,7 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
                                 dead_mv[ndead++] = chain[0];
                         }
                     } else {
-                        cml_free(idx);
+                        cml_free(map);
                     }
                 }
             }
@@ -676,8 +674,8 @@ int cml_ir_fuse_elementwise(CMLGraph_t ir) {
  * @return (bool)
  */
 static bool fused_has_index_map(const FusedElementwiseParams* sf) {
-    for (int k = 0; sf->in_index && k < sf->num_in; k++)
-        if (sf->in_index[k])
+    for (int k = 0; sf->in_map && k < sf->num_in; k++)
+        if (sf->in_map[k])
             return true;
     return false;
 }

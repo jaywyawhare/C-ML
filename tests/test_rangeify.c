@@ -1,6 +1,8 @@
 #include "cml.h"
 #include "tensor/tensor.h"
 #include "ops/ir/rangeify.h"
+#include "ops/ir/index_map.h"
+#include "alloc/cml_allocator.h"
 #include "ops/ir/internal.h"
 #include "test_harness.h"
 #include <stdlib.h>
@@ -114,7 +116,7 @@ static int test_reduce_collapse(void) {
 }
 
 /**
- * @brief Base offsets cml_rangeify_chain_offsets gives for the movement chain ending at y over x.
+ * @brief Base offsets the cml_rangeify_chain_map of the movement chain ending at y over x yields.
  * @param y Tensor*
  * @param x Tensor*
  * @param off int64_t*
@@ -134,8 +136,13 @@ static int chain_offsets_of(Tensor* y, Tensor* x, int64_t* off) {
     }
     if (nc == 0 || base != x)
         return 0;
-    return cml_rangeify_chain_offsets(chain, nc, base, chain[0]->output_shape,
-                                      chain[0]->output_ndim, off);
+    int64_t* m =
+        cml_rangeify_chain_map(chain, nc, base, chain[0]->output_shape, chain[0]->output_ndim);
+    if (!m)
+        return 0;
+    cml_ixmap_offsets(m, 0, (int64_t)y->numel, off);
+    cml_free(m);
+    return 1;
 }
 
 /**

@@ -79,18 +79,17 @@ int cml_range_sum_collapse(int64_t start, int64_t end, RangeSummandKind kind, in
 
 struct Tensor;
 /**
- * Per-element base offsets for a movement chain, ShapeTracker-free (replaces
- * shape_tracker_offsets). Returns 1 on success; offsets holds prod(out_shape).
+ * Compact index map (ops/ir/index_map.h) of the base offsets a movement chain reads for each flat
+ * index of out_shape; O(ndim) words, caller frees with cml_free, NULL when not expressible.
  * @param chain struct IRNode**
  * @param nc int
  * @param base struct Tensor*
  * @param out_shape const int*
  * @param out_ndim int
- * @param offsets int64_t*
- * @return int
+ * @return int64_t*
  */
-int cml_rangeify_chain_offsets(struct IRNode** chain, int nc, struct Tensor* base,
-                               const int* out_shape, int out_ndim, int64_t* offsets);
+int64_t* cml_rangeify_chain_map(struct IRNode** chain, int nc, struct Tensor* base,
+                                const int* out_shape, int out_ndim);
 
 #ifdef __cplusplus
 }

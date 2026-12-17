@@ -620,17 +620,19 @@ set(LIBRARY_SOURCES
     ${DATASET_SOURCES}
 )
 
-# Embed dtype_convert.h so AOT kernels compile the exact conversion code libcml runs.
-set(CML_DTYPE_CONVERT_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/include/tensor/dtype_convert.h)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CML_DTYPE_CONVERT_HEADER})
-file(READ ${CML_DTYPE_CONVERT_HEADER} CML_DTYPE_CONVERT_HEX HEX)
-string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," CML_DTYPE_CONVERT_BYTES
-       "${CML_DTYPE_CONVERT_HEX}")
-file(WRITE ${CMAKE_BINARY_DIR}/generated/dtype_convert_src.c.tmp
-     "const char cml_dtype_convert_src[] = {${CML_DTYPE_CONVERT_BYTES}0x00};\n")
-configure_file(${CMAKE_BINARY_DIR}/generated/dtype_convert_src.c.tmp
-               ${CMAKE_BINARY_DIR}/generated/dtype_convert_src.c COPYONLY)
-list(APPEND LIBRARY_SOURCES ${CMAKE_BINARY_DIR}/generated/dtype_convert_src.c)
+# Embed dtype_convert.h and index_map.h so AOT kernels compile the exact code libcml runs.
+foreach(CML_EMBED IN ITEMS "tensor/dtype_convert" "ops/ir/index_map")
+    get_filename_component(CML_EMBED_NAME ${CML_EMBED} NAME)
+    set(CML_EMBED_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/include/${CML_EMBED}.h)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CML_EMBED_HEADER})
+    file(READ ${CML_EMBED_HEADER} CML_EMBED_HEX HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," CML_EMBED_BYTES "${CML_EMBED_HEX}")
+    file(WRITE ${CMAKE_BINARY_DIR}/generated/${CML_EMBED_NAME}_src.c.tmp
+         "const char cml_${CML_EMBED_NAME}_src[] = {${CML_EMBED_BYTES}0x00};\n")
+    configure_file(${CMAKE_BINARY_DIR}/generated/${CML_EMBED_NAME}_src.c.tmp
+                   ${CMAKE_BINARY_DIR}/generated/${CML_EMBED_NAME}_src.c COPYONLY)
+    list(APPEND LIBRARY_SOURCES ${CMAKE_BINARY_DIR}/generated/${CML_EMBED_NAME}_src.c)
+endforeach()
 
 if(WIN32)
     # POSIX-only niche backends (TCP sockets / mmap+ioctl) with no core callers:
