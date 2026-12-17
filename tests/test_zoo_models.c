@@ -621,6 +621,411 @@ static int test_rnnt_forward(void) {
     return ok;
 }
 
+/**
+ * Small Whisper: encoder features [B, T/2, d], logits [B, L, vocab], determinism, causal decoder
+ * (a later token never changes earlier logits) and audio reaching the logits via cross-attention.
+ * @return (int)
+ */
+static int test_whisper_forward(void) {
+    WhisperConfig cfg = {.size          = WHISPER_TINY,
+                         .n_mels        = 8,
+                         .n_audio_ctx   = 8,
+                         .n_audio_state = 16,
+                         .n_audio_head  = 2,
+                         .n_audio_layer = 2,
+                         .n_text_ctx    = 8,
+                         .n_text_state  = 16,
+                         .n_text_head   = 2,
+                         .n_text_layer  = 2,
+                         .n_vocab       = 20,
+                         .dtype         = DTYPE_FLOAT32,
+                         .device        = DEVICE_CPU};
+    Module* m         = cml_zoo_whisper(&cfg);
+    if (!m)
+        return 0;
+    module_set_training(m, false);
+    int mel_shape[] = {2, 8, 12};
+    int enc_shape[] = {2, 6, 16};
+    int out_shape[] = {2, 4, 20};
+    float ta[]      = {1, 5, 7, 2, 3, 4, 9, 11};
+    float tb[]      = {1, 5, 7, 13, 3, 4, 9, 0};
+    Tensor* mel     = make_input(mel_shape, 3, 5);
+    Tensor* mel2    = make_input(mel_shape, 3, 6);
+    Tensor* ida     = make_ids(ta, 2, 4);
+    Tensor* idb     = make_ids(tb, 2, 4);
+
+    int ok      = shape_is(cml_whisper_encode(m, mel), enc_shape, 3);
+    Tensor* la  = cml_whisper_forward(m, mel, ida);
+    ok          = ok && shape_is(la, out_shape, 3);
+    float* la_d = snapshot(la);
+    Tensor* la2 = cml_whisper_forward(m, mel, ida);
+    ok          = ok && la2 && all_near(la_d, (const float*)tensor_data_ptr(la2), la2->numel, 0.0f);
+    Tensor* lb  = cml_whisper_forward(m, mel, idb);
+    float* lb_d = snapshot(lb);
+    for (int b = 0; ok && b < 2; b++)
+        ok = all_near(la_d + (size_t)b * 80, lb_d + (size_t)b * 80, 3 * 20, 1e-5f) &&
+             !all_near(la_d + (size_t)b * 80 + 60, lb_d + (size_t)b * 80 + 60, 20, 1e-6f);
+    Tensor* lc  = cml_whisper_forward(m, mel2, ida);
+    float* lc_d = snapshot(lc);
+    ok          = ok && lc_d && !all_near(la_d, lc_d, 20, 1e-6f);
+
+    free(la_d);
+    free(lb_d);
+    free(lc_d);
+    tensor_free(mel);
+    tensor_free(mel2);
+    tensor_free(ida);
+    tensor_free(idb);
+    module_free(m);
+    cml_reset_ir_context();
+    return ok;
+}
+
+/**
+ * Small SD UNet: noise prediction keeps the latent shape, is deterministic, and depends on both
+ * the timestep (time embedding wired) and the text context (cross-attention wired); a 2-step
+ * DDIM loop runs through it.
+ * @return (int)
+ */
+static int test_sd_unet_forward(void) {
+    UNetConfig cfg = {.in_channels               = 4,
+                      .model_channels            = 8,
+                      .out_channels              = 4,
+                      .num_res_blocks            = 1,
+                      .attention_resolutions     = {1, 2},
+                      .num_attention_resolutions = 2,
+                      .channel_mult              = {1, 2},
+                      .num_channel_mult          = 2,
+                      .num_heads                 = 2,
+                      .context_dim               = 12,
+                      .time_embed_dim            = 32,
+                      .norm_groups               = 4,
+                      .dtype                     = DTYPE_FLOAT32,
+                      .device                    = DEVICE_CPU};
+    Module* u      = cml_zoo_stable_diffusion_unet(&cfg);
+    if (!u)
+        return 0;
+    module_set_training(u, false);
+    int lat_shape[] = {2, 4, 8, 8};
+    int ctx_shape[] = {2, 3, 12};
+    int one         = 1;
+    float t10 = 10.0f, t500 = 500.0f;
+    Tensor* lat  = make_input(lat_shape, 4, 21);
+    Tensor* ctx  = make_input(ctx_shape, 3, 22);
+    Tensor* ctx2 = make_input(ctx_shape, 3, 23);
+    Tensor* ta   = tensor_from_data(&t10, &one, 1, &cpu_f32);
+    Tensor* tb   = tensor_from_data(&t500, &one, 1, &cpu_f32);
+
+    Tensor* e1  = cml_sd_unet_forward(u, lat, ta, ctx);
+    int ok      = shape_is(e1, lat_shape, 4);
+    float* e1_d = snapshot(e1);
+    size_t n    = e1 ? e1->numel : 0;
+    Tensor* e2  = cml_sd_unet_forward(u, lat, ta, ctx);
+    ok          = ok && e2 && all_near(e1_d, (const float*)tensor_data_ptr(e2), n, 0.0f);
+    Tensor* e3  = cml_sd_unet_forward(u, lat, tb, ctx);
+    ok          = ok && e3 && !all_near(e1_d, (const float*)tensor_data_ptr(e3), n, 1e-6f);
+    Tensor* e4  = cml_sd_unet_forward(u, lat, ta, ctx2);
+    ok          = ok && e4 && !all_near(e1_d, (const float*)tensor_data_ptr(e4), n, 1e-6f);
+    ok          = ok && module_forward(u, lat) == NULL;
+
+    CMLSDScheduler* sched = cml_sd_scheduler_create(1000, 0.00085f, 0.012f);
+    Tensor* gen           = sched ? cml_sd_generate(u, sched, lat, ctx, 2) : NULL;
+    ok                    = ok && shape_is(gen, lat_shape, 4);
+
+    free(e1_d);
+    tensor_free(gen);
+    cml_sd_scheduler_free(sched);
+    tensor_free(lat);
+    tensor_free(ctx);
+    tensor_free(ctx2);
+    tensor_free(ta);
+    tensor_free(tb);
+    module_free(u);
+    cml_reset_ir_context();
+    return ok;
+}
+
+/**
+ * Small SD VAE: encode gives [B, z, H/2, W/2] mean and clamped logvar, decode maps a latent back
+ * to [B, 3, H, W], and the module forward reconstructs deterministically.
+ * @return (int)
+ */
+static int test_sd_vae_forward(void) {
+    VAEConfig cfg = {.latent_channels = 4,
+                     .image_channels  = 3,
+                     .block_channels  = {8, 16},
+                     .num_levels      = 2,
+                     .num_res_blocks  = 1,
+                     .norm_groups     = 4,
+                     .dtype           = DTYPE_FLOAT32,
+                     .device          = DEVICE_CPU};
+    Module* v     = cml_zoo_stable_diffusion_vae(&cfg);
+    if (!v)
+        return 0;
+    module_set_training(v, false);
+    int img_shape[] = {1, 3, 8, 8};
+    int lat_shape[] = {1, 4, 4, 4};
+    Tensor* img     = make_input(img_shape, 4, 31);
+    Tensor* lat     = make_input(lat_shape, 4, 32);
+    Tensor* logvar  = NULL;
+    Tensor* mean    = cml_sd_vae_encode(v, img, &logvar);
+    int ok          = shape_is(mean, lat_shape, 4) && shape_is(logvar, lat_shape, 4);
+    const float* lv = ok ? (const float*)tensor_data_ptr(logvar) : NULL;
+    for (size_t i = 0; lv && i < logvar->numel; i++)
+        ok = ok && lv[i] >= -30.0f && lv[i] <= 20.0f;
+    ok          = ok && shape_is(cml_sd_vae_decode(v, lat), img_shape, 4);
+    Tensor* r1  = module_forward(v, img);
+    ok          = ok && shape_is(r1, img_shape, 4);
+    float* r1_d = snapshot(r1);
+    Tensor* r2  = module_forward(v, img);
+    ok          = ok && r2 && all_near(r1_d, (const float*)tensor_data_ptr(r2), r2->numel, 0.0f);
+    free(r1_d);
+    tensor_free(img);
+    tensor_free(lat);
+    module_free(v);
+    cml_reset_ir_context();
+    return ok;
+}
+
+/**
+ * Small SD CLIP text encoder: per-token context [B, S, D] with causal attention.
+ * @return (int)
+ */
+static int test_sd_text_encoder_forward(void) {
+    CLIPConfig cfg = {.vocab_size     = 30,
+                      .embed_dim      = 16,
+                      .num_heads      = 2,
+                      .num_layers     = 2,
+                      .max_seq_len    = 8,
+                      .projection_dim = 16,
+                      .dtype          = DTYPE_FLOAT32,
+                      .device         = DEVICE_CPU};
+    Module* te     = cml_zoo_stable_diffusion_clip(&cfg);
+    if (!te)
+        return 0;
+    module_set_training(te, false);
+    float a[]   = {1, 5, 7, 2};
+    float b[]   = {1, 5, 7, 9};
+    Tensor* ia  = make_ids(a, 1, 4);
+    Tensor* ib  = make_ids(b, 1, 4);
+    int shape[] = {1, 4, 16};
+    Tensor* ha  = module_forward(te, ia);
+    int ok      = shape_is(ha, shape, 3);
+    float* ha_d = snapshot(ha);
+    float* hb_d = snapshot(module_forward(te, ib));
+    ok = ok && all_near(ha_d, hb_d, 3 * 16, 1e-5f) && !all_near(ha_d + 48, hb_d + 48, 16, 1e-6f);
+    free(ha_d);
+    free(hb_d);
+    tensor_free(ia);
+    tensor_free(ib);
+    module_free(te);
+    cml_reset_ir_context();
+    return ok;
+}
+
+/**
+ * Total element count of a module's (re-exported) parameters.
+ * @param m (Module*)
+ * @return (long long)
+ */
+static long long param_numel(Module* m) {
+    long long n = 0;
+    for (int i = 0; m && i < m->num_parameters; i++)
+        n += (long long)m->parameters[i]->tensor->numel;
+    return n;
+}
+
+/**
+ * True if parameter @p name exists with the 4-D shape (a, b, c, d).
+ * @param m (Module*)
+ * @param name (const char*)
+ * @param a (int)
+ * @param b (int)
+ * @param c (int)
+ * @param d (int)
+ * @return (int)
+ */
+static int param_shape4(Module* m, const char* name, int a, int b, int c, int d) {
+    Parameter* p = module_get_parameter(m, name);
+    if (!p || !p->tensor || p->tensor->ndim != 4)
+        return 0;
+    const int* s = p->tensor->shape;
+    return s[0] == a && s[1] == b && s[2] == c && s[3] == d;
+}
+
+static int test_yolov8_param_counts(void) {
+    YOLOv8Config cfg = yolov8n_config(80);
+    Module* n        = cml_zoo_yolov8n(&cfg);
+    Module* s        = cml_zoo_yolov8s(&cfg);
+    int ok           = param_numel(n) == 3157184LL && param_numel(s) == 11166544LL;
+    module_free(n);
+    module_free(s);
+    return ok;
+}
+
+static int test_yolov8_c2f_sppf_detect_channels(void) {
+    YOLOv8Config cfg = yolov8n_config(80);
+    Module* m        = cml_zoo_yolov8n(&cfg);
+    int ok           = m && param_shape4(m, "model.2.cv1.conv.weight", 32, 32, 1, 1) &&
+             param_shape4(m, "model.2.m.0.cv1.conv.weight", 16, 16, 3, 3) &&
+             param_shape4(m, "model.2.cv2.conv.weight", 32, 48, 1, 1) &&
+             param_shape4(m, "model.4.cv2.conv.weight", 64, 128, 1, 1) &&
+             param_shape4(m, "model.9.cv1.conv.weight", 128, 256, 1, 1) &&
+             param_shape4(m, "model.9.cv2.conv.weight", 256, 512, 1, 1) &&
+             param_shape4(m, "model.12.cv1.conv.weight", 128, 384, 1, 1) &&
+             param_shape4(m, "model.21.cv1.conv.weight", 256, 384, 1, 1) &&
+             param_shape4(m, "model.22.cv2.2.0.conv.weight", 64, 256, 3, 3) &&
+             param_shape4(m, "model.22.cv2.0.2.weight", 64, 64, 1, 1) &&
+             param_shape4(m, "model.22.cv3.0.2.weight", 80, 80, 1, 1) &&
+             !module_get_parameter(m, "model.4.m.2.cv1.conv.weight");
+    module_free(m);
+    return ok;
+}
+
+static int test_yolov8_forward_levels(void) {
+    YOLOv8Config cfg = yolov8n_config(3);
+    Module* m        = cml_zoo_yolov8n(&cfg);
+    if (!m)
+        return 0;
+    module_set_training(m, false);
+    int in_shape[] = {2, 3, 64, 64}, bad_shape[] = {1, 3, 48, 48};
+    int s0[] = {2, 67, 8, 8}, s1[] = {2, 67, 4, 4}, s2[] = {2, 67, 2, 2}, so[] = {2, 67, 84};
+    Tensor* x   = make_input(in_shape, 4, 7);
+    Tensor* bad = make_input(bad_shape, 4, 7);
+    Tensor* lv[3];
+    int ok   = cml_zoo_yolov8_forward_levels(m, x, lv) == 0;
+    int held = ok ? 3 : 0;
+    for (int i = 0; i < held; i++) {
+        lv[i]->ref_count++;
+        tensor_pin(lv[i]);
+    }
+    ok        = ok && shape_is(lv[0], s0, 4) && shape_is(lv[1], s1, 4) && shape_is(lv[2], s2, 4);
+    Tensor* a = ok ? module_forward(m, x) : NULL;
+    ok        = ok && shape_is(a, so, 3);
+    Tensor* b = ok ? module_forward(m, x) : NULL;
+    ok        = ok && shape_is(b, so, 3) &&
+         memcmp(tensor_data_ptr(a), tensor_data_ptr(b), a->numel * sizeof(float)) == 0;
+    const float* ad = ok ? (const float*)tensor_data_ptr(a) : NULL;
+    const float* l0 = ok ? (const float*)tensor_data_ptr(lv[0]) : NULL;
+    const float* l2 = ok ? (const float*)tensor_data_ptr(lv[2]) : NULL;
+    for (int n = 0; ok && n < 2; n++) {
+        for (int ch = 0; ch < 67; ch++) {
+            const float* row = ad + ((size_t)n * 67 + ch) * 84;
+            ok               = ok && fabsf(row[0] - l0[(n * 67 + ch) * 64]) < 1e-4f &&
+                 fabsf(row[83] - l2[(n * 67 + ch) * 4 + 3]) < 1e-4f;
+        }
+    }
+    for (int i = 0; i < held; i++)
+        tensor_release(lv[i]);
+    ok = ok && cml_zoo_yolov8_forward_levels(m, bad, lv) != 0;
+    tensor_free(x);
+    tensor_free(bad);
+    module_free(m);
+    cml_reset_ir_context();
+    return ok;
+}
+
+/**
+ * Small Mask R-CNN config for tests: 4 classes, 16 FPN channels, 32-wide box head.
+ * @return (MaskRCNNConfig)
+ */
+static MaskRCNNConfig small_mask_rcnn(void) {
+    MaskRCNNConfig cfg      = cml_zoo_mask_rcnn_default_config();
+    cfg.num_classes         = 4;
+    cfg.fpn_channels        = 16;
+    cfg.representation_size = 32;
+    cfg.rpn_pre_nms_top_n   = 50;
+    cfg.rpn_post_nms_top_n  = 20;
+    cfg.detections_per_img  = 5;
+    return cfg;
+}
+
+/**
+ * Structural checks on detections of a [2, 3, 64, 64] batch with 4 classes and 28x28 masks.
+ * @param d (const MaskRCNNDetections*)
+ * @return (int)
+ */
+static int detections_valid(const MaskRCNNDetections* d) {
+    int N = d->num_detections;
+    if (N <= 0 || N > 10)
+        return 0;
+    int s4[] = {N, 4}, s1[] = {N}, sm[] = {N, 1, 28, 28};
+    if (!shape_is(d->boxes, s4, 2) || !shape_is(d->scores, s1, 1) || !shape_is(d->labels, s1, 1) ||
+        !shape_is(d->image_ids, s1, 1) || !shape_is(d->masks, sm, 4))
+        return 0;
+    const float* bx = (const float*)tensor_data_ptr(d->boxes);
+    const float* sc = (const float*)tensor_data_ptr(d->scores);
+    const float* lb = (const float*)tensor_data_ptr(d->labels);
+    const float* id = (const float*)tensor_data_ptr(d->image_ids);
+    const float* mk = (const float*)tensor_data_ptr(d->masks);
+    for (int i = 0; i < N; i++) {
+        const float* b = bx + i * 4;
+        if (!(b[0] >= 0 && b[1] >= 0 && b[2] <= 64 && b[3] <= 64 && b[2] > b[0] && b[3] > b[1]))
+            return 0;
+        if (!(sc[i] > 0.05f && sc[i] <= 1.0f) || (lb[i] != 1 && lb[i] != 2 && lb[i] != 3))
+            return 0;
+        if ((id[i] != 0 && id[i] != 1) || (i > 0 && id[i] < id[i - 1]))
+            return 0;
+        if (i > 0 && id[i] == id[i - 1] && sc[i] > sc[i - 1])
+            return 0;
+    }
+    for (int i = 0; i < N * 28 * 28; i++)
+        if (!(mk[i] >= 0.0f && mk[i] <= 1.0f))
+            return 0;
+    return 1;
+}
+
+static int test_mask_rcnn_detect(void) {
+    MaskRCNNConfig cfg = small_mask_rcnn();
+    Module* m          = cml_zoo_mask_rcnn_create(&cfg, DTYPE_FLOAT32, DEVICE_CPU);
+    if (!m)
+        return 0;
+    module_set_training(m, false);
+    int in_shape[] = {2, 3, 64, 64};
+    Tensor* x      = make_input(in_shape, 4, 11);
+    MaskRCNNDetections d1, d2;
+    int ok = cml_zoo_mask_rcnn_detect(m, x, &d1) == 0 && detections_valid(&d1);
+    ok = ok && cml_zoo_mask_rcnn_detect(m, x, &d2) == 0 && d2.num_detections == d1.num_detections;
+    Tensor* pairs[5][2] = {{d1.boxes, d2.boxes},
+                           {d1.scores, d2.scores},
+                           {d1.labels, d2.labels},
+                           {d1.image_ids, d2.image_ids},
+                           {d1.masks, d2.masks}};
+    for (int i = 0; ok && i < 5; i++)
+        ok = memcmp(tensor_data_ptr(pairs[i][0]), tensor_data_ptr(pairs[i][1]),
+                    pairs[i][0]->numel * sizeof(float)) == 0;
+
+    Tensor* packed = ok ? module_forward(m, x) : NULL;
+    int ps[]       = {d1.num_detections, 7 + 28 * 28};
+    ok             = ok && shape_is(packed, ps, 2);
+    if (ok) {
+        const float* row = (const float*)tensor_data_ptr(packed);
+        const float* bx  = (const float*)tensor_data_ptr(d1.boxes);
+        const float* mk  = (const float*)tensor_data_ptr(d1.masks);
+        ok               = row[1] == bx[0] && row[4] == bx[3] && row[7] == mk[0] && row[6] >= 1.0f;
+    }
+    tensor_free(packed);
+
+    module_set_training(m, true);
+    MaskRCNNDetections d3;
+    ok = ok && cml_zoo_mask_rcnn_detect(m, x, &d3) != 0 && d3.num_detections == 0;
+
+    cml_zoo_mask_rcnn_detections_free(&d1);
+    cml_zoo_mask_rcnn_detections_free(&d2);
+    tensor_free(x);
+    module_free(m);
+    cml_reset_ir_context();
+    return ok;
+}
+
+static int test_mask_rcnn_rejects_bad_anchors(void) {
+    MaskRCNNConfig cfg = small_mask_rcnn();
+    cfg.num_anchors    = 4;
+    Module* m          = cml_zoo_mask_rcnn_create(&cfg, DTYPE_FLOAT32, DEVICE_CPU);
+    module_free(m);
+    return m == NULL;
+}
+
 static int test_module_double_free_safe(void) {
     module_free(NULL);
     return 1;
@@ -683,6 +1088,16 @@ int main(void) {
     TEST(resnet18_forward);
     TEST(vit_forward);
     TEST(rnnt_forward);
+    TEST(whisper_forward);
+    TEST(sd_unet_forward);
+    TEST(sd_vae_forward);
+    TEST(sd_text_encoder_forward);
+
+    TEST(yolov8_param_counts);
+    TEST(yolov8_c2f_sppf_detect_channels);
+    TEST(yolov8_forward_levels);
+    TEST(mask_rcnn_detect);
+    TEST(mask_rcnn_rejects_bad_anchors);
 
     TEST(module_double_free_safe);
     TEST(module_training_flag);

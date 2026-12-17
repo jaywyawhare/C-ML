@@ -1,13 +1,13 @@
 #include "zoo/retinanet.h"
 #include "zoo/zoo.h"
-#include "zoo/resnet.h"
 #include "nn/layers.h"
-#include "autograd/forward_ops.h"
-#include "tensor/tensor_manipulation.h"
+#include "nn/init.h"
 #include "ops/uops.h"
 #include "core/logging.h"
-#include <stdlib.h>
 #include "alloc/cml_allocator.h"
+#include <math.h>
+
+#define RETINANET_LEVELS 5
 
 /**
  * Default RetinaNet config: 80 classes, 9 anchors per location, 256 FPN channels.
@@ -20,189 +20,10 @@ RetinaNetConfig cml_zoo_retinanet_default_config(void) {
 
 typedef struct {
     Module base;
-    Sequential* backbone_stem;
-    Sequential* layer2;
-    Sequential* layer3;
-    Sequential* layer4;
-    Sequential* layer5;
-} ResNet50Backbone;
-
-/**
- * Run the ResNet-50 backbone stem and layers 2-5 in sequence, returning the C5 feature map.
- * @param module (Module*)
- * @param input (Tensor*)
- * @return (Tensor*)
- */
-static Tensor* backbone_forward(Module* module, Tensor* input) {
-    ResNet50Backbone* bb = (ResNet50Backbone*)module;
-    if (!bb || !input)
-        return NULL;
-
-    Tensor* x = module_forward((Module*)bb->backbone_stem, input);
-    if (!x)
-        return NULL;
-    x = module_forward((Module*)bb->layer2, x);
-    if (!x)
-        return NULL;
-    x = module_forward((Module*)bb->layer3, x);
-    if (!x)
-        return NULL;
-    x = module_forward((Module*)bb->layer4, x);
-    if (!x)
-        return NULL;
-    return module_forward((Module*)bb->layer5, x);
-}
-
-/**
- * Free the ResNet-50 backbone stem and all residual stage sequentials.
- * @param module (Module*)
- * @return (void)
- */
-static void backbone_free(Module* module) {
-    ResNet50Backbone* bb = (ResNet50Backbone*)module;
-    if (!bb)
-        return;
-    if (bb->backbone_stem)
-        module_free((Module*)bb->backbone_stem);
-    if (bb->layer2)
-        module_free((Module*)bb->layer2);
-    if (bb->layer3)
-        module_free((Module*)bb->layer3);
-    if (bb->layer4)
-        module_free((Module*)bb->layer4);
-    if (bb->layer5)
-        module_free((Module*)bb->layer5);
-    cml_free(bb);
-}
-
-typedef struct {
-    Module base;
-    Module* lateral3;
-    Module* lateral4;
-    Module* lateral5;
-    Module* smooth3;
-    Module* smooth4;
-    Module* smooth5;
-    Module* extra_p6;
-    Module* extra_p7;
-} FPN;
-
-/**
- * FPN module forward mapping C5 to P5; the full pyramid runs in retinanet_forward.
- * @param module (Module*)
- * @param input (Tensor*)
- * @return (Tensor*)
- */
-static Tensor* fpn_forward(Module* module, Tensor* input) {
-    FPN* fpn = (FPN*)module;
-    if (!fpn || !input)
-        return NULL;
-    Tensor* p5 = module_forward(fpn->lateral5, input);
-    if (!p5)
-        return NULL;
-    return module_forward(fpn->smooth5, p5);
-}
-
-/**
- * Free all FPN lateral, smoothing and extra-level (P6/P7) convolutions.
- * @param module (Module*)
- * @return (void)
- */
-static void fpn_free(Module* module) {
-    FPN* fpn = (FPN*)module;
-    if (!fpn)
-        return;
-    if (fpn->lateral3)
-        module_free(fpn->lateral3);
-    if (fpn->lateral4)
-        module_free(fpn->lateral4);
-    if (fpn->lateral5)
-        module_free(fpn->lateral5);
-    if (fpn->smooth3)
-        module_free(fpn->smooth3);
-    if (fpn->smooth4)
-        module_free(fpn->smooth4);
-    if (fpn->smooth5)
-        module_free(fpn->smooth5);
-    if (fpn->extra_p6)
-        module_free(fpn->extra_p6);
-    if (fpn->extra_p7)
-        module_free(fpn->extra_p7);
-    cml_free(fpn);
-}
-
-/**
- * Build a feature pyramid network: 1x1 laterals for C3-C5, 3x3 smoothers and extra P6/P7 convs.
- * @param fpn_ch (int)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (Module*)
- */
-static Module* create_fpn(int fpn_ch, DType dtype, DeviceType device) {
-    FPN* fpn = cml_malloc(sizeof(FPN));
-    if (!fpn)
-        return NULL;
-
-    if (module_init((Module*)fpn, "FPN", fpn_forward, fpn_free) != 0) {
-        cml_free(fpn);
-        return NULL;
-    }
-
-    fpn->lateral3 = (Module*)nn_conv2d(512, fpn_ch, 1, 1, 0, 1, true, dtype, device);
-    fpn->lateral4 = (Module*)nn_conv2d(1024, fpn_ch, 1, 1, 0, 1, true, dtype, device);
-    fpn->lateral5 = (Module*)nn_conv2d(2048, fpn_ch, 1, 1, 0, 1, true, dtype, device);
-
-    fpn->smooth3 = (Module*)nn_conv2d(fpn_ch, fpn_ch, 3, 1, 1, 1, true, dtype, device);
-    fpn->smooth4 = (Module*)nn_conv2d(fpn_ch, fpn_ch, 3, 1, 1, 1, true, dtype, device);
-    fpn->smooth5 = (Module*)nn_conv2d(fpn_ch, fpn_ch, 3, 1, 1, 1, true, dtype, device);
-
-    fpn->extra_p6 = (Module*)nn_conv2d(2048, fpn_ch, 3, 2, 1, 1, true, dtype, device);
-    fpn->extra_p7 = (Module*)nn_conv2d(fpn_ch, fpn_ch, 3, 2, 1, 1, true, dtype, device);
-
-    Module* parts[]          = {fpn->lateral3, fpn->lateral4, fpn->lateral5, fpn->smooth3,
-                                fpn->smooth4,  fpn->smooth5,  fpn->extra_p6, fpn->extra_p7};
-    const char* part_names[] = {"inner3", "inner4", "inner5", "layer3",
-                                "layer4", "layer5", "p6",     "p7"};
-    for (int i = 0; i < 8; i++) {
-        if (!parts[i]) {
-            module_free((Module*)fpn);
-            return NULL;
-        }
-    }
-    for (int i = 0; i < 8; i++)
-        module_adopt((Module*)fpn, parts[i], part_names[i]);
-
-    return (Module*)fpn;
-}
-
-/**
- * Build a shared detection subnet: @p num_convs 3x3 conv+ReLU layers then a final conv.
- * @param fpn_ch (int)
- * @param num_convs (int)
- * @param out_ch (int)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (Module*)
- */
-static Module* create_subnet(int fpn_ch, int num_convs, int out_ch, DType dtype,
-                             DeviceType device) {
-    Sequential* net = nn_sequential();
-    if (!net)
-        return NULL;
-
-    for (int i = 0; i < num_convs; i++) {
-        sequential_add(net, (Module*)nn_conv2d(fpn_ch, fpn_ch, 3, 1, 1, 1, true, dtype, device));
-        sequential_add(net, (Module*)nn_relu(false));
-    }
-
-    sequential_add(net, (Module*)nn_conv2d(fpn_ch, out_ch, 3, 1, 1, 1, true, dtype, device));
-    return (Module*)net;
-}
-
-typedef struct {
-    Module base;
     Module* backbone;
     Module* fpn;
+    Module* p6;
+    Module* p7;
     Module* cls_subnet;
     Module* box_subnet;
     int num_classes;
@@ -210,90 +31,104 @@ typedef struct {
 } RetinaNet;
 
 /**
- * Forward: backbone C2-C5, top-down FPN (P3-P5), then the shared cls subnet over all levels.
+ * Build a head subnet: four 3x3 conv+ReLU layers then a 3x3 conv to @p out_ch, N(0, 0.01)
+ * weights and @p final_bias on the last conv (torchvision RetinaNet head init).
+ * @param fpn_ch (int)
+ * @param out_ch (int)
+ * @param final_bias (float)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (Module*)
+ */
+static Module* create_subnet(int fpn_ch, int out_ch, float final_bias, DType dtype,
+                             DeviceType device) {
+    Sequential* net = nn_sequential();
+    if (!net)
+        return NULL;
+    for (int i = 0; i <= 4; i++) {
+        Conv2d* conv = nn_conv2d(fpn_ch, i < 4 ? fpn_ch : out_ch, 3, 1, 1, 1, true, dtype, device);
+        if (!conv || sequential_add(net, (Module*)conv) != 0) {
+            module_free((Module*)conv);
+            module_free((Module*)net);
+            return NULL;
+        }
+        nn_init_normal(conv->weight->tensor, 0.0f, 0.01f);
+        float* b = (float*)tensor_data_ptr(conv->bias->tensor);
+        for (int j = 0; b && j < conv->out_channels; j++)
+            b[j] = i < 4 ? 0.0f : final_bias;
+        if (i < 4)
+            sequential_add(net, (Module*)nn_relu(false));
+    }
+    return (Module*)net;
+}
+
+/**
+ * Apply a subnet to one level and flatten [B, A*D, H, W] to [B, H*W*A, D].
+ * @param subnet (Module*)
+ * @param feature (Tensor*)
+ * @param per_anchor (int)
+ * @return (Tensor*)
+ */
+static Tensor* head_level(Module* subnet, Tensor* feature, int per_anchor) {
+    Tensor* y = module_forward(subnet, feature);
+    if (!y || y->ndim != 4)
+        return NULL;
+    int perm[4]      = {0, 2, 3, 1};
+    PermuteParams pp = {perm, 4};
+    Tensor* t        = uop_permute(y, &pp);
+    int shape[3]     = {y->shape[0], y->shape[2] * y->shape[3] * (y->shape[1] / per_anchor),
+                        per_anchor};
+    return t ? uop_reshape_to(t, shape, 3) : NULL;
+}
+
+/**
+ * Forward: ResNet-50 C3-C5, FPN P3-P5, P6 = conv(C5), P7 = conv(relu(P6)), then the shared class
+ * and box subnets on all five levels -> [B, sum_l H_l*W_l*A, K + 4] (see retinanet.h).
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
  */
 static Tensor* retinanet_forward(Module* module, Tensor* input) {
     RetinaNet* net = (RetinaNet*)module;
-    if (!net || !input)
+    Tensor* c[4];
+    Tensor* p[RETINANET_LEVELS];
+    if (zoo_resnet50_body_features(net->backbone, input, c) != 0 ||
+        zoo_fpn_features(net->fpn, c + 1, p) != 0)
+        return NULL;
+    p[3] = module_forward(net->p6, c[3]);
+    p[4] = p[3] ? module_forward(net->p7, uop_relu(p[3])) : NULL;
+    if (!p[4])
         return NULL;
 
-    ResNet50Backbone* bb = (ResNet50Backbone*)net->backbone;
-    FPN* fpn             = (FPN*)net->fpn;
-    if (!bb || !fpn)
-        return NULL;
-
-    Tensor* x = module_forward((Module*)bb->backbone_stem, input);
-    if (!x)
-        return NULL;
-    Tensor* c2 = module_forward((Module*)bb->layer2, x);
-    if (!c2)
-        return NULL;
-    Tensor* c3 = module_forward((Module*)bb->layer3, c2);
-    if (!c3)
-        return NULL;
-    Tensor* c4 = module_forward((Module*)bb->layer4, c3);
-    if (!c4)
-        return NULL;
-    Tensor* c5 = module_forward((Module*)bb->layer5, c4);
-    if (!c5)
-        return NULL;
-
-    Tensor* p5m = module_forward(fpn->lateral5, c5);
-    if (!p5m)
-        return NULL;
-    Tensor* p4m = zoo_fpn_topdown_add(fpn->lateral4, c4, p5m);
-    if (!p4m)
-        return NULL;
-    Tensor* p3m = zoo_fpn_topdown_add(fpn->lateral3, c3, p4m);
-    if (!p3m)
-        return NULL;
-    Tensor* levels[3] = {module_forward(fpn->smooth3, p3m), module_forward(fpn->smooth4, p4m),
-                         module_forward(fpn->smooth5, p5m)};
-
-    Tensor* flat[3];
-    int ns[3][3];
-    for (int l = 0; l < 3; l++) {
-        if (!levels[l])
-            return NULL;
-        Tensor* cls = module_forward(net->cls_subnet, levels[l]);
-        if (!cls || cls->ndim != 4 || !cls->shape)
-            return NULL;
-        ns[l][0]         = cls->shape[0];
-        ns[l][1]         = cls->shape[1];
-        ns[l][2]         = cls->shape[2] * cls->shape[3];
-        ReshapeParams rp = {ns[l], 3};
-        flat[l]          = uop_reshape(cls, &rp);
-        if (!flat[l])
+    Tensor* rows[RETINANET_LEVELS];
+    for (int l = 0; l < RETINANET_LEVELS; l++) {
+        Tensor* pair[2] = {head_level(net->cls_subnet, p[l], net->num_classes),
+                           head_level(net->box_subnet, p[l], 4)};
+        rows[l]         = pair[0] && pair[1] ? uop_cat(pair, 2, 2) : NULL;
+        if (!rows[l])
             return NULL;
     }
-    return uop_cat(flat, 3, 2);
+    return uop_cat(rows, RETINANET_LEVELS, 1);
 }
 
 /**
- * Free the RetinaNet backbone, FPN and classification/box subnets.
+ * Free the RetinaNet backbone, FPN, P6/P7 convs and class/box subnets.
  * @param module (Module*)
  * @return (void)
  */
 static void retinanet_free(Module* module) {
     RetinaNet* net = (RetinaNet*)module;
-    if (!net)
-        return;
-    if (net->backbone)
-        module_free(net->backbone);
-    if (net->fpn)
-        module_free(net->fpn);
-    if (net->cls_subnet)
-        module_free(net->cls_subnet);
-    if (net->box_subnet)
-        module_free(net->box_subnet);
+    module_free(net->backbone);
+    module_free(net->fpn);
+    module_free(net->p6);
+    module_free(net->p7);
+    module_free(net->cls_subnet);
+    module_free(net->box_subnet);
     cml_free(net);
 }
 
 /**
- * Build RetinaNet from @p cfg: ResNet-50 backbone, FPN neck, and shared cls/box subnets.
+ * Build RetinaNet from @p cfg: ResNet-50 body, FPN P3-P7 and shared class/box subnets.
  * @param cfg (const RetinaNetConfig*)
  * @param dtype (DType)
  * @param device (DeviceType)
@@ -308,64 +143,35 @@ Module* cml_zoo_retinanet_create(const RetinaNetConfig* cfg, DType dtype, Device
     if (c.fpn_channels <= 0)
         c.fpn_channels = 256;
 
-    RetinaNet* net = cml_malloc(sizeof(RetinaNet));
+    RetinaNet* net = cml_calloc(1, sizeof(RetinaNet));
     if (!net)
         return NULL;
-
     if (module_init((Module*)net, "RetinaNet", retinanet_forward, retinanet_free) != 0) {
         cml_free(net);
         return NULL;
     }
-
     net->num_classes = c.num_classes;
     net->num_anchors = c.num_anchors;
 
-    ResNet50Backbone* bb = cml_malloc(sizeof(ResNet50Backbone));
-    if (!bb) {
-        cml_free(net);
-        return NULL;
-    }
-    if (module_init((Module*)bb, "ResNet50Backbone", backbone_forward, backbone_free) != 0) {
-        cml_free(bb);
-        cml_free(net);
-        return NULL;
-    }
+    int fpn_in[3]   = {512, 1024, 2048};
+    int ch          = c.fpn_channels;
+    float cls_prior = -logf((1.0f - 0.01f) / 0.01f);
+    net->backbone   = zoo_resnet50_body(dtype, device);
+    net->fpn        = zoo_fpn_create(fpn_in, 3, 3, ch, dtype, device);
+    net->p6         = (Module*)nn_conv2d(2048, ch, 3, 2, 1, 1, true, dtype, device);
+    net->p7         = (Module*)nn_conv2d(ch, ch, 3, 2, 1, 1, true, dtype, device);
+    net->cls_subnet = create_subnet(ch, c.num_classes * c.num_anchors, cls_prior, dtype, device);
+    net->box_subnet = create_subnet(ch, 4 * c.num_anchors, 0.0f, dtype, device);
 
-    bb->backbone_stem = nn_sequential();
-    sequential_add(bb->backbone_stem, (Module*)nn_conv2d(3, 64, 7, 2, 3, 1, false, dtype, device));
-    sequential_add(bb->backbone_stem,
-                   (Module*)nn_batchnorm2d(64, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(bb->backbone_stem, (Module*)nn_relu(false));
-    sequential_add(bb->backbone_stem, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
-
-    bb->layer2 = (Sequential*)zoo_bottleneck_stage(3, 64, 64, 256, 1, dtype, device);
-    bb->layer3 = (Sequential*)zoo_bottleneck_stage(4, 256, 128, 512, 2, dtype, device);
-    bb->layer4 = (Sequential*)zoo_bottleneck_stage(6, 512, 256, 1024, 2, dtype, device);
-    bb->layer5 = (Sequential*)zoo_bottleneck_stage(3, 1024, 512, 2048, 2, dtype, device);
-    if (!bb->backbone_stem || !bb->layer2 || !bb->layer3 || !bb->layer4 || !bb->layer5) {
-        module_free((Module*)bb);
-        cml_free(net);
-        return NULL;
+    Module* parts[] = {net->backbone, net->fpn, net->p6, net->p7, net->cls_subnet, net->box_subnet};
+    const char* names[] = {"backbone",       "fpn", "fpn.p6", "fpn.p7", "classification_head",
+                           "regression_head"};
+    for (int i = 0; i < 6; i++) {
+        if (!parts[i] || module_adopt((Module*)net, parts[i], names[i]) != 0) {
+            module_free((Module*)net);
+            return NULL;
+        }
     }
-    module_adopt((Module*)bb, (Module*)bb->backbone_stem, "stem");
-    module_adopt((Module*)bb, (Module*)bb->layer2, "layer1");
-    module_adopt((Module*)bb, (Module*)bb->layer3, "layer2");
-    module_adopt((Module*)bb, (Module*)bb->layer4, "layer3");
-    module_adopt((Module*)bb, (Module*)bb->layer5, "layer4");
-
-    net->backbone = (Module*)bb;
-    net->fpn      = create_fpn(c.fpn_channels, dtype, device);
-    net->cls_subnet =
-        create_subnet(c.fpn_channels, 4, c.num_classes * c.num_anchors, dtype, device);
-    net->box_subnet = create_subnet(c.fpn_channels, 4, 4 * c.num_anchors, dtype, device);
-    if (!net->fpn || !net->cls_subnet || !net->box_subnet) {
-        module_free((Module*)net);
-        return NULL;
-    }
-    module_adopt((Module*)net, net->backbone, "backbone");
-    module_adopt((Module*)net, net->fpn, "fpn");
-    module_adopt((Module*)net, net->cls_subnet, "classification_head");
-    module_adopt((Module*)net, net->box_subnet, "regression_head");
 
     LOG_INFO("Created RetinaNet (%d classes, %d anchors, FPN %d)", c.num_classes, c.num_anchors,
              c.fpn_channels);

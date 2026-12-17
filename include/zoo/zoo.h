@@ -218,15 +218,46 @@ float zoo_residual_scale(int n_layer);
  */
 void zoo_scale_param(Parameter* param, float scale);
 
+#define ZOO_FPN_MAX_LEVELS 5
+
 /**
- * One FPN top-down step: the lateral 1x1 conv of this level's backbone feature
- * plus the coarser pyramid level, nearest-upsampled to this level's size.
- * @param lateral (Module*)
- * @param c (Tensor*)
- * @param p_coarser (Tensor*)
- * @return (Tensor*)
+ * ResNet-50 feature body (stem, layer1..layer4) without the pooling/classifier head.
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (Module*)
  */
-Tensor* zoo_fpn_topdown_add(Module* lateral, Tensor* c, Tensor* p_coarser);
+Module* zoo_resnet50_body(DType dtype, DeviceType device);
+
+/**
+ * Run a zoo_resnet50_body, writing C2..C5 (256/512/1024/2048 channels, strides 4..32) to c[0..3].
+ * @param body (Module*)
+ * @param input (Tensor*)
+ * @param c (Tensor**)
+ * @return (int)
+ */
+int zoo_resnet50_body_features(Module* body, Tensor* input, Tensor** c);
+
+/**
+ * torchvision-style FPN: 1x1 laterals "inner<l>" and 3x3 outputs "layer<l>", l = first_level + i.
+ * @param in_channels (const int*)
+ * @param num_levels (int)
+ * @param first_level (int)
+ * @param out_channels (int)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (Module*)
+ */
+Module* zoo_fpn_create(const int* in_channels, int num_levels, int first_level, int out_channels,
+                       DType dtype, DeviceType device);
+
+/**
+ * Top-down FPN pass over c[0..n-1] (finest first), writing the smoothed levels to p[0..n-1].
+ * @param fpn (Module*)
+ * @param c (Tensor**)
+ * @param p (Tensor**)
+ * @return (int)
+ */
+int zoo_fpn_features(Module* fpn, Tensor** c, Tensor** p);
 
 Module* cml_zoo_create(CMLZooModel model, const CMLZooConfig* config);
 

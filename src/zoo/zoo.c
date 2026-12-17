@@ -22,6 +22,7 @@
 #include "core/dynlib.h"
 #include "tensor/tensor_views.h"
 #include "datasets/datasets.h"
+#include "alloc/cml_allocator.h"
 
 static const char* g_weights_base_url = "https://weights.cml-lib.org/v1";
 static char g_weights_dir[512]        = "";
@@ -1229,7 +1230,7 @@ void zoo_scale_param(Parameter* param, float scale) {
  * @param p_coarser (Tensor*)
  * @return (Tensor*)
  */
-Tensor* zoo_fpn_topdown_add(Module* lateral, Tensor* c, Tensor* p_coarser) {
+static Tensor* zoo_fpn_topdown_add(Module* lateral, Tensor* c, Tensor* p_coarser) {
     Tensor* lat = module_forward(lateral, c);
     if (!lat)
         return NULL;
@@ -1238,4 +1239,188 @@ Tensor* zoo_fpn_topdown_add(Module* lateral, Tensor* c, Tensor* p_coarser) {
     if (!up)
         return NULL;
     return uop_add(lat, up);
+}
+
+typedef struct {
+    Module base;
+    Module* stage[5];
+} ZooResNetBody;
+
+/**
+ * Run the ResNet-50 body and return C5.
+ * @param module (Module*)
+ * @param input (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* resnet_body_forward(Module* module, Tensor* input) {
+    Tensor* c[4];
+    return zoo_resnet50_body_features(module, input, c) == 0 ? c[3] : NULL;
+}
+
+/**
+ * Free the ResNet-50 body stem and stages.
+ * @param module (Module*)
+ * @return (void)
+ */
+static void resnet_body_free(Module* module) {
+    ZooResNetBody* body = (ZooResNetBody*)module;
+    for (int i = 0; i < 5; i++)
+        module_free(body->stage[i]);
+    cml_free(body);
+}
+
+/**
+ * ResNet-50 feature body (7x7 stem + maxpool, bottleneck stages 3,4,6,3) without pool/fc.
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (Module*)
+ */
+Module* zoo_resnet50_body(DType dtype, DeviceType device) {
+    ZooResNetBody* body = cml_calloc(1, sizeof(ZooResNetBody));
+    if (!body)
+        return NULL;
+    if (module_init((Module*)body, "ResNet50Body", resnet_body_forward, resnet_body_free) != 0) {
+        cml_free(body);
+        return NULL;
+    }
+    Sequential* stem = nn_sequential();
+    body->stage[0]   = (Module*)stem;
+    if (stem) {
+        sequential_add(stem, (Module*)nn_conv2d(3, 64, 7, 2, 3, 1, false, dtype, device));
+        sequential_add(stem, (Module*)nn_batchnorm2d(64, 1e-5f, 0.1f, true, true, dtype, device));
+        sequential_add(stem, (Module*)nn_relu(false));
+        sequential_add(stem, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
+    }
+    body->stage[1]       = zoo_bottleneck_stage(3, 64, 64, 256, 1, dtype, device);
+    body->stage[2]       = zoo_bottleneck_stage(4, 256, 128, 512, 2, dtype, device);
+    body->stage[3]       = zoo_bottleneck_stage(6, 512, 256, 1024, 2, dtype, device);
+    body->stage[4]       = zoo_bottleneck_stage(3, 1024, 512, 2048, 2, dtype, device);
+    const char* names[5] = {"stem", "layer1", "layer2", "layer3", "layer4"};
+    for (int i = 0; i < 5; i++) {
+        if (!body->stage[i] || module_adopt((Module*)body, body->stage[i], names[i]) != 0) {
+            module_free((Module*)body);
+            return NULL;
+        }
+    }
+    return (Module*)body;
+}
+
+/**
+ * Run a zoo_resnet50_body and write C2..C5 (strides 4, 8, 16, 32) to @p c[0..3].
+ * @param body (Module*)
+ * @param input (Tensor*)
+ * @param c (Tensor**)
+ * @return (int)
+ */
+int zoo_resnet50_body_features(Module* body, Tensor* input, Tensor** c) {
+    if (!body || !input || !c)
+        return -1;
+    ZooResNetBody* b = (ZooResNetBody*)body;
+    Tensor* x        = module_forward(b->stage[0], input);
+    for (int i = 0; i < 4; i++) {
+        x    = x ? module_forward(b->stage[i + 1], x) : NULL;
+        c[i] = x;
+    }
+    return x ? 0 : -1;
+}
+
+typedef struct {
+    Module base;
+    int num_levels;
+    Module* inner[ZOO_FPN_MAX_LEVELS];
+    Module* layer[ZOO_FPN_MAX_LEVELS];
+} ZooFPN;
+
+/**
+ * Single-input FPN forward: the coarsest level's lateral and output convs.
+ * @param module (Module*)
+ * @param input (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* fpn_forward(Module* module, Tensor* input) {
+    ZooFPN* fpn = (ZooFPN*)module;
+    int top     = fpn->num_levels - 1;
+    Tensor* lat = module_forward(fpn->inner[top], input);
+    return lat ? module_forward(fpn->layer[top], lat) : NULL;
+}
+
+/**
+ * Free the FPN lateral and output convolutions.
+ * @param module (Module*)
+ * @return (void)
+ */
+static void fpn_free(Module* module) {
+    ZooFPN* fpn = (ZooFPN*)module;
+    for (int i = 0; i < fpn->num_levels; i++) {
+        module_free(fpn->inner[i]);
+        module_free(fpn->layer[i]);
+    }
+    cml_free(fpn);
+}
+
+/**
+ * torchvision-style FPN over @p num_levels inputs: 1x1 laterals "inner<l>" and 3x3 outputs
+ * "layer<l>", l = first_level + i.
+ * @param in_channels (const int*)
+ * @param num_levels (int)
+ * @param first_level (int)
+ * @param out_channels (int)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (Module*)
+ */
+Module* zoo_fpn_create(const int* in_channels, int num_levels, int first_level, int out_channels,
+                       DType dtype, DeviceType device) {
+    if (!in_channels || num_levels <= 0 || num_levels > ZOO_FPN_MAX_LEVELS || out_channels <= 0)
+        return NULL;
+    ZooFPN* fpn = cml_calloc(1, sizeof(ZooFPN));
+    if (!fpn)
+        return NULL;
+    if (module_init((Module*)fpn, "FPN", fpn_forward, fpn_free) != 0) {
+        cml_free(fpn);
+        return NULL;
+    }
+    fpn->num_levels = num_levels;
+    for (int i = 0; i < num_levels; i++) {
+        char inner_name[16], layer_name[16];
+        snprintf(inner_name, sizeof(inner_name), "inner%d", first_level + i);
+        snprintf(layer_name, sizeof(layer_name), "layer%d", first_level + i);
+        fpn->inner[i] =
+            (Module*)nn_conv2d(in_channels[i], out_channels, 1, 1, 0, 1, true, dtype, device);
+        fpn->layer[i] =
+            (Module*)nn_conv2d(out_channels, out_channels, 3, 1, 1, 1, true, dtype, device);
+        if (!fpn->inner[i] || !fpn->layer[i] ||
+            module_adopt((Module*)fpn, fpn->inner[i], inner_name) != 0 ||
+            module_adopt((Module*)fpn, fpn->layer[i], layer_name) != 0) {
+            module_free((Module*)fpn);
+            return NULL;
+        }
+    }
+    return (Module*)fpn;
+}
+
+/**
+ * Top-down FPN pass: @p c[0..n-1] (finest first) to smoothed outputs @p p[0..n-1].
+ * @param fpn (Module*)
+ * @param c (Tensor**)
+ * @param p (Tensor**)
+ * @return (int)
+ */
+int zoo_fpn_features(Module* fpn, Tensor** c, Tensor** p) {
+    if (!fpn || !c || !p)
+        return -1;
+    ZooFPN* f = (ZooFPN*)fpn;
+    int top   = f->num_levels - 1;
+    for (int i = 0; i <= top; i++)
+        p[i] = NULL;
+    Tensor* merged = module_forward(f->inner[top], c[top]);
+    p[top]         = merged ? module_forward(f->layer[top], merged) : NULL;
+    for (int i = top - 1; i >= 0 && merged; i--) {
+        merged = zoo_fpn_topdown_add(f->inner[i], c[i], merged);
+        p[i]   = merged ? module_forward(f->layer[i], merged) : NULL;
+    }
+    for (int i = 0; i <= top; i++)
+        if (!p[i])
+            return -1;
+    return 0;
 }
