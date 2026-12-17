@@ -29,7 +29,8 @@ MaskRCNNConfig cml_zoo_mask_rcnn_default_config(void) {
                           .rpn_nms_thresh      = 0.7f,
                           .box_score_thresh    = 0.05f,
                           .box_nms_thresh      = 0.5f,
-                          .detections_per_img  = 100};
+                          .detections_per_img  = 100,
+                          .aligned             = false};
     return cfg;
 }
 
@@ -212,72 +213,6 @@ static int rpn_proposals(const MaskRCNN* net, Tensor** obj, Tensor** del, int b,
 }
 
 /**
- * MultiScaleRoIAlign over P2-P5: each box (image @p b) is pooled from level
- * floor(4 + log2(sqrt(area) / 224) + 1e-6) clamped to the available levels.
- * @param feats (Tensor**)
- * @param img_h (int)
- * @param boxes (const float*)
- * @param n (int)
- * @param b (int)
- * @param size (int)
- * @return (Tensor*)
- */
-static Tensor* multiscale_roi_align(Tensor** feats, int img_h, const float* boxes, int n, int b,
-                                    int size) {
-    float scale[ROI_LEVELS];
-    for (int l = 0; l < ROI_LEVELS; l++)
-        scale[l] = exp2f(rintf(log2f((float)feats[l]->shape[2] / (float)img_h)));
-    float k_min = -log2f(scale[0]), k_max = -log2f(scale[ROI_LEVELS - 1]);
-    int C = feats[0]->shape[1], shape[4] = {n, C, size, size};
-    size_t per_roi = (size_t)C * size * size;
-    Tensor* out    = tensor_create(DTYPE_FLOAT32, DEVICE_CPU, 4, shape, false);
-    float* od      = out ? (float*)tensor_data_ptr(out) : NULL;
-    float* rois    = cml_malloc((size_t)n * 5 * sizeof(float));
-    int* which     = cml_malloc((size_t)n * sizeof(int));
-    int* level     = cml_malloc((size_t)n * sizeof(int));
-    int ok         = od && rois && which && level;
-    for (int i = 0; ok && i < n; i++) {
-        const float* bx = boxes + (size_t)i * 4;
-        float s         = sqrtf((bx[2] - bx[0]) * (bx[3] - bx[1]));
-        float k         = floorf(4.0f + log2f(s / 224.0f) + 1e-6f);
-        level[i]        = (int)(fminf(fmaxf(k, k_min), k_max) - k_min);
-    }
-    for (int l = 0; ok && l < ROI_LEVELS; l++) {
-        int m = 0;
-        for (int i = 0; i < n; i++) {
-            if (level[i] != l)
-                continue;
-            float* r = rois + (size_t)m * 5;
-            r[0]     = (float)b;
-            memcpy(r + 1, boxes + (size_t)i * 4, 4 * sizeof(float));
-            which[m++] = i;
-        }
-        if (m == 0)
-            continue;
-        int rshape[2]   = {m, 5};
-        TensorConfig tc = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        Tensor* rt      = tensor_from_data(rois, rshape, 2, &tc);
-        Tensor* pooled  = rt ? cml_roi_align(feats[l], rt, size, size, scale[l], 2, true) : NULL;
-        const float* pd = pooled ? (const float*)tensor_data_ptr(pooled) : NULL;
-        ok              = pd != NULL;
-        for (int j = 0; ok && j < m; j++)
-            memcpy(od + (size_t)which[j] * per_roi, pd + (size_t)j * per_roi,
-                   per_roi * sizeof(float));
-        tensor_free(pooled);
-        tensor_free(rt);
-    }
-    cml_free(rois);
-    cml_free(which);
-    cml_free(level);
-    if (!ok) {
-        tensor_free(out);
-        return NULL;
-    }
-    return out;
-}
-
-/**
  * Box head + postprocess for one image: class softmax, per-class (10, 10, 5, 5) decoding,
  * clipping, score > thresh, small-box removal, per-class NMS and the top detections.
  * @param net (const MaskRCNN*)
@@ -298,7 +233,8 @@ static int box_head(const MaskRCNN* net, Tensor** feats, const float* props, int
     const MaskRCNNConfig* c = &net->cfg;
     int NC                  = c->num_classes;
     int R                   = c->roi_output_size;
-    Tensor* pooled          = multiscale_roi_align(feats, img_h, props, P, b, R);
+    Tensor* pooled =
+        cml_multiscale_roi_align(feats, ROI_LEVELS, img_h, props, P, b, R, 2, c->aligned);
     if (!pooled)
         return -1;
     int flat[2]    = {P, feats[0]->shape[1] * R * R};
@@ -381,7 +317,8 @@ static int box_head(const MaskRCNN* net, Tensor** feats, const float* props, int
  */
 static int mask_head(const MaskRCNN* net, Tensor** feats, const float* boxes, const float* labels,
                      int D, int b, int img_h, FloatBuf* masks) {
-    Tensor* pooled = multiscale_roi_align(feats, img_h, boxes, D, b, net->cfg.mask_output_size);
+    Tensor* pooled = cml_multiscale_roi_align(feats, ROI_LEVELS, img_h, boxes, D, b,
+                                              net->cfg.mask_output_size, 2, net->cfg.aligned);
     if (!pooled)
         return -1;
     Tensor* x = module_forward(net->mask_fcn, pooled);
@@ -441,6 +378,37 @@ void cml_zoo_mask_rcnn_detections_free(MaskRCNNDetections* dets) {
 }
 
 /**
+ * Backbone + FPN levels P2-P6 and the RPN head outputs per level (see mask_rcnn.h).
+ * @param model (Module*)
+ * @param images (Tensor*)
+ * @param feats (Tensor**)
+ * @param objectness (Tensor**)
+ * @param deltas (Tensor**)
+ * @return (int)
+ */
+int cml_zoo_mask_rcnn_features(Module* model, Tensor* images, Tensor** feats, Tensor** objectness,
+                               Tensor** deltas) {
+    MaskRCNN* net = (MaskRCNN*)model;
+    if (!net || net->base.forward != mask_rcnn_forward || !images || images->ndim != 4 || !feats ||
+        !objectness || !deltas)
+        return -1;
+    Tensor* c[4];
+    if (zoo_resnet50_body_features(net->backbone, images, c) != 0 ||
+        zoo_fpn_features(net->fpn, c, feats) != 0)
+        return -1;
+    feats[4] = module_forward(net->pool, feats[3]);
+    for (int l = 0; l < RPN_LEVELS; l++) {
+        Tensor* t     = feats[l] ? module_forward(net->rpn_conv, feats[l]) : NULL;
+        t             = t ? uop_relu(t) : NULL;
+        objectness[l] = t ? module_forward(net->rpn_cls, t) : NULL;
+        deltas[l]     = t ? module_forward(net->rpn_bbox, t) : NULL;
+        if (!objectness[l] || !deltas[l])
+            return -1;
+    }
+    return 0;
+}
+
+/**
  * Eval-mode Mask R-CNN inference (see mask_rcnn.h for the output layout).
  * @param model (Module*)
  * @param images (Tensor*)
@@ -460,19 +428,9 @@ int cml_zoo_mask_rcnn_detect(Module* model, Tensor* images, MaskRCNNDetections* 
         return -1;
     }
     int B = images->shape[0], H = images->shape[2], W = images->shape[3];
-    Tensor *c[4], *feats[RPN_LEVELS], *obj[RPN_LEVELS], *del[RPN_LEVELS];
-    if (zoo_resnet50_body_features(net->backbone, images, c) != 0 ||
-        zoo_fpn_features(net->fpn, c, feats) != 0)
+    Tensor *feats[RPN_LEVELS], *obj[RPN_LEVELS], *del[RPN_LEVELS];
+    if (cml_zoo_mask_rcnn_features(model, images, feats, obj, del) != 0)
         return -1;
-    feats[4] = module_forward(net->pool, feats[3]);
-    for (int l = 0; l < RPN_LEVELS; l++) {
-        Tensor* t = feats[l] ? module_forward(net->rpn_conv, feats[l]) : NULL;
-        t         = t ? uop_relu(t) : NULL;
-        obj[l]    = t ? module_forward(net->rpn_cls, t) : NULL;
-        del[l]    = t ? module_forward(net->rpn_bbox, t) : NULL;
-        if (!obj[l] || !del[l])
-            return -1;
-    }
     Tensor* held[ROI_LEVELS + 2 * RPN_LEVELS];
     int nh = 0;
     for (int l = 0; l < ROI_LEVELS; l++)

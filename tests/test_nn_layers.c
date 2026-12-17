@@ -188,6 +188,44 @@ static int test_embedding(void) {
     return 1;
 }
 
+/**
+ * Like torch.nn.Embedding, the padding_idx row is returned as stored (here a loaded nonzero row)
+ * but receives no gradient.
+ * @return (int)
+ */
+static int test_embedding_padding_row(void) {
+    Embedding* layer = nn_embedding(4, 3, 0, DTYPE_FLOAT32, DEVICE_CPU);
+    float* w         = layer ? (float*)tensor_data_ptr(layer->weight->tensor) : NULL;
+    if (!w)
+        return 0;
+    for (int i = 0; i < 12; i++)
+        w[i] = (float)(i + 1);
+    module_set_training((Module*)layer, true);
+    float idx[3]     = {0.0f, 2.0f, 0.0f};
+    int shape[1]     = {3};
+    TensorConfig cfg = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* ids         = tensor_from_data(idx, shape, 1, &cfg);
+    Tensor* out         = ids ? module_forward((Module*)layer, ids) : NULL;
+    int ok              = out && tensor_ensure_executed(out) == 0;
+    const float want[9] = {1, 2, 3, 7, 8, 9, 1, 2, 3};
+    const float* o      = ok ? (const float*)tensor_data_ptr(out) : NULL;
+    for (int i = 0; o && i < 9; i++)
+        ok = ok && o[i] == want[i];
+    if (ok) {
+        cml_backward(out, NULL, false, false);
+        Tensor* g       = layer->weight->tensor->grad;
+        const float* gd = g ? (const float*)tensor_data_ptr(g) : NULL;
+        ok              = gd != NULL;
+        for (int i = 0; gd && i < 12; i++)
+            ok = ok && gd[i] == (i >= 6 && i < 9 ? 1.0f : 0.0f);
+    }
+    tensor_free(ids);
+    module_free((Module*)layer);
+    cml_reset_ir_context();
+    return ok;
+}
+
 static int test_rnn_cell(void) {
     RNNCell* cell = cml_nn_rnn_cell(32, 64, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!cell)
@@ -333,6 +371,7 @@ int main(void) {
 
     printf("\nEmbedding:\n");
     TEST(embedding);
+    TEST(embedding_padding_row);
 
     printf("\nRNN Cells:\n");
     TEST(rnn_cell);

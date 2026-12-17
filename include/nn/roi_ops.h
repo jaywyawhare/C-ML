@@ -26,6 +26,25 @@ Tensor* cml_roi_align(Tensor* input, Tensor* rois, int out_h, int out_w, float s
                       int sampling_ratio, bool aligned);
 
 /**
+ * torchvision MultiScaleRoIAlign for the boxes of one image: level scales are
+ * 2^round(log2(feature_h / img_h)), and each box is pooled from level
+ * floor(4 + log2(sqrt(area) / 224) + 1e-6) clamped to the available levels (LevelMapper).
+ * @param feats (Tensor**) [num_levels] feature maps [N, C, H_l, W_l], finest first
+ * @param num_levels (int)
+ * @param img_h (int) height of the image the boxes refer to
+ * @param boxes (const float*) [n, 4] (x1, y1, x2, y2) in image coordinates
+ * @param n (int)
+ * @param batch_index (int) image index inside each feature map
+ * @param out_size (int)
+ * @param sampling_ratio (int)
+ * @param aligned (bool) torchvision's MultiScaleRoIAlign uses false
+ * @return (Tensor*) caller-owned eager [n, C, out_size, out_size], NULL on error
+ */
+Tensor* cml_multiscale_roi_align(Tensor** feats, int num_levels, int img_h, const float* boxes,
+                                 int n, int batch_index, int out_size, int sampling_ratio,
+                                 bool aligned);
+
+/**
  * Greedy (batched) non-maximum suppression with torchvision semantics: boxes (x1, y1, x2, y2),
  * IoU = inter / (area_a + area_b - inter), a box is dropped when its IoU with a kept box of the
  * same category exceeds iou_threshold. Equal scores keep the lower index first.

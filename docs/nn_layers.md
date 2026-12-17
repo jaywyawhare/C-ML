@@ -1195,6 +1195,8 @@ Tensor* resized = f_interpolate(input, out_size, 2, UPSAMPLE_BICUBIC, true);
 
 **Note:** `align_corners` only applies to bilinear and bicubic modes. When `true`, the corner pixels of input and output are exactly aligned, which can produce different results at boundaries.
 
+Resizing follows `torch.nn.functional.interpolate` index and weight rules and is built from lazy, differentiable gathers and weighted sums (integer nearest upscales are a reshape/expand), so gradients flow to the input in every mode. 5D `[N, C, D, H, W]` input (nearest only) takes a 3-element `output_size`.
+
 
 ## Complete Example
 

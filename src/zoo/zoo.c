@@ -15,6 +15,7 @@
 #include "nn/layers.h"
 #include "nn/model_io.h"
 #include "core/logging.h"
+#include "core/config.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -91,14 +92,15 @@ const char* cml_zoo_model_name(CMLZooModel model) {
 }
 
 /**
- * Return the cached weights directory ($HOME/.cml/weights), initializing it on first call.
+ * Return the cached weights directory ($HOME/.cml/weights, or under cml_temp_dir() when HOME is
+ * unset), initializing it on first call.
  * @return (const char*)
  */
 const char* cml_zoo_get_weights_dir(void) {
     if (g_weights_dir[0] == '\0') {
         const char* home = getenv("HOME");
-        if (!home)
-            home = "/tmp";
+        if (!home || !home[0])
+            home = cml_temp_dir();
         snprintf(g_weights_dir, sizeof(g_weights_dir), "%s/.cml/weights", home);
     }
     return g_weights_dir;
@@ -1121,6 +1123,26 @@ static Module* zoo_quick_gelu(void) {
 ZooPreNormBlock* zoo_prenorm_block(const char* name, int dim, int n_head, int mlp_dim,
                                    float norm_eps, bool quick_gelu, DType dtype,
                                    DeviceType device) {
+    return zoo_prenorm_block_ex(name, dim, n_head, mlp_dim, norm_eps, quick_gelu, true, dtype,
+                                device);
+}
+
+/**
+ * As zoo_prenorm_block; with key_bias false the attention's key projection has no bias.
+ * @param name (const char*)
+ * @param dim (int)
+ * @param n_head (int)
+ * @param mlp_dim (int)
+ * @param norm_eps (float)
+ * @param quick_gelu (bool)
+ * @param key_bias (bool)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (ZooPreNormBlock*)
+ */
+ZooPreNormBlock* zoo_prenorm_block_ex(const char* name, int dim, int n_head, int mlp_dim,
+                                      float norm_eps, bool quick_gelu, bool key_bias, DType dtype,
+                                      DeviceType device) {
     ZooPreNormBlock* block = cml_malloc(sizeof(ZooPreNormBlock));
     if (!block)
         return NULL;
@@ -1132,7 +1154,7 @@ ZooPreNormBlock* zoo_prenorm_block(const char* name, int dim, int n_head, int ml
 
     block->causal = false;
     block->norm1  = nn_layernorm(dim, norm_eps, true, dtype, device);
-    block->attn   = nn_multihead_attention(dim, n_head, 0.0f, dtype, device);
+    block->attn   = nn_multihead_attention_ex(dim, n_head, 0.0f, key_bias, dtype, device);
     block->norm2  = nn_layernorm(dim, norm_eps, true, dtype, device);
 
     block->mlp = nn_sequential();

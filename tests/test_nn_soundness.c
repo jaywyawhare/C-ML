@@ -117,11 +117,11 @@ static int test_mha_causal_flag_non_flash(void) {
 }
 
 /**
- * Eager host-loop resizes must refuse a grad-tracking input instead of silently detaching it,
- * and keep working under no_grad.
+ * Bilinear resize of a grad-tracking input stays on the graph: the result is exact and the
+ * input gradient of sum(y) totals the output size (each output's weights sum to one).
  * @return (int)
  */
-static int test_bilinear_refuses_grad_input(void) {
+static int test_bilinear_tracks_grad_input(void) {
     int shape[]    = {1, 1, 3, 3};
     int out_size[] = {5, 5};
     Tensor* x      = tensor_ones(shape, 4, &cpu_f32);
@@ -129,11 +129,19 @@ static int test_bilinear_refuses_grad_input(void) {
         return 0;
     tensor_set_requires_grad(x, true);
 
-    int ok = f_interpolate(x, out_size, 2, UPSAMPLE_BILINEAR, false) == NULL;
-    autograd_no_grad_enter();
-    ok = ok && all_close(f_interpolate(x, out_size, 2, UPSAMPLE_BILINEAR, false), 1.0f);
-    autograd_no_grad_exit();
+    Tensor* y    = f_interpolate(x, out_size, 2, UPSAMPLE_BILINEAR, false);
+    int ok       = y && all_close(y, 1.0f);
+    Tensor* loss = ok ? tensor_sum(y, -1, false) : NULL;
+    ok           = loss && tensor_ensure_executed(loss) == 0;
+    if (ok)
+        cml_backward(loss, NULL, false, false);
+    ok          = ok && x->grad && tensor_ensure_executed(x->grad) == 0;
+    float total = 0.0f;
+    for (size_t i = 0; ok && i < x->grad->numel; i++)
+        total += ((const float*)tensor_data_ptr(x->grad))[i];
+    ok = ok && fabsf(total - 25.0f) < 1e-4f;
 
+    tensor_free(x);
     cml_reset_ir_context();
     return ok;
 }
@@ -210,7 +218,7 @@ int main(void) {
 
     TEST(sequential_sees_weight_updates);
     TEST(mha_causal_flag_non_flash);
-    TEST(bilinear_refuses_grad_input);
+    TEST(bilinear_tracks_grad_input);
     TEST(batchnorm_stats_once);
     TEST(batchnorm_eval_after_train);
 

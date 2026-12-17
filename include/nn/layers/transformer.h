@@ -35,6 +35,8 @@ typedef struct MultiHeadAttention {
 
 MultiHeadAttention* nn_multihead_attention(int embed_dim, int num_heads, float dropout, DType dtype,
                                            DeviceType device);
+MultiHeadAttention* nn_multihead_attention_ex(int embed_dim, int num_heads, float dropout,
+                                              bool key_bias, DType dtype, DeviceType device);
 Tensor* multihead_attention_forward(MultiHeadAttention* mha, Tensor* query, Tensor* key,
                                     Tensor* value, Tensor* mask);
 /**

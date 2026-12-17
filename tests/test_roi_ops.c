@@ -135,6 +135,32 @@ static int test_anchor_grid_torchvision(void) {
     return n == 6 && close_to(out, want, 24, 0.0f);
 }
 
+/**
+ * MultiScaleRoIAlign level mapping on constant planes (level l holds l + 1, image 128):
+ * a 16 px box maps below k_min to P2 (scale 1/4), a 120 px box to level 3 (scale 1/8).
+ * @return (int)
+ */
+static int test_multiscale_roi_align_levels(void) {
+    float p2[32 * 32], p3[16 * 16];
+    for (int i = 0; i < 32 * 32; i++)
+        p2[i] = 1.0f;
+    for (int i = 0; i < 16 * 16; i++)
+        p3[i] = 2.0f;
+    int s2[4] = {1, 1, 32, 32}, s3[4] = {1, 1, 16, 16};
+    Tensor* feats[2]     = {tensor_from_data(p2, s2, 4, &cpu), tensor_from_data(p3, s3, 4, &cpu)};
+    const float boxes[8] = {0, 0, 16, 16, 0, 0, 120, 120};
+    Tensor* o            = feats[0] && feats[1]
+                               ? cml_multiscale_roi_align(feats, 2, 128, boxes, 2, 0, 2, 2, false)
+                               : NULL;
+    const float want[8]  = {1, 1, 1, 1, 2, 2, 2, 2};
+    int ok =
+        o && o->shape[0] == 2 && o->shape[1] == 1 && close_to(tensor_data_ptr(o), want, 8, 1e-6f);
+    tensor_free(o);
+    tensor_free(feats[0]);
+    tensor_free(feats[1]);
+    return ok;
+}
+
 int main(void) {
     cml_init();
     printf("=== RoI ops ===\n");
@@ -147,6 +173,7 @@ int main(void) {
     TEST(nms_threshold_is_strict_and_ties_stable);
     TEST(box_decode_reference);
     TEST(anchor_grid_torchvision);
+    TEST(multiscale_roi_align_levels);
     cml_cleanup();
     return TEST_SUMMARY();
 }

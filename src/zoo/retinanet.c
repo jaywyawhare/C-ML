@@ -82,7 +82,7 @@ static Tensor* head_level(Module* subnet, Tensor* feature, int per_anchor) {
 }
 
 /**
- * Forward: ResNet-50 C3-C5, FPN P3-P5, P6 = conv(C5), P7 = conv(relu(P6)), then the shared class
+ * Forward: ResNet-50 C3-C5, FPN P3-P5, P6 = conv(P5), P7 = conv(relu(P6)), then the shared class
  * and box subnets on all five levels -> [B, sum_l H_l*W_l*A, K + 4] (see retinanet.h).
  * @param module (Module*)
  * @param input (Tensor*)
@@ -95,7 +95,7 @@ static Tensor* retinanet_forward(Module* module, Tensor* input) {
     if (zoo_resnet50_body_features(net->backbone, input, c) != 0 ||
         zoo_fpn_features(net->fpn, c + 1, p) != 0)
         return NULL;
-    p[3] = module_forward(net->p6, c[3]);
+    p[3] = module_forward(net->p6, p[2]);
     p[4] = p[3] ? module_forward(net->p7, uop_relu(p[3])) : NULL;
     if (!p[4])
         return NULL;
@@ -158,7 +158,7 @@ Module* cml_zoo_retinanet_create(const RetinaNetConfig* cfg, DType dtype, Device
     float cls_prior = -logf((1.0f - 0.01f) / 0.01f);
     net->backbone   = zoo_resnet50_body(dtype, device);
     net->fpn        = zoo_fpn_create(fpn_in, 3, 3, ch, dtype, device);
-    net->p6         = (Module*)nn_conv2d(2048, ch, 3, 2, 1, 1, true, dtype, device);
+    net->p6         = (Module*)nn_conv2d(ch, ch, 3, 2, 1, 1, true, dtype, device);
     net->p7         = (Module*)nn_conv2d(ch, ch, 3, 2, 1, 1, true, dtype, device);
     net->cls_subnet = create_subnet(ch, c.num_classes * c.num_anchors, cls_prior, dtype, device);
     net->box_subnet = create_subnet(ch, 4 * c.num_anchors, 0.0f, dtype, device);

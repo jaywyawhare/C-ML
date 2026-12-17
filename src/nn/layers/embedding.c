@@ -3,6 +3,8 @@
 #include "nn.h"
 #include "tensor/tensor.h"
 #include "ops/uops.h"
+#include "tensor/tensor_views.h"
+#include "autograd/autograd.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include <math.h>
@@ -11,7 +13,7 @@
 
 /**
  * torch.nn.Embedding forward: gather rows of the weight table by integer indices, appending an
- * embedding_dim axis to the input shape. Rows at padding_idx are zeroed. NULL on empty input.
+ * embedding_dim axis to the input shape. padding_idx rows keep their value but get no gradient.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -59,11 +61,17 @@ static Tensor* embedding_forward(Module* module, Tensor* input) {
         if (!mask_e)
             return NULL;
 
-        Tensor* z = tensor_zeros(exp_s, 2, &cfg);
-        if (!z)
+        Tensor* row = tensor_narrow(emb->weight->tensor, 0, emb->padding_idx, 1);
+        Tensor* pad = row ? tensor_detach(row) : NULL;
+        if (!pad)
+            return NULL;
+        ExpandParams rp = {.new_shape = exp_s, .new_ndim = 2};
+        Tensor* pad_e   = uop_expand(pad, &rp);
+        tensor_free(pad);
+        if (!pad_e)
             return NULL;
 
-        WhereParams wp = {.cond = mask_e, .a = z, .b = gathered};
+        WhereParams wp = {.cond = mask_e, .a = pad_e, .b = gathered};
         out_body       = uop_where(&wp);
         if (!out_body)
             return NULL;

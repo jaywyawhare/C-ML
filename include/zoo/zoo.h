@@ -175,6 +175,23 @@ ZooPreNormBlock* zoo_prenorm_block(const char* name, int dim, int n_head, int ml
                                    float norm_eps, bool quick_gelu, DType dtype, DeviceType device);
 
 /**
+ * As zoo_prenorm_block; with key_bias false the attention's key projection has no bias (Whisper).
+ * @param name (const char*)
+ * @param dim (int)
+ * @param n_head (int)
+ * @param mlp_dim (int)
+ * @param norm_eps (float)
+ * @param quick_gelu (bool)
+ * @param key_bias (bool)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (ZooPreNormBlock*)
+ */
+ZooPreNormBlock* zoo_prenorm_block_ex(const char* name, int dim, int n_head, int mlp_dim,
+                                      float norm_eps, bool quick_gelu, bool key_bias, DType dtype,
+                                      DeviceType device);
+
+/**
  * [1, seq] float32 CPU index tensor 0..seq-1 (offset by @p start) for position embeddings.
  * @param start (int)
  * @param seq (int)

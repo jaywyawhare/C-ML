@@ -314,6 +314,33 @@ static int test_whisper_tiny(void) {
     return 1;
 }
 
+/**
+ * Whisper's attentions match OpenAI/HF: q/v/out projections have biases, k_proj has none.
+ * @return (int)
+ */
+static int test_whisper_key_projection_unbiased(void) {
+    WhisperConfig cfg = whisper_tiny_config();
+    cfg.n_vocab       = 64;
+    Module* m         = cml_zoo_whisper(&cfg);
+    if (!m)
+        return 0;
+    const char* attns[3] = {"encoder.blocks.0.WhisperEncoderBlock.attn",
+                            "decoder.blocks.0.WhisperDecoderBlock.attn",
+                            "decoder.blocks.0.WhisperDecoderBlock.cross_attn"};
+    int ok               = 1;
+    char name[128];
+    for (int i = 0; i < 3; i++) {
+        snprintf(name, sizeof(name), "%s.W_k", attns[i]);
+        ok = ok && module_get_parameter(m, name);
+        snprintf(name, sizeof(name), "%s.b_q", attns[i]);
+        ok = ok && module_get_parameter(m, name);
+        snprintf(name, sizeof(name), "%s.b_k", attns[i]);
+        ok = ok && !module_get_parameter(m, name);
+    }
+    module_free(m);
+    return ok;
+}
+
 static int test_whisper_configs(void) {
     WhisperConfig tiny   = whisper_tiny_config();
     WhisperConfig medium = whisper_medium_config();
@@ -1073,6 +1100,7 @@ int main(void) {
 
     TEST(whisper_tiny);
     TEST(whisper_configs);
+    TEST(whisper_key_projection_unbiased);
 
     TEST(yolov8n);
     TEST(yolov8_configs);

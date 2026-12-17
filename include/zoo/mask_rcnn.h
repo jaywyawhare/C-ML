@@ -3,6 +3,7 @@
 
 #include "nn.h"
 #include "tensor/tensor.h"
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +22,7 @@ typedef struct {
     float box_score_thresh;
     float box_nms_thresh;
     int detections_per_img;
+    bool aligned;
 } MaskRCNNConfig;
 
 typedef struct {
@@ -35,7 +37,8 @@ typedef struct {
 /**
  * Default Mask R-CNN config (torchvision eval settings): 81 classes incl. background, 3 anchors
  * (ratios 0.5/1/2, sizes 32..512 on P2..P6), 256 FPN channels, 7x7 box RoIs, 14x14 mask RoIs,
- * 1024-wide box head, RPN top-1000 per level / 1000 after NMS 0.7, score > 0.05, NMS 0.5, 100 dets.
+ * 1024-wide box head, RPN top-1000 per level / 1000 after NMS 0.7, score > 0.05, NMS 0.5, 100 dets,
+ * RoIAlign aligned = false (torchvision's MultiScaleRoIAlign; set true for half-pixel alignment).
  * @return (MaskRCNNConfig)
  */
 MaskRCNNConfig cml_zoo_mask_rcnn_default_config(void);
@@ -61,7 +64,7 @@ Module* cml_zoo_mask_rcnn_create(const MaskRCNNConfig* cfg, DType dtype, DeviceT
  * (class ids >= 1, as floats), image_ids [N], masks [N, 1, 2*mask_output_size, 2*mask_output_size]
  * (per-box sigmoid probabilities of the predicted class, not pasted into the image). Detections
  * are grouped by image and sorted by decreasing score; when N == 0 every tensor is NULL. RoIAlign
- * uses sampling_ratio 2 and aligned = true. Training-mode losses are not implemented: the model
+ * uses sampling_ratio 2 and cfg.aligned. Training-mode losses are not implemented: the model
  * must be in eval mode. Lazy intermediates stay graph-owned until cml_reset_ir_context.
  * @param model (Module*)
  * @param images (Tensor*)
@@ -69,6 +72,21 @@ Module* cml_zoo_mask_rcnn_create(const MaskRCNNConfig* cfg, DType dtype, DeviceT
  * @return (int) 0 on success
  */
 int cml_zoo_mask_rcnn_detect(Module* model, Tensor* images, MaskRCNNDetections* out);
+
+/**
+ * Backbone + FPN and RPN head of an eval-mode Mask R-CNN on images [B, 3, H, W]: feats[0..4] are
+ * P2-P6 [B, C, H/4..H/64, ...] (P6 = maxpool k1 s2 of P5), objectness[l] [B, A, H_l, W_l] and
+ * deltas[l] [B, 4A, H_l, W_l] the RPN logits / box deltas (torchvision RPNHead layout). Lazy
+ * results, graph-owned until cml_reset_ir_context.
+ * @param model (Module*)
+ * @param images (Tensor*)
+ * @param feats (Tensor**) [5]
+ * @param objectness (Tensor**) [5]
+ * @param deltas (Tensor**) [5]
+ * @return (int) 0 on success
+ */
+int cml_zoo_mask_rcnn_features(Module* model, Tensor* images, Tensor** feats, Tensor** objectness,
+                               Tensor** deltas);
 
 /**
  * Free the tensors of a MaskRCNNDetections and zero it.

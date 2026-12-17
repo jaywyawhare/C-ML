@@ -103,6 +103,22 @@ static void mha_free(Module* module) {
  */
 MultiHeadAttention* nn_multihead_attention(int embed_dim, int num_heads, float dropout, DType dtype,
                                            DeviceType device) {
+    return nn_multihead_attention_ex(embed_dim, num_heads, dropout, true, dtype, device);
+}
+
+/**
+ * As nn_multihead_attention; with key_bias false the key projection has no bias (b_k is NULL,
+ * as in Whisper's k_proj). Returns NULL on failure.
+ * @param embed_dim (int)
+ * @param num_heads (int)
+ * @param dropout (float)
+ * @param key_bias (bool)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (MultiHeadAttention*)
+ */
+MultiHeadAttention* nn_multihead_attention_ex(int embed_dim, int num_heads, float dropout,
+                                              bool key_bias, DType dtype, DeviceType device) {
     if (num_heads <= 0 || embed_dim <= 0 || embed_dim % num_heads != 0) {
         LOG_ERROR("embed_dim (%d) must be divisible by num_heads (%d)", embed_dim, num_heads);
         return NULL;
@@ -160,6 +176,9 @@ MultiHeadAttention* nn_multihead_attention(int embed_dim, int num_heads, float d
         }
         *params[i].w_ptr = module_get_parameter((Module*)mha, params[i].w_name);
 
+        *params[i].b_ptr = NULL;
+        if (params[i].b_ptr == &mha->b_k && !key_bias)
+            continue;
         Tensor* b = tensor_zeros(bias_shape, 1, &config);
         if (!b) {
             module_free((Module*)mha);
@@ -264,7 +283,7 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
     int head_dim  = mha->head_dim;
 
     Tensor* Q = uop_linear(query, mha->W_q->tensor, mha->b_q->tensor);
-    Tensor* K = uop_linear(key, mha->W_k->tensor, mha->b_k->tensor);
+    Tensor* K = uop_linear(key, mha->W_k->tensor, mha->b_k ? mha->b_k->tensor : NULL);
     Tensor* V = uop_linear(value, mha->W_v->tensor, mha->b_v->tensor);
     if (!Q || !K || !V)
         return NULL;
@@ -1140,7 +1159,7 @@ Tensor* multihead_attention_forward_cached(MultiHeadAttention* mha, Tensor* quer
     }
 
     Tensor* Q_t = uop_linear(query, mha->W_q->tensor, mha->b_q->tensor);
-    Tensor* K_t = uop_linear(key, mha->W_k->tensor, mha->b_k->tensor);
+    Tensor* K_t = uop_linear(key, mha->W_k->tensor, mha->b_k ? mha->b_k->tensor : NULL);
     Tensor* V_t = uop_linear(value, mha->W_v->tensor, mha->b_v->tensor);
     if (!Q_t || !K_t || !V_t)
         return NULL;

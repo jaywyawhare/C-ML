@@ -357,9 +357,9 @@ static Module* whisper_decoder_block_create(int d, int n_head, DType dtype, Devi
         return NULL;
     }
     block->attn_ln       = nn_layernorm(d, 1e-5f, true, dtype, device);
-    block->attn          = nn_multihead_attention(d, n_head, 0.0f, dtype, device);
+    block->attn          = nn_multihead_attention_ex(d, n_head, 0.0f, false, dtype, device);
     block->cross_attn_ln = nn_layernorm(d, 1e-5f, true, dtype, device);
-    block->cross_attn    = nn_multihead_attention(d, n_head, 0.0f, dtype, device);
+    block->cross_attn    = nn_multihead_attention_ex(d, n_head, 0.0f, false, dtype, device);
     block->mlp_ln        = nn_layernorm(d, 1e-5f, true, dtype, device);
     block->mlp           = nn_sequential();
     if (block->mlp) {
@@ -576,8 +576,8 @@ Module* cml_zoo_whisper(const WhisperConfig* config) {
     w->ln         = nn_layernorm(d, 1e-5f, true, dt, dev);
     for (int i = 0; w->enc_blocks && i < cfg.n_audio_layer; i++)
         module_list_append(w->enc_blocks,
-                           (Module*)zoo_prenorm_block("WhisperEncoderBlock", d, cfg.n_audio_head,
-                                                      4 * d, 1e-5f, false, dt, dev));
+                           (Module*)zoo_prenorm_block_ex("WhisperEncoderBlock", d, cfg.n_audio_head,
+                                                         4 * d, 1e-5f, false, false, dt, dev));
     for (int i = 0; w->dec_blocks && i < cfg.n_text_layer; i++)
         module_list_append(w->dec_blocks,
                            whisper_decoder_block_create(d, cfg.n_text_head, dt, dev));

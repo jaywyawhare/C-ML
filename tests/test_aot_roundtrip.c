@@ -49,7 +49,7 @@ static void test_matmul_relu(void) {
     CMLGraph_t ir          = cml_ir_get_or_create_context();
     AOTCompileOptions opts = cml_aot_default_options();
     opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = "/tmp/cml_aot_test_mm.so";
+    const char* so         = test_tmp_path("cml_aot_test_mm.so");
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
@@ -126,7 +126,7 @@ static void test_elementwise_chain(void) {
 
     CMLGraph_t ir          = cml_ir_get_or_create_context();
     AOTCompileOptions opts = cml_aot_default_options();
-    const char* so         = "/tmp/cml_aot_test_ew.so";
+    const char* so         = test_tmp_path("cml_aot_test_ew.so");
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
@@ -222,8 +222,8 @@ static void test_reductions(void) {
 
         CMLGraph_t ir          = cml_ir_get_or_create_context();
         AOTCompileOptions opts = cml_aot_default_options();
-        char so[128];
-        snprintf(so, sizeof(so), "/tmp/cml_aot_test_red_%zu.so", c);
+        char so[768];
+        snprintf(so, sizeof(so), "%s/cml_aot_test_red_%zu.so", test_tmp_dir(), c);
         if (cml_aot_compile(ir, so, &opts) != 0) {
             printf("  FAIL compile %s\n", cases[c].name);
             tests_run++;
@@ -276,7 +276,7 @@ static void test_integral_constant(void) {
     CMLGraph_t ir          = cml_ir_get_or_create_context();
     AOTCompileOptions opts = cml_aot_default_options();
     opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = "/tmp/cml_aot_test_const.so";
+    const char* so         = test_tmp_path("cml_aot_test_const.so");
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile (integral float literal)\n");
         tests_run++;
@@ -304,7 +304,7 @@ static void test_nan_through_aot(void) {
     CMLGraph_t ir          = cml_ir_get_or_create_context();
     AOTCompileOptions opts = cml_aot_default_options();
     opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = "/tmp/cml_aot_test_nan.so";
+    const char* so         = test_tmp_path("cml_aot_test_nan.so");
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
@@ -360,7 +360,7 @@ static void test_nan_constant_bits(void) {
         REQUIRE(filled != NULL);
         AOTCompileOptions opts = cml_aot_default_options();
         opts.format            = AOT_FORMAT_SHARED_LIB;
-        const char* so         = "/tmp/cml_aot_test_nan_const.so";
+        const char* so         = test_tmp_path("cml_aot_test_nan_const.so");
         REQUIRE(cml_aot_compile(cml_ir_get_or_create_context(), so, &opts) == 0);
         CMLAOTModel* model = cml_aot_load(so);
         REQUIRE(model != NULL);
@@ -400,7 +400,7 @@ static void test_expand_broadcast(void) {
     CMLGraph_t ir          = cml_ir_get_or_create_context();
     AOTCompileOptions opts = cml_aot_default_options();
     opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = "/tmp/cml_aot_test_expand.so";
+    const char* so         = test_tmp_path("cml_aot_test_expand.so");
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
@@ -459,7 +459,7 @@ static void test_multidim_reduce(void) {
     CMLGraph_t ir          = cml_ir_get_or_create_context();
     AOTCompileOptions opts = cml_aot_default_options();
     opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = "/tmp/cml_aot_test_mdreduce.so";
+    const char* so         = test_tmp_path("cml_aot_test_mdreduce.so");
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
@@ -1189,8 +1189,9 @@ static void test_module_weights(void) {
 
     AOTCompileOptions opts = cml_aot_default_options();
     opts.include_weights   = true;
-    REQUIRE(cml_aot_compile(cml_ir_get_or_create_context(), "/tmp/cml_aot_test_w.so", &opts) == -1);
-    const char* so = "/tmp/cml_aot_test_weights.so";
+    REQUIRE(cml_aot_compile(cml_ir_get_or_create_context(), test_tmp_path("cml_aot_test_w.so"),
+                            &opts) == -1);
+    const char* so = test_tmp_path("cml_aot_test_weights.so");
     REQUIRE(cml_aot_compile_module((Module*)model, x, so, &opts) == 0);
     CMLAOTModel* aot = cml_aot_load(so);
     REQUIRE(aot != NULL);
@@ -1227,7 +1228,7 @@ static void test_row_broadcast(void) {
     (void)out;
     AOTCompileOptions opts = cml_aot_default_options();
     opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = "/tmp/cml_aot_test_rowb.so";
+    const char* so         = test_tmp_path("cml_aot_test_rowb.so");
     CMLAOTModel* model =
         cml_aot_compile(cml_ir_get_or_create_context(), so, &opts) == 0 ? cml_aot_load(so) : NULL;
     float ob[6]     = {0};
@@ -1270,7 +1271,7 @@ static void test_runtime_forward_shape(void) {
     (void)out;
     AOTCompileOptions opts = cml_aot_default_options();
     opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = "/tmp/cml_aot_test_rt.so";
+    const char* so         = test_tmp_path("cml_aot_test_rt.so");
     TorchRuntimeModule* rt = cml_aot_compile(cml_ir_get_or_create_context(), so, &opts) == 0
                                  ? torch_runtime_load_aot(so)
                                  : NULL;

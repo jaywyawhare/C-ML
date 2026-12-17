@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 /**
  * Bilinear sample of one H x W plane at (y, x), torchvision roi_align border rules.
@@ -98,6 +99,74 @@ Tensor* cml_roi_align(Tensor* input, Tensor* rois, int out_h, int out_w, float s
                 }
             }
         }
+    }
+    return out;
+}
+
+/**
+ * torchvision MultiScaleRoIAlign over one image's boxes (LevelMapper level assignment).
+ * @return (Tensor*)
+ */
+Tensor* cml_multiscale_roi_align(Tensor** feats, int num_levels, int img_h, const float* boxes,
+                                 int n, int batch_index, int out_size, int sampling_ratio,
+                                 bool aligned) {
+    if (!feats || num_levels <= 0 || num_levels > 16 || img_h <= 0 || !boxes || n <= 0 ||
+        out_size <= 0)
+        return NULL;
+    float scale[16];
+    for (int l = 0; l < num_levels; l++) {
+        if (!feats[l] || feats[l]->ndim != 4 || feats[l]->shape[1] != feats[0]->shape[1])
+            return NULL;
+        scale[l] = exp2f(rintf(log2f((float)feats[l]->shape[2] / (float)img_h)));
+    }
+    float k_min = -log2f(scale[0]), k_max = -log2f(scale[num_levels - 1]);
+    int C = feats[0]->shape[1], shape[4] = {n, C, out_size, out_size};
+    size_t per_roi = (size_t)C * out_size * out_size;
+    Tensor* out    = tensor_create(DTYPE_FLOAT32, DEVICE_CPU, 4, shape, false);
+    float* od      = out ? (float*)tensor_data_ptr(out) : NULL;
+    float* rois    = cml_malloc((size_t)n * 5 * sizeof(float));
+    int* which     = cml_malloc((size_t)n * sizeof(int));
+    int* level     = cml_malloc((size_t)n * sizeof(int));
+    int ok         = od && rois && which && level;
+    for (int i = 0; ok && i < n; i++) {
+        const float* bx = boxes + (size_t)i * 4;
+        float s         = sqrtf((bx[2] - bx[0]) * (bx[3] - bx[1]));
+        float k         = floorf(4.0f + log2f(s / 224.0f) + 1e-6f);
+        level[i]        = (int)(fminf(fmaxf(k, k_min), k_max) - k_min);
+    }
+    TensorConfig tc = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    for (int l = 0; ok && l < num_levels; l++) {
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            if (level[i] != l)
+                continue;
+            float* r = rois + (size_t)m * 5;
+            r[0]     = (float)batch_index;
+            memcpy(r + 1, boxes + (size_t)i * 4, 4 * sizeof(float));
+            which[m++] = i;
+        }
+        if (m == 0)
+            continue;
+        int rshape[2] = {m, 5};
+        Tensor* rt    = tensor_from_data(rois, rshape, 2, &tc);
+        Tensor* pooled =
+            rt ? cml_roi_align(feats[l], rt, out_size, out_size, scale[l], sampling_ratio, aligned)
+               : NULL;
+        const float* pd = pooled ? (const float*)tensor_data_ptr(pooled) : NULL;
+        ok              = pd != NULL;
+        for (int j = 0; ok && j < m; j++)
+            memcpy(od + (size_t)which[j] * per_roi, pd + (size_t)j * per_roi,
+                   per_roi * sizeof(float));
+        tensor_free(pooled);
+        tensor_free(rt);
+    }
+    cml_free(rois);
+    cml_free(which);
+    cml_free(level);
+    if (!ok) {
+        tensor_free(out);
+        return NULL;
     }
     return out;
 }
