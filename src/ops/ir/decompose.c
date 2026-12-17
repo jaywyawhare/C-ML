@@ -10,11 +10,10 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
-#include <stdatomic.h>
 #include "alloc/cml_allocator.h"
 #include "tensor/dtype_access.h"
 
-static atomic_int g_decompose_counter = 0;
+static _Thread_local int g_decompose_counter = 0;
 
 static _Thread_local const struct IRNode* g_lowering_src = NULL;
 static _Thread_local struct IRNode* g_lowering_prev      = NULL;
@@ -92,7 +91,7 @@ static struct IRNode* create_primitive_node(CMLGraph_t ir, UOpType type, Tensor*
             node->scope = cml_strdup(g_lowering_src->scope);
     }
 
-    atomic_fetch_add(&g_decompose_counter, 1);
+    g_decompose_counter++;
     node->id   = cml_ir_next_node_id(ir);
     node->next = NULL;
 
@@ -581,7 +580,8 @@ static int decompose_relu(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * SILU / SWISH: x * sigmoid(x) = x * recip(1 + exp(-x))
+ * SILU / SWISH: x * sigmoid(x); SIGMOID stays whole under autograd, so the gradient never sees an
+ * exp that overflows.
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @return (int)
@@ -592,25 +592,7 @@ static int decompose_silu(CMLGraph_t ir, struct IRNode* node) {
     int ndim            = x->ndim;
     struct IRNode *head = NULL, *tail = NULL;
 
-    struct IRNode* neg = chain_emit(ir, &head, &tail, UOP_NEG, &x, 1, NULL, shape, ndim);
-    if (!neg)
-        return -1;
-
-    struct IRNode* e = chain_emit(ir, &head, &tail, UOP_EXP, &neg->output, 1, NULL, shape, ndim);
-    if (!e)
-        return -1;
-
-    struct IRNode* one = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one)
-        return -1;
-
-    Tensor* add_in[]     = {one->output, e->output};
-    struct IRNode* denom = chain_emit(ir, &head, &tail, UOP_ADD, add_in, 2, NULL, shape, ndim);
-    if (!denom)
-        return -1;
-
-    struct IRNode* sig =
-        chain_emit(ir, &head, &tail, UOP_RECIP, &denom->output, 1, NULL, shape, ndim);
+    struct IRNode* sig = chain_emit(ir, &head, &tail, UOP_SIGMOID, &x, 1, NULL, shape, ndim);
     if (!sig)
         return -1;
 
@@ -2100,7 +2082,8 @@ static int decompose_std(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * ELU: where(0<x, x, alpha*(exp(x)-1)), optionally scaled (SELU).
+ * ELU: where(0<x, x, alpha*(exp(min(x,0))-1)), optionally scaled (SELU); the min keeps the unused
+ * branch finite so its gradient is 0, not 0*inf.
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @param alpha (float)
@@ -2122,7 +2105,12 @@ static int decompose_elu_impl(CMLGraph_t ir, struct IRNode* node, float alpha, f
     if (!cond)
         return -1;
     chain_append(&h, &t, cond);
-    struct IRNode* ex = create_primitive_node(ir, UOP_EXP, &x, 1, NULL, s, nd);
+    Tensor* mn[]         = {x, zero->output};
+    struct IRNode* neg_x = create_primitive_node(ir, UOP_MINIMUM, mn, 2, NULL, s, nd);
+    if (!neg_x)
+        return -1;
+    chain_append(&h, &t, neg_x);
+    struct IRNode* ex = create_primitive_node(ir, UOP_EXP, &neg_x->output, 1, NULL, s, nd);
     if (!ex)
         return -1;
     chain_append(&h, &t, ex);
@@ -2346,35 +2334,6 @@ static int decompose_sub(CMLGraph_t ir, struct IRNode* node) {
     chain_append(&h, &t, nb);
     Tensor* ai[]     = {a, nb->output};
     struct IRNode* r = create_primitive_node(ir, UOP_ADD, ai, 2, NULL, os, on);
-    if (!r)
-        return -1;
-    chain_append(&h, &t, r);
-    replace_node_with_chain(ir, node, h, t);
-    return 0;
-}
-
-/**
- * DIV: a * recip(b).
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_div(CMLGraph_t ir, struct IRNode* node) {
-    if (node->num_inputs < 2)
-        return 0;
-    Tensor* a = node->inputs[0];
-    Tensor* b = node->inputs[1];
-    int* os   = node->output ? node->output->shape : node->output_shape;
-    int on    = node->output ? node->output->ndim : node->output_ndim;
-    if (!os)
-        return -1;
-    struct IRNode *h = NULL, *t = NULL;
-    struct IRNode* rb = create_primitive_node(ir, UOP_RECIP, &b, 1, NULL, b->shape, b->ndim);
-    if (!rb)
-        return -1;
-    chain_append(&h, &t, rb);
-    Tensor* mi[]     = {a, rb->output};
-    struct IRNode* r = create_primitive_node(ir, UOP_MUL, mi, 2, NULL, os, on);
     if (!r)
         return -1;
     chain_append(&h, &t, r);
@@ -2687,18 +2646,6 @@ static struct IRNode* insert_expand(CMLGraph_t ir, Tensor* in, const int* new_sh
     }
     chain_append(head, tail, n);
     return n;
-}
-
-/**
- * Decompose CONV2D into im2col plus matmul; returns -1 unless dilation=1 and groups=1.
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_conv2d(CMLGraph_t ir, struct IRNode* node) {
-    (void)ir;
-    (void)node;
-    return 0;
 }
 
 /**
@@ -3171,7 +3118,6 @@ static void lower_pm_build_once(void) {
         g_lower_by_op[i] = -1;
     lower_rule_register(UOP_NEG, decompose_neg);
     lower_rule_register(UOP_SUB, decompose_sub);
-    lower_rule_register(UOP_DIV, decompose_div);
     lower_rule_register(UOP_FLATTEN, decompose_flatten);
     lower_rule_register(UOP_RELU, decompose_relu);
     lower_rule_register(UOP_RELU6, decompose_relu6);
@@ -3203,7 +3149,6 @@ static void lower_pm_build_once(void) {
     lower_rule_register(UOP_ATANH, decompose_atanh);
     lower_rule_register(UOP_MAXPOOL2D, decompose_maxpool2d);
     lower_rule_register(UOP_AVGPOOL2D, decompose_avgpool2d);
-    lower_rule_register(UOP_CONV2D, decompose_conv2d);
     lower_rule_register(UOP_CONV3D, decompose_conv3d);
     lower_rule_register(UOP_CONV_TRANSPOSE2D, decompose_conv_transpose2d);
     lower_rule_register(UOP_CONV_TRANSPOSE3D, decompose_conv_transpose3d);
@@ -3226,7 +3171,6 @@ static void lower_pm_build_once(void) {
     g_lower_rules[g_lower_by_op[UOP_MEAN]].guard       = lower_guard_f32_class;
     g_lower_rules[g_lower_by_op[UOP_VAR]].guard        = lower_guard_f32_class;
     g_lower_rules[g_lower_by_op[UOP_STD]].guard        = lower_guard_f32_class;
-    g_lower_rules[g_lower_by_op[UOP_DIV]].guard        = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_IDIV]].guard       = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_MOD]].guard        = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_MIN_REDUCE]].guard = lower_guard_float;
@@ -3287,7 +3231,7 @@ static int decompose_scan(CMLGraph_t ir, struct IRNode* start) {
 
             CMLDecomposeFn dfn = cml_ir_node_host_fused(node) ? NULL : lower_pm_match(ir, node);
             if (dfn) {
-                int counter_before = atomic_load(&g_decompose_counter);
+                int counter_before = g_decompose_counter;
                 bool grad_mode     = autograd_is_grad_enabled();
                 if (!node->requires_grad)
                     autograd_set_grad_mode(false);
@@ -3296,7 +3240,7 @@ static int decompose_scan(CMLGraph_t ir, struct IRNode* start) {
                 if (result != 0) {
                     LOG_WARNING("Failed to decompose op type %d", node->type);
                     pending_discard(ir);
-                } else if (atomic_load(&g_decompose_counter) != counter_before) {
+                } else if (g_decompose_counter != counter_before) {
                     lowered++;
                 }
             }

@@ -28,7 +28,6 @@ static int is_composite(UOpType t) {
     case UOP_AVGPOOL2D:
     case UOP_CONV2D:
     case UOP_SUB:
-    case UOP_DIV:
     case UOP_NEG:
     case UOP_FLATTEN:
         return 1;
