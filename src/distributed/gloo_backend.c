@@ -141,7 +141,7 @@ static int gloo_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
         return -1;
     }
 
-    size_t data_size = tensor->numel * sizeof(float);
+    size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);
 
     if (send_all(fd, &tag, sizeof(tag)) != 0) {
         LOG_ERROR("Gloo send: failed to send tag to rank %d", dst_rank);
@@ -204,7 +204,7 @@ static int gloo_recv(Tensor* tensor, int src_rank, int tag, void* ctx) {
         return -1;
     }
 
-    size_t expected_size = tensor->numel * sizeof(float);
+    size_t expected_size = tensor->numel * cml_dtype_size(tensor->dtype);
     if (recv_size != expected_size) {
         LOG_ERROR("Gloo recv: size mismatch (expected %zu, got %zu) from rank %d", expected_size,
                   recv_size, src_rank);
@@ -271,7 +271,7 @@ static int gloo_wait(DistWork* work) {
  */
 static int gloo_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
     (void)ctx;
-    if (!tensor || !tensor->data)
+    if (!tensor || !tensor->data || !cml_dist_check_f32(tensor, "Gloo allreduce"))
         return -1;
 
     DistProcessGroup* group = cml_dist_get_default_group();
@@ -353,12 +353,11 @@ static int gloo_allgather(Tensor** output, Tensor* input, void* ctx) {
     int rank = gctx ? gctx->rank : 0;
 
     if (output[rank] && output[rank]->data) {
-        if (output[rank]->numel != input->numel) {
-            LOG_ERROR("Gloo allgather: output[%d] numel %zu != input numel %zu", rank,
-                      output[rank]->numel, input->numel);
+        if (output[rank]->numel != input->numel || output[rank]->dtype != input->dtype) {
+            LOG_ERROR("Gloo allgather: output[%d] numel/dtype differ from the input", rank);
             return -1;
         }
-        memcpy(output[rank]->data, input->data, input->numel * sizeof(float));
+        memcpy(output[rank]->data, input->data, input->numel * cml_dtype_size(input->dtype));
     }
 
     if (!gctx || ws <= 1)
@@ -369,6 +368,10 @@ static int gloo_allgather(Tensor** output, Tensor* input, void* ctx) {
             continue;
         if (!output[peer] || !output[peer]->data) {
             LOG_ERROR("Gloo allgather: output[%d] not allocated", peer);
+            return -1;
+        }
+        if (output[peer]->dtype != input->dtype) {
+            LOG_ERROR("Gloo allgather: output[%d] dtype differs from the input", peer);
             return -1;
         }
         if (rank < peer) {
@@ -387,8 +390,8 @@ static int gloo_allgather(Tensor** output, Tensor* input, void* ctx) {
 }
 
 /**
- * Reduce-scatter: ring-all-reduce the full @p input, then copy this rank's
- * contiguous slice into @p output.
+ * Reduce-scatter float32 @p input (world_size equal slices) with a ring reduce-scatter, leaving
+ * this rank's reduced slice in @p output.
  * @param output (Tensor*)
  * @param input (Tensor*)
  * @param op (DistReduceOp)
@@ -397,15 +400,24 @@ static int gloo_allgather(Tensor** output, Tensor* input, void* ctx) {
  */
 static int gloo_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, void* ctx) {
     GlooContext* gctx = get_gloo_ctx(ctx);
-    if (!output || !input || !output->data || !input->data)
+    if (!output || !input || !output->data || !input->data ||
+        !cml_dist_check_f32(input, "Gloo reduce_scatter") ||
+        !cml_dist_check_f32(output, "Gloo reduce_scatter"))
         return -1;
 
     int ws   = gctx ? gctx->world_size : 1;
     int rank = gctx ? gctx->rank : 0;
+    if (ws < 1)
+        ws = 1;
 
-    if (!gctx || ws <= 1) {
-        size_t copy_size = output->numel < input->numel ? output->numel : input->numel;
-        memcpy(output->data, input->data, copy_size * sizeof(float));
+    if (input->numel != output->numel * (size_t)ws) {
+        LOG_ERROR("Gloo reduce_scatter: input numel %zu != world_size %d * output numel %zu",
+                  input->numel, ws, output->numel);
+        return -1;
+    }
+
+    if (ws == 1) {
+        memcpy(output->data, input->data, output->numel * sizeof(float));
         return 0;
     }
 
@@ -413,27 +425,17 @@ static int gloo_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, v
     if (!group || !group->ops)
         return -1;
 
-    size_t off = (size_t)rank * output->numel;
-    if (off + output->numel > input->numel) {
-        LOG_ERROR("Gloo reduce_scatter: output slice [%zu,%zu) exceeds input numel %zu", off,
-                  off + output->numel, input->numel);
-        return -1;
-    }
-
     float* tmp = (float*)cml_malloc(input->numel * sizeof(float));
     if (!tmp)
         return -1;
     memcpy(tmp, input->data, input->numel * sizeof(float));
 
-    int rc = cml_ring_allreduce(tmp, input->numel, ws, rank, op, group->ops, group->backend_ctx);
-    if (rc != 0) {
-        cml_free(tmp);
-        return -1;
-    }
-
-    memcpy(output->data, tmp + off, output->numel * sizeof(float));
+    int rc =
+        cml_ring_reduce_scatter(tmp, output->numel, ws, rank, op, group->ops, group->backend_ctx);
+    if (rc == 0)
+        memcpy(output->data, tmp + (size_t)rank * output->numel, output->numel * sizeof(float));
     cml_free(tmp);
-    return 0;
+    return rc == 0 ? 0 : -1;
 }
 
 /**

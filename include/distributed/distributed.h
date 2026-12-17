@@ -61,6 +61,14 @@ int cml_dist_init(DistBackendType backend, int world_size, int rank);
 
 DistProcessGroup* cml_dist_get_default_group(void);
 
+/**
+ * True when @p t is NULL or float32; otherwise logs that @p who only supports float32.
+ * @param t (const Tensor*)
+ * @param who (const char*)
+ * @return (bool)
+ */
+bool cml_dist_check_f32(const Tensor* t, const char* who);
+
 int cml_dist_get_rank(void);
 
 int cml_dist_get_world_size(void);

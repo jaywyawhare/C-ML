@@ -151,6 +151,11 @@ The algorithm runs in two phases:
 1. **Reduce-scatter ring**: each rank ends up with one reduced chunk.
 2. **All-gather ring**: each rank collects all reduced chunks.
 
+`cml_ring_reduce_scatter` runs only the first phase, leaving rank `r`'s reduced slice at
+`data[r*chunk, (r+1)*chunk)`. Both reuse one sender thread per call via
+`cml_ring_exchange_open` / `cml_ring_exchange` / `cml_ring_exchange_close`. Reductions are
+float32-only; backends reject other dtypes with an error.
+
 ### Point-to-Point
 
 The `DistCommOps` vtable also exposes raw send/recv:

@@ -8,22 +8,64 @@
 extern "C" {
 #endif
 
+typedef struct CMLRingExchange CMLRingExchange;
+
+/**
+ * In-place ring all-reduce of count float32 values; 0 on success, -1 on error.
+ * @param data (float*)
+ * @param count (size_t)
+ * @param world_size (int)
+ * @param rank (int)
+ * @param op (DistReduceOp)
+ * @param ops (DistCommOps*)
+ * @param ctx (void*)
+ * @return (int)
+ */
 int cml_ring_allreduce(float* data, size_t count, int world_size, int rank, DistReduceOp op,
                        DistCommOps* ops, void* ctx);
 
 /**
- * Send send_t to the right neighbour while receiving recv_t from the left, matched by tag.
+ * Ring reduce-scatter of world_size*chunk float32 values; this rank's reduced slice ends up at
+ * data[rank*chunk, (rank+1)*chunk). 0 on success, -1 on error.
+ * @param data (float*)
+ * @param chunk (size_t)
+ * @param world_size (int)
+ * @param rank (int)
+ * @param op (DistReduceOp)
  * @param ops (DistCommOps*)
+ * @param ctx (void*)
+ * @return (int)
+ */
+int cml_ring_reduce_scatter(float* data, size_t chunk, int world_size, int rank, DistReduceOp op,
+                            DistCommOps* ops, void* ctx);
+
+/**
+ * Open a ring exchange whose single sender thread serves every step of a collective.
+ * @param ops (DistCommOps*)
+ * @param ctx (void*)
+ * @return (CMLRingExchange*)
+ */
+CMLRingExchange* cml_ring_exchange_open(DistCommOps* ops, void* ctx);
+
+/**
+ * Send send_t to the right neighbour while receiving recv_t from the left, matched by tag.
+ * @param ex (CMLRingExchange*)
  * @param send_t (Tensor*)
  * @param right (int)
  * @param recv_t (Tensor*)
  * @param left (int)
  * @param tag (int)
- * @param ctx (void*)
  * @return (int)
  */
-int cml_ring_sendrecv(DistCommOps* ops, Tensor* send_t, int right, Tensor* recv_t, int left,
-                      int tag, void* ctx);
+int cml_ring_exchange(CMLRingExchange* ex, Tensor* send_t, int right, Tensor* recv_t, int left,
+                      int tag);
+
+/**
+ * Stop the exchange's sender thread and free it.
+ * @param ex (CMLRingExchange*)
+ * @return (void)
+ */
+void cml_ring_exchange_close(CMLRingExchange* ex);
 
 #ifdef __cplusplus
 }

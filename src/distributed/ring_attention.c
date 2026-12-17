@@ -154,15 +154,15 @@ static Tensor* ring_attention_core(Tensor* Q, Tensor* K, Tensor* V, const CMLGQA
     TensorConfig vcfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-    int rc = 0;
+    CMLRingExchange* ex = cml_ring_exchange_open(g->ops, g->backend_ctx);
+    int rc              = ex ? 0 : -1;
     for (int step = 1; step < world && rc == 0; step++) {
         Tensor* sk = tensor_from_blob(cur_k, shape, 3, &vcfg);
         Tensor* rk = tensor_from_blob(nxt_k, shape, 3, &vcfg);
         Tensor* sv = tensor_from_blob(cur_v, shape, 3, &vcfg);
         Tensor* rv = tensor_from_blob(nxt_v, shape, 3, &vcfg);
-        if (!sk || !rk || !sv || !rv ||
-            cml_ring_sendrecv(g->ops, sk, right, rk, left, step, g->backend_ctx) != 0 ||
-            cml_ring_sendrecv(g->ops, sv, right, rv, left, world + step, g->backend_ctx) != 0)
+        if (!sk || !rk || !sv || !rv || cml_ring_exchange(ex, sk, right, rk, left, step) != 0 ||
+            cml_ring_exchange(ex, sv, right, rv, left, world + step) != 0)
             rc = -1;
         tensor_free(sk);
         tensor_free(rk);
@@ -183,6 +183,8 @@ static Tensor* ring_attention_core(Tensor* Q, Tensor* K, Tensor* V, const CMLGQA
         cur_v     = nxt_v;
         nxt_v     = tv;
     }
+
+    cml_ring_exchange_close(ex);
 
     Tensor* result = NULL;
     if (rc == 0) {

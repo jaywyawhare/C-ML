@@ -312,3 +312,16 @@ void cml_dist_work_free(DistWork* work) {
     cml_free(work->internal);
     cml_free(work);
 }
+
+/**
+ * True when @p t is NULL or float32; otherwise logs that @p who only supports float32.
+ * @param t (const Tensor*)
+ * @param who (const char*)
+ * @return (bool)
+ */
+bool cml_dist_check_f32(const Tensor* t, const char* who) {
+    if (!t || t->dtype == DTYPE_FLOAT32)
+        return true;
+    LOG_ERROR("%s: dtype %d is not supported (float32 only)", who, (int)t->dtype);
+    return false;
+}

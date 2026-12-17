@@ -1,60 +1,139 @@
 #include "distributed/ring_allreduce.h"
 #include "tensor/tensor.h"
+#include <limits.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include <pthread.h>
 #include "alloc/cml_allocator.h"
 
-typedef struct {
+enum { RING_IDLE, RING_PENDING, RING_DONE, RING_QUIT };
+
+struct CMLRingExchange {
     DistCommOps* ops;
-    Tensor* tensor;
+    void* ctx;
+    bool threaded;
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int state;
+    Tensor* send_t;
     int peer;
     int tag;
-    void* ctx;
     int rc;
-} RingSendArg;
+};
 
-/** Thread body: send one chunk to the right neighbour, concurrently with the main-thread recv.
+/** @brief Persistent sender loop: waits for a posted send, runs it, and reports its result.
  * @param arg (void*)
  * @return (void*)
  */
-static void* ring_send_thread(void* arg) {
-    RingSendArg* a = (RingSendArg*)arg;
-    a->rc          = a->ops->send(a->tensor, a->peer, a->tag, a->ctx);
+static void* ring_sender_main(void* arg) {
+    CMLRingExchange* ex = (CMLRingExchange*)arg;
+    pthread_mutex_lock(&ex->mu);
+    for (;;) {
+        while (ex->state != RING_PENDING && ex->state != RING_QUIT)
+            pthread_cond_wait(&ex->cv, &ex->mu);
+        if (ex->state == RING_QUIT)
+            break;
+        Tensor* t = ex->send_t;
+        int peer = ex->peer, tag = ex->tag;
+        pthread_mutex_unlock(&ex->mu);
+        int rc = ex->ops->send(t, peer, tag, ex->ctx);
+        pthread_mutex_lock(&ex->mu);
+        ex->rc    = rc;
+        ex->state = RING_DONE;
+        pthread_cond_broadcast(&ex->cv);
+    }
+    pthread_mutex_unlock(&ex->mu);
     return NULL;
 }
 
-/**
- * Send to the right neighbour while receiving from the left, falling back to serial if no thread is
- * available.
+/** @brief Open a ring exchange whose one sender thread serves every step of a collective.
  * @param ops (DistCommOps*)
+ * @param ctx (void*)
+ * @return (CMLRingExchange*)
+ */
+CMLRingExchange* cml_ring_exchange_open(DistCommOps* ops, void* ctx) {
+    if (!ops || !ops->send || !ops->recv)
+        return NULL;
+    CMLRingExchange* ex = (CMLRingExchange*)cml_calloc(1, sizeof(CMLRingExchange));
+    if (!ex)
+        return NULL;
+    ex->ops   = ops;
+    ex->ctx   = ctx;
+    ex->state = RING_IDLE;
+    if (pthread_mutex_init(&ex->mu, NULL) != 0)
+        return ex;
+    if (pthread_cond_init(&ex->cv, NULL) != 0) {
+        pthread_mutex_destroy(&ex->mu);
+        return ex;
+    }
+    if (pthread_create(&ex->th, NULL, ring_sender_main, ex) != 0) {
+        pthread_cond_destroy(&ex->cv);
+        pthread_mutex_destroy(&ex->mu);
+        return ex;
+    }
+    ex->threaded = true;
+    return ex;
+}
+
+/** @brief Stop the sender thread and free the exchange.
+ * @param ex (CMLRingExchange*)
+ * @return (void)
+ */
+void cml_ring_exchange_close(CMLRingExchange* ex) {
+    if (!ex)
+        return;
+    if (ex->threaded) {
+        pthread_mutex_lock(&ex->mu);
+        ex->state = RING_QUIT;
+        pthread_cond_broadcast(&ex->cv);
+        pthread_mutex_unlock(&ex->mu);
+        pthread_join(ex->th, NULL);
+        pthread_cond_destroy(&ex->cv);
+        pthread_mutex_destroy(&ex->mu);
+    }
+    cml_free(ex);
+}
+
+/** @brief Send send_t right while receiving recv_t from the left (serially if no thread).
+ * @param ex (CMLRingExchange*)
  * @param send_t (Tensor*)
  * @param right (int)
  * @param recv_t (Tensor*)
  * @param left (int)
  * @param tag (int)
- * @param ctx (void*)
  * @return (int)
  */
-int cml_ring_sendrecv(DistCommOps* ops, Tensor* send_t, int right, Tensor* recv_t, int left,
-                      int tag, void* ctx) {
-    RingSendArg sa = {ops, send_t, right, tag, ctx, 0};
-    pthread_t th;
-    if (pthread_create(&th, NULL, ring_send_thread, &sa) != 0) {
-        int r = ops->send(send_t, right, tag, ctx);
-        if (r != 0)
-            return r;
-        return ops->recv(recv_t, left, tag, ctx);
+int cml_ring_exchange(CMLRingExchange* ex, Tensor* send_t, int right, Tensor* recv_t, int left,
+                      int tag) {
+    if (!ex)
+        return -1;
+    if (!ex->threaded) {
+        if (ex->ops->send(send_t, right, tag, ex->ctx) != 0)
+            return -1;
+        return ex->ops->recv(recv_t, left, tag, ex->ctx) != 0 ? -1 : 0;
     }
-    int rc = ops->recv(recv_t, left, tag, ctx);
-    pthread_join(th, NULL);
-    return (rc != 0 || sa.rc != 0) ? -1 : 0;
+    pthread_mutex_lock(&ex->mu);
+    ex->send_t = send_t;
+    ex->peer   = right;
+    ex->tag    = tag;
+    ex->state  = RING_PENDING;
+    pthread_cond_broadcast(&ex->cv);
+    pthread_mutex_unlock(&ex->mu);
+
+    int rc = ex->ops->recv(recv_t, left, tag, ex->ctx);
+
+    pthread_mutex_lock(&ex->mu);
+    while (ex->state != RING_DONE)
+        pthread_cond_wait(&ex->cv, &ex->mu);
+    int send_rc = ex->rc;
+    ex->state   = RING_IDLE;
+    pthread_mutex_unlock(&ex->mu);
+    return (rc != 0 || send_rc != 0) ? -1 : 0;
 }
 
-/**
- * Fold @p src into @p dst element-wise under @p op (sum/avg accumulate; avg is
- * scaled later once, after the ring completes).
+/** @brief Fold src into dst element-wise (sum and avg accumulate; avg is scaled once later).
  * @param dst (float*)
  * @param src (const float*)
  * @param n (size_t)
@@ -83,8 +162,84 @@ static void apply_reduce_op(float* dst, const float* src, size_t n, DistReduceOp
     }
 }
 
-/**
- * In-place ring all-reduce of data (reduce-scatter then all-gather); 0 on success, -1 on error.
+/** @brief Point a stack tensor header at count floats starting at data.
+ * @param t (Tensor*)
+ * @param shape (int*)
+ * @param data (float*)
+ * @param count (size_t)
+ * @return (void)
+ */
+static void ring_view(Tensor* t, int* shape, float* data, size_t count) {
+    memset(t, 0, sizeof(*t));
+    shape[0] = (int)count;
+    t->data  = data;
+    t->numel = count;
+    t->ndim  = 1;
+    t->shape = shape;
+    t->dtype = DTYPE_FLOAT32;
+}
+
+/** @brief Element count of chunk c when count floats are cut into chunk-sized pieces.
+ * @param c (int)
+ * @param chunk (size_t)
+ * @param count (size_t)
+ * @return (size_t)
+ */
+static size_t chunk_len(int c, size_t chunk, size_t count) {
+    size_t off = (size_t)c * chunk;
+    return off >= count ? 0 : (count - off < chunk ? count - off : chunk);
+}
+
+/** @brief Ring reduce-scatter phase: afterwards this rank holds the fully reduced chunk
+ * (rank + 1 + shift) mod world_size.
+ * @param ex (CMLRingExchange*)
+ * @param data (float*)
+ * @param count (size_t)
+ * @param chunk (size_t)
+ * @param world_size (int)
+ * @param rank (int)
+ * @param shift (int)
+ * @param op (DistReduceOp)
+ * @param recv_buf (float*)
+ * @return (int)
+ */
+static int ring_reduce_phase(CMLRingExchange* ex, float* data, size_t count, size_t chunk,
+                             int world_size, int rank, int shift, DistReduceOp op,
+                             float* recv_buf) {
+    int left  = (rank - 1 + world_size) % world_size;
+    int right = (rank + 1) % world_size;
+    int send_shape[1], recv_shape[1];
+    for (int step = 0; step < world_size - 1; step++) {
+        int sc    = ((rank - step + shift) % world_size + world_size) % world_size;
+        int rc    = ((rank - step - 1 + shift) % world_size + world_size) % world_size;
+        size_t sn = chunk_len(sc, chunk, count), rn = chunk_len(rc, chunk, count);
+        Tensor st, rt;
+        ring_view(&st, send_shape, data + (size_t)sc * chunk, sn);
+        ring_view(&rt, recv_shape, recv_buf, rn);
+        if (cml_ring_exchange(ex, &st, right, &rt, left, step) != 0)
+            return -1;
+        apply_reduce_op(data + (size_t)rc * chunk, recv_buf, rn, op);
+    }
+    return 0;
+}
+
+/** @brief Validate collective arguments and open an exchange; NULL when they are invalid.
+ * @param data (const float*)
+ * @param chunk (size_t)
+ * @param world_size (int)
+ * @param rank (int)
+ * @param ops (DistCommOps*)
+ * @param ctx (void*)
+ * @return (CMLRingExchange*)
+ */
+static CMLRingExchange* ring_open_checked(const float* data, size_t chunk, int world_size, int rank,
+                                          DistCommOps* ops, void* ctx) {
+    if (!data || !ops || world_size < 2 || rank < 0 || rank >= world_size || chunk > INT_MAX)
+        return NULL;
+    return cml_ring_exchange_open(ops, ctx);
+}
+
+/** @brief In-place ring all-reduce of count float32 values (reduce-scatter then all-gather).
  * @param data (float*)
  * @param count (size_t)
  * @param world_size (int)
@@ -96,115 +251,72 @@ static void apply_reduce_op(float* dst, const float* src, size_t n, DistReduceOp
  */
 int cml_ring_allreduce(float* data, size_t count, int world_size, int rank, DistReduceOp op,
                        DistCommOps* ops, void* ctx) {
-    if (!data || !ops || world_size <= 0 || rank < 0 || rank >= world_size)
-        return -1;
-
-    if (world_size == 1) {
-        if (op == DIST_REDUCE_AVG) {
-        }
+    if (data && world_size == 1 && rank == 0)
         return 0;
-    }
-
-    if (!ops->send || !ops->recv)
+    size_t chunk = world_size > 0 ? (count + (size_t)world_size - 1) / (size_t)world_size : 0;
+    CMLRingExchange* ex = ring_open_checked(data, chunk, world_size, rank, ops, ctx);
+    if (!ex)
         return -1;
-
-    size_t chunk_size = (count + (size_t)world_size - 1) / (size_t)world_size;
-    float* recv_buf   = (float*)cml_malloc(chunk_size * sizeof(float));
-    if (!recv_buf)
-        return -1;
+    float* recv_buf = (float*)cml_malloc((chunk ? chunk : 1) * sizeof(float));
+    int rc = recv_buf ? ring_reduce_phase(ex, data, count, chunk, world_size, rank, 0, op, recv_buf)
+                      : -1;
 
     int left  = (rank - 1 + world_size) % world_size;
     int right = (rank + 1) % world_size;
-
     int send_shape[1], recv_shape[1];
-
-    for (int step = 0; step < world_size - 1; step++) {
-        int send_chunk = (rank - step + world_size) % world_size;
-        int recv_chunk = (rank - step - 1 + world_size) % world_size;
-
-        size_t send_offset = (size_t)send_chunk * chunk_size;
-        size_t recv_offset = (size_t)recv_chunk * chunk_size;
-        size_t send_count  = chunk_size;
-        size_t recv_count  = chunk_size;
-
-        if (send_offset + send_count > count)
-            send_count = (send_offset < count) ? count - send_offset : 0;
-        if (recv_offset + recv_count > count)
-            recv_count = (recv_offset < count) ? count - recv_offset : 0;
-
-        send_shape[0] = (int)send_count;
-        recv_shape[0] = (int)recv_count;
-
-        Tensor send_tensor = {0};
-        send_tensor.data   = data + send_offset;
-        send_tensor.numel  = send_count;
-        send_tensor.ndim   = 1;
-        send_tensor.shape  = send_shape;
-        send_tensor.dtype  = DTYPE_FLOAT32;
-
-        Tensor recv_tensor = {0};
-        recv_tensor.data   = recv_buf;
-        recv_tensor.numel  = recv_count;
-        recv_tensor.ndim   = 1;
-        recv_tensor.shape  = recv_shape;
-        recv_tensor.dtype  = DTYPE_FLOAT32;
-
-        int ret = cml_ring_sendrecv(ops, &send_tensor, right, &recv_tensor, left, step, ctx);
-        if (ret != 0) {
-            cml_free(recv_buf);
-            return -1;
-        }
-
-        if (recv_count > 0) {
-            apply_reduce_op(data + recv_offset, recv_buf, recv_count, op);
-        }
+    for (int step = 0; rc == 0 && step < world_size - 1; step++) {
+        int sc       = (rank - step + 1 + world_size) % world_size;
+        int rc_chunk = (rank - step + world_size) % world_size;
+        Tensor st, rt;
+        ring_view(&st, send_shape, data + (size_t)sc * chunk, chunk_len(sc, chunk, count));
+        ring_view(&rt, recv_shape, data + (size_t)rc_chunk * chunk,
+                  chunk_len(rc_chunk, chunk, count));
+        rc = cml_ring_exchange(ex, &st, right, &rt, left, world_size + step);
     }
-
-    for (int step = 0; step < world_size - 1; step++) {
-        int send_chunk = (rank - step + 1 + world_size) % world_size;
-        int recv_chunk = (rank - step + world_size) % world_size;
-
-        size_t send_offset = (size_t)send_chunk * chunk_size;
-        size_t recv_offset = (size_t)recv_chunk * chunk_size;
-        size_t send_count  = chunk_size;
-        size_t recv_count  = chunk_size;
-
-        if (send_offset + send_count > count)
-            send_count = (send_offset < count) ? count - send_offset : 0;
-        if (recv_offset + recv_count > count)
-            recv_count = (recv_offset < count) ? count - recv_offset : 0;
-
-        send_shape[0] = (int)send_count;
-        recv_shape[0] = (int)recv_count;
-
-        Tensor send_tensor = {0};
-        send_tensor.data   = data + send_offset;
-        send_tensor.numel  = send_count;
-        send_tensor.ndim   = 1;
-        send_tensor.shape  = send_shape;
-        send_tensor.dtype  = DTYPE_FLOAT32;
-
-        Tensor recv_tensor = {0};
-        recv_tensor.data   = data + recv_offset;
-        recv_tensor.numel  = recv_count;
-        recv_tensor.ndim   = 1;
-        recv_tensor.shape  = recv_shape;
-        recv_tensor.dtype  = DTYPE_FLOAT32;
-
-        int ret =
-            cml_ring_sendrecv(ops, &send_tensor, right, &recv_tensor, left, world_size + step, ctx);
-        if (ret != 0) {
-            cml_free(recv_buf);
-            return -1;
-        }
-    }
+    cml_ring_exchange_close(ex);
+    cml_free(recv_buf);
+    if (rc != 0)
+        return -1;
 
     if (op == DIST_REDUCE_AVG) {
         float scale = 1.0f / (float)world_size;
         for (size_t i = 0; i < count; i++)
             data[i] *= scale;
     }
+    return 0;
+}
 
+/** @brief Ring reduce-scatter of world_size*chunk float32 values; on success data[rank*chunk,
+ * (rank+1)*chunk) holds this rank's reduced slice (other slices hold partial sums).
+ * @param data (float*)
+ * @param chunk (size_t)
+ * @param world_size (int)
+ * @param rank (int)
+ * @param op (DistReduceOp)
+ * @param ops (DistCommOps*)
+ * @param ctx (void*)
+ * @return (int)
+ */
+int cml_ring_reduce_scatter(float* data, size_t chunk, int world_size, int rank, DistReduceOp op,
+                            DistCommOps* ops, void* ctx) {
+    if (data && world_size == 1 && rank == 0)
+        return 0;
+    CMLRingExchange* ex = ring_open_checked(data, chunk, world_size, rank, ops, ctx);
+    if (!ex)
+        return -1;
+    float* recv_buf = (float*)cml_malloc((chunk ? chunk : 1) * sizeof(float));
+    int rc = recv_buf ? ring_reduce_phase(ex, data, chunk * (size_t)world_size, chunk, world_size,
+                                          rank, -1, op, recv_buf)
+                      : -1;
+    cml_ring_exchange_close(ex);
     cml_free(recv_buf);
+    if (rc != 0)
+        return -1;
+    if (op == DIST_REDUCE_AVG) {
+        float* mine = data + (size_t)rank * chunk;
+        float scale = 1.0f / (float)world_size;
+        for (size_t i = 0; i < chunk; i++)
+            mine[i] *= scale;
+    }
     return 0;
 }

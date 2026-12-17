@@ -77,6 +77,8 @@ static int mpi_op_to_const(DistReduceOp op) {
  * @return (int)
  */
 static int mpi_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
+    if (!cml_dist_check_f32(tensor, "MPI allreduce"))
+        return -1;
     MPIContext* mpi = mpi_get_ctx(ctx);
     if (!mpi || !mpi->MPI_Allreduce || !tensor || !tensor->data ||
         tensor->numel > CML_MPI_MAX_COUNT)
@@ -115,6 +117,8 @@ static int mpi_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
  * @return (int)
  */
 static int mpi_broadcast(Tensor* tensor, int src_rank, void* ctx) {
+    if (!cml_dist_check_f32(tensor, "MPI broadcast"))
+        return -1;
     MPIContext* mpi = mpi_get_ctx(ctx);
     if (!mpi || !mpi->MPI_Bcast || !tensor || !tensor->data || tensor->numel > CML_MPI_MAX_COUNT)
         return -1;
@@ -145,6 +149,8 @@ static int mpi_barrier(void* ctx) {
  * @return (int)
  */
 static int mpi_allgather(Tensor** output, Tensor* input, void* ctx) {
+    if (!cml_dist_check_f32(input, "MPI allgather"))
+        return -1;
     MPIContext* mpi = mpi_get_ctx(ctx);
     if (!mpi || !mpi->MPI_Allgather || !output || !input || !input->data ||
         input->numel > CML_MPI_MAX_COUNT)
@@ -162,7 +168,8 @@ static int mpi_allgather(Tensor** output, Tensor* input, void* ctx) {
 
     if (result == 0) {
         for (int i = 0; i < world_size; i++) {
-            if (output[i] && output[i]->data && output[i]->numel >= (size_t)sendcount) {
+            if (output[i] && output[i]->data && output[i]->dtype == DTYPE_FLOAT32 &&
+                output[i]->numel >= (size_t)sendcount) {
                 memcpy(output[i]->data, recvbuf + (size_t)i * sendcount,
                        (size_t)sendcount * sizeof(float));
             }
@@ -183,6 +190,9 @@ static int mpi_allgather(Tensor** output, Tensor* input, void* ctx) {
  * @return (int)
  */
 static int mpi_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, void* ctx) {
+    if (!cml_dist_check_f32(input, "MPI reduce_scatter") ||
+        !cml_dist_check_f32(output, "MPI reduce_scatter"))
+        return -1;
     MPIContext* mpi = mpi_get_ctx(ctx);
     if (!mpi || !mpi->MPI_Reduce_scatter || !output || !input || !output->data || !input->data)
         return -1;
@@ -225,6 +235,8 @@ static int mpi_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, vo
  * @return (int)
  */
 static int mpi_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
+    if (!cml_dist_check_f32(tensor, "MPI send"))
+        return -1;
     MPIContext* mpi = mpi_get_ctx(ctx);
     if (!mpi || !mpi->MPI_Send || !tensor || !tensor->data || tensor->numel > CML_MPI_MAX_COUNT)
         return -1;
@@ -243,6 +255,8 @@ static int mpi_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
  * @return (int)
  */
 static int mpi_recv(Tensor* tensor, int src_rank, int tag, void* ctx) {
+    if (!cml_dist_check_f32(tensor, "MPI recv"))
+        return -1;
     MPIContext* mpi = mpi_get_ctx(ctx);
     if (!mpi || !mpi->MPI_Recv || !tensor || !tensor->data || tensor->numel > CML_MPI_MAX_COUNT)
         return -1;
@@ -267,6 +281,8 @@ typedef struct MPIAsyncWork {
  * @return (DistWork*)
  */
 static DistWork* mpi_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx) {
+    if (!cml_dist_check_f32(tensor, "MPI allreduce_async"))
+        return NULL;
     MPIContext* mpi = mpi_get_ctx(ctx);
     if (!mpi || !tensor || !tensor->data || tensor->numel > CML_MPI_MAX_COUNT)
         return NULL;
