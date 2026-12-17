@@ -6615,7 +6615,7 @@ void cml_reset_exec_stats(void) {
 
 #define cml_ir_use_fusion_scheduler() cml_ir_fusion_enabled()
 
-static CMLTinyJit* g_tinyjit = NULL;
+static _Thread_local CMLTinyJit* g_tinyjit = NULL;
 
 /**
  * Replay hits on the process-global TinyJit (opt-in TINYJIT_REPLAY path). Lets a

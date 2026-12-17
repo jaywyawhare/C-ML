@@ -561,10 +561,23 @@ void cml_kernel_cache_set_free_fn(CMLKernelBackend backend, CMLKernelFreeFn free
 }
 
 /**
- * One-time constructor for the process-wide default kernel cache.
+ * Free the process-wide default kernel cache at exit.
  * @return (void)
  */
-static void default_cache_init(void) { g_default_cache = cml_kernel_cache_create(256); }
+static void default_cache_free(void) {
+    cml_kernel_cache_free(g_default_cache);
+    g_default_cache = NULL;
+}
+
+/**
+ * Create the default cache and free it at exit.
+ * @return (void)
+ */
+static void default_cache_init(void) {
+    g_default_cache = cml_kernel_cache_create(256);
+    if (g_default_cache)
+        atexit(default_cache_free);
+}
 
 /**
  * Lazily-created process-wide default kernel cache.

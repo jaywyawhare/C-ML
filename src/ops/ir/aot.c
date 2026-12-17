@@ -18,32 +18,16 @@
 #include "core/dynlib.h"
 #include <ctype.h>
 #include <unistd.h>
+#include <spawn.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 
 extern const char cml_dtype_convert_src[];
 
 #ifdef CML_HAS_LLVM_BACKEND
 #include "ops/ir/llvm/llvm_backend.h"
 #endif
-
-static bool aot_validate_path(const char* path) __attribute__((unused));
-/**
- * Reject paths containing shell metacharacters before they reach popen/system.
- * @param path (const char*)
- * @return (bool)
- */
-static bool aot_validate_path(const char* path) {
-    if (!path)
-        return false;
-    for (const char* p = path; *p; p++) {
-        if (*p == ';' || *p == '|' || *p == '&' || *p == '$' || *p == '`' || *p == '\n' ||
-            *p == '\r' || *p == '(' || *p == ')' || *p == '{' || *p == '}' || *p == '<' ||
-            *p == '>' || *p == '!' || *p == '\\' || *p == '\'' || *p == '"') {
-            LOG_ERROR("Unsafe character '%c' in path: %s", *p, path);
-            return false;
-        }
-    }
-    return true;
-}
 
 /**
  * Return the default AOT compile options (O3, shared lib, PIC, header on).
@@ -69,7 +53,7 @@ AOTCompileOptions cml_aot_default_options(void) {
  * @return const char* */
 static const char* aot_tmp_dir(void) {
     const char* dir = getenv("TMPDIR");
-    if (!dir || !*dir || strlen(dir) > 200 || strpbrk(dir, " \t") || !aot_validate_path(dir))
+    if (!dir || !*dir || strlen(dir) > 200)
         return "/tmp";
     return dir;
 }
@@ -1457,30 +1441,30 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
     return emit_ok;
 }
 
+extern char** environ;
+
 /**
- * Run `cmd`, echoing its output under `tool`, then delete `cleanup_path`.
+ * Run argv[0] with `argv` (no shell, so paths need no quoting), then delete `cleanup_path`.
  * Returns 0 on success, -1 when the tool could not run or exited non-zero.
- * @param tool (const char*)
- * @param cmd (const char*)
+ * @param argv (char* const*)
  * @param cleanup_path (const char*)
  * @return (int)
  */
-static int aot_run_tool(const char* tool, const char* cmd, const char* cleanup_path) {
-    FILE* proc = popen(cmd, "r");
-    if (!proc) {
-        LOG_ERROR("Failed to invoke %s: %s", tool, cmd);
-        remove(cleanup_path);
+static int aot_run_tool(char* const* argv, const char* cleanup_path) {
+    pid_t pid;
+    int rc     = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+    int status = 0;
+    if (rc == 0) {
+        while (waitpid(pid, &status, 0) < 0)
+            ;
+    }
+    remove(cleanup_path);
+    if (rc != 0) {
+        LOG_ERROR("Failed to invoke %s", argv[0]);
         return -1;
     }
-
-    char proc_buf[256];
-    while (fgets(proc_buf, sizeof(proc_buf), proc))
-        LOG_INFO("%s: %s", tool, proc_buf);
-
-    int status = pclose(proc);
-    remove(cleanup_path);
-    if (status != 0) {
-        LOG_ERROR("%s failed with status %d", tool, status);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        LOG_ERROR("%s failed with status %d", argv[0], status);
         return -1;
     }
     return 0;
@@ -1505,21 +1489,7 @@ static int aot_compile_graph(CMLGraph_t ir, const char* output_path,
         return -1;
     }
 
-    if (!aot_validate_path(output_path)) {
-        LOG_ERROR("Unsafe output path rejected");
-        return -1;
-    }
-
     AOTCompileOptions opts = options ? *options : cml_aot_default_options();
-
-    if (opts.target_triple && !aot_validate_path(opts.target_triple)) {
-        LOG_ERROR("Unsafe target_triple rejected");
-        return -1;
-    }
-    if (opts.cpu && !aot_validate_path(opts.cpu)) {
-        LOG_ERROR("Unsafe cpu option rejected");
-        return -1;
-    }
 
     const char* func_name = opts.function_name ? opts.function_name : "cml_model_forward";
 
@@ -1588,19 +1558,19 @@ static int aot_compile_graph(CMLGraph_t ir, const char* output_path,
     }
 
     if (opts.format == AOT_FORMAT_OBJECT) {
-        char cmd[1024];
-        snprintf(cmd, sizeof(cmd), "cc -O2 -ffp-contract=off -c -o %s %s", output_path, tmp_c_path);
-        if (aot_run_tool("cc", cmd, tmp_c_path) != 0)
+        char* const argv[] = {
+            "cc", "-O2", "-ffp-contract=off", "-c", "-o", (char*)output_path, tmp_c_path, NULL};
+        if (aot_run_tool(argv, tmp_c_path) != 0)
             return -1;
         LOG_INFO("AOT: compiled object file %s", output_path);
         return 0;
     }
 
     if (opts.format == AOT_FORMAT_SHARED_LIB) {
-        char cmd[1024];
-        snprintf(cmd, sizeof(cmd), "cc -O2 -ffp-contract=off -fPIC -shared -o %s %s -lm",
-                 output_path, tmp_c_path);
-        if (aot_run_tool("cc", cmd, tmp_c_path) != 0)
+        char* const argv[] = {"cc",      "-O2", "-ffp-contract=off", "-fPIC",
+                              "-shared", "-o",  (char*)output_path,  tmp_c_path,
+                              "-lm",     NULL};
+        if (aot_run_tool(argv, tmp_c_path) != 0)
             return -1;
         LOG_INFO("AOT: compiled shared library %s", output_path);
         return 0;
@@ -1617,20 +1587,14 @@ static int aot_compile_graph(CMLGraph_t ir, const char* output_path,
         }
         close(obj_fd);
 
-        char cmd[2048];
-        snprintf(cmd, sizeof(cmd), "cc -O2 -ffp-contract=off -c -o %s %s", tmp_o_path, tmp_c_path);
-        if (aot_run_tool("cc", cmd, tmp_c_path) != 0) {
+        char* const cc_argv[] = {"cc", "-O2",      "-ffp-contract=off", "-c",
+                                 "-o", tmp_o_path, tmp_c_path,          NULL};
+        if (aot_run_tool(cc_argv, tmp_c_path) != 0) {
             remove(tmp_o_path);
             return -1;
         }
-
-        if (!aot_validate_path(tmp_o_path)) {
-            LOG_ERROR("Unsafe temp object path");
-            remove(tmp_o_path);
-            return -1;
-        }
-        snprintf(cmd, sizeof(cmd), "ar rcs %s %s", output_path, tmp_o_path);
-        if (aot_run_tool("ar", cmd, tmp_o_path) != 0)
+        char* const ar_argv[] = {"ar", "rcs", (char*)output_path, tmp_o_path, NULL};
+        if (aot_run_tool(ar_argv, tmp_o_path) != 0)
             return -1;
         LOG_INFO("AOT: created static library %s", output_path);
         return 0;
@@ -1705,8 +1669,8 @@ static void aot_fused_chunk(void* data, size_t start, size_t end) {
 #endif
 
 #ifdef CML_HAS_LLVM_BACKEND
-static CMLKernelCache* g_aot_cache;
 static pthread_mutex_t g_aot_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_aot_cache_once  = PTHREAD_ONCE_INIT;
 
 /**
  * Release a cached model.
@@ -1716,14 +1680,145 @@ static pthread_mutex_t g_aot_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static void aot_kernel_free(void* model) { cml_aot_free(model); }
 
 /**
- * Release cached compiled models at exit.
+ * Register the AOT model destructor with the default kernel cache.
  * @return void
  */
-static void aot_cache_free(void) { cml_kernel_cache_free(g_aot_cache); }
+static void aot_cache_init(void) {
+    cml_kernel_cache_set_free_fn(CML_KERNEL_CPU_AOT, aot_kernel_free);
+}
+
+/**
+ * Directory for compiled fused kernels kept across processes ($CACHE_DIR/aot or
+ * ~/.cache/cml/aot), created on demand; NULL when CACHELEVEL < 2 or it cannot be made.
+ * @param buf (char*)
+ * @param len (size_t)
+ * @return (const char*)
+ */
+static const char* aot_disk_dir(char* buf, size_t len) {
+    if (cml_flag(CML_FLAG_CACHELEVEL) < 2)
+        return NULL;
+    const char* base = getenv("CACHE_DIR");
+    const char* home = getenv("HOME");
+    if (base && *base)
+        snprintf(buf, len, "%s/aot", base);
+    else if (home && *home)
+        snprintf(buf, len, "%s/.cache/cml/aot", home);
+    else
+        return NULL;
+    for (char* p = buf + 1; *p; p++) {
+        if (*p != '/')
+            continue;
+        *p = '\0';
+        mkdir(buf, 0755);
+        *p = '/';
+    }
+    if (mkdir(buf, 0755) != 0 && errno != EEXIST)
+        return NULL;
+    return buf;
+}
+
+/**
+ * True when `path` holds exactly `len` bytes equal to `data`.
+ * @param path (const char*)
+ * @param data (const char*)
+ * @param len (size_t)
+ * @return (bool)
+ */
+static bool aot_file_equals(const char* path, const char* data, size_t len) {
+    FILE* f = fopen(path, "rb");
+    if (!f)
+        return false;
+    bool same = true;
+    char buf[4096];
+    size_t off = 0, n;
+    while (same && (n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        same = off + n <= len && memcmp(buf, data + off, n) == 0;
+        off += n;
+    }
+    fclose(f);
+    return same && off == len;
+}
+
+/**
+ * Load the kernel compiled from `source` from the disk cache, compiling and publishing it there
+ * on a miss. The source is stored beside the library and compared on load, so a hash collision
+ * can never load the wrong kernel. Files are renamed into place, so concurrent processes only ever
+ * see complete files.
+ * @param graph (struct CMLGraph*)
+ * @param opts (const AOTCompileOptions*)
+ * @param key (uint64_t)
+ * @param source (const char*)
+ * @param source_len (size_t)
+ * @return (CMLAOTModel*)
+ */
+static CMLAOTModel* aot_compile_cached(struct CMLGraph* graph, const AOTCompileOptions* opts,
+                                       uint64_t key, const char* source, size_t source_len) {
+    char dir[320], so_path[400], src_path[400];
+    if (aot_disk_dir(dir, sizeof(dir))) {
+        snprintf(so_path, sizeof(so_path), "%s/%016llx.so", dir, (unsigned long long)key);
+        snprintf(src_path, sizeof(src_path), "%s/%016llx.c", dir, (unsigned long long)key);
+        if (aot_file_equals(src_path, source, source_len)) {
+            CMLAOTModel* m = cml_aot_load(so_path);
+            if (m)
+                return m;
+        }
+        char tmp_so[440], tmp_src[440];
+        snprintf(tmp_so, sizeof(tmp_so), "%s.%ld.tmp", so_path, (long)getpid());
+        snprintf(tmp_src, sizeof(tmp_src), "%s.%ld.tmp", src_path, (long)getpid());
+        if (cml_aot_compile(graph, tmp_so, opts) == 0) {
+            FILE* f    = fopen(tmp_src, "wb");
+            bool wrote = f && fwrite(source, 1, source_len, f) == source_len;
+            if (f)
+                wrote = fclose(f) == 0 && wrote;
+            if (wrote && rename(tmp_so, so_path) == 0 && rename(tmp_src, src_path) == 0) {
+                CMLAOTModel* m = cml_aot_load(so_path);
+                if (m)
+                    return m;
+            }
+        }
+        remove(tmp_so);
+        remove(tmp_src);
+    }
+    char tmp_dir[256];
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/cml_fused_XXXXXX", aot_tmp_dir());
+    if (!mkdtemp(tmp_dir))
+        return NULL;
+    char path[320];
+    snprintf(path, sizeof(path), "%s/kernel.so", tmp_dir);
+    CMLAOTModel* model = cml_aot_compile(graph, path, opts) == 0 ? cml_aot_load(path) : NULL;
+    remove(path);
+    rmdir(tmp_dir);
+    return model;
+}
+
+/**
+ * Look up the compiled model for `source` in the default kernel cache, taking a reference.
+ * Caller holds g_aot_cache_lock.
+ * @param cache (CMLKernelCache*)
+ * @param key (uint64_t)
+ * @param source (const char*)
+ * @param source_len (size_t)
+ * @param entry_out (CMLKernelEntry**)
+ * @return (CMLAOTModel*)
+ */
+static CMLAOTModel* aot_cache_get(CMLKernelCache* cache, uint64_t key, const char* source,
+                                  size_t source_len, CMLKernelEntry** entry_out) {
+    CMLKernelEntry* entry = cml_kernel_cache_lookup(cache, key);
+    CMLAOTModel* cached   = entry ? entry->compiled : NULL;
+    *entry_out            = entry;
+    if (cached && cached->cache_key_len == source_len &&
+        memcmp(cached->cache_key, source, source_len) == 0) {
+        __atomic_add_fetch(&cached->ref_count, 1, __ATOMIC_RELAXED);
+        return cached;
+    }
+    return NULL;
+}
 #endif
 
 /**
- * Compile fusion.
+ * Compile a fused elementwise node to a native kernel. Compiled kernels are shared through the
+ * default kernel cache, keyed by their generated source; the C compiler runs outside the cache
+ * lock and its output is kept on disk for later processes.
  * @param node struct IRNode*
  * @return CMLAOTModel*
  */
@@ -1747,43 +1842,37 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
         return NULL;
     }
     uint64_t key = cml_fnv1a_bytes((uint64_t)CML_KERNEL_CPU_AOT, source, source_len);
-    pthread_mutex_lock(&g_aot_cache_lock);
-    if (!g_aot_cache) {
-        g_aot_cache = cml_kernel_cache_create(256);
-        if (g_aot_cache) {
-            cml_kernel_cache_set_free_fn(CML_KERNEL_CPU_AOT, aot_kernel_free);
-            atexit(aot_cache_free);
-        }
-    }
-    CMLKernelEntry* entry = cml_kernel_cache_lookup(g_aot_cache, key);
-    CMLAOTModel* cached   = entry ? entry->compiled : NULL;
-    if (cached && cached->cache_key_len == source_len &&
-        memcmp(cached->cache_key, source, source_len) == 0) {
-        __atomic_add_fetch(&cached->ref_count, 1, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&g_aot_cache_lock);
-        free(source);
-        return cached;
-    }
-    char dir[256];
-    snprintf(dir, sizeof(dir), "%s/cml_fused_XXXXXX", aot_tmp_dir());
-    if (!mkdtemp(dir)) {
-        pthread_mutex_unlock(&g_aot_cache_lock);
+    pthread_once(&g_aot_cache_once, aot_cache_init);
+    CMLKernelCache* cache = cml_kernel_cache_get_default();
+    if (!cache) {
         free(source);
         return NULL;
     }
-    char path[320];
-    snprintf(path, sizeof(path), "%s/kernel.so", dir);
-    CMLAOTModel* model = cml_aot_compile(&graph, path, &opts) == 0 ? cml_aot_load(path) : NULL;
-    remove(path);
-    rmdir(dir);
+    CMLKernelEntry* entry;
+    pthread_mutex_lock(&g_aot_cache_lock);
+    CMLAOTModel* cached = aot_cache_get(cache, key, source, source_len, &entry);
+    pthread_mutex_unlock(&g_aot_cache_lock);
+    if (cached) {
+        free(source);
+        return cached;
+    }
+
+    CMLAOTModel* model = aot_compile_cached(&graph, &opts, key, source, source_len);
     if (!model) {
-        pthread_mutex_unlock(&g_aot_cache_lock);
         free(source);
         return NULL;
     }
     model->cache_key     = source;
     model->cache_key_len = source_len;
-    if (!entry && cml_kernel_cache_insert(g_aot_cache, key, CML_KERNEL_CPU_AOT, model, 0) == 0)
+
+    pthread_mutex_lock(&g_aot_cache_lock);
+    cached = aot_cache_get(cache, key, source, source_len, &entry);
+    if (cached) {
+        pthread_mutex_unlock(&g_aot_cache_lock);
+        cml_aot_free(model);
+        return cached;
+    }
+    if (!entry && cml_kernel_cache_insert(cache, key, CML_KERNEL_CPU_AOT, model, 0) == 0)
         __atomic_add_fetch(&model->ref_count, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_aot_cache_lock);
     return model;
