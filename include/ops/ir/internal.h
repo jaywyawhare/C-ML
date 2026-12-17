@@ -182,6 +182,7 @@ struct CMLGraph {
     int detached_cap;
 
     CMLInternTable* intern_table;
+    struct CMLCustomNode* custom_nodes;
 };
 
 #define CML_FNV_OFFSET_BASIS 0xcbf29ce484222325ULL

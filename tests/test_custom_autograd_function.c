@@ -215,6 +215,29 @@ static int test_custom_upstream_grad(void) {
     return ok;
 }
 
+/**
+ * A custom node recorded without a backward belongs to its graph: resetting the graph releases
+ * the references it held, so nothing outlives the graph.
+ * @return int - 1 on pass
+ */
+static int test_custom_node_owned_by_graph(void) {
+    float x_data[] = {1.0f, -2.0f};
+    Tensor* x      = cml_tensor_1d(x_data, 2);
+    REQUIRE(x);
+    cml_set_requires_grad(x, true);
+    int base_refs    = x->ref_count;
+    int base_pins    = x->external_refs;
+    Tensor* inputs[] = {x};
+    Tensor* y = cml_autograd_function_apply(square_forward, square_backward, inputs, 1, NULL);
+    REQUIRE(y);
+    int ok = x->ref_count > base_refs && x->external_refs > base_pins;
+    tensor_free(y);
+    cml_reset_ir_context();
+    ok &= x->ref_count == base_refs && x->external_refs == base_pins;
+    tensor_free(x);
+    return ok;
+}
+
 int main(void) {
     printf("Custom Autograd Function Tests\n");
     cml_init();
@@ -223,6 +246,7 @@ int main(void) {
     TEST(custom_square_finite_diff);
     TEST(custom_muladd);
     TEST(custom_upstream_grad);
+    TEST(custom_node_owned_by_graph);
 
     cml_autograd_custom_reset();
     return TEST_SUMMARY();

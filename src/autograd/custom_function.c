@@ -8,7 +8,6 @@
 #include "alloc/cml_allocator.h"
 #include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
 
 struct CMLAutogradContext {
     Tensor** saved;
@@ -16,7 +15,7 @@ struct CMLAutogradContext {
     void* data;
 };
 
-typedef struct CustomNode {
+typedef struct CMLCustomNode {
     Tensor* output;
     Tensor** inputs;
     int n_inputs;
@@ -25,12 +24,9 @@ typedef struct CustomNode {
     void* user_data;
     CMLAutogradContext* ctx;
     bool consumed;
-    struct CustomNode* next;
+    struct CMLCustomNode* next;
 } CustomNode;
 
-static CustomNode* g_nodes_head      = NULL;
-static CustomNode* g_nodes_tail      = NULL;
-static pthread_mutex_t g_nodes_lock  = PTHREAD_MUTEX_INITIALIZER;
 static bool g_warned_double_backward = false;
 
 /**
@@ -148,7 +144,8 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
         return out;
     }
 
-    if (tensor_realize(out) != 0) {
+    CMLGraph_t graph = cml_ir_get_or_create_context();
+    if (!graph || tensor_realize(out) != 0) {
         ctx_free(ctx);
         return out;
     }
@@ -179,15 +176,9 @@ Tensor* cml_autograd_function_apply(CMLCustomForward fwd, CMLCustomBackward bwd,
     node->user_data = user_data;
     node->ctx       = ctx;
     node->consumed  = false;
-    node->next      = NULL;
 
-    pthread_mutex_lock(&g_nodes_lock);
-    if (g_nodes_tail)
-        g_nodes_tail->next = node;
-    else
-        g_nodes_head = node;
-    g_nodes_tail = node;
-    pthread_mutex_unlock(&g_nodes_lock);
+    node->next          = graph->custom_nodes;
+    graph->custom_nodes = node;
 
     return out;
 }
@@ -240,12 +231,9 @@ static void run_node_backward(CustomNode* node) {
     }
 }
 
-void cml_autograd_custom_backward_sweep(bool retain_graph, bool create_graph) {
-    pthread_mutex_lock(&g_nodes_lock);
-    if (!g_nodes_head) {
-        pthread_mutex_unlock(&g_nodes_lock);
+void cml_autograd_custom_backward_sweep(CMLGraph_t graph, bool retain_graph, bool create_graph) {
+    if (!graph || !graph->custom_nodes)
         return;
-    }
 
     if (create_graph && !g_warned_double_backward) {
         LOG_WARNING("custom autograd function: create_graph (double-backward) is not "
@@ -253,70 +241,38 @@ void cml_autograd_custom_backward_sweep(bool retain_graph, bool create_graph) {
         g_warned_double_backward = true;
     }
 
-    CustomNode* head = g_nodes_head;
-    g_nodes_head     = NULL;
-    g_nodes_tail     = NULL;
-    pthread_mutex_unlock(&g_nodes_lock);
-
-    int count = 0;
-    for (CustomNode* p = head; p; p = p->next)
-        count++;
-    CustomNode** arr = cml_malloc((size_t)count * sizeof(CustomNode*));
-    if (!arr) {
-        LOG_ERROR("custom backward sweep: allocation failed");
-    } else {
-        int idx = 0;
-        for (CustomNode* p = head; p; p = p->next)
-            arr[idx++] = p;
-
-        for (int i = count - 1; i >= 0; i--) {
-            CustomNode* node = arr[i];
-            if (node->consumed || !node->output->grad)
-                continue;
-            run_node_backward(node);
-            node->consumed = true;
-        }
-        cml_free(arr);
+    for (CustomNode* node = graph->custom_nodes; node; node = node->next) {
+        if (node->consumed || !node->output->grad)
+            continue;
+        run_node_backward(node);
+        node->consumed = true;
     }
 
-    CustomNode* keep_head = NULL;
-    CustomNode* keep_tail = NULL;
-    CustomNode* cur       = head;
-    while (cur) {
-        CustomNode* next = cur->next;
+    CustomNode** link = &graph->custom_nodes;
+    while (*link) {
+        CustomNode* cur = *link;
         if ((cur->consumed && !retain_graph) || cur->output->ref_count <= 1) {
+            *link = cur->next;
             node_free(cur);
         } else {
             cur->consumed = false;
-            cur->next     = NULL;
-            if (keep_tail)
-                keep_tail->next = cur;
-            else
-                keep_head = cur;
-            keep_tail = cur;
+            link          = &cur->next;
         }
-        cur = next;
     }
-
-    pthread_mutex_lock(&g_nodes_lock);
-    if (keep_head) {
-        keep_tail->next = g_nodes_head;
-        if (!g_nodes_tail)
-            g_nodes_tail = keep_tail;
-        g_nodes_head = keep_head;
-    }
-    pthread_mutex_unlock(&g_nodes_lock);
 }
 
-void cml_autograd_custom_reset(void) {
-    pthread_mutex_lock(&g_nodes_lock);
-    CustomNode* cur = g_nodes_head;
+void cml_autograd_custom_graph_free(CMLGraph_t graph) {
+    if (!graph)
+        return;
+    CustomNode* cur     = graph->custom_nodes;
+    graph->custom_nodes = NULL;
     while (cur) {
         CustomNode* next = cur->next;
         node_free(cur);
         cur = next;
     }
-    g_nodes_head = NULL;
-    g_nodes_tail = NULL;
-    pthread_mutex_unlock(&g_nodes_lock);
+}
+
+void cml_autograd_custom_reset(void) {
+    cml_autograd_custom_graph_free(cml_ir_get_or_create_context());
 }

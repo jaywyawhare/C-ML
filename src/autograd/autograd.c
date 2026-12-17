@@ -376,7 +376,7 @@ int tensor_backward_ex(Tensor* tensor, Tensor* gradient, bool retain_graph, bool
         return -1;
     }
     training_metrics_auto_capture_loss(tensor);
-    cml_autograd_custom_backward_sweep(retain_graph, create_graph);
+    cml_autograd_custom_backward_sweep(tensor->ir_context, retain_graph, create_graph);
     if (!retain_graph && !create_graph)
         cml_ir_release_grad_graph(tensor->ir_node);
 

@@ -79,16 +79,24 @@ void cml_autograd_ctx_set_data(CMLAutogradContext* ctx, void* p);
 void* cml_autograd_ctx_get_data(CMLAutogradContext* ctx);
 
 /**
- * Run any pending custom backward functions; invoked by tensor_backward after
- * the reverse pass. A no-op when no custom nodes are registered.
+ * Run the pending custom backward functions owned by graph; invoked by tensor_backward after
+ * the reverse pass. A no-op when graph owns no custom nodes.
+ * @param graph (CMLGraph_t)
  * @param retain_graph (bool)
  * @param create_graph (bool)
  * @return (void)
  */
-void cml_autograd_custom_backward_sweep(bool retain_graph, bool create_graph);
+void cml_autograd_custom_backward_sweep(CMLGraph_t graph, bool retain_graph, bool create_graph);
 
 /**
- * Drop every registered custom node, releasing the references it holds on its tensors.
+ * Free every custom node owned by graph, releasing the references it holds; cml_ir_free calls it.
+ * @param graph (CMLGraph_t)
+ * @return (void)
+ */
+void cml_autograd_custom_graph_free(CMLGraph_t graph);
+
+/**
+ * Drop the custom nodes owned by the calling thread's current IR graph.
  * @return (void)
  */
 void cml_autograd_custom_reset(void);

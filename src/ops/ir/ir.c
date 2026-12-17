@@ -16,6 +16,7 @@ static int cml_stack_is_internal(const char* folded);
 #include "ops/ir/context.h"
 #include "ops/uops.h"
 #include "autograd/autograd.h"
+#include "autograd/custom_function.h"
 #include "core/logging.h"
 #include "tensor/tensor.h"
 #include <stdlib.h>
@@ -1387,6 +1388,7 @@ void cml_ir_free(CMLGraph_t ir) {
         return;
 
     cml_ir_clear_global_if_current(ir);
+    cml_autograd_custom_graph_free(ir);
 
     FreedSet freed = {0};
     freed.cap      = 64;
