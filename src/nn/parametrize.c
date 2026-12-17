@@ -51,6 +51,28 @@ Tensor* cml_nn_weight_norm(Tensor* v, Tensor* g, int dim) {
     return (dim == 0) ? wt : cml_transpose(wt, 0, dim);
 }
 
+/**
+ * Power-iteration half step v = normalize(W^T u).
+ * @param wd (const float*) row-major W [m, n]
+ * @param ud (const float*) u [m]
+ * @param vbuf (float*) output v [n]
+ * @param m (int)
+ * @param n (int)
+ */
+static void spectral_v_step(const float* wd, const float* ud, float* vbuf, int m, int n) {
+    float vn = 0.0f;
+    for (int j = 0; j < n; j++) {
+        float s = 0.0f;
+        for (int i = 0; i < m; i++)
+            s += wd[(size_t)i * n + j] * ud[i];
+        vbuf[j] = s;
+        vn += s * s;
+    }
+    vn = sqrtf(vn) + 1e-12f;
+    for (int j = 0; j < n; j++)
+        vbuf[j] /= vn;
+}
+
 Tensor* cml_nn_spectral_norm(Tensor* W, Tensor* u, int n_power_iterations) {
     if (!W || !u || W->ndim != 2)
         return NULL;
@@ -59,30 +81,28 @@ Tensor* cml_nn_spectral_norm(Tensor* W, Tensor* u, int n_power_iterations) {
     if (u->ndim != 1 || u->shape[0] != m || W->dtype != DTYPE_FLOAT32 || u->dtype != DTYPE_FLOAT32)
         return NULL;
 
-    if (tensor_ensure_executed(W) != 0)
+    if (!tensor_is_contiguous(u))
         return NULL;
-    const float* wd = (const float*)tensor_data_ptr(W);
+    Tensor* Wc = tensor_is_contiguous(W) ? W : tensor_contiguous(W);
+    if (!Wc || tensor_ensure_executed(Wc) != 0) {
+        if (Wc && Wc != W)
+            tensor_free(Wc);
+        return NULL;
+    }
+    const float* wd = (const float*)tensor_data_ptr(Wc);
     float* ud       = (float*)tensor_data_ptr(u);
-    if (!wd || !ud)
+    float* vbuf     = (wd && ud) ? (float*)cml_malloc((size_t)n * sizeof(float)) : NULL;
+    if (!vbuf) {
+        if (Wc != W)
+            tensor_free(Wc);
         return NULL;
+    }
 
-    float* vbuf = (float*)cml_malloc((size_t)n * sizeof(float));
-    if (!vbuf)
-        return NULL;
-
-    for (int it = 0; it < n_power_iterations; it++) {
-        float vn = 0.0f;
-        for (int j = 0; j < n; j++) {
-            float s = 0.0f;
-            for (int i = 0; i < m; i++)
-                s += wd[(size_t)i * n + j] * ud[i];
-            vbuf[j] = s;
-            vn += s * s;
-        }
-        vn = sqrtf(vn) + 1e-12f;
-        for (int j = 0; j < n; j++)
-            vbuf[j] /= vn;
-
+    int iters = n_power_iterations > 0 ? n_power_iterations : 0;
+    if (iters == 0)
+        spectral_v_step(wd, ud, vbuf, m, n);
+    for (int it = 0; it < iters; it++) {
+        spectral_v_step(wd, ud, vbuf, m, n);
         float un = 0.0f;
         for (int i = 0; i < m; i++) {
             float s = 0.0f;
@@ -95,6 +115,8 @@ Tensor* cml_nn_spectral_norm(Tensor* W, Tensor* u, int n_power_iterations) {
         for (int i = 0; i < m; i++)
             ud[i] /= un;
     }
+    if (Wc != W)
+        tensor_free(Wc);
 
     int v_sh[2]   = {n, 1};
     Tensor* v_col = const_like(v_sh, 2, W);

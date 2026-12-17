@@ -116,7 +116,8 @@ int sequential_add(Sequential* seq, Module* module) {
     }
 
     seq->modules[seq->num_modules] = module;
-    int module_index               = seq->num_modules;
+    module_add_child((Module*)seq, module);
+    int module_index = seq->num_modules;
     seq->num_modules++;
 
     Parameter** params = NULL;

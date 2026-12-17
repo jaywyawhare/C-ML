@@ -8,70 +8,48 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.Dropout forward: in training, zero elements with probability p and scale the
- * survivors by 1/(1-p); in eval it is a no-op (identity copy). Returns NULL on failure.
+ * Functional dropout: when training with 0 < p, zero each element with probability p and scale
+ * survivors by 1/(1-p) as a new lazy tensor; otherwise return x itself. NULL on failure.
+ * @param x (Tensor*)
+ * @param p (float)
+ * @param training (bool)
+ * @return (Tensor*)
+ */
+Tensor* nn_dropout_apply(Tensor* x, float p, bool training) {
+    if (!x || !training || !(p > 0.0f))
+        return x;
+    TensorConfig cfg = {
+        .dtype = x->dtype, .device = x->device, .has_dtype = true, .has_device = true};
+    if (p >= 1.0f)
+        return tensor_zeros(x->shape, x->ndim, &cfg);
+    Tensor* rand      = tensor_rand(x->shape, x->ndim, &cfg);
+    Tensor* threshold = tensor_full(x->shape, x->ndim, &cfg, p);
+    Tensor* scale     = tensor_full(x->shape, x->ndim, &cfg, 1.0f / (1.0f - p));
+    Tensor* keep      = rand && threshold && scale ? uop_cmpgt(rand, threshold) : NULL;
+    Tensor* mask      = keep ? uop_mul(keep, scale) : NULL;
+    tensor_free(rand);
+    tensor_free(threshold);
+    tensor_free(scale);
+    tensor_free(keep);
+    if (!mask)
+        return NULL;
+    Tensor* out = uop_mul(x, mask);
+    tensor_free(mask);
+    return out;
+}
+
+/**
+ * torch.nn.Dropout forward: functional dropout in training mode, identity (the input itself) in
+ * eval mode.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
  */
 static Tensor* dropout_forward(Module* module, Tensor* input) {
     Dropout* dropout = (Dropout*)module;
-
     if (!dropout || !input)
         return NULL;
-    if (module_is_training(module)) {
-        TensorConfig config = (TensorConfig){
-            .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-
-        if (dropout->p <= 0.0f) {
-            Tensor* ones = tensor_ones(input->shape, input->ndim, &config);
-            if (!ones)
-                return NULL;
-            Tensor* out = uop_mul(input, ones);
-            tensor_free(ones);
-            return out;
-        }
-        if (dropout->p >= 1.0f) {
-            return tensor_zeros(input->shape, input->ndim, &config);
-        }
-
-        Tensor* rand      = tensor_rand(input->shape, input->ndim, &config);
-        Tensor* threshold = tensor_full(input->shape, input->ndim, &config, dropout->p);
-        Tensor* scale = tensor_full(input->shape, input->ndim, &config, 1.0f / (1.0f - dropout->p));
-        if (!rand || !threshold || !scale) {
-            tensor_free(rand);
-            tensor_free(threshold);
-            tensor_free(scale);
-            return NULL;
-        }
-
-        Tensor* keep = uop_cmpgt(rand, threshold);
-        tensor_free(rand);
-        tensor_free(threshold);
-        if (!keep) {
-            tensor_free(scale);
-            return NULL;
-        }
-
-        Tensor* mask = uop_mul(keep, scale);
-        tensor_free(keep);
-        tensor_free(scale);
-        if (!mask)
-            return NULL;
-
-        Tensor* output = uop_mul(input, mask);
-        tensor_free(mask);
-        return output;
-    }
-
-    TensorConfig config = (TensorConfig){
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-    Tensor* ones = tensor_ones(input->shape, input->ndim, &config);
-    if (!ones)
-        return NULL;
-    Tensor* out = uop_mul(input, ones);
-    tensor_free(ones);
-    return out;
+    return nn_dropout_apply(input, dropout->p, module_is_training(module));
 }
 
 /**

@@ -127,15 +127,11 @@ Tensor* cml_lora_linear_forward(CMLLoRALinear* lora, Tensor* input) {
         return NULL;
     }
 
-    int batch = input->shape[0];
-    int in_f  = input->shape[1];
-
+    int in_f = input->shape[1];
     if (in_f != lora->in_features) {
         LOG_ERROR("Input in_features mismatch: got %d, expected %d", in_f, lora->in_features);
         return NULL;
     }
-
-    int out_f = lora->out_features;
 
     Tensor* base = uop_linear(input, lora->base_weight, NULL);
     if (!base)
@@ -144,21 +140,28 @@ Tensor* cml_lora_linear_forward(CMLLoRALinear* lora, Tensor* input) {
         return base;
     }
 
-    Tensor* tmp = uop_linear(input, lora->lora_A, NULL);
-    if (!tmp)
+    Tensor* scaled = cml_lora_delta(input, lora->lora_A, lora->lora_B, lora->scaling);
+    return scaled ? uop_add(base, scaled) : NULL;
+}
+
+/**
+ * Lazy, differentiable LoRA update scaling * ((x @ A^T) @ B^T) for 2D x [batch, in_features].
+ * @param input (Tensor*)
+ * @param lora_A (Tensor*) [rank, in_features]
+ * @param lora_B (Tensor*) [out_features, rank]
+ * @param scaling (float)
+ * @return (Tensor*)
+ */
+Tensor* cml_lora_delta(Tensor* input, Tensor* lora_A, Tensor* lora_B, float scaling) {
+    if (!input || !lora_A || !lora_B || input->ndim != 2 || lora_B->ndim != 2)
         return NULL;
-    Tensor* delta = uop_linear(tmp, lora->lora_B, NULL);
+    Tensor* tmp   = uop_linear(input, lora_A, NULL);
+    Tensor* delta = tmp ? uop_linear(tmp, lora_B, NULL) : NULL;
     if (!delta)
         return NULL;
-
-    int sshape[2] = {batch, out_f};
-    Tensor* scale = uop_fill_ex(sshape, 2, lora->scaling, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!scale)
-        return NULL;
-    Tensor* scaled = uop_mul(delta, scale);
-    if (!scaled)
-        return NULL;
-    return uop_add(base, scaled);
+    int sshape[2] = {input->shape[0], lora_B->shape[0]};
+    Tensor* scale = uop_fill_ex(sshape, 2, scaling, DTYPE_FLOAT32, DEVICE_CPU);
+    return scale ? uop_mul(delta, scale) : NULL;
 }
 
 /**

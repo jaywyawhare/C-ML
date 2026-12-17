@@ -232,6 +232,7 @@ typedef struct CMLTokenizer {
     char** merge_keys;
     bool add_bos;
     bool add_space_prefix;
+    bool legacy_merges;
 } CMLTokenizer;
 
 CMLTokenizer* cml_tokenizer_create(char** vocab, int vocab_size, char** merge_pairs,

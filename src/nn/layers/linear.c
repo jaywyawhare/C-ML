@@ -62,36 +62,8 @@ static void linear_free_fn(Module* module) {
 }
 
 /**
- * Default weight initializer: Xavier/Glorot uniform.
- * @param tensor (Tensor*)
- * @param in_features (int)
- * @param out_features (int)
- * @return (void)
- */
-static void xavier_init(Tensor* tensor, int in_features, int out_features) {
-    nn_init_xavier(tensor, in_features, out_features);
-}
-
-/**
- * Default bias initializer: fill with zeros.
- * @param tensor (Tensor*)
- * @param out_features (int)
- * @return (void)
- */
-static void zeros_init(Tensor* tensor, int out_features) {
-    (void)out_features;
-    if (!tensor)
-        return;
-
-    void* data = tensor_data_ptr(tensor);
-    if (!data)
-        return;
-
-    memset(data, 0, tensor->numel * cml_dtype_size(tensor->dtype));
-}
-
-/**
- * Construct a Linear layer with default init (Xavier weight, zero bias). NULL on failure.
+ * Construct a Linear layer with PyTorch's default init (kaiming_uniform(a=sqrt(5)) weight,
+ * U(+-1/sqrt(in_features)) bias). NULL on failure.
  * @param in_features (int)
  * @param out_features (int)
  * @param dtype (DType)
@@ -101,14 +73,12 @@ static void zeros_init(Tensor* tensor, int out_features) {
  */
 Linear* nn_linear(int in_features, int out_features, DType dtype, DeviceType device,
                   bool use_bias) {
-    return nn_linear_with_init(in_features, out_features, dtype, device, use_bias,
-                               (void (*)(Tensor*, int, int))xavier_init,
-                               (void (*)(Tensor*, int))zeros_init);
+    return nn_linear_with_init(in_features, out_features, dtype, device, use_bias, NULL, NULL);
 }
 
 /**
  * Construct a Linear layer with caller-supplied weight/bias initializers (NULL falls
- * back to Xavier/zeros). Weight has shape [out_features, in_features]. NULL on failure.
+ * back to PyTorch's defaults). Weight has shape [out_features, in_features]. NULL on failure.
  * @param in_features (int)
  * @param out_features (int)
  * @param dtype (DType)
@@ -147,11 +117,10 @@ Linear* nn_linear_with_init(int in_features, int out_features, DType dtype, Devi
         module_free((Module*)linear);
         return NULL;
     }
-    if (weight_init) {
+    if (weight_init)
         weight_init(weight, in_features, out_features);
-    } else {
-        xavier_init(weight, in_features, out_features);
-    }
+    else
+        nn_init_kaiming(weight, in_features, 1);
     if (module_add_parameter((Module*)linear, weight, "weight", true) != 0) {
         tensor_free(weight);
         module_free((Module*)linear);
@@ -163,6 +132,8 @@ Linear* nn_linear_with_init(int in_features, int out_features, DType dtype, Devi
         linear->bias = nn_add_bias_param((Module*)linear, out_features, dtype, device, bias_init);
         if (!linear->bias)
             return NULL;
+        if (!bias_init)
+            nn_init_bias(linear->bias->tensor, in_features);
     } else {
         linear->bias = NULL;
     }

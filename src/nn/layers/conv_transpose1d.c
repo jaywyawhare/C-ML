@@ -104,7 +104,7 @@ static void conv_transpose1d_free(Module* module) {
 
 /**
  * Construct a ConvTranspose1d; weight [in_channels, out_channels, kernel_size] is Kaiming-init,
- * bias (zeros) added when use_bias. Returns NULL on failure.
+ * bias U(+-1/sqrt(fan_in)) added when use_bias. Returns NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param kernel_size (int)
@@ -142,7 +142,7 @@ ConvTranspose1d* nn_conv_transpose1d(int in_channels, int out_channels, int kern
         (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
     Tensor* weight = tensor_empty(weight_shape, 3, &config);
     if (weight)
-        nn_init_kaiming(weight, in_channels, kernel_size);
+        nn_init_kaiming(weight, out_channels, kernel_size);
     layer->weight = nn_add_weight_param((Module*)layer, weight);
     if (!layer->weight)
         return NULL;
@@ -151,6 +151,7 @@ ConvTranspose1d* nn_conv_transpose1d(int in_channels, int out_channels, int kern
         layer->bias = nn_add_bias_param((Module*)layer, out_channels, dtype, device, NULL);
         if (!layer->bias)
             return NULL;
+        nn_init_bias(layer->bias->tensor, out_channels * kernel_size);
     } else {
         layer->bias = NULL;
     }

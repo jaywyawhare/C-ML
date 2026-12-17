@@ -6,8 +6,8 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * LayerNorm over the whole C*H*W volume per sample, then the optional affine. Expects 4D
- * [N,C,H,W]; NULL on shape/channel mismatch. (torch.nn.LayerNorm over [C,H,W].)
+ * Channels-first LayerNorm (ConvNeXt/Detectron2 LayerNorm2d): normalize each [N, :, H, W] channel
+ * vector over C, then the optional per-channel affine. Expects 4D [N,C,H,W]; NULL on mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -21,21 +21,29 @@ static Tensor* layernorm2d_forward(Module* module, Tensor* input) {
         LOG_ERROR("LayerNorm2d expects 4D input [N, C, H, W], got %dD", input->ndim);
         return NULL;
     }
-
-    int channels = input->shape[1];
-    if (channels != ln->num_channels) {
-        LOG_ERROR("LayerNorm2d: input channels (%d) doesn't match num_channels (%d)", channels,
-                  ln->num_channels);
+    if (input->shape[1] != ln->num_channels) {
+        LOG_ERROR("LayerNorm2d: input channels (%d) doesn't match num_channels (%d)",
+                  input->shape[1], ln->num_channels);
         return NULL;
     }
 
-    Tensor* normalized = nn_norm_rowwise(input, input->shape[0],
-                                         channels * input->shape[2] * input->shape[3], ln->eps);
-    Tensor* output     = uop_reshape_to(normalized, input->shape, 4);
-    if (!output)
+    int stat[]          = {input->shape[0], 1, input->shape[2], input->shape[3]};
+    TensorConfig config = {
+        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
+    Tensor* eps_tensor = tensor_full(stat, 4, &config, ln->eps);
+    if (!eps_tensor)
         return NULL;
 
-    return nn_norm_affine(output, ln->weight, ln->bias, input->shape, 4, 1);
+    Tensor* mean = uop_reshape_to(uop_mean_dim(input, 1, false), stat, 4);
+    Tensor* diff = uop_sub(input, uop_expand_to(mean, input->shape, 4));
+    Tensor* var  = uop_reshape_to(uop_mean_dim(uop_mul(diff, diff), 1, false), stat, 4);
+    Tensor* std  = uop_sqrt(uop_add(var, eps_tensor));
+    tensor_free(eps_tensor);
+    Tensor* normalized = uop_div(diff, uop_expand_to(std, input->shape, 4));
+    if (!normalized)
+        return NULL;
+
+    return nn_norm_affine(normalized, ln->weight, ln->bias, input->shape, 4, 1);
 }
 
 /**

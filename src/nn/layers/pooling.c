@@ -26,31 +26,8 @@ bool nn_eager_grad_unsupported(Tensor* input, const char* op) {
 }
 
 /**
- * Output size of one pooled spatial axis from the kernel/stride/padding/dilation; ceil_mode
- * rounds up a partial final window instead of flooring.
- * @param in_size (int)
- * @param kernel (int)
- * @param stride (int)
- * @param padding (int)
- * @param dilation (int)
- * @param ceil_mode (bool)
- * @return (int)
- */
-static int pool2d_out_dim(int in_size, int kernel, int stride, int padding, int dilation,
-                          bool ceil_mode) {
-    int numer = in_size + 2 * padding - dilation * (kernel - 1) - 1;
-    int out   = numer / stride + 1;
-    if (ceil_mode && (numer % stride) != 0) {
-        out++;
-        if ((out - 1) * stride >= in_size + padding)
-            out--;
-    }
-    return out;
-}
-
-/**
- * torch.nn.MaxPool2d forward over 4D [N,C,H,W] via uop_maxpool2d. Requires dilation=1; returns
- * NULL on bad rank, dilation != 1, or non-positive output size.
+ * torch.nn.MaxPool2d forward over 4D [N,C,H,W] via uop_maxpool2d. Dilated windows have no
+ * backward, so they need no_grad; returns NULL on bad rank or non-positive output size.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -77,15 +54,14 @@ static Tensor* maxpool2d_forward(Module* module, Tensor* input) {
     int padding_w  = pool->padding[1];
     int dilation_h = pool->dilation[0];
     int dilation_w = pool->dilation[1];
-    if (dilation_h != 1 || dilation_w != 1) {
-        LOG_WARNING("MaxPool2d lazy path currently requires dilation=1");
+    if ((dilation_h != 1 || dilation_w != 1) &&
+        nn_eager_grad_unsupported(input, "MaxPool2d dilated"))
         return NULL;
-    }
 
     int out_height =
-        pool2d_out_dim(in_height, kernel_h, stride_h, padding_h, dilation_h, pool->ceil_mode);
+        cml_pool_out_dim(in_height, kernel_h, stride_h, padding_h, dilation_h, pool->ceil_mode);
     int out_width =
-        pool2d_out_dim(in_width, kernel_w, stride_w, padding_w, dilation_w, pool->ceil_mode);
+        cml_pool_out_dim(in_width, kernel_w, stride_w, padding_w, dilation_w, pool->ceil_mode);
     if (out_height <= 0 || out_width <= 0)
         return NULL;
 
@@ -108,7 +84,8 @@ static Tensor* maxpool2d_forward(Module* module, Tensor* input) {
 static void maxpool2d_free(Module* module) { cml_free(module); }
 
 /**
- * Construct a square-window MaxPool2d; stride <= 0 defaults to kernel_size. NULL on failure.
+ * Construct a square-window MaxPool2d; stride/dilation <= 0 default to kernel_size/1. NULL on
+ * failure.
  * @param kernel_size (int)
  * @param stride (int)
  * @param padding (int)
@@ -132,8 +109,8 @@ MaxPool2d* nn_maxpool2d(int kernel_size, int stride, int padding, int dilation, 
     pool->stride[1]      = stride > 0 ? stride : kernel_size;
     pool->padding[0]     = padding;
     pool->padding[1]     = padding;
-    pool->dilation[0]    = dilation;
-    pool->dilation[1]    = dilation;
+    pool->dilation[0]    = dilation > 0 ? dilation : 1;
+    pool->dilation[1]    = dilation > 0 ? dilation : 1;
     pool->ceil_mode      = ceil_mode;
 
     return pool;
@@ -166,8 +143,8 @@ static Tensor* avgpool2d_forward(Module* module, Tensor* input) {
     int stride_w   = pool->stride[1];
     int padding_h  = pool->padding[0];
     int padding_w  = pool->padding[1];
-    int out_height = pool2d_out_dim(in_height, kernel_h, stride_h, padding_h, 1, pool->ceil_mode);
-    int out_width  = pool2d_out_dim(in_width, kernel_w, stride_w, padding_w, 1, pool->ceil_mode);
+    int out_height = cml_pool_out_dim(in_height, kernel_h, stride_h, padding_h, 1, pool->ceil_mode);
+    int out_width  = cml_pool_out_dim(in_width, kernel_w, stride_w, padding_w, 1, pool->ceil_mode);
     if (out_height <= 0 || out_width <= 0)
         return NULL;
 
@@ -301,12 +278,12 @@ static Tensor* maxpool3d_forward(Module* module, Tensor* input) {
     if (!in_data)
         return NULL;
 
-    int out_d = pool2d_out_dim(D, pool->kernel_size[0], pool->stride[0], pool->padding[0],
-                               pool->dilation[0], pool->ceil_mode);
-    int out_h = pool2d_out_dim(H, pool->kernel_size[1], pool->stride[1], pool->padding[1],
-                               pool->dilation[1], pool->ceil_mode);
-    int out_w = pool2d_out_dim(W, pool->kernel_size[2], pool->stride[2], pool->padding[2],
-                               pool->dilation[2], pool->ceil_mode);
+    int out_d = cml_pool_out_dim(D, pool->kernel_size[0], pool->stride[0], pool->padding[0],
+                                 pool->dilation[0], pool->ceil_mode);
+    int out_h = cml_pool_out_dim(H, pool->kernel_size[1], pool->stride[1], pool->padding[1],
+                                 pool->dilation[1], pool->ceil_mode);
+    int out_w = cml_pool_out_dim(W, pool->kernel_size[2], pool->stride[2], pool->padding[2],
+                                 pool->dilation[2], pool->ceil_mode);
     if (out_d <= 0 || out_h <= 0 || out_w <= 0)
         return NULL;
 
@@ -411,12 +388,12 @@ static Tensor* avgpool3d_forward(Module* module, Tensor* input) {
     int N = input->shape[0], C = input->shape[1];
     int D = input->shape[2], H = input->shape[3], W = input->shape[4];
 
-    int out_d = pool2d_out_dim(D, pool->kernel_size[0], pool->stride[0], pool->padding[0], 1,
-                               pool->ceil_mode);
-    int out_h = pool2d_out_dim(H, pool->kernel_size[1], pool->stride[1], pool->padding[1], 1,
-                               pool->ceil_mode);
-    int out_w = pool2d_out_dim(W, pool->kernel_size[2], pool->stride[2], pool->padding[2], 1,
-                               pool->ceil_mode);
+    int out_d = cml_pool_out_dim(D, pool->kernel_size[0], pool->stride[0], pool->padding[0], 1,
+                                 pool->ceil_mode);
+    int out_h = cml_pool_out_dim(H, pool->kernel_size[1], pool->stride[1], pool->padding[1], 1,
+                                 pool->ceil_mode);
+    int out_w = cml_pool_out_dim(W, pool->kernel_size[2], pool->stride[2], pool->padding[2], 1,
+                                 pool->ceil_mode);
     if (out_d <= 0 || out_h <= 0 || out_w <= 0)
         return NULL;
 
@@ -542,8 +519,8 @@ static Tensor* maxpool1d_forward(Module* module, Tensor* input) {
     float* in_data = (float*)input->data;
     if (!in_data)
         return NULL;
-    int out_l = pool2d_out_dim(L, pool->kernel_size, pool->stride, pool->padding, pool->dilation,
-                               pool->ceil_mode);
+    int out_l = cml_pool_out_dim(L, pool->kernel_size, pool->stride, pool->padding, pool->dilation,
+                                 pool->ceil_mode);
     if (out_l <= 0)
         return NULL;
 

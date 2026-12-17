@@ -151,6 +151,7 @@ Conv2d* nn_conv2d_grouped(int in_channels, int out_channels, int kernel_size, in
         conv2d->bias = nn_add_bias_param((Module*)conv2d, out_channels, dtype, device, NULL);
         if (!conv2d->bias)
             return NULL;
+        nn_init_bias(conv2d->bias->tensor, in_channels / groups * kernel_size * kernel_size);
     } else {
         conv2d->bias = NULL;
     }

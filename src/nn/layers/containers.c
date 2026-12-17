@@ -96,6 +96,7 @@ static void container_adopt_buffers(Module* container, Module* module, const cha
  * @return (void)
  */
 static void module_list_adopt_params(ModuleList* list, Module* module, int index) {
+    module_add_child((Module*)list, module);
     Parameter** params = NULL;
     int num_params     = 0;
     if (module_collect_parameters(module, &params, &num_params, true) != 0)
@@ -139,7 +140,8 @@ static void container_clear_params(Module* container) {
     container->num_parameters = 0;
     for (int i = 0; i < container->num_buffers; i++)
         cml_free(container->buffer_names[i]);
-    container->num_buffers = 0;
+    container->num_buffers  = 0;
+    container->num_children = 0;
 }
 
 /**
@@ -374,6 +376,7 @@ int module_dict_add(ModuleDict* dict, const char* key, Module* module) {
  * @return void
  */
 static void module_dict_adopt_params(ModuleDict* dict, const char* key, Module* module) {
+    module_add_child((Module*)dict, module);
     Parameter** params = NULL;
     int num_params     = 0;
     if (module_collect_parameters(module, &params, &num_params, true) == 0) {

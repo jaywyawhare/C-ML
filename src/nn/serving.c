@@ -343,6 +343,27 @@ static int serving_generate_one(CMLServingContext* ctx, CMLSequenceRequest* req)
 }
 
 /**
+ * The request whose sequence state the model holds: the in-progress decoding request if any,
+ * else the oldest decoding one. The forward callback carries no sequence handle, so requests are
+ * decoded one at a time; interleaving them would mix their KV state.
+ * @param ctx (CMLServingContext*)
+ * @return (CMLSequenceRequest*)
+ */
+static CMLSequenceRequest* serving_pick_next(CMLServingContext* ctx) {
+    CMLSequenceRequest* oldest = NULL;
+    for (int i = 0; i < ctx->batch_size; i++) {
+        CMLSequenceRequest* req = ctx->active_batch[i];
+        if (!req || req->status != CML_SEQ_STATUS_DECODING)
+            continue;
+        if (req->num_generated > 0)
+            return req;
+        if (!oldest || req->request_id < oldest->request_id)
+            oldest = req;
+    }
+    return oldest;
+}
+
+/**
  * Enqueue a new generation request (prompt copied in); returns its request id or -1.
  * @param ctx (CMLServingContext*)
  * @param prompt_tokens (const int*)
@@ -461,11 +482,9 @@ int cml_serving_step(CMLServingContext* ctx) {
     }
 
     if (ctx->forward_fn && ctx->vocab_size > 0) {
-        for (int i = 0; i < ctx->batch_size; i++) {
-            CMLSequenceRequest* req = ctx->active_batch[i];
-            if (req && req->status == CML_SEQ_STATUS_DECODING)
-                serving_generate_one(ctx, req);
-        }
+        CMLSequenceRequest* next = serving_pick_next(ctx);
+        if (next)
+            serving_generate_one(ctx, next);
     } else {
         for (int i = 0; i < ctx->batch_size; i++) {
             CMLSequenceRequest* req = ctx->active_batch[i];

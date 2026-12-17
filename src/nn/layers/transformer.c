@@ -1,4 +1,5 @@
 #include "nn/layers/transformer.h"
+#include "nn/layers/dropout.h"
 #include "nn/init.h"
 #include "nn/llm_ops.h"
 #include "nn.h"
@@ -65,29 +66,6 @@ static Tensor* apply_layernorm(Tensor* x, Tensor* weight, Tensor* bias, float ep
         return uop_add(scaled, b_b);
     }
     return norm;
-}
-
-/**
- * Re-export a child module's parameters on parent under "<prefix>.<name>", aliasing the tensors.
- * @param parent Module*
- * @param child Module*
- * @param prefix const char*
- * @return int
- */
-static int adopt_submodule_params(Module* parent, Module* child, const char* prefix) {
-    for (int i = 0; i < child->num_parameters; i++) {
-        Parameter* p = child->parameters[i];
-        if (!p || !p->tensor)
-            continue;
-        char pname[256];
-        snprintf(pname, sizeof(pname), "%s.%s", prefix, p->name ? p->name : "unnamed");
-        nn_tensor_param_alias(p->tensor);
-        if (module_add_parameter(parent, p->tensor, pname, p->requires_grad) != 0) {
-            p->tensor->ref_count--;
-            return -1;
-        }
-    }
-    return 0;
 }
 
 /**
@@ -228,6 +206,35 @@ Tensor* nn_causal_mask(int seq_q, int seq_k) {
 }
 
 /**
+ * Scaled dot-product attention with dropout on the attention probabilities (training only):
+ * softmax(QK^T/sqrt(d) + bias, masked where mask != 0) -> dropout(p) -> @ V.
+ * @param q (Tensor*)
+ * @param k (Tensor*)
+ * @param v (Tensor*)
+ * @param mask (Tensor*)
+ * @param attn_bias (Tensor*)
+ * @param p (float)
+ * @return (Tensor*)
+ */
+static Tensor* sdpa_with_dropout(Tensor* q, Tensor* k, Tensor* v, Tensor* mask, Tensor* attn_bias,
+                                 float p) {
+    int perm[]       = {0, 1, 3, 2};
+    PermuteParams pp = {.perm = perm, .num_dims = 4};
+    Tensor* kt       = uop_permute(k, &pp);
+    Tensor* scores   = kt ? uop_matmul(q, kt) : NULL;
+    int one[4]       = {1, 1, 1, 1};
+    Tensor* scale_t  = uop_fill(one, 4, 1.0f / sqrtf((float)q->shape[3]));
+    Tensor* scaled   = scores && scale_t ? uop_mul(scores, scale_t) : NULL;
+    if (scaled && attn_bias)
+        scaled = uop_add(scaled, attn_bias);
+    if (scaled && mask)
+        scaled = uop_masked_fill(scaled, mask, -1e9f);
+    Tensor* probs   = scaled ? uop_softmax(scaled, 3) : NULL;
+    Tensor* dropped = probs ? nn_dropout_apply(probs, p, true) : NULL;
+    return dropped ? uop_matmul(dropped, v) : NULL;
+}
+
+/**
  * Multi-head attention: project Q/K/V, run flash or SDPA attention per head, recombine and project
  * out.
  * @param mha (MultiHeadAttention*)
@@ -266,7 +273,8 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
         autograd_is_grad_enabled() &&
         (tensor_requires_grad(Q) || tensor_requires_grad(K) || tensor_requires_grad(V));
 
-    if (mha->use_flash && seq_q >= 512 && !attn_bias && !mask && !track_grad) {
+    bool attn_drop_active = module_is_training((Module*)mha) && mha->dropout > 0.0f;
+    if (mha->use_flash && seq_q >= 512 && !attn_bias && !mask && !track_grad && !attn_drop_active) {
         CMLGQAConfig gqa_cfg = {
             .num_heads    = num_heads,
             .num_kv_heads = num_heads,
@@ -314,7 +322,10 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
     if (!Q_h || !K_h || !V_h)
         return NULL;
 
-    Tensor* attn_out = uop_scaled_dot_product_attention_bias(Q_h, K_h, V_h, mask, attn_bias);
+    bool attn_dropout = module_is_training((Module*)mha) && mha->dropout > 0.0f;
+    Tensor* attn_out  = attn_dropout
+                            ? sdpa_with_dropout(Q_h, K_h, V_h, mask, attn_bias, mha->dropout)
+                            : uop_scaled_dot_product_attention_bias(Q_h, K_h, V_h, mask, attn_bias);
     if (!attn_out)
         return NULL;
 
@@ -376,7 +387,9 @@ static Tensor* encoder_layer_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    Tensor* attn = multihead_attention_forward(layer->self_attn, input, input, input, NULL);
+    bool training = module_is_training(module);
+    Tensor* attn  = multihead_attention_forward(layer->self_attn, input, input, input, NULL);
+    attn          = nn_dropout_apply(attn, layer->dropout, training);
     if (!attn)
         return NULL;
     Tensor* x1 = uop_add(input, attn);
@@ -390,10 +403,11 @@ static Tensor* encoder_layer_forward(Module* module, Tensor* input) {
     Tensor* ff1 = uop_linear(x1_ln, layer->linear1_weight->tensor, layer->linear1_bias->tensor);
     if (!ff1)
         return NULL;
-    Tensor* ff1_act = uop_relu(ff1);
+    Tensor* ff1_act = nn_dropout_apply(uop_relu(ff1), layer->dropout, training);
     if (!ff1_act)
         return NULL;
     Tensor* ff2 = uop_linear(ff1_act, layer->linear2_weight->tensor, layer->linear2_bias->tensor);
+    ff2         = nn_dropout_apply(ff2, layer->dropout, training);
     if (!ff2)
         return NULL;
 
@@ -536,7 +550,7 @@ TransformerEncoderLayer* nn_transformer_encoder_layer(int d_model, int nhead, in
 
     layer->self_attn = nn_multihead_attention(d_model, nhead, dropout, dtype, device);
     if (!layer->self_attn ||
-        adopt_submodule_params((Module*)layer, (Module*)layer->self_attn, "self_attn") != 0) {
+        module_adopt((Module*)layer, (Module*)layer->self_attn, "self_attn") != 0) {
         module_free((Module*)layer);
         return NULL;
     }
@@ -647,8 +661,7 @@ TransformerEncoder* nn_transformer_encoder(int d_model, int nhead, int dim_feedf
             nn_transformer_encoder_layer(d_model, nhead, dim_feedforward, dropout, dtype, device);
         char prefix[32];
         snprintf(prefix, sizeof(prefix), "layers.%d", i);
-        if (!enc->layers[i] ||
-            adopt_submodule_params((Module*)enc, (Module*)enc->layers[i], prefix) != 0) {
+        if (!enc->layers[i] || module_adopt((Module*)enc, (Module*)enc->layers[i], prefix) != 0) {
             enc->num_layers = enc->layers[i] ? i + 1 : i;
             module_free((Module*)enc);
             return NULL;
@@ -713,7 +726,9 @@ Tensor* transformer_decoder_layer_forward(TransformerDecoderLayer* layer, Tensor
     if (tgt->ndim != 3)
         return NULL;
 
+    bool training     = module_is_training((Module*)layer);
     Tensor* self_attn = multihead_attention_forward(layer->self_attn, tgt, tgt, tgt, tgt_mask);
+    self_attn         = nn_dropout_apply(self_attn, layer->dropout, training);
     if (!self_attn)
         return NULL;
     Tensor* x1 = uop_add(tgt, self_attn);
@@ -727,6 +742,7 @@ Tensor* transformer_decoder_layer_forward(TransformerDecoderLayer* layer, Tensor
     if (memory) {
         Tensor* cross_attn =
             multihead_attention_forward(layer->cross_attn, x, memory, memory, memory_mask);
+        cross_attn = nn_dropout_apply(cross_attn, layer->dropout, training);
         if (!cross_attn)
             return NULL;
         Tensor* x2 = uop_add(x, cross_attn);
@@ -741,10 +757,11 @@ Tensor* transformer_decoder_layer_forward(TransformerDecoderLayer* layer, Tensor
     Tensor* ff1 = uop_linear(x, layer->linear1_weight->tensor, layer->linear1_bias->tensor);
     if (!ff1)
         return NULL;
-    Tensor* ff1_act = uop_relu(ff1);
+    Tensor* ff1_act = nn_dropout_apply(uop_relu(ff1), layer->dropout, training);
     if (!ff1_act)
         return NULL;
     Tensor* ff2 = uop_linear(ff1_act, layer->linear2_weight->tensor, layer->linear2_bias->tensor);
+    ff2         = nn_dropout_apply(ff2, layer->dropout, training);
     if (!ff2)
         return NULL;
     Tensor* x3 = uop_add(x, ff2);
@@ -803,14 +820,14 @@ TransformerDecoderLayer* nn_transformer_decoder_layer(int d_model, int nhead, in
     layer->cross_attn = NULL;
     layer->self_attn  = nn_multihead_attention(d_model, nhead, dropout, dtype, device);
     if (!layer->self_attn ||
-        adopt_submodule_params((Module*)layer, (Module*)layer->self_attn, "self_attn") != 0) {
+        module_adopt((Module*)layer, (Module*)layer->self_attn, "self_attn") != 0) {
         module_free((Module*)layer);
         return NULL;
     }
 
     layer->cross_attn = nn_multihead_attention(d_model, nhead, dropout, dtype, device);
     if (!layer->cross_attn ||
-        adopt_submodule_params((Module*)layer, (Module*)layer->cross_attn, "cross_attn") != 0) {
+        module_adopt((Module*)layer, (Module*)layer->cross_attn, "cross_attn") != 0) {
         module_free((Module*)layer);
         return NULL;
     }
@@ -923,8 +940,7 @@ TransformerDecoder* nn_transformer_decoder(int d_model, int nhead, int dim_feedf
             nn_transformer_decoder_layer(d_model, nhead, dim_feedforward, dropout, dtype, device);
         char prefix[32];
         snprintf(prefix, sizeof(prefix), "layers.%d", i);
-        if (!dec->layers[i] ||
-            adopt_submodule_params((Module*)dec, (Module*)dec->layers[i], prefix) != 0) {
+        if (!dec->layers[i] || module_adopt((Module*)dec, (Module*)dec->layers[i], prefix) != 0) {
             dec->num_layers = dec->layers[i] ? i + 1 : i;
             module_free((Module*)dec);
             return NULL;

@@ -59,19 +59,8 @@ static void conv3d_free(Module* module) {
 }
 
 /**
- * Default weight initializer: Kaiming/He with fan-in over in_channels * kernel volume.
- * @param tensor (Tensor*)
- * @param in_channels (int)
- * @param kernel_size (int)
- * @return (void)
- */
-static void kaiming_init_3d(Tensor* tensor, int in_channels, int kernel_size) {
-    nn_init_kaiming(tensor, in_channels, kernel_size * kernel_size * kernel_size);
-}
-
-/**
- * Construct a cubic-kernel Conv3d (groups=1); weight is Kaiming-init, bias (zeros) added when
- * use_bias. Returns NULL on failure.
+ * Construct a cubic-kernel Conv3d (groups=1); weight is Kaiming-init, bias U(+-1/sqrt(fan_in))
+ * added when use_bias. Returns NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param kernel_size (int)
@@ -118,7 +107,7 @@ Conv3d* nn_conv3d(int in_channels, int out_channels, int kernel_size, int stride
         module_free((Module*)conv3d);
         return NULL;
     }
-    kaiming_init_3d(weight, in_channels, kernel_size);
+    nn_init_kaiming(weight, in_channels, kernel_size * kernel_size * kernel_size);
 
     if (module_add_parameter((Module*)conv3d, weight, "weight", true) != 0) {
         tensor_free(weight);
@@ -131,6 +120,7 @@ Conv3d* nn_conv3d(int in_channels, int out_channels, int kernel_size, int stride
         conv3d->bias = nn_add_bias_param((Module*)conv3d, out_channels, dtype, device, NULL);
         if (!conv3d->bias)
             return NULL;
+        nn_init_bias(conv3d->bias->tensor, in_channels * kernel_size * kernel_size * kernel_size);
     } else {
         conv3d->bias = NULL;
     }

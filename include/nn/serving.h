@@ -115,6 +115,8 @@ void cml_serving_set_kv_cache(CMLServingContext* ctx, CMLPagedKVCache* cache);
 
 /**
  * Attach the model forward callback used by cml_serving_step; negative eos_token_id disables EOS.
+ * position 0 starts a new sequence; the callback has no sequence handle, so each step decodes one
+ * token of one request and a request runs to completion before the next one starts.
  * @param ctx (CMLServingContext*)
  * @param forward_fn (CMLServingForwardFn)
  * @param model (void*)

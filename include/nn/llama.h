@@ -109,6 +109,7 @@ int cml_llama_load_gguf(CMLLLaMAModel* model, const char* filepath);
 int cml_llama_config_from_gguf(const char* filepath, CMLLLaMAConfig* out);
 
 Tensor* cml_llama_forward(CMLLLaMAModel* model, const int* token_ids, int seq_len);
+Tensor* cml_llama_forward_last(CMLLLaMAModel* model, const int* token_ids, int seq_len);
 Tensor* cml_llama_layer_forward(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tensor* hidden,
                                 int start_pos);
 

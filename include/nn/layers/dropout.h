@@ -15,6 +15,8 @@ typedef struct Dropout {
 
 Dropout* nn_dropout(float p, bool inplace);
 
+Tensor* nn_dropout_apply(Tensor* x, float p, bool training);
+
 #ifdef __cplusplus
 }
 #endif

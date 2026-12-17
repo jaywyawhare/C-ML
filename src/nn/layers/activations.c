@@ -301,7 +301,8 @@ Softmax* nn_softmax(int dim) {
 }
 
 /**
- * torch.nn.LogSoftmax forward: log of the softmax along dim. NULL on op failure.
+ * torch.nn.LogSoftmax forward along dim: the stable last-axis kernel, with dim swapped to the last
+ * axis and back when needed. NULL on op failure.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -313,17 +314,24 @@ static Tensor* log_softmax_forward(Module* module, Tensor* input) {
         return NULL;
 
     int dim = log_softmax->dim < 0 ? log_softmax->dim + input->ndim : log_softmax->dim;
-    if (input->ndim > 0 && dim == input->ndim - 1)
+    if (dim < 0 || dim >= input->ndim) {
+        LOG_ERROR("LogSoftmax: dim %d out of range for %dD input", log_softmax->dim, input->ndim);
+        return NULL;
+    }
+    if (dim == input->ndim - 1)
         return uop_log_softmax_lastdim(input);
 
-    Tensor* softmax_result = tensor_softmax(input, log_softmax->dim);
-    if (!softmax_result)
+    int perm[16];
+    if (input->ndim > 16)
         return NULL;
-
-    Tensor* output = tensor_log(softmax_result);
-    tensor_free(softmax_result);
-
-    return output;
+    for (int i = 0; i < input->ndim; i++)
+        perm[i] = i;
+    perm[dim]             = input->ndim - 1;
+    perm[input->ndim - 1] = dim;
+    PermuteParams pp      = {.perm = perm, .num_dims = input->ndim};
+    Tensor* moved         = uop_permute(input, &pp);
+    Tensor* lsm           = moved ? uop_log_softmax_lastdim(moved) : NULL;
+    return lsm ? uop_permute(lsm, &pp) : NULL;
 }
 
 /**
@@ -432,32 +440,8 @@ Tensor* f_gelu(Tensor* input) {
 }
 
 /**
- * The ELU curve: x where x >= 0, alpha * (exp(x) - 1) below. SELU is this
- * same curve rescaled, so both share it.
- * @param input (Tensor*)
- * @param alpha (float)
- * @return (Tensor*)
- */
-static Tensor* elu_curve(Tensor* input, float alpha) {
-    TensorConfig config = {
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-
-    Tensor* zeros = tensor_zeros(input->shape, input->ndim, &config);
-    if (!zeros)
-        return NULL;
-
-    Tensor* cond          = uop_cmplt(input, zeros);
-    Tensor* ones          = tensor_ones(input->shape, input->ndim, &config);
-    Tensor* exp_minus_one = uop_sub(uop_exp(input), ones);
-    Tensor* alpha_tensor  = tensor_full(input->shape, input->ndim, &config, alpha);
-    Tensor* neg_part      = uop_mul(alpha_tensor, exp_minus_one);
-
-    WhereParams wp = {.cond = cond, .a = neg_part, .b = input};
-    return uop_where(&wp);
-}
-
-/**
- * torch.nn.ELU forward: the ELU curve with the layer's alpha.
+ * torch.nn.ELU forward: x for x > 0, alpha*(exp(x)-1) below, lowered with exp(min(x,0)) so the
+ * unused branch never produces inf (no 0*inf NaN gradients).
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -468,7 +452,7 @@ static Tensor* elu_forward(Module* module, Tensor* input) {
     if (!elu || !input)
         return NULL;
 
-    return elu_curve(input, elu->alpha);
+    return uop_elu(input, elu->alpha);
 }
 
 /**
@@ -505,7 +489,7 @@ ELU* nn_elu(float alpha, bool inplace) {
 }
 
 /**
- * torch.nn.SELU forward: scaled ELU, lambda * elu_curve(x, alpha) with the SELU constants.
+ * torch.nn.SELU forward: lambda * elu(x, alpha) with the SELU constants, lowered like ELU.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -516,15 +500,7 @@ static Tensor* selu_forward(Module* module, Tensor* input) {
     if (!input)
         return NULL;
 
-    const float selu_lambda = 1.0507009873554804934f;
-    const float selu_alpha  = 1.6732632423543772848f;
-
-    Tensor* elu_result = elu_curve(input, selu_alpha);
-
-    TensorConfig config = {
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-    Tensor* lambda_tensor = tensor_full(input->shape, input->ndim, &config, selu_lambda);
-    return uop_mul(lambda_tensor, elu_result);
+    return uop_selu(input);
 }
 
 /**
@@ -599,7 +575,8 @@ SiLU* nn_silu(void) {
 }
 
 /**
- * torch.nn.Mish forward: x * tanh(softplus(x)), softplus = log(1 + exp(x)).
+ * torch.nn.Mish forward: x * tanh(softplus(x)) using the overflow-safe softplus op (exact
+ * sigmoid gradient, no exp(x) = inf in the graph).
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -609,15 +586,7 @@ static Tensor* mish_forward(Module* module, Tensor* input) {
     if (!input)
         return NULL;
 
-    TensorConfig config = (TensorConfig){
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-
-    Tensor* exp_x         = uop_exp(input);
-    Tensor* ones          = tensor_ones(input->shape, input->ndim, &config);
-    Tensor* ones_plus_exp = uop_add(ones, exp_x);
-    Tensor* softplus      = uop_log(ones_plus_exp);
-    Tensor* tanh_sp       = uop_tanh(softplus);
-    return uop_mul(input, tanh_sp);
+    return uop_mul(input, uop_tanh(uop_softplus(input)));
 }
 
 /**

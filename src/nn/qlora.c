@@ -1,4 +1,7 @@
 #include "nn/qlora.h"
+#include "nn/lora.h"
+#include "autograd/autograd.h"
+#include "ops/uops.h"
 #include "core/threefry.h"
 #include "core/logging.h"
 #include "core/quantization.h"
@@ -229,6 +232,8 @@ CMLQLoRALinear* cml_qlora_linear_create(Tensor* base_weight, int rank, float alp
         cml_free(qlora);
         return NULL;
     }
+    qlora->lora_A->requires_grad = true;
+    qlora->lora_B->requires_grad = true;
 
     return qlora;
 }
@@ -258,74 +263,38 @@ void cml_qlora_linear_free(CMLQLoRALinear* qlora) {
 }
 
 /**
- * QLoRA forward: out = x·Wᵀ + scaling·(x·Aᵀ)·Bᵀ, dequantizing W from NF4 one row
- * at a time so the full float weight is never materialized.
- * @param qlora (CMLQLoRALinear*)
- * @param input (Tensor*)
+ * Frozen NF4 base product x @ W^T computed eagerly, dequantizing W one row at a time so the full
+ * float weight is never materialized. The result carries no gradient.
+ * @param nf4 (const CMLNF4Tensor*)
+ * @param input (Tensor*) [batch, in_f]
+ * @param out_f (int)
  * @return (Tensor*)
  */
-Tensor* cml_qlora_linear_forward(CMLQLoRALinear* qlora, Tensor* input) {
-    if (!qlora || !input) {
-        LOG_ERROR("cml_qlora_linear_forward: NULL argument");
-        return NULL;
-    }
-    if (input->ndim != 2) {
-        LOG_ERROR("cml_qlora_linear_forward: input must be 2D [batch, in_features], got ndim=%d",
-                  input->ndim);
-        return NULL;
-    }
-
+static Tensor* qlora_base_rowwise(const CMLNF4Tensor* nf4, Tensor* input, int out_f) {
     int batch = input->shape[0];
     int in_f  = input->shape[1];
-
-    if (in_f != qlora->in_features) {
-        LOG_ERROR("cml_qlora_linear_forward: input in_features mismatch: got %d, expected %d", in_f,
-                  qlora->in_features);
-        return NULL;
-    }
-
-    int out_f = qlora->out_features;
-    int r     = qlora->rank;
-
-    const CMLNF4Tensor* nf4 = qlora->base_weight_nf4;
-    if (!nf4 || !nf4->packed_data || !nf4->scales) {
-        LOG_ERROR("cml_qlora_linear_forward: incomplete NF4 base weight");
-        return NULL;
-    }
-
     tensor_ensure_executed(input);
     tensor_ensure_executed(nf4->packed_data);
-    tensor_ensure_executed(qlora->lora_A);
-    tensor_ensure_executed(qlora->lora_B);
-
-    float* x_data        = (float*)tensor_data_ptr(input);
+    const float* x_data  = (const float*)tensor_data_ptr(input);
     const uint8_t* pdata = (const uint8_t*)tensor_data_ptr(nf4->packed_data);
-    float* A_data        = (float*)tensor_data_ptr(qlora->lora_A);
-    float* B_data        = (float*)tensor_data_ptr(qlora->lora_B);
-
-    if (!x_data || !pdata || !A_data || !B_data) {
+    if (!x_data || !pdata) {
         LOG_ERROR("cml_qlora_linear_forward: failed to get data pointers");
         return NULL;
     }
 
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     int out_shape[2] = {batch, out_f};
     Tensor* output   = tensor_zeros(out_shape, 2, &cfg);
-    if (!output) {
-        LOG_ERROR("cml_qlora_linear_forward: failed to allocate output tensor");
+    float* wrow      = (float*)cml_malloc((size_t)in_f * sizeof(float));
+    if (!output || tensor_ensure_executed(output) != 0 || !wrow) {
+        LOG_ERROR("cml_qlora_linear_forward: allocation failed");
+        tensor_free(output);
+        cml_free(wrow);
         return NULL;
     }
-    tensor_ensure_executed(output);
     float* out_data = (float*)tensor_data_ptr(output);
 
-    float* wrow = (float*)cml_malloc((size_t)in_f * sizeof(float));
-    if (!wrow) {
-        LOG_ERROR("cml_qlora_linear_forward: failed to allocate row buffer");
-        tensor_free(output);
-        return NULL;
-    }
     for (int o = 0; o < out_f; o++) {
         size_t row_base = (size_t)o * (size_t)in_f;
         for (int i = 0; i < in_f; i++) {
@@ -340,43 +309,59 @@ Tensor* cml_qlora_linear_forward(CMLQLoRALinear* qlora, Tensor* input) {
         for (int b = 0; b < batch; b++) {
             const float* xb = x_data + (size_t)b * (size_t)in_f;
             float sum       = 0.0f;
-            for (int i = 0; i < in_f; i++) {
+            for (int i = 0; i < in_f; i++)
                 sum += xb[i] * wrow[i];
-            }
-            out_data[b * out_f + o] = sum;
+            out_data[(size_t)b * out_f + o] = sum;
         }
     }
     cml_free(wrow);
+    return output;
+}
 
-    float* tmp = (float*)cml_calloc((size_t)batch * (size_t)r, sizeof(float));
-    if (!tmp) {
-        LOG_ERROR("cml_qlora_linear_forward: failed to allocate temporary buffer");
-        tensor_free(output);
+/**
+ * QLoRA forward: out = x·Wᵀ + scaling·(x·Aᵀ)·Bᵀ. The adapter path is lazy, so lora_A and lora_B
+ * get gradients. The frozen base runs row-wise from NF4 unless the input needs a gradient, in
+ * which case W is dequantized for this step so the base path backpropagates into x.
+ * @param qlora (CMLQLoRALinear*)
+ * @param input (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* cml_qlora_linear_forward(CMLQLoRALinear* qlora, Tensor* input) {
+    if (!qlora || !input) {
+        LOG_ERROR("cml_qlora_linear_forward: NULL argument");
+        return NULL;
+    }
+    if (input->ndim != 2 || input->dtype != DTYPE_FLOAT32) {
+        LOG_ERROR("cml_qlora_linear_forward: input must be float32 2D [batch, in_features]");
+        return NULL;
+    }
+    if (input->shape[1] != qlora->in_features) {
+        LOG_ERROR("cml_qlora_linear_forward: input in_features mismatch: got %d, expected %d",
+                  input->shape[1], qlora->in_features);
         return NULL;
     }
 
-    for (int b = 0; b < batch; b++) {
-        for (int ri = 0; ri < r; ri++) {
-            float sum = 0.0f;
-            for (int i = 0; i < in_f; i++) {
-                sum += x_data[b * in_f + i] * A_data[ri * in_f + i];
-            }
-            tmp[b * r + ri] = sum;
-        }
+    const CMLNF4Tensor* nf4 = qlora->base_weight_nf4;
+    if (!nf4 || !nf4->packed_data || !nf4->scales) {
+        LOG_ERROR("cml_qlora_linear_forward: incomplete NF4 base weight");
+        return NULL;
     }
 
-    for (int b = 0; b < batch; b++) {
-        for (int o = 0; o < out_f; o++) {
-            float sum = 0.0f;
-            for (int ri = 0; ri < r; ri++) {
-                sum += tmp[b * r + ri] * B_data[o * r + ri];
-            }
-            out_data[b * out_f + o] += qlora->scaling * sum;
-        }
+    Tensor* base;
+    if (autograd_is_grad_enabled() && tensor_requires_grad(input)) {
+        Tensor* w = cml_nf4_tensor_dequantize(nf4);
+        if (!w)
+            return NULL;
+        base = uop_linear(input, w, NULL);
+        tensor_free(w);
+    } else {
+        base = qlora_base_rowwise(nf4, input, qlora->out_features);
     }
+    if (!base)
+        return NULL;
 
-    cml_free(tmp);
-    return output;
+    Tensor* delta = cml_lora_delta(input, qlora->lora_A, qlora->lora_B, qlora->scaling);
+    return delta ? uop_add(base, delta) : NULL;
 }
 
 /**

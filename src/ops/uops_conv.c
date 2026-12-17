@@ -64,16 +64,10 @@ static Tensor* uop_pool2d(Tensor* input, Pool2DParams* params, UOpType type) {
         CML_ERR_NULL("uop_pool2d: invalid kernel/stride/padding/dilation");
     }
 
-    int out_height = (in_height + 2 * padding_h - dilation_h * (kernel_h - 1) - 1) / stride_h + 1;
-    int out_width  = (in_width + 2 * padding_w - dilation_w * (kernel_w - 1) - 1) / stride_w + 1;
-    if (params->ceil_mode) {
-        int numer_h = in_height + 2 * padding_h - dilation_h * (kernel_h - 1) - 1;
-        int numer_w = in_width + 2 * padding_w - dilation_w * (kernel_w - 1) - 1;
-        if ((numer_h % stride_h) != 0)
-            out_height++;
-        if ((numer_w % stride_w) != 0)
-            out_width++;
-    }
+    int out_height =
+        cml_pool_out_dim(in_height, kernel_h, stride_h, padding_h, dilation_h, params->ceil_mode);
+    int out_width =
+        cml_pool_out_dim(in_width, kernel_w, stride_w, padding_w, dilation_w, params->ceil_mode);
     if (out_height <= 0 || out_width <= 0) {
         LOG_ERROR("uop_pool2d: invalid output dimensions (%d x %d)", out_height, out_width);
         error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);

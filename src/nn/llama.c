@@ -699,14 +699,17 @@ Tensor* cml_llama_layer_forward(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tens
 }
 
 /**
- * Full forward pass over `token_ids`: embed, run every layer, final norm and
- * lm_head projection to logits. Advances current_seq_len for KV-cached decoding.
+ * Forward pass over `token_ids`: embed, run every layer, final norm and lm_head projection.
+ * With `last_only` only the final position is projected, giving [1, vocab] logits.
+ * Advances current_seq_len for KV-cached decoding.
  * @param model (CMLLLaMAModel*)
  * @param token_ids (const int*)
  * @param seq_len (int)
+ * @param last_only (bool)
  * @return (Tensor*)
  */
-Tensor* cml_llama_forward(CMLLLaMAModel* model, const int* token_ids, int seq_len) {
+static Tensor* llama_forward_impl(CMLLLaMAModel* model, const int* token_ids, int seq_len,
+                                  bool last_only) {
     if (!model || !token_ids || seq_len <= 0) {
         LOG_ERROR("cml_llama_forward: invalid arguments");
         return NULL;
@@ -727,6 +730,7 @@ Tensor* cml_llama_forward(CMLLLaMAModel* model, const int* token_ids, int seq_le
 
     for (int i = 0; i < model->num_layers; i++) {
         Tensor* next_hidden = cml_llama_layer_forward(model, model->layers[i], hidden, start_pos);
+        tensor_free(hidden);
         if (!next_hidden) {
             LOG_ERROR("cml_llama_forward: layer %d failed", i);
             return NULL;
@@ -734,25 +738,31 @@ Tensor* cml_llama_forward(CMLLLaMAModel* model, const int* token_ids, int seq_le
         hidden = next_hidden;
     }
 
-    if (model->norm) {
-        Tensor* normed = rms_norm(hidden, model->norm, model->config.rms_norm_eps);
-        if (!normed) {
-            LOG_ERROR("cml_llama_forward: final norm failed");
-            return NULL;
-        }
-        hidden = normed;
-    }
+    Tensor* last    = (last_only && seq_len > 1) ? tensor_narrow(hidden, 0, seq_len - 1, 1) : NULL;
+    Tensor* head_in = last ? last : hidden;
+    Tensor* normed =
+        model->norm ? rms_norm(head_in, model->norm, model->config.rms_norm_eps) : NULL;
+    if (normed)
+        head_in = normed;
 
-    Tensor* logits = NULL;
-    if (model->lm_head && model->lm_head != model->embed_tokens) {
-        logits = uop_matmul(hidden, model->lm_head);
-    } else if (model->embed_tokens) {
+    Tensor* logits  = NULL;
+    Tensor* embed_t = NULL;
+    if ((last_only && seq_len > 1 && !last) || (model->norm && !normed)) {
+        LOG_ERROR("cml_llama_forward: final norm failed");
+    } else if (model->lm_head && model->lm_head != model->embed_tokens) {
+        logits = uop_matmul(head_in, model->lm_head);
+    } else {
         PermuteParams pp = {.perm = (int[]){1, 0}, .num_dims = 2};
-        Tensor* embed_t  = uop_permute(model->embed_tokens, &pp);
-        if (embed_t) {
-            logits = uop_matmul(hidden, embed_t);
-        }
+        embed_t          = uop_permute(model->embed_tokens, &pp);
+        if (embed_t)
+            logits = uop_matmul(head_in, embed_t);
     }
+    if (logits)
+        tensor_ensure_executed(logits);
+    tensor_free(embed_t);
+    tensor_free(normed);
+    tensor_free(last);
+    tensor_free(hidden);
 
     if (!logits) {
         LOG_ERROR("cml_llama_forward: lm_head projection failed");
@@ -761,6 +771,28 @@ Tensor* cml_llama_forward(CMLLLaMAModel* model, const int* token_ids, int seq_le
 
     model->current_seq_len = start_pos + seq_len;
     return logits;
+}
+
+/**
+ * Full forward pass returning [seq_len, vocab] logits for every position.
+ * @param model (CMLLLaMAModel*)
+ * @param token_ids (const int*)
+ * @param seq_len (int)
+ * @return (Tensor*)
+ */
+Tensor* cml_llama_forward(CMLLLaMAModel* model, const int* token_ids, int seq_len) {
+    return llama_forward_impl(model, token_ids, seq_len, false);
+}
+
+/**
+ * Forward pass returning [1, vocab] logits for the last position only (decode/prefill sampling).
+ * @param model (CMLLLaMAModel*)
+ * @param token_ids (const int*)
+ * @param seq_len (int)
+ * @return (Tensor*)
+ */
+Tensor* cml_llama_forward_last(CMLLLaMAModel* model, const int* token_ids, int seq_len) {
+    return llama_forward_impl(model, token_ids, seq_len, true);
 }
 
 /**
@@ -936,7 +968,16 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
         return NULL;
     }
 
-    int max_total               = num_prompt_tokens + config->max_new_tokens;
+    if (num_prompt_tokens > model->config.max_seq_len) {
+        LOG_ERROR("cml_llama_generate: prompt of %d tokens exceeds max_seq_len %d",
+                  num_prompt_tokens, model->config.max_seq_len);
+        cml_free(prompt_tokens);
+        return NULL;
+    }
+    int max_new = config->max_new_tokens > 0 ? config->max_new_tokens : 0;
+    if (max_new > model->config.max_seq_len - num_prompt_tokens + 1)
+        max_new = model->config.max_seq_len - num_prompt_tokens + 1;
+    int max_total               = num_prompt_tokens + max_new;
     CMLGenerationResult* result = (CMLGenerationResult*)cml_calloc(1, sizeof(CMLGenerationResult));
     if (!result) {
         cml_free(prompt_tokens);
@@ -950,8 +991,9 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
         return NULL;
     }
 
-    result->token_logprobs = (float*)cml_malloc((size_t)config->max_new_tokens * sizeof(float));
-    result->num_logprobs   = 0;
+    result->token_logprobs =
+        max_new > 0 ? (float*)cml_malloc((size_t)max_new * sizeof(float)) : NULL;
+    result->num_logprobs = 0;
 
     memcpy(result->token_ids, prompt_tokens, (size_t)num_prompt_tokens * sizeof(int));
     result->num_tokens = num_prompt_tokens;
@@ -964,7 +1006,7 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
     struct timespec ts_start, ts_end;
     clock_gettime(CLOCK_MONOTONIC, &ts_start);
 
-    Tensor* logits = cml_llama_forward(model, prompt_tokens, num_prompt_tokens);
+    Tensor* logits = cml_llama_forward_last(model, prompt_tokens, num_prompt_tokens);
     cml_free(prompt_tokens);
 
     if (!logits) {
@@ -974,7 +1016,7 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
         return NULL;
     }
 
-    for (int step = 0; step < config->max_new_tokens; step++) {
+    for (int step = 0; step < max_new; step++) {
         if (step < config->min_new_tokens) {
             int vocab;
             float* row = llama_logits_last_row(logits, &vocab);
@@ -1014,7 +1056,7 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
             break;
         }
 
-        logits = cml_llama_forward(model, &next_token, 1);
+        logits = cml_llama_forward_last(model, &next_token, 1);
         if (!logits) {
             LOG_ERROR("cml_llama_generate: decode forward failed at step %d", step);
             break;

@@ -44,7 +44,7 @@ static void ref_attention(const float* Q, const float* K, const float* V, int se
                     int dist = qi - kj;
                     if (dist < 0)
                         dist = -dist;
-                    if (dist > window)
+                    if (dist >= window)
                         s = -1e30f;
                 }
                 sc[kj] = s;

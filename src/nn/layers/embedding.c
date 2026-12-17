@@ -91,7 +91,7 @@ static Tensor* embedding_forward(Module* module, Tensor* input) {
 static void embedding_free(Module* module) { cml_free(module); }
 
 /**
- * Construct an Embedding of num_embeddings x embedding_dim, weights ~U(-1,1); the padding_idx
+ * Construct an Embedding of num_embeddings x embedding_dim, weights ~N(0,1); the padding_idx
  * row (if in range) is zeroed. Returns NULL on failure.
  * @param num_embeddings (int)
  * @param embedding_dim (int)
@@ -124,7 +124,7 @@ Embedding* nn_embedding(int num_embeddings, int embedding_dim, int padding_idx, 
         return NULL;
     }
 
-    nn_init_uniform(weight, -1.0f, 1.0f);
+    nn_init_normal(weight, 0.0f, 1.0f);
     if (padding_idx >= 0 && padding_idx < num_embeddings) {
         char* data = tensor_data_ptr(weight);
         size_t row = (size_t)embedding_dim * cml_dtype_size(weight->dtype);

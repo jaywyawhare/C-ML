@@ -65,19 +65,8 @@ static void conv_transpose2d_free(Module* module) {
 }
 
 /**
- * Default weight initializer: Kaiming/He with fan-in over in_channels * kernel area.
- * @param tensor (Tensor*)
- * @param in_channels (int)
- * @param kernel_size (int)
- * @return (void)
- */
-static void kaiming_init_transpose(Tensor* tensor, int in_channels, int kernel_size) {
-    nn_init_kaiming(tensor, in_channels, kernel_size * kernel_size);
-}
-
-/**
  * Construct a square-kernel ConvTranspose2d; weight [in_channels, out_channels, k, k] is
- * Kaiming-init, bias (zeros) added when use_bias. Returns NULL on failure.
+ * Kaiming-init, bias U(+-1/sqrt(fan_in)) added when use_bias. Returns NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param kernel_size (int)
@@ -120,7 +109,7 @@ ConvTranspose2d* nn_conv_transpose2d(int in_channels, int out_channels, int kern
         (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
     Tensor* weight = tensor_empty(weight_shape, 4, &config);
     if (weight)
-        kaiming_init_transpose(weight, in_channels, kernel_size);
+        nn_init_kaiming(weight, out_channels, kernel_size * kernel_size);
     layer->weight = nn_add_weight_param((Module*)layer, weight);
     if (!layer->weight)
         return NULL;
@@ -129,6 +118,7 @@ ConvTranspose2d* nn_conv_transpose2d(int in_channels, int out_channels, int kern
         layer->bias = nn_add_bias_param((Module*)layer, out_channels, dtype, device, NULL);
         if (!layer->bias)
             return NULL;
+        nn_init_bias(layer->bias->tensor, out_channels * kernel_size * kernel_size);
     } else {
         layer->bias = NULL;
     }

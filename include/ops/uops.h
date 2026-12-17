@@ -675,6 +675,22 @@ Tensor* uop_sgd_step(Tensor* param, Tensor* grad, Tensor* momentum_buf, SgdStepP
 Tensor* uop_adam_step(Tensor* param, Tensor* grad, Tensor* exp_avg, Tensor* exp_avg_sq,
                       Tensor* max_exp_avg_sq, AdamStepParams* p);
 Tensor* uop_conv2d(Tensor* input, Tensor* weight, Tensor* bias, Conv2DParams* params);
+/**
+ * @brief Pooled output length of one axis (PyTorch rule: a ceil_mode window must start inside the
+ * padded input).
+ */
+static inline int cml_pool_out_dim(int in_size, int kernel, int stride, int padding, int dilation,
+                                   bool ceil_mode) {
+    int numer = in_size + 2 * padding - dilation * (kernel - 1) - 1;
+    int out   = numer / stride + 1;
+    if (ceil_mode && (numer % stride) != 0) {
+        out++;
+        if ((out - 1) * stride >= in_size + padding)
+            out--;
+    }
+    return out;
+}
+
 Tensor* uop_maxpool2d(Tensor* input, Pool2DParams* params);
 Tensor* uop_avgpool2d(Tensor* input, Pool2DParams* params);
 Tensor* uop_conv3d(Tensor* input, Tensor* weight, Tensor* bias, Conv3DParams* params);

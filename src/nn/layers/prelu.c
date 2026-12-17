@@ -57,7 +57,7 @@ static void prelu_free(Module* module) { cml_free(module); }
 
 /**
  * Construct a PReLU layer with num_parameters alpha slopes (clamped to >=1) initialized to
- * init (defaults to 0.25 when 0). Returns NULL on failure.
+ * init (PyTorch's default is 0.25; 0 is honoured). Returns NULL on failure.
  * @param num_parameters (int)
  * @param init (float)
  * @param dtype (DType)
@@ -67,8 +67,6 @@ static void prelu_free(Module* module) { cml_free(module); }
 PReLU* nn_prelu(int num_parameters, float init, DType dtype, DeviceType device) {
     if (num_parameters <= 0)
         num_parameters = 1;
-    if (init == 0.0f)
-        init = 0.25f;
 
     PReLU* prelu = cml_malloc(sizeof(PReLU));
     if (!prelu)

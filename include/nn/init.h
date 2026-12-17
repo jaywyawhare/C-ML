@@ -10,7 +10,9 @@ extern "C" {
 
 void nn_init_uniform(Tensor* tensor, float low, float high);
 void nn_init_xavier(Tensor* tensor, int fan_in, int fan_out);
+void nn_init_normal(Tensor* tensor, float mean, float std);
 void nn_init_kaiming(Tensor* tensor, int fan_in, int kernel_volume);
+void nn_init_bias(Tensor* tensor, int fan_in);
 
 #ifdef __cplusplus
 }

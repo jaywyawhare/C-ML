@@ -110,19 +110,8 @@ static void conv1d_free(Module* module) {
 }
 
 /**
- * Default weight initializer: Kaiming/He for the conv kernel.
- * @param tensor (Tensor*)
- * @param in_channels (int)
- * @param kernel_size (int)
- * @return (void)
- */
-static void kaiming_init_1d(Tensor* tensor, int in_channels, int kernel_size) {
-    nn_init_kaiming(tensor, in_channels, kernel_size);
-}
-
-/**
  * Construct a Conv1d layer; weight [out_channels, in_channels, kernel_size] is Kaiming-init,
- * bias (zeros) added when use_bias. Returns NULL on failure.
+ * bias U(+-1/sqrt(fan_in)) added when use_bias. Returns NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param kernel_size (int)
@@ -161,7 +150,7 @@ Conv1d* nn_conv1d(int in_channels, int out_channels, int kernel_size, int stride
         module_free((Module*)conv);
         return NULL;
     }
-    kaiming_init_1d(weight, in_channels, kernel_size);
+    nn_init_kaiming(weight, in_channels, kernel_size);
 
     if (module_add_parameter((Module*)conv, weight, "weight", true) != 0) {
         tensor_free(weight);
@@ -174,6 +163,7 @@ Conv1d* nn_conv1d(int in_channels, int out_channels, int kernel_size, int stride
         conv->bias = nn_add_bias_param((Module*)conv, out_channels, dtype, device, NULL);
         if (!conv->bias)
             return NULL;
+        nn_init_bias(conv->bias->tensor, in_channels * kernel_size);
     } else {
         conv->bias = NULL;
     }

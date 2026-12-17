@@ -68,24 +68,8 @@ static void conv_transpose3d_free(Module* module) {
 }
 
 /**
- * Default weight initializer: Kaiming/He with fan-in over in_channels * kernel volume.
- * @param tensor (Tensor*)
- * @param in_channels (int)
- * @param kd (int)
- * @param kh (int)
- * @param kw (int)
- * @return (void)
- */
-static void kaiming_init_transpose3d(Tensor* tensor, int in_channels, int kd, int kh, int kw) {
-    (void)kd;
-    (void)kh;
-    (void)kw;
-    nn_init_kaiming(tensor, in_channels, kd * kh * kw);
-}
-
-/**
  * Construct a cubic-kernel ConvTranspose3d; weight [in_channels, out_channels, k, k, k] is
- * Kaiming-init, bias (zeros) added when use_bias. Returns NULL on failure.
+ * Kaiming-init, bias U(+-1/sqrt(fan_in)) added when use_bias. Returns NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param kernel_size (int)
@@ -136,7 +120,7 @@ ConvTranspose3d* nn_conv_transpose3d(int in_channels, int out_channels, int kern
         (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
     Tensor* weight = tensor_empty(weight_shape, 5, &config);
     if (weight)
-        kaiming_init_transpose3d(weight, in_channels, kernel_size, kernel_size, kernel_size);
+        nn_init_kaiming(weight, out_channels, kernel_size * kernel_size * kernel_size);
     layer->weight = nn_add_weight_param((Module*)layer, weight);
     if (!layer->weight)
         return NULL;
@@ -145,6 +129,7 @@ ConvTranspose3d* nn_conv_transpose3d(int in_channels, int out_channels, int kern
         layer->bias = nn_add_bias_param((Module*)layer, out_channels, dtype, device, NULL);
         if (!layer->bias)
             return NULL;
+        nn_init_bias(layer->bias->tensor, out_channels * kernel_size * kernel_size * kernel_size);
     } else {
         layer->bias = NULL;
     }

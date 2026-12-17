@@ -58,9 +58,13 @@ Tensor* cml_normal_entropy(Tensor* scale) {
 }
 
 Tensor* cml_bernoulli_sample(Tensor* probs) {
-    if (!probs || tensor_ensure_executed(probs) != 0)
+    if (!probs || probs->dtype != DTYPE_FLOAT32 || tensor_ensure_executed(probs) != 0)
         return NULL;
-    const float* p   = (const float*)tensor_data_ptr(probs);
+    const float* p = (const float*)tensor_data_ptr(probs);
+    size_t n       = tensor_numel(probs->shape, probs->ndim);
+    for (size_t i = 0; i < n; i++)
+        if (!(p[i] >= 0.0f && p[i] <= 1.0f))
+            CML_ERR_NULL("bernoulli probabilities must lie in [0, 1]");
     TensorConfig cfg = cfg_of(probs);
     Tensor* u        = tensor_rand(probs->shape, probs->ndim, &cfg);
     Tensor* out      = cml_zeros(probs->shape, probs->ndim, &cfg);
@@ -68,7 +72,6 @@ Tensor* cml_bernoulli_sample(Tensor* probs) {
         return NULL;
     const float* ud = (const float*)tensor_data_ptr(u);
     float* od       = (float*)tensor_data_ptr(out);
-    size_t n        = tensor_numel(probs->shape, probs->ndim);
     for (size_t i = 0; i < n; i++)
         od[i] = (ud[i] < p[i]) ? 1.0f : 0.0f;
     return out;

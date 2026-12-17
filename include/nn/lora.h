@@ -51,6 +51,11 @@ void cml_lora_linear_free(CMLLoRALinear* lora);
 Tensor* cml_lora_linear_forward(CMLLoRALinear* lora, Tensor* input);
 
 /**
+ * Lazy, differentiable LoRA update scaling * ((x @ A^T) @ B^T) for 2D x [batch, in_features].
+ */
+Tensor* cml_lora_delta(Tensor* input, Tensor* lora_A, Tensor* lora_B, float scaling);
+
+/**
  * Modifies base_weight in-place: W += scaling * B @ A.
  * Saves a frozen copy for later unmerge.
  * @param lora (CMLLoRALinear*)

@@ -1,4 +1,5 @@
 #include "nn/layers/rnn.h"
+#include "nn/layers/dropout.h"
 #include "nn/init.h"
 #include "nn.h"
 #include "tensor/tensor.h"
@@ -11,17 +12,103 @@
 #include <stdio.h>
 #include "alloc/cml_allocator.h"
 
+typedef enum { RECURRENT_TANH, RECURRENT_LSTM, RECURRENT_GRU } RecurrentKind;
+
+typedef struct {
+    Parameter* weight_ih;
+    Parameter* weight_hh;
+    Parameter* bias_ih;
+    Parameter* bias_hh;
+} CellWeights;
+
+typedef struct {
+    RecurrentKind kind;
+    int num_layers;
+    int num_directions;
+    bool batch_first;
+    float dropout_p;
+    bool training;
+    const CellWeights* cells;
+} RecurrentSpec;
+
+#define CELL_WEIGHTS(c) ((CellWeights){(c)->weight_ih, (c)->weight_hh, (c)->bias_ih, (c)->bias_hh})
+
 /**
- * Module-interface stub: the generic forward cannot carry a hidden state, so it always returns
- * NULL; call rnn_cell_forward() directly instead.
+ * Module-interface stub shared by the cells: the generic forward cannot carry recurrent state, so
+ * it always returns NULL; call rnn_cell_forward/lstm_cell_forward/gru_cell_forward instead.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
  */
-static Tensor* rnn_cell_module_forward(Module* module, Tensor* input) {
+static Tensor* cell_module_forward(Module* module, Tensor* input) {
     (void)module;
     (void)input;
     return NULL;
+}
+
+/**
+ * Lazy input projection input @ W_ih^T + b_ih over any leading dims.
+ * @param w (const CellWeights*)
+ * @param input (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* cell_input_projection(const CellWeights* w, Tensor* input) {
+    return uop_linear(input, w->weight_ih->tensor, w->bias_ih ? w->bias_ih->tensor : NULL);
+}
+
+/**
+ * Zero state [batch, hidden] matching ih's dtype and device.
+ * @param ih (Tensor*)
+ * @param hidden_size (int)
+ * @return (Tensor*)
+ */
+static Tensor* cell_zero_state(Tensor* ih, int hidden_size) {
+    int shape[]      = {ih->shape[0], hidden_size};
+    TensorConfig cfg = {
+        .dtype = ih->dtype, .device = ih->device, .has_dtype = true, .has_device = true};
+    return tensor_zeros(shape, 2, &cfg);
+}
+
+/**
+ * One recurrent step from a precomputed input projection ih [batch, gates*H]: updates *h (and *c
+ * for LSTM) in place; a NULL state is treated as zeros. Returns -1 if any op fails.
+ * @param kind (RecurrentKind)
+ * @param w (const CellWeights*)
+ * @param ih (Tensor*)
+ * @param h (Tensor**)
+ * @param c (Tensor**)
+ * @return (int)
+ */
+static int recurrent_step(RecurrentKind kind, const CellWeights* w, Tensor* ih, Tensor** h,
+                          Tensor** c) {
+    if (!ih)
+        return -1;
+    int hs = w->weight_hh->tensor->shape[1];
+    if (!*h)
+        *h = cell_zero_state(ih, hs);
+    if (kind == RECURRENT_LSTM && !*c)
+        *c = cell_zero_state(ih, hs);
+    Tensor* hh = uop_linear(*h, w->weight_hh->tensor, w->bias_hh ? w->bias_hh->tensor : NULL);
+    if (!hh)
+        return -1;
+
+    if (kind == RECURRENT_TANH) {
+        *h = uop_rnn_cell(ih, hh);
+    } else if (kind == RECURRENT_GRU) {
+        *h = uop_gru_cell(ih, hh, *h);
+    } else {
+        Tensor* packed = uop_lstm_cell(uop_add(ih, hh), *c);
+        if (!packed)
+            return -1;
+        int batch = ih->shape[0];
+        int s_h[] = {0, 0}, e_h[] = {batch, hs};
+        int s_c[] = {0, hs}, e_c[] = {batch, 2 * hs};
+        *h = uop_shrink(packed, s_h, e_h, 2);
+        *c = uop_shrink(packed, s_c, e_c, 2);
+        if (!*c)
+            return -1;
+    }
+    return *h ? 0 : -1;
 }
 
 /**
@@ -35,22 +122,10 @@ static Tensor* rnn_cell_module_forward(Module* module, Tensor* input) {
 Tensor* rnn_cell_forward(RNNCell* cell, Tensor* input, Tensor* hidden) {
     if (!cell || !input)
         return NULL;
-
-    int batch = input->shape[0];
-    int hs    = cell->hidden_size;
-
-    if (!hidden) {
-        int h_shape[]    = {batch, hs};
-        TensorConfig cfg = {
-            .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-        hidden = tensor_zeros(h_shape, 2, &cfg);
-    }
-
-    Tensor* bih = cell->bias_ih ? cell->bias_ih->tensor : NULL;
-    Tensor* bhh = cell->bias_hh ? cell->bias_hh->tensor : NULL;
-    Tensor* ih  = uop_linear(input, cell->weight_ih->tensor, bih);
-    Tensor* hh  = uop_linear(hidden, cell->weight_hh->tensor, bhh);
-    return uop_rnn_cell(ih, hh);
+    CellWeights w = CELL_WEIGHTS(cell);
+    if (recurrent_step(RECURRENT_TANH, &w, cell_input_projection(&w, input), &hidden, NULL) != 0)
+        return NULL;
+    return hidden;
 }
 
 /**
@@ -111,7 +186,7 @@ RNNCell* nn_rnn_cell(int input_size, int hidden_size, bool use_bias, DType dtype
     if (!cell)
         return NULL;
 
-    if (module_init((Module*)cell, "RNNCell", rnn_cell_module_forward, NULL) != 0) {
+    if (module_init((Module*)cell, "RNNCell", cell_module_forward, NULL) != 0) {
         cml_free(cell);
         return NULL;
     }
@@ -130,21 +205,8 @@ RNNCell* nn_rnn_cell(int input_size, int hidden_size, bool use_bias, DType dtype
 }
 
 /**
- * Module-interface stub: returns NULL because the generic forward cannot carry (h, c) state;
- * call lstm_cell_forward() directly.
- * @param module (Module*)
- * @param input (Tensor*)
- * @return (Tensor*)
- */
-static Tensor* lstm_cell_module_forward(Module* module, Tensor* input) {
-    (void)module;
-    (void)input;
-    return NULL;
-}
-
-/**
  * torch.nn.LSTMCell step: compute the four gates, then c' = f*c_prev + i*g and h' = o*tanh(c'),
- * writing h'/c' to h_out/c_out. NULL h_prev/c_prev are treated as zeros. No-op on NULL args.
+ * writing h'/c' to h_out/c_out (NULL on failure). NULL h_prev/c_prev are treated as zeros.
  * @param cell (LSTMCell*)
  * @param input (Tensor*)
  * @param h_prev (Tensor*)
@@ -157,34 +219,15 @@ void lstm_cell_forward(LSTMCell* cell, Tensor* input, Tensor* h_prev, Tensor* c_
                        Tensor** h_out, Tensor** c_out) {
     if (!cell || !input || !h_out || !c_out)
         return;
-
-    int batch = input->shape[0];
-    int hs    = cell->hidden_size;
-    (void)(4 * hs);
-
-    if (!h_prev) {
-        int s[]          = {batch, hs};
-        TensorConfig cfg = {
-            .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-        h_prev = tensor_zeros(s, 2, &cfg);
+    CellWeights w = CELL_WEIGHTS(cell);
+    if (recurrent_step(RECURRENT_LSTM, &w, cell_input_projection(&w, input), &h_prev, &c_prev) !=
+        0) {
+        *h_out = NULL;
+        *c_out = NULL;
+        return;
     }
-    if (!c_prev) {
-        int s[]          = {batch, hs};
-        TensorConfig cfg = {
-            .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-        c_prev = tensor_zeros(s, 2, &cfg);
-    }
-
-    Tensor* bih   = cell->bias_ih ? cell->bias_ih->tensor : NULL;
-    Tensor* bhh   = cell->bias_hh ? cell->bias_hh->tensor : NULL;
-    Tensor* gates = tensor_add(uop_linear(input, cell->weight_ih->tensor, bih),
-                               uop_linear(h_prev, cell->weight_hh->tensor, bhh));
-
-    Tensor* packed = uop_lstm_cell(gates, c_prev);
-    int sh_h[] = {0, 0}, eh_h[] = {batch, hs};
-    int sh_c[] = {0, hs}, eh_c[] = {batch, 2 * hs};
-    *h_out = uop_shrink(packed, sh_h, eh_h, 2);
-    *c_out = uop_shrink(packed, sh_c, eh_c, 2);
+    *h_out = h_prev;
+    *c_out = c_prev;
 }
 
 /**
@@ -202,7 +245,7 @@ LSTMCell* nn_lstm_cell(int input_size, int hidden_size, bool use_bias, DType dty
     if (!cell)
         return NULL;
 
-    if (module_init((Module*)cell, "LSTMCell", lstm_cell_module_forward, NULL) != 0) {
+    if (module_init((Module*)cell, "LSTMCell", cell_module_forward, NULL) != 0) {
         cml_free(cell);
         return NULL;
     }
@@ -222,19 +265,6 @@ LSTMCell* nn_lstm_cell(int input_size, int hidden_size, bool use_bias, DType dty
 }
 
 /**
- * Module-interface stub: returns NULL because the generic forward cannot carry hidden state;
- * call gru_cell_forward() directly.
- * @param module (Module*)
- * @param input (Tensor*)
- * @return (Tensor*)
- */
-static Tensor* gru_cell_module_forward(Module* module, Tensor* input) {
-    (void)module;
-    (void)input;
-    return NULL;
-}
-
-/**
  * torch.nn.GRUCell step: reset/update/new gates giving h' = (1-z)*n + z*hidden. A NULL hidden is
  * treated as zeros. Returns NULL on NULL cell/input.
  * @param cell (GRUCell*)
@@ -245,23 +275,10 @@ static Tensor* gru_cell_module_forward(Module* module, Tensor* input) {
 Tensor* gru_cell_forward(GRUCell* cell, Tensor* input, Tensor* hidden) {
     if (!cell || !input)
         return NULL;
-
-    int batch = input->shape[0];
-    int hs    = cell->hidden_size;
-
-    if (!hidden) {
-        int s[]          = {batch, hs};
-        TensorConfig cfg = {
-            .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-        hidden = tensor_zeros(s, 2, &cfg);
-    }
-
-    Tensor* ih =
-        uop_linear(input, cell->weight_ih->tensor, cell->bias_ih ? cell->bias_ih->tensor : NULL);
-    Tensor* hh =
-        uop_linear(hidden, cell->weight_hh->tensor, cell->bias_hh ? cell->bias_hh->tensor : NULL);
-
-    return uop_gru_cell(ih, hh, hidden);
+    CellWeights w = CELL_WEIGHTS(cell);
+    if (recurrent_step(RECURRENT_GRU, &w, cell_input_projection(&w, input), &hidden, NULL) != 0)
+        return NULL;
+    return hidden;
 }
 
 /**
@@ -279,7 +296,7 @@ GRUCell* nn_gru_cell(int input_size, int hidden_size, bool use_bias, DType dtype
     if (!cell)
         return NULL;
 
-    if (module_init((Module*)cell, "GRUCell", gru_cell_module_forward, NULL) != 0) {
+    if (module_init((Module*)cell, "GRUCell", cell_module_forward, NULL) != 0) {
         cml_free(cell);
         return NULL;
     }
@@ -299,33 +316,17 @@ GRUCell* nn_gru_cell(int input_size, int hidden_size, bool use_bias, DType dtype
 }
 
 /**
- * Re-export a cell's parameters on the parent RNN/LSTM/GRU under "layers.<layer>.<fwd|rev>.<name>"
- * names, aliasing the tensors rather than copying.
+ * Adopt a cell into its RNN/LSTM/GRU, exposing its parameters as "layers.<layer>.<fwd|rev>.<name>".
  * @param parent (Module*)
  * @param cell (Module*)
  * @param layer (int)
  * @param dir (int)
- * @return (void)
+ * @return (int)
  */
-static void register_cell_params(Module* parent, Module* cell, int layer, int dir) {
-    const char* dir_str = (dir == 0) ? "fwd" : "rev";
-    Parameter** params  = NULL;
-    int num_params      = 0;
-    if (module_collect_parameters(cell, &params, &num_params, false) == 0) {
-        for (int i = 0; i < num_params; i++) {
-            if (params[i]) {
-                char pname[256];
-                snprintf(pname, sizeof(pname), "layers.%d.%s.%s", layer, dir_str,
-                         params[i]->name ? params[i]->name : "unnamed");
-                Tensor* pt = params[i]->tensor;
-                nn_tensor_param_alias(pt);
-                if (module_add_parameter(parent, pt, pname, params[i]->requires_grad) != 0)
-                    pt->ref_count--;
-            }
-        }
-        if (params)
-            cml_free(params);
-    }
+static int adopt_cell(Module* parent, Module* cell, int layer, int dir) {
+    char prefix[64];
+    snprintf(prefix, sizeof(prefix), "layers.%d.%s", layer, dir == 0 ? "fwd" : "rev");
+    return module_adopt(parent, cell, prefix);
 }
 
 /**
@@ -361,51 +362,105 @@ static Tensor* transpose_01(Tensor* src) {
 }
 
 /**
- * Inter-layer dropout for stacked recurrent layers: in training with p > 0, zero each element
- * with probability p and scale survivors by 1/(1-p); otherwise return x unchanged.
- * @param module Module*
- * @param x Tensor*
- * @param p float
- * @return Tensor*
+ * Run one direction of one layer: the input projection is one matmul over the whole sequence,
+ * then the recurrence walks the steps (reversed when reverse). Returns the stacked [seq, batch, H]
+ * outputs and writes the final states, or NULL on failure.
+ * @param spec (const RecurrentSpec*)
+ * @param w (const CellWeights*)
+ * @param x (Tensor*) [seq, batch, feat]
+ * @param reverse (bool)
+ * @param steps (Tensor**) scratch of seq entries
+ * @param h (Tensor**)
+ * @param c (Tensor**)
+ * @return (Tensor*)
  */
-static Tensor* rnn_layer_dropout(Module* module, Tensor* x, float p) {
-    if (!x || p <= 0.0f || !module_is_training(module))
-        return x;
-    TensorConfig cfg = {
-        .dtype = x->dtype, .device = x->device, .has_dtype = true, .has_device = true};
-    if (p >= 1.0f)
-        return tensor_zeros(x->shape, x->ndim, &cfg);
-    Tensor* rand      = tensor_rand(x->shape, x->ndim, &cfg);
-    Tensor* threshold = tensor_full(x->shape, x->ndim, &cfg, p);
-    Tensor* scale     = tensor_full(x->shape, x->ndim, &cfg, 1.0f / (1.0f - p));
-    if (!rand || !threshold || !scale) {
-        tensor_free(rand);
-        tensor_free(threshold);
-        tensor_free(scale);
+static Tensor* recurrent_direction(const RecurrentSpec* spec, const CellWeights* w, Tensor* x,
+                                   bool reverse, Tensor** steps, Tensor** h, Tensor** c) {
+    int seq_len    = x->shape[0];
+    Tensor* ih_all = cell_input_projection(w, x);
+    if (!ih_all)
         return NULL;
+    for (int i = 0; i < seq_len; i++) {
+        int t = reverse ? seq_len - 1 - i : i;
+        if (recurrent_step(spec->kind, w, slice_timestep(ih_all, t), h, c) != 0)
+            return NULL;
+        steps[t] = *h;
     }
-    Tensor* keep = uop_cmpgt(rand, threshold);
-    tensor_free(rand);
-    tensor_free(threshold);
-    Tensor* mask = keep ? uop_mul(keep, scale) : NULL;
-    tensor_free(keep);
-    tensor_free(scale);
-    if (!mask)
-        return NULL;
-    Tensor* out = uop_mul(x, mask);
-    tensor_free(mask);
-    return out;
+    return uop_stack(steps, seq_len, 0);
 }
 
 /**
- * Lazy concatenation of forward and reverse outputs along the feature axis.
- * @param a (Tensor*)
- * @param b (Tensor*)
- * @return (Tensor*)
+ * Shared multi-layer, optionally bidirectional recurrence behind rnn/lstm/gru_forward. Writes the
+ * sequence output and stacked final states; all outputs stay NULL on failure.
+ * @param spec (const RecurrentSpec*)
+ * @param input (Tensor*)
+ * @param h_0 (Tensor*)
+ * @param c_0 (Tensor*)
+ * @param output (Tensor**)
+ * @param h_n (Tensor**)
+ * @param c_n (Tensor**)
+ * @return (void)
  */
-static Tensor* concat_features(Tensor* a, Tensor* b) {
-    Tensor* inputs[] = {a, b};
-    return uop_cat(inputs, 2, 2);
+static void recurrent_forward(const RecurrentSpec* spec, Tensor* input, Tensor* h_0, Tensor* c_0,
+                              Tensor** output, Tensor** h_n, Tensor** c_n) {
+    *output = NULL;
+    *h_n    = NULL;
+    if (c_n)
+        *c_n = NULL;
+    if (input->ndim != 3) {
+        LOG_ERROR("recurrent layer expects a 3D input, got %dD", input->ndim);
+        return;
+    }
+
+    int nd         = spec->num_directions;
+    int total_dirs = spec->num_layers * nd;
+    Tensor* x      = spec->batch_first ? transpose_01(input) : input;
+    if (!x)
+        return;
+    int seq_len = x->shape[0];
+
+    Tensor** final_h = cml_calloc((size_t)total_dirs, sizeof(Tensor*));
+    Tensor** final_c = c_n ? cml_calloc((size_t)total_dirs, sizeof(Tensor*)) : NULL;
+    Tensor** steps   = cml_malloc((size_t)(seq_len > 0 ? seq_len : 1) * sizeof(Tensor*));
+    if (!final_h || (c_n && !final_c) || !steps)
+        goto done;
+
+    Tensor* layer_input = x;
+    for (int l = 0; l < spec->num_layers; l++) {
+        Tensor* dir_out[2] = {NULL, NULL};
+        for (int d = 0; d < nd; d++) {
+            int idx   = l * nd + d;
+            Tensor* h = h_0 ? slice_timestep(h_0, idx) : NULL;
+            Tensor* c = c_0 ? slice_timestep(c_0, idx) : NULL;
+            dir_out[d] =
+                recurrent_direction(spec, &spec->cells[idx], layer_input, d == 1, steps, &h, &c);
+            if (!dir_out[d])
+                goto done;
+            final_h[idx] = h;
+            if (final_c)
+                final_c[idx] = c;
+        }
+        Tensor* layer_output = dir_out[0];
+        if (nd == 2) {
+            Tensor* both[] = {dir_out[0], dir_out[1]};
+            layer_output   = uop_cat(both, 2, 2);
+        }
+        layer_input = (l < spec->num_layers - 1)
+                          ? nn_dropout_apply(layer_output, spec->dropout_p, spec->training)
+                          : layer_output;
+        if (!layer_input)
+            goto done;
+    }
+
+    *h_n = uop_stack(final_h, total_dirs, 0);
+    if (c_n)
+        *c_n = uop_stack(final_c, total_dirs, 0);
+    *output = spec->batch_first ? transpose_01(layer_input) : layer_input;
+
+done:
+    cml_free(final_h);
+    cml_free(final_c);
+    cml_free(steps);
 }
 
 /**
@@ -489,18 +544,17 @@ RNN* nn_rnn(int input_size, int hidden_size, int num_layers, bool bidirectional,
         for (int d = 0; d < rnn->num_directions; d++) {
             int idx         = l * rnn->num_directions + d;
             rnn->cells[idx] = nn_rnn_cell(cell_input, hidden_size, use_bias, dtype, device);
-            if (!rnn->cells[idx]) {
-                rnn_free((Module*)rnn);
+            if (!rnn->cells[idx] || adopt_cell((Module*)rnn, (Module*)rnn->cells[idx], l, d) != 0) {
+                module_free((Module*)rnn);
                 return NULL;
             }
-            register_cell_params((Module*)rnn, (Module*)rnn->cells[idx], l, d);
         }
     }
     return rnn;
 }
 
 /**
- * Run the RNN over a sequence, writing per-step outputs and final hidden states.
+ * Run the RNN over a sequence, writing per-step outputs and final hidden states (NULL on failure).
  * @param rnn (RNN*)
  * @param input (Tensor*)
  * @param h_0 (Tensor*)
@@ -511,77 +565,24 @@ RNN* nn_rnn(int input_size, int hidden_size, int num_layers, bool bidirectional,
 void rnn_forward(RNN* rnn, Tensor* input, Tensor* h_0, Tensor** output, Tensor** h_n) {
     if (!rnn || !input || !output || !h_n)
         return;
-
-    int nd = rnn->num_directions;
-
-    Tensor* x = rnn->batch_first ? transpose_01(input) : input;
-
-    int seq_len    = x->shape[0];
-    int total_dirs = rnn->num_layers * nd;
-
-    Tensor** final_h = cml_calloc((size_t)total_dirs, sizeof(Tensor*));
-    if (!final_h)
+    int total      = rnn->num_layers * rnn->num_directions;
+    CellWeights* w = cml_malloc((size_t)total * sizeof(CellWeights));
+    if (!w) {
+        *output = NULL;
+        *h_n    = NULL;
         return;
-    Tensor* layer_input = x;
-
-    for (int l = 0; l < rnn->num_layers; l++) {
-        RNNCell* fwd_cell = rnn->cells[l * nd + 0];
-
-        Tensor* h_fwd      = h_0 ? slice_timestep(h_0, l * nd + 0) : NULL;
-        Tensor** fwd_steps = cml_malloc((size_t)seq_len * sizeof(Tensor*));
-        if (!fwd_steps) {
-            cml_free(final_h);
-            return;
-        }
-
-        for (int t = 0; t < seq_len; t++) {
-            Tensor* xt   = slice_timestep(layer_input, t);
-            h_fwd        = rnn_cell_forward(fwd_cell, xt, h_fwd);
-            fwd_steps[t] = h_fwd;
-        }
-        final_h[l * nd + 0] = h_fwd;
-
-        Tensor* fwd_out = uop_stack(fwd_steps, seq_len, 0);
-        cml_free(fwd_steps);
-
-        Tensor* layer_output;
-        if (nd == 2) {
-            RNNCell* rev_cell  = rnn->cells[l * nd + 1];
-            Tensor* h_rev      = h_0 ? slice_timestep(h_0, l * nd + 1) : NULL;
-            Tensor** rev_steps = cml_malloc((size_t)seq_len * sizeof(Tensor*));
-            if (!rev_steps) {
-                cml_free(final_h);
-                return;
-            }
-
-            for (int t = seq_len - 1; t >= 0; t--) {
-                Tensor* xt   = slice_timestep(layer_input, t);
-                h_rev        = rnn_cell_forward(rev_cell, xt, h_rev);
-                rev_steps[t] = h_rev;
-            }
-            final_h[l * nd + 1] = h_rev;
-
-            Tensor* rev_out = uop_stack(rev_steps, seq_len, 0);
-            cml_free(rev_steps);
-
-            layer_output = concat_features(fwd_out, rev_out);
-        } else {
-            layer_output = fwd_out;
-        }
-
-        layer_input = (l < rnn->num_layers - 1)
-                          ? rnn_layer_dropout((Module*)rnn, layer_output, rnn->dropout_p)
-                          : layer_output;
     }
-
-    Tensor* hn = uop_stack(final_h, total_dirs, 0);
-    cml_free(final_h);
-
-    if (rnn->batch_first)
-        layer_input = transpose_01(layer_input);
-
-    *output = layer_input;
-    *h_n    = hn;
+    for (int i = 0; i < total; i++)
+        w[i] = CELL_WEIGHTS(rnn->cells[i]);
+    RecurrentSpec spec = {RECURRENT_TANH,
+                          rnn->num_layers,
+                          rnn->num_directions,
+                          rnn->batch_first,
+                          rnn->dropout_p,
+                          module_is_training((Module*)rnn),
+                          w};
+    recurrent_forward(&spec, input, h_0, NULL, output, h_n, NULL);
+    cml_free(w);
 }
 
 /**
@@ -666,18 +667,18 @@ LSTM* nn_lstm(int input_size, int hidden_size, int num_layers, bool bidirectiona
         for (int d = 0; d < lstm->num_directions; d++) {
             int idx          = l * lstm->num_directions + d;
             lstm->cells[idx] = nn_lstm_cell(cell_input, hidden_size, use_bias, dtype, device);
-            if (!lstm->cells[idx]) {
-                lstm_free((Module*)lstm);
+            if (!lstm->cells[idx] ||
+                adopt_cell((Module*)lstm, (Module*)lstm->cells[idx], l, d) != 0) {
+                module_free((Module*)lstm);
                 return NULL;
             }
-            register_cell_params((Module*)lstm, (Module*)lstm->cells[idx], l, d);
         }
     }
     return lstm;
 }
 
 /**
- * Run the LSTM over a sequence, writing per-step outputs and final (h, c) states.
+ * Run the LSTM over a sequence, writing per-step outputs and final (h, c) states (NULL on failure).
  * @param lstm (LSTM*)
  * @param input (Tensor*)
  * @param h_0 (Tensor*)
@@ -691,102 +692,25 @@ void lstm_forward(LSTM* lstm, Tensor* input, Tensor* h_0, Tensor* c_0, Tensor** 
                   Tensor** h_n, Tensor** c_n) {
     if (!lstm || !input || !output || !h_n || !c_n)
         return;
-
-    int nd         = lstm->num_directions;
-    int total_dirs = lstm->num_layers * nd;
-
-    Tensor* x = lstm->batch_first ? transpose_01(input) : input;
-
-    int seq_len = x->shape[0];
-
-    Tensor** final_h    = cml_calloc((size_t)total_dirs, sizeof(Tensor*));
-    Tensor** final_c    = cml_calloc((size_t)total_dirs, sizeof(Tensor*));
-    Tensor* layer_input = x;
-    if (!final_h || !final_c) {
-        cml_free(final_h);
-        cml_free(final_c);
+    int total      = lstm->num_layers * lstm->num_directions;
+    CellWeights* w = cml_malloc((size_t)total * sizeof(CellWeights));
+    if (!w) {
+        *output = NULL;
+        *h_n    = NULL;
+        *c_n    = NULL;
         return;
     }
-
-    for (int l = 0; l < lstm->num_layers; l++) {
-        LSTMCell* fwd_cell = lstm->cells[l * nd + 0];
-
-        Tensor* h_fwd      = h_0 ? slice_timestep(h_0, l * nd + 0) : NULL;
-        Tensor* c_fwd      = c_0 ? slice_timestep(c_0, l * nd + 0) : NULL;
-        Tensor** fwd_steps = cml_malloc((size_t)seq_len * sizeof(Tensor*));
-        if (!fwd_steps) {
-            cml_free(final_h);
-            cml_free(final_c);
-            return;
-        }
-
-        for (int t = 0; t < seq_len; t++) {
-            Tensor* xt    = slice_timestep(layer_input, t);
-            Tensor* h_new = NULL;
-            Tensor* c_new = NULL;
-            lstm_cell_forward(fwd_cell, xt, h_fwd, c_fwd, &h_new, &c_new);
-            if (h_new)
-                h_fwd = h_new;
-            if (c_new)
-                c_fwd = c_new;
-            fwd_steps[t] = h_fwd;
-        }
-        final_h[l * nd + 0] = h_fwd;
-        final_c[l * nd + 0] = c_fwd;
-
-        Tensor* fwd_out = uop_stack(fwd_steps, seq_len, 0);
-        cml_free(fwd_steps);
-
-        Tensor* layer_output;
-        if (nd == 2) {
-            LSTMCell* rev_cell = lstm->cells[l * nd + 1];
-            Tensor* h_rev      = h_0 ? slice_timestep(h_0, l * nd + 1) : NULL;
-            Tensor* c_rev      = c_0 ? slice_timestep(c_0, l * nd + 1) : NULL;
-            Tensor** rev_steps = cml_malloc((size_t)seq_len * sizeof(Tensor*));
-            if (!rev_steps) {
-                cml_free(final_h);
-                cml_free(final_c);
-                return;
-            }
-
-            for (int t = seq_len - 1; t >= 0; t--) {
-                Tensor* xt    = slice_timestep(layer_input, t);
-                Tensor* h_new = NULL;
-                Tensor* c_new = NULL;
-                lstm_cell_forward(rev_cell, xt, h_rev, c_rev, &h_new, &c_new);
-                if (h_new)
-                    h_rev = h_new;
-                if (c_new)
-                    c_rev = c_new;
-                rev_steps[t] = h_rev;
-            }
-            final_h[l * nd + 1] = h_rev;
-            final_c[l * nd + 1] = c_rev;
-
-            Tensor* rev_out = uop_stack(rev_steps, seq_len, 0);
-            cml_free(rev_steps);
-
-            layer_output = concat_features(fwd_out, rev_out);
-        } else {
-            layer_output = fwd_out;
-        }
-
-        layer_input = (l < lstm->num_layers - 1)
-                          ? rnn_layer_dropout((Module*)lstm, layer_output, lstm->dropout_p)
-                          : layer_output;
-    }
-
-    Tensor* hn = uop_stack(final_h, total_dirs, 0);
-    Tensor* cn = uop_stack(final_c, total_dirs, 0);
-    cml_free(final_h);
-    cml_free(final_c);
-
-    if (lstm->batch_first)
-        layer_input = transpose_01(layer_input);
-
-    *output = layer_input;
-    *h_n    = hn;
-    *c_n    = cn;
+    for (int i = 0; i < total; i++)
+        w[i] = CELL_WEIGHTS(lstm->cells[i]);
+    RecurrentSpec spec = {RECURRENT_LSTM,
+                          lstm->num_layers,
+                          lstm->num_directions,
+                          lstm->batch_first,
+                          lstm->dropout_p,
+                          module_is_training((Module*)lstm),
+                          w};
+    recurrent_forward(&spec, input, h_0, c_0, output, h_n, c_n);
+    cml_free(w);
 }
 
 /**
@@ -870,18 +794,17 @@ GRU* nn_gru(int input_size, int hidden_size, int num_layers, bool bidirectional,
         for (int d = 0; d < gru->num_directions; d++) {
             int idx         = l * gru->num_directions + d;
             gru->cells[idx] = nn_gru_cell(cell_input, hidden_size, use_bias, dtype, device);
-            if (!gru->cells[idx]) {
-                gru_free((Module*)gru);
+            if (!gru->cells[idx] || adopt_cell((Module*)gru, (Module*)gru->cells[idx], l, d) != 0) {
+                module_free((Module*)gru);
                 return NULL;
             }
-            register_cell_params((Module*)gru, (Module*)gru->cells[idx], l, d);
         }
     }
     return gru;
 }
 
 /**
- * Run the GRU over a sequence, writing per-step outputs and final hidden states.
+ * Run the GRU over a sequence, writing per-step outputs and final hidden states (NULL on failure).
  * @param gru (GRU*)
  * @param input (Tensor*)
  * @param h_0 (Tensor*)
@@ -892,75 +815,22 @@ GRU* nn_gru(int input_size, int hidden_size, int num_layers, bool bidirectional,
 void gru_forward(GRU* gru, Tensor* input, Tensor* h_0, Tensor** output, Tensor** h_n) {
     if (!gru || !input || !output || !h_n)
         return;
-
-    int nd         = gru->num_directions;
-    int total_dirs = gru->num_layers * nd;
-
-    Tensor* x = gru->batch_first ? transpose_01(input) : input;
-
-    int seq_len = x->shape[0];
-
-    Tensor** final_h = cml_calloc((size_t)total_dirs, sizeof(Tensor*));
-    if (!final_h)
+    int total      = gru->num_layers * gru->num_directions;
+    CellWeights* w = cml_malloc((size_t)total * sizeof(CellWeights));
+    if (!w) {
+        *output = NULL;
+        *h_n    = NULL;
         return;
-    Tensor* layer_input = x;
-
-    for (int l = 0; l < gru->num_layers; l++) {
-        GRUCell* fwd_cell = gru->cells[l * nd + 0];
-
-        Tensor* h_fwd      = h_0 ? slice_timestep(h_0, l * nd + 0) : NULL;
-        Tensor** fwd_steps = cml_malloc((size_t)seq_len * sizeof(Tensor*));
-        if (!fwd_steps) {
-            cml_free(final_h);
-            return;
-        }
-
-        for (int t = 0; t < seq_len; t++) {
-            Tensor* xt   = slice_timestep(layer_input, t);
-            h_fwd        = gru_cell_forward(fwd_cell, xt, h_fwd);
-            fwd_steps[t] = h_fwd;
-        }
-        final_h[l * nd + 0] = h_fwd;
-
-        Tensor* fwd_out = uop_stack(fwd_steps, seq_len, 0);
-        cml_free(fwd_steps);
-
-        Tensor* layer_output;
-        if (nd == 2) {
-            GRUCell* rev_cell  = gru->cells[l * nd + 1];
-            Tensor* h_rev      = h_0 ? slice_timestep(h_0, l * nd + 1) : NULL;
-            Tensor** rev_steps = cml_malloc((size_t)seq_len * sizeof(Tensor*));
-            if (!rev_steps) {
-                cml_free(final_h);
-                return;
-            }
-
-            for (int t = seq_len - 1; t >= 0; t--) {
-                Tensor* xt   = slice_timestep(layer_input, t);
-                h_rev        = gru_cell_forward(rev_cell, xt, h_rev);
-                rev_steps[t] = h_rev;
-            }
-            final_h[l * nd + 1] = h_rev;
-
-            Tensor* rev_out = uop_stack(rev_steps, seq_len, 0);
-            cml_free(rev_steps);
-
-            layer_output = concat_features(fwd_out, rev_out);
-        } else {
-            layer_output = fwd_out;
-        }
-
-        layer_input = (l < gru->num_layers - 1)
-                          ? rnn_layer_dropout((Module*)gru, layer_output, gru->dropout_p)
-                          : layer_output;
     }
-
-    Tensor* hn = uop_stack(final_h, total_dirs, 0);
-    cml_free(final_h);
-
-    if (gru->batch_first)
-        layer_input = transpose_01(layer_input);
-
-    *output = layer_input;
-    *h_n    = hn;
+    for (int i = 0; i < total; i++)
+        w[i] = CELL_WEIGHTS(gru->cells[i]);
+    RecurrentSpec spec = {RECURRENT_GRU,
+                          gru->num_layers,
+                          gru->num_directions,
+                          gru->batch_first,
+                          gru->dropout_p,
+                          module_is_training((Module*)gru),
+                          w};
+    recurrent_forward(&spec, input, h_0, NULL, output, h_n, NULL);
+    cml_free(w);
 }

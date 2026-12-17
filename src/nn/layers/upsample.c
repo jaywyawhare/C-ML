@@ -9,13 +9,14 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Cubic convolution kernel weight (a = -0.5) for bicubic interpolation; zero for |x| >= 2.
+ * Cubic convolution kernel weight (a = -0.75, PyTorch's bicubic) for bicubic interpolation; zero
+ * for |x| >= 2.
  * @param x (float)
  * @return (float)
  */
 static float bicubic_kernel(float x) {
     float ax = fabsf(x);
-    float a  = -0.5f;
+    float a  = -0.75f;
 
     if (ax <= 1.0f) {
         return (a + 2.0f) * ax * ax * ax - (a + 3.0f) * ax * ax + 1.0f;
@@ -26,14 +27,30 @@ static float bicubic_kernel(float x) {
 }
 
 /**
+ * Per-axis source/destination scale: align_corners maps corner pixels exactly; otherwise a given
+ * scale_factor sf > 0 is used as 1/sf (PyTorch's convention), else in/out.
+ * @param in (int)
+ * @param out (int)
+ * @param align_corners (bool)
+ * @param sf (float)
+ * @return (float)
+ */
+static inline float interp_scale(int in, int out, bool align_corners, float sf) {
+    if (align_corners)
+        return out > 1 ? (float)(in - 1) / (float)(out - 1) : 0.0f;
+    return sf > 0.0f ? 1.0f / sf : (float)in / (float)out;
+}
+
+/**
  * Nearest-neighbor resize of a 4D [N,C,H,W] tensor to (out_h, out_w). Integer upscales lower to
  * a lazy reshape/expand/reshape; other ratios use an eager reference loop. NULL on failure.
  * @param input (Tensor*)
  * @param out_h (int)
  * @param out_w (int)
+ * @param sf (float)
  * @return (Tensor*)
  */
-static Tensor* interpolate_nearest_4d(Tensor* input, int out_h, int out_w) {
+static Tensor* interpolate_nearest_4d(Tensor* input, int out_h, int out_w, float sf) {
     int batch    = input->shape[0];
     int channels = input->shape[1];
     int in_h     = input->shape[2];
@@ -57,7 +74,7 @@ static Tensor* interpolate_nearest_4d(Tensor* input, int out_h, int out_w) {
     }
 
     if (nn_eager_grad_unsupported(input, "interpolate non-integer nearest") ||
-        input->dtype != DTYPE_FLOAT32)
+        input->dtype != DTYPE_FLOAT32 || tensor_ensure_executed(input) != 0)
         return NULL;
     int out_shape[]     = {batch, channels, out_h, out_w};
     TensorConfig config = (TensorConfig){
@@ -73,8 +90,8 @@ static Tensor* interpolate_nearest_4d(Tensor* input, int out_h, int out_w) {
         return NULL;
     }
 
-    float scale_h = (float)in_h / (float)out_h;
-    float scale_w = (float)in_w / (float)out_w;
+    float scale_h = interp_scale(in_h, out_h, false, sf);
+    float scale_w = interp_scale(in_w, out_w, false, sf);
 
     for (int b = 0; b < batch; b++) {
         for (int c = 0; c < channels; c++) {
@@ -99,17 +116,6 @@ static Tensor* interpolate_nearest_4d(Tensor* input, int out_h, int out_w) {
 }
 
 /**
- * Per-axis interpolation scale: align_corners maps corner pixels exactly.
- * @param in (int)
- * @param out (int)
- * @param align_corners (bool)
- * @return (float)
- */
-static inline float interp_scale(int in, int out, bool align_corners) {
-    return (align_corners && out > 1) ? (float)(in - 1) / (float)(out - 1) : (float)in / (float)out;
-}
-
-/**
  * Source coordinate for output index `o`: align_corners maps corner pixels
  * exactly, otherwise pixel centres are aligned.
  * @param o (int)
@@ -119,7 +125,8 @@ static inline float interp_scale(int in, int out, bool align_corners) {
  * @return (float)
  */
 static inline float interp_src_coord(int o, float scale, int out, bool align_corners) {
-    return (align_corners && out > 1) ? (float)o * scale : ((float)o + 0.5f) * scale - 0.5f;
+    (void)out;
+    return align_corners ? (float)o * scale : ((float)o + 0.5f) * scale - 0.5f;
 }
 
 /**
@@ -134,7 +141,7 @@ static inline float interp_src_coord(int o, float scale, int out, bool align_cor
  */
 static Tensor* interp_alloc_output(Tensor* input, int out_h, int out_w, float** in_data,
                                    float** out_data) {
-    if (input->dtype != DTYPE_FLOAT32)
+    if (input->dtype != DTYPE_FLOAT32 || tensor_ensure_executed(input) != 0)
         return NULL;
     int out_shape[]     = {input->shape[0], input->shape[1], out_h, out_w};
     TensorConfig config = {
@@ -158,9 +165,11 @@ static Tensor* interp_alloc_output(Tensor* input, int out_h, int out_w, float** 
  * @param out_h (int)
  * @param out_w (int)
  * @param align_corners (bool)
+ * @param sf (float)
  * @return (Tensor*)
  */
-static Tensor* interpolate_bilinear_4d(Tensor* input, int out_h, int out_w, bool align_corners) {
+static Tensor* interpolate_bilinear_4d(Tensor* input, int out_h, int out_w, bool align_corners,
+                                       float sf) {
     if (nn_eager_grad_unsupported(input, "interpolate bilinear"))
         return NULL;
     int batch    = input->shape[0];
@@ -173,8 +182,8 @@ static Tensor* interpolate_bilinear_4d(Tensor* input, int out_h, int out_w, bool
     if (!output)
         return NULL;
 
-    float scale_h = interp_scale(in_h, out_h, align_corners);
-    float scale_w = interp_scale(in_w, out_w, align_corners);
+    float scale_h = interp_scale(in_h, out_h, align_corners, sf);
+    float scale_w = interp_scale(in_w, out_w, align_corners, sf);
 
     for (int b = 0; b < batch; b++) {
         for (int c = 0; c < channels; c++) {
@@ -242,9 +251,11 @@ static inline int clamp_int(int v, int lo, int hi) {
  * @param out_h (int)
  * @param out_w (int)
  * @param align_corners (bool)
+ * @param sf (float)
  * @return (Tensor*)
  */
-static Tensor* interpolate_bicubic_4d(Tensor* input, int out_h, int out_w, bool align_corners) {
+static Tensor* interpolate_bicubic_4d(Tensor* input, int out_h, int out_w, bool align_corners,
+                                      float sf) {
     if (nn_eager_grad_unsupported(input, "interpolate bicubic"))
         return NULL;
     int batch    = input->shape[0];
@@ -257,8 +268,8 @@ static Tensor* interpolate_bicubic_4d(Tensor* input, int out_h, int out_w, bool 
     if (!output)
         return NULL;
 
-    float scale_h = interp_scale(in_h, out_h, align_corners);
-    float scale_w = interp_scale(in_w, out_w, align_corners);
+    float scale_h = interp_scale(in_h, out_h, align_corners, sf);
+    float scale_w = interp_scale(in_w, out_w, align_corners, sf);
 
     for (int b = 0; b < batch; b++) {
         for (int c = 0; c < channels; c++) {
@@ -300,6 +311,36 @@ static Tensor* interpolate_bicubic_4d(Tensor* input, int out_h, int out_w, bool 
 }
 
 /**
+ * Resize a 4D [N,C,H,W] tensor to (out_h, out_w) in the given mode; sf > 0 is the user scale
+ * factor used for coordinate mapping (0 derives it from the sizes). NULL on bad args.
+ * @param input (Tensor*)
+ * @param out_h (int)
+ * @param out_w (int)
+ * @param mode (UpsampleMode)
+ * @param align_corners (bool)
+ * @param sf (float)
+ * @return (Tensor*)
+ */
+static Tensor* interpolate_4d(Tensor* input, int out_h, int out_w, UpsampleMode mode,
+                              bool align_corners, float sf) {
+    if (out_h <= 0 || out_w <= 0) {
+        LOG_ERROR("f_interpolate: invalid output size (%d, %d)", out_h, out_w);
+        return NULL;
+    }
+    switch (mode) {
+    case UPSAMPLE_NEAREST:
+        return interpolate_nearest_4d(input, out_h, out_w, sf);
+    case UPSAMPLE_BILINEAR:
+        return interpolate_bilinear_4d(input, out_h, out_w, align_corners, sf);
+    case UPSAMPLE_BICUBIC:
+        return interpolate_bicubic_4d(input, out_h, out_w, align_corners, sf);
+    default:
+        LOG_ERROR("f_interpolate: unsupported mode %d", (int)mode);
+        return NULL;
+    }
+}
+
+/**
  * torch.nn.functional.interpolate for 4D [N,C,H,W] input: resize to output_size[0:2] using the
  * nearest/bilinear/bicubic mode. NULL on NULL/invalid args or unsupported mode.
  * @param input (Tensor*)
@@ -311,43 +352,24 @@ static Tensor* interpolate_bicubic_4d(Tensor* input, int out_h, int out_w, bool 
  */
 Tensor* f_interpolate(Tensor* input, const int* output_size, int num_dims, UpsampleMode mode,
                       bool align_corners) {
-    if (!input) {
-        LOG_ERROR("f_interpolate: NULL input");
+    if (!input || input->ndim != 4) {
+        LOG_ERROR("f_interpolate: expected 4D input [N,C,H,W]");
         return NULL;
     }
-
-    tensor_ensure_executed(input);
-
-    if (input->ndim != 4) {
-        LOG_ERROR("f_interpolate: expected 4D input [N,C,H,W], got %dD", input->ndim);
-        return NULL;
-    }
-
     if (!output_size || num_dims < 2) {
         LOG_ERROR("f_interpolate: output_size must have at least 2 elements");
         return NULL;
     }
-
-    int out_h = output_size[0];
-    int out_w = output_size[1];
-
-    if (out_h <= 0 || out_w <= 0) {
-        LOG_ERROR("f_interpolate: invalid output size (%d, %d)", out_h, out_w);
-        return NULL;
-    }
-
-    switch (mode) {
-    case UPSAMPLE_NEAREST:
-        return interpolate_nearest_4d(input, out_h, out_w);
-    case UPSAMPLE_BILINEAR:
-        return interpolate_bilinear_4d(input, out_h, out_w, align_corners);
-    case UPSAMPLE_BICUBIC:
-        return interpolate_bicubic_4d(input, out_h, out_w, align_corners);
-    default:
-        LOG_ERROR("f_interpolate: unsupported mode %d", (int)mode);
-        return NULL;
-    }
+    return interpolate_4d(input, output_size[0], output_size[1], mode, align_corners, 0.0f);
 }
+
+/**
+ * Output extent floor(in * scale), computed in double like PyTorch.
+ * @param in (int)
+ * @param scale (float)
+ * @return (int)
+ */
+static int scaled_extent(int in, float scale) { return (int)floor((double)in * (double)scale); }
 
 /**
  * Nearest-neighbor upsample for 5D tensors [N, C, D, H, W]. NULL on allocation failure.
@@ -358,7 +380,8 @@ Tensor* f_interpolate(Tensor* input, const int* output_size, int num_dims, Upsam
  * @return (Tensor*)
  */
 static Tensor* upsample_nearest_5d(Tensor* input, int out_d, int out_h, int out_w) {
-    if (nn_eager_grad_unsupported(input, "interpolate 5D nearest"))
+    if (nn_eager_grad_unsupported(input, "interpolate 5D nearest") ||
+        tensor_ensure_executed(input) != 0)
         return NULL;
     int N = input->shape[0], C = input->shape[1];
     int in_d = input->shape[2], in_h = input->shape[3], in_w = input->shape[4];
@@ -412,8 +435,6 @@ Tensor* upsample_forward(Module* module, Tensor* input) {
     if (!layer || !input)
         return NULL;
 
-    tensor_ensure_executed(input);
-
     if (input->ndim != 4 && input->ndim != 5) {
         LOG_ERROR("Upsample forward: expected 4D or 5D input, got %dD", input->ndim);
         return NULL;
@@ -424,9 +445,9 @@ Tensor* upsample_forward(Module* module, Tensor* input) {
         int out_d, out_h, out_w;
 
         if (layer->scale_factor > 0.0f) {
-            out_d = (int)(in_d * layer->scale_factor);
-            out_h = (int)(in_h * layer->scale_factor);
-            out_w = (int)(in_w * layer->scale_factor);
+            out_d = scaled_extent(in_d, layer->scale_factor);
+            out_h = scaled_extent(in_h, layer->scale_factor);
+            out_w = scaled_extent(in_w, layer->scale_factor);
         } else if (layer->num_output_dims >= 3) {
             out_d = layer->output_size[0];
             out_h = layer->output_size[1];
@@ -455,8 +476,8 @@ Tensor* upsample_forward(Module* module, Tensor* input) {
     int out_h, out_w;
 
     if (layer->scale_factor > 0.0f) {
-        out_h = (int)(in_h * layer->scale_factor);
-        out_w = (int)(in_w * layer->scale_factor);
+        out_h = scaled_extent(in_h, layer->scale_factor);
+        out_w = scaled_extent(in_w, layer->scale_factor);
     } else if (layer->num_output_dims >= 2) {
         out_h = layer->output_size[0];
         out_w = layer->output_size[1];
@@ -465,13 +486,8 @@ Tensor* upsample_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    if (out_h <= 0 || out_w <= 0) {
-        LOG_ERROR("Upsample: invalid computed output size (%d, %d)", out_h, out_w);
-        return NULL;
-    }
-
-    int size[] = {out_h, out_w};
-    return f_interpolate(input, size, 2, layer->mode, layer->align_corners);
+    return interpolate_4d(input, out_h, out_w, layer->mode, layer->align_corners,
+                          layer->scale_factor > 0.0f ? layer->scale_factor : 0.0f);
 }
 
 /**

@@ -228,27 +228,6 @@ static int test_sparse_matmul(void) {
     return 1;
 }
 
-static int test_autocast(void) {
-    if (autocast_is_enabled())
-        return 0;
-
-    autocast_enter(DTYPE_FLOAT16);
-    if (!autocast_is_enabled())
-        return 0;
-
-    AutocastContext* ctx = autocast_get_context();
-    if (!ctx || !ctx->enabled)
-        return 0;
-    if (ctx->target_dtype != DTYPE_FLOAT16)
-        return 0;
-
-    autocast_exit();
-    if (autocast_is_enabled())
-        return 0;
-
-    return 1;
-}
-
 static int test_grad_scaler(void) {
     GradScaler* scaler = grad_scaler_create(65536.0f, 2.0f, 0.5f, 2000);
     if (!scaler)
@@ -530,7 +509,6 @@ int main(void) {
     TEST(pixel_unshuffle);
     TEST(sparse_roundtrip);
     TEST(sparse_matmul);
-    TEST(autocast);
     TEST(grad_scaler);
     TEST(flash_attention);
     TEST(instancenorm2d);

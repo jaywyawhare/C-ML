@@ -833,6 +833,11 @@ Tensor* cml_binomial_sample(int total_count, Tensor* probs) {
     if (!out)
         return NULL;
     const float* p = (const float*)tensor_data_ptr(probs);
+    for (size_t i = 0; i < n; i++)
+        if (!(p[i] >= 0.0f && p[i] <= 1.0f)) {
+            tensor_free(out);
+            CML_ERR_NULL("binomial probabilities must lie in [0, 1]");
+        }
     for (size_t i = 0; i < n; i++) {
         int c = 0;
         for (int t = 0; t < total_count; t++) {
