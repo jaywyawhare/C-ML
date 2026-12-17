@@ -1,193 +1,398 @@
 #include "zoo/yolov8.h"
-#include "zoo/zoo.h"
-#include "nn.h"
 #include "nn/layers.h"
-#include "nn/model_io.h"
+#include "ops/uops.h"
 #include "core/logging.h"
-#include <stdlib.h>
-#include <string.h>
+#include "alloc/cml_allocator.h"
+#include <stdio.h>
 #include <math.h>
 
-/**
- * Default YOLOv8-n config: 640 input, 0.25 conf / 0.45 NMS thresholds, FP32 on CPU.
- * @param num_classes (int)
- * @return (YOLOv8Config)
- */
-YOLOv8Config yolov8n_config(int num_classes) {
-    YOLOv8Config cfg = {.num_classes    = num_classes > 0 ? num_classes : 80,
-                        .input_size     = 640,
-                        .conf_threshold = 0.25f,
-                        .nms_threshold  = 0.45f,
-                        .dtype          = DTYPE_FLOAT32,
-                        .device         = DEVICE_CPU};
-    return cfg;
-}
+#define YOLO_LAYERS 23
+#define YOLO_DETECT 22
+
+typedef enum {
+    YOLO_CONV,
+    YOLO_BOTTLENECK,
+    YOLO_C2F,
+    YOLO_SPPF,
+    YOLO_BRANCH,
+    YOLO_DETECT_HEAD,
+    YOLO_MODEL
+} YoloKind;
+
+typedef struct {
+    Module base;
+    YoloKind kind;
+    Module** sub;
+    int num_sub;
+    int hidden;
+    bool shortcut;
+    int num_classes;
+} YoloNode;
 
 /**
- * Append a Conv2d -> BatchNorm2d -> SiLU unit (same-size padding) to @p seq.
- * @param seq (Sequential*)
- * @param in_ch (int)
- * @param out_ch (int)
- * @param kernel (int)
- * @param stride (int)
- * @param dtype (DType)
- * @param device (DeviceType)
+ * Free a YOLOv8 node and every submodule it owns.
+ * @param module (Module*)
  * @return (void)
  */
-static void add_conv_bn_silu(Sequential* seq, int in_ch, int out_ch, int kernel, int stride,
-                             DType dtype, DeviceType device) {
-    int pad = kernel / 2;
-    sequential_add(seq,
-                   (Module*)nn_conv2d(in_ch, out_ch, kernel, stride, pad, 1, false, dtype, device));
-    sequential_add(seq, (Module*)nn_batchnorm2d(out_ch, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
+static void node_free(Module* module) {
+    YoloNode* node = (YoloNode*)module;
+    for (int i = 0; i < node->num_sub; i++)
+        module_free(node->sub[i]);
+    cml_free(node->sub);
+    cml_free(node);
 }
 
+static Tensor* node_forward(Module* module, Tensor* x);
+
 /**
- * Append a YOLOv8 bottleneck (1x1 reduce then 3x3) to @p seq.
- * @param seq (Sequential*)
- * @param channels (int)
- * @param shortcut (bool)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (void)
+ * Allocate an empty node of @p kind with room for @p num_sub submodules.
+ * @param kind (YoloKind)
+ * @param name (const char*)
+ * @param num_sub (int)
+ * @return (YoloNode*)
  */
-static void add_bottleneck(Sequential* seq, int channels, bool shortcut, DType dtype,
-                           DeviceType device) {
-    int hidden = channels / 2;
-    sequential_add(seq, (Module*)nn_conv2d(channels, hidden, 1, 1, 0, 1, false, dtype, device));
-    sequential_add(seq, (Module*)nn_batchnorm2d(hidden, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
-    sequential_add(seq, (Module*)nn_conv2d(hidden, channels, 3, 1, 1, 1, false, dtype, device));
-    sequential_add(seq, (Module*)nn_batchnorm2d(channels, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
-    (void)shortcut;
+static YoloNode* node_new(YoloKind kind, const char* name, int num_sub) {
+    YoloNode* node = cml_calloc(1, sizeof(YoloNode));
+    if (!node)
+        return NULL;
+    if (module_init((Module*)node, name, node_forward, node_free) != 0) {
+        cml_free(node);
+        return NULL;
+    }
+    node->kind    = kind;
+    node->num_sub = num_sub;
+    node->sub     = cml_calloc((size_t)num_sub, sizeof(Module*));
+    if (!node->sub) {
+        module_free((Module*)node);
+        return NULL;
+    }
+    return node;
 }
 
 /**
- * Append a C2f block to @p seq: 1x1 conv, @p n_bottlenecks bottlenecks, then a 1x1 fuse conv.
- * @param seq (Sequential*)
- * @param in_ch (int)
- * @param out_ch (int)
- * @param n_bottlenecks (int)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (void)
+ * Store @p child at slot @p i and re-export its parameters as "<name>.<param>"; frees the node
+ * and returns -1 if the child is missing or adoption fails.
+ * @param node (YoloNode*)
+ * @param i (int)
+ * @param child (Module*)
+ * @param name (const char*)
+ * @return (int)
  */
-static void add_c2f_block(Sequential* seq, int in_ch, int out_ch, int n_bottlenecks, DType dtype,
-                          DeviceType device) {
-    sequential_add(seq, (Module*)nn_conv2d(in_ch, out_ch, 1, 1, 0, 1, false, dtype, device));
-    sequential_add(seq, (Module*)nn_batchnorm2d(out_ch, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
-
-    for (int i = 0; i < n_bottlenecks; i++)
-        add_bottleneck(seq, out_ch, true, dtype, device);
-
-    sequential_add(seq, (Module*)nn_conv2d(out_ch, out_ch, 1, 1, 0, 1, false, dtype, device));
-    sequential_add(seq, (Module*)nn_batchnorm2d(out_ch, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
+static int node_set(YoloNode* node, int i, Module* child, const char* name) {
+    node->sub[i] = child;
+    if (!child || module_adopt((Module*)node, child, name) != 0) {
+        module_free((Module*)node);
+        return -1;
+    }
+    return 0;
 }
 
 /**
- * Append an SPPF block (three cascaded 5x5 maxpools between 1x1 convs) to @p seq.
- * @param seq (Sequential*)
- * @param channels (int)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (void)
- */
-static void add_sppf(Sequential* seq, int channels, DType dtype, DeviceType device) {
-    int hidden = channels / 2;
-    sequential_add(seq, (Module*)nn_conv2d(channels, hidden, 1, 1, 0, 1, false, dtype, device));
-    sequential_add(seq, (Module*)nn_batchnorm2d(hidden, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
-    sequential_add(seq, (Module*)nn_maxpool2d(5, 1, 2, 1, false));
-    sequential_add(seq, (Module*)nn_maxpool2d(5, 1, 2, 1, false));
-    sequential_add(seq, (Module*)nn_maxpool2d(5, 1, 2, 1, false));
-    sequential_add(seq, (Module*)nn_conv2d(hidden, channels, 1, 1, 0, 1, false, dtype, device));
-    sequential_add(seq, (Module*)nn_batchnorm2d(channels, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
-}
-
-/**
- * Append a decoupled detect head to @p seq: parallel DFL box (4*reg_max) and class branches.
- * @param seq (Sequential*)
- * @param in_ch (int)
- * @param num_classes (int)
- * @param reg_max (int)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (void)
- */
-static void add_detect_head(Sequential* seq, int in_ch, int num_classes, int reg_max, DType dtype,
-                            DeviceType device) {
-    int bbox_ch = 4 * reg_max;
-
-    sequential_add(seq, (Module*)nn_conv2d(in_ch, in_ch, 3, 1, 1, 1, false, dtype, device));
-    sequential_add(seq, (Module*)nn_batchnorm2d(in_ch, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
-    sequential_add(seq, (Module*)nn_conv2d(in_ch, bbox_ch, 1, 1, 0, 1, true, dtype, device));
-
-    sequential_add(seq, (Module*)nn_conv2d(in_ch, in_ch, 3, 1, 1, 1, false, dtype, device));
-    sequential_add(seq, (Module*)nn_batchnorm2d(in_ch, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(seq, (Module*)nn_silu());
-    sequential_add(seq, (Module*)nn_conv2d(in_ch, num_classes, 1, 1, 0, 1, true, dtype, device));
-}
-
-/**
- * Build YOLOv8-n: CSPDarknet-nano backbone, PAN-FPN neck and three-scale detect heads.
- * @param config (const YOLOv8Config*)
+ * Finish a node built by node_set calls: NULL if any slot failed (the node is already freed).
+ * @param node (YoloNode*)
+ * @param rc (int)
  * @return (Module*)
  */
-Module* cml_zoo_yolov8n(const YOLOv8Config* config) {
-    YOLOv8Config cfg = config ? *config : yolov8n_config(80);
-    DType dt         = cfg.dtype;
-    DeviceType dev   = cfg.device;
+static Module* node_done(YoloNode* node, int rc) { return rc == 0 ? (Module*)node : NULL; }
 
-    Sequential* model = nn_sequential();
-
-    add_conv_bn_silu(model, 3, 16, 3, 2, dt, dev);
-    add_conv_bn_silu(model, 16, 32, 3, 2, dt, dev);
-    add_c2f_block(model, 32, 32, 1, dt, dev);
-
-    add_conv_bn_silu(model, 32, 64, 3, 2, dt, dev);
-    add_c2f_block(model, 64, 64, 2, dt, dev);
-
-    add_conv_bn_silu(model, 64, 128, 3, 2, dt, dev);
-    add_c2f_block(model, 128, 128, 2, dt, dev);
-
-    add_conv_bn_silu(model, 128, 256, 3, 2, dt, dev);
-    add_c2f_block(model, 256, 256, 1, dt, dev);
-    add_sppf(model, 256, dt, dev);
-
-    sequential_add(model, (Module*)nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false));
-    add_c2f_block(model, 256, 128, 1, dt, dev);
-
-    sequential_add(model, (Module*)nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false));
-    add_c2f_block(model, 128, 64, 1, dt, dev);
-
-    add_conv_bn_silu(model, 64, 64, 3, 2, dt, dev);
-    add_c2f_block(model, 64, 128, 1, dt, dev);
-
-    add_conv_bn_silu(model, 128, 128, 3, 2, dt, dev);
-    add_c2f_block(model, 128, 256, 1, dt, dev);
-
-    int reg_max = 16;
-    add_detect_head(model, 64, cfg.num_classes, reg_max, dt, dev);
-    add_detect_head(model, 128, cfg.num_classes, reg_max, dt, dev);
-    add_detect_head(model, 256, cfg.num_classes, reg_max, dt, dev);
-
-    LOG_INFO("Created YOLOv8-n: %d classes, %dx%d input", cfg.num_classes, cfg.input_size,
-             cfg.input_size);
-    return (Module*)model;
+/**
+ * Ultralytics Conv: Conv2d(k, s, pad k/2, no bias) + BatchNorm2d(eps 1e-3, momentum 0.03) + SiLU.
+ * @param c1 (int)
+ * @param c2 (int)
+ * @param k (int)
+ * @param s (int)
+ * @param dt (DType)
+ * @param dev (DeviceType)
+ * @return (Module*)
+ */
+static Module* yolo_conv(int c1, int c2, int k, int s, DType dt, DeviceType dev) {
+    YoloNode* n = node_new(YOLO_CONV, "Conv", 2);
+    if (!n)
+        return NULL;
+    int rc = node_set(n, 0, (Module*)nn_conv2d(c1, c2, k, s, k / 2, 1, false, dt, dev), "conv");
+    rc     = rc ? rc
+                : node_set(n, 1, (Module*)nn_batchnorm2d(c2, 1e-3f, 0.03f, true, true, dt, dev), "bn");
+    return node_done(n, rc);
 }
 
 /**
- * Default YOLOv8-s config (640 input, FP32/CPU); scaling is applied in build_yolov8.
+ * Bottleneck(c, c, e=1.0): two 3x3 Convs, residual add when @p shortcut.
+ * @param c (int)
+ * @param shortcut (bool)
+ * @param dt (DType)
+ * @param dev (DeviceType)
+ * @return (Module*)
+ */
+static Module* yolo_bottleneck(int c, bool shortcut, DType dt, DeviceType dev) {
+    YoloNode* n = node_new(YOLO_BOTTLENECK, "Bottleneck", 2);
+    if (!n)
+        return NULL;
+    n->shortcut = shortcut;
+    int rc      = node_set(n, 0, yolo_conv(c, c, 3, 1, dt, dev), "cv1");
+    rc          = rc ? rc : node_set(n, 1, yolo_conv(c, c, 3, 1, dt, dev), "cv2");
+    return node_done(n, rc);
+}
+
+/**
+ * C2f(c1, c2, n): cv1 1x1 to 2c (c = c2/2), split in halves, n bottlenecks chained on the last
+ * half with every output kept, concat (2+n)c channels, cv2 1x1 to c2.
+ * @param c1 (int)
+ * @param c2 (int)
+ * @param nb (int)
+ * @param shortcut (bool)
+ * @param dt (DType)
+ * @param dev (DeviceType)
+ * @return (Module*)
+ */
+static Module* yolo_c2f(int c1, int c2, int nb, bool shortcut, DType dt, DeviceType dev) {
+    YoloNode* n = node_new(YOLO_C2F, "C2f", 2 + nb);
+    if (!n)
+        return NULL;
+    int c     = c2 / 2;
+    n->hidden = c;
+    int rc    = node_set(n, 0, yolo_conv(c1, 2 * c, 1, 1, dt, dev), "cv1");
+    rc        = rc ? rc : node_set(n, 1, yolo_conv((2 + nb) * c, c2, 1, 1, dt, dev), "cv2");
+    for (int i = 0; i < nb && rc == 0; i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "m.%d", i);
+        rc = node_set(n, 2 + i, yolo_bottleneck(c, shortcut, dt, dev), name);
+    }
+    return node_done(n, rc);
+}
+
+/**
+ * SPPF(c1, c2, k=5): cv1 1x1 to c1/2, three chained 5x5/s1 maxpools, concat 4 maps, cv2 1x1.
+ * @param c1 (int)
+ * @param c2 (int)
+ * @param dt (DType)
+ * @param dev (DeviceType)
+ * @return (Module*)
+ */
+static Module* yolo_sppf(int c1, int c2, DType dt, DeviceType dev) {
+    YoloNode* n = node_new(YOLO_SPPF, "SPPF", 3);
+    if (!n)
+        return NULL;
+    int c  = c1 / 2;
+    int rc = node_set(n, 0, yolo_conv(c1, c, 1, 1, dt, dev), "cv1");
+    rc     = rc ? rc : node_set(n, 1, yolo_conv(4 * c, c2, 1, 1, dt, dev), "cv2");
+    rc     = rc ? rc : node_set(n, 2, (Module*)nn_maxpool2d(5, 1, 2, 1, false), "m");
+    return node_done(n, rc);
+}
+
+/**
+ * One Detect branch: Conv3x3(c_in, c_mid), Conv3x3(c_mid, c_mid), Conv2d 1x1 (bias) to c_out.
+ * @param c_in (int)
+ * @param c_mid (int)
+ * @param c_out (int)
+ * @param dt (DType)
+ * @param dev (DeviceType)
+ * @return (Module*)
+ */
+static Module* yolo_branch(int c_in, int c_mid, int c_out, DType dt, DeviceType dev) {
+    YoloNode* n = node_new(YOLO_BRANCH, "DetectBranch", 3);
+    if (!n)
+        return NULL;
+    int rc = node_set(n, 0, yolo_conv(c_in, c_mid, 3, 1, dt, dev), "0");
+    rc     = rc ? rc : node_set(n, 1, yolo_conv(c_mid, c_mid, 3, 1, dt, dev), "1");
+    rc = rc ? rc : node_set(n, 2, (Module*)nn_conv2d(c_mid, c_out, 1, 1, 0, 1, true, dt, dev), "2");
+    return node_done(n, rc);
+}
+
+/**
+ * Decoupled Detect head over three scales: box branches cv2.i (4*reg_max DFL logits, width
+ * max(16, ch0/4, 4*reg_max)) and class branches cv3.i (nc, width max(ch0, min(nc, 100))).
+ * @param ch (const int*)
+ * @param nc (int)
+ * @param dt (DType)
+ * @param dev (DeviceType)
+ * @return (Module*)
+ */
+static Module* yolo_detect(const int* ch, int nc, DType dt, DeviceType dev) {
+    YoloNode* n = node_new(YOLO_DETECT_HEAD, "Detect", 6);
+    if (!n)
+        return NULL;
+    n->num_classes = nc;
+    int c2         = ch[0] / 4 > 4 * YOLOV8_REG_MAX ? ch[0] / 4 : 4 * YOLOV8_REG_MAX;
+    int c3         = ch[0] > (nc < 100 ? nc : 100) ? ch[0] : (nc < 100 ? nc : 100);
+    int rc         = 0;
+    for (int i = 0; i < 3 && rc == 0; i++) {
+        char box[16], cls[16];
+        snprintf(box, sizeof(box), "cv2.%d", i);
+        snprintf(cls, sizeof(cls), "cv3.%d", i);
+        rc = node_set(n, i, yolo_branch(ch[i], c2, 4 * YOLOV8_REG_MAX, dt, dev), box);
+        rc = rc ? rc : node_set(n, 3 + i, yolo_branch(ch[i], c3, nc, dt, dev), cls);
+    }
+    return node_done(n, rc);
+}
+
+/**
+ * Concatenate two NCHW maps along channels.
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* cat2(Tensor* a, Tensor* b) {
+    Tensor* pair[2] = {a, b};
+    return a && b ? uop_cat(pair, 2, 1) : NULL;
+}
+
+/**
+ * 2x nearest upsample of an NCHW map.
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* up2(Tensor* x) {
+    if (!x)
+        return NULL;
+    int size[2] = {2 * x->shape[2], 2 * x->shape[3]};
+    return f_interpolate(x, size, 2, UPSAMPLE_NEAREST, false);
+}
+
+/**
+ * C2f forward: split cv1(x) into halves, chain the bottlenecks on the last, concat, cv2.
+ * @param n (YoloNode*)
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* c2f_forward(YoloNode* n, Tensor* x) {
+    int nb      = n->num_sub - 2;
+    Tensor* y   = module_forward(n->sub[0], x);
+    Tensor** ys = cml_calloc((size_t)(2 + nb), sizeof(Tensor*));
+    if (!y || !ys) {
+        cml_free(ys);
+        return NULL;
+    }
+    ys[0]          = tensor_narrow(y, 1, 0, n->hidden);
+    ys[1]          = tensor_narrow(y, 1, n->hidden, n->hidden);
+    Tensor* result = NULL;
+    for (int i = 0; i < nb; i++)
+        ys[2 + i] = ys[1 + i] ? module_forward(n->sub[2 + i], ys[1 + i]) : NULL;
+    if (ys[0] && ys[1 + nb]) {
+        Tensor* cat = uop_cat(ys, 2 + nb, 1);
+        result      = cat ? module_forward(n->sub[1], cat) : NULL;
+    }
+    cml_free(ys);
+    return result;
+}
+
+/**
+ * Raw Detect outputs: per scale cat(box branch, class branch) -> [B, 4*reg_max + nc, H_i, W_i].
+ * @param model (YoloNode*)
+ * @param input (Tensor*)
+ * @param out (Tensor**)
+ * @return (int)
+ */
+static int model_levels(YoloNode* model, Tensor* input, Tensor** out) {
+    if (!input || input->ndim != 4 || input->shape[2] % 32 || input->shape[3] % 32) {
+        LOG_ERROR("YOLOv8: input must be [B, 3, H, W] with H and W multiples of 32");
+        return -1;
+    }
+    Module** m = model->sub;
+    Tensor* x[YOLO_LAYERS];
+    x[0] = module_forward(m[0], input);
+    for (int i = 1; i <= 9; i++)
+        x[i] = x[i - 1] ? module_forward(m[i], x[i - 1]) : NULL;
+    x[10] = up2(x[9]);
+    x[11] = cat2(x[10], x[6]);
+    x[12] = x[11] ? module_forward(m[12], x[11]) : NULL;
+    x[13] = up2(x[12]);
+    x[14] = cat2(x[13], x[4]);
+    x[15] = x[14] ? module_forward(m[15], x[14]) : NULL;
+    x[16] = x[15] ? module_forward(m[16], x[15]) : NULL;
+    x[17] = cat2(x[16], x[12]);
+    x[18] = x[17] ? module_forward(m[18], x[17]) : NULL;
+    x[19] = x[18] ? module_forward(m[19], x[18]) : NULL;
+    x[20] = cat2(x[19], x[9]);
+    x[21] = x[20] ? module_forward(m[21], x[20]) : NULL;
+    if (!x[21])
+        return -1;
+
+    YoloNode* det    = (YoloNode*)m[YOLO_DETECT];
+    Tensor* feats[3] = {x[15], x[18], x[21]};
+    for (int i = 0; i < 3; i++) {
+        out[i] =
+            cat2(module_forward(det->sub[i], feats[i]), module_forward(det->sub[3 + i], feats[i]));
+        if (!out[i])
+            return -1;
+    }
+    return 0;
+}
+
+/**
+ * Node forward, dispatched on the node kind; the model returns [B, 4*reg_max + nc, sum H_i*W_i].
+ * @param module (Module*)
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* node_forward(Module* module, Tensor* x) {
+    YoloNode* n = (YoloNode*)module;
+    if (!x)
+        return NULL;
+    switch (n->kind) {
+    case YOLO_CONV: {
+        Tensor* y = module_forward(n->sub[0], x);
+        y         = y ? module_forward(n->sub[1], y) : NULL;
+        return y ? f_silu(y) : NULL;
+    }
+    case YOLO_BOTTLENECK: {
+        Tensor* y = module_forward(n->sub[0], x);
+        y         = y ? module_forward(n->sub[1], y) : NULL;
+        return y && n->shortcut ? uop_add(x, y) : y;
+    }
+    case YOLO_C2F:
+        return c2f_forward(n, x);
+    case YOLO_SPPF: {
+        Tensor* ys[4] = {module_forward(n->sub[0], x), NULL, NULL, NULL};
+        for (int i = 1; i < 4; i++)
+            ys[i] = ys[i - 1] ? module_forward(n->sub[2], ys[i - 1]) : NULL;
+        Tensor* cat = ys[3] ? uop_cat(ys, 4, 1) : NULL;
+        return cat ? module_forward(n->sub[1], cat) : NULL;
+    }
+    case YOLO_BRANCH: {
+        Tensor* y = x;
+        for (int i = 0; i < 3 && y; i++)
+            y = module_forward(n->sub[i], y);
+        return y;
+    }
+    case YOLO_DETECT_HEAD:
+        LOG_ERROR("YOLOv8 Detect needs three feature maps; run the full model");
+        return NULL;
+    case YOLO_MODEL: {
+        Tensor* lv[3];
+        if (model_levels(n, x, lv) != 0)
+            return NULL;
+        for (int i = 0; i < 3; i++) {
+            int shape[3] = {lv[i]->shape[0], lv[i]->shape[1], lv[i]->shape[2] * lv[i]->shape[3]};
+            lv[i]        = uop_reshape_to(lv[i], shape, 3);
+            if (!lv[i])
+                return NULL;
+        }
+        return uop_cat(lv, 3, 2);
+    }
+    }
+    return NULL;
+}
+
+/**
+ * Per-scale raw Detect outputs of a cml_zoo_yolov8* model (see yolov8.h).
+ * @param model (Module*)
+ * @param input (Tensor*)
+ * @param out (Tensor**)
+ * @return (int)
+ */
+int cml_zoo_yolov8_forward_levels(Module* model, Tensor* input, Tensor** out) {
+    YoloNode* n = (YoloNode*)model;
+    if (!n || !out || n->base.forward != node_forward || n->kind != YOLO_MODEL)
+        return -1;
+    return model_levels(n, input, out);
+}
+
+/**
+ * Default YOLOv8 config: 80 classes unless given, 640 input, 0.25 conf / 0.45 NMS, FP32 on CPU.
  * @param num_classes (int)
  * @return (YOLOv8Config)
  */
-YOLOv8Config yolov8s_config(int num_classes) {
+static YOLOv8Config default_config(int num_classes) {
     YOLOv8Config cfg = {.num_classes    = num_classes > 0 ? num_classes : 80,
                         .input_size     = 640,
                         .conf_threshold = 0.25f,
@@ -198,133 +403,134 @@ YOLOv8Config yolov8s_config(int num_classes) {
 }
 
 /**
- * Default YOLOv8-m config (640 input, FP32/CPU); scaling is applied in build_yolov8.
+ * Default YOLOv8-n config.
  * @param num_classes (int)
  * @return (YOLOv8Config)
  */
-YOLOv8Config yolov8m_config(int num_classes) {
-    YOLOv8Config cfg = {.num_classes    = num_classes > 0 ? num_classes : 80,
-                        .input_size     = 640,
-                        .conf_threshold = 0.25f,
-                        .nms_threshold  = 0.45f,
-                        .dtype          = DTYPE_FLOAT32,
-                        .device         = DEVICE_CPU};
-    return cfg;
-}
+YOLOv8Config yolov8n_config(int num_classes) { return default_config(num_classes); }
 
 /**
- * Default YOLOv8-l config (640 input, FP32/CPU); scaling is applied in build_yolov8.
+ * Default YOLOv8-s config.
  * @param num_classes (int)
  * @return (YOLOv8Config)
  */
-YOLOv8Config yolov8l_config(int num_classes) {
-    YOLOv8Config cfg = {.num_classes    = num_classes > 0 ? num_classes : 80,
-                        .input_size     = 640,
-                        .conf_threshold = 0.25f,
-                        .nms_threshold  = 0.45f,
-                        .dtype          = DTYPE_FLOAT32,
-                        .device         = DEVICE_CPU};
-    return cfg;
-}
+YOLOv8Config yolov8s_config(int num_classes) { return default_config(num_classes); }
 
 /**
- * Default YOLOv8-x config (640 input, FP32/CPU); scaling is applied in build_yolov8.
+ * Default YOLOv8-m config.
  * @param num_classes (int)
  * @return (YOLOv8Config)
  */
-YOLOv8Config yolov8x_config(int num_classes) {
-    YOLOv8Config cfg = {.num_classes    = num_classes > 0 ? num_classes : 80,
-                        .input_size     = 640,
-                        .conf_threshold = 0.25f,
-                        .nms_threshold  = 0.45f,
-                        .dtype          = DTYPE_FLOAT32,
-                        .device         = DEVICE_CPU};
-    return cfg;
-}
+YOLOv8Config yolov8m_config(int num_classes) { return default_config(num_classes); }
 
 /**
- * Scaled channel count as in Ultralytics: ceil(min(base, max_ch) * width / 8) * 8.
+ * Default YOLOv8-l config.
+ * @param num_classes (int)
+ * @return (YOLOv8Config)
+ */
+YOLOv8Config yolov8l_config(int num_classes) { return default_config(num_classes); }
+
+/**
+ * Default YOLOv8-x config.
+ * @param num_classes (int)
+ * @return (YOLOv8Config)
+ */
+YOLOv8Config yolov8x_config(int num_classes) { return default_config(num_classes); }
+
+/**
+ * Ultralytics channel scaling: ceil(min(base, max_ch) * width / 8) * 8.
  * @param base (int)
  * @param width (float)
  * @param max_ch (int)
  * @return (int)
  */
 static int scale_ch(int base, float width, int max_ch) {
-    int v = (int)ceilf((float)(base < max_ch ? base : max_ch) * width / 8.0f) * 8;
-    return v < 8 ? 8 : v;
+    return (int)ceilf((float)(base < max_ch ? base : max_ch) * width / 8.0f) * 8;
 }
 
 /**
- * Scaled bottleneck repeat count: round(base_n * depth), clamped to at least 1.
+ * Ultralytics repeat scaling: max(round(base_n * depth), 1).
  * @param base_n (int)
  * @param depth (float)
  * @return (int)
  */
 static int scale_depth(int base_n, float depth) {
-    int n = (int)((float)base_n * depth + 0.5f);
+    int n = (int)lroundf((float)base_n * depth);
     return n < 1 ? 1 : n;
 }
 
 /**
- * Build a YOLOv8 model with channels/depth scaled by @p width_mult / @p depth_mult (s/m/l/x).
- * @param depth_mult (float)
- * @param width_mult (float)
+ * Build the yolov8.yaml graph (layers 0-22) with depth/width/max-channel scaling.
+ * @param depth (float)
+ * @param width (float)
  * @param max_ch (int)
  * @param cfg (const YOLOv8Config*)
+ * @param variant (const char*)
  * @return (Module*)
  */
-static Module* build_yolov8(float depth_mult, float width_mult, int max_ch,
-                            const YOLOv8Config* cfg) {
-    DType dt       = cfg->dtype;
-    DeviceType dev = cfg->device;
+static Module* build_yolov8(float depth, float width, int max_ch, const YOLOv8Config* cfg,
+                            const char* variant) {
+    if (cfg->num_classes <= 0)
+        return NULL;
+    DType dt                    = cfg->dtype;
+    DeviceType dv               = cfg->device;
+    int c64                     = scale_ch(64, width, max_ch);
+    int c128                    = scale_ch(128, width, max_ch);
+    int c256                    = scale_ch(256, width, max_ch);
+    int c512                    = scale_ch(512, width, max_ch);
+    int c1024                   = scale_ch(1024, width, max_ch);
+    int n3                      = scale_depth(3, depth);
+    int n6                      = scale_depth(6, depth);
+    int det_ch[3]               = {c256, c512, c1024};
+    Module* layers[YOLO_LAYERS] = {
+        [0]  = yolo_conv(3, c64, 3, 2, dt, dv),
+        [1]  = yolo_conv(c64, c128, 3, 2, dt, dv),
+        [2]  = yolo_c2f(c128, c128, n3, true, dt, dv),
+        [3]  = yolo_conv(c128, c256, 3, 2, dt, dv),
+        [4]  = yolo_c2f(c256, c256, n6, true, dt, dv),
+        [5]  = yolo_conv(c256, c512, 3, 2, dt, dv),
+        [6]  = yolo_c2f(c512, c512, n6, true, dt, dv),
+        [7]  = yolo_conv(c512, c1024, 3, 2, dt, dv),
+        [8]  = yolo_c2f(c1024, c1024, n3, true, dt, dv),
+        [9]  = yolo_sppf(c1024, c1024, dt, dv),
+        [12] = yolo_c2f(c1024 + c512, c512, n3, false, dt, dv),
+        [15] = yolo_c2f(c512 + c256, c256, n3, false, dt, dv),
+        [16] = yolo_conv(c256, c256, 3, 2, dt, dv),
+        [18] = yolo_c2f(c256 + c512, c512, n3, false, dt, dv),
+        [19] = yolo_conv(c512, c512, 3, 2, dt, dv),
+        [21] = yolo_c2f(c512 + c1024, c1024, n3, false, dt, dv),
+        [22] = yolo_detect(det_ch, cfg->num_classes, dt, dv),
+    };
 
-    int base_ch[5] = {128, 256, 512, 1024, 1024};
-    int ch[5];
-    for (int i = 0; i < 5; i++)
-        ch[i] = scale_ch(base_ch[i], width_mult, max_ch);
-
-    int base_n[4] = {3, 6, 6, 3};
-    int bn[4];
-    for (int i = 0; i < 4; i++)
-        bn[i] = scale_depth(base_n[i], depth_mult);
-
-    int stem1 = scale_ch(64, width_mult, max_ch);
-    int stem2 = ch[0];
-
-    Sequential* model = nn_sequential();
-
-    add_conv_bn_silu(model, 3, stem1, 3, 2, dt, dev);
-    add_conv_bn_silu(model, stem1, stem2, 3, 2, dt, dev);
-    add_c2f_block(model, stem2, stem2, bn[0], dt, dev);
-
-    add_conv_bn_silu(model, stem2, ch[1], 3, 2, dt, dev);
-    add_c2f_block(model, ch[1], ch[1], bn[1], dt, dev);
-
-    add_conv_bn_silu(model, ch[1], ch[2], 3, 2, dt, dev);
-    add_c2f_block(model, ch[2], ch[2], bn[2], dt, dev);
-
-    add_conv_bn_silu(model, ch[2], ch[3], 3, 2, dt, dev);
-    add_c2f_block(model, ch[3], ch[4], bn[3], dt, dev);
-    add_sppf(model, ch[4], dt, dev);
-
-    sequential_add(model, (Module*)nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false));
-    add_c2f_block(model, ch[4], ch[2], bn[0], dt, dev);
-
-    sequential_add(model, (Module*)nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false));
-    add_c2f_block(model, ch[2], ch[1], bn[0], dt, dev);
-
-    add_conv_bn_silu(model, ch[1], ch[1], 3, 2, dt, dev);
-    add_c2f_block(model, ch[1], ch[2], bn[0], dt, dev);
-
-    add_conv_bn_silu(model, ch[2], ch[2], 3, 2, dt, dev);
-    add_c2f_block(model, ch[2], ch[4], bn[0], dt, dev);
-
-    int reg_max = 16;
-    add_detect_head(model, ch[1], cfg->num_classes, reg_max, dt, dev);
-    add_detect_head(model, ch[2], cfg->num_classes, reg_max, dt, dev);
-    add_detect_head(model, ch[4], cfg->num_classes, reg_max, dt, dev);
-
+    YoloNode* model = node_new(YOLO_MODEL, "YOLOv8", YOLO_LAYERS);
+    int rc          = model ? 0 : -1;
+    int i           = 0;
+    for (; i < YOLO_LAYERS && rc == 0; i++) {
+        bool param_free = i == 10 || i == 11 || i == 13 || i == 14 || i == 17 || i == 20;
+        if (param_free)
+            continue;
+        char name[16];
+        snprintf(name, sizeof(name), "model.%d", i);
+        rc = node_set(model, i, layers[i], name);
+    }
+    if (rc != 0) {
+        for (; i < YOLO_LAYERS; i++)
+            module_free(layers[i]);
+        return NULL;
+    }
+    LOG_INFO("Created YOLOv8-%s: %d classes, %dx%d input", variant, cfg->num_classes,
+             cfg->input_size, cfg->input_size);
     return (Module*)model;
+}
+
+/**
+ * Build YOLOv8-n (depth 0.33, width 0.25, max 1024 channels).
+ * @param config (const YOLOv8Config*)
+ * @return (Module*)
+ */
+Module* cml_zoo_yolov8n(const YOLOv8Config* config) {
+    YOLOv8Config cfg = config ? *config : yolov8n_config(80);
+    return build_yolov8(0.33f, 0.25f, 1024, &cfg, "n");
 }
 
 /**
@@ -334,10 +540,7 @@ static Module* build_yolov8(float depth_mult, float width_mult, int max_ch,
  */
 Module* cml_zoo_yolov8s(const YOLOv8Config* config) {
     YOLOv8Config cfg = config ? *config : yolov8s_config(80);
-    Module* model    = build_yolov8(0.33f, 0.50f, 1024, &cfg);
-    LOG_INFO("Created YOLOv8-s: %d classes, %dx%d input", cfg.num_classes, cfg.input_size,
-             cfg.input_size);
-    return model;
+    return build_yolov8(0.33f, 0.50f, 1024, &cfg, "s");
 }
 
 /**
@@ -347,10 +550,7 @@ Module* cml_zoo_yolov8s(const YOLOv8Config* config) {
  */
 Module* cml_zoo_yolov8m(const YOLOv8Config* config) {
     YOLOv8Config cfg = config ? *config : yolov8m_config(80);
-    Module* model    = build_yolov8(0.67f, 0.75f, 768, &cfg);
-    LOG_INFO("Created YOLOv8-m: %d classes, %dx%d input", cfg.num_classes, cfg.input_size,
-             cfg.input_size);
-    return model;
+    return build_yolov8(0.67f, 0.75f, 768, &cfg, "m");
 }
 
 /**
@@ -360,10 +560,7 @@ Module* cml_zoo_yolov8m(const YOLOv8Config* config) {
  */
 Module* cml_zoo_yolov8l(const YOLOv8Config* config) {
     YOLOv8Config cfg = config ? *config : yolov8l_config(80);
-    Module* model    = build_yolov8(1.00f, 1.00f, 512, &cfg);
-    LOG_INFO("Created YOLOv8-l: %d classes, %dx%d input", cfg.num_classes, cfg.input_size,
-             cfg.input_size);
-    return model;
+    return build_yolov8(1.00f, 1.00f, 512, &cfg, "l");
 }
 
 /**
@@ -373,8 +570,5 @@ Module* cml_zoo_yolov8l(const YOLOv8Config* config) {
  */
 Module* cml_zoo_yolov8x(const YOLOv8Config* config) {
     YOLOv8Config cfg = config ? *config : yolov8x_config(80);
-    Module* model    = build_yolov8(1.00f, 1.25f, 512, &cfg);
-    LOG_INFO("Created YOLOv8-x: %d classes, %dx%d input", cfg.num_classes, cfg.input_size,
-             cfg.input_size);
-    return model;
+    return build_yolov8(1.00f, 1.25f, 512, &cfg, "x");
 }
