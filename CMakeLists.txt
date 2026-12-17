@@ -353,13 +353,11 @@ set(OPS_SOURCES
     src/ops/ir/graph_cache.c
     src/ops/ir/aot.c
     src/ops/ir/kernel_cache.c
-    src/ops/ir/disk_cache.c
     src/ops/ir/fusion_patterns.c
     src/ops/ir/dispatch.c
     src/ops/ir/decompose.c
     src/ops/ir/autodiff.c
     src/ops/ir/pattern_matcher.c
-    src/ops/ir/parallel_compile.c
     src/ops/ir/rewrite_trace.c
     src/ops/ir/tree_automaton.c
     src/ops/ir/hcq.c
@@ -371,11 +369,9 @@ set(OPS_SOURCES
     src/ops/ir/hcq_am.c
     src/ops/ir/hcq_rocm.c
     src/ops/ir/hcq_webgpu.c
-    src/ops/ir/beam_search.c
     src/ops/ir/opt_transforms.c
     src/ops/ir/heuristic_opt.c
     src/ops/ir/tiny_jit.c
-    src/ops/ir/beam_cuda_timing.c
     src/ops/ir/schedule.c
     src/ops/ir/fusion_schedule.c
     src/ops/ir/fuse_elementwise.c
@@ -383,8 +379,6 @@ set(OPS_SOURCES
     src/ops/ir/kernel_ir.c
     src/ops/ir/kernel_ir_print.c
     src/ops/ir/rangeify.c
-    src/ops/ir/fused_codegen.c
-    src/ops/ir/runtime_compiler.c
     src/ops/ir/graph_capture.c
     src/ops/ir/z3_verify.c
     src/ops/ir/compiler_viz.c

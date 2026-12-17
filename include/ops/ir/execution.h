@@ -83,13 +83,6 @@ void cml_cleanup_buffer_cache(void);
 void cml_exec_pool_shutdown(void);
 
 /**
- * Fused CPU scheduler entrypoint.
- * @param ir (CMLGraph_t)
- * @return (int)
- */
-int cml_ir_execute_fusion(CMLGraph_t ir);
-
-/**
  * Whether operator fusion should run: off under NOOPT=1, DISABLE_FUSION=1 or FUSION_SCHEDULER=0.
  * @return (int)
  */

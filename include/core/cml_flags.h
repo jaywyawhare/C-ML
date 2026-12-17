@@ -39,7 +39,6 @@ extern "C" {
       "Transcendental ops: 0 hardware, 1 auto, 2 always polynomial approximation")                 \
     X(NOLOCALS, "NOLOCALS", 0, "Disable use of local/shared memory in kernels")                    \
     X(SPLIT_REDUCEOP, "SPLIT_REDUCEOP", 1, "Split large reduce ops for parallelism")               \
-    X(IGNORE_BEAM_CACHE, "IGNORE_BEAM_CACHE", 0, "Ignore the on-disk BEAM search cache")           \
     X(FUSE_OPTIM, "FUSE_OPTIM", 0,                                                                 \
       "Realize gradients in one backward-graph pass before the "                                   \
       "optimizer update (all optimizers)")                                                         \
