@@ -236,8 +236,84 @@ static int fe_build_movement_index(Tensor* in, int64_t onumel, Tensor** base_out
     return 1;
 }
 
+typedef struct {
+    struct IRNode* node;
+    struct IRNode* heir;
+} FeDoomed;
+
 /**
- * Perform at most one elementwise fusion on @p ir; returns 1 if a group was fused, else 0.
+ * qsort/bsearch comparator ordering doomed entries by node address.
+ * @param a (const void*)
+ * @param b (const void*)
+ * @return (int)
+ */
+static int fe_doomed_cmp(const void* a, const void* b) {
+    uintptr_t x = (uintptr_t)((const FeDoomed*)a)->node;
+    uintptr_t y = (uintptr_t)((const FeDoomed*)b)->node;
+    return (x > y) - (x < y);
+}
+
+/**
+ * Adjust the use count of every in-pass producer that `nd` reads by `delta`.
+ * @param nodes (struct IRNode**)
+ * @param n (int)
+ * @param use (int*)
+ * @param nd (struct IRNode*)
+ * @param delta (int)
+ * @return (void)
+ */
+static void fe_count_reads(struct IRNode** nodes, int n, int* use, struct IRNode* nd, int delta) {
+    for (int k = 0; nd->inputs && k < nd->num_inputs; k++) {
+        Tensor* in = nd->inputs[k];
+        int pid    = in && in->ir_node ? find_idx(nodes, n, (struct IRNode*)in->ir_node) : -1;
+        if (pid >= 0)
+            use[pid] += delta;
+    }
+}
+
+/**
+ * Relink the graph list from the surviving pass slots, repoint edges on folded-away nodes at their
+ * heirs in one sweep, then free those nodes.
+ * @param ir (CMLGraph_t)
+ * @param nodes (struct IRNode**)
+ * @param n (int)
+ * @param doomed (FeDoomed*)
+ * @param nd (int)
+ * @return (void)
+ */
+static void fe_commit(CMLGraph_t ir, struct IRNode** nodes, int n, FeDoomed* doomed, int nd) {
+    struct IRNode* prev = NULL;
+    for (int i = 0; i < n; i++) {
+        if (!nodes[i])
+            continue;
+        if (prev)
+            prev->next = nodes[i];
+        else
+            ir->head = nodes[i];
+        prev = nodes[i];
+    }
+    if (prev)
+        prev->next = NULL;
+    else
+        ir->head = NULL;
+    ir->tail = prev;
+
+    qsort(doomed, (size_t)nd, sizeof(*doomed), fe_doomed_cmp);
+    for (struct IRNode* p = ir->head; p; p = p->next)
+        for (int i = 0; p->input_nodes && i < p->num_inputs; i++) {
+            FeDoomed key = {p->input_nodes[i], NULL};
+            FeDoomed* hit =
+                key.node ? bsearch(&key, doomed, (size_t)nd, sizeof(*doomed), fe_doomed_cmp) : NULL;
+            if (hit)
+                p->input_nodes[i] = hit->heir;
+        }
+    for (int i = 0; i < nd; i++)
+        cml_ir_destroy_node(ir, doomed[i].node);
+}
+
+/**
+ * One elementwise fusion sweep over @p ir, root candidates last to first, keeping use counts
+ * current as groups collapse; returns the number of groups fused.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -282,17 +358,20 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
         }
     }
 
-    char* consumed  = cml_calloc((size_t)n, 1);
-    int fused_count = 0;
-    if (!consumed) {
+    char* consumed   = cml_calloc((size_t)n, 1);
+    FeDoomed* doomed = cml_malloc((size_t)n * sizeof(FeDoomed));
+    int fused_count = 0, ndoomed = 0;
+    if (!consumed || !doomed) {
         cml_free(nodes);
         cml_free(use);
+        cml_free(consumed);
+        cml_free(doomed);
         return 0;
     }
 
     for (int r = n - 1; r >= 0; r--) {
         struct IRNode* root = nodes[r];
-        if (consumed[r] || !cml_fuse_elementwise_supported(root->type))
+        if (!root || consumed[r] || !cml_fuse_elementwise_supported(root->type))
             continue;
         if (root->is_executed || (root->output && root->output->is_executed))
             continue;
@@ -539,76 +618,42 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
         if (out)
             out->ir_node = fnode;
 
-        struct IRNode* prev = NULL;
-        for (struct IRNode* p = ir->head; p && p != root; p = p->next)
-            prev = p;
-        struct IRNode* after = root->next;
-        if (prev)
-            prev->next = fnode;
-        else
-            ir->head = fnode;
-        fnode->next = after;
-        if (ir->tail == root)
-            ir->tail = fnode;
+        for (int s = 0; s < m; s++)
+            fe_count_reads(nodes, n, use, members[s], -1);
+        for (int s = 0; s < ndead; s++)
+            fe_count_reads(nodes, n, use, dead_mv[s], -1);
+        fe_count_reads(nodes, n, use, fnode, 1);
 
-        struct IRNode* pp    = NULL;
-        struct IRNode* cnode = ir->head;
-        while (cnode) {
-            int is_member = 0;
-            for (int s = 0; s < m; s++)
-                if (members[s] == cnode) {
-                    is_member = 1;
-                    break;
-                }
-            for (int s = 0; !is_member && s < ndead; s++)
-                if (dead_mv[s] == cnode) {
-                    is_member = 1;
-                    break;
-                }
-            if (!is_member) {
-                pp    = cnode;
-                cnode = cnode->next;
+        for (int s = 0; s < m + ndead; s++) {
+            struct IRNode* cnode = s < m ? members[s] : dead_mv[s - m];
+            if (cnode == root)
                 continue;
-            }
-            struct IRNode* nx = cnode->next;
-            if (pp)
-                pp->next = nx;
-            else
-                ir->head = nx;
-            if (ir->tail == cnode)
-                ir->tail = pp;
-            if (cnode == root) {
-                cnode->output = NULL;
-            } else if (cnode->output) {
+            if (cnode->output) {
                 cnode->output->ir_node = NULL;
                 cml_ir_adopt_detached(ir, cnode->output);
                 cnode->output = NULL;
             }
-            cml_ir_replace_refs(ir, cnode, cnode == root ? fnode : NULL);
             cml_ir_hand_off_edge_refs(cnode, fnode, fnode);
-            cml_ir_destroy_node(ir, cnode);
-            cnode = nx;
+            nodes[find_idx(nodes, n, cnode)] = NULL;
+            doomed[ndoomed++]                = (FeDoomed){cnode, NULL};
         }
 
         root->output = NULL;
-        cml_ir_replace_refs(ir, root, fnode);
         cml_ir_hand_off_edge_refs(root, fnode, fnode);
-        cml_ir_destroy_node(ir, root);
+        nodes[r]           = fnode;
+        fnode->scratch_idx = r;
+        doomed[ndoomed++]  = (FeDoomed){root, fnode};
 
-        ir->node_count -= (m - 1);
+        ir->node_count -= (m - 1) + ndead;
         fused_count++;
-        n = 0;
-        for (struct IRNode* p = ir->head; p; p = p->next)
-            n++;
-        cml_free(nodes);
-        cml_free(use);
-        cml_free(consumed);
-        return fused_count;
     }
 
+    if (fused_count > 0)
+        fe_commit(ir, nodes, n, doomed, ndoomed);
     cml_free(nodes);
     cml_free(use);
     cml_free(consumed);
+    cml_free(doomed);
     return fused_count;
 }
 
@@ -619,9 +664,9 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
  * @return (int)
  */
 int cml_ir_fuse_elementwise(CMLGraph_t ir) {
-    int total = 0;
-    while (fuse_elementwise_once(ir) > 0)
-        total++;
+    int total = 0, f;
+    while ((f = fuse_elementwise_once(ir)) > 0)
+        total += f;
     return total;
 }
 

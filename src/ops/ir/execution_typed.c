@@ -990,15 +990,20 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             in_str[d] = s;
             s *= (size_t)a->shape[d];
         }
+        size_t src    = 0;
+        int coord[16] = {0};
+        for (int d = 0; d < nd; d++)
+            src += (size_t)p->starts[d] * in_str[d];
         for (size_t i = 0; i < out->numel; i++) {
-            size_t rem = i, src = 0;
-            for (int d = nd - 1; d >= 0; d--) {
-                int c = (int)(rem % (size_t)out->shape[d]);
-                rem /= (size_t)out->shape[d];
-                src += (size_t)(p->starts[d] + c) * in_str[d];
-            }
             if (src < an)
                 ELEM_COPY(od, i, ad, src, esz);
+            for (int d = nd - 1; d >= 0; d--) {
+                src += in_str[d];
+                if (++coord[d] < out->shape[d])
+                    break;
+                coord[d] = 0;
+                src -= in_str[d] * (size_t)out->shape[d];
+            }
         }
         return 0;
     }

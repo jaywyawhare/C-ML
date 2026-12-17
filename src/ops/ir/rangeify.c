@@ -276,6 +276,110 @@ static void contig_strides64(const int* shape, int ndim, int64_t* out) {
 }
 
 /**
+ * Whether an int shape equals another of the same rank.
+ * @param a (const int*)
+ * @param b (const int*)
+ * @param ndim (int)
+ * @return (int)
+ */
+static int shape_eq(const int* a, const int* b, int ndim) {
+    for (int d = 0; d < ndim; d++)
+        if (a[d] != b[d])
+            return 0;
+    return 1;
+}
+
+/**
+ * Compose one well-formed movement op onto the strided view (iv, io) of its input, writing the
+ * view (ov, oo) of its output; returns 0 when the op is malformed or not expressible as strides.
+ * @param op (struct IRNode*)
+ * @param iv (const int64_t*)
+ * @param io (int64_t)
+ * @param ov (int64_t*)
+ * @param oo (int64_t*)
+ * @return (int)
+ */
+static int movement_view_step(struct IRNode* op, const int64_t* iv, int64_t io, int64_t* ov,
+                              int64_t* oo) {
+    Tensor* in = op && op->inputs && op->num_inputs >= 1 ? op->inputs[0] : NULL;
+    if (!in || !in->shape || !op->output_shape)
+        return 0;
+    int ond       = op->output_ndim;
+    int ind       = in->ndim;
+    const int* os = op->output_shape;
+    const int* is = in->shape;
+    if (ond <= 0 || ond > RG_MAXDIM || ind <= 0 || ind > RG_MAXDIM)
+        return 0;
+    *oo = io;
+
+    switch (op->type) {
+    case UOP_RESHAPE: {
+        int64_t in_numel = 1, out_numel = 1;
+        for (int d = ind - 1; d >= 0; d--) {
+            if (is[d] != 1 && iv[d] != in_numel)
+                return 0;
+            in_numel *= is[d];
+        }
+        for (int d = 0; d < ond; d++)
+            out_numel *= os[d];
+        if (in_numel != out_numel)
+            return 0;
+        contig_strides64(os, ond, ov);
+        return 1;
+    }
+    case UOP_EXPAND: {
+        int off = ond - ind;
+        if (off < 0)
+            return 0;
+        for (int d = 0; d < ond; d++) {
+            int id = d - off;
+            if (id >= 0 && is[id] != 1 && is[id] != os[d])
+                return 0;
+            ov[d] = (id < 0 || (is[id] == 1 && os[d] > 1)) ? 0 : iv[id];
+        }
+        return 1;
+    }
+    case UOP_PERMUTE: {
+        PermuteParams* p = (PermuteParams*)op->params;
+        if (!p || !p->perm || p->num_dims != ond || ind != ond)
+            return 0;
+        int seen[RG_MAXDIM] = {0};
+        for (int d = 0; d < ond; d++) {
+            int src = p->perm[d];
+            if (src < 0 || src >= ind || seen[src]++ || os[d] != is[src])
+                return 0;
+            ov[d] = iv[src];
+        }
+        return 1;
+    }
+    case UOP_FLIP: {
+        FlipParams* p = (FlipParams*)op->params;
+        if (!p || ind != ond || p->dim < 0 || p->dim >= ond || !shape_eq(os, is, ond))
+            return 0;
+        for (int d = 0; d < ond; d++)
+            ov[d] = iv[d];
+        ov[p->dim] = -iv[p->dim];
+        *oo += (int64_t)(is[p->dim] - 1) * iv[p->dim];
+        return 1;
+    }
+    case UOP_SHRINK: {
+        ShrinkParams* p = (ShrinkParams*)op->params;
+        if (!p || !p->starts || p->num_dims != ond || ind != ond)
+            return 0;
+        for (int d = 0; d < ond; d++) {
+            if (p->starts[d] < 0 || (int64_t)p->starts[d] + os[d] > is[d])
+                return 0;
+            ov[d] = iv[d];
+            *oo += (int64_t)p->starts[d] * iv[d];
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/**
  * Compute a movement node's input strides/offset over the output ranges, for a
  * contiguous base input. Returns 1 if the op is covered, 0 otherwise.
  * @param node (struct IRNode*)
@@ -285,69 +389,11 @@ static void contig_strides64(const int* shape, int ndim, int64_t* out) {
  */
 static int rangeify_movement_strides(struct IRNode* node, int64_t* sstrides, int64_t* offset) {
     Tensor* in = node->inputs ? node->inputs[0] : NULL;
-    if (!in || in->ndim <= 0 || in->ndim > RG_MAXDIM)
+    if (!in || !in->shape || in->ndim <= 0 || in->ndim > RG_MAXDIM)
         return 0;
-    int ond = node->output_ndim;
-    if (ond <= 0 || ond > RG_MAXDIM || !node->output_shape || !in->shape)
-        return 0;
-
     int64_t ics[RG_MAXDIM];
     contig_strides64(in->shape, in->ndim, ics);
-    *offset = 0;
-
-    switch (node->type) {
-    case UOP_RESHAPE: {
-        int64_t ocs[RG_MAXDIM];
-        contig_strides64(node->output_shape, ond, ocs);
-        for (int d = 0; d < ond; d++)
-            sstrides[d] = ocs[d];
-        return 1;
-    }
-    case UOP_EXPAND: {
-        int off = ond - in->ndim;
-        for (int d = 0; d < ond; d++) {
-            int id = d - off;
-            if (id < 0)
-                sstrides[d] = 0;
-            else
-                sstrides[d] = (in->shape[id] == 1 && node->output_shape[d] > 1) ? 0 : ics[id];
-        }
-        return 1;
-    }
-    case UOP_PERMUTE: {
-        PermuteParams* p = (PermuteParams*)node->params;
-        if (!p || p->num_dims != ond || !p->perm)
-            return 0;
-        for (int d = 0; d < ond; d++) {
-            if (p->perm[d] < 0 || p->perm[d] >= in->ndim)
-                return 0;
-            sstrides[d] = ics[p->perm[d]];
-        }
-        return 1;
-    }
-    case UOP_FLIP: {
-        FlipParams* p = (FlipParams*)node->params;
-        if (!p || in->ndim != ond || p->dim < 0 || p->dim >= ond)
-            return 0;
-        for (int d = 0; d < ond; d++)
-            sstrides[d] = ics[d];
-        sstrides[p->dim] = -ics[p->dim];
-        *offset          = (int64_t)(in->shape[p->dim] - 1) * ics[p->dim];
-        return 1;
-    }
-    case UOP_SHRINK: {
-        ShrinkParams* p = (ShrinkParams*)node->params;
-        if (!p || p->num_dims != ond || in->ndim != ond || !p->starts)
-            return 0;
-        for (int d = 0; d < ond; d++) {
-            sstrides[d] = ics[d];
-            *offset += (int64_t)p->starts[d] * ics[d];
-        }
-        return 1;
-    }
-    default:
-        return 0;
-    }
+    return movement_view_step(node, ics, 0, sstrides, offset);
 }
 
 /**
@@ -508,82 +554,86 @@ int cml_rangeify_exec_movement(struct IRNode* node) {
     return ok;
 }
 
+#define RG_MAXSEG 16
+
+typedef struct {
+    int64_t v[RG_MAXDIM];
+    int64_t o;
+    const int* shape;
+    int ndim;
+} RgSegment;
+
 /**
- * Invert one movement op: given a coordinate in the op's OUTPUT space, write the
- * coordinate in its INPUT space. Returns 1 on success, 0 if unsupported/masked.
+ * Whether a reshape node's ranks fit and its input and output hold the same element count.
  * @param op (struct IRNode*)
- * @param oc (const int*)
- * @param in_coord (int*)
  * @return (int)
  */
-static int invert_movement_coord(struct IRNode* op, const int* oc, int* in_coord) {
-    Tensor* in = (op && op->inputs) ? op->inputs[0] : NULL;
-    if (!in || !in->shape || !op->output_shape)
+static int reshape_sizes_match(struct IRNode* op) {
+    Tensor* in = op->inputs[0];
+    if (op->type != UOP_RESHAPE || op->output_ndim <= 0 || op->output_ndim > RG_MAXDIM ||
+        in->ndim <= 0 || in->ndim > RG_MAXDIM)
         return 0;
-    int ond       = op->output_ndim;
-    const int* os = op->output_shape;
-    int ind       = in->ndim;
-    if (ond <= 0 || ond > RG_MAXDIM || ind <= 0 || ind > RG_MAXDIM)
-        return 0;
-
-    switch (op->type) {
-    case UOP_RESHAPE: {
-        int64_t ocs[RG_MAXDIM];
-        contig_strides64(os, ond, ocs);
-        int64_t flat = 0;
-        for (int d = 0; d < ond; d++)
-            flat += (int64_t)oc[d] * ocs[d];
-        int64_t ics[RG_MAXDIM];
-        contig_strides64(in->shape, ind, ics);
-        for (int d = 0; d < ind; d++)
-            in_coord[d] = (int)((flat / ics[d]) % in->shape[d]);
-        return 1;
-    }
-    case UOP_PERMUTE: {
-        PermuteParams* p = (PermuteParams*)op->params;
-        if (!p || p->num_dims != ond || !p->perm)
-            return 0;
-        for (int d = 0; d < ond; d++) {
-            if (p->perm[d] < 0 || p->perm[d] >= ind)
-                return 0;
-            in_coord[p->perm[d]] = oc[d];
-        }
-        return 1;
-    }
-    case UOP_EXPAND: {
-        int off = ond - ind;
-        for (int d = 0; d < ond; d++) {
-            int id = d - off;
-            if (id < 0)
-                continue;
-            in_coord[id] = (in->shape[id] == 1 && os[d] > 1) ? 0 : oc[d];
-        }
-        return 1;
-    }
-    case UOP_FLIP: {
-        FlipParams* p = (FlipParams*)op->params;
-        if (!p || ind != ond || p->dim < 0 || p->dim >= ond)
-            return 0;
-        for (int d = 0; d < ind; d++)
-            in_coord[d] = oc[d];
-        in_coord[p->dim] = in->shape[p->dim] - 1 - oc[p->dim];
-        return 1;
-    }
-    case UOP_SHRINK: {
-        ShrinkParams* p = (ShrinkParams*)op->params;
-        if (!p || p->num_dims != ond || ind != ond || !p->starts)
-            return 0;
-        for (int d = 0; d < ond; d++)
-            in_coord[d] = oc[d] + p->starts[d];
-        return 1;
-    }
-    default:
-        return 0;
-    }
+    int64_t in_numel = 1, out_numel = 1;
+    for (int d = 0; d < in->ndim; d++)
+        in_numel *= in->shape[d];
+    for (int d = 0; d < op->output_ndim; d++)
+        out_numel *= op->output_shape[d];
+    return in_numel == out_numel;
 }
 
 /**
- * Compute per-element base offsets for a movement chain by inverting each op's coordinate map.
+ * Compose a movement chain (outermost first) over a contiguous base into a top strided view of
+ * out_shape plus the views below each reshape that could not merge, nearest the base first;
+ * returns 0 when a link is malformed.
+ * @param chain (struct IRNode**)
+ * @param nc (int)
+ * @param base (struct Tensor*)
+ * @param out_shape (const int*)
+ * @param out_ndim (int)
+ * @param top (RgSegment*)
+ * @param segs (RgSegment*)
+ * @param nseg (int*)
+ * @return (int)
+ */
+static int chain_views(struct IRNode** chain, int nc, struct Tensor* base, const int* out_shape,
+                       int out_ndim, RgSegment* top, RgSegment* segs, int* nseg) {
+    int64_t cur[RG_MAXDIM];
+    int64_t off = 0;
+    contig_strides64(base->shape, base->ndim, cur);
+    *nseg = 0;
+    for (int i = nc - 1; i >= 0; i--) {
+        struct IRNode* op = chain[i];
+        Tensor* in        = op && op->inputs && op->num_inputs >= 1 ? op->inputs[0] : NULL;
+        if (!in || !in->shape || !op->output_shape)
+            return 0;
+        const int* want = i == nc - 1 ? base->shape : chain[i + 1]->output_shape;
+        int want_nd     = i == nc - 1 ? base->ndim : chain[i + 1]->output_ndim;
+        if (!want || in->ndim != want_nd || !shape_eq(in->shape, want, want_nd))
+            return 0;
+        int64_t nxt[RG_MAXDIM];
+        if (!movement_view_step(op, cur, off, nxt, &off)) {
+            if (!reshape_sizes_match(op) || *nseg >= RG_MAXSEG)
+                return 0;
+            RgSegment* sg = &segs[(*nseg)++];
+            memcpy(sg->v, cur, sizeof(cur));
+            sg->o     = off;
+            sg->shape = in->shape;
+            sg->ndim  = in->ndim;
+            contig_strides64(op->output_shape, op->output_ndim, nxt);
+            off = 0;
+        }
+        memcpy(cur, nxt, sizeof(nxt));
+    }
+    if (chain[0]->output_ndim != out_ndim || !shape_eq(chain[0]->output_shape, out_shape, out_ndim))
+        return 0;
+    memcpy(top->v, cur, sizeof(int64_t) * (size_t)out_ndim);
+    top->o = off;
+    return 1;
+}
+
+/**
+ * Compute per-element base offsets for a movement chain by walking its composed strided view with
+ * an incremental counter, unravelling only at reshapes of non-contiguous views.
  * @param chain (struct IRNode**)
  * @param nc (int)
  * @param base (struct Tensor*)
@@ -597,34 +647,38 @@ int cml_rangeify_chain_offsets(struct IRNode** chain, int nc, struct Tensor* bas
     if (!chain || nc <= 0 || !base || !out_shape || out_ndim <= 0 || out_ndim > RG_MAXDIM ||
         !offsets || base->ndim > RG_MAXDIM)
         return 0;
-    int64_t bcs[RG_MAXDIM];
-    contig_strides64(base->shape, base->ndim, bcs);
-
     int64_t total = 1;
     for (int d = 0; d < out_ndim; d++)
         total *= out_shape[d];
+    if (total <= 0)
+        return 1;
+    if (base->ndim <= 0 || !base->shape)
+        return 0;
+
+    RgSegment top, segs[RG_MAXSEG];
+    int nseg = 0;
+    if (!chain_views(chain, nc, base, out_shape, out_ndim, &top, segs, &nseg))
+        return 0;
 
     int coord[RG_MAXDIM] = {0};
+    int64_t addr         = top.o;
     for (int64_t k = 0; k < total; k++) {
-        int cur[RG_MAXDIM];
-        memcpy(cur, coord, sizeof(int) * (size_t)out_ndim);
-        for (int i = 0; i < nc; i++) {
-            int nxt[RG_MAXDIM] = {0};
-            if (!invert_movement_coord(chain[i], cur, nxt))
-                return 0;
-            memcpy(cur, nxt, sizeof(int) * (size_t)RG_MAXDIM);
+        int64_t a = addr;
+        for (int s = nseg - 1; s >= 0; s--) {
+            int64_t o = segs[s].o;
+            for (int d = segs[s].ndim - 1; d >= 0; d--) {
+                o += (a % segs[s].shape[d]) * segs[s].v[d];
+                a /= segs[s].shape[d];
+            }
+            a = o;
         }
-        int64_t off = 0;
-        for (int d = 0; d < base->ndim; d++) {
-            if (cur[d] < 0 || cur[d] >= base->shape[d])
-                return 0;
-            off += (int64_t)cur[d] * bcs[d];
-        }
-        offsets[k] = off;
+        offsets[k] = a;
         for (int d = out_ndim - 1; d >= 0; d--) {
+            addr += top.v[d];
             if (++coord[d] < out_shape[d])
                 break;
             coord[d] = 0;
+            addr -= top.v[d] * out_shape[d];
         }
     }
     return 1;

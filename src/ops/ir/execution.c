@@ -15,7 +15,6 @@
 #include "ops/ir/tiny_jit.h"
 #include "ops/ir/graph_cache.h"
 #include "ops/ir/schedule.h"
-#include "ops/ir/beam_search.h"
 #include "core/logging.h"
 #include "core/cml_flags.h"
 #ifdef CML_HAS_LLVM_BACKEND
@@ -4384,15 +4383,21 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                 in_str[d] = st;
                 st *= (size_t)inp->shape[d];
             }
+            size_t src = 0;
+            int coord[16];
+            for (int d = 0; d < nd; d++) {
+                src += (size_t)sp->starts[d] * in_str[d];
+                coord[d] = 0;
+            }
             for (size_t i = 0; i < out->numel; i++) {
-                size_t rem = i, src = 0;
-                for (int d = nd - 1; d >= 0; d--) {
-                    int osz = out->shape[d];
-                    int c   = (int)(rem % (size_t)osz);
-                    rem /= (size_t)osz;
-                    src += (size_t)(sp->starts[d] + c) * in_str[d];
-                }
                 out_data[i] = in1_data[src];
+                for (int d = nd - 1; d >= 0; d--) {
+                    src += in_str[d];
+                    if (++coord[d] < out->shape[d])
+                        break;
+                    coord[d] = 0;
+                    src -= in_str[d] * (size_t)out->shape[d];
+                }
             }
         }
         break;
@@ -6659,6 +6664,20 @@ void cml_ir_clear_executed(CMLGraph_t ir) {
 }
 
 /**
+ * Decompose the graph and, when the fusion scheduler is on, collapse elementwise chains and
+ * consumer epilogues.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+static void ir_prepare_cpu(CMLGraph_t ir) {
+    cml_ir_decompose(ir);
+    if (cml_ir_use_fusion_scheduler()) {
+        cml_ir_fuse_elementwise(ir);
+        cml_ir_fuse_into_consumers(ir);
+    }
+}
+
+/**
  * Re-run every op node of an already built graph on updated input buffers, without rebuilding or
  * JIT replay.
  * @param ir (CMLGraph_t)
@@ -6668,8 +6687,7 @@ int cml_ir_reexecute(CMLGraph_t ir) {
     if (!ir)
         return -1;
     cml_ir_clear_executed(ir);
-    if (cml_ir_use_fusion_scheduler())
-        return cml_ir_execute_fusion(ir);
+    ir_prepare_cpu(ir);
     return cpu_execute_ir(ir);
 }
 
@@ -6707,12 +6725,7 @@ static int ir_execute_cpu_impl(CMLGraph_t ir) {
         return -1;
     }
 
-    cml_ir_decompose(ir);
-
-    if (cml_ir_use_fusion_scheduler()) {
-        cml_ir_fuse_elementwise(ir);
-        cml_ir_fuse_into_consumers(ir);
-    }
+    ir_prepare_cpu(ir);
 
     if (cml_tinyjit_active() && !g_in_jit) {
         if (!g_tinyjit)
@@ -6883,13 +6896,7 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
     }
 
     if ((target_node == ir->tail || !target_node->next) && !cml_in_eager_realize()) {
-        if (cml_ir_use_fusion_scheduler()) {
-            for (struct IRNode* _n = ir->head; _n; _n = _n->next)
-                _n->is_used = false;
-            if (dce_mark_cone(target_node) != 0)
-                return -1;
-            return cml_ir_execute_fusion(ir);
-        }
+        ir_prepare_cpu(ir);
         return cpu_execute_ir(ir);
     }
 
@@ -6900,6 +6907,8 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
             target_node = target_output->ir_node;
     }
 
+    for (struct IRNode* n = ir->head; n; n = n->next)
+        n->is_used = false;
     if (dce_mark_cone(target_node) != 0)
         return -1;
 

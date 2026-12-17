@@ -1,6 +1,7 @@
 #include "cml.h"
 #include "tensor/tensor.h"
 #include "ops/ir/rangeify.h"
+#include "ops/ir/internal.h"
 #include "test_harness.h"
 #include <stdlib.h>
 
@@ -112,6 +113,84 @@ static int test_reduce_collapse(void) {
     return 1;
 }
 
+/**
+ * @brief Base offsets cml_rangeify_chain_offsets gives for the movement chain ending at y over x.
+ * @param y Tensor*
+ * @param x Tensor*
+ * @param off int64_t*
+ * @return int
+ */
+static int chain_offsets_of(Tensor* y, Tensor* x, int64_t* off) {
+    struct IRNode* chain[8];
+    int nc       = 0;
+    Tensor* base = y;
+    while (base && base->ir_node && nc < 8) {
+        struct IRNode* mv = base->ir_node;
+        if (mv->type != UOP_RESHAPE && mv->type != UOP_PERMUTE && mv->type != UOP_EXPAND &&
+            mv->type != UOP_SHRINK && mv->type != UOP_FLIP)
+            break;
+        chain[nc++] = mv;
+        base        = mv->inputs[0];
+    }
+    if (nc == 0 || base != x)
+        return 0;
+    return cml_rangeify_chain_offsets(chain, nc, base, chain[0]->output_shape,
+                                      chain[0]->output_ndim, off);
+}
+
+/**
+ * @brief Chain offsets through a reshape of a transposed (non-contiguous) view, then flip and
+ * narrow.
+ * @return int
+ */
+static int test_chain_offsets_reshape_noncontig(void) {
+    float d[12] = {0};
+    int sh[2]   = {3, 4};
+    int rs[2]   = {2, 6};
+    Tensor* x   = cml_tensor(d, sh, 2, NULL);
+    Tensor* t   = cml_transpose(x, 0, 1);
+    Tensor* r   = cml_reshape(t, rs, 2);
+    Tensor* f   = cml_flip(r, 1);
+    Tensor* n   = tensor_narrow(f, 1, 1, 4);
+    int64_t off[8];
+    int ok = n && chain_offsets_of(n, x, off);
+    for (int p = 0; ok && p < 2; p++)
+        for (int q = 0; q < 4; q++) {
+            int64_t fl = p * 6 + (4 - q);
+            ok &= off[p * 4 + q] == (fl % 3) * 4 + fl / 3;
+        }
+    tensor_free(n);
+    tensor_free(f);
+    tensor_free(r);
+    tensor_free(t);
+    tensor_free(x);
+    return ok;
+}
+
+/**
+ * @brief Chain offsets through permute, flip and narrow composed into one strided view.
+ * @return int
+ */
+static int test_chain_offsets_strided(void) {
+    float d[24] = {0};
+    int sh[3]   = {2, 3, 4};
+    Tensor* x   = cml_tensor(d, sh, 3, NULL);
+    Tensor* t   = cml_transpose(x, 0, 2);
+    Tensor* f   = cml_flip(t, 1);
+    Tensor* n   = tensor_narrow(f, 0, 1, 2);
+    int64_t off[12];
+    int ok = n && chain_offsets_of(n, x, off);
+    for (int i = 0; ok && i < 2; i++)
+        for (int j = 0; j < 3; j++)
+            for (int k = 0; k < 2; k++)
+                ok &= off[(i * 3 + j) * 2 + k] == k * 12 + (2 - j) * 4 + (i + 1);
+    tensor_free(n);
+    tensor_free(f);
+    tensor_free(t);
+    tensor_free(x);
+    return ok;
+}
+
 int main(void) {
     setenv("CML_RANGEIFY", "1", 1);
     cml_init();
@@ -120,6 +199,8 @@ int main(void) {
     TEST(shrink_reshape);
     TEST(pad_constant);
     TEST(reduce_collapse);
+    TEST(chain_offsets_reshape_noncontig);
+    TEST(chain_offsets_strided);
     cml_cleanup();
     return TEST_SUMMARY();
 }
