@@ -447,11 +447,9 @@ Tensor* sparse_matmul(SparseCOOData* sparse, Tensor* dense) {
             LOG_WARNING("sparse_matmul: could not record SPMM node - "
                         "output will not be differentiable");
             output->requires_grad = false;
-            if (rows)
-                tensor_free(rows);
-            if (cols)
-                tensor_free(cols);
         }
+        tensor_free(rows);
+        tensor_free(cols);
     }
 
     if (sparse->nnz == 0) {

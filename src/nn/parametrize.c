@@ -35,17 +35,17 @@ Tensor* cml_nn_weight_norm(Tensor* v, Tensor* g, int dim) {
     int r          = (int)(total / (size_t)d);
     int flat_sh[2] = {d, r};
     Tensor* v2     = cml_reshape(vc, flat_sh, 2);
-    if (!v2)
+    if (!v2) {
+        tensor_free(vc);
         return NULL;
+    }
 
     Tensor* norm = cml_sqrt(cml_sum(cml_mul(v2, v2), 1, true));
     int g_sh[2]  = {d, 1};
     Tensor* g2   = cml_reshape(g, g_sh, 2);
     Tensor* w2   = cml_mul(v2, cml_div(g2, norm));
-    if (!w2)
-        return NULL;
-
-    Tensor* wt = cml_reshape(w2, vc->shape, vc->ndim);
+    Tensor* wt   = w2 ? cml_reshape(w2, vc->shape, vc->ndim) : NULL;
+    tensor_free(vc);
     if (!wt)
         return NULL;
     return (dim == 0) ? wt : cml_transpose(wt, 0, dim);

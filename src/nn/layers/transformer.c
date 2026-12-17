@@ -295,8 +295,9 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
         return uop_linear(attn, mha->W_o->tensor, mha->b_o->tensor);
     }
 
+    Tensor* own_mask = NULL;
     if (!mask && mha->flash_causal) {
-        mask = nn_causal_mask(seq_q, seq_k);
+        mask = own_mask = nn_causal_mask(seq_q, seq_k);
         if (!mask)
             return NULL;
     }
@@ -311,21 +312,26 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
     Tensor* Q_r = uop_reshape(Q, &qrp);
     Tensor* K_r = uop_reshape(K, &krp);
     Tensor* V_r = uop_reshape(V, &vrp);
-    if (!Q_r || !K_r || !V_r)
+    if (!Q_r || !K_r || !V_r) {
+        tensor_free(own_mask);
         return NULL;
+    }
 
     int perm4[]       = {0, 2, 1, 3};
     PermuteParams pp4 = {.perm = perm4, .num_dims = 4};
     Tensor* Q_h       = uop_permute(Q_r, &pp4);
     Tensor* K_h       = uop_permute(K_r, &pp4);
     Tensor* V_h       = uop_permute(V_r, &pp4);
-    if (!Q_h || !K_h || !V_h)
+    if (!Q_h || !K_h || !V_h) {
+        tensor_free(own_mask);
         return NULL;
+    }
 
     bool attn_dropout = module_is_training((Module*)mha) && mha->dropout > 0.0f;
     Tensor* attn_out  = attn_dropout
                             ? sdpa_with_dropout(Q_h, K_h, V_h, mask, attn_bias, mha->dropout)
                             : uop_scaled_dot_product_attention_bias(Q_h, K_h, V_h, mask, attn_bias);
+    tensor_free(own_mask);
     if (!attn_out)
         return NULL;
 
