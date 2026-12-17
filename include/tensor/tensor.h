@@ -73,6 +73,7 @@ typedef struct Tensor {
 
     bool requires_grad;
     bool retains_grad;
+    bool grad_nonleaf;
     struct Tensor* grad;
 
     int ref_count;

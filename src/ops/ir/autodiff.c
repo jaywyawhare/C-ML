@@ -2021,6 +2021,7 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
             }
             if (ir->grad_publish_count < ir->grad_publish_cap)
                 ir->grad_publish_log[ir->grad_publish_count++] = v;
+            v->grad_nonleaf = !tensor_is_leaf(v);
 
             Tensor* newg = map.items[i].grad;
             if (newg && v->grad && v->grad != newg && !v->grad->requires_grad &&

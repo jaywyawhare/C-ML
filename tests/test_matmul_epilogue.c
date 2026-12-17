@@ -103,8 +103,8 @@ static int bcast_case(int op) {
     const float* rxd = (const float*)tensor_data_ptr(rx);
     int ok           = xyd && rxd;
     for (int i = 0; ok && i < 24; i++) {
-        float a = op == 0 ? xd[i] - yd[i % 4] : xd[i] * (1.0f / yd[i % 4]);
-        float b = op == 0 ? rd[i % 4] - xd[i] : rd[i % 4] * (1.0f / xd[i]);
+        float a = op == 0 ? xd[i] - yd[i % 4] : xd[i] / yd[i % 4];
+        float b = op == 0 ? rd[i % 4] - xd[i] : rd[i % 4] / xd[i];
         ok      = memcmp(&a, &xyd[i], 4) == 0 && (xd[i] == 0.0f || memcmp(&b, &rxd[i], 4) == 0);
     }
     tensor_free(xy);

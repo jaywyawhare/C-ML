@@ -389,6 +389,16 @@ int tensor_backward_ex(Tensor* tensor, Tensor* gradient, bool retain_graph, bool
             t->grad = NULL;
         }
     }
+    CMLGraph_t gctx = tensor->ir_context;
+    if (gctx && !retain_graph && !create_graph) {
+        for (int i = 0; i < gctx->grad_publish_count; i++) {
+            Tensor* t = gctx->grad_publish_log[i];
+            if (!t || !t->grad || !t->grad_nonleaf || t->retains_grad)
+                continue;
+            tensor_release(t->grad);
+            t->grad = NULL;
+        }
+    }
 
     if (cml_viz_enabled() && !cml_flag_enabled(CML_FLAG_NO_EXPORT))
         viz_export_graph(tensor->ir_context);

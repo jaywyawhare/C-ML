@@ -109,11 +109,8 @@ static int test_reduce_elem_fusion_enabled(void) {
     Tensor* ins1[1] = {a};
 
     cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
-    struct IRNode* sum_node = cml_ir_get_tail(g);
-    sum_node->use_count     = 1;
-
-    Tensor* sum_out    = sum_node->output;
-    Tensor* ins_div[2] = {a, sum_out ? sum_out : a};
+    Tensor* sum_out    = tensor_from_ir_node(cml_ir_get_tail(g), g);
+    Tensor* ins_div[2] = {a, sum_out};
     cml_ir_add_uop(g, UOP_DIV, ins_div, 2, NULL);
 
     CMLScheduleOptions opts       = cml_schedule_default_options();
@@ -137,11 +134,8 @@ static int test_reduce_elem_fusion_disabled(void) {
     Tensor* ins1[1] = {a};
 
     cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
-    struct IRNode* sum_node = cml_ir_get_tail(g);
-    sum_node->use_count     = 1;
-
-    Tensor* sum_out    = sum_node->output;
-    Tensor* ins_div[2] = {a, sum_out ? sum_out : a};
+    Tensor* sum_out    = tensor_from_ir_node(cml_ir_get_tail(g), g);
+    Tensor* ins_div[2] = {a, sum_out};
     cml_ir_add_uop(g, UOP_DIV, ins_div, 2, NULL);
 
     CMLScheduleOptions opts       = cml_schedule_default_options();
@@ -162,11 +156,11 @@ static int test_reduce_elem_multi_consumer_blocked(void) {
     Tensor* ins1[1] = {a};
 
     cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
-    struct IRNode* sum_node = cml_ir_get_tail(g);
-    sum_node->use_count     = 3;
-
-    Tensor* ins2[2] = {a, a};
+    Tensor* sum_out = tensor_from_ir_node(cml_ir_get_tail(g), g);
+    Tensor* ins2[2] = {a, sum_out};
     cml_ir_add_uop(g, UOP_DIV, ins2, 2, NULL);
+    Tensor* ins3[1] = {sum_out};
+    cml_ir_add_uop(g, UOP_NEG, ins3, 1, NULL);
 
     CMLScheduleOptions opts       = cml_schedule_default_options();
     opts.allow_reduce_elem_fusion = true;
@@ -186,15 +180,10 @@ static int test_reduce_elem_softmax_pattern(void) {
     Tensor* ins1[1] = {x};
 
     cml_ir_add_uop(g, UOP_EXP, ins1, 1, NULL);
-    struct IRNode* exp_node = cml_ir_get_tail(g);
-
-    Tensor* exp_out    = exp_node->output ? exp_node->output : x;
+    Tensor* exp_out    = tensor_from_ir_node(cml_ir_get_tail(g), g);
     Tensor* ins_sum[1] = {exp_out};
     cml_ir_add_uop(g, UOP_SUM, ins_sum, 1, NULL);
-    struct IRNode* sum_node = cml_ir_get_tail(g);
-    sum_node->use_count     = 1;
-
-    Tensor* sum_out    = sum_node->output ? sum_node->output : x;
+    Tensor* sum_out    = tensor_from_ir_node(cml_ir_get_tail(g), g);
     Tensor* ins_div[2] = {exp_out, sum_out};
     cml_ir_add_uop(g, UOP_DIV, ins_div, 2, NULL);
 

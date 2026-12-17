@@ -6664,17 +6664,23 @@ void cml_ir_clear_executed(CMLGraph_t ir) {
 }
 
 /**
- * Decompose the graph and, when the fusion scheduler is on, collapse elementwise chains and
- * consumer epilogues.
+ * Fuse elementwise chains and consumer epilogues. A fresh gradient-free graph decomposes first so
+ * movement ops fuse; graphs already decomposed once, or carrying gradients, fuse first so
+ * composites such as MEAN stay readable intermediates. Decomposition always completes after.
  * @param ir (CMLGraph_t)
  * @return (void)
  */
 static void ir_prepare_cpu(CMLGraph_t ir) {
-    cml_ir_decompose(ir);
     if (cml_ir_use_fusion_scheduler()) {
+        bool has_grad = false;
+        for (struct IRNode* p = ir->head; p && !has_grad; p = p->next)
+            has_grad = p->requires_grad;
+        if (!ir->is_decomposed && !has_grad)
+            cml_ir_decompose(ir);
         cml_ir_fuse_elementwise(ir);
         cml_ir_fuse_into_consumers(ir);
     }
+    cml_ir_decompose(ir);
 }
 
 /**
