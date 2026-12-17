@@ -298,30 +298,30 @@ Module* cml_zoo_rnnt_create(const CMLRNNTConfig* config, DType dtype, DeviceType
         return NULL;
     }
     char prefix[64];
-    zoo_adopt_params((Module*)net, net->subsample_conv, "subsample");
+    module_adopt((Module*)net, net->subsample_conv, "subsample");
     for (int i = 0; i < net->num_enc_layers; i++) {
         if (!net->encoder_lstms[i] || !net->encoder_lnorms[i]) {
             module_free((Module*)net);
             return NULL;
         }
         snprintf(prefix, sizeof(prefix), "encoder.%d.lstm", i);
-        zoo_adopt_params((Module*)net, net->encoder_lstms[i], prefix);
+        module_adopt((Module*)net, net->encoder_lstms[i], prefix);
         snprintf(prefix, sizeof(prefix), "encoder.%d.norm", i);
-        zoo_adopt_params((Module*)net, net->encoder_lnorms[i], prefix);
+        module_adopt((Module*)net, net->encoder_lnorms[i], prefix);
     }
-    zoo_adopt_params((Module*)net, net->pred_embedding, "prediction.embed");
+    module_adopt((Module*)net, net->pred_embedding, "prediction.embed");
     for (int i = 0; i < net->num_pred_layers; i++) {
         if (!net->pred_lstms[i] || !net->pred_lnorms[i]) {
             module_free((Module*)net);
             return NULL;
         }
         snprintf(prefix, sizeof(prefix), "prediction.%d.lstm", i);
-        zoo_adopt_params((Module*)net, net->pred_lstms[i], prefix);
+        module_adopt((Module*)net, net->pred_lstms[i], prefix);
         snprintf(prefix, sizeof(prefix), "prediction.%d.norm", i);
-        zoo_adopt_params((Module*)net, net->pred_lnorms[i], prefix);
+        module_adopt((Module*)net, net->pred_lnorms[i], prefix);
     }
-    zoo_adopt_params((Module*)net, net->joint_linear1, "joint.linear1");
-    zoo_adopt_params((Module*)net, net->joint_linear2, "joint.linear2");
+    module_adopt((Module*)net, net->joint_linear1, "joint.linear1");
+    module_adopt((Module*)net, net->joint_linear2, "joint.linear2");
 
     LOG_INFO("Created RNN-T (enc=%dx%d, pred=%dx%d, joint=%d, vocab=%d)", config->encoder_layers,
              config->encoder_dim, config->pred_layers, config->pred_dim, config->joint_dim,

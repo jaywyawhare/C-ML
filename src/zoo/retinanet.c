@@ -170,7 +170,7 @@ static Module* create_fpn(int fpn_ch, DType dtype, DeviceType device) {
         }
     }
     for (int i = 0; i < 8; i++)
-        zoo_adopt_params((Module*)fpn, parts[i], part_names[i]);
+        module_adopt((Module*)fpn, parts[i], part_names[i]);
 
     return (Module*)fpn;
 }
@@ -347,11 +347,11 @@ Module* cml_zoo_retinanet_create(const RetinaNetConfig* cfg, DType dtype, Device
         cml_free(net);
         return NULL;
     }
-    zoo_adopt_params((Module*)bb, (Module*)bb->backbone_stem, "stem");
-    zoo_adopt_params((Module*)bb, (Module*)bb->layer2, "layer1");
-    zoo_adopt_params((Module*)bb, (Module*)bb->layer3, "layer2");
-    zoo_adopt_params((Module*)bb, (Module*)bb->layer4, "layer3");
-    zoo_adopt_params((Module*)bb, (Module*)bb->layer5, "layer4");
+    module_adopt((Module*)bb, (Module*)bb->backbone_stem, "stem");
+    module_adopt((Module*)bb, (Module*)bb->layer2, "layer1");
+    module_adopt((Module*)bb, (Module*)bb->layer3, "layer2");
+    module_adopt((Module*)bb, (Module*)bb->layer4, "layer3");
+    module_adopt((Module*)bb, (Module*)bb->layer5, "layer4");
 
     net->backbone = (Module*)bb;
     net->fpn      = create_fpn(c.fpn_channels, dtype, device);
@@ -362,10 +362,10 @@ Module* cml_zoo_retinanet_create(const RetinaNetConfig* cfg, DType dtype, Device
         module_free((Module*)net);
         return NULL;
     }
-    zoo_adopt_params((Module*)net, net->backbone, "backbone");
-    zoo_adopt_params((Module*)net, net->fpn, "fpn");
-    zoo_adopt_params((Module*)net, net->cls_subnet, "classification_head");
-    zoo_adopt_params((Module*)net, net->box_subnet, "regression_head");
+    module_adopt((Module*)net, net->backbone, "backbone");
+    module_adopt((Module*)net, net->fpn, "fpn");
+    module_adopt((Module*)net, net->cls_subnet, "classification_head");
+    module_adopt((Module*)net, net->box_subnet, "regression_head");
 
     LOG_INFO("Created RetinaNet (%d classes, %d anchors, FPN %d)", c.num_classes, c.num_anchors,
              c.fpn_channels);

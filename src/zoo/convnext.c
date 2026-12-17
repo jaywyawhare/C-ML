@@ -147,8 +147,8 @@ static Module* create_convnext_block(int dim, DType dtype, DeviceType device) {
     }
     block->layer_scale = module_get_parameter((Module*)block, "layer_scale");
 
-    zoo_adopt_params((Module*)block, (Module*)block->dwconv, "dwconv");
-    zoo_adopt_params((Module*)block, (Module*)block->path, "block");
+    module_adopt((Module*)block, (Module*)block->dwconv, "dwconv");
+    module_adopt((Module*)block, (Module*)block->path, "block");
 
     return (Module*)block;
 }

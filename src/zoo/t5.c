@@ -149,9 +149,9 @@ T5Config cml_zoo_t5_config_large(void) {
 
 typedef struct {
     Module base;
-    LayerNorm* norm1;
+    RMSNorm* norm1;
     MultiHeadAttention* self_attn;
-    LayerNorm* norm2;
+    RMSNorm* norm2;
     Sequential* mlp;
     Parameter* rel_bias;
     int n_head;
@@ -245,9 +245,9 @@ static Module* create_t5_enc_block(int d_model, int n_head, int d_ff, int num_bu
     block->n_head      = n_head;
     block->num_buckets = num_buckets;
 
-    block->norm1     = nn_layernorm(d_model, 1e-6f, true, dtype, device);
+    block->norm1     = nn_rmsnorm(d_model, 1e-6f, dtype, device);
     block->self_attn = nn_multihead_attention(d_model, n_head, 0.0f, dtype, device);
-    block->norm2     = nn_layernorm(d_model, 1e-6f, true, dtype, device);
+    block->norm2     = nn_rmsnorm(d_model, 1e-6f, dtype, device);
 
     block->mlp = nn_sequential();
     sequential_add(block->mlp, (Module*)nn_linear(d_model, d_ff, dtype, device, false));
@@ -255,12 +255,9 @@ static Module* create_t5_enc_block(int d_model, int n_head, int d_ff, int num_bu
     Linear* mlp_proj = nn_linear(d_ff, d_model, dtype, device, false);
     sequential_add(block->mlp, (Module*)mlp_proj);
 
-    TensorConfig tcfg = {
-        .dtype  = dtype,
-        .device = device,
-    };
-    int bias_shape[] = {n_head, num_buckets};
-    Tensor* bias_t   = tensor_zeros(bias_shape, 2, &tcfg);
+    TensorConfig tcfg = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
+    int bias_shape[]  = {n_head, num_buckets};
+    Tensor* bias_t    = tensor_zeros(bias_shape, 2, &tcfg);
     module_add_parameter((Module*)block, bias_t, "rel_pos_bias", true);
     block->rel_bias = module_get_parameter((Module*)block, "rel_pos_bias");
 
@@ -272,21 +269,21 @@ static Module* create_t5_enc_block(int d_model, int n_head, int d_ff, int num_bu
         module_free((Module*)block);
         return NULL;
     }
-    zoo_adopt_params((Module*)block, (Module*)block->norm1, "norm1");
-    zoo_adopt_params((Module*)block, (Module*)block->self_attn, "self_attn");
-    zoo_adopt_params((Module*)block, (Module*)block->norm2, "norm2");
-    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
+    module_adopt((Module*)block, (Module*)block->norm1, "norm1");
+    module_adopt((Module*)block, (Module*)block->self_attn, "self_attn");
+    module_adopt((Module*)block, (Module*)block->norm2, "norm2");
+    module_adopt((Module*)block, (Module*)block->mlp, "mlp");
 
     return (Module*)block;
 }
 
 typedef struct {
     Module base;
-    LayerNorm* norm1;
+    RMSNorm* norm1;
     MultiHeadAttention* self_attn;
-    LayerNorm* norm2;
+    RMSNorm* norm2;
     MultiHeadAttention* cross_attn;
-    LayerNorm* norm3;
+    RMSNorm* norm3;
     Sequential* mlp;
     Parameter* self_rel_bias;
     int n_head;
@@ -426,26 +423,23 @@ static Module* create_t5_dec_block(int d_model, int n_head, int d_ff, int num_bu
     block->n_head      = n_head;
     block->num_buckets = num_buckets;
 
-    block->norm1     = nn_layernorm(d_model, 1e-6f, true, dtype, device);
+    block->norm1     = nn_rmsnorm(d_model, 1e-6f, dtype, device);
     block->self_attn = nn_multihead_attention(d_model, n_head, 0.0f, dtype, device);
     multihead_attention_set_flash(block->self_attn, false, true);
 
-    block->norm2      = nn_layernorm(d_model, 1e-6f, true, dtype, device);
+    block->norm2      = nn_rmsnorm(d_model, 1e-6f, dtype, device);
     block->cross_attn = nn_multihead_attention(d_model, n_head, 0.0f, dtype, device);
 
-    block->norm3 = nn_layernorm(d_model, 1e-6f, true, dtype, device);
+    block->norm3 = nn_rmsnorm(d_model, 1e-6f, dtype, device);
     block->mlp   = nn_sequential();
     sequential_add(block->mlp, (Module*)nn_linear(d_model, d_ff, dtype, device, false));
     sequential_add(block->mlp, (Module*)nn_relu(false));
     Linear* mlp_proj = nn_linear(d_ff, d_model, dtype, device, false);
     sequential_add(block->mlp, (Module*)mlp_proj);
 
-    TensorConfig tcfg = {
-        .dtype  = dtype,
-        .device = device,
-    };
-    int bias_shape[] = {n_head, num_buckets};
-    Tensor* bias_t   = tensor_zeros(bias_shape, 2, &tcfg);
+    TensorConfig tcfg = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
+    int bias_shape[]  = {n_head, num_buckets};
+    Tensor* bias_t    = tensor_zeros(bias_shape, 2, &tcfg);
     module_add_parameter((Module*)block, bias_t, "self_rel_pos_bias", true);
     block->self_rel_bias = module_get_parameter((Module*)block, "self_rel_pos_bias");
 
@@ -459,12 +453,12 @@ static Module* create_t5_dec_block(int d_model, int n_head, int d_ff, int num_bu
         module_free((Module*)block);
         return NULL;
     }
-    zoo_adopt_params((Module*)block, (Module*)block->norm1, "norm1");
-    zoo_adopt_params((Module*)block, (Module*)block->self_attn, "self_attn");
-    zoo_adopt_params((Module*)block, (Module*)block->norm2, "norm2");
-    zoo_adopt_params((Module*)block, (Module*)block->cross_attn, "cross_attn");
-    zoo_adopt_params((Module*)block, (Module*)block->norm3, "norm3");
-    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
+    module_adopt((Module*)block, (Module*)block->norm1, "norm1");
+    module_adopt((Module*)block, (Module*)block->self_attn, "self_attn");
+    module_adopt((Module*)block, (Module*)block->norm2, "norm2");
+    module_adopt((Module*)block, (Module*)block->cross_attn, "cross_attn");
+    module_adopt((Module*)block, (Module*)block->norm3, "norm3");
+    module_adopt((Module*)block, (Module*)block->mlp, "mlp");
 
     return (Module*)block;
 }
@@ -473,9 +467,9 @@ typedef struct {
     Module base;
     Embedding* shared_embed;
     ModuleList* enc_blocks;
-    LayerNorm* enc_norm;
+    RMSNorm* enc_norm;
     ModuleList* dec_blocks;
-    LayerNorm* dec_norm;
+    RMSNorm* dec_norm;
     Linear* lm_head;
     int n_enc_layer;
     int n_dec_layer;
@@ -606,14 +600,14 @@ Module* cml_zoo_t5_create(T5Config* config, DType dtype, DeviceType device) {
         module_list_append(t5->enc_blocks, create_t5_enc_block(config->d_model, config->n_head,
                                                                config->d_ff, config->num_buckets,
                                                                config->n_layer, dtype, device));
-    t5->enc_norm = nn_layernorm(config->d_model, 1e-6f, true, dtype, device);
+    t5->enc_norm = nn_rmsnorm(config->d_model, 1e-6f, dtype, device);
 
     t5->dec_blocks = nn_module_list();
     for (int i = 0; i < config->n_layer; i++)
         module_list_append(t5->dec_blocks, create_t5_dec_block(config->d_model, config->n_head,
                                                                config->d_ff, config->num_buckets,
                                                                config->n_layer, dtype, device));
-    t5->dec_norm = nn_layernorm(config->d_model, 1e-6f, true, dtype, device);
+    t5->dec_norm = nn_rmsnorm(config->d_model, 1e-6f, dtype, device);
 
     t5->lm_head = nn_linear(config->d_model, config->vocab_size, dtype, device, false);
 
@@ -623,12 +617,12 @@ Module* cml_zoo_t5_create(T5Config* config, DType dtype, DeviceType device) {
         module_free((Module*)t5);
         return NULL;
     }
-    zoo_adopt_params((Module*)t5, (Module*)t5->shared_embed, "shared");
-    zoo_adopt_params((Module*)t5, (Module*)t5->enc_blocks, "encoder");
-    zoo_adopt_params((Module*)t5, (Module*)t5->enc_norm, "encoder_norm");
-    zoo_adopt_params((Module*)t5, (Module*)t5->dec_blocks, "decoder");
-    zoo_adopt_params((Module*)t5, (Module*)t5->dec_norm, "decoder_norm");
-    zoo_adopt_params((Module*)t5, (Module*)t5->lm_head, "lm_head");
+    module_adopt((Module*)t5, (Module*)t5->shared_embed, "shared");
+    module_adopt((Module*)t5, (Module*)t5->enc_blocks, "encoder");
+    module_adopt((Module*)t5, (Module*)t5->enc_norm, "encoder_norm");
+    module_adopt((Module*)t5, (Module*)t5->dec_blocks, "decoder");
+    module_adopt((Module*)t5, (Module*)t5->dec_norm, "decoder_norm");
+    module_adopt((Module*)t5, (Module*)t5->lm_head, "lm_head");
 
     LOG_INFO("Created T5 (%d layers, %d hidden, %d heads, %d vocab)", config->n_layer,
              config->d_model, config->n_head, config->vocab_size);

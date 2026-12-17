@@ -196,14 +196,14 @@ Module* cml_zoo_unet3d_create(const CMLUNet3DConfig* config, DType dtype, Device
     char prefix[32];
     for (int i = 0; i < depth; i++) {
         snprintf(prefix, sizeof(prefix), "down.%d", i);
-        zoo_adopt_params((Module*)net, (Module*)net->enc_blocks[i], prefix);
+        module_adopt((Module*)net, (Module*)net->enc_blocks[i], prefix);
     }
-    zoo_adopt_params((Module*)net, (Module*)net->bottleneck, "bottleneck");
+    module_adopt((Module*)net, (Module*)net->bottleneck, "bottleneck");
     for (int i = depth - 1; i >= 0; i--) {
         snprintf(prefix, sizeof(prefix), "up.%d", i);
-        zoo_adopt_params((Module*)net, (Module*)net->dec_blocks[i], prefix);
+        module_adopt((Module*)net, (Module*)net->dec_blocks[i], prefix);
     }
-    zoo_adopt_params((Module*)net, (Module*)net->final_conv, "final_conv");
+    module_adopt((Module*)net, (Module*)net->final_conv, "final_conv");
 
     LOG_INFO("Created UNet3D (depth=%d, base_filters=%d, in=%d, classes=%d)", depth,
              config->base_filters, config->in_channels, config->num_classes);

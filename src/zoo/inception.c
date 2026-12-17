@@ -166,7 +166,7 @@ static Module* concat_block_finish(ConcatBlock* blk) {
     for (int i = 0; i < blk->num_branches; i++) {
         char prefix[32];
         snprintf(prefix, sizeof(prefix), "branch%d", i);
-        zoo_adopt_params((Module*)blk, blk->branches[i], prefix);
+        module_adopt((Module*)blk, blk->branches[i], prefix);
     }
     return (Module*)blk;
 }

@@ -153,9 +153,9 @@ static void add_mbconv(Sequential* model, int in_ch, int out_ch, int expand_rati
     sequential_add(block->project,
                    (Module*)nn_batchnorm2d(out_ch, 1e-5f, 0.1f, true, true, dtype, device));
 
-    zoo_adopt_params((Module*)block, (Module*)block->features, "block");
-    zoo_adopt_params((Module*)block, (Module*)block->se, "se");
-    zoo_adopt_params((Module*)block, (Module*)block->project, "project");
+    module_adopt((Module*)block, (Module*)block->features, "block");
+    module_adopt((Module*)block, (Module*)block->se, "se");
+    module_adopt((Module*)block, (Module*)block->project, "project");
 
     if (sequential_add(model, (Module*)block) != 0)
         module_free((Module*)block);

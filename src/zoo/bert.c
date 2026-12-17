@@ -177,10 +177,10 @@ static Module* create_bert_block(int hidden_size, int n_head, int intermediate_s
     zoo_scale_param(mlp_proj ? mlp_proj->weight : NULL, scale);
     zoo_scale_param(block->attn ? block->attn->W_o : NULL, scale);
 
-    zoo_adopt_params((Module*)block, (Module*)block->attn, "attention");
-    zoo_adopt_params((Module*)block, (Module*)block->attn_norm, "attention_norm");
-    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
-    zoo_adopt_params((Module*)block, (Module*)block->mlp_norm, "output_norm");
+    module_adopt((Module*)block, (Module*)block->attn, "attention");
+    module_adopt((Module*)block, (Module*)block->attn_norm, "attention_norm");
+    module_adopt((Module*)block, (Module*)block->mlp, "mlp");
+    module_adopt((Module*)block, (Module*)block->mlp_norm, "output_norm");
 
     return (Module*)block;
 }
@@ -328,12 +328,12 @@ Module* cml_zoo_bert_create(BERTConfig* config, DType dtype, DeviceType device) 
         module_free((Module*)bert);
         return NULL;
     }
-    zoo_adopt_params((Module*)bert, (Module*)bert->tok_emb, "word_embeddings");
-    zoo_adopt_params((Module*)bert, (Module*)bert->pos_emb, "position_embeddings");
-    zoo_adopt_params((Module*)bert, (Module*)bert->seg_emb, "token_type_embeddings");
-    zoo_adopt_params((Module*)bert, (Module*)bert->emb_norm, "embeddings_norm");
-    zoo_adopt_params((Module*)bert, (Module*)bert->layers, "encoder");
-    zoo_adopt_params((Module*)bert, (Module*)bert->pooler, "pooler");
+    module_adopt((Module*)bert, (Module*)bert->tok_emb, "word_embeddings");
+    module_adopt((Module*)bert, (Module*)bert->pos_emb, "position_embeddings");
+    module_adopt((Module*)bert, (Module*)bert->seg_emb, "token_type_embeddings");
+    module_adopt((Module*)bert, (Module*)bert->emb_norm, "embeddings_norm");
+    module_adopt((Module*)bert, (Module*)bert->layers, "encoder");
+    module_adopt((Module*)bert, (Module*)bert->pooler, "pooler");
 
     LOG_INFO("Created BERT (%d layers, %d hidden, %d heads, %d vocab)", config->n_layer,
              config->hidden_size, config->n_head, config->vocab_size);

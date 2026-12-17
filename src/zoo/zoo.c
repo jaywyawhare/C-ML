@@ -1142,52 +1142,12 @@ ZooPreNormBlock* zoo_prenorm_block(const char* name, int dim, int n_head, int ml
         module_free((Module*)block);
         return NULL;
     }
-    zoo_adopt_params((Module*)block, (Module*)block->norm1, "norm1");
-    zoo_adopt_params((Module*)block, (Module*)block->attn, "attn");
-    zoo_adopt_params((Module*)block, (Module*)block->norm2, "norm2");
-    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
+    module_adopt((Module*)block, (Module*)block->norm1, "norm1");
+    module_adopt((Module*)block, (Module*)block->attn, "attn");
+    module_adopt((Module*)block, (Module*)block->norm2, "norm2");
+    module_adopt((Module*)block, (Module*)block->mlp, "mlp");
 
     return block;
-}
-
-/**
- * Re-export @p child's parameters on @p parent as "<prefix>.<param>", aliasing the tensors.
- * @param parent (Module*)
- * @param child (Module*)
- * @param prefix (const char*)
- * @return (int)
- */
-int zoo_adopt_params(Module* parent, Module* child, const char* prefix) {
-    if (!parent || !child || !prefix)
-        return -1;
-
-    Parameter** params = NULL;
-    int num_params     = 0;
-    if (module_collect_parameters(child, &params, &num_params, true) != 0)
-        return -1;
-
-    int rc = 0;
-    for (int i = 0; i < num_params; i++) {
-        if (!params[i] || !params[i]->tensor)
-            continue;
-        char name[512];
-        int len = snprintf(name, sizeof(name), "%s.%s", prefix,
-                           params[i]->name ? params[i]->name : "unnamed");
-        if (len < 0 || (size_t)len >= sizeof(name)) {
-            LOG_ERROR("zoo_adopt_params: parameter name too long under '%s'", prefix);
-            rc = -1;
-            continue;
-        }
-        Tensor* pt = params[i]->tensor;
-        nn_tensor_param_alias(pt);
-        if (module_add_parameter(parent, pt, name, params[i]->requires_grad) != 0) {
-            pt->ref_count--;
-            rc = -1;
-        }
-    }
-
-    cml_free(params);
-    return rc;
 }
 
 /**

@@ -473,15 +473,15 @@ Module* cml_zoo_clip_create(CMLCLIPConfig* config, DType dtype, DeviceType devic
         module_free((Module*)clip);
         return NULL;
     }
-    zoo_adopt_params((Module*)clip, (Module*)clip->vision_patch_embed, "vision_patch_embed");
-    zoo_adopt_params((Module*)clip, (Module*)clip->vision_ln_pre, "vision_ln_pre");
-    zoo_adopt_params((Module*)clip, (Module*)clip->vision_blocks, "vision_blocks");
-    zoo_adopt_params((Module*)clip, (Module*)clip->vision_norm, "vision_norm");
-    zoo_adopt_params((Module*)clip, (Module*)clip->vision_proj, "vision_proj");
-    zoo_adopt_params((Module*)clip, (Module*)clip->text_tok_embed, "text_tok_embed");
-    zoo_adopt_params((Module*)clip, (Module*)clip->text_blocks, "text_blocks");
-    zoo_adopt_params((Module*)clip, (Module*)clip->text_norm, "text_norm");
-    zoo_adopt_params((Module*)clip, (Module*)clip->text_proj, "text_proj");
+    module_adopt((Module*)clip, (Module*)clip->vision_patch_embed, "vision_patch_embed");
+    module_adopt((Module*)clip, (Module*)clip->vision_ln_pre, "vision_ln_pre");
+    module_adopt((Module*)clip, (Module*)clip->vision_blocks, "vision_blocks");
+    module_adopt((Module*)clip, (Module*)clip->vision_norm, "vision_norm");
+    module_adopt((Module*)clip, (Module*)clip->vision_proj, "vision_proj");
+    module_adopt((Module*)clip, (Module*)clip->text_tok_embed, "text_tok_embed");
+    module_adopt((Module*)clip, (Module*)clip->text_blocks, "text_blocks");
+    module_adopt((Module*)clip, (Module*)clip->text_norm, "text_norm");
+    module_adopt((Module*)clip, (Module*)clip->text_proj, "text_proj");
 
     LOG_INFO("Created CLIP (vision: %dL/%dd/patch%d, text: %dL/%dd, embed=%d)",
              config->vision_layers, config->vision_dim, config->patch_size, config->text_layers,

@@ -104,9 +104,9 @@ static ResidualBlock* residual_block_new(const char* name, int in_channels, int 
  * @return (Module*)
  */
 static Module* residual_block_finish(ResidualBlock* block) {
-    zoo_adopt_params((Module*)block, (Module*)block->conv, "conv");
+    module_adopt((Module*)block, (Module*)block->conv, "conv");
     if (block->downsample)
-        zoo_adopt_params((Module*)block, (Module*)block->downsample, "downsample");
+        module_adopt((Module*)block, (Module*)block->downsample, "downsample");
     return (Module*)block;
 }
 

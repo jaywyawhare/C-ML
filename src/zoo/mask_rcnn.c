@@ -109,11 +109,11 @@ static Module* create_backbone(DType dtype, DeviceType device) {
         module_free((Module*)bb);
         return NULL;
     }
-    zoo_adopt_params((Module*)bb, (Module*)bb->stem, "stem");
-    zoo_adopt_params((Module*)bb, (Module*)bb->layer1, "layer1");
-    zoo_adopt_params((Module*)bb, (Module*)bb->layer2, "layer2");
-    zoo_adopt_params((Module*)bb, (Module*)bb->layer3, "layer3");
-    zoo_adopt_params((Module*)bb, (Module*)bb->layer4, "layer4");
+    module_adopt((Module*)bb, (Module*)bb->stem, "stem");
+    module_adopt((Module*)bb, (Module*)bb->layer1, "layer1");
+    module_adopt((Module*)bb, (Module*)bb->layer2, "layer2");
+    module_adopt((Module*)bb, (Module*)bb->layer3, "layer3");
+    module_adopt((Module*)bb, (Module*)bb->layer4, "layer4");
 
     return (Module*)bb;
 }
@@ -212,7 +212,7 @@ static Module* create_fpn(int fpn_ch, DType dtype, DeviceType device) {
         }
     }
     for (int i = 0; i < 8; i++)
-        zoo_adopt_params((Module*)fpn, parts[i], part_names[i]);
+        module_adopt((Module*)fpn, parts[i], part_names[i]);
 
     return (Module*)fpn;
 }
@@ -285,9 +285,9 @@ static Module* create_rpn(int fpn_ch, int num_anchors, DType dtype, DeviceType d
         module_free((Module*)rpn);
         return NULL;
     }
-    zoo_adopt_params((Module*)rpn, rpn->rpn_conv, "conv");
-    zoo_adopt_params((Module*)rpn, rpn->rpn_cls, "cls_logits");
-    zoo_adopt_params((Module*)rpn, rpn->rpn_bbox, "bbox_pred");
+    module_adopt((Module*)rpn, rpn->rpn_conv, "conv");
+    module_adopt((Module*)rpn, rpn->rpn_cls, "cls_logits");
+    module_adopt((Module*)rpn, rpn->rpn_bbox, "bbox_pred");
 
     return (Module*)rpn;
 }
@@ -376,10 +376,10 @@ static Module* create_roi_head(int fpn_ch, int roi_size, int num_classes, DType 
         module_free((Module*)head);
         return NULL;
     }
-    zoo_adopt_params((Module*)head, head->fc1, "fc6");
-    zoo_adopt_params((Module*)head, head->fc2, "fc7");
-    zoo_adopt_params((Module*)head, head->cls_score, "cls_score");
-    zoo_adopt_params((Module*)head, head->bbox_pred, "bbox_pred");
+    module_adopt((Module*)head, head->fc1, "fc6");
+    module_adopt((Module*)head, head->fc2, "fc7");
+    module_adopt((Module*)head, head->cls_score, "cls_score");
+    module_adopt((Module*)head, head->bbox_pred, "bbox_pred");
 
     return (Module*)head;
 }
@@ -464,9 +464,9 @@ static Module* create_mask_head(int fpn_ch, int num_classes, DType dtype, Device
         module_free((Module*)head);
         return NULL;
     }
-    zoo_adopt_params((Module*)head, (Module*)head->conv_layers, "mask_fcn");
-    zoo_adopt_params((Module*)head, head->deconv, "conv5_mask");
-    zoo_adopt_params((Module*)head, head->mask_pred, "mask_fcn_logits");
+    module_adopt((Module*)head, (Module*)head->conv_layers, "mask_fcn");
+    module_adopt((Module*)head, head->deconv, "conv5_mask");
+    module_adopt((Module*)head, head->mask_pred, "mask_fcn_logits");
 
     return (Module*)head;
 }
@@ -599,11 +599,11 @@ Module* cml_zoo_mask_rcnn_create(const MaskRCNNConfig* cfg, DType dtype, DeviceT
         module_free((Module*)net);
         return NULL;
     }
-    zoo_adopt_params((Module*)net, net->backbone, "backbone");
-    zoo_adopt_params((Module*)net, net->fpn, "fpn");
-    zoo_adopt_params((Module*)net, net->rpn, "rpn");
-    zoo_adopt_params((Module*)net, net->roi_head, "roi_heads");
-    zoo_adopt_params((Module*)net, net->mask_head, "mask_head");
+    module_adopt((Module*)net, net->backbone, "backbone");
+    module_adopt((Module*)net, net->fpn, "fpn");
+    module_adopt((Module*)net, net->rpn, "rpn");
+    module_adopt((Module*)net, net->roi_head, "roi_heads");
+    module_adopt((Module*)net, net->mask_head, "mask_head");
 
     LOG_INFO("Created Mask R-CNN (%d classes, %d anchors, FPN %d, ROI %dx%d, mask %dx%d)",
              c.num_classes, c.num_anchors, c.fpn_channels, c.roi_output_size, c.roi_output_size,

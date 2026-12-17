@@ -175,15 +175,6 @@ ZooPreNormBlock* zoo_prenorm_block(const char* name, int dim, int n_head, int ml
                                    float norm_eps, bool quick_gelu, DType dtype, DeviceType device);
 
 /**
- * Re-export `child`'s parameters on `parent` as "<prefix>.<param>", aliasing the tensors.
- * @param parent (Module*)
- * @param child (Module*)
- * @param prefix (const char*)
- * @return (int)
- */
-int zoo_adopt_params(Module* parent, Module* child, const char* prefix);
-
-/**
  * [1, seq] float32 CPU index tensor 0..seq-1 (offset by @p start) for position embeddings.
  * @param start (int)
  * @param seq (int)

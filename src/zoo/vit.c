@@ -230,10 +230,10 @@ Module* cml_zoo_vit_create(ViTConfig* config, DType dtype, DeviceType device) {
         module_free((Module*)vit);
         return NULL;
     }
-    zoo_adopt_params((Module*)vit, (Module*)vit->patch_embed, "patch_embed");
-    zoo_adopt_params((Module*)vit, (Module*)vit->blocks, "blocks");
-    zoo_adopt_params((Module*)vit, (Module*)vit->norm, "norm");
-    zoo_adopt_params((Module*)vit, (Module*)vit->head, "head");
+    module_adopt((Module*)vit, (Module*)vit->patch_embed, "patch_embed");
+    module_adopt((Module*)vit, (Module*)vit->blocks, "blocks");
+    module_adopt((Module*)vit, (Module*)vit->norm, "norm");
+    module_adopt((Module*)vit, (Module*)vit->head, "head");
 
     LOG_INFO("Created ViT (%d layers, %d hidden, %d heads, patch=%d)", config->n_layer,
              config->hidden_size, config->n_head, config->patch_size);

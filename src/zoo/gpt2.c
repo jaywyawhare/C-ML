@@ -158,10 +158,10 @@ static Module* create_gpt2_block(int n_embd, int n_head, int n_layer, DType dtyp
         module_free((Module*)block);
         return NULL;
     }
-    zoo_adopt_params((Module*)block, (Module*)block->ln_attn, "ln_1");
-    zoo_adopt_params((Module*)block, (Module*)block->attn, "attn");
-    zoo_adopt_params((Module*)block, (Module*)block->ln_mlp, "ln_2");
-    zoo_adopt_params((Module*)block, (Module*)block->mlp, "mlp");
+    module_adopt((Module*)block, (Module*)block->ln_attn, "ln_1");
+    module_adopt((Module*)block, (Module*)block->attn, "attn");
+    module_adopt((Module*)block, (Module*)block->ln_mlp, "ln_2");
+    module_adopt((Module*)block, (Module*)block->mlp, "mlp");
 
     return (Module*)block;
 }
@@ -290,11 +290,11 @@ Module* cml_zoo_gpt2_create(GPT2Config* config, DType dtype, DeviceType device) 
         module_free((Module*)gpt2);
         return NULL;
     }
-    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->tok_emb, "wte");
-    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->pos_emb, "wpe");
-    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->blocks, "h");
-    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->ln_f, "ln_f");
-    zoo_adopt_params((Module*)gpt2, (Module*)gpt2->lm_head, "lm_head");
+    module_adopt((Module*)gpt2, (Module*)gpt2->tok_emb, "wte");
+    module_adopt((Module*)gpt2, (Module*)gpt2->pos_emb, "wpe");
+    module_adopt((Module*)gpt2, (Module*)gpt2->blocks, "h");
+    module_adopt((Module*)gpt2, (Module*)gpt2->ln_f, "ln_f");
+    module_adopt((Module*)gpt2, (Module*)gpt2->lm_head, "lm_head");
 
     LOG_INFO("Created GPT-2 (%d layers, %d hidden, %d heads, %d vocab)", config->n_layer,
              config->n_embd, config->n_head, config->vocab_size);
