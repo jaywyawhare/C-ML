@@ -1,6 +1,8 @@
 #include "ops/ir/gpu/vulkan_backend.h"
-#include "ops/ir/gpu/spirv_codegen.h"
+#include "ops/ir/gpu/vk_shaders.h"
 #include "ops/uops.h"
+#include "ops/ir/ir.h"
+#include "cml.h"
 #include "core/logging.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,171 +10,6 @@
 #include <math.h>
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
-
-static int test_spirv_codegen_create(void) {
-    CMLSPIRVCodegen* cg = cml_spirv_codegen_create();
-    if (!cg)
-        return 0;
-    if (!cg->initialized) {
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-    if (cg->local_size_x != 256) {
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-    cml_spirv_codegen_destroy(cg);
-    return 1;
-}
-
-static int test_spirv_gen_unary_neg(void) {
-    CMLSPIRVCodegen* cg = cml_spirv_codegen_create();
-    if (!cg)
-        return 0;
-
-    size_t size     = 0;
-    uint32_t* spirv = cml_spirv_gen_unary(cg, UOP_NEG, "test_neg", &size);
-    if (!spirv) {
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-    if (size == 0) {
-        cml_free(spirv);
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-
-    if (spirv[0] != 0x07230203) {
-        cml_free(spirv);
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-
-    if (size % 4 != 0) {
-        cml_free(spirv);
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-
-    cml_free(spirv);
-    cml_spirv_codegen_destroy(cg);
-    return 1;
-}
-
-static int test_spirv_gen_unary_exp(void) {
-    CMLSPIRVCodegen* cg = cml_spirv_codegen_create();
-    if (!cg)
-        return 0;
-
-    size_t size     = 0;
-    uint32_t* spirv = cml_spirv_gen_unary(cg, UOP_EXP, "test_exp", &size);
-    if (!spirv || size == 0) {
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-    if (spirv[0] != 0x07230203) {
-        cml_free(spirv);
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-
-    cml_free(spirv);
-    cml_spirv_codegen_destroy(cg);
-    return 1;
-}
-
-static int test_spirv_gen_unary_sqrt(void) {
-    CMLSPIRVCodegen* cg = cml_spirv_codegen_create();
-    if (!cg)
-        return 0;
-
-    size_t size     = 0;
-    uint32_t* spirv = cml_spirv_gen_unary(cg, UOP_SQRT, "test_sqrt", &size);
-    if (!spirv || size == 0) {
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-    if (spirv[0] != 0x07230203) {
-        cml_free(spirv);
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-
-    cml_free(spirv);
-    cml_spirv_codegen_destroy(cg);
-    return 1;
-}
-
-static int test_spirv_gen_binary_add(void) {
-    CMLSPIRVCodegen* cg = cml_spirv_codegen_create();
-    if (!cg)
-        return 0;
-
-    size_t size     = 0;
-    uint32_t* spirv = cml_spirv_gen_binary(cg, UOP_ADD, "test_add", &size);
-    if (!spirv || size == 0) {
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-    if (spirv[0] != 0x07230203) {
-        cml_free(spirv);
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-
-    cml_free(spirv);
-    cml_spirv_codegen_destroy(cg);
-    return 1;
-}
-
-static int test_spirv_gen_binary_mul(void) {
-    CMLSPIRVCodegen* cg = cml_spirv_codegen_create();
-    if (!cg)
-        return 0;
-
-    size_t size     = 0;
-    uint32_t* spirv = cml_spirv_gen_binary(cg, UOP_MUL, "test_mul", &size);
-    if (!spirv || size == 0) {
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-    if (spirv[0] != 0x07230203) {
-        cml_free(spirv);
-        cml_spirv_codegen_destroy(cg);
-        return 0;
-    }
-
-    cml_free(spirv);
-    cml_spirv_codegen_destroy(cg);
-    return 1;
-}
-
-static int test_spirv_builder(void) {
-    SPIRVBuilder* b = spirv_builder_create();
-    if (!b)
-        return 0;
-
-    spirv_builder_emit(b, 0x07230203);
-    spirv_builder_emit(b, 0x00010300);
-    if (b->len != 2) {
-        spirv_builder_destroy(b);
-        return 0;
-    }
-
-    uint32_t id1 = spirv_builder_alloc_id(b);
-    uint32_t id2 = spirv_builder_alloc_id(b);
-    if (id1 == id2) {
-        spirv_builder_destroy(b);
-        return 0;
-    }
-    if (id2 != id1 + 1) {
-        spirv_builder_destroy(b);
-        return 0;
-    }
-
-    spirv_builder_destroy(b);
-    return 1;
-}
 
 static int test_vulkan_available(void) {
     bool avail = cml_vulkan_available();
@@ -274,18 +111,8 @@ static int test_vulkan_kernel_dispatch(void) {
         return 1;
     }
 
-    CMLSPIRVCodegen* cg = cml_spirv_codegen_create();
-    size_t spirv_size   = 0;
-    uint32_t* spirv     = cml_spirv_gen_unary(cg, UOP_NEG, "main", &spirv_size);
-    if (!spirv) {
-        cml_spirv_codegen_destroy(cg);
-        cml_vulkan_backend_free(backend);
-        return 0;
-    }
-
-    CMLVulkanKernel* kernel = cml_vulkan_kernel_create(backend, spirv, spirv_size, "main", 3);
-    cml_free(spirv);
-    cml_spirv_codegen_destroy(cg);
+    CMLVulkanKernel* kernel =
+        cml_vulkan_kernel_create(backend, VK_SPV_UNARY, VK_SPV_UNARY_SIZE, "main", 3);
 
     if (!kernel) {
         printf("(kernel creation failed) ");
@@ -298,23 +125,100 @@ static int test_vulkan_kernel_dispatch(void) {
     return 1;
 }
 
+/**
+ * Run max on the Vulkan device with NaN and signed-zero operands and compare with the CPU rule
+ * (NaN if either operand is NaN, else the larger).
+ * @return (int)
+ */
+static int test_vulkan_max_nan(void) {
+    if (!cml_vulkan_available()) {
+        printf("(skipped: no Vulkan) ");
+        return 1;
+    }
+    CMLVulkanBackend* backend = cml_vulkan_backend_create();
+    if (!backend)
+        return 0;
+    if (cml_vulkan_backend_init(backend) != 0) {
+        cml_vulkan_backend_free(backend);
+        printf("(skipped: init failed) ");
+        return 1;
+    }
+
+    float a[6] = {1.0f, NAN, 3.0f, NAN, -INFINITY, -2.0f};
+    float b[6] = {2.0f, 5.0f, NAN, NAN, 7.0f, -3.0f};
+    Tensor* ta = cml_tensor_1d(a, 6);
+    Tensor* tb = cml_tensor_1d(b, 6);
+    Tensor* r  = uop_max(ta, tb);
+    int ok = r && r->ir_node && cml_vulkan_execute_node(backend, (struct IRNode*)r->ir_node) == 0 &&
+             r->data;
+    for (int i = 0; ok && i < 6; i++) {
+        float got  = ((float*)r->data)[i];
+        bool nan_w = isnan(a[i]) || isnan(b[i]);
+        float want = a[i] > b[i] ? a[i] : b[i];
+        if (nan_w ? !isnan(got) : got != want) {
+            printf("(i=%d got=%g) ", i, (double)got);
+            ok = 0;
+        }
+    }
+    tensor_free(ta);
+    tensor_free(tb);
+    cml_reset_ir_context();
+    cml_vulkan_backend_free(backend);
+    return ok;
+}
+
+/**
+ * Two binary nodes and a unary node on one backend build each built-in pipeline once, and the
+ * reused pipeline still computes the second node correctly.
+ * @return (int)
+ */
+static int test_vulkan_pipeline_reuse(void) {
+    if (!cml_vulkan_available()) {
+        printf("(skipped: no Vulkan) ");
+        return 1;
+    }
+    CMLVulkanBackend* backend = cml_vulkan_backend_create();
+    if (!backend)
+        return 0;
+    if (cml_vulkan_backend_init(backend) != 0) {
+        cml_vulkan_backend_free(backend);
+        printf("(skipped: init failed) ");
+        return 1;
+    }
+
+    float a[5] = {1, 2, 3, 4, 5}, b[5] = {10, 20, 30, 40, 50};
+    Tensor* ta = cml_tensor_1d(a, 5);
+    Tensor* tb = cml_tensor_1d(b, 5);
+    Tensor* s  = uop_add(ta, tb);
+    Tensor* m  = uop_mul(ta, tb);
+    Tensor* n  = uop_neg(ta);
+    int ok     = s && m && n && cml_vulkan_execute_node(backend, (struct IRNode*)s->ir_node) == 0 &&
+             cml_vulkan_execute_node(backend, (struct IRNode*)m->ir_node) == 0 &&
+             cml_vulkan_execute_node(backend, (struct IRNode*)n->ir_node) == 0;
+    for (int i = 0; ok && i < 5; i++)
+        ok = ((float*)s->data)[i] == a[i] + b[i] && ((float*)m->data)[i] == a[i] * b[i] &&
+             ((float*)n->data)[i] == -a[i];
+    if (ok && backend->kernels_created != 2) {
+        printf("(%llu pipelines built) ", (unsigned long long)backend->kernels_created);
+        ok = 0;
+    }
+    tensor_free(ta);
+    tensor_free(tb);
+    cml_reset_ir_context();
+    cml_vulkan_backend_free(backend);
+    return ok;
+}
+
 int main(void) {
     printf("Vulkan/SPIR-V Backend Tests\n\n");
 
-    printf("SPIR-V Codegen:\n");
-    TEST(spirv_codegen_create);
-    TEST(spirv_gen_unary_neg);
-    TEST(spirv_gen_unary_exp);
-    TEST(spirv_gen_unary_sqrt);
-    TEST(spirv_gen_binary_add);
-    TEST(spirv_gen_binary_mul);
-    TEST(spirv_builder);
-
-    printf("\nVulkan Backend:\n");
+    printf("Vulkan Backend:\n");
     TEST(vulkan_available);
     TEST(vulkan_backend_create_free);
     TEST(vulkan_buffer_ops);
     TEST(vulkan_kernel_dispatch);
+    TEST(vulkan_max_nan);
+    TEST(vulkan_pipeline_reuse);
 
     printf("\nTests passed: %d / %d\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;

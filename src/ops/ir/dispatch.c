@@ -104,7 +104,6 @@ static CMLHCQQueue* g_hcq_queues[CML_BACKEND_COUNT] = {0};
 static int g_dispatch_live_contexts                 = 0;
 static CMLPTXCodegen* g_ptx_cg                      = NULL;
 #ifdef CML_HAS_LLVM_BACKEND
-static CMLGPUCodegen* g_gpu_cuda = NULL;
 static CMLGPUCodegen* g_gpu_rocm = NULL;
 #endif
 
@@ -278,10 +277,6 @@ static void dispatch_free_locked(CMLDispatchContext* ctx) {
         g_ptx_cg = NULL;
     }
 #ifdef CML_HAS_LLVM_BACKEND
-    if (g_gpu_cuda) {
-        cml_gpu_codegen_destroy(g_gpu_cuda);
-        g_gpu_cuda = NULL;
-    }
     if (g_gpu_rocm) {
         cml_gpu_codegen_destroy(g_gpu_rocm);
         g_gpu_rocm = NULL;
@@ -725,13 +720,10 @@ static int dispatch_execute_on_impl(CMLDispatchContext* ctx, CMLBackendType back
             LOG_DEBUG("PTX string codegen: graph execution unavailable");
         }
 #ifdef CML_HAS_LLVM_BACKEND
-        CMLGPUCodegen** cg_ptr = (backend == CML_BACKEND_CUDA) ? &g_gpu_cuda : &g_gpu_rocm;
-        if (!*cg_ptr) {
-            GPUTarget tgt = (backend == CML_BACKEND_CUDA) ? GPU_TARGET_CUDA : GPU_TARGET_ROCM;
-            *cg_ptr       = cml_gpu_codegen_create(tgt, ctx->backend_contexts[backend]);
-        }
-        if (*cg_ptr) {
-            int r = cml_gpu_execute(*cg_ptr, ir);
+        if (backend == CML_BACKEND_ROCM && !g_gpu_rocm)
+            g_gpu_rocm = cml_gpu_codegen_create(ctx->backend_contexts[CML_BACKEND_ROCM]);
+        if (backend == CML_BACKEND_ROCM && g_gpu_rocm) {
+            int r = cml_gpu_execute(g_gpu_rocm, ir);
             if (r == 0) {
                 ctx->executions_total++;
                 return 0;

@@ -572,6 +572,35 @@ char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name)
 }
 
 /**
+ * Generate the element-wise PTX kernel for an IR node's op and set *arity to its input count
+ * (unary: in, out, n; binary: a, b, out, n); NULL when the op or its params have no kernel.
+ * @param cg (CMLPTXCodegen*)
+ * @param node (const struct IRNode*)
+ * @param kernel_name (const char*)
+ * @param arity (int*)
+ * @return (char*)
+ */
+char* cml_ptx_gen_node(CMLPTXCodegen* cg, const struct IRNode* node, const char* kernel_name,
+                       int* arity) {
+    if (!node || !arity)
+        return NULL;
+    UOpType type = node->type;
+    if (ptx_is_unary_op(type)) {
+        const ClampParams* cp = (const ClampParams*)node->params;
+        if (cp && ((type == UOP_ELU && cp->min_val != 1.0f) ||
+                   (type == UOP_LEAKY_RELU && cp->min_val != 0.01f)))
+            return NULL;
+        *arity = 1;
+        return cml_ptx_gen_unary(cg, type, kernel_name);
+    }
+    if (ptx_is_binary_op(type)) {
+        *arity = 2;
+        return cml_ptx_gen_binary(cg, type, kernel_name);
+    }
+    return NULL;
+}
+
+/**
  * Generate PTX source for a kernel that fills the output with a constant value.
  * @param cg (CMLPTXCodegen*)
  * @param value (float)
@@ -746,12 +775,9 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
     if (ptx_is_unary_op(type)) {
         if (node->num_inputs < 1 || !ptx_dense_f32(node->inputs[0], out->numel))
             return -1;
-        const ClampParams* cp = (const ClampParams*)node->params;
-        if (cp && ((type == UOP_ELU && cp->min_val != 1.0f) ||
-                   (type == UOP_LEAKY_RELU && cp->min_val != 0.01f)))
-            return -1;
 
-        ptx_code = cml_ptx_gen_unary(cg, type, fn_name);
+        int arity = 0;
+        ptx_code  = cml_ptx_gen_node(cg, node, fn_name, &arity);
         if (!ptx_code)
             return -1;
 
@@ -869,11 +895,11 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
             void* args[]   = {&d_in, &d_in, &left, &out_n};
             int grid       = (int)((out_n + PTX_BLOCK_SIZE - 1) / PTX_BLOCK_SIZE);
             cml_cuda_kernel_set_launch_config(kernel, grid, 1, 1, PTX_BLOCK_SIZE, 1, 1);
-            ok = cml_cuda_launch_kernel(cuda, kernel, args, 4) == 0 &&
-                 cml_cuda_synchronize(cuda) == 0;
+            ok   = cml_cuda_launch_kernel(cuda, kernel, args, 4) == 0;
             left = out_n;
         }
-        if (ok && cml_cuda_memcpy_d2h(cuda, out->data, d_in, sizeof(float)) == 0) {
+        if (ok && cml_cuda_synchronize(cuda) == 0 &&
+            cml_cuda_memcpy_d2h(cuda, out->data, d_in, sizeof(float)) == 0) {
             if (type == UOP_MEAN)
                 *(float*)out->data /= (float)n;
             result = 0;

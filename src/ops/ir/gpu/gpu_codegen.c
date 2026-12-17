@@ -20,22 +20,7 @@
 #include <stdbool.h>
 #include "alloc/cml_allocator.h"
 
-static bool g_nvptx_initialized  = false;
 static bool g_amdgpu_initialized = false;
-
-/**
- * Register LLVM's NVPTX target/MC/asm-printer once (idempotent).
- * @return (void)
- */
-static void init_nvptx_target(void) {
-    if (g_nvptx_initialized)
-        return;
-    LLVMInitializeNVPTXTarget();
-    LLVMInitializeNVPTXTargetInfo();
-    LLVMInitializeNVPTXTargetMC();
-    LLVMInitializeNVPTXAsmPrinter();
-    g_nvptx_initialized = true;
-}
 
 /**
  * Register LLVM's AMDGPU target/MC/asm-printer once (idempotent).
@@ -52,37 +37,24 @@ static void init_amdgpu_target(void) {
 }
 
 /**
- * Create an LLVM GPU codegen for CUDA (NVPTX) or ROCm (AMDGPU), wiring the target triple,
- * CPU, and backend handle. NULL if `backend` is NULL or allocation fails.
- * @param target (GPUTarget)
- * @param backend (void*)
+ * Create an LLVM AMDGPU codegen for a ROCm backend; NULL if `rocm` is NULL or allocation fails.
+ * @param rocm (CMLROCmBackend*)
  * @return (CMLGPUCodegen*)
  */
-CMLGPUCodegen* cml_gpu_codegen_create(GPUTarget target, void* backend) {
-    if (!backend)
+CMLGPUCodegen* cml_gpu_codegen_create(CMLROCmBackend* rocm) {
+    if (!rocm)
         return NULL;
 
     CMLGPUCodegen* cg = cml_calloc(1, sizeof(CMLGPUCodegen));
     if (!cg)
         return NULL;
 
-    cg->target             = target;
+    init_amdgpu_target();
+    cg->rocm               = rocm;
     cg->default_block_size = 256;
-
-    if (target == GPU_TARGET_CUDA) {
-        init_nvptx_target();
-        cg->cuda = (CMLCUDABackend*)backend;
-        strncpy(cg->target_triple, "nvptx64-nvidia-cuda", sizeof(cg->target_triple) - 1);
-        snprintf(cg->target_cpu, sizeof(cg->target_cpu), "sm_%d%d",
-                 cg->cuda->compute_capability_major, cg->cuda->compute_capability_minor);
-        LOG_INFO("GPU codegen: CUDA target %s", cg->target_cpu);
-    } else {
-        init_amdgpu_target();
-        cg->rocm = (CMLROCmBackend*)backend;
-        strncpy(cg->target_triple, "amdgcn-amd-amdhsa", sizeof(cg->target_triple) - 1);
-        strncpy(cg->target_cpu, "gfx900", sizeof(cg->target_cpu) - 1);
-        LOG_INFO("GPU codegen: ROCm target %s", cg->target_cpu);
-    }
+    strncpy(cg->target_triple, "amdgcn-amd-amdhsa", sizeof(cg->target_triple) - 1);
+    strncpy(cg->target_cpu, "gfx900", sizeof(cg->target_cpu) - 1);
+    LOG_INFO("GPU codegen: ROCm target %s", cg->target_cpu);
 
     cg->initialized  = true;
     cg->kernel_count = 0;
@@ -96,66 +68,39 @@ CMLGPUCodegen* cml_gpu_codegen_create(GPUTarget target, void* backend) {
  */
 void cml_gpu_codegen_destroy(CMLGPUCodegen* cg) { cml_free(cg); }
 
-#define CC_PTX_KERNEL 71
 #define CC_AMDGPU_KERNEL 91
 
 /**
- * Emit the flat global thread id (blockIdx*blockDim + threadIdx) using the target's
+ * Emit the flat global thread id (workgroup id * 256 + workitem id) using the AMDGPU
  * intrinsics; returns the resulting i32 value.
  * @param bld (LLVMBuilderRef)
  * @param mod (LLVMModuleRef)
  * @param ctx (LLVMContextRef)
- * @param target (GPUTarget)
  * @return (LLVMValueRef)
  */
-static LLVMValueRef emit_global_thread_id(LLVMBuilderRef bld, LLVMModuleRef mod, LLVMContextRef ctx,
-                                          GPUTarget target) {
-    LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx);
+static LLVMValueRef emit_global_thread_id(LLVMBuilderRef bld, LLVMModuleRef mod,
+                                          LLVMContextRef ctx) {
+    LLVMTypeRef i32       = LLVMInt32TypeInContext(ctx);
+    LLVMTypeRef intr_type = LLVMFunctionType(i32, NULL, 0, 0);
 
-    if (target == GPU_TARGET_CUDA) {
-        LLVMTypeRef intr_type = LLVMFunctionType(i32, NULL, 0, 0);
+    LLVMValueRef wid_fn = LLVMGetNamedFunction(mod, "llvm.amdgcn.workitem.id.x");
+    if (!wid_fn)
+        wid_fn = LLVMAddFunction(mod, "llvm.amdgcn.workitem.id.x", intr_type);
 
-        LLVMValueRef tid_fn = LLVMGetNamedFunction(mod, "llvm.nvvm.read.ptx.sreg.tid.x");
-        if (!tid_fn)
-            tid_fn = LLVMAddFunction(mod, "llvm.nvvm.read.ptx.sreg.tid.x", intr_type);
+    LLVMValueRef gid_fn = LLVMGetNamedFunction(mod, "llvm.amdgcn.workgroup.id.x");
+    if (!gid_fn)
+        gid_fn = LLVMAddFunction(mod, "llvm.amdgcn.workgroup.id.x", intr_type);
 
-        LLVMValueRef ctaid_fn = LLVMGetNamedFunction(mod, "llvm.nvvm.read.ptx.sreg.ctaid.x");
-        if (!ctaid_fn)
-            ctaid_fn = LLVMAddFunction(mod, "llvm.nvvm.read.ptx.sreg.ctaid.x", intr_type);
+    LLVMValueRef wid  = LLVMBuildCall2(bld, intr_type, wid_fn, NULL, 0, "wid");
+    LLVMValueRef wgid = LLVMBuildCall2(bld, intr_type, gid_fn, NULL, 0, "wgid");
 
-        LLVMValueRef ntid_fn = LLVMGetNamedFunction(mod, "llvm.nvvm.read.ptx.sreg.ntid.x");
-        if (!ntid_fn)
-            ntid_fn = LLVMAddFunction(mod, "llvm.nvvm.read.ptx.sreg.ntid.x", intr_type);
-
-        LLVMValueRef tid   = LLVMBuildCall2(bld, intr_type, tid_fn, NULL, 0, "tid");
-        LLVMValueRef ctaid = LLVMBuildCall2(bld, intr_type, ctaid_fn, NULL, 0, "ctaid");
-        LLVMValueRef ntid  = LLVMBuildCall2(bld, intr_type, ntid_fn, NULL, 0, "ntid");
-
-        LLVMValueRef block_off = LLVMBuildMul(bld, ctaid, ntid, "block_off");
-        return LLVMBuildAdd(bld, block_off, tid, "gid");
-    } else {
-        LLVMTypeRef intr_type = LLVMFunctionType(i32, NULL, 0, 0);
-
-        LLVMValueRef wid_fn = LLVMGetNamedFunction(mod, "llvm.amdgcn.workitem.id.x");
-        if (!wid_fn)
-            wid_fn = LLVMAddFunction(mod, "llvm.amdgcn.workitem.id.x", intr_type);
-
-        LLVMValueRef gid_fn = LLVMGetNamedFunction(mod, "llvm.amdgcn.workgroup.id.x");
-        if (!gid_fn)
-            gid_fn = LLVMAddFunction(mod, "llvm.amdgcn.workgroup.id.x", intr_type);
-
-        LLVMValueRef wid  = LLVMBuildCall2(bld, intr_type, wid_fn, NULL, 0, "wid");
-        LLVMValueRef wgid = LLVMBuildCall2(bld, intr_type, gid_fn, NULL, 0, "wgid");
-
-        LLVMValueRef block_size = LLVMConstInt(i32, 256, 0);
-        LLVMValueRef block_off  = LLVMBuildMul(bld, wgid, block_size, "block_off");
-        return LLVMBuildAdd(bld, block_off, wid, "gid");
-    }
+    LLVMValueRef block_size = LLVMConstInt(i32, 256, 0);
+    LLVMValueRef block_off  = LLVMBuildMul(bld, wgid, block_size, "block_off");
+    return LLVMBuildAdd(bld, block_off, wid, "gid");
 }
 
 /**
- * Set the module's target triple, data layout, and kernel calling convention, and add the
- * nvvm.annotations "kernel" metadata on CUDA.
+ * Set the module's target triple, AMDGPU data layout, and kernel calling convention.
  * @param mod (LLVMModuleRef)
  * @param fn (LLVMValueRef)
  * @param cg (CMLGPUCodegen*)
@@ -163,28 +108,11 @@ static LLVMValueRef emit_global_thread_id(LLVMBuilderRef bld, LLVMModuleRef mod,
  */
 static void configure_gpu_module(LLVMModuleRef mod, LLVMValueRef fn, CMLGPUCodegen* cg) {
     LLVMSetTarget(mod, cg->target_triple);
-
-    if (cg->target == GPU_TARGET_CUDA) {
-        LLVMSetDataLayout(mod, "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-"
-                               "i64:64:64-f32:32:32-f64:64:64-v16:16:16-v32:32:32-"
-                               "v64:64:64-v128:128:128-n16:32:64");
-        LLVMSetFunctionCallConv(fn, CC_PTX_KERNEL);
-
-        LLVMContextRef ctx = LLVMGetModuleContext(mod);
-        LLVMValueRef md_vals[3];
-        md_vals[0]           = fn;
-        md_vals[1]           = LLVMMDStringInContext(ctx, "kernel", 6);
-        md_vals[2]           = LLVMConstInt(LLVMInt32TypeInContext(ctx), 1, 0);
-        LLVMValueRef md_node = LLVMMDNodeInContext(ctx, md_vals, 3);
-
-        LLVMAddNamedMetadataOperand(mod, "nvvm.annotations", md_node);
-    } else {
-        LLVMSetDataLayout(mod, "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-"
-                               "p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-"
-                               "v48:64-v96:128-v192:256-v256:256-v512:512-"
-                               "v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7");
-        LLVMSetFunctionCallConv(fn, CC_AMDGPU_KERNEL);
-    }
+    LLVMSetDataLayout(mod, "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-"
+                           "p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-"
+                           "v48:64-v96:128-v192:256-v256:256-v512:512-"
+                           "v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7");
+    LLVMSetFunctionCallConv(fn, CC_AMDGPU_KERNEL);
 }
 
 /**
@@ -237,7 +165,7 @@ static LLVMModuleRef gpu_build_binary_op(LLVMContextRef ctx, UOpType type, const
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx);
     emit_bounds_check(bld, ctx, fn, gid, n);
 
     LLVMValueRef i0 = LLVMBuildURem(bld, gid, n0, "i0");
@@ -404,7 +332,7 @@ static LLVMModuleRef gpu_build_unary_op(LLVMContextRef ctx, UOpType type, const 
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx);
     emit_bounds_check(bld, ctx, fn, gid, n);
 
     LLVMValueRef idx    = LLVMBuildURem(bld, gid, in_n, "idx");
@@ -710,7 +638,7 @@ static LLVMModuleRef gpu_build_fill_op(LLVMContextRef ctx, const char* fn_name, 
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx);
     emit_bounds_check(bld, ctx, fn, gid, n);
 
     LLVMValueRef gid_64  = LLVMBuildZExt(bld, gid, i64, "gid_64");
@@ -750,7 +678,7 @@ static LLVMModuleRef gpu_build_where_op(LLVMContextRef ctx, const char* fn_name,
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx);
     emit_bounds_check(bld, ctx, fn, gid, n);
 
     LLVMValueRef ic = LLVMBuildURem(bld, gid, cn, "ic");
@@ -804,7 +732,7 @@ static LLVMModuleRef gpu_build_reduction(LLVMContextRef ctx, UOpType type, const
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx);
     emit_bounds_check(bld, ctx, fn, gid, n);
 
     LLVMValueRef gid_64 = LLVMBuildZExt(bld, gid, i64, "gid_64");
@@ -888,7 +816,7 @@ static LLVMModuleRef gpu_build_matmul(LLVMContextRef ctx, const char* fn_name, C
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid   = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid   = emit_global_thread_id(bld, mod, ctx);
     LLVMValueRef total = LLVMBuildMul(bld, M, N, "total");
     emit_bounds_check(bld, ctx, fn, gid, total);
 
@@ -986,7 +914,7 @@ static LLVMModuleRef gpu_build_conv2d(LLVMContextRef ctx, const char* fn_name, C
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx);
 
     LLVMValueRef oc_oh    = LLVMBuildMul(bld, p_out_c, p_out_h, "oc_oh");
     LLVMValueRef oc_oh_ow = LLVMBuildMul(bld, oc_oh, p_out_w, "oc_oh_ow");
@@ -1172,7 +1100,7 @@ static LLVMModuleRef gpu_build_gather_op(LLVMContextRef ctx, const char* fn_name
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx);
     emit_bounds_check(bld, ctx, fn, gid, N);
 
     LLVMValueRef gid_64 = LLVMBuildZExt(bld, gid, i64, "gid_64");
@@ -1219,7 +1147,7 @@ static LLVMModuleRef gpu_build_permute_2d(LLVMContextRef ctx, const char* fn_nam
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid   = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid   = emit_global_thread_id(bld, mod, ctx);
     LLVMValueRef total = LLVMBuildMul(bld, rows, cols, "total");
     emit_bounds_check(bld, ctx, fn, gid, total);
 
@@ -1263,7 +1191,7 @@ static LLVMModuleRef gpu_build_expand_op(LLVMContextRef ctx, const char* fn_name
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx);
     emit_bounds_check(bld, ctx, fn, gid, out_n);
 
     LLVMValueRef idx    = LLVMBuildURem(bld, gid, in_n, "idx");
@@ -1303,7 +1231,7 @@ static LLVMModuleRef gpu_build_reshape_op(LLVMContextRef ctx, const char* fn_nam
     LLVMBuilderRef bld      = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(bld, entry);
 
-    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx, cg->target);
+    LLVMValueRef gid = emit_global_thread_id(bld, mod, ctx);
     emit_bounds_check(bld, ctx, fn, gid, n);
 
     LLVMValueRef gid_64  = LLVMBuildZExt(bld, gid, i64, "gid_64");
@@ -1318,7 +1246,7 @@ static LLVMModuleRef gpu_build_reshape_op(LLVMContextRef ctx, const char* fn_nam
 }
 
 /**
- * Verify `mod`, then emit it to a fresh buffer as PTX text (CUDA) or an HSACO object
+ * Verify `mod`, then emit it to a fresh buffer as an HSACO object
  * (ROCm); returns NULL on verification or emission failure.
  * @param cg (CMLGPUCodegen*)
  * @param mod (LLVMModuleRef)
@@ -1352,16 +1280,9 @@ static char* emit_gpu_code(CMLGPUCodegen* cg, LLVMModuleRef mod, size_t* out_siz
         return NULL;
     }
 
-    LLVMCodeGenFileType file_type;
-    if (cg->target == GPU_TARGET_CUDA) {
-        file_type = LLVMAssemblyFile;
-    } else {
-        file_type = LLVMObjectFile;
-    }
-
     LLVMMemoryBufferRef buf = NULL;
     err                     = NULL;
-    if (LLVMTargetMachineEmitToMemoryBuffer(tm, mod, file_type, &err, &buf) != 0) {
+    if (LLVMTargetMachineEmitToMemoryBuffer(tm, mod, LLVMObjectFile, &err, &buf) != 0) {
         LOG_ERROR("GPU codegen: Emission failed: %s", err ? err : "unknown");
         LLVMDisposeMessage(err);
         LLVMDisposeTargetMachine(tm);
@@ -1386,8 +1307,7 @@ static char* emit_gpu_code(CMLGPUCodegen* cg, LLVMModuleRef mod, size_t* out_siz
     LLVMDisposeMemoryBuffer(buf);
     LLVMDisposeTargetMachine(tm);
 
-    LOG_DEBUG("GPU codegen: Emitted %zu bytes of %s code", size,
-              cg->target == GPU_TARGET_CUDA ? "PTX" : "HSACO");
+    LOG_DEBUG("GPU codegen: Emitted %zu bytes of HSACO code", size);
 
     return result;
 }
@@ -1440,26 +1360,15 @@ static bool is_reduction(UOpType type) {
 static void* gpu_upload(CMLGPUCodegen* cg, float* host_data, size_t numel) {
     if (numel > SIZE_MAX / sizeof(float))
         return NULL;
-    size_t size = numel * sizeof(float);
-    if (cg->target == GPU_TARGET_CUDA) {
-        CUdeviceptr dptr = cml_cuda_malloc(cg->cuda, size);
-        if (!dptr)
-            return NULL;
-        if (cml_cuda_memcpy_h2d(cg->cuda, dptr, host_data, size) != 0) {
-            cml_cuda_free(cg->cuda, dptr);
-            return NULL;
-        }
-        return (void*)(uintptr_t)dptr;
-    } else {
-        hipDeviceptr_t dptr = cml_rocm_malloc(cg->rocm, size);
-        if (!dptr)
-            return NULL;
-        if (cml_rocm_memcpy_h2d(cg->rocm, dptr, host_data, size) != 0) {
-            cml_rocm_free(cg->rocm, dptr);
-            return NULL;
-        }
-        return dptr;
+    size_t size         = numel * sizeof(float);
+    hipDeviceptr_t dptr = cml_rocm_malloc(cg->rocm, size);
+    if (!dptr)
+        return NULL;
+    if (cml_rocm_memcpy_h2d(cg->rocm, dptr, host_data, size) != 0) {
+        cml_rocm_free(cg->rocm, dptr);
+        return NULL;
     }
+    return dptr;
 }
 
 /**
@@ -1505,11 +1414,7 @@ static void* gpu_alloc_filled(CMLGPUCodegen* cg, size_t numel, float fill_val) {
  */
 static int gpu_download(CMLGPUCodegen* cg, void* dptr, float* host_data, size_t numel) {
     size_t size = numel * sizeof(float);
-    if (cg->target == GPU_TARGET_CUDA) {
-        return cml_cuda_memcpy_d2h(cg->cuda, host_data, (CUdeviceptr)(uintptr_t)dptr, size);
-    } else {
-        return cml_rocm_memcpy_d2h(cg->rocm, host_data, dptr, size);
-    }
+    return cml_rocm_memcpy_d2h(cg->rocm, host_data, dptr, size);
 }
 
 /**
@@ -1521,11 +1426,7 @@ static int gpu_download(CMLGPUCodegen* cg, void* dptr, float* host_data, size_t 
 static void gpu_free(CMLGPUCodegen* cg, void* dptr) {
     if (!dptr)
         return;
-    if (cg->target == GPU_TARGET_CUDA) {
-        cml_cuda_free(cg->cuda, (CUdeviceptr)(uintptr_t)dptr);
-    } else {
-        cml_rocm_free(cg->rocm, dptr);
-    }
+    cml_rocm_free(cg->rocm, dptr);
 }
 
 /**
@@ -1533,13 +1434,7 @@ static void gpu_free(CMLGPUCodegen* cg, void* dptr) {
  * @param cg (CMLGPUCodegen*)
  * @return (int)
  */
-static int gpu_sync(CMLGPUCodegen* cg) {
-    if (cg->target == GPU_TARGET_CUDA) {
-        return cml_cuda_synchronize(cg->cuda);
-    } else {
-        return cml_rocm_synchronize(cg->rocm);
-    }
-}
+static int gpu_sync(CMLGPUCodegen* cg) { return cml_rocm_synchronize(cg->rocm); }
 
 /**
  * True when `t` is a dense float32 buffer whose element count fits the kernels' i32 indexing.
@@ -1666,25 +1561,16 @@ static int gpu_compile_and_launch(CMLGPUCodegen* cg, LLVMModuleRef* modp, const 
 
     int result = -1;
 
-    if (cg->target == GPU_TARGET_CUDA) {
-        CMLCUDAKernel* kernel = cml_cuda_compile_ptx(cg->cuda, code, fn_name);
-        if (kernel) {
-            cml_cuda_kernel_set_launch_config(kernel, grid_size, 1, 1, block_size, 1, 1);
-            result = cml_cuda_launch_kernel(cg->cuda, kernel, args, num_args);
-            cml_cuda_kernel_free(cg->cuda, kernel);
-        }
-    } else {
-        CMLROCmKernel* kernel = cml_rocm_compile_hsaco(cg->rocm, code, fn_name);
-        if (kernel) {
-            kernel->grid_dim[0]  = grid_size;
-            kernel->grid_dim[1]  = 1;
-            kernel->grid_dim[2]  = 1;
-            kernel->block_dim[0] = block_size;
-            kernel->block_dim[1] = 1;
-            kernel->block_dim[2] = 1;
-            result               = cml_rocm_launch_kernel(cg->rocm, kernel, args, num_args);
-            cml_rocm_kernel_free(cg->rocm, kernel);
-        }
+    CMLROCmKernel* kernel = cml_rocm_compile_hsaco(cg->rocm, code, fn_name);
+    if (kernel) {
+        kernel->grid_dim[0]  = grid_size;
+        kernel->grid_dim[1]  = 1;
+        kernel->grid_dim[2]  = 1;
+        kernel->block_dim[0] = block_size;
+        kernel->block_dim[1] = 1;
+        kernel->block_dim[2] = 1;
+        result               = cml_rocm_launch_kernel(cg->rocm, kernel, args, num_args);
+        cml_rocm_kernel_free(cg->rocm, kernel);
     }
 
     cml_free(code);

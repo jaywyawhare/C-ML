@@ -582,6 +582,12 @@ static LLVMModuleRef build_unary_op(LLVMContextRef ctx, UOpType type, const char
         result         = LLVMBuildCall2(bld, t, f, (LLVMValueRef[]){val}, 1, "r");
         break;
     }
+    case UOP_ERFC: {
+        LLVMValueRef f = extern_libm(mod, ctx, "erfc", dt);
+        LLVMTypeRef t  = LLVMFunctionType(f32, (LLVMTypeRef[]){f32}, 1, 0);
+        result         = LLVMBuildCall2(bld, t, f, (LLVMValueRef[]){val}, 1, "r");
+        break;
+    }
 
     case UOP_FLOOR:
         result = call1(bld, f32, INTR1(mod, "llvm.floor", 10, f32), val, "r");
@@ -1112,6 +1118,16 @@ static LLVMModuleRef build_reshape_op(LLVMContextRef ctx, const char* fn_name, i
     return mod;
 }
 
+/**
+ * Build C = A * B in i-k-j order so the inner loop walks rows of B and C contiguously (and
+ * vectorizes); each C element still sums its products for k = 0..K-1 in order from 0.
+ * @param ctx (LLVMContextRef)
+ * @param fn_name (const char*)
+ * @param dim_m (int64_t)
+ * @param dim_n (int64_t)
+ * @param dim_k (int64_t)
+ * @return (LLVMModuleRef)
+ */
 static LLVMModuleRef build_matmul_kernel(LLVMContextRef ctx, const char* fn_name, int64_t dim_m,
                                          int64_t dim_n, int64_t dim_k) {
     LLVMModuleRef mod  = LLVMModuleCreateWithNameInContext(fn_name, ctx);
@@ -1136,11 +1152,15 @@ static LLVMModuleRef build_matmul_kernel(LLVMContextRef ctx, const char* fn_name
 
     LLVMBasicBlockRef entry  = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
     LLVMBasicBlockRef m_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "m.hdr");
-    LLVMBasicBlockRef n_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "n.hdr");
+    LLVMBasicBlockRef z_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "z.hdr");
+    LLVMBasicBlockRef z_body = LLVMAppendBasicBlockInContext(ctx, fn, "z.body");
+    LLVMBasicBlockRef z_exit = LLVMAppendBasicBlockInContext(ctx, fn, "z.exit");
     LLVMBasicBlockRef k_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "k.hdr");
     LLVMBasicBlockRef k_body = LLVMAppendBasicBlockInContext(ctx, fn, "k.body");
-    LLVMBasicBlockRef k_exit = LLVMAppendBasicBlockInContext(ctx, fn, "k.exit");
+    LLVMBasicBlockRef n_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "n.hdr");
+    LLVMBasicBlockRef n_body = LLVMAppendBasicBlockInContext(ctx, fn, "n.body");
     LLVMBasicBlockRef n_exit = LLVMAppendBasicBlockInContext(ctx, fn, "n.exit");
+    LLVMBasicBlockRef k_exit = LLVMAppendBasicBlockInContext(ctx, fn, "k.exit");
     LLVMBasicBlockRef m_exit = LLVMAppendBasicBlockInContext(ctx, fn, "m.exit");
 
     LLVMValueRef z64 = LLVMConstInt(i64, 0, 0);
@@ -1152,50 +1172,67 @@ static LLVMModuleRef build_matmul_kernel(LLVMContextRef ctx, const char* fn_name
 
     LLVMPositionBuilderAtEnd(bld, m_hdr);
     LLVMValueRef mi = LLVMBuildPhi(bld, i64, "m");
-    LLVMBuildCondBr(bld, LLVMBuildICmp(bld, LLVMIntULT, mi, M, "mc"), n_hdr, m_exit);
+    LLVMBuildCondBr(bld, LLVMBuildICmp(bld, LLVMIntULT, mi, M, "mc"), z_hdr, m_exit);
 
-    LLVMPositionBuilderAtEnd(bld, n_hdr);
-    LLVMValueRef ni = LLVMBuildPhi(bld, i64, "n");
-    LLVMBuildCondBr(bld, LLVMBuildICmp(bld, LLVMIntULT, ni, N, "nc"), k_hdr, n_exit);
+    LLVMPositionBuilderAtEnd(bld, z_hdr);
+    LLVMValueRef zi = LLVMBuildPhi(bld, i64, "z");
+    LLVMBuildCondBr(bld, LLVMBuildICmp(bld, LLVMIntULT, zi, N, "zc"), z_body, z_exit);
+
+    LLVMPositionBuilderAtEnd(bld, z_body);
+    LLVMValueRef mNz = LLVMBuildAdd(bld, LLVMBuildMul(bld, mi, N, "mN0"), zi, "mNz");
+    LLVMBuildStore(bld, zf, LLVMBuildGEP2(bld, f32, C, &mNz, 1, "Cz"));
+    LLVMValueRef zn = LLVMBuildAdd(bld, zi, o64, "z.next");
+    LLVMBuildBr(bld, z_hdr);
+
+    LLVMPositionBuilderAtEnd(bld, z_exit);
+    LLVMBuildBr(bld, k_hdr);
 
     LLVMPositionBuilderAtEnd(bld, k_hdr);
-    LLVMValueRef ki  = LLVMBuildPhi(bld, i64, "k");
-    LLVMValueRef acc = LLVMBuildPhi(bld, f32, "acc");
+    LLVMValueRef ki = LLVMBuildPhi(bld, i64, "k");
     LLVMBuildCondBr(bld, LLVMBuildICmp(bld, LLVMIntULT, ki, K, "kc"), k_body, k_exit);
 
     LLVMPositionBuilderAtEnd(bld, k_body);
-    LLVMValueRef mK   = LLVMBuildAdd(bld, LLVMBuildMul(bld, mi, K, "mK"), ki, "mKk");
-    LLVMValueRef av   = LLVMBuildLoad2(bld, f32, LLVMBuildGEP2(bld, f32, A, &mK, 1, "Ap"), "av");
-    LLVMValueRef kN   = LLVMBuildAdd(bld, LLVMBuildMul(bld, ki, N, "kN"), ni, "kNn");
-    LLVMValueRef bv   = LLVMBuildLoad2(bld, f32, LLVMBuildGEP2(bld, f32, B, &kN, 1, "Bp"), "bv");
-    LLVMValueRef nacc = LLVMBuildFAdd(bld, acc, LLVMBuildFMul(bld, av, bv, "p"), "na");
-    LLVMValueRef kn   = LLVMBuildAdd(bld, ki, o64, "k.next");
-    LLVMBuildBr(bld, k_hdr);
+    LLVMValueRef mK = LLVMBuildAdd(bld, LLVMBuildMul(bld, mi, K, "mK"), ki, "mKk");
+    LLVMValueRef av = LLVMBuildLoad2(bld, f32, LLVMBuildGEP2(bld, f32, A, &mK, 1, "Ap"), "av");
+    LLVMBuildBr(bld, n_hdr);
 
-    LLVMPositionBuilderAtEnd(bld, k_exit);
-    LLVMValueRef mN = LLVMBuildAdd(bld, LLVMBuildMul(bld, mi, N, "mN"), ni, "mNn");
-    LLVMBuildStore(bld, acc, LLVMBuildGEP2(bld, f32, C, &mN, 1, "Cp"));
+    LLVMPositionBuilderAtEnd(bld, n_hdr);
+    LLVMValueRef ni = LLVMBuildPhi(bld, i64, "n");
+    LLVMBuildCondBr(bld, LLVMBuildICmp(bld, LLVMIntULT, ni, N, "nc"), n_body, n_exit);
+
+    LLVMPositionBuilderAtEnd(bld, n_body);
+    LLVMValueRef kN  = LLVMBuildAdd(bld, LLVMBuildMul(bld, ki, N, "kN"), ni, "kNn");
+    LLVMValueRef bv  = LLVMBuildLoad2(bld, f32, LLVMBuildGEP2(bld, f32, B, &kN, 1, "Bp"), "bv");
+    LLVMValueRef mN  = LLVMBuildAdd(bld, LLVMBuildMul(bld, mi, N, "mN"), ni, "mNn");
+    LLVMValueRef cp  = LLVMBuildGEP2(bld, f32, C, &mN, 1, "Cp");
+    LLVMValueRef acc = LLVMBuildLoad2(bld, f32, cp, "acc");
+    LLVMBuildStore(bld, LLVMBuildFAdd(bld, acc, LLVMBuildFMul(bld, av, bv, "p"), "na"), cp);
     LLVMValueRef nn = LLVMBuildAdd(bld, ni, o64, "n.next");
     LLVMBuildBr(bld, n_hdr);
 
     LLVMPositionBuilderAtEnd(bld, n_exit);
+    LLVMValueRef kn = LLVMBuildAdd(bld, ki, o64, "k.next");
+    LLVMBuildBr(bld, k_hdr);
+
+    LLVMPositionBuilderAtEnd(bld, k_exit);
     LLVMValueRef mn2 = LLVMBuildAdd(bld, mi, o64, "m.next");
     LLVMBuildBr(bld, m_hdr);
 
     LLVMPositionBuilderAtEnd(bld, m_exit);
     LLVMBuildRetVoid(bld);
 
-    LLVMValueRef kv[]      = {z64, kn};
-    LLVMBasicBlockRef kb[] = {n_hdr, k_body};
-    LLVMAddIncoming(ki, kv, kb, 2);
-    LLVMValueRef av2[] = {zf, nacc};
-    LLVMAddIncoming(acc, av2, kb, 2);
-    LLVMValueRef nv[]      = {z64, nn};
-    LLVMBasicBlockRef nb[] = {m_hdr, k_exit};
-    LLVMAddIncoming(ni, nv, nb, 2);
     LLVMValueRef mv[]      = {z64, mn2};
-    LLVMBasicBlockRef mb[] = {entry, n_exit};
+    LLVMBasicBlockRef mb[] = {entry, k_exit};
     LLVMAddIncoming(mi, mv, mb, 2);
+    LLVMValueRef zv[]      = {z64, zn};
+    LLVMBasicBlockRef zb[] = {m_hdr, z_body};
+    LLVMAddIncoming(zi, zv, zb, 2);
+    LLVMValueRef kv[]      = {z64, kn};
+    LLVMBasicBlockRef kb[] = {z_exit, n_exit};
+    LLVMAddIncoming(ki, kv, kb, 2);
+    LLVMValueRef nv[]      = {z64, nn};
+    LLVMBasicBlockRef nb[] = {k_body, n_body};
+    LLVMAddIncoming(ni, nv, nb, 2);
 
     LLVMDisposeBuilder(bld);
     return mod;
@@ -1365,6 +1402,7 @@ static bool is_unary_op(UOpType t) {
     case UOP_CEIL:
     case UOP_ROUND:
     case UOP_ERF:
+    case UOP_ERFC:
         return true;
     default:
         return false;
@@ -1603,7 +1641,7 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             return JIT_UNHANDLED;
     }
 
-    for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
+    for (int _i = 0; type != UOP_MATMUL && _i < node->num_inputs && node->inputs; _i++) {
         if (node->inputs[_i] && !cml_gpu_modulo_bcast_ok(node->inputs[_i], out))
             return JIT_UNHANDLED;
     }

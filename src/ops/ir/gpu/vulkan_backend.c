@@ -1,5 +1,4 @@
 #include "ops/ir/gpu/vulkan_backend.h"
-#include "ops/ir/gpu/spirv_codegen.h"
 #include "ops/ir/gpu/gpu_match.h"
 #include "ops/ir/ir.h"
 #include "ops/ir/internal.h"
@@ -620,6 +619,8 @@ void cml_vulkan_backend_free(CMLVulkanBackend* backend) {
     if (backend->initialized) {
         if (backend->device) {
             backend->vkDeviceWaitIdle(backend->device);
+            for (int i = 0; i < 3; i++)
+                cml_vulkan_kernel_free(backend, backend->builtin_kernels[i]);
             if (backend->command_pool)
                 backend->vkDestroyCommandPool(backend->device, backend->command_pool, NULL);
             backend->vkDestroyDevice(backend->device, NULL);
@@ -863,6 +864,7 @@ CMLVulkanKernel* cml_vulkan_kernel_create(CMLVulkanBackend* backend, const uint3
     CMLVulkanKernel* kernel = (CMLVulkanKernel*)cml_calloc(1, sizeof(CMLVulkanKernel));
     if (!kernel)
         return NULL;
+    backend->kernels_created++;
     kernel->num_buffers = num_buffers;
     kernel->name        = cml_strdup(entry_point ? entry_point : "main");
     if (!kernel->name) {
@@ -1134,6 +1136,9 @@ static int vk_classify(UOpType t, int num_inputs, int* op_code) {
         case UOP_DIV:
             *op_code = 3;
             return 1;
+        case UOP_MAX:
+            *op_code = 4;
+            return 1;
         default:
             return 0;
         }
@@ -1178,6 +1183,24 @@ static int vk_classify(UOpType t, int num_inputs, int* op_code) {
         }
     }
     return 0;
+}
+
+/**
+ * Return the cached pipeline for built-in shader `kind` (1 binary, 2 unary, 3 matmul), building it
+ * on first use; dispatch waits for completion, so its descriptor set is free for the next node.
+ * @param backend (CMLVulkanBackend*)
+ * @param kind (int)
+ * @param spv (const uint32_t*)
+ * @param spv_size (size_t)
+ * @param num_bufs (int)
+ * @return (CMLVulkanKernel*)
+ */
+static CMLVulkanKernel* vk_builtin_kernel(CMLVulkanBackend* backend, int kind, const uint32_t* spv,
+                                          size_t spv_size, int num_bufs) {
+    CMLVulkanKernel** slot = &backend->builtin_kernels[kind - 1];
+    if (!*slot)
+        *slot = cml_vulkan_kernel_create(backend, spv, spv_size, "main", num_bufs);
+    return *slot;
 }
 
 /**
@@ -1267,7 +1290,7 @@ int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node) {
         out->owns_data = true;
     }
 
-    CMLVulkanKernel* kernel = cml_vulkan_kernel_create(backend, spv, spv_size, "main", num_bufs);
+    CMLVulkanKernel* kernel = vk_builtin_kernel(backend, kind, spv, spv_size, num_bufs);
     if (!kernel)
         return -1;
 
@@ -1312,7 +1335,6 @@ done:
         cml_vulkan_buffer_free(backend, b_out);
     if (b_par)
         cml_vulkan_buffer_free(backend, b_par);
-    cml_vulkan_kernel_free(backend, kernel);
     return rc;
 }
 

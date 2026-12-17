@@ -33,37 +33,22 @@ static int test_gpu_codegen_lifecycle(void) {
     if (!ctx)
         return 0;
 
-    CMLGPUCodegen* cg = NULL;
-    if (cml_dispatch_backend_available(ctx, CML_BACKEND_CUDA)) {
-        CMLCUDABackend* cuda = (CMLCUDABackend*)ctx->backend_contexts[CML_BACKEND_CUDA];
-        if (!cuda) {
-            printf("(no CUDA backend ctx) ");
-            return 0;
-        }
-        cg = cml_gpu_codegen_create(GPU_TARGET_CUDA, cuda);
-        if (!cg)
-            return 0;
-        if (!cg->initialized || cg->target != GPU_TARGET_CUDA) {
-            cml_gpu_codegen_destroy(cg);
-            return 0;
-        }
-        printf("(CUDA sm=%s) ", cg->target_cpu);
-        cml_gpu_codegen_destroy(cg);
-    } else if (cml_dispatch_backend_available(ctx, CML_BACKEND_ROCM)) {
-        CMLROCmBackend* rocm = (CMLROCmBackend*)ctx->backend_contexts[CML_BACKEND_ROCM];
-        if (!rocm) {
-            printf("(no ROCm backend ctx) ");
-            return 0;
-        }
-        cg = cml_gpu_codegen_create(GPU_TARGET_ROCM, rocm);
-        if (!cg)
-            return 0;
-        printf("(ROCm %s) ", cg->target_cpu);
-        cml_gpu_codegen_destroy(cg);
-    } else {
-        printf("(no GPU backend initialized) ");
+    if (!cml_dispatch_backend_available(ctx, CML_BACKEND_ROCM)) {
+        printf("(no ROCm backend initialized) ");
         return 1;
     }
+    CMLROCmBackend* rocm = (CMLROCmBackend*)ctx->backend_contexts[CML_BACKEND_ROCM];
+    if (!rocm) {
+        printf("(no ROCm backend ctx) ");
+        return 0;
+    }
+    CMLGPUCodegen* cg = cml_gpu_codegen_create(rocm);
+    if (!cg || !cg->initialized) {
+        cml_gpu_codegen_destroy(cg);
+        return 0;
+    }
+    printf("(ROCm %s) ", cg->target_cpu);
+    cml_gpu_codegen_destroy(cg);
     return 1;
 #endif
 }

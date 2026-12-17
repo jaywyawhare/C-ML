@@ -77,6 +77,9 @@ typedef struct CMLVulkanBackend {
     uint32_t memory_type_device_local;
     uint32_t memory_type_host_visible;
 
+    CMLVulkanKernel* builtin_kernels[3];
+    uint64_t kernels_created;
+
     VkResult (*vkCreateInstance)(const void* pCreateInfo, const void* pAllocator,
                                  VkInstance* pInstance);
     void (*vkDestroyInstance)(VkInstance instance, const void* pAllocator);

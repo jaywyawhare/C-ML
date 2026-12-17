@@ -40,6 +40,8 @@ char* cml_ptx_gen_fill(CMLPTXCodegen* cg, float value, const char* kernel_name);
 char* cml_ptx_gen_where(CMLPTXCodegen* cg, const char* kernel_name);
 char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* kernel_name);
 char* cml_ptx_gen_matmul(CMLPTXCodegen* cg, const char* kernel_name);
+char* cml_ptx_gen_node(CMLPTXCodegen* cg, const struct IRNode* node, const char* kernel_name,
+                       int* arity);
 
 /**
  * CUDA C source compiled via NVRTC

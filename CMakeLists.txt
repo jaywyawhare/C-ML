@@ -420,7 +420,6 @@ list(APPEND OPS_SOURCES src/ops/ir/scope.c)
 
 list(APPEND OPS_SOURCES
     src/ops/ir/gpu/vulkan_backend.c
-    src/ops/ir/gpu/spirv_codegen.c
     src/ops/ir/gpu/opencl_ir_backend.c
 )
 

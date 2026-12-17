@@ -227,16 +227,6 @@ int cml_nv_gpu_wait_semaphore(CMLNVDriver* drv, uint64_t sem_va, uint32_t value)
 
 int cml_nv_execute_graph(CMLNVDriver* drv, CMLGraph_t ir);
 
-struct IRNode;
-
-/**
- * PTX text for a single node, or NULL if the op is unsupported; caller frees.
- * @param node (struct IRNode*)
- * @param sm (int)
- * @return (char*)
- */
-char* cml_nv_gen_ptx_for_node(struct IRNode* node, int sm);
-
 #ifdef __cplusplus
 }
 #endif

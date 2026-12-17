@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stddef.h>
 
 #ifdef CML_HAS_WEBGPU
 
@@ -133,6 +134,38 @@ typedef uint64_t WGPUMapModeFlags;
 #define WGPU_BUFFER_USAGE_COPY_DST 0x0008
 #define WGPU_BUFFER_USAGE_MAP_READ 0x0001
 #define WGPU_BUFFER_USAGE_UNIFORM 0x0040
+
+#define WGPU_STYPE_SHADER_MODULE_WGSL_DESCRIPTOR 0x00000006u
+
+typedef struct {
+    const void* next;
+    uint32_t sType;
+} WGPUChainedStruct;
+
+typedef struct {
+    WGPUChainedStruct chain;
+    const char* code;
+} WGPUShaderModuleWGSLDescriptor;
+
+typedef struct {
+    const WGPUChainedStruct* nextInChain;
+    const char* label;
+    size_t hintCount;
+    const void* hints;
+} WGPUShaderModuleDescriptor;
+
+typedef struct {
+    const WGPUChainedStruct* nextInChain;
+    const char* label;
+    WGPUBufferUsageFlags usage;
+    uint64_t size;
+    uint32_t mappedAtCreation;
+} WGPUBufferDescriptor;
+
+_Static_assert(offsetof(WGPUShaderModuleWGSLDescriptor, code) == 2 * sizeof(void*),
+               "WGSL descriptor code must follow the chained struct");
+_Static_assert(offsetof(WGPUShaderModuleDescriptor, hints) == 3 * sizeof(void*),
+               "shader module descriptor must carry hintCount and hints");
 
 typedef enum {
     WGPURequestAdapterStatus_Success = 0,
@@ -429,25 +462,14 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
         return NULL;
     }
 
-    struct {
-        const void* next;
-        uint32_t sType;
-        uint32_t pad;
-        const char* code;
-    } wgsl_desc;
-
+    WGPUShaderModuleWGSLDescriptor wgsl_desc;
     memset(&wgsl_desc, 0, sizeof(wgsl_desc));
-    wgsl_desc.next  = NULL;
-    wgsl_desc.sType = 5;
-    wgsl_desc.code  = wgsl_source;
+    wgsl_desc.chain.sType = WGPU_STYPE_SHADER_MODULE_WGSL_DESCRIPTOR;
+    wgsl_desc.code        = wgsl_source;
 
-    struct {
-        const void* nextInChain;
-        const char* label;
-    } shader_desc;
-
+    WGPUShaderModuleDescriptor shader_desc;
     memset(&shader_desc, 0, sizeof(shader_desc));
-    shader_desc.nextInChain = &wgsl_desc;
+    shader_desc.nextInChain = &wgsl_desc.chain;
     shader_desc.label       = entry_point;
 
     typedef WGPUShaderModule (*PFN_createShaderModule)(WGPUDevice, const void*);
@@ -713,13 +735,7 @@ void* cml_webgpu_alloc(CMLWebGPUBackend* backend, size_t size) {
         return NULL;
     }
 
-    struct {
-        const void* nextInChain;
-        const char* label;
-        WGPUBufferUsageFlags usage;
-        uint64_t size;
-        bool mappedAtCreation;
-    } desc;
+    WGPUBufferDescriptor desc;
 
     memset(&desc, 0, sizeof(desc));
     desc.label = "cml_buffer";
@@ -818,13 +834,7 @@ int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buf
         return -1;
     }
 
-    struct {
-        const void* nextInChain;
-        const char* label;
-        WGPUBufferUsageFlags usage;
-        uint64_t size;
-        bool mappedAtCreation;
-    } stg_desc;
+    WGPUBufferDescriptor stg_desc;
 
     memset(&stg_desc, 0, sizeof(stg_desc));
     stg_desc.label            = "cml_staging";
