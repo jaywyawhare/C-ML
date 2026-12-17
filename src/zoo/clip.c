@@ -286,8 +286,10 @@ Tensor* clip_encode_text(Module* module, Tensor* text) {
     if (!eot_rows)
         return NULL;
     float* rows = (float*)tensor_data_ptr(eot_rows);
-    if (!rows)
+    if (!rows) {
+        tensor_free(eot_rows);
         return NULL;
+    }
     tensor_ensure_executed(text);
     for (int b = 0; b < batch; b++) {
         int best     = 0;
@@ -305,9 +307,8 @@ Tensor* clip_encode_text(Module* module, Tensor* text) {
 
     int flat_shape[] = {batch * seq_len, clip->text_dim};
     Tensor* flat     = uop_reshape_to(x, flat_shape, 2);
-    if (!flat)
-        return NULL;
-    Tensor* pooled = uop_gather(flat, eot_rows, 0);
+    Tensor* pooled   = flat ? uop_gather(flat, eot_rows, 0) : NULL;
+    tensor_free(eot_rows);
     if (!pooled)
         return NULL;
     return module_forward((Module*)clip->text_proj, pooled);
@@ -364,14 +365,17 @@ Tensor* clip_contrastive_loss(Tensor* image_embeds, Tensor* text_embeds, float t
     if (!eye)
         return NULL;
     float* eye_data = (float*)tensor_data_ptr(eye);
-    if (!eye_data)
+    if (!eye_data) {
+        tensor_free(eye);
         return NULL;
+    }
     for (int i = 0; i < n; i++)
         for (int j = 0; j < n; j++)
             eye_data[(size_t)i * n + j] = i == j ? 1.0f : 0.0f;
     eye->is_executed = true;
 
     Tensor* diag = tensor_mul(log_sum, eye);
+    tensor_free(eye);
     if (!diag)
         return NULL;
 

@@ -222,16 +222,14 @@ static Tensor* bert_forward(Module* module, Tensor* input) {
 
     Tensor* pos_ids = zoo_position_ids(0, seq_len);
     Tensor* seg_ids = zoo_position_ids(0, seq_len);
-    if (!pos_ids || !seg_ids)
-        return NULL;
-    float* seg_data = (float*)tensor_data_ptr(seg_ids);
-    if (!seg_data)
-        return NULL;
-    for (int i = 0; i < seq_len; i++)
+    float* seg_data = seg_ids ? (float*)tensor_data_ptr(seg_ids) : NULL;
+    for (int i = 0; seg_data && i < seq_len; i++)
         seg_data[i] = 0.0f;
 
-    Tensor* pos = module_forward((Module*)bert->pos_emb, pos_ids);
-    Tensor* seg = module_forward((Module*)bert->seg_emb, seg_ids);
+    Tensor* pos = pos_ids ? module_forward((Module*)bert->pos_emb, pos_ids) : NULL;
+    Tensor* seg = seg_data ? module_forward((Module*)bert->seg_emb, seg_ids) : NULL;
+    tensor_free(pos_ids);
+    tensor_free(seg_ids);
     if (!pos || !seg)
         return NULL;
     x = tensor_add(x, pos);

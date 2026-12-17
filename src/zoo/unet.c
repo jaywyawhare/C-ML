@@ -83,6 +83,7 @@ static Tensor* unet_forward(Module* module, Tensor* input) {
 
         Tensor* cat_tensors[] = {up, skips[i]};
         x                     = tensor_concat(cat_tensors, 2, 1);
+        tensor_free(up);
         if (!x)
             return NULL;
 

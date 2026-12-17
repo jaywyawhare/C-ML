@@ -2,6 +2,7 @@
 #include "zoo/zoo.h"
 #include "nn/layers.h"
 #include "autograd/forward_ops.h"
+#include "ops/uops.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include <stdio.h>
@@ -74,6 +75,7 @@ static Tensor* gpt2_block_forward(Module* module, Tensor* input) {
         return NULL;
 
     Tensor* attn_out = multihead_attention_forward(block->attn, normed, normed, normed, mask);
+    tensor_free(mask);
     if (!attn_out)
         return NULL;
 
@@ -172,7 +174,6 @@ typedef struct {
     Embedding* pos_emb;
     ModuleList* blocks;
     LayerNorm* ln_f;
-    Linear* lm_head;
     int n_layer;
     int n_embd;
     int vocab_size;
@@ -180,7 +181,8 @@ typedef struct {
 } GPT2Model;
 
 /**
- * Forward: token + positional embeddings, transformer stack, final norm, LM head logits.
+ * Forward: token + positional embeddings, transformer stack, final norm, then logits from the LM
+ * head tied to the token embedding (as in GPT-2).
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -203,6 +205,7 @@ static Tensor* gpt2_forward(Module* module, Tensor* input) {
     if (!positions)
         return NULL;
     Tensor* pos_emb = module_forward((Module*)gpt2->pos_emb, positions);
+    tensor_free(positions);
     if (!pos_emb)
         return NULL;
     tok = tensor_add(tok, pos_emb);
@@ -224,11 +227,11 @@ static Tensor* gpt2_forward(Module* module, Tensor* input) {
     if (!x)
         return NULL;
 
-    return module_forward((Module*)gpt2->lm_head, x);
+    return uop_linear(x, gpt2->tok_emb->weight->tensor, NULL);
 }
 
 /**
- * Free the GPT-2 embeddings, block list, final norm and LM head.
+ * Free the GPT-2 embeddings, block list and final norm.
  * @param module (Module*)
  * @return (void)
  */
@@ -244,13 +247,11 @@ static void gpt2_free(Module* module) {
         module_free((Module*)gpt2->blocks);
     if (gpt2->ln_f)
         module_free((Module*)gpt2->ln_f);
-    if (gpt2->lm_head)
-        module_free((Module*)gpt2->lm_head);
     cml_free(gpt2);
 }
 
 /**
- * Build a GPT-2 language model from @p config: embeddings, N blocks, final norm and LM head.
+ * Build a GPT-2 language model from @p config: embeddings, N blocks and final norm (tied LM head).
  * @param config (GPT2Config*)
  * @param dtype (DType)
  * @param device (DeviceType)
@@ -282,10 +283,9 @@ Module* cml_zoo_gpt2_create(GPT2Config* config, DType dtype, DeviceType device) 
         module_list_append(gpt2->blocks, create_gpt2_block(config->n_embd, config->n_head,
                                                            config->n_layer, dtype, device));
 
-    gpt2->ln_f    = nn_layernorm(config->n_embd, 1e-5f, true, dtype, device);
-    gpt2->lm_head = nn_linear(config->n_embd, config->vocab_size, dtype, device, false);
+    gpt2->ln_f = nn_layernorm(config->n_embd, 1e-5f, true, dtype, device);
 
-    if (!gpt2->tok_emb || !gpt2->pos_emb || !gpt2->blocks || !gpt2->ln_f || !gpt2->lm_head ||
+    if (!gpt2->tok_emb || !gpt2->pos_emb || !gpt2->blocks || !gpt2->ln_f ||
         gpt2->blocks->num_modules != config->n_layer) {
         module_free((Module*)gpt2);
         return NULL;
@@ -294,7 +294,6 @@ Module* cml_zoo_gpt2_create(GPT2Config* config, DType dtype, DeviceType device) 
     module_adopt((Module*)gpt2, (Module*)gpt2->pos_emb, "wpe");
     module_adopt((Module*)gpt2, (Module*)gpt2->blocks, "h");
     module_adopt((Module*)gpt2, (Module*)gpt2->ln_f, "ln_f");
-    module_adopt((Module*)gpt2, (Module*)gpt2->lm_head, "lm_head");
 
     LOG_INFO("Created GPT-2 (%d layers, %d hidden, %d heads, %d vocab)", config->n_layer,
              config->n_embd, config->n_head, config->vocab_size);

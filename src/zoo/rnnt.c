@@ -28,7 +28,25 @@ CMLRNNTConfig cml_zoo_rnnt_config_default(void) {
 }
 
 /**
- * Compute first-step [frames, vocab] RNN-T logits from a blank start token.
+ * Run embedded prediction inputs [B, U, pred_dim] through the prediction LSTM+LayerNorm stack.
+ * @param net (CMLRNNT*)
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* rnnt_pred_stack(CMLRNNT* net, Tensor* x) {
+    for (int i = 0; x && i < net->num_pred_layers; i++) {
+        Tensor* out = NULL;
+        Tensor* h_n = NULL;
+        Tensor* c_n = NULL;
+        lstm_forward((LSTM*)net->pred_lstms[i], x, NULL, NULL, &out, &h_n, &c_n);
+        x = out ? module_forward(net->pred_lnorms[i], out) : NULL;
+    }
+    return x;
+}
+
+/**
+ * First-step [B, frames, vocab] RNN-T logits: the prediction network starts from a zero input
+ * (no previous label), as in the MLPerf reference.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -39,53 +57,21 @@ static Tensor* rnnt_forward(Module* module, Tensor* input) {
         return NULL;
 
     Tensor* enc = cml_rnnt_encode(module, input);
-    if (!enc || enc->ndim < 1)
+    if (!enc || enc->ndim != 3)
         return NULL;
 
-    int enc_dim = enc->shape[enc->ndim - 1];
-    if (enc_dim <= 0)
-        return NULL;
-    int enc_T            = (int)(enc->numel / (size_t)enc_dim);
-    int enc2d_shape[2]   = {enc_T, enc_dim};
-    ReshapeParams enc_rp = {enc2d_shape, 2};
-    Tensor* enc2d        = uop_reshape(enc, &enc_rp);
-    if (!enc2d)
-        return NULL;
-
-    int tok_shape[1]  = {1};
-    TensorConfig tcfg = {
-        .dtype = net->dtype, .device = net->device, .has_dtype = true, .has_device = true};
-    Tensor* blank = tensor_zeros(tok_shape, 1, &tcfg);
-    if (!blank)
-        return NULL;
-    Tensor* pred = cml_rnnt_predict(module, blank);
-    if (!pred || pred->ndim < 1)
+    int start_shape[3] = {enc->shape[0], 1, net->config.pred_dim};
+    TensorConfig tcfg  = {
+         .dtype = net->dtype, .device = net->device, .has_dtype = true, .has_device = true};
+    Tensor* start = tensor_zeros(start_shape, 3, &tcfg);
+    Tensor* pred  = start ? rnnt_pred_stack(net, start) : NULL;
+    tensor_free(start);
+    if (!pred || pred->ndim != 3)
         return NULL;
 
-    int pred_dim = pred->shape[pred->ndim - 1];
-    if (pred_dim <= 0)
-        return NULL;
-    int pred_T            = (int)(pred->numel / (size_t)pred_dim);
-    int pred2d_shape[2]   = {pred_T, pred_dim};
-    ReshapeParams pred_rp = {pred2d_shape, 2};
-    Tensor* pred2d        = uop_reshape(pred, &pred_rp);
-    if (!pred2d)
-        return NULL;
-
-    if (pred_T > 1) {
-        int starts[2] = {pred_T - 1, 0};
-        int ends[2]   = {pred_T, pred_dim};
-        pred2d        = uop_shrink(pred2d, starts, ends, 2);
-        if (!pred2d)
-            return NULL;
-    }
-    int bcast_shape[2] = {enc_T, pred_dim};
-    ExpandParams ep    = {bcast_shape, 2};
-    Tensor* pred_bcast = uop_expand(pred2d, &ep);
-    if (!pred_bcast)
-        return NULL;
-
-    return cml_rnnt_joint(module, enc2d, pred_bcast);
+    int bcast_shape[3] = {enc->shape[0], enc->shape[1], pred->shape[2]};
+    Tensor* pred_bcast = uop_expand_to(pred, bcast_shape, 3);
+    return pred_bcast ? cml_rnnt_joint(module, enc, pred_bcast) : NULL;
 }
 
 /**
@@ -177,24 +163,7 @@ Tensor* cml_rnnt_predict(Module* module, Tensor* prev_tokens) {
     if (!net || !prev_tokens)
         return NULL;
 
-    Tensor* x = module_forward(net->pred_embedding, prev_tokens);
-    if (!x)
-        return NULL;
-
-    for (int i = 0; i < net->num_pred_layers; i++) {
-        LSTM* lstm  = (LSTM*)net->pred_lstms[i];
-        Tensor* out = NULL;
-        Tensor* h_n = NULL;
-        Tensor* c_n = NULL;
-        lstm_forward(lstm, x, NULL, NULL, &out, &h_n, &c_n);
-        if (!out)
-            return NULL;
-        x = module_forward(net->pred_lnorms[i], out);
-        if (!x)
-            return NULL;
-    }
-
-    return x;
+    return rnnt_pred_stack(net, module_forward(net->pred_embedding, prev_tokens));
 }
 
 /**

@@ -89,12 +89,13 @@ static Tensor* unet3d_forward(Module* module, Tensor* input) {
         return NULL;
 
     for (int i = net->depth - 1; i >= 0; i--) {
-        x = module_forward((Module*)net->ups[i], x);
-        if (!x)
+        Tensor* up = module_forward((Module*)net->ups[i], x);
+        if (!up)
             return NULL;
 
-        Tensor* cat_tensors[] = {x, skips[i]};
+        Tensor* cat_tensors[] = {up, skips[i]};
         x                     = tensor_concat(cat_tensors, 2, 1);
+        tensor_free(up);
         if (!x)
             return NULL;
 

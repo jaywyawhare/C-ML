@@ -1033,6 +1033,7 @@ static Tensor* zoo_prenorm_block_forward(Module* module, Tensor* input) {
     }
 
     Tensor* attn_out = multihead_attention_forward(block->attn, normed, normed, normed, mask);
+    tensor_free(mask);
     if (!attn_out)
         return NULL;
 
