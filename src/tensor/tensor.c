@@ -2133,90 +2133,6 @@ Tensor* tensor_fp8e4m3fnuz(Tensor* a) { return tensor_cast(a, DTYPE_FLOAT8_E4M3_
 Tensor* tensor_fp8e5m2fnuz(Tensor* a) { return tensor_cast(a, DTYPE_FLOAT8_E5M2_FNUZ); }
 
 /**
- * Resize a 4-D [N,C,H,W] tensor to `output_size` [out_h, out_w] using nearest or
- * bilinear sampling (eager). Only 4-D input with 2-D output is supported. NULL on error.
- * @param a (Tensor*)
- * @param output_size (int*)
- * @param num_dims (int)
- * @param mode (InterpMode)
- * @return (Tensor*)
- */
-Tensor* tensor_interpolate(Tensor* a, int* output_size, int num_dims, InterpMode mode) {
-    if (!a || !output_size || num_dims < 1)
-        return NULL;
-    tensor_ensure_executed(a);
-    if (!a->data)
-        return NULL;
-
-    if (a->ndim != 4 || num_dims != 2) {
-        CML_ERR_NULL("tensor_interpolate: only 4D [N,C,H,W] with 2D output_size supported");
-    }
-
-    int N = a->shape[0], C = a->shape[1];
-    int in_h = a->shape[2], in_w = a->shape[3];
-    int out_h = output_size[0], out_w = output_size[1];
-    if (out_h <= 0 || out_w <= 0 || in_h <= 0 || in_w <= 0) {
-        CML_ERR_NULL("tensor_interpolate: spatial sizes must be positive");
-    }
-
-    int out_shape[]     = {N, C, out_h, out_w};
-    TensorConfig config = {
-        .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
-    Tensor* out = tensor_empty(out_shape, 4, &config);
-    if (!out)
-        return NULL;
-    tensor_ensure_executed(out);
-
-    for (int n = 0; n < N; n++) {
-        for (int c = 0; c < C; c++) {
-            for (int oh = 0; oh < out_h; oh++) {
-                for (int ow = 0; ow < out_w; ow++) {
-                    size_t out_idx = (size_t)n * C * out_h * out_w + (size_t)c * out_h * out_w +
-                                     (size_t)oh * out_w + ow;
-
-                    if (mode == INTERP_NEAREST) {
-                        int ih = (int)((float)oh * in_h / out_h);
-                        int iw = (int)((float)ow * in_w / out_w);
-                        if (ih >= in_h)
-                            ih = in_h - 1;
-                        if (iw >= in_w)
-                            iw = in_w - 1;
-                        size_t in_idx = (size_t)n * C * in_h * in_w + (size_t)c * in_h * in_w +
-                                        (size_t)ih * in_w + iw;
-                        tensor_set_float(out, out_idx, tensor_get_float(a, in_idx));
-                    } else {
-                        float fy =
-                            (float)oh * (float)(in_h - 1) / (float)(out_h - 1 > 0 ? out_h - 1 : 1);
-                        float fx =
-                            (float)ow * (float)(in_w - 1) / (float)(out_w - 1 > 0 ? out_w - 1 : 1);
-                        int y0 = (int)floorf(fy), x0 = (int)floorf(fx);
-                        int y1 = y0 + 1, x1 = x0 + 1;
-                        if (y0 < 0)
-                            y0 = 0;
-                        if (y1 >= in_h)
-                            y1 = in_h - 1;
-                        if (x0 < 0)
-                            x0 = 0;
-                        if (x1 >= in_w)
-                            x1 = in_w - 1;
-                        float wy = fy - (float)y0, wx = fx - (float)x0;
-                        size_t base = (size_t)n * C * in_h * in_w + (size_t)c * in_h * in_w;
-                        float v00   = tensor_get_float(a, base + (size_t)y0 * in_w + x0);
-                        float v01   = tensor_get_float(a, base + (size_t)y0 * in_w + x1);
-                        float v10   = tensor_get_float(a, base + (size_t)y1 * in_w + x0);
-                        float v11   = tensor_get_float(a, base + (size_t)y1 * in_w + x1);
-                        tensor_set_float(out, out_idx,
-                                         (1 - wy) * (1 - wx) * v00 + (1 - wy) * wx * v01 +
-                                             wy * (1 - wx) * v10 + wy * wx * v11);
-                    }
-                }
-            }
-        }
-    }
-    return out;
-}
-
-/**
  * Dot product of two equal-length 1-D tensors as sum(a*b); lazy and differentiable.
  * Returns a keepdim scalar tensor, or NULL on shape mismatch.
  * @param a (Tensor*)
@@ -5498,8 +5414,9 @@ Tensor* tensor_from_url(const char* url) {
         }
     }
 
-    char tmppath[] = "/tmp/cml_tensor_XXXXXX";
-    int fd         = mkstemp(tmppath);
+    char tmppath[512];
+    snprintf(tmppath, sizeof(tmppath), "%s/cml_tensor_XXXXXX", cml_temp_dir());
+    int fd = strchr(tmppath, '\'') ? -1 : mkstemp(tmppath);
     if (fd < 0) {
         CML_ERR_NULL("tensor_from_url: failed to create temp file");
     }

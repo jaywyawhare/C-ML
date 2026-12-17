@@ -345,16 +345,6 @@ typedef enum {
     INTERP_BILINEAR,
 } InterpMode;
 
-/**
- * 4D input: [N,C,H,W]
- * @param a (Tensor*)
- * @param output_size (int*)
- * @param num_dims (int)
- * @param mode (InterpMode)
- * @return (Tensor*)
- */
-Tensor* tensor_interpolate(Tensor* a, int* output_size, int num_dims, InterpMode mode);
-
 Tensor* tensor_dot(Tensor* a, Tensor* b);
 
 typedef enum {
