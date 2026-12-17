@@ -2617,7 +2617,7 @@ static bool onnx_tensor_is_borrowed(const CMLONNXGraph* g, const Tensor* t, Tens
 }
 
 /**
- * Free node results that are not outputs, not borrowed and share no storage with an output.
+ * Free node results that are not outputs or borrowed; an output aliasing one gets its own copy.
  * @param g (const CMLONNXGraph*)
  * @param produced (Tensor**)
  * @param n (int)
@@ -2641,8 +2641,13 @@ static void onnx_free_intermediates(const CMLONNXGraph* g, Tensor** produced, in
         const char* hi = lo ? lo + t->numel * cml_dtype_size(t->dtype) : NULL;
         for (int o = 0; !keep && o < num_outputs; o++) {
             Tensor* out = outputs[o];
-            keep        = out == t ||
-                   (lo && out && (const char*)out->data >= lo && (const char*)out->data < hi);
+            if (out == t) {
+                keep = true;
+                continue;
+            }
+            bool aliases = lo && out && (const char*)out->data >= lo && (const char*)out->data < hi;
+            bool shares  = aliases && out->storage && out->storage == t->storage;
+            keep         = aliases && !shares && tensor_make_owned_contiguous(out) != 0;
         }
         if (!keep)
             tensor_free(t);
