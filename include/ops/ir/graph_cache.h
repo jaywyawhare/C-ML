@@ -10,8 +10,8 @@ struct Tensor;
 typedef struct CMLGraph* CMLGraph_t;
 
 typedef struct CMLExecutionPlan {
-    struct IRNode** nodes;
     size_t num_nodes;
+    size_t total_bytes;
     float** buffers;
     size_t* buffer_sizes;
     /** Parallel to @a buffers: output tensors that may borrow a buffer (evict / free detaches). */
@@ -32,6 +32,7 @@ typedef struct CMLGraphCache {
     size_t num_buckets;
     size_t count;
     size_t max_entries;
+    size_t bytes;
     size_t timestamp;
     size_t hits;
     size_t misses;
@@ -39,11 +40,9 @@ typedef struct CMLGraphCache {
 
 CMLGraphCache* cml_graph_cache_create(size_t max_entries);
 void cml_graph_cache_destroy(CMLGraphCache* cache);
-uint64_t cml_graph_compute_signature(CMLGraph_t ir);
 CMLExecutionPlan* cml_graph_cache_lookup(CMLGraphCache* cache, uint64_t signature);
 int cml_graph_cache_insert(CMLGraphCache* cache, uint64_t signature, CMLExecutionPlan* plan);
 CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir);
-int cml_execute_plan(CMLExecutionPlan* plan, struct Tensor** inputs, size_t num_inputs);
 void cml_free_execution_plan(CMLExecutionPlan* plan);
 CMLGraphCache* cml_get_graph_cache(void);
 void cml_graph_cache_print_stats(CMLGraphCache* cache);
@@ -69,7 +68,5 @@ void cml_graph_cache_forget_tensor(struct Tensor* t);
  * @return (void)
  */
 void cml_plan_record_tensor(CMLExecutionPlan* plan, size_t idx, struct Tensor* t);
-
-int cml_execute_node_fast(struct IRNode* node, float* out_buf);
 
 #endif

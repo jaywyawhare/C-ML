@@ -182,24 +182,8 @@ uint64_t cml_kernel_cache_compute_hash(CMLGraph_t ir, Tensor** inputs, int num_i
         }
     }
 
-    if (ir) {
-        hash = fnv1a_hash_size(hash, ir->node_count);
-
-        struct IRNode* node = ir->head;
-        while (node) {
-            hash = fnv1a_hash_int(hash, (int)node->type);
-            hash = fnv1a_hash_int(hash, node->num_inputs);
-
-            if (node->output) {
-                hash = fnv1a_hash_int(hash, node->output->ndim);
-                for (int d = 0; d < node->output->ndim; d++) {
-                    hash = fnv1a_hash_int(hash, node->output->shape[d]);
-                }
-            }
-
-            node = node->next;
-        }
-    }
+    uint64_t g = cml_ir_graph_hash(ir);
+    hash       = fnv1a_hash_size(hash, (size_t)g);
 
     return hash;
 }

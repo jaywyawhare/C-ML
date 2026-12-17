@@ -27,23 +27,38 @@ uint64_t cml_fnv1a_bytes(uint64_t h, const void* data, size_t len) {
 }
 
 /**
- * Structural graph hash and output-slot capture, shared by the trace cache and
- * the tiny JIT: both key their caches on the same notion of "same graph".
+ * Structural graph hash shared by every graph-keyed cache: each node's op, arity, output dtype and
+ * shape, serialized params where the op has them, and its wiring (distance to each producer node,
+ * or the leaf's dtype and shape).
  * @param ir (CMLGraph_t)
  * @return (uint64_t)
  */
 uint64_t cml_ir_graph_hash(CMLGraph_t ir) {
-    if (!ir)
+    if (!ir || !ir->head)
         return 0;
 
     uint64_t hash = CML_FNV_OFFSET_BASIS;
+    unsigned char pbuf[512];
     for (struct IRNode* node = ir->head; node; node = node->next) {
-        int type_val = (int)node->type;
-        hash         = cml_fnv1a_bytes(hash, &type_val, sizeof(type_val));
+        int head[3] = {(int)node->type, node->num_inputs, (int)node->output_dtype};
+        hash        = cml_fnv1a_bytes(hash, head, sizeof(head));
         if (node->output_shape && node->output_ndim > 0)
             hash =
                 cml_fnv1a_bytes(hash, node->output_shape, sizeof(int) * (size_t)node->output_ndim);
-        hash = cml_fnv1a_bytes(hash, &node->num_inputs, sizeof(node->num_inputs));
+        size_t plen = cml_node_params_serialize(node->type, node->params, pbuf, sizeof(pbuf));
+        if (plen)
+            hash = cml_fnv1a_bytes(hash, pbuf, plen);
+        for (int i = 0; i < node->num_inputs; i++) {
+            struct IRNode* src = node->input_nodes ? node->input_nodes[i] : NULL;
+            Tensor* in         = node->inputs ? node->inputs[i] : NULL;
+            uint64_t dist      = src ? node->id - src->id : 0;
+            hash               = cml_fnv1a_bytes(hash, &dist, sizeof(dist));
+            if (!src && in) {
+                int leaf[2] = {(int)in->dtype, in->ndim};
+                hash        = cml_fnv1a_bytes(hash, leaf, sizeof(leaf));
+                hash        = cml_fnv1a_bytes(hash, in->shape, sizeof(int) * (size_t)in->ndim);
+            }
+        }
     }
     return hash;
 }

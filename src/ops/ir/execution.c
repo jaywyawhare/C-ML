@@ -6518,7 +6518,7 @@ static int cpu_execute_ir_impl(CMLGraph_t ir) {
 
     cml_ir_decompose(ir);
 
-    uint64_t sig           = cml_graph_compute_signature(ir);
+    uint64_t sig           = cml_ir_graph_hash(ir);
     CMLGraphCache* cache   = sig ? cml_get_graph_cache() : NULL;
     CMLExecutionPlan* plan = NULL;
 
@@ -6571,8 +6571,8 @@ static int cpu_execute_ir_impl(CMLGraph_t ir) {
 
     if (cache && (!plan || !plan->valid) && plan_signature_seen_before(sig)) {
         CMLExecutionPlan* new_plan = cml_create_execution_plan(ir);
-        if (new_plan)
-            cml_graph_cache_insert(cache, sig, new_plan);
+        if (new_plan && cml_graph_cache_insert(cache, sig, new_plan) != 0)
+            cml_free_execution_plan(new_plan);
     }
 
     ir->is_executed = true;

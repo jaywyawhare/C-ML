@@ -29,6 +29,8 @@ extern "C" {
     X(OPENCL_MIN_FLOPS, "OPENCL_MIN_FLOPS", 50000000,                                              \
       "Smallest graph (FLOPs) BACKEND=opencl runs on the GPU; smaller graphs stay on CPU")         \
     X(CACHELEVEL, "CACHELEVEL", 2, "Kernel cache level: 0 none, 1 memory, 2 memory+disk")          \
+    X(PLAN_CACHE_MB, "PLAN_CACHE_MB", 512,                                                         \
+      "Per-thread budget (MiB) for buffers held by cached execution plans")                        \
                                                                                                    \
     X(JIT, "JIT", 1, "JIT control: 0 off, 1 on, 2 on but graphs disabled")                         \
     X(TC, "TC", 1, "Use tensor cores when available")                                              \

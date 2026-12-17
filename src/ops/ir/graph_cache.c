@@ -1,4 +1,5 @@
 #include "ops/ir/graph_cache.h"
+#include "core/cml_flags.h"
 #include "ops/ir/ir.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/execution.h"
@@ -38,29 +39,6 @@ static uint64_t hash_combine(uint64_t h, uint64_t val) {
     h ^= val;
     h *= CML_FNV_PRIME;
     return h;
-}
-
-/**
- * Plan-cache signature over every node (type, output shape and dtype, arity), matching the
- * positional buffer assignment.
- * @param ir (CMLGraph_t)
- * @return (uint64_t)
- */
-uint64_t cml_graph_compute_signature(CMLGraph_t ir) {
-    if (!ir || !ir->head)
-        return 0;
-    uint64_t hash = CML_FNV_OFFSET_BASIS;
-    for (struct IRNode* node = ir->head; node; node = node->next) {
-        hash = hash_combine(hash, (uint64_t)node->type);
-        hash = hash_combine(hash, (uint64_t)node->num_inputs);
-        if (node->output) {
-            hash = hash_combine(hash, (uint64_t)node->output->dtype);
-            hash = hash_combine(hash, (uint64_t)node->output->ndim);
-            for (int i = 0; i < node->output->ndim; i++)
-                hash = hash_combine(hash, (uint64_t)node->output->shape[i]);
-        }
-    }
-    return hash;
 }
 
 /**
@@ -173,6 +151,7 @@ static void evict_lru_entry(CMLGraphCache* cache) {
         } else {
             cache->buckets[oldest_bucket] = oldest_entry->next;
         }
+        cache->bytes -= oldest_entry->plan ? oldest_entry->plan->total_bytes : 0;
         cml_free_execution_plan(oldest_entry->plan);
         cml_free(oldest_entry);
         cache->count--;
@@ -191,9 +170,12 @@ int cml_graph_cache_insert(CMLGraphCache* cache, uint64_t signature, CMLExecutio
     if (!cache || !plan)
         return -1;
 
-    if (cache->count >= cache->max_entries) {
+    size_t budget = (size_t)cml_flag(CML_FLAG_PLAN_CACHE_MB) << 20;
+    if (plan->total_bytes > budget)
+        return -1;
+    while (cache->count > 0 &&
+           (cache->count >= cache->max_entries || cache->bytes + plan->total_bytes > budget))
         evict_lru_entry(cache);
-    }
 
     size_t bucket = signature % cache->num_buckets;
 
@@ -207,6 +189,7 @@ int cml_graph_cache_insert(CMLGraphCache* cache, uint64_t signature, CMLExecutio
     entry->next            = cache->buckets[bucket];
     cache->buckets[bucket] = entry;
     cache->count++;
+    cache->bytes += plan->total_bytes;
 
     return 0;
 }
@@ -246,12 +229,11 @@ CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir) {
         return NULL;
     }
 
-    plan->nodes          = cml_calloc(plan->num_nodes, sizeof(struct IRNode*));
     plan->buffers        = cml_calloc(plan->num_nodes, sizeof(float*));
     plan->buffer_sizes   = cml_calloc(plan->num_nodes, sizeof(size_t));
     plan->output_tensors = cml_calloc(plan->num_nodes, sizeof(Tensor*));
 
-    if (!plan->nodes || !plan->buffers || !plan->buffer_sizes || !plan->output_tensors) {
+    if (!plan->buffers || !plan->buffer_sizes || !plan->output_tensors) {
         cml_free_execution_plan(plan);
         return NULL;
     }
@@ -259,13 +241,12 @@ CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir) {
     struct IRNode* node = ir->head;
     size_t idx          = 0;
     while (node && idx < plan->num_nodes) {
-        plan->nodes[idx] = node;
-
         if (node->output && node->output->numel > 0 && node->output->owns_data &&
             (int)node->output->dtype >= 0 && (int)node->output->dtype < 32 &&
             node->output->numel < ((size_t)1 << 40)) {
             size_t nbytes = (size_t)node->output->numel * cml_dtype_size(node->output->dtype);
             plan->buffer_sizes[idx] = nbytes;
+            plan->total_bytes += nbytes;
             cml_plan_record_tensor(plan, idx, node->output);
             plan->buffers[idx] = cml_aligned_alloc(cml_alloc_size_aligned(nbytes, 32), 32);
             if (!plan->buffers[idx]) {
@@ -278,7 +259,7 @@ CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir) {
         node = node->next;
     }
 
-    plan->signature = cml_graph_compute_signature(ir);
+    plan->signature = cml_ir_graph_hash(ir);
     plan->valid     = true;
 
     return plan;
@@ -325,393 +306,8 @@ void cml_free_execution_plan(CMLExecutionPlan* plan) {
     }
 
     cml_free(plan->output_tensors);
-    cml_free(plan->nodes);
     cml_free(plan->buffer_sizes);
     cml_free(plan);
-}
-
-/**
- * True when @p in reaches @p out's elements as in[i % numel]: same size, scalar, or a trailing-dim
- * tile.
- * @param in (const Tensor*)
- * @param out (const Tensor*)
- * @return (bool)
- */
-static bool fast_bcast_ok(const Tensor* in, const Tensor* out) {
-    if (!in || !out || in->dtype != DTYPE_FLOAT32)
-        return false;
-    if (in->numel == out->numel || in->numel == 1)
-        return true;
-    if (!in->shape || !out->shape || in->ndim <= 0 || in->ndim > out->ndim || in->numel == 0)
-        return false;
-    for (int i = 0; i < in->ndim; i++)
-        if (in->shape[i] != out->shape[out->ndim - in->ndim + i])
-            return false;
-    return true;
-}
-
-/**
- * Fast-path CPU execution of a single supported node into @p out_buf;
- * returns -1 for unhandled op types.
- * @param node (struct IRNode*)
- * @param out_buf (float*)
- * @return (int)
- */
-int cml_execute_node_fast(struct IRNode* node, float* out_buf) {
-    if (!node || !out_buf || !node->output || node->output->dtype != DTYPE_FLOAT32 ||
-        cml_ir_node_host_fused(node))
-        return -1;
-    for (int k = 0; k < node->num_inputs; k++)
-        if (!node->inputs || !node->inputs[k] || !fast_bcast_ok(node->inputs[k], node->output))
-            if (node->type != UOP_MATMUL && node->type != UOP_LINEAR && node->type != UOP_SUM &&
-                node->type != UOP_MEAN && node->type != UOP_MAX_REDUCE)
-                return -1;
-
-    float* in1   = NULL;
-    float* in2   = NULL;
-    size_t in1_n = 0, in2_n = 0;
-    size_t out_n = node->output ? node->output->numel : 0;
-
-    if (node->num_inputs >= 1 && node->inputs[0]) {
-        in1   = (float*)node->inputs[0]->data;
-        in1_n = node->inputs[0]->numel;
-    }
-    if (node->num_inputs >= 2 && node->inputs[1]) {
-        in2   = (float*)node->inputs[1]->data;
-        in2_n = node->inputs[1]->numel;
-    }
-
-    switch (node->type) {
-    case UOP_ADD:
-        if (!in1 || !in2)
-            return -1;
-        if (in1_n == in2_n && in1_n == out_n) {
-            simd_add_f32(in1, in2, out_buf, out_n);
-        } else {
-            for (size_t i = 0; i < out_n; i++) {
-                out_buf[i] = in1[in1_n == 1 ? 0 : i % in1_n] + in2[in2_n == 1 ? 0 : i % in2_n];
-            }
-        }
-        break;
-
-    case UOP_SUB:
-        if (!in1 || !in2)
-            return -1;
-        if (in1_n == in2_n && in1_n == out_n) {
-            simd_sub_f32(in1, in2, out_buf, out_n);
-        } else {
-            for (size_t i = 0; i < out_n; i++) {
-                out_buf[i] = in1[in1_n == 1 ? 0 : i % in1_n] - in2[in2_n == 1 ? 0 : i % in2_n];
-            }
-        }
-        break;
-
-    case UOP_MUL:
-        if (!in1 || !in2)
-            return -1;
-        if (in1_n == in2_n && in1_n == out_n) {
-            simd_mul_f32(in1, in2, out_buf, out_n);
-        } else {
-            for (size_t i = 0; i < out_n; i++) {
-                out_buf[i] = in1[in1_n == 1 ? 0 : i % in1_n] * in2[in2_n == 1 ? 0 : i % in2_n];
-            }
-        }
-        break;
-
-    case UOP_DIV:
-        if (!in1 || !in2)
-            return -1;
-        if (in1_n == in2_n && in1_n == out_n) {
-            simd_div_f32(in1, in2, out_buf, out_n);
-        } else {
-            for (size_t i = 0; i < out_n; i++) {
-                out_buf[i] = in1[in1_n == 1 ? 0 : i % in1_n] / in2[in2_n == 1 ? 0 : i % in2_n];
-            }
-        }
-        break;
-
-    case UOP_NEG:
-        if (!in1)
-            return -1;
-        simd_neg_f32(in1, out_buf, out_n);
-        break;
-
-    case UOP_EXP:
-        if (!in1)
-            return -1;
-        simd_exp_f32(in1, out_buf, out_n);
-        break;
-
-    case UOP_LOG:
-        if (!in1)
-            return -1;
-        simd_log_f32(in1, out_buf, out_n);
-        break;
-
-    case UOP_SQRT:
-        if (!in1)
-            return -1;
-        simd_sqrt_f32(in1, out_buf, out_n);
-        break;
-
-    case UOP_ABS:
-        if (!in1)
-            return -1;
-        simd_abs_f32(in1, out_buf, out_n);
-        break;
-
-    case UOP_SIGMOID:
-        if (!in1)
-            return -1;
-        simd_sigmoid_f32(in1, out_buf, out_n);
-        break;
-
-    case UOP_TANH:
-        if (!in1)
-            return -1;
-        simd_tanh_f32(in1, out_buf, out_n);
-        break;
-
-    case UOP_MATMUL: {
-        if (!in1 || !in2)
-            return -1;
-        Tensor* a = node->inputs[0];
-        Tensor* b = node->inputs[1];
-        if (a->ndim != 2 || b->ndim != 2 || a->dtype != DTYPE_FLOAT32 || b->dtype != DTYPE_FLOAT32)
-            return -1;
-
-        int M = a->shape[a->ndim - 2];
-        int K = a->shape[a->ndim - 1];
-        int N = b->shape[b->ndim - 1];
-        if (b->shape[0] != K || out_n != (size_t)M * (size_t)N)
-            return -1;
-
-        memset(out_buf, 0, out_n * sizeof(float));
-
-        CMLBlasContext* blas = cml_blas_get_context();
-        if (blas && blas->initialized) {
-            if (cml_blas_sgemm(blas, in1, in2, out_buf, M, N, K, 1.0f, 0.0f) == 0) {
-                break;
-            }
-        }
-
-        const int BLOCK = 32;
-        for (int i0 = 0; i0 < M; i0 += BLOCK) {
-            for (int j0 = 0; j0 < N; j0 += BLOCK) {
-                for (int k0 = 0; k0 < K; k0 += BLOCK) {
-                    int i_end = (i0 + BLOCK < M) ? i0 + BLOCK : M;
-                    int j_end = (j0 + BLOCK < N) ? j0 + BLOCK : N;
-                    int k_end = (k0 + BLOCK < K) ? k0 + BLOCK : K;
-                    for (int i = i0; i < i_end; i++) {
-                        for (int k = k0; k < k_end; k++) {
-                            float a_ik = in1[i * K + k];
-                            for (int j = j0; j < j_end; j++) {
-                                out_buf[i * N + j] += a_ik * in2[k * N + j];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        break;
-    }
-
-    case UOP_LINEAR: {
-        if (!in1 || !in2)
-            return -1;
-        Tensor* input_t  = node->inputs[0];
-        Tensor* weight_t = node->inputs[1];
-        if (!input_t || !weight_t || input_t->ndim < 2 || weight_t->ndim != 2 ||
-            input_t->dtype != DTYPE_FLOAT32 || weight_t->dtype != DTYPE_FLOAT32)
-            return -1;
-        int K = input_t->shape[input_t->ndim - 1];
-        int N = weight_t->shape[0];
-        if (K <= 0 || weight_t->shape[1] != K || out_n != (input_t->numel / (size_t)K) * N)
-            return -1;
-        if (node->num_inputs >= 3 && node->inputs[2] &&
-            (node->inputs[2]->dtype != DTYPE_FLOAT32 || node->inputs[2]->numel != (size_t)N))
-            return -1;
-        size_t total_rows    = input_t->numel / (size_t)K;
-        CMLBlasContext* blas = cml_blas_get_context();
-        if (blas && blas->initialized) {
-            cml_blas_sgemm_ex(blas, in1, in2, out_buf, (int)total_rows, N, K, 1.0f, 0.0f, false,
-                              true);
-        } else {
-            memset(out_buf, 0, out_n * sizeof(float));
-            for (size_t m = 0; m < total_rows; m++)
-                for (int n = 0; n < N; n++) {
-                    float s = 0.0f;
-                    for (int k = 0; k < K; k++)
-                        s += in1[m * (size_t)K + k] * in2[n * K + k];
-                    out_buf[m * (size_t)N + n] = s;
-                }
-        }
-        if (node->num_inputs >= 3 && node->inputs[2] && node->inputs[2]->data) {
-            float* bias = (float*)node->inputs[2]->data;
-            for (size_t m = 0; m < total_rows; m++)
-                for (int n = 0; n < N; n++)
-                    out_buf[m * (size_t)N + n] += bias[n];
-        }
-        break;
-    }
-
-    case UOP_SUM: {
-        if (!in1 || node->inputs[0]->dtype != DTYPE_FLOAT32)
-            return -1;
-        ReduceParams* params = (ReduceParams*)node->params;
-        if (params && params->num_dims > 0)
-            return -1;
-        out_buf[0] = simd_sum_float(in1, in1_n);
-        break;
-    }
-
-    case UOP_MAX: {
-        if (!in1 || !in2)
-            return -1;
-        for (size_t i = 0; i < out_n; i++) {
-            float v1   = in1[in1_n == 1 ? 0 : i % in1_n];
-            float v2   = in2[in2_n == 1 ? 0 : i % in2_n];
-            out_buf[i] = ((v1 != v1) || (v2 != v2)) ? (v1 + v2) : (v1 > v2 ? v1 : v2);
-        }
-        break;
-    }
-
-    case UOP_RESHAPE:
-    case UOP_EXPAND:
-        if (!in1 || (node->type == UOP_RESHAPE && in1_n != out_n))
-            return -1;
-        if (in1_n == out_n) {
-            memcpy(out_buf, in1, out_n * sizeof(float));
-        } else if (in1_n == 1) {
-            for (size_t i = 0; i < out_n; i++) {
-                out_buf[i] = in1[0];
-            }
-        } else {
-            for (size_t i = 0; i < out_n; i++) {
-                out_buf[i] = in1[i % in1_n];
-            }
-        }
-        break;
-
-    case UOP_CMPLT:
-        if (!in1 || !in2)
-            return -1;
-        for (size_t i = 0; i < out_n; i++) {
-            float v1   = in1[in1_n == 1 ? 0 : i % in1_n];
-            float v2   = in2[in2_n == 1 ? 0 : i % in2_n];
-            out_buf[i] = v1 < v2 ? 1.0f : 0.0f;
-        }
-        break;
-
-    case UOP_RECIP:
-        if (!in1)
-            return -1;
-        for (size_t i = 0; i < out_n; i++) {
-            out_buf[i] = 1.0f / in1[i % in1_n];
-        }
-        break;
-
-    case UOP_MEAN: {
-        if (!in1 || node->inputs[0]->dtype != DTYPE_FLOAT32)
-            return -1;
-        ReduceParams* params = (ReduceParams*)node->params;
-        if (params && params->num_dims > 0)
-            return -1;
-        if (!params || params->num_dims == 0) {
-            float sum = 0.0f;
-            for (size_t i = 0; i < in1_n; i++) {
-                sum += in1[i];
-            }
-            out_buf[0] = sum / (float)in1_n;
-        } else {
-            memset(out_buf, 0, out_n * sizeof(float));
-            for (size_t i = 0; i < in1_n; i++) {
-                out_buf[i % out_n] += in1[i];
-            }
-            float scale = (float)in1_n / (float)out_n;
-            for (size_t i = 0; i < out_n; i++) {
-                out_buf[i] /= scale;
-            }
-        }
-        break;
-    }
-
-    case UOP_MAX_REDUCE: {
-        if (!in1 || in1_n == 0 || node->inputs[0]->dtype != DTYPE_FLOAT32 || out_n != 1)
-            return -1;
-        float max_val = in1[0];
-        for (size_t i = 1; i < in1_n; i++) {
-            if (in1[i] != in1[i] || in1[i] > max_val)
-                max_val = in1[i];
-        }
-        out_buf[0] = max_val;
-        break;
-    }
-
-    case UOP_WHERE: {
-        if (node->num_inputs < 3 || !node->inputs[0] || !node->inputs[1] || !node->inputs[2])
-            return -1;
-        float* cond = (float*)node->inputs[0]->data;
-        float* a    = (float*)node->inputs[1]->data;
-        float* b    = (float*)node->inputs[2]->data;
-        if (!cond || !a || !b)
-            return -1;
-        size_t cond_n = node->inputs[0]->numel;
-        size_t a_n    = node->inputs[1]->numel;
-        size_t b_n    = node->inputs[2]->numel;
-        for (size_t i = 0; i < out_n; i++) {
-            float c    = cond[cond_n == 1 ? 0 : i % cond_n];
-            out_buf[i] = (c != 0.0f) ? a[a_n == 1 ? 0 : i % a_n] : b[b_n == 1 ? 0 : i % b_n];
-        }
-        break;
-    }
-
-    default:
-        LOG_WARNING("Unhandled op in fast path: %d", node->type);
-        return -1;
-    }
-
-    return 0;
-}
-
-/**
- * Execute every node of a cached plan into its preallocated buffers.
- * @param plan (CMLExecutionPlan*)
- * @param inputs (Tensor**)
- * @param num_inputs (size_t)
- * @return (int)
- */
-int cml_execute_plan(CMLExecutionPlan* plan, Tensor** inputs, size_t num_inputs) {
-    if (!plan || !plan->valid)
-        return -1;
-
-    (void)inputs;
-    (void)num_inputs;
-
-    for (size_t i = 0; i < plan->num_nodes; i++) {
-        struct IRNode* node = plan->nodes[i];
-        float* out_buf      = plan->buffers[i];
-        Tensor* out         = node->output;
-        if (out && plan->output_tensors[i] != out)
-            plan_detach_tensor(plan, i, plan->output_tensors[i]);
-
-        int ret = cml_execute_node_fast(node, out_buf);
-        if (ret != 0) {
-            LOG_ERROR("Failed to execute node %zu (type %d)", i, node->type);
-            return -1;
-        }
-
-        if (out) {
-            if (out->data != out_buf)
-                tensor_release_data(out);
-            out->data        = out_buf;
-            out->owns_data   = false;
-            out->is_executed = true;
-            cml_plan_record_tensor(plan, i, out);
-        }
-    }
-
-    return 0;
 }
 
 /**

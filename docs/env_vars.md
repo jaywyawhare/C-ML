@@ -29,6 +29,7 @@ word as `1`. An empty value leaves the flag at its default. `DEFAULT_FLOAT` take
 | `CHECK_OOB` | `0`/`1` | `0` | Enable out-of-bounds index checking in kernels |
 | `CHECK_NAN` | `0`/`1` | `0` | Fail the run at the first op whose float output contains NaN or Inf, naming the op and element |
 | `VALIDATE_WITH_CPU` | `0`/`1` | `0` | Force the CPU reference execution path (disables JIT) for a trustworthy baseline |
+| `PLAN_CACHE_MB` | integer | `512` | Per-thread budget (MiB) for intermediate buffers kept by cached execution plans; least recently used plans are evicted beyond it |
 | `OPENCL_MIN_FLOPS` | integer | `50000000` | Smallest graph (FLOPs) `BACKEND=opencl` runs on the GPU; smaller graphs stay on CPU |
 | `CACHELEVEL` | `0` - `2` | `2` | Kernel cache level: `<2` disables the on-disk cache |
 | `JIT` | `0` - `2` | `1` | JIT control: `0` off, `1`/`2` on |
