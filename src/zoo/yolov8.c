@@ -1,13 +1,17 @@
 #include "zoo/yolov8.h"
 #include "nn/layers.h"
+#include "nn/roi_ops.h"
 #include "ops/uops.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
 #include <stdio.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define YOLO_LAYERS 23
 #define YOLO_DETECT 22
+#define YOLO_MAX_NMS 30000
 
 typedef enum {
     YOLO_CONV,
@@ -385,6 +389,288 @@ int cml_zoo_yolov8_forward_levels(Module* model, Tensor* input, Tensor** out) {
     if (!n || !out || n->base.forward != node_forward || n->kind != YOLO_MODEL)
         return -1;
     return model_levels(n, input, out);
+}
+
+/**
+ * Free the tensors and counts of a YOLOv8Detections and zero it.
+ * @param d (YOLOv8Detections*)
+ * @return (void)
+ */
+void cml_zoo_yolov8_detections_free(YOLOv8Detections* d) {
+    if (!d)
+        return;
+    tensor_free(d->boxes);
+    tensor_free(d->scores);
+    tensor_free(d->labels);
+    tensor_free(d->image_ids);
+    tensor_free(d->decoded);
+    cml_free(d->counts);
+    memset(d, 0, sizeof(*d));
+}
+
+/**
+ * Wrap @p n floats as a caller-owned CPU tensor of the given shape (NULL if the first dim is 0).
+ * @param data (const float*)
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @return (Tensor*)
+ */
+static Tensor* host_tensor(const float* data, const int* shape, int ndim) {
+    TensorConfig tc = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    return shape[0] > 0 ? tensor_from_data(data, shape, ndim, &tc) : NULL;
+}
+
+/**
+ * Ultralytics Detect inference decode into @p y [B, 4 + nc, A]: DFL expectation over reg_max
+ * bins, dist2bbox around make_anchors centres (offset 0.5) as (cx, cy, w, h) times the stride,
+ * class sigmoid.
+ * @param lv (const float* const*)
+ * @param hs (const int*)
+ * @param ws (const int*)
+ * @param B (int)
+ * @param nc (int)
+ * @param A (int)
+ * @param y (float*)
+ * @return (void)
+ */
+static void yolo_decode_levels(const float* const* lv, const int* hs, const int* ws, int B, int nc,
+                               int A, float* y) {
+    int no = 4 * YOLOV8_REG_MAX + nc;
+    for (int b = 0; b < B; b++) {
+        float* yb = y + (size_t)b * (4 + nc) * A;
+        int base  = 0;
+        for (int l = 0; l < 3; l++) {
+            int hw         = hs[l] * ws[l];
+            float stride   = (float)(8 << l);
+            const float* x = lv[l] + (size_t)b * no * hw;
+            for (int p = 0; p < hw; p++) {
+                float dist[4];
+                for (int s = 0; s < 4; s++) {
+                    const float* bins = x + (size_t)s * YOLOV8_REG_MAX * hw + p;
+                    float mx          = bins[0];
+                    for (int k = 1; k < YOLOV8_REG_MAX; k++)
+                        mx = fmaxf(mx, bins[(size_t)k * hw]);
+                    float sum = 0.0f, acc = 0.0f;
+                    for (int k = 0; k < YOLOV8_REG_MAX; k++) {
+                        float e = expf(bins[(size_t)k * hw] - mx);
+                        sum += e;
+                        acc += e * (float)k;
+                    }
+                    dist[s] = acc / sum;
+                }
+                float ax = (float)(p % ws[l]) + 0.5f, ay = (float)(p / ws[l]) + 0.5f;
+                float x1 = ax - dist[0], y1 = ay - dist[1], x2 = ax + dist[2], y2 = ay + dist[3];
+                int a                 = base + p;
+                yb[a]                 = (x1 + x2) / 2.0f * stride;
+                yb[(size_t)A + a]     = (y1 + y2) / 2.0f * stride;
+                yb[(size_t)2 * A + a] = (x2 - x1) * stride;
+                yb[(size_t)3 * A + a] = (y2 - y1) * stride;
+                for (int c = 0; c < nc; c++) {
+                    float v                     = x[(size_t)(4 * YOLOV8_REG_MAX + c) * hw + p];
+                    yb[(size_t)(4 + c) * A + a] = 1.0f / (1.0f + expf(-v));
+                }
+            }
+            base += hw;
+        }
+    }
+}
+
+typedef struct {
+    float score;
+    int index;
+} YoloRanked;
+
+/**
+ * qsort order: decreasing score, then increasing index.
+ * @param a (const void*)
+ * @param b (const void*)
+ * @return (int)
+ */
+static int yolo_rank_desc(const void* a, const void* b) {
+    const YoloRanked* x = a;
+    const YoloRanked* y = b;
+    if (x->score != y->score)
+        return x->score > y->score ? -1 : 1;
+    return (x->index > y->index) - (x->index < y->index);
+}
+
+/**
+ * Ultralytics non_max_suppression for one image of decoded @p yb [4 + nc, A]: best class per
+ * anchor, conf > @p conf, top YOLO_MAX_NMS by score, class-aware NMS at @p iou, first @p max_det.
+ * Appends (x1, y1, x2, y2), score and label rows; returns the count or -1.
+ * @param yb (const float*)
+ * @param nc (int)
+ * @param A (int)
+ * @param conf (float)
+ * @param iou (float)
+ * @param max_det (int)
+ * @param boxes (float*)
+ * @param scores (float*)
+ * @param labels (float*)
+ * @return (int)
+ */
+static int yolo_nms_image(const float* yb, int nc, int A, float conf, float iou, int max_det,
+                          float* boxes, float* scores, float* labels) {
+    YoloRanked* cand = cml_malloc((size_t)A * sizeof(YoloRanked));
+    int* cls         = cml_malloc((size_t)A * sizeof(int));
+    if (!cand || !cls) {
+        cml_free(cand);
+        cml_free(cls);
+        return -1;
+    }
+    int n = 0;
+    for (int a = 0; a < A; a++) {
+        int best = 0;
+        for (int c = 1; c < nc; c++)
+            if (yb[(size_t)(4 + c) * A + a] > yb[(size_t)(4 + best) * A + a])
+                best = c;
+        float s = yb[(size_t)(4 + best) * A + a];
+        if (s > conf) {
+            cls[a]    = best;
+            cand[n++] = (YoloRanked){s, a};
+        }
+    }
+    qsort(cand, (size_t)n, sizeof(YoloRanked), yolo_rank_desc);
+    if (n > YOLO_MAX_NMS)
+        n = YOLO_MAX_NMS;
+    float* cb = cml_malloc((size_t)(n > 0 ? n : 1) * 4 * sizeof(float));
+    float* cs = cml_malloc((size_t)(n > 0 ? n : 1) * sizeof(float));
+    int* cc   = cml_malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    int* keep = cml_malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    int kept  = cb && cs && cc && keep ? 0 : -1;
+    for (int i = 0; kept == 0 && i < n; i++) {
+        int a   = cand[i].index;
+        float w = yb[(size_t)2 * A + a], h = yb[(size_t)3 * A + a];
+        cb[i * 4 + 0] = yb[a] - w / 2.0f;
+        cb[i * 4 + 1] = yb[(size_t)A + a] - h / 2.0f;
+        cb[i * 4 + 2] = yb[a] + w / 2.0f;
+        cb[i * 4 + 3] = yb[(size_t)A + a] + h / 2.0f;
+        cs[i]         = cand[i].score;
+        cc[i]         = cls[a];
+    }
+    if (kept == 0)
+        kept = cml_nms(cb, cs, cc, n, iou, keep);
+    if (kept > max_det)
+        kept = max_det;
+    for (int i = 0; i < kept; i++) {
+        memcpy(boxes + (size_t)i * 4, cb + (size_t)keep[i] * 4, 4 * sizeof(float));
+        scores[i] = cs[keep[i]];
+        labels[i] = (float)cc[keep[i]];
+    }
+    cml_free(cand);
+    cml_free(cls);
+    cml_free(cb);
+    cml_free(cs);
+    cml_free(cc);
+    cml_free(keep);
+    return kept;
+}
+
+/**
+ * Decode raw per-scale Detect outputs into detections (see yolov8.h).
+ * @param levels (Tensor**)
+ * @param conf (float)
+ * @param iou (float)
+ * @param max_det (int)
+ * @param out (YOLOv8Detections*)
+ * @return (int)
+ */
+int cml_zoo_yolov8_decode(Tensor** levels, float conf, float iou, int max_det,
+                          YOLOv8Detections* out) {
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    if (!levels || max_det <= 0)
+        return -1;
+    int hs[3], ws[3], B = 0, no = 0, A = 0;
+    const float* lv[3];
+    for (int l = 0; l < 3; l++) {
+        Tensor* t = levels[l];
+        if (!t || t->ndim != 4 || t->dtype != DTYPE_FLOAT32 ||
+            (l > 0 && (t->shape[0] != B || t->shape[1] != no || t->shape[2] * 2 != hs[l - 1] ||
+                       t->shape[3] * 2 != ws[l - 1])))
+            return -1;
+        B     = t->shape[0];
+        no    = t->shape[1];
+        hs[l] = t->shape[2];
+        ws[l] = t->shape[3];
+        A += hs[l] * ws[l];
+        if (tensor_ensure_executed(t) != 0 || !(lv[l] = (const float*)tensor_data_ptr(t)))
+            return -1;
+    }
+    int nc = no - 4 * YOLOV8_REG_MAX;
+    if (nc <= 0 || B <= 0)
+        return -1;
+    int dshape[3] = {B, 4 + nc, A};
+    out->batch    = B;
+    out->decoded  = tensor_create(DTYPE_FLOAT32, DEVICE_CPU, 3, dshape, false);
+    float* y      = out->decoded ? (float*)tensor_data_ptr(out->decoded) : NULL;
+    out->counts   = cml_calloc((size_t)B, sizeof(int));
+    int cap       = B * (max_det < A ? max_det : A);
+    float* boxes  = cml_malloc((size_t)cap * 4 * sizeof(float));
+    float* scores = cml_malloc((size_t)cap * sizeof(float));
+    float* labels = cml_malloc((size_t)cap * sizeof(float));
+    float* ids    = cml_malloc((size_t)cap * sizeof(float));
+    int rc        = y && out->counts && boxes && scores && labels && ids ? 0 : -1;
+    if (rc == 0)
+        yolo_decode_levels(lv, hs, ws, B, nc, A, y);
+    int N = 0;
+    for (int b = 0; rc == 0 && b < B; b++) {
+        int k = yolo_nms_image(y + (size_t)b * (4 + nc) * A, nc, A, conf, iou, max_det,
+                               boxes + (size_t)N * 4, scores + N, labels + N);
+        if (k < 0) {
+            rc = -1;
+            break;
+        }
+        for (int i = 0; i < k; i++)
+            ids[N + i] = (float)b;
+        out->counts[b] = k;
+        N += k;
+    }
+    if (rc == 0 && N > 0) {
+        int s4[2] = {N, 4}, s1[1] = {N};
+        out->boxes     = host_tensor(boxes, s4, 2);
+        out->scores    = host_tensor(scores, s1, 1);
+        out->labels    = host_tensor(labels, s1, 1);
+        out->image_ids = host_tensor(ids, s1, 1);
+        rc             = out->boxes && out->scores && out->labels && out->image_ids ? 0 : -1;
+    }
+    out->num_detections = N;
+    cml_free(boxes);
+    cml_free(scores);
+    cml_free(labels);
+    cml_free(ids);
+    if (rc != 0)
+        cml_zoo_yolov8_detections_free(out);
+    return rc;
+}
+
+/**
+ * Forward a cml_zoo_yolov8* model and decode its detections (see yolov8.h).
+ * @param model (Module*)
+ * @param images (Tensor*)
+ * @param conf (float)
+ * @param iou (float)
+ * @param max_det (int)
+ * @param out (YOLOv8Detections*)
+ * @return (int)
+ */
+int cml_zoo_yolov8_detect(Module* model, Tensor* images, float conf, float iou, int max_det,
+                          YOLOv8Detections* out) {
+    Tensor* lv[3];
+    if (out)
+        memset(out, 0, sizeof(*out));
+    if (cml_zoo_yolov8_forward_levels(model, images, lv) != 0)
+        return -1;
+    for (int i = 0; i < 3; i++) {
+        lv[i]->ref_count++;
+        tensor_pin(lv[i]);
+    }
+    int rc = cml_zoo_yolov8_decode(lv, conf, iou, max_det, out);
+    for (int i = 0; i < 3; i++)
+        tensor_release(lv[i]);
+    return rc;
 }
 
 /**
