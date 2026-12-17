@@ -38,10 +38,9 @@ word as `1`. An empty value leaves the flag at its default. `DEFAULT_FLOAT` take
 | `TRANSCENDENTAL` | `0` - `2` | `1` | Transcendental ops: `2` uses a fast polynomial `exp` on the CPU reference path; `0`/`1` keep libm |
 | `NOLOCALS` | `0`/`1` | `0` | Disable use of local/shared memory in kernels |
 | `SPLIT_REDUCEOP` | `0`/`1` | `1` | Split large reduce ops for parallelism |
-| `IGNORE_BEAM_CACHE` | `0`/`1` | `0` | Ignore the on-disk BEAM search cache |
 | `FUSE_OPTIM` | `0`/`1` | `0` | Request fusing the optimizer update into the backward graph (recognized; graph-level fusion is a follow-up) |
 | `MAX_BUFFER_SIZE` | bytes | `0` | Cap single buffer allocation size (`0` = unlimited) |
-| `BEAM` | `#` | `0` | Number of beams in kernel beam search (`0` = disabled) |
+| `BEAM` | `#` | `0` | OpenCL GEMM autotuner width (`0` = disabled); see [BEAM Search](beam_search.md) |
 | `DISABLE_FUSION` | `0`/`1` | `0` | Disable operator fusion in the scheduler |
 | `DISABLE_JIT` | `0`/`1` | `0` | Disable JIT compilation (force interpreter/BLAS path) |
 | `VIZ` | `0`/`1` | `0` | Launch the graph/kernel visualizer. Also records per-epoch weight/gradient distributions, tags IR nodes with their module scope, and enables `FLAMEGRAPH` capture. Mutually exclusive with `NO_EXPORT` |
@@ -99,9 +98,9 @@ cml_flag_pop(CML_FLAG_DEBUG, prev);
 
 These are read directly by their subsystems rather than through the registry:
 
-- **Device selection:** `BACKEND` (e.g. `interp`), `AMD_ARCH`, `USE_VULKAN`, `NAK_LIB`, `BLAS_LIB`
+- **Device selection:** `BACKEND` (e.g. `interp`), `AMD_ARCH`, `USE_VULKAN`, `BLAS_LIB`
 - **Threads:** `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `BLIS_NUM_THREADS` (BLAS defaults to half the online CPUs when none is set)
-- **Caching / paths:** `CACHE_DIR`, `DISK_CACHE`, `CML_EXP_DIR`
+- **Caching / paths:** `CACHE_DIR`, `CML_EXP_DIR`
 - **Fusion scheduler:** `FUSION_SCHEDULER`
 - **Visualizer:** `VIZ_SCRIPT`, `VIZ_LAUNCHED`
 - **Process replay:** `PROCESS_REPLAY`, `PROCESS_REPLAY_DIR`

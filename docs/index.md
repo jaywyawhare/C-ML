@@ -32,7 +32,7 @@ C-ML is a production-ready machine learning library written in pure C, providing
 ### Advanced Features
 
 - **[Advanced NN & LLM](advanced_nn.md)** - LoRA, QLoRA, Flash Attention, ALiBi, RoPE scaling, KV cache windows, Paged Attention, LLaMA, logits processors, Serving, Speculative Decoding
-- **[Compiler Pipeline](compiler_pipeline.md)** - IR scheduling, linearization, fused codegen, AOT, JIT, Z3 verification
+- **[Compiler Pipeline](compiler_pipeline.md)** - IR scheduling, linearization, code generation, AOT, Z3 verification
 - **[GPU Backends](gpu_backends.md)** - CUDA, ROCm, Vulkan, WebGPU, Metal, OpenCL, Adreno, Hexagon
 - **[Distributed Training](distributed.md)** - DDP, Pipeline Parallel, Tensor Parallel, ring attention, collective ops
 - **[Model I/O](model_io.md)** - GGUF, SafeTensors, ONNX, PyTorch .pth, quantization
@@ -44,7 +44,7 @@ C-ML is a production-ready machine learning library written in pure C, providing
 - **[Datasets](datasets.md)** - Built-in datasets and data loading
 - **[Optimizations](optimizations.md)** - IR optimizations and SIMD
 - **[Linearization](linearization.md)** - IR linearization details
-- **[BEAM Search](beam_search.md)** - GPU kernel auto-tuning
+- **[BEAM Search](beam_search.md)** - Opt-in OpenCL GEMM auto-tuning
 - **[Speculative Decoding](speculative_decoding.md)** - Draft-verify generation
 - **[Kernel Studio](kernel_studio.md)** - Visualization and debugging
 - **[Kernel Studio Quick Reference](kernel_studio_quickref.md)** - Shortcuts and UI map

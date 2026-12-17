@@ -2,7 +2,7 @@
 
 End-to-end reference for the CML compilation pipeline, from IR graph construction through scheduling, linearization, code generation, caching, and execution.
 
-For related topics see: [Graph Mode](graph_mode.md), [Linearization & Fused Codegen](linearization.md), [Optimizations](optimizations.md).
+For related topics see: [Graph Mode](graph_mode.md), [Linearization](linearization.md), [Optimizations](optimizations.md).
 
 
 ## Pipeline Overview
@@ -26,15 +26,14 @@ IR Graph (CMLGraph_t)
     |   - Detect buffer elimination
     |
     v
-[4] Linearization                  (fused_codegen.h / linearize.c)
-    |   - Convert groups to CMLLinearProgram
+[4] Linearization                  (linearize.h)
+    |   - Convert groups to LinearProgram
     |   - Virtual register allocation
     |   See: linearization.md
     |
     v
-[5] Fused Code Generation         (fused_codegen.h)
-    |   - Lower to C / PTX / SPIR-V / WGSL / Metal
-    |   See: linearization.md
+[5] Code Generation               (gpu/cstyle.h, aot.h, gpu/ptx_codegen.h, gpu/spirv_codegen.h)
+    |   - C-style renderer, fused AOT C kernels, PTX, SPIR-V
     |
     v
 [6] Kernel Cache                   (kernel_cache.h)
@@ -43,7 +42,6 @@ IR Graph (CMLGraph_t)
     |
     v
 [7] Execution
-    |-- Runtime JIT   (runtime_compiler.h)
     |-- AOT compile   (aot.h)
     |-- Graph capture  (graph_capture.h)
     |-- (TinyJit replay: UNUSED - tiny_jit.c not integrated)
@@ -80,7 +78,6 @@ int  cml_rewrite_register(CMLRewriteRegistry* reg, CMLPatternNode* pat,
 // Apply rules to graph until fixpoint (max_iterations=0 for default of 16)
 int  cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iterations);
 
-int  cml_rewrite_dce(CMLGraph_t ir);
 ```
 
 
@@ -169,50 +166,23 @@ bool cml_schedule_is_movement(UOpType type);
 
 ## Stage 4: Linearization
 
-**Header:** `include/ops/ir/fused_codegen.h`
+**Header:** `include/ops/ir/linearize.h`
 **Detail:** [linearization.md](linearization.md)
 
-Converts each `CMLFusionGroup` into a flat `CMLLinearProgram` with virtual register allocation.
+Converts each `CMLFusionGroup` into a flat `LinearProgram` with virtual register allocation.
 
 ```c
-CMLLinearProgram* cml_linearize_group(const CMLFusionGroup* group);
-void cml_linear_program_free(CMLLinearProgram* prog);
-void cml_linear_program_print(const CMLLinearProgram* prog);
+LinearProgram* linearize_group(const CMLFusionGroup* g);
+void linear_program_free(LinearProgram* prog);
+void linear_program_print(const LinearProgram* prog);
 ```
 
-Instructions: `LINOP_LOAD`, `LINOP_COMPUTE`, `LINOP_STORE`. Eliminated intermediates stay in virtual registers, avoiding memory round-trips.
+Instructions: `LINOP_LOAD`, `LINOP_COMPUTE`, `LINOP_STORE` (plus loop, barrier and local-memory ops added by the optimization passes). Eliminated intermediates stay in virtual registers, avoiding memory round-trips.
 
 
-## Stage 5: Fused Code Generation
+## Stage 5: Code Generation
 
-**Header:** `include/ops/ir/fused_codegen.h`
-**Detail:** [linearization.md](linearization.md)
-
-Lowers a `CMLLinearProgram` to backend-specific kernel source code.
-
-### Backends
-
-| Backend | Output | Header |
-|---------|--------|--------|
-| `CML_FUSED_BACKEND_C` | Portable C for-loop | `fused_codegen.h` |
-| `CML_FUSED_BACKEND_PTX` | NVIDIA PTX assembly | `gpu/ptx_codegen.h` |
-| `CML_FUSED_BACKEND_SPIRV` | Vulkan SPIR-V binary | `gpu/spirv_codegen.h` |
-| `CML_FUSED_BACKEND_WGSL` | WebGPU shading language | `fused_codegen.h` |
-| `CML_FUSED_BACKEND_METAL` | Apple Metal shaders | `fused_codegen.h` |
-
-### API
-
-```c
-CMLFusedKernel* cml_fused_codegen(const CMLLinearProgram* prog,
-                                    CMLFusedBackend backend, size_t work_size);
-CMLFusedKernel* cml_fused_codegen_group(const CMLFusionGroup* group,
-                                          CMLFusedBackend backend);
-void cml_fused_kernel_free(CMLFusedKernel* kernel);
-
-char*     cml_ptx_gen_fused_kernel(const CMLLinearProgram* prog, size_t work_size);
-uint32_t* cml_spirv_gen_fused_kernel(const CMLLinearProgram* prog,
-                                      size_t work_size, int* out_num_words);
-```
+Fused CPU kernels are emitted as C by the fused AOT path (`include/ops/ir/aot.h`) and cached on disk under `~/.cache/cml/aot`, keyed by kernel hash. The C-family GPU languages share the C-style renderer (`include/ops/ir/gpu/cstyle.h`); PTX and SPIR-V have their own generators below.
 
 ### PTX Codegen
 
@@ -293,34 +263,7 @@ void cml_kernel_cache_set_free_fn(CMLKernelBackend backend, CMLKernelFreeFn free
 
 ## Stage 7: Execution
 
-Three execution strategies exist depending on the use case.
-
-### Runtime JIT Compiler
-
-**Header:** `include/ops/ir/runtime_compiler.h`
-
-Orchestrates the full pipeline: IR -> schedule -> linearize -> codegen -> compile -> cache -> launch. Includes a built-in 256-entry compiled kernel cache.
-
-```c
-CMLRuntimeCompiler* cml_runtime_compiler_create(void);
-void cml_runtime_compiler_free(CMLRuntimeCompiler* rc);
-
-const CMLCompiledKernel* cml_runtime_compile_group(CMLRuntimeCompiler* rc,
-                                                     const CMLFusionGroup* group);
-const CMLCompiledKernel* cml_runtime_compile_program(CMLRuntimeCompiler* rc,
-                                                       const CMLLinearProgram* prog,
-                                                       size_t work_size);
-
-int cml_runtime_execute_compiled(const CMLCompiledKernel* kernel,
-                                  Tensor** inputs, int num_inputs,
-                                  Tensor** outputs, int num_outputs);
-int cml_runtime_execute_graph(CMLRuntimeCompiler* rc, CMLGraph_t ir);
-
-void cml_runtime_compiler_set_backend(CMLRuntimeCompiler* rc, CMLFusedBackend backend);
-void cml_runtime_compiler_clear_cache(CMLRuntimeCompiler* rc);
-void cml_runtime_compiler_stats(const CMLRuntimeCompiler* rc,
-                                 size_t* hits, size_t* misses, size_t* compilations);
-```
+Two execution strategies exist depending on the use case (TinyJit below is not integrated).
 
 ### AOT (Ahead-of-Time) Compilation
 
@@ -399,22 +342,6 @@ States: `CML_CAPTURE_IDLE` -> `CML_CAPTURE_RECORDING` -> `CML_CAPTURE_READY`.
 
 
 ## Typical Usage
-
-### JIT path (default)
-
-```c
-CMLRuntimeCompiler* rc = cml_runtime_compiler_create();
-cml_runtime_compiler_set_backend(rc, CML_FUSED_BACKEND_PTX);
-
-cml_runtime_execute_graph(rc, ir);
-
-// Second call hits the cache
-cml_runtime_execute_graph(rc, ir);
-
-size_t hits, misses, compilations;
-cml_runtime_compiler_stats(rc, &hits, &misses, &compilations);
-cml_runtime_compiler_free(rc);
-```
 
 ### AOT path (deploy without compiler)
 

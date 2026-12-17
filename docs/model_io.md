@@ -262,7 +262,6 @@ Load and execute ONNX (Open Neural Network Exchange) models. C-ML parses the pro
 |---|---|
 | `CML_ONNX_MAX_INPUTS` | 32 |
 | `CML_ONNX_MAX_OUTPUTS` | 32 |
-| `CML_ONNX_MAX_NODES` | 512 |
 | `CML_ONNX_MAX_ATTRS` | 16 |
 
 ### Key API
@@ -300,8 +299,7 @@ cml_onnx_free(onnx);
 
 - ONNX support is inference-only; you cannot train through an ONNX graph.
 - Not all ONNX operators are supported. Call `cml_onnx_list_supported_ops` or `cml_onnx_op_supported` to check coverage.
-- The graph is limited to `CML_ONNX_MAX_NODES` (512) nodes. Models with more nodes will fail to load.
-- Attribute name strings are capped at 64 characters; tensor info names at 128 characters.
+- Graphs have no node-count limit, and names are stored at full length. Per-node input, output and attribute counts are bounded by the constants above; exceeding them is a load error.
 
 
 ## PyTorch .pth Loader

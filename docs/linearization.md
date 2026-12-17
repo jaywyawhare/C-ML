@@ -1,25 +1,24 @@
-# Linearization & Fused Code Generation
+# Linearization
 
-Linearization converts a `CMLFusionGroup` (a set of fused IR operations) into a flat instruction sequence with virtual register allocation, which is then lowered to backend-specific kernel code. This is the bridge between the IR graph optimizer and actual executable GPU/CPU kernels.
+Linearization converts a `CMLFusionGroup` (a set of fused IR operations) into a flat instruction sequence with virtual register allocation. The resulting `LinearProgram` is what the kernel optimization passes (`opt_transforms.h`, `heuristic_opt.h`, `late_passes.h`) and the spec checker (`spec.c`) operate on.
+
+Executable fused kernels are not generated from this structure: the real pipeline renders them through the C-style renderer (`src/ops/ir/gpu/cstyle.c`) and the fused AOT path (`src/ops/ir/aot.c`). See [Compiler Pipeline](compiler_pipeline.md).
 
 
 ## Table of Contents
 
 1. [Overview](#overview)
 1. [Pipeline](#pipeline)
-1. [Linearization](#linearization)
-1. [Code Generation Backends](#code-generation-backends)
+1. [Linearization](#linearization-1)
 1. [API Reference](#api-reference)
 1. [Buffer Elimination](#buffer-elimination)
-1. [Runtime Compilation & Caching](#runtime-compilation--caching)
-1. [Usage Example](#usage-example)
 
 
 ## Overview
 
-After the IR graph scheduler groups operations into `CMLFusionGroup`s, each group needs to be compiled into an executable kernel. The linearization step converts the group's dependency graph into a sequential instruction stream, assigns virtual registers, and identifies intermediate buffers that can stay in registers instead of being written to memory.
+After the IR graph scheduler groups operations into `CMLFusionGroup`s, the linearization step converts each group's dependency graph into a sequential instruction stream, assigns virtual registers, and identifies intermediate buffers that can stay in registers instead of being written to memory.
 
-**Files:** `src/ops/ir/linearize.c`, `src/ops/ir/fused_codegen.c`, `include/ops/ir/fused_codegen.h`
+**Files:** `src/ops/ir/linearize.c`, `include/ops/ir/linearize.h`
 
 
 ## Pipeline
@@ -32,21 +31,14 @@ Fusion Schedule  (cml_fusion_schedule_create)
   topological walk, group ops by fusibility, detect buffer elimination
      |
      v  CMLFusionGroup[]
-Linearization  (cml_linearize_group)
+Linearization  (linearize_group)
   map node outputs to virtual registers (v0-v63)
   emit LOAD / COMPUTE / STORE instructions
   mark eliminated intermediates
      |
-     v  CMLLinearProgram
-Code Generation  (cml_fused_codegen)
-  C: for-loop with float registers
-  PTX: NVIDIA CUDA assembly
-  SPIR-V: Vulkan shader bytecode
-  WGSL / Metal: WebGPU / Apple shaders
-     |
-     v  CMLFusedKernel
-Runtime Compilation & Cache
-  hash LinearProgram (FNV-1a), compile on cache miss, execute
+     v  LinearProgram
+Optimization passes  (cml_opt_apply, cml_heuristic_optimize, cml_late_lower)
+  add LOOP / ENDLOOP, local memory and barrier ops
 ```
 
 
@@ -59,6 +51,8 @@ The linearization pass walks a fusion group's nodes in topological order and emi
 | `LINOP_LOAD` | Load a tensor from memory into a virtual register |
 | `LINOP_COMPUTE` | Apply an operation (ADD, MUL, etc.) with source vregs, write to dest vreg |
 | `LINOP_STORE` | Write a virtual register back to memory |
+
+The optimization passes add `LINOP_LOOP`, `LINOP_ENDLOOP`, `LINOP_BARRIER`, `LINOP_LOCAL_ALLOC`, `LINOP_LOCAL_LOAD` and `LINOP_LOCAL_STORE`.
 
 ### Example
 
@@ -81,106 +75,46 @@ The key optimization: `v2` (the MUL result) is never written to memory because a
 ### Data Structures
 
 ```c
-typedef struct CMLLinearOp {
-    CMLLinearOpKind kind;       /* LINOP_LOAD, LINOP_COMPUTE, LINOP_STORE */
+typedef struct {
+    LinearOpKind kind;          /* LINOP_LOAD, LINOP_COMPUTE, LINOP_STORE, LINOP_LOOP, ... */
     UOpType uop;                /* Operation type (ADD, MUL, etc.) */
     int dest_reg;               /* Destination virtual register */
     int src_regs[8];            /* Source virtual registers */
     int num_srcs;
     Tensor* tensor;             /* Associated tensor (for LOAD/STORE) */
     bool is_eliminated;         /* True if intermediate stays in register */
-} CMLLinearOp;
+    int loop_axis, loop_extent, loop_stride;
+    int vec_width;
+    size_t local_size;
+} LinearOp;
 
-typedef struct CMLLinearProgram {
-    CMLLinearOp* ops;           /* Array of linear operations */
+typedef struct LinearProgram {
+    LinearOp* ops;              /* Array of linear operations */
     int num_ops;
     int capacity;
     int next_vreg;              /* Next free virtual register */
-} CMLLinearProgram;
-```
-
-
-## Code Generation Backends
-
-The linear program is lowered to backend-specific code via `cml_fused_codegen()`:
-
-```c
-typedef enum {
-    CML_FUSED_BACKEND_C = 0,       /* Portable C with for-loop */
-    CML_FUSED_BACKEND_PTX,         /* NVIDIA CUDA PTX assembly */
-    CML_FUSED_BACKEND_SPIRV,       /* Vulkan SPIR-V bytecode */
-    CML_FUSED_BACKEND_WGSL,        /* WebGPU shaders */
-    CML_FUSED_BACKEND_METAL,       /* Apple Metal shaders */
-} CMLFusedBackend;
-```
-
-### C Backend
-
-Emits a `for(int i=0; i<n; i++)` loop with float register variables:
-
-```c
-// Generated C kernel
-void cml_fused_kernel(float* in0, float* in1, float* in2, float* out0, int n) {
-    for (int i = 0; i < n; i++) {
-        float v0 = in0[i];
-        float v1 = in1[i];
-        float v2 = v0 * v1;       // eliminated - register only
-        float v3 = in2[i];
-        float v4 = v2 + v3;
-        out0[i] = v4;
-    }
-}
-```
-
-### PTX Backend
-
-Emits NVIDIA CUDA PTX assembly with thread-parallel execution:
-
-```
-.reg .f32 v0, v1, v2, v3, v4;
-ld.global.f32 v0, [in0 + tid*4];
-ld.global.f32 v1, [in1 + tid*4];
-mul.f32 v2, v0, v1;
-ld.global.f32 v3, [in2 + tid*4];
-add.f32 v4, v2, v3;
-st.global.f32 [out0 + tid*4], v4;
+    int* loop_axes;
+    int num_axes;
+    int axes_capacity;
+    bool has_local_memory;
+    size_t local_mem_used;
+    int group_dims[3];
+} LinearProgram;
 ```
 
 
 ## API Reference
 
-### Linearization
-
 | Function | Description |
 |----------|-------------|
-| `cml_linearize_group(group)` | Convert a fusion group to a linear program |
-| `cml_linear_program_free(prog)` | Free a linear program |
-| `cml_linear_program_print(prog)` | Print linear program for debugging |
-
-### Code Generation
-
-| Function | Description |
-|----------|-------------|
-| `cml_fused_codegen(prog, backend, work_size)` | Generate kernel from linear program |
-| `cml_fused_codegen_group(group, backend)` | Linearize + codegen in one call |
-| `cml_fused_kernel_free(kernel)` | Free a generated kernel |
-| `cml_fused_kernel_print(kernel)` | Print generated source for debugging |
-
-### Backend-Specific
-
-| Function | Description |
-|----------|-------------|
-| `cml_ptx_gen_fused_kernel(prog, work_size)` | Generate PTX source |
-| `cml_spirv_gen_fused_kernel(prog, work_size, out_words)` | Generate SPIR-V binary |
-
-### Runtime Compilation
-
-| Function | Description |
-|----------|-------------|
-| `cml_runtime_compiler_create()` | Create a runtime compiler with kernel cache |
-| `cml_runtime_compiler_free(rc)` | Free the runtime compiler |
-| `cml_runtime_compile_group(rc, group)` | Compile a fusion group (cached) |
-| `cml_runtime_compile_program(rc, prog, work_size)` | Compile a linear program (cached) |
+| `linearize_group(group)` | Convert a fusion group to a linear program |
+| `linear_program_create()` | Allocate an empty linear program |
+| `linear_program_free(prog)` | Free a linear program |
+| `linear_program_emit(prog, op)` | Append an op |
+| `alloc_vreg(prog)` | Allocate a fresh virtual register |
+| `linear_program_print(prog)` | Print a linear program for debugging |
+| `cml_linearize_group_print(group)` | Linearize a group and print the result |
+| `cml_linearize_group_count(group)` | Linearize a group and return its op count |
 
 
 ## Buffer Elimination
@@ -202,41 +136,3 @@ Without elimination:            With elimination:
 ```
 
 This reduces memory bandwidth by keeping intermediate values in registers, which is critical for GPU performance where memory access is often the bottleneck.
-
-
-## Runtime Compilation & Caching
-
-The runtime compiler hashes each `CMLLinearProgram` using FNV-1a and caches compiled kernels. Identical programs skip compilation entirely:
-
-```c
-CMLRuntimeCompiler* rc = cml_runtime_compiler_create();
-
-/* First call: compiles and caches */
-const CMLCompiledKernel* k1 = cml_runtime_compile_group(rc, group);
-
-/* Same group again: cache hit, no recompilation */
-const CMLCompiledKernel* k2 = cml_runtime_compile_group(rc, group);
-
-cml_runtime_compiler_free(rc);
-```
-
-
-## Usage Example
-
-```c
-#include "ops/ir/fused_codegen.h"
-
-CMLLinearProgram* prog = cml_linearize_group(group);
-cml_linear_program_print(prog);
-
-CMLFusedKernel* kernel = cml_fused_codegen(prog, CML_FUSED_BACKEND_PTX, work_size);
-printf("Generated PTX:\n%s\n", kernel->source);
-printf("Inputs: %d, Outputs: %d, VRegs: %d\n",
-       kernel->num_inputs, kernel->num_outputs, kernel->num_vregs);
-
-CMLFusedKernel* kernel2 = cml_fused_codegen_group(group, CML_FUSED_BACKEND_C);
-
-cml_fused_kernel_free(kernel);
-cml_fused_kernel_free(kernel2);
-cml_linear_program_free(prog);
-```

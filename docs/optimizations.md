@@ -747,6 +747,7 @@ typedef struct CMLGraphCache {
     CMLGraphCacheEntry** buckets;
     size_t num_buckets;
     size_t max_entries;
+    size_t bytes;  // live plan bytes, bounded by PLAN_CACHE_MB
     size_t count;
     uint64_t timestamp;
     size_t hits;
@@ -754,37 +755,13 @@ typedef struct CMLGraphCache {
 } CMLGraphCache;
 ```
 
-#### Graph Signature Hashing (FNV-1a)
+#### Graph Signature Hashing
 
-```c
-uint64_t cml_graph_compute_signature(CMLGraph_t ir) {
-    uint64_t hash = FNV_OFFSET;  // 0xcbf29ce484222325ULL
-
-    struct IRNode* node = ir->head;
-    while (node) {
-        // Hash operation type
-        hash ^= (uint64_t)node->type;
-        hash *= FNV_PRIME;  // 0x100000001b3ULL
-
-        // Hash output shape
-        if (node->output) {
-            hash ^= (uint64_t)node->output->ndim;
-            hash *= FNV_PRIME;
-            for (int i = 0; i < node->output->ndim; i++) {
-                hash ^= (uint64_t)node->output->shape[i];
-                hash *= FNV_PRIME;
-            }
-        }
-
-        // Hash number of inputs
-        hash ^= (uint64_t)node->num_inputs;
-        hash *= FNV_PRIME;
-
-        node = node->next;
-    }
-    return hash;
-}
-```
+The plan cache is keyed by `cml_ir_graph_hash` (`src/ops/ir/intern.c`), one structural FNV-1a
+hash shared with TinyJit and the kernel cache. Per node it folds in the op type, input count,
+output dtype and shape, serialized params, the id distance to each producer, and the dtype and
+shape of every leaf input. A cached plan only lends output buffers, and each buffer is size-checked
+against the live node before reuse, so a hash collision can never change results.
 
 #### LRU Eviction
 
@@ -838,6 +815,7 @@ typedef struct CMLKernelCache {
     CMLKernelEntry** buckets;
     size_t num_buckets;
     size_t max_entries;
+    size_t bytes;  // live plan bytes, bounded by PLAN_CACHE_MB
     size_t max_memory;
     size_t count;
     size_t total_memory;

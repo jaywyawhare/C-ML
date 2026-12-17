@@ -371,7 +371,7 @@ To add new fusion patterns:
 
 1. Add fusion type to `FusionType` enum in `include/ops/ir/internal.h`
 1. Implement detection in `can_fuse_operations()` in `src/ops/ir/optimization.c`
-1. Add code generation in `src/ops/ir/fused_codegen.c` or the backend-specific generators
+1. Add code generation in the C-style renderer (`src/ops/ir/gpu/cstyle.c`) or the backend-specific generators
 1. Update Kernel Studio visualization to display new pattern
 
 ## References
