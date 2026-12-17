@@ -192,6 +192,9 @@ static bool cml_exec_out_dtype_is_role(UOpType t) {
 static int unary_f64(UOpType type, double x, double* r, struct IRNode* node) {
     ClampParams* cp = (ClampParams*)node->params;
     switch (type) {
+    case UOP_CAST:
+        *r = x;
+        return 0;
     case UOP_NEG:
         *r = -x;
         return 0;
@@ -600,6 +603,13 @@ static int exec_unary(struct IRNode* node, Tensor* out) {
     Tensor* a = in_at(node, 0);
     if (!a || !a->data || !out->data)
         return -1;
+
+    if (node->type == UOP_CAST && cml_dtype_is_int(a->dtype) && cml_dtype_is_int(out->dtype)) {
+        for (size_t i = 0; i < out->numel; i++)
+            cml_store_i64(out->data, i, out->dtype,
+                          cml_load_i64(a->data, cml_bcast_index(a, out, i), a->dtype));
+        return 0;
+    }
 
     if (node->type == UOP_BITWISE_NOT) {
         if (!cml_dtype_is_int(a->dtype))

@@ -1973,8 +1973,7 @@ int cml_cast_buffer(const void* src, DType from, void* dst, DType to, size_t n) 
 }
 
 /**
- * Convert `a` to `dtype` into a new tensor (clone if already that dtype), using
- * the precision-preserving path with a float fallback for f16/bf16/fp8. NULL on error.
+ * Convert `a` to `dtype` as a lazy UOP_CAST (clone if already that dtype). NULL on error.
  * @param a (Tensor*)
  * @param dtype (DType)
  * @return (Tensor*)
@@ -1984,27 +1983,7 @@ Tensor* tensor_cast(Tensor* a, DType dtype) {
         return NULL;
     if (a->dtype == dtype)
         return tensor_clone(a);
-    tensor_ensure_executed(a);
-    if (!a->data)
-        return NULL;
-
-    Tensor* out = tensor_create(dtype, a->device, a->ndim, a->shape, false);
-    if (!out)
-        return NULL;
-
-    Tensor* src = a->is_contiguous ? a : tensor_clone(a);
-    if (!src) {
-        tensor_free(out);
-        return NULL;
-    }
-    const char* base = (const char*)src->data + src->storage_offset * cml_dtype_size(src->dtype);
-    if (cml_cast_buffer(base, src->dtype, out->data, dtype, src->numel) != 0) {
-        for (size_t i = 0; i < src->numel; i++)
-            tensor_set_float(out, i, tensor_get_float(src, i));
-    }
-    if (src != a)
-        tensor_free(src);
-    return out;
+    return uop_cast(a, dtype);
 }
 
 /**

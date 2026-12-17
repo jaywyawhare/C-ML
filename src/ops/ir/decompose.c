@@ -220,9 +220,11 @@ static struct IRNode* insert_fill_node_dt(CMLGraph_t ir, int* shape, int ndim, f
     FillParams* params = cml_malloc(sizeof(FillParams));
     if (!params)
         return NULL;
-    params->value = value;
-    params->ndim  = ndim;
-    params->shape = cml_malloc((size_t)ndim * sizeof(int));
+    params->value  = value;
+    params->ndim   = ndim;
+    params->dtype  = dtype;
+    params->device = DEVICE_CPU;
+    params->shape  = cml_malloc((size_t)ndim * sizeof(int));
     if (!params->shape) {
         cml_free(params);
         return NULL;
@@ -231,8 +233,10 @@ static struct IRNode* insert_fill_node_dt(CMLGraph_t ir, int* shape, int ndim, f
         memcpy(params->shape, shape, (size_t)ndim * sizeof(int));
 
     struct IRNode* node = create_primitive_node(ir, UOP_FILL, NULL, 0, params, shape, ndim);
-    if (node && node->output)
+    if (node && node->output) {
         node->output->dtype = dtype;
+        params->device      = node->output->device;
+    }
     return node;
 }
 
@@ -1887,37 +1891,6 @@ static int decompose_atanh(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * ERFC: 1 - erf(x)
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_erfc(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* erf_node = chain_emit(ir, &head, &tail, UOP_ERF, &x, 1, NULL, shape, ndim);
-    if (!erf_node)
-        return -1;
-
-    struct IRNode* one_node = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one_node)
-        return -1;
-
-    Tensor* sub_inputs[] = {one_node->output, erf_node->output};
-    struct IRNode* sub_node =
-        chain_emit(ir, &head, &tail, UOP_SUB, sub_inputs, 2, NULL, shape, ndim);
-    if (!sub_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
  * malloc a ReduceParams copy from src with a chosen keepdim (node takes ownership)
  * @param src (const ReduceParams*)
  * @param keepdim (bool)
@@ -3164,7 +3137,6 @@ static void lower_pm_build_once(void) {
     lower_rule_register(UOP_SELU, decompose_selu);
     lower_rule_register(UOP_CELU, decompose_celu);
     lower_rule_register(UOP_SOFTSIGN, decompose_softsign);
-    lower_rule_register(UOP_ERFC, decompose_erfc);
     g_lower_rules[g_lower_by_op[UOP_SIGN]].guard       = lower_guard_no_grad;
     g_lower_rules[g_lower_by_op[UOP_SIGMOID]].guard    = lower_guard_float_no_grad;
     g_lower_rules[g_lower_by_op[UOP_AVGPOOL2D]].guard  = lower_guard_float;

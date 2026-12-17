@@ -19,14 +19,6 @@ typedef enum {
     FUSION_REDUCE_ELEMENTWISE
 } FusionType;
 
-typedef struct FusedKernel {
-    struct IRNode** ops;
-    int num_ops;
-    int capacity;
-    FusionType fusion_type;
-    bool is_chained;
-} FusedKernel;
-
 typedef struct BroadcastInfo {
     int* broadcast_dims;
     int num_broadcast_dims;
@@ -80,7 +72,6 @@ struct IRNode {
     bool is_used;
     bool is_fused;
     FusionType fusion_type;
-    FusedKernel* fused_kernel;
     int use_count;
     struct IRNode** users;
     int users_capacity;
@@ -153,7 +144,6 @@ struct CMLGraph {
 
     bool is_executed;
     bool is_optimized;
-    bool is_view;
     bool retain_executed;
     int retire_watermark;
     bool growth_warned;
@@ -176,6 +166,8 @@ struct CMLGraph {
     Tensor** grad_publish_log;
     int grad_publish_count;
     int grad_publish_cap;
+    int* grad_publish_index;
+    int grad_publish_index_cap;
 
     Tensor** detached_outputs;
     int detached_count;
@@ -191,12 +183,36 @@ struct CMLGraph {
 uint64_t cml_fnv1a_bytes(uint64_t hash, const void* data, size_t len);
 
 /**
- * Structural hash of `ir`'s forward graph: op type, output shape and input
- * count of every node. Two graphs with the same hash replay interchangeably.
+ * Structural hash of `ir`'s forward graph (ops, shapes, dtypes, wiring, movement and reduce
+ * params) for caches that reuse only shape-dependent state; scalar params are left out.
  * @param ir (CMLGraph_t)
  * @return (uint64_t)
  */
 uint64_t cml_ir_graph_hash(CMLGraph_t ir);
+
+/**
+ * Complete graph hash for caches that reuse compiled code: the structural hash plus every node's
+ * params and each leaf input's layout.
+ * @param ir (CMLGraph_t)
+ * @return (uint64_t)
+ */
+uint64_t cml_ir_graph_code_hash(CMLGraph_t ir);
+
+/**
+ * Record that @p t received a published gradient in @p ir, once per tensor, in first-publish
+ * order; returns -1 when out of memory (the tensor is then not recorded).
+ * @param ir (CMLGraph_t)
+ * @param t (Tensor*)
+ * @return (int)
+ */
+int cml_ir_grad_log_append(CMLGraph_t ir, Tensor* t);
+
+/**
+ * Free @p ir's grad-publish log and its index.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+void cml_ir_grad_log_free(CMLGraph_t ir);
 
 void cml_ir_unlink_node(CMLGraph_t ir, struct IRNode* node);
 
@@ -333,7 +349,6 @@ bool cml_slice_src(const Tensor* in, const Tensor* layout, const Tensor* out, co
                    size_t i, size_t* src);
 
 const char* uop_type_to_string(UOpType type);
-void free_fused_kernel(FusedKernel* kernel);
 int cpu_execute_node(struct IRNode* node);
 
 #endif

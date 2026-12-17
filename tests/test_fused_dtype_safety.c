@@ -16,7 +16,7 @@ static TensorConfig F32 = {
 
 typedef Tensor* (*OpBuilder)(Tensor** leaves, int n);
 
-/** @brief Free the bf16 cast leaves and their f32 sources built by check(). */
+/** @brief Free the lazy bf16 casts (graph-owned, so before the reset) and their f32 sources. */
 static void free_leaves(Tensor** lb, Tensor** lbf, int n) {
     for (int i = 0; i < n; i++) {
         tensor_free(lb[i]);
@@ -59,8 +59,8 @@ static int check(const char* name, OpBuilder op, float** vals, int** shapes, int
     if (!yb || !tensor_data_ptr(yb)) {
         printf("  %-12s bf16 output missing FAIL\n", name);
         free(ref);
-        cml_reset_ir_context();
         free_leaves(lb, lbf, n);
+        cml_reset_ir_context();
         return 0;
     }
     float maxdiff = 0.0f;
@@ -69,8 +69,8 @@ static int check(const char* name, OpBuilder op, float** vals, int** shapes, int
         if (d > maxdiff)
             maxdiff = d;
     }
-    cml_reset_ir_context();
     free_leaves(lb, lbf, n);
+    cml_reset_ir_context();
     free(ref);
     int pass = maxdiff < TOL;
     printf("  %-12s bf16 vs f32 maxdiff=%.3e %s\n", name, (double)maxdiff, pass ? "PASS" : "FAIL");

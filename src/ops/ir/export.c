@@ -1,6 +1,7 @@
 #include "ops/ir/ir.h"
 #include "ops/ir/export.h"
 #include "ops/ir/internal.h"
+#include "ops/ir/execution.h"
 #include "core/logging.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -372,92 +373,73 @@ static char* generate_kernel_code_snippet(struct IRNode* node) {
 }
 
 /**
- * Generate a C code snippet for a fused kernel per its fusion type (caller frees).
- * @param kernel (FusedKernel*)
+ * Fused step program a node runs in one kernel: a fused elementwise chain, a folded reduce
+ * prologue or a matmul epilogue; NULL for a plain node.
+ * @param node (const struct IRNode*)
+ * @return (const FusedElementwiseParams*)
+ */
+static const FusedElementwiseParams* node_fused_program(const struct IRNode* node) {
+    if (node->type == UOP_FUSED_ELEMENTWISE || (node->type == UOP_MATMUL && node->params))
+        return (const FusedElementwiseParams*)node->params;
+    return cml_ir_reduce_prologue(node);
+}
+
+/**
+ * Name one operand reference of a fused step: an external input, an earlier step or the matmul
+ * accumulator.
+ * @param ref (int)
+ * @param buf (char*)
+ * @param cap (size_t)
+ * @return (const char*)
+ */
+static const char* fused_ref_name(int ref, char* buf, size_t cap) {
+    if (ref == MATMUL_ACC_REF)
+        snprintf(buf, cap, "acc");
+    else if (ref < 0)
+        snprintf(buf, cap, "r%d", -ref - 1);
+    else
+        snprintf(buf, cap, "in%d[i]", ref);
+    return buf;
+}
+
+/**
+ * Generate a C code snippet for a fused step program, one statement per step (caller frees).
+ * @param fp (const FusedElementwiseParams*)
  * @return (char*)
  */
-static char* generate_fused_kernel_code(FusedKernel* kernel) {
-    if (!kernel || kernel->num_ops == 0)
+static char* generate_fused_kernel_code(const FusedElementwiseParams* fp) {
+    if (!fp || fp->num_steps <= 0 || !fp->op || !fp->a || !fp->b || !fp->c)
         return NULL;
-
-    size_t buffer_size = 2048;
+    size_t buffer_size = 256 + (size_t)fp->num_steps * 96;
     char* code         = cml_malloc(buffer_size);
     if (!code)
         return NULL;
-
     int offset = 0;
-
-    switch (kernel->fusion_type) {
-    case FUSION_FMA:
-        if (kernel->num_ops >= 2) {
-            struct IRNode* mul = kernel->ops[0];
-            struct IRNode* add = kernel->ops[1];
-            char in[2][SNIP_LABEL_LEN];
-            char out[SNIP_LABEL_LEN];
-            snip_append(code, buffer_size, &offset,
-                        "// Fused FMA: %s = %s * %s + ...\nfor (int i = 0; i < n; i++) {\n    "
-                        "outputs[0][i] = fmaf(inputs[0][i], inputs[1][i], inputs[2][i]);\n}",
-                        cml_ir_node_label(add, out, sizeof(out)), snip_name(mul, 0, "a", in[0]),
-                        snip_name(mul, 1, "b", in[1]));
+    snip_append(code, buffer_size, &offset,
+                "// Fused kernel: %d steps in one loop\nfor (int i = 0; i < n; i++) {\n",
+                fp->num_steps);
+    for (int s = 0; s < fp->num_steps; s++) {
+        if (fp->op[s] == UOP_FILL) {
+            snip_append(code, buffer_size, &offset, "    float r%d = %g;\n", s,
+                        fp->konst ? (double)fp->konst[s] : 0.0);
+            continue;
         }
-        break;
-    case FUSION_CHAIN_ELEMENTWISE:
-        snip_append(code, buffer_size, &offset,
-                    "// Fused chained kernel: %d operations\nfor (int i = 0; i < n; i++) {\n",
-                    kernel->num_ops);
-        for (int i = 0; i < kernel->num_ops && i < 5; i++) {
-            struct IRNode* op   = kernel->ops[i];
-            const char* op_name = uop_type_to_string(op->type);
-            snip_append(code, buffer_size, &offset, "    float t%d = /* %s */;\n", i, op_name);
-        }
-        snip_append(code, buffer_size, &offset, "    outputs[0][i] = t%d;\n}", kernel->num_ops - 1);
-        break;
-    case FUSION_NEG_ADD:
-        snip_append(code, buffer_size, &offset,
-                    "// Fused NEG+ADD -> SUB\nfor (int i = 0; i < n; i++) {\n    "
-                    "outputs[0][i] = inputs[1][i] - inputs[0][i];\n}");
-        break;
-    case FUSION_EXP_LOG:
-        snip_append(code, buffer_size, &offset,
-                    "// Fused EXP+LOG -> identity (cancels out)\nfor (int i = 0; i < n; "
-                    "i++) {\n    outputs[0][i] = inputs[0][i];\n}");
-        break;
-    case FUSION_MUL_DIV:
-        snip_append(code, buffer_size, &offset,
-                    "// Fused MUL+DIV -> identity (if same operand)\nfor (int i = 0; i < n; "
-                    "i++) {\n    outputs[0][i] = inputs[0][i];\n}");
-        break;
-    case FUSION_SQRT_MUL:
-        snip_append(code, buffer_size, &offset,
-                    "// Fused SQRT+MUL\nfor (int i = 0; i < n; i++) {\n    outputs[0][i] = "
-                    "sqrtf(inputs[0][i]) * inputs[1][i];\n}");
-        break;
-    case FUSION_EXP_RECIP:
-        snip_append(code, buffer_size, &offset,
-                    "// Fused EXP+RECIP -> exp(-x)\nfor (int i = 0; i < n; i++) {\n    "
-                    "outputs[0][i] = expf(-inputs[0][i]);\n}");
-        break;
-    case FUSION_REDUCE_ELEMENTWISE:
-        snip_append(code, buffer_size, &offset,
-                    "// Fused reduction + elementwise: %d operations\n// Performs reduction "
-                    "then applies elementwise ops",
-                    kernel->num_ops);
-        break;
-    case FUSION_NONE:
-    default:
-        snip_append(code, buffer_size, &offset,
-                    "// Unfused kernel: %d operations\nfor (int i = 0; i < n; i++) {\n    "
-                    "// Sequential operations\n}",
-                    kernel->num_ops);
-        break;
+        char x[3][24];
+        int refs[3] = {fp->a[s], fp->b[s], fp->c[s]};
+        snip_append(code, buffer_size, &offset, "    float r%d = %s(", s,
+                    uop_type_to_string(fp->op[s]));
+        for (int k = 0; k < 3 && refs[k] != FUSED_UNUSED_REF; k++)
+            snip_append(code, buffer_size, &offset, "%s%s", k ? ", " : "",
+                        fused_ref_name(refs[k], x[k], sizeof(x[k])));
+        snip_append(code, buffer_size, &offset, ");\n");
     }
-
+    snip_append(code, buffer_size, &offset, "    outputs[0][i] = r%d;\n}", fp->num_steps - 1);
     return code;
 }
 
 /**
  * Producer of @p node's input @p i within @p ir: the node its tensor is bound to, else its producer
- * edge (rewrite-emitted nodes and cml_ir_view copies have edges only).
+ * edge (nodes emitted by rewrites have edges only).
  * @param ir (CMLGraph_t)
  * @param node (const struct IRNode*)
  * @param i (int)
@@ -542,31 +524,24 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
 
     append_format(&buffer, &offset, &capacity, "{");
 
-    int total_nodes   = 0;
-    int dead_nodes    = 0;
-    int fused_groups  = 0;
-    int fused_members = 0;
+    int total_nodes  = 0;
+    int dead_nodes   = 0;
+    int fused_groups = 0;
 
     struct IRNode* node = ir->head;
     while (node) {
         total_nodes++;
         if (node->is_used == false && node->use_count == 0)
             dead_nodes++;
-        if (node->fused_kernel) {
-            fused_members++;
-            if (node->fused_kernel->ops[0] == node)
-                fused_groups++;
-        }
+        if (node_fused_program(node))
+            fused_groups++;
         node = node->next;
     }
 
-    int shown_kernels =
-        optimized ? (total_nodes - dead_nodes) - (fused_members - fused_groups) : total_nodes;
+    int shown_kernels = optimized ? total_nodes - dead_nodes : total_nodes;
     append_format(&buffer, &offset, &capacity,
-                  "\"nodeCount\":%d,\"kernelCount\":%d,\"deadNodes\":%d,\"fusedKernels\":%d,"
-                  "\"fusionOpportunities\":%d,",
-                  total_nodes, shown_kernels, optimized ? 0 : dead_nodes,
-                  optimized ? fused_groups : 0, optimized ? 0 : fused_groups);
+                  "\"nodeCount\":%d,\"kernelCount\":%d,\"deadNodes\":%d,\"fusedKernels\":%d,",
+                  total_nodes, shown_kernels, optimized ? 0 : dead_nodes, fused_groups);
 
     append_format(&buffer, &offset, &capacity, "\"kernels\":[");
 
@@ -579,12 +554,9 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
             node = node->next;
             continue;
         }
-        if (optimized && node->fused_kernel && node->fused_kernel->ops[0] != node) {
-            node = node->next;
-            continue;
-        }
 
-        bool as_fused = optimized && node->fused_kernel && node->fused_kernel->ops[0] == node;
+        const FusedElementwiseParams* fp = node_fused_program(node);
+        bool as_fused                    = fp != NULL;
         char label[SNIP_LABEL_LEN];
 
         if (!first_kernel) {
@@ -597,12 +569,8 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
 
         append_format(&buffer, &offset, &capacity, "\"name\":");
         char kernel_name[64];
-        if (as_fused) {
-            snprintf(kernel_name, sizeof(kernel_name), "fused_kernel_%d", kernel_idx);
-        } else {
-            snprintf(kernel_name, sizeof(kernel_name), "kernel_%s_%d",
-                     uop_type_to_string(node->type), kernel_idx);
-        }
+        snprintf(kernel_name, sizeof(kernel_name), "%s_%s_%d", as_fused ? "fused_kernel" : "kernel",
+                 uop_type_to_string(node->type), kernel_idx);
         append_json_string(&buffer, &offset, &capacity, kernel_name);
         append_format(&buffer, &offset, &capacity, ",");
 
@@ -611,66 +579,25 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
         append_format(&buffer, &offset, &capacity, ",");
 
         append_format(&buffer, &offset, &capacity, "\"code\":");
-        char* code = NULL;
-        if (as_fused) {
-            code = generate_fused_kernel_code(node->fused_kernel);
-        } else {
-            code = generate_kernel_code_snippet(node);
-        }
+        char* code = node->type == UOP_FUSED_ELEMENTWISE ? generate_fused_kernel_code(fp)
+                                                         : generate_kernel_code_snippet(node);
         append_json_string(&buffer, &offset, &capacity, code ? code : "// Code generation failed");
         if (code)
             cml_free(code);
         append_format(&buffer, &offset, &capacity, ",");
 
         append_format(&buffer, &offset, &capacity, "\"inputs\":[");
-
-        if (as_fused) {
-            FusedKernel* fk = node->fused_kernel;
-            struct IRNode* in_op[64];
-            int in_idx[64];
-            int num_inputs = 0;
-
-            for (int i = 0; i < fk->num_ops; i++) {
-                struct IRNode* op = fk->ops[i];
-                for (int j = 0; j < op->num_inputs; j++) {
-                    struct IRNode* producer = cml_ir_producer(op, j);
-                    bool is_internal        = false;
-                    for (int k = 0; producer && k < i && k < 64; k++)
-                        is_internal |= fk->ops[k] == producer;
-                    if (is_internal)
-                        continue;
-                    bool exists = false;
-                    for (int k = 0; k < num_inputs && !exists; k++)
-                        exists = cml_ir_same_input(op, j, in_op[k], in_idx[k]);
-                    if (!exists && num_inputs < 64) {
-                        in_op[num_inputs]    = op;
-                        in_idx[num_inputs++] = j;
-                    }
-                }
-            }
-
-            for (int i = 0; i < num_inputs; i++) {
-                if (i > 0)
-                    append_format(&buffer, &offset, &capacity, ",");
-                append_json_string(&buffer, &offset, &capacity,
-                                   cml_ir_input_label(in_op[i], in_idx[i], label, sizeof(label)));
-            }
-        } else {
-            for (int i = 0; i < node->num_inputs; i++) {
-                if (i > 0)
-                    append_format(&buffer, &offset, &capacity, ",");
-                append_json_string(&buffer, &offset, &capacity,
-                                   cml_ir_input_label(node, i, label, sizeof(label)));
-            }
+        for (int i = 0; i < node->num_inputs; i++) {
+            if (i > 0)
+                append_format(&buffer, &offset, &capacity, ",");
+            append_json_string(&buffer, &offset, &capacity,
+                               cml_ir_input_label(node, i, label, sizeof(label)));
         }
         append_format(&buffer, &offset, &capacity, "],");
 
         append_format(&buffer, &offset, &capacity, "\"output\":");
-        FusedKernel* out_fk = as_fused ? node->fused_kernel : NULL;
-        struct IRNode* last =
-            out_fk && out_fk->num_ops > 0 ? out_fk->ops[out_fk->num_ops - 1] : node;
         append_json_string(&buffer, &offset, &capacity,
-                           cml_ir_node_label(last, label, sizeof(label)));
+                           cml_ir_node_label(node, label, sizeof(label)));
         append_format(&buffer, &offset, &capacity, ",");
 
         append_format(&buffer, &offset, &capacity, "\"isDead\":%s,\"isFused\":%s",
@@ -678,36 +605,24 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
                       as_fused ? "true" : "false");
 
         if (as_fused) {
-            append_format(&buffer, &offset, &capacity, ",\"fusedKernelId\":\"%p\"",
-                          (void*)node->fused_kernel);
-        }
-
-        if (as_fused) {
             append_format(&buffer, &offset, &capacity, ",\"ops\":[");
-            FusedKernel* fk = node->fused_kernel;
-            for (int i = 0; i < fk->num_ops; i++) {
-                struct IRNode* sub = fk->ops[i];
-                if (i > 0)
+            for (int s = 0; s < fp->num_steps; s++) {
+                int refs[3] = {fp->a[s], fp->b[s], fp->c[s]};
+                char x[24];
+                if (s > 0)
                     append_format(&buffer, &offset, &capacity, ",");
-                append_format(&buffer, &offset, &capacity, "{");
-
-                append_format(&buffer, &offset, &capacity, "\"type\":");
-                append_json_string(&buffer, &offset, &capacity, uop_type_to_string(sub->type));
-                append_format(&buffer, &offset, &capacity, ",");
-
-                append_format(&buffer, &offset, &capacity, "\"inputs\":[");
-                for (int j = 0; j < sub->num_inputs; j++) {
-                    if (j > 0)
+                append_format(&buffer, &offset, &capacity, "{\"type\":");
+                append_json_string(&buffer, &offset, &capacity, uop_type_to_string(fp->op[s]));
+                append_format(&buffer, &offset, &capacity, ",\"inputs\":[");
+                for (int k = 0; k < 3 && refs[k] != FUSED_UNUSED_REF; k++) {
+                    if (k > 0)
                         append_format(&buffer, &offset, &capacity, ",");
                     append_json_string(&buffer, &offset, &capacity,
-                                       cml_ir_input_label(sub, j, label, sizeof(label)));
+                                       fused_ref_name(refs[k], x, sizeof(x)));
                 }
-                append_format(&buffer, &offset, &capacity, "],");
-
-                append_format(&buffer, &offset, &capacity, "\"output\":");
-                append_json_string(&buffer, &offset, &capacity,
-                                   cml_ir_node_label(sub, label, sizeof(label)));
-
+                snprintf(x, sizeof(x), "r%d", s);
+                append_format(&buffer, &offset, &capacity, "],\"output\":");
+                append_json_string(&buffer, &offset, &capacity, x);
                 append_format(&buffer, &offset, &capacity, "}");
             }
             append_format(&buffer, &offset, &capacity, "]");
@@ -732,6 +647,7 @@ char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized) {
 char* cml_ir_export_graph_json(CMLGraph_t ir) {
     if (!ir)
         return NULL;
+    analyze_usage(ir);
 
     char* buffer = cml_malloc(1024 * 1024);
     if (!buffer)
@@ -777,7 +693,7 @@ char* cml_ir_export_graph_json(CMLGraph_t ir) {
         append_json_string(&buffer, &offset, &capacity, uop_type_to_string(node->type));
 
         bool is_dead  = (!node->is_used && node->use_count == 0);
-        bool is_fused = (node->fused_kernel != NULL);
+        bool is_fused = node_fused_program(node) != NULL;
 
         append_format(&buffer, &offset, &capacity, ",\"is_dead\":%s,\"is_fused\":%s",
                       is_dead ? "true" : "false", is_fused ? "true" : "false");
@@ -785,11 +701,6 @@ char* cml_ir_export_graph_json(CMLGraph_t ir) {
         if (node->scope) {
             append_format(&buffer, &offset, &capacity, ",\"scope\":");
             append_json_string(&buffer, &offset, &capacity, node->scope);
-        }
-
-        if (node->fused_kernel) {
-            append_format(&buffer, &offset, &capacity, ",\"fusedKernelId\":\"%p\"",
-                          (void*)node->fused_kernel);
         }
 
         if (node->output) {

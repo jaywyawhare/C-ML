@@ -188,7 +188,8 @@ typedef enum {
     X(SOFTMAX_BWD, "SOFTMAX_BWD", COMPOSITE, 2)                                                    \
     X(LOG_SOFTMAX, "LOG_SOFTMAX", COMPOSITE, 1)                                                    \
     X(LOG_SOFTMAX_BWD, "LOG_SOFTMAX_BWD", COMPOSITE, 2)                                            \
-    X(SDPA, "SDPA", COMPOSITE, -1)
+    X(SDPA, "SDPA", COMPOSITE, -1)                                                                 \
+    X(CAST, "CAST", OTHER, 1)
 
 #define CML_UOP_ENUM_ENTRY(e, name, kind, arity) UOP_##e,
 typedef enum { CML_UOP_LIST(CML_UOP_ENUM_ENTRY) UOP_COUNT } UOpType;
@@ -831,6 +832,10 @@ typedef struct {
 } FlipParams;
 
 typedef struct {
+    DType dtype;
+} CastParams;
+
+typedef struct {
     int start_dim;
     int end_dim;
 } FlattenParams;
@@ -907,11 +912,19 @@ typedef struct {
 } ShrinkParams;
 
 /**
- * erfc(a) = 1 - erf(a)
+ * Lazy complementary error function erfc(a), evaluated directly (not as 1 - erf(a)).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
 Tensor* uop_erfc(Tensor* a);
+
+/**
+ * Lazy elementwise conversion of a to dtype; integer-to-integer conversions are exact.
+ * @param a (Tensor*)
+ * @param dtype (DType)
+ * @return (Tensor*)
+ */
+Tensor* uop_cast(Tensor* a, DType dtype);
 
 /**
  * a + t*(b-a)

@@ -14,6 +14,7 @@
 #include "ops/ir/internal.h"
 #include "alloc/cml_allocator.h"
 #include "tensor/realize.h"
+#include "core/cml_flags.h"
 #include "test_harness.h"
 
 static TensorConfig cfg = {
@@ -129,25 +130,24 @@ static int test_dce_roots(void) {
 }
 
 /**
- * DCE removes a whole dead chain, not only its last node, while the live cone survives.
+ * DCE removes a whole dead chain, not only its last node, while the live cone survives and still
+ * computes its value.
  * @return (int)
  */
 static int test_dce_removes_dead_chain(void) {
     cml_reset_ir_context();
-    float a[6]   = {1, 2, 3, 4, 5, 6};
-    Tensor* x    = mk23(a);
-    Tensor* dead = uop_sin(uop_exp(x));
-    Tensor* y    = uop_neg(uop_square(x));
+    float a[6]    = {1, 2, 3, 4, 5, 6};
+    Tensor* x     = mk23(a);
+    Tensor* dead  = uop_sin(uop_exp(x));
+    Tensor* y     = uop_neg(uop_square(x));
+    CMLGraph_t ir = cml_ir_get_or_create_context();
 
-    CMLGraph_t view = cml_ir_view(cml_ir_get_or_create_context());
-    int ok          = dead && y && view;
-    if (view) {
-        cml_ir_optimize(view);
-        ok &= view->tail != NULL;
-        for (struct IRNode* n = view->head; n; n = n->next)
-            ok &= n->type != UOP_EXP && n->type != UOP_SIN;
-        cml_ir_free(view);
-    }
+    int ok = dead && y && cml_ir_optimize(ir) == 0 && ir->tail != NULL;
+    for (struct IRNode* n = ir->head; n; n = n->next)
+        ok &= n->type != UOP_EXP && n->type != UOP_SIN;
+    const float* got = ok ? (const float*)tensor_data_ptr(y) : NULL;
+    for (int i = 0; i < 6; i++)
+        ok &= got && fabsf(got[i] + a[i] * a[i]) < 1e-5f;
 
     tensor_free(x);
     if (dead)
@@ -255,37 +255,55 @@ static int test_optimize_idempotent(void) {
 }
 
 /**
- * cml_ir_optimize rewrites in place, and its rewrites emit nodes without input tensors
- * (x * 2 -> x + x here); a view takes them while the live graph keeps computing y.
+ * cml_ir_optimize applies the executor's own preparation: the elementwise chain becomes one fused
+ * node, the graph export shows it, and executing the optimized graph gives the same values.
  * @return (int)
  */
-static int test_optimize_view_leaves_graph(void) {
+static int test_optimize_is_execution_pipeline(void) {
     cml_reset_ir_context();
-    float a[6]     = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f};
-    Tensor* x      = mk23(a);
-    Tensor* two    = tensor_full((int[]){2, 3}, 2, &cfg, 2.0f);
-    Tensor* y      = uop_mul(uop_exp(x), two);
-    CMLGraph_t ir  = cml_ir_get_or_create_context();
-    void* producer = y->ir_node;
+    float a[6]    = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f};
+    Tensor* x     = mk23(a);
+    Tensor* y     = uop_neg(uop_exp(uop_add(x, x)));
+    CMLGraph_t ir = cml_ir_get_or_create_context();
 
-    CMLGraph_t view = cml_ir_view(ir);
-    int ok          = view != NULL;
-    if (view) {
-        cml_ir_optimize(view);
-        char* json = cml_ir_export_graph_json(view);
-        ok &= json && strstr(json, "\"label\":\"ADD\"") && !strstr(json, "\"label\":\"MUL\"");
-        cml_free(json);
-        cml_ir_free(view);
-    }
-    ok &= y->ir_node == producer && y->ir_context == ir;
+    int ok    = y && cml_ir_optimize(ir) == 0;
+    int fused = 0;
+    for (struct IRNode* n = ir->head; ok && n; n = n->next)
+        fused += n->type == UOP_FUSED_ELEMENTWISE;
+    char* json = ok ? cml_ir_export_graph_json(ir) : NULL;
+    ok &= fused == 1 && json && strstr(json, "\"label\":\"FUSED_ELEMENTWISE\"") &&
+          strstr(json, "\"is_fused\":true");
+    cml_free(json);
 
-    tensor_ensure_executed(y);
-    const float* got = (const float*)tensor_data_ptr(y);
+    const float* got = ok ? (const float*)tensor_data_ptr(y) : NULL;
     for (int i = 0; i < 6; i++)
-        ok &= got && fabsf(got[i] - 2.0f * expf(a[i])) < 1e-4f;
+        ok &= got && fabsf(got[i] + expf(a[i] + a[i])) <= 1e-5f * expf(a[i] + a[i]);
 
     tensor_free(x);
-    tensor_free(two);
+    tensor_free(y);
+    cml_reset_ir_context();
+    return ok;
+}
+
+/**
+ * The viz kernel report is captured from the real execution: before preparation it lists the
+ * separate ops, after it the fused kernel that actually ran.
+ * @return (int)
+ */
+static int test_viz_kernels_show_execution(void) {
+    cml_reset_ir_context();
+    int prev   = cml_flag_push(CML_FLAG_VIZ, 1);
+    float a[6] = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f};
+    Tensor* x  = mk23(a);
+    Tensor* y  = uop_neg(uop_exp(uop_add(x, x)));
+    int ok     = y && tensor_data_ptr(y) != NULL;
+    char* json = ok ? cml_ir_viz_kernels_json() : NULL;
+    cml_flag_pop(CML_FLAG_VIZ, prev);
+    const char* opt = json ? strstr(json, "\"optimized\":") : NULL;
+    ok &= opt && strstr(json, "kernel_EXP") && strstr(json, "kernel_EXP") < opt &&
+          strstr(opt, "\"isFused\":true") && !strstr(opt, "kernel_EXP");
+    cml_free(json);
+    tensor_free(x);
     tensor_free(y);
     cml_reset_ir_context();
     return ok;
@@ -356,7 +374,8 @@ int main(void) {
     TEST(cse_interning);
     TEST(pattern_matcher_contract);
     TEST(optimize_idempotent);
-    TEST(optimize_view_leaves_graph);
+    TEST(optimize_is_execution_pipeline);
+    TEST(viz_kernels_show_execution);
     TEST(edges_stay_in_graph_after_fusion);
     TEST(export_json_residual_chain);
 

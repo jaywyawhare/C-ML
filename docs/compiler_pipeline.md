@@ -32,7 +32,7 @@ IR Graph (CMLGraph_t)
     |   See: linearization.md
     |
     v
-[5] Code Generation               (gpu/cstyle.h, aot.h, gpu/ptx_codegen.h, gpu/spirv_codegen.h)
+[5] Code Generation               (gpu/cstyle.h, aot.h, gpu/ptx_codegen.h, gpu/vk_shaders.h)
     |   - C-style renderer, fused AOT C kernels, PTX, SPIR-V
     |
     v
@@ -188,7 +188,7 @@ Fused CPU kernels are emitted as C by the fused AOT path (`include/ops/ir/aot.h`
 
 **Header:** `include/ops/ir/gpu/ptx_codegen.h`
 
-Standalone PTX assembly generation targeting sm_50+. Supports unary, binary, fill, where, reduction, matmul, tiled matmul, and conv2d kernels. All `.f32` precision.
+Standalone PTX assembly generation targeting sm_50+. Supports unary, binary, fill, where, reduction, matmul, and conv2d kernels; the only PTX generator (CUDA and the NVIDIA direct driver both use it). All `.f32` precision.
 
 ```c
 CMLPTXCodegen* cml_ptx_codegen_create(int sm_version, struct CMLCUDABackend* cuda);
@@ -198,32 +198,14 @@ char* cml_ptx_gen_unary(CMLPTXCodegen* cg, UOpType op, const char* name);
 char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* name);
 char* cml_ptx_gen_reduction(CMLPTXCodegen* cg, UOpType op, const char* name);
 char* cml_ptx_gen_matmul(CMLPTXCodegen* cg, const char* name);
-char* cml_ptx_gen_tiled_matmul(CMLPTXCodegen* cg, const char* name);  // 16x16 tiles via NVRTC
+char* cml_ptx_gen_node(CMLPTXCodegen* cg, const struct IRNode* node, const char* name, int* arity);
 char* cml_ptx_gen_conv2d(CMLPTXCodegen* cg, const char* name);        // direct conv2d via NVRTC
 int   cml_ptx_execute_graph(CMLPTXCodegen* cg, CMLGraph_t ir);
 ```
 
-### SPIR-V Codegen
+### Vulkan SPIR-V
 
-**Header:** `include/ops/ir/gpu/spirv_codegen.h`
-
-Generates SPIR-V binary modules for Vulkan compute shaders. Uses `GlobalInvocationID` thread indexing and storage buffer bindings. Default workgroup size: 256x1x1.
-
-```c
-CMLSPIRVCodegen* cml_spirv_codegen_create(void);
-void cml_spirv_codegen_destroy(CMLSPIRVCodegen* cg);
-
-uint32_t* cml_spirv_gen_unary(CMLSPIRVCodegen* cg, UOpType op, const char* name, size_t* out_size);
-uint32_t* cml_spirv_gen_binary(CMLSPIRVCodegen* cg, UOpType op, const char* name, size_t* out_size);
-uint32_t* cml_spirv_gen_reduction(CMLSPIRVCodegen* cg, UOpType op, const char* name, size_t* out_size);
-uint32_t* cml_spirv_gen_matmul(CMLSPIRVCodegen* cg, const char* name, size_t* out_size);
-uint32_t* cml_spirv_gen_fill(CMLSPIRVCodegen* cg, float value, const char* name, size_t* out_size);
-
-SPIRVBuilder* spirv_builder_create(void);
-void          spirv_builder_emit(SPIRVBuilder* b, uint32_t word);
-uint32_t      spirv_builder_alloc_id(SPIRVBuilder* b);
-uint32_t*     spirv_builder_finalize(SPIRVBuilder* b, size_t* out_size);
-```
+Vulkan runs the glslc-compiled shaders embedded in `include/ops/ir/gpu/vk_shaders.h` (regenerate with `tools/gen_vk_shaders.sh`).
 
 
 ## Stage 6: Kernel Cache

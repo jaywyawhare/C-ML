@@ -443,6 +443,23 @@ static bool aot_fused_operands_ok(struct IRNode* node, Tensor* output) {
 }
 
 /**
+ * Whether every movement index map of a fused node stays inside its operand.
+ * @param node struct IRNode*
+ * @return bool
+ */
+static bool aot_fused_index_maps_ok(struct IRNode* node) {
+    FusedElementwiseParams* fp = node->params;
+    for (int k = 0; fp->in_index && k < node->num_inputs; k++) {
+        if (!fp->in_index[k])
+            continue;
+        for (size_t i = 0; i < node->output->numel; i++)
+            if (fp->in_index[k][i] < 0 || (uint64_t)fp->in_index[k][i] >= node->inputs[k]->numel)
+                return false;
+    }
+    return true;
+}
+
+/**
  * Emit a fused elementwise loop; index maps are baked when index_base < 0, else read from
  * inputs[index_base..].
  * @param cf FILE*
@@ -463,15 +480,13 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
     bool typed = node->output->dtype != DTYPE_FLOAT32;
     for (int k = 0; k < node->num_inputs; k++)
         typed |= node->inputs[k]->dtype != DTYPE_FLOAT32;
+    if (!aot_fused_index_maps_ok(node))
+        return false;
     fprintf(cf, "    {\n");
     if (fp->in_index) {
         for (int k = 0; k < node->num_inputs; k++) {
             if (!fp->in_index[k])
                 continue;
-            for (size_t i = 0; i < node->output->numel; i++)
-                if (fp->in_index[k][i] < 0 ||
-                    (uint64_t)fp->in_index[k][i] >= node->inputs[k]->numel)
-                    return false;
             if (index_base >= 0) {
                 fprintf(cf, "    const int64_t* ix%d = (const int64_t*)inputs[%d]->aligned;\n", k,
                         index_base++);
@@ -1792,22 +1807,74 @@ static CMLAOTModel* aot_compile_cached(struct CMLGraph* graph, const AOTCompileO
 }
 
 /**
- * Look up the compiled model for `source` in the default kernel cache, taking a reference.
- * Caller holds g_aot_cache_lock.
+ * Serialize everything the single-node fused emitter reads with runtime index maps: the output's
+ * dtype and shape, each operand's dtype, size, first-occurrence slot and index-map presence, and
+ * the step program with its constants. Equal keys emit identical source. NULL when the node is
+ * not emittable or memory runs out.
+ * @param node (struct IRNode*)
+ * @param len_out (size_t*)
+ * @return (char*)
+ */
+static char* aot_fused_key(struct IRNode* node, size_t* len_out) {
+    FusedElementwiseParams* fp = node->params;
+    Tensor* out                = node->output;
+    int ns = fp->num_steps, ni = node->num_inputs;
+    size_t len = 5 * sizeof(int) + sizeof(size_t) + (size_t)out->ndim * sizeof(int) +
+                 (size_t)ni * (3 * sizeof(int) + sizeof(size_t)) +
+                 (size_t)ns * (sizeof(UOpType) + 3 * sizeof(int) + sizeof(float));
+    char* key = malloc(len);
+    if (!key)
+        return NULL;
+    char* w = key;
+#define AOT_KEY_PUT(ptr, n)                                                                        \
+    do {                                                                                           \
+        memcpy(w, (ptr), (n));                                                                     \
+        w += (n);                                                                                  \
+    } while (0)
+    int head[5] = {(int)out->dtype, out->ndim, ni, ns, fp->konst != NULL};
+    AOT_KEY_PUT(head, sizeof(head));
+    AOT_KEY_PUT(&out->numel, sizeof(size_t));
+    AOT_KEY_PUT(out->shape, (size_t)out->ndim * sizeof(int));
+    for (int k = 0; k < ni; k++) {
+        Tensor* in = node->inputs[k];
+        int first  = k;
+        for (int j = 0; j < k; j++)
+            if (node->inputs[j] == in) {
+                first = j;
+                break;
+            }
+        int desc[3] = {(int)in->dtype, first, fp->in_index && fp->in_index[k]};
+        AOT_KEY_PUT(desc, sizeof(desc));
+        AOT_KEY_PUT(&in->numel, sizeof(size_t));
+    }
+    AOT_KEY_PUT(fp->op, (size_t)ns * sizeof(UOpType));
+    AOT_KEY_PUT(fp->a, (size_t)ns * sizeof(int));
+    AOT_KEY_PUT(fp->b, (size_t)ns * sizeof(int));
+    AOT_KEY_PUT(fp->c, (size_t)ns * sizeof(int));
+    if (fp->konst)
+        AOT_KEY_PUT(fp->konst, (size_t)ns * sizeof(float));
+#undef AOT_KEY_PUT
+    *len_out = (size_t)(w - key);
+    return key;
+}
+
+/**
+ * Look up the compiled model for the fused-node key `desc` in the default kernel cache, taking a
+ * reference. Caller holds g_aot_cache_lock.
  * @param cache (CMLKernelCache*)
  * @param key (uint64_t)
- * @param source (const char*)
- * @param source_len (size_t)
+ * @param desc (const char*)
+ * @param desc_len (size_t)
  * @param entry_out (CMLKernelEntry**)
  * @return (CMLAOTModel*)
  */
-static CMLAOTModel* aot_cache_get(CMLKernelCache* cache, uint64_t key, const char* source,
-                                  size_t source_len, CMLKernelEntry** entry_out) {
+static CMLAOTModel* aot_cache_get(CMLKernelCache* cache, uint64_t key, const char* desc,
+                                  size_t desc_len, CMLKernelEntry** entry_out) {
     CMLKernelEntry* entry = cml_kernel_cache_lookup(cache, key);
     CMLAOTModel* cached   = entry ? entry->compiled : NULL;
     *entry_out            = entry;
-    if (cached && cached->cache_key_len == source_len &&
-        memcmp(cached->cache_key, source, source_len) == 0) {
+    if (cached && cached->cache_key_len == desc_len &&
+        memcmp(cached->cache_key, desc, desc_len) == 0) {
         __atomic_add_fetch(&cached->ref_count, 1, __ATOMIC_RELAXED);
         return cached;
     }
@@ -1816,16 +1883,41 @@ static CMLAOTModel* aot_cache_get(CMLKernelCache* cache, uint64_t key, const cha
 #endif
 
 /**
- * Compile a fused elementwise node to a native kernel. Compiled kernels are shared through the
- * default kernel cache, keyed by their generated source; the C compiler runs outside the cache
- * lock and its output is kept on disk for later processes.
+ * Compile a fused elementwise node to a native kernel. Kernels are shared through the default
+ * kernel cache under a key holding everything the emitter reads, so a repeated node skips source
+ * generation; on a miss the source is emitted and compiled outside the cache lock, and kept on
+ * disk (keyed by the source) for later processes.
  * @param node struct IRNode*
  * @return CMLAOTModel*
  */
 CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
 #ifdef CML_HAS_LLVM_BACKEND
-    if (!node || node->type != UOP_FUSED_ELEMENTWISE || !node->output)
+    FusedElementwiseParams* fp = node ? node->params : NULL;
+    if (!node || node->type != UOP_FUSED_ELEMENTWISE || !node->output || !fp ||
+        fp->num_steps <= 0 || fp->num_steps > 256 || !fp->op || !fp->a || !fp->b || !fp->c ||
+        !node->inputs || node->num_inputs <= 0 || node->num_inputs > 32 ||
+        !aot_fused_operands_ok(node, node->output) || !aot_fused_index_maps_ok(node))
         return NULL;
+    size_t desc_len = 0;
+    char* desc      = aot_fused_key(node, &desc_len);
+    if (!desc)
+        return NULL;
+    uint64_t key = cml_fnv1a_bytes((uint64_t)CML_KERNEL_CPU_AOT, desc, desc_len);
+    pthread_once(&g_aot_cache_once, aot_cache_init);
+    CMLKernelCache* cache = cml_kernel_cache_get_default();
+    if (!cache) {
+        free(desc);
+        return NULL;
+    }
+    CMLKernelEntry* entry;
+    pthread_mutex_lock(&g_aot_cache_lock);
+    CMLAOTModel* cached = aot_cache_get(cache, key, desc, desc_len, &entry);
+    pthread_mutex_unlock(&g_aot_cache_lock);
+    if (cached) {
+        free(desc);
+        return cached;
+    }
+
     struct IRNode copy      = *node;
     copy.next               = NULL;
     struct CMLGraph graph   = {.head = &copy, .tail = &copy, .node_count = 1};
@@ -1837,36 +1929,22 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
     bool emitted = mem && aot_emit_source(mem, &graph, &opts, opts.function_name, NULL, 0);
     if (mem)
         fclose(mem);
-    if (!emitted) {
-        free(source);
-        return NULL;
-    }
-    uint64_t key = cml_fnv1a_bytes((uint64_t)CML_KERNEL_CPU_AOT, source, source_len);
-    pthread_once(&g_aot_cache_once, aot_cache_init);
-    CMLKernelCache* cache = cml_kernel_cache_get_default();
-    if (!cache) {
-        free(source);
-        return NULL;
-    }
-    CMLKernelEntry* entry;
-    pthread_mutex_lock(&g_aot_cache_lock);
-    CMLAOTModel* cached = aot_cache_get(cache, key, source, source_len, &entry);
-    pthread_mutex_unlock(&g_aot_cache_lock);
-    if (cached) {
-        free(source);
-        return cached;
-    }
-
-    CMLAOTModel* model = aot_compile_cached(&graph, &opts, key, source, source_len);
+    CMLAOTModel* model =
+        emitted
+            ? aot_compile_cached(&graph, &opts,
+                                 cml_fnv1a_bytes((uint64_t)CML_KERNEL_CPU_AOT, source, source_len),
+                                 source, source_len)
+            : NULL;
+    free(source);
     if (!model) {
-        free(source);
+        free(desc);
         return NULL;
     }
-    model->cache_key     = source;
-    model->cache_key_len = source_len;
+    model->cache_key     = desc;
+    model->cache_key_len = desc_len;
 
     pthread_mutex_lock(&g_aot_cache_lock);
-    cached = aot_cache_get(cache, key, source, source_len, &entry);
+    cached = aot_cache_get(cache, key, desc, desc_len, &entry);
     if (cached) {
         pthread_mutex_unlock(&g_aot_cache_lock);
         cml_aot_free(model);

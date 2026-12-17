@@ -1,5 +1,6 @@
 #include "ops/ir/ir.h"
 #include "ops/ir/execution.h"
+#include "ops/ir/export.h"
 #include "ops/uops.h"
 #include "optim/kernels.h"
 #include "ops/ir/internal.h"
@@ -6663,6 +6664,9 @@ void cml_ir_clear_executed(CMLGraph_t ir) {
     ir->is_executed = false;
 }
 
+static __thread char* g_viz_kernels_before = NULL;
+static __thread char* g_viz_kernels_after  = NULL;
+
 /**
  * Fuse elementwise chains and consumer epilogues. A fresh gradient-free graph decomposes first so
  * movement ops fuse; graphs already decomposed once, or carrying gradients, fuse first so
@@ -6670,7 +6674,8 @@ void cml_ir_clear_executed(CMLGraph_t ir) {
  * @param ir (CMLGraph_t)
  * @return (void)
  */
-static void ir_prepare_cpu(CMLGraph_t ir) {
+void cml_ir_prepare_cpu(CMLGraph_t ir) {
+    char* before = cml_viz_enabled() ? cml_ir_export_kernel_analysis(ir, false) : NULL;
     if (cml_ir_use_fusion_scheduler()) {
         bool has_grad = false;
         for (struct IRNode* p = ir->head; p && !has_grad; p = p->next)
@@ -6681,6 +6686,28 @@ static void ir_prepare_cpu(CMLGraph_t ir) {
         cml_ir_fuse_into_consumers(ir);
     }
     cml_ir_decompose(ir);
+    if (before) {
+        cml_free(g_viz_kernels_before);
+        cml_free(g_viz_kernels_after);
+        g_viz_kernels_before = before;
+        g_viz_kernels_after  = cml_ir_export_kernel_analysis(ir, false);
+    }
+}
+
+/**
+ * Viz kernels.json body: this thread's kernel analysis before and after the latest CPU graph
+ * preparation, or NULL when none was recorded (caller frees).
+ * @return (char*)
+ */
+char* cml_ir_viz_kernels_json(void) {
+    if (!g_viz_kernels_before)
+        return NULL;
+    const char* after = g_viz_kernels_after ? g_viz_kernels_after : "{}";
+    size_t n          = strlen(g_viz_kernels_before) + strlen(after) + 32;
+    char* json        = cml_malloc(n);
+    if (json)
+        snprintf(json, n, "{\"unoptimized\":%s,\"optimized\":%s}", g_viz_kernels_before, after);
+    return json;
 }
 
 /**
@@ -6693,7 +6720,7 @@ int cml_ir_reexecute(CMLGraph_t ir) {
     if (!ir)
         return -1;
     cml_ir_clear_executed(ir);
-    ir_prepare_cpu(ir);
+    cml_ir_prepare_cpu(ir);
     return cpu_execute_ir(ir);
 }
 
@@ -6731,7 +6758,7 @@ static int ir_execute_cpu_impl(CMLGraph_t ir) {
         return -1;
     }
 
-    ir_prepare_cpu(ir);
+    cml_ir_prepare_cpu(ir);
 
     if (cml_tinyjit_active() && !g_in_jit) {
         if (!g_tinyjit)
@@ -6902,7 +6929,7 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
     }
 
     if ((target_node == ir->tail || !target_node->next) && !cml_in_eager_realize()) {
-        ir_prepare_cpu(ir);
+        cml_ir_prepare_cpu(ir);
         return cpu_execute_ir(ir);
     }
 

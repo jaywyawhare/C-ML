@@ -156,7 +156,7 @@ void kernel_cache_clear(CMLKernelCache* cache) {
 }
 
 /**
- * Hash a graph plus input shapes/dtypes and backend into a cache key.
+ * Hash a graph's complete code hash plus input shapes/dtypes and backend into a cache key.
  * @param ir (CMLGraph_t)
  * @param inputs (Tensor**)
  * @param num_inputs (int)
@@ -182,7 +182,7 @@ uint64_t cml_kernel_cache_compute_hash(CMLGraph_t ir, Tensor** inputs, int num_i
         }
     }
 
-    uint64_t g = cml_ir_graph_hash(ir);
+    uint64_t g = cml_ir_graph_code_hash(ir);
     hash       = fnv1a_hash_size(hash, (size_t)g);
 
     return hash;

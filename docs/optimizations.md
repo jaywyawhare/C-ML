@@ -385,311 +385,43 @@ for (int i0 = 0; i0 < M; i0 += BLOCK) {
 
 ## 5. IR Graph Optimizations
 
-**Files:** `include/ops/ir/optimization.h`, `src/ops/ir/optimization.c`
+**Files:** `include/ops/ir/optimization.h`, `src/ops/ir/optimization.c`, `src/ops/ir/execution.c`
 
 ### 5.1 Optimization Pipeline
 
+Every CPU execute prepares the graph with `cml_ir_prepare_cpu()`: decomposition of composite ops
+into primitives, elementwise fusion (`cml_ir_fuse_elementwise`) and consumer folding
+(`cml_ir_fuse_into_consumers`). `cml_ir_optimize()` applies that same preparation ahead of time,
+after removing dead nodes, so the graph it leaves is exactly what execution runs:
+
 ```c
 int cml_ir_optimize(CMLGraph_t ir) {
-    // Pass 1: Build dependency graph
-    build_dependency_graph(ir);
-
-    // Pass 2: Mark reachable nodes (for DCE)
-    mark_reachable_nodes(ir);
-
-    // Pass 3: Remove dead nodes
+    mark_reachable_nodes(ir);   // roots: the tail and externally referenced outputs
     remove_dead_nodes(ir);
-
-    // Pass 4: Rebuild dependencies after DCE
-    build_dependency_graph(ir);
-
-    // Pass 5: Fuse operations
-    fuse_operations(ir);
-
-    // Pass 6: Reorder for cache locality
-    reorder_for_cache_locality(ir);
-
+    cml_ir_prepare_cpu(ir);     // decompose + fuse, as the executor does
     return 0;
 }
 ```
+
+With `VIZ=1` the preparation also records the kernel analysis before and after it, which the
+visualizer writes to `kernels.json`.
 
 ### 5.2 Dead Code Elimination (DCE)
 
-Uses DFS from outputs to mark reachable nodes:
-
-```c
-static void mark_reachable_nodes(CMLGraph_t ir) {
-    // Mark all as unused initially
-    struct IRNode* node = ir->head;
-    while (node) {
-        node->is_used = false;
-        node = node->next;
-    }
-
-    // DFS from tail (output) node
-    struct IRNode* stack[256];
-    int stack_top = 0;
-
-    if (ir->tail) {
-        stack[stack_top++] = ir->tail;
-        ir->tail->is_used = true;
-    }
-
-    while (stack_top > 0) {
-        struct IRNode* current = stack[--stack_top];
-
-        // Mark all input producers as used
-        for (int i = 0; i < current->num_inputs; i++) {
-            struct IRNode* producer = cml_ir_producer(current, i);
-            if (producer && !producer->is_used) {
-                producer->is_used = true;
-                stack[stack_top++] = producer;
-            }
-        }
-    }
-}
-
-static int remove_dead_nodes(CMLGraph_t ir) {
-    struct IRNode* prev = NULL;
-    struct IRNode* node = ir->head;
-    int removed = 0;
-
-    while (node) {
-        struct IRNode* next = node->next;
-
-        if (!node->is_used && node->use_count == 0) {
-            // Remove from linked list
-            if (prev) prev->next = next;
-            else ir->head = next;
-
-            // Clear tensor references to prevent dangling pointers
-            if (node->output) {
-                node->output->ir_node = NULL;
-                node->output->ir_context = NULL;
-            }
-
-            free(node);
-            ir->node_count--;
-            removed++;
-        } else {
-            prev = node;
-        }
-        node = next;
-    }
-    return 0;
-}
-```
-
-### 5.3 Dependency Graph Construction
-
-```c
-static int build_dependency_graph(CMLGraph_t ir) {
-    // Pass 1: Initialize use counts
-    struct IRNode* node = ir->head;
-    while (node) {
-        node->use_count = 0;
-        node = node->next;
-    }
-
-    // Pass 2: For each node, find its producers
-    node = ir->head;
-    while (node) {
-        for (int i = 0; i < node->num_inputs; i++) {
-            struct IRNode* producer = cml_ir_producer(node, i);
-            if (producer) {
-                if (producer->use_count >= producer->users_capacity) {
-                    int new_cap = producer->users_capacity == 0 ? 4 : producer->users_capacity * 2;
-                    producer->users = realloc(producer->users, new_cap * sizeof(struct IRNode*));
-                    producer->users_capacity = new_cap;
-                }
-                producer->users[producer->use_count++] = node;
-            }
-        }
-        node = node->next;
-    }
-    return 0;
-}
-```
-
-### 5.4 Cache Locality Reordering
-
-Uses Kahn's algorithm for topological sort:
-
-```c
-static int reorder_for_cache_locality(CMLGraph_t ir) {
-    // Calculate in-degrees
-    int* in_degree = calloc(ir->node_count, sizeof(int));
-    for (int i = 0; i < ir->node_count; i++) {
-        for (int j = 0; j < all_nodes[i]->num_inputs; j++) {
-            struct IRNode* producer = cml_ir_producer(all_nodes[i], j);
-            if (producer) in_degree[i]++;
-        }
-    }
-
-    // Queue nodes with no dependencies
-    struct IRNode** queue = malloc(ir->node_count * sizeof(struct IRNode*));
-    int queue_front = 0, queue_back = 0;
-
-    for (int i = 0; i < ir->node_count; i++) {
-        if (in_degree[i] == 0) {
-            queue[queue_back++] = all_nodes[i];
-        }
-    }
-
-    // Topological sort
-    struct IRNode** sorted = malloc(ir->node_count * sizeof(struct IRNode*));
-    int sorted_count = 0;
-
-    while (queue_front < queue_back) {
-        struct IRNode* current = queue[queue_front++];
-        sorted[sorted_count++] = current;
-
-        // Decrease in-degree of dependent nodes
-        for (int i = 0; i < ir->node_count; i++) {
-            if (depends_on(all_nodes[i], current)) {
-                in_degree[i]--;
-                if (in_degree[i] == 0) {
-                    queue[queue_back++] = all_nodes[i];
-                }
-            }
-        }
-    }
-
-    // Rebuild linked list in sorted order
-    ir->head = sorted[0];
-    ir->tail = sorted[sorted_count - 1];
-    for (int i = 0; i < sorted_count - 1; i++) {
-        sorted[i]->next = sorted[i + 1];
-    }
-    sorted[sorted_count - 1]->next = NULL;
-
-    return 0;
-}
-```
-
+A worklist walk from the tail and every output with external references marks the live cone;
+unmarked nodes are unlinked and destroyed.
 
 ## 6. Operation Fusion
 
-**Files:** `src/ops/ir/optimization.c`
+**Files:** `src/ops/ir/fuse_elementwise.c`
 
-### 6.1 Fusion Patterns
-
-C-ML recognizes and fuses 11+ patterns:
-
-| Pattern                 | Transformation           | Benefit                             |
-| ----------------------- | ------------------------ | ----------------------------------- |
-| MUL + ADD               | FMA (Fused Multiply-Add) | Single instruction, better accuracy |
-| NEG + ADD               | SUB                      | Eliminate negation                  |
-| EXP + LOG               | Identity                 | Eliminate both ops                  |
-| MUL + DIV               | Identity                 | (a\*b)/a -> b                       |
-| SQRT + MUL              | sqrt_mul                 | Combined kernel                     |
-| EXP + RECIP             | exp_recip                | 1/exp(x) kernel                     |
-| NEG + EXP               | exp(-x)                  | Common in sigmoid                   |
-| LOG + MUL               | log(x)\*y                | Common in losses                    |
-| Elementwise chain       | Fused kernel             | Reduce memory traffic               |
-| ADD + MUL               | Chained kernel           | Cache locality                      |
-| Reduction + Elementwise | Combined                 | SUM + DIV for mean                  |
-
-### 6.2 Fusion Detection
-
-```c
-static bool can_fuse_operations(struct IRNode* node1, struct IRNode* node2,
-                                FusionType* fusion_type) {
-    // Must be producer-consumer relationship
-    if (!node_uses_output(node1, node2)) return false;
-
-    // Pattern 1: MUL + ADD -> FMA
-    if (node1->type == UOP_MUL && node2->type == UOP_ADD) {
-        *fusion_type = FUSION_FMA;
-        return true;
-    }
-
-    // Pattern 2: NEG + ADD -> SUB
-    if (node1->type == UOP_NEG && node2->type == UOP_ADD) {
-        *fusion_type = FUSION_NEG_ADD;
-        return true;
-    }
-
-    // Pattern 7: Elementwise chain (general)
-    bool node1_is_elementwise = (node1->type == UOP_ADD || node1->type == UOP_MUL ||
-                                  node1->type == UOP_EXP || node1->type == UOP_LOG || ...);
-    bool node2_is_elementwise = (node2->type == UOP_ADD || node2->type == UOP_MUL || ...);
-
-    if (node1_is_elementwise && node2_is_elementwise && node1->use_count == 1) {
-        *fusion_type = FUSION_CHAIN_ELEMENTWISE;
-        return true;
-    }
-
-    return false;
-}
-```
-
-### 6.3 Chain Fusion
-
-Finds longest chains of fusable operations:
-
-```c
-static int find_fusable_chain(struct IRNode* start, struct IRNode** chain, int max_chain) {
-    chain[0] = start;
-    int chain_len = 1;
-    struct IRNode* current = start;
-
-    // Follow chain while operations can be fused
-    while (chain_len < max_chain && current->use_count == 1) {
-        struct IRNode* next = current->users[0];
-        if (!next || next->is_fused) break;
-
-        // Verify producer-consumer relationship
-        if (!node_uses_output(current, next)) break;
-
-        FusionType fusion_type;
-        if (can_fuse_operations(current, next, &fusion_type)) {
-            // Don't fuse identical ops (e.g., ADD -> ADD)
-            if (current->type != next->type) {
-                chain[chain_len++] = next;
-                current = next;
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    return chain_len;
-}
-```
-
-### 6.4 Fusion Application
-
-```c
-static int apply_fusion(struct IRNode* node1, struct IRNode* node2, FusionType fusion_type) {
-    switch (fusion_type) {
-    case FUSION_FMA: {
-        // MUL + ADD -> FMA: a * b + c
-        LOG_DEBUG("Fused MUL+ADD -> FMA");
-
-        struct IRNode* ops[] = {node1, node2};
-        FusedKernel* kernel = create_fused_kernel(ops, 2, FUSION_FMA);
-        node1->fused_kernel = kernel;
-        node2->fused_kernel = kernel;
-        node1->is_fused = true;
-        node2->is_fused = true;
-        break;
-    }
-
-    case FUSION_NEG_ADD: {
-        // NEG + ADD -> SUB: -a + b -> b - a
-        // Transform ADD to SUB and swap inputs
-        node2->type = UOP_SUB;
-        // ... swap input order
-        break;
-    }
-    // ... other patterns
-    }
-    return 0;
-}
-```
-
+Maximal single-use elementwise trees collapse into one `UOP_FUSED_ELEMENTWISE` node whose
+params hold a step program (`op`, operand refs `a`/`b`/`c`, constants `konst`); intermediates
+live in registers. Movement inputs (reshape, permute, expand, shrink, flip) over a contiguous
+base are read through per-input index maps instead of being materialized. Elementwise producers
+also fold into single-axis reductions (prologues) and into matmuls (epilogues). With the LLVM
+backend each fused node is compiled to a native kernel, cached by everything the code generator
+reads.
 
 ## 7. LLVM JIT Backend
 

@@ -563,6 +563,19 @@ static void vjp_erf(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
     gm_accum(m, a,
              uop_mul(g, uop_mul(ad_k(a, 1.1283791670955126f), uop_exp(uop_neg(uop_square(a))))));
 }
+/** @brief d(erfc a) = -2/sqrt(pi) * exp(-a^2). */
+static void vjp_erfc(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a,
+             uop_mul(g, uop_mul(ad_k(a, -1.1283791670955126f), uop_exp(uop_neg(uop_square(a))))));
+}
+/** @brief d(cast a) = g converted back to a's dtype. */
+static void vjp_cast(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    gm_accum(m, a, g->dtype == a->dtype ? g : uop_cast(g, a->dtype));
+}
 /** @brief d(sinh a) = cosh a. */
 static void vjp_sinh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
@@ -1317,6 +1330,8 @@ static void grad_pm_build_once(void) {
     grad_rule_register(UOP_ACOSH, vjp_acosh);
     grad_rule_register(UOP_ATANH, vjp_atanh);
     grad_rule_register(UOP_ERF, vjp_erf);
+    grad_rule_register(UOP_ERFC, vjp_erfc);
+    grad_rule_register(UOP_CAST, vjp_cast);
     grad_rule_register(UOP_SINH, vjp_sinh);
     grad_rule_register(UOP_COSH, vjp_cosh);
     grad_rule_register(UOP_LOG2, vjp_log2);
@@ -1813,39 +1828,6 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
 }
 
 /**
- * Drop NULL and repeated entries from the grad-publish log in place, keeping first occurrences in
- * order.
- * @param ir (CMLGraph_t)
- * @return (void)
- */
-static void grad_publish_compact(CMLGraph_t ir) {
-    int n = ir->grad_publish_count;
-    if (n == 0)
-        return;
-    int nslots = 1;
-    while (nslots < 2 * n)
-        nslots <<= 1;
-    Tensor** set = cml_calloc((size_t)nslots, sizeof(Tensor*));
-    if (!set)
-        return;
-    int w = 0;
-    for (int i = 0; i < n; i++) {
-        Tensor* t = ir->grad_publish_log[i];
-        if (!t)
-            continue;
-        int h = gm_hash(t, nslots);
-        while (set[h] && set[h] != t)
-            h = (h + 1) & (nslots - 1);
-        if (set[h])
-            continue;
-        set[h]                    = t;
-        ir->grad_publish_log[w++] = t;
-    }
-    cml_free(set);
-    ir->grad_publish_count = w;
-}
-
-/**
  * Report an op whose VJP emitted no gradient although an input needs one: error under
  * CML_STRICT_GRAD, else warn once per op.
  * @param nd struct IRNode*
@@ -2014,18 +1996,7 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
     for (int i = 0; i < map.count; i++) {
         Tensor* v = map.items[i].val;
         if (v && v->requires_grad) {
-            if (ir->grad_publish_count == ir->grad_publish_cap)
-                grad_publish_compact(ir);
-            if (ir->grad_publish_count == ir->grad_publish_cap) {
-                int ncap      = ir->grad_publish_cap ? ir->grad_publish_cap * 2 : 16;
-                Tensor** grow = cml_realloc(ir->grad_publish_log, (size_t)ncap * sizeof(Tensor*));
-                if (grow) {
-                    ir->grad_publish_log = grow;
-                    ir->grad_publish_cap = ncap;
-                }
-            }
-            if (ir->grad_publish_count < ir->grad_publish_cap)
-                ir->grad_publish_log[ir->grad_publish_count++] = v;
+            cml_ir_grad_log_append(ir, v);
             v->grad_nonleaf = !tensor_is_leaf(v);
 
             Tensor* newg = map.items[i].grad;

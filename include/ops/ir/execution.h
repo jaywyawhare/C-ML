@@ -119,6 +119,21 @@ void cml_ir_fuse_set_allow_grad(int on);
 int cml_ir_fuse_into_consumers(CMLGraph_t ir);
 
 /**
+ * Apply the CPU executor's graph preparation in place: decomposition plus the fusion passes. With
+ * VIZ on it also records the kernel analysis before and after, for cml_ir_viz_kernels_json.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+void cml_ir_prepare_cpu(CMLGraph_t ir);
+
+/**
+ * Viz kernels.json body: this thread's kernel analysis before and after the latest CPU graph
+ * preparation, or NULL when none was recorded (caller frees).
+ * @return (char*)
+ */
+char* cml_ir_viz_kernels_json(void);
+
+/**
  * Split a single-axis reduce over an input of rank >= 2 into outer, axis length and inner extents.
  * @param shape (const int*)
  * @param ndim (int)

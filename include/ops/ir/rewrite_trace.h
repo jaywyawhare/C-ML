@@ -34,7 +34,7 @@ void cml_rewrite_trace_record(const char* rule, const char* op, const char* from
                               double dur_us);
 
 /**
- * Drop all recorded events and passes; cml_ir_optimize does this before its rewrite rules.
+ * Drop all recorded events and passes.
  * @return (void)
  */
 void cml_rewrite_trace_reset(void);

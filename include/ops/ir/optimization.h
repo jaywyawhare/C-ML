@@ -8,8 +8,8 @@ extern "C" {
 #endif
 
 /**
- * Run DCE, rewrite rules, fusion tagging and reordering on @p ir in place. Rewrites can leave
- * tensors nothing to compute them, so optimize a cml_ir_view to inspect a graph that will run.
+ * Optimize @p ir in place ahead of execution: dead-code elimination, then the executor's own
+ * decomposition and fusion passes, leaving the graph execution will run.
  * @param ir (CMLGraph_t)
  * @return (int)
  */

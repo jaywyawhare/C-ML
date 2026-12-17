@@ -65,7 +65,7 @@ int cml_flame_enabled(void) {
  * @return (const char*)
  */
 static const char* flame_kind(const struct IRNode* n) {
-    if (n->type == UOP_FUSED_ELEMENTWISE || n->is_fused || n->fused_kernel || n->fusion_type != 0)
+    if (n->type == UOP_FUSED_ELEMENTWISE || n->is_fused || n->fusion_type != 0)
         return "fused";
 
     switch (n->type) {

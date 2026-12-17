@@ -557,6 +557,7 @@ static void cml_ir_free_node_params(struct IRNode* node) {
         break;
     }
     case UOP_FLIP:
+    case UOP_CAST:
     case UOP_LAYERNORM:
     case UOP_LAYERNORM_BWD:
     case UOP_RMSNORM:
@@ -631,10 +632,6 @@ static void cml_ir_release_node_storage(struct IRNode* node) {
     if (node->saved_for_backward) {
         cml_free(node->saved_for_backward);
         node->saved_for_backward = NULL;
-    }
-
-    if (node->fused_kernel && node->fused_kernel->ops && node->fused_kernel->ops[0] == node) {
-        free_fused_kernel(node->fused_kernel);
     }
 
     fused_params_free(node->prologue);
@@ -748,14 +745,31 @@ static bool freed_set_contains(const FreedSet* fs, Tensor* t) {
 }
 
 /**
+ * Whether teardown of @p ir releases @p t as a graph output; compares pointers only, so it needs
+ * no memory and never reads a tensor.
+ * @param ir (CMLGraph_t)
+ * @param t (const Tensor*)
+ * @return (bool)
+ */
+static bool graph_releases(CMLGraph_t ir, const Tensor* t) {
+    struct IRNode* lists[] = {ir->head, ir->backward_head};
+    for (int l = 0; l < 2; l++)
+        for (struct IRNode* n = lists[l]; n && n->num_inputs >= 0; n = n->next)
+            if (n->output == t)
+                return true;
+    for (int i = 0; i < ir->detached_count; i++)
+        if (ir->detached_outputs[i] == t)
+            return true;
+    return false;
+}
+
+/**
  * Release a graph-owned output on teardown, detaching pinned tensors with ref_count set to the pin
  * count.
- * @param freed (FreedSet*)
  * @param out (Tensor*)
  * @return (void)
  */
-static void release_graph_output(FreedSet* freed, Tensor* out) {
-    freed_set_add(freed, out);
+static void release_graph_output(Tensor* out) {
     if (out->external_refs > 0) {
         out->ref_count = out->external_refs;
         tensor_detach_keep(out);
@@ -1030,8 +1044,8 @@ static bool retire_keeps_for_grad(const struct IRNode* node, bool taint) {
  */
 static bool retire_candidate(CMLGraph_t ir, const struct IRNode* node) {
     const Tensor* out = node->output;
-    if (!node->is_executed || (node->scratch_idx & RETIRE_GRAD) || node->fused_kernel ||
-        node->forward_node || node->backward_node)
+    if (!node->is_executed || (node->scratch_idx & RETIRE_GRAD) || node->forward_node ||
+        node->backward_node)
         return false;
     if (!out)
         return true;
@@ -1216,7 +1230,7 @@ static void retire_release_edges(CMLGraph_t ir) {
  * @return (int)
  */
 int cml_ir_retire_executed(CMLGraph_t ir) {
-    if (!ir || ir->retain_executed || ir->is_view || ir->backward_head)
+    if (!ir || ir->retain_executed || ir->backward_head)
         return 0;
 
     for (struct IRNode* n = ir->head; n; n = n->next)
@@ -1298,87 +1312,6 @@ int cml_ir_retire_executed(CMLGraph_t ir) {
 }
 
 /**
- * Copy the node list of @p ir for in-place rewrite passes, borrowing output tensors read-only.
- * @param ir (CMLGraph_t)
- * @return (CMLGraph_t)
- */
-CMLGraph_t cml_ir_view(CMLGraph_t ir) {
-    CMLGraph_t view = ir ? cml_ir_new(ir->target) : NULL;
-    if (!view)
-        return NULL;
-    view->is_view  = true;
-    view->node_seq = ir->node_seq;
-
-    int count = 0;
-    for (struct IRNode* src = ir->head; src; src = src->next)
-        src->scratch_idx = count++;
-    struct IRNode** srcs = cml_malloc((size_t)(count ? 2 * count : 1) * sizeof(struct IRNode*));
-    if (!srcs) {
-        cml_ir_free(view);
-        return NULL;
-    }
-    struct IRNode** copies = srcs + count;
-
-    int k = 0;
-    for (struct IRNode* src = ir->head; src; src = src->next, k++) {
-        struct IRNode* n = cml_calloc(1, sizeof(struct IRNode));
-        if (!n) {
-            cml_free(srcs);
-            cml_ir_free(view);
-            return NULL;
-        }
-        srcs[k]   = src;
-        copies[k] = n;
-        if (view->tail)
-            view->tail->next = n;
-        else
-            view->head = n;
-        view->tail = n;
-        view->node_count++;
-
-        n->type          = src->type;
-        n->id            = src->id;
-        n->num_inputs    = src->num_inputs;
-        n->ref_count     = 1;
-        n->chain_id      = -1;
-        n->output        = src->output;
-        n->output_dtype  = src->output_dtype;
-        n->output_device = src->output_device;
-        n->requires_grad = src->requires_grad;
-        n->is_executed   = src->is_executed;
-        memcpy(n->needs_input_grad, src->needs_input_grad, sizeof(n->needs_input_grad));
-        n->scope = cml_strdup(src->scope);
-        if (src->output_shape) {
-            n->output_shape = tensor_shape_copy(src->output_shape, src->output_ndim);
-            n->output_ndim  = src->output_ndim;
-        }
-        if (src->type == UOP_FILL && src->params) {
-            FillParams* fp = cml_malloc(sizeof(FillParams));
-            if (fp) {
-                *fp       = *(const FillParams*)src->params;
-                fp->shape = fp->shape ? tensor_shape_copy(fp->shape, fp->ndim) : NULL;
-                n->params = fp;
-            }
-        }
-    }
-
-    for (k = 0; k < count; k++) {
-        struct IRNode* src = srcs[k];
-        struct IRNode* n   = copies[k];
-        if (src->num_inputs <= 0 || !src->input_nodes)
-            continue;
-        n->input_nodes = cml_calloc((size_t)src->num_inputs, sizeof(struct IRNode*));
-        for (int i = 0; n->input_nodes && i < src->num_inputs; i++) {
-            struct IRNode* p = src->input_nodes[i];
-            if (p && p->scratch_idx >= 0 && p->scratch_idx < count && srcs[p->scratch_idx] == p)
-                n->input_nodes[i] = copies[p->scratch_idx];
-        }
-    }
-    cml_free(srcs);
-    return view;
-}
-
-/**
  * Free an IR graph and everything it owns, freeing shared tensors only once.
  * @param ir (CMLGraph_t)
  * @return (void)
@@ -1390,20 +1323,37 @@ void cml_ir_free(CMLGraph_t ir) {
     cml_ir_clear_global_if_current(ir);
     cml_autograd_custom_graph_free(ir);
 
+    struct IRNode* node;
     FreedSet freed = {0};
     freed.cap      = 64;
     freed.p        = cml_malloc((size_t)freed.cap * sizeof(Tensor*));
+    if (ir->tensor_refs) {
+        struct IRNode* lists[] = {ir->head, ir->backward_head};
+        for (int l = 0; l < 2; l++)
+            for (node = lists[l]; node && node->num_inputs >= 0; node = node->next)
+                freed_set_add(&freed, node->output);
+        for (int i = 0; i < ir->detached_count; i++)
+            freed_set_add(&freed, ir->detached_outputs[i]);
+        if (freed.p && freed.n > 1)
+            qsort(freed.p, (size_t)freed.n, sizeof(Tensor*), freed_set_cmp);
+        for (int i = 0; i < ir->tensor_refs_count; i++) {
+            Tensor* tr = ir->tensor_refs[i];
+            if (tr && (freed.p ? freed_set_contains(&freed, tr) : graph_releases(ir, tr)))
+                ir->tensor_refs[i] = NULL;
+        }
+    }
+    cml_free(freed.p);
 
-    struct IRNode* node = ir->head;
-    int node_idx        = 0;
+    node         = ir->head;
+    int node_idx = 0;
     while (node) {
         if (node->num_inputs < 0) {
             fprintf(stderr, "WARNING: cml_ir_free phase 1: corrupt node %d, num_inputs=%d\n",
                     node_idx, node->num_inputs);
             break;
         }
-        if (node->output && !ir->is_view)
-            release_graph_output(&freed, node->output);
+        if (node->output)
+            release_graph_output(node->output);
         node->output = NULL;
         node         = node->next;
         node_idx++;
@@ -1417,7 +1367,7 @@ void cml_ir_free(CMLGraph_t ir) {
             break;
         }
         if (node->output) {
-            release_graph_output(&freed, node->output);
+            release_graph_output(node->output);
             node->output = NULL;
         }
         node = node->next;
@@ -1426,43 +1376,29 @@ void cml_ir_free(CMLGraph_t ir) {
 
     for (int i = 0; i < ir->detached_count; i++)
         if (ir->detached_outputs[i])
-            release_graph_output(&freed, ir->detached_outputs[i]);
+            release_graph_output(ir->detached_outputs[i]);
     cml_free(ir->detached_outputs);
     ir->detached_outputs = NULL;
     ir->detached_count   = 0;
     ir->detached_cap     = 0;
 
     if (ir->tensor_refs) {
-        if (freed.p && freed.n > 1)
-            qsort(freed.p, (size_t)freed.n, sizeof(Tensor*), freed_set_cmp);
         for (int i = 0; i < ir->tensor_refs_count; i++) {
-            if (ir->tensor_refs[i]) {
-                Tensor* tr = ir->tensor_refs[i];
-                if (!freed.p || freed_set_contains(&freed, tr)) {
-                    ir->tensor_refs[i] = NULL;
-                    continue;
-                }
-                if (tr->ir_context == ir)
-                    tr->ir_context = NULL;
-                tensor_free(tr);
-                ir->tensor_refs[i] = NULL;
-            }
+            Tensor* tr = ir->tensor_refs[i];
+            if (!tr)
+                continue;
+            if (tr->ir_context == ir)
+                tr->ir_context = NULL;
+            tensor_free(tr);
+            ir->tensor_refs[i] = NULL;
         }
         cml_free(ir->tensor_refs);
         ir->tensor_refs       = NULL;
         ir->tensor_refs_count = 0;
     }
 
-    cml_free(freed.p);
-
     cml_intern_table_free(ir->intern_table);
     ir->intern_table = NULL;
-
-    struct IRNode* lists[] = {ir->head, ir->backward_head};
-    for (int l = 0; l < 2; l++)
-        for (node = lists[l]; node; node = node->next)
-            if (node->fused_kernel && node->fused_kernel->ops && node->fused_kernel->ops[0] == node)
-                free_fused_kernel(node->fused_kernel);
 
     node     = ir->head;
     node_idx = 0;
@@ -1499,12 +1435,7 @@ void cml_ir_free(CMLGraph_t ir) {
 
     ir->tensor_count = 0;
 
-    if (ir->grad_publish_log) {
-        cml_free(ir->grad_publish_log);
-        ir->grad_publish_log   = NULL;
-        ir->grad_publish_count = 0;
-        ir->grad_publish_cap   = 0;
-    }
+    cml_ir_grad_log_free(ir);
 
     if (ir->execution_results) {
         cml_free(ir->execution_results);
@@ -1667,7 +1598,6 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     node->is_used        = false;
     node->is_fused       = false;
     node->fusion_type    = FUSION_NONE;
-    node->fused_kernel   = NULL;
     node->use_count      = 0;
     node->users          = NULL;
     node->users_capacity = 0;

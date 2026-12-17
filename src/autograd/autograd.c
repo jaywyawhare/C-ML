@@ -287,18 +287,10 @@ static void viz_export_graph(CMLGraph_t viz_ir) {
         return;
     last_check_ms       = now_ms;
     uint64_t graph_hash = cml_ir_graph_hash(viz_ir);
-    CMLGraph_t view     = graph_hash != last_exported_hash ? cml_ir_view(viz_ir) : NULL;
-    if (view) {
+    if (graph_hash != last_exported_hash) {
         last_exported_hash = graph_hash;
 
-        char* kernel_json_raw = cml_ir_export_kernel_analysis(view, false);
-
-        cml_ir_optimize(view);
-
-        char* kernel_json_opt = cml_ir_export_kernel_analysis(view, true);
-        char* graph_json      = cml_ir_export_graph_json(view);
-        cml_ir_free(view);
-
+        char* graph_json = cml_ir_export_graph_json(viz_ir);
         if (graph_json) {
             FILE* gf = fopen("graph.json", "w");
             if (gf) {
@@ -311,17 +303,16 @@ static void viz_export_graph(CMLGraph_t viz_ir) {
             LOG_WARNING("VIZ graph export produced no output");
         }
 
-        if (kernel_json_raw) {
+        char* kernels_json = cml_ir_viz_kernels_json();
+        if (kernels_json) {
             FILE* f = fopen("kernels.json", "w");
             if (f) {
-                fprintf(f, "{\"unoptimized\":%s,\"optimized\":%s}", kernel_json_raw,
-                        kernel_json_opt ? kernel_json_opt : "{}");
+                fputs(kernels_json, f);
                 fclose(f);
                 LOG_INFO("VIZ exported kernels to kernels.json");
             }
-            cml_free(kernel_json_raw);
+            cml_free(kernels_json);
         }
-        cml_free(kernel_json_opt);
 
         char* rewrites_json = cml_rewrite_trace_export_json();
         if (rewrites_json) {
@@ -820,9 +811,8 @@ int autograd_export_json(Tensor* root, const char* path) {
         }
 
         fprintf(f, ", \"is_dead\": %s", is_dead ? "true" : "false");
-        fprintf(f, ", \"is_fused\": %s", node->is_fused ? "true" : "false");
-
-        fprintf(f, ", \"fusedKernelId\": \"%p\"", (void*)node->fused_kernel);
+        fprintf(f, ", \"is_fused\": %s",
+                node->is_fused || node->type == UOP_FUSED_ELEMENTWISE ? "true" : "false");
 
         fputs(", \"src\": [", f);
         bool first_edge = true;

@@ -335,7 +335,7 @@ static int test_cast_precision(void) {
     Tensor* tc  = tensor_cast(ta, DTYPE_INT64);
     int ok      = tb->dtype == DTYPE_INT32 && tc->dtype == DTYPE_INT64 &&
              ((const int64_t*)tc->data)[0] == 9007199254740993LL &&
-             ((const int32_t*)tb->data)[1] == 5;
+             ((const int32_t*)tensor_data_ptr(tb))[1] == 5;
     tensor_free(ta);
     tensor_free(tb);
     tensor_free(tc);

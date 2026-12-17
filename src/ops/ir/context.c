@@ -7,6 +7,7 @@
 #include "autograd/autograd.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static _Thread_local CMLGraph_t g_auto_capture_ir = NULL;
 
@@ -80,6 +81,139 @@ void cml_ir_clear_global_if_current(CMLGraph_t ir) {
 }
 
 /**
+ * Home bucket of a tensor pointer in a power-of-two grad-log index.
+ * @param t (const Tensor*)
+ * @param cap (int)
+ * @return (int)
+ */
+static int grad_log_hash(const Tensor* t, int cap) {
+    uintptr_t h = (uintptr_t)t;
+    h ^= h >> 17;
+    h *= (uintptr_t)0x9E3779B97F4A7C15ULL;
+    return (int)(h >> 7) & (cap - 1);
+}
+
+/**
+ * Index bucket holding @p t's log slot, or -1 when @p t is not indexed.
+ * @param ir (CMLGraph_t)
+ * @param t (const Tensor*)
+ * @return (int)
+ */
+static int grad_log_bucket(CMLGraph_t ir, const Tensor* t) {
+    int cap = ir->grad_publish_index_cap;
+    for (int h = grad_log_hash(t, cap);; h = (h + 1) & (cap - 1)) {
+        int e = ir->grad_publish_index[h];
+        if (e == 0)
+            return -1;
+        if (e > 0 && ir->grad_publish_log[e - 1] == t)
+            return h;
+    }
+}
+
+/**
+ * Index @p slot of the log under its tensor; the table always has a free bucket.
+ * @param ir (CMLGraph_t)
+ * @param slot (int)
+ * @return (void)
+ */
+static void grad_log_index_put(CMLGraph_t ir, int slot) {
+    int cap = ir->grad_publish_index_cap;
+    int h   = grad_log_hash(ir->grad_publish_log[slot], cap);
+    while (ir->grad_publish_index[h] > 0)
+        h = (h + 1) & (cap - 1);
+    ir->grad_publish_index[h] = slot + 1;
+}
+
+/**
+ * Squeeze freed entries out of the log and rebuild its pointer index at twice the log capacity,
+ * so slots used plus removed never fill it; without memory the index is dropped and lookups scan.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+static void grad_log_reindex(CMLGraph_t ir) {
+    int w = 0;
+    for (int i = 0; i < ir->grad_publish_count; i++)
+        if (ir->grad_publish_log[i])
+            ir->grad_publish_log[w++] = ir->grad_publish_log[i];
+    ir->grad_publish_count = w;
+    int cap                = 16;
+    while (cap < 2 * ir->grad_publish_cap)
+        cap <<= 1;
+    if (cap != ir->grad_publish_index_cap) {
+        cml_free(ir->grad_publish_index);
+        ir->grad_publish_index     = cml_malloc((size_t)cap * sizeof(int));
+        ir->grad_publish_index_cap = ir->grad_publish_index ? cap : 0;
+    }
+    if (!ir->grad_publish_index)
+        return;
+    memset(ir->grad_publish_index, 0, (size_t)cap * sizeof(int));
+    for (int i = 0; i < w; i++)
+        grad_log_index_put(ir, i);
+}
+
+/**
+ * Slot of @p t in @p ir's grad-publish log, or -1.
+ * @param ir (CMLGraph_t)
+ * @param t (const Tensor*)
+ * @return (int)
+ */
+static int grad_log_find(CMLGraph_t ir, const Tensor* t) {
+    if (ir->grad_publish_index) {
+        int h = grad_log_bucket(ir, t);
+        return h < 0 ? -1 : ir->grad_publish_index[h] - 1;
+    }
+    for (int i = 0; i < ir->grad_publish_count; i++)
+        if (ir->grad_publish_log[i] == t)
+            return i;
+    return -1;
+}
+
+/**
+ * Record that @p t received a published gradient in @p ir, once per tensor, in first-publish
+ * order; returns -1 when out of memory (the tensor is then not recorded).
+ * @param ir (CMLGraph_t)
+ * @param t (Tensor*)
+ * @return (int)
+ */
+int cml_ir_grad_log_append(CMLGraph_t ir, Tensor* t) {
+    if (!ir || !t)
+        return -1;
+    if (grad_log_find(ir, t) >= 0)
+        return 0;
+    if (ir->grad_publish_count == ir->grad_publish_cap)
+        grad_log_reindex(ir);
+    if (ir->grad_publish_count == ir->grad_publish_cap) {
+        int ncap      = ir->grad_publish_cap ? ir->grad_publish_cap * 2 : 16;
+        Tensor** grow = cml_realloc(ir->grad_publish_log, (size_t)ncap * sizeof(Tensor*));
+        if (!grow)
+            return -1;
+        ir->grad_publish_log = grow;
+        ir->grad_publish_cap = ncap;
+        grad_log_reindex(ir);
+    }
+    int slot                   = ir->grad_publish_count++;
+    ir->grad_publish_log[slot] = t;
+    if (ir->grad_publish_index)
+        grad_log_index_put(ir, slot);
+    return 0;
+}
+
+/**
+ * Free @p ir's grad-publish log and its index.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+void cml_ir_grad_log_free(CMLGraph_t ir) {
+    cml_free(ir->grad_publish_log);
+    cml_free(ir->grad_publish_index);
+    ir->grad_publish_log       = NULL;
+    ir->grad_publish_index     = NULL;
+    ir->grad_publish_count     = 0;
+    ir->grad_publish_cap       = 0;
+    ir->grad_publish_index_cap = 0;
+}
+
+/**
  * Remove @p t from per-context grad-publish logs and detached-output lists as it is freed.
  * @param t (Tensor*)
  * @return (void)
@@ -88,11 +222,19 @@ void cml_ir_forget_tensor(Tensor* t) {
     CMLGraph_t ctxs[3] = {tls_ir_context, g_auto_capture_ir, t->grad ? t->grad->ir_context : NULL};
     for (int c = 0; c < 3; c++) {
         CMLGraph_t ir = ctxs[c];
-        if (!ir)
+        if (!ir || ir->grad_publish_count == 0)
             continue;
-        for (int i = 0; i < ir->grad_publish_count; i++)
-            if (ir->grad_publish_log[i] == t)
-                ir->grad_publish_log[i] = NULL;
+        if (ir->grad_publish_index) {
+            int h = grad_log_bucket(ir, t);
+            if (h >= 0) {
+                ir->grad_publish_log[ir->grad_publish_index[h] - 1] = NULL;
+                ir->grad_publish_index[h]                           = -1;
+            }
+        } else {
+            for (int i = 0; i < ir->grad_publish_count; i++)
+                if (ir->grad_publish_log[i] == t)
+                    ir->grad_publish_log[i] = NULL;
+        }
     }
 
     cml_ir_disown_detached(t);

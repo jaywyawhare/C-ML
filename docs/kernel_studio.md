@@ -246,13 +246,10 @@ free(code);
 
 ## Optimization Passes
 
-The `cml_ir_optimize()` function runs multiple passes:
-
-1. **Build Dependency Graph**: Analyze which operations depend on others
-1. **Mark Reachable Nodes**: Identify operations contributing to outputs
-1. **Remove Dead Nodes**: Eliminate unused operations
-1. **Fuse Operations**: Combine compatible operations into optimized kernels
-1. **Reorder for Cache**: Topologically sort for better memory access patterns
+`cml_ir_optimize()` removes nodes nothing reads, then applies the executor's own preparation
+(`cml_ir_prepare_cpu()`: decomposition into primitives and elementwise/consumer fusion), so the
+optimized graph is exactly what execution runs. The visualizer's kernel view is recorded from that
+same preparation during real execution.
 
 ## Performance Impact
 
@@ -367,12 +364,13 @@ printf("Last node: %s, used: %d\n",
 
 ## Contributing
 
-To add new fusion patterns:
+To extend fusion:
 
-1. Add fusion type to `FusionType` enum in `include/ops/ir/internal.h`
-1. Implement detection in `can_fuse_operations()` in `src/ops/ir/optimization.c`
-1. Add code generation in the C-style renderer (`src/ops/ir/gpu/cstyle.c`) or the backend-specific generators
-1. Update Kernel Studio visualization to display new pattern
+1. Teach `cml_fuse_elementwise_supported()` and the fused step evaluator in
+   `src/ops/ir/execution.c` the new op
+1. Add its C expression to the C-style renderer (`src/ops/ir/gpu/cstyle.c`) so fused kernels
+   compile through the AOT path
+1. Cover it with a bit-exactness test against the unfused interpreter
 
 ## References
 

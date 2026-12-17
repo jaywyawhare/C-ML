@@ -8,6 +8,7 @@
 #include "core/error_stack.h"
 #include "core/error_codes.h"
 #include "tensor/tensor.h"
+#include "tensor/dtype_access.h"
 #include "autograd/autograd.h"
 #include "tensor/tensor_views.h"
 #include <stdlib.h>
@@ -3316,6 +3317,41 @@ Tensor* uop_erfc(Tensor* a) {
     if (cml_ir_add_uop(ir, UOP_ERFC, inputs, 1, NULL) != 0)
         return NULL;
     return finish_samesize_unary(ir, a);
+}
+
+/**
+ * Lazy elementwise conversion of a to dtype; differentiable only between float dtypes.
+ * @param a (Tensor*)
+ * @param dtype (DType)
+ * @return (Tensor*)
+ */
+Tensor* uop_cast(Tensor* a, DType dtype) {
+    if (!a)
+        return NULL;
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    if (!ir)
+        return NULL;
+    CastParams* params = cml_malloc(sizeof(CastParams));
+    if (!params)
+        return NULL;
+    params->dtype    = dtype;
+    Tensor* inputs[] = {a};
+    if (cml_ir_add_uop(ir, UOP_CAST, inputs, 1, params) != 0) {
+        cml_free(params);
+        return NULL;
+    }
+    struct IRNode* node = cml_ir_get_tail(ir);
+    node->output_dtype  = dtype;
+    Tensor* t           = finish_samesize_unary(ir, a);
+    if (!t)
+        return NULL;
+    t->dtype = dtype;
+    if (!cml_dtype_is_float(dtype) || !cml_dtype_is_float(a->dtype)) {
+        node->requires_grad       = false;
+        node->needs_input_grad[0] = false;
+        t->requires_grad          = false;
+    }
+    return t;
 }
 
 /**

@@ -344,10 +344,10 @@ cml_pth_free(sd);
 
 ### Notes
 
-- Supports float32, float16, bfloat16, and integer tensor dtypes.
-- Key length is capped at `CML_PTH_MAX_KEY_LEN` (256 characters).
-- The loader handles the ZIP+pickle format; very old PyTorch files using raw pickle without ZIP may not be supported.
-- The `original_dtype` field on each `CMLPthEntry` records the dtype before any conversion, which is useful for tracking precision changes.
+- Tensors keep their stored dtype (float32/64, float16, bfloat16, int8/16/32/64, uint8, bool) and shape; views that share a storage are materialized with their own offset and strides, and big-endian archives are byte-swapped.
+- `cml_pth_load_into_module` converts dtype and requires matching shapes.
+- Key length is capped at `CML_PTH_MAX_KEY_LEN` (1024 bytes).
+- Only zip-format checkpoints with uncompressed members (the `torch.save` default) up to 2 GiB are read. Legacy non-zip files, compressed members, quantized or sparse tensors, and pickles that call anything other than `OrderedDict` and the tensor/parameter rebuilders are rejected with a logged error.
 
 
 ## Quantization
