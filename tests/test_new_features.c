@@ -1524,6 +1524,8 @@ static int test_dataloader_worker_order(void) {
     }
     if (dl)
         dataloader_free(dl);
+    if (ds)
+        dataset_free(ds);
     return ok;
 }
 

@@ -687,6 +687,8 @@ static int test_bool_mask_arithmetic(void) {
         ok = tensor_get_float(not_mask, i) == want_not[i] && tensor_get_float(w, i) == want_w[i] &&
              tensor_get_float(a->grad, i) == want_da[i] &&
              tensor_get_float(b->grad, i) == want_db[i];
+    tensor_free(a);
+    tensor_free(b);
     cml_reset_ir_context();
     return ok;
 }
@@ -724,6 +726,7 @@ static int test_chained_slices_preserve_base(void) {
                 for (int l = 0; l < 5 && ok; l += 2)
                     ok = tensor_get_float(z, k++) == av[i * 30 + j * 5 + l];
     }
+    tensor_free(a);
     cml_reset_ir_context();
     return ok;
 }

@@ -25,6 +25,10 @@ static float loss_value(void) {
     Tensor* out  = uop_softmax(x, -1);
     Tensor* loss = cml_nn_mse_loss(out, y);
     float v      = tensor_get_float(loss, 0);
+    tensor_free(loss);
+    tensor_free(out);
+    tensor_free(y);
+    tensor_free(x);
     cml_reset_ir_context();
     return v;
 }
@@ -45,6 +49,10 @@ int main(void) {
         const float* gx = (const float*)tensor_data_ptr(x->grad);
         for (int i = 0; i < ROWS * D; i++)
             analytic[i] = gx ? gx[i] : 0.0f;
+        tensor_free(loss);
+        tensor_free(out);
+        tensor_free(y);
+        tensor_free(x);
     }
     cml_reset_ir_context();
 

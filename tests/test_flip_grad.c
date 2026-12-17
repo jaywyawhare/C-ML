@@ -33,6 +33,8 @@ static int test_flip_grad_1d(void) {
         for (int i = 0; i < 4 && ok; i++)
             ok = fabsf(tensor_get_float(g, i) - exp[i]) < 1e-5f;
     }
+    tensor_free(x);
+    tensor_free(w);
     return ok;
 }
 
@@ -63,6 +65,8 @@ static int test_flip_grad_2d(void) {
         for (int i = 0; i < 6 && ok; i++)
             ok = fabsf(tensor_get_float(g, i) - exp[i]) < 1e-5f;
     }
+    tensor_free(x);
+    tensor_free(w);
     return ok;
 }
 

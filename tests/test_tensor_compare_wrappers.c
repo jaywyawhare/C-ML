@@ -340,7 +340,9 @@ static Tensor* w_index_select(Tensor* a) {
     float idx[3] = {0, 2, 2};
     int ish[1]   = {3};
     Tensor* ix   = mk(idx, ish, 1);
-    return tensor_index_select(a, 1, ix);
+    Tensor* y    = tensor_index_select(a, 1, ix);
+    tensor_free(ix);
+    return y;
 }
 static Tensor* w_unfold(Tensor* a) { return tensor_unfold(a, 1, 2, 1); }
 static Tensor* w_movedim(Tensor* a) { return tensor_movedim(a, 0, 1); }

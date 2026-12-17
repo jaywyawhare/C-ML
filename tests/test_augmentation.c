@@ -21,6 +21,8 @@ int main(void) {
             if (fabsf(o[i] - want[i]) > 1e-5f)
                 ok = 0;
         CHECK("augment_normalize per-channel correct", ok);
+        tensor_free(x);
+        tensor_free(y);
     }
 
     {
@@ -35,6 +37,8 @@ int main(void) {
             if (fabsf(o[i] - want[i]) > 1e-5f)
                 ok = 0;
         CHECK("horizontal flip (prob=1) reverses width", ok);
+        tensor_free(x);
+        tensor_free(y);
     }
 
     {
@@ -45,6 +49,8 @@ int main(void) {
         float* o   = y ? (float*)tensor_data_ptr(y) : NULL;
         int ok = o && fabsf(o[0] - 1) < 1e-5f && fabsf(o[1] - 2) < 1e-5f && fabsf(o[3] - 4) < 1e-5f;
         CHECK("horizontal flip (prob=0) is identity", ok);
+        tensor_free(x);
+        tensor_free(y);
     }
 
     {
@@ -56,6 +62,8 @@ int main(void) {
         Tensor* y  = augment_random_crop(x, 2, 2);
         CHECK("random crop output shape [1,1,2,2]",
               y && y->ndim == 4 && y->shape[2] == 2 && y->shape[3] == 2);
+        tensor_free(x);
+        tensor_free(y);
     }
 
     return TEST_SUMMARY();

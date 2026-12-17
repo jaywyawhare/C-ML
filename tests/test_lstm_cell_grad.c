@@ -54,6 +54,13 @@ static float loss_value(LSTMCell* c) {
     lstm_cell_forward(c, x, h, cc, &ho, &co);
     Tensor* loss = cml_nn_mse_loss(ho, y);
     float v      = tensor_get_float(loss, 0);
+    tensor_free(loss);
+    tensor_free(ho);
+    tensor_free(co);
+    tensor_free(y);
+    tensor_free(cc);
+    tensor_free(h);
+    tensor_free(x);
     cml_reset_ir_context();
     return v;
 }
@@ -77,6 +84,13 @@ int main(void) {
         lstm_cell_forward(c, x, h, cc, &ho, &co);
         Tensor* loss = cml_nn_mse_loss(ho, y);
         cml_backward(loss, NULL, false, false);
+        tensor_free(loss);
+        tensor_free(ho);
+        tensor_free(co);
+        tensor_free(y);
+        tensor_free(cc);
+        tensor_free(h);
+        tensor_free(x);
     }
     int n = (int)wih->numel;
     float analytic[4 * HID * IN];
@@ -101,6 +115,7 @@ int main(void) {
             maxdiff = d;
     }
 
+    module_free((Module*)c);
     int pass = maxdiff < 1e-2f;
     printf("  weight_ih grad maxdiff=%.3e %s\n", (double)maxdiff, pass ? "PASS" : "FAIL");
     printf(pass ? "Fused LSTM cell gradient check passed.\n" : "FAILED.\n");

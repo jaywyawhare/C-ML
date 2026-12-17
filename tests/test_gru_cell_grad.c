@@ -51,6 +51,11 @@ static float loss_value(GRUCell* c) {
     Tensor* out  = gru_cell_forward(c, x, h);
     Tensor* loss = cml_nn_mse_loss(out, y);
     float v      = tensor_get_float(loss, 0);
+    tensor_free(loss);
+    tensor_free(out);
+    tensor_free(y);
+    tensor_free(h);
+    tensor_free(x);
     cml_reset_ir_context();
     return v;
 }
@@ -72,6 +77,11 @@ int main(void) {
         Tensor* out  = gru_cell_forward(c, x, h);
         Tensor* loss = cml_nn_mse_loss(out, y);
         cml_backward(loss, NULL, false, false);
+        tensor_free(loss);
+        tensor_free(out);
+        tensor_free(y);
+        tensor_free(h);
+        tensor_free(x);
     }
     int n = (int)wih->numel;
     float analytic[3 * HID * IN];
@@ -96,6 +106,7 @@ int main(void) {
             maxdiff = d;
     }
 
+    module_free((Module*)c);
     int pass = maxdiff < 1e-2f;
     printf("  weight_ih grad maxdiff=%.3e %s\n", (double)maxdiff, pass ? "PASS" : "FAIL");
     printf(pass ? "Fused GRU cell gradient check passed.\n" : "FAILED.\n");

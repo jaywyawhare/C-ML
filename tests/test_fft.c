@@ -70,6 +70,9 @@ int main(void) {
         int ok      = X && xi && fabsf(d[0] - 1.0f) < 1e-3f && fabsf(d[2] - 2.0f) < 1e-3f &&
                  fabsf(d[6] - 4.0f) < 1e-3f;
         CHECK("cml_fft tensor round-trip [n,2]", ok);
+        tensor_free(x);
+        tensor_free(X);
+        tensor_free(xi);
     }
 
     {
@@ -91,6 +94,9 @@ int main(void) {
             if (fabsf(d[i] - orig[i]) > 1e-3f)
                 ok = 0;
         CHECK("cml_fft2 2-D round-trip [4,4,2]", ok);
+        tensor_free(x);
+        tensor_free(X);
+        tensor_free(xi);
     }
 
     return TEST_SUMMARY();

@@ -32,9 +32,26 @@ static int check(Tensor* mv_ref, Tensor* mv_fuse) {
     return ok && fired;
 }
 
-static Tensor* mk(const float* d, int* shp, int nd) { return cml_tensor(d, shp, nd, NULL); }
+static Tensor* g_leaves[8];
+static int g_nleaves;
 
-#define RESET() cml_reset_ir_context()
+/** @brief Build a leaf tensor that the next RESET() frees. */
+static Tensor* mk(const float* d, int* shp, int nd) {
+    Tensor* t = cml_tensor(d, shp, nd, NULL);
+    if (t && g_nleaves < 8)
+        g_leaves[g_nleaves++] = t;
+    return t;
+}
+
+/** @brief Reset the IR context and free every leaf built since the last reset. */
+static void reset_all(void) {
+    cml_reset_ir_context();
+    for (int i = 0; i < g_nleaves; i++)
+        tensor_free(g_leaves[i]);
+    g_nleaves = 0;
+}
+
+#define RESET() reset_all()
 
 static int test_permute_fusion(void) {
     float d[24];

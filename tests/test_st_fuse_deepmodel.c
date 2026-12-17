@@ -40,6 +40,7 @@ static int test_deep_shufflenet(void) {
 
     long h0     = cml_st_fuse_hits;
     Tensor* cur = cml_tensor(xd, sh, 2, NULL);
+    Tensor* in  = cur;
     Tensor* holds[LAYERS];
     Tensor* biases[LAYERS];
     for (int l = 0; l < LAYERS; l++) {
@@ -81,6 +82,7 @@ static int test_deep_shufflenet(void) {
         tensor_free(holds[l]);
         tensor_free(biases[l]);
     }
+    tensor_free(in);
     return ok;
 }
 

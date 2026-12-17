@@ -221,6 +221,13 @@ static int test_mvn(void) {
     REQUIRE(approx(scalar(cml_mvn_log_prob(mk(mu, msh, 1), mk(cov, csh, 2), mk(x, msh, 1))),
                    -2.903399f, 1e-3f));
     REQUIRE(approx(scalar(cml_mvn_entropy(mk(cov, csh, 2))), 3.117685f, 1e-4f));
+    float tiny[4] = {1e-8f, 0.0f, 0.0f, 1e-8f};
+    Tensor* smp   = cml_mvn_rsample(mk(mu, msh, 1), mk(tiny, csh, 2));
+    REQUIRE(smp != NULL && smp->ndim == 1 && smp->shape[0] == 2);
+    tensor_ensure_executed(smp);
+    const float* sd = (const float*)tensor_data_ptr(smp);
+    REQUIRE(approx(sd[0], mu[0], 1e-3f) && approx(sd[1], mu[1], 1e-3f));
+    tensor_free(smp);
     cml_reset_ir_context();
     return 1;
 }

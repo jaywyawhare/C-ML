@@ -17,6 +17,9 @@ static float loss_value(void) {
     Tensor* y    = cml_tensor(TGT, s, 2, &CFG);
     Tensor* loss = cml_nn_dice_loss(p, y, 1.0f);
     float v      = tensor_get_float(loss, 0);
+    tensor_free(loss);
+    tensor_free(p);
+    tensor_free(y);
     cml_reset_ir_context();
     return v;
 }
@@ -35,6 +38,9 @@ static int test_gradient(void) {
         const float* gp = (const float*)tensor_data_ptr(p->grad);
         for (int i = 0; i < N; i++)
             analytic[i] = gp ? gp[i] : 0.0f;
+        tensor_free(loss);
+        tensor_free(p);
+        tensor_free(y);
     }
     cml_reset_ir_context();
 

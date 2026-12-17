@@ -35,8 +35,11 @@ static void init_weights(void) {
 static Tensor* build_mlp(Tensor* X) {
     Tensor *w1 = cml_tensor_2d(W1, 4, 4), *b1 = cml_tensor_1d(B1, 4);
     Tensor *w2 = cml_tensor_2d(W2, 4, 4), *b2 = cml_tensor_1d(B2, 4);
-    Tensor* h = cml_relu(cml_add(cml_matmul(X, w1), b1));
-    return cml_add(cml_matmul(h, w2), b2);
+    Tensor* h   = cml_relu(cml_add(cml_matmul(X, w1), b1));
+    Tensor* out = cml_add(cml_matmul(h, w2), b2);
+    tensor_free(b1);
+    tensor_free(b2);
+    return out;
 }
 
 static void test_static_inference(void) {
@@ -146,6 +149,7 @@ static void test_static_training(void) {
     CHECK("training node count constant (zero rebuild)", n_after_first == n_last);
     CHECK("loss decreases across static training steps", lossN < loss0 * 0.25f);
     cml_reset_ir_context();
+    tensor_free(Bs);
 }
 
 int main(void) {

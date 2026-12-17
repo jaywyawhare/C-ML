@@ -42,6 +42,7 @@ static int run_once(float base) {
         }
     }
     cml_reset_ir_context();
+    tensor_free(x);
     return ok;
 }
 

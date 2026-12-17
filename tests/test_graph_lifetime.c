@@ -41,8 +41,11 @@ int main(void) {
         optimizer_step(opt);
         final_loss = get_scalar(loss);
         cml_autograd_step_end(loss);
+        tensor_free(loss);
     }
 
+    tensor_free(X);
+    tensor_free(Y);
     optimizer_free(opt);
     module_free(model);
     cml_cleanup();

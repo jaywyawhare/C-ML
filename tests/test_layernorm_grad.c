@@ -25,6 +25,10 @@ static float loss_value(LayerNorm* ln) {
     Tensor* out  = module_forward((Module*)ln, x);
     Tensor* loss = cml_nn_mse_loss(out, y);
     float v      = tensor_get_float(loss, 0);
+    tensor_free(loss);
+    tensor_free(out);
+    tensor_free(y);
+    tensor_free(x);
     cml_reset_ir_context();
     return v;
 }
@@ -80,11 +84,16 @@ static int check(void) {
             analytic_x[i] = gx ? gx[i] : 0.0f;
         for (int j = 0; j < D; j++)
             analytic_w[j] = gw2 ? gw2[j] : 0.0f;
+        tensor_free(loss);
+        tensor_free(out);
+        tensor_free(y);
+        tensor_free(x);
     }
     cml_reset_ir_context();
 
     float dx = max_grad_diff(ln, X0, ROWS * D, analytic_x);
     float dw = max_grad_diff(ln, (float*)ln->weight->tensor->data, D, analytic_w);
+    module_free((Module*)ln);
     int pass = (dx < 1e-2f) && (dw < 1e-2f);
     printf("  input grad maxdiff=%.3e  weight grad maxdiff=%.3e  %s\n", (double)dx, (double)dw,
            pass ? "PASS" : "FAIL");

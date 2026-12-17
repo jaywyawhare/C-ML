@@ -16,7 +16,12 @@ int main(void) {
     }
 
     float* r;
-    r = (float*)tensor_data_ptr(cml_add(cml_tensor_1d(a, N), cml_tensor_1d(b, N)));
+    Tensor *ta, *tb;
+    ta = cml_tensor_1d(a, N);
+    tb = cml_tensor_1d(b, N);
+    r  = (float*)tensor_data_ptr(cml_add(ta, tb));
+    tensor_free(ta);
+    tensor_free(tb);
     {
         int ok = 1;
         for (int i = 0; i < N; i++)
@@ -26,7 +31,11 @@ int main(void) {
             }
         CHECK("parallel add correct", ok);
     }
-    r = (float*)tensor_data_ptr(cml_sub(cml_tensor_1d(a, N), cml_tensor_1d(b, N)));
+    ta = cml_tensor_1d(a, N);
+    tb = cml_tensor_1d(b, N);
+    r  = (float*)tensor_data_ptr(cml_sub(ta, tb));
+    tensor_free(ta);
+    tensor_free(tb);
     {
         int ok = 1;
         for (int i = 0; i < N; i++)
@@ -36,7 +45,11 @@ int main(void) {
             }
         CHECK("parallel sub correct", ok);
     }
-    r = (float*)tensor_data_ptr(cml_mul(cml_tensor_1d(a, N), cml_tensor_1d(b, N)));
+    ta = cml_tensor_1d(a, N);
+    tb = cml_tensor_1d(b, N);
+    r  = (float*)tensor_data_ptr(cml_mul(ta, tb));
+    tensor_free(ta);
+    tensor_free(tb);
     {
         int ok = 1;
         for (int i = 0; i < N; i++)

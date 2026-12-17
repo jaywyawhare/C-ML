@@ -69,6 +69,8 @@ int main(void) {
                     w[pass][i] = tensor_get_float(t, (size_t)i);
                 got[pass] = n;
             }
+            cml_free(ps);
+            module_free((Module*)l);
             cml_reset_ir_context();
         }
         checks++;

@@ -118,6 +118,7 @@ static int test_rnn_padding_invariance(void) {
                 ok = 0;
     }
     cml_packed_sequence_free(p);
+    module_free((Module*)cell);
     cml_reset_ir_context();
     return ok;
 }

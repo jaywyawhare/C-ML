@@ -36,6 +36,14 @@ static void init_data(void) {
 
 static int qs[] = {B, H, SQ, DH}, ks[] = {B, H, SK, DH}, ms[] = {B, H, SQ, SK};
 
+/** @brief Release up to seven tensors (NULL entries are skipped). */
+static void free_tensors(Tensor* a, Tensor* b, Tensor* c, Tensor* d, Tensor* e, Tensor* f,
+                         Tensor* g) {
+    Tensor* ts[] = {a, b, c, d, e, f, g};
+    for (int i = 0; i < 7; i++)
+        tensor_free(ts[i]);
+}
+
 /**
  * Independent naive attention reference straight from the arrays.
  * @param with_mask (int)
@@ -95,6 +103,7 @@ static int check_forward(const char* name, int with_mask, int with_bias) {
     const float* od = (const float*)tensor_data_ptr(o);
     for (int i = 0; i < NEL; i++)
         got[i] = od ? od[i] : 0.0f / 0.0f;
+    free_tensors(q, k, v, mask, bias, o, NULL);
     cml_reset_ir_context();
     float md = 0.0f;
     for (int i = 0; i < NEL; i++)
@@ -120,6 +129,7 @@ static float fwd_loss(int with_mask, int with_bias, float scale) {
     Tensor* o    = uop_sdpa(q, k, v, mask, bias, scale);
     Tensor* loss = uop_sum(o, &(ReduceParams){0});
     float val    = tensor_get_float(loss, 0);
+    free_tensors(q, k, v, mask, bias, o, loss);
     cml_reset_ir_context();
     return val;
 }
@@ -170,6 +180,7 @@ static int check_grad(const char* name, int with_mask, int with_bias) {
             ak[i] = dk ? dk[i] : 0.0f;
             av[i] = dv ? dv[i] : 0.0f;
         }
+        free_tensors(q, k, v, mask, bias, o, loss);
         cml_reset_ir_context();
     }
     float dq = max_fd_diff(with_mask, with_bias, scale, QD, aq);
@@ -196,15 +207,20 @@ static int check_bf16(void) {
         const float* od = (const float*)tensor_data_ptr(o);
         for (int i = 0; i < NEL; i++)
             ref[i] = od[i];
+        free_tensors(q, k, v, NULL, NULL, o, NULL);
         cml_reset_ir_context();
     }
-    Tensor* q = cml_cast(cml_tensor(QD, qs, 4, &CFG), DTYPE_BFLOAT16);
-    Tensor* k = cml_cast(cml_tensor(KD, ks, 4, &CFG), DTYPE_BFLOAT16);
-    Tensor* v = cml_cast(cml_tensor(VD, ks, 4, &CFG), DTYPE_BFLOAT16);
-    Tensor* o = uop_sdpa(q, k, v, NULL, NULL, scale);
-    float md  = 0.0f;
+    Tensor* qf = cml_tensor(QD, qs, 4, &CFG);
+    Tensor* kf = cml_tensor(KD, ks, 4, &CFG);
+    Tensor* vf = cml_tensor(VD, ks, 4, &CFG);
+    Tensor* q  = cml_cast(qf, DTYPE_BFLOAT16);
+    Tensor* k  = cml_cast(kf, DTYPE_BFLOAT16);
+    Tensor* v  = cml_cast(vf, DTYPE_BFLOAT16);
+    Tensor* o  = uop_sdpa(q, k, v, NULL, NULL, scale);
+    float md   = 0.0f;
     for (int i = 0; i < NEL; i++)
         md = fmaxf(md, fabsf(tensor_get_float(o, i) - ref[i]));
+    free_tensors(q, k, v, qf, kf, o, vf);
     cml_reset_ir_context();
     int ok = md < 3e-2f;
     printf("  %-16s bf16-vs-f32 maxdiff=%.3e %s\n", "native-bf16", (double)md,

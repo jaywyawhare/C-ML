@@ -33,6 +33,8 @@ static CMLSchedule* build_schedule(void) {
     t         = uop_mul(t, a);
     t         = uop_sub(t, b);
     t         = uop_relu(t);
+    tensor_free(a);
+    tensor_free(b);
     REQUIRE(t);
 
     return cml_schedule_create(t->ir_context, NULL);

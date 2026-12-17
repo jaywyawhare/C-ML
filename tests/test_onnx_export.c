@@ -95,10 +95,16 @@ static void test_roundtrip_matmul_add_relu(void) {
                     ok = APPROX(od[i], ref[i]);
             CHECK("round-trip values match eager result", ok);
         }
+        tensor_free(out_t);
+        tensor_free(in_t);
+        cml_onnx_free(m);
     }
 
     free(bytes);
     remove(path);
+    tensor_free(X);
+    tensor_free(W);
+    tensor_free(B);
     cml_reset_ir_context();
 }
 
@@ -146,10 +152,13 @@ static void test_roundtrip_linear(void) {
                     transb = (int)m->graph.nodes[last].attrs[i].value.i;
             }
         CHECK("Gemm carries transB=1", transb == 1);
+        cml_onnx_free(m);
     }
 
     free(bytes);
     remove(path);
+    tensor_free(W);
+    tensor_free(Bt);
     cml_reset_ir_context();
 }
 
@@ -205,10 +214,14 @@ static void test_partial_flatten_lowers_to_reshape(void) {
                 ok = APPROX(od[i], xd[i]);
             CHECK("values preserved through the reshape", ok);
         }
+        tensor_free(out_t);
+        tensor_free(in_t);
+        cml_onnx_free(m);
     }
 
     free(bytes);
     remove(path);
+    tensor_free(X);
     cml_reset_ir_context();
 }
 
@@ -240,10 +253,12 @@ static void test_full_flatten_stays_flatten(void) {
         int last = m->graph.num_nodes - 1;
         CHECK("final op is Flatten",
               last >= 0 && strcmp(m->graph.nodes[last].op_type, "Flatten") == 0);
+        cml_onnx_free(m);
     }
 
     free(bytes);
     remove(path);
+    tensor_free(X);
     cml_reset_ir_context();
 }
 
@@ -296,10 +311,14 @@ static void test_roundtrip_maxpool(void) {
                 ok = APPROX(od[i], ref[i]);
             CHECK("pooled values match", ok);
         }
+        tensor_free(out_t);
+        tensor_free(in_t);
+        cml_onnx_free(m);
     }
 
     free(bytes);
     remove(path);
+    tensor_free(X);
     cml_reset_ir_context();
 }
 

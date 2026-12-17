@@ -25,6 +25,10 @@ static float loss_value(void) {
     Tensor* out  = uop_log_softmax_lastdim(x);
     Tensor* loss = cml_nn_mse_loss(out, y);
     float v      = tensor_get_float(loss, 0);
+    tensor_free(loss);
+    tensor_free(out);
+    tensor_free(y);
+    tensor_free(x);
     cml_reset_ir_context();
     return v;
 }
@@ -45,6 +49,10 @@ int main(void) {
         const float* gx = (const float*)tensor_data_ptr(x->grad);
         for (int i = 0; i < ROWS * D; i++)
             analytic[i] = gx ? gx[i] : 0.0f;
+        tensor_free(loss);
+        tensor_free(out);
+        tensor_free(y);
+        tensor_free(x);
     }
     cml_reset_ir_context();
 
@@ -74,6 +82,8 @@ int main(void) {
     int stable       = byd && fabsf(byd[0] - want_big) < 1e-3f;
     printf("  large-logit y[0]=%.4f want %.4f %s\n", byd ? (double)byd[0] : 0.0, (double)want_big,
            stable ? "PASS" : "FAIL");
+    tensor_free(by);
+    tensor_free(bx);
     cml_reset_ir_context();
 
     int pass = (maxdiff < 1e-2f) && stable;

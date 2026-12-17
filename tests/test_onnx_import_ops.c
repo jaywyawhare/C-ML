@@ -236,11 +236,14 @@ static RunResult run_model(Buf* nodes, int nn, Buf* inits, int ni, const int64_t
     Tensor* in_t     = tensor_from_data(in_data, shape, in_ndim, &cfg);
 
     rr.rc = cml_onnx_run(rr.m, &in_t, 1, rr.outs, nout);
+    tensor_free(in_t);
     return rr;
 }
 
 #define FREE_MODEL(rr)                                                                             \
     do {                                                                                           \
+        for (int fm_i = 0; fm_i < 8; fm_i++)                                                       \
+            tensor_free((rr).outs[fm_i]);                                                          \
         if ((rr).m)                                                                                \
             cml_onnx_free((rr).m);                                                                 \
         cml_reset_ir_context();                                                                    \

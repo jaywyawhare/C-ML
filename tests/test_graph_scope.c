@@ -89,29 +89,35 @@ static void gan_losses(float* losses, int steps) {
         for (int i = 0; i < 32; i++)
             real[i] = 0.5f + 0.4f * sinf(0.3f * (float)i + (float)s);
         Tensor* one = cml_tensor(ones, ls, 2, NULL);
-        Tensor* ldr =
-            cml_nn_bce_loss(module_forward((Module*)d, cml_tensor(real, xs, 2, NULL)), one);
+        Tensor* xr  = cml_tensor(real, xs, 2, NULL);
+        Tensor* ldr = cml_nn_bce_loss(module_forward((Module*)d, xr), one);
         for (int i = 0; i < 32; i++)
             noise[i] = cosf(0.7f * (float)i + 3.0f * (float)s);
-        Tensor* fake = module_forward((Module*)g, cml_tensor(noise, xs, 2, NULL));
-        Tensor* ldf =
-            cml_nn_bce_loss(module_forward((Module*)d, fake), cml_tensor(zeros, ls, 2, NULL));
-        Tensor* ld = cml_add(ldr, ldf);
+        Tensor* zd   = cml_tensor(noise, xs, 2, NULL);
+        Tensor* fake = module_forward((Module*)g, zd);
+        Tensor* zero = cml_tensor(zeros, ls, 2, NULL);
+        Tensor* ldf  = cml_nn_bce_loss(module_forward((Module*)d, fake), zero);
+        Tensor* ld   = cml_add(ldr, ldf);
         optimizer_zero_grad(od);
         tensor_backward(ld, NULL, false, false);
         optimizer_step(od);
 
         for (int i = 0; i < 32; i++)
             noise[i] = sinf(1.1f * (float)i + 5.0f * (float)s);
-        Tensor* lg = cml_nn_bce_loss(
-            module_forward((Module*)d, module_forward((Module*)g, cml_tensor(noise, xs, 2, NULL))),
-            one);
+        Tensor* zg = cml_tensor(noise, xs, 2, NULL);
+        Tensor* lg =
+            cml_nn_bce_loss(module_forward((Module*)d, module_forward((Module*)g, zg)), one);
         optimizer_zero_grad(og);
         tensor_backward(lg, NULL, false, false);
         optimizer_step(og);
         losses[2 * s]     = tensor_get_float(ld, 0);
         losses[2 * s + 1] = tensor_get_float(lg, 0);
         cml_ir_reset_global_context();
+        tensor_free(one);
+        tensor_free(xr);
+        tensor_free(zd);
+        tensor_free(zero);
+        tensor_free(zg);
     }
     optimizer_free(og);
     optimizer_free(od);

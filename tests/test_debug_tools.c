@@ -14,6 +14,7 @@ static Tensor* lazy_log(float first) {
     REQUIRE(x != NULL);
     Tensor* y = uop_log(x);
     REQUIRE(y != NULL);
+    tensor_free(x);
     return y;
 }
 
@@ -59,6 +60,8 @@ static void test_tensor_print(void) {
     REQUIRE(iv != NULL);
     tensor_print(iv);
     tensor_print(NULL);
+    tensor_free(m);
+    tensor_free(iv);
     printf("  test_tensor_print PASS\n");
 }
 

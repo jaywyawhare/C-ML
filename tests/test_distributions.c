@@ -210,6 +210,7 @@ static int test_categorical_sample_freq(void) {
     for (int c = 0; c < 3; c++)
         if (fabsf((float)cnt[c] / M - want[c]) > 0.03f)
             ok = 0;
+    tensor_free(idx);
     cml_reset_ir_context();
     return ok;
 }

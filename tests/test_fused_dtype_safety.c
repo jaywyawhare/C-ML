@@ -16,6 +16,14 @@ static TensorConfig F32 = {
 
 typedef Tensor* (*OpBuilder)(Tensor** leaves, int n);
 
+/** @brief Free the bf16 cast leaves and their f32 sources built by check(). */
+static void free_leaves(Tensor** lb, Tensor** lbf, int n) {
+    for (int i = 0; i < n; i++) {
+        tensor_free(lb[i]);
+        tensor_free(lbf[i]);
+    }
+}
+
 /**
  * Compare op's output in bf16 against its f32 reference. `vals`/`shapes`/`ndims`
  * describe n leaf tensors; each is materialized in f32 (reference) then bf16.
@@ -38,16 +46,21 @@ static int check(const char* name, OpBuilder op, float** vals, int** shapes, int
     for (size_t j = 0; j < m; j++)
         ref[j] = rf[j];
     cml_reset_ir_context();
+    for (int i = 0; i < n; i++)
+        tensor_free(lf[i]);
 
     Tensor* lb[8];
+    Tensor* lbf[8];
     for (int i = 0; i < n; i++) {
-        Tensor* f = cml_tensor(vals[i], shapes[i], ndims[i], &F32);
-        lb[i]     = cml_cast(f, DTYPE_BFLOAT16);
+        lbf[i] = cml_tensor(vals[i], shapes[i], ndims[i], &F32);
+        lb[i]  = cml_cast(lbf[i], DTYPE_BFLOAT16);
     }
     Tensor* yb = op(lb, n);
     if (!yb || !tensor_data_ptr(yb)) {
         printf("  %-12s bf16 output missing FAIL\n", name);
         free(ref);
+        cml_reset_ir_context();
+        free_leaves(lb, lbf, n);
         return 0;
     }
     float maxdiff = 0.0f;
@@ -57,6 +70,7 @@ static int check(const char* name, OpBuilder op, float** vals, int** shapes, int
             maxdiff = d;
     }
     cml_reset_ir_context();
+    free_leaves(lb, lbf, n);
     free(ref);
     int pass = maxdiff < TOL;
     printf("  %-12s bf16 vs f32 maxdiff=%.3e %s\n", name, (double)maxdiff, pass ? "PASS" : "FAIL");

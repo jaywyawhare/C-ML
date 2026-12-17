@@ -24,6 +24,8 @@ static CMLGraph_t build_graph(void) {
     ReduceParams rp = {NULL, 0, false};
     Tensor* r       = uop_sum(w, &rp);
     (void)r;
+    tensor_free(x);
+    tensor_free(y);
     return cml_ir_get_or_create_context();
 }
 

@@ -25,8 +25,10 @@ static int probe(Tensor* (*make)(Tensor*)) {
     Tensor* x        = cml_tensor(xd, s, 2, &CFG);
     x->requires_grad = true;
     Tensor* y        = make(x);
-    if (!y)
+    if (!y) {
+        tensor_free(x);
         return -1;
+    }
     ReduceParams rp = {0};
     Tensor* loss    = uop_sum(y, &rp);
     tensor_backward(loss, NULL, false, true);
@@ -36,6 +38,7 @@ static int probe(Tensor* (*make)(Tensor*)) {
     else
         r = x->grad->requires_grad ? 1 : 0;
     cml_reset_ir_context();
+    tensor_free(x);
     return r;
 }
 
@@ -67,6 +70,8 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
         tensor_backward(loss, NULL, false, true);
         if (!x->grad || !x->grad->requires_grad) {
             cml_reset_ir_context();
+            tensor_free(x);
+            tensor_free(wt);
             return 0;
         }
         Tensor* g   = x->grad;
@@ -75,11 +80,15 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
         tensor_backward(pen, NULL, false, false);
         if (!x->grad) {
             cml_reset_ir_context();
+            tensor_free(x);
+            tensor_free(wt);
             return 0;
         }
         const float* a = (const float*)tensor_data_ptr(x->grad);
         *analytic_out  = a ? a[idx] : 0.0f;
         cml_reset_ir_context();
+        tensor_free(x);
+        tensor_free(wt);
     }
 
     const float eps = 1e-3f;
@@ -103,6 +112,8 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
             s2 += g ? g[j] * g[j] : 0.0f;
         pen[k] = s2;
         cml_reset_ir_context();
+        tensor_free(x);
+        tensor_free(wt);
     }
     *numeric_out = (pen[0] - pen[1]) / (2.0f * eps);
     return 1;

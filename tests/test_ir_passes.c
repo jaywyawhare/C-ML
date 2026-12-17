@@ -212,8 +212,8 @@ static int test_pattern_matcher_contract(void) {
     ok &= mul != NULL;
     cml_pattern_free(mul);
 
-    cml_pattern_op(UOP_ADD, NULL, 2);
-    cml_pattern_op(UOP_ADD, NULL, 0);
+    cml_pattern_free(cml_pattern_op(UOP_ADD, NULL, 2));
+    cml_pattern_free(cml_pattern_op(UOP_ADD, NULL, 0));
     cml_pattern_capture(NULL);
     cml_pattern_free(NULL);
 

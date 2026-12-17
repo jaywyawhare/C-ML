@@ -30,6 +30,8 @@ static int check_one(int N, int IC, int OC, int H, int W, int K, int stride, int
     float* refbuf = cml_malloc(sizeof(float) * no);
     for (size_t i = 0; i < no; i++)
         refbuf[i] = rp[i];
+    tensor_free(ref);
+    tensor_free(Xr);
     cml_reset_ir_context();
 
     cml_no_grad();
@@ -43,6 +45,8 @@ static int check_one(int N, int IC, int OC, int H, int W, int K, int stride, int
         if (d > maxdiff)
             maxdiff = d;
     }
+    tensor_free(got);
+    tensor_free(Xt);
     cml_reset_ir_context();
     cml_enable_grad();
 

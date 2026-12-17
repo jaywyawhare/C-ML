@@ -89,6 +89,7 @@ int main(void) {
                    g ? g[3] : 0.0f);
             failures++;
         }
+        tensor_free(t);
         cml_reset_ir_context();
     }
 

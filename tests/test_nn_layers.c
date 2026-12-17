@@ -120,15 +120,21 @@ static int test_batchnorm2d_trains_across_resets(void) {
     int shape[] = {2, 3, 4, 4};
     float first = 0.0f, last = 0.0f;
     for (int step = 0; step < 3; step++) {
-        Tensor* loss = cml_nn_mse_loss(cml_nn_module_forward(m, cml_tensor(x, shape, 4, NULL)),
-                                       cml_tensor(y, shape, 4, NULL));
+        Tensor* xt   = cml_tensor(x, shape, 4, NULL);
+        Tensor* yt   = cml_tensor(y, shape, 4, NULL);
+        Tensor* out  = cml_nn_module_forward(m, xt);
+        Tensor* loss = cml_nn_mse_loss(out, yt);
         cml_optim_zero_grad(opt);
         cml_backward(loss, NULL, false, false);
         cml_optim_step(opt);
         last = tensor_get_float(loss, 0);
         if (step == 0)
             first = last;
+        tensor_free(out);
+        tensor_free(yt);
+        tensor_free(xt);
         cml_autograd_step_end(loss);
+        tensor_free(loss);
     }
     int ok = isfinite(last) && last < first && tensor_get_float(bn->running_mean, 0) != 0.0f;
     optimizer_free(opt);

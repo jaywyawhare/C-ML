@@ -52,6 +52,8 @@ static void test_matmul_relu(void) {
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
+        tensor_free(x);
+        tensor_free(w);
         return;
     }
 
@@ -59,6 +61,8 @@ static void test_matmul_relu(void) {
     if (!model) {
         printf("  FAIL load\n");
         tests_run++;
+        tensor_free(x);
+        tensor_free(w);
         return;
     }
 
@@ -71,6 +75,9 @@ static void test_matmul_relu(void) {
         printf("  FAIL execute\n");
         tests_run++;
         cml_aot_free(model);
+        tensor_free(ot);
+        tensor_free(x);
+        tensor_free(w);
         return;
     }
 
@@ -89,6 +96,9 @@ static void test_matmul_relu(void) {
         check_close(lbl, got[i], expected[i]);
     }
     cml_aot_free(model);
+    tensor_free(ot);
+    tensor_free(x);
+    tensor_free(w);
 }
 
 /**
@@ -119,12 +129,18 @@ static void test_elementwise_chain(void) {
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
+        tensor_free(x);
+        tensor_free(c2);
+        tensor_free(c1);
         return;
     }
     CMLAOTModel* model = cml_aot_load(so);
     if (!model) {
         printf("  FAIL load\n");
         tests_run++;
+        tensor_free(x);
+        tensor_free(c2);
+        tensor_free(c1);
         return;
     }
 
@@ -136,6 +152,10 @@ static void test_elementwise_chain(void) {
         printf("  FAIL execute\n");
         tests_run++;
         cml_aot_free(model);
+        tensor_free(ot);
+        tensor_free(x);
+        tensor_free(c2);
+        tensor_free(c1);
         return;
     }
     const float* got = (const float*)ot->data;
@@ -146,6 +166,10 @@ static void test_elementwise_chain(void) {
         check_close(lbl, got[i], e);
     }
     cml_aot_free(model);
+    tensor_free(ot);
+    tensor_free(x);
+    tensor_free(c2);
+    tensor_free(c1);
 }
 
 /**
@@ -202,12 +226,14 @@ static void test_reductions(void) {
         if (cml_aot_compile(ir, so, &opts) != 0) {
             printf("  FAIL compile %s\n", cases[c].name);
             tests_run++;
+            tensor_free(x);
             continue;
         }
         CMLAOTModel* model = cml_aot_load(so);
         if (!model) {
             printf("  FAIL load %s\n", cases[c].name);
             tests_run++;
+            tensor_free(x);
             continue;
         }
 
@@ -219,10 +245,14 @@ static void test_reductions(void) {
             printf("  FAIL execute %s\n", cases[c].name);
             tests_run++;
             cml_aot_free(model);
+            tensor_free(ot);
+            tensor_free(x);
             continue;
         }
         check_close(cases[c].name, ((const float*)ot->data)[0], cases[c].expected);
         cml_aot_free(model);
+        tensor_free(ot);
+        tensor_free(x);
     }
 }
 
@@ -249,9 +279,11 @@ static void test_integral_constant(void) {
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile (integral float literal)\n");
         tests_run++;
+        tensor_free(x);
         return;
     }
     printf("  integral constants compile: PASS\n");
+    tensor_free(x);
 }
 
 /**
@@ -275,12 +307,14 @@ static void test_nan_through_aot(void) {
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
+        tensor_free(x);
         return;
     }
     CMLAOTModel* model = cml_aot_load(so);
     if (!model) {
         printf("  FAIL load\n");
         tests_run++;
+        tensor_free(x);
         return;
     }
 
@@ -292,6 +326,8 @@ static void test_nan_through_aot(void) {
         printf("  FAIL execute\n");
         tests_run++;
         cml_aot_free(model);
+        tensor_free(ot);
+        tensor_free(x);
         return;
     }
     const float* got = (const float*)ot->data;
@@ -306,6 +342,8 @@ static void test_nan_through_aot(void) {
         printf("  relu propagates NaN: PASS\n");
     }
     cml_aot_free(model);
+    tensor_free(ot);
+    tensor_free(x);
 }
 
 /** Verify whole-graph AOT FILL keeps NaN sign and payload bits. @return void */
@@ -336,6 +374,7 @@ static void test_nan_constant_bits(void) {
             REQUIRE(got == bits[k]);
         }
         cml_aot_free(model);
+        tensor_free(ot);
         remove(so);
     }
     printf("  NaN constant bits: PASS\n");
@@ -364,12 +403,14 @@ static void test_expand_broadcast(void) {
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
+        tensor_free(x);
         return;
     }
     CMLAOTModel* model = cml_aot_load(so);
     if (!model) {
         printf("  FAIL load\n");
         tests_run++;
+        tensor_free(x);
         return;
     }
 
@@ -382,6 +423,8 @@ static void test_expand_broadcast(void) {
         printf("  FAIL execute\n");
         tests_run++;
         cml_aot_free(model);
+        tensor_free(ot);
+        tensor_free(x);
         return;
     }
     const float* got  = (const float*)ot->data;
@@ -392,6 +435,8 @@ static void test_expand_broadcast(void) {
         check_close(lbl, got[i], expected[i]);
     }
     cml_aot_free(model);
+    tensor_free(ot);
+    tensor_free(x);
 }
 
 /**
@@ -417,12 +462,14 @@ static void test_multidim_reduce(void) {
     if (cml_aot_compile(ir, so, &opts) != 0) {
         printf("  FAIL compile\n");
         tests_run++;
+        tensor_free(x);
         return;
     }
     CMLAOTModel* model = cml_aot_load(so);
     if (!model) {
         printf("  FAIL load\n");
         tests_run++;
+        tensor_free(x);
         return;
     }
 
@@ -435,6 +482,8 @@ static void test_multidim_reduce(void) {
         printf("  FAIL execute\n");
         tests_run++;
         cml_aot_free(model);
+        tensor_free(ot);
+        tensor_free(x);
         return;
     }
     float expected[2] = {0, 0};
@@ -449,6 +498,8 @@ static void test_multidim_reduce(void) {
         check_close(lbl, got[j], expected[j]);
     }
     cml_aot_free(model);
+    tensor_free(ot);
+    tensor_free(x);
 }
 
 /** Compare compiled fused kernels with interpreter bytes. @return void */
@@ -1136,6 +1187,8 @@ static void test_module_weights(void) {
         check_close(lbl, ((const float*)ot->data)[i], want[i]);
     }
     cml_aot_free(aot);
+    tensor_free(ot);
+    tensor_free(x);
     remove(so);
 }
 
@@ -1166,6 +1219,9 @@ static void test_row_broadcast(void) {
         tests_run++;
         if (model)
             cml_aot_free(model);
+        tensor_free(ot);
+        tensor_free(x);
+        tensor_free(r);
         return;
     }
     const float* got = (const float*)ot->data;
@@ -1175,6 +1231,9 @@ static void test_row_broadcast(void) {
         check_close(lbl, got[i], xd[i] + rd[i % 3]);
     }
     cml_aot_free(model);
+    tensor_free(ot);
+    tensor_free(x);
+    tensor_free(r);
 }
 
 /**
@@ -1208,6 +1267,7 @@ static void test_runtime_forward_shape(void) {
     }
     tensor_free(y);
     tensor_free(x2);
+    tensor_free(x);
     if (rt)
         torch_runtime_free(rt);
 }

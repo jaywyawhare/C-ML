@@ -27,6 +27,11 @@ static float loss_value(void) {
     Tensor* out  = uop_rmsnorm(x, w, EPS);
     Tensor* loss = cml_nn_mse_loss(out, y);
     float v      = tensor_get_float(loss, 0);
+    tensor_free(loss);
+    tensor_free(out);
+    tensor_free(y);
+    tensor_free(w);
+    tensor_free(x);
     cml_reset_ir_context();
     return v;
 }
@@ -74,6 +79,11 @@ static int check(void) {
             analytic_x[i] = gx ? gx[i] : 0.0f;
         for (int j = 0; j < D; j++)
             analytic_w[j] = gw ? gw[j] : 0.0f;
+        tensor_free(loss);
+        tensor_free(out);
+        tensor_free(y);
+        tensor_free(w);
+        tensor_free(x);
     }
     cml_reset_ir_context();
 

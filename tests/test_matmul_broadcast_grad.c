@@ -64,6 +64,8 @@ static void check_case(int ab, int bb) {
                 }
                 REQUIRE(fabs(grad_at(b->grad, (size_t)bi * K * N + k * N + n) - want) < 1e-4);
             }
+    tensor_free(a);
+    tensor_free(b);
     cml_reset_ir_context();
 }
 

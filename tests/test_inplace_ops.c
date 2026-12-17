@@ -21,6 +21,8 @@ int main(void) {
         Tensor* r  = cml_add_(ta, tb);
         CHECK("add_ returns a (in-place identity)", r == ta);
         CHECK("add_ same-shape correct", approx((float*)tensor_data_ptr(ta), w, 4));
+        tensor_free(tb);
+        tensor_free(ta);
     }
 
     {
@@ -29,6 +31,8 @@ int main(void) {
         Tensor* ts = cml_tensor_1d(s, 1);
         cml_mul_(ta, ts);
         CHECK("mul_ scalar correct", approx((float*)tensor_data_ptr(ta), w, 4));
+        tensor_free(ts);
+        tensor_free(ta);
     }
 
     {
@@ -37,6 +41,8 @@ int main(void) {
         Tensor* ts = cml_tensor_1d(s, 1);
         cml_div_(ta, ts);
         CHECK("div_ scalar correct", approx((float*)tensor_data_ptr(ta), w, 4));
+        tensor_free(ts);
+        tensor_free(ta);
     }
 
     {
@@ -45,6 +51,8 @@ int main(void) {
         Tensor* tb = cml_tensor_1d(b, 3);
         cml_sub_(ta, tb);
         CHECK("sub_ same-shape correct", approx((float*)tensor_data_ptr(ta), w, 3));
+        tensor_free(tb);
+        tensor_free(ta);
     }
 
     {
@@ -53,6 +61,8 @@ int main(void) {
         Tensor* tb = cml_tensor_1d(b, 3);
         cml_add_(ta, tb);
         CHECK("add_ trailing broadcast [2,3]+=[3]", approx((float*)tensor_data_ptr(ta), w, 6));
+        tensor_free(tb);
+        tensor_free(ta);
     }
 
     return TEST_SUMMARY();

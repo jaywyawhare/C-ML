@@ -92,6 +92,7 @@ int main(void) {
             }
             cml_free(params);
         }
+        module_free((Module*)fc);
     }
 
     {

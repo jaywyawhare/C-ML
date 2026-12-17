@@ -271,7 +271,7 @@ static void test_gpu_pinned_intermediates(void) {
     CHECK("pinned elementwise intermediate is readable", elem_ok);
     ok = ok && elem_ok;
     tensor_free(r);
-    tensor_free(sq);
+    tensor_release(sq);
     tensor_free(tx);
     cml_reset_ir_context();
 
@@ -307,7 +307,7 @@ static void test_gpu_pinned_intermediates(void) {
     CHECK("pinned matmul under bias+relu is readable", mm_ok);
     tensor_free(act);
     tensor_free(biased);
-    tensor_free(mm);
+    tensor_release(mm);
     tensor_free(ta);
     tensor_free(tb);
     tensor_free(tbs);

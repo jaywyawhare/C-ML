@@ -29,9 +29,13 @@ static Module* make_scale_stage(float scale) {
     Parameter** ps = NULL;
     int np         = 0;
     module_collect_parameters((Module*)lin, &ps, &np, true);
-    if (np < 1 || !ps || !ps[0] || !ps[0]->tensor)
+    if (np < 1 || !ps || !ps[0] || !ps[0]->tensor) {
+        cml_free(ps);
+        module_free((Module*)lin);
         return NULL;
+    }
     Tensor* w = ps[0]->tensor;
+    cml_free(ps);
     tensor_ensure_executed(w);
     float* wd = (float*)tensor_data_ptr(w);
     for (int i = 0; i < D; i++)
@@ -116,6 +120,7 @@ static int run_rank(int rank) {
         fprintf(stderr, "[rank %d] stage weight has no grad\n", rank);
         fails |= 8;
     }
+    cml_free(ps);
 
     cml_dist_barrier();
     if (out)
@@ -125,6 +130,8 @@ static int run_rank(int rank) {
     if (grad)
         tensor_free(grad);
     cml_pipeline_free(pipe);
+    for (int s = 0; s < WS; s++)
+        module_free(stages[s].module);
     cml_dist_destroy();
     return fails;
 }

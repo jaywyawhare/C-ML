@@ -93,8 +93,10 @@ static int test_mha_causal_flag_non_flash(void) {
     multihead_attention_set_flash(mha, false, true);
     Tensor* flagged = ok ? multihead_attention_forward(mha, x, x, x, NULL) : NULL;
     multihead_attention_set_flash(mha, false, false);
-    Tensor* masked = ok ? multihead_attention_forward(mha, x, x, x, nn_causal_mask(5, 5)) : NULL;
-    Tensor* plain  = ok ? multihead_attention_forward(mha, x, x, x, NULL) : NULL;
+    Tensor* causal = ok ? nn_causal_mask(5, 5) : NULL;
+    Tensor* masked = ok ? multihead_attention_forward(mha, x, x, x, causal) : NULL;
+    tensor_free(causal);
+    Tensor* plain = ok ? multihead_attention_forward(mha, x, x, x, NULL) : NULL;
 
     float* f                = flagged ? (float*)tensor_data_ptr(flagged) : NULL;
     float* m                = masked ? (float*)tensor_data_ptr(masked) : NULL;
@@ -167,6 +169,7 @@ static int test_batchnorm_stats_once(void) {
     }
 
     module_free((Module*)bn);
+    tensor_free(x);
     cml_reset_ir_context();
     return ok;
 }

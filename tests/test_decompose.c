@@ -64,6 +64,7 @@ int main(void) {
     CHECK("no composite ops survive decompose (lowered to primitives)", after == 0);
 
     cml_reset_ir_context();
+    tensor_free(x);
     float yd[5]       = {-2.0f, -0.5f, 0.0f, 0.5f, 2.0f};
     Tensor* y         = cml_tensor_1d(yd, 5);
     Tensor* ry        = cml_relu(y);
@@ -76,6 +77,7 @@ int main(void) {
     CHECK("relu value correct through decomposed path", ok);
 
     cml_reset_ir_context();
+    tensor_free(y);
     Tensor* y2 = cml_tensor_1d(yd, 5);
     Tensor* sy = cml_sigmoid(y2);
     float* s   = (float*)tensor_data_ptr(sy);
@@ -88,5 +90,6 @@ int main(void) {
     CHECK("sigmoid value correct through decomposed path", ok2);
 
     cml_reset_ir_context();
+    tensor_free(y2);
     return TEST_SUMMARY();
 }

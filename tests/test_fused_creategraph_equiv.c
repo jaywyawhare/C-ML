@@ -41,6 +41,8 @@ static void grad_of(Builder op, const float* xd, const float* w, int n, bool cg,
     for (int i = 0; i < n; i++)
         out[i] = g ? g[i] : 0.0f / 0.0f;
     cml_reset_ir_context();
+    tensor_free(x);
+    tensor_free(wt);
 }
 
 static int check(const char* name, Builder op) {
@@ -83,6 +85,9 @@ static int check_rnn(void) {
         for (int i = 0; i < D; i++)
             (pass ? gt : gf)[i] = g ? g[i] : 0.0f;
         cml_reset_ir_context();
+        tensor_free(ih);
+        tensor_free(hh);
+        tensor_free(wt);
     }
     float md = 0.0f;
     for (int i = 0; i < D; i++)
@@ -117,6 +122,10 @@ static int check_layernorm(void) {
         for (int i = 0; i < D; i++)
             (pass ? gt : gf)[i] = g ? g[i] : 0.0f;
         cml_reset_ir_context();
+        tensor_free(x);
+        tensor_free(gamma);
+        tensor_free(beta);
+        tensor_free(wt);
     }
     float md = 0.0f;
     for (int i = 0; i < D; i++)
@@ -149,6 +158,9 @@ static int check_rmsnorm(void) {
         for (int i = 0; i < D; i++)
             (pass ? gt : gf)[i] = g ? g[i] : 0.0f;
         cml_reset_ir_context();
+        tensor_free(x);
+        tensor_free(weight);
+        tensor_free(wt);
     }
     float md = 0.0f;
     for (int i = 0; i < D; i++)
@@ -184,6 +196,10 @@ static int check_gru(void) {
         for (int i = 0; i < 3 * H; i++)
             (pass ? gt : gf)[i] = g ? g[i] : 0.0f;
         cml_reset_ir_context();
+        tensor_free(ih);
+        tensor_free(hh);
+        tensor_free(hid);
+        tensor_free(wt);
     }
     float md = 0.0f;
     for (int i = 0; i < 9; i++)
@@ -217,6 +233,9 @@ static int check_lstm(void) {
         for (int i = 0; i < 4 * H; i++)
             (pass ? gt : gf)[i] = g ? g[i] : 0.0f;
         cml_reset_ir_context();
+        tensor_free(gates);
+        tensor_free(c_prev);
+        tensor_free(wt);
     }
     float md = 0.0f;
     for (int i = 0; i < 12; i++)
