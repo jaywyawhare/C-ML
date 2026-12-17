@@ -82,54 +82,56 @@ Tensor* nn_norm_rowwise(Tensor* x, int rows, int cols, float eps) {
 }
 
 /**
- * Copy this batch's per-channel mean/var (graph tensors of C elements, realized here) into
- * current_mean/current_var and fold them into the running statistics. Returns -1 on failure.
+ * Fold the deferred batch statistics of the last training forward into the running statistics.
+ * @param module (Module*)
+ * @return (void)
+ */
+static void batchnorm_sync(Module* module) {
+    BatchNormState* bn = (BatchNormState*)module;
+    Tensor* mean       = bn->pending_mean;
+    Tensor* var        = bn->pending_var;
+    if (!mean || !var)
+        return;
+    bn->pending_mean = NULL;
+    bn->pending_var  = NULL;
+
+    const float* mean_data = (const float*)tensor_data_ptr(mean);
+    const float* var_data  = (const float*)tensor_data_ptr(var);
+    float* running_mean    = (float*)tensor_data_ptr(bn->running_mean);
+    float* running_var     = (float*)tensor_data_ptr(bn->running_var);
+    if (mean_data && var_data && running_mean && running_var) {
+        size_t n         = bn->pending_count;
+        float var_unbias = n > 1 ? (float)n / (float)(n - 1) : 1.0f;
+        for (int c = 0; c < bn->num_features; c++) {
+            running_mean[c] = (1.0f - bn->momentum) * running_mean[c] + bn->momentum * mean_data[c];
+            running_var[c] =
+                (1.0f - bn->momentum) * running_var[c] + bn->momentum * var_data[c] * var_unbias;
+        }
+    } else {
+        LOG_ERROR("%s: batch statistics were never computed; running statistics not updated",
+                  module->name);
+    }
+    tensor_release(mean);
+    tensor_release(var);
+}
+
+/**
+ * Keep this training batch's lazy per-channel mean/var for batchnorm_sync, holding a reference
+ * that survives graph teardown, so the forward never forces execution.
  * @param bn (BatchNormState*)
  * @param mean (Tensor*)
  * @param var (Tensor*)
- * @param batch (int)
- * @param channels (int)
- * @param spatial (int)
- * @return (int)
+ * @param count (size_t)
+ * @return (void)
  */
-static int batchnorm_update_stats(BatchNormState* bn, Tensor* mean, Tensor* var, int batch,
-                                  int channels, int spatial) {
-    TensorConfig config = {
-        .dtype = mean->dtype, .device = mean->device, .has_dtype = true, .has_device = true};
-
-    if (!bn->current_mean) {
-        int stat_shape[] = {channels};
-        bn->current_mean = tensor_empty(stat_shape, 1, &config);
-        bn->current_var  = tensor_empty(stat_shape, 1, &config);
-        if (!bn->current_mean || !bn->current_var)
-            return -1;
-    }
-
-    float* var_data          = (float*)tensor_data_ptr(var);
-    float* mean_data         = (float*)tensor_data_ptr(mean);
-    float* current_mean_data = (float*)tensor_data_ptr(bn->current_mean);
-    float* current_var_data  = (float*)tensor_data_ptr(bn->current_var);
-    if (!mean_data || !var_data || !current_mean_data || !current_var_data)
-        return -1;
-    memcpy(current_mean_data, mean_data, (size_t)channels * sizeof(float));
-    memcpy(current_var_data, var_data, (size_t)channels * sizeof(float));
-
-    if (bn->track_running_stats && bn->running_mean && bn->running_var) {
-        float* running_mean = (float*)tensor_data_ptr(bn->running_mean);
-        float* running_var  = (float*)tensor_data_ptr(bn->running_var);
-        if (running_mean && running_var) {
-            size_t n         = (size_t)batch * (size_t)spatial;
-            float var_unbias = n > 1 ? (float)n / (float)(n - 1) : 1.0f;
-            for (int c = 0; c < channels; c++) {
-                running_mean[c] =
-                    (1.0f - bn->momentum) * running_mean[c] + bn->momentum * current_mean_data[c];
-                running_var[c] = (1.0f - bn->momentum) * running_var[c] +
-                                 bn->momentum * current_var_data[c] * var_unbias;
-            }
-        }
-    }
-
-    return 0;
+static void batchnorm_defer_stats(BatchNormState* bn, Tensor* mean, Tensor* var, size_t count) {
+    mean->ref_count++;
+    tensor_pin(mean);
+    var->ref_count++;
+    tensor_pin(var);
+    bn->pending_mean  = mean;
+    bn->pending_var   = var;
+    bn->pending_count = count;
 }
 
 /**
@@ -161,6 +163,8 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
     for (int i = 2; i < input->ndim; i++)
         spatial *= input->shape[i];
 
+    batchnorm_sync(module);
+
     bool training        = module_is_training(module);
     bool use_batch_stats = training || !bn->running_mean || !bn->running_var;
 
@@ -180,8 +184,8 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
         Tensor* var = uop_mean_dim(uop_mean_dim(uop_mul(centered3, centered3), 2, true), 0, true);
         if (!mean || !var)
             return NULL;
-        if (training && batchnorm_update_stats(bn, mean, var, batch, channels, spatial) != 0)
-            return NULL;
+        if (training && bn->track_running_stats && bn->running_mean && bn->running_var)
+            batchnorm_defer_stats(bn, mean, var, (size_t)batch * (size_t)spatial);
 
         int one_shape[]    = {1};
         Tensor* eps_tensor = tensor_full(one_shape, 1, &config, bn->eps);
@@ -224,7 +228,7 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free a BatchNorm module and its running/current statistic tensors.
+ * Free a BatchNorm module, its running statistics and any deferred batch statistics.
  * @param module (Module*)
  * @return (void)
  */
@@ -236,10 +240,8 @@ static void batchnorm_free(Module* module) {
         tensor_free(bn->running_mean);
     if (bn->running_var)
         tensor_free(bn->running_var);
-    if (bn->current_mean)
-        tensor_free(bn->current_mean);
-    if (bn->current_var)
-        tensor_free(bn->current_var);
+    tensor_release(bn->pending_mean);
+    tensor_release(bn->pending_var);
     cml_free(bn);
 }
 
@@ -275,8 +277,10 @@ BatchNormState* nn_batchnorm_new(const char* name, int input_ndim, int num_featu
     bn->momentum            = momentum;
     bn->affine              = affine;
     bn->track_running_stats = track_running_stats;
-    bn->current_mean        = NULL;
-    bn->current_var         = NULL;
+    bn->pending_mean        = NULL;
+    bn->pending_var         = NULL;
+    bn->pending_count       = 0;
+    bn->base.sync           = batchnorm_sync;
 
     if (affine) {
         if (nn_add_affine_params((Module*)bn, num_features, dtype, device, &bn->weight,

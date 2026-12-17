@@ -367,11 +367,13 @@ ffi.cdef(
 
     typedef Tensor* (*ForwardFn)(struct Module* module, Tensor* input);
     typedef void (*FreeFn)(struct Module* module);
+    typedef void (*SyncFn)(struct Module* module);
 
     typedef struct Module {
         char* name;
         ForwardFn forward;
         FreeFn free;
+        SyncFn sync;
 
         Parameter** parameters;
         int num_parameters;
@@ -482,6 +484,7 @@ ffi.cdef(
     void module_free(Module* module);
     Tensor* module_forward(Module* module, Tensor* input);
     void module_set_training(Module* module, bool training);
+    void module_sync(Module* module);
     bool module_is_training(Module* module);
     int module_collect_parameters(Module* module, Parameter*** params_out, int* num_params_out,
                                   bool recursive);

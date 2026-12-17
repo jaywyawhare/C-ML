@@ -96,6 +96,7 @@ int module_add_buffer(Module* module, Tensor* tensor, const char* name) {
 Tensor* module_get_buffer(Module* module, const char* name) {
     if (!module || !name)
         return NULL;
+    module_sync(module);
     for (int i = 0; i < module->num_buffers; i++) {
         if (module->buffer_names[i] && strcmp(module->buffer_names[i], name) == 0)
             return module->buffers[i];
@@ -119,6 +120,7 @@ int module_init(Module* module, const char* name, ForwardFn forward, FreeFn free
     module->name                = cml_strdup(name);
     module->forward             = forward;
     module->free                = free;
+    module->sync                = NULL;
     module->parameters          = NULL;
     module->num_parameters      = 0;
     module->parameters_capacity = 0;
@@ -557,9 +559,25 @@ int module_adopt(Module* parent, Module* child, const char* prefix) {
 void module_set_training(Module* module, bool training) {
     if (!module)
         return;
+    if (module->sync)
+        module->sync(module);
     module->training = training;
     for (int i = 0; i < module->num_children; i++)
         module_set_training(module->children[i], training);
+}
+
+/**
+ * Fold deferred state of the module and, recursively, its submodules into their buffers.
+ * @param module (Module*)
+ * @return (void)
+ */
+void module_sync(Module* module) {
+    if (!module)
+        return;
+    if (module->sync)
+        module->sync(module);
+    for (int i = 0; i < module->num_children; i++)
+        module_sync(module->children[i]);
 }
 
 /**

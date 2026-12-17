@@ -2043,6 +2043,14 @@ static int test_safetensors_rejects_malformed(void) {
         "{\"w\":{\"dtype\":\"F32\",\"shape\":\"abc\",\"data_offsets\":[0,4]}}",
         "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,4]}}",
         "{\"w\\",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4,8]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1.5],\"data_offsets\":[0,4]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},"
+        "\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"w\\u0000x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}} x",
+        "[{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}]",
     };
     unsigned char buf[4200] = {0};
     int ok                  = 1;
@@ -2065,7 +2073,7 @@ static int test_safetensors_rejects_malformed(void) {
     ok                    = ok && c && safetensors_read_tensor(c, "w") == NULL;
     safetensors_close(c);
 
-    const char* meta = "{\"__metadata__\": {\"k\": \"}{\"}, \"w\": {\"dtype\": \"F32\", "
+    const char* meta = "{\"__metadata__\": {\"k\": \"}{\"}, \"\\u0077\": {\"dtype\": \"F32\", "
                        "\"shape\": [2], \"data_offsets\": [0, 8]}}";
     float vals[2]    = {3.0f, 4.0f};
     put_u64(buf, strlen(meta));

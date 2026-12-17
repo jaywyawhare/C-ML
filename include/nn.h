@@ -13,6 +13,7 @@ struct Parameter;
 
 typedef Tensor* (*ForwardFn)(struct Module* module, Tensor* input);
 typedef void (*FreeFn)(struct Module* module);
+typedef void (*SyncFn)(struct Module* module);
 
 typedef struct Parameter {
     Tensor* tensor;
@@ -24,6 +25,7 @@ typedef struct Module {
     char* name;
     ForwardFn forward;
     FreeFn free;
+    SyncFn sync;
 
     Parameter** parameters;
     int num_parameters;
@@ -85,8 +87,9 @@ typedef struct BatchNormState {
     Tensor* running_mean;
     Tensor* running_var;
 
-    Tensor* current_mean;
-    Tensor* current_var;
+    Tensor* pending_mean;
+    Tensor* pending_var;
+    size_t pending_count;
 } BatchNormState;
 
 BatchNormState* nn_batchnorm_new(const char* name, int input_ndim, int num_features, float eps,
@@ -115,6 +118,14 @@ int module_add_child(Module* parent, Module* child);
 int module_adopt(Module* parent, Module* child, const char* prefix);
 
 void module_set_training(Module* module, bool training);
+
+/**
+ * Fold deferred state (e.g. BatchNorm running statistics) of module and its children into their
+ * buffers; call before reading buffers directly.
+ * @param module (Module*)
+ * @return (void)
+ */
+void module_sync(Module* module);
 
 bool module_is_training(Module* module);
 

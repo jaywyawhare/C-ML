@@ -142,6 +142,7 @@ static void ddp_broadcast_buffers(CMLDataParallel* ddp) {
 
     int count = 0;
     for (Module* m = ddp->module; m; m = m->next) {
+        module_sync(m);
         for (int i = 0; i < m->num_buffers; i++) {
             if (m->buffers[i])
                 cml_dist_broadcast(m->buffers[i], 0);

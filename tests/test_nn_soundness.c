@@ -139,8 +139,8 @@ static int test_bilinear_refuses_grad_input(void) {
 }
 
 /**
- * One training-mode BatchNorm1d forward must normalize with the batch statistics and fold the
- * same statistics into the running mean/var.
+ * One training-mode BatchNorm1d forward must stay lazy, normalize with the batch statistics and,
+ * once synced (even after the graph is reset), fold the same statistics into the running mean/var.
  * @return (int)
  */
 static int test_batchnorm_stats_once(void) {
@@ -153,21 +153,52 @@ static int test_batchnorm_stats_once(void) {
     int shape[]  = {4, 2};
     Tensor* x    = tensor_from_data(data, shape, 2, &cpu_f32);
     Tensor* y    = x ? module_forward((Module*)bn, x) : NULL;
-    float* yd    = y ? (float*)tensor_data_ptr(y) : NULL;
-    float* rm    = (float*)tensor_data_ptr(bn->running_mean);
-    float* rv    = (float*)tensor_data_ptr(bn->running_var);
-    int ok       = yd && rm && rv;
+    int lazy     = y && !y->is_executed && bn->pending_mean && !bn->pending_mean->is_executed &&
+               tensor_get_float(bn->running_mean, 0) == 0.0f;
+    float* yd        = y ? (float*)tensor_data_ptr(y) : NULL;
+    float col_sum[2] = {0.0f, 0.0f};
+    for (int n = 0; yd && n < 4; n++)
+        for (int c = 0; c < 2; c++)
+            col_sum[c] += yd[n * 2 + c];
+    cml_reset_ir_context();
+    module_sync((Module*)bn);
+    float* rm = (float*)tensor_data_ptr(bn->running_mean);
+    float* rv = (float*)tensor_data_ptr(bn->running_var);
+    int ok    = lazy && yd && rm && rv && !bn->pending_mean;
 
     for (int c = 0; ok && c < 2; c++) {
         float scale = c ? 10.0f : 1.0f;
         float mean = 3.0f * scale, var = 3.5f * scale * scale;
-        float col_sum = 0.0f;
-        for (int n = 0; n < 4; n++)
-            col_sum += yd[n * 2 + c];
-        ok = fabsf(col_sum) < 1e-4f && fabsf(rm[c] - 0.1f * mean) < 1e-4f * scale &&
+        ok = fabsf(col_sum[c]) < 1e-4f && fabsf(rm[c] - 0.1f * mean) < 1e-4f * scale &&
              fabsf(rv[c] - (0.9f + 0.1f * var * 4.0f / 3.0f)) < 1e-3f * scale * scale;
     }
 
+    module_free((Module*)bn);
+    tensor_free(x);
+    cml_reset_ir_context();
+    return ok;
+}
+
+/**
+ * Switching a BatchNorm to eval right after a lazy training forward must fold the deferred batch
+ * statistics first, so the eval forward normalizes with the updated running statistics.
+ * @return (int)
+ */
+static int test_batchnorm_eval_after_train(void) {
+    BatchNorm1d* bn = nn_batchnorm1d(1, 0.0f, 0.5f, false, true, DTYPE_FLOAT32, DEVICE_CPU);
+    if (!bn)
+        return 0;
+    float data[] = {2.0f, 4.0f};
+    int shape[]  = {2, 1};
+    Tensor* x    = tensor_from_data(data, shape, 2, &cpu_f32);
+    Tensor* y    = x ? module_forward((Module*)bn, x) : NULL;
+    int ok       = y && tensor_data_ptr(y) != NULL;
+    module_set_training((Module*)bn, false);
+    float rm  = tensor_get_float(bn->running_mean, 0);
+    float rv  = tensor_get_float(bn->running_var, 0);
+    ok        = ok && fabsf(rm - 1.5f) < 1e-5f && fabsf(rv - 1.5f) < 1e-5f;
+    Tensor* e = ok ? module_forward((Module*)bn, x) : NULL;
+    ok        = ok && e && fabsf(tensor_get_float(e, 1) - (4.0f - 1.5f) / sqrtf(1.5f)) < 1e-4f;
     module_free((Module*)bn);
     tensor_free(x);
     cml_reset_ir_context();
@@ -181,6 +212,7 @@ int main(void) {
     TEST(mha_causal_flag_non_flash);
     TEST(bilinear_refuses_grad_input);
     TEST(batchnorm_stats_once);
+    TEST(batchnorm_eval_after_train);
 
     return TEST_SUMMARY();
 }
