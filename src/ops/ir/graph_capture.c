@@ -64,6 +64,7 @@ int cml_graph_capture_begin(CMLCapturedGraph* graph) {
         cml_free(graph->nodes[i].kernel_args);
     }
     graph->num_nodes       = 0;
+    graph->num_subs        = 0;
     graph->state           = CML_CAPTURE_RECORDING;
     graph->capture_time_ms = cml_monotonic_ms();
     return 0;
