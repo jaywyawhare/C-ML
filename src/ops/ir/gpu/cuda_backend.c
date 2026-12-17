@@ -27,6 +27,7 @@
 #define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR 76
 
 #define CUDA_SUCCESS 0
+#define CUDA_KERNEL_CACHE_MAX 256
 
 #ifdef __linux__
 /**
@@ -144,7 +145,28 @@ bool cml_cuda_available(void) {
 }
 
 /**
- * Allocate a zeroed CUDA backend context (not yet initialized).
+ * Kernel-cache compile hook: load PTX through the backend's driver entry points.
+ * @param ctx (void*)
+ * @param ptx (const char*)
+ * @param kernel_name (const char*)
+ * @return (void*)
+ */
+static void* cuda_cache_compile(void* ctx, const char* ptx, const char* kernel_name) {
+    return cml_cuda_compile_ptx((CMLCUDABackend*)ctx, ptx, kernel_name);
+}
+
+/**
+ * Kernel-cache release hook: unload the kernel's module.
+ * @param ctx (void*)
+ * @param kernel (void*)
+ * @return (void)
+ */
+static void cuda_cache_release(void* ctx, void* kernel) {
+    cml_cuda_kernel_free((CMLCUDABackend*)ctx, (CMLCUDAKernel*)kernel);
+}
+
+/**
+ * Allocate a zeroed CUDA backend context (not yet initialized) with an empty kernel cache.
  * @return (CMLCUDABackend*)
  */
 CMLCUDABackend* cml_cuda_backend_create(void) {
@@ -153,6 +175,8 @@ CMLCUDABackend* cml_cuda_backend_create(void) {
         LOG_ERROR("Failed to allocate CUDA backend");
         return NULL;
     }
+    cml_ptx_cache_init(&backend->kernel_cache, cuda_cache_compile, cuda_cache_release, backend,
+                       CUDA_KERNEL_CACHE_MAX);
     return backend;
 }
 
@@ -313,14 +337,16 @@ int cml_cuda_backend_init(CMLCUDABackend* backend, int device_ordinal) {
 }
 
 /**
- * Destroy the stream and context, unload the CUDA/NVRTC libraries, and free the
- * backend context.
+ * Unload every cached module, destroy the stream and context, unload the CUDA/NVRTC
+ * libraries, and free the backend context.
  * @param backend (CMLCUDABackend*)
  * @return (void)
  */
 void cml_cuda_backend_free(CMLCUDABackend* backend) {
     if (!backend)
         return;
+
+    cml_ptx_cache_clear(&backend->kernel_cache);
 
     if (backend->initialized) {
         if (backend->stream && backend->cuStreamDestroy) {
@@ -497,6 +523,22 @@ void cml_cuda_kernel_free(CMLCUDABackend* backend, CMLCUDAKernel* kernel) {
     }
     cml_free(kernel->kernel_name);
     cml_free(kernel);
+}
+
+/**
+ * Kernel for this PTX module and entry name from the backend's cache, JIT-loading it only the
+ * first time; the backend owns it (never cml_cuda_kernel_free it).
+ * @param backend (CMLCUDABackend*)
+ * @param ptx_code (const char*)
+ * @param kernel_name (const char*)
+ * @return (CMLCUDAKernel*)
+ */
+CMLCUDAKernel* cml_cuda_get_kernel(CMLCUDABackend* backend, const char* ptx_code,
+                                   const char* kernel_name) {
+    if (!backend || !backend->initialized)
+        return NULL;
+    return (CMLCUDAKernel*)cml_ptx_cache_get(&backend->kernel_cache, (int)backend->device, ptx_code,
+                                             kernel_name);
 }
 
 /**

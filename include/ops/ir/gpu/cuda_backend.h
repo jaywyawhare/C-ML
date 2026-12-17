@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ops/ir/gpu/ptx_module_cache.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,6 +38,8 @@ typedef struct CMLCUDABackend {
     int compute_capability_minor;
     int multiprocessor_count;
     int max_threads_per_block;
+
+    CMLPTXModuleCache kernel_cache;
 
     CUresult (*cuInit)(unsigned int flags);
     CUresult (*cuDeviceGet)(CUdevice* device, int ordinal);
@@ -108,6 +112,8 @@ CMLCUDAKernel* cml_cuda_compile_ptx(CMLCUDABackend* backend, const char* ptx_cod
 CMLCUDAKernel* cml_cuda_compile_source(CMLCUDABackend* backend, const char* cuda_code,
                                        const char* kernel_name);
 void cml_cuda_kernel_free(CMLCUDABackend* backend, CMLCUDAKernel* kernel);
+CMLCUDAKernel* cml_cuda_get_kernel(CMLCUDABackend* backend, const char* ptx_code,
+                                   const char* kernel_name);
 
 void cml_cuda_kernel_set_launch_config(CMLCUDAKernel* kernel, int grid_x, int grid_y, int grid_z,
                                        int block_x, int block_y, int block_z);

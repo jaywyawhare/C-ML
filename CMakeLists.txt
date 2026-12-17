@@ -393,6 +393,7 @@ set(OPS_SOURCES
     src/ops/ir/gpu/wmma.c
     src/ops/ir/gpu/wgsl_codegen.c
     src/ops/ir/gpu/ptx_codegen.c
+    src/ops/ir/gpu/ptx_module_cache.c
     src/ops/ir/gpu/nv_driver.c
     src/ops/ir/gpu/nv_qmd.c
     src/ops/ir/gpu/am_driver.c

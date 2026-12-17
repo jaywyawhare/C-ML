@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
+#include <ctype.h>
 #include "alloc/cml_allocator.h"
 
 #define PTX_BUF_SIZE 8192
@@ -739,8 +740,26 @@ static bool ptx_dense_f32(const Tensor* t, size_t numel) {
 }
 
 /**
- * Execute one IR node via PTX: generate the kernel, JIT it on the CUDA backend, upload
- * inputs, launch, and download the result. Returns -1 for unsupported ops (CPU fallback).
+ * Canonical kernel entry name for an op and input count on float32 ("cml_<op>_f32_a<n>"), so the
+ * same op emits the same PTX on every node and run and hits the backend's module cache.
+ * @param buf (char*)
+ * @param size (size_t)
+ * @param op (UOpType)
+ * @param arity (int)
+ * @return (void)
+ */
+static void ptx_kernel_name(char* buf, size_t size, UOpType op, int arity) {
+    const char* op_name = uop_type_to_string(op);
+    size_t pos          = (size_t)snprintf(buf, size, "cml_");
+    for (; *op_name && pos + 16 < size; op_name++, pos++)
+        buf[pos] = isalnum((unsigned char)*op_name) ? (char)tolower((unsigned char)*op_name) : '_';
+    snprintf(buf + pos, size - pos, "_f32_a%d", arity);
+}
+
+/**
+ * Execute one IR node via PTX: generate the kernel, fetch it from the CUDA backend's module
+ * cache (JIT on first use), upload inputs, launch, and download the result. Returns -1 for
+ * unsupported ops (CPU fallback).
  * @param cg (CMLPTXCodegen*)
  * @param node (struct IRNode*)
  * @return (int)
@@ -766,7 +785,11 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
     }
 
     char fn_name[64];
-    snprintf(fn_name, sizeof(fn_name), "ptx_k%d", cg->kernel_count);
+    int kernel_arity = ptx_is_binary_op(type) || type == UOP_MATMUL ? 2
+                       : type == UOP_WHERE                          ? 3
+                       : type == UOP_FILL                           ? 0
+                                                                    : 1;
+    ptx_kernel_name(fn_name, sizeof(fn_name), type, kernel_arity);
 
     CMLCUDABackend* cuda = cg->cuda;
     char* ptx_code       = NULL;
@@ -781,7 +804,7 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!ptx_code)
             return -1;
 
-        CMLCUDAKernel* kernel = cml_cuda_compile_ptx(cuda, ptx_code, fn_name);
+        CMLCUDAKernel* kernel = cml_cuda_get_kernel(cuda, ptx_code, fn_name);
         cml_free(ptx_code);
         if (!kernel)
             return -1;
@@ -811,7 +834,6 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
             cml_cuda_free(cuda, d_in);
         if (d_out)
             cml_cuda_free(cuda, d_out);
-        cml_cuda_kernel_free(cuda, kernel);
         if (result == 0) {
             node->is_executed = true;
             out->is_executed  = true;
@@ -828,7 +850,7 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!ptx_code)
             return -1;
 
-        CMLCUDAKernel* kernel = cml_cuda_compile_ptx(cuda, ptx_code, fn_name);
+        CMLCUDAKernel* kernel = cml_cuda_get_kernel(cuda, ptx_code, fn_name);
         cml_free(ptx_code);
         if (!kernel)
             return -1;
@@ -863,7 +885,6 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
             cml_cuda_free(cuda, d_b);
         if (d_out)
             cml_cuda_free(cuda, d_out);
-        cml_cuda_kernel_free(cuda, kernel);
         if (result == 0) {
             node->is_executed = true;
             out->is_executed  = true;
@@ -880,7 +901,7 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!ptx_code)
             return -1;
 
-        CMLCUDAKernel* kernel = cml_cuda_compile_ptx(cuda, ptx_code, fn_name);
+        CMLCUDAKernel* kernel = cml_cuda_get_kernel(cuda, ptx_code, fn_name);
         cml_free(ptx_code);
         if (!kernel)
             return -1;
@@ -906,7 +927,6 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         }
         if (d_in)
             cml_cuda_free(cuda, d_in);
-        cml_cuda_kernel_free(cuda, kernel);
         if (result == 0) {
             node->is_executed = true;
             out->is_executed  = true;
@@ -922,7 +942,7 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!ptx_code)
             return -1;
 
-        CMLCUDAKernel* kernel = cml_cuda_compile_ptx(cuda, ptx_code, fn_name);
+        CMLCUDAKernel* kernel = cml_cuda_get_kernel(cuda, ptx_code, fn_name);
         cml_free(ptx_code);
         if (!kernel)
             return -1;
@@ -945,7 +965,6 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
     fill_cleanup:
         if (d_out)
             cml_cuda_free(cuda, d_out);
-        cml_cuda_kernel_free(cuda, kernel);
         if (result == 0) {
             node->is_executed = true;
             out->is_executed  = true;
@@ -963,7 +982,7 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!ptx_code)
             return -1;
 
-        CMLCUDAKernel* kernel = cml_cuda_compile_ptx(cuda, ptx_code, fn_name);
+        CMLCUDAKernel* kernel = cml_cuda_get_kernel(cuda, ptx_code, fn_name);
         cml_free(ptx_code);
         if (!kernel)
             return -1;
@@ -1003,7 +1022,6 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
             cml_cuda_free(cuda, d_b);
         if (d_out)
             cml_cuda_free(cuda, d_out);
-        cml_cuda_kernel_free(cuda, kernel);
         if (result == 0) {
             node->is_executed = true;
             out->is_executed  = true;
@@ -1026,7 +1044,7 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
         if (!ptx_code)
             return -1;
 
-        CMLCUDAKernel* kernel = cml_cuda_compile_ptx(cuda, ptx_code, fn_name);
+        CMLCUDAKernel* kernel = cml_cuda_get_kernel(cuda, ptx_code, fn_name);
         cml_free(ptx_code);
         if (!kernel)
             return -1;
@@ -1065,7 +1083,6 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
             cml_cuda_free(cuda, d_B);
         if (d_C)
             cml_cuda_free(cuda, d_C);
-        cml_cuda_kernel_free(cuda, kernel);
         if (result == 0) {
             node->is_executed = true;
             out->is_executed  = true;

@@ -17,7 +17,9 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <dirent.h>
+#include <ftw.h>
 #include "alloc/cml_allocator.h"
+#include "core/config.h"
 
 #define MOCK_FD_KFD 200
 #define MOCK_FD_DRM 201
@@ -171,8 +173,11 @@ static int mkpath(const char* path, mode_t mode) {
  * @return (void)
  */
 static void mock_create_topology(void) {
-    char template[] = "/tmp/cml_am_mock_XXXXXX";
-    char* dir       = mkdtemp(template);
+    char template[sizeof(g_mock.topology_dir)];
+    int tn = snprintf(template, sizeof(template), "%s/cml_am_mock_XXXXXX", cml_temp_dir());
+    if (tn < 0 || (size_t)tn >= sizeof(template))
+        return;
+    char* dir = mkdtemp(template);
     if (!dir)
         return;
     snprintf(g_mock.topology_dir, sizeof(g_mock.topology_dir), "%s", dir);
@@ -237,17 +242,27 @@ static void mock_create_topology(void) {
 }
 
 /**
+ * nftw callback removing one entry of the topology tree (children before parents).
+ * @param path (const char*)
+ * @param sb (const struct stat*)
+ * @param type (int)
+ * @param ftw (struct FTW*)
+ * @return (int)
+ */
+static int mock_remove_entry(const char* path, const struct stat* sb, int type, struct FTW* ftw) {
+    (void)sb;
+    (void)ftw;
+    return type == FTW_DP ? rmdir(path) : unlink(path);
+}
+
+/**
  * Recursively delete the temp topology directory.
  * @return (void)
  */
 static void mock_remove_topology(void) {
     if (g_mock.topology_dir[0] == '\0')
         return;
-
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s", g_mock.topology_dir);
-    if (system(cmd) != 0) {
-    }
+    nftw(g_mock.topology_dir, mock_remove_entry, 16, FTW_DEPTH | FTW_PHYS);
     g_mock.topology_dir[0] = '\0';
 }
 

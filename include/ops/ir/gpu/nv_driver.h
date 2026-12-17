@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "ops/ir/gpu/nv_qmd.h"
+#include "ops/ir/gpu/ptx_module_cache.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -174,6 +175,8 @@ typedef struct CMLNVDriver {
     volatile uint32_t* semaphore;
     uint64_t semaphore_gpu_va;
     uint64_t semaphore_value;
+
+    CMLPTXModuleCache kernel_cache;
 } CMLNVDriver;
 
 bool cml_nv_driver_available(void);

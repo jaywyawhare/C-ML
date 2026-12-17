@@ -11,6 +11,8 @@
 
 #ifdef CML_AM_MOCK_GPU
 #include "ops/ir/gpu/am_mock.h"
+#include "core/config.h"
+#include <unistd.h>
 #endif
 
 static bool g_hw_available = false;
@@ -1048,6 +1050,19 @@ static bool test_mock_barrier_and(void) {
     return (ret == 0) && (wait == 0);
 }
 
+/** Mock topology lives under cml_temp_dir() and shutdown deletes the whole tree. */
+static bool test_mock_topology_temp_dir(void) {
+    char dir[sizeof(cml_am_mock_get()->topology_dir)];
+    snprintf(dir, sizeof(dir), "%s", cml_am_mock_get()->topology_dir);
+    const char* tmp = cml_temp_dir();
+    size_t n        = strlen(tmp);
+    bool under      = dir[0] && strncmp(dir, tmp, n) == 0 && dir[n] == '/';
+    cml_am_mock_shutdown();
+    bool removed = access(dir, F_OK) != 0;
+    cml_am_mock_init(NULL);
+    return under && removed;
+}
+
 #endif
 
 int main(void) {
@@ -1112,6 +1127,7 @@ int main(void) {
     TEST(mock_multi_queue);
     TEST(mock_signal_system);
     TEST(mock_barrier_and);
+    TEST(mock_topology_temp_dir);
 
     cml_am_mock_shutdown();
 #endif

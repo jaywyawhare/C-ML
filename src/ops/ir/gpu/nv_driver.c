@@ -9,6 +9,7 @@
 #include "ops/ir/internal.h"
 #include "ops/ir/hcq.h"
 #include "core/logging.h"
+#include "core/config.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -728,7 +729,29 @@ bool cml_nv_driver_available(void) {
 }
 
 /**
- * Allocate an NV driver context with default fds (-1) and the initial GPU VA range.
+ * Kernel-cache compile hook: assemble and upload PTX through the driver.
+ * @param ctx (void*)
+ * @param ptx (const char*)
+ * @param kernel_name (const char*)
+ * @return (void*)
+ */
+static void* nv_cache_compile(void* ctx, const char* ptx, const char* kernel_name) {
+    return cml_nv_kernel_compile_ptx((CMLNVDriver*)ctx, ptx, kernel_name);
+}
+
+/**
+ * Kernel-cache release hook: free the kernel's code buffer.
+ * @param ctx (void*)
+ * @param kernel (void*)
+ * @return (void)
+ */
+static void nv_cache_release(void* ctx, void* kernel) {
+    cml_nv_kernel_free((CMLNVDriver*)ctx, (CMLNVKernel*)kernel);
+}
+
+/**
+ * Allocate an NV driver context with default fds (-1), the initial GPU VA range and an empty
+ * kernel cache.
  * @return (CMLNVDriver*)
  */
 CMLNVDriver* cml_nv_driver_create(void) {
@@ -743,6 +766,7 @@ CMLNVDriver* cml_nv_driver_create(void) {
     drv->va_start   = 0x100000000ULL;
     drv->va_current = drv->va_start;
     drv->va_end     = 0x800000000ULL;
+    cml_ptx_cache_init(&drv->kernel_cache, nv_cache_compile, nv_cache_release, drv, 256);
     return drv;
 }
 
@@ -837,14 +861,16 @@ fail:
 }
 
 /**
- * Tear down the NV driver: free buffers and RM objects in reverse order of creation,
- * close the device fds, and free the context.
+ * Tear down the NV driver: release cached kernels, free buffers and RM objects in reverse
+ * order of creation, close the device fds, and free the context.
  * @param drv (CMLNVDriver*)
  * @return (void)
  */
 void cml_nv_driver_free(CMLNVDriver* drv) {
     if (!drv)
         return;
+
+    cml_ptx_cache_clear(&drv->kernel_cache);
 
 #ifdef __linux__
     if (drv->initialized) {
@@ -1140,9 +1166,7 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
         return NULL;
     }
 
-    const char* tmp_root = getenv("TMPDIR");
-    if (!tmp_root || !tmp_root[0])
-        tmp_root = "/tmp";
+    const char* tmp_root = cml_temp_dir();
     char tmp_dir[512];
     char ptx_path[600];
     char cubin_path[600];
@@ -1640,8 +1664,9 @@ static bool nv_dense_f32(const Tensor* t, size_t numel) {
 }
 
 /**
- * Execute an IR graph node by node: generate and compile PTX for supported elementwise
- * ops, run them through the GPU upload/launch/download path, else CPU fallback.
+ * Execute an IR graph node by node: generate PTX for supported elementwise ops, fetch the
+ * compiled kernel from the driver's cache (assembling it on first use), run it through the GPU
+ * upload/launch/download path, else CPU fallback.
  * @param drv (CMLNVDriver*)
  * @param ir (CMLGraph_t)
  * @return (int)
@@ -1686,7 +1711,8 @@ int cml_nv_execute_graph(CMLNVDriver* drv, CMLGraph_t ir) {
         for (int i = 0; dense && i < arity; i++)
             dense = nv_dense_f32(node->inputs[i], numel);
 
-        CMLNVKernel* kernel = dense ? cml_nv_kernel_compile_ptx(drv, ptx, "nv_auto_kernel") : NULL;
+        CMLNVKernel* kernel =
+            dense ? cml_ptx_cache_get(&drv->kernel_cache, 0, ptx, "nv_auto_kernel") : NULL;
         if (kernel) {
             size_t bytes         = numel * sizeof(float);
             CMLNVBuffer* bufs[3] = {NULL, NULL, NULL};
@@ -1720,7 +1746,6 @@ int cml_nv_execute_graph(CMLNVDriver* drv, CMLGraph_t ir) {
             for (int i = 0; i <= arity; i++)
                 if (bufs[i])
                     cml_nv_buffer_free(drv, bufs[i]);
-            cml_nv_kernel_free(drv, kernel);
         }
         cml_free(ptx);
 
