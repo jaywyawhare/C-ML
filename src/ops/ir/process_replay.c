@@ -15,6 +15,7 @@
 #define mkdir(path, mode) _mkdir(path)
 #endif
 #include <stdint.h>
+#include <ctype.h>
 #include "alloc/cml_allocator.h"
 
 #define HEADER_MAGIC "CMLPR001"
@@ -23,16 +24,6 @@
 static pthread_mutex_t g_replay_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_replay_enabled         = false;
 static char g_output_dir[4096];
-
-/**
- * 64-bit FNV-1a hash of a byte range, used to key kernels by source.
- * @param data (const void*)
- * @param len (size_t)
- * @return (uint64_t)
- */
-static uint64_t fnv1a(const void* data, size_t len) {
-    return cml_fnv1a_bytes(CML_FNV_OFFSET_BASIS, data, len);
-}
 
 /**
  * Create the directory if it does not already exist.
@@ -124,11 +115,14 @@ void cml_process_replay_record(const char* kernel_name, const char* source, size
         return;
     }
 
-    uint64_t hash = fnv1a(source, source_len);
+    char name[128];
+    size_t n = 0;
+    for (const char* p = kernel_name ? kernel_name : "unknown"; *p && n + 1 < sizeof(name); p++)
+        name[n++] = (isalnum((unsigned char)*p) || *p == '_' || *p == '-') ? *p : '_';
+    name[n] = '\0';
 
     char path[4224];
-    snprintf(path, sizeof(path), "%s/%016llx%s", g_output_dir, (unsigned long long)hash,
-             KERNEL_FILE_EXT);
+    snprintf(path, sizeof(path), "%s/%s%s", g_output_dir, name, KERNEL_FILE_EXT);
 
     FILE* f = fopen(path, "wb");
     if (!f) {
@@ -146,7 +140,7 @@ void cml_process_replay_record(const char* kernel_name, const char* source, size
     fwrite(source, 1, source_len, f);
     fclose(f);
 
-    LOG_DEBUG("Process replay: recorded %s -> %016llx", kernel_name, (unsigned long long)hash);
+    LOG_DEBUG("Process replay: recorded %s -> %s", kernel_name, path);
     pthread_mutex_unlock(&g_replay_lock);
 }
 
@@ -204,8 +198,8 @@ static int read_kernel_file(const char* path, char** out_source, size_t* out_len
 }
 
 /**
- * Compare recorded kernels in two directories by source body; returns the
- * number of mismatches (or -1 on error), for detecting codegen regressions.
+ * Compare kernels recorded under the same name in two directories; returns the number of
+ * changed, missing and new kernels (or -1 on error), for detecting codegen regressions.
  * @param output_dir (const char*)
  * @param baseline_dir (const char*)
  * @return (int)
@@ -266,6 +260,23 @@ int cml_process_replay_compare(const char* output_dir, const char* baseline_dir)
     }
 
     closedir(dir);
+
+    dir = opendir(output_dir);
+    while (dir && (ent = readdir(dir)) != NULL) {
+        size_t namelen = strlen(ent->d_name);
+        size_t extlen  = strlen(KERNEL_FILE_EXT);
+        if (namelen <= extlen || strcmp(ent->d_name + namelen - extlen, KERNEL_FILE_EXT) != 0)
+            continue;
+        char baseline_path[4224];
+        snprintf(baseline_path, sizeof(baseline_path), "%s/%s", baseline_dir, ent->d_name);
+        struct stat st;
+        if (stat(baseline_path, &st) != 0) {
+            LOG_ERROR("Process replay: new kernel %s not in baseline", ent->d_name);
+            mismatches++;
+        }
+    }
+    if (dir)
+        closedir(dir);
 
     if (mismatches == 0) {
         LOG_INFO("Process replay: %d kernels compared, all match", compared);

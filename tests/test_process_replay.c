@@ -72,12 +72,12 @@ static int test_record_and_count(void) {
     return n == 3;
 }
 
-static int test_identical_source_same_file(void) {
+static int test_same_kernel_same_file(void) {
     make_tmpdir("dup");
     cml_process_replay_enable(g_tmpdir);
 
     cml_process_replay_record("relu_v1", "kernel void relu() {}", 22);
-    cml_process_replay_record("relu_v2", "kernel void relu() {}", 22);
+    cml_process_replay_record("relu_v1", "kernel void relu() {}", 22);
 
     cml_process_replay_disable();
 
@@ -128,10 +128,12 @@ static int test_compare_mismatch(void) {
     cml_process_replay_disable();
 
     int result = cml_process_replay_compare(dir_b, dir_a);
+    if (result != 1)
+        printf("(mismatches=%d, want exactly 1 changed kernel) ", result);
 
     rmdir_recursive(dir_a);
     rmdir_recursive(dir_b);
-    return result > 0;
+    return result == 1;
 }
 
 static int test_compare_missing_output(void) {
@@ -174,7 +176,7 @@ int main(void) {
     printf("=== Process Replay Tests ===\n");
 
     TEST(record_and_count);
-    TEST(identical_source_same_file);
+    TEST(same_kernel_same_file);
     TEST(compare_match);
     TEST(compare_mismatch);
     TEST(compare_missing_output);
