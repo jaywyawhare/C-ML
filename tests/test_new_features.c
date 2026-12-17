@@ -232,6 +232,23 @@ static int test_layernorm2d(void) {
     return 1;
 }
 
+/** LayerNorm2d normalizes over channels per pixel, not over the whole C*H*W volume. @return int */
+static int test_layernorm2d_channelwise(void) {
+    LayerNorm2d* layer = nn_layernorm2d(2, 1e-5f, true, DTYPE_FLOAT32, DEVICE_CPU);
+    float data[]       = {0.0f, 10.0f, 2.0f, 30.0f};
+    int shape[]        = {1, 2, 1, 2};
+    Tensor* input      = layer ? tensor_from_data(data, shape, 4, &cpu_f32) : NULL;
+    Tensor* output     = input ? module_forward((Module*)layer, input) : NULL;
+    int ok             = output && tensor_ensure_executed(output) == 0;
+    float want[]       = {-1.0f, -1.0f, 1.0f, 1.0f};
+    for (int i = 0; ok && i < 4; i++)
+        ok = fabsf(tensor_get_float(output, i) - want[i]) < 1e-3f;
+    tensor_free(output);
+    tensor_free(input);
+    module_free((Module*)layer);
+    return ok;
+}
+
 static int test_dtype_int16(void) {
     TensorConfig cfg = {
         .dtype = DTYPE_INT16, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -2124,6 +2141,7 @@ int main(void) {
     TEST(conv_transpose1d);
     TEST(batchnorm3d);
     TEST(layernorm2d);
+    TEST(layernorm2d_channelwise);
     TEST(dtype_int16);
     TEST(dtype_uint16);
     TEST(dtype_uint32);

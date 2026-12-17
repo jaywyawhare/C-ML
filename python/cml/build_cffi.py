@@ -277,8 +277,6 @@ ffi.cdef(
     struct IRNode;
     struct CMLGraph;
     typedef struct CMLGraph* CMLGraph_t;
-    struct CMLBackendBuffer;
-    typedef struct CMLBackendBuffer* CMLBackendBuffer_t;
 
     // Tensor struct (full definition - Python accesses fields directly)
 
@@ -306,7 +304,7 @@ ffi.cdef(
         size_t* strides;
         size_t storage_offset;
         bool is_contiguous;
-        CMLBackendBuffer_t buffer_handle;
+        void* buffer_handle;
 
         void* user_data;
         ...;
@@ -379,6 +377,11 @@ ffi.cdef(
         int num_parameters;
         int parameters_capacity;
 
+        Tensor** buffers;
+        char** buffer_names;
+        int num_buffers;
+        int buffers_capacity;
+
         struct Module* next;
 
         bool training;
@@ -386,6 +389,10 @@ ffi.cdef(
 
         const char* version;
         const char* description;
+
+        struct Module** children;
+        int num_children;
+        int children_capacity;
     } Module;
 
     // Opaque struct typedefs (Python only uses pointers to these)
@@ -1049,9 +1056,6 @@ ffi.cdef(
 
     // cml.h: Automatic mixed precision (AMP)
 
-    void cml_autocast_enter(DType target_dtype);
-    void cml_autocast_exit(void);
-    bool cml_autocast_is_enabled(void);
     DType cml_autocast_default_dtype(void);
     void cml_autocast_set_dtype(DType dtype);
     DType cml_autocast_get_dtype(void);

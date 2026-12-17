@@ -308,7 +308,6 @@ set(CORE_SOURCES
     src/core/gguf_quant.c
     src/core/protobuf_mini.c
     src/core/pth_loader.c
-    src/core/tinyfs.c
     src/core/threefry.c
     src/core/mlperf_logging.c
     src/core/hevc.c
@@ -321,20 +320,17 @@ if(ENABLE_ONNX)
 endif()
 
 set(ALLOC_SOURCES
-    src/alloc/memory_management.c
     src/alloc/tlsf_alloc.c
     src/alloc/cml_allocator.c
 )
 
 set(BACKEND_SOURCES
-    src/backend/backend_buffer.c
     src/backend/device.c
     src/backend/threadpool.c
     src/backend/profiling.c
     src/backend/blas.c
     src/backend/null_device.c
     src/backend/disk_backend.c
-    src/backend/usb_device.c
     src/backend/remote_device.c
     src/backend/usb3_gpu.c
     src/backend/thunder_executor.c
@@ -412,7 +408,6 @@ set(OPS_SOURCES
     src/ops/ir/gpu/xmx.c
     src/ops/simd_utils.c
     src/ops/simd_math.c
-    src/ops/simd_views.c
 )
 
 if(METAL_FOUND)

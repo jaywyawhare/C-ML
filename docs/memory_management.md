@@ -17,21 +17,16 @@ cml_malloc / cml_free (size-class bins, per-thread caches)
 TLSF Allocator (general-purpose, O(1) alloc/free)
      |
      v
-Safe wrappers / device-aware allocation
-     |
-     v
 malloc / device_alloc (CPU, GPU, etc.)
 ```
 
 **Header files:**
 - `include/alloc/cml_allocator.h` - Size-class allocator (`cml_malloc` / `cml_free`)
 - `include/alloc/tlsf_alloc.h` - TLSF allocator
-- `include/alloc/memory_management.h` - Safe allocation helpers
 
 **Source files:**
 - `src/alloc/cml_allocator.c`
 - `src/alloc/tlsf_alloc.c`
-- `src/alloc/memory_management.c`
 
 ## TLSF Allocator (Two-Level Segregated Fit)
 
@@ -105,36 +100,6 @@ cml_tlsf_stats(alloc, &used, &peak, NULL, NULL);
 
 cml_tlsf_destroy(alloc);
 ```
-
-
-## Safe Allocation Wrappers
-
-The `memory_management.h` module provides safe wrappers around standard `malloc`, `calloc`, `realloc`, and `free` with error logging and debugging support. These are intended for **CPU-side struct allocations** (not tensor data).
-
-```c
-// Safe malloc with file/line tracking
-void* cml_safe_malloc(size_t size, const char* file, int line);
-
-// Safe calloc (zeroed memory)
-void* cml_safe_calloc(size_t nmemb, size_t size, const char* file, int line);
-
-// Safe realloc
-void* cml_safe_realloc(void* ptr, size_t size, const char* file, int line);
-
-// Safe free (sets pointer to NULL to prevent double-free)
-void cml_safe_free(void** ptr);
-```
-
-### Device-Aware Allocation
-
-For tensor data that may reside on GPU or other accelerator memory:
-
-```c
-void* cml_device_alloc(size_t size);
-void cml_device_free(void* ptr, DeviceType device);
-```
-
-These delegate to the device abstraction layer (`device_alloc` / `device_free`) which routes to the appropriate backend (CPU `malloc`, CUDA `cuMemAlloc`, etc.).
 
 
 ## Tensor Reference Counting and External Ownership
@@ -222,4 +187,4 @@ execution) is pinned with `cml_ir_set_retain_executed` and keeps every node.
 |---|---|
 | General-purpose tensor allocation with minimal fragmentation | TLSF allocator |
 | CPU-side struct/metadata allocation | Safe allocation wrappers |
-| Device-specific memory (GPU VRAM, etc.) | `cml_device_alloc` / backend buffer system |
+| Device-specific memory (GPU VRAM, etc.) | `device_alloc` / `device_free` |

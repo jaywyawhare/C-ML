@@ -437,34 +437,6 @@ Broadcast helpers: `simd_add_scalar_f32`, `simd_mul_scalar_f32`, `simd_add_broad
 
 Parallel variants (multi-threaded for large arrays): `simd_add_f32_parallel`, `simd_mul_f32_parallel`, `simd_exp_f32_parallel`, `simd_sum_f32_parallel`. Control the threshold with `simd_set_parallel_threshold(size_t n)` (default: 10000).
 
-### View Operations (`simd_views.h`)
-
-```c
-#include "ops/simd_views.h"
-
-// Transpose
-void simd_transpose_2d_f32(const float* src, float* dst, int rows, int cols);
-void simd_transpose_inplace_f32(float* data, int n);          // Square in-place
-void simd_transpose_batched_f32(const float* src, float* dst, int batch, int rows, int cols);
-
-// Gather / Scatter
-void simd_gather_f32(const float* src, const int32_t* indices, float* out, size_t n);
-void simd_scatter_f32(const float* src, const int32_t* indices, float* dst, size_t n);
-void simd_scatter_add_f32(const float* src, const int32_t* indices, float* dst, size_t n);
-
-// Copy variants
-void simd_strided_copy_f32(const float* src, float* dst, size_t n,
-                           size_t src_stride, size_t dst_stride);
-void simd_copy_f32(const float* src, float* dst, size_t n);
-void simd_fill_f32(float* dst, float value, size_t n);
-void simd_broadcast_copy_f32(const float* src, size_t src_n, float* dst, size_t dst_n);
-
-// N-D permute
-void simd_permute_nd_f32(const float* src, float* dst, const int* shape,
-                         const size_t* strides, const int* perm, int ndim, size_t numel);
-```
-
-
 ## Disk Backend
 
 The disk backend enables tensor storage on disk via synchronous I/O, memory-mapped I/O, or asynchronous I/O (io_uring on Linux). This lets you work with datasets larger than available RAM.
