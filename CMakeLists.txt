@@ -953,6 +953,7 @@ if(BUILD_EXAMPLES)
     cml_add_example(retinanet examples/demos/retinanet.c)
     cml_add_example(unet3d examples/demos/unet3d.c)
     cml_add_example(rnnt examples/demos/rnnt.c)
+    cml_add_example(parity_lang tools/parity/lang/parity_lang.c)
     cml_add_example(mlperf_resnet50 examples/mlperf/mlperf_resnet50.c)
 
     # Tutorials and self-contained demos, run as smoke tests. Excluded on
