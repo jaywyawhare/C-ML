@@ -13,6 +13,20 @@
 #include "alloc/cml_allocator.h"
 
 /**
+ * Drop every node's consumer list so no stale use_count outlives an optimize run.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+static void clear_dependency_graph(CMLGraph_t ir) {
+    for (struct IRNode* node = ir->head; node; node = node->next) {
+        node->use_count = 0;
+        cml_free(node->users);
+        node->users          = NULL;
+        node->users_capacity = 0;
+    }
+}
+
+/**
  * Recompute each node's consumer (users) list from the graph's input references.
  * @param ir (CMLGraph_t)
  * @return (int)
@@ -21,19 +35,9 @@ static int build_dependency_graph(CMLGraph_t ir) {
     if (!ir)
         return -1;
 
-    struct IRNode* node = ir->head;
-    while (node) {
-        node->use_count = 0;
-        if (node->users) {
-            cml_free(node->users);
-            node->users          = NULL;
-            node->users_capacity = 0;
-        }
-        node = node->next;
-    }
+    clear_dependency_graph(ir);
 
-    node = ir->head;
-    while (node) {
+    for (struct IRNode* node = ir->head; node; node = node->next) {
         for (int i = 0; i < node->num_inputs; i++) {
             struct IRNode* producer = cml_ir_producer(node, i);
             if (producer) {
@@ -50,10 +54,31 @@ static int build_dependency_graph(CMLGraph_t ir) {
                 producer->users[producer->use_count++] = node;
             }
         }
-        node = node->next;
     }
 
     return 0;
+}
+
+/**
+ * Push @p node onto the DCE worklist and mark it used; false when the worklist cannot grow.
+ * @param stack (struct IRNode***)
+ * @param top (int*)
+ * @param cap (int*)
+ * @param node (struct IRNode*)
+ * @return (bool)
+ */
+static bool dce_push(struct IRNode*** stack, int* top, int* cap, struct IRNode* node) {
+    if (*top == *cap) {
+        int ncap              = *cap ? *cap * 2 : 256;
+        struct IRNode** grown = cml_realloc(*stack, (size_t)ncap * sizeof(struct IRNode*));
+        if (!grown)
+            return false;
+        *stack = grown;
+        *cap   = ncap;
+    }
+    node->is_used      = true;
+    (*stack)[(*top)++] = node;
+    return true;
 }
 
 /**
@@ -66,87 +91,36 @@ static void mark_reachable_nodes(CMLGraph_t ir) {
     if (!ir)
         return;
 
-    struct IRNode* node = ir->head;
-    while (node) {
+    for (struct IRNode* node = ir->head; node; node = node->next)
         node->is_used = false;
-        node          = node->next;
-    }
 
-    int stack_capacity    = 256;
-    int stack_top         = 0;
-    struct IRNode** stack = cml_malloc((size_t)stack_capacity * sizeof(struct IRNode*));
-    if (!stack) {
-        LOG_ERROR("Failed to allocate DCE stack; marking all nodes as used");
-        node = ir->head;
-        while (node) {
-            node->is_used = true;
-            node          = node->next;
-        }
-        return;
-    }
+    struct IRNode** stack = NULL;
+    int top = 0, cap = 0;
+    bool ok = true;
+    for (struct IRNode* node = ir->head; ok && node; node = node->next)
+        if (node == ir->tail || (node->output && node->output->external_refs > 0))
+            ok = dce_push(&stack, &top, &cap, node);
 
-    if (ir->tail) {
-        stack[stack_top++] = ir->tail;
-        ir->tail->is_used  = true;
-    }
-
-    node = ir->head;
-    while (node) {
-        if (!node->is_used && node->output && node->output->external_refs > 0) {
-            if (stack_top >= stack_capacity) {
-                int new_capacity = stack_capacity * 2;
-                struct IRNode** new_stack =
-                    cml_realloc(stack, (size_t)new_capacity * sizeof(struct IRNode*));
-                if (!new_stack) {
-                    LOG_ERROR("Failed to grow DCE stack; marking all nodes as used");
-                    cml_free(stack);
-                    node = ir->head;
-                    while (node) {
-                        node->is_used = true;
-                        node          = node->next;
-                    }
-                    return;
-                }
-                stack          = new_stack;
-                stack_capacity = new_capacity;
-            }
-            stack[stack_top++] = node;
-            node->is_used      = true;
-        }
-        node = node->next;
-    }
-
-    while (stack_top > 0) {
-        struct IRNode* current = stack[--stack_top];
-
-        for (int i = 0; i < current->num_inputs; i++) {
+    while (ok && top > 0) {
+        struct IRNode* current = stack[--top];
+        for (int i = 0; ok && i < current->num_inputs; i++) {
             struct IRNode* producer = cml_ir_producer(current, i);
-            if (producer && !producer->is_used) {
-                producer->is_used = true;
-                if (stack_top >= stack_capacity) {
-                    int new_capacity = stack_capacity * 2;
-                    struct IRNode** new_stack =
-                        cml_realloc(stack, (size_t)new_capacity * sizeof(struct IRNode*));
-                    if (!new_stack) {
-                        LOG_ERROR("Failed to grow DCE stack; marking all nodes as used");
-                        cml_free(stack);
-                        for (node = ir->head; node; node = node->next)
-                            node->is_used = true;
-                        return;
-                    }
-                    stack          = new_stack;
-                    stack_capacity = new_capacity;
-                }
-                stack[stack_top++] = producer;
-            }
+            if (producer && !producer->is_used)
+                ok = dce_push(&stack, &top, &cap, producer);
         }
     }
-
     cml_free(stack);
+
+    if (!ok) {
+        LOG_ERROR("Failed to grow DCE stack; marking all nodes as used");
+        for (struct IRNode* node = ir->head; node; node = node->next)
+            node->is_used = true;
+    }
 }
 
 /**
- * Unlink and free unmarked, unused nodes, keeping the CSE table and node count in sync.
+ * Unlink and free every node mark_reachable_nodes left unmarked, keeping the CSE table and node
+ * count in sync.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -160,7 +134,7 @@ static int remove_dead_nodes(CMLGraph_t ir) {
     while (node) {
         struct IRNode* next = node->next;
 
-        if (!node->is_used && node->use_count == 0) {
+        if (!node->is_used) {
             if (prev) {
                 prev->next = next;
             } else {
@@ -724,14 +698,12 @@ static int reorder_for_cache_locality(CMLGraph_t ir) {
 }
 
 /**
- * Full IR optimization pipeline: dependency build, DCE, then (unless NOOPT) rewrite rules,
- * optional Z3 bounds verification, operation fusion, and cache-locality reordering.
+ * Optimization passes: dependency build, DCE, then (unless NOOPT) rewrite rules, optional Z3
+ * bounds verification, operation fusion, and cache-locality reordering.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
-int cml_ir_optimize(CMLGraph_t ir) {
-    if (!ir)
-        return -1;
+static int optimize_passes(CMLGraph_t ir) {
     if (build_dependency_graph(ir) != 0) {
         LOG_ERROR("Failed to build dependency graph");
         return -1;
@@ -795,4 +767,17 @@ int cml_ir_optimize(CMLGraph_t ir) {
         LOG_WARNING("Cache locality optimization encountered issues, continuing...");
     }
     return 0;
+}
+
+/**
+ * Full IR optimization pipeline; consumer lists are only valid inside it and are dropped on exit.
+ * @param ir (CMLGraph_t)
+ * @return (int)
+ */
+int cml_ir_optimize(CMLGraph_t ir) {
+    if (!ir)
+        return -1;
+    int rc = optimize_passes(ir);
+    clear_dependency_graph(ir);
+    return rc;
 }

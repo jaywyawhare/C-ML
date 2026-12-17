@@ -117,14 +117,6 @@ int cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iterations
 
 CMLRewriteRegistry* cml_rewrite_builtin_rules(void);
 
-/**
- * Remove nodes not reachable from outputs.
- * Returns number of nodes removed, or -1 on error.
- * @param ir (CMLGraph_t)
- * @return (int)
- */
-int cml_rewrite_dce(CMLGraph_t ir);
-
 #ifdef __cplusplus
 }
 #endif

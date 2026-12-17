@@ -24,13 +24,14 @@ typedef struct {
     Tensor* val;
     Tensor* grad;
 } GradPair;
-typedef struct {
+typedef struct GradMap {
     GradPair* items;
     int count, cap;
     int* slots;
     int nslots;
     bool oom;
     long accums;
+    struct GradMap* live;
 } GradMap;
 
 /**
@@ -150,13 +151,40 @@ static void gm_put(GradMap* m, Tensor* v, Tensor* g) {
  * @param contrib (Tensor*)
  * @return (void)
  */
-static void gm_accum(GradMap* m, Tensor* v, Tensor* contrib) {
+static void gm_accum_add(GradMap* m, Tensor* v, Tensor* contrib) {
     if (!contrib)
         return;
     m->accums++;
     Tensor* g = gm_get(m, v);
     gm_put(m, v, g ? uop_add(g, contrib) : contrib);
 }
+
+/**
+ * Whether @p v requires grad or is in @p live, the set of outputs computed from one that does.
+ * @param live (GradMap*)
+ * @param v (Tensor*)
+ * @return (bool)
+ */
+static bool gm_reaches_grad(GradMap* live, Tensor* v) {
+    return v && (v->requires_grad || gm_find(live, v) >= 0);
+}
+
+/**
+ * Whether a gradient for @p v can reach a requires_grad tensor (always, without a live set).
+ * @param m (GradMap*)
+ * @param v (Tensor*)
+ * @return (bool)
+ */
+static bool gm_wants(GradMap* m, Tensor* v) { return !m->live || gm_reaches_grad(m->live, v); }
+
+/** @brief Accumulate @p contrib into grad[v], building it only when gm_wants(m, v). */
+#define gm_accum(m, v, contrib)                                                                    \
+    do {                                                                                           \
+        if (gm_wants((m), (v)))                                                                    \
+            gm_accum_add((m), (v), (contrib));                                                     \
+        else                                                                                       \
+            (m)->accums++;                                                                         \
+    } while (0)
 
 /**
  * A constant shaped like `t`, for gradient expressions that need one.
@@ -1911,8 +1939,17 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
             nodes[i++] = p;
     }
 
-    GradMap map = {0};
+    GradMap map  = {0};
+    GradMap live = {0};
     grad_pm_build();
+
+    for (int i = 0; i < n; i++)
+        for (int k = 0; nodes[i]->output && nodes[i]->inputs && k < nodes[i]->num_inputs; k++)
+            if (gm_reaches_grad(&live, nodes[i]->inputs[k])) {
+                gm_put(&live, nodes[i]->output, nodes[i]->output);
+                break;
+            }
+    map.live = live.oom ? NULL : &live;
 
     Tensor* lo = loss_node->output;
     gm_put(&map, lo, seed ? seed : uop_fill_ex(lo->shape, lo->ndim, 1.0f, lo->dtype, lo->device));
@@ -1934,6 +1971,7 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
             error_stack_push(CM_INVALID_ARGUMENT, "backward through a released graph", __FILE__,
                              __LINE__, __func__);
             gm_free(&map);
+            gm_free(&live);
             cml_free(nodes);
             return -1;
         }
@@ -1947,16 +1985,20 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
             gfn(&map, nd, g, a, b);
         } else if (vjp_default(&map, nd, g, a, b, differentiable_grads) != 0) {
             gm_free(&map);
+            gm_free(&live);
             cml_free(nodes);
             return -1;
         }
         if (map.accums == accums_before && !op_has_zero_grad(nd->type) &&
             node_inputs_need_grad(nd) && report_dropped_grad(nd) != 0) {
             gm_free(&map);
+            gm_free(&live);
             cml_free(nodes);
             return -1;
         }
     }
+    gm_free(&live);
+    map.live = NULL;
     if (map.oom) {
         LOG_ERROR("autograd: out of memory growing the gradient map");
         gm_free(&map);

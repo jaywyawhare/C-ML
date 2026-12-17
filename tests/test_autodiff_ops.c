@@ -4,6 +4,9 @@
 #include <math.h>
 
 #include "cml.h"
+#include "ops/ir/autodiff.h"
+#include "ops/ir/decompose.h"
+#include "ops/ir/internal.h"
 #include "test_harness.h"
 
 static TensorConfig cfg = {
@@ -476,6 +479,79 @@ static int test_masked_select_grad(void) {
     return ok;
 }
 
+/**
+ * Count nodes in @p ir that read tensor @p t.
+ * @param ir (CMLGraph_t)
+ * @param t (Tensor*)
+ * @return (int)
+ */
+static int count_readers(CMLGraph_t ir, Tensor* t) {
+    int n = 0;
+    for (struct IRNode* p = ir->head; p; p = p->next)
+        for (int i = 0; p->inputs && i < p->num_inputs; i++)
+            n += p->inputs[i] == t;
+    return n;
+}
+
+/**
+ * Differentiate sum(x * exp(sin(d))) for x alone, recording how many backward nodes read x and
+ * x's gradient.
+ * @param d_requires_grad (bool)
+ * @param new_x_readers (int*)
+ * @param gx (float*)
+ * @return (int)
+ */
+static int mixed_branch_backward(bool d_requires_grad, int* new_x_readers, float* gx) {
+    cml_reset_ir_context();
+    int sh[1]   = {6};
+    float xv[6] = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f};
+    float dv[6] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f};
+    Tensor* x   = tensor_zeros(sh, 1, &cfg);
+    Tensor* d   = tensor_zeros(sh, 1, &cfg);
+    if (!x || !d) {
+        cml_reset_ir_context();
+        return 0;
+    }
+    memcpy(tensor_data_ptr(x), xv, sizeof xv);
+    memcpy(tensor_data_ptr(d), dv, sizeof dv);
+    x->requires_grad = true;
+    d->requires_grad = d_requires_grad;
+
+    ReduceParams rp = {0};
+    Tensor* s       = uop_sum(uop_mul(x, uop_exp(uop_sin(d))), &rp);
+    CMLGraph_t ir   = cml_ir_get_or_create_context();
+    int ok          = s && s->ir_node && ir && cml_ir_decompose(ir) == 0;
+    int before      = ok ? count_readers(ir, x) : 0;
+    ok              = ok && cml_ir_grad(ir, s->ir_node, NULL, false) == 0 && x->grad;
+    *new_x_readers  = ok ? count_readers(ir, x) - before : -1;
+    if (ok) {
+        tensor_ensure_executed(x->grad);
+        const float* g = (const float*)tensor_data_ptr(x->grad);
+        ok             = g != NULL;
+        for (int i = 0; ok && i < 6; i++)
+            gx[i] = g[i];
+    }
+    cml_reset_ir_context();
+    return ok;
+}
+
+/**
+ * Backward builds no gradient for a branch that reaches no requires_grad tensor, and the
+ * requires_grad leaf's gradient is the same as when that branch does need one.
+ * @return (int)
+ */
+static int test_backward_prunes_no_grad_branch(void) {
+    int readers_off = -1, readers_on = -1;
+    float g_off[6], g_on[6];
+    int ok = mixed_branch_backward(false, &readers_off, g_off) &&
+             mixed_branch_backward(true, &readers_on, g_on);
+    ok &= readers_off == 0 && readers_on > 0;
+    float dv[6] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f};
+    for (int i = 0; ok && i < 6; i++)
+        ok &= fabsf(g_off[i] - expf(sinf(dv[i]))) < 1e-4f && fabsf(g_off[i] - g_on[i]) < 1e-6f;
+    return ok;
+}
+
 int main(void) {
     cml_init();
     printf("=== per-op autodiff ===\n");
@@ -537,6 +613,7 @@ int main(void) {
     TEST(topk_values_and_indices);
     TEST(gather_grad_dtype_and_value);
     TEST(masked_select_grad);
+    TEST(backward_prunes_no_grad_branch);
 
     cml_cleanup();
     return TEST_SUMMARY();

@@ -129,6 +129,36 @@ static int test_dce_roots(void) {
 }
 
 /**
+ * DCE removes a whole dead chain, not only its last node, while the live cone survives.
+ * @return (int)
+ */
+static int test_dce_removes_dead_chain(void) {
+    cml_reset_ir_context();
+    float a[6]   = {1, 2, 3, 4, 5, 6};
+    Tensor* x    = mk23(a);
+    Tensor* dead = uop_sin(uop_exp(x));
+    Tensor* y    = uop_neg(uop_square(x));
+
+    CMLGraph_t view = cml_ir_view(cml_ir_get_or_create_context());
+    int ok          = dead && y && view;
+    if (view) {
+        cml_ir_optimize(view);
+        ok &= view->tail != NULL;
+        for (struct IRNode* n = view->head; n; n = n->next)
+            ok &= n->type != UOP_EXP && n->type != UOP_SIN;
+        cml_ir_free(view);
+    }
+
+    tensor_free(x);
+    if (dead)
+        tensor_free(dead);
+    if (y)
+        tensor_free(y);
+    cml_reset_ir_context();
+    return ok;
+}
+
+/**
  * CSE via intern: identical subgraphs built twice should reuse one node and
  * both consumers read the same values.
  * @return (int)
@@ -322,6 +352,7 @@ int main(void) {
     printf("=== IR pass coverage (decompose / DCE / CSE / patterns) ===\n");
     TEST(decompose_composites);
     TEST(dce_roots);
+    TEST(dce_removes_dead_chain);
     TEST(cse_interning);
     TEST(pattern_matcher_contract);
     TEST(optimize_idempotent);

@@ -335,7 +335,7 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
 
             if (!can_extend && opts->allow_reduce_elem_fusion &&
                 cml_schedule_is_reduction(last->type) && cml_schedule_is_elementwise(node->type)) {
-                int single_consumer = (last->use_count == 1);
+                int single_consumer = fusion_sole_consumer(graph, last, node);
                 if (single_consumer) {
                     int inputs_ok = 1;
                     for (int j = 0; j < node->num_inputs && inputs_ok; j++) {
@@ -650,36 +650,4 @@ void cml_fusion_schedule_print(const CMLFusionSchedule* sched) {
 
     if (sched->memory_plan)
         cml_memory_plan_print(sched->memory_plan);
-}
-
-/**
- * Execute a graph through real fusion: decompose inference composites, collapse single-use
- * elementwise chains and matmul epilogues, then run on the CPU.
- * @param ir (CMLGraph_t)
- * @return (int)
- */
-int cml_ir_execute_fusion(CMLGraph_t ir) {
-    if (!ir)
-        return -1;
-
-    if (!ir->is_decomposed) {
-        int has_grad = 0;
-        for (struct IRNode* p = ir->head; p; p = p->next)
-            if (p->requires_grad) {
-                has_grad = 1;
-                break;
-            }
-        if (!has_grad) {
-            cml_ir_decompose(ir);
-            for (struct IRNode* p = ir->head; p; p = p->next)
-                p->is_used = true;
-        }
-    }
-
-    int fused = cml_ir_fuse_elementwise(ir);
-    if (fused > 0)
-        LOG_DEBUG("Real fusion collapsed %d elementwise chain(s)", fused);
-    cml_ir_fuse_into_consumers(ir);
-
-    return cpu_execute_ir(ir);
 }
