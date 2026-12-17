@@ -597,6 +597,8 @@ void cml_ir_release_node_storage(struct IRNode* node) {
 
     cml_free(node->input_nodes);
     node->input_nodes = NULL;
+    cml_free(node->edge_refs_ext);
+    node->edge_refs_ext = NULL;
     if (node->scope) {
         cml_free(node->scope);
         node->scope = NULL;
@@ -763,6 +765,71 @@ static void release_graph_output(FreedSet* freed, Tensor* out) {
 }
 
 /**
+ * Whether node @p n holds a reference on its input @p i (bits past 64 live in edge_refs_ext).
+ * @param n (const struct IRNode*)
+ * @param i (int)
+ * @return (bool)
+ */
+bool cml_edge_ref_has(const struct IRNode* n, int i) {
+    if (i < 64)
+        return (n->edge_refs >> i) & 1;
+    int k = i - 64;
+    return n->edge_refs_ext && ((n->edge_refs_ext[k / 64] >> (k % 64)) & 1);
+}
+
+/**
+ * Record that node @p n holds a reference on input @p i; false only when the extension bitset
+ * cannot be allocated.
+ * @param n (struct IRNode*)
+ * @param i (int)
+ * @return (bool)
+ */
+bool cml_edge_ref_set(struct IRNode* n, int i) {
+    if (i < 64) {
+        n->edge_refs |= 1ull << i;
+        return true;
+    }
+    if (!n->edge_refs_ext) {
+        n->edge_refs_ext = cml_calloc((size_t)(n->num_inputs - 64 + 63) / 64, sizeof(uint64_t));
+        if (!n->edge_refs_ext)
+            return false;
+    }
+    int k = i - 64;
+    n->edge_refs_ext[k / 64] |= 1ull << (k % 64);
+    return true;
+}
+
+/**
+ * Drop node @p n's record of a reference on input @p i.
+ * @param n (struct IRNode*)
+ * @param i (int)
+ * @return (void)
+ */
+void cml_edge_ref_clear(struct IRNode* n, int i) {
+    if (i < 64) {
+        n->edge_refs &= ~(1ull << i);
+        return;
+    }
+    int k = i - 64;
+    if (n->edge_refs_ext)
+        n->edge_refs_ext[k / 64] &= ~(1ull << (k % 64));
+}
+
+/**
+ * Whether node @p n holds a reference on any input.
+ * @param n (const struct IRNode*)
+ * @return (bool)
+ */
+bool cml_edge_refs_any(const struct IRNode* n) {
+    if (n->edge_refs)
+        return true;
+    for (int w = 0; n->edge_refs_ext && w < (n->num_inputs - 64 + 63) / 64; w++)
+        if (n->edge_refs_ext[w])
+            return true;
+    return false;
+}
+
+/**
  * Move the input refs held by @p from onto the first replacement node that reads the same tensor,
  * or drop them.
  * @param from (struct IRNode*)
@@ -771,18 +838,16 @@ static void release_graph_output(FreedSet* freed, Tensor* out) {
  * @return (void)
  */
 void cml_ir_hand_off_edge_refs(struct IRNode* from, struct IRNode* first, struct IRNode* last) {
-    for (int i = 0; from && from->edge_refs && i < from->num_inputs && i < 64; i++) {
-        if (!(from->edge_refs & (1ull << i)))
+    for (int i = 0; from && cml_edge_refs_any(from) && i < from->num_inputs; i++) {
+        if (!cml_edge_ref_has(from, i))
             continue;
-        from->edge_refs &= ~(1ull << i);
+        cml_edge_ref_clear(from, i);
         Tensor* t  = from->inputs[i];
         bool moved = false;
         for (struct IRNode* n = first; n && !moved; n = n == last ? NULL : n->next)
-            for (int j = 0; n->inputs && j < n->num_inputs && j < 64 && !moved; j++)
-                if (n->inputs[j] == t && !(n->edge_refs & (1ull << j))) {
-                    n->edge_refs |= 1ull << j;
-                    moved = true;
-                }
+            for (int j = 0; n->inputs && j < n->num_inputs && !moved; j++)
+                if (n->inputs[j] == t && !cml_edge_ref_has(n, j))
+                    moved = cml_edge_ref_set(n, j);
         if (!moved)
             tensor_free(t);
     }
@@ -993,23 +1058,22 @@ static void retire_release_edges(CMLGraph_t ir) {
     int cap = 0;
     for (struct IRNode* n = ir->head; n; n = n->next)
         if (!(n->scratch_idx & RETIRE_DROP))
-            cap += n->num_inputs < 64 ? n->num_inputs : 64;
+            cap += n->num_inputs;
     EdgeSlot* slots = cap ? cml_malloc((size_t)cap * sizeof(EdgeSlot)) : NULL;
     if (cap && !slots)
         return;
     int ns = 0;
     for (struct IRNode* n = ir->head; n; n = n->next)
-        for (int i = 0; !(n->scratch_idx & RETIRE_DROP) && n->inputs && i < n->num_inputs && i < 64;
-             i++)
-            if (n->inputs[i] && !(n->edge_refs & (1ull << i)))
+        for (int i = 0; !(n->scratch_idx & RETIRE_DROP) && n->inputs && i < n->num_inputs; i++)
+            if (n->inputs[i] && !cml_edge_ref_has(n, i))
                 slots[ns++] = (EdgeSlot){n->inputs[i], n, i};
     if (ns > 1)
         qsort(slots, (size_t)ns, sizeof(EdgeSlot), edge_slot_cmp);
     for (struct IRNode* n = ir->head; n; n = n->next) {
-        for (int i = 0; (n->scratch_idx & RETIRE_DROP) && i < n->num_inputs && i < 64; i++) {
-            if (!(n->edge_refs & (1ull << i)))
+        for (int i = 0; (n->scratch_idx & RETIRE_DROP) && i < n->num_inputs; i++) {
+            if (!cml_edge_ref_has(n, i))
                 continue;
-            n->edge_refs &= ~(1ull << i);
+            cml_edge_ref_clear(n, i);
             EdgeSlot key = {n->inputs[i], NULL, 0};
             EdgeSlot* hit =
                 ns ? bsearch(&key, slots, (size_t)ns, sizeof(EdgeSlot), edge_slot_cmp) : NULL;
@@ -1017,10 +1081,8 @@ static void retire_release_edges(CMLGraph_t ir) {
                 hit--;
             bool moved = false;
             for (; hit && hit < slots + ns && hit->t == key.t && !moved; hit++)
-                if (!(hit->node->edge_refs & (1ull << hit->idx))) {
-                    hit->node->edge_refs |= 1ull << hit->idx;
-                    moved = true;
-                }
+                if (!cml_edge_ref_has(hit->node, hit->idx))
+                    moved = cml_edge_ref_set(hit->node, hit->idx);
             if (!moved)
                 tensor_free(key.t);
         }
@@ -1214,7 +1276,7 @@ void cml_ir_free(CMLGraph_t ir) {
     struct IRNode* node = ir->head;
     int node_idx        = 0;
     while (node) {
-        if (node->num_inputs < 0 || node->num_inputs > 1000) {
+        if (node->num_inputs < 0) {
             fprintf(stderr, "WARNING: cml_ir_free phase 1: corrupt node %d, num_inputs=%d\n",
                     node_idx, node->num_inputs);
             break;
@@ -1229,7 +1291,7 @@ void cml_ir_free(CMLGraph_t ir) {
     node     = ir->backward_head;
     node_idx = 0;
     while (node) {
-        if (node->num_inputs < 0 || node->num_inputs > 1000) {
+        if (node->num_inputs < 0) {
             fprintf(stderr, "WARNING: cml_ir_free phase 1b: corrupt backward node %d\n", node_idx);
             break;
         }
@@ -1285,7 +1347,7 @@ void cml_ir_free(CMLGraph_t ir) {
     node_idx = 0;
     while (node) {
         struct IRNode* next = node->next;
-        if (node->num_inputs < 0 || node->num_inputs > 1000) {
+        if (node->num_inputs < 0) {
             fprintf(stderr, "WARNING: cml_ir_free phase 2: corrupt node %d, stopping\n", node_idx);
             break;
         }
@@ -1302,7 +1364,7 @@ void cml_ir_free(CMLGraph_t ir) {
     node_idx = 0;
     while (node) {
         struct IRNode* next = node->next;
-        if (node->num_inputs < 0 || node->num_inputs > 1000) {
+        if (node->num_inputs < 0) {
             fprintf(stderr, "WARNING: cml_ir_free phase 2b: corrupt backward node %d, stopping\n",
                     node_idx);
             break;
@@ -1454,9 +1516,8 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
             continue;
         if (t->ir_node && t->ir_context == ir) {
             node->input_nodes[i] = t->ir_node;
-            t->ref_count++;
-            if (i < 64)
-                node->edge_refs |= 1ull << i;
+            if (cml_edge_ref_set(node, i))
+                t->ref_count++;
             continue;
         }
         bool known = false;

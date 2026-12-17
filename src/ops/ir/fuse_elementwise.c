@@ -735,6 +735,7 @@ static bool fold_matmul_epilogue(CMLGraph_t ir, struct IRNode* M, struct IRNode*
         newsrc[0] = cml_ir_producer(M, 0);
         newsrc[1] = cml_ir_producer(M, 1);
     }
+    cml_intern_remove(ir->intern_table, M);
     cml_ir_set_inputs(M, newin, newsrc, 2 + num_epi);
     M->edge_refs &= 3;
     M->params = ep;

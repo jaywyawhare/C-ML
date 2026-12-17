@@ -74,6 +74,7 @@ struct IRNode {
     bool grad_released;
     bool grad_inert;
     uint64_t edge_refs;
+    uint64_t* edge_refs_ext;
     void* execution_result;
 
     bool is_used;
@@ -125,6 +126,11 @@ void cml_ir_adopt_detached(CMLGraph_t ir, Tensor* t);
  */
 int cml_ir_retire_executed(CMLGraph_t ir);
 void cml_ir_hand_off_edge_refs(struct IRNode* from, struct IRNode* first, struct IRNode* last);
+
+bool cml_edge_ref_has(const struct IRNode* n, int i);
+bool cml_edge_ref_set(struct IRNode* n, int i);
+void cml_edge_ref_clear(struct IRNode* n, int i);
+bool cml_edge_refs_any(const struct IRNode* n);
 
 /**
  * Replace a node's input list, freeing the old inputs, producers and recorded input shapes.

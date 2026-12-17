@@ -47,8 +47,8 @@ static Tensor* uop_binary_ex(Tensor* a, Tensor* b, UOpType type, bool has_grad,
         return NULL;
     if (has_grad && (a->requires_grad || b->requires_grad)) {
         node->requires_grad       = true;
-        node->needs_input_grad[0] = a->requires_grad;
-        node->needs_input_grad[1] = b->requires_grad;
+        node->needs_input_grad[0] = node->inputs[0]->requires_grad;
+        node->needs_input_grad[1] = node->inputs[1]->requires_grad;
     } else {
         node->requires_grad = false;
     }

@@ -7,9 +7,8 @@
 #include "autograd/autograd.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdatomic.h>
 
-static _Atomic(CMLGraph_t) g_auto_capture_ir = NULL;
+static _Thread_local CMLGraph_t g_auto_capture_ir = NULL;
 
 static _Thread_local CMLGraph_t tls_ir_context = NULL;
 
@@ -24,7 +23,7 @@ int cml_ir_enable_auto_capture(CMLGraph_t ir) {
         return -1;
     }
 
-    atomic_store(&g_auto_capture_ir, ir);
+    g_auto_capture_ir = ir;
     return 0;
 }
 
@@ -32,13 +31,13 @@ int cml_ir_enable_auto_capture(CMLGraph_t ir) {
  * Stop auto-capturing tensor ops.
  * @return (void)
  */
-void cml_ir_disable_auto_capture(void) { atomic_store(&g_auto_capture_ir, NULL); }
+void cml_ir_disable_auto_capture(void) { g_auto_capture_ir = NULL; }
 
 /**
  * Currently active auto-capture graph, or NULL.
  * @return (CMLGraph_t)
  */
-CMLGraph_t cml_ir_get_auto_capture_context(void) { return atomic_load(&g_auto_capture_ir); }
+CMLGraph_t cml_ir_get_auto_capture_context(void) { return g_auto_capture_ir; }
 
 /**
  * Active auto-capture graph, else the lazily-created thread-local IR context.
@@ -72,11 +71,12 @@ void cml_ir_set_global_context(CMLGraph_t ir) { tls_ir_context = ir; }
  * @return (void)
  */
 void cml_ir_clear_global_if_current(CMLGraph_t ir) {
-    if (!ir || tls_ir_context != ir)
+    if (!ir)
         return;
-    if (atomic_load(&g_auto_capture_ir) == ir)
-        cml_ir_disable_auto_capture();
-    tls_ir_context = NULL;
+    if (g_auto_capture_ir == ir)
+        g_auto_capture_ir = NULL;
+    if (tls_ir_context == ir)
+        tls_ir_context = NULL;
 }
 
 /**
@@ -85,8 +85,7 @@ void cml_ir_clear_global_if_current(CMLGraph_t ir) {
  * @return (void)
  */
 void cml_ir_forget_tensor(Tensor* t) {
-    CMLGraph_t ctxs[3] = {tls_ir_context, atomic_load(&g_auto_capture_ir),
-                          t->grad ? t->grad->ir_context : NULL};
+    CMLGraph_t ctxs[3] = {tls_ir_context, g_auto_capture_ir, t->grad ? t->grad->ir_context : NULL};
     for (int c = 0; c < 3; c++) {
         CMLGraph_t ir = ctxs[c];
         if (!ir)
@@ -134,7 +133,7 @@ void cml_ir_reset_global_context(void) {
     cml_graph_cache_reset_global();
     cml_cpu_execute_cache_reset();
     if (tls_ir_context) {
-        if (atomic_load(&g_auto_capture_ir) == tls_ir_context) {
+        if (g_auto_capture_ir == tls_ir_context) {
             cml_ir_disable_auto_capture();
         }
         cml_ir_free(tls_ir_context);
@@ -149,7 +148,7 @@ void cml_ir_reset_global_context(void) {
  */
 void cml_ir_reset_graph_only(void) {
     if (tls_ir_context) {
-        if (atomic_load(&g_auto_capture_ir) == tls_ir_context) {
+        if (g_auto_capture_ir == tls_ir_context) {
             cml_ir_disable_auto_capture();
         }
         cml_ir_free(tls_ir_context);
