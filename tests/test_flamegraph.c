@@ -56,7 +56,7 @@ int main(void) {
     cml_flame_record(add, 1.0);
     add->scope = NULL;
 
-    const char* path = "/tmp/cml_flamegraph_test.json";
+    const char* path = test_tmp_path("cml_flamegraph_test.json");
     remove(path);
     CHECK("export succeeds", cml_flame_export(path) == 0);
 

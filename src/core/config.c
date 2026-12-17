@@ -2,7 +2,9 @@
 #include "core/logging.h"
 #include "core/threefry.h"
 #include "backend/device.h"
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <pthread.h>
 
@@ -85,4 +87,41 @@ uint64_t cml_random_seed(void) {
     uint64_t s = g_rng_seed;
     pthread_mutex_unlock(&g_config_mutex);
     return s;
+}
+
+static char g_temp_dir[256];
+static pthread_once_t g_temp_dir_once = PTHREAD_ONCE_INIT;
+
+/**
+ * Resolve the temp directory once from TMPDIR (then TMP/TEMP on Windows), else /tmp.
+ * @return (void)
+ */
+static void temp_dir_init(void) {
+    const char* names[] = {
+        "TMPDIR",
+#ifdef _WIN32
+        "TMP",
+        "TEMP",
+#endif
+    };
+    const char* dir = NULL;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && !dir; i++) {
+        const char* v = getenv(names[i]);
+        if (v && v[0] && strlen(v) < sizeof(g_temp_dir))
+            dir = v;
+    }
+    snprintf(g_temp_dir, sizeof(g_temp_dir), "%s", dir ? dir : "/tmp");
+    size_t n = strlen(g_temp_dir);
+    while (n > 1 && (g_temp_dir[n - 1] == '/' || g_temp_dir[n - 1] == '\\'))
+        g_temp_dir[--n] = '\0';
+}
+
+/**
+ * Return the directory for temporary files: $TMPDIR (TMP/TEMP on Windows), else /tmp, with no
+ * trailing slash. Resolved once on first call; the string is static.
+ * @return (const char*)
+ */
+const char* cml_temp_dir(void) {
+    pthread_once(&g_temp_dir_once, temp_dir_init);
+    return g_temp_dir;
 }

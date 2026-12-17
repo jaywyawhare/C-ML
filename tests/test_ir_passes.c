@@ -356,7 +356,7 @@ static int test_export_json_residual_chain(void) {
     for (int i = 0; i < 40; i++)
         y = uop_add(y, uop_mul(y, y));
 
-    const char* path = "/tmp/cml_export_residual.json";
+    const char* path = test_tmp_path("cml_export_residual.json");
     int ok           = autograd_export_json(y, path) == 0;
     remove(path);
     tensor_free(x);

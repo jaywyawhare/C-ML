@@ -5,14 +5,15 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <sys/wait.h>
 
 #include "ops/ir/process_replay.h"
 #include "test_harness.h"
 
-static char g_tmpdir[256];
+static char g_tmpdir[768];
 
 static void make_tmpdir(const char* suffix) {
-    snprintf(g_tmpdir, sizeof(g_tmpdir), "/tmp/cml_pr_test_%s_XXXXXX", suffix);
+    snprintf(g_tmpdir, sizeof(g_tmpdir), "%s/cml_pr_test_%s_XXXXXX", test_tmp_dir(), suffix);
     if (!mkdtemp(g_tmpdir)) {
         fprintf(stderr, "Failed to create temp dir\n");
         exit(1);
@@ -87,10 +88,10 @@ static int test_same_kernel_same_file(void) {
 }
 
 static int test_compare_match(void) {
-    char dir_a[256], dir_b[256];
+    char dir_a[768], dir_b[768];
 
-    snprintf(dir_a, sizeof(dir_a), "/tmp/cml_pr_cmp_a_XXXXXX");
-    snprintf(dir_b, sizeof(dir_b), "/tmp/cml_pr_cmp_b_XXXXXX");
+    snprintf(dir_a, sizeof(dir_a), "%s", test_tmp_path("cml_pr_cmp_a_XXXXXX"));
+    snprintf(dir_b, sizeof(dir_b), "%s", test_tmp_path("cml_pr_cmp_b_XXXXXX"));
     if (!mkdtemp(dir_a) || !mkdtemp(dir_b))
         return 0;
 
@@ -112,10 +113,10 @@ static int test_compare_match(void) {
 }
 
 static int test_compare_mismatch(void) {
-    char dir_a[256], dir_b[256];
+    char dir_a[768], dir_b[768];
 
-    snprintf(dir_a, sizeof(dir_a), "/tmp/cml_pr_mis_a_XXXXXX");
-    snprintf(dir_b, sizeof(dir_b), "/tmp/cml_pr_mis_b_XXXXXX");
+    snprintf(dir_a, sizeof(dir_a), "%s", test_tmp_path("cml_pr_mis_a_XXXXXX"));
+    snprintf(dir_b, sizeof(dir_b), "%s", test_tmp_path("cml_pr_mis_b_XXXXXX"));
     if (!mkdtemp(dir_a) || !mkdtemp(dir_b))
         return 0;
 
@@ -137,10 +138,10 @@ static int test_compare_mismatch(void) {
 }
 
 static int test_compare_missing_output(void) {
-    char dir_a[256], dir_b[256];
+    char dir_a[768], dir_b[768];
 
-    snprintf(dir_a, sizeof(dir_a), "/tmp/cml_pr_mso_a_XXXXXX");
-    snprintf(dir_b, sizeof(dir_b), "/tmp/cml_pr_mso_b_XXXXXX");
+    snprintf(dir_a, sizeof(dir_a), "%s", test_tmp_path("cml_pr_mso_a_XXXXXX"));
+    snprintf(dir_b, sizeof(dir_b), "%s", test_tmp_path("cml_pr_mso_b_XXXXXX"));
     if (!mkdtemp(dir_a) || !mkdtemp(dir_b))
         return 0;
 
@@ -172,9 +173,37 @@ static int test_enable_disable(void) {
     return n == 1;
 }
 
+/**
+ * With PROCESS_REPLAY set and no PROCESS_REPLAY_DIR, records land in
+ * <cml_temp_dir()>/cml_process_replay. Runs in a child because the env check happens once per
+ * process, so it must precede every record.
+ */
+static int test_env_default_dir_under_temp_dir(void) {
+    pid_t pid = fork();
+    if (pid < 0)
+        return 0;
+    if (pid == 0) {
+        setenv("PROCESS_REPLAY", "1", 1);
+        unsetenv("PROCESS_REPLAY_DIR");
+        char name[64], dir[1024], path[1152];
+        snprintf(name, sizeof(name), "cml_pr_env_%ld", (long)getpid());
+        snprintf(dir, sizeof(dir), "%s/cml_process_replay", cml_temp_dir());
+        snprintf(path, sizeof(path), "%s/%s.kernel", dir, name);
+        cml_process_replay_record(name, "src", 3);
+        cml_process_replay_disable();
+        int ok = access(path, F_OK) == 0;
+        remove(path);
+        rmdir(dir);
+        _exit(ok ? 0 : 1);
+    }
+    int status = 0;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 int main(void) {
     printf("=== Process Replay Tests ===\n");
 
+    TEST(env_default_dir_under_temp_dir);
     TEST(record_and_count);
     TEST(same_kernel_same_file);
     TEST(compare_match);

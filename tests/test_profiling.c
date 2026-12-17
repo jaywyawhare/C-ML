@@ -86,7 +86,7 @@ static int test_json_export(void) {
     profiler_scope_begin(p, "a");
     burn();
     profiler_scope_end(p);
-    const char* path = "/tmp/cml_prof_test.json";
+    const char* path = test_tmp_path("cml_prof_test.json");
     int rc           = profiler_write_json(p, path);
     FILE* f          = fopen(path, "r");
     int ok           = rc == 0 && f != NULL;

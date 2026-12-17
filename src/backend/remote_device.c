@@ -1,10 +1,12 @@
 #include "backend/remote_device.h"
 #include "backend/device.h"
 #include "core/logging.h"
+#include "core/config.h"
 
 #include <stdio.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <stdlib.h>
@@ -655,53 +657,61 @@ static void handle_client(int client_fd) {
                 }
             }
 
-            char src_path[] = "/tmp/cml_kernel_XXXXXX.c";
-            char so_path[]  = "/tmp/cml_kernel_XXXXXX.so";
-
-            int src_fd2 = mkstemps(src_path, 2);
-            if (src_fd2 < 0) {
-                LOG_ERROR("remote_server: mkstemps failed: %s", strerror(errno));
+            char work_dir[512], src_path[576], so_path2[576];
+            snprintf(work_dir, sizeof(work_dir), "%s/cml_kernel_XXXXXX", cml_temp_dir());
+            if (strchr(work_dir, '\'') || !mkdtemp(work_dir)) {
+                LOG_ERROR("remote_server: cannot create temp dir under %s", cml_temp_dir());
                 cml_free(bufs);
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
                 break;
             }
-            memcpy(so_path, src_path, sizeof(src_path));
-            size_t slen       = strlen(so_path);
-            so_path[slen - 2] = '.';
-            so_path[slen - 1] = 's';
-            char so_path2[64];
-            snprintf(so_path2, sizeof(so_path2), "%.*s.so", (int)(slen - 2), so_path);
+            snprintf(src_path, sizeof(src_path), "%s/k.c", work_dir);
+            snprintf(so_path2, sizeof(so_path2), "%s/k.so", work_dir);
 
+            int src_fd2        = open(src_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            int src_ok         = src_fd2 >= 0;
             size_t src_written = 0;
             size_t src_total   = (size_t)(src_len2 - 1);
-            while (src_written < src_total) {
+            while (src_ok && src_written < src_total) {
                 ssize_t nw = write(src_fd2, kernel_src + src_written, src_total - src_written);
                 if (nw <= 0)
-                    break;
-                src_written += (size_t)nw;
+                    src_ok = 0;
+                else
+                    src_written += (size_t)nw;
             }
-            close(src_fd2);
+            if (src_fd2 >= 0 && close(src_fd2) != 0)
+                src_ok = 0;
+            int src_errno = errno;
 
-            char compile_cmd[512];
-            snprintf(compile_cmd, sizeof(compile_cmd),
-                     "gcc -O2 -shared -fPIC -o %s %s 2>/dev/null || "
-                     "cc  -O2 -shared -fPIC -o %s %s 2>/dev/null",
-                     so_path2, src_path, so_path2, src_path);
-            int compile_ret = system(compile_cmd);
+            int compile_ret = -1;
+            if (src_ok) {
+                char compile_cmd[2560];
+                snprintf(compile_cmd, sizeof(compile_cmd),
+                         "gcc -O2 -shared -fPIC -o '%s' '%s' 2>/dev/null || "
+                         "cc  -O2 -shared -fPIC -o '%s' '%s' 2>/dev/null",
+                         so_path2, src_path, so_path2, src_path);
+                compile_ret = system(compile_cmd);
+            }
+            void* dl           = compile_ret == 0 ? dlopen(so_path2, RTLD_NOW | RTLD_LOCAL) : NULL;
+            const char* dl_err = compile_ret == 0 && !dl ? dlerror() : NULL;
             unlink(src_path);
+            unlink(so_path2);
+            rmdir(work_dir);
 
-            if (compile_ret != 0) {
-                LOG_ERROR("remote_server: kernel compilation failed (exit %d)", compile_ret);
-                unlink(so_path2);
+            if (!src_ok) {
+                LOG_ERROR("remote_server: failed to write kernel source: %s", strerror(src_errno));
                 cml_free(bufs);
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
                 break;
             }
-
-            void* dl = dlopen(so_path2, RTLD_NOW | RTLD_LOCAL);
+            if (compile_ret != 0) {
+                LOG_ERROR("remote_server: kernel compilation failed (exit %d)", compile_ret);
+                cml_free(bufs);
+                send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
+                break;
+            }
             if (!dl) {
-                LOG_ERROR("remote_server: dlopen failed: %s", dlerror());
-                unlink(so_path2);
+                LOG_ERROR("remote_server: dlopen failed: %s", dl_err ? dl_err : "unknown");
                 cml_free(bufs);
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
                 break;
@@ -713,7 +723,6 @@ static void handle_client(int client_fd) {
             if (!kfn) {
                 LOG_ERROR("remote_server: dlsym(cml_kernel) failed: %s", dlerror());
                 dlclose(dl);
-                unlink(so_path2);
                 cml_free(bufs);
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
                 break;
@@ -722,7 +731,6 @@ static void handle_client(int client_fd) {
             kfn(bufs, (int)num_buf2, grid2, block2);
 
             dlclose(dl);
-            unlink(so_path2);
             cml_free(bufs);
 
             LOG_INFO("remote_server: kernel executed successfully (%u bufs)", num_buf2);

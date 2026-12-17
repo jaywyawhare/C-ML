@@ -551,7 +551,7 @@ static int test_interpolate_nearest(void) {
     int shape[]    = {1, 1, 2, 2};
     Tensor* t      = tensor_from_data(data, shape, 4, &cpu_f32);
     int out_size[] = {4, 4};
-    Tensor* out    = tensor_interpolate(t, out_size, 2, INTERP_NEAREST);
+    Tensor* out    = cml_interpolate(t, out_size, 2, INTERP_NEAREST);
     if (!out) {
         tensor_free(t);
         return 0;
@@ -561,15 +561,27 @@ static int test_interpolate_nearest(void) {
         tensor_free(out);
         return 0;
     }
-    float v = tensor_get_float(out, 0);
-    if (!APPROX(v, 1.0f)) {
-        tensor_free(t);
-        tensor_free(out);
-        return 0;
-    }
+    int ok = APPROX(tensor_get_float(out, 0), 1.0f) && APPROX(tensor_get_float(out, 6), 2.0f) &&
+             APPROX(tensor_get_float(out, 9), 3.0f) && APPROX(tensor_get_float(out, 15), 4.0f);
     tensor_free(t);
     tensor_free(out);
-    return 1;
+    return ok;
+}
+
+/** @brief cml_interpolate bilinear aligns corners: 2x2 -> 3x3 puts the means between corners. */
+static int test_interpolate_bilinear_corners(void) {
+    float data[]   = {1.0f, 2.0f, 3.0f, 4.0f};
+    int shape[]    = {1, 1, 2, 2};
+    Tensor* t      = tensor_from_data(data, shape, 4, &cpu_f32);
+    int out_size[] = {3, 3};
+    Tensor* out    = cml_interpolate(t, out_size, 2, INTERP_BILINEAR);
+    float want[9]  = {1.0f, 1.5f, 2.0f, 2.0f, 2.5f, 3.0f, 3.0f, 3.5f, 4.0f};
+    int ok         = out && out->shape[2] == 3 && out->shape[3] == 3;
+    for (int i = 0; ok && i < 9; i++)
+        ok = APPROX(tensor_get_float(out, i), want[i]);
+    tensor_free(out);
+    tensor_free(t);
+    return ok;
 }
 
 static int test_maxpool1d(void) {
@@ -1182,7 +1194,7 @@ static int test_transformer_decoder(void) {
 }
 
 static int test_gguf_serialization(void) {
-    const char* path = "/tmp/test_cml.gguf";
+    const char* path = test_tmp_path("test_cml.gguf");
 
     {
         GGUFContext* ctx = gguf_open_write(path);
@@ -1233,7 +1245,7 @@ static int test_gguf_serialization(void) {
  * @return int - 1 on pass
  */
 static int test_gguf_host_device_tensor(void) {
-    const char* path         = "/tmp/test_cml_metal.gguf";
+    const char* path         = test_tmp_path("test_cml_metal.gguf");
     const TensorConfig metal = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_METAL, .has_dtype = true, .has_device = true};
     int shape[]    = {2, 2};
@@ -1265,25 +1277,25 @@ static int test_writers_respect_view_offset(void) {
     Tensor* tail      = tensor_as_strided(x, tshape, 2, tstrides, 6);
     int ok            = tail != NULL && tail->storage_offset == 6;
 
-    GGUFContext* w = ok ? gguf_open_write("/tmp/test_cml_view.gguf") : NULL;
+    GGUFContext* w = ok ? gguf_open_write(test_tmp_path("test_cml_view.gguf")) : NULL;
     ok             = ok && w && gguf_write_tensor(w, "t", tail) == 0;
     gguf_close(w);
-    GGUFContext* r = ok ? gguf_open_read("/tmp/test_cml_view.gguf") : NULL;
+    GGUFContext* r = ok ? gguf_open_read(test_tmp_path("test_cml_view.gguf")) : NULL;
     Tensor* g      = r ? gguf_read_tensor(r, "t") : NULL;
     ok = ok && g && APPROX(tensor_get_float(g, 0), 6.0f) && APPROX(tensor_get_float(g, 5), 11.0f);
     tensor_free(g);
     gguf_close(r);
 
-    ok        = ok && cml_tensor_save_npy(tail, "/tmp/test_cml_view.npy") == 0;
-    Tensor* v = ok ? cml_tensor_load_npy("/tmp/test_cml_view.npy") : NULL;
+    ok        = ok && cml_tensor_save_npy(tail, test_tmp_path("test_cml_view.npy")) == 0;
+    Tensor* v = ok ? cml_tensor_load_npy(test_tmp_path("test_cml_view.npy")) : NULL;
     ok = ok && v && APPROX(tensor_get_float(v, 0), 6.0f) && APPROX(tensor_get_float(v, 5), 11.0f);
     tensor_free(v);
 
     ok = ok && device_move_tensor(tail, DEVICE_METAL) == 0 && tail->storage_offset == 0 &&
          APPROX(((float*)tail->data)[0], 6.0f) && APPROX(((float*)tail->data)[5], 11.0f);
 
-    remove("/tmp/test_cml_view.gguf");
-    remove("/tmp/test_cml_view.npy");
+    remove(test_tmp_path("test_cml_view.gguf"));
+    remove(test_tmp_path("test_cml_view.npy"));
     tensor_free(tail);
     tensor_free(x);
     return ok;
@@ -1406,10 +1418,11 @@ static int test_depthwise_conv_layer(void) {
  * @return int - 1 on pass
  */
 static int test_wine_labels_zero_based(void) {
-    char dir[] = "/tmp/cml_wine_XXXXXX";
+    char dir[640];
+    snprintf(dir, sizeof(dir), "%s", test_tmp_path("cml_wine_XXXXXX"));
     if (!mkdtemp(dir))
         return 0;
-    char path[64];
+    char path[704];
     snprintf(path, sizeof(path), "%s/wine.data", dir);
     FILE* f = fopen(path, "w");
     if (!f)
@@ -1465,10 +1478,11 @@ static int write_nifti(const char* path, const short* dims, float vox, float slo
  * @return int - 1 on pass
  */
 static int test_nifti_header_layout(void) {
-    char root[] = "/tmp/cml_kits_XXXXXX";
+    char root[640];
+    snprintf(root, sizeof(root), "%s", test_tmp_path("cml_kits_XXXXXX"));
     if (!mkdtemp(root))
         return 0;
-    char dir[64], img[96], seg[96];
+    char dir[704], img[768], seg[768];
     snprintf(dir, sizeof(dir), "%s/case_00000", root);
     snprintf(img, sizeof(img), "%s/imaging.nii", dir);
     snprintf(seg, sizeof(seg), "%s/segmentation.nii", dir);
@@ -1917,7 +1931,7 @@ static int test_reductions_propagate_nan(void) {
 }
 
 static int test_safetensors_serialization(void) {
-    const char* path = "/tmp/test_cml.safetensors";
+    const char* path = test_tmp_path("test_cml.safetensors");
 
     {
         SafeTensorsContext* ctx = safetensors_open_write(path);
@@ -1992,7 +2006,7 @@ static void write_file(const char* path, const void* buf, size_t len) {
  * @return (int)
  */
 static int test_gguf_spec_layout(void) {
-    const char* path = "/tmp/test_cml_spec.gguf";
+    const char* path = test_tmp_path("test_cml_spec.gguf");
     float a[] = {1, 2, 3}, f[] = {0, 1, 2, 3, 4, 5};
     int sa[] = {3}, sf[] = {2, 3};
     Tensor* ta     = tensor_from_data(a, sa, 1, &cpu_f32);
@@ -2037,7 +2051,7 @@ static int test_gguf_spec_layout(void) {
  * @return (int)
  */
 static int test_safetensors_rejects_malformed(void) {
-    const char* path          = "/tmp/test_cml_bad.safetensors";
+    const char* path          = test_tmp_path("test_cml_bad.safetensors");
     const char* bad_headers[] = {
         "{\"w\":{\"dtype\":5,\"shape\":[1],\"data_offsets\":[0,4]}}",
         "{\"w\":{\"dtype\":\"F32\",\"shape\":\"abc\",\"data_offsets\":[0,4]}}",
@@ -2095,7 +2109,7 @@ static int test_safetensors_rejects_malformed(void) {
  * @return (int)
  */
 static int test_gguf_rejects_malformed(void) {
-    const char* path = "/tmp/test_cml_bad.gguf";
+    const char* path = test_tmp_path("test_cml_bad.gguf");
     static unsigned char buf[2500000];
     int ok = 1;
 
@@ -2165,6 +2179,7 @@ int main(void) {
     TEST(randperm);
     TEST(tensor_dot);
     TEST(interpolate_nearest);
+    TEST(interpolate_bilinear_corners);
     TEST(maxpool1d);
     TEST(avgpool1d);
     TEST(adaptive_avgpool2d);

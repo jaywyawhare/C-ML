@@ -1,6 +1,7 @@
 #include "torch/torch_c.h"
 #include "torch/pte.h"
 #include "test_require.h"
+#include "core/config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,28 +11,15 @@
 
 static int make_temp_pte_path(char* out, size_t out_cap) {
 #ifndef _WIN32
-    char base[256];
-    snprintf(base, sizeof(base), "/tmp/cml_pte_XXXXXX");
-    int fd = mkstemp(base);
+    if (snprintf(out, out_cap, "%s/cml_pte_XXXXXX.cpte", cml_temp_dir()) >= (int)out_cap)
+        return -1;
+    int fd = mkstemps(out, 5);
     if (fd < 0)
         return -1;
     close(fd);
-    if (snprintf(out, out_cap, "%s.cpte", base) >= (int)out_cap) {
-        unlink(base);
-        return -1;
-    }
-    if (rename(base, out) != 0) {
-        unlink(base);
-        return -1;
-    }
     return 0;
 #else
-    const char* tmp = getenv("TEMP");
-    if (!tmp)
-        tmp = getenv("TMP");
-    if (!tmp)
-        tmp = ".";
-    if (snprintf(out, out_cap, "%s\\cml_pte_XXXXXX.cpte", tmp) >= (int)out_cap)
+    if (snprintf(out, out_cap, "%s\\cml_pte_XXXXXX.cpte", cml_temp_dir()) >= (int)out_cap)
         return -1;
     if (_mktemp(out) == NULL)
         return -1;

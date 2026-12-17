@@ -21,7 +21,7 @@
         }                                                                                          \
     } while (0)
 
-static const char* PTH_PATH = "/tmp/cml_test_pth_loader.pth";
+#define PTH_PATH test_tmp_path("cml_test_pth_loader.pth")
 
 typedef struct {
     uint8_t b[4096];

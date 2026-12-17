@@ -15,12 +15,8 @@
 static TensorConfig cfg = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-#define TMP_DIR "/tmp/cml_fmt_tests"
-
 static void write_bytes(const char* name, const void* data, size_t n) {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/%s", TMP_DIR, name);
-    FILE* f = fopen(path, "wb");
+    FILE* f = fopen(test_tmp_path(name), "wb");
     if (!f) {
         perror("tmpfile");
         return;
@@ -28,14 +24,6 @@ static void write_bytes(const char* name, const void* data, size_t n) {
     if (n)
         fwrite(data, 1, n, f);
     fclose(f);
-}
-
-static void setup_dir(void) {
-#ifdef _WIN32
-    _mkdir(TMP_DIR);
-#else
-    mkdir(TMP_DIR, 0755);
-#endif
 }
 
 static int test_dataset_bad_files(void) {
@@ -48,19 +36,19 @@ static int test_dataset_bad_files(void) {
         dataset_free(ds);
 
     write_bytes("empty.csv", "", 0);
-    ds = cml_dataset_from_csv(TMP_DIR "/empty.csv", 0);
+    ds = cml_dataset_from_csv(test_tmp_path("empty.csv"), 0);
     if (ds)
         ok &= ds == NULL;
     if (ds)
         dataset_free(ds);
 
     write_bytes("hdr.csv", "a,b,c\n", 6);
-    ds = cml_dataset_from_csv(TMP_DIR "/hdr.csv", 0);
+    ds = cml_dataset_from_csv(test_tmp_path("hdr.csv"), 0);
     if (ds)
         dataset_free(ds);
 
     write_bytes("two.csv", "1,2\n3,4\n", 8);
-    ds = cml_dataset_from_csv(TMP_DIR "/two.csv", 99);
+    ds = cml_dataset_from_csv(test_tmp_path("two.csv"), 99);
     if (ds)
         ok &= ds == NULL;
     if (ds)
@@ -71,21 +59,21 @@ static int test_dataset_bad_files(void) {
                              "\x42";
     write_bytes("badmagic.idx", bad_magic, sizeof(bad_magic) - 1);
     int n = 0, r = 0, c = 0;
-    float* img = cml_idx_load_images(TMP_DIR "/badmagic.idx", &n, &r, &c);
+    float* img = cml_idx_load_images(test_tmp_path("badmagic.idx"), &n, &r, &c);
     ok &= img == NULL;
     if (img)
         cml_free(img);
 
     const char zero_dim[] = "\x00\x00\x08\x00";
     write_bytes("zerodim.idx", zero_dim, sizeof(zero_dim) - 1);
-    img = cml_idx_load_images(TMP_DIR "/zerodim.idx", &n, &r, &c);
+    img = cml_idx_load_images(test_tmp_path("zerodim.idx"), &n, &r, &c);
     ok &= img == NULL;
     if (img)
         cml_free(img);
 
     write_bytes("trunc.lbl", "\x00\x00\x08\x01", 4);
     int ln     = 0;
-    float* lbl = cml_idx_load_labels(TMP_DIR "/trunc.lbl", &ln);
+    float* lbl = cml_idx_load_labels(test_tmp_path("trunc.lbl"), &ln);
     if (lbl) {
         cml_free(lbl);
         lbl = NULL;
@@ -169,8 +157,7 @@ static int test_tensor_serialization_roundtrip_and_garbage(void) {
     if (!t)
         return 0;
 
-    char path[512];
-    snprintf(path, sizeof(path), "%s/t.bin", TMP_DIR);
+    const char* path = test_tmp_path("t.bin");
     ok &= tensor_write_file(t, path) == 0;
     Tensor* r = tensor_read_file(path);
     ok &= r != NULL;
@@ -183,13 +170,13 @@ static int test_tensor_serialization_roundtrip_and_garbage(void) {
     }
 
     write_bytes("garbage.bin", "\x01\x02\x03", 3);
-    r = tensor_read_file(TMP_DIR "/garbage.bin");
+    r = tensor_read_file(test_tmp_path("garbage.bin"));
     ok &= r == NULL;
     if (r)
         tensor_free(r);
 
     write_bytes("empty.bin", "", 0);
-    r = tensor_read_file(TMP_DIR "/empty.bin");
+    r = tensor_read_file(test_tmp_path("empty.bin"));
     ok &= r == NULL;
     if (r)
         tensor_free(r);
@@ -202,7 +189,7 @@ static int test_tensor_serialization_roundtrip_and_garbage(void) {
             fclose(f);
             if (n > 16)
                 write_bytes("trunc.bin", buf, n - 12);
-            r = tensor_read_file(TMP_DIR "/trunc.bin");
+            r = tensor_read_file(test_tmp_path("trunc.bin"));
             if (r)
                 tensor_free(r);
         }
@@ -233,8 +220,7 @@ static int test_optimizer_serialization(void) {
     Optimizer* o = cml_optim_sgd(&p, 1, 0.01f, 0.0f, 0.0f);
     int ok       = o != NULL;
     if (o) {
-        char path[512];
-        snprintf(path, sizeof(path), "%s/opt.bin", TMP_DIR);
+        const char* path = test_tmp_path("opt.bin");
         ok &= optimizer_save(o, path) == 0;
 
         Optimizer* o2 = cml_optim_sgd(&p, 1, 0.01f, 0.0f, 0.0f);
@@ -245,7 +231,7 @@ static int test_optimizer_serialization(void) {
         write_bytes("optg.bin", "junkjunkjunk", 12);
         Optimizer* o3 = cml_optim_sgd(&p, 1, 0.01f, 0.0f, 0.0f);
         if (o3) {
-            ok &= optimizer_load(o3, TMP_DIR "/optg.bin") != 0 ||
+            ok &= optimizer_load(o3, test_tmp_path("optg.bin")) != 0 ||
                   optimizer_load(o3, "/nonexistent.opt") != 0;
             optimizer_free(o3);
         }
@@ -276,8 +262,7 @@ static int test_optimizer_amsgrad_checkpoint(void) {
         optimizer_set_amsgrad(src, true);
         optimizer_step(src);
     }
-    char path[512];
-    snprintf(path, sizeof(path), "%s/ams.bin", TMP_DIR);
+    const char* path = test_tmp_path("ams.bin");
     ok &= ok && optimizer_save(src, path) == 0;
     Optimizer* dst = ok ? optim_adam(ps, 2, 0.1f, 0.0f, 0.9f, 0.999f, 1e-8f) : NULL;
     ok &= dst && optimizer_load(dst, path) == 0;
@@ -297,7 +282,6 @@ static int test_optimizer_amsgrad_checkpoint(void) {
 }
 
 int main(void) {
-    setup_dir();
     cml_init();
 
     printf("=== file-format error paths ===\n");

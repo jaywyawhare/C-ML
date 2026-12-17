@@ -20,9 +20,7 @@
         }                                                                                          \
     } while (0)
 
-static const char* TEST_DIR = "/tmp/cml_test_disk";
-
-static void setup_test_dir(void) { mkdir(TEST_DIR, 0755); }
+#define TEST_DIR test_tmp_dir()
 
 static int test_create_destroy(void) {
     CMLDiskBackend* b = cml_disk_backend_create(TEST_DIR, CML_DISK_SYNC);
@@ -33,7 +31,6 @@ static int test_create_destroy(void) {
 }
 
 static int test_save_load_tensor(void) {
-    setup_test_dir();
     CMLDiskBackend* b = cml_disk_backend_create(TEST_DIR, CML_DISK_SYNC);
     if (!b)
         return 0;
@@ -86,7 +83,6 @@ static int test_load_nonexistent(void) {
 }
 
 static int test_stats(void) {
-    setup_test_dir();
     CMLDiskBackend* b = cml_disk_backend_create(TEST_DIR, CML_DISK_SYNC);
     if (!b)
         return 0;
@@ -113,7 +109,6 @@ static int test_stats(void) {
 }
 
 static int test_mmap_tensor(void) {
-    setup_test_dir();
     CMLDiskBackend* b = cml_disk_backend_create(TEST_DIR, CML_DISK_MMAP);
     if (!b)
         return 0;
@@ -151,7 +146,6 @@ static int test_mmap_tensor(void) {
 }
 
 static int test_disk_tensor_to_tensor(void) {
-    setup_test_dir();
     CMLDiskBackend* b = cml_disk_backend_create(TEST_DIR, CML_DISK_SYNC);
     if (!b)
         return 0;
@@ -207,7 +201,6 @@ static int test_free_null(void) {
  * @return (int)
  */
 static int test_async_read(void) {
-    setup_test_dir();
     CMLDiskBackend* b = cml_disk_backend_create(TEST_DIR, CML_DISK_ASYNC);
     if (!b)
         return 0;
@@ -252,7 +245,6 @@ static int test_async_read(void) {
 }
 
 static int test_save_lazy_and_view(void) {
-    setup_test_dir();
     CMLDiskBackend* b = cml_disk_backend_create(TEST_DIR, CML_DISK_SYNC);
     if (!b)
         return 0;
@@ -284,7 +276,6 @@ static int test_save_lazy_and_view(void) {
 
 int main(void) {
     printf("Disk Backend Tests\n");
-    setup_test_dir();
 
     RUN_TEST(test_create_destroy);
     RUN_TEST(test_save_load_tensor);

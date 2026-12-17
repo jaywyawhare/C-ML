@@ -1,6 +1,7 @@
 #include "ops/ir/process_replay.h"
 #include "ops/ir/internal.h"
 #include "core/logging.h"
+#include "core/config.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -80,8 +81,7 @@ static void check_env_init_once(void) {
     const char* dir = getenv("PROCESS_REPLAY_DIR");
     static char fallback[512];
     if (!dir || dir[0] == '\0') {
-        const char* tmp = getenv("TMPDIR");
-        snprintf(fallback, sizeof(fallback), "%s/cml_process_replay", tmp && tmp[0] ? tmp : "/tmp");
+        snprintf(fallback, sizeof(fallback), "%s/cml_process_replay", cml_temp_dir());
         dir = fallback;
     }
 

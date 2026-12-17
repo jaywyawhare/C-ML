@@ -36,7 +36,7 @@ static char* read_file(const char* path, size_t* len_out) {
 static void test_roundtrip_matmul_add_relu(void) {
     printf("Test: export/import/run round-trip (MatMul+Add+Relu)\n");
 
-    const char* path = "/tmp/cml_onnx_rt.onnx";
+    const char* path = test_tmp_path("cml_onnx_rt.onnx");
 
     float xd[6]  = {1, -2, 3, -4, 5, -6};
     float wd[12] = {
@@ -115,7 +115,7 @@ static void test_roundtrip_matmul_add_relu(void) {
 static void test_roundtrip_linear(void) {
     printf("Test: export/import/run round-trip (Linear as Gemm)\n");
 
-    const char* path = "/tmp/cml_onnx_lin.onnx";
+    const char* path = test_tmp_path("cml_onnx_lin.onnx");
     const int K = 4, N = 3;
 
     static float wd[12], bd[3];
@@ -169,7 +169,7 @@ static void test_roundtrip_linear(void) {
 static void test_partial_flatten_lowers_to_reshape(void) {
     printf("Test: partial-range Flatten exports as Reshape\n");
 
-    const char* path = "/tmp/cml_onnx_flat.onnx";
+    const char* path = test_tmp_path("cml_onnx_flat.onnx");
 
     int xshape[]     = {2, 3, 4, 5};
     TensorConfig cfg = {0};
@@ -232,7 +232,7 @@ static void test_partial_flatten_lowers_to_reshape(void) {
 static void test_full_flatten_stays_flatten(void) {
     printf("Test: flatten-to-end still exports as Flatten\n");
 
-    const char* path = "/tmp/cml_onnx_flat_full.onnx";
+    const char* path = test_tmp_path("cml_onnx_flat_full.onnx");
     int xshape[]     = {2, 3, 4};
     TensorConfig cfg = {0};
     static float xd2[24];
@@ -269,7 +269,7 @@ static void test_full_flatten_stays_flatten(void) {
 static void test_roundtrip_maxpool(void) {
     printf("Test: export/import/run round-trip (MaxPool 2x2 stride 2)\n");
 
-    const char* path = "/tmp/cml_onnx_pool.onnx";
+    const char* path = test_tmp_path("cml_onnx_pool.onnx");
     TensorConfig cfg = {0};
     int xshape[]     = {1, 1, 4, 4};
     static float xd[16];

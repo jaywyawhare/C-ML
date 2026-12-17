@@ -15,13 +15,13 @@ static float px_at(const float* im, int w, int c, int y, int x, int ch) {
 }
 
 static int test_load_bmp_ref(void) {
-    FILE* f = fopen("/tmp/cml_test_ref.bmp", "wb");
+    FILE* f = fopen(test_tmp_path("cml_test_ref.bmp"), "wb");
     if (!f)
         return 0;
     fwrite(BMP_REF, 1, sizeof BMP_REF, f);
     fclose(f);
     int w = 0, h = 0, c = 0;
-    float* im = cml_image_load_bmp("/tmp/cml_test_ref.bmp", &w, &h, &c);
+    float* im = cml_image_load_bmp(test_tmp_path("cml_test_ref.bmp"), &w, &h, &c);
     int ok    = im && w == 2 && h == 2 && c == 3;
     ok &= fabsf(px_at(im, 2, 3, 0, 0, 0) - 1.0f) < 1e-6f;
     ok &= fabsf(px_at(im, 2, 3, 0, 1, 1) - 1.0f) < 1e-6f;
@@ -33,9 +33,9 @@ static int test_load_bmp_ref(void) {
 
 static int test_bmp_round_trip(void) {
     float img[12] = {0.2f, 0.4f, 0.6f, 0.0f, 1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 0.3f, 0.3f, 0.3f};
-    int ok        = cml_image_save_bmp("/tmp/cml_test_rt.bmp", img, 2, 2, 3) == 0;
+    int ok        = cml_image_save_bmp(test_tmp_path("cml_test_rt.bmp"), img, 2, 2, 3) == 0;
     int w = 0, h = 0, c = 0;
-    float* back = cml_image_load_bmp("/tmp/cml_test_rt.bmp", &w, &h, &c);
+    float* back = cml_image_load_bmp(test_tmp_path("cml_test_rt.bmp"), &w, &h, &c);
     ok &= back && w == 2 && h == 2 && c == 3;
     for (int i = 0; ok && i < 12; i++)
         ok &= fabsf(back[i] - img[i]) < 1.0f / 255.0f + 1e-4f;

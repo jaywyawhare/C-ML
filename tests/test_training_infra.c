@@ -210,7 +210,7 @@ static int test_training_metrics_matrix(void) {
     training_metrics_set_params(m, 100, 50);
 
     char path[512];
-    snprintf(path, sizeof(path), "/tmp/cml_metrics.json");
+    snprintf(path, sizeof(path), "%s", test_tmp_path("cml_metrics.json"));
     ok &= training_metrics_export_json(m, path, false) >= 0;
 
     ok &= fabsf(training_metrics_calculate_gradient_norm(m, NULL, 0) - 0.0f) < 1e-6f ||

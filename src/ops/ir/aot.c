@@ -8,6 +8,7 @@
 #include "ops/ir/index_map.h"
 #include "core/logging.h"
 #include "core/cml_flags.h"
+#include "core/config.h"
 #include "alloc/cml_allocator.h"
 #include "nn.h"
 #include "nn/state.h"
@@ -50,15 +51,6 @@ AOTCompileOptions cml_aot_default_options(void) {
 }
 
 #ifdef CML_HAS_LLVM_BACKEND
-
-/** Return the scratch directory for generated sources and kernels: a safe $TMPDIR, else /tmp.
- * @return const char* */
-static const char* aot_tmp_dir(void) {
-    const char* dir = getenv("TMPDIR");
-    if (!dir || !*dir || strlen(dir) > 200)
-        return "/tmp";
-    return dir;
-}
 
 enum { AOT_KIND_INPUT = 0, AOT_KIND_OUTPUT = 1, AOT_KIND_INTERMEDIATE = 2, AOT_KIND_WEIGHT = 3 };
 
@@ -1523,8 +1515,8 @@ static int aot_compile_graph(CMLGraph_t ir, const char* output_path,
         return cml_aot_generate_header(ir, output_path, func_name);
     }
 
-    char tmp_c_path[256];
-    snprintf(tmp_c_path, sizeof(tmp_c_path), "%s/cml_aot_XXXXXX.c", aot_tmp_dir());
+    char tmp_c_path[512];
+    snprintf(tmp_c_path, sizeof(tmp_c_path), "%s/cml_aot_XXXXXX.c", cml_temp_dir());
     int src_fd = mkstemps(tmp_c_path, 2);
     FILE* cf   = src_fd >= 0 ? fdopen(src_fd, "w") : NULL;
     if (!cf) {
@@ -1602,7 +1594,7 @@ static int aot_compile_graph(CMLGraph_t ir, const char* output_path,
 
     if (opts.format == AOT_FORMAT_STATIC_LIB) {
         char tmp_o_path[512];
-        snprintf(tmp_o_path, sizeof(tmp_o_path), "%s/cml_aot_XXXXXX.o", aot_tmp_dir());
+        snprintf(tmp_o_path, sizeof(tmp_o_path), "%s/cml_aot_XXXXXX.o", cml_temp_dir());
         int obj_fd = mkstemps(tmp_o_path, 2);
         if (obj_fd < 0) {
             LOG_ERROR("Failed to create temporary object file: %s", tmp_o_path);
@@ -1803,11 +1795,11 @@ static CMLAOTModel* aot_compile_cached(struct CMLGraph* graph, const AOTCompileO
         remove(tmp_so);
         remove(tmp_src);
     }
-    char tmp_dir[256];
-    snprintf(tmp_dir, sizeof(tmp_dir), "%s/cml_fused_XXXXXX", aot_tmp_dir());
+    char tmp_dir[512];
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/cml_fused_XXXXXX", cml_temp_dir());
     if (!mkdtemp(tmp_dir))
         return NULL;
-    char path[320];
+    char path[576];
     snprintf(path, sizeof(path), "%s/kernel.so", tmp_dir);
     CMLAOTModel* model = cml_aot_compile(graph, path, opts) == 0 ? cml_aot_load(path) : NULL;
     remove(path);

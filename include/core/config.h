@@ -27,6 +27,7 @@ void cml_set_default_dtype(DType dtype);
 DType cml_get_default_dtype(void);
 void cml_seed(uint64_t seed);
 uint64_t cml_random_seed(void);
+const char* cml_temp_dir(void);
 
 #ifdef __cplusplus
 }

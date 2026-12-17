@@ -822,6 +822,7 @@ if(BUILD_TESTS)
 
     add_executable(test_hexagon_rpc tests/test_hexagon_rpc.c)
     target_link_libraries(test_hexagon_rpc cml_static)
+    add_dependencies(test_hexagon_rpc fastrpc_mock)
     cml_link_all(test_hexagon_rpc)
     target_compile_definitions(test_hexagon_rpc PRIVATE
         FASTRPC_MOCK_LIB="$<TARGET_FILE:fastrpc_mock>")

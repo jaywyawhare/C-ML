@@ -96,7 +96,7 @@ int main(void) {
         cml_flame_record(add, 0.02);
     CHECK("every execution counted", cml_flame_num_spans() == NUM_RECORDS);
 
-    const char* path = "/tmp/cml_chrome_trace_test.json";
+    const char* path = test_tmp_path("cml_chrome_trace_test.json");
     remove(path);
     CHECK("export succeeds", cml_flame_export_chrome_trace(path) == 0);
 

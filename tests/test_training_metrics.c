@@ -19,7 +19,7 @@ int main(void) {
     for (int e = 0; e < N; e++)
         training_metrics_record_epoch(m, (size_t)e, 1.0f / (float)(e + 1), 0.5f + 0.08f * e);
 
-    const char* path = "/tmp/cml_metrics_test.json";
+    const char* path = test_tmp_path("cml_metrics_test.json");
     remove(path);
     int rc = training_metrics_export_json(m, path, NULL);
     CHECK("export_json returns success", rc == 0);
@@ -96,7 +96,7 @@ int main(void) {
     }
 
     {
-        const char* dpath = "/tmp/cml_metrics_dist_test.json";
+        const char* dpath = test_tmp_path("cml_metrics_dist_test.json");
         remove(dpath);
         CHECK("export with distributions", training_metrics_export_json(m, dpath, NULL) == 0);
         FILE* df = fopen(dpath, "r");

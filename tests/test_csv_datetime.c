@@ -9,22 +9,12 @@
 #include "datasets/datasets.h"
 #include "test_harness.h"
 
-#define TMP_DIR "/tmp/cml_csv_dt_tests"
-
 static void write_csv(const char* name, const char* body) {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/%s", TMP_DIR, name);
-    FILE* f = fopen(path, "wb");
+    FILE* f = fopen(test_tmp_path(name), "wb");
     if (f) {
         fputs(body, f);
         fclose(f);
     }
-}
-
-static const char* csv_path(const char* name) {
-    static char path[512];
-    snprintf(path, sizeof(path), "%s/%s", TMP_DIR, name);
-    return path;
 }
 
 /**
@@ -36,7 +26,7 @@ static int test_header_keeps_every_row(void) {
     write_csv("num.csv", "x,y,z\n1,2,0\n3,4,1\n5,6,0\n");
     float *X = NULL, *y = NULL;
     int n = 0, nf = 0, nc = 0;
-    int rc = cml_csv_parse(csv_path("num.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
+    int rc = cml_csv_parse(test_tmp_path("num.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
     int ok = rc == 0 && n == 3 && nf == 2 && X[0] == 1.0f && X[2 * 2 + 0] == 5.0f && y[2] == 0.0f;
     cml_free(X);
     cml_free(y);
@@ -52,7 +42,7 @@ static int test_quoted_fields_and_crlf(void) {
                             "3.5,\"a,b\",0\r\n");
     float *X = NULL, *y = NULL;
     int n = 0, nf = 0, nc = 0;
-    int rc = cml_csv_parse(csv_path("quoted.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
+    int rc = cml_csv_parse(test_tmp_path("quoted.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
     int ok = rc == 0 && n == 3 && nf == 2 && X[0] == 1.5f && X[1] == 0.0f && X[3] == 1.0f &&
              X[5] == 0.0f && y[1] == 1.0f;
     cml_free(X);
@@ -69,7 +59,7 @@ static int test_leading_date_is_not_a_header(void) {
     write_csv("nohdr.csv", "2024-01-15,3.5,0\n2024-07-04,28.1,1\n");
     float *X = NULL, *y = NULL;
     int n = 0, nf = 0, nc = 0;
-    int rc = cml_csv_parse(csv_path("nohdr.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
+    int rc = cml_csv_parse(test_tmp_path("nohdr.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
     int ok = rc == 0 && n == 2 && nf == 5 && X[0] == 2024.0f && X[1] == 1.0f && X[2] == 15.0f;
     cml_free(X);
     cml_free(y);
@@ -88,7 +78,7 @@ static int test_date_and_text_expansion(void) {
     int n = 0, nf = 0, nc = 0;
     char** names      = NULL;
     CSVParseOptions o = cml_csv_default_options();
-    int rc = cml_csv_parse_ex(csv_path("mix.csv"), &o, &X, &y, &n, &nf, &nc, NULL, &names);
+    int rc = cml_csv_parse_ex(test_tmp_path("mix.csv"), &o, &X, &y, &n, &nf, &nc, NULL, &names);
     int ok = rc == 0 && n == 3 && nf == 6;
     ok     = ok && X[3] == 1.0f && X[2 * 6 + 3] == 0.0f;
     ok     = ok && X[5] == 0.0f && X[6 + 5] == 1.0f && X[2 * 6 + 5] == 2.0f;
@@ -113,13 +103,13 @@ static int test_datetime_and_time(void) {
     write_csv("dt.csv", "2024-07-04T14:45:30,3.5,1\n2024-01-15 08:30:00,2.0,0\n");
     float *X = NULL, *y = NULL;
     int n = 0, nf = 0, nc = 0;
-    int rc  = cml_csv_parse(csv_path("dt.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
+    int rc  = cml_csv_parse(test_tmp_path("dt.csv"), -1, &X, &y, &n, &nf, &nc, NULL);
     int okd = rc == 0 && n == 2 && nf == 8 && X[4] == 14.0f && X[5] == 45.0f && X[6] == 30.0f;
 
     write_csv("time.csv", "08:30,100\n23:59:59,200\n");
     float *Xt = NULL, *yt = NULL;
     int nt = 0, nft = 0, nct = 0;
-    int rct = cml_csv_parse(csv_path("time.csv"), -1, &Xt, &yt, &nt, &nft, &nct, NULL);
+    int rct = cml_csv_parse(test_tmp_path("time.csv"), -1, &Xt, &yt, &nt, &nft, &nct, NULL);
     int okt = rct == 0 && nt == 2 && nft == 3 && Xt[0] == 8.0f && Xt[1] == 30.0f && Xt[2] == 0.0f &&
               Xt[3 + 2] == 59.0f;
     cml_free(X);
@@ -139,7 +129,7 @@ static int test_cyclical_and_disable(void) {
     int n = 0, nf = 0, nc = 0;
     CSVParseOptions o = cml_csv_default_options();
     o.cyclical        = 1;
-    int rc            = cml_csv_parse_ex(csv_path("cyc.csv"), &o, &X, &y, &n, &nf, &nc, NULL, NULL);
+    int rc  = cml_csv_parse_ex(test_tmp_path("cyc.csv"), &o, &X, &y, &n, &nf, &nc, NULL, NULL);
     int okc = rc == 0 && nf == 8 && fabsf(X[4] - sinf(0.0f)) < 1e-6f && fabsf(X[5] - 1.0f) < 1e-6f;
     cml_free(X);
     cml_free(y);
@@ -148,7 +138,8 @@ static int test_cyclical_and_disable(void) {
     int nr = 0, nfr = 0, ncr = 0;
     CSVParseOptions o2 = cml_csv_default_options();
     o2.expand_datetime = 0;
-    int rc2 = cml_csv_parse_ex(csv_path("cyc.csv"), &o2, &Xr, &yr, &nr, &nfr, &ncr, NULL, NULL);
+    int rc2 =
+        cml_csv_parse_ex(test_tmp_path("cyc.csv"), &o2, &Xr, &yr, &nr, &nfr, &ncr, NULL, NULL);
     int okr = rc2 == 0 && nfr == 1;
     cml_free(Xr);
     cml_free(yr);
@@ -164,7 +155,7 @@ static int test_date_order(void) {
     write_csv("slash.csv", "15/01/2024,10\n04/07/2024,20\n");
     float *Xi = NULL, *yi = NULL;
     int ni = 0, nfi = 0, nci = 0;
-    int rci = cml_csv_parse(csv_path("slash.csv"), -1, &Xi, &yi, &ni, &nfi, &nci, NULL);
+    int rci = cml_csv_parse(test_tmp_path("slash.csv"), -1, &Xi, &yi, &ni, &nfi, &nci, NULL);
     int oki = rci == 0 && nfi == 1;
     cml_free(Xi);
     cml_free(yi);
@@ -173,7 +164,8 @@ static int test_date_order(void) {
     int nd = 0, nfd = 0, ncd = 0;
     CSVParseOptions o = cml_csv_default_options();
     o.date_order      = CML_CSV_DATE_DMY;
-    int rcd = cml_csv_parse_ex(csv_path("slash.csv"), &o, &Xd, &yd, &nd, &nfd, &ncd, NULL, NULL);
+    int rcd =
+        cml_csv_parse_ex(test_tmp_path("slash.csv"), &o, &Xd, &yd, &nd, &nfd, &ncd, NULL, NULL);
     int okd = rcd == 0 && nfd == 4 && Xd[0] == 2024.0f && Xd[1] == 1.0f && Xd[2] == 15.0f;
     cml_free(Xd);
     cml_free(yd);
@@ -181,11 +173,6 @@ static int test_date_order(void) {
 }
 
 int main(void) {
-#ifdef _WIN32
-    _mkdir(TMP_DIR);
-#else
-    mkdir(TMP_DIR, 0755);
-#endif
     cml_init();
     printf("=== CSV date/time parsing ===\n");
     TEST(header_keeps_every_row);

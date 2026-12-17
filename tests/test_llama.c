@@ -553,7 +553,7 @@ static int test_gguf_sentencepiece_tokenizer(void) {
     float scores[]      = {0,   0,  0,   0,   -10, -10, -10, -1, -0.5f, -2,
                            -10, -3, -10, -10, -10, -10, 0,   1,  0,     0};
     enum { N = sizeof(vocab) / sizeof(vocab[0]) };
-    const char* path = "/tmp/cml_test_spm.gguf";
+    const char* path = test_tmp_path("cml_test_spm.gguf");
     FILE* f          = fopen(path, "wb");
     if (!f)
         return 0;
@@ -627,7 +627,7 @@ static int test_gguf_sentencepiece_tokenizer(void) {
 
 /** A weight whose shape disagrees with the config fails the load. @return int */
 static int test_gguf_shape_mismatch(void) {
-    const char* path   = "/tmp/cml_test_shape.gguf";
+    const char* path   = test_tmp_path("cml_test_shape.gguf");
     CMLLLaMAConfig cfg = tiny_test_config();
     int good[2]        = {cfg.intermediate_size, cfg.hidden_size};
     int bad[2]         = {cfg.hidden_size, cfg.intermediate_size};
@@ -668,7 +668,7 @@ static void put_tensor_info(FILE* f, const char* name, uint64_t in, uint64_t out
  * @return int
  */
 static int test_gguf_read_linear(void) {
-    const char* path = "/tmp/cml_test_linear.gguf";
+    const char* path = test_tmp_path("cml_test_linear.gguf");
     enum { IN8 = 32, OUT8 = 2, IN4 = 256, OUT4 = 3 };
     uint8_t q8[OUT8 * 34], q4[OUT4 * 144];
     uint32_t r = 7;

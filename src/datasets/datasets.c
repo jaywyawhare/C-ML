@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "datasets/datasets.h"
 #include "core/logging.h"
+#include "core/config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,14 +77,14 @@ static char g_cache_dir[512] = "";
 
 /**
  * Return the dataset cache directory, lazily defaulting to $HOME/.cml/datasets
- * (or /tmp when HOME is unset). Points to a static buffer.
+ * (or under cml_temp_dir() when HOME is unset). Points to a static buffer.
  * @return (const char*)
  */
 const char* cml_dataset_cache_dir(void) {
     if (g_cache_dir[0] == '\0') {
         const char* home = getenv("HOME");
-        if (!home)
-            home = "/tmp";
+        if (!home || !home[0])
+            home = cml_temp_dir();
         snprintf(g_cache_dir, sizeof(g_cache_dir), "%s/.cml/datasets", home);
     }
     return g_cache_dir;

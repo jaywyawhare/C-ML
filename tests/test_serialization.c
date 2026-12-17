@@ -12,7 +12,7 @@
 #define APPROX_EQ(a, b) (fabsf((a) - (b)) < 1e-4f)
 
 static int test_model_save_load(void) {
-    const char* filepath = "/tmp/cml_test_model.bin";
+    const char* filepath = test_tmp_path("cml_test_model.bin");
 
     Sequential* model = cml_nn_sequential();
     sequential_add(model, (Module*)cml_nn_linear(4, 8, DTYPE_FLOAT32, DEVICE_CPU, true));
@@ -74,7 +74,7 @@ static int test_model_save_load(void) {
 }
 
 static int test_checkpoint_save_load(void) {
-    const char* filepath = "/tmp/cml_test_checkpoint.bin";
+    const char* filepath = test_tmp_path("cml_test_checkpoint.bin");
 
     Sequential* model = cml_nn_sequential();
     sequential_add(model, (Module*)cml_nn_linear(2, 4, DTYPE_FLOAT32, DEVICE_CPU, true));
@@ -146,7 +146,8 @@ static int test_checkpoint_save_load(void) {
  * @return (int)
  */
 static int buffers_round_trip(bool safetensors) {
-    const char* path   = safetensors ? "/tmp/cml_test_buffers.st" : "/tmp/cml_test_buffers.bin";
+    const char* path =
+        safetensors ? test_tmp_path("cml_test_buffers.st") : test_tmp_path("cml_test_buffers.bin");
     const float marker = 7.0f;
 
     BatchNorm1d* src = cml_nn_batchnorm1d(4, 1e-5f, 0.1f, true, true, DTYPE_FLOAT32, DEVICE_CPU);
@@ -207,7 +208,7 @@ static int test_buffers_survive_native_round_trip(void) { return buffers_round_t
 static int test_buffers_survive_safetensors_round_trip(void) { return buffers_round_trip(true); }
 
 static int test_save_null(void) {
-    int ret = model_save(NULL, "/tmp/test.bin");
+    int ret = model_save(NULL, test_tmp_path("test.bin"));
     return (ret != 0);
 }
 
@@ -215,7 +216,7 @@ static int test_load_nonexistent(void) {
     Sequential* model = cml_nn_sequential();
     sequential_add(model, (Module*)cml_nn_linear(2, 4, DTYPE_FLOAT32, DEVICE_CPU, true));
 
-    int ret = model_load((Module*)model, "/tmp/nonexistent_cml_model_12345.bin");
+    int ret = model_load((Module*)model, test_tmp_path("nonexistent_cml_model_12345.bin"));
     module_free((Module*)model);
     return (ret != 0);
 }

@@ -40,13 +40,13 @@ static int test_inflate_raw(void) {
 }
 
 static int test_png_decode(void) {
-    FILE* f = fopen("/tmp/cml_test_img.png", "wb");
+    FILE* f = fopen(test_tmp_path("cml_test_img.png"), "wb");
     if (!f)
         return 0;
     fwrite(PNG, 1, sizeof PNG, f);
     fclose(f);
     int w = 0, h = 0, c = 0;
-    float* px = cml_image_load_png("/tmp/cml_test_img.png", &w, &h, &c);
+    float* px = cml_image_load_png(test_tmp_path("cml_test_img.png"), &w, &h, &c);
     int ok    = px && w == 3 && h == 2 && c == 3;
     for (size_t i = 0; ok && i < sizeof PNG_EXPECT; i++)
         ok &= fabsf(px[i] - PNG_EXPECT[i] / 255.0f) < 1e-6f;
@@ -56,7 +56,7 @@ static int test_png_decode(void) {
 
 static int test_rejects_bad(void) {
     int w = 0, h = 0, c = 0;
-    return cml_image_load_png("/tmp/does_not_exist_xyz.png", &w, &h, &c) == NULL;
+    return cml_image_load_png(test_tmp_path("does_not_exist_xyz.png"), &w, &h, &c) == NULL;
 }
 
 int main(void) {

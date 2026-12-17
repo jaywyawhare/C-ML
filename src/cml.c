@@ -2506,7 +2506,7 @@ Tensor* cml_bool_(Tensor* a) { return tensor_bool(a); }
 Tensor* cml_bfloat16(Tensor* a) { return tensor_bfloat16(a); }
 
 /**
- * Public API: resize/interpolate a tensor (-> tensor_interpolate).
+ * Public API: resize a 4-D tensor, nearest or corner-aligned bilinear (-> f_interpolate).
  * @param a (Tensor*)
  * @param output_size (int*)
  * @param num_dims (int)
@@ -2514,7 +2514,9 @@ Tensor* cml_bfloat16(Tensor* a) { return tensor_bfloat16(a); }
  * @return (Tensor*)
  */
 Tensor* cml_interpolate(Tensor* a, int* output_size, int num_dims, InterpMode mode) {
-    return tensor_interpolate(a, output_size, num_dims, mode);
+    bool bilinear = mode == INTERP_BILINEAR;
+    return f_interpolate(a, output_size, num_dims, bilinear ? UPSAMPLE_BILINEAR : UPSAMPLE_NEAREST,
+                         bilinear);
 }
 
 /**

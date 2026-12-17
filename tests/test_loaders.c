@@ -32,7 +32,7 @@ static void write_ppm(const char* path, int w, int h, unsigned char r, unsigned 
 static char tmpdir[512];
 
 static void setup_image_dir(void) {
-    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cml_test_loaders_%d", getpid());
+    snprintf(tmpdir, sizeof(tmpdir), "%s", test_tmp_path("cml_test_loaders"));
     char cls0[576], cls1[576];
     snprintf(cls0, sizeof(cls0), "%s/images/cat", tmpdir);
     snprintf(cls1, sizeof(cls1), "%s/images/dog", tmpdir);
