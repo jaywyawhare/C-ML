@@ -12,9 +12,9 @@ typedef struct {
     int latent_channels;
     int image_channels;
     int block_channels[4];
+    int num_levels;
     int num_res_blocks;
-    int attention_resolutions[2];
-    int num_attention_resolutions;
+    int norm_groups;
     DType dtype;
     DeviceType device;
 } VAEConfig;
@@ -31,6 +31,7 @@ typedef struct {
     int num_heads;
     int context_dim;
     int time_embed_dim;
+    int norm_groups;
     DType dtype;
     DeviceType device;
 } UNetConfig;
@@ -55,12 +56,71 @@ typedef struct {
     float beta_end;
 } StableDiffusionConfig;
 
+#define CML_SD_VAE_SCALE_FACTOR 0.18215f
+
 StableDiffusionConfig stable_diffusion_v1_config(void);
 
+/**
+ * Build the AutoencoderKL VAE (norm_groups 0 means 32). Its module forward reconstructs an image
+ * through the posterior mean.
+ * @param config (const VAEConfig*)
+ * @return (Module*)
+ */
 Module* cml_zoo_stable_diffusion_vae(const VAEConfig* config);
+
+/**
+ * Build the conditional denoising UNet (norm_groups 0 means 32). Its module forward refuses;
+ * call cml_sd_unet_forward.
+ * @param config (const UNetConfig*)
+ * @return (Module*)
+ */
 Module* cml_zoo_stable_diffusion_unet(const UNetConfig* config);
+
+/**
+ * Build the CLIP text encoder: forward(token ids [B, S]) -> context [B, S, projection_dim].
+ * @param config (const CLIPConfig*)
+ * @return (Module*)
+ */
 Module* cml_zoo_stable_diffusion_clip(const CLIPConfig* config);
+
+/**
+ * Build the pipeline container; children[0..2] are the text encoder, UNet and VAE.
+ * @param config (const StableDiffusionConfig*)
+ * @return (Module*)
+ */
 Module* cml_zoo_stable_diffusion(const StableDiffusionConfig* config);
+
+/**
+ * UNet noise prediction for @p latent [B, in_ch, H, W] (H, W divisible by 2^(levels-1)) at
+ * float32 @p timesteps (1 or B values) given @p context [B, S, context_dim]; returns
+ * [B, out_ch, H, W], graph-owned until cml_reset_ir_context.
+ * @param unet (Module*)
+ * @param latent (Tensor*)
+ * @param timesteps (Tensor*)
+ * @param context (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* cml_sd_unet_forward(Module* unet, Tensor* latent, Tensor* timesteps, Tensor* context);
+
+/**
+ * VAE encode: image [B, image_ch, H, W] -> unscaled posterior mean [B, latent_ch, H/f, W/f]
+ * (f = 2^(num_levels-1)); optional *logvar_out gets the clamped log-variance. Scale a sample by
+ * CML_SD_VAE_SCALE_FACTOR before the UNet. Results are graph-owned.
+ * @param vae (Module*)
+ * @param image (Tensor*)
+ * @param logvar_out (Tensor**)
+ * @return (Tensor*)
+ */
+Tensor* cml_sd_vae_encode(Module* vae, Tensor* image, Tensor** logvar_out);
+
+/**
+ * VAE decode: scaled latent (divided by CML_SD_VAE_SCALE_FACTOR internally) -> image
+ * [B, image_ch, h*f, w*f], graph-owned.
+ * @param vae (Module*)
+ * @param latent (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* cml_sd_vae_decode(Module* vae, Tensor* latent);
 
 typedef struct CMLSDScheduler {
     int num_train_timesteps;
@@ -100,16 +160,17 @@ int cml_sd_scheduler_step(CMLSDScheduler* sched, const float* eps, float* latent
                           int step_index);
 
 /**
- * Run the DDIM denoising loop with unet as the noise predictor; returns the final latent (caller
- * frees).
+ * Run the DDIM denoising loop with unet as the noise predictor conditioned on context; returns
+ * the final latent (caller frees).
  * @param unet (Module*)
  * @param sched (CMLSDScheduler*)
  * @param initial_latent (Tensor*)
+ * @param context (Tensor*)
  * @param num_inference_steps (int)
  * @return (Tensor*)
  */
 Tensor* cml_sd_generate(Module* unet, CMLSDScheduler* sched, Tensor* initial_latent,
-                        int num_inference_steps);
+                        Tensor* context, int num_inference_steps);
 
 #ifdef __cplusplus
 }
