@@ -58,7 +58,8 @@ extern "C" {
     X(ST_FUSE, "CML_ST_FUSE", 1, "Fuse movement inputs into elementwise kernels")                  \
     X(RANGEIFY, "CML_RANGEIFY", 0, "Execute standalone movement ops via rangeify gathers")         \
     X(TILED_MATMUL, "CML_TILED_MATMUL", 0, "Use the LDS-tiled reference matmul over BLAS")         \
-    X(STRICT_GRAD, "CML_STRICT_GRAD", 0, "Fail backward when an op has no gradient rule")
+    X(STRICT_GRAD, "CML_STRICT_GRAD", 1,                                                           \
+      "Fail backward when an op has no gradient rule; 0 only warns")
 
 typedef enum {
 #define CML_FLAG_ENUM(id, name, dflt, desc) CML_FLAG_##id,

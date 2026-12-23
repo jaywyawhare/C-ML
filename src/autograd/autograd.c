@@ -351,7 +351,7 @@ int tensor_backward_ex(Tensor* tensor, Tensor* gradient, bool retain_graph, bool
 
     if (cml_ir_grad(tensor->ir_context, tensor->ir_node, gradient, create_graph) != 0) {
         LOG_ERROR("tensor_backward: gradient construction failed "
-                  "(missing VJP under CML_STRICT_GRAD=1?)");
+                  "(an op without a gradient rule? CML_STRICT_GRAD=0 only warns)");
         return -1;
     }
     bool fuse_grad = !create_graph && !retain_graph;
