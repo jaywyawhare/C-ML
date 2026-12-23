@@ -7,6 +7,7 @@
 #include "ops/ir/context.h"
 #include "ops/ir/index_map.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include "core/cml_flags.h"
 #include "core/config.h"
 #include "alloc/cml_allocator.h"
@@ -1555,7 +1556,7 @@ static int aot_compile_graph(CMLGraph_t ir, const char* output_path,
             remove(tmp_c_path);
             return -1;
         }
-        FILE* dst = fopen(output_path, "w");
+        FILE* dst = cml_atomic_open(output_path);
         if (!dst) {
             LOG_ERROR("Failed to open output: %s", output_path);
             fclose(src);
@@ -1564,11 +1565,16 @@ static int aot_compile_graph(CMLGraph_t ir, const char* output_path,
         }
         char buf[4096];
         size_t nread;
-        while ((nread = fread(buf, 1, sizeof(buf), src)) > 0)
-            fwrite(buf, 1, nread, dst);
+        bool ok = true;
+        while (ok && (nread = fread(buf, 1, sizeof(buf), src)) > 0)
+            ok = fwrite(buf, 1, nread, dst) == nread;
+        ok = ok && !ferror(src);
         fclose(src);
-        fclose(dst);
         remove(tmp_c_path);
+        if (cml_atomic_commit(dst, output_path, ok) != 0) {
+            LOG_ERROR("AOT: write failed for %s", output_path);
+            return -1;
+        }
         LOG_INFO("AOT: wrote generated C source to %s", output_path);
         return 0;
     }
@@ -2248,7 +2254,7 @@ int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* 
 
     const char* fname = function_name ? function_name : "cml_model_forward";
 
-    FILE* f = fopen(header_path, "w");
+    FILE* f = cml_atomic_open(header_path);
     if (!f) {
         LOG_ERROR("Failed to create header: %s", header_path);
         return -1;
@@ -2334,7 +2340,10 @@ int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* 
     fprintf(f, "#endif\n\n");
     fprintf(f, "#endif /* CML_AOT_MODEL_H */\n");
 
-    fclose(f);
+    if (cml_atomic_commit(f, header_path, true) != 0) {
+        LOG_ERROR("AOT: write failed for %s", header_path);
+        return -1;
+    }
     LOG_INFO("Generated AOT header: %s", header_path);
     return 0;
 }

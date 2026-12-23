@@ -3,6 +3,7 @@
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1145,19 +1146,18 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
              pb_field_buf(&model, 7, &graph) && pb_field_buf(&model, 8, &opset);
 
         if (ok) {
-            FILE* f = fopen(filepath, "wb");
+            FILE* f = cml_atomic_open(filepath);
             if (!f) {
                 LOG_ERROR("onnx_export: cannot open '%s' for writing", filepath);
             } else {
-                size_t w = fwrite(model.data, 1, model.len, f);
-                fclose(f);
-                if (w == model.len) {
+                bool wrote = fwrite(model.data, 1, model.len, f) == model.len;
+                if (cml_atomic_commit(f, filepath, wrote) == 0) {
                     LOG_INFO("onnx_export: wrote %s (%zu bytes, %d nodes, "
                              "%d initializers)",
                              filepath, model.len, c.num_nodes_emitted, c.num_initializers);
                     rc = 0;
                 } else {
-                    LOG_ERROR("onnx_export: short write to '%s'", filepath);
+                    LOG_ERROR("onnx_export: write failed for '%s'", filepath);
                 }
             }
         } else {

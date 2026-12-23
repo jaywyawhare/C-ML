@@ -3,6 +3,7 @@
 #include "alloc/cml_allocator.h"
 #include "core/cml_flags.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include "backend/profiling.h"
 
 #include <stdio.h>
@@ -404,7 +405,7 @@ int cml_flame_export(const char* path) {
     if (!cml_flame_enabled() || g_count == 0 || !path)
         return -1;
 
-    FILE* f = fopen(path, "w");
+    FILE* f = cml_atomic_open(path);
     if (!f)
         return -1;
 
@@ -431,8 +432,7 @@ int cml_flame_export(const char* path) {
     fprintf(f, "]}");
 
     fprintf(f, "}\n");
-    fclose(f);
-    return 0;
+    return cml_atomic_commit(f, path, true);
 }
 
 /**
@@ -444,7 +444,7 @@ int cml_flame_export_chrome_trace(const char* path) {
     if (!cml_flame_enabled() || g_count == 0 || !path)
         return -1;
 
-    FILE* f = fopen(path, "w");
+    FILE* f = cml_atomic_open(path);
     if (!f)
         return -1;
 
@@ -463,6 +463,5 @@ int cml_flame_export_chrome_trace(const char* path) {
         fprintf(f, ",\"numel\":%lld}}", e->numel);
     }
     fprintf(f, "],\"displayTimeUnit\":\"ns\"}\n");
-    fclose(f);
-    return 0;
+    return cml_atomic_commit(f, path, true);
 }

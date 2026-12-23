@@ -133,7 +133,12 @@ int cml_wav_save(const char* path, const float* samples, int frames, int channel
                  int sample_rate) {
     if (!path || !samples || frames < 0 || channels <= 0 || sample_rate <= 0)
         return -1;
-    FILE* f = fopen(path, "wb");
+    if ((uint64_t)frames * (uint64_t)channels > (UINT32_MAX - 36) / 2 ||
+        channels > UINT16_MAX / 2) {
+        LOG_ERROR("wav: %d frames x %d channels do not fit a WAV file", frames, channels);
+        return -1;
+    }
+    FILE* f = cml_atomic_open(path);
     if (!f) {
         LOG_ERROR("wav: cannot open '%s' for writing", path);
         return -1;
@@ -163,7 +168,5 @@ int cml_wav_save(const char* path, const float* samples, int frames, int channel
             v = -1.0f;
         write_u16_le(f, (uint16_t)(int16_t)lrintf(v * 32767.0f));
     }
-    int ok = !ferror(f);
-    fclose(f);
-    return ok ? 0 : -1;
+    return cml_atomic_commit(f, path, true);
 }

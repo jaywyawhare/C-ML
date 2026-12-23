@@ -1,4 +1,5 @@
 #include "ops/ir/compiler_viz.h"
+#include "core/serialization.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -115,7 +116,7 @@ int cml_compiler_viz_export(CMLCompilerViz* viz) {
     if (!viz || viz->output_path[0] == '\0')
         return -1;
 
-    FILE* f = fopen(viz->output_path, "w");
+    FILE* f = cml_atomic_open(viz->output_path);
     if (!f)
         return -1;
 
@@ -158,16 +159,17 @@ int cml_compiler_viz_export(CMLCompilerViz* viz) {
             break;
         }
 
-        fprintf(f, "    {\"type\": \"%s\", \"time_ms\": %.3f, \"desc\": \"%s\"}", type_str,
-                e->timestamp_ms, e->description);
+        fprintf(f, "    {\"type\": \"%s\", \"time_ms\": %.3f, \"desc\": ", type_str,
+                e->timestamp_ms);
+        cml_json_write_escaped(f, e->description);
+        fputs("}", f);
 
         e = e->next;
         i++;
     }
 
     fprintf(f, "\n  ],\n  \"total_events\": %d\n}\n", viz->num_events);
-    fclose(f);
-    return 0;
+    return cml_atomic_commit(f, viz->output_path, true);
 }
 
 /**

@@ -2,6 +2,7 @@
 #include "ops/ir/internal.h"
 #include "tensor/tensor.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -264,7 +265,7 @@ int viz_export_html(CMLGraph_t ir, const char* path) {
     char* json = viz_graph_to_json(ir);
     if (!json)
         return -1;
-    FILE* f = fopen(path, "w");
+    FILE* f = cml_atomic_open(path);
     if (!f) {
         cml_free(json);
         return -1;
@@ -272,8 +273,11 @@ int viz_export_html(CMLGraph_t ir, const char* path) {
     fputs(VIZ_HTML_PRE, f);
     fputs(json, f);
     fputs(VIZ_HTML_POST, f);
-    fclose(f);
     cml_free(json);
+    if (cml_atomic_commit(f, path, true) != 0) {
+        LOG_ERROR("viz: write failed for '%s'", path);
+        return -1;
+    }
     LOG_INFO("Exported IR graph to %s", path);
     return 0;
 }

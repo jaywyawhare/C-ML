@@ -1,6 +1,11 @@
 #include <math.h>
 #include <stdio.h>
+#include <signal.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 #include "core/audio_io.h"
+#include "core/image_io.h"
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
@@ -39,10 +44,47 @@ static int test_rejects_bad(void) {
     return cml_wav_load(test_tmp_path("does_not_exist_xyz.wav"), &frames, &ch, &rate) == NULL;
 }
 
+/**
+ * A write cut short by a file-size limit is reported and leaves the previous file intact.
+ * @return (int)
+ */
+static int test_short_write_keeps_old_file(void) {
+#ifdef _WIN32
+    return 1;
+#else
+    static float big[3 * 64 * 64];
+    float small[] = {0.5f, -0.5f};
+    char wav[512], bmp[512];
+    snprintf(wav, sizeof(wav), "%s", test_tmp_path("cml_short.wav"));
+    snprintf(bmp, sizeof(bmp), "%s", test_tmp_path("cml_short.bmp"));
+    remove(bmp);
+    int ok = cml_wav_save(wav, small, 2, 1, 8000) == 0;
+    struct rlimit old, cut;
+    getrlimit(RLIMIT_FSIZE, &old);
+    cut          = old;
+    cut.rlim_cur = 100;
+    signal(SIGXFSZ, SIG_IGN);
+    setrlimit(RLIMIT_FSIZE, &cut);
+    int wav_rc = cml_wav_save(wav, big, 64 * 64, 1, 8000);
+    int bmp_rc = cml_image_save_bmp(bmp, big, 64, 64, 3);
+    setrlimit(RLIMIT_FSIZE, &old);
+    int frames = 0, ch = 0, rate = 0;
+    float* s = cml_wav_load(wav, &frames, &ch, &rate);
+    FILE* f  = fopen(bmp, "rb");
+    ok       = ok && wav_rc != 0 && bmp_rc != 0 && s && frames == 2 && !f;
+    if (f)
+        fclose(f);
+    cml_free(s);
+    remove(wav);
+    return ok;
+#endif
+}
+
 int main(void) {
     printf("=== WAV audio I/O ===\n");
     TEST(load_python_ref);
     TEST(round_trip);
     TEST(rejects_bad);
+    TEST(short_write_keeps_old_file);
     return TEST_SUMMARY();
 }

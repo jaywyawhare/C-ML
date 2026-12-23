@@ -1,6 +1,7 @@
 #include "ops/ir/process_replay.h"
 #include "ops/ir/internal.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include "core/config.h"
 
 #include <stdlib.h>
@@ -129,7 +130,7 @@ void cml_process_replay_record(const char* kernel_name, const char* source, size
         return;
     }
 
-    FILE* f = fopen(path, "wb");
+    FILE* f = cml_atomic_open(path);
     if (!f) {
         LOG_WARNING("Process replay: failed to write %s", path);
         pthread_mutex_unlock(&g_replay_lock);
@@ -142,10 +143,11 @@ void cml_process_replay_record(const char* kernel_name, const char* source, size
     fprintf(f, "timestamp: %ld\n", (long)now);
     fprintf(f, "source_len: %zu\n", source_len);
     fprintf(f, "---\n");
-    fwrite(source, 1, source_len, f);
-    fclose(f);
-
-    LOG_DEBUG("Process replay: recorded %s -> %s", kernel_name, path);
+    bool wrote = fwrite(source, 1, source_len, f) == source_len;
+    if (cml_atomic_commit(f, path, wrote) == 0)
+        LOG_DEBUG("Process replay: recorded %s -> %s", name, path);
+    else
+        LOG_WARNING("Process replay: failed to write %s", path);
     pthread_mutex_unlock(&g_replay_lock);
 }
 

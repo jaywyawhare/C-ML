@@ -584,7 +584,7 @@ static unsigned char to_byte(float v) {
 int cml_image_save_bmp(const char* path, const float* px, int width, int height, int channels) {
     if (!path || !px || width <= 0 || height <= 0 || channels < 3)
         return -1;
-    FILE* f = fopen(path, "wb");
+    FILE* f = cml_atomic_open(path);
     if (!f) {
         LOG_ERROR("cml_image_save_bmp: cannot open %s for writing", path);
         return -1;
@@ -618,8 +618,7 @@ int cml_image_save_bmp(const char* path, const float* px, int width, int height,
         if (pad)
             ok &= fwrite(zero, 1, pad, f) == pad;
     }
-    fclose(f);
-    return ok ? 0 : -1;
+    return cml_atomic_commit(f, path, ok);
 }
 
 float* cml_image_flip_horizontal(const float* px, int width, int height, int channels) {

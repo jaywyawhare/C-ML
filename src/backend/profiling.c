@@ -3,6 +3,7 @@
 
 #include "backend/profiling.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -460,7 +461,7 @@ const ProfileStat* profiler_find_stat(const Profiler* profiler, const char* name
 int profiler_write_json(Profiler* profiler, const char* path) {
     if (!profiler || !path)
         return -1;
-    FILE* f = fopen(path, "w");
+    FILE* f = cml_atomic_open(path);
     if (!f)
         return -1;
 
@@ -468,16 +469,17 @@ int profiler_write_json(Profiler* profiler, const char* path) {
     for (int i = 0; i < profiler->num_stats; i++) {
         const ProfileStat* s = &profiler->stats[i];
         double min_ms        = s->min_ms >= 1e300 ? 0.0 : s->min_ms;
+        fputs("    {\"name\": ", f);
+        cml_json_write_escaped(f, s->name ? s->name : "");
         fprintf(
             f,
-            "    {\"name\": \"%s\", \"count\": %ld, \"total_ms\": %.6f, \"self_ms\": %.6f, "
+            ", \"count\": %ld, \"total_ms\": %.6f, \"self_ms\": %.6f, "
             "\"min_ms\": %.6f, \"max_ms\": %.6f, \"alloc_count\": %ld, \"net_bytes\": %lld}%s\n",
-            s->name ? s->name : "", s->count, s->total_ms, s->self_ms, min_ms, s->max_ms,
-            s->alloc_count, s->net_bytes, i + 1 < profiler->num_stats ? "," : "");
+            s->count, s->total_ms, s->self_ms, min_ms, s->max_ms, s->alloc_count, s->net_bytes,
+            i + 1 < profiler->num_stats ? "," : "");
     }
     fprintf(f, "  ]\n}\n");
-    fclose(f);
-    return 0;
+    return cml_atomic_commit(f, path, true);
 }
 
 static Profiler* g_default_profiler = NULL;

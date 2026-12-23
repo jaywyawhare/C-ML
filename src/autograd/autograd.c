@@ -10,6 +10,7 @@
 #include "ops/ir/rewrite_trace.h"
 #include "backend/profiling.h"
 #include "ops/uops.h"
+#include "core/serialization.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -274,6 +275,18 @@ void tensor_accumulate_grad(Tensor* tensor, Tensor* new_grad) {
 Tensor* tensor_get_grad(Tensor* tensor) { return tensor ? tensor->grad : NULL; }
 
 /**
+ * Atomically replace the viz dashboard file @p path with @p json.
+ * @param path (const char*)
+ * @param json (const char*)
+ * @return (void)
+ */
+static void viz_write_json(const char* path, const char* json) {
+    FILE* f = cml_atomic_open(path);
+    if (f && cml_atomic_commit(f, path, fputs(json, f) != EOF) == 0)
+        LOG_INFO("VIZ exported %s", path);
+}
+
+/**
  * Write graph.json, kernels.json and rewrites.json for the viz dashboard when the graph changed,
  * checking at most once a second.
  * @param viz_ir (CMLGraph_t)
@@ -292,12 +305,7 @@ static void viz_export_graph(CMLGraph_t viz_ir) {
 
         char* graph_json = cml_ir_export_graph_json(viz_ir);
         if (graph_json) {
-            FILE* gf = fopen("graph.json", "w");
-            if (gf) {
-                fputs(graph_json, gf);
-                fclose(gf);
-                LOG_INFO("VIZ exported graph to graph.json");
-            }
+            viz_write_json("graph.json", graph_json);
             cml_free(graph_json);
         } else {
             LOG_WARNING("VIZ graph export produced no output");
@@ -305,23 +313,13 @@ static void viz_export_graph(CMLGraph_t viz_ir) {
 
         char* kernels_json = cml_ir_viz_kernels_json();
         if (kernels_json) {
-            FILE* f = fopen("kernels.json", "w");
-            if (f) {
-                fputs(kernels_json, f);
-                fclose(f);
-                LOG_INFO("VIZ exported kernels to kernels.json");
-            }
+            viz_write_json("kernels.json", kernels_json);
             cml_free(kernels_json);
         }
 
         char* rewrites_json = cml_rewrite_trace_export_json();
         if (rewrites_json) {
-            FILE* rf = fopen("rewrites.json", "w");
-            if (rf) {
-                fputs(rewrites_json, rf);
-                fclose(rf);
-                LOG_INFO("VIZ exported rewrites to rewrites.json");
-            }
+            viz_write_json("rewrites.json", rewrites_json);
             cml_free(rewrites_json);
         }
     }
@@ -726,7 +724,7 @@ int autograd_export_json(Tensor* root, const char* path) {
         return -2;
     }
 
-    FILE* f = fopen(path, "wb");
+    FILE* f = cml_atomic_open(path);
     if (!f)
         return -3;
 
@@ -786,7 +784,7 @@ int autograd_export_json(Tensor* root, const char* path) {
         int my_id = map_get_or_insert(&idmap, (const void*)node, 0);
         if (my_id < 0) {
             LOG_ERROR("map_get_or_insert failed in autograd_export_json");
-            fclose(f);
+            cml_atomic_commit(f, path, false);
             map_free(&idmap);
             map_free(&reachable);
             return -4;
@@ -838,8 +836,7 @@ int autograd_export_json(Tensor* root, const char* path) {
 
     fputs("\n}\n", f);
 
-    fclose(f);
     map_free(&idmap);
     map_free(&reachable);
-    return 0;
+    return cml_atomic_commit(f, path, true) == 0 ? 0 : -3;
 }

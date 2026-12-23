@@ -6,6 +6,7 @@
 #include "nn/layers/conv2d.h"
 #include "nn/layers/pooling.h"
 #include "core/logging.h"
+#include "core/serialization.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -174,7 +175,7 @@ int model_architecture_export_json(const ModelArchitecture* arch, const char* pa
     if (!arch || !path)
         return -1;
 
-    FILE* f = fopen(path, "wb");
+    FILE* f = cml_atomic_open(path);
     if (!f) {
         LOG_ERROR("Failed to open file for writing: %s", path);
         return -1;
@@ -222,8 +223,7 @@ int model_architecture_export_json(const ModelArchitecture* arch, const char* pa
     fprintf(f, "  \"trainable_params\": %d\n", arch->trainable_params);
     fputs("}\n", f);
 
-    fclose(f);
-    return 0;
+    return cml_atomic_commit(f, path, true);
 }
 
 /**
