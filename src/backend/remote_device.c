@@ -16,11 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef __linux__
 #include <dlfcn.h>
 #include "alloc/cml_allocator.h"
-#define CML_HAS_DLFCN 1
-#endif
 
 typedef struct {
     uint32_t opcode;
@@ -585,7 +582,6 @@ static void handle_client(int client_fd) {
             break;
         }
         case CML_REMOTE_OP_EXECUTE: {
-#ifdef CML_HAS_DLFCN
             if (psize < 8) {
                 LOG_ERROR("remote_server: execute payload too small (%u bytes)", psize);
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);
@@ -731,10 +727,6 @@ static void handle_client(int client_fd) {
 
             LOG_INFO("remote_server: kernel executed successfully (%u bufs)", num_buf2);
             send_resp(client_fd, CML_REMOTE_STATUS_OK, NULL, 0);
-#else
-            LOG_INFO("remote_server: execute request (no-op: dlfcn unavailable)");
-            send_resp(client_fd, CML_REMOTE_STATUS_OK, NULL, 0);
-#endif
             break;
         }
         default:
