@@ -12,6 +12,7 @@
 #include "core/logging.h"
 #include "core/error_stack.h"
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "alloc/cml_allocator.h"
@@ -1240,6 +1241,32 @@ static void vjp_prod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
         gm_accum(m, a, ad_where(uop_cmpne(zeros, is_zero), zero, uop_mul(gb, uop_div(prod, safe))));
 }
 
+/** @brief d(mean): the gradient spread evenly over the averaged elements. */
+static void vjp_mean(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    Tensor* gb = ad_reduced_to_input(nd, g, a);
+    if (gb && a->numel > 0)
+        gm_accum(m, a, uop_mul(gb, ad_k(a, (float)nd->output->numel / (float)a->numel)));
+}
+
+/** @brief d(var) = 2(x - mean)/n; d(std) = (x - mean)/(n std), 0 where std is 0 (population). */
+static void vjp_spread(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)b;
+    if (a->numel == 0)
+        return;
+    bool std  = nd->type == UOP_STD;
+    float n   = (float)a->numel / (float)nd->output->numel;
+    Tensor* w = uop_mul(g, ad_k(g, (std ? 1.0f : 2.0f) / n));
+    if (std) {
+        Tensor* flat = uop_cmpeq(nd->output, ad_k(nd->output, 0.0f));
+        w            = uop_div(w, ad_where(flat, ad_k(nd->output, INFINITY), nd->output));
+    }
+    w         = ad_reduced_to_input(nd, w, a);
+    Tensor* c = ad_reduced_to_input(nd, uop_mean(a, (ReduceParams*)nd->params), a);
+    if (w && c)
+        gm_accum(m, a, uop_mul(w, uop_sub(a, c)));
+}
+
 /** @brief d(logsumexp): softmax(x) = e^(x - out). */
 static void vjp_logsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
@@ -1536,6 +1563,9 @@ static void grad_pm_build_once(void) {
     grad_rule_register(UOP_SLICE, vjp_slice);
     grad_rule_register(UOP_PROD, vjp_prod);
     grad_rule_register(UOP_LOGSUMEXP, vjp_logsumexp);
+    grad_rule_register(UOP_MEAN, vjp_mean);
+    grad_rule_register(UOP_VAR, vjp_spread);
+    grad_rule_register(UOP_STD, vjp_spread);
     grad_rule_register(UOP_SCATTER, vjp_scatter);
     grad_rule_register(UOP_SORT, vjp_sort);
     grad_rule_register(UOP_TOPK, vjp_topk);
