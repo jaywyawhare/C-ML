@@ -332,9 +332,6 @@ static inline size_t cml_bcast_index(const Tensor* inp, const Tensor* out, size_
 
 size_t cml_nonzero_nd(const Tensor* inp, void* out, DType odt, size_t out_numel);
 
-void cml_lane_order(const void* src, DType dt, size_t base, size_t inner, size_t cnt, size_t k,
-                    bool desc, size_t* ord);
-
 /**
  * Map flat output index i of a strided slice to its source offset in in; false if out of bounds.
  * @param in (const Tensor*)

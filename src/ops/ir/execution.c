@@ -1210,26 +1210,8 @@ static double reduce_fsum_at(const void* in, DType dt, size_t start, size_t coun
  */
 static int64_t reduce_isum_at(const void* in, DType dt, size_t start, size_t count, size_t inner) {
     int64_t s = 0;
-    for (size_t r = 0; r < count; r++) {
-        size_t k = start + r * inner;
-        switch (dt) {
-        case DTYPE_INT64:
-            s += ((const int64_t*)in)[k];
-            break;
-        case DTYPE_INT32:
-            s += ((const int32_t*)in)[k];
-            break;
-        case DTYPE_INT16:
-            s += ((const int16_t*)in)[k];
-            break;
-        case DTYPE_INT8:
-            s += ((const int8_t*)in)[k];
-            break;
-        default:
-            s += ((const uint8_t*)in)[k];
-            break;
-        }
-    }
+    for (size_t r = 0; r < count; r++)
+        s += cml_load_i64(in, start + r * inner, dt);
     return s;
 }
 
@@ -1332,7 +1314,17 @@ static int cpu_reduce_generic(struct IRNode* node, const void* in, void* outp, D
         CML_REDUCE_T(int8_t);
         return 0;
     case DTYPE_UINT8:
+    case DTYPE_BOOL:
         CML_REDUCE_T(uint8_t);
+        return 0;
+    case DTYPE_UINT16:
+        CML_REDUCE_T(uint16_t);
+        return 0;
+    case DTYPE_UINT32:
+        CML_REDUCE_T(uint32_t);
+        return 0;
+    case DTYPE_UINT64:
+        CML_REDUCE_T(uint64_t);
         return 0;
     default:
         return -1;
@@ -2221,61 +2213,6 @@ static void cum_axis_f32(const float* in, const Tensor* inp, int dim, float* out
 }
 
 /**
- * Stable per-axis sort over (outer, count, inner), producing sorted values or the permutation.
- * @param in (const float*)
- * @param inp (const Tensor*)
- * @param dim (int)
- * @param descending (bool)
- * @param out (float*)
- * @param want_indices (bool)
- * @return (int)
- */
-static int sort_axis_f32(const float* in, const Tensor* inp, int dim, bool descending, float* out,
-                         bool want_indices) {
-    if (dim < 0)
-        dim += inp->ndim;
-    if (dim < 0 || dim >= inp->ndim)
-        return -1;
-    size_t outer = 1, inner = 1, count = (size_t)inp->shape[dim];
-    for (int i = 0; i < dim; i++)
-        outer *= (size_t)inp->shape[i];
-    for (int i = dim + 1; i < inp->ndim; i++)
-        inner *= (size_t)inp->shape[i];
-    if (count == 0)
-        return 0;
-
-    size_t* idx = (size_t*)cml_malloc(count * sizeof(size_t));
-    if (!idx)
-        return -1;
-
-    for (size_t o = 0; o < outer; o++) {
-        for (size_t m = 0; m < inner; m++) {
-            size_t base = o * count * inner + m;
-            for (size_t j = 0; j < count; j++)
-                idx[j] = j;
-            for (size_t x = 1; x < count; x++) {
-                size_t cur = idx[x];
-                float cv   = in[base + cur * inner];
-                size_t y   = x;
-                while (y > 0) {
-                    float pv   = in[base + idx[y - 1] * inner];
-                    int before = descending ? (cv > pv) : (cv < pv);
-                    if (!before)
-                        break;
-                    idx[y] = idx[y - 1];
-                    y--;
-                }
-                idx[y] = cur;
-            }
-            for (size_t j = 0; j < count; j++)
-                out[base + j * inner] = want_indices ? (float)idx[j] : in[base + idx[j] * inner];
-        }
-    }
-    cml_free(idx);
-    return 0;
-}
-
-/**
  * f32 circular shift of elements along one axis by `shift`.
  * @param in (const float*)
  * @param inp (const Tensor*)
@@ -2986,7 +2923,12 @@ int cpu_execute_node(struct IRNode* node) {
         case UOP_SUM:
             ident = 0.0;
             break;
+        case UOP_MATMUL:
+            ident = 0.0;
+            break;
         case UOP_MEAN:
+        case UOP_VAR:
+        case UOP_STD:
             ident = NAN;
             break;
         case UOP_PROD:
@@ -3014,6 +2956,9 @@ int cpu_execute_node(struct IRNode* node) {
         }
         for (size_t i = 0; i < out->numel; i++)
             cml_store_f64(out->data, i, out->dtype, ident);
+        if (node->type == UOP_MATMUL && node->params && out->dtype == DTYPE_FLOAT32 &&
+            cml_apply_matmul_epilogue(node, out_data, out->numel) != 0)
+            return -1;
         node->is_executed = true;
         out->is_executed  = true;
         return 0;
@@ -3672,115 +3617,13 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
     }
 
     case UOP_PAD: {
-        if (!in1_data || !node->params)
+        if ((!in1_data && in1_numel > 0) || !node->params)
             return -1;
         {
             PadParams* pp = (PadParams*)node->params;
             if (pad_nd_f32(in1_data, node->inputs[0], out, pp->pad_widths, pp->mode, pp->value,
                            out_data) != 0)
                 return -1;
-        }
-        break;
-    }
-
-    case UOP_SORT: {
-        if (!in1_data)
-            return -1;
-        {
-            SortParams* sp = (SortParams*)node->params;
-            int dim        = sp ? sp->dim : (node->inputs[0]->ndim - 1);
-            bool desc      = sp ? sp->descending : false;
-            if (sort_axis_f32(in1_data, node->inputs[0], dim, desc, out_data, false) != 0)
-                return -1;
-        }
-        break;
-    }
-
-    case UOP_ARGSORT: {
-        if (!in1_data)
-            return -1;
-        {
-            SortParams* sp = (SortParams*)node->params;
-            int dim        = sp ? sp->dim : (node->inputs[0]->ndim - 1);
-            bool desc      = sp ? sp->descending : false;
-            if (sort_axis_f32(in1_data, node->inputs[0], dim, desc, out_data, true) != 0)
-                return -1;
-        }
-        break;
-    }
-
-    case UOP_TOPK: {
-        if (!in1_data)
-            return -1;
-        TopkParams* tp = (TopkParams*)node->params;
-        Tensor* inp    = node->inputs[0];
-        int k          = tp ? tp->k : 1;
-        bool largest   = tp ? tp->largest : true;
-        (void)inp;
-
-        if (node->inputs[0]->ndim == 1) {
-            int n      = node->inputs[0]->shape[0];
-            float* tmp = cml_malloc((size_t)n * sizeof(float));
-            if (!tmp)
-                return -1;
-            memcpy(tmp, in1_data, (size_t)n * sizeof(float));
-            for (int i = 0; i < k && i < n; i++) {
-                int best = i;
-                for (int j = i + 1; j < n; j++) {
-                    if (largest ? tmp[j] > tmp[best] : tmp[j] < tmp[best])
-                        best = j;
-                }
-                float t     = tmp[i];
-                tmp[i]      = tmp[best];
-                tmp[best]   = t;
-                out_data[i] = tmp[i];
-            }
-            cml_free(tmp);
-        } else {
-            int dim = tp ? tp->dim : inp->ndim - 1;
-            if (dim < 0)
-                dim += inp->ndim;
-            if (dim < 0 || dim >= inp->ndim)
-                return -1;
-
-            size_t outer = 1, inner = 1;
-            for (int d = 0; d < dim; d++)
-                outer *= (size_t)inp->shape[d];
-            for (int d = dim + 1; d < inp->ndim; d++)
-                inner *= (size_t)inp->shape[d];
-            int count = inp->shape[dim];
-            if (k > count)
-                k = count;
-
-            float* lane = (float*)cml_malloc((size_t)count * sizeof(float));
-            int* ord    = (int*)cml_malloc((size_t)count * sizeof(int));
-            if (!lane || !ord) {
-                cml_free(lane);
-                cml_free(ord);
-                return -1;
-            }
-
-            for (size_t o = 0; o < outer; o++) {
-                for (size_t i = 0; i < inner; i++) {
-                    for (int j = 0; j < count; j++) {
-                        lane[j] = in1_data[(o * (size_t)count + (size_t)j) * inner + i];
-                        ord[j]  = j;
-                    }
-                    for (int t = 0; t < k; t++) {
-                        int best = t;
-                        for (int j = t + 1; j < count; j++)
-                            if (largest ? lane[ord[j]] > lane[ord[best]]
-                                        : lane[ord[j]] < lane[ord[best]])
-                                best = j;
-                        int sw                                            = ord[t];
-                        ord[t]                                            = ord[best];
-                        ord[best]                                         = sw;
-                        out_data[(o * (size_t)k + (size_t)t) * inner + i] = lane[ord[t]];
-                    }
-                }
-            }
-            cml_free(lane);
-            cml_free(ord);
         }
         break;
     }

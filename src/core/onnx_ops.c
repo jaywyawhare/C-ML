@@ -1,6 +1,7 @@
 #include "core/onnx.h"
 #include "core/logging.h"
 #include "ops/uops.h"
+#include "tensor/dtype_access.h"
 #include "tensor/tensor.h"
 #include "tensor/tensor_views.h"
 #include <limits.h>
@@ -353,13 +354,18 @@ static Tensor* op_mul(const CMLONNXNode* n, TensorMap* m) {
 }
 
 /**
- * ONNX Div: elementwise quotient of inputs 0 and 1.
+ * ONNX Div: elementwise quotient of inputs 0 and 1, truncated toward zero for integers.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
  * @return (Tensor*)
  */
 static Tensor* op_div(const CMLONNXNode* n, TensorMap* m) {
-    return uop_div(inp(n, m, 0), inp(n, m, 1));
+    Tensor *a = inp(n, m, 0), *b = inp(n, m, 1);
+    Tensor* q = uop_div(a, b);
+    if (!q || !cml_dtype_is_int(a->dtype) || !cml_dtype_is_int(b->dtype))
+        return q;
+    Tensor* rest = uop_mod(a, b);
+    return rest ? uop_idiv(uop_sub(a, rest), b) : NULL;
 }
 
 /**
@@ -2135,7 +2141,9 @@ static Tensor* op_reduce_sum(const CMLONNXNode* n, TensorMap* m) {
  * @return (Tensor*)
  */
 static Tensor* op_reduce_mean(const CMLONNXNode* n, TensorMap* m) {
-    return run_reduction(n, m, uop_mean);
+    Tensor* x   = inp(n, m, 0);
+    Tensor* out = run_reduction(n, m, uop_mean);
+    return out && out->dtype != x->dtype ? uop_cast(out, x->dtype) : out;
 }
 
 /**

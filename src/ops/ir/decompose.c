@@ -3060,6 +3060,16 @@ static bool lower_guard_f32_class(const struct IRNode* node) {
 }
 
 /**
+ * @brief lower_guard_f32_class for a reduction that is NaN, not 0, over no elements.
+ * @param node const struct IRNode*
+ * @return bool
+ */
+static bool lower_guard_f32_nonempty(const struct IRNode* node) {
+    return lower_guard_f32_class(node) && node->inputs && node->inputs[0] &&
+           node->inputs[0]->numel > 0;
+}
+
+/**
  * @brief Allow a rule only on float nodes that need no gradient.
  * @param node const struct IRNode*
  * @return bool
@@ -3141,8 +3151,8 @@ static void lower_pm_build_once(void) {
     g_lower_rules[g_lower_by_op[UOP_SIGMOID]].guard    = lower_guard_float_no_grad;
     g_lower_rules[g_lower_by_op[UOP_AVGPOOL2D]].guard  = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_MEAN]].guard       = lower_guard_f32_class;
-    g_lower_rules[g_lower_by_op[UOP_VAR]].guard        = lower_guard_f32_class;
-    g_lower_rules[g_lower_by_op[UOP_STD]].guard        = lower_guard_f32_class;
+    g_lower_rules[g_lower_by_op[UOP_VAR]].guard        = lower_guard_f32_nonempty;
+    g_lower_rules[g_lower_by_op[UOP_STD]].guard        = lower_guard_f32_nonempty;
     g_lower_rules[g_lower_by_op[UOP_IDIV]].guard       = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_MOD]].guard        = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_MIN_REDUCE]].guard = lower_guard_float;

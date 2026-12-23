@@ -142,6 +142,9 @@ bool cml_exec_needs_typed(struct IRNode* node, Tensor* out) {
         return false;
     if (handles_own_dtype(node->type))
         return false;
+    if (node->type == UOP_CAST || node->type == UOP_SORT || node->type == UOP_ARGSORT ||
+        node->type == UOP_TOPK)
+        return true;
     for (int i = 0; i < node->num_inputs && node->inputs; i++) {
         Tensor* t = node->inputs[i];
         if (t && t->data && t->dtype != DTYPE_FLOAT32)
@@ -1294,7 +1297,8 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
 
     case UOP_PAD: {
         PadParams* p = (PadParams*)node->params;
-        if (!ad || !p || a->ndim <= 0 || a->ndim > CML_MAX_NDIM || out->ndim != a->ndim)
+        if ((!ad && a->numel > 0) || !p || a->ndim <= 0 || a->ndim > CML_MAX_NDIM ||
+            out->ndim != a->ndim)
             return -1;
         pad_nd_typed(ad, a, out, od, p, esz);
         return 0;
@@ -1516,36 +1520,50 @@ static int exec_cumulative(struct IRNode* node, Tensor* out) {
     return 0;
 }
 
+typedef struct {
+    double f;
+    int64_t i;
+    size_t at;
+} SortKey;
+
 /**
- * Order one lane by selection sort (k passes for topk), first occurrence winning ties.
- * @param src (const void*)
- * @param dt (DType)
- * @param base (size_t)
- * @param inner (size_t)
- * @param cnt (size_t)
- * @param k (size_t)
+ * Strict ascending order of two sort keys, with NaN above every number.
+ * @param x (const SortKey*)
+ * @param y (const SortKey*)
+ * @return (bool)
+ */
+static bool key_less(const SortKey* x, const SortKey* y) {
+    if (y->f != y->f)
+        return x->f == x->f;
+    return x->f < y->f || (x->f == y->f && x->i < y->i);
+}
+
+/**
+ * Stable bottom-up merge sort.
+ * @param keys (SortKey*) sorted in place
+ * @param scratch (SortKey*) room for @p n keys
+ * @param n (size_t)
  * @param desc (bool)
- * @param ord (size_t*)
  * @return (void)
  */
-void cml_lane_order(const void* src, DType dt, size_t base, size_t inner, size_t cnt, size_t k,
-                    bool desc, size_t* ord) {
-    for (size_t j = 0; j < cnt; j++)
-        ord[j] = j;
-    for (size_t i = 0; i < k && i < cnt; i++) {
-        size_t best = i;
-        double bv   = cml_load_f64(src, base + ord[i] * inner, dt);
-        for (size_t j = i + 1; j < cnt; j++) {
-            double v = cml_load_f64(src, base + ord[j] * inner, dt);
-            if (desc ? (v > bv) : (v < bv)) {
-                best = j;
-                bv   = v;
+static void sort_keys(SortKey* keys, SortKey* scratch, size_t n, bool desc) {
+    SortKey *from = keys, *to = scratch;
+    for (size_t width = 1; width < n; width *= 2) {
+        for (size_t lo = 0; lo < n; lo += 2 * width) {
+            size_t mid = lo + width < n ? lo + width : n, hi = mid + width < n ? mid + width : n;
+            size_t l = lo, r = mid;
+            for (size_t o = lo; o < hi; o++) {
+                bool right = l == mid || (r < hi && (desc ? key_less(&from[l], &from[r])
+                                                          : key_less(&from[r], &from[l])));
+                to[o]      = from[right ? r++ : l++];
             }
         }
-        size_t sw = ord[i];
-        ord[i]    = ord[best];
-        ord[best] = sw;
+        SortKey* swap = from;
+        from          = to;
+        to            = swap;
     }
+    if (from != keys)
+        memcpy(keys, from, n * sizeof(*keys));
 }
 
 /**
@@ -1585,26 +1603,33 @@ static int exec_order(struct IRNode* node, Tensor* out) {
     cml_lanes_of(a, dim, &outer, &cnt, &inner);
     if (k > cnt)
         k = cnt;
-    size_t* ord = (size_t*)cml_malloc(cnt * sizeof(size_t));
-    if (!ord)
+    if (cnt == 0)
+        return 0;
+    SortKey* keys = cml_malloc(2 * cnt * sizeof(SortKey));
+    if (!keys)
         return -1;
-
+    bool is_float = cml_dtype_is_float(a->dtype);
     for (size_t o = 0; o < outer; o++)
         for (size_t m = 0; m < inner; m++) {
             size_t base = o * cnt * inner + m;
-            cml_lane_order(a->data, a->dtype, base, inner, cnt, k, desc, ord);
+            for (size_t j = 0; j < cnt; j++) {
+                size_t at = base + j * inner;
+                int64_t v = is_float ? 0 : cml_load_i64(a->data, at, a->dtype);
+                keys[j]   = (SortKey){.f  = is_float ? cml_load_f64(a->data, at, a->dtype) : 0.0,
+                                      .i  = a->dtype == DTYPE_UINT64 ? v ^ INT64_MIN : v,
+                                      .at = j};
+            }
+            sort_keys(keys, keys + cnt, cnt, desc);
             for (size_t i = 0; i < k; i++) {
                 size_t oi = (o * k + i) * inner + m;
-                if (oi >= out->numel)
-                    continue;
                 if (want_idx)
-                    cml_store_f64(out->data, oi, out->dtype, (double)ord[i]);
+                    cml_store_f64(out->data, oi, out->dtype, (double)keys[i].at);
                 else
-                    cml_store_f64(out->data, oi, out->dtype,
-                                  cml_load_f64(a->data, base + ord[i] * inner, a->dtype));
+                    ELEM_COPY(out->data, oi, a->data, base + keys[i].at * inner,
+                              cml_dtype_size(a->dtype));
             }
         }
-    cml_free(ord);
+    cml_free(keys);
     return 0;
 }
 
@@ -2190,19 +2215,22 @@ static bool writes_may_clobber_reads(struct IRNode* node) {
 }
 
 /**
- * Detach a view output (SLICE/EXPAND) onto its own contiguous buffer so the kernel never writes
- * through the view into the storage it aliases.
+ * Give a view output (SLICE/EXPAND) a dense row-major layout, moving it off storage it shares so
+ * the kernel never writes through the view.
  * @param out (Tensor*)
+ * @param shared (bool) whether out->data belongs to another tensor
  * @return (int)
  */
-static int typed_unview_output(Tensor* out) {
-    void* nb = cml_buffer_cache_alloc(out->numel * cml_dtype_size(out->dtype));
-    if (!nb)
-        return -1;
-    out->data              = nb;
-    out->owns_data         = true;
-    out->from_buffer_cache = true;
-    out->storage_offset    = 0;
+static int typed_unview_output(Tensor* out, bool shared) {
+    if (shared) {
+        void* nb = cml_buffer_cache_alloc(out->numel * cml_dtype_size(out->dtype));
+        if (!nb)
+            return -1;
+        out->data              = nb;
+        out->owns_data         = true;
+        out->from_buffer_cache = true;
+    }
+    out->storage_offset = 0;
     if (out->strides) {
         size_t st = 1;
         for (int d = out->ndim - 1; d >= 0; d--) {
@@ -2230,8 +2258,8 @@ int cml_exec_typed(struct IRNode* node, Tensor* out) {
         if (node->inputs[i] && node->inputs[i]->data == out->data)
             aliases = true;
 
-    if ((node->type == UOP_SLICE || node->type == UOP_EXPAND) && (aliases || !out->owns_data)) {
-        if (typed_unview_output(out) != 0)
+    if (node->type == UOP_SLICE || node->type == UOP_EXPAND) {
+        if (typed_unview_output(out, aliases || !out->owns_data) != 0)
             return -1;
         aliases = false;
     }

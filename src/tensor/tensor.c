@@ -232,7 +232,7 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
         struct IRNode* m = t->ir_node;
         if (m && m->exec_failed)
             ret = -1;
-        else if (ret != 0 && m && m->is_executed && t->data)
+        else if (ret != 0 && m && m->is_executed && (t->data || t->numel == 0))
             ret = 0;
         *rc = ret;
         if (ret == 0) {
@@ -1007,7 +1007,7 @@ int tensor_ensure_executed(Tensor* t) {
     void* data = tensor_data_ptr_rc(t, &rc);
     if (rc != 0)
         return rc;
-    return data ? 0 : -1;
+    return data || t->numel == 0 ? 0 : -1;
 }
 
 /**
@@ -1373,7 +1373,7 @@ Tensor* tensor_clone(Tensor* t) {
         return NULL;
 
     tensor_ensure_executed(t);
-    if (!t->data)
+    if (!t->data && t->numel > 0)
         return NULL;
 
     Tensor* clone = tensor_create(t->dtype, t->device, t->ndim, t->shape, false);
@@ -1381,7 +1381,7 @@ Tensor* tensor_clone(Tensor* t) {
         return NULL;
 
     size_t esz = cml_dtype_size(t->dtype);
-    if (t->is_contiguous) {
+    if (t->is_contiguous && t->numel > 0) {
         memcpy(clone->data, (char*)t->data + t->storage_offset * esz, t->numel * esz);
     } else {
         for (size_t i = 0; i < t->numel; i++)

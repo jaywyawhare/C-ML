@@ -37,6 +37,13 @@ static Tensor* uop_binary_ex(Tensor* a, Tensor* b, UOpType type, bool has_grad,
                              BinaryResultDType result_dtype) {
     if (!a || !b)
         CML_ERR_NULL("NULL tensor input to uop_binary");
+    if (result_dtype == BINARY_DTYPE_PROMOTE && a->dtype != b->dtype) {
+        DType common = cml_promote_dtype(a->dtype, b->dtype);
+        a            = a->dtype == common ? a : uop_cast(a, common);
+        b            = b->dtype == common ? b : uop_cast(b, common);
+        if (!a || !b)
+            return NULL;
+    }
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
         CML_ERR_NULL("Failed to get or create IR context");
@@ -64,7 +71,7 @@ static Tensor* uop_binary_ex(Tensor* a, Tensor* b, UOpType type, bool has_grad,
 }
 
 /**
- * Default binary op: differentiable, with numpy-style dtype promotion.
+ * Default binary op: differentiable, with both operands cast to their numpy-style common dtype.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @param type (UOpType)
@@ -189,6 +196,60 @@ Tensor* cml_uop_finish_source_node(CMLGraph_t ir, const int* shape, int ndim, DT
 }
 
 /**
+ * Whether a unary op's result is generally fractional, so integers must be converted to float
+ * before it instead of truncating the answer.
+ * @param type (UOpType)
+ * @return (bool)
+ */
+static bool is_float_valued(UOpType type) {
+    switch (type) {
+    case UOP_EXP:
+    case UOP_EXP2:
+    case UOP_LOG:
+    case UOP_LOG2:
+    case UOP_LOG10:
+    case UOP_SQRT:
+    case UOP_RSQRT:
+    case UOP_SIN:
+    case UOP_COS:
+    case UOP_TAN:
+    case UOP_ASIN:
+    case UOP_ACOS:
+    case UOP_ATAN:
+    case UOP_SINH:
+    case UOP_COSH:
+    case UOP_TANH:
+    case UOP_ASINH:
+    case UOP_ACOSH:
+    case UOP_ATANH:
+    case UOP_ERF:
+    case UOP_ERFC:
+    case UOP_SIGMOID:
+    case UOP_LOGSIGMOID:
+    case UOP_SOFTPLUS:
+    case UOP_SOFTSIGN:
+    case UOP_ELU:
+    case UOP_SELU:
+    case UOP_MISH:
+    case UOP_SILU:
+    case UOP_HARDSWISH:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/**
+ * Convert an integer or bool tensor to float32; any other tensor is returned as is.
+ * @param a (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* as_float(Tensor* a) {
+    bool whole = a && (a->dtype == DTYPE_BOOL || cml_dtype_is_int(a->dtype));
+    return whole ? uop_cast(a, DTYPE_FLOAT32) : a;
+}
+
+/**
  * Build a param-less unary op whose output shape matches its input.
  * @param x (Tensor*)
  * @param type (UOpType)
@@ -196,6 +257,8 @@ Tensor* cml_uop_finish_source_node(CMLGraph_t ir, const int* shape, int ndim, DT
  * @return (Tensor*)
  */
 static Tensor* uop_unary_noparam(Tensor* x, UOpType type, bool differentiable) {
+    if (is_float_valued(type))
+        x = as_float(x);
     if (!x)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -294,12 +357,18 @@ Tensor* uop_sub(Tensor* a, Tensor* b) { return uop_binary(a, b, UOP_SUB); }
  */
 Tensor* uop_mul(Tensor* a, Tensor* b) { return uop_binary(a, b, UOP_MUL); }
 /**
- * Lazy element-wise divide (broadcasting).
+ * Lazy element-wise true division (broadcasting); two integer operands divide as float32.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_div(Tensor* a, Tensor* b) { return uop_binary(a, b, UOP_DIV); }
+Tensor* uop_div(Tensor* a, Tensor* b) {
+    if (a && b && !cml_dtype_is_float(cml_promote_dtype(a->dtype, b->dtype))) {
+        a = as_float(a);
+        b = as_float(b);
+    }
+    return uop_binary(a, b, UOP_DIV);
+}
 
 /**
  * Lazy element-wise maximum (broadcasting).
@@ -320,63 +389,29 @@ Tensor* uop_cmplt(Tensor* a, Tensor* b) {
 }
 
 /**
- * Build a lazy unary UOP node whose output shape and grad flag mirror input `a`.
- * @param a (Tensor*)
- * @param type (UOpType)
- * @return (Tensor*)
- */
-static Tensor* uop_unary(Tensor* a, UOpType type) {
-    if (!a)
-        CML_ERR_NULL("NULL tensor input to unary uop");
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        CML_ERR_NULL("Failed to get or create IR context");
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, type, inputs, 1, NULL) != 0)
-        CML_ERR_NULL("Failed to add IR uop");
-    struct IRNode* node = cml_ir_get_tail(ir);
-    const int* a_shape  = NULL;
-    int a_ndim          = 0;
-    if (a->ir_node && a->ir_node->output_shape && a->ir_node->output_ndim > 0) {
-        a_shape = a->ir_node->output_shape;
-        a_ndim  = a->ir_node->output_ndim;
-    } else if (a->shape && a->ndim > 0) {
-        a_shape = a->shape;
-        a_ndim  = a->ndim;
-    }
-    cml_ir_set_output_shape(
-        node, (a_shape && a_ndim > 0) ? tensor_shape_copy((int*)a_shape, a_ndim) : NULL, a_ndim);
-    if (a->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-    return tensor_from_ir_node(node, ir);
-}
-
-/**
  * Lazy element-wise negation.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_neg(Tensor* a) { return uop_unary(a, UOP_NEG); }
+Tensor* uop_neg(Tensor* a) { return uop_unary_noparam(a, UOP_NEG, true); }
 /**
  * Lazy element-wise exp.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_exp(Tensor* a) { return uop_unary(a, UOP_EXP); }
+Tensor* uop_exp(Tensor* a) { return uop_unary_noparam(a, UOP_EXP, true); }
 /**
  * Lazy element-wise natural log.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_log(Tensor* a) { return uop_unary(a, UOP_LOG); }
+Tensor* uop_log(Tensor* a) { return uop_unary_noparam(a, UOP_LOG, true); }
 /**
  * Lazy element-wise square root.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_sqrt(Tensor* a) { return uop_unary(a, UOP_SQRT); }
+Tensor* uop_sqrt(Tensor* a) { return uop_unary_noparam(a, UOP_SQRT, true); }
 
 /**
  * Lazy reciprocal, built as 1 / a via a filled-ones constant.
@@ -399,25 +434,25 @@ Tensor* uop_recip(Tensor* a) {
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_abs(Tensor* a) { return uop_unary(a, UOP_ABS); }
+Tensor* uop_abs(Tensor* a) { return uop_unary_noparam(a, UOP_ABS, true); }
 /**
  * Lazy element-wise sine.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_sin(Tensor* a) { return uop_unary(a, UOP_SIN); }
+Tensor* uop_sin(Tensor* a) { return uop_unary_noparam(a, UOP_SIN, true); }
 /**
  * Lazy element-wise cosine.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_cos(Tensor* a) { return uop_unary(a, UOP_COS); }
+Tensor* uop_cos(Tensor* a) { return uop_unary_noparam(a, UOP_COS, true); }
 /**
  * Lazy element-wise tangent.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_tan(Tensor* a) { return uop_unary(a, UOP_TAN); }
+Tensor* uop_tan(Tensor* a) { return uop_unary_noparam(a, UOP_TAN, true); }
 
 /**
  * Lazy element-wise power a**b (broadcasting).
@@ -454,6 +489,19 @@ static ReduceParams* clone_reduce_params(ReduceParams* params) {
 }
 
 /**
+ * Index-producing ops return indices in their input's dtype; cast a dtype too narrow to count
+ * past a few hundred or thousand elements (bool, 8/16-bit integers, half and 8-bit floats) up to
+ * a 32-bit one.
+ * @param a (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* widen_for_index(Tensor* a) {
+    if (!a || cml_dtype_size(a->dtype) >= 4)
+        return a;
+    return uop_cast(a, cml_dtype_is_float(a->dtype) ? DTYPE_FLOAT32 : DTYPE_INT32);
+}
+
+/**
  * `differentiable` is false for the index/predicate reductions (argmax, any,
  * ...) whose output carries no gradient.
  * @param a (Tensor*)
@@ -467,8 +515,8 @@ static Tensor* uop_reduce_ex(Tensor* a, ReduceParams* params, UOpType type, bool
         return NULL;
     if (a->dtype == DTYPE_BOOL && (type == UOP_SUM || type == UOP_PROD))
         a = uop_cast(a, DTYPE_INT64);
-    else if (a->dtype == DTYPE_BOOL && (type == UOP_MEAN || type == UOP_VAR || type == UOP_STD))
-        a = uop_cast(a, DTYPE_FLOAT32);
+    else if (type == UOP_MEAN || type == UOP_VAR || type == UOP_STD || type == UOP_LOGSUMEXP)
+        a = as_float(a);
     if (!a)
         return NULL;
 
@@ -2143,6 +2191,8 @@ Tensor* uop_softmax(Tensor* x, int dim) {
     int d    = resolve_axis(dim, ndim);
     if (d < 0)
         return NULL;
+    if (x->numel == 0)
+        return uop_exp(x);
     if (d == ndim - 1)
         return uop_softmax_lastdim(x);
 
@@ -2269,7 +2319,7 @@ Tensor* uop_prod(Tensor* a, ReduceParams* params) { return uop_reduce(a, params,
  * @return (Tensor*)
  */
 Tensor* uop_argmax(Tensor* a, ReduceParams* params) {
-    return uop_reduce_ex(a, params, UOP_ARGMAX, false);
+    return uop_reduce_ex(widen_for_index(a), params, UOP_ARGMAX, false);
 }
 
 /**
@@ -2279,7 +2329,7 @@ Tensor* uop_argmax(Tensor* a, ReduceParams* params) {
  * @return (Tensor*)
  */
 Tensor* uop_argmin(Tensor* a, ReduceParams* params) {
-    return uop_reduce_ex(a, params, UOP_ARGMIN, false);
+    return uop_reduce_ex(widen_for_index(a), params, UOP_ARGMIN, false);
 }
 
 /**
@@ -2482,6 +2532,7 @@ Tensor* uop_sort(Tensor* a, int dim, bool descending) {
  * @return (Tensor*)
  */
 Tensor* uop_argsort(Tensor* a, int dim, bool descending) {
+    a = widen_for_index(a);
     if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -2784,16 +2835,20 @@ DEFINE_NOGRAD_UNARY_UOP(uop_logical_not, UOP_LOGICAL_NOT)
         return uop_binary_ex(a, b, uop_type, has_grad, BINARY_DTYPE_INFERRED);                     \
     }
 
+#define DEFINE_PROMOTED_BINARY_UOP(name, uop_type, has_grad)                                       \
+    Tensor* name(Tensor* a, Tensor* b) {                                                           \
+        return uop_binary_ex(a, b, uop_type, has_grad, BINARY_DTYPE_PROMOTE);                      \
+    }
+
 #define DEFINE_BOOL_CMP_UOP(name, uop_type)                                                        \
     Tensor* name(Tensor* a, Tensor* b) {                                                           \
         return uop_binary_ex(a, b, uop_type, false, BINARY_DTYPE_BOOL);                            \
     }
 
-DEFINE_BINARY_UOP(uop_idiv, UOP_IDIV, false)
-DEFINE_BINARY_UOP(uop_mod, UOP_MOD, true)
-DEFINE_BINARY_UOP(uop_minimum, UOP_MINIMUM, true)
-DEFINE_BINARY_UOP(uop_copysign, UOP_COPYSIGN, true)
-DEFINE_BINARY_UOP(uop_logaddexp, UOP_LOGADDEXP, true)
+DEFINE_PROMOTED_BINARY_UOP(uop_idiv, UOP_IDIV, false)
+DEFINE_PROMOTED_BINARY_UOP(uop_mod, UOP_MOD, true)
+DEFINE_PROMOTED_BINARY_UOP(uop_minimum, UOP_MINIMUM, true)
+DEFINE_PROMOTED_BINARY_UOP(uop_copysign, UOP_COPYSIGN, true)
 DEFINE_BINARY_UOP(uop_lshift, UOP_LSHIFT, false)
 DEFINE_BINARY_UOP(uop_rshift, UOP_RSHIFT, false)
 DEFINE_BINARY_UOP(uop_logical_and, UOP_LOGICAL_AND, false)
@@ -2806,6 +2861,18 @@ DEFINE_BOOL_CMP_UOP(uop_cmpgt, UOP_CMPGT)
 DEFINE_BOOL_CMP_UOP(uop_cmpge, UOP_CMPGE)
 
 #undef DEFINE_BINARY_UOP
+#undef DEFINE_PROMOTED_BINARY_UOP
+
+/**
+ * Lazy element-wise log(exp(a) + exp(b)) (broadcasting); integers convert to float32.
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* uop_logaddexp(Tensor* a, Tensor* b) {
+    return uop_binary(as_float(a), as_float(b), UOP_LOGADDEXP);
+}
+
 #undef DEFINE_BOOL_CMP_UOP
 
 /**
@@ -3334,17 +3401,7 @@ Tensor* uop_one_hot(Tensor* a, int num_classes) {
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_erfc(Tensor* a) {
-    if (!a)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_ERFC, inputs, 1, NULL) != 0)
-        return NULL;
-    return finish_samesize_unary(ir, a);
-}
+Tensor* uop_erfc(Tensor* a) { return uop_unary_noparam(a, UOP_ERFC, true); }
 
 /**
  * Lazy elementwise conversion of a to dtype; differentiable only between float dtypes.
@@ -3719,19 +3776,7 @@ Tensor* uop_softsign(Tensor* x) { return uop_unary_noparam(x, UOP_SOFTSIGN, true
  * @param x (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_logsigmoid(Tensor* x) {
-    if (!x)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[] = {x};
-    if (cml_ir_add_uop(ir, UOP_LOGSIGMOID, inputs, 1, NULL) != 0)
-        return NULL;
-
-    return finish_samesize_unary(ir, x);
-}
+Tensor* uop_logsigmoid(Tensor* x) { return uop_unary_noparam(x, UOP_LOGSIGMOID, true); }
 
 /**
  * Lazy im2col over the last axis: slide a `kernel_size` window by `stride`, adding a
@@ -4028,6 +4073,7 @@ void uop_std_mean(Tensor* a, ReduceParams* params, Tensor** out_std, Tensor** ou
  * @return (Tensor*)
  */
 Tensor* uop_elu(Tensor* x, float alpha) {
+    x = as_float(x);
     if (!x)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
