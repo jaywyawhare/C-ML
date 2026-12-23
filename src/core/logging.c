@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "core/logging.h"
 #include "core/error_stack.h"
 #include "core/cml_flags.h"
