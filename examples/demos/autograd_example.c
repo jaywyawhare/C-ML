@@ -2,24 +2,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+static Tensor* scalar(float value) {
+    int shape[]         = {1};
+    TensorConfig config = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* t = tensor_ones(shape, 1, &config);
+    tensor_set_float(t, 0, value);
+    return t;
+}
+
 static void example_simple_gradients(void) {
     printf("\nExample 1: Simple Gradients\n");
     printf("Computing gradients for: z = x^2 + y^2\n\n");
 
-    int shape[]         = {1};
-    TensorConfig config = (TensorConfig){
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* x = tensor_ones(shape, 1, &config);
-    Tensor* y = tensor_ones(shape, 1, &config);
-
-    tensor_set_float(x, 0, 3.0f);
-    tensor_set_float(y, 0, 4.0f);
+    Tensor* x = scalar(3.0f);
+    Tensor* y = scalar(4.0f);
 
     x->requires_grad = true;
     y->requires_grad = true;
 
-    Tensor* exp = tensor_ones(shape, 1, &config);
-    tensor_set_float(exp, 0, 2.0f);
+    Tensor* exp = scalar(2.0f);
 
     Tensor* x_squared = tensor_pow(x, exp);
     Tensor* y_squared = tensor_pow(y, exp);
@@ -50,16 +52,9 @@ static void example_neural_network(void) {
     printf("\nExample 2: Neural Network\n");
     printf("Simple 1-layer network: y = sigmoid(w*x + b)\n\n");
 
-    int shape[]         = {1};
-    TensorConfig config = (TensorConfig){
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* w = tensor_ones(shape, 1, &config);
-    Tensor* b = tensor_ones(shape, 1, &config);
-    Tensor* x = tensor_ones(shape, 1, &config);
-
-    tensor_set_float(w, 0, 0.5f);
-    tensor_set_float(b, 0, 0.1f);
-    tensor_set_float(x, 0, 2.0f);
+    Tensor* w = scalar(0.5f);
+    Tensor* b = scalar(0.1f);
+    Tensor* x = scalar(2.0f);
 
     w->requires_grad = true;
     b->requires_grad = true;
@@ -145,15 +140,10 @@ static void example_gradient_accumulation(void) {
     printf("\nExample 4: Gradient Accumulation\n");
     printf("Accumulating gradients from multiple losses\n\n");
 
-    int shape[]         = {1};
-    TensorConfig config = (TensorConfig){
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* x = tensor_ones(shape, 1, &config);
-    tensor_set_float(x, 0, 2.0f);
+    Tensor* x = scalar(2.0f);
     x->requires_grad = true;
 
-    Tensor* exp1 = tensor_ones(shape, 1, &config);
-    tensor_set_float(exp1, 0, 2.0f);
+    Tensor* exp1 = scalar(2.0f);
     Tensor* y1 = tensor_pow(x, exp1);
 
     printf("First computation: y1 = x^2\n");
@@ -163,8 +153,7 @@ static void example_gradient_accumulation(void) {
     tensor_backward(y1, NULL, false, false);
     printf("  Gradient after y1.backward(): %.2f\n", (double)tensor_get_float(x->grad, 0));
 
-    Tensor* exp2 = tensor_ones(shape, 1, &config);
-    tensor_set_float(exp2, 0, 3.0f);
+    Tensor* exp2 = scalar(3.0f);
     Tensor* y2 = tensor_pow(x, exp2);
 
     printf("\nSecond computation: y2 = x^3\n");
@@ -189,16 +178,11 @@ static void example_no_grad_mode(void) {
     printf("\nExample 5: No Gradient Mode\n");
     printf("Disabling gradient computation\n\n");
 
-    int shape[]         = {1};
-    TensorConfig config = (TensorConfig){
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* x = tensor_ones(shape, 1, &config);
-    tensor_set_float(x, 0, 3.0f);
+    Tensor* x = scalar(3.0f);
     x->requires_grad = true;
 
     printf("With gradients enabled:\n");
-    Tensor* exp1 = tensor_ones(shape, 1, &config);
-    tensor_set_float(exp1, 0, 2.0f);
+    Tensor* exp1 = scalar(2.0f);
     Tensor* y1 = tensor_pow(x, exp1);
     printf("  y = x^2 = %.2f\n", (double)tensor_get_float(y1, 0));
     printf("  ir_node: %s\n", y1->ir_node ? "exists" : "NULL");
@@ -206,8 +190,7 @@ static void example_no_grad_mode(void) {
     autograd_no_grad_enter();
 
     printf("\nWith gradients disabled (no_grad mode):\n");
-    Tensor* exp2 = tensor_ones(shape, 1, &config);
-    tensor_set_float(exp2, 0, 2.0f);
+    Tensor* exp2 = scalar(2.0f);
     Tensor* y2 = tensor_pow(x, exp2);
     printf("  y = x^2 = %.2f\n", (double)tensor_get_float(y2, 0));
     printf("  ir_node: %s\n", y2->ir_node ? "exists" : "NULL");

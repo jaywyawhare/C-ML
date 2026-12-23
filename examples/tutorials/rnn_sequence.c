@@ -5,6 +5,24 @@
 #define HIDDEN_SIZE 16
 #define SEQ_LEN     5
 
+/**
+ * Run the RNN over one window and predict the value that follows it.
+ * @param rnn (RNNCell*)
+ * @param fc (Linear*)
+ * @param window (float*) - SEQ_LEN values
+ * @return (Tensor*) shape [1, 1]
+ */
+static Tensor* predict_next(RNNCell* rnn, Linear* fc, float* window) {
+    int step_shape[] = {1, 1};
+    int h_shape[]    = {1, HIDDEN_SIZE};
+    Tensor* h = cml_zeros(h_shape, 2, NULL);
+    for (int t = 0; t < SEQ_LEN; t++) {
+        Tensor* x_t = cml_tensor(&window[t], step_shape, 2, NULL);
+        h = cml_detach(rnn_cell_forward(rnn, x_t, h));
+    }
+    return linear_forward((Module*)fc, h);
+}
+
 int main(void) {
     cml_init();
     printf("Example 07: RNN Sequence Processing (Airline)\n\n");
@@ -20,9 +38,7 @@ int main(void) {
 
     printf("Total timesteps: %d, Sequences: %d (window=%d)\n\n", total, n_seqs, SEQ_LEN);
 
-    int step_shape[] = {1, 1};
-    int h_shape[]    = {1, HIDDEN_SIZE};
-    int y_shape[]    = {1, 1};
+    int y_shape[] = {1, 1};
 
     RNNCell* rnn = cml_nn_rnn_cell(1, HIDDEN_SIZE, true, DTYPE_FLOAT32, DEVICE_CPU);
     Linear* fc = cml_nn_linear(HIDDEN_SIZE, 1, DTYPE_FLOAT32, DEVICE_CPU, true);
@@ -48,13 +64,7 @@ int main(void) {
     for (int epoch = 1; epoch <= 50; epoch++) {
         float total_loss = 0;
         for (int s = 0; s < train_seqs; s++) {
-            Tensor* h = cml_zeros(h_shape, 2, NULL);
-            for (int t = 0; t < SEQ_LEN; t++) {
-                Tensor* x_t = cml_tensor(&seqs[s + t], step_shape, 2, NULL);
-                Tensor* h_new = rnn_cell_forward(rnn, x_t, h);
-                h = cml_detach(h_new);
-            }
-            Tensor* out = linear_forward((Module*)fc, h);
+            Tensor* out = predict_next(rnn, fc, &seqs[s]);
             float target = seqs[s + SEQ_LEN];
             Tensor* y_t = cml_tensor(&target, y_shape, 2, NULL);
             Tensor* loss = cml_nn_mse_loss(out, y_t);
@@ -74,13 +84,7 @@ int main(void) {
     float test_mse = 0;
     int test_count = 0;
     for (int s = train_seqs; s < n_seqs && test_count < 10; s++, test_count++) {
-        Tensor* h = cml_zeros(h_shape, 2, NULL);
-        for (int t = 0; t < SEQ_LEN; t++) {
-            Tensor* x_t = cml_tensor(&seqs[s + t], step_shape, 2, NULL);
-            Tensor* h_new = rnn_cell_forward(rnn, x_t, h);
-            h = cml_detach(h_new);
-        }
-        Tensor* out = linear_forward((Module*)fc, h);
+        Tensor* out = predict_next(rnn, fc, &seqs[s]);
         float p = tensor_get_float(out, 0);
         float target = seqs[s + SEQ_LEN];
         float err = p - target;
