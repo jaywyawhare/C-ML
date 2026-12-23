@@ -33,7 +33,7 @@ def _params(layer):
 def test_layernorm_parity():
     d = 8
     ln = cnn.LayerNorm(d)
-    w, b = _params(ln)  # gamma, beta, shape (d,)
+    w, b = _params(ln)
     tln = torch.nn.LayerNorm(d)
     with torch.no_grad():
         tln.weight.copy_(torch.tensor(w.reshape(-1)))
@@ -55,7 +55,7 @@ def test_conv2d_parity():
     cin, cout, k = 3, 4, 3
     conv = cnn.Conv2d(cin, cout, k, stride=1, padding=1)
     p = _params(conv)
-    w = p[0]  # (cout, cin, k, k)
+    w = p[0]
     b = p[1] if len(p) > 1 else None
     tconv = torch.nn.Conv2d(cin, cout, k, stride=1, padding=1)
     with torch.no_grad():
@@ -103,7 +103,7 @@ def test_batchnorm2d_training_parity():
     bn.train()
     w, b = _params(bn)
     X = rs.randn(4, C, 6, 6).astype(np.float32)
-    W = rs.randn(4, C, 6, 6).astype(np.float32)  # shared loss weights
+    W = rs.randn(4, C, 6, 6).astype(np.float32)
 
     xc = cml.Tensor(X.copy()); xc.requires_grad_(True)
     oc = bn(xc)
@@ -127,7 +127,7 @@ def test_rnn_forward_parity():
     """RNN sequence forward vs torch (module_forward was a NULL stub before)."""
     I, H, N, S = 5, 7, 3, 4
     X = rs.randn(N, S, I).astype(np.float32)
-    m = cnn.RNN(I, H)  # batch_first=True
+    m = cnn.RNN(I, H)
     ps = _params(m)
     o = np.asarray(m(cml.Tensor(X.copy())).numpy()).reshape(N, S, H)
     tr = torch.nn.RNN(I, H, batch_first=True, nonlinearity="tanh")
@@ -177,7 +177,6 @@ def test_recurrent_grad_flows(ctor):
     assert any(p.tensor.grad is not None for p in m.parameters()), "no param grad"
 
 
-# ── shape ops ──────────────────────────────────────────────────────────────
 def test_unsqueeze_squeeze_parity():
     X = rs.randn(4, 5).astype(np.float32)
     for name, cf, tf in [
@@ -195,7 +194,7 @@ def test_unsqueeze_squeeze_parity():
 def test_pad_parity():
     X = rs.randn(3, 4).astype(np.float32)
     xc = cml.Tensor(X.copy()); xc.requires_grad_(True)
-    oc = xc.pad([1, 1, 2, 2]); oc.sum().backward()   # last-dim (1,1), then (2,2)
+    oc = xc.pad([1, 1, 2, 2]); oc.sum().backward()
     xt = torch.tensor(X, requires_grad=True)
     ot = torch.nn.functional.pad(xt, [1, 1, 2, 2]); ot.sum().backward()
     assert np.allclose(np.asarray(oc.numpy()).reshape(ot.shape), ot.detach().numpy(), atol=TOL), "pad fwd"

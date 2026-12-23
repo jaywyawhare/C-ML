@@ -15,7 +15,7 @@ from cml.core import Tensor
 
 
 def timeit(fn, iters):
-    fn()  # warmup (JIT / first-touch)
+    fn()
     t0 = time.perf_counter()
     for _ in range(iters):
         fn()
@@ -29,7 +29,7 @@ def bench_matmul(n, iters):
     flops = 2.0 * n * n * n
 
     np_t = timeit(lambda: a @ b, iters)
-    cml_t = timeit(lambda: (ta @ tb).numpy(), iters)  # .numpy() forces execution
+    cml_t = timeit(lambda: (ta @ tb).numpy(), iters)
     return np_t, cml_t, flops
 
 

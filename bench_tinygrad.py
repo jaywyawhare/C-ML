@@ -11,12 +11,11 @@ Tests:
 
 import time, os, sys
 import numpy as np
-os.environ["CC"] = "gcc"         # tinygrad CPU JIT uses clang by default; gcc is available
+os.environ["CC"] = "gcc"
 
 from tinygrad import Tensor
 from tinygrad import nn as tnn
 
-# ── helpers ──────────────────────────────────────────────────────────────────
 
 def now() -> float:
     return time.perf_counter()
@@ -25,9 +24,6 @@ def realize(*tensors):
     """Force execution of all tensors, then sync to GPU completion via numpy readback."""
     for t in tensors:
         t.realize()
-    # .numpy() forces GPU-side completion (clFinish equivalent).
-    # Without this, realize() returns after GPU submission, not completion,
-    # causing wildly overstated throughput for large kernels.
     for t in tensors:
         t.numpy()
 
@@ -40,20 +36,17 @@ def fused_gflops(N: int, elapsed: float, iters: int) -> float:
 def row(label: str, ms: float, gflops: float):
     print(f"  {label:<40s} {ms:8.3f} ms  {gflops:8.2f} GFLOPS")
 
-# ── 1. GEMM benchmark ─────────────────────────────────────────────────────────
 
 def bench_gemm(N: int, iters: int = 5):
     import numpy as np
     a_np = np.random.randn(N, N).astype(np.float32)
     b_np = np.random.randn(N, N).astype(np.float32)
 
-    # warmup - several passes to ensure JIT is compiled and stable
     for _ in range(5):
         realize(Tensor(a_np + np.float32(1e-9 * _)).matmul(Tensor(b_np)))
 
     t0 = now()
     for i in range(iters):
-        # add tiny unique offset so tinygrad doesn't cache-hit the realized tensor
         realize(Tensor(a_np + np.float32(1e-9 * i)).matmul(Tensor(b_np)))
     elapsed = now() - t0
 
@@ -61,7 +54,6 @@ def bench_gemm(N: int, iters: int = 5):
     gflops = gemm_gflops(N, elapsed, iters)
     return ms, gflops
 
-# ── 2. Fused matmul + bias + relu ─────────────────────────────────────────────
 
 def bench_fused(N: int, iters: int = 5):
     import numpy as np
@@ -81,7 +73,6 @@ def bench_fused(N: int, iters: int = 5):
     gflops = fused_gflops(N, elapsed, iters)
     return ms, gflops
 
-# ── 3. MLP forward pass ───────────────────────────────────────────────────────
 
 class MLP:
     def __init__(self, in_f: int, hid: int, out_f: int):
@@ -96,13 +87,11 @@ def bench_mlp(batch: int = 64, in_f: int = 784, hid: int = 128,
     import numpy as np
     model = MLP(in_f, hid, out_f)
 
-    # Materialize weights once (they are fixed)
     for p in tnn.state.get_parameters(model):
         realize(p)
 
     x_np = np.ones((batch, in_f), dtype=np.float32)
 
-    # warmup - fresh input tensor each call to avoid cache hits
     for _ in range(5):
         realize(model(Tensor(x_np)))
 
@@ -115,7 +104,6 @@ def bench_mlp(batch: int = 64, in_f: int = 784, hid: int = 128,
     throughput = iters * batch / elapsed
     return ms, throughput
 
-# ── main ──────────────────────────────────────────────────────────────────────
 
 def main():
     import tinygrad
@@ -124,7 +112,6 @@ def main():
     print(f"Python   {sys.version.split()[0]}")
     print()
 
-    # ── GEMM ──
     print("=" * 60)
     print("GEMM Throughput  (float32, C = A @ B, square NxN)")
     print("=" * 60)
@@ -135,7 +122,6 @@ def main():
 
     print()
 
-    # ── Fused ──
     print("=" * 60)
     print("Fused  matmul + bias_add + relu  (float32, square NxN)")
     print("=" * 60)
@@ -146,7 +132,6 @@ def main():
 
     print()
 
-    # ── MLP ──
     batch, in_f, hid, out_f, iters = 64, 784, 128, 10, 100
     print("=" * 60)
     print(f"MLP Forward Pass  batch={batch}  {in_f}->{hid}->ReLU->{out_f}")

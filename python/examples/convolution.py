@@ -12,59 +12,47 @@ import cml
 
 
 def main():
-    # Initialize
     cml.init()
     cml.seed(42)
 
     print("Convolutional Neural Network Example\n")
 
-    # Parameters
     batch_size = 16
     num_classes = 10
     epochs = 10
 
-    # Create synthetic image data
     print("Creating synthetic image data...")
     print(f"  Batch size: {batch_size}")
     print(f"  Image size: 32x32x3 (height x width x channels)")
     print(f"  Number of classes: {num_classes}\n")
 
-    # Input: batch_size x 3 x 32 x 32 (BCHW format)
     X_train = cml.randn([batch_size, 3, 32, 32])
     y_train = cml.zeros([batch_size, num_classes])
 
-    # Build CNN model
     print("Building CNN model...")
     model = cml.Sequential()
 
-    # First convolutional block
     model.add(
         cml.Conv2d(in_channels=3, out_channels=32, kernel_size=3, stride=1, padding=1)
     )
     model.add(cml.ReLU())
     model.add(cml.MaxPool2d(kernel_size=2, stride=2))
 
-    # Second convolutional block
     model.add(
         cml.Conv2d(in_channels=32, out_channels=64, kernel_size=3, stride=1, padding=1)
     )
     model.add(cml.ReLU())
     model.add(cml.MaxPool2d(kernel_size=2, stride=2))
 
-    # Classification head
-    # After 2 max pooling layers: 32x32 -> 16x16 -> 8x8
-    # 8x8x64 = 4096 features
-    model.add(cml.Linear(64 * 8 * 8, 128))  # Flatten + FC layer
+    model.add(cml.Linear(64 * 8 * 8, 128))
     model.add(cml.ReLU())
     model.add(cml.Dropout(p=0.5))
     model.add(cml.Linear(128, num_classes))
 
     print(f"CNN model built with {len(model)} layers")
 
-    # Create optimizer
     optimizer = cml.Adam(model, lr=0.001)
 
-    # Training
     print(f"\nTraining for {epochs} epochs...\n")
     model.set_training(True)
 
@@ -81,7 +69,6 @@ def main():
 
     print("\nTraining complete!")
 
-    # Inference
     print("\nRunning inference...")
     model.set_training(False)
 
@@ -91,7 +78,6 @@ def main():
     print(f"Inference complete!")
     print(f"Output predictions shape: {predictions.size} elements")
 
-    # Cleanup
     cml.cleanup()
     print("\nDone!")
 

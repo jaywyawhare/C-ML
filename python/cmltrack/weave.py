@@ -20,7 +20,6 @@ import itertools
 
 _c = itertools.count()
 
-# illustrative $/1k tokens (input, output)
 PRICING = {
     "claude-opus-4-8": (0.015, 0.075),
     "claude-sonnet-4-6": (0.003, 0.015),
@@ -34,7 +33,7 @@ class Span:
         self.trace = trace
         self.id = f"s{next(_c)}"
         self.name = name
-        self.kind = kind          # chain | llm | tool | retriever
+        self.kind = kind
         self.parent = parent
         self.start = time.time()
         self.end = None

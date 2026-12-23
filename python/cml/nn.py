@@ -49,8 +49,6 @@ class Module:
     def __init__(self, c_module):
         """Wrap a C module handle; this object owns and frees it unless reparented."""
         self._module = c_module
-        # A module frees its own C handle unless it has been handed to a parent
-        # container (e.g. Sequential) that owns and frees it - see add()/append().
         self._owned = True
 
     def _as_module(self):
@@ -85,7 +83,7 @@ class Module:
         arr, n = params_out[0], num_out[0]
         result = [Parameter(arr[i]) for i in range(n)]
         if arr != ffi.NULL:
-            lib.cml_free(arr)  # entries stay owned by their modules; only the array is ours
+            lib.cml_free(arr)
         return result
 
     def eval(self):
@@ -105,9 +103,6 @@ class Module:
         """Free the owned C module handle, unless a parent container owns it."""
         m = getattr(self, "_module", None)
         if m is not None and m != ffi.NULL and getattr(self, "_owned", False):
-            # Layer handles are typed as their concrete struct (Linear*, ReLU*,
-            # ...); module_free takes the base Module*, so cast. Modules owned by
-            # a parent container are freed by that parent - don't double-free.
             lib.module_free(ffi.cast("Module*", m))
             self._module = ffi.NULL
 
@@ -126,7 +121,6 @@ class Sequential(Module):
             ffi.cast("Sequential*", self._module),
             ffi.cast("Module*", layer._module),
         )
-        # The Sequential (C side) now owns and frees this child.
         layer._owned = False
         self.layers.append(layer)
         return self
@@ -150,7 +144,7 @@ class ModuleList(Module):
         """Append a module; the ModuleList takes ownership of it."""
         lib.module_list_append(
             ffi.cast("ModuleList*", self._module), ffi.cast("Module*", module._module))
-        module._owned = False   # the ModuleList now owns and frees this child
+        module._owned = False
         self._children.append(module)
         return self
 
@@ -186,7 +180,7 @@ class ModuleDict(Module):
             ffi.cast("ModuleDict*", self._module),
             key.encode("utf-8"),
             ffi.cast("Module*", module._module))
-        module._owned = False   # the ModuleDict now owns and frees this child
+        module._owned = False
         self._children[key] = module
 
     def __getitem__(self, key):

@@ -15,7 +15,7 @@ import cml
 import torch
 
 cml.init()
-torch.set_num_threads(max(1, torch.get_num_threads()))  # use torch's default
+torch.set_num_threads(max(1, torch.get_num_threads()))
 
 
 def med(fn, iters=30, warmup=5):
@@ -26,7 +26,7 @@ def med(fn, iters=30, warmup=5):
         t0 = time.perf_counter()
         fn()
         ts.append(time.perf_counter() - t0)
-    return statistics.median(ts) * 1e3  # ms
+    return statistics.median(ts) * 1e3
 
 
 def bench_matmul(n):
@@ -40,7 +40,6 @@ def bench_matmul(n):
 
 
 def bench_elementwise(n):
-    # ((a*b)+a).relu() - a fusible chain where C-ML's fuser should shine.
     a = np.random.rand(n).astype(np.float32)
     b = np.random.rand(n).astype(np.float32)
     ca, cb = cml.Tensor(a), cml.Tensor(b)

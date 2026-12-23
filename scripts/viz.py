@@ -20,11 +20,10 @@ import time
 import webbrowser
 from pathlib import Path
 
-# Configuration
 HERE = Path(__file__).resolve().parent
 VIZ_SERVER_SCRIPT = HERE.parent / "viz" / "serve.py"
 DEFAULT_PORT = 6969
-SERVER_TIMEOUT = 10  # seconds
+SERVER_TIMEOUT = 10
 
 
 def is_port_open(port: int, host: str = "localhost") -> bool:
@@ -71,13 +70,11 @@ def start_viz_server(port: int = DEFAULT_PORT) -> tuple:
         print(f"Failed to start server: {e}", file=sys.stderr)
         return None, None
 
-    # Wait for server to be ready
     if wait_for_server(port):
         url = f"http://localhost:{port}"
         print(f"Server ready at {url}", file=sys.stderr)
         return process, url
 
-    # Server failed to start
     print("Server failed to start (timeout)", file=sys.stderr)
 
     try:
@@ -176,18 +173,15 @@ Examples:
     print("C-ML Visualization Launcher", file=sys.stderr)
     print("=" * 50, file=sys.stderr)
 
-    # Start visualization server
     server_process, viz_url = start_viz_server(args.port)
     if not server_process:
         return 1
 
     exit_code = 0
     try:
-        # Open browser
         if not args.no_browser:
             open_browser(viz_url)
 
-        # Run the target executable
         print(f"Running: {' '.join(args.target)}", file=sys.stderr)
         print("-" * 50, file=sys.stderr)
 
@@ -199,11 +193,9 @@ Examples:
             print("\nExecutable completed successfully", file=sys.stderr)
             print("Server is running. Press Ctrl+C to stop.", file=sys.stderr)
 
-            # Keep server running until interrupted
             try:
                 while True:
                     time.sleep(1)
-                    # Check if server is still running
                     rc = server_process.poll()
                     if rc is not None:
                         print(f"Server stopped unexpectedly (exit code {rc})", file=sys.stderr)

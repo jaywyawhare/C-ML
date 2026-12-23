@@ -7,7 +7,6 @@ Tests all exposed C functions through Python CFFI bindings.
 import sys
 import os
 
-# Add path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cml._cml_lib import ffi, lib
@@ -89,7 +88,6 @@ def main():
     total_failed = 0
     total_skipped = 0
 
-    # 1. Initialization
     def test_init():
         result = lib.cml_init()
         return result == 0
@@ -111,7 +109,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 2. Device and Dtype Management
     def test_get_device():
         device = lib.cml_get_default_device()
         return device >= 0
@@ -121,7 +118,7 @@ def main():
         return dtype >= 0
 
     def test_set_dtype():
-        lib.cml_set_default_dtype(0)  # DTYPE_FLOAT32
+        lib.cml_set_default_dtype(0)
         return lib.cml_get_default_dtype() == 0
 
     device_tests = [
@@ -134,7 +131,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 3. Tensor Creation
     def test_zeros_2d():
         t = lib.cml_zeros_2d(3, 4)
         success = t != ffi.NULL
@@ -175,7 +171,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 4. Tensor Arithmetic Operations
     def test_matmul():
         a = lib.cml_ones_2d(3, 4)
         b = lib.cml_ones_2d(4, 5)
@@ -200,7 +195,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 5. Tensor Math Operations
     math_tests = [
         ("cml_exp", lambda: _test_unary_op("exp")),
         ("cml_log", lambda: _test_unary_op("log")),
@@ -214,7 +208,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 6. Tensor Activations
     def test_softmax():
         a = lib.cml_ones_2d(3, 3)
         c = lib.cml_softmax(a, 1)
@@ -235,7 +228,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 7. Tensor Reductions
     reduction_tests = [
         ("cml_sum", lambda: _test_reduction("sum")),
         ("cml_mean", lambda: _test_reduction("mean")),
@@ -247,7 +239,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 8. Tensor Manipulation
     def test_transpose():
         a = lib.cml_ones_2d(3, 4)
         c = lib.cml_transpose(a, 0, 1)
@@ -304,7 +295,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 9. Autograd
     def test_enable_grad():
         lib.cml_enable_grad()
         return lib.cml_is_grad_enabled() == True
@@ -312,7 +302,7 @@ def main():
     def test_no_grad():
         lib.cml_no_grad()
         result = lib.cml_is_grad_enabled() == False
-        lib.cml_enable_grad()  # Re-enable
+        lib.cml_enable_grad()
         return result
 
     def test_requires_grad():
@@ -326,7 +316,7 @@ def main():
         a = lib.cml_ones_2d(3, 3)
         result = lib.cml_is_leaf(a)
         lib.tensor_free(a)
-        return result == True  # Newly created tensors are leaves
+        return result == True
 
     def test_zero_grad():
         a = lib.cml_ones_2d(3, 3)
@@ -359,13 +349,12 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 10. Neural Network Layers
     def test_nn_sequential():
         seq = lib.cml_nn_sequential()
         return seq != ffi.NULL
 
     def test_nn_linear():
-        linear = lib.cml_nn_linear(10, 5, 0, 0, True)  # DTYPE_FLOAT32, DEVICE_CPU
+        linear = lib.cml_nn_linear(10, 5, 0, 0, True)
         return linear != ffi.NULL
 
     def test_nn_relu():
@@ -397,7 +386,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 11. Neural Network Operations
     def test_nn_module_forward():
         linear = lib.cml_nn_linear(4, 2, 0, 0, True)
         if linear == ffi.NULL:
@@ -454,7 +442,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 12. Loss Functions
     def test_mse_loss():
         pred = lib.cml_ones_2d(3, 3)
         target = lib.cml_zeros_2d(3, 3)
@@ -478,7 +465,6 @@ def main():
         return success
 
     def test_bce_loss():
-        # BCE expects probabilities in (0, 1)
         pred = lib.cml_ones_2d(3, 3)
         target = lib.cml_ones_2d(3, 3)
         loss = lib.cml_nn_bce_loss(pred, target)
@@ -490,7 +476,6 @@ def main():
         return success
 
     def test_cross_entropy_loss():
-        # pred: (batch, num_classes) logits; target: (batch,) class indices
         pred = lib.cml_ones_2d(4, 3)
         target_data = ffi.new("float[4]", [0.0, 1.0, 2.0, 0.0])
         target = lib.cml_tensor_1d(target_data, 4)
@@ -540,7 +525,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 13. Optimizers
     def _create_model_and_optimizer(create_opt_fn):
         linear = lib.cml_nn_linear(4, 2, 0, 0, True)
         if linear == ffi.NULL:
@@ -605,7 +589,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 14. Utility Functions
     def test_set_log_level():
         lib.cml_set_log_level(0)
         return True
@@ -627,7 +610,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # 15. End-to-End Training Test
     def test_full_training_loop():
         """Complete training loop test."""
         seq = lib.cml_nn_sequential()
@@ -690,7 +672,6 @@ def main():
     total_failed += f
     total_skipped += s
 
-    # Summary (before cleanup to ensure results are shown)
     print("\n" + "=" * 60)
     print("SUMMARY")
     print("=" * 60)
@@ -706,10 +687,6 @@ def main():
     else:
         print(f"\n{total_failed} test(s) failed.")
 
-    # Note: Skip cleanup to avoid double-free issue with module tracking.
-    # In production, proper cleanup happens automatically via atexit.
-    # The double-free occurs because modules are freed both manually and
-    # during cleanup when they're tracked in g_tracked_modules.
     print("\nNote: Skipping explicit cleanup to avoid module tracking double-free.")
     print("Resources will be cleaned up automatically on process exit.")
 

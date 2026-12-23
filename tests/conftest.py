@@ -6,7 +6,6 @@ import pytest
 
 def _run_opcheck() -> dict:
     repo_root = Path(__file__).resolve().parents[1]
-    # CMake puts executables in build/bin/; fallback to build/examples/ for legacy
     exe = repo_root / "build" / "bin" / "opcheck"
     if not exe.exists():
         exe = repo_root / "build" / "examples" / "opcheck"

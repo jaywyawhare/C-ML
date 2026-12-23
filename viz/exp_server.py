@@ -29,8 +29,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXP_DIR = os.environ.get("CML_EXP_DIR", ".cml/experiments")
 RUNS_DIR = os.path.join(EXP_DIR, "runs")
-DB_PATH = os.path.join(EXP_DIR, "experiments.db")  # durable on-disk store
-PORT = int(os.environ.get("PORT", "6969"))  # standalone fallback; normally embedded in serve.py
+DB_PATH = os.path.join(EXP_DIR, "experiments.db")
+PORT = int(os.environ.get("PORT", "6969"))
 
 _db_lock = threading.Lock()
 _db = None
@@ -90,7 +90,7 @@ RUN_TABLES = ("alerts", "scalars", "hists", "systemm", "media", "artifacts", "cu
               "richtables", "uses")
 
 
-SCHEMA_VERSION = "5"  # bump when SCHEMA changes so stale on-disk DBs are discarded
+SCHEMA_VERSION = "5"
 
 
 def _open_db():
@@ -225,7 +225,6 @@ def q(sql, args=()):
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
-# ── API handlers ────────────────────────────────────────────────────────────
 def _run_summary(rid):
     """Last value of every scalar key for a run (used for run table + sidebar)."""
     s = q("""SELECT name, value FROM scalars WHERE run=? AND step=
@@ -482,9 +481,9 @@ def api_lineage(_):
     Parallel edges between the same run/artifact pair are de-duplicated with a
     count so N runs producing one artifact reads as a single labelled edge.
     """
-    CAP = 5  # max individual run nodes shown per artifact; rest collapse to "+N runs"
+    CAP = 5
     run_names = {r["id"]: r["name"] for r in q("SELECT id, name FROM runs")}
-    produces, consumes, alias = {}, {}, {}   # artifact -> [run ids]
+    produces, consumes, alias = {}, {}, {}
     for a in q("SELECT run, name, aliases FROM artifacts"):
         if a["run"] in run_names:
             produces.setdefault(a["name"], []).append(a["run"])
@@ -591,7 +590,7 @@ def api_update(body):
         meta["tags"] = body["tags"]
     json.dump(meta, open(meta_p, "w"), indent=2)
     global _last_sig
-    _last_sig = None  # force re-ingest
+    _last_sig = None
     return {"ok": True, "run": rid}
 
 
@@ -692,7 +691,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if os.path.isfile(full) and os.path.abspath(full).startswith(os.path.abspath(RUNS_DIR)):
                 return self._send(open(full, "rb").read(), "application/octet-stream")
             return self._send(b"", "application/octet-stream", 404)
-        # static
         if path in ("/", "/index.html"):
             path = "/exp.html"
         fp = os.path.join(HERE, path.lstrip("/"))
@@ -710,7 +708,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 if __name__ == "__main__":
-    get_db()  # warm ingest
+    get_db()
     n = len(q("SELECT id FROM runs"))
     print(f"C-ML Experiments - {n} run(s) from {os.path.abspath(RUNS_DIR)}")
     print(f"  http://localhost:{PORT}")

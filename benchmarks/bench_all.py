@@ -14,10 +14,6 @@ from bench_common import (
 )
 
 def bench_tinygrad(device=None):
-    # `device` names a tinygrad backend ("CPU", "CL", ...); None benchmarks
-    # whatever tinygrad picks for itself (OpenCL GPU if available, else CPU).
-    # Uses TinyJit so each benchmark times repeated dispatch of a compiled kernel,
-    # not graph construction or numpy wrapping.
     import numpy as np
     from tinygrad import Tensor as TgTensor
     from tinygrad import nn as tg_nn
@@ -39,18 +35,13 @@ def _bench_tinygrad_body(np, TgTensor, tg_nn, TinyJit):
     results = {}
 
     RUNS = 5
-    ITERS = 5  # iters per run() call
+    ITERS = 5
 
-    # Each pair is used exactly once across all runs*iters calls - tinygrad never
-    # revisits a realized output, so every call dispatches the compiled kernel for
-    # real. That makes the pool, not the loop, the memory cost: at N=2048 a pair is
-    # 32MB, so full ITERS would hold ~1.8GB live. Fewer iters at 2048 keeps the
-    # one-use property while halving the pool.
     def _iters_for(N):
         return ITERS if N <= 1024 else 2
 
     def _pool_size(N):
-        return RUNS * _iters_for(N) + 3  # 3 warmup + runs*iters
+        return RUNS * _iters_for(N) + 3
 
     for N in [512, 1024, 2048]:
         iters = _iters_for(N)
@@ -63,7 +54,7 @@ def _bench_tinygrad_body(np, TgTensor, tg_nn, TinyJit):
         def gemm_jit(a, b): return (a @ b).realize()
 
         it = iter(pool)
-        for a, b in [next(it) for _ in range(3)]:  # warmup + JIT compile
+        for a, b in [next(it) for _ in range(3)]:
             gemm_jit(a, b)
 
         def run(it=it, iters=iters):
@@ -71,11 +62,11 @@ def _bench_tinygrad_body(np, TgTensor, tg_nn, TinyJit):
             t0 = now()
             for a, b in pairs:
                 out = gemm_jit(a, b)
-            out.numpy()  # force GPU sync - OpenCL dispatch is async
+            out.numpy()
             return (now() - t0) / iters * 1e3
 
         results[f"gemm_{N}"] = median_of(run, runs=RUNS)
-        del pool, it  # release before building the next, larger pool
+        del pool, it
 
     for N in [512, 1024, 2048]:
         iters = _iters_for(N)
@@ -137,9 +128,6 @@ def _bench_tinygrad_body(np, TgTensor, tg_nn, TinyJit):
 
     results["mlp_forward"] = median_of(run, runs=RUNS)
 
-    # Not JIT'd and not pooled: a training step mutates parameters, so replaying
-    # it from a pool would measure a different computation each time. Tensors are
-    # built fresh per step and dropped, or the retained graphs exhaust memory.
     import gc
     from tinygrad.nn import optim as tg_optim
 
@@ -220,7 +208,7 @@ def bench_tensorflow():
         tf.config.threading.set_intra_op_parallelism_threads(n)
         tf.config.threading.set_inter_op_parallelism_threads(n)
     except RuntimeError:
-        pass  # already initialised; keep whatever TF picked
+        pass
 
     results = {}
 
@@ -368,9 +356,6 @@ def bench_numpy():
         ms = median_of(run, runs=5)
         results[f"fused_{N}"] = ms
 
-    # NumPy has no layers, so the MLP and conv rows are written out by hand.
-    # They are still the honest NumPy baseline: the same arithmetic the
-    # frameworks do, expressed the fastest way NumPy can express it.
     W1 = np.random.randn(128, 784).astype(np.float32)
     b1 = np.random.randn(128).astype(np.float32)
     W2 = np.random.randn(10, 128).astype(np.float32)
@@ -388,8 +373,6 @@ def bench_numpy():
 
     results["mlp_forward"] = median_of(run, runs=5)
 
-    # Train step with hand-written backward and SGD -- no autograd tape, so
-    # this is the floor the autograd frameworks are paying overhead against.
     W1t = np.random.randn(128, 784).astype(np.float32) * 0.01
     b1t = np.zeros(128, dtype=np.float32)
     W2t = np.random.randn(10, 128).astype(np.float32) * 0.01
@@ -428,7 +411,6 @@ def bench_numpy():
         N, C, H, W_in = x.shape
         F, C, KH, KW = w.shape
         OH, OW = H - KH + 1, W_in - KW + 1
-        # im2col via stride tricks -- no copy, so the einsum below is the cost.
         cols = np.lib.stride_tricks.as_strided(
             x,
             shape=(N, C, KH, KW, OH, OW),
@@ -485,8 +467,8 @@ def ensure_fresh_binary(binary_path):
     """
     if os.environ.get("CML_BENCH_NO_BUILD"):
         return
-    bin_dir = os.path.dirname(binary_path)                       # …/<build>/bin
-    build_dir = os.path.dirname(bin_dir)                         # …/<build>
+    bin_dir = os.path.dirname(binary_path)
+    build_dir = os.path.dirname(bin_dir)
     if not os.path.isfile(os.path.join(build_dir, "CMakeCache.txt")):
         if not os.path.isfile(binary_path):
             print(f"  ! No build tree at {build_dir} and no binary at {binary_path}")
@@ -536,8 +518,6 @@ def main():
     if cml_gpu:
         all_results["cml(OpenCL)"] = cml_gpu
 
-    # Only meaningful on Apple: elsewhere DEVICE_METAL falls back to plain host
-    # allocation, so the column would report CPU numbers under a GPU label.
     if sys.platform == "darwin":
         print(f"\nRunning CML (Metal) benchmarks...")
         cml_metal = best_of(lambda: run_c_binary(cml_binary, "CML", {"BACKEND": "metal"}), REPEAT)
@@ -567,9 +547,6 @@ def main():
         dev = TgDevice.DEFAULT
         print(f"\nRunning TinyGrad {ver} benchmarks (device: {dev})...")
         all_results[f"tinygrad({dev})"] = best_of(bench_tinygrad, REPEAT)
-        # Its default is the GPU where there is one, which makes the column
-        # incomparable to the CPU engines beside it; run CPU too so both axes
-        # are on the table.
         if dev != "CPU":
             print(f"\nRunning TinyGrad (CPU) benchmarks...")
             tg_cpu = best_of(lambda: bench_tinygrad("CPU"), REPEAT)
@@ -585,8 +562,6 @@ def main():
         print(f"\nRunning TensorFlow {tf.__version__} benchmarks...")
         all_results["tensorflow"] = best_of(bench_tensorflow, REPEAT)
     except ImportError:
-        # TF often can't share an interpreter with the rest (it lags on new
-        # Python releases), so fall back to a dedicated venv.
         tf_python = os.environ.get("CML_BENCH_TF_PYTHON", "/tmp/tfbench-venv/bin/python")
         if os.path.isfile(tf_python):
             print(f"\nRunning TensorFlow benchmarks (out-of-process: {tf_python})...")

@@ -174,7 +174,7 @@ def test_fft_inverse_and_npot():
     ci = np.ascontiguousarray(np.stack([c.real, c.imag], axis=1).astype(np.float32))
     inv = _t(ci).ifft().numpy()
     assert np.allclose(inv[:, 0] + 1j * inv[:, 1], np.fft.ifft(c), atol=1e-3)
-    y = np.random.rand(6).astype(np.float32)  # non-power-of-two -> naive DFT path
+    y = np.random.rand(6).astype(np.float32)
     yi = np.ascontiguousarray(np.stack([y, np.zeros_like(y)], axis=1))
     out = _t(yi).fft().numpy()
     assert np.allclose(out[:, 0] + 1j * out[:, 1], np.fft.fft(y), atol=1e-3)

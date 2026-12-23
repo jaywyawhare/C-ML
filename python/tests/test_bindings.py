@@ -32,7 +32,6 @@ def test_tensor_factory_from_nested_list():
 
 
 def test_tensor_constructor_accepts_data():
-    # Constructor takes data directly (not just a C pointer).
     t = cml.Tensor([[5.0, 6.0], [7.0, 8.0]])
     np.testing.assert_allclose(t.numpy(), [[5, 6], [7, 8]])
 
@@ -77,7 +76,6 @@ def test_scalar_op_returns_notimplemented_for_bad_type():
 
 
 def test_autograd_through_scalar_ops():
-    # y = sum(x*2 + 1)  ->  dy/dx = 2
     x = cml.tensor([1.0, 2.0, 3.0], requires_grad=True)
     y = (x * 2.0 + 1.0).sum()
     cml.backward(y)
@@ -90,7 +88,7 @@ def test_autograd_square():
     x = cml.tensor([3.0], requires_grad=True)
     y = x * x
     cml.backward(y)
-    np.testing.assert_allclose(cml.get_grad(x).numpy(), [6.0])  # d(x^2)/dx = 2x
+    np.testing.assert_allclose(cml.get_grad(x).numpy(), [6.0])
 
 
 def test_numpy_roundtrip_preserves_shape_and_values():
@@ -106,11 +104,11 @@ def test_nn_forward_and_optimizer_construct():
     import cml.nn as nn
     import cml.optim as optim
 
-    model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))  # *modules ctor
+    model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
     x = cml.tensor(np.random.randn(6, 4).astype(np.float32))
     out = model(x)
     assert out.shape == (6, 2)
-    opt = optim.Adam(model, lr=1e-3)   # must construct without a type error
+    opt = optim.Adam(model, lr=1e-3)
     assert opt is not None
 
 
@@ -186,9 +184,6 @@ def test_cross_entropy_gradient_matches_analytic():
     onehot = np.eye(4)[[0, 3, 1, 2, 0]]
     expected = (sm - onehot) / 5
     np.testing.assert_allclose(np.asarray(g.numpy()), expected, atol=1e-4)
-    # This test does a bare forward+backward with no optimizer, so no step/__del__
-    # reset fires to drop the accumulated graph. Clear it explicitly so it doesn't
-    # contaminate the next test.
     del loss, g
     cml.reset_graph()
 

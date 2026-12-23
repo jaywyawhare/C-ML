@@ -58,7 +58,7 @@ def bayes_search(space, objective, n_trials, n_init=4, kappa=1.6, length=0.18,
     """Maximize `objective(trial_index, config) -> score`. Returns (best_score, best_config)."""
     rng = random.Random(seed)
     dims = _dims(space)
-    obs = []  # (vector, score)
+    obs = []
     best = (-1e18, None)
 
     def d2(a, b):
@@ -69,9 +69,9 @@ def bayes_search(space, objective, n_trials, n_init=4, kappa=1.6, length=0.18,
         ws = [math.exp(-d2(x, ox) / length) for ox, _ in obs]
         sw = sum(ws)
         if sw < 1e-9:
-            return 1e18  # totally unexplored -> explore
+            return 1e18
         mean = sum(w * s for w, (_, s) in zip(ws, obs)) / sw
-        uncertainty = 1.0 / (1.0 + sw)  # far from observations -> high
+        uncertainty = 1.0 / (1.0 + sw)
         return mean + kappa * uncertainty
 
     for i in range(n_trials):

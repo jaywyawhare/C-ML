@@ -54,7 +54,6 @@ def kl_div_loss(input, target):
     return _wrap(lib.cml_nn_kl_div_loss(input._tensor, target._tensor), "kl_div_loss")
 
 
-# Keep old name as alias for backwards compatibility
 kl_divergence = kl_div_loss
 
 

@@ -207,7 +207,7 @@ def _try_load_pretrained(model, name):
         try:
             loaded = _st.load_pretrained(model, path)
             print(f"Loaded {loaded} pretrained tensors for '{name}' from {path}")
-        except Exception as e:  # noqa: BLE001 - surface any load failure, don't crash construction
+        except Exception as e:  # noqa: BLE001
             print(f"Warning: failed to load pretrained weights for '{name}': {e}")
     else:
         print(f"Note: pretrained weights not found at {path}. "

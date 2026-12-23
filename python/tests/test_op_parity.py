@@ -72,7 +72,7 @@ def _check_bin(name, a_np, b_np, cml_fn, torch_fn):
 
 rs = np.random.RandomState(7)
 X = rs.randn(4, 5).astype(np.float32)
-XPOS = np.abs(X) + 0.5  # strictly positive, for log/sqrt
+XPOS = np.abs(X) + 0.5
 
 
 @pytest.mark.parametrize("name,cf,tf,inp", [
@@ -123,11 +123,8 @@ def test_reduction_parity():
 
 
 def test_shape_parity():
-    # reshape (the op that severed the graph before the fix)
     _check("reshape", X, lambda t: t.reshape(2, 10), lambda t: t.reshape(2, 10))
-    # transpose
     _check("transpose", X, lambda t: t.transpose(0, 1), lambda t: t.transpose(0, 1))
-    # flip (also severed the graph before its uop_flip fix)
     _check("flip0", X, lambda t: t.flip(0), lambda t: torch.flip(t, [0]))
     _check("flip1", X, lambda t: t.flip(1), lambda t: torch.flip(t, [1]))
 
@@ -138,7 +135,6 @@ def test_softmax_parity():
            lambda t: torch.softmax(t, dim=1))
 
 
-# ── broadened coverage ────────────────────────────────────────────────────
 @pytest.mark.parametrize("name,cf,tf,inp", [
     ("reciprocal", lambda t: t.reciprocal(), torch.reciprocal, "XPOS"),
     ("rsqrt",      lambda t: t.rsqrt(),      torch.rsqrt,      "XPOS"),
@@ -192,7 +188,6 @@ def test_batched_matmul_parity():
 def test_cat_stack_parity():
     a = rs.randn(2, 3).astype(np.float32)
     b = rs.randn(2, 3).astype(np.float32)
-    # cat
     ac = cml.Tensor(a.copy()); ac.requires_grad_(True)
     bc = cml.Tensor(b.copy()); bc.requires_grad_(True)
     oc = cml.Tensor.cat([ac, bc], 0); oc.sum().backward()
@@ -217,7 +212,6 @@ def test_nondiff_forward_parity(name, cf, tf):
         f"{name}: forward mismatch (max {np.abs(fwd_c - fwd_t).max():.3e})"
 
 
-# ── ops that exercise distinct backward-pass paths ─────────────────────────
 def test_cumsum_parity():
     X3 = rs.randn(3, 5).astype(np.float32)
     _check("cumsum", X3, lambda t: t.cumsum(1),
@@ -225,7 +219,6 @@ def test_cumsum_parity():
 
 
 def test_prod_parity():
-    # bounded away from 0 so d(prod)/dx_i = prod/x_i stays well-conditioned
     P = (rs.rand(3, 4).astype(np.float32) + 0.5)
     _check("prod", P, lambda t: t.prod(dim=1),
            lambda t: torch.prod(t, dim=1))
@@ -284,11 +277,6 @@ def test_where_parity():
     assert np.allclose(np.asarray(bc.grad.numpy()), bt.grad.numpy(), atol=TOL), "where db"
 
 
-# ── parity at scale ────────────────────────────────────────────────────────
-# Sweep the proven differentiable ops over a grid of ranks and broadcast-prone
-# shapes, checking forward AND input-grad against torch for every combination.
-# Marked slow (every backward JIT-compiles): deselected by default, run nightly
-# via `pytest -m slow`.
 SWEEP_SHAPES = [(1,), (7,), (3, 4), (1, 5), (5, 1),
                 (2, 3, 4), (2, 1, 4), (1, 3, 1), (2, 3, 4, 5)]
 
@@ -330,7 +318,6 @@ def test_pos_unary_shape_sweep(shape, name, cf, tf):
     _check(f"{name}{shape}", x, cf, tf)
 
 
-# Newly bound activations: lock in their backward pass (not only forward).
 @pytest.mark.parametrize("name,cf,tf,dom", [
     ("cosh", lambda t: t.cosh(), torch.cosh, "x"),
     ("asinh", lambda t: t.asinh(), torch.asinh, "x"),
@@ -346,8 +333,6 @@ def test_new_activation_autograd(name, cf, tf, dom):
     _check(name, x, cf, tf)
 
 
-# Broadcasting binaries: the backward must correctly sum-reduce over the
-# broadcast dimensions on each operand.
 _BCAST_PAIRS = [
     ((3, 4), (4,)),
     ((3, 1), (1, 4)),

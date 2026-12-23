@@ -6,8 +6,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 import pytest
 
-# The CFFI extension must be built first (cd python && python3 cml/build_cffi.py).
-# Skip cleanly rather than erroring on machines without it.
 try:
     import cml  # noqa: F401
 except ImportError as e:
@@ -17,7 +15,6 @@ except ImportError as e:
 
 def test_mlp_mnist_creation():
     """Test MLP-MNIST model creation without CML library."""
-    # This tests the Python-level API structure
     from cml import zoo
     assert hasattr(zoo, 'mlp_mnist')
     assert hasattr(zoo, 'mlp_cifar10')

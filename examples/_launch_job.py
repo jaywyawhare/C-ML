@@ -10,14 +10,13 @@ import cmltrack as ct
 
 lr = float(sys.argv[1]) if len(sys.argv) > 1 else 0.01
 run = ct.init("launch-jobs", name=f"job-lr{lr}", config={"lr": lr}, tags=["launched"])
-run.use_artifact("iris-dataset", "v1")           # lineage: input
+run.use_artifact("iris-dataset", "v1")
 
 for e in range(1, 26):
     loss = math.exp(-lr * 30 * e) + 0.02
     run.log({"train/loss": loss, "val/accuracy": 1 - loss * 0.8}, step=e)
 run.summary["final_loss"] = loss
 
-# rich media table: a couple of "predictions" with an image cell each
 def swatch(r, g, b):
     return {"_image": bytes([r, g, b] * (16 * 16)), "w": 16, "h": 16}
 run.log_rich_table("predictions", ["id", "pred", "conf", "thumb"], [
@@ -28,6 +27,6 @@ run.log_rich_table("predictions", ["id", "pred", "conf", "thumb"], [
 
 mp = f".cml/experiments/model_launch_{lr}.bin"
 open(mp, "wb").write(b"\x00" * 256)
-run.log_artifact("iris-model", mp, type="model", aliases="latest")   # lineage: output
+run.log_artifact("iris-model", mp, type="model", aliases="latest")
 run.finish()
 print(f"job lr={lr} done, final_loss={loss:.4f}")

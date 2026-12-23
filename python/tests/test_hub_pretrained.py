@@ -26,7 +26,6 @@ def test_zoo_pretrained_roundtrip(monkeypatch):
     params = list(src.parameters(recursive=True))
     assert params, "model has no parameters"
 
-    # Stamp each parameter with a distinctive value so a no-op load is detectable.
     expected = {}
     for i, p in enumerate(params):
         shape = p.tensor.numpy().shape
@@ -39,7 +38,6 @@ def test_zoo_pretrained_roundtrip(monkeypatch):
     safetensors.save_file({p.name: p.tensor for p in params},
                           os.path.join(tmp, "mlp_mnist.safetensors"))
 
-    # Fresh model + pretrained=True must pull the saved weights in.
     loaded = zoo.mlp_mnist(pretrained=True)
     got = {p.name: p for p in loaded.parameters(recursive=True)}
     assert set(got) == set(expected), "parameter names changed"

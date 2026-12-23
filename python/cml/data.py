@@ -32,7 +32,6 @@ class Dataset:
             y_batch = self.y.slice(start, stop) if self.y is not None else None
             return X_batch, y_batch
         else:
-            # Single item
             X_item = self.X.slice(idx, idx + 1)
             y_item = self.y.slice(idx, idx + 1) if self.y is not None else None
             return X_item, y_item
@@ -71,7 +70,7 @@ class DataLoader:
         n = len(self.dataset)
         if self.shuffle:
             import random
-            random.shuffle(self.indices)  # fresh order every epoch
+            random.shuffle(self.indices)
             for i in range(0, n, self.batch_size):
                 yield self.dataset.select(self.indices[i : i + self.batch_size])
         else:
@@ -149,7 +148,7 @@ def normalize(
         mean_val = mean.numpy() if hasattr(mean, 'numpy') else mean
     if std is None:
         std_val = np.std(arr, axis=0)
-        std_val = np.where(std_val == 0, 1.0, std_val)  # avoid division by zero
+        std_val = np.where(std_val == 0, 1.0, std_val)
     else:
         std_val = std.numpy() if hasattr(std, 'numpy') else std
     result = (arr - mean_val) / std_val
@@ -228,7 +227,6 @@ def load_iris() -> Tuple[Tensor, Tensor]:
         y = Tensor.from_numpy(np.array(y_np, dtype=np.float32))
         return X, y
 
-    # Fallback: generate synthetic iris-like data
     np.random.seed(42)
     X_np = np.random.randn(150, 4).astype(np.float32) * 0.5
     X_np[:50] += np.array([5.0, 3.4, 1.4, 0.2])
@@ -258,7 +256,6 @@ def load_mnist() -> Tuple[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor]]:
     except (ImportError, Exception):
         pass
 
-    # Fallback: small synthetic data
     np.random.seed(42)
     X_train = Tensor.from_numpy(np.random.randn(1000, 784).astype(np.float32) * 0.1)
     y_train = Tensor.from_numpy(np.random.randint(0, 10, 1000).astype(np.float32))
@@ -297,7 +294,6 @@ def load_cifar10() -> Tuple[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor]]:
     except Exception:
         pass
 
-    # Fallback: small synthetic data
     np.random.seed(42)
     X_train = Tensor.from_numpy(np.random.randn(1000, 3, 32, 32).astype(np.float32) * 0.1)
     y_train = Tensor.from_numpy(np.random.randint(0, 10, 1000).astype(np.float32))

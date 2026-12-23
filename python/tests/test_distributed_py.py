@@ -76,7 +76,7 @@ def test_ddp_sync_gradients_runs(process_group, bucket_view):
     ddp = dist.DistributedDataParallel(lin, gradient_as_bucket_view=bucket_view)
     out = ddp(_x())
     out.sum().backward()
-    ddp.sync_gradients()  # raises on a non-zero return
+    ddp.sync_gradients()
 
 
 def test_ddp_find_unused_parameters_accepted(process_group):
@@ -94,9 +94,6 @@ def test_ddp_exposes_parameters(process_group):
     lin = nn.Linear(4, 3)
     ddp = dist.DistributedDataParallel(lin)
     assert len(ddp.parameters()) == len(lin.parameters())
-
-
-# ---- pipeline schedules ----------------------------------------------------
 
 
 def _is_valid_schedule(units, P, M):
@@ -160,9 +157,6 @@ def test_build_pipeline_schedule_rejects_bad_input():
         dist.build_pipeline_schedule(0, 4)
     with pytest.raises(ValueError):
         dist.build_pipeline_schedule(4, 0)
-
-
-# ---- pipeline execution ---------------------------------------------------
 
 
 @pytest.mark.parametrize("interleaved", [False, True])

@@ -12,29 +12,25 @@ import cml
 
 
 def main():
-    # Initialize
     cml.init()
     cml.seed(42)
 
     print("Classification Example\n")
 
-    # Hyperparameters
     num_samples = 64
     input_dim = 20
     num_classes = 5
     epochs = 20
     learning_rate = 0.01
 
-    # Create synthetic data
     print(f"Creating synthetic classification data...")
     print(f"  Samples: {num_samples}")
     print(f"  Input dimensions: {input_dim}")
     print(f"  Number of classes: {num_classes}\n")
 
     X_train = cml.randn([num_samples, input_dim])
-    y_train = cml.zeros([num_samples, num_classes])  # One-hot encoded (simplified)
+    y_train = cml.zeros([num_samples, num_classes])
 
-    # Build classifier model
     print("Building classification model...")
     model = cml.Sequential()
     model.add(cml.Linear(input_dim, 64))
@@ -46,10 +42,8 @@ def main():
 
     print(f"Model built with {len(model)} layers")
 
-    # Create optimizer
     optimizer = cml.SGD(model, lr=learning_rate, momentum=0.9, weight_decay=1e-4)
 
-    # Training
     print(f"\nTraining for {epochs} epochs...\n")
     model.set_training(True)
 
@@ -65,7 +59,6 @@ def main():
 
     print("\nTraining complete!")
 
-    # Evaluation
     print("\nEvaluating model...")
     model.set_training(False)
 
@@ -74,7 +67,6 @@ def main():
 
     print("Evaluation complete!")
 
-    # Cleanup
     cml.cleanup()
     print("\nDone!")
 

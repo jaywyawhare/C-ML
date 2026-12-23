@@ -28,10 +28,10 @@ def _transform_callback(func: Callable[..., Tensor], held: list):
     """Bridge a Python ``func(*tensors) -> Tensor`` to a C ``CMLTransformFn``."""
 
     @ffi.callback(_TRANSFORM_SIG)
-    def cb(inputs, n, ud):  # noqa: ARG001 - ud unused
+    def cb(inputs, n, ud):  # noqa: ARG001
         args = [Tensor.borrow(inputs[i]) for i in range(n)]
         out = func(*args)
-        held.append(out)  # keep alive until the C transform returns
+        held.append(out)
         return out._tensor
 
     return cb
@@ -41,7 +41,7 @@ def _forward_callback(func: Callable[[Tensor], Tensor], held: list):
     """Bridge a Python ``func(x) -> Tensor`` to a C ``CMLForwardFn``."""
 
     @ffi.callback(_FORWARD_SIG)
-    def cb(x, ctx):  # noqa: ARG001 - ctx unused
+    def cb(x, ctx):  # noqa: ARG001
         out = func(Tensor.borrow(x))
         held.append(out)
         return out._tensor
@@ -88,7 +88,6 @@ def vjp(func: Callable[..., Tensor], *primals: Tensor):
     output = _wrap(out_pp[0])
 
     n = len(primals)
-    # keep cb / inarr / handle referenced by the closure below
     def vjp_fn(cotangent: Tensor):
         grads = ffi.new("Tensor*[]", n)
         if lib.cml_vjp_fn(handle, cotangent._tensor, grads) != 0:

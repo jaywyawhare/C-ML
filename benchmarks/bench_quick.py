@@ -148,15 +148,12 @@ def main():
 
     results = {}
 
-    # NumPy
     print("Running NumPy (CPU)...")
     results["NumPy(CPU)"] = {N: run_numpy(N) for N in [512, 1024, 2048]}
 
-    # PyTorch CPU
     print("Running PyTorch (CPU)...")
     results["PyTorch(CPU)"] = {N: run_torch_cpu(N) for N in [512, 1024, 2048]}
 
-    # PyTorch CUDA
     print("Running PyTorch (CUDA)...")
     results["PyTorch(CUDA)"] = {}
     for N in [512, 1024, 2048]:
@@ -164,11 +161,9 @@ def main():
         if ms:
             results["PyTorch(CUDA)"][N] = ms
 
-    # TinyGrad CPU
     print("Running TinyGrad (CPU)...")
     results["TinyGrad(CPU)"] = {N: run_tinygrad(N, "CPU") for N in [512, 1024, 2048]}
 
-    # TinyGrad GPU (OpenCL)
     print("Running TinyGrad (GPU)...")
     try:
         results["TinyGrad(GPU)"] = {
@@ -177,7 +172,6 @@ def main():
     except Exception as e:
         print(f"  TinyGrad GPU failed: {e}")
 
-    # CML CPU - need to set BLAS lib path
     print("Running CML (CPU)...")
     venv_path = "/home/arrry/dev/personal/C-ML/benchmarks/.venv/lib/python3.14/site-packages/scipy_openblas64/lib/libscipy_openblas64_.so"
     blas_lib = os.environ.get("BLAS_LIB") or venv_path
@@ -185,13 +179,11 @@ def main():
     for N in [512, 1024, 2048]:
         results["CML(CPU)"][N] = run_cml(N, "cpu", blas_lib)
 
-    # CML OpenCL
     print("Running CML (OpenCL)...")
     results["CML(OpenCL)"] = {}
     for N in [512, 1024, 2048]:
         results["CML(OpenCL)"][N] = run_cml(N, "opencl")
 
-    # Print table
     print("\n" + "=" * 90)
     print(f"{'Framework':<20} {'512':>15} {'1024':>15} {'2048':>15}")
     print("-" * 90)

@@ -32,7 +32,6 @@ def _find_static_lib():
     if os.path.exists(lib):
         return lib
     print("libcml.a not found; building via CMake ...")
-    # Wheels ship to arbitrary CPUs, so -march=native must stay off (SIGILL).
     subprocess.run(
         ["cmake", "-S", _REPO_ROOT, "-B", _BUILD_DIR,
          "-DBUILD_TESTS=OFF", "-DBUILD_EXAMPLES=OFF",
@@ -50,8 +49,6 @@ def _find_static_lib():
     return lib
 
 
-# Link the STATIC archive so the extension module is self-contained; we add its
-# transitive deps (LLVM, OpenCL, BLAS-via-dlopen, pthread) below.
 _STATIC_LIB = _find_static_lib()
 
 def _llvm_config_candidates():
@@ -76,8 +73,6 @@ def _llvm_config_candidates():
 def _llvm_link_flags():
     for exe in _llvm_config_candidates():
         try:
-            # --link-shared -> -lLLVM (shared); static LLVM component libs are not
-            # -fPIC and cannot be linked into the CFFI shared module.
             out = subprocess.check_output(
                 [exe, "--link-shared", "--libs", "--ldflags", "--system-libs"], text=True)
             return out.split()
@@ -104,17 +99,12 @@ def _can_link(*flags):
 
 _EXTRA_LINK = _llvm_link_flags()
 if _can_link("-lOpenCL"):
-    _EXTRA_LINK.append("-lOpenCL")   # only when the CML build actually used it
+    _EXTRA_LINK.append("-lOpenCL")
 if sys.platform == "win32":
-    # MinGW: LoadLibrary is in the CRT (no libdl); winpthread provides pthread.
     _EXTRA_LINK += ["-lstdc++", "-lm", "-lpthread"]
 else:
     _EXTRA_LINK += ["-lstdc++", "-lm", "-ldl", "-lpthread"]
 if sys.platform == "darwin":
-    # macOS CML enables the Metal backend and finds OpenCL as a framework
-    # (not -lOpenCL), so libcml.a references Metal/Foundation and OpenCL symbols
-    # (MTLCreateSystemDefaultDevice, clBuildProgram, …) that must resolve when
-    # the CFFI module is dlopen'd. Mirror CMake's METAL_LIBS + OpenCL::OpenCL.
     _EXTRA_LINK += ["-framework", "Metal", "-framework", "Foundation",
                     "-framework", "MetalPerformanceShaders",
                     "-framework", "OpenCL"]
@@ -1452,9 +1442,6 @@ ffi.set_source(
         else ""
     ),
     include_dirs=[_INCLUDE_DIR],
-    # CML_STATIC_DEFINE makes CML_API expand to nothing so the headers don't
-    # mark functions __declspec(dllimport) on Windows (we link libcml.a
-    # statically; dllimport would produce unresolved __imp_* references).
     extra_compile_args=["-std=c11", "-O2", "-DCML_STATIC_DEFINE"],
     extra_objects=[_STATIC_LIB],
     extra_link_args=_EXTRA_LINK,

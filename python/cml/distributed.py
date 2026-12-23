@@ -128,7 +128,7 @@ class DistributedDataParallel:
         """Free the C DDP handle; the wrapped module is left untouched."""
         d = getattr(self, "_ddp", None)
         if d is not None and d != ffi.NULL:
-            lib.cml_ddp_free(d)  # does not free the wrapped module
+            lib.cml_ddp_free(d)
             self._ddp = ffi.NULL
 
 
@@ -182,7 +182,7 @@ class PipelineParallel:
             stages[i].module = ffi.cast("Module*", mod._module)
             stages[i].stage_id = i
             stages[i].device_id = 0
-            stages[i].device = 0  # DEVICE_CPU
+            stages[i].device = 0
 
         cfg = ffi.new("PipelineConfig*")
         cfg.num_micro_batches = int(num_micro_batches)
@@ -193,8 +193,6 @@ class PipelineParallel:
         if handle == ffi.NULL:
             raise RuntimeError("cml_pipeline_create failed")
         self._pipeline = handle
-        # The C side copies the stage array but not the modules; keep the Python
-        # wrappers alive so their Module* handles outlive the pipeline.
         self._stages_keepalive = stages
 
     def __call__(self, input_tensor):
@@ -219,7 +217,7 @@ class PipelineParallel:
         """Free the C pipeline handle; the stage modules are left untouched."""
         p = getattr(self, "_pipeline", None)
         if p is not None and p != ffi.NULL:
-            lib.cml_pipeline_free(p)  # does not free the stage modules
+            lib.cml_pipeline_free(p)
             self._pipeline = ffi.NULL
 
 

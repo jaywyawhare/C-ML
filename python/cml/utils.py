@@ -2,7 +2,6 @@
 
 from cml._cml_lib import ffi, lib
 
-# Log levels matching C enum LogLevel in logging.h
 LOG_DEBUG = 0
 LOG_INFO = 1
 LOG_WARNING = 2

@@ -41,7 +41,6 @@ def test_checkpoint_multiple_outputs():
 def test_checkpoint_determinism_flag():
     l1, _, X = _make()
     h = l1(cml.Tensor(X.copy()))
-    # deterministic segment passes the check
     checkpoint(lambda hh: hh + 1.0, h, verify_determinism=True)
 
 

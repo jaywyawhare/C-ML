@@ -79,9 +79,8 @@ def save_file(tensors: dict, path: str | Path) -> None:
         blobs.append(arr.tobytes())
         offset += arr.nbytes
 
-    # "__metadata__" is reserved by the spec; we do not emit it.
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    pad = (-len(header_bytes)) % 8  # keep the payload 8-byte aligned
+    pad = (-len(header_bytes)) % 8
     header_bytes += b" " * pad
 
     with open(path, "wb") as f:

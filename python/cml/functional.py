@@ -188,8 +188,6 @@ class LearningRateScheduler:
     def __init__(self, optimizer, schedule: str = "step", **kwargs):
         """Configure a step or exponential decay schedule over the given optimizer."""
         if schedule not in self._SCHEDULES:
-            # Anything else used to fall through step() silently, leaving the
-            # learning rate untouched for the whole run.
             raise ValueError(
                 f"unknown schedule {schedule!r}; this class supports "
                 f"{self._SCHEDULES}. For cosine/plateau/warmup and friends use "
@@ -216,13 +214,6 @@ class LearningRateScheduler:
 
         self.epoch += 1
 
-
-# ---------------------------------------------------------------------------
-# Torch-style free functions over the comparison / logical / bitwise / view
-# op wrappers. Each delegates to the matching cml.Tensor method, coercing the
-# first positional argument to a Tensor (so ``cml.functional.lt(a, b)`` mirrors
-# ``a.lt(b)`` and ``torch.lt``).
-# ---------------------------------------------------------------------------
 
 def _as_tensor(x):
     """Coerce ``x`` to a cml.Tensor (pass through if it already is one)."""

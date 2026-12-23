@@ -19,15 +19,12 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-# Merge the experiment-tracker (exp_server) so this one server hosts both the
-# original viz AND the W&B-style dashboard (at /experiments + /api/*).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import exp_server
 except Exception:
     exp_server = None
 
-# Configuration
 ROOT = Path(__file__).resolve().parent
 CWD = Path.cwd()
 
@@ -40,7 +37,6 @@ DATA_FILES = {
     "rewrites": "rewrites.json",
 }
 
-# In-memory cache: {path_str: (mtime, raw_bytes, parsed_json, etag)}
 _cache: dict[str, tuple[float, bytes, dict, str]] = {}
 _cache_lock = threading.Lock()
 
@@ -80,12 +76,10 @@ def load_cached(path: Path) -> tuple:
 class VizHandler(SimpleHTTPRequestHandler):
     """HTTP request handler with SSE, ETag, GZip, and CORS support."""
 
-    # Suppress default logging
     def log_message(self, format, *args):
         pass
 
     def end_headers(self):
-        # CORS headers on every response
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "*")
@@ -112,7 +106,7 @@ class VizHandler(SimpleHTTPRequestHandler):
             result = exp_server.API[path](qs)
         except Exception as ex:
             return self._json_response({"error": str(ex)}, status=500)
-        if isinstance(result, str):  # CSV export etc.
+        if isinstance(result, str):
             return self._send_bytes(result.encode(), "text/csv")
         self._json_response(result)
 
@@ -125,9 +119,8 @@ class VizHandler(SimpleHTTPRequestHandler):
         self._send_bytes(b"", "application/octet-stream", status=404)
 
     def do_GET(self):
-        path = self.path.split("?")[0]  # Strip query params
+        path = self.path.split("?")[0]
 
-        # Experiment-tracker routes (merged from exp_server)
         if exp_server:
             if path in ("/experiments", "/experiments/"):
                 return self._serve_static("exp.html")
@@ -136,7 +129,6 @@ class VizHandler(SimpleHTTPRequestHandler):
             if path in exp_server.API:
                 return self._exp_api(path)
 
-        # Route dispatch
         if path == "/health":
             self._json_response({"status": "ok"})
         elif path == "/status":
@@ -168,7 +160,6 @@ class VizHandler(SimpleHTTPRequestHandler):
         elif path == "/" or path == "/index.html":
             self._serve_static("index.html")
         else:
-            # Static file serving from viz/ directory
             rel = path.lstrip("/")
             self._serve_static(rel)
 
@@ -192,7 +183,6 @@ class VizHandler(SimpleHTTPRequestHandler):
             self._json_response({"error": f"{name} not found"}, status=404)
             return
 
-        # ETag validation
         if_none_match = self.headers.get("If-None-Match")
         if if_none_match and if_none_match == etag:
             self.send_response(304)
@@ -215,7 +205,6 @@ class VizHandler(SimpleHTTPRequestHandler):
         poll_interval = 0.5
         consecutive_no_change = 0
 
-        # Initial send
         data_path = get_data_path(name)
         if data_path.exists():
             last_mtime = data_path.stat().st_mtime
@@ -226,7 +215,6 @@ class VizHandler(SimpleHTTPRequestHandler):
         else:
             self._sse_write(json.dumps({"error": f"{name} not found", "waiting": True}).encode())
 
-        # Watch loop
         try:
             while True:
                 time.sleep(poll_interval)
@@ -274,7 +262,6 @@ class VizHandler(SimpleHTTPRequestHandler):
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", "private, max-age=1")
 
-        # GZip if client supports it and payload is large enough
         accept_encoding = self.headers.get("Accept-Encoding", "")
         if "gzip" in accept_encoding and len(raw) > 100:
             compressed = gzip.compress(raw, compresslevel=6)
@@ -289,7 +276,6 @@ class VizHandler(SimpleHTTPRequestHandler):
 
     def _serve_static(self, rel_path: str):
         """Serve a static file from the viz/ directory."""
-        # Security: prevent directory traversal
         safe = Path(rel_path).parts
         if ".." in safe:
             self.send_error(403)
@@ -300,7 +286,6 @@ class VizHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
 
-        # Content type
         ct, _ = mimetypes.guess_type(str(file_path))
         if ct is None:
             ct = "application/octet-stream"
@@ -313,14 +298,12 @@ class VizHandler(SimpleHTTPRequestHandler):
 
         etag = hashlib.md5(raw).hexdigest()[:12]
 
-        # ETag check
         if_none_match = self.headers.get("If-None-Match")
         if if_none_match and if_none_match == etag:
             self.send_response(304)
             self.end_headers()
             return
 
-        # Cache headers for assets
         cache_control = "public, max-age=31536000, immutable" if "/assets/" in rel_path else "no-cache"
 
         self.send_response(200)

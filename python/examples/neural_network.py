@@ -14,16 +14,14 @@ import cml
 
 def main():
     cml.init()
-    cml.seed(42)  # Reproducible results
+    cml.seed(42)
 
     print("Neural Network Training Example\n")
 
-    # Create sample data
     print("Creating sample data...")
-    X = cml.randn([32, 10])  # 32 samples, 10 features
-    y = cml.randn([32, 1])  # 32 targets
+    X = cml.randn([32, 10])
+    y = cml.randn([32, 1])
 
-    # Build model
     print("Building model...")
     model = cml.Sequential()
     model.add(cml.Linear(10, 20))
@@ -34,14 +32,11 @@ def main():
 
     print(f"Model has {len(model)} layers")
 
-    # Create optimizer
     print("Creating optimizer...")
     optimizer = cml.Adam(model, lr=0.001)
 
-    # Set training mode
     model.set_training(True)
 
-    # Training loop
     print("\nTraining for 10 epochs...\n")
     for epoch in range(10):
         optimizer.zero_grad()
@@ -63,7 +58,6 @@ def main():
     print(f"Predictions computed, shape: unknown (internal representation)")
     print(f"Number of predictions: {predictions.size}")
 
-    # Cleanup
     cml.cleanup()
     print("\nDone!")
 

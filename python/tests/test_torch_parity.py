@@ -41,7 +41,6 @@ def build_pair(seed=0, in_f=4, hidden=8, out_f=2):
         cnn.Linear(hidden, out_f),
     )
 
-    # read cml's initial weights ([out,in] layout, like torch.nn.Linear)
     w1 = np.asarray(m_cml[0].parameters()[0].tensor.numpy())
     b1 = np.asarray(m_cml[0].parameters()[1].tensor.numpy())
     w2 = np.asarray(m_cml[2].parameters()[0].tensor.numpy())
@@ -91,7 +90,6 @@ def test_training_loss_curve_parity():
     losses_cml, losses_torch = [], []
 
     for step in range(20):
-        # torch step
         opt_t.zero_grad()
         pred_t = m_torch(x_t)
         loss_t = crit_t(pred_t, y_t)
@@ -99,9 +97,6 @@ def test_training_loss_curve_parity():
         opt_t.step()
         losses_torch.append(float(loss_t.item()))
 
-        # cml step - same lifecycle as the C training loop: realize inputs,
-        # build a fresh graph per step (reset after the update), because
-        # backward #N re-executes every prior step's VJP nodes otherwise
         pred_c = m_cml(cml.Tensor(X.copy()))
         loss_c = closses.mse_loss(pred_c, cml.Tensor(Y.copy()))
         lv = float(np.asarray(loss_c.numpy()).ravel()[0])
@@ -130,7 +125,6 @@ def test_cnn_training_loss_curve_parity():
         cnn.Linear(4 * 8 * 8, 2),
     )
 
-    # mirror weights into torch: read cml's init, copy across
     w_conv = np.asarray(m_cml[0].parameters()[0].tensor.numpy())
     b_conv = np.asarray(m_cml[0].parameters()[1].tensor.numpy())
     w_fc = np.asarray(m_cml[3].parameters()[0].tensor.numpy())
@@ -199,14 +193,10 @@ def test_transformer_block_training_loss_curve_parity():
             torch_mod.weight.copy_(_torch_from(w))
             torch_mod.bias.copy_(_torch_from(b))
 
-    # --- cml side ---------------------------------------------------------
     lq = cnn.Linear(d, d); lk = cnn.Linear(d, d); lv = cnn.Linear(d, d)
     lo = cnn.Linear(d, d)
-    # container exists only so the optimizer can collect/step the parameters;
-    # the attention math below wires the layers manually.
     block_cml = cnn.Sequential(lq, lk, lv, lo)
 
-    # --- torch side -------------------------------------------------------
     class Block(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -253,7 +243,6 @@ def test_transformer_block_training_loss_curve_parity():
         losses_torch.append(float(loss_t.item()))
 
         x = cml.Tensor(X.copy())
-        # project in 2-D, attend in 3-D (batched matmul keeps [B,S,*])
         q = unflatten(lq(flatten(x)), batch, seq, d)
         k = unflatten(lk(flatten(x)), batch, seq, d)
         v = unflatten(lv(flatten(x)), batch, seq, d)
@@ -278,10 +267,6 @@ def test_transformer_block_training_loss_curve_parity():
         f"cml transformer loss curve diverges from torch (max {diffs.max():.3e})"
 
 
-# ── optimizer parity ───────────────────────────────────────────────────────
-# Push identical known weights into a C-ML and a torch Linear, train both on
-# the same batch, and require the *parameters* (not just the loss) to agree
-# after every step. This is what catches an optimizer-math divergence.
 def _synced_linear(in_f=4, out_f=3, seed=0):
     rs = np.random.RandomState(seed)
     W = rs.randn(out_f, in_f).astype(np.float32)
@@ -342,7 +327,6 @@ def test_optimizer_param_parity(name, make_c, make_t):
         assert np.allclose(bc, lin_t.bias.detach().numpy(), atol=2e-4), f"{name} bias @step{step}"
 
 
-# ── loss parity (forward + input-grad) ─────────────────────────────────────
 def _loss_fwd_grad(x_np, cml_loss, torch_loss):
     xc = cml.Tensor(x_np.copy())
     xc.requires_grad_(True)
@@ -396,9 +380,6 @@ def test_nll_parity():
     assert np.allclose(gc, gt, atol=2e-4, rtol=2e-4)
 
 
-# huber: forward + backward, over input ranges that exercise BOTH the quadratic
-# (|err|<=delta) and linear regions. The quadratic-region backward was the bug
-# (where/cmplt branch-select never picked the quadratic branch); now clamp-based.
 @pytest.mark.parametrize("scale,delta", [(0.2, 1.0), (1.0, 1.0), (3.0, 1.0),
                                          (1.0, 0.5), (2.0, 2.0)])
 def test_huber_parity(scale, delta):

@@ -4,9 +4,6 @@ import sys
 
 from cml._cml_lib import ffi, lib
 
-# After applying the update, discard the accumulated autograd graph so the next
-# step starts fresh (the loss was already detached in autograd.backward). Without
-# this, a reused-parameter training loop grows the graph without bound.
 _HAS_STEP_RESET = hasattr(lib, "cml_autograd_reset_after_step")
 
 

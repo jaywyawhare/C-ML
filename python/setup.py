@@ -20,8 +20,6 @@ class BuildCFFI(build_py):
     """Compile cml._cml_lib in place before collecting package files."""
 
     def run(self):
-        # Run by path: importing the cml package first would fail on the
-        # not-yet-built _cml_lib.
         builder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cml", "build_cffi.py")
         subprocess.check_call([sys.executable, builder])
         super().run()

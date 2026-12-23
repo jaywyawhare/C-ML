@@ -22,7 +22,7 @@ class TestIndexing:
         t = make(x)
         assert np.allclose(t[1:3].numpy(), x[1:3])
         assert np.allclose(t[:, 2].numpy(), x[:, 2])
-        assert np.allclose(t[::2].numpy(), x[::2])          # step -> numpy path
+        assert np.allclose(t[::2].numpy(), x[::2])
         assert np.allclose(t[-1].numpy(), x[-1])
 
     def test_slice_is_lazy(self):
@@ -54,8 +54,8 @@ class TestIndexing:
         x = rng.rand(4, 4).astype(np.float32)
         t = make(x)
         m = x > 0.5
-        assert np.allclose(t[m].numpy(), x[m])              # ndarray mask
-        assert np.allclose(t[(t > 0.5)].numpy(), x[x > 0.5])  # tensor mask
+        assert np.allclose(t[m].numpy(), x[m])
+        assert np.allclose(t[(t > 0.5)].numpy(), x[x > 0.5])
 
     def test_negative_and_bounds(self):
         t = make([[1.0, 2.0], [3.0, 4.0]])
@@ -73,7 +73,6 @@ class TestPad:
                            np.pad(x.numpy(), ((0, 0), (1, 1))))
         assert np.allclose(x.pad((1, 1, 1, 1)).numpy(),
                            np.pad(x.numpy(), ((1, 1), (1, 1))))
-        # fewer pairs pad only trailing dims (torch F.pad semantics)
         y = make(np.arange(6, dtype=np.float32).reshape(1, 2, 3))
         assert np.allclose(y.pad((1, 1)).numpy(),
                            np.pad(y.numpy(), ((0, 0), (0, 0), (1, 1))))
@@ -91,9 +90,9 @@ class TestPad:
         x = make(np.arange(12, dtype=np.float32).reshape(3, 4))
         r = x.pad(((1, 1), (0, 0)), mode="reflect").numpy()
         assert r.shape == (5, 4)
-        assert np.allclose(r[0], r[2])                      # reflect rows
+        assert np.allclose(r[0], r[2])
         p = x.pad(((1, 1), (0, 0)), mode="edge").numpy()
-        assert np.allclose(p[0], p[1])                      # replicated row
+        assert np.allclose(p[0], p[1])
 
     def test_invalid_mode(self):
         with pytest.raises(ValueError):
@@ -150,11 +149,11 @@ class TestPromotion:
     def test_weak_scalars(self):
         f64 = make([[1.0]]).cast(DTYPE_FLOAT64)
         i32 = make([[1.0]]).cast(DTYPE_INT32)
-        assert (i32 + 1).dtype == DTYPE_INT32               # int stays int
+        assert (i32 + 1).dtype == DTYPE_INT32
         assert (1 + i32).dtype == DTYPE_INT32
-        assert (i32 + 0.5).dtype == DTYPE_FLOAT32           # float widens int
+        assert (i32 + 0.5).dtype == DTYPE_FLOAT32
         assert np.allclose((i32 + 0.5).numpy(), 1.5)
-        assert (f64 - 1).dtype == DTYPE_FLOAT64             # int never widens f64
+        assert (f64 - 1).dtype == DTYPE_FLOAT64
         assert (2 - f64).dtype == DTYPE_FLOAT64
 
     def test_values_across_ops(self):

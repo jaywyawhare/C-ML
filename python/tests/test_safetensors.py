@@ -32,7 +32,7 @@ def test_header_alignment(tmp_path):
     with open(path, "rb") as f:
         (hlen,) = struct.unpack("<Q", f.read(8))
         assert hlen % 8 == 0
-        json.loads(f.read(hlen))  # header must be valid JSON
+        json.loads(f.read(hlen))
 
 
 def test_load_pretrained_mapping():
@@ -53,7 +53,6 @@ def test_load_pretrained_mapping():
 def test_load_pretrained_strict_missing():
     l1 = cnn.Linear(4, 2)
     seq = cnn.Sequential(l1)
-    # entry with no matching parameter -> strict must raise
     state = {"encoder.weight": np.random.randn(2, 4).astype(np.float32)}
     with pytest.raises(KeyError):
         load_pretrained(seq, state, mapping={"layers.0.": "0.Linear."},

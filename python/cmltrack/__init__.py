@@ -77,13 +77,11 @@ class Run:
         if capture_env:
             reqs = _pip_freeze()
             if reqs:
-                # store env as an artifact-like file for reproducibility (L: code/env capture)
                 envp = os.path.join(self.dir, "requirements.txt")
                 open(envp, "w").write("\n".join(reqs))
                 self.config["_env_packages"] = len(reqs)
         self._write_meta()
 
-    # ── event helpers ────────────────────────────────────────────────────
     def _emit(self, obj):
         obj["wall"] = _now()
         self._events.write(json.dumps(obj) + "\n")
@@ -101,7 +99,6 @@ class Run:
         }
         json.dump(meta, open(os.path.join(self.dir, "meta.json"), "w"), indent=2)
 
-    # ── logging API (mirrors wandb) ──────────────────────────────────────
     def log(self, metrics, step=None):
         if step is None:
             step = self._step
@@ -185,7 +182,6 @@ class Run:
     def log_console(self, line):
         self._console.write(line + "\n"); self._console.flush()
 
-    # ── system + GPU + disk telemetry (best-effort /proc + /sys) ──────────
     def _proc_cpu(self):
         try:
             parts = open("/proc/self/stat").read().rsplit(")", 1)[1].split()
@@ -222,7 +218,6 @@ class Run:
             self._emit({"t": "scalar", "name": "sys/gpu_busy_pct", "step": step, "value": gpu})
         self._emit(ev)
 
-    # ── config / meta mutation ───────────────────────────────────────────
     def set_tag(self, tag):
         if tag not in self.tags:
             self.tags.append(tag); self._write_meta()
@@ -232,7 +227,6 @@ class Run:
 
     def finish(self, status="finished"):
         self.status = status
-        # flush any summary the user set
         self._write_meta()
         self._events.close(); self._console.close()
 

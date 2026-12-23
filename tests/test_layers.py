@@ -14,13 +14,11 @@ def test_linear_forward(opout):
 
 
 def test_conv2d_forward(opout):
-    # 1x1 conv identity-like on [1,1,2,2] -> equal to input
     inp = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
     np.testing.assert_allclose(opout["CONV2D"], inp, rtol=1e-6, atol=1e-6)
 
 
 def test_batchnorm2d_forward(opout):
-    # BN2D over N=1,C=1,H=2,W=2 with values [1,2,3,4]
     x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
     mean = torch.mean(x)
     var = torch.var(x, unbiased=False)
@@ -30,7 +28,6 @@ def test_batchnorm2d_forward(opout):
 
 
 def test_pooling_forward(opout):
-    # MaxPool2d/AvgPool2d kernel=2 on [1,1,2,2] values [1,2;3,4]
     x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
     maxp = (
         torch.nn.functional.max_pool2d(x.unsqueeze(0).unsqueeze(0), 2, 2, 0)

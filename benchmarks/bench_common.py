@@ -80,9 +80,6 @@ def print_host_info(title):
     print(f"CPU: {cpu or 'unknown'}  ({os.cpu_count()} cores)")
 
 
-# The benchmark rows, in report order. Both drivers show the same set because
-# both compare against the same C binaries, which emit exactly these keys
-# (see bench_print_json in bench_timing.h).
 BENCH_GROUPS = [
     ("GEMM", [
         ("512×512", "gemm_512"),
@@ -110,7 +107,7 @@ def print_results_table(all_results, frameworks, groups=BENCH_GROUPS):
     Each benchmark prints two lines: the time, and the same figure expressed as
     throughput underneath it.
     """
-    LW = 30  # label column text width (between borders)
+    LW = 30
     CW = max(max(len(fw) for fw in frameworks) + 2, 10)
     NF = len(frameworks)
 
@@ -189,17 +186,13 @@ def bench_torch(device="cpu"):
     if device == "cuda" and not torch.cuda.is_available():
         return None
 
-    # On an accelerator the host threads only queue work, so giving them the
-    # whole machine measures scheduling noise rather than the device.
     n = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1)) if device == "cpu" else 1
     torch.set_num_threads(n)
     try:
         torch.set_num_interop_threads(n)
     except RuntimeError:
-        pass  # settable only once per process; a repeat pass already did it
+        pass
 
-    # CUDA dispatch is async, so a timed region has to close on a real
-    # completion point or it measures enqueue speed. A no-op on CPU.
     sync = torch.cuda.synchronize if device == "cuda" else (lambda: None)
     results = {}
 

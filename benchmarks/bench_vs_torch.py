@@ -29,7 +29,7 @@ def med(fn, sync, iters=30, warmup=5):
         fn()
         sync()
         ts.append(time.perf_counter() - t0)
-    return statistics.median(ts) * 1e3  # ms
+    return statistics.median(ts) * 1e3
 
 
 def run_device(dev_name, cml_dev, torch_dev):
@@ -44,7 +44,7 @@ def run_device(dev_name, cml_dev, torch_dev):
     def to_torch(x):
         return torch.from_numpy(x).to(torch_dev)
 
-    cml_sync = (lambda: None)  # .numpy() already forces realization + d2h
+    cml_sync = (lambda: None)
     torch_sync = (lambda: torch.cuda.synchronize()) if torch_dev == "cuda" else (lambda: None)
 
     def bench(label, cml_fn, torch_fn):

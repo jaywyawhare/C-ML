@@ -66,11 +66,6 @@ def train_model(
         cml.backward(loss)
         opt.step()
 
-        # Record the scalar value. Retaining the loss Tensor across steps is
-        # safe (the per-step graph reset copies any Python-held tensor's borrowed
-        # buffer into owned storage via tensor_pin/tensor_detach_keep, so it
-        # survives opt teardown) - but a float is cheaper (no per-step
-        # malloc+copy) and matches the familiar Keras-style history.
         loss_value = float(np.asarray(loss.numpy()).reshape(-1)[0])
         losses.append(loss_value)
 
@@ -155,5 +150,5 @@ def batch_iterator(X: Tensor, y: Tensor, batch_size: int):
     num_samples = shape[0] if shape else 0
 
     for i in range(0, num_samples, batch_size):
-        stop = min(i + batch_size, num_samples)  # include the last partial batch
+        stop = min(i + batch_size, num_samples)
         yield X.slice(i, stop), y.slice(i, stop)

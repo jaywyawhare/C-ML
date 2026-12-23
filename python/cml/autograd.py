@@ -3,9 +3,6 @@
 from cml._cml_lib import ffi, lib
 from cml.core import Tensor, _TensorView
 
-# Detaching the loss after backward (and resetting the graph in optimizer.step)
-# keeps a hand-written training loop from piling every step's autograd graph onto
-# the reused parameters. Feature-detected so an un-rebuilt extension still works.
 _HAS_REALIZE = hasattr(lib, "tensor_realize")
 
 
@@ -20,9 +17,6 @@ def backward(loss, grad=None, retain_graph=False, create_graph=False):
     """
     grad_ptr = grad._tensor if grad is not None else ffi.NULL
     lib.cml_backward(loss._tensor, grad_ptr, retain_graph, create_graph)
-    # Detach (materialize) the loss so its value stays readable and it survives
-    # the graph reset that optimizer.step() performs. Skipped when the caller
-    # wants to keep the graph for another backward.
     if _HAS_REALIZE and not retain_graph and not create_graph \
             and loss is not None and loss._tensor != ffi.NULL:
         lib.tensor_realize(loss._tensor)
@@ -68,20 +62,6 @@ def is_leaf(tensor):
     """Return whether the tensor is a graph leaf (has no autograd history)."""
     return lib.cml_is_leaf(tensor._tensor)
 
-
-# ── Custom differentiable ops (torch.autograd.Function equivalent) ──────────
-#
-# Approach: the C layer (cml_autograd_function_apply) owns the graph integration;
-# Python forward/backward run through CFFI callback thunks bridged to it. The
-# thunks and any tensors they must keep alive are held in `_FUNCTION_KEEPALIVE`
-# until the process exits or Function.reset() is called -- a dropped callback
-# would leave the C node holding a dangling function pointer for the backward.
-#
-# ctx.save_for_backward / ctx.saved_tensors round-trip through the C context;
-# arbitrary Python scratch can also be stashed as plain ctx attributes.
-#
-# Double-backward (create_graph) is NOT supported across a custom op: the Python
-# backward returns concrete gradient tensors, not a differentiable graph.
 
 _FUNCTION_KEEPALIVE = []
 
@@ -145,8 +125,6 @@ class Function:
             out = cls.forward(ctx, *py_inputs)
             if out is None:
                 return ffi.NULL
-            # Hold a reference so the output's pin survives until apply() below
-            # re-wraps and returns it (the C node keeps only a raw pointer).
             holder["out_py"] = out
             return out._tensor
 
@@ -161,7 +139,7 @@ class Function:
                 if g is None:
                     grad_inputs[i] = ffi.NULL
                 else:
-                    holder["grad_keep"].append(g)  # accumulate_grad clones it
+                    holder["grad_keep"].append(g)
                     grad_inputs[i] = g._tensor
 
         holder["cbs"] = (_fwd, _bwd)

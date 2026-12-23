@@ -57,7 +57,6 @@ def numpy_matmul(n):
 def cml_elementwise(count):
     x = cml.Tensor(np.random.randn(count).astype(np.float32))
     def run():
-        # compose explicitly to avoid API drift
         y = x * 2.0
         y = y + 1.0
         y = y * x

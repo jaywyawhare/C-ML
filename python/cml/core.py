@@ -42,7 +42,6 @@ DTYPE_FLOAT16 = 5
 DTYPE_BFLOAT16 = 6
 DTYPE_INT8 = 7
 DTYPE_UINT8 = 8
-# Complex dtypes live at the end of the C DType enum (after the fp8 variants).
 DTYPE_COMPLEX64 = 17
 DTYPE_COMPLEX128 = 18
 
@@ -212,7 +211,7 @@ def _cmp(self, other, op):
         other = Tensor(np.array([other], dtype=np.float32))
     elif not isinstance(other, Tensor):
         return NotImplemented
-    one  = Tensor(np.ones(1, dtype=np.float32))  # held: a temporary would be freed mid-call
+    one  = Tensor(np.ones(1, dtype=np.float32))
     mask = getattr(lib, _CMP_UOPS[op])(self._tensor, other._tensor)
     return Tensor(lib.cml_mul(mask, one._tensor))
 
@@ -254,10 +253,6 @@ def scatter_add(index, src, dim, dim_size) -> "Tensor":
     return Tensor(lib.uop_scatter_add(idx._tensor, s._tensor, int(dim), int(dim_size)))
 
 
-# Type-promotion lattice (torch semantics, restricted to the dtypes the
-# bindings can represent). Higher rank wins within a category; a floating
-# operand always wins over an integral one. All ranks here are distinct, so
-# "wider" is simply the higher rank.
 _PROMOTE_RANK = {
     DTYPE_BOOL: 0,
     DTYPE_INT8: 1,
@@ -308,12 +303,8 @@ class Tensor:
         self._shape_cache = None
         self._borrowed = False
 
-        # Internal fast path: wrap an existing C tensor pointer as-is.
         if isinstance(data, ffi.CData):
             self._tensor = data
-            # Register external ownership so a graph teardown (e.g. the per-step
-            # reset inside optimizer.step()) detaches this tensor instead of
-            # freeing it out from under this wrapper. Released in __del__.
             if data != ffi.NULL:
                 lib.tensor_pin(data)
             return
@@ -321,13 +312,10 @@ class Tensor:
             self._tensor = ffi.NULL
             return
 
-        # User path: build from Python / numpy data.
         arr = data if isinstance(data, np.ndarray) else np.asarray(data)
-        if arr.ndim == 0:                    # scalar -> 1-element 1-D tensor
+        if arr.ndim == 0:
             arr = arr.reshape(1)
         built = Tensor.from_numpy(arr, requires_grad=requires_grad, dtype=dtype)
-        # Take ownership of the built C tensor; neutralize the temporary so its
-        # __del__ doesn't free the handle we just adopted.
         self._tensor = built._tensor
         built._tensor = ffi.NULL
         if device is not None:
@@ -355,8 +343,6 @@ class Tensor:
             and self._tensor is not None
             and self._tensor != ffi.NULL
         ):
-            # Drop our external reference; frees the tensor unless the C core
-            # still holds it (mirrors the tensor_pin() taken when wrapping).
             lib.tensor_release(self._tensor)
 
     @staticmethod
@@ -380,7 +366,6 @@ class Tensor:
                 return Tensor.from_numpy(
                     np.array([other], dtype=np.dtype(DTYPE_NAMES[dtype])),
                     dtype=dtype)
-            # dtype outside the numpy round-trip table: build f32, then cast
             return Tensor.from_numpy(
                 np.array([float(other)], dtype=np.float32)).cast(dtype)
         return None
@@ -734,7 +719,7 @@ class Tensor:
         """Elementwise power (torch.Tensor.pow); tensor or scalar exponent."""
         if isinstance(other, Tensor):
             return Tensor(lib.cml_pow(self._tensor, other._tensor))
-        return self.__pow__(other)  # scalar exponent, like torch.Tensor.pow
+        return self.__pow__(other)
 
     def clamp(self, min_val, max_val):
         """Clamp elements into ``[min_val, max_val]`` (torch.Tensor.clamp)."""
@@ -914,15 +899,11 @@ class Tensor:
             pairs = [(int(pad_widths), int(pad_widths))] * nd
         elif isinstance(pad_widths, (list, tuple)) and len(pad_widths) > 0 \
                 and isinstance(pad_widths[0], (list, tuple)):
-            # nested per-dim (before, after), dim order
             if len(pad_widths) != nd:
                 raise ValueError(f"pad: expected {nd} (before, after) pairs, "
                                  f"got {len(pad_widths)}")
             pairs = [(int(p[0]), int(p[1])) for p in pad_widths]
         else:
-            # flat sequence of ints, torch order: last dim first. Fewer than
-            # 2*nd ints pad only the trailing dims (leading dims untouched),
-            # like torch.nn.functional.pad.
             flat = [int(w) for w in pad_widths]
             if len(flat) % 2 != 0 or len(flat) > 2 * nd:
                 raise ValueError(f"pad: expected up to {2 * nd} ints (even count) "
@@ -1168,7 +1149,7 @@ class Tensor:
         """Run a C comparison wrapper and promote its bool result to a float 0/1
         mask (staying lazy), matching the rest of the Python comparison API."""
         o = other if isinstance(other, Tensor) else Tensor(np.array([other], dtype=np.float32))
-        one = Tensor(np.ones(1, dtype=np.float32))  # held so it is not freed mid-call
+        one = Tensor(np.ones(1, dtype=np.float32))
         return Tensor(lib.cml_mul(cfn(self._tensor, o._tensor), one._tensor))
 
     def lt(self, other) -> "Tensor":
@@ -1350,7 +1331,7 @@ class Tensor:
         if self._tensor is None or self._tensor == ffi.NULL:
             raise RuntimeError("Cannot convert null tensor to numpy")
 
-        if self.numel == 0:  # an empty tensor has no buffer to read
+        if self.numel == 0:
             return np.empty(self.shape, dtype=DTYPE_TO_NUMPY.get(self.dtype, np.float32))
 
         lib.tensor_ensure_executed(self._tensor)
@@ -1409,8 +1390,6 @@ class Tensor:
 
         shape_array = ffi.new("int[]", shape)
         data_ptr = ffi.cast("void*", arr.ctypes.data)
-        # Pass the dtype through - a NULL config defaults to float32, which
-        # reinterprets non-f32 array bytes as float garbage.
         config = ffi.new("TensorConfig*", {"dtype": target_dtype, "has_dtype": True})
         c_tensor = lib.tensor_from_data(data_ptr, shape_array, len(shape), config)
         if c_tensor == ffi.NULL:
@@ -1559,8 +1538,6 @@ class Tensor:
                                          ffi.new("int[]", ends), len(shp)))
         steps = [1] * len(shp)
         steps[dim] = step
-        # cffi does not keep an array alive through a struct field that points at
-        # it, so the arrays must be held in locals for the duration of the call.
         c_start, c_end, c_step = (ffi.new("int[]", v) for v in (starts, ends, steps))
         params = ffi.new("SliceParams*", {"start": c_start, "end": c_end,
                                           "step": c_step, "num_dims": len(shp)})
@@ -1622,11 +1599,9 @@ class Tensor:
                     stride *= shape[i]
                 return lib.tensor_get_float(self._tensor, flat_idx)
 
-        # General path: normalize to a tuple of per-dim items.
         items = idx if isinstance(idx, tuple) else (idx,)
         nd = self.ndim
 
-        # Expand Ellipsis into enough full slices to fill the remaining dims.
         n_ellipsis = sum(1 for it in items if it is Ellipsis)
         if n_ellipsis > 1:
             raise IndexError("an index can only have a single ellipsis ('...')")
@@ -1640,7 +1615,7 @@ class Tensor:
         for item in items:
             if item is None:
                 t = t.unsqueeze(dim)
-                continue  # newaxis does not consume a source dim
+                continue
             shp = t.shape
             if dim >= len(shp):
                 raise IndexError(
@@ -1655,34 +1630,27 @@ class Tensor:
                     raise IndexError(
                         f"index {item} out of range for dimension {dim} with size {size}")
                 t = t._shrink_dim(dim, i, i + 1).squeeze(dim)
-                continue  # consumed the dim
+                continue
 
             if isinstance(item, slice):
                 s, e, st = item.indices(size)
                 if st < 0:
-                    # x[s:e:-k] == flip(x)[L-1-s : L-1-e : k] along this axis,
-                    # which keeps reversing slices lazy and differentiable.
                     t = t.flip(dim)
                     s, e, st = size - 1 - s, size - 1 - e, -st
                 t = t._shrink_dim(dim, s, max(s, e), st)
                 dim += 1
                 continue
 
-            # list / ndarray / Tensor: integer-array or boolean-mask index.
             if isinstance(item, (list, np.ndarray, Tensor)):
                 if isinstance(item, Tensor):
                     arr = item.numpy()
                 else:
                     arr = np.asarray(item)
-                # Comparisons currently yield f32 0/1 tensors - accept them
-                # (and any all-0/1 array) as boolean masks.
                 is_mask = arr.dtype == bool or (
                     arr.dtype.kind == "f" and arr.size > 0
                     and bool(((arr == 0) | (arr == 1)).all()))
                 if is_mask:
                     if arr.ndim == len(t.shape) - dim:
-                        # Full-rank mask over the remaining dims: flattened
-                        # selection (torch/numpy semantics).
                         mt = item if isinstance(item, Tensor) else \
                             Tensor.from_numpy(arr.astype(np.float32))
                         return Tensor(lib.cml_masked_select(t._tensor, mt._tensor))
@@ -1704,9 +1672,6 @@ class Tensor:
                         raise IndexError(
                             f"index out of range for dimension {dim} with size {size}")
                     sel = np.where(sel < 0, sel + size, sel)
-                    # uop_gather takes flat 1-D indices; restore the index
-                    # array's shape on the output (torch advanced-indexing
-                    # semantics: result = index.shape + remaining dims).
                     rest = tuple(t.shape[dim + 1:])
                     t = t._gather_indices(sel.reshape(-1), dim)
                     want = tuple(int(v) for v in arr.shape) + rest
@@ -1847,9 +1812,6 @@ class Tensor:
         config = _make_config(dtype, device)
         return Tensor(lib.cml_linspace(float(start), float(end), int(steps), config))
 
-    # torch-style dtype shorthands. Kept last in the class body: names such as
-    # `int` and `bool` would otherwise shadow the builtins for any later
-    # class-level expression.
     def float(self) -> "Tensor":
         """Cast to float32 (torch.Tensor.float)."""
         return self.cast(DTYPE_FLOAT32)

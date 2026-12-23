@@ -40,7 +40,6 @@ from cml import distributions
 from cml import sparse
 from cml import func
 
-# Convenience top-level access (PyTorch-style: cml.Adam, cml.Linear, cml.ReLU).
 from cml.optim import (
     Adam, SGD, RMSprop, AdaGrad, AdamW, NAdam, Adamax, Adadelta, LAMB, LARS, Muon,
 )

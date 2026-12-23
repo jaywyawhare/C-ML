@@ -54,7 +54,6 @@ def bench_fused(N, iters):
     a = cml.Tensor(np.random.rand(N, N).astype(np.float32))
     b = cml.Tensor(np.random.rand(N, N).astype(np.float32))
     bias = cml.Tensor(np.full((N,), 0.5, dtype=np.float32))
-    # lazy chain: the fuser sees matmul -> add -> relu as one group
     def fused():
         return ((a @ b) + bias).relu()
     for _ in range(2):

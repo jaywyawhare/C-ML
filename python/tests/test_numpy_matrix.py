@@ -41,8 +41,6 @@ def check(name, x, fn_cml, fn_np=None, shape_exact=True, equal_nan=False):
     want = np.asarray(fn_np(np.array(x, dtype=np.float32)), dtype=np.float64)
     gs, ws = got.shape, want.shape
     if shape_exact and gs != ws:
-        # reductions returning [1] instead of scalar () are a convention
-        # difference, not a value error - compare raveled values
         if got.size == want.size:
             if not np.allclose(got.ravel(), want.ravel(), rtol=RTOL, atol=1e-5,
                                equal_nan=equal_nan):
@@ -59,32 +57,26 @@ B = [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
 V = [0.4, 1.2, 2.1, -0.7]
 
 CASES = [
-    # arithmetic
     ("add",       A, lambda t: t + make(B),      lambda x: x + np.array(B)),
     ("sub",       A, lambda t: t - make(B),      lambda x: x - np.array(B)),
     ("mul",       A, lambda t: t * make(B),      lambda x: x * np.array(B)),
     ("div",       A, lambda t: t / make(B),      lambda x: x / np.array(B)),
     ("neg",       A, lambda t: -t,               lambda x: -x),
-    # reductions
     ("sum",       A, lambda t: t.sum(),          np.sum),
     ("mean",      A, lambda t: t.mean(),         np.mean),
     ("max",       A, lambda t: t.max(),          np.max),
     ("min",       A, lambda t: t.min(),          np.min),
-    # cml convention: no-dim var/std = GLOBAL UNBIASED (torch-like);
-    # numpy's default is biased, hence ddof=1 here
     ("var",       A, lambda t: t.var(),          lambda x: x.var(ddof=1)),
     ("std",       A, lambda t: t.std(),          lambda x: x.std(ddof=1)),
     ("sum_d1",    A, lambda t: t.sum(1),         lambda x: x.sum(1)),
     ("mean_d1",   A, lambda t: t.mean(1),        lambda x: x.mean(1)),
     ("argmax_d1", A, lambda t: t.argmax(1),      lambda x: x.argmax(1)),
     ("argmin_d1", A, lambda t: t.argmin(1),      lambda x: x.argmin(1)),
-    # shape
     ("reshape",   A, lambda t: t.reshape(3, 2),  lambda x: x.reshape(3, 2)),
     ("transpose", A, lambda t: t.transpose(0, 1),lambda x: x.T),
     ("flatten",   A, lambda t: t.flatten(),      lambda x: x.ravel()),
     ("squeeze",   np.array(A)[None], lambda t: t.squeeze(), np.squeeze),
     ("flip_d1",   A, lambda t: t.flip(1),        lambda x: np.flip(x, 1)),
-    # unary math (inputs kept inside each function's real domain)
     ("exp",       V, lambda t: t.exp(),          np.exp),
     ("log",       V[1:], lambda t: t.log(),     np.log),
     ("sqrt",      V, lambda t: t.sqrt(),         np.sqrt),
@@ -101,8 +93,6 @@ CASES = [
     ("round",     [0.5, 1.6], lambda t: t.round(), np.round),
     ("sigmoid",   V, lambda t: t.sigmoid(),      lambda x: 1/(1+np.exp(-x))),
     ("rsqrt",     V[1:], lambda t: t.rsqrt(),    lambda x: 1/np.sqrt(x)),
-    # binary / other
-    # cml convention: prod(dim=-1) reduces the last axis (global prod via .prod(0).prod(0))
     ("prod_last", A, lambda t: t.prod(),           lambda x: x.prod(-1)),
     ("matmul",    A, lambda t: t.matmul(t.transpose(0, 1)), lambda x: x @ x.T),
     ("dot_1d",    V, lambda t: t.dot(t),        lambda x: float(x @ x)),
@@ -115,7 +105,6 @@ CASES = [
     ("logaddexp", A, lambda t: t.logaddexp(1.0), lambda x: np.logaddexp(x, 1.0)),
     ("one_hot",   [0.0, 2.0, 1.0], lambda t: t.one_hot(3),
      lambda x: np.eye(3, dtype=np.float32)[x.astype(int)]),
-    # long-tail reductions / indexing / pad (added 2026-08-26)
     ("cumsum",    A, lambda t: t.cumsum(-1),     lambda x: np.cumsum(x, -1)),
     ("cumprod",   V[:3], lambda t: t.cumprod(-1),lambda x: np.cumprod(x, -1)),
     ("argsort",   A, lambda t: t.argsort(1),      lambda x: x.argsort(1)),
@@ -151,7 +140,7 @@ def test_breadth_matrix():
                 for n, f, w in CONSTRUCTORS]
 
     ok     = [r for r in results if r[1] == "ok" or r[1].startswith("ok (")]
-    conv   = [r for r in results if r[1].startswith("ok (")]     # shape conventions
+    conv   = [r for r in results if r[1].startswith("ok (")]
     unbound= [r for r in results if r[1].startswith("not bound")]
     broken = [r for r in results if r not in ok and r not in unbound and r not in conv]
 
@@ -162,10 +151,8 @@ def test_breadth_matrix():
     for n, st in unbound:
         print(f"  missing {n}: {st}")
 
-    # anything bound must be numerically correct
     assert not broken, f"{len(broken)} bound-but-wrong ops: {broken}"
 
-    # core set must exist and agree with numpy
     CORE = {"add", "mul", "matmul", "sum", "mean", "exp", "sqrt",
             "transpose", "sigmoid"}
     have = {n for n, _ in ok}

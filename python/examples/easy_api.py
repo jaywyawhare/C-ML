@@ -30,7 +30,6 @@ def simple_training_example():
     cml.init()
     cml.seed(42)
 
-    # Create data
     print("Creating synthetic data...")
     X_train = cml.randn([100, 20])
     y_train = cml.randn([100, 5])
@@ -38,11 +37,9 @@ def simple_training_example():
     X_test = cml.randn([20, 20])
     y_test = cml.randn([20, 5])
 
-    # Build model with one line!
     print("Building model...")
     model = build_model([20, 64, 32, 5], dropout=0.2)
 
-    # Train with one line!
     print("Training...\n")
     losses = train_model(
         model,
@@ -74,17 +71,13 @@ def metrics_tracking_example():
     cml.init()
     cml.seed(42)
 
-    # Create data
     X_train = cml.randn([64, 10])
     y_train = cml.zeros([64, 5])
 
-    # Build model
     model = build_model([10, 32, 16, 5])
 
-    # Create optimizer
     optimizer = cml.create_optimizer(model, "adam", learning_rate=0.001)
 
-    # Create metrics tracker
     metrics = MetricsTracker()
 
     print("Training with metrics tracking...\n")
@@ -99,8 +92,7 @@ def metrics_tracking_example():
         cml.backward(loss)
         optimizer.step()
 
-        # Log metrics
-        metrics.log("loss", 0.5)  # Simplified
+        metrics.log("loss", 0.5)
 
         if (epoch + 1) % 1 == 0:
             print(f"Epoch {epoch+1}: {metrics}")
@@ -120,38 +112,32 @@ def early_stopping_example():
     cml.init()
     cml.seed(42)
 
-    # Create data
     X_train = cml.randn([64, 10])
     y_train = cml.zeros([64, 5])
     X_val = cml.randn([16, 10])
     y_val = cml.zeros([16, 5])
 
-    # Build model
     model = build_model([10, 32, 16, 5])
     optimizer = cml.create_optimizer(model, "adam", learning_rate=0.01)
 
-    # Create early stopping
     early_stop = EarlyStopping(patience=3)
 
     print("Training with early stopping...\n")
     model.set_training(True)
 
     for epoch in range(20):
-        # Train
         optimizer.zero_grad()
         output = model(X_train)
         loss = cml.mse_loss(output, y_train)
         cml.backward(loss)
         optimizer.step()
 
-        # Validate
         model.set_training(False)
         val_output = model(X_val)
         val_loss = cml.mse_loss(val_output, y_val)
         model.set_training(True)
 
-        # Check early stopping
-        should_stop = early_stop(0.5)  # Simplified loss value
+        should_stop = early_stop(0.5)
 
         print(f"Epoch {epoch+1}: Loss computed")
 
@@ -171,7 +157,6 @@ def context_manager_example():
 
     print("Training on different devices...\n")
 
-    # CPU training
     with TrainingContext(device="cpu", dtype="float32"):
         print("Training on CPU with float32...")
         model = build_model([10, 20, 5])
@@ -189,19 +174,16 @@ def dataset_loader_example():
     cml.init()
     cml.seed(42)
 
-    # Create dataset
     X = cml.randn([100, 10])
     y = cml.zeros([100, 5])
     dataset = cml.create_dataset(X, y)
 
     print(f"Dataset created: {len(dataset)} samples\n")
 
-    # Create dataloader
     loader = cml.create_dataloader(dataset, batch_size=16)
 
     print(f"DataLoader created: {len(loader)} batches\n")
 
-    # Iterate through batches
     model = build_model([10, 20, 5])
     model.set_training(True)
 
@@ -225,21 +207,16 @@ def combined_example():
     cml.seed(42)
 
     with TrainingContext(device="cpu", dtype="float32"):
-        # Create data
         X_train = cml.randn([100, 20])
         y_train = cml.randn([100, 5])
 
-        # Build model
         model = build_model([20, 64, 32, 5], dropout=0.2)
 
-        # Create optimizer and scheduler
         optimizer = cml.create_optimizer(model, "adam", lr=0.01)
         scheduler = cml.LearningRateScheduler(optimizer, decay=0.95)
 
-        # Track metrics
         metrics = MetricsTracker()
 
-        # Early stopping
         early_stop = cml.EarlyStopping(patience=5)
 
         print("Training with all features enabled...\n")
@@ -254,13 +231,10 @@ def combined_example():
             cml.backward(loss)
             optimizer.step()
 
-            # Update learning rate
             scheduler.step()
 
-            # Track metrics
             metrics.log("loss", 0.5)
 
-            # Check early stopping
             if early_stop(0.5):
                 print("\nEarly stopping!")
                 break
@@ -275,7 +249,6 @@ def combined_example():
 
 
 if __name__ == "__main__":
-    # Run all examples
     simple_training_example()
     metrics_tracking_example()
     early_stopping_example()
