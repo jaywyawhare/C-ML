@@ -198,8 +198,7 @@ typedef struct {
 } BERTModel;
 
 /**
- * Forward: token + position + segment-0 embeddings and norm, the encoder stack, then the
- * pooler (tanh(dense(h_CLS))).
+ * Encode token ids and return the pooled first-token output; NULL on failure.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)

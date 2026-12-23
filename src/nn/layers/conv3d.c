@@ -9,8 +9,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.Conv3d forward: cross-correlate a 5D input [N, C_in, D, H, W] with the weight via
- * uop_conv3d. Returns NULL on non-5D input.
+ * Convolve a [N, C_in, D, H, W] input with the layer's weight; NULL on rank or channel mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -59,8 +58,7 @@ static void conv3d_free(Module* module) {
 }
 
 /**
- * Construct a cubic-kernel Conv3d (groups=1); weight is Kaiming-init, bias U(+-1/sqrt(fan_in))
- * added when use_bias. Returns NULL on failure.
+ * Create a Conv3d layer with a cubic kernel and one group; NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param kernel_size (int)

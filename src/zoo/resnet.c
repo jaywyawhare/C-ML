@@ -55,8 +55,7 @@ static void residual_block_free(Module* module) {
 }
 
 /**
- * Allocate a residual block named @p name with an empty conv stack, plus the
- * 1x1 projection shortcut when the shape changes.
+ * Create a residual block with an empty conv stack and a shortcut if the shape changes.
  * @param name (const char*)
  * @param in_channels (int)
  * @param out_channels (int)

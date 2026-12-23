@@ -181,8 +181,7 @@ typedef struct {
 } GPT2Model;
 
 /**
- * Forward: token + positional embeddings, transformer stack, final norm, then logits from the LM
- * head tied to the token embedding (as in GPT-2).
+ * Compute next-token logits for token ids; NULL if the sequence is too long.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)

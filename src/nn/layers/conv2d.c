@@ -11,8 +11,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.Conv2d forward: grouped cross-correlation of a 4D input [N, C_in, H, W] with the
- * weight via uop_conv2d. Validates rank/channels; returns NULL on mismatch or op failure.
+ * Convolve a [N, C_in, H, W] input with the layer's weight; NULL on rank or channel mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)

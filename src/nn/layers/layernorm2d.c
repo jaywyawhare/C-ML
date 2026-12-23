@@ -6,8 +6,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Channels-first LayerNorm (ConvNeXt/Detectron2 LayerNorm2d): normalize each [N, :, H, W] channel
- * vector over C, then the optional per-channel affine. Expects 4D [N,C,H,W]; NULL on mismatch.
+ * Normalize a [N, C, H, W] input over C at each pixel; NULL on a shape mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -57,10 +56,9 @@ static void layernorm2d_free(Module* module) {
 }
 
 /**
- * Construct a LayerNorm2d layer over num_channels; allocates weight/bias when affine.
- * eps falls back to 1e-5 if non-positive. Returns NULL on failure.
+ * Create a LayerNorm2d layer over num_channels channels; NULL on failure.
  * @param num_channels (int)
- * @param eps (float)
+ * @param eps (float) - 1e-5 if not positive
  * @param affine (bool)
  * @param dtype (DType)
  * @param device (DeviceType)

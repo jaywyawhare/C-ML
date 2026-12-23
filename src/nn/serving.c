@@ -76,9 +76,8 @@ CMLServingConfig cml_serving_default_config(void) {
 }
 
 /**
- * Create a serving context: allocate the request queue and active-batch arrays, clamping
- * limits.
- * @param config (const CMLServingConfig*)
+ * Create a serving context with its request queue and batch arrays; NULL on failure.
+ * @param config (const CMLServingConfig*) - limits are clamped to the supported range
  * @return (CMLServingContext*)
  */
 CMLServingContext* cml_serving_create(const CMLServingConfig* config) {
@@ -227,8 +226,7 @@ static int serving_argmax(const float* logits, int n) {
 }
 
 /**
- * Sample a token from logits using the request's bias, penalties, warpers and RNG; greedy when
- * temperature <= 0.
+ * Sample a token with the request's bias, penalties and filters; greedy if temperature <= 0.
  * @param logits (const float*)
  * @param vocab (int)
  * @param req (CMLSequenceRequest*)
@@ -343,9 +341,7 @@ static int serving_generate_one(CMLServingContext* ctx, CMLSequenceRequest* req)
 }
 
 /**
- * The request whose sequence state the model holds: the in-progress decoding request if any,
- * else the oldest decoding one. The forward callback carries no sequence handle, so requests are
- * decoded one at a time; interleaving them would mix their KV state.
+ * Return the decoding request already in progress, else the oldest one; NULL if none.
  * @param ctx (CMLServingContext*)
  * @return (CMLSequenceRequest*)
  */
@@ -528,8 +524,7 @@ const int* cml_serving_get_tokens(CMLServingContext* ctx, int request_id, int* o
 }
 
 /**
- * Finalize an active request: update timing/throughput stats, free it, and evict it from
- * the batch.
+ * Finish and free an active request, updating the stats; returns -1 if it is not active.
  * @param ctx (CMLServingContext*)
  * @param request_id (int)
  * @return (int)

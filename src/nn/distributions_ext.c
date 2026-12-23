@@ -63,7 +63,7 @@ static Tensor* lbeta(Tensor* a, Tensor* b) {
 }
 
 /**
- * Float32 config on t's device.
+ * Execute t and allocate a detached float32 output of its shape for sampling; NULL on failure.
  * @param t (Tensor*)
  * @return (TensorConfig)
  */
@@ -96,8 +96,7 @@ static Tensor* sampler_out(Tensor* t, float** od, size_t* n, CMLRNGState** rng) 
 }
 
 /**
- * Draw detached U(0,1) of ref's shape and map each element through fn into a
- * fresh detached noise tensor.
+ * Return a new detached tensor of ref's shape holding fn applied to U(0,1) samples.
  * @param ref (Tensor*)
  * @param fn (float (*)(float))
  * @return (Tensor*)
@@ -352,8 +351,7 @@ Tensor* cml_cauchy_log_prob(Tensor* loc, Tensor* scale, Tensor* value) {
 Tensor* cml_cauchy_entropy(Tensor* scale) { return scale ? add_c(cml_log(scale), LOG_4PI) : NULL; }
 
 /**
- * Draw a Gamma(shape, 1) variate (Marsaglia-Tsang); shape<1 uses the boosting
- * identity G(a) = G(a+1) * U^(1/a).
+ * Draw one Gamma(shape, 1) sample; NAN when shape is not positive and finite.
  * @param rng (CMLRNGState*)
  * @param shape (float)
  * @return (float)
@@ -707,8 +705,7 @@ Tensor* cml_studentt_entropy(Tensor* df, Tensor* scale) {
 }
 
 /**
- * Draw a Poisson(lam) variate: Knuth's multiplication method below lam 30, a
- * clamped normal approximation above.
+ * Draw one Poisson(lam) sample, using a rounded normal approximation when lam is 30 or more.
  * @param rng (CMLRNGState*)
  * @param lam (float)
  * @return (float)

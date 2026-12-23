@@ -34,8 +34,7 @@ typedef struct {
 #define CELL_WEIGHTS(c) ((CellWeights){(c)->weight_ih, (c)->weight_hh, (c)->bias_ih, (c)->bias_hh})
 
 /**
- * Module-interface stub shared by the cells: the generic forward cannot carry recurrent state, so
- * it always returns NULL; call rnn_cell_forward/lstm_cell_forward/gru_cell_forward instead.
+ * Return NULL always, because recurrent cells need state and have their own forward functions.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -70,13 +69,12 @@ static Tensor* cell_zero_state(Tensor* ih, int hidden_size) {
 }
 
 /**
- * One recurrent step from a precomputed input projection ih [batch, gates*H]: updates *h (and *c
- * for LSTM) in place; a NULL state is treated as zeros. Returns -1 if any op fails.
+ * Advance the hidden (and LSTM cell) state one step in place; returns -1 if an op fails.
  * @param kind (RecurrentKind)
  * @param w (const CellWeights*)
- * @param ih (Tensor*)
- * @param h (Tensor**)
- * @param c (Tensor**)
+ * @param ih (Tensor*) - input projection [batch, gates * hidden]
+ * @param h (Tensor**) - a NULL state is treated as zeros
+ * @param c (Tensor**) - LSTM only
  * @return (int)
  */
 static int recurrent_step(RecurrentKind kind, const CellWeights* w, Tensor* ih, Tensor** h,
@@ -112,11 +110,10 @@ static int recurrent_step(RecurrentKind kind, const CellWeights* w, Tensor* ih, 
 }
 
 /**
- * torch.nn.RNNCell step: h' = tanh(input @ W_ih^T + hidden @ W_hh^T + b_ih + b_hh). A NULL hidden
- * is treated as zeros. Returns NULL on NULL cell/input.
+ * Run one tanh RNN step and return the new hidden state; NULL on failure.
  * @param cell (RNNCell*)
  * @param input (Tensor*)
- * @param hidden (Tensor*)
+ * @param hidden (Tensor*) - NULL for zeros
  * @return (Tensor*)
  */
 Tensor* rnn_cell_forward(RNNCell* cell, Tensor* input, Tensor* hidden) {
@@ -205,12 +202,11 @@ RNNCell* nn_rnn_cell(int input_size, int hidden_size, bool use_bias, DType dtype
 }
 
 /**
- * torch.nn.LSTMCell step: compute the four gates, then c' = f*c_prev + i*g and h' = o*tanh(c'),
- * writing h'/c' to h_out/c_out (NULL on failure). NULL h_prev/c_prev are treated as zeros.
+ * Run one LSTM step; h_out and c_out receive the new states, or NULL on failure.
  * @param cell (LSTMCell*)
  * @param input (Tensor*)
- * @param h_prev (Tensor*)
- * @param c_prev (Tensor*)
+ * @param h_prev (Tensor*) - NULL for zeros
+ * @param c_prev (Tensor*) - NULL for zeros
  * @param h_out (Tensor**)
  * @param c_out (Tensor**)
  * @return (void)
@@ -265,11 +261,10 @@ LSTMCell* nn_lstm_cell(int input_size, int hidden_size, bool use_bias, DType dty
 }
 
 /**
- * torch.nn.GRUCell step: reset/update/new gates giving h' = (1-z)*n + z*hidden. A NULL hidden is
- * treated as zeros. Returns NULL on NULL cell/input.
+ * Run one GRU step and return the new hidden state; NULL on failure.
  * @param cell (GRUCell*)
  * @param input (Tensor*)
- * @param hidden (Tensor*)
+ * @param hidden (Tensor*) - NULL for zeros
  * @return (Tensor*)
  */
 Tensor* gru_cell_forward(GRUCell* cell, Tensor* input, Tensor* hidden) {
@@ -362,15 +357,13 @@ static Tensor* transpose_01(Tensor* src) {
 }
 
 /**
- * Run one direction of one layer: the input projection is one matmul over the whole sequence,
- * then the recurrence walks the steps (reversed when reverse). Returns the stacked [seq, batch, H]
- * outputs and writes the final states, or NULL on failure.
+ * Run one direction of one layer, returning [seq, batch, hidden] outputs; NULL on failure.
  * @param spec (const RecurrentSpec*)
  * @param w (const CellWeights*)
  * @param x (Tensor*) [seq, batch, feat]
  * @param reverse (bool)
  * @param steps (Tensor**) scratch of seq entries
- * @param h (Tensor**)
+ * @param h (Tensor**) - updated to the final state
  * @param c (Tensor**)
  * @return (Tensor*)
  */
@@ -390,8 +383,7 @@ static Tensor* recurrent_direction(const RecurrentSpec* spec, const CellWeights*
 }
 
 /**
- * Shared multi-layer, optionally bidirectional recurrence behind rnn/lstm/gru_forward. Writes the
- * sequence output and stacked final states; all outputs stay NULL on failure.
+ * Run a multi-layer, optionally bidirectional recurrence; all outputs are NULL on failure.
  * @param spec (const RecurrentSpec*)
  * @param input (Tensor*)
  * @param h_0 (Tensor*)
@@ -464,8 +456,7 @@ done:
 }
 
 /**
- * Module-interface forward: run rnn_forward with a zero initial state and return just the
- * sequence output (h_n is discarded, like torch's second return value).
+ * Run the RNN from a zero state and return only the sequence output.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -497,8 +488,7 @@ static void rnn_free(Module* module) {
 }
 
 /**
- * Construct a multi-layer (optionally bidirectional) torch.nn.RNN, building one RNNCell per
- * layer/direction and registering their parameters. Returns NULL on failure.
+ * Create a multi-layer RNN with one cell per layer and direction; NULL on failure.
  * @param input_size (int)
  * @param hidden_size (int)
  * @param num_layers (int)
@@ -586,8 +576,7 @@ void rnn_forward(RNN* rnn, Tensor* input, Tensor* h_0, Tensor** output, Tensor**
 }
 
 /**
- * Module-interface forward: run lstm_forward with zero initial states and return just the
- * sequence output (h_n, c_n discarded).
+ * Run the LSTM from zero states and return only the sequence output.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -620,8 +609,7 @@ static void lstm_free(Module* module) {
 }
 
 /**
- * Construct a multi-layer (optionally bidirectional) torch.nn.LSTM, building one LSTMCell per
- * layer/direction and registering their parameters. Returns NULL on failure.
+ * Create a multi-layer LSTM with one cell per layer and direction; NULL on failure.
  * @param input_size (int)
  * @param hidden_size (int)
  * @param num_layers (int)
@@ -714,8 +702,7 @@ void lstm_forward(LSTM* lstm, Tensor* input, Tensor* h_0, Tensor* c_0, Tensor** 
 }
 
 /**
- * Module-interface forward: run gru_forward with a zero initial state and return just the
- * sequence output (h_n discarded).
+ * Run the GRU from a zero state and return only the sequence output.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -747,8 +734,7 @@ static void gru_free(Module* module) {
 }
 
 /**
- * Construct a multi-layer (optionally bidirectional) torch.nn.GRU, building one GRUCell per
- * layer/direction and registering their parameters. Returns NULL on failure.
+ * Create a multi-layer GRU with one cell per layer and direction; NULL on failure.
  * @param input_size (int)
  * @param hidden_size (int)
  * @param num_layers (int)

@@ -12,8 +12,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.MaxPool2d forward over 4D [N,C,H,W] via uop_maxpool2d; NULL on bad rank
- * or non-positive output size.
+ * Max-pool a [N, C, H, W] input; NULL on a bad rank or non-positive output size.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -67,12 +66,11 @@ static Tensor* maxpool2d_forward(Module* module, Tensor* input) {
 static void maxpool2d_free(Module* module) { cml_free(module); }
 
 /**
- * Construct a square-window MaxPool2d; stride/dilation <= 0 default to kernel_size/1. NULL on
- * failure.
+ * Create a square-window MaxPool2d; NULL on failure.
  * @param kernel_size (int)
- * @param stride (int)
+ * @param stride (int) - kernel_size if not positive
  * @param padding (int)
- * @param dilation (int)
+ * @param dilation (int) - 1 if not positive
  * @param ceil_mode (bool)
  * @return (MaxPool2d*)
  */
@@ -100,8 +98,7 @@ MaxPool2d* nn_maxpool2d(int kernel_size, int stride, int padding, int dilation, 
 }
 
 /**
- * torch.nn.AvgPool2d forward over 4D [N,C,H,W] via uop_avgpool2d, honoring count_include_pad.
- * NULL on bad rank or non-positive output size.
+ * Average-pool a [N, C, H, W] input; NULL on a bad rank or non-positive output size.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -203,12 +200,11 @@ static Tensor* maxpool3d_forward(Module* module, Tensor* input) {
 static void maxpool3d_free(Module* module) { cml_free(module); }
 
 /**
- * Construct a cubic-window MaxPool3d; stride/dilation <= 0 default to kernel_size/1. NULL on
- * failure.
+ * Create a cubic-window MaxPool3d; NULL on failure.
  * @param kernel_size (int)
- * @param stride (int)
+ * @param stride (int) - kernel_size if not positive
  * @param padding (int)
- * @param dilation (int)
+ * @param dilation (int) - 1 if not positive
  * @param ceil_mode (bool)
  * @return (MaxPool3d*)
  */

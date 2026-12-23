@@ -36,12 +36,11 @@ Tensor* tensor_stack(Tensor** tensors, int num_tensors, int dim) {
 }
 
 /**
- * Split `tensor` along `dim` into `num_splits` slice views (explicit `split_sizes`
- * or near-equal chunks). Returns a newly allocated array of tensors, or NULL.
+ * Split a tensor along dim into views; the caller frees the returned array.
  * @param tensor (Tensor*)
  * @param num_splits (int)
  * @param dim (int)
- * @param split_sizes (int*)
+ * @param split_sizes (int*) - NULL for near-equal pieces
  * @return (Tensor**)
  */
 Tensor** tensor_split(Tensor* tensor, int num_splits, int dim, int* split_sizes) {
@@ -202,11 +201,9 @@ static Tensor* gather_lazy(Tensor* input, Tensor* indices, int dim) {
 }
 
 /**
- * Gather along `dim` by `indices`. 1-D indices use the lazy uop_gather; multi-dim
- * indices must match `input`'s rank and run eagerly, or lazily when `input` is being
- * differentiated. NULL on error.
+ * Gather elements along dim by index; NULL on a shape mismatch.
  * @param input (Tensor*)
- * @param indices (Tensor*)
+ * @param indices (Tensor*) - 1-D, or the same rank as input
  * @param dim (int)
  * @return (Tensor*)
  */

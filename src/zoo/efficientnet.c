@@ -222,10 +222,9 @@ static Module* build_efficientnet(const EfficientNetConfig* cfg) {
 }
 
 /**
- * torchvision efficientnet_b<i> config: width/depth multipliers, dropout and BatchNorm eps
- * (1e-3 for B5-B7, default 1e-5 otherwise).
+ * Return the config of EfficientNet variant B0 to B7.
  * @param variant (int)
- * @param num_classes (int)
+ * @param num_classes (int) - 1000 if not positive
  * @return (EfficientNetConfig)
  */
 static EfficientNetConfig variant_config(int variant, int num_classes) {

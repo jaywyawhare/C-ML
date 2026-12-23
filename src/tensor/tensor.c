@@ -53,8 +53,7 @@ Tensor* tensor_struct_new(void) {
 }
 
 /**
- * Resolve a (possibly NULL) config into a concrete dtype/device, applying the
- * defaults for a NULL config and expanding DEVICE_AUTO to the best device.
+ * Resolve a config to a dtype and device, using defaults when it is NULL.
  * @param config (const TensorConfig*)
  * @param dtype (DType*)
  * @param device (DeviceType*)
@@ -76,8 +75,7 @@ static void resolve_config(const TensorConfig* config, DType* dtype, DeviceType*
 }
 
 /**
- * Allocate an eager, contiguous tensor that owns a fresh (uninitialized) data
- * buffer. Returns NULL on bad args or overflow/OOM.
+ * Create a contiguous tensor with its own uninitialized buffer; NULL on failure.
  * @param dtype (DType)
  * @param device (DeviceType)
  * @param ndim (int)
@@ -265,8 +263,7 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
 }
 
 /**
- * Return `t`'s data pointer, forcing lazy execution (and refreshing shape from
- * the IR node) if needed; NULL if execution fails.
+ * Return a tensor's data pointer, executing it first if lazy; NULL if execution fails.
  * @param t (Tensor*)
  * @return (void*)
  */
@@ -320,8 +317,7 @@ size_t cml_dtype_size(DType dtype) {
 }
 
 /**
- * Human-readable name for a dtype (e.g. "float32", "bfloat16"), for diagnostics
- * and graph/kernel export. Returns "unknown" for an unrecognized value.
+ * Return a dtype's name, such as "float32", or "unknown".
  * @param dtype (DType)
  * @return (const char*)
  */
@@ -392,8 +388,7 @@ static DType dtype_signed_of_size(size_t bytes) {
 }
 
 /**
- * Symmetric binary-op type promotion: the smallest dtype that holds both operands' values,
- * following PyTorch (fp16 with bf16 gives fp32, uint8 with int8 gives int16).
+ * Return the smallest dtype that can hold values of both dtypes.
  * @param dtype1 (DType)
  * @param dtype2 (DType)
  * @return (DType)
@@ -431,11 +426,10 @@ DType cml_promote_dtype(DType dtype1, DType dtype2) {
 }
 
 /**
- * Compute the element count of `shape` with rank, overflow and negative-dim checks;
- * writes it to `*out`. Returns false on bad args or overflow.
+ * Compute the element count of a shape; returns false on a bad shape or overflow.
  * @param shape (const int*)
  * @param ndim (int)
- * @param out (size_t*)
+ * @param out (size_t*) - receives the count
  * @return (bool)
  */
 bool tensor_numel_checked(const int* shape, int ndim, size_t* out) {
@@ -473,8 +467,7 @@ size_t tensor_numel(int* shape, int ndim) {
 }
 
 /**
- * Elements per repeat when a shape tiles an output by trailing-dim broadcast (out[i] = in[i % n]),
- * allowing leading 1s; 0 when it does not.
+ * Return n such that out[i] = in[i % n] broadcasts the input shape, or 0 if none does.
  * @param in_shape (const int*)
  * @param in_ndim (int)
  * @param out_shape (const int*)
@@ -496,11 +489,10 @@ size_t tensor_trailing_bcast_numel(const int* in_shape, int in_ndim, const int* 
 }
 
 /**
- * Byte size of `numel` elements of `dtype` into `*out`, guarding overflow.
- * Returns false on an unknown dtype or overflow.
+ * Compute the byte size of numel elements; returns false on an unknown dtype or overflow.
  * @param numel (size_t)
  * @param dtype (DType)
- * @param out (size_t*)
+ * @param out (size_t*) - receives the size
  * @return (bool)
  */
 bool tensor_nbytes_checked(size_t numel, DType dtype, size_t* out) {
@@ -512,8 +504,7 @@ bool tensor_nbytes_checked(size_t numel, DType dtype, size_t* out) {
 }
 
 /**
- * Allocate row-major (contiguous) strides for `shape`; a scalar gets a 1-slot
- * array. Returns a newly allocated array the caller frees, or NULL on bad args.
+ * Return a new array of row-major strides for a shape; the caller frees it.
  * @param shape (int*)
  * @param ndim (int)
  * @return (size_t*)
@@ -561,8 +552,7 @@ bool tensor_check_is_contiguous(int* shape, size_t* strides, int ndim) {
 }
 
 /**
- * Minimum element count the backing storage must hold for the given shape/strides
- * (largest reachable offset plus one). 0 on bad args.
+ * Return the number of elements the storage needs for a shape and strides; 0 on bad args.
  * @param shape (int*)
  * @param strides (size_t*)
  * @param ndim (int)
@@ -703,8 +693,7 @@ void tensor_print(Tensor* t) {
 }
 
 /**
- * Read flat element `idx` as float, honoring strides/offset for views and
- * converting from any dtype. 0.0f on NULL/out-of-range or an unset buffer.
+ * Read element idx in logical order as a float; 0 if it is out of range or has no data.
  * @param t (Tensor*)
  * @param idx (size_t)
  * @return (float)
@@ -767,8 +756,7 @@ float tensor_get_float(Tensor* t, size_t idx) {
 }
 
 /**
- * Write `value` to flat element `idx`, honoring strides/offset and converting to
- * the tensor's dtype. No-op on NULL/out-of-range or an unset buffer.
+ * Write value to element idx in logical order; does nothing if it is out of range.
  * @param t (Tensor*)
  * @param idx (size_t)
  * @param value (float)
@@ -851,8 +839,7 @@ void tensor_set_float(Tensor* t, size_t idx, float value) {
 }
 
 /**
- * Reset `t`'s shape/ndim/numel/strides from `node`'s output shape (e.g. after a
- * reshape op). Returns 0 on success, -1 on bad node or OOM.
+ * Set a tensor's shape and strides from its IR node's output shape; returns -1 on failure.
  * @param t (Tensor*)
  * @param node (struct IRNode*)
  * @return (int)
@@ -1036,8 +1023,7 @@ bool tensor_is_contiguous(Tensor* t) {
 }
 
 /**
- * Eagerly allocate an uninitialized tensor so callers can write ->data directly
- * without triggering lazy execution. Returns NULL on bad args.
+ * Create an uninitialized tensor whose data can be written directly; NULL on failure.
  * @param shape (int*)
  * @param ndim (int)
  * @param config (const TensorConfig*)
@@ -1059,8 +1045,7 @@ Tensor* tensor_empty(int* shape, int ndim, const TensorConfig* config) {
 }
 
 /**
- * Eager tensor holding a private copy of `data`; survives IR graph resets without
- * tensor_realize. Returns NULL on bad args or OOM.
+ * Create a tensor holding a copy of data; NULL on failure.
  * @param data (const void*)
  * @param shape (const int*)
  * @param ndim (int)
@@ -1108,8 +1093,7 @@ static void tensor_set_contiguous_layout(Tensor* t) {
 }
 
 /**
- * Copy t's borrowed or strided data into a private contiguous buffer it owns, dropping any
- * shared-storage hold; 0 on success (or when t already owns its data), -1 on OOM.
+ * Move a tensor's borrowed or strided data into its own contiguous buffer; -1 on failure.
  * @param t (Tensor*)
  * @return (int)
  */
@@ -1134,8 +1118,7 @@ int tensor_make_owned_contiguous(Tensor* t) {
 }
 
 /**
- * Detach a tensor from the IR graph without freeing it, copying borrowed plan data into owned
- * storage.
+ * Detach a tensor from the IR graph without freeing it, copying data it does not own.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -1158,8 +1141,7 @@ void tensor_detach_keep(Tensor* t) {
 }
 
 /**
- * Add an external reference so a graph teardown keeps `t` alive (detach instead
- * of free). Balance with tensor_release.
+ * Keep a tensor alive across graph teardown until tensor_release is called.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -1182,8 +1164,7 @@ void tensor_release(Tensor* t) {
 }
 
 /**
- * Attach a refcounted shared-storage block to `owner` (first view), capturing its
- * owned CPU/device buffer. Returns the block, or NULL if none can be attached.
+ * Give owner a refcounted block for its buffer; returns NULL if its buffer cannot be shared.
  * @param owner (Tensor*)
  * @return (CMLTensorStorage*)
  */
@@ -1205,8 +1186,7 @@ static CMLTensorStorage* tensor_storage_attach(Tensor* owner) {
 }
 
 /**
- * Make `view` co-own `src`'s storage block (attaching one to `src` if needed), so
- * the data outlives the base. No-op when `src` has no shareable owned block.
+ * Make view co-own src's storage so the data outlives src; no-op if src cannot share it.
  * @param view (Tensor*)
  * @param src (Tensor*)
  * @return (void)
@@ -1222,8 +1202,7 @@ void tensor_storage_share(Tensor* view, Tensor* src) {
 }
 
 /**
- * Drop `t`'s reference to its shared-storage block, freeing the underlying buffer
- * once the last referent releases it.
+ * Drop a tensor's hold on its shared storage, freeing the buffer when no holder is left.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -1287,8 +1266,7 @@ void tensor_release_data(Tensor* t) {
 }
 
 /**
- * Drop a reference to t and free its data, grad, and metadata at zero; externally held
- * tensors are detached instead.
+ * Drop one reference and free the tensor at zero, or detach it if it is still pinned.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -1363,8 +1341,7 @@ Tensor* tensor_dense(Tensor* t) {
 }
 
 /**
- * Deep-copy `t` into a fresh contiguous, owned tensor (materializing it first),
- * carrying over requires_grad. NULL on error.
+ * Copy a tensor into a new contiguous one, keeping requires_grad; NULL on failure.
  * @param t (Tensor*)
  * @return (Tensor*)
  */
@@ -1394,8 +1371,7 @@ Tensor* tensor_clone(Tensor* t) {
 }
 
 /**
- * Build a [rows, cols] tensor from a flat row-major float array (via a const uop,
- * copying the data) using the default dtype/device. NULL on bad args.
+ * Create a [rows, cols] tensor from a copy of row-major data; NULL on bad args.
  * @param data (const float*)
  * @param rows (int)
  * @param cols (int)
@@ -1479,8 +1455,7 @@ Tensor* tensor_empty_2d(int rows, int cols) {
 }
 
 /**
- * Allocate a shape array from `ndim` variadic int dimensions. Caller frees it;
- * NULL on ndim <= 0 or OOM.
+ * Return a new shape array from ndim int arguments; the caller frees it.
  * @param ndim (int)
  * @param ... variadic arguments
  * @return (int*)
@@ -1537,8 +1512,7 @@ Tensor* tensor_arange(float start, float end, float step, const TensorConfig* co
 }
 
 /**
- * 1-D tensor of `steps` evenly spaced values from `start` to `end` (inclusive),
- * built eagerly then wrapped in a const uop. NULL on steps <= 0 or OOM.
+ * Create a 1-D tensor of evenly spaced values from start to end inclusive; NULL on failure.
  * @param start (float)
  * @param end (float)
  * @param steps (int)
@@ -1702,10 +1676,9 @@ Tensor* tensor_full_like(Tensor* a, float value) {
 }
 
 /**
- * Remove size-1 dimensions (only `dim` if >= 0, else all), returning a reshape
- * view. Never drops below rank 1. NULL if `a` is NULL or on OOM.
+ * Remove size-1 dims, keeping at least one dim; NULL on failure.
  * @param a (Tensor*)
- * @param dim (int)
+ * @param dim (int) - axis to remove, negative for all
  * @return (Tensor*)
  */
 Tensor* tensor_squeeze(Tensor* a, int dim) {
@@ -1751,10 +1724,9 @@ Tensor* tensor_squeeze(Tensor* a, int dim) {
 }
 
 /**
- * Insert a size-1 dimension at `dim` (negative indexes from the end), returning a
- * reshape view. NULL if `a` is NULL or `dim` is out of range.
+ * Insert a size-1 dim at dim; NULL if dim is out of range.
  * @param a (Tensor*)
- * @param dim (int)
+ * @param dim (int) - negative counts from the end
  * @return (Tensor*)
  */
 Tensor* tensor_unsqueeze(Tensor* a, int dim) {
@@ -1785,10 +1757,9 @@ Tensor* tensor_unsqueeze(Tensor* a, int dim) {
 }
 
 /**
- * Reverse `a` along `dim` (negative indexes from the end). Eager, into a new contiguous CPU tensor
- * of the same dtype, unless `a` is being differentiated: then lazy and graph-owned. NULL on error.
+ * Reverse a tensor along dim into a new tensor; NULL on failure.
  * @param a (Tensor*)
- * @param dim (int)
+ * @param dim (int) - negative counts from the end
  * @return (Tensor*)
  */
 Tensor* tensor_flip(Tensor* a, int dim) {
@@ -1824,10 +1795,9 @@ Tensor* tensor_flip(Tensor* a, int dim) {
 }
 
 /**
- * Tile `a`, repeating each axis by the matching `repeats` entry (requires one per
- * dim; lazy, via uop_tile). NULL on bad args.
+ * Repeat a tensor along each axis lazily; NULL on bad args.
  * @param a (Tensor*)
- * @param repeats (int*)
+ * @param repeats (int*) - one count per dim
  * @param num_repeats (int)
  * @return (Tensor*)
  */
@@ -1838,12 +1808,11 @@ Tensor* tensor_repeat(Tensor* a, int* repeats, int num_repeats) {
 }
 
 /**
- * Split `a` into `chunks` pieces along `dim`; writes the count to `out_count` if
- * given. Returns the array from tensor_split (caller frees).
+ * Split a tensor into chunks along dim; the caller frees the returned array.
  * @param a (Tensor*)
  * @param chunks (int)
  * @param dim (int)
- * @param out_count (int*)
+ * @param out_count (int*) - optional, receives the chunk count
  * @return (Tensor**)
  */
 Tensor** tensor_chunk(Tensor* a, int chunks, int dim, int* out_count) {
@@ -1898,8 +1867,7 @@ Tensor* tensor_kaiming_normal(int* shape, int ndim, int fan_in, const TensorConf
 }
 
 /**
- * Glorot/Xavier uniform init: uniform over [-bound, bound) with
- * bound = sqrt(6/(fan_in + fan_out)).
+ * Create a tensor drawn from U(-b, b), with b = sqrt(6 / (fan_in + fan_out)).
  * @param shape (int*)
  * @param ndim (int)
  * @param fan_in (int)
@@ -1947,8 +1915,7 @@ Tensor* tensor_xavier_normal(int* shape, int ndim, int fan_in, int fan_out,
 }
 
 /**
- * Convert a raw buffer between dtypes; 0 on success, -1 for dtypes not handled directly
- * (f16/bf16/fp8).
+ * Convert n elements between dtypes; returns -1 for float16, bfloat16 and float8 types.
  * @param src (const void*)
  * @param from (DType)
  * @param dst (void*)
@@ -1986,8 +1953,7 @@ Tensor* tensor_cast(Tensor* a, DType dtype) {
 }
 
 /**
- * Wrap caller-owned `data` as a tensor without copying (owns_data=false); the
- * caller must keep the buffer alive. NULL on bad args or OOM.
+ * Wrap a buffer as a tensor without copying; the caller must keep the buffer alive.
  * @param data (void*)
  * @param shape (int*)
  * @param ndim (int)
@@ -2034,8 +2000,7 @@ Tensor* tensor_from_blob(void* data, int* shape, int ndim, const TensorConfig* c
 }
 
 /**
- * 1-D tensor holding a random permutation of 0..n-1 (Fisher-Yates on the global threefry stream).
- * NULL on n <= 0 or OOM.
+ * Create a 1-D tensor holding a random permutation of 0..n-1; NULL on failure.
  * @param n (int)
  * @param config (const TensorConfig*)
  * @return (Tensor*)
@@ -2132,8 +2097,7 @@ Tensor* tensor_fp8e4m3fnuz(Tensor* a) { return tensor_cast(a, DTYPE_FLOAT8_E4M3_
 Tensor* tensor_fp8e5m2fnuz(Tensor* a) { return tensor_cast(a, DTYPE_FLOAT8_E5M2_FNUZ); }
 
 /**
- * Dot product of two equal-length 1-D tensors as sum(a*b); lazy and differentiable.
- * Returns a keepdim scalar tensor, or NULL on shape mismatch.
+ * Compute the dot product of two 1-D tensors lazily; NULL on a shape mismatch.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -2152,8 +2116,7 @@ Tensor* tensor_dot(Tensor* a, Tensor* b) {
 }
 
 /**
- * Reinterpret `a`'s raw bytes as `target_dtype` (no value conversion), reshaping
- * the last dim to match. Requires the total byte size to divide evenly. NULL on error.
+ * Reinterpret a tensor's bytes as another dtype, resizing the last dim; NULL if it does not fit.
  * @param a (Tensor*)
  * @param target_dtype (DType)
  * @return (Tensor*)
@@ -2215,8 +2178,7 @@ Tensor* tensor_bitcast(Tensor* a, DType target_dtype) {
 }
 
 /**
- * Download `url` (via curl/wget) to a temp file and load it with tensor_read_file.
- * NULL on download or parse failure.
+ * Download a tensor file with curl or wget and load it; NULL on failure.
  * @param url (const char*)
  * @return (Tensor*)
  */
@@ -2262,10 +2224,9 @@ Tensor* tensor_from_url(const char* url) {
 }
 
 /**
- * Overwrite t's data with src's (same shape), sharing storage when src owns it and copying
- * otherwise; detaches t from its IR node. 0 on success, -1 on error.
+ * Replace a tensor's data with src's, sharing storage when possible; returns -1 on failure.
  * @param t (Tensor*)
- * @param src (Tensor*)
+ * @param src (Tensor*) - must have the same shape and dtype
  * @return (int)
  */
 int tensor_assign(Tensor* t, Tensor* src) {
@@ -2336,8 +2297,7 @@ done:
 }
 
 /**
- * Copy up to `nbytes` of raw `data` into `t`'s buffer (allocating it if needed),
- * marking `t` executed. Returns 0 on success, -1 if `nbytes` exceeds capacity.
+ * Copy nbytes of raw data into a tensor's buffer; returns -1 if they do not fit.
  * @param t (Tensor*)
  * @param data (const void*)
  * @param nbytes (size_t)

@@ -45,8 +45,7 @@ static Tensor* rnnt_pred_stack(CMLRNNT* net, Tensor* x) {
 }
 
 /**
- * First-step [B, frames, vocab] RNN-T logits: the prediction network starts from a zero input
- * (no previous label), as in the MLPerf reference.
+ * Return [B, frames, vocab] logits for the first decoding step, before any label is emitted.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -118,8 +117,7 @@ static void rnnt_free(Module* module) {
 }
 
 /**
- * Encoder: subsample conv over [B, features, T], transposed to batch-first [B, T', dim] for the
- * LSTM+LayerNorm stack.
+ * Encode [B, features, T] audio into [B, T', dim]; NULL on failure.
  * @param module (Module*)
  * @param audio_features (Tensor*)
  * @return (Tensor*)

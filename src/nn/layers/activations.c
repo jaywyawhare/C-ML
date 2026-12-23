@@ -188,8 +188,7 @@ Tanh* nn_tanh(void) {
 }
 
 /**
- * torch.nn.GELU forward: exact 0.5*x*(1+erf(x/sqrt(2))), or with approximate the tanh form
- * 0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x^3))). NULL on failure of any intermediate op.
+ * Apply GELU elementwise, using erf or, when the layer's approximate flag is set, tanh.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -301,8 +300,7 @@ Softmax* nn_softmax(int dim) {
 }
 
 /**
- * torch.nn.LogSoftmax forward along dim: the stable last-axis kernel, with dim swapped to the last
- * axis and back when needed. NULL on op failure.
+ * Apply log-softmax along the layer's dim; NULL if dim is out of range or an op fails.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -440,8 +438,7 @@ Tensor* f_gelu(Tensor* input) {
 }
 
 /**
- * torch.nn.ELU forward: x for x > 0, alpha*(exp(x)-1) below, lowered with exp(min(x,0)) so the
- * unused branch never produces inf (no 0*inf NaN gradients).
+ * Apply ELU elementwise: x for x > 0, alpha * (exp(x) - 1) otherwise.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -575,8 +572,7 @@ SiLU* nn_silu(void) {
 }
 
 /**
- * torch.nn.Mish forward: x * tanh(softplus(x)) using the overflow-safe softplus op (exact
- * sigmoid gradient, no exp(x) = inf in the graph).
+ * Apply Mish elementwise: x * tanh(softplus(x)).
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)

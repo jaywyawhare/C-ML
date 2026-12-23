@@ -14,8 +14,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.Linear forward: output = input @ weight^T + bias as a single fused IR node.
- * Returns NULL on NULL args or a missing weight parameter.
+ * Compute input @ weight^T + bias; NULL on NULL args or a missing weight.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -62,8 +61,7 @@ static void linear_free_fn(Module* module) {
 }
 
 /**
- * Construct a Linear layer with PyTorch's default init (kaiming_uniform(a=sqrt(5)) weight,
- * U(+-1/sqrt(in_features)) bias). NULL on failure.
+ * Create a Linear layer with the default uniform weight and bias init; NULL on failure.
  * @param in_features (int)
  * @param out_features (int)
  * @param dtype (DType)
@@ -77,15 +75,14 @@ Linear* nn_linear(int in_features, int out_features, DType dtype, DeviceType dev
 }
 
 /**
- * Construct a Linear layer with caller-supplied weight/bias initializers (NULL falls
- * back to PyTorch's defaults). Weight has shape [out_features, in_features]. NULL on failure.
+ * Create a Linear layer with weight [out_features, in_features]; NULL on failure.
  * @param in_features (int)
  * @param out_features (int)
  * @param dtype (DType)
  * @param device (DeviceType)
  * @param use_bias (bool)
- * @param weight_init (void (*)(Tensor*, int, int))
- * @param bias_init (void (*)(Tensor*, int))
+ * @param weight_init (void (*)(Tensor*, int, int)) - NULL for the default
+ * @param bias_init (void (*)(Tensor*, int)) - NULL for the default
  * @return (Linear*)
  */
 Linear* nn_linear_with_init(int in_features, int out_features, DType dtype, DeviceType device,
@@ -188,8 +185,7 @@ int linear_set_weight(Linear* linear, Tensor* weight) {
 }
 
 /**
- * Replace the bias parameter tensor. Returns -1 on NULL args, if bias is disabled,
- * or on set failure.
+ * Replace the bias tensor; returns -1 on NULL args, if the layer has no bias, or on failure.
  * @param linear (Linear*)
  * @param bias (Tensor*)
  * @return (int)

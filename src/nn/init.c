@@ -6,10 +6,9 @@
 #include <math.h>
 
 /**
- * Fill `tensor` in-place with `n` samples from the global RNG (uniform or standard normal), then
- * map each sample s to offset + s * span. No-op on bad args.
+ * Fill a tensor in place with offset + span * s, where s is a uniform or standard normal sample.
  * @param tensor (Tensor*)
- * @param normal (bool)
+ * @param normal (bool) - true for normal samples, false for uniform
  * @param offset (float)
  * @param span (float)
  * @return (void)
@@ -79,8 +78,7 @@ void nn_init_xavier(Tensor* tensor, int fan_in, int fan_out) {
 }
 
 /**
- * PyTorch's default Linear/Conv weight init, kaiming_uniform(a=sqrt(5)): U(-b, b) with
- * b = 1/sqrt(fan_in * kernel_volume).
+ * Fill a weight tensor in place from U(-b, b), with b = 1/sqrt(fan_in * kernel_volume).
  * @param tensor (Tensor*)
  * @param fan_in (int)
  * @param kernel_volume (int)
@@ -94,10 +92,9 @@ void nn_init_kaiming(Tensor* tensor, int fan_in, int kernel_volume) {
 }
 
 /**
- * PyTorch's default Linear/Conv bias init: U(-1/sqrt(fan_in), 1/sqrt(fan_in)), where fan_in
- * includes the kernel volume.
+ * Fill a bias tensor in place from U(-b, b), with b = 1/sqrt(fan_in).
  * @param tensor (Tensor*)
- * @param fan_in (int)
+ * @param fan_in (int) - includes the kernel volume
  * @return (void)
  */
 void nn_init_bias(Tensor* tensor, int fan_in) {

@@ -19,8 +19,7 @@
 #define CML_IO_MAX_PARAMS (1 << 20)
 
 /**
- * Checked stdio wrappers: a short read/write or stream error fails loudly
- * instead of silently corrupting the file or continuing past garbage.
+ * Write n bytes, returning false on a short write or stream error.
  * @param f (FILE*)
  * @param buf (const void*)
  * @param n (size_t)
@@ -62,8 +61,7 @@ static bool io_skip(FILE* f, uint64_t n) {
 }
 
 /**
- * Serialize a module's parameters to an open file: count, then each param's
- * name, dtype, shape and raw data.
+ * Write a model's parameters and buffers (name, dtype, shape, data) to an open file.
  * @param f (FILE*)
  * @param model (Module*)
  * @return (bool)
@@ -202,8 +200,7 @@ static bool record_matches(Tensor* t, int32_t dtype, int32_t ndim, const int32_t
 }
 
 /**
- * Load parameters from a .cml file into `model`, matching tensors by name.
- * Unknown or size-mismatched params are skipped; truncation past EOF fails (-1).
+ * Load tensors from a .cml file by name, skipping unknown or mismatched ones; -1 on a bad file.
  * @param model (Module*)
  * @param filepath (const char*)
  * @return (int)
@@ -353,10 +350,9 @@ int model_save_checkpoint(Module* model, Optimizer* optimizer, int epoch, float 
 }
 
 /**
- * Restore a checkpoint written by model_save_checkpoint: model params, epoch and
- * loss (via out-params), and optimizer state when the group count matches.
+ * Restore model tensors, epoch, loss and optimizer state from a checkpoint; -1 on a bad file.
  * @param model (Module*)
- * @param optimizer (Optimizer*)
+ * @param optimizer (Optimizer*) - may be NULL; its moments are restored only if group counts match
  * @param epoch (int*)
  * @param loss (float*)
  * @param filepath (const char*)

@@ -181,11 +181,10 @@ StateDict* nn_get_state_dict(const Module* module, const char* prefix) {
 }
 
 /**
- * Copy tensors from `sd` into `module`'s parameters by key, converting dtypes. Shape
- * mismatches always fail (-1); with `strict`, keys missing from either side also fail.
+ * Copy state dict tensors into a module by key; returns -1 on a shape mismatch.
  * @param module (Module*)
  * @param sd (const StateDict*)
- * @param strict (bool)
+ * @param strict (bool) - true also fails on missing or unexpected keys
  * @return (int)
  */
 int nn_load_state_dict(Module* module, const StateDict* sd, bool strict) {
@@ -576,10 +575,10 @@ float cml_model_sparsity(const Module* model) {
     return total ? (float)zeros / (float)total : 0.0f;
 }
 
-/** Global magnitude pruning: zero the smallest-|w| float32 weights across all parameters
- * until the target fraction are zero. Returns the achieved sparsity.
+/**
+ * Zero the smallest float32 weights across the model; returns the sparsity reached.
  * @param model (Module*)
- * @param sparsity (float)
+ * @param sparsity (float) - target fraction, 0 to 1
  * @return (float)
  */
 float cml_prune_magnitude(Module* model, float sparsity) {

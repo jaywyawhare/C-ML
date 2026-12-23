@@ -337,8 +337,7 @@ static bool llama_shape_ok(const Tensor* t, const CMLLLaMAConfig* cfg, char rows
 }
 
 /**
- * Read one GGUF tensor and bind it to the matching weight slot after a shape check, accepting
- * HF (model.layers.N.*) and llama.cpp (blk.N.*) naming.
+ * Load one GGUF tensor into the matching weight slot after a shape check.
  * @param model CMLLLaMAModel* - destination model
  * @param ctx GGUFContext* - open file
  * @param name const char* - tensor name
@@ -456,8 +455,7 @@ int cml_llama_config_from_gguf(const char* filepath, CMLLLaMAConfig* out) {
 }
 
 /**
- * Build the tokenizer described by GGUF metadata: SentencePiece for "llama", plain BPE when
- * no model is named.
+ * Create the tokenizer described by GGUF metadata, SentencePiece or plain BPE.
  * @param g const GGUFTokenizer* - borrowed metadata, may be NULL
  * @return CMLTokenizer* - NULL when absent or of an unsupported kind
  */
@@ -492,8 +490,7 @@ static CMLTokenizer* llama_tokenizer_from_gguf(const GGUFTokenizer* g) {
 }
 
 /**
- * Load all weights and tokenizer metadata from a GGUF file into `model`, tying
- * lm_head to the embeddings when the file omits an output projection.
+ * Load weights and tokenizer from a GGUF file into model; returns 0 on success.
  * @param model (CMLLLaMAModel*)
  * @param filepath (const char*)
  * @return (int)
@@ -590,12 +587,11 @@ static Tensor* embed_tokens_lookup(Tensor* embed, const int* token_ids, int seq_
 }
 
 /**
- * One decoder layer: RMSNorm -> RoPE'd QKV -> cached causal GQA -> output proj with
- * residual, then RMSNorm -> SwiGLU FFN with residual. `start_pos` indexes the KV cache.
+ * Run one decoder layer: cached causal attention, then the FFN, each with pre-norm and residual.
  * @param model (CMLLLaMAModel*)
  * @param layer (CMLLLaMALayer*)
  * @param hidden (Tensor*)
- * @param start_pos (int)
+ * @param start_pos (int) - position of the first token in the KV cache
  * @return (Tensor*)
  */
 static Tensor* llama_layer_run(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tensor* hidden,
@@ -715,13 +711,11 @@ Tensor* cml_llama_layer_forward(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tens
 }
 
 /**
- * Forward pass over `token_ids`: embed, run every layer, final norm and lm_head projection.
- * With `last_only` only the final position is projected, giving [1, vocab] logits.
- * Advances current_seq_len for KV-cached decoding.
+ * Run token_ids through the model, returning logits and advancing the KV cache position.
  * @param model (CMLLLaMAModel*)
  * @param token_ids (const int*)
  * @param seq_len (int)
- * @param last_only (bool)
+ * @param last_only (bool) - true returns [1, vocab] for the last token
  * @return (Tensor*)
  */
 static Tensor* llama_forward_impl(CMLLLaMAModel* model, const int* token_ids, int seq_len,
@@ -812,9 +806,8 @@ Tensor* cml_llama_forward_last(CMLLLaMAModel* model, const int* token_ids, int s
 }
 
 /**
- * Pointer to the last position's logits row of a 1D [vocab] or 2D [seq_len, vocab] tensor, with its
- * length written to out_vocab. Returns NULL on unexpected rank or unrealised data.
- * @param logits (Tensor*)
+ * Return a pointer to the last logits row; NULL on a bad rank or unrealized data.
+ * @param logits (Tensor*) - [vocab] or [seq_len, vocab]
  * @param out_vocab (int*)
  * @return (float*)
  */
@@ -951,8 +944,7 @@ static bool generated_hits_stop(CMLTokenizer* tok, const int* gen_ids, int gen_l
 }
 
 /**
- * Tokenize @p prompt, prefill, and decode up to max_new_tokens, returning tokens, text, logprobs
- * and timing.
+ * Generate up to max_new_tokens from prompt, returning tokens, text, logprobs and timing.
  * @param model (CMLLLaMAModel*)
  * @param prompt (const char*)
  * @param config (const CMLGenerationConfig*)

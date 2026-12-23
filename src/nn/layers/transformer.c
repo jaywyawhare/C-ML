@@ -14,8 +14,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Compose LayerNorm over the last dim from primitives so it records into the IR (fully lazy):
- * normalize with eps, then apply the optional affine weight/bias. NULL on op failure.
+ * Normalize x over its last dim, then apply weight and bias if both are given; NULL on failure.
  * @param x (Tensor*)
  * @param weight (Tensor*)
  * @param bias (Tensor*)
@@ -92,8 +91,7 @@ static void mha_free(Module* module) {
 }
 
 /**
- * Construct a torch.nn.MultiheadAttention; embed_dim must be divisible by num_heads. Allocates the
- * four Q/K/V/O projection weights (Xavier) and biases (zeros). Returns NULL on failure.
+ * Create a multi-head attention layer; NULL if num_heads does not divide embed_dim or on failure.
  * @param embed_dim (int)
  * @param num_heads (int)
  * @param dropout (float)
@@ -107,12 +105,11 @@ MultiHeadAttention* nn_multihead_attention(int embed_dim, int num_heads, float d
 }
 
 /**
- * As nn_multihead_attention; with key_bias false the key projection has no bias (b_k is NULL,
- * as in Whisper's k_proj). Returns NULL on failure.
+ * Create a multi-head attention layer with an optional key bias; NULL on failure.
  * @param embed_dim (int)
  * @param num_heads (int)
  * @param dropout (float)
- * @param key_bias (bool)
+ * @param key_bias (bool) - false leaves b_k NULL
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (MultiHeadAttention*)
@@ -225,13 +222,12 @@ Tensor* nn_causal_mask(int seq_q, int seq_k) {
 }
 
 /**
- * Scaled dot-product attention with dropout on the attention probabilities (training only):
- * softmax(QK^T/sqrt(d) + bias, masked where mask != 0) -> dropout(p) -> @ V.
+ * Compute scaled dot-product attention with dropout on the probabilities; NULL on failure.
  * @param q (Tensor*)
  * @param k (Tensor*)
  * @param v (Tensor*)
- * @param mask (Tensor*)
- * @param attn_bias (Tensor*)
+ * @param mask (Tensor*) - nonzero entries are masked out
+ * @param attn_bias (Tensor*) - added to the scores
  * @param p (float)
  * @return (Tensor*)
  */
@@ -254,8 +250,7 @@ static Tensor* sdpa_with_dropout(Tensor* q, Tensor* k, Tensor* v, Tensor* mask, 
 }
 
 /**
- * Multi-head attention: project Q/K/V, run flash or SDPA attention per head, recombine and project
- * out.
+ * Run multi-head attention over [batch, seq, embed_dim] inputs; NULL on failure.
  * @param mha (MultiHeadAttention*)
  * @param query (Tensor*)
  * @param key (Tensor*)
@@ -382,8 +377,7 @@ Tensor* multihead_attention_forward(MultiHeadAttention* mha, Tensor* query, Tens
 }
 
 /**
- * As multihead_attention_forward but adds attn_bias to the attention scores (e.g. ALiBi/relative
- * position). This forces the standard SDPA path. NULL on failure.
+ * Run multi-head attention with attn_bias added to the scores; NULL on failure.
  * @param mha (MultiHeadAttention*)
  * @param query (Tensor*)
  * @param key (Tensor*)
@@ -458,8 +452,7 @@ static void encoder_layer_free(Module* module) {
 }
 
 /**
- * Register `tensor` as a named parameter and return the stored Parameter. Frees `tensor` (if the
- * add fails) and `module`, returning NULL on failure, so callers can `return NULL` directly.
+ * Register a named parameter and return it; on failure frees tensor and module, returns NULL.
  * @param module (Module*)
  * @param tensor (Tensor*)
  * @param name (const char*)
@@ -520,8 +513,7 @@ static int add_ffn_params(Module* module, int d_model, int dim_feedforward, Tens
 }
 
 /**
- * Register one layer-norm gamma/beta pair (ones/zeros) under `weight_name`/`bias_name`.
- * Returns -1 on allocation failure.
+ * Register a norm's weight (ones) and bias (zeros); on failure frees module and returns -1.
  * @param module (Module*)
  * @param d_model (int)
  * @param config (TensorConfig*)
@@ -542,8 +534,7 @@ static int add_norm_pair(Module* module, int d_model, TensorConfig* config, cons
 }
 
 /**
- * Construct a TransformerEncoderLayer: self-attention, the FFN pair, and two LayerNorms (eps
- * 1e-5). Returns NULL on failure.
+ * Create a transformer encoder layer with self-attention, FFN and two norms; NULL on failure.
  * @param d_model (int)
  * @param nhead (int)
  * @param dim_feedforward (int)
@@ -596,8 +587,7 @@ TransformerEncoderLayer* nn_transformer_encoder_layer(int d_model, int nhead, in
 }
 
 /**
- * torch.nn.TransformerEncoder forward: run the stacked encoder layers in sequence, then a final
- * LayerNorm. Frees intermediate tensors it owns. NULL on NULL args or layer failure.
+ * Run the encoder layers in order, then the final LayerNorm; NULL on failure.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -647,8 +637,7 @@ static void transformer_encoder_free(Module* module) {
 }
 
 /**
- * Construct a TransformerEncoder stacking num_layers encoder layers plus a final LayerNorm.
- * Returns NULL on failure.
+ * Create a stack of num_layers encoder layers plus a final LayerNorm; NULL on failure.
  * @param d_model (int)
  * @param nhead (int)
  * @param dim_feedforward (int)
@@ -735,11 +724,10 @@ static Tensor* decoder_layer_forward_wrapper(Module* module, Tensor* input) {
 }
 
 /**
- * Post-norm decoder layer forward: self-attention, cross-attention over memory (if any), FFN, each
- * with residual and LayerNorm.
+ * Run self-attention, cross-attention and FFN, each with residual and post-norm; NULL on failure.
  * @param layer (TransformerDecoderLayer*)
  * @param tgt (Tensor*)
- * @param memory (Tensor*)
+ * @param memory (Tensor*) - NULL skips cross-attention
  * @param tgt_mask (Tensor*)
  * @param memory_mask (Tensor*)
  * @return (Tensor*)
@@ -813,8 +801,7 @@ static void decoder_layer_free(Module* module) {
 }
 
 /**
- * Construct a TransformerDecoderLayer: self-attention, cross-attention, the FFN pair, and three
- * LayerNorms (eps 1e-5). Returns NULL on failure.
+ * Create a transformer decoder layer with self-attention, cross-attention and FFN; NULL on failure.
  * @param d_model (int)
  * @param nhead (int)
  * @param dim_feedforward (int)
@@ -875,8 +862,7 @@ TransformerDecoderLayer* nn_transformer_decoder_layer(int d_model, int nhead, in
 }
 
 /**
- * torch.nn.TransformerDecoder forward (decoder-only, no memory): run the stacked decoder layers,
- * then a final LayerNorm. Frees intermediate tensors it owns. NULL on NULL args or failure.
+ * Run the decoder layers without encoder memory, then the final LayerNorm; NULL on failure.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -926,8 +912,7 @@ static void transformer_decoder_free(Module* module) {
 }
 
 /**
- * Construct a TransformerDecoder stacking num_layers decoder layers plus a final LayerNorm.
- * Returns NULL on failure.
+ * Create a stack of num_layers decoder layers plus a final LayerNorm; NULL on failure.
  * @param d_model (int)
  * @param nhead (int)
  * @param dim_feedforward (int)
@@ -1003,8 +988,7 @@ TransformerDecoder* nn_transformer_decoder(int d_model, int nhead, int dim_feedf
 }
 
 /**
- * Allocate a key/value cache with zeroed [batch, num_heads, max_seq_len, head_dim] buffers for
- * incremental decoding. Returns NULL on non-positive dimensions or allocation failure.
+ * Create a cache of zeroed [batch, num_heads, max_seq_len, head_dim] buffers; NULL on failure.
  * @param batch (int)
  * @param num_heads (int)
  * @param max_seq_len (int)
@@ -1087,14 +1071,13 @@ void kv_cache_reset(KVCache* cache) {
 }
 
 /**
- * Run attention with flash attention temporarily forced on (applying `config` if given), then
- * restore the layer's previous flash settings. NULL on NULL args.
+ * Run attention with flash attention on for this call only; NULL on failure.
  * @param mha (MultiHeadAttention*)
  * @param query (Tensor*)
  * @param key (Tensor*)
  * @param value (Tensor*)
  * @param mask (Tensor*)
- * @param config (FlashAttentionConfig*)
+ * @param config (FlashAttentionConfig*) - NULL keeps the layer's settings
  * @return (Tensor*)
  */
 Tensor* flash_attention_forward(MultiHeadAttention* mha, Tensor* query, Tensor* key, Tensor* value,

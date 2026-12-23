@@ -59,12 +59,11 @@ static int bilinear_taps(int H, int W, float y, float x, int* idx, float* w) {
 }
 
 /**
- * RoIAlign of one RoI row (batch, x1, y1, x2, y2, level) over flat features [N, C, S]: writes the
- * pooled [C, out_h, out_w] block to @p out, or, with @p grad_out, scatters it into @p grad_in.
+ * Pool one RoI into out, or scatter its gradient into grad_in when grad_out is given.
  * @param g (const RoiGeom*)
- * @param r (const float*)
- * @param feat (const float*)
- * @param out (float*)
+ * @param r (const float*) - batch, x1, y1, x2, y2, level
+ * @param feat (const float*) - flat features [N, C, S]
+ * @param out (float*) - [C, out_h, out_w]
  * @param grad_out (const float*)
  * @param grad_in (float*)
  * @return (void)
@@ -194,8 +193,7 @@ static Tensor* roi_align_fwd(CMLAutogradContext* ctx, Tensor** inputs, int n_inp
 }
 
 /**
- * Custom-function backward: scatter the pooled gradient bilinearly into the feature gradient
- * (torchvision roi_align_backward); the rois and meta inputs get no gradient.
+ * Scatter the pooled RoIAlign gradient into the feature gradient; rois get no gradient.
  * @param ctx (CMLAutogradContext*)
  * @param grad_output (Tensor*)
  * @param grad_inputs (Tensor**)

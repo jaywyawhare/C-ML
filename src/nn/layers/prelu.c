@@ -6,8 +6,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.PReLU forward: max(0,x) + alpha * min(0,x), with the learnable alpha broadcast
- * over the input shape. Returns NULL on NULL args or a missing alpha parameter.
+ * Compute max(0, x) + alpha * min(0, x) with learned alpha; NULL on a channel count mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -56,9 +55,8 @@ static Tensor* prelu_forward(Module* module, Tensor* input) {
 static void prelu_free(Module* module) { cml_free(module); }
 
 /**
- * Construct a PReLU layer with num_parameters alpha slopes (clamped to >=1) initialized to
- * init (PyTorch's default is 0.25; 0 is honoured). Returns NULL on failure.
- * @param num_parameters (int)
+ * Create a PReLU layer with num_parameters slopes set to init; NULL on failure.
+ * @param num_parameters (int) - 1 if not positive
  * @param init (float)
  * @param dtype (DType)
  * @param device (DeviceType)

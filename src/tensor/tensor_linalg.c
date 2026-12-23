@@ -87,12 +87,11 @@ static void host_matmul(const double* A, const double* B, double* C, int m, int 
 }
 
 /**
- * In-place LU factorization with partial pivoting: a holds L (unit diagonal) and U, piv the row
- * permutation and *sign its parity; -1 when singular.
+ * Factor a in place into L and U with partial pivoting; returns -1 if it is singular.
  * @param a (double*)
  * @param n (int)
- * @param piv (int*)
- * @param sign (double*)
+ * @param piv (int*) - receives the row permutation
+ * @param sign (double*) - receives its parity
  * @return (int)
  */
 static int lu_decompose(double* a, int n, int* piv, double* sign) {
@@ -128,8 +127,7 @@ static int lu_decompose(double* a, int n, int* piv, double* sign) {
 }
 
 /**
- * Solve A X = B in place for k right-hand sides given lu_decompose output; false on allocation
- * failure.
+ * Solve A X = B in place from an LU factorization; returns false if allocation fails.
  * @param lu (const double*)
  * @param n (int)
  * @param piv (const int*)
@@ -218,8 +216,7 @@ static Tensor* solution(const double* x, const double* inv, Tensor* da, Tensor* 
 }
 
 /**
- * Cholesky factor L (lower triangular, L L^T = A) of a symmetric positive-definite matrix.
- * NULL if A is not square or not positive-definite.
+ * Compute the lower Cholesky factor of a matrix; NULL if it is not positive definite.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -266,10 +263,9 @@ Tensor* tensor_cholesky(Tensor* a) {
 }
 
 /**
- * Solve A x = b (A square, b a vector [n] or matrix [n,k]) via LU with partial pivoting.
- * Returns x shaped like b, or NULL if A is singular or shapes mismatch.
- * @param a (Tensor*)
- * @param b (Tensor*)
+ * Solve A x = b, returning x shaped like b; NULL if A is singular or shapes mismatch.
+ * @param a (Tensor*) - [n, n]
+ * @param b (Tensor*) - [n] or [n, k]
  * @return (Tensor*)
  */
 Tensor* tensor_solve(Tensor* a, Tensor* b) {
@@ -365,10 +361,9 @@ SlogdetResult tensor_slogdet(Tensor* a) {
 }
 
 /**
- * Least-squares solution of an overdetermined system A x = b (A is [m,n], m>=n) via the
- * normal equations A^T A x = A^T b. Returns x shaped like b ([n] or [n,k]), or NULL.
- * @param a (Tensor*)
- * @param b (Tensor*)
+ * Solve A x = b by least squares, returning [n] or [n, k]; NULL on failure.
+ * @param a (Tensor*) - [m, n] with m >= n
+ * @param b (Tensor*) - [m] or [m, k]
  * @return (Tensor*)
  */
 Tensor* tensor_lstsq(Tensor* a, Tensor* b) {
@@ -515,8 +510,7 @@ static bool host_qr(const double* a, int m, int n, double** Q, double** R) {
 }
 
 /**
- * Reduced QR decomposition of a 2-D matrix via Householder reflections, returning
- * Q [m,k] and R [k,n]. Both results are NULL on error.
+ * Compute the reduced QR decomposition, Q [m, k] and R [k, n]; both are NULL on failure.
  * @param a (Tensor*)
  * @return (QRResult)
  */
@@ -593,8 +587,7 @@ static void rotate_columns(double* a, int rows, int cols, int p, int q, double c
 }
 
 /**
- * Sign that makes the largest-magnitude entry of column j positive, so that factor columns do not
- * flip under small changes of the input.
+ * Return the sign that makes column j's largest-magnitude entry positive.
  * @param a (const double*)
  * @param rows (int)
  * @param cols (int)
@@ -703,8 +696,7 @@ static Tensor* svd_side(Tensor* x, Tensor* y, Tensor* d, Tensor* p, Tensor* f, T
 }
 
 /**
- * Singular value decomposition of a 2-D matrix via one-sided Jacobi rotations,
- * returning U [m,k], S [k] (descending), and Vt [k,n]. Fields are NULL on error.
+ * Compute the SVD as U [m, k], descending S [k] and Vt [k, n]; all are NULL on failure.
  * @param a (Tensor*)
  * @return (SVDResult)
  */
@@ -873,8 +865,7 @@ Tensor* tensor_pinv(Tensor* a) {
 }
 
 /**
- * Symmetric eigendecomposition via cyclic Jacobi rotations; eigenvalues ascending, with the
- * matching eigenvectors as columns. Fields are NULL on error.
+ * Compute ascending eigenvalues and column eigenvectors of a symmetric matrix; NULL on failure.
  * @param a (Tensor*)
  * @return (EigResult)
  */

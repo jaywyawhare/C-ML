@@ -45,8 +45,7 @@ static float mel_to_hz(float mel) {
 }
 
 /**
- * Compute the Whisper log-mel spectrogram for @p audio: STFT with a Hann window, triangular
- * mel filterbank, log10 and normalization. Returns an [n_mels, frames] CPU float tensor.
+ * Compute a normalized log-mel spectrogram [n_mels, frames] from audio samples; NULL on failure.
  * @param audio (const float*)
  * @param num_samples (int)
  * @param n_mels (int)
@@ -243,8 +242,7 @@ WhisperConfig whisper_medium_config(void) {
 }
 
 /**
- * Whisper-large(-v3) config: 128 mels, 1280-dim, 20 heads, 32 encoder + 32 decoder layers,
- * 51866-token vocab.
+ * Return the Whisper large-v3 config.
  * @return (WhisperConfig)
  */
 WhisperConfig whisper_large_config(void) {
@@ -289,11 +287,10 @@ typedef struct {
 } WhisperModel;
 
 /**
- * Whisper decoder block: pre-LN causal self-attention, cross-attention over @p xa, and GELU MLP,
- * each added back to the residual stream.
+ * Run causal self-attention, cross-attention over xa and the MLP, each with a residual.
  * @param block (WhisperDecoderBlock*)
  * @param x (Tensor*)
- * @param xa (Tensor*)
+ * @param xa (Tensor*) - encoder output
  * @param mask (Tensor*)
  * @return (Tensor*)
  */
@@ -311,8 +308,7 @@ static Tensor* whisper_decoder_block_run(WhisperDecoderBlock* block, Tensor* x, 
 }
 
 /**
- * Module forward hook of a decoder block: refuses, since it needs the encoder output and the
- * causal mask; run it through cml_whisper_decode.
+ * Return NULL always, because the block needs encoder output; use cml_whisper_decode.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -382,8 +378,7 @@ static Module* whisper_decoder_block_create(int d, int n_head, DType dtype, Devi
 }
 
 /**
- * Whisper's fixed sinusoidal audio position table [1, length, channels]: sin then cos halves
- * with timescales exp(-log(10000) * i / (channels/2 - 1)).
+ * Return the sinusoidal position table [1, length, channels], sine half first; NULL on failure.
  * @param length (int)
  * @param channels (int)
  * @return (Tensor*)
@@ -412,10 +407,9 @@ static Tensor* whisper_sinusoids(int length, int channels) {
 }
 
 /**
- * Encode a log-mel spectrogram [B, n_mels, T] (or [n_mels, T]) into audio features
- * [B, ceil(T/2), d]: conv1+GELU, stride-2 conv2+GELU, sinusoidal positions, pre-LN blocks, ln_post.
+ * Encode a log-mel spectrogram into audio features [B, ceil(T/2), d]; NULL on failure.
  * @param model (Module*)
- * @param mel (Tensor*)
+ * @param mel (Tensor*) - [B, n_mels, T] or [n_mels, T]
  * @return (Tensor*)
  */
 Tensor* cml_whisper_encode(Module* model, Tensor* mel) {
@@ -456,12 +450,10 @@ Tensor* cml_whisper_encode(Module* model, Tensor* mel) {
 }
 
 /**
- * Decode token ids [B, L] against audio features [B, T', d]: token + learned position
- * embeddings, causal pre-LN blocks with cross-attention, final LN, logits [B, L, vocab] from the
- * head tied to the token embedding.
+ * Decode token ids against audio features into logits [B, L, vocab]; NULL on failure.
  * @param model (Module*)
- * @param tokens (Tensor*)
- * @param audio_features (Tensor*)
+ * @param tokens (Tensor*) - [B, L]
+ * @param audio_features (Tensor*) - [B, T', d]
  * @return (Tensor*)
  */
 Tensor* cml_whisper_decode(Module* model, Tensor* tokens, Tensor* audio_features) {

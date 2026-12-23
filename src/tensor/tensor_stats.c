@@ -1115,10 +1115,9 @@ Tensor* tensor_robust_scale(Tensor* x) {
 }
 
 /**
- * Euclidean norm of x in float64, over one axis kept as size 1, or over everything when dim < 0.
- * A zero norm has a zero gradient.
+ * Compute the float64 L2 norm of x along dim, kept as size 1; a zero norm gets a zero gradient.
  * @param x (Tensor*)
- * @param dim (int)
+ * @param dim (int) - negative for all elements
  * @return (Tensor*)
  */
 static Tensor* l2_norm(Tensor* x, int dim) {
@@ -1629,8 +1628,7 @@ static Tensor* scatter_reduce_forward(CMLAutogradContext* ctx, Tensor** in, int 
 }
 
 /**
- * Host backward of scatter_reduce: extremes share the gradient among ties, products divide out
- * the element, taking the product of the others when it is zero.
+ * Compute the scatter_reduce gradients for self and src; tied extremes share the gradient.
  * @param ctx (CMLAutogradContext*)
  * @param grad (Tensor*)
  * @param grads (Tensor**)
@@ -1703,8 +1701,7 @@ static void scatter_reduce_backward(CMLAutogradContext* ctx, Tensor* grad, Tenso
 }
 
 /**
- * Scatter-reduce src into a clone of self along dim with mode, matching torch
- * scatter_reduce(include_self=True).
+ * Reduce src into a copy of self along dim at the given indices; NULL on failure.
  * @param self (Tensor*)
  * @param dim (int)
  * @param index (Tensor*)

@@ -25,8 +25,7 @@ static inline size_t block_buf_size(const CMLPagedKVCache* cache) {
 }
 
 /**
- * Allocate a paged KV cache: `max_blocks` fixed-size blocks on a free list plus
- * `max_sequences` block tables, for vLLM-style non-contiguous KV storage.
+ * Create a KV cache of fixed-size blocks with one block table per sequence; NULL on failure.
  * @param max_blocks (int)
  * @param max_sequences (int)
  * @param num_kv_heads (int)
@@ -436,10 +435,9 @@ static int paged_gqa_forward_seq(CMLPagedKVCache* cache, CMLBlockTable* bt, cons
 }
 
 /**
- * Shared paged GQA implementation: validate Q and the per-batch-row sequence ids,
- * then run attention over each row's cached blocks into a [batch, seq_q, dim] tensor.
+ * Run grouped-query attention over each batch row's cached blocks; NULL on failure.
  * @param cache (CMLPagedKVCache*)
- * @param seq_ids (const int*)
+ * @param seq_ids (const int*) - one cached sequence per batch row
  * @param Q (Tensor*)
  * @param config (const CMLGQAConfig*)
  * @return (Tensor*)

@@ -183,8 +183,7 @@ void cml_speculative_set_ngram_draft(CMLSpeculativeDecoder* dec, int n) {
 }
 
 /**
- * Fill up to K draft tokens from the continuation of the context's most recent earlier match of
- * its trailing ngram_n-gram. Returns the number of tokens filled (0 if no match).
+ * Draft up to K tokens from the last earlier match of the trailing n-gram; returns the count.
  * @param hist (const int*)
  * @param hist_len (int)
  * @param ngram_n (int)

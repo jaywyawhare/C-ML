@@ -14,10 +14,9 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Quantize a float tensor to blockwise NF4, retaining per-block scales and the
- * original shape so it can be dequantized later. `block_size` sets the scale granularity.
+ * Quantize a float tensor to NF4 with one scale per block; NULL on failure.
  * @param float_tensor (Tensor*)
- * @param block_size (int)
+ * @param block_size (int) - elements per scale
  * @return (CMLNF4Tensor*)
  */
 CMLNF4Tensor* cml_nf4_tensor_create(Tensor* float_tensor, int block_size) {
@@ -149,8 +148,7 @@ Tensor* cml_nf4_tensor_dequantize(const CMLNF4Tensor* nf4) {
 }
 
 /**
- * QLoRA layer: quantize `base_weight` to NF4 and add a trainable rank-`r` LoRA
- * adapter (A Gaussian-init, B zero) on top of the frozen quantized base.
+ * Create a rank-r LoRA adapter over an NF4-quantized copy of base_weight; NULL on failure.
  * @param base_weight (Tensor*)
  * @param rank (int)
  * @param alpha (float)
@@ -263,8 +261,7 @@ void cml_qlora_linear_free(CMLQLoRALinear* qlora) {
 }
 
 /**
- * Frozen NF4 base product x @ W^T computed eagerly, dequantizing W one row at a time so the full
- * float weight is never materialized. The result carries no gradient.
+ * Compute input @ W^T from NF4 weights one row at a time, without gradients.
  * @param nf4 (const CMLNF4Tensor*)
  * @param input (Tensor*) [batch, in_f]
  * @param out_f (int)
@@ -319,11 +316,9 @@ static Tensor* qlora_base_rowwise(const CMLNF4Tensor* nf4, Tensor* input, int ou
 }
 
 /**
- * QLoRA forward: out = x·Wᵀ + scaling·(x·Aᵀ)·Bᵀ. The adapter path is lazy, so lora_A and lora_B
- * get gradients. The frozen base runs row-wise from NF4 unless the input needs a gradient, in
- * which case W is dequantized for this step so the base path backpropagates into x.
+ * Compute the NF4 base output plus the scaled LoRA delta; NULL on failure.
  * @param qlora (CMLQLoRALinear*)
- * @param input (Tensor*)
+ * @param input (Tensor*) - [batch, in_features] float32
  * @return (Tensor*)
  */
 Tensor* cml_qlora_linear_forward(CMLQLoRALinear* qlora, Tensor* input) {

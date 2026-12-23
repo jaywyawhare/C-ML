@@ -169,11 +169,10 @@ static Tensor* groupnorm_forward(Module* module, Tensor* input) {
 static void groupnorm_free(Module* module) { cml_free(module); }
 
 /**
- * Construct a GroupNorm layer; num_channels must be divisible by num_groups. Allocates
- * weight/bias when affine, eps falls back to 1e-5 if non-positive. NULL on bad args/failure.
+ * Create a GroupNorm layer; NULL if num_channels is not divisible by num_groups or on failure.
  * @param num_groups (int)
  * @param num_channels (int)
- * @param eps (float)
+ * @param eps (float) - 1e-5 if not positive
  * @param affine (bool)
  * @param dtype (DType)
  * @param device (DeviceType)

@@ -87,8 +87,7 @@ static int64_t i64_abs_max(int64_t b_min, int64_t b_max) {
 }
 
 /**
- * Fold a binary op over two concrete operands into `out`. Returns 1 on success and
- * 0 for division/modulo by zero or an op type that cannot be folded here.
+ * Fold a binary op over two constants; returns 0 on division by zero, overflow or unknown op.
  * @param type (SymExprType)
  * @param left (int64_t)
  * @param right (int64_t)
@@ -375,8 +374,7 @@ int sym_eval(const SymExpr* e, const char** var_names, const int64_t* values, in
 }
 
 /**
- * Return a freshly-owned simplified expression: recursively folds constant subtrees
- * and applies identity rules (x+0, x*1, x*0, x/1, 0/x, x%1). Caller releases the result.
+ * Fold constants and apply identity rules; the caller releases the result.
  * @param e (SymExpr*)
  * @return (SymExpr*)
  */
@@ -519,8 +517,7 @@ void sym_expr_release(SymExpr* e) {
 }
 
 /**
- * Render the expression into `buf`; binary ops print infix as "(a op b)" while min/max
- * print as "min(a, b)". Returns the snprintf length (bytes that would be written).
+ * Print an expression as text into buf; returns the length the full text needs.
  * @param e (const SymExpr*)
  * @param buf (char*)
  * @param buf_size (int)
@@ -723,8 +720,7 @@ SymShape* sym_shape_broadcast(const SymShape* a, const SymShape* b) {
 }
 
 /**
- * Resolve every dimension to a concrete int using the variable table, writing results
- * into `out_dims`. Returns 0 on success, or -1 if a symbolic dim fails to evaluate.
+ * Evaluate every dim to an int using the variable values; returns -1 if one cannot be evaluated.
  * @param shape (const SymShape*)
  * @param var_names (const char**)
  * @param values (const int64_t*)

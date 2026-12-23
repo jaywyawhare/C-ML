@@ -11,8 +11,7 @@
 #define NORM_MAX_NDIM 5
 
 /**
- * Fill `out` with `shape` collapsed to 1 everywhere but `channel_dim`, the view
- * a 1-D per-channel statistic must take before it can broadcast over `shape`.
+ * Write shape to out with every dim set to 1 except channel_dim.
  * @param out (int*)
  * @param shape (const int*)
  * @param ndim (int)
@@ -25,8 +24,7 @@ static void channel_broadcast_shape(int* out, const int* shape, int ndim, int ch
 }
 
 /**
- * Apply the per-channel affine gamma * x + beta, broadcasting weight/bias along channel_dim.
- * Returns x unchanged if any arg is NULL or ndim exceeds the supported maximum.
+ * Compute weight * x + bias along channel_dim; returns x unchanged if weight or bias is NULL.
  * @param x (Tensor*)
  * @param weight (const Parameter*)
  * @param bias (const Parameter*)
@@ -49,8 +47,7 @@ Tensor* nn_norm_affine(Tensor* x, const Parameter* weight, const Parameter* bias
 }
 
 /**
- * Normalize x viewed as [rows, cols] to zero mean / unit variance along each row (with eps).
- * Shared helper for the per-sample/per-group norms. Returns NULL on NULL input or op failure.
+ * Normalize x, viewed as [rows, cols], to zero mean and unit variance per row; NULL on failure.
  * @param x (Tensor*)
  * @param rows (int)
  * @param cols (int)
@@ -116,8 +113,7 @@ static void batchnorm_sync(Module* module) {
 }
 
 /**
- * Keep this training batch's lazy per-channel mean/var for batchnorm_sync, holding a reference
- * that survives graph teardown, so the forward never forces execution.
+ * Keep a batch's lazy mean and variance, with references held, for batchnorm_sync to apply.
  * @param bn (BatchNormState*)
  * @param mean (Tensor*)
  * @param var (Tensor*)
@@ -246,8 +242,7 @@ static void batchnorm_free(Module* module) {
 }
 
 /**
- * Shared constructor for the BatchNorm variants: allocates affine params when affine and running
- * mean/var buffers when track_running_stats (registered for DDP broadcast). NULL on failure.
+ * Create a BatchNorm layer of the given name and input rank; NULL on failure.
  * @param name (const char*)
  * @param input_ndim (int)
  * @param num_features (int)

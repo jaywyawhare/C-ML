@@ -6,8 +6,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Allocate a sharded-tensor container with owned copies of `shape` and `devices`
- * and a zeroed shard array. Returns NULL on OOM (partial state is freed).
+ * Allocate a sharded tensor with copies of shape and devices and empty shards; NULL on failure.
  * @param num_shards (int)
  * @param ndim (int)
  * @param shape (int*)
@@ -52,10 +51,9 @@ static CMLShardedTensor* sharded_tensor_alloc(int num_shards, int ndim, int* sha
 }
 
 /**
- * Realize `t` and return its float32 elements in dense row-major order; views are copied into
- * `*tmp`.
+ * Return a tensor's float32 data in dense row-major order; NULL on another dtype.
  * @param t (Tensor*)
- * @param tmp (Tensor**)
+ * @param tmp (Tensor**) - receives a copy to free, or NULL if none was needed
  * @return (const float*)
  */
 static const float* shard_f32(Tensor* t, Tensor** tmp) {
@@ -97,7 +95,7 @@ static bool shard_same_shape(const Tensor* a, const Tensor* b) {
  * @param t (Tensor*)
  * @param devices (DeviceType*)
  * @param num_devices (int)
- * @param axis (int)
+ * @param axis (int) - negative counts from the end
  * @return (CMLShardedTensor*)
  */
 CMLShardedTensor* tensor_shard(Tensor* t, DeviceType* devices, int num_devices, int axis) {
@@ -129,13 +127,12 @@ CMLShardedTensor* tensor_shard(Tensor* t, DeviceType* devices, int num_devices, 
 }
 
 /**
- * Split `t` along `axis` into explicitly-sized chunks (must sum to the axis
- * length), copying each shard to its device. Returns NULL on mismatch or OOM.
+ * Split a tensor along axis into shards of the given sizes, one per device; NULL on failure.
  * @param t (Tensor*)
  * @param devices (DeviceType*)
  * @param num_devices (int)
  * @param axis (int)
- * @param sizes (int*)
+ * @param sizes (int*) - must sum to the axis length
  * @return (CMLShardedTensor*)
  */
 CMLShardedTensor* tensor_shard_with_sizes(Tensor* t, DeviceType* devices, int num_devices, int axis,
@@ -241,8 +238,7 @@ CMLShardedTensor* tensor_shard_with_sizes(Tensor* t, DeviceType* devices, int nu
 }
 
 /**
- * Concatenate the shards back along their split axis into one dense tensor on
- * the CPU. Returns NULL on bad args or OOM.
+ * Join the shards along their split axis into one CPU tensor; NULL on failure.
  * @param st (CMLShardedTensor*)
  * @return (Tensor*)
  */
@@ -345,8 +341,7 @@ void sharded_tensor_free(CMLShardedTensor* st) {
 }
 
 /**
- * Element-wise add two identically-sharded tensors shard by shard, keeping each
- * shard on its own device. Returns NULL on a layout mismatch or OOM.
+ * Add two tensors that are sharded the same way, shard by shard; NULL on a layout mismatch.
  * @param a (CMLShardedTensor*)
  * @param b (CMLShardedTensor*)
  * @return (CMLShardedTensor*)
@@ -418,8 +413,7 @@ CMLShardedTensor* sharded_add(CMLShardedTensor* a, CMLShardedTensor* b) {
 }
 
 /**
- * Sum all shards element-wise and replicate the result back to every device
- * (NCCL-style all-reduce). Returns NULL on bad args or OOM.
+ * Sum all shards and give every device a copy of the result; NULL on failure.
  * @param st (CMLShardedTensor*)
  * @return (CMLShardedTensor*)
  */
@@ -649,8 +643,7 @@ CMLShardedTensor* sharded_matmul(CMLShardedTensor* a, CMLShardedTensor* b) {
 }
 
 /**
- * Copy `t` in full onto each device, producing a replicated (unsharded) tensor.
- * Returns NULL on bad args or OOM.
+ * Copy the full tensor to each device; NULL on failure.
  * @param t (Tensor*)
  * @param devices (DeviceType*)
  * @param num_devices (int)

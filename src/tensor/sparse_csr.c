@@ -52,8 +52,7 @@ static void csr_arrays(const SparseCSRData* csr, const int32_t** crow, const int
 }
 
 /**
- * Allocate a compressed triplet (pointer array, index array, value array),
- * freeing any partial allocation on failure.
+ * Allocate the pointer, index and value tensors; on failure frees all three and returns false.
  * @param ptr_len (int)
  * @param nnz (int)
  * @param idx_dev (DeviceType)

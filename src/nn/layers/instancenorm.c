@@ -6,8 +6,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.InstanceNorm2d forward: normalize each (sample, channel) over its H*W plane, then
- * apply the optional per-channel affine. Expects 4D [N,C,H,W]; NULL on shape/channel mismatch.
+ * Normalize each channel of each [N, C, H, W] sample over H and W; NULL on a shape mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -49,10 +48,9 @@ static void instancenorm2d_free(Module* module) {
 }
 
 /**
- * Construct an InstanceNorm2d layer over num_features channels; allocates weight/bias when
- * affine. eps falls back to 1e-5 if non-positive. Returns NULL on failure.
+ * Create an InstanceNorm2d layer over num_features channels; NULL on failure.
  * @param num_features (int)
- * @param eps (float)
+ * @param eps (float) - 1e-5 if not positive
  * @param affine (bool)
  * @param dtype (DType)
  * @param device (DeviceType)

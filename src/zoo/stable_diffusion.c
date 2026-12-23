@@ -258,11 +258,10 @@ static Tensor* sd_norm_silu_conv(GroupNorm* norm, Conv2d* conv, Tensor* x) {
 }
 
 /**
- * ResBlock: conv1(silu(gn1(x))) + emb_proj(silu(emb)) per channel, conv2(silu(gn2(.))), plus the
- * (1x1-projected when channels change) skip. @p emb_act is silu(time embedding) [B, emb_dim].
+ * Run a residual block, adding the time embedding per channel; NULL on failure.
  * @param b (SDResBlock*)
  * @param x (Tensor*)
- * @param emb_act (Tensor*)
+ * @param emb_act (Tensor*) - silu(time embedding) [B, emb_dim]
  * @return (Tensor*)
  */
 static Tensor* sd_resblock_run(SDResBlock* b, Tensor* x, Tensor* emb_act) {
@@ -354,8 +353,8 @@ static Tensor* sd_split_heads(Tensor* x, int n_head) {
  * Multi-head attention of @p x [B, S, D] over @p ctx [B, Sc, Dc] (self-attention when NULL),
  * softmax(q k^T / sqrt(head_dim)) v, then the output projection.
  * @param a (SDAttention*)
- * @param x (Tensor*)
- * @param ctx (Tensor*)
+ * @param x (Tensor*) - [B, S, D]
+ * @param ctx (Tensor*) - [B, Sc, Dc], NULL for self-attention
  * @return (Tensor*)
  */
 static Tensor* sd_attention_run(SDAttention* a, Tensor* x, Tensor* ctx) {
@@ -388,12 +387,11 @@ static void sd_attention_free(Module* module) {
 }
 
 /**
- * Build an attention with query width @p dim, key/value input width @p ctx_dim, @p n_head heads;
- * q/k/v carry a bias only when @p qkv_bias (the output projection always does).
- * @param dim (int)
- * @param ctx_dim (int)
+ * Create an attention layer; NULL if n_head does not divide dim or on failure.
+ * @param dim (int) - query and output width
+ * @param ctx_dim (int) - key and value input width
  * @param n_head (int)
- * @param qkv_bias (bool)
+ * @param qkv_bias (bool) - the output projection always has a bias
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (SDAttention*)
@@ -469,10 +467,9 @@ static Tensor* sd_slice_last(Tensor* x, int lo, int hi) {
 }
 
 /**
- * Spatial transformer: GroupNorm, 1x1 proj_in, tokens through self-attention, cross-attention to
- * @p ctx and a GEGLU feed-forward (each pre-LN with residual), 1x1 proj_out, plus the input.
+ * Run self-attention, cross-attention to ctx and the feed-forward, and add the input x.
  * @param st (SDSpatialTransformer*)
- * @param x (Tensor*)
+ * @param x (Tensor*) - [B, C, H, W]
  * @param ctx (Tensor*)
  * @return (Tensor*)
  */
@@ -524,8 +521,7 @@ static void sd_spatial_transformer_free(Module* module) {
 }
 
 /**
- * Build an SD v1 spatial transformer (depth 1) over @p ch channels with @p n_head heads and
- * cross-attention to a @p ctx_dim context.
+ * Create a spatial transformer over ch channels that cross-attends to ctx_dim-wide context.
  * @param ch (int)
  * @param n_head (int)
  * @param ctx_dim (int)
@@ -735,9 +731,8 @@ static int sd_append_block(ModuleList* list, const SDBlockSpec* s) {
 }
 
 /**
- * Sinusoidal timestep embedding [B, dim] (LDM convention: cos half then sin half, frequencies
- * exp(-log(10000) * i / (dim/2))); @p t holds one timestep or one per batch row.
- * @param t (Tensor*)
+ * Return sinusoidal timestep embeddings [B, dim], cosine half first; NULL on failure.
+ * @param t (Tensor*) - one timestep, or one per batch row
  * @param batch (int)
  * @param dim (int)
  * @return (Tensor*)
@@ -788,13 +783,11 @@ typedef struct {
 } SDUNet;
 
 /**
- * Predict the noise in @p latent [B, C, H, W] at @p timesteps given text @p context [B, S, ctx]:
- * time MLP, input blocks (skips kept), middle, output blocks over skip concatenations, out conv.
- * H and W must be divisible by 2^(levels-1). Lazy result, graph-owned until cml_reset_ir_context.
+ * Predict the noise in a latent, as a lazy tensor owned by the IR graph; NULL on failure.
  * @param unet (Module*)
- * @param latent (Tensor*)
+ * @param latent (Tensor*) - [B, C, H, W], H and W divisible by 2^(levels-1)
  * @param timesteps (Tensor*)
- * @param context (Tensor*)
+ * @param context (Tensor*) - text states [B, S, context_dim]
  * @return (Tensor*)
  */
 Tensor* cml_sd_unet_forward(Module* unet, Tensor* latent, Tensor* timesteps, Tensor* context) {
@@ -930,10 +923,8 @@ static int sd_unet_build_blocks(SDUNet* u) {
 }
 
 /**
- * Build the SD v1 denoising UNet (sinusoidal time MLP, ResBlocks with time injection, spatial
- * transformers with text cross-attention, skip-concatenating decoder). Its module forward
- * refuses; call cml_sd_unet_forward.
- * @param config (const UNetConfig*)
+ * Create the denoising UNet, which must be run with cml_sd_unet_forward; NULL on failure.
+ * @param config (const UNetConfig*) - NULL for SD v1
  * @return (Module*)
  */
 Module* cml_zoo_stable_diffusion_unet(const UNetConfig* config) {
@@ -1031,13 +1022,10 @@ static Tensor* sd_slice_channels(Tensor* x, int lo, int hi) {
 }
 
 /**
- * VAE encoder: image [B, image_ch, H, W] -> posterior mean [B, latent_ch, H/f, W/f] (unscaled),
- * f = 2^(levels-1); *logvar_out (optional) receives the log-variance clamped to [-30, 20].
- * Multiply a sample (mean, or mean + exp(logvar/2) * noise) by CML_SD_VAE_SCALE_FACTOR before
- * the UNet. Lazy results, graph-owned until cml_reset_ir_context.
+ * Encode an image into the unscaled latent mean, owned by the IR graph; NULL on failure.
  * @param vae (Module*)
- * @param image (Tensor*)
- * @param logvar_out (Tensor**)
+ * @param image (Tensor*) - [B, C, H, W], H and W divisible by 2^(levels-1)
+ * @param logvar_out (Tensor**) - optional, receives the log-variance clamped to [-30, 20]
  * @return (Tensor*)
  */
 Tensor* cml_sd_vae_encode(Module* vae, Tensor* image, Tensor** logvar_out) {
@@ -1070,11 +1058,9 @@ Tensor* cml_sd_vae_encode(Module* vae, Tensor* image, Tensor** logvar_out) {
 }
 
 /**
- * VAE decoder: latent [B, latent_ch, h, w] already scaled by CML_SD_VAE_SCALE_FACTOR (as the UNet
- * produces) -> image [B, image_ch, h*f, w*f]. Lazy result, graph-owned until
- * cml_reset_ir_context.
+ * Decode a latent into an image, as a lazy tensor owned by the IR graph; NULL on failure.
  * @param vae (Module*)
- * @param latent (Tensor*)
+ * @param latent (Tensor*) - [B, C, h, w], scaled by CML_SD_VAE_SCALE_FACTOR
  * @return (Tensor*)
  */
 Tensor* cml_sd_vae_decode(Module* vae, Tensor* latent) {
@@ -1181,9 +1167,8 @@ static int sd_vae_build_blocks(SDVAE* v) {
 }
 
 /**
- * Build the SD (AutoencoderKL) VAE: ResBlock encoder with asymmetric-pad stride-2 downsampling,
- * mid ResBlock/attention/ResBlock, mean/logvar head with quant_conv, and the mirrored decoder.
- * @param config (const VAEConfig*)
+ * Create the image VAE with its encoder and decoder; NULL on failure.
+ * @param config (const VAEConfig*) - NULL for SD v1
  * @return (Module*)
  */
 Module* cml_zoo_stable_diffusion_vae(const VAEConfig* config) {
@@ -1253,8 +1238,7 @@ typedef struct {
 } SDTextEncoder;
 
 /**
- * CLIP text encoder forward: token ids [B, S] -> per-token hidden states [B, S, D] (token +
- * learned position embeddings, causal pre-LN QuickGELU blocks, final LN, optional projection).
+ * Map token ids [B, S] to per-token hidden states [B, S, D]; NULL on failure.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -1292,9 +1276,8 @@ static void sd_text_encoder_free(Module* module) {
 }
 
 /**
- * Build the SD CLIP text encoder (projection only when projection_dim != embed_dim); its
- * forward maps token ids [B, S] to the [B, S, D] context the UNet cross-attends to.
- * @param config (const CLIPConfig*)
+ * Create the CLIP text encoder, which maps token ids [B, S] to [B, S, D]; NULL on failure.
+ * @param config (const CLIPConfig*) - NULL for SD v1
  * @return (Module*)
  */
 Module* cml_zoo_stable_diffusion_clip(const CLIPConfig* config) {
@@ -1364,9 +1347,8 @@ static void sd_pipeline_free(Module* module) {
 }
 
 /**
- * Build the SD v1 pipeline container; children[0..2] are the text encoder, UNet and VAE. Its
- * module forward refuses (the stages take different inputs).
- * @param config (const StableDiffusionConfig*)
+ * Create a container for the text encoder, UNet and VAE, which has no forward of its own.
+ * @param config (const StableDiffusionConfig*) - NULL for SD v1
  * @return (Module*)
  */
 Module* cml_zoo_stable_diffusion(const StableDiffusionConfig* config) {
@@ -1394,8 +1376,7 @@ Module* cml_zoo_stable_diffusion(const StableDiffusionConfig* config) {
 }
 
 /**
- * Run the DDIM sampling loop: denoise a copy of @p initial_latent with @p unet conditioned on
- * @p context; returns the final latent (caller frees).
+ * Denoise a copy of initial_latent with DDIM sampling; the caller frees the final latent.
  * @param unet (Module*)
  * @param sched (CMLSDScheduler*)
  * @param initial_latent (Tensor*)

@@ -68,13 +68,12 @@ typedef struct {
 } GridCorners;
 
 /**
- * Source pixels read by one grid location with their weights and the weights' derivatives with
- * respect to the grid's normalized x and y; `at` is -1 for a pixel that reads as zero.
+ * Compute the source pixels, weights and weight derivatives for one grid location.
  * @param g (const double*) normalized (x, y)
  * @param H (int)
  * @param W (int)
  * @param o (const GridOpts*)
- * @return (GridCorners)
+ * @return (GridCorners) - `at` is -1 where the sample reads as zero
  */
 static GridCorners grid_corners(const double* g, int H, int W, const GridOpts* o) {
     GridCorners c = {0};

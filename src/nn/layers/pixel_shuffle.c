@@ -60,10 +60,9 @@ Tensor* f_pixel_shuffle(Tensor* input, int upscale_factor) {
 }
 
 /**
- * Functional inverse of pixel shuffle: rearrange [N, C, H*r, W*r] into [N, C*r^2, H, W].
- * NULL on non-4D input, non-positive r, or spatial dims not divisible by r.
+ * Rearrange [N, C, H*r, W*r] into [N, C*r^2, H, W]; NULL if H or W is not divisible by r.
  * @param input (Tensor*)
- * @param downscale_factor (int)
+ * @param downscale_factor (int) - r
  * @return (Tensor*)
  */
 Tensor* f_pixel_unshuffle(Tensor* input, int downscale_factor) {

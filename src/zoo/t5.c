@@ -10,9 +10,8 @@
 #define T5_MAX_DISTANCE 128
 
 /**
- * T5 relative-position bucket of rel = key_pos - query_pos (HF
- * T5Attention._relative_position_bucket).
- * @param rel (int)
+ * Return the relative-position bucket for a key position minus a query position.
+ * @param rel (int) - key position - query position
  * @param bidirectional (bool)
  * @param num_buckets (int)
  * @param max_distance (int)
@@ -208,11 +207,10 @@ static void t5_attention_free(Module* module) {
 }
 
 /**
- * Build a T5 attention (q/k/v/o without bias); with num_buckets > 0 it owns the stack's
- * [num_buckets, n_head] relative_attention_bias table.
+ * Create a T5 attention layer without biases; NULL on failure.
  * @param d_model (int)
  * @param n_head (int)
- * @param num_buckets (int)
+ * @param num_buckets (int) - above 0 adds a [num_buckets, n_head] position bias table
  * @param out_scale (float)
  * @param dtype (DType)
  * @param device (DeviceType)
@@ -276,12 +274,11 @@ typedef struct {
 } T5Block;
 
 /**
- * T5 block: pre-RMSNorm self-attention (+ cross-attention over @p memory) and ReLU MLP, each
- * with a residual. @p bias is the stack's shared position bias, @p mask the causal mask.
+ * Run one T5 block: self-attention, optional cross-attention and MLP, each with a residual.
  * @param block (T5Block*)
  * @param x (Tensor*)
- * @param bias (Tensor*)
- * @param mask (Tensor*)
+ * @param bias (Tensor*) - position bias shared by the stack
+ * @param mask (Tensor*) - causal mask or NULL
  * @param memory (Tensor*)
  * @return (Tensor*)
  */
@@ -302,8 +299,7 @@ static Tensor* t5_block_run(T5Block* block, Tensor* x, Tensor* bias, Tensor* mas
 }
 
 /**
- * Module forward hook of a T5 block: refuses, since a block needs its stack's shared position
- * bias (and encoder memory); run blocks through t5_encode / t5_decode.
+ * Return NULL always, because a T5 block needs its stack's position bias; use t5_encode/t5_decode.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -332,11 +328,10 @@ static void t5_block_free(Module* module) {
 }
 
 /**
- * Build a T5 encoder (decoder when @p decoder) block; the first block of a stack owns the
- * relative_attention_bias table.
+ * Create a T5 encoder or decoder block; NULL on failure.
  * @param config (const T5Config*)
  * @param decoder (bool)
- * @param first (bool)
+ * @param first (bool) - true gives the block the stack's position bias table
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (Module*)
@@ -425,8 +420,7 @@ static void t5_free(Module* module) {
 }
 
 /**
- * Run a block stack over embedded @p x; the first block's table yields the position bias shared
- * by every block.
+ * Run embedded x through a block stack with one shared position bias; NULL on failure.
  * @param blocks (ModuleList*)
  * @param n_layer (int)
  * @param x (Tensor*)
@@ -472,8 +466,7 @@ Tensor* t5_encode(Module* module, Tensor* input) {
 }
 
 /**
- * Decode target ids [B, T] against encoder @p memory: causal decoder stack, final RMSNorm, then
- * the LM head tied to the shared embedding (inputs scaled by d_model^-0.5, as in T5 v1.0).
+ * Decode target ids [B, T] against encoder memory into vocabulary logits; NULL on failure.
  * @param module (Module*)
  * @param tgt (Tensor*)
  * @param memory (Tensor*)

@@ -45,11 +45,10 @@ void cml_softmax_rows_inplace(float* data, int rows, int cols) {
 }
 
 /**
- * Temperature softmax of one length-`n` logits row into `out`, max-shifted for
- * numerical stability; `t` must be > 0.
+ * Write the softmax of n logits divided by temperature t to out.
  * @param in (const float*)
  * @param n (int)
- * @param t (float)
+ * @param t (float) - must be > 0
  * @param out (float*)
  * @return (void)
  */
@@ -426,12 +425,10 @@ static bool gqa_wants_grad(Tensor* Q, Tensor* K, Tensor* V) {
 }
 
 /**
- * Grouped-query attention over raw row-major buffers: Q [batch, seq_q, heads*dim] and K/V
- * [batch, kv_len, kv_heads*dim], with optional causal, sliding-window and external masks.
- * Returns a new [batch, seq_q, heads*dim] float32 tensor.
- * @param q_data (const float*)
- * @param k_data (const float*)
- * @param v_data (const float*)
+ * Compute grouped-query attention over raw buffers, returning a [batch, seq_q, heads*dim] tensor.
+ * @param q_data (const float*) - [batch, seq_q, heads*dim]
+ * @param k_data (const float*) - [batch, kv_len, kv_heads*dim]
+ * @param v_data (const float*) - same layout as k_data
  * @param batch (int)
  * @param seq_q (int)
  * @param kv_len (int)
@@ -587,11 +584,10 @@ static bool gqa_config_valid(const CMLGQAConfig* config) {
 }
 
 /**
- * Grouped-query attention over 3D [batch, seq, heads*dim] tensors, with optional
- * causal, sliding-window and external masks. Multiple Q heads share each KV head.
- * @param Q (Tensor*)
- * @param K (Tensor*)
- * @param V (Tensor*)
+ * Compute grouped-query attention with causal, window and external masks; NULL on bad shapes.
+ * @param Q (Tensor*) - [batch, seq, heads*dim]
+ * @param K (Tensor*) - [batch, kv_len, kv_heads*dim]
+ * @param V (Tensor*) - same shape as K
  * @param config (const CMLGQAConfig*)
  * @param mask (Tensor*)
  * @return (Tensor*)
@@ -648,8 +644,7 @@ CMLFlashAttentionConfig cml_flash_attention_default_config(void) {
 }
 
 /**
- * Fold one KV tile into a Q tile's FlashAttention online-softmax state using global positions for
- * masking.
+ * Fold one key/value tile into a query tile's running softmax state.
  * @param row_max (float*)
  * @param row_sum (float*)
  * @param acc (float*)
@@ -657,12 +652,12 @@ CMLFlashAttentionConfig cml_flash_attention_default_config(void) {
  * @param q_head (const float*)
  * @param q_stride (int)
  * @param tq_len (int)
- * @param q_pos0 (int)
+ * @param q_pos0 (int) - global position, used for masking
  * @param k_head (const float*)
  * @param v_head (const float*)
  * @param kv_stride (int)
  * @param tkv_len (int)
- * @param kv_pos0 (int)
+ * @param kv_pos0 (int) - global position, used for masking
  * @param head_dim (int)
  * @param scale (float)
  * @param causal (bool)
@@ -731,8 +726,7 @@ void cml_flash_attention_fold_tile(float* row_max, float* row_sum, float* acc, f
 }
 
 /**
- * Write the @p num_heads ALiBi per-head slopes into @p out (geometric sequence 2^(-8i/n), with
- * the paper's interpolation for a non-power-of-two head count).
+ * Write one ALiBi slope per attention head to out.
  * @param num_heads (int)
  * @param out (float*)
  * @return (void)
@@ -752,11 +746,10 @@ void cml_alibi_slopes(int num_heads, float* out) {
 }
 
 /**
- * Tiled FlashAttention over raw row-major Q [batch, seq_q, heads*dim] and K/V
- * [batch, kv_len, kv_heads*dim] buffers; returns a new [batch, seq_q, heads*dim] tensor.
- * @param q_data (const float*)
- * @param k_data (const float*)
- * @param v_data (const float*)
+ * Compute grouped-query attention tile by tile, returning a [batch, seq_q, heads*dim] tensor.
+ * @param q_data (const float*) - [batch, seq_q, heads*dim]
+ * @param k_data (const float*) - [batch, kv_len, kv_heads*dim]
+ * @param v_data (const float*) - same layout as k_data
  * @param batch (int)
  * @param seq_q (int)
  * @param kv_len (int)
@@ -883,8 +876,7 @@ static Tensor* gqa_flash_attend(const float* q_data, const float* k_data, const 
 }
 
 /**
- * Tiled FlashAttention GQA using online softmax, so the full [seq_q, kv_len] score
- * matrix is never materialized. Same masking semantics as cml_gqa_forward.
+ * Compute grouped-query attention in tiles without storing the full score matrix; NULL on error.
  * @param Q (Tensor*)
  * @param K (Tensor*)
  * @param V (Tensor*)
@@ -934,8 +926,7 @@ Tensor* cml_gqa_flash_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfi
 }
 
 /**
- * Append new K/V rows to the cache and return its in-place key/value buffers, after checking Q
- * matches the cache layout. Returns false on any mismatch or overflow.
+ * Append K and V to the cache and return its buffers; false on a mismatch or overflow.
  * @param Q (Tensor*)
  * @param K (Tensor*)
  * @param V (Tensor*)
@@ -974,8 +965,7 @@ static bool gqa_cache_step(Tensor* Q, Tensor* K, Tensor* V, CMLKVCache* kv_cache
 }
 
 /**
- * GQA for autoregressive decode: append new K/V rows to the cache, then attend over the cached
- * rows in place (no copy of the cache).
+ * Append K and V to the cache, then attend from Q over all cached rows; NULL on failure.
  * @param Q (Tensor*)
  * @param K (Tensor*)
  * @param V (Tensor*)
@@ -992,8 +982,7 @@ Tensor* cml_gqa_forward_cached(Tensor* Q, Tensor* K, Tensor* V, CMLKVCache* kv_c
 }
 
 /**
- * FlashAttention decode variant: append new K/V to the cache, then flash-attend over the cached
- * rows in place.
+ * Append K and V to the cache, then attend from Q over cached rows in tiles; NULL on failure.
  * @param Q (Tensor*)
  * @param K (Tensor*)
  * @param V (Tensor*)
@@ -1083,10 +1072,8 @@ static Tensor* rope_lazy(Tensor* x, const float* cos, const float* sin, int half
 }
 
 /**
- * Rotary position embeddings from start_pos over [seq, D], [batch, seq, D] or
- * [batch, seq, heads, D]. Rotates x in place and returns it, unless x is being differentiated,
- * in which case x is untouched and a new differentiable tensor is returned.
- * @param x (Tensor*)
+ * Apply rotary position embeddings to x in place, or to a new tensor when x needs a gradient.
+ * @param x (Tensor*) - [seq, D], [batch, seq, D] or [batch, seq, heads, D]
  * @param start_pos (int)
  * @param config (const CMLRoPEConfig*)
  * @return (Tensor*)
@@ -1136,8 +1123,7 @@ Tensor* cml_rope_forward(Tensor* x, int start_pos, const CMLRoPEConfig* config) 
 }
 
 /**
- * Build a mixture-of-experts layer: a gate plus `num_experts` two-matrix FFN experts,
- * Xavier-init.
+ * Create a mixture-of-experts layer with a gate and two-matrix FFN experts; NULL on failure.
  * @param config (const CMLMoEConfig*)
  * @return (CMLMoELayer*)
  */
@@ -1267,8 +1253,7 @@ static Tensor* moe_routing_lazy(CMLMoELayer* moe, Tensor* tokens) {
 }
 
 /**
- * Differentiable MoE forward: every expert runs on every token, weighted by the gate probabilities
- * of the token's top-k experts; same result as the sparse path.
+ * Run every expert on every token, weighted by the top-k gate probabilities, with gradients.
  * @param moe (CMLMoELayer*)
  * @param input (Tensor*) [batch, seq_len, input_dim]
  * @return (Tensor*)
@@ -1305,10 +1290,9 @@ static Tensor* moe_lazy(CMLMoELayer* moe, Tensor* input) {
 }
 
 /**
- * MoE forward: softmax gate over experts, route each token to its top-k experts
- * (ReLU FFN), and combine outputs weighted by the (optionally renormalized) gate probs.
+ * Run each token through its top-k experts and sum the outputs by gate weight; NULL on failure.
  * @param moe (CMLMoELayer*)
- * @param input (Tensor*)
+ * @param input (Tensor*) - [batch, seq_len, input_dim]
  * @return (Tensor*)
  */
 Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
@@ -1558,9 +1542,8 @@ Tensor* cml_moe_get_routing(CMLMoELayer* moe, Tensor* input) {
 }
 
 /**
- * The token a merge rule produces: "left right" joined without the separator, or a legacy
- * concatenated rule as-is. Returns a new cml_malloc'd string.
- * @param rule (const char*)
+ * Return a new string with the token a merge rule produces.
+ * @param rule (const char*) - "left right", or an already joined token
  * @return (char*)
  */
 static char* merge_joined(const char* rule) {
@@ -1605,8 +1588,7 @@ static int tokenizer_build_merge_ranks(CMLTokenizer* tok) {
 }
 
 /**
- * Build a BPE tokenizer: copy the vocab, index it in a hash table, and resolve each
- * merge rule's string to its vocab id. Input arrays are copied, not retained.
+ * Create a BPE tokenizer from copies of the vocab and merge rules; NULL on failure.
  * @param vocab (char**)
  * @param vocab_size (int)
  * @param merge_pairs (char**)
@@ -1983,14 +1965,13 @@ static BPEHeapItem bpe_heap_pop(BPEHeapItem* heap, int* n) {
 }
 
 /**
- * Merge rank of the adjacent symbols text[a, a+na) and text[a+na, a+na+nb), or -1 if no rule
- * applies. Rules are "left right"; legacy concatenated rules match on the joined string.
+ * Return the merge rank of two adjacent symbols in text, or -1 if no rule applies.
  * @param tok (CMLTokenizer*)
  * @param text (const char*)
- * @param a (int)
- * @param na (int)
- * @param nb (int)
- * @param buf (char*)
+ * @param a (int) - start of the first symbol
+ * @param na (int) - its byte length
+ * @param nb (int) - byte length of the second symbol
+ * @param buf (char*) - scratch space
  * @return (int)
  */
 static int bpe_pair_rank(CMLTokenizer* tok, const char* text, int a, int na, int nb, char* buf) {
@@ -2007,12 +1988,10 @@ static int bpe_pair_rank(CMLTokenizer* tok, const char* text, int a, int na, int
 }
 
 /**
- * BPE-encode `text`: start from UTF-8 characters (bytes when a character is not in the vocab),
- * repeatedly apply the lowest-ranked applicable merge via a heap (O(n log n)), then map pieces to
- * ids. Returns a cml_malloc'd id array; count in `num_tokens`.
+ * Encode text into a new array of token ids that the caller frees; NULL on failure.
  * @param tok (CMLTokenizer*)
  * @param text (const char*)
- * @param num_tokens (int*)
+ * @param num_tokens (int*) - receives the id count
  * @return (int*)
  */
 int* cml_tokenizer_encode(CMLTokenizer* tok, const char* text, int* num_tokens) {

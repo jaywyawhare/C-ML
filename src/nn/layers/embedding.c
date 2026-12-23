@@ -12,8 +12,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.Embedding forward: gather rows of the weight table by integer indices, appending an
- * embedding_dim axis to the input shape. padding_idx rows keep their value but get no gradient.
+ * Look up weight rows by index, giving [..., embedding_dim]; padding_idx rows get no gradient.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -99,11 +98,10 @@ static Tensor* embedding_forward(Module* module, Tensor* input) {
 static void embedding_free(Module* module) { cml_free(module); }
 
 /**
- * Construct an Embedding of num_embeddings x embedding_dim, weights ~N(0,1); the padding_idx
- * row (if in range) is zeroed. Returns NULL on failure.
+ * Create an Embedding with N(0,1) weights and a zeroed padding_idx row; NULL on failure.
  * @param num_embeddings (int)
  * @param embedding_dim (int)
- * @param padding_idx (int)
+ * @param padding_idx (int) - ignored when out of range
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (Embedding*)

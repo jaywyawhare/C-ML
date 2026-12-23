@@ -30,12 +30,11 @@ static float cubic_conv2(float x) {
 }
 
 /**
- * Per-axis source/destination scale (PyTorch area_pixel_compute_scale): align_corners maps corner
- * pixels exactly; otherwise a given scale_factor sf > 0 is used as 1/sf, else in/out.
+ * Return the source step per destination pixel along one axis when resizing.
  * @param in (int)
  * @param out (int)
  * @param align_corners (bool)
- * @param sf (float)
+ * @param sf (float) - used as 1/sf when positive and corners are not aligned
  * @return (float)
  */
 static float interp_scale(int in, int out, bool align_corners, float sf) {
@@ -60,16 +59,14 @@ static float interp_src_coord(float scale, int o, bool align_corners, bool cubic
 }
 
 /**
- * Sampling taps of one resized axis (in != out; PyTorch upsample kernels): writes idx[k * out + o]
- * and, for linear and cubic modes, weights w[k * out + o]; returns the tap count (1 nearest,
- * 2 linear, 4 cubic).
+ * Compute sampling indices and weights for one resized axis; returns the taps per output pixel.
  * @param mode (UpsampleMode)
  * @param in (int)
  * @param out (int)
  * @param align_corners (bool)
  * @param sf (float)
- * @param idx (int*)
- * @param w (float*)
+ * @param idx (int*) - [taps, out]
+ * @param w (float*) - [taps, out], not written in nearest mode
  * @return (int)
  */
 static int axis_taps(UpsampleMode mode, int in, int out, bool align_corners, float sf, int* idx,
@@ -109,8 +106,7 @@ static int axis_taps(UpsampleMode mode, int in, int out, bool align_corners, flo
 }
 
 /**
- * CPU float32 tensor of @p n values with shape [n, 1, ..., 1] (@p ndim axes), for broadcasting
- * along an axis that has @p ndim - 1 trailing axes.
+ * Create a CPU float32 tensor of n values shaped [n, 1, ..., 1] with ndim axes.
  * @param v (const float*)
  * @param n (int)
  * @param ndim (int)
@@ -124,14 +120,13 @@ static Tensor* axis_vector(const float* v, int n, int ndim) {
 }
 
 /**
- * Lazy, differentiable 1-D resampling of @p x along @p dim to @p out samples:
- * y[o] = sum_k w[k][o] * x[idx[k][o]] (a plain gather when @p w is NULL).
+ * Resample x along dim to out samples as a lazy weighted sum of taps; NULL on failure.
  * @param x (Tensor*)
  * @param dim (int)
  * @param out (int)
  * @param taps (int)
  * @param idx (const int*)
- * @param w (const float*)
+ * @param w (const float*) - NULL for a plain gather
  * @return (Tensor*)
  */
 static Tensor* resample_axis(Tensor* x, int dim, int out, int taps, const int* idx,
@@ -160,8 +155,7 @@ static Tensor* resample_axis(Tensor* x, int dim, int out, int taps, const int* i
 }
 
 /**
- * Nearest integer-factor upscale of the trailing @p ns spatial axes as a lazy
- * reshape/expand/reshape; NULL (nothing built) when some axis is not an exact multiple.
+ * Upscale the trailing ns axes by integer factors; NULL if an axis is not an exact multiple.
  * @param x (Tensor*)
  * @param ns (int)
  * @param out (const int*)
@@ -190,14 +184,13 @@ static Tensor* nearest_expand(Tensor* x, int ns, const int* out, float sf) {
 }
 
 /**
- * Resize the trailing @p ns spatial axes of @p x to @p out (PyTorch upsample semantics) as lazy,
- * differentiable gathers and weighted sums, last axis first; sf > 0 is the user scale factor.
+ * Resize the trailing ns spatial axes of x lazily; NULL on a bad size or mode.
  * @param x (Tensor*)
  * @param ns (int)
  * @param out (const int*)
  * @param mode (UpsampleMode)
  * @param align_corners (bool)
- * @param sf (float)
+ * @param sf (float) - user scale factor when positive
  * @return (Tensor*)
  */
 static Tensor* interpolate_nd(Tensor* x, int ns, const int* out, UpsampleMode mode,
@@ -234,13 +227,11 @@ static Tensor* interpolate_nd(Tensor* x, int ns, const int* out, UpsampleMode mo
 }
 
 /**
- * torch.nn.functional.interpolate: 4D [N,C,H,W] input resized to output_size[0:2]
- * (nearest/bilinear/bicubic), or 5D [N,C,D,H,W] to output_size[0:3] (nearest). Lazy and
- * differentiable. NULL on NULL/invalid args or an unsupported mode.
+ * Resize a [N, C, H, W] or [N, C, D, H, W] input lazily; NULL on bad args or mode.
  * @param input (Tensor*)
- * @param output_size (const int*)
+ * @param output_size (const int*) - spatial sizes only
  * @param num_dims (int)
- * @param mode (UpsampleMode)
+ * @param mode (UpsampleMode) - 5D input supports nearest only
  * @param align_corners (bool)
  * @return (Tensor*)
  */
@@ -271,9 +262,7 @@ Tensor* f_interpolate(Tensor* input, const int* output_size, int num_dims, Upsam
 static int scaled_extent(int in, float scale) { return (int)floor((double)in * (double)scale); }
 
 /**
- * torch.nn.Upsample forward: resize 4D or 5D input by scale_factor or to a fixed output_size.
- * 4D supports nearest/bilinear/bicubic; 5D supports nearest only. Lazy and differentiable; NULL
- * on bad rank/size/mode.
+ * Resize a 4D or 5D input by the layer's scale factor or output size; NULL on a bad size or mode.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -318,10 +307,9 @@ static void upsample_free(Module* module) {
 }
 
 /**
- * Construct an Upsample layer driven by scale_factor, or by output_size when scale_factor <= 0.
- * output_size is capped at UPSAMPLE_MAX_DIMS. Returns NULL on failure.
+ * Create an Upsample layer; NULL on failure.
  * @param scale_factor (float)
- * @param output_size (const int*)
+ * @param output_size (const int*) - used only when scale_factor <= 0
  * @param num_output_dims (int)
  * @param mode (UpsampleMode)
  * @param align_corners (bool)

@@ -11,8 +11,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * RMSNorm forward: divide by the root-mean-square over the last dim (with eps), then apply the
- * optional learnable weight (no mean subtraction, no bias). NULL on rank or last-dim mismatch.
+ * Divide the input by its RMS over the last dim, then scale by weight; NULL on a shape mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -64,10 +63,9 @@ static void rmsnorm_free(Module* module) {
 }
 
 /**
- * Construct an RMSNorm over a last dim of size normalized_shape; weight is initialized to ones.
- * eps falls back to 1e-5 if non-positive. NULL on bad shape or failure.
+ * Create an RMSNorm over a last dim of size normalized_shape; NULL on failure.
  * @param normalized_shape (int)
- * @param eps (float)
+ * @param eps (float) - 1e-5 if not positive
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (RMSNorm*)

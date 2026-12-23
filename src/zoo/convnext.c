@@ -173,10 +173,9 @@ static Module* create_downsample(int in_dim, int out_dim, DType dtype, DeviceTyp
 }
 
 /**
- * Assemble a full ConvNeXt classifier from @p cfg: patchify stem, four stages of blocks
- * with downsampling, then global pool and a linear head over @p num_classes (default 1000).
+ * Create a ConvNeXt classifier with four stages and a linear head; NULL on failure.
  * @param cfg (const ConvNeXtConfig*)
- * @param num_classes (int)
+ * @param num_classes (int) - 1000 if not positive
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (Module*)

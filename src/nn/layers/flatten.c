@@ -6,8 +6,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.Flatten forward: collapse dims [start_dim, end_dim] into one via reshape.
- * Negative dims count from the end. Returns NULL on bad module/input or dim range.
+ * Collapse dims start_dim..end_dim into one; NULL if the dim range is invalid.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)

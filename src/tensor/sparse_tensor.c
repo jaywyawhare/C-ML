@@ -41,10 +41,9 @@ static Tensor* sparse_indices_to_i32(Tensor* indices) {
 }
 
 /**
- * Build a COO sparse tensor from cloned [nnz, ndim] indices and [nnz] values; NULL on mismatch or
- * OOM.
- * @param indices (Tensor*)
- * @param values (Tensor*)
+ * Create a COO sparse tensor from copies of its indices and values; NULL on a shape mismatch.
+ * @param indices (Tensor*) - [nnz, ndim]
+ * @param values (Tensor*) - [nnz]
  * @param dense_shape (const int*)
  * @param dense_ndim (int)
  * @return (SparseCOOData*)
@@ -119,8 +118,7 @@ SparseCOOData* sparse_coo_tensor(Tensor* indices, Tensor* values, const int* den
 }
 
 /**
- * Convert a dense tensor to COO by collecting its non-zero elements (INT32
- * coordinates, values in the source dtype). Returns NULL on OOM.
+ * Collect a dense tensor's nonzero elements into a new COO tensor; NULL on failure.
  * @param dense (Tensor*)
  * @return (SparseCOOData*)
  */
@@ -266,8 +264,7 @@ static Tensor* coo_to_dense_lazy(SparseCOOData* sparse, const TensorConfig* conf
 }
 
 /**
- * Scatter the COO entries into a freshly-zeroed dense tensor, summing duplicate
- * coordinates. Out-of-range flat indices are skipped. Returns NULL on error.
+ * Scatter COO entries into a new dense tensor, summing duplicates; NULL on failure.
  * @param sparse (SparseCOOData*)
  * @param config (const TensorConfig*)
  * @return (Tensor*)
@@ -518,8 +515,7 @@ Tensor* sparse_matmul(SparseCOOData* sparse, Tensor* dense) {
 }
 
 /**
- * Merge duplicate coordinates and sort entries via a dense round-trip, returning
- * a new coalesced sparse tensor. Returns NULL on error.
+ * Sort and merge duplicate coordinates into a new float32 COO tensor; NULL on failure.
  * @param sparse (SparseCOOData*)
  * @return (SparseCOOData*)
  */

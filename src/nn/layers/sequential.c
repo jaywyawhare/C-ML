@@ -95,8 +95,7 @@ Sequential* nn_sequential(void) {
 }
 
 /**
- * Append a module, taking ownership and re-exporting its parameters under
- * "<index>.<name>.<param>" names. Returns -1 on NULL args or allocation failure.
+ * Append a module, which the Sequential then owns; returns -1 on NULL args or failed allocation.
  * @param seq (Sequential*)
  * @param module (Module*)
  * @return (int)
@@ -198,8 +197,7 @@ Sequential* sequential_add_chain(Sequential* seq, Module* module) {
 }
 
 /**
- * Construct a Sequential from num_layers Module* variadic arguments (NULL entries skipped).
- * Returns NULL on failure.
+ * Create a Sequential from num_layers Module* arguments, skipping NULLs; NULL on failure.
  * @param num_layers (int)
  * @param ... variadic arguments
  * @return (Sequential*)

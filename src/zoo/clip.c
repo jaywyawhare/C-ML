@@ -166,8 +166,7 @@ static void clip_free(Module* module) {
 }
 
 /**
- * Encode an image into the shared embedding space: patch embed, CLS+pos, ln_pre, blocks, then
- * the post-norm CLS token through the projection. Returns [B, embed_dim].
+ * Encode images into the shared embedding space as [B, embed_dim]; NULL on failure.
  * @param module (Module*)
  * @param image (Tensor*)
  * @return (Tensor*)

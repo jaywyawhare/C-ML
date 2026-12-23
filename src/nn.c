@@ -27,8 +27,7 @@ void nn_tensor_param_alias(Tensor* t) {
 }
 
 /**
- * Detach a lazy tensor a module is taking over from the IR graph, so it survives the graph
- * resets between training steps.
+ * Realize a lazy tensor so it survives IR graph resets; returns 0 on success, -1 on failure.
  * @param tensor (Tensor*)
  * @param caller (const char*)
  * @param name (const char*)
@@ -43,8 +42,7 @@ static int realize_module_tensor(Tensor* tensor, const char* caller, const char*
 }
 
 /**
- * Register a borrowed non-trainable buffer by name, realizing lazy tensors; -1 on duplicate or
- * error.
+ * Register a borrowed non-trainable buffer by name; returns -1 on a duplicate name or error.
  * @param module (Module*)
  * @param tensor (Tensor*)
  * @param name (const char*)
@@ -105,8 +103,7 @@ Tensor* module_get_buffer(Module* module, const char* name) {
 }
 
 /**
- * Initialize an already-allocated module with its name, forward/free hooks, and
- * empty parameter/buffer registries.
+ * Initialize an allocated module's name, hooks and empty registries; returns -1 on failure.
  * @param module (Module*)
  * @param name (const char*)
  * @param forward (ForwardFn)
@@ -161,8 +158,7 @@ Module* module_create(const char* name, ForwardFn forward, FreeFn free) {
 }
 
 /**
- * Free a module: untracks it, releases parameters (names + tensors) and buffer
- * names, then delegates to the layer's specialized free hook (or frees the struct).
+ * Free a module with its parameters and buffer names, then run its layer-specific free hook.
  * @param module (Module*)
  * @return (void)
  */
@@ -227,8 +223,7 @@ void module_free(Module* module) {
 }
 
 /**
- * Register a trainable parameter by name. Lazy tensors are realized first so they
- * survive IR teardown between steps; -1 if the name already exists or on error.
+ * Register a parameter by name, realizing it if lazy; returns -1 on a duplicate name or error.
  * @param module (Module*)
  * @param tensor (Tensor*)
  * @param name (const char*)
@@ -334,13 +329,12 @@ Parameter* module_get_parameter(Module* module, const char* name) {
 }
 
 /**
- * Create a zero-initialized "bias" parameter (optionally run `init`) and add it;
- * frees the module and returns NULL on failure.
+ * Add a zero-filled "bias" parameter of length size; on failure frees module and returns NULL.
  * @param module (Module*)
  * @param size (int)
  * @param dtype (DType)
  * @param device (DeviceType)
- * @param init (void (*)(Tensor*, int))
+ * @param init (void (*)(Tensor*, int)) - optional initializer called with the tensor and size
  * @return (Parameter*)
  */
 Parameter* nn_add_bias_param(Module* module, int size, DType dtype, DeviceType device,
@@ -411,8 +405,7 @@ int nn_add_affine_params(Module* module, int size, DType dtype, DeviceType devic
 }
 
 /**
- * Allocate running-mean (zeros) and running-var (ones) buffers for a norm layer;
- * frees the module and returns -1 on failure.
+ * Create running mean (zeros) and variance (ones) tensors; on failure frees module, returns -1.
  * @param module (Module*)
  * @param size (int)
  * @param dtype (DType)
@@ -467,8 +460,7 @@ int module_set_parameter(Module* module, const char* name, Tensor* tensor) {
 }
 
 /**
- * Run a module's forward pass, pushing an IR scope named after the module so emitted
- * nodes can be grouped back into layers.
+ * Run a module's forward hook inside an IR scope named after the module; NULL on failure.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -487,8 +479,7 @@ Tensor* module_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Register `child` as a submodule of `parent` (borrowed; the parent's own free hook owns it) so
- * mode changes propagate. Registering the same child twice is a no-op. -1 on error.
+ * Register a child module that parent does not own; repeated adds are no-ops, -1 on error.
  * @param parent (Module*)
  * @param child (Module*)
  * @return (int)
@@ -512,8 +503,7 @@ int module_add_child(Module* parent, Module* child) {
 }
 
 /**
- * Register `child` as a submodule of `parent` and re-export its parameters on the parent as
- * "<prefix>.<param>", aliasing the tensors. -1 if any step fails.
+ * Add child to parent and alias its parameters there as "<prefix>.<param>"; -1 if a step fails.
  * @param parent (Module*)
  * @param child (Module*)
  * @param prefix (const char*)

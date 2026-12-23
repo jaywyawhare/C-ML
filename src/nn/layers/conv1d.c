@@ -9,8 +9,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.Conv1d forward: cross-correlate a 3D input [N, C_in, L] with the weight, lowered to
- * a 2D conv over a singleton height. Validates rank/channels; returns NULL on mismatch.
+ * Convolve a [N, C_in, L] input with the layer's weight; NULL on rank or channel mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -110,8 +109,7 @@ static void conv1d_free(Module* module) {
 }
 
 /**
- * Construct a Conv1d layer; weight [out_channels, in_channels, kernel_size] is Kaiming-init,
- * bias U(+-1/sqrt(fan_in)) added when use_bias. Returns NULL on failure.
+ * Create a Conv1d layer with weight [out_channels, in_channels, kernel_size]; NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param kernel_size (int)

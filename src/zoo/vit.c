@@ -175,8 +175,7 @@ static void vit_free(Module* module) {
 }
 
 /**
- * Build a Vision Transformer from @p config: conv patch embed, CLS and pos params, N blocks,
- * final norm and classification head.
+ * Create a Vision Transformer classifier from config; NULL on failure.
  * @param config (ViTConfig*)
  * @param dtype (DType)
  * @param device (DeviceType)

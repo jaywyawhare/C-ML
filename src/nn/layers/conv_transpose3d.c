@@ -10,8 +10,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.ConvTranspose3d forward: fractionally-strided conv of a 5D input [N, C_in, D, H, W]
- * via uop_conv_transpose3d. NULL on rank/channel mismatch or a missing weight.
+ * Apply a transposed convolution to a [N, C_in, D, H, W] input; NULL on a shape mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -68,8 +67,7 @@ static void conv_transpose3d_free(Module* module) {
 }
 
 /**
- * Construct a cubic-kernel ConvTranspose3d; weight [in_channels, out_channels, k, k, k] is
- * Kaiming-init, bias U(+-1/sqrt(fan_in)) added when use_bias. Returns NULL on failure.
+ * Create a ConvTranspose3d with weight [in_channels, out_channels, k, k, k]; NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
  * @param kernel_size (int)

@@ -31,11 +31,10 @@ typedef struct {
 } RetinaNet;
 
 /**
- * Build a head subnet: four 3x3 conv+ReLU layers then a 3x3 conv to @p out_ch, N(0, 0.01)
- * weights and @p final_bias on the last conv (torchvision RetinaNet head init).
+ * Create a head subnet of four 3x3 conv+ReLU layers and a final 3x3 conv; NULL on failure.
  * @param fpn_ch (int)
  * @param out_ch (int)
- * @param final_bias (float)
+ * @param final_bias (float) - initial bias of the last conv
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (Module*)
@@ -82,8 +81,7 @@ static Tensor* head_level(Module* subnet, Tensor* feature, int per_anchor) {
 }
 
 /**
- * Forward: ResNet-50 C3-C5, FPN P3-P5, P6 = conv(P5), P7 = conv(relu(P6)), then the shared class
- * and box subnets on all five levels -> [B, sum_l H_l*W_l*A, K + 4] (see retinanet.h).
+ * Return class logits and box deltas for all anchors as [B, anchors, num_classes + 4].
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)

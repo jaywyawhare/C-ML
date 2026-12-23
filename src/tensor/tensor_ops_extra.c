@@ -101,8 +101,7 @@ Tensor* tensor_logaddexp(Tensor* a, Tensor* b) {
 }
 
 /**
- * Sample category indices from 1-D or batched 2-D probabilities using the global threefry stream;
- * NULL on bad args.
+ * Sample category indices from [n] or [batch, n] probabilities; NULL on bad args.
  * @param probs (Tensor*)
  * @param num_samples (int)
  * @param replacement (bool)
@@ -411,9 +410,8 @@ static int einsum_contract(EinsumTerm* a, const EinsumTerm* b, const char* keep,
 }
 
 /**
- * Evaluate an explicit einsum equation as a lazy, differentiable chain of pairwise contractions,
- * left to right; NULL on malformed input.
- * @param equation (const char*)
+ * Evaluate an einsum equation lazily, left to right; NULL on malformed input.
+ * @param equation (const char*) - must contain "->"
  * @param tensors (Tensor**)
  * @param num_tensors (int)
  * @return (Tensor*)
@@ -511,8 +509,7 @@ typedef enum { CML_IP_ADD, CML_IP_SUB, CML_IP_MUL, CML_IP_DIV } CMLInplaceKind;
 #define CML_INPLACE_MAX_DIMS 16
 
 /**
- * Execute graph `ir` when one of its pending nodes still reads `t`, so a later in-place write to
- * `t` cannot change what that node computes; 0 on success.
+ * Execute the graph if a pending node still reads t; returns 0 on success.
  * @param ir (CMLGraph_t)
  * @param t (Tensor*)
  * @return (int)
@@ -529,9 +526,7 @@ static int inplace_flush_readers(CMLGraph_t ir, Tensor* t) {
 }
 
 /**
- * Shared implementation of the in-place binary ops (see the block above): run pending graph nodes
- * that read `a`, realize both operands, then apply `k` to `a`'s f32 buffer. Returns `a`, or NULL
- * on error.
+ * Apply a binary op to a's float32 buffer in place and return a; NULL on failure.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @param k (CMLInplaceKind)

@@ -11,8 +11,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * torch.nn.LayerNorm forward: normalize over the last dim to zero mean/unit variance (with
- * eps), then apply the optional affine weight/bias. NULL on rank or last-dim mismatch.
+ * Normalize the input over its last dim, then apply weight and bias; NULL on a shape mismatch.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -63,10 +62,9 @@ static void layernorm_free(Module* module) {
 }
 
 /**
- * Construct a LayerNorm over a last dim of size normalized_shape; allocates weight/bias when
- * affine. eps falls back to 1e-5 if non-positive. NULL on bad shape or failure.
+ * Create a LayerNorm over a last dim of size normalized_shape; NULL on failure.
  * @param normalized_shape (int)
- * @param eps (float)
+ * @param eps (float) - 1e-5 if not positive
  * @param affine (bool)
  * @param dtype (DType)
  * @param device (DeviceType)

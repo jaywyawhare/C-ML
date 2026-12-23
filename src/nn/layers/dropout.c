@@ -8,8 +8,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Functional dropout: when training with 0 < p, zero each element with probability p and scale
- * survivors by 1/(1-p) as a new lazy tensor; otherwise return x itself. NULL on failure.
+ * Zero elements with probability p and scale the rest by 1/(1-p); returns x itself when inactive.
  * @param x (Tensor*)
  * @param p (float)
  * @param training (bool)
@@ -39,8 +38,7 @@ Tensor* nn_dropout_apply(Tensor* x, float p, bool training) {
 }
 
 /**
- * torch.nn.Dropout forward: functional dropout in training mode, identity (the input itself) in
- * eval mode.
+ * Apply dropout in training mode; return the input itself in eval mode.
  * @param module (Module*)
  * @param input (Tensor*)
  * @return (Tensor*)

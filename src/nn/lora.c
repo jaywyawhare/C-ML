@@ -11,8 +11,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Wrap a frozen 2D `base_weight` with a rank-`r` LoRA adapter (A Gaussian-init,
- * B zero so the initial delta is zero). The base weight is referenced, not owned.
+ * Create a rank-r LoRA adapter around a borrowed 2D weight; NULL on failure.
  * @param base_weight (Tensor*)
  * @param rank (int)
  * @param alpha (float)
@@ -111,8 +110,7 @@ void cml_lora_linear_free(CMLLoRALinear* lora) {
 }
 
 /**
- * Lazy LoRA forward: out = x·Wᵀ + scaling·((x·Aᵀ)·Bᵀ), autograd-differentiable.
- * When already merged, only the base path is returned.
+ * Compute the base output plus the scaled LoRA delta, or only the base output once merged.
  * @param lora (CMLLoRALinear*)
  * @param input (Tensor*)
  * @return (Tensor*)

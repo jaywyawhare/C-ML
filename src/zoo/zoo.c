@@ -92,8 +92,7 @@ const char* cml_zoo_model_name(CMLZooModel model) {
 }
 
 /**
- * Return the cached weights directory ($HOME/.cml/weights, or under cml_temp_dir() when HOME is
- * unset), initializing it on first call.
+ * Return the weights cache directory, $HOME/.cml/weights or one under the temp directory.
  * @return (const char*)
  */
 const char* cml_zoo_get_weights_dir(void) {
@@ -1381,11 +1380,10 @@ static void fpn_free(Module* module) {
 }
 
 /**
- * torchvision-style FPN over @p num_levels inputs: 1x1 laterals "inner<l>" and 3x3 outputs
- * "layer<l>", l = first_level + i.
+ * Create a feature pyramid with 1x1 lateral and 3x3 output convs per level; NULL on failure.
  * @param in_channels (const int*)
  * @param num_levels (int)
- * @param first_level (int)
+ * @param first_level (int) - number used in the first level's parameter names
  * @param out_channels (int)
  * @param dtype (DType)
  * @param device (DeviceType)

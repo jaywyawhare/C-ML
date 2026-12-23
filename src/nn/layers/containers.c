@@ -88,8 +88,7 @@ static void container_adopt_buffers(Module* container, Module* module, const cha
 }
 
 /**
- * Re-export `module`'s parameters on `list` under "<index>.<module>.<param>"
- * names, aliasing rather than copying the tensors.
+ * Alias a module's parameters and buffers on the list under "<index>.<module>.<name>" names.
  * @param list (ModuleList*)
  * @param module (Module*)
  * @param index (int)
@@ -157,8 +156,7 @@ static void module_list_rebuild_params(ModuleList* list) {
 }
 
 /**
- * Append a module, taking ownership and adopting its parameters. Returns -1 on NULL args or
- * allocation failure.
+ * Append a module, which the list then owns; returns -1 on NULL args or allocation failure.
  * @param list (ModuleList*)
  * @param module (Module*)
  * @return (int)
@@ -188,8 +186,7 @@ int module_list_append(ModuleList* list, Module* module) {
 }
 
 /**
- * Insert a module at index, taking ownership and adopting its parameters. Returns -1 on NULL
- * args, out-of-range index, or allocation failure.
+ * Insert a module at index, which the list then owns; returns -1 on bad args or failed allocation.
  * @param list (ModuleList*)
  * @param index (int)
  * @param module (Module*)
@@ -234,8 +231,7 @@ Module* module_list_get(ModuleList* list, int index) {
 }
 
 /**
- * Remove the module at index without freeing it (caller takes ownership). Returns -1 on NULL
- * list or out-of-range index.
+ * Remove the module at index without freeing it, so the caller owns it; -1 if out of range.
  * @param list (ModuleList*)
  * @param index (int)
  * @return (int)
@@ -325,8 +321,7 @@ static void module_dict_adopt_params(ModuleDict* dict, const char* key, Module* 
 static void module_dict_rebuild_params(ModuleDict* dict);
 
 /**
- * Add a module under key, taking ownership and adopting its parameters; an existing key is
- * replaced (old module freed). Returns -1 on NULL args or allocation failure.
+ * Store a module the dict then owns under key, freeing any module it replaces; -1 on failure.
  * @param dict (ModuleDict*)
  * @param key (const char*)
  * @param module (Module*)
@@ -428,8 +423,7 @@ Module* module_dict_get(ModuleDict* dict, const char* key) {
 }
 
 /**
- * Remove the entry for key, freeing the key string but not the module (caller takes ownership).
- * Returns -1 on NULL args or if the key is absent.
+ * Remove the entry for key without freeing its module, which the caller then owns; -1 if absent.
  * @param dict (ModuleDict*)
  * @param key (const char*)
  * @return (int)
@@ -460,10 +454,9 @@ int module_dict_remove(ModuleDict* dict, const char* key) {
 int module_dict_size(ModuleDict* dict) { return dict ? dict->num_entries : 0; }
 
 /**
- * Allocate and return an array of the dict's keys (borrowed pointers; caller frees the array),
- * writing the count to num_keys. NULL on NULL args, empty dict, or allocation failure.
+ * Return a new array of the dict's keys; the caller frees the array but not the strings.
  * @param dict (ModuleDict*)
- * @param num_keys (int*)
+ * @param num_keys (int*) - receives the key count
  * @return (const char**)
  */
 const char** module_dict_keys(ModuleDict* dict, int* num_keys) {

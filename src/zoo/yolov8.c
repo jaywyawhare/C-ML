@@ -74,8 +74,7 @@ static YoloNode* node_new(YoloKind kind, const char* name, int num_sub) {
 }
 
 /**
- * Store @p child at slot @p i and re-export its parameters as "<name>.<param>"; frees the node
- * and returns -1 if the child is missing or adoption fails.
+ * Store child at slot i and adopt its parameters under name; on failure frees node, returns -1.
  * @param node (YoloNode*)
  * @param i (int)
  * @param child (Module*)
@@ -138,8 +137,7 @@ static Module* yolo_bottleneck(int c, bool shortcut, DType dt, DeviceType dev) {
 }
 
 /**
- * C2f(c1, c2, n): cv1 1x1 to 2c (c = c2/2), split in halves, n bottlenecks chained on the last
- * half with every output kept, concat (2+n)c channels, cv2 1x1 to c2.
+ * Create a C2f block mapping c1 to c2 channels through nb chained bottlenecks; NULL on failure.
  * @param c1 (int)
  * @param c2 (int)
  * @param nb (int)
@@ -203,10 +201,9 @@ static Module* yolo_branch(int c_in, int c_mid, int c_out, DType dt, DeviceType 
 }
 
 /**
- * Decoupled Detect head over three scales: box branches cv2.i (4*reg_max DFL logits, width
- * max(16, ch0/4, 4*reg_max)) and class branches cv3.i (nc, width max(ch0, min(nc, 100))).
- * @param ch (const int*)
- * @param nc (int)
+ * Create the detection head with box and class branches at three scales; NULL on failure.
+ * @param ch (const int*) - input channels per scale
+ * @param nc (int) - number of classes
  * @param dt (DType)
  * @param dev (DeviceType)
  * @return (Module*)
@@ -431,7 +428,7 @@ static Tensor* host_tensor(const float* data, const int* shape, int ndim) {
  * @param B (int)
  * @param nc (int)
  * @param A (int)
- * @param y (float*)
+ * @param y (float*) - [B, 4 + nc, A]
  * @return (void)
  */
 static void yolo_decode_levels(const float* const* lv, const int* hs, const int* ws, int B, int nc,
@@ -496,16 +493,14 @@ static int yolo_rank_desc(const void* a, const void* b) {
 }
 
 /**
- * Ultralytics non_max_suppression for one image of decoded @p yb [4 + nc, A]: best class per
- * anchor, conf > @p conf, top YOLO_MAX_NMS by score, class-aware NMS at @p iou, first @p max_det.
- * Appends (x1, y1, x2, y2), score and label rows; returns the count or -1.
- * @param yb (const float*)
+ * Run confidence filtering and NMS on one image; returns the number of boxes kept or -1.
+ * @param yb (const float*) - decoded predictions [4 + nc, A]
  * @param nc (int)
  * @param A (int)
  * @param conf (float)
  * @param iou (float)
  * @param max_det (int)
- * @param boxes (float*)
+ * @param boxes (float*) - x1, y1, x2, y2 per kept box
  * @param scores (float*)
  * @param labels (float*)
  * @return (int)

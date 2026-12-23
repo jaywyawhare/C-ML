@@ -58,8 +58,7 @@ static int fft_radix2(double* re, double* im, int n, double sign) {
 }
 
 /**
- * In-place FFT of any length in O(n log n), by Bluestein's chirp convolution unless n is a power
- * of two; the inverse is not normalized.
+ * Compute an unnormalized FFT of any length in place; returns -1 on failure.
  * @param re (double*)
  * @param im (double*)
  * @param n (int)
@@ -107,8 +106,7 @@ static int fft_any(double* re, double* im, int n, double sign) {
 }
 
 /**
- * In-place 1-D FFT on split real/imag buffers (see the block above): radix-2 for
- * power-of-two `n`, else Bluestein. Returns 0 on success, -1 on error.
+ * Compute a 1-D FFT of any length in place; the inverse divides by n. Returns -1 on failure.
  * @param re (float*)
  * @param im (float*)
  * @param n (int)
@@ -219,19 +217,17 @@ static Tensor* fft_nd(Tensor* x, int ndim, int inverse, const char* op) {
 }
 
 /**
- * Tensor FFT of a 1-D complex signal stored as [n, 2] (last dim = {real, imag}).
- * Returns a new [n, 2] tensor. inverse!=0 does the inverse transform.
+ * Compute the FFT of a complex signal stored as [n, 2]; NULL on failure.
  * @param x (Tensor*)
- * @param inverse (int)
+ * @param inverse (int) - nonzero for the inverse transform
  * @return (Tensor*)
  */
 Tensor* cml_fft(Tensor* x, int inverse) { return fft_nd(x, 2, inverse, "cml_fft"); }
 
 /**
- * 2-D FFT of a complex image stored as [H, W, 2] (last dim = {real, imag}):
- * FFT along W (each row) then along H (each column). Returns a new [H,W,2].
+ * Compute the 2-D FFT of a complex image stored as [H, W, 2]; NULL on failure.
  * @param x (Tensor*)
- * @param inverse (int)
+ * @param inverse (int) - nonzero for the inverse transform
  * @return (Tensor*)
  */
 Tensor* cml_fft2(Tensor* x, int inverse) { return fft_nd(x, 3, inverse, "cml_fft2"); }
@@ -273,8 +269,7 @@ Tensor* cml_rfft(Tensor* x) {
 }
 
 /**
- * Inverse real FFT: reconstructs the length-`n` real signal from its n/2+1 complex bins
- * [n/2+1, 2] using Hermitian symmetry. NULL if the bin count does not match n.
+ * Rebuild a real signal of length n from its [n/2+1, 2] complex bins; NULL on a size mismatch.
  * @param x (Tensor*)
  * @param n (int)
  * @return (Tensor*)
@@ -348,11 +343,10 @@ static Tensor* convolve(Tensor* a, Tensor* b, int mode, const char* op) {
 }
 
 /**
- * 1-D convolution of two real signals (NumPy convention, kernel flipped). mode: 0 full,
- * 1 same (length max of inputs), 2 valid. NULL on error.
+ * Convolve two real 1-D signals; NULL on failure.
  * @param a (Tensor*)
  * @param b (Tensor*)
- * @param mode (int)
+ * @param mode (int) - 0 full, 1 same, 2 valid
  * @return (Tensor*)
  */
 Tensor* cml_convolve1d(Tensor* a, Tensor* b, int mode) {
@@ -360,11 +354,10 @@ Tensor* cml_convolve1d(Tensor* a, Tensor* b, int mode) {
 }
 
 /**
- * 1-D cross-correlation of two real signals (NumPy convention, kernel not flipped). mode:
- * 0 full, 1 same, 2 valid. NULL on error.
+ * Cross-correlate two real 1-D signals; NULL on failure.
  * @param a (Tensor*)
  * @param b (Tensor*)
- * @param mode (int)
+ * @param mode (int) - 0 full, 1 same, 2 valid
  * @return (Tensor*)
  */
 Tensor* cml_correlate1d(Tensor* a, Tensor* b, int mode) {
@@ -373,11 +366,10 @@ Tensor* cml_correlate1d(Tensor* a, Tensor* b, int mode) {
 }
 
 /**
- * Piecewise-linear interpolation of query points `x` against sample points `xp` (ascending)
- * with values `fp`; queries outside xp are clamped to the endpoints. Returns values [len(x)].
+ * Interpolate linearly at points x, clamping outside the sample range; NULL on failure.
  * @param x (Tensor*)
- * @param xp (Tensor*)
- * @param fp (Tensor*)
+ * @param xp (Tensor*) - ascending sample points
+ * @param fp (Tensor*) - values at xp
  * @return (Tensor*)
  */
 Tensor* cml_interp1d(Tensor* x, Tensor* xp, Tensor* fp) {
@@ -442,10 +434,9 @@ Tensor* cml_hilbert(Tensor* x) {
 }
 
 /**
- * One-sided power spectral density (periodogram) of a real 1-D signal: mean-detrended, density
- * scaled by 1/(fs*n) with the standard one-sided doubling. Returns [n/2+1]. NULL on error.
+ * Compute the one-sided power spectral density [n/2+1] of a real signal; NULL on failure.
  * @param x (Tensor*)
- * @param fs (float)
+ * @param fs (float) - sampling frequency
  * @return (Tensor*)
  */
 Tensor* cml_periodogram(Tensor* x, float fs) {
@@ -465,8 +456,7 @@ Tensor* cml_periodogram(Tensor* x, float fs) {
 }
 
 /**
- * Resample a real 1-D signal to `num` samples by Fourier-domain truncation/zero-padding. NULL on
- * error.
+ * Resample a real 1-D signal to num samples through its spectrum; NULL on failure.
  * @param x (Tensor*)
  * @param num (int)
  * @return (Tensor*)
@@ -526,8 +516,7 @@ static Tensor* filter_forward(CMLAutogradContext* ctx, Tensor** in, int n, void*
 }
 
 /**
- * Autograd backward of the difference equation: run 1/a backwards in time over the gradient,
- * then correlate the result with each operand.
+ * Compute the gradients of the difference-equation filter for b, a and x.
  * @param ctx (CMLAutogradContext*)
  * @param grad (Tensor*)
  * @param grads (Tensor**)
@@ -614,10 +603,9 @@ Tensor* cml_medfilt(Tensor* x, int kernel) {
 }
 
 /**
- * Projection [w, w] onto polynomials of degree at most deg sampled at w even points; row p gives
- * the weights of the least-squares fit evaluated at point p. NULL on allocation failure.
- * @param w (int)
- * @param deg (int)
+ * Return a [w, w] matrix whose row p gives least-squares fit weights at point p; NULL on failure.
+ * @param w (int) - number of even sample points
+ * @param deg (int) - polynomial degree
  * @return (double*)
  */
 static double* polynomial_projection(int w, int deg) {
@@ -689,11 +677,10 @@ Tensor* cml_savgol_filter(Tensor* x, int window_length, int polyorder) {
 }
 
 /**
- * Histogram of all elements into `bins` equal-width bins over [lo,hi] (values outside are
- * dropped; hi falls in the last bin). If lo>=hi the range is taken from the data. Counts [bins].
+ * Count a tensor's elements in equal-width bins over [lo, hi], dropping values outside.
  * @param a (Tensor*)
  * @param bins (int)
- * @param lo (float)
+ * @param lo (float) - lo >= hi takes the range from the data
  * @param hi (float)
  * @return (Tensor*)
  */
@@ -747,10 +734,9 @@ Tensor* cml_histogram(Tensor* a, int bins, float lo, float hi) {
 }
 
 /**
- * Count occurrences of each non-negative integer value; output length is max(max_value+1,
- * minlength). Counts [length].
+ * Count how often each non-negative integer occurs; NULL on failure.
  * @param a (Tensor*)
- * @param minlength (int)
+ * @param minlength (int) - minimum output length
  * @return (Tensor*)
  */
 Tensor* cml_bincount(Tensor* a, int minlength) {

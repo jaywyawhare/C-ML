@@ -425,8 +425,7 @@ static bool match_quotient_times_divisor(const SymExpr* mul, const SymExpr** x_o
 }
 
 /**
- * Recover a flattened index: `(X % c) + (X // c) * c` is just `X` for c != 0.
- * Returns X retained on a match, NULL otherwise. Either addend order is handled.
+ * Simplify (X % c) + (X // c) * c to a retained X, or return NULL if it does not match.
  * @param l (SymExpr*)
  * @param r (SymExpr*)
  * @return (SymExpr*)

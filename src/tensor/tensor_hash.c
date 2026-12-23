@@ -58,8 +58,7 @@ static const int keccak_pi[25] = {
 };
 
 /**
- * 64-bit left rotation with the count masked so a zero rotation is the identity
- * (avoids the undefined `x >> 64`).
+ * Rotate a 64-bit value left by n bits, with n taken modulo 64.
  * @param x (uint64_t)
  * @param n (int)
  * @return (uint64_t)
@@ -105,11 +104,10 @@ static void keccak_f1600(uint64_t state[25]) {
 #define SHA3_256_RATE 136
 
 /**
- * SHA3-256 digest of `t`'s realized bytes, writing up to 32 bytes into `out`
- * (longer requests are clamped). Returns 0 on success, -1 on error.
+ * Write the SHA3-256 digest of a tensor's bytes to out; returns -1 on failure.
  * @param t (Tensor*)
  * @param out (uint8_t*)
- * @param out_len (size_t)
+ * @param out_len (size_t) - at most 32 bytes are written
  * @return (int)
  */
 int tensor_keccak(Tensor* t, uint8_t* out, size_t out_len) {

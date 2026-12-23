@@ -10,8 +10,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * True when a reshape to `new_shape` can alias `t`'s storage: `t` is contiguous
- * and the element count is unchanged.
+ * Return whether a reshape to new_shape can share the tensor's storage.
  * @param t (Tensor*)
  * @param new_shape (int*)
  * @param new_ndim (int)
@@ -58,8 +57,7 @@ Tensor* tensor_reshape(Tensor* t, int* new_shape, int new_ndim) {
 }
 
 /**
- * Reshape without autograd: a view sharing t's refcounted storage when t is contiguous and its
- * storage can be shared, else a reshaped copy; NULL on error.
+ * Reshape without autograd, sharing storage when possible and copying otherwise; NULL on failure.
  * @param t (Tensor*)
  * @param new_shape (int*)
  * @param new_ndim (int)
@@ -254,10 +252,9 @@ Tensor* tensor_permute(Tensor* t, int* dims, int ndim) {
 }
 
 /**
- * Broadcast to `new_shape` without copying (lazy); a -1 entry keeps that dim's
- * current size, dims aligned from the right (torch.Tensor.expand).
+ * Broadcast a tensor to new_shape lazily; NULL on a shape mismatch.
  * @param t (Tensor*)
- * @param new_shape (int*)
+ * @param new_shape (int*) - -1 keeps a dim's size
  * @param new_ndim (int)
  * @return (Tensor*)
  */
@@ -336,11 +333,10 @@ Tensor* tensor_narrow(Tensor* t, int dim, int start, int length) {
 }
 
 /**
- * Select slices of `t` along `dim` at the entries of the 1-D `index` tensor
- * (torch.index_select).
+ * Select the slices of a tensor along dim listed in index; NULL on failure.
  * @param t (Tensor*)
  * @param dim (int)
- * @param index (Tensor*)
+ * @param index (Tensor*) - 1-D
  * @return (Tensor*)
  */
 Tensor* tensor_index_select(Tensor* t, int dim, Tensor* index) {
@@ -384,8 +380,7 @@ Tensor* tensor_index_select(Tensor* t, int dim, Tensor* index) {
 }
 
 /**
- * Sliding windows of `size` along `dim` with the given `step`, appending a new
- * last axis of length `size` (torch.Tensor.unfold).
+ * Extract sliding windows along dim as a new last axis of length size; NULL on failure.
  * @param t (Tensor*)
  * @param dim (int)
  * @param size (int)

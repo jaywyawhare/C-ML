@@ -191,10 +191,9 @@ Tensor* tensor_complex(Tensor* real, Tensor* imag) {
 }
 
 /**
- * Map each complex element to a real scalar into a new component-dtype tensor.
- * op: 0 real, 1 imag, 2 abs, 3 angle.
+ * Map each complex element to a real value in a new tensor of the component dtype.
  * @param t (Tensor*)
- * @param op (int)
+ * @param op (int) - 0 real, 1 imag, 2 abs, 3 angle
  * @return (Tensor*)
  */
 static Tensor* complex_to_real(Tensor* t, int op) {
@@ -234,10 +233,9 @@ Tensor* tensor_abs(Tensor* t) { return complex_to_real(t, 2); }
 Tensor* tensor_angle(Tensor* t) { return complex_to_real(t, 3); }
 
 /**
- * Map each complex element to a new complex element of the same dtype.
- * op: 0 conj, 1 exp.
+ * Map each complex element to a new complex tensor of the same dtype.
  * @param a (Tensor*)
- * @param op (int)
+ * @param op (int) - 0 conj, 1 exp
  * @return (Tensor*)
  */
 static Tensor* complex_unary(Tensor* a, int op) {

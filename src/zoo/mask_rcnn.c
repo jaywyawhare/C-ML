@@ -137,8 +137,7 @@ static int rank_desc(const void* a, const void* b) {
 }
 
 /**
- * RPN proposals for image @p b: per-level top-k objectness, anchor decoding, clipping, small-box
- * removal, NMS per level and the post-NMS top-n (torchvision RegionProposalNetwork, eval).
+ * Append image b's region proposals to out, after decoding, clipping and NMS; -1 on failure.
  * @param net (const MaskRCNN*)
  * @param obj (Tensor**)
  * @param del (Tensor**)
@@ -236,11 +235,10 @@ static Tensor* pool_image_rois(Tensor** feats, int img_h, const float* boxes, in
 }
 
 /**
- * Box head + postprocess for one image: class softmax, per-class (10, 10, 5, 5) decoding,
- * clipping, score > thresh, small-box removal, per-class NMS and the top detections.
+ * Classify and refine one image's proposals, appending the top detections; -1 on failure.
  * @param net (const MaskRCNN*)
  * @param feats (Tensor**)
- * @param props (const float*)
+ * @param props (const float*) - P proposal boxes
  * @param P (int)
  * @param b (int)
  * @param img_h (int)
@@ -325,8 +323,7 @@ static int box_head(const MaskRCNN* net, Tensor** feats, const float* props, int
 }
 
 /**
- * Mask head for @p D detections of image @p b: RoIAlign, 4 conv+ReLU, deconv+ReLU, 1x1 logits;
- * appends the sigmoid of each detection's predicted-class channel to @p masks.
+ * Append a sigmoid mask of the predicted class for each of image b's detections; -1 on failure.
  * @param net (const MaskRCNN*)
  * @param feats (Tensor**)
  * @param boxes (const float*)
@@ -511,11 +508,10 @@ int cml_zoo_mask_rcnn_detect(Module* model, Tensor* images, MaskRCNNDetections* 
 }
 
 /**
- * Module forward: cml_zoo_mask_rcnn_detect packed as caller-owned
- * [N, 7 + (2*mask_output_size)^2] rows (image_id, x1, y1, x2, y2, score, label, mask...).
+ * Run detection and return one row per detection, which the caller frees; NULL if none.
  * @param module (Module*)
  * @param input (Tensor*)
- * @return (Tensor*)
+ * @return (Tensor*) - rows are image_id, x1, y1, x2, y2, score, label, mask
  */
 static Tensor* mask_rcnn_forward(Module* module, Tensor* input) {
     MaskRCNNDetections d;

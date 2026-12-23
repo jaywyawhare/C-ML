@@ -32,11 +32,10 @@ static int idxval_asc(const void* a, const void* b) {
 }
 
 /**
- * Keep the smallest prefix of a sorted order whose cumulative probability reaches threshold, mask
- * the rest to -inf. Returns kept count.
+ * Mask logits past the smallest prefix whose probability reaches threshold; returns the kept count.
  * @param logits (float*)
  * @param probs (const float*)
- * @param sorted (const IdxVal*)
+ * @param sorted (const IdxVal*) - descending probability order
  * @param n (int)
  * @param threshold (float)
  * @return (int)

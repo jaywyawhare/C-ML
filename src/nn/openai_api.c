@@ -139,8 +139,7 @@ static bool req_bool(const CMLJsonValue* body, const char* key, bool def) {
 }
 
 /**
- * Number of entries of the "messages" array, or -1 unless it holds 1..MAX_MESSAGES objects
- * with string "role" and "content".
+ * Return the number of chat messages, or -1 if the array or any entry is invalid.
  * @param messages (const CMLJsonValue*)
  * @return (int)
  */
@@ -433,8 +432,7 @@ static void full_completion(int fd, CMLLLaMAModel* model, CMLTokenizer* tokenize
 }
 
 /**
- * Chat-completions handler: validate the request, build a prompt from the messages, and reply
- * either as SSE token chunks (stream) or one JSON completion.
+ * Answer a chat-completions request with server-sent token chunks or one JSON reply.
  * @param fd (int)
  * @param srv (CMLOpenAIServer*)
  * @param body (const CMLJsonValue*)
@@ -642,8 +640,7 @@ int cml_openai_server_load_model(CMLOpenAIServer* srv, const char* model_path) {
 }
 
 /**
- * Bind, listen and serve requests until stopped. Uses poll() with a timeout so
- * cml_openai_server_stop reliably wakes the accept loop on all platforms.
+ * Bind, listen and serve requests until the server is stopped; returns 0 on a clean stop.
  * @param srv (CMLOpenAIServer*)
  * @return (int)
  */

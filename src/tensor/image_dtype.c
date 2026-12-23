@@ -82,8 +82,7 @@ const char* cml_image_dtype_name(CMLImageFormat format) {
 }
 
 /**
- * Whether `shape` can back a texture of `format`: last dim divisible by the
- * channel count and the pixel total within the conservative 16384^2 limit.
+ * Return whether a tensor of this shape fits in a texture of the given format.
  * @param shape (const int*)
  * @param ndim (int)
  * @param format (CMLImageFormat)
@@ -133,8 +132,7 @@ CMLImageFormat cml_image_dtype_select(const int* shape, int ndim) {
 }
 
 /**
- * Factor the pixel count into near-square texture dimensions for `format`.
- * Writes 0x0 on an unknown format; leaves outputs untouched on bad shape.
+ * Pick near-square texture dimensions for a shape; writes 0x0 for an unknown format.
  * @param shape (const int*)
  * @param ndim (int)
  * @param format (CMLImageFormat)
@@ -174,8 +172,7 @@ void cml_image_dtype_dims(const int* shape, int ndim, CMLImageFormat format, int
 }
 
 /**
- * Wrap `tensor` as an image view in `format` without copying its data; the
- * wrapper borrows the tensor. Returns NULL if the shape is incompatible.
+ * Wrap a borrowed tensor as an image without copying; NULL if the shape does not fit the format.
  * @param tensor (Tensor*)
  * @param format (CMLImageFormat)
  * @return (CMLImageTensor*)
