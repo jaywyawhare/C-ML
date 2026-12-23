@@ -13,7 +13,7 @@ TLA2TOOLS=/path/to/tla2tools.jar ./verification/run.sh
 ```
 
 `run.sh` also finds the jar at `$HOME/.cache/tla/tla2tools.jar`. The nightly
-`formal` job in `.github/workflows/fuzz.yml` fetches a pinned TLC and runs this.
+`formal` job in `.github/workflows/nightly.yml` fetches a pinned TLC and runs this.
 
 ## Models
 

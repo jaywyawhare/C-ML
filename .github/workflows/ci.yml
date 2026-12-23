@@ -30,17 +30,12 @@ concurrency:
 jobs:
   build-and-test:
     timeout-minutes: 40
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         compiler: [gcc, clang]
         build_type: [Debug, Release]
-        exclude:
-          - os: macos-latest
-            compiler: gcc
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -57,25 +52,15 @@ jobs:
             -DBUILD_TESTS=ON \
             -DBUILD_EXAMPLES=OFF \
             -DCML_WARNINGS_AS_ERRORS=ON \
-            -DCMAKE_C_COMPILER=$CC \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
             -DCML_NATIVE_OPTIMIZATIONS=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache
-        env:
-          CC: ${{ matrix.compiler == 'gcc' && 'gcc' || 'clang' }}
 
       - name: Build
-        run: cmake --build build -j$(getconf _NPROCESSORS_ONLN)
+        run: cmake --build build -j$(nproc)
 
       - name: Run tests
-        run: cd build && ctest --output-on-failure --timeout 240
-
-      - name: Show crash reports (macOS)
-        if: failure() && runner.os == 'macOS'
-        run: |
-          shopt -s nullglob
-          for f in ~/Library/Logs/DiagnosticReports/*.ips; do
-            echo "::group::$(basename "$f")"; cat "$f"; echo "::endgroup::"
-          done
+        run: cd build && ctest -j$(nproc) --output-on-failure --timeout 480
 
   examples:
     runs-on: ubuntu-latest
@@ -127,48 +112,6 @@ jobs:
             cmake --build build -j$(nproc) --target cml_static || {
               echo "commit $c does not build"; exit 1; }
           done
-
-  sanitizers:
-    name: sanitizers (${{ matrix.allocator }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - allocator: pooled
-            passthrough: 'OFF'
-            detect_leaks: 1
-          - allocator: passthrough
-            passthrough: 'ON'
-            detect_leaks: 0
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: asan-${{ runner.os }}-${{ matrix.allocator }}
-          max-size: 500M
-
-      - name: Configure CMake (ASan + UBSan)
-        run: |
-          cmake -B build-asan \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DBUILD_TESTS=ON \
-            -DBUILD_EXAMPLES=OFF \
-            -DENABLE_SANITIZERS=ON \
-            -DCML_ALLOC_PASSTHROUGH=${{ matrix.passthrough }} \
-            -DCML_NATIVE_OPTIMIZATIONS=OFF \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache
-
-      - name: Build
-        run: cmake --build build-asan -j$(nproc)
-
-      - name: Run tests (sanitized)
-        run: cd build-asan && ctest --output-on-failure
-        env:
-          ASAN_OPTIONS: detect_leaks=${{ matrix.detect_leaks }}:halt_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
 
   python-tests:
     runs-on: ubuntu-latest

@@ -751,6 +751,13 @@ if(BUILD_TESTS)
         add_test(NAME ${test_name} COMMAND ${test_name})
     endforeach()
 
+    foreach(slow_test test_zoo_models test_retinanet_fpn test_aot_roundtrip test_graph_fuzz test_grad_sweep
+            test_st_fuse_property test_convergence test_vision_zoo)
+        if(TEST ${slow_test})
+            set_tests_properties(${slow_test} PROPERTIES COST 100)
+        endif()
+    endforeach()
+
     add_test(NAME test_static_train_loop_viz COMMAND test_static_train_loop)
     set_tests_properties(test_static_train_loop_viz PROPERTIES
         ENVIRONMENT "VIZ=1;VIZ_LAUNCHED=1")

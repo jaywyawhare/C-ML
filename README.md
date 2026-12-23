@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/jaywyawhare/C-ML/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/jaywyawhare/C-ML/ci.yml?branch=master&label=CI&style=flat&labelColor=201C19"></a>
-  <a href="https://github.com/jaywyawhare/C-ML/actions/workflows/fuzz.yml"><img alt="fuzz & sanitizers" src="https://img.shields.io/github/actions/workflow/status/jaywyawhare/C-ML/fuzz.yml?branch=master&label=fuzz%20%26%20sanitizers&style=flat&labelColor=201C19"></a>
+  <a href="https://github.com/jaywyawhare/C-ML/actions/workflows/nightly.yml"><img alt="nightly" src="https://img.shields.io/github/actions/workflow/status/jaywyawhare/C-ML/nightly.yml?branch=master&label=nightly&style=flat&labelColor=201C19"></a>
   <a href="https://github.com/jaywyawhare/C-ML/actions/workflows/wheels.yml"><img alt="wheels" src="https://img.shields.io/github/actions/workflow/status/jaywyawhare/C-ML/wheels.yml?branch=master&label=wheels&style=flat&labelColor=201C19"></a>
   <a href="https://github.com/jaywyawhare/C-ML/actions/workflows/deploy-website.yml"><img alt="website" src="https://img.shields.io/github/actions/workflow/status/jaywyawhare/C-ML/deploy-website.yml?branch=master&label=website&style=flat&labelColor=201C19"></a>
 </p>
