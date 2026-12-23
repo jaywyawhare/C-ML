@@ -1293,6 +1293,82 @@ static void test_runtime_forward_shape(void) {
         torch_runtime_free(rt);
 }
 
+/**
+ * Build one movement case over a [2,3,4] input.
+ * @param which (int)
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* movement_case(int which, Tensor* x) {
+    SliceParams step = {(int[]){1, 0, 1}, (int[]){2, 3, 4}, (int[]){1, 2, 2}, 3};
+    int widths[] = {0, 0, 2, 1, 1, 3}, crop[] = {0, 0, -1, 2, 1, -2};
+    int high_in[]  = {2, 1, 3, 1, 1, 4, 1, 1, 1, 1};
+    int high_out[] = {2, 2, 3, 1, 1, 4, 1, 2, 1, 2};
+    switch (which) {
+    case 0:
+        return uop_slice(x, &step);
+    case 1:
+        return uop_pad_reflect(x, widths, 3);
+    case 2:
+        return uop_pad_replicate(x, widths, 3);
+    case 3:
+        return uop_pad(x, crop, 3, -INFINITY);
+    case 4:
+        return uop_cat(
+            (Tensor*[]){x, uop_flip(x, 1), uop_shrink(x, (int[]){0, 1, 0}, (int[]){2, 2, 4}, 3)}, 3,
+            1);
+    case 5:
+        return uop_expand_to(uop_reshape_to(x, high_in, 10), high_out, 10);
+    case 6:
+        return uop_cumsum(x, 1);
+    default:
+        return uop_where(
+            &(WhereParams){uop_shrink(x, (int[]){0, 0, 0}, (int[]){1, 3, 1}, 3), x, uop_neg(x)});
+    }
+}
+
+/** Verify compiled movement, padding, concat, cumsum and where ops match the CPU kernels bit for
+ * bit. @return void */
+static void test_movement_ops(void) {
+    printf("test_movement_ops\n");
+    int shape[] = {2, 3, 4};
+    float data[24];
+    for (int i = 0; i < 24; i++)
+        data[i] = i % 5 == 0 ? 0.0f : (float)(i * 7 % 24) - 11.5f;
+    for (int which = 0; which < 8; which++) {
+        cml_ir_reset_global_context();
+        Tensor* x    = tensor_from_data(data, shape, 3, NULL);
+        Tensor* want = movement_case(which, x);
+        REQUIRE(want && tensor_ensure_executed(want) == 0);
+        size_t size = want->numel * sizeof(float);
+        float* keep = malloc(size);
+        REQUIRE(keep);
+        memcpy(keep, want->data, size);
+        cml_ir_reset_global_context();
+
+        Tensor* out            = movement_case(which, x);
+        const char* so         = test_tmp_path("cml_aot_test_movement.so");
+        AOTCompileOptions opts = cml_aot_default_options();
+        REQUIRE(out && cml_aot_compile(out->ir_context, so, &opts) == 0);
+        CMLAOTModel* model = cml_aot_load(so);
+        Tensor* flat       = tensor_from_data(keep, (int[]){(int)out->numel}, 1, NULL);
+        REQUIRE(model && flat);
+        memset(flat->data, 0, size);
+        REQUIRE(cml_aot_execute(model, &x, 1, &flat, 1) == 0);
+        tests_run++;
+        if (memcmp(flat->data, keep, size) == 0)
+            tests_passed++;
+        else
+            printf("  FAIL movement case %d\n", which);
+        cml_aot_free(model);
+        tensor_free(flat);
+        free(keep);
+        cml_ir_reset_global_context();
+        tensor_free(x);
+        remove(so);
+    }
+}
+
 int main(void) {
 #ifndef CML_HAS_LLVM_BACKEND
     printf("SKIP: AOT compilation needs the LLVM backend (built without it)\n");
@@ -1318,6 +1394,7 @@ int main(void) {
     test_nan_through_aot();
     test_nan_constant_bits();
     test_expand_broadcast();
+    test_movement_ops();
     test_multidim_reduce();
     test_module_weights();
     test_row_broadcast();

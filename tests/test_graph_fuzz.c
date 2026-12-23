@@ -4,6 +4,10 @@
 #include <string.h>
 
 #include "cml.h"
+#include "ops/ir/aot.h"
+#include "ops/ir/context.h"
+#include "ops/ir/internal.h"
+#include "ops/ir/tiny_jit.h"
 #include "ops/uops.h"
 #include "test_harness.h"
 
@@ -135,6 +139,25 @@ static float gap(const float* a, const float* b, int n) {
 }
 
 /**
+ * Random program over three random leaves, mostly chaining each op onto the previous one.
+ * @param seed (unsigned)
+ * @return (Program)
+ */
+static Program random_program(unsigned seed) {
+    Program p;
+    g_seed = seed;
+    for (int i = 0; i < 48; i++)
+        p.leaf[i / 16][i % 16] = (float)(draw(4001) - 2000) / 1000.0f;
+    for (int i = 0; i < N_NODES; i++) {
+        p.kind[i] = draw(N_KINDS);
+        p.a[i]    = i > 0 && draw(3) ? 2 + i : draw(3 + i);
+        p.b[i]    = draw(3 + i);
+        p.arg[i]  = draw(64);
+    }
+    return p;
+}
+
+/**
  * Whole-graph execution of random programs matches realizing every op as it is built, with and
  * without a backward pass.
  * @return (int)
@@ -142,16 +165,7 @@ static float gap(const float* a, const float* b, int n) {
 static int test_graph_fuzz(void) {
     int bad = 0, trials = getenv("CML_FUZZ_TRIALS") ? atoi(getenv("CML_FUZZ_TRIALS")) : 300;
     for (int trial = 0; trial < trials; trial++) {
-        Program p;
-        g_seed = (unsigned)trial * 7919u + 17u;
-        for (int i = 0; i < 48; i++)
-            p.leaf[i / 16][i % 16] = (float)(draw(4001) - 2000) / 1000.0f;
-        for (int i = 0; i < N_NODES; i++) {
-            p.kind[i] = draw(N_KINDS);
-            p.a[i]    = i > 0 && draw(3) ? 2 + i : draw(3 + i);
-            p.b[i]    = draw(3 + i);
-            p.arg[i]  = draw(64);
-        }
+        Program p = random_program((unsigned)trial * 7919u + 17u);
         float lazy[16], step[16], with_grad[16], g_lazy[48], g_step[48];
         bool ok = run(&p, false, lazy, NULL) == 0 && run(&p, true, step, NULL) == 0 &&
                   run(&p, false, with_grad, g_lazy) == 0 && run(&p, true, step, g_step) == 0 &&
@@ -169,10 +183,157 @@ static int test_graph_fuzz(void) {
     return bad == 0;
 }
 
+/**
+ * Run a program through a TinyJit and collect its last value.
+ * @param jit (CMLTinyJit*)
+ * @param p (const Program*)
+ * @param out (float*) 16 values
+ * @return (int) 0 on success
+ */
+static int run_jit(CMLTinyJit* jit, const Program* p, float* out) {
+    Tensor* v[3 + N_NODES];
+    int sq[] = {4, 4}, rc = 0;
+    for (int i = 0; i < 3; i++)
+        v[i] = tensor_from_data(p->leaf[i], sq, 2, NULL);
+    for (int i = 0; i < N_NODES && rc == 0; i++)
+        rc = (v[3 + i] = apply(p->kind[i], v[p->a[i]], v[p->b[i]], p->arg[i])) ? 0 : -1;
+    if (rc == 0) {
+        tensor_pin(v[2 + N_NODES]);
+        rc = v[2 + N_NODES]->ir_context && !v[2 + N_NODES]->is_executed
+                 ? cml_tinyjit_execute(jit, v[2 + N_NODES]->ir_context)
+                 : 0;
+    }
+    for (int i = 0; rc == 0 && i < 16; i++)
+        out[i] = tensor_get_float(v[2 + N_NODES], (size_t)i);
+    cml_reset_ir_context();
+    for (int i = 0; i < 3; i++)
+        tensor_free(v[i]);
+    return rc;
+}
+
+/**
+ * Repeating one program with new inputs, plainly and through a TinyJit, takes cached plans and
+ * compiled kernels but still matches op-by-op execution.
+ * @return (int)
+ */
+static int test_repeated_graph_fuzz(void) {
+    int bad = 0, trials = getenv("CML_FUZZ_TRIALS") ? atoi(getenv("CML_FUZZ_TRIALS")) : 60;
+    for (int trial = 0; trial < trials; trial++) {
+        Program p       = random_program((unsigned)trial * 104729u + 5u);
+        CMLTinyJit* jit = cml_tinyjit_create();
+        for (int rep = 0; rep < 4; rep++) {
+            float lazy[16], step[16], jitted[16];
+            for (int i = 0; i < 48; i++)
+                p.leaf[i / 16][i % 16] = (float)(draw(4001) - 2000) / 1000.0f;
+            int rc =
+                run(&p, true, step, NULL) | run(&p, false, lazy, NULL) | run_jit(jit, &p, jitted);
+            if ((rc || gap(lazy, step, 16) > 1e-4f || gap(jitted, step, 16) > 1e-4f) && bad++ < 5) {
+                printf("\n  trial %d rep %d: rc %d, lazy %g, jit %g; ops", trial, rep, rc,
+                       (double)gap(lazy, step, 16), (double)gap(jitted, step, 16));
+                for (int i = 0; i < N_NODES; i++)
+                    printf(" %d(%d,%d,%d)", p.kind[i], p.a[i], p.b[i], p.arg[i]);
+            }
+        }
+        size_t invalid = 0;
+        cml_tinyjit_stats(jit, NULL, NULL, &invalid);
+        if (invalid && bad++ < 5)
+            printf("\n  trial %d: %zu verified replays failed", trial, invalid);
+        cml_tinyjit_free(jit);
+    }
+    if (bad)
+        printf("\n  %d runs differ\n", bad);
+    return bad == 0;
+}
+
+#ifdef CML_HAS_LLVM_BACKEND
+/**
+ * Build the part of a program its last value depends on, without running it.
+ * @param p (const Program*)
+ * @param v (Tensor**) receives the leaves and nodes; unused nodes are NULL
+ * @return (Tensor*) the last value
+ */
+static Tensor* build_live(const Program* p, Tensor** v) {
+    bool live[3 + N_NODES] = {0};
+    int sq[]               = {4, 4};
+    live[2 + N_NODES]      = true;
+    for (int i = N_NODES - 1; i >= 0; i--)
+        if (live[3 + i])
+            live[p->a[i]] = live[p->b[i]] = true;
+    for (int i = 0; i < 3; i++)
+        v[i] = tensor_from_data(p->leaf[i], sq, 2, NULL);
+    for (int i = 0; i < N_NODES; i++)
+        v[3 + i] = live[3 + i] ? apply(p->kind[i], v[p->a[i]], v[p->b[i]], p->arg[i]) : NULL;
+    return v[2 + N_NODES];
+}
+
+/**
+ * Leaves in the order the graph first reads them, which is the order of a compiled model's inputs.
+ * @param ir (CMLGraph_t)
+ * @param v (Tensor**) the three leaves
+ * @param used (Tensor**) receives the leaves read
+ * @return (int) number read
+ */
+static int leaves_read(CMLGraph_t ir, Tensor** v, Tensor** used) {
+    int count = 0;
+    for (struct IRNode* n = ir->head; n; n = n->next)
+        for (int k = 0; k < n->num_inputs; k++)
+            for (int l = 0; l < 3; l++) {
+                bool take = n->inputs[k] == v[l];
+                for (int q = 0; q < count; q++)
+                    take = take && used[q] != v[l];
+                if (take)
+                    used[count++] = v[l];
+            }
+    return count;
+}
+
+/**
+ * A program compiled ahead of time to a shared library matches op-by-op execution, and refuses to
+ * run with an input missing.
+ * @return (int)
+ */
+static int test_compiled_graph_fuzz(void) {
+    int bad = 0, trials = getenv("CML_FUZZ_TRIALS") ? atoi(getenv("CML_FUZZ_TRIALS")) : 25;
+    AOTCompileOptions options = cml_aot_default_options();
+    const char* so            = test_tmp_path("cml_graph_fuzz.so");
+    for (int trial = 0; trial < trials; trial++) {
+        Program p = random_program((unsigned)trial * 7919u + 17u);
+        float step[16], zero[16] = {0};
+        int sq[] = {4, 4};
+        Tensor *v[3 + N_NODES], *used[3];
+        int rc       = run(&p, true, step, NULL);
+        Tensor* last = build_live(&p, v);
+        int n        = last ? leaves_read(last->ir_context, v, used) : 0;
+        Tensor* out  = tensor_from_data(zero, sq, 2, NULL);
+        CMLAOTModel* model =
+            last && cml_aot_compile(last->ir_context, so, &options) == 0 ? cml_aot_load(so) : NULL;
+        bool ok = rc == 0 && model && model->num_inputs == n &&
+                  cml_aot_execute(model, used, n, &out, 1) == 0 &&
+                  gap((const float*)out->data, step, 16) < 1e-4f &&
+                  (n == 0 || cml_aot_execute(model, used, n - 1, &out, 1) != 0);
+        if (!ok && bad++ < 5)
+            printf("\n  trial %d: %s", trial, model ? "output differs" : "did not compile");
+        cml_aot_free(model);
+        remove(so);
+        tensor_free(out);
+        cml_reset_ir_context();
+        for (int i = 0; i < 3; i++)
+            tensor_free(v[i]);
+    }
+    if (bad)
+        printf("\n  %d programs differ\n", bad);
+    return bad == 0;
+}
+#endif
+
 int main(void) {
     cml_init();
     printf("=== Random graphs: lazy vs op-by-op ===\n");
     TEST(graph_fuzz);
+    TEST(repeated_graph_fuzz);
+#ifdef CML_HAS_LLVM_BACKEND
+    TEST(compiled_graph_fuzz);
+#endif
     cml_cleanup();
     return TEST_SUMMARY();
 }

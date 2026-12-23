@@ -5,6 +5,7 @@
 #include "tensor/tensor.h"
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,8 @@ typedef struct CMLAOTModel {
     void* forward_fn;
     const char* path;
     int num_inputs;
+    const int64_t* input_numel;
+    const int64_t* input_dtype;
     int num_outputs;
     int** input_shapes;
     int* input_ndims;

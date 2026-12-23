@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include "alloc/cml_allocator.h"
 
-#define RG_MAXDIM 8
+#define RG_MAXDIM CML_MAX_NDIM
 
 /**
  * Contiguous (row-major) strides of a shape into out (caller-sized, RG_MAXDIM).
@@ -123,6 +123,20 @@ static int movement_view_step(struct IRNode* op, const int64_t* iv, int64_t io, 
                 return 0;
             ov[d] = iv[d];
             *oo += (int64_t)p->starts[d] * iv[d];
+        }
+        return 1;
+    }
+    case UOP_SLICE: {
+        SliceParams* p = (SliceParams*)op->params;
+        if (!p || !p->start || p->num_dims != ond || ind != ond)
+            return 0;
+        for (int d = 0; d < ond; d++) {
+            int64_t step = p->step ? p->step[d] : 1;
+            int64_t last = p->start[d] + (os[d] - 1) * step;
+            if (p->start[d] < 0 || p->start[d] >= is[d] || last < 0 || last >= is[d])
+                return 0;
+            ov[d] = iv[d] * step;
+            *oo += p->start[d] * iv[d];
         }
         return 1;
     }

@@ -6,6 +6,7 @@
 #include "ops/ir/execution.h"
 #include "ops/ir/context.h"
 #include "ops/ir/index_map.h"
+#include "ops/ir/rangeify.h"
 #include "core/logging.h"
 #include "core/serialization.h"
 #include "core/cml_flags.h"
@@ -148,23 +149,25 @@ static bool aot_emit_weight(FILE* cf, AotBuf* b) {
  * @return (void)
  */
 static void aot_ptr_expr(AotBufMap* m, Tensor* t, char* buf, size_t n) {
-    AotBuf* b = t ? aot_map_find(m, t) : NULL;
+    AotBuf* b         = t ? aot_map_find(m, t) : NULL;
+    const char* open  = t && t->dtype == DTYPE_BOOL ? "((uint8_t*)" : "";
+    const char* close = *open ? ")" : "";
     if (!b) {
         snprintf(buf, n, "((float*)0)");
         return;
     }
     switch (b->kind) {
     case AOT_KIND_INPUT:
-        snprintf(buf, n, "inputs[%d]->aligned", b->index);
+        snprintf(buf, n, "%sinputs[%d]->aligned%s", open, b->index, close);
         break;
     case AOT_KIND_OUTPUT:
-        snprintf(buf, n, "outputs[0]->aligned");
+        snprintf(buf, n, "%soutputs[0]->aligned%s", open, close);
         break;
     case AOT_KIND_WEIGHT:
-        snprintf(buf, n, "((float*)w%d)", b->index);
+        snprintf(buf, n, "%s((float*)w%d)%s", open, b->index, close);
         break;
     default:
-        snprintf(buf, n, "t%d", b->index);
+        snprintf(buf, n, "%st%d%s", open, b->index, close);
         break;
     }
 }
@@ -289,6 +292,113 @@ static bool aot_emit_binary(FILE* cf, const char* name, const char* O, const cha
             "    for (int64_t i = 0; i < %lld; i++) "
             "{ float a = %s[%s]; float b = %s[%s]; %s[i] = %s; }\n",
             (long long)to->numel, A, ai, B, bi, O, expr);
+    return true;
+}
+
+/**
+ * Emit a movement op that reads its input with one stride per output axis.
+ * @param cf (FILE*)
+ * @param node (struct IRNode*)
+ * @param O (const char*)
+ * @param A (const char*)
+ * @return (bool)
+ */
+static bool aot_emit_strided(FILE* cf, struct IRNode* node, const char* O, const char* A) {
+    Tensor* out = node->output;
+    int64_t* m  = node->inputs && node->inputs[0]
+                      ? cml_rangeify_chain_map(&node, 1, node->inputs[0], out->shape, out->ndim)
+                      : NULL;
+    if (!m || m[1] != 1) {
+        cml_free(m);
+        LOG_ERROR("AOT: unsupported %s parameters", uop_type_to_string(node->type));
+        return false;
+    }
+    int nd            = (int)m[2];
+    const int64_t *sh = m + 4, *st = sh + nd;
+    fprintf(cf, "    { /* %s */\n    const float* _s = %s + %lld;\n    float* _d = %s;\n",
+            uop_type_to_string(node->type), A, (long long)m[3], O);
+    for (int d = 0; d < nd; d++)
+        fprintf(cf, "    for (int64_t i%d = 0; i%d < %lld; i%d++)\n", d, d, (long long)sh[d], d);
+    fprintf(cf, "        *_d++ = _s[0");
+    for (int d = 0; d < nd; d++)
+        fprintf(cf, " + i%d * %lld", d, (long long)st[d]);
+    fprintf(cf, "];\n    }\n");
+    cml_free(m);
+    return true;
+}
+
+/**
+ * Emit a pad of any mode through one table per axis of source indices, -1 meaning the pad value.
+ * @param cf (FILE*)
+ * @param node (struct IRNode*)
+ * @param O (const char*)
+ * @param A (const char*)
+ * @return (bool)
+ */
+static bool aot_emit_pad(FILE* cf, struct IRNode* node, const char* O, const char* A) {
+    const PadParams* p = node->params;
+    Tensor *in = node->inputs ? node->inputs[0] : NULL, *out = node->output;
+    if (!in || !p || !p->pad_widths || in->ndim != out->ndim || in->ndim < 1) {
+        LOG_ERROR("AOT: PAD with unsupported params");
+        return false;
+    }
+    int nd = in->ndim;
+    char value[64];
+    long long stride[CML_MAX_NDIM];
+    stride[nd - 1] = 1;
+    for (int d = nd - 2; d >= 0; d--)
+        stride[d] = stride[d + 1] * in->shape[d + 1];
+    fprintf(cf, "    { /* PAD */\n    float* _d = %s;\n", O);
+    for (int d = 0; d < nd; d++) {
+        fprintf(cf, "    static const int32_t _t%d[] = {", d);
+        for (int i = 0; i < out->shape[d]; i++)
+            fprintf(cf, "%d,",
+                    cml_pad_source_index(p->mode, i - p->pad_widths[2 * d], in->shape[d]));
+        fprintf(cf, "};\n");
+    }
+    for (int d = 0; d < nd; d++)
+        fprintf(cf, "    for (int64_t i%d = 0; i%d < %d; i%d++)\n", d, d, out->shape[d], d);
+    fprintf(cf, "        *_d++ = (_t0[i0]");
+    for (int d = 1; d < nd; d++)
+        fprintf(cf, " | _t%d[i%d]", d, d);
+    fprintf(cf, ") < 0 ? %s : (%s)[_t0[i0] * %lldLL", aot_f32(value, sizeof(value), p->value), A,
+            stride[0]);
+    for (int d = 1; d < nd; d++)
+        fprintf(cf, " + _t%d[i%d] * %lldLL", d, d, stride[d]);
+    fprintf(cf, "];\n    }\n");
+    return true;
+}
+
+/**
+ * Emit a concatenation as one block copy per input and outer index.
+ * @param cf (FILE*)
+ * @param map (AotBufMap*)
+ * @param node (struct IRNode*)
+ * @param O (const char*)
+ * @return (bool)
+ */
+static bool aot_emit_cat(FILE* cf, AotBufMap* map, struct IRNode* node, const char* O) {
+    const CatParams* p = node->params;
+    Tensor* out        = node->output;
+    int dim            = p ? p->dim : 0;
+    dim += dim < 0 ? out->ndim : 0;
+    if (dim < 0 || dim >= out->ndim) {
+        LOG_ERROR("AOT: bad CAT dim");
+        return false;
+    }
+    long long outer = 1, row = 1, at = 0;
+    for (int d = 0; d < out->ndim; d++)
+        *(d < dim ? &outer : &row) *= out->shape[d];
+    fprintf(cf, "    /* CAT */\n    for (int64_t i = 0; i < %lld; i++) {\n", outer);
+    for (int k = 0; k < node->num_inputs; k++) {
+        char src[64];
+        aot_ptr_expr(map, node->inputs[k], src, sizeof(src));
+        long long len = (long long)node->inputs[k]->numel / (outer > 0 ? outer : 1);
+        fprintf(cf, "        memcpy(%s + i * %lld + %lld, %s + i * %lld, %lld * sizeof(float));\n",
+                O, row, at, src, len, len);
+        at += len;
+    }
+    fprintf(cf, "    }\n");
     return true;
 }
 
@@ -604,6 +714,28 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
 
 #ifdef CML_HAS_LLVM_BACKEND
 /**
+ * Whether an op yields a truth value, so its operands and result may be boolean.
+ * @param type UOpType
+ * @return bool
+ */
+static bool aot_is_mask_op(UOpType type) {
+    switch (type) {
+    case UOP_CMPLT:
+    case UOP_CMPLE:
+    case UOP_CMPGT:
+    case UOP_CMPGE:
+    case UOP_CMPEQ:
+    case UOP_CMPNE:
+    case UOP_LOGICAL_AND:
+    case UOP_LOGICAL_OR:
+    case UOP_LOGICAL_NOT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/**
  * Write the complete C source for a graph to cf.
  * @param cf FILE*
  * @param ir CMLGraph_t
@@ -692,6 +824,17 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
         for (int d = 0; d < o->ndim; d++)
             fprintf(cf, "%s%d", d ? ", " : "", o->shape[d]);
         fprintf(cf, "%s};\n\n", o->ndim ? "" : "0");
+        const char* field[] = {"numel", "dtype"};
+        fprintf(cf, "const int cml_model_num_inputs = %d;\n", num_inputs);
+        for (int f = 0; f < 2; f++) {
+            fprintf(cf, "const int64_t cml_model_input_%s[] = {", field[f]);
+            for (int i = 0; i < map.count; i++)
+                if (map.items[i].kind == AOT_KIND_INPUT)
+                    fprintf(cf, "%lld, ",
+                            f ? (long long)map.items[i].t->dtype
+                              : (long long)map.items[i].t->numel);
+            fprintf(cf, "0};\n");
+        }
     }
     for (int i = 0; i < map.count; i++) {
         if (map.items[i].kind == AOT_KIND_WEIGHT && !aot_emit_weight(cf, &map.items[i])) {
@@ -797,9 +940,14 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
             break;
         }
         if (node->type != UOP_FUSED_ELEMENTWISE) {
-            bool all_f32 = node->output->dtype == DTYPE_FLOAT32;
-            for (int k = 0; k < node->num_inputs && node->inputs && all_f32; k++)
-                all_f32 = !node->inputs[k] || node->inputs[k]->dtype == DTYPE_FLOAT32;
+            bool mask_op = aot_is_mask_op(node->type);
+            bool all_f32 = node->output->dtype == DTYPE_FLOAT32 ||
+                           (mask_op && node->output->dtype == DTYPE_BOOL);
+            for (int k = 0; k < node->num_inputs && node->inputs && all_f32; k++) {
+                bool mask = mask_op || (node->type == UOP_WHERE && k == 0);
+                all_f32   = !node->inputs[k] || node->inputs[k]->dtype == DTYPE_FLOAT32 ||
+                          (mask && node->inputs[k]->dtype == DTYPE_BOOL);
+            }
             if (!all_f32) {
                 LOG_ERROR("AOT: %s has no C-codegen path for non-float32 operands",
                           uop_type_to_string(node->type));
@@ -1108,90 +1256,77 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
             break;
 
         case UOP_EXPAND:
-            if (!in0) {
-                LOG_ERROR("AOT: EXPAND missing input");
-                emit_ok = false;
-                break;
-            }
-            if (na == 1) {
-                fprintf(cf, "    /* EXPAND (scalar) */\n");
-                fprintf(cf, "    for (int64_t i = 0; i < %lld; i++) %s[i] = %s[0];\n", (long long)n,
-                        o, a);
-            } else if (na == n) {
-                fprintf(cf, "    /* EXPAND (copy) */\n");
-                fprintf(cf, "    memcpy(%s, %s, %lld * sizeof(float));\n", o, a, (long long)n);
-            } else {
-                Tensor* out_t = node->output;
-                int od = out_t->ndim, id = in0->ndim;
-                if (od < 1 || od > 16 || id > od) {
-                    LOG_ERROR("AOT: EXPAND unsupported rank (%d -> %d)", id, od);
-                    emit_ok = false;
-                    break;
-                }
-                int64_t istr[16], bstr[16];
-                if (id > 0) {
-                    istr[id - 1] = 1;
-                    for (int d = id - 2; d >= 0; d--)
-                        istr[d] = istr[d + 1] * in0->shape[d + 1];
-                }
-                int off = od - id;
-                for (int d = 0; d < od; d++) {
-                    int sd  = d - off;
-                    bstr[d] = (sd >= 0 && in0->shape[sd] == out_t->shape[d]) ? istr[sd] : 0;
-                }
-                int64_t ostr[16];
-                ostr[od - 1] = 1;
-                for (int d = od - 2; d >= 0; d--)
-                    ostr[d] = ostr[d + 1] * out_t->shape[d + 1];
-                fprintf(cf, "    /* EXPAND (broadcast) */\n");
-                fprintf(cf, "    for (int64_t idx = 0; idx < %lld; idx++) {\n", (long long)n);
-                fprintf(cf, "        int64_t rem = idx, in_off = 0;\n");
-                for (int d = 0; d < od; d++) {
-                    fprintf(cf,
-                            "        { int64_t c = rem / %lld; rem -= c * %lld; in_off += c * "
-                            "%lld; }\n",
-                            (long long)ostr[d], (long long)ostr[d], (long long)bstr[d]);
-                }
-                fprintf(cf, "        %s[idx] = %s[in_off];\n", o, a);
-                fprintf(cf, "    }\n");
-            }
+        case UOP_PERMUTE:
+        case UOP_SHRINK:
+        case UOP_SLICE:
+        case UOP_FLIP:
+            emit_ok = aot_emit_strided(cf, node, o, a);
             break;
 
-        case UOP_PERMUTE: {
-            PermuteParams* p = (PermuteParams*)node->params;
-            if (!in0 || !p || !p->perm || p->num_dims != in0->ndim || in0->ndim < 1) {
-                LOG_ERROR("AOT: PERMUTE with unsupported params");
-                emit_ok = false;
-                break;
-            }
-            int nd = in0->ndim;
-            if (nd > 16) {
-                LOG_ERROR("AOT: PERMUTE ndim > 16 unsupported");
-                emit_ok = false;
-                break;
-            }
-            int64_t istr[16], osh[16], ostr[16];
-            istr[nd - 1] = 1;
-            for (int d = nd - 2; d >= 0; d--)
-                istr[d] = istr[d + 1] * in0->shape[d + 1];
-            for (int d = 0; d < nd; d++)
-                osh[d] = in0->shape[p->perm[d]];
-            ostr[nd - 1] = 1;
-            for (int d = nd - 2; d >= 0; d--)
-                ostr[d] = ostr[d + 1] * osh[d + 1];
+        case UOP_PAD:
+            emit_ok = aot_emit_pad(cf, node, o, a);
+            break;
 
-            fprintf(cf, "    /* PERMUTE */\n");
-            fprintf(cf, "    for (int64_t idx = 0; idx < %lld; idx++) {\n", (long long)n);
-            fprintf(cf, "        int64_t rem = idx, in_off = 0;\n");
-            for (int d = 0; d < nd; d++) {
-                int64_t in_axis_stride = istr[p->perm[d]];
-                fprintf(
-                    cf,
-                    "        { int64_t c = rem / %lld; rem -= c * %lld; in_off += c * %lld; }\n",
-                    (long long)ostr[d], (long long)ostr[d], (long long)in_axis_stride);
+        case UOP_CAT:
+            emit_ok = aot_emit_cat(cf, &map, node, o);
+            break;
+
+        case UOP_WHERE: {
+            Tensor* in2 = node->num_inputs > 2 ? node->inputs[2] : NULL;
+            char c[64], ci[512], ai[512], bi[512];
+            if (!in0 || !in1 || !in2 || !aot_bcast_index(ci, sizeof(ci), in0, node->output) ||
+                !aot_bcast_index(ai, sizeof(ai), in1, node->output) ||
+                !aot_bcast_index(bi, sizeof(bi), in2, node->output)) {
+                LOG_ERROR("AOT: WHERE operands do not broadcast to the output");
+                emit_ok = false;
+                break;
             }
-            fprintf(cf, "        %s[idx] = %s[in_off];\n", o, a);
-            fprintf(cf, "    }\n");
+            aot_ptr_expr(&map, in2, c, sizeof(c));
+            fprintf(cf,
+                    "    /* WHERE */\n    for (int64_t i = 0; i < %lld; i++)\n"
+                    "        %s[i] = %s[%s] != 0.0f ? %s[%s] : %s[%s];\n",
+                    (long long)n, o, a, ci, b, ai, c, bi);
+            break;
+        }
+
+        case UOP_CUMSUM: {
+            CumsumParams* p = (CumsumParams*)node->params;
+            int d           = p ? p->dim : 0;
+            d += d < 0 && in0 ? in0->ndim : 0;
+            if (!in0 || d < 0 || d >= in0->ndim) {
+                LOG_ERROR("AOT: bad CUMSUM dim");
+                emit_ok = false;
+                break;
+            }
+            long long len = in0->shape[d], inner = 1;
+            for (int i = d + 1; i < in0->ndim; i++)
+                inner *= in0->shape[i];
+            fprintf(cf,
+                    "    /* CUMSUM */\n    for (int64_t i = 0; i < %lld; i += %lld)\n"
+                    "        for (int64_t k = 0; k < %lld; k++) {\n"
+                    "            double acc = 0.0;\n"
+                    "            for (int64_t j = i + k; j < i + %lld; j += %lld)\n"
+                    "                %s[j] = (float)(acc += %s[j]);\n        }\n",
+                    (long long)n, len * inner, inner, len * inner, inner, o, a);
+            break;
+        }
+
+        case UOP_SOFTMAX: {
+            if (!in0 || in0->ndim < 1) {
+                LOG_ERROR("AOT: SOFTMAX missing input");
+                emit_ok = false;
+                break;
+            }
+            int len = in0->shape[in0->ndim - 1];
+            fprintf(cf,
+                    "    /* SOFTMAX */\n    for (int64_t i = 0; i < %lld; i += %d) {\n"
+                    "        const float* _x = %s + i;\n        float* _y = %s + i;\n"
+                    "        float m = _x[0], s = 0.0f;\n"
+                    "        for (int j = 1; j < %d; j++) m = _x[j] > m ? _x[j] : m;\n"
+                    "        for (int j = 0; j < %d; j++) s += _y[j] = expf(_x[j] - m);\n"
+                    "        s = s > 0.0f ? 1.0f / s : 0.0f;\n"
+                    "        for (int j = 0; j < %d; j++) _y[j] *= s;\n    }\n",
+                    (long long)n, len, a, o, len, len, len);
             break;
         }
 
@@ -2118,7 +2253,7 @@ CMLAOTModel* cml_aot_load(const char* path) {
     const int* ndim  = (const int*)CML_DLSYM(handle, "cml_model_output_ndim");
     const int* shape = (const int*)CML_DLSYM(handle, "cml_model_output_shape");
     const int* dtype = (const int*)CML_DLSYM(handle, "cml_model_output_dtype");
-    if (ndim && shape && dtype && *ndim >= 0 && *ndim <= 8) {
+    if (ndim && shape && dtype && *ndim >= 0 && *ndim <= CML_MAX_NDIM) {
         model->output_shapes = calloc(1, sizeof(int*));
         model->output_ndims  = calloc(1, sizeof(int));
         int* sh              = calloc((size_t)(*ndim > 0 ? *ndim : 1), sizeof(int));
@@ -2133,8 +2268,47 @@ CMLAOTModel* cml_aot_load(const char* path) {
         }
     }
 
+    const int* num_inputs = (const int*)CML_DLSYM(handle, "cml_model_num_inputs");
+    model->input_numel    = (const int64_t*)CML_DLSYM(handle, "cml_model_input_numel");
+    model->input_dtype    = (const int64_t*)CML_DLSYM(handle, "cml_model_input_dtype");
+    model->num_inputs     = num_inputs ? *num_inputs : 0;
+
     LOG_INFO("AOT model loaded from: %s", path);
     return model;
+}
+
+/**
+ * Whether the tensors have the count, dtype and element count the model was compiled for.
+ * @param model (const CMLAOTModel*)
+ * @param inputs (Tensor**)
+ * @param num_inputs (int)
+ * @param outputs (Tensor**)
+ * @param num_outputs (int)
+ * @return (bool)
+ */
+static bool aot_signature_matches(const CMLAOTModel* model, Tensor** inputs, int num_inputs,
+                                  Tensor** outputs, int num_outputs) {
+    if (!model->input_numel || !model->input_dtype || model->num_outputs != 1)
+        return true;
+    if (num_inputs != model->num_inputs || num_outputs != 1) {
+        LOG_ERROR("AOT: model takes %d inputs and 1 output, got %d and %d", model->num_inputs,
+                  num_inputs, num_outputs);
+        return false;
+    }
+    int64_t numel = 1;
+    for (int d = 0; d < model->output_ndims[0]; d++)
+        numel *= model->output_shapes[0][d];
+    for (int i = 0; i <= num_inputs; i++) {
+        const Tensor* t = i < num_inputs ? inputs[i] : outputs[0];
+        int64_t want    = i < num_inputs ? model->input_numel[i] : numel;
+        int64_t dtype   = i < num_inputs ? model->input_dtype[i] : (int64_t)model->output_dtype;
+        if (!t || (int64_t)t->numel != want || (int64_t)t->dtype != dtype) {
+            LOG_ERROR("AOT: %s %d does not have the size or dtype the model was compiled for",
+                      i < num_inputs ? "input" : "output", i < num_inputs ? i : 0);
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
@@ -2153,6 +2327,8 @@ int cml_aot_execute(CMLAOTModel* model, Tensor** inputs, int num_inputs, Tensor*
         LOG_ERROR("Invalid arguments to cml_aot_execute");
         return -1;
     }
+    if (!aot_signature_matches(model, inputs, num_inputs, outputs, num_outputs))
+        return -1;
 
     typedef struct {
         float* allocated;

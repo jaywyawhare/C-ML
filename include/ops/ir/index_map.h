@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define CML_IXMAP_MAXDIM 8
+#define CML_IXMAP_MAXDIM 16
 #define CML_IXMAP_MAXVIEW 17
 #define CML_IXMAP_MAXWORDS (2 + CML_IXMAP_MAXVIEW * (2 + 2 * CML_IXMAP_MAXDIM))
 
