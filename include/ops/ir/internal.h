@@ -348,6 +348,24 @@ void cml_lane_order(const void* src, DType dt, size_t base, size_t inner, size_t
 bool cml_slice_src(const Tensor* in, const Tensor* layout, const Tensor* out, const SliceParams* sp,
                    size_t i, size_t* src);
 
+/**
+ * Input coordinate that padding copies to interior-relative coordinate @p c along an axis of extent
+ * @p n; -1 when the position holds the fill value.
+ * @param mode (PadMode)
+ * @param c (int)
+ * @param n (int)
+ * @return (int)
+ */
+static inline int cml_pad_source_index(PadMode mode, int c, int n) {
+    if (c >= 0 && c < n)
+        return c;
+    if (mode == PAD_CONSTANT || n == 0)
+        return -1;
+    if (mode == PAD_REFLECT)
+        c = c < 0 ? -c : 2 * n - 2 - c;
+    return c < 0 ? 0 : c >= n ? n - 1 : c;
+}
+
 const char* uop_type_to_string(UOpType type);
 int cpu_execute_node(struct IRNode* node);
 

@@ -10,6 +10,7 @@
 #include "autograd/autograd.h"
 #include "core/logging.h"
 #include "core/error_stack.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include "alloc/cml_allocator.h"
@@ -654,6 +655,14 @@ static void vjp_softplus(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Te
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_sigmoid(a)));
 }
+/** @brief d(mish a) = tanh(sp) + a·sigmoid(a)·(1-tanh(sp)²), sp = softplus(a). */
+static void vjp_mish(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)nd;
+    (void)b;
+    Tensor* t = uop_tanh(uop_softplus(a));
+    Tensor* d = uop_mul(uop_mul(a, uop_sigmoid(a)), uop_sub(ad_k(a, 1.0f), uop_square(t)));
+    gm_accum(m, a, uop_mul(g, uop_add(t, d)));
+}
 /** @brief d(softsign a) = 1/(1+|a|)². */
 static void vjp_softsign(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
@@ -842,6 +851,46 @@ static void vjp_repeat_interleave(GradMap* m, struct IRNode* nd, Tensor* g, Tens
     }
 }
 
+/**
+ * Adjoint of diagonal: place the trailing axis of @p g on the (dim1, dim2) diagonal of zeros
+ * shaped like @p a.
+ * @param g (Tensor*)
+ * @param a (Tensor*)
+ * @param off (int)
+ * @param dim1 (int)
+ * @param dim2 (int)
+ * @return (Tensor*)
+ */
+static Tensor* ad_embed_diagonal(Tensor* g, Tensor* a, int off, int dim1, int dim2) {
+    int n = a->ndim, rows = a->shape[dim1], cols = a->shape[dim2], k = g->shape[n - 2];
+    int lead = off < 0 ? -off : 0, shift = off > 0 ? off : 0;
+    if (n > 15)
+        return NULL;
+    if (k == 0)
+        return ad_k(a, 0.0f);
+    int pw[32] = {0}, sh[16], inv[16], at = 0;
+    pw[2 * (n - 2)]     = lead;
+    pw[2 * (n - 2) + 1] = rows - lead - k;
+    Tensor* v           = uop_pad(g, pw, n - 1, 0.0f);
+    int big             = (rows > cols ? rows : cols) + lead + shift;
+    int st[2] = {shift, lead}, en[2] = {shift + rows, lead + cols};
+    Tensor* eye = uop_shrink(uop_eye_op(big, DTYPE_FLOAT32, a->device), st, en, 2);
+    for (int d = 0; d < n; d++)
+        if (d != dim1 && d != dim2) {
+            inv[d]   = at;
+            sh[at++] = a->shape[d];
+        }
+    inv[dim1] = n - 2;
+    inv[dim2] = n - 1;
+    sh[n - 2] = rows;
+    sh[n - 1] = 1;
+    v         = v ? ad_reshape(v, sh, n) : NULL;
+    sh[n - 1] = cols;
+    v         = v ? ad_expand(v, sh, n) : NULL;
+    v         = v && eye ? ad_where(ad_expand(eye, sh, n), v, ad_k(v, 0.0f)) : NULL;
+    return v ? ad_permute(v, inv, n) : NULL;
+}
+
 /** @brief d(diag): diag and diagonal are each other's gradient. */
 static void vjp_diag(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
@@ -850,16 +899,15 @@ static void vjp_diag(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     if (a->ndim == 1)
         gm_accum(m, a, uop_diagonal(g, off, 0, 1));
     else
-        gm_accum(m, a, uop_diag(g, off));
+        gm_accum(m, a, ad_embed_diagonal(g, a, off, 0, 1));
 }
 
-/** @brief d(diagonal): the adjoint is diag back into a matrix. */
+/** @brief d(diagonal): the gradient goes back onto the diagonal it was read from. */
 static void vjp_diagonal(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     DiagParams* dp = (DiagParams*)nd->params;
-    int off        = dp ? dp->offset : 0;
-    if (a->ndim == 2)
-        gm_accum(m, a, uop_diag(g, off));
+    if (dp)
+        gm_accum(m, a, ad_embed_diagonal(g, a, dp->offset, dp->dim1, dp->dim2));
 }
 
 /** @brief d(lerp): a + t*(b-a); grads to a, b and the weight t. */
@@ -874,18 +922,51 @@ static void vjp_lerp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     }
 }
 
-/** @brief d(pad): dX = shrink(g) to the interior. */
+/**
+ * Adjoint of padding axis @p dim by reflection or replication: add every padded position back onto
+ * the element it copied.
+ * @param g (Tensor*)
+ * @param mode (PadMode)
+ * @param before (int)
+ * @param size (int) input extent along the axis
+ * @param dim (int)
+ * @return (Tensor*)
+ */
+static Tensor* ad_unpad_copies(Tensor* g, PadMode mode, int before, int size, int dim) {
+    int n    = g->shape[dim], sh[16];
+    int* src = cml_malloc((size_t)n * sizeof(int));
+    if (!src)
+        return NULL;
+    for (int i = 0; i < n; i++)
+        src[i] = cml_pad_source_index(mode, i - before, size);
+    Tensor* idx = uop_const(src, (size_t)n * sizeof(int), &n, 1, DTYPE_INT32, g->device);
+    cml_free(src);
+    for (int d = 0; d < g->ndim; d++)
+        sh[d] = d == dim ? n : 1;
+    idx = idx ? ad_reshape(idx, sh, g->ndim) : NULL;
+    idx = idx ? ad_expand(idx, g->shape, g->ndim) : NULL;
+    return idx ? uop_scatter_add(idx, g, dim, size) : NULL;
+}
+
+/** @brief d(pad): dX = the interior of g, plus the padded copies when reflecting or replicating. */
 static void vjp_pad(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     PadParams* pp = (PadParams*)nd->params;
-    if (pp && pp->pad_widths) {
-        int st[16], en[16];
-        for (int d = 0; d < a->ndim; d++) {
-            st[d] = pp->pad_widths[2 * d];
-            en[d] = st[d] + a->shape[d];
-        }
-        gm_accum(m, a, uop_shrink(g, st, en, a->ndim));
+    if (!pp || !pp->pad_widths || a->ndim > 16)
+        return;
+    if (pp->mode == PAD_CONSTANT) {
+        int back[32];
+        for (int d = 0; d < 2 * a->ndim; d++)
+            back[d] = -pp->pad_widths[d];
+        gm_accum(m, a, uop_pad(g, back, a->ndim, 0.0f));
+        return;
     }
+    Tensor* v = g;
+    for (int d = 0; d < a->ndim && v; d++)
+        if (pp->pad_widths[2 * d] || pp->pad_widths[2 * d + 1])
+            v = ad_unpad_copies(v, pp->mode, pp->pad_widths[2 * d], a->shape[d], d);
+    if (v)
+        gm_accum(m, a, v);
 }
 
 /** @brief d(shrink): dX = pad(g) back to full. */
@@ -1043,23 +1124,16 @@ static void vjp_gather(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     int dim          = gp ? gp->dim : -1;
     if (dim < 0)
         dim += a->ndim;
-    if (dim >= 0 && dim < a->ndim && nd->num_inputs > 1) {
+    if (dim >= 0 && dim < a->ndim && a->ndim <= 16 && nd->num_inputs > 1) {
         Tensor* idx = nd->inputs[1];
-        int rshape[16];
-        size_t want = 1;
-        if (a->ndim <= 16) {
-            for (int i = 0; i < a->ndim; i++)
-                rshape[i] = a->shape[i];
-            rshape[dim] = 1;
-            for (int i = 0; i < a->ndim; i++)
-                want *= (size_t)rshape[i];
-        }
-        if (a->ndim <= 16 && g->numel == want && idx->numel == want) {
-            Tensor* g2 = ad_reshape(g, rshape, a->ndim);
-            gm_accum(m, a, uop_scatter_add(idx, g2, dim, a->shape[dim]));
-        } else {
-            gm_accum(m, a, uop_scatter_add(idx, g, dim, a->shape[dim]));
-        }
+        int sh[16];
+        size_t outer = 1;
+        for (int d = 0; d < a->ndim; d++)
+            sh[d] = a->shape[d];
+        for (int d = 0; d < dim; d++)
+            outer *= (size_t)a->shape[d];
+        sh[dim] = outer == 1 ? (int)idx->numel : 1;
+        gm_accum(m, a, uop_scatter_add(idx, ad_reshape(g, sh, a->ndim), dim, a->shape[dim]));
     }
 }
 
@@ -1193,6 +1267,44 @@ static void vjp_logsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, T
         gm_accum(m, a, uop_mul(gb, uop_exp(uop_sub(a, ob))));
 }
 
+/**
+ * Element-wise gather: @p t read at idx's own coordinates with the index value along @p dim.
+ * @param t (Tensor*)
+ * @param idx (Tensor*)
+ * @param dim (int)
+ * @return (Tensor*)
+ */
+static Tensor* ad_take_along(Tensor* t, Tensor* idx, int dim) {
+    int64_t* base = cml_malloc((idx->numel ? idx->numel : 1) * sizeof(int64_t));
+    if (!base || idx->numel == 0 || idx->numel > INT_MAX || t->numel > INT_MAX) {
+        cml_free(base);
+        return NULL;
+    }
+    int64_t along = 1;
+    for (int d = t->ndim - 1; d > dim; d--)
+        along *= t->shape[d];
+    for (size_t i = 0; i < idx->numel; i++) {
+        size_t rem     = i;
+        int64_t stride = 1;
+        base[i]        = 0;
+        for (int d = t->ndim - 1; d >= 0; d--) {
+            if (d != dim)
+                base[i] += (int64_t)(rem % (size_t)idx->shape[d]) * stride;
+            rem /= (size_t)idx->shape[d];
+            stride *= t->shape[d];
+        }
+    }
+    int flat_t = (int)t->numel, flat_i = (int)idx->numel;
+    Tensor* off = uop_const(base, idx->numel * sizeof(int64_t), &flat_i, 1, DTYPE_INT64, t->device);
+    Tensor* step = uop_const(&along, sizeof(along), (int[]){1}, 1, DTYPE_INT64, t->device);
+    cml_free(base);
+    Tensor* at = ad_reshape(idx, &flat_i, 1);
+    at         = at && step ? uop_mul(uop_cast(at, DTYPE_INT64), step) : NULL;
+    at         = at && off ? uop_add(at, off) : NULL;
+    Tensor* v  = at ? uop_gather(ad_reshape(t, &flat_t, 1), at, 0) : NULL;
+    return v ? ad_reshape(v, idx->shape, idx->ndim) : NULL;
+}
+
 /** @brief d(scatter): dst keeps unwritten positions, src picks up written ones. */
 static void vjp_scatter(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
@@ -1203,8 +1315,11 @@ static void vjp_scatter(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Ten
         int dim           = sp ? sp->dim : 0;
         if (dim < 0)
             dim += a->ndim;
-        if (idx && src) {
-            gm_accum(m, src, uop_gather(g, idx, dim));
+        if (idx && src && a->ndim <= 16) {
+            int pw[32] = {0};
+            for (int d = 0; d < a->ndim; d++)
+                pw[2 * d + 1] = src->shape[d] - idx->shape[d];
+            gm_accum(m, src, uop_pad(ad_take_along(g, idx, dim), pw, a->ndim, 0.0f));
             gm_accum(m, a, uop_scatter(g, dim, idx, ad_k(src, 0.0f)));
         }
     }
@@ -1259,8 +1374,20 @@ static void vjp_scatter_add(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a,
         int dim              = sp ? sp->dim : 0;
         if (dim < 0 && src)
             dim += src->ndim;
-        if (idx && src)
-            gm_accum(m, src, uop_gather(g, idx, dim));
+        if (!idx || !src || src->ndim > 16)
+            return;
+        int sh[16];
+        size_t outer = 1;
+        for (int d = 0; d < src->ndim; d++)
+            sh[d] = d <= dim || idx->numel == src->numel ? src->shape[d] : 1;
+        for (int d = 0; d < dim; d++)
+            outer *= (size_t)src->shape[d];
+        if (outer == 1 && idx->ndim == 1 && idx->numel != src->numel) {
+            gm_accum(m, src, ad_reshape(uop_gather(g, idx, dim), src->shape, src->ndim));
+            return;
+        }
+        Tensor* at = ad_expand(ad_reshape(idx, sh, src->ndim), src->shape, src->ndim);
+        gm_accum(m, src, ad_take_along(g, at, dim));
     }
 }
 
@@ -1377,12 +1504,14 @@ static void grad_pm_build_once(void) {
     grad_rule_register(UOP_SQUARE, vjp_square);
     grad_rule_register(UOP_TAN, vjp_tan);
     grad_rule_register(UOP_SOFTPLUS, vjp_softplus);
+    grad_rule_register(UOP_MISH, vjp_mish);
     grad_rule_register(UOP_SOFTSIGN, vjp_softsign);
     grad_rule_register(UOP_LOGSIGMOID, vjp_logsigmoid);
     grad_rule_register(UOP_FLOOR, vjp_zero);
     grad_rule_register(UOP_CEIL, vjp_zero);
     grad_rule_register(UOP_ROUND, vjp_zero);
     grad_rule_register(UOP_SIGN, vjp_zero);
+    grad_rule_register(UOP_TRUNC, vjp_zero);
     grad_rule_register(UOP_ROLL, vjp_roll);
     grad_rule_register(UOP_FLIP, vjp_flip);
     grad_rule_register(UOP_FLATTEN, vjp_reshape_like);

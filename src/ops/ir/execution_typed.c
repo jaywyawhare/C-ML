@@ -723,20 +723,10 @@ static void pad_nd_typed(const void* ad, const Tensor* a, const Tensor* out, voi
             int coord = (int)(rem / out_str[d]);
             rem %= out_str[d];
             int sc = coord - p->pad_widths[2 * d];
-            int n  = a->shape[d];
-            if (sc < 0 || sc >= n) {
-                if (p->mode == PAD_REFLECT) {
-                    sc = (sc < 0) ? -sc : 2 * n - 2 - sc;
-                    if (sc < 0)
-                        sc = 0;
-                    if (sc >= n)
-                        sc = n - 1;
-                } else if (p->mode == PAD_REPLICATE) {
-                    sc = (sc < 0) ? 0 : n - 1;
-                } else {
-                    ok = 0;
-                    break;
-                }
+            sc     = cml_pad_source_index(p->mode, sc, a->shape[d]);
+            if (sc < 0) {
+                ok = 0;
+                break;
             }
             src += (size_t)sc * in_str[d];
         }
@@ -821,21 +811,17 @@ static int diagonal_nd_typed(const void* ad, const Tensor* a, const Tensor* out,
     size_t in_str[8];
     strides_nd(a->shape, nd, in_str);
 
-    int map[8], diag_slot = 0, oi = 0;
-    for (int d = 0; d < nd; d++) {
-        if (d == dim2)
-            continue;
-        if (d == dim1)
-            diag_slot = oi;
-        map[oi++] = d;
-    }
+    int map[8], oi = 0;
+    for (int d = 0; d < nd; d++)
+        if (d != dim1 && d != dim2)
+            map[oi++] = d;
 
     for (size_t i = 0; i < out->numel; i++) {
         size_t rem = i, src = 0, k = 0;
-        for (int j = oi - 1; j >= 0; j--) {
+        for (int j = oi; j >= 0; j--) {
             size_t c = rem % (size_t)out->shape[j];
             rem /= (size_t)out->shape[j];
-            if (j == diag_slot)
+            if (j == oi)
                 k = c;
             else
                 src += c * in_str[map[j]];
@@ -1845,14 +1831,20 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
         for (int d = dim + 1; d < src->ndim; d++)
             inner *= (size_t)src->shape[d];
         size_t sdim = (size_t)src->shape[dim], odim = (size_t)p->dim_size;
+        bool per_elem = a->numel == src->numel;
         for (size_t i = 0; i < out->numel; i++)
             cml_store_f64(od, i, out->dtype, 0.0);
         for (size_t o = 0; o < outer; o++)
             for (size_t j = 0; j < sdim; j++) {
-                int k = (int)num_at(node, 0, dim == 0 ? j : (o * sdim + j));
-                if (k < 0 || k >= (int)odim)
-                    continue;
+                int k = 0;
                 for (size_t m = 0; m < inner; m++) {
+                    if (m == 0 || per_elem)
+                        k = (int)num_at(node, 0,
+                                        per_elem   ? (o * sdim + j) * inner + m
+                                        : dim == 0 ? j
+                                                   : o * sdim + j);
+                    if (k < 0 || k >= (int)odim)
+                        continue;
                     size_t oi = (o * odim + (size_t)k) * inner + m;
                     cml_store_f64(
                         od, oi, out->dtype,

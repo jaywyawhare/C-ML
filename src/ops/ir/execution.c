@@ -2381,20 +2381,10 @@ static void pad_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t,
             int coord = (int)(rem / out_str[d]);
             rem %= out_str[d];
             int sc = coord - pad_widths[2 * d];
-            int n  = inp->shape[d];
-            if (sc < 0 || sc >= n) {
-                if (mode == PAD_REFLECT) {
-                    sc = (sc < 0) ? -sc : 2 * n - 2 - sc;
-                    if (sc < 0)
-                        sc = 0;
-                    if (sc >= n)
-                        sc = n - 1;
-                } else if (mode == PAD_REPLICATE) {
-                    sc = (sc < 0) ? 0 : n - 1;
-                } else {
-                    ok = 0;
-                    break;
-                }
+            sc     = cml_pad_source_index(mode, sc, inp->shape[d]);
+            if (sc < 0) {
+                ok = 0;
+                break;
             }
             src += (size_t)sc * in_str[d];
         }
@@ -2403,7 +2393,7 @@ static void pad_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t,
 }
 
 /**
- * Extract the diagonal over the (dim1, dim2) plane of a rank-N input into dim1's slot.
+ * Extract the diagonal over the (dim1, dim2) plane of a rank-N input into a trailing axis.
  * @param in (const float*)
  * @param inp (const Tensor*)
  * @param out_t (const Tensor*)
@@ -2428,22 +2418,17 @@ static void diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* ou
         acc *= (size_t)inp->shape[d];
     }
 
-    int map[8], diag_slot = 0, oi = 0;
-    for (int d = 0; d < nd; d++) {
-        if (d == dim2)
-            continue;
-        if (d == dim1)
-            diag_slot = oi;
-        map[oi++] = d;
-    }
-    int ond = oi;
+    int map[8], oi = 0;
+    for (int d = 0; d < nd; d++)
+        if (d != dim1 && d != dim2)
+            map[oi++] = d;
 
     for (size_t i = 0; i < out_t->numel; i++) {
         size_t rem = i, src = 0, k = 0;
-        for (int j = ond - 1; j >= 0; j--) {
+        for (int j = oi; j >= 0; j--) {
             size_t c = rem % (size_t)out_t->shape[j];
             rem /= (size_t)out_t->shape[j];
-            if (j == diag_slot)
+            if (j == oi)
                 k = c;
             else
                 src += c * in_str[map[j]];
@@ -4711,15 +4696,21 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             inner *= (size_t)src->shape[d];
         size_t src_dim = (size_t)src->shape[dim];
         size_t out_dim = (size_t)sp->dim_size;
+        bool per_elem  = idx_tensor->numel == src->numel;
         memset(out_data, 0, out->numel * sizeof(float));
         for (size_t o = 0; o < outer; o++)
             for (size_t j = 0; j < src_dim; j++) {
-                int idx = cml_index_read(idx_tensor, dim == 0 ? j : (o * src_dim + j));
-                if (idx < 0 || idx >= (int)out_dim)
-                    continue;
-                for (size_t k = 0; k < inner; k++)
+                int idx = 0;
+                for (size_t k = 0; k < inner; k++) {
+                    if (k == 0 || per_elem)
+                        idx = cml_index_read(idx_tensor, per_elem   ? (o * src_dim + j) * inner + k
+                                                         : dim == 0 ? j
+                                                                    : o * src_dim + j);
+                    if (idx < 0 || idx >= (int)out_dim)
+                        continue;
                     out_data[(o * out_dim + (size_t)idx) * inner + k] +=
                         src_data[(o * src_dim + j) * inner + k];
+                }
             }
         break;
     }

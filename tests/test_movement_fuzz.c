@@ -245,19 +245,11 @@ static float ref_pad(const int* c, void* v) {
 static float ref_diagonal(const int* c, void* v) {
     Ctx* x           = v;
     int cc[MAXD + 2] = {0};
-    int slot = 0, oi = 0;
-    int map[MAXD + 2];
-    for (int d = 0; d < x->nd; d++) {
-        if (d == x->q)
-            continue;
-        if (d == x->p)
-            slot = oi;
-        map[oi++] = d;
-    }
-    int k = c[slot];
-    for (int j = 0; j < oi; j++)
-        if (j != slot)
-            cc[map[j]] = c[j];
+    int oi           = 0;
+    for (int d = 0; d < x->nd; d++)
+        if (d != x->p && d != x->q)
+            cc[d] = c[oi++];
+    int k    = c[oi];
     int off  = x->dim;
     cc[x->p] = (off >= 0) ? k : k - off;
     cc[x->q] = (off >= 0) ? k + off : k;
@@ -398,11 +390,10 @@ static void one_case(int op, int iter) {
         x.dim    = 0;
         int w2[MAXD + 2];
         int k = 0;
-        for (int d = 0; d < nd; d++) {
-            if (d == d2)
-                continue;
-            w2[k++] = (d == d1) ? diag : shape[d];
-        }
+        for (int d = 0; d < nd; d++)
+            if (d != d1 && d != d2)
+                w2[k++] = shape[d];
+        w2[k] = diag;
         check(op, iter, uop_diagonal(a, 0, d1, d2), w2, nd - 1, ref_diagonal, &x, shape, nd, d1,
               d2);
         break;

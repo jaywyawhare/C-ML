@@ -228,231 +228,276 @@ Tensor* tensor_multinomial(Tensor* probs, int num_samples, bool replacement) {
     return output;
 }
 
+#define EINSUM_MAX_DIMS 16
+
 typedef struct {
-    char labels[64];
-    int num_labels;
-} EinsumSide;
+    Tensor* t;
+    char l[2 * EINSUM_MAX_DIMS];
+    int n;
+} EinsumTerm;
 
 /**
- * Parse one einsum subscript (alphabetic labels only) into `side`. -1 on a bad
- * character or more than 64 labels.
- * @param str (const char*)
+ * Whether label @p c is one of the @p n labels in @p l.
+ * @param l (const char*)
+ * @param n (int)
+ * @param c (char)
+ * @return (bool)
+ */
+static bool einsum_has(const char* l, int n, char c) { return memchr(l, c, (size_t)n) != NULL; }
+
+/**
+ * Parse one subscript of @p len characters, ignoring spaces; -1 on a non-letter or too many labels.
+ * @param s (const char*)
  * @param len (int)
- * @param side (EinsumSide*)
+ * @param x (EinsumTerm*)
  * @return (int)
  */
-static int parse_einsum_side(const char* str, int len, EinsumSide* side) {
-    side->num_labels = 0;
+static int einsum_parse(const char* s, int len, EinsumTerm* x) {
+    x->n = 0;
     for (int i = 0; i < len; i++) {
-        if (!isalpha((unsigned char)str[i]))
+        if (s[i] == ' ')
+            continue;
+        if (!isalpha((unsigned char)s[i]) || x->n == EINSUM_MAX_DIMS)
             return -1;
-        if (side->num_labels >= 64)
-            return -1;
-        side->labels[side->num_labels++] = str[i];
+        x->l[x->n++] = s[i];
     }
     return 0;
 }
 
 /**
- * Evaluate an explicit einsum equation by brute force; NULL on malformed input.
+ * Replace every repeated label of a term by its diagonal.
+ * @param x (EinsumTerm*)
+ * @return (void)
+ */
+static void einsum_diagonals(EinsumTerm* x) {
+    for (int i = 0; i < x->n; i++)
+        for (int j = i + 1; j < x->n && x->t; j++) {
+            if (x->l[i] != x->l[j])
+                continue;
+            char c = x->l[i];
+            x->t   = uop_diagonal(x->t, 0, i, j);
+            memmove(x->l + j, x->l + j + 1, (size_t)(x->n - j - 1));
+            memmove(x->l + i, x->l + i + 1, (size_t)(x->n - i - 2));
+            x->n--;
+            x->l[x->n - 1] = c;
+            i              = -1;
+            break;
+        }
+}
+
+/**
+ * Sum out the labels of a term that nothing in @p keep needs.
+ * @param x (EinsumTerm*)
+ * @param keep (const char*)
+ * @param nkeep (int)
+ * @return (void)
+ */
+static void einsum_sum_out(EinsumTerm* x, const char* keep, int nkeep) {
+    int dims[EINSUM_MAX_DIMS], nd = 0, n = 0;
+    for (int i = 0; i < x->n; i++) {
+        if (einsum_has(keep, nkeep, x->l[i]))
+            x->l[n++] = x->l[i];
+        else
+            dims[nd++] = i;
+    }
+    x->n            = n;
+    ReduceParams rp = {dims, nd, false};
+    if (nd > 0 && x->t)
+        x->t = uop_sum(x->t, &rp);
+}
+
+/**
+ * Permute a term's axes into the order of @p l and reshape it to @p shape.
+ * @param x (const EinsumTerm*)
+ * @param l (const char*)
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @return (Tensor*)
+ */
+static Tensor* einsum_layout(const EinsumTerm* x, const char* l, const int* shape, int ndim) {
+    int perm[EINSUM_MAX_DIMS], k = 0;
+    bool moved = false;
+    for (int i = 0; k < x->n; i++) {
+        const char* at = memchr(x->l, l[i], (size_t)x->n);
+        if (!at)
+            continue;
+        perm[k] = (int)(at - x->l);
+        moved |= perm[k] != k;
+        k++;
+    }
+    PermuteParams pp = {perm, x->n};
+    Tensor* t        = moved ? uop_permute(x->t, &pp) : x->t;
+    return t ? uop_reshape_to(t, shape, ndim) : NULL;
+}
+
+/**
+ * Contract two terms into @p a: labels shared by both and absent from @p keep are summed over.
+ * @param a (EinsumTerm*)
+ * @param b (const EinsumTerm*)
+ * @param keep (const char*)
+ * @param nkeep (int)
+ * @param size (const int*) extent per label
+ * @return (int)
+ */
+static int einsum_contract(EinsumTerm* a, const EinsumTerm* b, const char* keep, int nkeep,
+                           const int* size) {
+    EinsumTerm r = {0};
+    char con[EINSUM_MAX_DIMS];
+    int nc = 0, nb = 0, fa = 1, fb = 1, k = 1;
+    DType dt = cml_promote_dtype(a->t->dtype, b->t->dtype);
+    bool mm  = cml_dtype_is_float(dt);
+    for (int i = 0; i < a->n; i++)
+        if (einsum_has(b->l, b->n, a->l[i])) {
+            if (mm && !einsum_has(keep, nkeep, a->l[i]))
+                con[nc++] = a->l[i];
+            else
+                r.l[r.n++] = a->l[i];
+        }
+    nb = r.n;
+    for (int i = 0; i < a->n; i++)
+        if (!einsum_has(b->l, b->n, a->l[i])) {
+            r.l[r.n++] = a->l[i];
+            fa *= size[(unsigned char)a->l[i]];
+        }
+    for (int i = 0; i < b->n; i++)
+        if (!einsum_has(a->l, a->n, b->l[i])) {
+            r.l[r.n++] = b->l[i];
+            fb *= size[(unsigned char)b->l[i]];
+        }
+    if (r.n > EINSUM_MAX_DIMS) {
+        LOG_ERROR("tensor_einsum: intermediate result needs more than %d dims", EINSUM_MAX_DIMS);
+        return -1;
+    }
+    int full[EINSUM_MAX_DIMS] = {1}, sa[EINSUM_MAX_DIMS + 2] = {1}, sb[EINSUM_MAX_DIMS + 2] = {1};
+    for (int i = 0; i < r.n; i++)
+        full[i] = size[(unsigned char)r.l[i]];
+    for (int i = 0; i < nc; i++)
+        k *= size[(unsigned char)con[i]];
+    char la[2 * EINSUM_MAX_DIMS], lb[2 * EINSUM_MAX_DIMS];
+    memcpy(la, r.l, (size_t)r.n);
+    memcpy(la + r.n, con, (size_t)nc);
+    memcpy(lb, r.l, (size_t)nb);
+    memcpy(lb + nb, con, (size_t)nc);
+    memcpy(lb + nb + nc, r.l + nb, (size_t)(r.n - nb));
+    if (nc > 0) {
+        for (int i = 0; i < nb; i++)
+            sa[i] = sb[i] = full[i];
+        sa[nb]     = fa;
+        sa[nb + 1] = sb[nb] = k;
+        sb[nb + 1]          = fb;
+    } else {
+        for (int i = 0; i < r.n; i++) {
+            sa[i] = einsum_has(a->l, a->n, r.l[i]) ? full[i] : 1;
+            sb[i] = einsum_has(b->l, b->n, r.l[i]) ? full[i] : 1;
+        }
+    }
+    int nd    = nc > 0 ? nb + 2 : (r.n > 0 ? r.n : 1);
+    Tensor* x = einsum_layout(a, la, sa, nd);
+    Tensor* y = einsum_layout(b, lb, sb, nd);
+    if (x && x->dtype != dt)
+        x = uop_cast(x, dt);
+    if (y && y->dtype != dt)
+        y = uop_cast(y, dt);
+    if (!x || !y)
+        return -1;
+    r.t = nc > 0 ? uop_matmul(x, y) : uop_mul(x, y);
+    if (r.t && nc > 0)
+        r.t = uop_reshape_to(r.t, full, r.n > 0 ? r.n : 1);
+    if (!r.t)
+        return -1;
+    *a = r;
+    einsum_sum_out(a, keep, nkeep);
+    return a->t ? 0 : -1;
+}
+
+/**
+ * Evaluate an explicit einsum equation as a lazy, differentiable chain of pairwise contractions,
+ * left to right; NULL on malformed input.
  * @param equation (const char*)
  * @param tensors (Tensor**)
  * @param num_tensors (int)
  * @return (Tensor*)
  */
 Tensor* tensor_einsum(const char* equation, Tensor** tensors, int num_tensors) {
-    if (!equation || !tensors || num_tensors <= 0)
-        return NULL;
-
-    const char* arrow = strstr(equation, "->");
-    if (!arrow) {
-        LOG_ERROR("tensor_einsum: equation must contain '->'");
+    const char* arrow = equation ? strstr(equation, "->") : NULL;
+    if (!arrow || !tensors || num_tensors <= 0 || num_tensors > 16) {
+        LOG_ERROR("tensor_einsum: needs an equation with '->' and 1 to 16 operands");
         return NULL;
     }
-
-    const char* lhs = equation;
-    int lhs_len     = (int)(arrow - equation);
-    const char* rhs = arrow + 2;
-    int rhs_len     = (int)strlen(rhs);
-
-    const char* input_strs[16];
-    int input_lens[16];
-    int num_inputs = 0;
-
-    int start = 0;
-    for (int i = 0; i <= lhs_len; i++) {
-        if (i == lhs_len || lhs[i] == ',') {
-            if (num_inputs == 16) {
-                LOG_ERROR("tensor_einsum: more than 16 operands");
+    EinsumTerm in[16], out = {0};
+    int size[256] = {0}, count = 0;
+    bool empty = false;
+    for (const char* s = equation; count < num_tensors; count++) {
+        const char* e = memchr(s, ',', (size_t)(arrow - s));
+        int len       = (int)((e ? e : arrow) - s);
+        EinsumTerm* x = &in[count];
+        x->t          = tensors[count];
+        if (!x->t || einsum_parse(s, len, x) != 0 || x->n != x->t->ndim) {
+            LOG_ERROR("tensor_einsum: subscript %d of '%s' does not fit its operand", count,
+                      equation);
+            return NULL;
+        }
+        for (int d = 0; d < x->n; d++) {
+            int* have = &size[(unsigned char)x->l[d]];
+            if (*have && *have != x->t->shape[d] + 1) {
+                LOG_ERROR("tensor_einsum: inconsistent size for label '%c'", x->l[d]);
                 return NULL;
             }
-            input_strs[num_inputs] = lhs + start;
-            input_lens[num_inputs] = i - start;
-            num_inputs++;
-            start = i + 1;
+            *have = x->t->shape[d] + 1;
+            empty |= x->t->shape[d] == 0;
         }
+        if (!e != (count == num_tensors - 1)) {
+            LOG_ERROR("tensor_einsum: '%s' does not have %d operands", equation, num_tensors);
+            return NULL;
+        }
+        s = e ? e + 1 : s;
     }
-
-    if (num_inputs != num_tensors) {
-        LOG_ERROR("tensor_einsum: %d operands in equation but %d tensors", num_inputs, num_tensors);
+    int shape[EINSUM_MAX_DIMS] = {1};
+    bool ok                    = einsum_parse(arrow + 2, (int)strlen(arrow + 2), &out) == 0;
+    for (int i = 0; ok && i < out.n; i++) {
+        shape[i] = size[(unsigned char)out.l[i]] - 1;
+        ok       = shape[i] >= 0 && !einsum_has(out.l, i, out.l[i]);
+    }
+    if (!ok) {
+        LOG_ERROR("tensor_einsum: output of '%s' must name distinct input labels", equation);
         return NULL;
     }
-
-    EinsumSide inputs[16];
-    EinsumSide output;
-
-    for (int i = 0; i < num_inputs; i++) {
-        if (parse_einsum_side(input_strs[i], input_lens[i], &inputs[i]) != 0)
-            return NULL;
-        if (inputs[i].num_labels != tensors[i]->ndim) {
-            LOG_ERROR("tensor_einsum: operand %d has %d dims but subscript has %d labels", i,
-                      tensors[i]->ndim, inputs[i].num_labels);
-            return NULL;
-        }
+    int ndim = out.n > 0 ? out.n : 1;
+    if (empty) {
+        TensorConfig cfg = {.dtype      = tensors[0]->dtype,
+                            .device     = tensors[0]->device,
+                            .has_dtype  = true,
+                            .has_device = true};
+        return tensor_zeros(shape, ndim, &cfg);
     }
-
-    if (parse_einsum_side(rhs, rhs_len, &output) != 0)
-        return NULL;
-
-    char all_labels[128];
-    int label_sizes[128];
-    int num_unique = 0;
-
-    for (int i = 0; i < num_inputs; i++) {
-        for (int j = 0; j < inputs[i].num_labels; j++) {
-            char c    = inputs[i].labels[j];
-            int size  = tensors[i]->shape[j];
-            int found = -1;
-            for (int k = 0; k < num_unique; k++) {
-                if (all_labels[k] == c) {
-                    found = k;
-                    break;
-                }
-            }
-            if (found >= 0) {
-                if (label_sizes[found] != size) {
-                    LOG_ERROR("tensor_einsum: inconsistent size for label '%c'", c);
-                    return NULL;
-                }
-            } else {
-                all_labels[num_unique]  = c;
-                label_sizes[num_unique] = size;
-                num_unique++;
-            }
-        }
-    }
-
-    int out_ndim = output.num_labels;
-    int out_shape[64];
-    for (int i = 0; i < out_ndim; i++) {
-        int found = -1;
-        for (int k = 0; k < num_unique; k++) {
-            if (all_labels[k] == output.labels[i]) {
-                found = k;
-                break;
-            }
-        }
-        if (found < 0) {
-            LOG_ERROR("tensor_einsum: output label '%c' not in inputs", output.labels[i]);
-            return NULL;
-        }
-        out_shape[i] = label_sizes[found];
-    }
-
-    if (out_ndim == 0) {
-        out_ndim     = 1;
-        out_shape[0] = 1;
-    }
-
+    for (int c = 0; c < 256; c++)
+        size[c]--;
+    for (int i = 0; i < num_tensors; i++)
+        einsum_diagonals(&in[i]);
     for (int i = 0; i < num_tensors; i++) {
-        tensor_ensure_executed(tensors[i]);
-        if (!tensors[i]->data)
+        char keep[128];
+        int nkeep = 0;
+        for (int c = 0; c < 128; c++) {
+            bool need = einsum_has(out.l, out.n, (char)c);
+            for (int j = i + 1; j < num_tensors && !need; j++)
+                need = einsum_has(in[j].l, in[j].n, (char)c);
+            if (need)
+                keep[nkeep++] = (char)c;
+        }
+        if (i == 0) {
+            einsum_sum_out(&in[0], keep, nkeep);
+        } else {
+            char lone[256];
+            memcpy(lone, keep, (size_t)nkeep);
+            memcpy(lone + nkeep, in[0].l, (size_t)in[0].n);
+            einsum_sum_out(&in[i], lone, nkeep + in[0].n);
+            if (!in[i].t || einsum_contract(&in[0], &in[i], keep, nkeep, size) != 0)
+                return NULL;
+        }
+        if (!in[0].t)
             return NULL;
     }
-
-    TensorConfig config = {.dtype      = tensors[0]->dtype,
-                           .device     = tensors[0]->device,
-                           .has_dtype  = true,
-                           .has_device = true};
-    Tensor* result      = tensor_zeros(out_shape, out_ndim, &config);
-    if (!result)
-        return NULL;
-
-    void* out_data = tensor_data_ptr(result);
-    if (!out_data) {
-        tensor_free(result);
-        return NULL;
-    }
-
-    int label_indices[128];
-    size_t total_iters = 1;
-    for (int k = 0; k < num_unique; k++) {
-        if (label_sizes[k] < 0 ||
-            (label_sizes[k] > 0 && total_iters > SIZE_MAX / (size_t)label_sizes[k])) {
-            LOG_ERROR("tensor_einsum: iteration space too large");
-            tensor_free(result);
-            return NULL;
-        }
-        total_iters *= (size_t)label_sizes[k];
-        label_indices[k] = 0;
-    }
-
-    memset(label_indices, 0, num_unique * sizeof(int));
-
-    for (size_t iter = 0; iter < total_iters; iter++) {
-        float product = 1.0f;
-        for (int t = 0; t < num_tensors; t++) {
-            size_t flat   = 0;
-            size_t stride = 1;
-            for (int d = inputs[t].num_labels - 1; d >= 0; d--) {
-                char c = inputs[t].labels[d];
-                int k;
-                for (k = 0; k < num_unique; k++) {
-                    if (all_labels[k] == c)
-                        break;
-                }
-                flat += (size_t)label_indices[k] * stride;
-                stride *= (size_t)tensors[t]->shape[d];
-            }
-            product *= tensor_get_float(tensors[t], flat);
-        }
-
-        size_t out_flat    = 0;
-        size_t out_stride  = 1;
-        bool scalar_output = (output.num_labels == 0);
-        if (!scalar_output) {
-            for (int d = output.num_labels - 1; d >= 0; d--) {
-                char c = output.labels[d];
-                int k;
-                for (k = 0; k < num_unique; k++) {
-                    if (all_labels[k] == c)
-                        break;
-                }
-                out_flat += (size_t)label_indices[k] * out_stride;
-                out_stride *= (size_t)out_shape[d];
-            }
-        }
-
-        cml_store_f64(out_data, out_flat, result->dtype,
-                      cml_load_f64(out_data, out_flat, result->dtype) + (double)product);
-
-        for (int k = num_unique - 1; k >= 0; k--) {
-            label_indices[k]++;
-            if (label_indices[k] < label_sizes[k])
-                break;
-            label_indices[k] = 0;
-        }
-    }
-
-    if (output.num_labels == 0) {
-        int scalar_shape[] = {1};
-        Tensor* scalar =
-            tensor_full(scalar_shape, 1, &config, (float)cml_load_f64(out_data, 0, result->dtype));
-        tensor_free(result);
-        return scalar;
-    }
-
-    return result;
+    return einsum_layout(&in[0], out.l, shape, ndim);
 }
 
 #include "tensor/realize.h"

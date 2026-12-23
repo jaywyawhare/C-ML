@@ -465,6 +465,12 @@ static ReduceParams* clone_reduce_params(ReduceParams* params) {
 static Tensor* uop_reduce_ex(Tensor* a, ReduceParams* params, UOpType type, bool differentiable) {
     if (!a)
         return NULL;
+    if (a->dtype == DTYPE_BOOL && (type == UOP_SUM || type == UOP_PROD))
+        a = uop_cast(a, DTYPE_INT64);
+    else if (a->dtype == DTYPE_BOOL && (type == UOP_MEAN || type == UOP_VAR || type == UOP_STD))
+        a = uop_cast(a, DTYPE_FLOAT32);
+    if (!a)
+        return NULL;
 
     if (params && params->dims && params->num_dims > 1) {
         int ax[32];
@@ -2265,6 +2271,8 @@ Tensor* uop_argmin(Tensor* a, ReduceParams* params) {
  * @return (Tensor*)
  */
 Tensor* uop_cumsum(Tensor* a, int dim) {
+    if (a && a->dtype == DTYPE_BOOL)
+        a = uop_cast(a, DTYPE_INT64);
     if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -2744,7 +2752,7 @@ DEFINE_SIMPLE_UNARY_UOP(uop_cosh, UOP_COSH)
 DEFINE_SIMPLE_UNARY_UOP(uop_asinh, UOP_ASINH)
 DEFINE_SIMPLE_UNARY_UOP(uop_acosh, UOP_ACOSH)
 DEFINE_SIMPLE_UNARY_UOP(uop_atanh, UOP_ATANH)
-DEFINE_NOGRAD_UNARY_UOP(uop_trunc, UOP_TRUNC)
+DEFINE_SIMPLE_UNARY_UOP(uop_trunc, UOP_TRUNC)
 DEFINE_NOGRAD_UNARY_UOP(uop_isinf, UOP_ISINF)
 DEFINE_NOGRAD_UNARY_UOP(uop_isnan, UOP_ISNAN)
 DEFINE_NOGRAD_UNARY_UOP(uop_isfinite, UOP_ISFINITE)
@@ -2764,9 +2772,9 @@ DEFINE_NOGRAD_UNARY_UOP(uop_logical_not, UOP_LOGICAL_NOT)
     }
 
 DEFINE_BINARY_UOP(uop_idiv, UOP_IDIV, false)
-DEFINE_BINARY_UOP(uop_mod, UOP_MOD, false)
+DEFINE_BINARY_UOP(uop_mod, UOP_MOD, true)
 DEFINE_BINARY_UOP(uop_minimum, UOP_MINIMUM, true)
-DEFINE_BINARY_UOP(uop_copysign, UOP_COPYSIGN, false)
+DEFINE_BINARY_UOP(uop_copysign, UOP_COPYSIGN, true)
 DEFINE_BINARY_UOP(uop_logaddexp, UOP_LOGADDEXP, true)
 DEFINE_BINARY_UOP(uop_lshift, UOP_LSHIFT, false)
 DEFINE_BINARY_UOP(uop_rshift, UOP_RSHIFT, false)
@@ -4270,14 +4278,10 @@ Tensor* uop_diagonal(Tensor* a, int offset, int dim1, int dim2) {
         return NULL;
     int oi = 0;
     for (int d = 0; d < a->ndim; d++) {
-        if (d == dim1) {
-            out_shape[oi++] = diag_size;
-        } else if (d == dim2) {
-            continue;
-        } else {
+        if (d != dim1 && d != dim2)
             out_shape[oi++] = a->shape[d];
-        }
     }
+    out_shape[oi] = diag_size;
     cml_ir_set_output_shape(node, out_shape, out_ndim);
     return tensor_from_ir_node(node, ir);
 }
