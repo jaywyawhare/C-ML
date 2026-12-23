@@ -2958,16 +2958,13 @@ int cpu_execute_node(struct IRNode* node) {
 
     for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
         Tensor* inp = node->inputs[_i];
-        if (inp && !inp->data && !inp->quant_data && !inp->ir_node && inp->numel > 0) {
-            if (inp->ir_context) {
-                LOG_ERROR("input was fused into its consumer; tensor_pin it before execution to "
-                          "reuse it");
-                return -1;
-            }
-            inp->data = cml_calloc(1, inp->numel * cml_dtype_size(inp->dtype));
-            if (!inp->data)
-                return -1;
-            inp->owns_data = true;
+        if (inp && !inp->data && !inp->quant_data && inp->numel > 0) {
+            LOG_ERROR("%s: input %d %s", uop_type_to_string(node->type), _i,
+                      inp->ir_node      ? "has not been computed yet"
+                      : inp->ir_context ? "was fused into its consumer; tensor_pin it before "
+                                          "execution to reuse it"
+                                        : "has no data");
+            return -1;
         }
     }
 
@@ -6364,7 +6361,8 @@ static bool exec_inputs_failed(const struct IRNode* node) {
 }
 
 /**
- * Mark `node` failed so it is not retried and its consumers fail too, logging unless quiet.
+ * Mark `node` failed so it is not retried and its consumers fail too, and drop its half-written
+ * buffer; logs unless quiet.
  * @param node struct IRNode*
  * @param quiet bool - the cause was already reported
  * @param first_error int* first error slot to fill
@@ -6373,6 +6371,8 @@ static bool exec_inputs_failed(const struct IRNode* node) {
 static void exec_record_failure(struct IRNode* node, bool quiet, int* first_error) {
     node->exec_failed = true;
     node->is_executed = true;
+    if (node->output && node->output->owns_data && node->output->from_buffer_cache)
+        tensor_release_data(node->output);
     if (!quiet) {
         char msg[128];
         snprintf(msg, sizeof(msg), "execution failed for %s", uop_type_to_string(node->type));
