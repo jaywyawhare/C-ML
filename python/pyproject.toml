@@ -61,7 +61,6 @@ include = ["cml*"]
 version = {attr = "cml.__version__"}
 
 [tool.setuptools.package-data]
-# build_cffi.py compiles _cml_lib.<ext> directly into cml/ (.pyd on Windows)
 "cml" = ["py.typed", "*.pyi", "*.so", "*.pyd"]
 "cml.viz" = ["static/**/*"]
 
@@ -69,7 +68,6 @@ version = {attr = "cml.__version__"}
 markers = [
     "slow: long-running parity sweeps (every backward JIT-compiles); run with -m slow",
 ]
-# Keep the default run fast; the slow sweeps run nightly in CI (fuzz.yml).
 addopts = "-m 'not slow'"
 
 [tool.black]

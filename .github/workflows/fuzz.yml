@@ -2,7 +2,6 @@ name: Fuzz & Sanitizers
 
 on:
   schedule:
-    # nightly at 03:00 UTC
     - cron: '0 3 * * *'
   push:
     branches: [master]
@@ -44,9 +43,6 @@ jobs:
         run: ./build-asan/bin/${{ matrix.suite }}
 
   python-parity-sweep:
-    # The full torch-parity shape sweep (pytest -m slow): ~180 forward+backward
-    # cases, each JIT-compiling its backward, so it runs nightly instead of on
-    # every push. The fast parity tests run in ci.yml's python-tests job.
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
@@ -64,10 +60,6 @@ jobs:
         run: cd python && python -m pytest tests/ -q -m slow
 
   formal:
-    # Model-check the TLA+ specs under verification/: each spec's correct config
-    # must hold and its broken config must be refuted. Protocol/ordering bugs in
-    # HCQ signalling, the global-IR reset lifecycle and ring all-reduce that the
-    # C test suite cannot enumerate are caught here.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

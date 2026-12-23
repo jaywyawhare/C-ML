@@ -27,15 +27,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# ccache-action installs ccache, sets its cache dir, restores/saves the GitHub
-# cache, and prints stats. Each job keys its own cache; 500M each keeps the
-# build jobs under GitHub's 10GB per-repo budget.
-
 jobs:
   build-and-test:
     timeout-minutes: 40
-    # macOS is a best-effort target (LLVM/CUDA/ROCm/io_uring/InfiniBand are
-    # Linux-only); its leg runs informationally and does not fail CI.
     continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
@@ -44,7 +38,6 @@ jobs:
         compiler: [gcc, clang]
         build_type: [Debug, Release]
         exclude:
-          # /usr/bin/gcc on macOS is just an alias for clang
           - os: macos-latest
             compiler: gcc
     runs-on: ${{ matrix.os }}
@@ -77,8 +70,6 @@ jobs:
         run: cd build && ctest --output-on-failure --timeout 240
 
       - name: Show crash reports (macOS)
-        # ctest only reports "Bus error"/"Exception"; macOS records a full,
-        # symbolicated backtrace for every crash, which is what we need to fix it.
         if: failure() && runner.os == 'macOS'
         run: |
           shopt -s nullglob
@@ -87,8 +78,6 @@ jobs:
           done
 
   examples:
-    # The ~60 example targets are part of the public API surface; a compile
-    # regression there should fail CI even though we don't run them.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -140,13 +129,6 @@ jobs:
           done
 
   sanitizers:
-    # AddressSanitizer + UndefinedBehaviorSanitizer build - catches heap
-    # corruption, use-after-free, allocator mismatches, and UB that the plain
-    # Debug build silently tolerates. The pooled allocator serves small blocks
-    # from its own arenas, which ASan sees as one valid mapping, so the
-    # passthrough leg routes every allocation through libc to catch small-block
-    # overflows and use-after-frees. Its leak check stays off until the graph
-    # leaks that per-allocation tracking exposes are fixed.
     name: sanitizers (${{ matrix.allocator }})
     runs-on: ubuntu-latest
     strategy:
@@ -189,9 +171,6 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
 
   python-tests:
-    # Build the CFFI bindings against a fresh C library and run the Python
-    # suite (numpy/torch parity, autograd, onnx, safetensors, zoo). torch
-    # parity tests importorskip when torch is absent.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -201,8 +180,6 @@ jobs:
       - name: Install Python deps
         run: python -m pip install numpy pytest cffi setuptools
       - name: Install PyTorch (CPU) for parity tests
-        # The op/nn parity suites importorskip torch; installing the CPU wheel
-        # makes them run for real in CI instead of silently skipping.
         run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - name: Build CFFI bindings
         run: cd python && python cml/build_cffi.py
@@ -210,9 +187,6 @@ jobs:
         run: cd python && python -m pytest tests/ -q
 
   format-check:
-    # Hard gate: the tree is clang-format-clean. Pin clang-format via pip so the
-    # version matches what the code was formatted with (output differs by
-    # version); bump this pin and reformat together.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

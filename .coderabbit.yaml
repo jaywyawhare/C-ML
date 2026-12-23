@@ -1,8 +1,3 @@
-# CodeRabbit: scoped review for PR #11 (custom allocator)
-# Covers the allocator core + high-risk integration paths.
-# 127 files in this PR (limit: 150). Excludes examples, zoo, GPU backends,
-# distributed, and mechanical-only test/driver changes.
-
 reviews:
   path_instructions:
     - path: "src/alloc/**"
