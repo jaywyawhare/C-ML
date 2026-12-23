@@ -655,33 +655,19 @@ static void nv_gpfifo_submit(CMLNVDriver* drv, uint64_t pb_gpu_va, uint32_t len_
 }
 
 /**
- * Emit commands that write `value` to the semaphore once earlier work completes.
+ * Emit a semaphore operation on `value`: a release after earlier work, or a wait until >= value.
  * @param pb (CMLNVPushbuf*)
  * @param sem_va (uint64_t)
  * @param value (uint32_t)
+ * @param op (uint32_t) - NV_SEMAPHORE_RELEASE_WFI or NV_SEMAPHORE_ACQUIRE_GEQ
  * @return (void)
  */
-static void nv_push_semaphore_release(CMLNVPushbuf* pb, uint64_t sem_va, uint32_t value) {
+static void nv_push_semaphore(CMLNVPushbuf* pb, uint64_t sem_va, uint32_t value, uint32_t op) {
     pushbuf_emit_method(pb, NVC0_SUBCHANNEL_COMPUTE, NVC3C0_SET_REPORT_SEMAPHORE_A, 4);
     pushbuf_emit(pb, (uint32_t)(sem_va >> 32));
     pushbuf_emit(pb, (uint32_t)(sem_va & 0xFFFFFFFF));
     pushbuf_emit(pb, value);
-    pushbuf_emit(pb, NV_SEMAPHORE_RELEASE_WFI);
-}
-
-/**
- * Emit methods that stall the channel until the semaphore reaches `value` (>=).
- * @param pb (CMLNVPushbuf*)
- * @param sem_va (uint64_t)
- * @param value (uint32_t)
- * @return (void)
- */
-static void nv_push_semaphore_acquire(CMLNVPushbuf* pb, uint64_t sem_va, uint32_t value) {
-    pushbuf_emit_method(pb, NVC0_SUBCHANNEL_COMPUTE, NVC3C0_SET_REPORT_SEMAPHORE_A, 4);
-    pushbuf_emit(pb, (uint32_t)(sem_va >> 32));
-    pushbuf_emit(pb, (uint32_t)(sem_va & 0xFFFFFFFF));
-    pushbuf_emit(pb, value);
-    pushbuf_emit(pb, NV_SEMAPHORE_ACQUIRE_GEQ);
+    pushbuf_emit(pb, op);
 }
 
 /**
@@ -953,14 +939,7 @@ CMLNVBuffer* cml_nv_buffer_create(CMLNVDriver* drv, size_t size, bool host_visib
  * @return (CMLNVBuffer*)
  */
 CMLNVBuffer* cml_nv_buffer_create_vram(CMLNVDriver* drv, size_t size) {
-    if (!drv || !drv->initialized || size == 0)
-        return NULL;
-
-#ifdef __linux__
-    return nv_alloc_gpu_buffer(drv, size, false);
-#else
-    return NULL;
-#endif
+    return cml_nv_buffer_create(drv, size, false);
 }
 
 /**
@@ -1114,13 +1093,50 @@ int cml_nv_buffer_copy(CMLNVDriver* drv, CMLNVBuffer* dst, CMLNVBuffer* src, siz
     pushbuf_emit(pb, 0x00000182);
 
     drv->semaphore_value++;
-    nv_push_semaphore_release(pb, drv->semaphore_gpu_va, (uint32_t)drv->semaphore_value);
+    nv_push_semaphore(pb, drv->semaphore_gpu_va, (uint32_t)drv->semaphore_value,
+                      NV_SEMAPHORE_RELEASE_WFI);
 
     nv_gpfifo_submit(drv, pb->gpu_va, pb->pos);
     return 0;
 #else
     return -1;
 #endif
+}
+
+/**
+ * Fill launch metadata from the kernel's CUBIN image and upload its code to an open device.
+ * @param drv (CMLNVDriver*)
+ * @param kernel (CMLNVKernel*)
+ * @return (void)
+ */
+static void nv_kernel_bind_cubin(CMLNVDriver* drv, CMLNVKernel* kernel) {
+    if (nv_parse_cubin(kernel->cubin_data, kernel->cubin_size, kernel->name, &kernel->meta) == 0) {
+        kernel->num_regs   = (int)kernel->meta.num_registers;
+        kernel->shared_mem = (int)kernel->meta.shared_mem_size;
+        kernel->param_size = (int)kernel->meta.param_size;
+        kernel->bar_count  = (int)kernel->meta.bar_count;
+    } else {
+        kernel->num_regs  = 16;
+        kernel->bar_count = 1;
+    }
+
+    if (drv && drv->initialized) {
+        size_t code_alloc     = NV_ALIGN(kernel->cubin_size, 256);
+        CMLNVBuffer* code_buf = cml_nv_buffer_create(drv, code_alloc, true);
+        if (code_buf && !code_buf->cpu_addr) {
+            cml_nv_buffer_free(drv, code_buf);
+            code_buf = NULL;
+        }
+        if (code_buf) {
+            memcpy(code_buf->cpu_addr, kernel->cubin_data, kernel->cubin_size);
+            if (kernel->meta.code_offset > 0)
+                kernel->gpu_addr = code_buf->gpu_va + kernel->meta.code_offset;
+            else
+                kernel->gpu_addr = code_buf->gpu_va;
+            kernel->handle      = code_buf->handle;
+            kernel->code_buffer = code_buf;
+        }
+    }
 }
 
 /**
@@ -1156,9 +1172,7 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
     int dn = snprintf(tmp_dir, sizeof(tmp_dir), "%s/cml_nv_XXXXXX", tmp_root);
     if (dn < 0 || (size_t)dn >= sizeof(tmp_dir) || strchr(tmp_dir, '\'') || !mkdtemp(tmp_dir)) {
         LOG_ERROR("NV driver: failed to create temp dir under %s", tmp_root);
-        cml_free(kernel->name);
-        cml_free(kernel);
-        return NULL;
+        goto fail;
     }
     snprintf(ptx_path, sizeof(ptx_path), "%s/k.ptx", tmp_dir);
     snprintf(cubin_path, sizeof(cubin_path), "%s/k.cubin", tmp_dir);
@@ -1167,9 +1181,7 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
     if (!ptx_file) {
         LOG_ERROR("NV driver: failed to write PTX temp file: %s", strerror(errno));
         rmdir(tmp_dir);
-        cml_free(kernel->name);
-        cml_free(kernel);
-        return NULL;
+        goto fail;
     }
     int write_err = fputs(ptx_code, ptx_file) < 0;
     write_err |= fclose(ptx_file) != 0;
@@ -1177,9 +1189,7 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
         LOG_ERROR("NV driver: failed to write PTX temp file %s", ptx_path);
         unlink(ptx_path);
         rmdir(tmp_dir);
-        cml_free(kernel->name);
-        cml_free(kernel);
-        return NULL;
+        goto fail;
     }
 
     char cmd[1400];
@@ -1190,9 +1200,7 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
         LOG_ERROR("NV driver: failed to run ptxas: %s", strerror(errno));
         unlink(ptx_path);
         rmdir(tmp_dir);
-        cml_free(kernel->name);
-        cml_free(kernel);
-        return NULL;
+        goto fail;
     }
 
     char output[2048];
@@ -1212,9 +1220,7 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
         LOG_ERROR("NV driver: ptxas failed (status %d): %s", status, output);
         unlink(cubin_path);
         rmdir(tmp_dir);
-        cml_free(kernel->name);
-        cml_free(kernel);
-        return NULL;
+        goto fail;
     }
 
     FILE* cubin_file = fopen(cubin_path, "rb");
@@ -1222,9 +1228,7 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
     rmdir(tmp_dir);
     if (!cubin_file) {
         LOG_ERROR("NV driver: failed to read CUBIN file %s", cubin_path);
-        cml_free(kernel->name);
-        cml_free(kernel);
-        return NULL;
+        goto fail;
     }
 
     long cubin_len = -1;
@@ -1236,62 +1240,33 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
 
     if (cubin_len <= 0) {
         fclose(cubin_file);
-        cml_free(kernel->name);
-        cml_free(kernel);
-        return NULL;
+        goto fail;
     }
 
     kernel->cubin_data = cml_malloc((size_t)cubin_len);
     if (!kernel->cubin_data) {
         fclose(cubin_file);
-        cml_free(kernel->name);
-        cml_free(kernel);
-        return NULL;
+        goto fail;
     }
 
     kernel->cubin_size = (size_t)cubin_len;
     if (fread(kernel->cubin_data, 1, kernel->cubin_size, cubin_file) != kernel->cubin_size) {
         fclose(cubin_file);
-        cml_free(kernel->cubin_data);
-        cml_free(kernel->name);
-        cml_free(kernel);
-        return NULL;
+        goto fail;
     }
     fclose(cubin_file);
 
-    if (nv_parse_cubin(kernel->cubin_data, kernel->cubin_size, kernel_name, &kernel->meta) == 0) {
-        kernel->num_regs   = (int)kernel->meta.num_registers;
-        kernel->shared_mem = (int)kernel->meta.shared_mem_size;
-        kernel->param_size = (int)kernel->meta.param_size;
-        kernel->bar_count  = (int)kernel->meta.bar_count;
-    } else {
-        kernel->num_regs  = 16;
-        kernel->bar_count = 1;
-    }
-
-    if (drv && drv->initialized) {
-        size_t code_alloc     = NV_ALIGN(kernel->cubin_size, 256);
-        CMLNVBuffer* code_buf = cml_nv_buffer_create(drv, code_alloc, true);
-        if (code_buf && !code_buf->cpu_addr) {
-            cml_nv_buffer_free(drv, code_buf);
-            code_buf = NULL;
-        }
-        if (code_buf) {
-            memcpy(code_buf->cpu_addr, kernel->cubin_data, kernel->cubin_size);
-
-            if (kernel->meta.code_offset > 0)
-                kernel->gpu_addr = code_buf->gpu_va + kernel->meta.code_offset;
-            else
-                kernel->gpu_addr = code_buf->gpu_va;
-
-            kernel->handle      = code_buf->handle;
-            kernel->code_buffer = code_buf;
-        }
-    }
+    nv_kernel_bind_cubin(drv, kernel);
 
     LOG_INFO("NV driver: compiled kernel '%s' -> %zu bytes CUBIN (sm_%d, regs=%d, smem=%d)",
              kernel_name, kernel->cubin_size, sm, kernel->num_regs, kernel->shared_mem);
     return kernel;
+
+fail:
+    cml_free(kernel->cubin_data);
+    cml_free(kernel->name);
+    cml_free(kernel);
+    return NULL;
 }
 
 /**
@@ -1326,34 +1301,7 @@ CMLNVKernel* cml_nv_kernel_load_cubin(CMLNVDriver* drv, const void* cubin, size_
     memcpy(kernel->cubin_data, cubin, size);
     kernel->cubin_size = size;
 
-    if (nv_parse_cubin(cubin, size, kernel_name, &kernel->meta) == 0) {
-        kernel->num_regs   = (int)kernel->meta.num_registers;
-        kernel->shared_mem = (int)kernel->meta.shared_mem_size;
-        kernel->param_size = (int)kernel->meta.param_size;
-        kernel->bar_count  = (int)kernel->meta.bar_count;
-    } else {
-        kernel->num_regs  = 16;
-        kernel->bar_count = 1;
-    }
-
-    if (drv && drv->initialized) {
-        size_t code_alloc     = NV_ALIGN(size, 256);
-        CMLNVBuffer* code_buf = cml_nv_buffer_create(drv, code_alloc, true);
-        if (code_buf && !code_buf->cpu_addr) {
-            cml_nv_buffer_free(drv, code_buf);
-            code_buf = NULL;
-        }
-        if (code_buf) {
-            memcpy(code_buf->cpu_addr, cubin, size);
-            if (kernel->meta.code_offset > 0)
-                kernel->gpu_addr = code_buf->gpu_va + kernel->meta.code_offset;
-            else
-                kernel->gpu_addr = code_buf->gpu_va;
-            kernel->handle      = code_buf->handle;
-            kernel->code_buffer = code_buf;
-        }
-    }
-
+    nv_kernel_bind_cubin(drv, kernel);
     return kernel;
 }
 
@@ -1467,7 +1415,8 @@ int cml_nv_kernel_launch(CMLNVDriver* drv, CMLNVKernel* kernel, uint32_t grid[3]
     pushbuf_emit(pb, 0x1);
 
     drv->semaphore_value++;
-    nv_push_semaphore_release(pb, drv->semaphore_gpu_va, (uint32_t)drv->semaphore_value);
+    nv_push_semaphore(pb, drv->semaphore_gpu_va, (uint32_t)drv->semaphore_value,
+                      NV_SEMAPHORE_RELEASE_WFI);
 
     __sync_synchronize();
 
@@ -1537,7 +1486,7 @@ int cml_nv_gpu_wait_semaphore(CMLNVDriver* drv, uint64_t sem_va, uint32_t value)
     CMLNVPushbuf* pb = &drv->pushbuf;
     pb->pos          = 0;
 
-    nv_push_semaphore_acquire(pb, sem_va, value);
+    nv_push_semaphore(pb, sem_va, value, NV_SEMAPHORE_ACQUIRE_GEQ);
 
     __sync_synchronize();
     nv_gpfifo_submit(drv, pb->gpu_va, pb->pos);

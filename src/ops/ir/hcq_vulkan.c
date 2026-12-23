@@ -252,6 +252,27 @@ int cml_hcq_vulkan_submit_kernel(CMLHCQQueue* queue, const CMLHCQKernelDesc* des
 }
 
 /**
+ * Record and submit a buffer-to-buffer copy, then wait for it.
+ * @param vk (CMLVulkanBackend*)
+ * @param src (VkBuffer)
+ * @param dst (VkBuffer)
+ * @param bytes (size_t)
+ * @return (int)
+ */
+static int vk_copy_buffer(CMLVulkanBackend* vk, VkBuffer src, VkBuffer dst, size_t bytes) {
+    VkCommandBuffer cmd = vk_begin_one_time_cmd(vk);
+    if (!cmd)
+        return -1;
+
+    HCQ_VkBufferCopy region = {0, 0, (uint64_t)bytes};
+    vk->vkCmdCopyBuffer(cmd, src, dst, 1, &region);
+
+    int rc = vk_submit_and_wait(vk, cmd);
+    vk->vkFreeCommandBuffers(vk->device, vk->command_pool, 1, &cmd);
+    return rc;
+}
+
+/**
  * H2D copy via a mapped host-visible staging buffer copied into the device buffer.
  * @param queue (CMLHCQQueue*)
  * @param dst (void*)
@@ -267,35 +288,18 @@ int cml_hcq_vulkan_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, si
     if (!vk || !vk->initialized)
         return -1;
 
-    VkBuffer dst_buf = (VkBuffer)dst;
-
     VkBuffer staging           = NULL;
     VkDeviceMemory staging_mem = NULL;
     if (vk_create_staging_buffer(vk, bytes, VK_BUF_USAGE_TRANSFER_SRC, &staging, &staging_mem) != 0)
         return -1;
 
+    int rc       = -1;
     void* mapped = NULL;
-    VkResult res = vk->vkMapMemory(vk->device, staging_mem, 0, (uint64_t)bytes, 0, &mapped);
-    if (res != VK_SUCCESS) {
-        vk->vkFreeMemory(vk->device, staging_mem, NULL);
-        vk->vkDestroyBuffer(vk->device, staging, NULL);
-        return -1;
+    if (vk->vkMapMemory(vk->device, staging_mem, 0, (uint64_t)bytes, 0, &mapped) == VK_SUCCESS) {
+        memcpy(mapped, src, bytes);
+        vk->vkUnmapMemory(vk->device, staging_mem);
+        rc = vk_copy_buffer(vk, staging, (VkBuffer)dst, bytes);
     }
-    memcpy(mapped, src, bytes);
-    vk->vkUnmapMemory(vk->device, staging_mem);
-
-    VkCommandBuffer cmd = vk_begin_one_time_cmd(vk);
-    if (!cmd) {
-        vk->vkFreeMemory(vk->device, staging_mem, NULL);
-        vk->vkDestroyBuffer(vk->device, staging, NULL);
-        return -1;
-    }
-
-    HCQ_VkBufferCopy region = {0, 0, (uint64_t)bytes};
-    vk->vkCmdCopyBuffer(cmd, staging, dst_buf, 1, &region);
-
-    int rc = vk_submit_and_wait(vk, cmd);
-    vk->vkFreeCommandBuffers(vk->device, vk->command_pool, 1, &cmd);
 
     vk->vkFreeMemory(vk->device, staging_mem, NULL);
     vk->vkDestroyBuffer(vk->device, staging, NULL);
@@ -318,45 +322,26 @@ int cml_hcq_vulkan_memcpy_d2h(CMLHCQQueue* queue, void* dst, const void* src, si
     if (!vk || !vk->initialized)
         return -1;
 
-    VkBuffer src_buf = (VkBuffer)src;
-
     VkBuffer staging           = NULL;
     VkDeviceMemory staging_mem = NULL;
     if (vk_create_staging_buffer(vk, bytes, VK_BUF_USAGE_TRANSFER_DST, &staging, &staging_mem) != 0)
         return -1;
 
-    VkCommandBuffer cmd = vk_begin_one_time_cmd(vk);
-    if (!cmd) {
-        vk->vkFreeMemory(vk->device, staging_mem, NULL);
-        vk->vkDestroyBuffer(vk->device, staging, NULL);
-        return -1;
+    int rc = vk_copy_buffer(vk, (VkBuffer)src, staging, bytes);
+    if (rc == 0) {
+        void* mapped = NULL;
+        if (vk->vkMapMemory(vk->device, staging_mem, 0, (uint64_t)bytes, 0, &mapped) ==
+            VK_SUCCESS) {
+            memcpy(dst, mapped, bytes);
+            vk->vkUnmapMemory(vk->device, staging_mem);
+        } else {
+            rc = -1;
+        }
     }
-
-    HCQ_VkBufferCopy region = {0, 0, (uint64_t)bytes};
-    vk->vkCmdCopyBuffer(cmd, src_buf, staging, 1, &region);
-
-    int rc = vk_submit_and_wait(vk, cmd);
-    vk->vkFreeCommandBuffers(vk->device, vk->command_pool, 1, &cmd);
-
-    if (rc != 0) {
-        vk->vkFreeMemory(vk->device, staging_mem, NULL);
-        vk->vkDestroyBuffer(vk->device, staging, NULL);
-        return -1;
-    }
-
-    void* mapped = NULL;
-    VkResult res = vk->vkMapMemory(vk->device, staging_mem, 0, (uint64_t)bytes, 0, &mapped);
-    if (res != VK_SUCCESS) {
-        vk->vkFreeMemory(vk->device, staging_mem, NULL);
-        vk->vkDestroyBuffer(vk->device, staging, NULL);
-        return -1;
-    }
-    memcpy(dst, mapped, bytes);
-    vk->vkUnmapMemory(vk->device, staging_mem);
 
     vk->vkFreeMemory(vk->device, staging_mem, NULL);
     vk->vkDestroyBuffer(vk->device, staging, NULL);
-    return 0;
+    return rc;
 }
 
 /**
@@ -369,12 +354,7 @@ int cml_hcq_vulkan_signal_create(CMLHCQSignal* signal) {
     if (!vk || !vk->initialized || !signal)
         return -1;
 
-    typedef struct {
-        uint32_t sType;
-        const void* pNext;
-        uint32_t flags;
-    } VkFenceCI;
-    VkFenceCI ci = {8, NULL, 0};
+    HCQ_VkFenceCreateInfo ci = {VK_STYPE_FENCE_CREATE_INFO, NULL, 0};
 
     void* fence = NULL;
     int res     = vk->vkCreateFence(vk->device, &ci, NULL, &fence);

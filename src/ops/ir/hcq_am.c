@@ -223,6 +223,34 @@ void cml_hcq_am_signal_destroy(CMLHCQSignal* signal) {
 }
 
 /**
+ * Enqueue a barrier-AND packet carrying one signal address, then ring the doorbell.
+ * @param q (CMLAMQueue*)
+ * @param field (size_t) - packet byte offset of the signal: 56 for completion, 8 for a dependency
+ * @param signal_va (uint64_t)
+ * @return (void)
+ */
+static void am_push_barrier(CMLAMQueue* q, size_t field, uint64_t signal_va) {
+    uint64_t write_idx = *q->write_dispatch_id;
+    uint32_t slot      = (uint32_t)(write_idx % q->ring_size);
+
+    uint8_t* pkt = (uint8_t*)&q->ring[slot];
+    memset(pkt, 0, 64);
+
+    memcpy(pkt + field, &signal_va, sizeof(uint64_t));
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    uint16_t header = am_barrier_header();
+    memcpy(pkt + 0, &header, sizeof(uint16_t));
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    *q->write_dispatch_id = write_idx + 1;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *q->doorbell = (uint32_t)(write_idx + 1);
+}
+
+/**
  * Enqueue a barrier-AND packet that signals the target value, then ring the doorbell.
  * @param queue (CMLHCQQueue*)
  * @param signal (CMLHCQSignal*)
@@ -252,25 +280,7 @@ int cml_hcq_am_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
         comp_signal            = drv->signal_gpu_va;
     }
 
-    uint64_t write_idx = *q->write_dispatch_id;
-    uint32_t slot      = (uint32_t)(write_idx % q->ring_size);
-
-    uint8_t* pkt = (uint8_t*)&q->ring[slot];
-    memset(pkt, 0, 64);
-
-    memcpy(pkt + 56, &comp_signal, sizeof(uint64_t));
-
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-
-    uint16_t header = am_barrier_header();
-    memcpy(pkt + 0, &header, sizeof(uint16_t));
-
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-
-    *q->write_dispatch_id = write_idx + 1;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    *q->doorbell = (uint32_t)(write_idx + 1);
-
+    am_push_barrier(q, 56, comp_signal);
     signal->signaled = true;
     return 0;
 }
@@ -301,24 +311,7 @@ int cml_hcq_am_queue_wait(CMLHCQQueue* queue, CMLHCQSignal* signal) {
         dep_va = drv->signal_gpu_va;
     }
 
-    uint64_t write_idx = *q->write_dispatch_id;
-    uint32_t slot      = (uint32_t)(write_idx % q->ring_size);
-
-    uint8_t* pkt = (uint8_t*)&q->ring[slot];
-    memset(pkt, 0, 64);
-
-    memcpy(pkt + 8, &dep_va, sizeof(uint64_t));
-
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-
-    uint16_t header = am_barrier_header();
-    memcpy(pkt + 0, &header, sizeof(uint16_t));
-
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-
-    *q->write_dispatch_id = write_idx + 1;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    *q->doorbell = (uint32_t)(write_idx + 1);
+    am_push_barrier(q, 8, dep_va);
     return 0;
 }
 
