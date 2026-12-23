@@ -10,8 +10,6 @@
 #include <math.h>
 #include "alloc/cml_allocator.h"
 
-#define WGSL_BUF_INIT_SIZE 4096
-
 #define TILE_SIZE 16
 
 #define WGSL_ISNAN_FN                                                                              \
@@ -19,63 +17,41 @@
     "    return (bitcast<u32>(v) & 0x7FFFFFFFu) > 0x7F800000u;\n"                                  \
     "}\n\n"
 
+#define WGSL_PARAMS_N                                                                              \
+    "struct Params {\n"                                                                            \
+    "    n : u32,\n"                                                                               \
+    "};\n"
+
+#define WGSL_ELEMENT_MAIN                                                                          \
+    "@compute @workgroup_size(256)\n"                                                              \
+    "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"                                  \
+    "    let idx = gid.x;\n"                                                                       \
+    "    if (idx >= params.n) {\n"                                                                 \
+    "        return;\n"                                                                            \
+    "    }\n"
+
 /**
- * printf-append into a growable heap buffer, doubling capacity as needed.
- * @param buf (char**)
- * @param cap (size_t*)
- * @param len (size_t*)
+ * Format a shader into a new heap string; caller frees, NULL on failure.
  * @param fmt (const char*)
  * @param ... variadic arguments
- * @return (void)
- */
-static void wgsl_appendf(char** buf, size_t* cap, size_t* len, const char* fmt, ...) {
-    if (!*buf)
-        return;
-    va_list ap;
-    va_start(ap, fmt);
-    int needed = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-
-    if (needed < 0) {
-        cml_free(*buf);
-        *buf = NULL;
-        return;
-    }
-
-    size_t new_cap = *cap;
-    while (*len + (size_t)needed + 1 > new_cap)
-        new_cap *= 2;
-    if (new_cap != *cap) {
-        char* tmp = (char*)cml_realloc(*buf, new_cap);
-        if (!tmp) {
-            LOG_ERROR("wgsl_codegen: realloc failed");
-            cml_free(*buf);
-            *buf = NULL;
-            return;
-        }
-        *buf = tmp;
-        *cap = new_cap;
-    }
-
-    va_start(ap, fmt);
-    vsnprintf(*buf + *len, *cap - *len, fmt, ap);
-    va_end(ap);
-
-    *len += (size_t)needed;
-}
-
-/**
- * Allocate an empty WGSL source buffer, initializing its capacity/length counters.
- * @param cap (size_t*)
- * @param len (size_t*)
  * @return (char*)
  */
-static char* wgsl_buf_new(size_t* cap, size_t* len) {
-    *cap      = WGSL_BUF_INIT_SIZE;
-    *len      = 0;
-    char* buf = (char*)cml_malloc(*cap);
-    if (buf)
-        buf[0] = '\0';
+static char* wgsl_format(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (len < 0)
+        return NULL;
+
+    char* buf = cml_malloc((size_t)len + 1);
+    if (!buf) {
+        LOG_ERROR("wgsl_codegen: allocation failed");
+        return NULL;
+    }
+    va_start(ap, fmt);
+    vsnprintf(buf, (size_t)len + 1, fmt, ap);
+    va_end(ap);
     return buf;
 }
 
@@ -186,72 +162,53 @@ static char* wgsl_binary_kernel(UOpType type, bool broadcast) {
         return NULL;
     }
 
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
+    const char* params = WGSL_PARAMS_N;
+    const char* fetch  = "    let x = a[idx];\n"
+                         "    let y = b[idx];\n";
+    if (broadcast) {
+        params = "struct Params {\n"
+                 "    n : u32,\n"
+                 "    ndim : u32,\n"
+                 "    shape : array<vec4<u32>, 2>,\n"
+                 "    stride_a : array<vec4<u32>, 2>,\n"
+                 "    stride_b : array<vec4<u32>, 2>,\n"
+                 "};\n";
+        fetch  = "    var rem = idx;\n"
+                 "    var ia = 0u;\n"
+                 "    var ib = 0u;\n"
+                 "    for (var d = params.ndim; d > 0u; d = d - 1u) {\n"
+                 "        let k = d - 1u;\n"
+                 "        let extent = params.shape[k / 4u][k % 4u];\n"
+                 "        let coord = rem % extent;\n"
+                 "        rem = rem / extent;\n"
+                 "        ia = ia + coord * params.stride_a[k / 4u][k % 4u];\n"
+                 "        ib = ib + coord * params.stride_b[k / 4u][k % 4u];\n"
+                 "    }\n"
+                 "    let x = a[ia];\n"
+                 "    let y = b[ib];\n";
+    }
 
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read> b : array<f32>;\n"
-                 "@group(0) @binding(2) var<storage, read_write> result : array<f32>;\n"
-                 "\n");
-    if (broadcast)
-        wgsl_appendf(&buf, &cap, &len,
-                     "struct Params {\n"
-                     "    n : u32,\n"
-                     "    ndim : u32,\n"
-                     "    shape : array<vec4<u32>, 2>,\n"
-                     "    stride_a : array<vec4<u32>, 2>,\n"
-                     "    stride_b : array<vec4<u32>, 2>,\n"
-                     "};\n");
-    else
-        wgsl_appendf(&buf, &cap, &len,
-                     "struct Params {\n"
-                     "    n : u32,\n"
-                     "};\n");
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(3) var<uniform> params : Params;\n"
-                 "\n" WGSL_ISNAN_FN "%s"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n",
-                 prelude);
-    if (broadcast)
-        wgsl_appendf(&buf, &cap, &len,
-                     "    var rem = idx;\n"
-                     "    var ia = 0u;\n"
-                     "    var ib = 0u;\n"
-                     "    for (var d = params.ndim; d > 0u; d = d - 1u) {\n"
-                     "        let k = d - 1u;\n"
-                     "        let extent = params.shape[k / 4u][k %% 4u];\n"
-                     "        let coord = rem %% extent;\n"
-                     "        rem = rem / extent;\n"
-                     "        ia = ia + coord * params.stride_a[k / 4u][k %% 4u];\n"
-                     "        ib = ib + coord * params.stride_b[k / 4u][k %% 4u];\n"
-                     "    }\n"
-                     "    let x = a[ia];\n"
-                     "    let y = b[ib];\n");
-    else
-        wgsl_appendf(&buf, &cap, &len,
-                     "    let x = a[idx];\n"
-                     "    let y = b[idx];\n");
-    wgsl_appendf(&buf, &cap, &len,
-                 "    result[idx] = %s;\n"
-                 "}\n",
-                 expr);
-    return buf;
+    return wgsl_format("@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
+                       "@group(0) @binding(1) var<storage, read> b : array<f32>;\n"
+                       "@group(0) @binding(2) var<storage, read_write> result : array<f32>;\n"
+                       "\n"
+                       "%s"
+                       "@group(0) @binding(3) var<uniform> params : Params;\n"
+                       "\n" WGSL_ISNAN_FN "%s" WGSL_ELEMENT_MAIN "%s"
+                       "    result[idx] = %s;\n"
+                       "}\n",
+                       params, prelude, fetch, expr);
 }
 
 /**
- * Generate WGSL for an elementwise unary op; caller frees, NULL for unsupported ops.
+ * Generate WGSL for an elementwise unary op or activation; caller frees, NULL if unsupported.
  * @param type (UOpType)
+ * @param alpha (float) - ELU alpha, baked in bit-exactly
  * @return (char*)
  */
-static char* wgsl_unary_kernel(UOpType type) {
+static char* wgsl_unary_kernel(UOpType type, float alpha) {
+    char elu_lets[80];
+    const char* lets = "";
     const char* expr = NULL;
     switch (type) {
     case UOP_NEG:
@@ -287,265 +244,52 @@ static char* wgsl_unary_kernel(UOpType type) {
     case UOP_CEIL:
         expr = "ceil(a[idx])";
         break;
+    case UOP_SIGMOID:
+        expr = "1.0 / (1.0 + exp(-a[idx]))";
+        break;
+    case UOP_TANH:
+        expr = "tanh(a[idx])";
+        break;
+    case UOP_SELU:
+        lets = "    let scale = 1.0507009873554805;\n"
+               "    let alpha = 1.6732632423543772;\n"
+               "    let x = a[idx];\n";
+        expr = "scale * select(alpha * (exp(x) - 1.0), x, x > 0.0)";
+        break;
+    case UOP_SILU:
+        lets = "    let x = a[idx];\n";
+        expr = "x / (1.0 + exp(-x))";
+        break;
+    case UOP_MISH:
+        lets = "    let x = a[idx];\n";
+        expr = "x * tanh(log(1.0 + exp(x)))";
+        break;
+    case UOP_HARDSWISH:
+        lets = "    let x = a[idx];\n";
+        expr = "select(select(x * (x + 3.0) / 6.0, 0.0, x <= -3.0), x, x >= 3.0)";
+        break;
+    case UOP_ELU: {
+        uint32_t alpha_bits;
+        memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
+        snprintf(elu_lets, sizeof(elu_lets),
+                 "    let alpha = bitcast<f32>(0x%08Xu);\n"
+                 "    let x = a[idx];\n",
+                 alpha_bits);
+        lets = elu_lets;
+        expr = "select(alpha * (exp(x) - 1.0), x, x > 0.0)";
+        break;
+    }
     default:
         return NULL;
     }
 
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct Params {\n"
-                 "    n : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(2) var<uniform> params : Params;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "    result[idx] = %s;\n"
-                 "}\n",
-                 expr);
-
-    return buf;
-}
-
-/**
- * Emit the WGSL sigmoid activation compute shader.
- * @return (char*)
- */
-static char* wgsl_sigmoid_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct Params {\n"
-                 "    n : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(2) var<uniform> params : Params;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "    result[idx] = 1.0 / (1.0 + exp(-a[idx]));\n"
-                 "}\n");
-
-    return buf;
-}
-
-/**
- * Emit the WGSL tanh activation compute shader.
- * @return (char*)
- */
-static char* wgsl_tanh_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct Params {\n"
-                 "    n : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(2) var<uniform> params : Params;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "    result[idx] = tanh(a[idx]);\n"
-                 "}\n");
-
-    return buf;
-}
-
-/**
- * Emit the WGSL ELU activation compute shader with `alpha` baked in bit-exactly.
- * @param alpha (float)
- * @return (char*)
- */
-static char* wgsl_elu_kernel(float alpha) {
-    uint32_t alpha_bits;
-    memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct Params {\n"
-                 "    n : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(2) var<uniform> params : Params;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "    let alpha = bitcast<f32>(0x%08Xu);\n"
-                 "    let x = a[idx];\n"
-                 "    result[idx] = select(alpha * (exp(x) - 1.0), x, x > 0.0);\n"
-                 "}\n",
-                 alpha_bits);
-
-    return buf;
-}
-
-/**
- * Emit the WGSL SELU activation compute shader.
- * @return (char*)
- */
-static char* wgsl_selu_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct Params {\n"
-                 "    n : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(2) var<uniform> params : Params;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "    let scale = 1.0507009873554805;\n"
-                 "    let alpha = 1.6732632423543772;\n"
-                 "    let x = a[idx];\n"
-                 "    result[idx] = scale * select(alpha * (exp(x) - 1.0), x, x > 0.0);\n"
-                 "}\n");
-
-    return buf;
-}
-
-/**
- * Emit the WGSL SiLU (swish) activation compute shader.
- * @return (char*)
- */
-static char* wgsl_silu_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct Params {\n"
-                 "    n : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(2) var<uniform> params : Params;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "    let x = a[idx];\n"
-                 "    result[idx] = x / (1.0 + exp(-x));\n"
-                 "}\n");
-
-    return buf;
-}
-
-/**
- * Emit the WGSL Mish activation compute shader.
- * @return (char*)
- */
-static char* wgsl_mish_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct Params {\n"
-                 "    n : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(2) var<uniform> params : Params;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "    let x = a[idx];\n"
-                 "    result[idx] = x * tanh(log(1.0 + exp(x)));\n"
-                 "}\n");
-
-    return buf;
-}
-
-/**
- * Emit the WGSL hard-swish activation compute shader.
- * @return (char*)
- */
-static char* wgsl_hardswish_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(
-        &buf, &cap, &len,
-        "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-        "@group(0) @binding(1) var<storage, read_write> result : array<f32>;\n"
-        "\n"
-        "struct Params {\n"
-        "    n : u32,\n"
-        "};\n"
-        "@group(0) @binding(2) var<uniform> params : Params;\n"
-        "\n"
-        "@compute @workgroup_size(256)\n"
-        "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-        "    let idx = gid.x;\n"
-        "    if (idx >= params.n) {\n"
-        "        return;\n"
-        "    }\n"
-        "    let x = a[idx];\n"
-        "    result[idx] = select(select(x * (x + 3.0) / 6.0, 0.0, x <= -3.0), x, x >= 3.0);\n"
-        "}\n");
-
-    return buf;
+    return wgsl_format("@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
+                       "@group(0) @binding(1) var<storage, read_write> result : array<f32>;\n"
+                       "\n" WGSL_PARAMS_N "@group(0) @binding(2) var<uniform> params : Params;\n"
+                       "\n" WGSL_ELEMENT_MAIN "%s"
+                       "    result[idx] = %s;\n"
+                       "}\n",
+                       lets, expr);
 }
 
 /**
@@ -553,30 +297,15 @@ static char* wgsl_hardswish_kernel(void) {
  * @return (char*)
  */
 static char* wgsl_fill_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct FillParams {\n"
-                 "    n : u32,\n"
-                 "    value : f32,\n"
-                 "};\n"
-                 "@group(0) @binding(1) var<uniform> params : FillParams;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "    result[idx] = params.value;\n"
-                 "}\n");
-
-    return buf;
+    return wgsl_format("@group(0) @binding(0) var<storage, read_write> result : array<f32>;\n"
+                       "\n"
+                       "struct FillParams {\n"
+                       "    n : u32,\n"
+                       "    value : f32,\n"
+                       "};\n"
+                       "@group(0) @binding(1) var<uniform> params : FillParams;\n"
+                       "\n" WGSL_ELEMENT_MAIN "    result[idx] = params.value;\n"
+                       "}\n");
 }
 
 /**
@@ -584,33 +313,15 @@ static char* wgsl_fill_kernel(void) {
  * @return (char*)
  */
 static char* wgsl_where_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(
-        &buf, &cap, &len,
+    return wgsl_format(
         "@group(0) @binding(0) var<storage, read> cond : array<f32>;\n"
         "@group(0) @binding(1) var<storage, read> a : array<f32>;\n"
         "@group(0) @binding(2) var<storage, read> b : array<f32>;\n"
         "@group(0) @binding(3) var<storage, read_write> result : array<f32>;\n"
-        "\n"
-        "struct Params {\n"
-        "    n : u32,\n"
-        "};\n"
-        "@group(0) @binding(4) var<uniform> params : Params;\n"
-        "\n"
-        "@compute @workgroup_size(256)\n"
-        "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-        "    let idx = gid.x;\n"
-        "    if (idx >= params.n) {\n"
-        "        return;\n"
-        "    }\n"
+        "\n" WGSL_PARAMS_N "@group(0) @binding(4) var<uniform> params : Params;\n"
+        "\n" WGSL_ELEMENT_MAIN
         "    result[idx] = select(b[idx], a[idx], (bitcast<u32>(cond[idx]) & 0x7FFFFFFFu) != 0u);\n"
         "}\n");
-
-    return buf;
 }
 
 /**
@@ -618,32 +329,18 @@ static char* wgsl_where_kernel(void) {
  * @return (char*)
  */
 static char* wgsl_gather_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> input : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read> indices : array<f32>;\n"
-                 "@group(0) @binding(2) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct GatherParams {\n"
-                 "    n : u32,\n"
-                 "    C : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(3) var<uniform> params : GatherParams;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    if (idx >= params.n) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "    result[idx] = input[idx * params.C + u32(indices[idx])];\n"
-                 "}\n");
-
-    return buf;
+    return wgsl_format("@group(0) @binding(0) var<storage, read> input : array<f32>;\n"
+                       "@group(0) @binding(1) var<storage, read> indices : array<f32>;\n"
+                       "@group(0) @binding(2) var<storage, read_write> result : array<f32>;\n"
+                       "\n"
+                       "struct GatherParams {\n"
+                       "    n : u32,\n"
+                       "    C : u32,\n"
+                       "};\n"
+                       "@group(0) @binding(3) var<uniform> params : GatherParams;\n"
+                       "\n" WGSL_ELEMENT_MAIN
+                       "    result[idx] = input[idx * params.C + u32(indices[idx])];\n"
+                       "}\n");
 }
 
 /**
@@ -683,58 +380,48 @@ static char* wgsl_reduce_kernel(UOpType type) {
         return NULL;
     }
 
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read_write> result : array<atomic<u32>>;\n"
-                 "\n"
-                 "struct Params {\n"
-                 "    n : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(2) var<uniform> params : Params;\n"
-                 "\n"
-                 "var<workgroup> partial : array<f32, 256>;\n"
-                 "\n" WGSL_ISNAN_FN "fn combine(acc : f32, v : f32) -> f32 {\n"
-                 "    return %s;\n"
-                 "}\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>,\n"
-                 "        @builtin(local_invocation_index) lid : u32) {\n"
-                 "    var v : f32 = %s;\n"
-                 "    if (gid.x < params.n) {\n"
-                 "        v = a[gid.x];\n"
-                 "    }\n"
-                 "    partial[lid] = v;\n"
-                 "    workgroupBarrier();\n"
-                 "    for (var s = 128u; s > 0u; s = s >> 1u) {\n"
-                 "        if (lid < s) {\n"
-                 "            partial[lid] = combine(partial[lid], partial[lid + s]);\n"
-                 "        }\n"
-                 "        workgroupBarrier();\n"
-                 "    }\n"
-                 "    if (lid == 0u) {\n"
-                 "        let part = %s;\n"
-                 "        var old = atomicLoad(&result[0]);\n"
-                 "        loop {\n"
-                 "            let next = bitcast<u32>(combine(bitcast<f32>(old), part));\n"
-                 "            if (next == old) {\n"
-                 "                break;\n"
-                 "            }\n"
-                 "            let r = atomicCompareExchangeWeak(&result[0], old, next);\n"
-                 "            if (r.exchanged) {\n"
-                 "                break;\n"
-                 "            }\n"
-                 "            old = r.old_value;\n"
-                 "        }\n"
-                 "    }\n"
-                 "}\n",
-                 combine, ident, partial);
-    return buf;
+    return wgsl_format(
+        "@group(0) @binding(0) var<storage, read> a : array<f32>;\n"
+        "@group(0) @binding(1) var<storage, read_write> result : array<atomic<u32>>;\n"
+        "\n" WGSL_PARAMS_N "@group(0) @binding(2) var<uniform> params : Params;\n"
+        "\n"
+        "var<workgroup> partial : array<f32, 256>;\n"
+        "\n" WGSL_ISNAN_FN "fn combine(acc : f32, v : f32) -> f32 {\n"
+        "    return %s;\n"
+        "}\n"
+        "\n"
+        "@compute @workgroup_size(256)\n"
+        "fn main(@builtin(global_invocation_id) gid : vec3<u32>,\n"
+        "        @builtin(local_invocation_index) lid : u32) {\n"
+        "    var v : f32 = %s;\n"
+        "    if (gid.x < params.n) {\n"
+        "        v = a[gid.x];\n"
+        "    }\n"
+        "    partial[lid] = v;\n"
+        "    workgroupBarrier();\n"
+        "    for (var s = 128u; s > 0u; s = s >> 1u) {\n"
+        "        if (lid < s) {\n"
+        "            partial[lid] = combine(partial[lid], partial[lid + s]);\n"
+        "        }\n"
+        "        workgroupBarrier();\n"
+        "    }\n"
+        "    if (lid == 0u) {\n"
+        "        let part = %s;\n"
+        "        var old = atomicLoad(&result[0]);\n"
+        "        loop {\n"
+        "            let next = bitcast<u32>(combine(bitcast<f32>(old), part));\n"
+        "            if (next == old) {\n"
+        "                break;\n"
+        "            }\n"
+        "            let r = atomicCompareExchangeWeak(&result[0], old, next);\n"
+        "            if (r.exchanged) {\n"
+        "                break;\n"
+        "            }\n"
+        "            old = r.old_value;\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        combine, ident, partial);
 }
 
 /**
@@ -742,68 +429,60 @@ static char* wgsl_reduce_kernel(UOpType type) {
  * @return (char*)
  */
 static char* wgsl_matmul_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> A : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read> B : array<f32>;\n"
-                 "@group(0) @binding(2) var<storage, read_write> C : array<f32>;\n"
-                 "\n"
-                 "struct MatParams {\n"
-                 "    M : u32,\n"
-                 "    N : u32,\n"
-                 "    K : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(3) var<uniform> params : MatParams;\n"
-                 "\n"
-                 "var<workgroup> As : array<array<f32, 16>, 16>;\n"
-                 "var<workgroup> Bs : array<array<f32, 16>, 16>;\n"
-                 "\n"
-                 "@compute @workgroup_size(16, 16)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>,\n"
-                 "        @builtin(local_invocation_id) lid : vec3<u32>) {\n"
-                 "    let row = gid.y;\n"
-                 "    let col = gid.x;\n"
-                 "    let lr  = lid.y;\n"
-                 "    let lc  = lid.x;\n"
-                 "\n"
-                 "    var acc : f32 = 0.0;\n"
-                 "    let num_tiles = (params.K + 15u) / 16u;\n"
-                 "\n"
-                 "    for (var t : u32 = 0u; t < num_tiles; t = t + 1u) {\n"
-                 "        let a_col = t * 16u + lc;\n"
-                 "        let b_row = t * 16u + lr;\n"
-                 "\n"
-                 "        if (row < params.M && a_col < params.K) {\n"
-                 "            As[lr][lc] = A[row * params.K + a_col];\n"
-                 "        } else {\n"
-                 "            As[lr][lc] = 0.0;\n"
-                 "        }\n"
-                 "\n"
-                 "        if (b_row < params.K && col < params.N) {\n"
-                 "            Bs[lr][lc] = B[b_row * params.N + col];\n"
-                 "        } else {\n"
-                 "            Bs[lr][lc] = 0.0;\n"
-                 "        }\n"
-                 "\n"
-                 "        workgroupBarrier();\n"
-                 "\n"
-                 "        for (var k : u32 = 0u; k < 16u; k = k + 1u) {\n"
-                 "            acc = acc + As[lr][k] * Bs[k][lc];\n"
-                 "        }\n"
-                 "\n"
-                 "        workgroupBarrier();\n"
-                 "    }\n"
-                 "\n"
-                 "    if (row < params.M && col < params.N) {\n"
-                 "        C[row * params.N + col] = acc;\n"
-                 "    }\n"
-                 "}\n");
-
-    return buf;
+    return wgsl_format("@group(0) @binding(0) var<storage, read> A : array<f32>;\n"
+                       "@group(0) @binding(1) var<storage, read> B : array<f32>;\n"
+                       "@group(0) @binding(2) var<storage, read_write> C : array<f32>;\n"
+                       "\n"
+                       "struct MatParams {\n"
+                       "    M : u32,\n"
+                       "    N : u32,\n"
+                       "    K : u32,\n"
+                       "};\n"
+                       "@group(0) @binding(3) var<uniform> params : MatParams;\n"
+                       "\n"
+                       "var<workgroup> As : array<array<f32, 16>, 16>;\n"
+                       "var<workgroup> Bs : array<array<f32, 16>, 16>;\n"
+                       "\n"
+                       "@compute @workgroup_size(16, 16)\n"
+                       "fn main(@builtin(global_invocation_id) gid : vec3<u32>,\n"
+                       "        @builtin(local_invocation_id) lid : vec3<u32>) {\n"
+                       "    let row = gid.y;\n"
+                       "    let col = gid.x;\n"
+                       "    let lr  = lid.y;\n"
+                       "    let lc  = lid.x;\n"
+                       "\n"
+                       "    var acc : f32 = 0.0;\n"
+                       "    let num_tiles = (params.K + 15u) / 16u;\n"
+                       "\n"
+                       "    for (var t : u32 = 0u; t < num_tiles; t = t + 1u) {\n"
+                       "        let a_col = t * 16u + lc;\n"
+                       "        let b_row = t * 16u + lr;\n"
+                       "\n"
+                       "        if (row < params.M && a_col < params.K) {\n"
+                       "            As[lr][lc] = A[row * params.K + a_col];\n"
+                       "        } else {\n"
+                       "            As[lr][lc] = 0.0;\n"
+                       "        }\n"
+                       "\n"
+                       "        if (b_row < params.K && col < params.N) {\n"
+                       "            Bs[lr][lc] = B[b_row * params.N + col];\n"
+                       "        } else {\n"
+                       "            Bs[lr][lc] = 0.0;\n"
+                       "        }\n"
+                       "\n"
+                       "        workgroupBarrier();\n"
+                       "\n"
+                       "        for (var k : u32 = 0u; k < 16u; k = k + 1u) {\n"
+                       "            acc = acc + As[lr][k] * Bs[k][lc];\n"
+                       "        }\n"
+                       "\n"
+                       "        workgroupBarrier();\n"
+                       "    }\n"
+                       "\n"
+                       "    if (row < params.M && col < params.N) {\n"
+                       "        C[row * params.N + col] = acc;\n"
+                       "    }\n"
+                       "}\n");
 }
 
 /**
@@ -811,69 +490,62 @@ static char* wgsl_matmul_kernel(void) {
  * @return (char*)
  */
 static char* wgsl_conv2d_kernel(void) {
-    size_t cap, len;
-    char* buf = wgsl_buf_new(&cap, &len);
-    if (!buf)
-        return NULL;
-
-    wgsl_appendf(&buf, &cap, &len,
-                 "@group(0) @binding(0) var<storage, read> input   : array<f32>;\n"
-                 "@group(0) @binding(1) var<storage, read> weight  : array<f32>;\n"
-                 "@group(0) @binding(2) var<storage, read_write> result : array<f32>;\n"
-                 "\n"
-                 "struct ConvParams {\n"
-                 "    N      : u32,\n"
-                 "    Cin    : u32,\n"
-                 "    Cout   : u32,\n"
-                 "    H      : u32,\n"
-                 "    W      : u32,\n"
-                 "    KH     : u32,\n"
-                 "    KW     : u32,\n"
-                 "    stride : u32,\n"
-                 "    pad    : u32,\n"
-                 "    OH     : u32,\n"
-                 "    OW     : u32,\n"
-                 "};\n"
-                 "@group(0) @binding(3) var<uniform> params : ConvParams;\n"
-                 "\n"
-                 "@compute @workgroup_size(256)\n"
-                 "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
-                 "    let idx = gid.x;\n"
-                 "    let total = params.N * params.Cout * params.OH * params.OW;\n"
-                 "    if (idx >= total) {\n"
-                 "        return;\n"
-                 "    }\n"
-                 "\n"
-                 "    let ow = idx %% params.OW;\n"
-                 "    let tmp1 = idx / params.OW;\n"
-                 "    let oh = tmp1 %% params.OH;\n"
-                 "    let tmp2 = tmp1 / params.OH;\n"
-                 "    let co = tmp2 %% params.Cout;\n"
-                 "    let n  = tmp2 / params.Cout;\n"
-                 "\n"
-                 "    var acc : f32 = 0.0;\n"
-                 "    for (var ci : u32 = 0u; ci < params.Cin; ci = ci + 1u) {\n"
-                 "        for (var kh : u32 = 0u; kh < params.KH; kh = kh + 1u) {\n"
-                 "            for (var kw : u32 = 0u; kw < params.KW; kw = kw + 1u) {\n"
-                 "                let ih_s = i32(oh * params.stride + kh) - i32(params.pad);\n"
-                 "                let iw_s = i32(ow * params.stride + kw) - i32(params.pad);\n"
-                 "                if (ih_s >= 0 && ih_s < i32(params.H) && iw_s >= 0 && iw_s < "
-                 "i32(params.W)) {\n"
-                 "                    let ih = u32(ih_s);\n"
-                 "                    let iw = u32(iw_s);\n"
-                 "                    let in_idx  = ((n * params.Cin + ci) * params.H + ih) * "
-                 "params.W + iw;\n"
-                 "                    let w_idx   = ((co * params.Cin + ci) * params.KH + kh) * "
-                 "params.KW + kw;\n"
-                 "                    acc = acc + input[in_idx] * weight[w_idx];\n"
-                 "                }\n"
-                 "            }\n"
-                 "        }\n"
-                 "    }\n"
-                 "    result[idx] = acc;\n"
-                 "}\n");
-
-    return buf;
+    return wgsl_format(
+        "@group(0) @binding(0) var<storage, read> input   : array<f32>;\n"
+        "@group(0) @binding(1) var<storage, read> weight  : array<f32>;\n"
+        "@group(0) @binding(2) var<storage, read_write> result : array<f32>;\n"
+        "\n"
+        "struct ConvParams {\n"
+        "    N      : u32,\n"
+        "    Cin    : u32,\n"
+        "    Cout   : u32,\n"
+        "    H      : u32,\n"
+        "    W      : u32,\n"
+        "    KH     : u32,\n"
+        "    KW     : u32,\n"
+        "    stride : u32,\n"
+        "    pad    : u32,\n"
+        "    OH     : u32,\n"
+        "    OW     : u32,\n"
+        "};\n"
+        "@group(0) @binding(3) var<uniform> params : ConvParams;\n"
+        "\n"
+        "@compute @workgroup_size(256)\n"
+        "fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
+        "    let idx = gid.x;\n"
+        "    let total = params.N * params.Cout * params.OH * params.OW;\n"
+        "    if (idx >= total) {\n"
+        "        return;\n"
+        "    }\n"
+        "\n"
+        "    let ow = idx %% params.OW;\n"
+        "    let tmp1 = idx / params.OW;\n"
+        "    let oh = tmp1 %% params.OH;\n"
+        "    let tmp2 = tmp1 / params.OH;\n"
+        "    let co = tmp2 %% params.Cout;\n"
+        "    let n  = tmp2 / params.Cout;\n"
+        "\n"
+        "    var acc : f32 = 0.0;\n"
+        "    for (var ci : u32 = 0u; ci < params.Cin; ci = ci + 1u) {\n"
+        "        for (var kh : u32 = 0u; kh < params.KH; kh = kh + 1u) {\n"
+        "            for (var kw : u32 = 0u; kw < params.KW; kw = kw + 1u) {\n"
+        "                let ih_s = i32(oh * params.stride + kh) - i32(params.pad);\n"
+        "                let iw_s = i32(ow * params.stride + kw) - i32(params.pad);\n"
+        "                if (ih_s >= 0 && ih_s < i32(params.H) && iw_s >= 0 && iw_s < "
+        "i32(params.W)) {\n"
+        "                    let ih = u32(ih_s);\n"
+        "                    let iw = u32(iw_s);\n"
+        "                    let in_idx  = ((n * params.Cin + ci) * params.H + ih) * "
+        "params.W + iw;\n"
+        "                    let w_idx   = ((co * params.Cin + ci) * params.KH + kh) * "
+        "params.KW + kw;\n"
+        "                    acc = acc + input[in_idx] * weight[w_idx];\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    result[idx] = acc;\n"
+        "}\n");
 }
 
 /**
@@ -929,42 +601,36 @@ char* cml_wgsl_generate(struct IRNode* node) {
     case UOP_RECIP:
     case UOP_FLOOR:
     case UOP_CEIL:
-        return wgsl_unary_kernel(type);
+    case UOP_SIGMOID:
+    case UOP_TANH:
+    case UOP_SELU:
+    case UOP_SILU:
+    case UOP_MISH:
+    case UOP_HARDSWISH:
+        return wgsl_unary_kernel(type, 0.0f);
+    case UOP_ELU: {
+        const ClampParams* cp = (const ClampParams*)node->params;
+        return wgsl_unary_kernel(type, cp ? cp->min_val : 1.0f);
+    }
+    case UOP_SUM:
+    case UOP_MEAN:
+    case UOP_PROD:
+    case UOP_MAX_REDUCE:
+    case UOP_MIN_REDUCE:
+        return wgsl_reduce_kernel(type);
+    case UOP_MATMUL:
+        return wgsl_matmul_kernel();
+    case UOP_CONV2D:
+        return wgsl_conv2d_kernel();
+    case UOP_FILL:
+        return wgsl_fill_kernel();
+    case UOP_WHERE:
+        return wgsl_where_kernel();
+    case UOP_GATHER:
+        return wgsl_gather_kernel();
     default:
         break;
     }
-
-    if (type == UOP_SIGMOID)
-        return wgsl_sigmoid_kernel();
-    if (type == UOP_TANH)
-        return wgsl_tanh_kernel();
-    if (type == UOP_ELU) {
-        const ClampParams* cp = (const ClampParams*)node->params;
-        return wgsl_elu_kernel(cp ? cp->min_val : 1.0f);
-    }
-    if (type == UOP_SELU)
-        return wgsl_selu_kernel();
-    if (type == UOP_SILU)
-        return wgsl_silu_kernel();
-    if (type == UOP_MISH)
-        return wgsl_mish_kernel();
-    if (type == UOP_HARDSWISH)
-        return wgsl_hardswish_kernel();
-
-    if (type == UOP_SUM || type == UOP_MEAN || type == UOP_PROD || type == UOP_MAX_REDUCE ||
-        type == UOP_MIN_REDUCE)
-        return wgsl_reduce_kernel(type);
-
-    if (type == UOP_MATMUL)
-        return wgsl_matmul_kernel();
-    if (type == UOP_CONV2D)
-        return wgsl_conv2d_kernel();
-    if (type == UOP_FILL)
-        return wgsl_fill_kernel();
-    if (type == UOP_WHERE)
-        return wgsl_where_kernel();
-    if (type == UOP_GATHER)
-        return wgsl_gather_kernel();
 
     LOG_WARNING("wgsl_codegen: Unsupported UOp type %d", (int)type);
     return NULL;

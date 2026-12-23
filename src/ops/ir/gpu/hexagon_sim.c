@@ -38,6 +38,30 @@
 #define CMP_LT 0x2
 #define CMP_NE 0x3
 
+#define HVX_LANEWISE(op)                                                                           \
+    do {                                                                                           \
+        uint8_t* dst = (uint8_t*)sim->hvx_regs[vd];                                                \
+        uint8_t* s1  = (uint8_t*)sim->hvx_regs[vs];                                                \
+        uint8_t* s2  = (uint8_t*)sim->hvx_regs[vt];                                                \
+        for (int i = 0; i < HVX_VECTOR_SIZE; i += elem_size) {                                     \
+            if (elem_size == 1) {                                                                  \
+                dst[i] = s1[i] op s2[i];                                                           \
+            } else if (elem_size == 2) {                                                           \
+                int16_t a, b;                                                                      \
+                memcpy(&a, s1 + i, 2);                                                             \
+                memcpy(&b, s2 + i, 2);                                                             \
+                int16_t r = a op b;                                                                \
+                memcpy(dst + i, &r, 2);                                                            \
+            } else {                                                                               \
+                uint32_t a, b;                                                                     \
+                memcpy(&a, s1 + i, 4);                                                             \
+                memcpy(&b, s2 + i, 4);                                                             \
+                uint32_t r = a op b;                                                               \
+                memcpy(dst + i, &r, 4);                                                            \
+            }                                                                                      \
+        }                                                                                          \
+    } while (0)
+
 /**
  * Extract the 4-bit opcode class field.
  * @param insn (uint32_t)
@@ -328,29 +352,9 @@ int cml_hexagon_sim_step(CMLHexagonSim* sim) {
         case HVX_VMPY:
             cml_hexagon_sim_hvx_vmpy(sim, (int)vd, (int)vs, (int)vt, elem_size);
             break;
-        case HVX_VSUB: {
-            uint8_t* dst = (uint8_t*)sim->hvx_regs[vd];
-            uint8_t* s1  = (uint8_t*)sim->hvx_regs[vs];
-            uint8_t* s2  = (uint8_t*)sim->hvx_regs[vt];
-            for (int i = 0; i < HVX_VECTOR_SIZE; i += elem_size) {
-                if (elem_size == 1) {
-                    dst[i] = s1[i] - s2[i];
-                } else if (elem_size == 2) {
-                    int16_t a, b;
-                    memcpy(&a, s1 + i, 2);
-                    memcpy(&b, s2 + i, 2);
-                    int16_t r = a - b;
-                    memcpy(dst + i, &r, 2);
-                } else {
-                    uint32_t a, b;
-                    memcpy(&a, s1 + i, 4);
-                    memcpy(&b, s2 + i, 4);
-                    uint32_t r = a - b;
-                    memcpy(dst + i, &r, 4);
-                }
-            }
+        case HVX_VSUB:
+            HVX_LANEWISE(-);
             break;
-        }
         default:
             LOG_WARNING("Hexagon sim: unknown HVX op %d", hvx_op);
             break;
@@ -457,28 +461,7 @@ int cml_hexagon_sim_hvx_vadd(CMLHexagonSim* sim, int vd, int vs, int vt, int ele
     if (elem_size != 1 && elem_size != 2 && elem_size != 4)
         return -1;
 
-    uint8_t* dst = (uint8_t*)sim->hvx_regs[vd];
-    uint8_t* s1  = (uint8_t*)sim->hvx_regs[vs];
-    uint8_t* s2  = (uint8_t*)sim->hvx_regs[vt];
-
-    for (int i = 0; i < HVX_VECTOR_SIZE; i += elem_size) {
-        if (elem_size == 1) {
-            dst[i] = s1[i] + s2[i];
-        } else if (elem_size == 2) {
-            int16_t a, b;
-            memcpy(&a, s1 + i, 2);
-            memcpy(&b, s2 + i, 2);
-            int16_t r = a + b;
-            memcpy(dst + i, &r, 2);
-        } else {
-            uint32_t a, b;
-            memcpy(&a, s1 + i, 4);
-            memcpy(&b, s2 + i, 4);
-            uint32_t r = a + b;
-            memcpy(dst + i, &r, 4);
-        }
-    }
-
+    HVX_LANEWISE(+);
     return 0;
 }
 
@@ -497,28 +480,7 @@ int cml_hexagon_sim_hvx_vmpy(CMLHexagonSim* sim, int vd, int vs, int vt, int ele
     if (elem_size != 1 && elem_size != 2 && elem_size != 4)
         return -1;
 
-    uint8_t* dst = (uint8_t*)sim->hvx_regs[vd];
-    uint8_t* s1  = (uint8_t*)sim->hvx_regs[vs];
-    uint8_t* s2  = (uint8_t*)sim->hvx_regs[vt];
-
-    for (int i = 0; i < HVX_VECTOR_SIZE; i += elem_size) {
-        if (elem_size == 1) {
-            dst[i] = s1[i] * s2[i];
-        } else if (elem_size == 2) {
-            int16_t a, b;
-            memcpy(&a, s1 + i, 2);
-            memcpy(&b, s2 + i, 2);
-            int16_t r = a * b;
-            memcpy(dst + i, &r, 2);
-        } else {
-            uint32_t a, b;
-            memcpy(&a, s1 + i, 4);
-            memcpy(&b, s2 + i, 4);
-            uint32_t r = a * b;
-            memcpy(dst + i, &r, 4);
-        }
-    }
-
+    HVX_LANEWISE(*);
     return 0;
 }
 
