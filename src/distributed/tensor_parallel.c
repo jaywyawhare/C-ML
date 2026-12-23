@@ -57,40 +57,82 @@ Tensor* cml_tp_shard_weight(Tensor* weight, int dim, int tp_size, int tp_rank) {
     TensorConfig cfg = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
+    int shard_shape[2] = {dim == 0 ? rows / tp_size : rows, dim == 0 ? cols : cols / tp_size};
+    int shard_cols     = shard_shape[1];
+    size_t shard_elems = (size_t)shard_shape[0] * shard_cols;
+    float* shard_data  = (float*)cml_malloc(shard_elems * sizeof(float));
+    if (!shard_data) {
+        LOG_ERROR("cml_tp_shard_weight: allocation failed");
+        return NULL;
+    }
     if (dim == 0) {
-        int shard_rows     = rows / tp_size;
-        int shard_shape[2] = {shard_rows, cols};
-        size_t shard_elems = (size_t)shard_rows * cols;
-        float* shard_data  = (float*)cml_malloc(shard_elems * sizeof(float));
-        if (!shard_data) {
-            LOG_ERROR("cml_tp_shard_weight: allocation failed");
-            return NULL;
-        }
-        size_t offset = (size_t)tp_rank * shard_rows * cols;
-        memcpy(shard_data, src + offset, shard_elems * sizeof(float));
-
-        Tensor* shard = tensor_from_data(shard_data, shard_shape, 2, &cfg);
-        cml_free(shard_data);
-        return shard;
+        memcpy(shard_data, src + (size_t)tp_rank * shard_elems, shard_elems * sizeof(float));
     } else {
-        int shard_cols     = cols / tp_size;
-        int shard_shape[2] = {rows, shard_cols};
-        size_t shard_elems = (size_t)rows * shard_cols;
-        float* shard_data  = (float*)cml_malloc(shard_elems * sizeof(float));
-        if (!shard_data) {
-            LOG_ERROR("cml_tp_shard_weight: allocation failed");
-            return NULL;
-        }
         int col_start = tp_rank * shard_cols;
-        for (int r = 0; r < rows; r++) {
+        for (int r = 0; r < rows; r++)
             memcpy(shard_data + (size_t)r * shard_cols, src + (size_t)r * cols + col_start,
                    (size_t)shard_cols * sizeof(float));
-        }
-
-        Tensor* shard = tensor_from_data(shard_data, shard_shape, 2, &cfg);
-        cml_free(shard_data);
-        return shard;
     }
+
+    Tensor* shard = tensor_from_data(shard_data, shard_shape, 2, &cfg);
+    cml_free(shard_data);
+    return shard;
+}
+
+/**
+ * Return true when a parallel layer's weight is 2-D and its rank is valid, else log and refuse.
+ * @param who (const char*) - calling function, for the log
+ * @param full_weight (Tensor*)
+ * @param tp_size (int)
+ * @param tp_rank (int)
+ * @return (bool)
+ */
+static bool tp_check_args(const char* who, Tensor* full_weight, int tp_size, int tp_rank) {
+    if (!full_weight) {
+        LOG_ERROR("%s: full_weight is NULL", who);
+        return false;
+    }
+    if (full_weight->ndim != 2) {
+        LOG_ERROR("%s: expected 2-D weight, got ndim=%d", who, full_weight->ndim);
+        return false;
+    }
+    if (tp_size <= 0 || tp_rank < 0 || tp_rank >= tp_size) {
+        LOG_ERROR("%s: invalid tp_size=%d or tp_rank=%d", who, tp_size, tp_rank);
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Copy n elements of a float32 bias from offset into a new CPU tensor; NULL on failure.
+ * @param who (const char*) - calling function, for the log
+ * @param full_bias (Tensor*)
+ * @param offset (size_t)
+ * @param n (int)
+ * @return (Tensor*)
+ */
+static Tensor* tp_slice_bias(const char* who, Tensor* full_bias, size_t offset, int n) {
+    tensor_ensure_executed(full_bias);
+    const float* src = (const float*)tensor_data_ptr(full_bias);
+    if (!src) {
+        LOG_ERROR("%s: failed to get bias data", who);
+        return NULL;
+    }
+    float* data = (float*)cml_malloc((size_t)n * sizeof(float));
+    if (!data) {
+        LOG_ERROR("%s: bias allocation failed", who);
+        return NULL;
+    }
+    memcpy(data, src + offset, (size_t)n * sizeof(float));
+
+    int shape[1]     = {n};
+    TensorConfig cfg = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* bias = tensor_from_data(data, shape, 1, &cfg);
+    cml_free(data);
+    if (!bias)
+        LOG_ERROR("%s: failed to create bias tensor", who);
+    return bias;
 }
 
 /**
@@ -103,19 +145,8 @@ Tensor* cml_tp_shard_weight(Tensor* weight, int dim, int tp_size, int tp_rank) {
  */
 CMLColumnParallelLinear* cml_column_parallel_create(Tensor* full_weight, Tensor* full_bias,
                                                     int tp_size, int tp_rank) {
-    if (!full_weight) {
-        LOG_ERROR("cml_column_parallel_create: full_weight is NULL");
+    if (!tp_check_args("cml_column_parallel_create", full_weight, tp_size, tp_rank))
         return NULL;
-    }
-    if (full_weight->ndim != 2) {
-        LOG_ERROR("cml_column_parallel_create: expected 2-D weight, got ndim=%d",
-                  full_weight->ndim);
-        return NULL;
-    }
-    if (tp_size <= 0 || tp_rank < 0 || tp_rank >= tp_size) {
-        LOG_ERROR("cml_column_parallel_create: invalid tp_size=%d or tp_rank=%d", tp_size, tp_rank);
-        return NULL;
-    }
 
     int out_features = full_weight->shape[0];
     int in_features  = full_weight->shape[1];
@@ -152,39 +183,13 @@ CMLColumnParallelLinear* cml_column_parallel_create(Tensor* full_weight, Tensor*
         return NULL;
     }
     if (full_bias) {
-        tensor_ensure_executed(full_bias);
-        const float* bias_src = (const float*)tensor_data_ptr(full_bias);
-        if (!bias_src) {
-            LOG_ERROR("cml_column_parallel_create: failed to get bias data");
-            tensor_free(cp->weight);
-            cml_free(cp);
-            return NULL;
-        }
-
-        int shard_out     = out_features / tp_size;
-        int bias_shape[1] = {shard_out};
-        float* bias_data  = (float*)cml_malloc((size_t)shard_out * sizeof(float));
-        if (!bias_data) {
-            LOG_ERROR("cml_column_parallel_create: bias allocation failed");
-            tensor_free(cp->weight);
-            cml_free(cp);
-            return NULL;
-        }
-        memcpy(bias_data, bias_src + (size_t)tp_rank * shard_out,
-               (size_t)shard_out * sizeof(float));
-
-        TensorConfig cfg = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        cp->bias = tensor_from_data(bias_data, bias_shape, 1, &cfg);
-        cml_free(bias_data);
+        int shard_out = out_features / tp_size;
+        cp->bias      = tp_slice_bias("cml_column_parallel_create", full_bias,
+                                      (size_t)tp_rank * shard_out, shard_out);
         if (!cp->bias) {
-            LOG_ERROR("cml_column_parallel_create: failed to create bias tensor");
-            tensor_free(cp->weight);
-            cml_free(cp);
+            cml_column_parallel_free(cp);
             return NULL;
         }
-    } else {
-        cp->bias = NULL;
     }
 
     LOG_DEBUG("Column-parallel created: rank %d/%d, local weight [%d, %d]", tp_rank, tp_size,
@@ -254,18 +259,8 @@ Tensor* cml_column_parallel_forward(CMLColumnParallelLinear* cp, Tensor* input) 
  */
 CMLRowParallelLinear* cml_row_parallel_create(Tensor* full_weight, Tensor* full_bias, int tp_size,
                                               int tp_rank) {
-    if (!full_weight) {
-        LOG_ERROR("cml_row_parallel_create: full_weight is NULL");
+    if (!tp_check_args("cml_row_parallel_create", full_weight, tp_size, tp_rank))
         return NULL;
-    }
-    if (full_weight->ndim != 2) {
-        LOG_ERROR("cml_row_parallel_create: expected 2-D weight, got ndim=%d", full_weight->ndim);
-        return NULL;
-    }
-    if (tp_size <= 0 || tp_rank < 0 || tp_rank >= tp_size) {
-        LOG_ERROR("cml_row_parallel_create: invalid tp_size=%d or tp_rank=%d", tp_size, tp_rank);
-        return NULL;
-    }
 
     int out_features = full_weight->shape[0];
     int in_features  = full_weight->shape[1];
@@ -302,37 +297,11 @@ CMLRowParallelLinear* cml_row_parallel_create(Tensor* full_weight, Tensor* full_
         return NULL;
     }
     if (full_bias && tp_rank == 0) {
-        tensor_ensure_executed(full_bias);
-        const float* bias_src = (const float*)tensor_data_ptr(full_bias);
-        if (!bias_src) {
-            LOG_ERROR("cml_row_parallel_create: failed to get bias data");
-            tensor_free(rp->weight);
-            cml_free(rp);
-            return NULL;
-        }
-
-        int bias_shape[1] = {out_features};
-        float* bias_data  = (float*)cml_malloc((size_t)out_features * sizeof(float));
-        if (!bias_data) {
-            LOG_ERROR("cml_row_parallel_create: bias allocation failed");
-            tensor_free(rp->weight);
-            cml_free(rp);
-            return NULL;
-        }
-        memcpy(bias_data, bias_src, (size_t)out_features * sizeof(float));
-
-        TensorConfig cfg = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        rp->bias = tensor_from_data(bias_data, bias_shape, 1, &cfg);
-        cml_free(bias_data);
+        rp->bias = tp_slice_bias("cml_row_parallel_create", full_bias, 0, out_features);
         if (!rp->bias) {
-            LOG_ERROR("cml_row_parallel_create: failed to create bias tensor");
-            tensor_free(rp->weight);
-            cml_free(rp);
+            cml_row_parallel_free(rp);
             return NULL;
         }
-    } else {
-        rp->bias = NULL;
     }
 
     LOG_DEBUG("Row-parallel created: rank %d/%d, local weight [%d, %d]", tp_rank, tp_size,

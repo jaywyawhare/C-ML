@@ -259,6 +259,51 @@ static Tensor* slice_batch_dim(Tensor* input, int start, int end) {
 }
 
 /**
+ * Free every tensor of a heap array, NULL entries allowed, then the array itself.
+ * @param tensors (Tensor**)
+ * @param count (int)
+ * @return (void)
+ */
+static void free_tensors(Tensor** tensors, int count) {
+    if (!tensors)
+        return;
+    for (int i = 0; i < count; i++)
+        tensor_free(tensors[i]);
+    cml_free(tensors);
+}
+
+/**
+ * Split a batch into num_mb slices, the last taking the remainder; NULL on failure.
+ * @param t (Tensor*)
+ * @param num_mb (int)
+ * @param pass (const char*) - "forward" or "backward", for the log
+ * @param what (const char*) - what is being sliced, for the log
+ * @return (Tensor**)
+ */
+static Tensor** split_micro_batches(Tensor* t, int num_mb, const char* pass, const char* what) {
+    int batch_size = t->shape[0];
+    int mb_size    = batch_size / num_mb;
+    if (mb_size < 1)
+        mb_size = 1;
+
+    Tensor** slices = cml_malloc(num_mb * sizeof(Tensor*));
+    if (!slices)
+        return NULL;
+
+    for (int mb = 0; mb < num_mb; mb++) {
+        int start  = mb * mb_size;
+        int end    = (mb == num_mb - 1) ? batch_size : start + mb_size;
+        slices[mb] = slice_batch_dim(t, start, end);
+        if (!slices[mb]) {
+            LOG_ERROR("Pipeline %s: failed to slice %s for micro-batch %d", pass, what, mb);
+            free_tensors(slices, mb);
+            return NULL;
+        }
+    }
+    return slices;
+}
+
+/**
  * Concatenate float32 tensors along dim 0 into a new tensor; NULL on error.
  * @param tensors (Tensor**)
  * @param count (int)
@@ -349,34 +394,15 @@ Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input) {
         }
     }
 
-    int mb_size = batch_size / num_mb;
-    if (mb_size < 1)
-        mb_size = 1;
-
-    Tensor** input_slices = cml_malloc(num_mb * sizeof(Tensor*));
+    Tensor** input_slices = split_micro_batches(input, num_mb, "forward", "input");
     if (!input_slices)
         return NULL;
-
-    for (int mb = 0; mb < num_mb; mb++) {
-        int start        = mb * mb_size;
-        int end          = (mb == num_mb - 1) ? batch_size : start + mb_size;
-        input_slices[mb] = slice_batch_dim(input, start, end);
-        if (!input_slices[mb]) {
-            LOG_ERROR("Pipeline forward: failed to slice input for micro-batch %d", mb);
-            for (int j = 0; j < mb; j++)
-                tensor_free(input_slices[j]);
-            cml_free(input_slices);
-            return NULL;
-        }
-    }
 
     int num_units = 0;
     PipeUnit* sched =
         cml_pipeline_build_schedule(num_stages, num_mb, pipeline->config.interleaved, &num_units);
     if (!sched) {
-        for (int j = 0; j < num_mb; j++)
-            tensor_free(input_slices[j]);
-        cml_free(input_slices);
+        free_tensors(input_slices, num_mb);
         return NULL;
     }
 
@@ -406,9 +432,7 @@ Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input) {
     }
     cml_free(sched);
 
-    for (int mb = 0; mb < num_mb; mb++)
-        tensor_free(input_slices[mb]);
-    cml_free(input_slices);
+    free_tensors(input_slices, num_mb);
 
     Tensor* final_output = concat_batch_dim(pipeline->micro_batch_outputs[num_stages - 1], num_mb);
 
@@ -420,9 +444,7 @@ Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input) {
 
 fwd_fail:
     cml_free(sched);
-    for (int j = 0; j < num_mb; j++)
-        tensor_free(input_slices[j]);
-    cml_free(input_slices);
+    free_tensors(input_slices, num_mb);
     return NULL;
 }
 
@@ -446,34 +468,15 @@ int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output) {
         return -1;
     }
 
-    int mb_size = batch_size / num_mb;
-    if (mb_size < 1)
-        mb_size = 1;
-
-    Tensor** grad_slices = cml_malloc(num_mb * sizeof(Tensor*));
+    Tensor** grad_slices = split_micro_batches(grad_output, num_mb, "backward", "grad");
     if (!grad_slices)
         return -1;
-
-    for (int mb = 0; mb < num_mb; mb++) {
-        int start       = mb * mb_size;
-        int end         = (mb == num_mb - 1) ? batch_size : start + mb_size;
-        grad_slices[mb] = slice_batch_dim(grad_output, start, end);
-        if (!grad_slices[mb]) {
-            LOG_ERROR("Pipeline backward: failed to slice grad for micro-batch %d", mb);
-            for (int j = 0; j < mb; j++)
-                tensor_free(grad_slices[j]);
-            cml_free(grad_slices);
-            return -1;
-        }
-    }
 
     bool interleaved = pipeline->config.interleaved;
     int num_units    = 0;
     PipeUnit* sched  = cml_pipeline_build_schedule(num_stages, num_mb, interleaved, &num_units);
     if (!sched) {
-        for (int mb = 0; mb < num_mb; mb++)
-            tensor_free(grad_slices[mb]);
-        cml_free(grad_slices);
+        free_tensors(grad_slices, num_mb);
         return -1;
     }
 
@@ -505,9 +508,7 @@ int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output) {
     }
     cml_free(sched);
 
-    for (int mb = 0; mb < num_mb; mb++)
-        tensor_free(grad_slices[mb]);
-    cml_free(grad_slices);
+    free_tensors(grad_slices, num_mb);
 
     LOG_DEBUG("Pipeline backward completed: %d stages, %d micro-batches", num_stages, num_mb);
     return 0;
@@ -515,6 +516,26 @@ int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output) {
 
 #define PIPE_META_LEN 9
 #define PIPE_MAX_NDIM 8
+
+/**
+ * Wrap caller-owned float32 CPU storage in a stack tensor for the comm backends.
+ * @param data (float*)
+ * @param shape (int*)
+ * @param ndim (int)
+ * @param numel (size_t)
+ * @return (Tensor)
+ */
+static Tensor f32_view(float* data, int* shape, int ndim, size_t numel) {
+    Tensor t;
+    memset(&t, 0, sizeof(t));
+    t.data   = data;
+    t.numel  = numel;
+    t.ndim   = ndim;
+    t.shape  = shape;
+    t.dtype  = DTYPE_FLOAT32;
+    t.device = DEVICE_CPU;
+    return t;
+}
 
 /**
  * Send an activation for micro-batch mb: shape header on tag 2*mb, data on tag 2*mb+1.
@@ -537,14 +558,7 @@ static int pipe_send_tensor(Tensor* t, int dst, int mb) {
         meta[1 + i] = (float)t->shape[i];
 
     int mshape[1] = {PIPE_META_LEN};
-    Tensor mt;
-    memset(&mt, 0, sizeof(mt));
-    mt.data   = meta;
-    mt.numel  = PIPE_META_LEN;
-    mt.ndim   = 1;
-    mt.shape  = mshape;
-    mt.dtype  = DTYPE_FLOAT32;
-    mt.device = DEVICE_CPU;
+    Tensor mt     = f32_view(meta, mshape, 1, PIPE_META_LEN);
 
     if (cml_dist_send(&mt, dst, 2 * mb) != 0)
         return -1;
@@ -560,14 +574,7 @@ static int pipe_send_tensor(Tensor* t, int dst, int mb) {
 static Tensor* pipe_recv_tensor(int src, int mb) {
     float meta[PIPE_META_LEN];
     int mshape[1] = {PIPE_META_LEN};
-    Tensor mt;
-    memset(&mt, 0, sizeof(mt));
-    mt.data   = meta;
-    mt.numel  = PIPE_META_LEN;
-    mt.ndim   = 1;
-    mt.shape  = mshape;
-    mt.dtype  = DTYPE_FLOAT32;
-    mt.device = DEVICE_CPU;
+    Tensor mt     = f32_view(meta, mshape, 1, PIPE_META_LEN);
     if (cml_dist_recv(&mt, src, 2 * mb) != 0)
         return NULL;
 
@@ -587,14 +594,7 @@ static Tensor* pipe_recv_tensor(int src, int mb) {
     float* data = (float*)cml_malloc(numel * sizeof(float));
     if (!data)
         return NULL;
-    Tensor rt;
-    memset(&rt, 0, sizeof(rt));
-    rt.data   = data;
-    rt.numel  = numel;
-    rt.ndim   = ndim;
-    rt.shape  = shape;
-    rt.dtype  = DTYPE_FLOAT32;
-    rt.device = DEVICE_CPU;
+    Tensor rt = f32_view(data, shape, ndim, numel);
     if (cml_dist_recv(&rt, src, 2 * mb + 1) != 0) {
         cml_free(data);
         return NULL;
@@ -712,23 +712,12 @@ Tensor* cml_pipeline_dist_forward(CMLPipelineParallel* pipeline, Tensor* input) 
         }
     }
 
-    if (rank == P - 1) {
-        Tensor* out = concat_batch_dim(last_outputs, M);
-        for (int mb = 0; mb < M; mb++)
-            if (last_outputs[mb])
-                tensor_free(last_outputs[mb]);
-        cml_free(last_outputs);
-        return out;
-    }
-    return NULL;
+    Tensor* out = rank == P - 1 ? concat_batch_dim(last_outputs, M) : NULL;
+    free_tensors(last_outputs, M);
+    return out;
 
 fail:
-    if (last_outputs) {
-        for (int mb = 0; mb < M; mb++)
-            if (last_outputs[mb])
-                tensor_free(last_outputs[mb]);
-        cml_free(last_outputs);
-    }
+    free_tensors(last_outputs, M);
     return NULL;
 }
 

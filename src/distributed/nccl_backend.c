@@ -52,6 +52,13 @@ typedef struct {
 static NCCLContext* g_nccl_ctx = NULL;
 
 /**
+ * Return the given context, or the global one if it is NULL.
+ * @param ctx (void*)
+ * @return (NCCLContext*)
+ */
+static NCCLContext* nccl_get_ctx(void* ctx) { return ctx ? (NCCLContext*)ctx : g_nccl_ctx; }
+
+/**
  * Send exactly len bytes on a socket; 0 on success, -1 on error.
  * @param fd (int)
  * @param buf (const void*)
@@ -263,9 +270,7 @@ static int nccl_map_reduce_op(DistReduceOp op) {
 static int nccl_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
     if (!cml_dist_check_f32(tensor, "NCCL allreduce"))
         return -1;
-    NCCLContext* nccl = (NCCLContext*)ctx;
-    if (!nccl)
-        nccl = g_nccl_ctx;
+    NCCLContext* nccl = nccl_get_ctx(ctx);
     if (!nccl || !nccl->ncclAllReduce || !tensor || !tensor->data)
         return -1;
 
@@ -295,9 +300,7 @@ static int nccl_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
 static int nccl_broadcast(Tensor* tensor, int src_rank, void* ctx) {
     if (!cml_dist_check_f32(tensor, "NCCL broadcast"))
         return -1;
-    NCCLContext* nccl = (NCCLContext*)ctx;
-    if (!nccl)
-        nccl = g_nccl_ctx;
+    NCCLContext* nccl = nccl_get_ctx(ctx);
     if (!nccl || !nccl->ncclBroadcast || !tensor)
         return -1;
 
@@ -315,9 +318,7 @@ static int nccl_broadcast(Tensor* tensor, int src_rank, void* ctx) {
 static int nccl_allgather(Tensor** output, Tensor* input, void* ctx) {
     if (!cml_dist_check_f32(input, "NCCL allgather"))
         return -1;
-    NCCLContext* nccl = (NCCLContext*)ctx;
-    if (!nccl)
-        nccl = g_nccl_ctx;
+    NCCLContext* nccl = nccl_get_ctx(ctx);
     if (!nccl || !nccl->ncclAllGather || !output || !input || !input->data)
         return -1;
 
@@ -363,9 +364,7 @@ static int nccl_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, v
     if (!cml_dist_check_f32(input, "NCCL reduce_scatter") ||
         !cml_dist_check_f32(output, "NCCL reduce_scatter"))
         return -1;
-    NCCLContext* nccl = (NCCLContext*)ctx;
-    if (!nccl)
-        nccl = g_nccl_ctx;
+    NCCLContext* nccl = nccl_get_ctx(ctx);
     if (!nccl || !nccl->ncclReduceScatter || !output || !input || !input->data || !output->data)
         return -1;
 
@@ -391,9 +390,7 @@ static int nccl_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, v
  * @return (int)
  */
 static int nccl_barrier(void* ctx) {
-    NCCLContext* nccl = (NCCLContext*)ctx;
-    if (!nccl)
-        nccl = g_nccl_ctx;
+    NCCLContext* nccl = nccl_get_ctx(ctx);
     if (!nccl || !nccl->ncclAllReduce)
         return -1;
 
@@ -416,9 +413,7 @@ static int nccl_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
     if (!cml_dist_check_f32(tensor, "NCCL send"))
         return -1;
     (void)tag;
-    NCCLContext* nccl = (NCCLContext*)ctx;
-    if (!nccl)
-        nccl = g_nccl_ctx;
+    NCCLContext* nccl = nccl_get_ctx(ctx);
     if (!nccl || !nccl->ncclSend || !nccl->ncclGroupStart || !nccl->ncclGroupEnd)
         return -1;
     if (!tensor || !tensor->data)
@@ -447,9 +442,7 @@ static int nccl_recv(Tensor* tensor, int src_rank, int tag, void* ctx) {
     if (!cml_dist_check_f32(tensor, "NCCL recv"))
         return -1;
     (void)tag;
-    NCCLContext* nccl = (NCCLContext*)ctx;
-    if (!nccl)
-        nccl = g_nccl_ctx;
+    NCCLContext* nccl = nccl_get_ctx(ctx);
     if (!nccl || !nccl->ncclRecv || !nccl->ncclGroupStart || !nccl->ncclGroupEnd)
         return -1;
     if (!tensor || !tensor->data)
@@ -482,9 +475,7 @@ typedef struct NCCLPendingWork {
 static DistWork* nccl_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx) {
     if (!cml_dist_check_f32(tensor, "NCCL allreduce_async"))
         return NULL;
-    NCCLContext* nccl = (NCCLContext*)ctx;
-    if (!nccl)
-        nccl = g_nccl_ctx;
+    NCCLContext* nccl = nccl_get_ctx(ctx);
     if (!nccl || !nccl->ncclAllReduce || !tensor || !tensor->data)
         return NULL;
 
