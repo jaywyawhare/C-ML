@@ -199,6 +199,15 @@ static void adopt_param_data(Tensor* param, Tensor* updated) {
 }
 
 /**
+ * Add coupled weight decay wd * p to a gradient or update.
+ * @param g (float)
+ * @param p (float)
+ * @param wd (float) - ignored unless positive
+ * @return (float)
+ */
+static inline float decayed(float g, float p, float wd) { return wd > 0.0f ? g + wd * p : g; }
+
+/**
  * Host AdamW update of one parameter: decoupled weight decay plus bias-corrected Adam.
  * @param optimizer (const Optimizer*)
  * @param group (const ParameterGroup*)
@@ -250,9 +259,7 @@ static void nadam_param(const Optimizer* optimizer, const ParameterGroup* group,
     float bc1 = optim_bias_correction(b1, step);
     float bc2 = optim_bias_correction(b2, step);
     for (size_t j = 0; j < n; j++) {
-        float gj = g[j];
-        if (wd > 0.0f)
-            gj += wd * p[j];
+        float gj = decayed(g[j], p[j], wd);
         optim_adam_moments(&m[j], &v[j], gj, b1, b2);
         float m_hat      = m[j] / bc1;
         float v_hat      = v[j] / bc2;
@@ -283,11 +290,9 @@ static void adamax_param(const Optimizer* optimizer, const ParameterGroup* group
     float b1 = group->beta1, b2 = group->beta2, eps = group->epsilon;
     float bc1 = optim_bias_correction(b1, step);
     for (size_t j = 0; j < n; j++) {
-        float gj = g[j];
-        if (wd > 0.0f)
-            gj += wd * p[j];
-        m[j] = b1 * m[j] + (1.0f - b1) * gj;
-        u[j] = fmaxf(b2 * u[j], fabsf(gj));
+        float gj = decayed(g[j], p[j], wd);
+        m[j]     = b1 * m[j] + (1.0f - b1) * gj;
+        u[j]     = fmaxf(b2 * u[j], fabsf(gj));
         p[j] -= (lr / bc1) * m[j] / (u[j] + eps);
     }
 }
@@ -312,10 +317,8 @@ static void rmsprop_param(const Optimizer* optimizer, const ParameterGroup* grou
         return;
     float lr = group->lr, wd = group->weight_decay, alpha = group->beta1, eps = group->epsilon;
     for (size_t j = 0; j < n; j++) {
-        float gj = g[j];
-        if (wd > 0.0f)
-            gj += wd * p[j];
-        sq[j] = alpha * sq[j] + (1.0f - alpha) * gj * gj;
+        float gj = decayed(g[j], p[j], wd);
+        sq[j]    = alpha * sq[j] + (1.0f - alpha) * gj * gj;
         p[j] -= lr * gj / (sqrtf(sq[j]) + eps);
     }
 }
@@ -340,9 +343,7 @@ static void adagrad_param(const Optimizer* optimizer, const ParameterGroup* grou
         return;
     float lr = group->lr, wd = group->weight_decay, eps = group->epsilon;
     for (size_t j = 0; j < n; j++) {
-        float gj = g[j];
-        if (wd > 0.0f)
-            gj += wd * p[j];
+        float gj = decayed(g[j], p[j], wd);
         sum[j] += gj * gj;
         p[j] -= lr * gj / (sqrtf(sum[j]) + eps);
     }
@@ -369,9 +370,7 @@ static void adadelta_param(const Optimizer* optimizer, const ParameterGroup* gro
         return;
     float rho = group->beta1, wd = group->weight_decay, eps = group->epsilon;
     for (size_t j = 0; j < n; j++) {
-        float gj = g[j];
-        if (wd > 0.0f)
-            gj += wd * p[j];
+        float gj      = decayed(g[j], p[j], wd);
         acc_grad[j]   = rho * acc_grad[j] + (1.0f - rho) * gj * gj;
         float update  = sqrtf(acc_update[j] + eps) / sqrtf(acc_grad[j] + eps) * gj;
         acc_update[j] = rho * acc_update[j] + (1.0f - rho) * update * update;
@@ -411,9 +410,7 @@ static void lamb_param(const Optimizer* optimizer, const ParameterGroup* group,
 
     float update_norm = 0.0f;
     for (size_t j = 0; j < n; j++) {
-        float update = (m[j] / bc1) / (sqrtf(v[j] / bc2) + eps);
-        if (wd > 0.0f)
-            update += wd * p[j];
+        float update = decayed((m[j] / bc1) / (sqrtf(v[j] / bc2) + eps), p[j], wd);
         update_norm += update * update;
     }
     update_norm = sqrtf(update_norm);
@@ -423,9 +420,7 @@ static void lamb_param(const Optimizer* optimizer, const ParameterGroup* group,
         trust_ratio = param_norm / update_norm;
 
     for (size_t j = 0; j < n; j++) {
-        float update = (m[j] / bc1) / (sqrtf(v[j] / bc2) + eps);
-        if (wd > 0.0f)
-            update += wd * p[j];
+        float update = decayed((m[j] / bc1) / (sqrtf(v[j] / bc2) + eps), p[j], wd);
         p[j] -= lr * trust_ratio * update;
     }
 }
@@ -452,9 +447,7 @@ static void lars_param(const Optimizer* optimizer, const ParameterGroup* group,
     float grad_norm  = 0.0f;
     for (size_t j = 0; j < n; j++) {
         param_norm += p[j] * p[j];
-        float gj = g[j];
-        if (wd > 0.0f)
-            gj += wd * p[j];
+        float gj = decayed(g[j], p[j], wd);
         grad_norm += gj * gj;
     }
     param_norm = sqrtf(param_norm);
@@ -469,18 +462,14 @@ static void lars_param(const Optimizer* optimizer, const ParameterGroup* group,
         if (!buf)
             return;
         for (size_t j = 0; j < n; j++) {
-            float gj = g[j];
-            if (wd > 0.0f)
-                gj += wd * p[j];
-            buf[j] = momentum * buf[j] + local_lr * gj;
+            float gj = decayed(g[j], p[j], wd);
+            buf[j]   = momentum * buf[j] + local_lr * gj;
             p[j] -= buf[j];
         }
         return;
     }
     for (size_t j = 0; j < n; j++) {
-        float gj = g[j];
-        if (wd > 0.0f)
-            gj += wd * p[j];
+        float gj = decayed(g[j], p[j], wd);
         p[j] -= local_lr * gj;
     }
 }

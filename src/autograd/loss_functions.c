@@ -24,6 +24,70 @@ static Tensor* clamped_log(Tensor* x) {
 }
 
 /**
+ * Tensor shaped and typed like ref with every element equal to value.
+ * @param ref (Tensor*)
+ * @param value (float)
+ * @return (Tensor*)
+ */
+static Tensor* filled_like(Tensor* ref, float value) {
+    Tensor* scalar = tensor_from_array_2d(&value, 1, 1);
+    if (!scalar)
+        return NULL;
+    Tensor* ones = tensor_ones_like(ref);
+    return ones ? uop_mul(ones, scalar) : NULL;
+}
+
+/**
+ * Check for one target per row of input, logging a mismatch on behalf of loss.
+ * @param input (Tensor*)
+ * @param target (Tensor*)
+ * @param loss (const char*)
+ * @return (bool)
+ */
+static bool batch_matches(Tensor* input, Tensor* target, const char* loss) {
+    size_t batch_size = 1;
+    for (int i = 0; i < input->ndim - 1; i++)
+        batch_size *= (size_t)input->shape[i];
+    if (batch_size == target->numel)
+        return true;
+    LOG_ERROR("%s: batch size mismatch - input: %zu, target: %zu", loss, batch_size, target->numel);
+    return false;
+}
+
+/**
+ * Mean negative log-probability of each row's target class.
+ * @param log_probs (Tensor*)
+ * @param target (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* mean_nll(Tensor* log_probs, Tensor* target) {
+    return log_probs ? uop_mean(uop_neg(uop_gather(log_probs, target, -1)), NULL) : NULL;
+}
+
+/**
+ * Cross-entropy of logits blended as (1 - eps) * mean_nll + eps * uniform loss.
+ * @param input (Tensor*)
+ * @param target (Tensor*)
+ * @param eps (float)
+ * @return (Tensor*)
+ */
+static Tensor* smoothed_cross_entropy(Tensor* input, Tensor* target, float eps) {
+    Tensor* log_softmax = uop_log_softmax_lastdim(input);
+    Tensor* ce_loss     = mean_nll(log_softmax, target);
+    if (!ce_loss)
+        return NULL;
+    Tensor* uniform_loss = uop_mean(uop_neg(log_softmax), NULL);
+    if (!uniform_loss)
+        return NULL;
+    int scalar_shape[]    = {1};
+    Tensor* one_minus_eps = uop_fill(scalar_shape, 1, 1.0f - eps);
+    Tensor* eps_t         = uop_fill(scalar_shape, 1, eps);
+    if (!one_minus_eps || !eps_t)
+        return NULL;
+    return uop_add(uop_mul(one_minus_eps, ce_loss), uop_mul(eps_t, uniform_loss));
+}
+
+/**
  * Mean squared error; either operand may be a scalar. NULL on other shape mismatches.
  * @param input (Tensor*)
  * @param target (Tensor*)
@@ -45,12 +109,7 @@ Tensor* tensor_mse_loss(Tensor* input, Tensor* target) {
     if (!diff)
         return NULL;
 
-    Tensor* squared = uop_mul(diff, diff);
-    if (!squared)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_mean(squared, &reduce_params);
+    return uop_mean(uop_mul(diff, diff), NULL);
 }
 
 /**
@@ -75,12 +134,7 @@ Tensor* tensor_mae_loss(Tensor* input, Tensor* target) {
     if (!diff)
         return NULL;
 
-    Tensor* abs_diff = uop_abs(diff);
-    if (!abs_diff)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_mean(abs_diff, &reduce_params);
+    return uop_mean(uop_abs(diff), NULL);
 }
 
 /**
@@ -140,12 +194,7 @@ Tensor* tensor_bce_loss(Tensor* input, Tensor* target) {
     if (!combined)
         return NULL;
 
-    Tensor* neg_combined = uop_neg(combined);
-    if (!neg_combined)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_mean(neg_combined, &reduce_params);
+    return uop_mean(uop_neg(combined), NULL);
 }
 
 /**
@@ -168,32 +217,12 @@ Tensor* tensor_cross_entropy_loss(Tensor* input, Tensor* target) {
         CML_ERR_NULL("Cross Entropy Loss: input must be at least 2D [N, C]");
     }
 
-    size_t n_samples        = target->numel;
-    size_t input_batch_size = 1;
-    for (int i = 0; i < input->ndim - 1; i++)
-        input_batch_size *= (size_t)input->shape[i];
-
-    if (input_batch_size != n_samples) {
-        LOG_ERROR("Cross Entropy Loss: batch size mismatch - input: %zu, target: %zu",
-                  input_batch_size, n_samples);
+    if (!batch_matches(input, target, "Cross Entropy Loss")) {
         error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
         return NULL;
     }
 
-    Tensor* log_softmax = uop_log_softmax_lastdim(input);
-    if (!log_softmax)
-        return NULL;
-
-    Tensor* gathered = uop_gather(log_softmax, target, -1);
-    if (!gathered)
-        return NULL;
-
-    Tensor* neg_gathered = uop_neg(gathered);
-    if (!neg_gathered)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_mean(neg_gathered, &reduce_params);
+    return mean_nll(uop_log_softmax_lastdim(input), target);
 }
 
 /**
@@ -215,9 +244,6 @@ Tensor* tensor_huber_loss(Tensor* input, Tensor* target, float delta) {
     if (delta <= 0.0f)
         delta = 1.0f;
 
-    TensorConfig config = (TensorConfig){
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-
     Tensor* diff = uop_sub(input, target);
     if (!diff)
         return NULL;
@@ -234,16 +260,7 @@ Tensor* tensor_huber_loss(Tensor* input, Tensor* target, float delta) {
     if (!a_sq)
         return NULL;
 
-    float half_array[1] = {0.5f};
-    Tensor* half_scalar = tensor_from_array_2d(half_array, 1, 1);
-    if (!half_scalar)
-        return NULL;
-
-    Tensor* ones_for_half = tensor_ones(input->shape, input->ndim, &config);
-    if (!ones_for_half)
-        return NULL;
-
-    Tensor* half_tensor = uop_mul(ones_for_half, half_scalar);
+    Tensor* half_tensor = filled_like(input, 0.5f);
     if (!half_tensor)
         return NULL;
 
@@ -255,16 +272,7 @@ Tensor* tensor_huber_loss(Tensor* input, Tensor* target, float delta) {
     if (!residual)
         return NULL;
 
-    float delta_array[1] = {delta};
-    Tensor* delta_scalar = tensor_from_array_2d(delta_array, 1, 1);
-    if (!delta_scalar)
-        return NULL;
-
-    Tensor* ones_for_delta = tensor_ones(input->shape, input->ndim, &config);
-    if (!ones_for_delta)
-        return NULL;
-
-    Tensor* delta_tensor = uop_mul(ones_for_delta, delta_scalar);
+    Tensor* delta_tensor = filled_like(input, delta);
     if (!delta_tensor)
         return NULL;
 
@@ -272,12 +280,7 @@ Tensor* tensor_huber_loss(Tensor* input, Tensor* target, float delta) {
     if (!linear_term)
         return NULL;
 
-    Tensor* loss_per_element = uop_add(squared_term, linear_term);
-    if (!loss_per_element)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_mean(loss_per_element, &reduce_params);
+    return uop_mean(uop_add(squared_term, linear_term), NULL);
 }
 
 /**
@@ -295,23 +298,11 @@ Tensor* tensor_hinge_loss(Tensor* input, Tensor* target) {
         CML_ERR_NULL("Hinge Loss: shape mismatch");
     }
 
-    TensorConfig config = (TensorConfig){
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-
-    Tensor* ones = tensor_ones(input->shape, input->ndim, &config);
+    Tensor* ones = tensor_ones_like(input);
     if (!ones)
         return NULL;
 
-    float zero_array[1] = {0.0f};
-    Tensor* zero_scalar = tensor_from_array_2d(zero_array, 1, 1);
-    if (!zero_scalar)
-        return NULL;
-
-    Tensor* ones_for_zeros = tensor_ones(input->shape, input->ndim, &config);
-    if (!ones_for_zeros)
-        return NULL;
-
-    Tensor* zeros = uop_mul(ones_for_zeros, zero_scalar);
+    Tensor* zeros = filled_like(input, 0.0f);
     if (!zeros)
         return NULL;
 
@@ -323,12 +314,7 @@ Tensor* tensor_hinge_loss(Tensor* input, Tensor* target) {
     if (!margin)
         return NULL;
 
-    Tensor* hinge = uop_max(zeros, margin);
-    if (!hinge)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_mean(hinge, &reduce_params);
+    return uop_mean(uop_max(zeros, margin), NULL);
 }
 
 /**
@@ -353,14 +339,11 @@ Tensor* tensor_focal_loss(Tensor* input, Tensor* target, float alpha, float gamm
     if (gamma <= 0.0f)
         gamma = 2.0f;
 
-    TensorConfig config = (TensorConfig){
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-
     Tensor* p = uop_sigmoid(input);
     if (!p)
         return NULL;
 
-    Tensor* ones = tensor_ones(input->shape, input->ndim, &config);
+    Tensor* ones = tensor_ones_like(input);
     if (!ones)
         return NULL;
 
@@ -368,7 +351,7 @@ Tensor* tensor_focal_loss(Tensor* input, Tensor* target, float alpha, float gamm
     if (!one_minus_target)
         return NULL;
 
-    Tensor* ones2 = tensor_ones(input->shape, input->ndim, &config);
+    Tensor* ones2 = tensor_ones_like(input);
     if (!ones2)
         return NULL;
 
@@ -388,7 +371,7 @@ Tensor* tensor_focal_loss(Tensor* input, Tensor* target, float alpha, float gamm
     if (!p_t)
         return NULL;
 
-    Tensor* ones3 = tensor_ones(input->shape, input->ndim, &config);
+    Tensor* ones3 = tensor_ones_like(input);
     if (!ones3)
         return NULL;
 
@@ -396,16 +379,7 @@ Tensor* tensor_focal_loss(Tensor* input, Tensor* target, float alpha, float gamm
     if (!one_minus_pt)
         return NULL;
 
-    float gamma_array[1] = {gamma};
-    Tensor* gamma_scalar = tensor_from_array_2d(gamma_array, 1, 1);
-    if (!gamma_scalar)
-        return NULL;
-
-    Tensor* ones_for_gamma = tensor_ones(input->shape, input->ndim, &config);
-    if (!ones_for_gamma)
-        return NULL;
-
-    Tensor* gamma_tensor = uop_mul(ones_for_gamma, gamma_scalar);
+    Tensor* gamma_tensor = filled_like(input, gamma);
     if (!gamma_tensor)
         return NULL;
 
@@ -421,25 +395,11 @@ Tensor* tensor_focal_loss(Tensor* input, Tensor* target, float alpha, float gamm
     if (!weighted_ce)
         return NULL;
 
-    float alpha_array[1] = {alpha};
-    Tensor* alpha_scalar = tensor_from_array_2d(alpha_array, 1, 1);
-    if (!alpha_scalar)
-        return NULL;
-
-    Tensor* ones_for_alpha = tensor_ones(input->shape, input->ndim, &config);
-    if (!ones_for_alpha)
-        return NULL;
-
-    Tensor* alpha_tensor = uop_mul(ones_for_alpha, alpha_scalar);
+    Tensor* alpha_tensor = filled_like(input, alpha);
     if (!alpha_tensor)
         return NULL;
 
-    Tensor* loss = uop_mul(alpha_tensor, weighted_ce);
-    if (!loss)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_mean(loss, &reduce_params);
+    return uop_mean(uop_mul(alpha_tensor, weighted_ce), NULL);
 }
 
 /**
@@ -520,9 +480,6 @@ Tensor* tensor_smooth_l1_loss(Tensor* input, Tensor* target, float beta) {
     if (beta <= 0.0f)
         beta = 1.0f;
 
-    TensorConfig config = (TensorConfig){
-        .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-
     Tensor* diff = uop_sub(input, target);
     if (!diff)
         return NULL;
@@ -531,16 +488,7 @@ Tensor* tensor_smooth_l1_loss(Tensor* input, Tensor* target, float beta) {
     if (!abs_diff)
         return NULL;
 
-    float beta_array[1] = {beta};
-    Tensor* beta_scalar = tensor_from_array_2d(beta_array, 1, 1);
-    if (!beta_scalar)
-        return NULL;
-
-    Tensor* ones = tensor_ones(input->shape, input->ndim, &config);
-    if (!ones)
-        return NULL;
-
-    Tensor* beta_tensor = uop_mul(ones, beta_scalar);
+    Tensor* beta_tensor = filled_like(input, beta);
     if (!beta_tensor)
         return NULL;
 
@@ -552,16 +500,7 @@ Tensor* tensor_smooth_l1_loss(Tensor* input, Tensor* target, float beta) {
     if (!diff_squared)
         return NULL;
 
-    float half_array[1] = {0.5f};
-    Tensor* half_scalar = tensor_from_array_2d(half_array, 1, 1);
-    if (!half_scalar)
-        return NULL;
-
-    Tensor* ones_for_half = tensor_ones(input->shape, input->ndim, &config);
-    if (!ones_for_half)
-        return NULL;
-
-    Tensor* half_tensor = uop_mul(ones_for_half, half_scalar);
+    Tensor* half_tensor = filled_like(input, 0.5f);
     if (!half_tensor)
         return NULL;
 
@@ -573,16 +512,7 @@ Tensor* tensor_smooth_l1_loss(Tensor* input, Tensor* target, float beta) {
     if (!squared_term)
         return NULL;
 
-    float half_beta_array[1] = {0.5f * beta};
-    Tensor* half_beta_scalar = tensor_from_array_2d(half_beta_array, 1, 1);
-    if (!half_beta_scalar)
-        return NULL;
-
-    Tensor* ones_for_offset = tensor_ones(input->shape, input->ndim, &config);
-    if (!ones_for_offset)
-        return NULL;
-
-    Tensor* half_beta_tensor = uop_mul(ones_for_offset, half_beta_scalar);
+    Tensor* half_beta_tensor = filled_like(input, 0.5f * beta);
     if (!half_beta_tensor)
         return NULL;
 
@@ -591,12 +521,7 @@ Tensor* tensor_smooth_l1_loss(Tensor* input, Tensor* target, float beta) {
         return NULL;
 
     WhereParams where_params = {.cond = condition, .a = squared_term, .b = linear_term};
-    Tensor* loss_per_element = uop_where(&where_params);
-    if (!loss_per_element)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_mean(loss_per_element, &reduce_params);
+    return uop_mean(uop_where(&where_params), NULL);
 }
 
 /**
@@ -630,32 +555,7 @@ Tensor* tensor_kl_div_loss(Tensor* input, Tensor* target) {
     if (!term2)
         return NULL;
 
-    Tensor* diff = uop_sub(term1, term2);
-    if (!diff)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_sum(diff, &reduce_params);
-}
-
-/**
- * Per-sample sparse cross-entropy over the last axis, optionally returning the log-softmax.
- * @param input (Tensor*)
- * @param target (Tensor*)
- * @param log_softmax_out (Tensor**)
- * @return (Tensor*)
- */
-static Tensor* ce_loss_per_sample(Tensor* input, Tensor* target, Tensor** log_softmax_out) {
-    Tensor* log_softmax = uop_log_softmax_lastdim(input);
-    if (!log_softmax)
-        return NULL;
-    if (log_softmax_out)
-        *log_softmax_out = log_softmax;
-
-    Tensor* gathered = uop_gather(log_softmax, target, -1);
-    if (!gathered)
-        return NULL;
-    return uop_neg(gathered);
+    return uop_sum(uop_sub(term1, term2), NULL);
 }
 
 /**
@@ -677,24 +577,12 @@ Tensor* tensor_sparse_cross_entropy_loss(Tensor* input, Tensor* target) {
         CML_ERR_NULL("Sparse Cross Entropy Loss: input must be at least 2D [N, C]");
     }
 
-    size_t n_samples        = target->numel;
-    size_t input_batch_size = 1;
-    for (int i = 0; i < input->ndim - 1; i++)
-        input_batch_size *= (size_t)input->shape[i];
-
-    if (input_batch_size != n_samples) {
-        LOG_ERROR("Sparse Cross Entropy Loss: batch size mismatch - input: %zu, target: %zu",
-                  input_batch_size, n_samples);
+    if (!batch_matches(input, target, "Sparse Cross Entropy Loss")) {
         error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
         return NULL;
     }
 
-    Tensor* loss_per_sample = ce_loss_per_sample(input, target, NULL);
-    if (!loss_per_sample)
-        return NULL;
-
-    ReduceParams mean_params = {0};
-    return uop_mean(loss_per_sample, &mean_params);
+    return mean_nll(uop_log_softmax_lastdim(input), target);
 }
 
 /**
@@ -838,22 +726,6 @@ Tensor* tensor_cosine_embedding_loss(Tensor* x1, Tensor* x2, Tensor* target, flo
 }
 
 /**
- * Blend two losses as (1 - eps) * ce_loss + eps * uniform_loss.
- * @param ce_loss (Tensor*)
- * @param uniform_loss (Tensor*)
- * @param eps (float)
- * @return (Tensor*)
- */
-static Tensor* blend_label_smoothing(Tensor* ce_loss, Tensor* uniform_loss, float eps) {
-    int scalar_shape[]    = {1};
-    Tensor* one_minus_eps = uop_fill(scalar_shape, 1, 1.0f - eps);
-    Tensor* eps_t         = uop_fill(scalar_shape, 1, eps);
-    if (!one_minus_eps || !eps_t)
-        return NULL;
-    return uop_add(uop_mul(one_minus_eps, ce_loss), uop_mul(eps_t, uniform_loss));
-}
-
-/**
  * Mean cross-entropy of logits [N, C] with label smoothing against 1-D integer class targets.
  * @param input (Tensor*)
  * @param target (Tensor*)
@@ -881,45 +753,12 @@ Tensor* tensor_cross_entropy_loss_smooth(Tensor* input, Tensor* target, float la
         CML_ERR_NULL("Cross Entropy Loss (smooth): input must be at least 2D [N, C]");
     }
 
-    size_t n_samples        = target->numel;
-    size_t input_batch_size = 1;
-    for (int i = 0; i < input->ndim - 1; i++)
-        input_batch_size *= (size_t)input->shape[i];
-
-    if (input_batch_size != n_samples) {
-        LOG_ERROR("Cross Entropy Loss (smooth): batch size mismatch - input: %zu, target: %zu",
-                  input_batch_size, n_samples);
+    if (!batch_matches(input, target, "Cross Entropy Loss (smooth)")) {
         error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
         return NULL;
     }
 
-    Tensor* log_softmax = uop_log_softmax_lastdim(input);
-    if (!log_softmax)
-        return NULL;
-
-    Tensor* gathered = uop_gather(log_softmax, target, -1);
-    if (!gathered)
-        return NULL;
-
-    Tensor* neg_gathered = uop_neg(gathered);
-    if (!neg_gathered)
-        return NULL;
-
-    ReduceParams ce_reduce = {0};
-    Tensor* ce_loss        = uop_mean(neg_gathered, &ce_reduce);
-    if (!ce_loss)
-        return NULL;
-
-    Tensor* neg_log_softmax = uop_neg(log_softmax);
-    if (!neg_log_softmax)
-        return NULL;
-
-    ReduceParams all_reduce = {0};
-    Tensor* uniform_loss    = uop_mean(neg_log_softmax, &all_reduce);
-    if (!uniform_loss)
-        return NULL;
-
-    return blend_label_smoothing(ce_loss, uniform_loss, label_smoothing);
+    return smoothed_cross_entropy(input, target, label_smoothing);
 }
 
 /**
@@ -950,39 +789,12 @@ Tensor* tensor_sparse_cross_entropy_loss_smooth(Tensor* input, Tensor* target,
         CML_ERR_NULL("Sparse Cross Entropy Loss (smooth): input must be at least 2D [N, C]");
     }
 
-    size_t n_samples        = target->numel;
-    size_t input_batch_size = 1;
-    for (int i = 0; i < input->ndim - 1; i++)
-        input_batch_size *= (size_t)input->shape[i];
-
-    if (input_batch_size != n_samples) {
-        LOG_ERROR(
-            "Sparse Cross Entropy Loss (smooth): batch size mismatch - input: %zu, target: %zu",
-            input_batch_size, n_samples);
+    if (!batch_matches(input, target, "Sparse Cross Entropy Loss (smooth)")) {
         error_stack_push(CM_INVALID_ARGUMENT, "Operation failed", __FILE__, __LINE__, __func__);
         return NULL;
     }
 
-    Tensor* log_softmax     = NULL;
-    Tensor* loss_per_sample = ce_loss_per_sample(input, target, &log_softmax);
-    if (!loss_per_sample)
-        return NULL;
-
-    ReduceParams mean_params = {0};
-    Tensor* ce_loss          = uop_mean(loss_per_sample, &mean_params);
-    if (!ce_loss)
-        return NULL;
-
-    Tensor* neg_log_softmax = uop_neg(log_softmax);
-    if (!neg_log_softmax)
-        return NULL;
-
-    ReduceParams uniform_mean = {0};
-    Tensor* uniform_loss      = uop_mean(neg_log_softmax, &uniform_mean);
-    if (!uniform_loss)
-        return NULL;
-
-    return blend_label_smoothing(ce_loss, uniform_loss, label_smoothing);
+    return smoothed_cross_entropy(input, target, label_smoothing);
 }
 
 /**
@@ -1017,14 +829,5 @@ Tensor* tensor_nll_loss(Tensor* log_probs, Tensor* targets) {
         return NULL;
     }
 
-    Tensor* gathered = uop_gather(log_probs, targets, -1);
-    if (!gathered)
-        return NULL;
-
-    Tensor* neg_gathered = uop_neg(gathered);
-    if (!neg_gathered)
-        return NULL;
-
-    ReduceParams reduce_params = {0};
-    return uop_mean(neg_gathered, &reduce_params);
+    return mean_nll(log_probs, targets);
 }
