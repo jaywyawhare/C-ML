@@ -75,6 +75,20 @@ static const float* shard_f32(Tensor* t, Tensor** tmp) {
 }
 
 /**
+ * Copy float32 data into a new tensor on the given device.
+ * @param data (const float*)
+ * @param shape (int*)
+ * @param ndim (int)
+ * @param device (DeviceType)
+ * @return (Tensor*)
+ */
+static Tensor* tensor_on_device(const float* data, int* shape, int ndim, DeviceType device) {
+    TensorConfig cfg = {
+        .dtype = DTYPE_FLOAT32, .device = device, .has_dtype = true, .has_device = true};
+    return tensor_from_data(data, shape, ndim, &cfg);
+}
+
+/**
  * Split a tensor along axis into near-equal shards, one per device; NULL on failure.
  * @param t (Tensor*)
  * @param devices (DeviceType*)
@@ -170,9 +184,6 @@ CMLShardedTensor* tensor_shard_with_sizes(Tensor* t, DeviceType* devices, int nu
     int full_axis_size = t->shape[norm_axis];
     int offset         = 0;
 
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     for (int s = 0; s < num_devices; s++) {
         int shard_axis     = sizes[s];
         size_t shard_elems = outer * (size_t)shard_axis * inner;
@@ -202,8 +213,7 @@ CMLShardedTensor* tensor_shard_with_sizes(Tensor* t, DeviceType* devices, int nu
         memcpy(shard_shape, t->shape, (size_t)t->ndim * sizeof(int));
         shard_shape[norm_axis] = shard_axis;
 
-        cfg.device    = devices[s];
-        st->shards[s] = tensor_from_data(shard_data, shard_shape, t->ndim, &cfg);
+        st->shards[s] = tensor_on_device(shard_data, shard_shape, t->ndim, devices[s]);
         cml_free(shard_data);
         cml_free(shard_shape);
 
@@ -297,9 +307,7 @@ Tensor* tensor_unshard(CMLShardedTensor* st) {
         offset += shard_axis;
     }
 
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(out_data, st->shape, ndim, &cfg);
+    Tensor* result = tensor_on_device(out_data, st->shape, ndim, DEVICE_CPU);
     cml_free(out_data);
     return result;
 }
@@ -382,9 +390,7 @@ CMLShardedTensor* sharded_add(CMLShardedTensor* a, CMLShardedTensor* b) {
         tensor_free(ta);
         tensor_free(tb);
 
-        TensorConfig cfg = {
-            .dtype = DTYPE_FLOAT32, .device = a->devices[s], .has_dtype = true, .has_device = true};
-        result->shards[s] = tensor_from_data(out, sa->shape, sa->ndim, &cfg);
+        result->shards[s] = tensor_on_device(out, sa->shape, sa->ndim, a->devices[s]);
         cml_free(out);
 
         if (!result->shards[s]) {
@@ -443,11 +449,7 @@ CMLShardedTensor* sharded_allreduce_sum(CMLShardedTensor* st) {
     }
 
     for (int s = 0; s < st->num_shards; s++) {
-        TensorConfig cfg  = {.dtype      = DTYPE_FLOAT32,
-                             .device     = st->devices[s],
-                             .has_dtype  = true,
-                             .has_device = true};
-        result->shards[s] = tensor_from_data(sum_data, first->shape, first->ndim, &cfg);
+        result->shards[s] = tensor_on_device(sum_data, first->shape, first->ndim, st->devices[s]);
         if (!result->shards[s]) {
             cml_free(sum_data);
             sharded_tensor_free(result);
@@ -479,6 +481,29 @@ static void matmul_2d(const float* a, int M, int K, const float* b, int N, float
             out[(size_t)i * N + j] = sum;
         }
     }
+}
+
+/**
+ * Multiply two float32 matrices with matching inner size into a tensor on the given device.
+ * @param sa (Tensor*)
+ * @param sb (Tensor*)
+ * @param device (DeviceType)
+ * @return (Tensor*) NULL on failure
+ */
+static Tensor* shard_matmul(Tensor* sa, Tensor* sb, DeviceType device) {
+    Tensor *ta = NULL, *tb = NULL, *result = NULL;
+    const float* da = shard_f32(sa, &ta);
+    const float* db = shard_f32(sb, &tb);
+    int shape[2]    = {sa->shape[0], sb->shape[1]};
+    float* out      = da && db ? cml_malloc((size_t)shape[0] * shape[1] * sizeof(float) + 1) : NULL;
+    if (out) {
+        matmul_2d(da, shape[0], sa->shape[1], db, shape[1], out);
+        result = tensor_on_device(out, shape, 2, device);
+        cml_free(out);
+    }
+    tensor_free(ta);
+    tensor_free(tb);
+    return result;
 }
 
 /**
@@ -526,36 +551,7 @@ CMLShardedTensor* sharded_matmul(CMLShardedTensor* a, CMLShardedTensor* b) {
                 sharded_tensor_free(partial);
                 return NULL;
             }
-            Tensor *ta = NULL, *tb = NULL;
-            const float* da = shard_f32(sa, &ta);
-            const float* db = shard_f32(sb, &tb);
-            if (!da || !db) {
-                tensor_free(ta);
-                tensor_free(tb);
-                sharded_tensor_free(partial);
-                return NULL;
-            }
-
-            int local_K = sa->shape[1];
-            float* out  = (float*)cml_malloc((size_t)M * N * sizeof(float) + 1);
-            if (!out) {
-                tensor_free(ta);
-                tensor_free(tb);
-                sharded_tensor_free(partial);
-                return NULL;
-            }
-
-            matmul_2d(da, M, local_K, db, N, out);
-            tensor_free(ta);
-            tensor_free(tb);
-
-            TensorConfig cfg   = {.dtype      = DTYPE_FLOAT32,
-                                  .device     = a->devices[s],
-                                  .has_dtype  = true,
-                                  .has_device = true};
-            partial->shards[s] = tensor_from_data(out, out_shape, 2, &cfg);
-            cml_free(out);
-
+            partial->shards[s] = shard_matmul(sa, sb, a->devices[s]);
             if (!partial->shards[s]) {
                 sharded_tensor_free(partial);
                 return NULL;
@@ -581,37 +577,7 @@ CMLShardedTensor* sharded_matmul(CMLShardedTensor* a, CMLShardedTensor* b) {
                 sharded_tensor_free(result);
                 return NULL;
             }
-            Tensor *ta = NULL, *tb = NULL;
-            const float* da = shard_f32(sa, &ta);
-            const float* db = shard_f32(sb, &tb);
-            if (!da || !db) {
-                tensor_free(ta);
-                tensor_free(tb);
-                sharded_tensor_free(result);
-                return NULL;
-            }
-
-            int local_M            = sa->shape[0];
-            int shard_out_shape[2] = {local_M, N};
-            float* out             = (float*)cml_malloc((size_t)local_M * N * sizeof(float) + 1);
-            if (!out) {
-                tensor_free(ta);
-                tensor_free(tb);
-                sharded_tensor_free(result);
-                return NULL;
-            }
-
-            matmul_2d(da, local_M, K, db, N, out);
-            tensor_free(ta);
-            tensor_free(tb);
-
-            TensorConfig cfg  = {.dtype      = DTYPE_FLOAT32,
-                                 .device     = a->devices[s],
-                                 .has_dtype  = true,
-                                 .has_device = true};
-            result->shards[s] = tensor_from_data(out, shard_out_shape, 2, &cfg);
-            cml_free(out);
-
+            result->shards[s] = shard_matmul(sa, sb, a->devices[s]);
             if (!result->shards[s]) {
                 sharded_tensor_free(result);
                 return NULL;
@@ -653,9 +619,7 @@ CMLShardedTensor* tensor_replicate(Tensor* t, DeviceType* devices, int num_devic
     }
 
     for (int i = 0; i < num_devices; i++) {
-        TensorConfig cfg = {
-            .dtype = DTYPE_FLOAT32, .device = devices[i], .has_dtype = true, .has_device = true};
-        st->shards[i] = tensor_from_data(src, t->shape, t->ndim, &cfg);
+        st->shards[i] = tensor_on_device(src, t->shape, t->ndim, devices[i]);
         if (!st->shards[i]) {
             sharded_tensor_free(st);
             tensor_free(tmp);

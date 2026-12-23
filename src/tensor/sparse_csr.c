@@ -432,6 +432,33 @@ static Tensor* csr_scatter_lazy(SparseCSRData* csr, int dim, const TensorConfig*
 }
 
 /**
+ * Add each stored entry (r, c) to output element r * row_step + c * col_step.
+ * @param csr (SparseCSRData*)
+ * @param output (Tensor*)
+ * @param row_step (size_t)
+ * @param col_step (size_t)
+ * @return (Tensor*) output
+ */
+static Tensor* csr_accumulate(SparseCSRData* csr, Tensor* output, size_t row_step,
+                              size_t col_step) {
+    if (csr->nnz == 0)
+        return output;
+
+    const int32_t *crow_d, *cidx_d;
+    const float* vals_d;
+    csr_arrays(csr, &crow_d, &cidx_d, &vals_d);
+    tensor_ensure_executed(output);
+    void* out_d = output->data;
+    for (int r = 0; r < csr->rows; r++)
+        for (int p = crow_d[r]; p < crow_d[r + 1]; p++) {
+            size_t at = (size_t)r * row_step + (size_t)cidx_d[p] * col_step;
+            cml_store_f64(out_d, at, output->dtype,
+                          cml_load_f64(out_d, at, output->dtype) + (double)vals_d[p]);
+        }
+    return output;
+}
+
+/**
  * Scatter CSR entries into a freshly-zeroed dense tensor.
  * @param csr (SparseCSRData*)
  * @param config (const TensorConfig*)
@@ -450,21 +477,7 @@ Tensor* sparse_csr_to_dense(SparseCSRData* csr, const TensorConfig* config) {
         LOG_ERROR("sparse_csr_to_dense: failed to create output");
         return NULL;
     }
-    if (csr->nnz == 0)
-        return output;
-
-    const int32_t *crow_d, *cidx_d;
-    const float* vals_d;
-    csr_arrays(csr, &crow_d, &cidx_d, &vals_d);
-    tensor_ensure_executed(output);
-    void* out_d = output->data;
-    for (int r = 0; r < csr->rows; r++)
-        for (int p = crow_d[r]; p < crow_d[r + 1]; p++) {
-            size_t at = (size_t)r * (size_t)csr->cols + (size_t)cidx_d[p];
-            cml_store_f64(out_d, at, output->dtype,
-                          cml_load_f64(out_d, at, output->dtype) + (double)vals_d[p]);
-        }
-    return output;
+    return csr_accumulate(csr, output, (size_t)csr->cols, 1);
 }
 
 /**
@@ -834,23 +847,7 @@ Tensor* sparse_sum(SparseCSRData* csr, int dim, const TensorConfig* config) {
         LOG_ERROR("sparse_sum: failed to create output");
         return NULL;
     }
-    if (csr->nnz == 0)
-        return output;
-
-    const int32_t *crow_d, *cidx_d;
-    const float* vals_d;
-    csr_arrays(csr, &crow_d, &cidx_d, &vals_d);
-    tensor_ensure_executed(output);
-    void* out_d = output->data;
-
-    for (int r = 0; r < csr->rows; r++) {
-        for (int p = crow_d[r]; p < crow_d[r + 1]; p++) {
-            size_t at = dim < 0 ? 0 : (dim == 0 ? (size_t)cidx_d[p] : (size_t)r);
-            cml_store_f64(out_d, at, output->dtype,
-                          cml_load_f64(out_d, at, output->dtype) + (double)vals_d[p]);
-        }
-    }
-    return output;
+    return csr_accumulate(csr, output, dim == 1, dim == 0);
 }
 
 /**

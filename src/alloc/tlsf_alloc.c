@@ -462,25 +462,13 @@ void cml_tlsf_destroy(CMLTLSFAllocator* a) {
 }
 
 /**
- * Allocate at least size bytes from the pool; NULL if size is 0 or no block fits. Not thread-safe.
+ * Trim an unlinked block to size, return the rest to the free lists and mark the block used.
  * @param a (CMLTLSFAllocator*)
+ * @param block (TLSFBlock*)
  * @param size (size_t)
- * @return (void*)
+ * @return (void*) user pointer
  */
-void* cml_tlsf_alloc(CMLTLSFAllocator* a, size_t size) {
-    if (!a || size == 0 || size > a->pool_size)
-        return NULL;
-
-    size = align_up(size, TLSF_ALIGN);
-    if (size < MIN_USER_SIZE)
-        size = MIN_USER_SIZE;
-
-    TLSFBlock* block = find_suitable(a, size);
-    if (!block)
-        return NULL;
-
-    freelist_remove(a, block);
-
+static void* claim_block(CMLTLSFAllocator* a, TLSFBlock* block, size_t size) {
     TLSFBlock* rest = try_split(a, block, size);
     if (rest) {
         block_set_prev_used(rest);
@@ -505,6 +493,29 @@ void* cml_tlsf_alloc(CMLTLSFAllocator* a, size_t size) {
     a->num_allocs++;
 
     return block_to_user(block);
+}
+
+/**
+ * Allocate at least size bytes from the pool; NULL if size is 0 or no block fits. Not thread-safe.
+ * @param a (CMLTLSFAllocator*)
+ * @param size (size_t)
+ * @return (void*)
+ */
+void* cml_tlsf_alloc(CMLTLSFAllocator* a, size_t size) {
+    if (!a || size == 0 || size > a->pool_size)
+        return NULL;
+
+    size = align_up(size, TLSF_ALIGN);
+    if (size < MIN_USER_SIZE)
+        size = MIN_USER_SIZE;
+
+    TLSFBlock* block = find_suitable(a, size);
+    if (!block)
+        return NULL;
+
+    freelist_remove(a, block);
+
+    return claim_block(a, block, size);
 }
 
 /**
@@ -582,29 +593,7 @@ void* cml_tlsf_alloc_aligned(CMLTLSFAllocator* a, size_t size, size_t alignment)
         block = aligned_block;
     }
 
-    TLSFBlock* rest = try_split(a, block, size);
-    if (rest) {
-        block_set_prev_used(rest);
-        freelist_insert(a, rest);
-        TLSFBlock* after_rest = block_next_phys(rest);
-        if (block_in_pool(a, after_rest)) {
-            block_set_prev_free(after_rest);
-        }
-    }
-
-    block_mark_used(block);
-    TLSFBlock* next = block_next_phys(block);
-    if (block_in_pool(a, next)) {
-        block_set_prev_used(next);
-    }
-
-    size_t alloc_sz = block_get_size(block);
-    a->used_bytes += alloc_sz;
-    if (a->used_bytes > a->peak_bytes)
-        a->peak_bytes = a->used_bytes;
-    a->num_allocs++;
-
-    return block_to_user(block);
+    return claim_block(a, block, size);
 }
 
 /**

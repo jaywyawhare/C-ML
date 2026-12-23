@@ -35,13 +35,23 @@ static double sorted_quantile(const double* sorted, int n, double q) {
     return sorted[lo] + frac * (sorted[lo + 1] - sorted[lo]);
 }
 
+/**
+ * Execute a and check that it holds data and at least min_numel elements.
+ * @param a (Tensor*)
+ * @param min_numel (size_t)
+ * @return (bool)
+ */
+static bool has_data(Tensor* a, size_t min_numel) {
+    if (!a)
+        return false;
+    tensor_ensure_executed(a);
+    return a->data && a->numel >= min_numel;
+}
+
 /** Sort all elements of @p a ascending into a fresh buffer; returns NULL if empty. */
 static double* tensor_sorted_values(Tensor* a, int* count) {
     *count = 0;
-    if (!a)
-        return NULL;
-    tensor_ensure_executed(a);
-    if (!a->data || a->numel == 0)
+    if (!has_data(a, 1))
         return NULL;
     double* buf = cml_malloc(a->numel * sizeof(double));
     if (!buf)
@@ -166,10 +176,7 @@ static void central_moments(Tensor* a, double* mean, double* m2, double* m3, dou
  * @return (float)
  */
 float tensor_skewness(Tensor* a) {
-    if (!a)
-        return 0.0f;
-    tensor_ensure_executed(a);
-    if (!a->data || a->numel == 0)
+    if (!has_data(a, 1))
         return 0.0f;
     double mean, m2, m3, m4;
     central_moments(a, &mean, &m2, &m3, &m4);
@@ -182,10 +189,7 @@ float tensor_skewness(Tensor* a) {
  * @return (float)
  */
 float tensor_kurtosis(Tensor* a) {
-    if (!a)
-        return 0.0f;
-    tensor_ensure_executed(a);
-    if (!a->data || a->numel == 0)
+    if (!has_data(a, 1))
         return 0.0f;
     double mean, m2, m3, m4;
     central_moments(a, &mean, &m2, &m3, &m4);
@@ -198,10 +202,7 @@ float tensor_kurtosis(Tensor* a) {
  * @return (float)
  */
 float tensor_nanmean(Tensor* a) {
-    if (!a)
-        return 0.0f;
-    tensor_ensure_executed(a);
-    if (!a->data)
+    if (!has_data(a, 0))
         return 0.0f;
     double s   = 0.0;
     size_t cnt = 0;
@@ -221,10 +222,7 @@ float tensor_nanmean(Tensor* a) {
  * @return (float)
  */
 float tensor_nansum(Tensor* a) {
-    if (!a)
-        return 0.0f;
-    tensor_ensure_executed(a);
-    if (!a->data)
+    if (!has_data(a, 0))
         return 0.0f;
     double s = 0.0;
     for (size_t i = 0; i < a->numel; i++) {
@@ -325,29 +323,22 @@ static int sorted_contains(const double* s, int n, double v) {
  */
 Tensor* tensor_intersect1d(Tensor* a, Tensor* b) {
     int na = 0, nb = 0;
-    double* ua = sorted_unique_values(a, &na);
-    double* ub = sorted_unique_values(b, &nb);
-    if (!ua || !ub) {
-        cml_free(ua);
-        cml_free(ub);
-        return NULL;
+    double* ua     = sorted_unique_values(a, &na);
+    double* ub     = sorted_unique_values(b, &nb);
+    double* out    = ua && ub ? cml_malloc((size_t)(na < nb ? na : nb) * sizeof(double) + 1) : NULL;
+    Tensor* result = NULL;
+    if (out) {
+        int k = 0;
+        for (int i = 0, j = 0; i < na && j < nb;) {
+            if (ua[i] < ub[j])
+                i++;
+            else if (ua[i] > ub[j])
+                j++;
+            else
+                out[k++] = ua[i++], j++;
+        }
+        result = tensor_vec_like(out, k, a);
     }
-    double* out = cml_malloc((size_t)(na < nb ? na : nb) * sizeof(double) + 1);
-    if (!out) {
-        cml_free(ua);
-        cml_free(ub);
-        return NULL;
-    }
-    int k = 0;
-    for (int i = 0, j = 0; i < na && j < nb;) {
-        if (ua[i] < ub[j])
-            i++;
-        else if (ua[i] > ub[j])
-            j++;
-        else
-            out[k++] = ua[i++], j++;
-    }
-    Tensor* result = tensor_vec_like(out, k, a);
     cml_free(ua);
     cml_free(ub);
     cml_free(out);
@@ -362,34 +353,27 @@ Tensor* tensor_intersect1d(Tensor* a, Tensor* b) {
  */
 Tensor* tensor_union1d(Tensor* a, Tensor* b) {
     int na = 0, nb = 0;
-    double* ua = sorted_unique_values(a, &na);
-    double* ub = sorted_unique_values(b, &nb);
-    if (!ua || !ub) {
-        cml_free(ua);
-        cml_free(ub);
-        return NULL;
-    }
-    double* out = cml_malloc((size_t)(na + nb) * sizeof(double) + 1);
-    if (!out) {
-        cml_free(ua);
-        cml_free(ub);
-        return NULL;
-    }
-    int k = 0, i = 0, j = 0;
-    while (i < na || j < nb) {
-        double v;
-        if (j >= nb || (i < na && ua[i] < ub[j]))
-            v = ua[i++];
-        else if (i >= na || ub[j] < ua[i])
-            v = ub[j++];
-        else {
-            v = ua[i++];
-            j++;
+    double* ua     = sorted_unique_values(a, &na);
+    double* ub     = sorted_unique_values(b, &nb);
+    double* out    = ua && ub ? cml_malloc((size_t)(na + nb) * sizeof(double) + 1) : NULL;
+    Tensor* result = NULL;
+    if (out) {
+        int k = 0, i = 0, j = 0;
+        while (i < na || j < nb) {
+            double v;
+            if (j >= nb || (i < na && ua[i] < ub[j]))
+                v = ua[i++];
+            else if (i >= na || ub[j] < ua[i])
+                v = ub[j++];
+            else {
+                v = ua[i++];
+                j++;
+            }
+            if (k == 0 || out[k - 1] != v)
+                out[k++] = v;
         }
-        if (k == 0 || out[k - 1] != v)
-            out[k++] = v;
+        result = tensor_vec_like(out, k, a);
     }
-    Tensor* result = tensor_vec_like(out, k, a);
     cml_free(ua);
     cml_free(ub);
     cml_free(out);
@@ -404,23 +388,17 @@ Tensor* tensor_union1d(Tensor* a, Tensor* b) {
  */
 Tensor* tensor_setdiff1d(Tensor* a, Tensor* b) {
     int na = 0, nb = 0;
-    double* ua = sorted_unique_values(a, &na);
-    double* ub = sorted_unique_values(b, &nb);
-    if (!ua) {
-        cml_free(ub);
-        return NULL;
+    double* ua     = sorted_unique_values(a, &na);
+    double* ub     = sorted_unique_values(b, &nb);
+    double* out    = ua ? cml_malloc((size_t)na * sizeof(double) + 1) : NULL;
+    Tensor* result = NULL;
+    if (out) {
+        int k = 0;
+        for (int i = 0; i < na; i++)
+            if (!ub || !sorted_contains(ub, nb, ua[i]))
+                out[k++] = ua[i];
+        result = tensor_vec_like(out, k, a);
     }
-    double* out = cml_malloc((size_t)na * sizeof(double) + 1);
-    if (!out) {
-        cml_free(ua);
-        cml_free(ub);
-        return NULL;
-    }
-    int k = 0;
-    for (int i = 0; i < na; i++)
-        if (!ub || !sorted_contains(ub, nb, ua[i]))
-            out[k++] = ua[i];
-    Tensor* result = tensor_vec_like(out, k, a);
     cml_free(ua);
     cml_free(ub);
     cml_free(out);
@@ -434,10 +412,7 @@ Tensor* tensor_setdiff1d(Tensor* a, Tensor* b) {
  * @return (Tensor*)
  */
 Tensor* tensor_isin(Tensor* a, Tensor* b) {
-    if (!a)
-        return NULL;
-    tensor_ensure_executed(a);
-    if (!a->data)
+    if (!has_data(a, 0))
         return NULL;
     int nb      = 0;
     double* ub  = sorted_unique_values(b, &nb);
@@ -460,10 +435,7 @@ Tensor* tensor_isin(Tensor* a, Tensor* b) {
  * @return (float)
  */
 float tensor_ptp(Tensor* a) {
-    if (!a)
-        return 0.0f;
-    tensor_ensure_executed(a);
-    if (!a->data || a->numel == 0)
+    if (!has_data(a, 1))
         return 0.0f;
     double lo = num_at(a, 0), hi = lo;
     for (size_t i = 1; i < a->numel; i++) {
@@ -513,10 +485,7 @@ float tensor_mode(Tensor* a) {
  * @return (float)
  */
 float tensor_entropy(Tensor* a, float base) {
-    if (!a)
-        return 0.0f;
-    tensor_ensure_executed(a);
-    if (!a->data || a->numel == 0)
+    if (!has_data(a, 1))
         return 0.0f;
     double sum = 0.0;
     for (size_t i = 0; i < a->numel; i++) {
@@ -545,10 +514,7 @@ float tensor_entropy(Tensor* a, float base) {
  * @return (float)
  */
 float tensor_gmean(Tensor* a) {
-    if (!a)
-        return 0.0f;
-    tensor_ensure_executed(a);
-    if (!a->data || a->numel == 0)
+    if (!has_data(a, 1))
         return 0.0f;
     double s = 0.0;
     for (size_t i = 0; i < a->numel; i++) {
@@ -568,10 +534,7 @@ float tensor_gmean(Tensor* a) {
  * @return (float)
  */
 float tensor_hmean(Tensor* a) {
-    if (!a)
-        return 0.0f;
-    tensor_ensure_executed(a);
-    if (!a->data || a->numel == 0)
+    if (!has_data(a, 1))
         return 0.0f;
     double s = 0.0;
     for (size_t i = 0; i < a->numel; i++) {
@@ -636,10 +599,7 @@ float tensor_trim_mean(Tensor* a, float proportion) {
  * @return (float)
  */
 float tensor_sem(Tensor* a) {
-    if (!a)
-        return 0.0f;
-    tensor_ensure_executed(a);
-    if (!a->data || a->numel < 2)
+    if (!has_data(a, 2))
         return 0.0f;
     size_t n  = a->numel;
     double mu = 0.0;

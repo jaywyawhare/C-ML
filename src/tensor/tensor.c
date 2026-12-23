@@ -117,12 +117,7 @@ Tensor* tensor_create(DType dtype, DeviceType device, int ndim, const int* shape
 
     t->requires_grad = requires_grad;
     t->is_executed   = true;
-    t->ir_context    = NULL;
-    t->ir_node       = NULL;
-    t->grad          = NULL;
     t->ref_count     = 1;
-    t->external_refs = 0;
-    t->base          = NULL;
     t->strides       = compute_contiguous_strides(t->shape, ndim);
     if (!t->strides && ndim > 0) {
         cml_free(t->data);
@@ -130,17 +125,8 @@ Tensor* tensor_create(DType dtype, DeviceType device, int ndim, const int* shape
         cml_free(t);
         return NULL;
     }
-    t->storage_offset    = 0;
-    t->is_contiguous     = true;
-    t->buffer_handle     = NULL;
-    t->user_data         = NULL;
-    t->retains_grad      = false;
-    t->quant_type        = CML_QUANT_NONE;
-    t->quant_data        = NULL;
-    t->quant_data_bytes  = 0;
-    t->quant_block_size  = 0;
-    t->owns_data         = true;
-    t->from_buffer_cache = false;
+    t->is_contiguous = true;
+    t->owns_data     = true;
 
     t->numel = numel;
 
@@ -948,16 +934,11 @@ Tensor* tensor_from_ir_node(struct IRNode* node, CMLGraph_t ir_context) {
         t->device = node->output_device;
     }
 
-    t->is_executed = false;
-    t->data        = NULL;
-    t->owns_data   = true;
+    t->owns_data = true;
 
     t->requires_grad = node->requires_grad;
-    t->grad          = NULL;
 
-    t->ref_count     = 1;
-    t->external_refs = 0;
-    t->base          = NULL;
+    t->ref_count = 1;
 
     t->strides = compute_contiguous_strides(t->shape, t->ndim);
     if (!t->strides && t->ndim > 0) {
@@ -965,16 +946,7 @@ Tensor* tensor_from_ir_node(struct IRNode* node, CMLGraph_t ir_context) {
         cml_free(t);
         return NULL;
     }
-    t->storage_offset    = 0;
-    t->is_contiguous     = true;
-    t->buffer_handle     = NULL;
-    t->user_data         = NULL;
-    t->retains_grad      = false;
-    t->quant_type        = CML_QUANT_NONE;
-    t->quant_data        = NULL;
-    t->quant_data_bytes  = 0;
-    t->quant_block_size  = 0;
-    t->from_buffer_cache = false;
+    t->is_contiguous = true;
 
     node->output = t;
 
@@ -1427,18 +1399,22 @@ Tensor* tensor_from_array_2d(const float* data, int rows, int cols) {
 }
 
 /**
+ * Config holding the global default dtype and device.
+ * @return (TensorConfig)
+ */
+static TensorConfig default_config(void) {
+    return (TensorConfig){cml_get_default_dtype(), cml_get_default_device(), true, true};
+}
+
+/**
  * Convenience [rows, cols] zero tensor with default dtype/device.
  * @param rows (int)
  * @param cols (int)
  * @return (Tensor*)
  */
 Tensor* tensor_zeros_2d(int rows, int cols) {
-    int shape[2] = {rows, cols};
-
-    DType dtype         = cml_get_default_dtype();
-    DeviceType device   = cml_get_default_device();
-    TensorConfig config = (TensorConfig){dtype, device, true, true};
-    return tensor_zeros(shape, 2, &config);
+    TensorConfig config = default_config();
+    return tensor_zeros((int[]){rows, cols}, 2, &config);
 }
 
 /**
@@ -1448,12 +1424,8 @@ Tensor* tensor_zeros_2d(int rows, int cols) {
  * @return (Tensor*)
  */
 Tensor* tensor_ones_2d(int rows, int cols) {
-    int shape[2] = {rows, cols};
-
-    DType dtype         = cml_get_default_dtype();
-    DeviceType device   = cml_get_default_device();
-    TensorConfig config = (TensorConfig){dtype, device, true, true};
-    return tensor_ones(shape, 2, &config);
+    TensorConfig config = default_config();
+    return tensor_ones((int[]){rows, cols}, 2, &config);
 }
 
 /**
@@ -1463,12 +1435,8 @@ Tensor* tensor_ones_2d(int rows, int cols) {
  * @return (Tensor*)
  */
 Tensor* tensor_empty_2d(int rows, int cols) {
-    int shape[2] = {rows, cols};
-
-    DType dtype         = cml_get_default_dtype();
-    DeviceType device   = cml_get_default_device();
-    TensorConfig config = (TensorConfig){dtype, device, true, true};
-    return tensor_empty(shape, 2, &config);
+    TensorConfig config = default_config();
+    return tensor_empty((int[]){rows, cols}, 2, &config);
 }
 
 /**
@@ -1627,6 +1595,16 @@ Tensor* tensor_randint(int low, int high, int* shape, int ndim, const TensorConf
 }
 
 /**
+ * Config that gives a new tensor the dtype and device of a.
+ * @param a (const Tensor*)
+ * @return (TensorConfig)
+ */
+static TensorConfig config_like(const Tensor* a) {
+    return (TensorConfig){
+        .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
+}
+
+/**
  * Zero tensor matching `a`'s shape, dtype, and device. NULL if `a` is NULL.
  * @param a (Tensor*)
  * @return (Tensor*)
@@ -1634,8 +1612,7 @@ Tensor* tensor_randint(int low, int high, int* shape, int ndim, const TensorConf
 Tensor* tensor_zeros_like(Tensor* a) {
     if (!a)
         return NULL;
-    TensorConfig config = {
-        .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
+    TensorConfig config = config_like(a);
     return tensor_zeros(a->shape, a->ndim, &config);
 }
 
@@ -1647,8 +1624,7 @@ Tensor* tensor_zeros_like(Tensor* a) {
 Tensor* tensor_ones_like(Tensor* a) {
     if (!a)
         return NULL;
-    TensorConfig config = {
-        .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
+    TensorConfig config = config_like(a);
     return tensor_ones(a->shape, a->ndim, &config);
 }
 
@@ -1660,8 +1636,7 @@ Tensor* tensor_ones_like(Tensor* a) {
 Tensor* tensor_rand_like(Tensor* a) {
     if (!a)
         return NULL;
-    TensorConfig config = {
-        .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
+    TensorConfig config = config_like(a);
     return tensor_rand(a->shape, a->ndim, &config);
 }
 
@@ -1673,8 +1648,7 @@ Tensor* tensor_rand_like(Tensor* a) {
 Tensor* tensor_randn_like(Tensor* a) {
     if (!a)
         return NULL;
-    TensorConfig config = {
-        .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
+    TensorConfig config = config_like(a);
     return tensor_randn(a->shape, a->ndim, &config);
 }
 
@@ -1687,8 +1661,7 @@ Tensor* tensor_randn_like(Tensor* a) {
 Tensor* tensor_full_like(Tensor* a, float value) {
     if (!a)
         return NULL;
-    TensorConfig config = {
-        .dtype = a->dtype, .device = a->device, .has_dtype = true, .has_device = true};
+    TensorConfig config = config_like(a);
     return tensor_full(a->shape, a->ndim, &config, value);
 }
 
@@ -1702,38 +1675,16 @@ Tensor* tensor_squeeze(Tensor* a, int dim) {
     if (!a)
         return NULL;
 
-    int new_ndim = 0;
-    for (int i = 0; i < a->ndim; i++) {
-        if (dim >= 0) {
-            if (i == dim && a->shape[i] == 1)
-                continue;
-        } else {
-            if (a->shape[i] == 1)
-                continue;
-        }
-        new_ndim++;
-    }
-    if (new_ndim == 0)
-        new_ndim = 1;
-
-    int* new_shape = cml_malloc((size_t)new_ndim * sizeof(int));
+    int* new_shape = cml_malloc((size_t)(a->ndim + 1) * sizeof(int));
     if (!new_shape)
         return NULL;
 
-    int j = 0;
-    for (int i = 0; i < a->ndim; i++) {
-        if (dim >= 0) {
-            if (i == dim && a->shape[i] == 1)
-                continue;
-        } else {
-            if (a->shape[i] == 1)
-                continue;
-        }
-        if (j < new_ndim)
-            new_shape[j++] = a->shape[i];
-    }
-    if (j == 0)
-        new_shape[0] = 1;
+    int new_ndim = 0;
+    for (int i = 0; i < a->ndim; i++)
+        if (a->shape[i] != 1 || (dim >= 0 && i != dim))
+            new_shape[new_ndim++] = a->shape[i];
+    if (new_ndim == 0)
+        new_shape[new_ndim++] = 1;
 
     Tensor* result = tensor_reshape(a, new_shape, new_ndim);
     cml_free(new_shape);
@@ -1840,6 +1791,48 @@ Tensor** tensor_chunk(Tensor* a, int chunks, int dim, int* out_count) {
 }
 
 /**
+ * Eager tensor drawn uniformly from [-bound, bound).
+ * @param shape (int*)
+ * @param ndim (int)
+ * @param bound (float)
+ * @param config (const TensorConfig*)
+ * @return (Tensor*)
+ */
+static Tensor* init_uniform(int* shape, int ndim, float bound, const TensorConfig* config) {
+    Tensor* t = tensor_rand(shape, ndim, config);
+    if (!t)
+        return NULL;
+    if (tensor_ensure_executed(t) != 0) {
+        tensor_free(t);
+        return NULL;
+    }
+    for (size_t i = 0; i < t->numel; i++)
+        tensor_set_float(t, i, tensor_get_float(t, i) * 2.0f * bound - bound);
+    return t;
+}
+
+/**
+ * Eager tensor drawn from a zero-mean normal distribution with the given standard deviation.
+ * @param shape (int*)
+ * @param ndim (int)
+ * @param std_val (float)
+ * @param config (const TensorConfig*)
+ * @return (Tensor*)
+ */
+static Tensor* init_normal(int* shape, int ndim, float std_val, const TensorConfig* config) {
+    Tensor* t = tensor_randn(shape, ndim, config);
+    if (!t)
+        return NULL;
+    if (tensor_ensure_executed(t) != 0) {
+        tensor_free(t);
+        return NULL;
+    }
+    for (size_t i = 0; i < t->numel; i++)
+        tensor_set_float(t, i, tensor_get_float(t, i) * std_val);
+    return t;
+}
+
+/**
  * Kaiming/He uniform init: uniform over [-bound, bound) with bound = sqrt(6/fan_in).
  * @param shape (int*)
  * @param ndim (int)
@@ -1848,17 +1841,7 @@ Tensor** tensor_chunk(Tensor* a, int chunks, int dim, int* out_count) {
  * @return (Tensor*)
  */
 Tensor* tensor_kaiming_uniform(int* shape, int ndim, int fan_in, const TensorConfig* config) {
-    Tensor* t = tensor_rand(shape, ndim, config);
-    if (!t)
-        return NULL;
-    if (tensor_ensure_executed(t) != 0) {
-        tensor_free(t);
-        return NULL;
-    }
-    float bound = sqrtf(6.0f / (float)fan_in);
-    for (size_t i = 0; i < t->numel; i++)
-        tensor_set_float(t, i, tensor_get_float(t, i) * 2.0f * bound - bound);
-    return t;
+    return init_uniform(shape, ndim, sqrtf(6.0f / (float)fan_in), config);
 }
 
 /**
@@ -1870,17 +1853,7 @@ Tensor* tensor_kaiming_uniform(int* shape, int ndim, int fan_in, const TensorCon
  * @return (Tensor*)
  */
 Tensor* tensor_kaiming_normal(int* shape, int ndim, int fan_in, const TensorConfig* config) {
-    Tensor* t = tensor_randn(shape, ndim, config);
-    if (!t)
-        return NULL;
-    if (tensor_ensure_executed(t) != 0) {
-        tensor_free(t);
-        return NULL;
-    }
-    float std_val = sqrtf(2.0f / (float)fan_in);
-    for (size_t i = 0; i < t->numel; i++)
-        tensor_set_float(t, i, tensor_get_float(t, i) * std_val);
-    return t;
+    return init_normal(shape, ndim, sqrtf(2.0f / (float)fan_in), config);
 }
 
 /**
@@ -1894,17 +1867,7 @@ Tensor* tensor_kaiming_normal(int* shape, int ndim, int fan_in, const TensorConf
  */
 Tensor* tensor_glorot_uniform(int* shape, int ndim, int fan_in, int fan_out,
                               const TensorConfig* config) {
-    Tensor* t = tensor_rand(shape, ndim, config);
-    if (!t)
-        return NULL;
-    if (tensor_ensure_executed(t) != 0) {
-        tensor_free(t);
-        return NULL;
-    }
-    float bound = sqrtf(6.0f / (float)(fan_in + fan_out));
-    for (size_t i = 0; i < t->numel; i++)
-        tensor_set_float(t, i, tensor_get_float(t, i) * 2.0f * bound - bound);
-    return t;
+    return init_uniform(shape, ndim, sqrtf(6.0f / (float)(fan_in + fan_out)), config);
 }
 
 /**
@@ -1918,17 +1881,7 @@ Tensor* tensor_glorot_uniform(int* shape, int ndim, int fan_in, int fan_out,
  */
 Tensor* tensor_xavier_normal(int* shape, int ndim, int fan_in, int fan_out,
                              const TensorConfig* config) {
-    Tensor* t = tensor_randn(shape, ndim, config);
-    if (!t)
-        return NULL;
-    if (tensor_ensure_executed(t) != 0) {
-        tensor_free(t);
-        return NULL;
-    }
-    float std_val = sqrtf(2.0f / (float)(fan_in + fan_out));
-    for (size_t i = 0; i < t->numel; i++)
-        tensor_set_float(t, i, tensor_get_float(t, i) * std_val);
-    return t;
+    return init_normal(shape, ndim, sqrtf(2.0f / (float)(fan_in + fan_out)), config);
 }
 
 /**

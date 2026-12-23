@@ -228,6 +228,22 @@ SymExpr* sym_min_expr(SymExpr* a, SymExpr* b) { return sym_binop(SYM_MIN, a, b);
 SymExpr* sym_max_expr(SymExpr* a, SymExpr* b) { return sym_binop(SYM_MAX, a, b); }
 
 /**
+ * Bound a product or quotient by its value at the corners of its operands' ranges.
+ * @param e (const SymExpr*) SYM_MUL or SYM_DIV
+ * @param upper (bool) - true for the upper bound, false for the lower
+ * @return (int64_t)
+ */
+static int64_t corner_bound(const SymExpr* e, bool upper) {
+    int64_t (*op)(int64_t, int64_t)   = e->type == SYM_DIV ? i64_sat_div : i64_sat_mul;
+    int64_t (*pick)(int64_t, int64_t) = upper ? i64_max : i64_min;
+    int64_t a_min = sym_expr_min(e->binop.left), a_max = sym_expr_max(e->binop.left);
+    int64_t b_min = sym_expr_min(e->binop.right), b_max = sym_expr_max(e->binop.right);
+    if (e->type == SYM_DIV && b_min <= 0 && b_max >= 0)
+        return upper ? INT64_MAX : INT64_MIN;
+    return pick(pick(op(a_min, b_min), op(a_min, b_max)), pick(op(a_max, b_min), op(a_max, b_max)));
+}
+
+/**
  * Lower bound of an expression over its variable ranges via interval arithmetic.
  * @param e (const SymExpr*)
  * @return (int64_t)
@@ -242,26 +258,9 @@ int64_t sym_expr_min(const SymExpr* e) {
         return e->var.vmin;
     case SYM_ADD:
         return i64_sat_add(sym_expr_min(e->binop.left), sym_expr_min(e->binop.right));
-    case SYM_MUL: {
-        int64_t a_min = sym_expr_min(e->binop.left);
-        int64_t a_max = sym_expr_max(e->binop.left);
-        int64_t b_min = sym_expr_min(e->binop.right);
-        int64_t b_max = sym_expr_max(e->binop.right);
-        int64_t p1 = i64_sat_mul(a_min, b_min), p2 = i64_sat_mul(a_min, b_max);
-        int64_t p3 = i64_sat_mul(a_max, b_min), p4 = i64_sat_mul(a_max, b_max);
-        return i64_min(i64_min(p1, p2), i64_min(p3, p4));
-    }
-    case SYM_DIV: {
-        int64_t b_min = sym_expr_min(e->binop.right);
-        int64_t b_max = sym_expr_max(e->binop.right);
-        int64_t a_min = sym_expr_min(e->binop.left);
-        int64_t a_max = sym_expr_max(e->binop.left);
-        if (b_min <= 0 && b_max >= 0)
-            return INT64_MIN;
-        int64_t p1 = i64_sat_div(a_min, b_min), p2 = i64_sat_div(a_min, b_max);
-        int64_t p3 = i64_sat_div(a_max, b_min), p4 = i64_sat_div(a_max, b_max);
-        return i64_min(i64_min(p1, p2), i64_min(p3, p4));
-    }
+    case SYM_MUL:
+    case SYM_DIV:
+        return corner_bound(e, false);
     case SYM_MOD: {
         int64_t m = i64_abs_max(sym_expr_min(e->binop.right), sym_expr_max(e->binop.right));
         if (m <= 0)
@@ -294,26 +293,9 @@ int64_t sym_expr_max(const SymExpr* e) {
         return e->var.vmax;
     case SYM_ADD:
         return i64_sat_add(sym_expr_max(e->binop.left), sym_expr_max(e->binop.right));
-    case SYM_MUL: {
-        int64_t a_min = sym_expr_min(e->binop.left);
-        int64_t a_max = sym_expr_max(e->binop.left);
-        int64_t b_min = sym_expr_min(e->binop.right);
-        int64_t b_max = sym_expr_max(e->binop.right);
-        int64_t p1 = i64_sat_mul(a_min, b_min), p2 = i64_sat_mul(a_min, b_max);
-        int64_t p3 = i64_sat_mul(a_max, b_min), p4 = i64_sat_mul(a_max, b_max);
-        return i64_max(i64_max(p1, p2), i64_max(p3, p4));
-    }
-    case SYM_DIV: {
-        int64_t b_min = sym_expr_min(e->binop.right);
-        int64_t b_max = sym_expr_max(e->binop.right);
-        int64_t a_min = sym_expr_min(e->binop.left);
-        int64_t a_max = sym_expr_max(e->binop.left);
-        if (b_min <= 0 && b_max >= 0)
-            return INT64_MAX;
-        int64_t p1 = i64_sat_div(a_min, b_min), p2 = i64_sat_div(a_min, b_max);
-        int64_t p3 = i64_sat_div(a_max, b_min), p4 = i64_sat_div(a_max, b_max);
-        return i64_max(i64_max(p1, p2), i64_max(p3, p4));
-    }
+    case SYM_MUL:
+    case SYM_DIV:
+        return corner_bound(e, true);
     case SYM_MOD: {
         int64_t m = i64_abs_max(sym_expr_min(e->binop.right), sym_expr_max(e->binop.right));
         if (m <= 0)
