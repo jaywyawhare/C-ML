@@ -144,3 +144,13 @@ double* num_pairwise(Tensor* a, Tensor* b) {
     cml_free(y);
     return out;
 }
+
+/**
+ * Gradient-free float32 config on t's device.
+ * @param t (const Tensor*)
+ * @return (TensorConfig)
+ */
+TensorConfig cml_f32_config_like(const Tensor* t) {
+    return (TensorConfig){
+        .dtype = DTYPE_FLOAT32, .device = t->device, .has_dtype = true, .has_device = true};
+}

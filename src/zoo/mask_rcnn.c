@@ -365,19 +365,6 @@ static int mask_head(const MaskRCNN* net, Tensor** feats, const float* boxes, co
     return rc;
 }
 
-/**
- * Wrap @p n floats from @p data as a caller-owned CPU tensor of the given shape (NULL if n == 0).
- * @param data (const float*)
- * @param shape (const int*)
- * @param ndim (int)
- * @return (Tensor*)
- */
-static Tensor* to_tensor(const float* data, const int* shape, int ndim) {
-    TensorConfig tc = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return shape[0] > 0 ? tensor_from_data(data, shape, ndim, &tc) : NULL;
-}
-
 static Tensor* mask_rcnn_forward(Module* module, Tensor* input);
 
 /**
@@ -489,11 +476,11 @@ int cml_zoo_mask_rcnn_detect(Module* model, Tensor* images, MaskRCNNDetections* 
     if (rc == 0 && N > 0) {
         int s4[2] = {N, 4}, s1[1] = {N}, sm[4] = {N, 1, Mo, Mo};
         out->num_detections = N;
-        out->boxes          = to_tensor(boxes.data, s4, 2);
-        out->scores         = to_tensor(scores.data, s1, 1);
-        out->labels         = to_tensor(labels.data, s1, 1);
-        out->image_ids      = to_tensor(ids.data, s1, 1);
-        out->masks          = to_tensor(masks.data, sm, 4);
+        out->boxes          = zoo_host_tensor(boxes.data, s4, 2);
+        out->scores         = zoo_host_tensor(scores.data, s1, 1);
+        out->labels         = zoo_host_tensor(labels.data, s1, 1);
+        out->image_ids      = zoo_host_tensor(ids.data, s1, 1);
+        out->masks          = zoo_host_tensor(masks.data, sm, 4);
         if (!out->boxes || !out->scores || !out->labels || !out->image_ids || !out->masks) {
             cml_zoo_mask_rcnn_detections_free(out);
             rc = -1;

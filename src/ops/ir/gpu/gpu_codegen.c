@@ -1337,16 +1337,6 @@ static bool is_unary_op(UOpType type) {
 }
 
 /**
- * True for whole-tensor reduction ops (sum, mean, max/min, prod).
- * @param type (UOpType)
- * @return (bool)
- */
-static bool is_reduction(UOpType type) {
-    return type == UOP_SUM || type == UOP_MEAN || type == UOP_MAX_REDUCE ||
-           type == UOP_MIN_REDUCE || type == UOP_PROD;
-}
-
-/**
  * Allocate device memory and copy `numel` host floats to it; returns the device ptr or NULL.
  * @param cg (CMLGPUCodegen*)
  * @param host_data (float*)
@@ -1465,7 +1455,7 @@ static bool gpu_node_supported(struct IRNode* node) {
                 return false;
         return true;
     }
-    if (is_reduction(type))
+    if (cml_gpu_is_full_reduce(type))
         return node->num_inputs >= 1 && out->numel == 1 && node->inputs[0]->numel > 0;
     if (type == UOP_MATMUL) {
         if (node->num_inputs < 2)
@@ -1615,7 +1605,7 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
                                 : type == UOP_LEAKY_RELU ? (cp ? cp->min_val : 0.01f)
                                                          : 0.0f;
         mod                   = gpu_build_unary_op(ctx, type, fn_name, param, cg);
-    } else if (is_reduction(type)) {
+    } else if (cml_gpu_is_full_reduce(type)) {
         mod = gpu_build_reduction(ctx, type, fn_name, cg);
     } else if (type == UOP_MATMUL) {
         mod = gpu_build_matmul(ctx, fn_name, cg);
@@ -1690,7 +1680,7 @@ static int gpu_execute_node(CMLGPUCodegen* cg, struct IRNode* node) {
     unary_cleanup:
         gpu_free(cg, d_in);
         gpu_free(cg, d_out);
-    } else if (is_reduction(type)) {
+    } else if (cml_gpu_is_full_reduce(type)) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
             goto fallback;
 

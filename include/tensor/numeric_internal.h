@@ -13,6 +13,13 @@
 double num_at(Tensor* t, size_t i);
 
 /**
+ * Gradient-free float32 config on t's device.
+ * @param t (const Tensor*)
+ * @return (TensorConfig)
+ */
+TensorConfig cml_f32_config_like(const Tensor* t);
+
+/**
  * Realize t; false when it has no host data.
  * @param t (Tensor*)
  * @return (bool)

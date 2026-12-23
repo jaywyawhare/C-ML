@@ -521,11 +521,6 @@ static int exec_reduce(CMLMetalBackend* b,
 }
 
 
-static bool is_view_op(UOpType type) {
-    return type == UOP_RESHAPE || type == UOP_EXPAND || type == UOP_PERMUTE ||
-           type == UOP_STRIDE  || type == UOP_SLICE;
-}
-
 static bool is_gpu_supported(UOpType type) {
     switch (type) {
     case UOP_MATMUL:
@@ -541,11 +536,6 @@ static bool is_gpu_supported(UOpType type) {
     default:
         return false;
     }
-}
-
-static bool is_full_reduce(UOpType type) {
-    return type == UOP_SUM || type == UOP_MEAN || type == UOP_MAX_REDUCE ||
-           type == UOP_MIN_REDUCE || type == UOP_PROD;
 }
 
 /**
@@ -567,7 +557,7 @@ static bool mtl_node_eligible(struct IRNode* node) {
                a->shape[1] == bt->shape[0] && out->shape[0] == a->shape[0] &&
                out->shape[1] == bt->shape[1];
     }
-    if (is_full_reduce(node->type))
+    if (cml_gpu_is_full_reduce(node->type))
         return node->num_inputs == 1 && out->numel == 1 && node->inputs[0]->numel > 0;
     if (node->type == UOP_FILL) return node->num_inputs == 0;
     if (node->type == UOP_ELU) {
@@ -613,7 +603,7 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
 
         Tensor* out = node->output;
 
-        if (is_view_op(node->type)) {
+        if (cml_gpu_is_view_op(node->type)) {
             sync_inputs_to_host(backend, node, live);
             if (cpu_execute_node(node) != 0) {
                 status = -1;
@@ -827,7 +817,7 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
                     void* cached_dpso = mtl_dyn_pipeline(backend, node->type);
                     if (!cached_dpso) { rc = -1; goto check_rc; }
 
-                    if (is_full_reduce(node->type)) {
+                    if (cml_gpu_is_full_reduce(node->type)) {
                         rc = exec_reduce(backend, backend->command_queue, cached_dpso,
                                          bufs_in[0], gpu_out, node->inputs[0]->numel,
                                          node->type == UOP_MEAN);

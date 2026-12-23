@@ -206,6 +206,23 @@ Tensor* zoo_position_ids(int start, int seq);
 Tensor* zoo_first_token(Tensor* x);
 
 /**
+ * Split [B, S, H*D] into attention heads [B, H, S, D].
+ * @param x (Tensor*)
+ * @param n_head (int)
+ * @return (Tensor*)
+ */
+Tensor* zoo_split_heads(Tensor* x, int n_head);
+
+/**
+ * Copy floats into a caller-owned CPU tensor.
+ * @param data (const float*)
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @return (Tensor*) - NULL when the first dimension is 0
+ */
+Tensor* zoo_host_tensor(const float* data, const int* shape, int ndim);
+
+/**
  * Stack of torchvision-style bottleneck residual blocks; the first applies stride/projection.
  * @param num_blocks (int)
  * @param in_channels (int)

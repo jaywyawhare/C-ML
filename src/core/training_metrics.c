@@ -1423,11 +1423,11 @@ void training_metrics_set_expected_epochs(size_t num_epochs) {
  * @param last_epoch (size_t) - zero-based index of the last epoch run
  * @return (void)
  */
-void training_metrics_mark_early_stop(size_t actual_epochs) {
+void training_metrics_mark_early_stop(size_t last_epoch) {
     if (!g_global_metrics)
         return;
     g_global_metrics->early_stopped = true;
-    g_global_metrics->actual_epochs = actual_epochs + 1;
+    g_global_metrics->actual_epochs = last_epoch + 1;
     if (g_global_metrics->actual_epochs < g_global_metrics->num_epochs) {
         g_global_metrics->num_epochs = g_global_metrics->actual_epochs;
     }

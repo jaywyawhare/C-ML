@@ -11,17 +11,6 @@
 #include "ops/uops.h"
 
 /**
- * Grad-free float32 config matching a tensor's device.
- * @param t (Tensor*)
- * @return (TensorConfig)
- */
-static TensorConfig cfg_of(Tensor* t) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = t->device, .has_dtype = true, .has_device = true};
-    return c;
-}
-
-/**
  * Realize a (possibly lazy) tensor into a fresh grad-free float32 copy.
  * @param src (Tensor*)
  * @return (Tensor*)
@@ -29,7 +18,7 @@ static TensorConfig cfg_of(Tensor* t) {
 static Tensor* detach_copy(Tensor* src) {
     if (!src || tensor_ensure_executed(src) != 0)
         return NULL;
-    TensorConfig cfg = cfg_of(src);
+    TensorConfig cfg = cml_f32_config_like(src);
     Tensor* out      = cml_zeros(src->shape, src->ndim, &cfg);
     if (!out)
         return NULL;
@@ -254,7 +243,7 @@ Tensor* cml_jacrev(CMLTransformFn f, void* ud, Tensor** inputs, int n, int argnu
         goto fail;
     size_t ny = tensor_numel(y0->shape, y0->ndim);
 
-    TensorConfig cfg = cfg_of(x);
+    TensorConfig cfg = cml_f32_config_like(x);
     int jsh[2]       = {(int)ny, (int)nx};
     jac              = cml_zeros(jsh, 2, &cfg);
     float* jd        = jac ? (float*)tensor_data_ptr(jac) : NULL;
@@ -266,7 +255,7 @@ Tensor* cml_jacrev(CMLTransformFn f, void* ud, Tensor** inputs, int n, int argnu
         Tensor* yi = f(inputs, n, ud);
         if (!yi || tensor_numel(yi->shape, yi->ndim) != ny)
             goto fail;
-        TensorConfig ycfg = cfg_of(yi);
+        TensorConfig ycfg = cml_f32_config_like(yi);
         Tensor* basis     = cml_zeros(yi->shape, yi->ndim, &ycfg);
         if (!basis || !tensor_data_ptr(basis))
             goto fail;
@@ -392,7 +381,7 @@ static Tensor* select_along_axis(Tensor* src, int axis, int idx) {
             if (k != axis)
                 nsh[w++] = sh[k];
     }
-    TensorConfig cfg = cfg_of(src);
+    TensorConfig cfg = cml_f32_config_like(src);
     Tensor* out      = cml_zeros(nsh, nd, &cfg);
     if (nsh != &one)
         free(nsh);
@@ -502,7 +491,7 @@ Tensor* cml_vmap(CMLTransformFn f, void* ud, Tensor** inputs, int n, const int* 
     for (int k = 0, w = 0; w < rndim; w++)
         rsh[w] = (w == out_axis) ? batch : outs[0]->shape[k++];
 
-    TensorConfig cfg = cfg_of(outs[0]);
+    TensorConfig cfg = cml_f32_config_like(outs[0]);
     result           = cml_zeros(rsh, rndim, &cfg);
     free(rsh);
     if (!result)
@@ -584,7 +573,7 @@ Tensor* cml_jvp(CMLForwardFn f, void* ctx, Tensor* x, Tensor* v) {
     SavedGradState st = grad_state_stash(x);
     Tensor* out       = NULL;
     Tensor* y         = f(x, ctx);
-    TensorConfig cfg  = y ? cfg_of(y) : cfg_of(x);
+    TensorConfig cfg  = y ? cml_f32_config_like(y) : cml_f32_config_like(x);
     Tensor* u         = y ? tensor_ones(y->shape, y->ndim, &cfg) : NULL;
     if (u) {
         u->requires_grad = true;
@@ -614,7 +603,7 @@ Tensor* cml_jacfwd(CMLForwardFn f, void* ctx, Tensor* x) {
         return NULL;
 
     size_t nx        = tensor_numel(x->shape, x->ndim);
-    TensorConfig cfg = cfg_of(x);
+    TensorConfig cfg = cml_f32_config_like(x);
     Tensor* e        = cml_zeros(x->shape, x->ndim, &cfg);
     if (!e)
         return NULL;

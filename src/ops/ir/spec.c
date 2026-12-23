@@ -2,6 +2,7 @@
 #include "ops/ir/internal.h"
 #include "ops/ir/schedule.h"
 #include "ops/ir/linearize.h"
+#include "tensor/dtype_access.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -76,17 +77,6 @@ static bool is_unary_op(UOpType t) {
 static bool is_reduce_op(UOpType t) { return uop_kind(t) == CML_UOP_KIND_REDUCE; }
 
 /**
- * True for any floating-point dtype, including the reduced-precision formats.
- * @param d (DType)
- * @return (bool)
- */
-static bool is_float_dtype(DType d) {
-    return d == DTYPE_FLOAT32 || d == DTYPE_FLOAT64 || d == DTYPE_FLOAT16 || d == DTYPE_BFLOAT16 ||
-           d == DTYPE_FLOAT8_E4M3 || d == DTYPE_FLOAT8_E5M2 || d == DTYPE_FLOAT8_E4M3_FNUZ ||
-           d == DTYPE_FLOAT8_E5M2_FNUZ;
-}
-
-/**
  * True for any signed or unsigned integer dtype.
  * @param d (DType)
  * @return (bool)
@@ -132,8 +122,8 @@ static void validate_tensor_level(CMLGraph_t graph, CMLSpecResult* result) {
         if (node->num_inputs >= 2 && node->inputs && node->inputs[0] && node->inputs[1]) {
             DType d0 = node->inputs[0]->dtype;
             DType d1 = node->inputs[1]->dtype;
-            if ((is_float_dtype(d0) && is_int_dtype(d1)) ||
-                (is_int_dtype(d0) && is_float_dtype(d1))) {
+            if ((cml_dtype_is_float(d0) && is_int_dtype(d1)) ||
+                (is_int_dtype(d0) && cml_dtype_is_float(d1))) {
                 if (is_binary_op(node->type)) {
                     spec_add_error(result, idx, "mixed int/float without cast", CML_SPEC_TENSOR);
                 }
@@ -426,13 +416,13 @@ CMLSpecResult* cml_spec_validate(CMLGraph_t graph, CMLSpecLevel level) {
     switch (level) {
     case CML_SPEC_PROGRAM:
         validate_program_level(graph, result);
-        /* fallthrough */
+        __attribute__((fallthrough));
     case CML_SPEC_LINEAR:
         validate_linear_level(graph, result);
-        /* fallthrough */
+        __attribute__((fallthrough));
     case CML_SPEC_KERNEL:
         validate_kernel_level(graph, result);
-        /* fallthrough */
+        __attribute__((fallthrough));
     case CML_SPEC_TENSOR:
         validate_tensor_level(graph, result);
         break;

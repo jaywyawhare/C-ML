@@ -11,27 +11,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Classify a UOp into a schedule item type (mirrors schedule.c)
- * @param type (UOpType)
- * @return (CMLScheduleItemType)
- */
-static CMLScheduleItemType classify_fusion_op(UOpType type) {
-    if (type == UOP_MATMUL)
-        return SCHED_MATMUL;
-    if (type == UOP_CONV2D)
-        return SCHED_CONV;
-    if (cml_schedule_is_elementwise(type))
-        return SCHED_ELEMENTWISE;
-    if (cml_schedule_is_reduction(type))
-        return SCHED_REDUCE;
-    if (cml_schedule_is_movement(type))
-        return SCHED_MOVEMENT;
-    return SCHED_CUSTOM;
-}
-
-/**
- * Determine the dominant type for a fusion group.
- * Priority: MATMUL/CONV > REDUCE > ELEMENTWISE > MOVEMENT
+ * Return the dominant type of two items: matmul, conv, reduce, elementwise, then movement.
  * @param a (CMLScheduleItemType)
  * @param b (CMLScheduleItemType)
  * @return (CMLScheduleItemType)
@@ -111,7 +91,7 @@ static int fusion_group_add_node(CMLFusionGroup* g, struct IRNode* node) {
     }
     g->nodes[g->num_nodes++] = node;
 
-    CMLScheduleItemType kind = classify_fusion_op(node->type);
+    CMLScheduleItemType kind = cml_schedule_classify(node->type);
     g->type                  = dominant_type(g->type, kind);
 
     size_t elems = node->output ? tensor_elems(node->output) : 0;
@@ -307,7 +287,7 @@ CMLFusionSchedule* cml_fusion_schedule_create(CMLGraph_t graph, const CMLSchedul
     while (node) {
         total_ops++;
 
-        CMLScheduleItemType kind = classify_fusion_op(node->type);
+        CMLScheduleItemType kind = cml_schedule_classify(node->type);
 
         if (kind == SCHED_MOVEMENT) {
             if (opts->enable_movement_fold && cur) {
@@ -586,32 +566,6 @@ void cml_fusion_schedule_free(CMLFusionSchedule* sched) {
 }
 
 /**
- * Human-readable name for a schedule item type.
- * @param type (CMLScheduleItemType)
- * @return (const char*)
- */
-static const char* fusion_sched_type_name(CMLScheduleItemType type) {
-    switch (type) {
-    case SCHED_ELEMENTWISE:
-        return "ELEMENTWISE";
-    case SCHED_REDUCE:
-        return "REDUCE";
-    case SCHED_MATMUL:
-        return "MATMUL";
-    case SCHED_CONV:
-        return "CONV";
-    case SCHED_MOVEMENT:
-        return "MOVEMENT";
-    case SCHED_COPY:
-        return "COPY";
-    case SCHED_CUSTOM:
-        return "CUSTOM";
-    default:
-        return "UNKNOWN";
-    }
-}
-
-/**
  * Print fusion statistics and each group's nodes (and memory plan) to stdout.
  * @param sched (const CMLFusionSchedule*)
  * @return (void)
@@ -634,7 +588,7 @@ void cml_fusion_schedule_print(const CMLFusionSchedule* sched) {
         if (!g)
             continue;
         printf("  [%d] %-12s  nodes=%d  color=%d  flops=%zu  mem=%zu  elim=%d\n", i,
-               fusion_sched_type_name(g->type), g->num_nodes, g->color, g->total_flops,
+               cml_schedule_type_name(g->type), g->num_nodes, g->color, g->total_flops,
                g->total_memory, g->num_eliminated);
         for (int j = 0; j < g->num_nodes; j++) {
             struct IRNode* nd = g->nodes[j];

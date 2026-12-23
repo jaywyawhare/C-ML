@@ -6,6 +6,7 @@
 #include "cml.h"
 #include "ops/uops.h"
 #include "core/threefry.h"
+#include "tensor/numeric_internal.h"
 
 #define LOG_2PI 1.8378770664093453f
 #define LOG_PI 1.1447298858494002f
@@ -65,27 +66,15 @@ static Tensor* lbeta(Tensor* a, Tensor* b) {
 /**
  * Execute t and allocate a detached float32 output of its shape for sampling; NULL on failure.
  * @param t (Tensor*)
- * @return (TensorConfig)
- */
-static TensorConfig cfg_of(Tensor* t) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = t->device, .has_dtype = true, .has_device = true};
-    return c;
-}
-
-/**
- * Execute t then allocate a detached float output of its shape, exposing the
- * output buffer, element count, and global RNG for elementwise sampling.
- * @param t (Tensor*)
- * @param od (float**)
- * @param n (size_t*)
- * @param rng (CMLRNGState**)
+ * @param od (float**) - receives the output buffer
+ * @param n (size_t*) - receives the element count
+ * @param rng (CMLRNGState**) - receives the global RNG
  * @return (Tensor*)
  */
 static Tensor* sampler_out(Tensor* t, float** od, size_t* n, CMLRNGState** rng) {
     if (!t || t->dtype != DTYPE_FLOAT32 || tensor_ensure_executed(t) != 0)
         return NULL;
-    TensorConfig cfg = cfg_of(t);
+    TensorConfig cfg = cml_f32_config_like(t);
     Tensor* out      = cml_zeros(t->shape, t->ndim, &cfg);
     if (!out)
         return NULL;
@@ -102,7 +91,7 @@ static Tensor* sampler_out(Tensor* t, float** od, size_t* n, CMLRNGState** rng) 
  * @return (Tensor*)
  */
 static Tensor* map_uniform_noise(Tensor* ref, float (*fn)(float)) {
-    TensorConfig cfg = cfg_of(ref);
+    TensorConfig cfg = cml_f32_config_like(ref);
     Tensor* u        = tensor_rand(ref->shape, ref->ndim, &cfg);
     if (!u || tensor_ensure_executed(u) != 0)
         return NULL;
@@ -154,7 +143,7 @@ static float cauchy_noise(float u) { return tanf(CML_PI * (u - 0.5f)); }
 Tensor* cml_uniform_rsample(Tensor* low, Tensor* high) {
     if (!low || !high)
         return NULL;
-    TensorConfig cfg = cfg_of(low);
+    TensorConfig cfg = cml_f32_config_like(low);
     Tensor* u        = tensor_rand(low->shape, low->ndim, &cfg);
     if (!u)
         return NULL;
@@ -1059,7 +1048,7 @@ Tensor* cml_mvn_rsample(Tensor* loc, Tensor* covariance) {
     Tensor* L = cml_cholesky(covariance);
     if (!L)
         return NULL;
-    TensorConfig cfg = cfg_of(loc);
+    TensorConfig cfg = cml_f32_config_like(loc);
     int esh[2]       = {d, 1};
     Tensor* eps      = tensor_randn(esh, 2, &cfg);
     Tensor* leps     = eps ? cml_matmul(L, eps) : NULL;

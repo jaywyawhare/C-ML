@@ -81,6 +81,8 @@ bool cml_schedule_can_fuse(UOpType a, UOpType b);
 bool cml_schedule_is_elementwise(UOpType type);
 bool cml_schedule_is_reduction(UOpType type);
 bool cml_schedule_is_movement(UOpType type);
+CMLScheduleItemType cml_schedule_classify(UOpType type);
+const char* cml_schedule_type_name(CMLScheduleItemType type);
 void cml_schedule_print(const CMLSchedule* sched);
 char* cml_schedule_to_string(const CMLSchedule* sched);
 

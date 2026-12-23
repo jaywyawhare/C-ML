@@ -1229,6 +1229,34 @@ Tensor* zoo_first_token(Tensor* x) {
 }
 
 /**
+ * Split [B, S, H*D] into attention heads [B, H, S, D].
+ * @param x (Tensor*)
+ * @param n_head (int)
+ * @return (Tensor*)
+ */
+Tensor* zoo_split_heads(Tensor* x, int n_head) {
+    if (!x)
+        return NULL;
+    int shape[4]     = {x->shape[0], x->shape[1], n_head, x->shape[2] / n_head};
+    int perm[4]      = {0, 2, 1, 3};
+    PermuteParams pp = {.perm = perm, .num_dims = 4};
+    return uop_permute(uop_reshape_to(x, shape, 4), &pp);
+}
+
+/**
+ * Copy floats into a caller-owned CPU tensor.
+ * @param data (const float*)
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @return (Tensor*) - NULL when the first dimension is 0
+ */
+Tensor* zoo_host_tensor(const float* data, const int* shape, int ndim) {
+    TensorConfig tc = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    return shape[0] > 0 ? tensor_from_data(data, shape, ndim, &tc) : NULL;
+}
+
+/**
  * Multiply every element of @p param's tensor by @p scale in place (no-op if scale == 1).
  * @param param (Parameter*)
  * @param scale (float)

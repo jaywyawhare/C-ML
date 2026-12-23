@@ -171,8 +171,12 @@ __attribute__((destructor)) static void cml_st_fuse_report(void) {
         fprintf(stderr, "[CML_ST_FUSE_REPORT] movement-fusion hits: %ld\n", cml_st_fuse_hits);
 }
 
-/** True for the pure-view movement ops the ShapeTracker can fuse. */
-static int is_movement_uop_fe(int type) {
+/**
+ * True for the movement ops that only re-index their input.
+ * @param type (int)
+ * @return (int)
+ */
+int cml_ir_is_view_op(int type) {
     return type == UOP_RESHAPE || type == UOP_PERMUTE || type == UOP_EXPAND || type == UOP_SHRINK ||
            type == UOP_FLIP;
 }
@@ -201,7 +205,7 @@ static int fe_build_movement_map(Tensor* in, int64_t onumel, Tensor** base_out, 
     struct IRNode* chain[FE_ST_MAXCHAIN];
     int nc       = 0;
     Tensor* base = in;
-    while (base && base->ir_node && is_movement_uop_fe(((struct IRNode*)base->ir_node)->type) &&
+    while (base && base->ir_node && cml_ir_is_view_op(((struct IRNode*)base->ir_node)->type) &&
            nc < FE_ST_MAXCHAIN) {
         struct IRNode* mv = (struct IRNode*)base->ir_node;
         if (!mv->inputs || mv->num_inputs < 1 || !mv->inputs[0])

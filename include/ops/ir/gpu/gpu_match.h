@@ -1,6 +1,7 @@
 #ifndef CML_OPS_IR_GPU_GPU_MATCH_H
 #define CML_OPS_IR_GPU_GPU_MATCH_H
 
+#include "ops/uops.h"
 #include "tensor/tensor.h"
 #include <stdbool.h>
 
@@ -27,6 +28,20 @@ bool cml_gpu_modulo_bcast_ok(const Tensor* in, const Tensor* out);
  */
 Tensor* cml_gpu_match_matmul_bias_relu(struct IRNode* mm, struct IRNode** add,
                                        struct IRNode** relu);
+
+/**
+ * True for whole-tensor reductions (sum, mean, max, min, prod).
+ * @param type (UOpType)
+ * @return (bool)
+ */
+bool cml_gpu_is_full_reduce(UOpType type);
+
+/**
+ * True for ops that only change tensor metadata.
+ * @param type (UOpType)
+ * @return (bool)
+ */
+bool cml_gpu_is_view_op(UOpType type);
 
 #ifdef __cplusplus
 }

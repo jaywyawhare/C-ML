@@ -2605,23 +2605,13 @@ static float* unview_output(Tensor* out, const float* in_data) {
 }
 
 /**
- * @brief Report whether a uop is a pure movement op.
- * @param type int
- * @return int
- */
-static int is_movement_uop_exec(int type) {
-    return type == UOP_RESHAPE || type == UOP_PERMUTE || type == UOP_EXPAND || type == UOP_SHRINK ||
-           type == UOP_FLIP;
-}
-
-/**
- * @brief Execute a movement node via the RANGE-indexed executor (CML_RANGEIFY).
+ * Execute a movement node via the RANGE-indexed executor (CML_RANGEIFY).
  * @param node struct IRNode*
  * @return int
  */
 static int try_rangeify_movement(struct IRNode* node) {
     if (!cml_flag_enabled(CML_FLAG_RANGEIFY) ||
-        (!is_movement_uop_exec(node->type) && node->type != UOP_PAD))
+        (!cml_ir_is_view_op(node->type) && node->type != UOP_PAD))
         return 0;
     Tensor* in  = node->num_inputs >= 1 && node->inputs ? node->inputs[0] : NULL;
     Tensor* out = node->output;

@@ -164,7 +164,7 @@ void training_metrics_auto_capture_validation(float val_loss, float val_accuracy
 void training_metrics_auto_capture_test(float test_loss, float test_accuracy);
 int training_metrics_evaluate_dataset(Module* model, Dataset* dataset,
                                       Tensor* (*loss_fn)(Tensor*, Tensor*), bool is_validation);
-void training_metrics_mark_early_stop(size_t actual_epochs);
+void training_metrics_mark_early_stop(size_t last_epoch);
 
 /**
  * Close the current epoch and export; required each epoch under manual epoch control.

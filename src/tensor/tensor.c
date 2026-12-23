@@ -1012,6 +1012,21 @@ CMLGraph_t tensor_get_ir_context(Tensor* t) { return t ? t->ir_context : NULL; }
 bool tensor_is_scalar(Tensor* t) { return t && t->ndim == 0; }
 
 /**
+ * True when two tensors have the same rank and extents.
+ * @param a (const Tensor*)
+ * @param b (const Tensor*)
+ * @return (bool)
+ */
+bool tensor_same_shape(const Tensor* a, const Tensor* b) {
+    if (!a || !b || a->ndim != b->ndim)
+        return false;
+    for (int i = 0; i < a->ndim; i++)
+        if (a->shape[i] != b->shape[i])
+            return false;
+    return true;
+}
+
+/**
  * True if `t` is dense row-major starting at its data pointer (no storage offset).
  * @param t (Tensor*)
  * @return (bool)

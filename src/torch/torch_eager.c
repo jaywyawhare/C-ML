@@ -111,21 +111,6 @@ static inline bool eager_grad_safe(Tensor* const* ins, int n) {
 }
 
 /**
- * True if two tensors have identical rank and dimensions.
- * @param a (const Tensor*)
- * @param b (const Tensor*)
- * @return (bool)
- */
-static inline bool same_shape(const Tensor* a, const Tensor* b) {
-    if (a->ndim != b->ndim)
-        return false;
-    for (int i = 0; i < a->ndim; i++)
-        if (a->shape[i] != b->shape[i])
-            return false;
-    return true;
-}
-
-/**
  * Realize a float32 tensor and return its first element, or NULL if it is not contiguous.
  * @param t (Tensor*)
  * @return (float*)
@@ -210,7 +195,7 @@ Tensor* torch_eager_binary(int uop, Tensor* a, Tensor* b) {
         return NULL;
     }
 
-    if (!same_shape(a, b))
+    if (!tensor_same_shape(a, b))
         return NULL;
 
     float* ad = eager_f32_data(a);

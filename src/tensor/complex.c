@@ -142,21 +142,6 @@ static bool complex_ready(Tensor* t) {
 }
 
 /**
- * True when `a` and `b` have identical rank and extents.
- * @param a (const Tensor*)
- * @param b (const Tensor*)
- * @return (bool)
- */
-static bool same_shape(const Tensor* a, const Tensor* b) {
-    if (a->ndim != b->ndim)
-        return false;
-    for (int i = 0; i < a->ndim; i++)
-        if (a->shape[i] != b->shape[i])
-            return false;
-    return true;
-}
-
-/**
  * Build a complex tensor from matching-shape real tensors `real` and `imag`.
  * @param real (Tensor*)
  * @param imag (Tensor*)
@@ -169,7 +154,7 @@ Tensor* tensor_complex(Tensor* real, Tensor* imag) {
         return NULL;
     if (!real->data || !imag->data)
         return NULL;
-    if (!same_shape(real, imag)) {
+    if (!tensor_same_shape(real, imag)) {
         LOG_ERROR("tensor_complex: real and imag shapes differ");
         return NULL;
     }
@@ -342,7 +327,7 @@ Tensor* view_as_real(Tensor* t) {
 static Tensor* complex_binary(Tensor* a, Tensor* b, int op) {
     if (!complex_ready(a) || !complex_ready(b))
         return NULL;
-    if (!same_shape(a, b)) {
+    if (!tensor_same_shape(a, b)) {
         LOG_ERROR("complex binary op: shape mismatch");
         return NULL;
     }

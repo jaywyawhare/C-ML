@@ -131,21 +131,6 @@ typedef struct {
 } T5Attention;
 
 /**
- * Split [B, S, H*Dh] into heads [B, H, S, Dh].
- * @param x (Tensor*)
- * @param n_head (int)
- * @return (Tensor*)
- */
-static Tensor* t5_split_heads(Tensor* x, int n_head) {
-    if (!x)
-        return NULL;
-    int shape[4]     = {x->shape[0], x->shape[1], n_head, x->shape[2] / n_head};
-    int perm[4]      = {0, 2, 1, 3};
-    PermuteParams pp = {.perm = perm, .num_dims = 4};
-    return uop_permute(uop_reshape_to(x, shape, 4), &pp);
-}
-
-/**
  * T5 attention: bias-free projections, unscaled scores plus position bias, optional mask.
  * @param attn (T5Attention*)
  * @param x (Tensor*)
@@ -159,9 +144,9 @@ static Tensor* t5_attention(T5Attention* attn, Tensor* x, Tensor* kv, Tensor* bi
         LOG_ERROR("T5 attention expects [batch, seq, d_model] inputs");
         return NULL;
     }
-    Tensor* q = t5_split_heads(module_forward((Module*)attn->q, x), attn->n_head);
-    Tensor* k = t5_split_heads(module_forward((Module*)attn->k, kv), attn->n_head);
-    Tensor* v = t5_split_heads(module_forward((Module*)attn->v, kv), attn->n_head);
+    Tensor* q = zoo_split_heads(module_forward((Module*)attn->q, x), attn->n_head);
+    Tensor* k = zoo_split_heads(module_forward((Module*)attn->k, kv), attn->n_head);
+    Tensor* v = zoo_split_heads(module_forward((Module*)attn->v, kv), attn->n_head);
     if (!q || !k || !v)
         return NULL;
 

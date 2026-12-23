@@ -598,19 +598,6 @@ Tensor* augment_apply(Tensor* input, AugmentationConfig* config) {
     return output;
 }
 
-/** Shapes-match check for two tensors.
- * @param a (const Tensor*)
- * @param b (const Tensor*)
- * @return (bool) */
-static bool same_shape(const Tensor* a, const Tensor* b) {
-    if (a->ndim != b->ndim)
-        return false;
-    for (int i = 0; i < a->ndim; i++)
-        if (a->shape[i] != b->shape[i])
-            return false;
-    return true;
-}
-
 /**
  * Zero a random size x size square in each image of an NCHW batch; returns a new tensor.
  * @param input (Tensor*)
@@ -667,7 +654,7 @@ Tensor* augment_cutout(Tensor* input, int size) {
  * @return (Tensor*)
  */
 Tensor* augment_mixup(Tensor* a, Tensor* b, float lambda) {
-    if (!a || !b || !same_shape(a, b)) {
+    if (!a || !b || !tensor_same_shape(a, b)) {
         LOG_ERROR("Mixup requires two tensors of identical shape");
         return NULL;
     }
@@ -699,7 +686,7 @@ Tensor* augment_mixup(Tensor* a, Tensor* b, float lambda) {
  * @return (Tensor*)
  */
 Tensor* augment_cutmix(Tensor* a, Tensor* b, int top, int left, int box_h, int box_w) {
-    if (!a || !b || a->ndim != 4 || !same_shape(a, b)) {
+    if (!a || !b || a->ndim != 4 || !tensor_same_shape(a, b)) {
         LOG_ERROR("CutMix requires two identically-shaped 4D tensors");
         return NULL;
     }

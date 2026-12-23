@@ -103,6 +103,7 @@ int cml_fuse_elementwise_supported(UOpType t);
  * @return (void)
  */
 void cml_ir_fuse_set_allow_grad(int on);
+int cml_ir_is_view_op(int type);
 
 /**
  * Fold single-use transposes, bias and activations into matmuls, elementwise ops into reductions.

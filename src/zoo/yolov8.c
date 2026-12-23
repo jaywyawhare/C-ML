@@ -1,4 +1,5 @@
 #include "zoo/yolov8.h"
+#include "zoo/zoo.h"
 #include "nn/layers.h"
 #include "nn/roi_ops.h"
 #include "ops/uops.h"
@@ -406,22 +407,7 @@ void cml_zoo_yolov8_detections_free(YOLOv8Detections* d) {
 }
 
 /**
- * Wrap @p n floats as a caller-owned CPU tensor of the given shape (NULL if the first dim is 0).
- * @param data (const float*)
- * @param shape (const int*)
- * @param ndim (int)
- * @return (Tensor*)
- */
-static Tensor* host_tensor(const float* data, const int* shape, int ndim) {
-    TensorConfig tc = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return shape[0] > 0 ? tensor_from_data(data, shape, ndim, &tc) : NULL;
-}
-
-/**
- * Ultralytics Detect inference decode into @p y [B, 4 + nc, A]: DFL expectation over reg_max
- * bins, dist2bbox around make_anchors centres (offset 0.5) as (cx, cy, w, h) times the stride,
- * class sigmoid.
+ * Decode raw head outputs into boxes (cx, cy, w, h) in pixels and class scores.
  * @param lv (const float* const*)
  * @param hs (const int*)
  * @param ws (const int*)
@@ -625,10 +611,10 @@ int cml_zoo_yolov8_decode(Tensor** levels, float conf, float iou, int max_det,
     }
     if (rc == 0 && N > 0) {
         int s4[2] = {N, 4}, s1[1] = {N};
-        out->boxes     = host_tensor(boxes, s4, 2);
-        out->scores    = host_tensor(scores, s1, 1);
-        out->labels    = host_tensor(labels, s1, 1);
-        out->image_ids = host_tensor(ids, s1, 1);
+        out->boxes     = zoo_host_tensor(boxes, s4, 2);
+        out->scores    = zoo_host_tensor(scores, s1, 1);
+        out->labels    = zoo_host_tensor(labels, s1, 1);
+        out->image_ids = zoo_host_tensor(ids, s1, 1);
         rc             = out->boxes && out->scores && out->labels && out->image_ids ? 0 : -1;
     }
     out->num_detections = N;

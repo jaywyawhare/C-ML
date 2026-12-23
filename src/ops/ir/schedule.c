@@ -43,7 +43,7 @@ bool cml_schedule_is_movement(UOpType type) { return uop_kind(type) == CML_UOP_K
  * @param type (UOpType)
  * @return (CMLScheduleItemType)
  */
-static CMLScheduleItemType classify_op(UOpType type) {
+CMLScheduleItemType cml_schedule_classify(UOpType type) {
     if (type == UOP_MATMUL)
         return SCHED_MATMUL;
     if (type == UOP_CONV2D)
@@ -64,8 +64,8 @@ static CMLScheduleItemType classify_op(UOpType type) {
  * @return (bool)
  */
 bool cml_schedule_can_fuse(UOpType a, UOpType b) {
-    CMLScheduleItemType ta = classify_op(a);
-    CMLScheduleItemType tb = classify_op(b);
+    CMLScheduleItemType ta = cml_schedule_classify(a);
+    CMLScheduleItemType tb = cml_schedule_classify(b);
 
     if (ta == SCHED_MOVEMENT || tb == SCHED_MOVEMENT)
         return true;
@@ -245,7 +245,7 @@ static void estimate_item_cost(CMLScheduleItem* item) {
             continue;
 
         size_t out_elems         = nd->output ? tensor_total_elements(nd->output) : 0;
-        CMLScheduleItemType kind = classify_op(nd->type);
+        CMLScheduleItemType kind = cml_schedule_classify(nd->type);
 
         switch (kind) {
         case SCHED_ELEMENTWISE:
@@ -451,7 +451,7 @@ CMLSchedule* cml_schedule_create(CMLGraph_t graph, const CMLScheduleOptions* opt
     while (node) {
         total_ops++;
 
-        CMLScheduleItemType kind = classify_op(node->type);
+        CMLScheduleItemType kind = cml_schedule_classify(node->type);
 
         if (kind == SCHED_MOVEMENT) {
             if (opts->enable_movement_fold && cur) {
@@ -606,7 +606,7 @@ const CMLScheduleItem* cml_schedule_get_item(const CMLSchedule* sched, int index
  * @param type (CMLScheduleItemType)
  * @return (const char*)
  */
-static const char* sched_type_name(CMLScheduleItemType type) {
+const char* cml_schedule_type_name(CMLScheduleItemType type) {
     switch (type) {
     case SCHED_ELEMENTWISE:
         return "ELEMENTWISE";
@@ -650,8 +650,8 @@ void cml_schedule_print(const CMLSchedule* sched) {
         if (!it)
             continue;
         printf("  [%d] %-12s  ops=%d  in=%d  out=%d  flops=%zu  mem=%zu", i,
-               sched_type_name(it->type), it->num_ops, it->num_inputs, it->num_outputs, it->flops,
-               it->memory_bytes);
+               cml_schedule_type_name(it->type), it->num_ops, it->num_inputs, it->num_outputs,
+               it->flops, it->memory_bytes);
         if (it->arithmetic_intensity > 0.0f) {
             printf("  AI=%.2f", (double)it->arithmetic_intensity);
         }
@@ -715,8 +715,8 @@ char* cml_schedule_to_string(const CMLSchedule* sched) {
             continue;
         off += snprintf(buf + off, buf_size - (size_t)off,
                         "  [%d] %-12s  ops=%d  in=%d  out=%d  flops=%zu  mem=%zu\n", i,
-                        sched_type_name(it->type), it->num_ops, it->num_inputs, it->num_outputs,
-                        it->flops, it->memory_bytes);
+                        cml_schedule_type_name(it->type), it->num_ops, it->num_inputs,
+                        it->num_outputs, it->flops, it->memory_bytes);
         for (int j = 0; j < it->num_ops && (size_t)off < buf_size - 128; j++) {
             struct IRNode* nd = it->ops[j];
             if (nd) {

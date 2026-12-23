@@ -335,23 +335,7 @@ static SDResBlock* sd_resblock_create(const SDBlockSpec* s) {
 }
 
 /**
- * Split [B, S, H*Dh] into heads [B, H, S, Dh].
- * @param x (Tensor*)
- * @param n_head (int)
- * @return (Tensor*)
- */
-static Tensor* sd_split_heads(Tensor* x, int n_head) {
-    if (!x)
-        return NULL;
-    int shape[4]     = {x->shape[0], x->shape[1], n_head, x->shape[2] / n_head};
-    int perm[4]      = {0, 2, 1, 3};
-    PermuteParams pp = {.perm = perm, .num_dims = 4};
-    return uop_permute(uop_reshape_to(x, shape, 4), &pp);
-}
-
-/**
- * Multi-head attention of @p x [B, S, D] over @p ctx [B, Sc, Dc] (self-attention when NULL),
- * softmax(q k^T / sqrt(head_dim)) v, then the output projection.
+ * Run multi-head attention of x over ctx; NULL on failure.
  * @param a (SDAttention*)
  * @param x (Tensor*) - [B, S, D]
  * @param ctx (Tensor*) - [B, Sc, Dc], NULL for self-attention
@@ -360,9 +344,9 @@ static Tensor* sd_split_heads(Tensor* x, int n_head) {
 static Tensor* sd_attention_run(SDAttention* a, Tensor* x, Tensor* ctx) {
     if (!ctx)
         ctx = x;
-    Tensor* q = sd_split_heads(module_forward((Module*)a->q, x), a->n_head);
-    Tensor* k = sd_split_heads(module_forward((Module*)a->k, ctx), a->n_head);
-    Tensor* v = sd_split_heads(module_forward((Module*)a->v, ctx), a->n_head);
+    Tensor* q = zoo_split_heads(module_forward((Module*)a->q, x), a->n_head);
+    Tensor* k = zoo_split_heads(module_forward((Module*)a->k, ctx), a->n_head);
+    Tensor* v = zoo_split_heads(module_forward((Module*)a->v, ctx), a->n_head);
     Tensor* h = q && k && v ? uop_scaled_dot_product_attention(q, k, v, NULL) : NULL;
     if (!h)
         return NULL;

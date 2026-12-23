@@ -4,6 +4,7 @@
 
 #include "cml.h"
 #include "ops/uops.h"
+#include "tensor/numeric_internal.h"
 
 #define LOG_2PI 1.8378770664093453f
 #define HALF_LOG_2PIE 1.4189385332046727f
@@ -37,16 +38,10 @@ static Tensor* mul_c(Tensor* t, float c) { return cml_mul(t, cml_full_like(t, c)
 /** 1 - t, as a differentiable expression. */
 static Tensor* one_minus(Tensor* t) { return add_c(mul_c(t, -1.0f), 1.0f); }
 
-static TensorConfig cfg_of(Tensor* t) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = t->device, .has_dtype = true, .has_device = true};
-    return c;
-}
-
 Tensor* cml_normal_rsample(Tensor* loc, Tensor* scale) {
     if (!loc || !scale)
         return NULL;
-    TensorConfig cfg = cfg_of(loc);
+    TensorConfig cfg = cml_f32_config_like(loc);
     Tensor* eps      = tensor_randn(loc->shape, loc->ndim, &cfg);
     if (!eps)
         return NULL;
@@ -75,7 +70,7 @@ Tensor* cml_bernoulli_sample(Tensor* probs) {
     for (size_t i = 0; i < n; i++)
         if (!(p[i] >= 0.0f && p[i] <= 1.0f))
             CML_ERR_NULL("bernoulli probabilities must lie in [0, 1]");
-    TensorConfig cfg = cfg_of(probs);
+    TensorConfig cfg = cml_f32_config_like(probs);
     Tensor* u        = tensor_rand(probs->shape, probs->ndim, &cfg);
     Tensor* out      = cml_zeros(probs->shape, probs->ndim, &cfg);
     if (!u || !out)
@@ -133,7 +128,7 @@ Tensor* cml_categorical_entropy(Tensor* logits) {
 Tensor* cml_gumbel_softmax(Tensor* logits, float tau, bool hard) {
     if (!logits || tau <= 0.0f)
         return NULL;
-    TensorConfig cfg = cfg_of(logits);
+    TensorConfig cfg = cml_f32_config_like(logits);
     Tensor* u        = tensor_rand(logits->shape, logits->ndim, &cfg);
     if (!u || tensor_ensure_executed(u) != 0)
         return NULL;

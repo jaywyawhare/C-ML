@@ -1234,6 +1234,19 @@ static int ocl_matmul_2d(CMLOpenCLIRBackend* b, int M, int N, int K, cl_mem buf_
 }
 
 /**
+ * Wait for queued kernels on Apple, whose driver frees released sub-buffers still in use.
+ * @param queue (cl_command_queue)
+ * @return (void)
+ */
+static void ocl_settle_sub_buffers(cl_command_queue queue) {
+#ifdef __APPLE__
+    clFinish(queue);
+#else
+    (void)queue;
+#endif
+}
+
+/**
  * Batched matmul over sub-buffer slices; return -1 on unaligned offsets so the caller uses CPU.
  * @param b (CMLOpenCLIRBackend*)
  * @param a (Tensor*)
@@ -1305,10 +1318,7 @@ static int ocl_matmul_batched(CMLOpenCLIRBackend* b, Tensor* a, Tensor* bb, cl_m
             rc = ocl_matmul_2d(b, M, N, K, sub[0], sub[1], sub[2]);
     }
 
-#ifdef __APPLE__
-    /* Apple's driver frees a released sub-buffer even while a queued kernel still uses it. */
-    clFinish(b->queue);
-#endif
+    ocl_settle_sub_buffers(b->queue);
     for (int64_t i = 0; i < nsubs; i++)
         clReleaseMemObject(subs[i]);
     cml_free(subs);
@@ -1516,16 +1526,6 @@ static bool is_gpu_supported(UOpType type) {
 }
 
 /**
- * True for metadata-only view ops (reshape/expand/permute/stride/slice).
- * @param type (UOpType)
- * @return (bool)
- */
-static bool is_view_op(UOpType type) {
-    return type == UOP_RESHAPE || type == UOP_EXPAND || type == UOP_PERMUTE || type == UOP_STRIDE ||
-           type == UOP_SLICE;
-}
-
-/**
  * Bring every GPU-resident (device-authoritative) input of `node` back to host memory and wait.
  * @param b (CMLOpenCLIRBackend*)
  * @param node (struct IRNode*)
@@ -1645,7 +1645,7 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
 
         Tensor* out = node->output;
 
-        if (is_view_op(node->type)) {
+        if (cml_gpu_is_view_op(node->type)) {
             ocl_inputs_to_host(b, node);
             if (cpu_execute_node(node) != 0) {
                 status = -1;

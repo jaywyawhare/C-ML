@@ -272,6 +272,7 @@ size_t tensor_compute_offset(Tensor* t, int* indices);
 int tensor_ensure_executed(Tensor* t);
 CMLGraph_t tensor_get_ir_context(Tensor* t);
 bool tensor_is_scalar(Tensor* t);
+bool tensor_same_shape(const Tensor* a, const Tensor* b);
 bool tensor_is_contiguous(Tensor* t);
 int* tensor_shape_copy(int* shape, int ndim);
 

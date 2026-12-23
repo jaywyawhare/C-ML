@@ -75,23 +75,7 @@ static const float* shard_f32(Tensor* t, Tensor** tmp) {
 }
 
 /**
- * True when tensors `a` and `b` have the same rank and extents.
- * @param a (const Tensor*)
- * @param b (const Tensor*)
- * @return (bool)
- */
-static bool shard_same_shape(const Tensor* a, const Tensor* b) {
-    if (!a || !b || a->ndim != b->ndim)
-        return false;
-    for (int i = 0; i < a->ndim; i++)
-        if (a->shape[i] != b->shape[i])
-            return false;
-    return true;
-}
-
-/**
- * Split `t` across `devices` along `axis` (negative indexes from the end) into
- * near-equal contiguous chunks. Returns NULL on bad args.
+ * Split a tensor along axis into near-equal shards, one per device; NULL on failure.
  * @param t (Tensor*)
  * @param devices (DeviceType*)
  * @param num_devices (int)
@@ -368,7 +352,7 @@ CMLShardedTensor* sharded_add(CMLShardedTensor* a, CMLShardedTensor* b) {
     for (int s = 0; s < a->num_shards; s++) {
         Tensor* sa = a->shards[s];
         Tensor* sb = b->shards[s];
-        if (!shard_same_shape(sa, sb)) {
+        if (!tensor_same_shape(sa, sb)) {
             LOG_ERROR("sharded_add: shard %d shape mismatch", s);
             sharded_tensor_free(result);
             return NULL;
@@ -428,7 +412,7 @@ CMLShardedTensor* sharded_allreduce_sum(CMLShardedTensor* st) {
         return NULL;
     tensor_ensure_executed(first);
     for (int s = 1; s < st->num_shards; s++) {
-        if (!shard_same_shape(first, st->shards[s])) {
+        if (!tensor_same_shape(first, st->shards[s])) {
             LOG_ERROR("sharded_allreduce_sum: shard %d shape differs from shard 0", s);
             return NULL;
         }

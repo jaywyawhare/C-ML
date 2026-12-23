@@ -64,3 +64,23 @@ Tensor* cml_gpu_match_matmul_bias_relu(struct IRNode* mm, struct IRNode** add,
     *relu = r;
     return bias;
 }
+
+/**
+ * True for whole-tensor reductions (sum, mean, max, min, prod).
+ * @param type (UOpType)
+ * @return (bool)
+ */
+bool cml_gpu_is_full_reduce(UOpType type) {
+    return type == UOP_SUM || type == UOP_MEAN || type == UOP_MAX_REDUCE ||
+           type == UOP_MIN_REDUCE || type == UOP_PROD;
+}
+
+/**
+ * True for ops that only change tensor metadata.
+ * @param type (UOpType)
+ * @return (bool)
+ */
+bool cml_gpu_is_view_op(UOpType type) {
+    return type == UOP_RESHAPE || type == UOP_EXPAND || type == UOP_PERMUTE || type == UOP_STRIDE ||
+           type == UOP_SLICE;
+}
