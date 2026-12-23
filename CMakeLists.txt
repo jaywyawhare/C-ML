@@ -14,16 +14,12 @@ endif()
 
 include(CheckCCompilerFlag)
 
-# Warnings in every build type (not just Debug); opt-in -Werror for CI.
 option(CML_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wall> $<$<COMPILE_LANGUAGE:C>:-Wextra>)
 if(CML_WARNINGS_AS_ERRORS)
     add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror>)
 endif()
 
-# Drop unreferenced code/data at link time (--gc-sections). Requires function/
-# data sections so the linker can see section granularity; only meaningful for
-# the shared lib and executables (static archives keep everything anyway).
 option(CML_LINK_GC_SECTIONS "Link with --gc-sections to drop unreferenced code" OFF)
 if(CML_LINK_GC_SECTIONS AND NOT MSVC)
     add_compile_options(
@@ -32,18 +28,12 @@ if(CML_LINK_GC_SECTIONS AND NOT MSVC)
     add_link_options(-Wl,--gc-sections)
 endif()
 
-# Host-native codegen is a local-build convenience, not something a
-# distributed binary should ship with - turn off for packaging/CI.
 option(CML_NATIVE_OPTIMIZATIONS "Optimize for the build host CPU (-march=native)" ON)
 if(CML_NATIVE_OPTIMIZATIONS)
-    # Probe with -Werror so a flag that is merely accepted-with-a-warning
-    # (e.g. -march=native on Apple clang / arm64) is treated as unsupported
-    # rather than poisoning every subsequent compile under -Werror.
     set(_save_req_flags "${CMAKE_REQUIRED_FLAGS}")
     set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -Werror")
     check_c_compiler_flag("-march=native" HAS_MARCH_NATIVE)
     if(NOT HAS_MARCH_NATIVE)
-        # Apple silicon uses -mcpu=native; x86 uses -march=native.
         check_c_compiler_flag("-mcpu=native" HAS_MCPU_NATIVE)
     endif()
     set(CMAKE_REQUIRED_FLAGS "${_save_req_flags}")
@@ -54,8 +44,6 @@ if(CML_NATIVE_OPTIMIZATIONS)
     endif()
 endif()
 
-# No FMA contraction anywhere: library, AOT kernels, tests and examples all round
-# a*b+c identically, which bit-exact reference checks depend on.
 add_compile_options($<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang,AppleClang>>:-ffp-contract=off>)
 
 option(ENABLE_SANITIZERS "AddressSanitizer + LeakSanitizer (Linux) + UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
@@ -101,23 +89,12 @@ if(ENABLE_LLVM_BACKEND)
 
         if(HAS_LLVM_LLJIT)
             add_definitions(-DCML_HAS_LLVM_BACKEND ${LLVM_DEFINITIONS})
-            # The ORC C-API for pairing an externally-built module with a
-            # ThreadSafeContext differs across LLVM versions: LLVM 19+ has
-            # LLVMOrcCreateNewThreadSafeContextFromLLVMContext, older ones use
-            # LLVMOrcThreadSafeContextGetContext. Detect which actually compiles
-            # (with -Werror, so a deprecated/absent decl is rejected) rather than
-            # guessing from the version number.
             include(CheckCSourceCompiles)
             set(CMAKE_REQUIRED_INCLUDES ${LLVM_INCLUDE_DIRS})
-            # Prefer the modern adopt call; require it to compile clean (-Werror
-            # rejects an absent/implicit declaration).
             set(CMAKE_REQUIRED_FLAGS "-Werror")
             check_c_source_compiles(
                 "#include <llvm-c/Orc.h>\nint main(void){(void)LLVMOrcCreateNewThreadSafeContextFromLLVMContext;return 0;}"
                 CML_HAVE_ORC_FROM_LLVM_CONTEXT)
-            # GetContext is deprecated on some LLVMs (18) but still usable; probe
-            # it WITHOUT -Werror so a deprecation doesn't hide it. The call site
-            # suppresses the deprecation warning locally.
             unset(CMAKE_REQUIRED_FLAGS)
             check_c_source_compiles(
                 "#include <llvm-c/Orc.h>\nint main(void){(void)LLVMOrcThreadSafeContextGetContext;return 0;}"
@@ -130,23 +107,10 @@ if(ENABLE_LLVM_BACKEND)
             if(CML_HAVE_ORC_TSC_GET_CONTEXT)
                 add_definitions(-DCML_HAVE_ORC_TSC_GET_CONTEXT)
             endif()
-            # Resolve the link libraries with `llvm-config --libs`, which adapts
-            # to the install layout: a single -lLLVM where only the monolithic
-            # shared lib exists, or the component archives otherwise. The plain
-            # monolithic-target shortcut / llvm_map_components shortcuts each
-            # worked in only one of {local, CI} -- some libLLVM.so builds don't
-            # export the ORC C-API (LLVMOrcCreateNewThreadSafeContextFromLLVMContext),
-            # and some installs ship no component archives. llvm-config gets both.
             find_program(LLVM_CONFIG_EXE
                 NAMES llvm-config llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18
                 HINTS ${LLVM_TOOLS_BINARY_DIR})
             if(LLVM_CONFIG_EXE)
-                # Link via llvm-config --libs: the shared libLLVM (or component
-                # archives, whichever the install provides) carries the ORC C-API
-                # and its C++ runtime. The code uses feature detection (above) to
-                # avoid API calls absent from the target's headers, so no static
-                # link is needed -- and static archives would drag in unresolved
-                # libstdc++ symbols from LLVM's C++ objects.
                 execute_process(COMMAND ${LLVM_CONFIG_EXE} --ldflags
                     OUTPUT_VARIABLE _llvm_ldflags OUTPUT_STRIP_TRAILING_WHITESPACE)
                 execute_process(COMMAND ${LLVM_CONFIG_EXE} --libs core orcjit native nvptx amdgpu
@@ -234,10 +198,6 @@ if(ENABLE_METAL AND APPLE)
     find_library(FOUNDATION_FRAMEWORK Foundation)
     if(METAL_FRAMEWORK AND FOUNDATION_FRAMEWORK)
         enable_language(OBJC)
-        # The Metal sources are written for ARC (__bridge / CFBridgingRetain).
-        # Built without it, every new*/Create* object handed to CFBridgingRetain
-        # was retained twice and released once: devices, queues, pipelines and
-        # all GPU buffers leaked.
         add_compile_options($<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
         add_definitions(-DCML_HAS_METAL)
         set(METAL_LIBS ${METAL_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
@@ -260,7 +220,6 @@ if(ENABLE_WEBGPU)
     if(WGPU_NATIVE_INCLUDE_DIR)
         add_definitions(-DCML_HAS_WEBGPU)
         if(WGPU_NATIVE_LIBRARY)
-            # The backend still dlopens at runtime; this path is tried before the bare soname.
             get_filename_component(_wgpu_lib_dir ${WGPU_NATIVE_LIBRARY} DIRECTORY)
             file(GLOB _wgpu_shared "${_wgpu_lib_dir}/*wgpu_native${CMAKE_SHARED_LIBRARY_SUFFIX}")
             if(_wgpu_shared)
@@ -268,7 +227,6 @@ if(ENABLE_WEBGPU)
                 add_definitions(-DCML_WGPU_LIB_PATH="${_wgpu_shared}")
             endif()
         endif()
-        # webgpu.h struct layouts change between releases; pin the runtime to the header's release.
         get_filename_component(_wgpu_root ${WGPU_NATIVE_INCLUDE_DIR} DIRECTORY)
         if(EXISTS "${_wgpu_root}/wgpu-native-meta/wgpu-native-git-tag")
             file(STRINGS "${_wgpu_root}/wgpu-native-meta/wgpu-native-git-tag" _wgpu_tag LIMIT_COUNT 1)
@@ -371,6 +329,7 @@ set(OPS_SOURCES
     src/ops/uops_optim_steps.c
     src/ops/uops_conv.c
     src/ops/winograd.c
+    src/ops/ir/compiler_viz.c
     src/ops/ir/ir.c
     src/ops/ir/intern.c
     src/ops/ir/context.c
@@ -411,7 +370,6 @@ set(OPS_SOURCES
     src/ops/ir/rangeify.c
     src/ops/ir/graph_capture.c
     src/ops/ir/z3_verify.c
-    src/ops/ir/compiler_viz.c
     src/ops/ir/process_replay.c
     src/ops/ir/memory_planner.c
     src/ops/ir/gpu/cuda_backend.c
@@ -453,7 +411,6 @@ list(APPEND OPS_SOURCES
     src/ops/ir/gpu/opencl_ir_backend.c
 )
 
-# fusion_schedule.c / linearize.c are already in the OPS_SOURCES base list.
 list(APPEND OPS_SOURCES src/ops/ir/spec.c src/ops/ir/late_passes.c)
 list(APPEND OPS_SOURCES
     src/ops/ir/validate.c
@@ -575,7 +532,6 @@ if(CML_TORCH_SELECTIVE_OPS)
     message(STATUS "Torch selective build ops: ${CML_TORCH_SELECTIVE_OPS}")
 endif()
 
-
 option(ENABLE_DISTRIBUTED "Build the distributed training sources (DDP, pipeline/tensor parallel, comm backends)" ON)
 
 option(ENABLE_IB_TRANSPORT "Enable InfiniBand RDMA transport (dynamic loading)" OFF)
@@ -655,7 +611,6 @@ set(LIBRARY_SOURCES
     ${DATASET_SOURCES}
 )
 
-# Embed dtype_convert.h and index_map.h so AOT kernels compile the exact code libcml runs.
 foreach(CML_EMBED IN ITEMS "tensor/dtype_convert" "ops/ir/index_map")
     get_filename_component(CML_EMBED_NAME ${CML_EMBED} NAME)
     set(CML_EMBED_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/include/${CML_EMBED}.h)
@@ -670,8 +625,6 @@ foreach(CML_EMBED IN ITEMS "tensor/dtype_convert" "ops/ir/index_map")
 endforeach()
 
 if(WIN32)
-    # POSIX-only niche backends (TCP sockets / mmap+ioctl) with no core callers:
-    # excluded from the Windows build rather than ported to winsock/Win32.
     list(REMOVE_ITEM LIBRARY_SOURCES
         src/backend/remote_device.c
         src/backend/usb3_gpu.c
@@ -681,14 +634,11 @@ if(WIN32)
         src/distributed/nccl_backend.c
         src/distributed/gloo_backend.c
         src/distributed/ib_transport.c)
-    # Replace the excluded socket comm backends with unavailable-stub factories.
     if(ENABLE_DISTRIBUTED)
         list(APPEND LIBRARY_SOURCES src/distributed/dist_stubs_win.c)
     endif()
 endif()
 
-# Windows/MinGW has no libdl (LoadLibrary is in the CRT) and libm/pthread
-# come from the runtime/winpthread.
 if(WIN32)
     set(CML_LINK_LIBS m pthread ws2_32)
 else()
@@ -703,11 +653,7 @@ endif()
 list(APPEND CML_LINK_LIBS ${CUDA_LIBS} ${ROCM_LIBS} ${OPENCL_LIBS} ${IOURING_LIBS})
 
 function(cml_compile_settings target)
-    # Scoped instead of a global include_directories(): BUILD_INTERFACE keeps
-    # the source-tree path out of the installed CMLTargets export.
     target_include_directories(${target} PUBLIC $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>)
-    # Third-party backend headers are SYSTEM so their warnings never trip our
-    # -Werror builds; only targets compiling library sources need them.
     if(LLVM_INCLUDE_DIRS)
         target_include_directories(${target} SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
     endif()
@@ -731,9 +677,6 @@ function(cml_library_compile_options target)
     target_compile_definitions(${target} PRIVATE CML_BUILDING_DLL)
 endfunction()
 
-# The only library sources whose code depends on a mock-driver define
-# (CML_HAS_NV_DRIVER/CML_NV_MOCK_GPU, CML_HAS_AM_DRIVER/CML_AM_MOCK_GPU,
-# CML_HAS_HIP_MOCK). The mock test targets recompile just these.
 set(CML_MOCKABLE_SOURCES
     src/ops/ir/dispatch.c
     src/ops/ir/hcq_nv.c
@@ -745,8 +688,6 @@ set(CML_MOCKABLE_SOURCES
 set(CML_CORE_OBJECT_SOURCES ${LIBRARY_SOURCES})
 list(REMOVE_ITEM CML_CORE_OBJECT_SOURCES ${CML_MOCKABLE_SOURCES})
 
-# Compile every library source once (PIC, so the objects serve the static
-# archive, the shared library and every executable alike).
 add_library(cml_obj OBJECT ${CML_CORE_OBJECT_SOURCES})
 add_library(cml_mockable_obj OBJECT ${CML_MOCKABLE_SOURCES})
 foreach(obj cml_obj cml_mockable_obj)
@@ -786,8 +727,6 @@ if(BUILD_SHARED_LIBS)
     cml_link_all(cml_shared)
 endif()
 
-# backtrace() can only name a function if its symbol is in the dynamic table.
-# Without this the flame graph's stacks resolve to bare addresses.
 if(NOT WIN32)
     set(CMAKE_ENABLE_EXPORTS ON)
     add_link_options(-rdynamic)
@@ -796,14 +735,8 @@ endif()
 option(BUILD_TESTS "Build tests" ON)
 if(BUILD_TESTS)
     enable_testing()
-    # Release (the default build type) defines NDEBUG, which turns every
-    # assert() into a no-op -- 18 test files once relied on assert() as their
-    # only check and so verified nothing here. Those now use REQUIRE() from
-    # tests/test_require.h, which does not depend on NDEBUG; this flag is the
-    # backstop for any plain assert() added later.
     add_compile_options($<$<COMPILE_LANGUAGE:C>:-UNDEBUG>)
     file(GLOB TEST_SOURCES "tests/*.c")
-    # Mock-driver suites need special definitions/libraries; added below.
     list(FILTER TEST_SOURCES EXCLUDE REGEX "tests/test_nv_driver.c$")
     list(FILTER TEST_SOURCES EXCLUDE REGEX "tests/test_am_driver.c$")
     list(FILTER TEST_SOURCES EXCLUDE REGEX "tests/test_hexagon_rpc.c$")
@@ -823,15 +756,10 @@ if(BUILD_TESTS)
         add_test(NAME ${test_name} COMMAND ${test_name})
     endforeach()
 
-    # VIZ must only observe. The static graph is re-executed every batch, so an export that
-    # optimized it in place stopped training; VIZ_LAUNCHED keeps the dashboard closed.
     add_test(NAME test_static_train_loop_viz COMMAND test_static_train_loop)
     set_tests_properties(test_static_train_loop_viz PROPERTIES
         ENVIRONMENT "VIZ=1;VIZ_LAUNCHED=1")
 
-    # The mock-driver suites simulate Linux kernel GPU/DSP driver interfaces
-    # (NVIDIA ioctls, AMD KFD, HIP, Hexagon FastRPC) and link Linux-only
-    # backend sources, so they only build on Linux.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     function(cml_add_mock_test target)
         cmake_parse_arguments(MOCK "" "" "SOURCES;DEFINES" ${ARGN})
@@ -850,10 +778,6 @@ if(BUILD_TESTS)
         SOURCES tests/test_am_driver.c src/ops/ir/gpu/am_mock.c
         DEFINES CML_AM_MOCK_GPU CML_HAS_AM_DRIVER)
 
-    # --- mock hardware drivers (no physical device needed) -----------------
-
-    # FastRPC transport mock: shared library the Hexagon backend dlopen's via
-    # the CML_DSP_RPC_LIB override.
     add_library(fastrpc_mock SHARED tools/fastrpc_mock.c)
     set_target_properties(fastrpc_mock PROPERTIES OUTPUT_NAME fastrpc_mock)
 
@@ -865,11 +789,10 @@ if(BUILD_TESTS)
         FASTRPC_MOCK_LIB="$<TARGET_FILE:fastrpc_mock>")
     add_test(NAME test_hexagon_rpc COMMAND test_hexagon_rpc)
 
-    # HIP driver mock: exercises the ROCm backend + HCQ adapter end to end.
     cml_add_mock_test(test_hip_mock
         SOURCES tests/test_hip_mock.c src/ops/ir/gpu/hip_mock.c
         DEFINES CML_HAS_HIP_MOCK)
-    endif() # CMAKE_SYSTEM_NAME STREQUAL "Linux"
+    endif()
 
     if(ENABLE_SANITIZERS)
         set(CML_LSAN_SUPP "${CMAKE_SOURCE_DIR}/cmake/lsan_suppressions.txt")
@@ -885,15 +808,6 @@ if(BUILD_TESTS)
     endif()
 endif()
 
-# Branch-coverage build + report, SQLite-style union semantics (a branch is
-# covered when ANY test binary takes it):
-#
-#   cmake -S . -B build-coverage -DCMAKE_C_FLAGS="--coverage -O0"
-#   cmake --build build-coverage -j
-#   cmake --build build-coverage --target coverage
-#     -> runs ctest SERIALLY (all 150+ binaries share one set of .gcda
-#        counters; parallel runs corrupt them), then prints the merged
-#        per-file line/branch table via tools/coverage_report.sh
 add_custom_target(coverage
     COMMAND ${CMAKE_CTEST_COMMAND} -j1 --output-on-failure
     COMMAND ${CMAKE_SOURCE_DIR}/tools/coverage_report.sh ${CMAKE_BINARY_DIR}
@@ -904,22 +818,12 @@ option(BUILD_EXAMPLES "Build example programs" ON)
 
 function(cml_add_example target_name source_file)
     add_executable(${target_name} ${source_file})
-    # cml_static already exports m/dl/pthread (and backend libs) as PUBLIC usage
-    # requirements, so listing them again double-specifies -lm (Apple ld warns).
     target_link_libraries(${target_name} cml_static)
     if(LLVM_BACKEND_FOUND)
         target_link_libraries(${target_name} ${LLVM_BACKEND_LIBS_LIST})
     endif()
 endfunction()
 
-# Run an example as a smoke test: it must exit 0.
-#
-# Examples were built but never executed, so a tutorial could crash or stop
-# compiling against its own API and nothing would notice -- and the tutorials are
-# the user-facing surface people copy from. Only the fast, self-contained ones
-# are gated; anything needing a downloaded dataset (mnist_example) or taking
-# minutes (gru_classifier, ~110s) is deliberately left out so the suite stays
-# quick.
 function(cml_add_example_smoke_test target_name)
     if(BUILD_TESTS)
         add_test(NAME example_${target_name} COMMAND ${target_name})
@@ -992,10 +896,6 @@ if(BUILD_EXAMPLES)
     cml_add_example(parity_lang tools/parity/lang/parity_lang.c)
     cml_add_example(mlperf_resnet50 examples/mlperf/mlperf_resnet50.c)
 
-    # Tutorials and self-contained demos, run as smoke tests. Excluded on
-    # purpose: mnist_example (needs a downloaded dataset), gru_classifier (~110s),
-    # the benchmark/profile targets (timing harnesses, not assertions), and the
-    # zoo demos (already covered by test_zoo_models).
     foreach(ex
         hello_cml simple_xor tensor_ops linear_regression logistic_regression
         mlp_classifier autoencoder conv_net rnn_sequence lstm_timeseries
@@ -1060,8 +960,6 @@ install(FILES scripts/viz.py
     DESTINATION ${VIZ_INSTALL_DIR}
     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
 )
-# Optional server script: only installed when present so a missing file cannot
-# break `cmake --install`.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/fastapi_server.py")
     install(FILES scripts/fastapi_server.py
         DESTINATION ${VIZ_INSTALL_DIR}
@@ -1073,20 +971,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/viz-ui/dist")
     install(DIRECTORY viz-ui/dist DESTINATION ${VIZ_INSTALL_DIR}/viz-ui)
 endif()
 
-# ── Simulation & Fuzz Testing ─────────────────────────────────────────────────
-# sim_test: seeded deterministic simulation + OOM sweep + gradient check
-# BUILD_SIM=ON  (default ON, requires no extra deps)
-# BUILD_FUZZ=ON (default OFF, requires clang -fsanitize=fuzzer or AFL)
-
 option(BUILD_SIM  "Build the seeded simulation / OOM-sweep test harness" ON)
 option(BUILD_FUZZ "Build libFuzzer / AFL fuzz entry points (requires clang)" OFF)
 
 if(BUILD_SIM)
     add_executable(sim_test tools/sim_test.c)
-    # cml_static already provides the include dir, m/dl/pthread and backend libs
-    # transitively (PUBLIC), so re-adding m / cml_link_all only duplicates -lm.
     target_link_libraries(sim_test cml_static)
-    # Register as a quick smoke-run (single seed, no oom sweep, no grad check)
     add_test(NAME sim_test COMMAND sim_test --seed 0xC0FFEE --iters 32)
 endif()
 
@@ -1095,12 +985,10 @@ if(BUILD_FUZZ)
         message(WARNING "BUILD_FUZZ requires clang; skipping fuzz targets")
     else()
         add_executable(fuzz_ir tools/fuzz_ir.c)
-        # m/dl/pthread + backend libs come transitively from cml_static (PUBLIC).
         target_link_libraries(fuzz_ir cml_static)
         target_compile_options(fuzz_ir PRIVATE -fsanitize=fuzzer,address,undefined)
         target_link_options(fuzz_ir    PRIVATE -fsanitize=fuzzer,address,undefined)
 
-        # Minimal corpus seed so libFuzzer starts with a valid-ish input
         add_custom_command(TARGET fuzz_ir POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory
                     ${CMAKE_BINARY_DIR}/corpus/fuzz_ir

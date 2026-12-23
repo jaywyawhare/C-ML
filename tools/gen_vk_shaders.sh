@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Regenerate include/ops/ir/gpu/vk_shaders.h from the GLSL compute shaders.
 set -e
 cd "$(dirname "$0")/.."
 D=src/ops/ir/gpu/shaders

@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Block a commit whose staged C/H files are not clang-format-clean, so the
-# CI format-check gate never fails after the fact. Install with:
-#   scripts/setup-hooks.sh   (or scripts/setup_env.sh)
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"

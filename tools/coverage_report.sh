@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# Aggregate per-source branch/line coverage across all test binaries.
-#
-# Each ctest binary writes its own .gcda recording only what IT executed;
-# a proper whole-suite report must merge them per source file. This script
-# runs gcov over every .gcda, then merges the annotated listings by source
-# path: a line is covered if ANY binary executed it; a branch outcome counts
-# as covered if ANY binary took it (SQLite-style union semantics).
-#
-# Usage: tools/coverage_report.sh [build_dir]
 set -euo pipefail
 BUILD_DIR="${1:-build-coverage}"
 
@@ -16,16 +7,11 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 n=0
-# Remove stale listings first: old .gcov files anywhere in the tree would be
-# merged as if they were current data.
 find . -name '*.gcov' -delete
 find . -name '*.gcda' | while read -r gcda; do
     d=$(dirname "$gcda")
     out="$TMP/$n"
     mkdir -p "$out"
-    # Run gcov from a unique output dir (--object-dir points back at the
-    # build tree) so concurrent .gcov names across binaries don't overwrite
-    # each other - the merge needs one listing PER BINARY per source.
     gcov -b -c -o "$PWD/$d" "$gcda" > /dev/null 2>&1 || true
     if ls ./*.gcov >/dev/null 2>&1; then
         mv ./*.gcov "$out/" 2>/dev/null || true
@@ -37,15 +23,11 @@ python3 - "$TMP" <<'EOF'
 import sys, os, glob, collections
 
 root = sys.argv[1]
-# gcov writes .gcov files next to the .gcno/.gcda
 covfiles = glob.glob(os.path.join(root, '**', '*.gcov'), recursive=True)
 
-src_lines = collections.defaultdict(dict)     # src -> lineno -> max count
-# Branch slots merge by ordinal position within a line ("taken in ANY copy"),
-# because several targets instrument the same source (cml / cml_static /
-# cml_shared / mock executables); summing would multiply both sides.
+src_lines = collections.defaultdict(dict)
 src_branches = collections.defaultdict(lambda: collections.defaultdict(
-    lambda: {'t': set(), 'k': set()}))        # src -> line -> slot -> sets
+    lambda: {'t': set(), 'k': set()}))
 
 for cf in covfiles:
     cur_src = None
@@ -62,8 +44,6 @@ for cf in covfiles:
                 continue
             if cur_src is None or '/usr/' in cur_src:
                 continue
-            # branch/call records have no "count:line:" layout; a branch
-            # record belongs to the code line listed just before it.
             if stripped.startswith('branch'):
                 if last_line is None:
                     continue
@@ -88,11 +68,11 @@ for cf in covfiles:
                 continue
             counter = counter.strip()
             if counter == '-':
-                continue          # non-executable
+                continue
             elif counter.endswith('*'):
                 cnt = int(counter[:-1])
             elif counter in ('#####', '====='):
-                cnt = 0           # compiled, never executed by THIS binary
+                cnt = 0
             else:
                 try:
                     cnt = int(counter)

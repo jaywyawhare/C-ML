@@ -3,8 +3,6 @@ set -euo pipefail
 
 BUILD_DIR="${BUILD_DIR:-$(cd "$(dirname "$0")/build" && pwd)}"
 
-# Leak detection only works if the binaries were built with ASan; against a
-# plain build every binary would silently report "OK".
 if ! grep -q "ENABLE_SANITIZERS:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then
     echo "error: $BUILD_DIR was not configured with -DENABLE_SANITIZERS=ON" >&2
     echo "hint: BUILD_DIR=$BUILD_DIR cmake -B \"$BUILD_DIR\" -DENABLE_SANITIZERS=ON && cmake --build \"$BUILD_DIR\"" >&2

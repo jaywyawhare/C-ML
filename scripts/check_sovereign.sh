@@ -1,25 +1,11 @@
 #!/usr/bin/env bash
-# Sovereign-stack guard: the core must stay dependency-free.
-#
-# tinygrad's identity is a self-contained stack -- no BLAS, no numpy, no Eigen.
-# C-ML keeps the same invariant: everything under src/ computes correctly with
-# only libc/libm/pthread/dl. Third-party math/runtime libraries are allowed ONLY
-# inside explicitly backend-gated files (GPU drivers, the LLVM JIT), never in the
-# portable path, so the library never silently grows a hard dependency an agent
-# pulled in to make one kernel fast. Forbidden includes fail the commit; the
-# per-subsystem line counts are a report (tracked, not capped).
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
-# Third-party headers that must never appear in the portable path. A new fast
-# kernel reaches for one of these instead of generating code; that is the exact
-# dependency creep this guard exists to stop.
 forbidden='cblas\.h|mkl\.h|mkl_|openblas|Eigen/|eigen3|gsl/|<thrust/|cudnn\.h|cublas|cutlass|nccl\.h|onednn|dnnl\.h|<mpi\.h>'
 
-# Files permitted their backend's own dependencies: GPU drivers/codegen, the
-# LLVM JIT, and optional-backend bridges. The portable core is everything else.
 allow='src/ops/ir/gpu/|src/ops/ir/llvm/|_backend\.|_backend\.m$|hcq_|src/distributed/.*_backend|src/backend/blas\.c'
 
 mapfile -t core < <(git ls-files 'src/**/*.c' 'src/**/*.h' 'src/*.c' 'src/*.h' 2>/dev/null |
@@ -35,11 +21,6 @@ for f in "${core[@]}"; do
     fi
 done
 
-# Build-spec surface: a forbidden math/runtime library must not be requested by
-# the build either (find_package/find_library/pkg_check/link), which would pull
-# the dependency in before a single include or NEEDED entry appears. Sanctioned
-# optional backends (LLVM, CUDA, HIP/ROCm, OpenCL, Vulkan, Metal, io_uring) are
-# allowed; hand-tuned math libraries are not.
 build_forbidden='[Bb][Ll][Aa][Ss]|BLAS|mkl|MKL|cuDNN|CUDNN|cudnn|[Cc]utlass|CUTLASS|[Ee]igen|EIGEN|[Oo]pen[Bb]las|OpenBLAS|[Nn]ccl|NCCL|oneDNN|onednn|DNNL'
 if [ -f CMakeLists.txt ]; then
     spec_hits="$(grep -nE 'find_package|find_library|pkg_check_modules|target_link_libraries' CMakeLists.txt |
@@ -70,13 +51,6 @@ if [ "$violations" -gt 0 ]; then
     exit 1
 fi
 
-# Link-time runtime dependency surface: the built library may only NEED libc/libm
-# and the sanctioned optional backends. Any other NEEDED entry is a new runtime
-# dependency pulled into the whole library, which this guard exists to stop. Only
-# checked when a build exists (readelf is Linux/ELF); skipped otherwise.
-# Anchored at the end so a permitted prefix can't wave through a forbidden
-# library (libcuda must not admit libcudnn, the hand-tuned conv lib tinygrad
-# refuses); ld-linux is a prefix since its soname carries the arch.
 allowed_needed='^ld-linux|^(libc|libm|libdl|librt|libpthread|libgcc_s|libstdc\+\+|'
 allowed_needed+='libLLVM|libOpenCL|liburing|libgomp|libvulkan|libcuda|libcudart|'
 allowed_needed+='libamdhip64|libOpenGL|libnuma|libz|libMetal|libFoundation)$'

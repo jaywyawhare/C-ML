@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Language zoo parity vs HF transformers (GPT-2, BERT, T5, Whisper, CLIP): builds the parity_lang
-# driver and runs parity_lang.py. Needs a Python with torch + transformers + safetensors
-# (CML_PARITY_PYTHON). Usage: tools/parity/lang/run.sh [model ...]   (default: every model)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 BUILD=${CML_BUILD_DIR:-$ROOT/build}

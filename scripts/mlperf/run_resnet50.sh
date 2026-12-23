@@ -1,6 +1,4 @@
 #!/bin/bash
-# MLPerf Training v4.0 - ResNet-50 on ImageNet
-# Target: 75.9% top-1 accuracy in minimum epochs
 set -e
 export BACKEND=${BACKEND:-cuda}
 ./build/bin/mlperf_resnet50 \

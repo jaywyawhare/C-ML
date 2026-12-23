@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Local pre-push check: build with -Werror under BOTH gcc and clang, because
-# CI's warnings-as-errors leg (-DCML_WARNINGS_AS_ERRORS=ON) is the signal that
-# otherwise only fires after a push, and gcc vs clang disagree on warnings.
-# Usage: scripts/strict-build.sh [gcc|clang]   (default: both)
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 

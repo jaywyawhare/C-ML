@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Mirror the CI format-check gate (.github/workflows/ci.yml) locally.
-# Usage: scripts/format.sh check   # fail if any tracked C/H file is unformatted
-#        scripts/format.sh fix     # reformat every tracked C/H file in place
-#        scripts/format.sh check --staged   # only staged files (used by the hook)
 set -euo pipefail
 
 REQUIRED_VERSION="20.1.7"

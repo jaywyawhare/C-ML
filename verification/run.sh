@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Run every TLA+ model twice: the correct config must pass, and the broken
-# config must fail. A spec that cannot catch its own planted bug is worthless,
-# so both halves are asserted. Locates tla2tools.jar via $TLA2TOOLS, a cached
-# copy, or mise.
 set -euo pipefail
 cd "$(dirname "$0")/tla"
 

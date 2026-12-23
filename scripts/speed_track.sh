@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# Per-commit speed tracking -- the stats.tinygrad.org idea.
-#
-# process_replay guards kernel *correctness* across commits; this guards *speed*.
-# It runs a fixed set of benchmarks, records each metric keyed by commit SHA and
-# date into benchmarks/speed_history.jsonl, and (compare mode) fails if the
-# current commit regressed any metric beyond a threshold versus the last recorded
-# commit. That makes a performance regression a reviewable, blockable event with
-# a SHA attached, exactly as the validated-only policy wants for correctness.
-#
-# Usage:
-#   scripts/speed_track.sh record     append this commit's metrics to the history
-#   scripts/speed_track.sh compare    record, then fail on regression vs previous
-#
-# Env: CML_SPEED_THRESHOLD (fractional regression allowed, default 0.10).
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
@@ -27,8 +13,6 @@ date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 cmake --build "$build" -j "$(nproc)" --target bench_memory_bandwidth >/dev/null 2>&1
 
-# Collect "metric value" pairs. Higher-is-better metrics are stored as GB/s so a
-# drop is a regression; keep every metric's sense consistent (bigger = faster).
 collect() {
     "$build/bin/bench_memory_bandwidth" 2>/dev/null | awk '
         /^(sum|copy|triad|matvec)/ { printf "membw_%s %s\n", $1, $3 }'
@@ -53,7 +37,6 @@ if [ "$mode" != "compare" ]; then
     exit 0
 fi
 
-# Previous commit = the most recent distinct SHA in the history before this one.
 prev="$(awk -F'"' -v cur="$sha" '$4 != cur {s=$4} END {print s}' "$hist" 2>/dev/null || true)"
 if [ -z "$prev" ]; then
     echo "speed_track: no prior commit to compare against (baseline recorded)"

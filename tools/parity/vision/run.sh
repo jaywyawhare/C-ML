@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Vision zoo parity vs torchvision: builds libcml (shared), compiles the C driver and runs
-# parity_vision.py. Needs a Python with torch + torchvision + safetensors (CML_PARITY_PYTHON).
-# Usage: tools/parity/vision/run.sh [model ...]   (default: every model and op)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 BUILD=${CML_BUILD_DIR:-$ROOT/build}

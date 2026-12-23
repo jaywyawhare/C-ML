@@ -1,18 +1,12 @@
 #!/usr/bin/env bash
-# C-ML Build Script for Linux and macOS
-# Usage: ./build.sh [command]
-# Commands: all, lib, frontend, install, clean, help
-
 set -e
 
-# Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-# Detect OS
 OS="unknown"
 if [[ "$OSTYPE" == "linux-gnu"* ]]; then
     OS="linux"
@@ -24,7 +18,6 @@ echo -e "${BLUE}C-ML Build Script${NC}"
 echo -e "${BLUE}==================${NC}"
 echo -e "Platform: ${GREEN}$OS${NC}\n"
 
-# Helper functions
 print_success() {
     echo -e "${GREEN}✓${NC} $1"
 }
@@ -41,28 +34,23 @@ print_warning() {
     echo -e "${YELLOW}⚠${NC} $1"
 }
 
-# Check dependencies
 check_dependencies() {
     print_info "Checking dependencies..."
 
     local missing_deps=()
 
-    # Check for C compiler
     if ! command -v gcc &> /dev/null && ! command -v clang &> /dev/null; then
         missing_deps+=("gcc or clang")
     fi
 
-    # Check for make
     if ! command -v make &> /dev/null; then
         missing_deps+=("make")
     fi
 
-    # Check for Python (for viz server)
     if ! command -v python3 &> /dev/null; then
         print_warning "python3 not found - visualization server will not work"
     fi
 
-    # Check for Node.js (for frontend)
     if ! command -v npm &> /dev/null; then
         print_warning "npm not found - frontend build will be skipped"
     fi
@@ -85,7 +73,6 @@ check_dependencies() {
     print_success "All required dependencies found"
 }
 
-# Build the C library
 build_lib() {
     print_info "Building C library..."
     mkdir -p build
@@ -96,7 +83,6 @@ build_lib() {
     print_success "Library built successfully"
 }
 
-# Build the frontend
 build_frontend() {
     if ! command -v npm &> /dev/null; then
         print_warning "npm not found - skipping frontend build"
@@ -116,7 +102,6 @@ build_frontend() {
     print_success "Frontend built successfully"
 }
 
-# Install the library
 install_lib() {
     print_info "Installing C-ML library..."
 
@@ -136,7 +121,6 @@ install_lib() {
 
     print_success "Library installed successfully"
 
-    # Update library cache on Linux
     if [ "$OS" = "linux" ]; then
         print_info "Updating library cache..."
         sudo ldconfig 2>/dev/null || true
@@ -153,7 +137,6 @@ install_lib() {
     echo "  VIZ=1 ./your_program"
 }
 
-# Clean build artifacts
 clean_build() {
     print_info "Cleaning build artifacts..."
 
@@ -173,7 +156,6 @@ clean_build() {
     print_success "Clean complete"
 }
 
-# Run tests
 run_tests() {
     print_info "Running tests..."
     if [ ! -d "build" ]; then
@@ -186,7 +168,6 @@ run_tests() {
     print_success "All tests passed"
 }
 
-# Run example with visualization
 run_example() {
     local example="${1:-training_loop_example}"
 
@@ -197,7 +178,6 @@ run_example() {
 
     local binary="build/bin/${example}"
     if [ ! -f "$binary" ]; then
-        # Try without bin subdirectory
         binary="build/${example}"
     fi
 
@@ -215,7 +195,6 @@ run_example() {
     echo ""
     print_success "Example completed!"
 
-    # Check what files were generated
     if [ -f "training.json" ] || [ -f "graph.json" ] || [ -f "model_architecture.json" ]; then
         print_info "Generated visualization data:"
         [ -f "training.json" ] && echo "  - training.json (training metrics)"
@@ -228,7 +207,6 @@ run_example() {
     fi
 }
 
-# Start visualization server
 start_viz() {
     if ! command -v python3 &> /dev/null; then
         print_error "python3 not found - cannot start visualization server"
@@ -244,7 +222,6 @@ start_viz() {
     python3 viz/serve.py
 }
 
-# Show help
 show_help() {
     cat << EOF
 C-ML Build Script
@@ -283,7 +260,6 @@ Environment Variables:
 EOF
 }
 
-# Main command handler
 main() {
     local cmd="${1:-all}"
 
