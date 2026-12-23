@@ -611,9 +611,9 @@ static int mock_build_mesh(int rank, int ws) {
         return 0;
 
     const char* pe = getenv("IB_MOCK_PORT");
-    int base       = pe ? atoi(pe) : 39590;
+    int base       = pe ? atoi(pe) : 29590;
     if (base <= 0)
-        base = 39590;
+        base = 29590;
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0)

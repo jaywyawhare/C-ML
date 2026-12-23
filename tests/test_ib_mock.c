@@ -58,7 +58,7 @@ static int run_rank(int rank) {
 
 int main(void) {
     setenv("IB_MOCK", "1", 1);
-    setenv("IB_MOCK_PORT", "39590", 1);
+    setenv("IB_MOCK_PORT", "29590", 1);
 
     pid_t pids[WS];
     for (int r = 1; r < WS; r++) {
