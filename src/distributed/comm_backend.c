@@ -21,35 +21,6 @@ void cml_dist_free_backend(DistCommOps* ops, void* backend_ctx) {
 }
 
 /**
- * Return the first usable backend of NCCL, MPI and Gloo, or NULL if there is none.
- * @return (DistCommOps*)
- */
-DistCommOps* cml_dist_auto_select_backend(void) {
-    DistCommOps* ops = NULL;
-
-    ops = cml_dist_create_nccl_backend();
-    if (ops) {
-        LOG_INFO("Auto-selected NCCL backend");
-        return ops;
-    }
-
-    ops = cml_dist_create_mpi_backend();
-    if (ops) {
-        LOG_INFO("Auto-selected MPI backend");
-        return ops;
-    }
-
-    ops = cml_dist_create_gloo_backend();
-    if (ops) {
-        LOG_INFO("Auto-selected Gloo backend");
-        return ops;
-    }
-
-    LOG_ERROR("No distributed backend available");
-    return NULL;
-}
-
-/**
  * Human-readable name for a backend type; "Unknown" for unrecognized values.
  * @param type (DistBackendType)
  * @return (const char*)

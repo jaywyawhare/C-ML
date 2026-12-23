@@ -45,8 +45,6 @@ CMLValidateOpts cml_validate_default_opts(void);
 CMLValidateCode cml_validate_graph(CMLGraph_t ir, const CMLValidateOpts* opts,
                                    CMLValidateDiag* diags, int max_diag_count, int* num_diags_out);
 
-const char* cml_validate_code_str(CMLValidateCode code);
-
 #ifdef __cplusplus
 }
 #endif

@@ -106,7 +106,6 @@ else:
     _EXTRA_LINK += ["-lstdc++", "-lm", "-ldl", "-lpthread"]
 if sys.platform == "darwin":
     _EXTRA_LINK += ["-framework", "Metal", "-framework", "Foundation",
-                    "-framework", "MetalPerformanceShaders",
                     "-framework", "OpenCL"]
 
 def _has_distributed(lib):
