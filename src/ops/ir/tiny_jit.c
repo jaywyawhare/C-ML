@@ -65,13 +65,13 @@ void cml_tinyjit_free(CMLTinyJit* jit) {
 
 /**
  * Execute the live graph's op nodes by a plain head->next walk of the per-node CPU kernels; leaves
- * keep their (possibly user-updated) data.
+ * that already hold data keep it, since the user may have updated it.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
 static int cml_tinyjit_plain_walk(CMLGraph_t ir) {
     for (struct IRNode* node = ir->head; node; node = node->next) {
-        if (!node->output || node->num_inputs <= 0)
+        if (!node->output || (node->num_inputs <= 0 && node->output->data))
             continue;
         if (cpu_execute_node(node) != 0)
             return -1;
@@ -95,6 +95,7 @@ static bool cml_tinyjit_verify(CMLGraph_t ir) {
     typedef struct {
         Tensor* out;
         void* real;
+        struct CMLTensorStorage* storage;
         bool owns;
         bool cache;
         size_t bytes;
@@ -120,6 +121,8 @@ static bool cml_tinyjit_verify(CMLGraph_t ir) {
         sv[idx].owns         = o->owns_data;
         sv[idx].cache        = o->from_buffer_cache;
         sv[idx].bytes        = bytes;
+        sv[idx].storage      = o->storage;
+        o->storage           = NULL;
         o->data              = scratch;
         o->owns_data         = true;
         o->from_buffer_cache = true;
@@ -145,12 +148,9 @@ static bool cml_tinyjit_verify(CMLGraph_t ir) {
         if (!sv[idx].real)
             continue;
         Tensor* o = sv[idx].out;
-        if (o->data && o->data != sv[idx].real) {
-            if (o->from_buffer_cache)
-                cml_buffer_cache_free(o->data, sv[idx].bytes);
-            else if (o->owns_data)
-                cml_free(o->data);
-        }
+        if (o->data != sv[idx].real)
+            tensor_release_data(o);
+        o->storage           = sv[idx].storage;
         o->data              = sv[idx].real;
         o->owns_data         = sv[idx].owns;
         o->from_buffer_cache = sv[idx].cache;
