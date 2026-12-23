@@ -1,4 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
 #include "backend/threadpool.h"
 #include "ops/simd_math.h"
 #include <stdio.h>
