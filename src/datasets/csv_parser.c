@@ -181,7 +181,6 @@ static int day_of_week(int y, int m, int d) {
     return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
 }
 
-/** How a column's cells are turned into numeric features. */
 typedef enum {
     COL_NUMERIC,
     COL_CATEGORICAL,
@@ -235,6 +234,15 @@ static char* make_feat_name(const char* base, const char* suffix) {
     return s;
 }
 
+#define PUT_FEATURE(v, suf)                                                                        \
+    do {                                                                                           \
+        if (x)                                                                                     \
+            x[i] = (float)(v);                                                                     \
+        if (nm)                                                                                    \
+            nm[i] = make_feat_name(base, suf);                                                     \
+        i++;                                                                                       \
+    } while (0)
+
 /**
  * Emit a date's components and optional cyclical encodings; returns the component count.
  * @param y (int)
@@ -249,27 +257,18 @@ static char* make_feat_name(const char* base, const char* suffix) {
 static int emit_date(int y, int mo, int d, const CSVParseOptions* o, const char* base, float* x,
                      char** nm) {
     int i = 0;
-#define PUT(v, suf)                                                                                \
-    do {                                                                                           \
-        if (x)                                                                                     \
-            x[i] = (float)(v);                                                                     \
-        if (nm)                                                                                    \
-            nm[i] = make_feat_name(base, suf);                                                     \
-        i++;                                                                                       \
-    } while (0)
-    PUT(y, "year");
-    PUT(mo, "month");
-    PUT(d, "day");
-    PUT(day_of_week(y, mo, d), "dow");
+    PUT_FEATURE(y, "year");
+    PUT_FEATURE(mo, "month");
+    PUT_FEATURE(d, "day");
+    PUT_FEATURE(day_of_week(y, mo, d), "dow");
     if (o->cyclical) {
         double ma = TWO_PI * ((mo - 1) / 12.0);
         double wa = TWO_PI * (day_of_week(y, mo, d) / 7.0);
-        PUT(sin(ma), "month_sin");
-        PUT(cos(ma), "month_cos");
-        PUT(sin(wa), "dow_sin");
-        PUT(cos(wa), "dow_cos");
+        PUT_FEATURE(sin(ma), "month_sin");
+        PUT_FEATURE(cos(ma), "month_cos");
+        PUT_FEATURE(sin(wa), "dow_sin");
+        PUT_FEATURE(cos(wa), "dow_cos");
     }
-#undef PUT
     return i;
 }
 
@@ -287,23 +286,14 @@ static int emit_date(int y, int mo, int d, const CSVParseOptions* o, const char*
 static int emit_time(int h, int mi, int se, const CSVParseOptions* o, const char* base, float* x,
                      char** nm) {
     int i = 0;
-#define PUT(v, suf)                                                                                \
-    do {                                                                                           \
-        if (x)                                                                                     \
-            x[i] = (float)(v);                                                                     \
-        if (nm)                                                                                    \
-            nm[i] = make_feat_name(base, suf);                                                     \
-        i++;                                                                                       \
-    } while (0)
-    PUT(h, "hour");
-    PUT(mi, "minute");
-    PUT(se, "second");
+    PUT_FEATURE(h, "hour");
+    PUT_FEATURE(mi, "minute");
+    PUT_FEATURE(se, "second");
     if (o->cyclical) {
         double ha = TWO_PI * (h / 24.0);
-        PUT(sin(ha), "hour_sin");
-        PUT(cos(ha), "hour_cos");
+        PUT_FEATURE(sin(ha), "hour_sin");
+        PUT_FEATURE(cos(ha), "hour_cos");
     }
-#undef PUT
     return i;
 }
 

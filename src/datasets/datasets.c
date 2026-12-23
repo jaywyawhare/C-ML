@@ -252,6 +252,28 @@ static const char* download_and_gunzip(const char* url, const char* gz_name, con
 }
 
 /**
+ * Build a named single-target dataset from X and y, freeing both arrays; NULL on failure.
+ * @param X (float*)
+ * @param y (float*)
+ * @param n (int)
+ * @param feat (int)
+ * @param name (const char*)
+ * @param num_classes (int)
+ * @return (Dataset*)
+ */
+static Dataset* finish_dataset(float* X, float* y, int n, int feat, const char* name,
+                               int num_classes) {
+    Dataset* ds = dataset_from_arrays(X, y, n, feat, 1);
+    if (ds) {
+        ds->name        = name;
+        ds->num_classes = num_classes;
+    }
+    cml_free(X);
+    cml_free(y);
+    return ds;
+}
+
+/**
  * Download the UCI Iris dataset; NULL on failure.
  * @return (Dataset*)
  */
@@ -268,14 +290,9 @@ static Dataset* load_iris(void) {
     if (cml_csv_parse(path, -1, &X, &y, &n, &nf, &nc, &class_names) != 0)
         return NULL;
 
-    Dataset* ds = dataset_from_arrays(X, y, n, nf, 1);
-    if (ds) {
-        ds->name        = "iris";
-        ds->num_classes = nc;
+    Dataset* ds = finish_dataset(X, y, n, nf, "iris", nc);
+    if (ds)
         ds->class_names = class_names;
-    }
-    cml_free(X);
-    cml_free(y);
     return ds;
 }
 
@@ -300,14 +317,7 @@ static Dataset* load_wine(void) {
             nc = (int)y[i] + 1;
     }
 
-    Dataset* ds = dataset_from_arrays(X, y, n, nf, 1);
-    if (ds) {
-        ds->name        = "wine";
-        ds->num_classes = nc;
-    }
-    cml_free(X);
-    cml_free(y);
-    return ds;
+    return finish_dataset(X, y, n, nf, "wine", nc);
 }
 
 /**
@@ -368,14 +378,7 @@ static Dataset* load_breast_cancer(void) {
     }
     fclose(f);
 
-    Dataset* ds = dataset_from_arrays(X, y, idx, 30, 1);
-    if (ds) {
-        ds->name        = "breast_cancer";
-        ds->num_classes = 2;
-    }
-    cml_free(X);
-    cml_free(y);
-    return ds;
+    return finish_dataset(X, y, idx, 30, "breast_cancer", 2);
 }
 
 /**
@@ -395,14 +398,7 @@ static Dataset* load_boston(void) {
     if (cml_csv_parse(path, -1, &X, &y, &n, &nf, &nc, NULL) != 0)
         return NULL;
 
-    Dataset* ds = dataset_from_arrays(X, y, n, nf, 1);
-    if (ds) {
-        ds->name        = "boston";
-        ds->num_classes = 0;
-    }
-    cml_free(X);
-    cml_free(y);
-    return ds;
+    return finish_dataset(X, y, n, nf, "boston", 0);
 }
 
 /**
@@ -414,58 +410,37 @@ static Dataset* load_boston(void) {
 static Dataset* load_mnist_dataset(const char* name, const char* base_url) {
     struct stat st;
     static char local_paths[4][1024];
-    const char *p_ti = NULL, *p_tl = NULL, *p_vi = NULL, *p_vl = NULL;
+    const char* paths[4] = {NULL};
 
-    const char* local_names[] = {"train-images-idx3-ubyte", "train-labels-idx1-ubyte",
-                                 "t10k-images-idx3-ubyte", "t10k-labels-idx1-ubyte"};
-    const char** ptrs[]       = {&p_ti, &p_tl, &p_vi, &p_vl};
+    const char* names[] = {"train-images-idx3-ubyte", "train-labels-idx1-ubyte",
+                           "t10k-images-idx3-ubyte", "t10k-labels-idx1-ubyte"};
 
     for (int i = 0; i < 4; i++) {
-        snprintf(local_paths[i], sizeof(local_paths[i]), "data/%s", local_names[i]);
+        snprintf(local_paths[i], sizeof(local_paths[i]), "data/%s", names[i]);
         if (stat(local_paths[i], &st) == 0 && st.st_size > 0)
-            *ptrs[i] = local_paths[i];
+            paths[i] = local_paths[i];
     }
 
-    if (!p_ti || !p_tl) {
-        char url_train_img[256], url_train_lbl[256];
-        char url_test_img[256], url_test_lbl[256];
-        char gz_ti[128], gz_tl[128], gz_vi[128], gz_vl[128];
-        char fn_ti[128], fn_tl[128], fn_vi[128], fn_vl[128];
-
-        snprintf(url_train_img, sizeof(url_train_img), "%s/train-images-idx3-ubyte.gz", base_url);
-        snprintf(url_train_lbl, sizeof(url_train_lbl), "%s/train-labels-idx1-ubyte.gz", base_url);
-        snprintf(url_test_img, sizeof(url_test_img), "%s/t10k-images-idx3-ubyte.gz", base_url);
-        snprintf(url_test_lbl, sizeof(url_test_lbl), "%s/t10k-labels-idx1-ubyte.gz", base_url);
-
-        snprintf(gz_ti, sizeof(gz_ti), "%s-train-images-idx3-ubyte.gz", name);
-        snprintf(gz_tl, sizeof(gz_tl), "%s-train-labels-idx1-ubyte.gz", name);
-        snprintf(gz_vi, sizeof(gz_vi), "%s-t10k-images-idx3-ubyte.gz", name);
-        snprintf(gz_vl, sizeof(gz_vl), "%s-t10k-labels-idx1-ubyte.gz", name);
-
-        snprintf(fn_ti, sizeof(fn_ti), "%s-train-images-idx3-ubyte", name);
-        snprintf(fn_tl, sizeof(fn_tl), "%s-train-labels-idx1-ubyte", name);
-        snprintf(fn_vi, sizeof(fn_vi), "%s-t10k-images-idx3-ubyte", name);
-        snprintf(fn_vl, sizeof(fn_vl), "%s-t10k-labels-idx1-ubyte", name);
-
-        p_ti = download_and_gunzip(url_train_img, gz_ti, fn_ti, local_paths[0],
-                                   sizeof(local_paths[0]));
-        p_tl = download_and_gunzip(url_train_lbl, gz_tl, fn_tl, local_paths[1],
-                                   sizeof(local_paths[1]));
-        p_vi =
-            download_and_gunzip(url_test_img, gz_vi, fn_vi, local_paths[2], sizeof(local_paths[2]));
-        p_vl =
-            download_and_gunzip(url_test_lbl, gz_vl, fn_vl, local_paths[3], sizeof(local_paths[3]));
+    if (!paths[0] || !paths[1]) {
+        for (int i = 0; i < 4; i++) {
+            char url[256], gz_name[128], file_name[128];
+            snprintf(url, sizeof(url), "%s/%s.gz", base_url, names[i]);
+            snprintf(gz_name, sizeof(gz_name), "%s-%s.gz", name, names[i]);
+            snprintf(file_name, sizeof(file_name), "%s-%s", name, names[i]);
+            paths[i] = download_and_gunzip(url, gz_name, file_name, local_paths[i],
+                                           sizeof(local_paths[i]));
+        }
     }
 
-    if (!p_ti || !p_tl) {
+    if (!paths[0] || !paths[1]) {
         LOG_ERROR("[datasets] Failed to download %s training data", name);
         return NULL;
     }
 
     int n_train, rows, cols;
-    float* train_img = cml_idx_load_images(p_ti, &n_train, &rows, &cols);
+    float* train_img = cml_idx_load_images(paths[0], &n_train, &rows, &cols);
     int n_train_lbl;
-    float* train_lbl = cml_idx_load_labels(p_tl, &n_train_lbl);
+    float* train_lbl = cml_idx_load_labels(paths[1], &n_train_lbl);
 
     if (!train_img || !train_lbl || n_train != n_train_lbl) {
         if (train_img && train_lbl)
@@ -482,11 +457,11 @@ static Dataset* load_mnist_dataset(const char* name, const char* base_url) {
     float* all_X = NULL;
     float* all_y = NULL;
 
-    if (p_vi && p_vl) {
+    if (paths[2] && paths[3]) {
         int n_test, tr, tc;
-        float* test_img = cml_idx_load_images(p_vi, &n_test, &tr, &tc);
+        float* test_img = cml_idx_load_images(paths[2], &n_test, &tr, &tc);
         int n_test_lbl;
-        float* test_lbl = cml_idx_load_labels(p_vl, &n_test_lbl);
+        float* test_lbl = cml_idx_load_labels(paths[3], &n_test_lbl);
 
         if (test_img && test_lbl && n_test == n_test_lbl && tr == rows && tc == cols &&
             n_test <= INT32_MAX - n_train) {
@@ -516,19 +491,9 @@ static Dataset* load_mnist_dataset(const char* name, const char* base_url) {
         train_lbl = NULL;
     }
 
-    Dataset* ds = dataset_from_arrays(all_X, all_y, total_n, feat, 1);
-    if (ds) {
-        ds->name        = name;
-        ds->num_classes = 10;
-    }
-
-    if (all_X != train_img) {
-        cml_free(all_X);
-        cml_free(all_y);
-    }
     cml_free(train_img);
     cml_free(train_lbl);
-    return ds;
+    return finish_dataset(all_X, all_y, total_n, feat, name, 10);
 }
 
 /**
@@ -578,13 +543,23 @@ void cml_cifar_read_batch(FILE* f, int label_bytes, int label_index, float* X, f
     }
 }
 
+typedef struct {
+    const char* name;
+    const char* title;
+    const char* url;
+    const char* archive;
+    const char* batch_files[7];
+    int label_bytes;
+    int num_classes;
+} CifarSpec;
+
 /**
- * Download and load CIFAR-10 train and test batches, normalized to [0,1]; NULL on failure.
+ * Download and load every CIFAR batch in spec, normalized to [0,1]; NULL on failure.
+ * @param spec (const CifarSpec*) - the last label byte of a record is kept
  * @return (Dataset*)
  */
-static Dataset* load_cifar10(void) {
-    const char* path = cml_dataset_download(
-        "https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz", "cifar-10-binary.tar.gz");
+static Dataset* load_cifar(const CifarSpec* spec) {
+    const char* path = cml_dataset_download(spec->url, spec->archive);
     if (!path)
         return NULL;
 
@@ -602,84 +577,59 @@ static Dataset* load_cifar10(void) {
         return NULL;
     }
 
-    int offset                = 0;
-    const char* batch_files[] = {"cifar-10-batches-bin/data_batch_1.bin",
-                                 "cifar-10-batches-bin/data_batch_2.bin",
-                                 "cifar-10-batches-bin/data_batch_3.bin",
-                                 "cifar-10-batches-bin/data_batch_4.bin",
-                                 "cifar-10-batches-bin/data_batch_5.bin",
-                                 "cifar-10-batches-bin/test_batch.bin",
-                                 NULL};
-
-    for (int b = 0; batch_files[b]; b++) {
+    int offset = 0;
+    for (int b = 0; spec->batch_files[b]; b++) {
         char fpath[1024];
-        snprintf(fpath, sizeof(fpath), "%s/%s", dir, batch_files[b]);
+        snprintf(fpath, sizeof(fpath), "%s/%s", dir, spec->batch_files[b]);
         FILE* f = fopen(fpath, "rb");
         if (!f) {
-            LOG_WARNING("[datasets] Cannot open CIFAR batch: %s", fpath);
+            LOG_WARNING("[datasets] Cannot open %s batch: %s", spec->title, fpath);
             continue;
         }
-
-        cml_cifar_read_batch(f, 1, 0, X, y, total, &offset);
+        cml_cifar_read_batch(f, spec->label_bytes, spec->label_bytes - 1, X, y, total, &offset);
         fclose(f);
     }
 
-    Dataset* ds = dataset_from_arrays(X, y, offset, feat, 1);
-    if (ds) {
-        ds->name        = "cifar10";
-        ds->num_classes = 10;
-    }
-    cml_free(X);
-    cml_free(y);
-    return ds;
+    return finish_dataset(X, y, offset, feat, spec->name, spec->num_classes);
 }
 
 /**
- * Download CIFAR-100, train and test joined, with fine labels and pixels in [0,1]; NULL on failure.
+ * Load CIFAR-10, train and test batches joined; NULL on failure.
+ * @return (Dataset*)
+ */
+static Dataset* load_cifar10(void) {
+    static const CifarSpec spec = {
+        .name        = "cifar10",
+        .title       = "CIFAR",
+        .url         = "https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz",
+        .archive     = "cifar-10-binary.tar.gz",
+        .batch_files = {"cifar-10-batches-bin/data_batch_1.bin",
+                        "cifar-10-batches-bin/data_batch_2.bin",
+                        "cifar-10-batches-bin/data_batch_3.bin",
+                        "cifar-10-batches-bin/data_batch_4.bin",
+                        "cifar-10-batches-bin/data_batch_5.bin",
+                        "cifar-10-batches-bin/test_batch.bin"},
+        .label_bytes = 1,
+        .num_classes = 10,
+    };
+    return load_cifar(&spec);
+}
+
+/**
+ * Load CIFAR-100, train and test joined, with fine labels; NULL on failure.
  * @return (Dataset*)
  */
 static Dataset* load_cifar100(void) {
-    const char* path = cml_dataset_download(
-        "https://www.cs.toronto.edu/~kriz/cifar-100-binary.tar.gz", "cifar-100-binary.tar.gz");
-    if (!path)
-        return NULL;
-
-    const char* dir  = cml_dataset_cache_dir();
-    char* tar_argv[] = {"tar", "-xzf", (char*)path, "-C", (char*)dir, NULL};
-    run_quiet(tar_argv);
-
-    int total = 60000;
-    int feat  = 3072;
-    float* X  = cml_malloc(sizeof(float) * total * feat);
-    float* y  = cml_malloc(sizeof(float) * total);
-    if (!X || !y) {
-        cml_free(X);
-        cml_free(y);
-        return NULL;
-    }
-
-    int offset                = 0;
-    const char* batch_files[] = {"cifar-100-binary/train.bin", "cifar-100-binary/test.bin", NULL};
-    for (int b = 0; batch_files[b]; b++) {
-        char fpath[1024];
-        snprintf(fpath, sizeof(fpath), "%s/%s", dir, batch_files[b]);
-        FILE* f = fopen(fpath, "rb");
-        if (!f) {
-            LOG_WARNING("[datasets] Cannot open CIFAR-100 batch: %s", fpath);
-            continue;
-        }
-        cml_cifar_read_batch(f, 2, 1, X, y, total, &offset);
-        fclose(f);
-    }
-
-    Dataset* ds = dataset_from_arrays(X, y, offset, feat, 1);
-    if (ds) {
-        ds->name        = "cifar100";
-        ds->num_classes = 100;
-    }
-    cml_free(X);
-    cml_free(y);
-    return ds;
+    static const CifarSpec spec = {
+        .name        = "cifar100",
+        .title       = "CIFAR-100",
+        .url         = "https://www.cs.toronto.edu/~kriz/cifar-100-binary.tar.gz",
+        .archive     = "cifar-100-binary.tar.gz",
+        .batch_files = {"cifar-100-binary/train.bin", "cifar-100-binary/test.bin"},
+        .label_bytes = 2,
+        .num_classes = 100,
+    };
+    return load_cifar(&spec);
 }
 
 /**
@@ -701,14 +651,7 @@ static Dataset* load_airline(void) {
     memcpy(X, data, sizeof(float) * n);
     memcpy(y, data, sizeof(float) * n);
 
-    Dataset* ds = dataset_from_arrays(X, y, n, 1, 1);
-    if (ds) {
-        ds->name        = "airline";
-        ds->num_classes = 0;
-    }
-    cml_free(X);
-    cml_free(y);
-    return ds;
+    return finish_dataset(X, y, n, 1, "airline", 0);
 }
 
 /**
@@ -732,14 +675,7 @@ static Dataset* load_digits(void) {
     memcpy(X, data, sizeof(float) * n * feat);
     memcpy(y, labels, sizeof(float) * n);
 
-    Dataset* ds = dataset_from_arrays(X, y, n, feat, 1);
-    if (ds) {
-        ds->name        = "digits";
-        ds->num_classes = 10;
-    }
-    cml_free(X);
-    cml_free(y);
-    return ds;
+    return finish_dataset(X, y, n, feat, "digits", 10);
 }
 
 typedef Dataset* (*LoadFn)(void);

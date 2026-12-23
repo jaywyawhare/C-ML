@@ -171,6 +171,22 @@ int cml_zoo_load_weights(Module* module, const char* weights_path) {
 }
 
 /**
+ * Load @p model's pretrained weights if @p cfg asks for them; returns @p model either way.
+ * @param model (Module*) - NULL is passed through
+ * @param id (CMLZooModel)
+ * @param cfg (const CMLZooConfig*)
+ * @return (Module*)
+ */
+static Module* load_pretrained(Module* model, CMLZooModel id, const CMLZooConfig* cfg) {
+    if (model && cfg->pretrained) {
+        const char* path = cml_zoo_download_weights(id, cfg->weights_dir);
+        if (path)
+            model_load(model, path);
+    }
+    return model;
+}
+
+/**
  * Build a 784->256->128->classes MLP for MNIST, optionally loading pretrained weights.
  * @param config (const CMLZooConfig*)
  * @return (Module*)
@@ -186,11 +202,7 @@ Module* cml_zoo_mlp_mnist(const CMLZooConfig* config) {
     sequential_add(model, (Module*)nn_relu(false));
     sequential_add(model, (Module*)nn_linear(128, num_classes, cfg.dtype, cfg.device, true));
 
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_MLP_MNIST, cfg.weights_dir);
-        if (path)
-            model_load((Module*)model, path);
-    }
+    load_pretrained((Module*)model, CML_ZOO_MLP_MNIST, &cfg);
 
     LOG_INFO("Created MLP-MNIST: 784->256->128->%d", num_classes);
     return (Module*)model;
@@ -212,80 +224,9 @@ Module* cml_zoo_mlp_cifar10(const CMLZooConfig* config) {
     sequential_add(model, (Module*)nn_relu(false));
     sequential_add(model, (Module*)nn_linear(256, num_classes, cfg.dtype, cfg.device, true));
 
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_MLP_CIFAR10, cfg.weights_dir);
-        if (path)
-            model_load((Module*)model, path);
-    }
+    load_pretrained((Module*)model, CML_ZOO_MLP_CIFAR10, &cfg);
 
     LOG_INFO("Created MLP-CIFAR10: 3072->512->256->%d", num_classes);
-    return (Module*)model;
-}
-
-/**
- * Build a simplified ResNet basic block (two 3x3 conv+BN layers) as a Sequential.
- * @param in_channels (int)
- * @param out_channels (int)
- * @param stride (int)
- * @param dtype (DType)
- * @param device (DeviceType)
- * @return (Module*)
- */
-static Module* create_resnet_block(int in_channels, int out_channels, int stride, DType dtype,
-                                   DeviceType device) {
-    Sequential* block = nn_sequential();
-
-    sequential_add(block, (Module*)nn_conv2d(in_channels, out_channels, 3, stride, 1, 1, false,
-                                             dtype, device));
-    sequential_add(block,
-                   (Module*)nn_batchnorm2d(out_channels, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(block, (Module*)nn_relu(false));
-    sequential_add(
-        block, (Module*)nn_conv2d(out_channels, out_channels, 3, 1, 1, 1, false, dtype, device));
-    sequential_add(block,
-                   (Module*)nn_batchnorm2d(out_channels, 1e-5f, 0.1f, true, true, dtype, device));
-
-    return (Module*)block;
-}
-
-static Module* create_resnet(const int* layers, int num_layers, const CMLZooConfig* cfg_ptr)
-    __attribute__((unused));
-/**
- * Assemble a generic ResNet from per-stage block counts: stem, residual stages, pool and FC.
- * @param layers (const int*)
- * @param num_layers (int)
- * @param cfg_ptr (const CMLZooConfig*)
- * @return (Module*)
- */
-static Module* create_resnet(const int* layers, int num_layers, const CMLZooConfig* cfg_ptr) {
-    CMLZooConfig cfg = cfg_ptr ? *cfg_ptr : cml_zoo_default_config();
-    int num_classes  = cfg.num_classes > 0 ? cfg.num_classes : 1000;
-
-    Sequential* model = nn_sequential();
-
-    sequential_add(model, (Module*)nn_conv2d(3, 64, 7, 2, 3, 1, false, cfg.dtype, cfg.device));
-    sequential_add(model,
-                   (Module*)nn_batchnorm2d(64, 1e-5f, 0.1f, true, true, cfg.dtype, cfg.device));
-    sequential_add(model, (Module*)nn_relu(false));
-    sequential_add(model, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
-
-    int channels[] = {64, 128, 256, 512};
-    for (int layer = 0; layer < num_layers && layer < 4; layer++) {
-        int in_ch  = (layer == 0) ? 64 : channels[layer - 1];
-        int out_ch = channels[layer];
-
-        for (int block = 0; block < layers[layer]; block++) {
-            int stride   = (block == 0 && layer > 0) ? 2 : 1;
-            int block_in = (block == 0) ? in_ch : out_ch;
-            sequential_add(model,
-                           create_resnet_block(block_in, out_ch, stride, cfg.dtype, cfg.device));
-            sequential_add(model, (Module*)nn_relu(false));
-        }
-    }
-
-    sequential_add(model, (Module*)nn_avgpool2d(7, 1, 0, false, true));
-    sequential_add(model, (Module*)nn_linear(512, num_classes, cfg.dtype, cfg.device, true));
-
     return (Module*)model;
 }
 
@@ -296,19 +237,8 @@ static Module* create_resnet(const int* layers, int num_layers, const CMLZooConf
  */
 Module* cml_zoo_resnet18(const CMLZooConfig* config) {
     CMLZooConfig cfg = config ? *config : cml_zoo_default_config();
-    int num_classes  = cfg.num_classes > 0 ? cfg.num_classes : 1000;
-
-    Module* model = cml_zoo_resnet18_create(num_classes, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_RESNET18, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_resnet18_create(cfg.num_classes, cfg.dtype, cfg.device),
+                           CML_ZOO_RESNET18, &cfg);
 }
 
 /**
@@ -318,19 +248,8 @@ Module* cml_zoo_resnet18(const CMLZooConfig* config) {
  */
 Module* cml_zoo_resnet34(const CMLZooConfig* config) {
     CMLZooConfig cfg = config ? *config : cml_zoo_default_config();
-    int num_classes  = cfg.num_classes > 0 ? cfg.num_classes : 1000;
-
-    Module* model = cml_zoo_resnet34_create(num_classes, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_RESNET34, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_resnet34_create(cfg.num_classes, cfg.dtype, cfg.device),
+                           CML_ZOO_RESNET34, &cfg);
 }
 
 /**
@@ -340,19 +259,8 @@ Module* cml_zoo_resnet34(const CMLZooConfig* config) {
  */
 Module* cml_zoo_resnet50(const CMLZooConfig* config) {
     CMLZooConfig cfg = config ? *config : cml_zoo_default_config();
-    int num_classes  = cfg.num_classes > 0 ? cfg.num_classes : 1000;
-
-    Module* model = cml_zoo_resnet50_create(num_classes, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_RESNET50, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_resnet50_create(cfg.num_classes, cfg.dtype, cfg.device),
+                           CML_ZOO_RESNET50, &cfg);
 }
 
 /**
@@ -401,11 +309,8 @@ Module* cml_zoo_vgg11(const CMLZooConfig* config) {
     int layer_cfg[] = {64, 0, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0};
     Module* model   = create_vgg(layer_cfg, 13, config);
 
-    if (config && config->pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_VGG11, config->weights_dir);
-        if (path)
-            model_load(model, path);
-    }
+    if (config)
+        load_pretrained(model, CML_ZOO_VGG11, config);
 
     LOG_INFO("Created VGG-11");
     return model;
@@ -421,11 +326,8 @@ Module* cml_zoo_vgg16(const CMLZooConfig* config) {
                        0,  512, 512, 512, 0,   512, 512, 512, 0};
     Module* model   = create_vgg(layer_cfg, 18, config);
 
-    if (config && config->pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_VGG16, config->weights_dir);
-        if (path)
-            model_load(model, path);
-    }
+    if (config)
+        load_pretrained(model, CML_ZOO_VGG16, config);
 
     LOG_INFO("Created VGG-16");
     return model;
@@ -442,17 +344,7 @@ static Module* create_gpt2_from_config(GPT2Config gpt2_cfg, const CMLZooConfig* 
                                        CMLZooModel zoo_model) {
     CMLZooConfig cfg = config ? *config : cml_zoo_default_config();
 
-    Module* model = cml_zoo_gpt2_create(&gpt2_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(zoo_model, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_gpt2_create(&gpt2_cfg, cfg.dtype, cfg.device), zoo_model, &cfg);
 }
 
 /**
@@ -502,17 +394,7 @@ static Module* create_bert_from_config(BERTConfig bert_cfg, const CMLZooConfig* 
                                        CMLZooModel zoo_model) {
     CMLZooConfig cfg = config ? *config : cml_zoo_default_config();
 
-    Module* model = cml_zoo_bert_create(&bert_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(zoo_model, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_bert_create(&bert_cfg, cfg.dtype, cfg.device), zoo_model, &cfg);
 }
 
 /**
@@ -573,17 +455,7 @@ static Module* create_vit_from_config(ViTConfig vit_cfg, const CMLZooConfig* con
     if (cfg.num_classes > 0)
         vit_cfg.num_classes = cfg.num_classes;
 
-    Module* model = cml_zoo_vit_create(&vit_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(zoo_model, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_vit_create(&vit_cfg, cfg.dtype, cfg.device), zoo_model, &cfg);
 }
 
 /**
@@ -633,17 +505,7 @@ static Module* create_clip_from_config(CMLCLIPConfig clip_cfg, const CMLZooConfi
                                        CMLZooModel zoo_model) {
     CMLZooConfig cfg = config ? *config : cml_zoo_default_config();
 
-    Module* model = cml_zoo_clip_create(&clip_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(zoo_model, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_clip_create(&clip_cfg, cfg.dtype, cfg.device), zoo_model, &cfg);
 }
 
 /**
@@ -684,17 +546,7 @@ static Module* create_t5_from_config(T5Config t5_cfg, const CMLZooConfig* config
                                      CMLZooModel zoo_model) {
     CMLZooConfig cfg = config ? *config : cml_zoo_default_config();
 
-    Module* model = cml_zoo_t5_create(&t5_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(zoo_model, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_t5_create(&t5_cfg, cfg.dtype, cfg.device), zoo_model, &cfg);
 }
 
 /**
@@ -735,17 +587,8 @@ Module* cml_zoo_unet_default(const CMLZooConfig* config) {
     if (cfg.num_classes > 0)
         unet_cfg.num_classes = cfg.num_classes;
 
-    Module* model = cml_zoo_unet_create(&unet_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_UNET_DEFAULT, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_unet_create(&unet_cfg, cfg.dtype, cfg.device),
+                           CML_ZOO_UNET_DEFAULT, &cfg);
 }
 
 /**
@@ -760,17 +603,8 @@ static Module* create_convnext(ConvNeXtConfig cnx_cfg, const CMLZooConfig* confi
     CMLZooConfig cfg = config ? *config : cml_zoo_default_config();
     int num_classes  = cfg.num_classes > 0 ? cfg.num_classes : 1000;
 
-    Module* model = cml_zoo_convnext_create(&cnx_cfg, num_classes, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(zoo_model, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_convnext_create(&cnx_cfg, num_classes, cfg.dtype, cfg.device),
+                           zoo_model, &cfg);
 }
 
 /**
@@ -816,19 +650,8 @@ Module* cml_zoo_convnext_large(const CMLZooConfig* config) {
  */
 Module* cml_zoo_inception_v3(const CMLZooConfig* config) {
     CMLZooConfig cfg = config ? *config : cml_zoo_default_config();
-    int num_classes  = cfg.num_classes > 0 ? cfg.num_classes : 1000;
-
-    Module* model = cml_zoo_inception_v3_create(num_classes, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_INCEPTION_V3, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_inception_v3_create(cfg.num_classes, cfg.dtype, cfg.device),
+                           CML_ZOO_INCEPTION_V3, &cfg);
 }
 
 /**
@@ -842,17 +665,8 @@ Module* cml_zoo_retinanet(const CMLZooConfig* config) {
     if (cfg.num_classes > 0)
         rt_cfg.num_classes = cfg.num_classes;
 
-    Module* model = cml_zoo_retinanet_create(&rt_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_RETINANET, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_retinanet_create(&rt_cfg, cfg.dtype, cfg.device),
+                           CML_ZOO_RETINANET, &cfg);
 }
 
 /**
@@ -866,17 +680,8 @@ Module* cml_zoo_mask_rcnn(const CMLZooConfig* config) {
     if (cfg.num_classes > 0)
         mr_cfg.num_classes = cfg.num_classes;
 
-    Module* model = cml_zoo_mask_rcnn_create(&mr_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_MASK_RCNN, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_mask_rcnn_create(&mr_cfg, cfg.dtype, cfg.device),
+                           CML_ZOO_MASK_RCNN, &cfg);
 }
 
 /**
@@ -890,17 +695,8 @@ Module* cml_zoo_unet3d(const CMLZooConfig* config) {
     if (cfg.num_classes > 0)
         u3_cfg.num_classes = cfg.num_classes;
 
-    Module* model = cml_zoo_unet3d_create(&u3_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_UNET3D, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_unet3d_create(&u3_cfg, cfg.dtype, cfg.device), CML_ZOO_UNET3D,
+                           &cfg);
 }
 
 /**
@@ -912,17 +708,7 @@ Module* cml_zoo_rnnt(const CMLZooConfig* config) {
     CMLZooConfig cfg     = config ? *config : cml_zoo_default_config();
     CMLRNNTConfig rt_cfg = cml_zoo_rnnt_config_default();
 
-    Module* model = cml_zoo_rnnt_create(&rt_cfg, cfg.dtype, cfg.device);
-    if (!model)
-        return NULL;
-
-    if (cfg.pretrained) {
-        const char* path = cml_zoo_download_weights(CML_ZOO_RNNT, cfg.weights_dir);
-        if (path)
-            model_load(model, path);
-    }
-
-    return model;
+    return load_pretrained(cml_zoo_rnnt_create(&rt_cfg, cfg.dtype, cfg.device), CML_ZOO_RNNT, &cfg);
 }
 
 /**
@@ -1086,13 +872,6 @@ static Tensor* zoo_quick_gelu_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free a QuickGELU module.
- * @param module (Module*)
- * @return (void)
- */
-static void zoo_quick_gelu_free(Module* module) { cml_free(module); }
-
-/**
  * Build a parameterless QuickGELU activation module (OpenAI CLIP's MLP activation).
  * @return (Module*)
  */
@@ -1100,7 +879,7 @@ static Module* zoo_quick_gelu(void) {
     Module* m = cml_malloc(sizeof(Module));
     if (!m)
         return NULL;
-    if (module_init(m, "QuickGELU", zoo_quick_gelu_forward, zoo_quick_gelu_free) != 0) {
+    if (module_init(m, "QuickGELU", zoo_quick_gelu_forward, NULL) != 0) {
         cml_free(m);
         return NULL;
     }

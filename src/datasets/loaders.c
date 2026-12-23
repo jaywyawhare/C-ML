@@ -92,82 +92,34 @@ static int count_dir_entries(const char* path, int (*filter)(const char*)) {
 }
 
 /**
- * Return non-zero if the path exists and is a directory.
- * @param path (const char*)
- * @return (int)
+ * Free an array of heap-allocated strings.
+ * @param strs (char**)
+ * @param count (int)
+ * @return (void)
  */
-static int is_directory(const char* path) {
-    struct stat st;
-    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+static void free_strings(char** strs, int count) {
+    for (int i = 0; i < count; i++)
+        cml_free(strs[i]);
+    cml_free(strs);
 }
 
 /**
- * Return a sorted cml_malloc array of subdirectory names (no dotfiles); NULL on allocation failure.
+ * Return a sorted cml_malloc array of a directory's entry paths (no dotfiles); NULL on failure.
  * @param path (const char*)
+ * @param type (mode_t) - S_IFDIR or S_IFREG
+ * @param filter (int (*)(const char*)) - returns nonzero for names to keep, NULL keeps all
  * @param count (int*)
  * @return (char**)
  */
-static char** list_subdirs(const char* path, int* count) {
+static char** list_dir(const char* path, mode_t type, int (*filter)(const char*), int* count) {
+    *count = 0;
     DIR* d = opendir(path);
-    if (!d) {
-        *count = 0;
+    if (!d)
         return NULL;
-    }
 
-    int cap     = 64;
-    char** dirs = cml_malloc(cap * sizeof(char*));
-    *count      = 0;
-    if (!dirs) {
-        closedir(d);
-        return NULL;
-    }
-
-    struct dirent* ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.')
-            continue;
-        char full[2048];
-        snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
-        if (!is_directory(full))
-            continue;
-        if (*count >= cap) {
-            cap *= 2;
-            char** tmp = cml_realloc(dirs, cap * sizeof(char*));
-            if (!tmp) {
-                for (int i = 0; i < *count; i++)
-                    cml_free(dirs[i]);
-                cml_free(dirs);
-                closedir(d);
-                *count = 0;
-                return NULL;
-            }
-            dirs = tmp;
-        }
-        dirs[(*count)++] = cml_strdup(ent->d_name);
-    }
-    closedir(d);
-    qsort(dirs, *count, sizeof(char*), cmp_str);
-    return dirs;
-}
-
-/**
- * Return a sorted cml_malloc array of regular file paths in a directory that pass filter.
- * @param path (const char*)
- * @param filter (int (*)(const char*))
- * @param count (int*)
- * @return (char**)
- */
-static char** list_files_in_dir(const char* path, int (*filter)(const char*), int* count) {
-    DIR* d = opendir(path);
-    if (!d) {
-        *count = 0;
-        return NULL;
-    }
-
-    int cap      = 256;
-    char** files = cml_malloc(cap * sizeof(char*));
-    *count       = 0;
-    if (!files) {
+    int cap        = 256;
+    char** entries = cml_malloc(cap * sizeof(char*));
+    if (!entries) {
         closedir(d);
         return NULL;
     }
@@ -181,26 +133,24 @@ static char** list_files_in_dir(const char* path, int (*filter)(const char*), in
         char full[2048];
         snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
         struct stat st;
-        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode))
+        if (stat(full, &st) != 0 || (st.st_mode & S_IFMT) != type)
             continue;
         if (*count >= cap) {
             cap *= 2;
-            char** tmp = cml_realloc(files, cap * sizeof(char*));
+            char** tmp = cml_realloc(entries, cap * sizeof(char*));
             if (!tmp) {
-                for (int i = 0; i < *count; i++)
-                    cml_free(files[i]);
-                cml_free(files);
+                free_strings(entries, *count);
                 closedir(d);
                 *count = 0;
                 return NULL;
             }
-            files = tmp;
+            entries = tmp;
         }
-        files[(*count)++] = cml_strdup(full);
+        entries[(*count)++] = cml_strdup(full);
     }
     closedir(d);
-    qsort(files, *count, sizeof(char*), cmp_str);
-    return files;
+    qsort(entries, *count, sizeof(char*), cmp_str);
+    return entries;
 }
 
 /**
@@ -320,32 +270,25 @@ CMLImageNetLoader* cml_imagenet_open(const char* dir_path, int image_size) {
         return NULL;
 
     int num_classes   = 0;
-    char** class_dirs = list_subdirs(dir_path, &num_classes);
+    char** class_dirs = list_dir(dir_path, S_IFDIR, NULL, &num_classes);
     if (num_classes == 0) {
         LOG_ERROR("[loaders] No class subdirectories found in %s", dir_path);
         return NULL;
     }
 
     int total = 0;
-    for (int c = 0; c < num_classes; c++) {
-        char full[2048];
-        snprintf(full, sizeof(full), "%s/%s", dir_path, class_dirs[c]);
-        total += count_dir_entries(full, is_image_file);
-    }
+    for (int c = 0; c < num_classes; c++)
+        total += count_dir_entries(class_dirs[c], is_image_file);
 
     if (total == 0) {
         LOG_ERROR("[loaders] No image files found in %s", dir_path);
-        for (int i = 0; i < num_classes; i++)
-            cml_free(class_dirs[i]);
-        cml_free(class_dirs);
+        free_strings(class_dirs, num_classes);
         return NULL;
     }
 
     CMLImageNetLoader* loader = cml_calloc(1, sizeof(CMLImageNetLoader));
     if (!loader) {
-        for (int i = 0; i < num_classes; i++)
-            cml_free(class_dirs[i]);
-        cml_free(class_dirs);
+        free_strings(class_dirs, num_classes);
         return NULL;
     }
     loader->image_paths = cml_malloc(total * sizeof(char*));
@@ -354,9 +297,7 @@ CMLImageNetLoader* cml_imagenet_open(const char* dir_path, int image_size) {
         cml_free(loader->image_paths);
         cml_free(loader->labels);
         cml_free(loader);
-        for (int i = 0; i < num_classes; i++)
-            cml_free(class_dirs[i]);
-        cml_free(class_dirs);
+        free_strings(class_dirs, num_classes);
         return NULL;
     }
     loader->num_classes = num_classes;
@@ -364,11 +305,8 @@ CMLImageNetLoader* cml_imagenet_open(const char* dir_path, int image_size) {
     loader->num_samples = 0;
 
     for (int c = 0; c < num_classes; c++) {
-        char class_path[2048];
-        snprintf(class_path, sizeof(class_path), "%s/%s", dir_path, class_dirs[c]);
-
         int nfiles   = 0;
-        char** files = list_files_in_dir(class_path, is_image_file, &nfiles);
+        char** files = list_dir(class_dirs[c], S_IFREG, is_image_file, &nfiles);
         for (int j = 0; j < nfiles; j++) {
             if (loader->num_samples >= total) {
                 cml_free(files[j]);
@@ -384,9 +322,7 @@ CMLImageNetLoader* cml_imagenet_open(const char* dir_path, int image_size) {
     LOG_INFO("[loaders] ImageNet: %d samples, %d classes from %s", loader->num_samples, num_classes,
              dir_path);
 
-    for (int i = 0; i < num_classes; i++)
-        cml_free(class_dirs[i]);
-    cml_free(class_dirs);
+    free_strings(class_dirs, num_classes);
     return loader;
 }
 
@@ -449,9 +385,7 @@ Dataset* cml_imagenet_load_batch(CMLImageNetLoader* loader, int offset, int batc
 void cml_imagenet_free(CMLImageNetLoader* loader) {
     if (!loader)
         return;
-    for (int i = 0; i < loader->num_samples; i++)
-        cml_free(loader->image_paths[i]);
-    cml_free(loader->image_paths);
+    free_strings(loader->image_paths, loader->num_samples);
     cml_free(loader->labels);
     cml_free(loader);
 }
@@ -893,41 +827,16 @@ CMLKiTS19Loader* cml_kits19_open(const char* data_dir) {
     if (!data_dir)
         return NULL;
 
-    int cap = 256, count = 0;
-    char** dirs = cml_malloc(cap * sizeof(char*));
-
-    DIR* d = dirs ? opendir(data_dir) : NULL;
-    if (!d) {
-        cml_free(dirs);
+    int count   = 0;
+    char** dirs = list_dir(data_dir, S_IFDIR, is_kits19_case, &count);
+    if (!dirs)
         return NULL;
-    }
-
-    struct dirent* ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (!is_kits19_case(ent->d_name))
-            continue;
-        char full[2048];
-        snprintf(full, sizeof(full), "%s/%s", data_dir, ent->d_name);
-        if (!is_directory(full))
-            continue;
-        if (count >= cap) {
-            char** tmp = cml_realloc(dirs, cap * 2 * sizeof(char*));
-            if (!tmp)
-                break;
-            dirs = tmp;
-            cap *= 2;
-        }
-        dirs[count++] = cml_strdup(full);
-    }
-    closedir(d);
 
     if (count == 0) {
         LOG_ERROR("[loaders] No KiTS19 case directories found in %s", data_dir);
         cml_free(dirs);
         return NULL;
     }
-
-    qsort(dirs, count, sizeof(char*), cmp_str);
 
     CMLKiTS19Loader* loader = cml_calloc(1, sizeof(CMLKiTS19Loader));
     loader->case_dirs       = dirs;
@@ -945,9 +854,7 @@ CMLKiTS19Loader* cml_kits19_open(const char* data_dir) {
 void cml_kits19_free(CMLKiTS19Loader* loader) {
     if (!loader)
         return;
-    for (int i = 0; i < loader->num_cases; i++)
-        cml_free(loader->case_dirs[i]);
-    cml_free(loader->case_dirs);
+    free_strings(loader->case_dirs, loader->num_cases);
     cml_free(loader);
 }
 
@@ -1021,7 +928,7 @@ CMLOpenImagesLoader* cml_openimages_open(const char* images_dir, const char* ann
         return NULL;
 
     int count    = 0;
-    char** files = list_files_in_dir(images_dir, is_image_file, &count);
+    char** files = list_dir(images_dir, S_IFREG, is_image_file, &count);
     if (count == 0) {
         LOG_ERROR("[loaders] No images found in %s", images_dir);
         cml_free(files);
@@ -1034,12 +941,7 @@ CMLOpenImagesLoader* cml_openimages_open(const char* images_dir, const char* ann
         base             = base ? base + 1 : files[i];
         const char* dot  = strrchr(base, '.');
         if (dot) {
-            size_t n = (size_t)(dot - base);
-            ids[i]   = cml_malloc(n + 1);
-            if (ids[i]) {
-                memcpy(ids[i], base, n);
-                ids[i][n] = '\0';
-            }
+            ids[i] = cml_strndup_(base, (size_t)(dot - base));
         } else {
             ids[i] = cml_strdup(base);
         }
@@ -1065,9 +967,7 @@ CMLOpenImagesLoader* cml_openimages_open(const char* images_dir, const char* ann
 void cml_openimages_free(CMLOpenImagesLoader* loader) {
     if (!loader)
         return;
-    for (int i = 0; i < loader->num_images; i++)
-        cml_free(loader->image_ids[i]);
-    cml_free(loader->image_ids);
+    free_strings(loader->image_ids, loader->num_images);
     cml_free(loader->images_dir);
     cml_free(loader->annotations_path);
     cml_free(loader);
@@ -1083,7 +983,7 @@ CMLWikipediaLoader* cml_wikipedia_open(const char* dump_dir) {
         return NULL;
 
     int count    = 0;
-    char** files = list_files_in_dir(dump_dir, is_text_file, &count);
+    char** files = list_dir(dump_dir, S_IFREG, is_text_file, &count);
     if (count == 0) {
         LOG_ERROR("[loaders] No text files found in %s", dump_dir);
         cml_free(files);
@@ -1115,9 +1015,7 @@ CMLWikipediaLoader* cml_wikipedia_open(const char* dump_dir) {
 void cml_wikipedia_free(CMLWikipediaLoader* loader) {
     if (!loader)
         return;
-    for (int i = 0; i < loader->num_articles; i++)
-        cml_free(loader->article_paths[i]);
-    cml_free(loader->article_paths);
+    free_strings(loader->article_paths, loader->num_articles);
     cml_free(loader);
 }
 

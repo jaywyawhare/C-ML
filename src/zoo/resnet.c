@@ -225,13 +225,17 @@ static Module* build_basic_stage(int num_blocks, int in_channels, int out_channe
 }
 
 /**
- * Build ResNet-50: 7x7 stem then bottleneck stages (3,4,6,3), global pool and linear head.
- * @param num_classes (int)
+ * Build a ResNet: 7x7 stem, four stages of @p blocks residual blocks, global pool, linear head.
+ * @param name (const char*)
+ * @param blocks (const int*) - blocks per stage
+ * @param bottleneck (bool) - bottleneck blocks with 4x expansion instead of basic blocks
+ * @param num_classes (int) - 1000 if not positive
  * @param dtype (DType)
  * @param device (DeviceType)
  * @return (Module*)
  */
-Module* cml_zoo_resnet50_create(int num_classes, DType dtype, DeviceType device) {
+static Module* resnet_create(const char* name, const int* blocks, bool bottleneck, int num_classes,
+                             DType dtype, DeviceType device) {
     if (num_classes <= 0)
         num_classes = 1000;
 
@@ -244,17 +248,35 @@ Module* cml_zoo_resnet50_create(int num_classes, DType dtype, DeviceType device)
     sequential_add(model, (Module*)nn_relu(false));
     sequential_add(model, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
 
-    sequential_add(model, zoo_bottleneck_stage(3, 64, 64, 256, 1, dtype, device));
-    sequential_add(model, zoo_bottleneck_stage(4, 256, 128, 512, 2, dtype, device));
-    sequential_add(model, zoo_bottleneck_stage(6, 512, 256, 1024, 2, dtype, device));
-    sequential_add(model, zoo_bottleneck_stage(3, 1024, 512, 2048, 2, dtype, device));
+    int in_channels = 64;
+    for (int i = 0; i < 4; i++) {
+        int mid    = 64 << i;
+        int out    = bottleneck ? 4 * mid : mid;
+        int stride = i ? 2 : 1;
+        sequential_add(model, bottleneck ? zoo_bottleneck_stage(blocks[i], in_channels, mid, out,
+                                                                stride, dtype, device)
+                                         : build_basic_stage(blocks[i], in_channels, out, stride,
+                                                             dtype, device));
+        in_channels = out;
+    }
 
     sequential_add(model, (Module*)nn_adaptive_avgpool2d(1, 1));
     sequential_add(model, (Module*)nn_flatten(1, -1));
-    sequential_add(model, (Module*)nn_linear(2048, num_classes, dtype, device, true));
+    sequential_add(model, (Module*)nn_linear(in_channels, num_classes, dtype, device, true));
 
-    LOG_INFO("Created ResNet-50 (%d classes)", num_classes);
+    LOG_INFO("Created %s (%d classes)", name, num_classes);
     return (Module*)model;
+}
+
+/**
+ * Build ResNet-50: 7x7 stem then bottleneck stages (3,4,6,3), global pool and linear head.
+ * @param num_classes (int)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (Module*)
+ */
+Module* cml_zoo_resnet50_create(int num_classes, DType dtype, DeviceType device) {
+    return resnet_create("ResNet-50", (const int[]){3, 4, 6, 3}, true, num_classes, dtype, device);
 }
 
 /**
@@ -265,29 +287,7 @@ Module* cml_zoo_resnet50_create(int num_classes, DType dtype, DeviceType device)
  * @return (Module*)
  */
 Module* cml_zoo_resnet34_create(int num_classes, DType dtype, DeviceType device) {
-    if (num_classes <= 0)
-        num_classes = 1000;
-
-    Sequential* model = nn_sequential();
-    if (!model)
-        return NULL;
-
-    sequential_add(model, (Module*)nn_conv2d(3, 64, 7, 2, 3, 1, false, dtype, device));
-    sequential_add(model, (Module*)nn_batchnorm2d(64, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(model, (Module*)nn_relu(false));
-    sequential_add(model, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
-
-    sequential_add(model, build_basic_stage(3, 64, 64, 1, dtype, device));
-    sequential_add(model, build_basic_stage(4, 64, 128, 2, dtype, device));
-    sequential_add(model, build_basic_stage(6, 128, 256, 2, dtype, device));
-    sequential_add(model, build_basic_stage(3, 256, 512, 2, dtype, device));
-
-    sequential_add(model, (Module*)nn_adaptive_avgpool2d(1, 1));
-    sequential_add(model, (Module*)nn_flatten(1, -1));
-    sequential_add(model, (Module*)nn_linear(512, num_classes, dtype, device, true));
-
-    LOG_INFO("Created ResNet-34 (%d classes)", num_classes);
-    return (Module*)model;
+    return resnet_create("ResNet-34", (const int[]){3, 4, 6, 3}, false, num_classes, dtype, device);
 }
 
 /**
@@ -298,27 +298,5 @@ Module* cml_zoo_resnet34_create(int num_classes, DType dtype, DeviceType device)
  * @return (Module*)
  */
 Module* cml_zoo_resnet18_create(int num_classes, DType dtype, DeviceType device) {
-    if (num_classes <= 0)
-        num_classes = 1000;
-
-    Sequential* model = nn_sequential();
-    if (!model)
-        return NULL;
-
-    sequential_add(model, (Module*)nn_conv2d(3, 64, 7, 2, 3, 1, false, dtype, device));
-    sequential_add(model, (Module*)nn_batchnorm2d(64, 1e-5f, 0.1f, true, true, dtype, device));
-    sequential_add(model, (Module*)nn_relu(false));
-    sequential_add(model, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
-
-    sequential_add(model, build_basic_stage(2, 64, 64, 1, dtype, device));
-    sequential_add(model, build_basic_stage(2, 64, 128, 2, dtype, device));
-    sequential_add(model, build_basic_stage(2, 128, 256, 2, dtype, device));
-    sequential_add(model, build_basic_stage(2, 256, 512, 2, dtype, device));
-
-    sequential_add(model, (Module*)nn_adaptive_avgpool2d(1, 1));
-    sequential_add(model, (Module*)nn_flatten(1, -1));
-    sequential_add(model, (Module*)nn_linear(512, num_classes, dtype, device, true));
-
-    LOG_INFO("Created ResNet-18 (%d classes)", num_classes);
-    return (Module*)model;
+    return resnet_create("ResNet-18", (const int[]){2, 2, 2, 2}, false, num_classes, dtype, device);
 }
