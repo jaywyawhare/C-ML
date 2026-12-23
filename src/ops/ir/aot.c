@@ -866,7 +866,7 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
           "}\n\n",
           cf);
 
-    fprintf(cf, "void %s(MemRef** inputs, MemRef** outputs) {\n", func_name);
+    fprintf(cf, "int %s(MemRef** inputs, MemRef** outputs) {\n    int rc = -1;\n", func_name);
     fprintf(cf, "    (void)inputs; (void)outputs;\n");
 
     for (int i = 0; i < map.count; i++) {
@@ -1583,12 +1583,13 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
         }
     }
 
+    fprintf(cf, "    rc = 0;\n");
     if (num_intermediates > 0)
         fprintf(cf, "_cml_cleanup:\n");
     for (int i = 0; i < map.count; i++)
         if (map.items[i].kind == AOT_KIND_INTERMEDIATE)
             fprintf(cf, "    free(t%d);\n", map.items[i].index);
-    fprintf(cf, "}\n");
+    fprintf(cf, "    return rc;\n}\n");
     free(map.items);
     return emit_ok;
 }
@@ -1798,7 +1799,7 @@ typedef struct {
     int64_t strides[8];
 } AotMemRef;
 
-typedef void (*AotFusedFn)(AotMemRef**, AotMemRef**);
+typedef int (*AotFusedFn)(AotMemRef**, AotMemRef**);
 
 typedef struct {
     AotFusedFn fn;
@@ -2370,9 +2371,13 @@ int cml_aot_execute(CMLAOTModel* model, Tensor** inputs, int num_inputs, Tensor*
     }
 
     if (rc == 0) {
-        typedef void (*ForwardFn)(MemRef**, MemRef**);
+        typedef int (*ForwardFn)(MemRef**, MemRef**);
         ForwardFn fn = (ForwardFn)model->forward_fn;
-        fn(in_ptrs, out_ptrs);
+        int status   = fn(in_ptrs, out_ptrs);
+        if (model->input_numel && status != 0) {
+            LOG_ERROR("AOT: compiled model could not allocate its buffers");
+            rc = -1;
+        }
     }
 
     for (int i = 0; dense && i < num_inputs; i++)
@@ -2507,9 +2512,10 @@ int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* 
     fprintf(f, "    int64_t strides[8];\n");
     fprintf(f, "} CMLMemRef;\n\n");
 
-    fprintf(f, "/* Forward pass. inputs[] has %d entries, outputs[] has %d entry. */\n", num_inputs,
-            num_outputs);
-    fprintf(f, "void %s(CMLMemRef** inputs, CMLMemRef** outputs);\n\n", fname);
+    fprintf(f,
+            "/* Forward pass, 0 on success. inputs[] has %d entries, outputs[] has %d entry. */\n",
+            num_inputs, num_outputs);
+    fprintf(f, "int %s(CMLMemRef** inputs, CMLMemRef** outputs);\n\n", fname);
 
     fprintf(f, "#ifdef __cplusplus\n");
     fprintf(f, "}\n");
