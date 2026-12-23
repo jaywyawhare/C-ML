@@ -180,6 +180,75 @@ static int test_relu_at_zero(void) {
     return ok;
 }
 
+enum { POOL_N = 6, POOL_NUMEL = POOL_N * POOL_N };
+
+/**
+ * Weighted sum of three chained 5x5 stride-1 max-pools of x (the YOLO SPPF chain).
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* pool_chain(Tensor* x) {
+    Pool2DParams pp = {
+        .kernel_size = {5, 5}, .stride = {1, 1}, .padding = {2, 2}, .dilation = {1, 1}};
+    Tensor* w = uop_reshape_to(
+        uop_arange_op(1.0f, POOL_NUMEL + 1.0f, 1.0f, DTYPE_FLOAT32, DEVICE_CPU), x->shape, 4);
+    Tensor* s = x;
+    Tensor* y = x;
+    for (int i = 0; i < 3; i++) {
+        y = uop_maxpool2d(y, &pp);
+        s = uop_add(s, y);
+    }
+    ReduceParams rp = {0};
+    return uop_sum(uop_mul(s, w), &rp);
+}
+
+/**
+ * Evaluate the pool chain on v; when grad is given, also copy out d/dv.
+ * @param v (const float*)
+ * @param grad (float*)
+ * @return (float)
+ */
+static float pool_chain_eval(const float* v, float* grad) {
+    int sh[4]      = {1, 1, POOL_N, POOL_N};
+    TensorConfig c = {
+        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    Tensor* x        = tensor_from_data(v, sh, 4, &c);
+    x->requires_grad = grad != NULL;
+    Tensor* s        = pool_chain(x);
+    tensor_ensure_executed(s);
+    float out = tensor_get_float(s, 0);
+    if (grad) {
+        cml_backward(s, NULL, false, false);
+        tensor_ensure_executed(x->grad);
+        for (int i = 0; i < POOL_NUMEL; i++)
+            grad[i] = tensor_get_float(x->grad, i);
+    }
+    tensor_free(x);
+    cml_reset_ir_context();
+    return out;
+}
+
+static int test_chained_maxpool_plateaus(void) {
+    float v[POOL_NUMEL], g[POOL_NUMEL];
+    for (int i = 0; i < POOL_NUMEL; i++)
+        v[i] = (float)((i * 17) % 37);
+    pool_chain_eval(v, g);
+    for (int i = 0; i < POOL_NUMEL; i++) {
+        float keep = v[i];
+        v[i]       = keep + 0.25f;
+        float up   = pool_chain_eval(v, NULL);
+        v[i]       = keep - 0.25f;
+        float down = pool_chain_eval(v, NULL);
+        v[i]       = keep;
+        float fd   = (up - down) / 0.5f;
+        if (fabsf(fd - g[i]) > 1e-3f * (1.0f + fabsf(fd))) {
+            printf("([%d] backprop %g, finite diff %g) ", i, g[i], fd);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int main(void) {
     cml_init();
     printf("=== gradients at singular points ===\n");
@@ -190,6 +259,7 @@ int main(void) {
     TEST(cumprod_with_zeros);
     TEST(reduce_ties_split);
     TEST(relu_at_zero);
+    TEST(chained_maxpool_plateaus);
     printf("%d/%d passed\n", tests_passed, tests_run);
     cml_cleanup();
     return tests_passed == tests_run ? 0 : 1;
