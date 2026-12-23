@@ -1,3 +1,4 @@
+#include "tensor/numeric_internal.h"
 #include "autograd/functional_transforms.h"
 
 #include <stdlib.h>
@@ -411,7 +412,24 @@ static Tensor* select_along_axis(Tensor* src, int axis, int idx) {
 }
 
 /**
- * Reference (non-fused) vmap: slice each mapped input, apply f, stack results.
+ * Differentiable form of select_along_axis: a graph-owned view of index idx along axis.
+ * @param src (Tensor*)
+ * @param axis (int)
+ * @param idx (int)
+ * @return (Tensor*)
+ */
+static Tensor* select_lazy(Tensor* src, int axis, int idx) {
+    int shape[CML_MAX_NDIM] = {1}, nd = 0;
+    for (int k = 0; k < src->ndim; k++)
+        if (k != axis)
+            shape[nd++] = src->shape[k];
+    Tensor* s = num_range(src, axis, idx, idx + 1);
+    return s ? uop_reshape_to(s, shape, nd > 0 ? nd : 1) : NULL;
+}
+
+/**
+ * Reference (non-fused) vmap: slice each mapped input, apply f, stack results. The result is
+ * eager, or lazy and graph-owned when a mapped input or f's output needs a gradient.
  * @param f (CMLTransformFn)
  * @param ud (void*)
  * @param inputs (Tensor**)
@@ -451,13 +469,17 @@ Tensor* cml_vmap(CMLTransformFn f, void* ud, Tensor** inputs, int n, const int* 
     Tensor* result      = NULL;
     size_t sample_numel = 0;
     int sndim           = 0;
+    bool lazy           = false;
     for (int b = 0; b < batch; b++) {
         for (int k = 0; k < n; k++)
-            slic[k] = (in_axes[k] >= 0) ? select_along_axis(inputs[k], in_axes[k], b) : inputs[k];
+            slic[k] = in_axes[k] < 0              ? inputs[k]
+                      : num_wants_grad(inputs[k]) ? select_lazy(inputs[k], in_axes[k], b)
+                                                  : select_along_axis(inputs[k], in_axes[k], b);
         Tensor* yb = f(slic, n, ud);
-        outs[b]    = detach_copy(yb);
+        lazy       = b == 0 ? num_wants_grad(yb) : lazy;
+        outs[b]    = lazy ? yb : detach_copy(yb);
         for (int k = 0; k < n; k++)
-            if (in_axes[k] >= 0 && slic[k])
+            if (in_axes[k] >= 0 && slic[k] && !num_wants_grad(inputs[k]))
                 tensor_free(slic[k]);
         if (!outs[b])
             goto done;
@@ -472,6 +494,10 @@ Tensor* cml_vmap(CMLTransformFn f, void* ud, Tensor** inputs, int n, const int* 
 
     if (out_axis < 0 || out_axis > sndim)
         goto done;
+    if (lazy) {
+        result = uop_stack(outs, batch, out_axis);
+        goto done;
+    }
     int rndim = sndim + 1;
     int* rsh  = (int*)malloc(sizeof(int) * (size_t)rndim);
     if (!rsh)
@@ -498,7 +524,7 @@ Tensor* cml_vmap(CMLTransformFn f, void* ud, Tensor** inputs, int n, const int* 
     }
 
 done:
-    for (int b = 0; b < batch; b++)
+    for (int b = 0; b < batch && !lazy; b++)
         if (outs[b])
             tensor_free(outs[b]);
     free(outs);
