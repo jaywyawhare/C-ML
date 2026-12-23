@@ -52,13 +52,8 @@ static Tensor* uop_binary_ex(Tensor* a, Tensor* b, UOpType type, bool has_grad,
     struct IRNode* node = cml_ir_get_tail(ir);
     if (cml_ir_compute_broadcast_shape(node) != 0)
         return NULL;
-    if (has_grad && (a->requires_grad || b->requires_grad)) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = node->inputs[0]->requires_grad;
-        node->needs_input_grad[1] = node->inputs[1]->requires_grad;
-    } else {
+    if (!has_grad)
         node->requires_grad = false;
-    }
     Tensor* t = tensor_from_ir_node(node, ir);
     if (t && result_dtype != BINARY_DTYPE_INFERRED) {
         DType dt =
@@ -142,34 +137,75 @@ static int set_reduce_output_shape(struct IRNode* node, Tensor* a, ReduceParams*
 }
 
 /**
- * Finish a single-input op by setting its output shape, which the node then owns.
+ * Append a node of `type` that owns a copy of `params`; its gradient flags follow the inputs.
+ * @param type (UOpType)
+ * @param inputs (Tensor**)
+ * @param num_inputs (int)
+ * @param params (const void*) - NULL for none; must not own memory
+ * @param params_size (size_t)
+ * @return (CMLGraph_t) graph whose tail is the node, NULL on failure
+ */
+static CMLGraph_t add_node(UOpType type, Tensor** inputs, int num_inputs, const void* params,
+                           size_t params_size) {
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    if (!ir)
+        return NULL;
+    void* copy = NULL;
+    if (params) {
+        copy = cml_malloc(params_size);
+        if (!copy)
+            return NULL;
+        memcpy(copy, params, params_size);
+    }
+    if (cml_ir_add_uop(ir, type, inputs, num_inputs, copy) != 0) {
+        cml_free(copy);
+        return NULL;
+    }
+    return ir;
+}
+
+/**
+ * Give the graph's tail node its output shape, which it then owns, and return its tensor.
  * @param ir (CMLGraph_t)
- * @param input (Tensor*)
  * @param out_shape (int*)
  * @param out_ndim (int)
  * @return (Tensor*)
  */
-static Tensor* finish_reshaped_unary(CMLGraph_t ir, Tensor* input, int* out_shape, int out_ndim) {
+static Tensor* finish_node(CMLGraph_t ir, int* out_shape, int out_ndim) {
     if (!out_shape)
         return NULL;
     struct IRNode* node = cml_ir_get_tail(ir);
     cml_ir_set_output_shape(node, out_shape, out_ndim);
-    if (input->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
     return tensor_from_ir_node(node, ir);
 }
 
 /**
- * Finalize a unary op whose output shape equals its input's.
- * @param ir (CMLGraph_t)
- * @param input (Tensor*)
+ * Append a node with add_node and return its tensor of the given shape.
+ * @param type (UOpType)
+ * @param inputs (Tensor**)
+ * @param num_inputs (int)
+ * @param params (const void*)
+ * @param params_size (size_t)
+ * @param shape (int*)
+ * @param ndim (int)
  * @return (Tensor*)
  */
-static Tensor* finish_samesize_unary(CMLGraph_t ir, Tensor* input) {
-    return finish_reshaped_unary(ir, input, tensor_shape_copy(input->shape, input->ndim),
-                                 input->ndim);
+static Tensor* build_node(UOpType type, Tensor** inputs, int num_inputs, const void* params,
+                          size_t params_size, int* shape, int ndim) {
+    CMLGraph_t ir = add_node(type, inputs, num_inputs, params, params_size);
+    return ir ? finish_node(ir, tensor_shape_copy(shape, ndim), ndim) : NULL;
+}
+
+/**
+ * Build a single-input op whose output shape equals its input's.
+ * @param a (Tensor*)
+ * @param type (UOpType)
+ * @param params (const void*)
+ * @param params_size (size_t)
+ * @return (Tensor*)
+ */
+static Tensor* build_samesize(Tensor* a, UOpType type, const void* params, size_t params_size) {
+    return build_node(type, &a, 1, params, params_size, a->shape, a->ndim);
 }
 
 /**
@@ -258,39 +294,27 @@ static Tensor* uop_unary_noparam(Tensor* x, UOpType type, bool differentiable) {
         x = as_float(x);
     if (!x)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    CMLGraph_t ir = add_node(type, &x, 1, NULL, 0);
     if (!ir)
         return NULL;
-    Tensor* inputs[] = {x};
-    if (cml_ir_add_uop(ir, type, inputs, 1, NULL) != 0)
-        return NULL;
-    if (!differentiable) {
-        struct IRNode* node = cml_ir_get_tail(ir);
-        cml_ir_set_output_shape(node, tensor_shape_copy(x->shape, x->ndim), x->ndim);
-        node->requires_grad = false;
-        return tensor_from_ir_node(node, ir);
-    }
-    return finish_samesize_unary(ir, x);
+    if (!differentiable)
+        cml_ir_get_tail(ir)->requires_grad = false;
+    return finish_node(ir, tensor_shape_copy(x->shape, x->ndim), x->ndim);
 }
 
 /**
  * Bind a caller-built view to the node just added for it, or return the interned twin's output.
  * @param ir (CMLGraph_t)
- * @param a (Tensor*)
  * @param result (Tensor*)
  * @return (Tensor*)
  */
-static Tensor* bind_view_to_tail(CMLGraph_t ir, Tensor* a, Tensor* result) {
+static Tensor* bind_view_to_tail(CMLGraph_t ir, Tensor* result) {
     struct IRNode* node = cml_ir_get_tail(ir);
     if (node->output && node->output != result) {
         tensor_free(result);
         return tensor_from_ir_node(node, ir);
     }
     cml_ir_set_output_shape(node, tensor_shape_copy(result->shape, result->ndim), result->ndim);
-    if (a->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
     result->ir_node    = node;
     result->ir_context = ir;
     node->output       = result;
@@ -329,7 +353,7 @@ static Tensor* attach_movement_op(Tensor* a, Tensor* result, UOpType type, Shape
         cml_free(copy);
         return result;
     }
-    return bind_view_to_tail(ir, a, result);
+    return bind_view_to_tail(ir, result);
 }
 
 /**
@@ -569,12 +593,8 @@ static Tensor* uop_reduce_ex(Tensor* a, ReduceParams* params, UOpType type, bool
     if (set_reduce_output_shape(node, a, params) != 0)
         return NULL;
 
-    if (differentiable && a->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    } else if (!differentiable) {
+    if (!differentiable)
         node->requires_grad = false;
-    }
 
     return tensor_from_ir_node(node, ir);
 }
@@ -723,14 +743,8 @@ Tensor* uop_reshape(Tensor* a, ReshapeParams* params) {
             cml_free(copy);
             CML_ERR_NULL("failed to add reshape uop");
         }
-        struct IRNode* node = cml_ir_get_tail(ir);
-        cml_ir_set_output_shape(node, tensor_shape_copy(params->new_shape, params->new_ndim),
-                                params->new_ndim);
-        if (a->requires_grad) {
-            node->requires_grad       = true;
-            node->needs_input_grad[0] = true;
-        }
-        return tensor_from_ir_node(node, ir);
+        return finish_node(ir, tensor_shape_copy(params->new_shape, params->new_ndim),
+                           params->new_ndim);
     }
 
     Tensor* result = tensor_reshape_view(a, params->new_shape, params->new_ndim);
@@ -813,8 +827,6 @@ Tensor* uop_permute(Tensor* a, PermuteParams* params) {
         return NULL;
     }
 
-    struct IRNode* node = cml_ir_get_tail(ir);
-
     int* out_shape = cml_malloc((size_t)actual_ndim * sizeof(int));
     if (!out_shape)
         return NULL;
@@ -823,14 +835,7 @@ Tensor* uop_permute(Tensor* a, PermuteParams* params) {
         out_shape[i] = a_shape[params->perm[i]];
     }
 
-    cml_ir_set_output_shape(node, out_shape, actual_ndim);
-
-    if (a->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    return finish_node(ir, out_shape, actual_ndim);
 }
 
 /**
@@ -1028,7 +1033,7 @@ Tensor* uop_slice(Tensor* a, SliceParams* params) {
 
                     Tensor* inputs[] = {a};
                     if (cml_ir_add_uop(ir, UOP_SLICE, inputs, 1, new_params) == 0) {
-                        result = bind_view_to_tail(ir, a, result);
+                        result = bind_view_to_tail(ir, result);
                     } else {
                         cml_free(new_params->start);
                         cml_free(new_params->end);
@@ -1082,31 +1087,14 @@ Tensor* uop_linear(Tensor* input, Tensor* weight, Tensor* bias) {
         return NULL;
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    CMLGraph_t ir = add_node(UOP_LINEAR, (Tensor*[]){input, weight, bias}, bias ? 3 : 2, NULL, 0);
     if (!ir)
         return NULL;
-
-    Tensor* inputs[3] = {input, weight, bias};
-    int num_inputs    = bias ? 3 : 2;
-
-    if (cml_ir_add_uop(ir, UOP_LINEAR, inputs, num_inputs, NULL) != 0)
+    int* out_shape = tensor_shape_copy(input->shape, input->ndim);
+    if (!out_shape)
         return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, tensor_shape_copy(input->shape, input->ndim), input->ndim);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[input->ndim - 1] = N;
-
-    if (input->requires_grad || weight->requires_grad || (bias && bias->requires_grad)) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = input->requires_grad;
-        node->needs_input_grad[1] = weight->requires_grad;
-        if (bias && num_inputs >= 3)
-            node->needs_input_grad[2] = bias->requires_grad;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    out_shape[input->ndim - 1] = N;
+    return finish_node(ir, out_shape, input->ndim);
 }
 
 /**
@@ -1153,29 +1141,7 @@ Tensor* uop_gru_cell(Tensor* ih, Tensor* hh, Tensor* hidden) {
         return uop_add(fresh, uop_mul(update, uop_sub(hidden, fresh)));
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[3] = {ih, hh, hidden};
-    if (cml_ir_add_uop(ir, UOP_GRU_CELL, inputs, 3, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(2 * sizeof(int)), 2);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = B;
-    node->output_shape[1] = H;
-
-    if (ih->requires_grad || hh->requires_grad || hidden->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = ih->requires_grad;
-        node->needs_input_grad[1] = hh->requires_grad;
-        node->needs_input_grad[2] = hidden->requires_grad;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    return build_node(UOP_GRU_CELL, (Tensor*[]){ih, hh, hidden}, 3, NULL, 0, (int[]){B, H}, 2);
 }
 
 /**
@@ -1195,22 +1161,8 @@ Tensor* uop_gru_cell_bwd(Tensor* grad_h, Tensor* ih, Tensor* hh, Tensor* hidden)
     int B = grad_h->shape[0];
     int H = grad_h->shape[1];
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[4] = {grad_h, ih, hh, hidden};
-    if (cml_ir_add_uop(ir, UOP_GRU_CELL_BWD, inputs, 4, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(2 * sizeof(int)), 2);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = B;
-    node->output_shape[1] = 7 * H;
-
-    return tensor_from_ir_node(node, ir);
+    return build_node(UOP_GRU_CELL_BWD, (Tensor*[]){grad_h, ih, hh, hidden}, 4, NULL, 0,
+                      (int[]){B, 7 * H}, 2);
 }
 
 /**
@@ -1245,28 +1197,7 @@ Tensor* uop_lstm_cell(Tensor* gates, Tensor* c_prev) {
         return hidden && cell ? uop_cat((Tensor*[]){hidden, cell}, 2, 1) : NULL;
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[2] = {gates, c_prev};
-    if (cml_ir_add_uop(ir, UOP_LSTM_CELL, inputs, 2, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(2 * sizeof(int)), 2);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = B;
-    node->output_shape[1] = 2 * H;
-
-    if (gates->requires_grad || c_prev->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = gates->requires_grad;
-        node->needs_input_grad[1] = c_prev->requires_grad;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    return build_node(UOP_LSTM_CELL, (Tensor*[]){gates, c_prev}, 2, NULL, 0, (int[]){B, 2 * H}, 2);
 }
 
 /**
@@ -1285,22 +1216,8 @@ Tensor* uop_lstm_cell_bwd(Tensor* grad_packed, Tensor* gates, Tensor* c_prev) {
     int B = c_prev->shape[0];
     int H = c_prev->shape[1];
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[3] = {grad_packed, gates, c_prev};
-    if (cml_ir_add_uop(ir, UOP_LSTM_CELL_BWD, inputs, 3, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(2 * sizeof(int)), 2);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = B;
-    node->output_shape[1] = 5 * H;
-
-    return tensor_from_ir_node(node, ir);
+    return build_node(UOP_LSTM_CELL_BWD, (Tensor*[]){grad_packed, gates, c_prev}, 3, NULL, 0,
+                      (int[]){B, 5 * H}, 2);
 }
 
 /**
@@ -1326,24 +1243,7 @@ Tensor* uop_rnn_cell(Tensor* ih, Tensor* hh) {
     }
     if (ih->dtype == DTYPE_FLOAT64 || hh->dtype == DTYPE_FLOAT64)
         return uop_tanh(uop_add(ih, hh));
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    Tensor* inputs[2] = {ih, hh};
-    if (cml_ir_add_uop(ir, UOP_RNN_CELL, inputs, 2, NULL) != 0)
-        return NULL;
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(2 * sizeof(int)), 2);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = B;
-    node->output_shape[1] = H;
-    if (ih->requires_grad || hh->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = ih->requires_grad;
-        node->needs_input_grad[1] = hh->requires_grad;
-    }
-    return tensor_from_ir_node(node, ir);
+    return build_node(UOP_RNN_CELL, (Tensor*[]){ih, hh}, 2, NULL, 0, (int[]){B, H}, 2);
 }
 
 /**
@@ -1358,21 +1258,7 @@ Tensor* uop_rnn_cell_bwd(Tensor* grad_h, Tensor* h_new) {
     }
     if (grad_h->ndim != 2)
         CML_ERR_NULL("uop_rnn_cell_bwd: grad_h must be 2D");
-    int B         = grad_h->shape[0];
-    int H         = grad_h->shape[1];
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    Tensor* inputs[2] = {grad_h, h_new};
-    if (cml_ir_add_uop(ir, UOP_RNN_CELL_BWD, inputs, 2, NULL) != 0)
-        return NULL;
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(2 * sizeof(int)), 2);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = B;
-    node->output_shape[1] = H;
-    return tensor_from_ir_node(node, ir);
+    return build_node(UOP_RNN_CELL_BWD, (Tensor*[]){grad_h, h_new}, 2, NULL, 0, grad_h->shape, 2);
 }
 
 /**
@@ -1423,36 +1309,9 @@ Tensor* uop_layernorm(Tensor* x, Tensor* gamma, Tensor* beta, float eps) {
         Tensor* y = d ? over_root_mean_square(d, eps) : NULL;
         return gamma && beta ? uop_add(uop_mul(y, gamma), beta) : y;
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    LayerNormUOpParams* p = cml_malloc(sizeof(LayerNormUOpParams));
-    if (!p)
-        return NULL;
-    p->eps = eps;
-
-    int affine        = (gamma && beta) ? 1 : 0;
-    Tensor* inputs[3] = {x, gamma, beta};
-    int ni            = affine ? 3 : 1;
-    if (cml_ir_add_uop(ir, UOP_LAYERNORM, inputs, ni, p) != 0) {
-        cml_free(p);
-        return NULL;
-    }
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc((size_t)x->ndim * sizeof(int)), x->ndim);
-    if (!node->output_shape)
-        return NULL;
-    for (int i = 0; i < x->ndim; i++)
-        node->output_shape[i] = x->shape[i];
-    if (x->requires_grad || (gamma && gamma->requires_grad) || (beta && beta->requires_grad)) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = x->requires_grad;
-        if (affine) {
-            node->needs_input_grad[1] = gamma->requires_grad;
-            node->needs_input_grad[2] = beta->requires_grad;
-        }
-    }
-    return tensor_from_ir_node(node, ir);
+    LayerNormUOpParams params = {.eps = eps};
+    return build_node(UOP_LAYERNORM, (Tensor*[]){x, gamma, beta}, gamma ? 3 : 1, &params,
+                      sizeof(params), x->shape, x->ndim);
 }
 
 /**
@@ -1469,28 +1328,12 @@ Tensor* uop_layernorm_bwd(Tensor* grad_y, Tensor* x, Tensor* gamma, float eps) {
     }
     if (x->ndim < 1 || x->shape[x->ndim - 1] <= 0)
         CML_ERR_NULL("uop_layernorm_bwd: x needs a non-empty last dim");
-    int D         = x->shape[x->ndim - 1];
-    size_t rows   = x->numel / (size_t)D;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    LayerNormUOpParams* p = cml_malloc(sizeof(LayerNormUOpParams));
-    if (!p)
-        return NULL;
-    p->eps = eps;
-
-    Tensor* inputs[3] = {grad_y, x, gamma};
-    int ni            = gamma ? 3 : 2;
-    if (cml_ir_add_uop(ir, UOP_LAYERNORM_BWD, inputs, ni, p) != 0) {
-        cml_free(p);
-        return NULL;
-    }
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(sizeof(int)), 1);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = (int)(rows * (size_t)D) + 2 * D;
-    return tensor_from_ir_node(node, ir);
+    int D                     = x->shape[x->ndim - 1];
+    size_t rows               = x->numel / (size_t)D;
+    int packed                = (int)(rows * (size_t)D) + 2 * D;
+    LayerNormUOpParams params = {.eps = eps};
+    return build_node(UOP_LAYERNORM_BWD, (Tensor*[]){grad_y, x, gamma}, gamma ? 3 : 2, &params,
+                      sizeof(params), &packed, 1);
 }
 
 /**
@@ -1508,31 +1351,9 @@ Tensor* uop_rmsnorm(Tensor* x, Tensor* weight, float eps) {
         return NULL;
     if (x->dtype == DTYPE_FLOAT64 && x->ndim > 0)
         return uop_mul(over_root_mean_square(x, eps), weight);
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    LayerNormUOpParams* p = cml_malloc(sizeof(LayerNormUOpParams));
-    if (!p)
-        return NULL;
-    p->eps = eps;
-
-    Tensor* inputs[2] = {x, weight};
-    if (cml_ir_add_uop(ir, UOP_RMSNORM, inputs, 2, p) != 0) {
-        cml_free(p);
-        return NULL;
-    }
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc((size_t)x->ndim * sizeof(int)), x->ndim);
-    if (!node->output_shape)
-        return NULL;
-    for (int i = 0; i < x->ndim; i++)
-        node->output_shape[i] = x->shape[i];
-    if (x->requires_grad || weight->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = x->requires_grad;
-        node->needs_input_grad[1] = weight->requires_grad;
-    }
-    return tensor_from_ir_node(node, ir);
+    LayerNormUOpParams params = {.eps = eps};
+    return build_node(UOP_RMSNORM, (Tensor*[]){x, weight}, 2, &params, sizeof(params), x->shape,
+                      x->ndim);
 }
 
 /**
@@ -1549,27 +1370,12 @@ Tensor* uop_rmsnorm_bwd(Tensor* grad_y, Tensor* x, Tensor* weight, float eps) {
     }
     if (x->ndim < 1 || x->shape[x->ndim - 1] <= 0)
         CML_ERR_NULL("uop_rmsnorm_bwd: x needs a non-empty last dim");
-    int D         = x->shape[x->ndim - 1];
-    size_t rows   = x->numel / (size_t)D;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    LayerNormUOpParams* p = cml_malloc(sizeof(LayerNormUOpParams));
-    if (!p)
-        return NULL;
-    p->eps = eps;
-
-    Tensor* inputs[3] = {grad_y, x, weight};
-    if (cml_ir_add_uop(ir, UOP_RMSNORM_BWD, inputs, 3, p) != 0) {
-        cml_free(p);
-        return NULL;
-    }
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(sizeof(int)), 1);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = (int)(rows * (size_t)D) + D;
-    return tensor_from_ir_node(node, ir);
+    int D                     = x->shape[x->ndim - 1];
+    size_t rows               = x->numel / (size_t)D;
+    int packed                = (int)(rows * (size_t)D) + D;
+    LayerNormUOpParams params = {.eps = eps};
+    return build_node(UOP_RMSNORM_BWD, (Tensor*[]){grad_y, x, weight}, 3, &params, sizeof(params),
+                      &packed, 1);
 }
 
 /**
@@ -1693,6 +1499,22 @@ Tensor* uop_const(const void* data, size_t data_size, int* shape, int ndim, DTyp
 }
 
 /**
+ * Build a random source tensor of `type` that reserves its RNG range now.
+ * @param shape (int*)
+ * @param ndim (int)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @param type (UOpType)
+ * @return (Tensor*)
+ */
+static Tensor* uop_rand_source(int* shape, int ndim, DType dtype, DeviceType device, UOpType type) {
+    RandParams params = {
+        .dtype = dtype, .device = device, .rng = cml_rng_reserve(tensor_numel(shape, ndim), 2)};
+    CMLGraph_t ir = add_node(type, NULL, 0, &params, sizeof(params));
+    return ir ? cml_uop_finish_source_node(ir, shape, ndim, dtype, device) : NULL;
+}
+
+/**
  * Lazy U(0,1) random source tensor of the given shape/dtype/device.
  * @param shape (int*)
  * @param ndim (int)
@@ -1705,23 +1527,7 @@ Tensor* uop_rand_uniform(int* shape, int ndim, DType dtype, DeviceType device) {
         CML_ERR_NULL("Invalid shape for uop_rand_uniform");
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    RandParams* params = cml_malloc(sizeof(RandParams));
-    if (!params)
-        return NULL;
-    params->dtype  = dtype;
-    params->device = device;
-    params->rng    = cml_rng_reserve(tensor_numel(shape, ndim), 2);
-
-    if (cml_ir_add_uop(ir, UOP_RAND_UNIFORM, NULL, 0, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return cml_uop_finish_source_node(ir, shape, ndim, dtype, device);
+    return uop_rand_source(shape, ndim, dtype, device, UOP_RAND_UNIFORM);
 }
 
 /**
@@ -1737,23 +1543,7 @@ Tensor* uop_rand_normal(int* shape, int ndim, DType dtype, DeviceType device) {
         CML_ERR_NULL("Invalid shape for uop_rand_normal");
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    RandParams* params = cml_malloc(sizeof(RandParams));
-    if (!params)
-        return NULL;
-    params->dtype  = dtype;
-    params->device = device;
-    params->rng    = cml_rng_reserve(tensor_numel(shape, ndim), 2);
-
-    if (cml_ir_add_uop(ir, UOP_RAND_NORMAL, NULL, 0, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return cml_uop_finish_source_node(ir, shape, ndim, dtype, device);
+    return uop_rand_source(shape, ndim, dtype, device, UOP_RAND_NORMAL);
 }
 
 /**
@@ -1778,38 +1568,9 @@ Tensor* uop_arange_op(float start, float end, float step, DType dtype, DeviceTyp
         return NULL;
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    ArangeParams* params = cml_malloc(sizeof(ArangeParams));
-    if (!params)
-        return NULL;
-    params->start  = start;
-    params->end    = end;
-    params->step   = step;
-    params->dtype  = dtype;
-    params->device = device;
-
-    if (cml_ir_add_uop(ir, UOP_ARANGE_OP, NULL, 0, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    if (!node)
-        return NULL;
-
-    int* out_shape = cml_malloc(sizeof(int));
-    if (!out_shape)
-        return NULL;
-    out_shape[0] = n;
-    cml_ir_set_output_shape(node, out_shape, 1);
-    node->output_dtype  = dtype;
-    node->output_device = device;
-    node->requires_grad = false;
-
-    return tensor_from_ir_node(node, ir);
+    ArangeParams params = {start, end, step, dtype, device};
+    CMLGraph_t ir       = add_node(UOP_ARANGE_OP, NULL, 0, &params, sizeof(params));
+    return ir ? cml_uop_finish_source_node(ir, &n, 1, dtype, device) : NULL;
 }
 
 /**
@@ -1827,37 +1588,9 @@ Tensor* uop_eye_op(int n, DType dtype, DeviceType device) {
         return NULL;
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    EyeParams* params = cml_malloc(sizeof(EyeParams));
-    if (!params)
-        return NULL;
-    params->n      = n;
-    params->dtype  = dtype;
-    params->device = device;
-
-    if (cml_ir_add_uop(ir, UOP_EYE_OP, NULL, 0, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    if (!node)
-        return NULL;
-
-    int* out_shape = cml_malloc(2 * sizeof(int));
-    if (!out_shape)
-        return NULL;
-    out_shape[0] = n;
-    out_shape[1] = n;
-    cml_ir_set_output_shape(node, out_shape, 2);
-    node->output_dtype  = dtype;
-    node->output_device = device;
-    node->requires_grad = false;
-
-    return tensor_from_ir_node(node, ir);
+    EyeParams params = {n, dtype, device};
+    CMLGraph_t ir    = add_node(UOP_EYE_OP, NULL, 0, &params, sizeof(params));
+    return ir ? cml_uop_finish_source_node(ir, (int[]){n, n}, 2, dtype, device) : NULL;
 }
 
 /**
@@ -1881,25 +1614,13 @@ Tensor* uop_rand_int(int low, int high, int* shape, int ndim, DType dtype, Devic
         return NULL;
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    RandIntParams* params = cml_malloc(sizeof(RandIntParams));
-    if (!params)
-        return NULL;
-    params->low    = low;
-    params->high   = high;
-    params->dtype  = dtype;
-    params->device = device;
-    params->rng    = cml_rng_reserve(tensor_numel(shape, ndim), 4);
-
-    if (cml_ir_add_uop(ir, UOP_RAND_INT, NULL, 0, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return cml_uop_finish_source_node(ir, shape, ndim, dtype, device);
+    RandIntParams params = {.low    = low,
+                            .high   = high,
+                            .dtype  = dtype,
+                            .device = device,
+                            .rng    = cml_rng_reserve(tensor_numel(shape, ndim), 4)};
+    CMLGraph_t ir        = add_node(UOP_RAND_INT, NULL, 0, &params, sizeof(params));
+    return ir ? cml_uop_finish_source_node(ir, shape, ndim, dtype, device) : NULL;
 }
 
 /**
@@ -1950,41 +1671,15 @@ Tensor* uop_gather(Tensor* input, Tensor* indices, int dim) {
                (size_t)tail * sizeof(int));
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    CMLGraph_t ir = add_node(UOP_GATHER, (Tensor*[]){input, indices}, 2,
+                             &(GatherParams){gather_dim}, sizeof(GatherParams));
     if (!ir) {
         cml_free(out_shape);
         return NULL;
     }
-
-    GatherParams* params = cml_malloc(sizeof(GatherParams));
-    if (!params) {
-        cml_free(out_shape);
-        return NULL;
-    }
-    params->dim = gather_dim;
-
-    Tensor* inputs[] = {input, indices};
-    if (cml_ir_add_uop(ir, UOP_GATHER, inputs, 2, params) != 0) {
-        cml_free(params);
-        cml_free(out_shape);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    if (!node) {
-        cml_free(out_shape);
-        return NULL;
-    }
-
-    cml_ir_set_output_shape(node, out_shape, out_ndim);
-
-    if (input->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-        node->needs_input_grad[1] = false;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    if (input->requires_grad)
+        cml_ir_get_tail(ir)->needs_input_grad[1] = false;
+    return finish_node(ir, out_shape, out_ndim);
 }
 
 Tensor* uop_index_select(Tensor* x, int dim, const int* index, int n) {
@@ -2128,23 +1823,7 @@ Tensor* uop_softmax_lastdim(Tensor* x) {
         Tensor* e   = top ? uop_exp(uop_sub(x, top)) : NULL;
         return e ? uop_div(e, uop_sum_dim(e, x->ndim - 1, true)) : NULL;
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    Tensor* inputs[1] = {x};
-    if (cml_ir_add_uop(ir, UOP_SOFTMAX, inputs, 1, NULL) != 0)
-        return NULL;
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc((size_t)x->ndim * sizeof(int)), x->ndim);
-    if (!node->output_shape)
-        return NULL;
-    for (int i = 0; i < x->ndim; i++)
-        node->output_shape[i] = x->shape[i];
-    if (x->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-    return tensor_from_ir_node(node, ir);
+    return build_samesize(x, UOP_SOFTMAX, NULL, 0);
 }
 
 /**
@@ -2163,19 +1842,7 @@ Tensor* uop_softmax_bwd(Tensor* grad_y, Tensor* y) {
                          __func__);
         return NULL;
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    Tensor* inputs[2] = {grad_y, y};
-    if (cml_ir_add_uop(ir, UOP_SOFTMAX_BWD, inputs, 2, NULL) != 0)
-        return NULL;
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc((size_t)y->ndim * sizeof(int)), y->ndim);
-    if (!node->output_shape)
-        return NULL;
-    for (int i = 0; i < y->ndim; i++)
-        node->output_shape[i] = y->shape[i];
-    return tensor_from_ir_node(node, ir);
+    return build_node(UOP_SOFTMAX_BWD, (Tensor*[]){grad_y, y}, 2, NULL, 0, y->shape, y->ndim);
 }
 
 /**
@@ -2191,23 +1858,7 @@ Tensor* uop_log_softmax_lastdim(Tensor* x) {
         int last = x->ndim - 1;
         return uop_sub(x, uop_logsumexp(x, &(ReduceParams){&last, 1, true}));
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    Tensor* inputs[1] = {x};
-    if (cml_ir_add_uop(ir, UOP_LOG_SOFTMAX, inputs, 1, NULL) != 0)
-        return NULL;
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc((size_t)x->ndim * sizeof(int)), x->ndim);
-    if (!node->output_shape)
-        return NULL;
-    for (int i = 0; i < x->ndim; i++)
-        node->output_shape[i] = x->shape[i];
-    if (x->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-    return tensor_from_ir_node(node, ir);
+    return build_samesize(x, UOP_LOG_SOFTMAX, NULL, 0);
 }
 
 /**
@@ -2227,19 +1878,7 @@ Tensor* uop_log_softmax_bwd(Tensor* grad_y, Tensor* y) {
                          __func__);
         return NULL;
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    Tensor* inputs[2] = {grad_y, y};
-    if (cml_ir_add_uop(ir, UOP_LOG_SOFTMAX_BWD, inputs, 2, NULL) != 0)
-        return NULL;
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc((size_t)y->ndim * sizeof(int)), y->ndim);
-    if (!node->output_shape)
-        return NULL;
-    for (int i = 0; i < y->ndim; i++)
-        node->output_shape[i] = y->shape[i];
-    return tensor_from_ir_node(node, ir);
+    return build_node(UOP_LOG_SOFTMAX_BWD, (Tensor*[]){grad_y, y}, 2, NULL, 0, y->shape, y->ndim);
 }
 
 /**
@@ -2352,22 +1991,8 @@ DEFINE_SIMPLE_UNARY_UOP(uop_erf, UOP_ERF)
 Tensor* uop_clamp(Tensor* a, float min_val, float max_val) {
     if (!a)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    ClampParams* params = cml_malloc(sizeof(ClampParams));
-    if (!params)
-        return NULL;
-    params->min_val = min_val;
-    params->max_val = max_val;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_CLAMP, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-    return finish_samesize_unary(ir, a);
+    ClampParams params = {min_val, max_val};
+    return build_samesize(a, UOP_CLAMP, &params, sizeof(params));
 }
 
 /**
@@ -2399,6 +2024,20 @@ Tensor* uop_argmin(Tensor* a, ReduceParams* params) {
 }
 
 /**
+ * Build a cumulative op of `type` along `dim` (negative dim wraps); shape is preserved.
+ * @param a (Tensor*)
+ * @param dim (int)
+ * @param type (UOpType)
+ * @return (Tensor*)
+ */
+static Tensor* uop_cumulative(Tensor* a, int dim, UOpType type) {
+    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
+        return NULL;
+    CumsumParams params = {dim};
+    return build_samesize(a, type, &params, sizeof(params));
+}
+
+/**
  * Lazy cumulative sum along `dim` (negative dim wraps); output keeps input shape.
  * @param a (Tensor*)
  * @param dim (int)
@@ -2407,24 +2046,7 @@ Tensor* uop_argmin(Tensor* a, ReduceParams* params) {
 Tensor* uop_cumsum(Tensor* a, int dim) {
     if (a && a->dtype == DTYPE_BOOL)
         a = uop_cast(a, DTYPE_INT64);
-    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    CumsumParams* params = cml_malloc(sizeof(CumsumParams));
-    if (!params)
-        return NULL;
-    params->dim = dim < 0 ? a->ndim + dim : dim;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_CUMSUM, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return finish_samesize_unary(ir, a);
+    return uop_cumulative(a, dim, UOP_CUMSUM);
 }
 
 /**
@@ -2436,22 +2058,8 @@ Tensor* uop_cumsum(Tensor* a, int dim) {
 Tensor* uop_triu(Tensor* a, int diagonal) {
     if (!a || a->ndim < 2)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    TriParams* params = cml_malloc(sizeof(TriParams));
-    if (!params)
-        return NULL;
-    params->diagonal = diagonal;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_TRIU, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return finish_samesize_unary(ir, a);
+    TriParams params = {diagonal};
+    return build_samesize(a, UOP_TRIU, &params, sizeof(params));
 }
 
 /**
@@ -2463,22 +2071,8 @@ Tensor* uop_triu(Tensor* a, int diagonal) {
 Tensor* uop_tril(Tensor* a, int diagonal) {
     if (!a || a->ndim < 2)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    TriParams* params = cml_malloc(sizeof(TriParams));
-    if (!params)
-        return NULL;
-    params->diagonal = diagonal;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_TRIL, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return finish_samesize_unary(ir, a);
+    TriParams params = {diagonal};
+    return build_samesize(a, UOP_TRIL, &params, sizeof(params));
 }
 
 /**
@@ -2542,7 +2136,7 @@ static Tensor* uop_pad_impl(Tensor* a, int* pad_widths, int num_dims, int mode, 
         return NULL;
     for (int i = 0; i < a->ndim; i++)
         out_shape[i] = a->shape[i] + pad_widths[i * 2] + pad_widths[i * 2 + 1];
-    return finish_reshaped_unary(ir, a, out_shape, a->ndim);
+    return finish_node(ir, out_shape, a->ndim);
 }
 
 /**
@@ -2567,25 +2161,8 @@ Tensor* uop_pad(Tensor* a, int* pad_widths, int num_dims, float value) {
 Tensor* uop_sort(Tensor* a, int dim, bool descending) {
     if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    SortParams* params = cml_malloc(sizeof(SortParams));
-    if (!params)
-        return NULL;
-    params->dim        = dim < 0 ? a->ndim + dim : dim;
-    params->descending = descending;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_SORT, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, tensor_shape_copy(a->shape, a->ndim), a->ndim);
-    return tensor_from_ir_node(node, ir);
+    SortParams params = {dim, descending};
+    return build_samesize(a, UOP_SORT, &params, sizeof(params));
 }
 
 /**
@@ -2599,25 +2176,8 @@ Tensor* uop_argsort(Tensor* a, int dim, bool descending) {
     a = widen_for_index(a);
     if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    SortParams* params = cml_malloc(sizeof(SortParams));
-    if (!params)
-        return NULL;
-    params->dim        = dim < 0 ? a->ndim + dim : dim;
-    params->descending = descending;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_ARGSORT, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, tensor_shape_copy(a->shape, a->ndim), a->ndim);
-    return tensor_from_ir_node(node, ir);
+    SortParams params = {dim, descending};
+    return build_samesize(a, UOP_ARGSORT, &params, sizeof(params));
 }
 
 /**
@@ -2637,40 +2197,15 @@ Tensor* uop_topk(Tensor* a, int k, int dim, bool largest, Tensor** indices_out) 
         LOG_ERROR("uop_topk: invalid k=%d / dim=%d for a %d-D tensor", k, dim, a->ndim);
         return NULL;
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    TopkParams params = {k, resolved_dim, largest};
+    CMLGraph_t ir     = add_node(UOP_TOPK, &a, 1, &params, sizeof(params));
     if (!ir)
         return NULL;
-
-    TopkParams* params = cml_malloc(sizeof(TopkParams));
-    if (!params)
+    int* out_shape = tensor_shape_copy(a->shape, a->ndim);
+    if (!out_shape)
         return NULL;
-    params->k       = k;
-    params->dim     = resolved_dim;
-    params->largest = largest;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_TOPK, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    int* out_shape;
-    int out_ndim;
-    if (a->ndim == 1) {
-        int shape[] = {k};
-        out_shape   = tensor_shape_copy(shape, 1);
-        out_ndim    = 1;
-    } else {
-        out_shape = tensor_shape_copy(a->shape, a->ndim);
-        if (!out_shape)
-            return NULL;
-        out_shape[resolved_dim] = k;
-        out_ndim                = a->ndim;
-    }
-    cml_ir_set_output_shape(node, out_shape, out_ndim);
-
-    Tensor* values = tensor_from_ir_node(node, ir);
+    out_shape[resolved_dim] = k;
+    Tensor* values          = finish_node(ir, out_shape, a->ndim);
 
     if (indices_out) {
         Tensor* order = uop_argsort(a, resolved_dim, largest);
@@ -2697,26 +2232,24 @@ Tensor* uop_topk(Tensor* a, int k, int dim, bool largest, Tensor** indices_out) 
  * @param dim (int)
  * @return (Tensor*)
  */
-Tensor* uop_cumprod(Tensor* a, int dim) {
-    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
+Tensor* uop_cumprod(Tensor* a, int dim) { return uop_cumulative(a, dim, UOP_CUMPROD); }
+
+/**
+ * Build a broadcasting bitwise op of `type`, keeping the first operand's dtype.
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @param type (UOpType)
+ * @return (Tensor*)
+ */
+static Tensor* uop_bitwise(Tensor* a, Tensor* b, UOpType type) {
+    if (!a || !b)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    CMLGraph_t ir = add_node(type, (Tensor*[]){a, b}, 2, NULL, 0);
     if (!ir)
         return NULL;
-
-    CumsumParams* params = cml_malloc(sizeof(CumsumParams));
-    if (!params)
-        return NULL;
-    params->dim = dim < 0 ? a->ndim + dim : dim;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_CUMPROD, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
     struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, tensor_shape_copy(a->shape, a->ndim), a->ndim);
+    if (cml_ir_compute_broadcast_shape(node) != 0)
+        return NULL;
     return tensor_from_ir_node(node, ir);
 }
 
@@ -2726,22 +2259,7 @@ Tensor* uop_cumprod(Tensor* a, int dim) {
  * @param b (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_bitwise_and(Tensor* a, Tensor* b) {
-    if (!a || !b)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[] = {a, b};
-    if (cml_ir_add_uop(ir, UOP_BITWISE_AND, inputs, 2, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    if (cml_ir_compute_broadcast_shape(node) != 0)
-        return NULL;
-    return tensor_from_ir_node(node, ir);
-}
+Tensor* uop_bitwise_and(Tensor* a, Tensor* b) { return uop_bitwise(a, b, UOP_BITWISE_AND); }
 
 /**
  * Lazy element-wise bitwise OR (broadcasting, no gradient).
@@ -2749,22 +2267,7 @@ Tensor* uop_bitwise_and(Tensor* a, Tensor* b) {
  * @param b (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_bitwise_or(Tensor* a, Tensor* b) {
-    if (!a || !b)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[] = {a, b};
-    if (cml_ir_add_uop(ir, UOP_BITWISE_OR, inputs, 2, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    if (cml_ir_compute_broadcast_shape(node) != 0)
-        return NULL;
-    return tensor_from_ir_node(node, ir);
-}
+Tensor* uop_bitwise_or(Tensor* a, Tensor* b) { return uop_bitwise(a, b, UOP_BITWISE_OR); }
 
 /**
  * Lazy element-wise bitwise XOR (broadcasting, no gradient).
@@ -2772,43 +2275,14 @@ Tensor* uop_bitwise_or(Tensor* a, Tensor* b) {
  * @param b (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_bitwise_xor(Tensor* a, Tensor* b) {
-    if (!a || !b)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[] = {a, b};
-    if (cml_ir_add_uop(ir, UOP_BITWISE_XOR, inputs, 2, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    if (cml_ir_compute_broadcast_shape(node) != 0)
-        return NULL;
-    return tensor_from_ir_node(node, ir);
-}
+Tensor* uop_bitwise_xor(Tensor* a, Tensor* b) { return uop_bitwise(a, b, UOP_BITWISE_XOR); }
 
 /**
  * Lazy element-wise bitwise NOT (shape preserved, no gradient).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
-Tensor* uop_bitwise_not(Tensor* a) {
-    if (!a)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_BITWISE_NOT, inputs, 1, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, tensor_shape_copy(a->shape, a->ndim), a->ndim);
-    return tensor_from_ir_node(node, ir);
-}
+Tensor* uop_bitwise_not(Tensor* a) { return uop_unary_noparam(a, UOP_BITWISE_NOT, true); }
 
 /**
  * Return the coordinates of non-zero elements, one row each; executes the input immediately.
@@ -2828,23 +2302,8 @@ Tensor* uop_nonzero(Tensor* a) {
             count++;
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_NONZERO, inputs, 1, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    if (a->ndim == 1) {
-        int out_shape[] = {count};
-        cml_ir_set_output_shape(node, tensor_shape_copy(out_shape, 1), 1);
-    } else {
-        int out_shape[] = {count, a->ndim};
-        cml_ir_set_output_shape(node, tensor_shape_copy(out_shape, 2), 2);
-    }
-    return tensor_from_ir_node(node, ir);
+    int out_shape[] = {count, a->ndim};
+    return build_node(UOP_NONZERO, &a, 1, NULL, 0, out_shape, a->ndim == 1 ? 1 : 2);
 }
 
 /**
@@ -2857,24 +2316,9 @@ Tensor* uop_nonzero(Tensor* a) {
 Tensor* uop_masked_fill(Tensor* a, Tensor* mask, float value) {
     if (!a || !mask)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    MaskedFillParams* params = cml_malloc(sizeof(MaskedFillParams));
-    if (!params)
-        return NULL;
-    params->value = value;
-
-    Tensor* inputs[] = {a, mask};
-    if (cml_ir_add_uop(ir, UOP_MASKED_FILL, inputs, 2, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, tensor_shape_copy(a->shape, a->ndim), a->ndim);
-    return tensor_from_ir_node(node, ir);
+    MaskedFillParams params = {value};
+    return build_node(UOP_MASKED_FILL, (Tensor*[]){a, mask}, 2, &params, sizeof(params), a->shape,
+                      a->ndim);
 }
 
 DEFINE_SIMPLE_UNARY_UOP(uop_log10, UOP_LOG10)
@@ -2999,28 +2443,7 @@ Tensor* uop_logsumexp(Tensor* a, ReduceParams* params) {
  * @param dim (int)
  * @return (Tensor*)
  */
-Tensor* uop_cummax(Tensor* a, int dim) {
-    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    CumsumParams* params = cml_malloc(sizeof(CumsumParams));
-    if (!params)
-        return NULL;
-    params->dim = dim < 0 ? a->ndim + dim : dim;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_CUMMAX, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, tensor_shape_copy(a->shape, a->ndim), a->ndim);
-    return tensor_from_ir_node(node, ir);
-}
+Tensor* uop_cummax(Tensor* a, int dim) { return uop_cumulative(a, dim, UOP_CUMMAX); }
 
 /**
  * Lazy cumulative minimum along `dim` (negative dim wraps); shape is preserved.
@@ -3028,28 +2451,7 @@ Tensor* uop_cummax(Tensor* a, int dim) {
  * @param dim (int)
  * @return (Tensor*)
  */
-Tensor* uop_cummin(Tensor* a, int dim) {
-    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    CumsumParams* params = cml_malloc(sizeof(CumsumParams));
-    if (!params)
-        return NULL;
-    params->dim = dim < 0 ? a->ndim + dim : dim;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_CUMMIN, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, tensor_shape_copy(a->shape, a->ndim), a->ndim);
-    return tensor_from_ir_node(node, ir);
-}
+Tensor* uop_cummin(Tensor* a, int dim) { return uop_cumulative(a, dim, UOP_CUMMIN); }
 
 /**
  * Join tensors along an existing axis; all other dimensions must match.
@@ -3076,30 +2478,17 @@ Tensor* uop_cat(Tensor** tensors, int num_tensors, int dim) {
         }
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    CatParams params = {dim, num_tensors};
+    CMLGraph_t ir    = add_node(UOP_CAT, tensors, num_tensors, &params, sizeof(params));
     if (!ir)
         return NULL;
-
-    CatParams* params = cml_malloc(sizeof(CatParams));
-    if (!params)
-        return NULL;
-    params->dim         = dim;
-    params->num_tensors = num_tensors;
-
-    if (cml_ir_add_uop(ir, UOP_CAT, tensors, num_tensors, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    int* out_shape      = tensor_shape_copy(tensors[0]->shape, ndim);
+    int* out_shape = tensor_shape_copy(tensors[0]->shape, ndim);
     if (!out_shape)
         return NULL;
     out_shape[dim] = 0;
     for (int t = 0; t < num_tensors; t++)
         out_shape[dim] += tensors[t]->shape[dim];
-    cml_ir_set_output_shape(node, out_shape, ndim);
-    return tensor_from_ir_node(node, ir);
+    return finish_node(ir, out_shape, ndim);
 }
 
 /**
@@ -3127,24 +2516,12 @@ Tensor* uop_stack(Tensor** tensors, int num_tensors, int dim) {
         }
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    StackParams params = {dim, num_tensors};
+    CMLGraph_t ir      = add_node(UOP_STACK, tensors, num_tensors, &params, sizeof(params));
     if (!ir)
         return NULL;
-
-    StackParams* params = cml_malloc(sizeof(StackParams));
-    if (!params)
-        return NULL;
-    params->dim         = dim;
-    params->num_tensors = num_tensors;
-
-    if (cml_ir_add_uop(ir, UOP_STACK, tensors, num_tensors, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    int out_ndim        = ndim + 1;
-    int* out_shape      = cml_malloc((size_t)out_ndim * sizeof(int));
+    int out_ndim   = ndim + 1;
+    int* out_shape = cml_malloc((size_t)out_ndim * sizeof(int));
     if (!out_shape)
         return NULL;
     int si = 0;
@@ -3154,8 +2531,7 @@ Tensor* uop_stack(Tensor** tensors, int num_tensors, int dim) {
         else
             out_shape[d] = tensors[0]->shape[si++];
     }
-    cml_ir_set_output_shape(node, out_shape, out_ndim);
-    return tensor_from_ir_node(node, ir);
+    return finish_node(ir, out_shape, out_ndim);
 }
 
 /**
@@ -3174,24 +2550,9 @@ Tensor* uop_scatter(Tensor* a, int dim, Tensor* index, Tensor* src) {
         if (index->shape[d] > src->shape[d] || (d != dim && index->shape[d] > a->shape[d]))
             return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    ScatterParams* params = cml_malloc(sizeof(ScatterParams));
-    if (!params)
-        return NULL;
-    params->dim = dim;
-
-    Tensor* inputs[] = {a, index, src};
-    if (cml_ir_add_uop(ir, UOP_SCATTER, inputs, 3, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, tensor_shape_copy(a->shape, a->ndim), a->ndim);
-    return tensor_from_ir_node(node, ir);
+    ScatterParams params = {dim};
+    return build_node(UOP_SCATTER, (Tensor*[]){a, index, src}, 3, &params, sizeof(params), a->shape,
+                      a->ndim);
 }
 
 /**
@@ -3205,23 +2566,8 @@ Tensor* uop_roll(Tensor* a, int shift, int dim) {
     if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    RollParams* params = cml_malloc(sizeof(RollParams));
-    if (!params)
-        return NULL;
-    params->shift = shift;
-    params->dim   = dim;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_ROLL, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return finish_samesize_unary(ir, a);
+    RollParams params = {shift, dim};
+    return build_samesize(a, UOP_ROLL, &params, sizeof(params));
 }
 
 /**
@@ -3234,22 +2580,8 @@ Tensor* uop_flip(Tensor* a, int dim) {
     if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
         return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    FlipParams* params = cml_malloc(sizeof(FlipParams));
-    if (!params)
-        return NULL;
-    params->dim = dim;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_FLIP, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return finish_samesize_unary(ir, a);
+    FlipParams params = {dim};
+    return build_samesize(a, UOP_FLIP, &params, sizeof(params));
 }
 
 /**
@@ -3269,21 +2601,10 @@ Tensor* uop_flatten(Tensor* a, int start_dim, int end_dim) {
     if (start_dim < 0 || end_dim >= a->ndim || start_dim > end_dim)
         return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    FlattenParams params = {start_dim, end_dim};
+    CMLGraph_t ir        = add_node(UOP_FLATTEN, &a, 1, &params, sizeof(params));
     if (!ir)
         return NULL;
-
-    FlattenParams* params = cml_malloc(sizeof(FlattenParams));
-    if (!params)
-        return NULL;
-    params->start_dim = start_dim;
-    params->end_dim   = end_dim;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_FLATTEN, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
 
     int out_ndim   = a->ndim - (end_dim - start_dim);
     int* out_shape = cml_malloc((size_t)out_ndim * sizeof(int));
@@ -3301,7 +2622,7 @@ Tensor* uop_flatten(Tensor* a, int start_dim, int end_dim) {
             out_shape[oi++] = a->shape[i];
         }
     }
-    return finish_reshaped_unary(ir, a, out_shape, out_ndim);
+    return finish_node(ir, out_shape, out_ndim);
 }
 
 /**
@@ -3367,7 +2688,23 @@ Tensor* uop_unflatten(Tensor* a, int dim, int* sizes, int num_sizes) {
             out_shape[oi++] = a->shape[i];
         }
     }
-    return finish_reshaped_unary(ir, a, out_shape, out_ndim);
+    return finish_node(ir, out_shape, out_ndim);
+}
+
+/**
+ * Length of the diagonal at `offset` in a rows x cols plane, zero when it lies outside.
+ * @param rows (int)
+ * @param cols (int)
+ * @param offset (int)
+ * @return (int)
+ */
+static int diagonal_length(int rows, int cols, int offset) {
+    if (offset >= 0)
+        cols -= offset;
+    else
+        rows += offset;
+    int length = rows < cols ? rows : cols;
+    return length > 0 ? length : 0;
 }
 
 /**
@@ -3380,41 +2717,11 @@ Tensor* uop_diag(Tensor* a, int offset) {
     if (!a || (a->ndim != 1 && a->ndim != 2))
         return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    DiagParams* params = cml_malloc(sizeof(DiagParams));
-    if (!params)
-        return NULL;
-    params->offset = offset;
-    params->dim1   = 0;
-    params->dim2   = 1;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_DIAG, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    if (a->ndim == 1) {
-        int n           = a->shape[0] + abs(offset);
-        int out_shape[] = {n, n};
-        cml_ir_set_output_shape(node, tensor_shape_copy(out_shape, 2), 2);
-    } else if (a->ndim == 2) {
-        int rows = a->shape[0], cols = a->shape[1];
-        int diag_len = 0;
-        if (offset >= 0)
-            diag_len = (rows < cols - offset) ? rows : cols - offset;
-        else
-            diag_len = (rows + offset < cols) ? rows + offset : cols;
-        if (diag_len < 0)
-            diag_len = 0;
-        int out_shape[] = {diag_len};
-        cml_ir_set_output_shape(node, tensor_shape_copy(out_shape, 1), 1);
-    }
-    return tensor_from_ir_node(node, ir);
+    DiagParams params = {offset, 0, 1};
+    int side          = a->ndim == 1 ? a->shape[0] + abs(offset)
+                                     : diagonal_length(a->shape[0], a->shape[1], offset);
+    return build_node(UOP_DIAG, &a, 1, &params, sizeof(params), (int[]){side, side},
+                      a->ndim == 1 ? 2 : 1);
 }
 
 /**
@@ -3427,32 +2734,19 @@ Tensor* uop_one_hot(Tensor* a, int num_classes) {
     if (!a || num_classes <= 0)
         return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    OneHotParams params = {num_classes};
+    CMLGraph_t ir       = add_node(UOP_ONE_HOT, &a, 1, &params, sizeof(params));
     if (!ir)
         return NULL;
-
-    OneHotParams* params = cml_malloc(sizeof(OneHotParams));
-    if (!params)
-        return NULL;
-    params->num_classes = num_classes;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_ONE_HOT, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    int out_ndim        = a->ndim + 1;
-    int* out_shape      = cml_malloc((size_t)out_ndim * sizeof(int));
+    int out_ndim   = a->ndim + 1;
+    int* out_shape = cml_malloc((size_t)out_ndim * sizeof(int));
     if (!out_shape)
         return NULL;
     for (int i = 0; i < a->ndim; i++)
         out_shape[i] = a->shape[i];
-    out_shape[a->ndim] = num_classes;
-    cml_ir_set_output_shape(node, out_shape, out_ndim);
-    node->requires_grad = false;
-    return tensor_from_ir_node(node, ir);
+    out_shape[a->ndim]                 = num_classes;
+    cml_ir_get_tail(ir)->requires_grad = false;
+    return finish_node(ir, out_shape, out_ndim);
 }
 
 /**
@@ -3471,21 +2765,12 @@ Tensor* uop_erfc(Tensor* a) { return uop_unary_noparam(a, UOP_ERFC, true); }
 Tensor* uop_cast(Tensor* a, DType dtype) {
     if (!a)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    CMLGraph_t ir = add_node(UOP_CAST, &a, 1, &(CastParams){dtype}, sizeof(CastParams));
     if (!ir)
         return NULL;
-    CastParams* params = cml_malloc(sizeof(CastParams));
-    if (!params)
-        return NULL;
-    params->dtype    = dtype;
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_CAST, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
     struct IRNode* node = cml_ir_get_tail(ir);
     node->output_dtype  = dtype;
-    Tensor* t           = finish_samesize_unary(ir, a);
+    Tensor* t           = finish_node(ir, tensor_shape_copy(a->shape, a->ndim), a->ndim);
     if (!t)
         return NULL;
     t->dtype = dtype;
@@ -3553,18 +2838,12 @@ Tensor* uop_tile(Tensor* a, int* repeats, int num_dims) {
         return NULL;
     }
 
-    struct IRNode* node = cml_ir_get_tail(ir);
-    int* out_shape      = cml_malloc((size_t)num_dims * sizeof(int));
+    int* out_shape = cml_malloc((size_t)num_dims * sizeof(int));
     if (!out_shape)
         return NULL;
     for (int i = 0; i < num_dims; i++)
         out_shape[i] = a->shape[i] * repeats[i];
-    cml_ir_set_output_shape(node, out_shape, num_dims);
-    if (a->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-    return tensor_from_ir_node(node, ir);
+    return finish_node(ir, out_shape, num_dims);
 }
 
 /**
@@ -3582,27 +2861,16 @@ Tensor* uop_repeat_interleave(Tensor* a, int repeats, int dim) {
     if (dim < 0 || dim >= a->ndim)
         return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    RepeatInterleaveParams params = {repeats, dim};
+    CMLGraph_t ir                 = add_node(UOP_REPEAT_INTERLEAVE, &a, 1, &params, sizeof(params));
     if (!ir)
         return NULL;
-
-    RepeatInterleaveParams* params = cml_malloc(sizeof(RepeatInterleaveParams));
-    if (!params)
-        return NULL;
-    params->repeats = repeats;
-    params->dim     = dim;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_REPEAT_INTERLEAVE, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
 
     int* out_shape = tensor_shape_copy(a->shape, a->ndim);
     if (!out_shape)
         return NULL;
     out_shape[dim] *= repeats;
-    return finish_reshaped_unary(ir, a, out_shape, a->ndim);
+    return finish_node(ir, out_shape, a->ndim);
 }
 
 /**
@@ -3614,22 +2882,7 @@ Tensor* uop_trace(Tensor* a) {
     if (!a || a->ndim != 2)
         return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_TRACE, inputs, 1, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    int out_shape[]     = {1};
-    cml_ir_set_output_shape(node, tensor_shape_copy(out_shape, 1), 1);
-    if (a->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-    return tensor_from_ir_node(node, ir);
+    return build_node(UOP_TRACE, &a, 1, NULL, 0, (int[]){1}, 1);
 }
 
 /**
@@ -3680,18 +2933,12 @@ Tensor* uop_shrink(Tensor* a, int* starts, int* ends, int num_dims) {
         return NULL;
     }
 
-    struct IRNode* node = cml_ir_get_tail(ir);
-    int* out_shape      = cml_malloc((size_t)num_dims * sizeof(int));
+    int* out_shape = cml_malloc((size_t)num_dims * sizeof(int));
     if (!out_shape)
         return NULL;
     for (int i = 0; i < num_dims; i++)
         out_shape[i] = ends[i] - starts[i];
-    cml_ir_set_output_shape(node, out_shape, num_dims);
-    if (a->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-    return tensor_from_ir_node(node, ir);
+    return finish_node(ir, out_shape, num_dims);
 }
 
 /**
@@ -3700,26 +2947,7 @@ Tensor* uop_shrink(Tensor* a, int* starts, int* ends, int num_dims) {
  * @param dim (int)
  * @return (Tensor*)
  */
-Tensor* uop_logcumsumexp(Tensor* a, int dim) {
-    if (!a || (dim = resolve_axis(dim, a->ndim)) < 0)
-        return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    CumsumParams* params = cml_malloc(sizeof(CumsumParams));
-    if (!params)
-        return NULL;
-    params->dim = dim < 0 ? a->ndim + dim : dim;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_LOGCUMSUMEXP, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return finish_samesize_unary(ir, a);
-}
+Tensor* uop_logcumsumexp(Tensor* a, int dim) { return uop_cumulative(a, dim, UOP_LOGCUMSUMEXP); }
 
 /**
  * ReLU6 activation, i.e. clamp(x, 0, 6).
@@ -3777,23 +3005,8 @@ Tensor* uop_hard_tanh(Tensor* x) {
 Tensor* uop_celu(Tensor* x, float alpha) {
     if (!x)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    ClampParams* params = cml_malloc(sizeof(ClampParams));
-    if (!params)
-        return NULL;
-    params->min_val = alpha;
-    params->max_val = 0.0f;
-
-    Tensor* inputs[] = {x};
-    if (cml_ir_add_uop(ir, UOP_CELU, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return finish_samesize_unary(ir, x);
+    ClampParams params = {alpha, 0.0f};
+    return build_samesize(x, UOP_CELU, &params, sizeof(params));
 }
 
 /**
@@ -3857,35 +3070,22 @@ Tensor* uop_unfold(Tensor* a, int kernel_size, int stride) {
                          __func__);
         return NULL;
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    UnfoldParams params = {kernel_size, stride > 0 ? stride : 1};
+    CMLGraph_t ir       = add_node(UOP_UNFOLD, &a, 1, &params, sizeof(params));
     if (!ir)
         return NULL;
 
-    UnfoldParams* params = cml_malloc(sizeof(UnfoldParams));
-    if (!params)
-        return NULL;
-    params->kernel_size = kernel_size;
-    params->stride      = stride > 0 ? stride : 1;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_UNFOLD, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-
-    int out_ndim = a->ndim + 1;
-    cml_ir_set_output_shape(node, cml_malloc((size_t)out_ndim * sizeof(int)), out_ndim);
-    if (!node->output_shape)
+    int out_ndim   = a->ndim + 1;
+    int* out_shape = cml_malloc((size_t)out_ndim * sizeof(int));
+    if (!out_shape)
         return NULL;
     for (int i = 0; i < a->ndim - 1; i++) {
-        node->output_shape[i] = a->shape[i];
+        out_shape[i] = a->shape[i];
     }
-    node->output_shape[out_ndim - 2] = num_windows;
-    node->output_shape[out_ndim - 1] = kernel_size;
+    out_shape[out_ndim - 2] = num_windows;
+    out_shape[out_ndim - 1] = kernel_size;
 
-    return tensor_from_ir_node(node, ir);
+    return finish_node(ir, out_shape, out_ndim);
 }
 
 /**
@@ -3909,37 +3109,15 @@ Tensor* uop_fold(Tensor* a, int kernel_size, int stride, int output_len) {
             return NULL;
         }
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    FoldParams params = {kernel_size, stride > 0 ? stride : 1, output_len};
+    CMLGraph_t ir     = add_node(UOP_FOLD, &a, 1, &params, sizeof(params));
     if (!ir)
         return NULL;
-
-    FoldParams* params = cml_malloc(sizeof(FoldParams));
-    if (!params)
+    int* out_shape = tensor_shape_copy(a->shape, a->ndim - 1);
+    if (!out_shape)
         return NULL;
-    params->kernel_size = kernel_size;
-    params->stride      = stride > 0 ? stride : 1;
-    params->output_len  = output_len;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_FOLD, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-    struct IRNode* node = cml_ir_get_tail(ir);
-
-    int out_ndim = a->ndim - 1;
-    cml_ir_set_output_shape(node, cml_malloc((size_t)out_ndim * sizeof(int)), out_ndim);
-    if (!node->output_shape)
-        return NULL;
-    for (int i = 0; i < a->ndim - 2; i++)
-        node->output_shape[i] = a->shape[i];
-    node->output_shape[out_ndim - 1] = output_len;
-    if (a->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    out_shape[a->ndim - 2] = output_len;
+    return finish_node(ir, out_shape, a->ndim - 1);
 }
 
 /**
@@ -3953,36 +3131,19 @@ Tensor* uop_fold(Tensor* a, int kernel_size, int stride, int output_len) {
 Tensor* uop_scatter_add(Tensor* index, Tensor* src, int dim, int dim_size) {
     if (!index || !src)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
     int d = dim < 0 ? src->ndim + dim : dim;
     if (d < 0 || d >= src->ndim)
         return NULL;
 
-    ScatterAddParams* params = cml_malloc(sizeof(ScatterAddParams));
-    if (!params)
+    ScatterAddParams params = {d, dim_size};
+    CMLGraph_t ir = add_node(UOP_SCATTER_ADD, (Tensor*[]){index, src}, 2, &params, sizeof(params));
+    if (!ir)
         return NULL;
-    params->dim      = d;
-    params->dim_size = dim_size;
-
-    Tensor* inputs[] = {index, src};
-    if (cml_ir_add_uop(ir, UOP_SCATTER_ADD, inputs, 2, params) != 0) {
-        cml_free(params);
+    int* out_shape = tensor_shape_copy(src->shape, src->ndim);
+    if (!out_shape)
         return NULL;
-    }
-    struct IRNode* node = cml_ir_get_tail(ir);
-
-    cml_ir_set_output_shape(node, tensor_shape_copy(src->shape, src->ndim), src->ndim);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[d] = dim_size;
-    if (src->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[1] = true;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    out_shape[d] = dim_size;
+    return finish_node(ir, out_shape, src->ndim);
 }
 
 /**
@@ -4007,41 +3168,14 @@ static inline int im2col_out_dim(int in, int k, int s, int p, int d) {
 Tensor* uop_im2col(Tensor* x, Im2colParams* params) {
     if (!x || x->ndim != 4 || !params)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Im2colParams* p = cml_malloc(sizeof(Im2colParams));
-    if (!p)
-        return NULL;
-    *p = *params;
-
-    int N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
-    int OH = im2col_out_dim(H, p->kh, p->sh, p->ph, p->dh);
-    int OW = im2col_out_dim(W, p->kw, p->sw, p->pw, p->dw);
+    int OH = im2col_out_dim(x->shape[2], params->kh, params->sh, params->ph, params->dh);
+    int OW = im2col_out_dim(x->shape[3], params->kw, params->sw, params->pw, params->dw);
     if (OH <= 0 || OW <= 0) {
         LOG_ERROR("uop_im2col: invalid output extent OH=%d OW=%d", OH, OW);
-        cml_free(p);
         return NULL;
     }
-
-    Tensor* inputs[] = {x};
-    if (cml_ir_add_uop(ir, UOP_IM2COL, inputs, 1, p) != 0) {
-        cml_free(p);
-        return NULL;
-    }
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(2 * sizeof(int)), 2);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = N * OH * OW;
-    node->output_shape[1] = C * p->kh * p->kw;
-    if (x->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    int out_shape[] = {x->shape[0] * OH * OW, x->shape[1] * params->kh * params->kw};
+    return build_node(UOP_IM2COL, &x, 1, params, sizeof(*params), out_shape, 2);
 }
 
 /**
@@ -4053,43 +3187,14 @@ Tensor* uop_im2col(Tensor* x, Im2colParams* params) {
 Tensor* uop_col2im(Tensor* g, Col2imParams* params) {
     if (!g || g->ndim != 2 || !params)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Col2imParams* p = cml_malloc(sizeof(Col2imParams));
-    if (!p)
-        return NULL;
-    *p = *params;
-
-    int OH = im2col_out_dim(p->H, p->kh, p->sh, p->ph, p->dh);
-    int OW = im2col_out_dim(p->W, p->kw, p->sw, p->pw, p->dw);
+    int OH = im2col_out_dim(params->H, params->kh, params->sh, params->ph, params->dh);
+    int OW = im2col_out_dim(params->W, params->kw, params->sw, params->pw, params->dw);
     if (OH <= 0 || OW <= 0 || (g->shape[0] % (OH * OW)) != 0) {
         LOG_ERROR("uop_col2im: rows %d not divisible by OH*OW=%d", g->shape[0], OH * OW);
-        cml_free(p);
         return NULL;
     }
-    int N = g->shape[0] / (OH * OW);
-
-    Tensor* inputs[] = {g};
-    if (cml_ir_add_uop(ir, UOP_COL2IM, inputs, 1, p) != 0) {
-        cml_free(p);
-        return NULL;
-    }
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(4 * sizeof(int)), 4);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = N;
-    node->output_shape[1] = p->C;
-    node->output_shape[2] = p->H;
-    node->output_shape[3] = p->W;
-    if (g->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    int out_shape[] = {g->shape[0] / (OH * OW), params->C, params->H, params->W};
+    return build_node(UOP_COL2IM, &g, 1, params, sizeof(*params), out_shape, 4);
 }
 
 /**
@@ -4132,23 +3237,8 @@ Tensor* uop_elu(Tensor* x, float alpha) {
     x = as_float(x);
     if (!x)
         return NULL;
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    ClampParams* params = cml_malloc(sizeof(ClampParams));
-    if (!params)
-        return NULL;
-    params->min_val = alpha;
-    params->max_val = 0.0f;
-
-    Tensor* inputs[] = {x};
-    if (cml_ir_add_uop(ir, UOP_ELU, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    return finish_samesize_unary(ir, x);
+    ClampParams params = {alpha, 0.0f};
+    return build_samesize(x, UOP_ELU, &params, sizeof(params));
 }
 
 /**
@@ -4186,21 +3276,8 @@ Tensor* uop_masked_select(Tensor* a, Tensor* mask) {
     if (!a || !mask)
         return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-
-    Tensor* inputs[] = {a, mask};
-    if (cml_ir_add_uop(ir, UOP_MASKED_SELECT, inputs, 2, NULL) != 0)
-        return NULL;
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-
-    cml_ir_set_output_shape(node, cml_malloc(sizeof(int)), 1);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = (int)a->numel;
-    return tensor_from_ir_node(node, ir);
+    int numel = (int)a->numel;
+    return build_node(UOP_MASKED_SELECT, (Tensor*[]){a, mask}, 2, NULL, 0, &numel, 1);
 }
 
 /**
@@ -4358,35 +3435,10 @@ Tensor* uop_diagonal(Tensor* a, int offset, int dim1, int dim2) {
     if (dim1 < 0 || dim1 >= a->ndim || dim2 < 0 || dim2 >= a->ndim || dim1 == dim2)
         return NULL;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
+    DiagParams params = {offset, dim1, dim2};
+    CMLGraph_t ir     = add_node(UOP_DIAGONAL, &a, 1, &params, sizeof(params));
     if (!ir)
         return NULL;
-
-    DiagParams* params = cml_malloc(sizeof(DiagParams));
-    if (!params)
-        return NULL;
-    params->offset = offset;
-    params->dim1   = dim1;
-    params->dim2   = dim2;
-
-    Tensor* inputs[] = {a};
-    if (cml_ir_add_uop(ir, UOP_DIAGONAL, inputs, 1, params) != 0) {
-        cml_free(params);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-
-    int rows = a->shape[dim1];
-    int cols = a->shape[dim2];
-    int diag_size;
-    if (offset >= 0) {
-        diag_size = rows < (cols - offset) ? rows : (cols - offset);
-    } else {
-        diag_size = (rows + offset) < cols ? (rows + offset) : cols;
-    }
-    if (diag_size < 0)
-        diag_size = 0;
 
     int out_ndim   = a->ndim - 1;
     int* out_shape = cml_malloc((size_t)out_ndim * sizeof(int));
@@ -4397,9 +3449,8 @@ Tensor* uop_diagonal(Tensor* a, int offset, int dim1, int dim2) {
         if (d != dim1 && d != dim2)
             out_shape[oi++] = a->shape[d];
     }
-    out_shape[oi] = diag_size;
-    cml_ir_set_output_shape(node, out_shape, out_ndim);
-    return tensor_from_ir_node(node, ir);
+    out_shape[oi] = diagonal_length(a->shape[dim1], a->shape[dim2], offset);
+    return finish_node(ir, out_shape, out_ndim);
 }
 
 /**
@@ -4455,41 +3506,15 @@ Tensor* uop_sdpa(Tensor* q, Tensor* k, Tensor* v, Tensor* mask, Tensor* bias, fl
                 uop_where(&(WhereParams){mask, uop_fill(score->shape, score->ndim, -1e9f), score});
         return score ? uop_matmul(uop_softmax_lastdim(score), v) : NULL;
     }
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir)
-        return NULL;
-    SDPAUOpParams* p = cml_malloc(sizeof(SDPAUOpParams));
-    if (!p)
-        return NULL;
-    p->scale    = scale;
-    p->has_mask = mask != NULL;
-    p->has_bias = bias != NULL;
-
-    Tensor* inputs[5] = {q, k, v, NULL, NULL};
-    int ni            = 3;
+    SDPAUOpParams params = {.scale = scale, .has_mask = mask != NULL, .has_bias = bias != NULL};
+    Tensor* inputs[5]    = {q, k, v, NULL, NULL};
+    int ni               = 3;
     if (mask)
         inputs[ni++] = mask;
     if (bias)
         inputs[ni++] = bias;
-    if (cml_ir_add_uop(ir, UOP_SDPA, inputs, ni, p) != 0) {
-        cml_free(p);
-        return NULL;
-    }
-    struct IRNode* node = cml_ir_get_tail(ir);
-    cml_ir_set_output_shape(node, cml_malloc(4 * sizeof(int)), 4);
-    if (!node->output_shape)
-        return NULL;
-    node->output_shape[0] = q->shape[0];
-    node->output_shape[1] = q->shape[1];
-    node->output_shape[2] = q->shape[2];
-    node->output_shape[3] = v->shape[3];
-    if (q->requires_grad || k->requires_grad || v->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = q->requires_grad;
-        node->needs_input_grad[1] = k->requires_grad;
-        node->needs_input_grad[2] = v->requires_grad;
-    }
-    return tensor_from_ir_node(node, ir);
+    int out_shape[] = {q->shape[0], q->shape[1], q->shape[2], v->shape[3]};
+    return build_node(UOP_SDPA, inputs, ni, &params, sizeof(params), out_shape, 4);
 }
 
 /**

@@ -191,6 +191,28 @@ Tensor* uop_adaptive_pool_nd(Tensor* x, int nspatial, const int* out_size, bool 
 }
 
 /**
+ * Build a node that takes over heap-allocated flat `params`, which are freed on failure.
+ * @param type (UOpType)
+ * @param inputs (Tensor**)
+ * @param num_inputs (int)
+ * @param params (void*)
+ * @param shape (int*)
+ * @param ndim (int)
+ * @return (Tensor*)
+ */
+static Tensor* build_owned_node(UOpType type, Tensor** inputs, int num_inputs, void* params,
+                                int* shape, int ndim) {
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    if (!ir || cml_ir_add_uop(ir, type, inputs, num_inputs, params) != 0) {
+        cml_free(params);
+        return NULL;
+    }
+    struct IRNode* node = cml_ir_get_tail(ir);
+    cml_ir_set_output_shape(node, tensor_shape_copy(shape, ndim), ndim);
+    return tensor_from_ir_node(node, ir);
+}
+
+/**
  * Build a lazy max or average pooling node over a 4-D [N,C,H,W] input.
  * @param input (Tensor*)
  * @param params (Pool2DParams*)
@@ -252,30 +274,8 @@ static Tensor* uop_pool2d(Tensor* input, Pool2DParams* params, UOpType type) {
     params_copy->dilation[1] = dilation_w;
     params_copy->ceil_mode   = params->ceil_mode && partial;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir) {
-        cml_free(params_copy);
-        return NULL;
-    }
-
-    Tensor* inputs[] = {input};
-    if (cml_ir_add_uop(ir, type, inputs, 1, params_copy) != 0) {
-        cml_free(params_copy);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
-    if (!node)
-        return NULL;
-
     int output_shape[4] = {input->shape[0], input->shape[1], out_height, out_width};
-    cml_ir_set_output_shape(node, tensor_shape_copy(output_shape, 4), 4);
-    if (input->requires_grad) {
-        node->requires_grad       = true;
-        node->needs_input_grad[0] = true;
-    }
-
-    return tensor_from_ir_node(node, ir);
+    return build_owned_node(type, &input, 1, params_copy, output_shape, 4);
 }
 
 /**
@@ -428,23 +428,9 @@ static Tensor* uop_conv3d_like(Tensor* input, Tensor* weight, Tensor* bias,
         params_copy->dilation[0] = params_copy->dilation[1] = params_copy->dilation[2] = 1;
     }
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir) {
-        cml_free(params_copy);
-        return NULL;
-    }
-
-    Tensor* inputs[3] = {input, weight, bias};
-    int num_inputs    = bias ? 3 : 2;
-    if (cml_ir_add_uop(ir, UOP_CONV3D, inputs, num_inputs, params_copy) != 0) {
-        cml_free(params_copy);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
     int output_shape[5] = {batch, out_channels, out_depth, out_height, out_width};
-    cml_ir_set_output_shape(node, tensor_shape_copy(output_shape, 5), 5);
-    return tensor_from_ir_node(node, ir);
+    return build_owned_node(UOP_CONV3D, (Tensor*[]){input, weight, bias}, bias ? 3 : 2, params_copy,
+                            output_shape, 5);
 }
 
 /**
@@ -505,22 +491,9 @@ static Tensor* uop_conv_transpose2d_like(Tensor* input, Tensor* weight, Tensor* 
     params_copy->kernel_size[0] = kernel_h;
     params_copy->kernel_size[1] = kernel_w;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir) {
-        cml_free(params_copy);
-        return NULL;
-    }
-    Tensor* inputs[3] = {input, weight, bias};
-    int num_inputs    = bias ? 3 : 2;
-    if (cml_ir_add_uop(ir, UOP_CONV_TRANSPOSE2D, inputs, num_inputs, params_copy) != 0) {
-        cml_free(params_copy);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
     int output_shape[4] = {batch, out_channels, out_height, out_width};
-    cml_ir_set_output_shape(node, tensor_shape_copy(output_shape, 4), 4);
-    return tensor_from_ir_node(node, ir);
+    return build_owned_node(UOP_CONV_TRANSPOSE2D, (Tensor*[]){input, weight, bias}, bias ? 3 : 2,
+                            params_copy, output_shape, 4);
 }
 
 /**
@@ -586,22 +559,9 @@ static Tensor* uop_conv_transpose3d_like(Tensor* input, Tensor* weight, Tensor* 
     params_copy->kernel_size[1] = kernel_h;
     params_copy->kernel_size[2] = kernel_w;
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    if (!ir) {
-        cml_free(params_copy);
-        return NULL;
-    }
-    Tensor* inputs[3] = {input, weight, bias};
-    int num_inputs    = bias ? 3 : 2;
-    if (cml_ir_add_uop(ir, UOP_CONV_TRANSPOSE3D, inputs, num_inputs, params_copy) != 0) {
-        cml_free(params_copy);
-        return NULL;
-    }
-
-    struct IRNode* node = cml_ir_get_tail(ir);
     int output_shape[5] = {batch, out_channels, out_depth, out_height, out_width};
-    cml_ir_set_output_shape(node, tensor_shape_copy(output_shape, 5), 5);
-    return tensor_from_ir_node(node, ir);
+    return build_owned_node(UOP_CONV_TRANSPOSE3D, (Tensor*[]){input, weight, bias}, bias ? 3 : 2,
+                            params_copy, output_shape, 5);
 }
 
 /**

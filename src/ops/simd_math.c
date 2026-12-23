@@ -186,83 +186,40 @@ static inline float max_nan_f32(float x, float y) {
     return ((x != x) || (y != y)) ? (x + y) : ((x > y) ? x : y);
 }
 
-/**
- * Add float arrays with out[i] = a[i % a_n] + b[i % b_n].
- * @param a (const float*)
- * @param a_n (size_t)
- * @param b (const float*)
- * @param b_n (size_t)
- * @param out (float*)
- * @param out_n (size_t)
- * @return (void)
- */
-void simd_add_broadcast_f32(const float* a, size_t a_n, const float* b, size_t b_n, float* out,
-                            size_t out_n) {
-    if (!a || !b || !out || out_n == 0 || a_n == 0 || b_n == 0)
-        return;
-    if (a_n == 1) {
-        simd_add_scalar_f32(b, a[0], out, out_n);
-        return;
+#define DEFINE_BROADCAST_F32(name, op)                                                             \
+    void simd_##name##_broadcast_f32(const float* a, size_t a_n, const float* b, size_t b_n,       \
+                                     float* out, size_t out_n) {                                   \
+        if (!a || !b || !out || out_n == 0 || a_n == 0 || b_n == 0)                                \
+            return;                                                                                \
+        if (a_n == 1) {                                                                            \
+            simd_##name##_scalar_f32(b, a[0], out, out_n);                                         \
+            return;                                                                                \
+        }                                                                                          \
+        if (b_n == 1) {                                                                            \
+            simd_##name##_scalar_f32(a, b[0], out, out_n);                                         \
+            return;                                                                                \
+        }                                                                                          \
+        if (a_n == b_n && a_n == out_n) {                                                          \
+            simd_##name##_f32(a, b, out, out_n);                                                   \
+            return;                                                                                \
+        }                                                                                          \
+        if (a_n == out_n && out_n % b_n == 0) {                                                    \
+            size_t repeats = out_n / b_n;                                                          \
+            for (size_t r = 0; r < repeats; r++)                                                   \
+                simd_##name##_f32(&a[r * b_n], b, &out[r * b_n], b_n);                             \
+            return;                                                                                \
+        }                                                                                          \
+        for (size_t i = 0; i < out_n; i++) {                                                       \
+            size_t ai = (a_n == 1) ? 0 : i % a_n;                                                  \
+            size_t bi = (b_n == 1) ? 0 : i % b_n;                                                  \
+            out[i]    = a[ai] op b[bi];                                                            \
+        }                                                                                          \
     }
-    if (b_n == 1) {
-        simd_add_scalar_f32(a, b[0], out, out_n);
-        return;
-    }
-    if (a_n == b_n && a_n == out_n) {
-        simd_add_f32(a, b, out, out_n);
-        return;
-    }
-    if (a_n == out_n && out_n % b_n == 0) {
-        size_t repeats = out_n / b_n;
-        for (size_t r = 0; r < repeats; r++)
-            simd_add_f32(&a[r * b_n], b, &out[r * b_n], b_n);
-        return;
-    }
-    for (size_t i = 0; i < out_n; i++) {
-        size_t ai = (a_n == 1) ? 0 : i % a_n;
-        size_t bi = (b_n == 1) ? 0 : i % b_n;
-        out[i]    = a[ai] + b[bi];
-    }
-}
 
-/**
- * Broadcasting multiply with the same fast paths as simd_add_broadcast_f32.
- * @param a (const float*)
- * @param a_n (size_t)
- * @param b (const float*)
- * @param b_n (size_t)
- * @param out (float*)
- * @param out_n (size_t)
- * @return (void)
- */
-void simd_mul_broadcast_f32(const float* a, size_t a_n, const float* b, size_t b_n, float* out,
-                            size_t out_n) {
-    if (!a || !b || !out || out_n == 0 || a_n == 0 || b_n == 0)
-        return;
-    if (a_n == 1) {
-        simd_mul_scalar_f32(b, a[0], out, out_n);
-        return;
-    }
-    if (b_n == 1) {
-        simd_mul_scalar_f32(a, b[0], out, out_n);
-        return;
-    }
-    if (a_n == b_n && a_n == out_n) {
-        simd_mul_f32(a, b, out, out_n);
-        return;
-    }
-    if (a_n == out_n && out_n % b_n == 0) {
-        size_t repeats = out_n / b_n;
-        for (size_t r = 0; r < repeats; r++)
-            simd_mul_f32(&a[r * b_n], b, &out[r * b_n], b_n);
-        return;
-    }
-    for (size_t i = 0; i < out_n; i++) {
-        size_t ai = (a_n == 1) ? 0 : i % a_n;
-        size_t bi = (b_n == 1) ? 0 : i % b_n;
-        out[i]    = a[ai] * b[bi];
-    }
-}
+DEFINE_BROADCAST_F32(add, +)
+DEFINE_BROADCAST_F32(mul, *)
+
+#undef DEFINE_BROADCAST_F32
 
 /**
  * Broadcasting element-wise maximum with scalar/equal-length/tiled fast paths.
