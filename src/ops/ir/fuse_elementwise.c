@@ -77,6 +77,18 @@ static int find_idx(struct IRNode** nodes, int n, struct IRNode* p) {
 }
 
 /**
+ * Index in the array of the node producing input `k` of `nd`, or -1 if absent.
+ * @param nodes (struct IRNode**)
+ * @param n (int)
+ * @param nd (const struct IRNode*)
+ * @param k (int)
+ * @return (int)
+ */
+static int input_idx(struct IRNode** nodes, int n, const struct IRNode* nd, int k) {
+    return nd->inputs[k] ? find_idx(nodes, n, nd->inputs[k]->ir_node) : -1;
+}
+
+/**
  * The fused executor is float32-only. Only fuse nodes whose output tensor is f32.
  * @param n (struct IRNode*)
  * @return (int)
@@ -236,6 +248,44 @@ static int fe_build_movement_map(Tensor* in, int64_t onumel, Tensor** base_out, 
     return 1;
 }
 
+/**
+ * Free a fused program and its step arrays.
+ * @param p (FusedElementwiseParams*)
+ * @return (void)
+ */
+static void fe_program_free(FusedElementwiseParams* p) {
+    if (!p)
+        return;
+    cml_free(p->op);
+    cml_free(p->a);
+    cml_free(p->b);
+    cml_free(p->c);
+    cml_free(p->konst);
+    cml_free(p);
+}
+
+/**
+ * Allocate a fused program with room for the given number of steps.
+ * @param num_steps (int)
+ * @return (FusedElementwiseParams*)
+ */
+static FusedElementwiseParams* fe_program_new(int num_steps) {
+    FusedElementwiseParams* p = cml_calloc(1, sizeof(FusedElementwiseParams));
+    if (!p)
+        return NULL;
+    p->num_steps = num_steps;
+    p->op        = cml_malloc((size_t)num_steps * sizeof(UOpType));
+    p->a         = cml_malloc((size_t)num_steps * sizeof(int));
+    p->b         = cml_malloc((size_t)num_steps * sizeof(int));
+    p->c         = cml_malloc((size_t)num_steps * sizeof(int));
+    p->konst     = cml_malloc((size_t)num_steps * sizeof(float));
+    if (!p->op || !p->a || !p->b || !p->c || !p->konst) {
+        fe_program_free(p);
+        return NULL;
+    }
+    return p;
+}
+
 typedef struct {
     struct IRNode* node;
     struct IRNode* heir;
@@ -264,8 +314,7 @@ static int fe_doomed_cmp(const void* a, const void* b) {
  */
 static void fe_count_reads(struct IRNode** nodes, int n, int* use, struct IRNode* nd, int delta) {
     for (int k = 0; nd->inputs && k < nd->num_inputs; k++) {
-        Tensor* in = nd->inputs[k];
-        int pid    = in && in->ir_node ? find_idx(nodes, n, (struct IRNode*)in->ir_node) : -1;
+        int pid = input_idx(nodes, n, nd, k);
         if (pid >= 0)
             use[pid] += delta;
     }
@@ -345,13 +394,10 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
     for (int i = 0; i < n; i++) {
         struct IRNode* nd = nodes[i];
         for (int k = 0; k < nd->num_inputs && nd->inputs; k++) {
-            Tensor* in = nd->inputs[k];
-            if (in && in->ir_node) {
-                int pid = find_idx(nodes, n, (struct IRNode*)in->ir_node);
-                if (pid >= 0) {
-                    use[pid]++;
-                    feeds_reduce[pid] |= is_slab_reduce(nd->type);
-                }
+            int pid = input_idx(nodes, n, nd, k);
+            if (pid >= 0) {
+                use[pid]++;
+                feeds_reduce[pid] |= is_slab_reduce(nd->type);
             }
         }
     }
@@ -388,15 +434,10 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
         for (int qi = 0; qi < m; qi++) {
             struct IRNode* cur = members[qi];
             for (int k = 0; k < cur->num_inputs && cur->inputs; k++) {
-                Tensor* in = cur->inputs[k];
-                if (!in || !in->ir_node)
+                int pid = input_idx(nodes, n, cur, k);
+                if (pid < 0 || consumed[pid])
                     continue;
-                struct IRNode* prod = (struct IRNode*)in->ir_node;
-                int pid             = find_idx(nodes, n, prod);
-                if (pid < 0)
-                    continue;
-                if (consumed[pid])
-                    continue;
+                struct IRNode* prod = nodes[pid];
                 if (!cml_fuse_elementwise_supported(prod->type))
                     continue;
                 if (!node_is_f32(prod))
@@ -429,30 +470,20 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
 
         Tensor* ext[32];
         struct IRNode* ext_src[32];
-        int num_ext  = 0;
-        UOpType* ops = cml_malloc((size_t)m * sizeof(UOpType));
-        int* aa      = cml_malloc((size_t)m * sizeof(int));
-        int* bb      = cml_malloc((size_t)m * sizeof(int));
-        int* cc      = cml_malloc((size_t)m * sizeof(int));
-        float* kk    = cml_malloc((size_t)m * sizeof(float));
-        if (!ops || !aa || !bb || !cc || !kk) {
-            cml_free(ops);
-            cml_free(aa);
-            cml_free(bb);
-            cml_free(cc);
-            cml_free(kk);
+        int num_ext                = 0;
+        FusedElementwiseParams* fp = fe_program_new(m);
+        if (!fp)
             continue;
-        }
 
         int ok = 1;
         for (int s = 0; s < m; s++) {
             struct IRNode* nd = members[s];
-            ops[s]            = nd->type;
-            kk[s]             = 0.0f;
+            fp->op[s]         = nd->type;
+            fp->konst[s]      = 0.0f;
             int ref[3]        = {FUSED_UNUSED_REF, FUSED_UNUSED_REF, FUSED_UNUSED_REF};
             if (nd->type == UOP_FILL) {
                 FillParams* f = (FillParams*)nd->params;
-                kk[s]         = f ? f->value : 0.0f;
+                fp->konst[s]  = f ? f->value : 0.0f;
             } else {
                 for (int k = 0; k < nd->num_inputs && k < 3; k++) {
                     Tensor* in   = nd->inputs[k];
@@ -499,45 +530,18 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
             }
             if (!ok)
                 break;
-            aa[s] = ref[0];
-            bb[s] = ref[1];
-            cc[s] = ref[2];
+            fp->a[s] = ref[0];
+            fp->b[s] = ref[1];
+            fp->c[s] = ref[2];
         }
         if (!ok) {
-            cml_free(ops);
-            cml_free(aa);
-            cml_free(bb);
-            cml_free(cc);
-            cml_free(kk);
+            fe_program_free(fp);
             continue;
         }
-
-        FusedElementwiseParams* fp = cml_malloc(sizeof(FusedElementwiseParams));
-        if (!fp) {
-            cml_free(ops);
-            cml_free(aa);
-            cml_free(bb);
-            cml_free(cc);
-            cml_free(kk);
-            continue;
-        }
-        fp->num_steps = m;
-        fp->op        = ops;
-        fp->a         = aa;
-        fp->b         = bb;
-        fp->c         = cc;
-        fp->konst     = kk;
-        fp->num_in    = 0;
-        fp->in_map    = NULL;
 
         struct IRNode* fnode = cml_calloc(1, sizeof(struct IRNode));
         if (!fnode) {
-            cml_free(fp);
-            cml_free(ops);
-            cml_free(aa);
-            cml_free(bb);
-            cml_free(cc);
-            cml_free(kk);
+            fe_program_free(fp);
             continue;
         }
         fnode->type        = UOP_FUSED_ELEMENTWISE;
@@ -558,12 +562,7 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
             cml_free(fnode->build_stack);
             cml_free(fnode->scope);
             cml_free(fnode);
-            cml_free(fp);
-            cml_free(ops);
-            cml_free(aa);
-            cml_free(bb);
-            cml_free(cc);
-            cml_free(kk);
+            fe_program_free(fp);
             continue;
         }
         for (int e = 0; e < num_ext; e++) {
@@ -751,25 +750,10 @@ static bool fold_matmul_epilogue(CMLGraph_t ir, struct IRNode* M, struct IRNode*
 
     int ns                     = sf->num_steps;
     int num_epi                = F->num_inputs - 1;
-    FusedElementwiseParams* ep = cml_calloc(1, sizeof(FusedElementwiseParams));
+    FusedElementwiseParams* ep = fe_program_new(ns);
     Tensor** newin             = cml_malloc((size_t)(2 + num_epi) * sizeof(Tensor*));
-    if (ep) {
-        ep->num_steps = ns;
-        ep->op        = cml_malloc((size_t)ns * sizeof(UOpType));
-        ep->a         = cml_malloc((size_t)ns * sizeof(int));
-        ep->b         = cml_malloc((size_t)ns * sizeof(int));
-        ep->c         = cml_malloc((size_t)ns * sizeof(int));
-        ep->konst     = cml_malloc((size_t)ns * sizeof(float));
-    }
-    if (!ep || !newin || !ep->op || !ep->a || !ep->b || !ep->c || !ep->konst) {
-        if (ep) {
-            cml_free(ep->op);
-            cml_free(ep->a);
-            cml_free(ep->b);
-            cml_free(ep->c);
-            cml_free(ep->konst);
-        }
-        cml_free(ep);
+    if (!ep || !newin) {
+        fe_program_free(ep);
         cml_free(newin);
         return false;
     }
@@ -941,13 +925,10 @@ static int fuse_into_consumer_once(CMLGraph_t ir) {
     for (int i = 0; i < n; i++) {
         struct IRNode* nd = nodes[i];
         for (int k = 0; k < nd->num_inputs && nd->inputs; k++) {
-            Tensor* in = nd->inputs[k];
-            if (in && in->ir_node) {
-                int pid = find_idx(nodes, n, (struct IRNode*)in->ir_node);
-                if (pid >= 0 && use[pid]++ == 0) {
-                    cons[pid]   = i;
-                    cons_k[pid] = k;
-                }
+            int pid = input_idx(nodes, n, nd, k);
+            if (pid >= 0 && use[pid]++ == 0) {
+                cons[pid]   = i;
+                cons_k[pid] = k;
             }
         }
     }

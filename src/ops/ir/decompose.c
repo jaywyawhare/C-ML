@@ -32,13 +32,6 @@ static _Thread_local RetiredNode* g_retired = NULL;
 static _Thread_local int g_retired_n        = 0;
 static _Thread_local int g_retired_cap      = 0;
 
-static struct IRNode* create_primitive_node(CMLGraph_t ir, UOpType type, Tensor** inputs,
-                                            int num_inputs, void* params, int* out_shape,
-                                            int out_ndim);
-static struct IRNode* insert_fill_node(CMLGraph_t ir, int* shape, int ndim, float value);
-static void replace_node_with_chain(CMLGraph_t ir, struct IRNode* original,
-                                    struct IRNode* chain_head, struct IRNode* chain_tail);
-
 /**
  * Create an unlinked IR node of a primitive op with an output tensor of the given shape.
  */
@@ -214,8 +207,8 @@ static void pending_discard(CMLGraph_t ir) {
  * @param dtype DType - output dtype
  * @return struct IRNode* - NULL on failure
  */
-static struct IRNode* insert_fill_node_dt(CMLGraph_t ir, int* shape, int ndim, float value,
-                                          DType dtype) {
+static struct IRNode* insert_fill_node(CMLGraph_t ir, int* shape, int ndim, float value,
+                                       DType dtype) {
     FillParams* params = cml_malloc(sizeof(FillParams));
     if (!params)
         return NULL;
@@ -237,11 +230,6 @@ static struct IRNode* insert_fill_node_dt(CMLGraph_t ir, int* shape, int ndim, f
         params->device      = node->output->device;
     }
     return node;
-}
-
-/** FILL node convenience wrapper defaulting to float32. */
-static struct IRNode* insert_fill_node(CMLGraph_t ir, int* shape, int ndim, float value) {
-    return insert_fill_node_dt(ir, shape, ndim, value, DTYPE_FLOAT32);
 }
 
 /**
@@ -361,46 +349,139 @@ static void replace_node_with_chain(CMLGraph_t ir, struct IRNode* original,
     g_pending_n = 0;
 }
 
+typedef struct {
+    CMLGraph_t ir;
+    struct IRNode* head;
+    struct IRNode* tail;
+    int* shape;
+    int ndim;
+    bool failed;
+} Chain;
+
 /**
- * Append a node to the chain and return the new tail.
+ * Start an empty chain whose nodes default to the shape of @p t.
+ * @param ir (CMLGraph_t)
+ * @param t (const Tensor*)
+ * @return (Chain)
  */
-static struct IRNode* chain_append(struct IRNode** head, struct IRNode** tail,
-                                   struct IRNode* node) {
-    if (!node)
-        return *tail;
-    if (!*head) {
-        *head = node;
-        *tail = node;
-    } else {
-        (*tail)->next = node;
-        *tail         = node;
+static Chain chain_like(CMLGraph_t ir, const Tensor* t) {
+    return (Chain){.ir = ir, .shape = t->shape, .ndim = t->ndim};
+}
+
+/**
+ * Start an empty chain whose nodes default to the output shape of @p node.
+ * @param ir (CMLGraph_t)
+ * @param node (const struct IRNode*)
+ * @return (Chain)
+ */
+static Chain chain_for(CMLGraph_t ir, const struct IRNode* node) {
+    if (node->output)
+        return chain_like(ir, node->output);
+    return (Chain){.ir = ir, .shape = node->output_shape, .ndim = node->output_ndim};
+}
+
+/**
+ * Append a node to the chain; a NULL node marks the chain failed, and nothing is added after that.
+ * @param c (Chain*)
+ * @param node (struct IRNode*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_push(Chain* c, struct IRNode* node) {
+    if (!node) {
+        c->failed = true;
+        return NULL;
     }
-    node->next = NULL;
-    return node;
+    if (c->tail)
+        c->tail->next = node;
+    else
+        c->head = node;
+    c->tail = node;
+    return node->output;
 }
 
-static struct IRNode* chain_emit(CMLGraph_t ir, struct IRNode** head, struct IRNode** tail,
-                                 UOpType type, Tensor** inputs, int num_inputs, void* params,
-                                 int* out_shape, int out_ndim) {
-    struct IRNode* node =
-        create_primitive_node(ir, type, inputs, num_inputs, params, out_shape, out_ndim);
-    if (node)
-        chain_append(head, tail, node);
-    return node;
+/**
+ * Append a primitive op with an explicit output shape.
+ * @param c (Chain*)
+ * @param type (UOpType)
+ * @param inputs (Tensor**)
+ * @param num_inputs (int)
+ * @param params (void*)
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @return (Tensor*)
+ */
+static Tensor* chain_emit(Chain* c, UOpType type, Tensor** inputs, int num_inputs, void* params,
+                          const int* shape, int ndim) {
+    if (c->failed)
+        return NULL;
+    return chain_push(
+        c, create_primitive_node(c->ir, type, inputs, num_inputs, params, (int*)shape, ndim));
 }
 
-static struct IRNode* chain_fill_dt(CMLGraph_t ir, struct IRNode** head, struct IRNode** tail,
-                                    int* shape, int ndim, float value, DType dtype) {
-    struct IRNode* node = insert_fill_node_dt(ir, shape, ndim, value, dtype);
-    if (node)
-        chain_append(head, tail, node);
-    return node;
+/**
+ * Append a unary op of the chain's shape.
+ * @param c (Chain*)
+ * @param type (UOpType)
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_unary(Chain* c, UOpType type, Tensor* x) {
+    return chain_emit(c, type, &x, 1, NULL, c->shape, c->ndim);
+}
+
+/**
+ * Append a binary op of the chain's shape.
+ * @param c (Chain*)
+ * @param type (UOpType)
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_binary(Chain* c, UOpType type, Tensor* a, Tensor* b) {
+    Tensor* in[] = {a, b};
+    return chain_emit(c, type, in, 2, NULL, c->shape, c->ndim);
+}
+
+/**
+ * Append where(cond, a, b) of the chain's shape.
+ * @param c (Chain*)
+ * @param cond (Tensor*)
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_where(Chain* c, Tensor* cond, Tensor* a, Tensor* b) {
+    Tensor* in[] = {cond, a, b};
+    return chain_emit(c, UOP_WHERE, in, 3, NULL, c->shape, c->ndim);
+}
+
+/**
+ * Append a constant of the chain's shape.
+ * @param c (Chain*)
+ * @param value (float)
+ * @param dtype (DType)
+ * @return (Tensor*)
+ */
+static Tensor* chain_fill_dt(Chain* c, float value, DType dtype) {
+    if (c->failed)
+        return NULL;
+    return chain_push(c, insert_fill_node(c->ir, c->shape, c->ndim, value, dtype));
 }
 
 /** chain_fill_dt convenience wrapper defaulting to float32. */
-static struct IRNode* chain_fill(CMLGraph_t ir, struct IRNode** head, struct IRNode** tail,
-                                 int* shape, int ndim, float value) {
-    return chain_fill_dt(ir, head, tail, shape, ndim, value, DTYPE_FLOAT32);
+static Tensor* chain_fill(Chain* c, float value) { return chain_fill_dt(c, value, DTYPE_FLOAT32); }
+
+/**
+ * Replace @p node with the finished chain.
+ * @param c (const Chain*)
+ * @param node (struct IRNode*)
+ * @return (int) 0, or -1 if any node of the chain could not be built
+ */
+static int chain_commit(const Chain* c, struct IRNode* node) {
+    if (c->failed)
+        return -1;
+    replace_node_with_chain(c->ir, node, c->head, c->tail);
+    return 0;
 }
 
 /**
@@ -416,82 +497,52 @@ static DType neg_fill_dtype(DType d) {
 
 /**
  * Append notnan(x) = (x < inf) | (-inf < x), 1 where x is not NaN.
- * @param ir CMLGraph_t
- * @param head struct IRNode** chain head
- * @param tail struct IRNode** chain tail
- * @param x Tensor* operand
- * @return struct IRNode* the mask node, NULL on failure
+ * @param c (Chain*)
+ * @param x (Tensor*)
+ * @return (Tensor*)
  */
-static struct IRNode* chain_notnan(CMLGraph_t ir, struct IRNode** head, struct IRNode** tail,
-                                   Tensor* x) {
-    struct IRNode* inf  = chain_fill(ir, head, tail, x->shape, x->ndim, INFINITY);
-    struct IRNode* ninf = chain_fill(ir, head, tail, x->shape, x->ndim, -INFINITY);
-    if (!inf || !ninf)
-        return NULL;
-    Tensor* a[]        = {x, inf->output};
-    Tensor* b[]        = {ninf->output, x};
-    struct IRNode* lt1 = chain_emit(ir, head, tail, UOP_CMPLT, a, 2, NULL, x->shape, x->ndim);
-    struct IRNode* lt2 = chain_emit(ir, head, tail, UOP_CMPLT, b, 2, NULL, x->shape, x->ndim);
-    if (!lt1 || !lt2)
-        return NULL;
-    Tensor* m[] = {lt1->output, lt2->output};
-    return chain_emit(ir, head, tail, UOP_MAX, m, 2, NULL, x->shape, x->ndim);
+static Tensor* chain_notnan(Chain* c, Tensor* x) {
+    int *shape = c->shape, ndim = c->ndim;
+    c->shape      = x->shape;
+    c->ndim       = x->ndim;
+    Tensor* inf   = chain_fill(c, INFINITY);
+    Tensor* ninf  = chain_fill(c, -INFINITY);
+    Tensor* below = chain_binary(c, UOP_CMPLT, x, inf);
+    Tensor* above = chain_binary(c, UOP_CMPLT, ninf, x);
+    Tensor* mask  = chain_binary(c, UOP_MAX, below, above);
+    c->shape      = shape;
+    c->ndim       = ndim;
+    return mask;
 }
 
 /**
  * Zero @p res wherever a floating operand is NaN (an unordered compare is false).
- * @param ir CMLGraph_t
- * @param head struct IRNode** chain head
- * @param tail struct IRNode** chain tail
- * @param res struct IRNode* 0/1 comparison result computed as if ordered
- * @param a Tensor* first operand
- * @param b Tensor* second operand
- * @param shape int* result shape
- * @param ndim int result rank
- * @return struct IRNode* the masked result node, NULL on failure
+ * @param c (Chain*)
+ * @param res (Tensor*)
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @return (Tensor*)
  */
-static struct IRNode* chain_ordered(CMLGraph_t ir, struct IRNode** head, struct IRNode** tail,
-                                    struct IRNode* res, Tensor* a, Tensor* b, int* shape,
-                                    int ndim) {
+static Tensor* chain_ordered(Chain* c, Tensor* res, Tensor* a, Tensor* b) {
     Tensor* ops[2] = {a, b};
-    for (int i = 0; i < 2 && res; i++) {
-        if (!cml_dtype_is_float(ops[i]->dtype))
-            continue;
-        struct IRNode* nn = chain_notnan(ir, head, tail, ops[i]);
-        if (!nn)
-            return NULL;
-        Tensor* m[] = {res->output, nn->output};
-        res         = chain_emit(ir, head, tail, UOP_MUL, m, 2, NULL, shape, ndim);
-    }
+    for (int i = 0; i < 2; i++)
+        if (cml_dtype_is_float(ops[i]->dtype))
+            res = chain_binary(c, UOP_MUL, res, chain_notnan(c, ops[i]));
     return res;
 }
 
 /**
  * Append |x| = where(x < 0, -x, x) + 0, the +0 turning abs(-0) into +0.
- * @param ir CMLGraph_t
- * @param head struct IRNode** chain head
- * @param tail struct IRNode** chain tail
- * @param x Tensor* operand
- * @param shape int* x's shape
- * @param ndim int x's rank
- * @return struct IRNode* the |x| node, NULL on failure
+ * @param c (Chain*)
+ * @param x (Tensor*)
+ * @return (Tensor*)
  */
-static struct IRNode* chain_abs(CMLGraph_t ir, struct IRNode** head, struct IRNode** tail,
-                                Tensor* x, int* shape, int ndim) {
-    struct IRNode* zero = chain_fill_dt(ir, head, tail, shape, ndim, 0.0f, x->dtype);
-    if (!zero)
-        return NULL;
-    Tensor* lt_in[]    = {x, zero->output};
-    struct IRNode* lt  = chain_emit(ir, head, tail, UOP_CMPLT, lt_in, 2, NULL, shape, ndim);
-    struct IRNode* neg = chain_emit(ir, head, tail, UOP_NEG, &x, 1, NULL, shape, ndim);
-    if (!lt || !neg)
-        return NULL;
-    Tensor* w_in[]   = {lt->output, neg->output, x};
-    struct IRNode* w = chain_emit(ir, head, tail, UOP_WHERE, w_in, 3, NULL, shape, ndim);
-    if (!w)
-        return NULL;
-    Tensor* add_in[] = {w->output, zero->output};
-    return chain_emit(ir, head, tail, UOP_ADD, add_in, 2, NULL, shape, ndim);
+static Tensor* chain_abs(Chain* c, Tensor* x) {
+    Tensor* zero = chain_fill_dt(c, 0.0f, x->dtype);
+    Tensor* lt   = chain_binary(c, UOP_CMPLT, x, zero);
+    Tensor* neg  = chain_unary(c, UOP_NEG, x);
+    Tensor* w    = chain_where(c, lt, neg, x);
+    return chain_binary(c, UOP_ADD, w, zero);
 }
 
 /**
@@ -501,41 +552,14 @@ static struct IRNode* chain_abs(CMLGraph_t ir, struct IRNode** head, struct IRNo
  * @return (int)
  */
 static int decompose_sigmoid(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* neg_node = chain_emit(ir, &head, &tail, UOP_NEG, &x, 1, NULL, shape, ndim);
-    if (!neg_node)
-        return -1;
-
-    Tensor* neg_x           = neg_node->output;
-    struct IRNode* exp_node = chain_emit(ir, &head, &tail, UOP_EXP, &neg_x, 1, NULL, shape, ndim);
-    if (!exp_node)
-        return -1;
-
-    struct IRNode* one_node = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one_node)
-        return -1;
-
-    Tensor* one          = one_node->output;
-    Tensor* exp_neg      = exp_node->output;
-    Tensor* add_inputs[] = {one, exp_neg};
-    struct IRNode* add_node =
-        chain_emit(ir, &head, &tail, UOP_ADD, add_inputs, 2, NULL, shape, ndim);
-    if (!add_node)
-        return -1;
-
-    Tensor* sum_ = add_node->output;
-    struct IRNode* recip_node =
-        chain_emit(ir, &head, &tail, UOP_RECIP, &sum_, 1, NULL, shape, ndim);
-    if (!recip_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor* x   = node->inputs[0];
+    Chain c     = chain_like(ir, x);
+    Tensor* neg = chain_unary(&c, UOP_NEG, x);
+    Tensor* ex  = chain_unary(&c, UOP_EXP, neg);
+    Tensor* one = chain_fill(&c, 1.0f);
+    Tensor* sum = chain_binary(&c, UOP_ADD, one, ex);
+    chain_unary(&c, UOP_RECIP, sum);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -545,12 +569,9 @@ static int decompose_sigmoid(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_abs(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x           = node->inputs[0];
-    struct IRNode *head = NULL, *tail = NULL;
-    if (!chain_abs(ir, &head, &tail, x, x->shape, x->ndim))
-        return -1;
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Chain c = chain_like(ir, node->inputs[0]);
+    chain_abs(&c, node->inputs[0]);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -560,24 +581,11 @@ static int decompose_abs(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_relu(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* zero_node = chain_fill(ir, &head, &tail, shape, ndim, 0.0f);
-    if (!zero_node)
-        return -1;
-
-    Tensor* max_inputs[] = {zero_node->output, x};
-    struct IRNode* max_node =
-        chain_emit(ir, &head, &tail, UOP_MAX, max_inputs, 2, NULL, shape, ndim);
-    if (!max_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor* x    = node->inputs[0];
+    Chain c      = chain_like(ir, x);
+    Tensor* zero = chain_fill(&c, 0.0f);
+    chain_binary(&c, UOP_MAX, zero, x);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -587,22 +595,11 @@ static int decompose_relu(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_silu(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x           = node->inputs[0];
-    int* shape          = x->shape;
-    int ndim            = x->ndim;
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* sig = chain_emit(ir, &head, &tail, UOP_SIGMOID, &x, 1, NULL, shape, ndim);
-    if (!sig)
-        return -1;
-
-    Tensor* mul_in[]      = {x, sig->output};
-    struct IRNode* result = chain_emit(ir, &head, &tail, UOP_MUL, mul_in, 2, NULL, shape, ndim);
-    if (!result)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor* x   = node->inputs[0];
+    Chain c     = chain_like(ir, x);
+    Tensor* sig = chain_unary(&c, UOP_SIGMOID, x);
+    chain_binary(&c, UOP_MUL, x, sig);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -612,32 +609,13 @@ static int decompose_silu(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_gelu(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x           = node->inputs[0];
-    int* shape          = x->shape;
-    int ndim            = x->ndim;
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* c = chain_fill(ir, &head, &tail, shape, ndim, 1.702f);
-    if (!c)
-        return -1;
-
-    Tensor* mul_in[]  = {x, c->output};
-    struct IRNode* sx = chain_emit(ir, &head, &tail, UOP_MUL, mul_in, 2, NULL, shape, ndim);
-    if (!sx)
-        return -1;
-
-    struct IRNode* sig =
-        chain_emit(ir, &head, &tail, UOP_SIGMOID, &sx->output, 1, NULL, shape, ndim);
-    if (!sig)
-        return -1;
-
-    Tensor* out_in[]      = {x, sig->output};
-    struct IRNode* result = chain_emit(ir, &head, &tail, UOP_MUL, out_in, 2, NULL, shape, ndim);
-    if (!result)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor* x      = node->inputs[0];
+    Chain c        = chain_like(ir, x);
+    Tensor* k      = chain_fill(&c, 1.702f);
+    Tensor* scaled = chain_binary(&c, UOP_MUL, x, k);
+    Tensor* sig    = chain_unary(&c, UOP_SIGMOID, scaled);
+    chain_binary(&c, UOP_MUL, x, sig);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -647,36 +625,14 @@ static int decompose_gelu(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_relu6(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x           = node->inputs[0];
-    int* shape          = x->shape;
-    int ndim            = x->ndim;
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* zero = chain_fill(ir, &head, &tail, shape, ndim, 0.0f);
-    if (!zero)
-        return -1;
-
-    Tensor* max_in[]    = {zero->output, x};
-    struct IRNode* relu = chain_emit(ir, &head, &tail, UOP_MAX, max_in, 2, NULL, shape, ndim);
-    if (!relu)
-        return -1;
-
-    struct IRNode* six = chain_fill(ir, &head, &tail, shape, ndim, 6.0f);
-    if (!six)
-        return -1;
-
-    Tensor* cmp_in[]    = {six->output, relu->output};
-    struct IRNode* cond = chain_emit(ir, &head, &tail, UOP_CMPLT, cmp_in, 2, NULL, shape, ndim);
-    if (!cond)
-        return -1;
-
-    Tensor* where_in[]    = {cond->output, six->output, relu->output};
-    struct IRNode* result = chain_emit(ir, &head, &tail, UOP_WHERE, where_in, 3, NULL, shape, ndim);
-    if (!result)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor* x    = node->inputs[0];
+    Chain c      = chain_like(ir, x);
+    Tensor* zero = chain_fill(&c, 0.0f);
+    Tensor* relu = chain_binary(&c, UOP_MAX, zero, x);
+    Tensor* six  = chain_fill(&c, 6.0f);
+    Tensor* cond = chain_binary(&c, UOP_CMPLT, six, relu);
+    chain_where(&c, cond, six, relu);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -686,60 +642,19 @@ static int decompose_relu6(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_hardswish(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x        = node->inputs[0];
-    int* s           = x->shape;
-    int nd           = x->ndim;
-    struct IRNode *h = NULL, *t = NULL;
-
-    struct IRNode* three = insert_fill_node(ir, s, nd, 3.0f);
-    if (!three)
-        return -1;
-    chain_append(&h, &t, three);
-    Tensor* a1[]       = {x, three->output};
-    struct IRNode* xp3 = create_primitive_node(ir, UOP_ADD, a1, 2, NULL, s, nd);
-    if (!xp3)
-        return -1;
-    chain_append(&h, &t, xp3);
-    struct IRNode* zero = insert_fill_node(ir, s, nd, 0.0f);
-    if (!zero)
-        return -1;
-    chain_append(&h, &t, zero);
-    Tensor* m1[]     = {zero->output, xp3->output};
-    struct IRNode* r = create_primitive_node(ir, UOP_MAX, m1, 2, NULL, s, nd);
-    if (!r)
-        return -1;
-    chain_append(&h, &t, r);
-    struct IRNode* six = insert_fill_node(ir, s, nd, 6.0f);
-    if (!six)
-        return -1;
-    chain_append(&h, &t, six);
-    Tensor* c1[]        = {r->output, six->output};
-    struct IRNode* cond = create_primitive_node(ir, UOP_CMPLT, c1, 2, NULL, s, nd);
-    if (!cond)
-        return -1;
-    chain_append(&h, &t, cond);
-    Tensor* w1[]         = {cond->output, r->output, six->output};
-    struct IRNode* clamp = create_primitive_node(ir, UOP_WHERE, w1, 3, NULL, s, nd);
-    if (!clamp)
-        return -1;
-    chain_append(&h, &t, clamp);
-    struct IRNode* sixth = insert_fill_node(ir, s, nd, 1.0f / 6.0f);
-    if (!sixth)
-        return -1;
-    chain_append(&h, &t, sixth);
-    Tensor* mm[]      = {x, clamp->output};
-    struct IRNode* xc = create_primitive_node(ir, UOP_MUL, mm, 2, NULL, s, nd);
-    if (!xc)
-        return -1;
-    chain_append(&h, &t, xc);
-    Tensor* mm2[]      = {xc->output, sixth->output};
-    struct IRNode* res = create_primitive_node(ir, UOP_MUL, mm2, 2, NULL, s, nd);
-    if (!res)
-        return -1;
-    chain_append(&h, &t, res);
-
-    replace_node_with_chain(ir, node, h, t);
-    return 0;
+    Tensor* x     = node->inputs[0];
+    Chain c       = chain_like(ir, x);
+    Tensor* three = chain_fill(&c, 3.0f);
+    Tensor* xp3   = chain_binary(&c, UOP_ADD, x, three);
+    Tensor* zero  = chain_fill(&c, 0.0f);
+    Tensor* relu  = chain_binary(&c, UOP_MAX, zero, xp3);
+    Tensor* six   = chain_fill(&c, 6.0f);
+    Tensor* cond  = chain_binary(&c, UOP_CMPLT, relu, six);
+    Tensor* clamp = chain_where(&c, cond, relu, six);
+    Tensor* sixth = chain_fill(&c, 1.0f / 6.0f);
+    Tensor* prod  = chain_binary(&c, UOP_MUL, x, clamp);
+    chain_binary(&c, UOP_MUL, prod, sixth);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -749,20 +664,10 @@ static int decompose_hardswish(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_square(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    Tensor* mul_inputs[] = {x, x};
-    struct IRNode* mul_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, mul_inputs, 2, NULL, shape, ndim);
-    if (!mul_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor* x = node->inputs[0];
+    Chain c   = chain_like(ir, x);
+    chain_binary(&c, UOP_MUL, x, x);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -772,23 +677,23 @@ static int decompose_square(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_rsqrt(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
+    Tensor* x    = node->inputs[0];
+    Chain c      = chain_like(ir, x);
+    Tensor* root = chain_unary(&c, UOP_SQRT, x);
+    chain_unary(&c, UOP_RECIP, root);
+    return chain_commit(&c, node);
+}
 
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* sqrt_node = chain_emit(ir, &head, &tail, UOP_SQRT, &x, 1, NULL, shape, ndim);
-    if (!sqrt_node)
-        return -1;
-
-    struct IRNode* recip_node =
-        chain_emit(ir, &head, &tail, UOP_RECIP, &sqrt_node->output, 1, NULL, shape, ndim);
-    if (!recip_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+/**
+ * Append cos(x) = sin(x + pi/2).
+ * @param c (Chain*)
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_cos(Chain* c, Tensor* x) {
+    Tensor* half_pi = chain_fill(c, (float)(M_PI / 2.0));
+    Tensor* shifted = chain_binary(c, UOP_ADD, x, half_pi);
+    return chain_unary(c, UOP_SIN, shifted);
 }
 
 /**
@@ -798,29 +703,9 @@ static int decompose_rsqrt(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_cos(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* halfpi_node = chain_fill(ir, &head, &tail, shape, ndim, (float)(M_PI / 2.0));
-    if (!halfpi_node)
-        return -1;
-
-    Tensor* add_inputs[] = {x, halfpi_node->output};
-    struct IRNode* add_node =
-        chain_emit(ir, &head, &tail, UOP_ADD, add_inputs, 2, NULL, shape, ndim);
-    if (!add_node)
-        return -1;
-
-    struct IRNode* sin_node =
-        chain_emit(ir, &head, &tail, UOP_SIN, &add_node->output, 1, NULL, shape, ndim);
-    if (!sin_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Chain c = chain_like(ir, node->inputs[0]);
+    chain_cos(&c, node->inputs[0]);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -830,39 +715,28 @@ static int decompose_cos(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_tan(CMLGraph_t ir, struct IRNode* node) {
+    Tensor* x   = node->inputs[0];
+    Chain c     = chain_like(ir, x);
+    Tensor* sin = chain_unary(&c, UOP_SIN, x);
+    Tensor* cos = chain_cos(&c, x);
+    chain_binary(&c, UOP_DIV, sin, cos);
+    return chain_commit(&c, node);
+}
+
+/**
+ * Lower a logarithm of another base to log(x) * scale.
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @param scale (float)
+ * @return (int)
+ */
+static int decompose_scaled_log(CMLGraph_t ir, struct IRNode* node, float scale) {
     Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* sin_node = chain_emit(ir, &head, &tail, UOP_SIN, &x, 1, NULL, shape, ndim);
-    if (!sin_node)
-        return -1;
-
-    struct IRNode* halfpi_node = chain_fill(ir, &head, &tail, shape, ndim, (float)(M_PI / 2.0));
-    if (!halfpi_node)
-        return -1;
-
-    Tensor* add_inputs[] = {x, halfpi_node->output};
-    struct IRNode* add_node =
-        chain_emit(ir, &head, &tail, UOP_ADD, add_inputs, 2, NULL, shape, ndim);
-    if (!add_node)
-        return -1;
-
-    struct IRNode* cos_node =
-        chain_emit(ir, &head, &tail, UOP_SIN, &add_node->output, 1, NULL, shape, ndim);
-    if (!cos_node)
-        return -1;
-
-    Tensor* div_inputs[] = {sin_node->output, cos_node->output};
-    struct IRNode* div_node =
-        chain_emit(ir, &head, &tail, UOP_DIV, div_inputs, 2, NULL, shape, ndim);
-    if (!div_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Chain c    = chain_like(ir, x);
+    Tensor* ln = chain_unary(&c, UOP_LOG, x);
+    Tensor* k  = chain_fill(&c, scale);
+    chain_binary(&c, UOP_MUL, ln, k);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -872,318 +746,7 @@ static int decompose_tan(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_log2(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* log_node = chain_emit(ir, &head, &tail, UOP_LOG, &x, 1, NULL, shape, ndim);
-    if (!log_node)
-        return -1;
-
-    struct IRNode* inv_ln2_node =
-        chain_fill(ir, &head, &tail, shape, ndim, (float)(1.0 / log(2.0)));
-    if (!inv_ln2_node)
-        return -1;
-
-    Tensor* mul_inputs[] = {log_node->output, inv_ln2_node->output};
-    struct IRNode* mul_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, mul_inputs, 2, NULL, shape, ndim);
-    if (!mul_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * EXP2: exp(x * log(2))
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_exp2(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* ln2_node = chain_fill(ir, &head, &tail, shape, ndim, (float)log(2.0));
-    if (!ln2_node)
-        return -1;
-
-    Tensor* mul_inputs[] = {x, ln2_node->output};
-    struct IRNode* mul_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, mul_inputs, 2, NULL, shape, ndim);
-    if (!mul_node)
-        return -1;
-
-    struct IRNode* exp_node =
-        chain_emit(ir, &head, &tail, UOP_EXP, &mul_node->output, 1, NULL, shape, ndim);
-    if (!exp_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * SIGN: where(x > 0, 1, where(x < 0, -1, 0))
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_sign(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* zero_node = chain_fill(ir, &head, &tail, shape, ndim, 0.0f);
-    if (!zero_node)
-        return -1;
-
-    Tensor* cmplt_inputs[] = {x, zero_node->output};
-    struct IRNode* cmplt_neg =
-        chain_emit(ir, &head, &tail, UOP_CMPLT, cmplt_inputs, 2, NULL, shape, ndim);
-    if (!cmplt_neg)
-        return -1;
-
-    Tensor* cmpgt_inputs[] = {zero_node->output, x};
-    struct IRNode* cmplt_pos =
-        chain_emit(ir, &head, &tail, UOP_CMPLT, cmpgt_inputs, 2, NULL, shape, ndim);
-    if (!cmplt_pos)
-        return -1;
-
-    struct IRNode* neg1_node = chain_fill(ir, &head, &tail, shape, ndim, -1.0f);
-    if (!neg1_node)
-        return -1;
-
-    Tensor* z_inputs[] = {x, zero_node->output};
-    struct IRNode* zero2_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, z_inputs, 2, NULL, shape, ndim);
-    if (!zero2_node)
-        return -1;
-
-    Tensor* inner_inputs[] = {cmplt_neg->output, neg1_node->output, zero2_node->output};
-    struct IRNode* inner_where =
-        chain_emit(ir, &head, &tail, UOP_WHERE, inner_inputs, 3, NULL, shape, ndim);
-    if (!inner_where)
-        return -1;
-
-    struct IRNode* one_node = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one_node)
-        return -1;
-
-    Tensor* outer_inputs[] = {cmplt_pos->output, one_node->output, inner_where->output};
-    struct IRNode* outer_where =
-        chain_emit(ir, &head, &tail, UOP_WHERE, outer_inputs, 3, NULL, shape, ndim);
-    if (!outer_where)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-static struct IRNode* chain_cmpeq(CMLGraph_t ir, struct IRNode** head, struct IRNode** tail,
-                                  Tensor* a, Tensor* b, int* shape, int ndim) {
-    Tensor* ab_inputs[]  = {a, b};
-    struct IRNode* lt_ab = chain_emit(ir, head, tail, UOP_CMPLT, ab_inputs, 2, NULL, shape, ndim);
-    Tensor* ba_inputs[]  = {b, a};
-    struct IRNode* lt_ba = chain_emit(ir, head, tail, UOP_CMPLT, ba_inputs, 2, NULL, shape, ndim);
-    struct IRNode* zero  = chain_fill(ir, head, tail, shape, ndim, 0.0f);
-    struct IRNode* one   = chain_fill(ir, head, tail, shape, ndim, 1.0f);
-    if (!lt_ab || !lt_ba || !zero || !one)
-        return NULL;
-
-    Tensor* inner_inputs[] = {lt_ba->output, zero->output, one->output};
-    struct IRNode* inner =
-        chain_emit(ir, head, tail, UOP_WHERE, inner_inputs, 3, NULL, shape, ndim);
-    struct IRNode* zero2 = chain_fill(ir, head, tail, shape, ndim, 0.0f);
-    if (!inner || !zero2)
-        return NULL;
-
-    Tensor* outer_inputs[] = {lt_ab->output, zero2->output, inner->output};
-    struct IRNode* eq = chain_emit(ir, head, tail, UOP_WHERE, outer_inputs, 3, NULL, shape, ndim);
-    return eq ? chain_ordered(ir, head, tail, eq, a, b, shape, ndim) : NULL;
-}
-
-/**
- * CMPEQ: build an equality test from primitive comparisons via chain_cmpeq.
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_cmpeq(CMLGraph_t ir, struct IRNode* node) {
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-    if (!chain_cmpeq(ir, &head, &tail, node->inputs[0], node->inputs[1], shape, ndim))
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * CMPNE: 1 - cmpeq(a, b)  => decompose to primitives directly
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_cmpne(CMLGraph_t ir, struct IRNode* node) {
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-    struct IRNode* cmpeq =
-        chain_cmpeq(ir, &head, &tail, node->inputs[0], node->inputs[1], shape, ndim);
-    struct IRNode* one = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!cmpeq || !one)
-        return -1;
-
-    Tensor* sub_inputs[] = {one->output, cmpeq->output};
-    if (!chain_emit(ir, &head, &tail, UOP_SUB, sub_inputs, 2, NULL, shape, ndim))
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * CMPLE: (1 - cmplt(b, a)) masked to 0 where an operand is NaN
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_cmple(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    Tensor* ba_inputs[]  = {b, a};
-    struct IRNode* lt_ba = chain_emit(ir, &head, &tail, UOP_CMPLT, ba_inputs, 2, NULL, shape, ndim);
-    if (!lt_ba)
-        return -1;
-
-    struct IRNode* one_node = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one_node)
-        return -1;
-
-    Tensor* sub_inputs[] = {one_node->output, lt_ba->output};
-    struct IRNode* sub_node =
-        chain_emit(ir, &head, &tail, UOP_SUB, sub_inputs, 2, NULL, shape, ndim);
-    if (!sub_node || !chain_ordered(ir, &head, &tail, sub_node, a, b, shape, ndim))
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * CMPGT: cmplt(b, a)
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_cmpgt(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    Tensor* ba_inputs[]  = {b, a};
-    struct IRNode* lt_ba = chain_emit(ir, &head, &tail, UOP_CMPLT, ba_inputs, 2, NULL, shape, ndim);
-    if (!lt_ba)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * CMPGE: (1 - cmplt(a, b)) masked to 0 where an operand is NaN
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_cmpge(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    Tensor* ab_inputs[]  = {a, b};
-    struct IRNode* lt_ab = chain_emit(ir, &head, &tail, UOP_CMPLT, ab_inputs, 2, NULL, shape, ndim);
-    if (!lt_ab)
-        return -1;
-
-    struct IRNode* one_node = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one_node)
-        return -1;
-
-    Tensor* sub_inputs[] = {one_node->output, lt_ab->output};
-    struct IRNode* sub_node =
-        chain_emit(ir, &head, &tail, UOP_SUB, sub_inputs, 2, NULL, shape, ndim);
-    if (!sub_node || !chain_ordered(ir, &head, &tail, sub_node, a, b, shape, ndim))
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * MINIMUM: -max(-a, -b) for floats (NaN-propagating), where(a < b, a, b) for integers
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_minimum(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    if (cml_dtype_is_float(a->dtype) || cml_dtype_is_float(b->dtype)) {
-        struct IRNode* na = chain_emit(ir, &head, &tail, UOP_NEG, &a, 1, NULL, a->shape, a->ndim);
-        struct IRNode* nb = chain_emit(ir, &head, &tail, UOP_NEG, &b, 1, NULL, b->shape, b->ndim);
-        if (!na || !nb)
-            return -1;
-        Tensor* mx_in[]   = {na->output, nb->output};
-        struct IRNode* mx = chain_emit(ir, &head, &tail, UOP_MAX, mx_in, 2, NULL, shape, ndim);
-        if (!mx || !chain_emit(ir, &head, &tail, UOP_NEG, &mx->output, 1, NULL, shape, ndim))
-            return -1;
-        replace_node_with_chain(ir, node, head, tail);
-        return 0;
-    }
-
-    Tensor* cmplt_inputs[] = {a, b};
-    struct IRNode* cmplt_node =
-        chain_emit(ir, &head, &tail, UOP_CMPLT, cmplt_inputs, 2, NULL, shape, ndim);
-    if (!cmplt_node)
-        return -1;
-
-    Tensor* where_inputs[] = {cmplt_node->output, a, b};
-    struct IRNode* where_node =
-        chain_emit(ir, &head, &tail, UOP_WHERE, where_inputs, 3, NULL, shape, ndim);
-    if (!where_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    return decompose_scaled_log(ir, node, (float)(1.0 / log(2.0)));
 }
 
 /**
@@ -1193,28 +756,156 @@ static int decompose_minimum(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_log10(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
+    return decompose_scaled_log(ir, node, (float)(1.0 / log(10.0)));
+}
 
-    struct IRNode *head = NULL, *tail = NULL;
+/**
+ * EXP2: exp(x * log(2))
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_exp2(CMLGraph_t ir, struct IRNode* node) {
+    Tensor* x      = node->inputs[0];
+    Chain c        = chain_like(ir, x);
+    Tensor* ln2    = chain_fill(&c, (float)log(2.0));
+    Tensor* scaled = chain_binary(&c, UOP_MUL, x, ln2);
+    chain_unary(&c, UOP_EXP, scaled);
+    return chain_commit(&c, node);
+}
 
-    struct IRNode* log_node = chain_emit(ir, &head, &tail, UOP_LOG, &x, 1, NULL, shape, ndim);
-    if (!log_node)
-        return -1;
+/**
+ * SIGN: where(x > 0, 1, where(x < 0, -1, 0))
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_sign(CMLGraph_t ir, struct IRNode* node) {
+    Tensor* x         = node->inputs[0];
+    Chain c           = chain_like(ir, x);
+    Tensor* zero      = chain_fill(&c, 0.0f);
+    Tensor* is_neg    = chain_binary(&c, UOP_CMPLT, x, zero);
+    Tensor* is_pos    = chain_binary(&c, UOP_CMPLT, zero, x);
+    Tensor* minus_one = chain_fill(&c, -1.0f);
+    Tensor* x_zero    = chain_binary(&c, UOP_MUL, x, zero);
+    Tensor* inner     = chain_where(&c, is_neg, minus_one, x_zero);
+    Tensor* one       = chain_fill(&c, 1.0f);
+    chain_where(&c, is_pos, one, inner);
+    return chain_commit(&c, node);
+}
 
-    struct IRNode* inv_ln10 = chain_fill(ir, &head, &tail, shape, ndim, (float)(1.0 / log(10.0)));
-    if (!inv_ln10)
-        return -1;
+/**
+ * Append a == b as where(a < b, 0, where(b < a, 0, 1)), 0 where an operand is NaN.
+ * @param c (Chain*)
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_cmpeq(Chain* c, Tensor* a, Tensor* b) {
+    Tensor* lt_ab = chain_binary(c, UOP_CMPLT, a, b);
+    Tensor* lt_ba = chain_binary(c, UOP_CMPLT, b, a);
+    Tensor* zero  = chain_fill(c, 0.0f);
+    Tensor* one   = chain_fill(c, 1.0f);
+    Tensor* inner = chain_where(c, lt_ba, zero, one);
+    Tensor* zero2 = chain_fill(c, 0.0f);
+    Tensor* eq    = chain_where(c, lt_ab, zero2, inner);
+    return chain_ordered(c, eq, a, b);
+}
 
-    Tensor* mul_inputs[] = {log_node->output, inv_ln10->output};
-    struct IRNode* mul_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, mul_inputs, 2, NULL, shape, ndim);
-    if (!mul_node)
-        return -1;
+/**
+ * CMPEQ: build an equality test from primitive comparisons via chain_cmpeq.
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_cmpeq(CMLGraph_t ir, struct IRNode* node) {
+    Chain c = chain_for(ir, node);
+    chain_cmpeq(&c, node->inputs[0], node->inputs[1]);
+    return chain_commit(&c, node);
+}
 
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+/**
+ * CMPNE: 1 - cmpeq(a, b)  => decompose to primitives directly
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_cmpne(CMLGraph_t ir, struct IRNode* node) {
+    Chain c     = chain_for(ir, node);
+    Tensor* eq  = chain_cmpeq(&c, node->inputs[0], node->inputs[1]);
+    Tensor* one = chain_fill(&c, 1.0f);
+    chain_binary(&c, UOP_SUB, one, eq);
+    return chain_commit(&c, node);
+}
+
+/**
+ * Lower a comparison to (1 - cmplt(lhs, rhs)) masked to 0 where an operand is NaN.
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @param lhs (Tensor*)
+ * @param rhs (Tensor*)
+ * @return (int)
+ */
+static int decompose_not_less(CMLGraph_t ir, struct IRNode* node, Tensor* lhs, Tensor* rhs) {
+    Chain c        = chain_for(ir, node);
+    Tensor* lt     = chain_binary(&c, UOP_CMPLT, lhs, rhs);
+    Tensor* one    = chain_fill(&c, 1.0f);
+    Tensor* not_lt = chain_binary(&c, UOP_SUB, one, lt);
+    chain_ordered(&c, not_lt, node->inputs[0], node->inputs[1]);
+    return chain_commit(&c, node);
+}
+
+/**
+ * CMPLE: (1 - cmplt(b, a)) masked to 0 where an operand is NaN
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_cmple(CMLGraph_t ir, struct IRNode* node) {
+    return decompose_not_less(ir, node, node->inputs[1], node->inputs[0]);
+}
+
+/**
+ * CMPGE: (1 - cmplt(a, b)) masked to 0 where an operand is NaN
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_cmpge(CMLGraph_t ir, struct IRNode* node) {
+    return decompose_not_less(ir, node, node->inputs[0], node->inputs[1]);
+}
+
+/**
+ * CMPGT: cmplt(b, a)
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_cmpgt(CMLGraph_t ir, struct IRNode* node) {
+    Chain c = chain_for(ir, node);
+    chain_binary(&c, UOP_CMPLT, node->inputs[1], node->inputs[0]);
+    return chain_commit(&c, node);
+}
+
+/**
+ * MINIMUM: -max(-a, -b) for floats (NaN-propagating), where(a < b, a, b) for integers
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_minimum(CMLGraph_t ir, struct IRNode* node) {
+    Tensor *a = node->inputs[0], *b = node->inputs[1];
+    Chain c = chain_for(ir, node);
+    if (cml_dtype_is_float(a->dtype) || cml_dtype_is_float(b->dtype)) {
+        Tensor* na  = chain_emit(&c, UOP_NEG, &a, 1, NULL, a->shape, a->ndim);
+        Tensor* nb  = chain_emit(&c, UOP_NEG, &b, 1, NULL, b->shape, b->ndim);
+        Tensor* max = chain_binary(&c, UOP_MAX, na, nb);
+        chain_unary(&c, UOP_NEG, max);
+    } else {
+        Tensor* lt = chain_binary(&c, UOP_CMPLT, a, b);
+        chain_where(&c, lt, a, b);
+    }
+    return chain_commit(&c, node);
 }
 
 /**
@@ -1224,79 +915,21 @@ static int decompose_log10(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_logaddexp(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    Tensor* max_inputs[] = {a, b};
-    struct IRNode* max_node =
-        chain_emit(ir, &head, &tail, UOP_MAX, max_inputs, 2, NULL, shape, ndim);
-    if (!max_node)
-        return -1;
-
-    Tensor* sub_inputs[] = {a, b};
-    struct IRNode* sub_node =
-        chain_emit(ir, &head, &tail, UOP_SUB, sub_inputs, 2, NULL, shape, ndim);
-    if (!sub_node)
-        return -1;
-
-    struct IRNode* zero_node = chain_fill(ir, &head, &tail, shape, ndim, 0.0f);
-    if (!zero_node)
-        return -1;
-
-    Tensor* cmplt_inputs[] = {sub_node->output, zero_node->output};
-    struct IRNode* cmplt_node =
-        chain_emit(ir, &head, &tail, UOP_CMPLT, cmplt_inputs, 2, NULL, shape, ndim);
-    if (!cmplt_node)
-        return -1;
-
-    struct IRNode* neg_diff =
-        chain_emit(ir, &head, &tail, UOP_NEG, &sub_node->output, 1, NULL, shape, ndim);
-    if (!neg_diff)
-        return -1;
-
-    Tensor* abs_inputs[] = {cmplt_node->output, neg_diff->output, sub_node->output};
-    struct IRNode* abs_node =
-        chain_emit(ir, &head, &tail, UOP_WHERE, abs_inputs, 3, NULL, shape, ndim);
-    if (!abs_node)
-        return -1;
-
-    struct IRNode* neg_abs =
-        chain_emit(ir, &head, &tail, UOP_NEG, &abs_node->output, 1, NULL, shape, ndim);
-    if (!neg_abs)
-        return -1;
-
-    struct IRNode* exp_node =
-        chain_emit(ir, &head, &tail, UOP_EXP, &neg_abs->output, 1, NULL, shape, ndim);
-    if (!exp_node)
-        return -1;
-
-    struct IRNode* one_node = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one_node)
-        return -1;
-
-    Tensor* add1_inputs[] = {one_node->output, exp_node->output};
-    struct IRNode* add1_node =
-        chain_emit(ir, &head, &tail, UOP_ADD, add1_inputs, 2, NULL, shape, ndim);
-    if (!add1_node)
-        return -1;
-
-    struct IRNode* log_node =
-        chain_emit(ir, &head, &tail, UOP_LOG, &add1_node->output, 1, NULL, shape, ndim);
-    if (!log_node)
-        return -1;
-
-    Tensor* add2_inputs[] = {max_node->output, log_node->output};
-    struct IRNode* add2_node =
-        chain_emit(ir, &head, &tail, UOP_ADD, add2_inputs, 2, NULL, shape, ndim);
-    if (!add2_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor *a = node->inputs[0], *b = node->inputs[1];
+    Chain c          = chain_for(ir, node);
+    Tensor* max      = chain_binary(&c, UOP_MAX, a, b);
+    Tensor* diff     = chain_binary(&c, UOP_SUB, a, b);
+    Tensor* zero     = chain_fill(&c, 0.0f);
+    Tensor* is_neg   = chain_binary(&c, UOP_CMPLT, diff, zero);
+    Tensor* neg_diff = chain_unary(&c, UOP_NEG, diff);
+    Tensor* abs_diff = chain_where(&c, is_neg, neg_diff, diff);
+    Tensor* neg_abs  = chain_unary(&c, UOP_NEG, abs_diff);
+    Tensor* ex       = chain_unary(&c, UOP_EXP, neg_abs);
+    Tensor* one      = chain_fill(&c, 1.0f);
+    Tensor* sum      = chain_binary(&c, UOP_ADD, one, ex);
+    Tensor* ln       = chain_unary(&c, UOP_LOG, sum);
+    chain_binary(&c, UOP_ADD, max, ln);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -1306,55 +939,19 @@ static int decompose_logaddexp(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_mod(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    Tensor* div_inputs[] = {a, b};
-    struct IRNode* div_node =
-        chain_emit(ir, &head, &tail, UOP_DIV, div_inputs, 2, NULL, shape, ndim);
-    if (!div_node)
-        return -1;
-
-    Tensor* q           = div_node->output;
-    struct IRNode* zero = chain_fill(ir, &head, &tail, shape, ndim, 0.0f);
-    struct IRNode* negq = chain_emit(ir, &head, &tail, UOP_NEG, &q, 1, NULL, shape, ndim);
-    struct IRNode* flq  = chain_emit(ir, &head, &tail, UOP_FLOOR, &q, 1, NULL, shape, ndim);
-    if (!zero || !negq || !flq)
-        return -1;
-    struct IRNode* flnq =
-        chain_emit(ir, &head, &tail, UOP_FLOOR, &negq->output, 1, NULL, shape, ndim);
-    Tensor* lt_in[]     = {q, zero->output};
-    struct IRNode* qneg = chain_emit(ir, &head, &tail, UOP_CMPLT, lt_in, 2, NULL, shape, ndim);
-    if (!flnq || !qneg)
-        return -1;
-    struct IRNode* ceilq =
-        chain_emit(ir, &head, &tail, UOP_NEG, &flnq->output, 1, NULL, shape, ndim);
-    if (!ceilq)
-        return -1;
-    Tensor* tr_in[] = {qneg->output, ceilq->output, flq->output};
-    struct IRNode* floor_node =
-        chain_emit(ir, &head, &tail, UOP_WHERE, tr_in, 3, NULL, shape, ndim);
-    if (!floor_node)
-        return -1;
-
-    Tensor* mul_inputs[] = {floor_node->output, b};
-    struct IRNode* mul_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, mul_inputs, 2, NULL, shape, ndim);
-    if (!mul_node)
-        return -1;
-
-    Tensor* sub_inputs[] = {a, mul_node->output};
-    struct IRNode* sub_node =
-        chain_emit(ir, &head, &tail, UOP_SUB, sub_inputs, 2, NULL, shape, ndim);
-    if (!sub_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor *a = node->inputs[0], *b = node->inputs[1];
+    Chain c           = chain_for(ir, node);
+    Tensor* q         = chain_binary(&c, UOP_DIV, a, b);
+    Tensor* zero      = chain_fill(&c, 0.0f);
+    Tensor* neg_q     = chain_unary(&c, UOP_NEG, q);
+    Tensor* floor_q   = chain_unary(&c, UOP_FLOOR, q);
+    Tensor* floor_neg = chain_unary(&c, UOP_FLOOR, neg_q);
+    Tensor* is_neg    = chain_binary(&c, UOP_CMPLT, q, zero);
+    Tensor* ceil_q    = chain_unary(&c, UOP_NEG, floor_neg);
+    Tensor* trunc_q   = chain_where(&c, is_neg, ceil_q, floor_q);
+    Tensor* prod      = chain_binary(&c, UOP_MUL, trunc_q, b);
+    chain_binary(&c, UOP_SUB, a, prod);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -1364,26 +961,10 @@ static int decompose_mod(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_idiv(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    Tensor* div_inputs[] = {a, b};
-    struct IRNode* div_node =
-        chain_emit(ir, &head, &tail, UOP_DIV, div_inputs, 2, NULL, shape, ndim);
-    if (!div_node)
-        return -1;
-
-    struct IRNode* floor_node =
-        chain_emit(ir, &head, &tail, UOP_FLOOR, &div_node->output, 1, NULL, shape, ndim);
-    if (!floor_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Chain c   = chain_for(ir, node);
+    Tensor* q = chain_binary(&c, UOP_DIV, node->inputs[0], node->inputs[1]);
+    chain_unary(&c, UOP_FLOOR, q);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -1393,495 +974,21 @@ static int decompose_idiv(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_copysign(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* abs_a = chain_abs(ir, &head, &tail, a, a->shape, a->ndim);
-    if (!abs_a)
-        return -1;
-    struct IRNode* neg_abs =
-        chain_emit(ir, &head, &tail, UOP_NEG, &abs_a->output, 1, NULL, a->shape, a->ndim);
-    if (!neg_abs)
-        return -1;
-
-    struct IRNode* zero = chain_fill(ir, &head, &tail, b->shape, b->ndim, 0.0f);
-    struct IRNode* rb   = chain_emit(ir, &head, &tail, UOP_RECIP, &b, 1, NULL, b->shape, b->ndim);
-    if (!zero || !rb)
-        return -1;
-    Tensor* lt_b_in[]  = {b, zero->output};
-    Tensor* lt_rb_in[] = {rb->output, zero->output};
-    struct IRNode* lt_b =
-        chain_emit(ir, &head, &tail, UOP_CMPLT, lt_b_in, 2, NULL, b->shape, b->ndim);
-    struct IRNode* lt_rb =
-        chain_emit(ir, &head, &tail, UOP_CMPLT, lt_rb_in, 2, NULL, b->shape, b->ndim);
-    if (!lt_b || !lt_rb)
-        return -1;
-    Tensor* sb_in[]   = {lt_b->output, lt_rb->output};
-    struct IRNode* sb = chain_emit(ir, &head, &tail, UOP_MAX, sb_in, 2, NULL, b->shape, b->ndim);
-    if (!sb)
-        return -1;
-
-    Tensor* where_inputs[] = {sb->output, neg_abs->output, abs_a->output};
-    struct IRNode* result =
-        chain_emit(ir, &head, &tail, UOP_WHERE, where_inputs, 3, NULL, shape, ndim);
-    if (!result)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * MEAN: sum(x) / n
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_mean(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x      = node->inputs[0];
-    int* out_shape = node->output ? node->output->shape : node->output_shape;
-    int out_ndim   = node->output ? node->output->ndim : node->output_ndim;
-    if (!out_shape)
-        return -1;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    ReduceParams* orig_params = (ReduceParams*)node->params;
-    ReduceParams* sum_params  = cml_malloc(sizeof(ReduceParams));
-    if (!sum_params)
-        return -1;
-    if (orig_params) {
-        sum_params->keepdim  = orig_params->keepdim;
-        sum_params->num_dims = orig_params->num_dims;
-        if (orig_params->dims && orig_params->num_dims > 0) {
-            sum_params->dims = cml_malloc((size_t)orig_params->num_dims * sizeof(int));
-            if (!sum_params->dims) {
-                cml_free(sum_params);
-                return -1;
-            }
-            memcpy(sum_params->dims, orig_params->dims,
-                   (size_t)orig_params->num_dims * sizeof(int));
-        } else {
-            sum_params->dims = NULL;
-        }
-    } else {
-        sum_params->dims     = NULL;
-        sum_params->num_dims = 0;
-        sum_params->keepdim  = false;
-    }
-
-    struct IRNode* sum_node =
-        create_primitive_node(ir, UOP_SUM, &x, 1, sum_params, out_shape, out_ndim);
-    if (!sum_node) {
-        cml_free(sum_params->dims);
-        cml_free(sum_params);
-        return -1;
-    }
-    chain_append(&head, &tail, sum_node);
-
-    float n = 1.0f;
-    if (orig_params && orig_params->dims && orig_params->num_dims > 0) {
-        for (int i = 0; i < orig_params->num_dims; i++) {
-            int dim = orig_params->dims[i];
-            if (dim < 0)
-                dim += x->ndim;
-            if (dim >= 0 && dim < x->ndim) {
-                n *= (float)x->shape[dim];
-            }
-        }
-    } else {
-        n = (float)x->numel;
-    }
-
-    struct IRNode* inv_n = chain_fill_dt(ir, &head, &tail, out_shape, out_ndim, 1.0f / n, x->dtype);
-    if (!inv_n)
-        return -1;
-
-    Tensor* mul_inputs[] = {sum_node->output, inv_n->output};
-    struct IRNode* mul_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, mul_inputs, 2, NULL, out_shape, out_ndim);
-    if (!mul_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * MIN_REDUCE: neg(max_reduce(neg(x)))
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_min_reduce(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x      = node->inputs[0];
-    int* out_shape = node->output ? node->output->shape : node->output_shape;
-    int out_ndim   = node->output ? node->output->ndim : node->output_ndim;
-    if (!out_shape)
-        return -1;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* neg_node = chain_emit(ir, &head, &tail, UOP_NEG, &x, 1, NULL, x->shape, x->ndim);
-    if (!neg_node)
-        return -1;
-
-    ReduceParams* orig_params = (ReduceParams*)node->params;
-    ReduceParams* max_params  = cml_malloc(sizeof(ReduceParams));
-    if (!max_params)
-        return -1;
-    if (orig_params) {
-        max_params->keepdim  = orig_params->keepdim;
-        max_params->num_dims = orig_params->num_dims;
-        if (orig_params->dims && orig_params->num_dims > 0) {
-            max_params->dims = cml_malloc((size_t)orig_params->num_dims * sizeof(int));
-            if (!max_params->dims) {
-                cml_free(max_params);
-                return -1;
-            }
-            memcpy(max_params->dims, orig_params->dims,
-                   (size_t)orig_params->num_dims * sizeof(int));
-        } else {
-            max_params->dims = NULL;
-        }
-    } else {
-        max_params->dims     = NULL;
-        max_params->num_dims = 0;
-        max_params->keepdim  = false;
-    }
-
-    struct IRNode* max_node = create_primitive_node(ir, UOP_MAX_REDUCE, &neg_node->output, 1,
-                                                    max_params, out_shape, out_ndim);
-    if (!max_node) {
-        cml_free(max_params->dims);
-        cml_free(max_params);
-        return -1;
-    }
-    chain_append(&head, &tail, max_node);
-
-    struct IRNode* neg2_node =
-        chain_emit(ir, &head, &tail, UOP_NEG, &max_node->output, 1, NULL, out_shape, out_ndim);
-    if (!neg2_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * LOGICAL_NOT: where(x, 0, 1) (nonzero, NaN included, is true)
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_logical_not(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* zero = chain_fill(ir, &head, &tail, shape, ndim, 0.0f);
-    struct IRNode* one  = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!zero || !one)
-        return -1;
-    Tensor* w_in[] = {x, zero->output, one->output};
-    if (!chain_emit(ir, &head, &tail, UOP_WHERE, w_in, 3, NULL, shape, ndim))
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * Decompose LOGICAL_AND as where(a, where(b, 1, 0), 0).
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_logical_and(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* one_node = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one_node)
-        return -1;
-
-    struct IRNode* zero_node = chain_fill(ir, &head, &tail, shape, ndim, 0.0f);
-    if (!zero_node)
-        return -1;
-
-    Tensor* inner_inputs[] = {b, one_node->output, zero_node->output};
-    struct IRNode* inner =
-        chain_emit(ir, &head, &tail, UOP_WHERE, inner_inputs, 3, NULL, shape, ndim);
-    if (!inner)
-        return -1;
-
-    struct IRNode* zero2 = chain_fill(ir, &head, &tail, shape, ndim, 0.0f);
-    if (!zero2)
-        return -1;
-
-    Tensor* outer_inputs[] = {a, inner->output, zero2->output};
-    struct IRNode* outer =
-        chain_emit(ir, &head, &tail, UOP_WHERE, outer_inputs, 3, NULL, shape, ndim);
-    if (!outer)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * LOGICAL_OR: where(a, 1, where(b, 1, 0))
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_logical_or(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* a  = node->inputs[0];
-    Tensor* b  = node->inputs[1];
-    int* shape = node->output ? node->output->shape : node->output_shape;
-    int ndim   = node->output ? node->output->ndim : node->output_ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* one_node = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one_node)
-        return -1;
-
-    struct IRNode* zero_node = chain_fill(ir, &head, &tail, shape, ndim, 0.0f);
-    if (!zero_node)
-        return -1;
-
-    Tensor* inner_inputs[] = {b, one_node->output, zero_node->output};
-    struct IRNode* inner =
-        chain_emit(ir, &head, &tail, UOP_WHERE, inner_inputs, 3, NULL, shape, ndim);
-    if (!inner)
-        return -1;
-
-    struct IRNode* one2 = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one2)
-        return -1;
-
-    Tensor* outer_inputs[] = {a, one2->output, inner->output};
-    struct IRNode* outer =
-        chain_emit(ir, &head, &tail, UOP_WHERE, outer_inputs, 3, NULL, shape, ndim);
-    if (!outer)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * Lower CLAMP to where(x < min, min, where(max < x, max, x)).
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_clamp(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    ClampParams* params = (ClampParams*)node->params;
-    float min_val       = params ? params->min_val : -INFINITY;
-    float max_val       = params ? params->max_val : INFINITY;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* max_const = chain_fill(ir, &head, &tail, shape, ndim, max_val);
-    if (!max_const)
-        return -1;
-
-    Tensor* cmpgt_inputs[] = {max_const->output, x};
-    struct IRNode* gt_max =
-        chain_emit(ir, &head, &tail, UOP_CMPLT, cmpgt_inputs, 2, NULL, shape, ndim);
-    if (!gt_max)
-        return -1;
-
-    Tensor* inner_inputs[] = {gt_max->output, max_const->output, x};
-    struct IRNode* inner =
-        chain_emit(ir, &head, &tail, UOP_WHERE, inner_inputs, 3, NULL, shape, ndim);
-    if (!inner)
-        return -1;
-
-    struct IRNode* min_const = chain_fill(ir, &head, &tail, shape, ndim, min_val);
-    if (!min_const)
-        return -1;
-
-    Tensor* cmplt_inputs[] = {x, min_const->output};
-    struct IRNode* lt_min =
-        chain_emit(ir, &head, &tail, UOP_CMPLT, cmplt_inputs, 2, NULL, shape, ndim);
-    if (!lt_min)
-        return -1;
-
-    Tensor* outer_inputs[] = {lt_min->output, min_const->output, inner->output};
-    struct IRNode* outer =
-        chain_emit(ir, &head, &tail, UOP_WHERE, outer_inputs, 3, NULL, shape, ndim);
-    if (!outer)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * SINH: (exp(x) - exp(-x)) / 2
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_sinh(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* exp_x = chain_emit(ir, &head, &tail, UOP_EXP, &x, 1, NULL, shape, ndim);
-    if (!exp_x)
-        return -1;
-
-    struct IRNode* neg_x = chain_emit(ir, &head, &tail, UOP_NEG, &x, 1, NULL, shape, ndim);
-    if (!neg_x)
-        return -1;
-
-    struct IRNode* exp_neg_x =
-        chain_emit(ir, &head, &tail, UOP_EXP, &neg_x->output, 1, NULL, shape, ndim);
-    if (!exp_neg_x)
-        return -1;
-
-    Tensor* sub_inputs[] = {exp_x->output, exp_neg_x->output};
-    struct IRNode* sub_node =
-        chain_emit(ir, &head, &tail, UOP_SUB, sub_inputs, 2, NULL, shape, ndim);
-    if (!sub_node)
-        return -1;
-
-    struct IRNode* half_node = chain_fill(ir, &head, &tail, shape, ndim, 0.5f);
-    if (!half_node)
-        return -1;
-
-    Tensor* mul_inputs[] = {sub_node->output, half_node->output};
-    struct IRNode* mul_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, mul_inputs, 2, NULL, shape, ndim);
-    if (!mul_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * COSH: (exp(x) + exp(-x)) / 2
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_cosh(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* exp_x = chain_emit(ir, &head, &tail, UOP_EXP, &x, 1, NULL, shape, ndim);
-    if (!exp_x)
-        return -1;
-
-    struct IRNode* neg_x = chain_emit(ir, &head, &tail, UOP_NEG, &x, 1, NULL, shape, ndim);
-    if (!neg_x)
-        return -1;
-
-    struct IRNode* exp_neg_x =
-        chain_emit(ir, &head, &tail, UOP_EXP, &neg_x->output, 1, NULL, shape, ndim);
-    if (!exp_neg_x)
-        return -1;
-
-    Tensor* add_inputs[] = {exp_x->output, exp_neg_x->output};
-    struct IRNode* add_node =
-        chain_emit(ir, &head, &tail, UOP_ADD, add_inputs, 2, NULL, shape, ndim);
-    if (!add_node)
-        return -1;
-
-    struct IRNode* half_node = chain_fill(ir, &head, &tail, shape, ndim, 0.5f);
-    if (!half_node)
-        return -1;
-
-    Tensor* mul_inputs[] = {add_node->output, half_node->output};
-    struct IRNode* mul_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, mul_inputs, 2, NULL, shape, ndim);
-    if (!mul_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
-}
-
-/**
- * ATANH: 0.5 * log((1+x)/(1-x))
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_atanh(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x  = node->inputs[0];
-    int* shape = x->shape;
-    int ndim   = x->ndim;
-
-    struct IRNode *head = NULL, *tail = NULL;
-
-    struct IRNode* one_node = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one_node)
-        return -1;
-
-    Tensor* add_inputs[] = {one_node->output, x};
-    struct IRNode* add_node =
-        chain_emit(ir, &head, &tail, UOP_ADD, add_inputs, 2, NULL, shape, ndim);
-    if (!add_node)
-        return -1;
-
-    struct IRNode* one2 = chain_fill(ir, &head, &tail, shape, ndim, 1.0f);
-    if (!one2)
-        return -1;
-
-    Tensor* sub_inputs[] = {one2->output, x};
-    struct IRNode* sub_node =
-        chain_emit(ir, &head, &tail, UOP_SUB, sub_inputs, 2, NULL, shape, ndim);
-    if (!sub_node)
-        return -1;
-
-    Tensor* div_inputs[] = {add_node->output, sub_node->output};
-    struct IRNode* div_node =
-        chain_emit(ir, &head, &tail, UOP_DIV, div_inputs, 2, NULL, shape, ndim);
-    if (!div_node)
-        return -1;
-
-    struct IRNode* log_node =
-        chain_emit(ir, &head, &tail, UOP_LOG, &div_node->output, 1, NULL, shape, ndim);
-    if (!log_node)
-        return -1;
-
-    struct IRNode* half = chain_fill(ir, &head, &tail, shape, ndim, 0.5f);
-    if (!half)
-        return -1;
-
-    Tensor* mul_inputs[] = {half->output, log_node->output};
-    struct IRNode* mul_node =
-        chain_emit(ir, &head, &tail, UOP_MUL, mul_inputs, 2, NULL, shape, ndim);
-    if (!mul_node)
-        return -1;
-
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor *a = node->inputs[0], *b = node->inputs[1];
+    Chain c           = chain_like(ir, a);
+    Tensor* abs_a     = chain_abs(&c, a);
+    Tensor* neg_abs   = chain_unary(&c, UOP_NEG, abs_a);
+    c.shape           = b->shape;
+    c.ndim            = b->ndim;
+    Tensor* zero      = chain_fill(&c, 0.0f);
+    Tensor* rb        = chain_unary(&c, UOP_RECIP, b);
+    Tensor* lt_b      = chain_binary(&c, UOP_CMPLT, b, zero);
+    Tensor* lt_rb     = chain_binary(&c, UOP_CMPLT, rb, zero);
+    Tensor* signbit_b = chain_binary(&c, UOP_MAX, lt_b, lt_rb);
+    c.shape           = node->output ? node->output->shape : node->output_shape;
+    c.ndim            = node->output ? node->output->ndim : node->output_ndim;
+    chain_where(&c, signbit_b, neg_abs, abs_a);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -1911,105 +1018,278 @@ static ReduceParams* dup_reduce_params(const ReduceParams* src, bool keepdim) {
 }
 
 /**
- * Append the biased variance mean((x - mean(x))^2) to the chain; returns its node, NULL on error.
+ * Append a reduction over the axes of @p axes.
+ * @param c (Chain*)
+ * @param type (UOpType)
+ * @param x (Tensor*)
+ * @param axes (const ReduceParams*)
+ * @param keepdim (bool)
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @return (Tensor*)
  */
-static struct IRNode* build_variance(CMLGraph_t ir, struct IRNode* node, struct IRNode** head,
-                                     struct IRNode** tail) {
-    Tensor* x = node->inputs[0];
-    int xnd   = x->ndim;
-    if (xnd < 1 || xnd > 15)
-        return NULL;
-    int* out_shape = node->output ? node->output->shape : node->output_shape;
-    int out_ndim   = node->output ? node->output->ndim : node->output_ndim;
-    if (!out_shape)
-        return NULL;
-    ReduceParams* rp = (ReduceParams*)node->params;
+static Tensor* chain_reduce(Chain* c, UOpType type, Tensor* x, const ReduceParams* axes,
+                            bool keepdim, const int* shape, int ndim) {
+    ReduceParams* p = c->failed ? NULL : dup_reduce_params(axes, keepdim);
+    if (!p)
+        return chain_push(c, NULL);
+    Tensor* out = chain_emit(c, type, &x, 1, p, shape, ndim);
+    if (!out) {
+        cml_free(p->dims);
+        cml_free(p);
+    }
+    return out;
+}
 
-    int keep_shape[16], full_shape[16];
-    for (int i = 0; i < xnd; i++) {
-        keep_shape[i] = x->shape[i];
-        full_shape[i] = x->shape[i];
+/**
+ * Count the elements each output of a reduction covers.
+ * @param x (const Tensor*)
+ * @param rp (const ReduceParams*)
+ * @param keep_shape (int*) if set, holds x's shape and gets 1 on every reduced axis
+ * @return (float)
+ */
+static float reduced_count(const Tensor* x, const ReduceParams* rp, int* keep_shape) {
+    if (!rp || !rp->dims || rp->num_dims <= 0) {
+        for (int i = 0; keep_shape && i < x->ndim; i++)
+            keep_shape[i] = 1;
+        return (float)x->numel;
     }
     float n = 1.0f;
-    if (rp && rp->dims && rp->num_dims > 0) {
-        for (int i = 0; i < rp->num_dims; i++) {
-            int d = rp->dims[i];
-            if (d < 0)
-                d += xnd;
-            if (d >= 0 && d < xnd) {
-                n *= (float)x->shape[d];
+    for (int i = 0; i < rp->num_dims; i++) {
+        int d = rp->dims[i];
+        if (d < 0)
+            d += x->ndim;
+        if (d >= 0 && d < x->ndim) {
+            n *= (float)x->shape[d];
+            if (keep_shape)
                 keep_shape[d] = 1;
-            }
         }
-    } else {
-        for (int i = 0; i < xnd; i++)
-            keep_shape[i] = 1;
-        n = (float)x->numel;
     }
+    return n;
+}
+
+/**
+ * MEAN: sum(x) / n
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_mean(CMLGraph_t ir, struct IRNode* node) {
+    Tensor* x              = node->inputs[0];
+    const ReduceParams* rp = (const ReduceParams*)node->params;
+    Chain c                = chain_for(ir, node);
+    if (!c.shape)
+        return -1;
+    Tensor* sum   = chain_reduce(&c, UOP_SUM, x, rp, rp && rp->keepdim, c.shape, c.ndim);
+    Tensor* inv_n = chain_fill_dt(&c, 1.0f / reduced_count(x, rp, NULL), x->dtype);
+    chain_binary(&c, UOP_MUL, sum, inv_n);
+    return chain_commit(&c, node);
+}
+
+/**
+ * MIN_REDUCE: neg(max_reduce(neg(x)))
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_min_reduce(CMLGraph_t ir, struct IRNode* node) {
+    Tensor* x              = node->inputs[0];
+    const ReduceParams* rp = (const ReduceParams*)node->params;
+    Chain c                = chain_for(ir, node);
+    if (!c.shape)
+        return -1;
+    Tensor* neg = chain_emit(&c, UOP_NEG, &x, 1, NULL, x->shape, x->ndim);
+    Tensor* max = chain_reduce(&c, UOP_MAX_REDUCE, neg, rp, rp && rp->keepdim, c.shape, c.ndim);
+    chain_unary(&c, UOP_NEG, max);
+    return chain_commit(&c, node);
+}
+
+/**
+ * LOGICAL_NOT: where(x, 0, 1) (nonzero, NaN included, is true)
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_logical_not(CMLGraph_t ir, struct IRNode* node) {
+    Tensor* x    = node->inputs[0];
+    Chain c      = chain_like(ir, x);
+    Tensor* zero = chain_fill(&c, 0.0f);
+    Tensor* one  = chain_fill(&c, 1.0f);
+    chain_where(&c, x, zero, one);
+    return chain_commit(&c, node);
+}
+
+/**
+ * Decompose LOGICAL_AND as where(a, where(b, 1, 0), 0).
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_logical_and(CMLGraph_t ir, struct IRNode* node) {
+    Chain c       = chain_for(ir, node);
+    Tensor* one   = chain_fill(&c, 1.0f);
+    Tensor* zero  = chain_fill(&c, 0.0f);
+    Tensor* inner = chain_where(&c, node->inputs[1], one, zero);
+    Tensor* zero2 = chain_fill(&c, 0.0f);
+    chain_where(&c, node->inputs[0], inner, zero2);
+    return chain_commit(&c, node);
+}
+
+/**
+ * LOGICAL_OR: where(a, 1, where(b, 1, 0))
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_logical_or(CMLGraph_t ir, struct IRNode* node) {
+    Chain c       = chain_for(ir, node);
+    Tensor* one   = chain_fill(&c, 1.0f);
+    Tensor* zero  = chain_fill(&c, 0.0f);
+    Tensor* inner = chain_where(&c, node->inputs[1], one, zero);
+    Tensor* one2  = chain_fill(&c, 1.0f);
+    chain_where(&c, node->inputs[0], one2, inner);
+    return chain_commit(&c, node);
+}
+
+/**
+ * Lower CLAMP to where(x < min, min, where(max < x, max, x)).
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_clamp(CMLGraph_t ir, struct IRNode* node) {
+    Tensor* x           = node->inputs[0];
+    ClampParams* params = (ClampParams*)node->params;
+    Chain c             = chain_like(ir, x);
+    Tensor* max         = chain_fill(&c, params ? params->max_val : INFINITY);
+    Tensor* gt_max      = chain_binary(&c, UOP_CMPLT, max, x);
+    Tensor* inner       = chain_where(&c, gt_max, max, x);
+    Tensor* min         = chain_fill(&c, params ? params->min_val : -INFINITY);
+    Tensor* lt_min      = chain_binary(&c, UOP_CMPLT, x, min);
+    chain_where(&c, lt_min, min, inner);
+    return chain_commit(&c, node);
+}
+
+/**
+ * Lower a hyperbolic function to (exp(x) op exp(-x)) / 2.
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @param op (UOpType)
+ * @return (int)
+ */
+static int decompose_hyperbolic(CMLGraph_t ir, struct IRNode* node, UOpType op) {
+    Tensor* x        = node->inputs[0];
+    Chain c          = chain_like(ir, x);
+    Tensor* exp_x    = chain_unary(&c, UOP_EXP, x);
+    Tensor* neg_x    = chain_unary(&c, UOP_NEG, x);
+    Tensor* exp_neg  = chain_unary(&c, UOP_EXP, neg_x);
+    Tensor* combined = chain_binary(&c, op, exp_x, exp_neg);
+    Tensor* half     = chain_fill(&c, 0.5f);
+    chain_binary(&c, UOP_MUL, combined, half);
+    return chain_commit(&c, node);
+}
+
+/**
+ * SINH: (exp(x) - exp(-x)) / 2
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_sinh(CMLGraph_t ir, struct IRNode* node) {
+    return decompose_hyperbolic(ir, node, UOP_SUB);
+}
+
+/**
+ * COSH: (exp(x) + exp(-x)) / 2
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_cosh(CMLGraph_t ir, struct IRNode* node) {
+    return decompose_hyperbolic(ir, node, UOP_ADD);
+}
+
+/**
+ * ATANH: 0.5 * log((1+x)/(1-x))
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int decompose_atanh(CMLGraph_t ir, struct IRNode* node) {
+    Tensor* x     = node->inputs[0];
+    Chain c       = chain_like(ir, x);
+    Tensor* one   = chain_fill(&c, 1.0f);
+    Tensor* sum   = chain_binary(&c, UOP_ADD, one, x);
+    Tensor* one2  = chain_fill(&c, 1.0f);
+    Tensor* diff  = chain_binary(&c, UOP_SUB, one2, x);
+    Tensor* ratio = chain_binary(&c, UOP_DIV, sum, diff);
+    Tensor* ln    = chain_unary(&c, UOP_LOG, ratio);
+    Tensor* half  = chain_fill(&c, 0.5f);
+    chain_binary(&c, UOP_MUL, half, ln);
+    return chain_commit(&c, node);
+}
+
+/**
+ * Append a RESHAPE or EXPAND of @p x to a new shape.
+ * @param c (Chain*)
+ * @param type (UOpType)
+ * @param x (Tensor*)
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @return (Tensor*)
+ */
+static Tensor* chain_to_shape(Chain* c, UOpType type, Tensor* x, const int* shape, int ndim) {
+    ShapeParams* p = c->failed ? NULL : cml_malloc(sizeof(ShapeParams));
+    if (!p)
+        return chain_push(c, NULL);
+    p->new_ndim  = ndim;
+    p->new_shape = cml_malloc((size_t)ndim * sizeof(int));
+    if (p->new_shape)
+        memcpy(p->new_shape, shape, (size_t)ndim * sizeof(int));
+    else
+        c->failed = true;
+    Tensor* out = chain_emit(c, type, &x, 1, p, shape, ndim);
+    if (!out) {
+        cml_free(p->new_shape);
+        cml_free(p);
+    }
+    return out;
+}
+
+/**
+ * Append the biased variance mean((x - mean(x))^2) of a chain shaped like the node's output.
+ * @param c (Chain*)
+ * @param node (struct IRNode*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_variance(Chain* c, struct IRNode* node) {
+    Tensor* x = node->inputs[0];
+    int xnd   = x->ndim;
+    if (xnd < 1 || xnd > 15 || !c->shape)
+        return chain_push(c, NULL);
+    const ReduceParams* rp = (const ReduceParams*)node->params;
+    int keep_shape[16];
+    memcpy(keep_shape, x->shape, (size_t)xnd * sizeof(int));
+    float n     = reduced_count(x, rp, keep_shape);
     float inv_n = (n > 0) ? 1.0f / n : 0.0f;
 
-    ReduceParams* sp1 = dup_reduce_params(rp, true);
-    if (!sp1)
-        return NULL;
-    struct IRNode* sum1 = create_primitive_node(ir, UOP_SUM, &x, 1, sp1, keep_shape, xnd);
-    if (!sum1)
-        return NULL;
-    chain_append(head, tail, sum1);
-    struct IRNode* invn1 = insert_fill_node(ir, keep_shape, xnd, inv_n);
-    if (!invn1)
-        return NULL;
-    chain_append(head, tail, invn1);
-    Tensor* m1[]         = {sum1->output, invn1->output};
-    struct IRNode* mean1 = create_primitive_node(ir, UOP_MUL, m1, 2, NULL, keep_shape, xnd);
-    if (!mean1)
-        return NULL;
-    chain_append(head, tail, mean1);
+    int *out_shape = c->shape, out_ndim = c->ndim;
+    c->shape      = keep_shape;
+    c->ndim       = xnd;
+    Tensor* sum   = chain_reduce(c, UOP_SUM, x, rp, true, keep_shape, xnd);
+    Tensor* scale = chain_fill(c, inv_n);
+    Tensor* mean  = chain_binary(c, UOP_MUL, sum, scale);
 
-    ExpandParams* ep = cml_malloc(sizeof(ExpandParams));
-    if (!ep)
-        return NULL;
-    ep->new_ndim  = xnd;
-    ep->new_shape = cml_malloc((size_t)xnd * sizeof(int));
-    if (!ep->new_shape) {
-        cml_free(ep);
-        return NULL;
-    }
-    memcpy(ep->new_shape, full_shape, (size_t)xnd * sizeof(int));
-    struct IRNode* meanx =
-        create_primitive_node(ir, UOP_EXPAND, &mean1->output, 1, ep, full_shape, xnd);
-    if (!meanx)
-        return NULL;
-    chain_append(head, tail, meanx);
+    c->shape       = x->shape;
+    Tensor* mean_x = chain_to_shape(c, UOP_EXPAND, mean, x->shape, xnd);
+    Tensor* diff   = chain_binary(c, UOP_SUB, x, mean_x);
+    Tensor* sq     = chain_binary(c, UOP_MUL, diff, diff);
 
-    Tensor* din[]       = {x, meanx->output};
-    struct IRNode* diff = create_primitive_node(ir, UOP_SUB, din, 2, NULL, full_shape, xnd);
-    if (!diff)
-        return NULL;
-    chain_append(head, tail, diff);
-    Tensor* sqin[]    = {diff->output, diff->output};
-    struct IRNode* sq = create_primitive_node(ir, UOP_MUL, sqin, 2, NULL, full_shape, xnd);
-    if (!sq)
-        return NULL;
-    chain_append(head, tail, sq);
-
-    ReduceParams* sp2 = dup_reduce_params(rp, rp ? rp->keepdim : false);
-    if (!sp2)
-        return NULL;
-    struct IRNode* sum2 =
-        create_primitive_node(ir, UOP_SUM, &sq->output, 1, sp2, out_shape, out_ndim);
-    if (!sum2)
-        return NULL;
-    chain_append(head, tail, sum2);
-    struct IRNode* invn2 = insert_fill_node(ir, out_shape, out_ndim, inv_n);
-    if (!invn2)
-        return NULL;
-    chain_append(head, tail, invn2);
-    Tensor* vin[]      = {sum2->output, invn2->output};
-    struct IRNode* var = create_primitive_node(ir, UOP_MUL, vin, 2, NULL, out_shape, out_ndim);
-    if (!var)
-        return NULL;
-    chain_append(head, tail, var);
-    return var;
+    c->shape       = out_shape;
+    c->ndim        = out_ndim;
+    Tensor* sum_sq = chain_reduce(c, UOP_SUM, sq, rp, rp && rp->keepdim, out_shape, out_ndim);
+    Tensor* scale2 = chain_fill(c, inv_n);
+    return chain_binary(c, UOP_MUL, sum_sq, scale2);
 }
 
 /**
@@ -2019,12 +1299,9 @@ static struct IRNode* build_variance(CMLGraph_t ir, struct IRNode* node, struct 
  * @return (int)
  */
 static int decompose_var(CMLGraph_t ir, struct IRNode* node) {
-    struct IRNode *head = NULL, *tail = NULL;
-    struct IRNode* var = build_variance(ir, node, &head, &tail);
-    if (!var)
-        return -1;
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Chain c = chain_for(ir, node);
+    chain_variance(&c, node);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -2034,17 +1311,28 @@ static int decompose_var(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_std(CMLGraph_t ir, struct IRNode* node) {
-    struct IRNode *head = NULL, *tail = NULL;
-    struct IRNode* var = build_variance(ir, node, &head, &tail);
-    if (!var)
-        return -1;
-    int* os            = node->output ? node->output->shape : node->output_shape;
-    int on             = node->output ? node->output->ndim : node->output_ndim;
-    struct IRNode* std = chain_emit(ir, &head, &tail, UOP_SQRT, &var->output, 1, NULL, os, on);
-    if (!std)
-        return -1;
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Chain c     = chain_for(ir, node);
+    Tensor* var = chain_variance(&c, node);
+    chain_unary(&c, UOP_SQRT, var);
+    return chain_commit(&c, node);
+}
+
+/**
+ * Append where(pos, x, alpha * (exp(arg) - 1)), the body ELU, SELU and CELU share.
+ * @param c (Chain*)
+ * @param x (Tensor*)
+ * @param pos (Tensor*)
+ * @param arg (Tensor*)
+ * @param alpha (float)
+ * @return (Tensor*)
+ */
+static Tensor* chain_elu_body(Chain* c, Tensor* x, Tensor* pos, Tensor* arg, float alpha) {
+    Tensor* ex  = chain_unary(c, UOP_EXP, arg);
+    Tensor* one = chain_fill(c, 1.0f);
+    Tensor* em1 = chain_binary(c, UOP_SUB, ex, one);
+    Tensor* k   = chain_fill(c, alpha);
+    Tensor* neg = chain_binary(c, UOP_MUL, em1, k);
+    return chain_where(c, pos, x, neg);
 }
 
 /**
@@ -2056,68 +1344,17 @@ static int decompose_std(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_elu_impl(CMLGraph_t ir, struct IRNode* node, float alpha, float scale) {
-    Tensor* x        = node->inputs[0];
-    int* s           = x->shape;
-    int nd           = x->ndim;
-    struct IRNode *h = NULL, *t = NULL;
-
-    struct IRNode* zero = insert_fill_node(ir, s, nd, 0.0f);
-    if (!zero)
-        return -1;
-    chain_append(&h, &t, zero);
-    Tensor* ci[]        = {zero->output, x};
-    struct IRNode* cond = create_primitive_node(ir, UOP_CMPLT, ci, 2, NULL, s, nd);
-    if (!cond)
-        return -1;
-    chain_append(&h, &t, cond);
-    Tensor* mn[]         = {x, zero->output};
-    struct IRNode* neg_x = create_primitive_node(ir, UOP_MINIMUM, mn, 2, NULL, s, nd);
-    if (!neg_x)
-        return -1;
-    chain_append(&h, &t, neg_x);
-    struct IRNode* ex = create_primitive_node(ir, UOP_EXP, &neg_x->output, 1, NULL, s, nd);
-    if (!ex)
-        return -1;
-    chain_append(&h, &t, ex);
-    struct IRNode* one = insert_fill_node(ir, s, nd, 1.0f);
-    if (!one)
-        return -1;
-    chain_append(&h, &t, one);
-    Tensor* si[]       = {ex->output, one->output};
-    struct IRNode* em1 = create_primitive_node(ir, UOP_SUB, si, 2, NULL, s, nd);
-    if (!em1)
-        return -1;
-    chain_append(&h, &t, em1);
-    struct IRNode* af = insert_fill_node(ir, s, nd, alpha);
-    if (!af)
-        return -1;
-    chain_append(&h, &t, af);
-    Tensor* mi[]       = {em1->output, af->output};
-    struct IRNode* neg = create_primitive_node(ir, UOP_MUL, mi, 2, NULL, s, nd);
-    if (!neg)
-        return -1;
-    chain_append(&h, &t, neg);
-    Tensor* wi[]       = {cond->output, x, neg->output};
-    struct IRNode* res = create_primitive_node(ir, UOP_WHERE, wi, 3, NULL, s, nd);
-    if (!res)
-        return -1;
-    chain_append(&h, &t, res);
-
+    Tensor* x     = node->inputs[0];
+    Chain c       = chain_like(ir, x);
+    Tensor* zero  = chain_fill(&c, 0.0f);
+    Tensor* pos   = chain_binary(&c, UOP_CMPLT, zero, x);
+    Tensor* neg_x = chain_binary(&c, UOP_MINIMUM, x, zero);
+    Tensor* elu   = chain_elu_body(&c, x, pos, neg_x, alpha);
     if (scale != 1.0f) {
-        struct IRNode* sc = insert_fill_node(ir, s, nd, scale);
-        if (!sc)
-            return -1;
-        chain_append(&h, &t, sc);
-        Tensor* smi[]       = {res->output, sc->output};
-        struct IRNode* sres = create_primitive_node(ir, UOP_MUL, smi, 2, NULL, s, nd);
-        if (!sres)
-            return -1;
-        chain_append(&h, &t, sres);
-        res = sres;
+        Tensor* k = chain_fill(&c, scale);
+        chain_binary(&c, UOP_MUL, elu, k);
     }
-    (void)res;
-    replace_node_with_chain(ir, node, h, t);
-    return 0;
+    return chain_commit(&c, node);
 }
 
 /**
@@ -2150,62 +1387,17 @@ static int decompose_selu(CMLGraph_t ir, struct IRNode* node) {
  */
 static int decompose_celu(CMLGraph_t ir, struct IRNode* node) {
     Tensor* x       = node->inputs[0];
-    int* s          = x->shape;
-    int nd          = x->ndim;
     ClampParams* cp = (ClampParams*)node->params;
     float alpha     = cp ? cp->min_val : 1.0f;
     if (alpha == 0.0f)
         return 0;
-    struct IRNode *h = NULL, *t = NULL;
-
-    struct IRNode* zero = insert_fill_node(ir, s, nd, 0.0f);
-    if (!zero)
-        return -1;
-    chain_append(&h, &t, zero);
-    Tensor* ci[]        = {zero->output, x};
-    struct IRNode* cond = create_primitive_node(ir, UOP_CMPLT, ci, 2, NULL, s, nd);
-    if (!cond)
-        return -1;
-    chain_append(&h, &t, cond);
-    struct IRNode* inva = insert_fill_node(ir, s, nd, 1.0f / alpha);
-    if (!inva)
-        return -1;
-    chain_append(&h, &t, inva);
-    Tensor* xi[]      = {x, inva->output};
-    struct IRNode* xa = create_primitive_node(ir, UOP_MUL, xi, 2, NULL, s, nd);
-    if (!xa)
-        return -1;
-    chain_append(&h, &t, xa);
-    struct IRNode* ex = create_primitive_node(ir, UOP_EXP, &xa->output, 1, NULL, s, nd);
-    if (!ex)
-        return -1;
-    chain_append(&h, &t, ex);
-    struct IRNode* one = insert_fill_node(ir, s, nd, 1.0f);
-    if (!one)
-        return -1;
-    chain_append(&h, &t, one);
-    Tensor* si[]       = {ex->output, one->output};
-    struct IRNode* em1 = create_primitive_node(ir, UOP_SUB, si, 2, NULL, s, nd);
-    if (!em1)
-        return -1;
-    chain_append(&h, &t, em1);
-    struct IRNode* af = insert_fill_node(ir, s, nd, alpha);
-    if (!af)
-        return -1;
-    chain_append(&h, &t, af);
-    Tensor* mi[]       = {em1->output, af->output};
-    struct IRNode* neg = create_primitive_node(ir, UOP_MUL, mi, 2, NULL, s, nd);
-    if (!neg)
-        return -1;
-    chain_append(&h, &t, neg);
-    Tensor* wi[]       = {cond->output, x, neg->output};
-    struct IRNode* res = create_primitive_node(ir, UOP_WHERE, wi, 3, NULL, s, nd);
-    if (!res)
-        return -1;
-    chain_append(&h, &t, res);
-    (void)res;
-    replace_node_with_chain(ir, node, h, t);
-    return 0;
+    Chain c        = chain_like(ir, x);
+    Tensor* zero   = chain_fill(&c, 0.0f);
+    Tensor* pos    = chain_binary(&c, UOP_CMPLT, zero, x);
+    Tensor* inv    = chain_fill(&c, 1.0f / alpha);
+    Tensor* scaled = chain_binary(&c, UOP_MUL, x, inv);
+    chain_elu_body(&c, x, pos, scaled, alpha);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -2215,37 +1407,14 @@ static int decompose_celu(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_softsign(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x        = node->inputs[0];
-    int* s           = x->shape;
-    int nd           = x->ndim;
-    struct IRNode *h = NULL, *t = NULL;
-
-    struct IRNode* negx = create_primitive_node(ir, UOP_NEG, &x, 1, NULL, s, nd);
-    if (!negx)
-        return -1;
-    chain_append(&h, &t, negx);
-    Tensor* mi[]        = {x, negx->output};
-    struct IRNode* absx = create_primitive_node(ir, UOP_MAX, mi, 2, NULL, s, nd);
-    if (!absx)
-        return -1;
-    chain_append(&h, &t, absx);
-    struct IRNode* one = insert_fill_node(ir, s, nd, 1.0f);
-    if (!one)
-        return -1;
-    chain_append(&h, &t, one);
-    Tensor* ai[]         = {one->output, absx->output};
-    struct IRNode* denom = create_primitive_node(ir, UOP_ADD, ai, 2, NULL, s, nd);
-    if (!denom)
-        return -1;
-    chain_append(&h, &t, denom);
-    Tensor* di[]       = {x, denom->output};
-    struct IRNode* res = create_primitive_node(ir, UOP_DIV, di, 2, NULL, s, nd);
-    if (!res)
-        return -1;
-    chain_append(&h, &t, res);
-    (void)res;
-    replace_node_with_chain(ir, node, h, t);
-    return 0;
+    Tensor* x     = node->inputs[0];
+    Chain c       = chain_like(ir, x);
+    Tensor* neg   = chain_unary(&c, UOP_NEG, x);
+    Tensor* abs_x = chain_binary(&c, UOP_MAX, x, neg);
+    Tensor* one   = chain_fill(&c, 1.0f);
+    Tensor* denom = chain_binary(&c, UOP_ADD, one, abs_x);
+    chain_binary(&c, UOP_DIV, x, denom);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -2255,21 +1424,11 @@ static int decompose_softsign(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_neg(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x        = node->inputs[0];
-    int* s           = x->shape;
-    int nd           = x->ndim;
-    struct IRNode *h = NULL, *t = NULL;
-    struct IRNode* m1 = insert_fill_node_dt(ir, s, nd, -1.0f, neg_fill_dtype(x->dtype));
-    if (!m1)
-        return -1;
-    chain_append(&h, &t, m1);
-    Tensor* mi[]     = {x, m1->output};
-    struct IRNode* r = create_primitive_node(ir, UOP_MUL, mi, 2, NULL, s, nd);
-    if (!r)
-        return -1;
-    chain_append(&h, &t, r);
-    replace_node_with_chain(ir, node, h, t);
-    return 0;
+    Tensor* x         = node->inputs[0];
+    Chain c           = chain_like(ir, x);
+    Tensor* minus_one = chain_fill_dt(&c, -1.0f, neg_fill_dtype(x->dtype));
+    chain_binary(&c, UOP_MUL, x, minus_one);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -2281,29 +1440,16 @@ static int decompose_neg(CMLGraph_t ir, struct IRNode* node) {
 static int decompose_sub(CMLGraph_t ir, struct IRNode* node) {
     if (node->num_inputs < 2)
         return 0;
-    Tensor* a = node->inputs[0];
-    Tensor* b = node->inputs[1];
-    int* os   = node->output ? node->output->shape : node->output_shape;
-    int on    = node->output ? node->output->ndim : node->output_ndim;
+    Tensor *a = node->inputs[0], *b = node->inputs[1];
+    int* os = node->output ? node->output->shape : node->output_shape;
+    int on  = node->output ? node->output->ndim : node->output_ndim;
     if (!os)
         return -1;
-    struct IRNode *h = NULL, *t = NULL;
-    struct IRNode* m1 = insert_fill_node_dt(ir, b->shape, b->ndim, -1.0f, neg_fill_dtype(b->dtype));
-    if (!m1)
-        return -1;
-    chain_append(&h, &t, m1);
-    Tensor* ni[]      = {b, m1->output};
-    struct IRNode* nb = create_primitive_node(ir, UOP_MUL, ni, 2, NULL, b->shape, b->ndim);
-    if (!nb)
-        return -1;
-    chain_append(&h, &t, nb);
-    Tensor* ai[]     = {a, nb->output};
-    struct IRNode* r = create_primitive_node(ir, UOP_ADD, ai, 2, NULL, os, on);
-    if (!r)
-        return -1;
-    chain_append(&h, &t, r);
-    replace_node_with_chain(ir, node, h, t);
-    return 0;
+    Chain c           = chain_like(ir, b);
+    Tensor* minus_one = chain_fill_dt(&c, -1.0f, neg_fill_dtype(b->dtype));
+    Tensor* neg_b     = chain_binary(&c, UOP_MUL, b, minus_one);
+    chain_emit(&c, UOP_ADD, (Tensor*[]){a, neg_b}, 2, NULL, os, on);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -2313,132 +1459,184 @@ static int decompose_sub(CMLGraph_t ir, struct IRNode* node) {
  * @return (int)
  */
 static int decompose_flatten(CMLGraph_t ir, struct IRNode* node) {
-    Tensor* x = node->inputs[0];
-    int* os   = node->output ? node->output->shape : node->output_shape;
-    int on    = node->output ? node->output->ndim : node->output_ndim;
-    if (!os || on <= 0)
+    Chain c = chain_for(ir, node);
+    if (!c.shape || c.ndim <= 0)
         return -1;
-    ReshapeParams* rp = cml_malloc(sizeof(ReshapeParams));
-    if (!rp)
-        return -1;
-    rp->new_ndim  = on;
-    rp->new_shape = cml_malloc((size_t)on * sizeof(int));
-    if (!rp->new_shape) {
-        cml_free(rp);
-        return -1;
-    }
-    memcpy(rp->new_shape, os, (size_t)on * sizeof(int));
-    struct IRNode *h = NULL, *t = NULL;
-    struct IRNode* r = create_primitive_node(ir, UOP_RESHAPE, &x, 1, rp, os, on);
-    if (!r) {
-        cml_free(rp->new_shape);
-        cml_free(rp);
-        return -1;
-    }
-    chain_append(&h, &t, r);
-    replace_node_with_chain(ir, node, h, t);
-    return 0;
+    chain_to_shape(&c, UOP_RESHAPE, node->inputs[0], c.shape, c.ndim);
+    return chain_commit(&c, node);
 }
 
 /**
- * Append an UNFOLD of the last axis into [..., num_windows, ks] and return its node.
+ * Append an UNFOLD of the last axis into [..., num_windows, ks].
+ * @param c (Chain*)
+ * @param in (Tensor*)
+ * @param ks (int)
+ * @param stride (int)
+ * @return (Tensor*)
  */
-static struct IRNode* insert_unfold_last(CMLGraph_t ir, Tensor* in, int in_nd, int ks, int stride,
-                                         struct IRNode** head, struct IRNode** tail) {
-    int L  = in->shape[in_nd - 1];
-    int nw = (L - ks) / stride + 1;
-    int out_shape[16];
-    for (int i = 0; i < in_nd - 1; i++)
-        out_shape[i] = in->shape[i];
-    out_shape[in_nd - 1] = nw;
-    out_shape[in_nd]     = ks;
-    UnfoldParams* up     = cml_malloc(sizeof(UnfoldParams));
+static Tensor* chain_unfold_last(Chain* c, Tensor* in, int ks, int stride) {
+    UnfoldParams* up = c->failed ? NULL : cml_malloc(sizeof(UnfoldParams));
     if (!up)
-        return NULL;
-    up->kernel_size  = ks;
-    up->stride       = stride;
-    struct IRNode* n = create_primitive_node(ir, UOP_UNFOLD, &in, 1, up, out_shape, in_nd + 1);
-    if (!n) {
-        cml_free(up);
-        return NULL;
-    }
-    chain_append(head, tail, n);
-    return n;
-}
-
-/** FOLD (col2im, adjoint of unfold): [..., nw, ks] -> [..., out_len] scatter-add. */
-static struct IRNode* insert_fold_last(CMLGraph_t ir, Tensor* in, int in_nd, int ks, int stride,
-                                       int out_len, struct IRNode** head, struct IRNode** tail) {
-    int out_shape[16];
-    for (int i = 0; i < in_nd - 2; i++)
-        out_shape[i] = in->shape[i];
-    out_shape[in_nd - 2] = out_len;
-    FoldParams* fp       = cml_malloc(sizeof(FoldParams));
-    if (!fp)
-        return NULL;
-    fp->kernel_size  = ks;
-    fp->stride       = stride;
-    fp->output_len   = out_len;
-    struct IRNode* n = create_primitive_node(ir, UOP_FOLD, &in, 1, fp, out_shape, in_nd - 1);
-    if (!n) {
-        cml_free(fp);
-        return NULL;
-    }
-    chain_append(head, tail, n);
-    return n;
-}
-
-/** PERMUTE `in` (ndim nd) by `perm`; out_shape[i] = in->shape[perm[i]]. */
-static struct IRNode* insert_permute(CMLGraph_t ir, Tensor* in, int nd, const int* perm,
-                                     struct IRNode** head, struct IRNode** tail) {
-    int out_shape[16];
-    for (int i = 0; i < nd; i++)
-        out_shape[i] = in->shape[perm[i]];
-    PermuteParams* pp = cml_malloc(sizeof(PermuteParams));
-    if (!pp)
-        return NULL;
-    pp->num_dims = nd;
-    pp->perm     = cml_malloc((size_t)nd * sizeof(int));
-    if (!pp->perm) {
-        cml_free(pp);
-        return NULL;
-    }
-    memcpy(pp->perm, perm, (size_t)nd * sizeof(int));
-    struct IRNode* n = create_primitive_node(ir, UOP_PERMUTE, &in, 1, pp, out_shape, nd);
-    if (!n) {
-        cml_free(pp->perm);
-        cml_free(pp);
-        return NULL;
-    }
-    chain_append(head, tail, n);
-    return n;
-}
-
-/** Reduce (SUM or MAX_REDUCE) the LAST axis of `in` (ndim nd), keepdim=false. */
-static struct IRNode* insert_reduce_last(CMLGraph_t ir, Tensor* in, int nd, UOpType rtype,
-                                         struct IRNode** head, struct IRNode** tail) {
-    int out_shape[16];
+        return chain_push(c, NULL);
+    up->kernel_size = ks;
+    up->stride      = stride;
+    int nd          = in->ndim, out_shape[16];
     for (int i = 0; i < nd - 1; i++)
         out_shape[i] = in->shape[i];
-    ReduceParams* rp = cml_malloc(sizeof(ReduceParams));
-    if (!rp)
-        return NULL;
-    rp->num_dims = 1;
-    rp->keepdim  = false;
-    rp->dims     = cml_malloc(sizeof(int));
-    if (!rp->dims) {
-        cml_free(rp);
-        return NULL;
+    out_shape[nd - 1] = (in->shape[nd - 1] - ks) / stride + 1;
+    out_shape[nd]     = ks;
+    Tensor* out       = chain_emit(c, UOP_UNFOLD, &in, 1, up, out_shape, nd + 1);
+    if (!out)
+        cml_free(up);
+    return out;
+}
+
+/**
+ * Append a FOLD (col2im, adjoint of unfold): [..., nw, ks] -> [..., out_len] scatter-add.
+ * @param c (Chain*)
+ * @param in (Tensor*)
+ * @param ks (int)
+ * @param stride (int)
+ * @param out_len (int)
+ * @return (Tensor*)
+ */
+static Tensor* chain_fold_last(Chain* c, Tensor* in, int ks, int stride, int out_len) {
+    FoldParams* fp = c->failed ? NULL : cml_malloc(sizeof(FoldParams));
+    if (!fp)
+        return chain_push(c, NULL);
+    fp->kernel_size = ks;
+    fp->stride      = stride;
+    fp->output_len  = out_len;
+    int nd          = in->ndim, out_shape[16];
+    for (int i = 0; i < nd - 2; i++)
+        out_shape[i] = in->shape[i];
+    out_shape[nd - 2] = out_len;
+    Tensor* out       = chain_emit(c, UOP_FOLD, &in, 1, fp, out_shape, nd - 1);
+    if (!out)
+        cml_free(fp);
+    return out;
+}
+
+/**
+ * Append a PERMUTE of @p in; out_shape[i] = in->shape[perm[i]].
+ * @param c (Chain*)
+ * @param in (Tensor*)
+ * @param perm (const int*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_permute(Chain* c, Tensor* in, const int* perm) {
+    PermuteParams* pp = c->failed ? NULL : cml_malloc(sizeof(PermuteParams));
+    if (!pp)
+        return chain_push(c, NULL);
+    int nd = in->ndim, out_shape[16];
+    for (int i = 0; i < nd; i++)
+        out_shape[i] = in->shape[perm[i]];
+    pp->num_dims = nd;
+    pp->perm     = cml_malloc((size_t)nd * sizeof(int));
+    if (pp->perm)
+        memcpy(pp->perm, perm, (size_t)nd * sizeof(int));
+    else
+        c->failed = true;
+    Tensor* out = chain_emit(c, UOP_PERMUTE, &in, 1, pp, out_shape, nd);
+    if (!out) {
+        cml_free(pp->perm);
+        cml_free(pp);
     }
-    rp->dims[0]      = nd - 1;
-    struct IRNode* n = create_primitive_node(ir, rtype, &in, 1, rp, out_shape, nd - 1);
-    if (!n) {
-        cml_free(rp->dims);
-        cml_free(rp);
-        return NULL;
+    return out;
+}
+
+/**
+ * Append a constant PAD by (before, after) pairs per axis.
+ * @param c (Chain*)
+ * @param in (Tensor*)
+ * @param widths (const int*)
+ * @param value (float)
+ * @return (Tensor*)
+ */
+static Tensor* chain_pad(Chain* c, Tensor* in, const int* widths, float value) {
+    PadParams* pd = c->failed ? NULL : cml_malloc(sizeof(PadParams));
+    if (!pd)
+        return chain_push(c, NULL);
+    int nd = in->ndim, out_shape[16];
+    for (int i = 0; i < nd; i++)
+        out_shape[i] = in->shape[i] + widths[2 * i] + widths[2 * i + 1];
+    pd->num_dims   = nd;
+    pd->mode       = PAD_CONSTANT;
+    pd->value      = value;
+    pd->pad_widths = cml_malloc(2 * (size_t)nd * sizeof(int));
+    if (pd->pad_widths)
+        memcpy(pd->pad_widths, widths, 2 * (size_t)nd * sizeof(int));
+    else
+        c->failed = true;
+    Tensor* out = chain_emit(c, UOP_PAD, &in, 1, pd, out_shape, nd);
+    if (!out) {
+        cml_free(pd->pad_widths);
+        cml_free(pd);
     }
-    chain_append(head, tail, n);
-    return n;
+    return out;
+}
+
+/**
+ * Append a SHRINK that removes pad[i] elements from both ends of spatial axis 2 + i.
+ * @param c (Chain*)
+ * @param in (Tensor*)
+ * @param pad (const int*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_crop(Chain* c, Tensor* in, const int* pad) {
+    ShrinkParams* sp = c->failed ? NULL : cml_malloc(sizeof(ShrinkParams));
+    if (!sp)
+        return chain_push(c, NULL);
+    int nd       = in->ndim, out_shape[16];
+    sp->num_dims = nd;
+    sp->starts   = cml_malloc((size_t)nd * sizeof(int));
+    sp->ends     = cml_malloc((size_t)nd * sizeof(int));
+    if (!sp->starts || !sp->ends)
+        c->failed = true;
+    for (int i = 0; !c->failed && i < nd; i++) {
+        int cut       = i < 2 ? 0 : pad[i - 2];
+        sp->starts[i] = cut;
+        sp->ends[i]   = in->shape[i] - cut;
+        out_shape[i]  = in->shape[i] - 2 * cut;
+    }
+    Tensor* out = chain_emit(c, UOP_SHRINK, &in, 1, sp, out_shape, nd);
+    if (!out) {
+        cml_free(sp->starts);
+        cml_free(sp->ends);
+        cml_free(sp);
+    }
+    return out;
+}
+
+/**
+ * Append y + bias, one bias value per channel; returns @p y when no usable bias is given.
+ * @param c (Chain*)
+ * @param y (Tensor*)
+ * @param bias (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_add_bias(Chain* c, Tensor* y, Tensor* bias) {
+    if (c->failed || !bias || bias->ndim != 1 || bias->shape[0] != y->shape[1])
+        return y;
+    int per_channel[5] = {1, y->shape[1], 1, 1, 1};
+    Tensor* br         = chain_to_shape(c, UOP_RESHAPE, bias, per_channel, y->ndim);
+    Tensor* be         = chain_to_shape(c, UOP_EXPAND, br, y->shape, y->ndim);
+    return chain_emit(c, UOP_ADD, (Tensor*[]){y, be}, 2, NULL, y->shape, y->ndim);
+}
+
+/**
+ * Append a reduction of the last axis, without keeping it.
+ * @param c (Chain*)
+ * @param type (UOpType)
+ * @param in (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* chain_reduce_last(Chain* c, UOpType type, Tensor* in) {
+    if (c->failed)
+        return NULL;
+    int last        = in->ndim - 1;
+    ReduceParams rp = {&last, 1, false};
+    return chain_reduce(c, type, in, &rp, false, in->shape, last);
 }
 
 /**
@@ -2467,84 +1665,27 @@ static int decompose_pool2d(CMLGraph_t ir, struct IRNode* node, bool is_max) {
     if (!is_max && (ph > 0 || pw > 0) && !p->count_include_pad)
         return 0;
 
-    int N = x->shape[0], C = x->shape[1];
-    struct IRNode *head = NULL, *tail = NULL;
+    Chain c     = chain_for(ir, node);
     Tensor* cur = x;
-    int Hp = x->shape[2], Wp = x->shape[3];
+    if (ph > 0 || pw > 0)
+        cur = chain_pad(&c, cur, (int[]){0, 0, 0, 0, ph, ph, pw, pw}, is_max ? -INFINITY : 0.0f);
 
-    if (ph > 0 || pw > 0) {
-        PadParams* pd = cml_malloc(sizeof(PadParams));
-        if (!pd)
-            return -1;
-        pd->num_dims   = 4;
-        pd->mode       = PAD_CONSTANT;
-        pd->value      = is_max ? -INFINITY : 0.0f;
-        pd->pad_widths = cml_malloc(8 * sizeof(int));
-        if (!pd->pad_widths) {
-            cml_free(pd);
-            return -1;
-        }
-        int pw_arr[8] = {0, 0, 0, 0, ph, ph, pw, pw};
-        memcpy(pd->pad_widths, pw_arr, 8 * sizeof(int));
-        Hp                  = x->shape[2] + 2 * ph;
-        Wp                  = x->shape[3] + 2 * pw;
-        int ps[4]           = {N, C, Hp, Wp};
-        struct IRNode* padn = create_primitive_node(ir, UOP_PAD, &cur, 1, pd, ps, 4);
-        if (!padn) {
-            cml_free(pd->pad_widths);
-            cml_free(pd);
-            return -1;
-        }
-        chain_append(&head, &tail, padn);
-        cur = padn->output;
-    }
-
-    int OH        = (Hp - kh) / sh + 1;
-    int OW        = (Wp - kw) / sw + 1;
     UOpType rtype = is_max ? UOP_MAX_REDUCE : UOP_SUM;
+    cur           = chain_unfold_last(&c, cur, kw, sw);
+    cur           = chain_permute(&c, cur, (int[]){0, 1, 3, 4, 2});
+    cur           = chain_unfold_last(&c, cur, kh, sh);
+    cur           = chain_reduce_last(&c, rtype, cur);
+    cur           = chain_permute(&c, cur, (int[]){0, 1, 2, 4, 3});
+    cur           = chain_reduce_last(&c, rtype, cur);
+    cur           = chain_permute(&c, cur, (int[]){0, 1, 3, 2});
 
-    struct IRNode* uW = insert_unfold_last(ir, cur, 4, kw, sw, &head, &tail);
-    if (!uW)
-        return -1;
-    int pA[5]          = {0, 1, 3, 4, 2};
-    struct IRNode* pmA = insert_permute(ir, uW->output, 5, pA, &head, &tail);
-    if (!pmA)
-        return -1;
-    struct IRNode* uH = insert_unfold_last(ir, pmA->output, 5, kh, sh, &head, &tail);
-    if (!uH)
-        return -1;
-    struct IRNode* r1 = insert_reduce_last(ir, uH->output, 6, rtype, &head, &tail);
-    if (!r1)
-        return -1;
-    int pB[5]          = {0, 1, 2, 4, 3};
-    struct IRNode* pmB = insert_permute(ir, r1->output, 5, pB, &head, &tail);
-    if (!pmB)
-        return -1;
-    struct IRNode* r2 = insert_reduce_last(ir, pmB->output, 5, rtype, &head, &tail);
-    if (!r2)
-        return -1;
-    int pC[4]          = {0, 1, 3, 2};
-    struct IRNode* pmC = insert_permute(ir, r2->output, 4, pC, &head, &tail);
-    if (!pmC)
-        return -1;
-    struct IRNode* result = pmC;
-
-    if (!is_max) {
-        int os[4]            = {N, C, OH, OW};
-        float inv            = (kh * kw > 0) ? 1.0f / (float)(kh * kw) : 0.0f;
-        struct IRNode* filln = chain_fill(ir, &head, &tail, os, 4, inv);
-        if (!filln)
-            return -1;
-        Tensor* mi[]       = {result->output, filln->output};
-        struct IRNode* mul = chain_emit(ir, &head, &tail, UOP_MUL, mi, 2, NULL, os, 4);
-        if (!mul)
-            return -1;
-        result = mul;
+    if (!is_max && !c.failed) {
+        c.shape     = cur->shape;
+        c.ndim      = cur->ndim;
+        Tensor* inv = chain_fill(&c, (kh * kw > 0) ? 1.0f / (float)(kh * kw) : 0.0f);
+        chain_binary(&c, UOP_MUL, cur, inv);
     }
-
-    (void)result;
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    return chain_commit(&c, node);
 }
 
 /**
@@ -2564,52 +1705,6 @@ static int decompose_maxpool2d(CMLGraph_t ir, struct IRNode* node) {
  */
 static int decompose_avgpool2d(CMLGraph_t ir, struct IRNode* node) {
     return decompose_pool2d(ir, node, false);
-}
-
-/** RESHAPE `in` to new_shape (must be same numel; contiguous view). */
-static struct IRNode* insert_reshape(CMLGraph_t ir, Tensor* in, const int* new_shape, int new_nd,
-                                     struct IRNode** head, struct IRNode** tail) {
-    ReshapeParams* rp = cml_malloc(sizeof(ReshapeParams));
-    if (!rp)
-        return NULL;
-    rp->new_ndim  = new_nd;
-    rp->new_shape = cml_malloc((size_t)new_nd * sizeof(int));
-    if (!rp->new_shape) {
-        cml_free(rp);
-        return NULL;
-    }
-    memcpy(rp->new_shape, new_shape, (size_t)new_nd * sizeof(int));
-    struct IRNode* n = create_primitive_node(ir, UOP_RESHAPE, &in, 1, rp, (int*)new_shape, new_nd);
-    if (!n) {
-        cml_free(rp->new_shape);
-        cml_free(rp);
-        return NULL;
-    }
-    chain_append(head, tail, n);
-    return n;
-}
-
-/** EXPAND (broadcast) `in` to new_shape. */
-static struct IRNode* insert_expand(CMLGraph_t ir, Tensor* in, const int* new_shape, int new_nd,
-                                    struct IRNode** head, struct IRNode** tail) {
-    ExpandParams* ep = cml_malloc(sizeof(ExpandParams));
-    if (!ep)
-        return NULL;
-    ep->new_ndim  = new_nd;
-    ep->new_shape = cml_malloc((size_t)new_nd * sizeof(int));
-    if (!ep->new_shape) {
-        cml_free(ep);
-        return NULL;
-    }
-    memcpy(ep->new_shape, new_shape, (size_t)new_nd * sizeof(int));
-    struct IRNode* n = create_primitive_node(ir, UOP_EXPAND, &in, 1, ep, (int*)new_shape, new_nd);
-    if (!n) {
-        cml_free(ep->new_shape);
-        cml_free(ep);
-        return NULL;
-    }
-    chain_append(head, tail, n);
-    return n;
 }
 
 /**
@@ -2639,110 +1734,35 @@ static int decompose_conv3d(CMLGraph_t ir, struct IRNode* node) {
 
     int N  = x->shape[0];
     int Dp = x->shape[2], Hp = x->shape[3], Wp = x->shape[4];
-    struct IRNode *head = NULL, *tail = NULL;
+    Chain c     = chain_for(ir, node);
     Tensor* cur = x;
 
     if (pd > 0 || ph > 0 || pw > 0) {
-        PadParams* pdp = cml_malloc(sizeof(PadParams));
-        if (!pdp)
-            return -1;
-        pdp->num_dims   = 5;
-        pdp->mode       = PAD_CONSTANT;
-        pdp->value      = 0.0f;
-        pdp->pad_widths = cml_malloc(10 * sizeof(int));
-        if (!pdp->pad_widths) {
-            cml_free(pdp);
-            return -1;
-        }
-        int pwv[10] = {0, 0, 0, 0, pd, pd, ph, ph, pw, pw};
-        memcpy(pdp->pad_widths, pwv, 10 * sizeof(int));
-        Dp                  = x->shape[2] + 2 * pd;
-        Hp                  = x->shape[3] + 2 * ph;
-        Wp                  = x->shape[4] + 2 * pw;
-        int ps[5]           = {N, Cin, Dp, Hp, Wp};
-        struct IRNode* padn = create_primitive_node(ir, UOP_PAD, &cur, 1, pdp, ps, 5);
-        if (!padn) {
-            cml_free(pdp->pad_widths);
-            cml_free(pdp);
-            return -1;
-        }
-        chain_append(&head, &tail, padn);
-        cur = padn->output;
+        cur = chain_pad(&c, cur, (int[]){0, 0, 0, 0, pd, pd, ph, ph, pw, pw}, 0.0f);
+        Dp += 2 * pd;
+        Hp += 2 * ph;
+        Wp += 2 * pw;
     }
 
     int OD = (Dp - kd) / sd + 1, OH = (Hp - kh) / sh + 1, OW = (Wp - kw) / sw + 1;
     int K = Cin * kd * kh * kw, M = OD * OH * OW;
 
-    struct IRNode* uW = insert_unfold_last(ir, cur, 5, kw, sw, &head, &tail);
-    if (!uW)
-        return -1;
-    int pA[6]          = {0, 1, 2, 4, 5, 3};
-    struct IRNode* pmA = insert_permute(ir, uW->output, 6, pA, &head, &tail);
-    if (!pmA)
-        return -1;
-    struct IRNode* uH = insert_unfold_last(ir, pmA->output, 6, kh, sh, &head, &tail);
-    if (!uH)
-        return -1;
-    int pB[7]          = {0, 1, 3, 4, 5, 6, 2};
-    struct IRNode* pmB = insert_permute(ir, uH->output, 7, pB, &head, &tail);
-    if (!pmB)
-        return -1;
-    struct IRNode* uD = insert_unfold_last(ir, pmB->output, 7, kd, sd, &head, &tail);
-    if (!uD)
-        return -1;
-    int pC[8]          = {0, 6, 4, 2, 1, 7, 5, 3};
-    struct IRNode* pmC = insert_permute(ir, uD->output, 8, pC, &head, &tail);
-    if (!pmC)
-        return -1;
-    int im_shape[2]   = {N * M, K};
-    struct IRNode* im = insert_reshape(ir, pmC->output, im_shape, 2, &head, &tail);
-    if (!im)
-        return -1;
+    cur        = chain_unfold_last(&c, cur, kw, sw);
+    cur        = chain_permute(&c, cur, (int[]){0, 1, 2, 4, 5, 3});
+    cur        = chain_unfold_last(&c, cur, kh, sh);
+    cur        = chain_permute(&c, cur, (int[]){0, 1, 3, 4, 5, 6, 2});
+    cur        = chain_unfold_last(&c, cur, kd, sd);
+    cur        = chain_permute(&c, cur, (int[]){0, 6, 4, 2, 1, 7, 5, 3});
+    Tensor* im = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){N * M, K}, 2);
 
-    int wr_shape[2]   = {Cout, K};
-    struct IRNode* wr = insert_reshape(ir, w, wr_shape, 2, &head, &tail);
-    if (!wr)
-        return -1;
-    int wtp[2]        = {1, 0};
-    struct IRNode* wt = insert_permute(ir, wr->output, 2, wtp, &head, &tail);
-    if (!wt)
-        return -1;
+    Tensor* wt = chain_to_shape(&c, UOP_RESHAPE, w, (int[]){Cout, K}, 2);
+    wt         = chain_permute(&c, wt, (int[]){1, 0});
 
-    Tensor* mm_in[]   = {im->output, wt->output};
-    int mm_shape[2]   = {N * M, Cout};
-    struct IRNode* mm = chain_emit(ir, &head, &tail, UOP_MATMUL, mm_in, 2, NULL, mm_shape, 2);
-    if (!mm)
-        return -1;
-
-    int r5_shape[5]   = {N, OD, OH, OW, Cout};
-    struct IRNode* r5 = insert_reshape(ir, mm->output, r5_shape, 5, &head, &tail);
-    if (!r5)
-        return -1;
-    int pD[5]          = {0, 4, 1, 2, 3};
-    struct IRNode* pmD = insert_permute(ir, r5->output, 5, pD, &head, &tail);
-    if (!pmD)
-        return -1;
-    struct IRNode* result = pmD;
-
-    if (bias && bias->ndim == 1 && bias->shape[0] == Cout) {
-        int br_shape[5]   = {1, Cout, 1, 1, 1};
-        struct IRNode* br = insert_reshape(ir, bias, br_shape, 5, &head, &tail);
-        if (!br)
-            return -1;
-        int be_shape[5]   = {N, Cout, OD, OH, OW};
-        struct IRNode* be = insert_expand(ir, br->output, be_shape, 5, &head, &tail);
-        if (!be)
-            return -1;
-        Tensor* ain[]      = {result->output, be->output};
-        struct IRNode* add = chain_emit(ir, &head, &tail, UOP_ADD, ain, 2, NULL, be_shape, 5);
-        if (!add)
-            return -1;
-        result = add;
-    }
-
-    (void)result;
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    cur = chain_emit(&c, UOP_MATMUL, (Tensor*[]){im, wt}, 2, NULL, (int[]){N * M, Cout}, 2);
+    cur = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){N, OD, OH, OW, Cout}, 5);
+    cur = chain_permute(&c, cur, (int[]){0, 4, 1, 2, 3});
+    chain_add_bias(&c, cur, bias);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -2772,101 +1792,26 @@ static int decompose_conv_transpose2d(CMLGraph_t ir, struct IRNode* node) {
         return 0;
 
     int OHf = (H - 1) * sh + kh, OWf = (W - 1) * sw + kw;
-    int OH = OHf - 2 * ph, OW = OWf - 2 * pw;
-    if (OH <= 0 || OW <= 0)
+    if (OHf - 2 * ph <= 0 || OWf - 2 * pw <= 0)
         return 0;
 
-    struct IRNode *head = NULL, *tail = NULL;
+    int rows = N * H * W, cols = Cout * kh * kw;
+    Chain c    = chain_for(ir, node);
+    Tensor* xr = chain_permute(&c, x, (int[]){0, 2, 3, 1});
+    xr         = chain_to_shape(&c, UOP_RESHAPE, xr, (int[]){rows, Cin}, 2);
+    Tensor* wr = chain_to_shape(&c, UOP_RESHAPE, w, (int[]){Cin, cols}, 2);
 
-    int pA[4]         = {0, 2, 3, 1};
-    struct IRNode* xp = insert_permute(ir, x, 4, pA, &head, &tail);
-    if (!xp)
-        return -1;
-    int xr_s[2]       = {N * H * W, Cin};
-    struct IRNode* xr = insert_reshape(ir, xp->output, xr_s, 2, &head, &tail);
-    if (!xr)
-        return -1;
-    int wr_s[2]       = {Cin, Cout * kh * kw};
-    struct IRNode* wr = insert_reshape(ir, w, wr_s, 2, &head, &tail);
-    if (!wr)
-        return -1;
-    Tensor* mmin[]    = {xr->output, wr->output};
-    int mm_s[2]       = {N * H * W, Cout * kh * kw};
-    struct IRNode* mm = chain_emit(ir, &head, &tail, UOP_MATMUL, mmin, 2, NULL, mm_s, 2);
-    if (!mm)
-        return -1;
-    int c6_s[6]       = {N, H, W, Cout, kh, kw};
-    struct IRNode* c6 = insert_reshape(ir, mm->output, c6_s, 6, &head, &tail);
-    if (!c6)
-        return -1;
-
-    int pW[6]          = {0, 1, 3, 4, 2, 5};
-    struct IRNode* pmW = insert_permute(ir, c6->output, 6, pW, &head, &tail);
-    if (!pmW)
-        return -1;
-    struct IRNode* fW = insert_fold_last(ir, pmW->output, 6, kw, sw, OWf, &head, &tail);
-    if (!fW)
-        return -1;
-    int pH[5]          = {0, 2, 4, 1, 3};
-    struct IRNode* pmH = insert_permute(ir, fW->output, 5, pH, &head, &tail);
-    if (!pmH)
-        return -1;
-    struct IRNode* fH = insert_fold_last(ir, pmH->output, 5, kh, sh, OHf, &head, &tail);
-    if (!fH)
-        return -1;
-    int pO[4]          = {0, 1, 3, 2};
-    struct IRNode* pmO = insert_permute(ir, fH->output, 4, pO, &head, &tail);
-    if (!pmO)
-        return -1;
-    struct IRNode* result = pmO;
-
-    if (ph > 0 || pw > 0) {
-        ShrinkParams* shp = cml_malloc(sizeof(ShrinkParams));
-        if (!shp)
-            return -1;
-        shp->num_dims = 4;
-        shp->starts   = cml_malloc(4 * sizeof(int));
-        shp->ends     = cml_malloc(4 * sizeof(int));
-        if (!shp->starts || !shp->ends) {
-            cml_free(shp->starts);
-            cml_free(shp->ends);
-            cml_free(shp);
-            return -1;
-        }
-        int st[4] = {0, 0, ph, pw}, en[4] = {N, Cout, ph + OH, pw + OW};
-        memcpy(shp->starts, st, 4 * sizeof(int));
-        memcpy(shp->ends, en, 4 * sizeof(int));
-        int os[4]         = {N, Cout, OH, OW};
-        struct IRNode* sk = create_primitive_node(ir, UOP_SHRINK, &result->output, 1, shp, os, 4);
-        if (!sk) {
-            cml_free(shp->starts);
-            cml_free(shp->ends);
-            cml_free(shp);
-            return -1;
-        }
-        chain_append(&head, &tail, sk);
-        result = sk;
-    }
-
-    if (bias && bias->ndim == 1 && bias->shape[0] == Cout) {
-        int br_s[4]       = {1, Cout, 1, 1};
-        struct IRNode* br = insert_reshape(ir, bias, br_s, 4, &head, &tail);
-        if (!br)
-            return -1;
-        int be_s[4]       = {N, Cout, OH, OW};
-        struct IRNode* be = insert_expand(ir, br->output, be_s, 4, &head, &tail);
-        if (!be)
-            return -1;
-        Tensor* ain[]      = {result->output, be->output};
-        struct IRNode* add = chain_emit(ir, &head, &tail, UOP_ADD, ain, 2, NULL, be_s, 4);
-        if (!add)
-            return -1;
-        result = add;
-    }
-
-    (void)result;
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor* cur = chain_emit(&c, UOP_MATMUL, (Tensor*[]){xr, wr}, 2, NULL, (int[]){rows, cols}, 2);
+    cur         = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){N, H, W, Cout, kh, kw}, 6);
+    cur         = chain_permute(&c, cur, (int[]){0, 1, 3, 4, 2, 5});
+    cur         = chain_fold_last(&c, cur, kw, sw, OWf);
+    cur         = chain_permute(&c, cur, (int[]){0, 2, 4, 1, 3});
+    cur         = chain_fold_last(&c, cur, kh, sh, OHf);
+    cur         = chain_permute(&c, cur, (int[]){0, 1, 3, 2});
+    if (ph > 0 || pw > 0)
+        cur = chain_crop(&c, cur, p->padding);
+    chain_add_bias(&c, cur, bias);
+    return chain_commit(&c, node);
 }
 
 /**
@@ -2896,108 +1841,28 @@ static int decompose_conv_transpose3d(CMLGraph_t ir, struct IRNode* node) {
         return 0;
 
     int ODf = (D - 1) * sd + kd, OHf = (H - 1) * sh + kh, OWf = (W - 1) * sw + kw;
-    int OD = ODf - 2 * pd, OH = OHf - 2 * ph, OW = OWf - 2 * pw;
-    if (OD <= 0 || OH <= 0 || OW <= 0)
+    if (ODf - 2 * pd <= 0 || OHf - 2 * ph <= 0 || OWf - 2 * pw <= 0)
         return 0;
 
-    struct IRNode *head = NULL, *tail = NULL;
+    int rows = N * D * H * W, cols = Cout * kd * kh * kw;
+    Chain c    = chain_for(ir, node);
+    Tensor* xr = chain_permute(&c, x, (int[]){0, 2, 3, 4, 1});
+    xr         = chain_to_shape(&c, UOP_RESHAPE, xr, (int[]){rows, Cin}, 2);
+    Tensor* wr = chain_to_shape(&c, UOP_RESHAPE, w, (int[]){Cin, cols}, 2);
 
-    int pA[5]         = {0, 2, 3, 4, 1};
-    struct IRNode* xp = insert_permute(ir, x, 5, pA, &head, &tail);
-    if (!xp)
-        return -1;
-    int xr_s[2]       = {N * D * H * W, Cin};
-    struct IRNode* xr = insert_reshape(ir, xp->output, xr_s, 2, &head, &tail);
-    if (!xr)
-        return -1;
-    int wr_s[2]       = {Cin, Cout * kd * kh * kw};
-    struct IRNode* wr = insert_reshape(ir, w, wr_s, 2, &head, &tail);
-    if (!wr)
-        return -1;
-    Tensor* mmin[]    = {xr->output, wr->output};
-    int mm_s[2]       = {N * D * H * W, Cout * kd * kh * kw};
-    struct IRNode* mm = chain_emit(ir, &head, &tail, UOP_MATMUL, mmin, 2, NULL, mm_s, 2);
-    if (!mm)
-        return -1;
-    int c8_s[8]       = {N, D, H, W, Cout, kd, kh, kw};
-    struct IRNode* c8 = insert_reshape(ir, mm->output, c8_s, 8, &head, &tail);
-    if (!c8)
-        return -1;
-
-    int pW[8]          = {0, 1, 2, 4, 5, 6, 3, 7};
-    struct IRNode* pmW = insert_permute(ir, c8->output, 8, pW, &head, &tail);
-    if (!pmW)
-        return -1;
-    struct IRNode* fW = insert_fold_last(ir, pmW->output, 8, kw, sw, OWf, &head, &tail);
-    if (!fW)
-        return -1;
-    int pH[7]          = {0, 1, 3, 4, 6, 2, 5};
-    struct IRNode* pmH = insert_permute(ir, fW->output, 7, pH, &head, &tail);
-    if (!pmH)
-        return -1;
-    struct IRNode* fH = insert_fold_last(ir, pmH->output, 7, kh, sh, OHf, &head, &tail);
-    if (!fH)
-        return -1;
-    int pD[6]          = {0, 2, 4, 5, 1, 3};
-    struct IRNode* pmD = insert_permute(ir, fH->output, 6, pD, &head, &tail);
-    if (!pmD)
-        return -1;
-    struct IRNode* fD = insert_fold_last(ir, pmD->output, 6, kd, sd, ODf, &head, &tail);
-    if (!fD)
-        return -1;
-    int pO[5]          = {0, 1, 4, 3, 2};
-    struct IRNode* pmO = insert_permute(ir, fD->output, 5, pO, &head, &tail);
-    if (!pmO)
-        return -1;
-    struct IRNode* result = pmO;
-
-    if (pd > 0 || ph > 0 || pw > 0) {
-        ShrinkParams* shp = cml_malloc(sizeof(ShrinkParams));
-        if (!shp)
-            return -1;
-        shp->num_dims = 5;
-        shp->starts   = cml_malloc(5 * sizeof(int));
-        shp->ends     = cml_malloc(5 * sizeof(int));
-        if (!shp->starts || !shp->ends) {
-            cml_free(shp->starts);
-            cml_free(shp->ends);
-            cml_free(shp);
-            return -1;
-        }
-        int st[5] = {0, 0, pd, ph, pw}, en[5] = {N, Cout, pd + OD, ph + OH, pw + OW};
-        memcpy(shp->starts, st, 5 * sizeof(int));
-        memcpy(shp->ends, en, 5 * sizeof(int));
-        int os[5]         = {N, Cout, OD, OH, OW};
-        struct IRNode* sk = create_primitive_node(ir, UOP_SHRINK, &result->output, 1, shp, os, 5);
-        if (!sk) {
-            cml_free(shp->starts);
-            cml_free(shp->ends);
-            cml_free(shp);
-            return -1;
-        }
-        chain_append(&head, &tail, sk);
-        result = sk;
-    }
-
-    if (bias && bias->ndim == 1 && bias->shape[0] == Cout) {
-        int br_s[5]       = {1, Cout, 1, 1, 1};
-        struct IRNode* br = insert_reshape(ir, bias, br_s, 5, &head, &tail);
-        if (!br)
-            return -1;
-        int be_s[5]       = {N, Cout, OD, OH, OW};
-        struct IRNode* be = insert_expand(ir, br->output, be_s, 5, &head, &tail);
-        if (!be)
-            return -1;
-        Tensor* ain[]      = {result->output, be->output};
-        struct IRNode* add = chain_emit(ir, &head, &tail, UOP_ADD, ain, 2, NULL, be_s, 5);
-        if (!add)
-            return -1;
-        result = add;
-    }
-
-    (void)result;
-    replace_node_with_chain(ir, node, head, tail);
-    return 0;
+    Tensor* cur = chain_emit(&c, UOP_MATMUL, (Tensor*[]){xr, wr}, 2, NULL, (int[]){rows, cols}, 2);
+    cur         = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){N, D, H, W, Cout, kd, kh, kw}, 8);
+    cur         = chain_permute(&c, cur, (int[]){0, 1, 2, 4, 5, 6, 3, 7});
+    cur         = chain_fold_last(&c, cur, kw, sw, OWf);
+    cur         = chain_permute(&c, cur, (int[]){0, 1, 3, 4, 6, 2, 5});
+    cur         = chain_fold_last(&c, cur, kh, sh, OHf);
+    cur         = chain_permute(&c, cur, (int[]){0, 2, 4, 5, 1, 3});
+    cur         = chain_fold_last(&c, cur, kd, sd, ODf);
+    cur         = chain_permute(&c, cur, (int[]){0, 1, 4, 3, 2});
+    if (pd > 0 || ph > 0 || pw > 0)
+        cur = chain_crop(&c, cur, p->padding);
+    chain_add_bias(&c, cur, bias);
+    return chain_commit(&c, node);
 }
 
 typedef int (*CMLDecomposeFn)(CMLGraph_t ir, struct IRNode* node);

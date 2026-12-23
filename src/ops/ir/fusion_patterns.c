@@ -6,87 +6,54 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Match a MatMul -> bias Add -> activation (MAX/SIGMOID) chain starting at `start`.
- * @param start (struct IRNode*)
- * @param ir (struct CMLGraph*)
+ * First recorded user of a node, or NULL.
+ * @param n (const struct IRNode*)
+ * @return (struct IRNode*)
+ */
+static struct IRNode* first_user(const struct IRNode* n) {
+    return n->use_count > 0 && n->users ? n->users[0] : NULL;
+}
+
+/**
+ * Allocate a match over a copy of the given nodes.
+ * @param nodes (struct IRNode* const*)
+ * @param n (int)
  * @return (FusionMatch*)
  */
-static FusionMatch* match_matmul_bias_relu(struct IRNode* start, struct CMLGraph* ir) {
-    (void)ir;
-    if (!start || start->type != UOP_MATMUL)
-        return NULL;
-
-    struct IRNode* add_node  = NULL;
-    struct IRNode* relu_node = NULL;
-
-    if (start->users && start->use_count > 0) {
-        add_node = start->users[0];
-        if (!add_node || add_node->type != UOP_ADD)
-            return NULL;
-    } else {
-        return NULL;
-    }
-
-    if (add_node->users && add_node->use_count > 0) {
-        relu_node = add_node->users[0];
-        if (!relu_node)
-            return NULL;
-        if (relu_node->type != UOP_MAX && relu_node->type != UOP_SIGMOID)
-            return NULL;
-    } else {
-        return NULL;
-    }
-
+static FusionMatch* match_create(struct IRNode* const* nodes, int n) {
     FusionMatch* match = cml_calloc(1, sizeof(FusionMatch));
     if (!match)
         return NULL;
-
-    match->num_matched   = 3;
-    match->matched_nodes = cml_malloc(3 * sizeof(struct IRNode*));
+    match->num_matched   = n;
+    match->matched_nodes = cml_malloc((size_t)n * sizeof(struct IRNode*));
     if (!match->matched_nodes) {
         cml_free(match);
         return NULL;
     }
-    match->matched_nodes[0] = start;
-    match->matched_nodes[1] = add_node;
-    match->matched_nodes[2] = relu_node;
-
-    LOG_DEBUG("Fusion pattern matched: MatMul + Bias + Activation");
+    memcpy(match->matched_nodes, nodes, (size_t)n * sizeof(struct IRNode*));
     return match;
 }
 
 /**
- * Tag the matched MatMul+bias+activation nodes as a single FMA-fused kernel.
+ * Mark every matched node as fused with the given fusion type.
  * @param match (FusionMatch*)
- * @param ir (struct CMLGraph*)
- * @return (int)
+ * @param type (FusionType)
+ * @return (void)
  */
-static int emit_matmul_bias_relu(FusionMatch* match, struct CMLGraph* ir) {
-    if (!match || !ir || match->num_matched < 3)
-        return -1;
-
+static void tag_fused(FusionMatch* match, FusionType type) {
     for (int i = 0; i < match->num_matched; i++) {
         match->matched_nodes[i]->is_fused    = true;
-        match->matched_nodes[i]->fusion_type = FUSION_FMA;
+        match->matched_nodes[i]->fusion_type = type;
     }
-
-    LOG_DEBUG("Emitted fused MatMul+Bias+Activation kernel");
-    return 0;
 }
 
 /**
- * Walk a maximal single-use chain of elementwise ops (>=2) from `start`.
- * @param start (struct IRNode*)
- * @param ir (struct CMLGraph*)
- * @return (FusionMatch*)
+ * Whether an op can be part of a fused elementwise chain.
+ * @param type (UOpType)
+ * @return (bool)
  */
-static FusionMatch* match_elementwise_chain(struct IRNode* start, struct CMLGraph* ir) {
-    (void)ir;
-    if (!start)
-        return NULL;
-
-    bool is_elementwise = false;
-    switch (start->type) {
+static bool is_chain_op(UOpType type) {
+    switch (type) {
     case UOP_ADD:
     case UOP_SUB:
     case UOP_MUL:
@@ -101,68 +68,76 @@ static FusionMatch* match_elementwise_chain(struct IRNode* start, struct CMLGrap
     case UOP_SIN:
     case UOP_COS:
     case UOP_TAN:
-        is_elementwise = true;
-        break;
+        return true;
     default:
-        break;
+        return false;
     }
+}
 
-    if (!is_elementwise)
+/**
+ * Match a MatMul -> bias Add -> activation (MAX/SIGMOID) chain starting at `start`.
+ * @param start (struct IRNode*)
+ * @param ir (struct CMLGraph*)
+ * @return (FusionMatch*)
+ */
+static FusionMatch* match_matmul_bias_relu(struct IRNode* start, struct CMLGraph* ir) {
+    (void)ir;
+    if (!start || start->type != UOP_MATMUL)
         return NULL;
 
+    struct IRNode* add_node = first_user(start);
+    if (!add_node || add_node->type != UOP_ADD)
+        return NULL;
+
+    struct IRNode* relu_node = first_user(add_node);
+    if (!relu_node || (relu_node->type != UOP_MAX && relu_node->type != UOP_SIGMOID))
+        return NULL;
+
+    FusionMatch* match = match_create((struct IRNode*[]){start, add_node, relu_node}, 3);
+    if (match)
+        LOG_DEBUG("Fusion pattern matched: MatMul + Bias + Activation");
+    return match;
+}
+
+/**
+ * Tag the matched MatMul+bias+activation nodes as a single FMA-fused kernel.
+ * @param match (FusionMatch*)
+ * @param ir (struct CMLGraph*)
+ * @return (int)
+ */
+static int emit_matmul_bias_relu(FusionMatch* match, struct CMLGraph* ir) {
+    if (!match || !ir || match->num_matched < 3)
+        return -1;
+
+    tag_fused(match, FUSION_FMA);
+
+    LOG_DEBUG("Emitted fused MatMul+Bias+Activation kernel");
+    return 0;
+}
+
+/**
+ * Walk a maximal single-use chain of elementwise ops (>=2) from `start`.
+ * @param start (struct IRNode*)
+ * @param ir (struct CMLGraph*)
+ * @return (FusionMatch*)
+ */
+static FusionMatch* match_elementwise_chain(struct IRNode* start, struct CMLGraph* ir) {
+    (void)ir;
     struct IRNode* chain[32];
     int chain_len          = 0;
     struct IRNode* current = start;
 
-    while (current && chain_len < 32) {
-        bool current_is_ew = false;
-        switch (current->type) {
-        case UOP_ADD:
-        case UOP_SUB:
-        case UOP_MUL:
-        case UOP_DIV:
-        case UOP_NEG:
-        case UOP_EXP:
-        case UOP_LOG:
-        case UOP_SQRT:
-        case UOP_SIGMOID:
-        case UOP_TANH:
-        case UOP_ABS:
-        case UOP_SIN:
-        case UOP_COS:
-        case UOP_TAN:
-            current_is_ew = true;
-            break;
-        default:
-            break;
-        }
-        if (!current_is_ew)
-            break;
-
+    while (current && chain_len < 32 && is_chain_op(current->type)) {
         chain[chain_len++] = current;
-
-        if (current->use_count == 1 && current->users)
-            current = current->users[0];
-        else
-            break;
+        current            = current->use_count == 1 ? first_user(current) : NULL;
     }
 
     if (chain_len < 2)
         return NULL;
 
-    FusionMatch* match = cml_calloc(1, sizeof(FusionMatch));
-    if (!match)
-        return NULL;
-
-    match->num_matched   = chain_len;
-    match->matched_nodes = cml_malloc(chain_len * sizeof(struct IRNode*));
-    if (!match->matched_nodes) {
-        cml_free(match);
-        return NULL;
-    }
-    memcpy(match->matched_nodes, chain, chain_len * sizeof(struct IRNode*));
-
-    LOG_DEBUG("Fusion pattern matched: Elementwise chain (%d ops)", chain_len);
+    FusionMatch* match = match_create(chain, chain_len);
+    if (match)
+        LOG_DEBUG("Fusion pattern matched: Elementwise chain (%d ops)", chain_len);
     return match;
 }
 
@@ -176,11 +151,9 @@ static int emit_elementwise_chain(FusionMatch* match, struct CMLGraph* ir) {
     if (!match || !ir)
         return -1;
 
-    for (int i = 0; i < match->num_matched; i++) {
-        match->matched_nodes[i]->is_fused    = true;
-        match->matched_nodes[i]->fusion_type = FUSION_CHAIN_ELEMENTWISE;
-        match->matched_nodes[i]->chain_id    = match->matched_nodes[0]->chain_id;
-    }
+    tag_fused(match, FUSION_CHAIN_ELEMENTWISE);
+    for (int i = 0; i < match->num_matched; i++)
+        match->matched_nodes[i]->chain_id = match->matched_nodes[0]->chain_id;
 
     LOG_DEBUG("Emitted fused elementwise chain (%d ops)", match->num_matched);
     return 0;
@@ -197,47 +170,26 @@ static FusionMatch* match_softmax_ce_bwd(struct IRNode* start, struct CMLGraph* 
     if (!start || start->type != UOP_EXP)
         return NULL;
 
-    struct IRNode* sum_node = NULL;
-    if (start->use_count >= 1 && start->users)
-        sum_node = start->users[0];
+    struct IRNode* sum_node = first_user(start);
     if (!sum_node || sum_node->type != UOP_SUM)
         return NULL;
 
-    struct IRNode* recip_node = NULL;
-    if (sum_node->use_count >= 1 && sum_node->users)
-        recip_node = sum_node->users[0];
+    struct IRNode* recip_node = first_user(sum_node);
     if (!recip_node || recip_node->type != UOP_RECIP)
         return NULL;
 
-    struct IRNode* mul_node = NULL;
-    if (recip_node->use_count >= 1 && recip_node->users)
-        mul_node = recip_node->users[0];
+    struct IRNode* mul_node = first_user(recip_node);
     if (!mul_node || mul_node->type != UOP_MUL)
         return NULL;
 
-    struct IRNode* sub_node = NULL;
-    if (mul_node->use_count >= 1 && mul_node->users)
-        sub_node = mul_node->users[0];
+    struct IRNode* sub_node = first_user(mul_node);
     if (!sub_node || sub_node->type != UOP_SUB)
         return NULL;
 
-    FusionMatch* match = cml_calloc(1, sizeof(FusionMatch));
-    if (!match)
-        return NULL;
-
-    match->num_matched   = 5;
-    match->matched_nodes = cml_malloc(5 * sizeof(struct IRNode*));
-    if (!match->matched_nodes) {
-        cml_free(match);
-        return NULL;
-    }
-    match->matched_nodes[0] = start;
-    match->matched_nodes[1] = sum_node;
-    match->matched_nodes[2] = recip_node;
-    match->matched_nodes[3] = mul_node;
-    match->matched_nodes[4] = sub_node;
-
-    LOG_DEBUG("Fusion pattern matched: Softmax + CrossEntropy backward");
+    FusionMatch* match =
+        match_create((struct IRNode*[]){start, sum_node, recip_node, mul_node, sub_node}, 5);
+    if (match)
+        LOG_DEBUG("Fusion pattern matched: Softmax + CrossEntropy backward");
     return match;
 }
 
@@ -251,10 +203,7 @@ static int emit_softmax_ce_bwd(FusionMatch* match, struct CMLGraph* ir) {
     if (!match || !ir || match->num_matched < 5)
         return -1;
 
-    for (int i = 0; i < match->num_matched; i++) {
-        match->matched_nodes[i]->is_fused    = true;
-        match->matched_nodes[i]->fusion_type = FUSION_REDUCE_ELEMENTWISE;
-    }
+    tag_fused(match, FUSION_REDUCE_ELEMENTWISE);
 
     struct IRNode* fwd = match->matched_nodes[0];
     struct IRNode* bwd = match->matched_nodes[4];
@@ -276,9 +225,7 @@ static FusionMatch* match_layernorm_bwd(struct IRNode* start, struct CMLGraph* i
     if (!start || start->type != UOP_MEAN)
         return NULL;
 
-    struct IRNode* sub = NULL;
-    if (start->use_count >= 1 && start->users)
-        sub = start->users[0];
+    struct IRNode* sub = first_user(start);
     if (!sub || sub->type != UOP_SUB)
         return NULL;
 
@@ -294,9 +241,7 @@ static FusionMatch* match_layernorm_bwd(struct IRNode* start, struct CMLGraph* i
     if (!sq)
         return NULL;
 
-    struct IRNode* var_mean = NULL;
-    if (sq->use_count >= 1 && sq->users)
-        var_mean = sq->users[0];
+    struct IRNode* var_mean = first_user(sq);
     if (!var_mean || var_mean->type != UOP_MEAN)
         return NULL;
 
@@ -313,23 +258,9 @@ static FusionMatch* match_layernorm_bwd(struct IRNode* start, struct CMLGraph* i
     if (!rsqrt)
         return NULL;
 
-    FusionMatch* match = cml_calloc(1, sizeof(FusionMatch));
-    if (!match)
-        return NULL;
-
-    match->num_matched   = 5;
-    match->matched_nodes = cml_malloc(5 * sizeof(struct IRNode*));
-    if (!match->matched_nodes) {
-        cml_free(match);
-        return NULL;
-    }
-    match->matched_nodes[0] = start;
-    match->matched_nodes[1] = sub;
-    match->matched_nodes[2] = sq;
-    match->matched_nodes[3] = var_mean;
-    match->matched_nodes[4] = rsqrt;
-
-    LOG_DEBUG("Fusion pattern matched: LayerNorm + backward");
+    FusionMatch* match = match_create((struct IRNode*[]){start, sub, sq, var_mean, rsqrt}, 5);
+    if (match)
+        LOG_DEBUG("Fusion pattern matched: LayerNorm + backward");
     return match;
 }
 
@@ -343,10 +274,7 @@ static int emit_layernorm_bwd(FusionMatch* match, struct CMLGraph* ir) {
     if (!match || !ir || match->num_matched < 5)
         return -1;
 
-    for (int i = 0; i < match->num_matched; i++) {
-        match->matched_nodes[i]->is_fused    = true;
-        match->matched_nodes[i]->fusion_type = FUSION_CHAIN_ELEMENTWISE;
-    }
+    tag_fused(match, FUSION_CHAIN_ELEMENTWISE);
 
     LOG_DEBUG("Emitted fused LayerNorm+backward kernel (mean/var in registers)");
     return 0;
@@ -360,29 +288,15 @@ static int emit_layernorm_bwd(FusionMatch* match, struct CMLGraph* ir) {
  */
 static FusionMatch* match_gelu_bwd(struct IRNode* start, struct CMLGraph* ir) {
     (void)ir;
-    if (!start)
+    if (!start || (start->type != UOP_QUICK_GELU && start->type != UOP_SILU))
+        return NULL;
+    if (!start->backward_node && !(start->use_count > 0 && start->users))
         return NULL;
 
-    if (start->type == UOP_QUICK_GELU || start->type == UOP_SILU) {
-        if (start->backward_node || (start->use_count > 0 && start->users)) {
-            FusionMatch* match = cml_calloc(1, sizeof(FusionMatch));
-            if (!match)
-                return NULL;
-
-            match->num_matched   = 1;
-            match->matched_nodes = cml_malloc(sizeof(struct IRNode*));
-            if (!match->matched_nodes) {
-                cml_free(match);
-                return NULL;
-            }
-            match->matched_nodes[0] = start;
-
-            LOG_DEBUG("Fusion pattern matched: GELU/SiLU + backward");
-            return match;
-        }
-    }
-
-    return NULL;
+    FusionMatch* match = match_create(&start, 1);
+    if (match)
+        LOG_DEBUG("Fusion pattern matched: GELU/SiLU + backward");
+    return match;
 }
 
 /**

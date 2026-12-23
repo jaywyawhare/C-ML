@@ -305,30 +305,15 @@ static Tensor* ad_sum(Tensor* x, const int* dims, int ndims, bool keepdim) {
     return uop_sum(x, &p);
 }
 /**
- * Sum over several axes, one axis at a time from the highest down.
+ * Sum away the first @p n axes, one axis at a time from the highest down.
  * @param x (Tensor*)
- * @param axes (int*)
  * @param n (int)
  * @return (Tensor*)
  */
-static Tensor* ad_sum_axes(Tensor* x, int* axes, int n) {
-    if (!x || n <= 0)
-        return x;
-    int a[16];
-    memcpy(a, axes, (size_t)n * sizeof(int));
-    for (int i = 0; i < n; i++)
-        for (int j = i + 1; j < n; j++)
-            if (a[j] > a[i]) {
-                int t = a[i];
-                a[i]  = a[j];
-                a[j]  = t;
-            }
-    Tensor* r = x;
-    for (int i = 0; i < n && r; i++) {
-        int d[1] = {a[i]};
-        r        = ad_sum(r, d, 1, false);
-    }
-    return r;
+static Tensor* ad_sum_leading(Tensor* x, int n) {
+    for (int d = n - 1; d >= 0 && x; d--)
+        x = ad_sum(x, &d, 1, false);
+    return x;
 }
 
 /**
@@ -1854,11 +1839,8 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
             Tensor* dx      = uop_mul(inv, uop_sub(uop_sub(dxhat, m1), uop_mul(xhat, m2)));
             gm_accum(m, x, dx);
             if (gamma && beta) {
-                int lead[16], nlead = 0;
-                for (int ax = 0; ax < x->ndim - 1; ax++)
-                    lead[nlead++] = ax;
-                gm_accum(m, gamma, ad_sum_axes(uop_mul(g, xhat), lead, nlead));
-                gm_accum(m, beta, ad_sum_axes(g, lead, nlead));
+                gm_accum(m, gamma, ad_sum_leading(uop_mul(g, xhat), x->ndim - 1));
+                gm_accum(m, beta, ad_sum_leading(g, x->ndim - 1));
             }
             break;
         }
@@ -1896,10 +1878,7 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
             Tensor* m2      = ad_expand(uop_mean(uop_mul(gw, xhat), &rk), x->shape, x->ndim);
             Tensor* dx      = uop_mul(inv, uop_sub(gw, uop_mul(xhat, m2)));
             gm_accum(m, x, dx);
-            int lead[16], nlead = 0;
-            for (int ax = 0; ax < x->ndim - 1; ax++)
-                lead[nlead++] = ax;
-            gm_accum(m, weight, ad_sum_axes(uop_mul(g, xhat), lead, nlead));
+            gm_accum(m, weight, ad_sum_leading(uop_mul(g, xhat), x->ndim - 1));
             break;
         }
 
@@ -2122,11 +2101,7 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
                       "(pass retain_graph=true to backward the same graph twice)");
             error_stack_push(CM_INVALID_ARGUMENT, "backward through a released graph", __FILE__,
                              __LINE__, __func__);
-            ir->graph_owns_results = false;
-            gm_free(&map);
-            gm_free(&live);
-            cml_free(nodes);
-            return -1;
+            goto fail;
         }
 
         Tensor* a = nd->num_inputs > 0 ? nd->inputs[0] : NULL;
@@ -2137,41 +2112,27 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
         if (gfn) {
             gfn(&map, nd, g, a, b);
         } else if (vjp_default(&map, nd, g, a, b, differentiable_grads) != 0) {
-            ir->graph_owns_results = false;
-            gm_free(&map);
-            gm_free(&live);
-            cml_free(nodes);
-            return -1;
+            goto fail;
         }
         if (map.failed) {
             LOG_ERROR("autograd: could not build the gradient of op '%s'",
                       uop_type_to_string(nd->type));
             error_stack_push(CM_OPERATION_FAILED, "gradient expression could not be built",
                              __FILE__, __LINE__, __func__);
-            ir->graph_owns_results = false;
-            gm_free(&map);
-            gm_free(&live);
-            cml_free(nodes);
-            return -1;
+            goto fail;
         }
         if (map.accums == accums_before && !op_has_zero_grad(nd->type) &&
             node_inputs_need_grad(nd) && report_dropped_grad(nd) != 0) {
-            ir->graph_owns_results = false;
-            gm_free(&map);
-            gm_free(&live);
-            cml_free(nodes);
-            return -1;
+            goto fail;
         }
     }
     ir->graph_owns_results = false;
-    gm_free(&live);
-    map.live = NULL;
     if (map.oom) {
         LOG_ERROR("autograd: out of memory growing the gradient map");
-        gm_free(&map);
-        cml_free(nodes);
-        return -1;
+        goto fail;
     }
+    gm_free(&live);
+    map.live = NULL;
 
     for (int i = 0; i < map.count; i++) {
         Tensor* v = map.items[i].val;
@@ -2224,6 +2185,13 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
     ir->decomposed_frontier = ir->tail;
 
     return 0;
+
+fail:
+    ir->graph_owns_results = false;
+    gm_free(&map);
+    gm_free(&live);
+    cml_free(nodes);
+    return -1;
 }
 
 /**

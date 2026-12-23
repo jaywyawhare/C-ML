@@ -446,16 +446,29 @@ static bool same_result_type(const struct IRNode* x, const struct IRNode* root) 
     return true;
 }
 
+/**
+ * Fetch both operands of a matched binary node; false if it is not a complete @p op.
+ * @param m (const CMLMatchResult*)
+ * @param op (UOpType)
+ * @param lhs (struct IRNode**)
+ * @param rhs (struct IRNode**)
+ * @return (bool)
+ */
+static bool binary_operands(const CMLMatchResult* m, UOpType op, struct IRNode** lhs,
+                            struct IRNode** rhs) {
+    struct IRNode* root = m->matched_root;
+    if (!root || root->type != op || root->num_inputs != 2)
+        return false;
+    *lhs = cml_ir_producer(root, 0);
+    *rhs = cml_ir_producer(root, 1);
+    return *lhs && *rhs;
+}
+
 /** x * 1 -> x: return the non-constant operand. */
 static struct IRNode* emit_mul_one(CMLGraph_t ir, const CMLMatchResult* m) {
     (void)ir;
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_MUL || root->num_inputs != 2)
-        return NULL;
-
-    struct IRNode* lhs = cml_ir_producer(root, 0);
-    struct IRNode* rhs = cml_ir_producer(root, 1);
-    if (!lhs || !rhs)
+    struct IRNode *root = m->matched_root, *lhs, *rhs;
+    if (!binary_operands(m, UOP_MUL, &lhs, &rhs))
         return NULL;
 
     if (cml_pattern_match_const(rhs, 1.0f) && same_result_type(lhs, root))
@@ -481,13 +494,8 @@ static bool add_zero_is_identity(const struct IRNode* zero, const struct IRNode*
 /** x + 0 -> x: return the non-zero operand. */
 static struct IRNode* emit_add_zero(CMLGraph_t ir, const CMLMatchResult* m) {
     (void)ir;
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_ADD || root->num_inputs != 2)
-        return NULL;
-
-    struct IRNode* lhs = cml_ir_producer(root, 0);
-    struct IRNode* rhs = cml_ir_producer(root, 1);
-    if (!lhs || !rhs)
+    struct IRNode *root = m->matched_root, *lhs, *rhs;
+    if (!binary_operands(m, UOP_ADD, &lhs, &rhs))
         return NULL;
 
     if (cml_pattern_match_const(rhs, 0.0f) && same_result_type(lhs, root) &&
@@ -555,58 +563,43 @@ static bool get_fill_value(struct IRNode* node, float* out) {
     return true;
 }
 
+/**
+ * Fetch the two constants of a matched binary node of FILLs; false if either is not a FILL.
+ * @param m (const CMLMatchResult*)
+ * @param op (UOpType)
+ * @param a (float*)
+ * @param b (float*)
+ * @return (bool)
+ */
+static bool fold_operands(const CMLMatchResult* m, UOpType op, float* a, float* b) {
+    struct IRNode *lhs, *rhs;
+    return binary_operands(m, op, &lhs, &rhs) && get_fill_value(lhs, a) && get_fill_value(rhs, b);
+}
+
 /** Constant-fold FILL(a) + FILL(b) -> FILL(a+b). */
 static struct IRNode* emit_fold_add(CMLGraph_t ir, const CMLMatchResult* m) {
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_ADD || root->num_inputs != 2)
-        return NULL;
-    struct IRNode* lhs = cml_ir_producer(root, 0);
-    struct IRNode* rhs = cml_ir_producer(root, 1);
     float a, b;
-    if (!get_fill_value(lhs, &a) || !get_fill_value(rhs, &b))
-        return NULL;
-    return make_fill_node(ir, a + b, root);
+    return fold_operands(m, UOP_ADD, &a, &b) ? make_fill_node(ir, a + b, m->matched_root) : NULL;
 }
 
 /** Constant-fold FILL(a) - FILL(b) -> FILL(a-b). */
 static struct IRNode* emit_fold_sub(CMLGraph_t ir, const CMLMatchResult* m) {
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_SUB || root->num_inputs != 2)
-        return NULL;
-    struct IRNode* lhs = cml_ir_producer(root, 0);
-    struct IRNode* rhs = cml_ir_producer(root, 1);
     float a, b;
-    if (!get_fill_value(lhs, &a) || !get_fill_value(rhs, &b))
-        return NULL;
-    return make_fill_node(ir, a - b, root);
+    return fold_operands(m, UOP_SUB, &a, &b) ? make_fill_node(ir, a - b, m->matched_root) : NULL;
 }
 
 /** Constant-fold FILL(a) * FILL(b) -> FILL(a*b). */
 static struct IRNode* emit_fold_mul(CMLGraph_t ir, const CMLMatchResult* m) {
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_MUL || root->num_inputs != 2)
-        return NULL;
-    struct IRNode* lhs = cml_ir_producer(root, 0);
-    struct IRNode* rhs = cml_ir_producer(root, 1);
     float a, b;
-    if (!get_fill_value(lhs, &a) || !get_fill_value(rhs, &b))
-        return NULL;
-    return make_fill_node(ir, a * b, root);
+    return fold_operands(m, UOP_MUL, &a, &b) ? make_fill_node(ir, a * b, m->matched_root) : NULL;
 }
 
 /** Constant-fold FILL(a) / FILL(b) -> FILL(a/b), skipping div-by-zero. */
 static struct IRNode* emit_fold_div(CMLGraph_t ir, const CMLMatchResult* m) {
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_DIV || root->num_inputs != 2)
-        return NULL;
-    struct IRNode* lhs = cml_ir_producer(root, 0);
-    struct IRNode* rhs = cml_ir_producer(root, 1);
     float a, b;
-    if (!get_fill_value(lhs, &a) || !get_fill_value(rhs, &b))
+    if (!fold_operands(m, UOP_DIV, &a, &b) || b == 0.0f)
         return NULL;
-    if (b == 0.0f)
-        return NULL;
-    return make_fill_node(ir, a / b, root);
+    return make_fill_node(ir, a / b, m->matched_root);
 }
 
 /** Constant-fold NEG(FILL(a)) -> FILL(-a). */
@@ -621,14 +614,40 @@ static struct IRNode* emit_fold_neg(CMLGraph_t ir, const CMLMatchResult* m) {
     return make_fill_node(ir, -a, root);
 }
 
+/**
+ * Create a standalone two-input node with the output shape of the node it will replace.
+ * @param ir (CMLGraph_t)
+ * @param type (UOpType)
+ * @param a (struct IRNode*)
+ * @param b (struct IRNode*)
+ * @param root (const struct IRNode*)
+ * @return (struct IRNode*)
+ */
+static struct IRNode* make_binary_node(CMLGraph_t ir, UOpType type, struct IRNode* a,
+                                       struct IRNode* b, const struct IRNode* root) {
+    struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
+    if (!node)
+        return NULL;
+    node->type        = type;
+    node->num_inputs  = 2;
+    node->input_nodes = cml_malloc(2 * sizeof(struct IRNode*));
+    if (!node->input_nodes) {
+        cml_free(node);
+        return NULL;
+    }
+    node->input_nodes[0] = a;
+    node->input_nodes[1] = b;
+    node->id             = cml_ir_next_node_id(ir);
+    node->output_ndim    = root->output_ndim;
+    if (root->output_shape && root->output_ndim > 0)
+        node->output_shape = tensor_shape_copy(root->output_shape, root->output_ndim);
+    return node;
+}
+
 /** x * 2 -> x + x. */
 static struct IRNode* emit_mul_two(CMLGraph_t ir, const CMLMatchResult* m) {
-    struct IRNode* root = m->matched_root;
-    if (!root || root->type != UOP_MUL || root->num_inputs != 2)
-        return NULL;
-    struct IRNode* lhs = cml_ir_producer(root, 0);
-    struct IRNode* rhs = cml_ir_producer(root, 1);
-    if (!lhs || !rhs)
+    struct IRNode *root = m->matched_root, *lhs, *rhs;
+    if (!binary_operands(m, UOP_MUL, &lhs, &rhs))
         return NULL;
 
     struct IRNode* x = NULL;
@@ -639,23 +658,7 @@ static struct IRNode* emit_mul_two(CMLGraph_t ir, const CMLMatchResult* m) {
     if (!x)
         return NULL;
 
-    struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
-    if (!node)
-        return NULL;
-    node->type        = UOP_ADD;
-    node->num_inputs  = 2;
-    node->input_nodes = cml_malloc(2 * sizeof(struct IRNode*));
-    if (!node->input_nodes) {
-        cml_free(node);
-        return NULL;
-    }
-    node->input_nodes[0] = x;
-    node->input_nodes[1] = x;
-    node->id             = cml_ir_next_node_id(ir);
-    node->output_ndim    = root->output_ndim;
-    if (root->output_shape && root->output_ndim > 0)
-        node->output_shape = tensor_shape_copy(root->output_shape, root->output_ndim);
-    return node;
+    return make_binary_node(ir, UOP_ADD, x, x, root);
 }
 
 /** x * 0 -> FILL(0): disabled, since NaN*0 and inf*0 are NaN and -x*0 is -0. */
@@ -686,23 +689,7 @@ static struct IRNode* emit_div_const(CMLGraph_t ir, const CMLMatchResult* m) {
 
     cml_ir_insert_before(ir, recip_node, root);
 
-    struct IRNode* mul_node = cml_calloc(1, sizeof(struct IRNode));
-    if (!mul_node)
-        return NULL;
-    mul_node->type        = UOP_MUL;
-    mul_node->num_inputs  = 2;
-    mul_node->input_nodes = cml_malloc(2 * sizeof(struct IRNode*));
-    if (!mul_node->input_nodes) {
-        cml_free(mul_node);
-        return NULL;
-    }
-    mul_node->input_nodes[0] = cml_ir_producer(root, 0);
-    mul_node->input_nodes[1] = recip_node;
-    mul_node->id             = cml_ir_next_node_id(ir);
-    mul_node->output_ndim    = root->output_ndim;
-    if (root->output_shape && root->output_ndim > 0)
-        mul_node->output_shape = tensor_shape_copy(root->output_shape, root->output_ndim);
-    return mul_node;
+    return make_binary_node(ir, UOP_MUL, cml_ir_producer(root, 0), recip_node, root);
 }
 
 /** log(exp(x)) -> x. */
@@ -770,104 +757,34 @@ CMLRewriteRegistry* cml_rewrite_builtin_rules(void) {
     if (!reg)
         return NULL;
 
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_mul_one, 100, "mul_one");
-    }
-
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_ADD);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_add_zero, 100, "add_zero");
-    }
-
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_SUB);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_sub_self, 90, "sub_self");
-    }
-
-    {
-        CMLPatternNode* pat = make_unary_chain_pattern(UOP_EXP, UOP_LOG);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_exp_log, 80, "exp_log");
-    }
-
-    {
-        CMLPatternNode* pat = make_unary_chain_pattern(UOP_NEG, UOP_NEG);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_neg_neg, 80, "neg_neg");
-    }
-
-    {
-        CMLPatternNode* pat = make_unary_chain_pattern(UOP_RELU6, UOP_RELU6);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_relu6_relu6, 70, "relu6_relu6");
-    }
-
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_ADD);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_fold_add, 120, "fold_add");
-    }
-
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_SUB);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_fold_sub, 120, "fold_sub");
-    }
-
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_fold_mul, 120, "fold_mul");
-    }
-
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_DIV);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_fold_div, 120, "fold_div");
-    }
+    cml_rewrite_register(reg, make_binop_pattern(UOP_MUL), emit_mul_one, 100, "mul_one");
+    cml_rewrite_register(reg, make_binop_pattern(UOP_ADD), emit_add_zero, 100, "add_zero");
+    cml_rewrite_register(reg, make_binop_pattern(UOP_SUB), emit_sub_self, 90, "sub_self");
+    cml_rewrite_register(reg, make_unary_chain_pattern(UOP_EXP, UOP_LOG), emit_exp_log, 80,
+                         "exp_log");
+    cml_rewrite_register(reg, make_unary_chain_pattern(UOP_NEG, UOP_NEG), emit_neg_neg, 80,
+                         "neg_neg");
+    cml_rewrite_register(reg, make_unary_chain_pattern(UOP_RELU6, UOP_RELU6), emit_relu6_relu6, 70,
+                         "relu6_relu6");
+    cml_rewrite_register(reg, make_binop_pattern(UOP_ADD), emit_fold_add, 120, "fold_add");
+    cml_rewrite_register(reg, make_binop_pattern(UOP_SUB), emit_fold_sub, 120, "fold_sub");
+    cml_rewrite_register(reg, make_binop_pattern(UOP_MUL), emit_fold_mul, 120, "fold_mul");
+    cml_rewrite_register(reg, make_binop_pattern(UOP_DIV), emit_fold_div, 120, "fold_div");
 
     {
         CMLPatternNode* x = cml_pattern_capture("x");
         if (x) {
             CMLPatternNode* inputs[1] = {x};
-            CMLPatternNode* pat       = cml_pattern_op(UOP_NEG, inputs, 1);
-            if (pat)
-                cml_rewrite_register(reg, pat, emit_fold_neg, 120, "fold_neg");
+            cml_rewrite_register(reg, cml_pattern_op(UOP_NEG, inputs, 1), emit_fold_neg, 120,
+                                 "fold_neg");
         }
     }
 
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_mul_two, 95, "mul_two");
-    }
-
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_mul_zero, 95, "mul_zero");
-    }
-
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_DIV);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_div_const, 95, "div_const");
-    }
-
-    {
-        CMLPatternNode* pat = make_unary_chain_pattern(UOP_LOG, UOP_EXP);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_log_exp, 80, "log_exp");
-    }
-
-    {
-        CMLPatternNode* pat = make_binop_pattern(UOP_MUL);
-        if (pat)
-            cml_rewrite_register(reg, pat, emit_sqrt_sq, 80, "sqrt_sq");
-    }
+    cml_rewrite_register(reg, make_binop_pattern(UOP_MUL), emit_mul_two, 95, "mul_two");
+    cml_rewrite_register(reg, make_binop_pattern(UOP_MUL), emit_mul_zero, 95, "mul_zero");
+    cml_rewrite_register(reg, make_binop_pattern(UOP_DIV), emit_div_const, 95, "div_const");
+    cml_rewrite_register(reg, make_unary_chain_pattern(UOP_LOG, UOP_EXP), emit_log_exp, 80,
+                         "log_exp");
+    cml_rewrite_register(reg, make_binop_pattern(UOP_MUL), emit_sqrt_sq, 80, "sqrt_sq");
     return reg;
 }
