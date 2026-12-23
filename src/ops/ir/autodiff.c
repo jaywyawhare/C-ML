@@ -195,6 +195,18 @@ static bool gm_wants(GradMap* m, Tensor* v) { return !m->live || gm_reaches_grad
 static Tensor* ad_k(Tensor* t, float v) { return uop_fill(t->shape, t->ndim, v); }
 
 /**
+ * Emit cond ? x : y.
+ * @param cond (Tensor*)
+ * @param x (Tensor*)
+ * @param y (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* ad_where(Tensor* cond, Tensor* x, Tensor* y) {
+    WhereParams wp = {.cond = cond, .a = x, .b = y};
+    return uop_where(&wp);
+}
+
+/**
  * Reshape helper that packs shape into ReshapeParams and emits a RESHAPE uop.
  * @param x (Tensor*)
  * @param shape (const int*)
@@ -686,7 +698,7 @@ static void vjp_reshape_like(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a
 /** @brief d(masked_fill): filled positions are constants, grad passes elsewhere. */
 static void vjp_masked_fill(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     if (nd->num_inputs >= 2 && b)
-        gm_accum(m, a, uop_mul(g, uop_sub(ad_k(g, 1.0f), b)));
+        gm_accum(m, a, ad_where(b, ad_k(g, 0.0f), g));
     else
         gm_accum(m, a, g);
 }
@@ -713,13 +725,23 @@ static void vjp_cumsum(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     gm_accum(m, a, ad_revcumsum(g, cp ? cp->dim : 0));
 }
 
-/** @brief d(cumprod): revcum(g*out)/x. */
+/** @brief d(cumprod): revcum(g*out)/x before the first zero, revcum(g*cumprod-without-it) at it, 0
+ * after. */
 static void vjp_cumprod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     CumsumParams* cp = (CumsumParams*)nd->params;
-    Tensor* r        = ad_revcumsum(uop_mul(g, nd->output), cp ? cp->dim : 0);
-    if (r)
-        gm_accum(m, a, uop_div(r, a));
+    int dim          = cp ? cp->dim : 0;
+    Tensor* zero     = ad_k(a, 0.0f);
+    Tensor* is_zero  = uop_cast(uop_cmpeq(a, zero), DTYPE_FLOAT32);
+    Tensor* seen     = uop_cumsum(is_zero, dim);
+    Tensor* first    = uop_mul(is_zero, uop_cmpeq(seen, ad_k(a, 1.0f)));
+    Tensor* before   = ad_revcumsum(uop_mul(g, nd->output), dim);
+    Tensor* skip     = uop_cumprod(ad_where(first, ad_k(a, 1.0f), a), dim);
+    Tensor* at       = ad_revcumsum(ad_where(uop_cmpeq(seen, zero), zero, uop_mul(g, skip)), dim);
+    if (!before || !at)
+        return;
+    before = uop_div(before, ad_where(is_zero, ad_k(a, 1.0f), a));
+    gm_accum(m, a, ad_where(first, at, ad_where(uop_cmpeq(seen, zero), before, zero)));
 }
 
 /** @brief d(logcumsumexp): e^x_i * revcum(g*e^-out). */
@@ -930,11 +952,11 @@ static void vjp_div(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
     gm_accum(m, b, unbroadcast(uop_neg(uop_div(uop_mul(g, nd->output), b)), b->shape, b->ndim));
 }
 
-/** @brief d(relu): grad passes where x >= 0. */
+/** @brief d(relu): grad passes where x > 0. */
 static void vjp_relu(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
-    gm_accum(m, a, uop_mul(g, uop_cmpge(a, ad_k(a, 0.0f))));
+    gm_accum(m, a, uop_mul(g, uop_cmpgt(a, ad_k(a, 0.0f))));
 }
 
 /** @brief d(minimum): grad to whichever operand is the smaller. */
@@ -1148,13 +1170,18 @@ static void vjp_slice(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
         gm_accum(m, a, dx);
 }
 
-/** @brief d(prod): d/dx_i prod = prod / x_i (reduced, broadcast back). */
+/** @brief d(prod): the product of the other elements, exact when some elements are zero. */
 static void vjp_prod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
-    Tensor* ob = ad_reduced_to_input(nd, nd->output, a);
-    Tensor* gb = ad_reduced_to_input(nd, g, a);
-    if (ob && gb)
-        gm_accum(m, a, uop_mul(gb, uop_div(ob, a)));
+    ReduceParams* rp = (ReduceParams*)nd->params;
+    Tensor* zero     = ad_k(a, 0.0f);
+    Tensor* is_zero  = uop_cast(uop_cmpeq(a, zero), DTYPE_FLOAT32);
+    Tensor* safe     = ad_where(is_zero, ad_k(a, 1.0f), a);
+    Tensor* prod     = ad_reduced_to_input(nd, uop_prod(safe, rp), a);
+    Tensor* zeros    = ad_reduced_to_input(nd, uop_sum(is_zero, rp), a);
+    Tensor* gb       = ad_reduced_to_input(nd, g, a);
+    if (prod && zeros && gb)
+        gm_accum(m, a, ad_where(uop_cmpne(zeros, is_zero), zero, uop_mul(gb, uop_div(prod, safe))));
 }
 
 /** @brief d(logsumexp): softmax(x) = e^(x - out). */
@@ -1250,13 +1277,17 @@ static void vjp_masked_select(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* 
     }
 }
 
-/** @brief d(pow): out=a^b; da = g*b*a^(b-1) (finite at a=0), db = g*out*ln(a). */
+/** @brief d(pow): da = g*b*a^(b-1), 0 where b=0; db = g*out*ln(a), 0 where a=0 and b>=0. */
 static void vjp_pow(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
-    Tensor* out = nd->output;
-    gm_accum(m, a,
-             unbroadcast(uop_mul(uop_mul(g, b), uop_pow(a, uop_sub(b, ad_k(b, 1.0f)))), a->shape,
-                         a->ndim));
-    gm_accum(m, b, unbroadcast(uop_mul(uop_mul(g, out), uop_log(a)), b->shape, b->ndim));
+    Tensor* out  = nd->output;
+    Tensor* da   = uop_mul(uop_mul(g, b), uop_pow(a, uop_sub(b, ad_k(b, 1.0f))));
+    Tensor* db   = uop_mul(uop_mul(g, out), uop_log(a));
+    Tensor* flat = uop_mul(uop_cmpeq(a, ad_k(a, 0.0f)), uop_cmpge(b, ad_k(b, 0.0f)));
+    Tensor* zero = ad_k(g, 0.0f);
+    da           = ad_where(uop_cmpeq(b, ad_k(b, 0.0f)), zero, da);
+    db           = ad_where(flat, zero, db);
+    gm_accum(m, a, unbroadcast(da, a->shape, a->ndim));
+    gm_accum(m, b, unbroadcast(db, b->shape, b->ndim));
 }
 
 /** @brief d(where): inputs [cond,a,b]; gradient flows only to a and b. */
@@ -1265,19 +1296,22 @@ static void vjp_where(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
     (void)b;
     Tensor* cond = nd->inputs[0];
     Tensor *ta = nd->inputs[1], *tb = nd->inputs[2];
-    Tensor* one   = uop_fill(cond->shape, cond->ndim, 1.0f);
-    Tensor* ncond = uop_sub(one, cond);
-    gm_accum(m, ta, unbroadcast(uop_mul(g, cond), ta->shape, ta->ndim));
-    gm_accum(m, tb, unbroadcast(uop_mul(g, ncond), tb->shape, tb->ndim));
+    Tensor* zero = ad_k(g, 0.0f);
+    gm_accum(m, ta, unbroadcast(ad_where(cond, g, zero), ta->shape, ta->ndim));
+    gm_accum(m, tb, unbroadcast(ad_where(cond, zero, g), tb->shape, tb->ndim));
 }
 
-/** @brief d(max_reduce): gradient flows to the max position(s). */
+/** @brief d(max_reduce): gradient split evenly between tied maxima. */
 static void vjp_max_reduce(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* ge = ad_reduced_to_input(nd, g, a);
     Tensor* oe = ad_reduced_to_input(nd, nd->output, a);
-    if (ge && oe)
-        gm_accum(m, a, uop_mul(ge, uop_cmpge(a, oe)));
+    if (!ge || !oe)
+        return;
+    Tensor* hit  = uop_cast(uop_cmpge(a, oe), DTYPE_FLOAT32);
+    Tensor* hits = ad_reduced_to_input(nd, uop_sum(hit, (ReduceParams*)nd->params), a);
+    if (hits)
+        gm_accum(m, a, uop_mul(ge, uop_div(hit, hits)));
 }
 
 typedef struct {
