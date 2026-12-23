@@ -37,7 +37,8 @@ static int test_registry_complete(void) {
 }
 
 /**
- * Exercise one backend end-to-end when its hardware/library is present;
+ * Exercise one backend end-to-end when its hardware/library is present (host-memory round trip
+ * only where device pointers may be host memory; WebGPU needs WGPUBuffer handles);
  * otherwise verify the graceful failure contract.
  * @param type (CMLHCQBackendType)
  * @param ok (int*)
@@ -61,8 +62,8 @@ static void exercise_backend(CMLHCQBackendType type, int* ok) {
     for (int i = 0; i < 64; i++)
         host[i] = (unsigned char)i;
     memset(back, 0, sizeof(back));
-    void* dev = cml_malloc(64);
-    *ok &= dev != NULL;
+    void* dev = type == CML_HCQ_WEBGPU ? NULL : cml_malloc(64);
+    *ok &= dev != NULL || type == CML_HCQ_WEBGPU;
     if (dev) {
         *ok &= cml_hcq_memcpy_h2d(q, dev, host, sizeof(host)) == 0;
         *ok &= cml_hcq_memcpy_d2h(q, back, dev, sizeof(back)) == 0;

@@ -22,37 +22,12 @@ typedef struct CMLWebGPUBackend {
     char device_name[128];
     bool initialized;
 
-    void* fn_create_instance;
-    void* fn_instance_request_adapter;
-    void* fn_adapter_request_device;
-    void* fn_device_get_queue;
-    void* fn_device_create_shader_module;
-    void* fn_device_create_compute_pipeline;
-    void* fn_device_create_bind_group_layout;
-    void* fn_device_create_bind_group;
-    void* fn_device_create_pipeline_layout;
-    void* fn_device_create_buffer;
-    void* fn_device_create_command_encoder;
-    void* fn_command_encoder_begin_compute_pass;
-    void* fn_compute_pass_set_pipeline;
-    void* fn_compute_pass_set_bind_group;
-    void* fn_compute_pass_dispatch_workgroups;
-    void* fn_compute_pass_end;
-    void* fn_command_encoder_finish;
-    void* fn_queue_submit;
-    void* fn_queue_write_buffer;
-    void* fn_buffer_map_async;
-    void* fn_buffer_get_mapped_range;
-    void* fn_buffer_unmap;
-    void* fn_buffer_destroy;
-    void* fn_device_poll;
-    void* fn_instance_release;
+    struct CMLWebGPUProcs* procs;
 } CMLWebGPUBackend;
 
 typedef struct CMLWebGPUKernel {
     void* pipeline;
     void* bind_group_layout;
-    void* pipeline_layout;
     void* shader_module;
     char name[64];
 } CMLWebGPUKernel;
@@ -76,6 +51,7 @@ void cml_webgpu_free(CMLWebGPUBackend* backend, void* buffer);
 int cml_webgpu_upload(CMLWebGPUBackend* backend, void* dst_buffer, const void* src_host,
                       size_t size);
 int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buffer, size_t size);
+int cml_webgpu_synchronize(CMLWebGPUBackend* backend);
 
 char* cml_wgsl_generate(struct IRNode* node);
 

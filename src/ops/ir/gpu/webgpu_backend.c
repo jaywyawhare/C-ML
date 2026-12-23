@@ -113,85 +113,102 @@ static void* wgpu_get_symbol(void* lib, const char* name) {
 static void wgpu_unload_library(void* lib) { (void)lib; }
 #endif
 
-typedef void* WGPUInstance;
-typedef void* WGPUAdapter;
-typedef void* WGPUDevice;
-typedef void* WGPUQueue;
-typedef void* WGPUShaderModule;
-typedef void* WGPUComputePipeline;
-typedef void* WGPUBindGroupLayout;
-typedef void* WGPUBindGroup;
-typedef void* WGPUPipelineLayout;
-typedef void* WGPUBuffer;
-typedef void* WGPUCommandEncoder;
-typedef void* WGPUComputePassEncoder;
-typedef void* WGPUCommandBuffer;
-typedef uint32_t WGPUBufferUsageFlags;
-typedef uint64_t WGPUMapModeFlags;
+#include <webgpu/webgpu.h>
+#include <webgpu/wgpu.h>
 
-#define WGPU_BUFFER_USAGE_STORAGE 0x0080
-#define WGPU_BUFFER_USAGE_COPY_SRC 0x0004
-#define WGPU_BUFFER_USAGE_COPY_DST 0x0008
-#define WGPU_BUFFER_USAGE_MAP_READ 0x0001
-#define WGPU_BUFFER_USAGE_UNIFORM 0x0040
+typedef WGPUBool (*CMLWGPUProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex const*);
+typedef uint32_t (*CMLWGPUProcGetVersion)(void);
 
-#define WGPU_STYPE_SHADER_MODULE_WGSL_DESCRIPTOR 0x00000006u
+#define CML_WGPU_PROCS(X)                                                                          \
+    X(CreateInstance)                                                                              \
+    X(InstanceRequestAdapter)                                                                      \
+    X(InstanceProcessEvents)                                                                       \
+    X(InstanceRelease)                                                                             \
+    X(AdapterRequestDevice)                                                                        \
+    X(AdapterGetInfo)                                                                              \
+    X(AdapterGetLimits)                                                                            \
+    X(AdapterInfoFreeMembers)                                                                      \
+    X(AdapterRelease)                                                                              \
+    X(DeviceGetQueue)                                                                              \
+    X(DeviceRelease)                                                                               \
+    X(DevicePushErrorScope)                                                                        \
+    X(DevicePopErrorScope)                                                                         \
+    X(DeviceCreateShaderModule)                                                                    \
+    X(ShaderModuleRelease)                                                                         \
+    X(DeviceCreateComputePipeline)                                                                 \
+    X(ComputePipelineGetBindGroupLayout)                                                           \
+    X(ComputePipelineRelease)                                                                      \
+    X(BindGroupLayoutRelease)                                                                      \
+    X(DeviceCreateBindGroup)                                                                       \
+    X(BindGroupRelease)                                                                            \
+    X(DeviceCreateBuffer)                                                                          \
+    X(BufferDestroy)                                                                               \
+    X(BufferRelease)                                                                               \
+    X(BufferMapAsync)                                                                              \
+    X(BufferGetConstMappedRange)                                                                   \
+    X(BufferUnmap)                                                                                 \
+    X(DeviceCreateCommandEncoder)                                                                  \
+    X(CommandEncoderBeginComputePass)                                                              \
+    X(CommandEncoderCopyBufferToBuffer)                                                            \
+    X(CommandEncoderFinish)                                                                        \
+    X(CommandEncoderRelease)                                                                       \
+    X(ComputePassEncoderSetPipeline)                                                               \
+    X(ComputePassEncoderSetBindGroup)                                                              \
+    X(ComputePassEncoderDispatchWorkgroups)                                                        \
+    X(ComputePassEncoderEnd)                                                                       \
+    X(ComputePassEncoderRelease)                                                                   \
+    X(CommandBufferRelease)                                                                        \
+    X(QueueSubmit)                                                                                 \
+    X(QueueWriteBuffer)                                                                            \
+    X(QueueRelease)
 
-typedef struct {
-    const void* next;
-    uint32_t sType;
-} WGPUChainedStruct;
+struct CMLWebGPUProcs {
+#define CML_WGPU_FIELD(name) WGPUProc##name name;
+    CML_WGPU_PROCS(CML_WGPU_FIELD)
+#undef CML_WGPU_FIELD
+    CMLWGPUProcDevicePoll DevicePoll;
+    CMLWGPUProcGetVersion GetVersion;
+};
 
-typedef struct {
-    WGPUChainedStruct chain;
-    const char* code;
-} WGPUShaderModuleWGSLDescriptor;
-
-typedef struct {
-    const WGPUChainedStruct* nextInChain;
-    const char* label;
-    size_t hintCount;
-    const void* hints;
-} WGPUShaderModuleDescriptor;
-
-typedef struct {
-    const WGPUChainedStruct* nextInChain;
-    const char* label;
-    WGPUBufferUsageFlags usage;
-    uint64_t size;
-    uint32_t mappedAtCreation;
-} WGPUBufferDescriptor;
-
-_Static_assert(offsetof(WGPUShaderModuleWGSLDescriptor, code) == 2 * sizeof(void*),
-               "WGSL descriptor code must follow the chained struct");
-_Static_assert(offsetof(WGPUShaderModuleDescriptor, hints) == 3 * sizeof(void*),
-               "shader module descriptor must carry hintCount and hints");
-
-typedef enum {
-    WGPURequestAdapterStatus_Success = 0,
-} WGPURequestAdapterStatus;
-
-typedef enum {
-    WGPURequestDeviceStatus_Success = 0,
-} WGPURequestDeviceStatus;
-
-typedef enum {
-    WGPUBufferMapAsyncStatus_Success = 0,
-} WGPUBufferMapAsyncStatus;
+#define WGPU_MAX_EVENT_ROUNDS 100000
 
 /**
- * Drop one reference to a wgpu object through the named wgpu*Release entry point, if present.
- * @param backend (CMLWebGPUBackend*)
- * @param release_sym (const char*)
- * @param handle (void*)
- * @return (void)
+ * Open wgpu-native: $CML_WGPU_LIB, then the library CMake found, then the bare soname.
+ * @return (void*)
  */
-static void wgpu_release(CMLWebGPUBackend* backend, const char* release_sym, void* handle) {
-    if (!handle)
-        return;
-    void (*release)(void*) = (void (*)(void*))wgpu_get_symbol(backend->lib_handle, release_sym);
-    if (release)
-        release(handle);
+static void* wgpu_open(void) {
+    const char* env = getenv("CML_WGPU_LIB");
+    void* lib       = (env && *env) ? wgpu_load_library(env) : NULL;
+#ifdef CML_WGPU_LIB_PATH
+    if (!lib)
+        lib = wgpu_load_library(CML_WGPU_LIB_PATH);
+#endif
+#ifdef WGPU_LIB_NAME
+    if (!lib)
+        lib = wgpu_load_library(WGPU_LIB_NAME);
+#endif
+    return lib;
+}
+
+/**
+ * Wrap a NUL-terminated C string as a WGPUStringView.
+ * @param s (const char*)
+ * @return (WGPUStringView)
+ */
+static WGPUStringView wgpu_sv(const char* s) {
+    WGPUStringView v = {s, WGPU_STRLEN};
+    return v;
+}
+
+/**
+ * Printable length of a WGPUStringView (resolving WGPU_STRLEN).
+ * @param v (WGPUStringView)
+ * @return (int)
+ */
+static int wgpu_sv_len(WGPUStringView v) {
+    if (!v.data)
+        return 0;
+    return (int)(v.length == WGPU_STRLEN ? strlen(v.data) : v.length);
 }
 
 typedef struct {
@@ -200,22 +217,21 @@ typedef struct {
 } AdapterUserData;
 
 /**
- * Completion callback for async adapter requests; stores the adapter and sets done.
+ * Adapter request completion: keep the adapter on success, log the message otherwise.
  * @param status (WGPURequestAdapterStatus)
  * @param adapter (WGPUAdapter)
- * @param message (const char*)
- * @param userdata (void*)
+ * @param message (WGPUStringView)
+ * @param userdata1 (void*)
+ * @param userdata2 (void*)
  * @return (void)
  */
 static void adapter_request_cb(WGPURequestAdapterStatus status, WGPUAdapter adapter,
-                               const char* message, void* userdata) {
-    AdapterUserData* ud = (AdapterUserData*)userdata;
-    if (status == WGPURequestAdapterStatus_Success) {
-        ud->adapter = adapter;
-    } else {
-        LOG_ERROR("WebGPU adapter request failed: %s", message ? message : "unknown");
-        ud->adapter = NULL;
-    }
+                               WGPUStringView message, void* userdata1, void* userdata2) {
+    (void)userdata2;
+    AdapterUserData* ud = (AdapterUserData*)userdata1;
+    ud->adapter         = status == WGPURequestAdapterStatus_Success ? adapter : NULL;
+    if (!ud->adapter)
+        LOG_DEBUG("WebGPU adapter request failed: %.*s", wgpu_sv_len(message), message.data);
     ud->done = true;
 }
 
@@ -225,22 +241,21 @@ typedef struct {
 } DeviceUserData;
 
 /**
- * Completion callback for async device requests; stores the device and sets done.
+ * Device request completion: keep the device on success, log the message otherwise.
  * @param status (WGPURequestDeviceStatus)
  * @param device (WGPUDevice)
- * @param message (const char*)
- * @param userdata (void*)
+ * @param message (WGPUStringView)
+ * @param userdata1 (void*)
+ * @param userdata2 (void*)
  * @return (void)
  */
 static void device_request_cb(WGPURequestDeviceStatus status, WGPUDevice device,
-                              const char* message, void* userdata) {
-    DeviceUserData* ud = (DeviceUserData*)userdata;
-    if (status == WGPURequestDeviceStatus_Success) {
-        ud->device = device;
-    } else {
-        LOG_ERROR("WebGPU device request failed: %s", message ? message : "unknown");
-        ud->device = NULL;
-    }
+                              WGPUStringView message, void* userdata1, void* userdata2) {
+    (void)userdata2;
+    DeviceUserData* ud = (DeviceUserData*)userdata1;
+    ud->device         = status == WGPURequestDeviceStatus_Success ? device : NULL;
+    if (!ud->device)
+        LOG_ERROR("WebGPU device request failed: %.*s", wgpu_sv_len(message), message.data);
     ud->done = true;
 }
 
@@ -250,15 +265,132 @@ typedef struct {
 } MapUserData;
 
 /**
- * Completion callback for async buffer mapping; records success and sets done.
- * @param status (WGPUBufferMapAsyncStatus)
- * @param userdata (void*)
+ * Buffer map completion: record success, log the message on failure.
+ * @param status (WGPUMapAsyncStatus)
+ * @param message (WGPUStringView)
+ * @param userdata1 (void*)
+ * @param userdata2 (void*)
  * @return (void)
  */
-static void buffer_map_cb(WGPUBufferMapAsyncStatus status, void* userdata) {
-    MapUserData* ud = (MapUserData*)userdata;
-    ud->success     = (status == WGPUBufferMapAsyncStatus_Success);
-    ud->done        = true;
+static void buffer_map_cb(WGPUMapAsyncStatus status, WGPUStringView message, void* userdata1,
+                          void* userdata2) {
+    (void)userdata2;
+    MapUserData* ud = (MapUserData*)userdata1;
+    ud->success     = status == WGPUMapAsyncStatus_Success;
+    if (!ud->success)
+        LOG_ERROR("WebGPU buffer map failed: %.*s", wgpu_sv_len(message), message.data);
+    ud->done = true;
+}
+
+typedef struct {
+    const char* what;
+    bool ok;
+    bool done;
+} ScopeUserData;
+
+/**
+ * Error-scope pop completion: ok only when the scope captured no error.
+ * @param status (WGPUPopErrorScopeStatus)
+ * @param type (WGPUErrorType)
+ * @param message (WGPUStringView)
+ * @param userdata1 (void*)
+ * @param userdata2 (void*)
+ * @return (void)
+ */
+static void pop_scope_cb(WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView message,
+                         void* userdata1, void* userdata2) {
+    (void)userdata2;
+    ScopeUserData* ud = (ScopeUserData*)userdata1;
+    ud->ok            = status == WGPUPopErrorScopeStatus_Success && type == WGPUErrorType_NoError;
+    if (!ud->ok)
+        LOG_ERROR("WebGPU %s failed (error type %d): %.*s", ud->what, (int)type,
+                  wgpu_sv_len(message), message.data);
+    ud->done = true;
+}
+
+/**
+ * Log errors no error scope captured (without this callback wgpu-native aborts the process).
+ * @param device (WGPUDevice const*)
+ * @param type (WGPUErrorType)
+ * @param message (WGPUStringView)
+ * @param userdata1 (void*)
+ * @param userdata2 (void*)
+ * @return (void)
+ */
+static void uncaptured_error_cb(WGPUDevice const* device, WGPUErrorType type,
+                                WGPUStringView message, void* userdata1, void* userdata2) {
+    (void)device;
+    (void)userdata1;
+    (void)userdata2;
+    LOG_ERROR("WebGPU uncaptured error (type %d): %.*s", (int)type, wgpu_sv_len(message),
+              message.data);
+}
+
+/**
+ * Drive the device and instance event loops until `*done` is set or the round budget runs out.
+ * @param backend (CMLWebGPUBackend*)
+ * @param done (const bool*)
+ * @return (bool)
+ */
+static bool wgpu_wait(CMLWebGPUBackend* backend, const bool* done) {
+    struct CMLWebGPUProcs* p = backend->procs;
+    for (int i = 0; i < WGPU_MAX_EVENT_ROUNDS && !*done; i++) {
+        if (backend->device)
+            p->DevicePoll((WGPUDevice)backend->device, 1, NULL);
+        p->InstanceProcessEvents((WGPUInstance)backend->instance);
+    }
+    return *done;
+}
+
+/**
+ * Open a validation error scope on the device.
+ * @param backend (CMLWebGPUBackend*)
+ * @return (void)
+ */
+static void wgpu_scope_push(CMLWebGPUBackend* backend) {
+    backend->procs->DevicePushErrorScope((WGPUDevice)backend->device, WGPUErrorFilter_Validation);
+}
+
+/**
+ * Close the innermost error scope and report whether the work inside it raised no error.
+ * @param backend (CMLWebGPUBackend*)
+ * @param what (const char*)
+ * @return (bool)
+ */
+static bool wgpu_scope_pop(CMLWebGPUBackend* backend, const char* what) {
+    ScopeUserData ud                 = {what, false, false};
+    WGPUPopErrorScopeCallbackInfo ci = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    ci.mode                          = WGPUCallbackMode_AllowProcessEvents;
+    ci.callback                      = pop_scope_cb;
+    ci.userdata1                     = &ud;
+    backend->procs->DevicePopErrorScope((WGPUDevice)backend->device, ci);
+    if (!wgpu_wait(backend, &ud.done)) {
+        LOG_ERROR("WebGPU %s: error scope never resolved", what);
+        return false;
+    }
+    return ud.ok;
+}
+
+/**
+ * Release the queue, device, adapter and instance (whichever exist) and mark uninitialized.
+ * @param backend (CMLWebGPUBackend*)
+ * @return (void)
+ */
+static void wgpu_teardown(CMLWebGPUBackend* backend) {
+    struct CMLWebGPUProcs* p = backend->procs;
+    if (backend->queue)
+        p->QueueRelease((WGPUQueue)backend->queue);
+    if (backend->device)
+        p->DeviceRelease((WGPUDevice)backend->device);
+    if (backend->adapter)
+        p->AdapterRelease((WGPUAdapter)backend->adapter);
+    if (backend->instance)
+        p->InstanceRelease((WGPUInstance)backend->instance);
+    backend->queue       = NULL;
+    backend->device      = NULL;
+    backend->adapter     = NULL;
+    backend->instance    = NULL;
+    backend->initialized = false;
 }
 
 /**
@@ -266,190 +398,167 @@ static void buffer_map_cb(WGPUBufferMapAsyncStatus status, void* userdata) {
  * @return (bool)
  */
 bool cml_webgpu_available(void) {
-#ifndef WGPU_LIB_NAME
-    return false;
-#else
-    void* lib = wgpu_load_library(WGPU_LIB_NAME);
+    void* lib = wgpu_open();
     if (!lib)
         return false;
-
     void* sym = wgpu_get_symbol(lib, "wgpuCreateInstance");
     wgpu_unload_library(lib);
     return sym != NULL;
-#endif
 }
 
 /**
- * Allocate the backend, load wgpu-native, and resolve its WebGPU entry-point symbols.
+ * Allocate the backend, load wgpu-native, check its release against the compiled header, and
+ * resolve every entry point (failing if any is missing).
  * @return (CMLWebGPUBackend*)
  */
 CMLWebGPUBackend* cml_webgpu_backend_create(void) {
     CMLWebGPUBackend* backend = (CMLWebGPUBackend*)cml_calloc(1, sizeof(CMLWebGPUBackend));
-    if (!backend) {
+    struct CMLWebGPUProcs* p  = (struct CMLWebGPUProcs*)cml_calloc(1, sizeof(*p));
+    if (!backend || !p) {
         LOG_ERROR("Failed to allocate WebGPU backend");
+        cml_free(backend);
+        cml_free(p);
         return NULL;
     }
+    backend->procs      = p;
+    backend->lib_handle = wgpu_open();
+    if (!backend->lib_handle) {
+        LOG_DEBUG("WebGPU: wgpu-native library not found");
+        goto fail;
+    }
 
-#ifndef WGPU_LIB_NAME
-    LOG_ERROR("WebGPU not supported on this platform");
+    bool missing = false;
+#define CML_WGPU_RESOLVE(name)                                                                     \
+    p->name = (WGPUProc##name)wgpu_get_symbol(backend->lib_handle, "wgpu" #name);                  \
+    if (!p->name) {                                                                                \
+        LOG_ERROR("WebGPU: missing symbol wgpu" #name);                                            \
+        missing = true;                                                                            \
+    }
+    CML_WGPU_PROCS(CML_WGPU_RESOLVE)
+#undef CML_WGPU_RESOLVE
+    p->DevicePoll = (CMLWGPUProcDevicePoll)wgpu_get_symbol(backend->lib_handle, "wgpuDevicePoll");
+    p->GetVersion = (CMLWGPUProcGetVersion)wgpu_get_symbol(backend->lib_handle, "wgpuGetVersion");
+    if (missing || !p->DevicePoll || !p->GetVersion) {
+        LOG_ERROR("WebGPU: wgpu-native does not export the webgpu.h API this build expects");
+        goto fail;
+    }
+
+#ifdef CML_WGPU_HEADER_VERSION
+    uint32_t version = p->GetVersion();
+    if (version != CML_WGPU_HEADER_VERSION) {
+        LOG_ERROR("WebGPU: wgpu-native %u.%u.%u.%u does not match the compiled header %u.%u.%u.%u",
+                  version >> 24, (version >> 16) & 0xFFu, (version >> 8) & 0xFFu, version & 0xFFu,
+                  CML_WGPU_HEADER_VERSION >> 24, (CML_WGPU_HEADER_VERSION >> 16) & 0xFFu,
+                  (CML_WGPU_HEADER_VERSION >> 8) & 0xFFu, CML_WGPU_HEADER_VERSION & 0xFFu);
+        goto fail;
+    }
+#endif
+    return backend;
+
+fail:
+    if (backend->lib_handle)
+        wgpu_unload_library(backend->lib_handle);
+    cml_free(p);
     cml_free(backend);
     return NULL;
-#else
-    backend->lib_handle = wgpu_load_library(WGPU_LIB_NAME);
-    if (!backend->lib_handle) {
-        LOG_ERROR("Failed to load wgpu-native library: %s", WGPU_LIB_NAME);
-        cml_free(backend);
-        return NULL;
-    }
-
-#define WGPU_LOAD(field, sym_name)                                                                 \
-    backend->field = wgpu_get_symbol(backend->lib_handle, sym_name);                               \
-    if (!backend->field) {                                                                         \
-        LOG_WARNING("WebGPU: missing symbol %s", sym_name);                                        \
-    }
-
-    WGPU_LOAD(fn_create_instance, "wgpuCreateInstance");
-    WGPU_LOAD(fn_instance_request_adapter, "wgpuInstanceRequestAdapter");
-    WGPU_LOAD(fn_adapter_request_device, "wgpuAdapterRequestDevice");
-    WGPU_LOAD(fn_device_get_queue, "wgpuDeviceGetQueue");
-    WGPU_LOAD(fn_device_create_shader_module, "wgpuDeviceCreateShaderModule");
-    WGPU_LOAD(fn_device_create_compute_pipeline, "wgpuDeviceCreateComputePipeline");
-    WGPU_LOAD(fn_device_create_bind_group_layout, "wgpuDeviceCreateBindGroupLayout");
-    WGPU_LOAD(fn_device_create_bind_group, "wgpuDeviceCreateBindGroup");
-    WGPU_LOAD(fn_device_create_pipeline_layout, "wgpuDeviceCreatePipelineLayout");
-    WGPU_LOAD(fn_device_create_buffer, "wgpuDeviceCreateBuffer");
-    WGPU_LOAD(fn_device_create_command_encoder, "wgpuDeviceCreateCommandEncoder");
-    WGPU_LOAD(fn_command_encoder_begin_compute_pass, "wgpuCommandEncoderBeginComputePass");
-    WGPU_LOAD(fn_compute_pass_set_pipeline, "wgpuComputePassEncoderSetPipeline");
-    WGPU_LOAD(fn_compute_pass_set_bind_group, "wgpuComputePassEncoderSetBindGroup");
-    WGPU_LOAD(fn_compute_pass_dispatch_workgroups, "wgpuComputePassEncoderDispatchWorkgroups");
-    WGPU_LOAD(fn_compute_pass_end, "wgpuComputePassEncoderEnd");
-    WGPU_LOAD(fn_command_encoder_finish, "wgpuCommandEncoderFinish");
-    WGPU_LOAD(fn_queue_submit, "wgpuQueueSubmit");
-    WGPU_LOAD(fn_queue_write_buffer, "wgpuQueueWriteBuffer");
-    WGPU_LOAD(fn_buffer_map_async, "wgpuBufferMapAsync");
-    WGPU_LOAD(fn_buffer_get_mapped_range, "wgpuBufferGetMappedRange");
-    WGPU_LOAD(fn_buffer_unmap, "wgpuBufferUnmap");
-    WGPU_LOAD(fn_buffer_destroy, "wgpuBufferDestroy");
-    WGPU_LOAD(fn_device_poll, "wgpuDevicePoll");
-    WGPU_LOAD(fn_instance_release, "wgpuInstanceRelease");
-
-#undef WGPU_LOAD
-
-    return backend;
-#endif
 }
 
 /**
- * Create the instance, request an adapter and device, and acquire the default queue.
+ * Create the instance, request a high-performance adapter and a device with the adapter's
+ * limits, install the uncaptured-error handler, and acquire the default queue.
  * @param backend (CMLWebGPUBackend*)
  * @return (int)
  */
 int cml_webgpu_backend_init(CMLWebGPUBackend* backend) {
-    if (!backend)
+    if (!backend || !backend->procs)
         return -1;
-    if (backend->initialized) {
+    if (backend->initialized)
         return 0;
-    }
+    struct CMLWebGPUProcs* p = backend->procs;
 
-    typedef WGPUInstance (*PFN_wgpuCreateInstance)(const void*);
-    typedef void (*PFN_wgpuInstanceRequestAdapter)(
-        WGPUInstance, const void*,
-        void (*)(WGPURequestAdapterStatus, WGPUAdapter, const char*, void*), void*);
-    typedef void (*PFN_wgpuAdapterRequestDevice)(
-        WGPUAdapter, const void*, void (*)(WGPURequestDeviceStatus, WGPUDevice, const char*, void*),
-        void*);
-    typedef WGPUQueue (*PFN_wgpuDeviceGetQueue)(WGPUDevice);
-
-    if (!backend->fn_create_instance) {
-        LOG_ERROR("WebGPU: wgpuCreateInstance not loaded");
-        return -1;
-    }
-
-    PFN_wgpuCreateInstance createInst = (PFN_wgpuCreateInstance)backend->fn_create_instance;
-    backend->instance                 = createInst(NULL);
+    backend->instance = p->CreateInstance(NULL);
     if (!backend->instance) {
         LOG_ERROR("wgpuCreateInstance failed");
         return -1;
     }
 
-    AdapterUserData adapter_ud = {NULL, false};
-    PFN_wgpuInstanceRequestAdapter reqAdapter =
-        (PFN_wgpuInstanceRequestAdapter)backend->fn_instance_request_adapter;
-    if (!reqAdapter) {
-        LOG_ERROR("WebGPU: wgpuInstanceRequestAdapter not loaded");
-        return -1;
-    }
-    reqAdapter(backend->instance, NULL, adapter_request_cb, &adapter_ud);
-    if (!adapter_ud.adapter) {
-        LOG_ERROR("WebGPU adapter request failed");
+    AdapterUserData adapter_ud            = {NULL, false};
+    WGPURequestAdapterOptions opts        = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+    opts.powerPreference                  = WGPUPowerPreference_HighPerformance;
+    WGPURequestAdapterCallbackInfo ad_cbi = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+    ad_cbi.mode                           = WGPUCallbackMode_AllowProcessEvents;
+    ad_cbi.callback                       = adapter_request_cb;
+    ad_cbi.userdata1                      = &adapter_ud;
+    p->InstanceRequestAdapter((WGPUInstance)backend->instance, &opts, ad_cbi);
+    if (!wgpu_wait(backend, &adapter_ud.done) || !adapter_ud.adapter) {
+        LOG_DEBUG("WebGPU: no adapter available");
+        wgpu_teardown(backend);
         return -1;
     }
     backend->adapter = adapter_ud.adapter;
 
-    DeviceUserData device_ud = {NULL, false};
-    PFN_wgpuAdapterRequestDevice reqDevice =
-        (PFN_wgpuAdapterRequestDevice)backend->fn_adapter_request_device;
-    if (!reqDevice) {
-        LOG_ERROR("WebGPU: wgpuAdapterRequestDevice not loaded");
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    if (p->AdapterGetLimits(adapter_ud.adapter, &limits) != WGPUStatus_Success) {
+        LOG_ERROR("wgpuAdapterGetLimits failed");
+        wgpu_teardown(backend);
         return -1;
     }
-    reqDevice(backend->adapter, NULL, device_request_cb, &device_ud);
-    if (!device_ud.device) {
-        LOG_ERROR("WebGPU device request failed");
+
+    DeviceUserData device_ud                   = {NULL, false};
+    WGPUDeviceDescriptor ddesc                 = WGPU_DEVICE_DESCRIPTOR_INIT;
+    ddesc.label                                = wgpu_sv("cml_device");
+    ddesc.requiredLimits                       = &limits;
+    ddesc.uncapturedErrorCallbackInfo.callback = uncaptured_error_cb;
+    WGPURequestDeviceCallbackInfo dev_cbi      = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+    dev_cbi.mode                               = WGPUCallbackMode_AllowProcessEvents;
+    dev_cbi.callback                           = device_request_cb;
+    dev_cbi.userdata1                          = &device_ud;
+    p->AdapterRequestDevice(adapter_ud.adapter, &ddesc, dev_cbi);
+    if (!wgpu_wait(backend, &device_ud.done) || !device_ud.device) {
+        wgpu_teardown(backend);
         return -1;
     }
     backend->device = device_ud.device;
 
-    PFN_wgpuDeviceGetQueue getQueue = (PFN_wgpuDeviceGetQueue)backend->fn_device_get_queue;
-    if (getQueue) {
-        backend->queue = getQueue(backend->device);
-    }
+    backend->queue = p->DeviceGetQueue(device_ud.device);
     if (!backend->queue) {
         LOG_ERROR("wgpuDeviceGetQueue returned NULL");
+        wgpu_teardown(backend);
         return -1;
     }
 
-    strncpy(backend->device_name, "WebGPU (wgpu-native)", sizeof(backend->device_name) - 1);
+    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+    if (p->AdapterGetInfo(adapter_ud.adapter, &info) == WGPUStatus_Success) {
+        snprintf(backend->device_name, sizeof(backend->device_name), "%.*s (wgpu-native)",
+                 wgpu_sv_len(info.device), info.device.data ? info.device.data : "");
+        p->AdapterInfoFreeMembers(info);
+    } else {
+        snprintf(backend->device_name, sizeof(backend->device_name), "WebGPU (wgpu-native)");
+    }
     backend->initialized = true;
-
     LOG_INFO("WebGPU backend initialized: %s", backend->device_name);
     return 0;
 }
 
 /**
- * Release the WebGPU instance, unload the library, and free the backend.
+ * Release the queue, device, adapter and instance, unload the library, and free the backend.
  * @param backend (CMLWebGPUBackend*)
  * @return (void)
  */
 void cml_webgpu_backend_free(CMLWebGPUBackend* backend) {
     if (!backend)
         return;
-
-    if (backend->instance) {
-        typedef void (*PFN_release)(void*);
-
-        if (backend->fn_instance_release) {
-            PFN_release rel = (PFN_release)backend->fn_instance_release;
-            rel(backend->instance);
-        }
-        backend->instance    = NULL;
-        backend->adapter     = NULL;
-        backend->device      = NULL;
-        backend->queue       = NULL;
-        backend->initialized = false;
-    }
-
-    if (backend->lib_handle) {
+    if (backend->procs)
+        wgpu_teardown(backend);
+    if (backend->lib_handle)
         wgpu_unload_library(backend->lib_handle);
-        backend->lib_handle = NULL;
-    }
-
+    cml_free(backend->procs);
     cml_free(backend);
 }
 
 /**
- * Compile WGSL into a shader module and auto-layout compute pipeline wrapped as a kernel.
+ * Compile WGSL into a shader module and auto-layout compute pipeline wrapped as a kernel;
+ * NULL (with the validation message logged) if the WGSL or pipeline is invalid.
  * @param backend (CMLWebGPUBackend*)
  * @param wgsl_source (const char*)
  * @param entry_point (const char*)
@@ -461,87 +570,42 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
         LOG_ERROR("Invalid arguments to cml_webgpu_compile_wgsl");
         return NULL;
     }
+    struct CMLWebGPUProcs* p = backend->procs;
+    WGPUDevice device        = (WGPUDevice)backend->device;
 
-    WGPUShaderModuleWGSLDescriptor wgsl_desc;
-    memset(&wgsl_desc, 0, sizeof(wgsl_desc));
-    wgsl_desc.chain.sType = WGPU_STYPE_SHADER_MODULE_WGSL_DESCRIPTOR;
-    wgsl_desc.code        = wgsl_source;
+    WGPUShaderSourceWGSL src        = WGPU_SHADER_SOURCE_WGSL_INIT;
+    src.code                        = wgpu_sv(wgsl_source);
+    WGPUShaderModuleDescriptor sdsc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    sdsc.nextInChain                = &src.chain;
+    sdsc.label                      = wgpu_sv(entry_point);
 
-    WGPUShaderModuleDescriptor shader_desc;
-    memset(&shader_desc, 0, sizeof(shader_desc));
-    shader_desc.nextInChain = &wgsl_desc.chain;
-    shader_desc.label       = entry_point;
+    wgpu_scope_push(backend);
+    WGPUShaderModule module            = p->DeviceCreateShaderModule(device, &sdsc);
+    WGPUComputePipelineDescriptor pdsc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    pdsc.label                         = wgpu_sv(entry_point);
+    pdsc.compute.module                = module;
+    pdsc.compute.entryPoint            = wgpu_sv(entry_point);
+    WGPUComputePipeline pipeline = module ? p->DeviceCreateComputePipeline(device, &pdsc) : NULL;
+    bool ok                      = wgpu_scope_pop(backend, "WGSL compile");
 
-    typedef WGPUShaderModule (*PFN_createShaderModule)(WGPUDevice, const void*);
-    PFN_createShaderModule createSM =
-        (PFN_createShaderModule)backend->fn_device_create_shader_module;
-    if (!createSM) {
-        LOG_ERROR("WebGPU: wgpuDeviceCreateShaderModule not loaded");
-        return NULL;
-    }
-
-    WGPUShaderModule shaderMod = createSM(backend->device, &shader_desc);
-    if (!shaderMod) {
-        LOG_ERROR("wgpuDeviceCreateShaderModule failed");
-        return NULL;
-    }
-
-    struct {
-        const void* nextInChain;
-        const char* label;
-        WGPUPipelineLayout layout;
-        const void* compute_next;
-        WGPUShaderModule compute_module;
-        const char* compute_entryPoint;
-        size_t constant_count;
-        const void* constants;
-    } pipeline_desc;
-
-    memset(&pipeline_desc, 0, sizeof(pipeline_desc));
-    pipeline_desc.nextInChain        = NULL;
-    pipeline_desc.label              = entry_point;
-    pipeline_desc.layout             = NULL;
-    pipeline_desc.compute_next       = NULL;
-    pipeline_desc.compute_module     = shaderMod;
-    pipeline_desc.compute_entryPoint = entry_point;
-    pipeline_desc.constant_count     = 0;
-    pipeline_desc.constants          = NULL;
-
-    typedef WGPUComputePipeline (*PFN_createPipeline)(WGPUDevice, const void*);
-    PFN_createPipeline createPL = (PFN_createPipeline)backend->fn_device_create_compute_pipeline;
-    if (!createPL) {
-        LOG_ERROR("WebGPU: wgpuDeviceCreateComputePipeline not loaded");
-        wgpu_release(backend, "wgpuShaderModuleRelease", shaderMod);
-        return NULL;
-    }
-
-    WGPUComputePipeline pipeline = createPL(backend->device, &pipeline_desc);
-    if (!pipeline) {
-        LOG_ERROR("wgpuDeviceCreateComputePipeline failed");
-        wgpu_release(backend, "wgpuShaderModuleRelease", shaderMod);
-        return NULL;
-    }
-
-    CMLWebGPUKernel* kernel = (CMLWebGPUKernel*)cml_calloc(1, sizeof(CMLWebGPUKernel));
+    CMLWebGPUKernel* kernel = NULL;
+    if (ok && module && pipeline)
+        kernel = (CMLWebGPUKernel*)cml_calloc(1, sizeof(CMLWebGPUKernel));
     if (!kernel) {
-        LOG_ERROR("Failed to allocate CMLWebGPUKernel");
-        wgpu_release(backend, "wgpuComputePipelineRelease", pipeline);
-        wgpu_release(backend, "wgpuShaderModuleRelease", shaderMod);
+        if (pipeline)
+            p->ComputePipelineRelease(pipeline);
+        if (module)
+            p->ShaderModuleRelease(module);
         return NULL;
     }
-
-    kernel->pipeline          = pipeline;
-    kernel->shader_module     = shaderMod;
-    kernel->bind_group_layout = NULL;
-    kernel->pipeline_layout   = NULL;
-    strncpy(kernel->name, entry_point, sizeof(kernel->name) - 1);
-    kernel->name[sizeof(kernel->name) - 1] = '\0';
-
+    kernel->pipeline      = pipeline;
+    kernel->shader_module = module;
+    snprintf(kernel->name, sizeof(kernel->name), "%s", entry_point);
     return kernel;
 }
 
 /**
- * Release the kernel's pipeline and shader module, then free the wrapper.
+ * Release the kernel's bind group layout, pipeline and shader module, then free the wrapper.
  * @param backend (CMLWebGPUBackend*)
  * @param kernel (CMLWebGPUKernel*)
  * @return (void)
@@ -549,15 +613,21 @@ CMLWebGPUKernel* cml_webgpu_compile_wgsl(CMLWebGPUBackend* backend, const char* 
 void cml_webgpu_kernel_free(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel) {
     if (!kernel)
         return;
-    if (backend) {
-        wgpu_release(backend, "wgpuComputePipelineRelease", kernel->pipeline);
-        wgpu_release(backend, "wgpuShaderModuleRelease", kernel->shader_module);
+    if (backend && backend->procs) {
+        struct CMLWebGPUProcs* p = backend->procs;
+        if (kernel->bind_group_layout)
+            p->BindGroupLayoutRelease((WGPUBindGroupLayout)kernel->bind_group_layout);
+        if (kernel->pipeline)
+            p->ComputePipelineRelease((WGPUComputePipeline)kernel->pipeline);
+        if (kernel->shader_module)
+            p->ShaderModuleRelease((WGPUShaderModule)kernel->shader_module);
     }
     cml_free(kernel);
 }
 
 /**
- * Bind buffers, encode a compute pass dispatching `workgroup_count` groups, submit, and wait.
+ * Bind `buffers` to group 0 (binding i = buffers[i]), encode one compute pass dispatching
+ * `workgroup_count` groups, submit, and wait for completion; -1 on any validation error.
  * @param backend (CMLWebGPUBackend*)
  * @param kernel (CMLWebGPUKernel*)
  * @param workgroup_count (size_t[3])
@@ -569,184 +639,103 @@ void cml_webgpu_kernel_free(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel) 
 int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
                              size_t workgroup_count[3], void** buffers, size_t* buffer_sizes,
                              int num_buffers) {
-    if (!backend || !backend->initialized || !kernel || !kernel->pipeline) {
+    if (!backend || !backend->initialized || !kernel || !kernel->pipeline || !workgroup_count ||
+        num_buffers < 0 || (num_buffers > 0 && !buffers)) {
         LOG_ERROR("Invalid arguments to cml_webgpu_launch_kernel");
         return -1;
     }
-
-    (void)buffer_sizes;
-
-    typedef WGPUCommandEncoder (*PFN_createCmdEnc)(WGPUDevice, const void*);
-    typedef WGPUComputePassEncoder (*PFN_beginPass)(WGPUCommandEncoder, const void*);
-    typedef void (*PFN_setPipeline)(WGPUComputePassEncoder, WGPUComputePipeline);
-    typedef void (*PFN_setBindGroup)(WGPUComputePassEncoder, uint32_t, WGPUBindGroup, size_t,
-                                     const uint32_t*);
-    typedef void (*PFN_dispatch)(WGPUComputePassEncoder, uint32_t, uint32_t, uint32_t);
-    typedef void (*PFN_endPass)(WGPUComputePassEncoder);
-    typedef WGPUCommandBuffer (*PFN_finish)(WGPUCommandEncoder, const void*);
-    typedef void (*PFN_submit)(WGPUQueue, size_t, const WGPUCommandBuffer*);
-    typedef bool (*PFN_poll)(WGPUDevice, bool, const void*);
-
-    PFN_createCmdEnc createEnc = (PFN_createCmdEnc)backend->fn_device_create_command_encoder;
-    PFN_beginPass beginPass    = (PFN_beginPass)backend->fn_command_encoder_begin_compute_pass;
-    PFN_setPipeline setPipe    = (PFN_setPipeline)backend->fn_compute_pass_set_pipeline;
-    PFN_setBindGroup setBG     = (PFN_setBindGroup)backend->fn_compute_pass_set_bind_group;
-    PFN_dispatch dispatch      = (PFN_dispatch)backend->fn_compute_pass_dispatch_workgroups;
-    PFN_endPass endPass        = (PFN_endPass)backend->fn_compute_pass_end;
-    PFN_finish finish          = (PFN_finish)backend->fn_command_encoder_finish;
-    PFN_submit submit          = (PFN_submit)backend->fn_queue_submit;
-    PFN_poll poll              = (PFN_poll)backend->fn_device_poll;
-
-    if (!createEnc || !beginPass || !setPipe || !dispatch || !endPass || !finish || !submit) {
-        LOG_ERROR("WebGPU: required function pointers are NULL");
-        return -1;
-    }
-
-    typedef WGPUBindGroupLayout (*PFN_getBindGroupLayout)(WGPUComputePipeline, uint32_t);
-    typedef WGPUBindGroup (*PFN_createBindGroup)(WGPUDevice, const void*);
-
-    PFN_getBindGroupLayout getBGL = (PFN_getBindGroupLayout)wgpu_get_symbol(
-        backend->lib_handle, "wgpuComputePipelineGetBindGroupLayout");
-    PFN_createBindGroup createBG = (PFN_createBindGroup)backend->fn_device_create_bind_group;
-
-    WGPUBindGroupLayout layout  = NULL;
-    WGPUBindGroup bind_group    = NULL;
-    WGPUCommandEncoder encoder  = NULL;
-    WGPUComputePassEncoder pass = NULL;
-    WGPUCommandBuffer cmdBuf    = NULL;
-    int rc                      = -1;
-
-    if (num_buffers > 0 && (!buffers || !setBG)) {
-        LOG_ERROR("WebGPU: cannot bind %d buffers", num_buffers);
-        return -1;
-    }
-
-    if (getBGL && createBG && num_buffers > 0) {
-        layout = getBGL((WGPUComputePipeline)kernel->pipeline, 0);
-        if (layout) {
-            struct BindGroupEntry {
-                const void* nextInChain;
-                uint32_t binding;
-                uint32_t pad0;
-                WGPUBuffer buffer;
-                uint64_t offset;
-                uint64_t size;
-                void* sampler;
-                void* textureView;
-            };
-
-            struct BindGroupEntry* entries = (struct BindGroupEntry*)cml_calloc(
-                (size_t)num_buffers, sizeof(struct BindGroupEntry));
-
-            if (entries) {
-                for (int i = 0; i < num_buffers; i++) {
-                    entries[i].nextInChain = NULL;
-                    entries[i].binding     = (uint32_t)i;
-                    entries[i].buffer      = (WGPUBuffer)buffers[i];
-                    entries[i].offset      = 0;
-                    entries[i].size        = buffer_sizes ? buffer_sizes[i] : UINT64_MAX;
-                    entries[i].sampler     = NULL;
-                    entries[i].textureView = NULL;
-                }
-
-                struct {
-                    const void* nextInChain;
-                    const char* label;
-                    WGPUBindGroupLayout layout;
-                    size_t entryCount;
-                    const void* entries;
-                } bg_desc;
-                memset(&bg_desc, 0, sizeof(bg_desc));
-                bg_desc.label      = "cml_bind_group";
-                bg_desc.layout     = layout;
-                bg_desc.entryCount = (size_t)num_buffers;
-                bg_desc.entries    = entries;
-
-                bind_group = createBG(backend->device, &bg_desc);
-                cml_free(entries);
-            }
+    for (int d = 0; d < 3; d++) {
+        if (workgroup_count[d] > UINT32_MAX) {
+            LOG_ERROR("WebGPU: workgroup count %zu exceeds u32", workgroup_count[d]);
+            return -1;
         }
     }
+    struct CMLWebGPUProcs* p     = backend->procs;
+    WGPUDevice device            = (WGPUDevice)backend->device;
+    WGPUComputePipeline pipeline = (WGPUComputePipeline)kernel->pipeline;
 
-    if (num_buffers > 0 && !bind_group) {
-        LOG_ERROR("WebGPU: bind group creation failed");
-        goto done;
+    wgpu_scope_push(backend);
+    WGPUBindGroup bind_group = NULL;
+    if (num_buffers > 0) {
+        if (!kernel->bind_group_layout)
+            kernel->bind_group_layout = p->ComputePipelineGetBindGroupLayout(pipeline, 0);
+        WGPUBindGroupEntry* entries =
+            (WGPUBindGroupEntry*)cml_calloc((size_t)num_buffers, sizeof(WGPUBindGroupEntry));
+        if (entries && kernel->bind_group_layout) {
+            for (int i = 0; i < num_buffers; i++) {
+                WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+                e.binding            = (uint32_t)i;
+                e.buffer             = (WGPUBuffer)buffers[i];
+                e.size               = buffer_sizes ? (uint64_t)buffer_sizes[i] : WGPU_WHOLE_SIZE;
+                entries[i]           = e;
+            }
+            WGPUBindGroupDescriptor bdsc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            bdsc.label                   = wgpu_sv("cml_bind_group");
+            bdsc.layout                  = (WGPUBindGroupLayout)kernel->bind_group_layout;
+            bdsc.entryCount              = (size_t)num_buffers;
+            bdsc.entries                 = entries;
+            bind_group                   = p->DeviceCreateBindGroup(device, &bdsc);
+        }
+        cml_free(entries);
     }
 
-    encoder = createEnc(backend->device, NULL);
-    if (!encoder) {
-        LOG_ERROR("Failed to create command encoder");
-        goto done;
+    WGPUCommandEncoder encoder = NULL;
+    WGPUCommandBuffer cmd      = NULL;
+    if (num_buffers == 0 || bind_group) {
+        encoder = p->DeviceCreateCommandEncoder(device, NULL);
+        if (encoder) {
+            WGPUComputePassEncoder pass = p->CommandEncoderBeginComputePass(encoder, NULL);
+            if (pass) {
+                p->ComputePassEncoderSetPipeline(pass, pipeline);
+                if (bind_group)
+                    p->ComputePassEncoderSetBindGroup(pass, 0, bind_group, 0, NULL);
+                p->ComputePassEncoderDispatchWorkgroups(pass, (uint32_t)workgroup_count[0],
+                                                        (uint32_t)workgroup_count[1],
+                                                        (uint32_t)workgroup_count[2]);
+                p->ComputePassEncoderEnd(pass);
+                p->ComputePassEncoderRelease(pass);
+                cmd = p->CommandEncoderFinish(encoder, NULL);
+            }
+        }
+        if (cmd)
+            p->QueueSubmit((WGPUQueue)backend->queue, 1, &cmd);
     }
+    bool ok = wgpu_scope_pop(backend, "kernel launch") && cmd != NULL;
+    if (ok)
+        p->DevicePoll(device, 1, NULL);
 
-    pass = beginPass(encoder, NULL);
-    if (!pass) {
-        LOG_ERROR("Failed to begin compute pass");
-        goto done;
-    }
-
-    setPipe(pass, (WGPUComputePipeline)kernel->pipeline);
-
-    if (bind_group && setBG) {
-        setBG(pass, 0, bind_group, 0, NULL);
-    }
-
-    dispatch(pass, (uint32_t)workgroup_count[0], (uint32_t)workgroup_count[1],
-             (uint32_t)workgroup_count[2]);
-
-    endPass(pass);
-
-    cmdBuf = finish(encoder, NULL);
-    if (!cmdBuf) {
-        LOG_ERROR("Failed to finish command encoder");
-        goto done;
-    }
-
-    submit(backend->queue, 1, &cmdBuf);
-
-    if (poll) {
-        poll(backend->device, true, NULL);
-    }
-    rc = 0;
-
-done:
-    wgpu_release(backend, "wgpuCommandBufferRelease", cmdBuf);
-    wgpu_release(backend, "wgpuComputePassEncoderRelease", pass);
-    wgpu_release(backend, "wgpuCommandEncoderRelease", encoder);
-    wgpu_release(backend, "wgpuBindGroupRelease", bind_group);
-    wgpu_release(backend, "wgpuBindGroupLayoutRelease", layout);
-    return rc;
+    if (cmd)
+        p->CommandBufferRelease(cmd);
+    if (encoder)
+        p->CommandEncoderRelease(encoder);
+    if (bind_group)
+        p->BindGroupRelease(bind_group);
+    return ok ? 0 : -1;
 }
 
 /**
- * Create a storage/uniform buffer (STORAGE|UNIFORM|COPY_SRC|COPY_DST) of `size` bytes.
+ * Create a storage/uniform buffer (STORAGE|UNIFORM|COPY_SRC|COPY_DST) of `size` bytes, rounded
+ * up to a multiple of 4; NULL if the device rejects it (e.g. over maxBufferSize).
  * @param backend (CMLWebGPUBackend*)
  * @param size (size_t)
  * @return (void*)
  */
 void* cml_webgpu_alloc(CMLWebGPUBackend* backend, size_t size) {
-    if (!backend || !backend->initialized || size == 0)
+    if (!backend || !backend->initialized || size == 0 || size > UINT64_MAX - 3)
         return NULL;
+    struct CMLWebGPUProcs* p  = backend->procs;
+    WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    desc.label                = wgpu_sv("cml_buffer");
+    desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_Uniform | WGPUBufferUsage_CopySrc |
+                 WGPUBufferUsage_CopyDst;
+    desc.size = ((uint64_t)size + 3) & ~(uint64_t)3;
 
-    typedef WGPUBuffer (*PFN_createBuffer)(WGPUDevice, const void*);
-    PFN_createBuffer createBuf = (PFN_createBuffer)backend->fn_device_create_buffer;
-    if (!createBuf) {
-        LOG_ERROR("WebGPU: wgpuDeviceCreateBuffer not loaded");
-        return NULL;
-    }
-
-    WGPUBufferDescriptor desc;
-
-    memset(&desc, 0, sizeof(desc));
-    desc.label = "cml_buffer";
-    desc.usage = WGPU_BUFFER_USAGE_STORAGE | WGPU_BUFFER_USAGE_UNIFORM |
-                 WGPU_BUFFER_USAGE_COPY_SRC | WGPU_BUFFER_USAGE_COPY_DST;
-    desc.size             = (uint64_t)size;
-    desc.mappedAtCreation = false;
-
-    WGPUBuffer buffer = createBuf(backend->device, &desc);
-    if (!buffer) {
-        LOG_ERROR("wgpuDeviceCreateBuffer failed for %zu bytes", size);
+    wgpu_scope_push(backend);
+    WGPUBuffer buffer = p->DeviceCreateBuffer((WGPUDevice)backend->device, &desc);
+    if (!wgpu_scope_pop(backend, "buffer allocation") || !buffer) {
+        if (buffer)
+            p->BufferRelease(buffer);
+        LOG_ERROR("WebGPU: failed to allocate %zu bytes", size);
         return NULL;
     }
     return buffer;
@@ -759,19 +748,15 @@ void* cml_webgpu_alloc(CMLWebGPUBackend* backend, size_t size) {
  * @return (void)
  */
 void cml_webgpu_free(CMLWebGPUBackend* backend, void* buffer) {
-    if (!backend || !buffer)
+    if (!backend || !backend->procs || !buffer)
         return;
-
-    typedef void (*PFN_bufferDestroy)(WGPUBuffer);
-    PFN_bufferDestroy destroy = (PFN_bufferDestroy)backend->fn_buffer_destroy;
-    if (destroy) {
-        destroy((WGPUBuffer)buffer);
-    }
-    wgpu_release(backend, "wgpuBufferRelease", buffer);
+    backend->procs->BufferDestroy((WGPUBuffer)buffer);
+    backend->procs->BufferRelease((WGPUBuffer)buffer);
 }
 
 /**
- * Upload host data into a device buffer via the queue's write-buffer path.
+ * Upload host data into a device buffer via the queue's write-buffer path (size must be a
+ * multiple of 4, as WebGPU requires).
  * @param backend (CMLWebGPUBackend*)
  * @param dst_buffer (void*)
  * @param src_host (const void*)
@@ -780,22 +765,17 @@ void cml_webgpu_free(CMLWebGPUBackend* backend, void* buffer) {
  */
 int cml_webgpu_upload(CMLWebGPUBackend* backend, void* dst_buffer, const void* src_host,
                       size_t size) {
-    if (!backend || !backend->initialized || !dst_buffer || !src_host || size == 0)
+    if (!backend || !backend->initialized || !dst_buffer || !src_host || size == 0 || size % 4)
         return -1;
-
-    typedef void (*PFN_writeBuffer)(WGPUQueue, WGPUBuffer, uint64_t, const void*, size_t);
-    PFN_writeBuffer writeBuf = (PFN_writeBuffer)backend->fn_queue_write_buffer;
-    if (!writeBuf) {
-        LOG_ERROR("WebGPU: wgpuQueueWriteBuffer not loaded");
-        return -1;
-    }
-
-    writeBuf(backend->queue, (WGPUBuffer)dst_buffer, 0, src_host, size);
-    return 0;
+    wgpu_scope_push(backend);
+    backend->procs->QueueWriteBuffer((WGPUQueue)backend->queue, (WGPUBuffer)dst_buffer, 0, src_host,
+                                     size);
+    return wgpu_scope_pop(backend, "buffer upload") ? 0 : -1;
 }
 
 /**
- * Download device data via a MAP_READ staging buffer: copy, map, memcpy, unmap, destroy.
+ * Download device data via a MAP_READ staging buffer: copy, map, memcpy, unmap, release
+ * (size must be a multiple of 4, as WebGPU requires).
  * @param backend (CMLWebGPUBackend*)
  * @param dst_host (void*)
  * @param src_buffer (void*)
@@ -803,107 +783,71 @@ int cml_webgpu_upload(CMLWebGPUBackend* backend, void* dst_buffer, const void* s
  * @return (int)
  */
 int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buffer, size_t size) {
-    if (!backend || !backend->initialized || !dst_host || !src_buffer || size == 0)
+    if (!backend || !backend->initialized || !dst_host || !src_buffer || size == 0 || size % 4)
         return -1;
+    struct CMLWebGPUProcs* p = backend->procs;
+    WGPUDevice device        = (WGPUDevice)backend->device;
 
-    typedef WGPUBuffer (*PFN_createBuffer)(WGPUDevice, const void*);
-    typedef WGPUCommandEncoder (*PFN_createCmdEnc)(WGPUDevice, const void*);
-    typedef void (*PFN_copyBufToBuf)(WGPUCommandEncoder, WGPUBuffer, uint64_t, WGPUBuffer, uint64_t,
-                                     uint64_t);
-    typedef WGPUCommandBuffer (*PFN_finish)(WGPUCommandEncoder, const void*);
-    typedef void (*PFN_submit)(WGPUQueue, size_t, const WGPUCommandBuffer*);
-    typedef void (*PFN_mapAsync)(WGPUBuffer, WGPUMapModeFlags, size_t, size_t,
-                                 void (*)(WGPUBufferMapAsyncStatus, void*), void*);
-    typedef void* (*PFN_getMappedRange)(WGPUBuffer, size_t, size_t);
-    typedef void (*PFN_unmap)(WGPUBuffer);
-    typedef void (*PFN_bufferDestroy)(WGPUBuffer);
-    typedef bool (*PFN_poll)(WGPUDevice, bool, const void*);
+    WGPUBufferDescriptor sdesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    sdesc.label                = wgpu_sv("cml_staging");
+    sdesc.usage                = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    sdesc.size                 = (uint64_t)size;
 
-    PFN_createBuffer createBuf   = (PFN_createBuffer)backend->fn_device_create_buffer;
-    PFN_createCmdEnc createEnc   = (PFN_createCmdEnc)backend->fn_device_create_command_encoder;
-    PFN_finish finishEnc         = (PFN_finish)backend->fn_command_encoder_finish;
-    PFN_submit submitQ           = (PFN_submit)backend->fn_queue_submit;
-    PFN_mapAsync mapAsync        = (PFN_mapAsync)backend->fn_buffer_map_async;
-    PFN_getMappedRange getMapped = (PFN_getMappedRange)backend->fn_buffer_get_mapped_range;
-    PFN_unmap unmap              = (PFN_unmap)backend->fn_buffer_unmap;
-    PFN_bufferDestroy destroyBuf = (PFN_bufferDestroy)backend->fn_buffer_destroy;
-    PFN_poll poll                = (PFN_poll)backend->fn_device_poll;
-
-    if (!createBuf || !createEnc || !finishEnc || !submitQ || !mapAsync || !getMapped || !unmap) {
-        LOG_ERROR("WebGPU: missing required symbols for download");
-        return -1;
+    wgpu_scope_push(backend);
+    WGPUBuffer staging     = p->DeviceCreateBuffer(device, &sdesc);
+    WGPUCommandEncoder enc = staging ? p->DeviceCreateCommandEncoder(device, NULL) : NULL;
+    WGPUCommandBuffer cmd  = NULL;
+    if (enc) {
+        p->CommandEncoderCopyBufferToBuffer(enc, (WGPUBuffer)src_buffer, 0, staging, 0,
+                                            (uint64_t)size);
+        cmd = p->CommandEncoderFinish(enc, NULL);
+        if (cmd)
+            p->QueueSubmit((WGPUQueue)backend->queue, 1, &cmd);
     }
+    bool ok = wgpu_scope_pop(backend, "download copy") && cmd != NULL;
 
-    WGPUBufferDescriptor stg_desc;
-
-    memset(&stg_desc, 0, sizeof(stg_desc));
-    stg_desc.label            = "cml_staging";
-    stg_desc.usage            = WGPU_BUFFER_USAGE_MAP_READ | WGPU_BUFFER_USAGE_COPY_DST;
-    stg_desc.size             = (uint64_t)size;
-    stg_desc.mappedAtCreation = false;
-
-    WGPUBuffer staging = createBuf(backend->device, &stg_desc);
-    if (!staging) {
-        LOG_ERROR("Failed to create WebGPU staging buffer");
-        return -1;
-    }
-
-    int rc                   = -1;
-    WGPUCommandBuffer cmdBuf = NULL;
-    WGPUCommandEncoder enc   = createEnc(backend->device, NULL);
-    if (!enc)
-        goto done;
-
-    PFN_copyBufToBuf copyBuf = (PFN_copyBufToBuf)wgpu_get_symbol(
-        backend->lib_handle, "wgpuCommandEncoderCopyBufferToBuffer");
-    if (!copyBuf) {
-        LOG_ERROR("WebGPU: wgpuCommandEncoderCopyBufferToBuffer not found");
-        goto done;
-    }
-    copyBuf(enc, (WGPUBuffer)src_buffer, 0, staging, 0, (uint64_t)size);
-
-    cmdBuf = finishEnc(enc, NULL);
-    if (!cmdBuf) {
-        LOG_ERROR("WebGPU: failed to finish download command encoder");
-        goto done;
-    }
-    submitQ(backend->queue, 1, &cmdBuf);
-
-    if (poll)
-        poll(backend->device, true, NULL);
-
-    MapUserData map_ud = {false, false};
-    mapAsync(staging, 0x0001, 0, size, buffer_map_cb, &map_ud);
-
-    if (poll) {
-        int attempts = 0;
-        while (!map_ud.done && attempts < 10000) {
-            poll(backend->device, false, NULL);
-            attempts++;
+    int rc = -1;
+    if (ok) {
+        MapUserData map_ud           = {false, false};
+        WGPUBufferMapCallbackInfo ci = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+        ci.mode                      = WGPUCallbackMode_AllowProcessEvents;
+        ci.callback                  = buffer_map_cb;
+        ci.userdata1                 = &map_ud;
+        p->BufferMapAsync(staging, WGPUMapMode_Read, 0, size, ci);
+        if (wgpu_wait(backend, &map_ud.done) && map_ud.success) {
+            const void* mapped = p->BufferGetConstMappedRange(staging, 0, size);
+            if (mapped) {
+                memcpy(dst_host, mapped, size);
+                rc = 0;
+            } else {
+                LOG_ERROR("wgpuBufferGetConstMappedRange returned NULL");
+            }
+            p->BufferUnmap(staging);
+        } else if (!map_ud.done) {
+            LOG_ERROR("WebGPU: buffer map never completed");
         }
     }
 
-    if (!map_ud.success) {
-        LOG_ERROR("WebGPU buffer map failed");
-        goto done;
+    if (cmd)
+        p->CommandBufferRelease(cmd);
+    if (enc)
+        p->CommandEncoderRelease(enc);
+    if (staging) {
+        p->BufferDestroy(staging);
+        p->BufferRelease(staging);
     }
-
-    void* mapped = getMapped(staging, 0, size);
-    if (mapped) {
-        memcpy(dst_host, mapped, size);
-        rc = 0;
-    } else {
-        LOG_ERROR("wgpuBufferGetMappedRange returned NULL");
-    }
-    unmap(staging);
-
-done:
-    wgpu_release(backend, "wgpuCommandBufferRelease", cmdBuf);
-    wgpu_release(backend, "wgpuCommandEncoderRelease", enc);
-    if (destroyBuf)
-        destroyBuf(staging);
-    wgpu_release(backend, "wgpuBufferRelease", staging);
     return rc;
+}
+
+/**
+ * Block until every submitted command buffer has finished executing.
+ * @param backend (CMLWebGPUBackend*)
+ * @return (int)
+ */
+int cml_webgpu_synchronize(CMLWebGPUBackend* backend) {
+    if (!backend || !backend->initialized)
+        return -1;
+    return backend->procs->DevicePoll((WGPUDevice)backend->device, 1, NULL) ? 0 : -1;
 }
 
 #else
@@ -1038,6 +982,16 @@ int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buf
     (void)dst_host;
     (void)src_buffer;
     (void)size;
+    return -1;
+}
+
+/**
+ * Fallback stub when WebGPU support is not compiled in.
+ * @param backend (CMLWebGPUBackend*)
+ * @return (int)
+ */
+int cml_webgpu_synchronize(CMLWebGPUBackend* backend) {
+    (void)backend;
     return -1;
 }
 

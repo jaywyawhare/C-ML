@@ -118,7 +118,8 @@ marked accordingly. Status as of 2026-12:
 | CPU: SIMD, BLAS, LLVM JIT | **Stable** | Default backend; the full test suite runs on it |
 | HCQ queues, signals, pipelines | **Stable** | Same dispatch path for every backend, tested on the CPU reference |
 | Metal | **Hardware-tested** | Full test suite passes on Apple silicon, including Metal dispatch |
-| CUDA, ROCm, OpenCL, Vulkan, WebGPU | **Build-verified** | Compile everywhere, load at runtime and fail cleanly without hardware; not yet validated on a GPU |
+| WebGPU (wgpu-native) | **Hardware-tested** | Per-op WGSL kernels (element-wise, broadcast, reductions, matmul, conv2d) match the CPU on an Intel Iris Xe via Vulkan; graphs with ops lacking a WGSL kernel are rejected |
+| CUDA, ROCm, OpenCL, Vulkan | **Build-verified** | Compile everywhere, load at runtime and fail cleanly without hardware; not yet validated on a GPU |
 | NV (RM ioctl), AMD (KFD) drivers | **Experimental** | Covered by mock tests; real ioctl paths need hardware |
 | Multi-GPU: peer copy, device placement | **Simulated** | Runs on the device simulator only |
 | Adreno, Hexagon, Thunder, USB | **Placeholder** | Stub or generic kernels; not for production |

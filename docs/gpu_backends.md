@@ -318,14 +318,22 @@ The Vulkan backend's only SPIR-V source: three compute shaders (binary with modu
 
 **Header:** `include/ops/ir/gpu/webgpu_backend.h`
 **Hardware:** Any GPU supported by wgpu-native (Vulkan, Metal, DX12)
-**CMake:** `-DENABLE_WEBGPU=ON` (default: OFF)
+**CMake:** `-DENABLE_WEBGPU=ON -DWGPU_NATIVE_DIR=<extracted wgpu-native release>` (default: OFF)
 **Runtime dependency:** `libwgpu_native.so` / `libwgpu_native.dylib`
 
-A cross-platform backend that uses the WebGPU API via wgpu-native. All wgpu functions are loaded dynamically. Kernels are written in WGSL (WebGPU Shading Language).
+A cross-platform backend that uses the WebGPU API via wgpu-native. It compiles against the release's
+`webgpu/webgpu.h` + `webgpu/wgpu.h` (found under `WGPU_NATIVE_DIR`, validated with wgpu-native
+v29.0.1.1) and loads every entry point at runtime, trying `$CML_WGPU_LIB`, then the library CMake
+found, then the bare soname. Because `webgpu.h` struct layouts change between releases, the backend
+refuses a runtime library whose `wgpuGetVersion()` differs from the header's release. Validation
+errors are captured with error scopes and reported as failures (never a process abort). Kernels are
+written in WGSL (WebGPU Shading Language); `tests/test_webgpu_backend.c` checks element-wise,
+broadcast, NaN, reduction, matmul, where and conv2d kernels against the CPU path on the GPU and skips
+when no library or adapter is available.
 
 ### Key Types
 
-- `CMLWebGPUBackend` - Backend context with wgpu instance, adapter, device, queue, and all dlsym'd function pointers.
+- `CMLWebGPUBackend` - Backend context with wgpu instance, adapter, device, queue, and the resolved entry-point table.
 - `CMLWebGPUKernel` - Compiled compute pipeline from WGSL source.
 
 ### API
@@ -357,6 +365,7 @@ int   cml_webgpu_upload(CMLWebGPUBackend* backend, void* dst_buffer,
                          const void* src_host, size_t size);
 int   cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host,
                            void* src_buffer, size_t size);
+int   cml_webgpu_synchronize(CMLWebGPUBackend* backend);
 
 // WGSL codegen from IR
 char* cml_wgsl_generate(struct IRNode* node);

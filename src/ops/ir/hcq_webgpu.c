@@ -120,29 +120,12 @@ int cml_hcq_webgpu_memcpy_d2h(CMLHCQQueue* queue, void* dst, const void* src, si
 }
 
 /**
- * Drain the queue by submitting an empty batch and polling the device fence.
+ * Block until every kernel submitted on the queue has finished.
  * @param queue (CMLHCQQueue*)
  * @return (int)
  */
 int cml_hcq_webgpu_queue_synchronize(CMLHCQQueue* queue) {
-    CMLWebGPUBackend* backend = webgpu_backend_of(queue);
-    if (!backend || !backend->initialized)
-        return -1;
-    if (backend->fn_queue_submit && backend->fn_device_poll) {
-        void (*queue_submit)(void*, size_t, const void*) =
-            (void (*)(void*, size_t, const void*))backend->fn_queue_submit;
-        bool (*device_poll)(void*, bool, const void*) =
-            (bool (*)(void*, bool, const void*))backend->fn_device_poll;
-        void* device = backend->device;
-        void* queue  = backend->queue;
-        if (device && queue) {
-            queue_submit(queue, 0, NULL);
-            if (!device_poll(device, true, NULL))
-                return -1;
-            return 0;
-        }
-    }
-    return -1;
+    return cml_webgpu_synchronize(webgpu_backend_of(queue));
 }
 
 /**
