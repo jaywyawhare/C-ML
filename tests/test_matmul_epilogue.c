@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "cml.h"
+#include "ops/uops.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/context.h"
 #include "ops/ir/execution.h"
@@ -171,6 +172,23 @@ static int transpose_case(bool trans_a, bool epilogue) {
     return ok;
 }
 
+/**
+ * An epilogue operand created after the matmul is read after it is computed.
+ * @return (int)
+ */
+static int test_late_operand(void) {
+    float av[] = {1, 0, 0, 2}, wv[] = {1, 2, 3, 4}, half = 0.5f;
+    int one = 1, sh[] = {2, 2};
+    Tensor* mm  = uop_matmul(cml_tensor_2d(av, 2, 2), cml_tensor_2d(wv, 2, 2));
+    Tensor* w   = uop_const(wv, sizeof(wv), sh, 2, DTYPE_FLOAT32, DEVICE_CPU);
+    Tensor* k   = uop_const(&half, sizeof(half), &one, 1, DTYPE_FLOAT32, DEVICE_CPU);
+    Tensor* out = uop_add(w, uop_mul(mm, k));
+    int ok      = tensor_get_float(out, 0) == 1.5f && tensor_get_float(out, 1) == 3.0f &&
+             tensor_get_float(out, 2) == 6.0f && tensor_get_float(out, 3) == 8.0f;
+    cml_reset_ir_context();
+    return ok;
+}
+
 int main(void) {
     cml_init();
     printf("test_matmul_epilogue\n\n");
@@ -184,5 +202,6 @@ int main(void) {
     CHECK("x @ W.T reads W in place", transpose_case(false, false));
     CHECK("x.T @ y reads x in place", transpose_case(true, false));
     CHECK("x @ W.T with bias+relu epilogue", transpose_case(false, true));
+    CHECK("operand created after the matmul", test_late_operand());
     return TEST_SUMMARY();
 }

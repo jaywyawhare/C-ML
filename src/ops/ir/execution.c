@@ -657,15 +657,15 @@ static int winograd_conv2d_blas(CMLBlasContext* blas, const float* input, const 
 
 typedef struct {
     size_t src;
-    size_t coord[8];
-    size_t stride[8];
+    size_t coord[CML_MAX_NDIM];
+    size_t stride[CML_MAX_NDIM];
     const int* shape;
     int ndim;
 } BcastIter;
 
 /**
  * Start an odometer over `out_t`'s elements yielding `inp`'s numpy-broadcast source index; false
- * for ranks above 8.
+ * for ranks above CML_MAX_NDIM.
  * @param it (BcastIter*)
  * @param inp (Tensor*)
  * @param out_t (Tensor*)
@@ -673,7 +673,7 @@ typedef struct {
  */
 static bool bcast_iter_init(BcastIter* it, Tensor* inp, Tensor* out_t) {
     int ndim = out_t->ndim, inp_ndim = inp->ndim;
-    if (ndim > 8 || inp_ndim > 8 || inp_ndim > ndim)
+    if (ndim > CML_MAX_NDIM || inp_ndim > CML_MAX_NDIM || inp_ndim > ndim)
         return false;
     memset(it, 0, sizeof(*it));
     it->shape   = out_t->shape;
@@ -739,20 +739,20 @@ static void fast_broadcast_f32(float* out, const float* in, Tensor* inp, Tensor*
 
     int ndim     = out_t->ndim;
     int inp_ndim = inp->ndim;
-    if (ndim <= 0 || ndim > 8 || inp_ndim > 8) {
+    if (ndim <= 0 || ndim > CML_MAX_NDIM || inp_ndim > CML_MAX_NDIM) {
         for (size_t i = 0; i < n; i++)
             out[i] = in[cml_bcast_index(inp, out_t, i)];
         return;
     }
 
-    size_t inp_strides[8];
+    size_t inp_strides[CML_MAX_NDIM];
     if (inp_ndim > 0) {
         inp_strides[inp_ndim - 1] = 1;
         for (int d = inp_ndim - 2; d >= 0; d--)
             inp_strides[d] = inp_strides[d + 1] * (size_t)inp->shape[d + 1];
     }
 
-    size_t src_stride[8];
+    size_t src_stride[CML_MAX_NDIM];
     for (int d = 0; d < ndim; d++) {
         int inp_d = d - (ndim - inp_ndim);
         src_stride[d] =
@@ -776,8 +776,8 @@ static void fast_broadcast_f32(float* out, const float* in, Tensor* inp, Tensor*
         return;
     }
 
-    size_t coord[8] = {0};
-    size_t src      = 0;
+    size_t coord[CML_MAX_NDIM] = {0};
+    size_t src                 = 0;
     for (size_t off = 0; off < n; off += block) {
         if (block == 1)
             out[off] = in[src];
@@ -1825,8 +1825,10 @@ static int fused_bind(const struct IRNode* node, const FusedElementwiseParams* f
         }
     for (int k = 0; k < ne; k++) {
         Tensor* it = node->inputs[first + k];
-        ind[k]     = it ? (const float*)it->data : NULL;
-        innum[k]   = it ? it->numel : 0;
+        if (!it || (!it->data && it->numel > 0))
+            return -1;
+        ind[k]   = (const float*)it->data;
+        innum[k] = it->numel;
     }
     return ne;
 }
@@ -2355,14 +2357,14 @@ static void repeat_interleave_axis_f32(const float* in, const Tensor* inp, int r
  * @param mode (PadMode)
  * @param value (float)
  * @param out (float*)
- * @return (void)
+ * @return (int) 0, or -1 on an unsupported shape
  */
-static void pad_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t,
-                       const int* pad_widths, PadMode mode, float value, float* out) {
+static int pad_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t,
+                      const int* pad_widths, PadMode mode, float value, float* out) {
     int nd = inp->ndim;
-    if (nd <= 0 || nd > 8 || out_t->ndim != nd)
-        return;
-    size_t in_str[8], out_str[8];
+    if (nd <= 0 || nd > CML_MAX_NDIM || out_t->ndim != nd)
+        return -1;
+    size_t in_str[CML_MAX_NDIM], out_str[CML_MAX_NDIM];
     size_t acc = 1;
     for (int d = nd - 1; d >= 0; d--) {
         in_str[d] = acc;
@@ -2390,6 +2392,7 @@ static void pad_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t,
         }
         out[i] = ok ? in[src] : value;
     }
+    return 0;
 }
 
 /**
@@ -2401,24 +2404,24 @@ static void pad_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t,
  * @param dim1 (int)
  * @param dim2 (int)
  * @param out (float*)
- * @return (void)
+ * @return (int) 0, or -1 on an unsupported shape
  */
-static void diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t, int offset,
-                            int dim1, int dim2, float* out) {
+static int diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t, int offset,
+                           int dim1, int dim2, float* out) {
     int nd = inp->ndim;
-    if (nd < 2 || nd > 8 || dim1 == dim2)
-        return;
+    if (nd < 2 || nd > CML_MAX_NDIM || dim1 == dim2)
+        return -1;
     if (dim1 < 0 || dim1 >= nd || dim2 < 0 || dim2 >= nd)
-        return;
+        return -1;
 
-    size_t in_str[8];
+    size_t in_str[CML_MAX_NDIM];
     size_t acc = 1;
     for (int d = nd - 1; d >= 0; d--) {
         in_str[d] = acc;
         acc *= (size_t)inp->shape[d];
     }
 
-    int map[8], oi = 0;
+    int map[CML_MAX_NDIM], oi = 0;
     for (int d = 0; d < nd; d++)
         if (d != dim1 && d != dim2)
             map[oi++] = d;
@@ -2441,6 +2444,7 @@ static void diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* ou
         }
         out[i] = in[src + r * in_str[dim1] + c * in_str[dim2]];
     }
+    return 0;
 }
 
 #define UNARY_CASE(uop, expr)                                                                      \
@@ -3443,12 +3447,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
 
     case UOP_PERMUTE: {
         Tensor* in = node->inputs[0];
-        if (!in || !in->data) {
-            LOG_WARNING("CPU fallback: UOP_PERMUTE missing input");
-            for (size_t i = 0; i < out->numel; i++)
-                out_data[i] = 0.0f;
-            break;
-        }
+        if (!in || !in->data)
+            return -1;
         float* in_data_perm = (float*)in->data;
         PermuteParams* pp   = (PermuteParams*)node->params;
 
@@ -3464,12 +3464,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         }
 
         int nd = in->ndim;
-        if (!pp || !pp->perm || nd > 16) {
-            LOG_WARNING("CPU fallback: UOP_PERMUTE bad params (ndim=%d)", nd);
-            for (size_t i = 0; i < out->numel; i++)
-                out_data[i] = 0.0f;
-            break;
-        }
+        if (!pp || !pp->perm || nd > CML_MAX_NDIM)
+            return -1;
         size_t in_strides[16];
         size_t s = 1;
         for (int i = nd - 1; i >= 0; i--) {
@@ -3683,8 +3679,9 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             return -1;
         {
             PadParams* pp = (PadParams*)node->params;
-            pad_nd_f32(in1_data, node->inputs[0], out, pp->pad_widths, pp->mode, pp->value,
-                       out_data);
+            if (pad_nd_f32(in1_data, node->inputs[0], out, pp->pad_widths, pp->mode, pp->value,
+                           out_data) != 0)
+                return -1;
         }
         break;
     }
@@ -4360,7 +4357,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             for (int r = 0; r < out_rows; r++)
                 memcpy(out_data + r * out_cols, in1_data + (r_start + r) * in_cols + c_start,
                        (size_t)out_cols * sizeof(float));
-        } else if (inp->ndim <= 16) {
+        } else if (inp->ndim <= CML_MAX_NDIM) {
             int nd = inp->ndim;
             size_t in_str[16];
             size_t st = 1;
@@ -4384,6 +4381,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                     src -= in_str[d] * (size_t)out->shape[d];
                 }
             }
+        } else {
+            return -1;
         }
         break;
     }
@@ -4550,8 +4549,9 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             return -1;
         DiagParams* dp = (DiagParams*)node->params;
         Tensor* inp    = node->inputs[0];
-        diagonal_nd_f32(in1_data, inp, out, dp ? dp->offset : 0, dp ? dp->dim1 : 0,
-                        dp ? dp->dim2 : 1, out_data);
+        if (diagonal_nd_f32(in1_data, inp, out, dp ? dp->offset : 0, dp ? dp->dim1 : 0,
+                            dp ? dp->dim2 : 1, out_data) != 0)
+            return -1;
         break;
     }
 

@@ -1714,8 +1714,6 @@ char* cml_ir_to_string(CMLGraph_t ir) {
     return str;
 }
 
-#define IR_TENSOR_MAX_NDIM 16
-
 /**
  * Resolve a tensor's effective shape, preferring its IR node's output shape.
  * @param t (const Tensor*)
@@ -1728,13 +1726,13 @@ static bool ir_tensor_resolve_shape(const Tensor* t, const int** out_shape, int*
         return false;
 
     if (t->ir_node && t->ir_node->output_shape && t->ir_node->output_ndim > 0 &&
-        t->ir_node->output_ndim <= IR_TENSOR_MAX_NDIM) {
+        t->ir_node->output_ndim <= CML_MAX_NDIM) {
         *out_shape = t->ir_node->output_shape;
         *out_ndim  = t->ir_node->output_ndim;
         return true;
     }
 
-    if (t->shape && t->ndim > 0 && t->ndim <= IR_TENSOR_MAX_NDIM) {
+    if (t->shape && t->ndim > 0 && t->ndim <= CML_MAX_NDIM) {
         *out_shape = t->shape;
         *out_ndim  = t->ndim;
         return true;

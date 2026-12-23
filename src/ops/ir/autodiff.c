@@ -6,6 +6,7 @@
 #include "core/cml_flags.h"
 #include "ops/ir/pattern_matcher.h"
 #include "ops/uops.h"
+#include "ops/uops_internal.h"
 #include "tensor/tensor.h"
 #include "autograd/autograd.h"
 #include "core/logging.h"
@@ -32,6 +33,7 @@ typedef struct GradMap {
     int nslots;
     bool oom;
     long accums;
+    bool failed;
     struct GradMap* live;
 } GradMap;
 
@@ -146,16 +148,19 @@ static void gm_put(GradMap* m, Tensor* v, Tensor* g) {
     m->count++;
 }
 /**
- * accumulate: grad[v] += contrib (sum on fan-out)
+ * accumulate: grad[v] += contrib (sum on fan-out); a contribution that could not be built marks
+ * the map failed.
  * @param m (GradMap*)
  * @param v (Tensor*)
  * @param contrib (Tensor*)
  * @return (void)
  */
 static void gm_accum_add(GradMap* m, Tensor* v, Tensor* contrib) {
-    if (!contrib)
-        return;
     m->accums++;
+    if (!contrib) {
+        m->failed = true;
+        return;
+    }
     Tensor* g = gm_get(m, v);
     gm_put(m, v, g ? uop_add(g, contrib) : contrib);
 }
@@ -216,7 +221,9 @@ static Tensor* ad_where(Tensor* cond, Tensor* x, Tensor* y) {
  */
 static Tensor* ad_reshape(Tensor* x, const int* shape, int ndim) {
     ReshapeParams p;
-    int buf[16];
+    int buf[CML_MAX_NDIM];
+    if (!x || ndim > CML_MAX_NDIM)
+        return NULL;
     memcpy(buf, shape, (size_t)ndim * sizeof(int));
     p.new_shape = buf;
     p.new_ndim  = ndim;
@@ -231,7 +238,9 @@ static Tensor* ad_reshape(Tensor* x, const int* shape, int ndim) {
  */
 static Tensor* ad_expand(Tensor* x, const int* shape, int ndim) {
     ExpandParams p;
-    int buf[16];
+    int buf[CML_MAX_NDIM];
+    if (!x || ndim > CML_MAX_NDIM)
+        return NULL;
     memcpy(buf, shape, (size_t)ndim * sizeof(int));
     p.new_shape = buf;
     p.new_ndim  = ndim;
@@ -267,7 +276,9 @@ static Tensor* ad_revcumsum(Tensor* x, int dim) {
  */
 static Tensor* ad_permute(Tensor* x, const int* perm, int ndim) {
     PermuteParams p;
-    int buf[16];
+    int buf[CML_MAX_NDIM];
+    if (!x || ndim > CML_MAX_NDIM)
+        return NULL;
     memcpy(buf, perm, (size_t)ndim * sizeof(int));
     p.perm     = buf;
     p.num_dims = ndim;
@@ -806,49 +817,47 @@ static void vjp_cummax_min(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, 
         gm_accum(m, a, ad_permute(uop_mul(mask, s), inv, nd_));
 }
 
+/**
+ * Sum the @p reps copies of each element along one axis, tiled as whole blocks or interleaved.
+ * @param g (Tensor*) tensor whose axis `dim` has extent reps * n
+ * @param dim (int)
+ * @param reps (int)
+ * @param interleaved (bool) copies of an element are adjacent
+ * @return (Tensor*) tensor whose axis `dim` has extent n
+ */
+static Tensor* ad_fold_copies(Tensor* g, int dim, int reps, bool interleaved) {
+    if (!g || reps <= 1)
+        return g;
+    int out[CML_MAX_NDIM], outer = 1, inner = 1, n = g->shape[dim] / reps,
+                           axis = interleaved ? 2 : 1;
+    for (int i = 0; i < g->ndim; i++) {
+        out[i] = i == dim ? n : g->shape[i];
+        outer *= i < dim ? g->shape[i] : 1;
+        inner *= i > dim ? g->shape[i] : 1;
+    }
+    int split[4] = {outer, interleaved ? n : reps, interleaved ? reps : n, inner};
+    Tensor* s    = ad_sum(ad_reshape(g, split, 4), &axis, 1, false);
+    return ad_reshape(s, out, g->ndim);
+}
+
 /** @brief d(tile): fold the repeated copies back together. */
 static void vjp_tile(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
-    Tensor* out    = nd->output;
     TileParams* tp = (TileParams*)nd->params;
-    if (tp && tp->repeats && a->ndim <= 8 && a->ndim == out->ndim) {
-        int vs[16] = {0}, sd[8], nsd = 0;
-        for (int d = 0; d < a->ndim; d++) {
-            vs[2 * d]     = tp->repeats[d];
-            vs[2 * d + 1] = a->shape[d];
-            if (tp->repeats[d] > 1)
-                sd[nsd++] = 2 * d;
-        }
-        Tensor* v = ad_reshape(g, vs, a->ndim * 2);
-        Tensor* r = nsd ? ad_sum_axes(v, sd, nsd) : v;
-        if (r)
-            gm_accum(m, a, ad_reshape(r, a->shape, a->ndim));
-    }
+    if (!tp || !tp->repeats || a->ndim != nd->output->ndim)
+        return;
+    for (int d = 0; d < a->ndim; d++)
+        g = ad_fold_copies(g, d, tp->repeats[d], false);
+    gm_accum(m, a, g);
 }
 
 /** @brief d(repeat_interleave): sum the reps copies along the repeated axis. */
 static void vjp_repeat_interleave(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     RepeatInterleaveParams* rp = (RepeatInterleaveParams*)nd->params;
-    int reps                   = rp && rp->repeats > 0 ? rp->repeats : 1;
     int dim                    = rp ? rp->dim : 0;
-    if (dim < 0)
-        dim += a->ndim;
-    if (reps > 1 && dim >= 0 && dim < a->ndim && a->ndim < 8) {
-        int vs[16], k = 0;
-        for (int d = 0; d < a->ndim; d++) {
-            vs[k++] = a->shape[d];
-            if (d == dim)
-                vs[k++] = reps;
-        }
-        int sd[1] = {dim + 1};
-        Tensor* v = ad_reshape(g, vs, k);
-        Tensor* r = ad_sum_axes(v, sd, 1);
-        if (r)
-            gm_accum(m, a, ad_reshape(r, a->shape, a->ndim));
-    } else {
-        gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
-    }
+    dim += dim < 0 ? a->ndim : 0;
+    gm_accum(m, a, ad_fold_copies(g, dim, rp ? rp->repeats : 1, true));
 }
 
 /**
@@ -1204,37 +1213,10 @@ static void vjp_slice(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
             s += L;
         s     = s < 0 ? 0 : (s > L ? L : s);
         int k = sp->step ? sp->step[d] : 1;
-        int n = dx->shape[d];
-        if (k > 1 && n > 0) {
-            int sh[17], pw[34] = {0};
-            for (int i = 0, j = 0; i < ndim; i++) {
-                sh[j++] = dx->shape[i];
-                if (i == d)
-                    sh[j++] = 1;
-            }
-            pw[2 * (d + 1) + 1] = k - 1;
-            dx                  = uop_pad(uop_reshape_to(dx, sh, ndim + 1), pw, ndim + 1, 0.0f);
-            if (!dx)
-                break;
-            int merged[16];
-            for (int i = 0; i < ndim; i++)
-                merged[i] = dx->shape[i < d ? i : i + 1];
-            merged[d] = n * k;
-            dx        = uop_reshape_to(dx, merged, ndim);
-            if (!dx)
-                break;
-        }
-        int len = dx->shape[d];
-        if (s + len > L) {
-            int st[16] = {0}, en[16];
-            for (int i = 0; i < ndim; i++)
-                en[i] = dx->shape[i];
-            en[d] = L - s;
-            len   = L - s;
-            dx    = uop_shrink(dx, st, en, ndim);
-            if (!dx)
-                break;
-        }
+        dx    = uop_dilate_axis(dx, d, k);
+        if (!dx)
+            break;
+        int len       = dx->shape[d];
         int pw[32]    = {0};
         pw[2 * d]     = s;
         pw[2 * d + 1] = L - s - len;
@@ -2131,6 +2113,17 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
         if (gfn) {
             gfn(&map, nd, g, a, b);
         } else if (vjp_default(&map, nd, g, a, b, differentiable_grads) != 0) {
+            ir->graph_owns_results = false;
+            gm_free(&map);
+            gm_free(&live);
+            cml_free(nodes);
+            return -1;
+        }
+        if (map.failed) {
+            LOG_ERROR("autograd: could not build the gradient of op '%s'",
+                      uop_type_to_string(nd->type));
+            error_stack_push(CM_OPERATION_FAILED, "gradient expression could not be built",
+                             __FILE__, __LINE__, __func__);
             ir->graph_owns_results = false;
             gm_free(&map);
             gm_free(&live);

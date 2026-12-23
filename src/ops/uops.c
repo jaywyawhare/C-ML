@@ -1882,6 +1882,24 @@ Tensor* uop_gather(Tensor* input, Tensor* indices, int dim) {
     return tensor_from_ir_node(node, ir);
 }
 
+Tensor* uop_index_select(Tensor* x, int dim, const int* index, int n) {
+    if (!x || !index || n < 1 || x->ndim > 16 || (dim = resolve_axis(dim, x->ndim)) < 0)
+        return NULL;
+    for (int i = 0; i < n; i++)
+        if (index[i] < 0 || index[i] >= x->shape[dim])
+            CML_ERR_NULL("uop_index_select: index out of range");
+    int front[16], back[16];
+    for (int i = 0; i < x->ndim; i++) {
+        front[i] = i == 0 ? dim : (i <= dim ? i - 1 : i);
+        back[i]  = i < dim ? i + 1 : (i == dim ? 0 : i);
+    }
+    PermuteParams to_front = {front, x->ndim}, restore = {back, x->ndim};
+    Tensor* idx = uop_const(index, (size_t)n * sizeof(int), &n, 1, DTYPE_INT32, x->device);
+    Tensor* t   = dim > 0 ? uop_permute(x, &to_front) : x;
+    t           = t && idx ? uop_gather(t, idx, 0) : NULL;
+    return t && dim > 0 ? uop_permute(t, &restore) : t;
+}
+
 /**
  * Lazy element-wise select: a where cond is non-zero (NaN included), b elsewhere.
  * @param params (WhereParams*)

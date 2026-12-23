@@ -683,7 +683,9 @@ Tensor* uop_conv2d(Tensor* input, Tensor* weight, Tensor* bias, Conv2DParams* pa
 static inline int cml_pool_out_dim(int in_size, int kernel, int stride, int padding, int dilation,
                                    bool ceil_mode) {
     int numer = in_size + 2 * padding - dilation * (kernel - 1) - 1;
-    int out   = numer / stride + 1;
+    if (numer < 0 && !ceil_mode)
+        return 0;
+    int out = numer / stride + 1;
     if (ceil_mode && (numer % stride) != 0) {
         out++;
         if ((out - 1) * stride >= in_size + padding)

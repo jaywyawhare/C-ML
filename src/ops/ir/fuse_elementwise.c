@@ -164,8 +164,6 @@ static __thread int g_fe_allow_grad = 0;
  */
 void cml_ir_fuse_set_allow_grad(int on) { g_fe_allow_grad = on ? 1 : 0; }
 
-#define FE_ST_MAXDIM 16
-
 long cml_st_fuse_hits = 0;
 
 __attribute__((destructor)) static void cml_st_fuse_report(void) {
@@ -212,7 +210,7 @@ static int fe_build_movement_map(Tensor* in, int64_t onumel, Tensor** base_out, 
         base        = mv->inputs[0];
     }
     if (nc == 0 || !base || !base->shape || base->dtype != DTYPE_FLOAT32 || !base->is_contiguous ||
-        base->storage_offset != 0 || base->ndim <= 0 || base->ndim > FE_ST_MAXDIM) {
+        base->storage_offset != 0 || base->ndim <= 0 || base->ndim > CML_MAX_NDIM) {
         return 0;
     }
 
@@ -714,6 +712,26 @@ static void unlink_folded(CMLGraph_t ir, struct IRNode* F, struct IRNode* heir) 
 }
 
 /**
+ * Move node M to just before the later node F, so it runs after every other input of F.
+ * @param ir (CMLGraph_t)
+ * @param M (struct IRNode*)
+ * @param F (struct IRNode*)
+ * @return (void)
+ */
+static void move_before(CMLGraph_t ir, struct IRNode* M, struct IRNode* F) {
+    if (M->next == F)
+        return;
+    struct IRNode** link = &ir->head;
+    while (*link && *link != M)
+        link = &(*link)->next;
+    *link = M->next;
+    while (*link && *link != F)
+        link = &(*link)->next;
+    *link   = M;
+    M->next = F;
+}
+
+/**
  * Fold the fused bias/activation consumer F into matmul M as an epilogue.
  * @param ir (CMLGraph_t)
  * @param M (struct IRNode*)
@@ -791,6 +809,7 @@ static bool fold_matmul_epilogue(CMLGraph_t ir, struct IRNode* M, struct IRNode*
     F->output_shape = NULL;
     M->id           = F->id;
     cml_ir_replace_refs(ir, M, NULL);
+    move_before(ir, M, F);
     unlink_folded(ir, F, M);
     return true;
 }

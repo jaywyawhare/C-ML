@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include "backend/device.h"
 
+#define CML_MAX_NDIM 16
+
 #ifdef __cplusplus
 extern "C" {
 #endif

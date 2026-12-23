@@ -81,7 +81,7 @@ void cml_lanes_of(const Tensor* t, int dim, size_t* outer, size_t* count, size_t
  */
 size_t cml_nonzero_nd(const Tensor* inp, void* out, DType odt, size_t out_numel) {
     int nd = inp->ndim;
-    if (nd <= 0 || nd > 8)
+    if (nd <= 0 || nd > CML_MAX_NDIM)
         return 0;
     size_t w = 0;
     for (size_t i = 0; i < inp->numel; i++) {
@@ -712,7 +712,7 @@ static void strides_nd(const int* shape, int ndim, size_t* st) {
 static void pad_nd_typed(const void* ad, const Tensor* a, const Tensor* out, void* od,
                          const PadParams* p, size_t esz) {
     int nd = a->ndim;
-    size_t in_str[8], out_str[8];
+    size_t in_str[CML_MAX_NDIM], out_str[CML_MAX_NDIM];
     strides_nd(a->shape, nd, in_str);
     strides_nd(out->shape, out->ndim, out_str);
 
@@ -753,7 +753,8 @@ static void pad_nd_typed(const void* ad, const Tensor* a, const Tensor* out, voi
 static int scatter_nd_typed(struct IRNode* node, const void* ad, const Tensor* idx_t,
                             const Tensor* src_t, const Tensor* out, void* od, int dim, size_t esz) {
     int nd = out->ndim;
-    if (nd <= 0 || nd > 8 || dim < 0 || dim >= nd || idx_t->ndim != nd || src_t->ndim != nd)
+    if (nd <= 0 || nd > CML_MAX_NDIM || dim < 0 || dim >= nd || idx_t->ndim != nd ||
+        src_t->ndim != nd)
         return -1;
     for (int d = 0; d < nd; d++)
         if (idx_t->shape[d] > src_t->shape[d] || (d != dim && idx_t->shape[d] > out->shape[d]))
@@ -761,7 +762,7 @@ static int scatter_nd_typed(struct IRNode* node, const void* ad, const Tensor* i
     if (od != ad)
         memcpy(od, ad, out->numel * esz);
 
-    size_t out_str[8], src_str[8];
+    size_t out_str[CML_MAX_NDIM], src_str[CML_MAX_NDIM];
     strides_nd(out->shape, nd, out_str);
     strides_nd(src_t->shape, nd, src_str);
     bool same = src_t->dtype == out->dtype;
@@ -803,15 +804,15 @@ static int scatter_nd_typed(struct IRNode* node, const void* ad, const Tensor* i
 static int diagonal_nd_typed(const void* ad, const Tensor* a, const Tensor* out, void* od,
                              int offset, int dim1, int dim2, size_t esz) {
     int nd = a->ndim;
-    if (nd < 2 || nd > 8 || dim1 == dim2)
+    if (nd < 2 || nd > CML_MAX_NDIM || dim1 == dim2)
         return -1;
     if (dim1 < 0 || dim1 >= nd || dim2 < 0 || dim2 >= nd)
         return -1;
 
-    size_t in_str[8];
+    size_t in_str[CML_MAX_NDIM];
     strides_nd(a->shape, nd, in_str);
 
-    int map[8], oi = 0;
+    int map[CML_MAX_NDIM], oi = 0;
     for (int d = 0; d < nd; d++)
         if (d != dim1 && d != dim2)
             map[oi++] = d;
@@ -1293,7 +1294,7 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
 
     case UOP_PAD: {
         PadParams* p = (PadParams*)node->params;
-        if (!ad || !p || a->ndim <= 0 || a->ndim > 8 || out->ndim != a->ndim)
+        if (!ad || !p || a->ndim <= 0 || a->ndim > CML_MAX_NDIM || out->ndim != a->ndim)
             return -1;
         pad_nd_typed(ad, a, out, od, p, esz);
         return 0;
