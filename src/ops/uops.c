@@ -1877,8 +1877,7 @@ Tensor* uop_gather(Tensor* input, Tensor* indices, int dim) {
 }
 
 /**
- * Element-wise select cond ? a : b, lowered to cond*a + (1-cond)*b so it stays
- * differentiable through the arithmetic uops.
+ * Lazy element-wise select: a where cond is non-zero (NaN included), b elsewhere.
  * @param params (WhereParams*)
  * @return (Tensor*)
  */
@@ -1887,23 +1886,25 @@ Tensor* uop_where(WhereParams* params) {
         CML_ERR_NULL("NULL input to uop_where");
     }
 
-    Tensor* ones = uop_fill(params->cond->shape, params->cond->ndim, 1.0f);
-    if (!ones)
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    if (!ir)
+        CML_ERR_NULL("Failed to get or create IR context");
+    Tensor* inputs[] = {params->cond, params->a, params->b};
+    if (cml_ir_add_uop(ir, UOP_WHERE, inputs, 3, NULL) != 0)
+        CML_ERR_NULL("Failed to add IR uop");
+    struct IRNode* node = cml_ir_get_tail(ir);
+    if (cml_ir_compute_broadcast_shape(node) != 0)
         return NULL;
-
-    Tensor* not_cond = uop_sub(ones, params->cond);
-    if (!not_cond)
-        return NULL;
-
-    Tensor* term1 = uop_mul(params->cond, params->a);
-    if (!term1)
-        return NULL;
-
-    Tensor* term2 = uop_mul(not_cond, params->b);
-    if (!term2)
-        return NULL;
-
-    return uop_add(term1, term2);
+    node->requires_grad       = params->a->requires_grad || params->b->requires_grad;
+    node->needs_input_grad[0] = false;
+    node->needs_input_grad[1] = params->a->requires_grad;
+    node->needs_input_grad[2] = params->b->requires_grad;
+    Tensor* t                 = tensor_from_ir_node(node, ir);
+    if (t) {
+        t->dtype           = cml_promote_dtype(params->a->dtype, params->b->dtype);
+        node->output_dtype = t->dtype;
+    }
+    return t;
 }
 
 /**

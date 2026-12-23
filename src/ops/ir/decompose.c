@@ -557,7 +557,7 @@ static int decompose_abs(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * RELU: max(x, 0)
+ * RELU: max(0, x); a tie takes the constant, so the gradient at 0 is 0.
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @return (int)
@@ -573,7 +573,7 @@ static int decompose_relu(CMLGraph_t ir, struct IRNode* node) {
     if (!zero_node)
         return -1;
 
-    Tensor* max_inputs[] = {x, zero_node->output};
+    Tensor* max_inputs[] = {zero_node->output, x};
     struct IRNode* max_node =
         chain_emit(ir, &head, &tail, UOP_MAX, max_inputs, 2, NULL, shape, ndim);
     if (!max_node)
@@ -661,7 +661,7 @@ static int decompose_relu6(CMLGraph_t ir, struct IRNode* node) {
     if (!zero)
         return -1;
 
-    Tensor* max_in[]    = {x, zero->output};
+    Tensor* max_in[]    = {zero->output, x};
     struct IRNode* relu = chain_emit(ir, &head, &tail, UOP_MAX, max_in, 2, NULL, shape, ndim);
     if (!relu)
         return -1;
@@ -709,7 +709,7 @@ static int decompose_hardswish(CMLGraph_t ir, struct IRNode* node) {
     if (!zero)
         return -1;
     chain_append(&h, &t, zero);
-    Tensor* m1[]     = {xp3->output, zero->output};
+    Tensor* m1[]     = {zero->output, xp3->output};
     struct IRNode* r = create_primitive_node(ir, UOP_MAX, m1, 2, NULL, s, nd);
     if (!r)
         return -1;

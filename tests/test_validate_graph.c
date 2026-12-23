@@ -9,7 +9,7 @@
 #include "test_harness.h"
 
 /**
- * Build where(x<y, x, y) and its sum on a fresh graph; returns the graph.
+ * Build where(x<y, x, y) + x and its sum on a fresh graph; returns the graph.
  * @return (CMLGraph_t)
  */
 static CMLGraph_t build_graph(void) {
@@ -20,7 +20,7 @@ static CMLGraph_t build_graph(void) {
     Tensor* y       = tensor_from_data(b, shape, 1, NULL);
     Tensor* m       = uop_cmplt(x, y);
     WhereParams wp  = {.cond = m, .a = x, .b = y};
-    Tensor* w       = uop_where(&wp);
+    Tensor* w       = uop_add(uop_where(&wp), x);
     ReduceParams rp = {NULL, 0, false};
     Tensor* r       = uop_sum(w, &rp);
     (void)r;

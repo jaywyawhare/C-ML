@@ -61,7 +61,7 @@ static Tensor* make(const int* shape, int ndim, int seed, int lo, int hi) {
  * @return (const char*)
  */
 static const char* op_label(int o) {
-    return o == 0 ? "where(composed)" : o == 1 ? "lerp" : "UOP_WHERE(direct)";
+    return o == 0 ? "uop_where" : o == 1 ? "lerp" : "UOP_WHERE(direct)";
 }
 
 static void one_case(int iter, int opsel) {
@@ -90,7 +90,7 @@ static void one_case(int iter, int opsel) {
     }
 
     int cond_like = (opsel != 1);
-    Tensor* t0    = make(sh[0], nd[0], iter + 1, cond_like ? 0 : -4, cond_like ? 1 : 4);
+    Tensor* t0    = make(sh[0], nd[0], iter + 1, cond_like ? -2 : -4, cond_like ? 2 : 4);
     Tensor* t1    = make(sh[1], nd[1], iter + 2, -4, 4);
     Tensor* t2    = make(sh[2], nd[2], iter + 3, cond_like ? -4 : 0, cond_like ? 4 : 1);
     if (!t0 || !t1 || !t2) {
