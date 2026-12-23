@@ -132,16 +132,12 @@ static int test_scaler_noop_under_bf16(void) {
         return 0;
     }
 
-    int shape[1]      = {4};
-    TensorConfig fcfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* loss = tensor_full(shape, 1, &fcfg, 2.0f);
-    Tensor* grad = tensor_full(shape, 1, &fcfg, 8.0f);
+    int shape[1] = {4};
+    Tensor* loss = tensor_full(shape, 1, &cpu_f32, 2.0f);
+    Tensor* grad = tensor_full(shape, 1, &cpu_f32, 8.0f);
     if (!loss || !grad) {
-        if (loss)
-            tensor_free(loss);
-        if (grad)
-            tensor_free(grad);
+        tensor_free(loss);
+        tensor_free(grad);
         grad_scaler_free(scaler);
         return 0;
     }
@@ -168,7 +164,7 @@ static int test_scaler_noop_under_bf16(void) {
     GradScaler* s16 = grad_scaler_create(65536.0f, 2.0f, 0.5f, 2000);
     if (!s16)
         return 0;
-    Tensor* loss16 = tensor_full(shape, 1, &fcfg, 2.0f);
+    Tensor* loss16 = tensor_full(shape, 1, &cpu_f32, 2.0f);
     if (!loss16) {
         grad_scaler_free(s16);
         return 0;
@@ -176,8 +172,7 @@ static int test_scaler_noop_under_bf16(void) {
     Tensor* scaled16 = grad_scaler_scale(s16, loss16);
     bool scales_fp16 =
         scaled16 && scaled16 != loss16 && fabsf(tensor_get_float(scaled16, 0) - 131072.0f) < 1.0f;
-    if (scaled16)
-        tensor_free(scaled16);
+    tensor_free(scaled16);
     tensor_free(loss16);
     grad_scaler_free(s16);
 

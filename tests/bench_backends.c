@@ -14,6 +14,7 @@
 #include "backend/blas.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
+#include "test_harness.h"
 
 typedef struct {
     struct timespec start;
@@ -29,14 +30,59 @@ static double bench_timer_stop(BenchTimer* t) {
     return elapsed;
 }
 
+/**
+ * Time matmul through one dispatch backend, if it is available.
+ * @param label (const char*)
+ * @param backend (CMLBackendType)
+ * @param A (Tensor*)
+ * @param B (Tensor*)
+ * @param iterations (int)
+ * @return (bool) false if the graph could not be built
+ */
+static bool bench_matmul_dispatch(const char* label, CMLBackendType backend, Tensor* A, Tensor* B,
+                                  int iterations) {
+    CMLDispatchContext* ctx = cml_dispatch_create();
+    cml_dispatch_init(ctx);
+    if (!cml_dispatch_backend_available(ctx, backend)) {
+        printf("  %-16s Not available\n", label);
+        cml_dispatch_free(ctx);
+        return true;
+    }
+    cml_dispatch_set_preferred(ctx, backend);
+
+    CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
+    cml_ir_set_global_context(ir);
+    Tensor* C = tensor_matmul(A, B);
+    if (C) {
+        BenchTimer timer;
+        Tensor* inputs[]  = {A, B};
+        double total_time = 0;
+        for (int i = 0; i < iterations; i++) {
+            bench_timer_start(&timer);
+            cml_dispatch_execute(ctx, ir, inputs, 2, &C, 1);
+            total_time += bench_timer_stop(&timer);
+        }
+
+        size_t cache_hits = 0, cache_misses = 0, cache_size = 0;
+        cml_kernel_cache_stats(&cache_hits, &cache_misses, NULL, &cache_size);
+        printf("  %-16s %8.2f ms avg (%.2f ms total) [cache: %zu hits, %zu misses]\n", label,
+               total_time / iterations, total_time, cache_hits, cache_misses);
+    } else {
+        printf("  %-16s Failed to create matmul operation\n", label);
+    }
+    bool built = C != NULL;
+    tensor_free(C);
+    cml_ir_free(ir);
+    cml_dispatch_free(ctx);
+    return built;
+}
+
 static void bench_matmul(int size, int iterations) {
     printf("\nMatrix Multiplication (size=%dx%d, iterations=%d)\n\n", size, size, iterations);
 
-    int mat_shape[]      = {size, size};
-    TensorConfig cpu_cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* A = tensor_empty(mat_shape, 2, &cpu_cfg);
-    Tensor* B = tensor_empty(mat_shape, 2, &cpu_cfg);
+    int mat_shape[] = {size, size};
+    Tensor* A       = tensor_empty(mat_shape, 2, &cpu_f32);
+    Tensor* B       = tensor_empty(mat_shape, 2, &cpu_f32);
 
     if (!A || !B) {
         printf("Failed to allocate tensors\n");
@@ -99,97 +145,8 @@ static void bench_matmul(int size, int iterations) {
         }
     }
 
-    {
-        CMLDispatchContext* ctx = cml_dispatch_create();
-        cml_dispatch_init(ctx);
-
-        if (cml_dispatch_backend_available(ctx, CML_BACKEND_CPU_LLVM)) {
-            cml_dispatch_set_preferred(ctx, CML_BACKEND_CPU_LLVM);
-
-            CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
-            cml_ir_set_global_context(ir);
-
-            Tensor* C = tensor_matmul(A, B);
-            if (!C) {
-                printf("  CPU LLVM JIT:    Failed to create matmul operation\n");
-                cml_ir_free(ir);
-                cml_dispatch_free(ctx);
-                tensor_free(A);
-                tensor_free(B);
-                return;
-            }
-
-            Tensor* inputs[]  = {A, B};
-            Tensor* outputs[] = {C};
-
-            double total_time = 0;
-            for (int i = 0; i < iterations; i++) {
-                bench_timer_start(&timer);
-                cml_dispatch_execute(ctx, ir, inputs, 2, outputs, 1);
-                total_time += bench_timer_stop(&timer);
-            }
-
-            size_t cache_hits = 0, cache_misses = 0, cache_size = 0;
-            cml_kernel_cache_stats(&cache_hits, &cache_misses, NULL, &cache_size);
-
-            printf(
-                "  CPU LLVM JIT:    %8.2f ms avg (%.2f ms total) [cache: %zu hits, %zu misses]\n",
-                total_time / iterations, total_time, cache_hits, cache_misses);
-
-            tensor_free(C);
-            cml_ir_free(ir);
-        } else {
-            printf("  CPU LLVM JIT:    Not available\n");
-        }
-
-        cml_dispatch_free(ctx);
-    }
-
-    {
-        CMLDispatchContext* ctx = cml_dispatch_create();
-        cml_dispatch_init(ctx);
-
-        if (cml_dispatch_backend_available(ctx, CML_BACKEND_CUDA)) {
-            cml_dispatch_set_preferred(ctx, CML_BACKEND_CUDA);
-
-            CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
-            cml_ir_set_global_context(ir);
-
-            Tensor* C = tensor_matmul(A, B);
-            if (!C) {
-                printf("  CUDA:            Failed to create matmul operation\n");
-                cml_ir_free(ir);
-                cml_dispatch_free(ctx);
-                tensor_free(A);
-                tensor_free(B);
-                return;
-            }
-
-            Tensor* inputs[]  = {A, B};
-            Tensor* outputs[] = {C};
-
-            double total_time = 0;
-            for (int i = 0; i < iterations; i++) {
-                bench_timer_start(&timer);
-                cml_dispatch_execute(ctx, ir, inputs, 2, outputs, 1);
-                total_time += bench_timer_stop(&timer);
-            }
-
-            size_t cache_hits = 0, cache_misses = 0, cache_size = 0;
-            cml_kernel_cache_stats(&cache_hits, &cache_misses, NULL, &cache_size);
-
-            printf(
-                "  CUDA:            %8.2f ms avg (%.2f ms total) [cache: %zu hits, %zu misses]\n",
-                total_time / iterations, total_time, cache_hits, cache_misses);
-
-            tensor_free(C);
-            cml_ir_free(ir);
-        } else {
-            printf("  CUDA:            Not available\n");
-        }
-
-        cml_dispatch_free(ctx);
-    }
+    if (bench_matmul_dispatch("CPU LLVM JIT:", CML_BACKEND_CPU_LLVM, A, B, iterations))
+        bench_matmul_dispatch("CUDA:", CML_BACKEND_CUDA, A, B, iterations);
 
     tensor_free(A);
     tensor_free(B);
@@ -241,14 +198,49 @@ static void bench_kernel_cache(int iterations) {
     cml_kernel_cache_free(cache);
 }
 
+static Tensor* exp_first(Tensor* a, Tensor* b) {
+    (void)b;
+    return tensor_exp(a);
+}
+
+/**
+ * Time one element-wise op through the default dispatch, rebuilding its graph each iteration.
+ * @param label (const char*)
+ * @param op (Tensor* (*)(Tensor*, Tensor*))
+ * @param a (Tensor*)
+ * @param b (Tensor*) - NULL for a unary op
+ * @param iterations (int)
+ * @return (void)
+ */
+static void bench_op(const char* label, Tensor* (*op)(Tensor*, Tensor*), Tensor* a, Tensor* b,
+                     int iterations) {
+    CMLDispatchContext* ctx = cml_dispatch_create();
+    cml_dispatch_init(ctx);
+
+    BenchTimer timer;
+    double total_time = 0;
+    for (int i = 0; i < iterations; i++) {
+        CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
+        cml_ir_set_global_context(ir);
+        Tensor* C        = op(a, b);
+        Tensor* inputs[] = {a, b};
+        bench_timer_start(&timer);
+        cml_dispatch_execute(ctx, ir, inputs, b ? 2 : 1, &C, 1);
+        total_time += bench_timer_stop(&timer);
+        tensor_free(C);
+        cml_ir_free(ir);
+    }
+
+    printf("  %-7s %8.2f ms avg\n", label, total_time / iterations);
+    cml_dispatch_free(ctx);
+}
+
 static void bench_elementwise(int size, int iterations) {
     printf("\nElement-wise Operations (size=%d, iterations=%d)\n\n", size, iterations);
 
-    int shape[]          = {size};
-    TensorConfig cpu_cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* A = tensor_empty(shape, 1, &cpu_cfg);
-    Tensor* B = tensor_empty(shape, 1, &cpu_cfg);
+    int shape[] = {size};
+    Tensor* A   = tensor_empty(shape, 1, &cpu_f32);
+    Tensor* B   = tensor_empty(shape, 1, &cpu_f32);
 
     if (!A || !B) {
         printf("Failed to allocate tensors\n");
@@ -262,73 +254,9 @@ static void bench_elementwise(int size, int iterations) {
         b_data[i] = (float)(rand() % 100) / 100.0f;
     }
 
-    BenchTimer timer;
-
-    {
-        CMLDispatchContext* ctx = cml_dispatch_create();
-        cml_dispatch_init(ctx);
-
-        double total_time = 0;
-        for (int i = 0; i < iterations; i++) {
-            CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
-            cml_ir_set_global_context(ir);
-            Tensor* C         = tensor_add(A, B);
-            Tensor* inputs[]  = {A, B};
-            Tensor* outputs[] = {C};
-            bench_timer_start(&timer);
-            cml_dispatch_execute(ctx, ir, inputs, 2, outputs, 1);
-            total_time += bench_timer_stop(&timer);
-            tensor_free(C);
-            cml_ir_free(ir);
-        }
-
-        printf("  Add:    %8.2f ms avg\n", total_time / iterations);
-        cml_dispatch_free(ctx);
-    }
-
-    {
-        CMLDispatchContext* ctx = cml_dispatch_create();
-        cml_dispatch_init(ctx);
-
-        double total_time = 0;
-        for (int i = 0; i < iterations; i++) {
-            CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
-            cml_ir_set_global_context(ir);
-            Tensor* C         = tensor_mul(A, B);
-            Tensor* inputs[]  = {A, B};
-            Tensor* outputs[] = {C};
-            bench_timer_start(&timer);
-            cml_dispatch_execute(ctx, ir, inputs, 2, outputs, 1);
-            total_time += bench_timer_stop(&timer);
-            tensor_free(C);
-            cml_ir_free(ir);
-        }
-
-        printf("  Mul:    %8.2f ms avg\n", total_time / iterations);
-        cml_dispatch_free(ctx);
-    }
-
-    {
-        CMLDispatchContext* ctx = cml_dispatch_create();
-        cml_dispatch_init(ctx);
-
-        double total_time = 0;
-        for (int i = 0; i < iterations; i++) {
-            CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
-            cml_ir_set_global_context(ir);
-            Tensor* C         = tensor_exp(A);
-            Tensor* inputs[]  = {A};
-            Tensor* outputs[] = {C};
-            bench_timer_start(&timer);
-            cml_dispatch_execute(ctx, ir, inputs, 1, outputs, 1);
-            total_time += bench_timer_stop(&timer);
-            tensor_free(C);
-            cml_ir_free(ir);
-        }
-
-        printf("  Exp:    %8.2f ms avg\n", total_time / iterations);
-        cml_dispatch_free(ctx);
-    }
+    bench_op("Add:", tensor_add, A, B, iterations);
+    bench_op("Mul:", tensor_mul, A, B, iterations);
+    bench_op("Exp:", exp_first, A, NULL, iterations);
 
     tensor_free(A);
     tensor_free(B);

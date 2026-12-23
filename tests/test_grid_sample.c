@@ -6,28 +6,11 @@
 #include "nn/grid_sample.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
-static Tensor* mk(const float* data, int* shape, int ndim, bool grad) {
-    Tensor* t = tensor_zeros(shape, ndim, &cfg);
-    memcpy(tensor_data_ptr(t), data, tensor_numel(shape, ndim) * sizeof(float));
-    t->requires_grad = grad;
-    return t;
-}
-
-static int approx(const float* a, const float* b, int n, float tol) {
-    for (int i = 0; i < n; i++)
-        if (fabsf(a[i] - b[i]) > tol)
-            return 0;
-    return 1;
-}
-
 static int test_affine_grid_identity(void) {
     float td[6] = {1, 0, 0, 0, 1, 0};
     int tsh[3]  = {1, 2, 3};
     cml_reset_ir_context();
-    Tensor* th = mk(td, tsh, 3, false);
+    Tensor* th = f32_leaf(td, tsh, 3, false);
     Tensor* g  = cml_affine_grid(th, 1, 3, 3, true);
     if (!g || tensor_ensure_executed(g) != 0) {
         cml_reset_ir_context();
@@ -46,15 +29,15 @@ static int test_identity_warp_roundtrip(void) {
     int ish[4]   = {1, 1, 3, 3};
     int tsh[3]   = {1, 2, 3};
     cml_reset_ir_context();
-    Tensor* in = mk(img, ish, 4, false);
-    Tensor* th = mk(td, tsh, 3, false);
+    Tensor* in = f32_leaf(img, ish, 4, false);
+    Tensor* th = f32_leaf(td, tsh, 3, false);
     Tensor* g  = cml_affine_grid(th, 1, 3, 3, true);
     Tensor* o  = cml_grid_sample(in, g, CML_GRID_BILINEAR, CML_GRID_PAD_BORDER, true);
     if (!o || tensor_ensure_executed(o) != 0) {
         cml_reset_ir_context();
         return 0;
     }
-    int ok = approx((float*)tensor_data_ptr(o), img, 9, 1e-4f);
+    int ok = arrays_close((float*)tensor_data_ptr(o), img, 9, 1e-4f);
     cml_reset_ir_context();
     return ok;
 }
@@ -65,14 +48,14 @@ static int sample_probes(CMLGridSampleMode mode, CMLGridPadMode pad, bool ac, co
     int ish[4]     = {1, 1, 3, 3};
     int gsh[4]     = {1, 5, 1, 2};
     cml_reset_ir_context();
-    Tensor* in = mk(img, ish, 4, false);
-    Tensor* g  = mk(grid, gsh, 4, false);
+    Tensor* in = f32_leaf(img, ish, 4, false);
+    Tensor* g  = f32_leaf(grid, gsh, 4, false);
     Tensor* o  = cml_grid_sample(in, g, mode, pad, ac);
     if (!o || tensor_ensure_executed(o) != 0) {
         cml_reset_ir_context();
         return 0;
     }
-    int ok = approx((float*)tensor_data_ptr(o), want, 5, 1e-4f);
+    int ok = arrays_close((float*)tensor_data_ptr(o), want, 5, 1e-4f);
     cml_reset_ir_context();
     return ok;
 }
@@ -100,7 +83,7 @@ static int test_grid_sample_nearest_ac_border(void) {
 static float grid_sum(const float* td) {
     int tsh[3] = {1, 2, 3};
     cml_reset_ir_context();
-    Tensor* th   = mk(td, tsh, 3, false);
+    Tensor* th   = f32_leaf(td, tsh, 3, false);
     Tensor* g    = cml_affine_grid(th, 1, 3, 4, false);
     Tensor* loss = cml_sum(g, -1, false);
     tensor_ensure_executed(loss);
@@ -113,7 +96,7 @@ static int test_affine_grid_grad(void) {
     float td[6] = {0.9f, 0.1f, 0.2f, -0.1f, 1.1f, -0.2f};
     int tsh[3]  = {1, 2, 3};
     cml_reset_ir_context();
-    Tensor* th   = mk(td, tsh, 3, true);
+    Tensor* th   = f32_leaf(td, tsh, 3, true);
     Tensor* g    = cml_affine_grid(th, 1, 3, 4, false);
     Tensor* loss = cml_sum(g, -1, false);
     tensor_backward(loss, NULL, false, false);
@@ -128,13 +111,8 @@ static int test_affine_grid_grad(void) {
 
     const float eps = 1e-3f;
     for (int i = 0; i < 6; i++) {
-        float s   = td[i];
-        td[i]     = s + eps;
-        float fp  = grid_sum(td);
-        td[i]     = s - eps;
-        float fm  = grid_sum(td);
-        td[i]     = s;
-        float num = (fp - fm) / (2 * eps);
+        float num;
+        CENTRAL_DIFF(num, td[i], eps, grid_sum(td));
         if (fabsf(num - ana[i]) > 1e-2f * fmaxf(1.0f, fabsf(num)))
             return 0;
     }

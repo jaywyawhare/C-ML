@@ -8,18 +8,6 @@
 #include "ops/uops.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 #define TEST_DIR test_tmp_dir()
 
 static int test_create_destroy(void) {
@@ -138,8 +126,7 @@ static int test_mmap_tensor(void) {
         }
     }
 
-    if (dt)
-        cml_disk_tensor_free(dt);
+    cml_disk_tensor_free(dt);
     tensor_free(t);
     cml_disk_backend_free(b);
     return ok;
@@ -276,16 +263,16 @@ static int test_save_lazy_and_view(void) {
 int main(void) {
     printf("Disk Backend Tests\n");
 
-    RUN_TEST(test_create_destroy);
-    RUN_TEST(test_save_load_tensor);
-    RUN_TEST(test_load_nonexistent);
-    RUN_TEST(test_stats);
-    RUN_TEST(test_mmap_tensor);
-    RUN_TEST(test_disk_tensor_to_tensor);
-    RUN_TEST(test_print_no_crash);
-    RUN_TEST(test_free_null);
-    RUN_TEST(test_async_read);
-    RUN_TEST(test_save_lazy_and_view);
+    TEST(create_destroy);
+    TEST(save_load_tensor);
+    TEST(load_nonexistent);
+    TEST(stats);
+    TEST(mmap_tensor);
+    TEST(disk_tensor_to_tensor);
+    TEST(print_no_crash);
+    TEST(free_null);
+    TEST(async_read);
+    TEST(save_lazy_and_view);
 
     return TEST_SUMMARY();
 }

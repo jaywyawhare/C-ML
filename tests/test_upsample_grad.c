@@ -6,9 +6,6 @@
 #include "nn/layers/upsample.h"
 #include "test_harness.h"
 
-static const TensorConfig cpu = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Fill @p v with deterministic values in [-1, 1).
  * @param v (float*)
@@ -36,7 +33,7 @@ static void fill(float* v, size_t n, unsigned seed) {
  */
 static float loss_at(const float* xd, const int* shape, int ndim, const int* out, UpsampleMode mode,
                      bool ac, const float* g) {
-    Tensor* x = tensor_from_data(xd, shape, ndim, &cpu);
+    Tensor* x = tensor_from_data(xd, shape, ndim, &cpu_f32);
     Tensor* y = x ? f_interpolate(x, out, ndim - 2, mode, ac) : NULL;
     float s   = NAN;
     if (y && tensor_ensure_executed(y) == 0) {
@@ -79,8 +76,8 @@ static int grad_case(const int* shape, int ndim, const int* out, UpsampleMode mo
     fill(gd, m, 11u);
 
     int gshape[5] = {shape[0], shape[1], out[0], out[1], ndim == 5 ? out[2] : 0};
-    Tensor* x     = tensor_from_data(xd, shape, ndim, &cpu);
-    Tensor* g     = tensor_from_data(gd, gshape, ndim, &cpu);
+    Tensor* x     = tensor_from_data(xd, shape, ndim, &cpu_f32);
+    Tensor* g     = tensor_from_data(gd, gshape, ndim, &cpu_f32);
     tensor_set_requires_grad(x, true);
     Tensor* y    = f_interpolate(x, out, ndim - 2, mode, ac);
     Tensor* loss = y && y->numel == m ? tensor_sum(tensor_mul(y, g), -1, false) : NULL;
@@ -146,7 +143,7 @@ static int test_upsample_values(void) {
     float v[2]        = {0.0f, 1.0f};
     int shape[4]      = {1, 1, 1, 2};
     int out[2]        = {1, 4};
-    Tensor* x         = tensor_from_data(v, shape, 4, &cpu);
+    Tensor* x         = tensor_from_data(v, shape, 4, &cpu_f32);
     Tensor* y         = x ? f_interpolate(x, out, 2, UPSAMPLE_BILINEAR, false) : NULL;
     Upsample* up      = nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false);
     Tensor* z         = up && x ? module_forward((Module*)up, x) : NULL;

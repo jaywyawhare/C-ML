@@ -3,14 +3,13 @@
 #include "core/error_stack.h"
 #include <math.h>
 #include <stdio.h>
+#include "test_harness.h"
 
 static int checks = 0, failures = 0;
 
 static Tensor* empty_tensor(void) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int shape[1] = {0};
-    return tensor_zeros(shape, 1, &c);
+    return tensor_zeros(shape, 1, &cpu_f32);
 }
 
 static void expect_value(const char* name, Tensor* r, double want) {
@@ -67,10 +66,8 @@ int main(void) {
     expect_rejected("min_reduce", uop_min_reduce(empty_tensor(), NULL));
 
     {
-        TensorConfig c = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
         int shape[1] = {3};
-        Tensor* t    = tensor_zeros(shape, 1, &c);
+        Tensor* t    = tensor_zeros(shape, 1, &cpu_f32);
         for (int i = 0; i < 3; i++)
             tensor_set_float(t, i, (float)(i + 2));
         expect_value("prod(2,3,4)", uop_prod(t, NULL), 24.0);

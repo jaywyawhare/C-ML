@@ -9,9 +9,6 @@
 #include "ops/simd_math.h"
 #include "ops/simd_utils.h"
 
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static const int SIZES[] = {1, 2, 3, 7, 8, 15, 16, 17, 31, 63, 64, 127, 256, 1024, 4097};
 static const int N_SIZES = (int)(sizeof(SIZES) / sizeof(SIZES[0]));
 
@@ -177,10 +174,8 @@ static void check_reduction(const char* name, unary_op_fn op, int is_max, int is
             printf("    [%s n=%d] NULL output (y=%p data=%p numel=%zu)\n", name, n, (void*)y,
                    (void*)(y ? y->data : NULL), (size_t)(y ? y->numel : 0));
             failures++;
-            if (x)
-                tensor_free(x);
-            if (y)
-                tensor_free(y);
+            tensor_free(x);
+            tensor_free(y);
             free(in);
             continue;
         }

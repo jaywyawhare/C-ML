@@ -51,10 +51,8 @@ static bool test_session_lifecycle(void) {
         return false;
     }
 
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int shape[] = {2, 2};
-    Tensor* a   = tensor_randn(shape, 2, &cfg);
+    Tensor* a   = tensor_randn(shape, 2, &cpu_f32);
     Tensor* s1  = tensor_relu(a);
     Tensor* s2  = tensor_neg(s1);
     if (!a || !s1 || !s2)
@@ -74,10 +72,6 @@ static bool test_session_lifecycle(void) {
     cml_hexagon_backend_free(b);
     return ok;
 }
-
-#ifndef RUN_TEST
-#define RUN_TEST(t) TEST(t)
-#endif
 
 int main(void) {
     printf("=== hexagon fastrpc mock ===\n");

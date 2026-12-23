@@ -4,11 +4,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_vander(void) {
     float x[] = {1, 2, 3};
     float e[] = {1, 1, 1, 4, 2, 1, 9, 3, 1};
@@ -16,7 +11,7 @@ static int test_vander(void) {
     Tensor* V = cml_vander(X, 3, false);
     int ok    = V && V->shape[0] == 3 && V->shape[1] == 3;
     for (int i = 0; ok && i < 9; i++)
-        ok &= fabsf(at(V, i) - e[i]) < 1e-5f;
+        ok &= fabsf(tensor_at(V, i) - e[i]) < 1e-5f;
     tensor_free(X);
     tensor_free(V);
     return ok;
@@ -28,8 +23,8 @@ static int test_polyfit(void) {
     Tensor* X = cml_tensor_1d(x, 4);
     Tensor* Y = cml_tensor_1d(y, 4);
     Tensor* C = cml_polyfit(X, Y, 2);
-    int ok    = C && C->shape[0] == 3 && fabsf(at(C, 0) - 1.0f) < 1e-3f &&
-             fabsf(at(C, 1) - 1.0f) < 1e-3f && fabsf(at(C, 2) - 1.0f) < 1e-3f;
+    int ok    = C && C->shape[0] == 3 && fabsf(tensor_at(C, 0) - 1.0f) < 1e-3f &&
+             fabsf(tensor_at(C, 1) - 1.0f) < 1e-3f && fabsf(tensor_at(C, 2) - 1.0f) < 1e-3f;
     tensor_free(X);
     tensor_free(Y);
     tensor_free(C);
@@ -45,7 +40,7 @@ static int test_polyval(void) {
     Tensor* Y = cml_polyval(C, X);
     int ok    = Y && (int)Y->numel == 4;
     for (int i = 0; ok && i < 4; i++)
-        ok &= fabsf(at(Y, i) - e[i]) < 1e-5f;
+        ok &= fabsf(tensor_at(Y, i) - e[i]) < 1e-5f;
     tensor_free(C);
     tensor_free(X);
     tensor_free(Y);

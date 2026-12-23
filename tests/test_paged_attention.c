@@ -27,21 +27,9 @@ static int test_alloc_single_block(void) {
         return 0;
 
     int bid = cml_paged_cache_alloc_block(cache);
-    if (bid < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (!cache->blocks[bid].in_use) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->free_count != 3) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok  = bid >= 0 && cache->blocks[bid].in_use && cache->free_count == 3;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_alloc_all_blocks(void) {
@@ -63,13 +51,9 @@ static int test_alloc_all_blocks(void) {
     }
 
     int bid = cml_paged_cache_alloc_block(cache);
-    if (bid != -1) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok  = bid == -1;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_free_block(void) {
@@ -78,27 +62,15 @@ static int test_free_block(void) {
         return 0;
 
     int bid = cml_paged_cache_alloc_block(cache);
-    if (bid < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->free_count != 3) {
+    if (bid < 0 || cache->free_count != 3) {
         cml_paged_kv_cache_free(cache);
         return 0;
     }
 
     cml_paged_cache_free_block(cache, bid);
-    if (cache->free_count != 4) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->blocks[bid].in_use) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = cache->free_count == 4 && !cache->blocks[bid].in_use;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_alloc_free_realloc(void) {
@@ -125,13 +97,9 @@ static int test_alloc_free_realloc(void) {
     }
 
     int b3 = cml_paged_cache_alloc_block(cache);
-    if (b3 != b1) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = b3 == b1;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_alloc_stats(void) {
@@ -148,13 +116,9 @@ static int test_alloc_stats(void) {
     }
 
     cml_paged_cache_free_block(cache, b1);
-    if (cache->total_freed != 1) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = cache->total_freed == 1;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_init_sequence(void) {
@@ -163,95 +127,97 @@ static int test_init_sequence(void) {
         return 0;
 
     int s0 = cml_paged_cache_init_sequence(cache);
-    if (s0 < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->num_sequences != 1) {
+    if (s0 < 0 || cache->num_sequences != 1) {
         cml_paged_kv_cache_free(cache);
         return 0;
     }
 
     int s1 = cml_paged_cache_init_sequence(cache);
-    if (s1 < 0 || s1 == s0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->num_sequences != 2) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = s1 >= 0 && s1 != s0 && cache->num_sequences == 2;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
+}
+
+/**
+ * New cache with one initialized sequence.
+ * @param blocks (int)
+ * @param max_sequences (int)
+ * @param num_kv_heads (int)
+ * @param head_dim (int)
+ * @param seq (int*) - receives the sequence id
+ * @return (CMLPagedKVCache*) NULL on failure
+ */
+static CMLPagedKVCache* cache_with_sequence(int blocks, int max_sequences, int num_kv_heads,
+                                            int head_dim, int* seq) {
+    CMLPagedKVCache* cache =
+        cml_paged_kv_cache_create(blocks, max_sequences, num_kv_heads, head_dim);
+    *seq = cache ? cml_paged_cache_init_sequence(cache) : -1;
+    if (*seq >= 0)
+        return cache;
+    cml_paged_kv_cache_free(cache);
+    return NULL;
+}
+
+/**
+ * Append tokens whose keys and values are kscale * t and vscale * t for t = 1..tokens.
+ * @param cache (CMLPagedKVCache*)
+ * @param seq (int)
+ * @param tokens (int)
+ * @param kscale (float)
+ * @param vscale (float)
+ * @return (int) 0, or -1 when an append fails
+ */
+static int append_ramp(CMLPagedKVCache* cache, int seq, int tokens, float kscale, float vscale) {
+    size_t kv_floats = (size_t)cache->num_kv_heads * cache->head_dim;
+    float key[16], val[16];
+    for (int t = 1; t <= tokens; t++) {
+        fill_float(key, kv_floats, kscale * (float)t);
+        fill_float(val, kv_floats, vscale * (float)t);
+        if (cml_paged_cache_append(cache, seq, key, val) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/**
+ * Attend Q, which is freed, to a cached sequence.
+ * @param cache (CMLPagedKVCache*)
+ * @param seq (int)
+ * @param Q (Tensor*)
+ * @param num_heads (int)
+ * @return (Tensor*)
+ */
+static Tensor* paged_gqa(CMLPagedKVCache* cache, int seq, Tensor* Q, int num_heads) {
+    CMLGQAConfig cfg = {.num_heads    = num_heads,
+                        .num_kv_heads = cache->num_kv_heads,
+                        .head_dim     = cache->head_dim,
+                        .scale        = 0.0f,
+                        .causal       = false,
+                        .window_size  = 0};
+    Tensor* out      = cml_paged_gqa_forward(cache, seq, Q, &cfg);
+    tensor_free(Q);
+    return out;
 }
 
 static int test_append_tokens(void) {
-    int num_kv_heads       = 2;
-    int head_dim           = 4;
-    CMLPagedKVCache* cache = cml_paged_kv_cache_create(16, 4, num_kv_heads, head_dim);
+    int seq;
+    CMLPagedKVCache* cache = cache_with_sequence(16, 4, 2, 4, &seq);
     if (!cache)
         return 0;
 
-    int seq = cml_paged_cache_init_sequence(cache);
-    if (seq < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    size_t kv_floats = (size_t)num_kv_heads * head_dim;
-    float* key       = (float*)cml_malloc(kv_floats * sizeof(float));
-    float* val       = (float*)cml_malloc(kv_floats * sizeof(float));
-    if (!key || !val) {
-        cml_free(key);
-        cml_free(val);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    for (int t = 0; t < 5; t++) {
-        fill_float(key, kv_floats, (float)(t + 1));
-        fill_float(val, kv_floats, (float)(t + 1) * 0.1f);
-        if (cml_paged_cache_append(cache, seq, key, val) != 0) {
-            cml_free(key);
-            cml_free(val);
-            cml_paged_kv_cache_free(cache);
-            return 0;
-        }
-    }
-
     CMLBlockTable* bt = &cache->sequences[seq];
-    if (bt->seq_len != 5) {
-        cml_free(key);
-        cml_free(val);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (bt->num_blocks != 1) {
-        cml_free(key);
-        cml_free(val);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    cml_free(key);
-    cml_free(val);
+    int ok = append_ramp(cache, seq, 5, 1.0f, 0.1f) == 0 && bt->seq_len == 5 && bt->num_blocks == 1;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_append_triggers_new_block(void) {
-    int num_kv_heads       = 1;
-    int head_dim           = 2;
-    CMLPagedKVCache* cache = cml_paged_kv_cache_create(8, 2, num_kv_heads, head_dim);
+    int num_kv_heads = 1;
+    int head_dim     = 2;
+    int seq;
+    CMLPagedKVCache* cache = cache_with_sequence(8, 2, num_kv_heads, head_dim, &seq);
     if (!cache)
         return 0;
-
-    int seq = cml_paged_cache_init_sequence(cache);
-    if (seq < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
 
     size_t kv_floats = (size_t)num_kv_heads * head_dim;
     float key[2], val[2];
@@ -266,42 +232,25 @@ static int test_append_triggers_new_block(void) {
     }
 
     CMLBlockTable* bt = &cache->sequences[seq];
-    if (bt->seq_len != 17) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (bt->num_blocks != 2) {
+    if (bt->seq_len != 17 || bt->num_blocks != 2) {
         cml_paged_kv_cache_free(cache);
         return 0;
     }
 
     int b0 = bt->block_ids[0];
     int b1 = bt->block_ids[1];
-    if (cache->blocks[b0].num_tokens != 16) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->blocks[b1].num_tokens != 1) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = cache->blocks[b0].num_tokens == 16 && cache->blocks[b1].num_tokens == 1;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_append_verifies_data(void) {
-    int num_kv_heads       = 1;
-    int head_dim           = 4;
-    CMLPagedKVCache* cache = cml_paged_kv_cache_create(4, 2, num_kv_heads, head_dim);
+    int num_kv_heads = 1;
+    int head_dim     = 4;
+    int seq;
+    CMLPagedKVCache* cache = cache_with_sequence(4, 2, num_kv_heads, head_dim, &seq);
     if (!cache)
         return 0;
-
-    int seq = cml_paged_cache_init_sequence(cache);
-    if (seq < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
 
     float key[] = {1.0f, 2.0f, 3.0f, 4.0f};
     float val[] = {0.1f, 0.2f, 0.3f, 0.4f};
@@ -316,11 +265,8 @@ static int test_append_verifies_data(void) {
     CMLPageBlock* blk = &cache->blocks[bid];
 
     for (int d = 0; d < head_dim; d++) {
-        if (fabsf(blk->key_data[d] - key[d]) > 1e-6f) {
-            cml_paged_kv_cache_free(cache);
-            return 0;
-        }
-        if (fabsf(blk->value_data[d] - val[d]) > 1e-6f) {
+        if (fabsf(blk->key_data[d] - key[d]) > 1e-6f ||
+            fabsf(blk->value_data[d] - val[d]) > 1e-6f) {
             cml_paged_kv_cache_free(cache);
             return 0;
         }
@@ -363,25 +309,10 @@ static int test_free_sequence_returns_blocks(void) {
 
     cml_paged_cache_free_sequence(cache, seq);
 
-    if (cache->free_count != free_before + blocks_used) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->free_count != initial_free) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->sequences[seq].block_ids != NULL) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->num_sequences != 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = cache->free_count == free_before + blocks_used && cache->free_count == initial_free &&
+             cache->sequences[seq].block_ids == NULL && cache->num_sequences == 0;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_free_sequence_reuse_slot(void) {
@@ -403,194 +334,48 @@ static int test_free_sequence_reuse_slot(void) {
 
     cml_paged_cache_free_sequence(cache, s0);
     int s2 = cml_paged_cache_init_sequence(cache);
-    if (s2 < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (s2 != s0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = s2 >= 0 && s2 == s0;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
+}
+
+/**
+ * Whether attending seq_q constant queries to a ramp-filled sequence gives [1, seq_q, q_dim].
+ * @param num_heads (int)
+ * @param head_dim (int)
+ * @param tokens (int)
+ * @param kscale (float)
+ * @param vscale (float)
+ * @param seq_q (int)
+ * @param q (float)
+ * @return (int)
+ */
+static int paged_gqa_shape_ok(int num_heads, int head_dim, int tokens, float kscale, float vscale,
+                              int seq_q, float q) {
+    int seq;
+    CMLPagedKVCache* cache = cache_with_sequence(16, 4, 2, head_dim, &seq);
+    if (!cache)
+        return 0;
+    append_ramp(cache, seq, tokens, kscale, vscale);
+
+    int q_dim = num_heads * head_dim;
+    float q_data[32];
+    fill_float(q_data, (size_t)seq_q * q_dim, q);
+    Tensor* Q   = tensor_from_data(q_data, (int[]){1, seq_q, q_dim}, 3, &cpu_f32);
+    Tensor* out = Q ? paged_gqa(cache, seq, Q, num_heads) : NULL;
+    int ok      = out && out->ndim == 3 && out->shape[0] == 1 && out->shape[1] == seq_q &&
+             out->shape[2] == q_dim;
+    tensor_free(out);
+    cml_paged_kv_cache_free(cache);
+    return ok;
 }
 
 static int test_paged_gqa_output_shape(void) {
-    int num_kv_heads = 2;
-    int num_heads    = 4;
-    int head_dim     = 8;
-    int block_count  = 16;
-
-    CMLPagedKVCache* cache = cml_paged_kv_cache_create(block_count, 4, num_kv_heads, head_dim);
-    if (!cache)
-        return 0;
-
-    int seq = cml_paged_cache_init_sequence(cache);
-    if (seq < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    size_t kv_floats = (size_t)num_kv_heads * head_dim;
-    float* key       = (float*)cml_malloc(kv_floats * sizeof(float));
-    float* val       = (float*)cml_malloc(kv_floats * sizeof(float));
-    if (!key || !val) {
-        cml_free(key);
-        cml_free(val);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    for (int t = 0; t < 10; t++) {
-        fill_float(key, kv_floats, 0.1f * (t + 1));
-        fill_float(val, kv_floats, 0.01f * (t + 1));
-        cml_paged_cache_append(cache, seq, key, val);
-    }
-    cml_free(key);
-    cml_free(val);
-
-    int q_dim     = num_heads * head_dim;
-    float* q_data = (float*)cml_malloc((size_t)q_dim * sizeof(float));
-    if (!q_data) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    fill_float(q_data, (size_t)q_dim, 0.5f);
-
-    int q_shape[]    = {1, 1, q_dim};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* Q = tensor_from_data(q_data, q_shape, 3, &cfg);
-    cml_free(q_data);
-    if (!Q) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    CMLGQAConfig gqa_cfg = {.num_heads    = num_heads,
-                            .num_kv_heads = num_kv_heads,
-                            .head_dim     = head_dim,
-                            .scale        = 0.0f,
-                            .causal       = false,
-                            .window_size  = 0};
-
-    Tensor* out = cml_paged_gqa_forward(cache, seq, Q, &gqa_cfg);
-    tensor_free(Q);
-
-    if (!out) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    if (out->ndim != 3) {
-        tensor_free(out);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (out->shape[0] != 1) {
-        tensor_free(out);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (out->shape[1] != 1) {
-        tensor_free(out);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (out->shape[2] != q_dim) {
-        tensor_free(out);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    tensor_free(out);
-    cml_paged_kv_cache_free(cache);
-    return 1;
+    return paged_gqa_shape_ok(4, 8, 10, 0.1f, 0.01f, 1, 0.5f);
 }
 
 static int test_paged_gqa_multi_query_tokens(void) {
-    int num_kv_heads = 2;
-    int num_heads    = 2;
-    int head_dim     = 4;
-
-    CMLPagedKVCache* cache = cml_paged_kv_cache_create(16, 4, num_kv_heads, head_dim);
-    if (!cache)
-        return 0;
-
-    int seq = cml_paged_cache_init_sequence(cache);
-    if (seq < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    size_t kv_floats = (size_t)num_kv_heads * head_dim;
-    float kbuf[8], vbuf[8];
-
-    for (int t = 0; t < 20; t++) {
-        fill_float(kbuf, kv_floats, 0.05f * (t + 1));
-        fill_float(vbuf, kv_floats, 0.02f * (t + 1));
-        cml_paged_cache_append(cache, seq, kbuf, vbuf);
-    }
-
-    int q_dim     = num_heads * head_dim;
-    int seq_q     = 3;
-    int total_q   = seq_q * q_dim;
-    float* q_data = (float*)cml_malloc((size_t)total_q * sizeof(float));
-    if (!q_data) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    fill_float(q_data, (size_t)total_q, 0.3f);
-
-    int q_shape[]    = {1, seq_q, q_dim};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* Q = tensor_from_data(q_data, q_shape, 3, &cfg);
-    cml_free(q_data);
-    if (!Q) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    CMLGQAConfig gqa_cfg = {.num_heads    = num_heads,
-                            .num_kv_heads = num_kv_heads,
-                            .head_dim     = head_dim,
-                            .scale        = 0.0f,
-                            .causal       = false,
-                            .window_size  = 0};
-
-    Tensor* out = cml_paged_gqa_forward(cache, seq, Q, &gqa_cfg);
-    tensor_free(Q);
-
-    if (!out) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (out->ndim != 3) {
-        tensor_free(out);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (out->shape[0] != 1) {
-        tensor_free(out);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (out->shape[1] != seq_q) {
-        tensor_free(out);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (out->shape[2] != q_dim) {
-        tensor_free(out);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    tensor_free(out);
-    cml_paged_kv_cache_free(cache);
-    return 1;
+    return paged_gqa_shape_ok(2, 4, 20, 0.05f, 0.02f, 3, 0.3f);
 }
 
 static int test_paged_gqa_output_nonzero(void) {
@@ -598,39 +383,24 @@ static int test_paged_gqa_output_nonzero(void) {
     int num_heads    = 1;
     int head_dim     = 4;
 
-    CMLPagedKVCache* cache = cml_paged_kv_cache_create(8, 2, num_kv_heads, head_dim);
+    int seq;
+    CMLPagedKVCache* cache = cache_with_sequence(8, 2, num_kv_heads, head_dim, &seq);
     if (!cache)
         return 0;
-
-    int seq = cml_paged_cache_init_sequence(cache);
-    if (seq < 0) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
 
     float key[] = {1.0f, 0.0f, 0.0f, 0.0f};
     float val[] = {0.0f, 0.0f, 0.0f, 1.0f};
     cml_paged_cache_append(cache, seq, key, val);
 
-    float q_raw[]    = {1.0f, 0.0f, 0.0f, 0.0f};
-    int q_shape[]    = {1, 1, 4};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* Q = tensor_from_data(q_raw, q_shape, 3, &cfg);
+    float q_raw[] = {1.0f, 0.0f, 0.0f, 0.0f};
+    int q_shape[] = {1, 1, 4};
+    Tensor* Q     = tensor_from_data(q_raw, q_shape, 3, &cpu_f32);
     if (!Q) {
         cml_paged_kv_cache_free(cache);
         return 0;
     }
 
-    CMLGQAConfig gqa_cfg = {.num_heads    = num_heads,
-                            .num_kv_heads = num_kv_heads,
-                            .head_dim     = head_dim,
-                            .scale        = 0.0f,
-                            .causal       = false,
-                            .window_size  = 0};
-
-    Tensor* out = cml_paged_gqa_forward(cache, seq, Q, &gqa_cfg);
-    tensor_free(Q);
+    Tensor* out = paged_gqa(cache, seq, Q, num_heads);
 
     if (!out) {
         cml_paged_kv_cache_free(cache);
@@ -645,15 +415,10 @@ static int test_paged_gqa_output_nonzero(void) {
         return 0;
     }
 
-    if (fabsf(out_data[3] - 1.0f) > 1e-5f) {
-        tensor_free(out);
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = !(fabsf(out_data[3] - 1.0f) > 1e-5f);
     tensor_free(out);
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_multi_sequence_shared_pool(void) {
@@ -686,19 +451,8 @@ static int test_multi_sequence_shared_pool(void) {
         }
     }
 
-    if (cache->sequences[s0].seq_len != 20) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->sequences[s1].seq_len != 10) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->sequences[s0].num_blocks != 2) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cache->sequences[s1].num_blocks != 1) {
+    if (cache->sequences[s0].seq_len != 20 || cache->sequences[s1].seq_len != 10 ||
+        cache->sequences[s0].num_blocks != 2 || cache->sequences[s1].num_blocks != 1) {
         cml_paged_kv_cache_free(cache);
         return 0;
     }
@@ -714,13 +468,9 @@ static int test_multi_sequence_shared_pool(void) {
         return 0;
     }
 
-    if (cache->sequences[s1].seq_len != 10) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = cache->sequences[s1].seq_len == 10;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_multi_sequence_independent_data(void) {
@@ -746,32 +496,22 @@ static int test_multi_sequence_independent_data(void) {
     cml_paged_cache_append(cache, s1, key1, val1);
 
     int bid0 = cache->sequences[s0].block_ids[0];
-    if (fabsf(cache->blocks[bid0].key_data[0] - 1.0f) > 1e-6f) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (fabsf(cache->blocks[bid0].key_data[1] - 2.0f) > 1e-6f) {
+    if (fabsf(cache->blocks[bid0].key_data[0] - 1.0f) > 1e-6f ||
+        fabsf(cache->blocks[bid0].key_data[1] - 2.0f) > 1e-6f) {
         cml_paged_kv_cache_free(cache);
         return 0;
     }
 
     int bid1 = cache->sequences[s1].block_ids[0];
-    if (fabsf(cache->blocks[bid1].key_data[0] - 10.0f) > 1e-6f) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (fabsf(cache->blocks[bid1].key_data[1] - 20.0f) > 1e-6f) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
-    if (bid0 == bid1) {
+    if (fabsf(cache->blocks[bid1].key_data[0] - 10.0f) > 1e-6f ||
+        fabsf(cache->blocks[bid1].key_data[1] - 20.0f) > 1e-6f) {
         cml_paged_kv_cache_free(cache);
         return 0;
     }
 
+    int ok = bid0 != bid1;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_create_invalid_params(void) {
@@ -801,17 +541,10 @@ static int test_append_invalid_seq(void) {
     float key[4] = {0};
     float val[4] = {0};
 
-    if (cml_paged_cache_append(cache, 0, key, val) != -1) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cml_paged_cache_append(cache, -1, key, val) != -1) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = cml_paged_cache_append(cache, 0, key, val) == -1 &&
+             cml_paged_cache_append(cache, -1, key, val) == -1;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_gqa_null_args(void) {
@@ -821,17 +554,10 @@ static int test_gqa_null_args(void) {
 
     CMLGQAConfig gqa_cfg = {.num_heads = 1, .num_kv_heads = 1, .head_dim = 4};
 
-    if (cml_paged_gqa_forward(NULL, 0, NULL, &gqa_cfg) != NULL) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-    if (cml_paged_gqa_forward(cache, 0, NULL, &gqa_cfg) != NULL) {
-        cml_paged_kv_cache_free(cache);
-        return 0;
-    }
-
+    int ok = cml_paged_gqa_forward(NULL, 0, NULL, &gqa_cfg) == NULL &&
+             cml_paged_gqa_forward(cache, 0, NULL, &gqa_cfg) == NULL;
     cml_paged_kv_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 int main(void) {

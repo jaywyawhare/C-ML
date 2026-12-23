@@ -4,11 +4,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_median_quantile(void) {
     float x[] = {3, 1, 4, 1, 5, 9, 2, 6};
     Tensor* X = cml_tensor_1d(x, 8);
@@ -32,8 +27,9 @@ static int test_cov(void) {
     float m[] = {1, 2, 3, 4, 2, 1, 4, 3};
     Tensor* M = cml_tensor_2d(m, 2, 4);
     Tensor* C = cml_cov(M, true);
-    int ok    = C && fabsf(at(C, 0) - 5.0f / 3.0f) < 1e-5f && fabsf(at(C, 1) - 1.0f) < 1e-5f &&
-             fabsf(at(C, 2) - 1.0f) < 1e-5f && fabsf(at(C, 3) - 5.0f / 3.0f) < 1e-5f;
+    int ok    = C && fabsf(tensor_at(C, 0) - 5.0f / 3.0f) < 1e-5f &&
+             fabsf(tensor_at(C, 1) - 1.0f) < 1e-5f && fabsf(tensor_at(C, 2) - 1.0f) < 1e-5f &&
+             fabsf(tensor_at(C, 3) - 5.0f / 3.0f) < 1e-5f;
     tensor_free(M);
     tensor_free(C);
     return ok;
@@ -43,8 +39,8 @@ static int test_corrcoef(void) {
     float m[] = {1, 2, 3, 4, 2, 1, 4, 3};
     Tensor* M = cml_tensor_2d(m, 2, 4);
     Tensor* R = cml_corrcoef(M, true);
-    int ok    = R && fabsf(at(R, 0) - 1.0f) < 1e-5f && fabsf(at(R, 1) - 0.6f) < 1e-5f &&
-             fabsf(at(R, 2) - 0.6f) < 1e-5f && fabsf(at(R, 3) - 1.0f) < 1e-5f;
+    int ok = R && fabsf(tensor_at(R, 0) - 1.0f) < 1e-5f && fabsf(tensor_at(R, 1) - 0.6f) < 1e-5f &&
+             fabsf(tensor_at(R, 2) - 0.6f) < 1e-5f && fabsf(tensor_at(R, 3) - 1.0f) < 1e-5f;
     tensor_free(M);
     tensor_free(R);
     return ok;

@@ -73,36 +73,11 @@ static int test_model_create_free(void) {
     CMLLLaMAModel* model = cml_llama_create(&cfg);
     if (!model)
         return 0;
-    if (model->num_layers != cfg.num_layers) {
-        cml_llama_free(model);
-        return 0;
-    }
-    if (model->weights_loaded) {
-        cml_llama_free(model);
-        return 0;
-    }
-    if (model->current_seq_len != 0) {
-        cml_llama_free(model);
-        return 0;
-    }
-    if (!model->layers) {
-        cml_llama_free(model);
-        return 0;
-    }
-    if (!model->layers[0]) {
-        cml_llama_free(model);
-        return 0;
-    }
-    if (!model->layers[1]) {
-        cml_llama_free(model);
-        return 0;
-    }
-    if (!model->layers[0]->kv_cache) {
-        cml_llama_free(model);
-        return 0;
-    }
+    int ok = model->num_layers == cfg.num_layers && !model->weights_loaded &&
+             model->current_seq_len == 0 && model->layers && model->layers[0] && model->layers[1] &&
+             model->layers[0]->kv_cache;
     cml_llama_free(model);
-    return 1;
+    return ok;
 }
 
 static int test_model_create_null_config(void) {
@@ -139,31 +114,16 @@ static int test_forward_basic(void) {
         return 0;
     }
 
-    if (logits->ndim != 2) {
-        tensor_free(logits);
-        cml_llama_free(model);
-        return 0;
-    }
-    if (logits->shape[0] != seq_len) {
-        tensor_free(logits);
-        cml_llama_free(model);
-        return 0;
-    }
-    if (logits->shape[1] != cfg.vocab_size) {
+    if (logits->ndim != 2 || logits->shape[0] != seq_len || logits->shape[1] != cfg.vocab_size) {
         tensor_free(logits);
         cml_llama_free(model);
         return 0;
     }
 
-    if (model->current_seq_len != seq_len) {
-        tensor_free(logits);
-        cml_llama_free(model);
-        return 0;
-    }
-
+    int ok = model->current_seq_len == seq_len;
     tensor_free(logits);
     cml_llama_free(model);
-    return 1;
+    return ok;
 }
 
 static int test_forward_single_token(void) {
@@ -183,25 +143,10 @@ static int test_forward_single_token(void) {
         cml_llama_free(model);
         return 0;
     }
-    if (logits->ndim != 2) {
-        tensor_free(logits);
-        cml_llama_free(model);
-        return 0;
-    }
-    if (logits->shape[0] != 1) {
-        tensor_free(logits);
-        cml_llama_free(model);
-        return 0;
-    }
-    if (logits->shape[1] != cfg.vocab_size) {
-        tensor_free(logits);
-        cml_llama_free(model);
-        return 0;
-    }
-
+    int ok = logits->ndim == 2 && logits->shape[0] == 1 && logits->shape[1] == cfg.vocab_size;
     tensor_free(logits);
     cml_llama_free(model);
-    return 1;
+    return ok;
 }
 
 static int test_forward_no_weights(void) {
@@ -255,11 +200,9 @@ static int test_forward_invalid_args(void) {
 }
 
 static int test_sample_greedy(void) {
-    float data[]     = {0.1f, 0.5f, 2.0f, 0.3f, -1.0f};
-    int shape[]      = {5};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* logits = tensor_from_data(data, shape, 1, &cfg);
+    float data[]   = {0.1f, 0.5f, 2.0f, 0.3f, -1.0f};
+    int shape[]    = {5};
+    Tensor* logits = tensor_from_data(data, shape, 1, &cpu_f32);
     if (!logits)
         return 0;
 
@@ -275,11 +218,9 @@ static int test_sample_greedy(void) {
 }
 
 static int test_sample_greedy_2d(void) {
-    float data[]     = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 5.0f, 0.0f};
-    int shape[]      = {2, 5};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* logits = tensor_from_data(data, shape, 2, &cfg);
+    float data[]   = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 5.0f, 0.0f};
+    int shape[]    = {2, 5};
+    Tensor* logits = tensor_from_data(data, shape, 2, &cpu_f32);
     if (!logits)
         return 0;
 
@@ -295,11 +236,9 @@ static int test_sample_greedy_2d(void) {
 }
 
 static int test_sample_with_temperature(void) {
-    float data[]     = {1.0f, 2.0f, 3.0f, 0.5f};
-    int shape[]      = {4};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* logits = tensor_from_data(data, shape, 1, &cfg);
+    float data[]   = {1.0f, 2.0f, 3.0f, 0.5f};
+    int shape[]    = {4};
+    Tensor* logits = tensor_from_data(data, shape, 1, &cpu_f32);
     if (!logits)
         return 0;
 
@@ -323,11 +262,9 @@ static int test_sample_null_args(void) {
     if (token != -1)
         return 0;
 
-    float data[]     = {1.0f};
-    int shape[]      = {1};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* logits = tensor_from_data(data, shape, 1, &cfg);
+    float data[]   = {1.0f};
+    int shape[]    = {1};
+    Tensor* logits = tensor_from_data(data, shape, 1, &cpu_f32);
     if (!logits)
         return 0;
 
@@ -356,10 +293,8 @@ static int test_generation_default_config(void) {
 }
 
 static Tensor* logits_1d(const float* data, int n) {
-    int shape[]      = {n};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return tensor_from_data((float*)data, shape, 1, &cfg);
+    int shape[] = {n};
+    return tensor_from_data((float*)data, shape, 1, &cpu_f32);
 }
 
 static int test_sample_logprob(void) {
@@ -502,13 +437,9 @@ static int test_model_gqa_config(void) {
         return 0;
     }
 
-    if (model->layers[0]->kv_cache->head_dim != 8) {
-        cml_llama_free(model);
-        return 0;
-    }
-
+    int ok = model->layers[0]->kv_cache->head_dim == 8;
     cml_llama_free(model);
-    return 1;
+    return ok;
 }
 
 /** Append a GGUF string (u64 length + bytes). @param f FILE* @param str const char* @return void */

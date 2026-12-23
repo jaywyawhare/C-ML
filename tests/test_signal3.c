@@ -4,11 +4,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_periodogram(void) {
     float x[] = {1, 2, 1, 0, 1, 2, 1, 0};
     float e[] = {0, 0, 4, 0, 0};
@@ -16,7 +11,7 @@ static int test_periodogram(void) {
     Tensor* P = cml_periodogram(X, 1.0f);
     int ok    = P && (int)P->numel == 5;
     for (int i = 0; ok && i < 5; i++)
-        ok &= fabsf(at(P, i) - e[i]) < 1e-4f;
+        ok &= fabsf(tensor_at(P, i) - e[i]) < 1e-4f;
     tensor_free(X);
     tensor_free(P);
     return ok;
@@ -29,7 +24,7 @@ static int test_resample(void) {
     Tensor* R = cml_resample(X, 8);
     int ok    = R && (int)R->numel == 8;
     for (int i = 0; ok && i < 8; i++)
-        ok &= fabsf(at(R, i) - e[i]) < 1e-3f;
+        ok &= fabsf(tensor_at(R, i) - e[i]) < 1e-3f;
     tensor_free(X);
     tensor_free(R);
     return ok;

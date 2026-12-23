@@ -13,16 +13,9 @@ static int test_create_free(void) {
     CMLInternTable* table = cml_intern_table_create();
     if (!table)
         return 0;
-    if (table->capacity < 1) {
-        cml_intern_table_free(table);
-        return 0;
-    }
-    if (table->count != 0) {
-        cml_intern_table_free(table);
-        return 0;
-    }
+    int ok = table->capacity >= 1 && table->count == 0;
     cml_intern_table_free(table);
-    return 1;
+    return ok;
 }
 
 static int test_free_null(void) {
@@ -59,11 +52,7 @@ static int test_insert_lookup(void) {
     node.hash      = cml_intern_hash_node(UOP_ADD, 0, NULL, NULL, 0, NULL, 0);
     node.ref_count = 1;
 
-    if (cml_intern_insert(table, &node) != 0) {
-        cml_intern_table_free(table);
-        return 0;
-    }
-    if (table->count != 1) {
+    if (cml_intern_insert(table, &node) != 0 || table->count != 1) {
         cml_intern_table_free(table);
         return 0;
     }
@@ -136,11 +125,7 @@ static int test_many_inserts_trigger_resize(void) {
         }
     }
 
-    if (table->count != 100) {
-        cml_intern_table_free(table);
-        return 0;
-    }
-    if (table->capacity <= initial_cap) {
+    if (table->count != 100 || table->capacity <= initial_cap) {
         cml_intern_table_free(table);
         return 0;
     }
@@ -173,16 +158,12 @@ static int test_node_has_hash(void) {
     if (!graph)
         return 0;
 
-    int shape[]      = {2, 3};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* a = tensor_zeros(shape, 2, &cfg);
-    Tensor* b = tensor_zeros(shape, 2, &cfg);
+    int shape[] = {2, 3};
+    Tensor* a   = tensor_zeros(shape, 2, &cpu_f32);
+    Tensor* b   = tensor_zeros(shape, 2, &cpu_f32);
     if (!a || !b) {
-        if (a)
-            tensor_free(a);
-        if (b)
-            tensor_free(b);
+        tensor_free(a);
+        tensor_free(b);
         cml_ir_free(graph);
         return 0;
     }
@@ -204,10 +185,8 @@ static int test_ref_count_on_graph_free(void) {
     if (!graph)
         return 0;
 
-    int shape[]      = {4};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* a = tensor_zeros(shape, 1, &cfg);
+    int shape[] = {4};
+    Tensor* a   = tensor_zeros(shape, 1, &cpu_f32);
     if (!a) {
         cml_ir_free(graph);
         return 0;
@@ -271,13 +250,11 @@ static int test_tensor_refs_dedup(void) {
     if (!graph)
         return 0;
     enum { N = 40 };
-    int shape[]      = {4};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+    int shape[] = {4};
     Tensor* xs[N];
     int before[N];
     for (int i = 0; i < N; i++) {
-        xs[i]     = tensor_zeros(shape, 1, &cfg);
+        xs[i]     = tensor_zeros(shape, 1, &cpu_f32);
         before[i] = xs[i] ? xs[i]->ref_count : 0;
     }
     int ok = 1;
@@ -301,11 +278,9 @@ static int test_add_keeps_caller_order(void) {
     CMLGraph_t graph = cml_ir_new(IR_TARGET_C);
     if (!graph)
         return 0;
-    int shape[]      = {4};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* a           = tensor_zeros(shape, 1, &cfg);
-    Tensor* b           = tensor_zeros(shape, 1, &cfg);
+    int shape[]         = {4};
+    Tensor* a           = tensor_zeros(shape, 1, &cpu_f32);
+    Tensor* b           = tensor_zeros(shape, 1, &cpu_f32);
     int ok              = a && b && cml_tensor_uid(a) < cml_tensor_uid(b);
     Tensor* inputs[]    = {b, a};
     ok                  = ok && cml_ir_add_uop(graph, UOP_ADD, inputs, 2, NULL) == 0;

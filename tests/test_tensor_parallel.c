@@ -10,8 +10,6 @@
 
 #define EPSILON 1e-4f
 
-static bool float_eq(float a, float b) { return fabsf(a - b) < EPSILON; }
-
 /**
  * C = A @ B^T: A is [M, K], B is [N, K], C is [M, N]
  * @param A (const float*)
@@ -34,464 +32,67 @@ static void ref_matmul_transposed(const float* A, int M, int K, const float* B, 
     }
 }
 
-static Tensor* make_tensor_2d(const float* data, int rows, int cols) {
-    int shape[2]     = {rows, cols};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return tensor_from_data(data, shape, 2, &cfg);
-}
+/**
+ * Whether splitting the matrix 1..8 in two along dim gives the 2x2 shards want0 and want1.
+ * @param rows (int)
+ * @param cols (int)
+ * @param dim (int)
+ * @param want0 (const float*)
+ * @param want1 (const float*)
+ * @return (bool)
+ */
+static bool shards_match(int rows, int cols, int dim, const float* want0, const float* want1) {
+    float w_data[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    Tensor* weight = f32_mat(w_data, rows, cols);
+    if (!weight)
+        return false;
 
-static Tensor* make_tensor_1d(const float* data, int len) {
-    int shape[1]     = {len};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return tensor_from_data(data, shape, 1, &cfg);
+    Tensor* shard0 = cml_tp_shard_weight(weight, dim, 2, 0);
+    Tensor* shard1 = cml_tp_shard_weight(weight, dim, 2, 1);
+    bool ok        = shard0 && shard1 && shard0->shape[0] == 2 && shard0->shape[1] == 2 &&
+              shard1->shape[0] == 2 && shard1->shape[1] == 2 &&
+              tensor_matches(shard0, want0, 4, EPSILON) &&
+              tensor_matches(shard1, want1, 4, EPSILON);
+    tensor_free(weight);
+    tensor_free(shard0);
+    tensor_free(shard1);
+    return ok;
 }
 
 static bool test_weight_shard_dim0(void) {
-    float w_data[] = {1, 2, 3, 4, 5, 6, 7, 8};
-    Tensor* weight = make_tensor_2d(w_data, 4, 2);
-    if (!weight)
-        return false;
-
-    Tensor* shard0 = cml_tp_shard_weight(weight, 0, 2, 0);
-    Tensor* shard1 = cml_tp_shard_weight(weight, 0, 2, 1);
-    if (!shard0 || !shard1) {
-        tensor_free(weight);
-        if (shard0)
-            tensor_free(shard0);
-        if (shard1)
-            tensor_free(shard1);
-        return false;
-    }
-
-    if (shard0->shape[0] != 2 || shard0->shape[1] != 2) {
-        tensor_free(weight);
-        tensor_free(shard0);
-        tensor_free(shard1);
-        return false;
-    }
-    if (shard1->shape[0] != 2 || shard1->shape[1] != 2) {
-        tensor_free(weight);
-        tensor_free(shard0);
-        tensor_free(shard1);
-        return false;
-    }
-
-    tensor_ensure_executed(shard0);
-    tensor_ensure_executed(shard1);
-    const float* s0 = (const float*)tensor_data_ptr(shard0);
-    const float* s1 = (const float*)tensor_data_ptr(shard1);
-
-    bool ok = float_eq(s0[0], 1) && float_eq(s0[1], 2) && float_eq(s0[2], 3) &&
-              float_eq(s0[3], 4) && float_eq(s1[0], 5) && float_eq(s1[1], 6) &&
-              float_eq(s1[2], 7) && float_eq(s1[3], 8);
-
-    tensor_free(weight);
-    tensor_free(shard0);
-    tensor_free(shard1);
-    return ok;
+    return shards_match(4, 2, 0, (float[]){1, 2, 3, 4}, (float[]){5, 6, 7, 8});
 }
 
 static bool test_weight_shard_dim1(void) {
-    float w_data[] = {1, 2, 3, 4, 5, 6, 7, 8};
-    Tensor* weight = make_tensor_2d(w_data, 2, 4);
-    if (!weight)
-        return false;
-
-    Tensor* shard0 = cml_tp_shard_weight(weight, 1, 2, 0);
-    Tensor* shard1 = cml_tp_shard_weight(weight, 1, 2, 1);
-    if (!shard0 || !shard1) {
-        tensor_free(weight);
-        if (shard0)
-            tensor_free(shard0);
-        if (shard1)
-            tensor_free(shard1);
-        return false;
-    }
-
-    if (shard0->shape[0] != 2 || shard0->shape[1] != 2) {
-        tensor_free(weight);
-        tensor_free(shard0);
-        tensor_free(shard1);
-        return false;
-    }
-    if (shard1->shape[0] != 2 || shard1->shape[1] != 2) {
-        tensor_free(weight);
-        tensor_free(shard0);
-        tensor_free(shard1);
-        return false;
-    }
-
-    tensor_ensure_executed(shard0);
-    tensor_ensure_executed(shard1);
-    const float* s0 = (const float*)tensor_data_ptr(shard0);
-    const float* s1 = (const float*)tensor_data_ptr(shard1);
-
-    bool ok = float_eq(s0[0], 1) && float_eq(s0[1], 2) && float_eq(s0[2], 5) &&
-              float_eq(s0[3], 6) && float_eq(s1[0], 3) && float_eq(s1[1], 4) &&
-              float_eq(s1[2], 7) && float_eq(s1[3], 8);
-
-    tensor_free(weight);
-    tensor_free(shard0);
-    tensor_free(shard1);
-    return ok;
+    return shards_match(2, 4, 1, (float[]){1, 2, 5, 6}, (float[]){3, 4, 7, 8});
 }
 
-static bool test_column_parallel_forward(void) {
-    float w_data[] = {1, 0, 0, 1, 2, 0, 0, 2};
-    float x_data[] = {3, 4};
+/**
+ * Whether a [4, 2] weight split over two ranks maps [batch, 2] inputs to the [batch, 2] outputs.
+ * @param w (const float*)
+ * @param b (const float*) - 4 biases, or NULL
+ * @param x (const float*)
+ * @param batch (int)
+ * @param want0 (const float*) - rank 0 output
+ * @param want1 (const float*) - rank 1 output
+ * @return (bool)
+ */
+static bool column_parallel_matches(const float* w, const float* b, const float* x, int batch,
+                                    const float* want0, const float* want1) {
+    Tensor* weight = f32_mat(w, 4, 2);
+    Tensor* bias   = b ? f32_vec(b, 4) : NULL;
+    Tensor* input  = f32_mat(x, batch, 2);
+    bool ok        = weight && input && (bias || !b);
 
-    Tensor* weight = make_tensor_2d(w_data, 4, 2);
-    Tensor* input  = make_tensor_2d(x_data, 1, 2);
-    if (!weight || !input)
-        return false;
-
-    CMLColumnParallelLinear* cp0 = cml_column_parallel_create(weight, NULL, 2, 0);
-    CMLColumnParallelLinear* cp1 = cml_column_parallel_create(weight, NULL, 2, 1);
-    if (!cp0 || !cp1) {
-        tensor_free(weight);
-        tensor_free(input);
-        if (cp0)
-            cml_column_parallel_free(cp0);
-        if (cp1)
-            cml_column_parallel_free(cp1);
-        return false;
-    }
-
-    if (cp0->weight->shape[0] != 2 || cp0->weight->shape[1] != 2) {
-        tensor_free(weight);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        return false;
-    }
-
-    Tensor* out0 = cml_column_parallel_forward(cp0, input);
-    Tensor* out1 = cml_column_parallel_forward(cp1, input);
-    if (!out0 || !out1) {
-        tensor_free(weight);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        if (out0)
-            tensor_free(out0);
-        if (out1)
-            tensor_free(out1);
-        return false;
-    }
-
-    if (out0->shape[0] != 1 || out0->shape[1] != 2 || out1->shape[0] != 1 || out1->shape[1] != 2) {
-        tensor_free(weight);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        tensor_free(out0);
-        tensor_free(out1);
-        return false;
-    }
-
-    tensor_ensure_executed(out0);
-    tensor_ensure_executed(out1);
-    const float* r0 = (const float*)tensor_data_ptr(out0);
-    const float* r1 = (const float*)tensor_data_ptr(out1);
-
-    bool ok = float_eq(r0[0], 3.0f) && float_eq(r0[1], 4.0f) && float_eq(r1[0], 6.0f) &&
-              float_eq(r1[1], 8.0f);
-
-    tensor_free(weight);
-    tensor_free(input);
-    cml_column_parallel_free(cp0);
-    cml_column_parallel_free(cp1);
-    tensor_free(out0);
-    tensor_free(out1);
-    return ok;
-}
-
-static bool test_row_parallel_forward_allreduce(void) {
-    float w_data[] = {1, 2, 3, 4, 5, 6, 7, 8};
-    float x_data[] = {1, 1, 1, 1};
-
-    Tensor* weight = make_tensor_2d(w_data, 2, 4);
-    Tensor* input  = make_tensor_2d(x_data, 1, 4);
-    if (!weight || !input)
-        return false;
-
-    CMLRowParallelLinear* rp0 = cml_row_parallel_create(weight, NULL, 2, 0);
-    CMLRowParallelLinear* rp1 = cml_row_parallel_create(weight, NULL, 2, 1);
-    if (!rp0 || !rp1) {
-        tensor_free(weight);
-        tensor_free(input);
-        if (rp0)
-            cml_row_parallel_free(rp0);
-        if (rp1)
-            cml_row_parallel_free(rp1);
-        return false;
-    }
-
-    float x0_data[] = {1, 1};
-    float x1_data[] = {1, 1};
-    Tensor* in0     = make_tensor_2d(x0_data, 1, 2);
-    Tensor* in1     = make_tensor_2d(x1_data, 1, 2);
-    if (!in0 || !in1) {
-        tensor_free(weight);
-        tensor_free(input);
-        cml_row_parallel_free(rp0);
-        cml_row_parallel_free(rp1);
-        if (in0)
-            tensor_free(in0);
-        if (in1)
-            tensor_free(in1);
-        return false;
-    }
-
-    Tensor* out0 = cml_row_parallel_forward(rp0, in0);
-    Tensor* out1 = cml_row_parallel_forward(rp1, in1);
-    if (!out0 || !out1) {
-        tensor_free(weight);
-        tensor_free(input);
-        tensor_free(in0);
-        tensor_free(in1);
-        cml_row_parallel_free(rp0);
-        cml_row_parallel_free(rp1);
-        if (out0)
-            tensor_free(out0);
-        if (out1)
-            tensor_free(out1);
-        return false;
-    }
-
-    tensor_ensure_executed(out0);
-    tensor_ensure_executed(out1);
-    const float* p0 = (const float*)tensor_data_ptr(out0);
-    const float* p1 = (const float*)tensor_data_ptr(out1);
-
-    bool partial_ok = float_eq(p0[0], 3.0f) && float_eq(p0[1], 11.0f) && float_eq(p1[0], 7.0f) &&
-                      float_eq(p1[1], 15.0f);
-    if (!partial_ok) {
-        printf("\n    Partial mismatch: rank0=[%.1f,%.1f] rank1=[%.1f,%.1f]\n", p0[0], p0[1], p1[0],
-               p1[1]);
-    }
-
-    Tensor* partials[] = {out0, out1};
-    Tensor* reduced    = cml_tp_all_reduce_sum(partials, 2);
-    if (!reduced) {
-        tensor_free(weight);
-        tensor_free(input);
-        tensor_free(in0);
-        tensor_free(in1);
-        cml_row_parallel_free(rp0);
-        cml_row_parallel_free(rp1);
-        tensor_free(out0);
-        tensor_free(out1);
-        return false;
-    }
-
-    tensor_ensure_executed(reduced);
-    const float* rdata = (const float*)tensor_data_ptr(reduced);
-    bool reduce_ok     = float_eq(rdata[0], 10.0f) && float_eq(rdata[1], 26.0f);
-    if (!reduce_ok) {
-        printf("\n    Reduced mismatch: [%.1f, %.1f] expected [10.0, 26.0]\n", rdata[0], rdata[1]);
-    }
-
-    tensor_free(weight);
-    tensor_free(input);
-    tensor_free(in0);
-    tensor_free(in1);
-    cml_row_parallel_free(rp0);
-    cml_row_parallel_free(rp1);
-    tensor_free(out0);
-    tensor_free(out1);
-    tensor_free(reduced);
-    return partial_ok && reduce_ok;
-}
-
-static bool test_full_tp_simulation(void) {
-    float w1_data[] = {1, 0, 0, 1, 1, 1, 2, -1};
-
-    float w2_data[] = {1, 0, 1, 0, 0, 1, 0, 1};
-
-    float x_data[] = {2, 3};
-
-    Tensor* W1    = make_tensor_2d(w1_data, 4, 2);
-    Tensor* W2    = make_tensor_2d(w2_data, 2, 4);
-    Tensor* input = make_tensor_2d(x_data, 1, 2);
-    if (!W1 || !W2 || !input) {
-        if (W1)
-            tensor_free(W1);
-        if (W2)
-            tensor_free(W2);
-        if (input)
-            tensor_free(input);
-        return false;
-    }
-
-    float ref_hidden[4];
-    tensor_ensure_executed(W1);
-    tensor_ensure_executed(input);
-    ref_matmul_transposed(x_data, 1, 2, w1_data, 4, ref_hidden);
-
-    float ref_output[2];
-    ref_matmul_transposed(ref_hidden, 1, 4, w2_data, 2, ref_output);
-
-    CMLColumnParallelLinear* cp0 = cml_column_parallel_create(W1, NULL, 2, 0);
-    CMLColumnParallelLinear* cp1 = cml_column_parallel_create(W1, NULL, 2, 1);
-    if (!cp0 || !cp1) {
-        tensor_free(W1);
-        tensor_free(W2);
-        tensor_free(input);
-        if (cp0)
-            cml_column_parallel_free(cp0);
-        if (cp1)
-            cml_column_parallel_free(cp1);
-        return false;
-    }
-
-    Tensor* h0 = cml_column_parallel_forward(cp0, input);
-    Tensor* h1 = cml_column_parallel_forward(cp1, input);
-    if (!h0 || !h1) {
-        tensor_free(W1);
-        tensor_free(W2);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        if (h0)
-            tensor_free(h0);
-        if (h1)
-            tensor_free(h1);
-        return false;
-    }
-
-    CMLRowParallelLinear* rp0 = cml_row_parallel_create(W2, NULL, 2, 0);
-    CMLRowParallelLinear* rp1 = cml_row_parallel_create(W2, NULL, 2, 1);
-    if (!rp0 || !rp1) {
-        tensor_free(W1);
-        tensor_free(W2);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        tensor_free(h0);
-        tensor_free(h1);
-        if (rp0)
-            cml_row_parallel_free(rp0);
-        if (rp1)
-            cml_row_parallel_free(rp1);
-        return false;
-    }
-
-    Tensor* o0 = cml_row_parallel_forward(rp0, h0);
-    Tensor* o1 = cml_row_parallel_forward(rp1, h1);
-    if (!o0 || !o1) {
-        tensor_free(W1);
-        tensor_free(W2);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        tensor_free(h0);
-        tensor_free(h1);
-        cml_row_parallel_free(rp0);
-        cml_row_parallel_free(rp1);
-        if (o0)
-            tensor_free(o0);
-        if (o1)
-            tensor_free(o1);
-        return false;
-    }
-
-    Tensor* partials[]   = {o0, o1};
-    Tensor* final_output = cml_tp_all_reduce_sum(partials, 2);
-    if (!final_output) {
-        tensor_free(W1);
-        tensor_free(W2);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        tensor_free(h0);
-        tensor_free(h1);
-        cml_row_parallel_free(rp0);
-        cml_row_parallel_free(rp1);
-        tensor_free(o0);
-        tensor_free(o1);
-        return false;
-    }
-
-    tensor_ensure_executed(final_output);
-    const float* fdata = (const float*)tensor_data_ptr(final_output);
-
-    bool ok = float_eq(fdata[0], ref_output[0]) && float_eq(fdata[1], ref_output[1]);
-    if (!ok) {
-        printf("\n    Full TP mismatch: got [%.2f, %.2f] expected [%.2f, %.2f]\n", fdata[0],
-               fdata[1], ref_output[0], ref_output[1]);
-    }
-
-    tensor_free(W1);
-    tensor_free(W2);
-    tensor_free(input);
-    cml_column_parallel_free(cp0);
-    cml_column_parallel_free(cp1);
-    tensor_free(h0);
-    tensor_free(h1);
-    cml_row_parallel_free(rp0);
-    cml_row_parallel_free(rp1);
-    tensor_free(o0);
-    tensor_free(o1);
-    tensor_free(final_output);
-    return ok;
-}
-
-static bool test_column_parallel_with_bias(void) {
-    float w_data[] = {1, 0, 0, 1, 2, 0, 0, 2};
-    float b_data[] = {10, 20, 30, 40};
-    float x_data[] = {1, 1};
-
-    Tensor* weight = make_tensor_2d(w_data, 4, 2);
-    Tensor* bias   = make_tensor_1d(b_data, 4);
-    Tensor* input  = make_tensor_2d(x_data, 1, 2);
-    if (!weight || !bias || !input) {
-        if (weight)
-            tensor_free(weight);
-        if (bias)
-            tensor_free(bias);
-        if (input)
-            tensor_free(input);
-        return false;
-    }
-
-    CMLColumnParallelLinear* cp0 = cml_column_parallel_create(weight, bias, 2, 0);
-    CMLColumnParallelLinear* cp1 = cml_column_parallel_create(weight, bias, 2, 1);
-    if (!cp0 || !cp1) {
-        tensor_free(weight);
-        tensor_free(bias);
-        tensor_free(input);
-        if (cp0)
-            cml_column_parallel_free(cp0);
-        if (cp1)
-            cml_column_parallel_free(cp1);
-        return false;
-    }
-
-    Tensor* out0 = cml_column_parallel_forward(cp0, input);
-    Tensor* out1 = cml_column_parallel_forward(cp1, input);
-    if (!out0 || !out1) {
-        tensor_free(weight);
-        tensor_free(bias);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        if (out0)
-            tensor_free(out0);
-        if (out1)
-            tensor_free(out1);
-        return false;
-    }
-
-    tensor_ensure_executed(out0);
-    tensor_ensure_executed(out1);
-    const float* r0 = (const float*)tensor_data_ptr(out0);
-    const float* r1 = (const float*)tensor_data_ptr(out1);
-
-    bool ok = float_eq(r0[0], 11.0f) && float_eq(r0[1], 21.0f) && float_eq(r1[0], 32.0f) &&
-              float_eq(r1[1], 42.0f);
+    CMLColumnParallelLinear* cp0 = ok ? cml_column_parallel_create(weight, bias, 2, 0) : NULL;
+    CMLColumnParallelLinear* cp1 = ok ? cml_column_parallel_create(weight, bias, 2, 1) : NULL;
+    ok           = cp0 && cp1 && cp0->weight->shape[0] == 2 && cp0->weight->shape[1] == 2;
+    Tensor* out0 = ok ? cml_column_parallel_forward(cp0, input) : NULL;
+    Tensor* out1 = ok ? cml_column_parallel_forward(cp1, input) : NULL;
+    ok           = out0 && out1 && out0->shape[0] == batch && out0->shape[1] == 2 &&
+         out1->shape[0] == batch && out1->shape[1] == 2 &&
+         tensor_matches(out0, want0, 2 * batch, EPSILON) &&
+         tensor_matches(out1, want1, 2 * batch, EPSILON);
 
     tensor_free(weight);
     tensor_free(bias);
@@ -503,21 +104,108 @@ static bool test_column_parallel_with_bias(void) {
     return ok;
 }
 
+static bool test_column_parallel_forward(void) {
+    float w[] = {1, 0, 0, 1, 2, 0, 0, 2};
+    return column_parallel_matches(w, NULL, (float[]){3, 4}, 1, (float[]){3, 4}, (float[]){6, 8});
+}
+
+/**
+ * Whether a [2, 4] weight split over two ranks gives the partial outputs and their sum.
+ * @param weight (Tensor*)
+ * @param in0 (Tensor*) - rank 0 input, [1, 2]
+ * @param in1 (Tensor*) - rank 1 input, [1, 2]
+ * @param want0 (const float*) - rank 0 partial output, or NULL to check only the sum
+ * @param want1 (const float*) - rank 1 partial output
+ * @param want (const float*) - reduced output
+ * @return (bool)
+ */
+static bool row_parallel_matches(Tensor* weight, Tensor* in0, Tensor* in1, const float* want0,
+                                 const float* want1, const float* want) {
+    CMLRowParallelLinear* rp0 = cml_row_parallel_create(weight, NULL, 2, 0);
+    CMLRowParallelLinear* rp1 = cml_row_parallel_create(weight, NULL, 2, 1);
+    bool ok                   = rp0 && rp1 && in0 && in1;
+    Tensor* partials[2]       = {NULL, NULL};
+    if (ok) {
+        partials[0] = cml_row_parallel_forward(rp0, in0);
+        partials[1] = cml_row_parallel_forward(rp1, in1);
+        ok          = partials[0] && partials[1];
+    }
+    if (ok && want0)
+        ok = tensor_matches(partials[0], want0, 2, EPSILON) &&
+             tensor_matches(partials[1], want1, 2, EPSILON);
+    Tensor* reduced = partials[0] && partials[1] ? cml_tp_all_reduce_sum(partials, 2) : NULL;
+    ok              = ok && tensor_matches(reduced, want, 2, EPSILON);
+
+    cml_row_parallel_free(rp0);
+    cml_row_parallel_free(rp1);
+    tensor_free(partials[0]);
+    tensor_free(partials[1]);
+    tensor_free(reduced);
+    return ok;
+}
+
+static bool test_row_parallel_forward_allreduce(void) {
+    float w_data[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    float x_data[] = {1, 1};
+    Tensor* weight = f32_mat(w_data, 2, 4);
+    Tensor* in0    = f32_mat(x_data, 1, 2);
+    Tensor* in1    = f32_mat(x_data, 1, 2);
+    bool ok = weight && row_parallel_matches(weight, in0, in1, (float[]){3, 11}, (float[]){7, 15},
+                                             (float[]){10, 26});
+    tensor_free(weight);
+    tensor_free(in0);
+    tensor_free(in1);
+    return ok;
+}
+
+static bool test_full_tp_simulation(void) {
+    float w1_data[] = {1, 0, 0, 1, 1, 1, 2, -1};
+    float w2_data[] = {1, 0, 1, 0, 0, 1, 0, 1};
+    float x_data[]  = {2, 3};
+
+    float ref_hidden[4], ref_output[2];
+    ref_matmul_transposed(x_data, 1, 2, w1_data, 4, ref_hidden);
+    ref_matmul_transposed(ref_hidden, 1, 4, w2_data, 2, ref_output);
+
+    Tensor* W1    = f32_mat(w1_data, 4, 2);
+    Tensor* W2    = f32_mat(w2_data, 2, 4);
+    Tensor* input = f32_mat(x_data, 1, 2);
+    bool ok       = W1 && W2 && input;
+
+    CMLColumnParallelLinear* cp0 = ok ? cml_column_parallel_create(W1, NULL, 2, 0) : NULL;
+    CMLColumnParallelLinear* cp1 = ok ? cml_column_parallel_create(W1, NULL, 2, 1) : NULL;
+    Tensor* h0                   = cp0 && cp1 ? cml_column_parallel_forward(cp0, input) : NULL;
+    Tensor* h1                   = cp0 && cp1 ? cml_column_parallel_forward(cp1, input) : NULL;
+    ok = h0 && h1 && row_parallel_matches(W2, h0, h1, NULL, NULL, ref_output);
+
+    tensor_free(W1);
+    tensor_free(W2);
+    tensor_free(input);
+    cml_column_parallel_free(cp0);
+    cml_column_parallel_free(cp1);
+    tensor_free(h0);
+    tensor_free(h1);
+    return ok;
+}
+
+static bool test_column_parallel_with_bias(void) {
+    float w[] = {1, 0, 0, 1, 2, 0, 0, 2};
+    float b[] = {10, 20, 30, 40};
+    return column_parallel_matches(w, b, (float[]){1, 1}, 1, (float[]){11, 21}, (float[]){32, 42});
+}
+
 static bool test_all_reduce_sum(void) {
     float a_data[] = {1, 2, 3, 4, 5, 6};
     float b_data[] = {10, 20, 30, 40, 50, 60};
     float c_data[] = {100, 200, 300, 400, 500, 600};
 
-    Tensor* a = make_tensor_2d(a_data, 2, 3);
-    Tensor* b = make_tensor_2d(b_data, 2, 3);
-    Tensor* c = make_tensor_2d(c_data, 2, 3);
+    Tensor* a = f32_mat(a_data, 2, 3);
+    Tensor* b = f32_mat(b_data, 2, 3);
+    Tensor* c = f32_mat(c_data, 2, 3);
     if (!a || !b || !c) {
-        if (a)
-            tensor_free(a);
-        if (b)
-            tensor_free(b);
-        if (c)
-            tensor_free(c);
+        tensor_free(a);
+        tensor_free(b);
+        tensor_free(c);
         return false;
     }
 
@@ -530,13 +218,7 @@ static bool test_all_reduce_sum(void) {
         return false;
     }
 
-    tensor_ensure_executed(result);
-    const float* rdata = (const float*)tensor_data_ptr(result);
-
-    bool ok = float_eq(rdata[0], 111.0f) && float_eq(rdata[1], 222.0f) &&
-              float_eq(rdata[2], 333.0f) && float_eq(rdata[3], 444.0f) &&
-              float_eq(rdata[4], 555.0f) && float_eq(rdata[5], 666.0f);
-
+    bool ok = tensor_matches(result, (float[]){111, 222, 333, 444, 555, 666}, 6, EPSILON);
     tensor_free(a);
     tensor_free(b);
     tensor_free(c);
@@ -545,72 +227,10 @@ static bool test_all_reduce_sum(void) {
 }
 
 static bool test_column_parallel_batch(void) {
-    float w_data[] = {1, 0, 0, 1, 1, 1, -1, 1};
-    float x_data[] = {1, 0, 0, 1, 2, 3};
-
-    Tensor* weight = make_tensor_2d(w_data, 4, 2);
-    Tensor* input  = make_tensor_2d(x_data, 3, 2);
-    if (!weight || !input) {
-        if (weight)
-            tensor_free(weight);
-        if (input)
-            tensor_free(input);
-        return false;
-    }
-
-    CMLColumnParallelLinear* cp0 = cml_column_parallel_create(weight, NULL, 2, 0);
-    CMLColumnParallelLinear* cp1 = cml_column_parallel_create(weight, NULL, 2, 1);
-    if (!cp0 || !cp1) {
-        tensor_free(weight);
-        tensor_free(input);
-        if (cp0)
-            cml_column_parallel_free(cp0);
-        if (cp1)
-            cml_column_parallel_free(cp1);
-        return false;
-    }
-
-    Tensor* out0 = cml_column_parallel_forward(cp0, input);
-    Tensor* out1 = cml_column_parallel_forward(cp1, input);
-    if (!out0 || !out1) {
-        tensor_free(weight);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        if (out0)
-            tensor_free(out0);
-        if (out1)
-            tensor_free(out1);
-        return false;
-    }
-
-    if (out0->shape[0] != 3 || out0->shape[1] != 2 || out1->shape[0] != 3 || out1->shape[1] != 2) {
-        tensor_free(weight);
-        tensor_free(input);
-        cml_column_parallel_free(cp0);
-        cml_column_parallel_free(cp1);
-        tensor_free(out0);
-        tensor_free(out1);
-        return false;
-    }
-
-    tensor_ensure_executed(out0);
-    tensor_ensure_executed(out1);
-    const float* r0 = (const float*)tensor_data_ptr(out0);
-    const float* r1 = (const float*)tensor_data_ptr(out1);
-
-    bool ok = float_eq(r0[0], 1.0f) && float_eq(r0[1], 0.0f) && float_eq(r1[0], 1.0f) &&
-              float_eq(r1[1], -1.0f) && float_eq(r0[2], 0.0f) && float_eq(r0[3], 1.0f) &&
-              float_eq(r1[2], 1.0f) && float_eq(r1[3], 1.0f) && float_eq(r0[4], 2.0f) &&
-              float_eq(r0[5], 3.0f) && float_eq(r1[4], 5.0f) && float_eq(r1[5], 1.0f);
-
-    tensor_free(weight);
-    tensor_free(input);
-    cml_column_parallel_free(cp0);
-    cml_column_parallel_free(cp1);
-    tensor_free(out0);
-    tensor_free(out1);
-    return ok;
+    float w[] = {1, 0, 0, 1, 1, 1, -1, 1};
+    float x[] = {1, 0, 0, 1, 2, 3};
+    return column_parallel_matches(w, NULL, x, 3, (float[]){1, 0, 0, 1, 2, 3},
+                                   (float[]){1, -1, 1, 1, 5, 1});
 }
 
 int main(void) {

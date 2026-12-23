@@ -5,17 +5,6 @@
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
-static int check(const char* name, int ok) {
-    tests_run++;
-    if (ok) {
-        tests_passed++;
-        printf("  PASS: %s\n", name);
-    } else {
-        printf("  FAIL: %s\n", name);
-    }
-    return ok;
-}
-
 /**
  * Every backend value resolves to NULL or to ops with a name and the mandatory entry points.
  * @return (int)
@@ -84,16 +73,16 @@ int main(void) {
     printf("=== HCQ backend registry ===\n");
     int ok = 1;
 
-    check("registry_complete", test_registry_complete());
+    CHECK("registry_complete", test_registry_complete());
 
     exercise_backend(CML_HCQ_CPU, &ok);
-    check("cpu_roundtrip", ok);
+    CHECK("cpu_roundtrip", ok);
 
     int rocm_ok = 1, webgpu_ok = 1;
     exercise_backend(CML_HCQ_ROCM, &rocm_ok);
     exercise_backend(CML_HCQ_WEBGPU, &webgpu_ok);
-    check("rocm_contract", rocm_ok);
-    check("webgpu_contract", webgpu_ok);
+    CHECK("rocm_contract", rocm_ok);
+    CHECK("webgpu_contract", webgpu_ok);
 
     return TEST_SUMMARY();
 }

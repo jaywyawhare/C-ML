@@ -5,55 +5,42 @@
 #include "cml.h"
 #include "autograd/autograd.h"
 #include "nn/layers/layernorm.h"
+#include "test_harness.h"
 
 #define ROWS 2
 #define D 5
 
-static TensorConfig CFG = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static float X0[ROWS * D]  = {0.3f, -0.2f, 0.5f, 0.1f, -0.4f, 0.2f, 0.6f, -0.1f, 0.0f, 0.4f};
 static float TGT[ROWS * D] = {0.1f, 0.2f, -0.3f, 0.0f, 0.15f, -0.2f, 0.1f, 0.3f, -0.1f, 0.05f};
 
-static float loss_value(LayerNorm* ln) {
-    int xs[] = {ROWS, D}, ts[] = {ROWS, D};
-    Tensor* x    = cml_tensor(X0, xs, 2, &CFG);
-    Tensor* y    = cml_tensor(TGT, ts, 2, &CFG);
-    Tensor* out  = module_forward((Module*)ln, x);
-    Tensor* loss = cml_nn_mse_loss(out, y);
-    float v      = tensor_get_float(loss, 0);
+/**
+ * MSE(ln(X0), TGT); with gx set, backpropagates and copies the input and weight gradients.
+ * @param ln (LayerNorm*)
+ * @param gx (float*) - may be NULL
+ * @param gw (float*)
+ * @return (float) loss, or 0 with gx set
+ */
+static float loss_value(LayerNorm* ln, float* gx, float* gw) {
+    int s[]          = {ROWS, D};
+    Tensor* x        = cml_tensor(X0, s, 2, &cpu_f32);
+    x->requires_grad = gx != NULL;
+    Tensor* y        = cml_tensor(TGT, s, 2, &cpu_f32);
+    Tensor* out      = module_forward((Module*)ln, x);
+    Tensor* loss     = cml_nn_mse_loss(out, y);
+    float v          = 0.0f;
+    if (gx) {
+        cml_backward(loss, NULL, false, false);
+        copy_grad(gx, x, ROWS * D);
+        copy_grad(gw, ln->weight->tensor, D);
+    } else {
+        v = tensor_get_float(loss, 0);
+    }
     tensor_free(loss);
     tensor_free(out);
     tensor_free(y);
     tensor_free(x);
     cml_reset_ir_context();
     return v;
-}
-
-/**
- * Central-difference numerical gradient over the buffer `buf` (n elements).
- * @param ln (LayerNorm*)
- * @param buf (float*)
- * @param n (int)
- * @param analytic (const float*)
- * @return (float)
- */
-static float max_grad_diff(LayerNorm* ln, float* buf, int n, const float* analytic) {
-    const float eps = 1e-3f;
-    float maxdiff   = 0.0f;
-    for (int i = 0; i < n; i++) {
-        float orig = buf[i];
-        buf[i]     = orig + eps;
-        float lp   = loss_value(ln);
-        buf[i]     = orig - eps;
-        float lm   = loss_value(ln);
-        buf[i]     = orig;
-        float num  = (lp - lm) / (2.0f * eps);
-        float d    = fabsf(num - analytic[i]);
-        if (d > maxdiff)
-            maxdiff = d;
-    }
-    return maxdiff;
 }
 
 static int check(void) {
@@ -65,31 +52,11 @@ static int check(void) {
         gb[j] = 0.05f * (float)(j - 2);
     }
 
-    float analytic_x[ROWS * D], analytic_w[D];
+    float analytic_x[ROWS * D], analytic_w[D], dx, dw;
     tensor_zero_grad(ln->weight->tensor);
-    {
-        int xs[] = {ROWS, D}, ts[] = {ROWS, D};
-        Tensor* x        = cml_tensor(X0, xs, 2, &CFG);
-        x->requires_grad = true;
-        Tensor* y        = cml_tensor(TGT, ts, 2, &CFG);
-        Tensor* out      = module_forward((Module*)ln, x);
-        Tensor* loss     = cml_nn_mse_loss(out, y);
-        cml_backward(loss, NULL, false, false);
-        const float* gx  = (const float*)tensor_data_ptr(x->grad);
-        const float* gw2 = (const float*)tensor_data_ptr(ln->weight->tensor->grad);
-        for (int i = 0; i < ROWS * D; i++)
-            analytic_x[i] = gx ? gx[i] : 0.0f;
-        for (int j = 0; j < D; j++)
-            analytic_w[j] = gw2 ? gw2[j] : 0.0f;
-        tensor_free(loss);
-        tensor_free(out);
-        tensor_free(y);
-        tensor_free(x);
-    }
-    cml_reset_ir_context();
-
-    float dx = max_grad_diff(ln, X0, ROWS * D, analytic_x);
-    float dw = max_grad_diff(ln, (float*)ln->weight->tensor->data, D, analytic_w);
+    loss_value(ln, analytic_x, analytic_w);
+    MAX_GRAD_DIFF(dx, X0, analytic_x, ROWS * D, 1e-3f, loss_value(ln, NULL, NULL));
+    MAX_GRAD_DIFF(dw, gw, analytic_w, D, 1e-3f, loss_value(ln, NULL, NULL));
     module_free((Module*)ln);
     int pass = (dx < 1e-2f) && (dw < 1e-2f);
     printf("  input grad maxdiff=%.3e  weight grad maxdiff=%.3e  %s\n", (double)dx, (double)dw,

@@ -9,9 +9,6 @@
 
 #define NELT 4
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Backpropagate sum(x + n*w) through n intermediates and check w's gradient.
  * @param n (int)
@@ -23,8 +20,8 @@ static int chain_backward(int n, bool free_intermediates, double* free_us) {
     cml_reset_ir_context();
     float xd[NELT] = {1, 2, 3, 4}, wd[NELT] = {0.5f, 0.5f, 0.5f, 0.5f};
     int sh[1] = {NELT};
-    Tensor* x = tensor_from_data(xd, sh, 1, &cfg);
-    Tensor* w = tensor_from_data(wd, sh, 1, &cfg);
+    Tensor* x = tensor_from_data(xd, sh, 1, &cpu_f32);
+    Tensor* w = tensor_from_data(wd, sh, 1, &cpu_f32);
     REQUIRE(x && w);
     w->requires_grad = true;
     Tensor** hs      = malloc((size_t)n * sizeof(Tensor*));

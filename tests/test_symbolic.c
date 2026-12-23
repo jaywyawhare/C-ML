@@ -500,16 +500,27 @@ static void test_shape_broadcast_concrete(void) {
     PASS();
 }
 
+/**
+ * Two-dim shape [n, k].
+ * @param n (SymExpr*)
+ * @param k (int)
+ * @return (SymShape*)
+ */
+static SymShape* shape_n_by(SymExpr* n, int k) {
+    SymShape* s  = (SymShape*)calloc(1, sizeof(SymShape));
+    s->ndim      = 2;
+    s->ref_count = 1;
+    s->dims      = (SymDim*)calloc(2, sizeof(SymDim));
+    s->dims[0]   = sym_dim_symbolic(n);
+    s->dims[1]   = sym_dim_concrete(k);
+    return s;
+}
+
 static void test_shape_broadcast_symbolic(void) {
     TEST(shape_broadcast_symbolic);
     SymExpr* n = sym_var("N", 1, 64);
 
-    SymShape* a  = (SymShape*)calloc(1, sizeof(SymShape));
-    a->ndim      = 2;
-    a->ref_count = 1;
-    a->dims      = (SymDim*)calloc(2, sizeof(SymDim));
-    a->dims[0]   = sym_dim_symbolic(n);
-    a->dims[1]   = sym_dim_concrete(1);
+    SymShape* a = shape_n_by(n, 1);
 
     int b_dims[] = {1, 5};
     SymShape* b  = sym_shape_from_concrete(b_dims, 2);
@@ -532,12 +543,7 @@ static void test_shape_eval(void) {
     TEST(shape_eval);
     SymExpr* n = sym_var("N", 1, 64);
 
-    SymShape* s  = (SymShape*)calloc(1, sizeof(SymShape));
-    s->ndim      = 2;
-    s->ref_count = 1;
-    s->dims      = (SymDim*)calloc(2, sizeof(SymDim));
-    s->dims[0]   = sym_dim_symbolic(n);
-    s->dims[1]   = sym_dim_concrete(10);
+    SymShape* s = shape_n_by(n, 10);
 
     const char* names[] = {"N"};
     int64_t vals[]      = {32};
@@ -556,12 +562,7 @@ static void test_shape_to_string(void) {
     TEST(shape_to_string);
     SymExpr* n = sym_var("N", 1, 64);
 
-    SymShape* s  = (SymShape*)calloc(1, sizeof(SymShape));
-    s->ndim      = 2;
-    s->ref_count = 1;
-    s->dims      = (SymDim*)calloc(2, sizeof(SymDim));
-    s->dims[0]   = sym_dim_symbolic(n);
-    s->dims[1]   = sym_dim_concrete(10);
+    SymShape* s = shape_n_by(n, 10);
 
     char buf[256];
     sym_shape_to_string(s, buf, sizeof(buf));

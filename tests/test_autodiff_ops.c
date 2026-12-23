@@ -9,9 +9,6 @@
 #include "ops/ir/internal.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 typedef Tensor* (*OpFn)(Tensor*);
 static int g_rows = 1, g_cols = 6;
 static float g_lo = 0.35f, g_hi = 0.95f;
@@ -25,7 +22,7 @@ static float g_lo = 0.35f, g_hi = 0.95f;
 static Tensor* make_test_input(const float* xs, int n) {
     int sh2[2] = {g_rows, g_cols};
     int sh1[1] = {g_cols};
-    Tensor* x  = (g_rows > 1) ? tensor_zeros(sh2, 2, &cfg) : tensor_zeros(sh1, 1, &cfg);
+    Tensor* x  = (g_rows > 1) ? tensor_zeros(sh2, 2, &cpu_f32) : tensor_zeros(sh1, 1, &cpu_f32);
     if (!x)
         return NULL;
     if ((int)x->numel != n) {
@@ -100,20 +97,12 @@ static int grad_matches(OpFn op) {
 
     const float eps = 1e-3f;
     for (int i = 0; i < n; i++) {
-        float saved = xs[i];
-        xs[i]       = saved + eps;
-        float fp    = forward_sum(op, xs, n);
-        xs[i]       = saved - eps;
-        float fm    = forward_sum(op, xs, n);
-        xs[i]       = saved;
-        if (isnan(fp) || isnan(fm))
+        float num;
+        CENTRAL_DIFF(num, xs[i], eps, forward_sum(op, xs, n));
+        if (isnan(num))
             return 0;
-        float num = (fp - fm) / (2.0f * eps);
-        float den = fmaxf(1.0f, fmaxf(fabsf(num), fabsf(ana[i])));
-        if (fabsf(num - ana[i]) / den > 0.02f) {
-            printf("    MISMATCH i=%d num=%.4f ana=%.4f\n", i, num, ana[i]);
+        if (!grad_close(i, num, ana[i], 0.02f))
             return 0;
-        }
     }
     return 1;
 }
@@ -239,7 +228,7 @@ MATRIX(slice_offset_step, w_slice_offset_step)
 static int zero_grad_op(OpFn op) {
     cml_reset_ir_context();
     int sh[1] = {6};
-    Tensor* x = tensor_rand(sh, 1, &cfg);
+    Tensor* x = tensor_rand(sh, 1, &cpu_f32);
     if (!x)
         return 0;
     x->requires_grad = true;
@@ -272,7 +261,7 @@ static int test_sign_zero_grad(void) { return zero_grad_op(uop_sign); }
 static int test_reduce_multi_axis(void) {
     cml_reset_ir_context();
     int sh[3] = {2, 2, 2};
-    Tensor* a = tensor_zeros(sh, 3, &cfg);
+    Tensor* a = tensor_zeros(sh, 3, &cpu_f32);
     if (!a)
         return 0;
     float v[8];
@@ -300,7 +289,7 @@ static int test_reduce_multi_axis(void) {
 static int test_topk_values_and_indices(void) {
     cml_reset_ir_context();
     int sh[2] = {2, 3};
-    Tensor* a = tensor_zeros(sh, 2, &cfg);
+    Tensor* a = tensor_zeros(sh, 2, &cpu_f32);
     if (!a)
         return 0;
     float v[6] = {3, 1, 2, 9, 7, 8};
@@ -330,7 +319,7 @@ static int test_topk_values_and_indices(void) {
 static int reshape_then_reduce_backward(int rank, int axis) {
     cml_reset_ir_context();
     int sh[2] = {3, 9};
-    Tensor* a = tensor_rand(sh, 2, &cfg);
+    Tensor* a = tensor_rand(sh, 2, &cpu_f32);
     if (!a)
         return 0;
     a->requires_grad = true;
@@ -381,7 +370,7 @@ static int test_reshape4_reduce_axis2(void) { return reshape_then_reduce_backwar
 static int test_gather_grad_dtype_and_value(void) {
     cml_reset_ir_context();
     int wsh[2] = {4, 2};
-    Tensor* w  = tensor_zeros(wsh, 2, &cfg);
+    Tensor* w  = tensor_zeros(wsh, 2, &cpu_f32);
     if (!w)
         return 0;
     float wv[8] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -433,8 +422,8 @@ static int test_masked_select_grad(void) {
     cml_reset_ir_context();
 
     int sh[1]    = {6};
-    Tensor* x    = tensor_zeros(sh, 1, &cfg);
-    Tensor* mask = tensor_zeros(sh, 1, &cfg);
+    Tensor* x    = tensor_zeros(sh, 1, &cpu_f32);
+    Tensor* mask = tensor_zeros(sh, 1, &cpu_f32);
     if (!x || !mask) {
         cml_reset_ir_context();
         return 0;
@@ -503,8 +492,8 @@ static int mixed_branch_backward(bool d_requires_grad, int* new_x_readers, float
     int sh[1]   = {6};
     float xv[6] = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f};
     float dv[6] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f};
-    Tensor* x   = tensor_zeros(sh, 1, &cfg);
-    Tensor* d   = tensor_zeros(sh, 1, &cfg);
+    Tensor* x   = tensor_zeros(sh, 1, &cpu_f32);
+    Tensor* d   = tensor_zeros(sh, 1, &cpu_f32);
     if (!x || !d) {
         cml_reset_ir_context();
         return 0;

@@ -23,13 +23,9 @@ static int test_dispatch_create(void) {
         return 0;
     }
 
-    if (ctx->backends[CML_BACKEND_CPU_FALLBACK].status != CML_BACKEND_STATUS_AVAILABLE) {
-        cml_dispatch_free(ctx);
-        return 0;
-    }
-
+    int ok = ctx->backends[CML_BACKEND_CPU_FALLBACK].status == CML_BACKEND_STATUS_AVAILABLE;
     cml_dispatch_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_dispatch_init(void) {
@@ -48,13 +44,9 @@ static int test_dispatch_init(void) {
         return 0;
     }
 
-    if (ctx->active >= CML_BACKEND_COUNT) {
-        cml_dispatch_free(ctx);
-        return 0;
-    }
-
+    int ok = ctx->active < CML_BACKEND_COUNT;
     cml_dispatch_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_backend_detection(void) {
@@ -69,13 +61,9 @@ static int test_backend_detection(void) {
         return 0;
     }
 
-    if (!cml_dispatch_backend_available(ctx, CML_BACKEND_CPU_FALLBACK)) {
-        cml_dispatch_free(ctx);
-        return 0;
-    }
-
+    int ok = cml_dispatch_backend_available(ctx, CML_BACKEND_CPU_FALLBACK);
     cml_dispatch_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_backend_names(void) {
@@ -117,13 +105,9 @@ static int test_set_preferred(void) {
         return 0;
     }
 
-    if (ctx->preferred != CML_BACKEND_CPU_FALLBACK) {
-        cml_dispatch_free(ctx);
-        return 0;
-    }
-
+    int ok = ctx->preferred == CML_BACKEND_CPU_FALLBACK;
     cml_dispatch_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_global_context(void) {
@@ -166,14 +150,10 @@ static int test_backend_info(void) {
         return 0;
     }
 
-    info = cml_dispatch_get_backend_info(ctx, CML_BACKEND_COUNT + 1);
-    if (info != NULL) {
-        cml_dispatch_free(ctx);
-        return 0;
-    }
-
+    info   = cml_dispatch_get_backend_info(ctx, CML_BACKEND_COUNT + 1);
+    int ok = info == NULL;
     cml_dispatch_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_best_backend(void) {
@@ -190,13 +170,9 @@ static int test_best_backend(void) {
         return 0;
     }
 
-    if (!cml_dispatch_backend_available(ctx, best)) {
-        cml_dispatch_free(ctx);
-        return 0;
-    }
-
+    int ok = cml_dispatch_backend_available(ctx, best);
     cml_dispatch_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_dispatch_execute_simple(void) {
@@ -218,10 +194,8 @@ static int test_dispatch_execute_simple(void) {
     Tensor* b = tensor_empty_2d(2, 2);
 
     if (!a || !b) {
-        if (a)
-            tensor_free(a);
-        if (b)
-            tensor_free(b);
+        tensor_free(a);
+        tensor_free(b);
         cml_ir_free(ir);
         cml_dispatch_free(ctx);
         return 0;
@@ -290,13 +264,9 @@ static int test_env_backend_selection(void) {
         return 0;
     }
 
-    if (ctx->preferred != CML_BACKEND_CPU_FALLBACK) {
-        cml_dispatch_free(ctx);
-        return 0;
-    }
-
+    int ok = ctx->preferred == CML_BACKEND_CPU_FALLBACK;
     cml_dispatch_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_statistics(void) {
@@ -324,12 +294,9 @@ static int test_statistics(void) {
 
     int success = (ctx->executions_total >= 1);
 
-    if (a)
-        tensor_free(a);
-    if (b)
-        tensor_free(b);
-    if (ir)
-        cml_ir_free(ir);
+    tensor_free(a);
+    tensor_free(b);
+    cml_ir_free(ir);
     cml_dispatch_free(ctx);
 
     return success;

@@ -32,28 +32,14 @@ static int make_logits_targets(Tensor** logits_out, Tensor** targets_out) {
     Tensor* logits  = tensor_from_data(logits_data, logits_shape, 2, &cfg);
     Tensor* targets = tensor_from_data(target_data, target_shape, 1, &cfg);
     if (!logits || !targets) {
-        if (logits)
-            tensor_free(logits);
-        if (targets)
-            tensor_free(targets);
+        tensor_free(logits);
+        tensor_free(targets);
         return 0;
     }
     *logits_out  = logits;
     *targets_out = targets;
     return 1;
 }
-
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
 
 static int test_smooth_zero_delegates(void) {
     cml_init();
@@ -222,14 +208,14 @@ static int test_smooth_1d_target_required(void) {
 int main(void) {
     printf("=== Label Smoothing Tests ===\n");
 
-    RUN_TEST(test_smooth_zero_delegates);
-    RUN_TEST(test_smooth_nonzero_returns);
-    RUN_TEST(test_smooth_null_input);
-    RUN_TEST(test_smooth_invalid_epsilon);
-    RUN_TEST(test_sparse_smooth_zero_delegates);
-    RUN_TEST(test_sparse_smooth_nonzero);
-    RUN_TEST(test_smooth_batch_mismatch);
-    RUN_TEST(test_smooth_1d_target_required);
+    TEST(smooth_zero_delegates);
+    TEST(smooth_nonzero_returns);
+    TEST(smooth_null_input);
+    TEST(smooth_invalid_epsilon);
+    TEST(sparse_smooth_zero_delegates);
+    TEST(sparse_smooth_nonzero);
+    TEST(smooth_batch_mismatch);
+    TEST(smooth_1d_target_required);
 
     return TEST_SUMMARY();
 }

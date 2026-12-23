@@ -4,18 +4,6 @@
 #include "backend/null_device.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 static int test_create_destroy(void) {
     CMLNullDevice* dev = cml_null_device_create();
     if (!dev)
@@ -134,18 +122,18 @@ static int test_free_null(void) {
 int main(void) {
     printf("NULL Device Tests\n");
 
-    RUN_TEST(test_create_destroy);
-    RUN_TEST(test_create_with_spec);
-    RUN_TEST(test_alloc);
-    RUN_TEST(test_alloc_memory_limit);
-    RUN_TEST(test_free_mem);
-    RUN_TEST(test_copy);
-    RUN_TEST(test_launch_kernel);
-    RUN_TEST(test_reset_stats);
-    RUN_TEST(test_estimate_time_compute_bound);
-    RUN_TEST(test_estimate_time_memory_bound);
-    RUN_TEST(test_print_no_crash);
-    RUN_TEST(test_free_null);
+    TEST(create_destroy);
+    TEST(create_with_spec);
+    TEST(alloc);
+    TEST(alloc_memory_limit);
+    TEST(free_mem);
+    TEST(copy);
+    TEST(launch_kernel);
+    TEST(reset_stats);
+    TEST(estimate_time_compute_bound);
+    TEST(estimate_time_memory_bound);
+    TEST(print_no_crash);
+    TEST(free_null);
 
     return TEST_SUMMARY();
 }

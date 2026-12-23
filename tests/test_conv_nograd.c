@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include "alloc/cml_allocator.h"
+#include "test_harness.h"
 
 static void fill_random(float* b, int n, unsigned seed) {
     srand(seed);
@@ -12,8 +13,6 @@ static void fill_random(float* b, int n, unsigned seed) {
 }
 
 static int check_one(int N, int IC, int OC, int H, int W, int K, int stride, int pad) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int xn    = N * IC * H * W;
     float* xd = cml_malloc(sizeof(float) * xn);
     fill_random(xd, xn, 7);
@@ -23,7 +22,7 @@ static int check_one(int N, int IC, int OC, int H, int W, int K, int stride, int
     module_set_training((Module*)conv, false);
 
     cml_enable_grad();
-    Tensor* Xr    = cml_tensor(xd, xs, 4, &cfg);
+    Tensor* Xr    = cml_tensor(xd, xs, 4, &cpu_f32);
     Tensor* ref   = module_forward((Module*)conv, Xr);
     float* rp     = tensor_data_ptr(ref);
     size_t no     = ref->numel;
@@ -35,7 +34,7 @@ static int check_one(int N, int IC, int OC, int H, int W, int K, int stride, int
     cml_reset_ir_context();
 
     cml_no_grad();
-    Tensor* Xt  = cml_tensor(xd, xs, 4, &cfg);
+    Tensor* Xt  = cml_tensor(xd, xs, 4, &cpu_f32);
     Tensor* got = module_forward((Module*)conv, Xt);
     float* gp   = tensor_data_ptr(got);
 

@@ -4,18 +4,6 @@
 #include "backend/usb3_gpu.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 static int test_available_returns_bool(void) {
     bool avail = cml_usb3_gpu_available();
     (void)avail;
@@ -108,18 +96,18 @@ static int test_scsi_cmd_invalid_cdb_len(void) {
 int main(void) {
     printf("USB3 GPU Tests\n");
 
-    RUN_TEST(test_available_returns_bool);
-    RUN_TEST(test_open_no_device);
-    RUN_TEST(test_close_null);
-    RUN_TEST(test_read32_null_dev);
-    RUN_TEST(test_write32_null_dev);
-    RUN_TEST(test_upload_null_dev);
-    RUN_TEST(test_download_null_dev);
-    RUN_TEST(test_scsi_cmd_null_dev);
-    RUN_TEST(test_upload_null_data);
-    RUN_TEST(test_download_zero_size);
-    RUN_TEST(test_struct_layout);
-    RUN_TEST(test_scsi_cmd_invalid_cdb_len);
+    TEST(available_returns_bool);
+    TEST(open_no_device);
+    TEST(close_null);
+    TEST(read32_null_dev);
+    TEST(write32_null_dev);
+    TEST(upload_null_dev);
+    TEST(download_null_dev);
+    TEST(scsi_cmd_null_dev);
+    TEST(upload_null_data);
+    TEST(download_zero_size);
+    TEST(struct_layout);
+    TEST(scsi_cmd_invalid_cdb_len);
 
     return TEST_SUMMARY();
 }

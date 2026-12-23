@@ -8,15 +8,14 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "test_harness.h"
 
 #define N 64
 #define TEST_PORT "29713"
 
 static Tensor* make_filled(float value) {
-    int shape[1]     = {N};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_full(shape, 1, &cfg, value);
+    int shape[1] = {N};
+    Tensor* t    = tensor_full(shape, 1, &cpu_f32, value);
     tensor_ensure_executed(t);
     return t;
 }

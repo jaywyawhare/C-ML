@@ -11,29 +11,11 @@
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-55s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
-static Tensor* make_tensor(int d0, int d1) {
-    int shape[2]     = {d0, d1};
-    TensorConfig cfg = {0};
-    return tensor_empty(shape, 2, &cfg);
-}
-
 static int test_multi_output_analyze_no_merge(void) {
     CMLGraph_t g      = cml_ir_new(IR_TARGET_C);
-    Tensor* a         = make_tensor(4, 4);
-    Tensor* b         = make_tensor(4, 4);
-    Tensor* c         = make_tensor(4, 4);
+    Tensor* a         = empty_mat(4, 4);
+    Tensor* b         = empty_mat(4, 4);
+    Tensor* c         = empty_mat(4, 4);
     Tensor* ins_ab[2] = {a, b};
     Tensor* ins_ac[2] = {a, c};
 
@@ -70,14 +52,8 @@ static int test_multi_output_fuse_null(void) {
 }
 
 static int test_multi_output_same_inputs(void) {
-    CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(4, 4);
-    Tensor* b      = make_tensor(4, 4);
-    Tensor* ins[2] = {a, b};
-
-    cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
-    cml_ir_add_uop(g, UOP_SUM, (Tensor*[]){a}, 1, NULL);
-    cml_ir_add_uop(g, UOP_MUL, ins, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_SUM, UOP_MUL);
 
     CMLScheduleOptions opts       = cml_schedule_default_options();
     opts.allow_reduce_elem_fusion = false;
@@ -97,62 +73,51 @@ static int test_multi_output_same_inputs(void) {
 
     cml_free(merge_groups);
     cml_fusion_schedule_free(s);
+    ab_graph_free(g, ab);
+    return ok;
+}
+
+/**
+ * Schedule a / sum(a) with reduce->elementwise fusion on or off.
+ * @param fuse (bool)
+ * @param nodes (int*) - receives the node count of the first group
+ * @return (int) group count, or -1 without a schedule
+ */
+static int sum_div_groups(bool fuse, int* nodes) {
+    CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
+    Tensor* a       = empty_mat(4, 4);
+    Tensor* ins1[1] = {a};
+
+    cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
+    Tensor* sum_out    = tensor_from_ir_node(cml_ir_get_tail(g), g);
+    Tensor* ins_div[2] = {a, sum_out};
+    cml_ir_add_uop(g, UOP_DIV, ins_div, 2, NULL);
+
+    CMLScheduleOptions opts       = cml_schedule_default_options();
+    opts.allow_reduce_elem_fusion = fuse;
+    CMLFusionSchedule* s          = cml_fusion_schedule_create(g, &opts);
+    int groups                    = s ? s->num_groups : -1;
+    *nodes                        = groups > 0 ? s->groups[0]->num_nodes : 0;
+
+    cml_fusion_schedule_free(s);
     cml_ir_free(g);
     tensor_free(a);
-    tensor_free(b);
-    return ok;
+    return groups;
 }
 
 static int test_reduce_elem_fusion_enabled(void) {
-    CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
-    Tensor* a       = make_tensor(4, 4);
-    Tensor* ins1[1] = {a};
-
-    cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
-    Tensor* sum_out    = tensor_from_ir_node(cml_ir_get_tail(g), g);
-    Tensor* ins_div[2] = {a, sum_out};
-    cml_ir_add_uop(g, UOP_DIV, ins_div, 2, NULL);
-
-    CMLScheduleOptions opts       = cml_schedule_default_options();
-    opts.allow_reduce_elem_fusion = true;
-    CMLFusionSchedule* s          = cml_fusion_schedule_create(g, &opts);
-
-    int ok = (s != NULL && s->num_groups == 1);
-    if (ok) {
-        ok = (s->groups[0]->num_nodes == 2);
-    }
-
-    cml_fusion_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    return ok;
+    int nodes;
+    return sum_div_groups(true, &nodes) == 1 && nodes == 2;
 }
 
 static int test_reduce_elem_fusion_disabled(void) {
-    CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
-    Tensor* a       = make_tensor(4, 4);
-    Tensor* ins1[1] = {a};
-
-    cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
-    Tensor* sum_out    = tensor_from_ir_node(cml_ir_get_tail(g), g);
-    Tensor* ins_div[2] = {a, sum_out};
-    cml_ir_add_uop(g, UOP_DIV, ins_div, 2, NULL);
-
-    CMLScheduleOptions opts       = cml_schedule_default_options();
-    opts.allow_reduce_elem_fusion = false;
-    CMLFusionSchedule* s          = cml_fusion_schedule_create(g, &opts);
-
-    int ok = (s != NULL && s->num_groups == 2);
-
-    cml_fusion_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    return ok;
+    int nodes;
+    return sum_div_groups(false, &nodes) == 2;
 }
 
 static int test_reduce_elem_multi_consumer_blocked(void) {
     CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
-    Tensor* a       = make_tensor(4, 4);
+    Tensor* a       = empty_mat(4, 4);
     Tensor* ins1[1] = {a};
 
     cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
@@ -176,7 +141,7 @@ static int test_reduce_elem_multi_consumer_blocked(void) {
 
 static int test_reduce_elem_softmax_pattern(void) {
     CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
-    Tensor* x       = make_tensor(4, 8);
+    Tensor* x       = empty_mat(4, 8);
     Tensor* ins1[1] = {x};
 
     cml_ir_add_uop(g, UOP_EXP, ins1, 1, NULL);
@@ -200,11 +165,8 @@ static int test_reduce_elem_softmax_pattern(void) {
 }
 
 static int test_bfs_single_group(void) {
-    CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(4, 4);
-    Tensor* b      = make_tensor(4, 4);
-    Tensor* ins[2] = {a, b};
-    cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD);
 
     CMLScheduleOptions opts = cml_schedule_default_options();
     opts.schedule_order     = CML_SCHEDULE_ORDER_BFS;
@@ -213,22 +175,13 @@ static int test_bfs_single_group(void) {
     int ok = (s != NULL && s->num_groups == 1 && s->num_ordered == 1 && s->execution_order[0] == 0);
 
     cml_fusion_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_bfs_linear_chain(void) {
-    CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
-    Tensor* a       = make_tensor(4, 4);
-    Tensor* b       = make_tensor(4, 4);
-    Tensor* ins2[2] = {a, b};
-    Tensor* ins1[1] = {a};
-
-    cml_ir_add_uop(g, UOP_ADD, ins2, 2, NULL);
-    cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
-    cml_ir_add_uop(g, UOP_MUL, ins2, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_SUM, UOP_MUL);
 
     CMLScheduleOptions opts       = cml_schedule_default_options();
     opts.schedule_order           = CML_SCHEDULE_ORDER_BFS;
@@ -246,24 +199,13 @@ static int test_bfs_linear_chain(void) {
     }
 
     cml_fusion_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_bfs_all_groups_visited(void) {
-    CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
-    Tensor* a       = make_tensor(4, 4);
-    Tensor* b       = make_tensor(4, 4);
-    Tensor* ins2[2] = {a, b};
-    Tensor* ins1[1] = {a};
-
-    cml_ir_add_uop(g, UOP_ADD, ins2, 2, NULL);
-    cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
-    cml_ir_add_uop(g, UOP_MUL, ins2, 2, NULL);
-    cml_ir_add_uop(g, UOP_SUM, ins1, 1, NULL);
-    cml_ir_add_uop(g, UOP_NEG, ins1, 1, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_SUM, UOP_MUL, UOP_SUM, UOP_NEG);
 
     CMLScheduleOptions opts       = cml_schedule_default_options();
     opts.schedule_order           = CML_SCHEDULE_ORDER_BFS;
@@ -287,15 +229,13 @@ static int test_bfs_all_groups_visited(void) {
     cml_free(visited);
 
     cml_fusion_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_bfs_topo_default(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(4, 4);
+    Tensor* a      = empty_mat(4, 4);
     Tensor* ins[1] = {a};
 
     cml_ir_add_uop(g, UOP_NEG, ins, 1, NULL);
@@ -347,24 +287,24 @@ int main(void) {
     printf("\ntest_compiler_features\n\n");
 
     printf("  -- Multi-output kernel codegen --\n");
-    RUN_TEST(test_multi_output_analyze_null);
-    RUN_TEST(test_multi_output_fuse_null);
-    RUN_TEST(test_multi_output_analyze_no_merge);
-    RUN_TEST(test_multi_output_same_inputs);
+    TEST(multi_output_analyze_null);
+    TEST(multi_output_fuse_null);
+    TEST(multi_output_analyze_no_merge);
+    TEST(multi_output_same_inputs);
 
     printf("  -- Reduce->elem fusion --\n");
-    RUN_TEST(test_reduce_elem_fusion_enabled);
-    RUN_TEST(test_reduce_elem_fusion_disabled);
-    RUN_TEST(test_reduce_elem_multi_consumer_blocked);
-    RUN_TEST(test_reduce_elem_softmax_pattern);
+    TEST(reduce_elem_fusion_enabled);
+    TEST(reduce_elem_fusion_disabled);
+    TEST(reduce_elem_multi_consumer_blocked);
+    TEST(reduce_elem_softmax_pattern);
 
     printf("  -- BFS kernel scheduling --\n");
-    RUN_TEST(test_bfs_single_group);
-    RUN_TEST(test_bfs_linear_chain);
-    RUN_TEST(test_bfs_all_groups_visited);
-    RUN_TEST(test_bfs_topo_default);
-    RUN_TEST(test_bfs_empty_graph);
-    RUN_TEST(test_schedule_options_defaults);
+    TEST(bfs_single_group);
+    TEST(bfs_linear_chain);
+    TEST(bfs_all_groups_visited);
+    TEST(bfs_topo_default);
+    TEST(bfs_empty_graph);
+    TEST(schedule_options_defaults);
 
     return TEST_SUMMARY();
 }

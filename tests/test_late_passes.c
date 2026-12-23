@@ -91,56 +91,43 @@ static int test_devec_scalar_noop(void) {
     return ok;
 }
 
-static int test_devec_vec4(void) {
-    LinearProgram* prog = make_vec_prog(4);
+/**
+ * Devectorize a vector program and check it splits into width loads, computes and stores.
+ * @param width (int)
+ * @return (LinearProgram*) the result, or NULL on failure
+ */
+static LinearProgram* devectorized(int width) {
+    LinearProgram* prog = make_vec_prog(width);
     if (!prog)
-        return 0;
-    int rc = cml_devectorize(prog);
-    if (rc != 0) {
-        linear_program_free(prog);
-        return 0;
-    }
-
+        return NULL;
+    int rc    = cml_devectorize(prog);
     int loads = 0, computes = 0, stores = 0;
     for (int i = 0; i < prog->num_ops; i++) {
-        if (prog->ops[i].kind == LINOP_LOAD)
-            loads++;
-        if (prog->ops[i].kind == LINOP_COMPUTE)
-            computes++;
-        if (prog->ops[i].kind == LINOP_STORE)
-            stores++;
+        loads += prog->ops[i].kind == LINOP_LOAD;
+        computes += prog->ops[i].kind == LINOP_COMPUTE;
+        stores += prog->ops[i].kind == LINOP_STORE;
     }
+    if (rc == 0 && loads == width && computes == width && stores == width)
+        return prog;
+    linear_program_free(prog);
+    return NULL;
+}
 
-    int ok = (loads == 4 && computes == 4 && stores == 4);
-    for (int i = 0; i < prog->num_ops; i++) {
+static int test_devec_vec4(void) {
+    LinearProgram* prog = devectorized(4);
+    if (!prog)
+        return 0;
+    int ok = 1;
+    for (int i = 0; i < prog->num_ops; i++)
         if (prog->ops[i].vec_width > 1)
             ok = 0;
-    }
     linear_program_free(prog);
     return ok;
 }
 
 static int test_devec_vec2(void) {
-    LinearProgram* prog = make_vec_prog(2);
-    if (!prog)
-        return 0;
-    int rc = cml_devectorize(prog);
-    if (rc != 0) {
-        linear_program_free(prog);
-        return 0;
-    }
-
-    int loads = 0, computes = 0, stores = 0;
-    for (int i = 0; i < prog->num_ops; i++) {
-        if (prog->ops[i].kind == LINOP_LOAD)
-            loads++;
-        if (prog->ops[i].kind == LINOP_COMPUTE)
-            computes++;
-        if (prog->ops[i].kind == LINOP_STORE)
-            stores++;
-    }
-
-    int ok = (loads == 2 && computes == 2 && stores == 2);
+    LinearProgram* prog = devectorized(2);
+    int ok              = prog != NULL;
     linear_program_free(prog);
     return ok;
 }

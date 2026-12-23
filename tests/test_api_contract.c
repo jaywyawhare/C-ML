@@ -12,9 +12,6 @@
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static int g_null_ok = 1;
 
 #define EXPECT_FAIL(expr)                                                                          \
@@ -29,30 +26,28 @@ static int test_tensor_creation_null(void) {
     TensorConfig bad_cfg = {0};
     int sh[2]            = {2, 2};
 
-    EXPECT_FAIL(tensor_empty(NULL, 2, &cfg));
-    EXPECT_FAIL(tensor_zeros(NULL, 2, &cfg));
-    EXPECT_FAIL(tensor_ones(NULL, 0, &cfg));
-    EXPECT_FAIL(tensor_full(sh, 0, &cfg, 1.0f));
-    EXPECT_FAIL(tensor_empty(sh, -1, &cfg));
-    EXPECT_FAIL(tensor_zeros(sh, 0, &cfg));
+    EXPECT_FAIL(tensor_empty(NULL, 2, &cpu_f32));
+    EXPECT_FAIL(tensor_zeros(NULL, 2, &cpu_f32));
+    EXPECT_FAIL(tensor_ones(NULL, 0, &cpu_f32));
+    EXPECT_FAIL(tensor_full(sh, 0, &cpu_f32, 1.0f));
+    EXPECT_FAIL(tensor_empty(sh, -1, &cpu_f32));
+    EXPECT_FAIL(tensor_zeros(sh, 0, &cpu_f32));
 
     int z[1]   = {0};
-    Tensor* t0 = tensor_zeros(z, 1, &cfg);
-    if (t0)
-        tensor_free(t0);
+    Tensor* t0 = tensor_zeros(z, 1, &cpu_f32);
+    tensor_free(t0);
 
     int neg[1] = {-4};
-    EXPECT_FAIL(tensor_zeros(neg, 1, &cfg));
+    EXPECT_FAIL(tensor_zeros(neg, 1, &cpu_f32));
 
     Tensor* td = tensor_empty(sh, 2, &bad_cfg);
-    if (td)
-        tensor_free(td);
+    tensor_free(td);
     return g_null_ok;
 }
 
 static int test_tensor_accessors_bad_args(void) {
     float d[4] = {1, 2, 3, 4};
-    Tensor* t  = tensor_from_data(d, (int[]){2, 2}, 2, &cfg);
+    Tensor* t  = tensor_from_data(d, (int[]){2, 2}, 2, &cpu_f32);
     if (!t)
         return 0;
 
@@ -85,7 +80,7 @@ static int test_uop_guards_single_input(void) {
     ok &= uop_square(NULL) == NULL;
 
     float d[6] = {1, 2, 3, 4, 5, 6};
-    Tensor* t  = tensor_from_data(d, (int[]){2, 3}, 2, &cfg);
+    Tensor* t  = tensor_from_data(d, (int[]){2, 3}, 2, &cpu_f32);
     if (!t)
         return 0;
 
@@ -93,14 +88,12 @@ static int test_uop_guards_single_input(void) {
     static int dims[1] = {7};
     ReduceParams rp    = {.dims = dims, .num_dims = 1, .keepdim = false};
     Tensor* r          = uop_sum(t, &rp);
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     static int dneg[1] = {-5};
     ReduceParams rp2   = {.dims = dneg, .num_dims = 1, .keepdim = false};
     r                  = uop_max_reduce(t, &rp2);
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     tensor_free(t);
     return ok;
@@ -111,18 +104,17 @@ static int test_uop_matmul_contract(void) {
     ok &= uop_matmul(NULL, NULL) == NULL;
 
     float d[4] = {1, 2, 3, 4};
-    Tensor* v  = tensor_from_data(d, (int[]){4}, 1, &cfg);
-    Tensor* m  = tensor_from_data(d, (int[]){2, 2}, 2, &cfg);
+    Tensor* v  = tensor_from_data(d, (int[]){4}, 1, &cpu_f32);
+    Tensor* m  = tensor_from_data(d, (int[]){2, 2}, 2, &cpu_f32);
     if (!v || !m)
         return 0;
     ok &= uop_matmul(v, m) == NULL;
     ok &= uop_matmul(m, v) == NULL;
 
     float d23[6] = {1, 2, 3, 4, 5, 6};
-    Tensor* b    = tensor_from_data(d23, (int[]){3, 2}, 2, &cfg);
+    Tensor* b    = tensor_from_data(d23, (int[]){3, 2}, 2, &cpu_f32);
     Tensor* y    = uop_matmul(m, b);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
 
     tensor_free(v);
     tensor_free(m);
@@ -139,7 +131,7 @@ static int test_quantization_contract(void) {
     ok &= cml_quantize_nf4(NULL, 64, &(float*){0}, &(int){0}) == NULL;
 
     float d[8] = {0.1f, -0.2f, 0.3f, 0.4f, -0.5f, 0.6f, -0.7f, 0.8f};
-    Tensor* w  = tensor_from_data(d, (int[]){2, 4}, 2, &cfg);
+    Tensor* w  = tensor_from_data(d, (int[]){2, 4}, 2, &cpu_f32);
     if (!w)
         return 0;
 
@@ -173,7 +165,7 @@ static int test_optimizer_contract(void) {
 
     Module m;
     memset(&m, 0, sizeof(m));
-    Tensor* w = tensor_ones((int[]){2, 2}, 2, &cfg);
+    Tensor* w = tensor_ones((int[]){2, 2}, 2, &cpu_f32);
     if (w) {
         Parameter p;
         memset(&p, 0, sizeof(p));
@@ -184,8 +176,7 @@ static int test_optimizer_contract(void) {
         Parameter* pp       = &p;
 
         o = cml_optim_sgd(&pp, -1, 0.01f, 0.0f, 0.0f);
-        if (o)
-            optimizer_free(o);
+        optimizer_free(o);
 
         o = cml_optim_adam(&pp, 1, 0.01f, 0.0f, 0.9f, 0.999f, 1e-8f);
         if (o) {
@@ -200,8 +191,8 @@ static int test_optimizer_contract(void) {
 
 static int test_loss_contract(void) {
     float d[4] = {0.5f, 0.5f, 0.2f, 0.8f};
-    Tensor* a  = tensor_from_data(d, (int[]){2, 2}, 2, &cfg);
-    Tensor* b  = tensor_from_data(d, (int[]){2, 2}, 2, &cfg);
+    Tensor* a  = tensor_from_data(d, (int[]){2, 2}, 2, &cpu_f32);
+    Tensor* b  = tensor_from_data(d, (int[]){2, 2}, 2, &cpu_f32);
     if (!a || !b)
         return 0;
 
@@ -209,15 +200,13 @@ static int test_loss_contract(void) {
     ok &= tensor_mse_loss(NULL, NULL) == NULL;
     ok &= tensor_mse_loss(a, NULL) == NULL;
 
-    Tensor* wrong = tensor_from_data(d, (int[]){4}, 1, &cfg);
+    Tensor* wrong = tensor_from_data(d, (int[]){4}, 1, &cpu_f32);
     Tensor* l     = tensor_mse_loss(a, wrong);
     ok &= (l == NULL) || (l != NULL && tensor_data_ptr(l));
-    if (l)
-        tensor_free(l);
+    tensor_free(l);
 
     l = tensor_mse_loss(a, b);
-    if (l)
-        tensor_free(l);
+    tensor_free(l);
 
     tensor_free(a);
     tensor_free(b);
@@ -227,7 +216,7 @@ static int test_loss_contract(void) {
 
 static int test_slice_pad_roll_contract(void) {
     float d[6] = {1, 2, 3, 4, 5, 6};
-    Tensor* t  = tensor_from_data(d, (int[]){2, 3}, 2, &cfg);
+    Tensor* t  = tensor_from_data(d, (int[]){2, 3}, 2, &cpu_f32);
     if (!t)
         return 0;
 
@@ -236,35 +225,28 @@ static int test_slice_pad_roll_contract(void) {
     static int st[2] = {0, 0}, en_bad[2] = {99, 99}, sp[2] = {1, 1};
     SliceParams sbad = {.start = st, .end = en_bad, .step = sp, .num_dims = 2};
     Tensor* r        = uop_slice(t, &sbad);
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     static int sp0[2] = {0, 0};
     SliceParams s0    = {.start = st, .end = en_bad, .step = sp0, .num_dims = 2};
     r                 = uop_slice(t, &s0);
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     static int pw[4] = {-1, -1, -1, -1};
     r                = uop_pad(t, pw, 2, 0.0f);
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     r = uop_roll(t, 1000001, 0);
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     r = uop_repeat_interleave(t, 0, 0);
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     r = uop_sort(t, 9, false);
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     r = uop_one_hot(t, 1);
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     tensor_free(t);
     return ok;
@@ -273,8 +255,7 @@ static int test_slice_pad_roll_contract(void) {
 static int test_dataset_contract(void) {
     Dataset* ds = cml_dataset_from_csv("/nonexistent/data.csv", 0);
     int ok      = (ds == NULL);
-    if (ds)
-        dataset_free(ds);
+    dataset_free(ds);
 
     float* imgs = cml_idx_load_images("/nonexistent/images.idx", &(int){0}, &(int){0}, &(int){0});
     ok &= (imgs == NULL);

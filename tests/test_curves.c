@@ -5,13 +5,6 @@
 #include "core/metrics.h"
 #include "test_harness.h"
 
-static int arr_eq(const float* a, const float* e, int n) {
-    for (int i = 0; i < n; i++)
-        if (fabsf(a[i] - e[i]) > 1e-5f)
-            return 0;
-    return 1;
-}
-
 static int test_roc_curve(void) {
     int yt[]   = {0, 0, 1, 1};
     float sc[] = {0.1f, 0.4f, 0.35f, 0.8f};
@@ -19,8 +12,8 @@ static int test_roc_curve(void) {
     int np       = cml_roc_curve(yt, sc, 4, &fpr, &tpr, &thr);
     float efpr[] = {0.0f, 0.0f, 0.5f, 0.5f, 1.0f};
     float etpr[] = {0.0f, 0.5f, 0.5f, 1.0f, 1.0f};
-    int ok       = np == 5 && isinf(thr[0]) && arr_eq(fpr, efpr, 5) && arr_eq(tpr, etpr, 5) &&
-             fabsf(cml_auc(fpr, tpr, 5) - 0.75f) < 1e-5f;
+    int ok       = np == 5 && isinf(thr[0]) && arrays_close(fpr, efpr, 5, 1e-5f) &&
+             arrays_close(tpr, etpr, 5, 1e-5f) && fabsf(cml_auc(fpr, tpr, 5) - 0.75f) < 1e-5f;
     cml_free(fpr);
     cml_free(tpr);
     cml_free(thr);
@@ -35,7 +28,8 @@ static int test_pr_curve(void) {
     float epr[] = {0.5f, 0.6666667f, 0.5f, 1.0f, 1.0f};
     float erc[] = {1.0f, 1.0f, 0.5f, 0.5f, 0.0f};
     float eth[] = {0.1f, 0.35f, 0.4f, 0.8f};
-    int ok      = nt == 4 && arr_eq(pr, epr, 5) && arr_eq(rc, erc, 5) && arr_eq(thr, eth, 4);
+    int ok      = nt == 4 && arrays_close(pr, epr, 5, 1e-5f) && arrays_close(rc, erc, 5, 1e-5f) &&
+             arrays_close(thr, eth, 4, 1e-5f);
     cml_free(pr);
     cml_free(rc);
     cml_free(thr);

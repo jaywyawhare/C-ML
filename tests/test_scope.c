@@ -5,28 +5,47 @@
 #include "tensor/tensor.h"
 #include "test_require.h"
 #include <stdio.h>
+#include "test_harness.h"
 
 static int tok[8];
 #define T(i) ((struct Tensor*)&tok[i])
 
-static struct IRNode mknode(struct Tensor* out, struct Tensor** ins, int nin) {
-    struct IRNode n = {0};
-    n.output        = out;
-    n.inputs        = ins;
-    n.num_inputs    = nin;
-    return n;
+/**
+ * Fill nodes with the chain T3 = f(T0, T1), T4 = f(T3, T2), T5 = f(T4).
+ * @param nodes (struct IRNode*)
+ * @return (void)
+ */
+static void chain_nodes(struct IRNode* nodes) {
+    static struct Tensor* in[3][2] = {{T(0), T(1)}, {T(3), T(2)}, {T(4)}};
+    for (int i = 0; i < 3; i++)
+        nodes[i] =
+            (struct IRNode){.output = T(3 + i), .inputs = in[i], .num_inputs = i < 2 ? 2 : 1};
+}
+
+/**
+ * Mark every placeholder's global index in seen; 0 when one was already there.
+ * @param s (CMLScope*)
+ * @param seen (int*) - 64 flags
+ * @return (int)
+ */
+static int mark_new(CMLScope* s, int* seen) {
+    int fresh = 1;
+    for (int i = 0; i < cml_scope_num_placeholders(s); i++) {
+        int g = cml_scope_placeholder(s, i)->global_index;
+        if (g >= 0 && g < 64) {
+            if (seen[g])
+                fresh = 0;
+            seen[g] = 1;
+        }
+    }
+    return fresh;
 }
 
 static void test_boundary_vs_internal(void) {
     printf("  test_boundary_vs_internal...");
-    struct Tensor *tA = T(0), *tB = T(1), *tC = T(2), *t0 = T(3), *t1 = T(4), *t2 = T(5);
-    struct Tensor* in0[2]   = {tA, tB};
-    struct Tensor* in1[2]   = {t0, tC};
-    struct Tensor* in2[1]   = {t1};
-    struct IRNode n0        = mknode(t0, in0, 2);
-    struct IRNode n1        = mknode(t1, in1, 2);
-    struct IRNode n2        = mknode(t2, in2, 1);
-    struct IRNode* nodes[3] = {&n0, &n1, &n2};
+    struct IRNode n[3];
+    chain_nodes(n);
+    struct IRNode* nodes[3] = {&n[0], &n[1], &n[2]};
 
     CMLScope* s = cml_scope_create(nodes, 3);
     REQUIRE(cml_scope_placeholderize(s) == 0);
@@ -34,7 +53,7 @@ static void test_boundary_vs_internal(void) {
     REQUIRE(cml_scope_num_inputs(s) == 3);
     for (int i = 0; i < cml_scope_num_placeholders(s); i++) {
         const CMLPlaceholder* p = cml_scope_placeholder(s, i);
-        REQUIRE(p->buffer != t0 && p->buffer != t1);
+        REQUIRE(p->buffer != T(3) && p->buffer != T(4));
     }
     cml_scope_free(s);
     printf(" PASS\n");
@@ -42,15 +61,10 @@ static void test_boundary_vs_internal(void) {
 
 static void test_same_op_every_level_and_recursion(void) {
     printf("  test_same_op_every_level_and_recursion...");
-    struct Tensor *tA = T(0), *tB = T(1), *tC = T(2), *t0 = T(3), *t1 = T(4), *t2 = T(5);
-    struct Tensor* in0[2]   = {tA, tB};
-    struct Tensor* in1[2]   = {t0, tC};
-    struct Tensor* in2[1]   = {t1};
-    struct IRNode n0        = mknode(t0, in0, 2);
-    struct IRNode n1        = mknode(t1, in1, 2);
-    struct IRNode n2        = mknode(t2, in2, 1);
-    struct IRNode* all[3]   = {&n0, &n1, &n2};
-    struct IRNode* just0[1] = {&n0};
+    struct IRNode n[3];
+    chain_nodes(n);
+    struct IRNode* all[3]   = {&n[0], &n[1], &n[2]};
+    struct IRNode* just0[1] = {&n[0]};
 
     CMLScope* whole = cml_scope_create(all, 3);
     CMLScope* child = cml_scope_create(just0, 1);
@@ -64,46 +78,17 @@ static void test_same_op_every_level_and_recursion(void) {
     REQUIRE(cml_scope_num_inputs(whole) == 3);
 
     int seen[64] = {0};
-    int dup      = 0;
-    for (int i = 0; i < cml_scope_num_placeholders(child); i++) {
-        int g = cml_scope_placeholder(child, i)->global_index;
-        if (g >= 0 && g < 64) {
-            if (seen[g])
-                dup = 1;
-            seen[g] = 1;
-        }
-    }
-    for (int i = 0; i < cml_scope_num_placeholders(whole); i++) {
-        int g = cml_scope_placeholder(whole, i)->global_index;
-        if (g >= 0 && g < 64) {
-            if (seen[g])
-                dup = 1;
-            seen[g] = 1;
-        }
-    }
-    REQUIRE(dup == 0);
+    REQUIRE(mark_new(child, seen));
+    REQUIRE(mark_new(whole, seen));
 
     cml_scope_free(whole);
     printf(" PASS\n");
 }
 
-static Tensor* mt(int d0, int d1) {
-    int shape[2]     = {d0, d1};
-    TensorConfig cfg = {0};
-    return tensor_empty(shape, 2, &cfg);
-}
-
 static void test_scope_from_real_schedule(void) {
     printf("  test_scope_from_real_schedule...");
-    CMLGraph_t g       = cml_ir_new(IR_TARGET_C);
-    Tensor* a          = mt(4, 4);
-    Tensor* b          = mt(4, 4);
-    Tensor* ins_add[2] = {a, b};
-    cml_ir_add_uop(g, UOP_ADD, ins_add, 2, NULL);
-    Tensor* ins_mul[2] = {a, b};
-    cml_ir_add_uop(g, UOP_MUL, ins_mul, 2, NULL);
-    Tensor* ins_neg[1] = {a};
-    cml_ir_add_uop(g, UOP_NEG, ins_neg, 1, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_MUL, UOP_NEG);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
     REQUIRE(s != NULL);
@@ -117,21 +102,14 @@ static void test_scope_from_real_schedule(void) {
 
     cml_scope_free(prog);
     cml_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     printf(" PASS\n");
 }
 
 static void test_schedule_owns_scope_tree(void) {
     printf("  test_schedule_owns_scope_tree...");
-    CMLGraph_t g       = cml_ir_new(IR_TARGET_C);
-    Tensor* a          = mt(4, 4);
-    Tensor* b          = mt(4, 4);
-    Tensor* ins_add[2] = {a, b};
-    cml_ir_add_uop(g, UOP_ADD, ins_add, 2, NULL);
-    Tensor* ins_sum[1] = {a};
-    cml_ir_add_uop(g, UOP_SUM, ins_sum, 1, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_SUM);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
     REQUIRE(s != NULL);
@@ -145,9 +123,7 @@ static void test_schedule_owns_scope_tree(void) {
             REQUIRE(it->inputs[k] != NULL);
     }
     cml_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     printf(" PASS\n");
 }
 

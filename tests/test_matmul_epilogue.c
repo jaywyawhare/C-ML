@@ -29,11 +29,9 @@ static void fill_pattern(Tensor* t, int seed) {
 static int epilogue_case(bool bias_first, int* fused) {
     int M = 37, K = 19, N = 23;
     int as[] = {M, K}, bs[] = {K, N}, cs[] = {1, N};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* A    = tensor_empty(as, 2, &cfg);
-    Tensor* B    = tensor_empty(bs, 2, &cfg);
-    Tensor* bias = tensor_empty(cs, 2, &cfg);
+    Tensor* A    = tensor_empty(as, 2, &cpu_f32);
+    Tensor* B    = tensor_empty(bs, 2, &cpu_f32);
+    Tensor* bias = tensor_empty(cs, 2, &cpu_f32);
     fill_pattern(A, 1);
     fill_pattern(B, 2);
     fill_pattern(bias, 3);
@@ -80,11 +78,9 @@ static int epilogue_case(bool bias_first, int* fused) {
  */
 static int bcast_case(int op) {
     int xs[] = {2, 3, 4}, ys[] = {4}, rs[] = {1, 4};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* x   = tensor_empty(xs, 3, &cfg);
-    Tensor* y   = tensor_empty(ys, 1, &cfg);
-    Tensor* row = tensor_empty(rs, 2, &cfg);
+    Tensor* x   = tensor_empty(xs, 3, &cpu_f32);
+    Tensor* y   = tensor_empty(ys, 1, &cpu_f32);
+    Tensor* row = tensor_empty(rs, 2, &cpu_f32);
     fill_pattern(x, 4);
     fill_pattern(y, 5);
     fill_pattern(row, 6);
@@ -124,12 +120,10 @@ static int bcast_case(int op) {
 static int transpose_case(bool trans_a, bool epilogue) {
     int M = 29, K = 17, N = 21;
     int as[] = {trans_a ? K : M, trans_a ? M : K}, bs[] = {trans_a ? K : N, trans_a ? N : K};
-    int cs[]         = {1, N};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* A    = tensor_empty(as, 2, &cfg);
-    Tensor* B    = tensor_empty(bs, 2, &cfg);
-    Tensor* bias = tensor_empty(cs, 2, &cfg);
+    int cs[]     = {1, N};
+    Tensor* A    = tensor_empty(as, 2, &cpu_f32);
+    Tensor* B    = tensor_empty(bs, 2, &cpu_f32);
+    Tensor* bias = tensor_empty(cs, 2, &cpu_f32);
     fill_pattern(A, 4);
     fill_pattern(B, 5);
     fill_pattern(bias, 6);

@@ -5,6 +5,7 @@
 #include <math.h>
 #include <string.h>
 #include "alloc/cml_allocator.h"
+#include "test_harness.h"
 #include "test_assert.h"
 
 #define ASSERT_NEAR(a, b, tol, msg)                                                                \
@@ -26,10 +27,8 @@ static Tensor* make_rand_tensor(int b, int s, int d) {
     for (size_t i = 0; i < n; i++) {
         buf[i] = ((float)rand() / (float)RAND_MAX - 0.5f) * 0.1f;
     }
-    int shape[]      = {b, s, d};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_from_data(buf, shape, 3, &cfg);
+    int shape[] = {b, s, d};
+    Tensor* t   = tensor_from_data(buf, shape, 3, &cpu_f32);
     cml_free(buf);
     return t;
 }

@@ -8,11 +8,8 @@
 #include "tensor/tensor_views.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static Tensor* mk(const float* data, int* shape, int ndim) {
-    return tensor_from_data(data, shape, ndim, &cfg);
+    return tensor_from_data(data, shape, ndim, &cpu_f32);
 }
 
 static int values_match(Tensor* y, const float* expect, int n) {
@@ -45,8 +42,7 @@ static int check_binary(BinFn fn, const float* a, const float* b, const float* e
     int ok     = values_match(y, expect, n);
     tensor_free(ta);
     tensor_free(tb);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -58,8 +54,7 @@ static int check_unary(UnFn fn, const float* a, const float* expect, int n) {
     Tensor* y  = fn(ta);
     int ok     = values_match(y, expect, n);
     tensor_free(ta);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -151,8 +146,7 @@ static int test_permute_forward(void) {
     float e[6]  = {1, 4, 2, 5, 3, 6};
     int ok = y && y->ndim == 2 && y->shape[0] == 3 && y->shape[1] == 2 && values_match(y, e, 6);
     tensor_free(x);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -167,8 +161,7 @@ static int test_expand_forward(void) {
     float e[9] = {7, 8, 9, 7, 8, 9, 7, 8, 9};
     int ok     = y && y->shape[0] == 3 && y->shape[1] == 3 && values_match(y, e, 9);
     tensor_free(x);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -182,8 +175,7 @@ static int test_narrow_forward(void) {
     float e[4] = {2, 3, 5, 6};
     int ok     = y && y->shape[0] == 2 && y->shape[1] == 2 && values_match(y, e, 4);
     tensor_free(x);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -201,8 +193,7 @@ static int test_index_select_forward(void) {
     int ok       = y && y->shape[0] == 2 && y->shape[1] == 2 && values_match(y, e, 4);
     tensor_free(x);
     tensor_free(ix);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -216,8 +207,7 @@ static int test_unfold_forward(void) {
     float e[9] = {1, 2, 3, 2, 3, 4, 3, 4, 5};
     int ok     = y && y->ndim == 2 && y->shape[0] == 3 && y->shape[1] == 3 && values_match(y, e, 9);
     tensor_free(x);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -231,8 +221,7 @@ static int test_movedim_forward(void) {
     float e[6] = {1, 4, 2, 5, 3, 6};
     int ok     = y && y->shape[0] == 3 && y->shape[1] == 2 && values_match(y, e, 6);
     tensor_free(x);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -246,8 +235,7 @@ static int test_swapaxes_forward(void) {
     float e[6] = {1, 4, 2, 5, 3, 6};
     int ok     = y && y->shape[0] == 3 && y->shape[1] == 2 && values_match(y, e, 6);
     tensor_free(x);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -310,15 +298,10 @@ static int grad_check(const char* name, UnFn op, const float* data, int* shape, 
     memcpy(buf, data, sizeof(float) * (size_t)n);
     const float eps = 1e-2f;
     for (int i = 0; i < n; i++) {
-        float saved = buf[i];
-        buf[i]      = saved + eps;
-        float fp    = forward_sum(op, buf, shape, ndim, n);
-        buf[i]      = saved - eps;
-        float fm    = forward_sum(op, buf, shape, ndim, n);
-        buf[i]      = saved;
-        if (isnan(fp) || isnan(fm))
+        float num;
+        CENTRAL_DIFF(num, buf[i], eps, forward_sum(op, buf, shape, ndim, n));
+        if (isnan(num))
             return 0;
-        float num = (fp - fm) / (2.0f * eps);
         if (fabsf(num - ana[i]) > 1e-2f) {
             printf("(%s: i=%d num=%.4f ana=%.4f) ", name, i, num, ana[i]);
             return 0;

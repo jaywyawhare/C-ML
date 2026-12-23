@@ -7,9 +7,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static TensorConfig CFG = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static Module* make_linear(void) {
     Module* m     = (Module*)cml_nn_linear(3, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
     Parameter** p = NULL;
@@ -33,7 +30,7 @@ static int test_saliency(void) {
     Module* m   = make_linear();
     float xd[3] = {2, 1, -1};
     int xs[2]   = {1, 3};
-    Tensor* x   = tensor_from_data(xd, xs, 2, &CFG);
+    Tensor* x   = tensor_from_data(xd, xs, 2, &cpu_f32);
     Tensor* sal = cml_saliency(m, x, 0);
     int ok      = sal != NULL;
     float* s    = sal ? (float*)tensor_data_ptr(sal) : NULL;
@@ -49,7 +46,7 @@ static int test_integrated_gradients(void) {
     Module* m   = make_linear();
     float xd[3] = {2, 1, -1};
     int xs[2]   = {1, 3};
-    Tensor* x   = tensor_from_data(xd, xs, 2, &CFG);
+    Tensor* x   = tensor_from_data(xd, xs, 2, &cpu_f32);
     Tensor* ig  = cml_integrated_gradients(m, x, NULL, 0, 32);
     int ok      = ig != NULL;
     float* g    = ig ? (float*)tensor_data_ptr(ig) : NULL;
@@ -66,7 +63,7 @@ static int test_integrated_gradients(void) {
 static int test_rejects_bad_args(void) {
     float xd[3] = {1, 2, 3};
     int xs[2]   = {1, 3};
-    Tensor* x   = tensor_from_data(xd, xs, 2, &CFG);
+    Tensor* x   = tensor_from_data(xd, xs, 2, &cpu_f32);
     int ok =
         cml_saliency(NULL, x, 0) == NULL && cml_integrated_gradients(NULL, x, NULL, 0, 4) == NULL;
     tensor_free(x);

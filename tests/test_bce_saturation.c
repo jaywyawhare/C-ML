@@ -2,9 +2,7 @@
 #include "test_require.h"
 #include <math.h>
 #include <stdio.h>
-
-static const TensorConfig F32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+#include "test_harness.h"
 
 /**
  * Run sigmoid and BCE on logits and backpropagate.
@@ -16,8 +14,8 @@ static const TensorConfig F32 = {
  */
 static Tensor* bce_grad(float* logits, float* targets, int n, float* loss_out) {
     int shape[1] = {n};
-    Tensor* x    = tensor_from_data(logits, shape, 1, &F32);
-    Tensor* y    = tensor_from_data(targets, shape, 1, &F32);
+    Tensor* x    = tensor_from_data(logits, shape, 1, &cpu_f32);
+    Tensor* y    = tensor_from_data(targets, shape, 1, &cpu_f32);
     REQUIRE(x && y);
     x->requires_grad = true;
     Tensor* loss     = cml_nn_bce_loss(uop_sigmoid(x), y);

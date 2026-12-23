@@ -4,7 +4,7 @@
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
-#include <sys/wait.h>
+#include "test_harness.h"
 
 #include "distributed/ib_transport.h"
 
@@ -60,33 +60,7 @@ int main(void) {
     setenv("IB_MOCK", "1", 1);
     setenv("IB_MOCK_PORT", "29590", 1);
 
-    pid_t pids[WS];
-    for (int r = 1; r < WS; r++) {
-        pid_t p = fork();
-        if (p < 0) {
-            perror("fork");
-            return 1;
-        }
-        if (p == 0) {
-            _exit(run_rank(r) ? 1 : 0);
-        }
-        pids[r] = p;
-    }
-
-    int rc0 = run_rank(0);
-    int ok  = (rc0 == 0);
-    if (rc0)
-        fprintf(stderr, "[rank 0] FAILED (mask=%d)\n", rc0);
-    for (int r = 1; r < WS; r++) {
-        int st = 0;
-        waitpid(pids[r], &st, 0);
-        if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) {
-            fprintf(stderr, "[rank %d] child FAILED (status=%d)\n", r, st);
-            ok = 0;
-        }
-    }
-
-    if (ok) {
+    if (run_ranks(WS, run_rank)) {
         printf("test_ib_mock: PASSED (mock-verbs ring all-reduce + barrier, %d ranks)\n", WS);
         return 0;
     }

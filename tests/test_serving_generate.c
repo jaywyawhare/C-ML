@@ -4,17 +4,6 @@
 #include "nn/serving.h"
 #include "test_harness.h"
 
-static int check(const char* name, int ok) {
-    tests_run++;
-    if (ok) {
-        tests_passed++;
-        printf("  PASS: %s\n", name);
-    } else {
-        printf("  FAIL: %s\n", name);
-    }
-    return ok;
-}
-
 /**
  * Deterministic mock: argmax(logits) = (last_input_token + 1) % vocab.
  * @param model (void*)
@@ -127,8 +116,8 @@ static int test_batched_requests(void) {
 
 int main(void) {
     printf("=== AUDIT #18: serving generation loop ===\n");
-    check("eos_termination", test_eos_termination());
-    check("max_tokens_termination", test_max_tokens_termination());
-    check("batched_requests", test_batched_requests());
+    CHECK("eos_termination", test_eos_termination());
+    CHECK("max_tokens_termination", test_max_tokens_termination());
+    CHECK("batched_requests", test_batched_requests());
     return TEST_SUMMARY();
 }

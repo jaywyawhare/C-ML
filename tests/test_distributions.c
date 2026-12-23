@@ -8,32 +8,15 @@
 #include "nn/distributions.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
-static Tensor* mk(const float* data, int* shape, int ndim, bool grad) {
-    Tensor* t = tensor_zeros(shape, ndim, &cfg);
-    memcpy(tensor_data_ptr(t), data, tensor_numel(shape, ndim) * sizeof(float));
-    t->requires_grad = grad;
-    return t;
-}
-
-static int close2(const float* got, const float* want, int n, float tol) {
-    for (int i = 0; i < n; i++)
-        if (fabsf(got[i] - want[i]) > tol)
-            return 0;
-    return 1;
-}
-
 static int test_normal_log_prob(void) {
     float loc[2] = {0, 1}, sc[2] = {1, 2}, x[2] = {0.5f, 2.0f};
     int sh[1] = {2};
     cml_reset_ir_context();
-    Tensor* lp =
-        cml_normal_log_prob(mk(loc, sh, 1, false), mk(sc, sh, 1, false), mk(x, sh, 1, false));
+    Tensor* lp = cml_normal_log_prob(f32_leaf(loc, sh, 1, false), f32_leaf(sc, sh, 1, false),
+                                     f32_leaf(x, sh, 1, false));
     tensor_ensure_executed(lp);
     float want[2] = {-1.043939f, -1.737086f};
-    int ok        = close2((float*)tensor_data_ptr(lp), want, 2, 1e-4f);
+    int ok        = arrays_close((float*)tensor_data_ptr(lp), want, 2, 1e-4f);
     cml_reset_ir_context();
     return ok;
 }
@@ -42,10 +25,10 @@ static int test_normal_entropy(void) {
     float sc[2] = {1, 2};
     int sh[1]   = {2};
     cml_reset_ir_context();
-    Tensor* e = cml_normal_entropy(mk(sc, sh, 1, false));
+    Tensor* e = cml_normal_entropy(f32_leaf(sc, sh, 1, false));
     tensor_ensure_executed(e);
     float want[2] = {1.418939f, 2.112086f};
-    int ok        = close2((float*)tensor_data_ptr(e), want, 2, 1e-4f);
+    int ok        = arrays_close((float*)tensor_data_ptr(e), want, 2, 1e-4f);
     cml_reset_ir_context();
     return ok;
 }
@@ -55,8 +38,8 @@ static int test_normal_rsample_moments(void) {
     cml_reset_ir_context();
     cml_rng_set_global_seed(11);
     int sh[2]   = {M, 2};
-    Tensor* loc = tensor_zeros(sh, 2, &cfg);
-    Tensor* sc  = tensor_zeros(sh, 2, &cfg);
+    Tensor* loc = tensor_zeros(sh, 2, &cpu_f32);
+    Tensor* sc  = tensor_zeros(sh, 2, &cpu_f32);
     float* ld   = (float*)tensor_data_ptr(loc);
     float* sd   = (float*)tensor_data_ptr(sc);
     for (int i = 0; i < M; i++) {
@@ -90,9 +73,9 @@ static int test_normal_rsample_moments(void) {
 static float normal_lp0(const float* loc, const float* sc, const float* x) {
     int sh[1] = {2};
     cml_reset_ir_context();
-    Tensor* lp =
-        cml_normal_log_prob(mk(loc, sh, 1, false), mk(sc, sh, 1, false), mk(x, sh, 1, false));
-    Tensor* s = cml_sum(lp, -1, false);
+    Tensor* lp = cml_normal_log_prob(f32_leaf(loc, sh, 1, false), f32_leaf(sc, sh, 1, false),
+                                     f32_leaf(x, sh, 1, false));
+    Tensor* s  = cml_sum(lp, -1, false);
     tensor_ensure_executed(s);
     float r = ((float*)tensor_data_ptr(s))[0];
     cml_reset_ir_context();
@@ -103,8 +86,8 @@ static int test_normal_log_prob_grad(void) {
     float loc[2] = {0.2f, 0.8f}, sc[2] = {1.0f, 1.5f}, x[2] = {0.5f, 2.0f};
     int sh[1] = {2};
     cml_reset_ir_context();
-    Tensor* tl   = mk(loc, sh, 1, true);
-    Tensor* lp   = cml_normal_log_prob(tl, mk(sc, sh, 1, false), mk(x, sh, 1, false));
+    Tensor* tl   = f32_leaf(loc, sh, 1, true);
+    Tensor* lp   = cml_normal_log_prob(tl, f32_leaf(sc, sh, 1, false), f32_leaf(x, sh, 1, false));
     Tensor* loss = cml_sum(lp, -1, false);
     tensor_backward(loss, NULL, false, false);
     if (!tl->grad) {
@@ -118,13 +101,8 @@ static int test_normal_log_prob_grad(void) {
 
     const float eps = 1e-3f;
     for (int i = 0; i < 2; i++) {
-        float sv  = loc[i];
-        loc[i]    = sv + eps;
-        float fp  = normal_lp0(loc, sc, x);
-        loc[i]    = sv - eps;
-        float fm  = normal_lp0(loc, sc, x);
-        loc[i]    = sv;
-        float num = (fp - fm) / (2 * eps);
+        float num;
+        CENTRAL_DIFF(num, loc[i], eps, normal_lp0(loc, sc, x));
         if (fabsf(num - ana[i]) > 1e-2f * fmaxf(1.0f, fabsf(num)))
             return 0;
     }
@@ -135,14 +113,14 @@ static int test_bernoulli_log_prob_entropy(void) {
     float p[2] = {0.3f, 0.8f}, v[2] = {1, 0};
     int sh[1] = {2};
     cml_reset_ir_context();
-    Tensor* lp = cml_bernoulli_log_prob(mk(p, sh, 1, false), mk(v, sh, 1, false));
-    Tensor* e  = cml_bernoulli_entropy(mk(p, sh, 1, false));
+    Tensor* lp = cml_bernoulli_log_prob(f32_leaf(p, sh, 1, false), f32_leaf(v, sh, 1, false));
+    Tensor* e  = cml_bernoulli_entropy(f32_leaf(p, sh, 1, false));
     tensor_ensure_executed(lp);
     tensor_ensure_executed(e);
     float wlp[2] = {-1.203973f, -1.609438f};
     float we[2]  = {0.610864f, 0.500402f};
-    int ok       = close2((float*)tensor_data_ptr(lp), wlp, 2, 1e-4f) &&
-             close2((float*)tensor_data_ptr(e), we, 2, 1e-4f);
+    int ok       = arrays_close((float*)tensor_data_ptr(lp), wlp, 2, 1e-4f) &&
+             arrays_close((float*)tensor_data_ptr(e), we, 2, 1e-4f);
     cml_reset_ir_context();
     return ok;
 }
@@ -152,7 +130,7 @@ static int test_bernoulli_sample_mean(void) {
     cml_reset_ir_context();
     cml_rng_set_global_seed(7);
     int sh[2] = {M, 2};
-    Tensor* p = tensor_zeros(sh, 2, &cfg);
+    Tensor* p = tensor_zeros(sh, 2, &cpu_f32);
     float* pd = (float*)tensor_data_ptr(p);
     for (int i = 0; i < M; i++) {
         pd[2 * i]     = 0.3f;
@@ -179,8 +157,8 @@ static int test_categorical_log_prob_entropy(void) {
     int lsh[2]  = {1, 3};
     int ish[1]  = {1};
     cml_reset_ir_context();
-    Tensor* lp = cml_categorical_log_prob(mk(lg, lsh, 2, false), mk(id, ish, 1, false));
-    Tensor* e  = cml_categorical_entropy(mk(lg, lsh, 2, false));
+    Tensor* lp = cml_categorical_log_prob(f32_leaf(lg, lsh, 2, false), f32_leaf(id, ish, 1, false));
+    Tensor* e  = cml_categorical_entropy(f32_leaf(lg, lsh, 2, false));
     tensor_ensure_executed(lp);
     tensor_ensure_executed(e);
     float wlp = -0.407606f, we = 0.832396f;
@@ -196,7 +174,7 @@ static int test_categorical_sample_freq(void) {
     cml_rng_set_global_seed(3);
     float lg[3] = {1, 2, 3};
     int lsh[2]  = {1, 3};
-    Tensor* idx = cml_categorical_sample(mk(lg, lsh, 2, false), M);
+    Tensor* idx = cml_categorical_sample(f32_leaf(lg, lsh, 2, false), M);
     tensor_ensure_executed(idx);
     int32_t* id = (int32_t*)tensor_data_ptr(idx);
     int cnt[3]  = {0, 0, 0};
@@ -220,7 +198,7 @@ static int test_gumbel_softmax(void) {
     cml_reset_ir_context();
     cml_rng_set_global_seed(5);
     int lsh[2] = {M, 3};
-    Tensor* lg = tensor_zeros(lsh, 2, &cfg);
+    Tensor* lg = tensor_zeros(lsh, 2, &cpu_f32);
     float* d   = (float*)tensor_data_ptr(lg);
     for (int i = 0; i < M; i++) {
         d[3 * i]     = 1;
@@ -256,7 +234,7 @@ static int test_gumbel_softmax_grad(void) {
     cml_rng_set_global_seed(9);
     float lg[3]  = {0.5f, 1.0f, -0.3f};
     int lsh[2]   = {1, 3};
-    Tensor* t    = mk(lg, lsh, 2, true);
+    Tensor* t    = f32_leaf(lg, lsh, 2, true);
     Tensor* y    = cml_gumbel_softmax(t, 1.0f, false);
     Tensor* loss = cml_sum(cml_mul(y, y), -1, false);
     tensor_backward(loss, NULL, false, false);

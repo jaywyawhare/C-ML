@@ -4,18 +4,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
-static int vec_eq(Tensor* t, const float* e, int n) {
-    int ok = t && (int)t->numel == n;
-    for (int i = 0; ok && i < n; i++)
-        ok &= fabsf(at(t, i) - e[i]) < 1e-6f;
-    return ok;
-}
-
 static int test_setops(void) {
     float x[] = {1, 2, 3, 4}, y[] = {3, 4, 5, 6};
     Tensor* X     = cml_tensor_1d(x, 4);
@@ -28,7 +16,8 @@ static int test_setops(void) {
     Tensor* U     = cml_union1d(X, Y);
     Tensor* D     = cml_setdiff1d(X, Y);
     Tensor* S     = cml_isin(X, Y);
-    int ok = vec_eq(I, inter, 2) && vec_eq(U, uni, 6) && vec_eq(D, diff, 2) && vec_eq(S, isin, 4);
+    int ok        = tensor_matches(I, inter, 2, 1e-6f) && tensor_matches(U, uni, 6, 1e-6f) &&
+             tensor_matches(D, diff, 2, 1e-6f) && tensor_matches(S, isin, 4, 1e-6f);
     tensor_free(X);
     tensor_free(Y);
     tensor_free(I);
@@ -44,7 +33,7 @@ static int test_intersect_dedup(void) {
     Tensor* Y = cml_tensor_1d(y, 3);
     float e[] = {2, 3};
     Tensor* I = cml_intersect1d(X, Y);
-    int ok    = vec_eq(I, e, 2);
+    int ok    = tensor_matches(I, e, 2, 1e-6f);
     tensor_free(X);
     tensor_free(Y);
     tensor_free(I);

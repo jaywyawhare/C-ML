@@ -9,9 +9,6 @@
 #include "zoo/yolov8.h"
 #include "test_harness.h"
 
-static const TensorConfig cpu = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Deterministic tensor of the given shape with values in [-1, 1).
  * @param shape (const int*)
@@ -30,7 +27,7 @@ static Tensor* seeded(const int* shape, int ndim, unsigned seed) {
         seed = seed * 1103515245u + 12345u;
         v[i] = (float)((seed >> 8) & 0xffff) / 32768.0f - 1.0f;
     }
-    Tensor* t = tensor_from_data(v, shape, ndim, &cpu);
+    Tensor* t = tensor_from_data(v, shape, ndim, &cpu_f32);
     free(v);
     return t;
 }
@@ -109,7 +106,7 @@ static int yolo_levels(Tensor** lv) {
         }
         if (l == 2)
             v[64 * hw] = 1.0f;
-        lv[l] = tensor_from_data(v, shape, 4, &cpu);
+        lv[l] = tensor_from_data(v, shape, 4, &cpu_f32);
         free(v);
         if (!lv[l])
             return -1;

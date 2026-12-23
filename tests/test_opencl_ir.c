@@ -386,6 +386,19 @@ static void test_elementwise(void) {
     cml_free(data);
 }
 
+static void run_gemm(float* a, float* b, int n) {
+    int shape[]      = {n, n};
+    TensorConfig cfg = {0};
+    Tensor* ta       = tensor_from_data(a, shape, 2, &cfg);
+    Tensor* tb       = tensor_from_data(b, shape, 2, &cfg);
+    Tensor* tc       = uop_matmul(ta, tb);
+    tensor_data_ptr(tc);
+    tensor_free(ta);
+    tensor_free(tb);
+    tensor_free(tc);
+    cml_reset_ir_context();
+}
+
 static void test_large_matmul_perf(void) {
     printf("Testing large MATMUL performance...\n");
     int M = 512, K = 512, N = 512;
@@ -396,50 +409,24 @@ static void test_large_matmul_perf(void) {
     for (int i = 0; i < K * N; i++)
         b_data[i] = (float)(i % 13) * 0.01f;
 
-    int shape_a[]    = {M, K};
-    int shape_b[]    = {K, N};
-    TensorConfig cfg = {0};
-
     setenv("BACKEND", "opencl", 1);
-    for (int warmup = 0; warmup < 2; warmup++) {
-        Tensor* ta = tensor_from_data(a_data, shape_a, 2, &cfg);
-        Tensor* tb = tensor_from_data(b_data, shape_b, 2, &cfg);
-        Tensor* tc = uop_matmul(ta, tb);
-        tensor_data_ptr(tc);
-        tensor_free(ta);
-        tensor_free(tb);
-        tensor_free(tc);
-        cml_reset_ir_context();
-    }
+    for (int warmup = 0; warmup < 2; warmup++)
+        run_gemm(a_data, b_data, M);
 
     struct timespec t0, t1;
     int iters = 5;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int i = 0; i < iters; i++) {
-        Tensor* ta = tensor_from_data(a_data, shape_a, 2, &cfg);
-        Tensor* tb = tensor_from_data(b_data, shape_b, 2, &cfg);
-        Tensor* tc = uop_matmul(ta, tb);
-        tensor_data_ptr(tc);
-        tensor_free(ta);
-        tensor_free(tb);
-        tensor_free(tc);
-        cml_reset_ir_context();
-    }
+    for (int i = 0; i < iters; i++)
+        run_gemm(a_data, b_data, M);
+
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double gpu_ms = ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6) / iters;
     unsetenv("BACKEND");
 
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int i = 0; i < iters; i++) {
-        Tensor* ta = tensor_from_data(a_data, shape_a, 2, &cfg);
-        Tensor* tb = tensor_from_data(b_data, shape_b, 2, &cfg);
-        Tensor* tc = uop_matmul(ta, tb);
-        tensor_data_ptr(tc);
-        tensor_free(ta);
-        tensor_free(tb);
-        tensor_free(tc);
-        cml_reset_ir_context();
-    }
+    for (int i = 0; i < iters; i++)
+        run_gemm(a_data, b_data, M);
+
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double cpu_ms = ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6) / iters;
 

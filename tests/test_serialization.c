@@ -63,10 +63,8 @@ static int test_model_save_load(void) {
 
     printf("(params_match=%s) ", ok ? "yes" : "no");
 
-    if (orig_params)
-        cml_free(orig_params);
-    if (loaded_params)
-        cml_free(loaded_params);
+    cml_free(orig_params);
+    cml_free(loaded_params);
     module_free((Module*)model);
     module_free((Module*)loaded);
     unlink(filepath);

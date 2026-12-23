@@ -226,8 +226,7 @@ static int test_speculative_matches_greedy(void) {
     CMLSpeculativeResult* res = cml_speculative_decode_step(dec, prompt, 4);
     int ok = (res != NULL) && (res->num_accepted >= 1) && (res->accepted_tokens[0] == greedy_next);
 
-    if (res)
-        cml_speculative_result_free(res);
+    cml_speculative_result_free(res);
     cml_speculative_free(dec);
     cml_llama_free(m);
     return ok;

@@ -4,11 +4,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_norm(void) {
     float a[] = {1, 2, 3, 4};
     Tensor* A = cml_tensor_2d(a, 2, 2);
@@ -32,8 +27,9 @@ static int test_pinv_square(void) {
     float a[]  = {4, 7, 2, 6};
     Tensor* A  = cml_tensor_2d(a, 2, 2);
     Tensor* pi = cml_pinv(A);
-    int ok     = pi && fabsf(at(pi, 0) - 0.6f) < 1e-3f && fabsf(at(pi, 1) + 0.7f) < 1e-3f &&
-             fabsf(at(pi, 2) + 0.2f) < 1e-3f && fabsf(at(pi, 3) - 0.4f) < 1e-3f;
+    int ok     = pi && fabsf(tensor_at(pi, 0) - 0.6f) < 1e-3f &&
+             fabsf(tensor_at(pi, 1) + 0.7f) < 1e-3f && fabsf(tensor_at(pi, 2) + 0.2f) < 1e-3f &&
+             fabsf(tensor_at(pi, 3) - 0.4f) < 1e-3f;
     tensor_free(A);
     tensor_free(pi);
     return ok;
@@ -44,8 +40,8 @@ static int test_pinv_tall(void) {
     Tensor* A  = cml_tensor_2d(a, 3, 2);
     Tensor* pi = cml_pinv(A);
     Tensor* I  = (pi) ? cml_matmul(pi, A) : NULL;
-    int ok     = I && fabsf(at(I, 0) - 1.0f) < 1e-3f && fabsf(at(I, 1)) < 1e-3f &&
-             fabsf(at(I, 2)) < 1e-3f && fabsf(at(I, 3) - 1.0f) < 1e-3f;
+    int ok     = I && fabsf(tensor_at(I, 0) - 1.0f) < 1e-3f && fabsf(tensor_at(I, 1)) < 1e-3f &&
+             fabsf(tensor_at(I, 2)) < 1e-3f && fabsf(tensor_at(I, 3) - 1.0f) < 1e-3f;
     tensor_free(A);
     tensor_free(pi);
     tensor_free(I);
@@ -56,11 +52,11 @@ static int test_eigh(void) {
     float a[]   = {2, 1, 1, 2};
     Tensor* A   = cml_tensor_2d(a, 2, 2);
     EigResult e = cml_eigh(A);
-    int ok      = e.values && e.vectors && fabsf(at(e.values, 0) - 1.0f) < 1e-4f &&
-             fabsf(at(e.values, 1) - 3.0f) < 1e-4f;
+    int ok      = e.values && e.vectors && fabsf(tensor_at(e.values, 0) - 1.0f) < 1e-4f &&
+             fabsf(tensor_at(e.values, 1) - 3.0f) < 1e-4f;
     for (int c = 0; ok && c < 2; c++) {
-        float v0 = at(e.vectors, 0 * 2 + c), v1 = at(e.vectors, 1 * 2 + c);
-        float lam = at(e.values, c);
+        float v0 = tensor_at(e.vectors, 0 * 2 + c), v1 = tensor_at(e.vectors, 1 * 2 + c);
+        float lam = tensor_at(e.values, c);
         ok &= fabsf((2 * v0 + 1 * v1) - lam * v0) < 1e-4f;
         ok &= fabsf((1 * v0 + 2 * v1) - lam * v1) < 1e-4f;
     }

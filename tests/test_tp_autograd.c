@@ -6,22 +6,16 @@
 #include "cml.h"
 #include "distributed/tensor_parallel.h"
 #include "autograd/autograd.h"
+#include "test_harness.h"
 
 #define EPS 1e-4f
-
-static Tensor* mk2d(const float* d, int r, int c) {
-    int shape[2]     = {r, c};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return tensor_from_data(d, shape, 2, &cfg);
-}
 
 int main(void) {
     float w_data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     float x_data[2] = {0.5f, -1.5f};
 
-    Tensor* weight = mk2d(w_data, 4, 2);
-    Tensor* input  = mk2d(x_data, 1, 2);
+    Tensor* weight = f32_mat(w_data, 4, 2);
+    Tensor* input  = f32_mat(x_data, 1, 2);
 
     CMLColumnParallelLinear* cp = cml_column_parallel_create(weight, NULL, 1, 0);
     if (!cp) {

@@ -10,24 +10,6 @@
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
-static Tensor* make_tensor(int d0, int d1) {
-    int shape[2]     = {d0, d1};
-    TensorConfig cfg = {0};
-    return tensor_empty(shape, 2, &cfg);
-}
-
 static Tensor* make_tensor_4d(int n, int c, int h, int w) {
     int shape[4]     = {n, c, h, w};
     TensorConfig cfg = {0};
@@ -85,6 +67,20 @@ static int test_default_options(void) {
            opts.max_fused_ops == CML_SCHEDULE_MAX_FUSED_OPS && opts.estimate_costs == true;
 }
 
+/**
+ * Whether s is one kernel of the given type fusing num_ops ops.
+ * @param s (CMLSchedule*)
+ * @param type (CMLScheduleItemType)
+ * @param num_ops (int)
+ * @return (int)
+ */
+static int one_kernel(CMLSchedule* s, CMLScheduleItemType type, int num_ops) {
+    if (!s || cml_schedule_num_kernels(s) != 1)
+        return 0;
+    const CMLScheduleItem* it = cml_schedule_get_item(s, 0);
+    return it && it->type == type && it->num_ops == num_ops;
+}
+
 static int test_schedule_empty_graph(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
     CMLSchedule* s = cml_schedule_create(g, NULL);
@@ -102,65 +98,30 @@ static int test_schedule_null_graph(void) {
 }
 
 static int test_schedule_single_op(void) {
-    CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(4, 4);
-    Tensor* b      = make_tensor(4, 4);
-    Tensor* ins[2] = {a, b};
-    cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
-    int ok         = (s != NULL && cml_schedule_num_kernels(s) == 1 && s->total_ops == 1);
-    if (ok) {
-        const CMLScheduleItem* it = cml_schedule_get_item(s, 0);
-        ok = (it != NULL && it->type == SCHED_ELEMENTWISE && it->num_ops == 1);
-    }
+    int ok         = one_kernel(s, SCHED_ELEMENTWISE, 1) && s->total_ops == 1;
     cml_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_schedule_elementwise_chain(void) {
-    CMLGraph_t g = cml_ir_new(IR_TARGET_C);
-    Tensor* a    = make_tensor(4, 4);
-    Tensor* b    = make_tensor(4, 4);
-
-    Tensor* ins_add[2] = {a, b};
-    cml_ir_add_uop(g, UOP_ADD, ins_add, 2, NULL);
-
-    Tensor* ins_mul[2] = {a, b};
-    cml_ir_add_uop(g, UOP_MUL, ins_mul, 2, NULL);
-
-    Tensor* ins_neg[1] = {a};
-    cml_ir_add_uop(g, UOP_NEG, ins_neg, 1, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_MUL, UOP_NEG);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
-    int ok         = (s != NULL && cml_schedule_num_kernels(s) == 1 && s->total_ops == 3);
-    if (ok) {
-        const CMLScheduleItem* it = cml_schedule_get_item(s, 0);
-        ok                        = (it && it->type == SCHED_ELEMENTWISE && it->num_ops == 3);
-    }
+    int ok         = one_kernel(s, SCHED_ELEMENTWISE, 3) && s->total_ops == 3;
     cml_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_schedule_reduce_breaks_fusion(void) {
-    CMLGraph_t g = cml_ir_new(IR_TARGET_C);
-    Tensor* a    = make_tensor(4, 4);
-    Tensor* b    = make_tensor(4, 4);
-
-    Tensor* ins_add[2] = {a, b};
-    cml_ir_add_uop(g, UOP_ADD, ins_add, 2, NULL);
-
-    Tensor* ins_sum[1] = {a};
-    cml_ir_add_uop(g, UOP_SUM, ins_sum, 1, NULL);
-
-    Tensor* ins_mul[2] = {a, b};
-    cml_ir_add_uop(g, UOP_MUL, ins_mul, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_SUM, UOP_MUL);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
     int ok         = (s != NULL && s->total_ops == 3 && cml_schedule_num_kernels(s) == 2);
@@ -171,26 +132,20 @@ static int test_schedule_reduce_breaks_fusion(void) {
              (it1 && it1->type == SCHED_ELEMENTWISE && it1->num_ops == 1);
     }
     cml_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_schedule_matmul_item(void) {
     CMLGraph_t g = cml_ir_new(IR_TARGET_C);
-    Tensor* a    = make_tensor(4, 8);
-    Tensor* b    = make_tensor(8, 4);
+    Tensor* a    = empty_mat(4, 8);
+    Tensor* b    = empty_mat(8, 4);
 
     Tensor* ins[2] = {a, b};
     cml_ir_add_uop(g, UOP_MATMUL, ins, 2, NULL);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
-    int ok         = (s != NULL && cml_schedule_num_kernels(s) == 1);
-    if (ok) {
-        const CMLScheduleItem* it = cml_schedule_get_item(s, 0);
-        ok                        = (it && it->type == SCHED_MATMUL && it->num_ops == 1);
-    }
+    int ok         = one_kernel(s, SCHED_MATMUL, 1);
     cml_schedule_free(s);
     cml_ir_free(g);
     tensor_free(a);
@@ -200,9 +155,9 @@ static int test_schedule_matmul_item(void) {
 
 static int test_schedule_matmul_bias_fused(void) {
     CMLGraph_t g = cml_ir_new(IR_TARGET_C);
-    Tensor* a    = make_tensor(4, 8);
-    Tensor* b    = make_tensor(8, 4);
-    Tensor* bias = make_tensor(1, 4);
+    Tensor* a    = empty_mat(4, 8);
+    Tensor* b    = empty_mat(8, 4);
+    Tensor* bias = empty_mat(1, 4);
 
     Tensor* ins_mm[2] = {a, b};
     cml_ir_add_uop(g, UOP_MATMUL, ins_mm, 2, NULL);
@@ -211,11 +166,7 @@ static int test_schedule_matmul_bias_fused(void) {
     cml_ir_add_uop(g, UOP_ADD, ins_add, 2, NULL);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
-    int ok         = (s != NULL && cml_schedule_num_kernels(s) == 1);
-    if (ok) {
-        const CMLScheduleItem* it = cml_schedule_get_item(s, 0);
-        ok                        = (it && it->type == SCHED_MATMUL && it->num_ops == 2);
-    }
+    int ok         = one_kernel(s, SCHED_MATMUL, 2);
     cml_schedule_free(s);
     cml_ir_free(g);
     tensor_free(a);
@@ -225,18 +176,8 @@ static int test_schedule_matmul_bias_fused(void) {
 }
 
 static int test_schedule_fusion_ratio(void) {
-    CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
-    Tensor* a       = make_tensor(4, 4);
-    Tensor* b       = make_tensor(4, 4);
-    Tensor* ins2[2] = {a, b};
-    Tensor* ins1[1] = {a};
-
-    cml_ir_add_uop(g, UOP_ADD, ins2, 2, NULL);
-    cml_ir_add_uop(g, UOP_MUL, ins2, 2, NULL);
-    cml_ir_add_uop(g, UOP_SUB, ins2, 2, NULL);
-    cml_ir_add_uop(g, UOP_NEG, ins1, 1, NULL);
-    cml_ir_add_uop(g, UOP_EXP, ins1, 1, NULL);
-    cml_ir_add_uop(g, UOP_SIGMOID, ins1, 1, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_MUL, UOP_SUB, UOP_NEG, UOP_EXP, UOP_SIGMOID);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
     int ok         = (s != NULL && s->total_ops == 6 && s->total_kernels == 1);
@@ -245,21 +186,13 @@ static int test_schedule_fusion_ratio(void) {
         ok          = (ratio > 5.5f && ratio < 6.5f);
     }
     cml_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_schedule_no_fusion(void) {
-    CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(4, 4);
-    Tensor* b      = make_tensor(4, 4);
-    Tensor* ins[2] = {a, b};
-
-    cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
-    cml_ir_add_uop(g, UOP_MUL, ins, 2, NULL);
-    cml_ir_add_uop(g, UOP_SUB, ins, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_MUL, UOP_SUB);
 
     CMLScheduleOptions opts = cml_schedule_default_options();
     opts.enable_fusion      = false;
@@ -267,15 +200,13 @@ static int test_schedule_no_fusion(void) {
     CMLSchedule* s = cml_schedule_create(g, &opts);
     int ok         = (s != NULL && s->total_ops == 3 && cml_schedule_num_kernels(s) == 3);
     cml_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_schedule_unfolded_movement_follows_producer(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(4, 4);
+    Tensor* a      = empty_mat(4, 4);
     Tensor* ins[2] = {a, a};
     cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
     Tensor* sum   = tensor_from_ir_node(cml_ir_get_tail(g), g);
@@ -298,7 +229,7 @@ static int test_schedule_unfolded_movement_follows_producer(void) {
 
 static int test_schedule_shared_intermediate_is_output(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(4, 4);
+    Tensor* a      = empty_mat(4, 4);
     Tensor* ins[2] = {a, a};
     cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
     Tensor* t0     = tensor_from_ir_node(cml_ir_get_tail(g), g);
@@ -322,7 +253,7 @@ static int test_schedule_shared_intermediate_is_output(void) {
 
 static int test_schedule_print(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(2, 2);
+    Tensor* a      = empty_mat(2, 2);
     Tensor* ins[1] = {a};
     cml_ir_add_uop(g, UOP_NEG, ins, 1, NULL);
 
@@ -337,7 +268,7 @@ static int test_schedule_print(void) {
 
 static int test_schedule_to_string(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(2, 2);
+    Tensor* a      = empty_mat(2, 2);
     Tensor* ins[1] = {a};
     cml_ir_add_uop(g, UOP_NEG, ins, 1, NULL);
 
@@ -362,7 +293,7 @@ static int test_schedule_free_null(void) {
 
 static int test_schedule_get_item_bounds(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(2, 2);
+    Tensor* a      = empty_mat(2, 2);
     Tensor* ins[1] = {a};
     cml_ir_add_uop(g, UOP_NEG, ins, 1, NULL);
 
@@ -378,29 +309,20 @@ static int test_schedule_get_item_bounds(void) {
 static int test_schedule_num_kernels_null(void) { return cml_schedule_num_kernels(NULL) == 0; }
 
 static int test_schedule_movement_folded(void) {
-    CMLGraph_t g    = cml_ir_new(IR_TARGET_C);
-    Tensor* a       = make_tensor(4, 4);
-    Tensor* b       = make_tensor(4, 4);
-    Tensor* ins2[2] = {a, b};
-    Tensor* ins1[1] = {a};
-
-    cml_ir_add_uop(g, UOP_ADD, ins2, 2, NULL);
-    cml_ir_add_uop(g, UOP_RESHAPE, ins1, 1, NULL);
-    cml_ir_add_uop(g, UOP_MUL, ins2, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD, UOP_RESHAPE, UOP_MUL);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
     int ok         = (s != NULL && cml_schedule_num_kernels(s) == 1 && s->total_ops == 3);
     cml_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_schedule_custom_op(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(4, 4);
-    Tensor* idx    = make_tensor(4, 1);
+    Tensor* a      = empty_mat(4, 4);
+    Tensor* idx    = empty_mat(4, 1);
     Tensor* ins[2] = {a, idx};
     cml_ir_add_uop(g, UOP_GATHER, ins, 2, NULL);
 
@@ -439,16 +361,12 @@ static int test_schedule_conv_item(void) {
 
 static int test_schedule_standalone_reduce(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make_tensor(4, 4);
+    Tensor* a      = empty_mat(4, 4);
     Tensor* ins[1] = {a};
     cml_ir_add_uop(g, UOP_SUM, ins, 1, NULL);
 
     CMLSchedule* s = cml_schedule_create(g, NULL);
-    int ok         = (s != NULL && cml_schedule_num_kernels(s) == 1);
-    if (ok) {
-        const CMLScheduleItem* it = cml_schedule_get_item(s, 0);
-        ok                        = (it && it->type == SCHED_REDUCE && it->num_ops == 1);
-    }
+    int ok         = one_kernel(s, SCHED_REDUCE, 1);
     cml_schedule_free(s);
     cml_ir_free(g);
     tensor_free(a);
@@ -458,35 +376,35 @@ static int test_schedule_standalone_reduce(void) {
 int main(void) {
     printf("\ntest_schedule\n\n");
 
-    RUN_TEST(test_is_elementwise);
-    RUN_TEST(test_is_reduction);
-    RUN_TEST(test_is_movement);
-    RUN_TEST(test_can_fuse_elementwise);
-    RUN_TEST(test_cannot_fuse_after_reduce);
-    RUN_TEST(test_can_fuse_before_reduce);
-    RUN_TEST(test_can_fuse_matmul_elementwise);
-    RUN_TEST(test_movement_fuses_with_anything);
-    RUN_TEST(test_default_options);
-    RUN_TEST(test_schedule_empty_graph);
-    RUN_TEST(test_schedule_null_graph);
-    RUN_TEST(test_schedule_single_op);
-    RUN_TEST(test_schedule_elementwise_chain);
-    RUN_TEST(test_schedule_reduce_breaks_fusion);
-    RUN_TEST(test_schedule_matmul_item);
-    RUN_TEST(test_schedule_matmul_bias_fused);
-    RUN_TEST(test_schedule_fusion_ratio);
-    RUN_TEST(test_schedule_no_fusion);
-    RUN_TEST(test_schedule_unfolded_movement_follows_producer);
-    RUN_TEST(test_schedule_shared_intermediate_is_output);
-    RUN_TEST(test_schedule_print);
-    RUN_TEST(test_schedule_to_string);
-    RUN_TEST(test_schedule_free_null);
-    RUN_TEST(test_schedule_get_item_bounds);
-    RUN_TEST(test_schedule_num_kernels_null);
-    RUN_TEST(test_schedule_movement_folded);
-    RUN_TEST(test_schedule_custom_op);
-    RUN_TEST(test_schedule_conv_item);
-    RUN_TEST(test_schedule_standalone_reduce);
+    TEST(is_elementwise);
+    TEST(is_reduction);
+    TEST(is_movement);
+    TEST(can_fuse_elementwise);
+    TEST(cannot_fuse_after_reduce);
+    TEST(can_fuse_before_reduce);
+    TEST(can_fuse_matmul_elementwise);
+    TEST(movement_fuses_with_anything);
+    TEST(default_options);
+    TEST(schedule_empty_graph);
+    TEST(schedule_null_graph);
+    TEST(schedule_single_op);
+    TEST(schedule_elementwise_chain);
+    TEST(schedule_reduce_breaks_fusion);
+    TEST(schedule_matmul_item);
+    TEST(schedule_matmul_bias_fused);
+    TEST(schedule_fusion_ratio);
+    TEST(schedule_no_fusion);
+    TEST(schedule_unfolded_movement_follows_producer);
+    TEST(schedule_shared_intermediate_is_output);
+    TEST(schedule_print);
+    TEST(schedule_to_string);
+    TEST(schedule_free_null);
+    TEST(schedule_get_item_bounds);
+    TEST(schedule_num_kernels_null);
+    TEST(schedule_movement_folded);
+    TEST(schedule_custom_op);
+    TEST(schedule_conv_item);
+    TEST(schedule_standalone_reduce);
 
     return TEST_SUMMARY();
 }

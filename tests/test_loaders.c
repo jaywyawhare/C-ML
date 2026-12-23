@@ -112,20 +112,9 @@ static int test_imagenet_open(void) {
     CMLImageNetLoader* loader = cml_imagenet_open(dir, 16);
     if (!loader)
         return 0;
-    if (loader->num_samples != 3) {
-        cml_imagenet_free(loader);
-        return 0;
-    }
-    if (loader->num_classes != 2) {
-        cml_imagenet_free(loader);
-        return 0;
-    }
-    if (loader->image_size != 16) {
-        cml_imagenet_free(loader);
-        return 0;
-    }
+    int ok = loader->num_samples == 3 && loader->num_classes == 2 && loader->image_size == 16;
     cml_imagenet_free(loader);
-    return 1;
+    return ok;
 }
 
 static int test_imagenet_load_batch(void) {
@@ -141,20 +130,10 @@ static int test_imagenet_load_batch(void) {
         cml_imagenet_free(loader);
         return 0;
     }
-    if (ds->num_samples != 2) {
-        dataset_free(ds);
-        cml_imagenet_free(loader);
-        return 0;
-    }
-    if (ds->input_size != 3 * 4 * 4) {
-        dataset_free(ds);
-        cml_imagenet_free(loader);
-        return 0;
-    }
-
+    int ok = ds->num_samples == 2 && ds->input_size == 3 * 4 * 4;
     dataset_free(ds);
     cml_imagenet_free(loader);
-    return 1;
+    return ok;
 }
 
 static int test_load_image_folder(void) {
@@ -164,12 +143,9 @@ static int test_load_image_folder(void) {
     Dataset* ds = cml_load_image_folder(dir, 4);
     if (!ds)
         return 0;
-    if (ds->num_samples != 3) {
-        dataset_free(ds);
-        return 0;
-    }
+    int ok = ds->num_samples == 3;
     dataset_free(ds);
-    return 1;
+    return ok;
 }
 
 static int test_squad_open(void) {
@@ -179,24 +155,11 @@ static int test_squad_open(void) {
     CMLSQuADLoader* loader = cml_squad_open(path);
     if (!loader)
         return 0;
-    if (loader->num_samples != 1) {
-        cml_squad_free(loader);
-        return 0;
-    }
-    if (strcmp(loader->questions[0], "What color is the fox?") != 0) {
-        cml_squad_free(loader);
-        return 0;
-    }
-    if (strcmp(loader->answers[0], "brown") != 0) {
-        cml_squad_free(loader);
-        return 0;
-    }
-    if (loader->answer_starts[0] != 10) {
-        cml_squad_free(loader);
-        return 0;
-    }
+    int ok = loader->num_samples == 1 &&
+             strcmp(loader->questions[0], "What color is the fox?") == 0 &&
+             strcmp(loader->answers[0], "brown") == 0 && loader->answer_starts[0] == 10;
     cml_squad_free(loader);
-    return 1;
+    return ok;
 }
 
 static int test_librispeech_open(void) {
@@ -206,20 +169,10 @@ static int test_librispeech_open(void) {
     CMLLibriSpeechLoader* loader = cml_librispeech_open(dir);
     if (!loader)
         return 0;
-    if (loader->num_samples != 1) {
-        cml_librispeech_free(loader);
-        return 0;
-    }
-    if (strcmp(loader->transcripts[0], "HELLO WORLD") != 0) {
-        cml_librispeech_free(loader);
-        return 0;
-    }
-    if (loader->sample_rate != 16000) {
-        cml_librispeech_free(loader);
-        return 0;
-    }
+    int ok = loader->num_samples == 1 && strcmp(loader->transcripts[0], "HELLO WORLD") == 0 &&
+             loader->sample_rate == 16000;
     cml_librispeech_free(loader);
-    return 1;
+    return ok;
 }
 
 /**

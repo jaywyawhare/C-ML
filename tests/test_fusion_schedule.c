@@ -14,9 +14,6 @@
         cml_reset_ir_context();                                                                    \
     } while (0)
 
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static int kernel_count_for(Tensor* out) {
     if (!out)
         return -1;
@@ -171,63 +168,31 @@ static int test_movement_ops_no_kernel(void) {
     return (k >= 0);
 }
 
-static int test_matmul_single_kernel(void) {
-    int sa[]  = {16, 32};
-    int sb[]  = {32, 16};
-    Tensor* A = tensor_rand(sa, 2, &cpu_f32);
-    if (!A)
-        return 0;
-    Tensor* B = tensor_rand(sb, 2, &cpu_f32);
-    if (!B) {
-        tensor_free(A);
-        return 0;
-    }
-    Tensor* C = uop_matmul(A, B);
-    if (!C) {
-        tensor_free(A);
-        tensor_free(B);
-        return 0;
-    }
+/**
+ * Kernels scheduled for a matmul, optionally squared element-wise.
+ * @param squared (bool)
+ * @return (int) -1 on failure
+ */
+static int matmul_kernel_count(bool squared) {
+    int sa[]    = {16, 32};
+    int sb[]    = {32, 16};
+    Tensor* A   = tensor_rand(sa, 2, &cpu_f32);
+    Tensor* B   = tensor_rand(sb, 2, &cpu_f32);
+    Tensor* C   = A && B ? uop_matmul(A, B) : NULL;
+    Tensor* out = C && squared ? uop_mul(C, C) : C;
 
-    int k = kernel_count_for(C);
+    int k = out ? kernel_count_for(out) : -1;
+    if (out != C)
+        tensor_free(out);
     tensor_free(A);
     tensor_free(B);
     tensor_free(C);
-    return (k >= 0);
+    return k;
 }
 
-static int test_matmul_then_elementwise(void) {
-    int sa[]  = {16, 32};
-    int sb[]  = {32, 16};
-    Tensor* A = tensor_rand(sa, 2, &cpu_f32);
-    if (!A)
-        return 0;
-    Tensor* B = tensor_rand(sb, 2, &cpu_f32);
-    if (!B) {
-        tensor_free(A);
-        return 0;
-    }
-    Tensor* C = uop_matmul(A, B);
-    if (!C) {
-        tensor_free(A);
-        tensor_free(B);
-        return 0;
-    }
-    Tensor* out = uop_mul(C, C);
-    if (!out) {
-        tensor_free(A);
-        tensor_free(B);
-        tensor_free(C);
-        return 0;
-    }
+static int test_matmul_single_kernel(void) { return matmul_kernel_count(false) >= 0; }
 
-    int k = kernel_count_for(out);
-    tensor_free(A);
-    tensor_free(B);
-    tensor_free(C);
-    tensor_free(out);
-    return (k >= 0);
-}
+static int test_matmul_then_elementwise(void) { return matmul_kernel_count(true) >= 0; }
 
 static int test_fusion_ratio_positive(void) {
     int shape[] = {128};
@@ -366,13 +331,7 @@ static int test_schedule_item_access(void) {
     }
     for (int i = 0; i < n; i++) {
         const CMLScheduleItem* item = cml_schedule_get_item(sched, i);
-        if (!item) {
-            cml_schedule_free(sched);
-            tensor_free(x);
-            tensor_free(out);
-            return 0;
-        }
-        if (item->num_ops < 1) {
+        if (!item || item->num_ops < 1) {
             cml_schedule_free(sched);
             tensor_free(x);
             tensor_free(out);

@@ -8,9 +8,6 @@
 #include "test_harness.h"
 #include "test_require.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Sum every element of t into a scalar.
  * @param t (Tensor*)
@@ -28,7 +25,7 @@ static Tensor* sum_all(Tensor* t) {
 static int test_erfc_tail_precision(void) {
     cml_reset_ir_context();
     float d[4] = {4.0f, 6.0f, -1.0f, 0.5f};
-    Tensor* x  = tensor_from_data(d, (int[]){4}, 1, &cfg);
+    Tensor* x  = tensor_from_data(d, (int[]){4}, 1, &cpu_f32);
     REQUIRE(x);
     Tensor* y = uop_erfc(x);
     REQUIRE(y && y->ir_node && !y->is_executed);
@@ -54,7 +51,7 @@ static int test_erfc_tail_precision(void) {
 static int test_erfc_gradient(void) {
     cml_reset_ir_context();
     float d[3] = {-0.7f, 0.2f, 1.3f};
-    Tensor* x  = tensor_from_data(d, (int[]){3}, 1, &cfg);
+    Tensor* x  = tensor_from_data(d, (int[]){3}, 1, &cpu_f32);
     REQUIRE(x);
     cml_set_requires_grad(x, true);
     Tensor* loss = sum_all(uop_erfc(x));
@@ -82,7 +79,7 @@ static int test_erfc_gradient(void) {
 static int test_cast_is_lazy(void) {
     cml_reset_ir_context();
     float d[4] = {1.5f, -2.7f, 3.1f, 4.9f};
-    Tensor* x  = tensor_from_data(d, (int[]){4}, 1, &cfg);
+    Tensor* x  = tensor_from_data(d, (int[]){4}, 1, &cpu_f32);
     REQUIRE(x);
     Tensor* c = tensor_cast(x, DTYPE_INT32);
     Tensor* f = tensor_cast(x, DTYPE_FLOAT64);
@@ -130,7 +127,7 @@ static int test_cast_int_exact(void) {
 static int test_cast_gradient(void) {
     cml_reset_ir_context();
     float d[3] = {0.5f, -1.5f, 2.0f};
-    Tensor* x  = tensor_from_data(d, (int[]){3}, 1, &cfg);
+    Tensor* x  = tensor_from_data(d, (int[]){3}, 1, &cpu_f32);
     REQUIRE(x);
     cml_set_requires_grad(x, true);
     Tensor* h = tensor_cast(x, DTYPE_FLOAT64);
@@ -162,8 +159,8 @@ static int test_cast_gradient(void) {
 static int test_cast_feeds_rnn_cell(void) {
     cml_reset_ir_context();
     float ih[3] = {0.3f, -0.2f, 0.5f}, hh[3] = {0.1f, 0.2f, -0.1f};
-    Tensor* a = tensor_from_data(ih, (int[]){1, 3}, 2, &cfg);
-    Tensor* b = tensor_from_data(hh, (int[]){1, 3}, 2, &cfg);
+    Tensor* a = tensor_from_data(ih, (int[]){1, 3}, 2, &cpu_f32);
+    Tensor* b = tensor_from_data(hh, (int[]){1, 3}, 2, &cpu_f32);
     REQUIRE(a && b);
     Tensor* ab = tensor_cast(a, DTYPE_BFLOAT16);
     Tensor* bb = tensor_cast(b, DTYPE_BFLOAT16);

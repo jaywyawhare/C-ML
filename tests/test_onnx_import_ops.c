@@ -238,6 +238,39 @@ static RunResult run_model(Buf* nodes, int nn, Buf* inits, int ni, const int64_t
     return rr;
 }
 
+/**
+ * run_model with an unused one-element "X", for graphs fed by initializers alone.
+ * @param nodes (Buf*)
+ * @param nn (int)
+ * @param inits (Buf*)
+ * @param ni (int)
+ * @param out_names (const char**)
+ * @param nout (int)
+ * @return (RunResult)
+ */
+static RunResult run_inits(Buf* nodes, int nn, Buf* inits, int ni, const char** out_names,
+                           int nout) {
+    return run_model(nodes, nn, inits, ni, (int64_t[]){1}, 1, (float[]){0}, out_names, nout);
+}
+
+/**
+ * Run a single node with output "Y" whose inputs are all initializers.
+ * @param op (const char*)
+ * @param ins (const char**)
+ * @param nin (int)
+ * @param attrs (Buf*)
+ * @param nattr (int)
+ * @param inits (Buf*)
+ * @param ni (int)
+ * @return (RunResult)
+ */
+static RunResult run_op(const char* op, const char** ins, int nin, Buf* attrs, int nattr,
+                        Buf* inits, int ni) {
+    const char* out = "Y";
+    Buf node        = make_node(op, ins, nin, &out, 1, attrs, nattr);
+    return run_inits(&node, 1, inits, ni, &out, 1);
+}
+
 #define FREE_MODEL(rr)                                                                             \
     do {                                                                                           \
         for (int fm_i = 0; fm_i < 8; fm_i++)                                                       \
@@ -341,13 +374,9 @@ static void test_expand(void) {
         init_f32("X0", xdims, 1, xd, 3),
         init_i64("S", sdims, 1, shape, 2),
     };
-    const char* ins[]  = {"X0", "S"};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("Expand", ins, 2, outs, 1, NULL, 0)};
+    const char* ins[] = {"X0", "S"};
 
-    float dummy[1]   = {0};
-    int64_t ddims[1] = {1};
-    RunResult rr     = run_model(nodes, 1, inits, 2, ddims, 1, dummy, outs, 1);
+    RunResult rr = run_op("Expand", ins, 2, NULL, 0, inits, 2);
     CHECK("expand: run", rr.rc == 0);
     float ref[6] = {1, 2, 3, 1, 2, 3};
     CHECK("expand: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 6));
@@ -365,13 +394,9 @@ static void test_tile(void) {
         init_f32("D", dims2, 2, xd, 4),
         init_i64("R", rdims, 1, reps, 2),
     };
-    const char* ins[]  = {"D", "R"};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("Tile", ins, 2, outs, 1, NULL, 0)};
+    const char* ins[] = {"D", "R"};
 
-    float dummy[1]   = {0};
-    int64_t ddims[1] = {1};
-    RunResult rr     = run_model(nodes, 1, inits, 2, ddims, 1, dummy, outs, 1);
+    RunResult rr = run_op("Tile", ins, 2, NULL, 0, inits, 2);
     CHECK("tile: run", rr.rc == 0);
     int shp[2]   = {4, 2};
     float ref[8] = {1, 2, 3, 4, 1, 2, 3, 4};
@@ -389,13 +414,9 @@ static void test_range(void) {
         init_f32("L", scalar, 1, &lv, 1),
         init_f32("D", scalar, 1, &dv, 1),
     };
-    const char* ins[]  = {"S", "L", "D"};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("Range", ins, 3, outs, 1, NULL, 0)};
+    const char* ins[] = {"S", "L", "D"};
 
-    float dummy[1]   = {0};
-    int64_t ddims[1] = {1};
-    RunResult rr     = run_model(nodes, 1, inits, 3, ddims, 1, dummy, outs, 1);
+    RunResult rr = run_op("Range", ins, 3, NULL, 0, inits, 3);
     CHECK("range: run", rr.rc == 0);
     float ref[3] = {1.5f, 2.5f, 3.5f};
     CHECK("range: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 3));
@@ -424,43 +445,35 @@ static void test_cumsum_variants(void) {
     printf("Test: CumSum (exclusive/reverse)\n");
     float xd[6]        = {1, 2, 3, 4, 5, 6};
     int64_t dims2[2]   = {2, 3};
-    int64_t axis1[1]   = {1};
     const char* ins[]  = {"X", "A"};
     const char* outs[] = {"Y"};
-    float dummy_axis[1];
-    (void)dummy_axis;
-
-    {
-        Buf inits[1] = {init_i64("A", axis1, 1, (int64_t[]){1}, 1)};
-        Buf attrs[1] = {attr_int("exclusive", 1)};
-        Buf nodes[1] = {make_node("CumSum", ins, 2, outs, 1, attrs, 1)};
-        RunResult rr = run_model(nodes, 1, inits, 1, dims2, 2, xd, outs, 1);
-        float ref[6] = {0, 1, 3, 0, 4, 9};
-        CHECK("cumsum exclusive", rr.rc == 0 && out_matches(rr.outs[0], ref, 6));
-        FREE_MODEL(rr);
-    }
-    {
-        Buf inits[1] = {init_i64("A", axis1, 1, (int64_t[]){1}, 1)};
-        Buf attrs[1] = {attr_int("reverse", 1)};
-        Buf nodes[1] = {make_node("CumSum", ins, 2, outs, 1, attrs, 1)};
-        RunResult rr = run_model(nodes, 1, inits, 1, dims2, 2, xd, outs, 1);
-        float ref[6] = {6, 5, 3, 15, 11, 6};
-        CHECK("cumsum reverse", rr.rc == 0 && out_matches(rr.outs[0], ref, 6));
-        FREE_MODEL(rr);
-    }
-    {
-        Buf inits[1] = {init_i64("A", axis1, 1, (int64_t[]){1}, 1)};
-        Buf attrs[2] = {attr_int("reverse", 1), attr_int("exclusive", 1)};
-        Buf nodes[1] = {make_node("CumSum", ins, 2, outs, 1, attrs, 2)};
-        RunResult rr = run_model(nodes, 1, inits, 1, dims2, 2, xd, outs, 1);
-        float ref[6] = {5, 3, 0, 11, 6, 0};
-        CHECK("cumsum reverse+exclusive", rr.rc == 0 && out_matches(rr.outs[0], ref, 6));
+    Buf inits[1]       = {init_i64("A", (int64_t[]){1}, 1, (int64_t[]){1}, 1)};
+    Buf attrs[3] = {attr_int("exclusive", 1), attr_int("reverse", 1), attr_int("exclusive", 1)};
+    static const struct {
+        const char* name;
+        int first_attr, nattr;
+        float ref[6];
+    } cases[] = {
+        {"cumsum exclusive", 0, 1, {0, 1, 3, 0, 4, 9}},
+        {"cumsum reverse", 1, 1, {6, 5, 3, 15, 11, 6}},
+        {"cumsum reverse+exclusive", 1, 2, {5, 3, 0, 11, 6, 0}},
+    };
+    for (int c = 0; c < 3; c++) {
+        Buf node =
+            make_node("CumSum", ins, 2, outs, 1, attrs + cases[c].first_attr, cases[c].nattr);
+        RunResult rr = run_model(&node, 1, inits, 1, dims2, 2, xd, outs, 1);
+        CHECK(cases[c].name, rr.rc == 0 && out_matches(rr.outs[0], cases[c].ref, 6));
         FREE_MODEL(rr);
     }
 }
 
-static void test_resize_align_corners(void) {
-    printf("Test: Resize (linear, align_corners)\n");
+/**
+ * Resize a 2x2 image to 3x3 with mode=linear and compare with a direct bilinear evaluation.
+ * @param label (const char*)
+ * @param align (bool) - align_corners rather than the default half_pixel
+ * @return (void)
+ */
+static void resize_linear_case(const char* label, bool align) {
     float xd[4]      = {1, 2, 3, 4};
     int64_t dims4[4] = {1, 1, 2, 2};
     int64_t zdims[1] = {4};
@@ -474,31 +487,44 @@ static void test_resize_align_corners(void) {
         init_f32("X0", dims4, 4, xd, 4),
         init_i64("SZ", zdims, 1, sizes, 4),
     };
-    const char* ins[]  = {"X0", "", "", "SZ"};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("Resize", ins, 4, outs, 1, attrs, 2)};
+    const char* ins[] = {"X0", "", "", "SZ"};
+    RunResult rr      = run_op("Resize", ins, 4, attrs, align ? 2 : 1, inits, 2);
+    char name[64];
+    snprintf(name, sizeof(name), "%s: run", label);
+    CHECK(name, rr.rc == 0);
 
-    float dummy[1] = {0};
-    int64_t dd1[1] = {1};
-    RunResult rr   = run_model(nodes, 1, inits, 2, dd1, 1, dummy, outs, 1);
-    CHECK("resize_align_corners: run", rr.rc == 0);
-
-    float ref[9];
+    float u[3], ref[9];
+    for (int i = 0; i < 3; i++) {
+        u[i] = align ? (float)i * 0.5f : ((float)i + 0.5f) * (2.0f / 3.0f) - 0.5f;
+        if (u[i] < 0)
+            u[i] = 0;
+        if (u[i] > 1)
+            u[i] = 1;
+    }
     for (int oy = 0; oy < 3; oy++) {
-        float uy = (float)oy * 0.5f;
-        int y0 = (int)uy, y1 = (y0 + 1 < 2) ? y0 + 1 : 1;
-        float wy = uy - (float)y0;
+        int y0 = (int)u[oy], y1 = (y0 + 1 < 2) ? y0 + 1 : 1;
+        float wy = u[oy] - (float)y0;
         for (int ox = 0; ox < 3; ox++) {
-            float ux = (float)ox * 0.5f;
-            int x0 = (int)ux, x1 = (x0 + 1 < 2) ? x0 + 1 : 1;
-            float wx         = ux - (float)x0;
+            int x0 = (int)u[ox], x1 = (x0 + 1 < 2) ? x0 + 1 : 1;
+            float wx         = u[ox] - (float)x0;
             ref[oy * 3 + ox] = xd[y0 * 2 + x0] * (1 - wy) * (1 - wx) +
                                xd[y0 * 2 + x1] * (1 - wy) * wx + xd[y1 * 2 + x0] * wy * (1 - wx) +
                                xd[y1 * 2 + x1] * wy * wx;
         }
     }
-    CHECK("resize_align_corners: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 9));
+    snprintf(name, sizeof(name), "%s: values", label);
+    CHECK(name, rr.rc == 0 && out_matches(rr.outs[0], ref, 9));
     FREE_MODEL(rr);
+}
+
+static void test_resize_align_corners(void) {
+    printf("Test: Resize (linear, align_corners)\n");
+    resize_linear_case("resize_align_corners", true);
+}
+
+static void test_resize_linear(void) {
+    printf("Test: Resize (linear)\n");
+    resize_linear_case("resize_linear", false);
 }
 
 static void test_scatter_nd(void) {
@@ -515,13 +541,9 @@ static void test_scatter_nd(void) {
         init_i64("IDX", idims, 2, indices, 4),
         init_f32("UPD", udims, 1, upd, 4),
     };
-    const char* ins[]  = {"DATA", "IDX", "UPD"};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("ScatterND", ins, 3, outs, 1, NULL, 0)};
+    const char* ins[] = {"DATA", "IDX", "UPD"};
 
-    float dummy[1] = {0};
-    int64_t dd1[1] = {1};
-    RunResult rr   = run_model(nodes, 1, inits, 3, dd1, 1, dummy, outs, 1);
+    RunResult rr = run_op("ScatterND", ins, 3, NULL, 0, inits, 3);
     CHECK("scatternd: run", rr.rc == 0);
     float ref[8] = {0, 1, 90, 91, 92, 93, 6, 7};
     CHECK("scatternd: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 8));
@@ -538,7 +560,7 @@ static void test_scatter_nd(void) {
         init_f32("UPD", u2dims, 2, u2, 3),
     };
     FREE_MODEL(rr);
-    RunResult rr2 = run_model(nodes, 1, inits2, 3, dd1, 1, dummy, outs, 1);
+    RunResult rr2 = run_op("ScatterND", ins, 3, NULL, 0, inits2, 3);
     float ref2[6] = {0, 0, 0, 7, 8, 9};
     CHECK("scatternd: negative index", rr2.rc == 0 && out_matches(rr2.outs[0], ref2, 6));
     FREE_MODEL(rr2);
@@ -552,7 +574,7 @@ static void test_scatter_nd(void) {
         init_i64("IDX", oob_dims, 2, oob_idx, 1),
         init_f32("UPD", u3dims, 1, u3, 1),
     };
-    RunResult rr3 = run_model(nodes, 1, inits3, 3, dd1, 1, dummy, outs, 1);
+    RunResult rr3 = run_op("ScatterND", ins, 3, NULL, 0, inits3, 3);
     CHECK("scatternd: out-of-range index refused", rr3.rc != 0);
     FREE_MODEL(rr3);
 }
@@ -569,13 +591,9 @@ static void test_resize_nearest(void) {
         init_f32("X0", dims4, 4, xd, 4),
         init_f32("SC", sdims, 1, scales, 4),
     };
-    const char* ins[]  = {"X0", "", "SC", ""};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("Resize", ins, 4, outs, 1, attrs, 1)};
+    const char* ins[] = {"X0", "", "SC", ""};
 
-    float dummy[1] = {0};
-    int64_t dd1[1] = {1};
-    RunResult rr   = run_model(nodes, 1, inits, 2, dd1, 1, dummy, outs, 1);
+    RunResult rr = run_op("Resize", ins, 4, attrs, 1, inits, 2);
     CHECK("resize_nearest: run", rr.rc == 0);
     float ref[16];
     int smap[4] = {0, 0, 1, 1};
@@ -586,60 +604,10 @@ static void test_resize_nearest(void) {
     FREE_MODEL(rr);
 }
 
-static void test_resize_linear(void) {
-    printf("Test: Resize (linear)\n");
-    float xd[4]      = {1, 2, 3, 4};
-    int64_t dims4[4] = {1, 1, 2, 2};
-    int64_t zdims[1] = {4};
-    int64_t sizes[4] = {1, 1, 3, 3};
-
-    Buf attrs[1] = {attr_str("mode", "linear")};
-    Buf inits[2] = {
-        init_f32("X0", dims4, 4, xd, 4),
-        init_i64("SZ", zdims, 1, sizes, 4),
-    };
-    const char* ins[]  = {"X0", "", "", "SZ"};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("Resize", ins, 4, outs, 1, attrs, 1)};
-
-    float dummy[1] = {0};
-    int64_t dd1[1] = {1};
-    RunResult rr   = run_model(nodes, 1, inits, 2, dd1, 1, dummy, outs, 1);
-    CHECK("resize_linear: run", rr.rc == 0);
-
-    float ref[9];
-    for (int oy = 0; oy < 3; oy++) {
-        float uy = ((float)oy + 0.5f) * (2.0f / 3.0f) - 0.5f;
-        if (uy < 0)
-            uy = 0;
-        if (uy > 1)
-            uy = 1;
-        int y0 = (int)uy, y1 = (y0 + 1 < 2) ? y0 + 1 : 1;
-        float wy = uy - (float)y0;
-        for (int ox = 0; ox < 3; ox++) {
-            float ux = ((float)ox + 0.5f) * (2.0f / 3.0f) - 0.5f;
-            if (ux < 0)
-                ux = 0;
-            if (ux > 1)
-                ux = 1;
-            int x0 = (int)ux, x1 = (x0 + 1 < 2) ? x0 + 1 : 1;
-            float wx         = ux - (float)x0;
-            ref[oy * 3 + ox] = xd[y0 * 2 + x0] * (1 - wy) * (1 - wx) +
-                               xd[y0 * 2 + x1] * (1 - wy) * wx + xd[y1 * 2 + x0] * wy * (1 - wx) +
-                               xd[y1 * 2 + x1] * wy * wx;
-        }
-    }
-    CHECK("resize_linear: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 9));
-    FREE_MODEL(rr);
-}
-
 static void test_reduce_ops(void) {
     printf("Test: ReduceMin/Max/Prod/Sum/Mean\n");
-    float xd[6]        = {1, 5, 2, 7, 3, 6};
-    int64_t dims2[2]   = {2, 3};
-    float dummy[1]     = {0};
-    int64_t dd1[1]     = {1};
-    const char* outs[] = {"Y"};
+    float xd[6]      = {1, 5, 2, 7, 3, 6};
+    int64_t dims2[2] = {2, 3};
 
     {
         int64_t axes[1] = {1};
@@ -649,8 +617,7 @@ static void test_reduce_ops(void) {
         };
         Buf inits[1]      = {init_f32("X0", dims2, 2, xd, 6)};
         const char* ins[] = {"X0"};
-        Buf nodes[1]      = {make_node("ReduceMin", ins, 1, outs, 1, attrs, 2)};
-        RunResult rr      = run_model(nodes, 1, inits, 1, dd1, 1, dummy, outs, 1);
+        RunResult rr      = run_op("ReduceMin", ins, 1, attrs, 2, inits, 1);
         float ref[2]      = {1, 3};
         CHECK("reducemin: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 2));
         FREE_MODEL(rr);
@@ -660,8 +627,7 @@ static void test_reduce_ops(void) {
         Buf attrs[1]      = {attr_int("noop_with_empty_axes", 0)};
         Buf inits[1]      = {init_f32("X0", dims2, 2, xd, 6)};
         const char* ins[] = {"X0"};
-        Buf nodes[1]      = {make_node("ReduceMax", ins, 1, outs, 1, attrs, 1)};
-        RunResult rr      = run_model(nodes, 1, inits, 1, dd1, 1, dummy, outs, 1);
+        RunResult rr      = run_op("ReduceMax", ins, 1, attrs, 1, inits, 1);
         float ref[1]      = {7};
         CHECK("reducemax: all axes", rr.rc == 0 && out_matches(rr.outs[0], ref, 1));
         FREE_MODEL(rr);
@@ -675,8 +641,7 @@ static void test_reduce_ops(void) {
             init_i64("AXES", adims, 1, axes, 1),
         };
         const char* ins[] = {"X0", "AXES"};
-        Buf nodes[1]      = {make_node("ReduceSum", ins, 2, outs, 1, NULL, 0)};
-        RunResult rr      = run_model(nodes, 1, inits, 2, dd1, 1, dummy, outs, 1);
+        RunResult rr      = run_op("ReduceSum", ins, 2, NULL, 0, inits, 2);
         float ref[3]      = {8, 8, 8};
         CHECK("reducesum: axes input", rr.rc == 0 && out_matches(rr.outs[0], ref, 3));
         FREE_MODEL(rr);
@@ -690,8 +655,7 @@ static void test_reduce_ops(void) {
         };
         Buf inits[1]      = {init_f32("X0", dims2, 2, xd, 6)};
         const char* ins[] = {"X0"};
-        Buf nodes[1]      = {make_node("ReduceProd", ins, 1, outs, 1, attrs, 2)};
-        RunResult rr      = run_model(nodes, 1, inits, 1, dd1, 1, dummy, outs, 1);
+        RunResult rr      = run_op("ReduceProd", ins, 1, attrs, 2, inits, 1);
         float ref[2]      = {10, 126};
         CHECK("reduceprod: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 2));
         FREE_MODEL(rr);
@@ -702,8 +666,7 @@ static void test_reduce_ops(void) {
         Buf attrs[1]      = {attr_ints("axes", axes, 2)};
         Buf inits[1]      = {init_f32("X0", dims2, 2, xd, 6)};
         const char* ins[] = {"X0"};
-        Buf nodes[1]      = {make_node("ReduceMean", ins, 1, outs, 1, attrs, 1)};
-        RunResult rr      = run_model(nodes, 1, inits, 1, dd1, 1, dummy, outs, 1);
+        RunResult rr      = run_op("ReduceMean", ins, 1, attrs, 1, inits, 1);
         float ref[1]      = {24.0f / 6.0f};
         CHECK("reducemean: values", rr.rc == 0 && out_matches(rr.outs[0], ref, 1));
         FREE_MODEL(rr);
@@ -737,15 +700,12 @@ static void test_activations(void) {
     printf("Test: Erf/LeakyRelu/Softplus\n");
     float xd[5]        = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
     int64_t dims1[1]   = {5};
-    float dummy[1]     = {0};
-    int64_t dd1[1]     = {1};
     const char* outs[] = {"Y"};
 
     {
         Buf inits[1]     = {init_f32("X0", dims1, 1, xd, 5)};
         const char* ix[] = {"X0"};
-        Buf nodes[1]     = {make_node("Erf", ix, 1, outs, 1, NULL, 0)};
-        RunResult rr     = run_model(nodes, 1, inits, 1, dd1, 1, dummy, outs, 1);
+        RunResult rr     = run_op("Erf", ix, 1, NULL, 0, inits, 1);
         float ref[5];
         for (int i = 0; i < 5; i++)
             ref[i] = erff(xd[i]);
@@ -757,8 +717,7 @@ static void test_activations(void) {
         Buf attrs[1]     = {attr_float("alpha", 0.1f)};
         Buf inits[1]     = {init_f32("X0", dims1, 1, xd, 5)};
         const char* ix[] = {"X0"};
-        Buf nodes[1]     = {make_node("LeakyRelu", ix, 1, outs, 1, attrs, 1)};
-        RunResult rr     = run_model(nodes, 1, inits, 1, dd1, 1, dummy, outs, 1);
+        RunResult rr     = run_op("LeakyRelu", ix, 1, attrs, 1, inits, 1);
         float ref[5];
         for (int i = 0; i < 5; i++)
             ref[i] = xd[i] > 0 ? xd[i] : 0.1f * xd[i];
@@ -769,8 +728,7 @@ static void test_activations(void) {
     {
         Buf inits[1]     = {init_f32("X0", dims1, 1, xd, 5)};
         const char* ix[] = {"X0"};
-        Buf nodes[1]     = {make_node("Softplus", ix, 1, outs, 1, NULL, 0)};
-        RunResult rr     = run_model(nodes, 1, inits, 1, dd1, 1, dummy, outs, 1);
+        RunResult rr     = run_op("Softplus", ix, 1, NULL, 0, inits, 1);
         float ref[5];
         for (int i = 0; i < 5; i++)
             ref[i] = logf(1.0f + expf(xd[i]));
@@ -813,9 +771,7 @@ static void test_split(void) {
         const char* outs[] = {"S1", "S2"};
         Buf nodes[1]       = {make_node("Split", ix, 1, outs, 2, attrs, 1)};
 
-        float dummy[1] = {0};
-        int64_t dd1[1] = {1};
-        RunResult rr   = run_model(nodes, 1, inits, 1, dd1, 1, dummy, outs, 2);
+        RunResult rr = run_inits(nodes, 1, inits, 1, outs, 2);
         CHECK("split: run", rr.rc == 0);
         float ref1[4] = {0, 1, 4, 5};
         float ref2[4] = {2, 3, 6, 7};
@@ -837,11 +793,9 @@ static void test_split(void) {
         const char* outs[] = {"S1", "S2"};
         Buf nodes[1]       = {make_node("Split", ix, 2, outs, 2, NULL, 0)};
 
-        float dummy[1] = {0};
-        int64_t dd1[1] = {1};
-        RunResult rr   = run_model(nodes, 1, inits, 2, dd1, 1, dummy, outs, 2);
-        float ref1[3]  = {10, 11, 12};
-        float ref2[1]  = {13};
+        RunResult rr  = run_inits(nodes, 1, inits, 2, outs, 2);
+        float ref1[3] = {10, 11, 12};
+        float ref2[1] = {13};
         CHECK("split sized: piece1", rr.rc == 0 && out_matches(rr.outs[0], ref1, 3));
         CHECK("split sized: piece2", rr.rc == 0 && out_matches(rr.outs[1], ref2, 1));
         FREE_MODEL(rr);
@@ -852,8 +806,6 @@ static void test_elementwise_extras(void) {
     printf("Test: Pow/Reciprocal/Floor/Ceil/Round/Sign\n");
     float xd[4]      = {1.6f, -2.7f, 3.75f, -0.4f};
     int64_t dims1[1] = {4};
-    float dummy[1]   = {0};
-    int64_t dd1[1]   = {1};
 
     const char* outs[6] = {"FL", "CE", "RO", "SI", "RC", "PO"};
 
@@ -873,7 +825,7 @@ static void test_elementwise_extras(void) {
         make_node("Pow", pow_ins, 2, &outs[5], 1, NULL, 0),
     };
 
-    RunResult rr = run_model(nodes, 6, inits_all, 2, dd1, 1, dummy, outs, 6);
+    RunResult rr = run_inits(nodes, 6, inits_all, 2, outs, 6);
     CHECK("elementwise: run", rr.rc == 0);
 
     float reffl[4] = {1, -3, 3, -1};
@@ -898,8 +850,6 @@ static void test_variadic_elw(void) {
     float bd[3]      = {4, 1, 6};
     float cd[3]      = {3, 3, 3};
     int64_t dims1[1] = {3};
-    float dummy[1]   = {0};
-    int64_t dd1[1]   = {1};
 
     Buf inits[3] = {
         init_f32("A", dims1, 1, ad, 3),
@@ -915,7 +865,7 @@ static void test_variadic_elw(void) {
         make_node("Mean", abc, 3, &outs[3], 1, NULL, 0),
     };
 
-    RunResult rr = run_model(nodes, 4, inits, 3, dd1, 1, dummy, outs, 4);
+    RunResult rr = run_inits(nodes, 4, inits, 3, outs, 4);
     CHECK("variadic: run", rr.rc == 0);
     float refmn[3] = {1, 1, 2};
     float refmx[3] = {4, 5, 6};
@@ -945,12 +895,8 @@ static void test_gemm_attrs(void) {
             init_f32("AA", adims, 2, Ad, 6),
             init_f32("BB", bdims, 2, BdT, 12),
         };
-        const char* ins[]  = {"AA", "BB"};
-        const char* outs[] = {"Y"};
-        Buf nodes[1]       = {make_node("Gemm", ins, 2, outs, 1, NULL, 0)};
-        float dummy[1]     = {0};
-        int64_t dd1[1]     = {1};
-        RunResult rr       = run_model(nodes, 1, inits, 2, dd1, 1, dummy, outs, 1);
+        const char* ins[] = {"AA", "BB"};
+        RunResult rr      = run_op("Gemm", ins, 2, NULL, 0, inits, 2);
         float ref[8];
         for (int i = 0; i < 2; i++)
             for (int j = 0; j < 4; j++) {
@@ -981,13 +927,9 @@ static void test_gemm_attrs(void) {
         init_f32("BB", bdims, 2, Bd, 12),
         init_f32("CC", cdims, 1, Cd, 4),
     };
-    const char* ins[]  = {"AA", "BB", "CC"};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("Gemm", ins, 3, outs, 1, attrs, 4)};
+    const char* ins[] = {"AA", "BB", "CC"};
 
-    float dummy[1] = {0};
-    int64_t dd1[1] = {1};
-    RunResult rr   = run_model(nodes, 1, inits, 3, dd1, 1, dummy, outs, 1);
+    RunResult rr = run_op("Gemm", ins, 3, attrs, 4, inits, 3);
     CHECK("gemm: run", rr.rc == 0);
 
     float ref[8];
@@ -1027,9 +969,7 @@ static void test_slice_steps_axes(void) {
         make_node("Slice", ins2, 4, &outs[1], 1, NULL, 0),
     };
 
-    float dummy[1] = {0};
-    int64_t dd1[1] = {1};
-    RunResult rr   = run_model(nodes, 2, inits, 8, dd1, 1, dummy, outs, 2);
+    RunResult rr = run_inits(nodes, 2, inits, 8, outs, 2);
     CHECK("slice: run", rr.rc == 0);
 
     float ref1[12];
@@ -1051,12 +991,11 @@ static void test_slice_steps_axes(void) {
 }
 
 /**
- * Check that imported MaxPool uses a 2x2 window rather than a global pool.
- * @return (void)
+ * Pool the 4x4 image 0..15 with a 2x2 window and stride 2.
+ * @param op (const char*)
+ * @return (RunResult)
  */
-static void test_maxpool_is_windowed(void) {
-    printf("Test: MaxPool windowed (not global)\n");
-
+static RunResult run_pool_2x2(const char* op) {
     float xd[16];
     for (int i = 0; i < 16; i++)
         xd[i] = (float)i;
@@ -1067,9 +1006,18 @@ static void test_maxpool_is_windowed(void) {
     Buf attrs[2]       = {attr_ints("kernel_shape", k, 2), attr_ints("strides", s, 2)};
     const char* ins[]  = {"X"};
     const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("MaxPool", ins, 1, outs, 1, attrs, 2)};
+    Buf nodes[1]       = {make_node(op, ins, 1, outs, 1, attrs, 2)};
+    return run_model(nodes, 1, NULL, 0, xdims, 4, xd, outs, 1);
+}
 
-    RunResult rr = run_model(nodes, 1, NULL, 0, xdims, 4, xd, outs, 1);
+/**
+ * Check that imported MaxPool uses a 2x2 window rather than a global pool.
+ * @return (void)
+ */
+static void test_maxpool_is_windowed(void) {
+    printf("Test: MaxPool windowed (not global)\n");
+
+    RunResult rr = run_pool_2x2("MaxPool");
     CHECK("maxpool: run", rr.rc == 0);
     if (rr.rc == 0 && rr.outs[0]) {
         Tensor* y = rr.outs[0];
@@ -1085,19 +1033,7 @@ static void test_maxpool_is_windowed(void) {
 static void test_avgpool_is_windowed(void) {
     printf("Test: AveragePool windowed (not global)\n");
 
-    float xd[16];
-    for (int i = 0; i < 16; i++)
-        xd[i] = (float)i;
-    int64_t xdims[4] = {1, 1, 4, 4};
-    int64_t k[2]     = {2, 2};
-    int64_t s[2]     = {2, 2};
-
-    Buf attrs[2]       = {attr_ints("kernel_shape", k, 2), attr_ints("strides", s, 2)};
-    const char* ins[]  = {"X"};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("AveragePool", ins, 1, outs, 1, attrs, 2)};
-
-    RunResult rr = run_model(nodes, 1, NULL, 0, xdims, 4, xd, outs, 1);
+    RunResult rr = run_pool_2x2("AveragePool");
     CHECK("avgpool: run", rr.rc == 0);
     if (rr.rc == 0 && rr.outs[0]) {
         Tensor* y = rr.outs[0];
@@ -1192,16 +1128,12 @@ static void test_comparison_ops(void) {
 
 static void test_unsupported_op_rejected(void) {
     printf("Test: unsupported op (LSTM) rejected cleanly\n");
-    float xd[4]        = {1, 2, 3, 4};
-    int64_t dims2[2]   = {2, 2};
-    Buf inits[1]       = {init_f32("X0", dims2, 2, xd, 4)};
-    const char* ix[]   = {"X0"};
-    const char* outs[] = {"Y"};
-    Buf nodes[1]       = {make_node("LSTM", ix, 1, outs, 1, NULL, 0)};
+    float xd[4]      = {1, 2, 3, 4};
+    int64_t dims2[2] = {2, 2};
+    Buf inits[1]     = {init_f32("X0", dims2, 2, xd, 4)};
+    const char* ix[] = {"X0"};
 
-    float dummy[1] = {0};
-    int64_t dd1[1] = {1};
-    RunResult rr   = run_model(nodes, 1, inits, 1, dd1, 1, dummy, outs, 1);
+    RunResult rr = run_op("LSTM", ix, 1, NULL, 0, inits, 1);
     CHECK("lstm: run fails with -2", rr.rc == -2);
     FREE_MODEL(rr);
 }
@@ -1315,8 +1247,7 @@ static void test_typed_initializer_fields(void) {
     } else {
         CHECK("typed inits: tensors", false);
     }
-    if (m)
-        cml_onnx_free(m);
+    cml_onnx_free(m);
 
     Buf ext = {.n = 0};
     tmp.n   = 0;
@@ -1328,8 +1259,7 @@ static void test_typed_initializer_fields(void) {
     Buf mm2          = make_model(NULL, 0, &ext, 1, outs, 1);
     CMLONNXModel* m2 = cml_onnx_load_buffer(mm2.d, mm2.n);
     CHECK("external data rejected", m2 == NULL);
-    if (m2)
-        cml_onnx_free(m2);
+    cml_onnx_free(m2);
     cml_reset_ir_context();
 }
 

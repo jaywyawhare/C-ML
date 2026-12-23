@@ -8,9 +8,6 @@
 #include "test_harness.h"
 #include "test_require.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Graph teardown releases its reference on a leaf input even when its first allocation fails.
  * @return (int)
@@ -19,7 +16,7 @@ static int test_free_releases_refs_under_oom(void) {
     cml_reset_ir_context();
     float d[4] = {1, 2, 3, 4};
     int sh[1]  = {4};
-    Tensor* x  = tensor_from_data(d, sh, 1, &cfg);
+    Tensor* x  = tensor_from_data(d, sh, 1, &cpu_f32);
     REQUIRE(x);
     Tensor* y = uop_exp(uop_neg(x));
     REQUIRE(y && y->ir_context);
@@ -43,7 +40,7 @@ static int test_free_releases_refs(void) {
     cml_reset_ir_context();
     float d[4] = {1, 2, 3, 4};
     int sh[1]  = {4};
-    Tensor* x  = tensor_from_data(d, sh, 1, &cfg);
+    Tensor* x  = tensor_from_data(d, sh, 1, &cpu_f32);
     REQUIRE(x);
     Tensor* y = uop_exp(uop_neg(x));
     REQUIRE(y && y->ir_context);

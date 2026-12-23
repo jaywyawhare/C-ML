@@ -5,9 +5,6 @@
 #include "ops/uops.h"
 #include "test_harness.h"
 
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 #define APPROX(a, b) (fabsf((a) - (b)) < 1e-4f)
 
 static int test_sort_ascending(void) {
@@ -17,15 +14,7 @@ static int test_sort_ascending(void) {
     Tensor* out  = uop_sort(t, 0, false);
     tensor_ensure_executed(out);
     float* d = out->data;
-    if (!APPROX(d[0], 1.0f))
-        return 0;
-    if (!APPROX(d[1], 1.0f))
-        return 0;
-    if (!APPROX(d[2], 3.0f))
-        return 0;
-    if (!APPROX(d[3], 4.0f))
-        return 0;
-    if (!APPROX(d[4], 5.0f))
+    if (!arrays_close(d, (float[]){1.0f, 1.0f, 3.0f, 4.0f, 5.0f}, 5, 1e-4f))
         return 0;
     tensor_free(t);
     tensor_free(out);
@@ -39,15 +28,7 @@ static int test_sort_descending(void) {
     Tensor* out  = uop_sort(t, 0, true);
     tensor_ensure_executed(out);
     float* d = out->data;
-    if (!APPROX(d[0], 5.0f))
-        return 0;
-    if (!APPROX(d[1], 4.0f))
-        return 0;
-    if (!APPROX(d[2], 3.0f))
-        return 0;
-    if (!APPROX(d[3], 1.0f))
-        return 0;
-    if (!APPROX(d[4], 1.0f))
+    if (!arrays_close(d, (float[]){5.0f, 4.0f, 3.0f, 1.0f, 1.0f}, 5, 1e-4f))
         return 0;
     tensor_free(t);
     tensor_free(out);
@@ -63,11 +44,7 @@ static int test_topk(void) {
     if (out->numel != 3)
         return 0;
     float* d = out->data;
-    if (!APPROX(d[0], 9.0f))
-        return 0;
-    if (!APPROX(d[1], 6.0f))
-        return 0;
-    if (!APPROX(d[2], 5.0f))
+    if (!arrays_close(d, (float[]){9.0f, 6.0f, 5.0f}, 3, 1e-4f))
         return 0;
     tensor_free(t);
     tensor_free(out);
@@ -142,15 +119,7 @@ static int test_hard_sigmoid(void) {
     tensor_ensure_executed(out);
     float* d = out->data;
 
-    if (!APPROX(d[0], 0.0f))
-        return 0;
-    if (!APPROX(d[1], 0.0f))
-        return 0;
-    if (!APPROX(d[2], 0.5f))
-        return 0;
-    if (!APPROX(d[3], 1.0f))
-        return 0;
-    if (!APPROX(d[4], 1.0f))
+    if (!arrays_close(d, (float[]){0.0f, 0.0f, 0.5f, 1.0f, 1.0f}, 5, 1e-4f))
         return 0;
     tensor_free(t);
     tensor_free(out);
@@ -164,17 +133,7 @@ static int test_hard_tanh(void) {
     Tensor* out  = uop_hard_tanh(t);
     tensor_ensure_executed(out);
     float* d = out->data;
-    if (!APPROX(d[0], -1.0f))
-        return 0;
-    if (!APPROX(d[1], -1.0f))
-        return 0;
-    if (!APPROX(d[2], 0.0f))
-        return 0;
-    if (!APPROX(d[3], 0.5f))
-        return 0;
-    if (!APPROX(d[4], 1.0f))
-        return 0;
-    if (!APPROX(d[5], 1.0f))
+    if (!arrays_close(d, (float[]){-1.0f, -1.0f, 0.0f, 0.5f, 1.0f, 1.0f}, 6, 1e-4f))
         return 0;
     tensor_free(t);
     tensor_free(out);

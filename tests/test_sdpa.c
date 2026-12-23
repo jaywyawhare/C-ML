@@ -5,6 +5,7 @@
 #include "cml.h"
 #include "autograd/autograd.h"
 #include "ops/uops.h"
+#include "test_harness.h"
 
 #define B 1
 #define H 2
@@ -12,9 +13,6 @@
 #define SK 3
 #define DH 4
 #define NEL (B * H * SQ * DH)
-
-static TensorConfig CFG = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 static float QD[NEL], KD[NEL], VD[NEL];
 static float MASKD[B * H * SQ * SK], BIASD[B * H * SQ * SK];
@@ -91,11 +89,11 @@ static int check_forward(const char* name, int with_mask, int with_bias) {
     float scale = 1.0f / sqrtf((float)DH);
     float nref[NEL], got[NEL];
     naive(with_mask, with_bias, scale, nref);
-    Tensor* q       = cml_tensor(QD, qs, 4, &CFG);
-    Tensor* k       = cml_tensor(KD, ks, 4, &CFG);
-    Tensor* v       = cml_tensor(VD, ks, 4, &CFG);
-    Tensor* mask    = with_mask ? cml_tensor(MASKD, ms, 4, &CFG) : NULL;
-    Tensor* bias    = with_bias ? cml_tensor(BIASD, ms, 4, &CFG) : NULL;
+    Tensor* q       = cml_tensor(QD, qs, 4, &cpu_f32);
+    Tensor* k       = cml_tensor(KD, ks, 4, &cpu_f32);
+    Tensor* v       = cml_tensor(VD, ks, 4, &cpu_f32);
+    Tensor* mask    = with_mask ? cml_tensor(MASKD, ms, 4, &cpu_f32) : NULL;
+    Tensor* bias    = with_bias ? cml_tensor(BIASD, ms, 4, &cpu_f32) : NULL;
     Tensor* o       = uop_sdpa(q, k, v, mask, bias, scale);
     const float* od = (const float*)tensor_data_ptr(o);
     for (int i = 0; i < NEL; i++)
@@ -111,40 +109,34 @@ static int check_forward(const char* name, int with_mask, int with_bias) {
 }
 
 /**
- * Scalar loss sum(fused SDPA) for a finite-difference grad-check over `buf`.
+ * sum(fused SDPA); with grads set, backpropagates and copies the q, k and v gradients.
  * @param with_mask (int)
  * @param with_bias (int)
  * @param scale (float)
- * @return (float)
+ * @param grads (float (*)[NEL]) - may be NULL
+ * @return (float) loss, or 0 with grads set
  */
-static float fwd_loss(int with_mask, int with_bias, float scale) {
-    Tensor* q    = cml_tensor(QD, qs, 4, &CFG);
-    Tensor* k    = cml_tensor(KD, ks, 4, &CFG);
-    Tensor* v    = cml_tensor(VD, ks, 4, &CFG);
-    Tensor* mask = with_mask ? cml_tensor(MASKD, ms, 4, &CFG) : NULL;
-    Tensor* bias = with_bias ? cml_tensor(BIASD, ms, 4, &CFG) : NULL;
+static float fwd_loss(int with_mask, int with_bias, float scale, float (*grads)[NEL]) {
+    Tensor* q        = cml_tensor(QD, qs, 4, &cpu_f32);
+    Tensor* k        = cml_tensor(KD, ks, 4, &cpu_f32);
+    Tensor* v        = cml_tensor(VD, ks, 4, &cpu_f32);
+    q->requires_grad = k->requires_grad = v->requires_grad = grads != NULL;
+    Tensor* mask = with_mask ? cml_tensor(MASKD, ms, 4, &cpu_f32) : NULL;
+    Tensor* bias = with_bias ? cml_tensor(BIASD, ms, 4, &cpu_f32) : NULL;
     Tensor* o    = uop_sdpa(q, k, v, mask, bias, scale);
     Tensor* loss = uop_sum(o, &(ReduceParams){0});
-    float val    = tensor_get_float(loss, 0);
+    float val    = 0.0f;
+    if (grads) {
+        tensor_backward(loss, NULL, false, false);
+        copy_grad(grads[0], q, NEL);
+        copy_grad(grads[1], k, NEL);
+        copy_grad(grads[2], v, NEL);
+    } else {
+        val = tensor_get_float(loss, 0);
+    }
     free_tensors(q, k, v, mask, bias, o, loss);
     cml_reset_ir_context();
     return val;
-}
-
-static float max_fd_diff(int wm, int wb, float scale, float* buf, const float* analytic) {
-    const float eps = 1e-3f;
-    float md        = 0.0f;
-    for (int i = 0; i < NEL; i++) {
-        float o   = buf[i];
-        buf[i]    = o + eps;
-        float lp  = fwd_loss(wm, wb, scale);
-        buf[i]    = o - eps;
-        float lm  = fwd_loss(wm, wb, scale);
-        buf[i]    = o;
-        float num = (lp - lm) / (2.0f * eps);
-        md        = fmaxf(md, fabsf(num - analytic[i]));
-    }
-    return md;
 }
 
 /**
@@ -156,35 +148,16 @@ static float max_fd_diff(int wm, int wb, float scale, float* buf, const float* a
  */
 static int check_grad(const char* name, int with_mask, int with_bias) {
     float scale = 1.0f / sqrtf((float)DH);
-    float aq[NEL], ak[NEL], av[NEL];
-    {
-        Tensor* q        = cml_tensor(QD, qs, 4, &CFG);
-        q->requires_grad = true;
-        Tensor* k        = cml_tensor(KD, ks, 4, &CFG);
-        k->requires_grad = true;
-        Tensor* v        = cml_tensor(VD, ks, 4, &CFG);
-        v->requires_grad = true;
-        Tensor* mask     = with_mask ? cml_tensor(MASKD, ms, 4, &CFG) : NULL;
-        Tensor* bias     = with_bias ? cml_tensor(BIASD, ms, 4, &CFG) : NULL;
-        Tensor* o        = uop_sdpa(q, k, v, mask, bias, scale);
-        Tensor* loss     = uop_sum(o, &(ReduceParams){0});
-        tensor_backward(loss, NULL, false, false);
-        const float* dq = (const float*)tensor_data_ptr(q->grad);
-        const float* dk = (const float*)tensor_data_ptr(k->grad);
-        const float* dv = (const float*)tensor_data_ptr(v->grad);
-        for (int i = 0; i < NEL; i++) {
-            aq[i] = dq ? dq[i] : 0.0f;
-            ak[i] = dk ? dk[i] : 0.0f;
-            av[i] = dv ? dv[i] : 0.0f;
-        }
-        free_tensors(q, k, v, mask, bias, o, loss);
-        cml_reset_ir_context();
+    float grads[3][NEL], md = 0.0f;
+    float* inputs[3] = {QD, KD, VD};
+    fwd_loss(with_mask, with_bias, scale, grads);
+    for (int i = 0; i < 3; i++) {
+        float d;
+        MAX_GRAD_DIFF(d, inputs[i], grads[i], NEL, 1e-3f,
+                      fwd_loss(with_mask, with_bias, scale, NULL));
+        md = fmaxf(md, d);
     }
-    float dq = max_fd_diff(with_mask, with_bias, scale, QD, aq);
-    float dk = max_fd_diff(with_mask, with_bias, scale, KD, ak);
-    float dv = max_fd_diff(with_mask, with_bias, scale, VD, av);
-    float md = fmaxf(dq, fmaxf(dk, dv));
-    int ok   = md < 5e-3f;
+    int ok = md < 5e-3f;
     printf("  %-16s grad vs finite-diff maxdiff=%.3e %s\n", name, (double)md, ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -197,9 +170,9 @@ static int check_bf16(void) {
     float scale = 1.0f / sqrtf((float)DH);
     float ref[NEL];
     {
-        Tensor* q       = cml_tensor(QD, qs, 4, &CFG);
-        Tensor* k       = cml_tensor(KD, ks, 4, &CFG);
-        Tensor* v       = cml_tensor(VD, ks, 4, &CFG);
+        Tensor* q       = cml_tensor(QD, qs, 4, &cpu_f32);
+        Tensor* k       = cml_tensor(KD, ks, 4, &cpu_f32);
+        Tensor* v       = cml_tensor(VD, ks, 4, &cpu_f32);
         Tensor* o       = uop_sdpa(q, k, v, NULL, NULL, scale);
         const float* od = (const float*)tensor_data_ptr(o);
         for (int i = 0; i < NEL; i++)
@@ -207,9 +180,9 @@ static int check_bf16(void) {
         free_tensors(q, k, v, NULL, NULL, o, NULL);
         cml_reset_ir_context();
     }
-    Tensor* qf = cml_tensor(QD, qs, 4, &CFG);
-    Tensor* kf = cml_tensor(KD, ks, 4, &CFG);
-    Tensor* vf = cml_tensor(VD, ks, 4, &CFG);
+    Tensor* qf = cml_tensor(QD, qs, 4, &cpu_f32);
+    Tensor* kf = cml_tensor(KD, ks, 4, &cpu_f32);
+    Tensor* vf = cml_tensor(VD, ks, 4, &cpu_f32);
     Tensor* q  = cml_cast(qf, DTYPE_BFLOAT16);
     Tensor* k  = cml_cast(kf, DTYPE_BFLOAT16);
     Tensor* v  = cml_cast(vf, DTYPE_BFLOAT16);

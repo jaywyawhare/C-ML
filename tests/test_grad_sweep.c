@@ -19,9 +19,6 @@ typedef struct {
     int shape[4];
 } SweepCase;
 
-static const TensorConfig cpu = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Loss sum(f(x) * w) with fixed pseudo-random weights; optionally the gradient of x.
  * @param c (const SweepCase*)
@@ -31,14 +28,14 @@ static const TensorConfig cpu = {
  * @return (int)
  */
 static int sweep_eval(const SweepCase* c, const float* v, float* grad, double* loss) {
-    Tensor* x        = tensor_from_data(v, (int*)c->shape, c->ndim, &cpu);
+    Tensor* x        = tensor_from_data(v, (int*)c->shape, c->ndim, &cpu_f32);
     x->requires_grad = grad != NULL;
     Tensor* y        = c->fn(x);
     int ok           = y && y->numel > 0 && y->numel <= 4 * MAX_N;
     static float wv[4 * MAX_N];
     for (size_t i = 0; ok && i < y->numel; i++)
         wv[i] = 0.25f + (float)((i * 37 + 11) % 29) / 16.0f;
-    Tensor* w        = ok ? tensor_from_data(wv, y->shape, y->ndim, &cpu) : NULL;
+    Tensor* w        = ok ? tensor_from_data(wv, y->shape, y->ndim, &cpu_f32) : NULL;
     ReduceParams all = {0};
     Tensor* l        = w ? uop_sum(uop_mul(y, w), &all) : NULL;
     ok               = l != NULL;

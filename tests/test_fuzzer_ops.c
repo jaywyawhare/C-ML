@@ -7,28 +7,15 @@
 #include "tensor/tensor.h"
 #include "ops/uops.h"
 #include "alloc/cml_allocator.h"
-
-static uint64_t rng_state;
+#include "test_harness.h"
 
 static void rng_seed(uint64_t seed) { rng_state = seed ^ 0xdeadbeef1337ULL; }
 
-static uint64_t rng_next(void) {
-    rng_state ^= rng_state << 13;
-    rng_state ^= rng_state >> 7;
-    rng_state ^= rng_state << 17;
-    return rng_state;
-}
-
-static int rng_int(int lo, int hi) { return lo + (int)(rng_next() % (unsigned)(hi - lo)); }
+static int rng_range(int lo, int hi) { return lo + (int)(rng_next() % (unsigned)(hi - lo)); }
 
 static float rng_float(float lo, float hi) {
     return lo + (hi - lo) * ((float)(rng_next() & 0xFFFFFF) / (float)0x1000000);
 }
-
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
-#include "test_harness.h"
 
 static int has_nan_inf(Tensor* t) {
     if (!t || !t->data)
@@ -42,11 +29,11 @@ static int has_nan_inf(Tensor* t) {
 }
 
 static int make_shape(int* shape, int* ndim_out, int max_numel) {
-    int ndim  = rng_int(1, 5);
+    int ndim  = rng_range(1, 5);
     *ndim_out = ndim;
     int numel = 1;
     for (int i = 0; i < ndim; i++) {
-        int dim = rng_int(1, (int)cbrtf((float)max_numel) + 2);
+        int dim = rng_range(1, (int)cbrtf((float)max_numel) + 2);
 
         while (numel * dim > max_numel && dim > 1)
             dim--;
@@ -86,7 +73,7 @@ static Tensor* make_asin_safe_tensor(int* shape, int ndim) {
         n *= shape[i];
     float* data = cml_malloc(n * sizeof(float));
     for (int i = 0; i < n; i++) {
-        data[i] = (float)sin((double)rng_int(0, 1000) / 100.0);
+        data[i] = (float)sin((double)rng_range(0, 1000) / 100.0);
     }
     Tensor* t = tensor_from_data(data, shape, ndim, &cpu_f32);
     cml_free(data);
@@ -188,10 +175,8 @@ static int test_binary_op_no_crash(BinaryOp op, const char* name, int use_positi
         Tensor* b = use_positive ? make_positive_tensor(shape, ndim, 5.0f)
                                  : make_signed_tensor(shape, ndim, 3.0f);
         if (!a || !b) {
-            if (a)
-                tensor_free(a);
-            if (b)
-                tensor_free(b);
+            tensor_free(a);
+            tensor_free(b);
             failures++;
             continue;
         }
@@ -240,7 +225,7 @@ static int test_reduce_shape(void) {
             continue;
         }
 
-        int dim         = rng_int(0, ndim);
+        int dim         = rng_range(0, ndim);
         int dims[1]     = {dim};
         ReduceParams rp = {dims, 1, false};
         Tensor* s       = uop_sum(x, &rp);
@@ -273,7 +258,7 @@ static int test_mean_shape(void) {
             failures++;
             continue;
         }
-        int dim         = rng_int(0, ndim);
+        int dim         = rng_range(0, ndim);
         int dims[1]     = {dim};
         ReduceParams rp = {dims, 1, false};
         Tensor* m       = uop_mean(x, &rp);
@@ -291,7 +276,7 @@ static int test_mean_shape(void) {
 static int test_reshape_numel(void) {
     int failures = 0;
     for (int trial = 0; trial < 50; trial++) {
-        int n        = rng_int(2, 64);
+        int n        = rng_range(2, 64);
         int shape1[] = {n};
         Tensor* x    = make_signed_tensor(shape1, 1, 2.0f);
         if (!x) {
@@ -333,16 +318,16 @@ static int test_random_op_chain(void) {
     int nops      = (int)(sizeof(ops) / sizeof(ops[0]));
 
     for (int trial = 0; trial < 30; trial++) {
-        int shape[] = {rng_int(1, 32)};
+        int shape[] = {rng_range(1, 32)};
         Tensor* cur = make_signed_tensor(shape, 1, 1.0f);
         if (!cur) {
             failures++;
             continue;
         }
 
-        int chain_len = rng_int(2, 6);
+        int chain_len = rng_range(2, 6);
         for (int step = 0; step < chain_len; step++) {
-            int op_idx   = rng_int(0, nops);
+            int op_idx   = rng_range(0, nops);
             Tensor* next = ops[op_idx](cur);
             if (!next) {
                 fprintf(stderr, "    [chain] NULL at step %d\n", step);
@@ -368,18 +353,16 @@ static int test_random_op_chain(void) {
 static int test_matmul_shapes(void) {
     int failures = 0;
     for (int trial = 0; trial < 20; trial++) {
-        int M     = rng_int(1, 16);
-        int K     = rng_int(1, 16);
-        int N     = rng_int(1, 16);
+        int M     = rng_range(1, 16);
+        int K     = rng_range(1, 16);
+        int N     = rng_range(1, 16);
         int sa[]  = {M, K};
         int sb[]  = {K, N};
         Tensor* A = make_signed_tensor(sa, 2, 1.0f);
         Tensor* B = make_signed_tensor(sb, 2, 1.0f);
         if (!A || !B) {
-            if (A)
-                tensor_free(A);
-            if (B)
-                tensor_free(B);
+            tensor_free(A);
+            tensor_free(B);
             failures++;
             continue;
         }
@@ -407,8 +390,7 @@ static int test_empty_tensor_safety(void) {
     if (!x)
         return 1;
     Tensor* out = uop_neg(x);
-    if (out)
-        tensor_free(out);
+    tensor_free(out);
     tensor_free(x);
     return 1;
 }
@@ -416,23 +398,20 @@ static int test_empty_tensor_safety(void) {
 static int test_where(void) {
     int failures = 0;
     for (int trial = 0; trial < 20; trial++) {
-        int n       = rng_int(2, 64);
+        int n       = rng_range(2, 64);
         int shape[] = {n};
 
         float* cd = cml_malloc(n * sizeof(float));
         for (int i = 0; i < n; i++)
-            cd[i] = (float)(rng_int(0, 2));
+            cd[i] = (float)(rng_range(0, 2));
         Tensor* cond = tensor_from_data(cd, shape, 1, &cpu_f32);
         Tensor* a    = make_signed_tensor(shape, 1, 3.0f);
         Tensor* b    = make_signed_tensor(shape, 1, 3.0f);
         cml_free(cd);
         if (!cond || !a || !b) {
-            if (cond)
-                tensor_free(cond);
-            if (a)
-                tensor_free(a);
-            if (b)
-                tensor_free(b);
+            tensor_free(cond);
+            tensor_free(a);
+            tensor_free(b);
             failures++;
             continue;
         }
@@ -468,7 +447,7 @@ static int test_where(void) {
 
 static int test_fill_value(void) {
     for (int trial = 0; trial < 20; trial++) {
-        int n       = rng_int(1, 128);
+        int n       = rng_range(1, 128);
         int shape[] = {n};
         float val   = rng_float(-10.0f, 10.0f);
         Tensor* x   = tensor_full(shape, 1, &cpu_f32, val);
@@ -494,15 +473,13 @@ static int test_dtype_stress(void) {
     for (int dt = 0; dt < (int)(sizeof(dtypes) / sizeof(dtypes[0])); dt++) {
         TensorConfig cfg = {
             .dtype = dtypes[dt], .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        int n       = rng_int(4, 32);
+        int n       = rng_range(4, 32);
         int shape[] = {n};
         Tensor* x   = tensor_zeros(shape, 1, &cfg);
         Tensor* y   = tensor_ones(shape, 1, &cfg);
         if (!x || !y) {
-            if (x)
-                tensor_free(x);
-            if (y)
-                tensor_free(y);
+            tensor_free(x);
+            tensor_free(y);
             failures++;
             continue;
         }

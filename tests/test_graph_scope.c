@@ -31,11 +31,9 @@ static void train_losses(float* losses, int steps) {
         x[i] = sinf((float)i * 0.37f);
     for (int i = 0; i < 4 * 3; i++)
         y[i] = cosf((float)i * 0.21f);
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     for (int s = 0; s < steps; s++) {
-        Tensor* X = cml_tensor(x, (int[]){4, 8}, 2, &cfg);
-        Tensor* Y = cml_tensor(y, (int[]){4, 3}, 2, &cfg);
+        Tensor* X = cml_tensor(x, (int[]){4, 8}, 2, &cpu_f32);
+        Tensor* Y = cml_tensor(y, (int[]){4, 3}, 2, &cpu_f32);
         optimizer_zero_grad(opt);
         Tensor* out  = module_forward((Module*)model, X);
         Tensor* loss = tensor_mse_loss(out, Y);
@@ -159,11 +157,9 @@ int main(void) {
     cml_nn_sequential_add(model, (Module*)cml_nn_linear(8, 16, DTYPE_FLOAT32, DEVICE_CPU, true));
     cml_nn_sequential_add(model, (Module*)cml_nn_relu(false));
 
-    int xshape[]     = {2, 8};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* x   = cml_zeros(xshape, 2, &cfg);
-    Tensor* out = module_forward((Module*)model, x);
+    int xshape[] = {2, 8};
+    Tensor* x    = cml_zeros(xshape, 2, &cpu_f32);
+    Tensor* out  = module_forward((Module*)model, x);
     CHECK("forward produced output", out != NULL);
 
     CHECK("scope balanced after forward", cml_ir_scope_current() == NULL);

@@ -9,13 +9,6 @@
 
 #define APPROX_EQ(a, b) (fabsf((a) - (b)) < 1e-5f)
 
-static const TensorConfig cpu_f32 = {
-    .dtype      = DTYPE_FLOAT32,
-    .device     = DEVICE_CPU,
-    .has_dtype  = true,
-    .has_device = true,
-};
-
 static int test_scalar_tensor(void) {
     float value = 42.0f;
     Tensor* t   = tensor_from_data(&value, NULL, 0, &cpu_f32);
@@ -45,13 +38,9 @@ static int test_scalar_tensor(void) {
 
     tensor_ensure_executed(t);
     float v = tensor_get_float(t, 0);
-    if (!APPROX_EQ(v, 42.0f)) {
-        tensor_free(t);
-        return 0;
-    }
-
+    int ok  = APPROX_EQ(v, 42.0f);
     tensor_free(t);
-    return 1;
+    return ok;
 }
 
 static int test_zero_size_tensor(void) {
@@ -95,11 +84,7 @@ static int test_high_ndim_8d(void) {
     if (!t)
         return 0;
 
-    if (t->ndim != 8) {
-        tensor_free(t);
-        return 0;
-    }
-    if (t->numel != expected_numel) {
+    if (t->ndim != 8 || t->numel != expected_numel) {
         tensor_free(t);
         return 0;
     }
@@ -132,10 +117,8 @@ static int test_nan_propagation(void) {
     Tensor* t_nan    = tensor_from_data(&nan_val, shape, 1, &cpu_f32);
     Tensor* t_normal = tensor_from_data(&normal_val, shape, 1, &cpu_f32);
     if (!t_nan || !t_normal) {
-        if (t_nan)
-            tensor_free(t_nan);
-        if (t_normal)
-            tensor_free(t_normal);
+        tensor_free(t_nan);
+        tensor_free(t_normal);
         return 0;
     }
 
@@ -163,19 +146,12 @@ static int test_nan_propagation(void) {
     }
     tensor_ensure_executed(prod);
     float prod_v = tensor_get_float(prod, 0);
-    if (!isnan(prod_v)) {
-        tensor_free(t_nan);
-        tensor_free(t_normal);
-        tensor_free(sum);
-        tensor_free(prod);
-        return 0;
-    }
-
+    int ok       = isnan(prod_v);
     tensor_free(t_nan);
     tensor_free(t_normal);
     tensor_free(sum);
     tensor_free(prod);
-    return 1;
+    return ok;
 }
 
 static int test_shape_mismatch_matmul(void) {
@@ -190,10 +166,8 @@ static int test_shape_mismatch_matmul(void) {
     Tensor* a = tensor_from_data(a_data, a_shape, 2, &cpu_f32);
     Tensor* b = tensor_from_data(b_data, b_shape, 2, &cpu_f32);
     if (!a || !b) {
-        if (a)
-            tensor_free(a);
-        if (b)
-            tensor_free(b);
+        tensor_free(a);
+        tensor_free(b);
         return 0;
     }
 
@@ -221,10 +195,8 @@ static int test_single_element_batch(void) {
     Tensor* a   = tensor_from_data(&val_a, shape, 2, &cpu_f32);
     Tensor* b   = tensor_from_data(&val_b, shape, 2, &cpu_f32);
     if (!a || !b) {
-        if (a)
-            tensor_free(a);
-        if (b)
-            tensor_free(b);
+        tensor_free(a);
+        tensor_free(b);
         return 0;
     }
 
@@ -267,21 +239,13 @@ static int test_single_element_batch(void) {
         return 0;
     }
     tensor_ensure_executed(mm);
-    if (!APPROX_EQ(tensor_get_float(mm, 0), 21.0f)) {
-        tensor_free(a);
-        tensor_free(b);
-        tensor_free(sum);
-        tensor_free(prod);
-        tensor_free(mm);
-        return 0;
-    }
-
+    int ok = APPROX_EQ(tensor_get_float(mm, 0), 21.0f);
     tensor_free(a);
     tensor_free(b);
     tensor_free(sum);
     tensor_free(prod);
     tensor_free(mm);
-    return 1;
+    return ok;
 }
 
 static int test_large_tensor(void) {
@@ -289,10 +253,8 @@ static int test_large_tensor(void) {
     Tensor* a   = tensor_ones(shape, 2, &cpu_f32);
     Tensor* b   = tensor_ones(shape, 2, &cpu_f32);
     if (!a || !b) {
-        if (a)
-            tensor_free(a);
-        if (b)
-            tensor_free(b);
+        tensor_free(a);
+        tensor_free(b);
         return 0;
     }
 

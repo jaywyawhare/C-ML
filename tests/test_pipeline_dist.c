@@ -3,13 +3,13 @@
 #include <stdbool.h>
 #include <math.h>
 #include <unistd.h>
-#include <sys/wait.h>
 
 #include "cml.h"
 #include "nn.h"
 #include "autograd/autograd.h"
 #include "distributed/distributed.h"
 #include "distributed/pipeline_parallel.h"
+#include "test_harness.h"
 
 #define WS 4
 #define D 3
@@ -68,10 +68,8 @@ static int run_rank(int rank) {
     for (int i = 0; i < B * D; i++)
         in_data[i] = (float)i;
     if (rank == 0) {
-        int shape[2]    = {B, D};
-        TensorConfig tc = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        input = tensor_from_data(in_data, shape, 2, &tc);
+        int shape[2] = {B, D};
+        input        = tensor_from_data(in_data, shape, 2, &cpu_f32);
     }
 
     int fails = 0;
@@ -103,10 +101,8 @@ static int run_rank(int rank) {
     for (int i = 0; i < B * D; i++)
         ones[i] = 1.0f;
     if (rank == WS - 1) {
-        int shape[2]    = {B, D};
-        TensorConfig tc = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        grad = tensor_from_data(ones, shape, 2, &tc);
+        int shape[2] = {B, D};
+        grad         = tensor_from_data(ones, shape, 2, &cpu_f32);
     }
     if (cml_pipeline_dist_backward(pipe, grad) != 0) {
         fprintf(stderr, "[rank %d] dist_backward failed\n", rank);
@@ -123,12 +119,9 @@ static int run_rank(int rank) {
     cml_free(ps);
 
     cml_dist_barrier();
-    if (out)
-        tensor_free(out);
-    if (input)
-        tensor_free(input);
-    if (grad)
-        tensor_free(grad);
+    tensor_free(out);
+    tensor_free(input);
+    tensor_free(grad);
     cml_pipeline_free(pipe);
     for (int s = 0; s < WS; s++)
         module_free(stages[s].module);
@@ -140,34 +133,7 @@ int main(void) {
     setenv("MASTER_ADDR", "127.0.0.1", 1);
     setenv("GLOO_PORT", "29761", 1);
 
-    pid_t pids[WS];
-    for (int r = 1; r < WS; r++) {
-        pid_t pid = fork();
-        if (pid < 0) {
-            perror("fork");
-            return 1;
-        }
-        if (pid == 0) {
-            int rc = run_rank(r);
-            _exit(rc == 0 ? 0 : 1);
-        }
-        pids[r] = pid;
-    }
-
-    int rc0    = run_rank(0);
-    int all_ok = (rc0 == 0);
-    if (rc0 != 0)
-        fprintf(stderr, "[rank 0] FAILED (mask=%d)\n", rc0);
-    for (int r = 1; r < WS; r++) {
-        int status = 0;
-        waitpid(pids[r], &status, 0);
-        if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
-            fprintf(stderr, "[rank %d] child FAILED (status=%d)\n", r, status);
-            all_ok = 0;
-        }
-    }
-
-    if (all_ok) {
+    if (run_ranks(WS, run_rank)) {
         printf("test_pipeline_dist: PASSED (4-stage cross-rank pipeline, fwd+bwd)\n");
         return 0;
     }

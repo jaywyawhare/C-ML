@@ -62,13 +62,9 @@ int main(void) {
                 int gshape[8];
                 for (int d = 0; d < w->ndim; d++)
                     gshape[d] = w->shape[d];
-                TensorConfig gcfg = {.dtype      = DTYPE_FLOAT32,
-                                     .device     = DEVICE_CPU,
-                                     .has_dtype  = true,
-                                     .has_device = true};
-                Tensor* g         = cml_zeros(gshape, w->ndim, &gcfg);
-                size_t gn         = 0;
-                float* gd         = cml_tensor_float_buffer(g, &gn);
+                Tensor* g = cml_zeros(gshape, w->ndim, &cpu_f32);
+                size_t gn = 0;
+                float* gd = cml_tensor_float_buffer(g, &gn);
                 if (gd) {
                     for (size_t i = 0; i < gn; i++)
                         gd[i] = -1.0f + 2.0f * ((float)i / (float)(gn > 1 ? gn - 1 : 1));

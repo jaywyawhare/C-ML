@@ -5,9 +5,6 @@
 #include "nn/roi_ops.h"
 #include "test_harness.h"
 
-static const TensorConfig cpu = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * True when the n floats of a and b differ by at most tol.
  * @param a (const float*)
@@ -39,8 +36,8 @@ static int roi_case(const float* box, int out, float scale, int ratio, bool alig
     for (int i = 0; i < 32; i++)
         img[i] = (float)(i % 16) + (i >= 16 ? 100.0f : 0.0f);
     int ish[4] = {2, 1, 4, 4}, rsh[2] = {1, 5};
-    Tensor* in = tensor_from_data(img, ish, 4, &cpu);
-    Tensor* r  = tensor_from_data(box, rsh, 2, &cpu);
+    Tensor* in = tensor_from_data(img, ish, 4, &cpu_f32);
+    Tensor* r  = tensor_from_data(box, rsh, 2, &cpu_f32);
     Tensor* o  = cml_roi_align(in, r, out, out, scale, ratio, aligned);
     int ok     = o && o->shape[0] == 1 && o->shape[1] == 1 && o->shape[2] == out &&
              close_to((const float*)tensor_data_ptr(o), want, out * out, 1e-5f);
@@ -82,8 +79,8 @@ static int test_roi_align_rejects_bad_batch(void) {
     const float box[5] = {2, 0, 0, 2, 2};
     float img[16]      = {0};
     int ish[4] = {1, 1, 4, 4}, rsh[2] = {1, 5};
-    Tensor* in = tensor_from_data(img, ish, 4, &cpu);
-    Tensor* r  = tensor_from_data(box, rsh, 2, &cpu);
+    Tensor* in = tensor_from_data(img, ish, 4, &cpu_f32);
+    Tensor* r  = tensor_from_data(box, rsh, 2, &cpu_f32);
     Tensor* o  = cml_roi_align(in, r, 1, 1, 1.0f, 2, true);
     int ok     = o == NULL;
     tensor_free(o);
@@ -146,7 +143,8 @@ static int test_multiscale_roi_align_levels(void) {
     for (int i = 0; i < 16 * 16; i++)
         p3[i] = 2.0f;
     int s2[4] = {1, 1, 32, 32}, s3[4] = {1, 1, 16, 16};
-    Tensor* feats[2]     = {tensor_from_data(p2, s2, 4, &cpu), tensor_from_data(p3, s3, 4, &cpu)};
+    Tensor* feats[2]     = {tensor_from_data(p2, s2, 4, &cpu_f32),
+                            tensor_from_data(p3, s3, 4, &cpu_f32)};
     const float boxes[8] = {0, 0, 16, 16, 0, 0, 120, 120};
     Tensor* o            = feats[0] && feats[1]
                                ? cml_multiscale_roi_align(feats, 2, 128, boxes, NULL, 2, 2, 2, false)
@@ -206,9 +204,9 @@ static int test_roi_align_backward_adjoint(void) {
         fill_random(xd, NX, 3 + (unsigned)c);
         fill_random(vd, NX, 101 + (unsigned)c);
         int ish[4] = {N, C, H, W}, rsh[2] = {K, 5};
-        Tensor* x = tensor_from_data(xd, ish, 4, &cpu);
-        Tensor* v = tensor_from_data(vd, ish, 4, &cpu);
-        Tensor* r = tensor_from_data(rois, rsh, 2, &cpu);
+        Tensor* x = tensor_from_data(xd, ish, 4, &cpu_f32);
+        Tensor* v = tensor_from_data(vd, ish, 4, &cpu_f32);
+        Tensor* r = tensor_from_data(rois, rsh, 2, &cpu_f32);
         tensor_set_requires_grad(x, true);
         Tensor* y  = cml_roi_align(x, r, cases[c].oh, cases[c].ow, cases[c].scale, cases[c].ratio,
                                    cases[c].aligned);
@@ -218,7 +216,7 @@ static int test_roi_align_backward_adjoint(void) {
         float* gd  = malloc((size_t)ny * sizeof(float));
         fill_random(gd, ny, 7 + (unsigned)c);
         int gsh[4]   = {K, C, cases[c].oh, cases[c].ow};
-        Tensor* g    = tensor_from_data(gd, gsh, 4, &cpu);
+        Tensor* g    = tensor_from_data(gd, gsh, 4, &cpu_f32);
         Tensor* loss = y && g ? tensor_sum(tensor_mul(y, g), -1, false) : NULL;
         ok           = loss && yv && tensor_ensure_executed(loss) == 0;
         if (ok)
@@ -236,8 +234,8 @@ static int test_roi_align_backward_adjoint(void) {
             memcpy(xm, xd, sizeof(xm));
             xp[probe] += h;
             xm[probe] -= h;
-            Tensor* tp = tensor_from_data(xp, ish, 4, &cpu);
-            Tensor* tm = tensor_from_data(xm, ish, 4, &cpu);
+            Tensor* tp = tensor_from_data(xp, ish, 4, &cpu_f32);
+            Tensor* tm = tensor_from_data(xm, ish, 4, &cpu_f32);
             Tensor* yp = cml_roi_align(tp, r, cases[c].oh, cases[c].ow, cases[c].scale,
                                        cases[c].ratio, cases[c].aligned);
             Tensor* ym = cml_roi_align(tm, r, cases[c].oh, cases[c].ow, cases[c].scale,
@@ -276,8 +274,8 @@ static int test_multiscale_roi_align_backward(void) {
     fill_random(v2, N2, 13);
     fill_random(v3, N3, 14);
     int s2[4] = {2, C, 16, 16}, s3[4] = {2, C, 8, 8};
-    Tensor* f[2]          = {tensor_from_data(p2, s2, 4, &cpu), tensor_from_data(p3, s3, 4, &cpu)};
-    Tensor* fv[2]         = {tensor_from_data(v2, s2, 4, &cpu), tensor_from_data(v3, s3, 4, &cpu)};
+    Tensor* f[2]  = {tensor_from_data(p2, s2, 4, &cpu_f32), tensor_from_data(p3, s3, 4, &cpu_f32)};
+    Tensor* fv[2] = {tensor_from_data(v2, s2, 4, &cpu_f32), tensor_from_data(v3, s3, 4, &cpu_f32)};
     const float boxes[12] = {2, 3, 20, 30, 0, 0, 120, 110, 10, 5, 50, 40};
     const int bidx[K]     = {1, 0, 1};
     tensor_set_requires_grad(f[0], true);
@@ -287,7 +285,7 @@ static int test_multiscale_roi_align_backward(void) {
     float gd[K * C * O * O];
     fill_random(gd, K * C * O * O, 15);
     int gsh[4]   = {K, C, O, O};
-    Tensor* g    = tensor_from_data(gd, gsh, 4, &cpu);
+    Tensor* g    = tensor_from_data(gd, gsh, 4, &cpu_f32);
     Tensor* loss = y && yv ? tensor_sum(tensor_mul(y, g), -1, false) : NULL;
     int ok       = loss && tensor_ensure_executed(loss) == 0;
     if (ok)

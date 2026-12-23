@@ -20,19 +20,7 @@
 
 #include "test_harness.h"
 
-static Tensor* make_rand(int* shape, int ndim, bool requires_grad) {
-    TensorConfig cfg = {0};
-    Tensor* t        = tensor_empty(shape, ndim, &cfg);
-    if (!t)
-        return NULL;
-    float* d = (float*)tensor_data_ptr(t);
-    for (size_t i = 0; i < t->numel; i++)
-        d[i] = ((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f;
-    t->requires_grad = requires_grad;
-    return t;
-}
-
-static Tensor* make_rand_positive(int* shape, int ndim, bool requires_grad, float lo, float hi) {
+static Tensor* make_rand_in(int* shape, int ndim, bool requires_grad, float lo, float hi) {
     TensorConfig cfg = {0};
     Tensor* t        = tensor_empty(shape, ndim, &cfg);
     if (!t)
@@ -42,6 +30,10 @@ static Tensor* make_rand_positive(int* shape, int ndim, bool requires_grad, floa
         d[i] = lo + ((float)rand() / (float)RAND_MAX) * (hi - lo);
     t->requires_grad = requires_grad;
     return t;
+}
+
+static Tensor* make_rand(int* shape, int ndim, bool requires_grad) {
+    return make_rand_in(shape, ndim, requires_grad, -1.0f, 1.0f);
 }
 
 static float tensor_sum_all(Tensor* t) {
@@ -69,17 +61,8 @@ static bool numerical_grad_check(const char* name, Tensor* param, float (*loss_f
     }
 
     for (size_t i = 0; i < param->numel; i++) {
-        float orig = data[i];
-
-        data[i]      = orig + eps;
-        float f_plus = loss_fn(ctx);
-
-        data[i]       = orig - eps;
-        float f_minus = loss_fn(ctx);
-
-        data[i] = orig;
-
-        float numerical  = (f_plus - f_minus) / (2.0f * eps);
+        float numerical;
+        CENTRAL_DIFF(numerical, data[i], eps, loss_fn(ctx));
         float analytical = grad[i];
         float diff       = fabsf(numerical - analytical);
 
@@ -136,183 +119,125 @@ static bool check_layer_grads(const char* label, Module* layer, Tensor* x, Param
     return ok;
 }
 
+#define CHECK_LAYER(Type, ctor, ...)                                                               \
+    do {                                                                                           \
+        int in_shape[] = {__VA_ARGS__};                                                            \
+        Tensor* x      = make_rand(in_shape, (int)(sizeof(in_shape) / sizeof(int)), true);         \
+        Type* layer    = ctor;                                                                     \
+        bool ok =                                                                                  \
+            layer && x && check_layer_grads(#Type, (Module*)layer, x, layer->weight, layer->bias); \
+        module_free((Module*)layer);                                                               \
+        tensor_free(x);                                                                            \
+        cml_reset_ir_context();                                                                    \
+        return ok;                                                                                 \
+    } while (0)
+
 static bool check_linear(void) {
     cml_reset_ir_context();
-    int in_shape[] = {2, 4};
-    Tensor* x      = make_rand(in_shape, 2, true);
-    Linear* layer  = nn_linear(4, 3, DTYPE_FLOAT32, DEVICE_CPU, true);
-    if (!layer || !x) {
-        if (x)
-            tensor_free(x);
-        if (layer)
-            module_free((Module*)layer);
-        return false;
-    }
-    bool ok = check_layer_grads("Linear", (Module*)layer, x, layer->weight, layer->bias);
-    module_free((Module*)layer);
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
+    CHECK_LAYER(Linear, nn_linear(4, 3, DTYPE_FLOAT32, DEVICE_CPU, true), 2, 4);
 }
 
 static bool check_conv1d(void) {
-    int in_shape[] = {1, 2, 6};
-    Tensor* x      = make_rand(in_shape, 3, true);
-    Conv1d* layer  = nn_conv1d(2, 3, 3, 1, 0, 1, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!layer || !x) {
-        if (x)
-            tensor_free(x);
-        if (layer)
-            module_free((Module*)layer);
-        return false;
-    }
-    bool ok = check_layer_grads("Conv1d", (Module*)layer, x, layer->weight, layer->bias);
-    module_free((Module*)layer);
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
+    CHECK_LAYER(Conv1d, nn_conv1d(2, 3, 3, 1, 0, 1, true, DTYPE_FLOAT32, DEVICE_CPU), 1, 2, 6);
 }
 
 static bool check_conv2d(void) {
-    int in_shape[] = {1, 1, 5, 5};
-    Tensor* x      = make_rand(in_shape, 4, true);
-    Conv2d* layer  = nn_conv2d(1, 2, 3, 1, 0, 1, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!layer || !x) {
-        if (x)
-            tensor_free(x);
-        if (layer)
-            module_free((Module*)layer);
-        return false;
-    }
-    bool ok = check_layer_grads("Conv2d", (Module*)layer, x, layer->weight, layer->bias);
-    module_free((Module*)layer);
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
+    CHECK_LAYER(Conv2d, nn_conv2d(1, 2, 3, 1, 0, 1, true, DTYPE_FLOAT32, DEVICE_CPU), 1, 1, 5, 5);
 }
 
 static bool check_conv3d(void) {
-    int in_shape[] = {1, 1, 4, 4, 4};
-    Tensor* x      = make_rand(in_shape, 5, true);
-    Conv3d* layer  = nn_conv3d(1, 2, 3, 1, 0, 1, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!layer || !x) {
-        if (x)
-            tensor_free(x);
-        if (layer)
-            module_free((Module*)layer);
-        return false;
-    }
-    bool ok = check_layer_grads("Conv3d", (Module*)layer, x, layer->weight, layer->bias);
-    module_free((Module*)layer);
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
+    CHECK_LAYER(Conv3d, nn_conv3d(1, 2, 3, 1, 0, 1, true, DTYPE_FLOAT32, DEVICE_CPU), 1, 1, 4, 4,
+                4);
 }
 
 static bool check_batchnorm2d(void) {
-    int in_shape[]     = {2, 3, 4, 4};
-    Tensor* x          = make_rand(in_shape, 4, true);
-    BatchNorm2d* layer = nn_batchnorm2d(3, 1e-5f, 0.1f, true, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!layer || !x)
-        return false;
-    bool ok = check_layer_grads("BatchNorm2d", (Module*)layer, x, layer->weight, layer->bias);
-    module_free((Module*)layer);
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
+    CHECK_LAYER(BatchNorm2d, nn_batchnorm2d(3, 1e-5f, 0.1f, true, true, DTYPE_FLOAT32, DEVICE_CPU),
+                2, 3, 4, 4);
 }
 
 static bool check_layernorm(void) {
-    int in_shape[]   = {2, 8};
-    Tensor* x        = make_rand(in_shape, 2, true);
-    LayerNorm* layer = nn_layernorm(8, 1e-5f, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!layer || !x) {
-        if (x)
-            tensor_free(x);
-        if (layer)
-            module_free((Module*)layer);
-        return false;
-    }
-    bool ok = check_layer_grads("LayerNorm", (Module*)layer, x, layer->weight, layer->bias);
-    module_free((Module*)layer);
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
+    CHECK_LAYER(LayerNorm, nn_layernorm(8, 1e-5f, true, DTYPE_FLOAT32, DEVICE_CPU), 2, 8);
 }
 
 static bool check_groupnorm(void) {
-    int in_shape[]   = {2, 4, 3, 3};
-    Tensor* x        = make_rand(in_shape, 4, true);
-    GroupNorm* layer = nn_groupnorm(2, 4, 1e-5f, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!layer || !x) {
-        if (x)
-            tensor_free(x);
-        if (layer)
-            module_free((Module*)layer);
-        return false;
-    }
-    bool ok = check_layer_grads("GroupNorm", (Module*)layer, x, layer->weight, layer->bias);
-    module_free((Module*)layer);
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
+    CHECK_LAYER(GroupNorm, nn_groupnorm(2, 4, 1e-5f, true, DTYPE_FLOAT32, DEVICE_CPU), 2, 4, 3, 3);
 }
+
+typedef Tensor* (*CellStep)(Module* cell, Tensor* x, Tensor* h);
 
 typedef struct {
-    RNNCell* cell;
+    Module* cell;
+    CellStep step;
     Tensor* input;
     Tensor* hidden;
-} RNNCellCtx;
+} CellCtx;
 
-static float rnn_cell_loss_fn(void* vctx) {
-    RNNCellCtx* c = (RNNCellCtx*)vctx;
-    Tensor* out   = rnn_cell_forward(c->cell, c->input, c->hidden);
-    return tensor_sum_all(out);
+static float cell_loss(void* vctx) {
+    CellCtx* c = (CellCtx*)vctx;
+    return tensor_sum_all(c->step(c->cell, c->input, c->hidden));
 }
 
-static bool check_rnn_cell(void) {
-    int input_size = 4, hidden_size = 3, batch = 2;
-    int in_shape[]  = {batch, input_size};
-    int hid_shape[] = {batch, hidden_size};
-    Tensor* x       = make_rand(in_shape, 2, true);
-    Tensor* h       = make_rand(hid_shape, 2, true);
-    RNNCell* cell   = nn_rnn_cell(input_size, hidden_size, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!cell || !x || !h) {
-        if (x)
-            tensor_free(x);
-        if (h)
-            tensor_free(h);
-        if (cell)
-            module_free((Module*)cell);
-        return false;
+/**
+ * Finite-difference check of a recurrent cell's two weights; frees the cell and inputs.
+ * @param name (const char*)
+ * @param cell (Module*)
+ * @param step (CellStep)
+ * @param x (Tensor*)
+ * @param h (Tensor*)
+ * @param weight_ih (Parameter*)
+ * @param weight_hh (Parameter*)
+ * @return (bool)
+ */
+static bool check_cell(const char* name, Module* cell, CellStep step, Tensor* x, Tensor* h,
+                       Parameter* weight_ih, Parameter* weight_hh) {
+    bool ok = cell && x && h;
+    if (ok)
+        module_set_training(cell, true);
+    Tensor* out = ok ? step(cell, x, h) : NULL;
+    ok          = out != NULL;
+    if (out) {
+        tensor_ensure_executed(out);
+        cml_backward(out, NULL, false, false);
     }
-    module_set_training((Module*)cell, true);
 
-    Tensor* out = rnn_cell_forward(cell, x, h);
-    if (!out) {
-        tensor_free(x);
-        tensor_free(h);
-        module_free((Module*)cell);
-        return false;
+    CellCtx ctx = {cell, step, x, h};
+    char label[64];
+    if (ok && weight_ih && weight_ih->tensor) {
+        snprintf(label, sizeof(label), "%s.weight_ih", name);
+        ok = numerical_grad_check(label, weight_ih->tensor, cell_loss, &ctx, EPS, TOL);
     }
-    tensor_ensure_executed(out);
-    cml_backward(out, NULL, false, false);
-
-    RNNCellCtx ctx = {cell, x, h};
-    bool ok        = true;
-    if (cell->weight_ih && cell->weight_ih->tensor)
-        ok = ok && numerical_grad_check("RNNCell.weight_ih", cell->weight_ih->tensor,
-                                        rnn_cell_loss_fn, &ctx, EPS, TOL);
-    if (cell->weight_hh && cell->weight_hh->tensor)
-        ok = ok && numerical_grad_check("RNNCell.weight_hh", cell->weight_hh->tensor,
-                                        rnn_cell_loss_fn, &ctx, EPS, TOL);
-    module_free((Module*)cell);
+    if (ok && weight_hh && weight_hh->tensor) {
+        snprintf(label, sizeof(label), "%s.weight_hh", name);
+        ok = numerical_grad_check(label, weight_hh->tensor, cell_loss, &ctx, EPS, TOL);
+    }
+    module_free(cell);
     tensor_free(out);
     tensor_free(x);
     tensor_free(h);
     cml_reset_ir_context();
     return ok;
 }
+
+#define CHECK_CELL(Type, ctor, step)                                                               \
+    do {                                                                                           \
+        Tensor* x  = make_rand((int[]){2, 4}, 2, true);                                            \
+        Tensor* h  = make_rand((int[]){2, 3}, 2, true);                                            \
+        Type* cell = ctor(4, 3, true, DTYPE_FLOAT32, DEVICE_CPU);                                  \
+        return check_cell(#Type, (Module*)cell, step, x, h, cell ? cell->weight_ih : NULL,         \
+                          cell ? cell->weight_hh : NULL);                                          \
+    } while (0)
+
+static Tensor* rnn_step(Module* cell, Tensor* x, Tensor* h) {
+    return rnn_cell_forward((RNNCell*)cell, x, h);
+}
+
+static bool check_rnn_cell(void) { CHECK_CELL(RNNCell, nn_rnn_cell, rnn_step); }
+
+static Tensor* gru_step(Module* cell, Tensor* x, Tensor* h) {
+    return gru_cell_forward((GRUCell*)cell, x, h);
+}
+
+static bool check_gru_cell(void) { CHECK_CELL(GRUCell, nn_gru_cell, gru_step); }
 
 typedef struct {
     LSTMCell* cell;
@@ -341,14 +266,10 @@ static bool check_lstm_cell(void) {
     Tensor* cp      = make_rand(hid_shape, 2, true);
     LSTMCell* cell  = nn_lstm_cell(input_size, hidden_size, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!cell || !x || !hp || !cp) {
-        if (x)
-            tensor_free(x);
-        if (hp)
-            tensor_free(hp);
-        if (cp)
-            tensor_free(cp);
-        if (cell)
-            module_free((Module*)cell);
+        tensor_free(x);
+        tensor_free(hp);
+        tensor_free(cp);
+        module_free((Module*)cell);
         return false;
     }
     module_set_training((Module*)cell, true);
@@ -377,81 +298,13 @@ static bool check_lstm_cell(void) {
         ok = ok && numerical_grad_check("LSTMCell.weight_hh", cell->weight_hh->tensor,
                                         lstm_cell_loss_fn, &ctx, EPS, TOL);
     module_free((Module*)cell);
-    if (c_out)
-        tensor_free(c_out);
+    tensor_free(c_out);
     tensor_free(h_out);
     tensor_free(x);
     tensor_free(hp);
     tensor_free(cp);
     cml_reset_ir_context();
     return ok;
-}
-
-typedef struct {
-    GRUCell* cell;
-    Tensor* input;
-    Tensor* hidden;
-} GRUCellCtx;
-
-static float gru_cell_loss_fn(void* vctx) {
-    GRUCellCtx* c = (GRUCellCtx*)vctx;
-    Tensor* out   = gru_cell_forward(c->cell, c->input, c->hidden);
-    return tensor_sum_all(out);
-}
-
-static bool check_gru_cell(void) {
-    int input_size = 4, hidden_size = 3, batch = 2;
-    int in_shape[]  = {batch, input_size};
-    int hid_shape[] = {batch, hidden_size};
-    Tensor* x       = make_rand(in_shape, 2, true);
-    Tensor* h       = make_rand(hid_shape, 2, true);
-    GRUCell* cell   = nn_gru_cell(input_size, hidden_size, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!cell || !x || !h) {
-        if (x)
-            tensor_free(x);
-        if (h)
-            tensor_free(h);
-        if (cell)
-            module_free((Module*)cell);
-        return false;
-    }
-    module_set_training((Module*)cell, true);
-
-    Tensor* out = gru_cell_forward(cell, x, h);
-    if (!out) {
-        tensor_free(x);
-        tensor_free(h);
-        module_free((Module*)cell);
-        return false;
-    }
-    tensor_ensure_executed(out);
-    cml_backward(out, NULL, false, false);
-
-    GRUCellCtx ctx = {cell, x, h};
-    bool ok        = true;
-    if (cell->weight_ih && cell->weight_ih->tensor)
-        ok = ok && numerical_grad_check("GRUCell.weight_ih", cell->weight_ih->tensor,
-                                        gru_cell_loss_fn, &ctx, EPS, TOL);
-    if (cell->weight_hh && cell->weight_hh->tensor)
-        ok = ok && numerical_grad_check("GRUCell.weight_hh", cell->weight_hh->tensor,
-                                        gru_cell_loss_fn, &ctx, EPS, TOL);
-    module_free((Module*)cell);
-    tensor_free(out);
-    tensor_free(x);
-    tensor_free(h);
-    cml_reset_ir_context();
-    return ok;
-}
-
-typedef struct {
-    Embedding* layer;
-    Tensor* indices;
-} EmbeddingCtx;
-
-static float embedding_loss(void* vctx) {
-    EmbeddingCtx* c = (EmbeddingCtx*)vctx;
-    Tensor* out     = module_forward((Module*)c->layer, c->indices);
-    return tensor_sum_all(out);
 }
 
 static bool check_embedding(void) {
@@ -486,11 +339,11 @@ static bool check_embedding(void) {
     tensor_ensure_executed(out);
     cml_backward(out, NULL, false, false);
 
-    EmbeddingCtx ctx = {layer, indices};
-    bool ok          = true;
+    LayerCtx ctx = {(Module*)layer, indices};
+    bool ok      = true;
     if (layer->weight && layer->weight->tensor)
-        ok = ok && numerical_grad_check("Embedding.weight", layer->weight->tensor, embedding_loss,
-                                        &ctx, EPS, TOL);
+        ok = ok && numerical_grad_check("Embedding.weight", layer->weight->tensor, layer_loss, &ctx,
+                                        EPS, TOL);
     module_free((Module*)layer);
     tensor_free(out);
     tensor_free(indices);
@@ -498,115 +351,10 @@ static bool check_embedding(void) {
     return ok;
 }
 
-typedef struct {
-    MaxPool2d* layer;
-    Tensor* input;
-} MaxPool2dCtx;
-
-static float maxpool2d_loss(void* vctx) {
-    MaxPool2dCtx* c = (MaxPool2dCtx*)vctx;
-    Tensor* out     = module_forward((Module*)c->layer, c->input);
-    return tensor_sum_all(out);
-}
-
-static bool check_maxpool2d(void) {
-    int in_shape[]   = {1, 1, 4, 4};
-    Tensor* x        = make_rand(in_shape, 4, true);
-    MaxPool2d* layer = nn_maxpool2d(2, 2, 0, 1, false);
-    if (!layer || !x) {
-        if (x)
-            tensor_free(x);
-        if (layer)
-            module_free((Module*)layer);
-        return false;
-    }
-
-    Tensor* out = module_forward((Module*)layer, x);
-    if (!out) {
-        tensor_free(x);
-        module_free((Module*)layer);
-        return false;
-    }
-    tensor_ensure_executed(out);
-    cml_backward(out, NULL, false, false);
-
-    MaxPool2dCtx ctx = {layer, x};
-    bool ok          = true;
-    if (x->grad) {
-        ok = numerical_grad_check("MaxPool2d.input", x, maxpool2d_loss, &ctx, EPS, TOL);
-    } else {
-        printf("  SKIP [MaxPool2d]: no input gradient computed\n");
-    }
-    module_free((Module*)layer);
-    tensor_free(out);
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
-}
-
-typedef struct {
-    AvgPool2d* layer;
-    Tensor* input;
-} AvgPool2dCtx;
-
-static float avgpool2d_loss(void* vctx) {
-    AvgPool2dCtx* c = (AvgPool2dCtx*)vctx;
-    Tensor* out     = module_forward((Module*)c->layer, c->input);
-    return tensor_sum_all(out);
-}
-
-static bool check_avgpool2d(void) {
-    int in_shape[]   = {1, 1, 4, 4};
-    Tensor* x        = make_rand(in_shape, 4, true);
-    AvgPool2d* layer = nn_avgpool2d(2, 2, 0, false, true);
-    if (!layer || !x) {
-        if (x)
-            tensor_free(x);
-        if (layer)
-            module_free((Module*)layer);
-        return false;
-    }
-
-    Tensor* out = module_forward((Module*)layer, x);
-    if (!out) {
-        tensor_free(x);
-        module_free((Module*)layer);
-        return false;
-    }
-    tensor_ensure_executed(out);
-    cml_backward(out, NULL, false, false);
-
-    AvgPool2dCtx ctx = {layer, x};
-    bool ok          = true;
-    if (x->grad) {
-        ok = numerical_grad_check("AvgPool2d.input", x, avgpool2d_loss, &ctx, EPS, TOL);
-    } else {
-        printf("  SKIP [AvgPool2d]: no input gradient computed\n");
-    }
-    module_free((Module*)layer);
-    tensor_free(out);
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
-}
-
-typedef struct {
-    Module* act;
-    Tensor* input;
-} ActivationCtx;
-
-static float activation_loss(void* vctx) {
-    ActivationCtx* c = (ActivationCtx*)vctx;
-    Tensor* out      = module_forward(c->act, c->input);
-    return tensor_sum_all(out);
-}
-
-static bool check_activation(const char* name, Module* act, Tensor* x) {
+static bool check_input_grad(const char* name, Module* act, Tensor* x) {
     if (!act || !x) {
-        if (x)
-            tensor_free(x);
-        if (act)
-            module_free(act);
+        tensor_free(x);
+        module_free(act);
         return false;
     }
 
@@ -619,10 +367,10 @@ static bool check_activation(const char* name, Module* act, Tensor* x) {
     tensor_ensure_executed(out);
     cml_backward(out, NULL, false, false);
 
-    ActivationCtx ctx = {act, x};
-    bool ok           = true;
+    LayerCtx ctx = {act, x};
+    bool ok      = true;
     if (x->grad) {
-        ok = numerical_grad_check(name, x, activation_loss, &ctx, EPS, TOL);
+        ok = numerical_grad_check(name, x, layer_loss, &ctx, EPS, TOL);
     } else {
         printf("  SKIP [%s]: no input gradient computed\n", name);
     }
@@ -633,25 +381,39 @@ static bool check_activation(const char* name, Module* act, Tensor* x) {
     return ok;
 }
 
+static bool check_maxpool2d(void) {
+    int in_shape[]   = {1, 1, 4, 4};
+    Tensor* x        = make_rand(in_shape, 4, true);
+    MaxPool2d* layer = nn_maxpool2d(2, 2, 0, 1, false);
+    return check_input_grad("MaxPool2d", (Module*)layer, x);
+}
+
+static bool check_avgpool2d(void) {
+    int in_shape[]   = {1, 1, 4, 4};
+    Tensor* x        = make_rand(in_shape, 4, true);
+    AvgPool2d* layer = nn_avgpool2d(2, 2, 0, false, true);
+    return check_input_grad("AvgPool2d", (Module*)layer, x);
+}
+
 static bool check_relu(void) {
     int shape[] = {2, 4};
-    Tensor* x   = make_rand_positive(shape, 2, true, 0.1f, 2.0f);
+    Tensor* x   = make_rand_in(shape, 2, true, 0.1f, 2.0f);
     ReLU* layer = nn_relu(false);
-    return check_activation("ReLU", (Module*)layer, x);
+    return check_input_grad("ReLU", (Module*)layer, x);
 }
 
 static bool check_sigmoid(void) {
     int shape[]    = {2, 4};
     Tensor* x      = make_rand(shape, 2, true);
     Sigmoid* layer = nn_sigmoid();
-    return check_activation("Sigmoid", (Module*)layer, x);
+    return check_input_grad("Sigmoid", (Module*)layer, x);
 }
 
 static bool check_tanh(void) {
     int shape[] = {2, 4};
     Tensor* x   = make_rand(shape, 2, true);
     Tanh* layer = nn_tanh();
-    return check_activation("Tanh", (Module*)layer, x);
+    return check_input_grad("Tanh", (Module*)layer, x);
 }
 
 static bool check_leaky_relu(void) {
@@ -663,14 +425,14 @@ static bool check_leaky_relu(void) {
             d[i] = (d[i] >= 0.0f) ? 0.1f : -0.1f;
     }
     LeakyReLU* layer = nn_leaky_relu(0.01f, false);
-    return check_activation("LeakyReLU", (Module*)layer, x);
+    return check_input_grad("LeakyReLU", (Module*)layer, x);
 }
 
 static bool check_softmax(void) {
     int shape[]    = {2, 5};
     Tensor* x      = make_rand(shape, 2, true);
     Softmax* layer = nn_softmax(1);
-    return check_activation("Softmax", (Module*)layer, x);
+    return check_input_grad("Softmax", (Module*)layer, x);
 }
 
 static int required_run    = 0;

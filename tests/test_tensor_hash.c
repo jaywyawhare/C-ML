@@ -44,10 +44,8 @@ static int test_hash_deterministic(void) {
     Tensor* t1 = tensor_from_data(data, shape, 1, NULL);
     Tensor* t2 = tensor_from_data(data, shape, 1, NULL);
     if (!t1 || !t2) {
-        if (t1)
-            tensor_free(t1);
-        if (t2)
-            tensor_free(t2);
+        tensor_free(t1);
+        tensor_free(t2);
         cml_ir_free(ir);
         return 0;
     }
@@ -75,10 +73,8 @@ static int test_hash_different_data(void) {
     Tensor* t1 = tensor_from_data(data1, shape, 1, NULL);
     Tensor* t2 = tensor_from_data(data2, shape, 1, NULL);
     if (!t1 || !t2) {
-        if (t1)
-            tensor_free(t1);
-        if (t2)
-            tensor_free(t2);
+        tensor_free(t1);
+        tensor_free(t2);
         cml_ir_free(ir);
         return 0;
     }
@@ -142,10 +138,8 @@ static int test_keccak_deterministic(void) {
     Tensor* t1 = tensor_from_data(data, shape, 1, NULL);
     Tensor* t2 = tensor_from_data(data, shape, 1, NULL);
     if (!t1 || !t2) {
-        if (t1)
-            tensor_free(t1);
-        if (t2)
-            tensor_free(t2);
+        tensor_free(t1);
+        tensor_free(t2);
         cml_ir_free(ir);
         return 0;
     }
@@ -174,10 +168,8 @@ static int test_keccak_different_data(void) {
     Tensor* t1 = tensor_from_data(data1, shape, 1, NULL);
     Tensor* t2 = tensor_from_data(data2, shape, 1, NULL);
     if (!t1 || !t2) {
-        if (t1)
-            tensor_free(t1);
-        if (t2)
-            tensor_free(t2);
+        tensor_free(t1);
+        tensor_free(t2);
         cml_ir_free(ir);
         return 0;
     }

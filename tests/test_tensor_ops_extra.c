@@ -7,9 +7,6 @@
 #include "ops/uops.h"
 #include "test_harness.h"
 
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 #define APPROX(a, b) (fabsf((a) - (b)) < 1e-4f)
 
 static int test_where(void) {
@@ -30,13 +27,7 @@ static int test_where(void) {
         return 0;
 
     float* out = (float*)result->data;
-    if (!APPROX(out[0], 10.0f))
-        return 0;
-    if (!APPROX(out[1], -2.0f))
-        return 0;
-    if (!APPROX(out[2], 30.0f))
-        return 0;
-    if (!APPROX(out[3], -4.0f))
+    if (!arrays_close(out, (float[]){10.0f, -2.0f, 30.0f, -4.0f}, 4, 1e-4f))
         return 0;
 
     tensor_free(cond);
@@ -93,15 +84,7 @@ static int test_roll(void) {
         return 0;
 
     float* out = (float*)result->data;
-    if (!APPROX(out[0], 4.0f))
-        return 0;
-    if (!APPROX(out[1], 5.0f))
-        return 0;
-    if (!APPROX(out[2], 1.0f))
-        return 0;
-    if (!APPROX(out[3], 2.0f))
-        return 0;
-    if (!APPROX(out[4], 3.0f))
+    if (!arrays_close(out, (float[]){4.0f, 5.0f, 1.0f, 2.0f, 3.0f}, 5, 1e-4f))
         return 0;
 
     tensor_free(t);
@@ -129,17 +112,7 @@ static int test_nonzero(void) {
         return 0;
 
     float* out = (float*)result->data;
-    if (!APPROX(out[0], 0.0f))
-        return 0;
-    if (!APPROX(out[1], 1.0f))
-        return 0;
-    if (!APPROX(out[2], 1.0f))
-        return 0;
-    if (!APPROX(out[3], 0.0f))
-        return 0;
-    if (!APPROX(out[4], 1.0f))
-        return 0;
-    if (!APPROX(out[5], 1.0f))
+    if (!arrays_close(out, (float[]){0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f}, 6, 1e-4f))
         return 0;
 
     tensor_free(t);
@@ -163,13 +136,7 @@ static int test_copysign(void) {
         return 0;
 
     float* out = (float*)result->data;
-    if (!APPROX(out[0], -1.0f))
-        return 0;
-    if (!APPROX(out[1], 2.0f))
-        return 0;
-    if (!APPROX(out[2], -3.0f))
-        return 0;
-    if (!APPROX(out[3], 4.0f))
+    if (!arrays_close(out, (float[]){-1.0f, 2.0f, -3.0f, 4.0f}, 4, 1e-4f))
         return 0;
 
     tensor_free(a);
@@ -196,9 +163,7 @@ static int test_logaddexp(void) {
     float* out      = (float*)result->data;
     float expected0 = logf(expf(1.0f) + expf(3.0f));
     float expected1 = logf(expf(2.0f) + expf(4.0f));
-    if (!APPROX(out[0], expected0))
-        return 0;
-    if (!APPROX(out[1], expected1))
+    if (!arrays_close(out, (float[]){expected0, expected1}, 2, 1e-4f))
         return 0;
 
     tensor_free(a);
@@ -255,13 +220,7 @@ static int test_einsum_matmul(void) {
 
     float* out = (float*)result->data;
 
-    if (!APPROX(out[0], 58.0f))
-        return 0;
-    if (!APPROX(out[1], 64.0f))
-        return 0;
-    if (!APPROX(out[2], 139.0f))
-        return 0;
-    if (!APPROX(out[3], 154.0f))
+    if (!arrays_close(out, (float[]){58.0f, 64.0f, 139.0f, 154.0f}, 4, 1e-4f))
         return 0;
 
     tensor_free(a);
@@ -309,11 +268,7 @@ static int test_einsum_diagonal(void) {
         return 0;
 
     float* out = (float*)result->data;
-    if (!APPROX(out[0], 1.0f))
-        return 0;
-    if (!APPROX(out[1], 5.0f))
-        return 0;
-    if (!APPROX(out[2], 9.0f))
+    if (!arrays_close(out, (float[]){1.0f, 5.0f, 9.0f}, 3, 1e-4f))
         return 0;
 
     tensor_free(a);
@@ -342,17 +297,7 @@ static int test_einsum_outer(void) {
         return 0;
 
     float* out = (float*)result->data;
-    if (!APPROX(out[0], 4.0f))
-        return 0;
-    if (!APPROX(out[1], 5.0f))
-        return 0;
-    if (!APPROX(out[2], 8.0f))
-        return 0;
-    if (!APPROX(out[3], 10.0f))
-        return 0;
-    if (!APPROX(out[4], 12.0f))
-        return 0;
-    if (!APPROX(out[5], 15.0f))
+    if (!arrays_close(out, (float[]){4.0f, 5.0f, 8.0f, 10.0f, 12.0f, 15.0f}, 6, 1e-4f))
         return 0;
 
     tensor_free(a);
@@ -400,17 +345,7 @@ static int test_einsum_transpose(void) {
         return 0;
 
     float* out = (float*)result->data;
-    if (!APPROX(out[0], 1.0f))
-        return 0;
-    if (!APPROX(out[1], 4.0f))
-        return 0;
-    if (!APPROX(out[2], 2.0f))
-        return 0;
-    if (!APPROX(out[3], 5.0f))
-        return 0;
-    if (!APPROX(out[4], 3.0f))
-        return 0;
-    if (!APPROX(out[5], 6.0f))
+    if (!arrays_close(out, (float[]){1.0f, 4.0f, 2.0f, 5.0f, 3.0f, 6.0f}, 6, 1e-4f))
         return 0;
 
     tensor_free(a);

@@ -199,11 +199,9 @@ static int test_embedding_padding_row(void) {
     for (int i = 0; i < 12; i++)
         w[i] = (float)(i + 1);
     module_set_training((Module*)layer, true);
-    float idx[3]     = {0.0f, 2.0f, 0.0f};
-    int shape[1]     = {3};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* ids         = tensor_from_data(idx, shape, 1, &cfg);
+    float idx[3]        = {0.0f, 2.0f, 0.0f};
+    int shape[1]        = {3};
+    Tensor* ids         = tensor_from_data(idx, shape, 1, &cpu_f32);
     Tensor* out         = ids ? module_forward((Module*)layer, ids) : NULL;
     int ok              = out && tensor_ensure_executed(out) == 0;
     const float want[9] = {1, 2, 3, 7, 8, 9, 1, 2, 3};

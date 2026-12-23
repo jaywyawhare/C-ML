@@ -14,70 +14,40 @@ static int test_dtype_size(void) {
     return 1;
 }
 
-static int test_e4m3fnuz_roundtrip(void) {
-    float values[] = {0.0f, 1.0f, -1.0f, 0.5f, 2.0f, -0.25f, 100.0f};
-    int n          = sizeof(values) / sizeof(values[0]);
-
-    int shape[]      = {n};
-    TensorConfig cfg = {.dtype = DTYPE_FLOAT8_E4M3_FNUZ, .has_dtype = true};
-    Tensor* t        = tensor_empty(shape, 1, &cfg);
+/**
+ * Whether values survive a store and load within a relative tolerance, with zero exact.
+ * @param dtype (DType)
+ * @param values (const float*)
+ * @param n (int)
+ * @param tol (float)
+ * @return (int)
+ */
+static int roundtrips(DType dtype, const float* values, int n, float tol) {
+    TensorConfig cfg = {.dtype = dtype, .has_dtype = true};
+    Tensor* t        = tensor_empty(&n, 1, &cfg);
     if (!t)
         return 0;
 
     for (int i = 0; i < n; i++)
         tensor_set_float(t, i, values[i]);
 
-    for (int i = 0; i < n; i++) {
+    int ok = 1;
+    for (int i = 0; i < n && ok; i++) {
         float got = tensor_get_float(t, i);
-        if (values[i] == 0.0f) {
-            if (got != 0.0f) {
-                tensor_free(t);
-                return 0;
-            }
-        } else {
-            float rel_err = fabsf(got - values[i]) / fabsf(values[i]);
-            if (rel_err > 0.3f) {
-                tensor_free(t);
-                return 0;
-            }
-        }
+        ok = values[i] == 0.0f ? got == 0.0f : !(fabsf(got - values[i]) / fabsf(values[i]) > tol);
     }
-
     tensor_free(t);
-    return 1;
+    return ok;
+}
+
+static int test_e4m3fnuz_roundtrip(void) {
+    float values[] = {0.0f, 1.0f, -1.0f, 0.5f, 2.0f, -0.25f, 100.0f};
+    return roundtrips(DTYPE_FLOAT8_E4M3_FNUZ, values, 7, 0.3f);
 }
 
 static int test_e5m2fnuz_roundtrip(void) {
     float values[] = {0.0f, 1.0f, -1.0f, 0.5f, 4.0f, -8.0f};
-    int n          = sizeof(values) / sizeof(values[0]);
-
-    int shape[]      = {n};
-    TensorConfig cfg = {.dtype = DTYPE_FLOAT8_E5M2_FNUZ, .has_dtype = true};
-    Tensor* t        = tensor_empty(shape, 1, &cfg);
-    if (!t)
-        return 0;
-
-    for (int i = 0; i < n; i++)
-        tensor_set_float(t, i, values[i]);
-
-    for (int i = 0; i < n; i++) {
-        float got = tensor_get_float(t, i);
-        if (values[i] == 0.0f) {
-            if (got != 0.0f) {
-                tensor_free(t);
-                return 0;
-            }
-        } else {
-            float rel_err = fabsf(got - values[i]) / fabsf(values[i]);
-            if (rel_err > 0.5f) {
-                tensor_free(t);
-                return 0;
-            }
-        }
-    }
-
-    tensor_free(t);
-    return 1;
+    return roundtrips(DTYPE_FLOAT8_E5M2_FNUZ, values, 6, 0.5f);
 }
 
 static int test_fnuz_no_negative_zero(void) {
@@ -89,13 +59,9 @@ static int test_fnuz_no_negative_zero(void) {
 
     tensor_set_float(t, 0, -0.0f);
     float got = tensor_get_float(t, 0);
-    if (got != 0.0f) {
-        tensor_free(t);
-        return 0;
-    }
-
+    int ok    = got == 0.0f;
     tensor_free(t);
-    return 1;
+    return ok;
 }
 
 static int test_fnuz_0x80_is_nan(void) {
@@ -107,13 +73,9 @@ static int test_fnuz_0x80_is_nan(void) {
 
     ((uint8_t*)t->data)[0] = 0x80;
     float got              = tensor_get_float(t, 0);
-    if (!isnan(got)) {
-        tensor_free(t);
-        return 0;
-    }
-
+    int ok                 = isnan(got);
     tensor_free(t);
-    return 1;
+    return ok;
 }
 
 static int test_cast_to_fnuz(void) {
@@ -132,13 +94,7 @@ static int test_cast_to_fnuz(void) {
         return 0;
     }
 
-    if (e4->dtype != DTYPE_FLOAT8_E4M3_FNUZ) {
-        tensor_free(src);
-        tensor_free(e4);
-        tensor_free(e5);
-        return 0;
-    }
-    if (e5->dtype != DTYPE_FLOAT8_E5M2_FNUZ) {
+    if (e4->dtype != DTYPE_FLOAT8_E4M3_FNUZ || e5->dtype != DTYPE_FLOAT8_E5M2_FNUZ) {
         tensor_free(src);
         tensor_free(e4);
         tensor_free(e5);
@@ -147,23 +103,11 @@ static int test_cast_to_fnuz(void) {
 
     float v4 = tensor_get_float(e4, 0);
     float v5 = tensor_get_float(e5, 0);
-    if (!APPROX_EQ(v4, 1.0f, 0.2f)) {
-        tensor_free(src);
-        tensor_free(e4);
-        tensor_free(e5);
-        return 0;
-    }
-    if (!APPROX_EQ(v5, 1.0f, 0.5f)) {
-        tensor_free(src);
-        tensor_free(e4);
-        tensor_free(e5);
-        return 0;
-    }
-
+    int ok   = APPROX_EQ(v4, 1.0f, 0.2f) && APPROX_EQ(v5, 1.0f, 0.5f);
     tensor_free(src);
     tensor_free(e4);
     tensor_free(e5);
-    return 1;
+    return ok;
 }
 
 static int test_ones_fnuz(void) {
@@ -182,12 +126,7 @@ static int test_ones_fnuz(void) {
     for (int i = 0; i < 4; i++) {
         float v4 = tensor_get_float(t4, i);
         float v5 = tensor_get_float(t5, i);
-        if (!APPROX_EQ(v4, 1.0f, 0.01f)) {
-            tensor_free(t4);
-            tensor_free(t5);
-            return 0;
-        }
-        if (!APPROX_EQ(v5, 1.0f, 0.01f)) {
+        if (!APPROX_EQ(v4, 1.0f, 0.01f) || !APPROX_EQ(v5, 1.0f, 0.01f)) {
             tensor_free(t4);
             tensor_free(t5);
             return 0;

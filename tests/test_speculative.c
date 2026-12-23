@@ -20,10 +20,8 @@ static Tensor* mock_forward(void* model_ctx, const int* token_ids, int seq_len) 
     MockModelCtx* ctx = (MockModelCtx*)model_ctx;
     int predict       = ctx->predict_token;
 
-    int shape[]      = {seq_len, MOCK_VOCAB_SIZE};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* logits = tensor_zeros(shape, 2, &cfg);
+    int shape[]    = {seq_len, MOCK_VOCAB_SIZE};
+    Tensor* logits = tensor_zeros(shape, 2, &cpu_f32);
     if (!logits)
         return NULL;
     tensor_ensure_executed(logits);
@@ -78,10 +76,8 @@ static Tensor* partial_agree_forward(void* model_ctx, const int* token_ids, int 
 
     PartialAgreeCtx* ctx = (PartialAgreeCtx*)model_ctx;
 
-    int shape[]      = {seq_len, MOCK_VOCAB_SIZE};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* logits = tensor_zeros(shape, 2, &cfg);
+    int shape[]    = {seq_len, MOCK_VOCAB_SIZE};
+    Tensor* logits = tensor_zeros(shape, 2, &cpu_f32);
     if (!logits)
         return NULL;
     tensor_ensure_executed(logits);
@@ -109,16 +105,9 @@ static int test_create_free(void) {
     CMLSpeculativeDecoder* dec = cml_speculative_create(&cfg, MOCK_VOCAB_SIZE);
     if (!dec)
         return 0;
-    if (dec->vocab_size != MOCK_VOCAB_SIZE) {
-        cml_speculative_free(dec);
-        return 0;
-    }
-    if (dec->config.num_draft_tokens != 5) {
-        cml_speculative_free(dec);
-        return 0;
-    }
+    int ok = dec->vocab_size == MOCK_VOCAB_SIZE && dec->config.num_draft_tokens == 5;
     cml_speculative_free(dec);
-    return 1;
+    return ok;
 }
 
 static int test_create_null_config(void) {
@@ -229,15 +218,10 @@ static int test_full_agreement(void) {
         }
     }
 
-    if (res->num_drafted != 5) {
-        cml_speculative_result_free(res);
-        cml_speculative_free(dec);
-        return 0;
-    }
-
+    int ok = res->num_drafted == 5;
     cml_speculative_result_free(res);
     cml_speculative_free(dec);
-    return 1;
+    return ok;
 }
 
 static int test_full_disagreement(void) {
@@ -274,15 +258,10 @@ static int test_full_disagreement(void) {
         return 0;
     }
 
-    if (fabsf(res->acceptance_rate) > 1e-5f) {
-        cml_speculative_result_free(res);
-        cml_speculative_free(dec);
-        return 0;
-    }
-
+    int ok = !(fabsf(res->acceptance_rate) > 1e-5f);
     cml_speculative_result_free(res);
     cml_speculative_free(dec);
-    return 1;
+    return ok;
 }
 
 static int test_partial_agreement(void) {
@@ -387,13 +366,9 @@ static int test_acceptance_rate_stats(void) {
         return 0;
     }
 
-    if (dec->total_steps != 2) {
-        cml_speculative_free(dec);
-        return 0;
-    }
-
+    int ok = dec->total_steps == 2;
     cml_speculative_free(dec);
-    return 1;
+    return ok;
 }
 
 static int test_k_equals_1_agree(void) {
@@ -420,20 +395,11 @@ static int test_k_equals_1_agree(void) {
         cml_speculative_free(dec);
         return 0;
     }
-    if (res->accepted_tokens[0] != 5 || res->accepted_tokens[1] != 5) {
-        cml_speculative_result_free(res);
-        cml_speculative_free(dec);
-        return 0;
-    }
-    if (fabsf(res->acceptance_rate - 1.0f) > 1e-5f) {
-        cml_speculative_result_free(res);
-        cml_speculative_free(dec);
-        return 0;
-    }
-
+    int ok = res->accepted_tokens[0] == 5 && res->accepted_tokens[1] == 5 &&
+             !(fabsf(res->acceptance_rate - 1.0f) > 1e-5f);
     cml_speculative_result_free(res);
     cml_speculative_free(dec);
-    return 1;
+    return ok;
 }
 
 static int test_k_equals_1_disagree(void) {
@@ -467,15 +433,10 @@ static int test_k_equals_1_disagree(void) {
         cml_speculative_free(dec);
         return 0;
     }
-    if (fabsf(res->acceptance_rate) > 1e-5f) {
-        cml_speculative_result_free(res);
-        cml_speculative_free(dec);
-        return 0;
-    }
-
+    int ok = !(fabsf(res->acceptance_rate) > 1e-5f);
     cml_speculative_result_free(res);
     cml_speculative_free(dec);
-    return 1;
+    return ok;
 }
 
 static int test_decode_no_callbacks(void) {
@@ -556,15 +517,10 @@ static int test_timing_fields(void) {
         return 0;
     }
 
-    if (res->total_time_ms + 0.01 < res->draft_time_ms) {
-        cml_speculative_result_free(res);
-        cml_speculative_free(dec);
-        return 0;
-    }
-
+    int ok = !(res->total_time_ms + 0.01 < res->draft_time_ms);
     cml_speculative_result_free(res);
     cml_speculative_free(dec);
-    return 1;
+    return ok;
 }
 
 static int test_set_model_null_decoder(void) {
@@ -582,13 +538,9 @@ static int test_acceptance_rate_null(void) {
     if (!dec)
         return 0;
 
-    if (fabsf(cml_speculative_acceptance_rate(dec)) > 1e-5f) {
-        cml_speculative_free(dec);
-        return 0;
-    }
-
+    int ok = !(fabsf(cml_speculative_acceptance_rate(dec)) > 1e-5f);
     cml_speculative_free(dec);
-    return 1;
+    return ok;
 }
 
 static int test_stochastic_warp_top_k1(void) {

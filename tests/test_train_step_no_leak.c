@@ -34,14 +34,12 @@ static int test_live_bytes_flat_across_steps(void) {
         x[i] = (float)((i * 37) % 11) / 11.0f;
     for (int i = 0; i < N; i++)
         y[i] = (float)(i % CLASSES);
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int xs[4] = {N, 1, HW, HW};
 
     const int warmup = 4, steps = 14;
     size_t after_warmup = 0;
     for (int s = 0; s < steps; s++) {
-        Tensor* X = cml_tensor(x, xs, 4, &cfg);
+        Tensor* X = cml_tensor(x, xs, 4, &cpu_f32);
         Tensor* Y = cml_tensor_1d(y, N);
         optimizer_zero_grad(opt);
         Tensor* out  = module_forward((Module*)m, X);
@@ -73,12 +71,10 @@ static int test_live_bytes_flat_across_steps(void) {
  * @return (int)
  */
 static int test_interned_ops_keep_live_bytes_flat(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     float d[6] = {1, 2, 3, 4, 5, 6};
     int s23[2] = {2, 3}, s32[2] = {3, 2};
-    Tensor* a = cml_tensor(d, s23, 2, &cfg);
-    Tensor* b = cml_tensor(d, s32, 2, &cfg);
+    Tensor* a = cml_tensor(d, s23, 2, &cpu_f32);
+    Tensor* b = cml_tensor(d, s32, 2, &cpu_f32);
     Tensor* e = tensor_exp(a);
     Tensor* m = tensor_matmul(a, b);
 

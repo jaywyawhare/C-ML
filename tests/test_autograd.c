@@ -129,13 +129,9 @@ static int test_requires_grad(void) {
     }
 
     cml_set_requires_grad(t, false);
-    if (cml_requires_grad(t)) {
-        tensor_free(t);
-        return 0;
-    }
-
+    int ok = !cml_requires_grad(t);
     tensor_free(t);
-    return 1;
+    return ok;
 }
 
 static int test_no_grad(void) {

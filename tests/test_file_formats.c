@@ -12,9 +12,6 @@
 #include "nn.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static void write_bytes(const char* name, const void* data, size_t n) {
     FILE* f = fopen(test_tmp_path(name), "wb");
     if (!f) {
@@ -32,27 +29,23 @@ static int test_dataset_bad_files(void) {
     Dataset* ds = cml_dataset_from_csv("/nonexistent/x.csv", 0);
     if (ds)
         ok &= ds == NULL;
-    if (ds)
-        dataset_free(ds);
+    dataset_free(ds);
 
     write_bytes("empty.csv", "", 0);
     ds = cml_dataset_from_csv(test_tmp_path("empty.csv"), 0);
     if (ds)
         ok &= ds == NULL;
-    if (ds)
-        dataset_free(ds);
+    dataset_free(ds);
 
     write_bytes("hdr.csv", "a,b,c\n", 6);
     ds = cml_dataset_from_csv(test_tmp_path("hdr.csv"), 0);
-    if (ds)
-        dataset_free(ds);
+    dataset_free(ds);
 
     write_bytes("two.csv", "1,2\n3,4\n", 8);
     ds = cml_dataset_from_csv(test_tmp_path("two.csv"), 99);
     if (ds)
         ok &= ds == NULL;
-    if (ds)
-        dataset_free(ds);
+    dataset_free(ds);
 
     const char bad_magic[] = "\x00\x00\x09\x09"
                              "\x00\x00\x00\x01"
@@ -61,15 +54,13 @@ static int test_dataset_bad_files(void) {
     int n = 0, r = 0, c = 0;
     float* img = cml_idx_load_images(test_tmp_path("badmagic.idx"), &n, &r, &c);
     ok &= img == NULL;
-    if (img)
-        cml_free(img);
+    cml_free(img);
 
     const char zero_dim[] = "\x00\x00\x08\x00";
     write_bytes("zerodim.idx", zero_dim, sizeof(zero_dim) - 1);
     img = cml_idx_load_images(test_tmp_path("zerodim.idx"), &n, &r, &c);
     ok &= img == NULL;
-    if (img)
-        cml_free(img);
+    cml_free(img);
 
     write_bytes("trunc.lbl", "\x00\x00\x08\x01", 4);
     int ln     = 0;
@@ -140,12 +131,9 @@ static int test_dataset_lifecycle(void) {
     }
 
     dataset_free(ds);
-    if (tr)
-        dataset_free(tr);
-    if (va)
-        dataset_free(va);
-    if (te)
-        dataset_free(te);
+    dataset_free(tr);
+    dataset_free(va);
+    dataset_free(te);
     return ok;
 }
 
@@ -153,7 +141,7 @@ static int test_tensor_serialization_roundtrip_and_garbage(void) {
     int ok = 1;
 
     float d[6] = {1, 2, 3, 4, 5, 6};
-    Tensor* t  = tensor_from_data(d, (int[]){2, 3}, 2, &cfg);
+    Tensor* t  = tensor_from_data(d, (int[]){2, 3}, 2, &cpu_f32);
     if (!t)
         return 0;
 
@@ -172,14 +160,12 @@ static int test_tensor_serialization_roundtrip_and_garbage(void) {
     write_bytes("garbage.bin", "\x01\x02\x03", 3);
     r = tensor_read_file(test_tmp_path("garbage.bin"));
     ok &= r == NULL;
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     write_bytes("empty.bin", "", 0);
     r = tensor_read_file(test_tmp_path("empty.bin"));
     ok &= r == NULL;
-    if (r)
-        tensor_free(r);
+    tensor_free(r);
 
     {
         FILE* f = fopen(path, "rb");
@@ -190,8 +176,7 @@ static int test_tensor_serialization_roundtrip_and_garbage(void) {
             if (n > 16)
                 write_bytes("trunc.bin", buf, n - 12);
             r = tensor_read_file(test_tmp_path("trunc.bin"));
-            if (r)
-                tensor_free(r);
+            tensor_free(r);
         }
     }
 
@@ -206,7 +191,7 @@ static int test_optimizer_serialization(void) {
     Parameter* p = NULL;
     Module m;
     memset(&m, 0, sizeof(m));
-    Tensor* w = tensor_ones((int[]){2, 2}, 2, &cfg);
+    Tensor* w = tensor_ones((int[]){2, 2}, 2, &cpu_f32);
     if (!w)
         return 0;
     static char nm[] = "w";
@@ -243,8 +228,8 @@ static int test_optimizer_serialization(void) {
 }
 
 static int test_optimizer_amsgrad_checkpoint(void) {
-    Tensor* w[2]         = {tensor_ones((int[]){3}, 1, &cfg), tensor_ones((int[]){2}, 1, &cfg)};
-    Tensor* g[2]         = {tensor_ones((int[]){3}, 1, &cfg), tensor_ones((int[]){2}, 1, &cfg)};
+    Tensor* w[2] = {tensor_ones((int[]){3}, 1, &cpu_f32), tensor_ones((int[]){2}, 1, &cpu_f32)};
+    Tensor* g[2] = {tensor_ones((int[]){3}, 1, &cpu_f32), tensor_ones((int[]){2}, 1, &cpu_f32)};
     static char nm[2][2] = {"a", "b"};
     Parameter par[2];
     Parameter* ps[2];
@@ -269,10 +254,8 @@ static int test_optimizer_amsgrad_checkpoint(void) {
     ok &= ok && dst->param_groups[0].state && dst->param_groups[0].state[1] &&
           dst->param_groups[0].state[1]->buf[1] &&
           dst->param_groups[0].state[1]->buf[1]->numel == 2;
-    if (dst)
-        optimizer_free(dst);
-    if (src)
-        optimizer_free(src);
+    optimizer_free(dst);
+    optimizer_free(src);
     for (int i = 0; i < 2; i++) {
         w[i]->grad = NULL;
         tensor_free(g[i]);

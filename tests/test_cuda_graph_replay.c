@@ -4,18 +4,6 @@
 #include "ops/ir/graph_capture.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 static int test_backend_create_null(void) {
     CMLCUDAGraphBackend* gb = cml_cuda_graph_backend_create(NULL);
     return gb == NULL;
@@ -118,18 +106,18 @@ static int test_backend_unavailable_contract(void) {
 int main(void) {
     printf("CUDA Graph Replay Tests\n");
 
-    RUN_TEST(test_backend_create_null);
-    RUN_TEST(test_backend_free_null);
-    RUN_TEST(test_begin_capture_no_backend);
-    RUN_TEST(test_end_capture_no_backend);
-    RUN_TEST(test_replay_no_backend);
-    RUN_TEST(test_replay_not_ready);
-    RUN_TEST(test_free_null_graph);
-    RUN_TEST(test_end_capture_null_out);
-    RUN_TEST(test_replay_null_graph_ptr);
-    RUN_TEST(test_captured_graph_integration);
-    RUN_TEST(test_capture_state_machine);
-    RUN_TEST(test_backend_unavailable_contract);
+    TEST(backend_create_null);
+    TEST(backend_free_null);
+    TEST(begin_capture_no_backend);
+    TEST(end_capture_no_backend);
+    TEST(replay_no_backend);
+    TEST(replay_not_ready);
+    TEST(free_null_graph);
+    TEST(end_capture_null_out);
+    TEST(replay_null_graph_ptr);
+    TEST(captured_graph_integration);
+    TEST(capture_state_machine);
+    TEST(backend_unavailable_contract);
 
     return TEST_SUMMARY();
 }

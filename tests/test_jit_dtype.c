@@ -9,21 +9,9 @@
 #include <string.h>
 
 #ifdef CML_HAS_LLVM_BACKEND
-static int check(const char* name, int ok) {
-    tests_run++;
-    if (ok) {
-        tests_passed++;
-        printf("  PASS: %s\n", name);
-    } else {
-        printf("  FAIL: %s\n", name);
-    }
-    return ok;
-}
-
 static const TensorConfig cfg_f64 = {
     .dtype = DTYPE_FLOAT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-static const TensorConfig cfg_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+
 static const TensorConfig cfg_i32 = {
     .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 static const TensorConfig cfg_i64 = {
@@ -62,20 +50,20 @@ int main(void) {
         ok = cd[0] == 2.0 && cd[1] == 3.0 && cd[2] == 100000001.0 && fabs(md[0] - 0.75) < 1e-12 &&
              fabs(md[1] - 1.25) < 1e-12 && nd[0] == -1.5 && nd[2] == -1e8;
     }
-    check("jit_f64_elementwise", ok);
+    CHECK("jit_f64_elementwise", ok);
 
     float xf[] = {1.0f, 2.0f, 3.0f};
     float yf[] = {4.0f, 5.0f, 6.0f};
-    Tensor* x  = tensor_from_data(xf, (int[]){3}, 1, &cfg_f32);
-    Tensor* y  = tensor_from_data(yf, (int[]){3}, 1, &cfg_f32);
+    Tensor* x  = tensor_from_data(xf, (int[]){3}, 1, &cpu_f32);
+    Tensor* y  = tensor_from_data(yf, (int[]){3}, 1, &cpu_f32);
     Tensor* z  = uop_add(x, y);
     cml_llvm_execute(be, cml_ir_get_or_create_context());
     const float* zd = (const float*)z->data;
-    check("jit_f32_still_works",
+    CHECK("jit_f32_still_works",
           z->dtype == DTYPE_FLOAT32 && zd && zd[0] == 5.0f && zd[1] == 7.0f && zd[2] == 9.0f);
 
     float rv[]       = {1, 2, 3, 4, 5, 6};
-    Tensor* rt       = tensor_from_data(rv, (int[]){2, 3}, 2, &cfg_f32);
+    Tensor* rt       = tensor_from_data(rv, (int[]){2, 3}, 2, &cpu_f32);
     int d1           = 1;
     ReduceParams rp1 = {&d1, 1, false};
     Tensor* s1t      = uop_sum(rt, &rp1);
@@ -91,12 +79,12 @@ int main(void) {
         rok = s1t->numel == 2 && a1[0] == 6 && a1[1] == 15 && s0t->numel == 3 && a0[0] == 5 &&
               a0[1] == 7 && a0[2] == 9 && ((const float*)gsum->data)[0] == 21.0f;
     }
-    check("jit_reduction_axis_and_global", rok);
+    CHECK("jit_reduction_axis_and_global", rok);
 
     float gin[]  = {0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23};
     float gidx[] = {2, 0, 3};
-    Tensor* gt   = tensor_from_data(gin, (int[]){3, 4}, 2, &cfg_f32);
-    Tensor* it   = tensor_from_data(gidx, (int[]){3}, 1, &cfg_f32);
+    Tensor* gt   = tensor_from_data(gin, (int[]){3, 4}, 2, &cpu_f32);
+    Tensor* it   = tensor_from_data(gidx, (int[]){3}, 1, &cpu_f32);
     Tensor* go   = uop_gather(gt, it, -1);
     cml_llvm_execute(be, cml_ir_get_or_create_context());
     int gok = go && go->data && go->numel == 3;
@@ -104,7 +92,7 @@ int main(void) {
         const float* gd = (const float*)go->data;
         gok             = gd[0] == 2.0f && gd[1] == 10.0f && gd[2] == 23.0f;
     }
-    check("jit_gather_2d", gok);
+    CHECK("jit_gather_2d", gok);
 
     int32_t ia[] = {16777216, 3, -5};
     int32_t ib[] = {1, 4, 5};
@@ -126,7 +114,7 @@ int main(void) {
         iok = s[0] == 16777217 && s[1] == 7 && s[2] == 0 && n2[0] == -16777216 && n2[2] == 5 &&
               m[0] == 1000000000000LL && m[1] == 56;
     }
-    check("jit_integer_codegen", iok);
+    CHECK("jit_integer_codegen", iok);
 
     cml_llvm_backend_destroy(be);
     return TEST_SUMMARY();

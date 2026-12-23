@@ -26,16 +26,9 @@ static int test_create_free_no_init(void) {
     if (!drv)
         return 0;
 
-    if (drv->initialized) {
-        cml_nv_driver_free(drv);
-        return 0;
-    }
-    if (drv->fd_ctl != -1 || drv->fd_dev != -1) {
-        cml_nv_driver_free(drv);
-        return 0;
-    }
+    int ok = !drv->initialized && drv->fd_ctl == -1 && drv->fd_dev == -1;
     cml_nv_driver_free(drv);
-    return 1;
+    return ok;
 }
 
 static int test_free_null(void) {
@@ -97,13 +90,9 @@ static int test_double_init(void) {
     }
 
     int ret2 = cml_nv_driver_init(drv);
-    if (ret2 != 0) {
-        cml_nv_driver_free(drv);
-        return 0;
-    }
-
+    int ok   = ret2 == 0;
     cml_nv_driver_free(drv);
-    return 1;
+    return ok;
 }
 
 static int test_buffer_create_free(void) {
@@ -260,17 +249,9 @@ static int test_execute_graph_stub(void) {
     if (!drv)
         return 0;
 
-    if (cml_nv_execute_graph(drv, NULL) != -1) {
-        cml_nv_driver_free(drv);
-        return 0;
-    }
-    if (cml_nv_execute_graph(NULL, NULL) != -1) {
-        cml_nv_driver_free(drv);
-        return 0;
-    }
-
+    int ok = cml_nv_execute_graph(drv, NULL) == -1 && cml_nv_execute_graph(NULL, NULL) == -1;
     cml_nv_driver_free(drv);
-    return 1;
+    return ok;
 }
 
 static int test_synchronize_not_init(void) {
@@ -278,13 +259,9 @@ static int test_synchronize_not_init(void) {
     if (!drv)
         return 0;
 
-    if (cml_nv_synchronize(drv) != -1) {
-        cml_nv_driver_free(drv);
-        return 0;
-    }
-
+    int ok = cml_nv_synchronize(drv) == -1;
     cml_nv_driver_free(drv);
-    return 1;
+    return ok;
 }
 
 static int test_kernel_launch_not_init(void) {
@@ -295,13 +272,9 @@ static int test_kernel_launch_not_init(void) {
     uint32_t grid[3]  = {1, 1, 1};
     uint32_t block[3] = {256, 1, 1};
 
-    if (cml_nv_kernel_launch(drv, NULL, grid, block, NULL, 0) != -1) {
-        cml_nv_driver_free(drv);
-        return 0;
-    }
-
+    int ok = cml_nv_kernel_launch(drv, NULL, grid, block, NULL, 0) == -1;
     cml_nv_driver_free(drv);
-    return 1;
+    return ok;
 }
 
 static int test_qmd_init(void) {
@@ -514,15 +487,10 @@ static int test_mock_driver_init(void) {
     }
 
     CMLNVMockGPU* mock = cml_nv_mock_get();
-    if (!mock) {
-        cml_nv_driver_free(drv);
-        cml_nv_mock_shutdown();
-        return 0;
-    }
-
+    int ok             = mock != NULL;
     cml_nv_driver_free(drv);
     cml_nv_mock_shutdown();
-    return 1;
+    return ok;
 }
 
 static int test_mock_buffer_create(void) {
@@ -585,6 +553,24 @@ static int test_mock_buffer_create(void) {
     return 1;
 }
 
+/**
+ * Load a kernel from a stub image that only has the ELF magic.
+ * @param drv (CMLNVDriver*)
+ * @param name (const char*)
+ * @return (CMLNVKernel*)
+ */
+static CMLNVKernel* mock_kernel(CMLNVDriver* drv, const char* name) {
+    uint8_t cubin[256] = {0x7F, 'E', 'L', 'F'};
+    return cml_nv_kernel_load_cubin(drv, cubin, sizeof(cubin), name);
+}
+
+static int mock_finish(CMLNVDriver* drv, CMLNVKernel* kernel, int ok) {
+    cml_nv_kernel_free(drv, kernel);
+    cml_nv_driver_free(drv);
+    cml_nv_mock_shutdown();
+    return ok;
+}
+
 static int test_mock_kernel_launch(void) {
     cml_nv_mock_init(NULL);
 
@@ -594,15 +580,7 @@ static int test_mock_kernel_launch(void) {
         return 0;
     }
 
-    uint8_t dummy_cubin[256];
-    memset(dummy_cubin, 0, sizeof(dummy_cubin));
-    dummy_cubin[0] = 0x7F;
-    dummy_cubin[1] = 'E';
-    dummy_cubin[2] = 'L';
-    dummy_cubin[3] = 'F';
-
-    CMLNVKernel* kernel =
-        cml_nv_kernel_load_cubin(drv, dummy_cubin, sizeof(dummy_cubin), "mock_kernel");
+    CMLNVKernel* kernel = mock_kernel(drv, "mock_kernel");
     if (!kernel) {
         printf("(cubin load failed) ");
         cml_nv_driver_free(drv);
@@ -617,24 +595,15 @@ static int test_mock_kernel_launch(void) {
     int ret             = cml_nv_kernel_launch(drv, kernel, grid, block, NULL, 0);
     if (ret != 0) {
         printf("(launch failed) ");
-        cml_nv_kernel_free(drv, kernel);
-        cml_nv_driver_free(drv);
-        cml_nv_mock_shutdown();
-        return 0;
+        return mock_finish(drv, kernel, 0);
     }
 
     if (drv->semaphore_value <= sem_before) {
         printf("(semaphore value not incremented) ");
-        cml_nv_kernel_free(drv, kernel);
-        cml_nv_driver_free(drv);
-        cml_nv_mock_shutdown();
-        return 0;
+        return mock_finish(drv, kernel, 0);
     }
 
-    cml_nv_kernel_free(drv, kernel);
-    cml_nv_driver_free(drv);
-    cml_nv_mock_shutdown();
-    return 1;
+    return mock_finish(drv, kernel, 1);
 }
 
 static int test_mock_synchronize(void) {
@@ -646,15 +615,7 @@ static int test_mock_synchronize(void) {
         return 0;
     }
 
-    uint8_t dummy_cubin[256];
-    memset(dummy_cubin, 0, sizeof(dummy_cubin));
-    dummy_cubin[0] = 0x7F;
-    dummy_cubin[1] = 'E';
-    dummy_cubin[2] = 'L';
-    dummy_cubin[3] = 'F';
-
-    CMLNVKernel* kernel =
-        cml_nv_kernel_load_cubin(drv, dummy_cubin, sizeof(dummy_cubin), "sync_kernel");
+    CMLNVKernel* kernel = mock_kernel(drv, "sync_kernel");
     if (!kernel) {
         cml_nv_driver_free(drv);
         cml_nv_mock_shutdown();
@@ -665,10 +626,7 @@ static int test_mock_synchronize(void) {
     uint32_t block[3] = {128, 1, 1};
 
     if (cml_nv_kernel_launch(drv, kernel, grid, block, NULL, 0) != 0) {
-        cml_nv_kernel_free(drv, kernel);
-        cml_nv_driver_free(drv);
-        cml_nv_mock_shutdown();
-        return 0;
+        return mock_finish(drv, kernel, 0);
     }
 
     if (drv->semaphore)
@@ -677,16 +635,10 @@ static int test_mock_synchronize(void) {
     int ret = cml_nv_synchronize(drv);
     if (ret != 0) {
         printf("(sync failed) ");
-        cml_nv_kernel_free(drv, kernel);
-        cml_nv_driver_free(drv);
-        cml_nv_mock_shutdown();
-        return 0;
+        return mock_finish(drv, kernel, 0);
     }
 
-    cml_nv_kernel_free(drv, kernel);
-    cml_nv_driver_free(drv);
-    cml_nv_mock_shutdown();
-    return 1;
+    return mock_finish(drv, kernel, 1);
 }
 
 static int test_mock_buffer_copy(void) {
@@ -754,15 +706,7 @@ static int test_mock_multi_launch(void) {
         return 0;
     }
 
-    uint8_t dummy_cubin[256];
-    memset(dummy_cubin, 0, sizeof(dummy_cubin));
-    dummy_cubin[0] = 0x7F;
-    dummy_cubin[1] = 'E';
-    dummy_cubin[2] = 'L';
-    dummy_cubin[3] = 'F';
-
-    CMLNVKernel* kernel =
-        cml_nv_kernel_load_cubin(drv, dummy_cubin, sizeof(dummy_cubin), "multi_kernel");
+    CMLNVKernel* kernel = mock_kernel(drv, "multi_kernel");
     if (!kernel) {
         cml_nv_driver_free(drv);
         cml_nv_mock_shutdown();
@@ -777,17 +721,11 @@ static int test_mock_multi_launch(void) {
         int ret             = cml_nv_kernel_launch(drv, kernel, grid, block, NULL, 0);
         if (ret != 0) {
             printf("(launch %d failed) ", i);
-            cml_nv_kernel_free(drv, kernel);
-            cml_nv_driver_free(drv);
-            cml_nv_mock_shutdown();
-            return 0;
+            return mock_finish(drv, kernel, 0);
         }
         if (drv->semaphore_value != sem_before + 1) {
             printf("(semaphore not incremented on launch %d) ", i);
-            cml_nv_kernel_free(drv, kernel);
-            cml_nv_driver_free(drv);
-            cml_nv_mock_shutdown();
-            return 0;
+            return mock_finish(drv, kernel, 0);
         }
     }
 
@@ -796,16 +734,10 @@ static int test_mock_multi_launch(void) {
 
     if (cml_nv_synchronize(drv) != 0) {
         printf("(final sync failed) ");
-        cml_nv_kernel_free(drv, kernel);
-        cml_nv_driver_free(drv);
-        cml_nv_mock_shutdown();
-        return 0;
+        return mock_finish(drv, kernel, 0);
     }
 
-    cml_nv_kernel_free(drv, kernel);
-    cml_nv_driver_free(drv);
-    cml_nv_mock_shutdown();
-    return 1;
+    return mock_finish(drv, kernel, 1);
 }
 
 #endif

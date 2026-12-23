@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include "test_harness.h"
 #include "test_assert.h"
 
 static Tensor* rand3(int b, int s, int d) {
@@ -11,10 +12,8 @@ static Tensor* rand3(int b, int s, int d) {
     float* buf = (float*)cml_malloc(n * sizeof(float));
     for (size_t i = 0; i < n; i++)
         buf[i] = ((float)rand() / (float)RAND_MAX - 0.5f) * 0.5f;
-    int shape[]      = {b, s, d};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_from_data(buf, shape, 3, &cfg);
+    int shape[] = {b, s, d};
+    Tensor* t   = tensor_from_data(buf, shape, 3, &cpu_f32);
     cml_free(buf);
     return t;
 }
@@ -130,10 +129,8 @@ static void test_rope_scaling(void) {
                 buf[s * dim + 2 * i]     = 1.0f;
                 buf[s * dim + 2 * i + 1] = 0.0f;
             }
-        int shape[]      = {seq, dim};
-        TensorConfig cfg = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        Tensor* x = tensor_from_data(buf, shape, 2, &cfg);
+        int shape[] = {seq, dim};
+        Tensor* x   = tensor_from_data(buf, shape, 2, &cpu_f32);
         cml_free(buf);
 
         CMLRoPEConfig rc = {.dim            = dim,

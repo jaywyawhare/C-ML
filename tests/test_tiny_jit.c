@@ -10,9 +10,6 @@
 #include "test_harness.h"
 #include "test_require.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 #define NELT 8
 
 /**
@@ -24,7 +21,7 @@ static TensorConfig cfg = {
  */
 static Tensor* build_graph(Tensor** x_out, int n, float base) {
     int sh[1] = {n};
-    Tensor* x = tensor_zeros(sh, 1, &cfg);
+    Tensor* x = tensor_zeros(sh, 1, &cpu_f32);
     if (!x)
         return NULL;
     float* d = (float*)tensor_data_ptr(x);

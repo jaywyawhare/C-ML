@@ -11,22 +11,37 @@
 
 #define APPROX(a, b) (fabsf((float)(a) - (float)(b)) < 2e-4f)
 
-static char* read_file(const char* path, size_t* len_out) {
-    FILE* f = fopen(path, "rb");
-    if (!f)
-        return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char* buf = malloc((size_t)n);
-    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
+/**
+ * Read an exported model back and delete its file.
+ * @param path (const char*)
+ * @return (CMLONNXModel*)
+ */
+static CMLONNXModel* reimport(const char* path) {
+    size_t len         = 0;
+    unsigned char* buf = NULL;
+    FILE* f            = fopen(path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        len = (size_t)ftell(f);
+        fseek(f, 0, SEEK_SET);
+        buf = malloc(len);
+        if (buf && fread(buf, 1, len, f) != len) {
+            free(buf);
+            buf = NULL;
+        }
         fclose(f);
-        free(buf);
-        return NULL;
     }
-    fclose(f);
-    *len_out = (size_t)n;
-    return buf;
+    remove(path);
+    CHECK("model file readable", buf != NULL);
+    CMLONNXModel* m = buf ? cml_onnx_load_buffer(buf, len) : NULL;
+    CHECK("reimport succeeded", m != NULL);
+    free(buf);
+    return m;
+}
+
+static bool last_op_is(const CMLONNXModel* m, const char* op_type) {
+    int last = m->graph.num_nodes - 1;
+    return last >= 0 && strcmp(m->graph.nodes[last].op_type, op_type) == 0;
 }
 
 /**
@@ -68,11 +83,7 @@ static void test_roundtrip_matmul_add_relu(void) {
             ref[i * 4 + j] = acc > 0 ? acc : 0;
         }
 
-    size_t flen = 0;
-    char* bytes = read_file(path, &flen);
-    CHECK("model file readable", bytes != NULL);
-    CMLONNXModel* m = cml_onnx_load_buffer((const uint8_t*)bytes, flen);
-    CHECK("reimport succeeded", m != NULL);
+    CMLONNXModel* m = reimport(path);
 
     if (m) {
         CHECK("node count preserved", m->graph.num_nodes == 3);
@@ -83,8 +94,7 @@ static void test_roundtrip_matmul_add_relu(void) {
         Tensor* in_t = tensor_empty(xshape, 2, &cfg);
         memcpy(in_t->data, x2d, sizeof(x2d));
         Tensor* out_t = NULL;
-        int rrc       = cml_onnx_run(m, (Tensor*[]){in_t}, 1,
-                               (Tensor * *[]){&out_t} ? (Tensor**)&out_t : NULL, 1);
+        int rrc       = cml_onnx_run(m, (Tensor*[]){in_t}, 1, &out_t, 1);
         CHECK("onnx run succeeded", rrc == 0);
         if (rrc == 0 && out_t) {
             tensor_ensure_executed(out_t);
@@ -100,8 +110,6 @@ static void test_roundtrip_matmul_add_relu(void) {
         cml_onnx_free(m);
     }
 
-    free(bytes);
-    remove(path);
     tensor_free(X);
     tensor_free(W);
     tensor_free(B);
@@ -137,14 +145,10 @@ static void test_roundtrip_linear(void) {
     int rc = cml_onnx_export_graph(X->ir_context, NULL, 0, (Tensor*[]){Y}, 1, path);
     CHECK("linear export succeeded", rc == 0);
 
-    size_t flen = 0;
-    char* bytes = read_file(path, &flen);
-    CHECK("model file readable", bytes != NULL);
-    CMLONNXModel* m = cml_onnx_load_buffer((const uint8_t*)bytes, flen);
-    CHECK("reimport succeeded", m != NULL);
+    CMLONNXModel* m = reimport(path);
     if (m) {
         int last = m->graph.num_nodes - 1;
-        CHECK("final op is Gemm", last >= 0 && strcmp(m->graph.nodes[last].op_type, "Gemm") == 0);
+        CHECK("final op is Gemm", last_op_is(m, "Gemm"));
         int transb = -1;
         if (last >= 0)
             for (int i = 0; i < m->graph.nodes[last].num_attrs; i++) {
@@ -155,8 +159,6 @@ static void test_roundtrip_linear(void) {
         cml_onnx_free(m);
     }
 
-    free(bytes);
-    remove(path);
     tensor_free(W);
     tensor_free(Bt);
     cml_reset_ir_context();
@@ -187,16 +189,11 @@ static void test_partial_flatten_lowers_to_reshape(void) {
     int rc = cml_onnx_export_graph(F->ir_context, (Tensor*[]){X}, 1, (Tensor*[]){F}, 1, path);
     CHECK("partial flatten export succeeded", rc == 0);
 
-    size_t flen = 0;
-    char* bytes = read_file(path, &flen);
-    CHECK("model file readable", bytes != NULL);
-    CMLONNXModel* m = bytes ? cml_onnx_load_buffer((const uint8_t*)bytes, flen) : NULL;
-    CHECK("reimport succeeded", m != NULL);
+    CMLONNXModel* m = reimport(path);
 
     if (m) {
         int last = m->graph.num_nodes - 1;
-        CHECK("final op is Reshape",
-              last >= 0 && strcmp(m->graph.nodes[last].op_type, "Reshape") == 0);
+        CHECK("final op is Reshape", last_op_is(m, "Reshape"));
         CHECK("shape initializer emitted", m->graph.num_initializers >= 1);
         CHECK("Reshape has two inputs", last >= 0 && m->graph.nodes[last].num_inputs == 2);
 
@@ -219,8 +216,6 @@ static void test_partial_flatten_lowers_to_reshape(void) {
         cml_onnx_free(m);
     }
 
-    free(bytes);
-    remove(path);
     tensor_free(X);
     cml_reset_ir_context();
 }
@@ -245,19 +240,12 @@ static void test_full_flatten_stays_flatten(void) {
     int rc = cml_onnx_export_graph(F->ir_context, (Tensor*[]){X}, 1, (Tensor*[]){F}, 1, path);
     CHECK("full flatten export succeeded", rc == 0);
 
-    size_t flen     = 0;
-    char* bytes     = read_file(path, &flen);
-    CMLONNXModel* m = bytes ? cml_onnx_load_buffer((const uint8_t*)bytes, flen) : NULL;
-    CHECK("reimport succeeded", m != NULL);
+    CMLONNXModel* m = reimport(path);
     if (m) {
-        int last = m->graph.num_nodes - 1;
-        CHECK("final op is Flatten",
-              last >= 0 && strcmp(m->graph.nodes[last].op_type, "Flatten") == 0);
+        CHECK("final op is Flatten", last_op_is(m, "Flatten"));
         cml_onnx_free(m);
     }
 
-    free(bytes);
-    remove(path);
     tensor_free(X);
     cml_reset_ir_context();
 }
@@ -287,14 +275,10 @@ static void test_roundtrip_maxpool(void) {
     int rc = cml_onnx_export_graph(Y->ir_context, (Tensor*[]){X}, 1, (Tensor*[]){Y}, 1, path);
     CHECK("maxpool export succeeded", rc == 0);
 
-    size_t flen     = 0;
-    char* bytes     = read_file(path, &flen);
-    CMLONNXModel* m = bytes ? cml_onnx_load_buffer((const uint8_t*)bytes, flen) : NULL;
-    CHECK("reimport succeeded", m != NULL);
+    CMLONNXModel* m = reimport(path);
 
     if (m) {
-        int last = m->graph.num_nodes - 1;
-        CHECK("op is MaxPool", last >= 0 && strcmp(m->graph.nodes[last].op_type, "MaxPool") == 0);
+        CHECK("op is MaxPool", last_op_is(m, "MaxPool"));
 
         Tensor* in_t  = tensor_from_data(xd, xshape, 4, &cfg);
         Tensor* out_t = NULL;
@@ -316,8 +300,6 @@ static void test_roundtrip_maxpool(void) {
         cml_onnx_free(m);
     }
 
-    free(bytes);
-    remove(path);
     tensor_free(X);
     cml_reset_ir_context();
 }

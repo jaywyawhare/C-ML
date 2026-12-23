@@ -36,28 +36,18 @@ static bool test_create_free(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(0);
     if (!sim)
         return false;
-    if (sim->mem_size != 1024 * 1024) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-    if (sim->running) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok = sim->mem_size == 1024 * 1024 && !sim->running;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_create_custom_size(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(4096);
     if (!sim)
         return false;
-    if (sim->mem_size != 4096) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok = sim->mem_size == 4096;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_free_null(void) {
@@ -71,21 +61,9 @@ static bool test_load_program(void) {
         return false;
 
     uint32_t prog[] = {encode_halt()};
-    if (cml_hexagon_sim_load(sim, prog, sizeof(prog), 0) != 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-    if (sim->pc != 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-    if (!sim->running) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-
+    bool ok = cml_hexagon_sim_load(sim, prog, sizeof(prog), 0) == 0 && sim->pc == 0 && sim->running;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_load_oob(void) {
@@ -94,13 +72,9 @@ static bool test_load_oob(void) {
         return false;
 
     uint32_t prog[32];
-    if (cml_hexagon_sim_load(sim, prog, sizeof(prog), 0) == 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-
+    bool ok = cml_hexagon_sim_load(sim, prog, sizeof(prog), 0) != 0;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_halt(void) {
@@ -108,18 +82,10 @@ static bool test_halt(void) {
     uint32_t prog[]    = {encode_halt()};
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
 
-    int rc = cml_hexagon_sim_step(sim);
-    if (rc != 1) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-    if (sim->running) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-
+    int rc  = cml_hexagon_sim_step(sim);
+    bool ok = rc == 1 && !sim->running;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_nop(void) {
@@ -128,23 +94,15 @@ static bool test_nop(void) {
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
 
     int rc = cml_hexagon_sim_step(sim);
-    if (rc != 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-    if (sim->pc != 4) {
+    if (rc != 0 || sim->pc != 4) {
         cml_hexagon_sim_free(sim);
         return false;
     }
 
-    rc = cml_hexagon_sim_step(sim);
-    if (rc != 1) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-
+    rc      = cml_hexagon_sim_step(sim);
+    bool ok = rc == 1;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_movi(void) {
@@ -153,13 +111,9 @@ static bool test_movi(void) {
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
 
     cml_hexagon_sim_run(sim, 100);
-    if (sim->regs[5] != 42) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-
+    bool ok = sim->regs[5] == 42;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_alu_add(void) {
@@ -169,12 +123,9 @@ static bool test_alu_add(void) {
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
 
-    if (sim->regs[3] != 30) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok = sim->regs[3] == 30;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_alu_sub(void) {
@@ -184,12 +135,9 @@ static bool test_alu_sub(void) {
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
 
-    if (sim->regs[3] != 30) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok = sim->regs[3] == 30;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_alu_mul(void) {
@@ -198,12 +146,9 @@ static bool test_alu_mul(void) {
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
 
-    if (sim->regs[3] != 42) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok = sim->regs[3] == 42;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_load_store(void) {
@@ -214,12 +159,9 @@ static bool test_load_store(void) {
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
 
-    if (sim->regs[3] != 0xDEAD) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok = sim->regs[3] == 0xDEAD;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_memory_read_write(void) {
@@ -237,27 +179,18 @@ static bool test_memory_read_write(void) {
         return false;
     }
 
-    if (out != 0xCAFEBABE) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok = out == 0xCAFEBABE;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_memory_oob(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(256);
     uint32_t val       = 0;
-    if (cml_hexagon_sim_write(sim, 300, &val, 4) == 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-    if (cml_hexagon_sim_read(sim, 300, &val, 4) == 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok            = cml_hexagon_sim_write(sim, 300, &val, 4) != 0 &&
+              cml_hexagon_sim_read(sim, 300, &val, 4) != 0;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_hvx_vadd_i32(void) {
@@ -354,30 +287,18 @@ static bool test_hvx_vmem_load_store(void) {
 
 static bool test_hvx_invalid_reg(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(4096);
-    if (cml_hexagon_sim_hvx_vadd(sim, 32, 0, 0, 4) == 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-    if (cml_hexagon_sim_hvx_vadd(sim, -1, 0, 0, 4) == 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok            = cml_hexagon_sim_hvx_vadd(sim, 32, 0, 0, 4) != 0 &&
+              cml_hexagon_sim_hvx_vadd(sim, -1, 0, 0, 4) != 0;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_hvx_invalid_elem_size(void) {
     CMLHexagonSim* sim = cml_hexagon_sim_create(4096);
-    if (cml_hexagon_sim_hvx_vadd(sim, 0, 1, 2, 3) == 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
-    if (cml_hexagon_sim_hvx_vadd(sim, 0, 1, 2, 8) == 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok            = cml_hexagon_sim_hvx_vadd(sim, 0, 1, 2, 3) != 0 &&
+              cml_hexagon_sim_hvx_vadd(sim, 0, 1, 2, 8) != 0;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_cycle_counting(void) {
@@ -386,12 +307,9 @@ static bool test_cycle_counting(void) {
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
 
-    if (sim->cycle_count != 4) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok = sim->cycle_count == 4;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 static bool test_run_max_cycles(void) {
@@ -417,12 +335,9 @@ static bool test_r0_is_zero(void) {
     cml_hexagon_sim_load(sim, prog, sizeof(prog), 0);
     cml_hexagon_sim_run(sim, 100);
 
-    if (sim->regs[0] != 0) {
-        cml_hexagon_sim_free(sim);
-        return false;
-    }
+    bool ok = sim->regs[0] == 0;
     cml_hexagon_sim_free(sim);
-    return true;
+    return ok;
 }
 
 int main(void) {

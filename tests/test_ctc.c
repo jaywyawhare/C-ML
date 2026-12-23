@@ -24,13 +24,8 @@ static int grad_matches_fd(int T, int C, const int* tgt, int tlen) {
     float eps = 1e-3f;
     int ok    = 1;
     for (int i = 0; ok && i < T * C; i++) {
-        float save     = lp[i];
-        lp[i]          = save + eps;
-        float lp_plus  = cml_ctc_loss(lp, T, C, tgt, tlen, 0, NULL);
-        lp[i]          = save - eps;
-        float lp_minus = cml_ctc_loss(lp, T, C, tgt, tlen, 0, NULL);
-        lp[i]          = save;
-        float fd       = (lp_plus - lp_minus) / (2.0f * eps);
+        float fd;
+        CENTRAL_DIFF(fd, lp[i], eps, cml_ctc_loss(lp, T, C, tgt, tlen, 0, NULL));
         ok &= fabsf(fd - grad[i]) < 2e-2f;
     }
     return ok;

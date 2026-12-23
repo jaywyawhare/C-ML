@@ -6,19 +6,6 @@
 #include "test_harness.h"
 #include "ops/uops.h"
 
-static int check(const char* name, int ok) {
-    tests_run++;
-    if (ok) {
-        tests_passed++;
-        printf("  PASS: %s\n", name);
-    } else {
-        printf("  FAIL: %s\n", name);
-    }
-    return ok;
-}
-
-static const TensorConfig cfg_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 static const TensorConfig cfg_f64 = {
     .dtype = DTYPE_FLOAT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 static const TensorConfig cfg_i32 = {
@@ -297,7 +284,7 @@ static int test_reductions_axis(void) {
 static int test_promotion(void) {
     float af[]  = {1.0f, 2.0f, 3.0f};
     double bd[] = {0.5, 0.5, 0.5};
-    Tensor* ta  = tensor_from_data(af, (int[]){3}, 1, &cfg_f32);
+    Tensor* ta  = tensor_from_data(af, (int[]){3}, 1, &cpu_f32);
     Tensor* tb  = tensor_from_data(bd, (int[]){3}, 1, &cfg_f64);
 
     Tensor* s = uop_add(ta, tb);
@@ -370,7 +357,7 @@ static int test_comparisons(void) {
     ok                = ok && eq->dtype == DTYPE_BOOL && ed[0] == 1 && ed[1] == 0 && ed[2] == 1;
 
     float fv[]     = {10.0f, 20.0f, 30.0f, 40.0f};
-    Tensor* tf     = tensor_from_data(fv, (int[]){4}, 1, &cfg_f32);
+    Tensor* tf     = tensor_from_data(fv, (int[]){4}, 1, &cpu_f32);
     Tensor* masked = uop_mul(tf, lt);
     tensor_ensure_executed(masked);
     const float* mk = (const float*)masked->data;
@@ -470,8 +457,8 @@ static int test_conv2d(void) {
 static int test_half(void) {
     float av[] = {1.0f, 2.0f, 3.0f, 4.0f};
     float bv[] = {0.5f, 1.5f, 2.5f, 0.25f};
-    Tensor* af = tensor_from_data(av, (int[]){4}, 1, &cfg_f32);
-    Tensor* bf = tensor_from_data(bv, (int[]){4}, 1, &cfg_f32);
+    Tensor* af = tensor_from_data(av, (int[]){4}, 1, &cpu_f32);
+    Tensor* bf = tensor_from_data(bv, (int[]){4}, 1, &cpu_f32);
 
     Tensor* a = tensor_cast(af, DTYPE_FLOAT16);
     Tensor* b = tensor_cast(bf, DTYPE_FLOAT16);
@@ -518,21 +505,21 @@ static int test_half(void) {
 
 int main(void) {
     printf("=== multi-dtype compute: f64 + integers ===\n");
-    check("f64_arith", test_f64_arith());
-    check("f64_precision", test_f64_precision());
-    check("i32_exact", test_i32_exact());
-    check("i64_exact", test_i64_exact());
-    check("i64_sum_exact", test_i64_sum_exact());
-    check("f64_broadcast", test_f64_broadcast());
-    check("f64_unary", test_f64_unary());
-    check("int_unary", test_int_unary());
-    check("reductions_global", test_reductions_global());
-    check("reductions_axis", test_reductions_axis());
-    check("promotion", test_promotion());
-    check("cast_precision", test_cast_precision());
-    check("comparisons", test_comparisons());
-    check("matmul", test_matmul());
-    check("conv2d", test_conv2d());
-    check("half_f16_bf16", test_half());
+    CHECK("f64_arith", test_f64_arith());
+    CHECK("f64_precision", test_f64_precision());
+    CHECK("i32_exact", test_i32_exact());
+    CHECK("i64_exact", test_i64_exact());
+    CHECK("i64_sum_exact", test_i64_sum_exact());
+    CHECK("f64_broadcast", test_f64_broadcast());
+    CHECK("f64_unary", test_f64_unary());
+    CHECK("int_unary", test_int_unary());
+    CHECK("reductions_global", test_reductions_global());
+    CHECK("reductions_axis", test_reductions_axis());
+    CHECK("promotion", test_promotion());
+    CHECK("cast_precision", test_cast_precision());
+    CHECK("comparisons", test_comparisons());
+    CHECK("matmul", test_matmul());
+    CHECK("conv2d", test_conv2d());
+    CHECK("half_f16_bf16", test_half());
     return TEST_SUMMARY();
 }

@@ -11,26 +11,12 @@
 #include "autograd/loss_functions.h"
 #include "test_harness.h"
 
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static uint32_t s_rng = 0xca7f00du;
 static float randf(float lo, float hi) {
     s_rng ^= s_rng << 13;
     s_rng ^= s_rng >> 17;
     s_rng ^= s_rng << 5;
     return lo + ((float)(s_rng & 0xffffff) / (float)0xffffff) * (hi - lo);
-}
-
-static int check(const char* name, int ok) {
-    tests_run++;
-    if (ok) {
-        tests_passed++;
-        printf("  PASS: %s\n", name);
-    } else {
-        printf("  FAIL: %s\n", name);
-    }
-    return ok;
 }
 
 /**
@@ -270,11 +256,11 @@ static int test_linear_training_with_weight_fake_quant(void) {
 
 int main(void) {
     printf("=== QAT: min/max observers + fake-quant STE ===\n");
-    check("observer_minmax_convergence", test_observer_minmax());
-    check("observer_moving_avg_convergence", test_observer_ema());
-    check("fake_quant_error_bound_256", test_fake_quant_error_bound(256));
-    check("fake_quant_error_bound_1000", test_fake_quant_error_bound(1000));
-    check("ste_gradient_identity", test_ste_gradient_identity());
-    check("linear_weight_fake_quant_trains", test_linear_training_with_weight_fake_quant());
+    CHECK("observer_minmax_convergence", test_observer_minmax());
+    CHECK("observer_moving_avg_convergence", test_observer_ema());
+    CHECK("fake_quant_error_bound_256", test_fake_quant_error_bound(256));
+    CHECK("fake_quant_error_bound_1000", test_fake_quant_error_bound(1000));
+    CHECK("ste_gradient_identity", test_ste_gradient_identity());
+    CHECK("linear_weight_fake_quant_trains", test_linear_training_with_weight_fake_quant());
     return TEST_SUMMARY();
 }

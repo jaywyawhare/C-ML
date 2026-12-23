@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "test_harness.h"
 
 /**
  * Small integers, exactly representable, so any difference is a logic bug.
@@ -17,9 +18,7 @@
  * @return (Tensor*)
  */
 static Tensor* mk(const int* shape, int ndim, int seed) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_zeros((int*)shape, ndim, &c);
+    Tensor* t = tensor_zeros((int*)shape, ndim, &cpu_f32);
     for (size_t i = 0; i < t->numel; i++)
         tensor_set_float(t, i, (float)(((int)i * 7 + seed * 13) % 17) - 8.0f);
     return t;

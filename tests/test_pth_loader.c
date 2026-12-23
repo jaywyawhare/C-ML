@@ -9,18 +9,6 @@
 #include "core/pth_loader.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 #define PTH_PATH test_tmp_path("cml_test_pth_loader.pth")
 
 typedef struct {
@@ -472,19 +460,19 @@ static int test_rejects_unsupported(void) {
 int main(void) {
     printf("PTH Loader Tests\n");
 
-    RUN_TEST(test_load_nonexistent);
-    RUN_TEST(test_free_null);
-    RUN_TEST(test_get_tensor_null);
-    RUN_TEST(test_num_entries_null);
-    RUN_TEST(test_get_key_null);
-    RUN_TEST(test_has_key_null);
-    RUN_TEST(test_total_params_null);
-    RUN_TEST(test_total_bytes_null);
-    RUN_TEST(test_print_null);
-    RUN_TEST(test_list_keys_null);
-    RUN_TEST(test_state_dict_views_and_dtypes);
-    RUN_TEST(test_protocol4_big_endian);
-    RUN_TEST(test_rejects_unsupported);
+    TEST(load_nonexistent);
+    TEST(free_null);
+    TEST(get_tensor_null);
+    TEST(num_entries_null);
+    TEST(get_key_null);
+    TEST(has_key_null);
+    TEST(total_params_null);
+    TEST(total_bytes_null);
+    TEST(print_null);
+    TEST(list_keys_null);
+    TEST(state_dict_views_and_dtypes);
+    TEST(protocol4_big_endian);
+    TEST(rejects_unsupported);
 
     return TEST_SUMMARY();
 }

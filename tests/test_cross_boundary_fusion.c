@@ -10,18 +10,6 @@
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 static int test_analyze_null(void) {
     CMLCrossBoundaryFusion* out = NULL;
     int count                   = 0;
@@ -131,26 +119,25 @@ static int test_analyze_with_schedule(void) {
     int count                   = 0;
     int ret                     = cml_cross_boundary_analyze(&sched, &out, &count);
 
-    if (out)
-        cml_free(out);
+    cml_free(out);
     return ret == 0 && count == 0;
 }
 
 int main(void) {
     printf("Cross-Boundary Fusion Tests\n");
 
-    RUN_TEST(test_analyze_null);
-    RUN_TEST(test_analyze_empty_schedule);
-    RUN_TEST(test_fuse_null);
-    RUN_TEST(test_fuse_empty);
-    RUN_TEST(test_free_null_fusions);
-    RUN_TEST(test_stats_empty);
-    RUN_TEST(test_stats_softmax_ce);
-    RUN_TEST(test_stats_layernorm);
-    RUN_TEST(test_stats_gelu);
-    RUN_TEST(test_stats_multiple);
-    RUN_TEST(test_fusion_pattern_registration);
-    RUN_TEST(test_analyze_with_schedule);
+    TEST(analyze_null);
+    TEST(analyze_empty_schedule);
+    TEST(fuse_null);
+    TEST(fuse_empty);
+    TEST(free_null_fusions);
+    TEST(stats_empty);
+    TEST(stats_softmax_ce);
+    TEST(stats_layernorm);
+    TEST(stats_gelu);
+    TEST(stats_multiple);
+    TEST(fusion_pattern_registration);
+    TEST(analyze_with_schedule);
 
     return TEST_SUMMARY();
 }

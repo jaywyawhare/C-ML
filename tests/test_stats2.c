@@ -4,11 +4,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_skew_kurt(void) {
     float d[] = {2, 4, 4, 4, 5, 5, 7, 9};
     Tensor* D = cml_tensor_1d(d, 8);
@@ -24,7 +19,7 @@ static int test_zscore(void) {
     Tensor* Z = cml_zscore(D);
     int ok    = Z && (int)Z->numel == 8;
     for (int i = 0; ok && i < 8; i++)
-        ok &= fabsf(at(Z, i) - e[i]) < 1e-5f;
+        ok &= fabsf(tensor_at(Z, i) - e[i]) < 1e-5f;
     tensor_free(D);
     tensor_free(Z);
     return ok;

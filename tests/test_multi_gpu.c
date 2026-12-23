@@ -167,10 +167,8 @@ static int test_sim_gpu_tensor_move(void) {
     device_set_default(DEVICE_CPU);
     device_sim_gpu_enable(2, 1024 * 1024);
 
-    int shape[]          = {2, 3};
-    TensorConfig cpu_cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_ones(shape, 2, &cpu_cfg);
+    int shape[] = {2, 3};
+    Tensor* t   = tensor_ones(shape, 2, &cpu_f32);
     ASSERT(t != NULL);
     tensor_ensure_executed(t);
     ASSERT(t->device == DEVICE_CPU);
@@ -555,16 +553,30 @@ static int test_ddp_without_dist(void) {
     return 1;
 }
 
+/**
+ * Two linear pipeline stages, the first on device 0.
+ * @param stages (PipelineStage*) - 2 entries, filled in
+ * @param dims (const int*) - input, hidden and output widths
+ * @param device (DeviceType)
+ * @param second_id (int) - device id of the second stage
+ * @return (void)
+ */
+static void linear_stages(PipelineStage* stages, const int* dims, DeviceType device,
+                          int second_id) {
+    for (int i = 0; i < 2; i++)
+        stages[i] = (PipelineStage){
+            .module    = (Module*)nn_linear(dims[i], dims[i + 1], DTYPE_FLOAT32, DEVICE_CPU, true),
+            .device_id = i ? second_id : 0,
+            .device    = device,
+            .stage_id  = i,
+        };
+}
+
 static int test_pipeline_create_free(void) {
     cml_dist_init(DIST_BACKEND_GLOO, 1, 0);
 
-    Module* stage0 = (Module*)nn_linear(4, 8, DTYPE_FLOAT32, DEVICE_CPU, true);
-    Module* stage1 = (Module*)nn_linear(8, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
-
-    PipelineStage stages[] = {
-        {.module = stage0, .device_id = 0, .device = DEVICE_CPU, .stage_id = 0},
-        {.module = stage1, .device_id = 1, .device = DEVICE_CPU, .stage_id = 1},
-    };
+    PipelineStage stages[2];
+    linear_stages(stages, (int[]){4, 8, 2}, DEVICE_CPU, 1);
 
     CMLPipelineParallel* pipeline = cml_pipeline_create(stages, 2, NULL);
     ASSERT(pipeline != NULL);
@@ -572,8 +584,8 @@ static int test_pipeline_create_free(void) {
     ASSERT(pipeline->num_micro_batches == 4);
 
     cml_pipeline_free(pipeline);
-    module_free(stage0);
-    module_free(stage1);
+    module_free(stages[0].module);
+    module_free(stages[1].module);
     cml_dist_destroy();
     printf("(ok) ");
     return 1;
@@ -582,13 +594,8 @@ static int test_pipeline_create_free(void) {
 static int test_pipeline_forward(void) {
     cml_dist_init(DIST_BACKEND_GLOO, 1, 0);
 
-    Module* stage0 = (Module*)nn_linear(3, 6, DTYPE_FLOAT32, DEVICE_CPU, true);
-    Module* stage1 = (Module*)nn_linear(6, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
-
-    PipelineStage stages[] = {
-        {.module = stage0, .device_id = 0, .device = DEVICE_CPU, .stage_id = 0},
-        {.module = stage1, .device_id = 0, .device = DEVICE_CPU, .stage_id = 1},
-    };
+    PipelineStage stages[2];
+    linear_stages(stages, (int[]){3, 6, 2}, DEVICE_CPU, 0);
 
     PipelineConfig config         = {.num_micro_batches = 2, .num_stages = 2, .interleaved = false};
     CMLPipelineParallel* pipeline = cml_pipeline_create(stages, 2, &config);
@@ -607,8 +614,8 @@ static int test_pipeline_forward(void) {
     tensor_free(input);
     tensor_free(output);
     cml_pipeline_free(pipeline);
-    module_free(stage0);
-    module_free(stage1);
+    module_free(stages[0].module);
+    module_free(stages[1].module);
     cml_dist_destroy();
     printf("(ok) ");
     return 1;
@@ -617,13 +624,8 @@ static int test_pipeline_forward(void) {
 static int test_pipeline_backward(void) {
     cml_dist_init(DIST_BACKEND_GLOO, 1, 0);
 
-    Module* stage0 = (Module*)nn_linear(2, 4, DTYPE_FLOAT32, DEVICE_CPU, true);
-    Module* stage1 = (Module*)nn_linear(4, 1, DTYPE_FLOAT32, DEVICE_CPU, true);
-
-    PipelineStage stages[] = {
-        {.module = stage0, .device_id = 0, .device = DEVICE_CPU, .stage_id = 0},
-        {.module = stage1, .device_id = 0, .device = DEVICE_CPU, .stage_id = 1},
-    };
+    PipelineStage stages[2];
+    linear_stages(stages, (int[]){2, 4, 1}, DEVICE_CPU, 0);
 
     PipelineConfig config         = {.num_micro_batches = 2, .num_stages = 2, .interleaved = false};
     CMLPipelineParallel* pipeline = cml_pipeline_create(stages, 2, &config);
@@ -642,10 +644,10 @@ static int test_pipeline_backward(void) {
 
     int ret = cml_pipeline_backward(pipeline, grad);
     ASSERT(ret == 0);
-    Tensor* w0_grad = tensor_get_grad(((Linear*)stage0)->weight->tensor);
+    Tensor* w0_grad = tensor_get_grad(((Linear*)stages[0].module)->weight->tensor);
     ASSERT(w0_grad != NULL);
     tensor_ensure_executed(w0_grad);
-    Tensor* w1 = ((Linear*)stage1)->weight->tensor;
+    Tensor* w1 = ((Linear*)stages[1].module)->weight->tensor;
     tensor_ensure_executed(w1);
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 2; j++)
@@ -656,8 +658,8 @@ static int test_pipeline_backward(void) {
     tensor_free(output);
     tensor_free(grad);
     cml_pipeline_free(pipeline);
-    module_free(stage0);
-    module_free(stage1);
+    module_free(stages[0].module);
+    module_free(stages[1].module);
     cml_dist_destroy();
     printf("(ok) ");
     return 1;
@@ -667,13 +669,8 @@ static int test_pipeline_with_sim_gpu(void) {
     device_sim_gpu_enable(2, 64 * 1024 * 1024);
     cml_dist_init(DIST_BACKEND_GLOO, 1, 0);
 
-    Module* stage0 = (Module*)nn_linear(3, 4, DTYPE_FLOAT32, DEVICE_CPU, true);
-    Module* stage1 = (Module*)nn_linear(4, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
-
-    PipelineStage stages[] = {
-        {.module = stage0, .device_id = 0, .device = DEVICE_SIM_GPU, .stage_id = 0},
-        {.module = stage1, .device_id = 1, .device = DEVICE_SIM_GPU, .stage_id = 1},
-    };
+    PipelineStage stages[2];
+    linear_stages(stages, (int[]){3, 4, 2}, DEVICE_SIM_GPU, 1);
 
     CMLPipelineParallel* pipeline = cml_pipeline_create(stages, 2, NULL);
     ASSERT(pipeline != NULL);
@@ -682,8 +679,8 @@ static int test_pipeline_with_sim_gpu(void) {
     ASSERT(pipeline->stages[1].device_id == 1);
 
     cml_pipeline_free(pipeline);
-    module_free(stage0);
-    module_free(stage1);
+    module_free(stages[0].module);
+    module_free(stages[1].module);
     cml_dist_destroy();
     device_sim_gpu_disable();
     printf("(ok) ");

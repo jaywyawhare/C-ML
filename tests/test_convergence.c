@@ -220,11 +220,9 @@ static int test_conv2d_pattern(void) {
         target_data[n * 2 + cls] = 1.0f;
     }
 
-    int img_shape[]  = {CONV_N, 1 * CONV_H * CONV_W};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* X = cml_tensor(img_data, img_shape, 2, &cfg);
-    Tensor* Y = cml_tensor_2d(target_data, CONV_N, 2);
+    int img_shape[] = {CONV_N, 1 * CONV_H * CONV_W};
+    Tensor* X       = cml_tensor(img_data, img_shape, 2, &cpu_f32);
+    Tensor* Y       = cml_tensor_2d(target_data, CONV_N, 2);
     if (X)
         tensor_realize(X);
     if (Y)
@@ -349,16 +347,13 @@ static int test_digits_cnn(void) {
         return 0;
     }
 
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     for (int epoch = 0; epoch < 12; epoch++) {
         float epoch_loss = 0.0f;
         int steps        = 0;
         for (int start = 0; start < n_train; start += batch) {
             int b      = (start + batch <= n_train) ? batch : (n_train - start);
             int xs[4]  = {b, 1, 8, 8};
-            Tensor* Xb = cml_tensor(&X[start * feats], xs, 4, &cfg);
+            Tensor* Xb = cml_tensor(&X[start * feats], xs, 4, &cpu_f32);
             Tensor* Yb = cml_tensor_1d(&Y[start], b);
 
             optimizer_zero_grad(optimizer);
@@ -383,7 +378,7 @@ static int test_digits_cnn(void) {
 
     module_set_training((Module*)model, false);
     int xs[4]      = {n_test, 1, 8, 8};
-    Tensor* Xt     = cml_tensor(&X[n_train * feats], xs, 4, &cfg);
+    Tensor* Xt     = cml_tensor(&X[n_train * feats], xs, 4, &cpu_f32);
     Tensor* logits = module_forward((Module*)model, Xt);
     float* lp      = (float*)tensor_data_ptr(logits);
     int correct    = 0;

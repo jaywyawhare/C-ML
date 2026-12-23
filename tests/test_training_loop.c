@@ -52,10 +52,8 @@ int main(void) {
     DataLoader* val_loader   = dataloader_create(val_dataset, 16, false);
     if (!train_loader || !val_loader) {
         printf("Error: failed to create dataloaders\n");
-        if (train_loader)
-            dataloader_free(train_loader);
-        if (val_loader)
-            dataloader_free(val_loader);
+        dataloader_free(train_loader);
+        dataloader_free(val_loader);
         dataset_free(train_dataset);
         dataset_free(val_dataset);
         dataset_free(test_dataset);

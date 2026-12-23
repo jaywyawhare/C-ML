@@ -146,10 +146,6 @@ static int test_double_init_is_noop(void) {
     return cml_hip_mock_journal_len() == len_before;
 }
 
-#ifndef RUN_TEST
-#define RUN_TEST(t) TEST(t)
-#endif
-
 int main(void) {
     printf("=== hip mock driver ===\n");
     TEST(roundtrip_and_order);

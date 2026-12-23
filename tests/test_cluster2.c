@@ -4,11 +4,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_silhouette(void) {
     float x[]   = {0, 0, 0.1f, 0, 5, 5, 5.1f, 5};
     float lab[] = {0, 0, 1, 1};
@@ -31,8 +26,8 @@ static int test_knn(void) {
     float q1[]  = {0.1f, 0.1f};
     Tensor* Q1  = cml_tensor_2d(q1, 1, 2);
     Tensor* P3  = cml_knn_predict(XTR, YTR, Q1, 3);
-    int ok      = P1 && fabsf(at(P1, 0) - 0.0f) < 1e-6f && fabsf(at(P1, 1) - 1.0f) < 1e-6f && P3 &&
-             fabsf(at(P3, 0) - 0.0f) < 1e-6f;
+    int ok      = P1 && fabsf(tensor_at(P1, 0) - 0.0f) < 1e-6f &&
+             fabsf(tensor_at(P1, 1) - 1.0f) < 1e-6f && P3 && fabsf(tensor_at(P3, 0) - 0.0f) < 1e-6f;
     tensor_free(XTR);
     tensor_free(YTR);
     tensor_free(XQ);

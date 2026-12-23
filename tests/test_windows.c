@@ -6,18 +6,10 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static TensorConfig CFG = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int win_eq(Tensor* w, const float* e, int n) {
     int ok = w && w->shape[0] == n;
     for (int i = 0; ok && i < n; i++)
-        ok &= fabsf(at(w, i) - e[i]) < 1e-5f;
+        ok &= fabsf(tensor_at(w, i) - e[i]) < 1e-5f;
     return ok;
 }
 
@@ -26,10 +18,10 @@ static int test_windows(void) {
     float hamm[]  = {0.08f, 0.54f, 1.0f, 0.54f, 0.08f};
     float black[] = {0.0f, 0.34f, 1.0f, 0.34f, 0.0f};
     float bart[]  = {0.0f, 0.5f, 1.0f, 0.5f, 0.0f};
-    Tensor* H     = cml_hann_window(5, &CFG);
-    Tensor* M     = cml_hamming_window(5, &CFG);
-    Tensor* B     = cml_blackman_window(5, &CFG);
-    Tensor* T     = cml_bartlett_window(5, &CFG);
+    Tensor* H     = cml_hann_window(5, &cpu_f32);
+    Tensor* M     = cml_hamming_window(5, &cpu_f32);
+    Tensor* B     = cml_blackman_window(5, &cpu_f32);
+    Tensor* T     = cml_bartlett_window(5, &cpu_f32);
     int ok = win_eq(H, hann, 5) && win_eq(M, hamm, 5) && win_eq(B, black, 5) && win_eq(T, bart, 5);
     tensor_free(H);
     tensor_free(M);

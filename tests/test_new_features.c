@@ -27,9 +27,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 #define APPROX(a, b) (fabsf((a) - (b)) < 1e-4f)
 
 static int test_unfold_1d(void) {
@@ -43,23 +40,7 @@ static int test_unfold_1d(void) {
     if (out->shape[0] != 3 || out->shape[1] != 3)
         return 0;
     float* d = out->data;
-    if (!APPROX(d[0], 1.0f))
-        return 0;
-    if (!APPROX(d[1], 2.0f))
-        return 0;
-    if (!APPROX(d[2], 3.0f))
-        return 0;
-    if (!APPROX(d[3], 2.0f))
-        return 0;
-    if (!APPROX(d[4], 3.0f))
-        return 0;
-    if (!APPROX(d[5], 4.0f))
-        return 0;
-    if (!APPROX(d[6], 3.0f))
-        return 0;
-    if (!APPROX(d[7], 4.0f))
-        return 0;
-    if (!APPROX(d[8], 5.0f))
+    if (!arrays_close(d, (float[]){1.0f, 2.0f, 3.0f, 2.0f, 3.0f, 4.0f, 3.0f, 4.0f, 5.0f}, 9, 1e-4f))
         return 0;
     tensor_free(t);
     tensor_free(out);
@@ -77,17 +58,7 @@ static int test_unfold_stride(void) {
     if (out->shape[0] != 3 || out->shape[1] != 2)
         return 0;
     float* d = out->data;
-    if (!APPROX(d[0], 1.0f))
-        return 0;
-    if (!APPROX(d[1], 2.0f))
-        return 0;
-    if (!APPROX(d[2], 3.0f))
-        return 0;
-    if (!APPROX(d[3], 4.0f))
-        return 0;
-    if (!APPROX(d[4], 5.0f))
-        return 0;
-    if (!APPROX(d[5], 6.0f))
+    if (!arrays_close(d, (float[]){1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, 6, 1e-4f))
         return 0;
     tensor_free(t);
     tensor_free(out);
@@ -106,13 +77,9 @@ static int test_var_mean(void) {
     tensor_ensure_executed(out_mean);
     float* mv = out_mean->data;
     float* vv = out_var->data;
-    if (!APPROX(mv[0], 2.0f))
+    if (!arrays_close(mv, (float[]){2.0f, 5.0f}, 2, 1e-4f))
         return 0;
-    if (!APPROX(mv[1], 5.0f))
-        return 0;
-    if (!APPROX(vv[0], 2.0f / 3.0f))
-        return 0;
-    if (!APPROX(vv[1], 2.0f / 3.0f))
+    if (!arrays_close(vv, (float[]){2.0f / 3.0f, 2.0f / 3.0f}, 2, 1e-4f))
         return 0;
     tensor_free(t);
     tensor_free(out_var);
@@ -132,18 +99,27 @@ static int test_std_mean(void) {
     tensor_ensure_executed(out_mean);
     float* ms = out_mean->data;
     float* ss = out_std->data;
-    if (!APPROX(ms[0], 2.0f))
+    if (!arrays_close(ms, (float[]){2.0f, 5.0f}, 2, 1e-4f))
         return 0;
-    if (!APPROX(ms[1], 5.0f))
-        return 0;
-    if (!APPROX(ss[0], sqrtf(2.0f / 3.0f)))
-        return 0;
-    if (!APPROX(ss[1], sqrtf(2.0f / 3.0f)))
+    if (!arrays_close(ss, (float[]){sqrtf(2.0f / 3.0f), sqrtf(2.0f / 3.0f)}, 2, 1e-4f))
         return 0;
     tensor_free(t);
     tensor_free(out_std);
     tensor_free(out_mean);
     return 1;
+}
+
+/**
+ * Run a module and execute its output.
+ * @param m (Module*) - may be NULL
+ * @param input (Tensor*)
+ * @return (Tensor*) NULL on failure
+ */
+static Tensor* run_module(Module* m, Tensor* input) {
+    Tensor* output = m ? module_forward(m, input) : NULL;
+    if (output)
+        tensor_ensure_executed(output);
+    return output;
 }
 
 static int test_conv_transpose1d(void) {
@@ -158,78 +134,40 @@ static int test_conv_transpose1d(void) {
     float input_data[] = {1.0f, 2.0f, 3.0f};
     int input_shape[]  = {1, 1, 3};
     Tensor* input      = tensor_from_data(input_data, input_shape, 3, &cpu_f32);
-    Tensor* output     = module_forward((Module*)layer, input);
-    if (!output) {
-        tensor_free(input);
-        module_free((Module*)layer);
-        return 0;
-    }
-    tensor_ensure_executed(output);
-    if (output->shape[2] != 5) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)layer);
-        return 0;
-    }
+    Tensor* output     = run_module((Module*)layer, input);
+    int ok             = output && output->shape[2] == 5;
     tensor_free(input);
     tensor_free(output);
     module_free((Module*)layer);
-    return 1;
+    return ok;
 }
 
 static int test_batchnorm3d(void) {
     BatchNorm3d* layer = nn_batchnorm3d(2, 1e-5f, 0.1f, true, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!layer)
-        return 0;
-    module_set_training((Module*)layer, true);
+    if (layer)
+        module_set_training((Module*)layer, true);
     int input_shape[] = {1, 2, 2, 2, 2};
     Tensor* input     = tensor_ones(input_shape, 5, &cpu_f32);
     for (size_t i = 8; i < 16; i++)
         tensor_set_float(input, i, 2.0f);
-    Tensor* output = module_forward((Module*)layer, input);
-    if (!output) {
-        tensor_free(input);
-        module_free((Module*)layer);
-        return 0;
-    }
-    tensor_ensure_executed(output);
-    float v = tensor_get_float(output, 0);
-    if (fabsf(v) > 0.1f) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)layer);
-        return 0;
-    }
+    Tensor* output = run_module((Module*)layer, input);
+    int ok         = output && !(fabsf(tensor_get_float(output, 0)) > 0.1f);
     tensor_free(input);
     tensor_free(output);
     module_free((Module*)layer);
-    return 1;
+    return ok;
 }
 
 static int test_layernorm2d(void) {
     LayerNorm2d* layer = nn_layernorm2d(3, 1e-5f, true, DTYPE_FLOAT32, DEVICE_CPU);
-    if (!layer)
-        return 0;
-    int input_shape[] = {1, 3, 2, 2};
-    Tensor* input     = tensor_ones(input_shape, 4, &cpu_f32);
-    Tensor* output    = module_forward((Module*)layer, input);
-    if (!output) {
-        tensor_free(input);
-        module_free((Module*)layer);
-        return 0;
-    }
-    tensor_ensure_executed(output);
-    float v = tensor_get_float(output, 0);
-    if (fabsf(v) > 0.1f) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)layer);
-        return 0;
-    }
+    int input_shape[]  = {1, 3, 2, 2};
+    Tensor* input      = tensor_ones(input_shape, 4, &cpu_f32);
+    Tensor* output     = run_module((Module*)layer, input);
+    int ok             = output && !(fabsf(tensor_get_float(output, 0)) > 0.1f);
     tensor_free(input);
     tensor_free(output);
     module_free((Module*)layer);
-    return 1;
+    return ok;
 }
 
 /** LayerNorm2d normalizes over channels per pixel, not over the whole C*H*W volume. @return int */
@@ -316,46 +254,52 @@ static int test_dtype_uint64(void) {
     return 1;
 }
 
-static int test_muon_optimizer(void) {
+/**
+ * Heap parameter over a [2, 3] tensor of ones with a gradient of ones.
+ * @return (Parameter*)
+ */
+static Parameter* ones_param(void) {
+    Parameter* param = (Parameter*)cml_malloc(sizeof(Parameter));
+    if (!param)
+        return NULL;
     int shape[]           = {2, 3};
     Tensor* weight        = tensor_ones(shape, 2, &cpu_f32);
     weight->requires_grad = true;
     weight->grad          = tensor_ones(shape, 2, &cpu_f32);
+    param->tensor         = weight;
+    param->name           = cml_strdup("w");
+    param->requires_grad  = true;
+    return param;
+}
 
-    Parameter* param = (Parameter*)cml_malloc(sizeof(Parameter));
-    if (!param) {
-        tensor_free(weight);
-        return 0;
+/**
+ * Whether one optimizer step changes a ones_param; frees both.
+ * @param opt (Optimizer*)
+ * @param param (Parameter*)
+ * @return (int)
+ */
+static int step_moves_param(Optimizer* opt, Parameter* param) {
+    Tensor* weight = param->tensor;
+    int changed    = 0;
+    if (opt) {
+        optimizer_step(opt);
+        tensor_ensure_executed(weight);
+        changed = !APPROX(tensor_get_float(weight, 0), 1.0f);
     }
-    param->tensor        = weight;
-    param->name          = cml_strdup("test_weight");
-    param->requires_grad = true;
-
-    Parameter* params[] = {param};
-    Optimizer* opt      = optim_muon(params, 1, 0.02f, 0.95f, 0.0f, true);
-    if (!opt) {
-        cml_free(param->name);
-        cml_free(param);
-        tensor_free(weight);
-        return 0;
-    }
-
-    optimizer_step(opt);
-
-    tensor_ensure_executed(weight);
-    float v     = tensor_get_float(weight, 0);
-    int changed = !APPROX(v, 1.0f);
-
     optimizer_free(opt);
-    if (weight->grad) {
-        Tensor* g    = weight->grad;
-        weight->grad = NULL;
-        tensor_free(g);
-    }
+    Tensor* g    = weight->grad;
+    weight->grad = NULL;
+    tensor_free(g);
     tensor_free(weight);
     cml_free(param->name);
     cml_free(param);
     return changed;
+}
+
+static int test_muon_optimizer(void) {
+    Parameter* params[] = {ones_param()};
+    return params[0] &&
+           step_moves_param(optim_muon(params, 1, 0.02f, 0.95f, 0.0f, true), params[0]);
 }
 
 /**
@@ -435,15 +379,11 @@ static int test_tensor_cast(void) {
         tensor_free(t_int);
         return 0;
     }
-    v = tensor_get_float(t_int, 3);
-    if (!APPROX(v, 4.0f)) {
-        tensor_free(t);
-        tensor_free(t_int);
-        return 0;
-    }
+    v      = tensor_get_float(t_int, 3);
+    int ok = APPROX(v, 4.0f);
     tensor_free(t);
     tensor_free(t_int);
-    return 1;
+    return ok;
 }
 
 static int test_tensor_contiguous(void) {
@@ -462,14 +402,10 @@ static int test_tensor_contiguous(void) {
         return 0;
     }
     float v = tensor_get_float(c, 0);
-    if (!APPROX(v, 1.0f)) {
-        tensor_free(t);
-        tensor_free(c);
-        return 0;
-    }
+    int ok  = APPROX(v, 1.0f);
     tensor_free(t);
     tensor_free(c);
-    return 1;
+    return ok;
 }
 
 static int test_tensor_from_blob(void) {
@@ -534,16 +470,11 @@ static int test_tensor_dot(void) {
     }
     tensor_ensure_executed(result);
     float v = tensor_get_float(result, 0);
-    if (!APPROX(v, 32.0f)) {
-        tensor_free(a);
-        tensor_free(b);
-        tensor_free(result);
-        return 0;
-    }
+    int ok  = APPROX(v, 32.0f);
     tensor_free(a);
     tensor_free(b);
     tensor_free(result);
-    return 1;
+    return ok;
 }
 
 static int test_interpolate_nearest(void) {
@@ -586,240 +517,79 @@ static int test_interpolate_bilinear_corners(void) {
 
 static int test_maxpool1d(void) {
     MaxPool1d* pool = nn_maxpool1d(3, 1, 0, 1, false);
-    if (!pool)
-        return 0;
-    float data[]   = {1.0f, 3.0f, 2.0f, 5.0f, 4.0f};
-    int shape[]    = {1, 1, 5};
-    Tensor* input  = tensor_from_data(data, shape, 3, &cpu_f32);
-    Tensor* output = module_forward((Module*)pool, input);
-    if (!output) {
-        tensor_free(input);
-        module_free((Module*)pool);
-        return 0;
-    }
-    tensor_ensure_executed(output);
-    if (output->shape[2] != 3) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
-    }
-    float* o = output->data;
-    if (!APPROX(o[0], 3.0f)) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
-    }
-    if (!APPROX(o[1], 5.0f)) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
-    }
-    if (!APPROX(o[2], 5.0f)) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
+    float data[]    = {1.0f, 3.0f, 2.0f, 5.0f, 4.0f};
+    int shape[]     = {1, 1, 5};
+    Tensor* input   = tensor_from_data(data, shape, 3, &cpu_f32);
+    Tensor* output  = run_module((Module*)pool, input);
+    int ok          = output && output->shape[2] == 3;
+    if (ok) {
+        float* o = output->data;
+        ok       = APPROX(o[0], 3.0f) && APPROX(o[1], 5.0f) && APPROX(o[2], 5.0f);
     }
     tensor_free(input);
     tensor_free(output);
     module_free((Module*)pool);
-    return 1;
+    return ok;
 }
 
 static int test_avgpool1d(void) {
     AvgPool1d* pool = nn_avgpool1d(2, 2, 0, false, false);
-    if (!pool)
-        return 0;
-    float data[]   = {1.0f, 3.0f, 5.0f, 7.0f};
-    int shape[]    = {1, 1, 4};
-    Tensor* input  = tensor_from_data(data, shape, 3, &cpu_f32);
-    Tensor* output = module_forward((Module*)pool, input);
-    if (!output) {
-        tensor_free(input);
-        module_free((Module*)pool);
-        return 0;
-    }
-    tensor_ensure_executed(output);
-    if (output->shape[2] != 2) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
-    }
-    float* o = output->data;
-    if (!APPROX(o[0], 2.0f)) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
-    }
-    if (!APPROX(o[1], 6.0f)) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
+    float data[]    = {1.0f, 3.0f, 5.0f, 7.0f};
+    int shape[]     = {1, 1, 4};
+    Tensor* input   = tensor_from_data(data, shape, 3, &cpu_f32);
+    Tensor* output  = run_module((Module*)pool, input);
+    int ok          = output && output->shape[2] == 2;
+    if (ok) {
+        float* o = output->data;
+        ok       = APPROX(o[0], 2.0f) && APPROX(o[1], 6.0f);
     }
     tensor_free(input);
     tensor_free(output);
     module_free((Module*)pool);
-    return 1;
+    return ok;
 }
 
 static int test_adaptive_avgpool2d(void) {
     AdaptiveAvgPool2d* pool = nn_adaptive_avgpool2d(1, 1);
-    if (!pool)
-        return 0;
-    float data[]   = {1.0f, 2.0f, 3.0f, 4.0f};
-    int shape[]    = {1, 1, 2, 2};
-    Tensor* input  = tensor_from_data(data, shape, 4, &cpu_f32);
-    Tensor* output = module_forward((Module*)pool, input);
-    if (!output) {
-        tensor_free(input);
-        module_free((Module*)pool);
-        return 0;
-    }
-    tensor_ensure_executed(output);
-    if (output->shape[2] != 1 || output->shape[3] != 1) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
-    }
-    float v = tensor_get_float(output, 0);
-    if (!APPROX(v, 2.5f)) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
-    }
+    float data[]            = {1.0f, 2.0f, 3.0f, 4.0f};
+    int shape[]             = {1, 1, 2, 2};
+    Tensor* input           = tensor_from_data(data, shape, 4, &cpu_f32);
+    Tensor* output          = run_module((Module*)pool, input);
+    int ok                  = output && output->shape[2] == 1 && output->shape[3] == 1 &&
+             APPROX(tensor_get_float(output, 0), 2.5f);
     tensor_free(input);
     tensor_free(output);
     module_free((Module*)pool);
-    return 1;
+    return ok;
 }
 
 static int test_adaptive_avgpool1d(void) {
     AdaptiveAvgPool1d* pool = nn_adaptive_avgpool1d(2);
-    if (!pool)
-        return 0;
-    float data[]   = {1.0f, 2.0f, 3.0f, 4.0f};
-    int shape[]    = {1, 1, 4};
-    Tensor* input  = tensor_from_data(data, shape, 3, &cpu_f32);
-    Tensor* output = module_forward((Module*)pool, input);
-    if (!output) {
-        tensor_free(input);
-        module_free((Module*)pool);
-        return 0;
-    }
-    tensor_ensure_executed(output);
-    if (output->shape[2] != 2) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
-    }
-    float* o = output->data;
-    if (!APPROX(o[0], 1.5f)) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
-    }
-    if (!APPROX(o[1], 3.5f)) {
-        tensor_free(input);
-        tensor_free(output);
-        module_free((Module*)pool);
-        return 0;
+    float data[]            = {1.0f, 2.0f, 3.0f, 4.0f};
+    int shape[]             = {1, 1, 4};
+    Tensor* input           = tensor_from_data(data, shape, 3, &cpu_f32);
+    Tensor* output          = run_module((Module*)pool, input);
+    int ok                  = output && output->shape[2] == 2;
+    if (ok) {
+        float* o = output->data;
+        ok       = APPROX(o[0], 1.5f) && APPROX(o[1], 3.5f);
     }
     tensor_free(input);
     tensor_free(output);
     module_free((Module*)pool);
-    return 1;
+    return ok;
 }
 
 static int test_nadam_optimizer(void) {
-    int shape[]           = {2, 3};
-    Tensor* weight        = tensor_ones(shape, 2, &cpu_f32);
-    weight->requires_grad = true;
-    weight->grad          = tensor_ones(shape, 2, &cpu_f32);
-
-    Parameter* param = (Parameter*)cml_malloc(sizeof(Parameter));
-    if (!param) {
-        tensor_free(weight);
-        return 0;
-    }
-    param->tensor        = weight;
-    param->name          = cml_strdup("w");
-    param->requires_grad = true;
-
-    Parameter* params[] = {param};
-    Optimizer* opt      = optim_nadam(params, 1, 0.01f, 0.0f, 0.9f, 0.999f, 1e-8f);
-    if (!opt) {
-        cml_free(param->name);
-        cml_free(param);
-        tensor_free(weight);
-        return 0;
-    }
-
-    optimizer_step(opt);
-    tensor_ensure_executed(weight);
-    float v     = tensor_get_float(weight, 0);
-    int changed = !APPROX(v, 1.0f);
-
-    optimizer_free(opt);
-    if (weight->grad) {
-        Tensor* g    = weight->grad;
-        weight->grad = NULL;
-        tensor_free(g);
-    }
-    tensor_free(weight);
-    cml_free(param->name);
-    cml_free(param);
-    return changed;
+    Parameter* params[] = {ones_param()};
+    return params[0] &&
+           step_moves_param(optim_nadam(params, 1, 0.01f, 0.0f, 0.9f, 0.999f, 1e-8f), params[0]);
 }
 
 static int test_adamax_optimizer(void) {
-    int shape[]           = {2, 3};
-    Tensor* weight        = tensor_ones(shape, 2, &cpu_f32);
-    weight->requires_grad = true;
-    weight->grad          = tensor_ones(shape, 2, &cpu_f32);
-
-    Parameter* param = (Parameter*)cml_malloc(sizeof(Parameter));
-    if (!param) {
-        tensor_free(weight);
-        return 0;
-    }
-    param->tensor        = weight;
-    param->name          = cml_strdup("w");
-    param->requires_grad = true;
-
-    Parameter* params[] = {param};
-    Optimizer* opt      = optim_adamax(params, 1, 0.002f, 0.0f, 0.9f, 0.999f, 1e-8f);
-    if (!opt) {
-        cml_free(param->name);
-        cml_free(param);
-        tensor_free(weight);
-        return 0;
-    }
-
-    optimizer_step(opt);
-    tensor_ensure_executed(weight);
-    float v     = tensor_get_float(weight, 0);
-    int changed = !APPROX(v, 1.0f);
-
-    optimizer_free(opt);
-    if (weight->grad) {
-        Tensor* g    = weight->grad;
-        weight->grad = NULL;
-        tensor_free(g);
-    }
-    tensor_free(weight);
-    cml_free(param->name);
-    cml_free(param);
-    return changed;
+    Parameter* params[] = {ones_param()};
+    return params[0] &&
+           step_moves_param(optim_adamax(params, 1, 0.002f, 0.0f, 0.9f, 0.999f, 1e-8f), params[0]);
 }
 
 static int test_maxpool3d(void) {
@@ -830,19 +600,10 @@ static int test_maxpool3d(void) {
         tensor_set_float(input, i, (float)i);
 
     MaxPool3d* pool = nn_maxpool3d(2, 2, 0, 1, false);
-    Tensor* out     = module_forward((Module*)pool, input);
-    if (!out) {
-        module_free((Module*)pool);
-        tensor_free(input);
-        return 0;
-    }
-    tensor_ensure_executed(out);
+    Tensor* out     = run_module((Module*)pool, input);
 
-    int ok = (out->ndim == 5 && out->shape[2] == 2 && out->shape[3] == 2 && out->shape[4] == 2);
-    if (ok) {
-        float v = tensor_get_float(out, 0);
-        ok      = (v == 21.0f);
-    }
+    int ok = out && out->ndim == 5 && out->shape[2] == 2 && out->shape[3] == 2 &&
+             out->shape[4] == 2 && tensor_get_float(out, 0) == 21.0f;
 
     tensor_free(out);
     module_free((Module*)pool);
@@ -857,17 +618,10 @@ static int test_avgpool3d(void) {
     tensor_ensure_executed(input);
 
     AvgPool3d* pool = nn_avgpool3d(2, 2, 0, false, true);
-    Tensor* out     = module_forward((Module*)pool, input);
-    if (!out) {
-        module_free((Module*)pool);
-        tensor_free(input);
-        return 0;
-    }
-    tensor_ensure_executed(out);
+    Tensor* out     = run_module((Module*)pool, input);
 
-    int ok = (out->shape[2] == 1 && out->shape[3] == 1 && out->shape[4] == 1);
-    if (ok)
-        ok = fabsf(tensor_get_float(out, 0) - 4.5f) < 0.01f;
+    int ok = out && out->shape[2] == 1 && out->shape[3] == 1 && out->shape[4] == 1 &&
+             fabsf(tensor_get_float(out, 0) - 4.5f) < 0.01f;
 
     tensor_free(out);
     module_free((Module*)pool);
@@ -882,18 +636,11 @@ static int test_adaptive_maxpool2d(void) {
     tensor_ensure_executed(input);
 
     AdaptiveMaxPool2d* pool = nn_adaptive_maxpool2d(2, 2);
-    Tensor* out             = module_forward((Module*)pool, input);
-    if (!out) {
-        module_free((Module*)pool);
-        tensor_free(input);
-        return 0;
-    }
-    tensor_ensure_executed(out);
+    Tensor* out             = run_module((Module*)pool, input);
 
-    int ok = (out->shape[2] == 2 && out->shape[3] == 2);
-    if (ok)
-        ok = (tensor_get_float(out, 0) == 6.0f && tensor_get_float(out, 1) == 8.0f &&
-              tensor_get_float(out, 2) == 14.0f && tensor_get_float(out, 3) == 16.0f);
+    int ok = out && out->shape[2] == 2 && out->shape[3] == 2 && tensor_get_float(out, 0) == 6.0f &&
+             tensor_get_float(out, 1) == 8.0f && tensor_get_float(out, 2) == 14.0f &&
+             tensor_get_float(out, 3) == 16.0f;
 
     tensor_free(out);
     module_free((Module*)pool);
@@ -908,17 +655,10 @@ static int test_adaptive_maxpool1d(void) {
     tensor_ensure_executed(input);
 
     AdaptiveMaxPool1d* pool = nn_adaptive_maxpool1d(2);
-    Tensor* out             = module_forward((Module*)pool, input);
-    if (!out) {
-        module_free((Module*)pool);
-        tensor_free(input);
-        return 0;
-    }
-    tensor_ensure_executed(out);
+    Tensor* out             = run_module((Module*)pool, input);
 
-    int ok = (out->shape[2] == 2);
-    if (ok)
-        ok = (tensor_get_float(out, 0) == 3.0f && tensor_get_float(out, 1) == 4.0f);
+    int ok = out && out->shape[2] == 2 && tensor_get_float(out, 0) == 3.0f &&
+             tensor_get_float(out, 1) == 4.0f;
 
     tensor_free(out);
     module_free((Module*)pool);
@@ -1408,8 +1148,7 @@ static int test_depthwise_conv_layer(void) {
             }
     tensor_free(y);
     tensor_free(x);
-    if (conv)
-        module_free((Module*)conv);
+    module_free((Module*)conv);
     return ok;
 }
 
@@ -1434,8 +1173,7 @@ static int test_wine_labels_zero_based(void) {
     int ok         = ds && ds->num_classes == 3 && ds->num_samples == 4;
     const float* y = ok ? (const float*)tensor_data_ptr(ds->y) : NULL;
     ok             = ok && y && y[0] == 0.0f && y[1] == 1.0f && y[2] == 2.0f && y[3] == 1.0f;
-    if (ds)
-        dataset_free(ds);
+    dataset_free(ds);
     remove(path);
     rmdir(dir);
     return ok;
@@ -1502,8 +1240,7 @@ static int test_nifti_header_layout(void) {
         ok = vd[i] == 2.0f * (float)i + 1.0f && gd[i] == (float)i;
     tensor_free(v);
     tensor_free(g);
-    if (ld)
-        cml_kits19_free(ld);
+    cml_kits19_free(ld);
     remove(img);
     remove(seg);
     rmdir(dir);
@@ -1532,14 +1269,11 @@ static int test_dataloader_worker_order(void) {
             Batch* batch = dataloader_next_batch(dl);
             ok           = batch && batch->batch_index == b &&
                  ((float*)tensor_data_ptr(batch->X))[0] == (float)(b * B);
-            if (batch)
-                batch_free(batch);
+            batch_free(batch);
         }
     }
-    if (dl)
-        dataloader_free(dl);
-    if (ds)
-        dataset_free(ds);
+    dataloader_free(dl);
+    dataset_free(ds);
     return ok;
 }
 

@@ -41,10 +41,8 @@ static int test_hash_computation(void) {
     Tensor* b = tensor_empty_2d(2, 2);
 
     if (!a || !b) {
-        if (a)
-            tensor_free(a);
-        if (b)
-            tensor_free(b);
+        tensor_free(a);
+        tensor_free(b);
         cml_ir_free(ir);
         return 0;
     }
@@ -88,14 +86,10 @@ static int test_insert_lookup(void) {
         return 0;
     }
 
-    if (entry->hash != hash || entry->backend != CML_KERNEL_CPU_LLVM ||
-        entry->compiled != dummy_kernel) {
-        cml_kernel_cache_free(cache);
-        return 0;
-    }
-
+    int ok = entry->hash == hash && entry->backend == CML_KERNEL_CPU_LLVM &&
+             entry->compiled == dummy_kernel;
     cml_kernel_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_cache_miss(void) {
@@ -104,13 +98,9 @@ static int test_cache_miss(void) {
         return 0;
 
     CMLKernelEntry* entry = cml_kernel_cache_lookup(cache, 0x12345678);
-    if (entry != NULL) {
-        cml_kernel_cache_free(cache);
-        return 0;
-    }
-
+    int ok                = entry == NULL;
     cml_kernel_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_cache_clear(void) {
@@ -130,14 +120,10 @@ static int test_cache_clear(void) {
 
     kernel_cache_clear(cache);
 
-    if (cml_kernel_cache_lookup(cache, 0x1111) || cml_kernel_cache_lookup(cache, 0x2222) ||
-        cml_kernel_cache_lookup(cache, 0x3333)) {
-        cml_kernel_cache_free(cache);
-        return 0;
-    }
-
+    int ok = !cml_kernel_cache_lookup(cache, 0x1111) && !cml_kernel_cache_lookup(cache, 0x2222) &&
+             !cml_kernel_cache_lookup(cache, 0x3333);
     cml_kernel_cache_free(cache);
-    return 1;
+    return ok;
 }
 
 static int test_lru_eviction(void) {

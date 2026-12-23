@@ -11,16 +11,7 @@
 #define K 3
 #define P 2
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static const float WD[K * P] = {0.5f, -0.3f, 0.2f, 0.8f, -0.4f, 0.1f};
-
-static Tensor* mk(const float* data, int* shape, int ndim) {
-    Tensor* t = tensor_zeros(shape, ndim, &cfg);
-    memcpy(tensor_data_ptr(t), data, tensor_numel(shape, ndim) * sizeof(float));
-    return t;
-}
 
 static Tensor* f_sq(Tensor* x, void* ctx) {
     Tensor* W = (Tensor*)ctx;
@@ -31,8 +22,8 @@ static Tensor* f_sq(Tensor* x, void* ctx) {
 static void eval_f(const float* xd, float* out) {
     cml_reset_ir_context();
     int xsh[2] = {1, K}, wsh[2] = {K, P};
-    Tensor* x = mk(xd, xsh, 2);
-    Tensor* W = mk(WD, wsh, 2);
+    Tensor* x = f32_leaf(xd, xsh, 2, false);
+    Tensor* W = f32_leaf(WD, wsh, 2, false);
     Tensor* y = f_sq(x, W);
     tensor_ensure_executed(y);
     memcpy(out, tensor_data_ptr(y), P * sizeof(float));
@@ -45,9 +36,9 @@ static int test_jvp_matches_finite_diff(void) {
 
     cml_reset_ir_context();
     int xsh[2] = {1, K}, wsh[2] = {K, P};
-    Tensor* x  = mk(xd, xsh, 2);
-    Tensor* W  = mk(WD, wsh, 2);
-    Tensor* v  = mk(vd, xsh, 2);
+    Tensor* x  = f32_leaf(xd, xsh, 2, false);
+    Tensor* W  = f32_leaf(WD, wsh, 2, false);
+    Tensor* v  = f32_leaf(vd, xsh, 2, false);
     Tensor* jv = cml_jvp(f_sq, W, x, v);
     if (!jv) {
         cml_reset_ir_context();
@@ -78,8 +69,8 @@ static int test_jacfwd_matches_finite_diff(void) {
 
     cml_reset_ir_context();
     int xsh[2] = {1, K}, wsh[2] = {K, P};
-    Tensor* x   = mk(xd, xsh, 2);
-    Tensor* W   = mk(WD, wsh, 2);
+    Tensor* x   = f32_leaf(xd, xsh, 2, false);
+    Tensor* W   = f32_leaf(WD, wsh, 2, false);
     Tensor* jac = cml_jacfwd(f_sq, W, x);
     if (!jac) {
         cml_reset_ir_context();

@@ -1,6 +1,7 @@
 #include "cml.h"
 #include <stdio.h>
 #include <math.h>
+#include "test_harness.h"
 
 static void print_tensor_csv(Tensor* t) {
     for (size_t i = 0; i < t->numel; i++) {
@@ -14,11 +15,9 @@ static void print_tensor_csv(Tensor* t) {
 int main(void) {
     cml_init();
     {
-        int shape[]         = {4};
-        TensorConfig config = (TensorConfig){
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        Tensor* a = tensor_empty(shape, 1, &config);
-        Tensor* b = tensor_empty(shape, 1, &config);
+        int shape[] = {4};
+        Tensor* a   = tensor_empty(shape, 1, &cpu_f32);
+        Tensor* b   = tensor_empty(shape, 1, &cpu_f32);
         for (int i = 0; i < 4; i++) {
             tensor_set_float(a, (size_t)i, (float)(i + 1));
             tensor_set_float(b, (size_t)i, (float)(i + 5));
@@ -27,7 +26,7 @@ int main(void) {
         Tensor* mul  = tensor_mul(a, b);
         Tensor* sub  = tensor_sub(b, a);
         Tensor* div  = tensor_div(b, a);
-        Tensor* bexp = tensor_empty(shape, 1, &config);
+        Tensor* bexp = tensor_empty(shape, 1, &cpu_f32);
         for (int i = 0; i < 4; i++)
             tensor_set_float(bexp, (size_t)i, (float)((i % 3) + 1));
         Tensor* powv = tensor_pow(a, bexp);
@@ -53,24 +52,22 @@ int main(void) {
     }
 
     {
-        int in_shape[]      = {2, 3};
-        TensorConfig config = (TensorConfig){
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        Tensor* inp     = tensor_empty(in_shape, 2, &config);
+        int in_shape[]  = {2, 3};
+        Tensor* inp     = tensor_empty(in_shape, 2, &cpu_f32);
         float in_vals[] = {1, 2, 3, 4, 5, 6};
         for (int i = 0; i < 6; i++)
             tensor_set_float(inp, (size_t)i, in_vals[i]);
 
         Linear* fc     = nn_linear(3, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
         int w_shape[]  = {2, 3};
-        Tensor* W      = tensor_empty(w_shape, 2, &config);
+        Tensor* W      = tensor_empty(w_shape, 2, &cpu_f32);
         float w_vals[] = {0.1f, 0.2f, 0.3f, -0.2f, 0.0f, 0.4f};
         for (int i = 0; i < 6; i++)
             tensor_set_float(W, (size_t)i, w_vals[i]);
         linear_set_weight(fc, W);
 
         int b_shape[] = {2};
-        Tensor* B     = tensor_empty(b_shape, 1, &config);
+        Tensor* B     = tensor_empty(b_shape, 1, &cpu_f32);
         tensor_set_float(B, 0, 0.01f);
         tensor_set_float(B, 1, -0.03f);
         linear_set_bias(fc, B);
@@ -86,17 +83,15 @@ int main(void) {
     }
 
     {
-        int shape[]         = {4};
-        TensorConfig config = (TensorConfig){
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        Tensor* x  = tensor_empty(shape, 1, &config);
-        float xv[] = {0.1f, 1.0f, 2.0f, 4.0f};
+        int shape[] = {4};
+        Tensor* x   = tensor_empty(shape, 1, &cpu_f32);
+        float xv[]  = {0.1f, 1.0f, 2.0f, 4.0f};
         for (int i = 0; i < 4; i++)
             tensor_set_float(x, (size_t)i, xv[i]);
         Tensor* expv  = tensor_exp(x);
         Tensor* logv  = tensor_log(x);
         Tensor* sqrtv = tensor_sqrt(x);
-        Tensor* x2    = tensor_empty(shape, 1, &config);
+        Tensor* x2    = tensor_empty(shape, 1, &cpu_f32);
         float tv[]    = {0.0f, 0.5f, 1.0f, 1.5f};
         for (int i = 0; i < 4; i++)
             tensor_set_float(x2, (size_t)i, tv[i]);
@@ -133,14 +128,12 @@ int main(void) {
     }
 
     {
-        int a_shape[]       = {2, 3};
-        int b_shape[]       = {3, 2};
-        TensorConfig config = (TensorConfig){
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        Tensor* A  = tensor_empty(a_shape, 2, &config);
-        Tensor* B  = tensor_empty(b_shape, 2, &config);
-        float av[] = {1, 2, 3, 4, 5, 6};
-        float bv[] = {7, 8, 9, 10, 11, 12};
+        int a_shape[] = {2, 3};
+        int b_shape[] = {3, 2};
+        Tensor* A     = tensor_empty(a_shape, 2, &cpu_f32);
+        Tensor* B     = tensor_empty(b_shape, 2, &cpu_f32);
+        float av[]    = {1, 2, 3, 4, 5, 6};
+        float bv[]    = {7, 8, 9, 10, 11, 12};
         for (int i = 0; i < 6; i++)
             tensor_set_float(A, (size_t)i, av[i]);
         for (int i = 0; i < 6; i++)
@@ -159,11 +152,9 @@ int main(void) {
     }
 
     {
-        int shape[]         = {4};
-        TensorConfig config = (TensorConfig){
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        Tensor* x  = tensor_empty(shape, 1, &config);
-        float xv[] = {-1.0f, -0.5f, 0.25f, 2.0f};
+        int shape[] = {4};
+        Tensor* x   = tensor_empty(shape, 1, &cpu_f32);
+        float xv[]  = {-1.0f, -0.5f, 0.25f, 2.0f};
         for (int i = 0; i < 4; i++)
             tensor_set_float(x, (size_t)i, xv[i]);
         Tensor* relu = tensor_relu(x);
@@ -176,7 +167,7 @@ int main(void) {
         printf("TANH,");
         print_tensor_csv(th);
 
-        Tensor* tgt = tensor_empty(shape, 1, &config);
+        Tensor* tgt = tensor_empty(shape, 1, &cpu_f32);
         float tv[]  = {0.0f, 0.0f, 0.5f, 1.5f};
         for (int i = 0; i < 4; i++)
             tensor_set_float(tgt, (size_t)i, tv[i]);

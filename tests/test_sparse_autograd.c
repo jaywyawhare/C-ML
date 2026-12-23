@@ -10,8 +10,6 @@
 #include "tensor/sparse_tensor.h"
 #include "test_harness.h"
 
-static TensorConfig f32cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 static TensorConfig i32cfg = {
     .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
@@ -61,9 +59,9 @@ static int run_spmm_backward(SpmmFixture* fx, const float* xs, const float* bs, 
     int idx_shape[2] = {NNZ, 2};
     fx->indices      = tensor_zeros(idx_shape, 2, &i32cfg);
     int val_shape[1] = {NNZ};
-    fx->values       = tensor_zeros(val_shape, 1, &f32cfg);
+    fx->values       = tensor_zeros(val_shape, 1, &cpu_f32);
     int b_shape[2]   = {K, N};
-    fx->B            = tensor_zeros(b_shape, 2, &f32cfg);
+    fx->B            = tensor_zeros(b_shape, 2, &cpu_f32);
     if (!fx->indices || !fx->values || !fx->B)
         return 0;
 
@@ -155,20 +153,12 @@ static int check_grad_b(float tol) {
     const float eps = 1e-3f;
     int probes[2]   = {1, K * N - 2};
     for (int p = 0; p < 2 && ok; p++) {
-        int e       = probes[p];
-        float saved = bs[e];
-        bs[e]       = saved + eps;
-        float fp    = ref_sum_spmm(xs, bs);
-        bs[e]       = saved - eps;
-        float fm    = ref_sum_spmm(xs, bs);
-        bs[e]       = saved;
-        float num   = (fp - fm) / (2.0f * eps);
-        float ana   = ((float*)tensor_data_ptr(fx.B->grad))[e];
-        float den   = fmaxf(1.0f, fmaxf(fabsf(num), fabsf(ana)));
-        if (fabsf(num - ana) / den > 0.05f) {
-            printf("\n    FD mismatch at B[%d]: num=%.5f ana=%.5f", e, num, ana);
+        int e = probes[p];
+        float num;
+        CENTRAL_DIFF(num, bs[e], eps, ref_sum_spmm(xs, bs));
+        float ana = ((float*)tensor_data_ptr(fx.B->grad))[e];
+        if (!grad_close(e, num, ana, 0.05f))
             ok = 0;
-        }
     }
     fixture_free(&fx);
     cml_reset_ir_context();
@@ -205,19 +195,11 @@ static int check_grad_values(float tol) {
 
     const float eps = 1e-3f;
     for (int m = 0; m < NNZ && ok; m++) {
-        float saved = xs[m];
-        xs[m]       = saved + eps;
-        float fp    = ref_sum_spmm(xs, bs);
-        xs[m]       = saved - eps;
-        float fm    = ref_sum_spmm(xs, bs);
-        xs[m]       = saved;
-        float num   = (fp - fm) / (2.0f * eps);
-        float ana   = ((float*)tensor_data_ptr(fx.sp->values->grad))[m];
-        float den   = fmaxf(1.0f, fmaxf(fabsf(num), fabsf(ana)));
-        if (fabsf(num - ana) / den > 0.05f) {
-            printf("\n    FD mismatch at values[%d]: num=%.5f ana=%.5f", m, num, ana);
+        float num;
+        CENTRAL_DIFF(num, xs[m], eps, ref_sum_spmm(xs, bs));
+        float ana = ((float*)tensor_data_ptr(fx.sp->values->grad))[m];
+        if (!grad_close(m, num, ana, 0.05f))
             ok = 0;
-        }
     }
     fixture_free(&fx);
     cml_reset_ir_context();
@@ -262,9 +244,9 @@ static int test_zero_density(void) {
     int idx_shape[2] = {0, 2};
     Tensor* indices  = tensor_empty(idx_shape, 2, &i32cfg);
     int val_shape[1] = {0};
-    Tensor* values   = tensor_empty(val_shape, 1, &f32cfg);
+    Tensor* values   = tensor_empty(val_shape, 1, &cpu_f32);
     int b_shape[2]   = {K, N};
-    Tensor* B        = tensor_zeros(b_shape, 2, &f32cfg);
+    Tensor* B        = tensor_zeros(b_shape, 2, &cpu_f32);
     if (!indices || !values || !B)
         return 0;
     values->requires_grad = true;
@@ -288,8 +270,7 @@ static int test_zero_density(void) {
         }
     }
     printf("%s", ok ? "" : "\n    zero-density backward failed");
-    if (sp)
-        sparse_free(sp);
+    sparse_free(sp);
     tensor_free(indices);
     tensor_free(values);
     tensor_free(B);

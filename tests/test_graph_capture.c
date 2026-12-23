@@ -6,18 +6,6 @@
 #include "ops/uops.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 static int test_create_destroy(void) {
     CMLCapturedGraph* g = cml_graph_capture_create();
     if (!g)
@@ -239,23 +227,23 @@ static int test_replay_input_substitution(void) {
 int main(void) {
     printf("Graph Capture Tests\n");
 
-    RUN_TEST(test_create_destroy);
-    RUN_TEST(test_initial_state);
-    RUN_TEST(test_begin_recording);
-    RUN_TEST(test_record_node);
-    RUN_TEST(test_record_multiple);
-    RUN_TEST(test_end_recording);
-    RUN_TEST(test_replay);
-    RUN_TEST(test_replay_count);
-    RUN_TEST(test_cannot_record_when_idle);
-    RUN_TEST(test_cannot_replay_when_not_ready);
-    RUN_TEST(test_reset);
-    RUN_TEST(test_bind_input);
-    RUN_TEST(test_bind_output);
-    RUN_TEST(test_print_no_crash);
-    RUN_TEST(test_free_null);
-    RUN_TEST(test_record_with_args);
-    RUN_TEST(test_replay_input_substitution);
+    TEST(create_destroy);
+    TEST(initial_state);
+    TEST(begin_recording);
+    TEST(record_node);
+    TEST(record_multiple);
+    TEST(end_recording);
+    TEST(replay);
+    TEST(replay_count);
+    TEST(cannot_record_when_idle);
+    TEST(cannot_replay_when_not_ready);
+    TEST(reset);
+    TEST(bind_input);
+    TEST(bind_output);
+    TEST(print_no_crash);
+    TEST(free_null);
+    TEST(record_with_args);
+    TEST(replay_input_substitution);
 
     return TEST_SUMMARY();
 }

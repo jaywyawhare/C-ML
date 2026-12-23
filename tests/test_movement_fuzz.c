@@ -3,18 +3,11 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_harness.h"
 
 static int checks = 0, failures = 0;
 
 static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
-static uint64_t rng_next(void) {
-    rng_state ^= rng_state << 13;
-    rng_state ^= rng_state >> 7;
-    rng_state ^= rng_state << 17;
-    return rng_state;
-}
-static int rng_int(int lo, int hi) { return lo + (int)(rng_next() % (uint64_t)(hi - lo + 1)); }
-
 #define MAXD 4
 
 typedef enum {
@@ -42,11 +35,7 @@ static const char* mv_name(int o) {
     return n[o];
 }
 
-static TensorConfig cfg(void) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return c;
-}
+static TensorConfig cfg(void) { return cpu_f32; }
 
 /**
  * Distinct values so a misplaced element is always visible.

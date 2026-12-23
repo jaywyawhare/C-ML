@@ -6,9 +6,6 @@
 #include "test_harness.h"
 
 #define NELT 8
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Realize y = (x + x) * x through the normal path, which uses the global TinyJit.
  * @param base (float)
@@ -19,7 +16,7 @@ static int run_once(float base) {
     float xd[NELT];
     for (int i = 0; i < NELT; i++)
         xd[i] = base + (float)i;
-    Tensor* x = tensor_from_data(xd, sh, 1, &cfg);
+    Tensor* x = tensor_from_data(xd, sh, 1, &cpu_f32);
     if (!x)
         return 0;
 

@@ -13,12 +13,9 @@ static int test_create_free(void) {
     CMLOptList* list = cml_opt_list_create();
     if (!list)
         return 0;
-    if (list->num_opts != 0) {
-        cml_opt_list_free(list);
-        return 0;
-    }
+    int ok = list->num_opts == 0;
     cml_opt_list_free(list);
-    return 1;
+    return ok;
 }
 
 static int test_free_null(void) {
@@ -32,28 +29,10 @@ static int test_add_opts(void) {
         return 0;
     cml_opt_list_add(list, OPT_UNROLL, 0, 4);
     cml_opt_list_add(list, OPT_UPCAST, 1, 2);
-    if (list->num_opts != 2) {
-        cml_opt_list_free(list);
-        return 0;
-    }
-    if (list->opts[0].type != OPT_UNROLL) {
-        cml_opt_list_free(list);
-        return 0;
-    }
-    if (list->opts[0].axis != 0) {
-        cml_opt_list_free(list);
-        return 0;
-    }
-    if (list->opts[0].amount != 4) {
-        cml_opt_list_free(list);
-        return 0;
-    }
-    if (list->opts[1].type != OPT_UPCAST) {
-        cml_opt_list_free(list);
-        return 0;
-    }
+    int ok = list->num_opts == 2 && list->opts[0].type == OPT_UNROLL && list->opts[0].axis == 0 &&
+             list->opts[0].amount == 4 && list->opts[1].type == OPT_UPCAST;
     cml_opt_list_free(list);
-    return 1;
+    return ok;
 }
 
 static int test_add_many(void) {
@@ -62,12 +41,9 @@ static int test_add_many(void) {
         return 0;
     for (int i = 0; i < 100; i++)
         cml_opt_list_add(list, OPT_UNROLL, i % 4, 2);
-    if (list->num_opts != 100) {
-        cml_opt_list_free(list);
-        return 0;
-    }
+    int ok = list->num_opts == 100;
     cml_opt_list_free(list);
-    return 1;
+    return ok;
 }
 
 static int test_type_names(void) {
@@ -90,12 +66,9 @@ static int test_apply_null(void) {
     if (cml_opt_apply(NULL, NULL) != -1)
         return 0;
     CMLOptList* list = cml_opt_list_create();
-    if (cml_opt_apply(list, NULL) != -1) {
-        cml_opt_list_free(list);
-        return 0;
-    }
+    int ok           = cml_opt_apply(list, NULL) == -1;
     cml_opt_list_free(list);
-    return 1;
+    return ok;
 }
 
 static int test_unroll_basic(void) {
@@ -136,15 +109,10 @@ static int test_unroll_bad_factor(void) {
     cml_opt_list_add(opts, OPT_UNROLL, 0, 5);
 
     int rc = cml_opt_apply(opts, prog);
-    if (rc == 0) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
+    int ok = rc != 0;
     cml_opt_list_free(opts);
     linear_program_free(prog);
-    return 1;
+    return ok;
 }
 
 static int test_upcast_basic(void) {
@@ -199,15 +167,10 @@ static int test_upcast_non_power2(void) {
     cml_opt_list_add(opts, OPT_UPCAST, 0, 3);
 
     int rc = cml_opt_apply(opts, prog);
-    if (rc == 0) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
+    int ok = rc != 0;
     cml_opt_list_free(opts);
     linear_program_free(prog);
-    return 1;
+    return ok;
 }
 
 static int test_group_basic(void) {
@@ -284,61 +247,27 @@ static int test_local_basic(void) {
     return 1;
 }
 
-static int test_padto_basic(void) {
-    int extents[]       = {50};
-    LinearProgram* prog = make_prog(1, extents, UOP_ADD);
+static int pads_to_64(int extent) {
+    LinearProgram* prog = make_prog(1, &extent, UOP_ADD);
     if (!prog)
         return 0;
 
     CMLOptList* opts = cml_opt_list_create();
     cml_opt_list_add(opts, OPT_PADTO, 0, 16);
 
-    int rc = cml_opt_apply(opts, prog);
-    if (rc != 0) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
-    if (prog->loop_axes[0] != 64) {
+    int ok = cml_opt_apply(opts, prog) == 0;
+    if (ok && prog->loop_axes[0] != 64) {
         printf("(expected 64, got %d) ", prog->loop_axes[0]);
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
+        ok = 0;
     }
-
     cml_opt_list_free(opts);
     linear_program_free(prog);
-    return 1;
+    return ok;
 }
 
-static int test_padto_already_aligned(void) {
-    int extents[]       = {64};
-    LinearProgram* prog = make_prog(1, extents, UOP_ADD);
-    if (!prog)
-        return 0;
+static int test_padto_basic(void) { return pads_to_64(50); }
 
-    CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_PADTO, 0, 16);
-
-    int rc = cml_opt_apply(opts, prog);
-    if (rc != 0) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
-    if (prog->loop_axes[0] != 64) {
-        printf("(expected 64, got %d) ", prog->loop_axes[0]);
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
-    cml_opt_list_free(opts);
-    linear_program_free(prog);
-    return 1;
-}
+static int test_padto_already_aligned(void) { return pads_to_64(64); }
 
 static int test_nolocals(void) {
     int extents[]       = {128};
@@ -434,20 +363,10 @@ static int test_unroll_then_upcast(void) {
         return 0;
     }
 
-    if (prog->loop_axes[0] != 16) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-    if (prog->loop_axes[1] != 16) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
+    int ok = prog->loop_axes[0] == 16 && prog->loop_axes[1] == 16;
     cml_opt_list_free(opts);
     linear_program_free(prog);
-    return 1;
+    return ok;
 }
 
 static int test_enumerate_basic(void) {
@@ -574,15 +493,10 @@ static int test_bad_axis(void) {
     cml_opt_list_add(opts, OPT_UNROLL, 5, 4);
 
     int rc = cml_opt_apply(opts, prog);
-    if (rc == 0) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
+    int ok = rc != 0;
     cml_opt_list_free(opts);
     linear_program_free(prog);
-    return 1;
+    return ok;
 }
 
 int main(void) {

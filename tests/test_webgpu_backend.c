@@ -11,6 +11,7 @@
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "alloc/cml_allocator.h"
+#include "test_harness.h"
 
 static void test_wgsl_generate_add(void) {
     printf("  test_wgsl_generate_add...");
@@ -146,12 +147,10 @@ static void test_webgpu_availability(void) {
  */
 static void test_wgsl_broadcast_codegen(void) {
     printf("  test_wgsl_broadcast_codegen...");
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int s23[2] = {2, 3}, s13[2] = {1, 3};
-    Tensor* a = tensor_zeros(s23, 2, &cfg);
-    Tensor* b = tensor_zeros(s13, 2, &cfg);
-    Tensor* o = tensor_zeros(s23, 2, &cfg);
+    Tensor* a = tensor_zeros(s23, 2, &cpu_f32);
+    Tensor* b = tensor_zeros(s13, 2, &cpu_f32);
+    Tensor* o = tensor_zeros(s23, 2, &cpu_f32);
     REQUIRE(a && b && o);
     Tensor* ins[2] = {a, b};
     struct IRNode node;
@@ -190,9 +189,7 @@ static int g_checked;
  * @return (Tensor*)
  */
 static Tensor* make(const int* shape, int ndim, const float* v) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_from_data(v, shape, ndim, &cfg);
+    Tensor* t = tensor_from_data(v, shape, ndim, &cpu_f32);
     REQUIRE(t && t->data);
     return t;
 }

@@ -9,15 +9,8 @@ extern long cml_st_fuse_hits;
 #define MAXD 4
 #define MAXN 64
 
-static uint64_t rng = 0x94D049BB133111EBULL;
-static uint64_t rnd(void) {
-    rng ^= rng << 13;
-    rng ^= rng >> 7;
-    rng ^= rng << 17;
-    return rng;
-}
-static int ri(int lo, int hi) { return lo + (int)(rnd() % (uint64_t)(hi - lo + 1)); }
-static float rf(void) { return (float)ri(-40, 40) * 0.25f; }
+static uint64_t rng_state = 0x94D049BB133111EBULL;
+static float rf(void) { return (float)rng_int(-40, 40) * 0.25f; }
 
 typedef struct {
     int op;
@@ -56,11 +49,11 @@ static float apply_step(const ChainStep* st, float x, int i) {
 static int test_fusion_random(void) {
     for (int t = 0; t < 400; ++t) {
         cml_reset_ir_context();
-        int nd = ri(2, MAXD);
+        int nd = rng_int(2, MAXD);
         int shp[MAXD];
         int n = 1;
         for (int i = 0; i < nd; ++i) {
-            shp[i] = ri(2, 3);
+            shp[i] = rng_int(2, 3);
             n *= shp[i];
         }
         if (n > MAXN)
@@ -70,18 +63,18 @@ static int test_fusion_random(void) {
             d[i] = rf();
 
         MovSpec s;
-        s.op = ri(0, 2);
+        s.op = rng_int(0, 2);
         if (s.op == 0) {
-            s.a0 = ri(0, nd - 1);
-            s.a1 = ri(0, nd - 1);
+            s.a0 = rng_int(0, nd - 1);
+            s.a1 = rng_int(0, nd - 1);
             if (s.a0 == s.a1)
                 s.a1 = (s.a1 + 1) % nd;
         } else if (s.op == 1) {
-            s.a0 = ri(0, nd - 1);
+            s.a0 = rng_int(0, nd - 1);
         } else {
-            s.a0    = ri(0, nd - 1);
-            s.start = ri(0, shp[s.a0] - 1);
-            s.len   = ri(1, shp[s.a0] - s.start);
+            s.a0    = rng_int(0, nd - 1);
+            s.start = rng_int(0, shp[s.a0] - 1);
+            s.len   = rng_int(1, shp[s.a0] - s.start);
         }
 
         size_t on   = 0;
@@ -94,10 +87,10 @@ static int test_fusion_random(void) {
         for (int i = 0; i < ond; ++i)
             osh[i] = mvf->shape[i];
 
-        int steps = ri(1, 3);
+        int steps = rng_int(1, 3);
         ChainStep ch[3];
         for (int k = 0; k < steps; ++k) {
-            ch[k].op = ri(0, 2);
+            ch[k].op = rng_int(0, 2);
             for (size_t i = 0; i < on; ++i)
                 ch[k].bias[i] = rf();
         }

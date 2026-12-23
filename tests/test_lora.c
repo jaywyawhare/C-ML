@@ -9,12 +9,9 @@
 #include "test_harness.h"
 
 static int test_lora_linear_forward(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     float W_data[]      = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
     int W_shape[2]      = {3, 4};
-    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cfg);
+    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cpu_f32);
     if (!base_weight)
         return 0;
 
@@ -24,17 +21,7 @@ static int test_lora_linear_forward(void) {
         return 0;
     }
 
-    if (lora->in_features != 4) {
-        cml_lora_linear_free(lora);
-        tensor_free(base_weight);
-        return 0;
-    }
-    if (lora->out_features != 3) {
-        cml_lora_linear_free(lora);
-        tensor_free(base_weight);
-        return 0;
-    }
-    if (lora->rank != 2) {
+    if (lora->in_features != 4 || lora->out_features != 3 || lora->rank != 2) {
         cml_lora_linear_free(lora);
         tensor_free(base_weight);
         return 0;
@@ -48,7 +35,7 @@ static int test_lora_linear_forward(void) {
 
     float x_data[] = {1.0f, 2.0f, 3.0f, 4.0f, 0.5f, 1.5f, 2.5f, 3.5f};
     int x_shape[2] = {2, 4};
-    Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cfg);
+    Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cpu_f32);
     if (!input) {
         cml_lora_linear_free(lora);
         tensor_free(base_weight);
@@ -95,12 +82,9 @@ static int test_lora_linear_forward(void) {
 }
 
 static int test_lora_merge_unmerge(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     float W_data[]      = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
     int W_shape[2]      = {2, 3};
-    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cfg);
+    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cpu_f32);
     if (!base_weight)
         return 0;
 
@@ -187,18 +171,15 @@ static int test_lora_merge_unmerge(void) {
 }
 
 static int test_lora_adapter(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     float W1_data[] = {1.0f, 0.0f, 0.0f, 1.0f};
     int W1_shape[2] = {2, 2};
-    Tensor* W1      = tensor_from_data(W1_data, W1_shape, 2, &cfg);
+    Tensor* W1      = tensor_from_data(W1_data, W1_shape, 2, &cpu_f32);
     if (!W1)
         return 0;
 
     float W2_data[] = {2.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f};
     int W2_shape[2] = {2, 3};
-    Tensor* W2      = tensor_from_data(W2_data, W2_shape, 2, &cfg);
+    Tensor* W2      = tensor_from_data(W2_data, W2_shape, 2, &cpu_f32);
     if (!W2) {
         tensor_free(W1);
         return 0;
@@ -217,13 +198,7 @@ static int test_lora_adapter(void) {
         return 0;
     }
 
-    if (adapter->rank != 2) {
-        cml_lora_adapter_free(adapter);
-        tensor_free(W1);
-        tensor_free(W2);
-        return 0;
-    }
-    if (adapter->num_layers != 0) {
+    if (adapter->rank != 2 || adapter->num_layers != 0) {
         cml_lora_adapter_free(adapter);
         tensor_free(W1);
         tensor_free(W2);
@@ -233,10 +208,8 @@ static int test_lora_adapter(void) {
     CMLLoRALinear* lora1 = cml_lora_linear_create(W1, 2, 2.0f);
     CMLLoRALinear* lora2 = cml_lora_linear_create(W2, 2, 2.0f);
     if (!lora1 || !lora2) {
-        if (lora1)
-            cml_lora_linear_free(lora1);
-        if (lora2)
-            cml_lora_linear_free(lora2);
+        cml_lora_linear_free(lora1);
+        cml_lora_linear_free(lora2);
         cml_lora_adapter_free(adapter);
         tensor_free(W1);
         tensor_free(W2);
@@ -309,12 +282,9 @@ static int test_lora_adapter(void) {
 }
 
 static int test_lora_zero_init_B(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     float W_data[] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f};
     int W_shape[2] = {4, 3};
-    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cfg);
+    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cpu_f32);
     if (!base_weight)
         return 0;
 
@@ -362,7 +332,7 @@ static int test_lora_zero_init_B(void) {
 
     float x_data[] = {1.0f, 1.0f, 1.0f};
     int x_shape[2] = {1, 3};
-    Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cfg);
+    Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cpu_f32);
     if (!input) {
         cml_lora_linear_free(lora);
         tensor_free(base_weight);

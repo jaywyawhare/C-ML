@@ -13,9 +13,7 @@
  * @return (Tensor*)
  */
 static Tensor* leaf(const float* v, int n) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_from_data(v, &n, 1, &c);
+    Tensor* t = tensor_from_data(v, &n, 1, &cpu_f32);
     if (t)
         t->requires_grad = true;
     return t;
@@ -209,10 +207,8 @@ static Tensor* pool_chain(Tensor* x) {
  * @return (float)
  */
 static float pool_chain_eval(const float* v, float* grad) {
-    int sh[4]      = {1, 1, POOL_N, POOL_N};
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* x        = tensor_from_data(v, sh, 4, &c);
+    int sh[4]        = {1, 1, POOL_N, POOL_N};
+    Tensor* x        = tensor_from_data(v, sh, 4, &cpu_f32);
     x->requires_grad = grad != NULL;
     Tensor* s        = pool_chain(x);
     tensor_ensure_executed(s);

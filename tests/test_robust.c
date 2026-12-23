@@ -5,11 +5,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_mad_trim_sem(void) {
     float d[] = {1, 2, 3, 4, 100};
     Tensor* D = cml_tensor_1d(d, 5);
@@ -37,7 +32,7 @@ static int test_winsorize(void) {
     Tensor* W = cml_winsorize(D, 0.1f, 0.1f);
     int ok    = W && (int)W->numel == 10;
     for (int i = 0; ok && i < 10; i++)
-        ok &= fabsf(at(W, i) - e[i]) < 1e-6f;
+        ok &= fabsf(tensor_at(W, i) - e[i]) < 1e-6f;
     tensor_free(D);
     tensor_free(W);
     return ok;

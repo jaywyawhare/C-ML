@@ -13,10 +13,8 @@ static int test_retinanet_multilevel_output(void) {
     if (!net)
         return 0;
 
-    TensorConfig tc = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int shape[4]  = {1, 3, 64, 64};
-    Tensor* input = tensor_randn(shape, 4, &tc);
+    Tensor* input = tensor_randn(shape, 4, &cpu_f32);
     int ok        = input != NULL;
 
     if (ok) {
@@ -44,10 +42,8 @@ static int test_retinanet_all_levels_deterministic(void) {
         return 0;
     module_set_training(net, false);
 
-    TensorConfig tc = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int shape[4]  = {2, 3, 128, 96};
-    Tensor* input = tensor_randn(shape, 4, &tc);
+    Tensor* input = tensor_randn(shape, 4, &cpu_f32);
     Tensor* a     = input ? module_forward(net, input) : NULL;
     Tensor* b     = input ? module_forward(net, input) : NULL;
     int rows      = 16 * 12 + 8 * 6 + 4 * 3 + 2 * 2 + 1 * 1;

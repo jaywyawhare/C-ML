@@ -2,13 +2,11 @@
 #include "test_require.h"
 #include <math.h>
 #include <stdio.h>
-
-static const TensorConfig F32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+#include "test_harness.h"
 
 /** Make a float32 leaf tensor. @param v float* @param shape int* @param ndim int @return Tensor* */
 static Tensor* leaf(float* v, int* shape, int ndim) {
-    Tensor* t = tensor_from_data(v, shape, ndim, &F32);
+    Tensor* t = tensor_from_data(v, shape, ndim, &cpu_f32);
     REQUIRE(t != NULL);
     t->requires_grad = true;
     return t;

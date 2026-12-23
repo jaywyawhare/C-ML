@@ -288,6 +288,22 @@ static void test_stats(void) {
     printf(" PASS\n");
 }
 
+/**
+ * 500 constants, then a multiply of the first by one.
+ * @param graph (struct CMLGraph*)
+ * @return (void)
+ */
+static void fill_bench_graph(struct CMLGraph* graph) {
+    memset(graph, 0, sizeof(*graph));
+    for (int i = 0; i < 500; i++)
+        graph_append(graph, make_fill_node((float)i));
+
+    struct IRNode* one = make_fill_node(1.0f);
+    graph_append(graph, one);
+    struct IRNode* mul_inputs[] = {graph->head, one};
+    graph_append(graph, make_node(UOP_MUL, mul_inputs, 2));
+}
+
 static void bench_automaton_vs_linear(void) {
     printf("  bench_automaton_vs_linear...");
 
@@ -295,20 +311,9 @@ static void bench_automaton_vs_linear(void) {
     CMLAutomaton* aut       = cml_automaton_compile(reg);
     REQUIRE(aut != NULL);
 
-    int graph_size = 500;
-
     {
         struct CMLGraph graph;
-        memset(&graph, 0, sizeof(graph));
-
-        for (int i = 0; i < graph_size; i++)
-            graph_append(&graph, make_fill_node((float)i));
-
-        struct IRNode* one = make_fill_node(1.0f);
-        graph_append(&graph, one);
-        struct IRNode* mul_inputs[] = {graph.head, one};
-        struct IRNode* mul          = make_node(UOP_MUL, mul_inputs, 2);
-        graph_append(&graph, mul);
+        fill_bench_graph(&graph);
 
         clock_t start       = clock();
         int rewrites        = cml_automaton_rewrite(aut, &graph);
@@ -321,16 +326,7 @@ static void bench_automaton_vs_linear(void) {
 
     {
         struct CMLGraph graph;
-        memset(&graph, 0, sizeof(graph));
-
-        for (int i = 0; i < graph_size; i++)
-            graph_append(&graph, make_fill_node((float)i));
-
-        struct IRNode* one = make_fill_node(1.0f);
-        graph_append(&graph, one);
-        struct IRNode* mul_inputs[] = {graph.head, one};
-        struct IRNode* mul          = make_node(UOP_MUL, mul_inputs, 2);
-        graph_append(&graph, mul);
+        fill_bench_graph(&graph);
 
         clock_t start    = clock();
         int rewrites     = cml_rewrite_apply(reg, &graph, 0);

@@ -4,17 +4,12 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_histogram(void) {
     float a[] = {0.5f, 0.5f, 1.5f, 2.5f, 2.5f, 2.9f};
     Tensor* A = cml_tensor_1d(a, 6);
     Tensor* H = cml_histogram(A, 3, 0.0f, 3.0f);
-    int ok    = H && H->shape[0] == 3 && fabsf(at(H, 0) - 2.0f) < 1e-6f &&
-             fabsf(at(H, 1) - 1.0f) < 1e-6f && fabsf(at(H, 2) - 3.0f) < 1e-6f;
+    int ok    = H && H->shape[0] == 3 && fabsf(tensor_at(H, 0) - 2.0f) < 1e-6f &&
+             fabsf(tensor_at(H, 1) - 1.0f) < 1e-6f && fabsf(tensor_at(H, 2) - 3.0f) < 1e-6f;
     tensor_free(A);
     tensor_free(H);
     return ok;
@@ -27,7 +22,7 @@ static int test_bincount(void) {
     Tensor* B      = cml_bincount(A, 5);
     int ok         = B && B->shape[0] == 5;
     for (int i = 0; ok && i < 5; i++)
-        ok &= fabsf(at(B, i) - expect[i]) < 1e-6f;
+        ok &= fabsf(tensor_at(B, i) - expect[i]) < 1e-6f;
     tensor_free(A);
     tensor_free(B);
     return ok;
@@ -54,7 +49,7 @@ static int test_interp(void) {
     Tensor* Y      = cml_interp1d(X, XP, FP);
     int ok         = Y && Y->shape[0] == 4;
     for (int i = 0; ok && i < 4; i++)
-        ok &= fabsf(at(Y, i) - expect[i]) < 1e-5f;
+        ok &= fabsf(tensor_at(Y, i) - expect[i]) < 1e-5f;
     tensor_free(X);
     tensor_free(XP);
     tensor_free(FP);

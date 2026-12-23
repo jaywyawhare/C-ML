@@ -2,16 +2,15 @@
 #include "test_require.h"
 #include <math.h>
 #include <stdio.h>
+#include "test_harness.h"
 
 static int checks = 0, failures = 0;
 
 static const float X[8] = {-3.5f, -2.5f, -0.5f, 0.0f, 0.5f, 1.5f, 2.5f, 3.5f};
 
 static Tensor* mk(const float* v, int n) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int shape[1] = {n};
-    Tensor* t    = tensor_zeros(shape, 1, &c);
+    Tensor* t    = tensor_zeros(shape, 1, &cpu_f32);
     for (int i = 0; i < n; i++)
         tensor_set_float(t, i, v[i]);
     return t;
@@ -175,11 +174,9 @@ int main(void) {
     }
 
     {
-        const int N    = 1000000;
-        TensorConfig c = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+        const int N  = 1000000;
         int shape[1] = {N};
-        Tensor* t    = tensor_zeros(shape, 1, &c);
+        Tensor* t    = tensor_zeros(shape, 1, &cpu_f32);
         for (int i = 0; i < N; i++)
             tensor_set_float(t, i, 0.1f);
         Tensor* r = uop_sum(t, NULL);

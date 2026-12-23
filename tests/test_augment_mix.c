@@ -6,12 +6,9 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static TensorConfig CFG = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static Tensor* filled(int h, int w, float v) {
     int shape[4] = {1, 1, h, w};
-    Tensor* t    = tensor_empty(shape, 4, &CFG);
+    Tensor* t    = tensor_empty(shape, 4, &cpu_f32);
     float* d     = (float*)tensor_data_ptr(t);
     for (int i = 0; i < h * w; i++)
         d[i] = v;

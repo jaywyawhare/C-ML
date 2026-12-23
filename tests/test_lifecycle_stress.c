@@ -9,9 +9,6 @@
 #include "tensor/realize.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Model churn: fresh Sequential + SGD each cycle; reset between steps.
  * @return (int)
@@ -34,13 +31,13 @@ static int test_model_churn(void) {
 
         int xs[] = {16, 4}, ys[] = {16, 2};
         for (int step = 0; step < 3; step++) {
-            Tensor* X    = tensor_randn(xs, 2, &cfg);
-            Tensor* Yt   = tensor_randn(ys, 2, &cfg);
+            Tensor* X    = tensor_randn(xs, 2, &cpu_f32);
+            Tensor* Yt   = tensor_randn(ys, 2, &cpu_f32);
             Tensor* pred = cml_nn_sequential_forward(seq, X);
             Tensor* loss = pred ? cml_nn_mse_loss(pred, Yt) : NULL;
             ok &= loss != NULL;
             if (loss) {
-                Tensor* one = tensor_ones(loss->shape, loss->ndim, &cfg);
+                Tensor* one = tensor_ones(loss->shape, loss->ndim, &cpu_f32);
                 tensor_backward(loss, one, false, false);
                 tensor_free(one);
                 optimizer_step(opt);
@@ -68,7 +65,7 @@ static int test_view_temporary_churn(void) {
 
     for (int iter = 0; iter < 200; iter++) {
         int shape[]  = {3, 4};
-        Tensor* base = tensor_from_data(expected, shape, 2, &cfg);
+        Tensor* base = tensor_from_data(expected, shape, 2, &cpu_f32);
         if (!base)
             return 0;
         Tensor* flat = tensor_reshape(base, (int[]){12}, 1);
@@ -88,7 +85,7 @@ static int test_view_temporary_churn(void) {
             tensor_free(flat);
         }
 
-        Tensor* noise = tensor_randn((int[]){8}, 1, &cfg);
+        Tensor* noise = tensor_randn((int[]){8}, 1, &cpu_f32);
         tensor_free(noise);
     }
     return ok;
@@ -102,8 +99,8 @@ static int test_reset_pressure(void) {
     int ok      = 1;
     int shape[] = {32, 32};
     for (int iter = 0; iter < 30; iter++) {
-        Tensor* a  = tensor_randn(shape, 2, &cfg);
-        Tensor* b  = tensor_randn(shape, 2, &cfg);
+        Tensor* a  = tensor_randn(shape, 2, &cpu_f32);
+        Tensor* b  = tensor_randn(shape, 2, &cpu_f32);
         Tensor* ab = a ? tensor_matmul(a, b) : NULL;
         Tensor* s  = ab ? tensor_add(ab, a) : NULL;
         Tensor* r  = s ? tensor_relu(s) : NULL;
@@ -153,8 +150,8 @@ static int test_attention_soak(void) {
     int ok      = 1;
     float first = 0.0f, last = 0.0f;
     for (int step = 0; step < 32 && ok; step++) {
-        Tensor* X      = tensor_randn(xs2, 2, &cfg);
-        Tensor* Yt     = tensor_randn(xs3, 3, &cfg);
+        Tensor* X      = tensor_randn(xs2, 2, &cpu_f32);
+        Tensor* Yt     = tensor_randn(xs3, 3, &cpu_f32);
         Tensor* q      = cml_reshape(cml_nn_module_forward((Module*)lq, X), xs3, 3);
         Tensor* k      = cml_reshape(cml_nn_module_forward((Module*)lk, X), xs3, 3);
         Tensor* v      = cml_reshape(cml_nn_module_forward((Module*)lv, X), xs3, 3);
@@ -166,7 +163,7 @@ static int test_attention_soak(void) {
         Tensor* loss   = cml_nn_mse_loss(cml_reshape(out, xs3, 3), Yt);
         ok &= loss != NULL;
         if (loss) {
-            Tensor* one = tensor_ones(loss->shape, loss->ndim, &cfg);
+            Tensor* one = tensor_ones(loss->shape, loss->ndim, &cpu_f32);
             tensor_backward(loss, one, false, false);
             tensor_free(one);
             float lv_ = (loss->data) ? ((float*)loss->data)[0] : 0.0f / 0.0f;

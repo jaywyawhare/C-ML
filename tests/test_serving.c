@@ -6,6 +6,11 @@
 #include "nn/serving.h"
 #include "test_harness.h"
 
+static CMLServingContext* default_serving(void) {
+    CMLServingConfig cfg = cml_serving_default_config();
+    return cml_serving_create(&cfg);
+}
+
 static int test_default_config(void) {
     CMLServingConfig cfg = cml_serving_default_config();
     if (cfg.max_batch_size <= 0)
@@ -24,24 +29,12 @@ static int test_default_config(void) {
 }
 
 static int test_create_free(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
-    if (ctx->batch_size != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->next_request_id < 1) {
-        cml_serving_free(ctx);
-        return 0;
-    }
+    int ok = ctx->batch_size == 0 && ctx->queue_count == 0 && ctx->next_request_id >= 1;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_create_null_config(void) {
@@ -59,8 +52,7 @@ static int test_free_null(void) {
 }
 
 static int test_set_kv_cache(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
@@ -84,35 +76,25 @@ static int test_set_kv_cache(void) {
 }
 
 static int test_submit_single(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
     int tokens[] = {1, 2, 3, 4};
     int id       = cml_serving_submit(ctx, tokens, 4, 100);
-    if (id < 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 1) {
+    if (id < 0 || ctx->queue_count != 1) {
         cml_serving_free(ctx);
         return 0;
     }
 
     CMLSequenceStatus st = cml_serving_get_status(ctx, id);
-    if (st != CML_SEQ_STATUS_QUEUED) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok               = st == CML_SEQ_STATUS_QUEUED;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_submit_multiple(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
@@ -121,19 +103,8 @@ static int test_submit_multiple(void) {
     int id2      = cml_serving_submit(ctx, tokens, 3, 50);
     int id3      = cml_serving_submit(ctx, tokens, 3, 50);
 
-    if (id1 < 0 || id2 < 0 || id3 < 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (id1 == id2 || id2 == id3) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 3) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->stats.total_requests != 3) {
+    if (id1 < 0 || id2 < 0 || id3 < 0 || id1 == id2 || id2 == id3 || ctx->queue_count != 3 ||
+        ctx->stats.total_requests != 3) {
         cml_serving_free(ctx);
         return 0;
     }
@@ -143,8 +114,7 @@ static int test_submit_multiple(void) {
 }
 
 static int test_cancel_queued(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
@@ -157,31 +127,20 @@ static int test_cancel_queued(void) {
         return 0;
     }
 
-    if (cml_serving_cancel(ctx, id2) != 0 || ctx->queue_count != 2) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (cml_serving_get_status(ctx, id2) != CML_SEQ_STATUS_ERROR) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue[ctx->queue_head]->request_id != id1 ||
+    if (cml_serving_cancel(ctx, id2) != 0 || ctx->queue_count != 2 ||
+        cml_serving_get_status(ctx, id2) != CML_SEQ_STATUS_ERROR ||
+        ctx->queue[ctx->queue_head]->request_id != id1 ||
         ctx->queue[(ctx->queue_head + 1) % ctx->queue_capacity]->request_id != id3) {
         cml_serving_free(ctx);
         return 0;
     }
-    if (cml_serving_cancel(ctx, 99999) != -1) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok = cml_serving_cancel(ctx, 99999) == -1;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_submit_invalid_args(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
@@ -201,13 +160,9 @@ static int test_submit_invalid_args(void) {
         return 0;
     }
 
-    if (ctx->queue_count != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok = ctx->queue_count == 0;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_submit_default_max_new_tokens(void) {
@@ -224,13 +179,9 @@ static int test_submit_default_max_new_tokens(void) {
         return 0;
     }
 
-    if (ctx->queue_count != 1) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok = ctx->queue_count == 1;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_step_admits_to_batch(void) {
@@ -248,31 +199,15 @@ static int test_step_admits_to_batch(void) {
         return 0;
     }
 
-    if (ctx->batch_size != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 2) {
+    if (ctx->batch_size != 0 || ctx->queue_count != 2) {
         cml_serving_free(ctx);
         return 0;
     }
 
     int active = cml_serving_step(ctx);
-    if (active != 2) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->batch_size != 2) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok     = active == 2 && ctx->batch_size == 2 && ctx->queue_count == 0;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_step_respects_batch_limit(void) {
@@ -288,17 +223,9 @@ static int test_step_respects_batch_limit(void) {
     cml_serving_submit(ctx, tokens, 1, 10);
 
     int active = cml_serving_step(ctx);
-    if (active != 2) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 1) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok     = active == 2 && ctx->queue_count == 1;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_step_null_context(void) {
@@ -336,35 +263,25 @@ static int test_status_transitions(void) {
     }
 
     cml_serving_finish_request(ctx, id);
-    st = cml_serving_get_status(ctx, id);
-    if (st != CML_SEQ_STATUS_ERROR) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    st     = cml_serving_get_status(ctx, id);
+    int ok = st == CML_SEQ_STATUS_ERROR;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_get_status_not_found(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
     CMLSequenceStatus st = cml_serving_get_status(ctx, 9999);
-    if (st != CML_SEQ_STATUS_ERROR) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok               = st == CML_SEQ_STATUS_ERROR;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_get_tokens_empty(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
@@ -374,38 +291,21 @@ static int test_get_tokens_empty(void) {
 
     int count      = -1;
     const int* gen = cml_serving_get_tokens(ctx, id, &count);
-    if (!gen) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (count != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok         = gen && count == 0;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_get_tokens_not_found(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
     int count      = -1;
     const int* gen = cml_serving_get_tokens(ctx, 9999, &count);
-    if (gen != NULL) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (count != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok         = gen == NULL && count == 0;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_finish_request(void) {
@@ -429,43 +329,26 @@ static int test_finish_request(void) {
     }
 
     int rc = cml_serving_finish_request(ctx, id);
-    if (rc != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->batch_size != 0) {
+    if (rc != 0 || ctx->batch_size != 0) {
         cml_serving_free(ctx);
         return 0;
     }
 
     CMLServingStats stats = cml_serving_get_stats(ctx);
-    if (stats.total_requests != 1) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (stats.completed_requests != 1) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok                = stats.total_requests == 1 && stats.completed_requests == 1;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_finish_request_not_found(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
     int rc = cml_serving_finish_request(ctx, 9999);
-    if (rc != -1) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok = rc == -1;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_finish_request_null_context(void) {
@@ -493,41 +376,25 @@ static int test_finish_multiple_requests(void) {
         return 0;
     }
 
-    if (cml_serving_finish_request(ctx, id2) != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->batch_size != 2) {
+    if (cml_serving_finish_request(ctx, id2) != 0 || ctx->batch_size != 2) {
         cml_serving_free(ctx);
         return 0;
     }
 
-    if (cml_serving_finish_request(ctx, id1) != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->batch_size != 1) {
+    if (cml_serving_finish_request(ctx, id1) != 0 || ctx->batch_size != 1) {
         cml_serving_free(ctx);
         return 0;
     }
 
-    if (cml_serving_finish_request(ctx, id3) != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->batch_size != 0) {
+    if (cml_serving_finish_request(ctx, id3) != 0 || ctx->batch_size != 0) {
         cml_serving_free(ctx);
         return 0;
     }
 
     CMLServingStats stats = cml_serving_get_stats(ctx);
-    if (stats.completed_requests != 3) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok                = stats.completed_requests == 3;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_queue_overflow(void) {
@@ -549,11 +416,7 @@ static int test_queue_overflow(void) {
             last_id = id;
         }
     }
-    if (submitted != 4) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 4) {
+    if (submitted != 4 || ctx->queue_count != 4) {
         cml_serving_free(ctx);
         return 0;
     }
@@ -570,21 +433,13 @@ static int test_queue_overflow(void) {
     }
 
     cml_serving_step(ctx);
-    if (ctx->batch_size != 2) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 2) {
+    if (ctx->batch_size != 2 || ctx->queue_count != 2) {
         cml_serving_free(ctx);
         return 0;
     }
 
     int new_id = cml_serving_submit(ctx, tokens, 1, 10);
-    if (new_id < 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 3) {
+    if (new_id < 0 || ctx->queue_count != 3) {
         cml_serving_free(ctx);
         return 0;
     }
@@ -596,27 +451,15 @@ static int test_queue_overflow(void) {
 }
 
 static int test_get_stats(void) {
-    CMLServingConfig cfg   = cml_serving_default_config();
-    CMLServingContext* ctx = cml_serving_create(&cfg);
+    CMLServingContext* ctx = default_serving();
     if (!ctx)
         return 0;
 
     CMLServingStats stats = cml_serving_get_stats(ctx);
-    if (stats.total_requests != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (stats.completed_requests != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (stats.active_sequences != 0) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok =
+        stats.total_requests == 0 && stats.completed_requests == 0 && stats.active_sequences == 0;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_get_stats_null(void) {
@@ -647,11 +490,7 @@ static int test_step_finish_step(void) {
     }
 
     cml_serving_step(ctx);
-    if (ctx->batch_size != 2) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 2) {
+    if (ctx->batch_size != 2 || ctx->queue_count != 2) {
         cml_serving_free(ctx);
         return 0;
     }
@@ -663,11 +502,7 @@ static int test_step_finish_step(void) {
     }
 
     cml_serving_step(ctx);
-    if (ctx->batch_size != 2) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->queue_count != 1) {
+    if (ctx->batch_size != 2 || ctx->queue_count != 1) {
         cml_serving_free(ctx);
         return 0;
     }
@@ -678,17 +513,9 @@ static int test_step_finish_step(void) {
     cml_serving_finish_request(ctx, id4);
 
     CMLServingStats stats = cml_serving_get_stats(ctx);
-    if (stats.total_requests != 4) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (stats.completed_requests != 4) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok                = stats.total_requests == 4 && stats.completed_requests == 4;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 static int test_config_clamping(void) {
@@ -700,17 +527,10 @@ static int test_config_clamping(void) {
     if (!ctx)
         return 0;
 
-    if (ctx->config.max_batch_size > CML_SERVING_MAX_BATCH) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-    if (ctx->config.max_queue_size > CML_SERVING_MAX_QUEUE) {
-        cml_serving_free(ctx);
-        return 0;
-    }
-
+    int ok = ctx->config.max_batch_size <= CML_SERVING_MAX_BATCH &&
+             ctx->config.max_queue_size <= CML_SERVING_MAX_QUEUE;
     cml_serving_free(ctx);
-    return 1;
+    return ok;
 }
 
 int main(void) {

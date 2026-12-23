@@ -4,15 +4,10 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int mat_eq(Tensor* t, const float* e, int rows, int cols) {
     int ok = t && t->shape[0] == rows && t->shape[1] == cols;
     for (int i = 0; ok && i < rows * cols; i++)
-        ok &= fabsf(at(t, i) - e[i]) < 1e-6f;
+        ok &= fabsf(tensor_at(t, i) - e[i]) < 1e-6f;
     return ok;
 }
 

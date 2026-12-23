@@ -8,8 +8,6 @@
 #include "test_harness.h"
 #include "test_require.h"
 
-static TensorConfig f32cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 static TensorConfig i32cfg = {
     .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
@@ -22,26 +20,16 @@ static const float g_val[NNZ]           = {2.0f, 1.0f, -3.0f, 4.0f, 5.0f};
 static const float g_dense[ROWS * COLS] = {0.0f, 2.0f, 0.0f,  1.0f, 0.0f, 0.0f,
                                            0.0f, 0.0f, -3.0f, 4.0f, 5.0f, 0.0f};
 
-static Tensor* i32_vec(const int32_t* xs, int n) {
-    int shape[] = {n};
-    Tensor* t   = tensor_zeros(shape, 1, &i32cfg);
+static Tensor* vec_of(const void* xs, int n, const TensorConfig* config) {
+    Tensor* t = tensor_from_data(xs, (int[]){n}, 1, config);
     REQUIRE(t != NULL);
-    memcpy(tensor_data_ptr(t), xs, sizeof(int32_t) * n);
-    return t;
-}
-
-static Tensor* f32_vec(const float* xs, int n) {
-    int shape[] = {n};
-    Tensor* t   = tensor_zeros(shape, 1, &f32cfg);
-    REQUIRE(t != NULL);
-    memcpy(tensor_data_ptr(t), xs, sizeof(float) * n);
     return t;
 }
 
 static SparseCSRData* make_csr(void) {
-    Tensor* crow     = i32_vec(g_crow, ROWS + 1);
-    Tensor* col      = i32_vec(g_col, NNZ);
-    Tensor* val      = f32_vec(g_val, NNZ);
+    Tensor* crow     = vec_of(g_crow, ROWS + 1, &i32cfg);
+    Tensor* col      = vec_of(g_col, NNZ, &i32cfg);
+    Tensor* val      = vec_of(g_val, NNZ, &cpu_f32);
     SparseCSRData* c = sparse_csr_create(crow, col, val, ROWS, COLS);
     tensor_free(crow);
     tensor_free(col);
@@ -62,7 +50,7 @@ static int test_csr_to_dense_exact(void) {
     SparseCSRData* c = make_csr();
     REQUIRE(c != NULL);
     REQUIRE(sparse_csr_nnz(c) == NNZ);
-    Tensor* d = sparse_csr_to_dense(c, &f32cfg);
+    Tensor* d = sparse_csr_to_dense(c, &cpu_f32);
     REQUIRE(d != NULL);
     int ok = d->ndim == 2 && d->shape[0] == ROWS && d->shape[1] == COLS &&
              dense_eq((float*)tensor_data_ptr(d), g_dense, ROWS * COLS);
@@ -73,13 +61,13 @@ static int test_csr_to_dense_exact(void) {
 
 static int test_dense_to_csr_roundtrip(void) {
     int shape[] = {ROWS, COLS};
-    Tensor* d   = tensor_zeros(shape, 2, &f32cfg);
+    Tensor* d   = tensor_zeros(shape, 2, &cpu_f32);
     REQUIRE(d != NULL);
     memcpy(tensor_data_ptr(d), g_dense, sizeof(g_dense));
     SparseCSRData* c = dense_to_sparse_csr(d);
     REQUIRE(c != NULL);
     REQUIRE(sparse_csr_nnz(c) == NNZ);
-    Tensor* back = sparse_csr_to_dense(c, &f32cfg);
+    Tensor* back = sparse_csr_to_dense(c, &cpu_f32);
     int ok       = dense_eq((float*)tensor_data_ptr(back), g_dense, ROWS * COLS);
     tensor_free(back);
     sparse_csr_free(c);
@@ -91,11 +79,11 @@ static int test_csr_coo_roundtrip(void) {
     SparseCSRData* c   = make_csr();
     SparseCOOData* coo = sparse_csr_to_coo(c);
     REQUIRE(coo != NULL && coo->nnz == NNZ);
-    Tensor* d         = sparse_to_dense(coo, &f32cfg);
+    Tensor* d         = sparse_to_dense(coo, &cpu_f32);
     int ok1           = dense_eq((float*)tensor_data_ptr(d), g_dense, ROWS * COLS);
     SparseCSRData* c2 = sparse_coo_to_csr(coo);
     REQUIRE(c2 != NULL);
-    Tensor* d2 = sparse_csr_to_dense(c2, &f32cfg);
+    Tensor* d2 = sparse_csr_to_dense(c2, &cpu_f32);
     int ok2    = dense_eq((float*)tensor_data_ptr(d2), g_dense, ROWS * COLS);
     tensor_free(d);
     tensor_free(d2);
@@ -131,13 +119,13 @@ static int test_csr_matmul_vs_dense(void) {
     SparseCSRData* c   = make_csr();
     int b_shape[]      = {COLS, 2};
     float bs[COLS * 2] = {1.0f, -2.0f, 0.5f, 3.0f, -1.0f, 4.0f};
-    Tensor* B          = tensor_zeros(b_shape, 2, &f32cfg);
+    Tensor* B          = tensor_zeros(b_shape, 2, &cpu_f32);
     memcpy(tensor_data_ptr(B), bs, sizeof(bs));
 
     Tensor* C = sparse_csr_matmul(c, B);
     REQUIRE(C != NULL && C->shape[0] == ROWS && C->shape[1] == 2);
 
-    Tensor* Adense = sparse_csr_to_dense(c, &f32cfg);
+    Tensor* Adense = sparse_csr_to_dense(c, &cpu_f32);
     Tensor* ref    = uop_matmul(Adense, B);
     REQUIRE(ref != NULL);
     int ok = dense_eq((float*)tensor_data_ptr(C), (float*)tensor_data_ptr(ref), ROWS * 2);
@@ -156,7 +144,7 @@ static int test_sparse_add(void) {
     SparseCSRData* b   = make_csr();
     SparseCSRData* sum = sparse_add(a, b);
     REQUIRE(sum != NULL);
-    Tensor* d = sparse_csr_to_dense(sum, &f32cfg);
+    Tensor* d = sparse_csr_to_dense(sum, &cpu_f32);
     float want[ROWS * COLS];
     for (int i = 0; i < ROWS * COLS; i++)
         want[i] = 2.0f * g_dense[i];
@@ -172,7 +160,7 @@ static int test_mul_scalar(void) {
     SparseCSRData* a = make_csr();
     SparseCSRData* s = sparse_mul_scalar(a, -0.5f);
     REQUIRE(s != NULL);
-    Tensor* d = sparse_csr_to_dense(s, &f32cfg);
+    Tensor* d = sparse_csr_to_dense(s, &cpu_f32);
     float want[ROWS * COLS];
     for (int i = 0; i < ROWS * COLS; i++)
         want[i] = -0.5f * g_dense[i];
@@ -207,9 +195,9 @@ static int test_transpose(void) {
 
 static int test_sum(void) {
     SparseCSRData* c = make_csr();
-    Tensor* total    = sparse_sum(c, -1, &f32cfg);
-    Tensor* col_sum  = sparse_sum(c, 0, &f32cfg);
-    Tensor* row_sum  = sparse_sum(c, 1, &f32cfg);
+    Tensor* total    = sparse_sum(c, -1, &cpu_f32);
+    Tensor* col_sum  = sparse_sum(c, 0, &cpu_f32);
+    Tensor* row_sum  = sparse_sum(c, 1, &cpu_f32);
     REQUIRE(total && col_sum && row_sum);
 
     float want_total = 0.0f, want_col[COLS] = {0}, want_row[ROWS] = {0};
@@ -234,7 +222,7 @@ static int test_sum(void) {
 static int test_mv(void) {
     SparseCSRData* c = make_csr();
     float vs[COLS]   = {2.0f, -1.0f, 0.5f};
-    Tensor* v        = f32_vec(vs, COLS);
+    Tensor* v        = vec_of(vs, COLS, &cpu_f32);
     Tensor* out      = sparse_mv(c, v);
     REQUIRE(out != NULL && out->shape[0] == ROWS);
     float want[ROWS] = {0};
@@ -265,7 +253,7 @@ static int test_spmm_grad_dense_fd(void) {
     float bs[COLS * 2];
     for (int i = 0; i < COLS * BN; i++)
         bs[i] = 0.3f + 0.17f * i;
-    Tensor* B = tensor_zeros(b_shape, 2, &f32cfg);
+    Tensor* B = tensor_zeros(b_shape, 2, &cpu_f32);
     memcpy(tensor_data_ptr(B), bs, sizeof(float) * COLS * BN);
     B->requires_grad = true;
 
@@ -289,20 +277,12 @@ static int test_spmm_grad_dense_fd(void) {
     const float eps = 1e-3f;
     int probes[2]   = {1, COLS * BN - 1};
     for (int pi = 0; pi < 2 && ok; pi++) {
-        int e       = probes[pi];
-        float saved = bs[e];
-        bs[e]       = saved + eps;
-        float fp    = ref_sum_spmm(bs, BN);
-        bs[e]       = saved - eps;
-        float fm    = ref_sum_spmm(bs, BN);
-        bs[e]       = saved;
-        float num   = (fp - fm) / (2.0f * eps);
-        float ana   = ((float*)tensor_data_ptr(B->grad))[e];
-        float den   = fmaxf(1.0f, fmaxf(fabsf(num), fabsf(ana)));
-        if (fabsf(num - ana) / den > 0.05f) {
-            printf("\n    FD mismatch at B[%d]: num=%.5f ana=%.5f", e, num, ana);
+        int e = probes[pi];
+        float num;
+        CENTRAL_DIFF(num, bs[e], eps, ref_sum_spmm(bs, BN));
+        float ana = ((float*)tensor_data_ptr(B->grad))[e];
+        if (!grad_close(e, num, ana, 0.05f))
             ok = 0;
-        }
     }
     tensor_free(B);
     sparse_csr_free(c);

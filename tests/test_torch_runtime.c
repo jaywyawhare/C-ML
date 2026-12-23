@@ -89,12 +89,12 @@ static void test_delegate(void) {
     printf(" PASSED\n");
 }
 
-static void test_pte_roundtrip(void) {
-    printf("  test_pte_roundtrip...");
-
-    char path[512];
-    REQUIRE(make_temp_pte_path(path, sizeof(path)) == 0);
-
+/**
+ * Sequential of one linear 4 -> 2 layer, plus a random [1, 4] input.
+ * @param sample (Tensor**) - set to the input
+ * @return (Sequential*)
+ */
+static Sequential* linear_model(Tensor** sample) {
     Sequential* model = torch_nn_sequential();
     torch_nn_sequential_add(model, (Module*)torch_nn_linear(4, 2, true));
 
@@ -102,8 +102,19 @@ static void test_pte_roundtrip(void) {
     opts                    = torch_options_dtype(opts, DTYPE_FLOAT32);
     opts                    = torch_options_device(opts, DEVICE_CPU);
 
-    int shape[]    = {1, 4};
-    Tensor* sample = torch_randn(shape, 2, &opts);
+    int shape[] = {1, 4};
+    *sample     = torch_randn(shape, 2, &opts);
+    return model;
+}
+
+static void test_pte_roundtrip(void) {
+    printf("  test_pte_roundtrip...");
+
+    char path[512];
+    REQUIRE(make_temp_pte_path(path, sizeof(path)) == 0);
+
+    Tensor* sample;
+    Sequential* model = linear_model(&sample);
 
     TorchPTEExportOptions export_opts = torch_pte_default_export_options();
     REQUIRE(torch_pte_export_module((Module*)model, sample, path, &export_opts) == 0);
@@ -138,15 +149,8 @@ static void test_pte_export_without_weights(void) {
     char path[512];
     REQUIRE(make_temp_pte_path(path, sizeof(path)) == 0);
 
-    Sequential* model = torch_nn_sequential();
-    torch_nn_sequential_add(model, (Module*)torch_nn_linear(4, 2, true));
-
-    TorchTensorOptions opts = torch_options();
-    opts                    = torch_options_dtype(opts, DTYPE_FLOAT32);
-    opts                    = torch_options_device(opts, DEVICE_CPU);
-
-    int shape[]    = {1, 4};
-    Tensor* sample = torch_randn(shape, 2, &opts);
+    Tensor* sample;
+    Sequential* model = linear_model(&sample);
 
     TorchPTEExportOptions export_opts = torch_pte_default_export_options();
     export_opts.include_weights       = false;

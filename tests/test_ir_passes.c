@@ -17,10 +17,9 @@
 #include "core/cml_flags.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
-static Tensor* mk23(const float* v) { return tensor_from_data((float*)v, (int[]){2, 3}, 2, &cfg); }
+static Tensor* mk23(const float* v) {
+    return tensor_from_data((float*)v, (int[]){2, 3}, 2, &cpu_f32);
+}
 
 static void exec_and_check(const char* name, Tensor* y, const float* want, size_t n, float tol,
                            int* ok) {
@@ -118,10 +117,8 @@ static int test_dce_roots(void) {
     kept->external_refs--;
     tensor_free(kept);
     tensor_free(y);
-    if (dead)
-        tensor_free(dead);
-    if (live)
-        tensor_free(live);
+    tensor_free(dead);
+    tensor_free(live);
     tensor_free(x);
     cml_reset_ir_context();
     return ok;
@@ -147,10 +144,8 @@ static int test_dce_removes_dead_chain(void) {
         ok &= got && fabsf(got[i] + a[i] * a[i]) < 1e-5f;
 
     tensor_free(x);
-    if (dead)
-        tensor_free(dead);
-    if (y)
-        tensor_free(y);
+    tensor_free(dead);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }
@@ -177,10 +172,8 @@ static int test_cse_interning(void) {
         ok &= fabsf(g[3] - expf(sqrtf(4.0f))) < 1e-5f;
     }
     tensor_free(x);
-    if (s1)
-        tensor_free(s1);
-    if (s2)
-        tensor_free(s2);
+    tensor_free(s1);
+    tensor_free(s2);
     cml_reset_ir_context();
     return ok;
 }
@@ -242,8 +235,7 @@ static int test_optimize_idempotent(void) {
     }
 
     tensor_free(x);
-    if (y)
-        tensor_free(y);
+    tensor_free(y);
     cml_reset_ir_context();
     return ok;
 }

@@ -11,13 +11,11 @@
 #include "ops/ir/autodiff.h"
 #include "ops/uops.h"
 #include "test_require.h"
-
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+#include "test_harness.h"
 
 static Tensor* vec(const float* xs, int n) {
     int sh[1] = {n};
-    Tensor* t = cml_zeros(sh, 1, &cfg);
+    Tensor* t = cml_zeros(sh, 1, &cpu_f32);
     memcpy(tensor_data_ptr(t), xs, sizeof(float) * (size_t)n);
     return t;
 }
@@ -155,7 +153,7 @@ static void test_vmap_square(void) {
     for (int i = 0; i < B * D; i++)
         xs[i] = 0.2f * (float)i - 1.0f;
     int sh[2] = {B, D};
-    Tensor* x = cml_zeros(sh, 2, &cfg);
+    Tensor* x = cml_zeros(sh, 2, &cpu_f32);
     memcpy(tensor_data_ptr(x), xs, sizeof(xs));
 
     Tensor* in[1]  = {x};
@@ -179,7 +177,7 @@ static void test_functional_call(void) {
     tensor_ensure_executed(w->tensor);
     memcpy(orig, tensor_data_ptr(w->tensor), wn * sizeof(float));
 
-    Tensor* wswap = cml_zeros(w->tensor->shape, w->tensor->ndim, &cfg);
+    Tensor* wswap = cml_zeros(w->tensor->shape, w->tensor->ndim, &cpu_f32);
     float* ws     = (float*)tensor_data_ptr(wswap);
     for (size_t i = 0; i < wn; i++)
         ws[i] = orig[i] + 1.0f;
@@ -189,17 +187,17 @@ static void test_functional_call(void) {
 
     float xin[2] = {1.0f, -2.0f};
     int ish[2]   = {1, 2};
-    Tensor* xt   = cml_zeros(ish, 2, &cfg);
+    Tensor* xt   = cml_zeros(ish, 2, &cpu_f32);
     memcpy(tensor_data_ptr(xt), xin, sizeof(xin));
 
     Tensor* got = cml_functional_call((Module*)lin, sd, xt);
     REQUIRE(got != NULL);
 
     Linear* ref  = nn_linear(2, 2, DTYPE_FLOAT32, DEVICE_CPU, false);
-    Tensor* wref = cml_zeros(w->tensor->shape, w->tensor->ndim, &cfg);
+    Tensor* wref = cml_zeros(w->tensor->shape, w->tensor->ndim, &cpu_f32);
     memcpy(tensor_data_ptr(wref), ws, wn * sizeof(float));
     REQUIRE(linear_set_weight(ref, wref) == 0);
-    Tensor* xt2 = cml_zeros(ish, 2, &cfg);
+    Tensor* xt2 = cml_zeros(ish, 2, &cpu_f32);
     memcpy(tensor_data_ptr(xt2), xin, sizeof(xin));
     Tensor* want = module_forward((Module*)ref, xt2);
     REQUIRE(want != NULL);

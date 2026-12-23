@@ -13,14 +13,11 @@
 #define F 2
 #define H 3
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static const int LENGTHS[B] = {4, 2, 3};
 
 static Tensor* make_input(void) {
     int sh[3] = {B, T, F};
-    Tensor* t = tensor_zeros(sh, 3, &cfg);
+    Tensor* t = tensor_zeros(sh, 3, &cpu_f32);
     float* d  = (float*)tensor_data_ptr(t);
     for (int b = 0; b < B; b++)
         for (int tt = 0; tt < T; tt++)
@@ -76,7 +73,7 @@ static int test_roundtrip(void) {
 
 static Tensor* packed_row(const float* data, int row) {
     int sh[2] = {1, F};
-    Tensor* t = tensor_zeros(sh, 2, &cfg);
+    Tensor* t = tensor_zeros(sh, 2, &cpu_f32);
     memcpy(tensor_data_ptr(t), data + (size_t)row * F, F * sizeof(float));
     return t;
 }
@@ -105,7 +102,7 @@ static int test_rnn_padding_invariance(void) {
         Tensor* href = NULL;
         for (int t = 0; t < LENGTHS[b]; t++) {
             int sh[2]  = {1, F};
-            Tensor* xr = tensor_zeros(sh, 2, &cfg);
+            Tensor* xr = tensor_zeros(sh, 2, &cpu_f32);
             memcpy(tensor_data_ptr(xr), ind + (size_t)(b * T + t) * F, F * sizeof(float));
             href = rnn_cell_forward(cell, xr, href);
         }

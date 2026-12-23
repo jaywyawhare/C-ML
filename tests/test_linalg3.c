@@ -4,11 +4,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_trace(void) {
     float a[] = {1, 2, 3, 4, 5, 6, 7, 8, 10};
     Tensor* A = cml_tensor_2d(a, 3, 3);
@@ -26,7 +21,7 @@ static int test_kron(void) {
     Tensor* K      = cml_kron(A, B);
     int ok         = K && K->shape[0] == 4 && K->shape[1] == 4;
     for (int i = 0; ok && i < 16; i++)
-        ok &= fabsf(at(K, i) - expect[i]) < 1e-5f;
+        ok &= fabsf(tensor_at(K, i) - expect[i]) < 1e-5f;
     tensor_free(A);
     tensor_free(B);
     tensor_free(K);
@@ -39,8 +34,8 @@ static int test_cross(void) {
     Tensor* A = cml_tensor_1d(a, 3);
     Tensor* B = cml_tensor_1d(b, 3);
     Tensor* C = cml_cross(A, B);
-    int ok    = C && fabsf(at(C, 0) + 3.0f) < 1e-5f && fabsf(at(C, 1) - 6.0f) < 1e-5f &&
-             fabsf(at(C, 2) + 3.0f) < 1e-5f;
+    int ok = C && fabsf(tensor_at(C, 0) + 3.0f) < 1e-5f && fabsf(tensor_at(C, 1) - 6.0f) < 1e-5f &&
+             fabsf(tensor_at(C, 2) + 3.0f) < 1e-5f;
     tensor_free(A);
     tensor_free(B);
     tensor_free(C);

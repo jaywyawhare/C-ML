@@ -34,13 +34,9 @@ static int test_vulkan_backend_create_free(void) {
         return 1;
     }
 
-    if (!backend->initialized) {
-        cml_vulkan_backend_free(backend);
-        return 0;
-    }
-
+    int ok = backend->initialized;
     cml_vulkan_backend_free(backend);
-    return 1;
+    return ok;
 }
 
 static int test_vulkan_buffer_ops(void) {

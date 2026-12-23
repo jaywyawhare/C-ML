@@ -7,15 +7,7 @@
 
 #define MAXD 4
 
-static uint64_t rng = 0xD1B54A32D192ED03ULL;
-static uint64_t rnd(void) {
-    rng ^= rng << 13;
-    rng ^= rng >> 7;
-    rng ^= rng << 17;
-    return rng;
-}
-static int ri(int lo, int hi) { return lo + (int)(rnd() % (uint64_t)(hi - lo + 1)); }
-
+static uint64_t rng_state = 0xD1B54A32D192ED03ULL;
 static int64_t flatten(const int* coord, const int* shape, int nd) {
     int64_t f = 0, stride = 1;
     for (int i = nd - 1; i >= 0; --i) {
@@ -53,7 +45,7 @@ static int check_map(Tensor* out, const float* data, const int* in_shape, int in
 
 static void fill(float* d, int n) {
     for (int i = 0; i < n; ++i)
-        d[i] = (float)(ri(-50, 50)) * 0.5f;
+        d[i] = (float)(rng_int(-50, 50)) * 0.5f;
 }
 
 typedef struct {
@@ -67,11 +59,11 @@ static void src_permute(const int* oc, int* sc, void* c) {
 static int test_permute_random(void) {
     for (int t = 0; t < 400; ++t) {
         cml_reset_ir_context();
-        int nd = ri(2, MAXD);
+        int nd = rng_int(2, MAXD);
         int shp[MAXD];
         int n = 1;
         for (int i = 0; i < nd; ++i) {
-            shp[i] = ri(1, 4);
+            shp[i] = rng_int(1, 4);
             n *= shp[i];
         }
         float d[256];
@@ -80,7 +72,7 @@ static int test_permute_random(void) {
         for (int i = 0; i < nd; ++i)
             perm[i] = i;
         for (int i = nd - 1; i > 0; --i) {
-            int j = ri(0, i), tmp = perm[i];
+            int j = rng_int(0, i), tmp = perm[i];
             perm[i] = perm[j];
             perm[j] = tmp;
         }
@@ -115,16 +107,16 @@ static void src_flip(const int* oc, int* sc, void* c) {
 static int test_flip_random(void) {
     for (int t = 0; t < 300; ++t) {
         cml_reset_ir_context();
-        int nd = ri(1, MAXD);
+        int nd = rng_int(1, MAXD);
         int shp[MAXD];
         int n = 1;
         for (int i = 0; i < nd; ++i) {
-            shp[i] = ri(1, 4);
+            shp[i] = rng_int(1, 4);
             n *= shp[i];
         }
         float d[256];
         fill(d, n);
-        int dim     = ri(0, nd - 1);
+        int dim     = rng_int(0, nd - 1);
         Tensor* x   = cml_tensor(d, shp, nd, NULL);
         Tensor* y   = cml_flip(x, dim);
         FlipCtx ctx = {dim, shp[dim]};
@@ -148,18 +140,18 @@ static void src_shrink(const int* oc, int* sc, void* c) {
 static int test_shrink_random(void) {
     for (int t = 0; t < 300; ++t) {
         cml_reset_ir_context();
-        int nd = ri(1, MAXD);
+        int nd = rng_int(1, MAXD);
         int shp[MAXD];
         int n = 1;
         for (int i = 0; i < nd; ++i) {
-            shp[i] = ri(2, 4);
+            shp[i] = rng_int(2, 4);
             n *= shp[i];
         }
         float d[256];
         fill(d, n);
-        int dim   = ri(0, nd - 1);
-        int start = ri(0, shp[dim] - 1);
-        int len   = ri(1, shp[dim] - start);
+        int dim   = rng_int(0, nd - 1);
+        int start = rng_int(0, shp[dim] - 1);
+        int len   = rng_int(1, shp[dim] - start);
         Tensor* x = cml_tensor(d, shp, nd, NULL);
         Tensor* y = tensor_narrow(x, dim, start, len);
         int osh[MAXD];
@@ -186,12 +178,12 @@ static void src_expand(const int* oc, int* sc, void* c) {
 static int test_expand_random(void) {
     for (int t = 0; t < 300; ++t) {
         cml_reset_ir_context();
-        int nd = ri(2, MAXD);
+        int nd = rng_int(2, MAXD);
         int shp[MAXD], osh[MAXD];
         int n = 1;
         for (int i = 0; i < nd; ++i) {
-            shp[i] = (ri(0, 1) == 0) ? 1 : ri(2, 4);
-            osh[i] = (shp[i] == 1) ? ri(1, 4) : shp[i];
+            shp[i] = (rng_int(0, 1) == 0) ? 1 : rng_int(2, 4);
+            osh[i] = (shp[i] == 1) ? rng_int(1, 4) : shp[i];
             n *= shp[i];
         }
         float d[256];

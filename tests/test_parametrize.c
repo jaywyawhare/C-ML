@@ -6,24 +6,14 @@
 #include "nn/parametrize.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
-static Tensor* mk(const float* data, int* shape, int ndim, bool grad) {
-    Tensor* t = tensor_zeros(shape, ndim, &cfg);
-    memcpy(tensor_data_ptr(t), data, tensor_numel(shape, ndim) * sizeof(float));
-    t->requires_grad = grad;
-    return t;
-}
-
 static int test_weight_norm_forward(void) {
     float vd[4] = {3, 4, 0, 5};
     float gd[2] = {2, 10};
     int vsh[2]  = {2, 2};
     int gsh[1]  = {2};
     cml_reset_ir_context();
-    Tensor* v = mk(vd, vsh, 2, false);
-    Tensor* g = mk(gd, gsh, 1, false);
+    Tensor* v = f32_leaf(vd, vsh, 2, false);
+    Tensor* g = f32_leaf(gd, gsh, 1, false);
     Tensor* w = cml_nn_weight_norm(v, g, 0);
     if (!w || tensor_ensure_executed(w) != 0) {
         cml_reset_ir_context();
@@ -43,8 +33,8 @@ static float wn_loss(const float* vd, const float* gd) {
     int vsh[2] = {2, 2};
     int gsh[1] = {2};
     cml_reset_ir_context();
-    Tensor* v    = mk(vd, vsh, 2, false);
-    Tensor* g    = mk(gd, gsh, 1, false);
+    Tensor* v    = f32_leaf(vd, vsh, 2, false);
+    Tensor* g    = f32_leaf(gd, gsh, 1, false);
     Tensor* w    = cml_nn_weight_norm(v, g, 0);
     Tensor* loss = cml_sum(w, -1, false);
     tensor_ensure_executed(loss);
@@ -59,8 +49,8 @@ static int test_weight_norm_grad(void) {
     int vsh[2]  = {2, 2};
     int gsh[1]  = {2};
     cml_reset_ir_context();
-    Tensor* v    = mk(vd, vsh, 2, false);
-    Tensor* g    = mk(gd, gsh, 1, true);
+    Tensor* v    = f32_leaf(vd, vsh, 2, false);
+    Tensor* g    = f32_leaf(gd, gsh, 1, true);
     Tensor* w    = cml_nn_weight_norm(v, g, 0);
     Tensor* loss = cml_sum(w, -1, false);
     tensor_backward(loss, NULL, false, false);
@@ -75,13 +65,8 @@ static int test_weight_norm_grad(void) {
 
     const float eps = 1e-3f;
     for (int i = 0; i < 2; i++) {
-        float s   = gd[i];
-        gd[i]     = s + eps;
-        float fp  = wn_loss(vd, gd);
-        gd[i]     = s - eps;
-        float fm  = wn_loss(vd, gd);
-        gd[i]     = s;
-        float num = (fp - fm) / (2 * eps);
+        float num;
+        CENTRAL_DIFF(num, gd[i], eps, wn_loss(vd, gd));
         if (fabsf(num - ana[i]) > 1e-2f * fmaxf(1.0f, fabsf(num)))
             return 0;
     }
@@ -94,8 +79,8 @@ static int test_spectral_norm_sigma(void) {
     int wsh[2]  = {3, 3};
     int ush[1]  = {3};
     cml_reset_ir_context();
-    Tensor* W = mk(wd, wsh, 2, false);
-    Tensor* u = mk(ud, ush, 1, false);
+    Tensor* W = f32_leaf(wd, wsh, 2, false);
+    Tensor* u = f32_leaf(ud, ush, 1, false);
     Tensor* w = cml_nn_spectral_norm(W, u, 30);
     if (!w || tensor_ensure_executed(w) != 0) {
         cml_reset_ir_context();
@@ -112,8 +97,8 @@ static float sn_loss(const float* wd, const float* ud) {
     int wsh[2] = {3, 3};
     int ush[1] = {3};
     cml_reset_ir_context();
-    Tensor* W    = mk(wd, wsh, 2, false);
-    Tensor* u    = mk(ud, ush, 1, false);
+    Tensor* W    = f32_leaf(wd, wsh, 2, false);
+    Tensor* u    = f32_leaf(ud, ush, 1, false);
     Tensor* w    = cml_nn_spectral_norm(W, u, 30);
     Tensor* loss = cml_sum(w, -1, false);
     tensor_ensure_executed(loss);
@@ -128,8 +113,8 @@ static int test_spectral_norm_grad(void) {
     int wsh[2]  = {3, 3};
     int ush[1]  = {3};
     cml_reset_ir_context();
-    Tensor* W    = mk(wd, wsh, 2, true);
-    Tensor* u    = mk(ud, ush, 1, false);
+    Tensor* W    = f32_leaf(wd, wsh, 2, true);
+    Tensor* u    = f32_leaf(ud, ush, 1, false);
     Tensor* w    = cml_nn_spectral_norm(W, u, 30);
     Tensor* loss = cml_sum(w, -1, false);
     tensor_backward(loss, NULL, false, false);
@@ -145,14 +130,9 @@ static int test_spectral_norm_grad(void) {
     const float eps = 1e-3f;
     int idxs[3]     = {0, 4, 1};
     for (int k = 0; k < 3; k++) {
-        int i     = idxs[k];
-        float s   = wd[i];
-        wd[i]     = s + eps;
-        float fp  = sn_loss(wd, ud);
-        wd[i]     = s - eps;
-        float fm  = sn_loss(wd, ud);
-        wd[i]     = s;
-        float num = (fp - fm) / (2 * eps);
+        int i = idxs[k];
+        float num;
+        CENTRAL_DIFF(num, wd[i], eps, sn_loss(wd, ud));
         if (fabsf(num - ana[i]) > 2e-2f * fmaxf(1.0f, fabsf(num)))
             return 0;
     }

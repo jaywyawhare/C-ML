@@ -8,12 +8,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static Tensor* make(int d0, int d1) {
-    int shape[2]     = {d0, d1};
-    TensorConfig cfg = {0};
-    return tensor_empty(shape, 2, &cfg);
-}
-
 static int test_null_graph(void) {
     CMLSpecResult* r = cml_spec_validate(NULL, CML_SPEC_TENSOR);
     if (!r)
@@ -33,24 +27,19 @@ static int test_empty_graph(void) {
 }
 
 static int test_valid_binary(void) {
-    CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make(4, 4);
-    Tensor* b      = make(4, 4);
-    Tensor* ins[2] = {a, b};
-    cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD);
 
     CMLSpecResult* r = cml_spec_validate(g, CML_SPEC_TENSOR);
     int ok           = r && r->valid;
     cml_spec_result_free(r);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_binary_wrong_arity(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make(4, 4);
+    Tensor* a      = empty_mat(4, 4);
     Tensor* ins[1] = {a};
     cml_ir_add_uop(g, UOP_ADD, ins, 1, NULL);
 
@@ -64,8 +53,8 @@ static int test_binary_wrong_arity(void) {
 
 static int test_unary_wrong_arity(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make(4, 4);
-    Tensor* b      = make(4, 4);
+    Tensor* a      = empty_mat(4, 4);
+    Tensor* b      = empty_mat(4, 4);
     Tensor* ins[2] = {a, b};
     cml_ir_add_uop(g, UOP_NEG, ins, 2, NULL);
 
@@ -80,8 +69,8 @@ static int test_unary_wrong_arity(void) {
 
 static int test_broadcast_incompatible(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make(3, 5);
-    Tensor* b      = make(4, 5);
+    Tensor* a      = empty_mat(3, 5);
+    Tensor* b      = empty_mat(4, 5);
     Tensor* ins[2] = {a, b};
     cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
 
@@ -96,8 +85,8 @@ static int test_broadcast_incompatible(void) {
 
 static int test_broadcast_valid(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make(3, 1);
-    Tensor* b      = make(1, 5);
+    Tensor* a      = empty_mat(3, 1);
+    Tensor* b      = empty_mat(1, 5);
     Tensor* ins[2] = {a, b};
     cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
 
@@ -111,35 +100,24 @@ static int test_broadcast_valid(void) {
 }
 
 static int test_kernel_level(void) {
-    CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make(4, 4);
-    Tensor* b      = make(4, 4);
-    Tensor* ins[2] = {a, b};
-    cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD);
 
     CMLSpecResult* r = cml_spec_validate(g, CML_SPEC_KERNEL);
     int ok           = r && r->valid;
     cml_spec_result_free(r);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    ab_graph_free(g, ab);
     return ok;
 }
 
 static int test_program_level(void) {
-    CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make(4, 4);
-    Tensor* b      = make(4, 4);
-    Tensor* ins[2] = {a, b};
-    cml_ir_add_uop(g, UOP_ADD, ins, 2, NULL);
+    Tensor* ab[2];
+    CMLGraph_t g = AB_GRAPH(ab, UOP_ADD);
 
     CMLSpecResult* r = cml_spec_validate(g, CML_SPEC_PROGRAM);
     int ok           = (r != NULL);
-    if (r)
-        cml_spec_result_free(r);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
+    cml_spec_result_free(r);
+    ab_graph_free(g, ab);
     return ok;
 }
 
@@ -150,7 +128,7 @@ static int test_result_free_null(void) {
 
 static int test_result_print(void) {
     CMLGraph_t g   = cml_ir_new(IR_TARGET_C);
-    Tensor* a      = make(4, 4);
+    Tensor* a      = empty_mat(4, 4);
     Tensor* ins[1] = {a};
     cml_ir_add_uop(g, UOP_ADD, ins, 1, NULL);
 

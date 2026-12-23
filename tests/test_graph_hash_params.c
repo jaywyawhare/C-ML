@@ -14,9 +14,6 @@
 #include "test_harness.h"
 #include "test_require.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 #define NELT 8
 
 typedef Tensor* (*BuildFn)(Tensor* x, float k);
@@ -91,7 +88,7 @@ static Tensor* make_x(void) {
     int sh[1] = {NELT};
     for (int i = 0; i < NELT; i++)
         d[i] = (float)i - 3.0f;
-    return tensor_from_data(d, sh, 1, &cfg);
+    return tensor_from_data(d, sh, 1, &cpu_f32);
 }
 
 /**

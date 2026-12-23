@@ -4,11 +4,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_vector_distances(void) {
     float a[] = {1, 2, 3}, b[] = {4, 5, 6};
     Tensor* A = cml_tensor_1d(a, 3);
@@ -30,7 +25,7 @@ static int test_cdist(void) {
     float e[] = {0.0f, 3.0f, 4.0f, sqrtf(2.0f), sqrtf(5.0f), sqrtf(10.0f)};
     int ok    = D && D->shape[0] == 2 && D->shape[1] == 3;
     for (int i = 0; ok && i < 6; i++)
-        ok &= fabsf(at(D, i) - e[i]) < 1e-5f;
+        ok &= fabsf(tensor_at(D, i) - e[i]) < 1e-5f;
     tensor_free(A);
     tensor_free(B);
     tensor_free(D);

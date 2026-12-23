@@ -45,12 +45,9 @@ static int test_null_prog(void) {
     CMLOptList* opts = cml_heuristic_optimize(NULL);
     if (!opts)
         return 0;
-    if (opts->num_opts != 0) {
-        cml_opt_list_free(opts);
-        return 0;
-    }
+    int ok = opts->num_opts == 0;
     cml_opt_list_free(opts);
-    return 1;
+    return ok;
 }
 
 static int test_elementwise_generates_upcast(void) {
@@ -122,16 +119,21 @@ static int test_reduce_generates_local(void) {
     return has_local;
 }
 
-static int test_matmul_generates_local(void) {
-    int extents[]       = {128, 128, 64};
-    LinearProgram* prog = make_prog(3, extents, UOP_MATMUL);
+/**
+ * LOCAL opts the heuristic picks for a 3-D op, or -1 if it picks no UNROLL.
+ * @param extents (int*)
+ * @param op (UOpType)
+ * @return (int)
+ */
+static int unrolled_local_count(int* extents, UOpType op) {
+    LinearProgram* prog = make_prog(3, extents, op);
     if (!prog)
-        return 0;
+        return -1;
 
     CMLOptList* opts = cml_heuristic_optimize(prog);
     if (!opts) {
         linear_program_free(prog);
-        return 0;
+        return -1;
     }
 
     int local_count = 0;
@@ -145,33 +147,15 @@ static int test_matmul_generates_local(void) {
 
     cml_opt_list_free(opts);
     linear_program_free(prog);
-    return local_count >= 2 && has_unroll;
+    return has_unroll ? local_count : -1;
+}
+
+static int test_matmul_generates_local(void) {
+    return unrolled_local_count((int[]){128, 128, 64}, UOP_MATMUL) >= 2;
 }
 
 static int test_conv_generates_spatial_local(void) {
-    int extents[]       = {32, 32, 64};
-    LinearProgram* prog = make_prog(3, extents, UOP_CONV2D);
-    if (!prog)
-        return 0;
-
-    CMLOptList* opts = cml_heuristic_optimize(prog);
-    if (!opts) {
-        linear_program_free(prog);
-        return 0;
-    }
-
-    int local_count = 0;
-    bool has_unroll = false;
-    for (int i = 0; i < opts->num_opts; i++) {
-        if (opts->opts[i].type == OPT_LOCAL)
-            local_count++;
-        if (opts->opts[i].type == OPT_UNROLL)
-            has_unroll = true;
-    }
-
-    cml_opt_list_free(opts);
-    linear_program_free(prog);
-    return local_count >= 1 && has_unroll;
+    return unrolled_local_count((int[]){32, 32, 64}, UOP_CONV2D) >= 1;
 }
 
 static int test_opts_are_valid(void) {

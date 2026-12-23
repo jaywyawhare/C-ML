@@ -87,78 +87,51 @@ static int test_same_kernel_same_file(void) {
     return n == 1;
 }
 
-static int test_compare_match(void) {
+static void record_kernels(const char* dir, const char* k1, const char* k2) {
+    cml_process_replay_enable(dir);
+    cml_process_replay_record("k1", k1, 8);
+    if (k2)
+        cml_process_replay_record("k2", k2, 8);
+    cml_process_replay_disable();
+}
+
+/**
+ * Compare a run of kernels k1 and k2 (NULL to omit) against reference sources.
+ * @param tag (const char*) - names the temp directories
+ * @param ref2 (const char*) - k2 in the reference run, whose k1 is "source_a"
+ * @param k1 (const char*)
+ * @param k2 (const char*)
+ * @return (int) mismatches, or -1 on failure
+ */
+static int replay_mismatches(const char* tag, const char* ref2, const char* k1, const char* k2) {
     char dir_a[768], dir_b[768];
-
-    snprintf(dir_a, sizeof(dir_a), "%s", test_tmp_path("cml_pr_cmp_a_XXXXXX"));
-    snprintf(dir_b, sizeof(dir_b), "%s", test_tmp_path("cml_pr_cmp_b_XXXXXX"));
+    snprintf(dir_a, sizeof(dir_a), "%s/cml_pr_%s_a_XXXXXX", test_tmp_dir(), tag);
+    snprintf(dir_b, sizeof(dir_b), "%s/cml_pr_%s_b_XXXXXX", test_tmp_dir(), tag);
     if (!mkdtemp(dir_a) || !mkdtemp(dir_b))
-        return 0;
+        return -1;
 
-    cml_process_replay_enable(dir_a);
-    cml_process_replay_record("k1", "source_a", 8);
-    cml_process_replay_record("k2", "source_b", 8);
-    cml_process_replay_disable();
-
-    cml_process_replay_enable(dir_b);
-    cml_process_replay_record("k1", "source_a", 8);
-    cml_process_replay_record("k2", "source_b", 8);
-    cml_process_replay_disable();
-
+    record_kernels(dir_a, "source_a", ref2);
+    record_kernels(dir_b, k1, k2);
     int result = cml_process_replay_compare(dir_b, dir_a);
 
     rmdir_recursive(dir_a);
     rmdir_recursive(dir_b);
-    return result == 0;
+    return result;
+}
+
+static int test_compare_match(void) {
+    return replay_mismatches("cmp", "source_b", "source_a", "source_b") == 0;
 }
 
 static int test_compare_mismatch(void) {
-    char dir_a[768], dir_b[768];
-
-    snprintf(dir_a, sizeof(dir_a), "%s", test_tmp_path("cml_pr_mis_a_XXXXXX"));
-    snprintf(dir_b, sizeof(dir_b), "%s", test_tmp_path("cml_pr_mis_b_XXXXXX"));
-    if (!mkdtemp(dir_a) || !mkdtemp(dir_b))
-        return 0;
-
-    cml_process_replay_enable(dir_a);
-    cml_process_replay_record("k1", "source_a", 8);
-    cml_process_replay_disable();
-
-    cml_process_replay_enable(dir_b);
-    cml_process_replay_record("k1", "source_X", 8);
-    cml_process_replay_disable();
-
-    int result = cml_process_replay_compare(dir_b, dir_a);
+    int result = replay_mismatches("mis", NULL, "source_X", NULL);
     if (result != 1)
         printf("(mismatches=%d, want exactly 1 changed kernel) ", result);
-
-    rmdir_recursive(dir_a);
-    rmdir_recursive(dir_b);
     return result == 1;
 }
 
 static int test_compare_missing_output(void) {
-    char dir_a[768], dir_b[768];
-
-    snprintf(dir_a, sizeof(dir_a), "%s", test_tmp_path("cml_pr_mso_a_XXXXXX"));
-    snprintf(dir_b, sizeof(dir_b), "%s", test_tmp_path("cml_pr_mso_b_XXXXXX"));
-    if (!mkdtemp(dir_a) || !mkdtemp(dir_b))
-        return 0;
-
-    cml_process_replay_enable(dir_a);
-    cml_process_replay_record("k1", "source_a", 8);
-    cml_process_replay_record("k2", "source_b", 8);
-    cml_process_replay_disable();
-
-    cml_process_replay_enable(dir_b);
-    cml_process_replay_record("k1", "source_a", 8);
-    cml_process_replay_disable();
-
-    int result = cml_process_replay_compare(dir_b, dir_a);
-
-    rmdir_recursive(dir_a);
-    rmdir_recursive(dir_b);
-    return result > 0;
+    return replay_mismatches("mso", "source_b", "source_a", NULL) > 0;
 }
 
 static int test_enable_disable(void) {

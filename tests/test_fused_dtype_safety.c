@@ -4,9 +4,7 @@
 
 #include "cml.h"
 #include "ops/uops.h"
-
-static TensorConfig F32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+#include "test_harness.h"
 
 #define TOL 3e-2f
 
@@ -33,7 +31,7 @@ static void free_leaves(Tensor** lb, Tensor** lbf, int n) {
 static int check(const char* name, OpBuilder op, float** vals, int** shapes, int* ndims, int n) {
     Tensor* lf[8];
     for (int i = 0; i < n; i++)
-        lf[i] = cml_tensor(vals[i], shapes[i], ndims[i], &F32);
+        lf[i] = cml_tensor(vals[i], shapes[i], ndims[i], &cpu_f32);
     Tensor* yf      = op(lf, n);
     const float* rf = (const float*)tensor_data_ptr(yf);
     size_t m        = yf->numel;
@@ -47,7 +45,7 @@ static int check(const char* name, OpBuilder op, float** vals, int** shapes, int
     Tensor* lb[8];
     Tensor* lbf[8];
     for (int i = 0; i < n; i++) {
-        lbf[i] = cml_tensor(vals[i], shapes[i], ndims[i], &F32);
+        lbf[i] = cml_tensor(vals[i], shapes[i], ndims[i], &cpu_f32);
         lb[i]  = cml_cast(lbf[i], DTYPE_BFLOAT16);
     }
     Tensor* yb = op(lb, n);

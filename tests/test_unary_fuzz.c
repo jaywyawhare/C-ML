@@ -3,18 +3,11 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_harness.h"
 
 static int checks = 0, failures = 0;
 
 static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
-static uint64_t rng_next(void) {
-    rng_state ^= rng_state << 13;
-    rng_state ^= rng_state >> 7;
-    rng_state ^= rng_state << 17;
-    return rng_state;
-}
-static int rng_int(int lo, int hi) { return lo + (int)(rng_next() % (uint64_t)(hi - lo + 1)); }
-
 typedef enum { DOM_ANY, DOM_POS, DOM_UNIT, DOM_GE1, DOM_SMALL, DOM_INT } Domain;
 
 typedef struct {
@@ -154,9 +147,7 @@ static void one_case(const UnaryOp* op, int iter) {
     for (int i = 0; i < nd; i++)
         shape[i] = rng_int(1, 4);
 
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* a = tensor_zeros(shape, nd, &c);
+    Tensor* a = tensor_zeros(shape, nd, &cpu_f32);
     if (!a) {
         failures++;
         return;

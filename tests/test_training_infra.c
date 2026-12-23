@@ -12,16 +12,13 @@
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static Optimizer* g_opt = NULL;
 static Tensor* g_w      = NULL;
 
 static int ensure_opt(void) {
     if (g_opt)
         return 1;
-    Tensor* w = tensor_ones((int[]){2, 2}, 2, &cfg);
+    Tensor* w = tensor_ones((int[]){2, 2}, 2, &cpu_f32);
     if (!w)
         return 0;
     static Parameter p;
@@ -236,7 +233,7 @@ static int test_optimizer_step_variants(void) {
     } fams[0];
     (void)fams;
 
-    Tensor* w = tensor_ones((int[]){2, 2}, 2, &cfg);
+    Tensor* w = tensor_ones((int[]){2, 2}, 2, &cpu_f32);
     static Parameter p;
     memset(&p, 0, sizeof(p));
     static char nm[] = "p";
@@ -250,7 +247,7 @@ static int test_optimizer_step_variants(void) {
     if (o) {
         for (int st = 0; st < 3; st++) {
             if (!w->grad) {
-                w->grad = tensor_zeros((int[]){2, 2}, 2, &cfg);
+                w->grad = tensor_zeros((int[]){2, 2}, 2, &cpu_f32);
             }
             if (w->grad && tensor_data_ptr(w->grad)) {
                 float* gd = (float*)tensor_data_ptr(w->grad);
@@ -307,10 +304,8 @@ int main(void) {
     TEST(training_metrics_matrix);
     TEST(optimizer_step_variants);
     TEST(container_parameter_collection);
-    if (g_w)
-        tensor_free(g_w);
-    if (g_opt)
-        optimizer_free(g_opt);
+    tensor_free(g_w);
+    optimizer_free(g_opt);
     cml_cleanup();
     return TEST_SUMMARY();
 }
@@ -338,8 +333,7 @@ static int test_container_parameter_collection(void) {
     ok &= n == 4;
     for (int i = 0; i < n; i++)
         ok &= params[i] && params[i]->tensor != NULL;
-    if (params)
-        cml_free(params);
+    cml_free(params);
 
     ModelArchitecture* arch = model_architecture_create();
     ok &= arch != NULL;

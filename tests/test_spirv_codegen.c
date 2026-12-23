@@ -133,33 +133,21 @@ static void count_nan_ops(const uint32_t* w, size_t nbytes, int* is_nan, int* mi
     }
 }
 
-#undef TEST
-#define TEST(label, cond)                                                                          \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  %-40s ", label);                                                                 \
-        if (cond) {                                                                                \
-            tests_passed++;                                                                        \
-            printf("[PASS]\n");                                                                    \
-        } else                                                                                     \
-            printf("[FAIL]\n");                                                                    \
-    } while (0)
-
 int main(void) {
     printf("Vulkan SPIR-V module validation:\n");
 
-    TEST("binary module", validate_spirv(VK_SPV_BINARY, VK_SPV_BINARY_SIZE) &&
-                              spirv_structure_ok(VK_SPV_BINARY, VK_SPV_BINARY_SIZE));
-    TEST("unary module", validate_spirv(VK_SPV_UNARY, VK_SPV_UNARY_SIZE) &&
-                             spirv_structure_ok(VK_SPV_UNARY, VK_SPV_UNARY_SIZE));
-    TEST("matmul module", validate_spirv(VK_SPV_MATMUL, VK_SPV_MATMUL_SIZE) &&
-                              spirv_structure_ok(VK_SPV_MATMUL, VK_SPV_MATMUL_SIZE));
+    CHECK("binary module", validate_spirv(VK_SPV_BINARY, VK_SPV_BINARY_SIZE) &&
+                               spirv_structure_ok(VK_SPV_BINARY, VK_SPV_BINARY_SIZE));
+    CHECK("unary module", validate_spirv(VK_SPV_UNARY, VK_SPV_UNARY_SIZE) &&
+                              spirv_structure_ok(VK_SPV_UNARY, VK_SPV_UNARY_SIZE));
+    CHECK("matmul module", validate_spirv(VK_SPV_MATMUL, VK_SPV_MATMUL_SIZE) &&
+                               spirv_structure_ok(VK_SPV_MATMUL, VK_SPV_MATMUL_SIZE));
 
     int is_nan = 0, minmax = 0;
     count_nan_ops(VK_SPV_BINARY, VK_SPV_BINARY_SIZE, &is_nan, &minmax);
-    TEST("binary max keeps NaN (OpIsNan, no FMax)", is_nan >= 2 && minmax == 0);
+    CHECK("binary max keeps NaN (OpIsNan, no FMax)", is_nan >= 2 && minmax == 0);
     count_nan_ops(VK_SPV_UNARY, VK_SPV_UNARY_SIZE, &is_nan, &minmax);
-    TEST("unary has no GLSL min/max", minmax == 0);
+    CHECK("unary has no GLSL min/max", minmax == 0);
 
     return TEST_SUMMARY();
 }

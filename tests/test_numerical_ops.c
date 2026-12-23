@@ -5,9 +5,6 @@
 #include "ops/uops.h"
 #include "test_harness.h"
 
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 #define APPROX(a, b) (fabsf((a) - (b)) < 1e-4f)
 #define APPROX_REL(a, b) (fabsf((a) - (b)) <= 1e-3f * (0.5f * (fabsf(a) + fabsf(b)) + 1e-8f))
 

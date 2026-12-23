@@ -2,6 +2,7 @@
 #include "test_require.h"
 #include <math.h>
 #include <stdio.h>
+#include "test_harness.h"
 
 static int checks = 0, failures = 0;
 
@@ -74,12 +75,10 @@ int main(void) {
     }
 
     {
-        float raw[4]   = {NAN, -2.0f, 3.0f, 1.0f};
-        int shape[1]   = {4};
-        TensorConfig c = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        Tensor* t = tensor_from_data(raw, shape, 1, &c);
-        Tensor* r = uop_relu(t);
+        float raw[4] = {NAN, -2.0f, 3.0f, 1.0f};
+        int shape[1] = {4};
+        Tensor* t    = tensor_from_data(raw, shape, 1, &cpu_f32);
+        Tensor* r    = uop_relu(t);
         checks++;
         tensor_ensure_executed(r);
         const float* g = (const float*)tensor_data_ptr(r);

@@ -388,8 +388,7 @@ static void test_dropout_layer_stays_lazy(void) {
     if (!src || !layer) {
         CHECK("dropout layer setup", 0);
         tensor_free(src);
-        if (layer)
-            module_free((Module*)layer);
+        module_free((Module*)layer);
         cml_reset_ir_context();
         return;
     }
@@ -422,10 +421,8 @@ static void test_pool2d_layers_stay_lazy(void) {
     if (!src || !max_layer || !avg_layer) {
         CHECK("pool2d layer setup", 0);
         tensor_free(src);
-        if (max_layer)
-            module_free((Module*)max_layer);
-        if (avg_layer)
-            module_free((Module*)avg_layer);
+        module_free((Module*)max_layer);
+        module_free((Module*)avg_layer);
         cml_reset_ir_context();
         return;
     }

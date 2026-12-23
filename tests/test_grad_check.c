@@ -7,9 +7,6 @@
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 #define GRAD_ATOL 1e-3f
 
 typedef Tensor* (*UnaryFn)(Tensor*);
@@ -147,99 +144,67 @@ static int test_grad_recip(void) {
     return check_numerical_self_consistent(data, 5, wrap_recip, d_recip, "recip");
 }
 
-static int test_grad_add_commutative(void) {
-    float eps   = 1e-3f;
-    float a[]   = {1.0f, 2.0f, 3.0f};
-    float b[]   = {4.0f, 5.0f, 6.0f};
-    int n       = 3;
-    int shape[] = {n};
+/**
+ * Central difference of sum(op(a, b)) along a[i], for 3-element operands.
+ * @param op (Tensor* (*)(Tensor*, Tensor*))
+ * @param a (const float*)
+ * @param b (float*)
+ * @param i (int)
+ * @return (float)
+ */
+static float binary_slope(Tensor* (*op)(Tensor*, Tensor*), const float* a, float* b, int i) {
+    float eps = 1e-3f;
+    float ap[3], am[3];
+    memcpy(ap, a, sizeof(ap));
+    memcpy(am, a, sizeof(am));
+    ap[i] += eps;
+    am[i] -= eps;
 
-    for (int i = 0; i < n; i++) {
-        float ap[3], am[3];
-        memcpy(ap, a, sizeof(a));
-        memcpy(am, a, sizeof(a));
-        ap[i] += eps;
-        am[i] -= eps;
+    int shape[] = {3};
+    Tensor* tap = tensor_from_data(ap, shape, 1, &cpu_f32);
+    Tensor* tam = tensor_from_data(am, shape, 1, &cpu_f32);
+    Tensor* tb  = tensor_from_data(b, shape, 1, &cpu_f32);
 
-        Tensor* tap = tensor_from_data(ap, shape, 1, &cpu_f32);
-        Tensor* tam = tensor_from_data(am, shape, 1, &cpu_f32);
-        Tensor* tb  = tensor_from_data(b, shape, 1, &cpu_f32);
+    Tensor* op_p = op(tap, tb);
+    Tensor* op_m = op(tam, tb);
+    tensor_ensure_executed(op_p);
+    tensor_ensure_executed(op_m);
 
-        Tensor* op = uop_add(tap, tb);
-        Tensor* om = uop_add(tam, tb);
-        tensor_ensure_executed(op);
-        tensor_ensure_executed(om);
-
-        float sp = 0.0f, sm = 0.0f;
-        float* dp = op->data;
-        float* dm = om->data;
-        for (int j = 0; j < n; j++) {
-            sp += dp[j];
-            sm += dm[j];
-        }
-
-        float grad = (sp - sm) / (2.0f * eps);
-        if (fabsf(grad - 1.0f) > GRAD_ATOL)
-            return 0;
-
-        tensor_free(tap);
-        tensor_free(tam);
-        tensor_free(tb);
-        tensor_free(op);
-        tensor_free(om);
+    float sp = 0.0f, sm = 0.0f;
+    float* dp = op_p->data;
+    float* dm = op_m->data;
+    for (int j = 0; j < 3; j++) {
+        sp += dp[j];
+        sm += dm[j];
     }
+    tensor_free(tap);
+    tensor_free(tam);
+    tensor_free(tb);
+    tensor_free(op_p);
+    tensor_free(op_m);
+    return (sp - sm) / (2.0f * eps);
+}
+
+static int test_grad_add_commutative(void) {
+    float a[] = {1.0f, 2.0f, 3.0f};
+    float b[] = {4.0f, 5.0f, 6.0f};
+    for (int i = 0; i < 3; i++)
+        if (fabsf(binary_slope(uop_add, a, b, i) - 1.0f) > GRAD_ATOL)
+            return 0;
     return 1;
 }
 
 static int test_grad_mul(void) {
-    float eps   = 1e-3f;
-    float a[]   = {1.0f, 2.0f, 3.0f};
-    float b[]   = {4.0f, 5.0f, 6.0f};
-    int n       = 3;
-    int shape[] = {n};
-
-    for (int i = 0; i < n; i++) {
-        float ap[3], am[3];
-        memcpy(ap, a, sizeof(a));
-        memcpy(am, a, sizeof(a));
-        ap[i] += eps;
-        am[i] -= eps;
-
-        Tensor* tap = tensor_from_data(ap, shape, 1, &cpu_f32);
-        Tensor* tam = tensor_from_data(am, shape, 1, &cpu_f32);
-        Tensor* tb  = tensor_from_data(b, shape, 1, &cpu_f32);
-
-        Tensor* op = uop_mul(tap, tb);
-        Tensor* om = uop_mul(tam, tb);
-        tensor_ensure_executed(op);
-        tensor_ensure_executed(om);
-
-        float sp = 0.0f, sm = 0.0f;
-        float* dp = op->data;
-        float* dm = om->data;
-        for (int j = 0; j < n; j++) {
-            sp += dp[j];
-            sm += dm[j];
-        }
-
-        float grad     = (sp - sm) / (2.0f * eps);
+    float a[] = {1.0f, 2.0f, 3.0f};
+    float b[] = {4.0f, 5.0f, 6.0f};
+    for (int i = 0; i < 3; i++) {
+        float grad     = binary_slope(uop_mul, a, b, i);
         float expected = b[i];
         float rel_err  = fabsf((grad - expected) / (expected + 1e-8f));
         if (rel_err > 0.1f && fabsf(grad - expected) > 1.0f) {
             fprintf(stderr, "  [grad_mul] i=%d: expected %.4f, got %.4f\n", i, expected, grad);
-            tensor_free(tap);
-            tensor_free(tam);
-            tensor_free(tb);
-            tensor_free(op);
-            tensor_free(om);
             return 0;
         }
-
-        tensor_free(tap);
-        tensor_free(tam);
-        tensor_free(tb);
-        tensor_free(op);
-        tensor_free(om);
     }
     return 1;
 }

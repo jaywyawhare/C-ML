@@ -9,18 +9,6 @@
 #include "alloc/cml_allocator.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 static int test_create_destroy(void) {
     CMLTLSFAllocator* alloc = cml_tlsf_create(4096);
     if (!alloc)
@@ -95,11 +83,7 @@ static int test_alloc_aligned(void) {
 
     for (int i = 0; i < 5; i++) {
         ptrs[i] = cml_tlsf_alloc_aligned(alloc, 100, alignments[i]);
-        if (!ptrs[i]) {
-            cml_tlsf_destroy(alloc);
-            return 0;
-        }
-        if (((uintptr_t)ptrs[i] % alignments[i]) != 0) {
+        if (!ptrs[i] || ((uintptr_t)ptrs[i] % alignments[i]) != 0) {
             cml_tlsf_destroy(alloc);
             return 0;
         }
@@ -125,11 +109,7 @@ static int test_alloc_size(void) {
     }
 
     size_t sz = cml_tlsf_alloc_size(alloc, ptr);
-    if (sz < 200) {
-        cml_tlsf_destroy(alloc);
-        return 0;
-    }
-    if (sz % TLSF_ALIGN != 0) {
+    if (sz < 200 || sz % TLSF_ALIGN != 0) {
         cml_tlsf_destroy(alloc);
         return 0;
     }
@@ -217,11 +197,7 @@ static int test_stats(void) {
     }
 
     cml_tlsf_stats(alloc, &used, &peak, &nalloc, &nfree);
-    if (nalloc != 2) {
-        cml_tlsf_destroy(alloc);
-        return 0;
-    }
-    if (used == 0) {
+    if (nalloc != 2 || used == 0) {
         cml_tlsf_destroy(alloc);
         return 0;
     }
@@ -259,15 +235,8 @@ static int test_peak_tracking(void) {
     size_t used_after_free, peak_after_free;
     cml_tlsf_stats(alloc, &used_after_free, &peak_after_free, &na, &nf);
 
-    if (peak_after_free < peak_after3) {
-        cml_tlsf_destroy(alloc);
-        return 0;
-    }
-    if (used_after_free >= used_after3) {
-        cml_tlsf_destroy(alloc);
-        return 0;
-    }
-    if (peak_after_free != peak_after3) {
+    if (peak_after_free < peak_after3 || used_after_free >= used_after3 ||
+        peak_after_free != peak_after3) {
         cml_tlsf_destroy(alloc);
         return 0;
     }
@@ -302,13 +271,9 @@ static int test_integrity_check(void) {
     }
 
     cml_tlsf_free(alloc, p2);
-    if (!cml_tlsf_check(alloc)) {
-        cml_tlsf_destroy(alloc);
-        return 0;
-    }
-
+    int ok = cml_tlsf_check(alloc);
     cml_tlsf_destroy(alloc);
-    return 1;
+    return ok;
 }
 
 static int test_create_with_pool(void) {
@@ -348,13 +313,9 @@ static int test_alloc_zero_returns_null(void) {
         return 0;
 
     void* ptr = cml_tlsf_alloc(alloc, 0);
-    if (ptr != NULL) {
-        cml_tlsf_destroy(alloc);
-        return 0;
-    }
-
+    int ok    = ptr == NULL;
     cml_tlsf_destroy(alloc);
-    return 1;
+    return ok;
 }
 
 static int test_free_null_safe(void) {
@@ -389,13 +350,9 @@ static int test_many_alloc_free_cycles(void) {
         }
     }
 
-    if (!cml_tlsf_check(alloc)) {
-        cml_tlsf_destroy(alloc);
-        return 0;
-    }
-
+    int ok = cml_tlsf_check(alloc);
     cml_tlsf_destroy(alloc);
-    return 1;
+    return ok;
 }
 
 /**
@@ -413,8 +370,7 @@ static int test_huge_pool_block_found(void) {
     int ok              = p != NULL && cml_tlsf_check(a);
     if (p)
         cml_tlsf_free(a, p);
-    if (a)
-        cml_tlsf_destroy(a);
+    cml_tlsf_destroy(a);
     munmap(pool, pool_size);
     return ok;
 }
@@ -423,21 +379,21 @@ int main(void) {
     printf("TLSF Allocator Tests\n\n");
 
     printf("[TLSF Core]\n");
-    RUN_TEST(test_create_destroy);
-    RUN_TEST(test_alloc_free_basic);
-    RUN_TEST(test_alloc_multiple);
-    RUN_TEST(test_alloc_aligned);
-    RUN_TEST(test_alloc_size);
-    RUN_TEST(test_realloc);
-    RUN_TEST(test_free_and_reuse);
-    RUN_TEST(test_stats);
-    RUN_TEST(test_peak_tracking);
-    RUN_TEST(test_integrity_check);
-    RUN_TEST(test_create_with_pool);
-    RUN_TEST(test_alloc_zero_returns_null);
-    RUN_TEST(test_free_null_safe);
-    RUN_TEST(test_many_alloc_free_cycles);
-    RUN_TEST(test_huge_pool_block_found);
+    TEST(create_destroy);
+    TEST(alloc_free_basic);
+    TEST(alloc_multiple);
+    TEST(alloc_aligned);
+    TEST(alloc_size);
+    TEST(realloc);
+    TEST(free_and_reuse);
+    TEST(stats);
+    TEST(peak_tracking);
+    TEST(integrity_check);
+    TEST(create_with_pool);
+    TEST(alloc_zero_returns_null);
+    TEST(free_null_safe);
+    TEST(many_alloc_free_cycles);
+    TEST(huge_pool_block_found);
 
     return TEST_SUMMARY();
 }

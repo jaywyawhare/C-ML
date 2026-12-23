@@ -3,9 +3,6 @@
 #include "cml.h"
 #include "test_harness.h"
 
-static TensorConfig cfg = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * 1-D: y = flip(x); loss = sum(y * w) => dL/dx = flip(w).
  * @return (int)
@@ -14,8 +11,8 @@ static int test_flip_grad_1d(void) {
     float xd[4]  = {1, 2, 3, 4};
     float wd[4]  = {10, 20, 30, 40};
     int shape[1] = {4};
-    Tensor* x    = tensor_from_data(xd, shape, 1, &cfg);
-    Tensor* w    = tensor_from_data(wd, shape, 1, &cfg);
+    Tensor* x    = tensor_from_data(xd, shape, 1, &cpu_f32);
+    Tensor* w    = tensor_from_data(wd, shape, 1, &cpu_f32);
     if (!x || !w)
         return 0;
     cml_set_requires_grad(x, true);
@@ -46,8 +43,8 @@ static int test_flip_grad_2d(void) {
     float xd[6]  = {1, 2, 3, 4, 5, 6};
     float wd[6]  = {1, 2, 3, 4, 5, 6};
     int shape[2] = {2, 3};
-    Tensor* x    = tensor_from_data(xd, shape, 2, &cfg);
-    Tensor* w    = tensor_from_data(wd, shape, 2, &cfg);
+    Tensor* x    = tensor_from_data(xd, shape, 2, &cpu_f32);
+    Tensor* w    = tensor_from_data(wd, shape, 2, &cpu_f32);
     if (!x || !w)
         return 0;
     cml_set_requires_grad(x, true);

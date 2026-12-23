@@ -38,21 +38,9 @@ static bool test_create_and_free(void) {
     if (!drv)
         return false;
 
-    if (drv->initialized) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (drv->fd_kfd != -1) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (drv->fd_drm != -1) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-
+    bool ok = !drv->initialized && drv->fd_kfd == -1 && drv->fd_drm == -1;
     cml_am_driver_free(drv);
-    return true;
+    return ok;
 }
 
 static bool test_free_null(void) {
@@ -74,21 +62,9 @@ static bool test_init(void) {
         return true;
     }
 
-    if (!drv->initialized) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (drv->fd_kfd < 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (drv->fd_drm < 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-
+    bool ok = drv->initialized && drv->fd_kfd >= 0 && drv->fd_drm >= 0;
     cml_am_driver_free(drv);
-    return true;
+    return ok;
 }
 
 static bool test_buffer_create_gtt(void) {
@@ -110,20 +86,10 @@ static bool test_buffer_create_gtt(void) {
         return true;
     }
 
-    if (buf->gpu_va == 0) {
-        cml_am_buffer_free(drv, buf);
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (buf->is_vram) {
-        cml_am_buffer_free(drv, buf);
-        cml_am_driver_free(drv);
-        return false;
-    }
-
+    bool ok = buf->gpu_va != 0 && !buf->is_vram;
     cml_am_buffer_free(drv, buf);
     cml_am_driver_free(drv);
-    return true;
+    return ok;
 }
 
 static bool test_buffer_create_vram(void) {
@@ -145,20 +111,10 @@ static bool test_buffer_create_vram(void) {
         return true;
     }
 
-    if (buf->gpu_va == 0) {
-        cml_am_buffer_free(drv, buf);
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (!buf->is_vram) {
-        cml_am_buffer_free(drv, buf);
-        cml_am_driver_free(drv);
-        return false;
-    }
-
+    bool ok = buf->gpu_va != 0 && buf->is_vram;
     cml_am_buffer_free(drv, buf);
     cml_am_driver_free(drv);
-    return true;
+    return ok;
 }
 
 static bool test_buffer_upload_download(void) {
@@ -359,25 +315,10 @@ static bool test_signal_create_free(void) {
         return true;
     }
 
-    if (!sig->value) {
-        cml_am_signal_free(drv, sig);
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (sig->gpu_va == 0) {
-        cml_am_signal_free(drv, sig);
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (*sig->value != 0) {
-        cml_am_signal_free(drv, sig);
-        cml_am_driver_free(drv);
-        return false;
-    }
-
+    bool ok = sig->value && sig->gpu_va != 0 && *sig->value == 0;
     cml_am_signal_free(drv, sig);
     cml_am_driver_free(drv);
-    return true;
+    return ok;
 }
 
 static bool test_signal_free_null(void) {
@@ -438,13 +379,9 @@ static bool test_multi_queue_create(void) {
         return true;
     }
 
-    if (drv->num_compute_queues < 2) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-
+    bool ok = drv->num_compute_queues >= 2;
     cml_am_driver_free(drv);
-    return true;
+    return ok;
 }
 
 static bool test_multi_queue_invalid(void) {
@@ -588,17 +525,9 @@ static bool test_scratch_alloc(void) {
         return true;
     }
 
-    if (!drv->has_scratch) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (drv->scratch.gpu_va == 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-
+    bool ok = drv->has_scratch && drv->scratch.gpu_va != 0;
     cml_am_driver_free(drv);
-    return true;
+    return ok;
 }
 
 static bool test_scratch_alloc_null(void) {
@@ -712,15 +641,7 @@ static bool test_mock_driver_init(void) {
         return false;
     }
 
-    if (!drv->initialized) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (drv->fd_kfd < 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (drv->fd_drm < 0) {
+    if (!drv->initialized || drv->fd_kfd < 0 || drv->fd_drm < 0) {
         cml_am_driver_free(drv);
         return false;
     }
@@ -754,12 +675,7 @@ static bool test_mock_buffer_lifecycle(void) {
         return false;
     }
 
-    if (buf->gpu_va == 0) {
-        cml_am_buffer_free(drv, buf);
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (buf->is_vram) {
+    if (buf->gpu_va == 0 || buf->is_vram) {
         cml_am_buffer_free(drv, buf);
         cml_am_driver_free(drv);
         return false;
@@ -778,14 +694,8 @@ static bool test_mock_buffer_lifecycle(void) {
     for (int i = 0; i < 256; i++)
         src[i] = (float)i * 2.5f;
 
-    if (cml_am_buffer_upload(drv, buf, src, size) != 0) {
-        cml_free(src);
-        cml_free(dst);
-        cml_am_buffer_free(drv, buf);
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (cml_am_buffer_download(drv, buf, dst, size) != 0) {
+    if (cml_am_buffer_upload(drv, buf, src, size) != 0 ||
+        cml_am_buffer_download(drv, buf, dst, size) != 0) {
         cml_free(src);
         cml_free(dst);
         cml_am_buffer_free(drv, buf);
@@ -955,12 +865,7 @@ static bool test_mock_signal_system(void) {
         cml_am_driver_free(drv);
         return false;
     }
-    if (!sig->value || sig->gpu_va == 0) {
-        cml_am_signal_free(drv, sig);
-        cml_am_driver_free(drv);
-        return false;
-    }
-    if (*sig->value != 0) {
+    if (!sig->value || sig->gpu_va == 0 || *sig->value != 0) {
         cml_am_signal_free(drv, sig);
         cml_am_driver_free(drv);
         return false;

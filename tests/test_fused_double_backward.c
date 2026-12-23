@@ -3,11 +3,9 @@
 #include "cml.h"
 #include "autograd/autograd.h"
 #include "ops/uops.h"
+#include "test_harness.h"
 
 #define D 4
-
-static TensorConfig CFG = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 /**
  * Whether create_graph backward through an op yields a differentiable gradient.
@@ -17,7 +15,7 @@ static TensorConfig CFG = {
 static int probe(Tensor* (*make)(Tensor*)) {
     float xd[D]      = {0.3f, -0.2f, 0.5f, 0.1f};
     int s[]          = {1, D};
-    Tensor* x        = cml_tensor(xd, s, 2, &CFG);
+    Tensor* x        = cml_tensor(xd, s, 2, &cpu_f32);
     x->requires_grad = true;
     Tensor* y        = make(x);
     if (!y) {
@@ -54,10 +52,10 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
     float w[D] = {1.0f, -0.5f, 0.25f, 0.75f};
 
     {
-        Tensor* x        = cml_tensor(xd, s, 2, &CFG);
+        Tensor* x        = cml_tensor(xd, s, 2, &cpu_f32);
         x->requires_grad = true;
         Tensor* y        = uop_softmax(x, -1);
-        Tensor* wt       = cml_tensor(w, s, 2, &CFG);
+        Tensor* wt       = cml_tensor(w, s, 2, &cpu_f32);
         Tensor* wy       = uop_mul(y, wt);
         ReduceParams rp  = {0};
         Tensor* loss     = uop_sum(wy, &rp);
@@ -92,10 +90,10 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
         for (int j = 0; j < D; j++)
             xp[j] = xd[j];
         xp[idx] += (k == 0 ? eps : -eps);
-        Tensor* x        = cml_tensor(xp, s, 2, &CFG);
+        Tensor* x        = cml_tensor(xp, s, 2, &cpu_f32);
         x->requires_grad = true;
         Tensor* y        = uop_softmax(x, -1);
-        Tensor* wt       = cml_tensor(w, s, 2, &CFG);
+        Tensor* wt       = cml_tensor(w, s, 2, &cpu_f32);
         Tensor* wy       = uop_mul(y, wt);
         ReduceParams rp  = {0};
         Tensor* loss     = uop_sum(wy, &rp);

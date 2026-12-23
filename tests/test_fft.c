@@ -1,7 +1,24 @@
 #include <stdio.h>
 #include <math.h>
+#include <string.h>
 #include "cml.h"
 #include "test_harness.h"
+
+/**
+ * Whether an inverse FFT of the forward FFT restores the signal.
+ * @param re0 (const float*)
+ * @param im0 (const float*)
+ * @param n (int) - at most 16
+ * @return (int)
+ */
+static int fft_roundtrips(const float* re0, const float* im0, int n) {
+    float re[16], im[16];
+    memcpy(re, re0, sizeof(float) * n);
+    memcpy(im, im0, sizeof(float) * n);
+    cml_fft_1d(re, im, n, 0);
+    cml_fft_1d(re, im, n, 1);
+    return arrays_close(re, re0, n, 1e-3f) && arrays_close(im, im0, n, 1e-3f);
+}
 
 int main(void) {
     cml_init();
@@ -19,39 +36,21 @@ int main(void) {
     }
 
     {
-        int n = 16;
-        float re[16], im[16], re0[16], im0[16];
-        for (int i = 0; i < n; i++) {
-            re[i]  = sinf(0.5f * i) + 0.3f * i;
-            im[i]  = cosf(0.2f * i);
-            re0[i] = re[i];
-            im0[i] = im[i];
+        float re[16], im[16];
+        for (int i = 0; i < 16; i++) {
+            re[i] = sinf(0.5f * i) + 0.3f * i;
+            im[i] = cosf(0.2f * i);
         }
-        cml_fft_1d(re, im, n, 0);
-        cml_fft_1d(re, im, n, 1);
-        int ok = 1;
-        for (int i = 0; i < n; i++)
-            if (fabsf(re[i] - re0[i]) > 1e-3f || fabsf(im[i] - im0[i]) > 1e-3f)
-                ok = 0;
-        CHECK("IFFT(FFT(x)) == x (pow2)", ok);
+        CHECK("IFFT(FFT(x)) == x (pow2)", fft_roundtrips(re, im, 16));
     }
 
     {
-        int n = 6;
-        float re[6], im[6], re0[6], im0[6];
-        for (int i = 0; i < n; i++) {
-            re[i]  = (float)(i - 2);
-            im[i]  = (float)(i % 3);
-            re0[i] = re[i];
-            im0[i] = im[i];
+        float re[6], im[6];
+        for (int i = 0; i < 6; i++) {
+            re[i] = (float)(i - 2);
+            im[i] = (float)(i % 3);
         }
-        cml_fft_1d(re, im, n, 0);
-        cml_fft_1d(re, im, n, 1);
-        int ok = 1;
-        for (int i = 0; i < n; i++)
-            if (fabsf(re[i] - re0[i]) > 1e-3f || fabsf(im[i] - im0[i]) > 1e-3f)
-                ok = 0;
-        CHECK("IFFT(FFT(x)) == x (non-pow2 DFT fallback)", ok);
+        CHECK("IFFT(FFT(x)) == x (non-pow2 DFT fallback)", fft_roundtrips(re, im, 6));
     }
 
     {

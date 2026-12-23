@@ -1,21 +1,30 @@
 #ifndef CML_TEST_HARNESS_H
 #define CML_TEST_HARNESS_H
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ops/ir/ir.h"
+#include "tensor/tensor.h"
 #ifdef _WIN32
 #include <direct.h>
 #include <process.h>
 #else
 #include <dirent.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 const char* cml_temp_dir(void);
 
-static int tests_run    = 0;
-static int tests_passed = 0;
+#define TEST_UNUSED __attribute__((unused))
+
+TEST_UNUSED static int tests_run;
+TEST_UNUSED static int tests_passed;
+
+TEST_UNUSED static const TensorConfig cpu_f32 = {
+    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 #define TEST_CASE(name)                                                                            \
     do {                                                                                           \
@@ -43,6 +52,251 @@ static int tests_passed = 0;
             printf("[FAIL]\n");                                                                    \
         }                                                                                          \
     } while (0)
+
+#define CENTRAL_DIFF(out, slot, eps, expr)                                                         \
+    do {                                                                                           \
+        const float cd_keep = (slot);                                                              \
+        (slot)              = cd_keep + (eps);                                                     \
+        const float cd_up   = (expr);                                                              \
+        (slot)              = cd_keep - (eps);                                                     \
+        const float cd_down = (expr);                                                              \
+        (slot)              = cd_keep;                                                             \
+        (out)               = (cd_up - cd_down) / (2.0f * (eps));                                  \
+    } while (0)
+
+#define MAX_GRAD_DIFF(out, buf, grad, n, eps, expr)                                                \
+    do {                                                                                           \
+        (out) = 0.0f;                                                                              \
+        for (int gd_i = 0; gd_i < (n); gd_i++) {                                                   \
+            float gd_num;                                                                          \
+            CENTRAL_DIFF(gd_num, (buf)[gd_i], eps, expr);                                          \
+            (out) = fmaxf(out, fabsf(gd_num - (grad)[gd_i]));                                      \
+        }                                                                                          \
+    } while (0)
+
+/**
+ * Element i of a float tensor, 0 when it has no data.
+ * @param t (Tensor*)
+ * @param i (int)
+ * @return (float)
+ */
+static inline float tensor_at(Tensor* t, int i) {
+    float* d = (float*)tensor_data_ptr(t);
+    return d ? d[i] : 0.0f;
+}
+
+/**
+ * Whether t holds exactly the n values of want, each within tol.
+ * @param t (Tensor*)
+ * @param want (const float*)
+ * @param n (int)
+ * @param tol (float)
+ * @return (int)
+ */
+static inline int tensor_matches(Tensor* t, const float* want, int n, float tol) {
+    int ok = t && (int)t->numel == n;
+    for (int i = 0; ok && i < n; i++)
+        ok &= fabsf(tensor_at(t, i) - want[i]) < tol;
+    return ok;
+}
+
+/**
+ * Whether no pair of elements differs by more than tol; NaN only matches NaN.
+ * @param got (const float*)
+ * @param want (const float*)
+ * @param n (int)
+ * @param tol (float)
+ * @return (int)
+ */
+static inline int arrays_close(const float* got, const float* want, int n, float tol) {
+    for (int i = 0; i < n; i++)
+        if (got[i] != want[i] && !(isnan(got[i]) && isnan(want[i])) &&
+            !(fabsf(got[i] - want[i]) <= tol))
+            return 0;
+    return 1;
+}
+
+/**
+ * Whether a finite-difference gradient agrees with the analytic one, relative to max(1, |grad|).
+ * @param i (int) - element index, for the message
+ * @param num (float)
+ * @param ana (float)
+ * @param tol (float)
+ * @return (int)
+ */
+static inline int grad_close(int i, float num, float ana, float tol) {
+    float den = fmaxf(1.0f, fmaxf(fabsf(num), fabsf(ana)));
+    if (!(fabsf(num - ana) / den > tol))
+        return 1;
+    printf("\n    MISMATCH i=%d num=%.5f ana=%.5f", i, num, ana);
+    return 0;
+}
+
+#ifndef _WIN32
+/**
+ * Run every rank of a process group, rank 0 here and the rest in forked children.
+ * @param world_size (int) - at most 16
+ * @param run_rank (int (*)(int)) - returns 0 on success
+ * @return (int) 1 if every rank succeeded
+ */
+static inline int run_ranks(int world_size, int (*run_rank)(int)) {
+    pid_t pids[16];
+    for (int r = 1; r < world_size; r++) {
+        pids[r] = fork();
+        if (pids[r] < 0) {
+            perror("fork");
+            return 0;
+        }
+        if (pids[r] == 0)
+            _exit(run_rank(r) == 0 ? 0 : 1);
+    }
+
+    int rc0 = run_rank(0);
+    if (rc0 != 0)
+        fprintf(stderr, "[rank 0] FAILED (mask=%d)\n", rc0);
+    int all_ok = rc0 == 0;
+    for (int r = 1; r < world_size; r++) {
+        int status = 0;
+        waitpid(pids[r], &status, 0);
+        if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
+            fprintf(stderr, "[rank %d] child FAILED (status=%d)\n", r, status);
+            all_ok = 0;
+        }
+    }
+    return all_ok;
+}
+#endif
+
+/**
+ * CPU float32 vector holding a copy of data.
+ * @param data (const float*)
+ * @param n (int)
+ * @return (Tensor*)
+ */
+static inline Tensor* f32_vec(const float* data, int n) {
+    return tensor_from_data(data, (int[]){n}, 1, &cpu_f32);
+}
+
+/**
+ * CPU float32 matrix holding a copy of data.
+ * @param data (const float*)
+ * @param rows (int)
+ * @param cols (int)
+ * @return (Tensor*)
+ */
+static inline Tensor* f32_mat(const float* data, int rows, int cols) {
+    return tensor_from_data(data, (int[]){rows, cols}, 2, &cpu_f32);
+}
+
+/**
+ * Zero tensor filled in place from data, with the given requires_grad.
+ * @param data (const float*)
+ * @param shape (int*)
+ * @param ndim (int)
+ * @param grad (bool)
+ * @return (Tensor*)
+ */
+static inline Tensor* f32_leaf(const float* data, int* shape, int ndim, bool grad) {
+    Tensor* t = tensor_zeros(shape, ndim, &cpu_f32);
+    memcpy(tensor_data_ptr(t), data, tensor_numel(shape, ndim) * sizeof(float));
+    t->requires_grad = grad;
+    return t;
+}
+
+/**
+ * Unfilled d0 x d1 tensor with the default dtype and device.
+ * @param d0 (int)
+ * @param d1 (int)
+ * @return (Tensor*)
+ */
+static inline Tensor* empty_mat(int d0, int d1) {
+    TensorConfig cfg = {0};
+    return tensor_empty((int[]){d0, d1}, 2, &cfg);
+}
+
+/**
+ * C-target graph applying each op to the 4x4 tensors ab; all but ADD, SUB and MUL see ab[0] only.
+ * @param ab (Tensor**) - receives the two inputs
+ * @param ops (const UOpType*)
+ * @param n (size_t)
+ * @return (CMLGraph_t)
+ */
+static inline CMLGraph_t ab_graph(Tensor** ab, const UOpType* ops, size_t n) {
+    CMLGraph_t g = cml_ir_new(IR_TARGET_C);
+    ab[0]        = empty_mat(4, 4);
+    ab[1]        = empty_mat(4, 4);
+    for (size_t i = 0; i < n; i++) {
+        bool binary = ops[i] == UOP_ADD || ops[i] == UOP_SUB || ops[i] == UOP_MUL;
+        cml_ir_add_uop(g, ops[i], ab, binary ? 2 : 1, NULL);
+    }
+    return g;
+}
+
+#define AB_GRAPH(ab, ...)                                                                          \
+    ab_graph(ab, (const UOpType[]){__VA_ARGS__},                                                   \
+             sizeof((const UOpType[]){__VA_ARGS__}) / sizeof(UOpType))
+
+/**
+ * Free an AB_GRAPH and its inputs.
+ * @param g (CMLGraph_t)
+ * @param ab (Tensor**)
+ * @return (void)
+ */
+static inline void ab_graph_free(CMLGraph_t g, Tensor** ab) {
+    cml_ir_free(g);
+    tensor_free(ab[0]);
+    tensor_free(ab[1]);
+}
+
+/**
+ * Set element i to scale * (i % period - offset).
+ * @param t (Tensor*)
+ * @param period (int)
+ * @param offset (int)
+ * @param scale (float)
+ * @return (void)
+ */
+static inline void fill_cycle(Tensor* t, int period, int offset, float scale) {
+    float* d = (float*)t->data;
+    for (size_t i = 0; i < t->numel; i++)
+        d[i] = scale * (float)((int)(i % (size_t)period) - offset);
+}
+
+/**
+ * Copy the first n gradient elements of t, zeros when it has none.
+ * @param dst (float*)
+ * @param t (Tensor*)
+ * @param n (int)
+ * @return (void)
+ */
+static inline void copy_grad(float* dst, Tensor* t, int n) {
+    const float* g = (const float*)tensor_data_ptr(t->grad);
+    for (int i = 0; i < n; i++)
+        dst[i] = g ? g[i] : 0.0f;
+}
+
+TEST_UNUSED static uint64_t rng_state;
+
+/**
+ * Next xorshift64 value; a test seeds it by defining rng_state with an initializer.
+ * @return (uint64_t)
+ */
+static inline uint64_t rng_next(void) {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+    return rng_state;
+}
+
+/**
+ * Random integer in [lo, hi].
+ * @param lo (int)
+ * @param hi (int)
+ * @return (int)
+ */
+static inline int rng_int(int lo, int hi) {
+    return lo + (int)(rng_next() % (uint64_t)(hi - lo + 1));
+}
 
 /** Storage for this process's private scratch directory path (empty until first use). */
 static inline char* test_tmp_dir_buf(void) {

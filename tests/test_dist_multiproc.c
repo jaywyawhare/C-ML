@@ -7,7 +7,7 @@
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
-#include <sys/wait.h>
+#include "test_harness.h"
 
 #define WS 4
 #define N 7
@@ -153,36 +153,7 @@ int main(void) {
     setenv("MASTER_ADDR", "127.0.0.1", 1);
     setenv("GLOO_PORT", "29731", 1);
 
-    pid_t pids[WS];
-    for (int r = 1; r < WS; r++) {
-        pid_t pid = fork();
-        if (pid < 0) {
-            perror("fork");
-            return 1;
-        }
-        if (pid == 0) {
-            int rc = run_rank(r);
-            _exit(rc == 0 ? 0 : 1);
-        }
-        pids[r] = pid;
-    }
-
-    int rc0 = run_rank(0);
-
-    int all_ok = (rc0 == 0);
-    if (rc0 != 0)
-        fprintf(stderr, "[rank 0] FAILED (mask=%d)\n", rc0);
-    for (int r = 1; r < WS; r++) {
-        int status = 0;
-        waitpid(pids[r], &status, 0);
-        int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-        if (!ok) {
-            fprintf(stderr, "[rank %d] child FAILED (status=%d)\n", r, status);
-            all_ok = 0;
-        }
-    }
-
-    if (all_ok) {
+    if (run_ranks(WS, run_rank)) {
         printf("test_dist_multiproc: PASSED (world_size=%d, all collectives over TCP)\n", WS);
         return 0;
     }

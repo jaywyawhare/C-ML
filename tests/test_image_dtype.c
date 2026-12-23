@@ -5,18 +5,6 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 static int test_channels_rgba32f(void) { return cml_image_dtype_channels(CML_IMAGE_RGBA32F) == 4; }
 
 static int test_channels_rg32f(void) { return cml_image_dtype_channels(CML_IMAGE_RG32F) == 2; }
@@ -139,8 +127,7 @@ static int test_print_no_crash(void) {
     CMLImageTensor* img = cml_image_tensor_create(t, CML_IMAGE_R32F);
     cml_image_tensor_print(img);
     cml_image_tensor_print(NULL);
-    if (img)
-        cml_image_tensor_free(img);
+    cml_image_tensor_free(img);
     tensor_free(t);
     return 1;
 }
@@ -153,25 +140,25 @@ static int test_free_null(void) {
 int main(void) {
     printf("Image Dtype Tests\n");
 
-    RUN_TEST(test_channels_rgba32f);
-    RUN_TEST(test_channels_rg32f);
-    RUN_TEST(test_channels_r32f);
-    RUN_TEST(test_bpp_rgba32f);
-    RUN_TEST(test_bpp_rgba8);
-    RUN_TEST(test_bpp_r16f);
-    RUN_TEST(test_name);
-    RUN_TEST(test_compatible_rgba);
-    RUN_TEST(test_incompatible_channels);
-    RUN_TEST(test_select_format_div4);
-    RUN_TEST(test_select_format_div2);
-    RUN_TEST(test_select_format_odd);
-    RUN_TEST(test_image_dims);
-    RUN_TEST(test_create_image_tensor);
-    RUN_TEST(test_create_incompatible);
-    RUN_TEST(test_to_regular);
-    RUN_TEST(test_memory_size);
-    RUN_TEST(test_print_no_crash);
-    RUN_TEST(test_free_null);
+    TEST(channels_rgba32f);
+    TEST(channels_rg32f);
+    TEST(channels_r32f);
+    TEST(bpp_rgba32f);
+    TEST(bpp_rgba8);
+    TEST(bpp_r16f);
+    TEST(name);
+    TEST(compatible_rgba);
+    TEST(incompatible_channels);
+    TEST(select_format_div4);
+    TEST(select_format_div2);
+    TEST(select_format_odd);
+    TEST(image_dims);
+    TEST(create_image_tensor);
+    TEST(create_incompatible);
+    TEST(to_regular);
+    TEST(memory_size);
+    TEST(print_no_crash);
+    TEST(free_null);
 
     return TEST_SUMMARY();
 }

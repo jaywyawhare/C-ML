@@ -5,18 +5,6 @@
 #include "core/error_stack.h"
 #include "test_harness.h"
 
-#define RUN_TEST(test)                                                                             \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%d] %-50s ", tests_run, #test);                                                 \
-        if (test()) {                                                                              \
-            tests_passed++;                                                                        \
-            printf("PASS\n");                                                                      \
-        } else {                                                                                   \
-            printf("FAIL\n");                                                                      \
-        }                                                                                          \
-    } while (0)
-
 static int test_parser_create_free(void) {
     CMLHEVCParser* p = cml_hevc_parser_create();
     if (!p)
@@ -252,8 +240,7 @@ static int test_final_nal_needs_end_of_stream(void) {
         printf("(first NAL wrong) ");
         ok = 0;
     }
-    if (first)
-        cml_hevc_nal_free(first);
+    cml_hevc_nal_free(first);
 
     if (ok && cml_hevc_next_nal(p) != NULL) {
         printf("(emitted trailing NAL before EOS) ");
@@ -274,8 +261,7 @@ static int test_final_nal_needs_end_of_stream(void) {
             ok = 0;
         }
     }
-    if (last)
-        cml_hevc_nal_free(last);
+    cml_hevc_nal_free(last);
 
     cml_hevc_parser_free(p);
     return ok;
@@ -300,8 +286,7 @@ static int test_final_nal_strips_trailing_zeros(void) {
     int ok              = nal != NULL && nal->type == 20 && nal->size == 3;
     if (!ok && nal)
         printf("(type %d size %zu, want 20/3) ", nal->type, nal->size);
-    if (nal)
-        cml_hevc_nal_free(nal);
+    cml_hevc_nal_free(nal);
     cml_hevc_parser_free(p);
     return ok;
 }
@@ -309,20 +294,20 @@ static int test_final_nal_strips_trailing_zeros(void) {
 int main(void) {
     printf("HEVC Parser Tests\n");
 
-    RUN_TEST(test_parser_create_free);
-    RUN_TEST(test_parser_feed);
-    RUN_TEST(test_parser_feed_null);
-    RUN_TEST(test_nal_extraction_vps);
-    RUN_TEST(test_nal_header_parsing);
-    RUN_TEST(test_three_byte_start_code);
-    RUN_TEST(test_emulation_prevention);
-    RUN_TEST(test_incremental_feed);
-    RUN_TEST(test_iframe_decode_unimplemented_fails_loudly);
-    RUN_TEST(test_non_idr_decode_returns_null);
-    RUN_TEST(test_multiple_nal_sequence);
-    RUN_TEST(test_nal_free_null);
-    RUN_TEST(test_final_nal_needs_end_of_stream);
-    RUN_TEST(test_final_nal_strips_trailing_zeros);
+    TEST(parser_create_free);
+    TEST(parser_feed);
+    TEST(parser_feed_null);
+    TEST(nal_extraction_vps);
+    TEST(nal_header_parsing);
+    TEST(three_byte_start_code);
+    TEST(emulation_prevention);
+    TEST(incremental_feed);
+    TEST(iframe_decode_unimplemented_fails_loudly);
+    TEST(non_idr_decode_returns_null);
+    TEST(multiple_nal_sequence);
+    TEST(nal_free_null);
+    TEST(final_nal_needs_end_of_stream);
+    TEST(final_nal_strips_trailing_zeros);
 
     return TEST_SUMMARY();
 }

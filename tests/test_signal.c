@@ -4,19 +4,14 @@
 #include "tensor/tensor.h"
 #include "test_harness.h"
 
-static float at(Tensor* t, int i) {
-    float* d = (float*)tensor_data_ptr(t);
-    return d ? d[i] : 0.0f;
-}
-
 static int test_rfft(void) {
     float s[] = {1, 2, 3, 4};
     Tensor* S = cml_tensor_1d(s, 4);
     Tensor* R = cml_rfft(S);
     int ok    = R && R->shape[0] == 3 && R->shape[1] == 2;
-    ok        = ok && fabsf(at(R, 0) - 10.0f) < 1e-4f && fabsf(at(R, 1)) < 1e-4f &&
-         fabsf(at(R, 2) + 2.0f) < 1e-4f && fabsf(at(R, 3) - 2.0f) < 1e-4f &&
-         fabsf(at(R, 4) + 2.0f) < 1e-4f && fabsf(at(R, 5)) < 1e-4f;
+    ok        = ok && fabsf(tensor_at(R, 0) - 10.0f) < 1e-4f && fabsf(tensor_at(R, 1)) < 1e-4f &&
+         fabsf(tensor_at(R, 2) + 2.0f) < 1e-4f && fabsf(tensor_at(R, 3) - 2.0f) < 1e-4f &&
+         fabsf(tensor_at(R, 4) + 2.0f) < 1e-4f && fabsf(tensor_at(R, 5)) < 1e-4f;
     tensor_free(S);
     tensor_free(R);
     return ok;
@@ -29,7 +24,7 @@ static int test_rfft_irfft_roundtrip(void) {
     Tensor* B = R ? cml_irfft(R, 8) : NULL;
     int ok    = B && B->shape[0] == 8;
     for (int i = 0; ok && i < 8; i++)
-        ok &= fabsf(at(B, i) - s[i]) < 1e-3f;
+        ok &= fabsf(tensor_at(B, i) - s[i]) < 1e-3f;
     tensor_free(S);
     tensor_free(R);
     tensor_free(B);
@@ -39,7 +34,7 @@ static int test_rfft_irfft_roundtrip(void) {
 static int conv_eq(Tensor* out, const float* expect, int n) {
     int ok = out && out->shape[0] == n;
     for (int i = 0; ok && i < n; i++)
-        ok &= fabsf(at(out, i) - expect[i]) < 1e-3f;
+        ok &= fabsf(tensor_at(out, i) - expect[i]) < 1e-3f;
     return ok;
 }
 

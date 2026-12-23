@@ -11,13 +11,6 @@
 
 #define EPS 1e-5f
 
-static Tensor* make_1d(const float* d, int n) {
-    int shape[1]     = {n};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return tensor_from_data(d, shape, 1, &cfg);
-}
-
 /**
  * Run one op through the executor.
  * @param name (const char*)
@@ -63,12 +56,11 @@ static bool close_to(Tensor* t, const float* want, int n) {
 static bool test_sign(void) {
     const float x[4] = {-2.5f, 0.0f, 3.0f, -0.1f};
     const float w[4] = {-1.0f, 0.0f, 1.0f, -1.0f};
-    Tensor* a        = make_1d(x, 4);
+    Tensor* a        = f32_vec(x, 4);
     Tensor* in[1]    = {a};
     Tensor* out      = run_op("torch.sign", in, 1);
     bool ok          = close_to(out, w, 4);
-    if (out)
-        tensor_free(out);
+    tensor_free(out);
     tensor_free(a);
     return ok;
 }
@@ -78,18 +70,16 @@ static bool test_floor_and_ceil(void) {
     const float wf[4] = {1.0f, -2.0f, 2.0f, -1.0f};
     const float wc[4] = {2.0f, -1.0f, 2.0f, 0.0f};
 
-    Tensor* a     = make_1d(x, 4);
+    Tensor* a     = f32_vec(x, 4);
     Tensor* in[1] = {a};
 
     Tensor* f = run_op("torch.floor", in, 1);
     bool ok   = close_to(f, wf, 4);
-    if (f)
-        tensor_free(f);
+    tensor_free(f);
 
     Tensor* c = run_op("torch.ceil", in, 1);
     ok        = ok && close_to(c, wc, 4);
-    if (c)
-        tensor_free(c);
+    tensor_free(c);
 
     tensor_free(a);
     return ok;
@@ -98,12 +88,11 @@ static bool test_floor_and_ceil(void) {
 static bool test_round(void) {
     const float x[4] = {1.4f, 1.6f, -1.4f, -1.6f};
     const float w[4] = {1.0f, 2.0f, -1.0f, -2.0f};
-    Tensor* a        = make_1d(x, 4);
+    Tensor* a        = f32_vec(x, 4);
     Tensor* in[1]    = {a};
     Tensor* out      = run_op("torch.round", in, 1);
     bool ok          = close_to(out, w, 4);
-    if (out)
-        tensor_free(out);
+    tensor_free(out);
     tensor_free(a);
     return ok;
 }
@@ -114,12 +103,11 @@ static bool test_erf(void) {
     for (int i = 0; i < 3; i++)
         w[i] = erff(x[i]);
 
-    Tensor* a     = make_1d(x, 3);
+    Tensor* a     = f32_vec(x, 3);
     Tensor* in[1] = {a};
     Tensor* out   = run_op("torch.erf", in, 1);
     bool ok       = close_to(out, w, 3);
-    if (out)
-        tensor_free(out);
+    tensor_free(out);
     tensor_free(a);
     return ok;
 }
@@ -129,13 +117,12 @@ static bool test_pow(void) {
     const float y[3] = {2.0f, 2.0f, 0.5f};
     const float w[3] = {4.0f, 9.0f, 2.0f};
 
-    Tensor* a     = make_1d(x, 3);
-    Tensor* b     = make_1d(y, 3);
+    Tensor* a     = f32_vec(x, 3);
+    Tensor* b     = f32_vec(y, 3);
     Tensor* in[2] = {a, b};
     Tensor* out   = run_op("torch.pow", in, 2);
     bool ok       = close_to(out, w, 3);
-    if (out)
-        tensor_free(out);
+    tensor_free(out);
     tensor_free(a);
     tensor_free(b);
     return ok;
@@ -147,14 +134,13 @@ static bool test_where(void) {
     const float y[4] = {-1.0f, -2.0f, -3.0f, -4.0f};
     const float w[4] = {10.0f, -2.0f, 30.0f, -4.0f};
 
-    Tensor* tc    = make_1d(c, 4);
-    Tensor* ta    = make_1d(x, 4);
-    Tensor* tb    = make_1d(y, 4);
+    Tensor* tc    = f32_vec(c, 4);
+    Tensor* ta    = f32_vec(x, 4);
+    Tensor* tb    = f32_vec(y, 4);
     Tensor* in[3] = {tc, ta, tb};
     Tensor* out   = run_op("torch.where", in, 3);
     bool ok       = close_to(out, w, 4);
-    if (out)
-        tensor_free(out);
+    tensor_free(out);
     tensor_free(tc);
     tensor_free(ta);
     tensor_free(tb);
@@ -168,12 +154,11 @@ static bool test_where(void) {
 static bool test_max_reduce(void) {
     const float x[5] = {1.0f, -4.0f, 7.5f, 2.0f, 0.0f};
     const float w[1] = {7.5f};
-    Tensor* a        = make_1d(x, 5);
+    Tensor* a        = f32_vec(x, 5);
     Tensor* in[1]    = {a};
     Tensor* out      = run_op("torch.max", in, 1);
     bool ok          = close_to(out, w, 1);
-    if (out)
-        tensor_free(out);
+    tensor_free(out);
     tensor_free(a);
     return ok;
 }
@@ -184,7 +169,7 @@ static bool test_max_reduce(void) {
  */
 static bool test_unsupported_ops_rejected(void) {
     const float x[2] = {1.0f, 2.0f};
-    Tensor* a        = make_1d(x, 2);
+    Tensor* a        = f32_vec(x, 2);
     Tensor* in[1]    = {a};
 
     const char* names[] = {"torch.reshape", "torch.permute", "torch.conv2d", "torch.gather",
@@ -220,8 +205,8 @@ static bool test_every_advertised_unary_op_dispatches(void) {
     const char* binary[] = {"torch.add", "torch.sub", "torch.mul",
                             "torch.div", "torch.pow", "torch.maximum"};
 
-    Tensor* a = make_1d(x, 3);
-    Tensor* b = make_1d(y, 3);
+    Tensor* a = f32_vec(x, 3);
+    Tensor* b = f32_vec(y, 3);
     bool ok   = true;
 
     for (size_t i = 0; i < sizeof(unary) / sizeof(unary[0]); i++) {

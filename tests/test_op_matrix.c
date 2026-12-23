@@ -7,8 +7,6 @@
 #include "ops/uops.h"
 #include "test_harness.h"
 
-static TensorConfig f32c = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 static TensorConfig i32c(void) {
     TensorConfig c = {
         .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -33,7 +31,7 @@ static void run(Tensor* t) {
 
 static Tensor* mk(int r, int c) {
     int sh[2] = {r, c};
-    Tensor* t = tensor_zeros(sh, 2, &f32c);
+    Tensor* t = tensor_zeros(sh, 2, &cpu_f32);
     if (!t)
         return NULL;
     float* d = (float*)tensor_data_ptr(t);
@@ -42,7 +40,7 @@ static Tensor* mk(int r, int c) {
     return t;
 }
 static Tensor* mk1(int n) {
-    Tensor* t = tensor_zeros((int[]){n}, 1, &f32c);
+    Tensor* t = tensor_zeros((int[]){n}, 1, &cpu_f32);
     if (!t)
         return NULL;
     float* d = (float*)tensor_data_ptr(t);
@@ -51,7 +49,7 @@ static Tensor* mk1(int n) {
     return t;
 }
 static Tensor* mk3(void) {
-    Tensor* t = tensor_zeros((int[]){2, 2, 2}, 3, &f32c);
+    Tensor* t = tensor_zeros((int[]){2, 2, 2}, 3, &cpu_f32);
     if (!t)
         return NULL;
     float* d = (float*)tensor_data_ptr(t);
@@ -59,7 +57,7 @@ static Tensor* mk3(void) {
         d[i] = 0.3f + 0.4f * (float)(i % 5);
     return t;
 }
-static Tensor* mk_empty(void) { return tensor_zeros((int[]){0}, 1, &f32c); }
+static Tensor* mk_empty(void) { return tensor_zeros((int[]){0}, 1, &cpu_f32); }
 
 typedef Tensor* (*U1)(Tensor*);
 static const struct {
@@ -271,7 +269,7 @@ static int phase_shape_ops_inner(void) {
                            .dilation    = dl,
                            .groups      = 1,
                            .bias        = false};
-        Tensor* in      = tensor_zeros((int[]){1, 1, 4, 4}, 4, &f32c);
+        Tensor* in      = tensor_zeros((int[]){1, 1, 4, 4}, 4, &cpu_f32);
         float* dd       = (float*)tensor_data_ptr(in);
         for (int i = 0; i < 16; i++)
             dd[i] = 0.3f + (float)i * 0.05f;
@@ -293,8 +291,7 @@ static int phase_shape_ops_inner(void) {
     {
         Tensor* idx = NULL;
         run(uop_topk(a, 2, 1, true, &idx));
-        if (idx)
-            tensor_free(idx);
+        tensor_free(idx);
     }
     run(uop_nonzero(a));
 

@@ -9,7 +9,7 @@
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
-#include <sys/wait.h>
+#include "test_harness.h"
 
 #define WS 4
 #define L 3
@@ -34,10 +34,8 @@ static Tensor* build(int pos0, int rows, int dim, float (*gen)(int, int)) {
     for (int i = 0; i < rows; i++)
         for (int c = 0; c < dim; c++)
             buf[i * dim + c] = gen(pos0 + i, c);
-    int shape[]      = {1, rows, dim};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_from_data(buf, shape, 3, &cfg);
+    int shape[] = {1, rows, dim};
+    Tensor* t   = tensor_from_data(buf, shape, 3, &cpu_f32);
     cml_free(buf);
     return t;
 }
@@ -176,32 +174,7 @@ int main(void) {
     setenv("MASTER_ADDR", "127.0.0.1", 1);
     setenv("GLOO_PORT", "29741", 1);
 
-    pid_t pids[WS];
-    for (int r = 1; r < WS; r++) {
-        pid_t pid = fork();
-        if (pid < 0) {
-            perror("fork");
-            return 1;
-        }
-        if (pid == 0)
-            _exit(run_rank(r) == 0 ? 0 : 1);
-        pids[r] = pid;
-    }
-
-    int rc0    = run_rank(0);
-    int all_ok = (rc0 == 0);
-    if (rc0 != 0)
-        fprintf(stderr, "[rank 0] FAILED (mask=%d)\n", rc0);
-    for (int r = 1; r < WS; r++) {
-        int status = 0;
-        waitpid(pids[r], &status, 0);
-        if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
-            fprintf(stderr, "[rank %d] child FAILED (status=%d)\n", r, status);
-            all_ok = 0;
-        }
-    }
-
-    if (all_ok) {
+    if (run_ranks(WS, run_rank)) {
         printf("test_ring_attention: PASSED (world_size=%d, prefill + decode over TCP)\n", WS);
         return 0;
     }

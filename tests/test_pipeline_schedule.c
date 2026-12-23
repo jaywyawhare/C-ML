@@ -206,10 +206,8 @@ static Tensor* make_input(int rows, int cols, float bias) {
     for (int i = 0; i < rows * cols; i++)
         d[i] = bias + 0.05f * (float)((i % 7) - 3);
 
-    int shape[2]     = {rows, cols};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_from_data(d, shape, 2, &cfg);
+    int shape[2] = {rows, cols};
+    Tensor* t    = tensor_from_data(d, shape, 2, &cpu_f32);
     free(d);
     return t;
 }
@@ -272,8 +270,7 @@ static bool run_pipeline_grads(bool interleaved, int M, float* out, int out_len)
         }
     }
 
-    if (output)
-        tensor_free(output);
+    tensor_free(output);
     tensor_free(input);
     cml_pipeline_free(p);
     module_free(&l0->base);

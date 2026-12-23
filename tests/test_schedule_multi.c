@@ -22,11 +22,9 @@ static CMLSchedule* build_schedule(void) {
         ad[i] = (float)i;
         bd[i] = (float)(i + 1);
     }
-    int shape[1]     = {8};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* a = tensor_from_data(ad, shape, 1, &cfg);
-    Tensor* b = tensor_from_data(bd, shape, 1, &cfg);
+    int shape[1] = {8};
+    Tensor* a    = tensor_from_data(ad, shape, 1, &cpu_f32);
+    Tensor* b    = tensor_from_data(bd, shape, 1, &cpu_f32);
     REQUIRE(a && b);
 
     Tensor* t = uop_add(a, b);

@@ -10,16 +10,13 @@
 #include "test_harness.h"
 
 static int test_nf4_roundtrip(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     int numel = 128;
     float data[128];
     for (int i = 0; i < numel; i++) {
         data[i] = -1.0f + 2.0f * (float)i / (float)(numel - 1);
     }
     int shape[1]     = {numel};
-    Tensor* original = tensor_from_data(data, shape, 1, &cfg);
+    Tensor* original = tensor_from_data(data, shape, 1, &cpu_f32);
     if (!original)
         return 0;
 
@@ -120,11 +117,8 @@ static int test_nf4_table_values(void) {
 }
 
 static int test_qlora_create_and_forward_shape(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     int W_shape[2]      = {4, 8};
-    Tensor* base_weight = tensor_zeros(W_shape, 2, &cfg);
+    Tensor* base_weight = tensor_zeros(W_shape, 2, &cpu_f32);
     if (!base_weight)
         return 0;
 
@@ -166,7 +160,7 @@ static int test_qlora_create_and_forward_shape(void) {
     }
 
     int x_shape[2] = {3, 8};
-    Tensor* input  = tensor_zeros(x_shape, 2, &cfg);
+    Tensor* input  = tensor_zeros(x_shape, 2, &cpu_f32);
     if (!input) {
         cml_qlora_linear_free(qlora);
         tensor_free(base_weight);
@@ -209,16 +203,13 @@ static int test_qlora_create_and_forward_shape(void) {
 }
 
 static int test_qlora_memory_savings(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     int in_features  = 256;
     int out_features = 128;
     int rank         = 8;
     int block_size   = 64;
 
     int W_shape[2]      = {out_features, in_features};
-    Tensor* base_weight = tensor_zeros(W_shape, 2, &cfg);
+    Tensor* base_weight = tensor_zeros(W_shape, 2, &cpu_f32);
     if (!base_weight)
         return 0;
 
@@ -255,12 +246,9 @@ static int test_qlora_memory_savings(void) {
 }
 
 static int test_qlora_lora_b_zero_init(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     float W_data[] = {1.0f, 0.5f, 0.0f, -0.5f, 0.0f, 1.0f, 0.5f, 0.0f, -0.5f, 0.0f, 1.0f, 0.5f};
     int W_shape[2] = {3, 4};
-    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cfg);
+    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cpu_f32);
     if (!base_weight)
         return 0;
 
@@ -302,7 +290,7 @@ static int test_qlora_lora_b_zero_init(void) {
 
     float x_data[] = {1.0f, 1.0f, 1.0f, 1.0f};
     int x_shape[2] = {1, 4};
-    Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cfg);
+    Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cpu_f32);
     if (!input) {
         cml_qlora_linear_free(qlora);
         tensor_free(base_weight);
@@ -356,12 +344,9 @@ static int test_qlora_lora_b_zero_init(void) {
 }
 
 static int test_qlora_forward_nonzero_lora(void) {
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
     float W_data[]      = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     int W_shape[2]      = {2, 4};
-    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cfg);
+    Tensor* base_weight = tensor_from_data(W_data, W_shape, 2, &cpu_f32);
     if (!base_weight)
         return 0;
 
@@ -373,7 +358,7 @@ static int test_qlora_forward_nonzero_lora(void) {
 
     float x_data[] = {1.0f, 2.0f, 3.0f, 4.0f};
     int x_shape[2] = {1, 4};
-    Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cfg);
+    Tensor* input  = tensor_from_data(x_data, x_shape, 2, &cpu_f32);
     if (!input) {
         cml_qlora_linear_free(qlora);
         tensor_free(base_weight);

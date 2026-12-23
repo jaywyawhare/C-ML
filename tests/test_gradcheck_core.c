@@ -7,21 +7,20 @@
 #define EPS 1e-3f
 #define TOL 2e-2f
 
-static const TensorConfig F32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static Tensor* leaf(const float* v, int* shape, int ndim, bool rg) {
-    Tensor* t = tensor_from_data((void*)v, shape, ndim, &F32);
+    Tensor* t = tensor_from_data((void*)v, shape, ndim, &cpu_f32);
     if (t)
         t->requires_grad = rg;
     return t;
 }
+/** Read back a tensor as the sum of its elements and free it. */
 static float sum_all(Tensor* t) {
     tensor_ensure_executed(t);
     const float* d = (const float*)t->data;
     float s        = 0;
     for (size_t i = 0; i < t->numel; i++)
         s += d[i];
+    tensor_free(t);
     return s;
 }
 
@@ -57,17 +56,8 @@ static void check_unary(const char* name, unary_fn op, float lo, float hi) {
     float* xdata   = (float*)x->data;
     int ok         = 1;
     for (int i = 0; i < 6; i++) {
-        float orig = xdata[i];
-        xdata[i]   = orig + EPS;
-        Tensor* lp = uop_sum(op(x), &(ReduceParams){NULL, 0, false});
-        float fp   = sum_all(lp);
-        tensor_free(lp);
-        xdata[i]   = orig - EPS;
-        Tensor* lm = uop_sum(op(x), &(ReduceParams){NULL, 0, false});
-        float fm   = sum_all(lm);
-        tensor_free(lm);
-        xdata[i]  = orig;
-        float num = (fp - fm) / (2 * EPS);
+        float num;
+        CENTRAL_DIFF(num, xdata[i], EPS, sum_all(uop_sum(op(x), &(ReduceParams){NULL, 0, false})));
         if (fabsf(num - g[i]) > TOL) {
             ok = 0;
             printf("    [%s i=%d] analytic=%.4f num=%.4f\n", name, i, g[i], num);
@@ -106,17 +96,9 @@ static void check_matmul(void) {
         const float* g = (const float*)x->grad->data;
         float* xdata   = (float*)x->data;
         for (int i = 0; i < 6 && ok; i++) {
-            float orig = xdata[i];
-            xdata[i]   = orig + EPS;
-            Tensor* lp = uop_sum(uop_matmul(x, w), &(ReduceParams){NULL, 0, false});
-            float fp   = sum_all(lp);
-            tensor_free(lp);
-            xdata[i]   = orig - EPS;
-            Tensor* lm = uop_sum(uop_matmul(x, w), &(ReduceParams){NULL, 0, false});
-            float fm   = sum_all(lm);
-            tensor_free(lm);
-            xdata[i]  = orig;
-            float num = (fp - fm) / (2 * EPS);
+            float num;
+            CENTRAL_DIFF(num, xdata[i], EPS,
+                         sum_all(uop_sum(uop_matmul(x, w), &(ReduceParams){NULL, 0, false})));
             if (fabsf(num - g[i]) > TOL)
                 ok = 0;
         }

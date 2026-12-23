@@ -28,6 +28,55 @@ static void check_close(const char* what, float got, float want) {
 }
 
 /**
+ * Compile the current graph to a shared library and run it; a failed step counts as a failed check.
+ * @param file (const char*) - library name in the temp directory
+ * @param ins (Tensor**)
+ * @param num_ins (int)
+ * @param shape (int*) - output shape
+ * @param ndim (int)
+ * @return (Tensor*) output, or NULL on failure
+ */
+static Tensor* aot_run(const char* file, Tensor** ins, int num_ins, int* shape, int ndim) {
+    AOTCompileOptions opts = cml_aot_default_options();
+    const char* so         = test_tmp_path(file);
+    const char* failed     = "compile";
+    CMLAOTModel* model     = NULL;
+    Tensor* out            = NULL;
+    if (cml_aot_compile(cml_ir_get_or_create_context(), so, &opts) == 0) {
+        failed = "load";
+        model  = cml_aot_load(so);
+    }
+    if (model) {
+        out = tensor_empty(shape, ndim, NULL);
+        memset(out->data, 0, out->numel * sizeof(float));
+        failed = cml_aot_execute(model, ins, num_ins, &out, 1) != 0 ? "execute" : NULL;
+        cml_aot_free(model);
+    }
+    if (!failed)
+        return out;
+    printf("  FAIL %s %s\n", failed, file);
+    tests_run++;
+    tensor_free(out);
+    return NULL;
+}
+
+/**
+ * check_close over a whole output, labelled name[i].
+ * @param name (const char*)
+ * @param got (const Tensor*)
+ * @param want (const float*)
+ * @param n (int)
+ * @return (void)
+ */
+static void check_all_close(const char* name, const Tensor* got, const float* want, int n) {
+    for (int i = 0; i < n; i++) {
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "%s[%d]", name, i);
+        check_close(lbl, ((const float*)got->data)[i], want[i]);
+    }
+}
+
+/**
  * out = relu(x @ W), x:[M,K], W:[K,N] -> out:[M,N]  (two graph inputs)
  * @return (void)
  */
@@ -40,47 +89,10 @@ static void test_matmul_relu(void) {
     float wdata[6] = {1, -1, 0, 2, -1, 1};
     int xs[2] = {M, K}, ws[2] = {K, N};
 
-    Tensor* x   = tensor_from_data(xdata, xs, 2, NULL);
-    Tensor* w   = tensor_from_data(wdata, ws, 2, NULL);
-    Tensor* mm  = uop_matmul(x, w);
-    Tensor* out = uop_relu(mm);
-    (void)out;
-
-    CMLGraph_t ir          = cml_ir_get_or_create_context();
-    AOTCompileOptions opts = cml_aot_default_options();
-    opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = test_tmp_path("cml_aot_test_mm.so");
-    if (cml_aot_compile(ir, so, &opts) != 0) {
-        printf("  FAIL compile\n");
-        tests_run++;
-        tensor_free(x);
-        tensor_free(w);
-        return;
-    }
-
-    CMLAOTModel* model = cml_aot_load(so);
-    if (!model) {
-        printf("  FAIL load\n");
-        tests_run++;
-        tensor_free(x);
-        tensor_free(w);
-        return;
-    }
-
-    float outbuf[4] = {0};
-    int os[2]       = {M, N};
-    Tensor* ot      = tensor_from_data(outbuf, os, 2, NULL);
-    Tensor* ins[2]  = {x, w};
-    Tensor* outs[1] = {ot};
-    if (cml_aot_execute(model, ins, 2, outs, 1) != 0) {
-        printf("  FAIL execute\n");
-        tests_run++;
-        cml_aot_free(model);
-        tensor_free(ot);
-        tensor_free(x);
-        tensor_free(w);
-        return;
-    }
+    Tensor* x  = tensor_from_data(xdata, xs, 2, NULL);
+    Tensor* w  = tensor_from_data(wdata, ws, 2, NULL);
+    Tensor* mm = uop_matmul(x, w);
+    uop_relu(mm);
 
     float expected[4];
     for (int m = 0; m < M; m++)
@@ -90,13 +102,9 @@ static void test_matmul_relu(void) {
                 acc += xdata[m * K + k] * wdata[k * N + nn];
             expected[m * N + nn] = acc > 0 ? acc : 0;
         }
-    const float* got = (const float*)ot->data;
-    for (int i = 0; i < M * N; i++) {
-        char lbl[32];
-        snprintf(lbl, sizeof(lbl), "mm_relu[%d]", i);
-        check_close(lbl, got[i], expected[i]);
-    }
-    cml_aot_free(model);
+    Tensor* ot = aot_run("cml_aot_test_mm.so", (Tensor*[]){x, w}, 2, (int[]){M, N}, 2);
+    if (ot)
+        check_all_close("mm_relu", ot, expected, M * N);
     tensor_free(ot);
     tensor_free(x);
     tensor_free(w);
@@ -121,52 +129,14 @@ static void test_elementwise_chain(void) {
     Tensor* c1      = tensor_from_data(&one, ss, 1, NULL);
     Tensor* scaled  = uop_mul(x, c2);
     Tensor* shifted = uop_sub(scaled, c1);
-    Tensor* out     = uop_sigmoid(shifted);
-    (void)out;
+    uop_sigmoid(shifted);
 
-    CMLGraph_t ir          = cml_ir_get_or_create_context();
-    AOTCompileOptions opts = cml_aot_default_options();
-    const char* so         = test_tmp_path("cml_aot_test_ew.so");
-    if (cml_aot_compile(ir, so, &opts) != 0) {
-        printf("  FAIL compile\n");
-        tests_run++;
-        tensor_free(x);
-        tensor_free(c2);
-        tensor_free(c1);
-        return;
-    }
-    CMLAOTModel* model = cml_aot_load(so);
-    if (!model) {
-        printf("  FAIL load\n");
-        tests_run++;
-        tensor_free(x);
-        tensor_free(c2);
-        tensor_free(c1);
-        return;
-    }
-
-    float outbuf[5] = {0};
-    Tensor* ot      = tensor_from_data(outbuf, xs, 1, NULL);
-    Tensor* ins[3]  = {x, c2, c1};
-    Tensor* outs[1] = {ot};
-    if (cml_aot_execute(model, ins, 3, outs, 1) != 0) {
-        printf("  FAIL execute\n");
-        tests_run++;
-        cml_aot_free(model);
-        tensor_free(ot);
-        tensor_free(x);
-        tensor_free(c2);
-        tensor_free(c1);
-        return;
-    }
-    const float* got = (const float*)ot->data;
-    for (int i = 0; i < N; i++) {
-        float e = 1.0f / (1.0f + expf(-(xdata[i] * 2.0f - 1.0f)));
-        char lbl[32];
-        snprintf(lbl, sizeof(lbl), "ew[%d]", i);
-        check_close(lbl, got[i], e);
-    }
-    cml_aot_free(model);
+    float expected[5];
+    for (int i = 0; i < N; i++)
+        expected[i] = 1.0f / (1.0f + expf(-(xdata[i] * 2.0f - 1.0f)));
+    Tensor* ot = aot_run("cml_aot_test_ew.so", (Tensor*[]){x, c2, c1}, 3, xs, 1);
+    if (ot)
+        check_all_close("ew", ot, expected, N);
     tensor_free(ot);
     tensor_free(x);
     tensor_free(c2);
@@ -187,71 +157,26 @@ static void test_reductions(void) {
 
     struct {
         const char* name;
-        int which;
+        Tensor* (*reduce)(Tensor*, ReduceParams*);
         float expected;
     } cases[] = {
-        {"sum", 0, 3.0f - 1.0f + 4.0f - 1.5f + 5.0f + 2.0f},
-        {"mean", 1, (3.0f - 1.0f + 4.0f - 1.5f + 5.0f + 2.0f) / 6.0f},
-        {"max", 2, 5.0f},
-        {"min", 3, -1.5f},
-        {"prod", 4, 3.0f * -1.0f * 4.0f * -1.5f * 5.0f * 2.0f},
+        {"sum", uop_sum, 3.0f - 1.0f + 4.0f - 1.5f + 5.0f + 2.0f},
+        {"mean", uop_mean, (3.0f - 1.0f + 4.0f - 1.5f + 5.0f + 2.0f) / 6.0f},
+        {"max", uop_max_reduce, 5.0f},
+        {"min", uop_min_reduce, -1.5f},
+        {"prod", uop_prod, 3.0f * -1.0f * 4.0f * -1.5f * 5.0f * 2.0f},
     };
 
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
         cml_ir_reset_global_context();
-        Tensor* x   = tensor_from_data(xdata, xs, 1, NULL);
-        Tensor* out = NULL;
-        switch (cases[c].which) {
-        case 0:
-            out = uop_sum(x, NULL);
-            break;
-        case 1:
-            out = uop_mean(x, NULL);
-            break;
-        case 2:
-            out = uop_max_reduce(x, NULL);
-            break;
-        case 3:
-            out = uop_min_reduce(x, NULL);
-            break;
-        default:
-            out = uop_prod(x, NULL);
-            break;
-        }
-        (void)out;
+        Tensor* x = tensor_from_data(xdata, xs, 1, NULL);
+        cases[c].reduce(x, NULL);
 
-        CMLGraph_t ir          = cml_ir_get_or_create_context();
-        AOTCompileOptions opts = cml_aot_default_options();
-        char so[768];
-        snprintf(so, sizeof(so), "%s/cml_aot_test_red_%zu.so", test_tmp_dir(), c);
-        if (cml_aot_compile(ir, so, &opts) != 0) {
-            printf("  FAIL compile %s\n", cases[c].name);
-            tests_run++;
-            tensor_free(x);
-            continue;
-        }
-        CMLAOTModel* model = cml_aot_load(so);
-        if (!model) {
-            printf("  FAIL load %s\n", cases[c].name);
-            tests_run++;
-            tensor_free(x);
-            continue;
-        }
-
-        float outbuf[1] = {0};
-        Tensor* ot      = tensor_from_data(outbuf, os, 1, NULL);
-        Tensor* ins[1]  = {x};
-        Tensor* outs[1] = {ot};
-        if (cml_aot_execute(model, ins, 1, outs, 1) != 0) {
-            printf("  FAIL execute %s\n", cases[c].name);
-            tests_run++;
-            cml_aot_free(model);
-            tensor_free(ot);
-            tensor_free(x);
-            continue;
-        }
-        check_close(cases[c].name, ((const float*)ot->data)[0], cases[c].expected);
-        cml_aot_free(model);
+        char file[64];
+        snprintf(file, sizeof(file), "cml_aot_test_red_%zu.so", c);
+        Tensor* ot = aot_run(file, &x, 1, os, 1);
+        if (ot)
+            check_close(cases[c].name, ((const float*)ot->data)[0], cases[c].expected);
         tensor_free(ot);
         tensor_free(x);
     }
@@ -298,51 +223,22 @@ static void test_nan_through_aot(void) {
     int shape[1]   = {4};
     float xdata[4] = {NAN, -2.0f, 3.0f, 1.0f};
     Tensor* x      = tensor_from_data(xdata, shape, 1, NULL);
-    Tensor* out    = uop_relu(x);
-    (void)out;
+    uop_relu(x);
 
-    CMLGraph_t ir          = cml_ir_get_or_create_context();
-    AOTCompileOptions opts = cml_aot_default_options();
-    opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = test_tmp_path("cml_aot_test_nan.so");
-    if (cml_aot_compile(ir, so, &opts) != 0) {
-        printf("  FAIL compile\n");
-        tests_run++;
-        tensor_free(x);
-        return;
+    Tensor* ot = aot_run("cml_aot_test_nan.so", &x, 1, shape, 1);
+    if (ot) {
+        const float* got = (const float*)ot->data;
+        if (!isnan(got[0])) {
+            printf("  FAIL relu(nan) = %g, expected nan (AOT swallowed the NaN)\n", got[0]);
+            tests_run++;
+        } else if (got[1] != 0.0f || got[2] != 3.0f || got[3] != 1.0f) {
+            printf("  FAIL relu finite values = [%g %g %g], expected [0 3 1]\n", got[1], got[2],
+                   got[3]);
+            tests_run++;
+        } else {
+            printf("  relu propagates NaN: PASS\n");
+        }
     }
-    CMLAOTModel* model = cml_aot_load(so);
-    if (!model) {
-        printf("  FAIL load\n");
-        tests_run++;
-        tensor_free(x);
-        return;
-    }
-
-    float outbuf[4] = {0};
-    Tensor* ot      = tensor_from_data(outbuf, shape, 1, NULL);
-    Tensor* ins[1]  = {x};
-    Tensor* outs[1] = {ot};
-    if (cml_aot_execute(model, ins, 1, outs, 1) != 0) {
-        printf("  FAIL execute\n");
-        tests_run++;
-        cml_aot_free(model);
-        tensor_free(ot);
-        tensor_free(x);
-        return;
-    }
-    const float* got = (const float*)ot->data;
-    if (!isnan(got[0])) {
-        printf("  FAIL relu(nan) = %g, expected nan (AOT swallowed the NaN)\n", got[0]);
-        tests_run++;
-    } else if (got[1] != 0.0f || got[2] != 3.0f || got[3] != 1.0f) {
-        printf("  FAIL relu finite values = [%g %g %g], expected [0 3 1]\n", got[1], got[2],
-               got[3]);
-        tests_run++;
-    } else {
-        printf("  relu propagates NaN: PASS\n");
-    }
-    cml_aot_free(model);
     tensor_free(ot);
     tensor_free(x);
 }
@@ -393,48 +289,12 @@ static void test_expand_broadcast(void) {
     int xs[2]       = {1, 3};
     Tensor* x       = tensor_from_data(xdata, xs, 2, NULL);
     int newshape[2] = {2, 3};
-    Tensor* out     = uop_expand_to(x, newshape, 2);
-    (void)out;
+    uop_expand_to(x, newshape, 2);
 
-    CMLGraph_t ir          = cml_ir_get_or_create_context();
-    AOTCompileOptions opts = cml_aot_default_options();
-    opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = test_tmp_path("cml_aot_test_expand.so");
-    if (cml_aot_compile(ir, so, &opts) != 0) {
-        printf("  FAIL compile\n");
-        tests_run++;
-        tensor_free(x);
-        return;
-    }
-    CMLAOTModel* model = cml_aot_load(so);
-    if (!model) {
-        printf("  FAIL load\n");
-        tests_run++;
-        tensor_free(x);
-        return;
-    }
-
-    float outbuf[6] = {0};
-    int os[2]       = {2, 3};
-    Tensor* ot      = tensor_from_data(outbuf, os, 2, NULL);
-    Tensor* ins[1]  = {x};
-    Tensor* outs[1] = {ot};
-    if (cml_aot_execute(model, ins, 1, outs, 1) != 0) {
-        printf("  FAIL execute\n");
-        tests_run++;
-        cml_aot_free(model);
-        tensor_free(ot);
-        tensor_free(x);
-        return;
-    }
-    const float* got  = (const float*)ot->data;
     float expected[6] = {7, 8, 9, 7, 8, 9};
-    for (int i = 0; i < 6; i++) {
-        char lbl[32];
-        snprintf(lbl, sizeof(lbl), "expand[%d]", i);
-        check_close(lbl, got[i], expected[i]);
-    }
-    cml_aot_free(model);
+    Tensor* ot        = aot_run("cml_aot_test_expand.so", &x, 1, newshape, 2);
+    if (ot)
+        check_all_close("expand", ot, expected, 6);
     tensor_free(ot);
     tensor_free(x);
 }
@@ -452,52 +312,16 @@ static void test_multidim_reduce(void) {
     Tensor* x       = tensor_from_data(xdata, xs, 3, NULL);
     int dims[2]     = {0, 2};
     ReduceParams rp = {.dims = dims, .num_dims = 2, .keepdim = false};
-    Tensor* out     = uop_sum(x, &rp);
-    (void)out;
+    uop_sum(x, &rp);
 
-    CMLGraph_t ir          = cml_ir_get_or_create_context();
-    AOTCompileOptions opts = cml_aot_default_options();
-    opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = test_tmp_path("cml_aot_test_mdreduce.so");
-    if (cml_aot_compile(ir, so, &opts) != 0) {
-        printf("  FAIL compile\n");
-        tests_run++;
-        tensor_free(x);
-        return;
-    }
-    CMLAOTModel* model = cml_aot_load(so);
-    if (!model) {
-        printf("  FAIL load\n");
-        tests_run++;
-        tensor_free(x);
-        return;
-    }
-
-    float outbuf[2] = {0};
-    int os[1]       = {2};
-    Tensor* ot      = tensor_from_data(outbuf, os, 1, NULL);
-    Tensor* ins[1]  = {x};
-    Tensor* outs[1] = {ot};
-    if (cml_aot_execute(model, ins, 1, outs, 1) != 0) {
-        printf("  FAIL execute\n");
-        tests_run++;
-        cml_aot_free(model);
-        tensor_free(ot);
-        tensor_free(x);
-        return;
-    }
     float expected[2] = {0, 0};
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 2; j++)
             for (int k = 0; k < 2; k++)
                 expected[j] += xdata[i * 4 + j * 2 + k];
-    const float* got = (const float*)ot->data;
-    for (int j = 0; j < 2; j++) {
-        char lbl[32];
-        snprintf(lbl, sizeof(lbl), "mdreduce[%d]", j);
-        check_close(lbl, got[j], expected[j]);
-    }
-    cml_aot_free(model);
+    Tensor* ot = aot_run("cml_aot_test_mdreduce.so", &x, 1, (int[]){2}, 1);
+    if (ot)
+        check_all_close("mdreduce", ot, expected, 2);
     tensor_free(ot);
     tensor_free(x);
 }
@@ -1221,36 +1045,16 @@ static void test_row_broadcast(void) {
     cml_ir_reset_global_context();
     float xd[6] = {1, 2, 3, 4, 5, 6}, rd[3] = {10, 20, 30};
     int xs[2] = {2, 3}, rs[1] = {3};
-    Tensor* x   = tensor_from_data(xd, xs, 2, NULL);
-    Tensor* r   = tensor_from_data(rd, rs, 1, NULL);
-    Tensor* out = uop_add(x, r);
-    (void)out;
-    AOTCompileOptions opts = cml_aot_default_options();
-    opts.format            = AOT_FORMAT_SHARED_LIB;
-    const char* so         = test_tmp_path("cml_aot_test_rowb.so");
-    CMLAOTModel* model =
-        cml_aot_compile(cml_ir_get_or_create_context(), so, &opts) == 0 ? cml_aot_load(so) : NULL;
-    float ob[6]     = {0};
-    Tensor* ot      = tensor_from_data(ob, xs, 2, NULL);
-    Tensor* ins[2]  = {x, r};
-    Tensor* outs[1] = {ot};
-    if (!model || cml_aot_execute(model, ins, 2, outs, 1) != 0) {
-        printf("  FAIL compile/execute\n");
-        tests_run++;
-        if (model)
-            cml_aot_free(model);
-        tensor_free(ot);
-        tensor_free(x);
-        tensor_free(r);
-        return;
-    }
-    const float* got = (const float*)ot->data;
-    for (int i = 0; i < 6; i++) {
-        char lbl[32];
-        snprintf(lbl, sizeof(lbl), "rowb[%d]", i);
-        check_close(lbl, got[i], xd[i] + rd[i % 3]);
-    }
-    cml_aot_free(model);
+    Tensor* x = tensor_from_data(xd, xs, 2, NULL);
+    Tensor* r = tensor_from_data(rd, rs, 1, NULL);
+    uop_add(x, r);
+
+    float expected[6];
+    for (int i = 0; i < 6; i++)
+        expected[i] = xd[i] + rd[i % 3];
+    Tensor* ot = aot_run("cml_aot_test_rowb.so", (Tensor*[]){x, r}, 2, xs, 2);
+    if (ot)
+        check_all_close("rowb", ot, expected, 6);
     tensor_free(ot);
     tensor_free(x);
     tensor_free(r);
@@ -1288,8 +1092,7 @@ static void test_runtime_forward_shape(void) {
     tensor_free(y);
     tensor_free(x2);
     tensor_free(x);
-    if (rt)
-        torch_runtime_free(rt);
+    torch_runtime_free(rt);
 }
 
 /**

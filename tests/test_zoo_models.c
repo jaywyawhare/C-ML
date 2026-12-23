@@ -11,9 +11,6 @@
 #include "test_harness.h"
 #include <string.h>
 
-static const TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Build a [batch, seq] float id tensor from ids.
  * @param ids (const float*)
@@ -127,12 +124,9 @@ static int test_resnet18(void) {
     Module* m = cml_zoo_resnet18_create(1000, DTYPE_FLOAT32, DEVICE_CPU);
     if (!m)
         return 0;
-    if (module_get_total_parameters(m) <= 0) {
-        module_free(m);
-        return 0;
-    }
+    int ok = module_get_total_parameters(m) > 0;
     module_free(m);
-    return 1;
+    return ok;
 }
 
 static int test_resnet34(void) {
@@ -147,12 +141,9 @@ static int test_resnet50(void) {
     Module* m = cml_zoo_resnet50_create(10, DTYPE_FLOAT32, DEVICE_CPU);
     if (!m)
         return 0;
-    if (module_get_total_parameters(m) <= 0) {
-        module_free(m);
-        return 0;
-    }
+    int ok = module_get_total_parameters(m) > 0;
     module_free(m);
-    return 1;
+    return ok;
 }
 
 static int test_gpt2_small(void) {
@@ -213,12 +204,9 @@ static int test_vit_tiny(void) {
     Module* m     = cml_zoo_vit_create(&cfg, DTYPE_FLOAT32, DEVICE_CPU);
     if (!m)
         return 0;
-    if (module_get_total_parameters(m) <= 0) {
-        module_free(m);
-        return 0;
-    }
+    int ok = module_get_total_parameters(m) > 0;
     module_free(m);
-    return 1;
+    return ok;
 }
 
 static int test_vit_configs(void) {
@@ -257,12 +245,9 @@ static int test_convnext_tiny(void) {
     Module* m          = cml_zoo_convnext_create(&cfg, 1000, DTYPE_FLOAT32, DEVICE_CPU);
     if (!m)
         return 0;
-    if (count_parameter_elements(m) != 28589128) {
-        module_free(m);
-        return 0;
-    }
+    int ok = count_parameter_elements(m) == 28589128;
     module_free(m);
-    return 1;
+    return ok;
 }
 
 static int test_convnext_configs_increasing(void) {
@@ -282,12 +267,9 @@ static int test_efficientnet_b0(void) {
     Module* m              = cml_zoo_efficientnet_b0(&cfg);
     if (!m)
         return 0;
-    if (module_get_total_parameters(m) <= 0) {
-        module_free(m);
-        return 0;
-    }
+    int ok = module_get_total_parameters(m) > 0;
     module_free(m);
-    return 1;
+    return ok;
 }
 
 static int test_efficientnet_scaling(void) {
@@ -306,12 +288,9 @@ static int test_whisper_tiny(void) {
     Module* m         = cml_zoo_whisper(&cfg);
     if (!m)
         return 0;
-    if (module_get_total_parameters(m) <= 0) {
-        module_free(m);
-        return 0;
-    }
+    int ok = module_get_total_parameters(m) > 0;
     module_free(m);
-    return 1;
+    return ok;
 }
 
 /**
@@ -358,12 +337,9 @@ static int test_yolov8n(void) {
     Module* m        = cml_zoo_yolov8n(&cfg);
     if (!m)
         return 0;
-    if (module_get_total_parameters(m) <= 0) {
-        module_free(m);
-        return 0;
-    }
+    int ok = module_get_total_parameters(m) > 0;
     module_free(m);
-    return 1;
+    return ok;
 }
 
 static int test_yolov8_configs(void) {
@@ -386,12 +362,9 @@ static int test_clip_vit_b32(void) {
     Module* m         = cml_zoo_clip_create(&cfg, DTYPE_FLOAT32, DEVICE_CPU);
     if (!m)
         return 0;
-    if (module_get_total_parameters(m) <= 0) {
-        module_free(m);
-        return 0;
-    }
+    int ok = module_get_total_parameters(m) > 0;
     module_free(m);
-    return 1;
+    return ok;
 }
 
 static int test_clip_configs(void) {
@@ -1062,12 +1035,9 @@ static int test_module_training_flag(void) {
         return 0;
     }
     module_set_training(m, false);
-    if (module_is_training(m)) {
-        module_free(m);
-        return 0;
-    }
+    int ok = !module_is_training(m);
     module_free(m);
-    return 1;
+    return ok;
 }
 
 int main(void) {

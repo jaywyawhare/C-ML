@@ -5,54 +5,51 @@
 #include "cml.h"
 #include "autograd/autograd.h"
 #include "nn/layers/rnn.h"
+#include "test_harness.h"
 
 #define IN 3
 #define HID 4
-
-static TensorConfig CFG = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 static const float X0[IN]   = {0.3f, -0.2f, 0.5f};
 static const float H0[HID]  = {0.1f, -0.4f, 0.2f, 0.05f};
 static const float TGT[HID] = {0.2f, 0.1f, -0.3f, 0.15f};
 
 static void set_weights(GRUCell* c) {
-    float* wih = (float*)c->weight_ih->tensor->data;
-    for (size_t i = 0; i < c->weight_ih->tensor->numel; i++)
-        wih[i] = 0.05f * (float)((int)(i % 7) - 3);
-    float* whh = (float*)c->weight_hh->tensor->data;
-    for (size_t i = 0; i < c->weight_hh->tensor->numel; i++)
-        whh[i] = 0.04f * (float)((int)(i % 5) - 2);
-    if (c->bias_ih) {
-        float* b = (float*)c->bias_ih->tensor->data;
-        for (size_t i = 0; i < c->bias_ih->tensor->numel; i++)
-            b[i] = 0.01f * (float)(i % 3);
-    }
-    if (c->bias_hh) {
-        float* b = (float*)c->bias_hh->tensor->data;
-        for (size_t i = 0; i < c->bias_hh->tensor->numel; i++)
-            b[i] = -0.02f * (float)(i % 3);
-    }
+    fill_cycle(c->weight_ih->tensor, 7, 3, 0.05f);
+    fill_cycle(c->weight_hh->tensor, 5, 2, 0.04f);
+    if (c->bias_ih)
+        fill_cycle(c->bias_ih->tensor, 3, 0, 0.01f);
+    if (c->bias_hh)
+        fill_cycle(c->bias_hh->tensor, 3, 0, -0.02f);
 }
 
 /**
- * MSE(gru_cell(x, h), target) as a plain scalar; resets the IR graph after.
+ * MSE(h_out, target) for one fused step; with grad set, backpropagates and copies the weight_ih
+ * gradient.
  * @param c (GRUCell*)
- * @return (float)
+ * @param grad (float*) - may be NULL
+ * @return (float) loss, or 0 with grad set
  */
-static float loss_value(GRUCell* c) {
+static float loss_value(GRUCell* c, float* grad) {
     int xs[] = {1, IN}, hs[] = {1, HID}, ts[] = {1, HID};
-    Tensor* x    = cml_tensor((float*)X0, xs, 2, &CFG);
-    Tensor* h    = cml_tensor((float*)H0, hs, 2, &CFG);
-    Tensor* y    = cml_tensor((float*)TGT, ts, 2, &CFG);
+    Tensor* x    = cml_tensor((float*)X0, xs, 2, &cpu_f32);
+    Tensor* h    = cml_tensor((float*)H0, hs, 2, &cpu_f32);
+    Tensor* y    = cml_tensor((float*)TGT, ts, 2, &cpu_f32);
     Tensor* out  = gru_cell_forward(c, x, h);
     Tensor* loss = cml_nn_mse_loss(out, y);
-    float v      = tensor_get_float(loss, 0);
+    float v      = 0.0f;
+    if (grad)
+        cml_backward(loss, NULL, false, false);
+    else
+        v = tensor_get_float(loss, 0);
     tensor_free(loss);
     tensor_free(out);
     tensor_free(y);
     tensor_free(h);
     tensor_free(x);
+    if (grad)
+        memcpy(grad, tensor_data_ptr(c->weight_ih->tensor->grad),
+               c->weight_ih->tensor->numel * sizeof(float));
     cml_reset_ir_context();
     return v;
 }
@@ -66,42 +63,10 @@ int main(void) {
 
     Tensor* wih = c->weight_ih->tensor;
     tensor_zero_grad(wih);
-    {
-        int xs[] = {1, IN}, hs[] = {1, HID}, ts[] = {1, HID};
-        Tensor* x    = cml_tensor((float*)X0, xs, 2, &CFG);
-        Tensor* h    = cml_tensor((float*)H0, hs, 2, &CFG);
-        Tensor* y    = cml_tensor((float*)TGT, ts, 2, &CFG);
-        Tensor* out  = gru_cell_forward(c, x, h);
-        Tensor* loss = cml_nn_mse_loss(out, y);
-        cml_backward(loss, NULL, false, false);
-        tensor_free(loss);
-        tensor_free(out);
-        tensor_free(y);
-        tensor_free(h);
-        tensor_free(x);
-    }
-    int n = (int)wih->numel;
-    float analytic[3 * HID * IN];
-    const float* gd = (const float*)tensor_data_ptr(wih->grad);
-    for (int i = 0; i < n; i++)
-        analytic[i] = gd[i];
-    cml_reset_ir_context();
-
-    const float eps = 1e-3f;
-    float* w        = (float*)wih->data;
-    float maxdiff   = 0.0f;
-    for (int i = 0; i < n; i++) {
-        float orig = w[i];
-        w[i]       = orig + eps;
-        float lp   = loss_value(c);
-        w[i]       = orig - eps;
-        float lm   = loss_value(c);
-        w[i]       = orig;
-        float num  = (lp - lm) / (2.0f * eps);
-        float d    = fabsf(num - analytic[i]);
-        if (d > maxdiff)
-            maxdiff = d;
-    }
+    float analytic[3 * HID * IN], maxdiff;
+    loss_value(c, analytic);
+    MAX_GRAD_DIFF(maxdiff, (float*)wih->data, analytic, (int)wih->numel, 1e-3f,
+                  loss_value(c, NULL));
 
     module_free((Module*)c);
     int pass = maxdiff < 1e-2f;

@@ -3,18 +3,11 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_harness.h"
 
 static int checks = 0, failures = 0;
 
 static uint64_t rng_state = 0x853C49E6748FEA9BULL;
-static uint64_t rng_next(void) {
-    rng_state ^= rng_state << 13;
-    rng_state ^= rng_state >> 7;
-    rng_state ^= rng_state << 17;
-    return rng_state;
-}
-static int rng_int(int lo, int hi) { return lo + (int)(rng_next() % (uint64_t)(hi - lo + 1)); }
-
 #define MAXD 4
 
 typedef enum {
@@ -50,9 +43,7 @@ static const char* ax_name(int o) {
 static int is_reduction(int o) { return o <= R_ARGMIN; }
 
 static Tensor* mk(const int* shape, int ndim, int seed) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_zeros((int*)shape, ndim, &c);
+    Tensor* t = tensor_zeros((int*)shape, ndim, &cpu_f32);
     if (!t)
         return NULL;
     for (size_t i = 0; i < t->numel; i++)

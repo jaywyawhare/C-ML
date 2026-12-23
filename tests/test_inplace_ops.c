@@ -3,13 +3,6 @@
 #include "cml.h"
 #include "test_harness.h"
 
-static int approx(const float* d, const float* want, int n) {
-    for (int i = 0; i < n; i++)
-        if (fabsf(d[i] - want[i]) > 1e-5f)
-            return 0;
-    return 1;
-}
-
 int main(void) {
     cml_init();
     printf("=== In-place ops ===\n");
@@ -20,7 +13,7 @@ int main(void) {
         Tensor* tb = cml_tensor_1d(b, 4);
         Tensor* r  = cml_add_(ta, tb);
         CHECK("add_ returns a (in-place identity)", r == ta);
-        CHECK("add_ same-shape correct", approx((float*)tensor_data_ptr(ta), w, 4));
+        CHECK("add_ same-shape correct", arrays_close((float*)tensor_data_ptr(ta), w, 4, 1e-5f));
         tensor_free(tb);
         tensor_free(ta);
     }
@@ -30,7 +23,7 @@ int main(void) {
         Tensor* ta = cml_tensor_1d(a, 4);
         Tensor* ts = cml_tensor_1d(s, 1);
         cml_mul_(ta, ts);
-        CHECK("mul_ scalar correct", approx((float*)tensor_data_ptr(ta), w, 4));
+        CHECK("mul_ scalar correct", arrays_close((float*)tensor_data_ptr(ta), w, 4, 1e-5f));
         tensor_free(ts);
         tensor_free(ta);
     }
@@ -40,7 +33,7 @@ int main(void) {
         Tensor* ta = cml_tensor_1d(a, 4);
         Tensor* ts = cml_tensor_1d(s, 1);
         cml_div_(ta, ts);
-        CHECK("div_ scalar correct", approx((float*)tensor_data_ptr(ta), w, 4));
+        CHECK("div_ scalar correct", arrays_close((float*)tensor_data_ptr(ta), w, 4, 1e-5f));
         tensor_free(ts);
         tensor_free(ta);
     }
@@ -50,7 +43,7 @@ int main(void) {
         Tensor* ta = cml_tensor_1d(a, 3);
         Tensor* tb = cml_tensor_1d(b, 3);
         cml_sub_(ta, tb);
-        CHECK("sub_ same-shape correct", approx((float*)tensor_data_ptr(ta), w, 3));
+        CHECK("sub_ same-shape correct", arrays_close((float*)tensor_data_ptr(ta), w, 3, 1e-5f));
         tensor_free(tb);
         tensor_free(ta);
     }
@@ -60,7 +53,8 @@ int main(void) {
         Tensor* ta = cml_tensor_2d(a, 2, 3);
         Tensor* tb = cml_tensor_1d(b, 3);
         cml_add_(ta, tb);
-        CHECK("add_ trailing broadcast [2,3]+=[3]", approx((float*)tensor_data_ptr(ta), w, 6));
+        CHECK("add_ trailing broadcast [2,3]+=[3]",
+              arrays_close((float*)tensor_data_ptr(ta), w, 6, 1e-5f));
         tensor_free(tb);
         tensor_free(ta);
     }

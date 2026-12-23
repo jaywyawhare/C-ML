@@ -10,20 +10,13 @@
 
 #define EPS 1e-4f
 
-static Tensor* mk1d(const float* d, int n) {
-    int shape[1]     = {n};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return tensor_from_data(d, shape, 1, &cfg);
-}
-
 /**
  * run(SUM) over N identical replicas → each element scaled by N (not doubled).
  * @return (int)
  */
 static int test_run_sum_scales_by_device_count(void) {
     float d[8]  = {1, 2, 3, 4, 5, 6, 7, 8};
-    Tensor* t   = mk1d(d, 8);
+    Tensor* t   = f32_vec(d, 8);
     int devs[4] = {0, 1, 2, 3};
 
     ScheduleAllReduce* ar = schedule_allreduce_build(t, AR_OP_SUM, AR_ALGO_RING, devs, 4);
@@ -55,7 +48,7 @@ static int test_run_sum_scales_by_device_count(void) {
  */
 static int plan_reduces_to_sum(AllReduceAlgo algo, int n, int numel) {
     float base[16]        = {0};
-    Tensor* t             = mk1d(base, numel);
+    Tensor* t             = f32_vec(base, numel);
     int devs[8]           = {0, 1, 2, 3, 4, 5, 6, 7};
     ScheduleAllReduce* ar = t ? schedule_allreduce_build(t, AR_OP_SUM, algo, devs, n) : NULL;
     float buf[8][16];
@@ -112,7 +105,7 @@ static int test_inject_appends_copy_items(void) {
     float d[16];
     for (int i = 0; i < 16; i++)
         d[i] = (float)i;
-    Tensor* t             = mk1d(d, 16);
+    Tensor* t             = f32_vec(d, 16);
     int devs[4]           = {0, 1, 2, 3};
     ScheduleAllReduce* ar = schedule_allreduce_build(t, AR_OP_SUM, AR_ALGO_RING, devs, 4);
     if (!ar) {
@@ -139,23 +132,10 @@ static int test_inject_appends_copy_items(void) {
     return ok;
 }
 
-#undef TEST
-#define TEST(fn)                                                                                   \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  %-50s ", #fn);                                                                   \
-        fflush(stdout);                                                                            \
-        if (fn()) {                                                                                \
-            tests_passed++;                                                                        \
-            printf("[PASS]\n");                                                                    \
-        } else                                                                                     \
-            printf("[FAIL]\n");                                                                    \
-    } while (0)
-
 int main(void) {
     printf("Schedule all-reduce planner tests:\n");
-    TEST(test_run_sum_scales_by_device_count);
-    TEST(test_inject_appends_copy_items);
-    TEST(test_plans_compute_allreduce);
+    TEST(run_sum_scales_by_device_count);
+    TEST(inject_appends_copy_items);
+    TEST(plans_compute_allreduce);
     return TEST_SUMMARY();
 }

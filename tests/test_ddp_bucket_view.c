@@ -18,13 +18,6 @@ typedef struct {
     Tensor* output;
 } Fixture;
 
-static Tensor* make_2d(const float* d, int rows, int cols) {
-    int shape[2]     = {rows, cols};
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    return tensor_from_data(d, shape, 2, &cfg);
-}
-
 /**
  * Build a Linear with fixed weights and a gradient on every parameter.
  * @param f (Fixture*)
@@ -46,7 +39,7 @@ static bool fixture_init(Fixture* f) {
         wd[i] = 0.2f + 0.03f * (float)(i % 6);
 
     const float x[8] = {1.0f, 0.5f, -0.25f, 2.0f, 0.75f, -1.5f, 0.125f, 1.0f};
-    f->input         = make_2d(x, 2, 4);
+    f->input         = f32_mat(x, 2, 4);
     if (!f->input)
         return false;
 
@@ -55,7 +48,7 @@ static bool fixture_init(Fixture* f) {
         return false;
 
     const float seed[6] = {1.0f, 2.0f, 3.0f, -1.0f, 0.5f, 0.25f};
-    Tensor* g           = make_2d(seed, 2, 3);
+    Tensor* g           = f32_mat(seed, 2, 3);
     REQUIRE(g);
     tensor_backward(f->output, g, false, false);
     tensor_free(g);

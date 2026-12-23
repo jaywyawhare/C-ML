@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_harness.h"
 
 /**
  * Float32 CPU tensor of the given shape filled with a deterministic ramp.
@@ -14,9 +15,7 @@
  * @return (Tensor*)
  */
 static Tensor* ramp(const int* shape, int ndim, float seed) {
-    TensorConfig c = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* t = tensor_zeros((int*)shape, ndim, &c);
+    Tensor* t = tensor_zeros((int*)shape, ndim, &cpu_f32);
     REQUIRE(t);
     for (size_t i = 0; i < t->numel; i++)
         tensor_set_float(t, i, seed + 0.25f * (float)(i % 13) - 0.5f * (float)(i % 3));

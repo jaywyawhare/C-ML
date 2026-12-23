@@ -14,108 +14,64 @@ static int test_rnn_multi_layer(void) {
     RNN* rnn = nn_rnn(10, 20, 2, false, false, 0.0f, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!rnn)
         return 0;
-    if (rnn->num_layers != 2) {
-        module_free((Module*)rnn);
-        return 0;
-    }
-    if (rnn->bidirectional) {
-        module_free((Module*)rnn);
-        return 0;
-    }
+    int ok = rnn->num_layers == 2 && !rnn->bidirectional;
     module_free((Module*)rnn);
-    return 1;
+    return ok;
 }
 
 static int test_rnn_bidirectional(void) {
     RNN* rnn = nn_rnn(10, 20, 1, true, false, 0.0f, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!rnn)
         return 0;
-    if (!rnn->bidirectional) {
-        module_free((Module*)rnn);
-        return 0;
-    }
-    if (rnn->num_directions != 2) {
-        module_free((Module*)rnn);
-        return 0;
-    }
+    int ok = rnn->bidirectional && rnn->num_directions == 2;
     module_free((Module*)rnn);
-    return 1;
+    return ok;
 }
 
 static int test_lstm_multi_layer(void) {
     LSTM* lstm = nn_lstm(10, 20, 3, false, false, 0.0f, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!lstm)
         return 0;
-    if (lstm->num_layers != 3) {
-        module_free((Module*)lstm);
-        return 0;
-    }
+    int ok = lstm->num_layers == 3;
     module_free((Module*)lstm);
-    return 1;
+    return ok;
 }
 
 static int test_gru_multi_layer(void) {
     GRU* gru = nn_gru(10, 20, 2, true, false, 0.0f, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!gru)
         return 0;
-    if (gru->num_layers != 2) {
-        module_free((Module*)gru);
-        return 0;
-    }
-    if (!gru->bidirectional) {
-        module_free((Module*)gru);
-        return 0;
-    }
+    int ok = gru->num_layers == 2 && gru->bidirectional;
     module_free((Module*)gru);
-    return 1;
+    return ok;
 }
 
 static int test_conv_transpose2d(void) {
     ConvTranspose2d* ct = nn_conv_transpose2d(16, 8, 3, 2, 1, 1, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!ct)
         return 0;
-    if (ct->in_channels != 16 || ct->out_channels != 8) {
-        module_free((Module*)ct);
-        return 0;
-    }
-    if (ct->kernel_size[0] != 3 || ct->stride[0] != 2) {
-        module_free((Module*)ct);
-        return 0;
-    }
+    int ok = ct->in_channels == 16 && ct->out_channels == 8 && ct->kernel_size[0] == 3 &&
+             ct->stride[0] == 2;
     module_free((Module*)ct);
-    return 1;
+    return ok;
 }
 
 static int test_conv_transpose3d(void) {
     ConvTranspose3d* ct = nn_conv_transpose3d(16, 8, 3, 2, 1, 1, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!ct)
         return 0;
-    if (ct->in_channels != 16 || ct->out_channels != 8) {
-        module_free((Module*)ct);
-        return 0;
-    }
-    if (ct->kernel_size[0] != 3) {
-        module_free((Module*)ct);
-        return 0;
-    }
+    int ok = ct->in_channels == 16 && ct->out_channels == 8 && ct->kernel_size[0] == 3;
     module_free((Module*)ct);
-    return 1;
+    return ok;
 }
 
 static int test_upsample_nearest(void) {
     Upsample* up = nn_upsample(2.0f, NULL, 0, UPSAMPLE_NEAREST, false);
     if (!up)
         return 0;
-    if (up->scale_factor != 2.0f) {
-        module_free((Module*)up);
-        return 0;
-    }
-    if (up->mode != UPSAMPLE_NEAREST) {
-        module_free((Module*)up);
-        return 0;
-    }
+    int ok = up->scale_factor == 2.0f && up->mode == UPSAMPLE_NEAREST;
     module_free((Module*)up);
-    return 1;
+    return ok;
 }
 
 static int test_upsample_bilinear(void) {
@@ -123,44 +79,28 @@ static int test_upsample_bilinear(void) {
     Upsample* up   = nn_upsample(0.0f, out_size, 2, UPSAMPLE_BILINEAR, true);
     if (!up)
         return 0;
-    if (up->output_size[0] != 8 || up->output_size[1] != 8) {
-        module_free((Module*)up);
-        return 0;
-    }
-    if (up->mode != UPSAMPLE_BILINEAR) {
-        module_free((Module*)up);
-        return 0;
-    }
-    if (!up->align_corners) {
-        module_free((Module*)up);
-        return 0;
-    }
+    int ok = up->output_size[0] == 8 && up->output_size[1] == 8 && up->mode == UPSAMPLE_BILINEAR &&
+             up->align_corners;
     module_free((Module*)up);
-    return 1;
+    return ok;
 }
 
 static int test_pixel_shuffle(void) {
     PixelShuffle* ps = nn_pixel_shuffle(2);
     if (!ps)
         return 0;
-    if (ps->upscale_factor != 2) {
-        module_free((Module*)ps);
-        return 0;
-    }
+    int ok = ps->upscale_factor == 2;
     module_free((Module*)ps);
-    return 1;
+    return ok;
 }
 
 static int test_pixel_unshuffle(void) {
     PixelUnshuffle* pu = nn_pixel_unshuffle(2);
     if (!pu)
         return 0;
-    if (pu->downscale_factor != 2) {
-        module_free((Module*)pu);
-        return 0;
-    }
+    int ok = pu->downscale_factor == 2;
     module_free((Module*)pu);
-    return 1;
+    return ok;
 }
 
 static int test_sparse_roundtrip(void) {
@@ -233,15 +173,8 @@ static int test_grad_scaler(void) {
     if (!scaler)
         return 0;
 
-    if (scaler->scale_factor != 65536.0f) {
-        grad_scaler_free(scaler);
-        return 0;
-    }
-    if (scaler->growth_factor != 2.0f) {
-        grad_scaler_free(scaler);
-        return 0;
-    }
-    if (scaler->backoff_factor != 0.5f) {
+    if (scaler->scale_factor != 65536.0f || scaler->growth_factor != 2.0f ||
+        scaler->backoff_factor != 0.5f) {
         grad_scaler_free(scaler);
         return 0;
     }
@@ -258,20 +191,15 @@ static int test_flash_attention(void) {
     if (!mha)
         return 0;
 
-    int shape[]         = {1, 4, 32};
-    TensorConfig config = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* query = tensor_ones(shape, 3, &config);
-    Tensor* key   = tensor_ones(shape, 3, &config);
-    Tensor* value = tensor_ones(shape, 3, &config);
+    int shape[]   = {1, 4, 32};
+    Tensor* query = tensor_ones(shape, 3, &cpu_f32);
+    Tensor* key   = tensor_ones(shape, 3, &cpu_f32);
+    Tensor* value = tensor_ones(shape, 3, &cpu_f32);
 
     if (!query || !key || !value) {
-        if (query)
-            tensor_free(query);
-        if (key)
-            tensor_free(key);
-        if (value)
-            tensor_free(value);
+        tensor_free(query);
+        tensor_free(key);
+        tensor_free(value);
         module_free((Module*)mha);
         return 0;
     }
@@ -280,8 +208,7 @@ static int test_flash_attention(void) {
         .enabled = true, .block_size_q = 2, .block_size_kv = 2, .causal = false};
 
     Tensor* output = flash_attention_forward(mha, query, key, value, NULL, &fa_config);
-    if (output)
-        tensor_free(output);
+    tensor_free(output);
     tensor_free(query);
     tensor_free(key);
     tensor_free(value);
@@ -293,36 +220,27 @@ static int test_instancenorm2d(void) {
     InstanceNorm2d* inn = nn_instancenorm2d(16, 1e-5f, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!inn)
         return 0;
-    if (inn->num_features != 16) {
-        module_free((Module*)inn);
-        return 0;
-    }
+    int ok = inn->num_features == 16;
     module_free((Module*)inn);
-    return 1;
+    return ok;
 }
 
 static int test_rmsnorm(void) {
     RMSNorm* rn = nn_rmsnorm(64, 1e-6f, DTYPE_FLOAT32, DEVICE_CPU);
     if (!rn)
         return 0;
-    if (rn->normalized_shape != 64) {
-        module_free((Module*)rn);
-        return 0;
-    }
+    int ok = rn->normalized_shape == 64;
     module_free((Module*)rn);
-    return 1;
+    return ok;
 }
 
 static int test_flatten(void) {
     Flatten* fl = nn_flatten(1, -1);
     if (!fl)
         return 0;
-    if (fl->start_dim != 1 || fl->end_dim != -1) {
-        module_free((Module*)fl);
-        return 0;
-    }
+    int ok = fl->start_dim == 1 && fl->end_dim == -1;
     module_free((Module*)fl);
-    return 1;
+    return ok;
 }
 
 static int test_identity(void) {
@@ -338,51 +256,28 @@ static int test_identity(void) {
     }
 
     Tensor* output = module_forward((Module*)id, input);
-    if (output != input) {
-        tensor_free(input);
-        module_free((Module*)id);
-        return 0;
-    }
-
+    int ok         = output == input;
     tensor_free(input);
     module_free((Module*)id);
-    return 1;
+    return ok;
 }
 
 static int test_batchnorm1d(void) {
     BatchNorm1d* bn = nn_batchnorm1d(32, 1e-5f, 0.1f, true, true, DTYPE_FLOAT32, DEVICE_CPU);
     if (!bn)
         return 0;
-    if (bn->num_features != 32) {
-        module_free((Module*)bn);
-        return 0;
-    }
-    if (!bn->affine) {
-        module_free((Module*)bn);
-        return 0;
-    }
-    if (!bn->track_running_stats) {
-        module_free((Module*)bn);
-        return 0;
-    }
+    int ok = bn->num_features == 32 && bn->affine && bn->track_running_stats;
     module_free((Module*)bn);
-    return 1;
+    return ok;
 }
 
 static int test_prelu(void) {
     PReLU* pr = nn_prelu(1, 0.25f, DTYPE_FLOAT32, DEVICE_CPU);
     if (!pr)
         return 0;
-    if (pr->num_parameters_ != 1) {
-        module_free((Module*)pr);
-        return 0;
-    }
-    if (!pr->alpha) {
-        module_free((Module*)pr);
-        return 0;
-    }
+    int ok = pr->num_parameters_ == 1 && pr->alpha;
     module_free((Module*)pr);
-    return 1;
+    return ok;
 }
 
 static int test_triplet_loss(void) {
@@ -394,12 +289,9 @@ static int test_triplet_loss(void) {
     Tensor* positive = tensor_from_array_2d(pos_data, 1, 4);
     Tensor* negative = tensor_from_array_2d(neg_data, 1, 4);
     if (!anchor || !positive || !negative) {
-        if (anchor)
-            tensor_free(anchor);
-        if (positive)
-            tensor_free(positive);
-        if (negative)
-            tensor_free(negative);
+        tensor_free(anchor);
+        tensor_free(positive);
+        tensor_free(negative);
         return 0;
     }
 
@@ -429,12 +321,9 @@ static int test_cosine_embedding_loss(void) {
     Tensor* x2     = tensor_from_array_2d(x2_data, 1, 4);
     Tensor* target = tensor_from_array_2d(tgt_data, 1, 1);
     if (!x1 || !x2 || !target) {
-        if (x1)
-            tensor_free(x1);
-        if (x2)
-            tensor_free(x2);
-        if (target)
-            tensor_free(target);
+        tensor_free(x1);
+        tensor_free(x2);
+        tensor_free(target);
         return 0;
     }
 

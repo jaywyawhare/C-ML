@@ -8,9 +8,6 @@
 #include "autograd/autograd.h"
 #include "test_harness.h"
 
-static TensorConfig cpu_f32 = {
-    .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 /**
  * Fill a Linear layer's weight with `w` and its bias with `b` in place.
  * @param lin (Linear*)

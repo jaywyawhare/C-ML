@@ -10,36 +10,10 @@ static bool test_profile_create_free(void) {
     CMLAMDProfile* prof = cml_amd_profile_create();
     if (!prof)
         return false;
-    if (prof->capacity <= 0) {
-        cml_amd_profile_free(prof);
-        return false;
-    }
-    if (prof->num_entries != 0) {
-        cml_amd_profile_free(prof);
-        return false;
-    }
-    if (!prof->timestamps) {
-        cml_amd_profile_free(prof);
-        return false;
-    }
-    if (!prof->wave_counts) {
-        cml_amd_profile_free(prof);
-        return false;
-    }
-    if (!prof->busy_cycles) {
-        cml_amd_profile_free(prof);
-        return false;
-    }
-    if (!prof->mem_reads) {
-        cml_amd_profile_free(prof);
-        return false;
-    }
-    if (!prof->mem_writes) {
-        cml_amd_profile_free(prof);
-        return false;
-    }
+    bool ok = prof->capacity > 0 && prof->num_entries == 0 && prof->timestamps &&
+              prof->wave_counts && prof->busy_cycles && prof->mem_reads && prof->mem_writes;
     cml_amd_profile_free(prof);
-    return true;
+    return ok;
 }
 
 static bool test_profile_free_null(void) {
@@ -51,12 +25,9 @@ static bool test_profile_start_null(void) {
     if (cml_amd_profile_start(NULL, NULL) == 0)
         return false;
     CMLAMDProfile* prof = cml_amd_profile_create();
-    if (cml_amd_profile_start(prof, NULL) == 0) {
-        cml_amd_profile_free(prof);
-        return false;
-    }
+    bool ok             = cml_amd_profile_start(prof, NULL) != 0;
     cml_amd_profile_free(prof);
-    return true;
+    return ok;
 }
 
 static bool test_profile_stop_null(void) {

@@ -6,6 +6,7 @@
 
 #include "cml.h"
 #include "core/cml_flags.h"
+#include "test_harness.h"
 
 typedef Optimizer* (*OptFactory)(Parameter**, int);
 
@@ -103,14 +104,12 @@ static void run(OptFactory make, int steps, bool force_ir, float* out, int* out_
         xd[i] = 0.1f * (float)((i % 5) - 2);
     for (int i = 0; i < 8; i++)
         yd[i] = 0.1f * (float)((i % 3) - 1);
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int xs[] = {batch, 3}, ys[] = {batch, 2};
 
     int prev = force_ir ? cml_flag_push(CML_FLAG_FUSE_OPTIM, 1) : 0;
     for (int s = 0; s < steps; s++) {
-        Tensor* X    = cml_tensor(xd, xs, 2, &cfg);
-        Tensor* Y    = cml_tensor(yd, ys, 2, &cfg);
+        Tensor* X    = cml_tensor(xd, xs, 2, &cpu_f32);
+        Tensor* Y    = cml_tensor(yd, ys, 2, &cpu_f32);
         Tensor* pred = cml_nn_sequential_forward(m, X);
         Tensor* loss = cml_nn_mse_loss(pred, Y);
         cml_optim_zero_grad(opt);
