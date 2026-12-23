@@ -52,7 +52,32 @@ AOTCompileOptions cml_aot_default_options(void) {
     return opts;
 }
 
-#ifdef CML_HAS_LLVM_BACKEND
+typedef struct {
+    float* allocated;
+    float* aligned;
+    int64_t offset;
+    int64_t sizes[8];
+    int64_t strides[8];
+} AotMemRef;
+
+#define AOT_MEMREF_DECL                                                                            \
+    "typedef struct {\n"                                                                           \
+    "    float* allocated;\n"                                                                      \
+    "    float* aligned;\n"                                                                        \
+    "    int64_t offset;\n"                                                                        \
+    "    int64_t sizes[8];\n"                                                                      \
+    "    int64_t strides[8];\n"                                                                    \
+    "} %s;\n\n"
+
+/**
+ * Describe `n` contiguous elements at `data` to a compiled model.
+ * @param data (void*)
+ * @param n (int64_t)
+ * @return (AotMemRef)
+ */
+static AotMemRef aot_memref(void* data, int64_t n) {
+    return (AotMemRef){.allocated = data, .aligned = data, .sizes = {n}, .strides = {1}};
+}
 
 enum { AOT_KIND_INPUT = 0, AOT_KIND_OUTPUT = 1, AOT_KIND_INTERMEDIATE = 2, AOT_KIND_WEIGHT = 3 };
 
@@ -117,6 +142,39 @@ static bool aot_is_const(Tensor* t, Tensor* const* consts, int n) {
             return true;
     return false;
 }
+
+/**
+ * Map every node output, then every graph input as an input or a baked weight.
+ * @param m (AotBufMap*)
+ * @param ir (CMLGraph_t)
+ * @param consts (Tensor* const*) - graph inputs to bake
+ * @param num_consts (int)
+ * @param num_inputs (int*) - receives the number of unbaked inputs
+ * @return (bool)
+ */
+static bool aot_map_graph(AotBufMap* m, CMLGraph_t ir, Tensor* const* consts, int num_consts,
+                          int* num_inputs) {
+    int num_weights = 0;
+    *num_inputs     = 0;
+    for (struct IRNode* nd = ir->head; nd; nd = nd->next)
+        if (nd->output && !aot_map_find(m, nd->output) &&
+            !aot_map_add(m, nd->output, AOT_KIND_INTERMEDIATE, -1))
+            return false;
+    for (struct IRNode* nd = ir->head; nd; nd = nd->next) {
+        for (int k = 0; k < nd->num_inputs; k++) {
+            Tensor* in = nd->inputs ? nd->inputs[k] : NULL;
+            if (!in || aot_map_find(m, in))
+                continue;
+            bool baked = aot_is_const(in, consts, num_consts);
+            if (!aot_map_add(m, in, baked ? AOT_KIND_WEIGHT : AOT_KIND_INPUT,
+                             baked ? num_weights++ : (*num_inputs)++))
+                return false;
+        }
+    }
+    return true;
+}
+
+#ifdef CML_HAS_LLVM_BACKEND
 
 /**
  * Emit a baked weight as an aligned read-only byte array named w<index>.
@@ -412,12 +470,10 @@ static bool aot_emit_cat(FILE* cf, AotBufMap* map, struct IRNode* node, const ch
  * @param inner (int64_t)
  * @param init (const char*)
  * @param acc (const char*)
- * @param final_ (const char*)
  * @return (void)
  */
 static void aot_emit_reduce(FILE* cf, const char* name, const char* O, const char* A, int64_t outer,
-                            int64_t dim, int64_t inner, const char* init, const char* acc,
-                            const char* final_) {
+                            int64_t dim, int64_t inner, const char* init, const char* acc) {
     fprintf(cf, "    /* %s */\n", name);
     fprintf(cf, "    for (int64_t o = 0; o < %lld; o++)\n", (long long)outer);
     fprintf(cf, "      for (int64_t k = 0; k < %lld; k++) {\n", (long long)inner);
@@ -426,7 +482,7 @@ static void aot_emit_reduce(FILE* cf, const char* name, const char* O, const cha
             "        for (int64_t j = 0; j < %lld; j++) "
             "{ float v = %s[(o * %lld + j) * %lld + k]; acc = %s; }\n",
             (long long)dim, A, (long long)dim, (long long)inner, acc);
-    fprintf(cf, "        %s[o * %lld + k] = %s;\n", O, (long long)inner, final_);
+    fprintf(cf, "        %s[o * %lld + k] = acc;\n", O, (long long)inner);
     fprintf(cf, "      }\n");
 }
 
@@ -546,12 +602,18 @@ static bool aot_fused_operands_ok(struct IRNode* node, Tensor* output) {
 }
 
 /**
- * Whether every movement index map of a fused node is well formed and stays inside its operand.
+ * Whether a fused node has complete steps, usable operands and index maps inside those operands.
  * @param node struct IRNode*
  * @return bool
  */
-static bool aot_fused_index_maps_ok(struct IRNode* node) {
-    FusedElementwiseParams* fp = node->params;
+static bool aot_fused_node_ok(struct IRNode* node) {
+    FusedElementwiseParams* fp = node ? node->params : NULL;
+    if (!node || node->type != UOP_FUSED_ELEMENTWISE || !node->output ||
+        !aot_dtype_name(node->output->dtype) || !node->output->numel || !fp || fp->num_steps <= 0 ||
+        fp->num_steps > 256 || !fp->op || !fp->a || !fp->b || !fp->c || !node->inputs ||
+        node->num_inputs <= 0 || node->num_inputs > 32 ||
+        !aot_fused_operands_ok(node, node->output))
+        return false;
     if (fp->in_map && fp->num_in < node->num_inputs)
         return false;
     for (int k = 0; fp->in_map && k < node->num_inputs; k++)
@@ -569,19 +631,12 @@ static bool aot_fused_index_maps_ok(struct IRNode* node) {
  * @return bool
  */
 static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int index_base) {
-    FusedElementwiseParams* fp = node ? node->params : NULL;
-    if (!node || node->type != UOP_FUSED_ELEMENTWISE || !node->output ||
-        !aot_dtype_name(node->output->dtype) || !node->output->numel || !fp || fp->num_steps <= 0 ||
-        fp->num_steps > 256 || !fp->op || !fp->a || !fp->b || !fp->c || !node->inputs ||
-        node->num_inputs <= 0 || node->num_inputs > 32)
+    if (!aot_fused_node_ok(node))
         return false;
-    if (!aot_fused_operands_ok(node, node->output))
-        return false;
-    bool typed = node->output->dtype != DTYPE_FLOAT32;
+    FusedElementwiseParams* fp = node->params;
+    bool typed                 = node->output->dtype != DTYPE_FLOAT32;
     for (int k = 0; k < node->num_inputs; k++)
         typed |= node->inputs[k]->dtype != DTYPE_FLOAT32;
-    if (!aot_fused_index_maps_ok(node))
-        return false;
     fprintf(cf, "    {\n");
     const char* start = index_base >= 0 ? "outputs[0]->sizes[1]" : "0";
     for (int k = 0; fp->in_map && k < node->num_inputs; k++) {
@@ -707,9 +762,6 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
     return true;
 }
 
-#endif
-
-#ifdef CML_HAS_LLVM_BACKEND
 /**
  * Whether an op yields a truth value, so its operands and result may be boolean.
  * @param type UOpType
@@ -731,6 +783,79 @@ static bool aot_is_mask_op(UOpType type) {
         return false;
     }
 }
+
+static const char* const g_aot_binary_expr[UOP_COUNT] = {
+    [UOP_ADD]         = "a + b",
+    [UOP_SUB]         = "a - b",
+    [UOP_MUL]         = "a * b",
+    [UOP_DIV]         = "a / b",
+    [UOP_MAX]         = "((a != a) || (b != b)) ? (a + b) : (a > b ? a : b)",
+    [UOP_MINIMUM]     = "((a != a) || (b != b)) ? (a + b) : (a < b ? a : b)",
+    [UOP_POW]         = "powf(a, b)",
+    [UOP_MOD]         = "fmodf(a, b)",
+    [UOP_IDIV]        = "floorf(a / b)",
+    [UOP_COPYSIGN]    = "copysignf(a, b)",
+    [UOP_LOGADDEXP]   = "isinf(fmaxf(a, b)) ? fmaxf(a, b) : fmaxf(a, b) + "
+                        "logf(expf(a - fmaxf(a, b)) + expf(b - fmaxf(a, b)))",
+    [UOP_CMPLT]       = "a < b ? 1.0f : 0.0f",
+    [UOP_CMPLE]       = "a <= b ? 1.0f : 0.0f",
+    [UOP_CMPGT]       = "a > b ? 1.0f : 0.0f",
+    [UOP_CMPGE]       = "a >= b ? 1.0f : 0.0f",
+    [UOP_CMPEQ]       = "a == b ? 1.0f : 0.0f",
+    [UOP_CMPNE]       = "a != b ? 1.0f : 0.0f",
+    [UOP_LOGICAL_AND] = "(a != 0.0f && b != 0.0f) ? 1.0f : 0.0f",
+    [UOP_LOGICAL_OR]  = "(a != 0.0f || b != 0.0f) ? 1.0f : 0.0f",
+};
+
+static const char* const g_aot_unary_expr[UOP_COUNT] = {
+    [UOP_NEG]          = "-x",
+    [UOP_EXP]          = "expf(x)",
+    [UOP_LOG]          = "logf(x)",
+    [UOP_SQRT]         = "sqrtf(x)",
+    [UOP_RECIP]        = "1.0f / x",
+    [UOP_ABS]          = "fabsf(x)",
+    [UOP_SIN]          = "sinf(x)",
+    [UOP_COS]          = "cosf(x)",
+    [UOP_TAN]          = "tanf(x)",
+    [UOP_TANH]         = "tanhf(x)",
+    [UOP_SIGMOID]      = "_cml_sigmoid(x)",
+    [UOP_SIGN]         = "(float)((x > 0.0f) - (x < 0.0f))",
+    [UOP_FLOOR]        = "floorf(x)",
+    [UOP_CEIL]         = "ceilf(x)",
+    [UOP_ROUND]        = "rintf(x)",
+    [UOP_LOG2]         = "log2f(x)",
+    [UOP_EXP2]         = "exp2f(x)",
+    [UOP_ASIN]         = "asinf(x)",
+    [UOP_ACOS]         = "acosf(x)",
+    [UOP_ATAN]         = "atanf(x)",
+    [UOP_SQUARE]       = "x * x",
+    [UOP_RSQRT]        = "1.0f / sqrtf(x)",
+    [UOP_ERF]          = "erff(x)",
+    [UOP_ERFC]         = "erfcf(x)",
+    [UOP_LOG10]        = "log10f(x)",
+    [UOP_SINH]         = "sinhf(x)",
+    [UOP_COSH]         = "coshf(x)",
+    [UOP_ASINH]        = "asinhf(x)",
+    [UOP_ACOSH]        = "acoshf(x)",
+    [UOP_ATANH]        = "atanhf(x)",
+    [UOP_TRUNC]        = "truncf(x)",
+    [UOP_ISINF]        = "isinf(x) ? 1.0f : 0.0f",
+    [UOP_ISNAN]        = "isnan(x) ? 1.0f : 0.0f",
+    [UOP_ISFINITE]     = "isfinite(x) ? 1.0f : 0.0f",
+    [UOP_LOGICAL_NOT]  = "x == 0.0f ? 1.0f : 0.0f",
+    [UOP_RELU]         = "x < 0.0f ? 0.0f : x",
+    [UOP_RELU6]        = "x < 0.0f ? 0.0f : (x > 6.0f ? 6.0f : x)",
+    [UOP_HARD_SIGMOID] = "x < -3.0f ? 0.0f : (x > 3.0f ? 1.0f : (x + 3.0f) / 6.0f)",
+    [UOP_HARD_TANH]    = "x < -1.0f ? -1.0f : (x > 1.0f ? 1.0f : x)",
+    [UOP_SOFTPLUS]     = "_cml_softplus(x)",
+    [UOP_SOFTSIGN]     = "x / (1.0f + fabsf(x))",
+    [UOP_LOGSIGMOID]   = "-_cml_softplus(-x)",
+    [UOP_QUICK_GELU]   = "x * _cml_sigmoid(1.702f * x)",
+    [UOP_MISH]         = "x * tanhf(_cml_softplus(x))",
+    [UOP_SILU]         = "x * _cml_sigmoid(x)",
+    [UOP_HARDSWISH]    = "x < -3.0f ? 0.0f : (x > 3.0f ? x : x * (x + 3.0f) / 6.0f)",
+    [UOP_SELU]         = "1.05070098f * (x > 0.0f ? x : 1.67326324f * (expf(x) - 1.0f))",
+};
 
 /**
  * Write the complete C source for a graph to cf.
@@ -755,27 +880,10 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
         return false;
     }
 
-    for (struct IRNode* nd = ir->head; nd; nd = nd->next) {
-        if (nd->output && !aot_map_find(&map, nd->output) &&
-            !aot_map_add(&map, nd->output, AOT_KIND_INTERMEDIATE, -1)) {
-            free(map.items);
-            return false;
-        }
-    }
-
-    int num_inputs = 0, num_weights = 0;
-    for (struct IRNode* nd = ir->head; nd; nd = nd->next) {
-        for (int k = 0; k < nd->num_inputs; k++) {
-            Tensor* in = (nd->inputs) ? nd->inputs[k] : NULL;
-            if (!in || aot_map_find(&map, in))
-                continue;
-            bool baked = aot_is_const(in, consts, num_consts);
-            if (!aot_map_add(&map, in, baked ? AOT_KIND_WEIGHT : AOT_KIND_INPUT,
-                             baked ? num_weights++ : num_inputs++)) {
-                free(map.items);
-                return false;
-            }
-        }
+    int num_inputs;
+    if (!aot_map_graph(&map, ir, consts, num_consts, &num_inputs)) {
+        free(map.items);
+        return false;
     }
 
     {
@@ -806,13 +914,7 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
                 math_ops[k], math_ops[k]);
     fprintf(cf, "#define pow(x,y) _Generic((x), float: powf, default: pow)(x,y)\n");
 
-    fprintf(cf, "typedef struct {\n");
-    fprintf(cf, "    float* allocated;\n");
-    fprintf(cf, "    float* aligned;\n");
-    fprintf(cf, "    int64_t offset;\n");
-    fprintf(cf, "    int64_t sizes[8];\n");
-    fprintf(cf, "    int64_t strides[8];\n");
-    fprintf(cf, "} MemRef;\n\n");
+    fprintf(cf, AOT_MEMREF_DECL, "MemRef");
     {
         Tensor* o = tail->output;
         fprintf(cf, "const int cml_model_output_dtype = %d;\n", (int)o->dtype);
@@ -905,33 +1007,11 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
         if (in1)
             aot_ptr_expr(&map, in1, b, sizeof(b));
 
-        bool needs_binary = false;
-        switch (node->type) {
-        case UOP_ADD:
-        case UOP_SUB:
-        case UOP_MUL:
-        case UOP_DIV:
-        case UOP_MAX:
-        case UOP_MINIMUM:
-        case UOP_POW:
-        case UOP_MOD:
-        case UOP_IDIV:
-        case UOP_COPYSIGN:
-        case UOP_LOGADDEXP:
-        case UOP_CMPLT:
-        case UOP_CMPLE:
-        case UOP_CMPGT:
-        case UOP_CMPGE:
-        case UOP_CMPEQ:
-        case UOP_CMPNE:
-        case UOP_LOGICAL_AND:
-        case UOP_LOGICAL_OR:
-            needs_binary = true;
-            break;
-        default:
-            break;
-        }
-        if (needs_binary && !in1) {
+        bool known              = (unsigned)node->type < UOP_COUNT;
+        const char* binary_expr = known ? g_aot_binary_expr[node->type] : NULL;
+        const char* unary_expr  = known ? g_aot_unary_expr[node->type] : NULL;
+        const char* op_name     = uop_type_to_string(node->type);
+        if (binary_expr && !in1) {
             LOG_ERROR("AOT: binary UOp %d is missing its second input", (int)node->type);
             emit_ok = false;
             break;
@@ -957,223 +1037,6 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
         case UOP_FUSED_ELEMENTWISE:
             emit_ok = aot_emit_fused(cf, &map, node, opts->runtime_index_maps ? num_inputs : -1);
             break;
-        case UOP_ADD:
-            emit_ok = aot_emit_binary(cf, "ADD", o, a, b, in0, in1, node->output, "a + b");
-            break;
-        case UOP_SUB:
-            emit_ok = aot_emit_binary(cf, "SUB", o, a, b, in0, in1, node->output, "a - b");
-            break;
-        case UOP_MUL:
-            emit_ok = aot_emit_binary(cf, "MUL", o, a, b, in0, in1, node->output, "a * b");
-            break;
-        case UOP_DIV:
-            emit_ok = aot_emit_binary(cf, "DIV", o, a, b, in0, in1, node->output, "a / b");
-            break;
-        case UOP_MAX:
-            emit_ok = aot_emit_binary(cf, "MAX", o, a, b, in0, in1, node->output,
-                                      "((a != a) || (b != b)) ? (a + b) : (a > b ? a : b)");
-            break;
-        case UOP_MINIMUM:
-            emit_ok = aot_emit_binary(cf, "MINIMUM", o, a, b, in0, in1, node->output,
-                                      "((a != a) || (b != b)) ? (a + b) : (a < b ? a : b)");
-            break;
-        case UOP_POW:
-            emit_ok = aot_emit_binary(cf, "POW", o, a, b, in0, in1, node->output, "powf(a, b)");
-            break;
-        case UOP_MOD:
-            emit_ok = aot_emit_binary(cf, "MOD", o, a, b, in0, in1, node->output, "fmodf(a, b)");
-            break;
-        case UOP_IDIV:
-            emit_ok = aot_emit_binary(cf, "IDIV", o, a, b, in0, in1, node->output, "floorf(a / b)");
-            break;
-        case UOP_COPYSIGN:
-            emit_ok =
-                aot_emit_binary(cf, "COPYSIGN", o, a, b, in0, in1, node->output, "copysignf(a, b)");
-            break;
-        case UOP_LOGADDEXP:
-            emit_ok = aot_emit_binary(cf, "LOGADDEXP", o, a, b, in0, in1, node->output,
-                                      "isinf(fmaxf(a, b)) ? fmaxf(a, b) : fmaxf(a, b) + "
-                                      "logf(expf(a - fmaxf(a, b)) + expf(b - fmaxf(a, b)))");
-            break;
-        case UOP_CMPLT:
-            emit_ok = aot_emit_binary(cf, "CMPLT", o, a, b, in0, in1, node->output,
-                                      "a < b ? 1.0f : 0.0f");
-            break;
-        case UOP_CMPLE:
-            emit_ok = aot_emit_binary(cf, "CMPLE", o, a, b, in0, in1, node->output,
-                                      "a <= b ? 1.0f : 0.0f");
-            break;
-        case UOP_CMPGT:
-            emit_ok = aot_emit_binary(cf, "CMPGT", o, a, b, in0, in1, node->output,
-                                      "a > b ? 1.0f : 0.0f");
-            break;
-        case UOP_CMPGE:
-            emit_ok = aot_emit_binary(cf, "CMPGE", o, a, b, in0, in1, node->output,
-                                      "a >= b ? 1.0f : 0.0f");
-            break;
-        case UOP_CMPEQ:
-            emit_ok = aot_emit_binary(cf, "CMPEQ", o, a, b, in0, in1, node->output,
-                                      "a == b ? 1.0f : 0.0f");
-            break;
-        case UOP_CMPNE:
-            emit_ok = aot_emit_binary(cf, "CMPNE", o, a, b, in0, in1, node->output,
-                                      "a != b ? 1.0f : 0.0f");
-            break;
-        case UOP_LOGICAL_AND:
-            emit_ok = aot_emit_binary(cf, "LOGICAL_AND", o, a, b, in0, in1, node->output,
-                                      "(a != 0.0f && b != 0.0f) ? 1.0f : 0.0f");
-            break;
-        case UOP_LOGICAL_OR:
-            emit_ok = aot_emit_binary(cf, "LOGICAL_OR", o, a, b, in0, in1, node->output,
-                                      "(a != 0.0f || b != 0.0f) ? 1.0f : 0.0f");
-            break;
-
-        case UOP_NEG:
-            aot_emit_unary(cf, "NEG", o, a, n, "-x");
-            break;
-        case UOP_EXP:
-            aot_emit_unary(cf, "EXP", o, a, n, "expf(x)");
-            break;
-        case UOP_LOG:
-            aot_emit_unary(cf, "LOG", o, a, n, "logf(x)");
-            break;
-        case UOP_SQRT:
-            aot_emit_unary(cf, "SQRT", o, a, n, "sqrtf(x)");
-            break;
-        case UOP_RECIP:
-            aot_emit_unary(cf, "RECIP", o, a, n, "1.0f / x");
-            break;
-        case UOP_ABS:
-            aot_emit_unary(cf, "ABS", o, a, n, "fabsf(x)");
-            break;
-        case UOP_SIN:
-            aot_emit_unary(cf, "SIN", o, a, n, "sinf(x)");
-            break;
-        case UOP_COS:
-            aot_emit_unary(cf, "COS", o, a, n, "cosf(x)");
-            break;
-        case UOP_TAN:
-            aot_emit_unary(cf, "TAN", o, a, n, "tanf(x)");
-            break;
-        case UOP_TANH:
-            aot_emit_unary(cf, "TANH", o, a, n, "tanhf(x)");
-            break;
-        case UOP_SIGMOID:
-            aot_emit_unary(cf, "SIGMOID", o, a, n, "_cml_sigmoid(x)");
-            break;
-        case UOP_SIGN:
-            aot_emit_unary(cf, "SIGN", o, a, n, "(float)((x > 0.0f) - (x < 0.0f))");
-            break;
-        case UOP_FLOOR:
-            aot_emit_unary(cf, "FLOOR", o, a, n, "floorf(x)");
-            break;
-        case UOP_CEIL:
-            aot_emit_unary(cf, "CEIL", o, a, n, "ceilf(x)");
-            break;
-        case UOP_ROUND:
-            aot_emit_unary(cf, "ROUND", o, a, n, "rintf(x)");
-            break;
-        case UOP_LOG2:
-            aot_emit_unary(cf, "LOG2", o, a, n, "log2f(x)");
-            break;
-        case UOP_EXP2:
-            aot_emit_unary(cf, "EXP2", o, a, n, "exp2f(x)");
-            break;
-        case UOP_ASIN:
-            aot_emit_unary(cf, "ASIN", o, a, n, "asinf(x)");
-            break;
-        case UOP_ACOS:
-            aot_emit_unary(cf, "ACOS", o, a, n, "acosf(x)");
-            break;
-        case UOP_ATAN:
-            aot_emit_unary(cf, "ATAN", o, a, n, "atanf(x)");
-            break;
-        case UOP_SQUARE:
-            aot_emit_unary(cf, "SQUARE", o, a, n, "x * x");
-            break;
-        case UOP_RSQRT:
-            aot_emit_unary(cf, "RSQRT", o, a, n, "1.0f / sqrtf(x)");
-            break;
-        case UOP_ERF:
-            aot_emit_unary(cf, "ERF", o, a, n, "erff(x)");
-            break;
-        case UOP_ERFC:
-            aot_emit_unary(cf, "ERFC", o, a, n, "erfcf(x)");
-            break;
-        case UOP_LOG10:
-            aot_emit_unary(cf, "LOG10", o, a, n, "log10f(x)");
-            break;
-        case UOP_SINH:
-            aot_emit_unary(cf, "SINH", o, a, n, "sinhf(x)");
-            break;
-        case UOP_COSH:
-            aot_emit_unary(cf, "COSH", o, a, n, "coshf(x)");
-            break;
-        case UOP_ASINH:
-            aot_emit_unary(cf, "ASINH", o, a, n, "asinhf(x)");
-            break;
-        case UOP_ACOSH:
-            aot_emit_unary(cf, "ACOSH", o, a, n, "acoshf(x)");
-            break;
-        case UOP_ATANH:
-            aot_emit_unary(cf, "ATANH", o, a, n, "atanhf(x)");
-            break;
-        case UOP_TRUNC:
-            aot_emit_unary(cf, "TRUNC", o, a, n, "truncf(x)");
-            break;
-        case UOP_ISINF:
-            aot_emit_unary(cf, "ISINF", o, a, n, "isinf(x) ? 1.0f : 0.0f");
-            break;
-        case UOP_ISNAN:
-            aot_emit_unary(cf, "ISNAN", o, a, n, "isnan(x) ? 1.0f : 0.0f");
-            break;
-        case UOP_ISFINITE:
-            aot_emit_unary(cf, "ISFINITE", o, a, n, "isfinite(x) ? 1.0f : 0.0f");
-            break;
-        case UOP_LOGICAL_NOT:
-            aot_emit_unary(cf, "LOGICAL_NOT", o, a, n, "x == 0.0f ? 1.0f : 0.0f");
-            break;
-
-        case UOP_RELU:
-            aot_emit_unary(cf, "RELU", o, a, n, "x < 0.0f ? 0.0f : x");
-            break;
-        case UOP_RELU6:
-            aot_emit_unary(cf, "RELU6", o, a, n, "x < 0.0f ? 0.0f : (x > 6.0f ? 6.0f : x)");
-            break;
-        case UOP_HARD_SIGMOID:
-            aot_emit_unary(cf, "HARD_SIGMOID", o, a, n,
-                           "x < -3.0f ? 0.0f : (x > 3.0f ? 1.0f : (x + 3.0f) / 6.0f)");
-            break;
-        case UOP_HARD_TANH:
-            aot_emit_unary(cf, "HARD_TANH", o, a, n, "x < -1.0f ? -1.0f : (x > 1.0f ? 1.0f : x)");
-            break;
-        case UOP_SOFTPLUS:
-            aot_emit_unary(cf, "SOFTPLUS", o, a, n, "_cml_softplus(x)");
-            break;
-        case UOP_SOFTSIGN:
-            aot_emit_unary(cf, "SOFTSIGN", o, a, n, "x / (1.0f + fabsf(x))");
-            break;
-        case UOP_LOGSIGMOID:
-            aot_emit_unary(cf, "LOGSIGMOID", o, a, n, "-_cml_softplus(-x)");
-            break;
-        case UOP_QUICK_GELU:
-            aot_emit_unary(cf, "QUICK_GELU", o, a, n, "x * _cml_sigmoid(1.702f * x)");
-            break;
-        case UOP_MISH:
-            aot_emit_unary(cf, "MISH", o, a, n, "x * tanhf(_cml_softplus(x))");
-            break;
-        case UOP_SILU:
-            aot_emit_unary(cf, "SILU", o, a, n, "x * _cml_sigmoid(x)");
-            break;
-        case UOP_HARDSWISH:
-            aot_emit_unary(cf, "HARDSWISH", o, a, n,
-                           "x < -3.0f ? 0.0f : (x > 3.0f ? x : x * (x + 3.0f) / 6.0f)");
-            break;
-        case UOP_SELU:
-            aot_emit_unary(cf, "SELU", o, a, n,
-                           "1.05070098f * (x > 0.0f ? x : 1.67326324f * (expf(x) - 1.0f))");
-            break;
-
         case UOP_CLAMP: {
             ClampParams* p = (ClampParams*)node->params;
             float lo = p ? p->min_val : 0.0f, hi = p ? p->max_val : 0.0f;
@@ -1244,10 +1107,7 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
                 emit_ok = false;
                 break;
             }
-            fprintf(cf, "    /* %s (copy) */\n",
-                    node->type == UOP_RESHAPE   ? "RESHAPE"
-                    : node->type == UOP_FLATTEN ? "FLATTEN"
-                                                : "UNFLATTEN");
+            fprintf(cf, "    /* %s (copy) */\n", op_name);
             fprintf(cf, "    memcpy(%s, %s, %lld * sizeof(float));\n", o, a,
                     (long long)(na < n ? na : n));
             break;
@@ -1337,6 +1197,17 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
                 emit_ok = false;
                 break;
             }
+            const char *init = "0.0f", *acc = "acc + v";
+            if (node->type == UOP_PROD) {
+                init = "1.0f";
+                acc  = "acc * v";
+            } else if (node->type == UOP_MAX_REDUCE) {
+                init = "-INFINITY";
+                acc  = "(v != v || v > acc) ? v : acc";
+            } else if (node->type == UOP_MIN_REDUCE) {
+                init = "INFINITY";
+                acc  = "(v != v || v < acc) ? v : acc";
+            }
             ReduceParams* p = (ReduceParams*)node->params;
             int nd          = in0->ndim;
             int64_t outer = 1, dim = na, inner = 1;
@@ -1389,42 +1260,9 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
                         s *= in0->shape[d];
                     }
                 }
-                const char *mname, *minit, *macc;
-                switch (node->type) {
-                case UOP_SUM:
-                case UOP_MEAN:
-                    mname = "SUM";
-                    minit = "0.0f";
-                    macc  = "acc + v";
-                    break;
-                case UOP_PROD:
-                    mname = "PROD";
-                    minit = "1.0f";
-                    macc  = "acc * v";
-                    break;
-                case UOP_MAX_REDUCE:
-                    mname = "MAX_REDUCE";
-                    minit = "-INFINITY";
-                    macc  = "(v != v || v > acc) ? v : acc";
-                    break;
-                case UOP_MIN_REDUCE:
-                    mname = "MIN_REDUCE";
-                    minit = "INFINITY";
-                    macc  = "(v != v || v < acc) ? v : acc";
-                    break;
-                default:
-                    LOG_ERROR("AOT: unhandled reduction");
-                    emit_ok = false;
-                    mname   = "";
-                    minit   = "";
-                    macc    = "";
-                    break;
-                }
-                if (!emit_ok)
-                    break;
-                fprintf(cf, "    /* %s (multi-dim) */\n", mname);
+                fprintf(cf, "    /* %s (multi-dim) */\n", node->type == UOP_MEAN ? "SUM" : op_name);
                 fprintf(cf, "    for (int64_t i = 0; i < %lld; i++) %s[i] = %s;\n", (long long)n, o,
-                        minit);
+                        init);
                 fprintf(cf, "    for (int64_t idx = 0; idx < %lld; idx++) {\n", (long long)na);
                 fprintf(cf, "        int64_t rem = idx, out_off = 0;\n");
                 for (int d = 0; d < nd; d++) {
@@ -1435,7 +1273,7 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
                 }
                 fprintf(cf, "        float v = %s[idx];\n", a);
                 fprintf(cf, "        float acc = %s[out_off];\n", o);
-                fprintf(cf, "        %s[out_off] = %s;\n", o, macc);
+                fprintf(cf, "        %s[out_off] = %s;\n", o, acc);
                 fprintf(cf, "    }\n");
                 if (node->type == UOP_MEAN) {
                     fprintf(cf, "    for (int64_t i = 0; i < %lld; i++) %s[i] /= %lld.0f;\n",
@@ -1443,43 +1281,8 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
                 }
                 break;
             }
-            const char *name, *init, *acc, *fin = "acc";
-            switch (node->type) {
-            case UOP_SUM:
-                name = "SUM";
-                init = "0.0f";
-                acc  = "acc + v";
-                break;
-            case UOP_MEAN:
-                name = "MEAN";
-                init = "0.0f";
-                acc  = "acc + v";
-                break;
-            case UOP_PROD:
-                name = "PROD";
-                init = "1.0f";
-                acc  = "acc * v";
-                break;
-            case UOP_MAX_REDUCE:
-                name = "MAX_REDUCE";
-                init = "-INFINITY";
-                acc  = "(v != v || v > acc) ? v : acc";
-                break;
-            case UOP_MIN_REDUCE:
-                name = "MIN_REDUCE";
-                init = "INFINITY";
-                acc  = "(v != v || v < acc) ? v : acc";
-                break;
-            default:
-                LOG_ERROR("AOT: unhandled reduction %s", uop_type_to_string(node->type));
-                emit_ok = false;
-                name    = "SUM";
-                init    = "0.0f";
-                acc     = "acc + v";
-                break;
-            }
             if (node->type == UOP_SUM || node->type == UOP_MEAN) {
-                fprintf(cf, "    /* %s */\n", name);
+                fprintf(cf, "    /* %s */\n", op_name);
                 fprintf(cf, "    for (int64_t o = 0; o < %lld; o++)\n", (long long)outer);
                 fprintf(cf, "      for (int64_t k = 0; k < %lld; k++) {\n", (long long)inner);
                 fprintf(cf,
@@ -1493,7 +1296,7 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
                     fprintf(cf, "        %s[o * %lld + k] = acc;\n", o, (long long)inner);
                 fprintf(cf, "      }\n");
             } else {
-                aot_emit_reduce(cf, name, o, a, outer, dim, inner, init, acc, fin);
+                aot_emit_reduce(cf, op_name, o, a, outer, dim, inner, init, acc);
             }
             break;
         }
@@ -1574,6 +1377,15 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
         }
 
         default:
+            if (binary_expr) {
+                emit_ok =
+                    aot_emit_binary(cf, op_name, o, a, b, in0, in1, node->output, binary_expr);
+                break;
+            }
+            if (unary_expr) {
+                aot_emit_unary(cf, op_name, o, a, n, unary_expr);
+                break;
+            }
             LOG_ERROR("AOT: unsupported UOp %d has no C-codegen path", (int)node->type);
             emit_ok = false;
             break;
@@ -1787,14 +1599,6 @@ int cml_aot_compile(CMLGraph_t ir, const char* output_path, const AOTCompileOpti
 #ifdef CML_HAS_LLVM_BACKEND
 #define AOT_PARALLEL_MIN_ELEMS 32768
 
-typedef struct {
-    float* allocated;
-    float* aligned;
-    int64_t offset;
-    int64_t sizes[8];
-    int64_t strides[8];
-} AotMemRef;
-
 typedef int (*AotFusedFn)(AotMemRef**, AotMemRef**);
 
 typedef struct {
@@ -1820,9 +1624,6 @@ static void aot_fused_chunk(void* data, size_t start, size_t end) {
     AotMemRef* outs[1] = {&out};
     L->fn(L->in, outs);
 }
-#endif
-
-#ifdef CML_HAS_LLVM_BACKEND
 static pthread_mutex_t g_aot_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_aot_cache_once  = PTHREAD_ONCE_INIT;
 
@@ -2021,11 +1822,7 @@ static CMLAOTModel* aot_cache_get(CMLKernelCache* cache, uint64_t key, const cha
  */
 CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
 #ifdef CML_HAS_LLVM_BACKEND
-    FusedElementwiseParams* fp = node ? node->params : NULL;
-    if (!node || node->type != UOP_FUSED_ELEMENTWISE || !node->output || !fp ||
-        fp->num_steps <= 0 || fp->num_steps > 256 || !fp->op || !fp->a || !fp->b || !fp->c ||
-        !node->inputs || node->num_inputs <= 0 || node->num_inputs > 32 ||
-        !aot_fused_operands_ok(node, node->output) || !aot_fused_index_maps_ok(node))
+    if (!aot_fused_node_ok(node))
         return NULL;
     size_t desc_len = 0;
     char* desc      = aot_fused_key(node, &desc_len);
@@ -2121,25 +1918,15 @@ int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* outpu
         uniq[L.n] = in;
         if (!in->data)
             return -1;
-        L.desc[L.n].allocated = L.desc[L.n].aligned = (float*)in->data;
-        L.desc[L.n].sizes[0]                        = (int64_t)in->numel;
-        L.desc[L.n].strides[0]                      = 1;
-        L.n++;
+        L.desc[L.n++] = aot_memref(in->data, (int64_t)in->numel);
     }
     FusedElementwiseParams* fp = node->params;
-    for (int k = 0; k < node->num_inputs && fp->in_map; k++) {
-        if (!fp->in_map[k])
-            continue;
-        L.desc[L.n].allocated = L.desc[L.n].aligned = (float*)(void*)fp->in_map[k];
-        L.desc[L.n].sizes[0]                        = fp->in_map[k][0];
-        L.desc[L.n].strides[0]                      = 1;
-        L.n++;
-    }
+    for (int k = 0; k < node->num_inputs && fp->in_map; k++)
+        if (fp->in_map[k])
+            L.desc[L.n++] = aot_memref(fp->in_map[k], fp->in_map[k][0]);
     for (int i = 0; i < L.n; i++)
         L.in[i] = &L.desc[i];
-    L.out.allocated = L.out.aligned = (float*)output->data;
-    L.out.sizes[0]                  = (int64_t)output->numel;
-    L.out.strides[0]                = 1;
+    L.out = aot_memref(output->data, (int64_t)output->numel);
     if (output->numel < AOT_PARALLEL_MIN_ELEMS)
         aot_fused_chunk(&L, 0, output->numel);
     else
@@ -2314,20 +2101,12 @@ int cml_aot_execute(CMLAOTModel* model, Tensor** inputs, int num_inputs, Tensor*
     if (!aot_signature_matches(model, inputs, num_inputs, outputs, num_outputs))
         return -1;
 
-    typedef struct {
-        float* allocated;
-        float* aligned;
-        int64_t offset;
-        int64_t sizes[8];
-        int64_t strides[8];
-    } MemRef;
-
-    int total         = num_inputs + num_outputs;
-    MemRef* descs     = calloc((size_t)total, sizeof(MemRef));
-    MemRef** in_ptrs  = calloc((size_t)(num_inputs > 0 ? num_inputs : 1), sizeof(MemRef*));
-    MemRef** out_ptrs = calloc((size_t)(num_outputs > 0 ? num_outputs : 1), sizeof(MemRef*));
-    Tensor** dense    = calloc((size_t)(num_inputs > 0 ? num_inputs : 1), sizeof(Tensor*));
-    int rc            = descs && in_ptrs && out_ptrs && dense ? 0 : -1;
+    int total            = num_inputs + num_outputs;
+    AotMemRef* descs     = calloc((size_t)total, sizeof(AotMemRef));
+    AotMemRef** in_ptrs  = calloc((size_t)(num_inputs > 0 ? num_inputs : 1), sizeof(AotMemRef*));
+    AotMemRef** out_ptrs = calloc((size_t)(num_outputs > 0 ? num_outputs : 1), sizeof(AotMemRef*));
+    Tensor** dense       = calloc((size_t)(num_inputs > 0 ? num_inputs : 1), sizeof(Tensor*));
+    int rc               = descs && in_ptrs && out_ptrs && dense ? 0 : -1;
 
     for (int i = 0; i < total && rc == 0; i++) {
         Tensor* t = i < num_inputs ? inputs[i] : outputs[i - num_inputs];
@@ -2342,11 +2121,7 @@ int cml_aot_execute(CMLAOTModel* model, Tensor** inputs, int num_inputs, Tensor*
             rc = -1;
             break;
         }
-        descs[i].allocated  = (float*)t->data;
-        descs[i].aligned    = (float*)t->data;
-        descs[i].offset     = 0;
-        descs[i].sizes[0]   = (int64_t)t->numel;
-        descs[i].strides[0] = 1;
+        descs[i] = aot_memref(t->data, (int64_t)t->numel);
         if (i < num_inputs)
             in_ptrs[i] = &descs[i];
         else
@@ -2354,7 +2129,7 @@ int cml_aot_execute(CMLAOTModel* model, Tensor** inputs, int num_inputs, Tensor*
     }
 
     if (rc == 0) {
-        typedef int (*ForwardFn)(MemRef**, MemRef**);
+        typedef int (*ForwardFn)(AotMemRef**, AotMemRef**);
         ForwardFn fn = (ForwardFn)model->forward_fn;
         int status   = fn(in_ptrs, out_ptrs);
         if (model->input_numel && status != 0) {
@@ -2425,57 +2200,9 @@ int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* 
 
     int num_inputs = 0, num_outputs = 1;
     if (ir) {
-        int produced_cap = 0, produced_cnt = 0;
-        Tensor** produced = NULL;
-        for (struct IRNode* nd = ir->head; nd; nd = nd->next) {
-            if (!nd->output)
-                continue;
-            if (produced_cnt == produced_cap) {
-                produced_cap = produced_cap ? produced_cap * 2 : 16;
-                Tensor** np  = realloc(produced, (size_t)produced_cap * sizeof(Tensor*));
-                if (!np)
-                    break;
-                produced = np;
-            }
-            produced[produced_cnt++] = nd->output;
-        }
-        int seen_cap = 0, seen_cnt = 0;
-        Tensor** seen = NULL;
-        for (struct IRNode* nd = ir->head; nd; nd = nd->next) {
-            for (int k = 0; k < nd->num_inputs; k++) {
-                Tensor* in = nd->inputs ? nd->inputs[k] : NULL;
-                if (!in)
-                    continue;
-                bool is_produced = false;
-                for (int i = 0; i < produced_cnt; i++)
-                    if (produced[i] == in) {
-                        is_produced = true;
-                        break;
-                    }
-                if (is_produced)
-                    continue;
-                bool already = false;
-                for (int i = 0; i < seen_cnt; i++)
-                    if (seen[i] == in) {
-                        already = true;
-                        break;
-                    }
-                if (already)
-                    continue;
-                if (seen_cnt == seen_cap) {
-                    int ncap    = seen_cap ? seen_cap * 2 : 16;
-                    Tensor** ns = realloc(seen, (size_t)ncap * sizeof(Tensor*));
-                    if (!ns)
-                        break;
-                    seen     = ns;
-                    seen_cap = ncap;
-                }
-                seen[seen_cnt++] = in;
-                num_inputs++;
-            }
-        }
-        free(produced);
-        free(seen);
+        AotBufMap map = {0};
+        aot_map_graph(&map, ir, NULL, 0, &num_inputs);
+        free(map.items);
     }
 
     fprintf(f, "/* Auto-generated CML AOT model header */\n");
@@ -2486,13 +2213,7 @@ int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* 
     fprintf(f, "extern \"C\" {\n");
     fprintf(f, "#endif\n\n");
 
-    fprintf(f, "typedef struct {\n");
-    fprintf(f, "    float* allocated;\n");
-    fprintf(f, "    float* aligned;\n");
-    fprintf(f, "    int64_t offset;\n");
-    fprintf(f, "    int64_t sizes[8];\n");
-    fprintf(f, "    int64_t strides[8];\n");
-    fprintf(f, "} CMLMemRef;\n\n");
+    fprintf(f, AOT_MEMREF_DECL, "CMLMemRef");
 
     fprintf(f,
             "/* Forward pass, 0 on success. inputs[] has %d entries, outputs[] has %d entry. */\n",
