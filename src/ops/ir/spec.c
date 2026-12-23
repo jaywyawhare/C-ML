@@ -97,8 +97,7 @@ static bool is_int_dtype(DType d) {
 }
 
 /**
- * Tensor-level checks: valid op types, correct input arity, no mixed int/float
- * binary ops, broadcast-compatible shapes, in-bounds reduce axes, and cycles.
+ * Check op types, arity, dtypes, shapes, reduce axes and cycles, adding errors to `result`.
  * @param graph (CMLGraph_t)
  * @param result (CMLSpecResult*)
  * @return (void)
@@ -196,8 +195,7 @@ static void validate_tensor_level(CMLGraph_t graph, CMLSpecResult* result) {
 }
 
 /**
- * Kernel-level checks: every node lands in a fusion group, no group references a
- * freed node, and no output buffer has a negative dimension.
+ * Check that fusion groups cover live nodes only and output shapes are valid.
  * @param graph (CMLGraph_t)
  * @param result (CMLSpecResult*)
  * @return (void)
@@ -272,8 +270,7 @@ static void validate_kernel_level(CMLGraph_t graph, CMLSpecResult* result) {
 }
 
 /**
- * Linear-level checks on each group's lowered program: LOADs have a matching
- * STORE and LOOP/ENDLOOP markers are balanced.
+ * Check that each lowered program pairs its LOADs with a STORE and balances its loops.
  * @param graph (CMLGraph_t)
  * @param result (CMLSpecResult*)
  * @return (void)
@@ -355,8 +352,7 @@ static void validate_linear_level(CMLGraph_t graph, CMLSpecResult* result) {
 }
 
 /**
- * Program-level checks: no zero/negative buffer sizes, positive kernel launch
- * dimensions, and register usage within the hardware limit.
+ * Check buffer sizes, launch dimensions and register use of each compiled group.
  * @param graph (CMLGraph_t)
  * @param result (CMLSpecResult*)
  * @return (void)
@@ -417,8 +413,7 @@ static void validate_program_level(CMLGraph_t graph, CMLSpecResult* result) {
 }
 
 /**
- * Validate a graph up to the requested level, running every lower level too
- * (levels cascade via fallthrough from PROGRAM down to TENSOR).
+ * Validate a graph at the given level and at every level below it.
  * @param graph (CMLGraph_t)
  * @param level (CMLSpecLevel)
  * @return (CMLSpecResult*)

@@ -64,8 +64,7 @@ void cml_tinyjit_free(CMLTinyJit* jit) {
 }
 
 /**
- * Execute the live graph's op nodes by a plain head->next walk of the per-node CPU kernels; leaves
- * that already hold data keep it, since the user may have updated it.
+ * Execute every op node in list order; leaves that already hold data keep it.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -80,8 +79,7 @@ static int cml_tinyjit_plain_walk(CMLGraph_t ir) {
 }
 
 /**
- * Recompute the graph into scratch buffers and check the results are bit-identical to the live
- * outputs.
+ * Recompute the graph into scratch buffers and check the results match bit for bit.
  * @param ir (CMLGraph_t)
  * @return (bool)
  */
@@ -208,10 +206,7 @@ static CMLJitEntry* cml_tinyjit_insert(CMLTinyJit* jit, uint64_t hash, const int
 }
 
 /**
- * Execute a graph through the JIT: pin it and reset executed flags so every call recomputes from
- * current inputs, then replay a shape verified bit-exact by a plain node walk, otherwise execute
- * normally and verify the shape for later replay. Entries are never removed, so linear probing
- * needs no tombstones.
+ * Execute a graph on its current inputs, replaying it when its shape was verified before.
  * @param jit (CMLTinyJit*)
  * @param ir (CMLGraph_t)
  * @return (int)

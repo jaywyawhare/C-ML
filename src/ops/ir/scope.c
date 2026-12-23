@@ -139,8 +139,7 @@ static int add_placeholder(CMLScope* s, struct Tensor* t, int is_input) {
 }
 
 /**
- * Placeholderize scope; an output is a boundary when nothing inside reads it or a parent node
- * outside it does.
+ * Collect a scope's boundary buffers, recursing into its children first.
  * @param scope (CMLScope*)
  * @param parent (const CMLScope*)
  * @return (int)
@@ -170,8 +169,7 @@ static int placeholderize_within(CMLScope* scope, const CMLScope* parent) {
 }
 
 /**
- * Replace every scope boundary buffer with a define_global placeholder, recursing into children
- * first.
+ * Replace the boundary buffers of a scope and its children with placeholders.
  * @param scope (CMLScope*)
  * @return (int)
  */

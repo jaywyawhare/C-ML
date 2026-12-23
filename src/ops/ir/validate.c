@@ -22,8 +22,7 @@ CMLValidateOpts cml_validate_default_opts(void) {
 }
 
 /**
- * Record a formatted diagnostic, always bumping the count but only writing into
- * `diags` while there is room (respecting max_diags).
+ * Count a diagnostic and store it in `diags` while there is room.
  * @param diags (CMLValidateDiag*)
  * @param max_diags (int)
  * @param count (int*)
@@ -66,11 +65,10 @@ static struct IRNode** collect_nodes(CMLGraph_t ir, int* out_count) {
 }
 
 /**
- * Three-color DFS over the data dependency edges; records a diagnostic and
- * returns true if a back-edge (cycle) is found.
+ * Depth-first search for a dependency cycle from node `idx`, recording a diagnostic if found.
  * @param arr (struct IRNode**)
  * @param n (int)
- * @param color (uint8_t*)
+ * @param color (uint8_t*) - 0 unvisited, 1 on the current path, 2 done
  * @param idx (int)
  * @param diags (CMLValidateDiag*)
  * @param max_diags (int)
@@ -102,8 +100,7 @@ static bool dfs_has_cycle(struct IRNode** arr, int n, uint8_t* color, int idx,
 }
 
 /**
- * Validate an IR graph (null/empty, node arity, cycles, dtype and shape checks
- * per opts), filling `diags` and returning the first error code encountered.
+ * Validate an IR graph, filling `diags` and returning the first error code.
  * @param ir (CMLGraph_t)
  * @param opts (const CMLValidateOpts*)
  * @param diags (CMLValidateDiag*)

@@ -30,8 +30,7 @@ static bool dce_push(struct IRNode*** stack, int* top, int* cap, struct IRNode* 
 }
 
 /**
- * Mark nodes reachable from the tail and any externally-referenced outputs (DCE roots)
- * via a worklist walk; conservatively marks everything live on allocation failure.
+ * Mark the nodes needed by the tail or by outside references; marks all if out of memory.
  * @param ir (CMLGraph_t)
  * @return (void)
  */
@@ -67,8 +66,7 @@ static void mark_reachable_nodes(CMLGraph_t ir) {
 }
 
 /**
- * Unlink and free every node mark_reachable_nodes left unmarked, keeping the CSE table and node
- * count in sync.
+ * Remove and free every node not marked reachable.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -114,8 +112,7 @@ static int remove_dead_nodes(CMLGraph_t ir) {
 }
 
 /**
- * Optimize @p ir ahead of execution: remove nodes nothing reads, then apply the executor's own
- * preparation (decomposition and fusion), so the graph becomes exactly what execution runs.
+ * Remove dead nodes, then decompose and fuse the graph as execution would.
  * @param ir (CMLGraph_t)
  * @return (int)
  */

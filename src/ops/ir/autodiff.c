@@ -149,8 +149,7 @@ static void gm_put(GradMap* m, Tensor* v, Tensor* g) {
     m->count++;
 }
 /**
- * accumulate: grad[v] += contrib (sum on fan-out); a contribution that could not be built marks
- * the map failed.
+ * Add a contribution to the gradient of `v`; a NULL contribution marks the map failed.
  * @param m (GradMap*)
  * @param v (Tensor*)
  * @param contrib (Tensor*)
@@ -184,7 +183,7 @@ static bool gm_reaches_grad(GradMap* live, Tensor* v) {
  */
 static bool gm_wants(GradMap* m, Tensor* v) { return !m->live || gm_reaches_grad(m->live, v); }
 
-/** @brief Accumulate @p contrib into grad[v], building it only when gm_wants(m, v). */
+/** Accumulate @p contrib into grad[v], building it only when gm_wants(m, v). */
 #define gm_accum(m, v, contrib)                                                                    \
     do {                                                                                           \
         if (gm_wants((m), (v)))                                                                    \
@@ -350,8 +349,7 @@ static Tensor* ad_transpose(Tensor* x, int ndim) {
 }
 
 /**
- * Adjoint of one conv2d group via its im2col+matmul lowering: dx = col2im(g_mm @ w2), dw = (im^T @
- * g_mm)^T.
+ * Compute input and weight gradients of one conv2d group through its im2col and matmul form.
  * @param cp Conv2DParams*
  * @param x Tensor*
  * @param w Tensor*
@@ -393,8 +391,7 @@ static void conv2d_group_vjp(Conv2DParams* cp, Tensor* x, Tensor* w, Tensor* g, 
 }
 
 /**
- * Reduce `g` (whose shape == some broadcast of `tshape`) back down to tshape:
- * sum over any leading extra axes and any axis where the target size is 1.
+ * Sum `g` over its broadcast axes so it has the target shape again.
  * @param g (Tensor*)
  * @param tshape (const int*)
  * @param tndim (int)
@@ -429,7 +426,7 @@ static Tensor* unbroadcast(Tensor* g, const int* tshape, int tndim) {
 }
 
 /**
- * @brief Broadcast a reduce node's output-shaped tensor back over its input's shape.
+ * Broadcast a reduce node's output-shaped tensor back over its input's shape.
  * @param nd struct IRNode* reduce node (params are ReduceParams or NULL for a full reduce)
  * @param t Tensor* tensor shaped like the reduce output (keepdim or not)
  * @param a Tensor* the reduce input
@@ -458,86 +455,86 @@ static Tensor* ad_reduced_to_input(struct IRNode* nd, Tensor* t, Tensor* a) {
 
 typedef void (*CMLVjpFn)(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b);
 
-/** @brief d(a+b): grad flows unchanged to both. */
+/** d(a+b): grad flows unchanged to both. */
 static void vjp_add(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     gm_accum(m, a, unbroadcast(g, a->shape, a->ndim));
     gm_accum(m, b, unbroadcast(g, b->shape, b->ndim));
 }
-/** @brief d(a-b): +g to a, -g to b. */
+/** d(a-b): +g to a, -g to b. */
 static void vjp_sub(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     gm_accum(m, a, unbroadcast(g, a->shape, a->ndim));
     gm_accum(m, b, unbroadcast(uop_neg(g), b->shape, b->ndim));
 }
-/** @brief d(a*b): g*b to a, g*a to b. */
+/** d(a*b): g*b to a, g*a to b. */
 static void vjp_mul(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     gm_accum(m, a, unbroadcast(uop_mul(g, b), a->shape, a->ndim));
     gm_accum(m, b, unbroadcast(uop_mul(g, a), b->shape, b->ndim));
 }
-/** @brief d(max(a,b)): grad flows to the larger operand (ties to a). */
+/** d(max(a,b)): grad flows to the larger operand (ties to a). */
 static void vjp_max(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     gm_accum(m, a, unbroadcast(uop_mul(g, uop_cmpge(a, b)), a->shape, a->ndim));
     gm_accum(m, b, unbroadcast(uop_mul(g, uop_cmplt(a, b)), b->shape, b->ndim));
 }
-/** @brief d(-a): -g. */
+/** d(-a): -g. */
 static void vjp_neg(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_neg(g));
 }
-/** @brief d(A@B): dA = g@Bᵀ, dB = Aᵀ@g, each summed back over broadcast batch axes. */
+/** d(A@B): dA = g@Bᵀ, dB = Aᵀ@g, each summed back over broadcast batch axes. */
 static void vjp_matmul(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     gm_accum(m, a, unbroadcast(uop_matmul(g, ad_transpose(b, b->ndim)), a->shape, a->ndim));
     gm_accum(m, b, unbroadcast(uop_matmul(ad_transpose(a, a->ndim), g), b->shape, b->ndim));
 }
 
-/** @brief d(e^a) = e^a = out. */
+/** d(e^a) = e^a = out. */
 static void vjp_exp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     gm_accum(m, a, uop_mul(g, nd->output));
 }
-/** @brief d(log a) = 1/a. */
+/** d(log a) = 1/a. */
 static void vjp_log(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_recip(a)));
 }
-/** @brief d(sqrt a) = 0.5/out. */
+/** d(sqrt a) = 0.5/out. */
 static void vjp_sqrt(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* out = nd->output;
     gm_accum(m, a, uop_mul(g, uop_mul(uop_fill(out->shape, out->ndim, 0.5f), uop_recip(out))));
 }
-/** @brief d(1/a) = -out². */
+/** d(1/a) = -out². */
 static void vjp_recip(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* out = nd->output;
     gm_accum(m, a, uop_mul(g, uop_neg(uop_mul(out, out))));
 }
-/** @brief d(|a|) = sign(a). */
+/** d(|a|) = sign(a). */
 static void vjp_abs(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_sign(a)));
 }
-/** @brief d(sin a) = cos a. */
+/** d(sin a) = cos a. */
 static void vjp_sin(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_cos(a)));
 }
-/** @brief d(cos a) = -sin a. */
+/** d(cos a) = -sin a. */
 static void vjp_cos(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_neg(uop_mul(g, uop_sin(a))));
 }
 
-/** @brief d(asin a) = 1/sqrt(1-a²). */
+/** d(asin a) = 1/sqrt(1-a²). */
 static void vjp_asin(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
@@ -545,7 +542,7 @@ static void vjp_asin(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
         m, a,
         uop_mul(g, uop_rsqrt(uop_max(uop_sub(ad_k(a, 1.0f), uop_square(a)), ad_k(a, 1e-12f)))));
 }
-/** @brief d(acos a) = -1/sqrt(1-a²). */
+/** d(acos a) = -1/sqrt(1-a²). */
 static void vjp_acos(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
@@ -553,19 +550,19 @@ static void vjp_acos(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
              uop_neg(uop_mul(
                  g, uop_rsqrt(uop_max(uop_sub(ad_k(a, 1.0f), uop_square(a)), ad_k(a, 1e-12f))))));
 }
-/** @brief d(atan a) = 1/(1+a²). */
+/** d(atan a) = 1/(1+a²). */
 static void vjp_atan(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_recip(uop_add(ad_k(a, 1.0f), uop_square(a)))));
 }
-/** @brief d(asinh a) = 1/sqrt(a²+1). */
+/** d(asinh a) = 1/sqrt(a²+1). */
 static void vjp_asinh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_rsqrt(uop_add(uop_square(a), ad_k(a, 1.0f)))));
 }
-/** @brief d(acosh a) = 1/sqrt(a²-1). */
+/** d(acosh a) = 1/sqrt(a²-1). */
 static void vjp_acosh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
@@ -573,7 +570,7 @@ static void vjp_acosh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
         m, a,
         uop_mul(g, uop_rsqrt(uop_max(uop_sub(uop_square(a), ad_k(a, 1.0f)), ad_k(a, 1e-12f)))));
 }
-/** @brief d(atanh a) = 1/(1-a²). */
+/** d(atanh a) = 1/(1-a²). */
 static void vjp_atanh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
@@ -581,93 +578,93 @@ static void vjp_atanh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
         m, a,
         uop_mul(g, uop_recip(uop_max(uop_sub(ad_k(a, 1.0f), uop_square(a)), ad_k(a, 1e-12f)))));
 }
-/** @brief d(erf a) = 2/sqrt(pi)·e^(-a²). */
+/** d(erf a) = 2/sqrt(pi)·e^(-a²). */
 static void vjp_erf(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a,
              uop_mul(g, uop_mul(ad_k(a, 1.1283791670955126f), uop_exp(uop_neg(uop_square(a))))));
 }
-/** @brief d(erfc a) = -2/sqrt(pi) * exp(-a^2). */
+/** d(erfc a) = -2/sqrt(pi) * exp(-a^2). */
 static void vjp_erfc(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a,
              uop_mul(g, uop_mul(ad_k(a, -1.1283791670955126f), uop_exp(uop_neg(uop_square(a))))));
 }
-/** @brief d(cast a) = g converted back to a's dtype. */
+/** d(cast a) = g converted back to a's dtype. */
 static void vjp_cast(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, g->dtype == a->dtype ? g : uop_cast(g, a->dtype));
 }
-/** @brief d(sinh a) = cosh a. */
+/** d(sinh a) = cosh a. */
 static void vjp_sinh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_cosh(a)));
 }
-/** @brief d(cosh a) = sinh a. */
+/** d(cosh a) = sinh a. */
 static void vjp_cosh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_sinh(a)));
 }
-/** @brief d(log2 a) = 1/(a·ln2). */
+/** d(log2 a) = 1/(a·ln2). */
 static void vjp_log2(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_recip(uop_mul(a, ad_k(a, 0.6931471805599453f)))));
 }
-/** @brief d(log10 a) = 1/(a·ln10). */
+/** d(log10 a) = 1/(a·ln10). */
 static void vjp_log10(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_recip(uop_mul(a, ad_k(a, 2.302585092994046f)))));
 }
-/** @brief d(2^a) = out·ln2. */
+/** d(2^a) = out·ln2. */
 static void vjp_exp2(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_mul(nd->output, ad_k(a, 0.6931471805599453f))));
 }
 
-/** @brief d(sigmoid a) = out·(1-out). */
+/** d(sigmoid a) = out·(1-out). */
 static void vjp_sigmoid(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* out = nd->output;
     gm_accum(m, a, uop_mul(g, uop_mul(out, uop_sub(ad_k(a, 1.0f), out))));
 }
-/** @brief d(tanh a) = 1-out². */
+/** d(tanh a) = 1-out². */
 static void vjp_tanh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* out = nd->output;
     gm_accum(m, a, uop_mul(g, uop_sub(ad_k(a, 1.0f), uop_square(out))));
 }
-/** @brief d(rsqrt a) = -½·out³. */
+/** d(rsqrt a) = -½·out³. */
 static void vjp_rsqrt(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* out = nd->output;
     gm_accum(m, a, uop_neg(uop_mul(g, uop_mul(ad_k(a, 0.5f), uop_mul(out, uop_mul(out, out))))));
 }
-/** @brief d(a²) = 2a. */
+/** d(a²) = 2a. */
 static void vjp_square(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_mul(ad_k(a, 2.0f), a)));
 }
-/** @brief d(tan a) = 1+out². */
+/** d(tan a) = 1+out². */
 static void vjp_tan(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* out = nd->output;
     gm_accum(m, a, uop_mul(g, uop_add(ad_k(a, 1.0f), uop_square(out))));
 }
-/** @brief d(softplus a) = sigmoid(a). */
+/** d(softplus a) = sigmoid(a). */
 static void vjp_softplus(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_sigmoid(a)));
 }
-/** @brief d(mish a) = tanh(sp) + a·sigmoid(a)·(1-tanh(sp)²), sp = softplus(a). */
+/** d(mish a) = tanh(sp) + a·sigmoid(a)·(1-tanh(sp)²), sp = softplus(a). */
 static void vjp_mish(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
@@ -675,19 +672,19 @@ static void vjp_mish(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     Tensor* d = uop_mul(uop_mul(a, uop_sigmoid(a)), uop_sub(ad_k(a, 1.0f), uop_square(t)));
     gm_accum(m, a, uop_mul(g, uop_add(t, d)));
 }
-/** @brief d(softsign a) = 1/(1+|a|)². */
+/** d(softsign a) = 1/(1+|a|)². */
 static void vjp_softsign(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_recip(uop_square(uop_add(ad_k(a, 1.0f), uop_abs(a))))));
 }
-/** @brief d(logsigmoid a) = sigmoid(-a). */
+/** d(logsigmoid a) = sigmoid(-a). */
 static void vjp_logsigmoid(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_sigmoid(uop_neg(a))));
 }
-/** @brief d(floor/ceil/round/sign) = 0. */
+/** d(floor/ceil/round/sign) = 0. */
 static void vjp_zero(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)g;
@@ -695,28 +692,28 @@ static void vjp_zero(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     gm_accum(m, a, ad_k(a, 0.0f));
 }
 
-/** @brief d(roll): shift the gradient back by the inverse shift. */
+/** d(roll): shift the gradient back by the inverse shift. */
 static void vjp_roll(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     RollParams* rp = (RollParams*)nd->params;
     gm_accum(m, a, uop_roll(g, rp ? -rp->shift : 0, rp ? rp->dim : 0));
 }
 
-/** @brief d(flip): flip is its own inverse. */
+/** d(flip): flip is its own inverse. */
 static void vjp_flip(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     FlipParams* fp = (FlipParams*)nd->params;
     gm_accum(m, a, uop_flip(g, fp ? fp->dim : 0));
 }
 
-/** @brief d(flatten/unflatten): pure relayout, grad reshaped back to the input. */
+/** d(flatten/unflatten): pure relayout, grad reshaped back to the input. */
 static void vjp_reshape_like(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, ad_reshape(g, a->shape, a->ndim));
 }
 
-/** @brief d(masked_fill): filled positions are constants, grad passes elsewhere. */
+/** d(masked_fill): filled positions are constants, grad passes elsewhere. */
 static void vjp_masked_fill(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     if (nd->num_inputs >= 2 && b)
         gm_accum(m, a, ad_where(b, ad_k(g, 0.0f), g));
@@ -724,7 +721,7 @@ static void vjp_masked_fill(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a,
         gm_accum(m, a, g);
 }
 
-/** @brief d(trace): only the diagonal contributes. */
+/** d(trace): only the diagonal contributes. */
 static void vjp_trace(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
@@ -739,15 +736,16 @@ static void vjp_trace(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
         gm_accum(m, a, uop_mul(gb, eye));
 }
 
-/** @brief d(cumsum): each x_i feeds every later output. */
+/** d(cumsum): each x_i feeds every later output. */
 static void vjp_cumsum(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     CumsumParams* cp = (CumsumParams*)nd->params;
     gm_accum(m, a, ad_revcumsum(g, cp ? cp->dim : 0));
 }
 
-/** @brief d(cumprod): revcum(g*out)/x before the first zero, revcum(g*cumprod-without-it) at it, 0
- * after. */
+/**
+ * Backward rule for cumprod, exact when the input contains zeros.
+ */
 static void vjp_cumprod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     CumsumParams* cp = (CumsumParams*)nd->params;
@@ -765,7 +763,7 @@ static void vjp_cumprod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Ten
     gm_accum(m, a, ad_where(first, at, ad_where(uop_cmpeq(seen, zero), before, zero)));
 }
 
-/** @brief d(logcumsumexp): e^x_i * revcum(g*e^-out). */
+/** d(logcumsumexp): e^x_i * revcum(g*e^-out). */
 static void vjp_logcumsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     CumsumParams* cp = (CumsumParams*)nd->params;
@@ -774,7 +772,7 @@ static void vjp_logcumsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a
         gm_accum(m, a, uop_mul(uop_exp(a), r));
 }
 
-/** @brief d(cummax/cummin): each g_j flows to the latest i <= j where x_i set the running extremum.
+/** d(cummax/cummin): each g_j flows to the latest i <= j where x_i set the running extremum.
  */
 static void vjp_cummax_min(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
@@ -841,7 +839,7 @@ static Tensor* ad_fold_copies(Tensor* g, int dim, int reps, bool interleaved) {
     return ad_reshape(s, out, g->ndim);
 }
 
-/** @brief d(tile): fold the repeated copies back together. */
+/** d(tile): fold the repeated copies back together. */
 static void vjp_tile(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     TileParams* tp = (TileParams*)nd->params;
@@ -852,7 +850,7 @@ static void vjp_tile(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     gm_accum(m, a, g);
 }
 
-/** @brief d(repeat_interleave): sum the reps copies along the repeated axis. */
+/** d(repeat_interleave): sum the reps copies along the repeated axis. */
 static void vjp_repeat_interleave(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     RepeatInterleaveParams* rp = (RepeatInterleaveParams*)nd->params;
@@ -862,8 +860,7 @@ static void vjp_repeat_interleave(GradMap* m, struct IRNode* nd, Tensor* g, Tens
 }
 
 /**
- * Adjoint of diagonal: place the trailing axis of @p g on the (dim1, dim2) diagonal of zeros
- * shaped like @p a.
+ * Place the last axis of `g` on the (dim1, dim2) diagonal of zeros shaped like `a`.
  * @param g (Tensor*)
  * @param a (Tensor*)
  * @param off (int)
@@ -901,7 +898,7 @@ static Tensor* ad_embed_diagonal(Tensor* g, Tensor* a, int off, int dim1, int di
     return v ? ad_permute(v, inv, n) : NULL;
 }
 
-/** @brief d(diag): diag and diagonal are each other's gradient. */
+/** d(diag): diag and diagonal are each other's gradient. */
 static void vjp_diag(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     DiagParams* dp = (DiagParams*)nd->params;
@@ -912,7 +909,7 @@ static void vjp_diag(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
         gm_accum(m, a, ad_embed_diagonal(g, a, off, 0, 1));
 }
 
-/** @brief d(diagonal): the gradient goes back onto the diagonal it was read from. */
+/** d(diagonal): the gradient goes back onto the diagonal it was read from. */
 static void vjp_diagonal(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     DiagParams* dp = (DiagParams*)nd->params;
@@ -920,7 +917,7 @@ static void vjp_diagonal(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Te
         gm_accum(m, a, ad_embed_diagonal(g, a, dp->offset, dp->dim1, dp->dim2));
 }
 
-/** @brief d(lerp): a + t*(b-a); grads to a, b and the weight t. */
+/** d(lerp): a + t*(b-a); grads to a, b and the weight t. */
 static void vjp_lerp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     Tensor* t = (nd->num_inputs >= 3) ? nd->inputs[2] : NULL;
     if (t) {
@@ -933,8 +930,7 @@ static void vjp_lerp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
 }
 
 /**
- * Adjoint of padding axis @p dim by reflection or replication: add every padded position back onto
- * the element it copied.
+ * Backward rule for reflect or replicate padding: add each padded value to the element it copied.
  * @param g (Tensor*)
  * @param mode (PadMode)
  * @param before (int)
@@ -958,7 +954,7 @@ static Tensor* ad_unpad_copies(Tensor* g, PadMode mode, int before, int size, in
     return idx ? uop_scatter_add(idx, g, dim, size) : NULL;
 }
 
-/** @brief d(pad): dX = the interior of g, plus the padded copies when reflecting or replicating. */
+/** d(pad): dX = the interior of g, plus the padded copies when reflecting or replicating. */
 static void vjp_pad(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     PadParams* pp = (PadParams*)nd->params;
@@ -979,7 +975,7 @@ static void vjp_pad(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
         gm_accum(m, a, v);
 }
 
-/** @brief d(shrink): dX = pad(g) back to full. */
+/** d(shrink): dX = pad(g) back to full. */
 static void vjp_shrink(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     ShrinkParams* sp = (ShrinkParams*)nd->params;
@@ -993,7 +989,7 @@ static void vjp_shrink(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     }
 }
 
-/** @brief d(hard_sigmoid): slope 1/6 on (-3, 3), else 0. */
+/** d(hard_sigmoid): slope 1/6 on (-3, 3), else 0. */
 static void vjp_hard_sigmoid(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
@@ -1002,21 +998,21 @@ static void vjp_hard_sigmoid(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a
                      uop_mul(uop_cmpgt(a, ad_k(a, -3.0f)), uop_cmplt(a, ad_k(a, 3.0f)))));
 }
 
-/** @brief d(hard_tanh): 1 on (-1, 1), else 0. */
+/** d(hard_tanh): 1 on (-1, 1), else 0. */
 static void vjp_hard_tanh(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_mul(uop_cmpgt(a, ad_k(a, -1.0f)), uop_cmplt(a, ad_k(a, 1.0f)))));
 }
 
-/** @brief d(relu6): 1 on (0, 6), else 0. */
+/** d(relu6): 1 on (0, 6), else 0. */
 static void vjp_relu6(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_mul(uop_cmpgt(a, ad_k(a, 0.0f)), uop_cmplt(a, ad_k(a, 6.0f)))));
 }
 
-/** @brief d(quick_gelu): x*s(1.702x) derivative s + 1.702*x*s*(1-s). */
+/** d(quick_gelu): x*s(1.702x) derivative s + 1.702*x*s*(1-s). */
 static void vjp_quick_gelu(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
@@ -1026,7 +1022,7 @@ static void vjp_quick_gelu(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, 
     gm_accum(m, a, uop_mul(g, d));
 }
 
-/** @brief d(leaky_relu): 1 if x>0, else slope. */
+/** d(leaky_relu): 1 if x>0, else slope. */
 static void vjp_leaky_relu(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     ClampParams* cp = (ClampParams*)nd->params;
@@ -1037,27 +1033,27 @@ static void vjp_leaky_relu(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, 
     gm_accum(m, a, uop_mul(g, d));
 }
 
-/** @brief d(a/b): da = g/b, db = -g*out/b (kept for double-backward subgraphs). */
+/** d(a/b): da = g/b, db = -g*out/b (kept for double-backward subgraphs). */
 static void vjp_div(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     gm_accum(m, a, unbroadcast(uop_div(g, b), a->shape, a->ndim));
     gm_accum(m, b, unbroadcast(uop_neg(uop_div(uop_mul(g, nd->output), b)), b->shape, b->ndim));
 }
 
-/** @brief d(relu): grad passes where x > 0. */
+/** d(relu): grad passes where x > 0. */
 static void vjp_relu(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, uop_mul(g, uop_cmpgt(a, ad_k(a, 0.0f))));
 }
 
-/** @brief d(minimum): grad to whichever operand is the smaller. */
+/** d(minimum): grad to whichever operand is the smaller. */
 static void vjp_minimum(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     gm_accum(m, a, unbroadcast(uop_mul(g, uop_cmple(a, b)), a->shape, a->ndim));
     gm_accum(m, b, unbroadcast(uop_mul(g, uop_cmpgt(a, b)), b->shape, b->ndim));
 }
 
-/** @brief d(triu/tril): masked entries contributed nothing. */
+/** d(triu/tril): masked entries contributed nothing. */
 static void vjp_tri(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     TriParams* tp = (TriParams*)nd->params;
@@ -1065,13 +1061,13 @@ static void vjp_tri(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
     gm_accum(m, a, nd->type == UOP_TRIU ? uop_triu(g, k) : uop_tril(g, k));
 }
 
-/** @brief d(sum): broadcast the gradient back to the reduced input's shape. */
+/** d(sum): broadcast the gradient back to the reduced input's shape. */
 static void vjp_sum(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     gm_accum(m, a, ad_reduced_to_input(nd, g, a));
 }
 
-/** @brief d(permute): apply the inverse permutation to the gradient. */
+/** d(permute): apply the inverse permutation to the gradient. */
 static void vjp_permute(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     PermuteParams* pp = (PermuteParams*)nd->params;
@@ -1083,14 +1079,14 @@ static void vjp_permute(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Ten
     }
 }
 
-/** @brief d(expand): sum the broadcast copies back to the input shape. */
+/** d(expand): sum the broadcast copies back to the input shape. */
 static void vjp_expand(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)nd;
     (void)b;
     gm_accum(m, a, unbroadcast(g, a->shape, a->ndim));
 }
 
-/** @brief d(unfold): dX = fold(g), scattering windows back. */
+/** d(unfold): dX = fold(g), scattering windows back. */
 static void vjp_unfold(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     UnfoldParams* up = (UnfoldParams*)nd->params;
@@ -1098,7 +1094,7 @@ static void vjp_unfold(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         gm_accum(m, a, uop_fold(g, up->kernel_size, up->stride, a->shape[a->ndim - 1]));
 }
 
-/** @brief d(fold): dX = unfold(g), the adjoint. */
+/** d(fold): dX = unfold(g), the adjoint. */
 static void vjp_fold(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     FoldParams* fp = (FoldParams*)nd->params;
@@ -1106,7 +1102,7 @@ static void vjp_fold(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
         gm_accum(m, a, uop_unfold(g, fp->kernel_size, fp->stride));
 }
 
-/** @brief d(im2col): dX = col2im(g), scattering windows back. */
+/** d(im2col): dX = col2im(g), scattering windows back. */
 static void vjp_im2col(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Im2colParams* ip = (Im2colParams*)nd->params;
@@ -1117,7 +1113,7 @@ static void vjp_im2col(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     }
 }
 
-/** @brief d(col2im): dX = im2col(g), the adjoint. */
+/** d(col2im): dX = im2col(g), the adjoint. */
 static void vjp_col2im(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Col2imParams* cp = (Col2imParams*)nd->params;
@@ -1127,7 +1123,7 @@ static void vjp_col2im(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     }
 }
 
-/** @brief d(gather): dInput = scatter_add(idx, g); index carries no gradient. */
+/** d(gather): dInput = scatter_add(idx, g); index carries no gradient. */
 static void vjp_gather(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     GatherParams* gp = (GatherParams*)nd->params;
@@ -1147,7 +1143,7 @@ static void vjp_gather(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
     }
 }
 
-/** @brief d(stack): each input is slice t along the stack dim. */
+/** d(stack): each input is slice t along the stack dim. */
 static void vjp_stack(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)a;
     (void)b;
@@ -1172,7 +1168,7 @@ static void vjp_stack(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
     }
 }
 
-/** @brief d(cat): each input is a contiguous span of the gradient. */
+/** d(cat): each input is a contiguous span of the gradient. */
 static void vjp_cat(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)a;
     (void)b;
@@ -1199,7 +1195,7 @@ static void vjp_cat(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
     }
 }
 
-/** @brief d(slice): scatter the gradient back to the sliced positions. */
+/** d(slice): scatter the gradient back to the sliced positions. */
 static void vjp_slice(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     SliceParams* sp = (SliceParams*)nd->params;
@@ -1227,7 +1223,7 @@ static void vjp_slice(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
         gm_accum(m, a, dx);
 }
 
-/** @brief d(prod): the product of the other elements, exact when some elements are zero. */
+/** d(prod): the product of the other elements, exact when some elements are zero. */
 static void vjp_prod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     ReduceParams* rp = (ReduceParams*)nd->params;
@@ -1241,7 +1237,7 @@ static void vjp_prod(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
         gm_accum(m, a, ad_where(uop_cmpne(zeros, is_zero), zero, uop_mul(gb, uop_div(prod, safe))));
 }
 
-/** @brief d(mean): the gradient spread evenly over the averaged elements. */
+/** d(mean): the gradient spread evenly over the averaged elements. */
 static void vjp_mean(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* gb = ad_reduced_to_input(nd, g, a);
@@ -1249,7 +1245,7 @@ static void vjp_mean(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
         gm_accum(m, a, uop_mul(gb, ad_k(a, (float)nd->output->numel / (float)a->numel)));
 }
 
-/** @brief d(var) = 2(x - mean)/n; d(std) = (x - mean)/(n std), 0 where std is 0 (population). */
+/** d(var) = 2(x - mean)/n; d(std) = (x - mean)/(n std), 0 where std is 0 (population). */
 static void vjp_spread(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     if (a->numel == 0)
@@ -1267,7 +1263,7 @@ static void vjp_spread(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         gm_accum(m, a, uop_mul(w, uop_sub(a, c)));
 }
 
-/** @brief d(logsumexp): softmax(x) = e^(x - out). */
+/** d(logsumexp): softmax(x) = e^(x - out). */
 static void vjp_logsumexp(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* ob = ad_reduced_to_input(nd, nd->output, a);
@@ -1314,7 +1310,7 @@ static Tensor* ad_take_along(Tensor* t, Tensor* idx, int dim) {
     return v ? ad_reshape(v, idx->shape, idx->ndim) : NULL;
 }
 
-/** @brief d(scatter): dst keeps unwritten positions, src picks up written ones. */
+/** d(scatter): dst keeps unwritten positions, src picks up written ones. */
 static void vjp_scatter(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     if (nd->num_inputs >= 3) {
@@ -1334,7 +1330,7 @@ static void vjp_scatter(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Ten
     }
 }
 
-/** @brief d(sort): route each gradient back through the recomputed permutation. */
+/** d(sort): route each gradient back through the recomputed permutation. */
 static void vjp_sort(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     SortParams* sp = (SortParams*)nd->params;
@@ -1348,7 +1344,7 @@ static void vjp_sort(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     }
 }
 
-/** @brief d(topk): scatter the k winners' gradients back to their positions. */
+/** d(topk): scatter the k winners' gradients back to their positions. */
 static void vjp_topk(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     TopkParams* tp = (TopkParams*)nd->params;
@@ -1372,7 +1368,7 @@ static void vjp_topk(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor
     }
 }
 
-/** @brief d(scatter_add): out[index[i]] += src[i]; index carries no gradient. */
+/** d(scatter_add): out[index[i]] += src[i]; index carries no gradient. */
 static void vjp_scatter_add(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)a;
     (void)b;
@@ -1400,7 +1396,7 @@ static void vjp_scatter_add(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a,
     }
 }
 
-/** @brief d(masked_select): scatter selected gradients back via cumsum positions. */
+/** d(masked_select): scatter selected gradients back via cumsum positions. */
 static void vjp_masked_select(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     if (nd->num_inputs >= 2 && b) {
         int flat[1] = {(int)a->numel};
@@ -1413,7 +1409,7 @@ static void vjp_masked_select(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* 
     }
 }
 
-/** @brief d(pow): da = g*b*a^(b-1), 0 where b=0; db = g*out*ln(a), 0 where a=0 and b>=0. */
+/** d(pow): da = g*b*a^(b-1), 0 where b=0; db = g*out*ln(a), 0 where a=0 and b>=0. */
 static void vjp_pow(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     Tensor* out  = nd->output;
     Tensor* da   = uop_mul(uop_mul(g, b), uop_pow(a, uop_sub(b, ad_k(b, 1.0f))));
@@ -1426,7 +1422,7 @@ static void vjp_pow(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor*
     gm_accum(m, b, unbroadcast(db, b->shape, b->ndim));
 }
 
-/** @brief d(where): inputs [cond,a,b]; gradient flows only to a and b. */
+/** d(where): inputs [cond,a,b]; gradient flows only to a and b. */
 static void vjp_where(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)a;
     (void)b;
@@ -1437,7 +1433,7 @@ static void vjp_where(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
     gm_accum(m, tb, unbroadcast(ad_where(cond, zero, g), tb->shape, tb->ndim));
 }
 
-/** @brief d(max_reduce): gradient split evenly between tied maxima. */
+/** d(max_reduce): gradient split evenly between tied maxima. */
 static void vjp_max_reduce(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
     Tensor* ge = ad_reduced_to_input(nd, g, a);
@@ -1461,7 +1457,7 @@ static int g_grad_by_op[UOP_COUNT];
 static pthread_once_t g_grad_pm_once = PTHREAD_ONCE_INIT;
 
 /**
- * @brief Register one gradient rewrite rule (op pattern -> VJP emitter).
+ * Register one gradient rewrite rule (op pattern -> VJP emitter).
  * @param op UOpType forward op the rule matches
  * @param fn CMLVjpFn emitter for the op's input gradients
  * @return void
@@ -1474,7 +1470,7 @@ static void grad_rule_register(UOpType op, CMLVjpFn fn) {
 }
 
 /**
- * @brief Build pm_gradient once: the registry of op-pattern -> VJP rules.
+ * Build pm_gradient once: the registry of op-pattern -> VJP rules.
  * @return void
  */
 static void grad_pm_build_once(void) {
@@ -1583,7 +1579,7 @@ static void grad_pm_build_once(void) {
 static void grad_pm_build(void) { pthread_once(&g_grad_pm_once, grad_pm_build_once); }
 
 /**
- * @brief Find the VJP emitter whose gradient rule matches @p nd, or NULL.
+ * Find the VJP emitter whose gradient rule matches @p nd, or NULL.
  * @param ir CMLGraph_t graph the node lives in
  * @param nd struct IRNode* forward node to differentiate
  * @return CMLVjpFn matched emitter, or NULL when no rule applies
@@ -1601,8 +1597,7 @@ static CMLVjpFn grad_pm_match(CMLGraph_t ir, struct IRNode* nd) {
 }
 
 /**
- * @brief Fallback VJP for ops without a table entry: the remaining backward
- *        rules (movement, reductions, fused and multi-input ops).
+ * Apply the backward rule of an op that has no entry in the VJP table.
  * @param m GradMap*
  * @param nd struct IRNode*
  * @param g Tensor*
@@ -2003,8 +1998,7 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
 }
 
 /**
- * Report an op whose VJP emitted no gradient although an input needs one: error under
- * CML_STRICT_GRAD, else warn once per op.
+ * Report an op that dropped a needed gradient: error under CML_STRICT_GRAD, else warn once per op.
  * @param nd struct IRNode*
  * @return int
  */

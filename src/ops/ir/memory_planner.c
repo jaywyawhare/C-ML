@@ -49,8 +49,7 @@ static int lifetimes_overlap(int a_first, int a_last, int b_first, int b_last) {
 }
 
 /**
- * Plan buffer placement: greedily color buffers (largest first) into reusable slots whose
- * lifetimes don't overlap, assign contiguous offsets, and compute total/peak/saved memory.
+ * Assign buffers to shared memory slots by lifetime and compute their offsets and total size.
  * @param num_buffers (int)
  * @param sizes (size_t*)
  * @param first_use (int*)

@@ -197,8 +197,7 @@ static bool fusion_sole_consumer(CMLGraph_t graph, struct IRNode* producer,
 }
 
 /**
- * Append `group` to the schedule, growing the array as needed. A failed grow
- * drops the group rather than overrunning, as the inline version did.
+ * Append a group to the schedule, which takes ownership; frees the group if out of memory.
  * @param sched (CMLFusionSchedule*)
  * @param group (CMLFusionGroup*)
  * @return (void)
@@ -231,8 +230,7 @@ static void fusion_group_free(CMLFusionGroup* g) {
 }
 
 /**
- * Analyze fusing producer `a` into consumer `b`: fuseability, buffer eliminated, and a
- * memory-saving-based benefit estimate.
+ * Estimate whether producer `a` can fuse into consumer `b` and how many bytes that saves.
  * @param a (struct IRNode*)
  * @param b (struct IRNode*)
  * @return (CMLFusionAnalysis)
@@ -260,8 +258,7 @@ CMLFusionAnalysis cml_schedule_analyze_fusion(struct IRNode* a, struct IRNode* b
 }
 
 /**
- * Build a fusion schedule by greedily grouping fuseable ops (movement is free, reduce->elem
- * guarded), then order groups (BFS or sequential) and derive a memory plan.
+ * Group fusable ops of a graph into an ordered schedule with a memory plan; NULL on failure.
  * @param graph (CMLGraph_t)
  * @param opts (const CMLScheduleOptions*)
  * @return (CMLFusionSchedule*)

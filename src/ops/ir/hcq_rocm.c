@@ -52,8 +52,7 @@ static CMLROCmBackend* rocm_backend_of(CMLHCQQueue* queue) {
 }
 
 /**
- * Public accessor so tests can reach the backend behind a queue (e.g. the
- * HIP mock driver's journal checks).
+ * Return the ROCm backend behind a queue.
  * @param queue (CMLHCQQueue*)
  * @return (CMLROCmBackend*)
  */
@@ -242,8 +241,7 @@ int cml_hcq_rocm_signal_record(CMLHCQQueue* queue, CMLHCQSignal* signal) {
 }
 
 /**
- * Order the queue after the signal: free on the stream that recorded it, otherwise block the
- * host on its event, since every ROCm queue owns a separate backend and stream.
+ * Make the queue wait for a signal, blocking the host if another queue recorded it.
  * @param queue (CMLHCQQueue*)
  * @param signal (CMLHCQSignal*)
  * @return (int)

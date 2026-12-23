@@ -120,8 +120,7 @@ static int build_flat_steps(ScheduleAllReduce* ar) {
 }
 
 /**
- * Binomial tree: reduce up to rank 0 (log2(n) rounds), then broadcast back
- * down. 2*(n-1) full-buffer transfers; latency-optimal for small buffers.
+ * Build tree all-reduce steps: reduce to rank 0, then broadcast back.
  * @param ar (ScheduleAllReduce*)
  * @return (int)
  */
@@ -183,8 +182,7 @@ static void push_elem_step(ScheduleAllReduce* ar, int src, int dst, size_t lo, s
 }
 
 /**
- * Build Rabenseifner steps: recursive-halving reduce-scatter then recursive-doubling all-gather
- * between partners rank^d (power-of-two ranks only; else fall back to ring).
+ * Build recursive-halving all-reduce steps, or ring steps unless ranks are a power of two.
  * @param ar (ScheduleAllReduce*)
  * @return (int)
  */

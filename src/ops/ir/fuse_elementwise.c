@@ -177,14 +177,14 @@ static int is_movement_uop_fe(int type) {
            type == UOP_FLIP;
 }
 
-/** Whether to route a movement input through the ShapeTracker. On by default;
- * opt out with CML_ST_FUSE=0. */
+/**
+ * Whether movement inputs are fused through index maps; on unless CML_ST_FUSE=0.
+ */
 static int fe_st_fuse_enabled(void) { return cml_flag_enabled(CML_FLAG_ST_FUSE); }
 
 #define FE_ST_MAXCHAIN 8
 /**
- * Build the compact base index map (ops/ir/index_map.h) of a pure-view movement input over a
- * contiguous float32 base; returns 1 on success.
+ * Build the index map of a movement chain over a contiguous float32 base; 1 on success, else 0.
  * @param in (Tensor*)
  * @param onumel (int64_t)
  * @param base_out (Tensor**)
@@ -268,8 +268,7 @@ static void fe_count_reads(struct IRNode** nodes, int n, int* use, struct IRNode
 }
 
 /**
- * Relink the graph list from the surviving pass slots, repoint edges on folded-away nodes at their
- * heirs in one sweep, then free those nodes.
+ * Rebuild the node list, repoint edges of folded nodes to their replacements and free those nodes.
  * @param ir (CMLGraph_t)
  * @param nodes (struct IRNode**)
  * @param n (int)
@@ -308,8 +307,7 @@ static void fe_commit(CMLGraph_t ir, struct IRNode** nodes, int n, FeDoomed* doo
 }
 
 /**
- * One elementwise fusion sweep over @p ir, root candidates last to first, keeping use counts
- * current as groups collapse; returns the number of groups fused.
+ * Run one elementwise fusion pass over the graph; returns the number of groups fused.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -654,8 +652,7 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
 }
 
 /**
- * Collapse maximal single-use, same-shape f32 elementwise trees into UOP_FUSED_ELEMENTWISE
- * nodes (intermediates kept in registers), restarting until fixpoint. Returns #fusions.
+ * Fuse single-use, same-shape float32 elementwise trees into one node each; returns the count.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -970,9 +967,7 @@ static int fuse_into_consumer_once(CMLGraph_t ir) {
 }
 
 /**
- * Fold single-use producers into their consumers until fixpoint: 2-D transposes and
- * bias/activation epilogues into matmuls, elementwise prologues into single-axis reductions.
- * Returns #folds.
+ * Fold transposes, activations and elementwise inputs into matmuls and reductions; returns a count.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -1020,8 +1015,7 @@ const FusedElementwiseParams* cml_ir_reduce_prologue(const struct IRNode* node) 
 }
 
 /**
- * Whether a node only the CPU interpreter can run: a folded epilogue or prologue, or a
- * matmul whose weight is stored quantized without float data.
+ * Whether only the CPU can run a node: folded steps or a quantized weight without float data.
  * @param node (const struct IRNode*)
  * @return (bool)
  */

@@ -6,8 +6,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * True when `t` is absent or has exactly `param`'s element count (the step kernels index both by
- * it).
+ * Whether `t` is NULL or has as many elements as `param`.
  * @param param (const Tensor*)
  * @param t (const Tensor*)
  * @return (bool)
@@ -17,11 +16,10 @@ static bool optim_operand_ok(const Tensor* param, const Tensor* t) {
 }
 
 /**
- * Build a UOP_SGD_STEP node (optional momentum input) so the in-place parameter update
- * is scheduled with the graph; result inherits `param`'s shape/dtype/device.
+ * Build a node that applies one SGD step to `param` in place.
  * @param param (Tensor*)
  * @param grad (Tensor*)
- * @param momentum_buf (Tensor*)
+ * @param momentum_buf (Tensor*) - NULL for none
  * @param p (SgdStepParams*)
  * @return (Tensor*)
  */
@@ -58,13 +56,12 @@ Tensor* uop_sgd_step(Tensor* param, Tensor* grad, Tensor* momentum_buf, SgdStepP
 }
 
 /**
- * Build a UOP_ADAM_STEP node; the optional `max_exp_avg_sq` input enables AMSGrad.
- * Result inherits `param`'s shape/dtype/device.
+ * Build a node that applies one Adam step to `param` in place.
  * @param param (Tensor*)
  * @param grad (Tensor*)
  * @param exp_avg (Tensor*)
  * @param exp_avg_sq (Tensor*)
- * @param max_exp_avg_sq (Tensor*)
+ * @param max_exp_avg_sq (Tensor*) - NULL unless using AMSGrad
  * @param p (AdamStepParams*)
  * @return (Tensor*)
  */

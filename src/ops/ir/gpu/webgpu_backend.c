@@ -22,8 +22,7 @@
 
 #if defined(__linux__) || defined(__APPLE__)
 /**
- * dlopen a shared library, logging on failure (POSIX); it stays mapped after dlclose, because
- * unloading wgpu-native strands its process-wide statics and every reload allocates new ones.
+ * Open a shared library that stays mapped after dlclose; NULL on failure.
  * @param name (const char*)
  * @return (void*)
  */
@@ -408,8 +407,7 @@ bool cml_webgpu_available(void) {
 }
 
 /**
- * Allocate the backend, load wgpu-native, check its release against the compiled header, and
- * resolve every entry point (failing if any is missing).
+ * Allocate a WebGPU backend and load wgpu-native; NULL if it is missing or a version mismatch.
  * @return (CMLWebGPUBackend*)
  */
 CMLWebGPUBackend* cml_webgpu_backend_create(void) {
@@ -465,8 +463,7 @@ fail:
 }
 
 /**
- * Create the instance, request a high-performance adapter and a device with the adapter's
- * limits, install the uncaptured-error handler, and acquire the default queue.
+ * Create the WebGPU instance, high-performance adapter, device and queue.
  * @param backend (CMLWebGPUBackend*)
  * @return (int)
  */
@@ -558,8 +555,7 @@ void cml_webgpu_backend_free(CMLWebGPUBackend* backend) {
 }
 
 /**
- * Compile WGSL into a shader module and auto-layout compute pipeline wrapped as a kernel;
- * NULL (with the validation message logged) if the WGSL or pipeline is invalid.
+ * Compile WGSL into a compute kernel; NULL if the source or pipeline is invalid.
  * @param backend (CMLWebGPUBackend*)
  * @param wgsl_source (const char*)
  * @param entry_point (const char*)
@@ -627,8 +623,7 @@ void cml_webgpu_kernel_free(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel) 
 }
 
 /**
- * Bind `buffers` to group 0 (binding i = buffers[i]), encode one compute pass dispatching
- * `workgroup_count` groups, submit, and wait for completion; -1 on any validation error.
+ * Run one compute pass and wait for it, with buffers[i] at binding i; -1 on any error.
  * @param backend (CMLWebGPUBackend*)
  * @param kernel (CMLWebGPUKernel*)
  * @param workgroup_count (size_t[3])
@@ -715,8 +710,7 @@ int cml_webgpu_launch_kernel(CMLWebGPUBackend* backend, CMLWebGPUKernel* kernel,
 }
 
 /**
- * Create a storage/uniform buffer (STORAGE|UNIFORM|COPY_SRC|COPY_DST) of `size` bytes, rounded
- * up to a multiple of 4; NULL if the device rejects it (e.g. over maxBufferSize).
+ * Create a storage and uniform buffer, its size rounded up to 4 bytes; NULL if rejected.
  * @param backend (CMLWebGPUBackend*)
  * @param size (size_t)
  * @return (void*)
@@ -756,12 +750,11 @@ void cml_webgpu_free(CMLWebGPUBackend* backend, void* buffer) {
 }
 
 /**
- * Upload host data into a device buffer via the queue's write-buffer path (size must be a
- * multiple of 4, as WebGPU requires).
+ * Copy host data into a device buffer.
  * @param backend (CMLWebGPUBackend*)
  * @param dst_buffer (void*)
  * @param src_host (const void*)
- * @param size (size_t)
+ * @param size (size_t) - bytes, a multiple of 4
  * @return (int)
  */
 int cml_webgpu_upload(CMLWebGPUBackend* backend, void* dst_buffer, const void* src_host,
@@ -775,12 +768,11 @@ int cml_webgpu_upload(CMLWebGPUBackend* backend, void* dst_buffer, const void* s
 }
 
 /**
- * Download device data via a MAP_READ staging buffer: copy, map, memcpy, unmap, release
- * (size must be a multiple of 4, as WebGPU requires).
+ * Copy a device buffer to host memory through a staging buffer.
  * @param backend (CMLWebGPUBackend*)
  * @param dst_host (void*)
  * @param src_buffer (void*)
- * @param size (size_t)
+ * @param size (size_t) - bytes, a multiple of 4
  * @return (int)
  */
 int cml_webgpu_download(CMLWebGPUBackend* backend, void* dst_host, void* src_buffer, size_t size) {

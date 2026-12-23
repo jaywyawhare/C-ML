@@ -120,8 +120,7 @@ typedef struct {
 #define NV2080_GPU_INFO_INDEX_GPU_ARCH 52
 
 /**
- * Allocate an NVIDIA RM object of the given class under a parent, via the RM_ALLOC
- * ioctl. Returns the assigned handle in *out_handle.
+ * Allocate an NVIDIA resource manager object under a parent, returning its handle.
  * @param fd (int)
  * @param client (uint32_t)
  * @param parent (uint32_t)
@@ -219,8 +218,7 @@ static uint64_t now_ms(void) {
 }
 
 /**
- * Bump-allocate a GPU virtual address range from the driver's VA space. Returns 0
- * if the space is exhausted.
+ * Reserve a range of GPU virtual addresses; 0 when the space is exhausted.
  * @param drv (CMLNVDriver*)
  * @param size (size_t)
  * @param align (size_t)
@@ -283,8 +281,7 @@ static uint32_t nv_copy_class_for_arch(uint32_t arch) {
 }
 
 /**
- * Query device name and architecture via RM control, then derive compute capability,
- * defaulting to Turing/sm_75 if the queries fail.
+ * Read the device name and compute capability, assuming Turing (7.5) if the queries fail.
  * @param drv (CMLNVDriver*)
  * @return (int)
  */
@@ -340,8 +337,7 @@ static int nv_query_gpu_info(CMLNVDriver* drv) {
 }
 
 /**
- * Allocate a FERMI_VASPACE_A object spanning the driver's VA range; falls back to the
- * device default VA space on failure.
+ * Create the driver's GPU address space, or use the device default if that fails.
  * @param drv (CMLNVDriver*)
  * @return (int)
  */
@@ -365,8 +361,7 @@ static int nv_setup_vaspace(CMLNVDriver* drv) {
 }
 
 /**
- * Allocate a GPU buffer (system or video memory), assign it a GPU VA, and mmap a CPU
- * view when host-visible. Falls back to an anonymous host mapping if RM alloc fails.
+ * Allocate a GPU buffer, falling back to anonymous host memory if the driver refuses.
  * @param drv (CMLNVDriver*)
  * @param size (size_t)
  * @param host_visible (bool)
@@ -458,8 +453,7 @@ fallback_mmap:
 }
 
 /**
- * Create the GPFIFO channel: allocate GPFIFO and USERD buffers, a channel group and
- * channel, bind compute and copy engine objects, and wire up the doorbell.
+ * Create the GPFIFO channel with its buffers, compute and copy engines and doorbell.
  * @param drv (CMLNVDriver*)
  * @return (int)
  */
@@ -543,8 +537,7 @@ static int nv_setup_channel(CMLNVDriver* drv) {
 }
 
 /**
- * Allocate the host-visible pushbuffer that method streams are built into before
- * submission through the GPFIFO.
+ * Allocate the host-visible pushbuffer that holds GPU commands.
  * @param drv (CMLNVDriver*)
  * @return (int)
  */
@@ -564,8 +557,7 @@ static int nv_setup_pushbuf(CMLNVDriver* drv) {
 }
 
 /**
- * Allocate the completion semaphore used to track GPU progress, falling back to an
- * anonymous host mapping if the GPU buffer alloc fails.
+ * Allocate the semaphore that tracks GPU progress, in host memory if GPU allocation fails.
  * @param drv (CMLNVDriver*)
  * @return (int)
  */
@@ -612,8 +604,7 @@ static void pushbuf_emit(CMLNVPushbuf* pb, uint32_t val) {
 }
 
 /**
- * Emit a FIFO method header that begins an incrementing method write of `count`
- * dwords to `reg` on the given subchannel.
+ * Emit the header of a write of `count` dwords to consecutive registers from `reg`.
  * @param pb (CMLNVPushbuf*)
  * @param subchan (int)
  * @param reg (uint32_t)
@@ -638,8 +629,7 @@ static void pushbuf_emit_data(CMLNVPushbuf* pb, const void* data, uint32_t dword
 }
 
 /**
- * Push a GPFIFO entry pointing at the pushbuffer range, advance PUT, and ring the
- * channel doorbell to kick off GPU execution.
+ * Submit a pushbuffer range to the GPU and ring the channel doorbell.
  * @param drv (CMLNVDriver*)
  * @param pb_gpu_va (uint64_t)
  * @param len_dwords (uint32_t)
@@ -665,8 +655,7 @@ static void nv_gpfifo_submit(CMLNVDriver* drv, uint64_t pb_gpu_va, uint32_t len_
 }
 
 /**
- * Emit methods that make the compute engine write `value` to the semaphore (with WFI)
- * once prior work completes.
+ * Emit commands that write `value` to the semaphore once earlier work completes.
  * @param pb (CMLNVPushbuf*)
  * @param sem_va (uint64_t)
  * @param value (uint32_t)
@@ -750,8 +739,7 @@ static void nv_cache_release(void* ctx, void* kernel) {
 }
 
 /**
- * Allocate an NV driver context with default fds (-1), the initial GPU VA range and an empty
- * kernel cache.
+ * Allocate a driver context without opening any device; NULL if out of memory.
  * @return (CMLNVDriver*)
  */
 CMLNVDriver* cml_nv_driver_create(void) {
@@ -861,8 +849,7 @@ fail:
 }
 
 /**
- * Tear down the NV driver: release cached kernels, free buffers and RM objects in reverse
- * order of creation, close the device fds, and free the context.
+ * Release cached kernels, buffers and driver objects, close the device and free the driver.
  * @param drv (CMLNVDriver*)
  * @return (void)
  */
@@ -1004,8 +991,7 @@ void cml_nv_buffer_free(CMLNVDriver* drv, CMLNVBuffer* buf) {
 }
 
 /**
- * Copy host data into a device buffer: directly if host-mapped, else via a staging
- * buffer and a copy-engine transfer.
+ * Copy host data into a GPU buffer, through a staging buffer if it is not host-mapped.
  * @param drv (CMLNVDriver*)
  * @param dst (CMLNVBuffer*)
  * @param src (const void*)
@@ -1043,8 +1029,7 @@ int cml_nv_buffer_upload(CMLNVDriver* drv, CMLNVBuffer* dst, const void* src, si
 }
 
 /**
- * Copy a device buffer back to host: directly if host-mapped, else via a staging
- * buffer and a copy-engine transfer (after synchronizing).
+ * Copy a GPU buffer to host memory, through a staging buffer if it is not host-mapped.
  * @param drv (CMLNVDriver*)
  * @param src (CMLNVBuffer*)
  * @param dst (void*)
@@ -1086,8 +1071,7 @@ int cml_nv_buffer_download(CMLNVDriver* drv, CMLNVBuffer* src, void* dst, size_t
 }
 
 /**
- * Copy device-to-device by emitting a copy-engine (CE) DMA in the pushbuffer and
- * submitting it with a semaphore release; falls back to memcpy if both are host-mapped.
+ * Copy between GPU buffers with the copy engine, or memcpy when both are host-mapped.
  * @param drv (CMLNVDriver*)
  * @param dst (CMLNVBuffer*)
  * @param src (CMLNVBuffer*)
@@ -1140,8 +1124,7 @@ int cml_nv_buffer_copy(CMLNVDriver* drv, CMLNVBuffer* dst, CMLNVBuffer* src, siz
 }
 
 /**
- * Assemble PTX to a CUBIN with external ptxas (via temp files), parse its kernel
- * metadata, and upload the code into a GPU buffer.
+ * Assemble PTX with the external ptxas tool and upload the named kernel; NULL on failure.
  * @param drv (CMLNVDriver*)
  * @param ptx_code (const char*)
  * @param kernel_name (const char*)
@@ -1312,8 +1295,7 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
 }
 
 /**
- * Load a prebuilt CUBIN: copy it, parse kernel metadata, and upload the code into a
- * GPU buffer.
+ * Load a named kernel from a prebuilt CUBIN image and upload its code; NULL on failure.
  * @param drv (CMLNVDriver*)
  * @param cubin (const void*)
  * @param size (size_t)
@@ -1504,8 +1486,7 @@ int cml_nv_kernel_launch(CMLNVDriver* drv, CMLNVKernel* kernel, uint32_t grid[3]
 }
 
 /**
- * Block until the semaphore reaches the last released value (polling with a short
- * sleep) or the timeout expires.
+ * Wait until the GPU reaches the last submitted semaphore value or 5 seconds have passed.
  * @param drv (CMLNVDriver*)
  * @return (int)
  */
@@ -1623,8 +1604,7 @@ static int nv_exec_sync(CMLNVDriver* drv) {
 }
 
 /**
- * Launch a kernel via the HCQ queue (packing a kernel descriptor) when available,
- * else the direct driver launch.
+ * Launch a kernel through the hardware command queue when there is one, else directly.
  * @param drv (CMLNVDriver*)
  * @param kernel (CMLNVKernel*)
  * @param grid (uint32_t[3])
@@ -1664,9 +1644,7 @@ static bool nv_dense_f32(const Tensor* t, size_t numel) {
 }
 
 /**
- * Execute an IR graph node by node: generate PTX for supported elementwise ops, fetch the
- * compiled kernel from the driver's cache (assembling it on first use), run it through the GPU
- * upload/launch/download path, else CPU fallback.
+ * Execute an IR graph node by node with PTX kernels, using the CPU for unsupported ops.
  * @param drv (CMLNVDriver*)
  * @param ir (CMLGraph_t)
  * @return (int)

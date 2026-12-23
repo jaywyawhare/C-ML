@@ -205,8 +205,7 @@ static int read_kernel_file(const char* path, char** out_source, size_t* out_len
 }
 
 /**
- * Compare kernels recorded under the same name in two directories; returns the number of
- * changed, missing and new kernels (or -1 on error), for detecting codegen regressions.
+ * Count kernels that changed, went missing or are new between two recordings; -1 on error.
  * @param output_dir (const char*)
  * @param baseline_dir (const char*)
  * @return (int)

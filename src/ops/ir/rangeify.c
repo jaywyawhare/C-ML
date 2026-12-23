@@ -42,13 +42,12 @@ static int shape_eq(const int* a, const int* b, int ndim) {
 }
 
 /**
- * Compose one well-formed movement op onto the strided view (iv, io) of its input, writing the
- * view (ov, oo) of its output; returns 0 when the op is malformed or not expressible as strides.
+ * Compute the output view of one movement op from its input view; 0 if strides cannot express it.
  * @param op (struct IRNode*)
- * @param iv (const int64_t*)
- * @param io (int64_t)
- * @param ov (int64_t*)
- * @param oo (int64_t*)
+ * @param iv (const int64_t*) - input strides
+ * @param io (int64_t) - input offset
+ * @param ov (int64_t*) - output strides
+ * @param oo (int64_t*) - output offset
  * @return (int)
  */
 static int movement_view_step(struct IRNode* op, const int64_t* iv, int64_t io, int64_t* ov,
@@ -146,8 +145,7 @@ static int movement_view_step(struct IRNode* op, const int64_t* iv, int64_t io, 
 }
 
 /**
- * Compute a movement node's input strides/offset over the output ranges, for a
- * contiguous base input. Returns 1 if the op is covered, 0 otherwise.
+ * Compute a movement op's input strides and offset over its output axes; 1 if covered, else 0.
  * @param node (struct IRNode*)
  * @param sstrides (int64_t*)
  * @param offset (int64_t*)
@@ -238,8 +236,7 @@ static int rangeify_exec_pad(struct IRNode* node) {
 }
 
 /**
- * Execute a movement node via a RANGE-indexed loop over the output, gathering
- * from a contiguous float32 input. Returns 1 if handled, 0 otherwise.
+ * Execute a movement op on a contiguous float32 input; 1 if handled, else 0.
  * @param node (struct IRNode*)
  * @return (int)
  */
@@ -308,10 +305,8 @@ static int reshape_sizes_match(struct IRNode* op) {
 }
 
 /**
- * Compose a movement chain (outermost first) over a contiguous base into a top strided view of
- * out_shape plus the views below each reshape that could not merge, nearest the base first;
- * returns 0 when a link is malformed.
- * @param chain (struct IRNode**)
+ * Compose a movement chain into strided views over a contiguous base; 0 if a link is malformed.
+ * @param chain (struct IRNode**) - outermost first
  * @param nc (int)
  * @param base (struct Tensor*)
  * @param out_shape (const int*)
@@ -358,9 +353,7 @@ static int chain_views(struct IRNode** chain, int nc, struct Tensor* base, const
 }
 
 /**
- * Append one strided view to a compact index map with unit dims dropped and contiguous adjacent
- * dims merged, skipping it when it is the identity on [*lo, *hi], the indices it can receive;
- * updates [*lo, *hi] to the offsets it can yield.
+ * Append a simplified strided view to an index map, skipping it when it changes nothing.
  * @param m (int64_t*)
  * @param shape (const int*)
  * @param v (const int64_t*)
@@ -401,10 +394,7 @@ static void ixmap_push(int64_t* m, const int* shape, const int64_t* v, int64_t o
 }
 
 /**
- * Compact index map (see ops/ir/index_map.h) of the base offsets a movement chain reads for each
- * flat index of out_shape: the composed strided view, then one view per reshape of a
- * non-contiguous view, nearest the base last. Caller frees with cml_free; NULL when the chain is
- * malformed or reads outside its base.
+ * Map each flat output index to the base offset a movement chain reads; caller frees, may be NULL.
  * @param chain (struct IRNode**)
  * @param nc (int)
  * @param base (struct Tensor*)

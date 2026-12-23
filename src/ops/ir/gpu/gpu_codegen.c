@@ -71,8 +71,7 @@ void cml_gpu_codegen_destroy(CMLGPUCodegen* cg) { cml_free(cg); }
 #define CC_AMDGPU_KERNEL 91
 
 /**
- * Emit the flat global thread id (workgroup id * 256 + workitem id) using the AMDGPU
- * intrinsics; returns the resulting i32 value.
+ * Emit the flat global thread id as an i32: workgroup id * 256 + workitem id.
  * @param bld (LLVMBuilderRef)
  * @param mod (LLVMModuleRef)
  * @param ctx (LLVMContextRef)
@@ -116,8 +115,7 @@ static void configure_gpu_module(LLVMModuleRef mod, LLVMValueRef fn, CMLGPUCodeg
 }
 
 /**
- * Emit `if (gid < n)` guarding the kernel body: return the body block (builder left
- * positioned there) with the early-return exit block already wired up.
+ * Emit an early return for threads with gid >= n and return the kernel body block.
  * @param bld (LLVMBuilderRef)
  * @param ctx (LLVMContextRef)
  * @param fn (LLVMValueRef)
@@ -300,12 +298,11 @@ static GPUTypes gpu_types(LLVMContextRef ctx) {
 }
 
 /**
- * Build an LLVM module for an element-wise unary kernel: void kernel(ptr in, ptr out, i32 n).
- * NULL if `type` is not a supported unary op. `param` is ELU's alpha or LeakyReLU's slope.
+ * Build an LLVM module for an elementwise unary kernel, or NULL for an unsupported op.
  * @param ctx (LLVMContextRef)
  * @param type (UOpType)
  * @param fn_name (const char*)
- * @param param (float)
+ * @param param (float) - ELU alpha or LeakyReLU slope
  * @param cg (CMLGPUCodegen*)
  * @return (LLVMModuleRef)
  */
@@ -1246,8 +1243,7 @@ static LLVMModuleRef gpu_build_reshape_op(LLVMContextRef ctx, const char* fn_nam
 }
 
 /**
- * Verify `mod`, then emit it to a fresh buffer as an HSACO object
- * (ROCm); returns NULL on verification or emission failure.
+ * Verify a module and compile it to an HSACO buffer; NULL on failure.
  * @param cg (CMLGPUCodegen*)
  * @param mod (LLVMModuleRef)
  * @param out_size (size_t*)
@@ -1578,8 +1574,7 @@ static int gpu_compile_and_launch(CMLGPUCodegen* cg, LLVMModuleRef* modp, const 
 }
 
 /**
- * Execute one IR node on the GPU: build the matching kernel, upload inputs, launch, and
- * download the result. Returns -1 for unsupported ops so the caller can fall back to CPU.
+ * Execute one IR node on the GPU, or on the CPU when the node is unsupported.
  * @param cg (CMLGPUCodegen*)
  * @param node (struct IRNode*)
  * @return (int)
@@ -1912,11 +1907,10 @@ fallback:
 }
 
 /**
- * Execute unexecuted nodes in order through `target` (every node when NULL); -1 at the first node
- * that fails on both the GPU and its CPU fallback.
+ * Execute unexecuted nodes in order up to `target`; -1 at the first one that fails.
  * @param cg (CMLGPUCodegen*)
  * @param ir (CMLGraph_t)
- * @param target (struct IRNode*)
+ * @param target (struct IRNode*) - last node to run, NULL for all
  * @return (int)
  */
 static int gpu_execute_through(CMLGPUCodegen* cg, CMLGraph_t ir, struct IRNode* target) {

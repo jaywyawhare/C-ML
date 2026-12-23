@@ -373,8 +373,7 @@ static char* generate_kernel_code_snippet(struct IRNode* node) {
 }
 
 /**
- * Fused step program a node runs in one kernel: a fused elementwise chain, a folded reduce
- * prologue or a matmul epilogue; NULL for a plain node.
+ * Return the fused steps a node runs inside its kernel, or NULL for a plain node.
  * @param node (const struct IRNode*)
  * @return (const FusedElementwiseParams*)
  */
@@ -385,8 +384,7 @@ static const FusedElementwiseParams* node_fused_program(const struct IRNode* nod
 }
 
 /**
- * Name one operand reference of a fused step: an external input (gathered through its index map
- * when it has one), an earlier step or the matmul accumulator.
+ * Write the display name of one fused operand into `buf` and return it.
  * @param fp (const FusedElementwiseParams*)
  * @param ref (int)
  * @param buf (char*)
@@ -442,8 +440,7 @@ static char* generate_fused_kernel_code(const FusedElementwiseParams* fp) {
 }
 
 /**
- * Producer of @p node's input @p i within @p ir: the node its tensor is bound to, else its producer
- * edge (nodes emitted by rewrites have edges only).
+ * Return the node in `ir` that produces input `i`, or NULL for an outside tensor.
  * @param ir (CMLGraph_t)
  * @param node (const struct IRNode*)
  * @param i (int)
@@ -507,8 +504,7 @@ static void analyze_usage(CMLGraph_t ir) {
 }
 
 /**
- * Export a JSON report of the graph's kernel structure (node/fusion/dead-code
- * stats and generated code snippets) as a freshly allocated string (caller frees).
+ * Export the graph's kernel statistics and generated code as a JSON string; caller frees.
  * @param ir (CMLGraph_t)
  * @param optimized (bool)
  * @return (char*)

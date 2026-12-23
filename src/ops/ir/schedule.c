@@ -162,8 +162,7 @@ static void sched_item_free(CMLScheduleItem* item) {
 }
 
 /**
- * Compute an item's external inputs and produced outputs (tensors made inside the item are
- * treated as local).
+ * Compute the tensors a schedule item reads from outside and the ones it produces.
  * @param item (CMLScheduleItem*)
  * @param sc (const CMLScope*)
  * @return (void)
@@ -405,8 +404,7 @@ static void build_dependencies(CMLSchedule* sched) {
 }
 
 /**
- * Build an execution schedule from a graph: group ops into fuseable kernels, compute I/O and
- * cost estimates, and derive inter-item dependencies.
+ * Group a graph's ops into kernels with their inputs, outputs, costs and dependencies.
  * @param graph (CMLGraph_t)
  * @param opts (const CMLScheduleOptions*)
  * @return (CMLSchedule*)

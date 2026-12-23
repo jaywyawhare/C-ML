@@ -181,8 +181,7 @@ CMLCUDABackend* cml_cuda_backend_create(void) {
 }
 
 /**
- * Load the CUDA driver (and optional NVRTC) libraries and bind their entry points.
- * Core driver symbols are required; event/async and NVRTC symbols are best-effort.
+ * Load the CUDA driver and optional NVRTC; -1 only when a required driver symbol is missing.
  * @param backend (CMLCUDABackend*)
  * @return (int)
  */
@@ -262,8 +261,7 @@ static int load_cuda_functions(CMLCUDABackend* backend) {
 }
 
 /**
- * Load CUDA, initialize the driver, select the device, query its properties, and
- * create a context and stream.
+ * Load CUDA, select a device and create its context and stream.
  * @param backend (CMLCUDABackend*)
  * @param device_ordinal (int)
  * @return (int)
@@ -337,8 +335,7 @@ int cml_cuda_backend_init(CMLCUDABackend* backend, int device_ordinal) {
 }
 
 /**
- * Unload every cached module, destroy the stream and context, unload the CUDA/NVRTC
- * libraries, and free the backend context.
+ * Release the cached kernels, stream, context and libraries, then free the backend.
  * @param backend (CMLCUDABackend*)
  * @return (void)
  */
@@ -382,8 +379,7 @@ int cml_cuda_get_device_count(CMLCUDABackend* backend) {
 }
 
 /**
- * Load a PTX module and look up the named kernel function, returning a kernel with
- * default launch dims (1x1x1 grid, 256-thread block).
+ * Load PTX and return the named kernel with a 1x1x1 grid and 256-thread block; NULL on failure.
  * @param backend (CMLCUDABackend*)
  * @param ptx_code (const char*)
  * @param kernel_name (const char*)
@@ -430,8 +426,7 @@ CMLCUDAKernel* cml_cuda_compile_ptx(CMLCUDABackend* backend, const char* ptx_cod
 }
 
 /**
- * Compile CUDA C source to PTX with NVRTC (targeting the device's arch), record it
- * for process replay, then load it via cml_cuda_compile_ptx.
+ * Compile CUDA C source to PTX with NVRTC and load the named kernel; NULL on failure.
  * @param backend (CMLCUDABackend*)
  * @param cuda_code (const char*)
  * @param kernel_name (const char*)
@@ -526,8 +521,7 @@ void cml_cuda_kernel_free(CMLCUDABackend* backend, CMLCUDAKernel* kernel) {
 }
 
 /**
- * Kernel for this PTX module and entry name from the backend's cache, JIT-loading it only the
- * first time; the backend owns it (never cml_cuda_kernel_free it).
+ * Return the cached kernel for this PTX, loading it on first use; owned by the backend.
  * @param backend (CMLCUDABackend*)
  * @param ptx_code (const char*)
  * @param kernel_name (const char*)
@@ -566,8 +560,7 @@ void cml_cuda_kernel_set_launch_config(CMLCUDAKernel* kernel, int grid_x, int gr
 }
 
 /**
- * Launch the kernel on the backend stream with its configured launch config; args
- * are passed through as kernel parameters.
+ * Launch a kernel on the backend stream with its configured grid and block size.
  * @param backend (CMLCUDABackend*)
  * @param kernel (CMLCUDAKernel*)
  * @param args (void**)

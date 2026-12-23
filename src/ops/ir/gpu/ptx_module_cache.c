@@ -38,8 +38,7 @@ static void ptx_cache_drop(CMLPTXModuleCache* cache, CMLPTXCacheEntry* e) {
 }
 
 /**
- * Cached kernel for (device, PTX text, entry name), compiling it on a miss; the cache owns
- * it and it stays valid until a later miss evicts it or the cache is cleared.
+ * Return the cached kernel for a device, PTX text and name, compiling on a miss; the cache owns it.
  * @param cache (CMLPTXModuleCache*)
  * @param device (int)
  * @param ptx (const char*)

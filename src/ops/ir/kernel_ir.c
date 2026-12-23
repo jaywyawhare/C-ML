@@ -161,8 +161,7 @@ static int pick_keep_nan(CMLKernelIR* k, CMLKirOp cmp, int a, int b) {
 }
 
 /**
- * Append C fmod; with an infinite divisor a finite a is returned unchanged and an infinite a is
- * NaN.
+ * Append C fmod(a, b), handling an infinite divisor; returns the instruction index.
  * @param k (CMLKernelIR*)
  * @param a (int)
  * @param b (int)
@@ -290,9 +289,7 @@ static int load_or_zero(CMLKernelIR* k, uint32_t buffer, int r, int rows, int c,
 }
 
 /**
- * Build c[M,N] = a[M,K] x b[K,N] with grid axis 0 the column and axis 1 the row. Each group of
- * CML_KIR_MATMUL_TILE squared threads copies one tile of a and b at a time into group memory.
- * The tiles parameter is ceil(K / CML_KIR_MATMUL_TILE).
+ * Build a tiled matmul kernel c[M,N] = a[M,K] x b[K,N]; param `tiles` is ceil(K / tile size).
  * @param k (CMLKernelIR*)
  * @return (void)
  */
@@ -343,10 +340,7 @@ void cml_kir_build_matmul(CMLKernelIR* k) {
 }
 
 /**
- * Build one pass of a reduction: out[i] folds in[i], in[i + out_n], in[i + 2 out_n], ...
- * With out_n = ceil(n / CML_KIR_REDUCE_FOLD) a pass shrinks n to out_n; repeat until one value is
- * left. Thread i only touches elements congruent to i, so in and out may be the same buffer. MEAN
- * builds the sum, and the caller divides by the element count.
+ * Build one reduction pass where out[i] folds in[i + j * out_n]; MEAN only sums, caller divides.
  * @param k (CMLKernelIR*)
  * @param op (UOpType)
  * @return (bool)
@@ -410,8 +404,7 @@ bool cml_kir_build_reduce(CMLKernelIR* k, UOpType op) {
 int cml_kir_num_srcs(CMLKirOp op) { return g_kir_ops[op].num_srcs; }
 
 /**
- * Check types, operand scope, argument indices, bracket nesting and that every thread reaches
- * every barrier; NULL if valid, else the reason.
+ * Check a kernel for type, scope, nesting and barrier errors; NULL if valid, else the reason.
  * @param k (const CMLKernelIR*)
  * @return (const char*)
  */

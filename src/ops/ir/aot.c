@@ -228,8 +228,7 @@ static void aot_emit_unary(FILE* cf, const char* name, const char* O, const char
 }
 
 /**
- * Write the C index expression that reads operand `t` at flat output position `i` under numpy
- * broadcasting against `out`; returns false if `t` does not broadcast to `out`.
+ * Write the C index expression reading `t` at output position `i`; false if `t` cannot broadcast.
  * @param buf (char*)
  * @param cap (size_t)
  * @param t (const Tensor*)
@@ -521,8 +520,7 @@ static const char* aot_dtype_narrow(DType dtype) {
 }
 
 /**
- * Check fused inputs against an output: supported dtypes, no self-input, only exact elementwise
- * aliasing.
+ * Check fused inputs against an output: supported dtypes, no self-input, only exact aliasing.
  * @param node struct IRNode*
  * @param output Tensor*
  * @return bool
@@ -563,12 +561,11 @@ static bool aot_fused_index_maps_ok(struct IRNode* node) {
 }
 
 /**
- * Emit a fused elementwise loop; index maps are baked when index_base < 0, else read from
- * inputs[index_base..].
+ * Emit a fused elementwise loop into the C file; false if the node cannot be emitted.
  * @param cf FILE*
  * @param map AotBufMap*
  * @param node struct IRNode*
- * @param index_base int
+ * @param index_base int - first input slot holding index maps, negative to bake them in
  * @return bool
  */
 static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int index_base) {
@@ -1597,8 +1594,7 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
 extern char** environ;
 
 /**
- * Run argv[0] with `argv` (no shell, so paths need no quoting), then delete `cleanup_path`.
- * Returns 0 on success, -1 when the tool could not run or exited non-zero.
+ * Run argv[0] without a shell, then delete `cleanup_path`; 0 on success, -1 on any failure.
  * @param argv (char* const*)
  * @param cleanup_path (const char*)
  * @return (int)
@@ -1846,8 +1842,7 @@ static void aot_cache_init(void) {
 }
 
 /**
- * Directory for compiled fused kernels kept across processes ($CACHE_DIR/aot or
- * ~/.cache/cml/aot), created on demand; NULL when CACHELEVEL < 2 or it cannot be made.
+ * Create and return the on-disk kernel cache directory, or NULL when CACHELEVEL < 2 or it fails.
  * @param buf (char*)
  * @param len (size_t)
  * @return (const char*)
@@ -1898,10 +1893,7 @@ static bool aot_file_equals(const char* path, const char* data, size_t len) {
 }
 
 /**
- * Load the kernel compiled from `source` from the disk cache, compiling and publishing it there
- * on a miss. The source is stored beside the library and compared on load, so a hash collision
- * can never load the wrong kernel. Files are renamed into place, so concurrent processes only ever
- * see complete files.
+ * Load the kernel built from `source` from the disk cache, compiling and storing it on a miss.
  * @param graph (struct CMLGraph*)
  * @param opts (const AOTCompileOptions*)
  * @param key (uint64_t)
@@ -1950,10 +1942,7 @@ static CMLAOTModel* aot_compile_cached(struct CMLGraph* graph, const AOTCompileO
 }
 
 /**
- * Serialize everything the single-node fused emitter reads with runtime index maps: the output's
- * dtype and shape, each operand's dtype, size, first-occurrence slot and index-map presence, and
- * the step program with its constants. Equal keys emit identical source. NULL when the node is
- * not emittable or memory runs out.
+ * Serialize all the fused emitter reads into a cache key; caller frees, NULL if not emittable.
  * @param node (struct IRNode*)
  * @param len_out (size_t*)
  * @return (char*)
@@ -2003,8 +1992,7 @@ static char* aot_fused_key(struct IRNode* node, size_t* len_out) {
 }
 
 /**
- * Look up the compiled model for the fused-node key `desc` in the default kernel cache, taking a
- * reference. Caller holds g_aot_cache_lock.
+ * Take a reference to the cached model matching `desc`; caller holds g_aot_cache_lock.
  * @param cache (CMLKernelCache*)
  * @param key (uint64_t)
  * @param desc (const char*)
@@ -2027,10 +2015,7 @@ static CMLAOTModel* aot_cache_get(CMLKernelCache* cache, uint64_t key, const cha
 #endif
 
 /**
- * Compile a fused elementwise node to a native kernel. Kernels are shared through the default
- * kernel cache under a key holding everything the emitter reads, so a repeated node skips source
- * generation; on a miss the source is emitted and compiled outside the cache lock, and kept on
- * disk (keyed by the source) for later processes.
+ * Compile a fused elementwise node to a native kernel, reusing the memory and disk caches.
  * @param node struct IRNode*
  * @return CMLAOTModel*
  */
@@ -2216,8 +2201,7 @@ int cml_aot_compile_module(struct Module* module, Tensor* sample_input, const ch
 }
 
 /**
- * dlopen a compiled AOT model and resolve its forward entry point
- * (cml_model_forward) and its exported output shape, if any.
+ * Load a compiled AOT library and resolve its forward function and exported output shape.
  * @param path (const char*)
  * @return (CMLAOTModel*)
  */
@@ -2313,8 +2297,7 @@ static bool aot_signature_matches(const CMLAOTModel* model, Tensor** inputs, int
 }
 
 /**
- * Wrap input/output tensors in MemRef descriptors matching the generated ABI
- * and invoke the model's forward function (allocating output data if needed).
+ * Run a compiled model on the given tensors, allocating output data if needed; 0 or -1.
  * @param model (CMLAOTModel*)
  * @param inputs (Tensor**)
  * @param num_inputs (int)
@@ -2420,11 +2403,10 @@ void cml_aot_free(CMLAOTModel* model) {
 }
 
 /**
- * Write a C header declaring the generated forward function, inferring the
- * input/output counts from the graph's unproduced-tensor leaves and tail node.
+ * Write a C header declaring the generated forward function for a graph.
  * @param ir (CMLGraph_t)
  * @param header_path (const char*)
- * @param function_name (const char*)
+ * @param function_name (const char*) - NULL for cml_model_forward
  * @return (int)
  */
 int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* function_name) {

@@ -125,8 +125,7 @@ static void grad_log_index_put(CMLGraph_t ir, int slot) {
 }
 
 /**
- * Squeeze freed entries out of the log and rebuild its pointer index at twice the log capacity,
- * so slots used plus removed never fill it; without memory the index is dropped and lookups scan.
+ * Compact the gradient log and rebuild its pointer index, dropping the index if out of memory.
  * @param ir (CMLGraph_t)
  * @return (void)
  */
@@ -169,8 +168,7 @@ static int grad_log_find(CMLGraph_t ir, const Tensor* t) {
 }
 
 /**
- * Record that @p t received a published gradient in @p ir, once per tensor, in first-publish
- * order; returns -1 when out of memory (the tensor is then not recorded).
+ * Record that `t` received a gradient, once per tensor in first-publish order; -1 on OOM.
  * @param ir (CMLGraph_t)
  * @param t (Tensor*)
  * @return (int)
@@ -241,8 +239,7 @@ void cml_ir_forget_tensor(Tensor* t) {
 }
 
 /**
- * Pin @p ir against retirement of executed nodes (or unpin it). Every feature that re-runs an
- * existing graph sets this before the graph first executes.
+ * Keep executed nodes in the graph so it can run again, or allow retiring them.
  * @param ir (CMLGraph_t)
  * @param retain (bool)
  * @return (void)
@@ -253,8 +250,7 @@ void cml_ir_set_retain_executed(CMLGraph_t ir, bool retain) {
 }
 
 /**
- * Reset the thread-local IR context, tearing down dependent caches in order
- * (plans hold Tensor* for buffer detach, so they go before the IR tensors).
+ * Free this thread's IR context together with the caches that depend on it.
  * @return (void)
  */
 void cml_ir_reset_global_context(void) {

@@ -67,8 +67,7 @@ Tensor* uop_dilate_axis(Tensor* x, int dim, int dilation) {
 }
 
 /**
- * Sliding windows over one axis: `dim` becomes the window index and a trailing axis of length k
- * holds each window's samples, every d-th element of the padded input.
+ * Slide a window over one axis: `dim` becomes the window index, samples go to a new last axis.
  * @param x (Tensor*)
  * @param dim (int)
  * @param k (int) window length
@@ -192,8 +191,7 @@ Tensor* uop_adaptive_pool_nd(Tensor* x, int nspatial, const int* out_size, bool 
 }
 
 /**
- * Shared builder for max/avg pool2d UOPs: validates the 4D input, computes the output
- * spatial size (honoring ceil_mode), copies params, and emits a lazy node of `type`.
+ * Build a lazy max or average pooling node over a 4-D [N,C,H,W] input.
  * @param input (Tensor*)
  * @param params (Pool2DParams*)
  * @param type (UOpType)
@@ -313,8 +311,7 @@ static Tensor* conv3d_dilated(Tensor* x, Tensor* w, Tensor* bias, const Conv3DPa
 }
 
 /**
- * Transposed convolution with dilation or output padding, built from a plain one: the kernel is
- * dilated explicitly and the full output is cropped or zero-extended to size.
+ * Build a transposed convolution with dilation or output padding from plain ones.
  * @param x (Tensor*)
  * @param w (Tensor*)
  * @param bias (Tensor*)
@@ -357,12 +354,11 @@ static Tensor* conv_transpose_general(Tensor* x, Tensor* w, Tensor* bias, int ns
 }
 
 /**
- * Build a lazy UOP_CONV3D node from [N,C,D,H,W] input and [O,C,Kd,Kh,Kw] weight,
- * defaulting stride/dilation to 1 when params is NULL; bias input is optional.
+ * Build a lazy 3-D convolution of [N,C,D,H,W] input with [O,C,Kd,Kh,Kw] weight.
  * @param input (Tensor*)
  * @param weight (Tensor*)
- * @param bias (Tensor*)
- * @param params (const Conv3DParams*)
+ * @param bias (Tensor*) - NULL for none
+ * @param params (const Conv3DParams*) - NULL for stride and dilation 1
  * @return (Tensor*)
  */
 static Tensor* uop_conv3d_like(Tensor* input, Tensor* weight, Tensor* bias,
@@ -452,10 +448,9 @@ static Tensor* uop_conv3d_like(Tensor* input, Tensor* weight, Tensor* bias,
 }
 
 /**
- * Build a lazy UOP_CONV_TRANSPOSE2D node; output size uses the transposed-conv formula
- * with stride, padding, dilation, and output_padding. Weight is [Cin,Cout,Kh,Kw].
+ * Build a lazy 2-D transposed convolution node.
  * @param input (Tensor*)
- * @param weight (Tensor*)
+ * @param weight (Tensor*) - [Cin,Cout,Kh,Kw]
  * @param bias (Tensor*)
  * @param params (const ConvTranspose2DParams*)
  * @return (Tensor*)
@@ -610,8 +605,7 @@ static Tensor* uop_conv_transpose3d_like(Tensor* input, Tensor* weight, Tensor* 
 }
 
 /**
- * Build a lazy UOP_CONV2D node: validates shapes/channels/bias, deep-copies params with
- * defaults, flags Winograd eligibility, and records the computed output shape.
+ * Build a lazy 2-D convolution node; NULL if the shapes do not match.
  * @param input (Tensor*)
  * @param weight (Tensor*)
  * @param bias (Tensor*)

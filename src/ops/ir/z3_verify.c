@@ -182,8 +182,7 @@ static bool z3_try_load(void) {
 bool cml_z3_available(void) { return z3_try_load(); }
 
 /**
- * Allocate a verifier and spin up a Z3 context/solver with the given
- * solver timeout. Returns an uninitialized verifier if Z3 is unavailable.
+ * Allocate a verifier with a Z3 solver; it stays uninitialized when Z3 is unavailable.
  * @param timeout_ms (int)
  * @return (CMLZ3Verifier*)
  */
@@ -242,8 +241,7 @@ void cml_z3_verifier_free(CMLZ3Verifier* v) {
 }
 
 /**
- * Build the Z3 arithmetic expression for a single node from its input
- * expressions. Returns NULL for ops that are not modeled symbolically.
+ * Build the Z3 expression of one node from its input expressions; NULL for unsupported ops.
  * @param ctx (Z3_context)
  * @param node (struct IRNode*)
  * @param input_exprs (Z3_ast*)
@@ -378,8 +376,7 @@ static Z3_ast z3_build_graph_expr(Z3_context ctx, CMLGraph_t ir, Z3_ast* leaf_va
 }
 
 /**
- * Prove two graphs compute the same output by asserting equal inputs but
- * unequal outputs: UNSAT means equivalent, SAT yields a counterexample.
+ * Prove with Z3 that two graphs compute the same output for equal inputs.
  * @param v (CMLZ3Verifier*)
  * @param original (CMLGraph_t)
  * @param optimized (CMLGraph_t)
@@ -433,8 +430,7 @@ CMLVerifyResult cml_z3_verify_equivalence(CMLZ3Verifier* v, CMLGraph_t original,
 }
 
 /**
- * Check that every output dimension is positive and that a symbolic index
- * into each dimension can satisfy 0 <= idx < size (basic bounds safety).
+ * Check with Z3 that every output dimension is positive and can be indexed in bounds.
  * @param v (CMLZ3Verifier*)
  * @param ir (CMLGraph_t)
  * @return (CMLVerifyResult)

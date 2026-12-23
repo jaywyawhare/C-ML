@@ -198,8 +198,7 @@ static size_t count_nodes(CMLGraph_t ir) {
 }
 
 /**
- * Build a reusable execution plan, preallocating an output buffer for each node
- * that owns a full buffer and skipping aliasing movement ops.
+ * Build a reusable execution plan with preallocated output buffers; NULL on failure.
  * @param ir (CMLGraph_t)
  * @return (CMLExecutionPlan*)
  */
@@ -333,8 +332,7 @@ void cml_graph_cache_print_stats(CMLGraphCache* cache) {
 }
 
 /**
- * Drop all cached plans (whose tensor pointers would dangle after an IR free)
- * while keeping the cache struct and hit/miss counters alive.
+ * Drop every cached execution plan, keeping the cache and its hit counters.
  * @return (void)
  */
 void cml_graph_cache_reset_global(void) {

@@ -84,8 +84,7 @@ CMLLLVMBackend* cml_get_llvm_backend(void) {
 }
 
 /**
- * Report whether the LLVM JIT path is enabled; DISABLE_JIT=1, JIT=0 or BACKEND=interp forces
- * the interpreter. BACKEND is read on every call so it agrees with the dispatch target.
+ * Whether the LLVM JIT is enabled; DISABLE_JIT=1, JIT=0 or BACKEND=interp turns it off.
  * @return (int)
  */
 static int cml_ir_use_jit(void) {
@@ -99,8 +98,7 @@ static int cml_ir_use_jit(void) {
 
 #ifdef CML_HAS_VULKAN
 /**
- * Opt-in GPU execution: USE_VULKAN=1 routes supported float32 nodes
- * (elementwise + 2D matmul) to the Vulkan compute backend; CPU/JIT otherwise.
+ * Whether USE_VULKAN=1 routes supported float32 nodes to the Vulkan backend; read once.
  * @return (int)
  */
 static int cml_ir_use_vulkan(void) {
@@ -411,8 +409,7 @@ static inline void wino_f23_input_transform(const float d[16], float V[16]) {
 #endif
 
 /**
- * Weight transform: U = G * g * G^T for 3x3 filter
- * G = [1,0,0; 0.5,0.5,0.5; 0.5,-0.5,0.5; 0,0,1]
+ * Compute the Winograd F(2,3) weight transform U = G * g * G^T of a 3x3 filter.
  * @param g (const float[9])
  * @param U (float[16])
  * @return (void)
@@ -664,8 +661,7 @@ typedef struct {
 } BcastIter;
 
 /**
- * Start an odometer over `out_t`'s elements yielding `inp`'s numpy-broadcast source index; false
- * for ranks above CML_MAX_NDIM.
+ * Start an iterator over the broadcast source index of `inp`; false above CML_MAX_NDIM dims.
  * @param it (BcastIter*)
  * @param inp (Tensor*)
  * @param out_t (Tensor*)
@@ -714,8 +710,7 @@ static inline size_t bcast_iter_next(BcastIter* it) {
 }
 
 /**
- * Materialize a numpy broadcast of `in` into contiguous `out` using precomputed strides and an
- * odometer.
+ * Copy a float32 input into contiguous `out`, broadcast to the shape of `out_t`.
  * @param out (float*)
  * @param in (const float*)
  * @param inp (Tensor*)
@@ -795,8 +790,7 @@ static void fast_broadcast_f32(float* out, const float* in, Tensor* inp, Tensor*
 }
 
 /**
- * Classify a binary op's broadcast: 1 = b repeats per row, 3 = a repeats per row, 2 = 2-D [R,C]
- * op [R,1], 0 = generic.
+ * Classify a broadcast: 0 generic, 1 b repeats per row, 2 [R,C] op [R,1], 3 a repeats per row.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @param out (Tensor*)
@@ -932,8 +926,7 @@ static int is_elementwise_binary(UOpType t) {
     }
 
 /**
- * Build a shape-aware broadcast index map for one operand, or NULL when it is already
- * output-shaped.
+ * Build the broadcast index map of one operand; caller frees, NULL if it needs none.
  * @param in (Tensor*)
  * @param out (Tensor*)
  * @return (size_t*)
@@ -1179,13 +1172,12 @@ static int is_reduction_op(UOpType t) {
 }
 
 /**
- * Pairwise sum (or mean) of `count` floats at `start` with stride `inner`, accumulated in the
- * input's own float type.
+ * Pairwise sum or mean of `count` floats, accumulated in the input's own float type.
  * @param in (const void*)
  * @param dt (DType)
- * @param start (size_t)
+ * @param start (size_t) - first element index
  * @param count (size_t)
- * @param inner (size_t)
+ * @param inner (size_t) - stride between elements
  * @param mean (bool)
  * @return (double)
  */
@@ -1431,8 +1423,7 @@ static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, 
 }
 
 /**
- * Reference direct conv2d for non-f32 dtypes, supporting groups, stride, padding, dilation and
- * optional bias.
+ * Run direct conv2d for non-float32 dtypes, with groups, stride, padding, dilation and bias.
  * @param node (struct IRNode*)
  * @param dt (DType)
  * @return (int)
@@ -1579,9 +1570,8 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
 #define FE_BLK 512
 
 /**
- * Resolve a fused operand ref to a contiguous block of `bs` floats: prior step row, external input,
- * or splat.
- * @param ref (int)
+ * Resolve a fused operand to `bs` contiguous floats, or NULL when the operand is unused.
+ * @param ref (int) - negative for an earlier step, else an external input index
  * @param ind (const float* const*)
  * @param innum (const size_t*)
  * @param tmp (const float*)
@@ -1639,8 +1629,7 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
 }
 
 /**
- * Evaluate one primitive elementwise op over a block. Operand block pointers
- * pa/pb/pc are broadcast-resolved (or NULL if unused). Tight per-op loops.
+ * Evaluate one elementwise op over a block of `bs` floats.
  * @param t (UOpType)
  * @param pa (const float*)
  * @param pb (const float*)
@@ -2471,10 +2460,9 @@ static float* fused_f32_in(Tensor* t, float** tmp) {
 }
 
 /**
- * f32 output buffer: out->data directly for f32, else a malloc'd temp (*tmp) that
- * the caller casts back into out->data and frees.
+ * Return a float32 output buffer; for other dtypes a temporary the caller casts back and frees.
  * @param out (Tensor*)
- * @param tmp (float**)
+ * @param tmp (float**) - receives the temporary, or NULL
  * @return (float*)
  */
 static float* fused_f32_out(Tensor* out, float** tmp) {
@@ -2489,8 +2477,7 @@ static float* fused_f32_out(Tensor* out, float** tmp) {
 }
 
 /**
- * Flat offset into a mask/bias tensor for attention position (b,h,sq,sk) under right-aligned
- * broadcasting.
+ * Return the flat offset into a broadcast mask or bias tensor for one attention position.
  * @param t (const Tensor*)
  * @param b (int)
  * @param h (int)
@@ -2590,8 +2577,7 @@ bool cml_slice_src(const Tensor* in, const Tensor* layout, const Tensor* out, co
 }
 
 /**
- * Detach a view output onto its own contiguous buffer before a kernel writes it, and return that
- * buffer.
+ * Give a view output its own contiguous buffer before it is written; NULL if out of memory.
  * @param out (Tensor*)
  * @param in_data (const float*)
  * @return (float*)
@@ -2690,7 +2676,7 @@ static const UnaryActEntry UNARY_ACTS[] = {
 };
 
 /**
- * @brief Execute an elementwise-unary f32 op via the handler table.
+ * Execute an elementwise-unary f32 op via the handler table.
  * @param node struct IRNode*
  * @param out Tensor*
  * @param out_data float*
@@ -2753,7 +2739,7 @@ static const BinaryActEntry BINARY_ACTS[] = {
 };
 
 /**
- * @brief Execute an elementwise-binary f32 op via the handler table.
+ * Execute an elementwise-binary f32 op via the handler table.
  * @param node struct IRNode*
  * @param out Tensor*
  * @param out_data float*
@@ -2809,8 +2795,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                         float* in2_data, size_t in1_numel, size_t in2_numel);
 
 /**
- * Matmul against a Q4_K weight: the block kernel for up to 4 rows, else BLAS on a
- * dequantized copy when the weight keeps no float data.
+ * Multiply by a Q4_K weight with the block kernel, or with BLAS on a dequantized copy.
  * @param node struct IRNode* - MATMUL node
  * @param x const float* - activations
  * @param out float* - output
@@ -3104,7 +3089,7 @@ not_empty_reduction:;
 }
 
 /**
- * @brief Interpreter fallback dispatch: runs one op by type when no table handler applies.
+ * Interpreter fallback dispatch: runs one op by type when no table handler applies.
  * @param node struct IRNode* op node to execute
  * @param out Tensor* output tensor
  * @param out_data float* output f32 buffer (NULL for non-f32 outputs)
@@ -6060,7 +6045,7 @@ typedef struct {
 } CMLExecProgram;
 
 /**
- * @brief Free a lowered program's step array.
+ * Free a lowered program's step array.
  * @param p CMLExecProgram* program to release
  * @return void
  */
@@ -6079,7 +6064,7 @@ static void exec_program_free(CMLExecProgram* p) {
 }
 
 /**
- * @brief LOWER: collect the graph's nodes into an ordered execution program.
+ * LOWER: collect the graph's nodes into an ordered execution program.
  * @param ir CMLGraph_t decomposed graph
  * @param out CMLExecProgram* program to fill
  * @return int 0 on success, -1 on allocation failure
@@ -6120,7 +6105,7 @@ static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
 }
 
 /**
- * @brief Name a dispatch class for debug output.
+ * Name a dispatch class for debug output.
  * @param d CMLExecDispatch dispatch class
  * @return const char* short name
  */
@@ -6142,7 +6127,7 @@ static const char* exec_dispatch_name(CMLExecDispatch d) {
 }
 
 /**
- * @brief Print one DEBUG>=2 line for an executed step.
+ * Print one DEBUG>=2 line for an executed step.
  * @param i size_t step index
  * @param node struct IRNode* executed node
  * @param d CMLExecDispatch dispatch class used
@@ -6165,7 +6150,7 @@ static void exec_debug_step(size_t i, struct IRNode* node, CMLExecDispatch d, do
 }
 
 /**
- * @brief CHECK_NAN: report the first non-finite element of a float output.
+ * CHECK_NAN: report the first non-finite element of a float output.
  * @param node struct IRNode* executed node
  * @param first_error int* first error slot to fill
  * @return bool true when a non-finite value was found
@@ -6204,8 +6189,7 @@ static bool exec_inputs_failed(const struct IRNode* node) {
 }
 
 /**
- * Mark `node` failed so it is not retried and its consumers fail too, and drop its half-written
- * buffer; logs unless quiet.
+ * Mark a node failed so its consumers fail too, dropping its half-written buffer.
  * @param node struct IRNode*
  * @param quiet bool - the cause was already reported
  * @param first_error int* first error slot to fill
@@ -6309,8 +6293,7 @@ static int cml_run_program(const CMLExecProgram* prog) {
 }
 
 /**
- * Whether this graph signature missed the plan cache recently; records it otherwise, so only
- * repeating graphs get a plan.
+ * Whether this graph signature was seen recently on this thread; records it if not.
  * @param sig uint64_t
  * @return bool
  */
@@ -6457,8 +6440,7 @@ void cml_reset_exec_stats(void) {
 static _Thread_local CMLTinyJit* g_tinyjit = NULL;
 
 /**
- * Replay hits on the process-global TinyJit (opt-in TINYJIT_REPLAY path). Lets a
- * test confirm replay actually engaged rather than only that results are correct.
+ * Return the replay hit count of the process-wide TinyJit, 0 when there is none.
  * @return (size_t)
  */
 size_t cml_ir_tinyjit_replay_hits(void) {
@@ -6501,9 +6483,7 @@ static __thread char* g_viz_kernels_before = NULL;
 static __thread char* g_viz_kernels_after  = NULL;
 
 /**
- * Fuse elementwise chains and consumer epilogues. A fresh gradient-free graph decomposes first so
- * movement ops fuse; graphs already decomposed once, or carrying gradients, fuse first so
- * composites such as MEAN stay readable intermediates. Decomposition always completes after.
+ * Decompose the graph and fuse its elementwise chains, ready for CPU execution.
  * @param ir (CMLGraph_t)
  * @return (void)
  */
@@ -6528,8 +6508,7 @@ void cml_ir_prepare_cpu(CMLGraph_t ir) {
 }
 
 /**
- * Viz kernels.json body: this thread's kernel analysis before and after the latest CPU graph
- * preparation, or NULL when none was recorded (caller frees).
+ * Return kernel analysis JSON before and after the last CPU preparation; caller frees, may be NULL.
  * @return (char*)
  */
 char* cml_ir_viz_kernels_json(void) {
@@ -6544,8 +6523,7 @@ char* cml_ir_viz_kernels_json(void) {
 }
 
 /**
- * Re-run every op node of an already built graph on updated input buffers, without rebuilding or
- * JIT replay.
+ * Run every op of an already built graph again on its current input buffers.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -6566,8 +6544,7 @@ void cml_end_eager_realize(void) {
 int cml_in_eager_realize(void) { return g_eager_realize_depth > 0; }
 
 /**
- * Retire dead executed nodes after a top-level run, unless nested, pinned or below the retirement
- * watermark.
+ * Retire dead executed nodes after a top-level run, unless the graph is pinned or still small.
  * @param ir (CMLGraph_t)
  * @return (void)
  */
@@ -6580,8 +6557,7 @@ static void retire_after_execute(CMLGraph_t ir) {
 }
 
 /**
- * Whole-graph CPU execute body: decompose, run the fusion scheduler, then TinyJit or
- * cpu_execute_ir.
+ * Prepare the graph, then execute it on the CPU through TinyJit or the plain executor.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -6620,8 +6596,7 @@ int cml_ir_execute_cpu(CMLGraph_t ir) {
 }
 
 /**
- * Resolve BACKEND= via the dispatch parser whenever its value changes; returns
- * CML_BACKEND_CPU_FALLBACK when unset or invalid.
+ * Resolve the BACKEND variable to a backend and dispatch context, caching the last value seen.
  * @param out_backend (CMLBackendType*)
  * @param out_ctx (CMLDispatchContext**)
  * @return (int)
@@ -6674,8 +6649,7 @@ static int ir_execute_impl(CMLGraph_t ir) {
 }
 
 /**
- * Top-level execute: decompose, route to a BACKEND= GPU path when requested, else CPU, then
- * retire executed nodes nothing can read again.
+ * Execute the graph on the BACKEND target or the CPU, then retire executed nodes no longer needed.
  * @param ir (CMLGraph_t)
  * @return (int)
  */
@@ -6806,8 +6780,7 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
 }
 
 /**
- * Execute only the nodes needed to realize `target_node` (partial-graph materialization), then
- * retire executed nodes nothing can read again.
+ * Execute only the nodes `target_node` needs, then retire executed nodes no longer needed.
  * @param ir (CMLGraph_t)
  * @param target_node (struct IRNode*)
  * @return (int)

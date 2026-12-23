@@ -40,8 +40,7 @@ static void replace_node_with_chain(CMLGraph_t ir, struct IRNode* original,
                                     struct IRNode* chain_head, struct IRNode* chain_tail);
 
 /**
- * Create a new primitive IR node (not yet linked into the graph).
- * Creates an intermediate output tensor with the given shape.
+ * Create an unlinked IR node of a primitive op with an output tensor of the given shape.
  */
 static struct IRNode* create_primitive_node(CMLGraph_t ir, UOpType type, Tensor** inputs,
                                             int num_inputs, void* params, int* out_shape,
@@ -187,7 +186,7 @@ static struct IRNode* create_primitive_node(CMLGraph_t ir, UOpType type, Tensor*
 }
 
 /**
- * @brief Free every node the current (failed) lowering created but never linked into the graph.
+ * Free every node the current (failed) lowering created but never linked into the graph.
  * @param ir CMLGraph_t graph the lowering ran on
  * @return void
  */
@@ -246,8 +245,7 @@ static struct IRNode* insert_fill_node(CMLGraph_t ir, int* shape, int ndim, floa
 }
 
 /**
- * Take @p node, already unlinked, out of the graph: edges on it move to @p to once the scan
- * flushes, and it is freed then, so a scan pays one graph walk instead of one per lowering.
+ * Queue an unlinked node for freeing; its remaining edges move to `to` when the scan flushes.
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @param to (struct IRNode*)
@@ -364,8 +362,7 @@ static void replace_node_with_chain(CMLGraph_t ir, struct IRNode* original,
 }
 
 /**
- * Link chain_head..chain_tail into a singly-linked chain.
- * Returns the tail.
+ * Append a node to the chain and return the new tail.
  */
 static struct IRNode* chain_append(struct IRNode** head, struct IRNode** tail,
                                    struct IRNode* node) {
@@ -407,7 +404,7 @@ static struct IRNode* chain_fill(CMLGraph_t ir, struct IRNode** head, struct IRN
 }
 
 /**
- * @brief Dtype for the -1 a negation multiplies by: the operand's own when it can hold -1 exactly.
+ * Dtype for the -1 a negation multiplies by: the operand's own when it can hold -1 exactly.
  * @param d DType operand dtype
  * @return DType
  */
@@ -418,7 +415,7 @@ static DType neg_fill_dtype(DType d) {
 }
 
 /**
- * @brief Append notnan(x) = (x < inf) | (-inf < x), 1 where x is not NaN.
+ * Append notnan(x) = (x < inf) | (-inf < x), 1 where x is not NaN.
  * @param ir CMLGraph_t
  * @param head struct IRNode** chain head
  * @param tail struct IRNode** chain tail
@@ -442,7 +439,7 @@ static struct IRNode* chain_notnan(CMLGraph_t ir, struct IRNode** head, struct I
 }
 
 /**
- * @brief Zero @p res wherever a floating operand is NaN (an unordered compare is false).
+ * Zero @p res wherever a floating operand is NaN (an unordered compare is false).
  * @param ir CMLGraph_t
  * @param head struct IRNode** chain head
  * @param tail struct IRNode** chain tail
@@ -470,7 +467,7 @@ static struct IRNode* chain_ordered(CMLGraph_t ir, struct IRNode** head, struct 
 }
 
 /**
- * @brief Append |x| = where(x < 0, -x, x) + 0, the +0 turning abs(-0) into +0.
+ * Append |x| = where(x < 0, -x, x) + 0, the +0 turning abs(-0) into +0.
  * @param ir CMLGraph_t
  * @param head struct IRNode** chain head
  * @param tail struct IRNode** chain tail
@@ -584,8 +581,7 @@ static int decompose_relu(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * SILU / SWISH: x * sigmoid(x); SIGMOID stays whole under autograd, so the gradient never sees an
- * exp that overflows.
+ * Lower SILU to x * sigmoid(x).
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @return (int)
@@ -610,8 +606,7 @@ static int decompose_silu(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * GELU(x) = x * sigmoid(1.702 * x)  (tanh-approximation, matches QUICK_GELU).
- * Decomposed so autodiff inherits VJPs for MUL + SIGMOID for free.
+ * Lower GELU to its approximation x * sigmoid(1.702 * x).
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @return (int)
@@ -1687,8 +1682,7 @@ static int decompose_logical_or(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * CLAMP: where(x < min, min, where(x > max, max, x))
- * = where(x < min, min, where(max < x, max, x))
+ * Lower CLAMP to where(x < min, min, where(max < x, max, x)).
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @return (int)
@@ -1917,8 +1911,7 @@ static ReduceParams* dup_reduce_params(const ReduceParams* src, bool keepdim) {
 }
 
 /**
- * Build the biased variance sub-chain: mean((x - mean(x,dims,keepdim))^2, dims).
- * Appends nodes to head/tail and returns the final variance node (NULL on error).
+ * Append the biased variance mean((x - mean(x))^2) to the chain; returns its node, NULL on error.
  */
 static struct IRNode* build_variance(CMLGraph_t ir, struct IRNode* node, struct IRNode** head,
                                      struct IRNode** tail) {
@@ -2055,8 +2048,7 @@ static int decompose_std(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * ELU: where(0<x, x, alpha*(exp(min(x,0))-1)), optionally scaled (SELU); the min keeps the unused
- * branch finite so its gradient is 0, not 0*inf.
+ * Lower ELU to scale * where(0 < x, x, alpha * (exp(min(x, 0)) - 1)).
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @param alpha (float)
@@ -2349,8 +2341,7 @@ static int decompose_flatten(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * UNFOLD the last axis into [..., num_windows, ks]. Appends to the chain and
- * returns the new node (its output tensor carries the unfolded shape).
+ * Append an UNFOLD of the last axis into [..., num_windows, ks] and return its node.
  */
 static struct IRNode* insert_unfold_last(CMLGraph_t ir, Tensor* in, int in_nd, int ks, int stride,
                                          struct IRNode** head, struct IRNode** tail) {
@@ -2755,8 +2746,7 @@ static int decompose_conv3d(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * Decompose CONV_TRANSPOSE2D into matmul plus fold; returns -1 unless dilation=1 and
- * output_padding=0.
+ * Lower CONV_TRANSPOSE2D to matmul plus fold, leaving dilation or output_padding cases alone.
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @return (int)
@@ -3025,15 +3015,14 @@ static int g_lower_by_op[UOP_COUNT];
 static pthread_once_t g_lower_pm_once = PTHREAD_ONCE_INIT;
 
 /**
- * @brief Allow lowering only when no gradient flows: the native VJP is exact where the lowered
- * form is not (SIGN's comparisons drop the gradient; exp-based activations hit 0 * inf).
+ * Allow lowering only when the node needs no gradient.
  * @param node const struct IRNode* candidate node
  * @return bool true if the node may be lowered (no gradient needed)
  */
 static bool lower_guard_no_grad(const struct IRNode* node) { return !node->requires_grad; }
 
 /**
- * @brief DIV/IDIV/MOD lower through float reciprocals and floors, so only float results may lower.
+ * DIV/IDIV/MOD lower through float reciprocals and floors, so only float results may lower.
  * @param node const struct IRNode* candidate node
  * @return bool true if the node's result dtype is floating point
  */
@@ -3047,7 +3036,7 @@ static bool lower_guard_float(const struct IRNode* node) {
 }
 
 /**
- * @brief Allow a rule only on f32/f16/bf16 outputs, whose float32 constants are exact enough.
+ * Allow a rule only on f32/f16/bf16 outputs, whose float32 constants are exact enough.
  * @param node const struct IRNode*
  * @return bool
  */
@@ -3060,7 +3049,7 @@ static bool lower_guard_f32_class(const struct IRNode* node) {
 }
 
 /**
- * @brief lower_guard_f32_class for a reduction that is NaN, not 0, over no elements.
+ * lower_guard_f32_class for a reduction that is NaN, not 0, over no elements.
  * @param node const struct IRNode*
  * @return bool
  */
@@ -3070,7 +3059,7 @@ static bool lower_guard_f32_nonempty(const struct IRNode* node) {
 }
 
 /**
- * @brief STD keeps its own gradient rule: sqrt(var) would give NaN where the spread is 0.
+ * STD keeps its own gradient rule: sqrt(var) would give NaN where the spread is 0.
  * @param node const struct IRNode*
  * @return bool
  */
@@ -3079,7 +3068,7 @@ static bool lower_guard_std(const struct IRNode* node) {
 }
 
 /**
- * @brief Allow a rule only on float nodes that need no gradient.
+ * Allow a rule only on float nodes that need no gradient.
  * @param node const struct IRNode*
  * @return bool
  */
@@ -3088,7 +3077,7 @@ static bool lower_guard_float_no_grad(const struct IRNode* node) {
 }
 
 /**
- * @brief Register one lowering rewrite rule (op pattern -> decompose emitter).
+ * Register one lowering rewrite rule (op pattern -> decompose emitter).
  * @param op UOpType composite op the rule matches
  * @param fn CMLDecomposeFn emitter that lowers the op to primitive IR
  * @return void
@@ -3102,7 +3091,7 @@ static void lower_rule_register(UOpType op, CMLDecomposeFn fn) {
 }
 
 /**
- * @brief Build pm_lower once: the registry of op-pattern -> decompose rules.
+ * Build pm_lower once: the registry of op-pattern -> decompose rules.
  * @return void
  */
 static void lower_pm_build_once(void) {
@@ -3174,7 +3163,7 @@ static void lower_pm_build_once(void) {
 static void lower_pm_build(void) { pthread_once(&g_lower_pm_once, lower_pm_build_once); }
 
 /**
- * @brief Find the decompose emitter whose lowering rule matches @p node, or NULL.
+ * Find the decompose emitter whose lowering rule matches @p node, or NULL.
  * @param ir CMLGraph_t graph the node lives in
  * @param node struct IRNode* node to lower
  * @return CMLDecomposeFn matched emitter, or NULL when no rule applies

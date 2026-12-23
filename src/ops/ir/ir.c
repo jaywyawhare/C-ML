@@ -745,8 +745,7 @@ static bool freed_set_contains(const FreedSet* fs, Tensor* t) {
 }
 
 /**
- * Whether teardown of @p ir releases @p t as a graph output; compares pointers only, so it needs
- * no memory and never reads a tensor.
+ * Whether freeing the graph releases `t`; compares pointers only and never reads a tensor.
  * @param ir (CMLGraph_t)
  * @param t (const Tensor*)
  * @return (bool)
@@ -764,8 +763,7 @@ static bool graph_releases(CMLGraph_t ir, const Tensor* t) {
 }
 
 /**
- * Release a graph-owned output on teardown, detaching pinned tensors with ref_count set to the pin
- * count.
+ * Release a graph output on teardown, keeping it alive when it is pinned.
  * @param out (Tensor*)
  * @return (void)
  */
@@ -793,8 +791,7 @@ static bool cml_edge_ref_has(const struct IRNode* n, int i) {
 }
 
 /**
- * Record that node @p n holds a reference on input @p i; false only when the extension bitset
- * cannot be allocated.
+ * Record that a node holds a reference on input `i`; false if out of memory.
  * @param n (struct IRNode*)
  * @param i (int)
  * @return (bool)
@@ -845,8 +842,7 @@ static bool cml_edge_refs_any(const struct IRNode* n) {
 }
 
 /**
- * Move the input refs held by @p from onto the first replacement node that reads the same tensor,
- * or drop them.
+ * Move the input references held by `from` to the replacement nodes, dropping the unread ones.
  * @param from (struct IRNode*)
  * @param first (struct IRNode*)
  * @param last (struct IRNode*)
@@ -952,8 +948,7 @@ static bool ref_list_find(Tensor** list, int cap, const Tensor* t, bool clear) {
 }
 
 /**
- * Grow an indexed tensor list holding @p count entries to at least @p need, rebuilding its index;
- * false on OOM.
+ * Grow an indexed tensor list to hold `need` entries; false if out of memory.
  * @param list (Tensor***)
  * @param count (int)
  * @param cap (int*)
@@ -976,8 +971,7 @@ static bool ref_list_reserve(Tensor*** list, int count, int* cap, int need) {
 }
 
 /**
- * Hand the output of a node the fuser folded away to @p ir, which then frees it at teardown
- * like any node output. On OOM the tensor is simply left unowned.
+ * Give the graph ownership of a fused-away node's output; if out of memory it stays unowned.
  * @param ir (CMLGraph_t)
  * @param t (Tensor*)
  * @return (void)
@@ -991,8 +985,7 @@ void cml_ir_adopt_detached(CMLGraph_t ir, Tensor* t) {
 }
 
 /**
- * Remove @p t from the adopted-output list of the graph that owns it (a fused-away or retired
- * output: no node, but still an ir_context), so that graph's teardown no longer frees it.
+ * Take a nodeless output back from the graph that owns it, so teardown no longer frees it.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -1023,10 +1016,9 @@ static bool retire_taints_grad(const struct IRNode* node) {
 }
 
 /**
- * Whether @p node must stay: it is on a live gradient path, or it creates a leaf whose grad a
- * later backward will still accumulate.
+ * Whether gradients still need a node: it is on a gradient path or creates a trainable leaf.
  * @param node (const struct IRNode*)
- * @param taint (bool)
+ * @param taint (bool) - the node is on a live gradient path
  * @return (bool)
  */
 static bool retire_keeps_for_grad(const struct IRNode* node, bool taint) {
@@ -1036,8 +1028,7 @@ static bool retire_keeps_for_grad(const struct IRNode* node, bool taint) {
 }
 
 /**
- * Whether @p node could be retired right now: executed with its output materialized (or gone),
- * off every grad path, and not shared with a fused kernel or a forward/backward pairing.
+ * Whether a node can be retired now: executed, its result kept and off every gradient path.
  * @param ir (CMLGraph_t)
  * @param node (const struct IRNode*)
  * @return (bool)
@@ -1054,8 +1045,7 @@ static bool retire_candidate(CMLGraph_t ir, const struct IRNode* node) {
 }
 
 /**
- * Mark @p root and its grad-requiring ancestors released after a non-retaining backward and drop
- * non-leaf grads.
+ * Mark the backward graph under `root` released and drop its non-leaf gradients.
  * @param root (struct IRNode*)
  * @return (void)
  */
@@ -1119,8 +1109,7 @@ static int tensor_ptr_cmp(const void* a, const void* b) {
 }
 
 /**
- * Drop the graph's reference on every external input and graph-internal adopted output no
- * surviving node still reads; a tensor is freed only if nothing else holds it.
+ * Drop the graph's references on tensors that no remaining node reads.
  * @param ir (CMLGraph_t)
  * @return (void)
  */
@@ -1447,8 +1436,7 @@ void cml_ir_free(CMLGraph_t ir) {
 }
 
 /**
- * Whether reusing interned @p existing keeps grad flags consistent with the current grad mode and
- * inputs.
+ * Whether an interned node has the gradient flags a new node with these inputs would get.
  * @param existing (const struct IRNode*)
  * @param inputs (Tensor**)
  * @param n (int)
@@ -1467,9 +1455,7 @@ static bool intern_grad_matches(const struct IRNode* existing, Tensor** inputs, 
 }
 
 /**
- * Append a uop node to @p ir (or reuse an interned equivalent), linking each input to its
- * producer in @p ir and taking input refcounts. ADD/MUL operands are stored in tensor-uid order in
- * node->inputs; @p inputs itself is never reordered. Returns 0 on success, -1 on failure.
+ * Append an op node to the graph or reuse an equal one; 0 on success, -1 on failure.
  * @param ir (CMLGraph_t)
  * @param type (UOpType)
  * @param inputs (Tensor**)
@@ -1742,8 +1728,7 @@ static bool ir_tensor_resolve_shape(const Tensor* t, const int** out_shape, int*
 }
 
 /**
- * Hand @p shape to @p node, freeing any shape it already owns: an interned node comes back
- * from cml_ir_add_uop already shaped, and its builder sets the shape again.
+ * Set a node's output shape, taking ownership of `shape` and freeing the old one.
  * @param node (struct IRNode*)
  * @param shape (int*)
  * @param ndim (int)
@@ -1808,8 +1793,7 @@ void cml_ir_set_inputs(struct IRNode* node, Tensor** inputs, struct IRNode** inp
 }
 
 /**
- * Compute and store the broadcasted output shape for a multi-input node;
- * logs the operand shapes and failing dim and returns -1 on mismatch or allocation failure.
+ * Compute and store the broadcast output shape of a node; -1 on mismatch or out of memory.
  * @param node (struct IRNode*)
  * @return (int)
  */
@@ -1951,8 +1935,7 @@ const char* cml_ir_node_label(const struct IRNode* node, char* buf, size_t size)
 }
 
 /**
- * Format the display name of @p node's input @p i into @p buf: its producer's name, "in<uid>" for
- * a tensor from outside the graph, or "null".
+ * Write the display name of a node's input into `buf`: producer name, "in<uid>" or "null".
  * @param node (const struct IRNode*)
  * @param i (int)
  * @param buf (char*)
@@ -2102,8 +2085,7 @@ static void bt_symbol(const char* raw, char* out, size_t cap) {
 }
 
 /**
- * Frames that are pure plumbing: they appear in every stack and say nothing
- * about which part of the model is being built.
+ * Whether a stack frame is internal plumbing to hide from captured build stacks.
  * @param fn (const char*)
  * @return (int)
  */
@@ -2140,8 +2122,7 @@ static int cml_stack_is_internal(const char* folded) {
 }
 
 /**
- * Capture and fold the current build-time call stack, interning identical
- * stacks so each distinct call path is symbolized only once.
+ * Return the current call stack as text, stored once per distinct stack; NULL if unavailable.
  * @return (char*)
  */
 static char* cml_capture_build_stack(void) {
@@ -2201,8 +2182,7 @@ static char* cml_capture_build_stack(void) {
 }
 
 /**
- * Push @p name onto the thread-local module scope path (for graph grouping). Every push counts
- * toward the depth, even one too deep or too long to name, so each pop undoes exactly one.
+ * Push a name onto this thread's module scope path; every push needs one pop.
  * @param name (const char*)
  * @return (void)
  */

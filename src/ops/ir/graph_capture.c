@@ -71,8 +71,7 @@ int cml_graph_capture_begin(CMLCapturedGraph* graph) {
 }
 
 /**
- * Append a kernel launch (grid/block/args) to the recording, growing capacity
- * up to the node cap.
+ * Append a kernel launch to a recording; -1 when not recording or the node limit is reached.
  * @param graph (CMLCapturedGraph*)
  * @param op (UOpType)
  * @param kernel_handle (void*)

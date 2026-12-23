@@ -1186,10 +1186,9 @@ static int vk_classify(UOpType t, int num_inputs, int* op_code) {
 }
 
 /**
- * Return the cached pipeline for built-in shader `kind` (1 binary, 2 unary, 3 matmul), building it
- * on first use; dispatch waits for completion, so its descriptor set is free for the next node.
+ * Return the cached pipeline of a built-in shader, building it on first use.
  * @param backend (CMLVulkanBackend*)
- * @param kind (int)
+ * @param kind (int) - 1 binary, 2 unary, 3 matmul
  * @param spv (const uint32_t*)
  * @param spv_size (size_t)
  * @param num_bufs (int)
@@ -1204,8 +1203,7 @@ static CMLVulkanKernel* vk_builtin_kernel(CMLVulkanBackend* backend, int kind, c
 }
 
 /**
- * Execute one float32 IR node on the GPU; 0 on success, -1 if unsupported (caller falls back to
- * CPU).
+ * Execute one float32 IR node on the GPU; 0 on success, -1 if unsupported.
  * @param backend (CMLVulkanBackend*)
  * @param node (struct IRNode*)
  * @return (int)

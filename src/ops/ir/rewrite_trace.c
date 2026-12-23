@@ -38,8 +38,7 @@ static char* dup_cstr(const char* s) {
 }
 
 /**
- * Whether rule firings are recorded: VIZ (the rewrite stepper) or REWRITE_TRACE, never under
- * NO_EXPORT.
+ * Whether rewrites are recorded: VIZ or REWRITE_TRACE is set and NO_EXPORT is not.
  * @return (bool)
  */
 bool cml_rewrite_trace_enabled(void) {

@@ -1,8 +1,3 @@
-/*
- * Metal Performance Shaders (MPS) backend for CML on macOS.
- * Uses Apple's optimized GPU kernels via MPS for high performance matmul.
- */
-
 #include "ops/ir/gpu/metal_backend.h"
 #include "ops/ir/internal.h"
 #include "ops/uops.h"

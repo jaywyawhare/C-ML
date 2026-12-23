@@ -211,8 +211,7 @@ static int kfd_ioctl(int fd, unsigned long request, void* arg) {
 }
 
 /**
- * Allocate GPU memory via KFD, bump the driver VA cursor, map it to the GPU, and
- * (for GTT/public-VRAM) mmap a CPU view. Rolls back the alloc on map failure.
+ * Allocate GPU memory and map it into the GPU address space, with a CPU view when host-visible.
  * @param drv (CMLAMDriver*)
  * @param size (size_t)
  * @param flags (uint32_t)
@@ -372,8 +371,7 @@ typedef struct {
 } gpu_parse_ctx;
 
 /**
- * Topology property callback: fold one KFD key=value pair into the GPU info struct
- * (name, CU/SIMD counts, IDs, clocks, VRAM/LDS sizes, gfx version, SDMA count).
+ * Store one KFD topology property in the GPU info being parsed.
  * @param key (const char*)
  * @param value (const char*)
  * @param ctx (void*)
@@ -428,8 +426,7 @@ static void gpu_prop_cb(const char* key, const char* value, void* ctx) {
 #endif
 
 /**
- * Walk the KFD sysfs topology nodes and return an allocated array of GPU (non-CPU)
- * nodes with their properties and gpu_id. Caller frees *gpus.
+ * List the AMD GPUs found in the KFD topology; caller frees *gpus.
  * @param gpus (CMLAMGPUInfo**)
  * @param count (int*)
  * @return (int)
@@ -514,8 +511,7 @@ int cml_am_enumerate_gpus(CMLAMGPUInfo** gpus, int* count) {
 }
 
 /**
- * Return the known XCD/CU chiplet layout for a given gfx target (e.g. gfx942/950/12xx),
- * or a zeroed config for unrecognized targets.
+ * Return the chiplet layout of a gfx target, or a zeroed config if it is unknown.
  * @param gfx_version (const char*)
  * @return (CMLAMChipletConfig)
  */
@@ -622,8 +618,7 @@ CMLAMDriver* cml_am_driver_create(void) {
 
 #ifdef __linux__
 /**
- * Set up a compute AQL queue: allocate ring, read/write pointer, and EOP buffers,
- * create the KFD queue, and mmap its doorbell.
+ * Create a compute AQL queue with its ring, pointer and EOP buffers and doorbell.
  * @param drv (CMLAMDriver*)
  * @param q (CMLAMQueue*)
  * @return (int)
@@ -718,8 +713,7 @@ fail:
 #endif
 
 /**
- * Bring up the AM driver: pick/enumerate a GPU, open KFD + DRM fds, acquire the VM,
- * allocate the signal page, and create the primary AQL (and optional SDMA) queues.
+ * Open the GPU and create its signal page, compute queue and optional SDMA queue; 0 or -1.
  * @param drv (CMLAMDriver*)
  * @return (int)
  */
@@ -848,8 +842,7 @@ fail:
 }
 
 /**
- * Synchronize, destroy all compute/SDMA queues and doorbells, free scratch, close
- * the fds, and free the driver context.
+ * Wait for pending work, destroy the queues, close the device and free the driver.
  * @param drv (CMLAMDriver*)
  * @return (void)
  */
@@ -944,8 +937,7 @@ int cml_am_create_compute_queue(CMLAMDriver* drv, int queue_index) {
 }
 
 /**
- * Allocate ring and pointer buffers and create an SDMA queue with its doorbell for
- * DMA copies. Non-fatal on failure; the driver falls back to CPU copies.
+ * Create the SDMA copy queue; on failure the driver keeps working with CPU copies.
  * @param drv (CMLAMDriver*)
  * @return (int)
  */
@@ -1029,8 +1021,7 @@ fail:
 }
 
 /**
- * Enqueue SDMA linear-copy packets (splitting oversized copies), advance the write
- * pointer, and ring the doorbell to submit.
+ * Queue an SDMA copy between GPU addresses, split into packets as needed; does not wait.
  * @param drv (CMLAMDriver*)
  * @param dst_va (uint64_t)
  * @param src_va (uint64_t)
@@ -1292,8 +1283,7 @@ int cml_am_signal_wait(CMLAMSignal* signal, uint64_t expected, uint64_t timeout_
 
 #ifdef __linux__
 /**
- * Build the 16-bit AQL packet header for a barrier packet with system-scope
- * acquire/release fences.
+ * Build an AQL packet header with the barrier bit and system-scope fences.
  * @param pkt_type (int)
  * @return (uint16_t)
  */
@@ -1304,8 +1294,7 @@ static uint16_t am_make_barrier_header(int pkt_type) {
 }
 
 /**
- * Write a barrier-AND/OR AQL packet (up to 5 dependency signals plus a completion
- * signal) into a compute queue's ring and ring the doorbell.
+ * Submit a barrier packet that waits on up to 5 signals to a compute queue.
  * @param drv (CMLAMDriver*)
  * @param queue_idx (int)
  * @param pkt_type (int)
@@ -1410,10 +1399,9 @@ int cml_am_barrier_or(CMLAMDriver* drv, int queue_idx, CMLAMSignal** deps, int n
 }
 
 /**
- * Allocate (or reallocate) the VRAM scratch region sized for per-thread private
- * memory across the given wave count.
+ * Allocate the GPU scratch memory that holds per-thread private data, replacing any earlier one.
  * @param drv (CMLAMDriver*)
- * @param per_thread_size (size_t)
+ * @param per_thread_size (size_t) - bytes
  * @param max_waves (uint32_t)
  * @return (int)
  */
@@ -1487,8 +1475,7 @@ bool cml_am_validate_lds(CMLAMDriver* drv, uint32_t requested_bytes) {
 }
 
 /**
- * Heuristically detect a GPU hang: queue write pointer ahead of read while the GPU
- * reports 100% busy. Returns 1 if suspected, 0 if fine, -1 on error.
+ * Guess whether the GPU is hung; 1 if suspected, 0 if fine, -1 on error.
  * @param drv (CMLAMDriver*)
  * @return (int)
  */
@@ -1667,8 +1654,7 @@ void cml_am_buffer_free(CMLAMDriver* drv, CMLAMBuffer* buf) {
 }
 
 /**
- * Copy host data into a device buffer: directly if host-mapped, else via a staging
- * buffer and SDMA (falling back to VA remap).
+ * Copy host data into a GPU buffer, through a staging buffer if it is not host-mapped.
  * @param drv (CMLAMDriver*)
  * @param dst (CMLAMBuffer*)
  * @param src (const void*)
@@ -1714,8 +1700,7 @@ int cml_am_buffer_upload(CMLAMDriver* drv, CMLAMBuffer* dst, const void* src, si
 }
 
 /**
- * Copy a device buffer back to host: directly if host-mapped, else via a staging
- * buffer and SDMA.
+ * Copy a GPU buffer to host memory, through a staging buffer if it is not host-mapped.
  * @param drv (CMLAMDriver*)
  * @param src (CMLAMBuffer*)
  * @param dst (void*)
@@ -1796,11 +1781,10 @@ static bool elf_str_eq(const uint8_t* tab, uint64_t tab_size, uint64_t idx, cons
 }
 
 /**
- * Locate the named kernel's descriptor in an AMDGPU code-object ELF, returning its
- * file offset and a copy of it. Without a name, the start of .text is used.
+ * Find a kernel descriptor in an AMDGPU ELF, returning a copy and its file offset.
  * @param code_object (const void*)
  * @param code_size (size_t)
- * @param kernel_name (const char*)
+ * @param kernel_name (const char*) - NULL uses the start of .text
  * @param kd (AMDGPUKernelDescriptor*)
  * @param out_offset (uint64_t*)
  * @return (int)
@@ -1920,8 +1904,7 @@ static int am_find_kernel_descriptor(const void* code_object, size_t code_size,
 #endif
 
 /**
- * Parse an AMDGPU code-object ELF to locate the named kernel's descriptor (matching
- * the symbol, honoring the ".kd" suffix) and copy it out.
+ * Copy the named kernel's descriptor out of an AMDGPU code-object ELF.
  * @param code_object (const void*)
  * @param code_size (size_t)
  * @param kernel_name (const char*)
@@ -1942,8 +1925,7 @@ int am_parse_kernel_descriptor(const void* code_object, size_t code_size, const 
 }
 
 /**
- * Load an AMDGPU code object into executable VRAM and extract kernel metadata (seg
- * sizes, kernarg size, VGPR/SGPR counts) from the descriptor or the msgpack note.
+ * Load an AMDGPU code object into executable GPU memory and read the kernel's metadata.
  * @param drv (CMLAMDriver*)
  * @param code_object (const void*)
  * @param code_size (size_t)
@@ -2154,8 +2136,7 @@ void cml_am_kernel_free(CMLAMDriver* drv, CMLAMKernel* kernel) {
 
 #ifdef __linux__
 /**
- * Build and submit an AQL kernel-dispatch packet on a queue: stage kernargs, fill
- * grid/block and segment sizes, set the completion signal, and ring the doorbell.
+ * Submit a kernel dispatch packet to a queue and ring its doorbell; does not wait.
  * @param drv (CMLAMDriver*)
  * @param q (CMLAMQueue*)
  * @param kernel (CMLAMKernel*)
@@ -2274,8 +2255,7 @@ int cml_am_kernel_launch(CMLAMDriver* drv, CMLAMKernel* kernel, uint32_t grid[3]
 }
 
 /**
- * Launch a kernel on a specific compute queue, signaling either the caller-provided
- * completion signal or the driver's default signal.
+ * Launch a kernel on one compute queue.
  * @param drv (CMLAMDriver*)
  * @param queue_idx (int)
  * @param kernel (CMLAMKernel*)
@@ -2283,7 +2263,7 @@ int cml_am_kernel_launch(CMLAMDriver* drv, CMLAMKernel* kernel, uint32_t grid[3]
  * @param block (uint32_t[3])
  * @param kernarg (void*)
  * @param kernarg_size (uint32_t)
- * @param completion (CMLAMSignal*)
+ * @param completion (CMLAMSignal*) - signal to raise when done, NULL for the driver's own
  * @return (int)
  */
 int cml_am_kernel_launch_on_queue(CMLAMDriver* drv, int queue_idx, CMLAMKernel* kernel,
@@ -2323,8 +2303,7 @@ int cml_am_kernel_launch_on_queue(CMLAMDriver* drv, int queue_idx, CMLAMKernel* 
 }
 
 /**
- * Wait for all submitted kernels to complete by polling the driver's completion
- * signal up to its expected value, with a backing-off sleep and timeout.
+ * Wait until every submitted kernel has finished or the timeout expires.
  * @param drv (CMLAMDriver*)
  * @return (int)
  */
@@ -2400,8 +2379,7 @@ static bool am_emu_binary_supported(UOpType t) {
 }
 
 /**
- * Execute an IR graph node by node: run supported elementwise ops through the GPU
- * buffer path (CPU-computed emulation), falling back to cpu_execute_node otherwise.
+ * Execute an IR graph node by node, falling back to the CPU executor for unsupported ops.
  * @param drv (CMLAMDriver*)
  * @param ir (CMLGraph_t)
  * @return (int)

@@ -240,8 +240,7 @@ extern int cml_hcq_am_queue_wait(CMLHCQQueue* queue, CMLHCQSignal* signal);
 extern int cml_hcq_am_signal_wait(CMLHCQSignal* signal, uint64_t timeout_ms);
 
 /**
- * ROCm adapter (hcq_rocm.c): compiles everywhere, fails gracefully without
- * libamdhip64 - same contract as the NV/AM adapters.
+ * Create a ROCm hardware command queue, or NULL if HIP is absent.
  * @return (CMLHCQQueue*)
  */
 extern CMLHCQQueue* cml_hcq_rocm_queue_create(void);
@@ -272,8 +271,7 @@ static const CMLHCQBackendOps g_hcq_rocm_ops = {
 };
 
 /**
- * WebGPU adapter (hcq_webgpu.c): real implementation under CML_HAS_WEBGPU,
- * graceful stubs otherwise - same contract as the NV adapter.
+ * Create a WebGPU hardware command queue, or NULL if WebGPU is unavailable.
  * @return (CMLHCQQueue*)
  */
 extern CMLHCQQueue* cml_hcq_webgpu_queue_create(void);
@@ -336,8 +334,7 @@ static CMLHCQQueue* hcq_am_queue_create(void) {
 }
 
 /**
- * Mark the signal reached: every Vulkan submit already waits on its own fence, so all prior
- * work on the queue is complete at record time.
+ * Mark the signal reached at once, since every Vulkan submit already waits for completion.
  * @param queue (CMLHCQQueue*)
  * @param signal (CMLHCQSignal*)
  * @return (int)

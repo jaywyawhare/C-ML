@@ -17,20 +17,6 @@ bool cml_amx_available(void) {
 #endif
 }
 
-/**
- * f32 matmul with the accumulator tile kept resident across K steps; 0 on success, -1 on bad
- * arguments.
- * @param A (const float*)
- * @param B (const float*)
- * @param C (float*)
- * @param M (int)
- * @param N (int)
- * @param K (int)
- * @param lda (int)
- * @param ldb (int)
- * @param ldc (int)
- * @return (int)
- */
 #if defined(__APPLE__) && defined(__aarch64__)
 #define AMX_OP_GPR(op, gpr)                                                                        \
     __asm__ volatile(".word (0x201000 + (" #op                                                     \
@@ -70,8 +56,7 @@ static void amx_tile_16x16(const float* at, const float* bt, float* ctile, int k
 }
 
 /**
- * Real-AMX f32 matmul: pack each 16x16 output tile's A columns and B rows
- * (zero-padded at the edges) and run the resident-Z AMX kernel.
+ * Multiply float32 matrices on the Apple AMX unit, one packed 16x16 output tile at a time.
  * @return (int)
  */
 static int amx_matmul_apple(const float* A, const float* B, float* C, int M, int N, int K, int lda,
@@ -164,6 +149,19 @@ static void amx_sw_rows(void* data, size_t start, size_t end) {
 }
 #endif
 
+/**
+ * Multiply float32 matrices with packed 16x16 tiles; 0 on success, -1 on bad arguments.
+ * @param A (const float*)
+ * @param B (const float*)
+ * @param C (float*)
+ * @param M (int)
+ * @param N (int)
+ * @param K (int)
+ * @param lda (int)
+ * @param ldb (int)
+ * @param ldc (int)
+ * @return (int)
+ */
 int cml_amx_matmul_f32(const float* A, const float* B, float* C, int M, int N, int K, int lda,
                        int ldb, int ldc) {
     if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0)

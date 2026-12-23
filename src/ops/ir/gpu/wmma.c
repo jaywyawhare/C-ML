@@ -38,8 +38,7 @@ bool cml_wmma_available(void) {
 }
 
 /**
- * Pick WMMA fragment and warp-tiling parameters for an MxNxK matmul; returns -1 when
- * WMMA is unavailable or the problem is too small for any fragment shape.
+ * Pick Tensor Core tile sizes for an MxNxK matmul; -1 if unavailable or the matrices are too small.
  * @param M (int)
  * @param N (int)
  * @param K (int)
@@ -126,8 +125,7 @@ static void src_appendf(char** buf, size_t* cap, size_t* len, const char* fmt, .
 }
 
 /**
- * Emit CUDA/mma.h source for a one-warp-per-tile Tensor-Core matmul using `config`'s
- * fragment shape; caller owns the returned string.
+ * Generate CUDA source for a Tensor Core matmul; caller frees.
  * @param config (const WMMAConfig*)
  * @param M (int)
  * @param N (int)
@@ -222,8 +220,7 @@ char* cml_wmma_generate_kernel(const WMMAConfig* config, int M, int N, int K) {
 }
 
 /**
- * Run a Tensor-Core matmul: select a config, generate and JIT the kernel, launch it
- * on the CUDA backend, and synchronize. Returns -1 on any failure.
+ * Multiply matrices on the CUDA Tensor Cores and wait for the result; -1 on any failure.
  * @param A (const void*)
  * @param B (const void*)
  * @param C (void*)

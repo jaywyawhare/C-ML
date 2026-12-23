@@ -25,8 +25,7 @@ static double rw_now_us(void) {
 }
 
 /**
- * Record a capture in a CMLMatchResult.
- * Returns 0 on success, -1 if the capture table is full.
+ * Record a named capture; -1 if the table is full or the name is bound to another node.
  * @param result (CMLMatchResult*)
  * @param name (const char*)
  * @param node (struct IRNode*)
@@ -282,8 +281,7 @@ int cml_rewrite_register(CMLRewriteRegistry* reg, CMLPatternNode* pattern, CMLEm
 }
 
 /**
- * Run @p rule's emitter on @p match and splice the replacement in for the matched root, which
- * is freed along with its output tensor binding. Returns true if the graph changed.
+ * Apply one rule to its match, replacing the matched root node; true if the graph changed.
  * @param ir (CMLGraph_t)
  * @param rule (const CMLRewriteRule*)
  * @param match (const CMLMatchResult*)
@@ -322,8 +320,7 @@ bool cml_rewrite_fire(CMLGraph_t ir, const CMLRewriteRule* rule, const CMLMatchR
 }
 
 /**
- * Apply registered rules to @p ir (automaton-accelerated when possible, else
- * iterative linear matching); returns the total number of rewrites performed.
+ * Apply the registered rules to the graph; returns the number of rewrites, -1 on bad arguments.
  * @param reg (CMLRewriteRegistry*)
  * @param ir (CMLGraph_t)
  * @param max_iterations (int)
@@ -429,7 +426,7 @@ static struct IRNode* make_fill_node(CMLGraph_t ir, float value, struct IRNode* 
 }
 
 /**
- * @brief True when @p x can stand in for @p root: same output shape (no broadcast) and dtype.
+ * True when @p x can stand in for @p root: same output shape (no broadcast) and dtype.
  * @param x const struct IRNode* candidate replacement
  * @param root const struct IRNode* node being replaced
  * @return bool
@@ -469,8 +466,7 @@ static struct IRNode* emit_mul_one(CMLGraph_t ir, const CMLMatchResult* m) {
 }
 
 /**
- * @brief x + z == x bit-exactly: always for integer x, for floats only when z is -0 (-0 + +0 is
- * +0).
+ * Whether x + zero is bit-exactly x: always for integers, only with zero = -0 for floats.
  * @param zero const struct IRNode* the FILL(+-0) operand
  * @param x const struct IRNode* the other operand
  * @return bool
@@ -729,8 +725,7 @@ static struct IRNode* emit_sqrt_sq(CMLGraph_t ir, const CMLMatchResult* m) {
 }
 
 /**
- * Build pattern: OP(capture("a"), capture("b"))
- * Used for MUL, ADD, SUB patterns with 2 inputs.
+ * Build the pattern OP(a, b) with captures "a" and "b".
  * @param type (UOpType)
  * @return (CMLPatternNode*)
  */
@@ -747,8 +742,7 @@ static CMLPatternNode* make_binop_pattern(UOpType type) {
 }
 
 /**
- * Build pattern: OUTER(INNER(capture("x")))
- * Used for exp(log(x)), neg(neg(x)), relu6(relu6(x)).
+ * Build the pattern OUTER(INNER(x)) with capture "x".
  * @param outer (UOpType)
  * @param inner (UOpType)
  * @return (CMLPatternNode*)
@@ -768,8 +762,7 @@ static CMLPatternNode* make_unary_chain_pattern(UOpType outer, UOpType inner) {
 }
 
 /**
- * Build a registry preloaded with the built-in algebraic simplification and
- * constant-folding rewrite rules.
+ * Build a registry holding the built-in simplification and constant-folding rules.
  * @return (CMLRewriteRegistry*)
  */
 CMLRewriteRegistry* cml_rewrite_builtin_rules(void) {

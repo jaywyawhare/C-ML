@@ -366,7 +366,7 @@ static void* mtl_dyn_pipeline(CMLMetalBackend* b, UOpType type) {
 
 typedef struct {
     Tensor* tensor;
-    void*   gpu_buf;  /* borrowed from backend buffer cache */
+    void*   gpu_buf;
     bool    dirty;
 } NodeBufEntry;
 
@@ -414,7 +414,7 @@ static void* ensure_gpu(CMLMetalBackend* b, Tensor* t, LiveSet* live) {
     NodeBufEntry* e = find_gpu(live, t);
     if (e) return e->gpu_buf;
     if (!t->data) return NULL;
-    size_t bytes = t->numel * sizeof(float); /* only float32 supported on Metal */
+    size_t bytes = t->numel * sizeof(float);
 
     bool is_input = (t->ir_node == NULL);
     void* gpu_buf = cml_metal_get_or_upload_buffer(b, t->data, bytes, is_input);
@@ -425,9 +425,6 @@ static void* ensure_gpu(CMLMetalBackend* b, Tensor* t, LiveSet* live) {
 static int download_tensor(CMLMetalBackend* b, Tensor* t, NodeBufEntry* e) {
     size_t bytes = t->numel * sizeof(float);
     if (!t->data) {
-        /* cml_malloc, not malloc: tensor_free releases owned data with
-         * cml_free, which reads an allocation header in front of the pointer.
-         * For a page-aligned malloc block that read faults (SIGBUS on macOS). */
         t->data = cml_malloc(bytes);
         if (!t->data) return -1;
         t->owns_data = true;
@@ -464,8 +461,8 @@ static bool mtl_tensor_ok(Tensor* t) {
 }
 
 static int exec_reduce(CMLMetalBackend* b,
-                        void* cmd_queue,   /* id<MTLCommandQueue> */
-                        void* pso,         /* id<MTLComputePipelineState> */
+                        void* cmd_queue,
+                        void* pso,
                         void* buf_in,
                         void* buf_out,
                         size_t n,
@@ -933,8 +930,8 @@ int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
     return status;
 }
 
-#else /* !CML_HAS_METAL */
+#else
 int cml_metal_execute_graph(CMLMetalBackend* backend, CMLGraph_t graph) {
     (void)backend; (void)graph; return -1;
 }
-#endif /* CML_HAS_METAL */
+#endif

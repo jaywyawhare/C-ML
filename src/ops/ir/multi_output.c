@@ -109,10 +109,9 @@ static int groups_have_distinct_outputs(const CMLFusionGroup* a, const CMLFusion
 }
 
 /**
- * Find elementwise groups sharing the same inputs but distinct outputs; return them as
- * merge pairs so one kernel can produce several outputs.
+ * Find elementwise groups with the same inputs that can merge into one multi-output kernel.
  * @param sched (CMLFusionSchedule*)
- * @param merge_groups (int**)
+ * @param merge_groups (int**) - receives group index pairs
  * @param num_merges (int*)
  * @return (int)
  */
@@ -195,8 +194,7 @@ int cml_multi_output_analyze(CMLFusionSchedule* sched, int** merge_groups, int* 
 }
 
 /**
- * Merge each analyzed pair by absorbing the secondary group's nodes into the primary,
- * then compact the schedule's group list and rebuild the execution order.
+ * Merge each pair of groups into one, then compact the schedule and its execution order.
  * @param sched (CMLFusionSchedule*)
  * @param merge_groups (int*)
  * @param num_merges (int)

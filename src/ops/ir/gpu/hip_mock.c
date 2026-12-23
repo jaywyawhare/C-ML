@@ -133,8 +133,7 @@ static hipError_t m_hipSetDevice(int id) {
 }
 
 /**
- * rocm_backend passes a pointer to its own properties struct layout; fill
- * conservatively through the documented leading fields only.
+ * Accept a device properties query without filling in anything.
  * @param prop (void*)
  * @param deviceId (int)
  * @return (hipError_t)

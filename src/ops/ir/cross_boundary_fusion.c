@@ -159,8 +159,7 @@ static int find_node_index_in_schedule(CMLFusionSchedule* sched, struct IRNode* 
 }
 
 /**
- * Scan the schedule for softmax/layernorm/GELU forward nodes whose output is consumed only
- * by their backward counterpart, recording each as a cross-boundary fusion candidate.
+ * Find softmax, layernorm and GELU nodes whose output is used only by their backward node.
  * @param sched (CMLFusionSchedule*)
  * @param out (CMLCrossBoundaryFusion**)
  * @param count (int*)

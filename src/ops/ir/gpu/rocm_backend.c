@@ -112,8 +112,7 @@ CMLROCmBackend* cml_rocm_backend_create(void) {
 }
 
 /**
- * Load the HIP driver library and bind the runtime entry points used by the
- * backend. Fails if the required launch/init symbols are missing.
+ * Load the HIP library and its functions; -1 if the library or a required symbol is missing.
  * @param backend (CMLROCmBackend*)
  * @return (int)
  */
@@ -167,8 +166,7 @@ static int load_hip_functions(CMLROCmBackend* backend) {
 }
 
 /**
- * Initialize HIP, select the device, and create a stream. Uses the mock driver
- * when built with HIP mock support and enabled via env.
+ * Initialize HIP, select a device and create a stream, using the mock driver when enabled.
  * @param backend (CMLROCmBackend*)
  * @param device_ordinal (int)
  * @return (int)
@@ -242,8 +240,7 @@ void cml_rocm_backend_free(CMLROCmBackend* backend) {
 }
 
 /**
- * Load a precompiled HSACO module and look up the named kernel function, returning
- * a kernel handle with default 1x1x1 grid / 256-thread block.
+ * Load an HSACO module and return the named kernel with a 1x1x1 grid and 256-thread block.
  * @param backend (CMLROCmBackend*)
  * @param hsaco_code (const char*)
  * @param kernel_name (const char*)

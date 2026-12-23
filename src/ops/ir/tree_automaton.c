@@ -302,8 +302,7 @@ static void expand_wildcard_transitions(CMLAutomaton* aut, PendingWildcard* pend
 }
 
 /**
- * Compile a rewrite registry's patterns into a bottom-up tree automaton, building the state
- * table and expanding wildcard transitions.
+ * Compile a registry's patterns into a tree automaton; NULL without rules or if out of memory.
  * @param registry (CMLRewriteRegistry*)
  * @return (CMLAutomaton*)
  */
@@ -413,8 +412,7 @@ static int compute_node_state(const CMLAutomaton* aut, struct IRNode* node, cons
 }
 
 /**
- * Drive rewriting to a fixpoint: bottom-up assign automaton states, then for accepting
- * states confirm the match and splice in each rule's replacement. Returns total rewrites.
+ * Apply the automaton's rules until nothing changes; returns the number of rewrites.
  * @param automaton (CMLAutomaton*)
  * @param graph (struct CMLGraph*)
  * @return (int)

@@ -50,8 +50,7 @@ static int axis_of(int dim, int ndim) {
 }
 
 /**
- * Split a tensor into (outer, count, inner) around `dim`: element (o,j,i) lives
- * at (o*count + j)*inner + i. Every axis-wise kernel below uses this.
+ * Split a shape around `dim`: element (o, j, i) lives at (o * count + j) * inner + i.
  * @param t (const Tensor*)
  * @param dim (int)
  * @param outer (size_t*)
@@ -71,8 +70,7 @@ void cml_lanes_of(const Tensor* t, int dim, size_t* outer, size_t* count, size_t
 }
 
 /**
- * nonzero for any input dtype: one row of `ndim` coordinates per non-zero element, unused rows
- * filled with -1. Returns the number of coordinates written.
+ * Write one coordinate row per non-zero element, padding with -1; returns coordinates written.
  * @param inp (const Tensor*)
  * @param out (void*)
  * @param odt (DType)
@@ -154,8 +152,7 @@ bool cml_exec_needs_typed(struct IRNode* node, Tensor* out) {
 }
 
 /**
- * Output dtype is determined by the op's role rather than by its inputs, so an
- * f32-in/non-f32-out node is still a pure f32 kernel.
+ * Whether an op's output dtype is fixed by the op itself, as for comparisons and argmax.
  * @param t (UOpType)
  * @return (bool)
  */
@@ -448,8 +445,7 @@ static int binary_f64(UOpType type, double x, double y, double* r) {
 }
 
 /**
- * Integer power by squaring with wrapping multiplication; negative exponents give 0 except for
- * bases 1 and -1, matching torch integer pow.
+ * Raise an integer to an integer power with wrapping; negative exponents give 0 unless |x| is 1.
  * @param x (int64_t)
  * @param y (int64_t)
  * @return (int64_t)
@@ -467,13 +463,11 @@ static int64_t ipow_wrap(int64_t x, int64_t y) {
 }
 
 /**
- * Evaluate one binary op with exact integer semantics: arithmetic wraps modulo 2^64 and the store
- * truncates to the output width; division truncates and yields 0 for a zero divisor, like the
- * typed fast path. `uns` selects unsigned comparison and division for uint64 operands.
+ * Evaluate one integer binary op: arithmetic wraps, division truncates and x / 0 is 0.
  * @param type (UOpType)
  * @param x (int64_t)
  * @param y (int64_t)
- * @param uns (bool)
+ * @param uns (bool) - compare and divide as uint64
  * @param r (int64_t*)
  * @return (int)
  */
@@ -741,8 +735,7 @@ static void pad_nd_typed(const void* ad, const Tensor* a, const Tensor* out, voi
 }
 
 /**
- * Dtype-generic N-D scatter: copy the base, then write src at the same coordinates as each
- * index element, with the index value replacing the coordinate along `dim`.
+ * Copy the base tensor, then write each `src` element at its index position along `dim`.
  * @param node (struct IRNode*)
  * @param ad (const void*)
  * @param idx_t (const Tensor*)
@@ -841,8 +834,7 @@ static int diagonal_nd_typed(const void* ad, const Tensor* a, const Tensor* out,
 }
 
 /**
- * Dtype-generic element copy for movement/layout ops on non-f32 tensors; 0 on success, -1 if
- * unsupported.
+ * Copy elements for movement and layout ops of any dtype; 0 on success, -1 if unsupported.
  * @param node (struct IRNode*)
  * @param out (Tensor*)
  * @param od (void*)
@@ -2215,8 +2207,7 @@ static bool writes_may_clobber_reads(struct IRNode* node) {
 }
 
 /**
- * Give a view output (SLICE/EXPAND) a dense row-major layout, moving it off storage it shares so
- * the kernel never writes through the view.
+ * Give a view output a dense row-major layout, moving it off shared storage first.
  * @param out (Tensor*)
  * @param shared (bool) whether out->data belongs to another tensor
  * @return (int)
@@ -2243,8 +2234,7 @@ static int typed_unview_output(Tensor* out, bool shared) {
 }
 
 /**
- * Entry point for dtype-generic node execution: route to the matching typed kernel group,
- * buffering through a temp when the output aliases an input the kernel may clobber.
+ * Execute a node with the typed kernels, using a temporary when the output aliases an input.
  * @param node (struct IRNode*)
  * @param out (Tensor*)
  * @return (int)

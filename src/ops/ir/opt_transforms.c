@@ -148,8 +148,7 @@ static int prog_get_axis_extent(const LinearProgram* prog, int axis) {
 }
 
 /**
- * Tile `axis` into local/shared memory: split the axis and emit the alloc + barrier,
- * honouring NOLOCALS and the shared-memory budget.
+ * Tile an axis into shared memory; -1 when NOLOCALS is set or the tile does not fit.
  * @param axis (int)
  * @param amount (int)
  * @param prog (LinearProgram*)
@@ -449,8 +448,7 @@ int cml_opt_apply(CMLOptList* opts, struct LinearProgram* prog) {
 }
 
 /**
- * Enumerate candidate opt lists (baseline, per-axis single transforms, selected two-opt
- * pairs, and a NOLOCALS variant) up to max_combinations, for the autotuner to search.
+ * List candidate optimization lists for the autotuner to try, at most `max_combinations`.
  * @param prog (struct LinearProgram*)
  * @param out_lists (CMLOptList***)
  * @param out_count (int*)

@@ -104,12 +104,11 @@ float simd_max_float(const float* data, size_t count) {
 }
 
 /**
- * Pairwise sum down each of `cols` columns of a row-major block; bit-identical to
- * simd_sum_float_strided(data + c, rows, row_stride) per column.
+ * Pairwise sum of each column of a row-major block.
  * @param data (const float*)
  * @param rows (size_t)
  * @param cols (size_t)
- * @param row_stride (size_t)
+ * @param row_stride (size_t) - elements between rows
  * @param out (float*)
  * @return (void)
  */

@@ -228,8 +228,7 @@ CMLPTXCodegen* cml_ptx_codegen_create(int sm_version, struct CMLCUDABackend* cud
 void cml_ptx_codegen_destroy(CMLPTXCodegen* cg) { cml_free(cg); }
 
 /**
- * Generate PTX source for an element-wise unary-op kernel; NULL for unsupported ops.
- * Caller owns the returned string.
+ * Generate PTX for an elementwise unary kernel; caller frees, NULL for unsupported ops.
  * @param cg (CMLPTXCodegen*)
  * @param op (UOpType)
  * @param kernel_name (const char*)
@@ -560,8 +559,7 @@ static char* ptx_from_kir(CMLPTXCodegen* cg, const CMLKernelIR* k, const char* k
 }
 
 /**
- * Generate PTX source for an element-wise binary-op kernel; NULL for unsupported ops.
- * Caller owns the returned string.
+ * Generate PTX for an elementwise binary kernel; caller frees, NULL for unsupported ops.
  * @param cg (CMLPTXCodegen*)
  * @param op (UOpType)
  * @param kernel_name (const char*)
@@ -573,12 +571,11 @@ char* cml_ptx_gen_binary(CMLPTXCodegen* cg, UOpType op, const char* kernel_name)
 }
 
 /**
- * Generate the element-wise PTX kernel for an IR node's op and set *arity to its input count
- * (unary: in, out, n; binary: a, b, out, n); NULL when the op or its params have no kernel.
+ * Generate the elementwise PTX kernel of a node; caller frees, NULL if it has none.
  * @param cg (CMLPTXCodegen*)
  * @param node (const struct IRNode*)
  * @param kernel_name (const char*)
- * @param arity (int*)
+ * @param arity (int*) - receives the input count
  * @return (char*)
  */
 char* cml_ptx_gen_node(CMLPTXCodegen* cg, const struct IRNode* node, const char* kernel_name,
@@ -740,8 +737,7 @@ static bool ptx_dense_f32(const Tensor* t, size_t numel) {
 }
 
 /**
- * Canonical kernel entry name for an op and input count on float32 ("cml_<op>_f32_a<n>"), so the
- * same op emits the same PTX on every node and run and hits the backend's module cache.
+ * Write the kernel entry name of an op, "cml_<op>_f32_a<arity>", into `buf`.
  * @param buf (char*)
  * @param size (size_t)
  * @param op (UOpType)
@@ -757,9 +753,7 @@ static void ptx_kernel_name(char* buf, size_t size, UOpType op, int arity) {
 }
 
 /**
- * Execute one IR node via PTX: generate the kernel, fetch it from the CUDA backend's module
- * cache (JIT on first use), upload inputs, launch, and download the result. Returns -1 for
- * unsupported ops (CPU fallback).
+ * Execute one IR node on the GPU with a PTX kernel; -1 for unsupported ops.
  * @param cg (CMLPTXCodegen*)
  * @param node (struct IRNode*)
  * @return (int)
@@ -1094,8 +1088,7 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
 }
 
 /**
- * Execute every unexecuted node of an IR graph via PTX, falling back to CPU per node
- * on failure.
+ * Execute every pending node of a graph with PTX kernels, or on the CPU when one fails.
  * @param cg (CMLPTXCodegen*)
  * @param ir (CMLGraph_t)
  * @return (int)

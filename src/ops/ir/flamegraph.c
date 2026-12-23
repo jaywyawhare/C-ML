@@ -47,8 +47,7 @@ static int g_scap         = 0;
 static double g_t_origin  = -1.0;
 
 /**
- * Whether flamegraph capture is active: FLAMEGRAPH or PROFILE, or VIZ (whose dashboard has a
- * flamegraph panel) unless FLAMEGRAPH=0 declines the per-node clock reads; never under NO_EXPORT.
+ * Whether flamegraph capture is on: FLAMEGRAPH, PROFILE or VIZ, never under NO_EXPORT.
  * @return (int)
  */
 int cml_flame_enabled(void) {
@@ -60,8 +59,7 @@ int cml_flame_enabled(void) {
 }
 
 /**
- * Coarse kernel class. Fusion wins first: a fused node is what we most want to
- * see as a single wide bar. Otherwise classify by op family.
+ * Return the kernel class shown for a node, "fused" taking precedence over its op family.
  * @param n (const struct IRNode*)
  * @return (const char*)
  */
@@ -335,10 +333,9 @@ static FlameEntry* flame_find_or_add(const char* op, const char* kind, const cha
 }
 
 /**
- * Record one node execution of duration `ms`: accumulate into its signature
- * entry and append a timeline span (registering the atexit flush on first use).
+ * Record one node execution in its signature totals and on the timeline.
  * @param node (const struct IRNode*)
- * @param ms (double)
+ * @param ms (double) - duration in milliseconds
  * @return (void)
  */
 void cml_flame_record(const struct IRNode* node, double ms) {

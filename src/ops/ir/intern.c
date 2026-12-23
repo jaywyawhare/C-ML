@@ -27,10 +27,7 @@ uint64_t cml_fnv1a_bytes(uint64_t h, const void* data, size_t len) {
 }
 
 /**
- * Structural graph hash keying caches that reuse only shape-dependent state (execution-plan
- * buffers, TinyJit replay of the live nodes): each node's op, arity, output dtype and shape,
- * movement and reduce params, and its wiring (distance to each producer node, or the leaf's dtype
- * and shape). Scalar params are left out; cml_ir_graph_code_hash covers everything.
+ * Hash the graph's ops, dtypes, shapes and wiring; scalar op parameters are left out.
  * @param ir (CMLGraph_t)
  * @return (uint64_t)
  */
@@ -97,8 +94,7 @@ static uint64_t fused_code_hash(uint64_t h, const FusedElementwiseParams* p) {
 }
 
 /**
- * Fold every field of a node's params that execution or code generation reads into @p h; an
- * unknown params struct folds its address, so such nodes never share a key.
+ * Fold every node parameter that affects generated code into the hash `h`.
  * @param h (uint64_t)
  * @param node (const struct IRNode*)
  * @return (uint64_t)
@@ -461,9 +457,7 @@ static uint64_t node_code_hash(uint64_t h, const struct IRNode* node) {
 }
 
 /**
- * Complete graph hash for caches that reuse compiled code: the structural hash plus every node's
- * params, folded prologue and gemm layout, and each leaf input's strides and storage offset.
- * Graphs with equal code hashes generate identical code.
+ * Hash everything that affects generated code; graphs with equal hashes compile to the same code.
  * @param ir (CMLGraph_t)
  * @return (uint64_t)
  */
@@ -508,8 +502,7 @@ static uint64_t fnv1a_i32(uint64_t h, int v) { return cml_fnv1a_bytes(h, &v, siz
 #include "alloc/cml_allocator.h"
 
 /**
- * Serialize a parameterized op's meaningful params into out for interning;
- * returns bytes written, or 0 if the op is not covered (caller then skips CSE).
+ * Serialize an op's parameters into `out` for interning.
  * @param op_type int - UOpType
  * @param params const void*
  * @param out unsigned char*
@@ -592,8 +585,7 @@ size_t cml_node_params_serialize(int op_type, const void* params, unsigned char*
 }
 
 /**
- * Hash a node's op, dtype, input node hashes (leaf inputs by tensor identity) and optional arg
- * bytes for hash-consing.
+ * Hash an op with its dtype, inputs and argument bytes; leaf inputs hash by tensor identity.
  * @param op_type (int)
  * @param dtype (int)
  * @param inputs (struct IRNode**)
@@ -624,8 +616,7 @@ uint64_t cml_intern_hash_node(int op_type, int dtype, struct IRNode** inputs, Te
 }
 
 /**
- * Structural equality of an interned node against a candidate key, comparing leaf tensors by
- * identity.
+ * Whether an interned node equals a candidate op, comparing leaf inputs by tensor identity.
  * @param node (struct IRNode*)
  * @param hash (uint64_t)
  * @param op_type (int)

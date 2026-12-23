@@ -187,8 +187,7 @@ static inline float max_nan_f32(float x, float y) {
 }
 
 /**
- * Broadcasting add with fast paths for scalar, equal-length, and tiled operands;
- * falls back to modulo indexing (out[i] = a[i%a_n] + b[i%b_n]).
+ * Add float arrays with out[i] = a[i % a_n] + b[i % b_n].
  * @param a (const float*)
  * @param a_n (size_t)
  * @param b (const float*)
@@ -407,8 +406,7 @@ static void parallel_sum_task(void* data, size_t start, size_t end) {
 }
 
 /**
- * Parallel reduction: per-thread partial sums combined serially; falls back to
- * simd_sum_float below the threshold or when no threadpool is available.
+ * Sum a float array on the thread pool, or on this thread when it is small.
  * @param data (const float*)
  * @param n (size_t)
  * @return (float)

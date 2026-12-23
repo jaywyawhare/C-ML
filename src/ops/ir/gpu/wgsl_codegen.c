@@ -80,11 +80,9 @@ static char* wgsl_buf_new(size_t* cap, size_t* len) {
 }
 
 /**
- * Emit an element-wise binary-op WGSL compute shader (result[idx] = x OP y); with `broadcast`
- * the operands are read through the numpy-broadcast strides in the uniform. NULL if `type` is
- * not a supported binary op.
+ * Generate WGSL for an elementwise binary op; caller frees, NULL for unsupported ops.
  * @param type (UOpType)
- * @param broadcast (bool)
+ * @param broadcast (bool) - read operands through the strides in the uniform
  * @return (char*)
  */
 static char* wgsl_binary_kernel(UOpType type, bool broadcast) {
@@ -249,8 +247,7 @@ static char* wgsl_binary_kernel(UOpType type, bool broadcast) {
 }
 
 /**
- * Emit an element-wise unary-op WGSL compute shader (result[idx] = OP a); NULL if
- * `type` is not a supported unary op.
+ * Generate WGSL for an elementwise unary op; caller frees, NULL for unsupported ops.
  * @param type (UOpType)
  * @return (char*)
  */
@@ -650,10 +647,7 @@ static char* wgsl_gather_kernel(void) {
 }
 
 /**
- * Emit a full-reduction shader for SUM/MEAN/PROD/MAX_REDUCE/MIN_REDUCE: each 256-thread
- * workgroup tree-reduces its slice in shared memory, then one thread folds the partial into
- * result[0] (pre-seeded with the identity) through an atomic compare-exchange loop. MAX/MIN
- * propagate NaN like the CPU.
+ * Generate WGSL that reduces a whole buffer into result[0], which must hold the identity.
  * @param type (UOpType)
  * @return (char*)
  */
@@ -908,8 +902,7 @@ static bool wgsl_needs_broadcast(const struct IRNode* node) {
 }
 
 /**
- * Generate WGSL compute-shader source for a UOP node by dispatching on its op type;
- * NULL for unsupported ops. Caller owns the returned string.
+ * Generate WGSL for an IR node; caller frees, NULL for unsupported ops.
  * @param node (struct IRNode*)
  * @return (char*)
  */
@@ -1001,8 +994,7 @@ static bool wgsl_tensor_ok(const Tensor* t) {
 }
 
 /**
- * Fill the broadcast uniform (n, ndim, out shape, per-operand strides with 0 on broadcast axes)
- * for a binary node; -1 unless both operands numpy-broadcast to the output within 8 dims.
+ * Fill the uniform with output shape and operand strides; -1 if the operands do not broadcast.
  * @param node struct IRNode*
  * @param plan WGSLPlan*
  * @return int
@@ -1163,8 +1155,7 @@ static int wgsl_plan_node(struct IRNode* node, WGSLPlan* plan) {
 }
 
 /**
- * Execute an IR graph on the WebGPU backend node by node: generate and compile WGSL,
- * upload inputs, launch one workgroup dispatch per node, and download outputs.
+ * Execute an IR graph on WebGPU node by node, one dispatch per node.
  * @param backend (CMLWebGPUBackend*)
  * @param graph (CMLGraph_t)
  * @return (int)

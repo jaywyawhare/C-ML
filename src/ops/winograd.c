@@ -276,8 +276,7 @@ int winograd_transform_weight(const float* weight, int out_channels, int in_chan
 }
 
 /**
- * Grouped Winograd conv2d with bias into output; 0 on success, -1 on bad args or allocation
- * failure.
+ * Run a grouped Winograd conv2d; 0 on success, -1 on bad arguments or out of memory.
  * @param input (const float*)
  * @param weight (const float*)
  * @param bias (const float*)

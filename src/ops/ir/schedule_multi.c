@@ -35,8 +35,7 @@ bool devices_p2p_capable(int dev_a, int dev_b) {
 }
 
 /**
- * Partition a schedule across `num_devices` by output residency, inserting D2D transfer
- * and device-compute steps in dependency order. Returns NULL on bad args/alloc.
+ * Split a schedule across devices by where outputs live, adding transfer steps; NULL on failure.
  * @param sched (CMLSchedule*)
  * @param device_ids (const int*)
  * @param num_devices (int)
@@ -159,8 +158,7 @@ void multi_schedule_free(MultiDeviceSchedule* ms) {
 }
 
 /**
- * Walk the step list validating transfers/compute. Returns 0 if nothing to do, -2 when
- * device-compute steps remain (no schedule executor exists), -1 on a bad step.
+ * Check a multi-device schedule: 0 if nothing is left to run, -2 if compute remains, -1 if invalid.
  * @param ms (MultiDeviceSchedule*)
  * @return (int)
  */

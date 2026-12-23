@@ -1,9 +1,3 @@
-/*
- * Objective-C implementation using the Metal framework.
- * Entirely guarded by CML_HAS_METAL -- on non-Apple platforms every
- * public function compiles to a safe stub that returns false/NULL/-1.
- */
-
 #include "ops/ir/gpu/metal_backend.h"
 #include "core/logging.h"
 
@@ -11,7 +5,6 @@
 #include <string.h>
 #include <stdio.h>
 
-/* CML_HAS_METAL -- full implementation */
 #ifdef CML_HAS_METAL
 
 #import <Metal/Metal.h>
@@ -60,30 +53,30 @@ static const char* g_mtl_static_kernels =
 "    constant uint& M           [[buffer(3)]],\n"
 "    constant uint& N           [[buffer(4)]],\n"
 "    constant uint& K           [[buffer(5)]],\n"
-"    threadgroup float* As_T    [[threadgroup(0)]],\n"   /* [TSK][TSM+1] = [16][65] */
-"    threadgroup float* Bs      [[threadgroup(1)]],\n"   /* [TSK][TSN+1] = [16][65] */
+"    threadgroup float* As_T    [[threadgroup(0)]],\n"
+"    threadgroup float* Bs      [[threadgroup(1)]],\n"
 "    uint2 lid [[thread_position_in_threadgroup]],\n"
 "    uint2 gid [[threadgroup_position_in_grid]]) {\n"
 "    const uint TSM = 64, TSN = 64, TSK = 16;\n"
-"    const uint REG = 8;\n"    /* register block side */
+"    const uint REG = 8;\n"
 "    uint tidC = lid.x, tidR = lid.y;\n"
 "    uint gidR = gid.y * TSM, gidC = gid.x * TSN;\n"
 "    float acc[8][8];\n"
 "    for (uint i = 0; i < 8; i++) for (uint j = 0; j < 8; j++) acc[i][j] = 0.0f;\n"
-"    uint tid = tidR * 8 + tidC;\n"    /* linear thread index 0..63 */
+"    uint tid = tidR * 8 + tidC;\n"
 "    uint num_tiles = K / TSK;\n"
 "    for (uint t = 0; t < num_tiles; t++) {\n"
 "        uint tK = t * TSK;\n"
 "        for (uint l = 0; l < 16; l++) {\n"
 "            uint idx = tid + l * 64;\n"
-"            uint lr = idx >> 4;\n"    /* 0..63: row in tile */
-"            uint lc = idx & 15;\n"   /* 0..15: col in tile */
+"            uint lr = idx >> 4;\n"
+"            uint lc = idx & 15;\n"
 "            As_T[lc * 65 + lr] = A[(gidR + lr) * K + tK + lc];\n"
 "        }\n"
 "        for (uint l = 0; l < 16; l++) {\n"
 "            uint idx = tid + l * 64;\n"
-"            uint lr = idx >> 6;\n"   /* 0..15: row in tile (K dim) */
-"            uint lc = idx & 63;\n"  /* 0..63: col in tile (N dim) */
+"            uint lr = idx >> 6;\n"
+"            uint lc = idx & 63;\n"
 "            Bs[lr * 65 + lc] = B[(tK + lr) * N + gidC + lc];\n"
 "        }\n"
 "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -209,10 +202,6 @@ static id<MTLComputePipelineState> compile_pipeline(id<MTLDevice> device,
     return pso;
 }
 
-/* One device and one compiled copy of the static kernels per process. Every
- * backend init used to recompile the static MSL library (~7 ms and a new
- * compiler context per cml_dispatch_init), and availability checks created a
- * fresh device each call. */
 static id<MTLDevice> shared_device(void) {
     static id<MTLDevice> device;
     static dispatch_once_t once;
@@ -256,8 +245,9 @@ static MTLCompileOptions* nan_safe_compile_options(void) {
     return opts;
 }
 
-/** The static compute pipelines, compiled from g_mtl_static_kernels once per
- *  process (dispatch_once). Indexed by the PSO_* enum. */
+/**
+ * Return the static compute pipelines, indexed by PSO_*, compiled once per process.
+ */
 static id<MTLComputePipelineState> const* shared_static_psos(id<MTLDevice> device) {
     static id<MTLComputePipelineState> psos[PSO_COUNT];
     static dispatch_once_t once;
@@ -279,12 +269,8 @@ static id<MTLComputePipelineState> const* shared_static_psos(id<MTLDevice> devic
     return psos;
 }
 
-/* ── Availability ── */
-
 /** True if the system has a default Metal device (cached). */
 bool cml_metal_available(void) { return shared_device() != nil; }
-
-/* ── Lifecycle ── */
 
 CMLMetalBackend* cml_metal_backend_create(void) {
     CMLMetalBackend* backend = (CMLMetalBackend*)calloc(1, sizeof(CMLMetalBackend));
@@ -296,9 +282,7 @@ CMLMetalBackend* cml_metal_backend_create(void) {
 }
 
 /**
- * Initialize `backend`: bind the shared device and command queue and retain a
- * reference to each shared static pipeline. Idempotent; returns 0 on success or
- * if already initialized, -1 if no device or the command queue cannot be made.
+ * Attach the shared Metal device, a command queue and the static pipelines; 0 or -1.
  */
 int cml_metal_backend_init(CMLMetalBackend* backend) {
     if (!backend) return -1;
@@ -342,8 +326,6 @@ int cml_metal_backend_init(CMLMetalBackend* backend) {
             backend->total_memory = 0;
         }
 
-        /* Each backend holds its own reference to the shared pipelines, so
-         * cml_metal_backend_free's releases stay balanced. */
         id<MTLComputePipelineState> const* psos = shared_static_psos(device);
         void** fields[PSO_COUNT] = {
             &backend->k_fill,       &backend->k_relu,       &backend->k_sigmoid,
@@ -408,8 +390,6 @@ void cml_metal_backend_free(CMLMetalBackend* backend) {
 
     free(backend);
 }
-
-/* ── Compilation ── */
 
 CMLMetalKernel* cml_metal_compile_msl(CMLMetalBackend* backend,
                                        const char* msl_source,
@@ -569,8 +549,6 @@ int cml_metal_launch_kernel(CMLMetalBackend* backend,
 
     return 0;
 }
-
-/* ── Memory ── */
 
 void* cml_metal_alloc(CMLMetalBackend* backend, size_t size) {
     if (!backend || !backend->initialized || size == 0) return NULL;
@@ -835,4 +813,4 @@ int cml_metal_download_buffer(CMLMetalBackend* backend, void* gpu_buf,
     (void)backend; (void)gpu_buf; (void)dst; (void)size; return -1;
 }
 
-#endif /* CML_HAS_METAL */
+#endif

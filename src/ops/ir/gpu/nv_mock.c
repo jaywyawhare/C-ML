@@ -44,8 +44,7 @@ static CMLNVMockGPU g_mock;
 static bool g_mock_active = false;
 
 /**
- * Record a mock mmap allocation, growing the tracking table as needed; false if it cannot be
- * tracked.
+ * Record a mock mmap allocation; false if the tracking table cannot grow.
  * @param ptr (void*)
  * @return (bool)
  */

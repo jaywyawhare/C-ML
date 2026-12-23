@@ -1119,8 +1119,7 @@ static LLVMModuleRef build_reshape_op(LLVMContextRef ctx, const char* fn_name, i
 }
 
 /**
- * Build C = A * B in i-k-j order so the inner loop walks rows of B and C contiguously (and
- * vectorizes); each C element still sums its products for k = 0..K-1 in order from 0.
+ * Build an LLVM module computing the matrix product C = A * B.
  * @param ctx (LLVMContextRef)
  * @param fn_name (const char*)
  * @param dim_m (int64_t)
@@ -1293,8 +1292,7 @@ static void dispose_kernel_ctx(LLVMContextRef ctx, LLVMOrcThreadSafeContextRef t
 }
 
 /**
- * Verify and O3-optimize a module, add it to the JIT, and resolve `fn_name` to
- * a callable function pointer (NULL on any failure, disposing the module).
+ * Verify, optimize and JIT a module, returning `fn_name`; NULL on failure, takes the module.
  * @param backend (CMLLLVMBackend*)
  * @param mod (LLVMModuleRef)
  * @param tsc (LLVMOrcThreadSafeContextRef)

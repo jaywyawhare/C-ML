@@ -478,8 +478,7 @@ static void ocl_release_all_buffers(CMLOpenCLIRBackend* b) {
 }
 
 /**
- * Generate OpenCL source for a parameterized GEMM kernel.
- * Returns heap-allocated string. Caller must cml_free().
+ * Generate OpenCL source for one GEMM variant; caller frees with cml_free.
  * @param p (const CMLGemmVariantParams*)
  * @param id (int)
  * @return (char*)
@@ -840,8 +839,7 @@ static void ocl_beam_calibrate(CMLOpenCLIRBackend* b) {
 }
 
 /**
- * Pick the fastest calibrated variant whose tiles divide (M,N,K). Selection is
- * O(variants) after the one-time calibration -- no per-shape kernel launches.
+ * Return the fastest calibrated GEMM variant whose tiles divide the matrix sizes.
  * @param b (CMLOpenCLIRBackend*)
  * @param M (int)
  * @param N (int)
@@ -1548,8 +1546,7 @@ static void ocl_inputs_to_host(CMLOpenCLIRBackend* b, struct IRNode* node) {
 }
 
 /**
- * Drop the device copy of a tensor the CPU just (re)computed, so later GPU consumers re-upload
- * the host result and the final D2H does not overwrite it with stale device contents.
+ * Drop the device copy of a tensor the CPU has just computed.
  * @param b (CMLOpenCLIRBackend*)
  * @param t (Tensor*)
  * @return (void)
@@ -1564,8 +1561,7 @@ static void ocl_invalidate_device_copy(CMLOpenCLIRBackend* b, Tensor* t) {
 }
 
 /**
- * True when every tensor of `node` is float32 with an int-indexable size and the shapes match
- * what the GPU kernels assume (same-size unary, full reductions to one element).
+ * Whether the GPU kernels can run a node: float32, matching shapes and counts that fit an int.
  * @param node (struct IRNode*)
  * @return (bool)
  */
@@ -1605,8 +1601,7 @@ static bool ocl_node_gpu_ok(struct IRNode* node) {
 }
 
 /**
- * Execute an IR graph on the GPU (keeping intermediates device-resident), with CPU fallback
- * per node; skips small graphs where launch overhead dominates and downloads only leaf outputs.
+ * Execute an IR graph on the GPU with per-node CPU fallback, downloading only leaf outputs.
  * @param b (CMLOpenCLIRBackend*)
  * @param ir (CMLGraph_t)
  * @return (int)

@@ -358,8 +358,7 @@ static void msl_inst(KirText* t, const CMLKernelIR* k, int i) {
 }
 
 /**
- * Print the kernel as a complete Metal source file; bytes written, or -1.
- * Arguments bind in order: buffers, then scalar parameters.
+ * Print a kernel as Metal source, buffers bound before scalars; returns bytes written or -1.
  * @param k (const CMLKernelIR*)
  * @param name (const char*)
  * @param buf (char*)

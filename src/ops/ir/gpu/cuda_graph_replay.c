@@ -22,8 +22,7 @@
 #define CU_STREAM_CAPTURE_MODE_GLOBAL 0
 
 /**
- * Resolve the cuGraph* capture/replay entry points from the already-loaded CUDA
- * driver library. Returns -1 if any are missing (needs CUDA 10+).
+ * Look up the CUDA graph capture functions; -1 if any is missing (needs CUDA 10 or later).
  * @param gb (CMLCUDAGraphBackend*)
  * @return (int)
  */
@@ -55,8 +54,7 @@ static int load_graph_symbols(CMLCUDAGraphBackend* gb) {
 }
 
 /**
- * Create a graph-replay wrapper over an initialized CUDA backend. Symbol loading
- * failure is non-fatal; replay simply stays unavailable.
+ * Create a graph replay wrapper over a CUDA backend; usable even when capture is unavailable.
  * @param backend (CMLCUDABackend*)
  * @return (CMLCUDAGraphBackend*)
  */
@@ -89,8 +87,7 @@ void cml_cuda_graph_backend_free(CMLCUDAGraphBackend* gb) {
 }
 
 /**
- * Begin stream capture so subsequent launches are recorded into a graph rather
- * than executed. Requires a non-default stream.
+ * Start recording launches on the backend stream into a graph instead of running them.
  * @param gb (CMLCUDAGraphBackend*)
  * @return (int)
  */
@@ -117,8 +114,7 @@ int cml_cuda_graph_begin_capture(CMLCUDAGraphBackend* gb) {
 }
 
 /**
- * End stream capture and instantiate the captured graph into an executable, ready
- * for replay. Fills `out` with the graph, instance, and destroy hooks.
+ * Stop recording and store the executable graph in `out`, ready for replay.
  * @param gb (CMLCUDAGraphBackend*)
  * @param out (CMLCapturedGraph*)
  * @return (int)
@@ -158,8 +154,7 @@ int cml_cuda_graph_end_capture(CMLCUDAGraphBackend* gb, CMLCapturedGraph* out) {
 }
 
 /**
- * Launch a previously captured executable graph, re-running the whole recorded
- * sequence in one submission. Bumps the replay counter.
+ * Launch a captured graph in one submission and count the replay.
  * @param gb (CMLCUDAGraphBackend*)
  * @param graph (CMLCapturedGraph*)
  * @return (int)
@@ -182,8 +177,7 @@ int cml_cuda_graph_replay(CMLCUDAGraphBackend* gb, CMLCapturedGraph* graph) {
 }
 
 /**
- * Release a captured graph's GPU resources via its stored destroy hooks (exec
- * before graph, since the exec depends on the graph).
+ * Release the GPU resources of a captured graph.
  * @param graph (CMLCapturedGraph*)
  * @return (void)
  */

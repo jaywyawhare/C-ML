@@ -166,7 +166,6 @@ static const char* backend_names[] = {
     "OpenCL",
 };
 
-/** Backends in preference order: hardware GPUs, then the LLVM JIT, then software GPU paths. */
 static const CMLBackendType k_backend_priority[CML_BACKEND_COUNT] = {
     CML_BACKEND_NV,     CML_BACKEND_CUDA,         CML_BACKEND_AM,       CML_BACKEND_ROCM,
     CML_BACKEND_OPENCL, CML_BACKEND_METAL,        CML_BACKEND_CPU_LLVM, CML_BACKEND_VULKAN,
@@ -187,8 +186,7 @@ static const char* backend_descriptions[] = {
 };
 
 /**
- * Allocate a dispatch context with the CPU fallback available and the GPU-first fallback
- * chain primed; backends are not yet probed (see cml_dispatch_init).
+ * Allocate a dispatch context with only the CPU fallback available; backends are not yet probed.
  * @return (CMLDispatchContext*)
  */
 CMLDispatchContext* cml_dispatch_create(void) {
@@ -225,8 +223,7 @@ CMLDispatchContext* cml_dispatch_create(void) {
 }
 
 /**
- * Detect backends, pick the best active one, apply the BACKEND env override, and create the
- * kernel cache. Returns 0 on success, -1 on NULL ctx.
+ * Probe backends, pick the active one (BACKEND env overrides) and create the kernel cache.
  * @param ctx (CMLDispatchContext*)
  * @return (int)
  */
@@ -246,8 +243,7 @@ int cml_dispatch_init(CMLDispatchContext* ctx) {
 }
 
 /**
- * Free the context, its kernel cache, and every initialized global backend/driver and HCQ
- * queue; clears the global pointer if this was the global context.
+ * Free the context, its kernel cache and every backend it initialized.
  * @param ctx (CMLDispatchContext*)
  * @return (void)
  */
@@ -368,8 +364,7 @@ CMLDispatchContext* cml_dispatch_get_global(void) {
 }
 
 /**
- * Probe every compiled-in backend, initializing those present and marking their status;
- * returns the count of available backends (CPU fallback always counts 1).
+ * Probe and initialize every compiled-in backend; returns how many are available, CPU included.
  * @param ctx (CMLDispatchContext*)
  * @return (int)
  */
@@ -632,8 +627,7 @@ bool cml_dispatch_backend_available(CMLDispatchContext* ctx, CMLBackendType back
 }
 
 /**
- * Pick the highest-priority available backend: hardware GPUs first, then LLVM JIT, then
- * software GPU backends, falling back to the CPU interpreter.
+ * Return the highest-priority available backend, or the CPU fallback.
  * @param ctx (CMLDispatchContext*)
  * @return (CMLBackendType)
  */
@@ -659,8 +653,7 @@ const char* cml_dispatch_backend_name(CMLBackendType backend) {
 }
 
 /**
- * Execute the IR graph on a specific backend, selecting the matching codegen/driver path
- * (with PTX fallback for CUDA). Returns 0 on success, -1 on failure.
+ * Execute the IR graph on one backend; 0 on success, -1 on failure.
  * @param ctx (CMLDispatchContext*)
  * @param backend (CMLBackendType)
  * @param ir (CMLGraph_t)
@@ -854,8 +847,7 @@ static int dispatch_execute_on_impl(CMLDispatchContext* ctx, CMLBackendType back
 }
 
 /**
- * Execute the IR graph on a specific backend inside an executor scope, so a realization a
- * backend triggers mid-walk never retires nodes. Returns 0 on success, -1 on failure.
+ * Execute the IR graph on one backend inside an executor scope; 0 on success, -1 on failure.
  * @param ctx (CMLDispatchContext*)
  * @param backend (CMLBackendType)
  * @param ir (CMLGraph_t)

@@ -24,12 +24,11 @@ typedef enum {
 } BinaryResultDType;
 
 /**
- * Build a lazy binary UOP node: broadcasts `a`/`b`, sets grad flags when `has_grad`,
- * and applies the chosen result-dtype policy (inferred, numpy promotion, or bool).
+ * Build a lazy binary op node, broadcasting the inputs.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @param type (UOpType)
- * @param has_grad (bool)
+ * @param has_grad (bool) - whether the op can pass gradients
  * @param result_dtype (BinaryResultDType)
  * @return (Tensor*)
  */
@@ -143,8 +142,7 @@ static int set_reduce_output_shape(struct IRNode* node, Tensor* a, ReduceParams*
 }
 
 /**
- * Finalize a single-input op: hand `out_shape` (ownership passes to the node)
- * to the tail node and propagate the input's grad flag.
+ * Finish a single-input op by setting its output shape, which the node then owns.
  * @param ir (CMLGraph_t)
  * @param input (Tensor*)
  * @param out_shape (int*)
@@ -196,8 +194,7 @@ Tensor* cml_uop_finish_source_node(CMLGraph_t ir, const int* shape, int ndim, DT
 }
 
 /**
- * Whether a unary op's result is generally fractional, so integers must be converted to float
- * before it instead of truncating the answer.
+ * Whether a unary op gives fractional results, so integer inputs must become float first.
  * @param type (UOpType)
  * @return (bool)
  */
@@ -463,8 +460,7 @@ Tensor* uop_tan(Tensor* a) { return uop_unary_noparam(a, UOP_TAN, true); }
 Tensor* uop_pow(Tensor* a, Tensor* b) { return uop_binary(a, b, UOP_POW); }
 
 /**
- * Deep-copy `params` for the IR node, which takes ownership of the clone.
- * Returns NULL on allocation failure.
+ * Copy reduce parameters for a node to own; NULL if out of memory.
  * @param params (ReduceParams*)
  * @return (ReduceParams*)
  */
@@ -489,9 +485,7 @@ static ReduceParams* clone_reduce_params(ReduceParams* params) {
 }
 
 /**
- * Index-producing ops return indices in their input's dtype; cast a dtype too narrow to count
- * past a few hundred or thousand elements (bool, 8/16-bit integers, half and 8-bit floats) up to
- * a 32-bit one.
+ * Cast dtypes narrower than 32 bits to a 32-bit one, so they can hold element indices.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -502,12 +496,11 @@ static Tensor* widen_for_index(Tensor* a) {
 }
 
 /**
- * `differentiable` is false for the index/predicate reductions (argmax, any,
- * ...) whose output carries no gradient.
+ * Build a lazy reduction node over the given axes.
  * @param a (Tensor*)
  * @param params (ReduceParams*)
  * @param type (UOpType)
- * @param differentiable (bool)
+ * @param differentiable (bool) - false for argmax, any and similar
  * @return (Tensor*)
  */
 static Tensor* uop_reduce_ex(Tensor* a, ReduceParams* params, UOpType type, bool differentiable) {
@@ -646,10 +639,9 @@ Tensor* uop_expand_to(Tensor* a, const int* new_shape, int new_ndim) {
 }
 
 /**
- * A negative `dim` means "reduce everything": leave dims empty so consumers
- * that branch on num_dims see a full reduction rather than axis 0.
+ * Reduce along one axis.
  * @param a (Tensor*)
- * @param dim (int)
+ * @param dim (int) - negative reduces all axes
  * @param keepdim (bool)
  * @param type (UOpType)
  * @return (Tensor*)
@@ -694,8 +686,7 @@ Tensor* uop_max_reduce_dim(Tensor* a, int dim, bool keepdim) {
 }
 
 /**
- * Reshape a: a realized contiguous input returns a view, otherwise a lazy UOP_RESHAPE node is
- * emitted.
+ * Reshape a tensor: a view if it is realized and contiguous, else a lazy node.
  * @param a (Tensor*)
  * @param params (ReshapeParams*)
  * @return (Tensor*)
@@ -748,8 +739,7 @@ Tensor* uop_reshape(Tensor* a, ReshapeParams* params) {
 }
 
 /**
- * Reorder axes by `params->perm` (lazy); validates the permutation is a complete,
- * duplicate-free bijection over the tensor's dimensions.
+ * Reorder the axes lazily by `params->perm`, which must name every axis once.
  * @param a (Tensor*)
  * @param params (PermuteParams*)
  * @return (Tensor*)
@@ -844,8 +834,7 @@ Tensor* uop_permute(Tensor* a, PermuteParams* params) {
 }
 
 /**
- * Broadcast `a` to `new_shape` as a zero-stride strided view: size-1 (and prepended)
- * dims get stride 0 so their indices alias one source element; no data is copied.
+ * Broadcast a tensor to a larger shape as a view, without copying data.
  * @param a (Tensor*)
  * @param params (ExpandParams*)
  * @return (Tensor*)
@@ -927,8 +916,7 @@ Tensor* uop_expand(Tensor* a, ExpandParams* params) {
 }
 
 /**
- * Slice each axis by [start,end) with positive `step` as a strided view (no copy);
- * negative indices wrap, bounds are clamped, and step < 1 is rejected.
+ * Slice each axis to [start, end) as a view; negative indices wrap and steps must be positive.
  * @param a (Tensor*)
  * @param params (SliceParams*)
  * @return (Tensor*)
@@ -1915,10 +1903,9 @@ Tensor* uop_rand_int(int low, int high, int* shape, int ndim, DType dtype, Devic
 }
 
 /**
- * NumPy-style gather along `dim` with 1-D `indices`; output shape is
- * indices.shape + input.shape[dim+1:]. Gradient flows only to `input`.
+ * Pick entries of `input` along `dim` by index; gradients flow to `input` only.
  * @param input (Tensor*)
- * @param indices (Tensor*)
+ * @param indices (Tensor*) - 1-D
  * @param dim (int)
  * @return (Tensor*)
  */
@@ -2495,8 +2482,7 @@ Tensor* uop_tril(Tensor* a, int diagonal) {
 }
 
 /**
- * Record a UOP_PAD node with a private copy of `pad_widths`; the IR takes
- * ownership of the params on success. Returns 0, or -1 on allocation failure.
+ * Record a pad node with its own copy of `pad_widths`; 0 on success, -1 if out of memory.
  * @param ir (CMLGraph_t)
  * @param a (Tensor*)
  * @param pad_widths (int*)
@@ -2530,8 +2516,7 @@ static int add_pad_node(CMLGraph_t ir, Tensor* a, int* pad_widths, int num_dims,
 }
 
 /**
- * Shared pad builder: emits a UOP_PAD node with the given mode/value and grows each
- * axis by its (before, after) pair from `pad_widths`.
+ * Pad each axis by its (before, after) pair from `pad_widths`; NULL on bad arguments.
  * @param a (Tensor*)
  * @param pad_widths (int*)
  * @param num_dims (int)
@@ -2636,13 +2621,12 @@ Tensor* uop_argsort(Tensor* a, int dim, bool descending) {
 }
 
 /**
- * Lazy top-k along `dim`: returns the k values and, if `indices_out` is set, their
- * indices (derived by shrinking an argsort to the first k of the ordering).
+ * Return the k largest or smallest values along `dim`.
  * @param a (Tensor*)
  * @param k (int)
  * @param dim (int)
  * @param largest (bool)
- * @param indices_out (Tensor**)
+ * @param indices_out (Tensor**) - receives the indices, may be NULL
  * @return (Tensor*)
  */
 Tensor* uop_topk(Tensor* a, int k, int dim, bool largest, Tensor** indices_out) {
@@ -2827,8 +2811,7 @@ Tensor* uop_bitwise_not(Tensor* a) {
 }
 
 /**
- * Coordinates of non-zero elements; eagerly executes `a` to count hits, then emits a
- * UOP_NONZERO node shaped [count] (1-D input) or [count, ndim].
+ * Return the coordinates of non-zero elements, one row each; executes the input immediately.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -3069,8 +3052,7 @@ Tensor* uop_cummin(Tensor* a, int dim) {
 }
 
 /**
- * Concatenate tensors along existing axis `dim`; all other dimensions must match.
- * Output extent along `dim` is the sum of the inputs' extents.
+ * Join tensors along an existing axis; all other dimensions must match.
  * @param tensors (Tensor**)
  * @param num_tensors (int)
  * @param dim (int)
@@ -3121,8 +3103,7 @@ Tensor* uop_cat(Tensor** tensors, int num_tensors, int dim) {
 }
 
 /**
- * Stack equally-shaped tensors along a new axis `dim`, adding one dimension of size
- * num_tensors.
+ * Stack tensors of equal shape along a new axis.
  * @param tensors (Tensor**)
  * @param num_tensors (int)
  * @param dim (int)
@@ -3390,8 +3371,7 @@ Tensor* uop_unflatten(Tensor* a, int dim, int* sizes, int num_sizes) {
 }
 
 /**
- * Lazy diagonal op: a 1-D input becomes a diagonal matrix, a 2-D input yields its
- * `offset` diagonal.
+ * Turn a 1-D tensor into a diagonal matrix, or extract a diagonal from a 2-D one.
  * @param a (Tensor*)
  * @param offset (int)
  * @return (Tensor*)
@@ -3858,8 +3838,7 @@ Tensor* uop_softsign(Tensor* x) { return uop_unary_noparam(x, UOP_SOFTSIGN, true
 Tensor* uop_logsigmoid(Tensor* x) { return uop_unary_noparam(x, UOP_LOGSIGMOID, true); }
 
 /**
- * Lazy im2col over the last axis: slide a `kernel_size` window by `stride`, adding a
- * trailing window dimension ([..., num_windows, kernel_size]).
+ * Slide a window over the last axis, giving shape [..., num_windows, kernel_size].
  * @param a (Tensor*)
  * @param kernel_size (int)
  * @param stride (int)
@@ -3910,8 +3889,7 @@ Tensor* uop_unfold(Tensor* a, int kernel_size, int stride) {
 }
 
 /**
- * col2im: [..., num_windows, kernel_size] -> [..., output_len] (scatter-add,
- * the adjoint of uop_unfold).
+ * Sum overlapping windows [..., num_windows, kernel_size] back into [..., output_len].
  * @param a (Tensor*)
  * @param kernel_size (int)
  * @param stride (int)
@@ -3965,12 +3943,11 @@ Tensor* uop_fold(Tensor* a, int kernel_size, int stride, int output_len) {
 }
 
 /**
- * index_add (adjoint of gather): out = src with axis `dim` resized to dim_size,
- * out[index[i], ..] += src[i, ..].  inputs = [index, src].
+ * Add slices of `src` into zeros at the given indices: out[index[i], ..] += src[i, ..].
  * @param index (Tensor*)
  * @param src (Tensor*)
  * @param dim (int)
- * @param dim_size (int)
+ * @param dim_size (int) - output size along dim
  * @return (Tensor*)
  */
 Tensor* uop_scatter_add(Tensor* index, Tensor* src, int dim, int dim_size) {
@@ -4200,8 +4177,7 @@ Tensor* uop_silu(Tensor* x) { return uop_unary_noparam(x, UOP_SILU, true); }
 Tensor* uop_hardswish(Tensor* x) { return uop_unary_noparam(x, UOP_HARDSWISH, true); }
 
 /**
- * Lazy masked select into a 1-D result; node is shaped to the full numel, trimmed to the
- * number of true mask entries at execution.
+ * Select the elements where `mask` is true into a 1-D tensor, sized when it executes.
  * @param a (Tensor*)
  * @param mask (Tensor*)
  * @return (Tensor*)
@@ -4228,12 +4204,11 @@ Tensor* uop_masked_select(Tensor* a, Tensor* mask) {
 }
 
 /**
- * Split `a` along `dim` into fixed-size `split_size` chunks (last may be smaller), each a
- * lazy slice; returns the array and writes the count to `num_splits`.
+ * Split a tensor along an axis into chunks, the last possibly smaller; caller frees the array.
  * @param a (Tensor*)
  * @param split_size (int)
  * @param dim (int)
- * @param num_splits (int*)
+ * @param num_splits (int*) - receives the count
  * @return (Tensor**)
  */
 Tensor** uop_split(Tensor* a, int split_size, int dim, int* num_splits) {
@@ -4310,11 +4285,10 @@ Tensor** uop_chunk(Tensor* a, int chunks, int dim, int* num_chunks) {
 }
 
 /**
- * Build N coordinate grids from N 1-D tensors by reshaping each to a distinct axis and
- * broadcasting via EXPAND; returns the array and writes the count to `num_outputs`.
+ * Build one coordinate grid per 1-D input tensor; caller frees the array.
  * @param tensors (Tensor**)
  * @param num_tensors (int)
- * @param num_outputs (int*)
+ * @param num_outputs (int*) - receives the count
  * @return (Tensor**)
  */
 Tensor** uop_meshgrid(Tensor** tensors, int num_tensors, int* num_outputs) {
@@ -4367,8 +4341,7 @@ Tensor** uop_meshgrid(Tensor** tensors, int num_tensors, int* num_outputs) {
 }
 
 /**
- * Lazy diagonal taken from the (`dim1`, `dim2`) plane at `offset`; those two axes are
- * replaced by a single trailing diagonal-length dimension.
+ * Extract the diagonal of the (dim1, dim2) plane as a new last axis replacing both.
  * @param a (Tensor*)
  * @param offset (int)
  * @param dim1 (int)
