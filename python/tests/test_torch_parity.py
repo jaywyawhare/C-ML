@@ -32,6 +32,47 @@ def _torch_from(t_np):
     return torch.tensor(np.array(t_np, dtype=np.float32))
 
 
+def _mirror(torch_mod, cml_mod):
+    """Copy a cml layer's weight and bias into its torch counterpart."""
+    w, b = (np.asarray(p.tensor.numpy()) for p in cml_mod.parameters()[:2])
+    with torch.no_grad():
+        torch_mod.weight.copy_(_torch_from(w))
+        torch_mod.bias.copy_(_torch_from(b))
+
+
+def _loss_curves(m_cml, m_torch, X, Y, lr, steps, forward=None):
+    """Train both models with SGD + MSE; return (cml losses, torch losses, |difference|).
+
+    ``forward`` maps the cml input tensor to the prediction, by default ``m_cml`` itself."""
+    forward = forward or m_cml
+    x_t = _torch_from(X)
+    y_t = _torch_from(Y)
+
+    opt_t = torch.optim.SGD(m_torch.parameters(), lr=lr)
+    crit_t = torch.nn.MSELoss()
+
+    opt_c = coptim.SGD(m_cml, lr=lr)
+    losses_cml, losses_torch = [], []
+
+    for _ in range(steps):
+        opt_t.zero_grad()
+        loss_t = crit_t(m_torch(x_t), y_t)
+        loss_t.backward()
+        opt_t.step()
+        losses_torch.append(float(loss_t.item()))
+
+        pred_c = forward(cml.Tensor(X.copy()))
+        loss_c = closses.mse_loss(pred_c, cml.Tensor(Y.copy()))
+        lv = float(np.asarray(loss_c.numpy()).ravel()[0])
+        loss_c.backward()
+        opt_c.step()
+        opt_c.zero_grad()
+        cml.reset_graph()
+        losses_cml.append(lv)
+
+    return losses_cml, losses_torch, np.abs(np.array(losses_cml) - np.array(losses_torch))
+
+
 def build_pair(seed=0, in_f=4, hidden=8, out_f=2):
     """Build both models; C-ML owns the initialization, torch mirrors it."""
     del seed
@@ -41,22 +82,13 @@ def build_pair(seed=0, in_f=4, hidden=8, out_f=2):
         cnn.Linear(hidden, out_f),
     )
 
-    w1 = np.asarray(m_cml[0].parameters()[0].tensor.numpy())
-    b1 = np.asarray(m_cml[0].parameters()[1].tensor.numpy())
-    w2 = np.asarray(m_cml[2].parameters()[0].tensor.numpy())
-    b2 = np.asarray(m_cml[2].parameters()[1].tensor.numpy())
-
     m_torch = torch.nn.Sequential(
         torch.nn.Linear(in_f, hidden),
         torch.nn.ReLU(),
         torch.nn.Linear(hidden, out_f),
     )
-    with torch.no_grad():
-        m_torch[0].weight.copy_(_torch_from(w1))
-        m_torch[0].bias.copy_(_torch_from(b1))
-        m_torch[2].weight.copy_(_torch_from(w2))
-        m_torch[2].bias.copy_(_torch_from(b2))
-
+    _mirror(m_torch[0], m_cml[0])
+    _mirror(m_torch[2], m_cml[2])
     return m_cml, m_torch
 
 
@@ -80,33 +112,7 @@ def test_training_loss_curve_parity():
     X = rs.randn(32, 4).astype(np.float32)
     Y = (X[:, :2] * 1.5 + 0.25).astype(np.float32)
 
-    x_t = _torch_from(X)
-    y_t = _torch_from(Y)
-
-    opt_t = torch.optim.SGD(m_torch.parameters(), lr=0.05)
-    crit_t = torch.nn.MSELoss()
-
-    opt_c = coptim.SGD(m_cml, lr=0.05)
-    losses_cml, losses_torch = [], []
-
-    for step in range(20):
-        opt_t.zero_grad()
-        pred_t = m_torch(x_t)
-        loss_t = crit_t(pred_t, y_t)
-        loss_t.backward()
-        opt_t.step()
-        losses_torch.append(float(loss_t.item()))
-
-        pred_c = m_cml(cml.Tensor(X.copy()))
-        loss_c = closses.mse_loss(pred_c, cml.Tensor(Y.copy()))
-        lv = float(np.asarray(loss_c.numpy()).ravel()[0])
-        loss_c.backward()
-        opt_c.step()
-        opt_c.zero_grad()
-        cml.reset_graph()
-        losses_cml.append(lv)
-
-    diffs = np.abs(np.array(losses_cml) - np.array(losses_torch))
+    losses_cml, losses_torch, diffs = _loss_curves(m_cml, m_torch, X, Y, lr=0.05, steps=20)
     print(f"\nmax |loss diff| over 20 steps: {diffs.max():.3e}")
     print(f"cml   head: {['%.4f' % v for v in losses_cml[:5]]}")
     print(f"torch head: {['%.4f' % v for v in losses_torch[:5]]}")
@@ -114,10 +120,7 @@ def test_training_loss_curve_parity():
 
 
 def test_cnn_training_loss_curve_parity():
-    """Conv -> ReLU -> flatten -> Linear, trained step-for-step vs torch.
-
-    Proves conv forward AND its gradient path (the heaviest VJP family)
-    match torch numerically over multiple optimizer steps."""
+    """Conv -> ReLU -> flatten -> Linear, trained step-for-step vs torch."""
     m_cml = cnn.Sequential(
         cnn.Conv2d(1, 4, kernel_size=3, stride=1, padding=1),
         cnn.ReLU(),
@@ -125,73 +128,27 @@ def test_cnn_training_loss_curve_parity():
         cnn.Linear(4 * 8 * 8, 2),
     )
 
-    w_conv = np.asarray(m_cml[0].parameters()[0].tensor.numpy())
-    b_conv = np.asarray(m_cml[0].parameters()[1].tensor.numpy())
-    w_fc = np.asarray(m_cml[3].parameters()[0].tensor.numpy())
-    b_fc = np.asarray(m_cml[3].parameters()[1].tensor.numpy())
-
     m_torch = torch.nn.Sequential(
         torch.nn.Conv2d(1, 4, kernel_size=3, stride=1, padding=1),
         torch.nn.ReLU(),
         torch.nn.Flatten(),
         torch.nn.Linear(4 * 8 * 8, 2),
     )
-    with torch.no_grad():
-        m_torch[0].weight.copy_(_torch_from(w_conv))
-        m_torch[0].bias.copy_(_torch_from(b_conv))
-        m_torch[3].weight.copy_(_torch_from(w_fc))
-        m_torch[3].bias.copy_(_torch_from(b_fc))
+    _mirror(m_torch[0], m_cml[0])
+    _mirror(m_torch[3], m_cml[3])
 
     rs = np.random.RandomState(7)
     X = rs.randn(8, 1, 8, 8).astype(np.float32)
     Y = rs.randn(8, 2).astype(np.float32)
 
-    x_t = _torch_from(X)
-    y_t = _torch_from(Y)
-
-    opt_t = torch.optim.SGD(m_torch.parameters(), lr=0.03)
-    crit_t = torch.nn.MSELoss()
-
-    opt_c = coptim.SGD(m_cml, lr=0.03)
-    losses_cml, losses_torch = [], []
-
-    for step in range(10):
-        opt_t.zero_grad()
-        loss_t = crit_t(m_torch(x_t), y_t)
-        loss_t.backward()
-        opt_t.step()
-        losses_torch.append(float(loss_t.item()))
-
-        pred_c = m_cml(cml.Tensor(X.copy()))
-        loss_c = closses.mse_loss(pred_c, cml.Tensor(Y.copy()))
-        lv = float(np.asarray(loss_c.numpy()).ravel()[0])
-        loss_c.backward()
-        opt_c.step()
-        opt_c.zero_grad()
-        cml.reset_graph()
-        losses_cml.append(lv)
-
-    diffs = np.abs(np.array(losses_cml) - np.array(losses_torch))
+    _, _, diffs = _loss_curves(m_cml, m_torch, X, Y, lr=0.03, steps=10)
     print(f"\nmax |cnn loss diff| over 10 steps: {diffs.max():.3e}")
     assert diffs.max() < 5e-3, f"CNN loss curves diverge (max {diffs.max():.3e})"
 
 
 def test_transformer_block_training_loss_curve_parity():
-    """Single-head self-attention block trained step-for-step vs torch.
-
-    Attention is composed from primitives (linear projections, matmul,
-    scaled softmax) on BOTH sides with identical weights, so this pins the
-    full composition path - including softmax and per-step gradient flow
-    through attention - not just individual ops."""
+    """Single-head self-attention composed from primitives, trained step-for-step vs torch."""
     d, seq, batch = 8, 6, 4
-
-    def mirror(torch_mod, cml_lin):
-        """copy a torch Linear's weights into a cml Linear"""
-        w = np.asarray(cml_lin.parameters()[0].tensor.numpy())
-        b = np.asarray(cml_lin.parameters()[1].tensor.numpy())
-        with torch.no_grad():
-            torch_mod.weight.copy_(_torch_from(w))
-            torch_mod.bias.copy_(_torch_from(b))
 
     lq = cnn.Linear(d, d); lk = cnn.Linear(d, d); lv = cnn.Linear(d, d)
     lo = cnn.Linear(d, d)
@@ -212,20 +169,13 @@ def test_transformer_block_training_loss_curve_parity():
             return self.wo(attn @ v)
 
     m_torch = Block()
-    mirror(m_torch.wq, lq); mirror(m_torch.wk, lk)
-    mirror(m_torch.wv, lv); mirror(m_torch.wo, lo)
+    _mirror(m_torch.wq, lq); _mirror(m_torch.wk, lk)
+    _mirror(m_torch.wv, lv); _mirror(m_torch.wo, lo)
 
     rs = np.random.RandomState(11)
     X = rs.randn(batch, seq, d).astype(np.float32)
     Y = rs.randn(batch, seq, d).astype(np.float32)
-    x_t = _torch_from(X); y_t = _torch_from(Y)
-
-    opt_t = torch.optim.SGD(m_torch.parameters(), lr=0.02)
-    crit_t = torch.nn.MSELoss()
-    opt_c = coptim.SGD(block_cml, lr=0.02)
-
     scale = float(d) ** 0.5
-    losses_cml, losses_torch = [], []
 
     def flatten(x):
         if x.ndim == 3:
@@ -235,31 +185,17 @@ def test_transformer_block_training_loss_curve_parity():
     def unflatten(x, b, s, dd):
         return x.reshape(b, s, dd)
 
-    for step in range(8):
-        opt_t.zero_grad()
-        loss_t = crit_t(m_torch(x_t), y_t)
-        loss_t.backward()
-        opt_t.step()
-        losses_torch.append(float(loss_t.item()))
-
-        x = cml.Tensor(X.copy())
+    def forward(x):
         q = unflatten(lq(flatten(x)), batch, seq, d)
         k = unflatten(lk(flatten(x)), batch, seq, d)
         v = unflatten(lv(flatten(x)), batch, seq, d)
         scores = q.matmul(k.transpose(1, 2)) / scale
         attn = scores.softmax(-1)
         ctx = attn.matmul(v)
-        out = lo(flatten(ctx))
+        return unflatten(lo(flatten(ctx)), batch, seq, d)
 
-        loss_c = closses.mse_loss(unflatten(out, batch, seq, d), cml.Tensor(Y.copy()))
-        loss_val = float(np.asarray(loss_c.numpy()).ravel()[0])
-        loss_c.backward()
-        opt_c.step()
-        opt_c.zero_grad()
-        cml.reset_graph()
-        losses_cml.append(loss_val)
-
-    diffs = np.abs(np.array(losses_cml) - np.array(losses_torch))
+    losses_cml, _, diffs = _loss_curves(block_cml, m_torch, X, Y, lr=0.02, steps=8,
+                                        forward=forward)
     print(f"\nmax |transformer loss diff| over 8 steps: {diffs.max():.3e}")
     assert all(np.isfinite(losses_cml)) and losses_cml[-1] < losses_cml[0], \
         "cml transformer block does not converge"

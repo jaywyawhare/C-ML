@@ -1,9 +1,7 @@
 """Op-level forward + backward parity against PyTorch.
 
 For each op we run the same computation in C-ML and torch on identical inputs,
-then compare the forward output and the input gradient (via a scalar sum().
-backward()). This is the credibility keystone: every op that claims to be
-differentiable must match torch to tight tolerance on both passes.
+then compare the forward output and the input gradient (via sum().backward()).
 
 Run:  cd python && PYTHONPATH=. python -m pytest tests/test_op_parity.py -q
 """
@@ -45,6 +43,20 @@ def _check(name, x_np, cml_fn, torch_fn):
         f"{name}: forward mismatch (max {np.abs(fwd_c - fwd_t).max():.3e})"
     assert np.allclose(gc, gt, atol=TOL, rtol=TOL), \
         f"{name}: grad mismatch (max {np.abs(gc - gt).max():.3e})"
+
+
+def _backward_bin(a_np, b_np, cml_fn, torch_fn):
+    """Run a two-input op and its backward in both; return (out, a, b) for cml, then torch."""
+    ac = cml.Tensor(a_np.copy()); ac.requires_grad_(True)
+    bc = cml.Tensor(b_np.copy()); bc.requires_grad_(True)
+    oc = cml_fn(ac, bc)
+    oc.sum().backward()
+
+    at = torch.tensor(a_np, requires_grad=True)
+    bt = torch.tensor(b_np, requires_grad=True)
+    ot = torch_fn(at, bt)
+    ot.sum().backward()
+    return (oc, ac, bc), (ot, at, bt)
 
 
 def _check_bin(name, a_np, b_np, cml_fn, torch_fn):
@@ -103,12 +115,7 @@ def test_binary_parity():
 def test_matmul_parity():
     a = rs.randn(4, 6).astype(np.float32)
     b = rs.randn(6, 3).astype(np.float32)
-    ac = cml.Tensor(a.copy()); ac.requires_grad_(True)
-    bc = cml.Tensor(b.copy()); bc.requires_grad_(True)
-    oc = ac.matmul(bc); oc.sum().backward()
-    at = torch.tensor(a, requires_grad=True)
-    bt = torch.tensor(b, requires_grad=True)
-    ot = at @ bt; ot.sum().backward()
+    (oc, ac, bc), (ot, at, bt) = _backward_bin(a, b, lambda x, y: x.matmul(y), lambda x, y: x @ y)
     assert np.allclose(np.asarray(oc.numpy()), ot.detach().numpy(), atol=TOL)
     assert np.allclose(np.asarray(ac.grad.numpy()), at.grad.numpy(), atol=TOL), "matmul da"
     assert np.allclose(np.asarray(bc.grad.numpy()), bt.grad.numpy(), atol=TOL), "matmul db"
@@ -174,12 +181,7 @@ def test_flatten_parity():
 def test_batched_matmul_parity():
     a = rs.randn(3, 4, 6).astype(np.float32)
     b = rs.randn(3, 6, 5).astype(np.float32)
-    ac = cml.Tensor(a.copy()); ac.requires_grad_(True)
-    bc = cml.Tensor(b.copy()); bc.requires_grad_(True)
-    oc = ac.matmul(bc); oc.sum().backward()
-    at = torch.tensor(a, requires_grad=True)
-    bt = torch.tensor(b, requires_grad=True)
-    ot = at @ bt; ot.sum().backward()
+    (oc, ac, bc), (ot, at, bt) = _backward_bin(a, b, lambda x, y: x.matmul(y), lambda x, y: x @ y)
     assert np.allclose(np.asarray(oc.numpy()).reshape(3, 4, 5), ot.detach().numpy(), atol=TOL), "bmm fwd"
     assert np.allclose(np.asarray(ac.grad.numpy()).reshape(a.shape), at.grad.numpy(), atol=TOL), "bmm da"
     assert np.allclose(np.asarray(bc.grad.numpy()).reshape(b.shape), bt.grad.numpy(), atol=TOL), "bmm db"
@@ -188,11 +190,8 @@ def test_batched_matmul_parity():
 def test_cat_stack_parity():
     a = rs.randn(2, 3).astype(np.float32)
     b = rs.randn(2, 3).astype(np.float32)
-    ac = cml.Tensor(a.copy()); ac.requires_grad_(True)
-    bc = cml.Tensor(b.copy()); bc.requires_grad_(True)
-    oc = cml.Tensor.cat([ac, bc], 0); oc.sum().backward()
-    at = torch.tensor(a, requires_grad=True); bt = torch.tensor(b, requires_grad=True)
-    ot = torch.cat([at, bt], 0); ot.sum().backward()
+    (oc, ac, _), (ot, at, _) = _backward_bin(
+        a, b, lambda x, y: cml.Tensor.cat([x, y], 0), lambda x, y: torch.cat([x, y], 0))
     assert np.allclose(np.asarray(oc.numpy()).reshape(4, 3), ot.detach().numpy(), atol=TOL), "cat fwd"
     assert np.allclose(np.asarray(ac.grad.numpy()), at.grad.numpy(), atol=TOL), "cat grad"
 
@@ -267,11 +266,9 @@ def test_where_parity():
     a = rs.randn(4, 5).astype(np.float32)
     b = rs.randn(4, 5).astype(np.float32)
     cond = (rs.rand(4, 5) > 0.5).astype(np.float32)
-    ac = cml.Tensor(a.copy()); ac.requires_grad_(True)
-    bc = cml.Tensor(b.copy()); bc.requires_grad_(True)
-    oc = ac.where(cml.Tensor(cond.copy()), bc); oc.sum().backward()
-    at = torch.tensor(a, requires_grad=True); bt = torch.tensor(b, requires_grad=True)
-    ot = torch.where(torch.tensor(cond) > 0, at, bt); ot.sum().backward()
+    (oc, ac, bc), (ot, at, bt) = _backward_bin(
+        a, b, lambda x, y: x.where(cml.Tensor(cond.copy()), y),
+        lambda x, y: torch.where(torch.tensor(cond) > 0, x, y))
     assert np.allclose(np.asarray(oc.numpy()), ot.detach().numpy(), atol=TOL), "where fwd"
     assert np.allclose(np.asarray(ac.grad.numpy()), at.grad.numpy(), atol=TOL), "where da"
     assert np.allclose(np.asarray(bc.grad.numpy()), bt.grad.numpy(), atol=TOL), "where db"

@@ -239,6 +239,19 @@ def load_iris() -> Tuple[Tensor, Tensor]:
     return X, y
 
 
+def _synthetic_splits(*sample_shape):
+    """Seeded random 10-class (1000 train, 200 test) splits of the given sample shape."""
+    import numpy as np
+
+    np.random.seed(42)
+    splits = []
+    for n in (1000, 200):
+        X = Tensor.from_numpy(np.random.randn(n, *sample_shape).astype(np.float32) * 0.1)
+        y = Tensor.from_numpy(np.random.randint(0, 10, n).astype(np.float32))
+        splits.append((X, y))
+    return tuple(splits)
+
+
 def load_mnist() -> Tuple[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor]]:
     """Falls back to synthetic data if sklearn is unavailable."""
     import numpy as np
@@ -256,12 +269,7 @@ def load_mnist() -> Tuple[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor]]:
     except (ImportError, Exception):
         pass
 
-    np.random.seed(42)
-    X_train = Tensor.from_numpy(np.random.randn(1000, 784).astype(np.float32) * 0.1)
-    y_train = Tensor.from_numpy(np.random.randint(0, 10, 1000).astype(np.float32))
-    X_test = Tensor.from_numpy(np.random.randn(200, 784).astype(np.float32) * 0.1)
-    y_test = Tensor.from_numpy(np.random.randint(0, 10, 200).astype(np.float32))
-    return (X_train, y_train), (X_test, y_test)
+    return _synthetic_splits(784)
 
 
 def load_cifar10() -> Tuple[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor]]:
@@ -294,9 +302,4 @@ def load_cifar10() -> Tuple[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor]]:
     except Exception:
         pass
 
-    np.random.seed(42)
-    X_train = Tensor.from_numpy(np.random.randn(1000, 3, 32, 32).astype(np.float32) * 0.1)
-    y_train = Tensor.from_numpy(np.random.randint(0, 10, 1000).astype(np.float32))
-    X_test = Tensor.from_numpy(np.random.randn(200, 3, 32, 32).astype(np.float32) * 0.1)
-    y_test = Tensor.from_numpy(np.random.randint(0, 10, 200).astype(np.float32))
-    return (X_train, y_train), (X_test, y_test)
+    return _synthetic_splits(3, 32, 32)

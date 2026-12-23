@@ -17,10 +17,7 @@ import cml
 
 @pytest.fixture(autouse=True)
 def _reset_between_tests():
-    """Clear the IR graph + execution/buffer caches after each test. By teardown
-    time the test's local tensors/optimizers are already collected, so this full
-    reset runs at a controlled point (no GC-order fragility) and stops per-test
-    state from accumulating across the suite."""
+    """Clear the IR graph and execution/buffer caches after each test."""
     yield
     cml.reset_graph()
 
@@ -167,10 +164,7 @@ def test_multiple_models_with_reset_graph():
 
 
 def test_cross_entropy_gradient_matches_analytic():
-    """cross_entropy's gradient must flow to the logits. It used to be silently
-    zero (None): the gather VJP's scatter_add rejected the rank-reduced gradient,
-    so no gradient reached the input. The correct gradient is softmax - onehot,
-    averaged over the batch."""
+    """The logits gradient of cross_entropy is (softmax - onehot) averaged over the batch."""
     np.random.seed(0)
     logits = cml.tensor(np.random.randn(5, 4).astype(np.float32), requires_grad=True)
     labels = cml.tensor(np.array([0, 3, 1, 2, 0], np.float32))

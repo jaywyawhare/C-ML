@@ -81,13 +81,10 @@ def init():
 
 
 def reset_graph():
-    """Fully reset the global autograd/IR state and drop all execution caches.
+    """Reset the global autograd/IR state and drop all execution caches.
 
-    Training a model already resets its own step graph automatically. Call this
-    only *between* training different models in the same process, after releasing
-    the previous model/optimizer (e.g. ``del model, opt``), to clear cached
-    execution plans that are keyed by tensor shape and would otherwise be
-    replayed with the previous model's freed buffers. Do NOT call it mid-step.
+    Training resets its own step graph. Call this only between training different models,
+    after releasing the previous one (``del model, opt``), never mid-step.
     """
     lib.cml_reset_ir_context()
 
@@ -203,10 +200,7 @@ _CMP_UOPS = {
 
 
 def _cmp(self, other, op):
-    """Elementwise comparison, built into the graph (not realized on the host).
-    The C op yields a bool mask; multiplying by 1.0 promotes it to the float32
-    0/1 mask the rest of the Python API expects while staying lazy (cml_cast
-    would realize it)."""
+    """Lazy elementwise comparison as a float32 0/1 mask (the C op yields bool)."""
     if isinstance(other, (int, float)):
         other = Tensor(np.array([other], dtype=np.float32))
     elif not isinstance(other, Tensor):
@@ -294,11 +288,9 @@ class Tensor:
     _shape_cache: Optional[Tuple[int, ...]] = None
 
     def __init__(self, data=None, dtype=None, device=None, requires_grad=False):
-        """Create a tensor.
+        """Create a tensor from a scalar, (nested) list, tuple or numpy array.
 
-        Accepts either raw data (a Python scalar / (nested) list / tuple /
-        numpy array) - the ergonomic, PyTorch-style path - or, internally, an
-        existing C tensor handle (a CFFI cdata pointer) which is simply wrapped.
+        An existing C tensor handle (a CFFI pointer) is wrapped as is.
         """
         self._shape_cache = None
         self._borrowed = False
@@ -325,10 +317,7 @@ class Tensor:
 
     @classmethod
     def borrow(cls, c_tensor):
-        """Wrap a C tensor handle this Python side does NOT own (e.g. a module
-        parameter owned by its Module). No pin is taken and __del__ never
-        releases, so repeatedly wrapping the same handle cannot shorten the
-        owner's lifetime."""
+        """Wrap a C tensor handle owned elsewhere (e.g. a module parameter); never released here."""
         obj = cls.__new__(cls)
         obj._shape_cache = None
         obj._borrowed = True
@@ -347,13 +336,10 @@ class Tensor:
 
     @staticmethod
     def _as_operand(other, dtype=None):
-        """Coerce a binary-op operand to a Tensor (scalars become a 1-element
-        tensor that the C ops broadcast), or return None for unsupported types.
+        """Coerce a binary-op operand to a Tensor, or None for unsupported types.
 
-        Python scalars are weakly typed (torch rule): they adopt the tensor's
-        dtype instead of widening it - except a float scalar meeting an
-        integral tensor, which promotes to float32 like torch's default
-        floating dtype.
+        A scalar becomes a 1-element tensor of ``dtype``, except that a float scalar
+        meeting an integral dtype becomes float32.
         """
         if isinstance(other, Tensor):
             return other
@@ -370,24 +356,33 @@ class Tensor:
                 np.array([float(other)], dtype=np.float32)).cast(dtype)
         return None
 
-    def _binary(self, other, lib_fn):
-        """Shared binary-op path. Promotes both operands to one dtype before
-        dispatching (the C engine does not promote mixed-dtype inputs).
-        Python scalars are weakly typed: they adopt the tensor's dtype,
-        except a float scalar meeting an integral tensor, which widens the
-        result to float32 (torch's default-floating-dtype rule)."""
+    def _promoted_dtype(self, other):
+        """Common dtype of a binary op with ``other``, or None if unsupported.
+
+        Python scalars adopt the tensor's dtype, except that a float scalar widens an
+        integral tensor to float32 (torch's rule)."""
         if isinstance(other, Tensor):
-            dt = result_type(self.dtype, other.dtype)
-            a = self if self.dtype == dt else self.cast(dt)
-            b = other if other.dtype == dt else other.cast(dt)
-        elif isinstance(other, (bool, int, float)):
-            dt = self.dtype
-            if isinstance(other, float) and dt not in (DTYPE_FLOAT32, DTYPE_FLOAT64):
-                dt = DTYPE_FLOAT32
-            a = self if self.dtype == dt else self.cast(dt)
-            b = Tensor._as_operand(other, dt)
-        else:
+            return result_type(self.dtype, other.dtype)
+        if not isinstance(other, (bool, int, float)):
+            return None
+        if isinstance(other, float) and self.dtype not in (DTYPE_FLOAT32, DTYPE_FLOAT64):
+            return DTYPE_FLOAT32
+        return self.dtype
+
+    @staticmethod
+    def _cast_operand(x, dt):
+        """``x`` as a tensor of dtype ``dt``; scalars become a 1-element tensor."""
+        if not isinstance(x, Tensor):
+            return Tensor._as_operand(x, dt)
+        return x if x.dtype == dt else x.cast(dt)
+
+    def _binary(self, other, lib_fn):
+        """``self <op> other`` with both operands promoted to one dtype."""
+        dt = self._promoted_dtype(other)
+        if dt is None:
             return NotImplemented
+        a = Tensor._cast_operand(self, dt)
+        b = Tensor._cast_operand(other, dt)
         return Tensor(lib_fn(a._tensor, b._tensor))
 
     def __add__(self, other):
@@ -423,20 +418,12 @@ class Tensor:
         return self._rbin(other, lib.cml_div)
 
     def _rbin(self, other, lib_fn):
-        """Reflected binary op with the tensor on the right: computes
-        other <op> self under the same promotion/weak-scalar rules."""
-        if isinstance(other, Tensor):
-            dt = result_type(self.dtype, other.dtype)
-            a = other if other.dtype == dt else other.cast(dt)
-            b = self if self.dtype == dt else self.cast(dt)
-        elif isinstance(other, (bool, int, float)):
-            dt = self.dtype
-            if isinstance(other, float) and dt not in (DTYPE_FLOAT32, DTYPE_FLOAT64):
-                dt = DTYPE_FLOAT32
-            a = Tensor._as_operand(other, dt)
-            b = self if self.dtype == dt else self.cast(dt)
-        else:
+        """``other <op> self``, promoted like ``_binary``."""
+        dt = self._promoted_dtype(other)
+        if dt is None:
             return NotImplemented
+        a = Tensor._cast_operand(other, dt)
+        b = Tensor._cast_operand(self, dt)
         return Tensor(lib_fn(a._tensor, b._tensor))
 
     def __matmul__(self, other):
@@ -575,10 +562,7 @@ class Tensor:
         return Tensor(lib.uop_shrink(self._tensor, starts, ends, nd))
 
     def index_select(self, indices, dim: int = 0) -> "Tensor":
-        """Slices along ``dim`` at the given indices (torch.index_select).
-
-        ``dim`` defaults to 0 for backward compatibility with callers that pass
-        only a list of row indices."""
+        """Slices along ``dim`` at the given indices (torch.index_select)."""
         idx = indices if isinstance(indices, Tensor) else Tensor([float(i) for i in indices])
         return Tensor(lib.tensor_index_select(self._tensor, int(dim), idx._tensor))
 
@@ -603,19 +587,20 @@ class Tensor:
         """Transpose of the first two dims (torch.Tensor.T for 2-D tensors)."""
         return self.transpose(0, 1)
 
-    def repeat(self, *repeats) -> "Tensor":
-        """Tile the tensor `repeats[d]` times along each dim (torch.Tensor.repeat / np.tile)."""
+    def _tiled(self, lib_fn, repeats) -> "Tensor":
+        """Apply a tiling op; ``repeats`` is the varargs tuple or a 1-tuple of a sequence."""
         if len(repeats) == 1 and isinstance(repeats[0], (list, tuple)):
             repeats = tuple(repeats[0])
         arr = ffi.new("int[]", [int(r) for r in repeats])
-        return Tensor(lib.cml_repeat(self._tensor, arr, len(repeats)))
+        return Tensor(lib_fn(self._tensor, arr, len(repeats)))
+
+    def repeat(self, *repeats) -> "Tensor":
+        """Tile the tensor `repeats[d]` times along each dim (torch.Tensor.repeat / np.tile)."""
+        return self._tiled(lib.cml_repeat, repeats)
 
     def tile(self, *repeats) -> "Tensor":
         """Alias of repeat: tile along each dim."""
-        if len(repeats) == 1 and isinstance(repeats[0], (list, tuple)):
-            repeats = tuple(repeats[0])
-        arr = ffi.new("int[]", [int(r) for r in repeats])
-        return Tensor(lib.uop_tile(self._tensor, arr, len(repeats)))
+        return self._tiled(lib.uop_tile, repeats)
 
     def tril(self, diagonal: int = 0) -> "Tensor":
         """Lower-triangular part, zeroing everything above the k-th diagonal."""
@@ -1169,10 +1154,7 @@ class Tensor:
         return self._cmp_mask(other, lib.tensor_ge)
 
     def eq(self, other) -> "Tensor":
-        """Elementwise ``self == other`` as a 0/1 mask (torch.eq).
-
-        Named method, distinct from ``__eq__`` which is object identity so the
-        Tensor stays hashable."""
+        """Elementwise ``self == other`` as a 0/1 mask (torch.eq); ``==`` itself is identity."""
         return self._cmp_mask(other, lib.tensor_eq)
 
     def ne(self, other) -> "Tensor":
@@ -1445,11 +1427,7 @@ class Tensor:
         return self.relu() + (-self).relu()
 
     def __eq__(self, other) -> bool:
-        """Identity equality: True only if both wrap the same C tensor handle.
-
-        This is object identity (so Tensors stay hashable and usable as dict
-        keys), not an elementwise ``==``; use a comparison op for that.
-        """
+        """True only if both wrap the same C tensor handle; use ``eq`` for elementwise equality."""
         if isinstance(other, Tensor):
             return self._tensor == other._tensor
         return False
@@ -1544,10 +1522,9 @@ class Tensor:
         return Tensor(lib.uop_slice(self._tensor, params))
 
     def _gather_indices(self, indices, dim: int) -> "Tensor":
-        """Gather along ``dim`` with an integer index array (lazy gather).
-        uop_gather follows dim-0 shape semantics (index.shape + trailing
-        dims), so for inner dims we bubble ``dim`` to the front with adjacent
-        transposes (order-preserving), gather, and bubble it back."""
+        """Lazily gather along ``dim`` with an integer index array.
+
+        uop_gather puts the index dims first, so ``dim`` is moved to the front and back."""
         idx = Tensor.from_numpy(
             np.asarray(indices, dtype=np.float32).reshape(-1))
         if dim == 0:
@@ -1560,6 +1537,32 @@ class Tensor:
             g = g.transpose(ax - 1, ax)
         return g
 
+    def _row_index(self, idx: int) -> int:
+        """Non-negative index into dim 0; raises IndexError when out of range."""
+        shape = self.shape
+        if not shape:
+            raise IndexError("0-d tensor cannot be indexed")
+        if idx < 0:
+            idx = shape[0] + idx
+        if idx < 0 or idx >= shape[0]:
+            raise IndexError(f"index {idx} out of range for dimension 0 with size {shape[0]}")
+        return idx
+
+    def _flat_index(self, idx: tuple) -> int:
+        """Row-major offset of a full index tuple; raises IndexError when out of range."""
+        flat_idx = 0
+        stride = 1
+        for i, size in reversed(list(enumerate(self.shape))):
+            dim_idx = idx[i]
+            if dim_idx < 0:
+                dim_idx = size + dim_idx
+            if dim_idx < 0 or dim_idx >= size:
+                raise IndexError(
+                    f"index {idx[i]} out of range for dimension {i} with size {size}")
+            flat_idx += dim_idx * stride
+            stride *= size
+        return flat_idx
+
     def __getitem__(self, idx):
         """Index/slice the tensor (``t[...]``), numpy/torch-style.
 
@@ -1569,14 +1572,7 @@ class Tensor:
         """
         if isinstance(idx, int):
             shape = self.shape
-            if not shape:
-                raise IndexError("0-d tensor cannot be indexed")
-            if idx < 0:
-                idx = shape[0] + idx
-            if idx < 0 or idx >= shape[0]:
-                raise IndexError(
-                    f"index {idx} out of range for dimension 0 with size {shape[0]}"
-                )
+            idx = self._row_index(idx)
             if len(shape) == 1:
                 return lib.tensor_get_float(self._tensor, idx)
             return self._shrink_dim(0, idx, idx + 1).squeeze(0)
@@ -1584,20 +1580,7 @@ class Tensor:
             shape = self.shape
             if (len(idx) == len(shape)
                     and all(isinstance(i, int) and not isinstance(i, bool) for i in idx)):
-                flat_idx = 0
-                stride = 1
-                for i in range(len(shape) - 1, -1, -1):
-                    dim_idx = idx[i]
-                    if dim_idx < 0:
-                        dim_idx = shape[i] + dim_idx
-                    if dim_idx < 0 or dim_idx >= shape[i]:
-                        raise IndexError(
-                            f"index {idx[i]} out of range for dimension {i} "
-                            f"with size {shape[i]}"
-                        )
-                    flat_idx += dim_idx * stride
-                    stride *= shape[i]
-                return lib.tensor_get_float(self._tensor, flat_idx)
+                return lib.tensor_get_float(self._tensor, self._flat_index(idx))
 
         items = idx if isinstance(idx, tuple) else (idx,)
         nd = self.ndim
@@ -1694,14 +1677,7 @@ class Tensor:
         a full index tuple; a row index can take a scalar or a matching tensor."""
         if isinstance(idx, int):
             shape = self.shape
-            if not shape:
-                raise IndexError("0-d tensor cannot be indexed")
-            if idx < 0:
-                idx = shape[0] + idx
-            if idx < 0 or idx >= shape[0]:
-                raise IndexError(
-                    f"index {idx} out of range for dimension 0 with size {shape[0]}"
-                )
+            idx = self._row_index(idx)
             if len(shape) == 1:
                 lib.tensor_set_float(self._tensor, idx, float(value))
             else:
@@ -1723,19 +1699,7 @@ class Tensor:
             shape = self.shape
             if len(idx) != len(shape):
                 raise IndexError(f"too many indices for tensor of dimension {len(shape)}")
-            flat_idx = 0
-            stride = 1
-            for i in range(len(shape) - 1, -1, -1):
-                dim_idx = idx[i]
-                if dim_idx < 0:
-                    dim_idx = shape[i] + dim_idx
-                if dim_idx < 0 or dim_idx >= shape[i]:
-                    raise IndexError(
-                        f"index {idx[i]} out of range for dimension {i} with size {shape[i]}"
-                    )
-                flat_idx += dim_idx * stride
-                stride *= shape[i]
-            lib.tensor_set_float(self._tensor, flat_idx, float(value))
+            lib.tensor_set_float(self._tensor, self._flat_index(idx), float(value))
         else:
             raise TypeError(f"indices must be integers or tuples, not {type(idx).__name__}")
 

@@ -188,14 +188,7 @@ def _build_vgg(cfg, num_classes, pretrained, name, dtype, device):
 
 
 def _try_load_pretrained(model, name):
-    """Load cached pretrained weights into `model`.
-
-    Weights live at ``$CML_WEIGHTS_DIR/<name>.safetensors`` (default
-    ``~/.cml/weights``) and are loaded through the real safetensors loader, which
-    matches parameters by their dotted module names and checks shapes. The old
-    path looked for a ``.bin`` and called a ``model_load`` C entry point that does
-    not exist, so `pretrained=True` silently loaded nothing.
-    """
+    """Load ``$CML_WEIGHTS_DIR/<name>.safetensors`` (default ``~/.cml/weights``) into `model`."""
     import os
     from . import safetensors as _st
 

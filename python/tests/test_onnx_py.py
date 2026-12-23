@@ -1,9 +1,4 @@
-"""Tests for ONNX export (python/cml/onnx.py).
-
-The C suite (tests/test_onnx_export.c) validates numeric round-trips through
-the independent importer; here we pin the Python API surface and the
-fail-loud contract.
-"""
+"""Python API surface and error contract of ONNX export (cml.onnx)."""
 
 import os
 

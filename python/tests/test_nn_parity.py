@@ -1,9 +1,6 @@
 """NN-layer and shape-op forward+backward parity against PyTorch.
 
-Layers (LayerNorm, GroupNorm, Conv2d, Embedding) are the highest-value coverage:
-they compose the reductions/broadcasts/matmuls that transformers and CNNs rely
-on, and mismatches there break whole architectures. C-ML owns the weight init;
-torch mirrors it, then we compare forward and gradients.
+C-ML owns the weight init; torch mirrors it, then we compare forward and gradients.
 
 Run:  cd python && PYTHONPATH=. python -m pytest tests/test_nn_parity.py -q
 """

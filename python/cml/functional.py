@@ -175,12 +175,9 @@ class EarlyStopping:
 
 
 class LearningRateScheduler:
-    """Step and exponential decay, driven from Python.
+    """Step and exponential decay for optimizers driven from Python.
 
-    ``cml.optim`` wraps the C ``LRScheduler`` and covers far more policies
-    (StepLR, ExponentialLR, CosineAnnealingLR, ReduceOnPlateau, OneCycleLR,
-    MultiStepLR, PolynomialLR, WarmupLR); prefer those. This stays for the two
-    simple cases and for optimizers driven entirely from Python.
+    ``cml.optim`` wraps the C ``LRScheduler`` and covers more policies; prefer those.
     """
 
     _SCHEDULES = ("step", "exponential")

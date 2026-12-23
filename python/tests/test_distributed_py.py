@@ -1,11 +1,5 @@
 """The Python distributed wrappers must drive the C engine, not reimplement it.
 
-DistributedDataParallel and PipelineParallel used to be Python-only shims: DDP
-never called ``cml_ddp_create`` (so no rank-0 broadcast, no bucketing, and
-neither ``find_unused_parameters`` nor ``gradient_as_bucket_view`` was reachable)
-and PipelineParallel just chained the modules, ignoring ``num_micro_batches``
-entirely. These tests pin the wrappers to the real handles.
-
 Run with:  cd python && python3 -m pytest tests/test_distributed_py.py -q
 """
 

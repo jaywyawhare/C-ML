@@ -1,29 +1,16 @@
 """Activation checkpointing (gradient rematerialization).
 
-C-ML keeps every intermediate tensor of a graph alive until
-``cml.reset_graph()``, so very deep graphs cost activation memory linear in
-depth even though only leaf gradients are needed. ``checkpoint`` implements
-the classic trade: run a segment *without* recording a graph (constant
-memory), then recompute it *with* gradients when its loss is known.
+``checkpoint`` runs a segment without recording a graph, so its activations are not
+kept. Python cannot hook the C backward pass, so recompute the segment yourself once
+its loss is known:
 
-Because the engine's autograd is C-side, Python cannot inject a recompute
-hook into an existing backward pass. The supported pattern is therefore
-segment-level, mirroring what people do manually in torch:
-
-    # long chain split into K segments -- only one segment's activations
-    # are alive at a time
     h = x
     for seg in segments:
         h = cml.checkpoint(seg, h)          # constant-memory forward
 
-    # ... later, once you have a target/loss:
-    h2 = seg(h_in)                          # recompute WITH grad
+    h2 = seg(h_in)                          # recompute with grad
     loss = crit(h2, target)
     loss.backward()
-
-``checkpoint`` is exactly the no-grad half of that pattern; it also verifies
-at runtime that the segment is deterministic enough to recompute (same
-values on the second pass) unless randomness is explicitly allowed.
 """
 
 from __future__ import annotations

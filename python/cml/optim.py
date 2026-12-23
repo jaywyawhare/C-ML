@@ -14,11 +14,7 @@ def _as_module(model):
 
 
 def _collect_parameters(model):
-    """Collect parameters from a Module, returning (Parameter**, num_params).
-
-    Uses module_collect_parameters(Module*, Parameter***, int*, bool recursive).
-    The caller receives a pointer to the Parameter* array and the count.
-    """
+    """Return a Module's parameters as (Parameter**, num_params), recursing into children."""
     params_out = ffi.new("Parameter***")
     num_params_out = ffi.new("int*")
     ret = lib.module_collect_parameters(_as_module(model), params_out, num_params_out, True)

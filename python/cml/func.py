@@ -24,6 +24,13 @@ def _wrap(ptr):
     return Tensor(ptr) if ptr != ffi.NULL else None
 
 
+def _checked(ptr, name):
+    """``ptr``, or RuntimeError if the C function ``name`` returned NULL."""
+    if ptr == ffi.NULL:
+        raise RuntimeError(f"{name} returned NULL")
+    return ptr
+
+
 def _transform_callback(func: Callable[..., Tensor], held: list):
     """Bridge a Python ``func(*tensors) -> Tensor`` to a C ``CMLTransformFn``."""
 
@@ -107,9 +114,7 @@ def jvp(func: Callable[[Tensor], Tensor], primals, tangents):
     v = tangents[0] if isinstance(tangents, (tuple, list)) else tangents
     held: list = []
     cb = _forward_callback(func, held)
-    out = lib.cml_jvp(cb, ffi.NULL, x._tensor, v._tensor)
-    if out == ffi.NULL:
-        raise RuntimeError("cml_jvp returned NULL")
+    out = _checked(lib.cml_jvp(cb, ffi.NULL, x._tensor, v._tensor), "cml_jvp")
     return func(x), _wrap(out)
 
 
@@ -121,10 +126,7 @@ def jacrev(func: Callable[..., Tensor], argnums: int = 0):
         held: list = []
         cb = _transform_callback(func, held)
         inarr = _in_array(args)
-        j = lib.cml_jacrev(cb, ffi.NULL, inarr, len(args), argnums)
-        if j == ffi.NULL:
-            raise RuntimeError("cml_jacrev returned NULL")
-        return _wrap(j)
+        return Tensor(_checked(lib.cml_jacrev(cb, ffi.NULL, inarr, len(args), argnums), "cml_jacrev"))
 
     return wrapped
 
@@ -138,10 +140,7 @@ def jacfwd(func: Callable[[Tensor], Tensor], argnums: int = 0):
             raise ValueError("cml.func.jacfwd supports a single input (argnums=0)")
         held: list = []
         cb = _forward_callback(func, held)
-        j = lib.cml_jacfwd(cb, ffi.NULL, args[0]._tensor)
-        if j == ffi.NULL:
-            raise RuntimeError("cml_jacfwd returned NULL")
-        return _wrap(j)
+        return Tensor(_checked(lib.cml_jacfwd(cb, ffi.NULL, args[0]._tensor), "cml_jacfwd"))
 
     return wrapped
 
@@ -154,10 +153,7 @@ def hessian(func: Callable[..., Tensor], argnums: int = 0):
         held: list = []
         cb = _transform_callback(func, held)
         inarr = _in_array(args)
-        h = lib.cml_hessian(cb, ffi.NULL, inarr, len(args), argnums)
-        if h == ffi.NULL:
-            raise RuntimeError("cml_hessian returned NULL")
-        return _wrap(h)
+        return Tensor(_checked(lib.cml_hessian(cb, ffi.NULL, inarr, len(args), argnums), "cml_hessian"))
 
     return wrapped
 
@@ -182,10 +178,7 @@ def vmap(
         else:
             axes = [(-1 if d is None else d) for d in in_dims]
         axarr = ffi.new("int[]", axes)
-        r = lib.cml_vmap(cb, ffi.NULL, inarr, len(args), axarr, out_dims)
-        if r == ffi.NULL:
-            raise RuntimeError("cml_vmap returned NULL")
-        return _wrap(r)
+        return Tensor(_checked(lib.cml_vmap(cb, ffi.NULL, inarr, len(args), axarr, out_dims), "cml_vmap"))
 
     return wrapped
 
@@ -206,9 +199,7 @@ def functional_call(
         for name, tensor in parameters.items():
             if lib.nn_state_dict_set(sd, name.encode(), tensor._tensor) != 0:
                 raise RuntimeError(f"nn_state_dict_set failed for '{name}'")
-        out = lib.cml_functional_call(module._as_module(), sd, inp._tensor)
-        if out == ffi.NULL:
-            raise RuntimeError("cml_functional_call returned NULL")
+        out = _checked(lib.cml_functional_call(module._as_module(), sd, inp._tensor), "cml_functional_call")
         return _wrap(out)
     finally:
         lib.nn_state_dict_free(sd)
