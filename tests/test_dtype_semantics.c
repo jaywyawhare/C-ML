@@ -131,6 +131,124 @@ static int test_empty_operands(void) {
            tensor_dense(cut) != NULL && tensor_ensure_executed(softmax) == 0;
 }
 
+/**
+ * Loss of one fused neural-network op over a [2, 8] input.
+ * @param which (int)
+ * @param x (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* fused_op_loss(int which, Tensor* x) {
+    int dim        = 1;
+    ReduceParams r = {&dim, 1, true};
+    Tensor* half   = uop_shrink(x, (int[]){0, 0}, (int[]){2, 4}, 2);
+    Tensor* pair   = uop_shrink(x, (int[]){0, 4}, (int[]){2, 6}, 2);
+    Tensor* six    = uop_shrink(x, (int[]){0, 1}, (int[]){2, 7}, 2);
+    Tensor* row    = uop_shrink(x, (int[]){0, 0}, (int[]){1, 8}, 2);
+    Tensor* heads  = uop_reshape_to(x, (int[]){1, 2, 2, 4}, 4);
+    Tensor* mask   = typed(DTYPE_BOOL, (double[]){0, 1, 0, 0}, 2, 2);
+    Tensor* out    = NULL;
+    switch (which) {
+    case 0:
+        out = uop_softmax_lastdim(x);
+        break;
+    case 1:
+        out = uop_log_softmax_lastdim(x);
+        break;
+    case 2:
+        out = uop_layernorm(x, row, uop_neg(row), 1e-3f);
+        break;
+    case 3:
+        out = uop_rmsnorm(x, row, 1e-3f);
+        break;
+    case 4:
+        out = uop_sdpa(heads, uop_neg(heads), heads, mask, NULL, 0.5f);
+        break;
+    case 5:
+        out = uop_gru_cell(six, uop_neg(six), pair);
+        break;
+    case 6:
+        out = uop_lstm_cell(x, pair);
+        break;
+    case 7:
+        out = uop_rnn_cell(half, uop_square(half));
+        break;
+    case 8:
+        out = uop_mean(x, &r);
+        break;
+    case 9:
+        out = uop_var(x, &r);
+        break;
+    case 10:
+        out = uop_std(x, &r);
+        break;
+    default:
+        out = uop_sdpa(heads, heads, heads, NULL, uop_shrink(x, (int[]){0, 0}, (int[]){2, 2}, 2),
+                       0.5f);
+        break;
+    }
+    return out ? uop_sum(uop_square(uop_add(out, uop_tanh(out))), &(ReduceParams){0}) : NULL;
+}
+
+/**
+ * Evaluate fused_op_loss on given values.
+ * @param which (int)
+ * @param dtype (DType)
+ * @param values (const double*) 16 values
+ * @param grads (double*) receives the 16 input gradients unless NULL
+ * @return (double) the loss, NaN on failure
+ */
+static double fused_op_value(int which, DType dtype, const double* values, double* grads) {
+    Tensor* x        = typed(dtype, values, 2, 8);
+    x->requires_grad = grads != NULL;
+    Tensor* loss     = fused_op_loss(which, x);
+    double value     = NAN;
+    if (loss && grads) {
+        tensor_pin(loss);
+        cml_backward(loss, NULL, false, false);
+        for (int i = 0; i < 16; i++)
+            grads[i] = x->grad && tensor_ensure_executed(x->grad) == 0
+                           ? cml_load_f64(x->grad->data, (size_t)i, x->grad->dtype)
+                           : NAN;
+    }
+    if (loss && tensor_ensure_executed(loss) == 0 && loss->dtype == dtype)
+        value = cml_load_f64(loss->data, 0, dtype);
+    cml_reset_ir_context();
+    tensor_free(x);
+    return value;
+}
+
+/** @brief Neural-network ops agree across float widths and keep float64 precision throughout. */
+static int test_float64_nn_ops(void) {
+    double values[16], wide[16], narrow[16];
+    int bad = 0;
+    for (int i = 0; i < 16; i++)
+        values[i] = 0.13 * ((i * 7) % 16) - 0.9;
+    for (int which = 0; which < 12; which++) {
+        double loss64 = fused_op_value(which, DTYPE_FLOAT64, values, wide);
+        double loss32 = fused_op_value(which, DTYPE_FLOAT32, values, narrow);
+        bool ok       = fabs(loss64 - loss32) < 1e-4 * (1.0 + fabs(loss64));
+        for (int i = 0; i < 16 && ok; i++) {
+            double kept = values[i], h = 1e-5;
+            values[i]   = kept + h;
+            double up   = fused_op_value(which, DTYPE_FLOAT64, values, NULL);
+            values[i]   = kept - h;
+            double down = fused_op_value(which, DTYPE_FLOAT64, values, NULL);
+            values[i]   = kept;
+            ok          = fabs((up - down) / (2.0 * h) - wide[i]) < 1e-5 * (1.0 + fabs(wide[i])) &&
+                 fabs(wide[i] - narrow[i]) < 1e-3 * (1.0 + fabs(wide[i]));
+        }
+        if (!ok) {
+            printf("\n  op %d: float64 loss %.9g, float32 loss %.9g\n", which, loss64, loss32);
+            bad++;
+        }
+    }
+    double flat[16] = {0};
+    fused_op_value(10, DTYPE_FLOAT32, flat, narrow);
+    for (int i = 0; i < 16; i++)
+        bad += narrow[i] != 0.0;
+    return bad == 0;
+}
+
 int main(void) {
     cml_init();
     printf("=== Dtype semantics ===\n");
@@ -140,6 +258,7 @@ int main(void) {
     TEST(index_dtype);
     TEST(typed_kernels);
     TEST(empty_operands);
+    TEST(float64_nn_ops);
     cml_cleanup();
     return TEST_SUMMARY();
 }

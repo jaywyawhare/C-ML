@@ -1122,6 +1122,17 @@ Tensor* uop_linear(Tensor* input, Tensor* weight, Tensor* bias) {
 }
 
 /**
+ * Columns [part * width, (part + 1) * width) of a 2-D tensor.
+ * @param x (Tensor*)
+ * @param part (int)
+ * @param width (int)
+ * @return (Tensor*)
+ */
+static Tensor* gate_columns(Tensor* x, int part, int width) {
+    return uop_shrink(x, (int[]){0, part * width}, (int[]){x->shape[0], (part + 1) * width}, 2);
+}
+
+/**
  * Fused GRU cell gate math: inputs ih/hh [B,3H], hidden [B,H] -> h_new [B,H].
  * @param ih (Tensor*)
  * @param hh (Tensor*)
@@ -1144,6 +1155,14 @@ Tensor* uop_gru_cell(Tensor* ih, Tensor* hh, Tensor* hidden) {
         error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
                          __func__);
         return NULL;
+    }
+
+    if (hidden->dtype == DTYPE_FLOAT64 || ih->dtype == DTYPE_FLOAT64) {
+        Tensor* reset  = uop_sigmoid(uop_add(gate_columns(ih, 0, H), gate_columns(hh, 0, H)));
+        Tensor* update = uop_sigmoid(uop_add(gate_columns(ih, 1, H), gate_columns(hh, 1, H)));
+        Tensor* fresh =
+            uop_tanh(uop_add(gate_columns(ih, 2, H), uop_mul(reset, gate_columns(hh, 2, H))));
+        return uop_add(fresh, uop_mul(update, uop_sub(hidden, fresh)));
     }
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
@@ -1229,6 +1248,15 @@ Tensor* uop_lstm_cell(Tensor* gates, Tensor* c_prev) {
         return NULL;
     }
 
+    if (gates->dtype == DTYPE_FLOAT64 || c_prev->dtype == DTYPE_FLOAT64) {
+        Tensor* input =
+            uop_mul(uop_sigmoid(gate_columns(gates, 0, H)), uop_tanh(gate_columns(gates, 2, H)));
+        Tensor* keep   = uop_mul(uop_sigmoid(gate_columns(gates, 1, H)), c_prev);
+        Tensor* cell   = uop_add(keep, input);
+        Tensor* hidden = uop_mul(uop_sigmoid(gate_columns(gates, 3, H)), uop_tanh(cell));
+        return hidden && cell ? uop_cat((Tensor*[]){hidden, cell}, 2, 1) : NULL;
+    }
+
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
         return NULL;
@@ -1308,6 +1336,8 @@ Tensor* uop_rnn_cell(Tensor* ih, Tensor* hh) {
                          __func__);
         return NULL;
     }
+    if (ih->dtype == DTYPE_FLOAT64 || hh->dtype == DTYPE_FLOAT64)
+        return uop_tanh(uop_add(ih, hh));
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
         return NULL;
@@ -1358,7 +1388,32 @@ Tensor* uop_rnn_cell_bwd(Tensor* grad_h, Tensor* h_new) {
 }
 
 /**
- * Fused LayerNorm over the last dim; gamma/beta both NULL = no affine.
+ * x / sqrt(mean(x^2) + eps) over the last dim, from primitive uops.
+ * @param x (Tensor*)
+ * @param eps (float)
+ * @return (Tensor*)
+ */
+static Tensor* over_root_mean_square(Tensor* x, float eps) {
+    Tensor* mean = uop_mean_dim(uop_square(x), x->ndim - 1, true);
+    return mean ? uop_div(x, uop_sqrt(uop_add(mean, uop_fill(mean->shape, mean->ndim, eps))))
+                : NULL;
+}
+
+/**
+ * View a normalization weight as the [D] vector the fused kernels read.
+ * @param weight (Tensor*)
+ * @param x (const Tensor*) tensor normalized over its last dim D
+ * @return (Tensor*) NULL unless weight holds D elements
+ */
+static Tensor* norm_weight(Tensor* weight, const Tensor* x) {
+    int width = x->ndim > 0 ? x->shape[x->ndim - 1] : 0;
+    if (width <= 0 || weight->numel != (size_t)width)
+        CML_ERR_NULL("normalization weight must hold one value per element of the last dim");
+    return weight->ndim == 1 ? weight : uop_reshape_to(weight, &width, 1);
+}
+
+/**
+ * Fused LayerNorm over the last dim; gamma and beta may each be NULL.
  * @param x (Tensor*)
  * @param gamma (Tensor*)
  * @param beta (Tensor*)
@@ -1368,6 +1423,17 @@ Tensor* uop_rnn_cell_bwd(Tensor* grad_h, Tensor* h_new) {
 Tensor* uop_layernorm(Tensor* x, Tensor* gamma, Tensor* beta, float eps) {
     if (!x) {
         CML_ERR_NULL("NULL tensor input to uop_layernorm");
+    }
+    if ((gamma && !(gamma = norm_weight(gamma, x))) || (beta && !(beta = norm_weight(beta, x))))
+        return NULL;
+    if (!gamma != !beta) {
+        Tensor* y = uop_layernorm(x, NULL, NULL, eps);
+        return gamma ? uop_mul(y, gamma) : uop_add(y, beta);
+    }
+    if (x->dtype == DTYPE_FLOAT64 && x->ndim > 0) {
+        Tensor* d = uop_sub(x, uop_mean_dim(x, x->ndim - 1, true));
+        Tensor* y = d ? over_root_mean_square(d, eps) : NULL;
+        return gamma && beta ? uop_add(uop_mul(y, gamma), beta) : y;
     }
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -1450,6 +1516,10 @@ Tensor* uop_rmsnorm(Tensor* x, Tensor* weight, float eps) {
     if (!x || !weight) {
         CML_ERR_NULL("NULL tensor input to uop_rmsnorm");
     }
+    if (!(weight = norm_weight(weight, x)))
+        return NULL;
+    if (x->dtype == DTYPE_FLOAT64 && x->ndim > 0)
+        return uop_mul(over_root_mean_square(x, eps), weight);
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
         return NULL;
@@ -2066,6 +2136,11 @@ Tensor* uop_softmax_lastdim(Tensor* x) {
     if (!x) {
         CML_ERR_NULL("NULL tensor input to uop_softmax_lastdim");
     }
+    if (x->dtype == DTYPE_FLOAT64 && x->ndim > 0) {
+        Tensor* top = uop_max_reduce_dim(x, x->ndim - 1, true);
+        Tensor* e   = top ? uop_exp(uop_sub(x, top)) : NULL;
+        return e ? uop_div(e, uop_sum_dim(e, x->ndim - 1, true)) : NULL;
+    }
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
         return NULL;
@@ -2124,6 +2199,10 @@ Tensor* uop_softmax_bwd(Tensor* grad_y, Tensor* y) {
 Tensor* uop_log_softmax_lastdim(Tensor* x) {
     if (!x) {
         CML_ERR_NULL("NULL tensor input to uop_log_softmax_lastdim");
+    }
+    if (x->dtype == DTYPE_FLOAT64 && x->ndim > 0) {
+        int last = x->ndim - 1;
+        return uop_sub(x, uop_logsumexp(x, &(ReduceParams){&last, 1, true}));
     }
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)
@@ -4391,6 +4470,17 @@ Tensor* uop_sdpa(Tensor* q, Tensor* k, Tensor* v, Tensor* mask, Tensor* bias, fl
         error_stack_push(CM_INVALID_ARGUMENT, error_stack_get_last_message(), __FILE__, __LINE__,
                          __func__);
         return NULL;
+    }
+    if (q->dtype == DTYPE_FLOAT64 || (bias && bias->requires_grad)) {
+        PermuteParams swap = {(int[]){0, 1, 3, 2}, 4};
+        Tensor* score      = uop_matmul(q, uop_permute(k, &swap));
+        score = score ? uop_mul(score, uop_fill(score->shape, score->ndim, scale)) : NULL;
+        if (score && bias)
+            score = uop_add(score, bias);
+        if (score && mask)
+            score =
+                uop_where(&(WhereParams){mask, uop_fill(score->shape, score->ndim, -1e9f), score});
+        return score ? uop_matmul(uop_softmax_lastdim(score), v) : NULL;
     }
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir)

@@ -3070,6 +3070,15 @@ static bool lower_guard_f32_nonempty(const struct IRNode* node) {
 }
 
 /**
+ * @brief STD keeps its own gradient rule: sqrt(var) would give NaN where the spread is 0.
+ * @param node const struct IRNode*
+ * @return bool
+ */
+static bool lower_guard_std(const struct IRNode* node) {
+    return lower_guard_f32_nonempty(node) && lower_guard_no_grad(node);
+}
+
+/**
  * @brief Allow a rule only on float nodes that need no gradient.
  * @param node const struct IRNode*
  * @return bool
@@ -3152,7 +3161,7 @@ static void lower_pm_build_once(void) {
     g_lower_rules[g_lower_by_op[UOP_AVGPOOL2D]].guard  = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_MEAN]].guard       = lower_guard_f32_class;
     g_lower_rules[g_lower_by_op[UOP_VAR]].guard        = lower_guard_f32_nonempty;
-    g_lower_rules[g_lower_by_op[UOP_STD]].guard        = lower_guard_f32_nonempty;
+    g_lower_rules[g_lower_by_op[UOP_STD]].guard        = lower_guard_std;
     g_lower_rules[g_lower_by_op[UOP_IDIV]].guard       = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_MOD]].guard        = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_MIN_REDUCE]].guard = lower_guard_float;
