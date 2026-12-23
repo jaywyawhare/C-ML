@@ -28,6 +28,55 @@ static int32_t quantize_clamped(float v, float scale, int32_t zero_point, int32_
 }
 
 /**
+ * Smallest and largest element of a tensor; FLT_MAX and -FLT_MAX when it is empty.
+ * @param tensor (Tensor*)
+ * @param min_val (float*)
+ * @param max_val (float*)
+ * @return (void)
+ */
+static void value_range(Tensor* tensor, float* min_val, float* max_val) {
+    float lo = FLT_MAX, hi = -FLT_MAX;
+    for (size_t i = 0; i < tensor->numel; i++) {
+        float v = tensor_get_float(tensor, i);
+        if (v < lo)
+            lo = v;
+        if (v > hi)
+            hi = v;
+    }
+    *min_val = lo;
+    *max_val = hi;
+}
+
+/**
+ * Largest magnitude among elements [start, end).
+ * @param tensor (Tensor*)
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (float)
+ */
+static float range_absmax(Tensor* tensor, size_t start, size_t end) {
+    float absmax = 0.0f;
+    for (size_t i = start; i < end; i++) {
+        float av = fabsf(tensor_get_float(tensor, i));
+        if (av > absmax)
+            absmax = av;
+    }
+    return absmax;
+}
+
+/**
+ * Uninitialized tensor with the shape and device of like but its own dtype.
+ * @param like (Tensor*)
+ * @param dtype (DType)
+ * @return (Tensor*)
+ */
+static Tensor* empty_like(Tensor* like, DType dtype) {
+    TensorConfig config = {
+        .dtype = dtype, .device = like->device, .has_dtype = true, .has_device = true};
+    return tensor_empty(like->shape, like->ndim, &config);
+}
+
+/**
  * Compute int8 scale and zero point from a tensor's range; symmetric gives zero point 0.
  * @param tensor (Tensor*)
  * @param symmetric (bool)
@@ -43,16 +92,8 @@ QuantParams cml_quantize_compute_params(Tensor* tensor, bool symmetric) {
     if (!tensor->data)
         return params;
 
-    float min_val = FLT_MAX;
-    float max_val = -FLT_MAX;
-
-    for (size_t i = 0; i < tensor->numel; i++) {
-        float v = tensor_get_float(tensor, i);
-        if (v < min_val)
-            min_val = v;
-        if (v > max_val)
-            max_val = v;
-    }
+    float min_val, max_val;
+    value_range(tensor, &min_val, &max_val);
 
     if (tensor->numel == 0)
         return params;
@@ -105,14 +146,7 @@ Tensor* cml_quantize_int8(Tensor* tensor, const QuantParams* params, QuantParams
     if (out_params)
         *out_params = qp;
 
-    int* shape = tensor_shape_copy(tensor->shape, tensor->ndim);
-    if (!shape)
-        return NULL;
-
-    TensorConfig config = {
-        .dtype = DTYPE_INT8, .device = tensor->device, .has_dtype = true, .has_device = true};
-    Tensor* quantized = tensor_empty(shape, tensor->ndim, &config);
-    cml_free(shape);
+    Tensor* quantized = empty_like(tensor, DTYPE_INT8);
     if (!quantized)
         return NULL;
 
@@ -142,14 +176,7 @@ Tensor* cml_dequantize_int8(Tensor* tensor, const QuantParams* params) {
         return NULL;
     }
 
-    int* shape = tensor_shape_copy(tensor->shape, tensor->ndim);
-    if (!shape)
-        return NULL;
-
-    TensorConfig config = {
-        .dtype = DTYPE_FLOAT32, .device = tensor->device, .has_dtype = true, .has_device = true};
-    Tensor* dequantized = tensor_empty(shape, tensor->ndim, &config);
-    cml_free(shape);
+    Tensor* dequantized = empty_like(tensor, DTYPE_FLOAT32);
     if (!dequantized)
         return NULL;
 
@@ -181,14 +208,7 @@ Tensor* cml_quantize_weight_int8(Tensor* weight, bool symmetric) {
 
     QuantParams qp = cml_quantize_compute_params(weight, symmetric);
 
-    int* shape = tensor_shape_copy(weight->shape, weight->ndim);
-    if (!shape)
-        return NULL;
-
-    TensorConfig config = {
-        .dtype = DTYPE_INT8, .device = weight->device, .has_dtype = true, .has_device = true};
-    Tensor* q = tensor_empty(shape, weight->ndim, &config);
-    cml_free(shape);
+    Tensor* q = empty_like(weight, DTYPE_INT8);
     if (!q)
         return NULL;
     tensor_ensure_executed(q);
@@ -206,6 +226,26 @@ Tensor* cml_quantize_weight_int8(Tensor* weight, bool symmetric) {
     q->quant_scale      = qp.scale;
     q->quant_zero_point = qp.zero_point;
     return q;
+}
+
+/**
+ * Finish a quantized matmul row: y = scale * (y - zero_point * xsum).
+ * @param y (float*)
+ * @param n (int)
+ * @param scale (float)
+ * @param zero_point (int32_t)
+ * @param xsum (float)
+ * @return (void)
+ */
+static inline void rescale_row(float* y, int n, float scale, int32_t zero_point, float xsum) {
+    if (zero_point != 0) {
+        float zc = (float)zero_point * xsum;
+        for (int i = 0; i < n; i++)
+            y[i] = scale * (y[i] - zc);
+    } else {
+        for (int i = 0; i < n; i++)
+            y[i] *= scale;
+    }
 }
 
 /**
@@ -239,19 +279,32 @@ int cml_qmatmul_affine_int8(const float* x, const int8_t* w, float scale, int32_
                 yr[n] += xmk * (float)wr[n];
         }
 
-        if (zero_point != 0) {
-            float zc = (float)zero_point * xsum;
-            for (int n = 0; n < N; n++)
-                yr[n] = scale * (yr[n] - zc);
-        } else {
-            for (int n = 0; n < N; n++)
-                yr[n] *= scale;
-        }
+        rescale_row(yr, N, scale, zero_point, xsum);
     }
     return 0;
 }
 
-static int nf4_find_nearest(float normalized);
+/**
+ * Index of the NF4 table entry closest to a normalized value clamped to [-1, 1].
+ * @param normalized (float)
+ * @return (int)
+ */
+static int nf4_find_nearest(float normalized) {
+    if (normalized > 1.0f)
+        normalized = 1.0f;
+    if (normalized < -1.0f)
+        normalized = -1.0f;
+    int best_idx    = 0;
+    float best_dist = fabsf(normalized - CML_NF4_TABLE[0]);
+    for (int i = 1; i < 16; i++) {
+        float dist = fabsf(normalized - CML_NF4_TABLE[i]);
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_idx  = i;
+        }
+    }
+    return best_idx;
+}
 
 /**
  * Nibble order: high nibble = even flat index, low nibble = odd flat index.
@@ -277,6 +330,25 @@ static inline int nf4_unpack_index(const uint8_t* p, size_t idx) {
 }
 
 /**
+ * Fill scales with the largest magnitude of each block, at least 1e-10.
+ * @param tensor (Tensor*)
+ * @param block_size (int)
+ * @param scales (float*)
+ * @param num_blocks (int)
+ * @return (void)
+ */
+static void nf4_block_scales(Tensor* tensor, int block_size, float* scales, int num_blocks) {
+    for (int b = 0; b < num_blocks; b++) {
+        size_t start = (size_t)b * (size_t)block_size;
+        size_t end   = start + (size_t)block_size;
+        if (end > tensor->numel)
+            end = tensor->numel;
+        float absmax = range_absmax(tensor, start, end);
+        scales[b]    = (absmax < 1e-10f) ? 1e-10f : absmax;
+    }
+}
+
+/**
  * Quantize a weight to packed symmetric int4, kept in quant_data of a tensor of the same shape.
  * @param weight (Tensor*)
  * @return (Tensor*)
@@ -292,13 +364,7 @@ Tensor* cml_quantize_weight_int4(Tensor* weight) {
         return NULL;
     }
 
-    float absmax = 0.0f;
-    for (size_t i = 0; i < weight->numel; i++) {
-        float av = fabsf(tensor_get_float(weight, i));
-        if (av > absmax)
-            absmax = av;
-    }
-    float scale = absmax / 8.0f;
+    float scale = range_absmax(weight, 0, weight->numel) / 8.0f;
     if (scale < 1e-10f)
         scale = 1e-10f;
 
@@ -318,17 +384,7 @@ Tensor* cml_quantize_weight_int4(Tensor* weight) {
             packed[i >> 1] |= nib;
     }
 
-    int* shape = tensor_shape_copy(weight->shape, weight->ndim);
-    if (!shape) {
-        cml_free(packed);
-        return NULL;
-    }
-    Tensor* q = tensor_empty(shape, weight->ndim,
-                             &(TensorConfig){.dtype      = DTYPE_FLOAT32,
-                                             .device     = weight->device,
-                                             .has_dtype  = true,
-                                             .has_device = true});
-    cml_free(shape);
+    Tensor* q = empty_like(weight, DTYPE_FLOAT32);
     if (!q) {
         cml_free(packed);
         LOG_ERROR("cml_quantize_weight_int4: failed to allocate tensor");
@@ -376,45 +432,18 @@ Tensor* cml_quantize_weight_nf4(Tensor* weight, int block_size) {
     float* scales   = (float*)blob;
     uint8_t* packed = blob + (size_t)num_blocks * sizeof(float);
 
-    for (int b = 0; b < num_blocks; b++) {
-        size_t start = (size_t)b * (size_t)block_size;
-        size_t end   = start + (size_t)block_size;
-        if (end > numel)
-            end = numel;
-
-        float absmax = 0.0f;
-        for (size_t i = start; i < end; i++) {
-            float av = fabsf(tensor_get_float(weight, i));
-            if (av > absmax)
-                absmax = av;
-        }
-        scales[b] = (absmax < 1e-10f) ? 1e-10f : absmax;
-    }
+    nf4_block_scales(weight, block_size, scales, num_blocks);
 
     for (size_t i = 0; i < numel; i++) {
         float normalized = tensor_get_float(weight, i) / scales[i / (size_t)block_size];
-        if (normalized > 1.0f)
-            normalized = 1.0f;
-        if (normalized < -1.0f)
-            normalized = -1.0f;
-        uint8_t nib = (uint8_t)nf4_find_nearest(normalized);
+        uint8_t nib      = (uint8_t)nf4_find_nearest(normalized);
         if ((i & 1) == 0)
             packed[i >> 1] |= (uint8_t)(nib << 4);
         else
             packed[i >> 1] |= nib;
     }
 
-    int* shape = tensor_shape_copy(weight->shape, weight->ndim);
-    if (!shape) {
-        cml_free(blob);
-        return NULL;
-    }
-    Tensor* q = tensor_empty(shape, weight->ndim,
-                             &(TensorConfig){.dtype      = DTYPE_FLOAT32,
-                                             .device     = weight->device,
-                                             .has_dtype  = true,
-                                             .has_device = true});
-    cml_free(shape);
+    Tensor* q = empty_like(weight, DTYPE_FLOAT32);
     if (!q) {
         cml_free(blob);
         LOG_ERROR("cml_quantize_weight_nf4: failed to allocate tensor");
@@ -458,14 +487,7 @@ int cml_qmatmul_affine_int4(const float* x, const uint8_t* w_packed, float scale
                 yr[n] += xmk * (float)int4_unpack_signed(w_packed, base + (size_t)n);
         }
 
-        if (zero_point != 0) {
-            float zc = (float)zero_point * xsum;
-            for (int n = 0; n < N; n++)
-                yr[n] = scale * (yr[n] - zc);
-        } else {
-            for (int n = 0; n < N; n++)
-                yr[n] *= scale;
-        }
+        rescale_row(yr, N, scale, zero_point, xsum);
     }
     return 0;
 }
@@ -522,14 +544,8 @@ QuantParams cml_quantize_compute_params_uint8(Tensor* tensor) {
     if (!tensor->data)
         return qp;
 
-    float min_val = FLT_MAX, max_val = -FLT_MAX;
-    for (size_t i = 0; i < tensor->numel; i++) {
-        float v = tensor_get_float(tensor, i);
-        if (v < min_val)
-            min_val = v;
-        if (v > max_val)
-            max_val = v;
-    }
+    float min_val, max_val;
+    value_range(tensor, &min_val, &max_val);
 
     if (tensor->numel == 0)
         return qp;
@@ -577,14 +593,7 @@ Tensor* cml_quantize_uint8(Tensor* tensor, const QuantParams* params, QuantParam
     if (out_params)
         *out_params = qp;
 
-    int* shape = tensor_shape_copy(tensor->shape, tensor->ndim);
-    if (!shape)
-        return NULL;
-
-    TensorConfig config = {
-        .dtype = DTYPE_UINT8, .device = tensor->device, .has_dtype = true, .has_device = true};
-    Tensor* quantized = tensor_empty(shape, tensor->ndim, &config);
-    cml_free(shape);
+    Tensor* quantized = empty_like(tensor, DTYPE_UINT8);
     if (!quantized)
         return NULL;
 
@@ -614,14 +623,7 @@ Tensor* cml_dequantize_uint8(Tensor* tensor, const QuantParams* params) {
         return NULL;
     }
 
-    int* shape = tensor_shape_copy(tensor->shape, tensor->ndim);
-    if (!shape)
-        return NULL;
-
-    TensorConfig config = {
-        .dtype = DTYPE_FLOAT32, .device = tensor->device, .has_dtype = true, .has_device = true};
-    Tensor* dequantized = tensor_empty(shape, tensor->ndim, &config);
-    cml_free(shape);
+    Tensor* dequantized = empty_like(tensor, DTYPE_FLOAT32);
     if (!dequantized)
         return NULL;
 
@@ -637,24 +639,6 @@ Tensor* cml_dequantize_uint8(Tensor* tensor, const QuantParams* params) {
 const float CML_NF4_TABLE[16] = {-1.0f,    -0.6962f, -0.5251f, -0.3949f, -0.2844f, -0.1848f,
                                  -0.0911f, 0.0f,     0.0796f,  0.1609f,  0.2461f,  0.3379f,
                                  0.4407f,  0.5626f,  0.7230f,  1.0f};
-
-/**
- * Index of the NF4 table entry closest to a normalized value in [-1, 1].
- * @param normalized (float)
- * @return (int)
- */
-static int nf4_find_nearest(float normalized) {
-    int best_idx    = 0;
-    float best_dist = fabsf(normalized - CML_NF4_TABLE[0]);
-    for (int i = 1; i < 16; i++) {
-        float dist = fabsf(normalized - CML_NF4_TABLE[i]);
-        if (dist < best_dist) {
-            best_dist = dist;
-            best_idx  = i;
-        }
-    }
-    return best_idx;
-}
 
 /**
  * Quantize a tensor to packed NF4 codes with per-block absmax scales (caller frees scales).
@@ -701,20 +685,7 @@ Tensor* cml_quantize_nf4(Tensor* tensor, int block_size, float** out_scales, int
         return NULL;
     }
 
-    for (int b = 0; b < num_blocks; b++) {
-        size_t start = (size_t)b * (size_t)block_size;
-        size_t end   = start + (size_t)block_size;
-        if (end > numel)
-            end = numel;
-
-        float absmax = 0.0f;
-        for (size_t i = start; i < end; i++) {
-            float av = fabsf(tensor_get_float(tensor, i));
-            if (av > absmax)
-                absmax = av;
-        }
-        scales[b] = (absmax < 1e-10f) ? 1e-10f : absmax;
-    }
+    nf4_block_scales(tensor, block_size, scales, num_blocks);
 
     int packed_shape[1] = {(int)packed_size};
     TensorConfig config = {
@@ -740,11 +711,7 @@ Tensor* cml_quantize_nf4(Tensor* tensor, int block_size, float** out_scales, int
     for (size_t i = 0; i < numel; i++) {
         int block_idx    = (int)(i / (size_t)block_size);
         float normalized = tensor_get_float(tensor, i) / scales[block_idx];
-        if (normalized > 1.0f)
-            normalized = 1.0f;
-        if (normalized < -1.0f)
-            normalized = -1.0f;
-        indices[i] = (uint8_t)nf4_find_nearest(normalized);
+        indices[i]       = (uint8_t)nf4_find_nearest(normalized);
     }
 
     for (size_t i = 0; i < packed_size; i++) {
@@ -902,15 +869,8 @@ int cml_qat_observer_update(QatObserver* obs, Tensor* tensor) {
         return -1;
     }
 
-    float batch_min = FLT_MAX;
-    float batch_max = -FLT_MAX;
-    for (size_t i = 0; i < tensor->numel; i++) {
-        float v = tensor_get_float(tensor, i);
-        if (v < batch_min)
-            batch_min = v;
-        if (v > batch_max)
-            batch_max = v;
-    }
+    float batch_min, batch_max;
+    value_range(tensor, &batch_min, &batch_max);
 
     if (!obs->initialized) {
         obs->running_min = batch_min;

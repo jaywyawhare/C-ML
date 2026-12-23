@@ -49,7 +49,6 @@ struct GGUFContext {
     size_t write_data_cap;
 };
 
-/** Plain (non-quantized) GGUF tensor types and the DType each one stores. */
 static const struct {
     GGUFTensorType gguf;
     DType dtype;
