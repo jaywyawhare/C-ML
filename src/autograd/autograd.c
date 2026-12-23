@@ -251,6 +251,7 @@ void tensor_accumulate_grad(Tensor* tensor, Tensor* new_grad) {
     if (tensor->grad)
         tensor_release(tensor->grad);
     tensor->grad = sum;
+    tensor_pin(sum);
 
     if (autograd_get_engine()->anomaly_detection) {
         autograd_check_anomaly(tensor->grad, "gradient accumulation");
@@ -259,6 +260,7 @@ void tensor_accumulate_grad(Tensor* tensor, Tensor* new_grad) {
     if (tensor->ir_node && tensor->ir_node->output && tensor->ir_node->output != tensor) {
         if (!tensor->ir_node->output->grad) {
             tensor->ir_node->output->grad = tensor_clone(tensor->grad);
+            tensor_pin(tensor->ir_node->output->grad);
         }
     }
 }
