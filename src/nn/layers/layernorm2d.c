@@ -46,16 +46,6 @@ static Tensor* layernorm2d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the LayerNorm2d module; affine parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void layernorm2d_free(Module* module) {
-    if (module)
-        cml_free(module);
-}
-
-/**
  * Create a LayerNorm2d layer over num_channels channels; NULL on failure.
  * @param num_channels (int)
  * @param eps (float) - 1e-5 if not positive
@@ -70,7 +60,7 @@ LayerNorm2d* nn_layernorm2d(int num_channels, float eps, bool affine, DType dtyp
     if (!ln)
         return NULL;
 
-    if (module_init((Module*)ln, "LayerNorm2d", layernorm2d_forward, layernorm2d_free) != 0) {
+    if (module_init((Module*)ln, "LayerNorm2d", layernorm2d_forward, NULL) != 0) {
         cml_free(ln);
         return NULL;
     }

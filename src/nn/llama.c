@@ -283,7 +283,6 @@ typedef struct {
     char cols;
 } LlamaLayerWeight;
 
-/** Layer weights by name: 'h' hidden, 'q' q_dim, 'k' kv_dim, 'i' intermediate, 0 for 1-D. */
 static const LlamaLayerWeight LLAMA_LAYER_WEIGHTS[] = {
     {"self_attn.q_proj.weight", "attn_q.weight", offsetof(CMLLLaMALayer, q_proj), true, 'h', 'q'},
     {"self_attn.k_proj.weight", "attn_k.weight", offsetof(CMLLLaMALayer, k_proj), true, 'h', 'k'},

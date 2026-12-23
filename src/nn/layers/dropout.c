@@ -51,13 +51,6 @@ static Tensor* dropout_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Dropout module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void dropout_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a Dropout layer with drop probability p. Returns NULL on failure.
  * @param p (float)
  * @param inplace (bool)
@@ -68,7 +61,7 @@ Dropout* nn_dropout(float p, bool inplace) {
     if (!dropout)
         return NULL;
 
-    if (module_init((Module*)dropout, "Dropout", dropout_forward, dropout_free) != 0) {
+    if (module_init((Module*)dropout, "Dropout", dropout_forward, NULL) != 0) {
         cml_free(dropout);
         return NULL;
     }

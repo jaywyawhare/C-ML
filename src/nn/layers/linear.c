@@ -48,19 +48,6 @@ Tensor* linear_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Linear module; owned parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void linear_free_fn(Module* module) {
-    Linear* linear = (Linear*)module;
-    if (!linear)
-        return;
-
-    cml_free(linear);
-}
-
-/**
  * Create a Linear layer with the default uniform weight and bias init; NULL on failure.
  * @param in_features (int)
  * @param out_features (int)
@@ -95,7 +82,7 @@ Linear* nn_linear_with_init(int in_features, int out_features, DType dtype, Devi
                          __FILE__, __LINE__, __func__);
         return NULL;
     }
-    if (module_init((Module*)linear, "Linear", linear_forward, linear_free_fn) != 0) {
+    if (module_init((Module*)linear, "Linear", linear_forward, NULL) != 0) {
         error_stack_push(CM_OPERATION_FAILED, "Failed to initialize Linear module", __FILE__,
                          __LINE__, __func__);
         cml_free(linear);
@@ -118,13 +105,11 @@ Linear* nn_linear_with_init(int in_features, int out_features, DType dtype, Devi
         weight_init(weight, in_features, out_features);
     else
         nn_init_kaiming(weight, in_features, 1);
-    if (module_add_parameter((Module*)linear, weight, "weight", true) != 0) {
-        tensor_free(weight);
-        module_free((Module*)linear);
+    Parameter* weight_param = nn_add_weight_param((Module*)linear, weight);
+    if (!weight_param)
         return NULL;
-    }
+    linear->weight = weight_param;
 
-    linear->weight = module_get_parameter((Module*)linear, "weight");
     if (use_bias) {
         linear->bias = nn_add_bias_param((Module*)linear, out_features, dtype, device, bias_init);
         if (!linear->bias)

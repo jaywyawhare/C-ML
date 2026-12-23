@@ -32,6 +32,9 @@ typedef struct {
 } RecurrentSpec;
 
 #define CELL_WEIGHTS(c) ((CellWeights){(c)->weight_ih, (c)->weight_hh, (c)->bias_ih, (c)->bias_hh})
+#define RECURRENT_SPEC(kind, m, w)                                                                 \
+    ((RecurrentSpec){(kind), (m)->num_layers, (m)->num_directions, (m)->batch_first,               \
+                     (m)->dropout_p, module_is_training((Module*)(m)), (w)})
 
 /**
  * Return NULL always, because recurrent cells need state and have their own forward functions.
@@ -126,31 +129,34 @@ Tensor* rnn_cell_forward(RNNCell* cell, Tensor* input, Tensor* hidden) {
 }
 
 /**
- * Register a recurrent cell's weights (uniform in [-scale, scale]) and optional zero biases.
+ * Register a cell's weights (uniform within 1/sqrt(hidden_size)) and optional zero biases.
  * @param cell (Module*)
  * @param gates (int)
  * @param input_size (int)
  * @param hidden_size (int)
- * @param scale (float)
  * @param use_bias (bool)
- * @param cfg (TensorConfig*)
+ * @param dtype (DType)
+ * @param device (DeviceType)
  * @param weight_ih (Parameter**)
  * @param weight_hh (Parameter**)
  * @param bias_ih (Parameter**)
  * @param bias_hh (Parameter**)
  * @return (void)
  */
-static void add_cell_params(Module* cell, int gates, int input_size, int hidden_size, float scale,
-                            bool use_bias, TensorConfig* cfg, Parameter** weight_ih,
+static void add_cell_params(Module* cell, int gates, int input_size, int hidden_size, bool use_bias,
+                            DType dtype, DeviceType device, Parameter** weight_ih,
                             Parameter** weight_hh, Parameter** bias_ih, Parameter** bias_hh) {
+    TensorConfig cfg = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
+    float scale      = 1.0f / sqrtf((float)hidden_size);
+
     int wih_shape[] = {gates, input_size};
-    Tensor* wih     = tensor_empty(wih_shape, 2, cfg);
+    Tensor* wih     = tensor_empty(wih_shape, 2, &cfg);
     nn_init_uniform(wih, -scale, scale);
     module_add_parameter(cell, wih, "weight_ih", true);
     *weight_ih = module_get_parameter(cell, "weight_ih");
 
     int whh_shape[] = {gates, hidden_size};
-    Tensor* whh     = tensor_empty(whh_shape, 2, cfg);
+    Tensor* whh     = tensor_empty(whh_shape, 2, &cfg);
     nn_init_uniform(whh, -scale, scale);
     module_add_parameter(cell, whh, "weight_hh", true);
     *weight_hh = module_get_parameter(cell, "weight_hh");
@@ -162,9 +168,9 @@ static void add_cell_params(Module* cell, int gates, int input_size, int hidden_
     }
 
     int b_shape[] = {gates};
-    module_add_parameter(cell, tensor_zeros(b_shape, 1, cfg), "bias_ih", true);
+    module_add_parameter(cell, tensor_zeros(b_shape, 1, &cfg), "bias_ih", true);
     *bias_ih = module_get_parameter(cell, "bias_ih");
-    module_add_parameter(cell, tensor_zeros(b_shape, 1, cfg), "bias_hh", true);
+    module_add_parameter(cell, tensor_zeros(b_shape, 1, &cfg), "bias_hh", true);
     *bias_hh = module_get_parameter(cell, "bias_hh");
 }
 
@@ -192,10 +198,7 @@ RNNCell* nn_rnn_cell(int input_size, int hidden_size, bool use_bias, DType dtype
     cell->hidden_size = hidden_size;
     cell->use_bias    = use_bias;
 
-    TensorConfig cfg = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    float scale      = 1.0f / sqrtf((float)hidden_size);
-
-    add_cell_params((Module*)cell, hidden_size, input_size, hidden_size, scale, use_bias, &cfg,
+    add_cell_params((Module*)cell, hidden_size, input_size, hidden_size, use_bias, dtype, device,
                     &cell->weight_ih, &cell->weight_hh, &cell->bias_ih, &cell->bias_hh);
 
     return cell;
@@ -250,12 +253,8 @@ LSTMCell* nn_lstm_cell(int input_size, int hidden_size, bool use_bias, DType dty
     cell->hidden_size = hidden_size;
     cell->use_bias    = use_bias;
 
-    TensorConfig cfg = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    int gs           = 4 * hidden_size;
-    float scale      = 1.0f / sqrtf((float)hidden_size);
-
-    add_cell_params((Module*)cell, gs, input_size, hidden_size, scale, use_bias, &cfg,
-                    &cell->weight_ih, &cell->weight_hh, &cell->bias_ih, &cell->bias_hh);
+    add_cell_params((Module*)cell, 4 * hidden_size, input_size, hidden_size, use_bias, dtype,
+                    device, &cell->weight_ih, &cell->weight_hh, &cell->bias_ih, &cell->bias_hh);
 
     return cell;
 }
@@ -300,12 +299,8 @@ GRUCell* nn_gru_cell(int input_size, int hidden_size, bool use_bias, DType dtype
     cell->hidden_size = hidden_size;
     cell->use_bias    = use_bias;
 
-    TensorConfig cfg = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    int gs           = 3 * hidden_size;
-    float scale      = 1.0f / sqrtf((float)hidden_size);
-
-    add_cell_params((Module*)cell, gs, input_size, hidden_size, scale, use_bias, &cfg,
-                    &cell->weight_ih, &cell->weight_hh, &cell->bias_ih, &cell->bias_hh);
+    add_cell_params((Module*)cell, 3 * hidden_size, input_size, hidden_size, use_bias, dtype,
+                    device, &cell->weight_ih, &cell->weight_hh, &cell->bias_ih, &cell->bias_hh);
 
     return cell;
 }
@@ -564,13 +559,7 @@ void rnn_forward(RNN* rnn, Tensor* input, Tensor* h_0, Tensor** output, Tensor**
     }
     for (int i = 0; i < total; i++)
         w[i] = CELL_WEIGHTS(rnn->cells[i]);
-    RecurrentSpec spec = {RECURRENT_TANH,
-                          rnn->num_layers,
-                          rnn->num_directions,
-                          rnn->batch_first,
-                          rnn->dropout_p,
-                          module_is_training((Module*)rnn),
-                          w};
+    RecurrentSpec spec = RECURRENT_SPEC(RECURRENT_TANH, rnn, w);
     recurrent_forward(&spec, input, h_0, NULL, output, h_n, NULL);
     cml_free(w);
 }
@@ -690,13 +679,7 @@ void lstm_forward(LSTM* lstm, Tensor* input, Tensor* h_0, Tensor* c_0, Tensor** 
     }
     for (int i = 0; i < total; i++)
         w[i] = CELL_WEIGHTS(lstm->cells[i]);
-    RecurrentSpec spec = {RECURRENT_LSTM,
-                          lstm->num_layers,
-                          lstm->num_directions,
-                          lstm->batch_first,
-                          lstm->dropout_p,
-                          module_is_training((Module*)lstm),
-                          w};
+    RecurrentSpec spec = RECURRENT_SPEC(RECURRENT_LSTM, lstm, w);
     recurrent_forward(&spec, input, h_0, c_0, output, h_n, c_n);
     cml_free(w);
 }
@@ -810,13 +793,7 @@ void gru_forward(GRU* gru, Tensor* input, Tensor* h_0, Tensor** output, Tensor**
     }
     for (int i = 0; i < total; i++)
         w[i] = CELL_WEIGHTS(gru->cells[i]);
-    RecurrentSpec spec = {RECURRENT_GRU,
-                          gru->num_layers,
-                          gru->num_directions,
-                          gru->batch_first,
-                          gru->dropout_p,
-                          module_is_training((Module*)gru),
-                          w};
+    RecurrentSpec spec = RECURRENT_SPEC(RECURRENT_GRU, gru, w);
     recurrent_forward(&spec, input, h_0, NULL, output, h_n, NULL);
     cml_free(w);
 }

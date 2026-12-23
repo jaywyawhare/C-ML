@@ -45,19 +45,6 @@ static Tensor* conv3d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Conv3d module; owned parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void conv3d_free(Module* module) {
-    Conv3d* conv3d = (Conv3d*)module;
-    if (!conv3d)
-        return;
-
-    cml_free(conv3d);
-}
-
-/**
  * Create a Conv3d layer with a cubic kernel and one group; NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
@@ -76,7 +63,7 @@ Conv3d* nn_conv3d(int in_channels, int out_channels, int kernel_size, int stride
     if (!conv3d)
         return NULL;
 
-    if (module_init((Module*)conv3d, "Conv3d", conv3d_forward, conv3d_free) != 0) {
+    if (module_init((Module*)conv3d, "Conv3d", conv3d_forward, NULL) != 0) {
         cml_free(conv3d);
         return NULL;
     }
@@ -101,19 +88,13 @@ Conv3d* nn_conv3d(int in_channels, int out_channels, int kernel_size, int stride
     TensorConfig config =
         (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
     Tensor* weight = tensor_empty(weight_shape, 5, &config);
-    if (!weight) {
-        module_free((Module*)conv3d);
+    if (weight)
+        nn_init_kaiming(weight, in_channels, kernel_size * kernel_size * kernel_size);
+    Parameter* weight_param = nn_add_weight_param((Module*)conv3d, weight);
+    if (!weight_param)
         return NULL;
-    }
-    nn_init_kaiming(weight, in_channels, kernel_size * kernel_size * kernel_size);
+    conv3d->weight = weight_param;
 
-    if (module_add_parameter((Module*)conv3d, weight, "weight", true) != 0) {
-        tensor_free(weight);
-        module_free((Module*)conv3d);
-        return NULL;
-    }
-
-    conv3d->weight = module_get_parameter((Module*)conv3d, "weight");
     if (use_bias) {
         conv3d->bias = nn_add_bias_param((Module*)conv3d, out_channels, dtype, device, NULL);
         if (!conv3d->bias)

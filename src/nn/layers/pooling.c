@@ -59,13 +59,6 @@ static Tensor* maxpool2d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the MaxPool2d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void maxpool2d_free(Module* module) { cml_free(module); }
-
-/**
  * Create a square-window MaxPool2d; NULL on failure.
  * @param kernel_size (int)
  * @param stride (int) - kernel_size if not positive
@@ -79,7 +72,7 @@ MaxPool2d* nn_maxpool2d(int kernel_size, int stride, int padding, int dilation, 
     if (!pool)
         return NULL;
 
-    if (module_init((Module*)pool, "MaxPool2d", maxpool2d_forward, maxpool2d_free) != 0) {
+    if (module_init((Module*)pool, "MaxPool2d", maxpool2d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }
@@ -140,13 +133,6 @@ static Tensor* avgpool2d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the AvgPool2d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void avgpool2d_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a square-window AvgPool2d; stride <= 0 defaults to kernel_size. NULL on failure.
  * @param kernel_size (int)
  * @param stride (int)
@@ -161,7 +147,7 @@ AvgPool2d* nn_avgpool2d(int kernel_size, int stride, int padding, bool ceil_mode
     if (!pool)
         return NULL;
 
-    if (module_init((Module*)pool, "AvgPool2d", avgpool2d_forward, avgpool2d_free) != 0) {
+    if (module_init((Module*)pool, "AvgPool2d", avgpool2d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }
@@ -193,13 +179,6 @@ static Tensor* maxpool3d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the MaxPool3d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void maxpool3d_free(Module* module) { cml_free(module); }
-
-/**
  * Create a cubic-window MaxPool3d; NULL on failure.
  * @param kernel_size (int)
  * @param stride (int) - kernel_size if not positive
@@ -212,7 +191,7 @@ MaxPool3d* nn_maxpool3d(int kernel_size, int stride, int padding, int dilation, 
     MaxPool3d* pool = cml_malloc(sizeof(MaxPool3d));
     if (!pool)
         return NULL;
-    if (module_init((Module*)pool, "MaxPool3d", maxpool3d_forward, maxpool3d_free) != 0) {
+    if (module_init((Module*)pool, "MaxPool3d", maxpool3d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }
@@ -241,13 +220,6 @@ static Tensor* avgpool3d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the AvgPool3d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void avgpool3d_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a cubic-window AvgPool3d; stride <= 0 defaults to kernel_size. NULL on failure.
  * @param kernel_size (int)
  * @param stride (int)
@@ -261,7 +233,7 @@ AvgPool3d* nn_avgpool3d(int kernel_size, int stride, int padding, bool ceil_mode
     AvgPool3d* pool = cml_malloc(sizeof(AvgPool3d));
     if (!pool)
         return NULL;
-    if (module_init((Module*)pool, "AvgPool3d", avgpool3d_forward, avgpool3d_free) != 0) {
+    if (module_init((Module*)pool, "AvgPool3d", avgpool3d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }
@@ -290,13 +262,6 @@ static Tensor* maxpool1d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the MaxPool1d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void maxpool1d_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a MaxPool1d; stride/dilation <= 0 default to kernel_size/1. NULL on failure.
  * @param kernel_size (int)
  * @param stride (int)
@@ -309,7 +274,7 @@ MaxPool1d* nn_maxpool1d(int kernel_size, int stride, int padding, int dilation, 
     MaxPool1d* pool = cml_malloc(sizeof(MaxPool1d));
     if (!pool)
         return NULL;
-    if (module_init((Module*)pool, "MaxPool1d", maxpool1d_forward, maxpool1d_free) != 0) {
+    if (module_init((Module*)pool, "MaxPool1d", maxpool1d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }
@@ -336,13 +301,6 @@ static Tensor* avgpool1d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the AvgPool1d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void avgpool1d_free(Module* module) { cml_free(module); }
-
-/**
  * Construct an AvgPool1d; stride <= 0 defaults to kernel_size. NULL on failure.
  * @param kernel_size (int)
  * @param stride (int)
@@ -356,7 +314,7 @@ AvgPool1d* nn_avgpool1d(int kernel_size, int stride, int padding, bool ceil_mode
     AvgPool1d* pool = cml_malloc(sizeof(AvgPool1d));
     if (!pool)
         return NULL;
-    if (module_init((Module*)pool, "AvgPool1d", avgpool1d_forward, avgpool1d_free) != 0) {
+    if (module_init((Module*)pool, "AvgPool1d", avgpool1d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }
@@ -393,13 +351,6 @@ static Tensor* adaptive_avgpool2d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the AdaptiveAvgPool2d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void adaptive_avgpool2d_free(Module* module) { cml_free(module); }
-
-/**
  * Construct an AdaptiveAvgPool2d producing a fixed (output_h, output_w). NULL on failure.
  * @param output_h (int)
  * @param output_w (int)
@@ -409,8 +360,7 @@ AdaptiveAvgPool2d* nn_adaptive_avgpool2d(int output_h, int output_w) {
     AdaptiveAvgPool2d* pool = cml_malloc(sizeof(AdaptiveAvgPool2d));
     if (!pool)
         return NULL;
-    if (module_init((Module*)pool, "AdaptiveAvgPool2d", adaptive_avgpool2d_forward,
-                    adaptive_avgpool2d_free) != 0) {
+    if (module_init((Module*)pool, "AdaptiveAvgPool2d", adaptive_avgpool2d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }
@@ -430,13 +380,6 @@ static Tensor* adaptive_avgpool1d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the AdaptiveAvgPool1d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void adaptive_avgpool1d_free(Module* module) { cml_free(module); }
-
-/**
  * Construct an AdaptiveAvgPool1d producing a fixed output_size. NULL on failure.
  * @param output_size (int)
  * @return (AdaptiveAvgPool1d*)
@@ -445,8 +388,7 @@ AdaptiveAvgPool1d* nn_adaptive_avgpool1d(int output_size) {
     AdaptiveAvgPool1d* pool = cml_malloc(sizeof(AdaptiveAvgPool1d));
     if (!pool)
         return NULL;
-    if (module_init((Module*)pool, "AdaptiveAvgPool1d", adaptive_avgpool1d_forward,
-                    adaptive_avgpool1d_free) != 0) {
+    if (module_init((Module*)pool, "AdaptiveAvgPool1d", adaptive_avgpool1d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }
@@ -465,13 +407,6 @@ static Tensor* adaptive_maxpool2d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the AdaptiveMaxPool2d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void adaptive_maxpool2d_free(Module* module) { cml_free(module); }
-
-/**
  * Construct an AdaptiveMaxPool2d producing a fixed (output_h, output_w). NULL on failure.
  * @param output_h (int)
  * @param output_w (int)
@@ -481,8 +416,7 @@ AdaptiveMaxPool2d* nn_adaptive_maxpool2d(int output_h, int output_w) {
     AdaptiveMaxPool2d* pool = cml_malloc(sizeof(AdaptiveMaxPool2d));
     if (!pool)
         return NULL;
-    if (module_init((Module*)pool, "AdaptiveMaxPool2d", adaptive_maxpool2d_forward,
-                    adaptive_maxpool2d_free) != 0) {
+    if (module_init((Module*)pool, "AdaptiveMaxPool2d", adaptive_maxpool2d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }
@@ -502,13 +436,6 @@ static Tensor* adaptive_maxpool1d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the AdaptiveMaxPool1d module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void adaptive_maxpool1d_free(Module* module) { cml_free(module); }
-
-/**
  * Construct an AdaptiveMaxPool1d producing a fixed output_size. NULL on failure.
  * @param output_size (int)
  * @return (AdaptiveMaxPool1d*)
@@ -517,8 +444,7 @@ AdaptiveMaxPool1d* nn_adaptive_maxpool1d(int output_size) {
     AdaptiveMaxPool1d* pool = cml_malloc(sizeof(AdaptiveMaxPool1d));
     if (!pool)
         return NULL;
-    if (module_init((Module*)pool, "AdaptiveMaxPool1d", adaptive_maxpool1d_forward,
-                    adaptive_maxpool1d_free) != 0) {
+    if (module_init((Module*)pool, "AdaptiveMaxPool1d", adaptive_maxpool1d_forward, NULL) != 0) {
         cml_free(pool);
         return NULL;
     }

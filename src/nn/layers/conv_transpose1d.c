@@ -90,18 +90,6 @@ static Tensor* conv_transpose1d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the ConvTranspose1d module; owned parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void conv_transpose1d_free(Module* module) {
-    ConvTranspose1d* layer = (ConvTranspose1d*)module;
-    if (!layer)
-        return;
-    cml_free(layer);
-}
-
-/**
  * Create a ConvTranspose1d with weight [in_channels, out_channels, kernel_size]; NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
@@ -121,8 +109,7 @@ ConvTranspose1d* nn_conv_transpose1d(int in_channels, int out_channels, int kern
     if (!layer)
         return NULL;
 
-    if (module_init((Module*)layer, "ConvTranspose1d", conv_transpose1d_forward,
-                    conv_transpose1d_free) != 0) {
+    if (module_init((Module*)layer, "ConvTranspose1d", conv_transpose1d_forward, NULL) != 0) {
         cml_free(layer);
         return NULL;
     }

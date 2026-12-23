@@ -295,18 +295,6 @@ Tensor* upsample_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Upsample module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void upsample_free(Module* module) {
-    Upsample* layer = (Upsample*)module;
-    if (!layer)
-        return;
-    cml_free(layer);
-}
-
-/**
  * Create an Upsample layer; NULL on failure.
  * @param scale_factor (float)
  * @param output_size (const int*) - used only when scale_factor <= 0
@@ -323,7 +311,7 @@ Upsample* nn_upsample(float scale_factor, const int* output_size, int num_output
         return NULL;
     }
 
-    if (module_init((Module*)layer, "Upsample", upsample_forward, upsample_free) != 0) {
+    if (module_init((Module*)layer, "Upsample", upsample_forward, NULL) != 0) {
         cml_free(layer);
         return NULL;
     }

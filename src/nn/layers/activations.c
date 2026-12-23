@@ -12,6 +12,46 @@
 #include "alloc/cml_allocator.h"
 
 /**
+ * Allocate and initialize an activation module, reporting failures against func; NULL on failure.
+ * @param size (size_t)
+ * @param name (const char*)
+ * @param forward (ForwardFn)
+ * @param func (const char*)
+ * @return (void*)
+ */
+static void* activation_new(size_t size, const char* name, ForwardFn forward, const char* func) {
+    char message[96];
+    Module* module = cml_malloc(size);
+    if (!module) {
+        snprintf(message, sizeof(message), "Failed to allocate memory for %s layer", name);
+        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, message, __FILE__, __LINE__, func);
+        return NULL;
+    }
+
+    if (module_init(module, name, forward, NULL) != 0) {
+        snprintf(message, sizeof(message), "Failed to initialize %s module", name);
+        error_stack_push(CM_OPERATION_FAILED, message, __FILE__, __LINE__, func);
+        cml_free(module);
+        return NULL;
+    }
+    return module;
+}
+
+/**
+ * Run a transient module on input and free the module; NULL if module is NULL or it fails.
+ * @param module (Module*)
+ * @param input (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* apply_once(Module* module, Tensor* input) {
+    if (!module)
+        return NULL;
+    Tensor* output = module_forward(module, input);
+    module_free(module);
+    return output;
+}
+
+/**
  * torch.nn.ReLU forward: elementwise max(0, x).
  * @param module (Module*)
  * @param input (Tensor*)
@@ -25,31 +65,14 @@ static Tensor* relu_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the ReLU module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void relu_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a ReLU layer. Returns NULL on allocation/init failure.
  * @param inplace (bool)
  * @return (ReLU*)
  */
 ReLU* nn_relu(bool inplace) {
-    ReLU* relu = cml_malloc(sizeof(ReLU));
-    if (!relu) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, "Failed to allocate memory for ReLU layer",
-                         __FILE__, __LINE__, __func__);
+    ReLU* relu = activation_new(sizeof(ReLU), "ReLU", relu_forward, __func__);
+    if (!relu)
         return NULL;
-    }
-
-    if (module_init((Module*)relu, "ReLU", relu_forward, relu_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize ReLU module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(relu);
-        return NULL;
-    }
 
     relu->inplace = inplace;
     return relu;
@@ -70,33 +93,16 @@ static Tensor* leaky_relu_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the LeakyReLU module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void leaky_relu_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a LeakyReLU layer with the given negative_slope. NULL on failure.
  * @param negative_slope (float)
  * @param inplace (bool)
  * @return (LeakyReLU*)
  */
 LeakyReLU* nn_leaky_relu(float negative_slope, bool inplace) {
-    LeakyReLU* leaky_relu = cml_malloc(sizeof(LeakyReLU));
-    if (!leaky_relu) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR,
-                         "Failed to allocate memory for LeakyReLU layer", __FILE__, __LINE__,
-                         __func__);
+    LeakyReLU* leaky_relu =
+        activation_new(sizeof(LeakyReLU), "LeakyReLU", leaky_relu_forward, __func__);
+    if (!leaky_relu)
         return NULL;
-    }
-
-    if (module_init((Module*)leaky_relu, "LeakyReLU", leaky_relu_forward, leaky_relu_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize LeakyReLU module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(leaky_relu);
-        return NULL;
-    }
 
     leaky_relu->negative_slope = negative_slope;
     leaky_relu->inplace        = inplace;
@@ -117,32 +123,11 @@ static Tensor* sigmoid_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Sigmoid module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void sigmoid_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a Sigmoid layer. Returns NULL on failure.
  * @return (Sigmoid*)
  */
 Sigmoid* nn_sigmoid(void) {
-    Sigmoid* sigmoid = cml_malloc(sizeof(Sigmoid));
-    if (!sigmoid) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, "Failed to allocate memory for Sigmoid layer",
-                         __FILE__, __LINE__, __func__);
-        return NULL;
-    }
-
-    if (module_init((Module*)sigmoid, "Sigmoid", sigmoid_forward, sigmoid_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize Sigmoid module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(sigmoid);
-        return NULL;
-    }
-
-    return sigmoid;
+    return activation_new(sizeof(Sigmoid), "Sigmoid", sigmoid_forward, __func__);
 }
 
 /**
@@ -159,33 +144,10 @@ static Tensor* tanh_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Tanh module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void tanh_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a Tanh layer. Returns NULL on failure.
  * @return (Tanh*)
  */
-Tanh* nn_tanh(void) {
-    Tanh* tanh = cml_malloc(sizeof(Tanh));
-    if (!tanh) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, "Failed to allocate memory for Tanh layer",
-                         __FILE__, __LINE__, __func__);
-        return NULL;
-    }
-
-    if (module_init((Module*)tanh, "Tanh", tanh_forward, tanh_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize Tanh module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(tanh);
-        return NULL;
-    }
-
-    return tanh;
-}
+Tanh* nn_tanh(void) { return activation_new(sizeof(Tanh), "Tanh", tanh_forward, __func__); }
 
 /**
  * Apply GELU elementwise, using erf or, when the layer's approximate flag is set, tanh.
@@ -223,31 +185,14 @@ static Tensor* gelu_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the GELU module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void gelu_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a GELU layer. Returns NULL on failure.
  * @param approximate (bool)
  * @return (GELU*)
  */
 GELU* nn_gelu(bool approximate) {
-    GELU* gelu = cml_malloc(sizeof(GELU));
-    if (!gelu) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, "Failed to allocate memory for GELU layer",
-                         __FILE__, __LINE__, __func__);
+    GELU* gelu = activation_new(sizeof(GELU), "GELU", gelu_forward, __func__);
+    if (!gelu)
         return NULL;
-    }
-
-    if (module_init((Module*)gelu, "GELU", gelu_forward, gelu_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize GELU module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(gelu);
-        return NULL;
-    }
 
     gelu->approximate = approximate;
     return gelu;
@@ -269,31 +214,14 @@ static Tensor* softmax_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Softmax module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void softmax_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a Softmax layer over the given dim. Returns NULL on failure.
  * @param dim (int)
  * @return (Softmax*)
  */
 Softmax* nn_softmax(int dim) {
-    Softmax* softmax = cml_malloc(sizeof(Softmax));
-    if (!softmax) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, "Failed to allocate memory for Softmax layer",
-                         __FILE__, __LINE__, __func__);
+    Softmax* softmax = activation_new(sizeof(Softmax), "Softmax", softmax_forward, __func__);
+    if (!softmax)
         return NULL;
-    }
-
-    if (module_init((Module*)softmax, "Softmax", softmax_forward, softmax_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize Softmax module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(softmax);
-        return NULL;
-    }
 
     softmax->dim = dim;
     return softmax;
@@ -333,33 +261,15 @@ static Tensor* log_softmax_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the LogSoftmax module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void log_softmax_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a LogSoftmax layer over the given dim. Returns NULL on failure.
  * @param dim (int)
  * @return (LogSoftmax*)
  */
 LogSoftmax* nn_log_softmax(int dim) {
-    LogSoftmax* log_softmax = cml_malloc(sizeof(LogSoftmax));
-    if (!log_softmax) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR,
-                         "Failed to allocate memory for LogSoftmax layer", __FILE__, __LINE__,
-                         __func__);
+    LogSoftmax* log_softmax =
+        activation_new(sizeof(LogSoftmax), "LogSoftmax", log_softmax_forward, __func__);
+    if (!log_softmax)
         return NULL;
-    }
-
-    if (module_init((Module*)log_softmax, "LogSoftmax", log_softmax_forward, log_softmax_free) !=
-        0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize LogSoftmax module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(log_softmax);
-        return NULL;
-    }
 
     log_softmax->dim = dim;
     return log_softmax;
@@ -370,72 +280,28 @@ LogSoftmax* nn_log_softmax(int dim) {
  * @param input (Tensor*)
  * @return (Tensor*)
  */
-Tensor* f_relu(Tensor* input) {
-    if (!input) {
-        return NULL;
-    }
-    Module* relu = (Module*)nn_relu(false);
-    if (!relu) {
-        return NULL;
-    }
-    Tensor* output = module_forward(relu, input);
-    module_free(relu);
-    return output;
-}
+Tensor* f_relu(Tensor* input) { return input ? apply_once((Module*)nn_relu(false), input) : NULL; }
 
 /**
  * Functional Sigmoid: transient module applied to input. NULL on failure.
  * @param input (Tensor*)
  * @return (Tensor*)
  */
-Tensor* f_sigmoid(Tensor* input) {
-    if (!input) {
-        return NULL;
-    }
-    Module* sigmoid = (Module*)nn_sigmoid();
-    if (!sigmoid) {
-        return NULL;
-    }
-    Tensor* output = module_forward(sigmoid, input);
-    module_free(sigmoid);
-    return output;
-}
+Tensor* f_sigmoid(Tensor* input) { return input ? apply_once((Module*)nn_sigmoid(), input) : NULL; }
 
 /**
  * Functional Tanh: transient module applied to input. NULL on failure.
  * @param input (Tensor*)
  * @return (Tensor*)
  */
-Tensor* f_tanh(Tensor* input) {
-    if (!input) {
-        return NULL;
-    }
-    Module* tanh = (Module*)nn_tanh();
-    if (!tanh) {
-        return NULL;
-    }
-    Tensor* output = module_forward(tanh, input);
-    module_free(tanh);
-    return output;
-}
+Tensor* f_tanh(Tensor* input) { return input ? apply_once((Module*)nn_tanh(), input) : NULL; }
 
 /**
  * Functional GELU: transient module applied to input. NULL on failure.
  * @param input (Tensor*)
  * @return (Tensor*)
  */
-Tensor* f_gelu(Tensor* input) {
-    if (!input) {
-        return NULL;
-    }
-    Module* gelu = (Module*)nn_gelu(false);
-    if (!gelu) {
-        return NULL;
-    }
-    Tensor* output = module_forward(gelu, input);
-    module_free(gelu);
-    return output;
-}
+Tensor* f_gelu(Tensor* input) { return input ? apply_once((Module*)nn_gelu(false), input) : NULL; }
 
 /**
  * Apply ELU elementwise: x for x > 0, alpha * (exp(x) - 1) otherwise.
@@ -453,32 +319,15 @@ static Tensor* elu_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the ELU module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void elu_free(Module* module) { cml_free(module); }
-
-/**
  * Construct an ELU layer with the given alpha. Returns NULL on failure.
  * @param alpha (float)
  * @param inplace (bool)
  * @return (ELU*)
  */
 ELU* nn_elu(float alpha, bool inplace) {
-    ELU* elu = cml_malloc(sizeof(ELU));
-    if (!elu) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, "Failed to allocate memory for ELU layer",
-                         __FILE__, __LINE__, __func__);
+    ELU* elu = activation_new(sizeof(ELU), "ELU", elu_forward, __func__);
+    if (!elu)
         return NULL;
-    }
-
-    if (module_init((Module*)elu, "ELU", elu_forward, elu_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize ELU module", __FILE__, __LINE__,
-                         __func__);
-        cml_free(elu);
-        return NULL;
-    }
 
     elu->alpha   = alpha;
     elu->inplace = inplace;
@@ -501,33 +350,10 @@ static Tensor* selu_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the SELU module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void selu_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a SELU layer. Returns NULL on failure.
  * @return (SELU*)
  */
-SELU* nn_selu(void) {
-    SELU* selu = cml_malloc(sizeof(SELU));
-    if (!selu) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, "Failed to allocate memory for SELU layer",
-                         __FILE__, __LINE__, __func__);
-        return NULL;
-    }
-
-    if (module_init((Module*)selu, "SELU", selu_forward, selu_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize SELU module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(selu);
-        return NULL;
-    }
-
-    return selu;
-}
+SELU* nn_selu(void) { return activation_new(sizeof(SELU), "SELU", selu_forward, __func__); }
 
 /**
  * torch.nn.SiLU/Swish forward: x * sigmoid(x).
@@ -543,33 +369,10 @@ static Tensor* silu_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the SiLU module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void silu_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a SiLU layer. Returns NULL on failure.
  * @return (SiLU*)
  */
-SiLU* nn_silu(void) {
-    SiLU* silu = cml_malloc(sizeof(SiLU));
-    if (!silu) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, "Failed to allocate memory for SiLU layer",
-                         __FILE__, __LINE__, __func__);
-        return NULL;
-    }
-
-    if (module_init((Module*)silu, "SiLU", silu_forward, silu_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize SiLU module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(silu);
-        return NULL;
-    }
-
-    return silu;
-}
+SiLU* nn_silu(void) { return activation_new(sizeof(SiLU), "SiLU", silu_forward, __func__); }
 
 /**
  * Apply Mish elementwise: x * tanh(softplus(x)).
@@ -586,33 +389,10 @@ static Tensor* mish_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Mish module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void mish_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a Mish layer. Returns NULL on failure.
  * @return (Mish*)
  */
-Mish* nn_mish(void) {
-    Mish* mish = cml_malloc(sizeof(Mish));
-    if (!mish) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR, "Failed to allocate memory for Mish layer",
-                         __FILE__, __LINE__, __func__);
-        return NULL;
-    }
-
-    if (module_init((Module*)mish, "Mish", mish_forward, mish_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize Mish module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(mish);
-        return NULL;
-    }
-
-    return mish;
-}
+Mish* nn_mish(void) { return activation_new(sizeof(Mish), "Mish", mish_forward, __func__); }
 
 /**
  * torch.nn.Hardswish forward: x * clamp(x + 3, 0, 6) / 6.
@@ -644,33 +424,11 @@ static Tensor* hardswish_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the HardSwish module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void hardswish_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a HardSwish layer. Returns NULL on failure.
  * @return (HardSwish*)
  */
 HardSwish* nn_hardswish(void) {
-    HardSwish* hardswish = cml_malloc(sizeof(HardSwish));
-    if (!hardswish) {
-        error_stack_push(CM_MEMORY_ALLOCATION_ERROR,
-                         "Failed to allocate memory for HardSwish layer", __FILE__, __LINE__,
-                         __func__);
-        return NULL;
-    }
-
-    if (module_init((Module*)hardswish, "HardSwish", hardswish_forward, hardswish_free) != 0) {
-        error_stack_push(CM_OPERATION_FAILED, "Failed to initialize HardSwish module", __FILE__,
-                         __LINE__, __func__);
-        cml_free(hardswish);
-        return NULL;
-    }
-
-    return hardswish;
+    return activation_new(sizeof(HardSwish), "HardSwish", hardswish_forward, __func__);
 }
 
 /**
@@ -680,16 +438,7 @@ HardSwish* nn_hardswish(void) {
  * @return (Tensor*)
  */
 Tensor* f_elu(Tensor* input, float alpha) {
-    if (!input) {
-        return NULL;
-    }
-    Module* elu = (Module*)nn_elu(alpha, false);
-    if (!elu) {
-        return NULL;
-    }
-    Tensor* output = module_forward(elu, input);
-    module_free(elu);
-    return output;
+    return input ? apply_once((Module*)nn_elu(alpha, false), input) : NULL;
 }
 
 /**
@@ -697,54 +446,21 @@ Tensor* f_elu(Tensor* input, float alpha) {
  * @param input (Tensor*)
  * @return (Tensor*)
  */
-Tensor* f_selu(Tensor* input) {
-    if (!input) {
-        return NULL;
-    }
-    Module* selu = (Module*)nn_selu();
-    if (!selu) {
-        return NULL;
-    }
-    Tensor* output = module_forward(selu, input);
-    module_free(selu);
-    return output;
-}
+Tensor* f_selu(Tensor* input) { return input ? apply_once((Module*)nn_selu(), input) : NULL; }
 
 /**
  * Functional SiLU: transient module applied to input. NULL on failure.
  * @param input (Tensor*)
  * @return (Tensor*)
  */
-Tensor* f_silu(Tensor* input) {
-    if (!input) {
-        return NULL;
-    }
-    Module* silu = (Module*)nn_silu();
-    if (!silu) {
-        return NULL;
-    }
-    Tensor* output = module_forward(silu, input);
-    module_free(silu);
-    return output;
-}
+Tensor* f_silu(Tensor* input) { return input ? apply_once((Module*)nn_silu(), input) : NULL; }
 
 /**
  * Functional Mish: transient module applied to input. NULL on failure.
  * @param input (Tensor*)
  * @return (Tensor*)
  */
-Tensor* f_mish(Tensor* input) {
-    if (!input) {
-        return NULL;
-    }
-    Module* mish = (Module*)nn_mish();
-    if (!mish) {
-        return NULL;
-    }
-    Tensor* output = module_forward(mish, input);
-    module_free(mish);
-    return output;
-}
+Tensor* f_mish(Tensor* input) { return input ? apply_once((Module*)nn_mish(), input) : NULL; }
 
 /**
  * Functional HardSwish: transient module applied to input. NULL on failure.
@@ -752,14 +468,5 @@ Tensor* f_mish(Tensor* input) {
  * @return (Tensor*)
  */
 Tensor* f_hardswish(Tensor* input) {
-    if (!input) {
-        return NULL;
-    }
-    Module* hardswish = (Module*)nn_hardswish();
-    if (!hardswish) {
-        return NULL;
-    }
-    Tensor* output = module_forward(hardswish, input);
-    module_free(hardswish);
-    return output;
+    return input ? apply_once((Module*)nn_hardswish(), input) : NULL;
 }

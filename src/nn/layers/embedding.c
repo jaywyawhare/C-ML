@@ -91,13 +91,6 @@ static Tensor* embedding_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Embedding module; the weight table is released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void embedding_free(Module* module) { cml_free(module); }
-
-/**
  * Create an Embedding with N(0,1) weights and a zeroed padding_idx row; NULL on failure.
  * @param num_embeddings (int)
  * @param embedding_dim (int)
@@ -112,7 +105,7 @@ Embedding* nn_embedding(int num_embeddings, int embedding_dim, int padding_idx, 
     if (!emb)
         return NULL;
 
-    if (module_init((Module*)emb, "Embedding", embedding_forward, embedding_free) != 0) {
+    if (module_init((Module*)emb, "Embedding", embedding_forward, NULL) != 0) {
         cml_free(emb);
         return NULL;
     }
@@ -138,12 +131,10 @@ Embedding* nn_embedding(int num_embeddings, int embedding_dim, int padding_idx, 
             memset(data + (size_t)padding_idx * row, 0, row);
     }
 
-    if (module_add_parameter((Module*)emb, weight, "weight", true) != 0) {
-        tensor_free(weight);
-        module_free((Module*)emb);
+    Parameter* weight_param = nn_add_weight_param((Module*)emb, weight);
+    if (!weight_param)
         return NULL;
-    }
-    emb->weight = module_get_parameter((Module*)emb, "weight");
+    emb->weight = weight_param;
 
     return emb;
 }

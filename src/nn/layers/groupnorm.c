@@ -162,13 +162,6 @@ static Tensor* groupnorm_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the GroupNorm module; affine parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void groupnorm_free(Module* module) { cml_free(module); }
-
-/**
  * Create a GroupNorm layer; NULL if num_channels is not divisible by num_groups or on failure.
  * @param num_groups (int)
  * @param num_channels (int)
@@ -195,7 +188,7 @@ GroupNorm* nn_groupnorm(int num_groups, int num_channels, float eps, bool affine
     if (!gn)
         return NULL;
 
-    if (module_init((Module*)gn, "GroupNorm", groupnorm_forward, groupnorm_free) != 0) {
+    if (module_init((Module*)gn, "GroupNorm", groupnorm_forward, NULL) != 0) {
         cml_free(gn);
         return NULL;
     }

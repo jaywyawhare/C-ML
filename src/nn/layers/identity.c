@@ -15,13 +15,6 @@ static Tensor* identity_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Identity module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void identity_free(Module* module) { cml_free(module); }
-
-/**
  * Construct an Identity layer. Returns NULL on allocation/init failure.
  * @return (Identity*)
  */
@@ -30,7 +23,7 @@ Identity* nn_identity(void) {
     if (!id)
         return NULL;
 
-    if (module_init((Module*)id, "Identity", identity_forward, identity_free) != 0) {
+    if (module_init((Module*)id, "Identity", identity_forward, NULL) != 0) {
         cml_free(id);
         return NULL;
     }

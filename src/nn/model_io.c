@@ -170,6 +170,38 @@ static char* read_param_header(FILE* f, int32_t* dtype, int32_t* ndim) {
 }
 
 /**
+ * Read a parameter record up to its data; returns the allocated name, or NULL after logging.
+ * @param f (FILE*)
+ * @param what (const char*) - file kind named in error messages
+ * @param dtype (int32_t*)
+ * @param ndim (int32_t*)
+ * @param dims (int32_t*) - room for CML_IO_MAX_NDIM entries
+ * @param data_size (uint64_t*)
+ * @return (char*)
+ */
+static char* read_param_record(FILE* f, const char* what, int32_t* dtype, int32_t* ndim,
+                               int32_t* dims, uint64_t* data_size) {
+    char* name = read_param_header(f, dtype, ndim);
+    if (!name) {
+        LOG_ERROR("Corrupt %s: unreadable parameter header", what);
+        return NULL;
+    }
+    for (int d = 0; d < *ndim; d++) {
+        if (!io_read(f, &dims[d], sizeof(dims[d]))) {
+            cml_free(name);
+            LOG_ERROR("Corrupt %s: truncated shape", what);
+            return NULL;
+        }
+    }
+    if (!io_read(f, data_size, sizeof(*data_size))) {
+        cml_free(name);
+        LOG_ERROR("Corrupt %s: truncated data size", what);
+        return NULL;
+    }
+    return name;
+}
+
+/**
  * Resolve a stored record name to the model's parameter or buffer tensor, or NULL if absent.
  * @param model Module*
  * @param name const char*
@@ -237,28 +269,10 @@ int model_load(Module* model, const char* filepath) {
     }
 
     for (int i = 0; i < num_params; i++) {
-        int32_t dtype, ndim;
-        char* name = read_param_header(f, &dtype, &ndim);
-        if (!name) {
-            LOG_ERROR("Corrupt model file: unreadable parameter header");
-            fclose(f);
-            return -1;
-        }
-
-        int32_t dims[CML_IO_MAX_NDIM];
-        for (int d = 0; d < ndim; d++) {
-            if (!io_read(f, &dims[d], sizeof(dims[d]))) {
-                cml_free(name);
-                LOG_ERROR("Corrupt model file: truncated shape");
-                fclose(f);
-                return -1;
-            }
-        }
-
+        int32_t dtype, ndim, dims[CML_IO_MAX_NDIM];
         uint64_t data_size;
-        if (!io_read(f, &data_size, sizeof(data_size))) {
-            cml_free(name);
-            LOG_ERROR("Corrupt model file: truncated data size");
+        char* name = read_param_record(f, "model file", &dtype, &ndim, dims, &data_size);
+        if (!name) {
             fclose(f);
             return -1;
         }
@@ -404,27 +418,10 @@ int model_load_checkpoint(Module* model, Optimizer* optimizer, int* epoch, float
     }
 
     for (int i = 0; i < num_params; i++) {
-        int32_t dtype, ndim;
-        char* name = read_param_header(f, &dtype, &ndim);
-        if (!name) {
-            LOG_ERROR("Corrupt checkpoint: unreadable parameter header");
-            fclose(f);
-            return -1;
-        }
-        int32_t dims[CML_IO_MAX_NDIM];
-        for (int d = 0; d < ndim; d++) {
-            if (!io_read(f, &dims[d], sizeof(dims[d]))) {
-                cml_free(name);
-                LOG_ERROR("Corrupt checkpoint: truncated shape");
-                fclose(f);
-                return -1;
-            }
-        }
-
+        int32_t dtype, ndim, dims[CML_IO_MAX_NDIM];
         uint64_t data_size;
-        if (!io_read(f, &data_size, sizeof(data_size))) {
-            cml_free(name);
-            LOG_ERROR("Corrupt checkpoint: truncated data size");
+        char* name = read_param_record(f, "checkpoint", &dtype, &ndim, dims, &data_size);
+        if (!name) {
             fclose(f);
             return -1;
         }
@@ -472,9 +469,7 @@ int model_load_checkpoint(Module* model, Optimizer* optimizer, int* epoch, float
             fclose(f);
             return -1;
         }
-        int groups_to_read =
-            num_groups < optimizer->num_param_groups ? num_groups : optimizer->num_param_groups;
-        for (int i = 0; i < groups_to_read; i++) {
+        for (int i = 0; i < num_groups; i++) {
             float lr;
             int32_t step;
             if (!io_read(f, &lr, sizeof(lr)) || !io_read(f, &step, sizeof(step))) {
@@ -482,16 +477,9 @@ int model_load_checkpoint(Module* model, Optimizer* optimizer, int* epoch, float
                 fclose(f);
                 return -1;
             }
-            optimizer->param_groups[i].lr         = lr;
-            optimizer->param_groups[i].step_count = step;
-        }
-        for (int i = groups_to_read; i < num_groups; i++) {
-            float lr;
-            int32_t step;
-            if (!io_read(f, &lr, sizeof(lr)) || !io_read(f, &step, sizeof(step))) {
-                LOG_ERROR("Corrupt checkpoint: truncated optimizer group");
-                fclose(f);
-                return -1;
+            if (i < optimizer->num_param_groups) {
+                optimizer->param_groups[i].lr         = lr;
+                optimizer->param_groups[i].step_count = step;
             }
         }
         if (num_groups == optimizer->num_param_groups && optimizer_state_load(optimizer, f) != 0) {

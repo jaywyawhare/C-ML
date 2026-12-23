@@ -68,6 +68,28 @@ static Tensor* apply_layernorm(Tensor* x, Tensor* weight, Tensor* bias, float ep
 }
 
 /**
+ * Register a named parameter into *out; on failure frees tensor and module and returns -1.
+ * @param module (Module*)
+ * @param tensor (Tensor*)
+ * @param name (const char*)
+ * @param out (Parameter**)
+ * @return (int)
+ */
+static int add_named_param(Module* module, Tensor* tensor, const char* name, Parameter** out) {
+    if (!tensor) {
+        module_free(module);
+        return -1;
+    }
+    if (module_add_parameter(module, tensor, name, true) != 0) {
+        tensor_free(tensor);
+        module_free(module);
+        return -1;
+    }
+    *out = module_get_parameter(module, name);
+    return 0;
+}
+
+/**
  * Module-interface forward: self-attention with query=key=value=input and no mask.
  * @param module (Module*)
  * @param input (Tensor*)
@@ -76,18 +98,6 @@ static Tensor* apply_layernorm(Tensor* x, Tensor* weight, Tensor* bias, float ep
 static Tensor* mha_module_forward(Module* module, Tensor* input) {
     MultiHeadAttention* mha = (MultiHeadAttention*)module;
     return multihead_attention_forward(mha, input, input, input, NULL);
-}
-
-/**
- * Free the MultiHeadAttention module; projection parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void mha_free(Module* module) {
-    MultiHeadAttention* mha = (MultiHeadAttention*)module;
-    if (!mha)
-        return;
-    cml_free(mha);
 }
 
 /**
@@ -127,7 +137,7 @@ MultiHeadAttention* nn_multihead_attention_ex(int embed_dim, int num_heads, floa
         return NULL;
     }
 
-    if (module_init((Module*)mha, "MultiHeadAttention", mha_module_forward, mha_free) != 0) {
+    if (module_init((Module*)mha, "MultiHeadAttention", mha_module_forward, NULL) != 0) {
         cml_free(mha);
         return NULL;
     }
@@ -160,34 +170,17 @@ MultiHeadAttention* nn_multihead_attention_ex(int embed_dim, int num_heads, floa
 
     for (int i = 0; i < 4; i++) {
         Tensor* w = tensor_empty(weight_shape, 2, &config);
-        if (!w) {
-            module_free((Module*)mha);
+        if (w)
+            nn_init_xavier(w, embed_dim, embed_dim);
+        if (add_named_param((Module*)mha, w, params[i].w_name, params[i].w_ptr) != 0)
             return NULL;
-        }
-        nn_init_xavier(w, embed_dim, embed_dim);
-
-        if (module_add_parameter((Module*)mha, w, params[i].w_name, true) != 0) {
-            tensor_free(w);
-            module_free((Module*)mha);
-            return NULL;
-        }
-        *params[i].w_ptr = module_get_parameter((Module*)mha, params[i].w_name);
 
         *params[i].b_ptr = NULL;
         if (params[i].b_ptr == &mha->b_k && !key_bias)
             continue;
         Tensor* b = tensor_zeros(bias_shape, 1, &config);
-        if (!b) {
-            module_free((Module*)mha);
+        if (add_named_param((Module*)mha, b, params[i].b_name, params[i].b_ptr) != 0)
             return NULL;
-        }
-
-        if (module_add_parameter((Module*)mha, b, params[i].b_name, true) != 0) {
-            tensor_free(b);
-            module_free((Module*)mha);
-            return NULL;
-        }
-        *params[i].b_ptr = module_get_parameter((Module*)mha, params[i].b_name);
     }
 
     return mha;
@@ -452,26 +445,6 @@ static void encoder_layer_free(Module* module) {
 }
 
 /**
- * Register a named parameter and return it; on failure frees tensor and module, returns NULL.
- * @param module (Module*)
- * @param tensor (Tensor*)
- * @param name (const char*)
- * @return (Parameter*)
- */
-static Parameter* add_named_param(Module* module, Tensor* tensor, const char* name) {
-    if (!tensor) {
-        module_free(module);
-        return NULL;
-    }
-    if (module_add_parameter(module, tensor, name, true) != 0) {
-        tensor_free(tensor);
-        module_free(module);
-        return NULL;
-    }
-    return module_get_parameter(module, name);
-}
-
-/**
  * Register the FFN linear1/linear2 parameters with Xavier weights and zero biases.
  * @param module (Module*)
  * @param d_model (int)
@@ -493,23 +466,19 @@ static int add_ffn_params(Module* module, int d_model, int dim_feedforward, Tens
     Tensor* t = tensor_empty(l1_w_shape, 2, config);
     if (t)
         nn_init_xavier(t, d_model, dim_feedforward);
-    *l1w = add_named_param(module, t, "linear1_weight");
-    if (!*l1w)
+    if (add_named_param(module, t, "linear1_weight", l1w) != 0)
         return -1;
 
-    *l1b = add_named_param(module, tensor_zeros(l1_b_shape, 1, config), "linear1_bias");
-    if (!*l1b)
+    if (add_named_param(module, tensor_zeros(l1_b_shape, 1, config), "linear1_bias", l1b) != 0)
         return -1;
 
     t = tensor_empty(l2_w_shape, 2, config);
     if (t)
         nn_init_xavier(t, dim_feedforward, d_model);
-    *l2w = add_named_param(module, t, "linear2_weight");
-    if (!*l2w)
+    if (add_named_param(module, t, "linear2_weight", l2w) != 0)
         return -1;
 
-    *l2b = add_named_param(module, tensor_zeros(l2_b_shape, 1, config), "linear2_bias");
-    return *l2b ? 0 : -1;
+    return add_named_param(module, tensor_zeros(l2_b_shape, 1, config), "linear2_bias", l2b);
 }
 
 /**
@@ -526,11 +495,9 @@ static int add_ffn_params(Module* module, int d_model, int dim_feedforward, Tens
 static int add_norm_pair(Module* module, int d_model, TensorConfig* config, const char* weight_name,
                          const char* bias_name, Parameter** weight, Parameter** bias) {
     int norm_shape[] = {d_model};
-    *weight          = add_named_param(module, tensor_ones(norm_shape, 1, config), weight_name);
-    if (!*weight)
+    if (add_named_param(module, tensor_ones(norm_shape, 1, config), weight_name, weight) != 0)
         return -1;
-    *bias = add_named_param(module, tensor_zeros(norm_shape, 1, config), bias_name);
-    return *bias ? 0 : -1;
+    return add_named_param(module, tensor_zeros(norm_shape, 1, config), bias_name, bias);
 }
 
 /**
@@ -683,31 +650,9 @@ TransformerEncoder* nn_transformer_encoder(int d_model, int nhead, int dim_feedf
     }
 
     TensorConfig config = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    int norm_shape[]    = {d_model};
-
-    Tensor* nw = tensor_ones(norm_shape, 1, &config);
-    if (!nw) {
-        module_free((Module*)enc);
+    if (add_norm_pair((Module*)enc, d_model, &config, "norm_weight", "norm_bias", &enc->norm_weight,
+                      &enc->norm_bias) != 0)
         return NULL;
-    }
-    if (module_add_parameter((Module*)enc, nw, "norm_weight", true) != 0) {
-        tensor_free(nw);
-        module_free((Module*)enc);
-        return NULL;
-    }
-    enc->norm_weight = module_get_parameter((Module*)enc, "norm_weight");
-
-    Tensor* nb = tensor_zeros(norm_shape, 1, &config);
-    if (!nb) {
-        module_free((Module*)enc);
-        return NULL;
-    }
-    if (module_add_parameter((Module*)enc, nb, "norm_bias", true) != 0) {
-        tensor_free(nb);
-        module_free((Module*)enc);
-        return NULL;
-    }
-    enc->norm_bias = module_get_parameter((Module*)enc, "norm_bias");
 
     return enc;
 }
@@ -958,31 +903,9 @@ TransformerDecoder* nn_transformer_decoder(int d_model, int nhead, int dim_feedf
     }
 
     TensorConfig config = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    int norm_shape[]    = {d_model};
-
-    Tensor* nw = tensor_ones(norm_shape, 1, &config);
-    if (!nw) {
-        module_free((Module*)dec);
+    if (add_norm_pair((Module*)dec, d_model, &config, "norm_weight", "norm_bias", &dec->norm_weight,
+                      &dec->norm_bias) != 0)
         return NULL;
-    }
-    if (module_add_parameter((Module*)dec, nw, "norm_weight", true) != 0) {
-        tensor_free(nw);
-        module_free((Module*)dec);
-        return NULL;
-    }
-    dec->norm_weight = module_get_parameter((Module*)dec, "norm_weight");
-
-    Tensor* nb = tensor_zeros(norm_shape, 1, &config);
-    if (!nb) {
-        module_free((Module*)dec);
-        return NULL;
-    }
-    if (module_add_parameter((Module*)dec, nb, "norm_bias", true) != 0) {
-        tensor_free(nb);
-        module_free((Module*)dec);
-        return NULL;
-    }
-    dec->norm_bias = module_get_parameter((Module*)dec, "norm_bias");
 
     return dec;
 }

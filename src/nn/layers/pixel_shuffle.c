@@ -141,30 +141,6 @@ static Tensor* pixel_unshuffle_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the PixelShuffle module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void pixel_shuffle_free(Module* module) {
-    PixelShuffle* layer = (PixelShuffle*)module;
-    if (!layer)
-        return;
-    cml_free(layer);
-}
-
-/**
- * Free the PixelUnshuffle module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void pixel_unshuffle_free(Module* module) {
-    PixelUnshuffle* layer = (PixelUnshuffle*)module;
-    if (!layer)
-        return;
-    cml_free(layer);
-}
-
-/**
  * Construct a PixelShuffle layer. NULL on non-positive upscale_factor or allocation failure.
  * @param upscale_factor (int)
  * @return (PixelShuffle*)
@@ -181,8 +157,7 @@ PixelShuffle* nn_pixel_shuffle(int upscale_factor) {
         return NULL;
     }
 
-    if (module_init((Module*)layer, "PixelShuffle", pixel_shuffle_forward, pixel_shuffle_free) !=
-        0) {
+    if (module_init((Module*)layer, "PixelShuffle", pixel_shuffle_forward, NULL) != 0) {
         cml_free(layer);
         return NULL;
     }
@@ -209,8 +184,7 @@ PixelUnshuffle* nn_pixel_unshuffle(int downscale_factor) {
         return NULL;
     }
 
-    if (module_init((Module*)layer, "PixelUnshuffle", pixel_unshuffle_forward,
-                    pixel_unshuffle_free) != 0) {
+    if (module_init((Module*)layer, "PixelUnshuffle", pixel_unshuffle_forward, NULL) != 0) {
         cml_free(layer);
         return NULL;
     }

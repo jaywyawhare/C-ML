@@ -52,13 +52,6 @@ static Tensor* flatten_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Flatten module (no owned parameters).
- * @param module (Module*)
- * @return (void)
- */
-static void flatten_free(Module* module) { cml_free(module); }
-
-/**
  * Construct a Flatten layer flattening dims [start_dim, end_dim]. NULL on failure.
  * @param start_dim (int)
  * @param end_dim (int)
@@ -69,7 +62,7 @@ Flatten* nn_flatten(int start_dim, int end_dim) {
     if (!fl)
         return NULL;
 
-    if (module_init((Module*)fl, "Flatten", flatten_forward, flatten_free) != 0) {
+    if (module_init((Module*)fl, "Flatten", flatten_forward, NULL) != 0) {
         cml_free(fl);
         return NULL;
     }

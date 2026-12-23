@@ -74,19 +74,6 @@ static Tensor* conv2d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the Conv2d module; owned parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void conv2d_free(Module* module) {
-    Conv2d* conv2d = (Conv2d*)module;
-    if (!conv2d)
-        return;
-
-    cml_free(conv2d);
-}
-
-/**
  * Construct a square-kernel grouped Conv2d with weight [out, in/groups, k, k], Kaiming-init.
  * @param in_channels (int)
  * @param out_channels (int)
@@ -112,7 +99,7 @@ Conv2d* nn_conv2d_grouped(int in_channels, int out_channels, int kernel_size, in
     if (!conv2d)
         return NULL;
 
-    if (module_init((Module*)conv2d, "Conv2d", conv2d_forward, conv2d_free) != 0) {
+    if (module_init((Module*)conv2d, "Conv2d", conv2d_forward, NULL) != 0) {
         cml_free(conv2d);
         return NULL;
     }
@@ -133,19 +120,13 @@ Conv2d* nn_conv2d_grouped(int in_channels, int out_channels, int kernel_size, in
     TensorConfig config =
         (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
     Tensor* weight = tensor_empty(weight_shape, 4, &config);
-    if (!weight) {
-        module_free((Module*)conv2d);
+    if (weight)
+        nn_init_kaiming(weight, in_channels / groups, kernel_size * kernel_size);
+    Parameter* weight_param = nn_add_weight_param((Module*)conv2d, weight);
+    if (!weight_param)
         return NULL;
-    }
-    nn_init_kaiming(weight, in_channels / groups, kernel_size * kernel_size);
+    conv2d->weight = weight_param;
 
-    if (module_add_parameter((Module*)conv2d, weight, "weight", true) != 0) {
-        tensor_free(weight);
-        module_free((Module*)conv2d);
-        return NULL;
-    }
-
-    conv2d->weight = module_get_parameter((Module*)conv2d, "weight");
     if (use_bias) {
         conv2d->bias = nn_add_bias_param((Module*)conv2d, out_channels, dtype, device, NULL);
         if (!conv2d->bias)

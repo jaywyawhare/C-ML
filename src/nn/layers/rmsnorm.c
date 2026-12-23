@@ -51,18 +51,6 @@ static Tensor* rmsnorm_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the RMSNorm module; the weight parameter is released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void rmsnorm_free(Module* module) {
-    RMSNorm* rn = (RMSNorm*)module;
-    if (!rn)
-        return;
-    module_free(module);
-}
-
-/**
  * Create an RMSNorm over a last dim of size normalized_shape; NULL on failure.
  * @param normalized_shape (int)
  * @param eps (float) - 1e-5 if not positive
@@ -80,7 +68,7 @@ RMSNorm* nn_rmsnorm(int normalized_shape, float eps, DType dtype, DeviceType dev
     if (!rn)
         return NULL;
 
-    if (module_init((Module*)rn, "RMSNorm", rmsnorm_forward, rmsnorm_free) != 0) {
+    if (module_init((Module*)rn, "RMSNorm", rmsnorm_forward, NULL) != 0) {
         cml_free(rn);
         return NULL;
     }
@@ -91,19 +79,9 @@ RMSNorm* nn_rmsnorm(int normalized_shape, float eps, DType dtype, DeviceType dev
     int weight_shape[]   = {normalized_shape};
     TensorConfig config =
         (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    Tensor* weight = tensor_ones(weight_shape, 1, &config);
-    if (!weight) {
-        module_free((Module*)rn);
+    Parameter* weight = nn_add_weight_param((Module*)rn, tensor_ones(weight_shape, 1, &config));
+    if (!weight)
         return NULL;
-    }
-
-    if (module_add_parameter((Module*)rn, weight, "weight", true) != 0) {
-        tensor_free(weight);
-        module_free((Module*)rn);
-        return NULL;
-    }
-
-    rn->weight = module_get_parameter((Module*)rn, "weight");
-
+    rn->weight = weight;
     return rn;
 }

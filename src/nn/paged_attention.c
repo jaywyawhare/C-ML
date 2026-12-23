@@ -59,34 +59,24 @@ CMLPagedKVCache* cml_paged_kv_cache_create(int max_blocks, int max_sequences, in
         return NULL;
     }
 
+    cache->num_blocks = max_blocks;
     size_t buf_floats = block_buf_size(cache);
     for (int i = 0; i < max_blocks; i++) {
         cache->blocks[i].key_data   = (float*)cml_calloc(buf_floats, sizeof(float));
         cache->blocks[i].value_data = (float*)cml_calloc(buf_floats, sizeof(float));
         if (!cache->blocks[i].key_data || !cache->blocks[i].value_data) {
             LOG_ERROR("cml_paged_kv_cache_create: block %d data allocation failed", i);
-            for (int j = 0; j <= i; j++) {
-                cml_free(cache->blocks[j].key_data);
-                cml_free(cache->blocks[j].value_data);
-            }
-            cml_free(cache->blocks);
-            cml_free(cache);
+            cml_paged_kv_cache_free(cache);
             return NULL;
         }
         cache->blocks[i].block_id   = i;
         cache->blocks[i].num_tokens = 0;
         cache->blocks[i].in_use     = false;
     }
-    cache->num_blocks = max_blocks;
-    cache->free_list  = (int*)cml_malloc((size_t)max_blocks * sizeof(int));
+    cache->free_list = (int*)cml_malloc((size_t)max_blocks * sizeof(int));
     if (!cache->free_list) {
         LOG_ERROR("cml_paged_kv_cache_create: free list allocation failed");
-        for (int i = 0; i < max_blocks; i++) {
-            cml_free(cache->blocks[i].key_data);
-            cml_free(cache->blocks[i].value_data);
-        }
-        cml_free(cache->blocks);
-        cml_free(cache);
+        cml_paged_kv_cache_free(cache);
         return NULL;
     }
     for (int i = 0; i < max_blocks; i++) {
@@ -96,13 +86,7 @@ CMLPagedKVCache* cml_paged_kv_cache_create(int max_blocks, int max_sequences, in
     cache->sequences  = (CMLBlockTable*)cml_calloc((size_t)max_sequences, sizeof(CMLBlockTable));
     if (!cache->sequences) {
         LOG_ERROR("cml_paged_kv_cache_create: sequence table allocation failed");
-        cml_free(cache->free_list);
-        for (int i = 0; i < max_blocks; i++) {
-            cml_free(cache->blocks[i].key_data);
-            cml_free(cache->blocks[i].value_data);
-        }
-        cml_free(cache->blocks);
-        cml_free(cache);
+        cml_paged_kv_cache_free(cache);
         return NULL;
     }
     cache->num_sequences = 0;

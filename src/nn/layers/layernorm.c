@@ -49,19 +49,6 @@ static Tensor* layernorm_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the LayerNorm module; affine parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void layernorm_free(Module* module) {
-    LayerNorm* ln = (LayerNorm*)module;
-    if (!ln)
-        return;
-
-    module_free(module);
-}
-
-/**
  * Create a LayerNorm over a last dim of size normalized_shape; NULL on failure.
  * @param normalized_shape (int)
  * @param eps (float) - 1e-5 if not positive
@@ -80,7 +67,7 @@ LayerNorm* nn_layernorm(int normalized_shape, float eps, bool affine, DType dtyp
     LayerNorm* ln = cml_malloc(sizeof(LayerNorm));
     if (!ln)
         return NULL;
-    if (module_init((Module*)ln, "LayerNorm", layernorm_forward, layernorm_free) != 0) {
+    if (module_init((Module*)ln, "LayerNorm", layernorm_forward, NULL) != 0) {
         cml_free(ln);
         return NULL;
     }

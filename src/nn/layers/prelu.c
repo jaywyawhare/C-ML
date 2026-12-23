@@ -48,13 +48,6 @@ static Tensor* prelu_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the PReLU module; the alpha parameter is released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void prelu_free(Module* module) { cml_free(module); }
-
-/**
  * Create a PReLU layer with num_parameters slopes set to init; NULL on failure.
  * @param num_parameters (int) - 1 if not positive
  * @param init (float)
@@ -70,7 +63,7 @@ PReLU* nn_prelu(int num_parameters, float init, DType dtype, DeviceType device) 
     if (!prelu)
         return NULL;
 
-    if (module_init((Module*)prelu, "PReLU", prelu_forward, prelu_free) != 0) {
+    if (module_init((Module*)prelu, "PReLU", prelu_forward, NULL) != 0) {
         cml_free(prelu);
         return NULL;
     }

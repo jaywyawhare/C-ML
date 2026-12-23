@@ -38,16 +38,6 @@ static Tensor* instancenorm2d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the InstanceNorm2d module; affine parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void instancenorm2d_free(Module* module) {
-    if (module)
-        cml_free(module);
-}
-
-/**
  * Create an InstanceNorm2d layer over num_features channels; NULL on failure.
  * @param num_features (int)
  * @param eps (float) - 1e-5 if not positive
@@ -62,8 +52,7 @@ InstanceNorm2d* nn_instancenorm2d(int num_features, float eps, bool affine, DTyp
     if (!in)
         return NULL;
 
-    if (module_init((Module*)in, "InstanceNorm2d", instancenorm2d_forward, instancenorm2d_free) !=
-        0) {
+    if (module_init((Module*)in, "InstanceNorm2d", instancenorm2d_forward, NULL) != 0) {
         cml_free(in);
         return NULL;
     }

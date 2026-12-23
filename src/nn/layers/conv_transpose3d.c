@@ -55,18 +55,6 @@ Tensor* conv_transpose3d_forward(Module* module, Tensor* input) {
 }
 
 /**
- * Free the ConvTranspose3d module; owned parameters are released by module_free.
- * @param module (Module*)
- * @return (void)
- */
-static void conv_transpose3d_free(Module* module) {
-    ConvTranspose3d* layer = (ConvTranspose3d*)module;
-    if (!layer)
-        return;
-    cml_free(layer);
-}
-
-/**
  * Create a ConvTranspose3d with weight [in_channels, out_channels, k, k, k]; NULL on failure.
  * @param in_channels (int)
  * @param out_channels (int)
@@ -88,8 +76,7 @@ ConvTranspose3d* nn_conv_transpose3d(int in_channels, int out_channels, int kern
         return NULL;
     }
 
-    if (module_init((Module*)layer, "ConvTranspose3d", conv_transpose3d_forward,
-                    conv_transpose3d_free) != 0) {
+    if (module_init((Module*)layer, "ConvTranspose3d", conv_transpose3d_forward, NULL) != 0) {
         cml_free(layer);
         return NULL;
     }
