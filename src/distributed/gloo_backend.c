@@ -38,15 +38,14 @@ typedef struct GlooContext {
 static GlooContext* g_gloo_ctx = NULL;
 
 /**
- * Resolve the context to use: the passed @p ctx, or the file-static fallback
- * when distributed.c calls ops with a NULL ctx.
+ * Return the given context, or the global one if it is NULL.
  * @param ctx (void*)
  * @return (GlooContext*)
  */
 static GlooContext* get_gloo_ctx(void* ctx) { return ctx ? (GlooContext*)ctx : g_gloo_ctx; }
 
-/** Tune a peer socket for all-reduce: disable Nagle (low latency for the ring's small messages)
- * and enlarge the send/recv buffers (high throughput for large tensors over high-latency links).
+/**
+ * Disable Nagle's algorithm and set 4 MiB send and receive buffers on a peer socket.
  * @param fd (int)
  * @return (void)
  */
@@ -82,8 +81,7 @@ static int send_all(int fd, const void* buf, size_t len) {
 }
 
 /**
- * Receive exactly @p len bytes from @p fd, looping over short reads and
- * retrying on EINTR. Returns 0 on success, -1 on error or peer close.
+ * Receive exactly len bytes from a socket; 0 on success, -1 on error or if the peer closed.
  * @param fd (int)
  * @param buf (void*)
  * @param len (size_t)
@@ -245,8 +243,7 @@ static DistWork* gloo_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx
 }
 
 /**
- * Wait on a Gloo work handle. Since every Gloo collective runs synchronously,
- * the work is already complete; returns its error code, or -1 if not.
+ * Return a work handle's error code, or -1 if it is not complete.
  * @param work (DistWork*)
  * @return (int)
  */
@@ -262,8 +259,7 @@ static int gloo_wait(DistWork* work) {
 }
 
 /**
- * All-reduce @p tensor in place over the TCP peer mesh via ring all-reduce; a
- * no-op (apart from optional averaging) at world_size <= 1.
+ * Reduce a float32 tensor in place across ranks over the TCP ring; 0 on success.
  * @param tensor (Tensor*)
  * @param op (DistReduceOp)
  * @param ctx (void*)
@@ -300,8 +296,7 @@ static int gloo_allreduce(Tensor* tensor, DistReduceOp op, void* ctx) {
 #define GLOO_TAG_GATHER 1000002
 
 /**
- * Broadcast @p tensor from @p src_rank: root sends to each peer in turn,
- * everyone else receives from root. Sequential, so deadlock-free.
+ * Broadcast a tensor from src_rank, which sends to each peer in turn; 0 on success, -1 on error.
  * @param tensor (Tensor*)
  * @param src_rank (int)
  * @param ctx (void*)
@@ -337,8 +332,7 @@ static int gloo_broadcast(Tensor* tensor, int src_rank, void* ctx) {
 }
 
 /**
- * All-gather: place this rank's @p input at output[rank], then exchange with
- * every peer (lower rank sends first) so each output slot holds its rank's data.
+ * Gather every rank's input into output, one peer at a time; 0 on success, -1 on error.
  * @param output (Tensor**)
  * @param input (Tensor*)
  * @param ctx (void*)
@@ -390,8 +384,7 @@ static int gloo_allgather(Tensor** output, Tensor* input, void* ctx) {
 }
 
 /**
- * Reduce-scatter float32 @p input (world_size equal slices) with a ring reduce-scatter, leaving
- * this rank's reduced slice in @p output.
+ * Reduce float32 input, world_size equal slices, and store this rank's slice in output.
  * @param output (Tensor*)
  * @param input (Tensor*)
  * @param op (DistReduceOp)
@@ -439,8 +432,7 @@ static int gloo_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, v
 }
 
 /**
- * Barrier via a one-byte token handshake: rank 0 collects a token from every
- * peer then releases them all. No-op at world_size <= 1.
+ * Wait until all ranks arrive, coordinated by rank 0; 0 on success, -1 on error.
  * @param ctx (void*)
  * @return (int)
  */
@@ -467,8 +459,8 @@ static int gloo_barrier(void* ctx) {
     return 0;
 }
 
-/** Resolve the connect address of a peer rank: the rank-th entry of a comma-separated GLOO_PEERS
- * list when set (true multi-host), else the single MASTER_ADDR (same-host multi-port fallback).
+/**
+ * Write a peer's address: its entry in the comma-separated GLOO_PEERS, else MASTER_ADDR.
  * @param gctx (const GlooContext*)
  * @param peer (int)
  * @param out (char*)

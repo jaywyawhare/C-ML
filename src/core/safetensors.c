@@ -127,8 +127,7 @@ static int find_tensor(SafeTensorsContext* ctx, const char* name) {
 }
 
 /**
- * Fill `info` from one tensor entry of the header; false unless it has a known dtype, a shape of
- * at most 8 non-negative int dims and two ordered non-negative data_offsets.
+ * Fill info from one header entry; false on an unknown dtype or invalid shape or offsets.
  * @param entry (const CMLJsonValue*)
  * @param name (const char*)
  * @param info (SafeTensorInfo*)
@@ -165,8 +164,7 @@ static bool parse_tensor_info(const CMLJsonValue* entry, const char* name, SafeT
 }
 
 /**
- * Open a safetensors file for reading: reads the 8-byte header size and parses the
- * JSON header into per-tensor name/dtype/shape/offset records (__metadata__ skipped).
+ * Open a safetensors file and parse its header, skipping __metadata__; NULL on error.
  * @param filepath (const char*)
  * @return (SafeTensorsContext*)
  */
@@ -322,8 +320,7 @@ static int safetensors_flush(SafeTensorsContext* ctx) {
 }
 
 /**
- * Close the context. For write contexts, first flushes the JSON header and
- * buffered tensor data to the file. Frees all owned resources.
+ * Close the context and free it, first writing out the file if it was opened for writing.
  * @param ctx (SafeTensorsContext*)
  * @return (void)
  */
@@ -486,8 +483,7 @@ fail:
 }
 
 /**
- * Save a module's parameters and buffers (under a "buffers." prefix) to a
- * safetensors file so running stats survive a round trip.
+ * Save a module's parameters and buffers to a safetensors file; 0 on success, -1 on error.
  * @param module (Module*)
  * @param filepath (const char*)
  * @return (int)
@@ -566,8 +562,7 @@ static int load_key(SafeTensorsContext* ctx, const char* key, Tensor* target, bo
 }
 
 /**
- * Load module parameters and optional buffers from a safetensors file; returns -1 on a missing or
- * mismatched key.
+ * Load parameters and any saved buffers from a safetensors file; -1 on a missing or bad parameter.
  * @param module (Module*)
  * @param filepath (const char*)
  * @return (int)

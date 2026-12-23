@@ -143,8 +143,7 @@ int cml_dist_get_world_size(void) { return g_default_group ? g_default_group->wo
 bool cml_dist_is_initialized(void) { return g_default_group && g_default_group->initialized; }
 
 /**
- * Tear down the backend and release the default process group. Thread-safe and
- * a no-op if nothing was initialized.
+ * Destroy the backend and the default process group; does nothing if not initialized.
  * @return (void)
  */
 void cml_dist_destroy(void) {
@@ -166,8 +165,7 @@ void cml_dist_destroy(void) {
 }
 
 /**
- * Reduce @p tensor in place across all ranks with @p op. Dispatches to the
- * active backend; returns -1 if uninitialized or the op is unsupported.
+ * Reduce a tensor in place across all ranks; 0 on success, -1 if uninitialized or unsupported.
  * @param tensor (Tensor*)
  * @param op (DistReduceOp)
  * @return (int)
@@ -184,8 +182,7 @@ int cml_dist_allreduce(Tensor* tensor, DistReduceOp op) {
 }
 
 /**
- * Broadcast @p tensor from @p src_rank to every rank in place. Returns -1 if
- * uninitialized or unsupported by the backend.
+ * Broadcast a tensor in place from src_rank; -1 if uninitialized or unsupported.
  * @param tensor (Tensor*)
  * @param src_rank (int)
  * @return (int)
@@ -200,9 +197,8 @@ int cml_dist_broadcast(Tensor* tensor, int src_rank) {
 }
 
 /**
- * Gather each rank's @p input into the per-rank @p output array on all ranks.
- * Returns -1 if uninitialized or unsupported by the backend.
- * @param output (Tensor**)
+ * Gather every rank's input on all ranks; -1 if uninitialized or unsupported.
+ * @param output (Tensor**) - one tensor per rank
  * @param input (Tensor*)
  * @return (int)
  */
@@ -216,8 +212,7 @@ int cml_dist_allgather(Tensor** output, Tensor* input) {
 }
 
 /**
- * Block until all ranks reach the barrier. Returns 0 (treated as a no-op) if
- * the backend has no barrier op, -1 if uninitialized.
+ * Wait until all ranks arrive; 0 if the backend has no barrier, -1 if uninitialized.
  * @return (int)
  */
 int cml_dist_barrier(void) {
@@ -230,8 +225,7 @@ int cml_dist_barrier(void) {
 }
 
 /**
- * Point-to-point send of @p tensor to @p dst_rank with message @p tag. Returns
- * -1 if uninitialized or the backend lacks send.
+ * Send a tensor to dst_rank; -1 if uninitialized or unsupported.
  * @param tensor (Tensor*)
  * @param dst_rank (int)
  * @param tag (int)
@@ -246,8 +240,7 @@ int cml_dist_send(Tensor* tensor, int dst_rank, int tag) {
 }
 
 /**
- * Point-to-point receive into @p tensor from @p src_rank matching @p tag.
- * Returns -1 if uninitialized or the backend lacks recv.
+ * Receive a tensor from src_rank; -1 if uninitialized or unsupported.
  * @param tensor (Tensor*)
  * @param src_rank (int)
  * @param tag (int)
@@ -284,8 +277,7 @@ DistWork* cml_dist_allreduce_async(Tensor* tensor, DistReduceOp op) {
 }
 
 /**
- * Block until @p work finishes and return its error code; returns immediately
- * for an already-completed handle.
+ * Wait for an async operation to finish and return its error code; -1 if work is NULL.
  * @param work (DistWork*)
  * @return (int)
  */

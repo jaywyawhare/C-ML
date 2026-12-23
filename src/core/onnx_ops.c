@@ -63,8 +63,7 @@ static Tensor* tensor_map_get(TensorMap* map, const char* name) {
 }
 
 /**
- * Bind @p name (borrowed from the model, which outlives the map) to @p t, growing the table
- * to keep it at most half full; false when out of memory.
+ * Bind a name to a tensor in the map, borrowing the name; false when out of memory.
  * @param map (TensorMap*)
  * @param name (const char*)
  * @param t (Tensor*)
@@ -217,8 +216,7 @@ static Tensor* inp(const CMLONNXNode* node, TensorMap* map, int idx) {
 }
 
 /**
- * Realized float32 payload of an optional input; NULL when absent or not float32, so a
- * narrower dtype is never read past its end through a float pointer.
+ * Return the computed float32 data of a tensor; NULL if absent or not float32.
  * @param t (Tensor*)
  * @param count (int*)
  * @return (const float*)
@@ -270,8 +268,7 @@ static long long operand_int(const Tensor* t, int i) {
 }
 
 /**
- * Realize an integer operand and report its length. NULL-safe: returns false and
- * leaves *count at 0 when the operand is absent.
+ * Compute an integer operand and report its length; false if it is absent or has no data.
  * @param t (Tensor*)
  * @param count (int*)
  * @return (bool)
@@ -305,8 +302,7 @@ static double operand_num(const Tensor* t, int i) {
 }
 
 /**
- * Copy up to `max` elements of an integer operand into `out`, honouring its
- * dtype. Returns the number written, or -1 when the operand is absent.
+ * Copy up to max values of an integer operand; returns the count, or -1 if absent.
  * @param t (Tensor*)
  * @param out (int*)
  * @param max (int)
@@ -632,8 +628,7 @@ static bool window_params_valid(const int* ks, const int* st, const int* dl, con
 }
 
 /**
- * ONNX Conv (2-D): maps kernel_shape/strides/pads/dilations/group and auto_pad onto
- * Conv2DParams. Asymmetric or odd-split SAME padding is refused, not approximated.
+ * Run an ONNX 2-D Conv; NULL for asymmetric padding, which is not supported.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
  * @return (Tensor*)
@@ -1828,8 +1823,7 @@ typedef enum {
 } ResizeCoordMode;
 
 /**
- * Map output index @p o back to source index/weights for one axis, per the
- * coordinate-transformation mode and (for nearest) the rounding rule.
+ * Map one output index of a resize to its two source indices and weights along an axis.
  * @param in_size (int)
  * @param out_size (int)
  * @param linear (bool)
@@ -2022,12 +2016,11 @@ static Tensor* op_resize(const CMLONNXNode* n, TensorMap* m) {
 }
 
 /**
- * Reduce-family axes: opset < 13 carried them in the "axes" attribute,
- * newer opsets pass them as an optional second input.
+ * Read reduction axes from the second input or the attribute; returns the count, or -1 on error.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
  * @param ndim (int)
- * @param axes (int*)
+ * @param axes (int*) - receives non-negative axes, room for 8
  * @return (int)
  */
 static int reduce_axes(const CMLONNXNode* n, TensorMap* m, int ndim, int* axes) {
@@ -2211,8 +2204,7 @@ static Tensor* op_leaky_relu(const CMLONNXNode* n, TensorMap* m) {
 }
 
 /**
- * PReLU(x, slope) = max(x, 0) + slope * min(x, 0). The slope broadcasts
- * against x with its single axis on dim 1 (the channel axis).
+ * PReLU: max(x, 0) + slope * min(x, 0); a lower-rank slope applies per channel (dim 1).
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
  * @return (Tensor*)
@@ -2301,8 +2293,7 @@ static Tensor* split_piece(Tensor* x, int axis, int start, int end) {
 }
 
 /**
- * Import an ONNX Split node: every piece is owned by the map, outputs 1.. are bound here and
- * output 0 is returned for the caller to bind.
+ * Run an ONNX Split: binds outputs 1 and up in the map and returns output 0.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
  * @return (Tensor*)
@@ -2704,8 +2695,7 @@ static bool onnx_name_consumed(const CMLONNXGraph* g, int from, const char* name
 }
 
 /**
- * Execute a loaded model: seed the tensor map with initializers and inputs, run each
- * node in order, then collect graph outputs. Returns 0, or a negative code on error.
+ * Run a loaded model on the inputs and collect its outputs; 0 on success, negative on error.
  * @param model (CMLONNXModel*)
  * @param inputs (Tensor**)
  * @param num_inputs (int)

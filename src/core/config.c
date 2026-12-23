@@ -117,8 +117,7 @@ static void temp_dir_init(void) {
 }
 
 /**
- * Return the directory for temporary files: $TMPDIR (TMP/TEMP on Windows), else /tmp, with no
- * trailing slash. Resolved once on first call; the string is static.
+ * Return the temporary directory: $TMPDIR (TMP or TEMP on Windows), else /tmp; no trailing slash.
  * @return (const char*)
  */
 const char* cml_temp_dir(void) {

@@ -78,8 +78,7 @@ typedef struct {
 #endif
 
 /**
- * Create a disk backend rooted at base_path; for async mode, set up the
- * io_uring ring when available, otherwise warn and fall back to sync reads.
+ * Create a disk backend rooted at base_path; async mode falls back to sync without io_uring.
  * @param base_path (const char*)
  * @param mode (CMLDiskIOMode)
  * @return (CMLDiskBackend*)
@@ -146,8 +145,7 @@ void cml_disk_backend_free(CMLDiskBackend* backend) {
 }
 
 /**
- * Atomically write a host tensor (executed and densified) to "<name>.cml_tensor": header plus raw
- * dtype bytes.
+ * Write a host tensor atomically to "<name>.cml_tensor"; 0 on success, -1 on error.
  * @param backend (CMLDiskBackend*)
  * @param name (const char*)
  * @param tensor (Tensor*)
@@ -197,8 +195,7 @@ int cml_disk_save_tensor(CMLDiskBackend* backend, const char* name, Tensor* tens
 }
 
 /**
- * Load a tensor saved by cml_disk_save_tensor, validating the header and
- * honoring the recorded dtype.
+ * Load a tensor saved by cml_disk_save_tensor in its saved dtype; NULL if missing or invalid.
  * @param backend (CMLDiskBackend*)
  * @param name (const char*)
  * @return (Tensor*)
@@ -264,8 +261,7 @@ Tensor* cml_disk_load_tensor(CMLDiskBackend* backend, const char* name) {
 }
 
 /**
- * Open a saved tensor as a lazily-mapped CMLDiskTensor, mmap'ing the file where
- * supported and recording metadata for a stdio fallback otherwise.
+ * Open a saved tensor memory-mapped, or for stdio reads where mmap is unsupported; NULL on error.
  * @param backend (CMLDiskBackend*)
  * @param name (const char*)
  * @return (CMLDiskTensor*)
@@ -411,8 +407,7 @@ Tensor* cml_disk_tensor_to_tensor(CMLDiskTensor* dt) {
 }
 
 /**
- * Queue an async read of a saved tensor's data via io_uring, or read it
- * synchronously when io_uring is unavailable.
+ * Queue a read of a saved tensor's data, or read it now without io_uring; 0 on success.
  * @param backend (CMLDiskBackend*)
  * @param name (const char*)
  * @param buffer (void*)
@@ -480,8 +475,7 @@ int cml_disk_async_read(CMLDiskBackend* backend, const char* name, void* buffer,
 }
 
 /**
- * Block until all outstanding io_uring reads complete, detecting short reads;
- * a no-op on the synchronous path.
+ * Wait for all queued reads to finish; 0 if every read was complete, -1 otherwise.
  * @param backend (CMLDiskBackend*)
  * @return (int)
  */

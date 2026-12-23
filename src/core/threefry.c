@@ -7,8 +7,7 @@
 static const uint64_t SKEIN_KS_PARITY = 0x1BD11BDAA9FC1A22ULL;
 
 /**
- * Threefry-2x64-20 counter-based PRF: 20 rounds mixing the 128-bit counter
- * under the key, with the Skein key schedule injected every fourth round.
+ * Compute one Threefry-2x64-20 block: 128 pseudorandom bits from a key and a counter.
  * @param key (const uint64_t[2])
  * @param ctr (uint64_t[2])
  * @param out (uint64_t[2])

@@ -40,7 +40,7 @@ static Tensor* forward_unary(Tensor* a, UOpType type) {
 }
 
 /**
- * Elementwise a + b, broadcast and dtype-promoted (lazy). @see uop_add
+ * Elementwise a + b, broadcast and dtype-promoted (lazy).
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -48,7 +48,7 @@ static Tensor* forward_unary(Tensor* a, UOpType type) {
 Tensor* tensor_add(Tensor* a, Tensor* b) { return uop_add(a, b); }
 
 /**
- * Elementwise a - b, broadcast and dtype-promoted (lazy). @see uop_sub
+ * Elementwise a - b, broadcast and dtype-promoted (lazy).
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -56,7 +56,7 @@ Tensor* tensor_add(Tensor* a, Tensor* b) { return uop_add(a, b); }
 Tensor* tensor_sub(Tensor* a, Tensor* b) { return uop_sub(a, b); }
 
 /**
- * Elementwise a * b, broadcast and dtype-promoted (lazy). @see uop_mul
+ * Elementwise a * b, broadcast and dtype-promoted (lazy).
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -64,7 +64,7 @@ Tensor* tensor_sub(Tensor* a, Tensor* b) { return uop_sub(a, b); }
 Tensor* tensor_mul(Tensor* a, Tensor* b) { return uop_mul(a, b); }
 
 /**
- * Elementwise a / b, broadcast and dtype-promoted (lazy). @see uop_div
+ * Elementwise a / b, broadcast and dtype-promoted (lazy).
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -72,7 +72,7 @@ Tensor* tensor_mul(Tensor* a, Tensor* b) { return uop_mul(a, b); }
 Tensor* tensor_div(Tensor* a, Tensor* b) { return uop_div(a, b); }
 
 /**
- * Elementwise a ^ b (lazy). @see uop_pow
+ * Elementwise a ^ b (lazy).
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -112,7 +112,7 @@ Tensor* tensor_log(Tensor* a) { return forward_unary(a, UOP_LOG); }
 Tensor* tensor_sqrt(Tensor* a) { return forward_unary(a, UOP_SQRT); }
 
 /**
- * Elementwise sine (lazy). @see uop_sin
+ * Elementwise sine (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -123,7 +123,7 @@ Tensor* tensor_sin(Tensor* a) {
 }
 
 /**
- * Elementwise cosine (lazy). @see uop_cos
+ * Elementwise cosine (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -134,7 +134,7 @@ Tensor* tensor_cos(Tensor* a) {
 }
 
 /**
- * Elementwise tangent (lazy). @see uop_tan
+ * Elementwise tangent (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -145,7 +145,7 @@ Tensor* tensor_tan(Tensor* a) {
 }
 
 /**
- * Elementwise hyperbolic tangent activation (lazy). @see uop_tanh
+ * Elementwise hyperbolic tangent activation (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -156,7 +156,7 @@ Tensor* tensor_tanh(Tensor* a) {
 }
 
 /**
- * ReLU activation, max(0, a) (lazy). @see uop_relu
+ * ReLU activation, max(0, a) (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -167,7 +167,7 @@ Tensor* tensor_relu(Tensor* a) {
 }
 
 /**
- * Logistic sigmoid activation (lazy). @see uop_sigmoid
+ * Logistic sigmoid activation (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -178,7 +178,7 @@ Tensor* tensor_sigmoid(Tensor* a) {
 }
 
 /**
- * Leaky ReLU with the given negative-region slope (lazy). @see uop_leaky_relu
+ * Leaky ReLU with the given negative-region slope (lazy).
  * @param a (Tensor*)
  * @param negative_slope (float)
  * @return (Tensor*)
@@ -316,8 +316,7 @@ Tensor* tensor_min(Tensor* a, int dim, bool keepdim) {
 }
 
 /**
- * Swap axes dim0 and dim1 via a permutation (lazy); negative dims default to the last two
- * axes. Errors on out-of-range dims.
+ * Swap two axes of a tensor (lazy); a negative dim0 means axis ndim-2, a negative dim1 the last.
  * @param a (Tensor*)
  * @param dim0 (int)
  * @param dim1 (int)
@@ -360,8 +359,7 @@ Tensor* tensor_transpose(Tensor* a, int dim0, int dim1) {
 }
 
 /**
- * Batched matrix multiply recorded into the lazy graph; batch dims broadcast numpy-style, and
- * each operand's batch must equal the broadcast batch or be a single shared matrix.
+ * Matrix multiply (lazy) with broadcast batch dims; a single matrix may be shared by the batch.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -437,8 +435,7 @@ Tensor* tensor_matmul(Tensor* a, Tensor* b) {
 }
 
 /**
- * Variance over dim as mean of squared deviations; unbiased divides by N-1 (guarded against
- * N<=1), biased by N. Built from sub/mul/reduce so it is differentiable.
+ * Differentiable variance over dim, divided by N-1 if unbiased (at least 1), else by N.
  * @param a (Tensor*)
  * @param dim (int)
  * @param unbiased (bool)
@@ -568,7 +565,7 @@ Tensor* tensor_argmin(Tensor* a, int dim) {
 bool tensor_has_grad(Tensor* a) { return a && a->grad != NULL; }
 
 /**
- * ELU activation with the given alpha (lazy). @see uop_elu
+ * ELU activation with the given alpha (lazy).
  * @param a (Tensor*)
  * @param alpha (float)
  * @return (Tensor*)
@@ -580,7 +577,7 @@ Tensor* tensor_elu(Tensor* a, float alpha) {
 }
 
 /**
- * SELU (scaled ELU) activation (lazy). @see uop_selu
+ * SELU (scaled ELU) activation (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -591,7 +588,7 @@ Tensor* tensor_selu(Tensor* a) {
 }
 
 /**
- * Mish activation (lazy). @see uop_mish
+ * Mish activation (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -602,7 +599,7 @@ Tensor* tensor_mish(Tensor* a) {
 }
 
 /**
- * SiLU / swish activation (lazy). @see uop_silu
+ * SiLU / swish activation (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -613,7 +610,7 @@ Tensor* tensor_silu(Tensor* a) {
 }
 
 /**
- * Hard-swish activation (lazy). @see uop_hardswish
+ * Hard-swish activation (lazy).
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -624,7 +621,7 @@ Tensor* tensor_hardswish(Tensor* a) {
 }
 
 /**
- * Sort values along dim, ascending or descending (lazy). @see uop_sort
+ * Sort values along dim, ascending or descending (lazy).
  * @param a (Tensor*)
  * @param dim (int)
  * @param descending (bool)
@@ -653,7 +650,7 @@ Tensor* tensor_topk(Tensor* a, int k, int dim, bool largest, bool sorted) {
 }
 
 /**
- * Select the elements of a where mask is true, flattened (lazy). @see uop_masked_select
+ * Select the elements of a where mask is true, flattened (lazy).
  * @param a (Tensor*)
  * @param mask (Tensor*)
  * @return (Tensor*)
@@ -665,11 +662,10 @@ Tensor* tensor_masked_select(Tensor* a, Tensor* mask) {
 }
 
 /**
- * Build coordinate grids from the input 1-D tensors; writes the output count to
- * num_outputs and returns a newly allocated array of tensors. @see uop_meshgrid
+ * Build coordinate grids from 1-D tensors; returns a new array of tensors, or NULL on error.
  * @param tensors (Tensor**)
  * @param num_tensors (int)
- * @param num_outputs (int*)
+ * @param num_outputs (int*) - receives the array length
  * @return (Tensor**)
  */
 Tensor** tensor_meshgrid(Tensor** tensors, int num_tensors, int* num_outputs) {
@@ -679,7 +675,7 @@ Tensor** tensor_meshgrid(Tensor** tensors, int num_tensors, int* num_outputs) {
 }
 
 /**
- * Extract the diagonal spanning dim1 and dim2 at the given offset (lazy). @see uop_diagonal
+ * Extract the diagonal spanning dim1 and dim2 at the given offset (lazy).
  * @param a (Tensor*)
  * @param offset (int)
  * @param dim1 (int)
@@ -711,7 +707,7 @@ Tensor* tensor_lerp(Tensor* a, Tensor* b, float weight) {
 }
 
 /**
- * Elementwise integer (floor) division (lazy). @see uop_idiv
+ * Elementwise integer (floor) division (lazy).
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)
@@ -723,7 +719,7 @@ Tensor* tensor_idiv(Tensor* a, Tensor* b) {
 }
 
 /**
- * Elementwise modulo (lazy). @see uop_mod
+ * Elementwise modulo (lazy).
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @return (Tensor*)

@@ -7,8 +7,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Read a big-endian 32-bit unsigned integer from the stream (IDX files are
- * big-endian). Returns 0 on a short read.
+ * Read a big-endian 32-bit integer; returns 0 on a short read.
  * @param f (FILE*)
  * @return (uint32_t)
  */

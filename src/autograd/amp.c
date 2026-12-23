@@ -13,8 +13,7 @@
 static _Thread_local DType g_autocast_dtype = DTYPE_FLOAT16;
 
 /**
- * Target-dtype selector: read once from CML_AMP_DTYPE ("bf16"/"bfloat16"
- * selects BFLOAT16). Default stays FLOAT16.
+ * Return the AMP dtype from CML_AMP_DTYPE, read once: BFLOAT16 for bf16/bfloat16, else FLOAT16.
  * @return (int)
  */
 static int autocast_env_dtype(void) {
@@ -47,8 +46,7 @@ static void autocast_resolve_dtype(void) {
 DType autocast_default_dtype(void) { return (DType)autocast_env_dtype(); }
 
 /**
- * Override this thread's AMP dtype (read by GradScaler), marking it resolved so env lookup is
- * skipped.
+ * Set this thread's AMP dtype, overriding the CML_AMP_DTYPE environment variable.
  * @param dtype (DType)
  * @return (void)
  */
@@ -67,8 +65,7 @@ DType autocast_get_dtype(void) {
 }
 
 /**
- * Allocate a loss-scale controller; non-positive arguments fall back to defaults
- * (scale 65536, growth 2x, backoff 0.5x, interval 2000). Returns NULL on OOM.
+ * Create a loss-scale controller; arguments <= 0 use 65536, 2, 0.5 and 2000. NULL on OOM.
  * @param init_scale (float)
  * @param growth_factor (float)
  * @param backoff_factor (float)
@@ -105,8 +102,7 @@ void grad_scaler_free(GradScaler* scaler) {
 }
 
 /**
- * Multiply the loss by the current scale so fp16 gradients do not underflow. Returns a
- * new tensor, or the loss unchanged under bf16 (where scaling is unnecessary); NULL on error.
+ * Return the loss times the current scale, or the loss itself under bf16; NULL on error.
  * @param scaler (GradScaler*)
  * @param loss (Tensor*)
  * @return (Tensor*)
@@ -135,8 +131,7 @@ Tensor* grad_scaler_scale(GradScaler* scaler, Tensor* loss) {
 }
 
 /**
- * Divide each parameter gradient in place by the scale factor, setting found_inf if any
- * inf/nan is seen so the following step can be skipped.
+ * Divide every gradient in place by the scale and set found_inf if any value is inf or NaN.
  * @param scaler (GradScaler*)
  * @param params (Parameter**)
  * @param num_params (int)
@@ -205,8 +200,7 @@ void grad_scaler_step(GradScaler* scaler, void (*step_fn)(void*), void* optimize
 }
 
 /**
- * Adapt the scale after a step: back off (clamped to >= 1) on inf/nan, otherwise grow by
- * growth_factor once growth_interval clean steps elapse (clamped to 2^32).
+ * Lower the scale after inf/NaN (at least 1) or raise it after enough clean steps (at most 2^32).
  * @param scaler (GradScaler*)
  * @return (void)
  */

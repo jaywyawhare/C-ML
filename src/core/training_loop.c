@@ -19,8 +19,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Snapshot every param group's current LR as its base for absolute (cosine, polynomial,
- * warmup) schedules; false when out of memory.
+ * Save each parameter group's current learning rate as its base rate; false on OOM.
  * @param scheduler (LRScheduler*)
  * @return (bool)
  */
@@ -75,8 +74,7 @@ LRScheduler* lr_scheduler_step(Optimizer* optimizer, int step_size, float gamma)
 }
 
 /**
- * Create a scheduler that scales the LR by `factor` after `patience` epochs without
- * metric improvement, down to `min_lr`.
+ * Create a scheduler that multiplies the rate by factor after patience epochs without improvement.
  * @param optimizer (Optimizer*)
  * @param factor (float)
  * @param patience (int)
@@ -129,8 +127,7 @@ LRScheduler* lr_scheduler_exponential(Optimizer* optimizer, float gamma) {
 }
 
 /**
- * Create a cosine-annealing scheduler decaying from the initial LR to `eta_min`
- * over `T_max` epochs.
+ * Create a scheduler that lowers the rate to eta_min over T_max epochs along a cosine curve.
  * @param optimizer (Optimizer*)
  * @param T_max (int)
  * @param eta_min (float)
@@ -166,8 +163,7 @@ LRScheduler* lr_scheduler_cosine(Optimizer* optimizer, int T_max, float eta_min)
 }
 
 /**
- * Create a polynomial-decay scheduler from the initial LR to `min_lr` over
- * `total_iters`, shaped by `power`.
+ * Create a scheduler that lowers the rate to min_lr over total_iters along a polynomial curve.
  * @param optimizer (Optimizer*)
  * @param total_iters (int)
  * @param power (float)
@@ -205,11 +201,10 @@ LRScheduler* lr_scheduler_polynomial(Optimizer* optimizer, int total_iters, floa
 }
 
 /**
- * Wrap another scheduler with a linear warmup: the LR ramps from
- * initial_lr*warmup_start_factor up to initial_lr over `warmup_steps`, then `inner` takes over.
+ * Create a scheduler that raises the rate linearly over warmup_steps, then runs inner.
  * @param inner (LRScheduler*)
  * @param warmup_steps (int)
- * @param warmup_start_factor (float)
+ * @param warmup_start_factor (float) - first rate as a fraction of the base rate
  * @return (LRScheduler*)
  */
 LRScheduler* lr_scheduler_warmup(LRScheduler* inner, int warmup_steps, float warmup_start_factor) {
@@ -245,11 +240,9 @@ LRScheduler* lr_scheduler_warmup(LRScheduler* inner, int warmup_steps, float war
 }
 
 /**
- * Advance the scheduler one epoch, applying its policy to every optimizer param group
- * (absolute schedules scale each group's own base LR; `metric` drives plateau-style
- * schedules); returns group 0's new learning rate.
+ * Advance the scheduler one epoch, update every group's rate and return group 0's new rate.
  * @param scheduler (LRScheduler*)
- * @param metric (float)
+ * @param metric (float) - used by reduce-on-plateau
  * @return (float)
  */
 float lr_scheduler_update(LRScheduler* scheduler, float metric) {
@@ -543,13 +536,12 @@ static void clip_gradients_by_norm(Module* model, float max_norm) {
 }
 
 /**
- * Train a model for config->epochs with optional clipping, scheduler, callbacks and static-graph
- * replay.
+ * Train a model for config->epochs; 0 on success, -1 on error.
  * @param model (Module*)
  * @param train_loader (DataLoader*)
  * @param optimizer (Optimizer*)
  * @param loss_fn (Tensor* (*)(Tensor*, Tensor*))
- * @param config (TrainingConfig*)
+ * @param config (TrainingConfig*) - NULL for the defaults
  * @return (int)
  */
 int cml_train(Module* model, DataLoader* train_loader, Optimizer* optimizer,

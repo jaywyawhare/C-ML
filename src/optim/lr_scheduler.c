@@ -5,8 +5,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Cosine-annealing schedule over `T_max` steps down to `eta_min`; thin alias for
- * lr_scheduler_cosine.
+ * Cosine-annealing schedule over T_max steps down to eta_min.
  * @param optimizer (Optimizer*)
  * @param T_max (int)
  * @param eta_min (float)
@@ -17,8 +16,7 @@ LRScheduler* lr_scheduler_cosine_annealing(Optimizer* optimizer, int T_max, floa
 }
 
 /**
- * MultiStep schedule: multiply the lr by `gamma` each time an epoch reaches one
- * of the given `milestones`. Returns NULL on bad args or allocation failure.
+ * Multiply the lr by gamma each time an epoch reaches one of the milestones.
  * @param optimizer (Optimizer*)
  * @param milestones (int*)
  * @param num_milestones (int)
@@ -71,8 +69,7 @@ void lr_scheduler_step_epoch(LRScheduler* scheduler) {
 }
 
 /**
- * Advance a metric-driven scheduler (e.g. ReduceLROnPlateau) with the latest
- * monitored `metric`.
+ * Advance a metric-driven scheduler such as ReduceLROnPlateau.
  * @param scheduler (LRScheduler*)
  * @param metric (float)
  * @return (void)

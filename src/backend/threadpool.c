@@ -127,8 +127,7 @@ static void drain_chunks(ThreadPool* pool, const Batch* b) {
 }
 
 /**
- * Worker loop: wait for each new generation, snapshot the batch, and drain its
- * chunks, advancing one generation at a time; exits on shutdown.
+ * Worker thread body: wait for each new batch and run its chunks until shutdown.
  * @param arg (void*)
  * @return (void*)
  */
@@ -154,9 +153,8 @@ static void* worker_thread(void* arg) {
 }
 
 /**
- * Create a pool of num_threads workers (0 = autodetect cores), spawning one
- * fewer OS thread since the submitter participates in every batch.
- * @param num_threads (size_t)
+ * Create a thread pool; the submitting thread also works, so one fewer OS thread is started.
+ * @param num_threads (size_t) - 0 for one per online CPU
  * @return (ThreadPool*)
  */
 ThreadPool* threadpool_create(size_t num_threads) {
@@ -234,8 +232,7 @@ void threadpool_destroy(ThreadPool* pool) {
 }
 
 /**
- * Split [0,n) into one contiguous chunk per worker, run func across them, and
- * block until the whole batch (this generation) completes.
+ * Run func over [0, n) in one chunk per worker and wait; runs inline if the pool is busy.
  * @param pool (ThreadPool*)
  * @param func (TaskFunc)
  * @param data (void*)

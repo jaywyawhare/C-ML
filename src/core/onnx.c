@@ -10,8 +10,7 @@
 #include "tensor/dtype_access.h"
 
 /**
- * Heap-duplicate a protobuf string field in full as a C string ("" when empty or not LEN);
- * NULL only when out of memory.
+ * Copy a protobuf string field to a new C string, "" if it is empty; NULL on OOM.
  * @param field (const PBField*)
  * @return (char*)
  */
@@ -54,8 +53,7 @@ static bool ensure_str(char** s) {
 }
 
 /**
- * Make room for element @p count of a growable array whose capacity is implicitly
- * max(16, next power of two >= count); new slots are zeroed. False on OOM or overflow.
+ * Make room for element count of an array, zeroing new slots; false on OOM or overflow.
  * @param arr (void**)
  * @param count (int)
  * @param elem (size_t)
@@ -362,8 +360,7 @@ static int parse_tensor_proto(PBReader* rd, CMLONNXInitializer* init) {
 }
 
 /**
- * Parse an AttributeProto: scalar, string, tensor, floats and ints values; -1 when malformed
- * or out of memory.
+ * Parse an ONNX AttributeProto; 0 on success, -1 if malformed or out of memory.
  * @param rd (PBReader*)
  * @param attr (CMLONNXAttribute*)
  * @return (int)
@@ -485,8 +482,7 @@ static int parse_attribute(PBReader* rd, CMLONNXAttribute* attr) {
 }
 
 /**
- * Parse a NodeProto's inputs, outputs, name, op type and attributes; -1 past capacity,
- * on malformed input or out of memory.
+ * Parse an ONNX NodeProto; 0 on success, -1 if malformed, over capacity or out of memory.
  * @param rd (PBReader*)
  * @param node (CMLONNXNode*)
  * @return (int)

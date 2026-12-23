@@ -36,8 +36,7 @@ typedef struct {
 } ZipArchive;
 
 /**
- * Read the ZIP64 extended-information extra field for whichever of `uncomp`, `comp` and `local`
- * are saturated at 0xFFFFFFFF; false if the field is missing or truncated.
+ * Read ZIP64 values for the sizes and offset equal to 0xFFFFFFFF; false if missing or truncated.
  * @param extra (const uint8_t*)
  * @param len (size_t)
  * @param uncomp (uint64_t*)
@@ -72,8 +71,7 @@ static bool zip64_extra(const uint8_t* extra, size_t len, uint64_t* uncomp, uint
 }
 
 /**
- * Index a zip archive through its (ZIP64-aware) central directory, resolving each member's data
- * range from its local header; false with a logged error for anything malformed or unsupported.
+ * Index a zip archive's members from its central directory; false if malformed or unsupported.
  * @param zip (ZipArchive*)
  * @param path (const char*)
  * @return (bool)
@@ -440,8 +438,7 @@ static PVal* pk_storage(Pickle* P, const PVal* pid) {
 }
 
 /**
- * Apply REDUCE for the few callables a state dict uses (OrderedDict, tensor and parameter
- * rebuilders); anything else is an error.
+ * Apply a pickle REDUCE for OrderedDict or tensor/parameter rebuilders; any other call fails.
  * @param P (Pickle*)
  * @param fn (const PVal*)
  * @param args (PVal*)
@@ -471,8 +468,7 @@ static PVal* pk_reduce(Pickle* P, const PVal* fn, PVal* args) {
 }
 
 /**
- * Run the restricted pickle machine over a torch.save data.pkl and return the unpickled root
- * (owned by `P`); NULL with P->err set on any unsupported or malformed input.
+ * Run the pickle program and return its root, owned by P; NULL with P->err set on error.
  * @param P (Pickle*)
  * @return (PVal*)
  */
@@ -697,8 +693,7 @@ static PVal* pk_run(Pickle* P) {
 }
 
 /**
- * Materialize a rebuilt tensor (storage, element offset, size, stride) as a dense CPU tensor,
- * bounds-checking the view against its storage and byte-swapping big-endian archives.
+ * Copy a pickled tensor view out of its storage into a new dense CPU tensor; NULL if invalid.
  * @param zip (const ZipArchive*)
  * @param prefix (const char*)
  * @param plen (size_t)
@@ -796,9 +791,7 @@ static Tensor* pth_build_tensor(const ZipArchive* zip, const char* prefix, size_
 }
 
 /**
- * Load a zip-format torch.save state dict (pickle protocol <= 5, stored members) with each
- * tensor's real dtype, shape and strided view; NULL with a logged reason for legacy, compressed,
- * malformed or unsupported (quantized, sparse, custom-class) checkpoints.
+ * Load a zip-format torch.save state dict; NULL if legacy, compressed, malformed or unsupported.
  * @param path (const char*)
  * @return (CMLPthStateDict*)
  */
@@ -956,10 +949,9 @@ bool cml_pth_has_key(const CMLPthStateDict* sd, const char* key) {
 }
 
 /**
- * Return a newly allocated array of key pointers (borrowed strings); caller frees
- * the array. Sets *count to the number of entries.
+ * Return a new array of borrowed key strings; the caller frees only the array.
  * @param sd (const CMLPthStateDict*)
- * @param count (int*)
+ * @param count (int*) - receives the number of keys
  * @return (const char**)
  */
 const char** cml_pth_list_keys(const CMLPthStateDict* sd, int* count) {
@@ -975,8 +967,7 @@ const char** cml_pth_list_keys(const CMLPthStateDict* sd, int* count) {
 }
 
 /**
- * Copy matching tensors into a module's parameters (exact name, else dotted-suffix match),
- * converting dtype and requiring equal shapes; -1 if nothing loaded.
+ * Copy tensors into module parameters by full or dotted-suffix name; -1 if none loaded.
  * @param sd (const CMLPthStateDict*)
  * @param module (struct Module*)
  * @return (int)

@@ -110,8 +110,7 @@ bool cml_blas_available(void) {
 }
 
 /**
- * Resolve the LP64 CBLAS entry points into the context, falling back to the
- * Fortran sgemm_ symbol when cblas_sgemm is absent.
+ * Load the LP64 CBLAS functions from the open library, or Fortran sgemm_ if cblas_sgemm is absent.
  * @param ctx (CMLBlasContext*)
  * @return (void)
  */
@@ -152,8 +151,7 @@ static bool load_ilp64_functions(CMLBlasContext* ctx) {
 }
 
 /**
- * Default BLAS thread count: half the online CPUs, since spinning on every SMT sibling
- * oversubscribes the cores and was 4-8x slower for decode-sized GEMMs.
+ * Return the default BLAS thread count, half the online CPUs.
  * @return int - at least 1
  */
 static int default_thread_count(void) {
@@ -165,8 +163,7 @@ static int default_thread_count(void) {
 }
 
 /**
- * Detect the loaded BLAS vendor (MKL/OpenBLAS/BLIS) and wire up its
- * set-threads function, honoring any pre-set thread-count env vars.
+ * Detect MKL, OpenBLAS or BLIS and set its thread count unless its environment variable is set.
  * @param ctx (CMLBlasContext*)
  * @return (void)
  */
@@ -212,8 +209,7 @@ static void tune_blas_threading(CMLBlasContext* ctx) {
 }
 
 /**
- * Probe BLAS_LIB, then ILP64, then LP64 library paths and return an
- * initialized context for the first one found, or NULL for scalar fallback.
+ * Open the first usable BLAS library, trying BLAS_LIB first; NULL if none or CML_NO_BLAS is set.
  * @return (CMLBlasContext*)
  */
 CMLBlasContext* cml_blas_init(void) {
@@ -292,8 +288,7 @@ CMLBlasContext* cml_blas_init(void) {
 }
 
 /**
- * Close the BLAS library, clear the global context if it matches, and free
- * the context along with its packing scratch buffers.
+ * Close the BLAS library and free the context, clearing the global context if it is the same.
  * @param ctx (CMLBlasContext*)
  * @return (void)
  */
@@ -440,8 +435,7 @@ static void sgemm_avx_small(const float* A, const float* B, float* C, int M, int
 #define SMALL_GEMM_THRESHOLD (64 * 64 * 64)
 
 /**
- * Row-major single-precision GEMM C = alpha*A*B + beta*C: tiny shapes use the AVX
- * kernel, everything else the loaded BLAS library.
+ * Compute C = alpha*A*B + beta*C for row-major float32 matrices; 0 on success, -1 on error.
  * @param ctx (CMLBlasContext*)
  * @param A (const float*)
  * @param B (const float*)
@@ -520,8 +514,7 @@ int cml_blas_dgemm(CMLBlasContext* ctx, const double* A, const double* B, double
 }
 
 /**
- * GEMM with optional transposed operands. Tiny shapes materialise any transposed
- * input and use the AVX kernel; the rest pass the transpose flags to BLAS.
+ * Row-major float32 GEMM with optionally transposed A and B; 0 on success, -1 on error.
  * @param ctx (CMLBlasContext*)
  * @param A (const float*)
  * @param B (const float*)

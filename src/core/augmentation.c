@@ -64,8 +64,7 @@ void augmentation_config_free(AugmentationConfig* config) {
 }
 
 /**
- * Draws from the process-wide threefry RNG so cml_rng_set_global_seed()
- * controls augmentation reproducibility like every other consumer.
+ * Draw a uniform float from the global RNG, reproducible through cml_rng_set_global_seed.
  * @return (float)
  */
 static float rand_float(void) {
@@ -133,8 +132,7 @@ Tensor* augment_random_crop(Tensor* input, int crop_height, int crop_width) {
 }
 
 /**
- * Allocate an output matching `input`'s shape/dtype and hand back both data
- * pointers -- the opening move of every augmentation.
+ * Create a float32 output shaped like input and return both data pointers; NULL on error.
  * @param input (Tensor*)
  * @param in_data (float**)
  * @param out_data (float**)
@@ -160,11 +158,10 @@ static Tensor* aug_alloc_like(Tensor* input, float** in_data, float** out_data) 
 }
 
 /**
- * Random 4D [N,C,H,W] flip with probability `prob`; `horizontal` mirrors width,
- * else height. Returns a clone when the flip doesn't fire.
+ * Flip a whole [N,C,H,W] batch with probability prob, otherwise return a clone.
  * @param input (Tensor*)
  * @param prob (float)
- * @param horizontal (bool)
+ * @param horizontal (bool) - true mirrors width, false height
  * @param what (const char*)
  * @return (Tensor*)
  */
@@ -225,8 +222,7 @@ Tensor* augment_random_vertical_flip(Tensor* input, float prob) {
 }
 
 /**
- * Rotate each image by a random angle in [angle_min, angle_max] degrees. Exact
- * 90-degree multiples are handled by index remapping; others use bilinear sampling.
+ * Rotate a whole [N,C,H,W] batch by one random angle drawn from [angle_min, angle_max] degrees.
  * @param input (Tensor*)
  * @param angle_min (float)
  * @param angle_max (float)
@@ -342,8 +338,7 @@ Tensor* augment_random_rotation(Tensor* input, float angle_min, float angle_max)
 }
 
 /**
- * Apply random brightness/contrast scaling, plus saturation and hue shifts via an
- * RGB<->HSV round trip, to a 4D NCHW batch; output is clamped to [0,1].
+ * Randomly change brightness, contrast, saturation and hue of an [N,C,H,W] batch, clamped to [0,1].
  * @param input (Tensor*)
  * @param brightness (float)
  * @param contrast (float)
@@ -532,8 +527,7 @@ Tensor* augment_normalize(Tensor* input, float* mean, float* std, int num_channe
 }
 
 /**
- * Run every enabled transform in the config in sequence, freeing intermediates but
- * never the caller's `input`. Returns the final tensor (may be `input` if none ran).
+ * Run every enabled transform in order; returns input itself if none ran, and never frees it.
  * @param input (Tensor*)
  * @param config (AugmentationConfig*)
  * @return (Tensor*)
@@ -666,8 +660,7 @@ Tensor* augment_cutout(Tensor* input, int size) {
 }
 
 /**
- * Mixup: element-wise convex blend out = lambda*a + (1-lambda)*b of two equally-shaped
- * batches. The caller mixes the labels with the same lambda. Returns a new tensor.
+ * Blend two equally shaped batches as lambda*a + (1-lambda)*b; returns a new tensor.
  * @param a (Tensor*)
  * @param b (Tensor*)
  * @param lambda (float)

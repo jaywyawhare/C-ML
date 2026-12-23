@@ -8,8 +8,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Create a pipeline over a copy of the stages with a per-stage, per-micro-batch activation cache;
- * NULL on error.
+ * Create a pipeline over a copy of the stage list, borrowing the modules; NULL on error.
  * @param stages (PipelineStage*)
  * @param num_stages (int)
  * @param config (const PipelineConfig*)
@@ -83,12 +82,11 @@ CMLPipelineParallel* cml_pipeline_create(PipelineStage* stages, int num_stages,
 }
 
 /**
- * Fill one stage's 1F1B program: warmup forwards, paired forward/backward steps, then remaining
- * backwards.
+ * Write one stage's 1F1B order: warmup forwards, forward/backward pairs, remaining backwards.
  * @param out (PipeUnit*)
  * @param stage (int)
- * @param P (int)
- * @param M (int)
+ * @param P (int) - stage count
+ * @param M (int) - micro-batch count
  * @return (void)
  */
 static void pipe_fill_stage_program(PipeUnit* out, int stage, int P, int M) {
@@ -108,13 +106,11 @@ static void pipe_fill_stage_program(PipeUnit* out, int stage, int P, int M) {
 }
 
 /**
- * Build a caller-owned GPipe or 1F1B forward/backward schedule and write its unit count; NULL on
- * error.
- * @p out_num_units; returns NULL on bad args, overflow, or a scheduling stall.
+ * Build a forward/backward schedule that the caller frees; NULL on error.
  * @param num_stages (int)
  * @param num_micro_batches (int)
- * @param interleaved (bool)
- * @param out_num_units (int*)
+ * @param interleaved (bool) - true for 1F1B, false for GPipe
+ * @param out_num_units (int*) - receives the schedule length
  * @return (PipeUnit*)
  */
 PipeUnit* cml_pipeline_build_schedule(int num_stages, int num_micro_batches, bool interleaved,
@@ -217,8 +213,7 @@ PipeUnit* cml_pipeline_build_schedule(int num_stages, int num_micro_batches, boo
 }
 
 /**
- * Copy rows [@p start, @p end) of @p input along dim 0 into a fresh
- * caller-owned tensor. Returns NULL on bad range or allocation/overflow.
+ * Copy rows [start, end) of a float32 tensor into a new tensor; NULL on error.
  * @param input (Tensor*)
  * @param start (int)
  * @param end (int)
@@ -264,8 +259,7 @@ static Tensor* slice_batch_dim(Tensor* input, int start, int end) {
 }
 
 /**
- * Concatenate @p count tensors along dim 0 into a fresh caller-owned tensor
- * (inverse of slice_batch_dim). Returns NULL on bad args or allocation/overflow.
+ * Concatenate float32 tensors along dim 0 into a new tensor; NULL on error.
  * @param tensors (Tensor**)
  * @param count (int)
  * @return (Tensor*)
@@ -328,8 +322,7 @@ static Tensor* concat_batch_dim(Tensor** tensors, int count) {
 }
 
 /**
- * Single-process pipeline forward over micro-batches; returns the concatenated last-stage output,
- * or NULL.
+ * Run all stages in this process on micro-batches and return the joined output; NULL on error.
  * @param pipeline (CMLPipelineParallel*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -434,8 +427,7 @@ fwd_fail:
 }
 
 /**
- * Single-process pipeline backward over cached micro-batch activations; returns 0 on success, -1 on
- * error.
+ * Backpropagate through all stages in this process after cml_pipeline_forward; 0 on success.
  * @param pipeline (CMLPipelineParallel*)
  * @param grad_output (Tensor*)
  * @return (int)
@@ -616,8 +608,7 @@ static Tensor* pipe_recv_tensor(int src, int mb) {
 }
 
 /**
- * Free the cross-rank forward cache (per-micro-batch stage inputs and outputs)
- * and null the pointers, so a new dist forward can start clean.
+ * Free the stage inputs and outputs cached by the cross-rank forward pass.
  * @param p (CMLPipelineParallel*)
  * @return (void)
  */
@@ -639,10 +630,9 @@ static void dist_free_cache(CMLPipelineParallel* p) {
 }
 
 /**
- * Cross-rank pipeline forward where rank r runs stage r; returns the output on the last rank, NULL
- * elsewhere.
+ * Run this rank's stage on every micro-batch; returns the output on the last rank, NULL elsewhere.
  * @param pipeline (CMLPipelineParallel*)
- * @param input (Tensor*)
+ * @param input (Tensor*) - used on rank 0
  * @return (Tensor*)
  */
 Tensor* cml_pipeline_dist_forward(CMLPipelineParallel* pipeline, Tensor* input) {
@@ -743,10 +733,9 @@ fail:
 }
 
 /**
- * Cross-rank pipeline backward following cml_pipeline_dist_forward; returns 0 on success, -1 on
- * error.
+ * Backpropagate this rank's stage after cml_pipeline_dist_forward; 0 on success, -1 on error.
  * @param pipeline (CMLPipelineParallel*)
- * @param grad_output (Tensor*)
+ * @param grad_output (Tensor*) - required on the last rank
  * @return (int)
  */
 int cml_pipeline_dist_backward(CMLPipelineParallel* pipeline, Tensor* grad_output) {
@@ -807,8 +796,7 @@ int cml_pipeline_dist_backward(CMLPipelineParallel* pipeline, Tensor* grad_outpu
 }
 
 /**
- * Free the pipeline: the cross-rank cache, all cached micro-batch activations,
- * the stage copy, and the struct. Does not free the stage modules themselves.
+ * Free the pipeline and its cached activations, but not the stage modules.
  * @param pipeline (CMLPipelineParallel*)
  * @return (void)
  */

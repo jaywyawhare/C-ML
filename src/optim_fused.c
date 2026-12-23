@@ -21,8 +21,7 @@ struct CMLFusedAdam {
 };
 
 /**
- * @brief Build a fused AdamW (decoupled weight decay) over the given parameters with contiguous
- * moments.
+ * Create an AdamW optimizer that keeps all moments in one flat buffer; NULL on error.
  * @param params (Parameter**)
  * @param n (int)
  * @param lr (float)
@@ -72,7 +71,7 @@ CMLFusedAdam* cml_fused_adam_create(Parameter** params, int n, float lr, float b
 }
 
 /**
- * @brief Run one fused AdamW step: realize every gradient, then one pass over the flat moments.
+ * Run one fused AdamW step: realize every gradient, then one pass over the flat moments.
  * @param opt (CMLFusedAdam*)
  * @return (int)
  */
@@ -111,14 +110,14 @@ int cml_fused_adam_step(CMLFusedAdam* opt) {
 }
 
 /**
- * @brief Total number of scalar parameters under the optimizer (flat length).
+ * Total number of scalar parameters under the optimizer (flat length).
  * @param opt (const CMLFusedAdam*)
  * @return (size_t)
  */
 size_t cml_fused_adam_numel(const CMLFusedAdam* opt) { return opt ? opt->total : 0; }
 
 /**
- * @brief Free a fused Adam and its flat moment arenas.
+ * Free a fused Adam and its flat moment arenas.
  * @param opt (CMLFusedAdam*)
  * @return (void)
  */

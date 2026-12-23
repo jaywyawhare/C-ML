@@ -8,11 +8,11 @@
 static const TensorConfig IFCFG = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-/** Build a one-hot gradient seed shaped like @p out, with 1 at target_class along the
- *  last dimension of every row. Returns an eager tensor (caller frees), or NULL.
+/**
+ * Build a tensor shaped like out with 1 at target_class in every row; the caller frees it.
  * @param out (Tensor*)
  * @param target_class (int)
- * @return (Tensor*) */
+ */
 static Tensor* one_hot_seed(Tensor* out, int target_class) {
     if (!out || out->ndim < 1)
         return NULL;
@@ -31,13 +31,13 @@ static Tensor* one_hot_seed(Tensor* out, int target_class) {
     return seed;
 }
 
-/** Run model(input) differentiably and accumulate d output[target_class]/d input into
- *  @p accum (summed over the batch per input element). Returns 0 on success.
+/**
+ * Add the gradient of output[target_class] with respect to input into accum; 0 on success.
  * @param model (Module*)
  * @param input (Tensor*)
  * @param target_class (int)
  * @param accum (double*)
- * @return (int) */
+ */
 static int grad_wrt_input(Module* model, Tensor* input, int target_class, double* accum) {
     tensor_set_requires_grad(input, true);
     tensor_zero_grad(input);

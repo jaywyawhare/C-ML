@@ -107,8 +107,7 @@ int cleanup_register_optimizer(CleanupContext* ctx, Optimizer* optimizer) {
 }
 
 /**
- * Register a tensor for later freeing. Lazy tensors are realized first so the IR
- * graph and the cleanup context don't both try to free them.
+ * Register a tensor to be freed with the context, computing it first if lazy; 0 on success.
  * @param ctx (CleanupContext*)
  * @param tensor (Tensor*)
  * @return (int)
@@ -130,8 +129,7 @@ int cleanup_register_tensor(CleanupContext* ctx, Tensor* tensor) {
 }
 
 /**
- * Free every registered resource (model, params, optimizer, tensors, datasets,
- * memory) and reset the context's counters without freeing the context itself.
+ * Free every registered resource and reset the context, without freeing the context itself.
  * @param ctx (CleanupContext*)
  * @return (void)
  */

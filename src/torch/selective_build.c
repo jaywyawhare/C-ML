@@ -66,8 +66,7 @@ static UOpType selective_op_from_name(const char* name) {
 }
 
 /**
- * Initialize the active-op/dtype tables once, honoring any compile-time
- * CML_TORCH_SELECTIVE_OPS allowlist.
+ * Enable all ops and dtypes, or only the ops in CML_TORCH_SELECTIVE_OPS; runs once.
  * @return (void)
  */
 static void selective_init_defaults(void) {

@@ -351,8 +351,7 @@ double cml_monotonic_ms(void) {
 }
 
 /**
- * Index of the stat named `name`, creating a zeroed entry if absent; -1 on OOM.
- * Linear scan: the scope-name set is small and this is off the timed path.
+ * Return the index of the named stat, adding a zeroed entry if missing; -1 on OOM.
  * @param profiler (Profiler*)
  * @param name (const char*)
  * @return (int)

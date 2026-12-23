@@ -246,12 +246,11 @@ static bool name_taken(const ExportCtx* c, const char* name) {
 }
 
 /**
- * Pointer-keyed registry: returns the existing name for a non-NULL t, else registers a unique
- * heap copy of name+suffix (suffix may be NULL), appending _N on collision; never truncates.
+ * Return the name registered for a tensor, or register name+suffix, made unique; NULL on OOM.
  * @param c (ExportCtx*)
- * @param t (Tensor*)
+ * @param t (Tensor*) - NULL always registers a new name
  * @param name (const char*)
- * @param suffix (const char*)
+ * @param suffix (const char*) - may be NULL
  * @return (const char*)
  */
 static const char* intern_name(ExportCtx* c, Tensor* t, const char* name, const char* suffix) {

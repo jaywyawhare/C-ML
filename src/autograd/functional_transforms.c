@@ -233,8 +233,7 @@ int cml_vjp_fn(CMLVjp* vjp, Tensor* cotangent, Tensor** grads_out) {
 void cml_vjp_free(CMLVjp* vjp) { free(vjp); }
 
 /**
- * Reverse-mode Jacobian of f w.r.t. inputs[argnum]: one VJP per output basis
- * cotangent, stacked as rows. Shape [numel(output), numel(inputs[argnum])].
+ * Reverse-mode Jacobian of f for inputs[argnum], shape [numel(output), numel(input)].
  * @param f (CMLTransformFn)
  * @param ud (void*)
  * @param inputs (Tensor**)
@@ -354,8 +353,7 @@ static size_t prod_range(const int* shape, int lo, int hi) {
 }
 
 /**
- * Select index idx along axis of a contiguous float32 tensor, dropping that
- * axis (a 1-D input collapses to a length-1 tensor).
+ * Copy the slice at idx along axis, dropping that axis; a 1-D input gives a length-1 tensor.
  * @param src (Tensor*)
  * @param axis (int)
  * @param idx (int)
@@ -428,13 +426,12 @@ static Tensor* select_lazy(Tensor* src, int axis, int idx) {
 }
 
 /**
- * Reference (non-fused) vmap: slice each mapped input, apply f, stack results. The result is
- * eager, or lazy and graph-owned when a mapped input or f's output needs a gradient.
+ * Map f over a batch axis by calling it per slice and stacking the results; NULL on error.
  * @param f (CMLTransformFn)
  * @param ud (void*)
  * @param inputs (Tensor**)
  * @param n (int)
- * @param in_axes (const int*)
+ * @param in_axes (const int*) - batch axis of each input, negative if not mapped
  * @param out_axis (int)
  * @return (Tensor*)
  */
@@ -573,8 +570,7 @@ Tensor* cml_functional_call(Module* module, const StateDict* params, Tensor* inp
 }
 
 /**
- * Forward-mode JVP J*v via double VJP; x's gradient and requires_grad are left as the caller had
- * them.
+ * Forward-mode Jacobian-vector product J*v of f at x; x keeps its gradient state.
  * @param f (CMLForwardFn)
  * @param ctx (void*)
  * @param x (Tensor*)

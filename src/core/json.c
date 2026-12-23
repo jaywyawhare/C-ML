@@ -148,8 +148,7 @@ static size_t json_put_utf8(char* out, unsigned cp) {
 }
 
 /**
- * Parse the string literal at the cursor into a new NUL-terminated buffer; lone surrogate
- * escapes decode to U+FFFD.
+ * Parse the string at the cursor into a new NUL-terminated buffer; false on error.
  * @param P (JsonParser*)
  * @param out (char**)
  * @param out_len (size_t*)
@@ -238,8 +237,7 @@ static bool json_parse_string(JsonParser* P, char** out, size_t* out_len) {
 }
 
 /**
- * Parse an RFC 8259 number at the cursor, keeping an exact int64 when the lexeme is an
- * integer that fits.
+ * Parse the number at the cursor, keeping an exact int64 if it is an integer that fits.
  * @param P (JsonParser*)
  * @param out (CMLJsonValue*)
  * @return (bool)
@@ -344,8 +342,7 @@ static bool json_reserve(JsonParser* P, CMLJsonValue* v, size_t* cap) {
 }
 
 /**
- * Parse the array or object at the cursor; members are appended before they are parsed so a
- * failure leaves `out` clearable.
+ * Parse the array or object at the cursor; on failure out can still be cleared.
  * @param P (JsonParser*)
  * @param out (CMLJsonValue*)
  * @param depth (int)
@@ -448,11 +445,10 @@ static bool json_parse_value(JsonParser* P, CMLJsonValue* out, int depth) {
 }
 
 /**
- * Parse exactly `len` bytes of RFC 8259 JSON (UTF-8, nesting at most CML_JSON_MAX_DEPTH) into a
- * tree the caller frees with cml_json_free; NULL on error with a message in `err` if given.
+ * Parse len bytes of JSON into a tree freed with cml_json_free; NULL on error.
  * @param text (const char*)
  * @param len (size_t)
- * @param err (char*)
+ * @param err (char*) - receives the error message, may be NULL
  * @param err_size (size_t)
  * @return (CMLJsonValue*)
  */

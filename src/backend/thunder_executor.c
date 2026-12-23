@@ -104,8 +104,7 @@ void cml_thunder_free(CMLThunderExecutor* exec) {
 }
 
 /**
- * Execute a sequence of Thunder ops by resolving each to a uop and dispatching
- * it, writing results into the provided output tensors.
+ * Run a list of Thunder ops in order into their output tensors; 0 on success, -1 on error.
  * @param exec (CMLThunderExecutor*)
  * @param ops (CMLThunderOp*)
  * @param num_ops (int)

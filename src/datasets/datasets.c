@@ -23,8 +23,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Compute per-feature mean, std, min, and max over the dataset's X matrix and
- * store them on the Dataset (allocating the stat arrays). No-op if X is empty.
+ * Compute and store each feature's mean, std, min and max; does nothing without data.
  * @param ds (Dataset*)
  * @return (void)
  */
@@ -76,8 +75,7 @@ void cml_dataset_compute_stats(Dataset* ds) {
 static char g_cache_dir[512] = "";
 
 /**
- * Return the dataset cache directory, lazily defaulting to $HOME/.cml/datasets
- * (or under cml_temp_dir() when HOME is unset). Points to a static buffer.
+ * Return the dataset cache directory, by default $HOME/.cml/datasets; static buffer.
  * @return (const char*)
  */
 const char* cml_dataset_cache_dir(void) {
@@ -138,8 +136,7 @@ static int run_quiet(char* const argv[]) {
 #endif
 
 /**
- * Create the directory (and parents) if it does not already exist. Returns 0 on
- * success, -1 on failure.
+ * Create a directory and its parents if missing; 0 on success, -1 on failure.
  * @param path (const char*)
  * @return (int)
  */
@@ -188,8 +185,7 @@ int cml_dataset_fetch_url(const char* url, const char* path, int max_time_s) {
 }
 
 /**
- * Download url into the cache as filename unless cached; returns a thread-local path, or NULL on
- * failure.
+ * Download url into the cache unless present; returns a thread-local path, or NULL on failure.
  * @param url (const char*)
  * @param filename (const char*)
  * @return (const char*)
@@ -256,8 +252,7 @@ static const char* download_and_gunzip(const char* url, const char* gz_name, con
 }
 
 /**
- * Download and parse the UCI Iris dataset (last column is the class label).
- * Returns NULL on download or parse failure.
+ * Download the UCI Iris dataset; NULL on failure.
  * @return (Dataset*)
  */
 static Dataset* load_iris(void) {
@@ -285,8 +280,7 @@ static Dataset* load_iris(void) {
 }
 
 /**
- * Download and parse the UCI Wine dataset; the 1-based first-column label becomes 0-based.
- * Returns NULL on failure.
+ * Download the UCI Wine dataset, with labels from 0; NULL on failure.
  * @return (Dataset*)
  */
 static Dataset* load_wine(void) {
@@ -317,8 +311,7 @@ static Dataset* load_wine(void) {
 }
 
 /**
- * Download and parse the Wisconsin breast-cancer dataset (M=1, B=0 target, 30 features); NULL on
- * failure.
+ * Download the Wisconsin breast cancer dataset, 30 features, 1 = malignant; NULL on failure.
  * @return (Dataset*)
  */
 static Dataset* load_breast_cancer(void) {
@@ -386,8 +379,7 @@ static Dataset* load_breast_cancer(void) {
 }
 
 /**
- * Download and parse the Boston Housing CSV as a regression dataset (last column
- * is the target; num_classes stays 0). Returns NULL on failure.
+ * Download the Boston Housing regression dataset, target in the last column; NULL on failure.
  * @return (Dataset*)
  */
 static Dataset* load_boston(void) {
@@ -414,8 +406,7 @@ static Dataset* load_boston(void) {
 }
 
 /**
- * Load an MNIST-format dataset from local IDX files or base_url, joining train and test; NULL on
- * failure.
+ * Load an MNIST-format dataset, train and test joined, from data/ or base_url; NULL on failure.
  * @param name (const char*)
  * @param base_url (const char*)
  * @return (Dataset*)
@@ -644,8 +635,7 @@ static Dataset* load_cifar10(void) {
 }
 
 /**
- * Download and load CIFAR-100 train and test with fine labels, normalized to [0,1]; NULL on
- * failure.
+ * Download CIFAR-100, train and test joined, with fine labels and pixels in [0,1]; NULL on failure.
  * @return (Dataset*)
  */
 static Dataset* load_cifar100(void) {
@@ -722,8 +712,7 @@ static Dataset* load_airline(void) {
 }
 
 /**
- * Build the 8x8 digits dataset from the built-in generated data, copying it into
- * mutable buffers for the Dataset. Returns NULL on allocation failure.
+ * Build the 8x8 digits dataset from the built-in data; NULL on failure.
  * @return (Dataset*)
  */
 static Dataset* load_digits(void) {
@@ -773,8 +762,7 @@ static const DatasetEntry g_registry[] = {{"iris", load_iris},
                                           {NULL, NULL}};
 
 /**
- * Load a built-in dataset by name (case-insensitive) via the registry, computing
- * feature stats on success. Returns NULL for a NULL or unknown name.
+ * Load a built-in dataset by name, ignoring case, with feature statistics; NULL if unknown.
  * @param name (const char*)
  * @return (Dataset*)
  */

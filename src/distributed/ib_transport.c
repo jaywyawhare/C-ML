@@ -192,8 +192,7 @@ static struct {
 } ib_api = {0};
 
 /**
- * Resolve every libibverbs symbol this transport uses from @p lib into ib_api,
- * failing if any is missing.
+ * Load every libibverbs function the transport uses; false if any is missing.
  * @param lib (void*)
  * @return (bool)
  */
@@ -294,8 +293,7 @@ static int mock_send_all(int fd, const void* b, size_t n) {
     return 0;
 }
 /**
- * Receive exactly @p n bytes from mock socket @p fd (short-read loop, EINTR
- * retry).
+ * Receive exactly n bytes from a mock socket; 0 on success, -1 on error or if the peer closed.
  * @param fd (int)
  * @param b (void*)
  * @param n (size_t)
@@ -316,8 +314,7 @@ static int mock_recv_all(int fd, void* b, size_t n) {
     return 0;
 }
 /**
- * True if @p lkey was handed out by mock_reg_mr; the mock send/recv paths
- * assert this to catch a regression to lkey=0.
+ * Return 1 if the mock memory registration handed out this key, else 0.
  * @param lkey (uint32_t)
  * @return (int)
  */
@@ -494,8 +491,7 @@ static int mock_dereg_mr(ibv_mr* mr) {
     return 0;
 }
 /**
- * Mock ibv_post_send: validate the SGE lkey and peer, write the payload over the
- * peer's TCP socket, and stage a completion. Fails loudly on an unregistered key.
+ * Mock ibv_post_send: send the payload over the peer's TCP socket and record a completion.
  * @param q (ibv_qp*)
  * @param wr (ibv_send_wr*)
  * @param bad (ibv_send_wr**)
@@ -520,8 +516,7 @@ static int mock_post_send(ibv_qp* q, ibv_send_wr* wr, ibv_send_wr** bad) {
     return 0;
 }
 /**
- * Mock ibv_post_recv: validate the SGE lkey and peer, read the payload from the
- * peer's TCP socket, and stage a completion.
+ * Mock ibv_post_recv: read the payload from the peer's TCP socket and record a completion.
  * @param q (ibv_qp*)
  * @param wr (ibv_recv_wr*)
  * @param bad (ibv_recv_wr**)
@@ -710,8 +705,7 @@ static int install_mock_ib_api(int rank, int ws) {
 }
 
 /**
- * Create an IB transport (real or IB_MOCK verbs) with a PD, CQ, and one RC QP per peer; NULL on
- * failure.
+ * Create an InfiniBand transport with one queue pair per peer; IB_MOCK uses TCP. NULL on failure.
  * @param rank (int)
  * @param world_size (int)
  * @return (CMLIBTransport*)
@@ -857,8 +851,7 @@ typedef struct {
 } qp_info_t;
 
 /**
- * Move the QP for @p peer to the INIT state with local-write and remote
- * read/write access on port 1. First step of the RC QP handshake.
+ * Move a peer's queue pair to INIT, the first step of the connection handshake.
  * @param ib (CMLIBTransport*)
  * @param peer (int)
  * @return (int)
@@ -877,8 +870,7 @@ static int transition_qp_init(CMLIBTransport* ib, int peer) {
 }
 
 /**
- * Move the QP for @p peer to Ready-to-Receive, wiring in the @p remote QP
- * number, PSN, and LID exchanged over TCP. Second step of the handshake.
+ * Move a peer's queue pair to ready-to-receive with the peer's exchanged connection details.
  * @param ib (CMLIBTransport*)
  * @param peer (int)
  * @param remote (qp_info_t*)
@@ -904,8 +896,7 @@ static int transition_qp_rtr(CMLIBTransport* ib, int peer, qp_info_t* remote) {
 }
 
 /**
- * Move the QP for @p peer to Ready-to-Send with @p local_psn and retry/timeout
- * params. Final step of the handshake, after which sends may be posted.
+ * Move a peer's queue pair to ready-to-send, the last step of the connection handshake.
  * @param ib (CMLIBTransport*)
  * @param peer (int)
  * @param local_psn (uint32_t)
@@ -1084,8 +1075,7 @@ int cml_ib_connect(CMLIBTransport* ib, const char** peer_addrs, int num_peers) {
 }
 
 /**
- * Destroy all QPs, the CQ, PD, and device context, close the libibverbs handle,
- * and free the transport.
+ * Destroy the transport's InfiniBand resources and free it; NULL is ignored.
  * @param ib (CMLIBTransport*)
  * @return (void)
  */
@@ -1116,8 +1106,7 @@ void cml_ib_free(CMLIBTransport* ib) {
 }
 
 /**
- * Poll the CQ until one work completion arrives or @p timeout_ms elapses.
- * Returns 0 on a successful completion, -1 on error, timeout, or poll failure.
+ * Wait up to timeout_ms for one work completion; 0 on success, -1 on error or timeout.
  * @param ib (CMLIBTransport*)
  * @param timeout_ms (int)
  * @return (int)
@@ -1146,8 +1135,7 @@ static int poll_completion(CMLIBTransport* ib, int timeout_ms) {
 }
 
 /**
- * Blocking RDMA send of @p buf to @p peer: register the buffer, post the send
- * work request, wait for its completion, then deregister. Returns 0 on success.
+ * Send a buffer to a peer and wait for completion; 0 on success, -1 on error.
  * @param ib (CMLIBTransport*)
  * @param peer (int)
  * @param buf (const void*)
@@ -1259,12 +1247,11 @@ static int ib_ring_sendrecv(CMLIBTransport* ib, int right, const void* sbuf, siz
 }
 
 /**
- * Ring all-reduce-sum of buf across ranks (reduce-scatter then all-gather); 0 on success, -1 on
- * error.
+ * Sum a float32 buffer in place across ranks over the ring; 0 on success, -1 on error.
  * @param ib (CMLIBTransport*)
  * @param buf (void*)
- * @param size (size_t)
- * @param elem_size (int)
+ * @param size (size_t) - bytes
+ * @param elem_size (int) - must be 4
  * @return (int)
  */
 int cml_ib_allreduce(CMLIBTransport* ib, void* buf, size_t size, int elem_size) {
@@ -1341,8 +1328,7 @@ int cml_ib_allreduce(CMLIBTransport* ib, void* buf, size_t size, int elem_size) 
 }
 
 /**
- * Barrier via world_size-1 rounds of one-byte paired ring send/recv, so no rank
- * proceeds until all have reached it. Returns 0 on success, -1 on error.
+ * Wait until all ranks arrive, by passing one byte around the ring; 0 on success, -1 on error.
  * @param ib (CMLIBTransport*)
  * @return (int)
  */
@@ -1362,8 +1348,7 @@ int cml_ib_barrier(CMLIBTransport* ib) {
 }
 
 /**
- * Register addr/size for local and remote RDMA access and return a reusable handle; NULL on
- * failure.
+ * Register memory for local and remote RDMA access and return a handle; NULL on failure.
  * @param ib (CMLIBTransport*)
  * @param addr (void*)
  * @param size (size_t)
@@ -1396,8 +1381,7 @@ CMLIBMemReg* cml_ib_register_memory(CMLIBTransport* ib, void* addr, size_t size)
 }
 
 /**
- * Deregister a memory region obtained from cml_ib_register_memory and free its
- * handle.
+ * Release a memory registration and free its handle; NULL is ignored.
  * @param ib (CMLIBTransport*)
  * @param reg (CMLIBMemReg*)
  * @return (void)

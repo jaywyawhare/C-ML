@@ -157,8 +157,7 @@ static size_t gguf_scalar_size(uint32_t type) {
 static bool skip_gguf_value(FILE* f, uint32_t type, int depth);
 
 /**
- * Seek past the `arr_len` elements of a GGUF array whose header was already read. Fixed-size
- * elements are skipped in one seek, so a hostile length cannot spin. False on failure.
+ * Seek past the elements of a GGUF array whose header was already read; false on failure.
  * @param f (FILE*)
  * @param arr_type (uint32_t)
  * @param arr_len (uint64_t)
@@ -176,8 +175,7 @@ static bool skip_gguf_array(FILE* f, uint32_t arr_type, uint64_t arr_len, int de
 }
 
 /**
- * Seek past a GGUF metadata value of the given type, with array nesting capped at
- * GGUF_MAX_ARRAY_DEPTH. Returns false on a truncated file or an invalid value.
+ * Seek past one GGUF metadata value; false if truncated, invalid or nested too deeply.
  * @param f (FILE*)
  * @param type (uint32_t)
  * @param depth (int)
@@ -279,8 +277,7 @@ static char** read_string_array(FILE* f, uint64_t n) {
 }
 
 /**
- * Read one metadata value: scalars are kept by key, tokenizer arrays are parsed, other arrays
- * are skipped.
+ * Read one metadata value, keeping scalars and tokenizer arrays and skipping other arrays.
  * @param f FILE* - positioned at the value
  * @param key const char* - metadata key
  * @param type uint32_t - value type
@@ -601,8 +598,7 @@ static int gguf_flush(GGUFContext* ctx) {
 }
 
 /**
- * Close the context. For write contexts, emits the header, tensor infos, 32-byte
- * alignment padding, and buffered data. Frees all owned resources.
+ * Close the context and free it, first writing out the file if it was opened for writing.
  * @param ctx (GGUFContext*)
  * @return (void)
  */
@@ -724,8 +720,7 @@ static Tensor* gguf_new_tensor(const int* shape, int ndim, DType dtype, bool wit
 }
 
 /**
- * Read a named tensor; for a linear weight, lay [out, in] out as [in, out] and attach the
- * raw blocks a quantized matmul kernel reads, dropping the float copy for Q4_K.
+ * Read a tensor as is, or a linear weight transposed to [in, out] with its quantized blocks.
  * @param ctx GGUFContext* - file opened for read
  * @param name const char* - tensor name
  * @param linear bool - true for a projection weight
@@ -818,8 +813,7 @@ static Tensor* gguf_read(GGUFContext* ctx, const char* name, bool linear) {
 Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name) { return gguf_read(ctx, name, false); }
 
 /**
- * Read a GGUF [out, in] projection weight as the [in, out] tensor matmul expects; Q8_0, Q4_0
- * and Q4_K keep their raw blocks for the quantized kernels, Q4_K without a float copy.
+ * Read a [out, in] projection weight as [in, out]; Q4_K weights have quantized blocks only.
  * @param ctx GGUFContext* - file opened for read
  * @param name const char* - tensor name
  * @return Tensor* - NULL if absent, not 2-D, or unreadable

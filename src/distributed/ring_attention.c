@@ -37,8 +37,12 @@ static void ring_fold_shard(float* row_max, float* row_sum, float* acc, float* s
 }
 
 /**
- * Core ring attention: fold the local KV shard, then rotate KV around the ring folding each
- * received shard, and normalize. @p causal and @p q_pos0 differ between prefill and decode.
+ * Attend local queries to the key/value shards of every rank, passed around the ring.
+ * @param Q (Tensor*) - [batch, seq, heads*dim] float32
+ * @param K (Tensor*) - this rank's shard
+ * @param V (Tensor*) - this rank's shard
+ * @param config (const CMLGQAConfig*)
+ * @param causal (bool)
  * @return (Tensor*)
  */
 static Tensor* ring_attention_core(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* config,

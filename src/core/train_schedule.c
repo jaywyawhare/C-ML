@@ -15,8 +15,7 @@ struct CMLTrainSchedule {
 };
 
 /**
- * Fill `perm` with a threefry-shuffled permutation of [0, n) (Fisher-Yates with
- * threefry-drawn swaps), deterministic in (seed, epoch).
+ * Fill perm with a random permutation of [0, n) that depends only on seed and epoch.
  * @param perm (int*)
  * @param n (int)
  * @param seed (uint64_t)

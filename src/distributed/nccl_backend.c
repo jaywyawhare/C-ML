@@ -52,8 +52,7 @@ typedef struct {
 static NCCLContext* g_nccl_ctx = NULL;
 
 /**
- * Send exactly @p len bytes on @p fd, looping over short writes and retrying on
- * EINTR. Used by the TCP unique-id bootstrap. Returns 0 on success, -1 on error.
+ * Send exactly len bytes on a socket; 0 on success, -1 on error.
  * @param fd (int)
  * @param buf (const void*)
  * @param len (size_t)
@@ -225,8 +224,7 @@ static int nccl_exchange_unique_id(NCCLContext* nccl, int world_size, int rank, 
 }
 
 /**
- * Block until the collective enqueued on nccl->stream has finished, so the host
- * may safely read/scale the result. No-op if libcudart wasn't resolved.
+ * Wait for all work queued on the NCCL stream; does nothing if libcudart was not loaded.
  * @param nccl (NCCLContext*)
  * @return (void)
  */
@@ -236,8 +234,7 @@ static void nccl_stream_sync(NCCLContext* nccl) {
 }
 
 /**
- * Map a DistReduceOp to the ncclRedOp_t enum value; AVG maps to ncclSum and is
- * scaled by the caller afterward.
+ * Map a reduce op to its NCCL value; AVG maps to sum and the caller must scale the result.
  * @param op (DistReduceOp)
  * @return (int)
  */
@@ -257,8 +254,7 @@ static int nccl_map_reduce_op(DistReduceOp op) {
 }
 
 /**
- * In-place all-reduce of @p tensor via ncclAllReduce on the context's stream.
- * For AVG, syncs the stream before scaling so stale data isn't divided.
+ * Reduce a float32 tensor in place across ranks with ncclAllReduce; 0 on success.
  * @param tensor (Tensor*)
  * @param op (DistReduceOp)
  * @param ctx (void*)
@@ -310,8 +306,7 @@ static int nccl_broadcast(Tensor* tensor, int src_rank, void* ctx) {
 }
 
 /**
- * All-gather each rank's @p input via ncclAllGather into a flat scratch buffer,
- * then copy the per-rank blocks into the @p output tensors.
+ * Gather every rank's float32 input into the output tensors with ncclAllGather; 0 on success.
  * @param output (Tensor**)
  * @param input (Tensor*)
  * @param ctx (void*)
@@ -357,8 +352,7 @@ static int nccl_allgather(Tensor** output, Tensor* input, void* ctx) {
 }
 
 /**
- * Reduce-scatter @p input into @p output via ncclReduceScatter, applying AVG
- * scaling afterward if requested.
+ * Reduce float32 input across ranks and store this rank's slice in output; 0 on success.
  * @param output (Tensor*)
  * @param input (Tensor*)
  * @param op (DistReduceOp)
@@ -392,8 +386,7 @@ static int nccl_reduce_scatter(Tensor* output, Tensor* input, DistReduceOp op, v
 }
 
 /**
- * Barrier emulated by all-reducing a single dummy element (the standard NCCL
- * barrier pattern).
+ * Wait until all ranks arrive, by all-reducing one dummy value; 0 on success.
  * @param ctx (void*)
  * @return (int)
  */
@@ -412,11 +405,10 @@ static int nccl_barrier(void* ctx) {
 }
 
 /**
- * Point-to-point send of @p tensor to @p dst_rank, wrapped in a NCCL group so
- * it can pair with a matching recv. @p tag is ignored (NCCL has no tags).
+ * Send a float32 tensor to dst_rank; 0 on success.
  * @param tensor (Tensor*)
  * @param dst_rank (int)
- * @param tag (int)
+ * @param tag (int) - ignored
  * @param ctx (void*)
  * @return (int)
  */
@@ -444,11 +436,10 @@ static int nccl_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
 }
 
 /**
- * Point-to-point receive into @p tensor from @p src_rank, wrapped in a NCCL
- * group. @p tag is ignored (NCCL has no tags).
+ * Receive a float32 tensor from src_rank; 0 on success.
  * @param tensor (Tensor*)
  * @param src_rank (int)
- * @param tag (int)
+ * @param tag (int) - ignored
  * @param ctx (void*)
  * @return (int)
  */
@@ -482,8 +473,7 @@ typedef struct NCCLPendingWork {
 } NCCLPendingWork;
 
 /**
- * Launch an all-reduce without a stream sync and return pending work; nccl_wait() syncs and applies
- * AVG.
+ * Start an all-reduce and return its handle; the result is valid only after nccl_wait.
  * @param tensor (Tensor*)
  * @param op (DistReduceOp)
  * @param ctx (void*)
@@ -537,8 +527,7 @@ static DistWork* nccl_allreduce_async(Tensor* tensor, DistReduceOp op, void* ctx
 }
 
 /**
- * Complete a pending async all-reduce: sync the stream, apply any AVG scaling,
- * and free the pending state. Returns immediately for an already-done work.
+ * Finish an async all-reduce, scaling the result for AVG, and return its error code.
  * @param work (DistWork*)
  * @return (int)
  */
@@ -566,8 +555,7 @@ static int nccl_wait(DistWork* work) {
 }
 
 /**
- * Bootstrap the shared unique ID across ranks, then create the communicator via
- * ncclCommInitRank. Publishes the context as the file-static fallback on success.
+ * Share the unique ID across ranks and create the NCCL communicator; 0 on success.
  * @param ctx (void*)
  * @param world_size (int)
  * @param rank (int)
@@ -596,8 +584,7 @@ static int nccl_init(void* ctx, int world_size, int rank) {
 }
 
 /**
- * Destroy the communicator, close the NCCL and cudart handles, and free the
- * context, clearing the file-static pointer.
+ * Destroy the communicator, close the NCCL and cudart libraries and free the context.
  * @param ctx (void*)
  * @return (void)
  */
@@ -621,8 +608,7 @@ static void nccl_destroy(void* ctx) {
 }
 
 /**
- * Load libnccl (and optionally libcudart), resolve symbols and build the ops table; NULL if
- * unavailable.
+ * Load libnccl, and libcudart if present, and build the ops table; NULL if unavailable.
  * @return (DistCommOps*)
  */
 DistCommOps* cml_dist_create_nccl_backend(void) {

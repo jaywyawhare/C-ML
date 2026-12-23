@@ -36,8 +36,7 @@ typedef struct {
 static MPIContext* g_mpi_ctx = NULL;
 
 /**
- * Resolve the MPI context: the passed @p ctx, or the file-static fallback when
- * distributed.c calls ops with a NULL ctx.
+ * Return the given context, or the global one if it is NULL.
  * @param ctx (void*)
  * @return (MPIContext*)
  */
@@ -48,8 +47,7 @@ static MPIContext* mpi_get_ctx(void* ctx) {
 }
 
 /**
- * Map a DistReduceOp to the MPICH integer op handle; AVG maps to SUM and is
- * scaled by the caller afterward.
+ * Map a reduce op to its MPICH handle; AVG maps to SUM and the caller must scale the result.
  * @param op (DistReduceOp)
  * @return (int)
  */
@@ -69,8 +67,7 @@ static int mpi_op_to_const(DistReduceOp op) {
 }
 
 /**
- * All-reduce @p tensor via MPI_Allreduce through a scratch buffer (MPICH
- * forbids in-place aliasing here), then apply AVG scaling if requested.
+ * Reduce a float32 tensor in place across ranks with MPI_Allreduce; 0 on success.
  * @param tensor (Tensor*)
  * @param op (DistReduceOp)
  * @param ctx (void*)
@@ -141,8 +138,7 @@ static int mpi_barrier(void* ctx) {
 }
 
 /**
- * All-gather each rank's @p input via MPI_Allgather into a scratch buffer, then
- * scatter the per-rank blocks into the @p output tensors.
+ * Gather every rank's float32 input into the output tensors with MPI_Allgather; 0 on success.
  * @param output (Tensor**)
  * @param input (Tensor*)
  * @param ctx (void*)
@@ -181,8 +177,7 @@ static int mpi_allgather(Tensor** output, Tensor* input, void* ctx) {
 }
 
 /**
- * Reduce-scatter @p input via MPI_Reduce_scatter with equal per-rank counts,
- * applying AVG scaling to @p output afterward if requested.
+ * Reduce float32 input across ranks and store this rank's equal slice in output; 0 on success.
  * @param output (Tensor*)
  * @param input (Tensor*)
  * @param op (DistReduceOp)
@@ -246,8 +241,7 @@ static int mpi_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
 }
 
 /**
- * Blocking point-to-point receive into @p tensor from @p src_rank via MPI_Recv
- * (status ignored).
+ * Receive a float32 tensor from src_rank with a blocking MPI_Recv; 0 on success.
  * @param tensor (Tensor*)
  * @param src_rank (int)
  * @param tag (int)
@@ -374,8 +368,7 @@ static int mpi_wait(DistWork* work) {
 }
 
 /**
- * Call MPI_Init once, then validate the launcher-provided @p rank/@p world_size
- * against what MPI_Comm_rank/size actually report, erroring on a mismatch.
+ * Initialize MPI once and check that its rank and size match the given ones; -1 on a mismatch.
  * @param ctx (void*)
  * @param world_size (int)
  * @param rank (int)
@@ -410,8 +403,7 @@ static int mpi_init(void* ctx, int world_size, int rank) {
 }
 
 /**
- * Finalize MPI (if we initialized it), close the dlopen handle, and free the
- * context, clearing the file-static pointer.
+ * Finalize MPI if this backend initialized it, close the library and free the context.
  * @param ctx (void*)
  * @return (void)
  */

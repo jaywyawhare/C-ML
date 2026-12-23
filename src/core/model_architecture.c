@@ -31,8 +31,7 @@ ModelArchitecture* model_architecture_create(void) {
 }
 
 /**
- * Populate a LayerInfo from a module, special-casing Linear/Conv2d/activations
- * for shapes and parameter counts.
+ * Fill a LayerInfo with a module's type, shape and parameter count; 0 on success.
  * @param module (Module*)
  * @param layer_idx (int)
  * @param info (LayerInfo*)
@@ -113,8 +112,7 @@ static int extract_from_sequential(Sequential* seq, ModelArchitecture* arch) {
 }
 
 /**
- * Build the architecture descriptor from a module (flattening Sequential) and
- * tally total/trainable parameter counts.
+ * Record a module's layers and parameter totals, flattening Sequential; 0 on success.
  * @param module (Module*)
  * @param arch (ModelArchitecture*)
  * @return (int)

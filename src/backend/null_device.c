@@ -64,8 +64,7 @@ CMLNullDevice* cml_null_device_create_with_spec(size_t memory_bytes, double band
 void cml_null_device_free(CMLNullDevice* dev) { cml_free(dev); }
 
 /**
- * Simulate an allocation: track stats and the memory budget, returning a
- * sentinel pointer without allocating real memory.
+ * Simulate an allocation; returns a fake pointer that must not be read, or NULL over budget.
  * @param dev (CMLNullDevice*)
  * @param size (size_t)
  * @return (void*)
@@ -184,8 +183,7 @@ void cml_null_device_reset_stats(CMLNullDevice* dev) {
 }
 
 /**
- * Roofline estimate (ms) of an op's runtime: max of compute- and
- * memory-bound time given the device's simulated TFLOPS and bandwidth.
+ * Estimate an op's runtime in ms as the larger of its compute time and its memory time.
  * @param dev (const CMLNullDevice*)
  * @param flops (size_t)
  * @param memory_bytes (size_t)

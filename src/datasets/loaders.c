@@ -32,8 +32,7 @@ static char* cml_strndup_(const char* s, size_t n) {
 }
 
 /**
- * Return non-zero if the filename has an image extension this module can decode
- * (case-insensitive ppm/pgm/bmp/png).
+ * Return nonzero if the name ends in .ppm, .pgm, .bmp or .png, ignoring case.
  * @param name (const char*)
  * @return (int)
  */
@@ -47,8 +46,7 @@ static int is_image_file(const char* name) {
 }
 
 /**
- * Return non-zero if the filename has a recognized audio extension (case-insensitive
- * flac/wav).
+ * Return nonzero if the name ends in .flac or .wav, ignoring case.
  * @param name (const char*)
  * @return (int)
  */
@@ -71,10 +69,9 @@ static int cmp_str(const void* a, const void* b) {
 }
 
 /**
- * Count entries in a directory, skipping dotfiles and any name rejected by the
- * optional filter. Returns 0 if the directory cannot be opened.
+ * Count directory entries, skipping dotfiles; 0 if the directory cannot be opened.
  * @param path (const char*)
- * @param filter (int (*)(const char*))
+ * @param filter (int (*)(const char*)) - returns nonzero for names to count, NULL counts all
  * @return (int)
  */
 static int count_dir_entries(const char* path, int (*filter)(const char*)) {
@@ -207,8 +204,7 @@ static char** list_files_in_dir(const char* path, int (*filter)(const char*), in
 }
 
 /**
- * Read one PNM header integer, skipping whitespace and # comments and consuming the single
- * whitespace byte that ends it; false on malformed input.
+ * Read one PNM header integer, skipping whitespace and # comments; false if malformed.
  * @param f (FILE*)
  * @param out (int*)
  * @return (bool)
@@ -280,8 +276,7 @@ static float* load_pnm_image(const char* path, int* width, int* height, int* cha
 }
 
 /**
- * Decode a PPM/PGM/PNG/BMP image to size x size x 3 floats in [0,1]: gray is replicated, alpha
- * dropped and the image bilinearly resized. NULL when the file cannot be decoded.
+ * Decode an image file to size x size x 3 floats in [0,1]; NULL if it cannot be decoded.
  * @param path (const char*)
  * @param size (int)
  * @return (float*)
@@ -396,8 +391,7 @@ CMLImageNetLoader* cml_imagenet_open(const char* dir_path, int image_size) {
 }
 
 /**
- * Decode up to batch_size images starting at offset into a new Dataset; NULL if any image
- * cannot be decoded.
+ * Decode up to batch_size images from offset into a new dataset; NULL if any image fails.
  * @param loader (CMLImageNetLoader*)
  * @param offset (int)
  * @param batch_size (int)
@@ -643,10 +637,9 @@ void cml_librispeech_free(CMLLibriSpeechLoader* loader) {
 }
 
 /**
- * Visit every (context, question) pair under SQuAD `data`; counts them when `out` is NULL,
- * otherwise appends copies to `out`. Returns the count, or -1 on allocation failure.
+ * Count the SQuAD context/question pairs and append them to out; -1 on OOM.
  * @param data (const CMLJsonValue*)
- * @param out (CMLSQuADLoader*)
+ * @param out (CMLSQuADLoader*) - NULL only counts
  * @return (long)
  */
 static long squad_collect(const CMLJsonValue* data, CMLSQuADLoader* out) {
@@ -686,8 +679,7 @@ static long squad_collect(const CMLJsonValue* data, CMLSQuADLoader* out) {
 }
 
 /**
- * Parse a SQuAD JSON file into context/question/answer arrays (first answer of each question,
- * "" when unanswerable); NULL if the file is malformed or holds no QA pairs.
+ * Load a SQuAD JSON file, keeping each question's first answer or ""; NULL if malformed or empty.
  * @param json_path (const char*)
  * @return (CMLSQuADLoader*)
  */
@@ -735,8 +727,7 @@ CMLSQuADLoader* cml_squad_open(const char* json_path) {
 }
 
 /**
- * Free a SQuAD loader and all of its owned context/question/answer strings and
- * arrays.
+ * Free a SQuAD loader and all its strings.
  * @param loader (CMLSQuADLoader*)
  * @return (void)
  */
@@ -885,8 +876,7 @@ static float* nifti_read_volume(const char* path, int* dims_out, int* ndim_out) 
 }
 
 /**
- * Return non-zero if the name matches a KiTS19 case directory ("case_XXXXX", exactly
- * 10 characters).
+ * Return nonzero if the name is a KiTS19 case directory, case_ plus 5 characters.
  * @param name (const char*)
  * @return (int)
  */
@@ -895,8 +885,7 @@ static int is_kits19_case(const char* name) {
 }
 
 /**
- * Open a KiTS19 dataset directory, collecting and sorting its case_* subdirectories.
- * Returns NULL if none are found; caller frees via cml_kits19_free.
+ * Open a KiTS19 directory and list its cases in sorted order; NULL if there are none.
  * @param data_dir (const char*)
  * @return (CMLKiTS19Loader*)
  */
@@ -1008,8 +997,7 @@ int cml_kits19_load_case(CMLKiTS19Loader* loader, int case_idx, Tensor** volume,
 }
 
 /**
- * Return non-zero if the filename has a recognized text extension (case-insensitive
- * txt/text/article).
+ * Return nonzero if the name ends in .txt, .text or .article, ignoring case.
  * @param name (const char*)
  * @return (int)
  */
@@ -1160,8 +1148,7 @@ int cml_wikipedia_read_chunk(CMLWikipediaLoader* loader, int article_idx, char* 
 }
 
 /**
- * Convenience loader that opens an ImageNet-style folder and decodes every image into
- * a single Dataset. Returns NULL on failure; caller owns the Dataset.
+ * Decode every image under an ImageNet-style folder into one new dataset; NULL on failure.
  * @param dir_path (const char*)
  * @param image_size (int)
  * @return (Dataset*)

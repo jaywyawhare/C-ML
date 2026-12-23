@@ -23,7 +23,7 @@ struct CMLContentStore {
 };
 
 /**
- * @brief Hash a byte range into a 128-bit content key (two FNV-1a lanes).
+ * Hash a byte range into a 128-bit content key (two FNV-1a lanes).
  * @param data const void* - bytes to hash
  * @param bytes size_t - length
  * @return CMLCasKey - 128-bit key
@@ -37,8 +37,7 @@ CMLCasKey cml_cas_hash_bytes(const void* data, size_t bytes) {
 }
 
 /**
- * @brief Key a tensor by dtype, rank, shape and bytes, so equal bytes under another shape or
- * dtype never share an entry.
+ * Hash a tensor's dtype, rank, shape and bytes into its content key.
  * @param dtype DType
  * @param ndim int
  * @param shape const int*
@@ -62,7 +61,7 @@ static CMLCasKey cas_tensor_key(DType dtype, int ndim, const int* shape, const v
 }
 
 /**
- * @brief True when entry e holds exactly this dtype, shape and byte content.
+ * True when entry e holds exactly this dtype, shape and byte content.
  * @param e const CasEntry*
  * @param t const Tensor*
  * @param data const void*
@@ -79,7 +78,7 @@ static int cas_entry_matches(const CasEntry* e, const Tensor* t, const void* dat
 }
 
 /**
- * @brief Write a key as 32 lowercase hex chars plus NUL into out (>=33 bytes).
+ * Write a key as 32 lowercase hex chars plus NUL into out (>=33 bytes).
  * @param key CMLCasKey
  * @param out char*
  * @return void
@@ -95,7 +94,7 @@ void cml_cas_key_hex(CMLCasKey key, char* out) {
 }
 
 /**
- * @brief Compare two keys for equality.
+ * Compare two keys for equality.
  * @param a CMLCasKey
  * @param b CMLCasKey
  * @return int
@@ -103,7 +102,7 @@ void cml_cas_key_hex(CMLCasKey key, char* out) {
 int cml_cas_key_eq(CMLCasKey a, CMLCasKey b) { return a.hi == b.hi && a.lo == b.lo; }
 
 /**
- * @brief Create an empty in-memory content store.
+ * Create an empty in-memory content store.
  * @return CMLContentStore*
  */
 CMLContentStore* cml_cas_create(void) {
@@ -120,7 +119,7 @@ CMLContentStore* cml_cas_create(void) {
 }
 
 /**
- * @brief Free a store and every entry it owns.
+ * Free a store and every entry it owns.
  * @param store CMLContentStore*
  * @return void
  */
@@ -141,7 +140,7 @@ void cml_cas_free(CMLContentStore* store) {
 }
 
 /**
- * @brief Locate an entry by key, or NULL.
+ * Locate an entry by key, or NULL.
  * @param store const CMLContentStore*
  * @param key CMLCasKey
  * @return CasEntry*
@@ -158,11 +157,10 @@ static CasEntry* cas_find(const CMLContentStore* store, CMLCasKey key) {
 }
 
 /**
- * @brief Store a tensor's realized bytes keyed by dtype, shape and content, deduped; writes the
- * key. A key hit whose stored content differs (a hash collision) fails instead of aliasing.
+ * Store a tensor's bytes once per dtype, shape and content; -1 on error or a hash collision.
  * @param store CMLContentStore*
  * @param t Tensor*
- * @param out_key CMLCasKey*
+ * @param out_key CMLCasKey* - receives the content key
  * @return int
  */
 int cml_cas_put(CMLContentStore* store, Tensor* t, CMLCasKey* out_key) {
@@ -216,7 +214,7 @@ int cml_cas_put(CMLContentStore* store, Tensor* t, CMLCasKey* out_key) {
 }
 
 /**
- * @brief Report whether a key is present.
+ * Report whether a key is present.
  * @param store const CMLContentStore*
  * @param key CMLCasKey
  * @return int
@@ -226,7 +224,7 @@ int cml_cas_contains(const CMLContentStore* store, CMLCasKey key) {
 }
 
 /**
- * @brief Materialize a stored entry as a new tensor, or NULL if absent.
+ * Materialize a stored entry as a new tensor, or NULL if absent.
  * @param store CMLContentStore*
  * @param key CMLCasKey
  * @return Tensor*
@@ -242,14 +240,14 @@ Tensor* cml_cas_get(CMLContentStore* store, CMLCasKey key) {
 }
 
 /**
- * @brief Number of distinct entries held.
+ * Number of distinct entries held.
  * @param store const CMLContentStore*
  * @return size_t
  */
 size_t cml_cas_count(const CMLContentStore* store) { return store ? store->count : 0; }
 
 /**
- * @brief Total bytes of value payloads held (deduped).
+ * Total bytes of value payloads held (deduped).
  * @param store const CMLContentStore*
  * @return size_t
  */

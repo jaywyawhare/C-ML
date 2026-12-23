@@ -136,8 +136,7 @@ static inline bool block_in_pool(const CMLTLSFAllocator* a, const TLSFBlock* b) 
 static inline size_t align_up(size_t x, size_t a) { return (x + a - 1) & ~(a - 1); }
 
 /**
- * Map a size to its two-level index: first level fl = floor(log2 size), second level sl the
- * subdivision within that power-of-two range. Used to place a block in blocks[fl][sl].
+ * Map a block size to its first-level (power of two) and second-level free-list indices.
  * @param size (size_t)
  * @param fl (int*)
  * @param sl (int*)
@@ -161,8 +160,7 @@ static void mapping_insert(size_t size, int* fl, int* sl) {
 }
 
 /**
- * Like mapping_insert but rounds the request up first, so the chosen (fl, sl) bucket is
- * guaranteed to hold blocks large enough to satisfy an allocation of `size`.
+ * Map a request size to the first free-list indices whose blocks are all large enough for it.
  * @param size (size_t)
  * @param fl (int*)
  * @param sl (int*)
@@ -178,8 +176,7 @@ static void mapping_search(size_t size, int* fl, int* sl) {
 }
 
 /**
- * Push a free block onto the head of its (fl, sl) free list, set the matching bitmap bits, and
- * mark the block free.
+ * Push a block onto its free list, set the matching bitmap bits and mark the block free.
  * @param a (CMLTLSFAllocator*)
  * @param block (TLSFBlock*)
  * @return (void)
@@ -232,8 +229,7 @@ static void freelist_remove(CMLTLSFAllocator* a, TLSFBlock* block) {
 }
 
 /**
- * Split `block` down to `wanted` bytes when the remainder can hold a minimum block, returning
- * the new remainder block (not yet inserted into a free list), or NULL if it does not fit.
+ * Shrink a block to wanted bytes and return the unlisted remainder block, or NULL if too small.
  * @param a (CMLTLSFAllocator*)
  * @param block (TLSFBlock*)
  * @param wanted (size_t)
@@ -266,8 +262,7 @@ static TLSFBlock* try_split(CMLTLSFAllocator* a, TLSFBlock* block, size_t wanted
 }
 
 /**
- * Coalesce `block` with its physically-previous block if that one is free, returning the merged
- * block (the previous one) or `block` unchanged when no merge happens.
+ * Merge a block with its previous physical neighbour if that is free; returns the merged block.
  * @param a (CMLTLSFAllocator*)
  * @param block (TLSFBlock*)
  * @return (TLSFBlock*)
@@ -294,8 +289,7 @@ static TLSFBlock* merge_prev(CMLTLSFAllocator* a, TLSFBlock* block) {
 }
 
 /**
- * Coalesce `block` with its physically-next block if that one is free; returns `block` (now
- * possibly larger).
+ * Merge a block with its next physical neighbour if that is free; returns the same block.
  * @param a (CMLTLSFAllocator*)
  * @param block (TLSFBlock*)
  * @return (TLSFBlock*)
@@ -322,8 +316,7 @@ static TLSFBlock* merge_next(CMLTLSFAllocator* a, TLSFBlock* block) {
 }
 
 /**
- * Locate a free block of at least `size` bytes using the two-level bitmaps to jump to the first
- * non-empty bucket at or above the needed class in O(1); returns NULL if none exists.
+ * Find a free block of at least size bytes through the two-level bitmaps; NULL if none exists.
  * @param a (CMLTLSFAllocator*)
  * @param size (size_t)
  * @return (TLSFBlock*)
@@ -391,8 +384,7 @@ static int init_pool(CMLTLSFAllocator* a) {
 }
 
 /**
- * Create a TLSF allocator owning a freshly allocated `pool_size`-byte pool. Returns NULL if the
- * size is too small or on OOM. Destroy with cml_tlsf_destroy.
+ * Create a TLSF allocator that owns a new pool of pool_size bytes; NULL if too small or on OOM.
  * @param pool_size (size_t)
  * @return (CMLTLSFAllocator*)
  */
@@ -423,8 +415,7 @@ CMLTLSFAllocator* cml_tlsf_create(size_t pool_size) {
 }
 
 /**
- * Create a TLSF allocator over a caller-supplied `pool` buffer (not owned, not freed on
- * destroy). Returns NULL on bad args or OOM for the metadata.
+ * Create a TLSF allocator over a caller-owned pool, which is never freed; NULL on bad args or OOM.
  * @param pool (void*)
  * @param pool_size (size_t)
  * @return (CMLTLSFAllocator*)
@@ -457,8 +448,7 @@ CMLTLSFAllocator* cml_tlsf_create_with_pool(void* pool, size_t pool_size) {
 }
 
 /**
- * Destroy a TLSF allocator, freeing the pool only if it was created with cml_tlsf_create.
- * NULL-safe.
+ * Destroy a TLSF allocator, freeing the pool only if the allocator owns it; NULL is ignored.
  * @param a (CMLTLSFAllocator*)
  * @return (void)
  */
@@ -472,8 +462,7 @@ void cml_tlsf_destroy(CMLTLSFAllocator* a) {
 }
 
 /**
- * Allocate at least size bytes in O(1); NULL if size is 0 or the pool is exhausted. Not
- * thread-safe.
+ * Allocate at least size bytes from the pool; NULL if size is 0 or no block fits. Not thread-safe.
  * @param a (CMLTLSFAllocator*)
  * @param size (size_t)
  * @return (void*)
@@ -619,8 +608,7 @@ void* cml_tlsf_alloc_aligned(CMLTLSFAllocator* a, size_t size, size_t alignment)
 }
 
 /**
- * Free a TLSF allocation, coalescing with free neighbors and returning it to the free lists.
- * NULL ptr is ignored and an already-free block is detected and skipped (double-free guard).
+ * Free a TLSF allocation and merge it with free neighbours; NULL and freed blocks are ignored.
  * @param a (CMLTLSFAllocator*)
  * @param ptr (void*)
  * @return (void)
@@ -737,8 +725,7 @@ void* cml_tlsf_realloc(CMLTLSFAllocator* a, void* ptr, size_t new_size) {
 }
 
 /**
- * Usable byte size of an allocation (may exceed the requested size due to rounding/splitting);
- * 0 for NULL args.
+ * Return the usable bytes of an allocation, which may exceed the request; 0 for NULL arguments.
  * @param a (CMLTLSFAllocator*)
  * @param ptr (void*)
  * @return (size_t)
@@ -751,8 +738,7 @@ size_t cml_tlsf_alloc_size(CMLTLSFAllocator* a, void* ptr) {
 }
 
 /**
- * Copy the allocator's running counters (currently used bytes, peak bytes, alloc/free counts)
- * into any non-NULL out params. No-op if `a` is NULL.
+ * Copy used bytes, peak bytes and alloc/free counts into the non-NULL outputs.
  * @param a (const CMLTLSFAllocator*)
  * @param used (size_t*)
  * @param peak (size_t*)
@@ -775,8 +761,7 @@ void cml_tlsf_stats(const CMLTLSFAllocator* a, size_t* used, size_t* peak, size_
 }
 
 /**
- * Integrity check: walk the physical block chain verifying prev_phys links and prev-free flags,
- * then verify the two-level bitmaps agree with the free lists. Returns true if consistent.
+ * Check that the block chain, free flags, bitmaps and free lists agree; true if consistent.
  * @param a (const CMLTLSFAllocator*)
  * @return (bool)
  */

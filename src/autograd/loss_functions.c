@@ -15,8 +15,7 @@
 #include <string.h>
 
 /**
- * Natural log floored at -100 (as torch BCE does); the input is first floored at FLT_MIN so a
- * saturated 0 yields a zero gradient instead of 0 * inf = NaN in backward.
+ * Natural log floored at -100, with a zero gradient where the input is 0.
  * @param x (Tensor*)
  * @return (Tensor*)
  */
@@ -25,8 +24,7 @@ static Tensor* clamped_log(Tensor* x) {
 }
 
 /**
- * Mean squared error, mean((input - target)^2), as a differentiable graph. Allows scalar
- * broadcasting of either operand; errors on other shape mismatches.
+ * Mean squared error; either operand may be a scalar. NULL on other shape mismatches.
  * @param input (Tensor*)
  * @param target (Tensor*)
  * @return (Tensor*)
@@ -56,8 +54,7 @@ Tensor* tensor_mse_loss(Tensor* input, Tensor* target) {
 }
 
 /**
- * Mean absolute error, mean(|input - target|), as a differentiable graph. Allows scalar
- * broadcasting of either operand; errors on other shape mismatches.
+ * Mean absolute error; either operand may be a scalar. NULL on other shape mismatches.
  * @param input (Tensor*)
  * @param target (Tensor*)
  * @return (Tensor*)
@@ -87,8 +84,7 @@ Tensor* tensor_mae_loss(Tensor* input, Tensor* target) {
 }
 
 /**
- * Binary cross-entropy, mean(-[t*log(p) + (1-t)*log(1-p)]), over probability inputs in
- * (0,1). Also records the prediction for training metrics. Errors on shape mismatch.
+ * Mean binary cross-entropy of probabilities in (0,1); either operand may be a scalar.
  * @param input (Tensor*)
  * @param target (Tensor*)
  * @return (Tensor*)
@@ -153,8 +149,7 @@ Tensor* tensor_bce_loss(Tensor* input, Tensor* target) {
 }
 
 /**
- * Softmax cross-entropy from raw logits [N, C] against 1-D integer class targets: mean of
- * -log(softmax(input))[target]. Errors unless the batch sizes match.
+ * Mean softmax cross-entropy of raw logits [N, C] against 1-D integer class targets.
  * @param input (Tensor*)
  * @param target (Tensor*)
  * @return (Tensor*)
@@ -202,11 +197,10 @@ Tensor* tensor_cross_entropy_loss(Tensor* input, Tensor* target) {
 }
 
 /**
- * Huber loss with threshold delta (non-positive delta defaults to 1), built in clamp form
- * (not where/cmplt) for a correct, torch-verified gradient. Returns the mean over elements.
+ * Mean Huber loss, quadratic for errors up to delta and linear above.
  * @param input (Tensor*)
  * @param target (Tensor*)
- * @param delta (float)
+ * @param delta (float) - threshold, 1 if <= 0
  * @return (Tensor*)
  */
 Tensor* tensor_huber_loss(Tensor* input, Tensor* target, float delta) {
@@ -338,12 +332,11 @@ Tensor* tensor_hinge_loss(Tensor* input, Tensor* target) {
 }
 
 /**
- * Focal loss mean(alpha * (1 - p_t)^gamma * -log(p_t)) over sigmoid inputs, down-weighting
- * easy examples. Non-positive alpha/gamma fall back to 0.25/2.0. Errors on shape mismatch.
+ * Mean focal loss of raw logits, which weights down well-classified examples.
  * @param input (Tensor*)
  * @param target (Tensor*)
- * @param alpha (float)
- * @param gamma (float)
+ * @param alpha (float) - class weight, 0.25 if <= 0
+ * @param gamma (float) - focusing exponent, 2 if <= 0
  * @return (Tensor*)
  */
 Tensor* tensor_focal_loss(Tensor* input, Tensor* target, float alpha, float gamma) {
@@ -509,11 +502,10 @@ Tensor* tensor_dice_loss(Tensor* input, Tensor* target, float eps) {
 }
 
 /**
- * Smooth L1 loss: quadratic 0.5*d^2/beta where |d| < beta, else linear |d| - 0.5*beta,
- * selected with where. Non-positive beta defaults to 1. Returns the mean over elements.
+ * Mean smooth L1 loss, quadratic for errors below beta and linear above.
  * @param input (Tensor*)
  * @param target (Tensor*)
- * @param beta (float)
+ * @param beta (float) - threshold, 1 if <= 0
  * @return (Tensor*)
  */
 Tensor* tensor_smooth_l1_loss(Tensor* input, Tensor* target, float beta) {
@@ -608,8 +600,7 @@ Tensor* tensor_smooth_l1_loss(Tensor* input, Tensor* target, float beta) {
 }
 
 /**
- * KL divergence sum(target * (log(target) - log(input))) between two distributions.
- * Errors on shape mismatch.
+ * Summed KL divergence, target * (log(target) - log(input)), for probability inputs.
  * @param input (Tensor*)
  * @param target (Tensor*)
  * @return (Tensor*)
@@ -668,8 +659,7 @@ static Tensor* ce_loss_per_sample(Tensor* input, Tensor* target, Tensor** log_so
 }
 
 /**
- * Sparse cross-entropy from logits [N, C] and 1-D integer targets, computed via a numerically
- * stable log-sum-exp (no explicit softmax). Returns the per-batch mean; errors on size mismatch.
+ * Mean sparse cross-entropy of logits [N, C] against 1-D integer class targets.
  * @param input (Tensor*)
  * @param target (Tensor*)
  * @return (Tensor*)
@@ -708,12 +698,11 @@ Tensor* tensor_sparse_cross_entropy_loss(Tensor* input, Tensor* target) {
 }
 
 /**
- * Triplet margin loss max(0, ||a-p||^2 - ||a-n||^2 + margin), summed over the embedding.
- * Non-positive margin defaults to 1. Errors on shape mismatch.
+ * Triplet loss max(0, |a-p|^2 - |a-n|^2 + margin), with distances summed over all elements.
  * @param anchor (Tensor*)
  * @param positive (Tensor*)
  * @param negative (Tensor*)
- * @param margin (float)
+ * @param margin (float) - 1 if <= 0
  * @return (Tensor*)
  */
 Tensor* tensor_triplet_margin_loss(Tensor* anchor, Tensor* positive, Tensor* negative,
@@ -767,8 +756,7 @@ Tensor* tensor_triplet_margin_loss(Tensor* anchor, Tensor* positive, Tensor* neg
 }
 
 /**
- * Cosine embedding loss: for target=+1 use 1 - cos(x1, x2), for target=-1 use
- * max(0, cos - margin); the two branches are blended by (1±target)/2 weights.
+ * Cosine embedding loss: 1 - cos for target +1, max(0, cos - margin) for target -1.
  * @param x1 (Tensor*)
  * @param x2 (Tensor*)
  * @param target (Tensor*)
@@ -850,8 +838,7 @@ Tensor* tensor_cosine_embedding_loss(Tensor* x1, Tensor* x2, Tensor* target, flo
 }
 
 /**
- * Blend the plain cross-entropy against its uniform-target counterpart:
- * (1 - eps) * ce + eps * uniform.
+ * Blend two losses as (1 - eps) * ce_loss + eps * uniform_loss.
  * @param ce_loss (Tensor*)
  * @param uniform_loss (Tensor*)
  * @param eps (float)
@@ -867,11 +854,10 @@ static Tensor* blend_label_smoothing(Tensor* ce_loss, Tensor* uniform_loss, floa
 }
 
 /**
- * Cross-entropy with label smoothing in [0,1]: blends the standard CE with a uniform-target
- * term, (1-eps)*ce + eps*uniform. Delegates to plain CE when eps is 0; errors on bad args.
+ * Mean cross-entropy of logits [N, C] with label smoothing against 1-D integer class targets.
  * @param input (Tensor*)
  * @param target (Tensor*)
- * @param label_smoothing (float)
+ * @param label_smoothing (float) - in [0, 1]; 0 gives plain cross-entropy
  * @return (Tensor*)
  */
 Tensor* tensor_cross_entropy_loss_smooth(Tensor* input, Tensor* target, float label_smoothing) {
@@ -1000,8 +986,7 @@ Tensor* tensor_sparse_cross_entropy_loss_smooth(Tensor* input, Tensor* target,
 }
 
 /**
- * Negative log-likelihood over precomputed log-probabilities [N, C] and 1-D integer targets:
- * mean of -log_probs[target]. Errors unless the batch sizes match.
+ * Mean negative log-likelihood of log-probabilities [N, C] against 1-D integer class targets.
  * @param log_probs (Tensor*)
  * @param targets (Tensor*)
  * @return (Tensor*)

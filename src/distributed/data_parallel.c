@@ -10,8 +10,7 @@
 #define DEFAULT_BUCKET_SIZE (25 * 1024 * 1024)
 
 /**
- * Default DDP settings: 25MB gradient buckets, buffer broadcast on, no
- * unused-parameter tracking, and copy (not view) gradient semantics.
+ * Return the default DDP settings: 25 MB buckets, buffer broadcast on, gradients copied.
  * @return (DDPConfig)
  */
 DDPConfig cml_ddp_default_config(void) {
@@ -23,10 +22,9 @@ DDPConfig cml_ddp_default_config(void) {
 }
 
 /**
- * Wrap a module for data-parallel training: broadcast params from rank 0 and lay out gradient
- * buckets.
+ * Wrap a module for data-parallel training and broadcast its parameters from rank 0; NULL on error.
  * @param module (Module*)
- * @param config (const DDPConfig*)
+ * @param config (const DDPConfig*) - NULL for the defaults
  * @return (CMLDataParallel*)
  */
 CMLDataParallel* cml_ddp_create(Module* module, const DDPConfig* config) {
@@ -154,8 +152,7 @@ static void ddp_broadcast_buffers(CMLDataParallel* ddp) {
 }
 
 /**
- * Run the wrapped module's forward pass, first re-broadcasting buffers from
- * rank 0 when broadcast_buffers is set so all ranks evaluate with equal state.
+ * Run the module's forward pass, first broadcasting its buffers from rank 0 if configured.
  * @param ddp (CMLDataParallel*)
  * @param input (Tensor*)
  * @return (Tensor*)
@@ -262,8 +259,7 @@ static bool ddp_alias_grad_to_slot(Tensor* g, float* slot, size_t numel) {
 }
 
 /**
- * True if @p p points inside any of the DDP gradient buckets; used to guard
- * against un-aliasing a gradient that was swapped out for a borrowed view.
+ * Return true if p points inside one of the DDP gradient buckets.
  * @param ddp (const CMLDataParallel*)
  * @param p (const void*)
  * @return (bool)

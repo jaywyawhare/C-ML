@@ -96,13 +96,12 @@ static int send_msg(int fd, uint32_t opcode, const void* payload, uint32_t paylo
 }
 
 /**
- * Receive a response header and up to cap payload bytes, discarding the rest
- * so a peer-supplied size can never overrun the caller's buffer.
+ * Receive a response, keeping at most cap payload bytes and discarding the rest; 0 on success.
  * @param fd (int)
  * @param status (uint32_t*)
  * @param payload (void*)
  * @param cap (uint32_t)
- * @param payload_size (uint32_t*)
+ * @param payload_size (uint32_t*) - receives the full size sent by the peer
  * @return (int)
  */
 static int recv_resp(int fd, uint32_t* status, void* payload, uint32_t cap,
@@ -150,8 +149,7 @@ static int send_resp(int fd, uint32_t status, const void* payload, uint32_t payl
 }
 
 /**
- * Connect to a remote device server, handshake with a PING, and return the
- * session, or NULL on any resolution/connection/handshake failure.
+ * Connect to a remote device server and check it with a ping; NULL on failure.
  * @param host (const char*)
  * @param port (int)
  * @return (CMLRemoteDevice*)
@@ -378,8 +376,7 @@ int cml_remote_download(CMLRemoteDevice* dev, uint64_t handle, void* data, size_
 }
 
 /**
- * Send a kernel source plus buffer handles and launch dims to the server for
- * remote compilation and execution.
+ * Send kernel source, buffer handles and launch sizes to the server to compile and run.
  * @param dev (CMLRemoteDevice*)
  * @param kernel_source (const char*)
  * @param buffer_handles (uint64_t*)
@@ -505,8 +502,7 @@ static void server_free_all(void) {
 }
 
 /**
- * Serve one client connection: read requests and dispatch ping/alloc/free/
- * upload/download/execute until the client disconnects.
+ * Serve one client's requests until it disconnects.
  * @param client_fd (int)
  * @return (void)
  */

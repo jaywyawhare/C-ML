@@ -40,8 +40,7 @@ typedef struct WorkerContext {
 } WorkerContext;
 
 /**
- * Allocate a bounded prefetch queue of `capacity` batches with its mutex and
- * condition variables, or NULL on failure.
+ * Create a prefetch queue holding up to capacity batches; NULL on failure.
  * @param capacity (int)
  * @return (PrefetchQueue*)
  */
@@ -115,10 +114,9 @@ static void prefetch_queue_free(PrefetchQueue* queue) {
 }
 
 /**
- * Wait for batch_idx's turn and for room, then push it (a NULL batch only passes the turn);
- * returns -1 if shutting down.
+ * Wait for batch_idx's turn and for room, then push the batch; -1 when shutting down.
  * @param queue (PrefetchQueue*)
- * @param batch (Batch*)
+ * @param batch (Batch*) - NULL only passes the turn
  * @param batch_idx (int)
  * @return (int)
  */
@@ -153,10 +151,9 @@ static int prefetch_queue_enqueue(PrefetchQueue* queue, Batch* batch, int batch_
 }
 
 /**
- * Block until a batch is available, then pop it (writing its index to
- * `batch_idx`); returns NULL once drained and shutting down.
+ * Wait for a batch and pop it; NULL once the queue is empty and shutting down.
  * @param queue (PrefetchQueue*)
- * @param batch_idx (int*)
+ * @param batch_idx (int*) - receives the batch index
  * @return (Batch*)
  */
 static Batch* prefetch_queue_dequeue(PrefetchQueue* queue, int* batch_idx) {
@@ -188,8 +185,7 @@ static Batch* prefetch_queue_dequeue(PrefetchQueue* queue, int* batch_idx) {
 }
 
 /**
- * Gather the shuffled rows of batch batch_idx into new X/y tensors; NULL past the end or for a
- * dropped short batch.
+ * Copy the rows of one batch into new X/y tensors; NULL past the end or for a dropped short batch.
  * @param loader (DataLoader*)
  * @param batch_idx (int)
  * @return (Batch*)
@@ -256,8 +252,7 @@ static Batch* load_batch_at_index(DataLoader* loader, int batch_idx) {
     return batch;
 }
 /**
- * Worker thread body: claim batch indices from the shared cursor, load them in parallel and
- * enqueue them in index order until the epoch's batches are exhausted.
+ * Worker thread body: load batches and enqueue them in index order until the epoch is done.
  * @param arg (void*)
  * @return (void*)
  */
@@ -356,8 +351,7 @@ Dataset* dataset_from_arrays(float* X, float* y, int num_samples, int input_size
 }
 
 /**
- * Copy X/y arrays into realized dataset tensors and initialize the identity
- * index array. Tensors are realized so they survive IR graph resets.
+ * Copy X and y arrays into the dataset and reset its index order; 0 on success, -1 on error.
  * @param dataset (Dataset*)
  * @param X (float*)
  * @param y (float*)
@@ -411,11 +405,10 @@ int dataset_load_arrays(Dataset* dataset, float* X, float* y, int num_samples, i
 }
 
 /**
- * Load a dataset from a file; only CSV is supported, which also records class
- * names, filepath, and computed feature statistics.
+ * Load a CSV file into the dataset and compute its statistics; 0 on success, -1 on error.
  * @param dataset (Dataset*)
  * @param filepath (const char*)
- * @param format (const char*)
+ * @param format (const char*) - only "csv" is supported
  * @return (int)
  */
 int dataset_load_file(Dataset* dataset, const char* filepath, const char* format) {
@@ -465,10 +458,9 @@ int dataset_load_file(Dataset* dataset, const char* filepath, const char* format
 }
 
 /**
- * Ensure feature statistics exist and, if `stats` is given, copy them out as
- * float[4][input_size] = {means, stds, mins, maxs}.
+ * Compute feature statistics if missing and copy them out; 0 on success, -1 on error.
  * @param dataset (Dataset*)
- * @param stats (void*)
+ * @param stats (void*) - float[4][input_size] of means, stds, mins, maxs, or NULL
  * @return (int)
  */
 int dataset_get_statistics(Dataset* dataset, void* stats) {
@@ -568,8 +560,7 @@ static char** copy_class_names(char** names, int count) {
 }
 
 /**
- * Split a dataset sequentially into train/val subsets by `train_ratio`, copying
- * data and normalization stats into two freshly created datasets.
+ * Copy the first train_ratio of the rows into a new train set and the rest into a validation set.
  * @param dataset (Dataset*)
  * @param train_ratio (float)
  * @param train_dataset (Dataset**)
@@ -781,8 +772,7 @@ static int fill_slice(const Dataset* src, const float* sx, const float* sy, int 
 }
 
 /**
- * Split a dataset sequentially into train/val/test subsets by the two ratios
- * (test takes the remainder), copying each slice into a new dataset.
+ * Copy rows in order into new train, validation and test sets; the test set takes the remainder.
  * @param dataset (Dataset*)
  * @param train_ratio (float)
  * @param val_ratio (float)
@@ -883,8 +873,7 @@ int dataset_split_three(Dataset* dataset, float train_ratio, float val_ratio,
 }
 
 /**
- * Materialised feature matrix of `dataset`, or NULL (already logged) when the
- * tensor is missing or cannot be realised.
+ * Return the dataset's computed feature data, or NULL after logging if it is unavailable.
  * @param dataset (const Dataset*)
  * @return (float*)
  */
@@ -900,10 +889,9 @@ static float* dataset_feature_data(const Dataset* dataset) {
 }
 
 /**
- * Normalize features in place by "zscore" or "minmax", using the dataset's
- * precomputed statistics and guarding against division by zero.
+ * Normalize features in place from the stored statistics; 0 on success, -1 on error.
  * @param dataset (Dataset*)
- * @param method (const char*)
+ * @param method (const char*) - "zscore" or "minmax"
  * @return (int)
  */
 int dataset_normalize(Dataset* dataset, const char* method) {
@@ -1016,8 +1004,7 @@ void dataset_print_summary(Dataset* dataset) {
 }
 
 /**
- * Approximate heap footprint of the dataset: struct plus tensors, indices, and
- * statistics arrays.
+ * Return the dataset's approximate heap use in bytes.
  * @param dataset (Dataset*)
  * @return (size_t)
  */
@@ -1053,8 +1040,7 @@ size_t dataset_get_memory_usage(Dataset* dataset) {
 }
 
 /**
- * Whether the dataset has positive dimensions and 2-D X/y tensors whose shapes
- * match its sample/feature counts.
+ * Return true if the dataset has positive sizes and 2-D X/y tensors that match them.
  * @param dataset (Dataset*)
  * @return (bool)
  */
@@ -1139,8 +1125,7 @@ Dataset* dataset_copy(Dataset* dataset) {
 }
 
 /**
- * Create a single-threaded data loader over `dataset`, seeding the shuffled
- * index order when `shuffle` is set.
+ * Create a data loader without worker threads; the dataset is borrowed. NULL on error.
  * @param dataset (Dataset*)
  * @param batch_size (int)
  * @param shuffle (bool)
@@ -1196,8 +1181,7 @@ DataLoader* dataloader_create(Dataset* dataset, int batch_size, bool shuffle) {
 }
 
 /**
- * Signal the prefetch queue to shut down, join every worker, and drop queued batches,
- * leaving the queue reusable for another epoch.
+ * Stop and join every worker and drop queued batches, leaving the queue ready for another epoch.
  * @param loader (DataLoader*)
  * @return (void)
  */
@@ -1317,8 +1301,7 @@ int dataloader_reset(DataLoader* loader) {
 }
 
 /**
- * Return the next batch, taking it from the prefetch queue when workers are
- * active and otherwise loading it synchronously; NULL when the epoch is done.
+ * Return the next batch from the workers or loaded directly; NULL when the epoch is done.
  * @param loader (DataLoader*)
  * @return (Batch*)
  */
@@ -1480,8 +1463,7 @@ void batch_print_summary(Batch* batch) {
 }
 
 /**
- * Create a data loader backed by `num_workers` prefetch threads, falling back
- * to single-threaded loading if the queue or threads cannot be set up.
+ * Create a data loader with prefetch threads, or without them if they cannot be set up.
  * @param dataset (Dataset*)
  * @param batch_size (int)
  * @param shuffle (bool)
@@ -1543,8 +1525,7 @@ DataLoader* dataloader_create_with_workers(Dataset* dataset, int batch_size, boo
 }
 
 /**
- * Fetch the next batch and return clones of its tensors (so they outlive the
- * batch) via the out-params; returns the batch size, or 0 when exhausted.
+ * Return clones of the next batch's tensors that the caller frees; batch size, or 0 when done.
  * @param loader (DataLoader*)
  * @param batch_inputs (Tensor***)
  * @param batch_targets (Tensor***)
@@ -1591,8 +1572,7 @@ int dataloader_get_batch_tensors(DataLoader* loader, Tensor*** batch_inputs,
 }
 
 /**
- * Reset the loader and invoke `callback` for every batch, freeing each batch's
- * tensors afterward; stops early and returns -1 if the callback returns nonzero.
+ * Reset the loader and call back for each batch; stops and returns -1 on a nonzero callback result.
  * @param loader (DataLoader*)
  * @param callback (BatchCallback)
  * @param user_data (void*)
@@ -1705,10 +1685,9 @@ Dataset* dataset_random_classification(int num_samples, int num_features, int nu
 }
 
 /**
- * Z-score normalize features in place using the supplied per-feature mean/std
- * (falling back to dataset-computed stats when either is NULL) and cache them.
+ * Z-score normalize features in place with the given mean and std; 0 on success, -1 on error.
  * @param dataset (Dataset*)
- * @param mean (float*)
+ * @param mean (float*) - per feature; NULL uses the dataset's statistics
  * @param std (float*)
  * @return (int)
  */
@@ -1754,8 +1733,7 @@ int transform_normalize(Dataset* dataset, float* mean, float* std) {
 }
 
 /**
- * Build a new dataset from the rows at indices, keeping class and normalization metadata; NULL on
- * failure.
+ * Build a new dataset from the rows at the given indices, keeping class metadata; NULL on error.
  * @param dataset (Dataset*)
  * @param indices (const int*)
  * @param count (int)
@@ -1809,11 +1787,10 @@ static void shuffle_indices(int* idx, int n, unsigned int seed) {
 }
 
 /**
- * K-fold split of dataset into train and val (fold fold of k, optionally shuffled by seed); 0 on
- * success.
+ * Split a dataset into new train and validation sets for one fold of k; 0 on success, -1 on error.
  * @param dataset (Dataset*)
  * @param k (int)
- * @param fold (int)
+ * @param fold (int) - 0 to k-1, the validation part
  * @param shuffle (bool)
  * @param seed (unsigned int)
  * @param train (Dataset**)
@@ -1870,8 +1847,7 @@ int dataset_kfold(Dataset* dataset, int k, int fold, bool shuffle, unsigned int 
 }
 
 /**
- * Stratified k-fold split that keeps each fold's class balance close to the whole dataset; 0 on
- * success.
+ * Split off one fold of k with class balance close to the whole dataset; 0 on success, -1 on error.
  * @param dataset (Dataset*)
  * @param k (int)
  * @param fold (int)

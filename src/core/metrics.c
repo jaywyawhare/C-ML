@@ -4,8 +4,8 @@
 #include <math.h>
 #include <stdlib.h>
 
-/** Build a confusion matrix from n (true, predicted) label pairs; labels outside
- *  [0, num_classes) are skipped.
+/**
+ * Build a [true][predicted] count matrix, skipping labels outside [0, num_classes).
  * @param y_true (const int*)
  * @param y_pred (const int*)
  * @param n (int)
@@ -159,7 +159,7 @@ typedef struct {
     int label;
 } ScoreLabel;
 
-/** @brief Total ascending float order that ranks NaN above every number and equal to other NaNs. */
+/** Total ascending float order that ranks NaN above every number and equal to other NaNs. */
 static int float_total_cmp(float x, float y) {
     int xn = isnan(x), yn = isnan(y);
     if (xn || yn)
@@ -167,10 +167,10 @@ static int float_total_cmp(float x, float y) {
     return (x > y) - (x < y);
 }
 
-/** @brief True when two scores fall in the same tie group, treating all NaNs as one value. */
+/** True when two scores fall in the same tie group, treating all NaNs as one value. */
 static int score_same(float x, float y) { return float_total_cmp(x, y) == 0; }
 
-/** @brief Ascending qsort comparator over ScoreLabel scores using the NaN-total order. */
+/** Ascending qsort comparator over ScoreLabel scores using the NaN-total order. */
 static int scorelabel_cmp(const void* a, const void* b) {
     return float_total_cmp(((const ScoreLabel*)a)->score, ((const ScoreLabel*)b)->score);
 }
@@ -437,8 +437,8 @@ float cml_bleu(const int* candidate, int cand_len, const int* reference, int ref
     return (float)(bp * geo);
 }
 
-/** Levenshtein edit distance (insert/delete/substitute, unit cost) over token-id
- *  sequences. Returns -1 on allocation failure.
+/**
+ * Return the Levenshtein distance between two token sequences, or -1 on error.
  * @param a (const int*)
  * @param alen (int)
  * @param b (const int*)
@@ -481,8 +481,8 @@ int cml_edit_distance(const int* a, int alen, const int* b, int blen) {
     return res;
 }
 
-/** Word error rate: edit distance between reference and hypothesis token sequences,
- *  normalized by reference length. Returns -1 on failure.
+/**
+ * Return the word error rate, edit distance divided by reference length, or -1 on error.
  * @param reference (const int*)
  * @param ref_len (int)
  * @param hypothesis (const int*)
@@ -498,8 +498,8 @@ float cml_wer(const int* reference, int ref_len, const int* hypothesis, int hyp_
     return (float)d / (float)ref_len;
 }
 
-/** ROUGE-N recall: candidate/reference n-gram overlap (clipped by reference counts)
- *  divided by the number of reference n-grams.
+/**
+ * Return ROUGE-N recall, the fraction of reference n-grams found in the candidate.
  * @param candidate (const int*)
  * @param cand_len (int)
  * @param reference (const int*)
@@ -828,14 +828,14 @@ float cml_ndcg(const float* y_score, const float* y_true_rel, int n, int k) {
     return idcg > 0.0 ? (float)(dcg / idcg) : 0.0f;
 }
 
-/** ROC curve: fills malloc'd fpr/tpr/thresholds (point 0 is (0,0) at +inf), returns the point
- * count or -1 on error; matches sklearn roc_curve with drop_intermediate=False.
+/**
+ * Compute the ROC curve into new arrays starting at (0, 0); returns the point count or -1.
  * @param y_true (const int*)
  * @param y_score (const float*)
  * @param n (int)
- * @param fpr (float**)
- * @param tpr (float**)
- * @param thresholds (float**)
+ * @param fpr (float**) - caller frees
+ * @param tpr (float**) - caller frees
+ * @param thresholds (float**) - caller frees
  * @return (int)
  */
 int cml_roc_curve(const int* y_true, const float* y_score, int n, float** fpr, float** tpr,
@@ -898,14 +898,14 @@ int cml_roc_curve(const int* y_true, const float* y_score, int n, float** fpr, f
     return np;
 }
 
-/** Precision-recall curve: fills malloc'd precision/recall (length thr+1, last point (1,0)) and
- * thresholds (ascending distinct scores), returns the threshold count or -1 on error.
+/**
+ * Compute the precision-recall curve into new arrays; returns the threshold count or -1.
  * @param y_true (const int*)
  * @param y_score (const float*)
  * @param n (int)
- * @param precision (float**)
- * @param recall (float**)
- * @param thresholds (float**)
+ * @param precision (float**) - threshold count + 1 values, caller frees
+ * @param recall (float**) - threshold count + 1 values, caller frees
+ * @param thresholds (float**) - ascending, caller frees
  * @return (int)
  */
 int cml_precision_recall_curve(const int* y_true, const float* y_score, int n, float** precision,

@@ -16,8 +16,7 @@
 #define TWO_PI 6.283185307179586
 
 /**
- * Return non-zero if the string parses as a number, tolerating leading spaces,
- * sign, decimal point, and exponent notation. Used to tell data rows from headers.
+ * Return nonzero if the string holds only number characters and at least one digit.
  * @param s (const char*)
  * @return (int)
  */
@@ -275,15 +274,14 @@ static int emit_date(int y, int mo, int d, const CSVParseOptions* o, const char*
 }
 
 /**
- * Emit a clock's components (hour, minute, second, plus hour sin-cos when cyclical).
- * Writes values to @p x and names to @p nm when non-NULL; returns the component count.
+ * Write hour, minute and second features, plus hour sin/cos if cyclical; returns their count.
  * @param h (int)
  * @param mi (int)
  * @param se (int)
  * @param o (const CSVParseOptions*)
  * @param base (const char*)
- * @param x (float*)
- * @param nm (char**)
+ * @param x (float*) - values, may be NULL
+ * @param nm (char**) - names, may be NULL
  * @return (int)
  */
 static int emit_time(int h, int mi, int se, const CSVParseOptions* o, const char* base, float* x,
@@ -391,8 +389,7 @@ static void fill_datetime(const char* raw, ColKind kind, const CSVParseOptions* 
 }
 
 /**
- * Guess the field delimiter of a line by majority count outside quoted fields: tab, then
- * semicolon, otherwise defaulting to comma.
+ * Guess a line's delimiter from the counts outside quotes: tab, semicolon or comma.
  * @param line (const char*)
  * @return (char)
  */
@@ -419,9 +416,7 @@ static char detect_delimiter(const char* line) {
 }
 
 /**
- * Split a line (trailing CR/LF stripped) into fields in place, unquoting RFC 4180 quoted fields
- * ("" is an escaped quote); returns the field count, or -1 for an unterminated quote, text after
- * a closing quote, or more than max_fields fields.
+ * Split a CSV line into unquoted fields in place; returns the count, -1 if malformed or too many.
  * @param line (char*)
  * @param delim (char)
  * @param fields (char**)
@@ -495,8 +490,7 @@ typedef struct {
 } LabelMap;
 
 /**
- * Return the index of a (whitespace-trimmed) label, inserting it if new. Returns
- * -1 on an empty label, a label over 127 bytes, or when the MAX_LABELS table is full.
+ * Return the index of a trimmed label, adding it if new; -1 if empty, too long or table full.
  * @param lm (LabelMap*)
  * @param s (const char*)
  * @return (int)
@@ -527,8 +521,7 @@ static int label_map_get_or_add(LabelMap* lm, const char* s) {
 }
 
 /**
- * Default parse options: last column is the target, auto header/delimiter, ISO
- * dates, date/time columns expanded into numeric components, no cyclical encoding.
+ * Return the default CSV options: last column is the target, header and delimiter are detected.
  * @return (CSVParseOptions)
  */
 CSVParseOptions cml_csv_default_options(void) {

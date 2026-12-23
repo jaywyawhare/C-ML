@@ -80,8 +80,7 @@ static void mkdirs(const char* path) {
 }
 
 /**
- * Rewrite the run's meta.json with the given status, filling in end/duration
- * once the run is no longer "running".
+ * Rewrite the run's meta.json with a status, adding end time and duration unless "running".
  * @param run (CMLRun*)
  * @param status (const char*)
  * @return (void)
@@ -383,14 +382,13 @@ void cml_exp_log_scalar(CMLRun* run, const char* name, long step, double value) 
 }
 
 /**
- * Bin `values` into `bins` buckets (clamped to [1,256]) and append the
- * histogram, with its min/max, to the events log.
+ * Append a histogram of values, with its min and max, to the run's event log.
  * @param run (CMLRun*)
  * @param name (const char*)
  * @param step (long)
  * @param values (const float*)
  * @param n (size_t)
- * @param bins (int)
+ * @param bins (int) - at most 256, 30 if below 1
  * @return (void)
  */
 void cml_exp_log_histogram(CMLRun* run, const char* name, long step, const float* values, size_t n,
@@ -432,8 +430,7 @@ void cml_exp_log_histogram(CMLRun* run, const char* name, long step, const float
 }
 
 /**
- * Sample process RSS and CPU% (the latter since the previous call) from /proc
- * and append a system-metrics event.
+ * Append this process's resident memory and its CPU% since the last call to the event log.
  * @param run (CMLRun*)
  * @param step (long)
  * @return (void)
@@ -495,8 +492,7 @@ void cml_exp_log_system(CMLRun* run, long step) {
 }
 
 /**
- * Write raw RGB pixels to a media file and append an image event referencing
- * it.
+ * Write raw RGB pixels to a media file and append an image event that points to it.
  * @param run (CMLRun*)
  * @param name (const char*)
  * @param step (long)
@@ -550,8 +546,7 @@ void cml_exp_log_table(CMLRun* run, const char* name, long step, const char* csv
 }
 
 /**
- * Append an artifact event, recording the referenced file's size and FNV-1a
- * content hash for provenance.
+ * Append an artifact event with the file's size and FNV-1a content hash.
  * @param run (CMLRun*)
  * @param name (const char*)
  * @param type (const char*)
@@ -715,10 +710,9 @@ void cml_exp_log_curve(CMLRun* run, const char* name, const char* xlabel, const 
 }
 
 /**
- * Finalize the run: write terminal meta.json, close the logs, and free the
- * run and all its buffers.
+ * Write the final metadata, close the logs and free the run.
  * @param run (CMLRun*)
- * @param status (const char*)
+ * @param status (const char*) - NULL for "finished"
  * @return (void)
  */
 void cml_exp_run_finish(CMLRun* run, const char* status) {

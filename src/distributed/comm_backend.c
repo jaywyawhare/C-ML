@@ -5,8 +5,7 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Tear down a backend: run its destroy hook on @p backend_ctx (if any), then
- * free the ops table itself. Safe to call with a NULL ops.
+ * Destroy a communication backend and free its ops table; NULL ops is ignored.
  * @param ops (DistCommOps*)
  * @param backend_ctx (void*)
  * @return (void)
@@ -22,8 +21,7 @@ void cml_dist_free_backend(DistCommOps* ops, void* backend_ctx) {
 }
 
 /**
- * Probe backends in descending preference (NCCL, then MPI, then Gloo) and
- * return the first that is usable, or NULL if none can be created.
+ * Return the first usable backend of NCCL, MPI and Gloo, or NULL if there is none.
  * @return (DistCommOps*)
  */
 DistCommOps* cml_dist_auto_select_backend(void) {

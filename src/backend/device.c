@@ -164,17 +164,11 @@ static bool check_cuda_available(void) {
 }
 
 /**
- * True if a Metal device is present. Delegates to the backend's cached probe
- * when Metal is compiled in, else dynamically loads the framework once.
+ * Return true if a Metal device is present.
  * @return (bool)
  */
 static bool check_metal_available(void) {
 #if defined(CML_HAS_METAL)
-    /**
-     * The backend caches its device; probing here created (and leaked) a new
-     * one on every detection pass.
-     * @return (return)
-     */
     return cml_metal_available();
 #elif defined(__APPLE__)
     void* metal_framework =
@@ -542,8 +536,7 @@ Tensor* tensor_ones_auto(int* shape, int ndim, int dtype) {
 }
 
 /**
- * Allocate memory on the given device, honoring MAX_BUFFER_SIZE and falling
- * back to host memory when the accelerator is unavailable.
+ * Allocate bytes on a device, or in host memory if the device is unavailable; NULL on failure.
  * @param size (size_t)
  * @param device (DeviceType)
  * @return (void*)
@@ -736,8 +729,7 @@ void* device_alloc_default(size_t size) { return device_alloc(size, device_get_d
 void device_free_default(void* ptr) { device_free(ptr, device_get_default()); }
 
 /**
- * Copy bytes between (possibly different) devices, staging through host memory
- * for device-to-device transfers that have no direct path.
+ * Copy bytes between devices, through host memory if there is no direct path; 0 on success.
  * @param dst (void*)
  * @param src (const void*)
  * @param size (size_t)
@@ -869,8 +861,7 @@ int device_copy_from_device(void* dst, const void* src, size_t size, DeviceType 
 }
 
 /**
- * Relocate a tensor's data to another device, reallocating and freeing the old
- * buffer; no-op if already on the target device.
+ * Move a tensor's data to another device and free the old buffer; 0 on success or if already there.
  * @param tensor (Tensor*)
  * @param device (DeviceType)
  * @return (int)
@@ -936,10 +927,9 @@ int device_move_tensor_to_default(Tensor* tensor) {
 }
 
 /**
- * Enable the simulated-GPU backend with the given device count and per-device
- * memory budget, replacing any existing simulation.
+ * Enable simulated GPUs, replacing any existing simulation; 0 on success, -1 on error.
  * @param num_devices (int)
- * @param memory_per_device (size_t)
+ * @param memory_per_device (size_t) - bytes, 0 for the default
  * @return (int)
  */
 int device_sim_gpu_enable(int num_devices, size_t memory_per_device) {

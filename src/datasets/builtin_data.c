@@ -12,9 +12,8 @@ static const float airline_data[144] = {
     548, 559, 463, 407, 362, 405, 417, 391, 419, 461, 472, 535, 622, 606, 508, 461, 390, 432};
 
 /**
- * Return the built-in monthly airline-passenger series (144 points); writes the
- * length to *n. The buffer is static and read-only -- the caller must not free it.
- * @param n (int*)
+ * Return the 144-point monthly airline passenger series; static data, do not free.
+ * @param n (int*) - receives the length
  * @return (const float*)
  */
 const float* cml_builtin_airline_data(int* n) {
@@ -104,9 +103,8 @@ const float* cml_builtin_digits_data(int* n, int* features) {
 }
 
 /**
- * Return the 1797 digit labels (each in 0-9) matching the digits feature matrix,
- * generating them on first call; writes the count to *n. The buffer is read-only.
- * @param n (int*)
+ * Return the 1797 digit labels (0-9); static data, do not free.
+ * @param n (int*) - receives the count
  * @return (const float*)
  */
 const float* cml_builtin_digits_labels(int* n) {

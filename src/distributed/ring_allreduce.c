@@ -23,7 +23,7 @@ struct CMLRingExchange {
     int rc;
 };
 
-/** @brief Persistent sender loop: waits for a posted send, runs it, and reports its result.
+/** Persistent sender loop: waits for a posted send, runs it, and reports its result.
  * @param arg (void*)
  * @return (void*)
  */
@@ -48,7 +48,7 @@ static void* ring_sender_main(void* arg) {
     return NULL;
 }
 
-/** @brief Open a ring exchange whose one sender thread serves every step of a collective.
+/** Open a ring exchange whose one sender thread serves every step of a collective.
  * @param ops (DistCommOps*)
  * @param ctx (void*)
  * @return (CMLRingExchange*)
@@ -77,7 +77,7 @@ CMLRingExchange* cml_ring_exchange_open(DistCommOps* ops, void* ctx) {
     return ex;
 }
 
-/** @brief Stop the sender thread and free the exchange.
+/** Stop the sender thread and free the exchange.
  * @param ex (CMLRingExchange*)
  * @return (void)
  */
@@ -96,7 +96,7 @@ void cml_ring_exchange_close(CMLRingExchange* ex) {
     cml_free(ex);
 }
 
-/** @brief Send send_t right while receiving recv_t from the left (serially if no thread).
+/** Send send_t right while receiving recv_t from the left (serially if no thread).
  * @param ex (CMLRingExchange*)
  * @param send_t (Tensor*)
  * @param right (int)
@@ -133,7 +133,7 @@ int cml_ring_exchange(CMLRingExchange* ex, Tensor* send_t, int right, Tensor* re
     return (rc != 0 || send_rc != 0) ? -1 : 0;
 }
 
-/** @brief Fold src into dst element-wise (sum and avg accumulate; avg is scaled once later).
+/** Fold src into dst element-wise (sum and avg accumulate; avg is scaled once later).
  * @param dst (float*)
  * @param src (const float*)
  * @param n (size_t)
@@ -162,7 +162,7 @@ static void apply_reduce_op(float* dst, const float* src, size_t n, DistReduceOp
     }
 }
 
-/** @brief Point a stack tensor header at count floats starting at data.
+/** Point a stack tensor header at count floats starting at data.
  * @param t (Tensor*)
  * @param shape (int*)
  * @param data (float*)
@@ -179,7 +179,7 @@ static void ring_view(Tensor* t, int* shape, float* data, size_t count) {
     t->dtype = DTYPE_FLOAT32;
 }
 
-/** @brief Element count of chunk c when count floats are cut into chunk-sized pieces.
+/** Element count of chunk c when count floats are cut into chunk-sized pieces.
  * @param c (int)
  * @param chunk (size_t)
  * @param count (size_t)
@@ -190,8 +190,8 @@ static size_t chunk_len(int c, size_t chunk, size_t count) {
     return off >= count ? 0 : (count - off < chunk ? count - off : chunk);
 }
 
-/** @brief Ring reduce-scatter phase: afterwards this rank holds the fully reduced chunk
- * (rank + 1 + shift) mod world_size.
+/**
+ * Run the reduce phase of a ring; this rank ends with chunk (rank + 1 + shift) mod world_size.
  * @param ex (CMLRingExchange*)
  * @param data (float*)
  * @param count (size_t)
@@ -223,7 +223,7 @@ static int ring_reduce_phase(CMLRingExchange* ex, float* data, size_t count, siz
     return 0;
 }
 
-/** @brief Validate collective arguments and open an exchange; NULL when they are invalid.
+/** Validate collective arguments and open an exchange; NULL when they are invalid.
  * @param data (const float*)
  * @param chunk (size_t)
  * @param world_size (int)
@@ -239,7 +239,7 @@ static CMLRingExchange* ring_open_checked(const float* data, size_t chunk, int w
     return cml_ring_exchange_open(ops, ctx);
 }
 
-/** @brief In-place ring all-reduce of count float32 values (reduce-scatter then all-gather).
+/** In-place ring all-reduce of count float32 values (reduce-scatter then all-gather).
  * @param data (float*)
  * @param count (size_t)
  * @param world_size (int)
@@ -286,8 +286,8 @@ int cml_ring_allreduce(float* data, size_t count, int world_size, int rank, Dist
     return 0;
 }
 
-/** @brief Ring reduce-scatter of world_size*chunk float32 values; on success data[rank*chunk,
- * (rank+1)*chunk) holds this rank's reduced slice (other slices hold partial sums).
+/**
+ * Reduce world_size chunks across ranks; only data[rank*chunk, (rank+1)*chunk) is then valid.
  * @param data (float*)
  * @param chunk (size_t)
  * @param world_size (int)

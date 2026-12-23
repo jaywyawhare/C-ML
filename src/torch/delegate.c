@@ -291,8 +291,7 @@ CMLBackendType torch_delegate_select_backend(CMLGraph_t ir) {
 }
 
 /**
- * Partition the IR for the preferred backend: one delegated partition if fully
- * supported, otherwise a CPU fallback plan. Caller frees with torch_delegate_plan_free.
+ * Plan one delegated partition if the backend supports every op, else a CPU fallback plan.
  * @param ir (CMLGraph_t)
  * @param preferred (CMLBackendType)
  * @return (TorchDelegatePlan*)

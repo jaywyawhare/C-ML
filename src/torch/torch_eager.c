@@ -32,8 +32,7 @@ void torch_set_eager_mode(bool enabled) {
 }
 
 /**
- * Query whether zero-IR eager execution is on: set globally, or while any thread is inside
- * torch_inference_mode.
+ * Return true if eager mode is on globally or any thread is in inference mode.
  * @return (bool)
  */
 bool torch_is_eager_mode(void) {
@@ -42,8 +41,7 @@ bool torch_is_eager_mode(void) {
 }
 
 /**
- * torch.inference_mode(): per-thread depth-tracked eager + no_grad scope; the outermost exit on a
- * thread restores that thread's prior grad state.
+ * Enter or leave inference mode on this thread; the last exit restores the grad state.
  * @param enabled (bool)
  * @return (void)
  */
@@ -162,8 +160,7 @@ static inline void relu_inplace(float* x, size_t n) {
 }
 
 /**
- * Attempt eager compute of a binary op (matmul via BLAS, elementwise via SIMD);
- * returns NULL to signal the caller should fall back to the lazy IR path.
+ * Compute a binary op eagerly; NULL if the inputs do not qualify and the lazy path must be used.
  * @param uop (int)
  * @param a (Tensor*)
  * @param b (Tensor*)
@@ -290,12 +287,11 @@ Tensor* torch_eager_unary(int uop, Tensor* a) {
 }
 
 /**
- * Eager fused linear: one BLAS GEMM (input @ weight^T) plus a fused bias/relu
- * epilogue; NULL if inputs are ineligible so the caller uses the lazy path.
+ * Compute input * weight^T + bias eagerly; NULL if the lazy path must be used instead.
  * @param input (Tensor*)
  * @param weight (Tensor*)
  * @param bias (Tensor*)
- * @param fuse_relu (bool)
+ * @param fuse_relu (bool) - apply ReLU to the result
  * @return (Tensor*)
  */
 static Tensor* eager_linear(Tensor* input, Tensor* weight, Tensor* bias, bool fuse_relu) {

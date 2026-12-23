@@ -63,7 +63,7 @@ static PtrTable g_tracked_optimizers;
 static PtrTable g_tracked_datasets;
 
 /**
- * @brief Append a pointer to a tracking table, growing it as needed.
+ * Append a pointer to a tracking table, growing it as needed.
  */
 static void ptr_table_add(PtrTable* t, void* p) {
     if (t->count >= t->capacity) {
@@ -78,7 +78,7 @@ static void ptr_table_add(PtrTable* t, void* p) {
 }
 
 /**
- * @brief Clear a pointer's slot in a tracking table so teardown skips it.
+ * Clear a pointer's slot in a tracking table so teardown skips it.
  */
 static void ptr_table_remove(PtrTable* t, const void* p) {
     for (size_t i = 0; i < t->count; i++) {
@@ -90,7 +90,7 @@ static void ptr_table_remove(PtrTable* t, const void* p) {
 }
 
 /**
- * @brief Free a tracking table's storage and reset it to empty.
+ * Free a tracking table's storage and reset it to empty.
  */
 static void ptr_table_reset(PtrTable* t) {
     cml_free(t->items);
@@ -367,8 +367,7 @@ static DType cml_default_float_from_env(void) {
 }
 
 /**
- * Initialize the library (flags, logging, device, RNG, autograd, thread pool);
- * reference-counted and idempotent. Returns 0 on success, -1 on error.
+ * Initialize the library, or add a reference if already initialized; 0 on success, -1 on error.
  * @return (int)
  */
 int cml_init(void) {
@@ -440,8 +439,7 @@ int cml_init(void) {
 }
 
 /**
- * Reference-counted teardown; frees all tracked resources once the count
- * reaches zero. Returns 0 (no-op if not initialized).
+ * Drop one library reference and free all tracked resources when none remain; returns 0.
  * @return (int)
  */
 int cml_cleanup(void) {
@@ -559,8 +557,7 @@ int cml_force_cleanup(void) {
 }
 
 /**
- * Recursively print one summary row per layer (flattening Sequential), with its
- * parameter count; helper for cml_summary.
+ * Print one summary row per layer with its parameter count, descending into Sequential.
  * @param module (Module*)
  * @param indent (int)
  * @param layer_num (int*)
@@ -611,8 +608,7 @@ static void print_layer_summary(Module* module, int indent, int* layer_num) {
 }
 
 /**
- * Print a Keras-style model summary (layers, types, parameter totals); also
- * exports the architecture JSON when visualization is enabled.
+ * Print a model's layers and parameter totals, and export its architecture if viz is enabled.
  * @param module (Module*)
  * @return (void)
  */
@@ -1615,8 +1611,7 @@ void cml_backward(Tensor* tensor, Tensor* gradient, bool retain_graph, bool crea
 }
 
 /**
- * Declared in ops/ir/graph_cache.c - drops cached execution plans (whose tensor
- * pointers dangle once the graph is freed) without freeing the pooled buffers.
+ * Drop cached execution plans but keep their pooled buffers; call after freeing the graph.
  * @return (void)
  */
 void cml_graph_cache_reset_global(void);
@@ -1628,8 +1623,7 @@ void cml_autograd_step_end(Tensor* keep) {
 }
 
 /**
- * Free the autograd graph and execution-plan cache after an optimizer step, keeping pooled and
- * parameter buffers.
+ * Free the autograd graph and cached plans after an optimizer step, keeping parameter buffers.
  * @return (void)
  */
 void cml_autograd_reset_after_step(void) { cml_ir_reset_graph_only(); }
@@ -1697,8 +1691,7 @@ void cml_set_requires_grad(Tensor* t, bool requires_grad) {
  */
 bool cml_is_leaf(Tensor* t) { return tensor_is_leaf(t); }
 /**
- * Public API: reset the global IR context, detaching all tensors
- * (-> cml_ir_reset_global_context).
+ * Reset the global IR context and detach all tensors from it.
  * @return (void)
  */
 void cml_reset_ir_context(void) { cml_ir_reset_global_context(); }
@@ -2016,8 +2009,7 @@ Tensor* cml_unsqueeze(Tensor* a, int dim) {
     return cml_reshape(a, shape, nd + 1);
 }
 /**
- * Route through uop_flip so flip is a differentiable graph node (grad = flip
- * back), not a bare tensor_flip view that severed the backward graph.
+ * Reverse a tensor along dim (lazy, differentiable).
  * @param a (Tensor*)
  * @param dim (int)
  * @return (Tensor*)
@@ -3709,8 +3701,7 @@ Tensor* cml_topk_with_indices(Tensor* a, int k, int dim, bool largest, Tensor** 
     return uop_topk(a, k, dim, largest, indices_out);
 }
 /**
- * Route through uop_masked_select so it builds a differentiable node (VJP
- * scatters grad back to selected positions) rather than a bare non-diff copy.
+ * Select the elements of a where mask is true (lazy, differentiable).
  * @param a (Tensor*)
  * @param mask (Tensor*)
  * @return (Tensor*)

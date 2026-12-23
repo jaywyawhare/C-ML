@@ -158,8 +158,7 @@ static void stats_on_free(size_t size) {
 #endif
 
 /**
- * Account a fresh libc block in the stats (NULL-safe) and hand it back, so profiler memory
- * attribution keeps working under passthrough.
+ * Count a new libc block in the allocation stats and return it unchanged; NULL is passed through.
  * @param p (void*)
  * @return (void*)
  */
@@ -263,8 +262,7 @@ static const size_t SIZE_CLASSES[] = {
 #define NUM_SIZE_CLASSES (sizeof(SIZE_CLASSES) / sizeof(SIZE_CLASSES[0]))
 
 /**
- * Map a byte size to its size-class index, or -1 when it exceeds the largest class
- * (caller then takes the large/direct path). Linear scan, used only off the hot path.
+ * Return the index of the smallest size class that holds size bytes, or -1 if none is big enough.
  * @param size (size_t)
  * @return (int)
  */
@@ -444,8 +442,7 @@ static Slab* carve_new_slab(int cls) {
 }
 
 /**
- * Move a batch of free blocks from the class's central freelist into this thread's cache,
- * taking the central lock only for the splice.
+ * Move up to 32 free blocks of a size class from the central freelist into this thread's cache.
  * @param cls (int)
  * @return (void)
  */
@@ -477,8 +474,7 @@ static void refill_from_central(int cls) {
 }
 
 /**
- * Return this thread's surplus blocks for `cls` to the central freelist, keeping at most
- * `keep` cached locally so per-thread memory stays bounded.
+ * Return this thread's cached blocks beyond keep to the central freelist of the size class.
  * @param cls (int)
  * @param keep (int)
  * @return (void)
@@ -530,8 +526,7 @@ static void flush_local_to_central(int cls, int keep) {
 }
 
 /**
- * Allocate one object of class @p cls from the thread cache, central list, new slab, or system
- * fallback.
+ * Allocate one block of a size class from the thread cache, central list, new slab or system.
  * @param cls (int)
  * @param user_size (size_t)
  * @return (void*)
@@ -602,10 +597,9 @@ static size_t g_large_cache_bytes         = 0;
 static pthread_mutex_t g_large_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /**
- * Take a cached block with `need <= total <= 2*need` (tightest fit) whose spare bytes fit the
- * header's slack field, reporting its real size; NULL if none.
+ * Take the tightest cached large block of need to 2*need bytes; NULL if none fits.
  * @param need (size_t)
- * @param total_out (size_t*)
+ * @param total_out (size_t*) - receives the block's real size
  * @return (void*)
  */
 static void* large_cache_take(size_t need, size_t* total_out) {
@@ -629,8 +623,7 @@ static void* large_cache_take(size_t need, size_t* total_out) {
 }
 
 /**
- * Keep a freed large block for reuse; returns false (caller frees it) when the
- * cache is at its count or byte budget.
+ * Cache a freed large block for reuse; false when the cache is full and the caller must free it.
  * @param raw (void*)
  * @param total (size_t)
  * @return (bool)
@@ -651,8 +644,7 @@ static bool large_cache_put(void* raw, size_t total) {
 }
 
 /**
- * Direct path for large requests: a single 64-byte-aligned system allocation carrying the
- * header, tagged with class_idx 0xffff so cml_free routes it back to free_large.
+ * Allocate a large block, 64-byte aligned when possible, from the large cache or the system.
  * @param size (size_t)
  * @return (void*)
  */
@@ -753,8 +745,7 @@ void* cml_realloc(void* ptr, size_t new_size) {
 }
 
 /**
- * Return a small block to its thread-local cache, poisoning the magic to catch double-frees
- * and flushing half the cache to central once it grows past CML_MAX_LOCAL_CACHE.
+ * Return a small block to this thread's cache, flushing half to central when the cache is full.
  * @param cls (int)
  * @param user_ptr (void*)
  * @param user_size (size_t)
@@ -783,8 +774,7 @@ static void free_to_class(int cls, void* user_ptr, size_t user_size) {
 }
 
 /**
- * Release a large/direct allocation back to the system allocator via its header start;
- * no-op on a foreign or corrupt header.
+ * Put a large block in the reuse cache or free it to the system; ignores a corrupt header.
  * @param ptr (void*)
  * @return (void)
  */
@@ -802,8 +792,7 @@ static void free_large(void* ptr) {
 }
 
 /**
- * Free a cml_* allocation, dispatching to the large or size-class path by its header.
- * NULL is ignored, as is any pointer whose header magic does not match (foreign pointer).
+ * Free a cml_malloc family allocation; NULL and pointers without a valid header are ignored.
  * @param ptr (void*)
  * @return (void)
  */
@@ -896,8 +885,7 @@ void cml_aligned_free(void* ptr) {
 }
 
 /**
- * Return every block in the calling thread's cache to the central freelists; call before a
- * thread exits so its cached memory is reusable by others.
+ * Return all blocks cached by the calling thread to the central lists; call before thread exit.
  * @return (void)
  */
 void cml_allocator_flush_thread_cache(void) {

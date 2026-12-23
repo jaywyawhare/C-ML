@@ -42,8 +42,7 @@ static bool pb_need(PBReader* reader, size_t n) {
 }
 
 /**
- * Decode a base-128 varint, advancing the cursor; a truncated or over-long (more than 10
- * bytes) varint fails the reader and returns 0.
+ * Read a varint; returns 0 and fails the reader if it is truncated or over 10 bytes long.
  * @param reader (PBReader*)
  * @return (uint64_t)
  */
@@ -92,8 +91,7 @@ uint32_t pb_read_fixed32(PBReader* reader) {
 }
 
 /**
- * Read a little-endian fixed 64-bit field; fails the reader and returns 0 if fewer than 8
- * bytes remain.
+ * Read a little-endian 64-bit value; returns 0 and fails the reader if under 8 bytes remain.
  * @param reader (PBReader*)
  * @return (uint64_t)
  */
@@ -134,8 +132,7 @@ double pb_read_double(PBReader* reader) {
 }
 
 /**
- * Read one tag plus its value into @p field. Returns false at end of buffer, on a
- * zero field number, an unknown wire type, or a length that overruns the buffer.
+ * Read one tag and its value; false at the end of the buffer or on malformed input.
  * @param reader (PBReader*)
  * @param field (PBField*)
  * @return (bool)

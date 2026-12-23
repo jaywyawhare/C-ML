@@ -68,8 +68,7 @@ TorchPTEExportOptions torch_pte_default_export_options(void) {
 static size_t pte_dtype_nbytes(DType dtype) { return cml_dtype_size(dtype); }
 
 /**
- * Lower the IR graph to the flat PTE instruction list, resolving each arg to an
- * input/intermediate/constant slot; fails if any op lacks a PTE runtime kernel.
+ * Convert the IR graph to a list of PTE instructions; -1 if an op has no PTE kernel.
  * @param ir (CMLGraph_t)
  * @param out_instrs (CMLPTEInstruction**)
  * @param out_count (int*)
@@ -519,8 +518,7 @@ static int pte_validate_model(const CMLPTEModel* model) {
 }
 
 /**
- * Load a .cpte file into an in-memory model, materializing constants and applying its
- * selective-build set; returns NULL on a bad file or allocation failure.
+ * Load a .cpte file and apply its set of enabled ops; NULL on a bad file or OOM.
  * @param path (const char*)
  * @return (CMLPTEModel*)
  */
@@ -795,8 +793,7 @@ static Tensor* pte_exec_reduce(Tensor* a, const CMLPTEInstruction* ins, bool mea
 }
 
 /**
- * Dispatch one PTE instruction: map its UOpType to the matching tensor op for the
- * linear interpreter. Returns NULL for disabled or unsupported ops.
+ * Run one PTE instruction with the matching tensor op; NULL if the op is disabled or unsupported.
  * @param op (UOpType)
  * @param args (Tensor**)
  * @param num_args (int)
@@ -879,8 +876,7 @@ static Tensor* pte_exec_kernel(UOpType op, Tensor** args, int num_args,
 }
 
 /**
- * Report whether the linear interpreter has a kernel for this op. Export uses this to
- * fail fast instead of writing a .cpte that only errors at execution time.
+ * Return true if the PTE interpreter can run this op.
  * @param op (UOpType)
  * @return (bool)
  */
@@ -913,8 +909,15 @@ bool torch_pte_runtime_supports(UOpType op) {
     }
 }
 
-/** Run a loaded PTE model: interpret its instruction list (kernels and delegates) and
- *  write the final result to outputs[0]; returns 0 on success, -1 on failure. */
+/**
+ * Run a loaded PTE model and store the result in outputs[0]; 0 on success, -1 on failure.
+ * @param model (CMLPTEModel*)
+ * @param inputs (Tensor**)
+ * @param num_inputs (int)
+ * @param outputs (Tensor**)
+ * @param num_outputs (int)
+ * @return (int)
+ */
 __attribute__((hot)) int torch_pte_execute(CMLPTEModel* model, Tensor** inputs, int num_inputs,
                                            Tensor** outputs, int num_outputs) {
     if (!model || !inputs || !inputs[0] || num_inputs < 1 || !outputs || num_outputs < 1)

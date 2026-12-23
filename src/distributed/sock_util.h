@@ -6,8 +6,7 @@
 #include <unistd.h>
 
 /**
- * @brief Connect a TCP socket to @p addr with a fresh socket per attempt, retrying until the peer
- * listens.
+ * Connect a TCP socket, retrying until the peer listens; returns the socket, or -1 on failure.
  * @param addr (const struct sockaddr*)
  * @param len (socklen_t)
  * @param retries (int)

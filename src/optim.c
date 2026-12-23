@@ -551,8 +551,7 @@ static int muon_orthogonalize(float* G, int rows, int cols) {
 }
 
 /**
- * Muon update of one parameter: decoupled decay, (Nesterov) momentum, Newton-Schulz
- * orthogonalization for matrices scaled by sqrt(max(1, rows/cols)), then the step.
+ * Apply one Muon update to a parameter: decay, momentum, orthogonalized matrix update.
  * @param optimizer (const Optimizer*)
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
@@ -618,9 +617,7 @@ static const OptimAlgo* optim_algo(const char* name) {
 }
 
 /**
- * Per-parameter state of `group`, zero-allocated on first use (the AMSGrad max slot also once
- * amsgrad is turned on later); NULL when the algorithm keeps no state for this group (momentum
- * off) or allocation failed.
+ * Return the group's optimizer state, created on first use; NULL if not needed or on OOM.
  * @param optimizer (Optimizer*)
  * @param group (ParameterGroup*)
  * @return (OptimizerParamState**)
@@ -1418,8 +1415,7 @@ static void adam_step(Optimizer* optimizer) {
 }
 
 /**
- * Shared step of the host-side optimizers: walk every group and float32 CPU parameter and
- * apply the algorithm's per-parameter update.
+ * Update every float32 CPU parameter of every group with the optimizer's own rule.
  * @param optimizer (Optimizer*)
  * @return (void)
  */

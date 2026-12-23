@@ -19,10 +19,9 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Build a name->parameter list for a module, using layer-aware naming for Sequential
- * ("i.Type.j") and Linear ("weight"/"bias") and "param_i" otherwise; caller frees.
+ * List a module's parameters with their names; 0 on success, -1 on error.
  * @param module (Module*)
- * @param named_params (NamedParameter**)
+ * @param named_params (NamedParameter**) - receives a list freed with module_named_parameters_free
  * @param num_params (int*)
  * @return (int)
  */
@@ -211,11 +210,10 @@ static const char* format_shape(const int* shape, int ndim, char* buf, size_t ca
 }
 
 /**
- * Copy `src` into `dst` after checking that the shapes agree, converting element-wise when
- * the dtypes differ and crossing devices as needed; logs `key` and both shapes on mismatch.
+ * Copy src into dst across dtypes and devices; -1 if the shapes differ or on error.
  * @param dst (Tensor*)
  * @param src (Tensor*)
- * @param key (const char*)
+ * @param key (const char*) - name used in error messages, may be NULL
  * @return (int)
  */
 int tensor_load_checked(Tensor* dst, Tensor* src, const char* key) {
@@ -316,11 +314,10 @@ FILE* cml_atomic_open(const char* path) {
 }
 
 /**
- * Finish an atomic save: when `ok`, flush, fsync, close and rename "<path>.tmp" over `path`;
- * otherwise (or on any failure) close and delete the staging file.
+ * Finish an atomic save by syncing and renaming the temporary file over path; 0 on success.
  * @param f (FILE*)
  * @param path (const char*)
- * @param ok (bool)
+ * @param ok (bool) - false deletes the temporary file instead
  * @return (int)
  */
 int cml_atomic_commit(FILE* f, const char* path, bool ok) {
@@ -349,8 +346,7 @@ int cml_atomic_commit(FILE* f, const char* path, bool ok) {
 }
 
 /**
- * Write a module to a stream in the "CMLM" v2 format: magic, version, the valid
- * parameter records, then the buffer section (running stats etc.).
+ * Write a module's parameters and buffers to a stream in CMLM format; 0 on success.
  * @param module (Module*)
  * @param file (FILE*)
  * @return (int)
@@ -466,13 +462,12 @@ int module_save(Module* module, const char* filepath) {
 }
 
 /**
- * Read count named tensor records into targets by name (or index when unnamed); fails on I/O
- * errors, shape mismatches, or targets left unloaded.
+ * Load count tensor records into targets by name or index; -1 on error or if a target is unfilled.
  * @param file (FILE*)
  * @param count (int)
  * @param targets (NamedBuffer*)
  * @param num_targets (int)
- * @param what (const char*)
+ * @param what (const char*) - record kind used in error messages
  * @return (int)
  */
 static int load_named_records(FILE* file, int count, NamedBuffer* targets, int num_targets,
@@ -537,8 +532,7 @@ static int load_named_records(FILE* file, int count, NamedBuffer* targets, int n
 }
 
 /**
- * Load a module from a "CMLM" stream, staging records on the CPU and copying them onto each
- * parameter's own device; fails when a parameter (or, for v2, a buffer) has no record.
+ * Load a module from a CMLM stream; -1 on error or if a parameter or v2 buffer has no record.
  * @param module (Module*)
  * @param file (FILE*)
  * @return (int)
@@ -636,8 +630,7 @@ int module_load(Module* module, const char* filepath) {
 #define TENSOR_VERSION 1
 
 /**
- * Write a tensor in the "CMLT" format (header + raw data), making it contiguous and
- * staging device memory through a CPU buffer first.
+ * Write a tensor to a stream in CMLT format, copying it to the host if needed; 0 on success.
  * @param tensor (Tensor*)
  * @param file (FILE*)
  * @return (int)
@@ -754,8 +747,7 @@ int tensor_write_file(Tensor* tensor, const char* filepath) {
 }
 
 /**
- * True unless the stream is seekable and holds fewer than @p need bytes past the cursor, so
- * loaders can reject header-declared sizes before allocating for them.
+ * Return false if a seekable stream has fewer than need bytes left; true if it cannot seek.
  * @param file (FILE*)
  * @param need (uint64_t)
  * @return (bool)
@@ -771,11 +763,10 @@ bool cml_stream_has_bytes(FILE* file, uint64_t need) {
 }
 
 /**
- * Read a whole file into a new NUL-terminated buffer (the NUL is not counted in @p out_len);
- * NULL on I/O failure, when the file exceeds @p max_len bytes, or out of memory.
+ * Read a whole file into a new NUL-terminated buffer; NULL on error or if over max_len bytes.
  * @param path (const char*)
  * @param max_len (size_t)
- * @param out_len (size_t*)
+ * @param out_len (size_t*) - receives the size without the NUL
  * @return (uint8_t*)
  */
 uint8_t* cml_read_file(const char* path, size_t max_len, size_t* out_len) {
@@ -807,10 +798,9 @@ uint8_t* cml_read_file(const char* path, size_t max_len, size_t* out_len) {
 }
 
 /**
- * Read a "CMLT" tensor onto its saved device, or onto the CPU when @p saved_device is false;
- * the payload size is checked against the stream before anything is allocated.
+ * Read a CMLT tensor from a stream; NULL on error.
  * @param file (FILE*)
- * @param saved_device (bool)
+ * @param saved_device (bool) - false loads onto the CPU
  * @return (Tensor*)
  */
 static Tensor* tensor_read_stream_on(FILE* file, bool saved_device) {
@@ -936,8 +926,7 @@ static Tensor* tensor_read_stream_on(FILE* file, bool saved_device) {
 }
 
 /**
- * Read a tensor from a "CMLT" stream, allocating it and copying data to its saved device;
- * NULL on bad magic/version, a truncated payload or I/O failure.
+ * Read a CMLT tensor from a stream onto its saved device; NULL on error.
  * @param file (FILE*)
  * @return (Tensor*)
  */
@@ -1208,8 +1197,7 @@ static int read_param_state(ParameterGroup* group, int idx, int count, const cha
 }
 
 /**
- * Restore optimizer hyperparameters, step counts, and per-parameter state from a
- * "CMLO" stream, lazily allocating the state arrays and warning on name/count mismatches.
+ * Load optimizer settings, step counts and state from a CMLO stream; 0 on success, -1 on error.
  * @param optimizer (Optimizer*)
  * @param file (FILE*)
  * @return (int)

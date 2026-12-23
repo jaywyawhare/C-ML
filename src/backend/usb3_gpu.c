@@ -250,8 +250,7 @@ void cml_usb3_gpu_close(CMLUSB3GPU* dev) {
 }
 
 /**
- * Issue a vendor SCSI command over the bulk endpoints, streaming data in or out
- * in packet-sized chunks.
+ * Send a vendor SCSI command and transfer its data over the bulk endpoints; -1 on error.
  * @param dev (CMLUSB3GPU*)
  * @param cdb (const uint8_t*)
  * @param cdb_len (int)
@@ -374,8 +373,7 @@ int cml_usb3_gpu_write32(CMLUSB3GPU* dev, uint64_t offset, uint32_t value) {
 }
 
 /**
- * Build the vendor SCSI CDB for a PCIe window access: opcode, sub-command,
- * then the 64-bit device address and 32-bit length, both big-endian.
+ * Build a 16-byte vendor SCSI command for a PCIe access, with big-endian address and length.
  * @param cdb (uint8_t*)
  * @param sub_cmd (uint8_t)
  * @param addr (uint64_t)

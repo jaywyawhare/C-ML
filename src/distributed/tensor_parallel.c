@@ -470,8 +470,7 @@ Tensor* cml_tp_all_reduce_sum(Tensor** partials, int num_parts) {
 }
 
 /**
- * Concatenate column-parallel @p partials along @p dim into the full output, in
- * rank order. Local helper for single-process TP simulation.
+ * Concatenate partial outputs along dim in rank order, within one process; NULL on error.
  * @param partials (Tensor**)
  * @param num_parts (int)
  * @param dim (int)

@@ -28,8 +28,7 @@ static int32_t quantize_clamped(float v, float scale, int32_t zero_point, int32_
 }
 
 /**
- * Derive int8 scale and zero-point from a tensor's value range: symmetric maps
- * absmax to +/-127 (zero-point 0), affine maps [min,max] across the full grid.
+ * Compute int8 scale and zero point from a tensor's range; symmetric gives zero point 0.
  * @param tensor (Tensor*)
  * @param symmetric (bool)
  * @return (QuantParams)
@@ -164,8 +163,7 @@ Tensor* cml_dequantize_int8(Tensor* tensor, const QuantParams* params) {
 }
 
 /**
- * Quantize a weight tensor to int8, stamping scale/zero-point/quant-type onto
- * the result so the matmul executor can dispatch on it.
+ * Quantize a weight to an int8 tensor that carries its scale and zero point; NULL on error.
  * @param weight (Tensor*)
  * @param symmetric (bool)
  * @return (Tensor*)
@@ -211,8 +209,7 @@ Tensor* cml_quantize_weight_int8(Tensor* weight, bool symmetric) {
 }
 
 /**
- * Compute y = x @ dequant(w) for an int8 affine weight (M x K times K x N),
- * folding the zero-point correction via the per-row input sum.
+ * Compute y[M,N] = x[M,K] * w[K,N] for int8 affine weights; 0 on success, -1 on bad args.
  * @param x (const float*)
  * @param w (const int8_t*)
  * @param scale (float)
@@ -280,8 +277,7 @@ static inline int nf4_unpack_index(const uint8_t* p, size_t idx) {
 }
 
 /**
- * Symmetric 4-bit weight quantization: a single absmax/8 scale, two signed
- * nibbles packed per byte, carried in quant_data on an f32-shaped tensor.
+ * Quantize a weight to packed symmetric int4, kept in quant_data of a tensor of the same shape.
  * @param weight (Tensor*)
  * @return (Tensor*)
  */
@@ -347,8 +343,7 @@ Tensor* cml_quantize_weight_int4(Tensor* weight) {
 }
 
 /**
- * Block-wise NF4 weight quantization: per-block absmax scales followed by
- * packed 4-bit code indices, all stored in the tensor's quant_data payload.
+ * Quantize a weight to NF4 with one scale per block, stored as scales then codes in quant_data.
  * @param weight (Tensor*)
  * @param block_size (int)
  * @return (Tensor*)
@@ -433,8 +428,7 @@ Tensor* cml_quantize_weight_nf4(Tensor* weight, int block_size) {
 }
 
 /**
- * Compute y = x @ dequant(w) for packed int4 affine weights, unpacking each
- * signed nibble on the fly and applying the zero-point correction per row.
+ * Compute y[M,N] = x[M,K] * w[K,N] for packed int4 weights; 0 on success, -1 on bad args.
  * @param x (const float*)
  * @param w_packed (const uint8_t*)
  * @param scale (float)
@@ -477,11 +471,10 @@ int cml_qmatmul_affine_int4(const float* x, const uint8_t* w_packed, float scale
 }
 
 /**
- * Compute y = x @ dequant(w) for NF4 weights, looking each nibble up in the NF4
- * table and scaling by its block's absmax.
+ * Compute y[M,N] = x[M,K] * w[K,N] for NF4 weights; 0 on success, -1 on bad args.
  * @param x (const float*)
  * @param w_packed (const uint8_t*)
- * @param scales (const float*)
+ * @param scales (const float*) - one per block of block_size weights
  * @param num_scales (int)
  * @param block_size (int)
  * @param y (float*)
@@ -517,8 +510,7 @@ int cml_qmatmul_nf4(const float* x, const uint8_t* w_packed, const float* scales
 }
 
 /**
- * Derive uint8 affine scale and (non-negative) zero-point from a tensor's
- * [min,max] range over the [0,255] grid.
+ * Compute uint8 scale and zero point (0 to 255) from a tensor's value range.
  * @param tensor (Tensor*)
  * @return (QuantParams)
  */
@@ -551,10 +543,9 @@ QuantParams cml_quantize_compute_params_uint8(Tensor* tensor) {
 }
 
 /**
- * Quantize a float tensor to uint8, clamping to [0,255]. Rejects params whose
- * zero-point is outside the uint8 grid (likely int8 params).
+ * Quantize a tensor to uint8; NULL on error or if the zero point is outside [0, 255].
  * @param tensor (Tensor*)
- * @param params (const QuantParams*)
+ * @param params (const QuantParams*) - NULL computes them from the tensor
  * @param out_params (QuantParams*)
  * @return (Tensor*)
  */
@@ -768,8 +759,7 @@ Tensor* cml_quantize_nf4(Tensor* tensor, int block_size, float** out_scales, int
 }
 
 /**
- * Reconstruct a flat float tensor of `original_numel` elements from packed NF4
- * codes and per-block scales.
+ * Expand packed NF4 codes and block scales to a flat float tensor of original_numel elements.
  * @param nf4_tensor (Tensor*)
  * @param scales (const float*)
  * @param num_scales (int)
@@ -843,10 +833,9 @@ Tensor* cml_dequantize_nf4(Tensor* nf4_tensor, const float* scales, int num_scal
 }
 
 /**
- * Allocate a QAT activation-range observer in the given mode; `momentum` is
- * only used (and must lie in (0,1]) for the moving-average mode.
+ * Create a quantization range observer; NULL on bad arguments or OOM.
  * @param mode (CmlQatObserverMode)
- * @param momentum (float)
+ * @param momentum (float) - in (0, 1], used only by the moving-average mode
  * @return (QatObserver*)
  */
 QatObserver* cml_qat_observer_create(CmlQatObserverMode mode, float momentum) {
@@ -897,8 +886,7 @@ void cml_qat_observer_reset(QatObserver* obs) {
 }
 
 /**
- * Fold a tensor's min/max into the observer's running range, either hard
- * min/max or an exponential moving average per its mode. Returns 0 on success.
+ * Update the observer's running min and max from a tensor; 0 on success, -1 on error.
  * @param obs (QatObserver*)
  * @param tensor (Tensor*)
  * @return (int)
@@ -944,8 +932,7 @@ int cml_qat_observer_update(QatObserver* obs, Tensor* tensor) {
 }
 
 /**
- * Symmetric int8 params from an observer's calibrated range; logs and returns a
- * degenerate scale if no update has been seen.
+ * Return symmetric int8 params for the observed range; scale is 1e-10 if nothing was observed.
  * @param obs (const QatObserver*)
  * @return (QuantParams)
  */
@@ -966,8 +953,7 @@ QuantParams cml_qat_observer_params(const QatObserver* obs) {
 }
 
 /**
- * dequant(quant(t)) as a lazy uop composite; intermediates stay owned by the
- * IR context until teardown (same lifetime convention as the VJP builders).
+ * Quantize to int8 and back as a lazy graph; the IR context owns the intermediates.
  * @param t (Tensor*)
  * @param scale (float)
  * @param zero_point (int32_t)

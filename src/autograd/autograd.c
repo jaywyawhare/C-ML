@@ -24,8 +24,7 @@ static bool g_autograd_initialized           = false;
 static _Thread_local bool tl_grad_disabled   = false;
 
 /**
- * Allocate and default-initialize the global engine exactly once; caller holds the init
- * mutex. Leaves global_autograd_engine NULL on OOM.
+ * Create the global autograd engine if missing, NULL on OOM; the caller holds the init mutex.
  * @return (void)
  */
 static void autograd_init_once(void) {
@@ -180,8 +179,7 @@ Tensor* tensor_detach(Tensor* t) {
 }
 
 /**
- * Detach a tensor in place, materializing any pending lazy value first so the data
- * survives, then clearing requires_grad and its IR linkage.
+ * Compute any pending value, then drop the tensor's graph link and requires_grad in place.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -215,8 +213,7 @@ void tensor_retain_grad(Tensor* t) {
 }
 
 /**
- * Drop a tensor's gradient (set to none), so the next backward publishes a fresh one instead of
- * accumulating into it.
+ * Release a tensor's gradient and set it to NULL.
  * @param tensor (Tensor*)
  * @return (void)
  */
@@ -231,8 +228,7 @@ void tensor_zero_grad(Tensor* tensor) {
 }
 
 /**
- * Add new_grad into tensor's gradient with a lazy add and mirror it onto the producing node's
- * output.
+ * Add new_grad to the tensor's gradient; does nothing if requires_grad is off or sizes differ.
  * @param tensor (Tensor*)
  * @param new_grad (Tensor*)
  * @return (void)
@@ -287,8 +283,7 @@ static void viz_write_json(const char* path, const char* json) {
 }
 
 /**
- * Write graph.json, kernels.json and rewrites.json for the viz dashboard when the graph changed,
- * checking at most once a second.
+ * Write graph, kernel and rewrite JSON for the viz dashboard if the graph changed, at most 1/s.
  * @param viz_ir (CMLGraph_t)
  * @return (void)
  */
@@ -512,7 +507,7 @@ int* broadcast_multi_shapes(int** shapes, int* ndims, int num_shapes, int* out_n
  * @param grad_output (Tensor*)
  * @param original_shape (int*)
  * @param ndim (int)
- * @param grad_input (Tensor**)
+ * @param grad_input (Tensor**) - receives a new tensor
  * @return (void)
  */
 void tensor_compute_grad_for_broadcast(Tensor* grad_output, int* original_shape, int ndim,

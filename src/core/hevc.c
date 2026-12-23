@@ -86,8 +86,7 @@ static uint32_t bs_read_ue(BitstreamReader* bs) {
 }
 
 /**
- * Strip emulation-prevention bytes (00 00 03) to recover the RBSP from a NAL
- * payload; returns a newly allocated buffer the caller frees.
+ * Copy a NAL payload without its emulation-prevention bytes; the caller frees the buffer.
  * @param nal (const uint8_t*)
  * @param nal_size (size_t)
  * @param rbsp_size (size_t*)
@@ -114,8 +113,7 @@ static uint8_t* rbsp_from_nal(const uint8_t* nal, size_t nal_size, size_t* rbsp_
 }
 
 /**
- * Scan for the next Annex-B start code (00 00 01 or 00 00 00 01) from `start`;
- * reports its position and length. Returns 1 if found, 0 otherwise.
+ * Find the next Annex-B start code at or after start; returns 1 if found, else 0.
  * @param buf (const uint8_t*)
  * @param len (size_t)
  * @param start (size_t)
@@ -177,8 +175,7 @@ void cml_hevc_parser_free(CMLHEVCParser* parser) {
 }
 
 /**
- * Drop consumed bytes from the front of the buffer once they are at least half of it (or room is
- * needed), so each byte is moved O(1) times amortized.
+ * Drop consumed bytes from the buffer once they fill half of it or room is needed.
  * @param parser (CMLHEVCParser*)
  * @param incoming (size_t)
  * @return (void)
@@ -194,8 +191,7 @@ static void hevc_compact(CMLHEVCParser* parser, size_t incoming) {
 }
 
 /**
- * Append bitstream bytes to the buffer, compacting consumed bytes and growing as needed; -1 on
- * error.
+ * Append bitstream bytes to the parser's buffer; 0 on success, -1 on error.
  * @param parser (CMLHEVCParser*)
  * @param data (const uint8_t*)
  * @param size (size_t)
@@ -238,8 +234,7 @@ void cml_hevc_parser_end_of_stream(CMLHEVCParser* parser) {
 }
 
 /**
- * Extract and parse the next complete NAL unit from the buffered stream; NULL if none is
- * available. Scanning resumes where the previous call stopped, so total work is linear.
+ * Return the next complete NAL unit from the buffered stream, or NULL if none is available.
  * @param parser (CMLHEVCParser*)
  * @return (CMLHEVCNalUnit*)
  */
@@ -308,8 +303,7 @@ void cml_hevc_nal_free(CMLHEVCNalUnit* nal) {
 }
 
 /**
- * Parse an SPS NAL far enough to recover the coded picture width/height,
- * applying the conformance-window crop; -1 on malformed input.
+ * Read the cropped picture width and height from an SPS NAL unit; 0, or -1 if malformed.
  * @param sps_data (const uint8_t*)
  * @param sps_size (size_t)
  * @param width (int*)
@@ -407,8 +401,7 @@ int cml_hevc_parse_sps(const uint8_t* sps_data, size_t sps_size, int* width, int
 }
 
 /**
- * Decode an IDR (intra) frame to pixels. Currently unimplemented: parses the
- * NAL but fails with CM_NOT_IMPLEMENTED rather than returning a fake frame.
+ * Always returns NULL: intra frame decoding is not implemented (sets CM_NOT_IMPLEMENTED).
  * @param parser (CMLHEVCParser*)
  * @param nal (CMLHEVCNalUnit*)
  * @return (CMLHEVCFrame*)
@@ -454,8 +447,7 @@ static const int16_t HEVC_DCT4[16] = {
 };
 
 /**
- * Return the integer transform matrix for a given size. Only the exactly
- * row-orthogonal 4-point DCT is exposed; DST-VII and larger DCTs return NULL.
+ * Return the 4-point DCT matrix; NULL for DST and every other size.
  * @param size (int)
  * @param dst (int)
  * @return (const int16_t*)
@@ -600,14 +592,13 @@ static int hevc_log2(int n) {
 }
 
 /**
- * Angular intra prediction from projected main/side reference samples, transposed for horizontal
- * modes.
+ * Predict an n x n block along an angle from its reference samples.
  * @param n (int)
  * @param angle (int)
  * @param main (const uint8_t*)
  * @param side (const uint8_t*)
  * @param corner (uint8_t)
- * @param transpose (int)
+ * @param transpose (int) - nonzero for horizontal modes
  * @param out (uint8_t*)
  * @return (void)
  */
@@ -640,9 +631,8 @@ static void hevc_angular(int n, int angle, const uint8_t* main, const uint8_t* s
 }
 
 /**
- * Intra-predict an n x n block from its neighbours (see the header for the sample
- * layout). mode 0 = planar, 1 = DC, 2..34 = angular.
- * @param mode (int)
+ * Predict an n x n intra block (n = 4, 8, 16 or 32) from its neighbours; 0, or -1 on bad args.
+ * @param mode (int) - 0 planar, 1 DC, 2..34 angular
  * @param n (int)
  * @param top (const uint8_t*)
  * @param left (const uint8_t*)
@@ -696,8 +686,7 @@ int cml_hevc_intra_predict(int mode, int n, const uint8_t* top, const uint8_t* l
 }
 
 /**
- * Reconstruct an n x n block (H.265 §8.6.5): add the signed residual to the
- * predicted samples and clip to 8-bit. All buffers are n*n row-major.
+ * Add the residual to the predicted n x n samples and clip to 8 bits; 0, or -1 on bad args.
  * @param pred (const uint8_t*)
  * @param residual (const int32_t*)
  * @param n (int)

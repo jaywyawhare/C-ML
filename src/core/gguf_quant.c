@@ -294,8 +294,7 @@ static void dequantize_blocks(void* data, size_t start, size_t end) {
 }
 
 /**
- * Dispatch to the per-type dequantizer, threaded over blocks for large tensors; numel must be
- * a multiple of the block size.
+ * Dequantize GGUF blocks to float32, on several threads for large tensors.
  * @param type GGUFTensorType - block format
  * @param src const void* - raw blocks
  * @param dst float* - numel outputs
@@ -341,8 +340,7 @@ int gguf_dequantize(GGUFTensorType type, const void* src, float* dst, size_t num
 }
 
 /**
- * y[m,n] = x[m,k] * W^T where W is Q8_0-quantized (dequantized on the fly per block),
- * avoiding a full dense expansion of the weights; -1 on bad dims.
+ * Compute y[m,n] = x[m,k] * W^T for Q8_0 weights without expanding them; 0, or -1 on bad dims.
  * @param x (const float*)
  * @param w_q8 (const void*)
  * @param y (float*)
@@ -377,8 +375,7 @@ int gguf_q8_0_matmul(const float* x, const void* w_q8, float* y, int m, int k, i
 }
 
 /**
- * y[m,n] = x[m,k] * W^T where W is Q4_0-quantized (nibbles dequantized on the fly
- * as (q-8)*d); -1 on bad dims.
+ * Compute y[m,n] = x[m,k] * W^T for Q4_0 weights without expanding them; 0, or -1 on bad dims.
  * @param x (const float*)
  * @param w_q4 (const void*)
  * @param y (float*)

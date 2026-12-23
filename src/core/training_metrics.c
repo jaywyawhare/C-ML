@@ -30,8 +30,7 @@ static __thread Tensor* g_acc_target              = NULL;
 #define LIVE_METRICS_PATH "training.json"
 
 /**
- * Whether the per-step hooks record anything: an explicit epoch schedule asked for metrics, or
- * the dashboard is on. Otherwise a plain training loop would scan every parameter each step.
+ * Return true if per-step metrics are recorded, with manual epochs or the viz dashboard on.
  * @return (bool)
  */
 static bool capturing_steps(void) { return g_manual_epoch_control || cml_viz_enabled(); }
@@ -60,8 +59,7 @@ static void export_live(void) {
 }
 
 /**
- * Stash the latest prediction/target pair for the next loss auto-capture to
- * derive classification accuracy from.
+ * Remember a prediction and its target for the accuracy of the next captured loss; both borrowed.
  * @param prediction (Tensor*)
  * @param target (Tensor*)
  * @return (void)
@@ -157,8 +155,7 @@ static bool grow_array(void** arr, size_t count, size_t elem) {
 }
 
 /**
- * Grow every per-epoch array to hold `num_epochs`, zero/INFINITY-filling the new
- * slots; no-op when already large enough. Returns 0 on success, -1 on failure.
+ * Grow the per-epoch arrays to num_epochs if they are smaller; 0 on success, -1 on failure.
  * @param metrics (TrainingMetrics*)
  * @param num_epochs (size_t)
  * @return (int)
@@ -221,8 +218,7 @@ static int training_metrics_ensure_capacity(TrainingMetrics* metrics, size_t num
 }
 
 /**
- * Allocate a metrics object sized for `num_epochs`, or NULL on allocation
- * failure. Validation/testing arrays stay NULL until first recorded.
+ * Create a metrics object for num_epochs epochs, without validation or test arrays; NULL on OOM.
  * @param num_epochs (size_t)
  * @return (TrainingMetrics*)
  */
@@ -327,8 +323,7 @@ static void capture_distributions_for_epoch(TrainingMetrics* metrics, size_t epo
 }
 
 /**
- * Store training loss/accuracy for `epoch`, folding in elapsed time and
- * updating the best-so-far loss and accuracy.
+ * Record an epoch's training loss, accuracy and elapsed time, and update the best values.
  * @param metrics (TrainingMetrics*)
  * @param epoch (size_t)
  * @param loss (float)
@@ -357,8 +352,7 @@ void training_metrics_record_epoch(TrainingMetrics* metrics, size_t epoch, float
 }
 
 /**
- * Record train plus optional validation/testing loss and accuracy for `epoch`,
- * lazily allocating the val/test arrays and ignoring inf/nan/negative splits.
+ * Record an epoch's losses and accuracies; negative, inf or NaN test/validation pairs are ignored.
  * @param metrics (TrainingMetrics*)
  * @param epoch (size_t)
  * @param train_loss (float)
@@ -553,8 +547,7 @@ void training_metrics_set_gradient_norm(TrainingMetrics* metrics, float grad_nor
 }
 
 /**
- * L2 norm across every parameter's gradient; also caches it on `metrics`. Returns 0 when no
- * parameter carries a gradient.
+ * Return the L2 norm of all gradients and store it in metrics; 0 if there are none.
  * @param metrics (TrainingMetrics*)
  * @param parameters (void**)
  * @param num_parameters (int)
@@ -570,8 +563,7 @@ float training_metrics_calculate_gradient_norm(TrainingMetrics* metrics, void** 
 }
 
 /**
- * Raw float data pointer of `t` with its element count written to
- * `num_elements`, or NULL when the tensor is not float32 or has no backing data.
+ * Return a float32 tensor's data and element count, or NULL for another dtype or no data.
  * @param t (Tensor*)
  * @param num_elements (size_t*)
  * @return (float*)
@@ -593,11 +585,10 @@ float* cml_tensor_float_buffer(Tensor* t, size_t* num_elements) {
 #define DIST_BINS 512
 
 /**
- * One pass over every parameter's data, applied by `visit`. Shared by the
- * weight and gradient summaries, which differ only in which tensor they read.
+ * Call visit on the data or gradient of every parameter that is unquantized and on the host.
  * @param parameters (void**)
  * @param num_parameters (int)
- * @param want_grad (bool)
+ * @param want_grad (bool) - true visits gradients, false weights
  * @param visit (void (*)(const void*, size_t, DType, void*))
  * @param ctx (void*)
  * @return (void)
@@ -659,8 +650,7 @@ typedef struct {
 } DistPass2;
 
 /**
- * Tally one parameter's values into the quantile histogram bins. NaN/Inf (a diverging run)
- * land in the end bins instead of being converted to int, which is undefined.
+ * Add values to the quantile histogram, skipping inf and NaN; out-of-range values use the end bins.
  * @param data (const void*)
  * @param n (size_t)
  * @param dt (DType)
@@ -700,8 +690,7 @@ static float dist_quantile(const int* bins, size_t total, double q, float lo, fl
 }
 
 /**
- * Two-pass summary (moments then histogram quartiles) of all parameters'
- * weights or gradients into `out`; leaves `out` untouched when empty.
+ * Summarize the distribution of all weights or gradients; out is unchanged if there are none.
  * @param parameters (void**)
  * @param num_parameters (int)
  * @param want_grad (bool)
@@ -758,8 +747,7 @@ static void summarize_population(void** parameters, int num_parameters, bool wan
 }
 
 /**
- * Capture weight and gradient distribution summaries for `epoch` and flag the
- * metrics object as carrying distribution data.
+ * Record the weight and gradient distributions of an epoch.
  * @param metrics (TrainingMetrics*)
  * @param epoch (size_t)
  * @param parameters (void**)
@@ -779,8 +767,7 @@ void training_metrics_record_distributions(TrainingMetrics* metrics, size_t epoc
 }
 
 /**
- * Emit `"name": [...]` for an optional per-epoch series; absent arrays export
- * as [] so the dashboard can tell "not tracked" from "tracked and zero".
+ * Write a per-epoch series as a JSON array, [] if it is NULL; inf and NaN are written as 0.
  * @param f (FILE*)
  * @param name (const char*)
  * @param series (const float*)
@@ -842,11 +829,10 @@ static void export_distribution_series(FILE* f, const char* name, const Distribu
 static double json_num(float v) { return (isinf(v) || isnan(v)) ? 0.0 : (double)v; }
 
 /**
- * Write the metrics object as JSON to `path` via a temp-file rename.
- * `incremental` marks the run as still training. Returns 0 on success.
+ * Write the metrics to a JSON file atomically; 0 on success or if export is disabled.
  * @param metrics (const TrainingMetrics*)
  * @param path (const char*)
- * @param incremental (bool)
+ * @param incremental (bool) - true while training is still running
  * @return (int)
  */
 int training_metrics_export_json(const TrainingMetrics* metrics, const char* path,
@@ -1103,8 +1089,7 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
 }
 
 /**
- * Incremental JSON export after `epoch`; validates the epoch then delegates to
- * training_metrics_export_json.
+ * Write the metrics to a JSON file during training; -1 if the epoch is out of range.
  * @param metrics (const TrainingMetrics*)
  * @param epoch (size_t)
  * @param path (const char*)
@@ -1143,8 +1128,7 @@ int training_metrics_export_architecture(Module* module, const char* path) {
 }
 
 /**
- * Print a human-readable progress report for `epoch` (timings, LR, gradient
- * norm, loss reduction rate and stability) to stdout.
+ * Print an epoch's loss, timing, learning rate and gradient norm to stdout.
  * @param metrics (TrainingMetrics*)
  * @param epoch (size_t)
  * @return (void)
@@ -1283,8 +1267,7 @@ void training_metrics_free(TrainingMetrics* metrics) {
 }
 
 /**
- * Run one forward/backward/optimizer step and record loss, accuracy, LR, and grad norm; 0 on
- * success, -1 on failure.
+ * Run one training step and record its metrics; 0 on success, -1 on failure.
  * @param model (Module*)
  * @param X (Tensor*)
  * @param y (Tensor*)
@@ -1377,8 +1360,7 @@ int training_metrics_step(Module* model, Tensor* X, Tensor* y, Tensor* (*loss_fn
  */
 void training_metrics_mark_zero_grad(void) { g_zero_grad_called = true; }
 /**
- * Infer epoch boundaries from the zero_grad/step rhythm when the caller does not
- * drive epochs manually, timing and exporting each completed epoch.
+ * Detect epoch boundaries from zero_grad and step calls, timing and exporting each epoch.
  * @param optimizer (Optimizer*)
  * @return (void)
  */
@@ -1413,8 +1395,7 @@ static void training_metrics_auto_detect_epoch(Optimizer* optimizer) {
     }
 }
 /**
- * Switch the global metrics to manual epoch control and resize it to
- * `num_epochs`, then export.
+ * Switch the global metrics to manual epoch control with num_epochs epochs, and export them.
  * @param num_epochs (size_t)
  * @return (void)
  */
@@ -1438,9 +1419,8 @@ void training_metrics_set_expected_epochs(size_t num_epochs) {
 }
 
 /**
- * Flag the run as early-stopped at `actual_epochs`, trim the epoch count, and
- * write a final export.
- * @param actual_epochs (size_t)
+ * Mark the run as stopped early, trim its epoch count and write the final export.
+ * @param last_epoch (size_t) - zero-based index of the last epoch run
  * @return (void)
  */
 void training_metrics_mark_early_stop(size_t actual_epochs) {
@@ -1455,8 +1435,7 @@ void training_metrics_mark_early_stop(size_t actual_epochs) {
 }
 
 /**
- * Track `model` as the current one and derive its parameter counts, exporting
- * its architecture on first registration.
+ * Set the model being tracked and record its parameter counts.
  * @param model (Module*)
  * @return (void)
  */
@@ -1488,8 +1467,7 @@ void training_metrics_register_model(Module* model) {
     }
 }
 /**
- * Export `model`'s architecture once per run and fold it into the metrics
- * summary; keeps tracking but writes nothing when export is disabled.
+ * Export the model's architecture once per run and add it to the metrics.
  * @param model (Module*)
  * @return (void)
  */
@@ -1524,8 +1502,7 @@ void training_metrics_auto_export_architecture(Module* model) {
     }
 }
 /**
- * Hook: record a scalar loss tensor (and any noted accuracy) for the current
- * epoch and export. Ignores non-scalar losses.
+ * Record a scalar loss, and any noted accuracy, for the current epoch; other tensors are ignored.
  * @param loss_tensor (Tensor*)
  * @return (void)
  */
@@ -1570,8 +1547,7 @@ void training_metrics_auto_capture_loss(Tensor* loss_tensor) {
     g_acc_target = NULL;
 }
 /**
- * Hook fired each optimizer step: snapshot distributions while grads are live,
- * advance epoch detection, and capture LR and gradient norm.
+ * Record gradient statistics, learning rate and epoch progress after an optimizer step.
  * @param optimizer (Optimizer*)
  * @return (void)
  */
@@ -1631,8 +1607,7 @@ void training_metrics_forget(const void* obj) {
 }
 
 /**
- * Create the thread-local global metrics object (default 100 epochs) and reset
- * all auto-capture state; no-op if already initialized.
+ * Create this thread's global metrics for 100 epochs, or do nothing if they exist.
  * @return (void)
  */
 void training_metrics_init_global(void) {
@@ -1662,8 +1637,7 @@ void training_metrics_auto_capture_train_accuracy(float train_accuracy) {
     }
 }
 /**
- * Hook: record validation loss/accuracy against the just-finished epoch, lazily
- * allocating the validation arrays.
+ * Record validation loss and accuracy for the epoch that just finished.
  * @param val_loss (float)
  * @param val_accuracy (float)
  * @return (void)
@@ -1736,12 +1710,11 @@ void training_metrics_auto_capture_test(float test_loss, float test_accuracy) {
 }
 
 /**
- * Run `model` over a whole dataset in eval mode and auto-capture the resulting
- * loss/accuracy as validation or test metrics. Returns 0 on success.
+ * Evaluate a model on a dataset and record its loss and accuracy; 0 on success, -1 on error.
  * @param model (Module*)
  * @param dataset (Dataset*)
  * @param loss_fn (Tensor* (*)(Tensor*, Tensor*))
- * @param is_validation (bool)
+ * @param is_validation (bool) - false records them as test metrics
  * @return (int)
  */
 int training_metrics_evaluate_dataset(Module* model, Dataset* dataset,
@@ -1813,8 +1786,7 @@ void training_metrics_complete_epoch(void) {
 }
 
 /**
- * Final export, then free the global metrics object and reset auto-capture
- * state.
+ * Write the final export and free the global metrics.
  * @return (void)
  */
 void training_metrics_cleanup_global(void) {
