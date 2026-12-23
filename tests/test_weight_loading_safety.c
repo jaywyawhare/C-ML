@@ -155,8 +155,7 @@ static void test_unknown_dtype(void) {
 }
 
 /**
- * nn_load_state_dict converts dtypes and rejects shape mismatches and, when strict,
- * missing keys.
+ * nn_load_state_dict converts dtypes and rejects shape mismatches and, when strict, missing keys.
  * @return (void)
  */
 static void test_state_dict_load(void) {

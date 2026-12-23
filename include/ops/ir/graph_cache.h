@@ -14,7 +14,6 @@ typedef struct CMLExecutionPlan {
     size_t total_bytes;
     float** buffers;
     size_t* buffer_sizes;
-    /** Parallel to @a buffers: output tensors that may borrow a buffer (evict / free detaches). */
     struct Tensor** output_tensors;
     uint64_t signature;
     bool valid;

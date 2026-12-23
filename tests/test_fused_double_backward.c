@@ -1,7 +1,3 @@
-/**
- * Tests that create_graph backward through fused ops yields a non-differentiable gradient instead
- * of wrong values.
- */
 #include <stdio.h>
 
 #include "cml.h"
@@ -14,10 +10,9 @@ static TensorConfig CFG = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 /**
- * Returns: 1 = grad exists and is differentiable, 0 = grad exists but not
- * differentiable, -1 = no grad / crash-free failure.
+ * Whether create_graph backward through an op yields a differentiable gradient.
  * @param make (Tensor* (*)(Tensor*))
- * @return (int)
+ * @return (int) - 1 if differentiable, 0 if not, -1 if there is no gradient
  */
 static int probe(Tensor* (*make)(Tensor*)) {
     float xd[D]      = {0.3f, -0.2f, 0.5f, 0.1f};
@@ -46,8 +41,7 @@ static Tensor* via_softmax(Tensor* x) { return uop_softmax(x, -1); }
 static Tensor* via_mul(Tensor* x) { return uop_mul(x, x); }
 
 /**
- * Compare the double-backward gradient of sum(grad^2) for softmax against a finite difference at
- * x[idx].
+ * Double-backward gradient of sum(grad^2) through softmax and its finite difference at x[idx].
  * @param analytic_out (float*)
  * @param numeric_out (float*)
  * @param idx (int)

@@ -32,8 +32,7 @@ typedef struct {
 } DeviceInfo;
 
 /**
- * Detects all available devices; sets default to best available
- * (CUDA > Metal > ROCm > Vulkan > OpenCL > oneAPI > CPU)
+ * Detect the available devices and make the best one (CUDA, Metal, ROCm, else CPU) the default.
  * @return (void)
  */
 void device_init(void);
@@ -94,11 +93,10 @@ struct Tensor* tensor_zeros_auto(int* shape, int ndim, int dtype);
 struct Tensor* tensor_ones_auto(int* shape, int ndim, int dtype);
 
 /**
- * Creates N virtual GPU devices backed by CPU memory.
- * Allows testing multi-GPU code paths without real hardware.
+ * Create virtual GPU devices backed by CPU memory, for multi-GPU code without the hardware.
  * @param num_devices (int)
- * @param memory_per_device (size_t)
- * @return (int)
+ * @param memory_per_device (size_t) - bytes, 0 for the default
+ * @return (int) - 0 on success, -1 on error
  */
 int device_sim_gpu_enable(int num_devices, size_t memory_per_device);
 void device_sim_gpu_disable(void);

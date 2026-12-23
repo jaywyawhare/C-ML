@@ -21,7 +21,7 @@ typedef struct {
 
 static unsigned g_seed = 1;
 
-/** @brief Next pseudo-random integer in [0, n). */
+/** Next pseudo-random integer in [0, n). */
 static int draw(int n) {
     g_seed = g_seed * 1664525u + 1013904223u;
     return (int)((g_seed >> 12) % (unsigned)n);
@@ -89,10 +89,9 @@ static Tensor* apply(int kind, Tensor* a, Tensor* b, int arg) {
 }
 
 /**
- * Run a program, realizing after every op when @p stepwise, and collect the last value plus the
- * gradient of its weighted sum with respect to every leaf when @p grads is given.
+ * Run a program and collect its last value and the gradient of every leaf.
  * @param p (const Program*)
- * @param stepwise (bool)
+ * @param stepwise (bool) - realize after every op
  * @param out (float*) 16 values
  * @param grads (float*) 48 values, or NULL
  * @return (int) 0 on success
@@ -128,7 +127,7 @@ static int run(const Program* p, bool stepwise, float* out, float* grads) {
     return rc;
 }
 
-/** @brief Largest relative difference between two arrays. */
+/** Largest relative difference between two arrays. */
 static float gap(const float* a, const float* b, int n) {
     float worst = 0.0f, scale = 1.0f;
     for (int i = 0; i < n; i++)
@@ -158,8 +157,7 @@ static Program random_program(unsigned seed) {
 }
 
 /**
- * Whole-graph execution of random programs matches realizing every op as it is built, with and
- * without a backward pass.
+ * Whole-graph execution of random programs matches op-by-op execution, with and without backward.
  * @return (int)
  */
 static int test_graph_fuzz(void) {
@@ -212,8 +210,7 @@ static int run_jit(CMLTinyJit* jit, const Program* p, float* out) {
 }
 
 /**
- * Repeating one program with new inputs, plainly and through a TinyJit, takes cached plans and
- * compiled kernels but still matches op-by-op execution.
+ * Repeating a program with new inputs, plainly and through a TinyJit, matches op-by-op execution.
  * @return (int)
  */
 static int test_repeated_graph_fuzz(void) {
@@ -288,8 +285,7 @@ static int leaves_read(CMLGraph_t ir, Tensor** v, Tensor** used) {
 }
 
 /**
- * A program compiled ahead of time to a shared library matches op-by-op execution, and refuses to
- * run with an input missing.
+ * A program compiled to a shared library matches op-by-op execution and rejects a missing input.
  * @return (int)
  */
 static int test_compiled_graph_fuzz(void) {

@@ -1,6 +1,3 @@
-/**
- * Example 11: GAN that learns to generate 8x8 digit vectors from noise.
- */
 #include "cml.h"
 #include <stdio.h>
 #include <stdlib.h>

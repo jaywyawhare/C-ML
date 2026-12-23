@@ -18,16 +18,15 @@ typedef struct CMLLRFindResult {
 } CMLLRFindResult;
 
 /**
- * Run an LR range test sweeping @p lr_min to @p lr_max, restoring model and optimizer state
- * afterwards.
+ * Run a learning-rate range test, restoring model and optimizer state afterwards.
  * @param model (Module*)
  * @param loader (DataLoader*)
  * @param opt (Optimizer*)
  * @param loss_fn (Tensor* (*)(Tensor*, Tensor*))
- * @param lr_min (float)
- * @param lr_max (float)
- * @param num_steps (int)
- * @return (CMLLRFindResult*)
+ * @param lr_min (float) - first rate, > 0
+ * @param lr_max (float) - last rate, > lr_min
+ * @param num_steps (int) - at least 2
+ * @return (CMLLRFindResult*) - NULL on error
  */
 CMLLRFindResult* cml_lr_range_find(Module* model, DataLoader* loader, Optimizer* opt,
                                    Tensor* (*loss_fn)(Tensor*, Tensor*), float lr_min, float lr_max,

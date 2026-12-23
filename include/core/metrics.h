@@ -47,11 +47,10 @@ typedef enum {
 } CMLAverage;
 
 /**
- * Precision = TP / (TP + FP), averaged per @p average. If @p per_class is non-NULL it
- * receives num_classes per-class values.
+ * Precision, TP / (TP + FP), averaged over classes.
  * @param cm (const CMLConfusionMatrix*)
  * @param average (CMLAverage)
- * @param per_class (float*)
+ * @param per_class (float*) - receives num_classes values, may be NULL
  * @return (float)
  */
 float cml_precision(const CMLConfusionMatrix* cm, CMLAverage average, float* per_class);
@@ -75,12 +74,11 @@ float cml_recall(const CMLConfusionMatrix* cm, CMLAverage average, float* per_cl
 float cml_f1_score(const CMLConfusionMatrix* cm, CMLAverage average, float* per_class);
 
 /**
- * Binary ROC AUC from scores for the positive class (label 1), by the rank-sum
- * (Mann-Whitney U) identity; ties get averaged ranks. Returns 0.5 if a class is absent.
- * @param y_true (const int*)
- * @param y_score (const float*)
+ * Binary ROC AUC by rank sum, giving tied scores their average rank.
+ * @param y_true (const int*) - 1 for the positive class, else 0
+ * @param y_score (const float*) - score of the positive class
  * @param n (int)
- * @return (float)
+ * @return (float) - 0.5 if a class is absent
  */
 float cml_roc_auc(const int* y_true, const float* y_score, int n);
 
@@ -112,9 +110,8 @@ float cml_rmse(const float* y_true, const float* y_pred, int n);
 float cml_mae_metric(const float* y_true, const float* y_pred, int n);
 
 /**
- * Top-k accuracy: fraction of samples whose true class is among the k highest logits.
- * @p logits is row-major [n_samples, n_classes].
- * @param logits (const float*)
+ * Fraction of samples whose true class is among the k highest logits.
+ * @param logits (const float*) - row-major [n_samples, n_classes]
  * @param n_samples (int)
  * @param n_classes (int)
  * @param y_true (const int*)
@@ -141,24 +138,22 @@ float cml_perplexity(const float* nll, int n);
 float cml_iou(const float* a, const float* b);
 
 /**
- * Average precision (area under the precision-recall curve) for one class from binary
- * labels and detection scores: AP = sum over detections of (R_i - R_{i-1}) * P_i.
- * @param y_true (const int*)
- * @param y_score (const float*)
+ * Average precision (area under the precision-recall curve) of one class.
+ * @param y_true (const int*) - binary labels
+ * @param y_score (const float*) - detection scores
  * @param n (int)
  * @return (float)
  */
 float cml_average_precision(const int* y_true, const float* y_score, int n);
 
 /**
- * Sentence BLEU: brevity penalty times the geometric mean of clipped n-gram precisions
- * for n = 1..max_n, over token-id sequences. Returns 0 if any n-gram precision is 0.
+ * Sentence BLEU over token ids: brevity penalty times the geometric mean of n-gram precisions.
  * @param candidate (const int*)
  * @param cand_len (int)
  * @param reference (const int*)
  * @param ref_len (int)
- * @param max_n (int)
- * @return (float)
+ * @param max_n (int) - longest n-gram counted
+ * @return (float) - 0 if any n-gram precision is 0
  */
 float cml_bleu(const int* candidate, int cand_len, const int* reference, int ref_len, int max_n);
 

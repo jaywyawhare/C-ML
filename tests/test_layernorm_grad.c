@@ -1,6 +1,3 @@
-/**
- * Finite-difference gradient check for fused LayerNorm w.r.t. input and affine weight.
- */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>

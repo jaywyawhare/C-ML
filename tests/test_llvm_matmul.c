@@ -12,12 +12,11 @@
 static CMLLLVMBackend* g_be;
 
 /**
- * JIT an MxK by KxN matmul and require every output to be bit-identical to the in-order sum
- * acc = 0; acc += a[m][k] * b[k][n] for k = 0..K-1.
+ * A JIT-compiled MxK by KxN matmul is bit-identical to summing in order of k.
  * @param m (int)
  * @param k (int)
  * @param n (int)
- * @param specials (bool)
+ * @param specials (bool) - include special float values
  * @return (int)
  */
 static int check_matmul(int m, int k, int n, bool specials) {

@@ -109,8 +109,7 @@ CML_API int torch_pte_execute(CMLPTEModel* model, Tensor** inputs, int num_input
 CML_API size_t torch_pte_get_required_arena_size(const CMLPTEModel* model);
 
 /**
- * True if the PTE linear interpreter has a kernel for this op. Export refuses
- * programs containing unsupported ops so failures surface at export time.
+ * Whether the PTE interpreter has a kernel for an op; export refuses programs with other ops.
  * @param op (UOpType)
  * @return (bool)
  */

@@ -13,11 +13,10 @@ static TensorConfig cfg = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 /**
- * @brief Build h_n = x + n*w through n requires-grad intermediates, back-propagate sum(h_n),
- * optionally free every intermediate (each published a gradient), and check w's gradient.
+ * Backpropagate sum(x + n*w) through n intermediates and check w's gradient.
  * @param n (int)
- * @param free_intermediates (bool)
- * @param free_us (double*)
+ * @param free_intermediates (bool) - free every intermediate afterwards
+ * @param free_us (double*) - receives the time spent freeing
  * @return (int)
  */
 static int chain_backward(int n, bool free_intermediates, double* free_us) {
@@ -61,7 +60,7 @@ static int chain_backward(int n, bool free_intermediates, double* free_us) {
 }
 
 /**
- * @brief Gradients stay correct when every published intermediate is freed, across log growth.
+ * Gradients stay correct when every published intermediate is freed, across log growth.
  * @return (int)
  */
 static int test_free_published_intermediates(void) {
@@ -72,7 +71,7 @@ static int test_free_published_intermediates(void) {
 }
 
 /**
- * @brief Freeing thousands of published intermediates costs constant time each; prints the cost.
+ * Freeing thousands of published intermediates costs constant time each; prints the cost.
  * @return (int)
  */
 static int test_free_cost_is_flat(void) {

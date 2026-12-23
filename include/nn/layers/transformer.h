@@ -40,14 +40,13 @@ MultiHeadAttention* nn_multihead_attention_ex(int embed_dim, int num_heads, floa
 Tensor* multihead_attention_forward(MultiHeadAttention* mha, Tensor* query, Tensor* key,
                                     Tensor* value, Tensor* mask);
 /**
- * Like multihead_attention_forward, plus an additive attention bias
- * broadcastable to the per-head score shape [B, H, S_q, S_k] (T5-style).
+ * Multi-head attention with an additive bias on the scores.
  * @param mha (MultiHeadAttention*)
  * @param query (Tensor*)
  * @param key (Tensor*)
  * @param value (Tensor*)
  * @param mask (Tensor*)
- * @param attn_bias (Tensor*)
+ * @param attn_bias (Tensor*) - broadcastable to [B, H, S_q, S_k]
  * @return (Tensor*)
  */
 Tensor* multihead_attention_forward_bias(MultiHeadAttention* mha, Tensor* query, Tensor* key,

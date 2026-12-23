@@ -32,9 +32,8 @@ typedef struct CMLLoRAAdapter {
 } CMLLoRAAdapter;
 
 /**
- * base_weight is not owned and must outlive the LoRA layer.
- * lora_A initialized with Xavier, lora_B initialized to zeros.
- * @param base_weight (Tensor*)
+ * Create a LoRA layer around a weight, with Xavier lora_A and zero lora_B.
+ * @param base_weight (Tensor*) - [out_features, in_features]; not owned, must outlive the layer
  * @param rank (int)
  * @param alpha (float)
  * @return (CMLLoRALinear*)
@@ -56,10 +55,9 @@ Tensor* cml_lora_linear_forward(CMLLoRALinear* lora, Tensor* input);
 Tensor* cml_lora_delta(Tensor* input, Tensor* lora_A, Tensor* lora_B, float scaling);
 
 /**
- * Modifies base_weight in-place: W += scaling * B @ A.
- * Saves a frozen copy for later unmerge.
+ * Merge the adapter into base_weight in place (W += scaling * B @ A), keeping a copy for unmerge.
  * @param lora (CMLLoRALinear*)
- * @return (int)
+ * @return (int) - 0 on success, -1 on error or when already merged
  */
 int cml_lora_linear_merge(CMLLoRALinear* lora);
 

@@ -9,14 +9,12 @@
 extern "C" {
 #endif
 
-/** TLSF configuration */
 #define TLSF_FL_INDEX_COUNT 32
 #define TLSF_SL_INDEX_COUNT 16
 #define TLSF_FL_INDEX_SHIFT 4
 #define TLSF_MIN_BLOCK_SIZE 16
 #define TLSF_ALIGN 16
 
-/** Block header */
 typedef struct TLSFBlock {
     struct TLSFBlock* prev_phys;
     size_t size;
@@ -24,7 +22,6 @@ typedef struct TLSFBlock {
     struct TLSFBlock* prev_free;
 } TLSFBlock;
 
-/** TLSF allocator */
 typedef struct CMLTLSFAllocator {
     uint32_t fl_bitmap;
     uint32_t sl_bitmap[TLSF_FL_INDEX_COUNT];

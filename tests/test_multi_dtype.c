@@ -119,8 +119,7 @@ static int test_i64_exact(void) {
 }
 
 /**
- * int64 sums stay exact past 2^53, where a double accumulator drops the low bits, on both the
- * global and the axis path, across more than one pairwise leaf.
+ * int64 sums stay exact past 2^53 on both the global and the axis path.
  * @return (int)
  */
 static int test_i64_sum_exact(void) {
@@ -465,8 +464,7 @@ static int test_conv2d(void) {
 }
 
 /**
- * f16/bf16 compute (in f32, stored as half). Values read back via
- * tensor_get_float; tolerances reflect half precision.
+ * f16 and bf16 ops give the right values within half precision.
  * @return (int)
  */
 static int test_half(void) {

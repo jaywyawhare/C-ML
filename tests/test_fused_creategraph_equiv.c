@@ -1,6 +1,3 @@
-/**
- * Tests that fused VJPs give the same first-order gradient with and without create_graph.
- */
 #include <math.h>
 #include <stdio.h>
 

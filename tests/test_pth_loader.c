@@ -144,17 +144,16 @@ static void pint(Buf* B, uint32_t v) {
 }
 
 /**
- * Pickle torch._utils._rebuild_tensor_v2(storage, offset, size, stride, False, OrderedDict()),
- * the way torch.save emits it (persistent-id storage, OrderedDict global fetched from `hooks`).
+ * Pickle a tensor the way torch.save does, as a _rebuild_tensor_v2 call.
  * @param B (Buf*)
  * @param type (const char*)
- * @param key (const char*)
- * @param numel (uint32_t)
+ * @param key (const char*) - storage name
+ * @param numel (uint32_t) - storage length in elements
  * @param offset (uint32_t)
  * @param ndim (int)
  * @param size (const uint32_t*)
  * @param stride (const uint32_t*)
- * @param hooks (int)
+ * @param hooks (int) - memo id of the OrderedDict global
  * @return (void)
  */
 static void ptensor(Buf* B, const char* type, const char* key, uint32_t numel, uint32_t offset,
@@ -400,8 +399,7 @@ static int test_protocol4_big_endian(void) {
 }
 
 /**
- * Out-of-bounds views, unknown callables, missing or compressed storages, legacy files and a
- * duplicate key are rejected instead of returning wrong data.
+ * Bad views, unknown callables, bad storages, legacy files and duplicate keys are rejected.
  * @return (int)
  */
 static int test_rejects_unsupported(void) {

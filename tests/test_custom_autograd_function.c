@@ -180,8 +180,7 @@ static int test_custom_muladd(void) {
 }
 
 /**
- * A custom op on a lazy intermediate passes its gradient through to the upstream parameter,
- * also when the intermediate feeds another path, and freeing an unused output is safe.
+ * A custom op on a lazy intermediate passes its gradient on to the upstream parameter.
  * @return int - 1 on pass
  */
 static int test_custom_upstream_grad(void) {
@@ -216,8 +215,7 @@ static int test_custom_upstream_grad(void) {
 }
 
 /**
- * A custom node recorded without a backward belongs to its graph: resetting the graph releases
- * the references it held, so nothing outlives the graph.
+ * Resetting a graph releases the references held by a custom node that never ran backward.
  * @return int - 1 on pass
  */
 static int test_custom_node_owned_by_graph(void) {

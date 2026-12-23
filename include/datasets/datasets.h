@@ -85,8 +85,7 @@ int cml_csv_parse(const char* filepath, int target_col, float** X_out, float** y
                   int* num_samples, int* num_features, int* num_classes, char*** class_names_out);
 
 /**
- * Default parse options: last column target, auto header/delimiter, ISO dates,
- * date/time expansion on, no cyclical encoding.
+ * Default options: last column is the target, header and delimiter detected, ISO dates expanded.
  * @return (CSVParseOptions)
  */
 CSVParseOptions cml_csv_default_options(void);

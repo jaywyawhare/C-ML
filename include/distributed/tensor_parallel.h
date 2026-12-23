@@ -53,11 +53,10 @@ void cml_row_parallel_free(CMLRowParallelLinear* rp);
 Tensor* cml_row_parallel_forward(CMLRowParallelLinear* rp, Tensor* input);
 
 /**
- * All tensors in partials must have the same shape and dtype. Sums a set of
- * in-process partials (single-process simulation of tensor parallelism).
- * @param partials (Tensor**)
+ * Sum in-process partial results, simulating tensor parallelism in a single process.
+ * @param partials (Tensor**) - float32 tensors of the same shape
  * @param num_parts (int)
- * @return (Tensor*)
+ * @return (Tensor*) - NULL on error
  */
 Tensor* cml_tp_all_reduce_sum(Tensor** partials, int num_parts);
 
@@ -71,10 +70,9 @@ Tensor* cml_tp_all_reduce_sum(Tensor** partials, int num_parts);
 Tensor* cml_tp_all_gather(Tensor** partials, int num_parts, int dim);
 
 /**
- * All-reduce sum a row-parallel partial in place over the default process group; return 0 on
- * success.
+ * Sum a row-parallel partial result in place across the default process group.
  * @param partial (Tensor*)
- * @return (int)
+ * @return (int) - 0 on success
  */
 int cml_row_parallel_all_reduce(Tensor* partial);
 

@@ -6,17 +6,15 @@
 struct IRNode;
 
 /**
- * Execute a node whose buffers are not float32; 0 if executed, -1 if no typed kernel applies (never
- * fall back to f32).
+ * Execute a node whose buffers are not float32.
  * @param node (struct IRNode*)
  * @param out (Tensor*)
- * @return (int)
+ * @return (int) - 0 if executed, -1 if no typed kernel applies
  */
 int cml_exec_typed(struct IRNode* node, Tensor* out);
 
 /**
- * Return true when node must run through cml_exec_typed because a participating buffer is not
- * float32.
+ * Whether a node uses a buffer that is not float32 and so must run through cml_exec_typed.
  * @param node (struct IRNode*)
  * @param out (Tensor*)
  * @return (bool)

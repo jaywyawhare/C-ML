@@ -1,6 +1,3 @@
-/**
- * Checks that FUSE_OPTIM and the default optimizer path produce identical parameter updates.
- */
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -13,10 +10,9 @@
 typedef Optimizer* (*OptFactory)(Parameter**, int);
 
 /**
- * Overwrite parameter buffers with a fixed pattern so both runs start identical
- * regardless of the (non-libc-seeded) weight initialiser.
+ * Overwrite the parameters with a fixed pattern so that runs start identical.
  * @param params (Parameter**)
- * @param np (int)
+ * @param np (int) - number of parameters
  * @return (void)
  */
 static void init_params(Parameter** params, int np) {
@@ -46,8 +42,7 @@ static Optimizer* make_adam_ams(Parameter** p, int n) {
     return o;
 }
 /**
- * Host-side optimizers (no IR step node): FUSE_OPTIM realizes their gradients in
- * one backward-graph pass, which must not change the result.
+ * Create an RMSprop optimizer.
  * @param p (Parameter**)
  * @param n (int)
  * @return (Optimizer*)
@@ -81,13 +76,12 @@ static Optimizer* make_adamax(Parameter** p, int n) {
 }
 
 /**
- * Train a fixed-init model for steps steps, optionally forcing the IR path, and flatten its
- * parameters into out.
+ * Train a fixed-start model and flatten its parameters into out.
  * @param make (OptFactory)
  * @param steps (int)
- * @param force_ir (bool)
+ * @param force_ir (bool) - force the IR path
  * @param out (float*)
- * @param out_n (int*)
+ * @param out_n (int*) - receives the number of values written
  * @return (void)
  */
 static void run(OptFactory make, int steps, bool force_ir, float* out, int* out_n) {

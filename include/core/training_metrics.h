@@ -11,10 +11,6 @@ typedef struct Optimizer Optimizer;
 typedef struct Tensor Tensor;
 typedef struct Dataset Dataset;
 
-/**
- * Per-epoch distribution summary of a parameter population, with percentiles from a fixed-bin
- * histogram.
- */
 typedef struct {
     float min, p25, p50, p75, max;
     float mean, std;
@@ -74,8 +70,7 @@ void training_metrics_record_epoch(TrainingMetrics* metrics, size_t epoch, float
                                    float accuracy);
 
 /**
- * Record train plus optional test/val loss and accuracy for `epoch`. A split is recorded only
- * when its loss and accuracy are both finite and non-negative: pass NAN for one that is absent.
+ * Record train, test and validation loss and accuracy for one epoch; pass NAN for a missing split.
  * @param metrics (TrainingMetrics*)
  * @param epoch (size_t)
  * @param train_loss (float)
@@ -100,9 +95,8 @@ float training_metrics_calculate_gradient_norm(TrainingMetrics* metrics, void** 
                                                int num_parameters);
 
 /**
- * Summarise the weight and gradient populations for `epoch`. Call once per
- * epoch, after backward; skipped cheaply when the arrays were never allocated.
- * @param metrics (TrainingMetrics*)
+ * Summarise the weight and gradient distributions of an epoch; call once per epoch after backward.
+ * @param metrics (TrainingMetrics*) - no-op when its distribution arrays were not allocated
  * @param epoch (size_t)
  * @param parameters (void**)
  * @param num_parameters (int)
@@ -112,12 +106,11 @@ void training_metrics_record_distributions(TrainingMetrics* metrics, size_t epoc
                                            void** parameters, int num_parameters);
 
 /**
- * Write the metrics as JSON to `path`; `incremental` marks the run as still training. Returns 0
- * on success (and under NO_EXPORT), negative on error.
+ * Write the metrics as JSON; does nothing under NO_EXPORT.
  * @param metrics (const TrainingMetrics*)
  * @param path (const char*)
- * @param incremental (bool)
- * @return (int)
+ * @param incremental (bool) - mark the run as still training
+ * @return (int) - 0 on success, negative on error
  */
 int training_metrics_export_json(const TrainingMetrics* metrics, const char* path,
                                  bool incremental);
@@ -128,8 +121,7 @@ void training_metrics_free(TrainingMetrics* metrics);
 void training_metrics_log(TrainingMetrics* metrics, size_t epoch);
 
 /**
- * Training step helper: forward pass, loss, backward, optimizer step,
- * and automatic metrics recording.
+ * Run one training step (forward, loss, backward, optimizer step) and record its metrics.
  * @param model (Module*)
  * @param X (Tensor*)
  * @param y (Tensor*)
@@ -138,7 +130,7 @@ void training_metrics_log(TrainingMetrics* metrics, size_t epoch);
  * @param epoch (size_t)
  * @param loss_out (float*)
  * @param accuracy_out (float*)
- * @return (int)
+ * @return (int) - 0 on success
  */
 int training_metrics_step(Module* model, Tensor* X, Tensor* y, Tensor* (*loss_fn)(Tensor*, Tensor*),
                           Optimizer* optimizer, size_t epoch, float* loss_out, float* accuracy_out);

@@ -21,13 +21,12 @@ bool cml_rewrite_trace_enabled(void);
 void cml_rewrite_trace_begin_pass(const char* pass_name);
 
 /**
- * Record one successful rule application: the rule's name, the matched node's
- * op string, the output names before and after, and the emit duration (us).
+ * Record one successful rewrite rule application.
  * @param rule (const char*)
- * @param op (const char*)
- * @param from (const char*)
- * @param to (const char*)
- * @param dur_us (double)
+ * @param op (const char*) - op name of the matched node
+ * @param from (const char*) - output name before
+ * @param to (const char*) - output name after
+ * @param dur_us (double) - time spent, in microseconds
  * @return (void)
  */
 void cml_rewrite_trace_record(const char* rule, const char* op, const char* from, const char* to,
@@ -40,9 +39,8 @@ void cml_rewrite_trace_record(const char* rule, const char* op, const char* from
 void cml_rewrite_trace_reset(void);
 
 /**
- * Serialize the recorded passes/events to a JSON string (caller frees), or
- * NULL if nothing was recorded. Schema: {"passes":[{"name","matches":[...] }]}.
- * @return (char*)
+ * Recorded passes and matches as JSON.
+ * @return (char*) - caller frees, NULL if nothing was recorded
  */
 char* cml_rewrite_trace_export_json(void);
 

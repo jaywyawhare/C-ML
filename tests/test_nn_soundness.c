@@ -47,8 +47,7 @@ static int all_close(Tensor* t, float v) {
 }
 
 /**
- * Eval-mode no-grad Sequential forwards must see in-place weight edits, also through a nested
- * Sequential, instead of replaying a stale snapshot from an earlier call.
+ * Eval-mode Sequential forwards see in-place weight edits, also through a nested Sequential.
  * @return (int)
  */
 static int test_sequential_sees_weight_updates(void) {
@@ -117,8 +116,7 @@ static int test_mha_causal_flag_non_flash(void) {
 }
 
 /**
- * Bilinear resize of a grad-tracking input stays on the graph: the result is exact and the
- * input gradient of sum(y) totals the output size (each output's weights sum to one).
+ * Bilinear resize of a grad-tracking input is exact and its gradient sums to the output size.
  * @return (int)
  */
 static int test_bilinear_tracks_grad_input(void) {
@@ -147,8 +145,7 @@ static int test_bilinear_tracks_grad_input(void) {
 }
 
 /**
- * One training-mode BatchNorm1d forward must stay lazy, normalize with the batch statistics and,
- * once synced (even after the graph is reset), fold the same statistics into the running mean/var.
+ * A training BatchNorm1d forward stays lazy and updates the running statistics once when synced.
  * @return (int)
  */
 static int test_batchnorm_stats_once(void) {
@@ -188,8 +185,7 @@ static int test_batchnorm_stats_once(void) {
 }
 
 /**
- * Switching a BatchNorm to eval right after a lazy training forward must fold the deferred batch
- * statistics first, so the eval forward normalizes with the updated running statistics.
+ * Switching a BatchNorm to eval after a lazy training forward uses the updated statistics.
  * @return (int)
  */
 static int test_batchnorm_eval_after_train(void) {

@@ -32,14 +32,10 @@ Module* cml_zoo_yolov8l(const YOLOv8Config* config);
 Module* cml_zoo_yolov8x(const YOLOv8Config* config);
 
 /**
- * Raw per-scale Detect outputs of a cml_zoo_yolov8* model for images [B, 3, H, W] (H, W multiples
- * of 32): out[i] = [B, 4*YOLOV8_REG_MAX + num_classes, H/s_i, W/s_i] for strides s = 8, 16, 32;
- * channels 0..63 are DFL box-distance logits (l, t, r, b x 16 bins), the rest class logits.
- * module_forward returns the same three maps flattened and concatenated:
- * [B, 4*YOLOV8_REG_MAX + num_classes, sum_i (H/s_i)*(W/s_i)], P3 first, row-major per scale.
+ * Raw detection maps of a YOLOv8 model at strides s = 8, 16 and 32: box bins, then class logits.
  * @param model (Module*)
- * @param input (Tensor*)
- * @param out (Tensor**)
+ * @param input (Tensor*) - [B, 3, H, W], H and W multiples of 32
+ * @param out (Tensor**) - [3] receives [B, 4*YOLOV8_REG_MAX + nc, H/s, W/s]
  * @return (int) 0 on success
  */
 int cml_zoo_yolov8_forward_levels(Module* model, Tensor* input, Tensor** out);
@@ -56,21 +52,12 @@ typedef struct {
 } YOLOv8Detections;
 
 /**
- * Ultralytics YOLOv8 inference post-processing of the three raw Detect maps (strides 8, 16, 32;
- * see cml_zoo_yolov8_forward_levels). decoded [B, 4 + nc, A] is the Detect head's inference
- * output: per anchor (A = sum H_i*W_i, P3 first, row-major) the DFL box (softmax over the
- * YOLOV8_REG_MAX bins -> expected distances l, t, r, b), dist2bbox around the make_anchors centre
- * (x + 0.5, y + 0.5) as (cx, cy, w, h) times the stride, then sigmoid class scores. Detections
- * follow non_max_suppression: best class per anchor, kept when its score > @p conf, at most 30000
- * candidates by score, class-aware NMS (cml_nms) at @p iou on (x1, y1, x2, y2) boxes, the first
- * @p max_det per image. boxes [N, 4] (input pixels), scores [N], labels [N] (class ids as
- * floats), image_ids [N] are grouped by image by decreasing score (NULL when N == 0); counts[b] is
- * the number for image b. Everything is caller-owned: free with cml_zoo_yolov8_detections_free.
- * @param levels (Tensor**) [3] [B, 4*YOLOV8_REG_MAX + nc, H/8, W/8], ..., [.., H/32, W/32]
- * @param conf (float)
- * @param iou (float)
- * @param max_det (int)
- * @param out (YOLOv8Detections*)
+ * Decode raw YOLOv8 maps to (x1, y1, x2, y2) boxes in input pixels, with NMS within each class.
+ * @param levels (Tensor**) - [3] outputs of cml_zoo_yolov8_forward_levels
+ * @param conf (float) - minimum class score
+ * @param iou (float) - overlap threshold for suppression
+ * @param max_det (int) - most detections kept per image
+ * @param out (YOLOv8Detections*) - free with cml_zoo_yolov8_detections_free
  * @return (int) 0 on success
  */
 int cml_zoo_yolov8_decode(Tensor** levels, float conf, float iou, int max_det,

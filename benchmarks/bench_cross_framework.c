@@ -1,6 +1,3 @@
-/**
- * Cross-framework float32 benchmarks (GEMM, fused matmul, MLP, conv2d) emitting JSON; BACKEND selects the device.
- */
 #include "bench_timing.h"
 
 #include "cml.h"

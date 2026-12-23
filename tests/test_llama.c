@@ -663,8 +663,7 @@ static void put_tensor_info(FILE* f, const char* name, uint64_t in, uint64_t out
 }
 
 /**
- * gguf_read_tensor returns plain float; gguf_read_linear returns [in, out] with raw blocks,
- * and a Q4_K weight without a float copy that matmul still reads correctly.
+ * gguf_read_tensor returns floats; gguf_read_linear returns [in, out] with quantized blocks kept.
  * @return int
  */
 static int test_gguf_read_linear(void) {

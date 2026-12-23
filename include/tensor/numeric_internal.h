@@ -76,9 +76,7 @@ Tensor* num_scale(Tensor* t, double c);
 Tensor* num_t(Tensor* t);
 
 /**
- * t minus a constant copy of its current values: zero in the forward pass, identity in the
- * backward pass, so adding a linear map of it to a host-computed result makes that result
- * differentiable.
+ * A term with value zero and the gradient of t, to make a host-computed result differentiable.
  * @param t (Tensor*)
  * @return (Tensor*)
  */

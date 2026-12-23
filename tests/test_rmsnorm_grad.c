@@ -1,6 +1,3 @@
-/**
- * Finite-difference gradient check for fused RMSNorm w.r.t. input and weight.
- */
 #include <math.h>
 #include <stdio.h>
 

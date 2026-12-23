@@ -36,10 +36,7 @@ static Tensor* seeded(const int* shape, int ndim, unsigned seed) {
 }
 
 /**
- * Training-mode U-Net forward on a grad-tracking input succeeds (the decoder upsamples used to
- * refuse grad-tracking inputs) and backward of sum(y) reaches the input and the first conv
- * weight with finite, non-zero gradients. Values are checked against PyTorch by
- * tools/parity/vision (unet, unet3d).
+ * A training U-Net gives finite, non-zero gradients for its input and first conv weight.
  * @param model (Module*)
  * @param x (Tensor*)
  * @return (int)
@@ -68,7 +65,7 @@ static int unet_grad_flows(Module* model, Tensor* x) {
     return ok;
 }
 
-/** @brief 2D U-Net trains end to end: gradients cross the bilinear upsamples. */
+/** 2D U-Net trains end to end: gradients cross the bilinear upsamples. */
 static int test_unet2d_backward(void) {
     CMLUNetConfig cfg = {.in_channels = 1, .num_classes = 2, .depth = 2, .base_filters = 4};
     Module* m         = cml_zoo_unet_create(&cfg, DTYPE_FLOAT32, DEVICE_CPU);
@@ -80,7 +77,7 @@ static int test_unet2d_backward(void) {
     return ok;
 }
 
-/** @brief 3D U-Net trains end to end: gradients cross the 5D nearest upsamples. */
+/** 3D U-Net trains end to end: gradients cross the 5D nearest upsamples. */
 static int test_unet3d_backward(void) {
     CMLUNet3DConfig cfg = {.in_channels = 1, .num_classes = 2, .depth = 1, .base_filters = 2};
     Module* m           = cml_zoo_unet3d_create(&cfg, DTYPE_FLOAT32, DEVICE_CPU);
@@ -93,9 +90,8 @@ static int test_unet3d_backward(void) {
 }
 
 /**
- * Raw YOLOv8 head maps for a 32x32 input (nc = 1): DFL logits 0 (expected distance 7.5 per
- * side), class logits -10 except anchor 0 (2.0) and anchor 1 (1.5) of P3 and the P5 anchor (1.0).
- * @param lv (Tensor**)
+ * Build raw YOLOv8 maps for a 32x32 input with one class and three confident anchors.
+ * @param lv (Tensor**) - [3] receives the maps
  * @return (int)
  */
 static int yolo_levels(Tensor** lv) {
@@ -121,7 +117,7 @@ static int yolo_levels(Tensor** lv) {
     return 0;
 }
 
-/** @brief DFL expectation, dist2bbox * stride, sigmoid, conf filter, class-aware NMS, max_det. */
+/** DFL expectation, dist2bbox * stride, sigmoid, conf filter, class-aware NMS, max_det. */
 static int test_yolov8_decode(void) {
     Tensor* lv[3] = {NULL, NULL, NULL};
     YOLOv8Detections d, one;
@@ -150,7 +146,7 @@ static int test_yolov8_decode(void) {
     return ok;
 }
 
-/** @brief cml_zoo_yolov8_detect runs the model and keeps max_det per image. */
+/** cml_zoo_yolov8_detect runs the model and keeps max_det per image. */
 static int test_yolov8_detect(void) {
     YOLOv8Config cfg = yolov8n_config(2);
     Module* m        = cml_zoo_yolov8n(&cfg);
@@ -171,7 +167,7 @@ static int test_yolov8_detect(void) {
     return ok;
 }
 
-/** @brief EfficientNet honours width_mult / depth_mult and the B5-B7 BatchNorm eps. */
+/** EfficientNet honours width_mult / depth_mult and the B5-B7 BatchNorm eps. */
 static int test_efficientnet_scaling_and_eps(void) {
     EfficientNetConfig half = efficientnet_b0_config(10);
     half.width_mult         = 0.5f;
@@ -203,7 +199,7 @@ static int test_efficientnet_scaling_and_eps(void) {
     return ok;
 }
 
-/** @brief RetinaNet P6 is conv3x3/s2 over P5 (fpn_channels inputs), as in torchvision v1. */
+/** RetinaNet P6 is conv3x3/s2 over P5 (fpn_channels inputs), as in torchvision v1. */
 static int test_retinanet_p6_from_p5(void) {
     RetinaNetConfig cfg = cml_zoo_retinanet_default_config();
     cfg.fpn_channels    = 8;
@@ -214,7 +210,7 @@ static int test_retinanet_p6_from_p5(void) {
     return ok;
 }
 
-/** @brief Mask R-CNN defaults to torchvision's aligned = false; features expose P2-P6 + RPN. */
+/** Mask R-CNN defaults to torchvision's aligned = false; features expose P2-P6 + RPN. */
 static int test_mask_rcnn_features(void) {
     MaskRCNNConfig cfg = cml_zoo_mask_rcnn_default_config();
     cfg.num_classes    = 3;
@@ -235,7 +231,7 @@ static int test_mask_rcnn_features(void) {
     return ok;
 }
 
-/** @brief Runs the vision zoo behaviour tests. */
+/** Runs the vision zoo behaviour tests. */
 int main(void) {
     cml_init();
     printf("Vision zoo tests\n");

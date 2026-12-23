@@ -53,8 +53,7 @@ CMLQLoRALinear* cml_qlora_linear_create(Tensor* base_weight, int rank, float alp
 void cml_qlora_linear_free(CMLQLoRALinear* qlora);
 
 /**
- * output = input @ dequant(W_nf4)^T + scaling * input @ A^T @ B^T
- * Base weight is dequantized to a temporary for the matmul, then freed.
+ * Forward pass: input @ W^T + scaling * input @ A^T @ B^T, with the NF4 weight W dequantized.
  * @param qlora (CMLQLoRALinear*)
  * @param input (Tensor*)
  * @return (Tensor*)

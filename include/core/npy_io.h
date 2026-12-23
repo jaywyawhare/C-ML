@@ -16,10 +16,9 @@ extern "C" {
 int cml_tensor_save_npy(Tensor* t, const char* path);
 
 /**
- * Load a NumPy .npy file into a freshly allocated tensor (caller frees). NULL on error or an
- * unsupported dtype / byte order / Fortran ordering.
+ * Load a NumPy .npy file in C order.
  * @param path (const char*)
- * @return (Tensor*)
+ * @return (Tensor*) - new tensor the caller frees, NULL on error or an unsupported format
  */
 Tensor* cml_tensor_load_npy(const char* path);
 

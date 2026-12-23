@@ -382,8 +382,7 @@ static void test_nan_constant_bits(void) {
 }
 
 /**
- * EXPAND with a real broadcast ([1,3] -> [2,3]); the AOT path previously only
- * handled scalar and identity expands.
+ * A compiled broadcast EXPAND from [1, 3] to [2, 3] gives the right values.
  * @return (void)
  */
 static void test_expand_broadcast(void) {
@@ -949,7 +948,7 @@ static void test_fused_typed_index(void) {
             REQUIRE(cpu_execute_node(&node) == 0);
             size_t size = cml_dtype_size(dt);
             for (int i = 0; i < N; i++) {
-                uint64_t want[2] = {0}; /* complex128 stores two doubles */
+                uint64_t want[2] = {0};
                 int64_t at;
                 cml_ixmap_offsets(maps[m], i, 1, &at);
                 cml_store_f64(want, 0, dt, -cml_load_f64(xd, (size_t)at, dt));
@@ -1327,8 +1326,10 @@ static Tensor* movement_case(int which, Tensor* x) {
     }
 }
 
-/** Verify compiled movement, padding, concat, cumsum and where ops match the CPU kernels bit for
- * bit. @return void */
+/**
+ * Compiled movement, padding, concat, cumsum and where ops match the CPU kernels bit for bit.
+ * @return (void)
+ */
 static void test_movement_ops(void) {
     printf("test_movement_ops\n");
     int shape[] = {2, 3, 4};

@@ -11,16 +11,14 @@ extern "C" {
 int cml_ir_execute(CMLGraph_t ir);
 
 /**
- * Mark the start of a nestable eager-op realization, which disables single-use folding in lazy
- * realization.
+ * Mark the start of a nestable eager-op realization, which turns off single-use folding.
  * @return (void)
  */
 void cml_begin_eager_realize(void);
 void cml_end_eager_realize(void);
 
 /**
- * True while an internal eager-op realization (see cml_begin_eager_realize) is
- * on the stack.
+ * Whether a cml_begin_eager_realize section is active.
  * @return (int)
  */
 int cml_in_eager_realize(void);
@@ -33,10 +31,9 @@ size_t cml_ir_tinyjit_replay_hits(void);
 int cml_ir_execute_cpu(CMLGraph_t ir);
 
 /**
- * Simple scalar interpreter used as a fallback when other backends
- * are not available or fail.
+ * Execute a graph on the CPU interpreter.
  * @param ir (CMLGraph_t)
- * @return (int)
+ * @return (int) - 0 on success
  */
 int cpu_execute_ir(CMLGraph_t ir);
 
@@ -58,10 +55,9 @@ void cml_print_exec_stats(void);
 void cml_reset_exec_stats(void);
 
 /**
- * Uses cached buffers when available, otherwise allocates new memory.
- * Buffers are allocated in power-of-2 size buckets for efficient reuse.
- * @param size (size_t)
- * @return (void*)
+ * Allocate a buffer, reusing a cached one from its power-of-two size bucket when possible.
+ * @param size (size_t) - bytes
+ * @return (void*) - NULL when size is 0 or memory runs out
  */
 void* cml_buffer_cache_alloc(size_t size);
 
@@ -76,8 +72,7 @@ void cml_buffer_cache_free(void* ptr, size_t size);
 void cml_print_buffer_cache_stats(void);
 void cml_cleanup_buffer_cache(void);
 /**
- * Destroys the underlying TLSF execution pool.  Must be called only after
- * all tensors with buffer-cache-allocated data have been freed.
+ * Destroy the execution memory pool; every tensor using its buffers must be freed first.
  * @return (void)
  */
 void cml_exec_pool_shutdown(void);
@@ -89,10 +84,9 @@ void cml_exec_pool_shutdown(void);
 int cml_ir_fusion_enabled(void);
 
 /**
- * Collapse single-use elementwise chains into UOP_FUSED_ELEMENTWISE nodes in place; returns chains
- * fused.
+ * Collapse single-use elementwise chains into UOP_FUSED_ELEMENTWISE nodes in place.
  * @param ir (CMLGraph_t)
- * @return (int)
+ * @return (int) - number of chains fused
  */
 int cml_ir_fuse_elementwise(CMLGraph_t ir);
 
@@ -111,25 +105,22 @@ int cml_fuse_elementwise_supported(UOpType t);
 void cml_ir_fuse_set_allow_grad(int on);
 
 /**
- * Fold single-use producers into their consumers: 2-D transposes and bias/activation epilogues
- * into matmuls, elementwise prologues into single-axis reductions. Returns #folds.
+ * Fold single-use transposes, bias and activations into matmuls, elementwise ops into reductions.
  * @param ir (CMLGraph_t)
- * @return (int)
+ * @return (int) - number of folds
  */
 int cml_ir_fuse_into_consumers(CMLGraph_t ir);
 
 /**
- * Apply the CPU executor's graph preparation in place: decomposition plus the fusion passes. With
- * VIZ on it also records the kernel analysis before and after, for cml_ir_viz_kernels_json.
+ * Prepare a graph for the CPU executor in place by decomposing and fusing its ops.
  * @param ir (CMLGraph_t)
  * @return (void)
  */
 void cml_ir_prepare_cpu(CMLGraph_t ir);
 
 /**
- * Viz kernels.json body: this thread's kernel analysis before and after the latest CPU graph
- * preparation, or NULL when none was recorded (caller frees).
- * @return (char*)
+ * This thread's kernel analysis before and after the latest CPU graph preparation, as JSON.
+ * @return (char*) - caller frees, NULL when none was recorded (VIZ off)
  */
 char* cml_ir_viz_kernels_json(void);
 

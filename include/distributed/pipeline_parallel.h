@@ -46,13 +46,12 @@ CMLPipelineParallel* cml_pipeline_create(PipelineStage* stages, int num_stages,
                                          const PipelineConfig* config);
 
 /**
- * Build a GPipe or 1F1B execution order of forward/backward units; free with cml_free, NULL on bad
- * input.
+ * Build a GPipe or 1F1B execution order of forward and backward units.
  * @param num_stages (int)
  * @param num_micro_batches (int)
- * @param interleaved (bool)
- * @param out_num_units (int*)
- * @return (PipeUnit*)
+ * @param interleaved (bool) - true for 1F1B, false for GPipe
+ * @param out_num_units (int*) - receives the length of the schedule
+ * @return (PipeUnit*) - free with cml_free, NULL on bad input
  */
 PipeUnit* cml_pipeline_build_schedule(int num_stages, int num_micro_batches, bool interleaved,
                                       int* out_num_units);
@@ -68,11 +67,10 @@ Tensor* cml_pipeline_forward(CMLPipelineParallel* pipeline, Tensor* input);
 int cml_pipeline_backward(CMLPipelineParallel* pipeline, Tensor* grad_output);
 
 /**
- * Run this rank's stage of a cross-rank pipeline forward; returns the output on the last rank, NULL
- * elsewhere.
+ * Run this rank's stage of a pipeline forward pass that spans ranks.
  * @param pipeline (CMLPipelineParallel*)
  * @param input (Tensor*)
- * @return (Tensor*)
+ * @return (Tensor*) - output on the last rank, NULL elsewhere
  */
 Tensor* cml_pipeline_dist_forward(CMLPipelineParallel* pipeline, Tensor* input);
 

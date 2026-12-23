@@ -1,6 +1,3 @@
-/**
- * Profile CML overhead: isolate IR graph creation vs actual computation.
- */
 #include "profile_common.h"
 
 int main(void) {

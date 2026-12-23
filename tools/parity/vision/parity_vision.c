@@ -20,7 +20,7 @@ typedef struct {
 static Leaf g_leaves[MAX_LEAVES];
 static int g_num_leaves;
 
-/** @brief True if @p t is a parameter or buffer of @p m or any of its descendants. */
+/** True if @p t is a parameter or buffer of @p m or any of its descendants. */
 static int module_holds(const Module* m, const Tensor* t) {
     for (int i = 0; i < m->num_parameters; i++)
         if (m->parameters[i] && m->parameters[i]->tensor == t)
@@ -34,7 +34,7 @@ static int module_holds(const Module* m, const Tensor* t) {
     return 0;
 }
 
-/** @brief True if @p t was already collected. */
+/** True if @p t was already collected. */
 static int seen(const Tensor* t) {
     for (int i = 0; i < g_num_leaves; i++)
         if (g_leaves[i].t == t)
@@ -42,7 +42,7 @@ static int seen(const Tensor* t) {
     return 0;
 }
 
-/** @brief Record one leaf tensor under @p prefix. */
+/** Record one leaf tensor under @p prefix. */
 static void add_leaf(Tensor* t, const char* prefix, const char* name, char kind) {
     if (!t || seen(t) || g_num_leaves >= MAX_LEAVES)
         return;
@@ -52,7 +52,7 @@ static void add_leaf(Tensor* t, const char* prefix, const char* name, char kind)
     snprintf(l->path, sizeof(l->path), "%s%s", prefix, name ? name : "?");
 }
 
-/** @brief Depth-first leaf collection: own tensors not held by a child, then children in order. */
+/** Depth-first leaf collection: own tensors not held by a child, then children in order. */
 static void collect(const Module* m, const char* prefix) {
     for (int i = 0; i < m->num_parameters; i++) {
         Parameter* p = m->parameters[i];
@@ -76,7 +76,7 @@ static void collect(const Module* m, const char* prefix) {
     }
 }
 
-/** @brief Build the small parity configuration of model @p name. */
+/** Build the small parity configuration of model @p name. */
 static Module* build(const char* name) {
     DType f      = DTYPE_FLOAT32;
     DeviceType d = DEVICE_CPU;
@@ -132,7 +132,7 @@ static Module* build(const char* name) {
     return NULL;
 }
 
-/** @brief Copy the ordered tensors t00000.. of @p path into the collected leaves. */
+/** Copy the ordered tensors t00000.. of @p path into the collected leaves. */
 static int load_leaves(const char* path) {
     SafeTensorsContext* ctx = safetensors_open_read(path);
     if (!ctx)
@@ -162,7 +162,7 @@ static int load_leaves(const char* path) {
     return rc;
 }
 
-/** @brief Write the leaf list (kind, path, shape) of a model. */
+/** Write the leaf list (kind, path, shape) of a model. */
 static int dump_keys(const char* out_path) {
     FILE* fp = fopen(out_path, "w");
     if (!fp)
@@ -183,7 +183,7 @@ typedef struct {
     int count;
 } Out;
 
-/** @brief Execute @p t and write it to the output file under @p name. */
+/** Execute @p t and write it to the output file under @p name. */
 static int put(Out* o, const char* name, Tensor* t) {
     if (!t || tensor_ensure_executed(t) != 0) {
         fprintf(stderr, "output %s missing\n", name);
@@ -193,7 +193,7 @@ static int put(Out* o, const char* name, Tensor* t) {
     return safetensors_write_tensor(o->ctx, name, t);
 }
 
-/** @brief Wrap @p n ints as a float tensor. */
+/** Wrap @p n ints as a float tensor. */
 static Tensor* ints_tensor(const int* v, int n) {
     TensorConfig tc = {
         .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
@@ -208,7 +208,7 @@ static Tensor* ints_tensor(const int* v, int n) {
     return t;
 }
 
-/** @brief Read tensor @p name from @p ctx or report it. */
+/** Read tensor @p name from @p ctx or report it. */
 static Tensor* need(SafeTensorsContext* ctx, const char* name) {
     Tensor* t = safetensors_read_tensor(ctx, name);
     if (!t)
@@ -216,7 +216,7 @@ static Tensor* need(SafeTensorsContext* ctx, const char* name) {
     return t;
 }
 
-/** @brief cml_roi_align / cml_nms / cml_multiscale_roi_align / YOLOv8 decode on given inputs. */
+/** cml_roi_align / cml_nms / cml_multiscale_roi_align / YOLOv8 decode on given inputs. */
 static int run_op(const char* op, SafeTensorsContext* in, Out* o) {
     if (!strcmp(op, "roi_align")) {
         Tensor *x = need(in, "x"), *rois = need(in, "rois"), *meta = need(in, "meta");
@@ -295,7 +295,7 @@ static int run_op(const char* op, SafeTensorsContext* in, Out* o) {
     return -1;
 }
 
-/** @brief Run model @p name on input x and write its outputs. */
+/** Run model @p name on input x and write its outputs. */
 static int run_model(const char* name, Module* model, SafeTensorsContext* in, Out* o) {
     Tensor* x = need(in, "x");
     if (!x)
@@ -358,7 +358,7 @@ static int run_model(const char* name, Module* model, SafeTensorsContext* in, Ou
     return rc;
 }
 
-/** @brief parity_vision <model|op> keys <out.txt> | run <weights> <in> <out>. */
+/** parity_vision <model|op> keys <out.txt> | run <weights> <in> <out>. */
 int main(int argc, char** argv) {
     if (argc < 4) {
         fprintf(stderr,

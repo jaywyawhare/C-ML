@@ -22,8 +22,7 @@ typedef struct GradScaler {
 } GradScaler;
 
 /**
- * Target-dtype selection: defaults to DTYPE_FLOAT16; CML_AMP_DTYPE=bf16
- * (or autocast_set_dtype) opts into bfloat16.
+ * Target dtype of autocast: float16 unless CML_AMP_DTYPE=bf16 or autocast_set_dtype changes it.
  * @return (DType)
  */
 DType autocast_default_dtype(void);

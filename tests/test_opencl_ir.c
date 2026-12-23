@@ -132,8 +132,7 @@ static void test_batched_matmul(void) {
 }
 
 /**
- * Validate each GPU-supported unary op numerically against the CPU path on the
- * real device (extends coverage beyond RELU). sqrt/log get positive inputs.
+ * Each unary op the GPU supports matches the CPU path on the real device.
  * @return (void)
  */
 static void test_gpu_unary_validation(void) {

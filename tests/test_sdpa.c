@@ -1,6 +1,3 @@
-/**
- * Fused SDPA matches the explicit attention compose in forward and gradients, including bf16.
- */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +33,7 @@ static void init_data(void) {
 
 static int qs[] = {B, H, SQ, DH}, ks[] = {B, H, SK, DH}, ms[] = {B, H, SQ, SK};
 
-/** @brief Release up to seven tensors (NULL entries are skipped). */
+/** Release up to seven tensors (NULL entries are skipped). */
 static void free_tensors(Tensor* a, Tensor* b, Tensor* c, Tensor* d, Tensor* e, Tensor* f,
                          Tensor* g) {
     Tensor* ts[] = {a, b, c, d, e, f, g};

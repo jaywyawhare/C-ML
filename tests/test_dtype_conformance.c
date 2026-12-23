@@ -68,8 +68,7 @@ static bool dtype_holds(DType d, double v) {
 }
 
 /**
- * Build a tensor of dtype @p dt from small integer values that every tested dtype represents
- * exactly.
+ * Build a tensor from small integers that every tested dtype represents exactly.
  * @param dt (DType)
  * @param shape (const int*)
  * @param ndim (int)

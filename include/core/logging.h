@@ -29,10 +29,9 @@ void cml_log_message(LogLevel level, const char* file, int line, const char* fun
 #define LOG_ERROR(...) cml_log_message(LOG_LEVEL_ERROR, __FILE__, __LINE__, __func__, __VA_ARGS__)
 
 /**
- * Write `s` as a JSON string literal (quotes, backslashes and control
- * characters escaped), or the bare token `null` when `s` is NULL.
+ * Write a string as an escaped JSON string literal.
  * @param f (FILE*)
- * @param s (const char*)
+ * @param s (const char*) - NULL writes the bare token null
  * @return (void)
  */
 void cml_json_write_escaped(FILE* f, const char* s);

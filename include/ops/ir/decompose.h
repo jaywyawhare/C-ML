@@ -9,10 +9,9 @@ extern "C" {
 #endif
 
 /**
- * Lower composite ops to primitives: the whole graph on the first call, then
- * only nodes appended after the last pass's frontier.
+ * Lower composite ops to primitives; later calls only visit nodes added since the last pass.
  * @param ir (CMLGraph_t)
- * @return (int)
+ * @return (int) - negative on error
  */
 int cml_ir_decompose(CMLGraph_t ir);
 

@@ -18,16 +18,14 @@ CML_API void torch_set_eager_mode(bool enabled);
 CML_API bool torch_is_eager_mode(void);
 
 /**
- * Convenience: eager + no_grad on enable; restore prior grad state on disable
- * when the outermost nesting level exits (nested calls are depth-tracked).
+ * Turn eager, no-grad mode on or off; calls nest, and the outermost exit restores the grad state.
  * @param enabled (bool)
  * @return (void)
  */
 CML_API void torch_inference_mode(bool enabled);
 
 /**
- * GEMM backend thread tuning (MKL/OpenBLAS/BLIS/ILP64; process-global).
- * Concurrent calls race; typical usage is once at startup.
+ * Set the BLAS thread count for the whole process; not safe to call concurrently.
  * @param n (int)
  * @return (void)
  */
@@ -35,10 +33,9 @@ CML_API void torch_set_num_threads(int n);
 CML_API int torch_get_num_threads(void);
 
 /**
- * Materialize a lazy tensor and detach it from the IR graph so it survives
- * torch_reset_ir(). Returns 0 on success, -1 if t is NULL or realize fails.
+ * Compute a lazy tensor and detach it from the graph so it survives torch_reset_ir.
  * @param t (Tensor*)
- * @return (int)
+ * @return (int) - 0 on success, -1 on error
  */
 CML_API int torch_realize(Tensor* t);
 
@@ -53,12 +50,11 @@ CML_API Tensor* torch_linear(Tensor* input, Tensor* weight, Tensor* bias);
 CML_API Tensor* torch_linear_relu(Tensor* input, Tensor* weight, Tensor* bias);
 
 /**
- * Internal: attempt eager compute; return NULL to signal "use lazy path".
- * `uop` is a UOpType value (UOP_ADD, UOP_MUL, UOP_MATMUL, UOP_RELU, ...).
- * @param uop (int)
+ * Try to compute a binary op eagerly.
+ * @param uop (int) - UOpType value, e.g. UOP_ADD or UOP_MATMUL
  * @param a (Tensor*)
  * @param b (Tensor*)
- * @return (Tensor*)
+ * @return (Tensor*) - NULL when the lazy path must be used
  */
 Tensor* torch_eager_binary(int uop, Tensor* a, Tensor* b);
 Tensor* torch_eager_unary(int uop, Tensor* a);

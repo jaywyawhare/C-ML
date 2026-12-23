@@ -6,8 +6,14 @@
 static const TensorConfig F32 = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
-/** Run sigmoid + BCE on logits, backprop, and return the logit leaf with its realized grad. @param
- * logits float* @param targets float* @param n int @param loss_out float* @return Tensor* */
+/**
+ * Run sigmoid and BCE on logits and backpropagate.
+ * @param logits (float*)
+ * @param targets (float*)
+ * @param n (int)
+ * @param loss_out (float*)
+ * @return (Tensor*) - logit leaf with its realized gradient
+ */
 static Tensor* bce_grad(float* logits, float* targets, int n, float* loss_out) {
     int shape[1] = {n};
     Tensor* x    = tensor_from_data(logits, shape, 1, &F32);

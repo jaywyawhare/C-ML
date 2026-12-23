@@ -26,26 +26,24 @@ bool cml_wmma_available(void);
 int cml_wmma_select_config(int M, int N, int K, WMMAConfig* config);
 
 /**
- * Returns a complete CUDA kernel using nvcuda::wmma intrinsics,
- * compilable with NVRTC. Caller frees.
+ * Source of a CUDA matmul kernel that uses nvcuda::wmma intrinsics, ready for NVRTC.
  * @param config (const WMMAConfig*)
  * @param M (int)
  * @param N (int)
  * @param K (int)
- * @return (char*)
+ * @return (char*) - caller frees
  */
 char* cml_wmma_generate_kernel(const WMMAConfig* config, int M, int N, int K);
 
 /**
- * C = A * B. A is [M,K] fp16, B is [K,N] fp16, C is [M,N] fp32.
- * Falls back to regular matmul if WMMA not available.
- * @param A (const void*)
- * @param B (const void*)
- * @param C (void*)
+ * Matrix multiply C = A @ B on CUDA tensor cores.
+ * @param A (const void*) - [M, K] fp16
+ * @param B (const void*) - [K, N] fp16
+ * @param C (void*) - [M, N] fp32
  * @param M (int)
  * @param N (int)
  * @param K (int)
- * @return (int)
+ * @return (int) - 0 on success, -1 on error or when WMMA is unavailable
  */
 int cml_wmma_matmul(const void* A, const void* B, void* C, int M, int N, int K);
 

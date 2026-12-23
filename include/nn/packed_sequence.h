@@ -7,10 +7,6 @@
 extern "C" {
 #endif
 
-/**
- * Packed variable-length sequence batch (as torch's PackedSequence): time steps
- * concatenated in length-sorted order with per-step active counts.
- */
 typedef struct {
     Tensor* data;
     int* batch_sizes;
@@ -22,8 +18,7 @@ typedef struct {
 } CMLPackedSequence;
 
 /**
- * Pack a padded batch, dropping padding time steps (as torch's
- * pack_padded_sequence).
+ * Pack a padded batch, dropping the padding time steps.
  * @param input (Tensor*) [T,B,F], or [B,T,F] if batch_first
  * @param lengths (const int*) valid length per sequence, size B
  * @param batch_size (int) B

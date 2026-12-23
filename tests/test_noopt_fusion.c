@@ -25,8 +25,7 @@ static Tensor* mk(int r, int c, const float* vals) {
 }
 
 /**
- * add -> relu: the smallest chain the fuser collapses, and the one whose fused
- * kernel was miscompiled.
+ * Run add then relu and print whether fusion is on, how many nodes fused and the values.
  * @return (int)
  */
 static int run_probe(void) {
@@ -100,8 +99,7 @@ static Probe g_on, g_noopt, g_nofuse, g_nosched;
 static int test_fusion_on_by_default(void) { return g_on.enabled == 1 && g_on.fused >= 1; }
 
 /**
- * The point of the fix: NOOPT is documented as disabling optimization passes,
- * and fusion is one.
+ * NOOPT turns fusion off.
  * @return (int)
  */
 static int test_noopt_disables_fusion(void) { return g_noopt.enabled == 0 && g_noopt.fused == 0; }
@@ -115,8 +113,7 @@ static int test_fusion_scheduler_zero_disables_fusion(void) {
 }
 
 /**
- * Fusion is a performance transform; it must not move the numbers. This is the
- * assertion that catches a miscompiled fused kernel.
+ * Fusion does not change the results.
  * @return (int)
  */
 static int test_fusion_does_not_change_results(void) {

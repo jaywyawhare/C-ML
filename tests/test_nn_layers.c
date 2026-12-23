@@ -101,8 +101,7 @@ static int test_batchnorm2d(void) {
 }
 
 /**
- * Running statistics are module state: a graph reset between training steps used to free
- * them, and the next forward read the freed tensors.
+ * BatchNorm2d running statistics survive graph resets between training steps.
  * @return (int)
  */
 static int test_batchnorm2d_trains_across_resets(void) {
@@ -189,8 +188,7 @@ static int test_embedding(void) {
 }
 
 /**
- * Like torch.nn.Embedding, the padding_idx row is returned as stored (here a loaded nonzero row)
- * but receives no gradient.
+ * The padding_idx row of an embedding is returned as stored but receives no gradient.
  * @return (int)
  */
 static int test_embedding_padding_row(void) {

@@ -25,16 +25,15 @@ int cml_ring_allreduce(float* data, size_t count, int world_size, int rank, Dist
                        DistCommOps* ops, void* ctx);
 
 /**
- * Ring reduce-scatter of world_size*chunk float32 values; this rank's reduced slice ends up at
- * data[rank*chunk, (rank+1)*chunk). 0 on success, -1 on error.
- * @param data (float*)
- * @param chunk (size_t)
+ * Ring reduce-scatter: this rank's reduced slice ends up at data[rank*chunk, (rank+1)*chunk).
+ * @param data (float*) - world_size*chunk values, overwritten
+ * @param chunk (size_t) - values per rank
  * @param world_size (int)
  * @param rank (int)
  * @param op (DistReduceOp)
  * @param ops (DistCommOps*)
  * @param ctx (void*)
- * @return (int)
+ * @return (int) - 0 on success, -1 on error
  */
 int cml_ring_reduce_scatter(float* data, size_t chunk, int world_size, int rank, DistReduceOp op,
                             DistCommOps* ops, void* ctx);

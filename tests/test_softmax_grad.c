@@ -1,6 +1,3 @@
-/**
- * Finite-difference gradient check for the fused last-dim softmax.
- */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>

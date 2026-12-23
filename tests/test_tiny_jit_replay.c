@@ -10,10 +10,9 @@ static TensorConfig cfg = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 /**
- * y = (x + x) * x, realized through the normal execute path (which routes to the
- * global TinyJit). Returns 1 iff every element equals its reference.
+ * Realize y = (x + x) * x through the normal path, which uses the global TinyJit.
  * @param base (float)
- * @return (int)
+ * @return (int) - 1 if every element is right
  */
 static int run_once(float base) {
     int sh[1] = {NELT};

@@ -51,11 +51,10 @@ static inline bool cml_dtype_direct(DType d) {
 static inline double cml_load_f64(const void* p, size_t i, DType d);
 
 /**
- * Load element `i` of buffer `p` typed as `d` as an int64, widening any integer
- * width exactly; floats truncate toward zero, other dtypes yield 0.
+ * Load an element as int64: integers exactly, floats truncated toward zero, other dtypes as 0.
  * @param p (const void*)
- * @param i (size_t)
- * @param d (DType)
+ * @param i (size_t) - element index
+ * @param d (DType) - dtype of p
  * @return (int64_t)
  */
 static inline int64_t cml_load_i64(const void* p, size_t i, DType d) {
@@ -87,11 +86,10 @@ static inline int64_t cml_load_i64(const void* p, size_t i, DType d) {
 }
 
 /**
- * Store int64 `v` into element `i` of buffer `p` typed as `d`, truncating to the
- * target width (bool stores truthiness); non-integer dtypes are ignored.
+ * Store an int64 into an integer or bool element, truncating to its width; ignores other dtypes.
  * @param p (void*)
- * @param i (size_t)
- * @param d (DType)
+ * @param i (size_t) - element index
+ * @param d (DType) - dtype of p; bool stores v != 0
  * @param v (int64_t)
  * @return (void)
  */
@@ -130,11 +128,10 @@ static inline void cml_store_i64(void* p, size_t i, DType d, int64_t v) {
 }
 
 /**
- * Load element `i` of buffer `p` typed as `d` as a double, converting from any
- * float representation (complex: the real part); integers use the i64 path.
+ * Load an element as a double.
  * @param p (const void*)
- * @param i (size_t)
- * @param d (DType)
+ * @param i (size_t) - element index
+ * @param d (DType) - dtype of p; complex loads the real part
  * @return (double)
  */
 static inline double cml_load_f64(const void* p, size_t i, DType d) {
@@ -165,12 +162,10 @@ static inline double cml_load_f64(const void* p, size_t i, DType d) {
 }
 
 /**
- * Store double `v` into element `i` of buffer `p` typed as `d`, converting to
- * the target representation (bool stores truthiness; integers truncate; complex gets a zero
- * imaginary part).
+ * Store a double as an element, converting to its dtype; complex gets a zero imaginary part.
  * @param p (void*)
- * @param i (size_t)
- * @param d (DType)
+ * @param i (size_t) - element index
+ * @param d (DType) - dtype of p; bool stores v != 0, integers truncate
  * @param v (double)
  * @return (void)
  */

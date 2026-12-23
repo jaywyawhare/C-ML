@@ -33,8 +33,14 @@ static Sequential* build_model(void) {
     return m;
 }
 
-/** Fraction of `n` samples (features at `X`, class indices at `Y`) classified
- *  correctly, in fixed chunks to bound graph size. CNN reshapes to NCHW. */
+/**
+ * Classification accuracy over n samples, evaluated in fixed-size chunks.
+ * @param model (Sequential*)
+ * @param X (const float*) - features, one row per sample; reshaped to NCHW for a CNN
+ * @param Y (const float*) - class index per sample
+ * @param n (int)
+ * @return (float) - fraction classified correctly
+ */
 static float evaluate(Sequential* model, const float* X, const float* Y, int n) {
     const int chunk  = 500;
     int correct      = 0;

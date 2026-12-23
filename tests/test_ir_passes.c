@@ -49,8 +49,7 @@ static void exec_and_check(const char* name, Tensor* y, const float* want, size_
 }
 
 /**
- * Each composite op must survive cml_ir_decompose and produce the same value
- * as its primitive expansion.
+ * Each composite op survives cml_ir_decompose with the value of its primitive expansion.
  * @return (int)
  */
 static int test_decompose_composites(void) {
@@ -84,8 +83,7 @@ static int test_decompose_composites(void) {
     return ok;
 }
 /**
- * DCE must keep nodes feeding the tail AND nodes whose outputs escaped the
- * graph (external refs), and drop truly dead ones.
+ * Dead-code elimination keeps nodes the tail or outside references need and drops the rest.
  * @return (int)
  */
 static int test_dce_roots(void) {
@@ -130,8 +128,7 @@ static int test_dce_roots(void) {
 }
 
 /**
- * DCE removes a whole dead chain, not only its last node, while the live cone survives and still
- * computes its value.
+ * Dead-code elimination removes a whole dead chain and the live nodes still compute their value.
  * @return (int)
  */
 static int test_dce_removes_dead_chain(void) {
@@ -159,8 +156,7 @@ static int test_dce_removes_dead_chain(void) {
 }
 
 /**
- * CSE via intern: identical subgraphs built twice should reuse one node and
- * both consumers read the same values.
+ * Identical subgraphs built twice share one node and both consumers read the same values.
  * @return (int)
  */
 static int test_cse_interning(void) {
@@ -190,8 +186,7 @@ static int test_cse_interning(void) {
 }
 
 /**
- * Pattern matcher API: builders accept valid trees and free cleanly; matching
- * machinery survives malformed input.
+ * Pattern builders accept valid trees and free cleanly, and matching survives malformed input.
  * @return (int)
  */
 static int test_pattern_matcher_contract(void) {
@@ -221,8 +216,7 @@ static int test_pattern_matcher_contract(void) {
 }
 
 /**
- * Optimize pipeline on an already-primitive graph is idempotent and keeps
- * values intact.
+ * Optimizing a graph of primitives again changes nothing and keeps its values.
  * @return (int)
  */
 static int test_optimize_idempotent(void) {
@@ -255,8 +249,7 @@ static int test_optimize_idempotent(void) {
 }
 
 /**
- * cml_ir_optimize applies the executor's own preparation: the elementwise chain becomes one fused
- * node, the graph export shows it, and executing the optimized graph gives the same values.
+ * cml_ir_optimize fuses an elementwise chain as the executor does and keeps its values.
  * @return (int)
  */
 static int test_optimize_is_execution_pipeline(void) {
@@ -286,8 +279,7 @@ static int test_optimize_is_execution_pipeline(void) {
 }
 
 /**
- * The viz kernel report is captured from the real execution: before preparation it lists the
- * separate ops, after it the fused kernel that actually ran.
+ * The viz kernel report lists the separate ops before preparation and the fused kernel after it.
  * @return (int)
  */
 static int test_viz_kernels_show_execution(void) {
@@ -310,8 +302,7 @@ static int test_viz_kernels_show_execution(void) {
 }
 
 /**
- * Fusion and lowering destroy nodes, so every producer edge left in the graph after a fused
- * execution, and on nodes built afterwards, must point at a node still in the graph.
+ * After fusion and lowering every producer edge still points at a node in the graph.
  * @return (int)
  */
 static int test_edges_stay_in_graph_after_fusion(void) {
@@ -344,8 +335,7 @@ static int test_edges_stay_in_graph_after_fusion(void) {
 }
 
 /**
- * The graph JSON export visits each node once; it used to walk every root-to-leaf path, which
- * doubles with each residual block.
+ * The graph JSON export visits each node of a residual chain once.
  * @return (int)
  */
 static int test_export_json_residual_chain(void) {

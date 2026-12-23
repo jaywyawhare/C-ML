@@ -21,8 +21,12 @@ static float grad_at(Tensor* g, size_t i) {
     return tensor_get_float(g, i);
 }
 
-/** Check sum(A@B) gradients for shapes where A or B is shared across the batch. @param ab int A
- * batch (0 = 2-D) @param bb int B batch (0 = 2-D) @return void */
+/**
+ * Check the gradients of sum(A @ B) when A or B is shared across the batch.
+ * @param ab (int) - batch size of A, 0 for 2-D
+ * @param bb (int) - batch size of B, 0 for 2-D
+ * @return (void)
+ */
 static void check_case(int ab, int bb) {
     enum { M = 3, K = 4, N = 5 };
     int batch = ab > bb ? ab : bb;

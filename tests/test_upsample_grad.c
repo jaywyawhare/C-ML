@@ -50,13 +50,12 @@ static float loss_at(const float* xd, const int* shape, int ndim, const int* out
 }
 
 /**
- * Backward of sum(interpolate(x) * g) on a grad-tracking input matches central differences
- * (the resize is linear in x, so the difference quotient is exact up to rounding).
+ * The gradient of sum(interpolate(x) * g) matches central differences.
  * @param shape (const int*)
  * @param ndim (int)
  * @param out (const int*)
  * @param mode (UpsampleMode)
- * @param ac (bool)
+ * @param ac (bool) - align_corners
  * @return (int)
  */
 static int grad_case(const int* shape, int ndim, const int* out, UpsampleMode mode, bool ac) {
@@ -113,7 +112,7 @@ static int grad_case(const int* shape, int ndim, const int* out, UpsampleMode mo
     return ok;
 }
 
-/** @brief Bilinear 4D (half-pixel and align_corners) gradients reach the input. */
+/** Bilinear 4D (half-pixel and align_corners) gradients reach the input. */
 static int test_bilinear_grad(void) {
     int shape[4] = {1, 2, 3, 4}, a[2] = {5, 7}, b[2] = {2, 9};
     return grad_case(shape, 4, a, UPSAMPLE_BILINEAR, false) &&
@@ -121,28 +120,28 @@ static int test_bilinear_grad(void) {
            grad_case(shape, 4, b, UPSAMPLE_BILINEAR, false);
 }
 
-/** @brief Bicubic 4D gradients (clamped border taps accumulate). */
+/** Bicubic 4D gradients (clamped border taps accumulate). */
 static int test_bicubic_grad(void) {
     int shape[4] = {1, 1, 3, 4}, out[2] = {5, 6};
     return grad_case(shape, 4, out, UPSAMPLE_BICUBIC, false) &&
            grad_case(shape, 4, out, UPSAMPLE_BICUBIC, true);
 }
 
-/** @brief Nearest 4D at integer (expand) and non-integer (gather) factors. */
+/** Nearest 4D at integer (expand) and non-integer (gather) factors. */
 static int test_nearest_grad(void) {
     int shape[4] = {2, 1, 3, 4}, up[2] = {6, 8}, odd[2] = {5, 6};
     return grad_case(shape, 4, up, UPSAMPLE_NEAREST, false) &&
            grad_case(shape, 4, odd, UPSAMPLE_NEAREST, false);
 }
 
-/** @brief Nearest 5D (U-Net 3D decoder) at integer and non-integer factors. */
+/** Nearest 5D (U-Net 3D decoder) at integer and non-integer factors. */
 static int test_nearest_5d_grad(void) {
     int shape[5] = {1, 2, 2, 2, 3}, up[3] = {4, 4, 6}, odd[3] = {3, 5, 4};
     return grad_case(shape, 5, up, UPSAMPLE_NEAREST, false) &&
            grad_case(shape, 5, odd, UPSAMPLE_NEAREST, false);
 }
 
-/** @brief Hand values: [0, 1] -> 4 bilinear half-pixel samples and 2x nearest via nn_upsample. */
+/** Hand values: [0, 1] -> 4 bilinear half-pixel samples and 2x nearest via nn_upsample. */
 static int test_upsample_values(void) {
     float v[2]        = {0.0f, 1.0f};
     int shape[4]      = {1, 1, 1, 2};
@@ -165,7 +164,7 @@ static int test_upsample_values(void) {
     return ok;
 }
 
-/** @brief Runs the upsample gradient tests. */
+/** Runs the upsample gradient tests. */
 int main(void) {
     cml_init();
     printf("Upsample gradient tests\n");

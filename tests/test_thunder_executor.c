@@ -19,12 +19,11 @@ static Tensor* make_1d(const float* d, int n) {
 }
 
 /**
- * Run one op through the executor and return its output tensor (owned by the
- * caller). `nin` inputs, one unbound output slot.
+ * Run one op through the executor.
  * @param name (const char*)
  * @param in (Tensor**)
- * @param nin (int)
- * @return (Tensor*)
+ * @param nin (int) - number of inputs
+ * @return (Tensor*) - output owned by the caller
  */
 static Tensor* run_op(const char* name, Tensor** in, int nin) {
     CMLThunderExecutor* exec = cml_thunder_create("cml_cpu");

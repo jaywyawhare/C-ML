@@ -19,7 +19,6 @@ typedef struct Timer {
 
 #define CML_PROF_MAX_DEPTH 64
 
-/** Aggregated timing and memory for every scope sharing a name. */
 typedef struct ProfileStat {
     char* name;
     long count;
@@ -31,7 +30,6 @@ typedef struct ProfileStat {
     long long net_bytes;
 } ProfileStat;
 
-/** One open scope on the profiler's call stack (see profiler_scope_begin). */
 typedef struct ProfScope {
     int stat;
     double start_ms;
@@ -62,9 +60,8 @@ double profiler_timer_elapsed(Timer* timer);
 void profiler_timer_reset(Timer* timer);
 
 /**
- * Monotonic clock reading in milliseconds (CLOCK_MONOTONIC); 0.0 if the clock
- * read fails. Shared wall-clock source for timing across subsystems.
- * @return (double)
+ * Monotonic clock reading.
+ * @return (double) - milliseconds, 0.0 if the clock read fails
  */
 double cml_monotonic_ms(void);
 
@@ -119,7 +116,6 @@ Profiler* cml_profiler_default(void);
  */
 void cml_profiler_report(void);
 
-/** Scope the default profiler around a block: CML_PROFILE_BEGIN("x"); ...; CML_PROFILE_END(); */
 #define CML_PROFILE_BEGIN(name) profiler_scope_begin(cml_profiler_default(), (name))
 #define CML_PROFILE_END() profiler_scope_end(cml_profiler_default())
 

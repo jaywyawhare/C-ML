@@ -1,7 +1,3 @@
-/**
- * PTX module cache and the CUDA IR execution path without a GPU: a stub driver records every
- * driver call and runs launched kernels in the PTX interpreter.
- */
 #include "cml.h"
 #include "ops/ir/ir.h"
 #include "ops/ir/context.h"
@@ -62,8 +58,7 @@ static void stub_release(void* ctx, void* kernel) {
 }
 
 /**
- * Cache layer alone: hits for identical keys, separate compiles for every key difference,
- * LRU eviction at the cap and full release on clear.
+ * The module cache hits on equal keys, evicts the least recently used and frees all on clear.
  * @return (void)
  */
 static void test_cache_layer(void) {
@@ -183,9 +178,8 @@ static CUresult s_unload(CUmodule m) {
 }
 
 /**
- * Stub cuModuleGetFunction: succeeds only when the module defines that entry; the function
- * handle is the module text.
- * @param f (CUfunction*)
+ * Stub cuModuleGetFunction that succeeds only when the module defines the entry.
+ * @param f (CUfunction*) - receives the module text
  * @param m (CUmodule)
  * @param name (const char*)
  * @return (CUresult)
@@ -200,8 +194,7 @@ static CUresult s_getfn(CUfunction* f, CUmodule m, const char* name) {
 }
 
 /**
- * Stub cuLaunchKernel: binds the kernel parameters at launch time (as the driver copies them)
- * and runs the grid in the PTX interpreter on the stub device buffers.
+ * Stub cuLaunchKernel that runs the grid in the PTX interpreter on the stub device buffers.
  * @return (CUresult)
  */
 static CUresult s_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
@@ -384,11 +377,10 @@ static bool same_values(Tensor* t, const float* want, int n) {
 #define EN 37
 
 /**
- * Build and run out = neg(neg(a + b) + b) through the CUDA PTX path; true when the GPU path
- * produced the right values.
+ * Run neg(neg(a + b) + b) through the CUDA PTX path.
  * @param cg (CMLPTXCodegen*)
  * @param scale (float)
- * @return (bool)
+ * @return (bool) - true when the GPU path produced the right values
  */
 static bool run_chain(CMLPTXCodegen* cg, float scale) {
     cml_reset_ir_context();
@@ -410,8 +402,7 @@ static bool run_chain(CMLPTXCodegen* cg, float scale) {
 }
 
 /**
- * The CUDA IR path compiles each distinct op once across nodes and runs, under canonical entry
- * names, and unloads every module at backend teardown.
+ * The CUDA path compiles each distinct op once and unloads every module at teardown.
  * @return (void)
  */
 static void test_cuda_path_compiles_once(void) {
@@ -452,8 +443,7 @@ static void test_cuda_path_compiles_once(void) {
 }
 
 /**
- * A multi-pass whole-tensor sum: every pass is launched on the backend stream with no sync or
- * host read between passes, then one sync precedes the single device-to-host copy.
+ * A multi-pass sum launches every pass without a sync, then syncs once before the copy to host.
  * @return (void)
  */
 static void test_reduction_call_order(void) {

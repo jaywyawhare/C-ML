@@ -111,11 +111,10 @@ static Module* build(const char* model) {
 }
 
 /**
- * Copy every model parameter from @p path by exact name; fails on a missing, misshapen or unused
- * key.
+ * Copy every model parameter from a file by exact name.
  * @param m (Module*)
  * @param path (const char*)
- * @return (int)
+ * @return (int) - fails on a missing, misshapen or unused key
  */
 static int load_strict(Module* m, const char* path) {
     SafeTensorsContext* ctx = safetensors_open_read(path);
@@ -232,11 +231,9 @@ static int run(const char* model, Module* m, SafeTensorsContext* in, SafeTensors
 }
 
 /**
- * parity_lang <model> <dir> [names]: build the zoo model from dir/config.txt, then either list
- * its parameter names and shapes or load dir/weights.safetensors, run dir/inputs.safetensors and
- * write dir/cml_out.safetensors.
+ * List a zoo model's parameters, or run it on saved inputs and write dir/cml_out.safetensors.
  * @param argc (int)
- * @param argv (char**)
+ * @param argv (char**) - parity_lang <model> <dir> [names]
  * @return (int)
  */
 int main(int argc, char** argv) {

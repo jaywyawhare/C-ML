@@ -30,8 +30,7 @@ Tensor* cml_uop_finish_source_node(CMLGraph_t ir, const int* shape, int ndim, DT
 Tensor* uop_dilate_axis(Tensor* x, int dim, int dilation);
 
 /**
- * Differentiable max or average pooling over the trailing nspatial axes of a float tensor, with
- * padding, dilation and ceil mode; averages count only the samples torch counts.
+ * Differentiable max or average pooling over the trailing nspatial axes of a float tensor.
  * @param x (Tensor*)
  * @param nspatial (int)
  * @param kernel (const int*)
@@ -39,8 +38,8 @@ Tensor* uop_dilate_axis(Tensor* x, int dim, int dilation);
  * @param padding (const int*)
  * @param dilation (const int*) NULL for no dilation
  * @param ceil_mode (bool)
- * @param include_pad (bool)
- * @param is_max (bool)
+ * @param include_pad (bool) - count padding samples in averages
+ * @param is_max (bool) - true for max, false for average
  * @return (Tensor*)
  */
 Tensor* uop_pool_nd(Tensor* x, int nspatial, const int* kernel, const int* stride,
@@ -48,12 +47,11 @@ Tensor* uop_pool_nd(Tensor* x, int nspatial, const int* kernel, const int* strid
                     bool is_max);
 
 /**
- * Differentiable adaptive max or average pooling over the trailing nspatial axes: output cell o
- * covers input samples [floor(o*L/out), ceil((o+1)*L/out)).
+ * Adaptive max or average pooling over the trailing nspatial axes to a given size, differentiable.
  * @param x (Tensor*)
  * @param nspatial (int)
- * @param out_size (const int*)
- * @param is_max (bool)
+ * @param out_size (const int*) - [nspatial]
+ * @param is_max (bool) - true for max, false for average
  * @return (Tensor*)
  */
 Tensor* uop_adaptive_pool_nd(Tensor* x, int nspatial, const int* out_size, bool is_max);

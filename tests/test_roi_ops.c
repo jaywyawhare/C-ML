@@ -136,8 +136,7 @@ static int test_anchor_grid_torchvision(void) {
 }
 
 /**
- * MultiScaleRoIAlign level mapping on constant planes (level l holds l + 1, image 128):
- * a 16 px box maps below k_min to P2 (scale 1/4), a 120 px box to level 3 (scale 1/8).
+ * MultiScaleRoIAlign maps small boxes to P2 and a 120 px box to level 3.
  * @return (int)
  */
 static int test_multiscale_roi_align_levels(void) {
@@ -190,10 +189,7 @@ static double dot(const float* a, const float* b, size_t n) {
 }
 
 /**
- * Adjoint check of the RoIAlign backward: RoIAlign is linear in its features, so the gradient of
- * sum(g * roi_align(x)) must satisfy <grad, v> = <g, roi_align(v)> for any v; also checks one
- * central finite difference per case. Boxes cover the border clamp, samples outside the map,
- * both batch images, the adaptive grid and aligned / legacy rounding.
+ * The RoIAlign backward is the adjoint of its forward and matches a finite difference.
  * @return (int)
  */
 static int test_roi_align_backward_adjoint(void) {
@@ -269,9 +265,7 @@ static int test_roi_align_backward_adjoint(void) {
 }
 
 /**
- * MultiScaleRoIAlign backward reaches every level through the lazy level concatenation, with the
- * per-image batch index: adjoint check over both levels (leaf features with requires_grad; the
- * 115 px box maps to the coarser level).
+ * The MultiScaleRoIAlign backward reaches every level and respects the batch index.
  * @return (int)
  */
 static int test_multiscale_roi_align_backward(void) {

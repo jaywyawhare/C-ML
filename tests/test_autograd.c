@@ -206,8 +206,7 @@ static int test_loss_backward(void) {
 }
 
 /**
- * backward(y, g) on a non-scalar y propagates g, not ones: the graph engine used to seed
- * every backward with ones and ignore the gradient argument.
+ * backward(y, g) on a non-scalar y propagates g, not ones.
  * @return (int)
  */
 static int test_backward_explicit_gradient(void) {

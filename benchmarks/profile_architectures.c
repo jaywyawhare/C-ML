@@ -1,6 +1,3 @@
-/**
- * Forward-pass timing distributions for RNN/LSTM/GRU, attention and LayerNorm.
- */
 #include "profile_common.h"
 
 #include "nn/layers/rnn.h"

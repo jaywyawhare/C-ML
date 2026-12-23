@@ -420,8 +420,7 @@ static int test_t5_configs(void) {
 }
 
 /**
- * The T5 bucket function matches values of HF T5Attention._relative_position_bucket
- * (32 buckets, max_distance 128) for both directions.
+ * The T5 bucket function matches Hugging Face values in both directions.
  * @return (int)
  */
 static int test_t5_relative_bucket(void) {
@@ -444,8 +443,7 @@ static int test_t5_relative_bucket(void) {
 }
 
 /**
- * Small T5: no linear/norm biases, one relative_attention_bias table per stack, encoder and
- * decoder shapes, determinism, and causal decoding (later targets never change earlier logits).
+ * A small T5 has the right parameters and shapes, is deterministic and decodes causally.
  * @return (int)
  */
 static int test_t5_forward(void) {
@@ -649,8 +647,7 @@ static int test_rnnt_forward(void) {
 }
 
 /**
- * Small Whisper: encoder features [B, T/2, d], logits [B, L, vocab], determinism, causal decoder
- * (a later token never changes earlier logits) and audio reaching the logits via cross-attention.
+ * A small Whisper has the right shapes, is deterministic and causal, and its logits use the audio.
  * @return (int)
  */
 static int test_whisper_forward(void) {
@@ -709,9 +706,7 @@ static int test_whisper_forward(void) {
 }
 
 /**
- * Small SD UNet: noise prediction keeps the latent shape, is deterministic, and depends on both
- * the timestep (time embedding wired) and the text context (cross-attention wired); a 2-step
- * DDIM loop runs through it.
+ * A small SD UNet keeps the latent shape, uses timestep and context, and runs a 2-step DDIM loop.
  * @return (int)
  */
 static int test_sd_unet_forward(void) {
@@ -773,8 +768,7 @@ static int test_sd_unet_forward(void) {
 }
 
 /**
- * Small SD VAE: encode gives [B, z, H/2, W/2] mean and clamped logvar, decode maps a latent back
- * to [B, 3, H, W], and the module forward reconstructs deterministically.
+ * A small SD VAE encodes and decodes with the right shapes and reconstructs deterministically.
  * @return (int)
  */
 static int test_sd_vae_forward(void) {

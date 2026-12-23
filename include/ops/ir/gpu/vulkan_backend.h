@@ -198,11 +198,10 @@ int cml_vulkan_execute_graph(CMLVulkanBackend* backend, CMLGraph_t ir);
 int cml_vulkan_synchronize(CMLVulkanBackend* backend);
 
 /**
- * Execute one IR node on the GPU (float32 elementwise + 2D matmul).
- * Returns 0 on success, -1 for unsupported op/dtype (caller falls back to CPU).
+ * Execute one float32 elementwise or 2-D matmul node on the GPU.
  * @param backend (CMLVulkanBackend*)
  * @param node (struct IRNode*)
- * @return (int)
+ * @return (int) - 0 on success, -1 for an unsupported op or dtype
  */
 int cml_vulkan_execute_node(CMLVulkanBackend* backend, struct IRNode* node);
 

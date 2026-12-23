@@ -1,6 +1,3 @@
-/**
- * Finite-difference gradient check for the fused LSTM cell.
- */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>

@@ -96,22 +96,20 @@ void cml_rewrite_registry_free(CMLRewriteRegistry* reg);
 int cml_rewrite_register(CMLRewriteRegistry* reg, CMLPatternNode* pattern, CMLEmitFn emit,
                          int priority, const char* name);
 /**
- * Emit @p rule's replacement for a match and splice it in place of the matched root (shared by
- * both matchers). Returns true if the graph changed.
+ * Replace a matched root with the output of a rule.
  * @param ir (CMLGraph_t)
  * @param rule (const CMLRewriteRule*)
  * @param match (const CMLMatchResult*)
- * @return (bool)
+ * @return (bool) - true if the graph changed
  */
 bool cml_rewrite_fire(CMLGraph_t ir, const CMLRewriteRule* rule, const CMLMatchResult* match);
 
 /**
- * Apply all rewrite rules until convergence.
- * Returns number of rewrites applied, or -1 on error.
+ * Apply all rewrite rules until nothing changes.
  * @param reg (CMLRewriteRegistry*)
  * @param ir (CMLGraph_t)
- * @param max_iterations (int)
- * @return (int)
+ * @param max_iterations (int) - <= 0 for the default; unused when the rules compile to an automaton
+ * @return (int) - number of rewrites, -1 on error
  */
 int cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iterations);
 

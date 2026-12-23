@@ -62,13 +62,12 @@ CML_API Tensor* torch_arange(float start, float end, float step, const TorchTens
 CML_API Tensor* torch_linspace(float start, float end, int steps, const TorchTensorOptions* opts);
 
 /**
- * Wrap caller-owned storage (not copied). `data` must be non-NULL; returns NULL on
- * invalid arguments. The tensor does not take ownership of `data`.
- * @param data (void*)
+ * Wrap existing memory in a tensor without copying it.
+ * @param data (void*) - not NULL; stays owned by the caller and must outlive the tensor
  * @param shape (int*)
  * @param ndim (int)
  * @param opts (const TorchTensorOptions*)
- * @return (Tensor*)
+ * @return (Tensor*) - NULL on bad arguments
  */
 CML_API Tensor* torch_from_blob(void* data, int* shape, int ndim, const TorchTensorOptions* opts);
 
@@ -124,10 +123,9 @@ CML_API bool torch_tensor_is_materialized(const Tensor* t);
 CML_API bool torch_tensor_has_lazy_ir(const Tensor* t);
 
 /**
- * Scalar accessors: require numel()==1 and DTYPE_FLOAT32. Returns 0.0f / no-op on
- * invalid tensors; check torch_has_error() after failures.
+ * Value of a one-element float32 tensor.
  * @param t (Tensor*)
- * @return (float)
+ * @return (float) - 0.0f on an invalid tensor; check torch_has_error
  */
 CML_API float torch_tensor_item_float(Tensor* t);
 CML_API void torch_tensor_set_item_float(Tensor* t, float value);

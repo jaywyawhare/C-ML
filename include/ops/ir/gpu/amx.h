@@ -23,7 +23,7 @@ typedef struct CMLAmxInsn {
 } CMLAmxInsn;
 
 /**
- * @brief Emit the naive tiled-matmul AMX stream that spills Z every K step.
+ * Emit the naive tiled-matmul AMX stream that spills Z every K step.
  * @param out CMLAmxInsn*
  * @param cap int
  * @param k_tiles int
@@ -33,7 +33,7 @@ typedef struct CMLAmxInsn {
 int cml_amx_emit_matmul_naive(CMLAmxInsn* out, int cap, int k_tiles, int z_tile);
 
 /**
- * @brief Elide redundant Z store/load pairs in place; returns the new length.
+ * Elide redundant Z store/load pairs in place; returns the new length.
  * @param seq CMLAmxInsn*
  * @param n int
  * @return int
@@ -41,7 +41,7 @@ int cml_amx_emit_matmul_naive(CMLAmxInsn* out, int cap, int k_tiles, int z_tile)
 int cml_amx_elide_z_spills(CMLAmxInsn* seq, int n);
 
 /**
- * @brief Count instructions of a given op in a sequence.
+ * Count instructions of a given op in a sequence.
  * @param seq const CMLAmxInsn*
  * @param n int
  * @param op CMLAmxOp

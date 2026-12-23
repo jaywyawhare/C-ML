@@ -8,8 +8,7 @@ extern "C" {
 #endif
 
 /**
- * Reparameterized Normal sample: loc + scale * eps, eps ~ N(0,1). Differentiable
- * in loc and scale (the noise is detached).
+ * Reparameterized normal sample loc + scale * eps, differentiable in loc and scale.
  * @param loc (Tensor*) mean
  * @param scale (Tensor*) standard deviation, same shape as loc
  * @return (Tensor*) sample with loc's shape, or NULL
@@ -544,7 +543,6 @@ Tensor* cml_mvn_log_prob(Tensor* loc, Tensor* covariance, Tensor* value);
  */
 Tensor* cml_mvn_entropy(Tensor* covariance);
 
-/** Distribution family tag for the KL dispatcher. */
 typedef enum {
     CML_DIST_NORMAL,
     CML_DIST_BERNOULLI,
@@ -556,7 +554,6 @@ typedef enum {
     CML_DIST_DIRICHLET
 } CMLDistType;
 
-/** A family tag plus up to two parameter tensors. */
 typedef struct {
     CMLDistType type;
     Tensor* p1;

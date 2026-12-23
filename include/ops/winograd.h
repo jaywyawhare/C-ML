@@ -36,14 +36,13 @@ bool winograd_beneficial(int in_channels, int out_channels, int height, int widt
 WinogradConfig winograd_select_variant(int height, int width);
 
 /**
- * Transform weight tensor to Winograd domain.
- * weight: [out_channels, in_channels, 3, 3]
- * @param weight (const float*)
+ * Transform convolution weights to the Winograd domain.
+ * @param weight (const float*) - [out_channels, in_channels, 3, 3]
  * @param out_channels (int)
  * @param in_channels (int)
  * @param config (const WinogradConfig*)
- * @param transformed (float*)
- * @return (int)
+ * @param transformed (float*) - receives the result
+ * @return (int) - 0 on success, -1 on bad arguments
  */
 int winograd_transform_weight(const float* weight, int out_channels, int in_channels,
                               const WinogradConfig* config, float* transformed);

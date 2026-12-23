@@ -22,7 +22,7 @@ static TensorConfig cfg = {
 typedef Tensor* (*BuildFn)(Tensor* x, float k);
 
 /**
- * @brief x + fill(k).
+ * x + fill(k).
  * @param x (Tensor*)
  * @param k (float)
  * @return (Tensor*)
@@ -34,7 +34,7 @@ static Tensor* build_fill(Tensor* x, float k) {
 }
 
 /**
- * @brief clamp(x, -k, k) * x.
+ * clamp(x, -k, k) * x.
  * @param x (Tensor*)
  * @param k (float)
  * @return (Tensor*)
@@ -45,7 +45,7 @@ static Tensor* build_clamp(Tensor* x, float k) {
 }
 
 /**
- * @brief sum over a row of x viewed as [2, 4] times fill([4, 2], k), as a matmul.
+ * sum over a row of x viewed as [2, 4] times fill([4, 2], k), as a matmul.
  * @param x (Tensor*)
  * @param k (float)
  * @return (Tensor*)
@@ -62,7 +62,7 @@ static Tensor* build_fill_matmul(Tensor* x, float k) {
 }
 
 /**
- * @brief Reference value of element @p i of the graph built by @p fn with constant @p k.
+ * Reference value of element @p i of the graph built by @p fn with constant @p k.
  * @param fn (BuildFn)
  * @param i (int)
  * @param k (float)
@@ -83,7 +83,7 @@ static float reference(BuildFn fn, int i, float k) {
 }
 
 /**
- * @brief Fresh leaf with values i - 3.
+ * Fresh leaf with values i - 3.
  * @return (Tensor*)
  */
 static Tensor* make_x(void) {
@@ -95,8 +95,7 @@ static Tensor* make_x(void) {
 }
 
 /**
- * @brief Build @p fn with constant @p k, realize it through the TinyJit executor path, and check
- * every element.
+ * Build fn with constant k, realize it through the TinyJit path and check every element.
  * @param fn (BuildFn)
  * @param k (float)
  * @return (int)
@@ -122,8 +121,7 @@ static int run_and_check(BuildFn fn, float k) {
 }
 
 /**
- * @brief A verified replay of one graph must not be reused for a graph that differs only in @p fn's
- * constant.
+ * A TinyJit replay is not reused for a graph that differs only in fn's constant.
  * @param fn (BuildFn)
  * @return (int)
  */
@@ -133,25 +131,25 @@ static int jit_distinguishes(BuildFn fn) {
 }
 
 /**
- * @brief TinyJit must recompute FILL constants for graphs differing only in the fill value.
+ * TinyJit must recompute FILL constants for graphs differing only in the fill value.
  * @return (int)
  */
 static int test_tinyjit_fill_value(void) { return jit_distinguishes(build_fill); }
 
 /**
- * @brief TinyJit must recompute graphs differing only in clamp bounds.
+ * TinyJit must recompute graphs differing only in clamp bounds.
  * @return (int)
  */
 static int test_tinyjit_clamp_bounds(void) { return jit_distinguishes(build_clamp); }
 
 /**
- * @brief TinyJit must recompute an unfused FILL feeding a matmul when only the fill value changes.
+ * TinyJit must recompute an unfused FILL feeding a matmul when only the fill value changes.
  * @return (int)
  */
 static int test_tinyjit_fill_matmul(void) { return jit_distinguishes(build_fill_matmul); }
 
 /**
- * @brief Kernel-cache key of @p fn built with @p k, optionally after the CPU prepare pipeline.
+ * Kernel-cache key of @p fn built with @p k, optionally after the CPU prepare pipeline.
  * @param fn (BuildFn)
  * @param k (float)
  * @param prepared (bool)
@@ -173,8 +171,7 @@ static uint64_t hash_of(BuildFn fn, float k, bool prepared) {
 }
 
 /**
- * @brief The kernel-cache key must separate graphs that differ only in an op's constant, before and
- * after fusion folds it into a fused kernel, and match for identical rebuilds.
+ * The kernel cache key separates graphs that differ only in a constant and matches rebuilds.
  * @return (int)
  */
 static int test_hash_covers_params(void) {
@@ -194,8 +191,7 @@ static int test_hash_covers_params(void) {
 }
 
 /**
- * @brief Rebuild and realize the same small fused graph many times; results must stay exact, and
- * the time per iteration is printed so kernel reuse can be measured.
+ * Rebuilding and realizing one small fused graph many times stays exact; prints time per iteration.
  * @return (int)
  */
 static int test_repeated_fused_graph(void) {

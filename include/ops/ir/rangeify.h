@@ -19,29 +19,27 @@ typedef enum {
 } RangeSummandKind;
 
 /**
- * Closed-form sum of a simple summand over [start, end); returns 1 and writes *out when
- * collapsible.
+ * Sum of a simple summand over [start, end) in closed form.
  * @param start int64_t
  * @param end int64_t
  * @param kind RangeSummandKind
- * @param arg int64_t - constant value (CONST), or gate lo (GATE)
- * @param arg2 int64_t - gate hi (GATE), ignored otherwise
+ * @param arg int64_t - constant value (CONST) or gate low bound (GATE)
+ * @param arg2 int64_t - gate high bound (GATE), else ignored
  * @param out int64_t*
- * @return int
+ * @return int - 1 when a closed form exists and out is written
  */
 int cml_range_sum_collapse(int64_t start, int64_t end, RangeSummandKind kind, int64_t arg,
                            int64_t arg2, int64_t* out);
 
 struct Tensor;
 /**
- * Compact index map (ops/ir/index_map.h) of the base offsets a movement chain reads for each flat
- * index of out_shape; O(ndim) words, caller frees with cml_free, NULL when not expressible.
+ * Index map of the base offsets a chain of movement ops reads for each element of out_shape.
  * @param chain struct IRNode**
- * @param nc int
+ * @param nc int - number of nodes in chain
  * @param base struct Tensor*
  * @param out_shape const int*
  * @param out_ndim int
- * @return int64_t*
+ * @return int64_t* - free with cml_free, NULL when not expressible
  */
 int64_t* cml_rangeify_chain_map(struct IRNode** chain, int nc, struct Tensor* base,
                                 const int* out_shape, int out_ndim);

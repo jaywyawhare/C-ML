@@ -116,7 +116,7 @@ static int test_reduce_collapse(void) {
 }
 
 /**
- * @brief Base offsets the cml_rangeify_chain_map of the movement chain ending at y over x yields.
+ * Base offsets the cml_rangeify_chain_map of the movement chain ending at y over x yields.
  * @param y Tensor*
  * @param x Tensor*
  * @param off int64_t*
@@ -146,8 +146,7 @@ static int chain_offsets_of(Tensor* y, Tensor* x, int64_t* off) {
 }
 
 /**
- * @brief Chain offsets through a reshape of a transposed (non-contiguous) view, then flip and
- * narrow.
+ * Chain offsets through a reshape of a transposed view, then a flip and narrow, are correct.
  * @return int
  */
 static int test_chain_offsets_reshape_noncontig(void) {
@@ -175,7 +174,7 @@ static int test_chain_offsets_reshape_noncontig(void) {
 }
 
 /**
- * @brief Chain offsets through permute, flip and narrow composed into one strided view.
+ * Chain offsets through permute, flip and narrow composed into one strided view.
  * @return int
  */
 static int test_chain_offsets_strided(void) {

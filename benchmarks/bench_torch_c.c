@@ -1,6 +1,3 @@
-/**
- * torch_c benchmarks (GEMM, fused linear, MLP, conv2d) emitting JSON; BACKEND selects the GPU path.
- */
 #include "bench_timing.h"
 
 #include "torch/torch_c.h"

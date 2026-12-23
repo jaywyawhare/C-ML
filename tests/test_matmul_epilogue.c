@@ -21,11 +21,9 @@ static void fill_pattern(Tensor* t, int seed) {
 }
 
 /**
- * Build relu(A@B + bias) with bias on either side; check it fused into one matmul, matches an
- * unfused matmul plus host bias+relu bit for bit, and a later plain A@B is not served the fused
- * node.
- * @param bias_first (bool)
- * @param fused (int*)
+ * relu(A @ B + bias) fuses into one matmul and matches the unfused result bit for bit.
+ * @param bias_first (bool) - put the bias on the left of the add
+ * @param fused (int*) - receives whether it fused
  * @return (int)
  */
 static int epilogue_case(bool bias_first, int* fused) {
@@ -118,10 +116,9 @@ static int bcast_case(int op) {
 }
 
 /**
- * Fold a 2-D transpose into a matmul (optionally with a bias+relu epilogue) and check it against a
- * host reference, with the PERMUTE node gone from the graph.
- * @param trans_a (bool)
- * @param epilogue (bool)
+ * Folding a 2-D transpose into a matmul removes the PERMUTE node and matches a host reference.
+ * @param trans_a (bool) - transpose A instead of B
+ * @param epilogue (bool) - add a bias and relu
  * @return (int)
  */
 static int transpose_case(bool trans_a, bool epilogue) {

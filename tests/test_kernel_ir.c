@@ -1,7 +1,3 @@
-/**
- * Runs each kernel IR program in the reference interpreter, as PTX in the PTX interpreter, and on
- * the Metal GPU when there is one, and requires the same answers from all of them.
- */
 #include "kir_interp.h"
 #include "ptx_interp.h"
 #include "test_harness.h"
@@ -174,7 +170,6 @@ static void check_binary_ops(void) {
         uint32_t n = 0;
         for (int i = 0; i < N; i++) {
             float x = vals[i / V], y = vals[i % V];
-            /* PTX gives NaN here, where C gives 1 for pow(-1, +-inf) and inf or 0 for -inf. */
             if (ops[o].op == UOP_POW &&
                 ((x == -1.0f && isinf(y)) || (x == -INFINITY && y != truncf(y))))
                 continue;
@@ -338,31 +333,31 @@ static int test_verifier_rejects(void) {
     cml_kir_build_matmul(&good);
     bool ok = cml_kir_verify(&good) == NULL;
 
-    k                                        = good; /* a value used before it exists */
-    k.insts[find_op(&k, CML_KIR_FMA)].src[0] = k.num_insts - 1;
-    ok                                       = ok && cml_kir_verify(&k);
-    k                                        = good; /* a u32 where an f32 belongs */
-    k.insts[find_op(&k, CML_KIR_FMA)].src[0] = 0;
-    ok                                       = ok && cml_kir_verify(&k);
-    k = good; /* a value that only exists inside the loop, used after it */
+    k                                          = good;
+    k.insts[find_op(&k, CML_KIR_FMA)].src[0]   = k.num_insts - 1;
+    ok                                         = ok && cml_kir_verify(&k);
+    k                                          = good;
+    k.insts[find_op(&k, CML_KIR_FMA)].src[0]   = 0;
+    ok                                         = ok && cml_kir_verify(&k);
+    k                                          = good;
     k.insts[find_op(&k, CML_KIR_STORE)].src[1] = find_op(&k, CML_KIR_FMA);
     ok                                         = ok && cml_kir_verify(&k);
-    k = good; /* assignment to something that is not a variable */
-    k.insts[find_op(&k, CML_KIR_SET)].src[0] = find_op(&k, CML_KIR_LOAD);
-    ok                                       = ok && cml_kir_verify(&k);
-    k                                        = good; /* a buffer the kernel does not have */
-    k.insts[find_op(&k, CML_KIR_LOAD)].imm.u = 3;
-    ok                                       = ok && cml_kir_verify(&k);
-    k                                        = good; /* a loop closed as an if */
-    k.insts[find_op(&k, CML_KIR_ENDLOOP)].op = CML_KIR_ENDIF;
-    ok                                       = ok && cml_kir_verify(&k);
-    k                                        = good; /* a barrier only some threads reach */
-    k.insts[find_op(&k, CML_KIR_SET)]        = (CMLKirInst){.op = CML_KIR_BARRIER};
-    ok                                       = ok && cml_kir_verify(&k);
-    k                                        = good; /* group memory the kernel does not declare */
-    k.shared_size                            = 0;
-    ok                                       = ok && cml_kir_verify(&k);
-    k                                        = good; /* a missing closing bracket */
+    k                                          = good;
+    k.insts[find_op(&k, CML_KIR_SET)].src[0]   = find_op(&k, CML_KIR_LOAD);
+    ok                                         = ok && cml_kir_verify(&k);
+    k                                          = good;
+    k.insts[find_op(&k, CML_KIR_LOAD)].imm.u   = 3;
+    ok                                         = ok && cml_kir_verify(&k);
+    k                                          = good;
+    k.insts[find_op(&k, CML_KIR_ENDLOOP)].op   = CML_KIR_ENDIF;
+    ok                                         = ok && cml_kir_verify(&k);
+    k                                          = good;
+    k.insts[find_op(&k, CML_KIR_SET)]          = (CMLKirInst){.op = CML_KIR_BARRIER};
+    ok                                         = ok && cml_kir_verify(&k);
+    k                                          = good;
+    k.shared_size                              = 0;
+    ok                                         = ok && cml_kir_verify(&k);
+    k                                          = good;
     k.num_insts--;
     ok = ok && cml_kir_verify(&k);
 

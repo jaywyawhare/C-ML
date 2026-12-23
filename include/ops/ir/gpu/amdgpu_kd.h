@@ -34,10 +34,9 @@ typedef struct __attribute__((packed)) AMDGPUKernelDescriptor {
 #define AMDGPU_SGPR_GRANULARITY 8
 
 /**
- * Decode the allocated VGPR count from rsrc1, scaling by the arch's allocation
- * granularity (GFX10+ uses a coarser block than GFX9).
+ * Vector register count allocated by a kernel, decoded from its rsrc1 word.
  * @param rsrc1 (uint32_t)
- * @param is_gfx10_plus (bool)
+ * @param is_gfx10_plus (bool) - selects the allocation granularity
  * @return (uint32_t)
  */
 static inline uint32_t amdgpu_vgpr_count(uint32_t rsrc1, bool is_gfx10_plus) {

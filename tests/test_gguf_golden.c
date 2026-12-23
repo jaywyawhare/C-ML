@@ -322,9 +322,15 @@ static const uint32_t q6_k_ref[512] = {
     0x425be428u, 0xc31aec62u, 0xc26fe1a0u, 0x42d1e56cu, 0xc2e5e2e4u, 0x409febc0u, 0x4295ed04u,
     0x00000000u};
 
-/** Decode one golden block set and require bit-identical output to the ggml reference. @param name
- * const char* @param type int @param raw const uint8_t* @param ref const uint32_t* @param n size_t
- * @return void */
+/**
+ * Decode one golden block set and require output bit-identical to the ggml reference.
+ * @param name (const char*)
+ * @param type (int)
+ * @param raw (const uint8_t*)
+ * @param ref (const uint32_t*) - expected float bits
+ * @param n (size_t)
+ * @return (void)
+ */
 static void check(const char* name, int type, const uint8_t* raw, const uint32_t* ref, size_t n) {
     static float got[512];
     printf("  %s...", name);

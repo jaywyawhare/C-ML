@@ -12,7 +12,7 @@ static TensorConfig cfg = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 /**
- * @brief Sum every element of t into a scalar.
+ * Sum every element of t into a scalar.
  * @param t (Tensor*)
  * @return (Tensor*)
  */
@@ -22,7 +22,7 @@ static Tensor* sum_all(Tensor* t) {
 }
 
 /**
- * @brief Lazy erfc keeps relative precision in the far tail instead of computing 1 - erf(x).
+ * Lazy erfc keeps relative precision in the far tail instead of computing 1 - erf(x).
  * @return (int)
  */
 static int test_erfc_tail_precision(void) {
@@ -48,7 +48,7 @@ static int test_erfc_tail_precision(void) {
 }
 
 /**
- * @brief d/dx sum(erfc(x)) = -2/sqrt(pi) * exp(-x^2).
+ * d/dx sum(erfc(x)) = -2/sqrt(pi) * exp(-x^2).
  * @return (int)
  */
 static int test_erfc_gradient(void) {
@@ -76,7 +76,7 @@ static int test_erfc_gradient(void) {
 }
 
 /**
- * @brief tensor_cast builds a graph node and truncates floats toward zero on execution.
+ * tensor_cast builds a graph node and truncates floats toward zero on execution.
  * @return (int)
  */
 static int test_cast_is_lazy(void) {
@@ -103,7 +103,7 @@ static int test_cast_is_lazy(void) {
 }
 
 /**
- * @brief Integer-to-integer casts stay exact above 2^53.
+ * Integer-to-integer casts stay exact above 2^53.
  * @return (int)
  */
 static int test_cast_int_exact(void) {
@@ -124,7 +124,7 @@ static int test_cast_int_exact(void) {
 }
 
 /**
- * @brief Gradient flows back through a float64 round trip in the input's dtype.
+ * Gradient flows back through a float64 round trip in the input's dtype.
  * @return (int)
  */
 static int test_cast_gradient(void) {
@@ -156,7 +156,7 @@ static int test_cast_gradient(void) {
 }
 
 /**
- * @brief A lazily cast bf16 operand feeds a fused RNN cell that reads it in its own dtype.
+ * A lazily cast bf16 operand feeds a fused RNN cell that reads it in its own dtype.
  * @return (int)
  */
 static int test_cast_feeds_rnn_cell(void) {

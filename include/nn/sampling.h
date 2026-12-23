@@ -15,11 +15,10 @@ extern "C" {
 void cml_logits_temperature(float* logits, int n, float temperature);
 
 /**
- * Apply a repetition penalty in place to every already-seen token id (HF convention: divide a
- * positive logit by penalty, multiply a negative one). Out-of-range ids are ignored.
+ * Penalize already-seen tokens in place: divide positive logits by penalty, multiply negative ones.
  * @param logits (float*)
  * @param n (int)
- * @param tokens (const int*)
+ * @param tokens (const int*) - seen token ids; out-of-range ids are ignored
  * @param num_tokens (int)
  * @param penalty (float)
  * @return (void)
@@ -37,44 +36,40 @@ void cml_logits_repetition_penalty(float* logits, int n, const int* tokens, int 
 int cml_logits_top_k(float* logits, int n, int k);
 
 /**
- * Nucleus (top-p) filter in place: keep the smallest descending prefix whose cumulative softmax
- * probability reaches top_p, masking the rest to -inf. Returns kept count.
+ * Nucleus filter in place: keep the most likely tokens up to probability top_p, the rest get -inf.
  * @param logits (float*)
  * @param n (int)
  * @param top_p (float)
- * @return (int)
+ * @return (int) - number of tokens kept
  */
 int cml_logits_top_p(float* logits, int n, float top_p);
 
 /**
- * Min-p filter in place: mask every token whose softmax probability is below min_p * max_prob.
- * Returns kept count.
+ * Min-p filter in place: mask tokens whose probability is below min_p times the highest one.
  * @param logits (float*)
  * @param n (int)
  * @param min_p (float)
- * @return (int)
+ * @return (int) - number of tokens kept
  */
 int cml_logits_min_p(float* logits, int n, float min_p);
 
 /**
- * Add per-token biases in place: logits[ids[k]] += biases[k]. Out-of-range ids are ignored; a
- * bias of -inf hard-bans a token. No-op when count <= 0.
+ * Add per-token biases to the logits in place.
  * @param logits (float*)
  * @param n (int)
- * @param ids (const int*)
- * @param biases (const float*)
- * @param count (int)
+ * @param ids (const int*) - out-of-range ids are ignored
+ * @param biases (const float*) - one per id; -inf bans the token
+ * @param count (int) - no-op when <= 0
  * @return (void)
  */
 void cml_logits_bias(float* logits, int n, const int* ids, const float* biases, int count);
 
 /**
- * Hard-ban a set of token ids in place by masking them to -inf. Out-of-range ids are ignored.
- * No-op when count <= 0.
+ * Ban tokens in place by setting their logits to -inf.
  * @param logits (float*)
  * @param n (int)
- * @param ids (const int*)
- * @param count (int)
+ * @param ids (const int*) - out-of-range ids are ignored
+ * @param count (int) - no-op when <= 0
  * @return (void)
  */
 void cml_logits_suppress_tokens(float* logits, int n, const int* ids, int count);
@@ -105,12 +100,11 @@ int cml_logits_no_repeat_ngram(float* logits, int n, const int* history, int his
                                int ngram_size);
 
 /**
- * Locally typical filtering in place, masking tokens outside the typical_p set to -inf; returns
- * kept count.
+ * Locally typical filter in place: mask tokens outside the typical_p set to -inf.
  * @param logits (float*)
  * @param n (int)
  * @param typical_p (float)
- * @return (int)
+ * @return (int) - number of tokens kept
  */
 int cml_logits_typical(float* logits, int n, float typical_p);
 

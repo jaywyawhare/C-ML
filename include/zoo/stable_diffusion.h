@@ -61,17 +61,15 @@ typedef struct {
 StableDiffusionConfig stable_diffusion_v1_config(void);
 
 /**
- * Build the AutoencoderKL VAE (norm_groups 0 means 32). Its module forward reconstructs an image
- * through the posterior mean.
- * @param config (const VAEConfig*)
+ * Build the Stable Diffusion VAE; its forward reconstructs an image through the posterior mean.
+ * @param config (const VAEConfig*) - norm_groups 0 means 32
  * @return (Module*)
  */
 Module* cml_zoo_stable_diffusion_vae(const VAEConfig* config);
 
 /**
- * Build the conditional denoising UNet (norm_groups 0 means 32). Its module forward refuses;
- * call cml_sd_unet_forward.
- * @param config (const UNetConfig*)
+ * Build the Stable Diffusion UNet; run it with cml_sd_unet_forward, as module_forward refuses.
+ * @param config (const UNetConfig*) - norm_groups 0 means 32
  * @return (Module*)
  */
 Module* cml_zoo_stable_diffusion_unet(const UNetConfig* config);
@@ -91,34 +89,29 @@ Module* cml_zoo_stable_diffusion_clip(const CLIPConfig* config);
 Module* cml_zoo_stable_diffusion(const StableDiffusionConfig* config);
 
 /**
- * UNet noise prediction for @p latent [B, in_ch, H, W] (H, W divisible by 2^(levels-1)) at
- * float32 @p timesteps (1 or B values) given @p context [B, S, context_dim]; returns
- * [B, out_ch, H, W], graph-owned until cml_reset_ir_context.
+ * Predict the noise in a latent.
  * @param unet (Module*)
- * @param latent (Tensor*)
- * @param timesteps (Tensor*)
- * @param context (Tensor*)
- * @return (Tensor*)
+ * @param latent (Tensor*) - [B, in_ch, H, W], H and W divisible by 2^(levels-1)
+ * @param timesteps (Tensor*) - float32, 1 or B values
+ * @param context (Tensor*) - [B, S, context_dim]
+ * @return (Tensor*) - [B, out_ch, H, W], owned by the graph until cml_reset_ir_context
  */
 Tensor* cml_sd_unet_forward(Module* unet, Tensor* latent, Tensor* timesteps, Tensor* context);
 
 /**
- * VAE encode: image [B, image_ch, H, W] -> unscaled posterior mean [B, latent_ch, H/f, W/f]
- * (f = 2^(num_levels-1)); optional *logvar_out gets the clamped log-variance. Scale a sample by
- * CML_SD_VAE_SCALE_FACTOR before the UNet. Results are graph-owned.
+ * Encode an image to the unscaled posterior mean; multiply by CML_SD_VAE_SCALE_FACTOR for the UNet.
  * @param vae (Module*)
- * @param image (Tensor*)
- * @param logvar_out (Tensor**)
- * @return (Tensor*)
+ * @param image (Tensor*) - [B, image_ch, H, W]
+ * @param logvar_out (Tensor**) - receives the clamped log-variance, may be NULL
+ * @return (Tensor*) - [B, latent_ch, H/f, W/f] with f = 2^(num_levels-1), owned by the graph
  */
 Tensor* cml_sd_vae_encode(Module* vae, Tensor* image, Tensor** logvar_out);
 
 /**
- * VAE decode: scaled latent (divided by CML_SD_VAE_SCALE_FACTOR internally) -> image
- * [B, image_ch, h*f, w*f], graph-owned.
+ * Decode a latent to an image.
  * @param vae (Module*)
- * @param latent (Tensor*)
- * @return (Tensor*)
+ * @param latent (Tensor*) - [B, latent_ch, h, w], scaled by CML_SD_VAE_SCALE_FACTOR
+ * @return (Tensor*) - [B, image_ch, h*f, w*f], owned by the graph
  */
 Tensor* cml_sd_vae_decode(Module* vae, Tensor* latent);
 
@@ -160,14 +153,13 @@ int cml_sd_scheduler_step(CMLSDScheduler* sched, const float* eps, float* latent
                           int step_index);
 
 /**
- * Run the DDIM denoising loop with unet as the noise predictor conditioned on context; returns
- * the final latent (caller frees).
+ * Run the DDIM denoising loop with unet as the noise predictor.
  * @param unet (Module*)
  * @param sched (CMLSDScheduler*)
  * @param initial_latent (Tensor*)
- * @param context (Tensor*)
+ * @param context (Tensor*) - conditioning passed to the UNet
  * @param num_inference_steps (int)
- * @return (Tensor*)
+ * @return (Tensor*) - final latent the caller frees, NULL on error
  */
 Tensor* cml_sd_generate(Module* unet, CMLSDScheduler* sched, Tensor* initial_latent,
                         Tensor* context, int num_inference_steps);

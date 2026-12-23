@@ -55,10 +55,9 @@ Tensor* cml_ddp_forward(CMLDataParallel* ddp, Tensor* input);
 Tensor* cml_ddp_shard_input(CMLDataParallel* ddp, Tensor* full_batch);
 
 /**
- * Bucketed all-reduce of gradients, averaged by world_size.
- * Call after tensor_backward() and before optimizer_step().
+ * Average gradients across ranks in buckets; call between tensor_backward and optimizer_step.
  * @param ddp (CMLDataParallel*)
- * @return (int)
+ * @return (int) - 0 on success, -1 on error
  */
 int cml_ddp_sync_gradients(CMLDataParallel* ddp);
 

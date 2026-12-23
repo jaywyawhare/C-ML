@@ -102,18 +102,17 @@ int cml_blas_sgemm_ex(CMLBlasContext* ctx, const float* A, const float* B, float
                       int K, float alpha, float beta, bool transA, bool transB);
 
 /**
- * f64 GEMM through cblas_dgemm (row-major, no transposes). Returns -1 when
- * no BLAS is available - the caller falls back to the generic kernel.
+ * Double-precision matrix multiply C = alpha * A @ B + beta * C, row-major, through cblas_dgemm.
  * @param ctx (CMLBlasContext*)
- * @param A (const double*)
- * @param B (const double*)
- * @param C (double*)
+ * @param A (const double*) - [M, K]
+ * @param B (const double*) - [K, N]
+ * @param C (double*) - [M, N]
  * @param M (int)
  * @param N (int)
  * @param K (int)
  * @param alpha (double)
  * @param beta (double)
- * @return (int)
+ * @return (int) - -1 when no BLAS is available
  */
 int cml_blas_dgemm(CMLBlasContext* ctx, const double* A, const double* B, double* C, int M, int N,
                    int K, double alpha, double beta);

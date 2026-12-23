@@ -89,11 +89,10 @@ Tensor* sparse_csr_to_dense(SparseCSRData* csr, const TensorConfig* config);
 SparseCSRData* dense_to_sparse_csr(Tensor* dense);
 
 /**
- * CSR x dense SpMM: A [M, K] times B [K, N] -> dense [M, N].
- * Differentiable wrt B and the CSR values via the shared COO SpMM VJP.
- * @param csr (SparseCSRData*)
- * @param dense (Tensor*)
- * @return (Tensor*)
+ * Multiply a CSR matrix by a dense one, differentiable in dense and the CSR values.
+ * @param csr (SparseCSRData*) - [M, K]
+ * @param dense (Tensor*) - [K, N]
+ * @return (Tensor*) - dense [M, N], NULL on error
  */
 Tensor* sparse_csr_matmul(SparseCSRData* csr, Tensor* dense);
 

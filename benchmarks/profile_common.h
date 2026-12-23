@@ -1,6 +1,3 @@
-/**
- * Shared raw-BLAS reference implementations for the profile_*.c harnesses.
- */
 #ifndef CML_PROFILE_COMMON_H
 #define CML_PROFILE_COMMON_H
 

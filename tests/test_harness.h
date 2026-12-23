@@ -1,6 +1,3 @@
-/**
- * Test counters and reporting macros shared by the test programs.
- */
 #ifndef CML_TEST_HARNESS_H
 #define CML_TEST_HARNESS_H
 
@@ -74,8 +71,8 @@ static inline void test_tmp_dir_remove(void) {
 }
 
 /**
- * Return a scratch directory private to this process under cml_temp_dir() (honours TMPDIR), created
- * on first use; at exit its files (and empty subdirectories) and the directory itself are removed.
+ * Scratch directory private to this process, created on first use and removed at exit.
+ * @return (const char*)
  */
 static inline const char* test_tmp_dir(void) {
     char* dir = test_tmp_dir_buf();
@@ -97,8 +94,9 @@ static inline const char* test_tmp_dir(void) {
 }
 
 /**
- * Return "<test_tmp_dir()>/<name>": a temp path no other process can collide with. The same name
- * always yields the same pointer; a name ending in XXXXXX stays a valid mkdtemp/mkstemp template.
+ * Path of a file in this process's scratch directory; the same name always gives the same pointer.
+ * @param name (const char*) - may end in XXXXXX for mkstemp or mkdtemp
+ * @return (const char*)
  */
 static inline const char* test_tmp_path(const char* name) {
     static struct {

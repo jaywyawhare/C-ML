@@ -18,8 +18,7 @@ static void write_csv(const char* name, const char* body) {
 }
 
 /**
- * A header plus three numeric rows must yield three samples: the second row was
- * dropped before the data-offset anchor was fixed.
+ * A header plus three numeric rows yields three samples.
  * @return (int)
  */
 static int test_header_keeps_every_row(void) {
@@ -51,8 +50,7 @@ static int test_quoted_fields_and_crlf(void) {
 }
 
 /**
- * A headerless file whose first column is an ISO date must keep its first row,
- * rather than mistaking it for a header.
+ * A headerless file whose first column is an ISO date keeps its first row.
  * @return (int)
  */
 static int test_leading_date_is_not_a_header(void) {
@@ -67,8 +65,7 @@ static int test_leading_date_is_not_a_header(void) {
 }
 
 /**
- * A date column expands to year/month/day/dow with named features, and a text
- * feature column maps to class indices instead of becoming zero.
+ * A date column expands to named year/month/day/dow features and text maps to class indices.
  * @return (int)
  */
 static int test_date_and_text_expansion(void) {
@@ -95,8 +92,7 @@ static int test_date_and_text_expansion(void) {
 }
 
 /**
- * A datetime column splits into date and clock parts; a time-only column into
- * hour/minute/second.
+ * A datetime column splits into date and clock parts, a time column into hour, minute and second.
  * @return (int)
  */
 static int test_datetime_and_time(void) {
@@ -147,8 +143,7 @@ static int test_cyclical_and_disable(void) {
 }
 
 /**
- * A `/`-separated date is auto-parsed only when a non-ISO order is chosen; under
- * the default ISO order it stays a single numeric column.
+ * A date with slashes is parsed only when a non-ISO order is chosen.
  * @return (int)
  */
 static int test_date_order(void) {

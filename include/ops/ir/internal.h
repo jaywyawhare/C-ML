@@ -79,8 +79,7 @@ struct IRNode {
 };
 
 /**
- * Free an unlinked node: leave the CSE table, move the graph's last-result and frontier pointers
- * off it, detach its output tensor, release its storage.
+ * Free an unlinked node and drop every reference the graph and its output tensor hold to it.
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @return (void)
@@ -183,27 +182,24 @@ struct CMLGraph {
 uint64_t cml_fnv1a_bytes(uint64_t hash, const void* data, size_t len);
 
 /**
- * Structural hash of `ir`'s forward graph (ops, shapes, dtypes, wiring, movement and reduce
- * params) for caches that reuse only shape-dependent state; scalar params are left out.
+ * Hash of a graph's ops, shapes, dtypes and wiring; leaves out scalar parameters.
  * @param ir (CMLGraph_t)
  * @return (uint64_t)
  */
 uint64_t cml_ir_graph_hash(CMLGraph_t ir);
 
 /**
- * Complete graph hash for caches that reuse compiled code: the structural hash plus every node's
- * params and each leaf input's layout.
+ * Hash of a graph including all op parameters and leaf layouts, for caches of compiled code.
  * @param ir (CMLGraph_t)
  * @return (uint64_t)
  */
 uint64_t cml_ir_graph_code_hash(CMLGraph_t ir);
 
 /**
- * Record that @p t received a published gradient in @p ir, once per tensor, in first-publish
- * order; returns -1 when out of memory (the tensor is then not recorded).
+ * Record once, in first-publish order, that a tensor received a gradient in this graph.
  * @param ir (CMLGraph_t)
  * @param t (Tensor*)
- * @return (int)
+ * @return (int) - 0 on success, -1 when out of memory
  */
 int cml_ir_grad_log_append(CMLGraph_t ir, Tensor* t);
 
@@ -252,13 +248,12 @@ uint64_t cml_ir_next_node_id(CMLGraph_t ir);
 const char* cml_ir_node_label(const struct IRNode* node, char* buf, size_t size);
 
 /**
- * Format the display name of @p node's input @p i into @p buf: its producer's name, "in<uid>" for
- * a tensor from outside the graph, or "null".
+ * Format the display name of a node's input: its producer's name, "in<uid>" or "null".
  * @param node (const struct IRNode*)
  * @param i (int)
- * @param buf (char*)
+ * @param buf (char*) - receives the name
  * @param size (size_t)
- * @return (const char*)
+ * @return (const char*) - buf
  */
 const char* cml_ir_input_label(const struct IRNode* node, int i, char* buf, size_t size);
 
@@ -272,11 +267,10 @@ const char* cml_ir_input_label(const struct IRNode* node, int i, char* buf, size
 void cml_ir_replace_refs(CMLGraph_t ir, const struct IRNode* old_node, struct IRNode* new_node);
 
 /**
- * Splice `new_node` in just before `before`, or at the tail when `before` is
- * NULL or not in the graph.
+ * Insert a node into the graph.
  * @param ir (CMLGraph_t)
  * @param new_node (struct IRNode*)
- * @param before (struct IRNode*)
+ * @param before (struct IRNode*) - next node; NULL or a node outside the graph appends at the tail
  * @return (void)
  */
 void cml_ir_insert_before(CMLGraph_t ir, struct IRNode* new_node, struct IRNode* before);
@@ -291,13 +285,12 @@ void cml_ir_scope_pop(void);
 const char* cml_ir_scope_current(void);
 
 /**
- * Axis-wise lane decomposition: element (o,j,i) of `t` around `dim` lives at
- * (o*count + j)*inner + i.
+ * Split a shape around an axis: element (o, j, i) lives at (o*count + j)*inner + i.
  * @param t (const Tensor*)
  * @param dim (int)
- * @param outer (size_t*)
- * @param count (size_t*)
- * @param inner (size_t*)
+ * @param outer (size_t*) - receives the product of the dims before dim
+ * @param count (size_t*) - receives the size of dim
+ * @param inner (size_t*) - receives the product of the dims after dim
  * @return (void)
  */
 void cml_lanes_of(const Tensor* t, int dim, size_t* outer, size_t* count, size_t* inner);
@@ -346,12 +339,11 @@ bool cml_slice_src(const Tensor* in, const Tensor* layout, const Tensor* out, co
                    size_t i, size_t* src);
 
 /**
- * Input coordinate that padding copies to interior-relative coordinate @p c along an axis of extent
- * @p n; -1 when the position holds the fill value.
+ * Input coordinate that padding reads for a position along one axis.
  * @param mode (PadMode)
- * @param c (int)
- * @param n (int)
- * @return (int)
+ * @param c (int) - position relative to the start of the input
+ * @param n (int) - input extent
+ * @return (int) - -1 when the position holds the fill value
  */
 static inline int cml_pad_source_index(PadMode mode, int c, int n) {
     if (c >= 0 && c < n)

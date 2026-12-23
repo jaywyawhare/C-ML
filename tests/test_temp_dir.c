@@ -7,8 +7,10 @@
 #include "test_harness.h"
 
 /**
- * Run cml_temp_dir() in a fresh child with TMPDIR set to `value` (unset when NULL) and compare.
- * The result is cached per process, so each case needs its own process.
+ * Check cml_temp_dir() in a fresh child process with TMPDIR set.
+ * @param value (const char*) - TMPDIR, unset when NULL
+ * @param want (const char*) - expected directory
+ * @return (int)
  */
 static int temp_dir_case(const char* value, const char* want) {
     pid_t pid = fork();

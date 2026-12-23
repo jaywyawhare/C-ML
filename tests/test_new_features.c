@@ -568,7 +568,7 @@ static int test_interpolate_nearest(void) {
     return ok;
 }
 
-/** @brief cml_interpolate bilinear aligns corners: 2x2 -> 3x3 puts the means between corners. */
+/** cml_interpolate bilinear aligns corners: 2x2 -> 3x3 puts the means between corners. */
 static int test_interpolate_bilinear_corners(void) {
     float data[]   = {1.0f, 2.0f, 3.0f, 4.0f};
     int shape[]    = {1, 1, 2, 2};
@@ -2001,8 +2001,7 @@ static void write_file(const char* path, const void* buf, size_t len) {
 }
 
 /**
- * Files must match the GGUF spec llama.cpp reads: "GGUF" magic, dims stored
- * innermost-first, spec type ids, and 32-byte-aligned tensor offsets.
+ * Written files follow the GGUF spec: magic, reversed dims, type ids and 32-byte alignment.
  * @return (int)
  */
 static int test_gguf_spec_layout(void) {
@@ -2104,8 +2103,7 @@ static int test_safetensors_rejects_malformed(void) {
 }
 
 /**
- * Hostile GGUF tensor infos and metadata must be rejected, not overflow, hang or
- * exhaust the stack.
+ * Malformed GGUF tensor infos and metadata are rejected without overflow, hang or deep recursion.
  * @return (int)
  */
 static int test_gguf_rejects_malformed(void) {

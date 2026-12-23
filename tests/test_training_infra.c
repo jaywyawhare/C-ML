@@ -51,8 +51,7 @@ static Optimizer* fresh_opt(void) {
 }
 
 /**
- * Every scheduler: update across enough steps to cross every boundary,
- * LR must stay finite and non-negative.
+ * Every scheduler keeps the learning rate finite and non-negative across all its boundaries.
  * @return (int)
  */
 static int test_lr_schedulers_matrix(void) {

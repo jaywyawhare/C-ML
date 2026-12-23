@@ -22,10 +22,9 @@ typedef struct Upsample {
 } Upsample;
 
 /**
- * One of scale_factor or output_size must be specified.
- * If scale_factor > 0, output_size is ignored.
- * @param scale_factor (float)
- * @param output_size (const int*)
+ * Create an upsampling layer from either a scale factor or an output size.
+ * @param scale_factor (float) - when > 0, output_size is ignored
+ * @param output_size (const int*) - spatial sizes, used when scale_factor <= 0
  * @param num_output_dims (int)
  * @param mode (UpsampleMode)
  * @param align_corners (bool)

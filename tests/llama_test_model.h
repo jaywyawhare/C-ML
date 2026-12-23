@@ -125,16 +125,15 @@ static inline void warmup_tiny_model(CMLLLaMAModel* m, const int* prompt, int pl
 }
 
 /**
- * Run prefill + up to `steps` decode steps at the token level, collecting generated tokens (and
- * their logprobs when out_lp is non-NULL). Returns the token count, or -1 on error.
+ * Generate tokens with a prefill and up to steps decode steps.
  * @param m (CMLLLaMAModel*)
  * @param prompt (const int*)
  * @param plen (int)
  * @param cfg (const CMLGenerationConfig*)
  * @param steps (int)
- * @param out (int*)
- * @param out_lp (float*)
- * @return (int)
+ * @param out (int*) - receives the tokens
+ * @param out_lp (float*) - receives their logprobs, may be NULL
+ * @return (int) - token count, -1 on error
  */
 static inline int tiny_decode(CMLLLaMAModel* m, const int* prompt, int plen,
                               const CMLGenerationConfig* cfg, int steps, int* out, float* out_lp) {

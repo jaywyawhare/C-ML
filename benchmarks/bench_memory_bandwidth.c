@@ -1,12 +1,9 @@
-/**
- * Single-core memory bandwidth benchmark for read, copy, triad and matvec patterns.
- */
 #include "bench_timing.h"
 
 enum { WARMUP = 3, TRIALS = 11 };
 
 /**
- * @brief Sum a buffer; returns the sum so the read is not dead-code eliminated.
+ * Sum a buffer; returns the sum so the read is not dead-code eliminated.
  * @param a const float*
  * @param n long
  * @return double
@@ -31,7 +28,7 @@ static double kernel_sum(const float* a, long n) {
 }
 
 /**
- * @brief Copy src to dst (one stream in, one stream out).
+ * Copy src to dst (one stream in, one stream out).
  * @param dst float*
  * @param src const float*
  * @param n long
@@ -43,7 +40,7 @@ static void kernel_copy(float* dst, const float* src, long n) {
 }
 
 /**
- * @brief STREAM triad: a = b + k*c (two reads, one write).
+ * STREAM triad: a = b + k*c (two reads, one write).
  * @param a float*
  * @param b const float*
  * @param c const float*
@@ -57,7 +54,7 @@ static void kernel_triad(float* a, const float* b, const float* c, float k, long
 }
 
 /**
- * @brief Matrix-vector product y = A x, streaming A once (rows x cols reads).
+ * Matrix-vector product y = A x, streaming A once (rows x cols reads).
  * @param y float*
  * @param A const float*
  * @param x const float*
@@ -76,7 +73,7 @@ static void kernel_matvec(float* y, const float* A, const float* x, long rows, l
 }
 
 /**
- * @brief Convert a per-trial duration into GB/s given bytes moved.
+ * Convert a per-trial duration into GB/s given bytes moved.
  * @param bytes double
  * @param seconds double
  * @return double

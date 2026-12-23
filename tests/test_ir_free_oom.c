@@ -12,8 +12,7 @@ static TensorConfig cfg = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 /**
- * @brief Graph teardown must drop its reference on a leaf input even when its first allocation
- * fails.
+ * Graph teardown releases its reference on a leaf input even when its first allocation fails.
  * @return (int)
  */
 static int test_free_releases_refs_under_oom(void) {
@@ -37,7 +36,7 @@ static int test_free_releases_refs_under_oom(void) {
 }
 
 /**
- * @brief The same teardown with memory available releases the same reference.
+ * The same teardown with memory available releases the same reference.
  * @return (int)
  */
 static int test_free_releases_refs(void) {

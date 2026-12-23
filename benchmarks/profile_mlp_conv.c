@@ -1,6 +1,3 @@
-/**
- * Targeted profiling: break down MLP and Conv2d into sub-operations.
- */
 #include "profile_common.h"
 
 int main(void) {

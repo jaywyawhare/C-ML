@@ -72,13 +72,12 @@ void cml_hevc_frame_free(CMLHEVCFrame* frame);
 const int16_t* cml_hevc_transform_matrix(int size, int dst);
 
 /**
- * Separable 2-D forward/inverse transform of a size x size block (row-major
- * int32). `dst` selects DST-VII (size 4) vs DCT-II. Returns 0 on success.
- * @param block (const int32_t*)
- * @param coeffs (int32_t*)
+ * Separable 2-D forward transform of a size x size block.
+ * @param block (const int32_t*) - row-major input samples
+ * @param coeffs (int32_t*) - row-major output coefficients
  * @param size (int)
- * @param dst (int)
- * @return (int)
+ * @param dst (int) - nonzero for DST-VII (size 4), 0 for DCT-II
+ * @return (int) - 0 on success
  */
 int cml_hevc_forward_transform(const int32_t* block, int32_t* coeffs, int size, int dst);
 int cml_hevc_inverse_transform(const int32_t* coeffs, int32_t* block, int size, int dst);
@@ -87,12 +86,11 @@ int cml_hevc_intra_predict(int mode, int n, const uint8_t* top, const uint8_t* l
                            uint8_t* out);
 
 /**
- * Reconstruct an n x n block (H.265 §8.6.5): out = clip8(pred + residual). All
- * buffers are n*n row-major.
- * @param pred (const uint8_t*)
- * @param residual (const int32_t*)
+ * Reconstruct an n x n block as pred + residual clipped to 8 bits (H.265 8.6.5).
+ * @param pred (const uint8_t*) - row-major n*n
+ * @param residual (const int32_t*) - row-major n*n
  * @param n (int)
- * @param out (uint8_t*)
- * @return (int)
+ * @param out (uint8_t*) - row-major n*n
+ * @return (int) - 0 on success, -1 on bad arguments
  */
 int cml_hevc_reconstruct(const uint8_t* pred, const int32_t* residual, int n, uint8_t* out);

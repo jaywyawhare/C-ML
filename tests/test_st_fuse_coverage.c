@@ -35,7 +35,7 @@ static int check(Tensor* mv_ref, Tensor* mv_fuse) {
 static Tensor* g_leaves[8];
 static int g_nleaves;
 
-/** @brief Build a leaf tensor that the next RESET() frees. */
+/** Build a leaf tensor that the next RESET() frees. */
 static Tensor* mk(const float* d, int* shp, int nd) {
     Tensor* t = cml_tensor(d, shp, nd, NULL);
     if (t && g_nleaves < 8)
@@ -43,7 +43,7 @@ static Tensor* mk(const float* d, int* shp, int nd) {
     return t;
 }
 
-/** @brief Reset the IR context and free every leaf built since the last reset. */
+/** Reset the IR context and free every leaf built since the last reset. */
 static void reset_all(void) {
     cml_reset_ir_context();
     for (int i = 0; i < g_nleaves; i++)

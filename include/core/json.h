@@ -37,13 +37,12 @@ struct CMLJsonValue {
 };
 
 /**
- * Parse exactly `len` bytes of RFC 8259 JSON (UTF-8, nesting at most CML_JSON_MAX_DEPTH) into a
- * tree the caller frees with cml_json_free; NULL on error with a message in `err` if given.
- * @param text (const char*)
+ * Parse exactly len bytes of RFC 8259 JSON, nested at most CML_JSON_MAX_DEPTH deep.
+ * @param text (const char*) - UTF-8
  * @param len (size_t)
- * @param err (char*)
+ * @param err (char*) - receives a message on failure, may be NULL
  * @param err_size (size_t)
- * @return (CMLJsonValue*)
+ * @return (CMLJsonValue*) - tree to free with cml_json_free, NULL on error
  */
 CMLJsonValue* cml_json_parse(const char* text, size_t len, char* err, size_t err_size);
 

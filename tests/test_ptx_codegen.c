@@ -432,8 +432,7 @@ static void test_bounds_check(void) {
 }
 
 /**
- * Each op must emit well-formed PTX containing an instruction distinctive to
- * its lowering.
+ * Each unary op emits well-formed PTX with an instruction specific to it.
  * @return (void)
  */
 static void test_new_unary_ops(void) {

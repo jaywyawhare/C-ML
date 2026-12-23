@@ -1,6 +1,3 @@
-/**
- * Reference interpreter for the kernel IR: the meaning every back end is tested against.
- */
 #ifndef CML_TEST_KIR_INTERP_H
 #define CML_TEST_KIR_INTERP_H
 
@@ -32,10 +29,10 @@ typedef struct {
     const CMLKernelIR* k;
     const KirBuffer* bufs;
     const uint32_t* params;
-    int close[CML_KIR_MAX_INSTS]; /* the matching bracket of each loop and if */
+    int close[CML_KIR_MAX_INSTS];
     float* shared;
-    int* writer; /* thread that wrote each group memory element since the last barrier, or -1 */
-    int* reader; /* likewise for reads, or -2 for several threads */
+    int* writer;
+    int* reader;
 } KirGroup;
 
 /**
@@ -190,15 +187,13 @@ static const char* kir_run_thread(KirGroup* g, KirThread* th, int id, const uint
 }
 
 /**
- * Verify a kernel and run it over a grid of groups; NULL on success, else the reason it failed.
- * Threads of a group run one after another between barriers, and unsynchronised use of group
- * memory by two threads is an error.
+ * Verify a kernel and run it over a grid of groups; racing use of group memory is an error.
  * @param k (const CMLKernelIR*)
  * @param bufs (const KirBuffer*)
  * @param params (const uint32_t*)
  * @param grid (const uint32_t[2])
  * @param block (const uint32_t[2])
- * @return (const char*)
+ * @return (const char*) - NULL on success, else the reason it failed
  */
 static const char* kir_run(const CMLKernelIR* k, const KirBuffer* bufs, const uint32_t* params,
                            const uint32_t grid[2], const uint32_t block[2]) {

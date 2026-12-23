@@ -213,15 +213,14 @@ static bool close_to(float g, float c, float tol) {
 }
 
 /**
- * Run `cpu` (the CPU result of the same op, graph-owned) and the single-node WebGPU graph
- * `type(ins)` and require every element to match.
+ * Run a single-node WebGPU graph and require it to match the CPU result.
  * @param name (const char*)
  * @param type (UOpType)
  * @param ins (Tensor**)
  * @param n_in (int)
  * @param params (void*)
- * @param cpu (Tensor*)
- * @param tol (float)
+ * @param cpu (Tensor*) - CPU result of the same op, owned by the graph
+ * @param tol (float) - tolerance per element
  * @return (void)
  */
 static void check_op(const char* name, UOpType type, Tensor** ins, int n_in, void* params,
@@ -298,8 +297,7 @@ static void test_gpu_unary(void) {
 }
 
 /**
- * Same-shape and broadcast binary ops, including max/add with NaN operands and pow with
- * negative bases, against the CPU.
+ * Same-shape and broadcast binary ops match the CPU, including NaN operands and negative pow bases.
  * @return (void)
  */
 static void test_gpu_binary(void) {

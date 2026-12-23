@@ -10,8 +10,7 @@ extern "C" {
 struct IRNode;
 
 /**
- * Whether span capture is on: FLAMEGRAPH or PROFILE, or VIZ unless FLAMEGRAPH=0; never under
- * NO_EXPORT.
+ * Whether kernel spans are recorded: FLAMEGRAPH, PROFILE or VIZ is on and NO_EXPORT is off.
  * @return (int)
  */
 int cml_flame_enabled(void);
@@ -23,19 +22,17 @@ int cml_flame_enabled(void);
 void cml_flame_reset(void);
 
 /**
- * Append one kernel span. `ms` is the measured wall time for this node. No-op
- * when disabled. Op/kind strings are static; `node` is only read, not retained.
- * @param node (const struct IRNode*)
- * @param ms (double)
+ * Record one kernel span; no-op when recording is off.
+ * @param node (const struct IRNode*) - read, not kept
+ * @param ms (double) - measured wall time
  * @return (void)
  */
 void cml_flame_record(const struct IRNode* node, double ms);
 
 /**
- * Write the accumulated spans to `path` as flamegraph.json. Returns 0 on success,
- * -1 on error or when disabled / no spans. Does not clear the buffer.
+ * Write the recorded spans as flamegraph JSON, keeping them in the buffer.
  * @param path (const char*)
- * @return (int)
+ * @return (int) - 0 on success, -1 on error, when disabled or without spans
  */
 int cml_flame_export(const char* path);
 

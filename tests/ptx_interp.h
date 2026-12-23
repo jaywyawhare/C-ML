@@ -14,7 +14,7 @@
 #define PTXI_MAX_PARAMS 8
 #define PTXI_ADDR_SHIFT 40
 #define PTXI_MAX_STEPS 1000000
-#define PTXI_SHARED_ID PTXI_MAX_BUFS /* buffer id in the address of group memory */
+#define PTXI_SHARED_ID PTXI_MAX_BUFS
 
 typedef struct {
     const char* name;
@@ -40,9 +40,9 @@ typedef struct {
     bool p[PTXI_MAX_REG];
 
     uint32_t tid[2], ctaid[2], ntid[2];
-    const uint32_t* scalars; /* values for the scalar params in order; NULL passes n to each */
+    const uint32_t* scalars;
     PtxiBuffer shared;
-    char label[32]; /* target of the branch just taken */
+    char label[32];
     char err[256];
 } PtxiState;
 
@@ -605,7 +605,7 @@ typedef struct {
     uint64_t rd[PTXI_MAX_REG];
     float f[PTXI_MAX_REG];
     bool p[PTXI_MAX_REG];
-    const char* at; /* where to resume; NULL once the thread has returned */
+    const char* at;
 } PtxiThread;
 
 /**

@@ -15,11 +15,10 @@ CMLLLVMBackend* cml_llvm_backend_init(void);
 void cml_llvm_backend_destroy(CMLLLVMBackend* backend);
 
 /**
- * Walks the IR node list, builds LLVM IR for un-executed nodes,
- * optimizes, JIT-compiles, and executes.
+ * Compile and run the graph's unexecuted nodes, falling back to the interpreter per node.
  * @param backend (CMLLLVMBackend*)
  * @param ir (CMLGraph_t)
- * @return (int)
+ * @return (int) - 0 on success, -1 on error
  */
 int cml_llvm_execute(CMLLLVMBackend* backend, CMLGraph_t ir);
 int cml_llvm_execute_up_to(CMLLLVMBackend* backend, CMLGraph_t ir, struct IRNode* target_node);

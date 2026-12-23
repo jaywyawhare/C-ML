@@ -1,7 +1,3 @@
-/**
- * Checks that fused softmax, log-softmax, recurrent and layernorm ops match f32 references for
- * bf16.
- */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +12,7 @@ static TensorConfig F32 = {
 
 typedef Tensor* (*OpBuilder)(Tensor** leaves, int n);
 
-/** @brief Free the lazy bf16 casts (graph-owned, so before the reset) and their f32 sources. */
+/** Free the lazy bf16 casts (graph-owned, so before the reset) and their f32 sources. */
 static void free_leaves(Tensor** lb, Tensor** lbf, int n) {
     for (int i = 0; i < n; i++) {
         tensor_free(lb[i]);
@@ -25,14 +21,13 @@ static void free_leaves(Tensor** lb, Tensor** lbf, int n) {
 }
 
 /**
- * Compare op's output in bf16 against its f32 reference. `vals`/`shapes`/`ndims`
- * describe n leaf tensors; each is materialized in f32 (reference) then bf16.
+ * Compare an op's bf16 output with its f32 reference on the same leaf values.
  * @param name (const char*)
  * @param op (OpBuilder)
  * @param vals (float**)
  * @param shapes (int**)
  * @param ndims (int*)
- * @param n (int)
+ * @param n (int) - number of leaf tensors
  * @return (int)
  */
 static int check(const char* name, OpBuilder op, float** vals, int** shapes, int* ndims, int n) {

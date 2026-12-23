@@ -9,19 +9,17 @@ extern "C" {
 #endif
 
 /**
- * Exports detailed information about kernels, optimizations, dead code,
- * and fusion opportunities for visualization in the Kernel Studio.
+ * Kernels, dead code and fusion opportunities of a graph as JSON.
  * @param ir (CMLGraph_t)
  * @param optimized (bool)
- * @return (char*)
+ * @return (char*) - caller frees, NULL on error
  */
 char* cml_ir_export_kernel_analysis(CMLGraph_t ir, bool optimized);
 
 /**
- * Exports the graph structure (nodes and edges) for visualization.
- * Uses the same node ordering as cml_ir_export_kernel_analysis.
+ * Nodes and edges of a graph as JSON, in the node order of cml_ir_export_kernel_analysis.
  * @param ir (CMLGraph_t)
- * @return (char*)
+ * @return (char*) - caller frees, NULL on error
  */
 char* cml_ir_export_graph_json(CMLGraph_t ir);
 

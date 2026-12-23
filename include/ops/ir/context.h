@@ -9,74 +9,64 @@ extern "C" {
 #endif
 
 /**
- * When enabled, all tensor_* operations will automatically be added
- * to the specified IR context. Pass NULL to disable.
- * @param ir (CMLGraph_t)
- * @return (int)
+ * Record all later tensor operations into the given IR context.
+ * @param ir (CMLGraph_t) - NULL is an error; use cml_ir_disable_auto_capture to stop
+ * @return (int) - 0 on success, -1 on NULL
  */
 int cml_ir_enable_auto_capture(CMLGraph_t ir);
 void cml_ir_disable_auto_capture(void);
 CMLGraph_t cml_ir_get_auto_capture_context(void);
 
 /**
- * Returns the thread-local IR context used for lazy evaluation.
- * Creates a new one per thread if it doesn't exist.
- * @return (CMLGraph_t)
+ * IR context for lazy evaluation: the auto-capture one if set, else this thread's, made on demand.
+ * @return (CMLGraph_t) - NULL on allocation failure
  */
 CMLGraph_t cml_ir_get_or_create_context(void);
 void cml_ir_set_global_context(CMLGraph_t ir);
 
 /**
- * @brief If @a ir is the current global IR pointer, clear that pointer (and auto-capture).
- * Called from cml_ir_free so freeing a graph cannot leave a dangling global reference.
+ * Clear the current context and auto-capture pointers if they refer to ir; cml_ir_free calls it.
  * @param ir (CMLGraph_t)
  * @return (void)
  */
 void cml_ir_clear_global_if_current(CMLGraph_t ir);
 
 /**
- * @brief Drop @a t from every per-context registry that borrows it (grad-publish logs,
- * detached fused outputs) so a tensor freed between graph passes is never revisited.
- * Called from tensor_free.
+ * Remove a tensor from every per-context list that borrows it; tensor_free calls it.
  * @param t (Tensor*)
  * @return (void)
  */
 void cml_ir_forget_tensor(Tensor* t);
 
 /**
- * @brief Take @a t off the adopted-output list of the graph that owns it, so that graph's
- * teardown no longer frees it. Used when a tensor is detached to outlive its graph.
+ * Stop a tensor's graph from freeing it on teardown, so a detached tensor can outlive the graph.
  * @param t (Tensor*)
  * @return (void)
  */
 void cml_ir_disown_detached(Tensor* t);
 
 /**
- * @brief Keep (true) or allow retiring (false) a graph's executed nodes; pin graphs that will be
- * re-executed.
+ * Choose whether a graph keeps its executed nodes; needed for graphs that will be re-executed.
  * @param ir (CMLGraph_t)
- * @param retain (bool)
+ * @param retain (bool) - false lets executed nodes be retired
  * @return (void)
  */
 void cml_ir_set_retain_executed(CMLGraph_t ir, bool retain);
 
 /**
- * Frees the current global IR context and sets it to NULL.
- * Useful for clearing the graph after a training step.
+ * Free this thread's IR context together with the execution, graph and buffer caches.
  * @return (void)
  */
 void cml_ir_reset_global_context(void);
 
 /**
- * Soft reset: frees only the IR graph, leaving execution plan cache and
- * buffer cache intact so the next forward pass hits the plan cache.
+ * Free this thread's IR graph but keep the execution plan and buffer caches.
  * @return (void)
  */
 void cml_ir_reset_graph_only(void);
 
 /**
- * Ensure lazy gradient tensors have their data computed before
- * resetting the IR context.
+ * Compute any lazy gradients before the IR context is reset.
  * @param ir (CMLGraph_t)
  * @return (void)
  */

@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /**
- * @brief Adam bias correction 1 - beta^step.
+ * Adam bias correction 1 - beta^step.
  * @param beta (float)
  * @param step (long)
  * @return (float)
@@ -19,7 +19,7 @@ static inline float optim_bias_correction(float beta, long step) {
 }
 
 /**
- * @brief Update one element's Adam first and second moments from gradient g.
+ * Update one element's Adam first and second moments from gradient g.
  * @param m (float*)
  * @param v (float*)
  * @param g (float)
@@ -33,7 +33,7 @@ static inline void optim_adam_moments(float* m, float* v, float g, float b1, flo
 }
 
 /**
- * @brief One element of SGD with L2 weight decay and optional (Nesterov) momentum.
+ * One element of SGD with L2 weight decay and optional (Nesterov) momentum.
  * @param p (float)
  * @param g (float)
  * @param buf (float*)
@@ -54,7 +54,7 @@ static inline float optim_sgd_update(float p, float g, float* buf, float lr, flo
 }
 
 /**
- * @brief Adam step size lr * sqrt(bc2) / bc1 folded out of the per-element loop.
+ * Adam step size lr * sqrt(bc2) / bc1 folded out of the per-element loop.
  * @param lr (float)
  * @param bc1 (float)
  * @param bc2 (float)
@@ -65,7 +65,7 @@ static inline float optim_adam_lr_t(float lr, float bc1, float bc2) {
 }
 
 /**
- * @brief One element of Adam with L2 (coupled) weight decay and optional AMSGrad max.
+ * One element of Adam with L2 (coupled) weight decay and optional AMSGrad max.
  * @param p (float)
  * @param g (float)
  * @param m (float*)
@@ -92,18 +92,17 @@ static inline float optim_adam_update(float p, float g, float* m, float* v, floa
 }
 
 /**
- * @brief AdamW direction lr * mhat / (sqrt(vhat) + eps) for one element, updating its moments;
- * with vmax (AMSGrad) vhat comes from the running max of the raw second moment.
+ * AdamW step lr * mhat / (sqrt(vhat) + eps) for one element, updating its moments.
  * @param g (float)
  * @param m (float*)
  * @param v (float*)
- * @param vmax (float*)
+ * @param vmax (float*) - running max of v for AMSGrad, else NULL
  * @param b1 (float)
  * @param b2 (float)
  * @param eps (float)
  * @param lr (float)
- * @param bc1 (float)
- * @param bc2 (float)
+ * @param bc1 (float) - bias correction of m
+ * @param bc2 (float) - bias correction of v
  * @return (float)
  */
 static inline float optim_adamw_delta(float g, float* m, float* v, float* vmax, float b1, float b2,
@@ -118,7 +117,7 @@ static inline float optim_adamw_delta(float g, float* m, float* v, float* vmax, 
 }
 
 /**
- * @brief Apply decoupled weight decay and an AdamW direction to one parameter element.
+ * Apply decoupled weight decay and an AdamW direction to one parameter element.
  * @param p (float)
  * @param delta (float)
  * @param lr (float)

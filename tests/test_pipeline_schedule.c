@@ -131,8 +131,7 @@ static bool test_interleaved_schedule_valid(void) {
 }
 
 /**
- * Check that 1F1B holds fewer live micro-batches than GPipe when there are more micro-batches than
- * stages.
+ * 1F1B holds fewer live micro-batches than GPipe when micro-batches outnumber stages.
  * @return (bool)
  */
 static bool test_interleaved_bounds_live_activations(void) {

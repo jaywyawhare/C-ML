@@ -220,8 +220,7 @@ static int test_librispeech_open(void) {
 }
 
 /**
- * SQuAD strings are JSON-decoded (escapes, \uXXXX), unanswerable questions get "", keys inside
- * strings are not mistaken for structure, and malformed JSON is rejected.
+ * SQuAD strings are decoded, unanswerable questions get "" and malformed JSON is rejected.
  * @return (int)
  */
 static int test_squad_escapes_and_malformed(void) {

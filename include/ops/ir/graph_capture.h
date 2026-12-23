@@ -85,14 +85,12 @@ int cml_graph_capture_set_dispatch(CMLCapturedGraph* graph,
                                    void* user);
 
 /**
- * Record that argument @p arg_index of node @p node_index is the input bound at
- * @p input_index, so replay substitutes that input's current data buffer. This
- * is how one captured graph runs against fresh input tensors.
+ * Bind a captured node argument to an input, so replay reads that input's current buffer.
  * @param graph (CMLCapturedGraph*)
  * @param node_index (int)
- * @param arg_index (int)
+ * @param arg_index (int) - argument of the node at node_index
  * @param input_index (int)
- * @return (int)
+ * @return (int) - 0 on success, -1 on error
  */
 int cml_graph_capture_map_input_arg(CMLCapturedGraph* graph, int node_index, int arg_index,
                                     int input_index);

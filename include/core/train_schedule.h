@@ -11,7 +11,7 @@ extern "C" {
 typedef struct CMLTrainSchedule CMLTrainSchedule;
 
 /**
- * @brief Build a full training schedule: nsteps batches drawn from num_samples.
+ * Build a full training schedule: nsteps batches drawn from num_samples.
  * @param X const float*
  * @param Y const float*
  * @param num_samples int
@@ -27,7 +27,7 @@ CMLTrainSchedule* cml_train_schedule_create(const float* X, const float* Y, int 
                                             uint64_t seed);
 
 /**
- * @brief Sample index used at (step, pos-within-batch), or -1 if out of range.
+ * Sample index used at (step, pos-within-batch), or -1 if out of range.
  * @param s const CMLTrainSchedule*
  * @param step int
  * @param within int
@@ -36,7 +36,7 @@ CMLTrainSchedule* cml_train_schedule_create(const float* X, const float* Y, int 
 int cml_train_schedule_index(const CMLTrainSchedule* s, int step, int within);
 
 /**
- * @brief Gather one step's batch into contiguous X/Y buffers (caller-sized).
+ * Gather one step's batch into contiguous X/Y buffers (caller-sized).
  * @param s const CMLTrainSchedule*
  * @param step int
  * @param x_out float*
@@ -46,14 +46,14 @@ int cml_train_schedule_index(const CMLTrainSchedule* s, int step, int within);
 int cml_train_schedule_batch(const CMLTrainSchedule* s, int step, float* x_out, float* y_out);
 
 /**
- * @brief Total scalar sample slots in the plan (nsteps * batch).
+ * Total scalar sample slots in the plan (nsteps * batch).
  * @param s const CMLTrainSchedule*
  * @return size_t
  */
 size_t cml_train_schedule_plan_len(const CMLTrainSchedule* s);
 
 /**
- * @brief Free a schedule and its precomputed plan.
+ * Free a schedule and its precomputed plan.
  * @param s CMLTrainSchedule*
  * @return void
  */

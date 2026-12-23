@@ -23,13 +23,12 @@ static void fail(const char* name, const char* why) {
 }
 
 /**
- * Build `op` on fresh inputs, print its node's PTX, run it in the PTX interpreter and compare
- * with the CPU result; `need` must appear in the PTX and `banned` (if given) must not.
+ * Run an op's generated PTX in the PTX interpreter and compare with the CPU result.
  * @param name (const char*)
  * @param op (UOpType)
  * @param nargs (int)
- * @param need (const char*)
- * @param banned (const char*)
+ * @param need (const char*) - text the PTX must contain
+ * @param banned (const char*) - text the PTX must not contain, may be NULL
  * @return (void)
  */
 static void check(const char* name, UOpType op, int nargs, const char* need, const char* banned) {

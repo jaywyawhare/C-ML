@@ -1,6 +1,3 @@
-/**
- * Timing and statistics primitives shared by the benchmarks, free of project headers.
- */
 #ifndef CML_BENCH_TIMING_H
 #define CML_BENCH_TIMING_H
 

@@ -17,8 +17,7 @@ static int check(const char* name, int ok) {
 }
 
 /**
- * Every enum value resolves to ops or NULL - never a crash - and any ops
- * table it does return has a name and the mandatory entry points.
+ * Every backend value resolves to NULL or to ops with a name and the mandatory entry points.
  * @return (int)
  */
 static int test_registry_complete(void) {
@@ -37,11 +36,9 @@ static int test_registry_complete(void) {
 }
 
 /**
- * Exercise one backend end-to-end when its hardware/library is present (host-memory round trip
- * only where device pointers may be host memory; WebGPU needs WGPUBuffer handles);
- * otherwise verify the graceful failure contract.
+ * Exercise a backend end to end when present, else check that its calls fail cleanly.
  * @param type (CMLHCQBackendType)
- * @param ok (int*)
+ * @param ok (int*) - cleared on failure
  * @return (void)
  */
 static void exercise_backend(CMLHCQBackendType type, int* ok) {

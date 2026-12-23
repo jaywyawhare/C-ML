@@ -69,8 +69,7 @@ static int test_live_bytes_flat_across_steps(void) {
 }
 
 /**
- * An interned node comes back from cml_ir_add_uop already shaped and its builder shapes it
- * again; every repeat of the same op used to leak the previous shape array.
+ * Repeating an interned op does not grow the live byte count.
  * @return (int)
  */
 static int test_interned_ops_keep_live_bytes_flat(void) {

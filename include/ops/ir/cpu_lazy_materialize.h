@@ -6,7 +6,7 @@
 #include <stddef.h>
 
 /**
- * @brief Fill `out` with scalar `value` using `out->dtype` element layout (CPU).
+ * Fill `out` with scalar `value` using `out->dtype` element layout (CPU).
  * @param out (Tensor*)
  * @param value (float)
  * @return (int)
@@ -14,7 +14,7 @@
 int cml_cpu_lazy_fill(Tensor* out, float value);
 
 /**
- * @brief Copy up to `min(data_size, numel*elem)` bytes from `data` into `out`.
+ * Copy up to `min(data_size, numel*elem)` bytes from `data` into `out`.
  * @param out (Tensor*)
  * @param data (const void*)
  * @param data_size (size_t)
@@ -39,7 +39,7 @@ int cml_cpu_lazy_rand_uniform(Tensor* out, CMLRNGState rng);
 int cml_cpu_lazy_rand_normal(Tensor* out, CMLRNGState rng);
 
 /**
- * @brief Arange: out[i] = start + i*step in `out->dtype`.
+ * Arange: out[i] = start + i*step in `out->dtype`.
  * @param out (Tensor*)
  * @param start (float)
  * @param step (float)
@@ -48,7 +48,7 @@ int cml_cpu_lazy_rand_normal(Tensor* out, CMLRNGState rng);
 int cml_cpu_lazy_arange(Tensor* out, float start, float step);
 
 /**
- * @brief Identity matrix n×n into `out` (must be n*n elements).
+ * Identity matrix n×n into `out` (must be n*n elements).
  * @param out (Tensor*)
  * @param n (int)
  * @return (int)

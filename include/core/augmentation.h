@@ -70,12 +70,11 @@ Tensor* augment_cutout(Tensor* input, int size);
 Tensor* augment_mixup(Tensor* a, Tensor* b, float lambda);
 
 /**
- * CutMix: paste b's box [top, top+box_h) x [left, left+box_w) over a copy of a
- * (label-mix weight lambda = 1 - box_area/(H*W)).
+ * CutMix: copy image a and paste the given box of b over it; label weight is 1 - box_area / (H*W).
  * @param a (Tensor*)
  * @param b (Tensor*)
- * @param top (int)
- * @param left (int)
+ * @param top (int) - first row of the box
+ * @param left (int) - first column of the box
  * @param box_h (int)
  * @param box_w (int)
  * @return (Tensor*)

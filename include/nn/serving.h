@@ -114,27 +114,24 @@ void cml_serving_free(CMLServingContext* ctx);
 void cml_serving_set_kv_cache(CMLServingContext* ctx, CMLPagedKVCache* cache);
 
 /**
- * Attach the model forward callback used by cml_serving_step; negative eos_token_id disables EOS.
- * position 0 starts a new sequence; the callback has no sequence handle, so each step decodes one
- * token of one request and a request runs to completion before the next one starts.
+ * Attach the model forward callback that cml_serving_step uses to decode one request at a time.
  * @param ctx (CMLServingContext*)
- * @param forward_fn (CMLServingForwardFn)
+ * @param forward_fn (CMLServingForwardFn) - position 0 starts a new sequence
  * @param model (void*)
  * @param vocab_size (int)
- * @param eos_token_id (int)
+ * @param eos_token_id (int) - negative disables EOS
  * @return (void)
  */
 void cml_serving_set_model(CMLServingContext* ctx, CMLServingForwardFn forward_fn, void* model,
                            int vocab_size, int eos_token_id);
 
 /**
- * Returns request_id on success, -1 on failure (e.g. queue full).
- * prompt_tokens is copied internally. max_new_tokens 0 = use config default.
+ * Queue a generation request.
  * @param ctx (CMLServingContext*)
- * @param prompt_tokens (const int*)
+ * @param prompt_tokens (const int*) - copied
  * @param num_tokens (int)
- * @param max_new_tokens (int)
- * @return (int)
+ * @param max_new_tokens (int) - 0 for the configured default
+ * @return (int) - request id, -1 on failure such as a full queue
  */
 int cml_serving_submit(CMLServingContext* ctx, const int* prompt_tokens, int num_tokens,
                        int max_new_tokens);
@@ -160,11 +157,10 @@ const int* cml_serving_get_tokens(CMLServingContext* ctx, int request_id, int* o
 int cml_serving_finish_request(CMLServingContext* ctx, int request_id);
 
 /**
- * Cancel a request: finalize it if active, or drop it from the queue (preserving FIFO order) if
- * still queued. Returns 0 on success, -1 if the request is unknown.
+ * Cancel a request, whether active or still queued.
  * @param ctx (CMLServingContext*)
  * @param request_id (int)
- * @return (int)
+ * @return (int) - 0 on success, -1 if the request is unknown
  */
 int cml_serving_cancel(CMLServingContext* ctx, int request_id);
 

@@ -8,9 +8,8 @@
 #include "test_harness.h"
 
 /**
- * MSE backward scales by FILL(2), which the optimizer rewrites to an ADD with no input
- * tensors; optimizing the graph the step then ran made this loop crash under VIZ.
- * @param losses (float*)
+ * Train a small MLP with MSE loss.
+ * @param losses (float*) - receives the loss of each step
  * @param steps (int)
  * @return (void)
  */
@@ -71,9 +70,8 @@ static Sequential* gan_net(int in, int out) {
 }
 
 /**
- * GAN-style steps run two backward passes in one graph: the second replaces grads the first
- * published, and the dashboard copy then read inputs that replacement had freed.
- * @param losses (float*)
+ * Run GAN-style steps with two backward passes in one graph.
+ * @param losses (float*) - receives the losses
  * @param steps (int)
  * @return (void)
  */

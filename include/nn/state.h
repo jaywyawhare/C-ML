@@ -47,10 +47,9 @@ void nn_state_dict_print(const StateDict* sd);
 int nn_state_dict_lerp(StateDict* dst, const StateDict* src, float alpha);
 
 /**
- * Clone @p module's current weights into a new StateDict that OWNS its tensors (deep
- * copy, independent of the live parameters). Free with nn_state_dict_free_full.
+ * Deep-copy a module's current weights into a new state dict that owns its tensors.
  * @param module (const Module*)
- * @return (StateDict*)
+ * @return (StateDict*) - free with nn_state_dict_free_full, NULL on error
  */
 StateDict* nn_state_dict_clone(const Module* module);
 
@@ -76,12 +75,11 @@ typedef struct CMLCheckpoint {
 CMLCheckpoint* cml_checkpoint_create(int maximize);
 
 /**
- * Record @p metric for @p model; if it improves on the best so far, snapshot the weights.
- * Returns 1 if a new best was saved, 0 otherwise.
+ * Record a metric and snapshot the model's weights if it is the best so far.
  * @param ckpt (CMLCheckpoint*)
  * @param model (Module*)
  * @param metric (float)
- * @return (int)
+ * @return (int) - 1 if a new best was saved, else 0
  */
 int cml_checkpoint_update(CMLCheckpoint* ckpt, Module* model, float metric);
 

@@ -55,8 +55,7 @@ static float ab_agreement(const int* a, int na, const int* b, int nb) {
 }
 
 /**
- * Run one variant on a fresh model, measuring median decode latency and token agreement with
- * greedy.
+ * Measure a variant's median decode latency and its token agreement with greedy on a fresh model.
  * @param v (ABVariant*)
  * @param vocab_out (int*)
  * @return (int)

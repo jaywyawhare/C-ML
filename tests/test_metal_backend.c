@@ -58,8 +58,7 @@ static void check_reductions(void) {
         Tensor* r[]         = {uop_sum(t, NULL), uop_mean(t, NULL), uop_prod(t, NULL),
                                uop_max_reduce(t, NULL), uop_min_reduce(t, NULL)};
         const double want[] = {sum, sum / n, prod, hi, lo};
-        /* A hundred thousand float products drift by up to 5e-4 in any order. */
-        const double tol[] = {1e-5, 1e-5, 1e-3, 0.0, 0.0};
+        const double tol[]  = {1e-5, 1e-5, 1e-3, 0.0, 0.0};
         for (int i = 0; i < 5; i++) {
             float* got = (float*)tensor_data_ptr(r[i]);
             REQUIRE(got != NULL);

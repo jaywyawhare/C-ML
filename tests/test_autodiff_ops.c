@@ -135,8 +135,7 @@ static Tensor* w_cumsum(Tensor* a) { return uop_cumsum(a, 1); }
 static Tensor* w_cumprod(Tensor* a) { return uop_cumprod(a, 1); }
 static Tensor* w_lcse(Tensor* a) { return uop_logcumsumexp(a, 1); }
 /**
- * Stepped slices: the graph rule used to cover step 1 only, so these returned
- * no gradient at all.
+ * Slice every other row and column.
  * @param a (Tensor*)
  * @return (Tensor*)
  */
@@ -295,8 +294,7 @@ static int test_reduce_multi_axis(void) {
 }
 
 /**
- * top-k over more than one dimension used to copy the first k values of the
- * flat buffer, ignoring the axis and leaving later lanes uninitialised.
+ * top-k over a chosen axis returns the right values and indices in every lane.
  * @return (int)
  */
 static int test_topk_values_and_indices(void) {
@@ -494,11 +492,10 @@ static int count_readers(CMLGraph_t ir, Tensor* t) {
 }
 
 /**
- * Differentiate sum(x * exp(sin(d))) for x alone, recording how many backward nodes read x and
- * x's gradient.
+ * Differentiate sum(x * exp(sin(d))) with respect to x.
  * @param d_requires_grad (bool)
- * @param new_x_readers (int*)
- * @param gx (float*)
+ * @param new_x_readers (int*) - receives how many backward nodes read x
+ * @param gx (float*) - receives the 6 gradient values of x
  * @return (int)
  */
 static int mixed_branch_backward(bool d_requires_grad, int* new_x_readers, float* gx) {
@@ -536,8 +533,7 @@ static int mixed_branch_backward(bool d_requires_grad, int* new_x_readers, float
 }
 
 /**
- * Backward builds no gradient for a branch that reaches no requires_grad tensor, and the
- * requires_grad leaf's gradient is the same as when that branch does need one.
+ * Backward adds no gradient nodes for a branch without requires_grad and keeps x's gradient.
  * @return (int)
  */
 static int test_backward_prunes_no_grad_branch(void) {

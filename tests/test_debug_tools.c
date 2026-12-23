@@ -18,8 +18,10 @@ static Tensor* lazy_log(float first) {
     return y;
 }
 
-/** CHECK_NAN fails realization on a NaN-producing op and reports it on the error stack. @return
- * void */
+/**
+ * CHECK_NAN fails realization on an op that produces NaN and reports it on the error stack.
+ * @return (void)
+ */
 static void test_check_nan(void) {
     printf("  test_check_nan...");
     cml_reset_ir_context();

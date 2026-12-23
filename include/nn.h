@@ -118,9 +118,8 @@ int module_adopt(Module* parent, Module* child, const char* prefix);
 void module_set_training(Module* module, bool training);
 
 /**
- * Fold deferred state (e.g. BatchNorm running statistics) of module and its children into their
- * buffers; call before reading buffers directly.
- * @param module (Module*)
+ * Fold deferred state such as BatchNorm statistics into the buffers; call before reading them.
+ * @param module (Module*) - its children are synced too
  * @return (void)
  */
 void module_sync(Module* module);

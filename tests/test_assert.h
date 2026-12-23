@@ -1,6 +1,3 @@
-/**
- * Bail-on-first-failure assertion helpers for the codegen suites; do not mix with test_harness.h.
- */
 #ifndef CML_TEST_ASSERT_H
 #define CML_TEST_ASSERT_H
 

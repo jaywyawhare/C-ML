@@ -69,8 +69,7 @@ typedef enum {
 } CmlFlag;
 
 /**
- * Read all flags from the environment. Idempotent and thread-safe; called
- * automatically on first cml_flag() access, and explicitly from cml_init().
+ * Read all flags from the environment; thread-safe, runs once, and called on first flag access.
  * @return (void)
  */
 void cml_flags_init(void);
@@ -90,8 +89,7 @@ int cml_flag(CmlFlag id);
 bool cml_flag_enabled(CmlFlag id);
 
 /**
- * True if the flag was explicitly set via the environment (vs. left at default).
- * Useful for tri-state overrides such as WINO.
+ * Whether the flag was set through the environment instead of left at its default.
  * @param id (CmlFlag)
  * @return (bool)
  */
@@ -112,11 +110,10 @@ const char* cml_flag_name(CmlFlag id);
 const char* cml_flag_desc(CmlFlag id);
 
 /**
- * Scoped override, mirroring tinygrad `with Context(FLAG=value):`.
- * cml_flag_push() returns the previous value; pass it back to cml_flag_pop().
+ * Override a flag temporarily; restore it with cml_flag_pop.
  * @param id (CmlFlag)
  * @param value (int)
- * @return (int)
+ * @return (int) - previous value, to pass to cml_flag_pop
  */
 int cml_flag_push(CmlFlag id, int value);
 void cml_flag_pop(CmlFlag id, int previous);

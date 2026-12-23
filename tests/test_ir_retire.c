@@ -71,8 +71,7 @@ static bool run_steps(Tensor** s, Tensor* x, Tensor* half, float* ref, const flo
 }
 
 /**
- * A stateful no-grad loop stays bounded and exact, earlier outputs keep their data, and a
- * gradient taken afterwards through retired state is still correct.
+ * A stateful no-grad loop stays bounded and exact, and a later gradient through it is correct.
  * @return (void)
  */
 static void test_retire_loop_and_grad(void) {
@@ -137,8 +136,7 @@ static void test_retire_loop_and_grad(void) {
 }
 
 /**
- * A graph pinned before it executes keeps every node through later sweeps and re-executes
- * against new input data; cml_ir_clear_executed pins its graph.
+ * A pinned graph keeps its nodes through later sweeps and re-executes on new input data.
  * @return (void)
  */
 static void test_pinned_graph_reexecutes(void) {
@@ -233,8 +231,7 @@ static void test_backward_consumes_graph(void) {
 }
 
 /**
- * A training loop that never resets the graph and frees what it builds keeps the node list and
- * the adopted-output list bounded, while still learning.
+ * A training loop that never resets the graph keeps its node lists bounded and still learns.
  * @return (void)
  */
 static void test_training_loop_bounded(void) {

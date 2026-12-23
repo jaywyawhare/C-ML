@@ -269,11 +269,10 @@ Tensor* uop_matmul(Tensor* a, Tensor* b);
 Tensor* uop_linear(Tensor* input, Tensor* weight, Tensor* bias);
 
 /**
- * Fused GRU cell gate math (f32). h_new = (1-z)*n + z*hidden with
- * r=sigmoid(ih_r+hh_r), z=sigmoid(ih_z+hh_z), n=tanh(ih_n+r*hh_n).
- * @param ih (Tensor*)
- * @param hh (Tensor*)
- * @param hidden (Tensor*)
+ * GRU cell gates (f32): h_new = (1-z)*n + z*hidden.
+ * @param ih (Tensor*) - input projections for r, z and n
+ * @param hh (Tensor*) - hidden projections for r, z and n
+ * @param hidden (Tensor*) - previous hidden state
  * @return (Tensor*)
  */
 Tensor* uop_gru_cell(Tensor* ih, Tensor* hh, Tensor* hidden);
@@ -288,20 +287,18 @@ Tensor* uop_gru_cell(Tensor* ih, Tensor* hh, Tensor* hidden);
 Tensor* uop_gru_cell_bwd(Tensor* grad_h, Tensor* ih, Tensor* hh, Tensor* hidden);
 
 /**
- * Fused LSTM cell gate math (f32). gates [B,4H] = (i,f,g,o); c_new = f*c_prev +
- * i*g, h_new = o*tanh(c_new). Returns packed [B,2H] = [h_new | c_new].
- * @param gates (Tensor*)
- * @param c_prev (Tensor*)
- * @return (Tensor*)
+ * LSTM cell gates (f32): c_new = f*c_prev + i*g, h_new = o*tanh(c_new).
+ * @param gates (Tensor*) - [B, 4H] = (i, f, g, o)
+ * @param c_prev (Tensor*) - [B, H]
+ * @return (Tensor*) - [B, 2H] = [h_new | c_new]
  */
 Tensor* uop_lstm_cell(Tensor* gates, Tensor* c_prev);
 /**
- * Adjoint of uop_lstm_cell: packs [dgates(4H) | dc_prev(H)] into [B,5H].
- * grad_packed is [B,2H] = [grad_h_new | grad_c_new].
- * @param grad_packed (Tensor*)
+ * Gradient of uop_lstm_cell.
+ * @param grad_packed (Tensor*) - [B, 2H] = [grad_h_new | grad_c_new]
  * @param gates (Tensor*)
  * @param c_prev (Tensor*)
- * @return (Tensor*)
+ * @return (Tensor*) - [B, 5H] = [dgates (4H) | dc_prev (H)]
  */
 Tensor* uop_lstm_cell_bwd(Tensor* grad_packed, Tensor* gates, Tensor* c_prev);
 
@@ -321,29 +318,26 @@ Tensor* uop_rnn_cell(Tensor* ih, Tensor* hh);
 Tensor* uop_rnn_cell_bwd(Tensor* grad_h, Tensor* h_new);
 
 /**
- * Fused LayerNorm over the last dim (f32). gamma/beta may be NULL (no affine).
- * y = (x - mean) / sqrt(var + eps) * gamma + beta.
+ * LayerNorm over the last axis: (x - mean) / sqrt(var + eps) * gamma + beta.
  * @param x (Tensor*)
- * @param gamma (Tensor*)
- * @param beta (Tensor*)
+ * @param gamma (Tensor*) - NULL for no scale
+ * @param beta (Tensor*) - NULL for no offset
  * @param eps (float)
  * @return (Tensor*)
  */
 Tensor* uop_layernorm(Tensor* x, Tensor* gamma, Tensor* beta, float eps);
 /**
- * Adjoint of uop_layernorm: packs [dx (rows*D) | dgamma (D) | dbeta (D)] into a
- * flat [rows*D + 2D] buffer. gamma may be NULL.
+ * Gradient of uop_layernorm.
  * @param grad_y (Tensor*)
  * @param x (Tensor*)
- * @param gamma (Tensor*)
+ * @param gamma (Tensor*) - may be NULL
  * @param eps (float)
- * @return (Tensor*)
+ * @return (Tensor*) - flat [rows*D + 2D] = [dx | dgamma | dbeta]
  */
 Tensor* uop_layernorm_bwd(Tensor* grad_y, Tensor* x, Tensor* gamma, float eps);
 
 /**
- * Fused RMSNorm over the last dim: y = x * rsqrt(mean(x^2) + eps) * weight.
- * Computes in f32; half inputs/outputs are cast at the boundary.
+ * RMSNorm over the last axis: x / sqrt(mean(x^2) + eps) * weight.
  * @param x (Tensor*)
  * @param weight (Tensor*)
  * @param eps (float)
@@ -351,13 +345,12 @@ Tensor* uop_layernorm_bwd(Tensor* grad_y, Tensor* x, Tensor* gamma, float eps);
  */
 Tensor* uop_rmsnorm(Tensor* x, Tensor* weight, float eps);
 /**
- * Adjoint of uop_rmsnorm: packs [dx (rows*D) | dweight (D)] into a flat
- * [rows*D + D] buffer.
+ * Gradient of uop_rmsnorm.
  * @param grad_y (Tensor*)
  * @param x (Tensor*)
  * @param weight (Tensor*)
  * @param eps (float)
- * @return (Tensor*)
+ * @return (Tensor*) - flat [rows*D + D] = [dx | dweight]
  */
 Tensor* uop_rmsnorm_bwd(Tensor* grad_y, Tensor* x, Tensor* weight, float eps);
 
@@ -663,22 +656,27 @@ Tensor* uop_alloc(int* shape, int ndim, DType dtype, DeviceType device);
 Tensor* uop_sgd_step(Tensor* param, Tensor* grad, Tensor* momentum_buf, SgdStepParams* p);
 
 /**
- * In-graph Adam update: outputs updated param (inputs: param, grad, exp_avg,
- * exp_avg_sq[, max_exp_avg_sq for amsgrad])
+ * Adam update as a graph op.
  * @param param (Tensor*)
  * @param grad (Tensor*)
- * @param exp_avg (Tensor*)
- * @param exp_avg_sq (Tensor*)
- * @param max_exp_avg_sq (Tensor*)
- * @param p (AdamStepParams*)
- * @return (Tensor*)
+ * @param exp_avg (Tensor*) - first moment
+ * @param exp_avg_sq (Tensor*) - second moment
+ * @param max_exp_avg_sq (Tensor*) - running maximum for AMSGrad, else NULL
+ * @param p (AdamStepParams*) - copied
+ * @return (Tensor*) - updated parameter, NULL on error
  */
 Tensor* uop_adam_step(Tensor* param, Tensor* grad, Tensor* exp_avg, Tensor* exp_avg_sq,
                       Tensor* max_exp_avg_sq, AdamStepParams* p);
 Tensor* uop_conv2d(Tensor* input, Tensor* weight, Tensor* bias, Conv2DParams* params);
 /**
- * @brief Pooled output length of one axis (PyTorch rule: a ceil_mode window must start inside the
- * padded input).
+ * Pooled output length of one axis; a ceil_mode window must start inside the padded input.
+ * @param in_size (int)
+ * @param kernel (int)
+ * @param stride (int)
+ * @param padding (int)
+ * @param dilation (int)
+ * @param ceil_mode (bool)
+ * @return (int)
  */
 static inline int cml_pool_out_dim(int in_size, int kernel, int stride, int padding, int dilation,
                                    bool ceil_mode) {
@@ -885,13 +883,12 @@ Tensor* uop_one_hot(Tensor* a, int num_classes);
  */
 Tensor* uop_scaled_dot_product_attention(Tensor* q, Tensor* k, Tensor* v, Tensor* mask);
 /**
- * SDPA with an additive attention bias (e.g. T5 relative position bias) added
- * to the scaled logits before masking/softmax; bias shape must match scores.
+ * Scaled dot-product attention with an additive bias on the scores.
  * @param q (Tensor*)
  * @param k (Tensor*)
  * @param v (Tensor*)
  * @param mask (Tensor*)
- * @param attn_bias (Tensor*)
+ * @param attn_bias (Tensor*) - same shape as the scores, added before mask and softmax
  * @return (Tensor*)
  */
 Tensor* uop_scaled_dot_product_attention_bias(Tensor* q, Tensor* k, Tensor* v, Tensor* mask,
@@ -1086,13 +1083,12 @@ Tensor* uop_unfold(Tensor* a, int kernel_size, int stride);
  */
 Tensor* uop_fold(Tensor* a, int kernel_size, int stride, int output_len);
 /**
- * index_add (adjoint of gather): out[index[i], ..] += src[i, ..] along `dim`;
- * out has `src` shape with axis `dim` resized to `dim_size`.
+ * Sum src slices into a zero tensor: out[index[i], ..] += src[i, ..] along dim.
  * @param index (Tensor*)
  * @param src (Tensor*)
  * @param dim (int)
- * @param dim_size (int)
- * @return (Tensor*)
+ * @param dim_size (int) - size of dim in the output
+ * @return (Tensor*) - shape of src with dim resized to dim_size
  */
 Tensor* uop_scatter_add(Tensor* index, Tensor* src, int dim, int dim_size);
 /**

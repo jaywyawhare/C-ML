@@ -1,6 +1,3 @@
-/**
- * Shared synthetic LinearProgram for the linearizer and optimizer test suites.
- */
 #ifndef CML_LINEAR_PROGRAM_FIXTURE_H
 #define CML_LINEAR_PROGRAM_FIXTURE_H
 

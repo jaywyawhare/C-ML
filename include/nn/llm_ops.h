@@ -22,9 +22,8 @@ typedef struct CMLKVCache {
 } CMLKVCache;
 
 /**
- * In-place row-wise softmax over a [rows, cols] float matrix, max-shifted for
- * numerical stability. Shared by the attention kernels in this family.
- * @param data (float*)
+ * Softmax over each row of a matrix, in place.
+ * @param data (float*) - row-major [rows, cols]
  * @param rows (int)
  * @param cols (int)
  * @return (void)
@@ -32,11 +31,10 @@ typedef struct CMLKVCache {
 void cml_softmax_rows_inplace(float* data, int rows, int cols);
 
 /**
- * Temperature softmax of one length-`n` logits row into `out`, max-shifted for
- * numerical stability. `t` must be > 0 (callers apply their own guard).
+ * Softmax of one row of logits at a temperature.
  * @param in (const float*)
- * @param n (int)
- * @param t (float)
+ * @param n (int) - length of in and out
+ * @param t (float) - temperature, must be > 0
  * @param out (float*)
  * @return (void)
  */
@@ -49,11 +47,10 @@ void cml_kv_cache_free(CMLKVCache* cache);
 int cml_kv_cache_append(CMLKVCache* cache, Tensor* new_key, Tensor* new_value);
 
 /**
- * Bound the cache to a sliding window: keep the leading num_sink rows plus the most recent `window`
- * rows, evicting the oldest in between on append. window <= 0 restores unbounded retention.
+ * Limit the cache to its first num_sink rows plus the most recent window rows.
  * @param cache (CMLKVCache*)
- * @param window (int)
- * @param num_sink (int)
+ * @param window (int) - <= 0 removes the limit
+ * @param num_sink (int) - num_sink + window must not exceed max_seq_len
  * @return (void)
  */
 void cml_kv_cache_set_window(CMLKVCache* cache, int window, int num_sink);
@@ -203,11 +200,10 @@ void cml_moe_free(CMLMoELayer* moe);
 Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input);
 
 /**
- * Get expert routing (for debugging/analysis)
- * Returns gating weights: [batch * seq_len, num_experts]
+ * Softmax gate weights of a mixture-of-experts layer.
  * @param moe (CMLMoELayer*)
- * @param input (Tensor*)
- * @return (Tensor*)
+ * @param input (Tensor*) - [batch, seq_len, input_dim] or [tokens, input_dim]
+ * @return (Tensor*) - [tokens, num_experts] with tokens = batch * seq_len, NULL on error
  */
 Tensor* cml_moe_get_routing(CMLMoELayer* moe, Tensor* input);
 
@@ -256,8 +252,7 @@ char* cml_tokenizer_decode(CMLTokenizer* tok, const int* tokens, int num_tokens)
 void cml_tokenizer_set_special(CMLTokenizer* tok, int bos, int eos, int pad, int unk);
 
 /**
- * Switch tok to SentencePiece BPE: U+2581 spaces, byte fallback, and merges ranked by the
- * tokenizer's "a b" merge list when present, else by score.
+ * Switch a tokenizer to SentencePiece BPE, ranking merges by its merge list, else by score.
  * @param tok CMLTokenizer* - tokenizer to switch
  * @param scores const float* - one merge score per vocab entry
  * @param add_bos bool - prepend the BOS id when encoding

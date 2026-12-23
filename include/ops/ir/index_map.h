@@ -7,12 +7,6 @@
 #define CML_IXMAP_MAXVIEW 17
 #define CML_IXMAP_MAXWORDS (2 + CML_IXMAP_MAXVIEW * (2 + 2 * CML_IXMAP_MAXDIM))
 
-/**
- * Cursor over a compact index map: the coordinates of the first view and the address they give.
- * Map layout (int64 words): {total words, view count, then per view {ndim, offset,
- * shape[ndim], stride[ndim]}}; each view unravels the running index over its shape (every
- * coordinate taken modulo its extent) and re-linearises it with its strides plus offset.
- */
 typedef struct {
     int64_t c[CML_IXMAP_MAXDIM];
     int64_t a;
@@ -91,8 +85,7 @@ static inline void cml_ixmap_offsets(const int64_t* m, int64_t start, int64_t n,
 }
 
 /**
- * Whether a map is well formed and every offset it yields for any non-negative index lies in
- * [0, src_numel), with no int64 overflow along the way.
+ * Whether an index map is well formed and only yields offsets in [0, src_numel).
  * @param m (const int64_t*)
  * @param src_numel (int64_t)
  * @return (int)

@@ -50,7 +50,7 @@ static bool holds(Tensor* t, DType dtype, const double* want, int n) {
     holds(t, dtype, (const double[]){__VA_ARGS__},                                                 \
           (int)(sizeof((const double[]){__VA_ARGS__}) / sizeof(double)))
 
-/** @brief Fractional functions of integers come out as float32, not truncated. */
+/** Fractional functions of integers come out as float32, not truncated. */
 static int test_integers_to_fractional_ops(void) {
     Tensor* x      = typed(DTYPE_INT32, (double[]){1, 2, 4}, 1, 3);
     Tensor* y      = typed(DTYPE_INT32, (double[]){2, 3, 5}, 1, 3);
@@ -63,7 +63,7 @@ static int test_integers_to_fractional_ops(void) {
            HOLDS(uop_square(x), DTYPE_INT32, 1, 4, 16);
 }
 
-/** @brief Mixed-dtype operands convert to the common dtype before the op is lowered. */
+/** Mixed-dtype operands convert to the common dtype before the op is lowered. */
 static int test_mixed_dtype_binary(void) {
     Tensor* flag  = typed(DTYPE_BOOL, (double[]){1, 1, 0}, 1, 3);
     Tensor* bytes = typed(DTYPE_UINT8, (double[]){3, 0, 200}, 1, 3);
@@ -73,7 +73,7 @@ static int test_mixed_dtype_binary(void) {
            HOLDS(uop_sub(x, bytes), DTYPE_FLOAT64, -2.75, -2.5, -199.5);
 }
 
-/** @brief Sorting is stable, puts NaN last ascending and first descending, and scales. */
+/** Sorting is stable, puts NaN last ascending and first descending, and scales. */
 static int test_sort_order(void) {
     Tensor* x    = typed(DTYPE_FLOAT32, (double[]){3, NAN, 1, 3, 1}, 1, 5);
     Tensor* wide = typed(DTYPE_INT64, (double[]){5, 5, 2, 9, 2}, 1, 5);
@@ -93,7 +93,7 @@ static int test_sort_order(void) {
            HOLDS(uop_topk(wide, 2, 1, false, NULL), DTYPE_INT64, 2, 2);
 }
 
-/** @brief Index results do not wrap in the input's narrow dtype. */
+/** Index results do not wrap in the input's narrow dtype. */
 static int test_index_dtype(void) {
     double values[300] = {0};
     values[299]        = 1;
@@ -103,7 +103,7 @@ static int test_index_dtype(void) {
            HOLDS(uop_argmax(typed(DTYPE_UINT8, values, 1, 300), &r), DTYPE_INT32, 299);
 }
 
-/** @brief Every dtype reduces, and a computed float64 slice is read with its own layout. */
+/** Every dtype reduces, and a computed float64 slice is read with its own layout. */
 static int test_typed_kernels(void) {
     Tensor* flag  = typed(DTYPE_BOOL, (double[]){0, 1, 0, 0}, 2, 2);
     Tensor* wide  = typed(DTYPE_UINT32, (double[]){7, 4000000000.0, 1, 2}, 2, 2);
@@ -116,7 +116,7 @@ static int test_typed_kernels(void) {
                  DTYPE_FLOAT32, -1, -2);
 }
 
-/** @brief Empty operands give the identity, NaN or an empty result instead of failing. */
+/** Empty operands give the identity, NaN or an empty result instead of failing. */
 static int test_empty_operands(void) {
     double none[1]  = {0};
     Tensor* e       = typed(DTYPE_FLOAT32, none, 2, 0);
@@ -217,7 +217,7 @@ static double fused_op_value(int which, DType dtype, const double* values, doubl
     return value;
 }
 
-/** @brief Neural-network ops agree across float widths and keep float64 precision throughout. */
+/** Neural-network ops agree across float widths and keep float64 precision throughout. */
 static int test_float64_nn_ops(void) {
     double values[16], wide[16], narrow[16];
     int bad = 0;

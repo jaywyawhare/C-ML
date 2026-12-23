@@ -26,8 +26,7 @@ static Tensor* mv_transpose(Tensor* x, int side) {
 }
 
 /**
- * Read a [side/2, 2*side] tensor transposed, reshaped to [side, side] and flipped on its last axis:
- * a reshape of a non-contiguous view that one strided view cannot express.
+ * Transpose a [side/2, 2*side] tensor, reshape it to [side, side] and flip its last axis.
  * @param x (Tensor*)
  * @param side (int)
  * @return (Tensor*)
@@ -50,15 +49,13 @@ static void pattern(float* d, int n, int seed) {
 }
 
 /**
- * Build relu(mv(x) + y) over side*side elements, optionally fusing it, and copy the result to out.
- * When fused, also report the fused node's index map words and view count and check the
- * compiled kernel (where available) matches the interpreter bit for bit.
+ * Compute relu(mv(x) + y) over side*side elements, fused or not.
  * @param mv (MoveFn)
  * @param side (int)
  * @param fuse (bool)
  * @param out (float*)
- * @param words (int64_t*)
- * @param views (int64_t*)
+ * @param words (int64_t*) - receives the fused node's index map size
+ * @param views (int64_t*) - receives the fused node's view count
  * @return (int)
  */
 static int run(MoveFn mv, int side, bool fuse, float* out, int64_t* words, int64_t* views) {
@@ -144,8 +141,7 @@ static int run(MoveFn mv, int side, bool fuse, float* out, int64_t* words, int64
 }
 
 /**
- * A movement+add+relu fusion carries an O(ndim) index map whose size does not grow with numel, and
- * its result (interpreter and compiled kernel) equals the unfused interpreter's bit for bit.
+ * A fused movement, add and relu has a small index map and matches the unfused result exactly.
  * @param mv (MoveFn)
  * @param want_views (int64_t)
  * @return (int)

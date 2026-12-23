@@ -1,6 +1,3 @@
-/**
- * Detailed overhead profiler: isolate every source of CML overhead vs raw BLAS.
- */
 #include "profile_common.h"
 
 int main(void) {

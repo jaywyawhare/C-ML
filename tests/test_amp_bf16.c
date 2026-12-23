@@ -17,8 +17,7 @@
 static int test_amp_env_default(void);
 
 /**
- * The dtype CML_AMP_DTYPE asks for; the value is cached on first read inside
- * the library, so every suite in this binary sees the same answer.
+ * The autocast dtype that CML_AMP_DTYPE asks for.
  * @return (DType)
  */
 static DType amp_env_expected_dtype(void) {

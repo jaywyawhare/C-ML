@@ -6,8 +6,7 @@
 #include <string.h>
 
 /**
- * Narrow a float32 to IEEE fp16 bits with round-to-nearest-even, subnormals, overflow to signed
- * infinity and NaN kept as a signed quiet NaN.
+ * Convert a float to fp16 bits, rounding to nearest even; overflow gives infinity.
  * @param f (float)
  * @return (uint16_t)
  */
@@ -93,10 +92,9 @@ static inline float bf16_to_float(uint16_t h) {
 }
 
 /**
- * Narrow a float32 to FP8 E4M3FN bits by truncation; underflow flushes to signed zero,
- * overflow saturates to the max finite value, NaN maps to signed 0x7F.
+ * Convert a float to FP8 E4M3FN bits by truncation, saturating at the largest finite value.
  * @param f (float)
- * @return (uint8_t)
+ * @return (uint8_t) - signed zero on underflow, signed 0x7F for NaN
  */
 static inline uint8_t float_to_fp8_e4m3(float f) {
     uint32_t x;
@@ -137,8 +135,7 @@ static inline float fp8_e4m3_to_float(uint8_t h) {
 }
 
 /**
- * Narrow a float32 to FP8 E5M2 bits; underflow flushes to signed zero and
- * overflow saturates to signed infinity.
+ * Convert a float to FP8 E5M2 bits by truncation; underflow gives zero, overflow infinity.
  * @param f (float)
  * @return (uint8_t)
  */
@@ -185,10 +182,9 @@ static inline float fp8_e5m2_to_float(uint8_t h) {
 }
 
 /**
- * Narrow a float32 to FP8 E4M3 FNUZ (bias 8, no infinities); non-finite and
- * zero inputs map to 0x00, overflow saturates to the max finite value.
+ * Convert a float to FP8 E4M3 FNUZ bits by truncation, saturating at the largest finite value.
  * @param f (float)
- * @return (uint8_t)
+ * @return (uint8_t) - 0x00 for zero, underflow and non-finite input
  */
 static inline uint8_t float_to_fp8e4m3fnuz(float f) {
     uint32_t x;
@@ -239,10 +235,9 @@ static inline float fp8e4m3fnuz_to_float(uint8_t h) {
 }
 
 /**
- * Narrow a float32 to FP8 E5M2 FNUZ (bias 16, no infinities); non-finite and
- * zero inputs map to 0x00, overflow saturates to the max finite value.
+ * Convert a float to FP8 E5M2 FNUZ bits, saturating at the largest finite value.
  * @param f (float)
- * @return (uint8_t)
+ * @return (uint8_t) - 0x00 for zero and non-finite input
  */
 static inline uint8_t float_to_fp8e5m2fnuz(float f) {
     uint32_t x;

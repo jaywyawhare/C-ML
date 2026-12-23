@@ -103,31 +103,28 @@ int dataset_shuffle(Dataset* dataset, unsigned int seed);
 Dataset* dataset_gather(Dataset* dataset, const int* indices, int count);
 
 /**
- * K-fold split: fold @p fold in [0,k) is validation, the rest is training. @p shuffle
- * permutes row order deterministically by @p seed. Writes new datasets to @p train /
- * @p val (caller frees). Returns 0 on success.
+ * K-fold split: one fold becomes the validation set and the rest the training set.
  * @param dataset (Dataset*)
- * @param k (int)
- * @param fold (int)
- * @param shuffle (bool)
+ * @param k (int) - number of folds, at least 2
+ * @param fold (int) - validation fold, in [0, k)
+ * @param shuffle (bool) - permute the rows first, deterministically by seed
  * @param seed (unsigned int)
- * @param train (Dataset**)
- * @param val (Dataset**)
- * @return (int)
+ * @param train (Dataset**) - receives a new dataset the caller frees
+ * @param val (Dataset**) - receives a new dataset the caller frees
+ * @return (int) - 0 on success
  */
 int dataset_kfold(Dataset* dataset, int k, int fold, bool shuffle, unsigned int seed,
                   Dataset** train, Dataset** val);
 
 /**
- * Stratified k-fold (single-output datasets): distributes each class across folds to
- * keep class balance even. Returns 0 on success.
+ * Stratified k-fold split of a single-output dataset, keeping class balance even across folds.
  * @param dataset (Dataset*)
- * @param k (int)
- * @param fold (int)
+ * @param k (int) - number of folds
+ * @param fold (int) - validation fold, in [0, k)
  * @param seed (unsigned int)
- * @param train (Dataset**)
- * @param val (Dataset**)
- * @return (int)
+ * @param train (Dataset**) - receives a new dataset the caller frees
+ * @param val (Dataset**) - receives a new dataset the caller frees
+ * @return (int) - 0 on success
  */
 int dataset_kfold_stratified(Dataset* dataset, int k, int fold, unsigned int seed, Dataset** train,
                              Dataset** val);

@@ -92,8 +92,7 @@ const char* gguf_get_string(GGUFContext* ctx, const char* key);
 Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name);
 
 /**
- * Read a GGUF [out, in] projection weight as the [in, out] tensor matmul expects; Q8_0, Q4_0
- * and Q4_K keep their raw blocks for the quantized kernels, Q4_K without a float copy.
+ * Read a GGUF [out, in] projection weight as [in, out]; Q8_0, Q4_0 and Q4_K stay quantized.
  * @param ctx GGUFContext* - file opened for read
  * @param name const char* - tensor name
  * @return Tensor* - NULL if absent, not 2-D, or unreadable

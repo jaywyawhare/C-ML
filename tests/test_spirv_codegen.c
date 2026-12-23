@@ -23,10 +23,9 @@
 #define GLSL_NMAX 80u
 
 /**
- * Returns 1 if the word stream is a well-formed SPIR-V module with a correct
- * LocalSize OpExecutionMode; 0 otherwise.
+ * Whether a word stream is a well-formed SPIR-V module with the right LocalSize.
  * @param w (const uint32_t*)
- * @param nbytes (size_t)
+ * @param nbytes (size_t) - length of w in bytes
  * @return (int)
  */
 static int validate_spirv(const uint32_t* w, size_t nbytes) {

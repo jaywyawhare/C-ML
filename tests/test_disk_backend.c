@@ -196,8 +196,7 @@ static int test_free_null(void) {
 }
 
 /**
- * Async read + wait: identical contract whether io_uring is compiled in or the
- * synchronous fallback runs.
+ * Async read and wait return the file's data with or without io_uring.
  * @return (int)
  */
 static int test_async_read(void) {

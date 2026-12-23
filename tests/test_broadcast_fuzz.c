@@ -218,8 +218,7 @@ static float ref_op(int o, float x, float y) {
 }
 
 /**
- * Operand ranges chosen so each op is well defined: no division by zero, no
- * negative base for pow, small non-negative shift counts.
+ * Operand ranges that keep an op well defined (no zero divisor, negative pow base or large shift).
  * @param o (int)
  * @param alo (int*)
  * @param ahi (int*)

@@ -159,17 +159,16 @@ typedef struct {
 } ZooPreNormBlock;
 
 /**
- * Build a pre-norm block named `name` with a GELU (or QuickGELU) MLP of width
- * `mlp_dim` and layer norms at `norm_eps`. Returns NULL on allocation failure.
+ * Build a pre-norm transformer block with a GELU MLP.
  * @param name (const char*)
  * @param dim (int)
  * @param n_head (int)
- * @param mlp_dim (int)
- * @param norm_eps (float)
- * @param quick_gelu (bool)
+ * @param mlp_dim (int) - hidden width of the MLP
+ * @param norm_eps (float) - epsilon of the layer norms
+ * @param quick_gelu (bool) - use QuickGELU
  * @param dtype (DType)
  * @param device (DeviceType)
- * @return (ZooPreNormBlock*)
+ * @return (ZooPreNormBlock*) - NULL on allocation failure
  */
 ZooPreNormBlock* zoo_prenorm_block(const char* name, int dim, int n_head, int mlp_dim,
                                    float norm_eps, bool quick_gelu, DType dtype, DeviceType device);

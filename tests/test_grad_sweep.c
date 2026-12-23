@@ -126,7 +126,7 @@ static Tensor* other(Tensor* x) {
     return uop_const(v, x->numel * sizeof(float), x->shape, x->ndim, DTYPE_FLOAT32, DEVICE_CPU);
 }
 
-/** @brief Constant 0/1 mask shaped like x. */
+/** Constant 0/1 mask shaped like x. */
 static Tensor* mask_of(Tensor* x) {
     float v[MAX_N] = {0};
     for (size_t i = 0; i < x->numel; i++)
@@ -148,7 +148,7 @@ static Tensor* labels_of(Tensor* x, int fixed) {
     return uop_const(v, (size_t)n * sizeof(float), &n, 1, DTYPE_FLOAT32, DEVICE_CPU);
 }
 
-/** @brief x + 6 I, a well-conditioned matrix. */
+/** x + 6 I, a well-conditioned matrix. */
 static Tensor* dominant(Tensor* x) {
     Tensor* eye = uop_eye_op(x->shape[0], DTYPE_FLOAT32, DEVICE_CPU);
     int one     = 1;
@@ -250,24 +250,24 @@ F(square, uop_square(x))
 F(tan, uop_tan(uop_mul(x, uop_fill(x->shape, x->ndim, 0.5f))))
 F(matmul_t, uop_matmul(x, uop_permute(x, &(PermuteParams){(int[]){1, 0}, 2})))
 
-/** @brief Scatter x into a constant base with a per-element index. */
+/** Scatter x into a constant base with a per-element index. */
 static Tensor* op_scatter_src(Tensor* x) {
     int idx[12] = {2, 0, 1, 1, 0, 2, 2, 0, 1, 1, 0, 2};
     return uop_scatter(other(x), 1, index_of(idx, x->shape, 2), x);
 }
 
-/** @brief Scatter-add x by a per-element index along axis 0. */
+/** Scatter-add x by a per-element index along axis 0. */
 static Tensor* op_scatter_add_elem(Tensor* x) {
     int idx[12] = {2, 0, 1, 1, 4, 2, 2, 0, 1, 1, 0, 3};
     return uop_scatter_add(index_of(idx, x->shape, 2), x, 0, 5);
 }
 
-/** @brief Scatter-add rows of x by a 1-D index. */
+/** Scatter-add rows of x by a 1-D index. */
 static Tensor* op_scatter_add_rows(Tensor* x) {
     return uop_scatter_add(index_of((int[]){1, 0, 1, 3}, (int[]){4}, 1), x, 0, 5);
 }
 
-/** @brief Scatter a constant over x. */
+/** Scatter a constant over x. */
 static Tensor* op_scatter_base(Tensor* x) {
     int idx[12] = {2, 0, 2, 0, 1, 1, 1, 0, 2, 1, 0, 0};
     return uop_scatter(x, 0, index_of(idx, x->shape, 2), other(x));
@@ -403,7 +403,7 @@ F(m_concat, cml_concat((Tensor*[]){x, x}, 2, 1))
 F(m_max, cml_max(x, -1, false))
 F(m_wins, cml_winsorize(x, 0.1f, 0.1f))
 
-/** @brief First n entries of a vector. */
+/** First n entries of a vector. */
 static Tensor* num_head(Tensor* x, int n) { return uop_shrink(x, (int[]){0}, &n, 1); }
 
 /**
@@ -464,14 +464,14 @@ static Tensor* spd(Tensor* x) {
     return dominant(cml_matmul(x, uop_permute(x, &(PermuteParams){(int[]){1, 0}, 2})));
 }
 
-/** @brief Dilated 3-D convolution of x with a kernel cut from x itself. */
+/** Dilated 3-D convolution of x with a kernel cut from x itself. */
 static Tensor* conv3d_dil(Tensor* x) {
     Conv3DParams p = {.stride = {1, 1, 2}, .padding = {1, 0, 1}, .dilation = {2, 1, 2}};
     Tensor* w      = uop_shrink(x, (int[5]){0}, (int[]){1, 1, 2, 2, 2}, 5);
     return uop_conv3d(x, w, NULL, &p);
 }
 
-/** @brief Dilated transposed 2-D convolution of x with a kernel cut from x itself. */
+/** Dilated transposed 2-D convolution of x with a kernel cut from x itself. */
 static Tensor* convt2d_dil(Tensor* x) {
     ConvTranspose2DParams p = {
         .stride = {2, 3}, .padding = {1, 0}, .output_padding = {1, 2}, .dilation = {2, 3}};
@@ -581,7 +581,7 @@ static Tensor* gqa_of(Tensor* x, int role) {
     return cml_gqa_forward(q, role == 1 ? x : kv, role == 2 ? x : kv, &cfg, NULL);
 }
 
-/** @brief Grid sample of a fixed 1x1x4x4 image at the points tanh(x) - 0.3. */
+/** Grid sample of a fixed 1x1x4x4 image at the points tanh(x) - 0.3. */
 static Tensor* grid_at(Tensor* x, CMLGridPadMode pad, bool corners) {
     Tensor* img = other(uop_fill((int[]){1, 1, 4, 4}, 4, 0.0f));
     int one     = 1;
@@ -589,7 +589,7 @@ static Tensor* grid_at(Tensor* x, CMLGridPadMode pad, bool corners) {
                            pad, corners);
 }
 
-/** @brief Grid sample of image x at 2x2 fixed points, some outside. */
+/** Grid sample of image x at 2x2 fixed points, some outside. */
 static Tensor* grid_of(Tensor* x, CMLGridSampleMode mode, CMLGridPadMode pad) {
     static const float at[] = {-0.9f, -0.7f, 0.2f, 0.45f, 1.3f, 0.1f, 0.6f, -1.2f};
     int shape[]             = {1, 2, 2, 2};
@@ -597,7 +597,7 @@ static Tensor* grid_of(Tensor* x, CMLGridSampleMode mode, CMLGridPadMode pad) {
                            pad, false);
 }
 
-/** @brief Elementwise gather of x along dim with repeated indices. */
+/** Elementwise gather of x along dim with repeated indices. */
 static Tensor* gather_at(Tensor* x, int dim) {
     int v[MAX_N] = {0};
     for (size_t i = 0; i < x->numel; i++)
@@ -605,7 +605,7 @@ static Tensor* gather_at(Tensor* x, int dim) {
     return tensor_gather(x, index_of(v, x->shape, x->ndim), dim);
 }
 
-/** @brief Dense 3x4 matrix from the 5 COO values x, two of which share a position. */
+/** Dense 3x4 matrix from the 5 COO values x, two of which share a position. */
 static Tensor* coo_dense(Tensor* x) {
     static const int at[] = {0, 1, 2, 3, 0, 1, 1, 0, 2, 2};
     int ishape[] = {5, 2}, dense[] = {3, 4};
@@ -613,7 +613,7 @@ static Tensor* coo_dense(Tensor* x) {
     return sparse_to_dense(&coo, NULL);
 }
 
-/** @brief CSR values x as a dense matrix (dim 2) or summed over dim. */
+/** CSR values x as a dense matrix (dim 2) or summed over dim. */
 static Tensor* csr_dense(Tensor* x, int dim) {
     static const int row[] = {0, 2, 3, 5}, col[] = {0, 3, 1, 1, 2};
     int nr = 4, nc = 5;
@@ -623,7 +623,7 @@ static Tensor* csr_dense(Tensor* x, int dim) {
 
 static CMLMoELayer* g_moe = NULL;
 
-/** @brief Top-2 of 3 experts over x [1, n, 3], or the routing probabilities. */
+/** Top-2 of 3 experts over x [1, n, 3], or the routing probabilities. */
 static Tensor* moe_of(Tensor* x, bool routing) {
     CMLMoEConfig cfg = {
         .num_experts = 3, .top_k = 2, .input_dim = 3, .hidden_dim = 4, .normalize_weights = true};
@@ -639,7 +639,7 @@ static Tensor* moe_of(Tensor* x, bool routing) {
     return g_moe ? (routing ? cml_moe_get_routing : cml_moe_forward)(g_moe, x) : NULL;
 }
 
-/** @brief Nine-dimensional permute, slice, pad and tile round trip. */
+/** Nine-dimensional permute, slice, pad and tile round trip. */
 static Tensor* rank9(Tensor* x) {
     int up[] = {2, 1, 2, 1, 1, 3, 1, 1, 2}, perm[] = {8, 1, 5, 3, 4, 2, 6, 7, 0};
     int pads[18] = {0}, reps[] = {1, 2, 1, 1, 1, 1, 1, 1, 1};
@@ -649,14 +649,14 @@ static Tensor* rank9(Tensor* x) {
     return uop_square(uop_repeat_interleave(uop_tile(t, reps, 9), 2, 8));
 }
 
-/** @brief exp(row) * column over a mapped pair of slices. */
+/** exp(row) * column over a mapped pair of slices. */
 static Tensor* vmap_body(Tensor** in, int n, void* ud) {
     (void)n;
     (void)ud;
     return uop_mul(uop_exp(in[0]), in[1]);
 }
 
-/** @brief vmap over axis 1 of x and axis 0 of a constant, stacking on axis 1. */
+/** vmap over axis 1 of x and axis 0 of a constant, stacking on axis 1. */
 static Tensor* vmap_of(Tensor* x) {
     Tensor* t = other(uop_fill((int[]){3, 2}, 2, 0.0f));
     return cml_vmap(vmap_body, NULL, (Tensor*[]){x, t}, 2, (int[]){1, 0}, 1);

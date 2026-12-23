@@ -179,8 +179,7 @@ static int test_int4_gemm_primitive(void) {
 }
 
 /**
- * End-to-end int4: quantize weight, matmul via tensor API vs f32 ref within
- * the rigorous bound |Δy| <= 0.5 * scale * Σ_k |x[m,k]| (|Δw| <= scale/2).
+ * An int4-quantized matmul stays within 0.5 * scale * sum|x| of the float result.
  * @param M (int)
  * @param K (int)
  * @param N (int)
@@ -241,8 +240,7 @@ static int test_int4_end_to_end(int M, int K, int N) {
 }
 
 /**
- * NF4 GEMM must match a plain matmul over the dequantized weights exactly
- * (same table, same scales), and stay near the f32 reference overall.
+ * An NF4 matmul equals a plain matmul over the dequantized weights and stays near the f32 result.
  * @param M (int)
  * @param K (int)
  * @param N (int)

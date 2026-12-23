@@ -357,8 +357,7 @@ static int test_bounds_guard(void) {
 }
 
 /**
- * The interpreter must refuse what it does not implement, so a future codegen
- * change cannot quietly pass by emitting instructions nobody executes.
+ * The PTX interpreter refuses instructions it does not implement.
  * @return (int)
  */
 static int test_interpreter_rejects_unknown(void) {

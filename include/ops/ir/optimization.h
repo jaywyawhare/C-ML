@@ -8,10 +8,9 @@ extern "C" {
 #endif
 
 /**
- * Optimize @p ir in place ahead of execution: dead-code elimination, then the executor's own
- * decomposition and fusion passes, leaving the graph execution will run.
+ * Remove dead nodes, then decompose and fuse the graph in place as the executor would.
  * @param ir (CMLGraph_t)
- * @return (int)
+ * @return (int) - 0 on success, -1 on error
  */
 int cml_ir_optimize(CMLGraph_t ir);
 

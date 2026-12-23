@@ -18,10 +18,6 @@ typedef struct {
     int se_ratio;
 } EfficientNetBlockConfig;
 
-/**
- * torchvision EfficientNet hyper-parameters: channels scale by width_mult (rounded to multiples of
- * 8), stage repeats by ceil(depth_mult * n); bn_eps <= 0 means the BatchNorm default 1e-5.
- */
 typedef struct {
     int num_classes;
     float dropout_rate;

@@ -124,12 +124,11 @@ const char* cml_dtype_to_string(DType dtype);
 DType cml_promote_dtype(DType dtype1, DType dtype2);
 
 /**
- * Overflow-checked shape product: returns false if any dim is negative or
- * the product exceeds SIZE_MAX (*out untouched then).
+ * Element count of a shape, with overflow checks.
  * @param shape (const int*)
  * @param ndim (int)
- * @param out (size_t*)
- * @return (bool)
+ * @param out (size_t*) - receives the count; untouched on failure
+ * @return (bool) - false if a dim is negative or the product overflows
  */
 bool tensor_numel_checked(const int* shape, int ndim, size_t* out);
 
@@ -142,13 +141,12 @@ bool tensor_numel_checked(const int* shape, int ndim, size_t* out);
 size_t tensor_numel(int* shape, int ndim);
 
 /**
- * Elements per repeat when a shape tiles an output by trailing-dim broadcast, allowing leading 1s;
- * 0 when it does not.
- * @param in_shape (const int*)
+ * Elements per repeat when a shape broadcasts over the trailing dims of an output shape.
+ * @param in_shape (const int*) - may have leading 1s
  * @param in_ndim (int)
  * @param out_shape (const int*)
  * @param out_ndim (int)
- * @return (size_t)
+ * @return (size_t) - 0 when it does not broadcast that way
  */
 size_t tensor_trailing_bcast_numel(const int* in_shape, int in_ndim, const int* out_shape,
                                    int out_ndim);
@@ -194,9 +192,7 @@ typedef struct TensorConfig {
 Tensor* tensor_empty(int* shape, int ndim, const TensorConfig* config);
 
 /**
- * @brief Allocate a contiguous eager tensor with uninitialized storage (no IR graph).
- *
- * Used when callers need an immediate backing buffer (e.g. arena or external init).
+ * Allocate a contiguous eager tensor with uninitialized data and no IR graph.
  * @param dtype (DType)
  * @param device (DeviceType)
  * @param ndim (int)
@@ -247,8 +243,7 @@ void tensor_detach_keep(Tensor* t);
 void tensor_storage_share(Tensor* view, Tensor* src);
 void tensor_storage_release(Tensor* t);
 /**
- * Drop `t`'s shared-storage hold once its data no longer lives in that block
- * (a view materialized onto a private buffer). No-op while it is still a view.
+ * Release a tensor's shared storage once its data lives elsewhere; no-op while it is a view.
  * @param t (Tensor*)
  * @return (void)
  */
@@ -262,8 +257,7 @@ void tensor_release_data(Tensor* t);
 Tensor* tensor_clone(Tensor* t);
 Tensor* tensor_dense(Tensor* t);
 /**
- * Storage offset of flat element `idx`, walking the strides when the tensor is
- * a non-contiguous view.
+ * Storage offset, in elements, of a flat element index, following strides for views.
  * @param t (const Tensor*)
  * @param idx (size_t)
  * @return (size_t)

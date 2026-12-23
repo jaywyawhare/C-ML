@@ -67,12 +67,11 @@ void cml_exp_log_histogram(CMLRun* run, const char* name, long step, const float
 void cml_exp_log_system(CMLRun* run, long step);
 
 /**
- * L8: log an RGB image (row-major, 3 bytes/pixel). Stored raw; the UI renders
- * it onto a canvas. Good for confusion matrices, weight visualizations, etc.
+ * Log an RGB image for the dashboard to draw.
  * @param run (CMLRun*)
  * @param name (const char*)
  * @param step (long)
- * @param rgb (const unsigned char*)
+ * @param rgb (const unsigned char*) - row-major, 3 bytes per pixel, stored uncompressed
  * @param width (int)
  * @param height (int)
  * @return (void)
@@ -133,35 +132,32 @@ void cml_exp_log_console(CMLRun* run, const char* line);
 void cml_exp_summary_set(CMLRun* run, const char* key, double value);
 
 /**
- * Raise an alert (level: "info"/"warn"/"error") - surfaces in the Alerts tab
- * and can flag diverging/NaN runs.
+ * Raise an alert in the dashboard's Alerts tab.
  * @param run (CMLRun*)
- * @param level (const char*)
+ * @param level (const char*) - "info", "warn" or "error"
  * @param message (const char*)
  * @return (void)
  */
 void cml_exp_alert(CMLRun* run, const char* level, const char* message);
 
 /**
- * Log an x/y curve (PR curve, ROC, calibration, ...). Rendered as a line plot
- * in the Curves tab. xlabel/ylabel are axis titles (may be NULL).
+ * Log an x/y curve such as PR, ROC or calibration, drawn as a line plot in the Curves tab.
  * @param run (CMLRun*)
  * @param name (const char*)
- * @param xlabel (const char*)
- * @param ylabel (const char*)
+ * @param xlabel (const char*) - axis title, may be NULL
+ * @param ylabel (const char*) - axis title, may be NULL
  * @param xs (const float*)
  * @param ys (const float*)
- * @param n (size_t)
+ * @param n (size_t) - number of points
  * @return (void)
  */
 void cml_exp_log_curve(CMLRun* run, const char* name, const char* xlabel, const char* ylabel,
                        const float* xs, const float* ys, size_t n);
 
 /**
- * Mark the run finished ("finished"/"crashed"/...) and flush. Also records
- * end time + duration + captured summary.
- * @param run (CMLRun*)
- * @param status (const char*)
+ * Mark the run finished, write its end time, duration and summary, and free it.
+ * @param run (CMLRun*) - freed by this call
+ * @param status (const char*) - e.g. "finished" or "crashed"; NULL means "finished"
  * @return (void)
  */
 void cml_exp_run_finish(CMLRun* run, const char* status);

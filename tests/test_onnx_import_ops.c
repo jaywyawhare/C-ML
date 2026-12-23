@@ -63,8 +63,7 @@ static void bw_packed_f32(Buf* b, const float* v, int count) {
 }
 
 /**
- * packed varint payload (no tag); two's-complement keeps negatives intact
- * across the reader's uint64 -> int64 cast
+ * Append a packed varint payload without a tag; negatives are written as two's complement.
  * @param b (Buf*)
  * @param v (const int64_t*)
  * @param count (int)
@@ -97,8 +96,7 @@ static Buf init_f32(const char* name, const int64_t* dims, int ndim, const float
 }
 
 /**
- * TensorProto initializer carrying int64_data (field 7) -- the importer
- * decodes these element-wise into its float-centric buffers
+ * Encode a TensorProto initializer that carries int64_data (field 7).
  * @param name (const char*)
  * @param dims (const int64_t*)
  * @param ndim (int)
@@ -1130,8 +1128,7 @@ static void test_pool_without_kernel_rejected(void) {
 }
 
 /**
- * These ops are emitted by the exporter but the importer could not parse them,
- * so a CML-exported model failed to load back.
+ * Sin, Cos and HardSigmoid, which the exporter emits, can be imported.
  * @return (void)
  */
 static void test_roundtrip_ops_importable(void) {

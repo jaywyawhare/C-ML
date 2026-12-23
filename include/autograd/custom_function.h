@@ -4,9 +4,6 @@
 #include "tensor/tensor.h"
 #include <stdbool.h>
 
-/**
- * Opaque context carried from a custom forward into its backward.
- */
 typedef struct CMLAutogradContext CMLAutogradContext;
 
 /**
@@ -21,12 +18,10 @@ typedef Tensor* (*CMLCustomForward)(CMLAutogradContext* ctx, Tensor** inputs, in
                                     void* user_data);
 
 /**
- * User backward: write the gradient w.r.t. each input into grad_inputs (a NULL
- * entry is treated as a zero gradient for that input). Each entry must be a new
- * tensor or grad_output itself; the library takes ownership of new tensors.
+ * User backward: write each input's gradient into grad_inputs, whose new tensors the library frees.
  * @param ctx (CMLAutogradContext*)
- * @param grad_output (Tensor*)
- * @param grad_inputs (Tensor**)
+ * @param grad_output (Tensor*) - gradient of the op's output
+ * @param grad_inputs (Tensor**) - each a new tensor, grad_output, or NULL for zero
  * @param n_inputs (int)
  * @param user_data (void*)
  * @return (void)
@@ -79,11 +74,10 @@ void cml_autograd_ctx_set_data(CMLAutogradContext* ctx, void* p);
 void* cml_autograd_ctx_get_data(CMLAutogradContext* ctx);
 
 /**
- * Run the pending custom backward functions owned by graph; invoked by tensor_backward after
- * the reverse pass. A no-op when graph owns no custom nodes.
- * @param graph (CMLGraph_t)
- * @param retain_graph (bool)
- * @param create_graph (bool)
+ * Run the pending custom backward functions of graph; tensor_backward calls it after its own pass.
+ * @param graph (CMLGraph_t) - no-op when it has no custom nodes
+ * @param retain_graph (bool) - keep the custom nodes for another backward
+ * @param create_graph (bool) - unsupported across custom ops: warns and runs first-order
  * @return (void)
  */
 void cml_autograd_custom_backward_sweep(CMLGraph_t graph, bool retain_graph, bool create_graph);

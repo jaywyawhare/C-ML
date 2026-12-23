@@ -9,18 +9,16 @@ extern "C" {
 #endif
 
 /**
- * Real float dtype backing a complex dtype (complex64 -> float32,
- * complex128 -> float64); returns DTYPE_FLOAT32 for non-complex input.
+ * Real dtype of a complex dtype's components.
  * @param d (DType)
- * @return (DType)
+ * @return (DType) - DTYPE_FLOAT32 for input that is not complex
  */
 DType cml_complex_component_dtype(DType d);
 
 /**
- * Complex dtype whose component is `d` (float32 -> complex64,
- * float64 -> complex128); returns DTYPE_COMPLEX64 for other inputs.
- * @param d (DType)
- * @return (DType)
+ * Complex dtype whose components have the given float dtype.
+ * @param d (DType) - float32 or float64
+ * @return (DType) - DTYPE_COMPLEX64 for other input
  */
 DType cml_real_to_complex_dtype(DType d);
 
@@ -68,9 +66,8 @@ Tensor* tensor_angle(Tensor* t);
 Tensor* tensor_abs(Tensor* t);
 
 /**
- * View a real [..., 2] tensor as a complex tensor of the enclosing shape
- * (copy; the trailing size-2 axis becomes the {re, im} pair).
- * @param t (Tensor*)
+ * Copy a real [..., 2] tensor into a complex tensor of shape [...].
+ * @param t (Tensor*) - last axis holds {re, im}
  * @return (Tensor*)
  */
 Tensor* view_as_complex(Tensor* t);
@@ -117,11 +114,10 @@ Tensor* cml_complex_sum(Tensor* a);
 Tensor* cml_complex_mean(Tensor* a);
 
 /**
- * 1-D FFT of a native complex tensor (last axis transformed). Returns a new
- * complex tensor of the same shape; inverse!=0 does the inverse transform.
+ * 1-D FFT of a complex tensor over its last axis.
  * @param x (Tensor*)
- * @param inverse (int)
- * @return (Tensor*)
+ * @param inverse (int) - nonzero for the inverse transform
+ * @return (Tensor*) - new complex tensor of the same shape
  */
 Tensor* cml_fft_complex(Tensor* x, int inverse);
 

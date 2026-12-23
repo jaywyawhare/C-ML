@@ -29,24 +29,22 @@ unsigned char* cml_zlib_inflate(const unsigned char* data, size_t len, size_t ma
                                 size_t* out_len);
 
 /**
- * Load an 8-bit non-interlaced, non-palette PNG into a [0,1] HWC float buffer; caller frees with
- * cml_free.
+ * Load an 8-bit PNG (not interlaced or palette) as floats in [0, 1].
  * @param path (const char*)
  * @param width (int*)
  * @param height (int*)
  * @param channels (int*)
- * @return (float*)
+ * @return (float*) - HWC pixels to free with cml_free, NULL on error
  */
 float* cml_image_load_png(const char* path, int* width, int* height, int* channels);
 
 /**
- * Load an uncompressed 24/32-bit BMP into a freshly allocated HWC float buffer normalized to
- * [0,1] (3 or 4 channels). Sets width/height/channels. Caller frees; NULL on error.
+ * Load an uncompressed 24-bit or 32-bit BMP as floats in [0, 1].
  * @param path (const char*)
  * @param width (int*)
  * @param height (int*)
- * @param channels (int*)
- * @return (float*)
+ * @param channels (int*) - receives 3 or 4
+ * @return (float*) - HWC pixels the caller frees, NULL on error
  */
 float* cml_image_load_bmp(const char* path, int* width, int* height, int* channels);
 

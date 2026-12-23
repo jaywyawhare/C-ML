@@ -39,30 +39,26 @@ WhisperConfig whisper_medium_config(void);
 WhisperConfig whisper_large_config(void);
 
 /**
- * Build a Whisper encoder-decoder (n_audio_state must equal n_text_state). Its module forward
- * runs the audio encoder; use cml_whisper_forward for logits.
- * @param config (const WhisperConfig*)
+ * Build Whisper; its forward runs only the audio encoder, so use cml_whisper_forward for logits.
+ * @param config (const WhisperConfig*) - n_audio_state must equal n_text_state
  * @return (Module*)
  */
 Module* cml_zoo_whisper(const WhisperConfig* config);
 
 /**
- * Audio encoder: mel [B, n_mels, T] (or [n_mels, T]) -> features [B, ceil(T/2), n_audio_state].
- * Lazy result, graph-owned until cml_reset_ir_context.
+ * Encode a mel spectrogram to audio features.
  * @param model (Module*)
- * @param mel (Tensor*)
- * @return (Tensor*)
+ * @param mel (Tensor*) - [B, n_mels, T] or [n_mels, T]
+ * @return (Tensor*) - [B, ceil(T/2), n_audio_state], owned by the graph until cml_reset_ir_context
  */
 Tensor* cml_whisper_encode(Module* model, Tensor* mel);
 
 /**
- * Text decoder: token ids [B, L] (nn_embedding index tensor) attending to audio features
- * [B, T', n_text_state] -> logits [B, L, n_vocab]. Causal: logits at position i depend only on
- * tokens 0..i. Lazy result, graph-owned until cml_reset_ir_context.
+ * Decode token ids causally to logits, attending to the audio features.
  * @param model (Module*)
- * @param tokens (Tensor*)
- * @param audio_features (Tensor*)
- * @return (Tensor*)
+ * @param tokens (Tensor*) - [B, L] token ids
+ * @param audio_features (Tensor*) - [B, T', n_text_state]
+ * @return (Tensor*) - [B, L, n_vocab], owned by the graph until cml_reset_ir_context
  */
 Tensor* cml_whisper_decode(Module* model, Tensor* tokens, Tensor* audio_features);
 

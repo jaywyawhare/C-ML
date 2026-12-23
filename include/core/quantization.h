@@ -13,8 +13,7 @@ typedef struct QuantParams {
 } QuantParams;
 
 /**
- * Compute scale/zero-point for the signed int8 grid; use with cml_quantize_int8, not
- * cml_quantize_uint8.
+ * Scale and zero point for the signed int8 grid of cml_quantize_int8 (not cml_quantize_uint8).
  * @param tensor (Tensor*)
  * @param symmetric (bool)
  * @return (QuantParams)
@@ -22,8 +21,7 @@ typedef struct QuantParams {
 QuantParams cml_quantize_compute_params(Tensor* tensor, bool symmetric);
 
 /**
- * Scale/zero-point for the UNSIGNED uint8 grid: zero-point in [0, 255]. This is
- * what cml_quantize_uint8 computes internally when passed NULL params.
+ * Scale and zero point in [0, 255] for the uint8 grid that cml_quantize_uint8 uses by default.
  * @param tensor (Tensor*)
  * @return (QuantParams)
  */
@@ -42,17 +40,16 @@ Tensor* cml_dequantize_uint8(Tensor* tensor, const QuantParams* params);
 Tensor* cml_quantize_weight_int8(Tensor* weight, bool symmetric);
 
 /**
- * y[M,N] = scale * ( x[M,K] @ w[K,N] - zero_point * rowsum(x) )
- * where w is int8 and x/y are float32.  Returns 0 on success, -1 on bad args.
- * @param x (const float*)
- * @param w (const int8_t*)
+ * Multiply float x by an affine int8 weight: y = scale * (x @ w - zero_point * rowsum(x)).
+ * @param x (const float*) - [M, K]
+ * @param w (const int8_t*) - [K, N]
  * @param scale (float)
  * @param zero_point (int32_t)
- * @param y (float*)
+ * @param y (float*) - [M, N]
  * @param M (int)
  * @param K (int)
  * @param N (int)
- * @return (int)
+ * @return (int) - 0 on success, -1 on bad arguments
  */
 int cml_qmatmul_affine_int8(const float* x, const int8_t* w, float scale, int32_t zero_point,
                             float* y, int M, int K, int N);
@@ -142,11 +139,10 @@ typedef struct QatObserver {
 } QatObserver;
 
 /**
- * momentum is the EMA weight of each new batch, in (0, 1] (ignored for
- * CML_QAT_OBS_MINMAX). Returns NULL on invalid args or allocation failure.
+ * Create an observer that tracks tensor ranges for quantization-aware training.
  * @param mode (CmlQatObserverMode)
- * @param momentum (float)
- * @return (QatObserver*)
+ * @param momentum (float) - weight of each new batch in (0, 1]; ignored for CML_QAT_OBS_MINMAX
+ * @return (QatObserver*) - NULL on bad arguments or allocation failure
  */
 QatObserver* cml_qat_observer_create(CmlQatObserverMode mode, float momentum);
 void cml_qat_observer_free(QatObserver* obs);
@@ -159,10 +155,9 @@ void cml_qat_observer_reset(QatObserver* obs);
  */
 int cml_qat_observer_update(QatObserver* obs, Tensor* tensor);
 /**
- * Symmetric int8 params for the calibrated range (scale >= 1e-10, zp = 0).
- * Callers must not invoke this before the first successful update().
+ * Symmetric int8 parameters for the observed range; valid only after a successful update.
  * @param obs (const QatObserver*)
- * @return (QuantParams)
+ * @return (QuantParams) - scale >= 1e-10, zero point 0
  */
 QuantParams cml_qat_observer_params(const QatObserver* obs);
 
@@ -175,11 +170,10 @@ QuantParams cml_qat_observer_params(const QatObserver* obs);
 Tensor* cml_qat_fake_quant(Tensor* tensor, const QuantParams* params);
 
 /**
- * Convenience wrapper: update the observer with `tensor`, derive symmetric
- * int8 params from it, and fake-quantize. Returns NULL on bad args.
+ * Update the observer with a tensor and fake-quantize it with the new symmetric int8 parameters.
  * @param tensor (Tensor*)
  * @param obs (QatObserver*)
- * @return (Tensor*)
+ * @return (Tensor*) - NULL on bad arguments
  */
 Tensor* cml_qat_fake_quant_observed(Tensor* tensor, QatObserver* obs);
 

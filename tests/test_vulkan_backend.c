@@ -126,8 +126,7 @@ static int test_vulkan_kernel_dispatch(void) {
 }
 
 /**
- * Run max on the Vulkan device with NaN and signed-zero operands and compare with the CPU rule
- * (NaN if either operand is NaN, else the larger).
+ * Vulkan max follows the CPU rule for NaN and signed zero.
  * @return (int)
  */
 static int test_vulkan_max_nan(void) {
@@ -168,8 +167,7 @@ static int test_vulkan_max_nan(void) {
 }
 
 /**
- * Two binary nodes and a unary node on one backend build each built-in pipeline once, and the
- * reused pipeline still computes the second node correctly.
+ * Nodes on one Vulkan backend build each pipeline once, and a reused pipeline computes correctly.
  * @return (int)
  */
 static int test_vulkan_pipeline_reuse(void) {

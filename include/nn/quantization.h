@@ -53,32 +53,30 @@ void cml_dequantize_int4_group(const int8_t* q, const float* scales, int n, int 
                                float* out);
 
 /**
- * int8 matmul C = A @ Bt^T with per-row scales and int32 accumulation; 0 on success, -1 on bad
- * args.
- * @param A (const int8_t*)
+ * Multiply int8 matrices, C = A @ Bt^T, with one scale per row and int32 accumulation.
+ * @param A (const int8_t*) - [M, K]
  * @param scales_a (const float*)
  * @param M (int)
  * @param K (int)
- * @param Bt (const int8_t*)
+ * @param Bt (const int8_t*) - [N, K]
  * @param scales_b (const float*)
  * @param N (int)
- * @param C (float*)
- * @return (int)
+ * @param C (float*) - [M, N]
+ * @return (int) - 0 on success, -1 on bad arguments
  */
 int cml_matmul_int8(const int8_t* A, const float* scales_a, int M, int K, const int8_t* Bt,
                     const float* scales_b, int N, float* C);
 
 /**
- * int8 linear forward y = x @ W^T with per-row activation quantization; 0 on success, -1 on
- * failure.
- * @param x (const float*)
+ * Linear layer y = x @ W^T with an int8 weight and x quantized to int8 per row.
+ * @param x (const float*) - [M, K]
  * @param M (int)
  * @param K (int)
- * @param Wq (const int8_t*)
+ * @param Wq (const int8_t*) - [N, K]
  * @param W_scales (const float*)
  * @param N (int)
- * @param y (float*)
- * @return (int)
+ * @param y (float*) - [M, N]
+ * @return (int) - 0 on success, -1 on failure
  */
 int cml_linear_int8_forward(const float* x, int M, int K, const int8_t* Wq, const float* W_scales,
                             int N, float* y);

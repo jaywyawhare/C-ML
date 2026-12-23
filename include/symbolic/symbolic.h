@@ -71,10 +71,9 @@ int sym_eval(const SymExpr* e, const char** var_names, const int64_t* values, in
              int64_t* out);
 
 /**
- * Simplify: constant folding, identity removal.
- * Returns a new ref-counted expression (caller must release).
+ * Simplify an expression by folding constants and removing identities.
  * @param e (SymExpr*)
- * @return (SymExpr*)
+ * @return (SymExpr*) - new reference the caller releases, NULL on error
  */
 SymExpr* sym_simplify(SymExpr* e);
 

@@ -86,12 +86,11 @@ int cml_dist_allgather(Tensor** output, Tensor* input);
 int cml_dist_barrier(void);
 
 /**
- * Point-to-point (used by pipeline parallelism). `tag` pairs a send with its
- * matching recv. Both sides must agree on the tensor's element count.
+ * Send a tensor to another rank; the receiver must expect the same element count.
  * @param tensor (Tensor*)
  * @param dst_rank (int)
- * @param tag (int)
- * @return (int)
+ * @param tag (int) - pairs this send with its recv
+ * @return (int) - 0 on success, -1 when there is no process group or send support
  */
 int cml_dist_send(Tensor* tensor, int dst_rank, int tag);
 

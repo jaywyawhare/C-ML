@@ -75,8 +75,7 @@ static int test_captured_graph_integration(void) {
 }
 
 /**
- * Real state-machine coverage: IDLE -> begin -> CAPTURING -> end -> READY,
- * with the illegal transitions rejected at each stage.
+ * Capture goes idle, capturing, ready, and each state rejects illegal transitions.
  * @return (int)
  */
 static int test_capture_state_machine(void) {
@@ -104,8 +103,7 @@ static int test_capture_state_machine(void) {
 }
 
 /**
- * Stub contract on machines without CUDA: the backend must refuse to
- * instantiate rather than hand back a fake handle.
+ * Without CUDA the backend refuses to instantiate.
  * @return (int)
  */
 static int test_backend_unavailable_contract(void) {

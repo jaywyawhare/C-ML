@@ -19,13 +19,12 @@ extern "C" {
 Tensor* cml_ring_attention_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* config);
 
 /**
- * Ring attention decode step over a KV cache sharded across ranks, without causal masking; NULL on
- * error.
+ * Ring attention decode step over a KV cache sharded across ranks, without causal masking.
  * @param Q (Tensor*)
  * @param K (Tensor*)
  * @param V (Tensor*)
  * @param config (const CMLGQAConfig*)
- * @return (Tensor*)
+ * @return (Tensor*) - NULL on error
  */
 Tensor* cml_ring_attention_decode(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* config);
 

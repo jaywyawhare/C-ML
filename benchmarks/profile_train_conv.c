@@ -1,6 +1,3 @@
-/**
- * Targeted profiling of MLP training step and Conv2d overhead.
- */
 #include "profile_common.h"
 
 int main(void) {

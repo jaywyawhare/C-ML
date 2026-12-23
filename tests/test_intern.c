@@ -265,7 +265,7 @@ static int test_commutative_cse(void) {
     return ok;
 }
 
-/** @brief Each external input is recorded and referenced once, across index growth. */
+/** Each external input is recorded and referenced once, across index growth. */
 static int test_tensor_refs_dedup(void) {
     CMLGraph_t graph = cml_ir_new(IR_TARGET_C);
     if (!graph)
@@ -296,7 +296,7 @@ static int test_tensor_refs_dedup(void) {
     return ok;
 }
 
-/** @brief ADD stores operands in uid order without reordering the caller's array. */
+/** ADD stores operands in uid order without reordering the caller's array. */
 static int test_add_keeps_caller_order(void) {
     CMLGraph_t graph = cml_ir_new(IR_TARGET_C);
     if (!graph)

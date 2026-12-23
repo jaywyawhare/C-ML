@@ -26,8 +26,7 @@ static Tensor* make_2d(const float* d, int rows, int cols) {
 }
 
 /**
- * Build a Linear with deterministic weights, run forward+backward so every
- * parameter has a gradient, and hand back the live module.
+ * Build a Linear with fixed weights and a gradient on every parameter.
  * @param f (Fixture*)
  * @return (bool)
  */
@@ -75,8 +74,7 @@ static void fixture_free(Fixture* f) {
 }
 
 /**
- * Cumulative offset of param `idx` within its bucket. Bucket-view implies the
- * reserved layout, so every parameter counts whether or not it has a gradient.
+ * Offset of a parameter within its bucket, counting parameters without a gradient too.
  * @param ddp (CMLDataParallel*)
  * @param idx (int)
  * @return (size_t)
@@ -113,8 +111,7 @@ static int snapshot_grads(CMLDataParallel* ddp, float* out, int cap) {
 }
 
 /**
- * The core claim: after a sync with the option on, each gradient's data pointer
- * IS its bucket slot, and the gradient no longer owns that memory.
+ * With bucket views on, a sync leaves each gradient pointing at its bucket slot, not owning it.
  * @return (bool)
  */
 static bool test_grads_alias_bucket_slots(void) {
@@ -167,8 +164,7 @@ static bool test_grads_alias_bucket_slots(void) {
 }
 
 /**
- * Without the option the gradients must keep their own storage -- a guard
- * against the aliasing leaking into the default path.
+ * By default gradients keep their own storage.
  * @return (bool)
  */
 static bool test_default_config_does_not_alias(void) {
@@ -209,8 +205,7 @@ static bool test_default_config_does_not_alias(void) {
 }
 
 /**
- * Aliasing must not disturb the values: the gradient read back through the view
- * has to match what the option-off path produces.
+ * Gradients read through bucket views match those of the default path.
  * @return (bool)
  */
 static bool test_alias_preserves_gradient_values(void) {
@@ -321,8 +316,7 @@ static bool test_grads_survive_ddp_free(void) {
 }
 
 /**
- * Re-syncing must be idempotent: the second pass sees gradients that already
- * alias their slots and must leave both the pointers and the values alone.
+ * Syncing again leaves aliased gradient pointers and values unchanged.
  * @return (bool)
  */
 static bool test_repeated_sync_is_stable(void) {

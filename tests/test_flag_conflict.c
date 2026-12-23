@@ -9,12 +9,11 @@
 static const char* program_path(void);
 
 /**
- * cml_init() latches process-global state, so each combination is exercised in
- * a fresh child rather than by re-initialising in place.
- * @param viz (const char*)
- * @param no_export (const char*)
+ * Run a probe in a fresh child process with the given environment settings.
+ * @param viz (const char*) - "NAME=value" assignment, or NULL
+ * @param no_export (const char*) - "NAME=value" assignment, or NULL
  * @param probe (const char*)
- * @return (int)
+ * @return (int) - status from system()
  */
 static int init_rc_with(const char* viz, const char* no_export, const char* probe) {
     char cmd[512];

@@ -34,8 +34,7 @@ static int check(const char* name, int ok) {
 }
 
 /**
- * Plain MINMAX mode must track the exact running extremes across batches,
- * ignore later smaller values, and clear on reset().
+ * A MINMAX observer tracks the extremes across batches and clears on reset.
  * @return (int)
  */
 static int test_observer_minmax(void) {
@@ -108,8 +107,7 @@ static int test_observer_ema(void) {
 }
 
 /**
- * Max abs error against the unquantized values must be <= scale/2, and every
- * output must sit exactly on the quantization grid.
+ * Fake-quantized values lie on the grid, within scale/2 of the originals.
  * @param n (int)
  * @return (int)
  */
@@ -208,8 +206,7 @@ static int test_ste_gradient_identity(void) {
 }
 
 /**
- * y = X @ W with W fake-quantized each step (observer recalibrating as SGD
- * moves it). The loss must drop well below its starting value.
+ * The loss of y = X @ W drops well below its start when W is fake-quantized each step.
  * @return (int)
  */
 static int test_linear_training_with_weight_fake_quant(void) {

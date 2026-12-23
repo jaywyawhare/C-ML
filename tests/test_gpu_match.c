@@ -5,7 +5,7 @@
 #include <string.h>
 
 /**
- * @brief Fill a stack f32 tensor descriptor with the given shape.
+ * Fill a stack f32 tensor descriptor with the given shape.
  * @param t Tensor*
  * @param shape int*
  * @param ndim int
@@ -21,7 +21,7 @@ static void fake_tensor(Tensor* t, int* shape, int ndim) {
 }
 
 /**
- * @brief Match accepts a clean chain and rejects pinned, shared, or self-added intermediates.
+ * Match accepts a clean chain and rejects pinned, shared, or self-added intermediates.
  */
 static void test_matmul_bias_relu(void) {
     printf("  test_matmul_bias_relu...");
@@ -66,7 +66,7 @@ static void test_matmul_bias_relu(void) {
 }
 
 /**
- * @brief Modulo broadcast accepts trailing-dim tiling and scalars, and rejects inner broadcasts.
+ * Modulo broadcast accepts trailing-dim tiling and scalars, and rejects inner broadcasts.
  */
 static void test_modulo_bcast(void) {
     printf("  test_modulo_bcast...");
@@ -86,7 +86,7 @@ static void test_modulo_bcast(void) {
 }
 
 /**
- * @brief Run the shared GPU graph-matching helper tests.
+ * Run the shared GPU graph-matching helper tests.
  * @return int
  */
 int main(void) {

@@ -1,6 +1,3 @@
-/**
- * REQUIRE: an assertion that evaluates its argument once and aborts on failure, even under NDEBUG.
- */
 #ifndef CML_TEST_REQUIRE_H
 #define CML_TEST_REQUIRE_H
 

@@ -174,9 +174,8 @@ static int test_enable_disable(void) {
 }
 
 /**
- * With PROCESS_REPLAY set and no PROCESS_REPLAY_DIR, records land in
- * <cml_temp_dir()>/cml_process_replay. Runs in a child because the env check happens once per
- * process, so it must precede every record.
+ * Without PROCESS_REPLAY_DIR, records go to cml_process_replay under the temp directory.
+ * @return (int)
  */
 static int test_env_default_dir_under_temp_dir(void) {
     pid_t pid = fork();

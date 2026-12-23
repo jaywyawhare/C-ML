@@ -1,6 +1,3 @@
-/**
- * Finite-difference gradient check for the fused tanh RNN cell weight gradient.
- */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>

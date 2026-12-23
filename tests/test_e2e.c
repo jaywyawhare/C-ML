@@ -136,8 +136,7 @@ static int test_kv_window_in_model_loop(void) {
 }
 
 /**
- * Serving forward adapter: prefill on position 0 (reset first), otherwise continue, writing the
- * last row's logits out.
+ * Serving callback: reset and prefill at position 0, else continue; writes the last row's logits.
  * @param model (void*)
  * @param tokens (const int*)
  * @param num_tokens (int)
