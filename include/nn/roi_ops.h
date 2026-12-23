@@ -9,10 +9,11 @@ extern "C" {
 #endif
 
 /**
- * RoIAlign forward (torchvision.ops.roi_align semantics) on realized f32 buffers; inference only
- * (no autograd). Each bin averages bilinear samples on a sampling_ratio x sampling_ratio grid
- * (adaptive ceil(roi_size / out_size) when sampling_ratio <= 0); aligned shifts box corners by
- * -0.5 pixel. Samples outside [-1, H] x [-1, W] contribute 0.
+ * RoIAlign (torchvision.ops.roi_align semantics) on f32 features; differentiable w.r.t. @p input
+ * (a custom autograd op whose backward scatters bilinearly like torchvision's). Each bin averages
+ * bilinear samples on a sampling_ratio x sampling_ratio grid (adaptive ceil(roi_size / out_size)
+ * when sampling_ratio <= 0); aligned shifts box corners by -0.5 pixel. Samples outside [-1, H] x
+ * [-1, W] contribute 0.
  * @param input (Tensor*) features [N, C, H, W]
  * @param rois (Tensor*) [K, 5] rows (batch_index, x1, y1, x2, y2) in input-image coordinates
  * @param out_h (int)
@@ -20,29 +21,40 @@ extern "C" {
  * @param spatial_scale (float) feature size / image size (e.g. 0.25 for stride 4)
  * @param sampling_ratio (int)
  * @param aligned (bool)
- * @return (Tensor*) caller-owned eager [K, C, out_h, out_w] (tensor_free), NULL on error
+ * @return (Tensor*) caller-owned realized [K, C, out_h, out_w] (tensor_free), NULL on error
  */
 Tensor* cml_roi_align(Tensor* input, Tensor* rois, int out_h, int out_w, float spatial_scale,
                       int sampling_ratio, bool aligned);
 
 /**
- * torchvision MultiScaleRoIAlign for the boxes of one image: level scales are
- * 2^round(log2(feature_h / img_h)), and each box is pooled from level
- * floor(4 + log2(sqrt(area) / 224) + 1e-6) clamped to the available levels (LevelMapper).
+ * torchvision MultiScaleRoIAlign: level scales are 2^round(log2(feature_h / img_h)), and each box
+ * is pooled from level floor(4 + log2(sqrt(area) / 224) + 1e-6) clamped to the available levels
+ * (LevelMapper). Differentiable w.r.t. every feature map: the levels are flattened and
+ * concatenated lazily (graph-owned) so the gradient reaches all of them through one custom op.
  * @param feats (Tensor**) [num_levels] feature maps [N, C, H_l, W_l], finest first
  * @param num_levels (int)
  * @param img_h (int) height of the image the boxes refer to
  * @param boxes (const float*) [n, 4] (x1, y1, x2, y2) in image coordinates
+ * @param batch_index (const int*) [n] image index of each box inside the feature maps, or NULL
+ *        when every box belongs to image 0
  * @param n (int)
- * @param batch_index (int) image index inside each feature map
  * @param out_size (int)
  * @param sampling_ratio (int)
  * @param aligned (bool) torchvision's MultiScaleRoIAlign uses false
- * @return (Tensor*) caller-owned eager [n, C, out_size, out_size], NULL on error
+ * @return (Tensor*) caller-owned realized [n, C, out_size, out_size], NULL on error
  */
 Tensor* cml_multiscale_roi_align(Tensor** feats, int num_levels, int img_h, const float* boxes,
-                                 int n, int batch_index, int out_size, int sampling_ratio,
+                                 const int* batch_index, int n, int out_size, int sampling_ratio,
                                  bool aligned);
+
+/**
+ * Intersection over union of two (x1, y1, x2, y2) boxes, inter / (area_a + area_b - inter)
+ * (torchvision box_iou).
+ * @param a (const float*) [4]
+ * @param b (const float*) [4]
+ * @return (float)
+ */
+float cml_box_iou(const float* a, const float* b);
 
 /**
  * Greedy (batched) non-maximum suppression with torchvision semantics: boxes (x1, y1, x2, y2),
@@ -72,6 +84,18 @@ int cml_nms(const float* boxes, const float* scores, const int* categories, int 
  */
 void cml_box_decode(const float* ref, const float* deltas, int n, const float* weights,
                     float max_log_scale, float* out);
+
+/**
+ * torchvision BoxCoder.encode_single: (dx, dy, dw, dh) = weights * (dcx / w, dcy / h,
+ * log(tw / w), log(th / h)) of each target box relative to its reference box.
+ * @param ref (const float*) [n, 4] reference boxes (anchors / proposals)
+ * @param target (const float*) [n, 4] matched ground-truth boxes
+ * @param n (int)
+ * @param weights (const float*) [4] (wx, wy, ww, wh)
+ * @param out (float*) [n, 4]
+ * @return (void)
+ */
+void cml_box_encode(const float* ref, const float* target, int n, const float* weights, float* out);
 
 /**
  * torchvision AnchorGenerator anchors for one feature map: cell anchors

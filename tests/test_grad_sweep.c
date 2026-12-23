@@ -5,6 +5,7 @@
 #include "cml.h"
 #include "ops/uops.h"
 #include "tensor/tensor_manipulation.h"
+#include "autograd/functional_transforms.h"
 #include "test_harness.h"
 
 #define MAX_N 256
@@ -648,6 +649,20 @@ static Tensor* rank9(Tensor* x) {
     return uop_square(uop_repeat_interleave(uop_tile(t, reps, 9), 2, 8));
 }
 
+/** @brief exp(row) * column over a mapped pair of slices. */
+static Tensor* vmap_body(Tensor** in, int n, void* ud) {
+    (void)n;
+    (void)ud;
+    return uop_mul(uop_exp(in[0]), in[1]);
+}
+
+/** @brief vmap over axis 1 of x and axis 0 of a constant, stacking on axis 1. */
+static Tensor* vmap_of(Tensor* x) {
+    Tensor* t = other(uop_fill((int[]){3, 2}, 2, 0.0f));
+    return cml_vmap(vmap_body, NULL, (Tensor*[]){x, t}, 2, (int[]){1, 0}, 1);
+}
+
+F(vmap, vmap_of(x))
 F(rope2, rope_of(x, 4))
 F(rope3_part, rope_of(x, 2))
 F(rope4, rope_of(x, 4))
@@ -983,6 +998,7 @@ static const SweepCase k_cases[] = {
     C1(vol_avgpool3d, 18),
     C1(vol_conv3d_dil, 36),
     C1(vol_convt2d_dil, 12),
+    C2(vmap, 2, 3),
     C2(rope2, 3, 4),
     C3(rope3_part, 2, 3, 3),
     C4(rope4, 1, 3, 2, 4),

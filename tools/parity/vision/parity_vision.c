@@ -335,7 +335,7 @@ static int run_model(const char* name, Module* model, SafeTensorsContext* in, Ou
             int size = s ? 14 : 7;
             for (int al = 0; al < 2 && rc == 0; al++) {
                 Tensor* y = cml_multiscale_roi_align(feats, 4, x->shape[2], tensor_data_ptr(boxes),
-                                                     n, 0, size, 2, al);
+                                                     NULL, n, size, 2, al);
                 char k[32];
                 snprintf(k, sizeof(k), "msroi%d_a%d", size, al);
                 rc = put(o, k, y);

@@ -213,6 +213,29 @@ static int rpn_proposals(const MaskRCNN* net, Tensor** obj, Tensor** del, int b,
 }
 
 /**
+ * RoIAlign over the FPN levels for @p n boxes of image @p b.
+ * @param feats (Tensor**)
+ * @param img_h (int)
+ * @param boxes (const float*)
+ * @param n (int)
+ * @param b (int)
+ * @param size (int)
+ * @param aligned (bool)
+ * @return (Tensor*)
+ */
+static Tensor* pool_image_rois(Tensor** feats, int img_h, const float* boxes, int n, int b,
+                               int size, bool aligned) {
+    int* image = cml_malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    for (int i = 0; image && i < n; i++)
+        image[i] = b;
+    Tensor* out = image ? cml_multiscale_roi_align(feats, ROI_LEVELS, img_h, boxes, image, n, size,
+                                                   2, aligned)
+                        : NULL;
+    cml_free(image);
+    return out;
+}
+
+/**
  * Box head + postprocess for one image: class softmax, per-class (10, 10, 5, 5) decoding,
  * clipping, score > thresh, small-box removal, per-class NMS and the top detections.
  * @param net (const MaskRCNN*)
@@ -233,8 +256,7 @@ static int box_head(const MaskRCNN* net, Tensor** feats, const float* props, int
     const MaskRCNNConfig* c = &net->cfg;
     int NC                  = c->num_classes;
     int R                   = c->roi_output_size;
-    Tensor* pooled =
-        cml_multiscale_roi_align(feats, ROI_LEVELS, img_h, props, P, b, R, 2, c->aligned);
+    Tensor* pooled          = pool_image_rois(feats, img_h, props, P, b, R, c->aligned);
     if (!pooled)
         return -1;
     int flat[2]    = {P, feats[0]->shape[1] * R * R};
@@ -317,8 +339,8 @@ static int box_head(const MaskRCNN* net, Tensor** feats, const float* props, int
  */
 static int mask_head(const MaskRCNN* net, Tensor** feats, const float* boxes, const float* labels,
                      int D, int b, int img_h, FloatBuf* masks) {
-    Tensor* pooled = cml_multiscale_roi_align(feats, ROI_LEVELS, img_h, boxes, D, b,
-                                              net->cfg.mask_output_size, 2, net->cfg.aligned);
+    Tensor* pooled =
+        pool_image_rois(feats, img_h, boxes, D, b, net->cfg.mask_output_size, net->cfg.aligned);
     if (!pooled)
         return -1;
     Tensor* x = module_forward(net->mask_fcn, pooled);
