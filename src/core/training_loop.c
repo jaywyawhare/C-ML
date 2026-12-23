@@ -428,6 +428,24 @@ void training_callbacks_create(TrainingCallbacks* callbacks) {
 }
 
 /**
+ * Default hyperparameters for the training-loop entry points.
+ * @return (TrainingConfig)
+ */
+static TrainingConfig default_training_config(void) {
+    return (TrainingConfig){.epochs                    = 10,
+                            .verbose                   = true,
+                            .use_progress_bar          = true,
+                            .scheduler                 = NULL,
+                            .callbacks                 = (TrainingCallbacks){0},
+                            .grad_clip_norm            = 0.0f,
+                            .early_stopping            = false,
+                            .early_stopping_patience   = 5,
+                            .early_stopping_min_delta  = 0.0f,
+                            .use_checkpointing         = false,
+                            .checkpoint_every_n_layers = 0};
+}
+
+/**
  * Fill a training config with sensible defaults (10 epochs, verbose, no clipping).
  * @param config (TrainingConfig*)
  * @return (void)
@@ -435,17 +453,7 @@ void training_callbacks_create(TrainingCallbacks* callbacks) {
 void training_config_default(TrainingConfig* config) {
     if (!config)
         return;
-    *config = (TrainingConfig){.epochs                    = 10,
-                               .verbose                   = true,
-                               .use_progress_bar          = true,
-                               .scheduler                 = NULL,
-                               .callbacks                 = (TrainingCallbacks){0},
-                               .grad_clip_norm            = 0.0f,
-                               .early_stopping            = false,
-                               .early_stopping_patience   = 5,
-                               .early_stopping_min_delta  = 0.0f,
-                               .use_checkpointing         = false,
-                               .checkpoint_every_n_layers = 0};
+    *config = default_training_config();
 }
 
 static ProgressCallback g_progress_callback = NULL;
@@ -497,24 +505,6 @@ void cml_print_progress_bar(float percent, const char* message) {
     if (g_progress_callback) {
         g_progress_callback(percent, g_progress_user_data);
     }
-}
-
-/**
- * Default hyperparameters for the training-loop entry points.
- * @return (TrainingConfig)
- */
-static TrainingConfig default_training_config(void) {
-    return (TrainingConfig){.epochs                    = 10,
-                            .verbose                   = true,
-                            .use_progress_bar          = true,
-                            .scheduler                 = NULL,
-                            .callbacks                 = (TrainingCallbacks){0},
-                            .grad_clip_norm            = 0.0f,
-                            .early_stopping            = false,
-                            .early_stopping_patience   = 5,
-                            .early_stopping_min_delta  = 0.0f,
-                            .use_checkpointing         = false,
-                            .checkpoint_every_n_layers = 0};
 }
 
 /**

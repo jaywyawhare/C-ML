@@ -352,6 +352,32 @@ void training_metrics_record_epoch(TrainingMetrics* metrics, size_t epoch, float
 }
 
 /**
+ * Allocate a lazily created loss/accuracy series pair, filled with INFINITY; false on OOM.
+ * @param losses (float**)
+ * @param accuracies (float**)
+ * @param n (size_t)
+ * @return (bool)
+ */
+static bool ensure_epoch_pair(float** losses, float** accuracies, size_t n) {
+    if (*losses)
+        return true;
+    *losses     = cml_malloc(n * sizeof(float));
+    *accuracies = cml_malloc(n * sizeof(float));
+    if (!*losses || !*accuracies) {
+        cml_free(*losses);
+        cml_free(*accuracies);
+        *losses     = NULL;
+        *accuracies = NULL;
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        (*losses)[i]     = INFINITY;
+        (*accuracies)[i] = INFINITY;
+    }
+    return true;
+}
+
+/**
  * Record an epoch's losses and accuracies; negative, inf or NaN test/validation pairs are ignored.
  * @param metrics (TrainingMetrics*)
  * @param epoch (size_t)
@@ -374,22 +400,8 @@ void training_metrics_record_epoch_full(TrainingMetrics* metrics, size_t epoch, 
 
     if (!isinf(test_loss) && !isinf(test_accuracy) && !isnan(test_loss) && !isnan(test_accuracy) &&
         test_loss >= 0.0f && test_accuracy >= 0.0f) {
-        if (!metrics->epoch_testing_losses) {
-            metrics->epoch_testing_losses     = cml_malloc(metrics->num_epochs * sizeof(float));
-            metrics->epoch_testing_accuracies = cml_malloc(metrics->num_epochs * sizeof(float));
-            if (metrics->epoch_testing_losses && metrics->epoch_testing_accuracies) {
-                for (size_t i = 0; i < metrics->num_epochs; i++) {
-                    metrics->epoch_testing_losses[i]     = INFINITY;
-                    metrics->epoch_testing_accuracies[i] = INFINITY;
-                }
-            } else {
-                cml_free(metrics->epoch_testing_losses);
-                cml_free(metrics->epoch_testing_accuracies);
-                metrics->epoch_testing_losses     = NULL;
-                metrics->epoch_testing_accuracies = NULL;
-            }
-        }
-        if (metrics->epoch_testing_losses && metrics->epoch_testing_accuracies) {
+        if (ensure_epoch_pair(&metrics->epoch_testing_losses, &metrics->epoch_testing_accuracies,
+                              metrics->num_epochs)) {
             metrics->epoch_testing_losses[epoch]     = test_loss;
             metrics->epoch_testing_accuracies[epoch] = test_accuracy;
         }
@@ -397,22 +409,8 @@ void training_metrics_record_epoch_full(TrainingMetrics* metrics, size_t epoch, 
 
     if (!isinf(val_loss) && !isinf(val_accuracy) && !isnan(val_loss) && !isnan(val_accuracy) &&
         val_loss >= 0.0f && val_accuracy >= 0.0f) {
-        if (!metrics->epoch_validation_losses) {
-            metrics->epoch_validation_losses     = cml_malloc(metrics->num_epochs * sizeof(float));
-            metrics->epoch_validation_accuracies = cml_malloc(metrics->num_epochs * sizeof(float));
-            if (metrics->epoch_validation_losses && metrics->epoch_validation_accuracies) {
-                for (size_t i = 0; i < metrics->num_epochs; i++) {
-                    metrics->epoch_validation_losses[i]     = INFINITY;
-                    metrics->epoch_validation_accuracies[i] = INFINITY;
-                }
-            } else {
-                cml_free(metrics->epoch_validation_losses);
-                cml_free(metrics->epoch_validation_accuracies);
-                metrics->epoch_validation_losses     = NULL;
-                metrics->epoch_validation_accuracies = NULL;
-            }
-        }
-        if (metrics->epoch_validation_losses && metrics->epoch_validation_accuracies) {
+        if (ensure_epoch_pair(&metrics->epoch_validation_losses,
+                              &metrics->epoch_validation_accuracies, metrics->num_epochs)) {
             metrics->epoch_validation_losses[epoch]     = val_loss;
             metrics->epoch_validation_accuracies[epoch] = val_accuracy;
         }
@@ -426,6 +424,17 @@ void training_metrics_record_epoch_full(TrainingMetrics* metrics, size_t epoch, 
 }
 
 /**
+ * Replace an owned string with a copy of src, or NULL.
+ * @param dst (char**)
+ * @param src (const char*)
+ * @return (void)
+ */
+static void replace_string(char** dst, const char* src) {
+    cml_free(*dst);
+    *dst = src ? cml_strdup(src) : NULL;
+}
+
+/**
  * Replace the stored model summary string with a copy of `summary` (or NULL).
  * @param metrics (TrainingMetrics*)
  * @param summary (const char*)
@@ -435,20 +444,7 @@ void training_metrics_set_summary(TrainingMetrics* metrics, const char* summary)
     if (!metrics)
         return;
 
-    if (metrics->model_summary) {
-        cml_free(metrics->model_summary);
-    }
-
-    if (summary) {
-        size_t len             = strlen(summary);
-        metrics->model_summary = cml_malloc(len + 1);
-        if (metrics->model_summary) {
-            memcpy(metrics->model_summary, summary, len);
-            metrics->model_summary[len] = '\0';
-        }
-    } else {
-        metrics->model_summary = NULL;
-    }
+    replace_string(&metrics->model_summary, summary);
 }
 
 /**
@@ -492,20 +488,7 @@ void training_metrics_set_learning_rate(TrainingMetrics* metrics, float lr, cons
         return;
     metrics->learning_rate = lr;
 
-    if (metrics->lr_schedule) {
-        cml_free(metrics->lr_schedule);
-    }
-
-    if (scheduler) {
-        size_t len           = strlen(scheduler);
-        metrics->lr_schedule = cml_malloc(len + 1);
-        if (metrics->lr_schedule) {
-            memcpy(metrics->lr_schedule, scheduler, len);
-            metrics->lr_schedule[len] = '\0';
-        }
-    } else {
-        metrics->lr_schedule = NULL;
-    }
+    replace_string(&metrics->lr_schedule, scheduler);
 }
 
 /**
@@ -518,20 +501,7 @@ void training_metrics_set_lr_schedule_params(TrainingMetrics* metrics, const cha
     if (!metrics)
         return;
 
-    if (metrics->lr_schedule_params) {
-        cml_free(metrics->lr_schedule_params);
-    }
-
-    if (params) {
-        size_t len                  = strlen(params);
-        metrics->lr_schedule_params = cml_malloc(len + 1);
-        if (metrics->lr_schedule_params) {
-            memcpy(metrics->lr_schedule_params, params, len);
-            metrics->lr_schedule_params[len] = '\0';
-        }
-    } else {
-        metrics->lr_schedule_params = NULL;
-    }
+    replace_string(&metrics->lr_schedule_params, params);
 }
 
 /**
@@ -987,22 +957,10 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
             json_num(metrics->gradient_norm > 0.0f ? metrics->gradient_norm : 0.0f));
     fprintf(f, "  \"loss_reduction_rate\": %.6f,\n", json_num(loss_reduction_rate));
     fprintf(f, "  \"loss_stability\": %.8f,\n", json_num(loss_stability));
-    fputs("  \"epoch_training_losses\": [", f);
-    for (size_t i = 0; i < num_epochs_to_export; i++) {
-        if (i > 0)
-            fputs(", ", f);
-        fprintf(f, "%.6f", json_num(metrics->epoch_training_losses[i]));
-    }
-    fputs("],\n", f);
-
-    fputs("  \"epoch_training_accuracies\": [", f);
-    for (size_t i = 0; i < num_epochs_to_export; i++) {
-        if (i > 0)
-            fputs(", ", f);
-        fprintf(f, "%.6f", json_num(metrics->epoch_training_accuracies[i]));
-    }
-    fputs("],\n", f);
-
+    export_epoch_series(f, "epoch_training_losses", metrics->epoch_training_losses,
+                        num_epochs_to_export);
+    export_epoch_series(f, "epoch_training_accuracies", metrics->epoch_training_accuracies,
+                        num_epochs_to_export);
     export_epoch_series(f, "epoch_validation_losses", metrics->epoch_validation_losses,
                         num_epochs_to_export);
     export_epoch_series(f, "epoch_validation_accuracies", metrics->epoch_validation_accuracies,
@@ -1044,29 +1002,10 @@ int training_metrics_export_json(const TrainingMetrics* metrics, const char* pat
         }
 
         if (has_test_data) {
-            fputs("  \"epoch_testing_losses\": [", f);
-            for (size_t i = 0; i < num_epochs_to_export; i++) {
-                if (i > 0)
-                    fputs(", ", f);
-                float val = (isinf(metrics->epoch_testing_losses[i]) ||
-                             isnan(metrics->epoch_testing_losses[i]))
-                                ? 0.0f
-                                : metrics->epoch_testing_losses[i];
-                fprintf(f, "%.6f", (double)val);
-            }
-            fputs("],\n", f);
-
-            fputs("  \"epoch_testing_accuracies\": [", f);
-            for (size_t i = 0; i < num_epochs_to_export; i++) {
-                if (i > 0)
-                    fputs(", ", f);
-                float val = (isinf(metrics->epoch_testing_accuracies[i]) ||
-                             isnan(metrics->epoch_testing_accuracies[i]))
-                                ? 0.0f
-                                : metrics->epoch_testing_accuracies[i];
-                fprintf(f, "%.6f", (double)val);
-            }
-            fputs("],\n", f);
+            export_epoch_series(f, "epoch_testing_losses", metrics->epoch_testing_losses,
+                                num_epochs_to_export);
+            export_epoch_series(f, "epoch_testing_accuracies", metrics->epoch_testing_accuracies,
+                                num_epochs_to_export);
         }
     }
     if (metrics->model_summary && strstr(metrics->model_summary, "\"layers\"")) {
@@ -1237,33 +1176,46 @@ void training_metrics_free(TrainingMetrics* metrics) {
     if (!metrics)
         return;
 
-    if (metrics->epoch_training_losses)
-        cml_free(metrics->epoch_training_losses);
-    if (metrics->epoch_training_accuracies)
-        cml_free(metrics->epoch_training_accuracies);
-    if (metrics->epoch_testing_losses)
-        cml_free(metrics->epoch_testing_losses);
-    if (metrics->epoch_testing_accuracies)
-        cml_free(metrics->epoch_testing_accuracies);
-    if (metrics->epoch_validation_losses)
-        cml_free(metrics->epoch_validation_losses);
-    if (metrics->epoch_validation_accuracies)
-        cml_free(metrics->epoch_validation_accuracies);
-    if (metrics->epoch_times)
-        cml_free(metrics->epoch_times);
-    if (metrics->epoch_learning_rates)
-        cml_free(metrics->epoch_learning_rates);
-    if (metrics->model_summary)
-        cml_free(metrics->model_summary);
-    if (metrics->lr_schedule)
-        cml_free(metrics->lr_schedule);
-    if (metrics->lr_schedule_params)
-        cml_free(metrics->lr_schedule_params);
-    if (metrics->epoch_grad_dist)
-        cml_free(metrics->epoch_grad_dist);
-    if (metrics->epoch_weight_dist)
-        cml_free(metrics->epoch_weight_dist);
+    cml_free(metrics->epoch_training_losses);
+    cml_free(metrics->epoch_training_accuracies);
+    cml_free(metrics->epoch_testing_losses);
+    cml_free(metrics->epoch_testing_accuracies);
+    cml_free(metrics->epoch_validation_losses);
+    cml_free(metrics->epoch_validation_accuracies);
+    cml_free(metrics->epoch_times);
+    cml_free(metrics->epoch_learning_rates);
+    cml_free(metrics->model_summary);
+    cml_free(metrics->lr_schedule);
+    cml_free(metrics->lr_schedule_params);
+    cml_free(metrics->epoch_grad_dist);
+    cml_free(metrics->epoch_weight_dist);
     cml_free(metrics);
+}
+
+/**
+ * Fraction of samples whose float32 output falls on the target's side of 0.5; 0 if unusable.
+ * @param outputs (Tensor*)
+ * @param targets (Tensor*)
+ * @param num_samples (int)
+ * @return (float)
+ */
+static float binary_accuracy(Tensor* outputs, Tensor* targets, int num_samples) {
+    float* output_data = (float*)tensor_data_ptr(outputs);
+    float* target_data = (float*)tensor_data_ptr(targets);
+    int correct        = 0;
+
+    if (output_data && target_data && outputs->dtype == DTYPE_FLOAT32 &&
+        targets->dtype == DTYPE_FLOAT32 && num_samples > 0 &&
+        outputs->numel >= (size_t)num_samples && targets->numel >= (size_t)num_samples) {
+        for (int i = 0; i < num_samples; i++) {
+            float pred   = output_data[i];
+            float target = target_data[i];
+            if ((target > 0.5f && pred > 0.5f) || (target <= 0.5f && pred <= 0.5f)) {
+                correct++;
+            }
+        }
+    }
+    return num_samples > 0 ? (float)correct / (float)num_samples : 0.0f;
 }
 
 /**
@@ -1297,23 +1249,7 @@ int training_metrics_step(Module* model, Tensor* X, Tensor* y, Tensor* (*loss_fn
         LOG_ERROR("Forward pass failed");
         return -1;
     }
-    float* output_data = (float*)tensor_data_ptr(outputs);
-    float* target_data = (float*)tensor_data_ptr(y);
-    int correct        = 0;
-    int num_samples    = X->ndim > 0 ? X->shape[0] : 1;
-
-    if (output_data && target_data && outputs->dtype == DTYPE_FLOAT32 &&
-        y->dtype == DTYPE_FLOAT32 && num_samples > 0 && outputs->numel >= (size_t)num_samples &&
-        y->numel >= (size_t)num_samples) {
-        for (int i = 0; i < num_samples; i++) {
-            float pred   = output_data[i];
-            float target = target_data[i];
-            if ((target > 0.5f && pred > 0.5f) || (target <= 0.5f && pred <= 0.5f)) {
-                correct++;
-            }
-        }
-    }
-    float accuracy = num_samples > 0 ? (float)correct / (float)num_samples : 0.0f;
+    float accuracy = binary_accuracy(outputs, y, X->ndim > 0 ? X->shape[0] : 1);
     *accuracy_out  = accuracy;
     Tensor* loss   = loss_fn(outputs, y);
     if (!loss) {
@@ -1645,24 +1581,10 @@ void training_metrics_auto_capture_train_accuracy(float train_accuracy) {
 void training_metrics_auto_capture_validation(float val_loss, float val_accuracy) {
     if (!g_global_metrics)
         return;
-    if (!g_global_metrics->epoch_validation_losses) {
-        g_global_metrics->epoch_validation_losses =
-            cml_malloc(g_global_metrics->num_epochs * sizeof(float));
-        g_global_metrics->epoch_validation_accuracies =
-            cml_malloc(g_global_metrics->num_epochs * sizeof(float));
-        if (!g_global_metrics->epoch_validation_losses ||
-            !g_global_metrics->epoch_validation_accuracies) {
-            cml_free(g_global_metrics->epoch_validation_losses);
-            cml_free(g_global_metrics->epoch_validation_accuracies);
-            g_global_metrics->epoch_validation_losses     = NULL;
-            g_global_metrics->epoch_validation_accuracies = NULL;
-            return;
-        }
-        for (size_t i = 0; i < g_global_metrics->num_epochs; i++) {
-            g_global_metrics->epoch_validation_losses[i]     = INFINITY;
-            g_global_metrics->epoch_validation_accuracies[i] = INFINITY;
-        }
-    }
+    if (!ensure_epoch_pair(&g_global_metrics->epoch_validation_losses,
+                           &g_global_metrics->epoch_validation_accuracies,
+                           g_global_metrics->num_epochs))
+        return;
     training_metrics_ensure_capacity(g_global_metrics, g_current_epoch + 1);
     size_t epoch_index = g_current_epoch > 0 ? g_current_epoch - 1 : 0;
     if (epoch_index < g_global_metrics->num_epochs) {
@@ -1680,24 +1602,10 @@ void training_metrics_auto_capture_validation(float val_loss, float val_accuracy
 void training_metrics_auto_capture_test(float test_loss, float test_accuracy) {
     if (!g_global_metrics)
         return;
-    if (!g_global_metrics->epoch_testing_losses) {
-        g_global_metrics->epoch_testing_losses =
-            cml_malloc(g_global_metrics->num_epochs * sizeof(float));
-        g_global_metrics->epoch_testing_accuracies =
-            cml_malloc(g_global_metrics->num_epochs * sizeof(float));
-        if (!g_global_metrics->epoch_testing_losses ||
-            !g_global_metrics->epoch_testing_accuracies) {
-            cml_free(g_global_metrics->epoch_testing_losses);
-            cml_free(g_global_metrics->epoch_testing_accuracies);
-            g_global_metrics->epoch_testing_losses     = NULL;
-            g_global_metrics->epoch_testing_accuracies = NULL;
-            return;
-        }
-        for (size_t i = 0; i < g_global_metrics->num_epochs; i++) {
-            g_global_metrics->epoch_testing_losses[i]     = INFINITY;
-            g_global_metrics->epoch_testing_accuracies[i] = INFINITY;
-        }
-    }
+    if (!ensure_epoch_pair(&g_global_metrics->epoch_testing_losses,
+                           &g_global_metrics->epoch_testing_accuracies,
+                           g_global_metrics->num_epochs))
+        return;
     training_metrics_ensure_capacity(g_global_metrics, g_global_metrics->num_epochs);
 
     size_t last_epoch = g_global_metrics->num_epochs > 0 ? g_global_metrics->num_epochs - 1 : 0;
@@ -1739,23 +1647,7 @@ int training_metrics_evaluate_dataset(Module* model, Dataset* dataset,
     if (tensor_data_ptr(loss) && loss->numel > 0) {
         loss_value = tensor_get_float(loss, 0);
     }
-    float* output_data = (float*)tensor_data_ptr(outputs);
-    float* target_data = (float*)tensor_data_ptr(dataset->y);
-    int correct        = 0;
-    int num_samples    = dataset->num_samples;
-
-    if (output_data && target_data && outputs->dtype == DTYPE_FLOAT32 &&
-        dataset->y->dtype == DTYPE_FLOAT32 && num_samples > 0 &&
-        outputs->numel >= (size_t)num_samples && dataset->y->numel >= (size_t)num_samples) {
-        for (int i = 0; i < num_samples; i++) {
-            float pred   = output_data[i];
-            float target = target_data[i];
-            if ((target > 0.5f && pred > 0.5f) || (target <= 0.5f && pred <= 0.5f)) {
-                correct++;
-            }
-        }
-    }
-    float accuracy = num_samples > 0 ? (float)correct / (float)num_samples : 0.0f;
+    float accuracy = binary_accuracy(outputs, dataset->y, dataset->num_samples);
     if (is_validation) {
         training_metrics_auto_capture_validation(loss_value, accuracy);
     } else {

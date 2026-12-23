@@ -319,35 +319,41 @@ static int operand_int_list(Tensor* t, int* out, int max) {
     return n;
 }
 
-/**
- * ONNX Add: elementwise sum of inputs 0 and 1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_add(const CMLONNXNode* n, TensorMap* m) {
-    return uop_add(inp(n, m, 0), inp(n, m, 1));
-}
+#define ONNX_UNARY(name, uop)                                                                      \
+    static Tensor* name(const CMLONNXNode* n, TensorMap* m) { return uop(inp(n, m, 0)); }
 
-/**
- * ONNX Sub: elementwise difference of inputs 0 and 1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_sub(const CMLONNXNode* n, TensorMap* m) {
-    return uop_sub(inp(n, m, 0), inp(n, m, 1));
-}
+#define ONNX_BINARY(name, uop)                                                                     \
+    static Tensor* name(const CMLONNXNode* n, TensorMap* m) {                                      \
+        return uop(inp(n, m, 0), inp(n, m, 1));                                                    \
+    }
 
-/**
- * ONNX Mul: elementwise product of inputs 0 and 1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_mul(const CMLONNXNode* n, TensorMap* m) {
-    return uop_mul(inp(n, m, 0), inp(n, m, 1));
-}
+ONNX_BINARY(op_add, uop_add)
+ONNX_BINARY(op_sub, uop_sub)
+ONNX_BINARY(op_mul, uop_mul)
+ONNX_BINARY(op_matmul, uop_matmul)
+ONNX_BINARY(op_less, uop_cmplt)
+ONNX_BINARY(op_greater, uop_cmpgt)
+ONNX_BINARY(op_equal, uop_cmpeq)
+ONNX_BINARY(op_less_equal, uop_cmple)
+ONNX_BINARY(op_greater_equal, uop_cmpge)
+ONNX_BINARY(op_pow, uop_pow)
+
+ONNX_UNARY(op_relu, uop_relu)
+ONNX_UNARY(op_sigmoid, uop_sigmoid)
+ONNX_UNARY(op_tanh, uop_tanh)
+ONNX_UNARY(op_exp, uop_exp)
+ONNX_UNARY(op_log, uop_log)
+ONNX_UNARY(op_sqrt, uop_sqrt)
+ONNX_UNARY(op_neg, uop_neg)
+ONNX_UNARY(op_abs, uop_abs)
+ONNX_UNARY(op_sin, uop_sin)
+ONNX_UNARY(op_cos, uop_cos)
+ONNX_UNARY(op_erf, uop_erf)
+ONNX_UNARY(op_reciprocal, uop_recip)
+ONNX_UNARY(op_floor, uop_floor)
+ONNX_UNARY(op_ceil, uop_ceil)
+ONNX_UNARY(op_round, uop_round)
+ONNX_UNARY(op_sign, uop_sign)
 
 /**
  * ONNX Div: elementwise quotient of inputs 0 and 1, truncated toward zero for integers.
@@ -363,80 +369,6 @@ static Tensor* op_div(const CMLONNXNode* n, TensorMap* m) {
     Tensor* rest = uop_mod(a, b);
     return rest ? uop_idiv(uop_sub(a, rest), b) : NULL;
 }
-
-/**
- * ONNX MatMul: matrix product of inputs 0 and 1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_matmul(const CMLONNXNode* n, TensorMap* m) {
-    return uop_matmul(inp(n, m, 0), inp(n, m, 1));
-}
-
-/**
- * ONNX Relu: elementwise max(x, 0).
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_relu(const CMLONNXNode* n, TensorMap* m) { return uop_relu(inp(n, m, 0)); }
-
-/**
- * ONNX Sigmoid: elementwise logistic activation.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_sigmoid(const CMLONNXNode* n, TensorMap* m) { return uop_sigmoid(inp(n, m, 0)); }
-
-/**
- * ONNX Tanh: elementwise hyperbolic tangent.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_tanh(const CMLONNXNode* n, TensorMap* m) { return uop_tanh(inp(n, m, 0)); }
-
-/**
- * ONNX Exp: elementwise natural exponential.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_exp(const CMLONNXNode* n, TensorMap* m) { return uop_exp(inp(n, m, 0)); }
-
-/**
- * ONNX Log: elementwise natural logarithm.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_log(const CMLONNXNode* n, TensorMap* m) { return uop_log(inp(n, m, 0)); }
-
-/**
- * ONNX Sqrt: elementwise square root.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_sqrt(const CMLONNXNode* n, TensorMap* m) { return uop_sqrt(inp(n, m, 0)); }
-
-/**
- * ONNX Neg: elementwise negation.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_neg(const CMLONNXNode* n, TensorMap* m) { return uop_neg(inp(n, m, 0)); }
-
-/**
- * ONNX Abs: elementwise absolute value.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_abs(const CMLONNXNode* n, TensorMap* m) { return uop_abs(inp(n, m, 0)); }
 
 /**
  * ONNX Softmax over the `axis` attribute (default -1).
@@ -917,72 +849,6 @@ static Tensor* op_conv_transpose(const CMLONNXNode* n, TensorMap* m) {
 }
 
 /**
- * ONNX Sin: elementwise sine.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_sin(const CMLONNXNode* n, TensorMap* m) { return uop_sin(inp(n, m, 0)); }
-
-/**
- * ONNX Cos: elementwise cosine.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_cos(const CMLONNXNode* n, TensorMap* m) { return uop_cos(inp(n, m, 0)); }
-
-/**
- * ONNX Less: elementwise input0 < input1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_less(const CMLONNXNode* n, TensorMap* m) {
-    return uop_cmplt(inp(n, m, 0), inp(n, m, 1));
-}
-
-/**
- * ONNX Greater: elementwise input0 > input1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_greater(const CMLONNXNode* n, TensorMap* m) {
-    return uop_cmpgt(inp(n, m, 0), inp(n, m, 1));
-}
-
-/**
- * ONNX Equal: elementwise input0 == input1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_equal(const CMLONNXNode* n, TensorMap* m) {
-    return uop_cmpeq(inp(n, m, 0), inp(n, m, 1));
-}
-
-/**
- * ONNX LessOrEqual: elementwise input0 <= input1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_less_equal(const CMLONNXNode* n, TensorMap* m) {
-    return uop_cmple(inp(n, m, 0), inp(n, m, 1));
-}
-
-/**
- * ONNX GreaterOrEqual: elementwise input0 >= input1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_greater_equal(const CMLONNXNode* n, TensorMap* m) {
-    return uop_cmpge(inp(n, m, 0), inp(n, m, 1));
-}
-
-/**
  * ONNX HardSigmoid: supported only with the default alpha=0.2, beta=0.5; else error.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
@@ -1001,24 +867,37 @@ static Tensor* op_hard_sigmoid(const CMLONNXNode* n, TensorMap* m) {
 }
 
 /**
+ * Shared body for MaxPool/AveragePool over a 4-D NCHW input.
+ * @param n (const CMLONNXNode*)
+ * @param m (TensorMap*)
+ * @param who (const char*) - ONNX op name, for the log
+ * @param fn (Tensor* (*)(Tensor*, Pool2DParams*))
+ * @return (Tensor*)
+ */
+static Tensor* run_pool2d(const CMLONNXNode* n, TensorMap* m, const char* who,
+                          Tensor* (*fn)(Tensor*, Pool2DParams*)) {
+    Tensor* x = inp(n, m, 0);
+    if (!x)
+        return NULL;
+    if (x->ndim != 4) {
+        LOG_ERROR("onnx_ops: %s expects a 4-D NCHW input, got %d dims", who, x->ndim);
+        return NULL;
+    }
+
+    Pool2DParams p;
+    if (!pool_params_from_node(n, x, &p, who))
+        return NULL;
+    return fn(x, &p);
+}
+
+/**
  * ONNX MaxPool over a 4-D NCHW input, parameters via pool_params_from_node.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
  * @return (Tensor*)
  */
 static Tensor* op_maxpool(const CMLONNXNode* n, TensorMap* m) {
-    Tensor* x = inp(n, m, 0);
-    if (!x)
-        return NULL;
-    if (x->ndim != 4) {
-        LOG_ERROR("onnx_ops: MaxPool expects a 4-D NCHW input, got %d dims", x->ndim);
-        return NULL;
-    }
-
-    Pool2DParams p;
-    if (!pool_params_from_node(n, x, &p, "MaxPool"))
-        return NULL;
-    return uop_maxpool2d(x, &p);
+    return run_pool2d(n, m, "MaxPool", uop_maxpool2d);
 }
 
 /**
@@ -1028,18 +907,7 @@ static Tensor* op_maxpool(const CMLONNXNode* n, TensorMap* m) {
  * @return (Tensor*)
  */
 static Tensor* op_avgpool(const CMLONNXNode* n, TensorMap* m) {
-    Tensor* x = inp(n, m, 0);
-    if (!x)
-        return NULL;
-    if (x->ndim != 4) {
-        LOG_ERROR("onnx_ops: AveragePool expects a 4-D NCHW input, got %d dims", x->ndim);
-        return NULL;
-    }
-
-    Pool2DParams p;
-    if (!pool_params_from_node(n, x, &p, "AveragePool"))
-        return NULL;
-    return uop_avgpool2d(x, &p);
+    return run_pool2d(n, m, "AveragePool", uop_avgpool2d);
 }
 
 /**
@@ -1114,52 +982,25 @@ static Tensor* op_squeeze(const CMLONNXNode* n, TensorMap* m) {
 
     int acount          = 0;
     const int64_t* axes = attr_ints(n, "axes", &acount);
+    bool from_attr      = axes && acount > 0;
+    Tensor* axes_tensor = from_attr ? NULL : inp(n, m, 1);
+    int axbuf[8];
+    if (axes_tensor)
+        acount = operand_int_list(axes_tensor, axbuf, 8);
 
     int new_shape[8];
     int new_ndim = 0;
-
-    if (axes && acount > 0) {
-        for (int i = 0; i < x->ndim && new_ndim < 8; i++) {
-            bool squeeze = false;
-            for (int j = 0; j < acount; j++) {
-                int ax = (int)axes[j];
-                if (ax < 0)
-                    ax += x->ndim;
-                if (ax == i && x->shape[i] == 1) {
-                    squeeze = true;
-                    break;
-                }
-            }
-            if (!squeeze)
-                new_shape[new_ndim++] = x->shape[i];
-        }
-    } else {
-        Tensor* axes_tensor = inp(n, m, 1);
-        if (axes_tensor) {
-            int axbuf[8];
-            int ac = operand_int_list(axes_tensor, axbuf, 8);
-            if (ac < 0)
-                ac = 0;
-            for (int i = 0; i < x->ndim && new_ndim < 8; i++) {
-                bool squeeze = false;
-                for (int j = 0; j < ac; j++) {
-                    int ax = axbuf[j];
-                    if (ax < 0)
-                        ax += x->ndim;
-                    if (ax == i && x->shape[i] == 1) {
-                        squeeze = true;
-                        break;
-                    }
-                }
-                if (!squeeze)
-                    new_shape[new_ndim++] = x->shape[i];
-            }
-        } else {
-            for (int i = 0; i < x->ndim && new_ndim < 8; i++) {
-                if (x->shape[i] != 1)
-                    new_shape[new_ndim++] = x->shape[i];
+    for (int i = 0; i < x->ndim && new_ndim < 8; i++) {
+        bool squeeze = x->shape[i] == 1;
+        if (squeeze && (from_attr || axes_tensor)) {
+            squeeze = false;
+            for (int j = 0; j < acount && !squeeze; j++) {
+                int ax  = from_attr ? (int)axes[j] : axbuf[j];
+                squeeze = (ax < 0 ? ax + x->ndim : ax) == i;
             }
         }
+        if (!squeeze)
+            new_shape[new_ndim++] = x->shape[i];
     }
 
     if (new_ndim == 0) {
@@ -2186,14 +2027,6 @@ static Tensor* op_argmax(const CMLONNXNode* n, TensorMap* m) {
 }
 
 /**
- * ONNX Erf: elementwise Gauss error function.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_erf(const CMLONNXNode* n, TensorMap* m) { return uop_erf(inp(n, m, 0)); }
-
-/**
  * ONNX LeakyRelu with negative-slope `alpha` (default 0.01).
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
@@ -2362,56 +2195,6 @@ static Tensor* op_split(const CMLONNXNode* n, TensorMap* m) {
     }
     return first;
 }
-
-/**
- * ONNX Pow: elementwise input0 raised to input1.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_pow(const CMLONNXNode* n, TensorMap* m) {
-    return uop_pow(inp(n, m, 0), inp(n, m, 1));
-}
-
-/**
- * ONNX Reciprocal: elementwise 1/x.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_reciprocal(const CMLONNXNode* n, TensorMap* m) { return uop_recip(inp(n, m, 0)); }
-
-/**
- * ONNX Floor: elementwise round toward negative infinity.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_floor(const CMLONNXNode* n, TensorMap* m) { return uop_floor(inp(n, m, 0)); }
-
-/**
- * ONNX Ceil: elementwise round toward positive infinity.
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_ceil(const CMLONNXNode* n, TensorMap* m) { return uop_ceil(inp(n, m, 0)); }
-
-/**
- * ONNX Round: elementwise round to nearest (ties to even).
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_round(const CMLONNXNode* n, TensorMap* m) { return uop_round(inp(n, m, 0)); }
-
-/**
- * ONNX Sign: elementwise sign (-1, 0, or +1).
- * @param n (const CMLONNXNode*)
- * @param m (TensorMap*)
- * @return (Tensor*)
- */
-static Tensor* op_sign(const CMLONNXNode* n, TensorMap* m) { return uop_sign(inp(n, m, 0)); }
 
 typedef Tensor* (*binary_fn)(Tensor*, Tensor*);
 
