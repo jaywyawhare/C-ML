@@ -73,14 +73,8 @@ CMLKernelEntry* cml_kernel_cache_lookup_ir(CMLKernelCache* cache, CMLGraph_t ir,
 
 int cml_kernel_cache_insert(CMLKernelCache* cache, uint64_t hash, CMLKernelBackend backend,
                             void* compiled, size_t memory_size);
-int cml_kernel_cache_insert_ir(CMLKernelCache* cache, CMLGraph_t ir, Tensor** inputs,
-                               int num_inputs, CMLKernelBackend backend, void* compiled,
-                               size_t memory_size);
-
-int cml_kernel_cache_remove(CMLKernelCache* cache, uint64_t hash);
 
 int cml_kernel_cache_evict_lru(CMLKernelCache* cache);
-int cml_kernel_cache_enforce_limits(CMLKernelCache* cache);
 
 void kernel_cache_stats(CMLKernelCache* cache, size_t* hits, size_t* misses, size_t* count,
                         size_t* memory);

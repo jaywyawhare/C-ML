@@ -7,8 +7,6 @@
 extern "C" {
 #endif
 
-bool cml_xmx_available(void);
-
 typedef struct CMLXMXConfig {
     int dpas_depth;
     int exec_size;

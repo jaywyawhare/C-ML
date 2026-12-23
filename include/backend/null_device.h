@@ -48,13 +48,6 @@ void cml_null_device_copy(CMLNullDevice* dev, void* dst, const void* src, size_t
 int cml_null_device_launch_kernel(CMLNullDevice* dev, const char* kernel_name, size_t grid[3],
                                   size_t block[3]);
 
-/**
- * Measures dispatch overhead only
- * @param dev (CMLNullDevice*)
- * @param ir (CMLGraph_t)
- * @return (int)
- */
-int cml_null_device_execute(CMLNullDevice* dev, CMLGraph_t ir);
 CMLNullDeviceStats cml_null_device_get_stats(const CMLNullDevice* dev);
 void cml_null_device_reset_stats(CMLNullDevice* dev);
 

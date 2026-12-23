@@ -286,83 +286,6 @@ int cml_kernel_cache_insert(CMLKernelCache* cache, uint64_t hash, CMLKernelBacke
 }
 
 /**
- * Insert a compiled kernel keyed on an IR graph, recording its op and io counts.
- * @param cache (CMLKernelCache*)
- * @param ir (CMLGraph_t)
- * @param inputs (Tensor**)
- * @param num_inputs (int)
- * @param backend (CMLKernelBackend)
- * @param compiled (void*)
- * @param memory_size (size_t)
- * @return (int)
- */
-int cml_kernel_cache_insert_ir(CMLKernelCache* cache, CMLGraph_t ir, Tensor** inputs,
-                               int num_inputs, CMLKernelBackend backend, void* compiled,
-                               size_t memory_size) {
-    uint64_t hash = cml_kernel_cache_compute_hash(ir, inputs, num_inputs, backend);
-
-    int result = cml_kernel_cache_insert(cache, hash, backend, compiled, memory_size);
-
-    if (result == 0 && ir) {
-        pthread_mutex_lock(&cache->lock);
-
-        size_t bucket_idx     = hash % cache->num_buckets;
-        CMLKernelEntry* entry = cache->buckets[bucket_idx];
-        while (entry) {
-            if (entry->hash == hash) {
-                entry->num_ops      = (int)ir->node_count;
-                entry->num_inputs   = num_inputs;
-                struct IRNode* node = ir->head;
-                while (node && node->next)
-                    node = node->next;
-                entry->num_outputs = node ? 1 : 0;
-                break;
-            }
-            entry = entry->next;
-        }
-
-        pthread_mutex_unlock(&cache->lock);
-    }
-
-    return result;
-}
-
-/**
- * Remove and free the entry matching @p hash; returns -1 if absent.
- * @param cache (CMLKernelCache*)
- * @param hash (uint64_t)
- * @return (int)
- */
-int cml_kernel_cache_remove(CMLKernelCache* cache, uint64_t hash) {
-    if (!cache)
-        return -1;
-
-    pthread_mutex_lock(&cache->lock);
-
-    size_t bucket_idx   = hash % cache->num_buckets;
-    CMLKernelEntry** pp = &cache->buckets[bucket_idx];
-
-    while (*pp) {
-        if ((*pp)->hash == hash) {
-            CMLKernelEntry* entry = *pp;
-            *pp                   = entry->next;
-
-            cache->count--;
-            cache->total_memory -= entry->memory_size;
-
-            free_entry(entry);
-
-            pthread_mutex_unlock(&cache->lock);
-            return 0;
-        }
-        pp = &(*pp)->next;
-    }
-
-    pthread_mutex_unlock(&cache->lock);
-    return -1;
-}
-
-/**
  * Evict the single least-recently-used entry.
  * @param cache (CMLKernelCache*)
  * @return (int)
@@ -415,36 +338,6 @@ static int evict_lru_locked(CMLKernelCache* cache) {
     free_entry(lru_entry);
 
     return 0;
-}
-
-/**
- * Evict LRU entries until entry and memory limits hold; returns the number evicted.
- * @param cache (CMLKernelCache*)
- * @return (int)
- */
-int cml_kernel_cache_enforce_limits(CMLKernelCache* cache) {
-    if (!cache)
-        return 0;
-
-    int evicted = 0;
-
-    pthread_mutex_lock(&cache->lock);
-
-    while (cache->max_entries > 0 && cache->count > cache->max_entries) {
-        if (evict_lru_locked(cache) != 0)
-            break;
-        evicted++;
-    }
-
-    while (cache->max_memory > 0 && cache->total_memory > cache->max_memory) {
-        if (evict_lru_locked(cache) != 0)
-            break;
-        evicted++;
-    }
-
-    pthread_mutex_unlock(&cache->lock);
-
-    return evicted;
 }
 
 /**

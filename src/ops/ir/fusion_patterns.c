@@ -402,8 +402,6 @@ static int emit_gelu_bwd(FusionMatch* match, struct CMLGraph* ir) {
     return 0;
 }
 
-static FusionPatternRegistry* g_default_registry = NULL;
-
 /**
  * Create a registry pre-populated with all built-in fusion patterns for every target.
  * @return (FusionPatternRegistry*)
@@ -456,16 +454,6 @@ void cml_fusion_registry_free(FusionPatternRegistry* registry) {
 }
 
 /**
- * Return the lazily-created process-wide default fusion registry.
- * @return (FusionPatternRegistry*)
- */
-FusionPatternRegistry* cml_fusion_registry_get_default(void) {
-    if (!g_default_registry)
-        g_default_registry = cml_fusion_registry_create();
-    return g_default_registry;
-}
-
-/**
  * Register a match/emit pattern for a target, kept ordered by descending priority.
  * @param registry (FusionPatternRegistry*)
  * @param name (const char*)
@@ -501,56 +489,4 @@ int cml_fusion_register_pattern(FusionPatternRegistry* registry, const char* nam
 
     registry->total_patterns++;
     return 0;
-}
-
-/**
- * Run every pattern for `target` over the graph; returns the number applied.
- * @param registry (FusionPatternRegistry*)
- * @param ir (struct CMLGraph*)
- * @param target (FusionTarget)
- * @return (int)
- */
-int cml_fusion_apply_patterns(FusionPatternRegistry* registry, struct CMLGraph* ir,
-                              FusionTarget target) {
-    if (!registry || !ir || target >= FUSION_TARGET_COUNT)
-        return 0;
-
-    int applied            = 0;
-    FusionPattern* pattern = registry->patterns[target];
-
-    while (pattern) {
-        struct IRNode* node = ir->head;
-        while (node) {
-            if (node->is_fused) {
-                node = node->next;
-                continue;
-            }
-
-            FusionMatch* match = pattern->match(node, ir);
-            if (match) {
-                int result = pattern->emit(match, ir);
-                if (result == 0)
-                    applied++;
-                cml_fusion_match_free(match);
-            }
-            node = node->next;
-        }
-        pattern = pattern->next;
-    }
-
-    LOG_INFO("Applied %d fusion patterns for target %d", applied, target);
-    return applied;
-}
-
-/**
- * Free a FusionMatch and its matched-node and match-data buffers.
- * @param match (FusionMatch*)
- * @return (void)
- */
-void cml_fusion_match_free(FusionMatch* match) {
-    if (!match)
-        return;
-    cml_free(match->matched_nodes);
-    cml_free(match->match_data);
-    cml_free(match);
 }

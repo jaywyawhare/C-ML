@@ -206,7 +206,6 @@ typedef struct {
     void* params;
 } UOp;
 
-int uop_execute(UOp* uop);
 Tensor* uop_create_and_execute(UOpType type, Tensor** inputs, int num_inputs, void* params);
 
 Tensor* uop_add(Tensor* a, Tensor* b);

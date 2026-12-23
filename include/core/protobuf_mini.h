@@ -42,7 +42,6 @@ typedef struct {
 void pb_reader_init(PBReader* reader, const uint8_t* data, size_t length);
 bool pb_read_field(PBReader* reader, PBField* field);
 uint64_t pb_read_varint(PBReader* reader);
-int64_t pb_read_svarint(PBReader* reader);
 uint32_t pb_read_fixed32(PBReader* reader);
 uint64_t pb_read_fixed64(PBReader* reader);
 float pb_read_float(PBReader* reader);

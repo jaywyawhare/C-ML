@@ -221,23 +221,3 @@ int multi_schedule_total_kernels(const MultiDeviceSchedule* ms) {
             total += ms->device_schedules[d]->num_items;
     return total;
 }
-
-/**
- * Debug-print the device partition and cross-device transfer summary to stderr.
- * @param ms (const MultiDeviceSchedule*)
- * @return (void)
- */
-void multi_schedule_print(const MultiDeviceSchedule* ms) {
-    if (!ms) {
-        fprintf(stderr, "MultiDeviceSchedule(NULL)\n");
-        return;
-    }
-    fprintf(stderr, "MultiDeviceSchedule: %d devices, %d steps, %zu xfer bytes\n", ms->num_devices,
-            ms->num_steps, multi_schedule_xfer_bytes(ms));
-    for (int d = 0; d < ms->num_devices; ++d) {
-        CMLSchedule* ds = ms->device_schedules[d];
-        fprintf(stderr, "  device[%d] id=%d: %d kernels\n", d, ms->device_ids[d],
-                ds ? ds->num_items : 0);
-    }
-    fprintf(stderr, "  cross-device transfers: %d\n", ms->num_xfer_ops);
-}

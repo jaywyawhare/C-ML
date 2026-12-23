@@ -1931,30 +1931,4 @@ int cml_llvm_execute(CMLLLVMBackend* backend, CMLGraph_t ir) {
     return 0;
 }
 
-/**
- * Execute graph nodes via the JIT up to and including `target_node`.
- * @param backend (CMLLLVMBackend*)
- * @param ir (CMLGraph_t)
- * @param target_node (struct IRNode*)
- * @return (int)
- */
-int cml_llvm_execute_up_to(CMLLLVMBackend* backend, CMLGraph_t ir, struct IRNode* target_node) {
-    if (!backend || !ir || !target_node)
-        return -1;
-    struct IRNode* node = ir->head;
-    while (node) {
-        if (!node->is_executed) {
-            if (llvm_execute_node(backend, node) != 0 && cpu_execute_node(node) != 0) {
-                LOG_ERROR("LLVM: node %s failed on JIT and interpreter",
-                          uop_type_to_string(node->type));
-                return -1;
-            }
-        }
-        if (node == target_node)
-            break;
-        node = node->next;
-    }
-    return 0;
-}
-
 #endif

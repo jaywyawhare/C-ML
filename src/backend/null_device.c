@@ -141,26 +141,6 @@ int cml_null_device_launch_kernel(CMLNullDevice* dev, const char* kernel_name, s
 }
 
 /**
- * Simulate IR graph execution: count dispatched ops without running them.
- * @param dev (CMLNullDevice*)
- * @param ir (CMLGraph_t)
- * @return (int)
- */
-int cml_null_device_execute(CMLNullDevice* dev, CMLGraph_t ir) {
-    if (!dev || !dev->initialized || !ir)
-        return -1;
-
-    double start = get_time_us();
-
-    dev->stats.total_ops_dispatched++;
-
-    double end = get_time_us();
-    dev->stats.total_dispatch_time_us += (end - start);
-
-    return 0;
-}
-
-/**
  * Snapshot of the device's accumulated statistics (zeroed if dev is NULL).
  * @param dev (const CMLNullDevice*)
  * @return (CMLNullDeviceStats)

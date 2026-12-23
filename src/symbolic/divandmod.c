@@ -45,21 +45,6 @@ static int64_t floordiv_i64(int64_t a, int64_t b) {
 }
 
 /**
- * Ceiling division rounding toward positive infinity; returns 0 on divide by zero.
- * @param a (int64_t)
- * @param b (int64_t)
- * @return (int64_t)
- */
-static int64_t ceildiv_i64(int64_t a, int64_t b) {
-    if (b == 0)
-        return 0;
-    int64_t q = floordiv_i64(a, b);
-    int64_t prod;
-    bool exact = !__builtin_mul_overflow(q, b, &prod) && prod == a;
-    return (q != INT64_MAX && !exact) ? q + 1 : q;
-}
-
-/**
  * Remainder normalized to the non-negative range [0, |b|); returns 0 on divide by zero.
  * @param a (int64_t)
  * @param b (int64_t)
@@ -201,58 +186,6 @@ SymExpr* sym_floordiv(SymExpr* a, SymExpr* b) {
 }
 
 /**
- * sym_floordiv against a constant divisor `b`.
- * @param a (SymExpr*)
- * @param b (int64_t)
- * @return (SymExpr*)
- */
-SymExpr* sym_floordiv_const(SymExpr* a, int64_t b) {
-    SymExpr* bc = sym_const(b);
-    SymExpr* r  = sym_floordiv(a, bc);
-    sym_expr_release(bc);
-    return r;
-}
-
-/**
- * Ceiling-division node, built as floordiv(a + b - 1, b) so it inherits sym_floordiv's
- * simplifications; folds directly when both operands are constant.
- * @param a (SymExpr*)
- * @param b (SymExpr*)
- * @return (SymExpr*)
- */
-SymExpr* sym_ceildiv(SymExpr* a, SymExpr* b) {
-    if (!a || !b)
-        return NULL;
-    int64_t av, bv;
-    if (is_const(b, 0))
-        return NULL;
-    if (is_const_any(a, &av) && is_const_any(b, &bv))
-        return sym_const(ceildiv_i64(av, bv));
-
-    SymExpr* neg1 = sym_const(-1);
-    SymExpr* bm1  = sym_add(b, neg1);
-    sym_expr_release(neg1);
-    SymExpr* a_plus = sym_add(a, bm1);
-    sym_expr_release(bm1);
-    SymExpr* result = sym_floordiv(a_plus, b);
-    sym_expr_release(a_plus);
-    return result;
-}
-
-/**
- * sym_ceildiv against a constant divisor `b`.
- * @param a (SymExpr*)
- * @param b (int64_t)
- * @return (SymExpr*)
- */
-SymExpr* sym_ceildiv_const(SymExpr* a, int64_t b) {
-    SymExpr* bc = sym_const(b);
-    SymExpr* r  = sym_ceildiv(a, bc);
-    sym_expr_release(bc);
-    return r;
-}
-
-/**
  * Build a simplified non-negative modulo node; NULL unless b is constant or provably positive.
  * @param a (SymExpr*)
  * @param b (SymExpr*)
@@ -322,21 +255,7 @@ SymExpr* sym_mod_pos(SymExpr* a, SymExpr* b) {
 }
 
 /**
- * sym_mod_pos against a constant modulus `b`.
- * @param a (SymExpr*)
- * @param b (int64_t)
- * @return (SymExpr*)
- */
-SymExpr* sym_mod_pos_const(SymExpr* a, int64_t b) {
-    SymExpr* bc = sym_const(b);
-    SymExpr* r  = sym_mod_pos(a, bc);
-    sym_expr_release(bc);
-    return r;
-}
-
-/**
- * Conservatively decide whether `expr` is a guaranteed multiple of `divisor`:
- * a product needs one divisible factor, a sum needs every term divisible.
+ * Return true only if expr is certain to be a multiple of divisor.
  * @param expr (const SymExpr*)
  * @param divisor (int64_t)
  * @return (bool)
@@ -364,16 +283,6 @@ bool sym_divisible_by(const SymExpr* expr, int64_t divisor) {
     default:
         return false;
     }
-}
-
-/**
- * Whether `expr` divides exactly by `divisor`; thin alias for sym_divisible_by.
- * @param expr (const SymExpr*)
- * @param divisor (int64_t)
- * @return (bool)
- */
-bool sym_divmod_exact(const SymExpr* expr, int64_t divisor) {
-    return sym_divisible_by(expr, divisor);
 }
 
 /**
@@ -514,41 +423,4 @@ SymExpr* sym_simplify_divmod(SymExpr* e) {
     }
     sym_expr_retain(e);
     return e;
-}
-
-/**
- * Alternate sym_simplify and sym_simplify_divmod to a fixed point (at most 8 passes),
- * comparing rendered string forms to detect convergence. Caller releases the result.
- * @param e (SymExpr*)
- * @return (SymExpr*)
- */
-SymExpr* sym_simplify_full(SymExpr* e) {
-    if (!e)
-        return NULL;
-    SymExpr* prev = NULL;
-    sym_expr_retain(e);
-    SymExpr* cur = e;
-
-    for (int iter = 0; iter < 8; ++iter) {
-        SymExpr* s1 = sym_simplify(cur);
-        SymExpr* s2 = sym_simplify_divmod(s1);
-        sym_expr_release(s1);
-
-        if (prev) {
-            char buf_cur[256] = {0}, buf_prv[256] = {0};
-            sym_expr_to_string(s2, buf_cur, sizeof(buf_cur));
-            sym_expr_to_string(prev, buf_prv, sizeof(buf_prv));
-            sym_expr_release(prev);
-            prev = s2;
-            if (strcmp(buf_cur, buf_prv) == 0)
-                break;
-        } else {
-            prev = s2;
-        }
-        sym_expr_release(cur);
-        sym_expr_retain(prev);
-        cur = prev;
-    }
-    sym_expr_release(cur);
-    return prev;
 }

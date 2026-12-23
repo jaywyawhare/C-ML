@@ -542,30 +542,7 @@ CMLAMChipletConfig cml_am_get_chiplet_config(const char* gfx_version) {
 }
 
 /**
- * SDMA copy intended to prefer the SDMA engine nearest a given XCD on chiplet GPUs;
- * currently delegates to the generic cml_am_sdma_copy.
- * @param drv (CMLAMDriver*)
- * @param xcd_idx (int)
- * @param dst_va (uint64_t)
- * @param src_va (uint64_t)
- * @param size (size_t)
- * @return (int)
- */
-int cml_am_sdma_copy_nearest_xcd(CMLAMDriver* drv, int xcd_idx, uint64_t dst_va, uint64_t src_va,
-                                 size_t size) {
-    if (!drv || !drv->initialized)
-        return -1;
-
-    if (!drv->is_chiplet_gpu || xcd_idx < 0 || xcd_idx >= drv->chiplet_config.num_xcd) {
-        return cml_am_sdma_copy(drv, dst_va, src_va, size);
-    }
-
-    return cml_am_sdma_copy(drv, dst_va, src_va, size);
-}
-
-/**
- * Check for a usable AMD GPU by opening /dev/kfd and /dev/dri/renderD128 and
- * querying the KFD version.
+ * Whether an AMD GPU is usable through /dev/kfd and /dev/dri/renderD128.
  * @return (bool)
  */
 bool cml_am_driver_available(void) {
@@ -1092,57 +1069,7 @@ int cml_am_sdma_copy(CMLAMDriver* drv, uint64_t dst_va, uint64_t src_va, size_t 
 }
 
 /**
- * Enqueue an SDMA fence packet that writes `value` to `signal_va` once prior SDMA
- * work completes, then ring the doorbell.
- * @param drv (CMLAMDriver*)
- * @param signal_va (uint64_t)
- * @param value (uint64_t)
- * @return (int)
- */
-int cml_am_sdma_fence(CMLAMDriver* drv, uint64_t signal_va, uint64_t value) {
-#ifdef __linux__
-    if (!drv || !drv->has_sdma || !drv->sdma_queue.active)
-        return -1;
-
-    CMLAMSDMAQueue* sq = &drv->sdma_queue;
-    if (!sq->ring || !sq->write_ptr || !sq->doorbell)
-        return -1;
-
-    uint64_t wp          = *sq->write_ptr;
-    uint32_t byte_offset = (uint32_t)(wp % sq->ring_size);
-
-    SDMAFencePacket pkt;
-    pkt.op_subop = SDMA_OP_FENCE;
-    pkt.addr_lo  = (uint32_t)(signal_va & 0xFFFFFFFF);
-    pkt.addr_hi  = (uint32_t)(signal_va >> 32);
-    pkt.value    = (uint32_t)value;
-
-    uint32_t pkt_dwords = sizeof(SDMAFencePacket) / 4;
-    uint8_t* ring_base  = (uint8_t*)sq->ring;
-
-    for (uint32_t d = 0; d < pkt_dwords; d++) {
-        uint32_t off = (byte_offset + d * 4) % sq->ring_size;
-        memcpy(ring_base + off, (uint8_t*)&pkt + d * 4, 4);
-    }
-
-    wp += pkt_dwords * 4;
-    am_mb();
-    *sq->write_ptr = wp;
-    am_mb();
-    *sq->doorbell = (uint32_t)(wp);
-
-    return 0;
-#else
-    (void)drv;
-    (void)signal_va;
-    (void)value;
-    return -1;
-#endif
-}
-
-/**
- * Poll the SDMA read pointer until it catches up to the write pointer (with a
- * backing-off sleep), or time out.
+ * Wait until the SDMA queue has drained or 5 seconds have passed.
  * @param drv (CMLAMDriver*)
  * @return (int)
  */
@@ -1512,78 +1439,7 @@ int cml_am_check_gpu_hang(CMLAMDriver* drv) {
 }
 
 /**
- * Attempt a GPU recovery by writing the amdgpu debugfs recover file (requires root);
- * marks the driver uninitialized afterward.
- * @param drv (CMLAMDriver*)
- * @return (int)
- */
-int cml_am_gpu_reset(CMLAMDriver* drv) {
-#ifdef __linux__
-    if (!drv || !drv->initialized)
-        return -1;
-
-    const char* reset_path = "/sys/kernel/debug/dri/0/amdgpu_gpu_recover";
-    int fd                 = open(reset_path, O_WRONLY);
-    if (fd < 0) {
-        LOG_ERROR("AM driver: cannot open GPU reset file (requires root): %s", strerror(errno));
-        return -1;
-    }
-
-    if (write(fd, "1", 1) != 1) {
-        LOG_ERROR("AM driver: GPU reset write failed: %s", strerror(errno));
-        close(fd);
-        return -1;
-    }
-
-    close(fd);
-    LOG_WARNING("AM driver: GPU reset triggered");
-
-    drv->initialized = false;
-    return 0;
-#else
-    (void)drv;
-    return -1;
-#endif
-}
-
-/**
- * Dump GPU wave status from amdgpu debugfs to the log for hang diagnosis (needs root).
- * @param drv (CMLAMDriver*)
- * @return (int)
- */
-int cml_am_dump_wave_status(CMLAMDriver* drv) {
-#ifdef __linux__
-    if (!drv)
-        return -1;
-
-    const char* wave_path = "/sys/kernel/debug/dri/0/amdgpu_wave_status";
-    FILE* f               = fopen(wave_path, "r");
-    if (!f) {
-        LOG_DEBUG("AM driver: cannot open wave status (requires root)");
-        return -1;
-    }
-
-    char line[256];
-    int count = 0;
-    while (fgets(line, sizeof(line), f) && count < 64) {
-        size_t len = strlen(line);
-        if (len > 0 && line[len - 1] == '\n')
-            line[len - 1] = '\0';
-        LOG_INFO("wave: %s", line);
-        count++;
-    }
-
-    fclose(f);
-    return 0;
-#else
-    (void)drv;
-    return -1;
-#endif
-}
-
-/**
- * Allocate a device buffer in VRAM or coherent GTT and map it, returning a handle
- * with its GPU VA and (if host-visible) CPU address.
+ * Allocate and map a GPU buffer in VRAM or in host-visible system memory; NULL on failure.
  * @param drv (CMLAMDriver*)
  * @param size (size_t)
  * @param vram (bool)

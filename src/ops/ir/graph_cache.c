@@ -56,29 +56,6 @@ CMLGraphCache* cml_graph_cache_create(size_t max_entries) {
 }
 
 /**
- * Free the cache and every cached execution plan.
- * @param cache (CMLGraphCache*)
- * @return (void)
- */
-void cml_graph_cache_destroy(CMLGraphCache* cache) {
-    if (!cache)
-        return;
-
-    for (size_t i = 0; i < cache->num_buckets; i++) {
-        CMLGraphCacheEntry* entry = cache->buckets[i];
-        while (entry) {
-            CMLGraphCacheEntry* next = entry->next;
-            cml_free_execution_plan(entry->plan);
-            cml_free(entry);
-            entry = next;
-        }
-    }
-
-    cml_free(cache->buckets);
-    cml_free(cache);
-}
-
-/**
  * Return the cached valid plan for @p signature, updating LRU/stats, or NULL.
  * @param cache (CMLGraphCache*)
  * @param signature (uint64_t)

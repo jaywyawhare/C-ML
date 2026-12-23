@@ -44,7 +44,6 @@ struct Tensor* tensor_get_grad(struct Tensor* tensor);
 
 bool tensor_can_broadcast_shapes(int* shape1, int ndim1, int* shape2, int ndim2);
 int* broadcast_shapes(int* shape1, int ndim1, int* shape2, int ndim2, int* out_ndim);
-int* broadcast_multi_shapes(int** shapes, int* ndims, int num_shapes, int* out_ndim);
 void tensor_compute_grad_for_broadcast(struct Tensor* grad_output, int* original_shape, int ndim,
                                        struct Tensor** grad_input);
 void autograd_check_anomaly(struct Tensor* tensor, const char* operation);

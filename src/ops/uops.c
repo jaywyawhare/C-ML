@@ -4580,29 +4580,7 @@ Tensor* uop_scaled_dot_product_attention(Tensor* q, Tensor* k, Tensor* v, Tensor
 }
 
 /**
- * Execute a standalone UOp by dispatching through uop_create_and_execute and storing the
- * result on `uop->output`. Returns 0 on success, -1 on failure.
- * @param uop (UOp*)
- * @return (int)
- */
-int uop_execute(UOp* uop) {
-    if (!uop || !uop->inputs) {
-        LOG_ERROR("Invalid uop");
-        return -1;
-    }
-
-    Tensor* result = uop_create_and_execute(uop->type, uop->inputs, uop->num_inputs, uop->params);
-    if (!result) {
-        return -1;
-    }
-
-    uop->output = result;
-    return 0;
-}
-
-/**
- * Dispatch a UOpType plus its inputs to the matching uop_* builder; the single entry point
- * the interpreter/executor uses to re-materialize an op from its type tag.
+ * Build the lazy node of an op from its type and inputs; NULL for unsupported ops.
  * @param type (UOpType)
  * @param inputs (Tensor**)
  * @param num_inputs (int)

@@ -51,7 +51,6 @@
 
 #include "ops/ir/schedule.h"
 #include "ops/ir/graph_capture.h"
-#include "ops/ir/compiler_viz.h"
 #include "tensor/image_dtype.h"
 #include "backend/null_device.h"
 #include "backend/disk_backend.h"

@@ -467,43 +467,7 @@ int* broadcast_shapes(int* shape1, int ndim1, int* shape2, int ndim2, int* out_n
 }
 
 /**
- * Left-fold broadcast_shapes over several shapes. Returns a newly allocated result shape
- * and writes its rank to out_ndim; NULL on error. Caller frees the result.
- * @param shapes (int**)
- * @param ndims (int*)
- * @param num_shapes (int)
- * @param out_ndim (int*)
- * @return (int*)
- */
-int* broadcast_multi_shapes(int** shapes, int* ndims, int num_shapes, int* out_ndim) {
-    if (!shapes || !ndims || num_shapes <= 0 || !out_ndim)
-        return NULL;
-
-    int current_ndim = ndims[0];
-    int* result      = cml_malloc((size_t)(current_ndim > 0 ? current_ndim : 1) * sizeof(int));
-    if (!result)
-        return NULL;
-    if (current_ndim > 0)
-        memcpy(result, shapes[0], (size_t)current_ndim * sizeof(int));
-
-    for (int i = 1; i < num_shapes; i++) {
-        int* new_result =
-            broadcast_shapes(result, current_ndim, shapes[i], ndims[i], &current_ndim);
-        if (!new_result) {
-            cml_free(result);
-            return NULL;
-        }
-        cml_free(result);
-        result = new_result;
-    }
-
-    *out_ndim = current_ndim;
-    return result;
-}
-
-/**
- * VJP of broadcasting: reduce grad_output back to original_shape by summing over the axes
- * that were expanded, writing the result to *grad_input (a clone when shapes already match).
+ * Sum a gradient over broadcast axes to recover the original operand shape.
  * @param grad_output (Tensor*)
  * @param original_shape (int*)
  * @param ndim (int)

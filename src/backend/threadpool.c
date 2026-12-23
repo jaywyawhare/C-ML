@@ -277,19 +277,6 @@ void threadpool_parallel_for(ThreadPool* pool, TaskFunc func, void* data, size_t
 }
 
 /**
- * Legacy API kept for source compatibility (no current external caller). submit
- * runs the task synchronously via the parallel machinery; wait is then a no-op.
- * @param pool (ThreadPool*)
- * @param task (Task*)
- * @return (int)
- */
-int threadpool_submit(ThreadPool* pool, Task* task) {
-    if (!task)
-        return -1;
-    threadpool_parallel_for(pool, task->func, task->data, task->total_size);
-    return 0;
-}
-/**
  * No-op: submit already runs synchronously, so there is nothing to wait on.
  * @param pool (ThreadPool*)
  * @return (void)

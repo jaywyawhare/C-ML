@@ -192,8 +192,6 @@ void cml_am_driver_free(CMLAMDriver* drv);
  */
 int cml_am_enumerate_gpus(CMLAMGPUInfo** gpus, int* count);
 CMLAMChipletConfig cml_am_get_chiplet_config(const char* gfx_version);
-int cml_am_sdma_copy_nearest_xcd(CMLAMDriver* drv, int xcd_idx, uint64_t dst_va, uint64_t src_va,
-                                 size_t size);
 
 /**
  * Buffer management
@@ -239,7 +237,6 @@ int cml_am_create_compute_queue(CMLAMDriver* drv, int queue_index);
  */
 int cml_am_sdma_queue_create(CMLAMDriver* drv);
 int cml_am_sdma_copy(CMLAMDriver* drv, uint64_t dst_va, uint64_t src_va, size_t size);
-int cml_am_sdma_fence(CMLAMDriver* drv, uint64_t signal_va, uint64_t value);
 int cml_am_sdma_synchronize(CMLAMDriver* drv);
 
 /**
@@ -289,8 +286,6 @@ bool cml_am_validate_lds(CMLAMDriver* drv, uint32_t requested_bytes);
  * @return (int)
  */
 int cml_am_check_gpu_hang(CMLAMDriver* drv);
-int cml_am_gpu_reset(CMLAMDriver* drv);
-int cml_am_dump_wave_status(CMLAMDriver* drv);
 
 /**
  * Graph execution

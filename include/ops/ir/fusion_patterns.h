@@ -58,16 +58,10 @@ typedef struct FusionPatternRegistry {
 
 FusionPatternRegistry* cml_fusion_registry_create(void);
 void cml_fusion_registry_free(FusionPatternRegistry* registry);
-FusionPatternRegistry* cml_fusion_registry_get_default(void);
 
 int cml_fusion_register_pattern(FusionPatternRegistry* registry, const char* name,
                                 FusionPatternKind kind, FusionTarget target, int priority,
                                 FusionMatchFn match, FusionEmitFn emit);
-
-int cml_fusion_apply_patterns(FusionPatternRegistry* registry, struct CMLGraph* ir,
-                              FusionTarget target);
-
-void cml_fusion_match_free(FusionMatch* match);
 
 #ifdef __cplusplus
 }

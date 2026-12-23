@@ -221,37 +221,6 @@ done:
 }
 
 /**
- * Validate with default options, printing diagnostics and returning false on failure.
- * @param ir (CMLGraph_t)
- * @return (bool)
- */
-bool cml_validate_graph_or_die(CMLGraph_t ir) {
-    CMLValidateDiag diags[32];
-    int ndiags         = 0;
-    CMLValidateCode rc = cml_validate_graph(ir, NULL, diags, 32, &ndiags);
-    if (rc != CML_VALID_OK) {
-        cml_validate_print_diags(diags, ndiags < 32 ? ndiags : 32);
-        LOG_ERROR("IR graph validation failed: %s", cml_validate_code_str(rc));
-        return false;
-    }
-    return true;
-}
-
-/**
- * Print each diagnostic to stderr with its node index, code, and message.
- * @param diags (const CMLValidateDiag*)
- * @param num_diags (int)
- * @return (void)
- */
-void cml_validate_print_diags(const CMLValidateDiag* diags, int num_diags) {
-    for (int i = 0; i < num_diags; ++i) {
-        const CMLValidateDiag* d = &diags[i];
-        fprintf(stderr, "[validate] node=%d %s: %s\n", d->node_index,
-                cml_validate_code_str(d->code), d->message);
-    }
-}
-
-/**
  * Short string name for a validation result code.
  * @param code (CMLValidateCode)
  * @return (const char*)

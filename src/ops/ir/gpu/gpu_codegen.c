@@ -1940,17 +1940,4 @@ int cml_gpu_execute(CMLGPUCodegen* cg, CMLGraph_t ir) {
     return 0;
 }
 
-/**
- * Like cml_gpu_execute but stops after executing `target` (for partial materialization).
- * @param cg (CMLGPUCodegen*)
- * @param ir (CMLGraph_t)
- * @param target (struct IRNode*)
- * @return (int)
- */
-int cml_gpu_execute_up_to(CMLGPUCodegen* cg, CMLGraph_t ir, struct IRNode* target) {
-    if (!cg || !ir || !target || !cg->initialized)
-        return -1;
-    return gpu_execute_through(cg, ir, target);
-}
-
 #endif

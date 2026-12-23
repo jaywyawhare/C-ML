@@ -41,8 +41,6 @@
 #include "ops/ir/gpu/opencl_ir_backend.h"
 #endif
 
-#include "ops/ir/hcq.h"
-
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
@@ -100,58 +98,11 @@ static void dispatch_lock(void) {
     pthread_once(&g_dispatch_lock_once, dispatch_lock_init);
     pthread_mutex_lock(&g_dispatch_lock);
 }
-static CMLHCQQueue* g_hcq_queues[CML_BACKEND_COUNT] = {0};
-static int g_dispatch_live_contexts                 = 0;
-static CMLPTXCodegen* g_ptx_cg                      = NULL;
+static int g_dispatch_live_contexts = 0;
+static CMLPTXCodegen* g_ptx_cg      = NULL;
 #ifdef CML_HAS_LLVM_BACKEND
 static CMLGPUCodegen* g_gpu_rocm = NULL;
 #endif
-
-/**
- * Map a dispatch backend enum to its HCQ queue type (CPU backends have none).
- * @param backend (CMLBackendType)
- * @return (CMLHCQBackendType)
- */
-static CMLHCQBackendType dispatch_backend_to_hcq(CMLBackendType backend) {
-    switch (backend) {
-    case CML_BACKEND_CUDA:
-        return CML_HCQ_CUDA;
-    case CML_BACKEND_OPENCL:
-        return CML_HCQ_OPENCL;
-    case CML_BACKEND_VULKAN:
-        return CML_HCQ_VULKAN;
-    case CML_BACKEND_NV:
-        return CML_HCQ_NV;
-    case CML_BACKEND_AM:
-        return CML_HCQ_AM;
-    case CML_BACKEND_ROCM:
-        return CML_HCQ_ROCM;
-    default:
-        return CML_HCQ_CPU;
-    }
-}
-
-/**
- * True when `backend` uses a hardware command queue (any non-CPU GPU backend).
- * @param backend (CMLBackendType)
- * @return (bool)
- */
-static bool dispatch_backend_has_hcq(CMLBackendType backend) {
-    return dispatch_backend_to_hcq(backend) != CML_HCQ_CPU;
-}
-
-/**
- * Destroy and clear all lazily-created per-backend HCQ queues.
- * @return (void)
- */
-static void dispatch_destroy_hcq_queues(void) {
-    for (int i = 0; i < CML_BACKEND_COUNT; i++) {
-        if (g_hcq_queues[i]) {
-            cml_hcq_queue_destroy(g_hcq_queues[i]);
-            g_hcq_queues[i] = NULL;
-        }
-    }
-}
 
 static const char* backend_names[] = {
     "CPU (Interpreter)",
@@ -278,8 +229,6 @@ static void dispatch_free_locked(CMLDispatchContext* ctx) {
         g_gpu_rocm = NULL;
     }
 #endif
-
-    dispatch_destroy_hcq_queues();
 
     g_cuda_init_attempted = false;
     g_rocm_init_attempted = false;
@@ -866,24 +815,7 @@ int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CML
 }
 
 /**
- * Async entry point; graph execution is still synchronous, so this defers to
- * cml_dispatch_execute (HCQ queues cover async memcpy/submit on GPU backends).
- * @param ctx (CMLDispatchContext*)
- * @param ir (CMLGraph_t)
- * @param inputs (Tensor**)
- * @param num_inputs (int)
- * @param outputs (Tensor**)
- * @param num_outputs (int)
- * @return (int)
- */
-int cml_dispatch_execute_async(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs,
-                               int num_inputs, Tensor** outputs, int num_outputs) {
-    return cml_dispatch_execute(ctx, ir, inputs, num_inputs, outputs, num_outputs);
-}
-
-/**
- * Execute on the active backend, then walk the fallback chain on failure. Returns 0 if any
- * backend succeeds, -1 if all fail.
+ * Execute on the active backend, then on each fallback in turn; 0 if one succeeds, else -1.
  * @param ctx (CMLDispatchContext*)
  * @param ir (CMLGraph_t)
  * @param inputs (Tensor**)
@@ -922,117 +854,6 @@ int cml_dispatch_execute(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs
 
     LOG_ERROR("All backends failed");
     return -1;
-}
-
-/**
- * Choose a backend for `ir` from its tensors' device residency (CUDA/ROCm), else the
- * preferred backend, else the best available.
- * @param ctx (CMLDispatchContext*)
- * @param ir (CMLGraph_t)
- * @return (CMLBackendType)
- */
-CMLBackendType cml_dispatch_select_backend(CMLDispatchContext* ctx, CMLGraph_t ir) {
-    if (!ctx || !ir)
-        return CML_BACKEND_CPU_FALLBACK;
-
-    struct IRNode* node   = ir->head;
-    bool has_cuda_tensors = false;
-    bool has_rocm_tensors = false;
-
-    while (node) {
-        if (node->output && node->output->device == DEVICE_CUDA)
-            has_cuda_tensors = true;
-        else if (node->output && node->output->device == DEVICE_ROCM)
-            has_rocm_tensors = true;
-        node = node->next;
-    }
-
-    if (has_cuda_tensors && cml_dispatch_backend_available(ctx, CML_BACKEND_CUDA))
-        return CML_BACKEND_CUDA;
-    if (has_rocm_tensors && cml_dispatch_backend_available(ctx, CML_BACKEND_ROCM))
-        return CML_BACKEND_ROCM;
-
-    if (cml_dispatch_backend_available(ctx, ctx->preferred))
-        return ctx->preferred;
-
-    return cml_dispatch_get_best_backend(ctx);
-}
-
-/**
- * Print the context's backend table and execution statistics to stdout.
- * @param ctx (CMLDispatchContext*)
- * @return (void)
- */
-void cml_dispatch_print_status(CMLDispatchContext* ctx) {
-    if (!ctx) {
-        printf("Dispatch context: NULL\n");
-        return;
-    }
-
-    printf("\nCML Dispatch Status\n");
-    printf("Initialized: %s\n", ctx->initialized ? "Yes" : "No");
-    printf("Preferred: %s\n", backend_names[ctx->preferred]);
-    printf("Active: %s\n", backend_names[ctx->active]);
-    printf("\nBackends:\n");
-
-    for (int i = 0; i < CML_BACKEND_COUNT; i++) {
-        const char* status;
-        switch (ctx->backends[i].status) {
-        case CML_BACKEND_STATUS_UNAVAILABLE:
-            status = "Unavailable";
-            break;
-        case CML_BACKEND_STATUS_AVAILABLE:
-            status = "Available";
-            break;
-        case CML_BACKEND_STATUS_INITIALIZED:
-            status = "Initialized";
-            break;
-        case CML_BACKEND_STATUS_ERROR:
-            status = "Error";
-            break;
-        default:
-            status = "Unknown";
-            break;
-        }
-        printf("  [%d] %-20s: %s", i, backend_names[i], status);
-        if (ctx->backends[i].device_count > 0)
-            printf(" (%d devices)", ctx->backends[i].device_count);
-        printf("\n");
-    }
-
-    printf("\nStatistics:\n");
-    printf("  Total executions: %zu\n", ctx->executions_total);
-    printf("  Fallbacks used: %zu\n", ctx->fallbacks_used);
-    printf("\n");
-}
-
-/**
- * Block until all initialized backends and their HCQ queues finish pending work.
- * @param ctx (CMLDispatchContext*)
- * @return (void)
- */
-void cml_dispatch_synchronize(CMLDispatchContext* ctx) {
-    if (!ctx)
-        return;
-    if (ctx->backends[CML_BACKEND_CUDA].status == CML_BACKEND_STATUS_INITIALIZED && g_cuda_backend)
-        cml_cuda_synchronize(g_cuda_backend);
-    if (ctx->backends[CML_BACKEND_ROCM].status == CML_BACKEND_STATUS_INITIALIZED && g_rocm_backend)
-        cml_rocm_synchronize(g_rocm_backend);
-#ifdef CML_HAS_VULKAN
-    if (ctx->backends[CML_BACKEND_VULKAN].status == CML_BACKEND_STATUS_INITIALIZED &&
-        g_vulkan_backend)
-        cml_vulkan_synchronize(g_vulkan_backend);
-#endif
-
-    for (int i = 0; i < CML_BACKEND_COUNT; i++) {
-        if (ctx->backends[i].status != CML_BACKEND_STATUS_INITIALIZED)
-            continue;
-        if (!dispatch_backend_has_hcq((CMLBackendType)i))
-            continue;
-        CMLHCQQueue* q = cml_dispatch_get_hcq_queue((CMLBackendType)i);
-        if (q)
-            cml_hcq_queue_synchronize(q);
-    }
 }
 
 /** Accessor for the global CUDA backend (NULL if uninitialized). */
@@ -1075,25 +896,7 @@ struct CMLOpenCLIRBackend* cml_dispatch_get_opencl_backend(void) {
 }
 
 /**
- * Return (lazily creating) the HCQ queue for `backend`, or NULL if it has none.
- * @param backend (CMLBackendType)
- * @return (CMLHCQQueue*)
- */
-CMLHCQQueue* cml_dispatch_get_hcq_queue(CMLBackendType backend) {
-    if (backend < 0 || backend >= CML_BACKEND_COUNT)
-        return NULL;
-    if (!dispatch_backend_has_hcq(backend))
-        return NULL;
-    if (!g_hcq_queues[backend]) {
-        CMLHCQBackendType hcq = dispatch_backend_to_hcq(backend);
-        g_hcq_queues[backend] = cml_hcq_queue_create(hcq);
-    }
-    return g_hcq_queues[backend];
-}
-
-/**
- * Apply the BACKEND environment variable as the preferred backend; returns 0 when unset or
- * applied, -1 on an unknown value.
+ * Set the preferred backend from the BACKEND variable; 0 when unset or applied, -1 if unknown.
  * @param ctx (CMLDispatchContext*)
  * @return (int)
  */

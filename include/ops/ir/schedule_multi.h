@@ -56,8 +56,6 @@ size_t multi_schedule_xfer_bytes(const MultiDeviceSchedule* ms);
 
 int multi_schedule_total_kernels(const MultiDeviceSchedule* ms);
 
-void multi_schedule_print(const MultiDeviceSchedule* ms);
-
 bool devices_p2p_capable(int dev_a, int dev_b);
 
 #ifdef __cplusplus

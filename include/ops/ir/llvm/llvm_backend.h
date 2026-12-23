@@ -21,7 +21,6 @@ void cml_llvm_backend_destroy(CMLLLVMBackend* backend);
  * @return (int) - 0 on success, -1 on error
  */
 int cml_llvm_execute(CMLLLVMBackend* backend, CMLGraph_t ir);
-int cml_llvm_execute_up_to(CMLLLVMBackend* backend, CMLGraph_t ir, struct IRNode* target_node);
 /**
  * Execute one node via the JIT (falls back to the interpreter internally).
  * @param backend (CMLLLVMBackend*)

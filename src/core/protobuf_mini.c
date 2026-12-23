@@ -62,18 +62,7 @@ uint64_t pb_read_varint(PBReader* reader) {
 }
 
 /**
- * Read a signed varint, undoing protobuf's zigzag encoding.
- * @param reader (PBReader*)
- * @return (int64_t)
- */
-int64_t pb_read_svarint(PBReader* reader) {
-    uint64_t n = pb_read_varint(reader);
-    return (int64_t)((n >> 1) ^ (-(n & 1)));
-}
-
-/**
- * Read a little-endian fixed 32-bit field; fails the reader and returns 0 if fewer than 4
- * bytes remain.
+ * Read a little-endian 32-bit value; returns 0 and fails the reader if under 4 bytes remain.
  * @param reader (PBReader*)
  * @return (uint32_t)
  */

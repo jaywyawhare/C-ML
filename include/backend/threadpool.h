@@ -25,7 +25,6 @@ typedef struct {
  */
 ThreadPool* threadpool_create(size_t num_threads);
 void threadpool_destroy(ThreadPool* pool);
-int threadpool_submit(ThreadPool* pool, Task* task);
 void threadpool_wait(ThreadPool* pool);
 size_t threadpool_get_num_threads(ThreadPool* pool);
 ThreadPool* threadpool_get_global(void);

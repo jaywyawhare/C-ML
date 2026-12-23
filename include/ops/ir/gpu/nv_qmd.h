@@ -34,7 +34,6 @@ void nv_qmd_set_shared_memory(NVQmd* qmd, uint32_t bytes);
 void nv_qmd_set_constant_buffer(NVQmd* qmd, int index, uint64_t addr, uint32_t size);
 void nv_qmd_set_register_count(NVQmd* qmd, uint32_t count);
 void nv_qmd_set_barrier_count(NVQmd* qmd, uint32_t count);
-void nv_qmd_set_sass_version(NVQmd* qmd, uint32_t major, uint32_t minor);
 
 typedef struct NVKernelMeta {
     uint64_t code_offset;

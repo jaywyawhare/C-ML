@@ -329,7 +329,6 @@ set(OPS_SOURCES
     src/ops/uops_optim_steps.c
     src/ops/uops_conv.c
     src/ops/winograd.c
-    src/ops/ir/compiler_viz.c
     src/ops/ir/ir.c
     src/ops/ir/intern.c
     src/ops/ir/context.c
@@ -414,7 +413,6 @@ list(APPEND OPS_SOURCES
 list(APPEND OPS_SOURCES src/ops/ir/spec.c src/ops/ir/late_passes.c)
 list(APPEND OPS_SOURCES
     src/ops/ir/validate.c
-    src/ops/ir/viz_server.c
     src/ops/ir/schedule_multi.c
     src/ops/ir/schedule_allreduce.c
 )
@@ -629,7 +627,6 @@ if(WIN32)
         src/backend/remote_device.c
         src/backend/usb3_gpu.c
         src/nn/openai_api.c
-        src/ops/ir/viz_server.c
         src/ops/ir/gpu/amd_profiling.c
         src/distributed/nccl_backend.c
         src/distributed/gloo_backend.c

@@ -234,18 +234,6 @@ void nv_qmd_set_barrier_count(NVQmd* qmd, uint32_t count) {
                   count);
 }
 
-/**
- * Record the SASS ISA major/minor version in the QMD.
- * @param qmd (NVQmd*)
- * @param major (uint32_t)
- * @param minor (uint32_t)
- * @return (void)
- */
-void nv_qmd_set_sass_version(NVQmd* qmd, uint32_t major, uint32_t minor) {
-    qmd_set_field(qmd->data, QMD3_SASS_VERSION_WORD, QMD3_SASS_MAJOR_LO, QMD3_SASS_MAJOR_HI, major);
-    qmd_set_field(qmd->data, QMD3_SASS_VERSION_WORD, QMD3_SASS_MINOR_LO, QMD3_SASS_MINOR_HI, minor);
-}
-
 #define ELF_MAGIC 0x464C457F
 
 typedef struct {

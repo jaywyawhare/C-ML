@@ -61,13 +61,6 @@ int schedule_allreduce_run(ScheduleAllReduce* ar);
 
 int schedule_allreduce_inject(CMLSchedule* sched, ScheduleAllReduce* ar);
 
-size_t schedule_allreduce_comm_bytes(const ScheduleAllReduce* ar);
-
-double schedule_allreduce_latency_us(const ScheduleAllReduce* ar, double bandwidth_gbps,
-                                     double latency_us);
-
-void schedule_allreduce_print(const ScheduleAllReduce* ar);
-
 #ifdef __cplusplus
 }
 #endif

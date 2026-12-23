@@ -677,38 +677,6 @@ int cml_blas_saxpy(CMLBlasContext* ctx, const float* x, float* y, int n, float a
 }
 
 /**
- * Scale x *= alpha in place, with a scalar fallback.
- * @param ctx (CMLBlasContext*)
- * @param x (float*)
- * @param n (int)
- * @param alpha (float)
- * @return (int)
- */
-int cml_blas_sscal(CMLBlasContext* ctx, float* x, int n, float alpha) {
-    if (!ctx)
-        ctx = cml_blas_get_context();
-    if (!ctx || !ctx->initialized)
-        return -1;
-
-    if (!x || n <= 0)
-        return -1;
-
-    if (ctx->is_ilp64 && ctx->ilp64_sscal) {
-        ctx->ilp64_sscal((int64_t)n, alpha, x, (int64_t)1);
-        return 0;
-    }
-    if (ctx->cblas_sscal) {
-        ctx->cblas_sscal(n, alpha, x, 1);
-        return 0;
-    }
-
-    for (int i = 0; i < n; i++) {
-        x[i] *= alpha;
-    }
-    return 0;
-}
-
-/**
  * Dot product of x and y, with a scalar fallback.
  * @param ctx (CMLBlasContext*)
  * @param x (const float*)

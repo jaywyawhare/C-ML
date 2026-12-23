@@ -30,7 +30,6 @@ void cml_gpu_codegen_destroy(CMLGPUCodegen* cg);
  * @return (int)
  */
 int cml_gpu_execute(CMLGPUCodegen* cg, CMLGraph_t ir);
-int cml_gpu_execute_up_to(CMLGPUCodegen* cg, CMLGraph_t ir, struct IRNode* target);
 
 #ifdef __cplusplus
 }

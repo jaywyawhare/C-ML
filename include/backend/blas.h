@@ -144,16 +144,6 @@ int cml_blas_sgemv(CMLBlasContext* ctx, const float* A, const float* x, float* y
 int cml_blas_saxpy(CMLBlasContext* ctx, const float* x, float* y, int n, float alpha);
 
 /**
- * x = alpha * x
- * @param ctx (CMLBlasContext*)
- * @param x (float*)
- * @param n (int)
- * @param alpha (float)
- * @return (int)
- */
-int cml_blas_sscal(CMLBlasContext* ctx, float* x, int n, float alpha);
-
-/**
  * result = x . y
  * @param ctx (CMLBlasContext*)
  * @param x (const float*)

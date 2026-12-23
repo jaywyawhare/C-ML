@@ -78,10 +78,6 @@ int cml_dispatch_execute(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs
                          Tensor** outputs, int num_outputs);
 int cml_dispatch_execute_on(CMLDispatchContext* ctx, CMLBackendType backend, CMLGraph_t ir,
                             Tensor** inputs, int num_inputs, Tensor** outputs, int num_outputs);
-CMLBackendType cml_dispatch_select_backend(CMLDispatchContext* ctx, CMLGraph_t ir);
-
-int cml_dispatch_execute_async(CMLDispatchContext* ctx, CMLGraph_t ir, Tensor** inputs,
-                               int num_inputs, Tensor** outputs, int num_outputs);
 
 struct CMLCUDABackend;
 struct CMLCUDABackend* cml_dispatch_get_cuda_backend(void);
@@ -93,11 +89,6 @@ struct CMLAMDriver;
 struct CMLAMDriver* cml_dispatch_get_am_driver(void);
 struct CMLOpenCLIRBackend;
 struct CMLOpenCLIRBackend* cml_dispatch_get_opencl_backend(void);
-struct CMLHCQQueue;
-struct CMLHCQQueue* cml_dispatch_get_hcq_queue(CMLBackendType backend);
-
-void cml_dispatch_print_status(CMLDispatchContext* ctx);
-void cml_dispatch_synchronize(CMLDispatchContext* ctx);
 int cml_dispatch_set_from_env(CMLDispatchContext* ctx);
 
 #ifdef __cplusplus

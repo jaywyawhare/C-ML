@@ -1897,25 +1897,6 @@ struct IRNode* cml_ir_producer(const struct IRNode* node, int i) {
 }
 
 /**
- * True when input @p i of @p a and input @p j of @p b read the same value: the same producer, or
- * the same tensor from outside the graph.
- * @param a (const struct IRNode*)
- * @param i (int)
- * @param b (const struct IRNode*)
- * @param j (int)
- * @return (bool)
- */
-bool cml_ir_same_input(const struct IRNode* a, int i, const struct IRNode* b, int j) {
-    struct IRNode* pa = cml_ir_producer(a, i);
-    struct IRNode* pb = cml_ir_producer(b, j);
-    if (pa || pb)
-        return pa == pb;
-    Tensor* ta = (a && a->inputs && i >= 0 && i < a->num_inputs) ? a->inputs[i] : NULL;
-    Tensor* tb = (b && b->inputs && j >= 0 && j < b->num_inputs) ? b->inputs[j] : NULL;
-    return ta && ta == tb;
-}
-
-/**
  * Next unused node id of @p ir.
  * @param ir (CMLGraph_t)
  * @return (uint64_t)
