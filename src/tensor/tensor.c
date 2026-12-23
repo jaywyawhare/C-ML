@@ -848,19 +848,21 @@ static int tensor_refresh_shape_from_node(Tensor* t, struct IRNode* node) {
     if (!t || !node || !node->output_shape || node->output_ndim <= 0)
         return -1;
 
-    int* shape = tensor_shape_copy(node->output_shape, node->output_ndim);
-    if (!shape)
+    size_t* strides = compute_contiguous_strides(node->output_shape, node->output_ndim);
+    if (!strides)
         return -1;
-    size_t* strides = compute_contiguous_strides(shape, node->output_ndim);
-    if (!strides) {
-        cml_free(shape);
-        return -1;
-    }
-    if (t->shape)
+    bool same_shape = t->shape && t->ndim == node->output_ndim &&
+                      memcmp(t->shape, node->output_shape, (size_t)t->ndim * sizeof(int)) == 0;
+    if (!same_shape) {
+        int* shape = tensor_shape_copy(node->output_shape, node->output_ndim);
+        if (!shape) {
+            cml_free(strides);
+            return -1;
+        }
         cml_free(t->shape);
-    if (t->strides)
-        cml_free(t->strides);
-    t->shape   = shape;
+        t->shape = shape;
+    }
+    cml_free(t->strides);
     t->strides = strides;
 
     t->ndim  = node->output_ndim;
