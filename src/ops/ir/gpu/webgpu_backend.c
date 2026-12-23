@@ -22,12 +22,13 @@
 
 #if defined(__linux__) || defined(__APPLE__)
 /**
- * dlopen a shared library, logging on failure (POSIX).
+ * dlopen a shared library, logging on failure (POSIX); it stays mapped after dlclose, because
+ * unloading wgpu-native strands its process-wide statics and every reload allocates new ones.
  * @param name (const char*)
  * @return (void*)
  */
 static void* wgpu_load_library(const char* name) {
-    void* lib = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+    void* lib = dlopen(name, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
     if (!lib) {
         LOG_DEBUG("Failed to load %s: %s", name, dlerror());
     }
