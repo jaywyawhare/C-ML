@@ -1,34 +1,20 @@
-/* viz-charts.js - D3-based chart rendering for C-ML Training View */
-/* global d3 */
-
 "use strict";
 
 const VizCharts = (() => {
 
-  // ── Shared config ──────────────────────────────────────────
   const MARGIN = { top: 10, right: 15, left: 50, bottom: 30 };
   const plainTick = d3.format("~g"), sciTick = d3.format(".2~e");
-  /** Format a tick as a plain decimal in the readable range, scientific outside it. */
   const tickLabel = v => {
     const a = Math.abs(v);
     return a === 0 || (a >= 1e-3 && a < 1e5) ? plainTick(v) : sciTick(v);
   };
 
-  /* Colour by ENTITY (not by chart or rank), so a series keeps one colour
-     across loss and accuracy. Read live so the light and dark sets both apply. */
   const SERIES = {
     get training()   { return tok("--series-train"); },
     get testing()    { return tok("--series-test"); },
     get validation() { return tok("--series-val"); },
   };
 
-
-  // ── Series utilities ───────────────────────────────────────
-
-  /* Exponential moving average with bias correction, matching TensorBoard's
-     smoothing so a familiar 0-1 weight behaves the way people expect. Without
-     the correction the first points sag toward zero and look like a dip that
-     is not in the data. */
   function smoothSeries(values, weight) {
     if (!weight || weight <= 0) return values.slice();
     const out = new Array(values.length);
@@ -43,9 +29,6 @@ const VizCharts = (() => {
     return out;
   }
 
-  /* Cap a series at `maxPoints` by uniform stride, always keeping the first and
-     last sample. Long runs otherwise push tens of thousands of SVG nodes into
-     the DOM and the tab stops responding. */
   function downsample(data, maxPoints) {
     const n = data.length;
     if (!maxPoints || n <= maxPoints) return data;
@@ -56,20 +39,11 @@ const VizCharts = (() => {
     return out;
   }
 
-  /* A log axis cannot show <= 0, which loss legitimately reaches. Clamp to the
-     smallest positive value present so the toggle degrades instead of blanking
-     the chart. */
   function positiveFloor(values) {
     const pos = values.filter(v => v != null && isFinite(v) && v > 0);
     return pos.length ? Math.min(...pos) : 1e-6;
   }
 
-  // ── Distribution chart (percentile bands over epochs) ──────
-
-  /* Renders min/max and p25/p75 as nested bands with the median on top. This is
-     the view a single gradient-norm scalar cannot give you: a handful of
-     exploding channels widen the max band while the quartiles stay flat, and a
-     layer that has stopped learning collapses the whole envelope toward zero. */
   function createDistributionChart(container, dist, opts) {
     const o = opts || {};
     container.innerHTML = "";
@@ -118,8 +92,8 @@ const VizCharts = (() => {
       g.append("path").datum(idx).attr("fill", color).attr("opacity", opacity).attr("d", area);
     };
 
-    band(lo, hi, 0.15);                                             // full range
-    band(idx.map(i => at(dist.p25, i)), idx.map(i => at(dist.p75, i)), 0.35); // IQR
+    band(lo, hi, 0.15);
+    band(idx.map(i => at(dist.p25, i)), idx.map(i => at(dist.p75, i)), 0.35);
 
     const median = d3.line()
       .defined(d => isFinite(at(dist.p50, d)))
@@ -130,21 +104,16 @@ const VizCharts = (() => {
       .attr("stroke-width", 2).attr("d", median);
   }
 
-  // ── createChart (loss or accuracy) ─────────────────────────
   function createChart(container, chartData, opts) {
-    const { type, visible } = opts; // type: "loss" | "accuracy"
+    const { type, visible } = opts;
     const isAccuracy = type === "accuracy";
     const smoothing = opts.smoothing || 0;
-    const logScale = !!opts.logScale && !isAccuracy; // accuracy is bounded, log adds nothing
+    const logScale = !!opts.logScale && !isAccuracy;
 
-    // Clear previous
     container.innerHTML = "";
 
-    // Cap the point count before anything touches the DOM.
     chartData = downsample(chartData, opts.maxPoints || 1000);
 
-    // Smooth a copy: the raw series stays available to the tooltip so hovering
-    // still reports the measured value, not the filtered one.
     if (smoothing > 0) {
       const keys = isAccuracy
         ? ["trainingAccuracy", "testingAccuracy", "validationAccuracy"]
@@ -175,12 +144,10 @@ const VizCharts = (() => {
     const g = svg.append("g")
       .attr("transform", `translate(${M.left},${M.top})`);
 
-    // Data keys
     const trainKey = isAccuracy ? "trainingAccuracy" : "trainingLoss";
     const testKey  = isAccuracy ? "testingAccuracy"  : "testingLoss";
     const valKey   = isAccuracy ? "validationAccuracy": "validationLoss";
 
-    // Collect visible extents
     let yVals = [];
     if (visible.training)   yVals = yVals.concat(chartData.map(d => d[trainKey]).filter(v => v != null));
     if (visible.testing)    yVals = yVals.concat(chartData.map(d => d[testKey]).filter(v => v != null));
@@ -191,7 +158,6 @@ const VizCharts = (() => {
     const yMax = d3.max(yVals);
     const yPad = (yMax - yMin) * 0.05 || 0.1;
 
-    // Scales
     const x = d3.scaleLinear()
       .domain([1, d3.max(chartData, d => d.epoch) || 1])
       .range([0, w]);
@@ -206,7 +172,6 @@ const VizCharts = (() => {
           .range([h, 0])
           .nice();
 
-    // Grid
     g.append("g")
       .attr("class", "grid")
       .attr("transform", `translate(0,${h})`)
@@ -216,7 +181,6 @@ const VizCharts = (() => {
       .attr("class", "grid")
       .call(d3.axisLeft(y).tickSize(-w).tickFormat(""));
 
-    // Axes
     g.append("g")
       .attr("class", "axis")
       .attr("transform", `translate(0,${h})`)
@@ -234,15 +198,12 @@ const VizCharts = (() => {
       .attr("class", "axis")
       .call(yAxis);
 
-    // Line generator
     const line = d3.line()
       .defined(d => d != null)
       .curve(d3.curveMonotoneX)
       .x((d, i) => x(chartData[i].epoch))
       .y(d => y(d));
 
-    // Helper to draw a series as a thin 2px line; points are read on hover
-    // rather than marked on every sample.
     function drawSeries(key, color, isDashed) {
       const vals = chartData.map(d => d[key]);
       const defined = vals.map((v, i) => ({ v, i })).filter(d => d.v != null);
@@ -260,9 +221,6 @@ const VizCharts = (() => {
       if (isDashed) path.attr("stroke-dasharray", "6 4");
     }
 
-    // Draw visible series. Colour follows the entity, so a series reads the
-    // same in the loss and accuracy charts; testing stays dashed as a print and
-    // colour-vision cue alongside the hue.
     const trainColor = SERIES.training;
     const testColor  = SERIES.testing;
     const valColor   = SERIES.validation;
@@ -271,8 +229,6 @@ const VizCharts = (() => {
     if (visible.testing)    drawSeries(testKey,  testColor,  true);
     if (visible.validation) drawSeries(valKey,   valColor,   false);
 
-    // Label each curve's latest measured value at the point where it ends.
-    // Labels that would overlap are pushed apart vertically, keeping order.
     const ends = [];
     [[visible.training, trainKey, trainColor],
      [visible.testing, testKey, testColor],
@@ -294,7 +250,6 @@ const VizCharts = (() => {
     }
     const overflow = ends.length ? ends[ends.length - 1].ly - h : 0;
     if (overflow > 0) ends.forEach(e => { e.ly -= overflow; });
-    // A leader in the series colour ties a displaced label back to its curve.
     ends.forEach(e => {
       g.append("path").attr("fill", "none").attr("stroke", e.color).attr("stroke-width", 1)
         .attr("d", `M${e.px + 4},${e.py} L${e.px + 10},${e.ly} L${e.px + 13},${e.ly}`);
@@ -304,7 +259,6 @@ const VizCharts = (() => {
         .attr("x", e.px + 16).attr("y", e.ly).text(e.text);
     });
 
-    // ── Tooltip ──────────────────────────────────────────────
     const tooltipClass = isAccuracy ? "accuracy" : "loss";
     let tooltip = container.querySelector(".chart-tooltip");
     if (!tooltip) {
@@ -322,7 +276,6 @@ const VizCharts = (() => {
       .attr("fill", "none")
       .attr("pointer-events", "all");
 
-    // Active dots
     const activeDots = [];
     const surfaceRing = tok("--bg-elev");
     function addActiveDot(color) {
@@ -368,7 +321,6 @@ const VizCharts = (() => {
         tooltip.innerHTML = lines.join("<br>");
         tooltip.style.display = "block";
 
-        // Position tooltip near cursor
         const tipW = tooltip.offsetWidth;
         const tipH = tooltip.offsetHeight;
         let tx = mx + M.left + 12;
@@ -385,7 +337,6 @@ const VizCharts = (() => {
       });
   }
 
-  // ── ResizeObserver wrapper ─────────────────────────────────
   function observeResize(container, renderFn) {
     const ro = new ResizeObserver(() => renderFn());
     ro.observe(container);

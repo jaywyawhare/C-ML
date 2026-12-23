@@ -5,7 +5,6 @@ import { ScrollTrigger } from 'gsap/ScrollTrigger'
 gsap.registerPlugin(ScrollTrigger)
 
 const layers = [
-  // Layer 1: User-facing bindings
   {
     label: 'Python CFFI',
     sub: 'NumPy integration, zero-copy bindings',
@@ -13,7 +12,6 @@ const layers = [
     cols: 1,
     items: null,
   },
-  // Layer 2: Public C API
   {
     label: 'Public API (cml.h)',
     sub: 'Tensor creation, forward pass, backward, training loop',
@@ -21,7 +19,6 @@ const layers = [
     cols: 1,
     items: null,
   },
-  // Layer 3: High-level ML components
   {
     label: null,
     sub: null,
@@ -34,7 +31,6 @@ const layers = [
       { label: 'Loss Functions', sub: '13 differentiable losses' },
     ],
   },
-  // Layer 4: Training infrastructure
   {
     label: null,
     sub: null,
@@ -47,7 +43,6 @@ const layers = [
       { label: 'Model I/O', sub: 'GGUF, ONNX, SafeTensors, .pth' },
     ],
   },
-  // Layer 5: Tensor runtime
   {
     label: 'Tensor Operations',
     sub: 'Broadcasting, SIMD (SSE/AVX/AVX-512/NEON), BLAS',
@@ -55,7 +50,6 @@ const layers = [
     cols: 1,
     items: null,
   },
-  // Layer 6: Compiler pipeline
   {
     label: null,
     sub: null,
@@ -68,7 +62,6 @@ const layers = [
       { label: 'Kernel Cache', sub: 'LRU, AOT, JIT' },
     ],
   },
-  // Layer 7: Device abstraction
   {
     label: null,
     sub: null,
@@ -81,7 +74,6 @@ const layers = [
       { label: 'AM Driver', sub: 'KFD ioctl, AQL dispatch' },
     ],
   },
-  // Layer 8: Hardware backends (two rows - nine equal columns overflow 640px layout)
   {
     label: null,
     sub: null,

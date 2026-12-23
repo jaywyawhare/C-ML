@@ -1,43 +1,29 @@
-/* C-ML design tokens, shared by the shell, the Visualizer and the Experiment
- * tracker. Modelled on the Supabase dashboard: neutral near-black surfaces that
- * layer by tone, visible hairline borders, controls with a little depth, a
- * green brand accent, and colour reserved otherwise for data and state.
- * Variable names are the contract with the sub-apps; change values, not names. */
-
 @font-face { font-family: "Inter"; font-weight: 400; font-display: swap; src: url("assets/fonts/inter-400.woff2") format("woff2"); }
 @font-face { font-family: "Inter"; font-weight: 500; font-display: swap; src: url("assets/fonts/inter-500.woff2") format("woff2"); }
 @font-face { font-family: "Inter"; font-weight: 600; font-display: swap; src: url("assets/fonts/inter-600.woff2") format("woff2"); }
 @font-face { font-family: "IBM Plex Mono"; font-weight: 400; font-display: swap; src: url("assets/fonts/ibm-plex-mono-400.woff2") format("woff2"); }
 @font-face { font-family: "IBM Plex Mono"; font-weight: 500; font-display: swap; src: url("assets/fonts/ibm-plex-mono-500.woff2") format("woff2"); }
 
-/* The hidden attribute must beat component display rules. A component that sets
- * `display: flex` on an element also marked `hidden` overrides the UA stylesheet
- * and keeps it rendered, and an absolutely-positioned overlay that stays
- * rendered swallows every click beneath it while looking empty. */
 [hidden] { display: none !important; }
 
 :root {
   color-scheme: dark;
 
-  /* Surfaces step up by tone from the page, so panels read without heavy shadow. */
-  --bg:        #161616;   /* app background                     */
-  --bg-elev:   #1c1c1c;   /* panel / card surface               */
-  --bg-elev2:  #242424;   /* control, nested well, hover        */
-  --bg-inset:  #121212;   /* code wells, recessed               */
+  --bg:        #161616;
+  --bg-elev:   #1c1c1c;
+  --bg-elev2:  #242424;
+  --bg-inset:  #121212;
 
-  /* Ink */
   --text:      #ededed;
   --text-dim:  #b4b4b4;
   --muted:     #898989;
   --muted-2:   #5a5a5a;
 
-  /* Rules, visible enough to describe structure */
   --border:     #2a2a2a;
   --border-2:   #3a3a3a;
   --grid:       #212121;
   --grid-major: #272727;
 
-  /* Brand green, used for the primary action, selection, focus and links. */
   --accent:      #3ecf8e;
   --accent-2:    var(--accent);
   --accent-hover:#34b87d;
@@ -45,21 +31,17 @@
   --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
   --accent-line: color-mix(in srgb, var(--accent) 38%, transparent);
 
-  /* State. Always shipped with a word or icon, never colour alone. */
   --ok:   #3ecf8e;
   --warn: #f5a623;
   --err:  #f25757;
   --info: var(--accent);
 
-  /* Controls: a surface with a border and a little lift, brighter on hover. */
   --control-h:      30px;
   --control-bg:     #242424;
   --control-bg-hover:#2e2e2e;
   --control-border: #3a3a3a;
   --control-border-hover: #4a4a4a;
 
-  /* Categorical data colours in fixed order, validated (CVD, normal vision and
-   * 3:1 contrast) against the panel surface. */
   --cat-1: #3987e5;
   --cat-2: #d95926;
   --cat-3: #199e70;
@@ -69,8 +51,6 @@
   --cat-7: #9085e9;
   --cat-8: #e66767;
 
-  /* Roles built on the slots, so a series or op family keeps one colour everywhere.
-   * Training keeps the brand green so the primary run reads as the primary run. */
   --series-train: var(--accent);
   --series-test:  var(--cat-2);
   --series-val:   var(--cat-1);
@@ -82,7 +62,6 @@
   --flow-in:       var(--cat-2);
   --flow-out:      var(--cat-7);
 
-  /* Type: Inter for the interface, Plex Mono for code and identifiers. */
   --font: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
@@ -102,17 +81,14 @@
   --tracking-eyebrow: 0;
   --tracking-tight:   -0.01em;
 
-  /* Space (4px base) */
   --sp-1: 4px;  --sp-2: 8px;  --sp-3: 12px; --sp-4: 16px;
   --sp-5: 24px; --sp-6: 32px; --sp-7: 48px; --sp-8: 64px;
 
-  /* Radius */
   --radius:      6px;
   --radius-sm:   4px;
   --radius-lg:   8px;
   --radius-pill: 999px;
 
-  /* Elevation: a hairline top-light plus a soft drop, Supabase-style. */
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-2: 0 1px 0 rgba(255, 255, 255, 0.02) inset, 0 1px 3px rgba(0, 0, 0, 0.35);
   --shadow-pop: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 16px 40px -12px rgba(0, 0, 0, 0.7), 0 0 0 1px var(--border-2);
@@ -127,9 +103,6 @@
   --dur-3: 260ms;
 }
 
-/* Light is a separate, selected set used when a sub-app opts in through
- * data-theme. Data slots take their light-surface steps; slots 3-5 fall under
- * 3:1 on white, so every use there carries a label. */
 [data-theme="light"] {
   color-scheme: light;
 
@@ -188,8 +161,6 @@ body {
 
 .readout { font-variant-numeric: tabular-nums; }
 
-/* Empty/error state, shared by the Visualizer and the Experiment tracker: what
- * is missing, what fills it, and a copyable command. */
 .empty-state { display: flex; align-items: center; justify-content: center; height: 100%; padding: var(--sp-5); }
 .empty-state-box { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-4); max-width: 460px; }
 .empty-state-box.is-error .empty-state-title { color: var(--err); }

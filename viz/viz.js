@@ -1,11 +1,5 @@
-/* viz.js - C-ML Visualizer (Zero-dependency vanilla JS) */
-/* global cytoscape, hljs, VizCharts */
-
 "use strict";
 
-// ═══════════════════════════════════════════════════════════════
-// State
-// ═══════════════════════════════════════════════════════════════
 const State = {
   activeTab: "graph",
   rewrites: null,
@@ -14,25 +8,17 @@ const State = {
   training: null,
   modelArch: null,
   kernels: null,
-  // Graph view sub-tab
-  graphView: "ops",   // "ops" | "model"
-  // CodeGen
+  graphView: "ops",
   activeAccelerator: "cuda",
-  // Execution flamegraph (Kernel Studio)
   flamegraph: null,
-  _flameZoom: null,   // id of the zoomed-in node, or null for the whole step
-  _flameSearch: "",   // highlight term (regex, falls back to substring)
-  /* Steady state by default: the first execution of every signature carries the
-   * JIT compile, which was 86% of a measured run and swamped every real kernel. */
+  _flameZoom: null,
+  _flameSearch: "",
   _flameWarmup: false,
-  /* "aggregate" answers where the time went; "timeline" answers what ran when.
-   * They are different questions and neither substitutes for the other. */
   _flameMode: "timeline",
-  _flameWin: null,       // [t0, t1] ms window when zoomed into the timeline
+  _flameWin: null,
 
-  // Training checkboxes
-  groupByScope: true,    // collapse graph nodes under their module path
-  lossSmoothing: 0,      // EMA weight, 0 = raw
+  groupByScope: true,
+  lossSmoothing: 0,
   lossLogScale: false,
   showTrainingLoss: true,
   showTestingLoss: false,
@@ -40,29 +26,18 @@ const State = {
   showTrainingAcc: true,
   showTestingAcc: false,
   showValidationAcc: false,
-  // SSE connections
   _sse: {},
-  // Per-stream connection health: "live" | "reconnecting"
   _conn: {},
-  // Timestamp (ms) of the most recent data received on any stream
   _lastDataTs: 0,
-  // When the active tab started waiting for its data (for skeleton→empty grace)
   _waitStart: {},
-  // Cytoscape instances
   _cyOps: null,
   _cyModel: null,
   _cyOpsResizeObserver: null,
-  // Chart resize observers
   _chartObservers: [],
 };
 
-// Grace period (ms) to show a loading skeleton before falling back to an
-// empty/marketing state when no data has arrived yet.
 const LOAD_GRACE_MS = 1200;
 
-// ═══════════════════════════════════════════════════════════════
-// Helpers
-// ═══════════════════════════════════════════════════════════════
 const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => [...(root || document).querySelectorAll(sel)];
 
@@ -97,9 +72,6 @@ function svgIcon(html, w = 16, h = 16) {
   return span;
 }
 
-// ═══════════════════════════════════════════════════════════════
-// SSE Manager
-// ═══════════════════════════════════════════════════════════════
 function sseConnect(name, onData) {
   if (State._sse[name]) State._sse[name].close();
 
@@ -131,12 +103,10 @@ function sseConnect(name, onData) {
     es.close();
     State._conn[name] = "reconnecting";
     updateConnStatus();
-    // Fallback: poll once
     fetch(`/${name}`, { cache: "no-store" })
       .then(r => r.ok ? r.json() : null)
       .then(d => { if (d && !d.error) { State._lastDataTs = Date.now(); onData(d); } })
       .catch(() => {});
-    // Retry SSE after 3s
     setTimeout(() => {
       if (State._sse[name] === es) sseConnect(name, onData);
     }, 3000);
@@ -152,9 +122,6 @@ function sseDisconnect(name) {
   updateConnStatus();
 }
 
-// ═══════════════════════════════════════════════════════════════
-// Connection status pill
-// ═══════════════════════════════════════════════════════════════
 function relativeTime(ms) {
   if (!ms) return "";
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
@@ -189,11 +156,6 @@ function updateConnStatus() {
   }
 }
 
-// ═══════════════════════════════════════════════════════════════
-// Loading skeletons
-// ═══════════════════════════════════════════════════════════════
-// True while a tab is still within its initial loading grace window and has
-// received no data yet - used to show a shimmer skeleton instead of an empty state.
 function isLoading(tab, hasData) {
   if (hasData) return false;
   const start = State._waitStart[tab];
@@ -204,29 +166,22 @@ function skeletonBlock(className, styleObj) {
   return el("div", { className: "skeleton " + (className || ""), style: styleObj || {} });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// Tab Switching
-// ═══════════════════════════════════════════════════════════════
 function switchTab(tabId) {
   if (State.activeTab === tabId) return;
   State.activeTab = tabId;
 
-  // Update buttons
   $$(".topbar-button").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
   });
 
-  // Update tab content visibility
   $$(".tab-content").forEach(tc => {
     tc.classList.toggle("active", tc.id === `tab-${tabId}`);
   });
 
   if (typeof hideFlameTip === "function") hideFlameTip();
 
-  // Manage SSE connections based on active tab
   connectDataForTab(tabId);
 
-  // Resize cytoscape if switching to graph
   if (tabId === "graph" && State._cyOps) {
     requestAnimationFrame(() => {
       State._cyOps.resize();
@@ -247,13 +202,9 @@ function connectDataForTab(tabId) {
   const needsGraph    = tabId === "graph";
   const needsTraining = tabId === "graph" || tabId === "training";
   const needsKernels  = tabId === "graph" || tabId === "codegen";
-  /* The flamegraph is a one-shot artifact written at process exit, so it is
-   * fetched on demand rather than streamed. */
   if (tabId === "flamegraph") loadFlamegraph();
   if (tabId === "rewrites") loadRewrites();
 
-  // Start the loading-skeleton grace window for this tab, then re-render once
-  // it lapses so a skeleton flips to the empty/marketing state if no data came.
   if (State._waitStart[tabId] === undefined) {
     State._waitStart[tabId] = Date.now();
     setTimeout(() => { if (State.activeTab === tabId) renderActiveTab(); }, LOAD_GRACE_MS + 50);
@@ -279,17 +230,9 @@ function connectDataForTab(tabId) {
     sseDisconnect("kernels");
   }
 
-  // The flamegraph is written at program exit (a one-shot artifact, not a live
-  // stream), so fetch it once when Kernel Studio opens rather than via SSE.
   if (tabId === "codegen") loadFlamegraph();
 }
 
-
-// ═══════════════════════════════════════════════════════════════
-// GRAPH VIEW
-// ═══════════════════════════════════════════════════════════════
-
-/** Op family colour, shared by the IR graph and the model view. */
 function opFamilyColor(label) {
   const n = (label || "").toLowerCase();
   if (/relu|sigmoid|tanh|gelu|softmax/.test(n)) return tok("--op-activation");
@@ -326,10 +269,6 @@ function toCytoscapeElements(graph) {
     }
   }
 
-  /* Module-scope compound nodes. After decomposition a model is thousands of
-     primitives; grouping them under the layer that emitted them is the only way
-     the graph stays legible. Every prefix becomes its own box so nesting
-     (Sequential > Linear) renders as nested boxes. */
   const scopeParents = new Set();
   if (State.groupByScope) {
     for (const node of Object.values(graph)) {
@@ -369,8 +308,6 @@ function toCytoscapeElements(graph) {
     elements.push({
       data: {
         id: String(id), label, color, isDead, isFused, width,
-        /* A node has one parent: the fused cluster wins when present, since
-           that grouping reflects what actually executes. */
         parent: (isFused && node.fusedKernelId) ? node.fusedKernelId
               : (State.groupByScope && node.scope) ? "scope::" + node.scope
               : undefined,
@@ -416,14 +353,11 @@ function renderGraphView() {
   const graph = State.graph;
   const modelSummary = State.modelArch || (State.training && State.training.model_summary) || null;
 
-  // Only rebuild DOM if empty
   if (!container.querySelector(".graph-header")) {
     container.innerHTML = "";
 
-    // Header
     const header = el("div", { className: "graph-header" });
 
-    // View tabs
     const viewTabs = el("div", { className: "view-tabs" });
     const opsTab = el("button", { className: "view-tab active", "data-view": "ops" }, "Operations");
     opsTab.appendChild(el("span", { className: "badge", id: "ops-count" }, "0"));
@@ -436,10 +370,8 @@ function renderGraphView() {
 
     header.appendChild(viewTabs);
 
-    // Right-side group: node search + legend
     const right = el("div", { className: "graph-header-right" });
 
-    // Node search
     const search = el("div", { className: "graph-search" });
     search.appendChild(svgIcon('<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>', 14, 14));
     const searchInput = el("input", {
@@ -450,7 +382,6 @@ function renderGraphView() {
     search.appendChild(searchInput);
     right.appendChild(search);
 
-    // Legend
     const legend = el("div", { className: "legend", id: "ops-legend" });
     [
       { color: "var(--err)", label: "Dead code", dashed: true },
@@ -474,7 +405,6 @@ function renderGraphView() {
     header.appendChild(right);
     container.appendChild(header);
 
-    // Content area
     const content = el("div", { className: "graph-content" });
     content.appendChild(el("div", { className: "graph-pane", id: "graph-ops-pane", style: { zIndex: "1" } }));
     content.appendChild(el("div", { className: "model-pane", id: "graph-model-pane", style: { display: "none" } }));
@@ -482,7 +412,6 @@ function renderGraphView() {
     content.appendChild(buildNodeInspector());
     container.appendChild(content);
 
-    // View tab click handlers
     viewTabs.addEventListener("click", (e) => {
       const btn = e.target.closest(".view-tab");
       if (!btn) return;
@@ -499,11 +428,9 @@ function renderGraphView() {
     });
   }
 
-  // Update node count badge
   const countBadge = $("#ops-count");
   if (countBadge) countBadge.textContent = graph ? Object.keys(graph).length : "0";
 
-  // Render Ops Topology
   const opsPaneEl = document.getElementById("graph-ops-pane");
   if (!graph || Object.keys(graph).length === 0) {
     if (isLoading("graph", false)) {
@@ -520,11 +447,9 @@ function renderGraphView() {
     return;
   }
 
-  // Clear loading/empty placeholders if present
   const placeholderEl = opsPaneEl.querySelector(".empty-state, .graph-skeleton");
   if (placeholderEl) { opsPaneEl.innerHTML = ""; }
 
-  // Ensure cytoscape container exists
   if (!opsPaneEl.querySelector("#cy-ops")) {
     opsPaneEl.innerHTML = "";
     opsPaneEl.appendChild(el("div", { id: "cy-ops", style: { width: "100%", height: "100%" } }));
@@ -549,7 +474,6 @@ function renderGraphView() {
 
   initCyOpsInteraction(State._cyOps);
 
-  // Auto-fit the graph when its container resizes (window/tab layout changes).
   if (typeof ResizeObserver !== "undefined" && !State._cyOpsResizeObserver) {
     let rafId = 0;
     State._cyOpsResizeObserver = new ResizeObserver(() => {
@@ -564,13 +488,11 @@ function renderGraphView() {
     State._cyOpsResizeObserver.observe(opsPaneEl);
   }
 
-  // Model Architecture
   if (modelSummary) {
     renderModelArchitecture(modelSummary);
   }
 }
 
-/** Layered left-to-right layout for the op graph; module scopes nest as real boxes. */
 function opsLayoutOptions(nodeCount, animate) {
   const tight = nodeCount > 40;
   return {
@@ -591,7 +513,6 @@ function opsLayoutOptions(nodeCount, animate) {
   };
 }
 
-/** After a fit that would shrink labels below legibility, open at a readable zoom on the inputs. */
 function readableFit(cy) {
   const MIN_ZOOM = 0.8;
   if (!cy || cy.zoom() >= MIN_ZOOM || !cy.elements().length) return;
@@ -706,7 +627,6 @@ function initCyOpsInteraction(cy) {
   });
 }
 
-// ── Graph controls (zoom / fit / relayout) ───────────────────────
 function buildGraphControls() {
   const wrap = el("div", { className: "graph-controls" });
   const mk = (title, iconHtml, onClick) => {
@@ -717,15 +637,13 @@ function buildGraphControls() {
   };
   const cy = () => State._cyOps;
 
-  /* Scope grouping changes the element set, so it re-renders rather than just
-     restyling. */
   const scopeBtn = mk("Group by module scope",
     '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 9h6v6H9z"/>',
     () => {
       State.groupByScope = !State.groupByScope;
       scopeBtn.classList.toggle("active", State.groupByScope);
       const tab = $("#tab-graph");
-      if (tab) tab.innerHTML = ""; // force the DOM rebuild guard to re-run
+      if (tab) tab.innerHTML = "";
       renderGraphView();
     });
   scopeBtn.classList.toggle("active", State.groupByScope);
@@ -750,7 +668,6 @@ function buildGraphControls() {
   return wrap;
 }
 
-// ── Node search / filter ──────────────────────────────────────────
 function filterGraphNodes(query) {
   const cy = State._cyOps;
   if (!cy) return;
@@ -767,7 +684,6 @@ function filterGraphNodes(query) {
   matches.addClass("search-match");
 }
 
-// ── Node inspector ─────────────────────────────────────────────────
 function buildNodeInspector() {
   const panel = el("div", { className: "node-inspector", id: "node-inspector" });
   const head = el("div", { className: "node-inspector-head" });
@@ -780,7 +696,6 @@ function buildNodeInspector() {
   return panel;
 }
 
-/** Populate and show the inspector for a tapped graph node. */
 function showNodeInspector(node) {
   const panel = $("#node-inspector"), title = $("#ni-title"), body = $("#ni-body");
   if (!panel || !node || node.data("isFusedGroup")) { hideNodeInspector(); return; }
@@ -808,7 +723,6 @@ function hideNodeInspector() {
   if (panel) panel.classList.remove("visible");
 }
 
-// ── Loading skeleton for the graph pane ───────────────────────────
 function graphSkeleton() {
   const wrap = el("div", { className: "graph-skeleton" });
   for (let i = 0; i < 5; i++) {
@@ -847,11 +761,6 @@ function codegenSkeleton() {
   return wrap;
 }
 
-
-// ═══════════════════════════════════════════════════════════════
-// MODEL ARCHITECTURE VIEW
-// ═══════════════════════════════════════════════════════════════
-
 function parseModelSummary(summary) {
   if (!summary || summary === "N/A") return [];
   try {
@@ -867,7 +776,7 @@ function parseModelSummary(summary) {
         }
       }));
     }
-  } catch (e) { /* not JSON */ }
+  } catch (e) { }
 
   const layers = [];
   let current = typeof summary === "string" ? summary.trim() : String(summary);
@@ -1005,11 +914,6 @@ function renderModelArchitecture(modelSummary) {
   });
 }
 
-
-// ═══════════════════════════════════════════════════════════════
-// CODEGEN VIEW (Kernel Studio)
-// ═══════════════════════════════════════════════════════════════
-
 function transpileOp(op, backend, index) {
   const { type, inputs, output } = op;
   const in0 = inputs[0] || "in0", in1 = inputs[1] || "in1";
@@ -1070,7 +974,6 @@ function transpileOp(op, backend, index) {
   return gpuMap[type] || `// ${type}: Custom operation`;
 }
 
-// SIMD (AVX2) intrinsics for the vectorizable elementwise ops.
 const SIMD_OP = {
   ADD: (a, b) => `_mm256_add_ps(${a}, ${b})`,
   SUB: (a, b) => `_mm256_sub_ps(${a}, ${b})`,
@@ -1087,8 +990,6 @@ const SIMD_OP = {
 };
 
 function generateKernelCode(kernel, backend) {
-  // The exporter leaves operand names blank for some fused nodes; fall back to
-  // in0/in1/… and "out" so the rendered kernel reads as code instead of "[idx]".
   const inputs = (kernel.inputs || []).map((n, i) => (n && String(n).trim()) ? n : `in${i}`);
   const output = (kernel.output && String(kernel.output).trim()) ? kernel.output : "out";
   const name = kernel.name;
@@ -1098,7 +999,6 @@ function generateKernelCode(kernel, backend) {
   const iv = backend === "metal" ? "id" : gpu ? "idx" : "i";
   const arr = (nm) => `${nm}[${iv}]`;
 
-  // scalar op -> expression, with per-backend math builtin names
   function opExpr(type, a, b) {
     const F = wgsl
       ? { max: "max", min: "min", exp: "exp", log: "log", sqrt: "sqrt", abs: "abs", sin: "sin", cos: "cos", tanh: "tanh" }
@@ -1129,12 +1029,10 @@ function generateKernelCode(kernel, backend) {
       default: return a;
     }
   }
-  // intermediate-register declaration (typed in WGSL)
   const decl = (nm, expr) => (wgsl ? `let ${nm}: f32 = ${expr};` : `float ${nm} = ${expr};`);
   const ops = (kernel.isFused && kernel.ops && kernel.ops.length) ? kernel.ops
             : [{ type: kernel.type, inputs: inputs, output: output }];
 
-  // ── C (SIMD) - AVX2 vectorized loop + scalar remainder ───────────────────
   if (backend === "c_simd") {
     const canVec = ops.every(o => SIMD_OP[o.type]);
     const L = [`#include <immintrin.h>`, `void ${name}(float** inputs_ptr, float** outputs_ptr, int n) {`];
@@ -1168,8 +1066,6 @@ function generateKernelCode(kernel, backend) {
     ops.forEach(op => {
       let expr;
       if (op.type === "FUSED_ELEMENTWISE") {
-        // This node doesn't carry its fused sub-op chain; show the operands it
-        // folds rather than inventing a specific operator.
         const args = (op.inputs || []).map(n => (reg[n] ? n : arr(n)));
         expr = `fused(${args.join(", ")})`;
       } else {
@@ -1183,11 +1079,9 @@ function generateKernelCode(kernel, backend) {
   }
 
   const L = [];
-  // ── signature + buffer setup ──────────────────────────────────────────────
   if (cuda_like) {
     if (backend === "rocm") L.push(`#include <hip/hip_runtime.h>`);
     L.push(`__global__ void ${name}(${[...inputs.map(n => `const float* __restrict__ ${n}`), `float* __restrict__ ${output}`, "int n"].join(", ")}) {`);
-    // (grid-stride loop emitted in the body - no per-thread bounds check needed)
   } else if (backend === "opencl") {
     L.push(`__kernel void ${name}(${[...inputs.map(n => `__global const float* restrict ${n}`), `__global float* restrict ${output}`, "int n"].join(", ")}) {`);
     L.push(`    int ${iv} = get_global_id(0);`, `    if (${iv} >= n) return;`);
@@ -1208,7 +1102,6 @@ function generateKernelCode(kernel, backend) {
     L.push(`    float* restrict ${output} = outputs_ptr[0];`);
   }
 
-  // ── body ──────────────────────────────────────────────────────────────────
   const REDUCTIONS = { SUM: 1, MEAN: 1, MAX_REDUCE: 1, MIN_REDUCE: 1, PROD: 1 };
   if (kernel.type === "MATMUL") {
     L.push(`    // ${output}[M,N] = ${inputs[0] || "A"}[M,K] * ${inputs[1] || "B"}[K,N]`,
@@ -1228,14 +1121,12 @@ function generateKernelCode(kernel, backend) {
            `    for (int j = 0; j < n; j++) acc ${prod ? "*=" : "+="} ${inputs[0] || "in0"}[j];`,
            `    ${output}[0] = ${kernel.type === "MEAN" ? "acc / (float)n" : "acc"};`);
   } else {
-    // elementwise - single op or a fused chain
     if (cuda_like) {
-      // grid-stride loop: correct for any launch config + high occupancy (idiomatic CUDA/HIP)
       L.push(`    for (int ${iv} = blockIdx.x * blockDim.x + threadIdx.x; ${iv} < n; ${iv} += gridDim.x * blockDim.x) {`);
       emitScalar(L, "        ");
       L.push(`    }`);
     } else if (gpu) {
-      emitScalar(L, "    ");   // OpenCL/Metal/WGSL: one work-item per element (NDRange handles the rest)
+      emitScalar(L, "    ");
     } else {
       if (backend === "cpu") L.push(`    #pragma omp parallel for simd`);
       L.push(`    for (int i = 0; i < n; i++) {`);
@@ -1247,15 +1138,6 @@ function generateKernelCode(kernel, backend) {
   return L.join("\n");
 }
 
-// ═══════════════════════════════════════════════════════════════
-// EXECUTION FLAMEGRAPH  (per-fused-kernel timing of one fwd+bwd step)
-// ═══════════════════════════════════════════════════════════════
-
-// Color by kernel kind; fused chains get the accent so a collapsed hot chain
-// reads as one wide bar. Root/phase rows are neutral scaffolding.
-/* Kind colours for the profile table: compute kinds take the categorical slots
- * in fixed order; data motion and structure recede into neutrals so they never
- * compete with real work. Values are tokens, applied through DOM styles. */
 const FLAME_COLORS = {
   fused:    "var(--cat-1)",
   matmul:   "var(--cat-2)",
@@ -1273,7 +1155,6 @@ const FLAME_COLORS = {
   root:     "var(--border)",
 };
 
-// The flamegraph.json is emitted at process exit, so fetch it on demand.
 function loadFlamegraph() {
   fetch("/flamegraph", { cache: "no-store" })
     .then(r => (r.ok ? r.json() : null))
@@ -1284,24 +1165,13 @@ function loadFlamegraph() {
     .catch(() => {});
 }
 
-// Fold the flat span list into a phase → kind → kernel tree, summing ms. Each
-// node gets a stable id path so zoom survives a re-render.
-/* `includeWarmup` keeps each signature's first execution -- the one that paid
- * for compiling the kernel. Excluded, the widths describe a repeated training
- * step, which is what a profile is normally read for. */
 function buildFlameTree(fg, includeWarmup) {
   const root = { id: "", name: "step", kind: "root", ms: 0, count: 0, children: {} };
   for (const s of fg.spans) {
     const first = s.first_ms || 0;
     const ms    = includeWarmup ? s.ms : s.ms - first;
     const calls = includeWarmup ? (s.count || 1) : Math.max(0, (s.count || 1) - 1);
-    if (ms <= 0 || calls <= 0) continue;   /* ran once: it is all warmup */
-    /* The stack. Capture records the C call path that BUILT each node --
-     * "main;module_forward;linear_forward;uop_linear" -- which is the only real
-     * stack a lazy graph has: by execution time every kernel is dispatched from
-     * one executor loop, so sampling there would give a single frame for the
-     * whole program. Falling back to the module path, then to the coarse kind,
-     * keeps older profiles and unattributed nodes rendering as something. */
+    if (ms <= 0 || calls <= 0) continue;
     const steps = [{ key: "ph:" + s.phase, label: s.phase, kind: "phase" }];
     const frames = (s.stack || "").split(";").filter(Boolean);
     if (frames.length) {
@@ -1319,9 +1189,6 @@ function buildFlameTree(fg, includeWarmup) {
         steps.push({ key: "kd:" + s.kind, label: s.kind, kind: s.kind });
       }
     }
-    /* Kind sits between the call stack and the kernel. It is the one grouping a
-     * reader asks for that the stack cannot answer -- "how much of this call
-     * path is fusion vs matmul" -- so it earns its row. */
     steps.push({ key: "kd:" + s.kind, label: s.kind, kind: s.kind });
     steps.push({ key: "op:" + s.op + ":" + s.numel, label: s.op, kind: s.kind, numel: s.numel });
 
@@ -1350,18 +1217,6 @@ function findFlameNode(node, id) {
   return null;
 }
 
-// Icicle layout: one row per depth, cell width proportional to ms.
-
-/* Find the repeating unit of the run.
- *
- * A training loop is hundreds of near-identical iterations, so a full-run view
- * spends ~38% of its width on one-time setup and squeezes the iteration you
- * actually want to read into about three pixels. Detecting the period lets the
- * chart open on one step instead.
- *
- * No op name is hardcoded: the marker is whichever kernel signature recurs most
- * regularly -- lowest spread in its inter-arrival times -- which is the loop
- * boundary by construction, whatever the model or optimizer happens to be. */
 function detectSteps(fg) {
   const raw = (fg.timeline && fg.timeline.spans) || [];
   if (raw.length < 20) return null;
@@ -1378,12 +1233,6 @@ function detectSteps(fg) {
     return b[Math.floor(b.length / 2)];
   };
 
-  /* Estimate the period from the median inter-arrival of every signature that
-   * recurs, then take the median of those. Mean and standard deviation are both
-   * useless here -- warm-up leaves a single gap hundreds of times the period,
-   * which drags the mean and explodes the variance while leaving the median
-   * untouched. Consensus across signatures makes it robust to any one of them
-   * firing more than once per iteration. */
   const cands = [];
   for (const [ei, ts] of times) {
     if (ts.length < 8) continue;
@@ -1397,8 +1246,6 @@ function detectSteps(fg) {
   const period = median(cands.map(c => c.med));
   if (!(period > 0)) return null;
 
-  /* Boundaries come from the signature that fires closest to once per period
-   * and most often -- that is the loop marker, whatever it happens to be. */
   const usable = cands.filter(c => Math.abs(c.med - period) <= 0.15 * period);
   if (!usable.length) return null;
   usable.sort((a, b) => b.n - a.n);
@@ -1407,17 +1254,6 @@ function detectSteps(fg) {
   return { period, marks: marker.ts, count: marker.n, op: (fg.spans[marker.ei] || {}).op };
 }
 
-/* Fold the execution list into a flame chart: x is wall time, y is stack depth.
- *
- * The aggregate view sorts by total cost and answers "where did the time go".
- * This one keeps the order things actually ran in, so it answers "what ran
- * when" -- the gap between the two is why a training step's shape is invisible
- * in the aggregate: 300 identical iterations collapse into one bar there, and
- * here they are 300 bars in a row.
- *
- * Consecutive executions that share a stack prefix extend the same frame rather
- * than drawing a new one per sample, which is what turns a flat list of 14k
- * dispatches into a readable chart. */
 function buildFlameChart(fg) {
   const raw = (fg.timeline && fg.timeline.spans) || [];
   const out = [];
@@ -1430,7 +1266,6 @@ function buildFlameChart(fg) {
     const frames = (sp.stack || "").split(";").filter(Boolean);
     frames.push(sp.op);
 
-    /* How much of the currently-open stack this execution still shares. */
     let i = 0;
     while (i < open.length && i < frames.length && open[i].name === frames[i]) i++;
 
@@ -1446,21 +1281,6 @@ function buildFlameChart(fg) {
   }
   out.push(...open);
 
-  /* Fill every interval where a frame is open but nothing below it is running.
-   *
-   * Only kernel dispatches are timed; the rest of the wall clock is graph
-   * construction, autodiff emission and allocation between them. Left blank
-   * those intervals read as an idle machine, which is the opposite of true --
-   * they are the framework's own overhead, and in this profile they are the
-   * majority of the run.
-   *
-   * Applied at every depth, not just below the root: a parent stays open across
-   * the gaps inside it, so each level has its own holes where the level beneath
-   * has stopped. Only the complement of the existing children is filled, so a
-   * frame's own internal gap-time is never double counted.
-   *
-   * The deepest level is left alone: a leaf has nothing below it, and a band
-   * under every kernel would claim structure the profile does not have. */
   const maxDepth = out.reduce((m, f) => Math.max(m, f.depth), 0);
   const byDepth = new Map();
   for (const f of out) {
@@ -1468,19 +1288,9 @@ function buildFlameChart(fg) {
     byDepth.get(f.depth).push(f);
   }
 
-  /* A gap has to be worth a frame. Below a microsecond it is the granularity of
-   * the clock rather than an interval anyone can act on -- and there are a lot
-   * of them: on a real profile this floor removes 88% of the gap frames while
-   * keeping 99.5% of the gap *time*, because the ones it drops are individually
-   * ~1ns and collectively under half a millisecond. The blocks that carry the
-   * finding (framework overhead between training steps, ~0.4ms each) all stay. */
   const GAP_MIN_MS = 0.001;
   const gapFrames = [];
   for (let d = 0; d < maxDepth; d++) {
-    /* A host frame has nothing below it by definition -- nothing was running.
-     * Treating one as a parent would cascade an identical band down every
-     * remaining level, turning one honest "not in a kernel" block into a solid
-     * rectangle that looks like a deep stack. */
     const parents = (byDepth.get(d) || []).filter(p => p.kind !== "host")
                                           .sort((a, b) => a.t0 - b.t0);
     const kids = (byDepth.get(d + 1) || []).slice().sort((a, b) => a.t0 - b.t0);
@@ -1488,10 +1298,6 @@ function buildFlameChart(fg) {
     for (const p of parents) {
       while (ki < kids.length && kids[ki].t1 <= p.t0 + 1e-9) ki++;
 
-      /* Only frames that actually have children get filled. Branches end at
-       * different depths, so a leaf kernel can sit above the deepest level in
-       * the chart -- filling under it would invent "time inside FILL not spent
-       * in FILL's children", which is meaningless: it has none. */
       let hasKid = false;
       for (let j = ki; j < kids.length && kids[j].t0 < p.t1 - 1e-9; j++) {
         if (kids[j].t1 > p.t0 + 1e-9) { hasKid = true; break; }
@@ -1516,30 +1322,7 @@ function buildFlameChart(fg) {
   return out;
 }
 
-/* Lay out every frame, however thin.
- *
- * A flame graph's x-axis is proportional to cost, so a 2px frame is telling the
- * truth: that op really did take 0.1% of the run. Earlier this folded sub-1.6%
- * siblings into "+N more" to stop the deepest row looking like a picket fence,
- * but that was papering over a weak zoom. The fix is the one the format already
- * has -- click to zoom and the thin frames widen -- so nothing is hidden now.
- * Labels are still width-gated, which is standard: the box is drawn, the name
- * appears when there is room for it, and search finds what you cannot read. */
-/* Colour for one frame -- the classic flame palette.
- *
- * The reference implementation picks each frame's colour from a warm ramp
- * (r 205-255, g 0-230, b 0-55) and that randomised red-through-yellow spread is
- * most of what makes a flame graph legible: with one flat tone per level the eye
- * has nothing to follow a call path by. The offset is hashed from the frame name
- * rather than random, so a function keeps its colour between renders and across
- * the levels it appears on.
- *
- * Kernel kind (fused / matmul / elemwise) is not encoded here any more -- it
- * moved to the tooltip and the table below, where it can be read exactly rather
- * than guessed from a swatch. */
 function flameColor(node) {
-  /* Not-in-a-kernel time is deliberately outside the warm ramp: it is a
-   * different category of thing from a frame that ran. */
   if (node.kind === "host") return FLAME_COLORS.host;
   let h = 2166136261;
   const name = node.name || "";
@@ -1554,15 +1337,9 @@ function flameColor(node) {
   return `rgb(${r} ${g} ${b})`;
 }
 
-/* Warm frames take dark text at every point on that ramp. */
-
 function layoutFlame(view, dropRoot) {
   const cells = [];
   const total = view.ms || 1;
-  /* `dropRoot` omits the view's own frame. It always spans the full width, so
-   * once the breadcrumb above the chart names it, drawing it again just costs a
-   * row -- and with only three informative levels here, a wasted row is a third
-   * of the chart. Kept when the view has no children to fall back on. */
   const base = (dropRoot && Object.keys(view.children).length) ? -1 : 0;
   (function walk(node, depth, x) {
     if (depth + base >= 0) cells.push({ node, depth: depth + base, x, w: node.ms / total });
@@ -1574,9 +1351,6 @@ function layoutFlame(view, dropRoot) {
   return cells;
 }
 
-/* A floating tooltip rather than the native `title`: title waits ~1s and can
- * only show plain text, and on a chart whose whole point is comparing widths
- * that delay is the difference between reading the profile and fighting it. */
 function flameTip(e) {
   const cell = e.target.closest(".flame-cell");
   const info = cell && cell.__flame;
@@ -1604,8 +1378,6 @@ function flameTip(e) {
     r.appendChild(el("span", { className: "flame-tip-v" }, v));
     tip.appendChild(r);
   });
-  /* A merged block is several kernels at this zoom; list them rather than making
-   * the reader zoom in just to learn what they are hovering. */
   if (info.breakdown && info.breakdown.length > 1) {
     const total = info.breakdown.reduce((a, b) => a + b[1], 0);
     tip.appendChild(el("div", { className: "flame-tip-sep" }, "contains"));
@@ -1621,7 +1393,6 @@ function flameTip(e) {
   }
   tip.style.display = "block";
 
-  /* Flip before the edge so the tooltip never pushes the page sideways. */
   const pad = 14, w = tip.offsetWidth, h = tip.offsetHeight;
   let x = e.clientX + pad, y = e.clientY + pad;
   if (x + w > window.innerWidth - 8) x = e.clientX - w - pad;
@@ -1634,8 +1405,6 @@ function hideFlameTip() {
   if (tip) tip.style.display = "none";
 }
 
-/* Path from the root down to `id`, so a zoomed view can keep its ancestors on
- * screen instead of stranding the reader inside a subtree. */
 function flameAncestors(root, id) {
   const path = [];
   (function walk(n, trail) {
@@ -1646,33 +1415,18 @@ function flameAncestors(root, id) {
   return path;
 }
 
-/* Case-insensitive, falling back to a literal substring when the term is not a
- * valid regex -- half-typed patterns like "FUSED(" should still match. */
 function flameMatcher(term) {
   if (!term) return null;
   try { const re = new RegExp(term, "i"); return (name) => re.test(name); }
   catch (_) { const t = term.toLowerCase(); return (name) => name.toLowerCase().includes(t); }
 }
 
-/* Total time in frames whose name matches, counting each subtree once so a
- * matched parent does not double-count its matched children. */
 function flameMatchedMs(node, match) {
   if (!node) return 0;
   if (match(node.name)) return node.ms;
   return Object.values(node.children).reduce((n, c) => n + flameMatchedMs(c, match), 0);
 }
 
-/* The flamegraph gets its own tab rather than riding on top of Kernel Studio.
- * It answers a different question -- where the time went, across the whole run
- * -- from the code panes, which show what was generated for one accelerator.
- * Sharing a tab also cost the code panes ~200px of vertical space on every
- * view, for a chart most visits weren't there to read. */
-// ═══════════════════════════════════════════════════════════════
-// REWRITES VIEW — step through each IR graph-rewrite rule firing
-// ═══════════════════════════════════════════════════════════════
-
-/* rewrites.json is written once at export time (not streamed), so fetch it on
-   demand like the flamegraph. */
 function loadRewrites() {
   fetch("/rewrites", { cache: "no-store" })
     .then(r => (r.ok ? r.json() : null))
@@ -1684,8 +1438,6 @@ function loadRewrites() {
     .catch(() => { State.rewrites = null; if (State.activeTab === "rewrites") renderRewritesView(); });
 }
 
-/* Flatten every pass's matches into one ordered list so prev/next walks the
-   whole optimize run, while keeping each match's pass for the section label. */
 function rewriteFlatList() {
   const out = [];
   const passes = (State.rewrites && State.rewrites.passes) || [];
@@ -1716,7 +1468,6 @@ function renderRewritesView() {
 
   const layout = el("div", { className: "rw-layout" });
 
-  // ── Left rail: ordered match list, grouped by pass ──
   const rail = el("div", { className: "rw-rail" });
   let lastPass = -1;
   list.forEach((m, i) => {
@@ -1733,7 +1484,6 @@ function renderRewritesView() {
   });
   layout.appendChild(rail);
 
-  // ── Main: the current match ──
   const main = el("div", { className: "rw-main" });
 
   const head = el("div", { className: "rw-head" });
@@ -1751,7 +1501,6 @@ function renderRewritesView() {
   ruleRow.appendChild(el("span", { className: "rw-dur readout" }, `${(m.us || 0).toFixed(2)} us`));
   card.appendChild(ruleRow);
 
-  // before → after, the one node this rule replaced
   const diff = el("div", { className: "rw-diff" });
   const before = el("div", { className: "rw-node rw-before" });
   before.appendChild(el("span", { className: "rw-node-tag" }, "matched"));
@@ -1766,7 +1515,6 @@ function renderRewritesView() {
   card.appendChild(diff);
   main.appendChild(card);
 
-  // ── Controls ──
   const ctrl = el("div", { className: "rw-controls" });
   const mk = (label, dir) => {
     const b = el("button", { className: "rw-btn" }, label);
@@ -1786,7 +1534,6 @@ function renderRewritesView() {
   layout.appendChild(main);
   container.appendChild(layout);
 
-  // Keyboard stepping, installed once.
   if (!State._rwKeys) {
     State._rwKeys = true;
     document.addEventListener("keydown", (e) => {
@@ -1810,16 +1557,11 @@ function renderFlamegraphView() {
   const fg = State.flamegraph;
   if (!fg) { container.appendChild(renderFlameSection()); return; }
 
-  /* Three tiers, coarse to fine: the four numbers you check first, then the
-   * shape of the run, then the ranked signatures behind that shape. Capture
-   * aggregates per kernel signature, so `spans` is a table of real rows -- it
-   * was the whole profile and only the strip was drawing any of it. */
   container.appendChild(renderProfileReadout(fg));
   container.appendChild(renderFlameSection());
   container.appendChild(renderHotKernels(fg));
 }
 
-/* Headline readouts. Each is a number you would otherwise compute by eye. */
 function renderProfileReadout(fg) {
   const spans = fg.spans || [];
   const total = fg.total_ms || spans.reduce((n, s) => n + s.ms, 0);
@@ -1847,8 +1589,6 @@ function renderProfileReadout(fg) {
   return row;
 }
 
-/* Ranked signatures. The share column carries a bar as well as a number, so the
- * distribution reads before any of the digits do. */
 function renderHotKernels(fg) {
   const spans = (fg.spans || []).slice().sort((a, b) => b.ms - a.ms);
   const total = fg.total_ms || spans.reduce((n, s) => n + s.ms, 0);
@@ -1903,7 +1643,6 @@ function renderHotKernels(fg) {
   return sec;
 }
 
-/* Sub-millisecond dispatches are common, so keep a digit of precision there. */
 function fmtMs(ms) {
   if (!isFinite(ms)) return "--";
   if (ms >= 1000) return (ms / 1000).toFixed(2) + " s";
@@ -1912,12 +1651,6 @@ function fmtMs(ms) {
 }
 function pct(v, total) { return total ? (100 * v / total).toFixed(1) + "%" : "--"; }
 
-/* Draw the flame chart: x is wall time, y is stack depth.
- *
- * Only frames at least a pixel wide in the current window are emitted -- at 25k
- * frames over 1.8s most are far below that, and drawing them costs layout time
- * to produce sub-pixel slivers nobody can see or hit. Zooming re-runs this, so
- * narrowing the window is what reveals them. */
 function renderFlameTimeline(sec, chart, fg, match, ROW_MIN, ROW_MAX, ROW_GAP) {
   const frames = buildFlameChart(fg);
   if (!frames.length) {
@@ -1933,16 +1666,12 @@ function renderFlameTimeline(sec, chart, fg, match, ROW_MIN, ROW_MAX, ROW_GAP) {
   const visible = frames.filter(f => f.t1 > winT0 && f.t0 < winT1);
   const rows = visible.reduce((m, f) => Math.max(m, f.depth), 0) + 1;
   const PX = chart.clientWidth || 1600;
-  const minW = 1 / PX;                       /* a pixel, as a fraction */
+  const minW = 1 / PX;
 
   chart.style.height =
     `clamp(${rows * ROW_MIN}px, ${(rows * 2.8).toFixed(1)}vh, ${rows * ROW_MAX}px)`;
   const rowPct = `calc(${(100 / rows).toFixed(4)}% - ${ROW_GAP}px)`;
 
-  /* Time ruler: without it "x is time" is a claim rather than something the
-   * reader can measure. Drawn above and below -- the chart is as tall as the
-   * stack is deep, and a single ruler at the top means the bottom rows are read
-   * against an edge that is off in the corner of your eye. */
   const makeAxis = (where) => {
     const axis = el("div", { className: "flame-axis flame-axis-" + where });
     for (let i = 0; i <= 8; i++) {
@@ -1955,14 +1684,6 @@ function renderFlameTimeline(sec, chart, fg, match, ROW_MIN, ROW_MAX, ROW_GAP) {
   };
   sec.appendChild(makeAxis("top"));
 
-  /* Sub-pixel frames are merged, not dropped.
-   *
-   * Dropping them was worse than useless: at full-run zoom a training iteration
-   * is ~0.1px wide, so all 300 of them vanished and the busiest stretch of the
-   * run rendered as blank space -- the chart said "idle" about the part that was
-   * doing the work. Runs of too-narrow frames at the same depth now collapse
-   * into one block covering the same interval, so the region reads as busy and
-   * says how many executions are inside it. */
   const byDepth = new Map();
   for (const f of visible) {
     if (!byDepth.has(f.depth)) byDepth.set(f.depth, []);
@@ -1995,7 +1716,7 @@ function renderFlameTimeline(sec, chart, fg, match, ROW_MIN, ROW_MAX, ROW_GAP) {
     }
     cell.addEventListener("click", (e) => {
       e.stopPropagation();
-      State._flameWin = [f.t0, f.t1];     /* zoom the time axis to this frame */
+      State._flameWin = [f.t0, f.t1];
       renderFlamegraphView();
     });
     chart.appendChild(cell);
@@ -2008,8 +1729,6 @@ function renderFlameTimeline(sec, chart, fg, match, ROW_MIN, ROW_MAX, ROW_GAP) {
     const flush = () => {
       if (!bucket) return;
       if (bucket.n > 1 && bucket.kind !== "host") {
-        /* Named for whatever holds most of the block's time, with the rest
-         * spelled out in the tooltip. */
         const ranked = [...bucket.mix.entries()].sort((a, b) => b[1] - a[1]);
         bucket.name = ranked[0][0];
         bucket.others = ranked.length - 1;
@@ -2023,13 +1742,9 @@ function renderFlameTimeline(sec, chart, fg, match, ROW_MIN, ROW_MAX, ROW_GAP) {
       const w = (f.t1 - f.t0) / span;
       if (w >= minW) { flush(); emit(f, (f.t0 - winT0) / span, w, false); continue; }
       if (bucket && (f.t0 - bucket.t1) / span < minW) {
-        /* Contiguous enough to be one block at this zoom. */
         bucket.t1 = Math.max(bucket.t1, f.t1);
         bucket.n++;
         bucket.calls += f.calls;
-        /* Keep what is inside, weighted by time. Naming the block "12
-         * executions" told the reader the one thing they already knew from its
-         * hatching and threw away the only thing they were hovering to find. */
         bucket.mix.set(f.name, (bucket.mix.get(f.name) || 0) + (f.t1 - f.t0));
       } else {
         flush();
@@ -2051,7 +1766,6 @@ function renderFlameTimeline(sec, chart, fg, match, ROW_MIN, ROW_MAX, ROW_GAP) {
     + ", click a block to zoom the time axis"));
 }
 
-
 function renderFlameSection() {
   const sec = el("div", { className: "flame-section" });
   const head = el("div", { className: "flame-head" });
@@ -2072,11 +1786,6 @@ function renderFlameSection() {
 
   const full = buildFlameTree(fg, State._flameWarmup);
 
-  /* Skip past levels that carry no information. A frame with exactly one child
-   * spanning the whole width tells you nothing the frame above it did not --
-   * "step" and "forward" were two of five rows, both full-bleed, in a chart that
-   * only has three informative levels. They become a breadcrumb instead, which
-   * says the same thing in one line rather than a third of the chart. */
   const skipped = [];
   let root = full;
   while (!State._flameZoom) {
@@ -2104,8 +1813,6 @@ function renderFlameSection() {
   }
   sec.appendChild(sub);
 
-  /* Search: the flame graph's answer to "where is X", since a frame can be far
-   * too thin to read but still worth finding. */
   const tools = el("div", { className: "flame-tools" });
   if (skipped.length) {
     tools.appendChild(el("span", { className: "flame-context" },
@@ -2131,7 +1838,7 @@ function renderFlameSection() {
   }, State._flameWarmup ? "Warm-up included" : "Warm-up excluded");
   warmBtn.addEventListener("click", () => {
     State._flameWarmup = !State._flameWarmup;
-    State._flameZoom = null;   /* ids differ between the two trees */
+    State._flameZoom = null;
     renderFlamegraphView();
   });
   tools.appendChild(warmBtn);
@@ -2149,10 +1856,6 @@ function renderFlameSection() {
   });
   tools.appendChild(modeBtn);
   if (State._flameMode === "timeline") {
-    /* Step navigation. A run is one setup phase then hundreds of near-identical
-     * iterations, so "the whole run" is almost never the view you want -- it
-     * spends most of its width on setup and renders the iteration you care
-     * about about three pixels wide. */
     const steps = detectSteps(fg);
     if (steps && steps.marks.length > 2) {
       const marks = steps.marks;
@@ -2176,8 +1879,6 @@ function renderFlameSection() {
         title: "Next iteration", onClick: () => goto(cur < 0 ? 0 : cur + 1) }, "›"));
       if (cur < 0) {
         tools.appendChild(el("button", { className: "flame-crumb-btn", type: "button",
-          /* Middle of the run, not the first: the first iterations still carry
-           * JIT compilation and are not what steady state looks like. */
           onClick: () => goto(Math.floor(marks.length / 2)) }, "One step"));
       }
     }
@@ -2196,14 +1897,6 @@ function renderFlameSection() {
   }
   sec.appendChild(tools);
 
-  /* Rows are sized as a fraction of the chart, and the chart's height is left to
-   * CSS, so the graph grows with the window instead of sitting at a fixed height
-   * with dead space under it. The clamp keeps a row readable at one end and
-   * stops a shallow stack from becoming a wall of colour at the other. */
-  /* Thin rows, the way a flame graph is normally drawn: the chart is read by
-   * scanning widths across a level, so height beyond what a label needs is
-   * spent on nothing. A 2px gap rather than 3 -- at this height a thicker one
-   * eats a visible share of the row. */
   const ROW_MIN = 16, ROW_MAX = 32, ROW_GAP = 2;
   const chart = el("div", { className: "flame-chart" });
   const rowPct = (n) => `calc(${(100 / n).toFixed(4)}% - ${ROW_GAP}px)`;
@@ -2216,8 +1909,6 @@ function renderFlameSection() {
     return sec;
   }
 
-  /* Ancestors of the zoomed frame stay on screen as full-width rows, the way a
-   * flame graph shows the stack you drilled through rather than discarding it. */
   const trail = view === root ? [] : flameAncestors(full, view.id).slice(0, -1);
   const cells = layoutFlame(view, view === root);
   const maxDepth = cells.reduce((m, c) => Math.max(m, c.depth), 0);
@@ -2255,12 +1946,8 @@ function renderFlameSection() {
         background: hit ? "var(--flame-match)" : flameColor(n),
       },
     });
-    /* Absolute share of the whole profile, not of the zoomed view -- when you
-     * are three frames deep the number you want is still "of the run". */
     cell.__flame = { node: n, absPct: pct(n.ms, full.ms), viewPct: share.toFixed(1) + "%" };
     if (share >= 1.4) cell.appendChild(el("span", { className: "flame-label" }, n.name));
-    /* Any frame is zoomable, leaves included: zooming a leaf is how you read a
-     * name too thin to render. */
     cell.addEventListener("click", (e) => {
       e.stopPropagation();
       State._flameZoom = n.id;
@@ -2273,9 +1960,6 @@ function renderFlameSection() {
   chart.addEventListener("mouseleave", () => hideFlameTip());
   sec.appendChild(chart);
 
-  /* No colour key any more: frames are tinted from their own name, not by
-   * category, so a swatch list would be describing something that is not there.
-   * Kind is on the tooltip and in the table below, where it is exact. */
   const legend = el("div", { className: "flame-legend" },
     el("span", { className: "flame-leg-title" }, "width = share of step"),
     el("span", { className: "flame-leg-hint" },
@@ -2305,10 +1989,8 @@ function renderCodeGenView() {
   const kernelData = data;
   const acc = State.activeAccelerator;
 
-  // Layout
   const layout = el("div", { className: "codegen-layout" });
 
-  // Sidebar
   const sidebar = el("div", { className: "codegen-sidebar" });
   sidebar.appendChild(el("div", { className: "codegen-sidebar-header" }, el("h2", {}, "Backends")));
 
@@ -2339,7 +2021,6 @@ function renderCodeGenView() {
   });
   sidebar.appendChild(list);
 
-  // Stats
   const stats = el("div", { className: "codegen-stats" });
   stats.appendChild(el("div", { className: "codegen-stats-label" }, "Optimization"));
   const deadRow = el("div", { className: "codegen-stat-row" });
@@ -2354,10 +2035,8 @@ function renderCodeGenView() {
 
   layout.appendChild(sidebar);
 
-  // Main content
   const main = el("div", { className: "codegen-main" });
 
-  // Toolbar
   const ext = acc === "cuda" ? "cu" : acc === "rocm" ? "hip.cpp" : acc === "metal" ? "metal" : acc === "wgsl" ? "wgsl" : acc === "opencl" ? "cl" : "c";
   const toolbar = el("div", { className: "codegen-toolbar" });
   const fnDiv = el("div", { className: "codegen-toolbar-filename" });
@@ -2367,7 +2046,6 @@ function renderCodeGenView() {
   toolbar.appendChild(fnDiv);
   main.appendChild(toolbar);
 
-  // Code panes
   const panes = el("div", { className: "codegen-panes" });
 
   function iconBtn(title, iconHtml, onClick) {
@@ -2405,7 +2083,6 @@ function renderCodeGenView() {
     const body = el("div", { className: "code-pane-body" });
     const pre = document.createElement("pre");
     const code = document.createElement("code");
-    // highlight.js - indices map 1:1 with raw source lines
     const highlighted = hljs.highlight(source, { language: "c" }).value.split("\n");
     const rawLines = source.split("\n");
     code.innerHTML = highlighted.map((l, i) => {
@@ -2435,7 +2112,6 @@ function renderCodeGenView() {
       }).join("\n\n")
     : "// No optimized kernels available";
 
-  // Line-level diff: lines only in one side get tinted.
   const toLineSet = (s) => new Set(s.split("\n").map(l => l.trim()).filter(Boolean));
   const origLines = toLineSet(originalSource);
   const optLines = toLineSet(optimizedSource);
@@ -2465,11 +2141,9 @@ function renderCodeGenView() {
   layout.appendChild(main);
   container.appendChild(layout);
 
-  // Scroll-sync the two code panes.
   syncScroll(origPane.querySelector(".code-pane-body"), optPane.querySelector(".code-pane-body"));
 }
 
-// Download a string as a file (client-side, no server round-trip).
 function downloadText(filename, text) {
   const blob = new Blob([text], { type: "text/plain" });
   const url = URL.createObjectURL(blob);
@@ -2480,7 +2154,6 @@ function downloadText(filename, text) {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-// Mirror vertical scrolling between two elements without feedback loops.
 function syncScroll(a, b) {
   if (!a || !b) return;
   let lock = false;
@@ -2493,7 +2166,6 @@ function syncScroll(a, b) {
   link(b, a);
 }
 
-/** Empty or error state: what is missing, what fills it, and the command to run. */
 function emptyState(title, desc, command, isError) {
   const box = el("div", { className: "empty-state-box" + (isError ? " is-error" : "") });
   box.appendChild(el("div", { className: "empty-state-title" }, title));
@@ -2510,27 +2182,12 @@ function renderCodeGenEmpty(container) {
     "VIZ=1 ./build/bin/dead_code_example"));
 }
 
-
-// ═══════════════════════════════════════════════════════════════
-// TRAINING VIEW
-// ═══════════════════════════════════════════════════════════════
-
 function renderTrainingView() {
   const container = $("#tab-training");
   const data = State.training;
 
   container.innerHTML = "";
 
-  /* This view is the current run in detail, read from training.json: loss and
-   * accuracy curves, the LR schedule, and the gradient/weight distributions.
-   *
-   * It used to embed the experiment tracker in an iframe instead, which was
-   * reasonable when the tracker had no home of its own. The unified shell gave
-   * it one, so the embed became a second copy of Experiments -- identical
-   * content under a different name -- and it also left everything below here
-   * unreachable, including the distribution panels. The two views answer
-   * different questions now: Training is one run up close, Experiments compares
-   * many. */
   if ((!data || data.error) && isLoading("training", data && !data.error)) {
     container.appendChild(trainingSkeleton());
     return;
@@ -2543,7 +2200,6 @@ function renderTrainingView() {
 
   const layout = el("div", { className: "training-layout" });
 
-  // ── Extract data ──────────────────────────────────────────
   const d = data;
   const trainingLosses = d.epoch_training_losses || d.epoch_train_losses || d.epoch_losses || [];
   const testingLosses = d.epoch_testing_losses || d.epoch_test_losses || d.epoch_losses || [];
@@ -2580,7 +2236,6 @@ function renderTrainingView() {
 
   const showCheckboxes = hasTestingData || hasValidationData;
 
-  // Latest metrics
   const latestTrainingLoss = d.training_loss ?? d.train_loss ?? (completedTrainingLosses.length > 0 ? completedTrainingLosses[completedTrainingLosses.length - 1] : 0);
   const latestTestingLoss = (() => {
     if (d.testing_loss) return d.testing_loss;
@@ -2598,7 +2253,6 @@ function renderTrainingView() {
   })();
   const latestValidationAccuracy = d.validation_accuracy ?? d.val_accuracy ?? (completedValidationAccuracies.length > 0 ? completedValidationAccuracies[completedValidationAccuracies.length - 1] : null);
 
-  // Chart data
   const learningRate = d.learning_rate ?? d.lr ?? d.current_lr ?? null;
   const lrHistory = d.epoch_learning_rates || d.lr_history || d.learning_rate_history || null;
   const effectiveMaxEpochs = (d.early_stopped && d.actual_epochs)
@@ -2623,7 +2277,6 @@ function renderTrainingView() {
     };
   });
 
-  // ── Header ─────────────────────────────────────────────────
   const header = el("div", { className: "training-header" });
   header.appendChild(el("h3", {}, "Training"));
 
@@ -2641,7 +2294,6 @@ function renderTrainingView() {
   header.appendChild(statusWrap);
   layout.appendChild(header);
 
-  // ── Metric Cards ───────────────────────────────────────────
   const pct = v => (v != null && isFinite(v)) ? (v * 100).toFixed(2) + "%" : "N/A";
   const fx6 = v => (v != null && isFinite(v)) ? v.toPrecision(4) : "N/A";
   const cards = el("div", { className: "metric-cards" });
@@ -2653,7 +2305,6 @@ function renderTrainingView() {
     cards.appendChild(c);
   }
 
-  // Loss cards, then accuracy cards - each group ends with its best-so-far.
   addCard("Training loss", fx6(latestTrainingLoss));
   if (hasTestingData) addCard("Testing loss", fx6(latestTestingLoss));
   if (hasValidationData) addCard("Validation loss", fx6(latestValidationLoss));
@@ -2664,7 +2315,6 @@ function renderTrainingView() {
   addCard("Best accuracy", pct(d.best_accuracy));
   layout.appendChild(cards);
 
-  // ── Charts ─────────────────────────────────────────────────
   const chartsRow = el("div", { className: "charts-row" });
 
   function makeChartCard(type, title) {
@@ -2679,7 +2329,6 @@ function renderTrainingView() {
       const trainKey = isAcc ? "showTrainingAcc" : "showTrainingLoss";
       const testKey = isAcc ? "showTestingAcc" : "showTestingLoss";
       const valKey = isAcc ? "showValidationAcc" : "showValidationLoss";
-      // Legend swatches track the chart series by entity, from one source.
       const trainColor = VizCharts.SERIES.training;
       const testColor = VizCharts.SERIES.testing;
       const valColor = VizCharts.SERIES.validation;
@@ -2721,15 +2370,12 @@ function renderTrainingView() {
   layout.appendChild(makeCurveControls());
   layout.appendChild(makeDistRow(d));
 
-  // ── Bottom row: Metrics + Epoch Table ──────────────────────
   const bottomRow = el("div", { className: "bottom-row" });
 
-  // Metrics Panel
   const metricsPanel = el("div", { className: "metrics-panel" });
   const mpTitle = el("h4", { className: "metrics-panel-title" });
   mpTitle.appendChild(document.createTextNode("Run health"));
 
-  // Convergence badge
   const lastNonFinite = dist => {
     const f = dist && dist.frac_nonfinite;
     return Array.isArray(f) && f.length ? f[f.length - 1] : 0;
@@ -2748,7 +2394,6 @@ function renderTrainingView() {
     if (change < -1) return "degrading";
     return "plateau";
   })();
-  // Status hues always travel with a word, so the trend never rests on colour.
   const trendColors = { improving: "var(--ok)", degrading: "var(--err)", plateau: "var(--warn)", insufficient: "var(--muted-2)", nonfinite: "var(--err)" };
   const trendLabels = { improving: "Converging", degrading: "Diverging", plateau: "Plateau", insufficient: "Warming up", nonfinite: "NaN/Inf in parameters" };
 
@@ -2760,7 +2405,6 @@ function renderTrainingView() {
 
   const scroll = el("div", { className: "metrics-scroll" });
 
-  // Progress bar
   const currentEpochNum = d.current_epoch || completedEpochs || 0;
   const totalEpochs = d.early_stopped ? effectiveActualEpochs : (d.num_epochs || 1);
   const epochProgress = totalEpochs > 0 ? (currentEpochNum / totalEpochs) * 100 : 0;
@@ -2775,7 +2419,6 @@ function renderTrainingView() {
   progressSection.appendChild(barBg);
   scroll.appendChild(progressSection);
 
-  // Metrics grid
   const epochTime = d.epoch_time ?? d.time_per_epoch ?? null;
   const totalTime = d.total_time ?? d.elapsed_time ?? null;
   const avgEpochTime = (epochTime && epochTime > 0) ? epochTime : (totalTime && totalTime > 0 && completedEpochs > 0) ? totalTime / completedEpochs : null;
@@ -2847,7 +2490,6 @@ function renderTrainingView() {
   addMetric("Remaining", d.is_training ? (estimatedRemaining ? formatTime(estimatedRemaining) : "N/A") : "Done");
   addMetric("Epochs per hour", epochsPerHour ? formatEpochsPerHour(epochsPerHour) : "N/A");
 
-  // Learning rate with schedule badge
   const lrDiv = el("div", { className: "metric-item-value", style: { display: "flex", alignItems: "center", gap: "4px", flexWrap: "wrap" } });
   if (lr) {
     lrDiv.appendChild(el("span", {}, lr < 0.001 ? lr.toExponential(2) : lr.toFixed(6)));
@@ -2857,7 +2499,6 @@ function renderTrainingView() {
   }
   addMetric("Learning rate", lrDiv);
 
-  // Gradient Health
   const ghDiv = el("div", { className: "metric-item-value", style: { display: "flex", alignItems: "center", gap: "6px" } });
   if (gradientHealth) {
     ghDiv.appendChild(el("span", { className: "convergence-dot", style: { background: gradientHealth.color } }));
@@ -2873,7 +2514,6 @@ function renderTrainingView() {
 
   scroll.appendChild(grid);
 
-  // Throughput
   const throughput = d.throughput || d.samples_per_sec || d.tokens_per_sec || null;
   if (throughput) {
     const tpDiv = el("div", { style: { marginTop: "8px", paddingTop: "8px", borderTop: "1px solid var(--border)" } });
@@ -2885,7 +2525,6 @@ function renderTrainingView() {
   metricsPanel.appendChild(scroll);
   bottomRow.appendChild(metricsPanel);
 
-  // ── Epoch Table ────────────────────────────────────────────
   const tableCard = el("div", { className: "epoch-table-card" });
   const ttl = el("h4", { className: "epoch-table-title" });
   ttl.appendChild(document.createTextNode("Epoch log"));
@@ -2921,14 +2560,9 @@ function renderTrainingView() {
   layout.appendChild(bottomRow);
   container.appendChild(layout);
 
-  // Render charts after DOM is ready
   requestAnimationFrame(() => renderCharts(chartData, hasTestingData, hasValidationData, showCheckboxes, d));
 }
 
-
-/* Smoothing / log-scale controls for the curve charts. Smoothing matters most
-   on per-step data, where run-to-run jitter buries the trend; log scale is what
-   makes the last order of magnitude of loss readable at all. */
 function makeCurveControls() {
   const bar = el("div", { className: "curve-controls" });
 
@@ -2960,8 +2594,6 @@ function makeCurveControls() {
   return bar;
 }
 
-/* Weight / gradient distribution panels. Hidden by renderDistributions when the
-   export predates them, so old runs render exactly as before. */
 function makeDistRow(d) {
   const row = el("div", { className: "charts-row dist-row" });
   const firstNonFinite = dist => {
@@ -2991,7 +2623,6 @@ function makeDistRow(d) {
 }
 
 function renderCharts(chartData, hasTestingData, hasValidationData, showCheckboxes, d) {
-  // Clean up old observers
   State._chartObservers.forEach(ro => ro.disconnect());
   State._chartObservers = [];
 
@@ -3035,8 +2666,6 @@ function renderCharts(chartData, hasTestingData, hasValidationData, showCheckbox
   renderDistributions(d);
 }
 
-/* Gradient/weight distribution panels. Absent from older training.json exports,
-   so the whole section stays hidden rather than drawing empty axes. */
 function renderDistributions(d) {
   const specs = [
     { id: "chart-grad-dist",   data: d && d.grad_distribution },
@@ -3056,7 +2685,6 @@ function renderDistributions(d) {
     render();
     State._chartObservers.push(VizCharts.observeResize(el, render));
   });
-  // An empty row would still claim its flex share and open a gap in the page.
   const row = document.querySelector(".dist-row");
   if (row) row.hidden = !anyShown;
 }
@@ -3069,34 +2697,17 @@ function renderTrainingEmpty(container, data) {
         "VIZ=1 ./build/bin/training_loop_example"));
 }
 
-
-// ═══════════════════════════════════════════════════════════════
-// WORKER (inline - for graph layout offloading)
-// ═══════════════════════════════════════════════════════════════
-// worker.js is optional; layout runs fine in main thread for typical graph sizes.
-// If needed, load viz/worker.js as a Web Worker and postMessage layout data.
-
-
-// ═══════════════════════════════════════════════════════════════
-// INIT
-// ═══════════════════════════════════════════════════════════════
 document.addEventListener("DOMContentLoaded", () => {
-  // Adopt the shared theme, and re-render the active view when the shell or the
-  // other frame switches it so chart/graph colours (read from CSS at draw time)
-  // refresh. See tokens.js.
   applyTheme(cmlTheme());
   onThemeChange((t) => { applyTheme(t); renderActiveTab(); });
 
-  // Register cytoscape extensions
   if (typeof cytoscapeDagre !== "undefined") cytoscape.use(cytoscapeDagre);
   if (typeof cytoscapeElk !== "undefined") cytoscape.use(cytoscapeElk);
 
-  // Tab click handlers
   $$(".topbar-button").forEach(btn => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
-  // Keyboard shortcuts: 1/2/3 switch tabs (ignored while typing in a field).
   document.addEventListener("keydown", (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const t = e.target;
@@ -3105,19 +2716,13 @@ document.addEventListener("DOMContentLoaded", () => {
     if (map[e.key]) switchTab(map[e.key]);
   });
 
-  // Live connection-status ticker (updates "updated Ns ago").
   updateConnStatus();
   setInterval(updateConnStatus, 1000);
 
-  // Initial render
   renderGraphView();
 
-  // Connect data for initial tab
   connectDataForTab("graph");
 
-  // ── Unified-shell integration ─────────────────────────────────────────────
-  // When embedded, the shell drives the active tab via the URL hash + postMessage,
-  // and we announce readiness so it can (re)apply the pending tab after load.
   const _hashTab = () => {
     const h = (location.hash || "").replace(/^#/, "");
     return ["graph", "training", "codegen", "flamegraph"].includes(h) ? h : null;

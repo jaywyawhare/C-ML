@@ -14,8 +14,6 @@ export default function Hero() {
   }, [])
 
   useEffect(() => {
-    // Reduced motion: reveal everything immediately (the elements start at
-    // inline opacity:0 for the reveal, so we must un-hide them, not just skip).
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       inner.current?.querySelectorAll('[style*="opacity"]').forEach((el) => {
         el.style.opacity = 1

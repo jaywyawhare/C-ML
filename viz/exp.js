@@ -1,16 +1,9 @@
 "use strict";
-// C-ML Experiments - W&B-style tracker UI (prototype). Layers 3-10 live here.
 
-
-/* Navigation is two levels, because nineteen equal-weight tabs in one row give
- * the reader no hierarchy to scan by - everything looks equally important, so
- * nothing is findable. Each section answers one question; the views inside it
- * are the ways of answering it. `id` is the dispatch key (unchanged, so every
- * renderer keeps working); `label` is what the reader sees. */
 const SECTIONS = [
   { name: "Metrics",   hint: "How is training going?", views: [
       { id: "Charts",     label: "Charts" },
-      { id: "Dashboard",  label: "Panels" },      /* builds custom panels; "Dashboard" collided with the shell */
+      { id: "Dashboard",  label: "Panels" },
       { id: "Curves",     label: "Curves" },
       { id: "Histograms", label: "Histograms" },
       { id: "System",     label: "System" },
@@ -31,7 +24,7 @@ const SECTIONS = [
   { name: "Activity",  hint: "What happened?", views: [
       { id: "Logs",       label: "Logs" },
       { id: "Alerts",     label: "Alerts" },
-      { id: "Weave",      label: "Traces" },      /* "Weave" is vendor jargon; it shows traces */
+      { id: "Weave",      label: "Traces" },
       { id: "Launch",     label: "Launch" },
       { id: "Reports",    label: "Reports" },
   ]},
@@ -44,21 +37,21 @@ const ALL_VIEW_IDS = SECTIONS.flatMap(s => s.views.map(v => v.id));
 const S = {
   runs: [],
   label: {},
-  color: {},                 // runId -> color
+  color: {},
   selected: new Set(),
   tab: "Charts",
   smooth: 0.0,
   logY: false,
   xKey: "step",
-  filter: "",                // sidebar search
+  filter: "",
   tableSort: { key: null, dir: 1 },
-  groupBy: "",               // "" = per-run, else config key -> mean±std bands
+  groupBy: "",
   reportMd: "# Experiment Report\n\nWrite notes here. Selected runs' final metrics are embedded below.",
-  metricFilter: "",          // substring filter for chart panels
+  metricFilter: "",
   theme: "dark",
   diffA: null, diffB: null,
-  starred: new Set(),        // pinned to top
-  hidden: new Set(),         // excluded from comparison
+  starred: new Set(),
+  hidden: new Set(),
 };
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -75,18 +68,14 @@ function el(tag, attrs = {}, ...kids) {
 }
 const api = (path) => fetch(path).then(r => r.json());
 
-// ── boot ─────────────────────────────────────────────────────────────────
 async function boot() {
   S.theme = cmlTheme();
   applyTheme(S.theme);
-  // When embedded in the main viz (iframe), drop our redundant brand/conn chrome
-  // so only the tab bar shows under the host's topbar.
   if (window.self !== window.top) document.body.classList.add("embed");
   const tabsEl = $("#tabs");
   tabsEl.innerHTML = "";
   const active = sectionOf(S.tab);
 
-  /* Level 1 - the four questions. */
   const sectionRow = el("div", { class: "nav-sections" });
   SECTIONS.forEach((sec, i) => sectionRow.append(el("button", {
     class: "nav-section" + (sec === active ? " active" : ""),
@@ -95,8 +84,6 @@ async function boot() {
     onclick: () => { S.tab = sec.views[0].id; boot(); },
   }, sec.name)));
 
-  /* Level 2 - only the active section's views, so the reader is never asked to
-   * scan past destinations that belong to a question they aren't asking. */
   const viewRow = el("div", { class: "nav-views", role: "tablist" });
   active.views.forEach(v => viewRow.append(el("button", {
     class: "nav-view" + (v.id === S.tab ? " active" : ""),
@@ -111,13 +98,10 @@ async function boot() {
     const tb = el("div", { class: "theme-toggle", title: "Toggle theme (t)",
       onclick: () => { setTheme(cmlTheme() === "dark" ? "light" : "dark"); boot(); } }, "Theme");
     $("#conn").before(tb);
-    // A theme change from the shell or the other frame re-themes this one.
     onThemeChange(() => boot());
     document.addEventListener("keydown", e => {
       if (["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
       const n = parseInt(e.key, 10);
-      /* 1-4 jump between sections; [ and ] step through the views inside one,
-       * which is the movement the reader actually repeats. */
       if (n >= 1 && n <= SECTIONS.length) { S.tab = SECTIONS[n - 1].views[0].id; boot(); }
       else if (e.key === "[" || e.key === "]") {
         const vs = sectionOf(S.tab).views;
@@ -131,7 +115,6 @@ async function boot() {
   if (await loadRuns() !== false) render();
 }
 
-/** Show placeholder rows and a status panel while the run index loads. */
 function showRunsLoading() {
   $("#run-count").textContent = "";
   const list = $("#run-list");
@@ -144,7 +127,6 @@ function showRunsLoading() {
   content.append(panel);
 }
 
-/** Replace the run list with an error panel when the index cannot be fetched. */
 function showRunsError(err) {
   $("#run-count").textContent = "";
   $("#run-list").innerHTML = "";
@@ -171,11 +153,7 @@ async function loadRuns() {
     seen[r.name] = (seen[r.name] || 0) + 1;
     S.label[r.id] = total[r.name] > 1 ? `${r.name} #${seen[r.name]}` : r.name;
   });
-  // Re-resolved on every boot so a theme switch picks up that set's steps.
   runs.forEach((r, i) => { S.color[r.id] = seriesColor(i); });
-  // Default to a usable subset: selecting hundreds of runs at once makes the
-  // comparison charts unreadable and the metrics query slow. The All/None
-  // controls in the sidebar let the reader widen or clear the set.
   if (S.selected.size === 0) runs.slice(0, 10).forEach(r => S.selected.add(r.id));
   renderSidebar();
 }
@@ -196,8 +174,6 @@ function renderSidebar() {
   search.addEventListener("input", () => { S.filter = search.value; applyFilter(); });
   list.append(search);
 
-  // Select-all / clear, scoped to runs matching the current filter so widening
-  // the set from a search is one click.
   const matching = () => S.runs.filter(r => runMatches(r, S.filter));
   list.append(el("div", { class: "run-selbar" },
     el("span", {}, `${S.selected.size} selected`),
@@ -259,7 +235,6 @@ function render() {
   }[S.tab] || renderCharts)(c);
 }
 
-// ── L3 + L5: dynamic comparison panels ─────────────────────────────────────
 async function renderCharts(c) {
   const runs = selectedRuns();
   if (!runs.length) {
@@ -302,7 +277,6 @@ async function renderCharts(c) {
   c.append(grid);
 
   if (S.groupBy) {
-    // Grouped mean±std bands (W&B "group by").
     const groupColors = {};
     for (const k of keys) {
       const card = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), k, el("span", { class: "badge", style: { marginLeft: "auto" } }, "grouped by " + S.groupBy)));
@@ -316,8 +290,6 @@ async function renderCharts(c) {
     return;
   }
 
-  // Fetch for every selected run (hidden included) so the legend can still list
-  // and un-hide them; only the visible ones are drawn.
   const selAll = S.runs.filter(r => S.selected.has(r.id));
   const metrics = await api(`/api/metrics?runs=${selAll.map(r => r.id).join(",")}&keys=${keys.map(encodeURIComponent).join(",")}`);
   keys.forEach(k => {
@@ -333,7 +305,6 @@ async function renderCharts(c) {
   });
 }
 
-// mean±std band chart for grouped runs
 function bandChart(container, groups, colors, opts) {
   const W = container.clientWidth || 360, H = 200, m = { t: 10, r: 12, b: 26, l: 44 };
   const names = Object.keys(groups);
@@ -363,7 +334,6 @@ function ema(data, alpha, xKey) {
 
 const fmtVal = d3.format("~g");
 
-/** Empty/error panel: what is missing, what fills it, and the command to run. */
 function emptyState(title, desc, command) {
   const box = el("div", { class: "empty-state-box" },
     el("div", { class: "empty-state-title" }, title),
@@ -397,9 +367,6 @@ function lineChart(container, seriesByRun, opts) {
       .attr("fill", "none").attr("stroke", S.color[rid]).attr("stroke-width", 1.8).attr("d", line);
   });
 
-  /* Hover readout: one vertical crosshair, a dot per run at the nearest sample,
-   * and a tooltip listing each run's value (capped, since a chart may hold many
-   * runs). Nearest-x is found per run because runs can have different step sets. */
   container.style.position = "relative";
   let tip = container.querySelector(".chart-tooltip");
   if (!tip) { tip = el("div", { class: "chart-tooltip" }); container.append(tip); }
@@ -455,9 +422,6 @@ function lineChart(container, seriesByRun, opts) {
     });
 }
 
-/* Clicking a legend entry hides/shows that run across the charts, reusing the
- * same S.hidden set the sidebar's hide action drives. A hidden run stays listed
- * (struck through) so it can be brought back from the legend it vanished from. */
 function legend(runIds) {
   const l = el("div", { class: "legend" });
   runIds.forEach(rid => {
@@ -472,7 +436,6 @@ function legend(runIds) {
   return l;
 }
 
-// ── L4: config comparison ──────────────────────────────────────────────────
 function renderConfig(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select runs to compare configs."));
@@ -494,7 +457,6 @@ function renderConfig(c) {
   c.append(el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Hyperparameters", el("span", { class: "badge", style: { marginLeft: "auto" } }, "amber = differs")), table));
 }
 
-// ── L6: histogram heatmap (distribution over steps) ────────────────────────
 async function renderHistograms(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
@@ -520,7 +482,6 @@ async function renderHistograms(c) {
     const globalMin = d3.min(data, d => d.mn), globalMax = d3.max(data, d => d.mx);
     const y = d3.scaleLinear().domain([globalMin, globalMax]).range([H - m.b, m.t]);
     const maxCount = d3.max(data, d => d3.max(d.counts));
-    // One hue, light to dark: magnitude, not a rainbow.
     const color = d3.scaleSequential(d3.interpolateRgb(tok("--bg-elev2"), tok("--cat-1"))).domain([0, Math.log(1 + maxCount)]);
     data.forEach(d => {
       const cw = x.bandwidth();
@@ -540,7 +501,6 @@ async function renderHistograms(c) {
   draw(keys[0]);
 }
 
-// ── L7: system metrics ─────────────────────────────────────────────────────
 async function renderSystem(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
@@ -559,7 +519,6 @@ async function renderSystem(c) {
   }
 }
 
-// ── L8: media (images + tables) ─────────────────────────────────────────────
 async function renderMedia(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
@@ -593,7 +552,6 @@ async function renderMedia(c) {
   if (!grid.children.length) c.append(el("div", { class: "empty" }, "No media logged."));
 }
 
-// ── L9: sweep parallel coordinates ─────────────────────────────────────────
 async function renderSweep(c) {
   const sweeps = [...new Set(S.runs.map(r => r.sweep).filter(Boolean))];
   if (!sweeps.length) return c.append(el("div", { class: "empty" }, "No sweep runs found."));
@@ -625,7 +583,6 @@ async function renderSweep(c) {
     });
     host.append(el("div", { class: "legend" }, ...runs.map(r => el("span", {}, el("i", { style: { background: S.color[r.id] } }), S.label[r.id] || r.name))));
 
-    // Hyperparameter importance (correlation with target metric)
     const imp = await api(`/api/importance?id=${encodeURIComponent(sid)}&target=best_val_accuracy`);
     const ic = el("div", { class: "card", style: { marginTop: "14px" } },
       el("h4", {}, el("span", { class: "accent" }), "Hyperparameter importance",
@@ -648,7 +605,6 @@ async function renderSweep(c) {
   draw(sweeps[0]);
 }
 
-// ── L10: artifacts ──────────────────────────────────────────────────────────
 async function renderArtifacts(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
@@ -673,7 +629,6 @@ async function renderArtifacts(c) {
     any ? table : el("div", { class: "empty" }, "No artifacts logged.")));
 }
 
-// ── Run table (sortable, W&B-style) ─────────────────────────────────────────
 async function renderTable(c) {
   const t = await api("/api/table");
   const runs = t.runs;
@@ -720,7 +675,6 @@ async function renderTable(c) {
     el("div", { style: { overflowX: "auto" } }, table)));
 }
 
-// ── Run overview (metadata + summary + config) ──────────────────────────────
 async function renderOverview(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
@@ -759,7 +713,6 @@ async function renderOverview(c) {
   }
 }
 
-// ── Console logs ─────────────────────────────────────────────────────────────
 async function renderLogs(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
@@ -777,7 +730,6 @@ async function renderLogs(c) {
   draw(runs[0].id);
 }
 
-// ── Model registry (aliased artifacts) ──────────────────────────────────────
 async function renderRegistry(c) {
   const reg = await api("/api/registry");
   const table = el("table", { class: "grid" });
@@ -802,11 +754,10 @@ function postUpdate(run, fields) {
   return fetch("/api/update", { method: "POST", body: JSON.stringify({ run, ...fields }) }).then(r => r.json());
 }
 
-// ── Curves (PR / ROC / custom x-y) ──────────────────────────────────────────
 async function renderCurves(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select runs."));
-  const byName = {};   // curve name -> [{run, xs, ys, xlabel, ylabel}]
+  const byName = {};
   for (const r of runs) {
     const cs = await api(`/api/curves?run=${r.id}`);
     cs.forEach(cur => (byName[cur.name] = byName[cur.name] || []).push({ ...cur, run: r.id }));
@@ -839,7 +790,6 @@ function xyChart(container, seriesByRun, meta) {
   runs.forEach(r => svg.append("path").datum(seriesByRun[r]).attr("fill", "none").attr("stroke", S.color[r]).attr("stroke-width", 1.8).attr("d", line));
 }
 
-// ── Run diff (two runs side by side) ─────────────────────────────────────────
 async function renderDiff(c) {
   const runs = S.runs;
   if (runs.length < 2) return c.append(el("div", { class: "empty" }, "Need at least 2 runs."));
@@ -873,7 +823,6 @@ async function renderDiff(c) {
     section("Config", d.config_diff), section("Summary", d.summary_diff)));
 }
 
-// ── Alerts ──────────────────────────────────────────────────────────────────
 async function renderAlerts(c) {
   const alerts = await api("/api/alerts");
   if (!alerts.length) return c.append(el("div", { class: "empty" }, "No alerts 🎉 - all runs healthy."));
@@ -888,7 +837,6 @@ async function renderAlerts(c) {
   c.append(wrap);
 }
 
-// ── Reports (markdown + embedded final-metric bar chart) ────────────────────
 async function renderReports(c) {
   const runs = selectedRuns();
   const ta = el("textarea", { class: "select", rows: "8", style: { width: "100%", resize: "vertical", fontFamily: "ui-monospace, monospace" } });
@@ -900,7 +848,6 @@ async function renderReports(c) {
     el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Markdown"), ta),
     el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Preview"), prev)));
 
-  // Embedded panel: final val/accuracy across selected runs (bar chart)
   const bar = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Final val/accuracy by run"));
   const plot = el("div"); bar.append(plot); c.append(bar);
   const data = runs.map(r => ({ name: r.name, id: r.id, v: (r.summary && (r.summary["val/accuracy"] ?? r.summary["best_val_accuracy"])) || 0 }));
@@ -935,7 +882,6 @@ function mdToHtml(md) {
 function esc(s) { return s.replace(/[&<>]/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[m])); }
 function inline(s) { return esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`(.+?)`/g, "<code>$1</code>"); }
 
-// ── Dashboard: drag-drop custom panels (persisted to localStorage) ──────────
 function dashPanels() { try { return JSON.parse(localStorage.getItem("cml_dash") || "[]"); } catch { return []; } }
 function saveDash(p) { localStorage.setItem("cml_dash", JSON.stringify(p)); }
 
@@ -972,7 +918,6 @@ async function renderDashboard(c) {
   });
 }
 
-// ── Launch: job queue + submit ──────────────────────────────────────────────
 async function renderLaunch(c) {
   const nameIn = el("input", { class: "select", placeholder: "job name" });
   const cmdIn = el("input", { class: "select", placeholder: "command, e.g. python3 examples/_launch_job.py 0.03", style: { minWidth: "360px" } });
@@ -999,7 +944,6 @@ async function renderLaunch(c) {
     jobs.length ? table : el("div", { class: "empty" }, "No jobs - submit one above or run examples/launch_demo.py")));
 }
 
-// ── Weave: LLM trace trees ──────────────────────────────────────────────────
 async function renderWeave(c) {
   const traces = await api("/api/traces");
   if (!traces.length) return c.append(el("div", { class: "empty" }, "No traces - run examples/weave_demo.py"));
@@ -1010,7 +954,6 @@ async function renderWeave(c) {
     const t = await api(`/api/trace?id=${tid}`);
     detail.append(el("h4", {}, el("span", { class: "accent" }), t.name,
       el("span", { class: "badge", style: { marginLeft: "auto" } }, `${t.tokens_in}→${t.tokens_out} tok, $${t.total_cost}, ${t.latency_ms}ms`)));
-    // build tree by parent
     const byId = {}; t.spans.forEach(s => byId[s.id] = { ...s, kids: [] });
     const roots = [];
     t.spans.forEach(s => (s.parent && byId[s.parent] ? byId[s.parent].kids : roots).push(byId[s.id]));
@@ -1034,7 +977,6 @@ async function renderWeave(c) {
   draw(traces[0].id);
 }
 
-// ── W&B Tables: rich tables with media cells ────────────────────────────────
 async function renderTables(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
@@ -1080,7 +1022,6 @@ async function renderTables(c) {
   if (!any) c.append(el("div", { class: "empty" }, "No rich tables - run examples/launch_demo.py (logs a predictions table)."));
 }
 
-// ── Artifact lineage DAG (cytoscape + dagre) ────────────────────────────────
 async function renderLineage(c) {
   const g = await api("/api/lineage");
   if (!g.nodes.length) return c.append(el("div", { class: "empty" }, "No lineage yet - run examples/launch_demo.py (dataset → run → model)."));
@@ -1129,6 +1070,5 @@ async function renderLineage(c) {
   });
 }
 
-// live refresh
 setInterval(async () => { if (S.tab === "Charts" || S.tab === "Table" || S.tab === "Launch") { await loadRuns(); } }, 4000);
 boot();

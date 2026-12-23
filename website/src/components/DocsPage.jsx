@@ -254,7 +254,6 @@ export default function DocsPage() {
     setSidebarOpen(false)
   }, [active, slug, navigate, loadDoc])
 
-  // Track active heading for ToC highlight
   useEffect(() => {
     if (headings.length === 0) return
 
@@ -281,7 +280,6 @@ export default function DocsPage() {
     }
   }, [headings, content])
 
-  // Find current section for breadcrumb
   const currentSection = sections.find(s => s.items.some(i => i.slug === active))
   const currentItem = allItems.find(i => i.slug === active)
 
@@ -319,7 +317,6 @@ export default function DocsPage() {
       </aside>
 
       <main className="docs-content" ref={contentRef}>
-        {/* Breadcrumb */}
         {currentSection && currentItem && (
           <div className="docs-breadcrumb">
             <Link to="/docs/index">Docs</Link>
@@ -360,7 +357,6 @@ export default function DocsPage() {
                 },
                 a({ href, children, ...props }) {
                   if (!href) return <a {...props}>{children}</a>
-                  // Handle .md links -> SPA routes
                   if (href.endsWith('.md')) {
                     const docSlug = href.replace(/^(\.\.\/)*/, '').replace(/\.md$/, '')
                     if (allItems.some(i => i.slug === docSlug || i.file === href.replace(/^(\.\.\/)*/, ''))) {
@@ -368,14 +364,12 @@ export default function DocsPage() {
                       if (found) return <Link to={`/docs/${found.slug}`} {...props}>{children}</Link>
                     }
                   }
-                  // Handle /docs/slug links
                   if (href.startsWith('/docs/')) {
                     const docSlug = href.replace(/^\/docs\//, '')
                     if (allItems.some(i => i.slug === docSlug)) {
                       return <Link to={href} {...props}>{children}</Link>
                     }
                   }
-                  // Anchor links stay as-is, external links open in new tab
                   if (href.startsWith('#')) return <a href={href} {...props}>{children}</a>
                   if (href.startsWith('http')) return <a href={href} target="_blank" rel="noopener noreferrer" {...props}>{children}</a>
                   return <a href={href} {...props}>{children}</a>

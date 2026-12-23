@@ -1,7 +1,3 @@
-/* Shell: one top bar over two isolated iframes. dashboard.js relies on
- * .shell-nav-item[.active], #frame-experiments / #frame-viz[.active],
- * #shell-conn[.live/.down], .shell-conn-label and #shell-view. */
-
 html, body {
   margin: 0;
   height: 100%;
@@ -20,8 +16,6 @@ body { display: flex; flex-direction: column; }
   z-index: 10;
 }
 
-/* The brand doubles as the location: a brand mark, the binary's name, then the
- * open view. The mark is a small green tile, the one spot of brand in the bar. */
 .shell-brand {
   display: inline-flex;
   align-items: center;

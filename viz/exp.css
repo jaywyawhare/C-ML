@@ -1,6 +1,5 @@
 :root {
-  /* One source of truth for the header height: .body sizes itself against it,
-   * and the two drifting apart clips the last row of content. */
+
   --exp-topbar-h: 44px;
 }
 * { box-sizing: border-box; }
@@ -12,7 +11,6 @@ body { margin: 0; background: var(--bg); color: var(--text); font-size: var(--fs
 }
 .theme-toggle:hover { color: var(--text); border-color: var(--muted-2); }
 
-/* Embedded in the shell: the shell owns the brand and the connection state. */
 body.embed .brand, body.embed .conn, body.embed .theme-toggle { display: none; }
 body.embed { --exp-topbar-h: 40px; }
 body.embed .topbar { padding-left: var(--sp-4); }
@@ -25,9 +23,6 @@ body.embed .topbar { padding-left: var(--sp-4); }
 .brand { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: var(--fs-400); }
 .brand b { font-weight: 400; color: var(--muted); }
 
-/* Two levels on one row. A section is the decision, so it carries the weight
- * and the underline; the views inside it are a lighter flick to the right of a
- * rule that ties them to their section. */
 .tabs {
   display: flex; align-items: stretch; gap: var(--sp-4);
   flex: 1; min-width: 0; flex-wrap: wrap;
@@ -101,8 +96,7 @@ body.embed .topbar { padding-left: var(--sp-4); }
 .run-dot.running { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
 .run-dot.crashed, .run-dot.failed { background: var(--err); }
 .run-item:hover { background: var(--bg-elev2); }
-/* .on means "plotted": that is the normal state, so it adds nothing; a run
- * taken off the charts recedes instead. */
+
 .run-item:not(.on) .run-name, .run-item:not(.on) .run-sub { color: var(--muted-2); }
 .run-swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
 .run-meta { flex: 1; min-width: 0; }
@@ -146,8 +140,7 @@ table.grid tr:hover td { background: var(--bg-elev2); }
 .axis text { fill: var(--muted); font-size: 10px; font-family: var(--font); }
 .axis path, .axis line { stroke: var(--border-2); }
 .grid-line { stroke: var(--grid-major); }
-/* Cap the wrap height so a many-run chart's legend scrolls instead of pushing
- * the panel open and shrinking the plot above it. */
+
 .legend { display: flex; gap: var(--sp-3); flex-wrap: wrap; margin-top: 6px; max-height: 96px; overflow-y: auto; }
 .legend span { display: flex; align-items: center; gap: 5px; color: var(--text-dim); font-size: var(--fs-200); }
 .legend i { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }
@@ -155,8 +148,6 @@ table.grid tr:hover td { background: var(--bg-elev2); }
 .legend-item:hover { background: var(--bg-elev2); color: var(--text); }
 .legend-item.off { color: var(--muted-2); text-decoration: line-through; }
 
-/* Chart hover readout: vertical crosshair + floating value list. The container
- * (the plot div) is positioned relative so the tooltip anchors to it. */
 .crosshair { stroke: var(--border-2); stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
 .chart-tooltip {
   position: absolute; z-index: 5; pointer-events: none;
@@ -182,7 +173,6 @@ table.grid tr:hover td { background: var(--bg-elev2); }
 .media-img { image-rendering: pixelated; border: 1px solid var(--border); border-radius: var(--radius); }
 .badge { font-variant-numeric: tabular-nums; color: var(--muted); font-size: var(--fs-200); }
 
-/* tags */
 .run-acts {
   position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
   display: flex; gap: 2px; padding: 2px; border-radius: var(--radius);
@@ -205,7 +195,6 @@ table.grid tr:hover td { background: var(--bg-elev2); }
   background: var(--bg-elev2); color: var(--text-dim); border: 1px solid var(--border);
 }
 
-/* overview */
 .kv { display: flex; justify-content: space-between; gap: var(--sp-4); padding: 5px 0; border-bottom: 1px solid var(--border); font-size: var(--fs-200); }
 .kvk { color: var(--muted); }
 .kvv { font-variant-numeric: tabular-nums; text-align: right; }
@@ -218,21 +207,18 @@ table.grid tr:hover td { background: var(--bg-elev2); }
 .dl { display: inline-block; margin-top: var(--sp-3); color: var(--accent); text-decoration: none; font-size: var(--fs-200); }
 .dl:hover { text-decoration: underline; }
 
-/* logs */
 pre.logs {
   background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius); padding: var(--sp-3) var(--sp-4);
   font-family: var(--mono); font-size: var(--fs-200); color: var(--text-dim); overflow-x: auto;
   max-height: 60vh; white-space: pre-wrap;
 }
 
-/* registry aliases */
 .alias {
   font-family: var(--mono); font-size: var(--fs-100); padding: 1px 6px; border-radius: var(--radius-sm); margin-right: 4px;
   background: var(--bg-elev2); border: 1px solid var(--border); color: var(--text-dim);
 }
 .alias.best { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
 
-/* buttons + edit */
 .btn {
   background: var(--accent); color: var(--on-accent); border: 1px solid color-mix(in srgb, var(--accent) 70%, black);
   border-radius: var(--radius); height: var(--control-h); padding: 0 14px;
@@ -243,7 +229,6 @@ pre.logs {
 .edit-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
 .edit-row .kvk { width: 60px; flex-shrink: 0; }
 
-/* alerts: a status rule and the level as a word, never colour alone */
 .alert {
   display: flex; align-items: center; gap: 10px; padding: var(--sp-2) var(--sp-3);
   margin-bottom: 6px; background: var(--bg-elev);
@@ -260,7 +245,6 @@ pre.logs {
 .alert-run { font-family: var(--mono); font-size: var(--fs-200); color: var(--muted); }
 .alert-msg { color: var(--text); font-size: var(--fs-200); }
 
-/* report preview */
 .report-preview h1 { font-size: var(--fs-700); margin: 8px 0; }
 .report-preview h2 { font-size: var(--fs-500); margin: 8px 0; }
 .report-preview h3 { font-size: var(--fs-300); margin: 6px 0; color: var(--text-dim); }
@@ -268,12 +252,10 @@ pre.logs {
 .report-preview li { font-size: var(--fs-300); margin-left: 18px; }
 .report-preview code { background: var(--bg-elev2); padding: 1px 5px; border-radius: var(--radius-sm); font-size: var(--fs-200); font-family: var(--mono); }
 
-/* dashboard drag-drop */
 .dash-panel { cursor: default; }
 .dash-panel[draggable="true"]:hover { border-color: var(--border-2); }
 .drag-handle { cursor: grab; color: var(--muted-2); font-size: var(--fs-300); }
 
-/* weave trace tree */
 .trace-item { padding: var(--sp-2) var(--sp-3); border-radius: var(--radius); cursor: pointer; margin-bottom: 2px; }
 .trace-item:hover { background: var(--bg-elev2); }
 .trace-item.on { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
@@ -282,7 +264,6 @@ pre.logs {
 .span-name { font-family: var(--mono); }
 .span-meta { color: var(--muted); font-size: var(--fs-200); font-variant-numeric: tabular-nums; }
 
-/* importance bars */
 .imp-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
 .imp-name { width: 120px; font-family: var(--mono); font-size: var(--fs-200); }
 .imp-track { flex: 1; height: 6px; background: var(--bg-elev2); border-radius: 1px; overflow: hidden; }

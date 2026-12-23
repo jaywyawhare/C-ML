@@ -1,38 +1,25 @@
-/* ============================================================================
- * C-ML site - "Engineering Instrument" design system (shared brand with the
- * viz dashboard). The subject is a from-scratch ML compiler; the surface reads
- * as lab equipment: a graphite chassis under a faint blueprint grid, an amber
- * signal trace for anything primary/live, a cyan trace for the secondary
- * channel, and mono numerics. Type: Space Grotesk (display) + IBM Plex Sans
- * (body - technical, readable, not the generic Inter) + JetBrains Mono.
- * Variable NAMES are kept stable; only values change so the whole file inherits.
- * ========================================================================== */
 :root {
-  /* Chassis surfaces (graphite, faintly blue) */
+
   --bg:           #0a0e14;
   --bg-subtle:    #0f141d;
   --bg-hover:     #151b26;
   --bg-inset:     #070a0f;
 
-  /* Lines & grid */
   --border:       rgba(130, 150, 180, 0.10);
   --border-hover: rgba(130, 150, 180, 0.22);
   --grid:         rgba(120, 145, 180, 0.045);
   --grid-major:   rgba(120, 145, 180, 0.075);
 
-  /* Ink */
   --text:         #e7ebf2;
   --text-2:       #9aa4b4;
   --text-3:       #5a6376;
 
-  /* Signal channels */
-  --accent:       #ffb454;   /* amber trace - primary/live */
+  --accent:       #ffb454;
   --accent-light: #ffca7a;
-  --accent-2:     #4ecdc4;   /* cyan trace - secondary/links */
+  --accent-2:     #4ecdc4;
   --accent-soft:  rgba(255, 180, 84, 0.13);
   --accent-line:  rgba(255, 180, 84, 0.40);
 
-  /* Status */
   --ok:   #57d69a;
   --warn: #ffce5a;
   --err:  #ff7a7a;
@@ -41,7 +28,6 @@
   --font-body:    'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
   --font-mono:    'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
 
-  /* Type scale (extreme jumps, per the design brief) */
   --fs-eyebrow: 0.72rem;
   --fs-body:    1rem;
   --fs-lead:    1.15rem;
@@ -70,7 +56,7 @@ body {
   text-rendering: optimizeLegibility;
   line-height: 1.65;
   overflow-x: hidden;
-  /* Graphite chassis under a faint blueprint grid + two soft signal glows for depth. */
+
   background-color: var(--bg);
   background-image:
     radial-gradient(900px 500px at 15% -5%, rgba(255, 180, 84, 0.06), transparent 60%),
@@ -85,7 +71,6 @@ body {
 
 ::selection { background: var(--accent-soft); color: var(--text); }
 
-/* Uppercased mono instrument label - section kickers, stat keys. */
 .eyebrow {
   font-family: var(--font-mono);
   font-size: var(--fs-eyebrow);
@@ -95,7 +80,6 @@ body {
   color: var(--accent);
 }
 
-/* Visible, on-brand keyboard focus everywhere (accessibility). */
 :where(a, button, input, select, textarea, [tabindex]):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
@@ -124,7 +108,6 @@ a { color: inherit; text-decoration: none; }
   }
 }
 
-/* ─── NAV ─── */
 .nav {
   position: fixed;
   top: 0;
@@ -153,7 +136,6 @@ a { color: inherit; text-decoration: none; }
   padding-left: 12px;
 }
 
-/* Amber signal tick before the wordmark - the "live" indicator. */
 .nav-logo::before {
   content: '';
   position: absolute;
@@ -239,7 +221,6 @@ a { color: inherit; text-decoration: none; }
   .nav-links { display: none; }
 }
 
-/* ─── HERO ─── */
 .hero {
   position: relative;
   min-height: 100vh;
@@ -394,7 +375,6 @@ a { color: inherit; text-decoration: none; }
   pointer-events: none;
 }
 
-/* ─── SECTION ─── */
 section {
   padding: 100px 24px;
   max-width: 1000px;
@@ -414,7 +394,6 @@ section {
   margin-bottom: 12px;
 }
 
-/* Instrument tick before every section kicker. */
 .section-label::before {
   content: '';
   width: 14px;
@@ -453,7 +432,6 @@ section {
   text-align: center;
 }
 
-/* ─── FEATURES ─── */
 .feat-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -476,7 +454,6 @@ section {
   background: var(--bg-hover);
 }
 
-/* Amber signal trace along the top edge on hover. */
 .feat::before {
   content: '';
   position: absolute;
@@ -530,7 +507,6 @@ section {
   .feat-grid { grid-template-columns: 1fr; }
 }
 
-/* ─── CODE ─── */
 .code-wrap {
   max-width: 720px;
   margin: 0 auto;
@@ -616,7 +592,6 @@ section {
 .type { color: #93c5fd; }
 .pp { color: #f9a8d4; }
 
-/* ─── ARCHITECTURE ─── */
 .arch-diagram {
   max-width: 640px;
   margin: 0 auto;
@@ -631,7 +606,6 @@ section {
   padding: 2px 0;
 }
 
-/* ── Shared card style ── */
 .arch-card {
   padding: 16px 20px;
   border: 1px solid var(--border);
@@ -662,7 +636,6 @@ section {
   letter-spacing: 0.02em;
 }
 
-/* ── Tier colors ── */
 .arch-top {
   background: rgba(255, 180, 84, 0.08);
   border-color: rgba(255, 180, 84, 0.18);
@@ -714,7 +687,6 @@ section {
   color: var(--accent);
 }
 
-/* ── Multi-card rows ── */
 .arch-row {
   display: grid;
   gap: 6px;
@@ -741,7 +713,6 @@ section {
   .arch-diagram { max-width: 100%; }
 }
 
-/* ─── NUMBERS ─── */
 .numbers {
   display: flex;
   justify-content: center;
@@ -777,7 +748,6 @@ section {
   .num-val { font-size: 1.8rem; }
 }
 
-/* ─── CTA ─── */
 .cta {
   text-align: center;
   padding: 120px 24px;
@@ -808,7 +778,6 @@ section {
   flex-wrap: wrap;
 }
 
-/* ─── FOOTER ─── */
 .footer {
   border-top: 1px solid var(--border);
   padding: 32px;
@@ -849,7 +818,6 @@ section {
   .footer { flex-direction: column; gap: 16px; text-align: center; }
 }
 
-/* ─── DIVIDER ─── */
 .divider {
   position: relative;
   height: 1px;
@@ -858,7 +826,6 @@ section {
   margin: 0 auto;
 }
 
-/* Centered amber node - an instrument tick on the hairline. */
 .divider::after {
   content: '';
   position: absolute;
@@ -872,7 +839,6 @@ section {
   box-shadow: 0 0 8px var(--accent-soft);
 }
 
-/* ─── DOCS PAGE ─── */
 .docs-layout {
   display: flex;
   max-width: 1340px;
@@ -882,7 +848,6 @@ section {
   min-height: 100vh;
 }
 
-/* ── Sidebar ── */
 .docs-sidebar {
   width: 230px;
   flex-shrink: 0;
@@ -959,7 +924,6 @@ section {
   border-left-color: var(--accent);
 }
 
-/* ── Breadcrumb ── */
 .docs-breadcrumb {
   display: flex;
   align-items: center;
@@ -989,7 +953,6 @@ section {
   color: var(--text-2);
 }
 
-/* ── Content ── */
 .docs-content {
   flex: 1;
   min-width: 0;
@@ -1024,7 +987,6 @@ section {
   scroll-margin-top: 80px;
 }
 
-/* Short amber rule under each h2 - an instrument accent on the section break. */
 .docs-content h2::after {
   content: '';
   position: absolute;
@@ -1091,7 +1053,6 @@ section {
   font-weight: 600;
 }
 
-/* ── Inline code ── */
 .docs-inline-code {
   font-family: var(--font-mono);
   font-size: 0.8em;
@@ -1112,7 +1073,6 @@ section {
   border: 1px solid var(--border);
 }
 
-/* ── Code blocks ── */
 .docs-code-block {
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1175,7 +1135,6 @@ section {
   font-variant-numeric: tabular-nums;
 }
 
-/* ── Blockquote ── */
 .docs-content blockquote {
   border-left: 3px solid var(--accent);
   padding: 12px 16px;
@@ -1189,7 +1148,6 @@ section {
   color: var(--text-2);
 }
 
-/* ── Tables ── */
 .docs-table-wrap {
   overflow-x: auto;
   margin-bottom: 20px;
@@ -1251,7 +1209,6 @@ section {
   border: 1px solid var(--border);
 }
 
-/* ── Loading ── */
 .docs-loading {
   color: var(--text-3);
   font-family: var(--font-mono);
@@ -1288,7 +1245,6 @@ section {
   100% { left: 100%; }
 }
 
-/* ── Table of Contents (right sidebar) ── */
 .docs-toc {
   width: 200px;
   flex-shrink: 0;
@@ -1343,7 +1299,6 @@ section {
   padding-left: 20px;
 }
 
-/* ── Prev/Next Navigation ── */
 .docs-prevnext {
   display: flex;
   justify-content: space-between;
@@ -1395,7 +1350,6 @@ section {
   text-overflow: ellipsis;
 }
 
-/* ── Responsive ── */
 @media (max-width: 1100px) {
   .docs-toc { display: none; }
   .docs-layout { max-width: 960px; }

@@ -20,30 +20,23 @@ export function useLossLandscape() {
     camera.position.set(0, 15, 20)
     camera.lookAt(0, 0, 0)
 
-    // ── Loss function - smooth with a bit of character ──
     const SIZE = 24
     const SEG = 160
 
     function lossHeight(x, z) {
       const sx = x * 0.35, sz = z * 0.35
-      // Four smooth basins
       const w1 = 2.8 * Math.exp(-(sx * sx + sz * sz) * 0.5)
       const w2 = 2.2 * Math.exp(-((sx - 2.0) * (sx - 2.0) + (sz + 1.2) * (sz + 1.2)) * 0.4)
       const w3 = 1.8 * Math.exp(-((sx + 1.8) * (sx + 1.8) + (sz - 1.5) * (sz - 1.5)) * 0.35)
       const w4 = 1.4 * Math.exp(-((sx + 0.8) * (sx + 0.8) + (sz + 2.0) * (sz + 2.0)) * 0.45)
-      // Gentle ridge
       const r1 = 0.9 * Math.exp(-Math.pow(sz - 0.2 * sx * sx + 0.3, 2) * 1.0) * Math.exp(-sx * sx * 0.025)
-      // Mild undulation
       const rip = 0.1 * Math.sin(sx * 3.0) * Math.cos(sz * 3.0)
-      // Slope
       const slope = (sx * sx + sz * sz) * 0.015
-      // Light texture
       const n = 0.08 * Math.sin(sx * 4.5 + 1.3) * Math.cos(sz * 4.0 + 0.7)
         + 0.04 * Math.sin(sx * 7.0 - sz * 5.0)
       return -(w1 + w2 + w3 + w4) + r1 + rip + slope + n + 3.5
     }
 
-    // ── Build surface ──
     const geo = new THREE.PlaneGeometry(SIZE, SIZE, SEG, SEG)
     geo.rotateX(-Math.PI / 2)
     const pos = geo.attributes.position.array
@@ -57,7 +50,6 @@ export function useLossLandscape() {
     }
     geo.computeVertexNormals()
 
-    // ── Surface shader ──
     const surfaceUniforms = {
       uMinH: { value: minH },
       uMaxH: { value: maxH },
@@ -154,9 +146,7 @@ export function useLossLandscape() {
     const surface = new THREE.Mesh(geo, surfaceMat)
     scene.add(surface)
 
-    // ── Gradient descent path - multiple restarts to keep it moving ──
     const rawPath = []
-    // Run several descents from different starting points, stitch them together
     const starts = [
       { x: 4.5, z: 4.0, vx: -0.08, vz: -0.05 },
       { x: -4.0, z: 3.5, vx: 0.06, vz: -0.07 },
@@ -186,7 +176,6 @@ export function useLossLandscape() {
     const totalSteps = starts.length * STEPS_PER
     const pathPoints = curve.getPoints(totalSteps * 3)
 
-    // ── Trail ──
     const TRAIL_MAX = 120
     const trailHistory = []
 
@@ -225,7 +214,6 @@ export function useLossLandscape() {
 
     let trailMesh = null
 
-    // ── Ball - chrome metallic sphere ──
     const ballGeo = new THREE.SphereGeometry(0.4, 48, 48)
     const ballMat = new THREE.ShaderMaterial({
       uniforms: { uTime: { value: 0 }, uCamPos: { value: new THREE.Vector3() } },
@@ -301,7 +289,6 @@ export function useLossLandscape() {
     ball.renderOrder = 10
     scene.add(ball)
 
-    // ── Ambient particles ──
     const PARTICLE_COUNT = 150
     const pPositions = new Float32Array(PARTICLE_COUNT * 3)
     const pSizes = new Float32Array(PARTICLE_COUNT)
@@ -351,7 +338,6 @@ export function useLossLandscape() {
 
     scene.add(new THREE.AmbientLight(0x332200, 0.5))
 
-    // ── Mouse ──
     let mouseX = 0, mouseY = 0
     const onMove = (e) => {
       mouseX = (e.clientX / window.innerWidth - 0.5) * 2
@@ -374,7 +360,6 @@ export function useLossLandscape() {
       ballMat.uniforms.uCamPos.value.copy(camera.position)
       particleMat.uniforms.uTime.value = t
 
-      // Camera - nearly static with tiny sway
       const sway = t * 0.012
       const tx = Math.sin(sway) * 1.5 + mouseX * 0.8
       const tz = 20 + Math.cos(sway * 0.7) * 1.0 + mouseY * 0.5
@@ -383,7 +368,6 @@ export function useLossLandscape() {
       camera.position.z += (tz - camera.position.z) * 0.008
       camera.position.y += (ty - camera.position.y) * 0.008
 
-      // Ball along path
       const totalPts = pathPoints.length
       const rawT = (t * 0.02) % 1
       const pathIdx = rawT * totalPts
@@ -395,15 +379,12 @@ export function useLossLandscape() {
 
       ball.position.copy(bp)
 
-      // LookAt tracks ball
       const idealLook = new THREE.Vector3(bp.x * 0.5, -0.5, bp.z * 0.5)
       lookTarget.lerp(idealLook, 0.02)
       camera.lookAt(lookTarget)
 
-      // Surface ball position for shadow
       surfaceUniforms.uBallPos.value.copy(bp)
 
-      // Particles
       const pp = particleGeo.attributes.position.array
       for (let i = 0; i < PARTICLE_COUNT; i++) {
         pp[i * 3 + 1] += Math.sin(t * 0.5 + pPhases[i]) * 0.001
@@ -411,7 +392,6 @@ export function useLossLandscape() {
       }
       particleGeo.attributes.position.needsUpdate = true
 
-      // Trail
       trailHistory.push(bp.clone())
       if (trailHistory.length > TRAIL_MAX) trailHistory.shift()
 

@@ -1,11 +1,6 @@
-/* Shell router: top-level views map to two isolated iframes.
- *   experiments -> exp.html   (keeps its own second-level sub-tabs)
- *   graph/training/kernels -> viz.html  (one frame, switched via postMessage)
- * Frames are lazy-loaded on first activation. Deep-linkable via the URL hash. */
 (function () {
   "use strict";
 
-  // top-level view -> which iframe + (for viz) the app's internal tab id
   var VIEWS = {
     experiments: { frame: "experiments", src: "exp.html?embed=1" },
     graph:       { frame: "viz", src: "viz.html?embed=1", vizTab: "graph" },
@@ -26,15 +21,13 @@
   function ensureLoaded(which, vizTab) {
     if (loaded[which]) return;
     if (which === "experiments") { frameExp.src = VIEWS.experiments.src; }
-    // Carry the target tab in the initial hash so the viz app boots straight
-    // into it (no Graph→target flash); the ready-handshake re-applies it too.
     else if (which === "viz")    { frameViz.src = VIEWS.graph.src + "#" + (vizTab || "graph"); }
     loaded[which] = true;
   }
 
   function postVizTab(tab) {
     try { frameViz.contentWindow.postMessage({ type: "cml-view", tab: tab }, "*"); }
-    catch (e) { /* frame not ready yet; viz reads the hash on load instead */ }
+    catch (e) { }
   }
 
   function show(view) {
@@ -49,14 +42,11 @@
     });
     viewLabel.textContent = view;
 
-    /* Make the target frame visible BEFORE giving it a src: a frame that is
-     * still display:none when src lands can have its load deferred. */
     frameExp.classList.toggle("active", v.frame === "experiments");
     frameViz.classList.toggle("active", v.frame === "viz");
     ensureLoaded(v.frame === "viz" ? "viz" : "experiments", v.vizTab);
 
     if (v.frame === "viz") {
-      // pass the target internal tab via the hash (read on first load) AND postMessage
       if (frameViz.contentWindow && frameViz.contentWindow.location) {
         try { frameViz.contentWindow.location.hash = v.vizTab; } catch (e) {}
       }
@@ -70,7 +60,6 @@
     b.addEventListener("click", function () { show(b.dataset.view); });
   });
 
-  // keyboard 1..4 (ignored while typing inside a frame is handled by each app)
   document.addEventListener("keydown", function (e) {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     var t = e.target;
@@ -84,14 +73,12 @@
     if (v && v !== current) show(v);
   });
 
-  // viz frame announces when it's ready so we can (re)apply the pending tab
   window.addEventListener("message", function (e) {
     if (e && e.data && e.data.type === "cml-viz-ready" && current && VIEWS[current].vizTab) {
       postVizTab(VIEWS[current].vizTab);
     }
   });
 
-  // server heartbeat -> connection pill
   var pill = document.getElementById("shell-conn");
   var label = pill.querySelector(".shell-conn-label");
   function ping() {
@@ -102,8 +89,6 @@
   }
   ping(); setInterval(ping, 4000);
 
-  // Theme: the shell owns the toggle; writing localStorage fires a `storage`
-  // event in both app frames, which re-theme themselves (see tokens.js).
   var themeBtn = document.getElementById("shell-theme");
   function paintTheme() {
     var t = cmlTheme();
@@ -117,6 +102,5 @@
   window.addEventListener("storage", function (e) { if (e.key === "cml-theme") paintTheme(); });
   paintTheme();
 
-  // initial view from hash, default experiments
   show(location.hash.slice(1) || "experiments");
 })();

@@ -1,17 +1,10 @@
-/* worker.js - Web Worker for heavy graph layout computation */
-/* Optional: offloads dagre/ELK layout to a background thread */
-
 "use strict";
 
 self.onmessage = function(e) {
   const { type, elements, options } = e.data;
 
   if (type === "layout") {
-    // For dagre layout, we compute node positions here
-    // and send them back to the main thread.
-    // This is useful for graphs with 100+ nodes.
     try {
-      // Import dagre if available in worker scope
       if (typeof dagre !== "undefined") {
         const g = new dagre.graphlib.Graph({ compound: true });
         g.setGraph({
@@ -23,7 +16,6 @@ self.onmessage = function(e) {
         });
         g.setDefaultEdgeLabel(() => ({}));
 
-        // Add nodes
         elements.filter(e => !e.data.source).forEach(n => {
           g.setNode(n.data.id, {
             width: n.data.width || 100,
@@ -35,7 +27,6 @@ self.onmessage = function(e) {
           }
         });
 
-        // Add edges
         elements.filter(e => e.data.source).forEach(e => {
           g.setEdge(e.data.source, e.data.target);
         });
