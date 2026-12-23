@@ -22,16 +22,16 @@
 #include "core/dynlib.h"
 #include <ctype.h>
 #include <unistd.h>
-#include <spawn.h>
 #include <errno.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 
 extern const char cml_dtype_convert_src[];
 extern const char cml_index_map_src[];
 
 #ifdef CML_HAS_LLVM_BACKEND
 #include "ops/ir/llvm/llvm_backend.h"
+#include <spawn.h>
+#include <sys/wait.h>
 #endif
 
 /**
@@ -1731,8 +1731,7 @@ static CMLAOTModel* aot_compile_cached(struct CMLGraph* graph, const AOTCompileO
         remove(tmp_src);
     }
     char tmp_dir[512];
-    snprintf(tmp_dir, sizeof(tmp_dir), "%s/cml_fused_XXXXXX", cml_temp_dir());
-    if (!mkdtemp(tmp_dir))
+    if (!cml_make_temp_dir(tmp_dir, sizeof(tmp_dir), "cml_fused"))
         return NULL;
     char path[576];
     snprintf(path, sizeof(path), "%s/kernel.so", tmp_dir);

@@ -650,8 +650,8 @@ static void handle_client(int client_fd) {
             }
 
             char work_dir[512], src_path[576], so_path2[576];
-            snprintf(work_dir, sizeof(work_dir), "%s/cml_kernel_XXXXXX", cml_temp_dir());
-            if (strchr(work_dir, '\'') || !mkdtemp(work_dir)) {
+            if (strchr(cml_temp_dir(), '\'') ||
+                !cml_make_temp_dir(work_dir, sizeof(work_dir), "cml_kernel")) {
                 LOG_ERROR("remote_server: cannot create temp dir under %s", cml_temp_dir());
                 cml_free(bufs);
                 send_resp(client_fd, CML_REMOTE_STATUS_ERROR, NULL, 0);

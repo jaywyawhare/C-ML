@@ -7,6 +7,12 @@
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 static DeviceType g_default_device    = DEVICE_CPU;
 static DType g_default_dtype          = DTYPE_FLOAT32;
@@ -123,4 +129,22 @@ static void temp_dir_init(void) {
 const char* cml_temp_dir(void) {
     pthread_once(&g_temp_dir_once, temp_dir_init);
     return g_temp_dir;
+}
+
+/**
+ * Create a private directory named after prefix under the temporary directory.
+ * @param out (char*) - receives the path
+ * @param size (size_t)
+ * @param prefix (const char*)
+ * @return (bool)
+ */
+bool cml_make_temp_dir(char* out, size_t size, const char* prefix) {
+    int n = snprintf(out, size, "%s/%s_XXXXXX", cml_temp_dir(), prefix);
+    if (n < 0 || (size_t)n >= size)
+        return false;
+#ifdef _WIN32
+    return _mktemp_s(out, (size_t)n + 1) == 0 && _mkdir(out) == 0;
+#else
+    return mkdtemp(out) != NULL;
+#endif
 }

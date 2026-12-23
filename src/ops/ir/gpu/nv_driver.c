@@ -15,13 +15,13 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <unistd.h>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <unistd.h>
 #include <time.h>
 #endif
 
@@ -1165,13 +1165,11 @@ CMLNVKernel* cml_nv_kernel_compile_ptx(CMLNVDriver* drv, const char* ptx_code,
         return NULL;
     }
 
-    const char* tmp_root = cml_temp_dir();
     char tmp_dir[512];
     char ptx_path[600];
     char cubin_path[600];
-    int dn = snprintf(tmp_dir, sizeof(tmp_dir), "%s/cml_nv_XXXXXX", tmp_root);
-    if (dn < 0 || (size_t)dn >= sizeof(tmp_dir) || strchr(tmp_dir, '\'') || !mkdtemp(tmp_dir)) {
-        LOG_ERROR("NV driver: failed to create temp dir under %s", tmp_root);
+    if (strchr(cml_temp_dir(), '\'') || !cml_make_temp_dir(tmp_dir, sizeof(tmp_dir), "cml_nv")) {
+        LOG_ERROR("NV driver: failed to create temp dir under %s", cml_temp_dir());
         goto fail;
     }
     snprintf(ptx_path, sizeof(ptx_path), "%s/k.ptx", tmp_dir);
