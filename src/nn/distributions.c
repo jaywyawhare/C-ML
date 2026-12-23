@@ -9,6 +9,16 @@
 #define HALF_LOG_2PIE 1.4189385332046727f
 
 /**
+ * Sum over the last axis.
+ * @param t (Tensor*)
+ * @param keepdim (bool)
+ * @return (Tensor*)
+ */
+static Tensor* sum_last(Tensor* t, bool keepdim) {
+    return t ? cml_sum(t, t->ndim - 1, keepdim) : NULL;
+}
+
+/**
  * Elementwise add of a scalar constant (autograd-safe: constant has no grad).
  * @param t (Tensor*)
  * @param c (float)
@@ -109,7 +119,7 @@ Tensor* cml_categorical_log_prob(Tensor* logits, Tensor* indices) {
     Tensor* one_hot = cml_one_hot(indices, k);
     if (!one_hot)
         return NULL;
-    return cml_sum(cml_mul(one_hot, logp), -1, false);
+    return sum_last(cml_mul(one_hot, logp), false);
 }
 
 Tensor* cml_categorical_entropy(Tensor* logits) {
@@ -117,7 +127,7 @@ Tensor* cml_categorical_entropy(Tensor* logits) {
         return NULL;
     Tensor* p    = cml_softmax(logits, -1);
     Tensor* plog = cml_mul(p, uop_log_softmax_lastdim(logits));
-    return mul_c(cml_sum(plog, -1, false), -1.0f);
+    return mul_c(sum_last(plog, false), -1.0f);
 }
 
 Tensor* cml_gumbel_softmax(Tensor* logits, float tau, bool hard) {

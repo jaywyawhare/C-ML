@@ -1,4 +1,5 @@
 #include "nn/llama.h"
+#include "autograd/autograd.h"
 #include "core/threefry.h"
 #include "nn/llm_ops.h"
 #include "nn/sampling.h"
@@ -597,11 +598,8 @@ static Tensor* embed_tokens_lookup(Tensor* embed, const int* token_ids, int seq_
  * @param start_pos (int)
  * @return (Tensor*)
  */
-Tensor* cml_llama_layer_forward(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tensor* hidden,
-                                int start_pos) {
-    if (!model || !layer || !hidden)
-        return NULL;
-
+static Tensor* llama_layer_run(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tensor* hidden,
+                               int start_pos) {
     const CMLLLaMAConfig* cfg = &model->config;
     int head_dim              = cfg->hidden_size / cfg->num_heads;
 
@@ -696,6 +694,24 @@ Tensor* cml_llama_layer_forward(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tens
         tensor_ensure_executed(output);
 
     return output;
+}
+
+/**
+ * Decoder layer forward for cached generation; runs without recording gradients.
+ * @param model (CMLLLaMAModel*)
+ * @param layer (CMLLLaMALayer*)
+ * @param hidden (Tensor*)
+ * @param start_pos (int)
+ * @return (Tensor*)
+ */
+Tensor* cml_llama_layer_forward(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tensor* hidden,
+                                int start_pos) {
+    if (!model || !layer || !hidden)
+        return NULL;
+    autograd_no_grad_enter();
+    Tensor* out = llama_layer_run(model, layer, hidden, start_pos);
+    autograd_no_grad_exit();
+    return out;
 }
 
 /**

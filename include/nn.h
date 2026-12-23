@@ -101,8 +101,6 @@ Tensor* nn_norm_affine(Tensor* x, const Parameter* weight, const Parameter* bias
 
 Tensor* nn_norm_rowwise(Tensor* x, int rows, int cols, float eps);
 
-bool nn_eager_grad_unsupported(Tensor* input, const char* op);
-
 void nn_tensor_param_alias(Tensor* t);
 
 int module_get_parameters(Module* module, Parameter** params, int* num_parameters);

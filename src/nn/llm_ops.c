@@ -11,6 +11,9 @@
 #include <math.h>
 #include <stdint.h>
 #include "alloc/cml_allocator.h"
+#include "cml.h"
+#include "ops/uops_internal.h"
+#include "tensor/numeric_internal.h"
 
 /**
  * Numerically stable row-wise softmax over a [rows, cols] array, in place.
@@ -326,6 +329,103 @@ Tensor* cml_kv_cache_get_values(CMLKVCache* cache) {
 }
 
 /**
+ * Whether an attention mask is absent, or 2-D [q, kv] / 3-D [batch, q, kv] and large enough.
+ * @param mask (Tensor*)
+ * @param batch (int)
+ * @param seq_q (int)
+ * @param kv_len (int)
+ * @return (bool)
+ */
+static bool gqa_mask_fits(Tensor* mask, int batch, int seq_q, int kv_len) {
+    if (!mask)
+        return true;
+    int nd = mask->ndim;
+    if ((nd != 2 && nd != 3) || (nd == 3 && mask->shape[0] < batch) ||
+        mask->shape[nd - 2] < seq_q || mask->shape[nd - 1] < kv_len) {
+        LOG_ERROR("cml_gqa_forward: mask must be [>=%d,>=%d] or [>=%d,>=%d,>=%d]", seq_q, kv_len,
+                  batch, seq_q, kv_len);
+        return false;
+    }
+    if (tensor_ensure_executed(mask) != 0 || !tensor_data_ptr(mask)) {
+        LOG_ERROR("cml_gqa_forward: failed to read the mask");
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Differentiable grouped-query attention built from tensor ops; same result as gqa_attend.
+ * @param Q (Tensor*) [batch, seq_q, heads*dim]
+ * @param K (Tensor*) [batch, kv_len, kv_heads*dim]
+ * @param V (Tensor*) [batch, kv_len, kv_heads*dim]
+ * @param cfg (const CMLGQAConfig*)
+ * @param mask (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* gqa_lazy(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* cfg, Tensor* mask) {
+    int B = Q->shape[0], nq = Q->shape[1], nk = K->shape[1], H = cfg->num_heads;
+    int G = cfg->num_kv_heads, D = cfg->head_dim, q_off = nk > nq ? nk - nq : 0;
+    if (!gqa_mask_fits(mask, B, nq, nk))
+        return NULL;
+    int mb = mask && mask->ndim == 3 ? B : 1, bias_shape[4] = {mb, H, nq, nk};
+    double* bias  = cml_malloc((size_t)mb * H * nq * nk * sizeof(double));
+    float* slopes = cml_calloc((size_t)H, sizeof(float));
+    if (!bias || !slopes) {
+        cml_free(bias);
+        cml_free(slopes);
+        return NULL;
+    }
+    if (cfg->use_alibi)
+        cml_alibi_slopes(H, slopes);
+    size_t at = 0;
+    for (int b = 0; b < mb; b++)
+        for (int h = 0; h < H; h++)
+            for (int i = 0; i < nq; i++)
+                for (int j = 0; j < nk; j++) {
+                    int dist    = i + q_off - j;
+                    bool hidden = (cfg->causal && dist < 0) ||
+                                  (cfg->window_size > 0 && j >= cfg->num_sink_tokens &&
+                                   abs(dist) >= cfg->window_size);
+                    if (mask && !hidden) {
+                        int cols = mask->shape[mask->ndim - 1], rows = mask->shape[mask->ndim - 2];
+                        hidden = num_at(mask, ((size_t)b * rows + i) * cols + j) == 0.0;
+                    }
+                    bias[at++] = hidden ? -1e9 : -(double)slopes[h] * dist;
+                }
+    Tensor* add = num_const(bias, bias_shape, 4, Q);
+    cml_free(bias);
+    cml_free(slopes);
+
+    float scale        = cfg->scale > 0.0f ? cfg->scale : 1.0f / sqrtf((float)D);
+    PermuteParams swap = {(int[]){0, 2, 1, 3}, 4};
+    Tensor* heads[3]   = {Q, K, V};
+    for (int i = 0; i < 3; i++) {
+        int n = i ? G : H, len = i ? nk : nq;
+        Tensor* t = uop_permute(uop_reshape_to(heads[i], (int[]){B, len, n, D}, 4), &swap);
+        if (i && H > G && t)
+            t = uop_repeat_interleave(t, H / G, 1);
+        heads[i] = t;
+        if (!t)
+            return NULL;
+    }
+    Tensor* scores = uop_matmul(heads[0], cml_transpose(heads[1], 2, 3));
+    scores         = uop_add(num_scale(scores, scale), add);
+    Tensor* out    = scores ? uop_matmul(uop_softmax(scores, 3), heads[2]) : NULL;
+    return out ? uop_reshape_to(uop_permute(out, &swap), (int[]){B, nq, H * D}, 3) : NULL;
+}
+
+/**
+ * Whether attention over Q, K, V has to be recorded for a backward pass.
+ * @param Q (Tensor*)
+ * @param K (Tensor*)
+ * @param V (Tensor*)
+ * @return (bool)
+ */
+static bool gqa_wants_grad(Tensor* Q, Tensor* K, Tensor* V) {
+    return num_wants_grad(Q) || num_wants_grad(K) || num_wants_grad(V);
+}
+
+/**
  * Grouped-query attention over raw row-major buffers: Q [batch, seq_q, heads*dim] and K/V
  * [batch, kv_len, kv_heads*dim], with optional causal, sliding-window and external masks.
  * Returns a new [batch, seq_q, heads*dim] float32 tensor.
@@ -364,34 +464,15 @@ static Tensor* gqa_attend(const float* q_data, const float* k_data, const float*
 
     float* mask_data = NULL;
     size_t mask_rs = 0, mask_bs = 0;
+    if (!gqa_mask_fits(mask, batch, seq_q, kv_len)) {
+        cml_free(scores);
+        cml_free(output);
+        return NULL;
+    }
     if (mask) {
-        tensor_ensure_executed(mask);
-        int bad = 0;
-        if (mask->ndim == 2) {
-            if (mask->shape[0] < seq_q || mask->shape[1] < kv_len) {
-                LOG_ERROR("cml_gqa_forward: 2D mask shape [%d,%d] too small for [%d,%d]",
-                          mask->shape[0], mask->shape[1], seq_q, kv_len);
-                bad = 1;
-            }
-            mask_rs = (size_t)mask->shape[1];
-        } else if (mask->ndim == 3) {
-            if (mask->shape[0] < batch || mask->shape[1] < seq_q || mask->shape[2] < kv_len) {
-                LOG_ERROR("cml_gqa_forward: 3D mask shape [%d,%d,%d] too small for [%d,%d,%d]",
-                          mask->shape[0], mask->shape[1], mask->shape[2], batch, seq_q, kv_len);
-                bad = 1;
-            }
-            mask_rs = (size_t)mask->shape[2];
-            mask_bs = (size_t)mask->shape[1] * mask->shape[2];
-        } else {
-            LOG_ERROR("cml_gqa_forward: mask must be 2D or 3D, got %dD", mask->ndim);
-            bad = 1;
-        }
-        mask_data = bad ? NULL : (float*)tensor_data_ptr(mask);
-        if (!mask_data) {
-            cml_free(scores);
-            cml_free(output);
-            return NULL;
-        }
+        mask_data = (float*)tensor_data_ptr(mask);
+        mask_rs   = (size_t)mask->shape[mask->ndim - 1];
+        mask_bs   = mask->ndim == 3 ? (size_t)mask->shape[1] * mask_rs : 0;
     }
 
     float* alibi = NULL;
@@ -452,15 +533,8 @@ static Tensor* gqa_attend(const float* q_data, const float* k_data, const float*
             if (mask_data) {
                 for (int sq = 0; sq < seq_q; sq++) {
                     for (int sk = 0; sk < kv_len; sk++) {
-                        size_t mask_idx;
-                        if (mask->ndim == 2) {
-                            mask_idx = (size_t)sq * mask_rs + sk;
-                        } else {
-                            mask_idx = (size_t)b * mask_bs + (size_t)sq * mask_rs + sk;
-                        }
-                        if (mask_data[mask_idx] == 0.0f) {
+                        if (mask_data[(size_t)b * mask_bs + (size_t)sq * mask_rs + sk] == 0.0f)
                             scores[sq * kv_len + sk] = -1e9f;
-                        }
                     }
                 }
             }
@@ -551,6 +625,8 @@ Tensor* cml_gqa_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfig* con
         LOG_ERROR("cml_gqa_forward: Q/K/V shapes do not match config");
         return NULL;
     }
+    if (gqa_wants_grad(Q, K, V))
+        return gqa_lazy(Q, K, V, config, mask);
 
     float* q_data = (float*)tensor_data_ptr(Q);
     float* k_data = (float*)tensor_data_ptr(K);
@@ -843,6 +919,8 @@ Tensor* cml_gqa_flash_forward(Tensor* Q, Tensor* K, Tensor* V, const CMLGQAConfi
         LOG_ERROR("cml_gqa_flash_forward: Q/K/V shapes do not match config");
         return NULL;
     }
+    if (gqa_wants_grad(Q, K, V))
+        return gqa_lazy(Q, K, V, config, NULL);
 
     float* q_data = (float*)tensor_data_ptr(Q);
     float* k_data = (float*)tensor_data_ptr(K);
@@ -934,7 +1012,80 @@ Tensor* cml_gqa_flash_forward_cached(Tensor* Q, Tensor* K, Tensor* V, CMLKVCache
 }
 
 /**
- * Apply rotary position embeddings in place from start_pos; returns x.
+ * cos/sin of every (position, pair) rotation angle, row-major [seq_len, half_dim].
+ * @param config (const CMLRoPEConfig*)
+ * @param start_pos (int)
+ * @param seq_len (int)
+ * @param half_dim (int)
+ * @param sin_out (float**) points into the returned buffer
+ * @return (float*) cos table to cml_free, or NULL
+ */
+static float* rope_table(const CMLRoPEConfig* config, int start_pos, int seq_len, int half_dim,
+                         float** sin_out) {
+    size_t n   = (size_t)seq_len * half_dim;
+    float* cos = cml_malloc((2 * n + 1) * sizeof(float));
+    if (!cos)
+        return NULL;
+    int dim         = config->dim;
+    float base      = config->base > 0.0f ? config->base : 10000.0f;
+    float pos_scale = 1.0f, factor = config->scaling_factor;
+    if (factor > 1.0f) {
+        if (config->scaling == CML_ROPE_SCALING_LINEAR)
+            pos_scale = 1.0f / factor;
+        else if (config->scaling == CML_ROPE_SCALING_NTK && dim > 2)
+            base *= powf(factor, (float)dim / (float)(dim - 2));
+    }
+    *sin_out = cos + n;
+    for (int i = 0; i < half_dim; i++) {
+        float freq = 1.0f / powf(base, (float)(2 * i) / (float)dim);
+        for (int s = 0; s < seq_len; s++) {
+            float theta                          = (float)(start_pos + s) * pos_scale * freq;
+            cos[(size_t)s * half_dim + i]        = cosf(theta);
+            (*sin_out)[(size_t)s * half_dim + i] = sinf(theta);
+        }
+    }
+    return cos;
+}
+
+/**
+ * Differentiable rotary embedding: x * cos + pair_swap(x) * (-sin, +sin).
+ * @param x (Tensor*) [..., seq, D], or [batch, seq, heads, D] at rank 4
+ * @param cos (const float*) [seq_len, half_dim]
+ * @param sin (const float*) [seq_len, half_dim]
+ * @param half_dim (int)
+ * @return (Tensor*) a new tensor; x is left unchanged
+ */
+static Tensor* rope_lazy(Tensor* x, const float* cos, const float* sin, int half_dim) {
+    int last = x->ndim - 1, D = x->shape[last], seq_len = x->shape[x->ndim == 2 ? 0 : 1];
+    int shape[3] = {seq_len, x->ndim == 4 ? 1 : D, D}, rank = x->ndim == 4 ? 3 : 2;
+    double* c = cml_calloc(2 * (size_t)seq_len * D + 1, sizeof(double));
+    int* swap = cml_malloc((size_t)D * sizeof(int));
+    if (!c || !swap) {
+        cml_free(c);
+        cml_free(swap);
+        return NULL;
+    }
+    double* s = c + (size_t)seq_len * D;
+    for (int d = 0; d < D; d++)
+        swap[d] = d < 2 * half_dim ? d ^ 1 : d;
+    for (int p = 0; p < seq_len; p++)
+        for (int d = 0; d < D; d++) {
+            size_t at = (size_t)p * D + d, src = (size_t)p * half_dim + d / 2;
+            c[at] = d < 2 * half_dim ? cos[src] : 1.0;
+            s[at] = d < 2 * half_dim ? (d & 1 ? sin[src] : -sin[src]) : 0.0;
+        }
+    Tensor* swapped = uop_index_select(x, last, swap, D);
+    Tensor* direct  = uop_mul(x, num_const(c, shape, rank, x));
+    Tensor* out     = uop_add(direct, uop_mul(swapped, num_const(s, shape, rank, x)));
+    cml_free(c);
+    cml_free(swap);
+    return out;
+}
+
+/**
+ * Rotary position embeddings from start_pos over [seq, D], [batch, seq, D] or
+ * [batch, seq, heads, D]. Rotates x in place and returns it, unless x is being differentiated,
+ * in which case x is untouched and a new differentiable tensor is returned.
  * @param x (Tensor*)
  * @param start_pos (int)
  * @param config (const CMLRoPEConfig*)
@@ -945,105 +1096,42 @@ Tensor* cml_rope_forward(Tensor* x, int start_pos, const CMLRoPEConfig* config) 
         LOG_ERROR("cml_rope_forward: NULL argument");
         return NULL;
     }
-
-    tensor_ensure_executed(x);
-
-    if (x->ndim < 2) {
-        LOG_ERROR("cml_rope_forward: input must have at least 2 dims");
+    if (x->ndim < 2 || x->ndim > 4 || x->dtype != DTYPE_FLOAT32) {
+        LOG_ERROR("cml_rope_forward: expected a float32 tensor of rank 2 to 4");
         return NULL;
     }
-
-    float* data = (float*)tensor_data_ptr(x);
+    int D        = x->shape[x->ndim - 1];
+    int half_dim = (config->dim < D ? config->dim : D) / 2;
+    int batch    = x->ndim > 2 ? x->shape[0] : 1;
+    int seq_len  = x->ndim > 2 ? x->shape[1] : x->shape[0];
+    int heads    = x->ndim == 4 ? x->shape[2] : 1;
+    float* sin   = NULL;
+    float* cos   = rope_table(config, start_pos, seq_len, half_dim, &sin);
+    if (!cos)
+        return NULL;
+    if (num_wants_grad(x)) {
+        Tensor* out = rope_lazy(x, cos, sin, half_dim);
+        cml_free(cos);
+        return out;
+    }
+    float* data = tensor_ensure_executed(x) == 0 ? (float*)tensor_data_ptr(x) : NULL;
     if (!data) {
         LOG_ERROR("cml_rope_forward: failed to get data pointer");
+        cml_free(cos);
         return NULL;
     }
-
-    int dim    = config->dim;
-    float base = config->base;
-    if (base <= 0.0f)
-        base = 10000.0f;
-
-    float pos_scale = 1.0f;
-    float factor    = config->scaling_factor;
-    if (factor > 1.0f) {
-        if (config->scaling == CML_ROPE_SCALING_LINEAR)
-            pos_scale = 1.0f / factor;
-        else if (config->scaling == CML_ROPE_SCALING_NTK && dim > 2)
-            base *= powf(factor, (float)dim / (float)(dim - 2));
-    }
-
-    int last_dim = x->shape[x->ndim - 1];
-    int rope_dim = dim < last_dim ? dim : last_dim;
-    int half_dim = rope_dim / 2;
-
-    int seq_len;
-    size_t num_outer;
-
-    if (x->ndim == 4) {
-        int batch_size = x->shape[0];
-        seq_len        = x->shape[1];
-        int num_heads  = x->shape[2];
-        num_outer      = (size_t)batch_size * num_heads;
-
-        for (size_t outer = 0; outer < num_outer; outer++) {
-            int b = (int)(outer / (size_t)num_heads);
-            int h = (int)(outer % (size_t)num_heads);
-            for (int s = 0; s < seq_len; s++) {
-                int pos = start_pos + s;
-                size_t base_idx =
-                    ((size_t)b * seq_len * num_heads + (size_t)s * num_heads + h) * last_dim;
-                for (int i = 0; i < half_dim; i++) {
-                    float freq                 = 1.0f / powf(base, (float)(2 * i) / (float)dim);
-                    float theta                = (float)pos * pos_scale * freq;
-                    float cos_t                = cosf(theta);
-                    float sin_t                = sinf(theta);
-                    float x0                   = data[base_idx + 2 * i];
-                    float x1                   = data[base_idx + 2 * i + 1];
-                    data[base_idx + 2 * i]     = x0 * cos_t - x1 * sin_t;
-                    data[base_idx + 2 * i + 1] = x0 * sin_t + x1 * cos_t;
-                }
-            }
-        }
-    } else if (x->ndim == 3) {
-        int batch_size = x->shape[0];
-        seq_len        = x->shape[1];
-        num_outer      = (size_t)batch_size;
-
-        for (int b = 0; b < batch_size; b++) {
-            for (int s = 0; s < seq_len; s++) {
-                int pos         = start_pos + s;
-                size_t base_idx = ((size_t)b * seq_len + s) * last_dim;
-                for (int i = 0; i < half_dim; i++) {
-                    float freq                 = 1.0f / powf(base, (float)(2 * i) / (float)dim);
-                    float theta                = (float)pos * pos_scale * freq;
-                    float cos_t                = cosf(theta);
-                    float sin_t                = sinf(theta);
-                    float x0                   = data[base_idx + 2 * i];
-                    float x1                   = data[base_idx + 2 * i + 1];
-                    data[base_idx + 2 * i]     = x0 * cos_t - x1 * sin_t;
-                    data[base_idx + 2 * i + 1] = x0 * sin_t + x1 * cos_t;
-                }
-            }
-        }
-    } else {
-        seq_len = x->shape[0];
+    for (int b = 0; b < batch; b++)
         for (int s = 0; s < seq_len; s++) {
-            int pos         = start_pos + s;
-            size_t base_idx = (size_t)s * last_dim;
-            for (int i = 0; i < half_dim; i++) {
-                float freq                 = 1.0f / powf(base, (float)(2 * i) / (float)dim);
-                float theta                = (float)pos * pos_scale * freq;
-                float cos_t                = cosf(theta);
-                float sin_t                = sinf(theta);
-                float x0                   = data[base_idx + 2 * i];
-                float x1                   = data[base_idx + 2 * i + 1];
-                data[base_idx + 2 * i]     = x0 * cos_t - x1 * sin_t;
-                data[base_idx + 2 * i + 1] = x0 * sin_t + x1 * cos_t;
-            }
+            const float* c = cos + (size_t)s * half_dim;
+            const float* z = sin + (size_t)s * half_dim;
+            for (int h = 0; h < heads; h++, data += D)
+                for (int i = 0; i < half_dim; i++) {
+                    float x0 = data[2 * i], x1 = data[2 * i + 1];
+                    data[2 * i]     = x0 * c[i] - x1 * z[i];
+                    data[2 * i + 1] = x0 * z[i] + x1 * c[i];
+                }
         }
-    }
-
+    cml_free(cos);
     return x;
 }
 
@@ -1155,6 +1243,68 @@ void cml_moe_free(CMLMoELayer* moe) {
 }
 
 /**
+ * Whether the router, any expert or the input is being differentiated.
+ * @param moe (CMLMoELayer*)
+ * @param input (Tensor*)
+ * @return (bool)
+ */
+static bool moe_wants_grad(CMLMoELayer* moe, Tensor* input) {
+    bool wants = num_wants_grad(input) || num_wants_grad(moe->gate_weight);
+    for (int e = 0; !wants && e < moe->config.num_experts; e++)
+        wants = num_wants_grad(moe->expert_w1[e]) || num_wants_grad(moe->expert_w2[e]);
+    return wants;
+}
+
+/**
+ * Differentiable per-token gate probabilities [tokens, num_experts].
+ * @param moe (CMLMoELayer*)
+ * @param tokens (Tensor*) [tokens, input_dim]
+ * @return (Tensor*)
+ */
+static Tensor* moe_routing_lazy(CMLMoELayer* moe, Tensor* tokens) {
+    Tensor* logits = tokens ? uop_matmul(tokens, moe->gate_weight) : NULL;
+    return logits ? uop_softmax(logits, 1) : NULL;
+}
+
+/**
+ * Differentiable MoE forward: every expert runs on every token, weighted by the gate probabilities
+ * of the token's top-k experts; same result as the sparse path.
+ * @param moe (CMLMoELayer*)
+ * @param input (Tensor*) [batch, seq_len, input_dim]
+ * @return (Tensor*)
+ */
+static Tensor* moe_lazy(CMLMoELayer* moe, Tensor* input) {
+    int n = input->shape[0] * input->shape[1], E = moe->config.num_experts;
+    Tensor* x     = uop_reshape_to(input, (int[]){n, moe->config.input_dim}, 2);
+    Tensor* gate  = moe_routing_lazy(moe, x);
+    double* probs = gate ? num_load(gate) : NULL;
+    double* keep  = probs ? cml_calloc((size_t)n * E + 1, sizeof(double)) : NULL;
+    for (int t = 0; keep && t < n; t++)
+        for (int k = 0; k < moe->config.top_k; k++) {
+            int best = -1;
+            for (int e = 0; e < E; e++)
+                if (keep[(size_t)t * E + e] == 0.0 &&
+                    (best < 0 || probs[(size_t)t * E + e] > probs[(size_t)t * E + best]))
+                    best = e;
+            keep[(size_t)t * E + best] = 1.0;
+        }
+    Tensor* w = keep ? uop_mul(gate, num_const(keep, (int[]){n, E}, 2, gate)) : NULL;
+    cml_free(probs);
+    cml_free(keep);
+    if (w && moe->config.normalize_weights)
+        w = uop_div(w, uop_sum_dim(w, 1, true));
+    Tensor* out = NULL;
+    for (int e = 0; w && e < E; e++) {
+        Tensor* y = uop_matmul(uop_relu(uop_matmul(x, moe->expert_w1[e])), moe->expert_w2[e]);
+        y         = y ? uop_mul(y, num_range(w, 1, e, e + 1)) : NULL;
+        out       = out ? uop_add(out, y) : y;
+        if (!out)
+            return NULL;
+    }
+    return out ? uop_reshape_to(out, input->shape, 3) : NULL;
+}
+
+/**
  * MoE forward: softmax gate over experts, route each token to its top-k experts
  * (ReLU FFN), and combine outputs weighted by the (optionally renormalized) gate probs.
  * @param moe (CMLMoELayer*)
@@ -1180,6 +1330,8 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
                   moe->config.input_dim);
         return NULL;
     }
+    if (moe_wants_grad(moe, input))
+        return moe_lazy(moe, input);
 
     int batch        = input->shape[0];
     int seq_len      = input->shape[1];
@@ -1368,6 +1520,8 @@ Tensor* cml_moe_get_routing(CMLMoELayer* moe, Tensor* input) {
                   input->shape[input->ndim - 1], input_dim);
         return NULL;
     }
+    if (num_wants_grad(input) || num_wants_grad(moe->gate_weight))
+        return moe_routing_lazy(moe, uop_reshape_to(input, (int[]){total_tokens, input_dim}, 2));
 
     float* in_data = (float*)tensor_data_ptr(input);
     float* gate_w  = (float*)tensor_data_ptr(moe->gate_weight);

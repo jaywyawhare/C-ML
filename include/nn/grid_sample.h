@@ -24,8 +24,8 @@ typedef enum { CML_GRID_PAD_ZEROS = 0, CML_GRID_PAD_BORDER = 1 } CMLGridPadMode;
 Tensor* cml_affine_grid(Tensor* theta, int N, int H, int W, bool align_corners);
 
 /**
- * Sample an image batch at normalized grid coordinates (forward pass of torch's
- * grid_sample). Operates on realized f32 buffers.
+ * Sample an image batch at normalized grid coordinates (torch's grid_sample). Computed eagerly on
+ * realized f32 buffers; differentiable in @p input and @p grid.
  * @param input (Tensor*) [N, C, H_in, W_in]
  * @param grid (Tensor*) [N, H_out, W_out, 2] normalized coords, last dim (x, y)
  * @param mode (CMLGridSampleMode) bilinear or nearest

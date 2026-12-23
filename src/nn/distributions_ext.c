@@ -13,6 +13,16 @@
 #define CML_PI 3.14159265358979323846f
 
 /**
+ * Sum over the last axis.
+ * @param t (Tensor*)
+ * @param keepdim (bool)
+ * @return (Tensor*)
+ */
+static Tensor* sum_last(Tensor* t, bool keepdim) {
+    return t ? cml_sum(t, t->ndim - 1, keepdim) : NULL;
+}
+
+/**
  * Differentiable t + c.
  * @param t (Tensor*)
  * @param c (float)
@@ -965,11 +975,11 @@ Tensor* cml_dirichlet_sample(Tensor* concentration) {
 Tensor* cml_dirichlet_log_prob(Tensor* concentration, Tensor* value) {
     if (!concentration || !value)
         return NULL;
-    Tensor* a0    = cml_sum(concentration, -1, false);
-    Tensor* term1 = cml_sum(cml_mul(add_c(concentration, -1.0f), cml_log(value)), -1, false);
+    Tensor* a0    = sum_last(concentration, false);
+    Tensor* term1 = sum_last(cml_mul(add_c(concentration, -1.0f), cml_log(value)), false);
     Tensor* term2 = cml_lgamma(a0);
     Tensor* lgc   = cml_lgamma(concentration);
-    Tensor* term3 = cml_sum(lgc, -1, false);
+    Tensor* term3 = sum_last(lgc, false);
     Tensor* r     = cml_sub(cml_add(term1, term2), term3);
     tensor_free(term2);
     tensor_free(lgc);
@@ -984,7 +994,7 @@ Tensor* cml_dirichlet_log_prob(Tensor* concentration, Tensor* value) {
 Tensor* cml_dirichlet_mean(Tensor* concentration) {
     if (!concentration)
         return NULL;
-    Tensor* a0 = cml_sum(concentration, -1, true);
+    Tensor* a0 = sum_last(concentration, true);
     return cml_div(concentration, a0);
 }
 
@@ -996,7 +1006,7 @@ Tensor* cml_dirichlet_mean(Tensor* concentration) {
 Tensor* cml_dirichlet_variance(Tensor* concentration) {
     if (!concentration)
         return NULL;
-    Tensor* a0  = cml_sum(concentration, -1, true);
+    Tensor* a0  = sum_last(concentration, true);
     Tensor* num = cml_mul(concentration, cml_sub(a0, concentration));
     Tensor* den = cml_mul(cml_mul(a0, a0), add_c(a0, 1.0f));
     return cml_div(num, den);
@@ -1011,14 +1021,14 @@ Tensor* cml_dirichlet_entropy(Tensor* concentration) {
     if (!concentration)
         return NULL;
     int k            = concentration->shape[concentration->ndim - 1];
-    Tensor* a0       = cml_sum(concentration, -1, false);
+    Tensor* a0       = sum_last(concentration, false);
     Tensor* lgc      = cml_lgamma(concentration);
     Tensor* lga0     = cml_lgamma(a0);
     Tensor* dga0     = cml_digamma(a0);
     Tensor* dgc      = cml_digamma(concentration);
-    Tensor* log_beta = cml_sub(cml_sum(lgc, -1, false), lga0);
+    Tensor* log_beta = cml_sub(sum_last(lgc, false), lga0);
     Tensor* t2       = cml_mul(add_c(a0, -(float)k), dga0);
-    Tensor* t3       = cml_sum(cml_mul(add_c(concentration, -1.0f), dgc), -1, false);
+    Tensor* t3       = sum_last(cml_mul(add_c(concentration, -1.0f), dgc), false);
     Tensor* r        = cml_sub(cml_add(log_beta, t2), t3);
     tensor_free(lgc);
     tensor_free(lga0);
@@ -1028,16 +1038,13 @@ Tensor* cml_dirichlet_entropy(Tensor* concentration) {
 }
 
 /**
- * log|covariance| from a Cholesky factor: 2*sum(log(diag(L))).
- * @param Ld (const float*)
- * @param d (int)
- * @return (double)
+ * log|covariance| from a Cholesky factor: 2*sum(log(diag(L))), shape [1].
+ * @param L (Tensor*)
+ * @return (Tensor*)
  */
-static double chol_logdet(const float* Ld, int d) {
-    double logdet = 0.0;
-    for (int i = 0; i < d; i++)
-        logdet += log((double)Ld[i * d + i]);
-    return 2.0 * logdet;
+static Tensor* chol_logdet(Tensor* L) {
+    Tensor* diag = L ? uop_diagonal(L, 0, 0, 1) : NULL;
+    return diag ? mul_c(cml_sum(cml_log(diag), 0, true), 2.0f) : NULL;
 }
 
 /**
@@ -1082,54 +1089,17 @@ Tensor* cml_mvn_log_prob(Tensor* loc, Tensor* covariance, Tensor* value) {
     int d = loc->shape[0];
     if (covariance->shape[0] != d || covariance->shape[1] != d)
         return NULL;
-    int rows;
-    if (value->ndim == 1 && value->shape[0] == d)
-        rows = 1;
-    else if (value->ndim == 2 && value->shape[1] == d)
-        rows = value->shape[0];
-    else
+    bool batch = value->ndim == 2 && value->shape[1] == d;
+    if (!batch && (value->ndim != 1 || value->shape[0] != d))
         return NULL;
+    int rows = batch ? value->shape[0] : 1, shape[] = {rows, d};
 
-    Tensor* L = cml_cholesky(covariance);
-    if (!L || tensor_ensure_executed(L) != 0 || tensor_ensure_executed(loc) != 0 ||
-        tensor_ensure_executed(value) != 0) {
-        tensor_free(L);
-        return NULL;
-    }
-    const float* Ld = (const float*)tensor_data_ptr(L);
-    const float* mu = (const float*)tensor_data_ptr(loc);
-    const float* xv = (const float*)tensor_data_ptr(value);
-
-    double logdet = chol_logdet(Ld, d);
-
-    TensorConfig cfg = cfg_of(loc);
-    int osh[1]       = {rows};
-    Tensor* out      = cml_zeros(osh, 1, &cfg);
-    if (!out) {
-        tensor_free(L);
-        return NULL;
-    }
-    float* od = (float*)tensor_data_ptr(out);
-
-    double* z = (double*)malloc(sizeof(double) * (size_t)d);
-    if (!z) {
-        tensor_free(L);
-        return NULL;
-    }
-    for (int r = 0; r < rows; r++) {
-        double maha = 0.0;
-        for (int i = 0; i < d; i++) {
-            double acc = (double)xv[r * d + i] - (double)mu[i];
-            for (int j = 0; j < i; j++)
-                acc -= (double)Ld[i * d + j] * z[j];
-            z[i] = acc / (double)Ld[i * d + i];
-            maha += z[i] * z[i];
-        }
-        od[r] = (float)(-0.5 * ((double)d * (double)LOG_2PI + logdet + maha));
-    }
-    free(z);
-    tensor_free(L);
-    return out;
+    Tensor* L    = cml_cholesky(covariance);
+    Tensor* diff = L ? cml_sub(cml_reshape(value, shape, 2), loc) : NULL;
+    Tensor* z    = diff ? cml_solve_triangular(L, cml_transpose(diff, 0, 1), true) : NULL;
+    Tensor* maha = z ? cml_sum(cml_mul(z, z), 0, false) : NULL;
+    return maha ? add_c(mul_c(cml_add(maha, chol_logdet(L)), -0.5f), -0.5f * (float)d * LOG_2PI)
+                : NULL;
 }
 
 /**
@@ -1140,22 +1110,9 @@ Tensor* cml_mvn_log_prob(Tensor* loc, Tensor* covariance, Tensor* value) {
 Tensor* cml_mvn_entropy(Tensor* covariance) {
     if (!covariance || covariance->ndim != 2)
         return NULL;
-    int d     = covariance->shape[0];
-    Tensor* L = cml_cholesky(covariance);
-    if (!L || tensor_ensure_executed(L) != 0) {
-        tensor_free(L);
-        return NULL;
-    }
-    double logdet = chol_logdet((const float*)tensor_data_ptr(L), d);
-    tensor_free(L);
-    TensorConfig cfg = cfg_of(covariance);
-    int osh[1]       = {1};
-    Tensor* out      = cml_zeros(osh, 1, &cfg);
-    if (!out)
-        return NULL;
-    ((float*)tensor_data_ptr(out))[0] =
-        (float)(0.5 * (double)d * (1.0 + (double)LOG_2PI) + 0.5 * logdet);
-    return out;
+    Tensor* logdet = chol_logdet(cml_cholesky(covariance));
+    float base     = 0.5f * (float)covariance->shape[0] * (1.0f + LOG_2PI);
+    return logdet ? add_c(mul_c(logdet, 0.5f), base) : NULL;
 }
 
 /**
@@ -1280,7 +1237,7 @@ static Tensor* kl_categorical(Tensor* lp, Tensor* lq) {
     Tensor* p    = cml_softmax(lp, -1);
     Tensor* logp = uop_log_softmax_lastdim(lp);
     Tensor* logq = uop_log_softmax_lastdim(lq);
-    return cml_sum(cml_mul(p, cml_sub(logp, logq)), -1, false);
+    return sum_last(cml_mul(p, cml_sub(logp, logq)), false);
 }
 
 /**
@@ -1358,17 +1315,17 @@ static Tensor* kl_uniform(Tensor* lo1, Tensor* hi1, Tensor* lo2, Tensor* hi2) {
  * @return (Tensor*)
  */
 static Tensor* kl_dirichlet(Tensor* a, Tensor* b) {
-    Tensor* a0k  = cml_sum(a, -1, true);
-    Tensor* lsa  = cml_lgamma(cml_sum(a, -1, false));
-    Tensor* lsb  = cml_lgamma(cml_sum(b, -1, false));
+    Tensor* a0k  = sum_last(a, true);
+    Tensor* lsa  = cml_lgamma(sum_last(a, false));
+    Tensor* lsb  = cml_lgamma(sum_last(b, false));
     Tensor* la   = cml_lgamma(a);
     Tensor* lb   = cml_lgamma(b);
     Tensor* da   = cml_digamma(a);
     Tensor* da0  = cml_digamma(a0k);
     Tensor* t1   = cml_sub(lsa, lsb);
-    Tensor* t2   = cml_sum(cml_sub(la, lb), -1, false);
+    Tensor* t2   = sum_last(cml_sub(la, lb), false);
     Tensor* diff = cml_mul(cml_sub(a, b), cml_sub(da, da0));
-    Tensor* t3   = cml_sum(diff, -1, false);
+    Tensor* t3   = sum_last(diff, false);
     Tensor* r    = cml_add(cml_sub(t1, t2), t3);
     tensor_free(lsa);
     tensor_free(lsb);
