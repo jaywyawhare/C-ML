@@ -13,7 +13,7 @@ static int test_dedup_identical(void) {
     float d[6]         = {1, 2, 3, 4, 5, 6};
     CMLContentStore* s = cml_cas_create();
     Tensor *a = mk(d, 2, 3), *b = mk(d, 2, 3);
-    CMLCasKey ka, kb;
+    CMLCasKey ka = {0}, kb = {0};
     int ok = cml_cas_put(s, a, &ka) == 0 && cml_cas_put(s, b, &kb) == 0;
     ok     = ok && cml_cas_key_eq(ka, kb);
     ok     = ok && cml_cas_count(s) == 1;
@@ -28,7 +28,7 @@ static int test_distinct_keys(void) {
     float d1[4] = {1, 2, 3, 4}, d2[4] = {1, 2, 3, 5};
     CMLContentStore* s = cml_cas_create();
     Tensor *a = mk(d1, 2, 2), *b = mk(d2, 2, 2);
-    CMLCasKey ka, kb;
+    CMLCasKey ka = {0}, kb = {0};
     cml_cas_put(s, a, &ka);
     cml_cas_put(s, b, &kb);
     int ok = !cml_cas_key_eq(ka, kb) && cml_cas_count(s) == 2;
@@ -59,7 +59,7 @@ static int test_key_is_stable_hex(void) {
     CMLContentStore* s1 = cml_cas_create();
     CMLContentStore* s2 = cml_cas_create();
     Tensor *a = mk(d, 2, 2), *b = mk(d, 2, 2);
-    CMLCasKey k1, k2;
+    CMLCasKey k1 = {0}, k2 = {0};
     int ok = cml_cas_put(s1, a, &k1) == 0 && cml_cas_put(s2, b, &k2) == 0;
     char h1[33], h2[33];
     cml_cas_key_hex(k1, h1);
@@ -76,7 +76,7 @@ static int test_shape_distinguishes_key(void) {
     float d[6]         = {1, 2, 3, 4, 5, 6};
     CMLContentStore* s = cml_cas_create();
     Tensor *a = mk(d, 2, 3), *b = mk(d, 3, 2);
-    CMLCasKey ka, kb;
+    CMLCasKey ka = {0}, kb = {0};
     int ok      = cml_cas_put(s, a, &ka) == 0 && cml_cas_put(s, b, &kb) == 0;
     ok          = ok && !cml_cas_key_eq(ka, kb) && cml_cas_count(s) == 2;
     Tensor* got = ok ? cml_cas_get(s, kb) : NULL;

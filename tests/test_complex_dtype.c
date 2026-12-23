@@ -24,7 +24,7 @@ static float cim(Tensor* c, size_t i) {
     tensor_free(im);
     return v;
 }
-static int close(float a, float b) { return fabsf(a - b) < 1e-4f; }
+static int close_to(float a, float b) { return fabsf(a - b) < 1e-4f; }
 
 static int test_dtype_plumbing(void) {
     REQUIRE(cml_dtype_size(DTYPE_COMPLEX64) == 8);
@@ -47,8 +47,8 @@ static int test_construct_extract(void) {
     REQUIRE(c->dtype == DTYPE_COMPLEX64);
     REQUIRE(c->numel == 3);
     for (size_t k = 0; k < 3; k++) {
-        REQUIRE(close(cre(c, k), r[k]));
-        REQUIRE(close(cim(c, k), i[k]));
+        REQUIRE(close_to(cre(c, k), r[k]));
+        REQUIRE(close_to(cim(c, k), i[k]));
     }
     tensor_free(re);
     tensor_free(im);
@@ -64,16 +64,16 @@ static int test_conj_abs_angle(void) {
     Tensor* c  = tensor_complex(re, im);
 
     Tensor* cj = tensor_conj(c);
-    REQUIRE(close(cim(cj, 0), -4.0f));
-    REQUIRE(close(cre(cj, 0), 3.0f));
+    REQUIRE(close_to(cim(cj, 0), -4.0f));
+    REQUIRE(close_to(cre(cj, 0), 3.0f));
 
     Tensor* ab = tensor_abs(c);
     REQUIRE(ab->dtype == DTYPE_FLOAT32);
-    REQUIRE(close(tensor_get_float(ab, 0), 5.0f));
-    REQUIRE(close(tensor_get_float(ab, 1), 2.0f));
+    REQUIRE(close_to(tensor_get_float(ab, 0), 5.0f));
+    REQUIRE(close_to(tensor_get_float(ab, 1), 2.0f));
 
     Tensor* an = tensor_angle(c);
-    REQUIRE(close(tensor_get_float(an, 1), (float)(M_PI / 2.0)));
+    REQUIRE(close_to(tensor_get_float(an, 1), (float)(M_PI / 2.0)));
 
     tensor_free(re);
     tensor_free(im);
@@ -92,17 +92,17 @@ static int test_complex_mul(void) {
     for (int k = 0; k < 4; k++)
         tensor_free(parts[k]);
     Tensor* p = cml_complex_mul(a, b);
-    REQUIRE(close(cre(p, 0), -5.0f));
-    REQUIRE(close(cim(p, 0), 10.0f));
+    REQUIRE(close_to(cre(p, 0), -5.0f));
+    REQUIRE(close_to(cim(p, 0), 10.0f));
 
     Tensor* q = cml_complex_div(p, b);
-    REQUIRE(close(cre(q, 0), 1.0f));
-    REQUIRE(close(cim(q, 0), 2.0f));
+    REQUIRE(close_to(cre(q, 0), 1.0f));
+    REQUIRE(close_to(cim(q, 0), 2.0f));
 
     Tensor* s = cml_complex_add(a, b);
-    REQUIRE(close(cre(s, 0), 4.0f) && close(cim(s, 0), 6.0f));
+    REQUIRE(close_to(cre(s, 0), 4.0f) && close_to(cim(s, 0), 6.0f));
     Tensor* d = cml_complex_sub(a, b);
-    REQUIRE(close(cre(d, 0), -2.0f) && close(cim(d, 0), -2.0f));
+    REQUIRE(close_to(cre(d, 0), -2.0f) && close_to(cim(d, 0), -2.0f));
     tensor_free(a);
     tensor_free(b);
     tensor_free(p);
@@ -118,8 +118,8 @@ static int test_complex_exp(void) {
     Tensor* zi = real_vec(i, 1);
     Tensor* z  = tensor_complex(zr, zi);
     Tensor* e  = cml_complex_exp(z);
-    REQUIRE(close(cre(e, 0), -1.0f));
-    REQUIRE(close(cim(e, 0), 0.0f));
+    REQUIRE(close_to(cre(e, 0), -1.0f));
+    REQUIRE(close_to(cim(e, 0), 0.0f));
     tensor_free(zr);
     tensor_free(zi);
     tensor_free(z);
@@ -142,10 +142,10 @@ static int test_complex_matmul(void) {
         tensor_free(parts[k]);
     Tensor* m = cml_complex_matmul(a, b);
     REQUIRE(m != NULL && m->numel == 4);
-    REQUIRE(close(cre(m, 0), 5.0f) && close(cim(m, 0), 1.0f));
-    REQUIRE(close(cre(m, 1), -1.0f) && close(cim(m, 1), 1.0f));
-    REQUIRE(close(cre(m, 2), 2.0f) && close(cim(m, 2), -2.0f));
-    REQUIRE(close(cre(m, 3), 0.0f) && close(cim(m, 3), 0.0f));
+    REQUIRE(close_to(cre(m, 0), 5.0f) && close_to(cim(m, 0), 1.0f));
+    REQUIRE(close_to(cre(m, 1), -1.0f) && close_to(cim(m, 1), 1.0f));
+    REQUIRE(close_to(cre(m, 2), 2.0f) && close_to(cim(m, 2), -2.0f));
+    REQUIRE(close_to(cre(m, 3), 0.0f) && close_to(cim(m, 3), 0.0f));
     tensor_free(a);
     tensor_free(b);
     tensor_free(m);
@@ -164,8 +164,8 @@ static int test_view_roundtrip(void) {
     Tensor* back = view_as_complex(rr);
     REQUIRE(back->numel == 3);
     for (size_t k = 0; k < 3; k++) {
-        REQUIRE(close(cre(back, k), r[k]));
-        REQUIRE(close(cim(back, k), i[k]));
+        REQUIRE(close_to(cre(back, k), r[k]));
+        REQUIRE(close_to(cim(back, k), i[k]));
     }
     tensor_free(c);
     tensor_free(rr);
@@ -181,9 +181,9 @@ static int test_reductions(void) {
     tensor_free(cr);
     tensor_free(ci);
     Tensor* s = cml_complex_sum(c);
-    REQUIRE(close(cre(s, 0), 6.0f) && close(cim(s, 0), 15.0f));
+    REQUIRE(close_to(cre(s, 0), 6.0f) && close_to(cim(s, 0), 15.0f));
     Tensor* mn = cml_complex_mean(c);
-    REQUIRE(close(cre(mn, 0), 2.0f) && close(cim(mn, 0), 5.0f));
+    REQUIRE(close_to(cre(mn, 0), 2.0f) && close_to(cim(mn, 0), 5.0f));
     tensor_free(c);
     tensor_free(s);
     tensor_free(mn);
@@ -203,8 +203,8 @@ static int test_fft_roundtrip(void) {
     Tensor* back = cml_ifft_complex(F);
     REQUIRE(back != NULL);
     for (size_t k = 0; k < 4; k++) {
-        REQUIRE(close(cre(back, k), r[k]));
-        REQUIRE(close(cim(back, k), i[k]));
+        REQUIRE(close_to(cre(back, k), r[k]));
+        REQUIRE(close_to(cim(back, k), i[k]));
     }
     tensor_free(x);
     tensor_free(F);

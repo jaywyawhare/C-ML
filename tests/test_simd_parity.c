@@ -24,7 +24,7 @@ static float randf(float lo, float hi) {
     return lo + u * (hi - lo);
 }
 
-static int close(float a, float b, float atol, float rtol) {
+static int close_to(float a, float b, float atol, float rtol) {
     float d = fabsf(a - b);
     if (d <= atol)
         return 1;
@@ -58,13 +58,13 @@ static void check_unary(const char* name, unary_op_fn op, unary_ref_fn ref, unar
 
         for (int i = 0; i < n; i++) {
             float r = ref(in[i]);
-            if (!close(jit[i], r, atol, rtol)) {
+            if (!close_to(jit[i], r, atol, rtol)) {
                 if (failures < 3)
                     printf("    [%s n=%d i=%d] jit=%.6g ref=%.6g in=%.6g\n", name, n, i, jit[i], r,
                            in[i]);
                 failures++;
             }
-            if (sim && !close(jit[i], sim[i], 1e-5f, 1e-4f)) {
+            if (sim && !close_to(jit[i], sim[i], 1e-5f, 1e-4f)) {
                 if (failures < 3)
                     printf("    [%s n=%d i=%d] PARITY jit=%.6g simd=%.6g\n", name, n, i, jit[i],
                            sim[i]);
@@ -132,13 +132,13 @@ static void check_binary(const char* name, binary_op_fn op, binary_ref_fn ref, b
                 float av = a[mode == 1 ? 0 : i];
                 float bv = b[mode == 2 ? 0 : i];
                 float r  = ref(av, bv);
-                if (!close(jit[i], r, atol, rtol)) {
+                if (!close_to(jit[i], r, atol, rtol)) {
                     if (failures < 3)
                         printf("    [%s mode=%d n=%d i=%d] jit=%.6g ref=%.6g\n", name, mode, n, i,
                                jit[i], r);
                     failures++;
                 }
-                if (sim && !close(jit[i], sim[i], 1e-5f, 1e-4f)) {
+                if (sim && !close_to(jit[i], sim[i], 1e-5f, 1e-4f)) {
                     if (failures < 3)
                         printf("    [%s n=%d i=%d] PARITY jit=%.6g simd=%.6g\n", name, n, i, jit[i],
                                sim[i]);
@@ -197,7 +197,7 @@ static void check_reduction(const char* name, unary_op_fn op, int is_max, int is
         if (is_mean)
             acc /= n;
         float ref = (float)acc;
-        if (!close(jit, ref, 1e-3f, 5e-3f)) {
+        if (!close_to(jit, ref, 1e-3f, 5e-3f)) {
             printf("    [%s n=%d] jit=%.6g ref=%.6g\n", name, n, jit, ref);
             failures++;
         }

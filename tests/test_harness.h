@@ -9,6 +9,7 @@
 #include <process.h>
 #else
 #include <dirent.h>
+#include <unistd.h>
 #endif
 
 const char* cml_temp_dir(void);
@@ -20,7 +21,7 @@ static int tests_passed = 0;
     do {                                                                                           \
         tests_run++;                                                                               \
         printf("  %-55s ", #name);                                                                 \
-        fflush(stdout);                    \
+        fflush(stdout);                                                                            \
         if (test_##name()) {                                                                       \
             tests_passed++;                                                                        \
             printf("[PASS]\n");                                                                    \
