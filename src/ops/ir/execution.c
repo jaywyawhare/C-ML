@@ -463,6 +463,32 @@ static inline void wino_f23_output_transform(const float M[16], float Y[4]) {
 #endif
 
 /**
+ * Compute contiguous row-major strides for an n-d shape.
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @param st (size_t*)
+ * @return (void)
+ */
+static void strides_nd(const int* shape, int ndim, size_t* st) {
+    size_t acc = 1;
+    for (int d = ndim - 1; d >= 0; d--) {
+        st[d] = acc;
+        acc *= (size_t)shape[d];
+    }
+}
+
+/**
+ * Flag a node and its output as executed.
+ * @param node (struct IRNode*)
+ * @return (int) - always 0
+ */
+static int mark_executed(struct IRNode* node) {
+    node->is_executed         = true;
+    node->output->is_executed = true;
+    return 0;
+}
+
+/**
  * Read element i of an index tensor of any integer or float dtype as an int.
  * @param t (const Tensor*)
  * @param i (size_t)
@@ -741,11 +767,7 @@ static void fast_broadcast_f32(float* out, const float* in, Tensor* inp, Tensor*
     }
 
     size_t inp_strides[CML_MAX_NDIM];
-    if (inp_ndim > 0) {
-        inp_strides[inp_ndim - 1] = 1;
-        for (int d = inp_ndim - 2; d >= 0; d--)
-            inp_strides[d] = inp_strides[d + 1] * (size_t)inp->shape[d + 1];
-    }
+    strides_nd(inp->shape, inp_ndim, inp_strides);
 
     size_t src_stride[CML_MAX_NDIM];
     for (int d = 0; d < ndim; d++) {
@@ -1029,6 +1051,48 @@ static int is_elementwise_unary(UOpType t) {
         }                                                                                          \
     } while (0)
 
+#define CML_UNARY_FLOAT(CTYPE, SUF)                                                                \
+    switch (type) {                                                                                \
+    case UOP_NEG:                                                                                  \
+        CML_UNARY_MAP(CTYPE, -x);                                                                  \
+        return 0;                                                                                  \
+    case UOP_ABS:                                                                                  \
+        CML_UNARY_MAP(CTYPE, fabs##SUF(x));                                                        \
+        return 0;                                                                                  \
+    case UOP_SQUARE:                                                                               \
+        CML_UNARY_MAP(CTYPE, x * x);                                                               \
+        return 0;                                                                                  \
+    case UOP_EXP:                                                                                  \
+        CML_UNARY_MAP(CTYPE, exp##SUF(x));                                                         \
+        return 0;                                                                                  \
+    case UOP_LOG:                                                                                  \
+        CML_UNARY_MAP(CTYPE, log##SUF(x));                                                         \
+        return 0;                                                                                  \
+    case UOP_SQRT:                                                                                 \
+        CML_UNARY_MAP(CTYPE, sqrt##SUF(x));                                                        \
+        return 0;                                                                                  \
+    case UOP_RSQRT:                                                                                \
+        CML_UNARY_MAP(CTYPE, (CTYPE)1 / sqrt##SUF(x));                                             \
+        return 0;                                                                                  \
+    case UOP_RECIP:                                                                                \
+        CML_UNARY_MAP(CTYPE, (CTYPE)1 / x);                                                        \
+        return 0;                                                                                  \
+    case UOP_SIN:                                                                                  \
+        CML_UNARY_MAP(CTYPE, sin##SUF(x));                                                         \
+        return 0;                                                                                  \
+    case UOP_COS:                                                                                  \
+        CML_UNARY_MAP(CTYPE, cos##SUF(x));                                                         \
+        return 0;                                                                                  \
+    case UOP_TANH:                                                                                 \
+        CML_UNARY_MAP(CTYPE, tanh##SUF(x));                                                        \
+        return 0;                                                                                  \
+    case UOP_SIGMOID:                                                                              \
+        CML_UNARY_MAP(CTYPE, (CTYPE)1 / ((CTYPE)1 + exp##SUF(-x)));                                \
+        return 0;                                                                                  \
+    default:                                                                                       \
+        return -1;                                                                                 \
+    }
+
 #define CML_UNARY_INT(CTYPE)                                                                       \
     switch (type) {                                                                                \
     case UOP_NEG:                                                                                  \
@@ -1056,91 +1120,11 @@ static int is_elementwise_unary(UOpType t) {
  */
 static int cpu_unary_generic(UOpType type, const void* in, size_t in_n, void* out, size_t n,
                              DType dt) {
-    if (dt == DTYPE_FLOAT32) {
-        switch (type) {
-        case UOP_NEG:
-            CML_UNARY_MAP(float, -x);
-            return 0;
-        case UOP_ABS:
-            CML_UNARY_MAP(float, fabsf(x));
-            return 0;
-        case UOP_SQUARE:
-            CML_UNARY_MAP(float, x* x);
-            return 0;
-        case UOP_EXP:
-            CML_UNARY_MAP(float, expf(x));
-            return 0;
-        case UOP_LOG:
-            CML_UNARY_MAP(float, logf(x));
-            return 0;
-        case UOP_SQRT:
-            CML_UNARY_MAP(float, sqrtf(x));
-            return 0;
-        case UOP_RSQRT:
-            CML_UNARY_MAP(float, 1.0f / sqrtf(x));
-            return 0;
-        case UOP_RECIP:
-            CML_UNARY_MAP(float, 1.0f / x);
-            return 0;
-        case UOP_SIN:
-            CML_UNARY_MAP(float, sinf(x));
-            return 0;
-        case UOP_COS:
-            CML_UNARY_MAP(float, cosf(x));
-            return 0;
-        case UOP_TANH:
-            CML_UNARY_MAP(float, tanhf(x));
-            return 0;
-        case UOP_SIGMOID:
-            CML_UNARY_MAP(float, 1.0f / (1.0f + expf(-x)));
-            return 0;
-        default:
-            return -1;
-        }
-    }
-    if (dt == DTYPE_FLOAT64) {
-        switch (type) {
-        case UOP_NEG:
-            CML_UNARY_MAP(double, -x);
-            return 0;
-        case UOP_ABS:
-            CML_UNARY_MAP(double, fabs(x));
-            return 0;
-        case UOP_SQUARE:
-            CML_UNARY_MAP(double, x* x);
-            return 0;
-        case UOP_EXP:
-            CML_UNARY_MAP(double, exp(x));
-            return 0;
-        case UOP_LOG:
-            CML_UNARY_MAP(double, log(x));
-            return 0;
-        case UOP_SQRT:
-            CML_UNARY_MAP(double, sqrt(x));
-            return 0;
-        case UOP_RSQRT:
-            CML_UNARY_MAP(double, 1.0 / sqrt(x));
-            return 0;
-        case UOP_RECIP:
-            CML_UNARY_MAP(double, 1.0 / x);
-            return 0;
-        case UOP_SIN:
-            CML_UNARY_MAP(double, sin(x));
-            return 0;
-        case UOP_COS:
-            CML_UNARY_MAP(double, cos(x));
-            return 0;
-        case UOP_TANH:
-            CML_UNARY_MAP(double, tanh(x));
-            return 0;
-        case UOP_SIGMOID:
-            CML_UNARY_MAP(double, 1.0 / (1.0 + exp(-x)));
-            return 0;
-        default:
-            return -1;
-        }
-    }
     switch (dt) {
+    case DTYPE_FLOAT32:
+        CML_UNARY_FLOAT(float, f);
+    case DTYPE_FLOAT64:
+        CML_UNARY_FLOAT(double, );
     case DTYPE_INT64:
         CML_UNARY_INT(int64_t);
     case DTYPE_INT32:
@@ -1221,16 +1205,7 @@ static int cpu_reduce_generic(struct IRNode* node, const void* in, void* outp, D
         return -1;
 
     UOpType type = node->type;
-    int op;
-    if (type == UOP_SUM)
-        op = 0;
-    else if (type == UOP_MEAN)
-        op = 1;
-    else if (type == UOP_MAX_REDUCE)
-        op = 2;
-    else if (type == UOP_MIN_REDUCE)
-        op = 3;
-    else
+    if (!is_reduction_op(type))
         return -1;
 
     size_t outer = 1, inner = 1, count = inp->numel;
@@ -1239,51 +1214,44 @@ static int cpu_reduce_generic(struct IRNode* node, const void* in, void* outp, D
         int rdim = rp->dims[0];
         if (rdim < 0)
             rdim += inp->ndim;
-        if (rdim >= 0 && rdim < inp->ndim) {
-            count = (size_t)inp->shape[rdim];
-            inner = 1;
-            for (int d = rdim + 1; d < inp->ndim; d++)
-                inner *= (size_t)inp->shape[d];
-            outer = 1;
-            for (int d = 0; d < rdim; d++)
-                outer *= (size_t)inp->shape[d];
-        }
+        if (rdim >= 0 && rdim < inp->ndim)
+            cml_lanes_of(inp, rdim, &outer, &count, &inner);
     }
     size_t nout = outer * inner;
     if (count == 0)
         return -1;
 
-#define CML_REDUCE_T(CTYPE)                                                                        \
-    do {                                                                                           \
-        const CTYPE* A = (const CTYPE*)in;                                                         \
-        CTYPE* O       = (CTYPE*)outp;                                                             \
-        for (size_t p = 0; p < nout; p++) {                                                        \
-            size_t start = (p / inner) * count * inner + (p % inner);                              \
-            if (op == 2) {                                                                         \
-                CTYPE m = A[start];                                                                \
-                for (size_t r = 1; r < count; r++) {                                               \
-                    CTYPE v = A[start + r * inner];                                                \
-                    if (v != v || v > m)                                                           \
-                        m = v;                                                                     \
-                }                                                                                  \
-                O[p] = m;                                                                          \
-            } else if (op == 3) {                                                                  \
-                CTYPE m = A[start];                                                                \
-                for (size_t r = 1; r < count; r++) {                                               \
-                    CTYPE v = A[start + r * inner];                                                \
-                    if (v != v || v < m)                                                           \
-                        m = v;                                                                     \
-                }                                                                                  \
-                O[p] = m;                                                                          \
-            } else {                                                                               \
-                if (dt == DTYPE_FLOAT32 || dt == DTYPE_FLOAT64) {                                  \
-                    O[p] = (CTYPE)reduce_fsum_at(A, dt, start, count, inner, op == 1);             \
-                } else {                                                                           \
-                    int64_t is = reduce_isum_at(A, dt, start, count, inner);                       \
-                    O[p]       = op == 1 ? (CTYPE)((double)is / (double)count) : (CTYPE)is;        \
-                }                                                                                  \
-            }                                                                                      \
-        }                                                                                          \
+#define CML_REDUCE_T(CTYPE)                                                                          \
+    do {                                                                                             \
+        const CTYPE* A = (const CTYPE*)in;                                                           \
+        CTYPE* O       = (CTYPE*)outp;                                                               \
+        for (size_t p = 0; p < nout; p++) {                                                          \
+            size_t start = (p / inner) * count * inner + (p % inner);                                \
+            if (type == UOP_MAX_REDUCE) {                                                            \
+                CTYPE m = A[start];                                                                  \
+                for (size_t r = 1; r < count; r++) {                                                 \
+                    CTYPE v = A[start + r * inner];                                                  \
+                    if (v != v || v > m)                                                             \
+                        m = v;                                                                       \
+                }                                                                                    \
+                O[p] = m;                                                                            \
+            } else if (type == UOP_MIN_REDUCE) {                                                     \
+                CTYPE m = A[start];                                                                  \
+                for (size_t r = 1; r < count; r++) {                                                 \
+                    CTYPE v = A[start + r * inner];                                                  \
+                    if (v != v || v < m)                                                             \
+                        m = v;                                                                       \
+                }                                                                                    \
+                O[p] = m;                                                                            \
+            } else {                                                                                 \
+                if (dt == DTYPE_FLOAT32 || dt == DTYPE_FLOAT64) {                                    \
+                    O[p] = (CTYPE)reduce_fsum_at(A, dt, start, count, inner, type == UOP_MEAN);      \
+                } else {                                                                             \
+                    int64_t is = reduce_isum_at(A, dt, start, count, inner);                         \
+                    O[p]       = type == UOP_MEAN ? (CTYPE)((double)is / (double)count) : (CTYPE)is; \
+                }                                                                                    \
+            }                                                                                        \
+        }                                                                                            \
     } while (0)
 
     switch (dt) {
@@ -1340,7 +1308,7 @@ static int cpu_reduce_generic(struct IRNode* node, const void* in, void* outp, D
  */
 static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, size_t a_stride,
                               size_t b_stride, int M, int K, int N, DType dt) {
-#define CML_MATMUL_T(CTYPE, ACC)                                                                   \
+#define CML_MATMUL(CTYPE, ACC, LOAD, STORE)                                                        \
     do {                                                                                           \
         const CTYPE* a = (const CTYPE*)A;                                                          \
         const CTYPE* b = (const CTYPE*)B;                                                          \
@@ -1353,30 +1321,13 @@ static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, 
                 for (int n = 0; n < N; n++) {                                                      \
                     ACC s = 0;                                                                     \
                     for (int k = 0; k < K; k++)                                                    \
-                        s += (ACC)ab[(size_t)m * K + k] * (ACC)bb[(size_t)k * N + n];              \
-                    cb[(size_t)m * N + n] = (CTYPE)s;                                              \
-                }                                                                                  \
-        }                                                                                          \
-    } while (0)
-
-#define CML_MATMUL_HALF(STYPE, LOAD, STORE)                                                        \
-    do {                                                                                           \
-        const STYPE* a = (const STYPE*)A;                                                          \
-        const STYPE* b = (const STYPE*)B;                                                          \
-        STYPE* c       = (STYPE*)C;                                                                \
-        for (int bt = 0; bt < batch; bt++) {                                                       \
-            const STYPE* ab = a + (size_t)bt * a_stride;                                           \
-            const STYPE* bb = b + (size_t)bt * b_stride;                                           \
-            STYPE* cb       = c + (size_t)bt * (size_t)M * N;                                      \
-            for (int m = 0; m < M; m++)                                                            \
-                for (int n = 0; n < N; n++) {                                                      \
-                    float s = 0;                                                                   \
-                    for (int k = 0; k < K; k++)                                                    \
                         s += LOAD(ab[(size_t)m * K + k]) * LOAD(bb[(size_t)k * N + n]);            \
                     cb[(size_t)m * N + n] = STORE(s);                                              \
                 }                                                                                  \
         }                                                                                          \
     } while (0)
+
+#define CML_MATMUL_T(CTYPE, ACC) CML_MATMUL(CTYPE, ACC, (ACC), (CTYPE))
 
     switch (dt) {
     case DTYPE_FLOAT32:
@@ -1386,10 +1337,10 @@ static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, 
         CML_MATMUL_T(double, double);
         return 0;
     case DTYPE_FLOAT16:
-        CML_MATMUL_HALF(uint16_t, fp16_to_float, float_to_fp16);
+        CML_MATMUL(uint16_t, float, fp16_to_float, float_to_fp16);
         return 0;
     case DTYPE_BFLOAT16:
-        CML_MATMUL_HALF(uint16_t, bf16_to_float, float_to_bf16);
+        CML_MATMUL(uint16_t, float, bf16_to_float, float_to_bf16);
         return 0;
     case DTYPE_INT64:
         CML_MATMUL_T(int64_t, int64_t);
@@ -1419,7 +1370,7 @@ static int cpu_matmul_generic(const void* A, const void* B, void* C, int batch, 
         return -1;
     }
 #undef CML_MATMUL_T
-#undef CML_MATMUL_HALF
+#undef CML_MATMUL
 }
 
 /**
@@ -1463,7 +1414,7 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
     if (icg <= 0 || ocg <= 0)
         return -1;
 
-#define CML_CONV_T(CTYPE, ACC)                                                                     \
+#define CML_CONV(CTYPE, ACC, LOAD, STORE)                                                          \
     do {                                                                                           \
         const CTYPE* I = (const CTYPE*)input_t->data;                                              \
         const CTYPE* W = (const CTYPE*)weight_t->data;                                             \
@@ -1474,7 +1425,7 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
                 int g = oc / ocg;                                                                  \
                 for (int oh = 0; oh < out_h; oh++)                                                 \
                     for (int ow = 0; ow < out_w; ow++) {                                           \
-                        ACC acc = B ? (ACC)B[oc] : (ACC)0;                                         \
+                        ACC acc = B ? LOAD(B[oc]) : (ACC)0;                                        \
                         for (int ci = 0; ci < icg; ci++) {                                         \
                             int ic = g * icg + ci;                                                 \
                             for (int r = 0; r < kh; r++)                                           \
@@ -1483,41 +1434,9 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
                                     int iw = ow * sw - pw + s * dw;                                \
                                     if (ih < 0 || ih >= in_h || iw < 0 || iw >= in_w)              \
                                         continue;                                                  \
-                                    ACC iv = (ACC)                                                 \
-                                        I[(((size_t)b * in_ch + ic) * in_h + ih) * in_w + iw];     \
-                                    ACC wv = (ACC)W[(((size_t)oc * icg + ci) * kh + r) * kw + s];  \
-                                    acc += iv * wv;                                                \
-                                }                                                                  \
-                        }                                                                          \
-                        O[(((size_t)b * out_ch + oc) * out_h + oh) * out_w + ow] = (CTYPE)acc;     \
-                    }                                                                              \
-            }                                                                                      \
-    } while (0)
-
-#define CML_CONV_HALF(STYPE, LOAD, STORE)                                                          \
-    do {                                                                                           \
-        const STYPE* I = (const STYPE*)input_t->data;                                              \
-        const STYPE* W = (const STYPE*)weight_t->data;                                             \
-        const STYPE* B = (const STYPE*)bias;                                                       \
-        STYPE* O       = (STYPE*)out->data;                                                        \
-        for (int b = 0; b < batch; b++)                                                            \
-            for (int oc = 0; oc < out_ch; oc++) {                                                  \
-                int g = oc / ocg;                                                                  \
-                for (int oh = 0; oh < out_h; oh++)                                                 \
-                    for (int ow = 0; ow < out_w; ow++) {                                           \
-                        float acc = B ? LOAD(B[oc]) : 0.0f;                                        \
-                        for (int ci = 0; ci < icg; ci++) {                                         \
-                            int ic = g * icg + ci;                                                 \
-                            for (int r = 0; r < kh; r++)                                           \
-                                for (int s = 0; s < kw; s++) {                                     \
-                                    int ih = oh * sh - ph + r * dh;                                \
-                                    int iw = ow * sw - pw + s * dw;                                \
-                                    if (ih < 0 || ih >= in_h || iw < 0 || iw >= in_w)              \
-                                        continue;                                                  \
-                                    float iv = (float)LOAD(                                        \
+                                    ACC iv = LOAD(                                                 \
                                         I[(((size_t)b * in_ch + ic) * in_h + ih) * in_w + iw]);    \
-                                    float wv = (float)LOAD(                                        \
-                                        W[(((size_t)oc * icg + ci) * kh + r) * kw + s]);           \
+                                    ACC wv = LOAD(W[(((size_t)oc * icg + ci) * kh + r) * kw + s]); \
                                     acc += iv * wv;                                                \
                                 }                                                                  \
                         }                                                                          \
@@ -1526,15 +1445,17 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
             }                                                                                      \
     } while (0)
 
+#define CML_CONV_T(CTYPE, ACC) CML_CONV(CTYPE, ACC, (ACC), (CTYPE))
+
     switch (dt) {
     case DTYPE_FLOAT64:
         CML_CONV_T(double, double);
         return 0;
     case DTYPE_FLOAT16:
-        CML_CONV_HALF(uint16_t, fp16_to_float, float_to_fp16);
+        CML_CONV(uint16_t, float, fp16_to_float, float_to_fp16);
         return 0;
     case DTYPE_BFLOAT16:
-        CML_CONV_HALF(uint16_t, bf16_to_float, float_to_bf16);
+        CML_CONV(uint16_t, float, bf16_to_float, float_to_bf16);
         return 0;
     case DTYPE_INT64:
         CML_CONV_T(int64_t, int64_t);
@@ -1564,7 +1485,7 @@ static int cpu_conv2d_generic(struct IRNode* node, DType dt) {
         return -1;
     }
 #undef CML_CONV_T
-#undef CML_CONV_HALF
+#undef CML_CONV
 }
 
 #define FE_BLK 512
@@ -1628,6 +1549,12 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
     return splat;
 }
 
+#define FUSED_CASE(uop, expr)                                                                      \
+    case uop:                                                                                      \
+        for (int j = 0; j < bs; j++)                                                               \
+            dst[j] = (expr);                                                                       \
+        break;
+
 /**
  * Evaluate one elementwise op over a block of `bs` floats.
  * @param t (UOpType)
@@ -1642,22 +1569,10 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
 static void fused_eval_block(UOpType t, const float* pa, const float* pb, const float* pc, float k,
                              float* dst, int bs) {
     switch (t) {
-    case UOP_ADD:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] + pb[j];
-        break;
-    case UOP_SUB:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] - pb[j];
-        break;
-    case UOP_MUL:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] * pb[j];
-        break;
-    case UOP_DIV:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] / pb[j];
-        break;
+        FUSED_CASE(UOP_ADD, pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] + pb[j])
+        FUSED_CASE(UOP_SUB, pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] - pb[j])
+        FUSED_CASE(UOP_MUL, pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] * pb[j])
+        FUSED_CASE(UOP_DIV, pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] / pb[j])
     case UOP_MAX:
         for (int j = 0; j < bs; j++) {
             float a = pa[j], b = pb[j];
@@ -1670,84 +1585,30 @@ static void fused_eval_block(UOpType t, const float* pa, const float* pb, const 
             dst[j] = a != a ? a + a : b != b ? b + b : (a < b ? a : b);
         }
         break;
-    case UOP_POW:
-        for (int j = 0; j < bs; j++)
-            dst[j] = powf(pa[j], pb[j]);
-        break;
-    case UOP_NEG:
-        for (int j = 0; j < bs; j++)
-            dst[j] = -pa[j];
-        break;
-    case UOP_RECIP:
-        for (int j = 0; j < bs; j++)
-            dst[j] = 1.0f / pa[j];
-        break;
-    case UOP_EXP:
-        for (int j = 0; j < bs; j++)
-            dst[j] = expf(pa[j]);
-        break;
-    case UOP_LOG:
-        for (int j = 0; j < bs; j++)
-            dst[j] = logf(pa[j]);
-        break;
-    case UOP_SQRT:
-        for (int j = 0; j < bs; j++)
-            dst[j] = sqrtf(pa[j]);
-        break;
-    case UOP_SIN:
-        for (int j = 0; j < bs; j++)
-            dst[j] = sinf(pa[j]);
-        break;
-    case UOP_COS:
-        for (int j = 0; j < bs; j++)
-            dst[j] = cosf(pa[j]);
-        break;
-    case UOP_ABS:
-        for (int j = 0; j < bs; j++)
-            dst[j] = fabsf(pa[j]);
-        break;
-    case UOP_RELU:
-        for (int j = 0; j < bs; j++) {
-            float a = pa[j];
-            dst[j]  = a < 0.0f ? 0.0f : a;
-        }
-        break;
-    case UOP_CMPLT:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] < pb[j] ? 1.0f : 0.0f;
-        break;
-    case UOP_CMPLE:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] <= pb[j] ? 1.0f : 0.0f;
-        break;
-    case UOP_CMPGT:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] > pb[j] ? 1.0f : 0.0f;
-        break;
-    case UOP_CMPGE:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] >= pb[j] ? 1.0f : 0.0f;
-        break;
-    case UOP_CMPEQ:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] == pb[j] ? 1.0f : 0.0f;
-        break;
-    case UOP_CMPNE:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] != pb[j] ? 1.0f : 0.0f;
-        break;
-    case UOP_WHERE:
-        for (int j = 0; j < bs; j++)
-            dst[j] = pa[j] != 0.0f ? pb[j] : pc[j];
-        break;
-    case UOP_FILL:
-        for (int j = 0; j < bs; j++)
-            dst[j] = k;
-        break;
+        FUSED_CASE(UOP_POW, powf(pa[j], pb[j]))
+        FUSED_CASE(UOP_NEG, -pa[j])
+        FUSED_CASE(UOP_RECIP, 1.0f / pa[j])
+        FUSED_CASE(UOP_EXP, expf(pa[j]))
+        FUSED_CASE(UOP_LOG, logf(pa[j]))
+        FUSED_CASE(UOP_SQRT, sqrtf(pa[j]))
+        FUSED_CASE(UOP_SIN, sinf(pa[j]))
+        FUSED_CASE(UOP_COS, cosf(pa[j]))
+        FUSED_CASE(UOP_ABS, fabsf(pa[j]))
+        FUSED_CASE(UOP_RELU, pa[j] < 0.0f ? 0.0f : pa[j])
+        FUSED_CASE(UOP_CMPLT, pa[j] < pb[j] ? 1.0f : 0.0f)
+        FUSED_CASE(UOP_CMPLE, pa[j] <= pb[j] ? 1.0f : 0.0f)
+        FUSED_CASE(UOP_CMPGT, pa[j] > pb[j] ? 1.0f : 0.0f)
+        FUSED_CASE(UOP_CMPGE, pa[j] >= pb[j] ? 1.0f : 0.0f)
+        FUSED_CASE(UOP_CMPEQ, pa[j] == pb[j] ? 1.0f : 0.0f)
+        FUSED_CASE(UOP_CMPNE, pa[j] != pb[j] ? 1.0f : 0.0f)
+        FUSED_CASE(UOP_WHERE, pa[j] != 0.0f ? pb[j] : pc[j])
+        FUSED_CASE(UOP_FILL, k)
     default:
         break;
     }
 }
+
+#undef FUSED_CASE
 
 /**
  * Check every fused step's operand refs against the op's arity, prior steps and the input count.
@@ -1885,22 +1746,26 @@ static void fused_eval_range(const FusedElementwiseParams* fp, const float* cons
 }
 
 /**
- * Apply a matmul epilogue (bias add and activation chain) in place over the GEMM output.
+ * Run a node's fused step program over the output, or over the GEMM result already in it.
  * @param node (struct IRNode*)
  * @param out_data (float*)
  * @param total (size_t)
+ * @param epilogue (bool) - matmul epilogue: operands start at input 2 and steps read out_data
  * @return (int)
  */
-static int cml_apply_matmul_epilogue(struct IRNode* node, float* out_data, size_t total) {
+static int run_fused_f32(struct IRNode* node, float* out_data, size_t total, bool epilogue) {
     const FusedElementwiseParams* fp = (const FusedElementwiseParams*)node->params;
     const float* ind[32];
     size_t innum[32];
-    if (!out_data || fused_bind(node, fp, 2, true, ind, innum) < 0)
+    if (!out_data)
+        return -1;
+    int ni = fused_bind(node, fp, epilogue ? 2 : 0, epilogue, ind, innum);
+    if (ni < 0 || (!epilogue && !fused_index_maps_valid(fp, ni, innum)))
         return -1;
     float* tmp = (float*)cml_malloc((size_t)fp->num_steps * FE_BLK * sizeof(float));
     if (!tmp)
         return -1;
-    fused_eval_range(fp, ind, innum, tmp, 0, total, out_data, true);
+    fused_eval_range(fp, ind, innum, tmp, 0, total, out_data, epilogue);
     cml_free(tmp);
     return 0;
 }
@@ -2021,39 +1886,23 @@ typedef struct {
     int kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w;
 } DirectConvData;
 
-typedef enum {
-    RAX_PROD,
-    RAX_ANY,
-    RAX_ALL,
-    RAX_LOGSUMEXP,
-    RAX_VAR,
-    RAX_STD,
-    RAX_MIN,
-    RAX_ARGMAX,
-    RAX_ARGMIN
-} ReduceAxisKind;
-
 /**
- * f32 single-axis (or whole-tensor) reduction over the (outer,count,inner) layout for `kind`.
+ * f32 reduction `kind` over the axis named by the node params, or over the whole tensor.
  * @param in (const float*)
  * @param inp (const Tensor*)
- * @param dim (int)
+ * @param rp (const ReduceParams*)
  * @param out (float*)
- * @param kind (ReduceAxisKind)
+ * @param kind (UOpType)
  * @return (void)
  */
-static void reduce_axis_f32(const float* in, const Tensor* inp, int dim, float* out,
-                            ReduceAxisKind kind) {
-    size_t outer = 1, inner = 1, count;
-    if (dim < 0 || dim >= inp->ndim) {
-        count = inp->numel;
-    } else {
-        for (int i = 0; i < dim; i++)
-            outer *= (size_t)inp->shape[i];
-        for (int i = dim + 1; i < inp->ndim; i++)
-            inner *= (size_t)inp->shape[i];
-        count = (size_t)inp->shape[dim];
-    }
+static void reduce_axis_f32(const float* in, const Tensor* inp, const ReduceParams* rp, float* out,
+                            UOpType kind) {
+    int dim = -1;
+    if (rp && rp->dims && rp->num_dims > 0)
+        dim = rp->dims[0] < 0 ? rp->dims[0] + inp->ndim : rp->dims[0];
+    size_t outer = 1, inner = 1, count = inp->numel;
+    if (dim >= 0 && dim < inp->ndim)
+        cml_lanes_of(inp, dim, &outer, &count, &inner);
     if (count == 0)
         return;
 
@@ -2062,12 +1911,12 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, int dim, float* 
             size_t base = o * count * inner + m;
             double acc;
             switch (kind) {
-            case RAX_PROD:
+            case UOP_PROD:
                 acc = 1.0;
                 for (size_t j = 0; j < count; j++)
                     acc *= in[base + j * inner];
                 break;
-            case RAX_ANY:
+            case UOP_ANY:
                 acc = 0.0;
                 for (size_t j = 0; j < count; j++)
                     if (in[base + j * inner] != 0.0f) {
@@ -2075,7 +1924,7 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, int dim, float* 
                         break;
                     }
                 break;
-            case RAX_ALL:
+            case UOP_ALL:
                 acc = 1.0;
                 for (size_t j = 0; j < count; j++)
                     if (in[base + j * inner] == 0.0f) {
@@ -2083,14 +1932,14 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, int dim, float* 
                         break;
                     }
                 break;
-            case RAX_ARGMAX:
-            case RAX_ARGMIN: {
+            case UOP_ARGMAX:
+            case UOP_ARGMIN: {
                 double best = in[base];
                 size_t bi   = 0;
                 for (size_t j = 1; j < count; j++) {
                     double v = in[base + j * inner];
                     int better =
-                        best == best && (v != v || (kind == RAX_ARGMAX ? v > best : v < best));
+                        best == best && (v != v || (kind == UOP_ARGMAX ? v > best : v < best));
                     if (better) {
                         best = v;
                         bi   = j;
@@ -2099,7 +1948,7 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, int dim, float* 
                 acc = (double)bi;
                 break;
             }
-            case RAX_MIN: {
+            case UOP_MIN_REDUCE: {
                 double mn = in[base];
                 for (size_t j = 1; j < count; j++) {
                     double v = in[base + j * inner];
@@ -2109,7 +1958,7 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, int dim, float* 
                 acc = mn;
                 break;
             }
-            case RAX_LOGSUMEXP: {
+            case UOP_LOGSUMEXP: {
                 double mx = in[base];
                 for (size_t j = 1; j < count; j++)
                     if (in[base + j * inner] > mx)
@@ -2131,7 +1980,7 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, int dim, float* 
                     v += d * d;
                 }
                 v /= (double)count;
-                acc = (kind == RAX_STD) ? sqrt(v) : v;
+                acc = kind == UOP_STD ? sqrt(v) : v;
                 break;
             }
             }
@@ -2140,52 +1989,48 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, int dim, float* 
     }
 }
 
-typedef enum { CAX_SUM, CAX_PROD, CAX_MAX, CAX_MIN, CAX_LOGSUMEXP } CumAxisKind;
-
 /**
- * f32 cumulative scan (cumsum/cumprod) along one axis.
+ * f32 cumulative scan `kind` along the axis named by the node params, the last one by default.
  * @param in (const float*)
  * @param inp (const Tensor*)
- * @param dim (int)
+ * @param cp (const CumsumParams*)
  * @param out (float*)
- * @param kind (CumAxisKind)
+ * @param kind (UOpType)
  * @return (void)
  */
-static void cum_axis_f32(const float* in, const Tensor* inp, int dim, float* out,
-                         CumAxisKind kind) {
+static void cum_axis_f32(const float* in, const Tensor* inp, const CumsumParams* cp, float* out,
+                         UOpType kind) {
+    int dim = cp ? cp->dim : inp->ndim - 1;
     if (dim < 0)
         dim += inp->ndim;
     if (dim < 0 || dim >= inp->ndim)
         dim = inp->ndim - 1;
-    size_t outer = 1, inner = 1, count = (size_t)inp->shape[dim];
-    for (int i = 0; i < dim; i++)
-        outer *= (size_t)inp->shape[i];
-    for (int i = dim + 1; i < inp->ndim; i++)
-        inner *= (size_t)inp->shape[i];
+    size_t outer, count, inner;
+    cml_lanes_of(inp, dim, &outer, &count, &inner);
 
     for (size_t o = 0; o < outer; o++) {
         for (size_t m = 0; m < inner; m++) {
             size_t base = o * count * inner + m;
-            double run  = (kind == CAX_PROD)        ? 1.0
-                          : (kind == CAX_MAX)       ? -INFINITY
-                          : (kind == CAX_MIN)       ? INFINITY
-                          : (kind == CAX_LOGSUMEXP) ? -INFINITY
-                                                    : 0.0;
+            double run  = (kind == UOP_CUMPROD)        ? 1.0
+                          : (kind == UOP_CUMMAX)       ? -INFINITY
+                          : (kind == UOP_CUMMIN)       ? INFINITY
+                          : (kind == UOP_LOGCUMSUMEXP) ? -INFINITY
+                                                       : 0.0;
             for (size_t j = 0; j < count; j++) {
                 size_t idx = base + j * inner;
                 double v   = in[idx];
                 switch (kind) {
-                case CAX_SUM:
+                case UOP_CUMSUM:
                     run += v;
                     break;
-                case CAX_PROD:
+                case UOP_CUMPROD:
                     run *= v;
                     break;
-                case CAX_MAX:
+                case UOP_CUMMAX:
                     if (v != v || v > run)
                         run = v;
                     break;
-                case CAX_MIN:
+                case UOP_CUMMIN:
                     if (v != v || v < run)
                         run = v;
                     break;
@@ -2291,16 +2136,8 @@ static int pad_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t,
     if (nd <= 0 || nd > CML_MAX_NDIM || out_t->ndim != nd)
         return -1;
     size_t in_str[CML_MAX_NDIM], out_str[CML_MAX_NDIM];
-    size_t acc = 1;
-    for (int d = nd - 1; d >= 0; d--) {
-        in_str[d] = acc;
-        acc *= (size_t)inp->shape[d];
-    }
-    acc = 1;
-    for (int d = out_t->ndim - 1; d >= 0; d--) {
-        out_str[d] = acc;
-        acc *= (size_t)out_t->shape[d];
-    }
+    strides_nd(inp->shape, nd, in_str);
+    strides_nd(out_t->shape, nd, out_str);
 
     for (size_t i = 0; i < out_t->numel; i++) {
         size_t rem = i, src = 0;
@@ -2341,11 +2178,7 @@ static int diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* out
         return -1;
 
     size_t in_str[CML_MAX_NDIM];
-    size_t acc = 1;
-    for (int d = nd - 1; d >= 0; d--) {
-        in_str[d] = acc;
-        acc *= (size_t)inp->shape[d];
-    }
+    strides_nd(inp->shape, nd, in_str);
 
     int map[CML_MAX_NDIM], oi = 0;
     for (int d = 0; d < nd; d++)
@@ -2373,14 +2206,31 @@ static int diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* out
     return 0;
 }
 
+#define UNARY_LOOP(expr)                                                                           \
+    for (size_t i = 0; i < out->numel; i++) {                                                      \
+        float x     = in1_data[i % in1_numel];                                                     \
+        out_data[i] = (expr);                                                                      \
+    }
+
 #define UNARY_CASE(uop, expr)                                                                      \
     case uop:                                                                                      \
         if (!in1_data)                                                                             \
             return -1;                                                                             \
-        for (size_t i = 0; i < out->numel; i++) {                                                  \
-            float x     = in1_data[i % in1_numel];                                                 \
-            out_data[i] = (expr);                                                                  \
-        }                                                                                          \
+        UNARY_LOOP(expr)                                                                           \
+        break;
+
+#define BINARY_LOOP(expr)                                                                          \
+    for (size_t i = 0; i < out->numel; i++) {                                                      \
+        float a     = in1_data[BROADCAST_IDX(node->inputs[0], out, i)];                            \
+        float b     = in2_data[BROADCAST_IDX(node->inputs[1], out, i)];                            \
+        out_data[i] = (expr);                                                                      \
+    }
+
+#define BINARY_CASE(uop, expr)                                                                     \
+    case uop:                                                                                      \
+        if (!in1_data || !in2_data)                                                                \
+            return -1;                                                                             \
+        BINARY_LOOP(expr)                                                                          \
         break;
 
 /**
@@ -2437,21 +2287,22 @@ static void direct_conv_task(void* vd, size_t start, size_t end) {
 }
 
 /**
- * Return an f32 view of `t`: its data if already f32, else a malloc'd copy in *tmp (caller frees).
- * @param t (Tensor*)
- * @param tmp (float**)
- * @return (float*)
+ * Return the data of `t` as `dt`: in place if it matches, else a copy in *tmp (caller frees).
+ * @param t (const Tensor*)
+ * @param dt (DType)
+ * @param tmp (void**) - receives the copy, or NULL
+ * @return (void*) - NULL on failure
  */
-static float* fused_f32_in(Tensor* t, float** tmp) {
+static void* operand_as(const Tensor* t, DType dt, void** tmp) {
     *tmp = NULL;
     if (!t || !t->data)
         return NULL;
-    if (t->dtype == DTYPE_FLOAT32)
-        return (float*)t->data;
-    float* b = (float*)cml_malloc(t->numel * sizeof(float));
+    if (t->dtype == dt)
+        return t->data;
+    void* b = cml_malloc(t->numel * cml_dtype_size(dt));
     if (!b)
         return NULL;
-    if (cml_cast_buffer(t->data, t->dtype, b, DTYPE_FLOAT32, t->numel) != 0) {
+    if (cml_cast_buffer(t->data, t->dtype, b, dt, t->numel) != 0) {
         cml_free(b);
         return NULL;
     }
@@ -2460,20 +2311,18 @@ static float* fused_f32_in(Tensor* t, float** tmp) {
 }
 
 /**
- * Return a float32 output buffer; for other dtypes a temporary the caller casts back and frees.
+ * Return a `dt` output buffer; for other dtypes a temporary the caller casts back and frees.
  * @param out (Tensor*)
- * @param tmp (float**) - receives the temporary, or NULL
- * @return (float*)
+ * @param dt (DType)
+ * @param tmp (void**) - receives the temporary, or NULL
+ * @return (void*)
  */
-static float* fused_f32_out(Tensor* out, float** tmp) {
+static void* result_as(Tensor* out, DType dt, void** tmp) {
     *tmp = NULL;
-    if (!out)
-        return NULL;
-    if (out->dtype == DTYPE_FLOAT32)
-        return (float*)out->data;
-    float* b = (float*)cml_malloc(out->numel * sizeof(float));
-    *tmp     = b;
-    return b;
+    if (out->dtype == dt)
+        return out->data;
+    *tmp = cml_malloc(out->numel * cml_dtype_size(dt));
+    return *tmp;
 }
 
 /**
@@ -2593,13 +2442,8 @@ static float* unview_output(Tensor* out, const float* in_data) {
         out->from_buffer_cache = true;
     }
     out->storage_offset = 0;
-    if (out->strides) {
-        size_t s = 1;
-        for (int d = out->ndim - 1; d >= 0; d--) {
-            out->strides[d] = s;
-            s *= (size_t)out->shape[d];
-        }
-    }
+    if (out->strides)
+        strides_nd(out->shape, out->ndim, out->strides);
     out->is_contiguous = true;
     return (float*)out->data;
 }
@@ -2625,8 +2469,7 @@ static int try_rangeify_movement(struct IRNode* node) {
     if (!cml_rangeify_exec_movement(node))
         return 0;
     tensor_storage_drop_if_detached(out);
-    node->is_executed = true;
-    out->is_executed  = true;
+    mark_executed(node);
     return 1;
 }
 
@@ -2832,11 +2675,8 @@ int cpu_execute_node(struct IRNode* node) {
         return -1;
     }
 
-    if (out->numel == 0) {
-        node->is_executed = true;
-        out->is_executed  = true;
-        return 0;
-    }
+    if (out->numel == 0)
+        return mark_executed(node);
 
     if (!out->data) {
         size_t size = out->numel * cml_dtype_size(out->dtype);
@@ -2858,9 +2698,7 @@ int cpu_execute_node(struct IRNode* node) {
             return -1;
         }
         tensor_storage_drop_if_detached(out);
-        node->is_executed = true;
-        out->is_executed  = true;
-        return 0;
+        return mark_executed(node);
     }
 
     float* in1_data  = NULL;
@@ -2896,9 +2734,8 @@ int cpu_execute_node(struct IRNode* node) {
         double ident;
         switch (node->type) {
         case UOP_SUM:
-            ident = 0.0;
-            break;
         case UOP_MATMUL:
+        case UOP_ANY:
             ident = 0.0;
             break;
         case UOP_MEAN:
@@ -2907,11 +2744,6 @@ int cpu_execute_node(struct IRNode* node) {
             ident = NAN;
             break;
         case UOP_PROD:
-            ident = 1.0;
-            break;
-        case UOP_ANY:
-            ident = 0.0;
-            break;
         case UOP_ALL:
             ident = 1.0;
             break;
@@ -2932,11 +2764,9 @@ int cpu_execute_node(struct IRNode* node) {
         for (size_t i = 0; i < out->numel; i++)
             cml_store_f64(out->data, i, out->dtype, ident);
         if (node->type == UOP_MATMUL && node->params && out->dtype == DTYPE_FLOAT32 &&
-            cml_apply_matmul_epilogue(node, out_data, out->numel) != 0)
+            run_fused_f32(node, out_data, out->numel, true) != 0)
             return -1;
-        node->is_executed = true;
-        out->is_executed  = true;
-        return 0;
+        return mark_executed(node);
     }
 not_empty_reduction:;
 
@@ -2957,118 +2787,54 @@ not_empty_reduction:;
         } else {
             cdt = is_half_dtype(odt) ? DTYPE_FLOAT32 : odt;
         }
-        size_t cesz   = cml_dtype_size(cdt);
-        const void* a = node->inputs[0]->data;
-        const void* b = node->inputs[1]->data;
-        void *tmpa = NULL, *tmpb = NULL;
-        int ok = 1;
-        if (node->inputs[0]->dtype != cdt) {
-            tmpa = cml_malloc(in1_numel * cesz);
-            if (!tmpa || cml_cast_buffer(node->inputs[0]->data, node->inputs[0]->dtype, tmpa, cdt,
-                                         in1_numel) != 0)
-                ok = 0;
-            a = tmpa;
-        }
-        if (ok && node->inputs[1]->dtype != cdt) {
-            tmpb = cml_malloc(in2_numel * cesz);
-            if (!tmpb || cml_cast_buffer(node->inputs[1]->data, node->inputs[1]->dtype, tmpb, cdt,
-                                         in2_numel) != 0)
-                ok = 0;
-            b = tmpb;
-        }
-        int need_conv = (cdt != odt);
-        void* obuf    = out->data;
-        if (ok && need_conv) {
-            obuf = cml_malloc(out->numel * cesz);
-            if (!obuf)
-                ok = 0;
-        }
+        void *tmpa, *tmpb, *tmpo;
+        const void* a = operand_as(node->inputs[0], cdt, &tmpa);
+        const void* b = operand_as(node->inputs[1], cdt, &tmpb);
+        void* obuf    = result_as(out, cdt, &tmpo);
+        bool ok       = a && b && obuf;
         size_t* bmap1 = ok ? build_bcast_map(node->inputs[0], out) : NULL;
         size_t* bmap2 = ok ? build_bcast_map(node->inputs[1], out) : NULL;
         if (ok && ((node->inputs[0]->numel != out->numel && !bmap1) ||
                    (node->inputs[1]->numel != out->numel && !bmap2)))
-            ok = 0;
+            ok = false;
         int rc = ok ? cpu_binary_generic(node->type, a, in1_numel, b, in2_numel, obuf, out->numel,
                                          cdt, bmap1, bmap2)
                     : -1;
         cml_free(bmap1);
         cml_free(bmap2);
-        if (rc == 0 && need_conv)
+        if (rc == 0 && tmpo)
             rc = cml_cast_buffer(obuf, cdt, out->data, odt, out->numel);
         cml_free(tmpa);
         cml_free(tmpb);
-        if (need_conv && obuf != out->data)
-            cml_free(obuf);
-        if (rc == 0) {
-            node->is_executed = true;
-            out->is_executed  = true;
-            return 0;
-        }
+        cml_free(tmpo);
+        if (rc == 0)
+            return mark_executed(node);
     }
-    if (out->dtype != DTYPE_FLOAT32 && is_elementwise_unary(node->type) && node->num_inputs >= 1 &&
-        node->inputs && node->inputs[0] && node->inputs[0]->data &&
+    if (out->dtype != DTYPE_FLOAT32 &&
+        (is_elementwise_unary(node->type) || is_reduction_op(node->type)) &&
+        node->num_inputs >= 1 && node->inputs && node->inputs[0] && node->inputs[0]->data &&
         node->inputs[0]->dtype == out->dtype) {
-        DType odt      = out->dtype;
-        DType cdt      = is_half_dtype(odt) ? DTYPE_FLOAT32 : odt;
-        const void* in = node->inputs[0]->data;
-        void *tmpin = NULL, *obuf = out->data;
-        int ok = 1;
-        if (node->inputs[0]->dtype != cdt) {
-            tmpin = cml_malloc(in1_numel * cml_dtype_size(cdt));
-            if (!tmpin || cml_cast_buffer(node->inputs[0]->data, node->inputs[0]->dtype, tmpin, cdt,
-                                          in1_numel) != 0)
-                ok = 0;
-            in = tmpin;
-        }
-        if (ok && is_half_dtype(odt)) {
-            obuf = cml_malloc(out->numel * sizeof(float));
-            if (!obuf)
-                ok = 0;
-        }
-        int rc = ok ? cpu_unary_generic(node->type, in, in1_numel, obuf, out->numel, cdt) : -1;
-        if (rc == 0 && is_half_dtype(odt))
-            rc = cml_cast_buffer(obuf, DTYPE_FLOAT32, out->data, odt, out->numel);
+        DType cdt = is_half_dtype(out->dtype) ? DTYPE_FLOAT32 : out->dtype;
+        void *tmpin, *tmpo;
+        const void* in = operand_as(node->inputs[0], cdt, &tmpin);
+        void* obuf     = result_as(out, cdt, &tmpo);
+        int rc         = -1;
+        if (in && obuf)
+            rc = is_reduction_op(node->type)
+                     ? cpu_reduce_generic(node, in, obuf, cdt)
+                     : cpu_unary_generic(node->type, in, in1_numel, obuf, out->numel, cdt);
+        if (rc == 0 && tmpo)
+            rc = cml_cast_buffer(obuf, cdt, out->data, out->dtype, out->numel);
         cml_free(tmpin);
-        if (is_half_dtype(odt) && obuf != out->data)
-            cml_free(obuf);
-        if (rc == 0) {
-            node->is_executed = true;
-            out->is_executed  = true;
-            return 0;
-        }
-    }
-    if (out->dtype != DTYPE_FLOAT32 && is_reduction_op(node->type) && node->num_inputs >= 1 &&
-        node->inputs && node->inputs[0] && node->inputs[0]->data &&
-        node->inputs[0]->dtype == out->dtype) {
-        DType odt = out->dtype;
-        int rc;
-        if (is_half_dtype(odt)) {
-            float* fin  = cml_malloc(in1_numel * sizeof(float));
-            float* fout = cml_malloc(out->numel * sizeof(float));
-            rc          = (fin && fout &&
-                  cml_cast_buffer(node->inputs[0]->data, odt, fin, DTYPE_FLOAT32, in1_numel) == 0)
-                              ? cpu_reduce_generic(node, fin, fout, DTYPE_FLOAT32)
-                              : -1;
-            if (rc == 0)
-                rc = cml_cast_buffer(fout, DTYPE_FLOAT32, out->data, odt, out->numel);
-            cml_free(fin);
-            cml_free(fout);
-        } else {
-            rc = cpu_reduce_generic(node, node->inputs[0]->data, out->data, odt);
-        }
-        if (rc == 0) {
-            node->is_executed = true;
-            out->is_executed  = true;
-            return 0;
-        }
+        cml_free(tmpo);
+        if (rc == 0)
+            return mark_executed(node);
     }
 
     if (cml_exec_needs_typed(node, out)) {
         if (cml_exec_typed(node, out) == 0) {
             tensor_storage_drop_if_detached(out);
-            node->is_executed = true;
-            out->is_executed  = true;
-            return 0;
+            return mark_executed(node);
         }
         LOG_ERROR("no typed kernel for %s (out dtype %d)", uop_type_to_string(node->type),
                   (int)out->dtype);
@@ -3076,6 +2842,463 @@ not_empty_reduction:;
     }
 
     return exec_default(node, out, out_data, in1_data, in2_data, in1_numel, in2_numel);
+}
+
+/**
+ * Evaluate a recurrent cell, normalisation, softmax or attention node on f32 operands.
+ * @param node (struct IRNode*)
+ * @param in (const float* const*) - one entry per input, NULL for an absent optional one
+ * @param out_f (float*)
+ * @return (void)
+ */
+static void composite_f32(struct IRNode* node, const float* const* in, float* out_f) {
+    const Tensor* out = node->output;
+    switch (node->type) {
+    case UOP_GRU_CELL: {
+        const float *ih = in[0], *hh = in[1], *hd = in[2];
+        int B = node->inputs[0]->shape[0];
+        int H = (int)out->shape[1];
+        for (int b = 0; b < B; b++) {
+            const float* ihb = ih + (size_t)b * 3 * H;
+            const float* hhb = hh + (size_t)b * 3 * H;
+            const float* hdb = hd + (size_t)b * H;
+            float* ob        = out_f + (size_t)b * H;
+            for (int j = 0; j < H; j++) {
+                float r = 1.0f / (1.0f + expf(-(ihb[j] + hhb[j])));
+                float z = 1.0f / (1.0f + expf(-(ihb[H + j] + hhb[H + j])));
+                float n = tanhf(ihb[2 * H + j] + r * hhb[2 * H + j]);
+                ob[j]   = n + z * (hdb[j] - n);
+            }
+        }
+        break;
+    }
+
+    case UOP_GRU_CELL_BWD: {
+        const float *g = in[0], *ih = in[1], *hh = in[2], *hd = in[3];
+        int B = node->inputs[0]->shape[0];
+        int H = node->inputs[0]->shape[1];
+        for (int b = 0; b < B; b++) {
+            const float* gb  = g + (size_t)b * H;
+            const float* ihb = ih + (size_t)b * 3 * H;
+            const float* hhb = hh + (size_t)b * 3 * H;
+            const float* hdb = hd + (size_t)b * H;
+            float* ob        = out_f + (size_t)b * 7 * H;
+            for (int j = 0; j < H; j++) {
+                float r       = 1.0f / (1.0f + expf(-(ihb[j] + hhb[j])));
+                float z       = 1.0f / (1.0f + expf(-(ihb[H + j] + hhb[H + j])));
+                float n       = tanhf(ihb[2 * H + j] + r * hhb[2 * H + j]);
+                float gj      = gb[j];
+                float dn      = gj * (1.0f - z);
+                float dz      = gj * (hdb[j] - n);
+                float dhidden = gj * z;
+                float d_an    = dn * (1.0f - n * n);
+                float dr      = d_an * hhb[2 * H + j];
+                float d_az    = dz * z * (1.0f - z);
+                float d_ar    = dr * r * (1.0f - r);
+                ob[j]         = d_ar;
+                ob[H + j]     = d_az;
+                ob[2 * H + j] = d_an;
+                ob[3 * H + j] = d_ar;
+                ob[4 * H + j] = d_az;
+                ob[5 * H + j] = d_an * r;
+                ob[6 * H + j] = dhidden;
+            }
+        }
+        break;
+    }
+
+    case UOP_LSTM_CELL: {
+        const float *ga = in[0], *cp = in[1];
+        int B = node->inputs[1]->shape[0];
+        int H = node->inputs[1]->shape[1];
+        for (int b = 0; b < B; b++) {
+            const float* gb = ga + (size_t)b * 4 * H;
+            const float* cb = cp + (size_t)b * H;
+            float* ob       = out_f + (size_t)b * 2 * H;
+            for (int j = 0; j < H; j++) {
+                float ig  = 1.0f / (1.0f + expf(-gb[j]));
+                float fg  = 1.0f / (1.0f + expf(-gb[H + j]));
+                float gg  = tanhf(gb[2 * H + j]);
+                float og  = 1.0f / (1.0f + expf(-gb[3 * H + j]));
+                float cn  = fg * cb[j] + ig * gg;
+                ob[j]     = og * tanhf(cn);
+                ob[H + j] = cn;
+            }
+        }
+        break;
+    }
+
+    case UOP_LSTM_CELL_BWD: {
+        const float *gp = in[0], *ga = in[1], *cp = in[2];
+        int B = node->inputs[2]->shape[0];
+        int H = node->inputs[2]->shape[1];
+        for (int b = 0; b < B; b++) {
+            const float* gpb = gp + (size_t)b * 2 * H;
+            const float* gb  = ga + (size_t)b * 4 * H;
+            const float* cb  = cp + (size_t)b * H;
+            float* ob        = out_f + (size_t)b * 5 * H;
+            for (int j = 0; j < H; j++) {
+                float ig      = 1.0f / (1.0f + expf(-gb[j]));
+                float fg      = 1.0f / (1.0f + expf(-gb[H + j]));
+                float gg      = tanhf(gb[2 * H + j]);
+                float og      = 1.0f / (1.0f + expf(-gb[3 * H + j]));
+                float cn      = fg * cb[j] + ig * gg;
+                float tc      = tanhf(cn);
+                float gh      = gpb[j];
+                float gc      = gpb[H + j];
+                float do_     = gh * tc;
+                float dtc     = gh * og;
+                float dcnew   = gc + dtc * (1.0f - tc * tc);
+                float df      = dcnew * cb[j];
+                float di      = dcnew * gg;
+                float dg      = dcnew * ig;
+                ob[j]         = di * ig * (1.0f - ig);
+                ob[H + j]     = df * fg * (1.0f - fg);
+                ob[2 * H + j] = dg * (1.0f - gg * gg);
+                ob[3 * H + j] = do_ * og * (1.0f - og);
+                ob[4 * H + j] = dcnew * fg;
+            }
+        }
+        break;
+    }
+
+    case UOP_RNN_CELL: {
+        const float *ih = in[0], *hh = in[1];
+        for (size_t i = 0; i < out->numel; i++)
+            out_f[i] = tanhf(ih[i] + hh[i]);
+        break;
+    }
+
+    case UOP_RNN_CELL_BWD: {
+        const float *g = in[0], *h = in[1];
+        for (size_t i = 0; i < out->numel; i++)
+            out_f[i] = g[i] * (1.0f - h[i] * h[i]);
+        break;
+    }
+
+    case UOP_LAYERNORM: {
+        const LayerNormUOpParams* p = (const LayerNormUOpParams*)node->params;
+        const float *x = in[0], *gm = in[1], *bt = in[2];
+        int D       = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
+        size_t rows = node->inputs[0]->numel / (size_t)D;
+        for (size_t r = 0; r < rows; r++) {
+            const float* xr = x + r * D;
+            float* yr       = out_f + r * D;
+            float mean      = 0.0f;
+            for (int j = 0; j < D; j++)
+                mean += xr[j];
+            mean /= (float)D;
+            float var = 0.0f;
+            for (int j = 0; j < D; j++) {
+                float d = xr[j] - mean;
+                var += d * d;
+            }
+            var /= (float)D;
+            float inv = 1.0f / sqrtf(var + p->eps);
+            for (int j = 0; j < D; j++) {
+                float xh = (xr[j] - mean) * inv;
+                yr[j]    = gm ? xh * gm[j] + (bt ? bt[j] : 0.0f) : xh;
+            }
+        }
+        break;
+    }
+
+    case UOP_LAYERNORM_BWD: {
+        const LayerNormUOpParams* p = (const LayerNormUOpParams*)node->params;
+        const float *g = in[0], *x = in[1], *gm = in[2];
+        int D         = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
+        size_t rows   = node->inputs[1]->numel / (size_t)D;
+        float* dx     = out_f;
+        float* dgamma = out_f + rows * (size_t)D;
+        float* dbeta  = dgamma + D;
+        for (int j = 0; j < D; j++) {
+            dgamma[j] = 0.0f;
+            dbeta[j]  = 0.0f;
+        }
+        for (size_t r = 0; r < rows; r++) {
+            const float* xr = x + r * D;
+            const float* gr = g + r * D;
+            float* dxr      = dx + r * D;
+            float mean      = 0.0f;
+            for (int j = 0; j < D; j++)
+                mean += xr[j];
+            mean /= (float)D;
+            float var = 0.0f;
+            for (int j = 0; j < D; j++) {
+                float d = xr[j] - mean;
+                var += d * d;
+            }
+            var /= (float)D;
+            float inv = 1.0f / sqrtf(var + p->eps);
+            float s1 = 0.0f, s2 = 0.0f;
+            for (int j = 0; j < D; j++) {
+                float xh    = (xr[j] - mean) * inv;
+                float dxhat = gm ? gr[j] * gm[j] : gr[j];
+                s1 += dxhat;
+                s2 += dxhat * xh;
+                dgamma[j] += gr[j] * xh;
+                dbeta[j] += gr[j];
+            }
+            float m1 = s1 / (float)D, m2 = s2 / (float)D;
+            for (int j = 0; j < D; j++) {
+                float xh    = (xr[j] - mean) * inv;
+                float dxhat = gm ? gr[j] * gm[j] : gr[j];
+                dxr[j]      = inv * (dxhat - m1 - xh * m2);
+            }
+        }
+        break;
+    }
+
+    case UOP_RMSNORM: {
+        const LayerNormUOpParams* p = (const LayerNormUOpParams*)node->params;
+        const float *x = in[0], *w = in[1];
+        int D       = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
+        size_t rows = node->inputs[0]->numel / (size_t)D;
+        for (size_t r = 0; r < rows; r++) {
+            const float* xr = x + r * D;
+            float* yr       = out_f + r * D;
+            float ms        = 0.0f;
+            for (int j = 0; j < D; j++)
+                ms += xr[j] * xr[j];
+            ms /= (float)D;
+            float inv = 1.0f / sqrtf(ms + p->eps);
+            for (int j = 0; j < D; j++)
+                yr[j] = xr[j] * inv * w[j];
+        }
+        break;
+    }
+
+    case UOP_RMSNORM_BWD: {
+        const LayerNormUOpParams* p = (const LayerNormUOpParams*)node->params;
+        const float *g = in[0], *x = in[1], *w = in[2];
+        int D          = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
+        size_t rows    = node->inputs[1]->numel / (size_t)D;
+        float* dx      = out_f;
+        float* dweight = out_f + rows * (size_t)D;
+        for (int j = 0; j < D; j++)
+            dweight[j] = 0.0f;
+        for (size_t r = 0; r < rows; r++) {
+            const float* xr = x + r * D;
+            const float* gr = g + r * D;
+            float* dxr      = dx + r * D;
+            float ms        = 0.0f;
+            for (int j = 0; j < D; j++)
+                ms += xr[j] * xr[j];
+            ms /= (float)D;
+            float inv = 1.0f / sqrtf(ms + p->eps);
+            float m2  = 0.0f;
+            for (int j = 0; j < D; j++) {
+                float xh = xr[j] * inv;
+                dweight[j] += gr[j] * xh;
+                m2 += gr[j] * w[j] * xh;
+            }
+            m2 /= (float)D;
+            for (int j = 0; j < D; j++) {
+                float xh = xr[j] * inv;
+                dxr[j]   = inv * (gr[j] * w[j] - xh * m2);
+            }
+        }
+        break;
+    }
+
+    case UOP_SOFTMAX: {
+        const float* x = in[0];
+        int D          = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
+        size_t rows    = node->inputs[0]->numel / (size_t)D;
+        for (size_t r = 0; r < rows; r++) {
+            const float* xr = x + r * D;
+            float* yr       = out_f + r * D;
+            float m         = xr[0];
+            for (int j = 1; j < D; j++)
+                if (xr[j] > m)
+                    m = xr[j];
+            float s = 0.0f;
+            for (int j = 0; j < D; j++) {
+                float e = expf(xr[j] - m);
+                yr[j]   = e;
+                s += e;
+            }
+            float inv = (s > 0.0f) ? 1.0f / s : 0.0f;
+            for (int j = 0; j < D; j++)
+                yr[j] *= inv;
+        }
+        break;
+    }
+
+    case UOP_SOFTMAX_BWD: {
+        const float *g = in[0], *y = in[1];
+        int D       = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
+        size_t rows = node->inputs[1]->numel / (size_t)D;
+        for (size_t r = 0; r < rows; r++) {
+            const float* gr = g + r * D;
+            const float* yr = y + r * D;
+            float* dxr      = out_f + r * D;
+            float dot       = 0.0f;
+            for (int j = 0; j < D; j++)
+                dot += gr[j] * yr[j];
+            for (int j = 0; j < D; j++)
+                dxr[j] = yr[j] * (gr[j] - dot);
+        }
+        break;
+    }
+
+    case UOP_LOG_SOFTMAX: {
+        const float* x = in[0];
+        int D          = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
+        size_t rows    = node->inputs[0]->numel / (size_t)D;
+        for (size_t r = 0; r < rows; r++) {
+            const float* xr = x + r * D;
+            float* yr       = out_f + r * D;
+            float m         = xr[0];
+            for (int j = 1; j < D; j++)
+                if (xr[j] > m)
+                    m = xr[j];
+            float s = 0.0f;
+            for (int j = 0; j < D; j++)
+                s += expf(xr[j] - m);
+            float logs = logf(s);
+            for (int j = 0; j < D; j++)
+                yr[j] = (xr[j] - m) - logs;
+        }
+        break;
+    }
+
+    case UOP_LOG_SOFTMAX_BWD: {
+        const float *g = in[0], *y = in[1];
+        int D       = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
+        size_t rows = node->inputs[1]->numel / (size_t)D;
+        for (size_t r = 0; r < rows; r++) {
+            const float* gr = g + r * D;
+            const float* yr = y + r * D;
+            float* dxr      = out_f + r * D;
+            float sum       = 0.0f;
+            for (int j = 0; j < D; j++)
+                sum += gr[j];
+            for (int j = 0; j < D; j++)
+                dxr[j] = gr[j] - expf(yr[j]) * sum;
+        }
+        break;
+    }
+
+    case UOP_SDPA: {
+        const SDPAUOpParams* p = (const SDPAUOpParams*)node->params;
+        const float *q = in[0], *k = in[1], *v = in[2];
+        int bias_at       = p->has_mask ? 4 : 3;
+        const float* mask = p->has_mask ? in[3] : NULL;
+        const float* bias = p->has_bias ? in[bias_at] : NULL;
+        int B             = node->inputs[0]->shape[0];
+        int H             = node->inputs[0]->shape[1];
+        int Sq            = node->inputs[0]->shape[2];
+        int Dq            = node->inputs[0]->shape[3];
+        int Sk            = node->inputs[1]->shape[2];
+        int Dv            = node->inputs[2]->shape[3];
+        float scale       = p->scale;
+        for (int b = 0; b < B; b++) {
+            for (int h = 0; h < H; h++) {
+                const float* qbh = q + (((size_t)b * H + h) * Sq) * Dq;
+                const float* kbh = k + (((size_t)b * H + h) * Sk) * Dq;
+                const float* vbh = v + (((size_t)b * H + h) * Sk) * Dv;
+                float* obh       = out_f + (((size_t)b * H + h) * Sq) * Dv;
+                for (int sq = 0; sq < Sq; sq++) {
+                    const float* qr = qbh + (size_t)sq * Dq;
+                    float* orow     = obh + (size_t)sq * Dv;
+                    float m = -1e30f, l = 0.0f;
+                    for (int d = 0; d < Dv; d++)
+                        orow[d] = 0.0f;
+                    for (int sk = 0; sk < Sk; sk++) {
+                        const float* kr = kbh + (size_t)sk * Dq;
+                        float dot       = 0.0f;
+                        for (int d = 0; d < Dq; d++)
+                            dot += qr[d] * kr[d];
+                        float s = dot * scale;
+                        if (bias)
+                            s += bias[sdpa_bcast_index(node->inputs[bias_at], b, h, sq, sk)];
+                        if (mask && mask[sdpa_bcast_index(node->inputs[3], b, h, sq, sk)] != 0.0f)
+                            s = -1e9f;
+                        float mnew      = (s > m) ? s : m;
+                        float resc      = expf(m - mnew);
+                        float pe        = expf(s - mnew);
+                        l               = l * resc + pe;
+                        const float* vr = vbh + (size_t)sk * Dv;
+                        for (int d = 0; d < Dv; d++)
+                            orow[d] = orow[d] * resc + pe * vr[d];
+                        m = mnew;
+                    }
+                    float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+                    for (int d = 0; d < Dv; d++)
+                        orow[d] *= inv;
+                }
+            }
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+}
+
+/**
+ * Run a composite f32 kernel, converting operands from and the result back to other dtypes.
+ * @param node (struct IRNode*)
+ * @param out (Tensor*)
+ * @return (int)
+ */
+static int exec_composite_f32(struct IRNode* node, Tensor* out) {
+    bool optional = false;
+    int required;
+    switch (node->type) {
+    case UOP_SOFTMAX:
+    case UOP_LOG_SOFTMAX:
+        required = 1;
+        break;
+    case UOP_GRU_CELL:
+    case UOP_LSTM_CELL_BWD:
+    case UOP_RMSNORM_BWD:
+        required = 3;
+        break;
+    case UOP_GRU_CELL_BWD:
+        required = 4;
+        break;
+    case UOP_LAYERNORM:
+    case UOP_LAYERNORM_BWD:
+        optional = node->num_inputs >= 3;
+        required = node->type == UOP_LAYERNORM ? 1 : 2;
+        break;
+    case UOP_SDPA: {
+        const SDPAUOpParams* p = (const SDPAUOpParams*)node->params;
+        required               = p ? 3 + (p->has_mask ? 1 : 0) + (p->has_bias ? 1 : 0) : 0;
+        break;
+    }
+    default:
+        required = 2;
+        break;
+    }
+    bool needs_params = node->type == UOP_SDPA || node->type == UOP_LAYERNORM ||
+                        node->type == UOP_LAYERNORM_BWD || node->type == UOP_RMSNORM ||
+                        node->type == UOP_RMSNORM_BWD;
+    if (node->num_inputs < required || (needs_params && !node->params))
+        return -1;
+
+    const float* in[5] = {NULL};
+    void *tmp[5]       = {NULL}, *otmp;
+    float* out_f       = result_as(out, DTYPE_FLOAT32, &otmp);
+    bool ok            = out_f != NULL;
+    int n              = optional ? 3 : required;
+    for (int i = 0; i < n; i++) {
+        in[i] = operand_as(node->inputs[i], DTYPE_FLOAT32, &tmp[i]);
+        if (!in[i] && (i < required || node->inputs[i]))
+            ok = false;
+    }
+    if (ok) {
+        composite_f32(node, in, out_f);
+        if (otmp)
+            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
+    }
+    for (int i = 0; i < n; i++)
+        cml_free(tmp[i]);
+    cml_free(otmp);
+    return ok ? 0 : -1;
 }
 
 /**
@@ -3121,10 +3344,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         if (in1_numel == out->numel && in2_numel == out->numel) {
             simd_pow_f32(in1_data, in2_data, out_data, out->numel);
         } else {
-            for (size_t i = 0; i < out->numel; i++) {
-                out_data[i] = powf(in1_data[BROADCAST_IDX(node->inputs[0], out, i)],
-                                   in2_data[BROADCAST_IDX(node->inputs[1], out, i)]);
-            }
+            BINARY_LOOP(powf(a, b))
         }
         break;
 
@@ -3175,47 +3395,35 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         int N = b->shape[b->ndim - 1];
         if (b->shape[b->ndim - 2] != K)
             return -1;
-        {
-            size_t mn_chk = (size_t)M * (size_t)N;
-            size_t nb_chk = mn_chk ? out->numel / mn_chk : 1;
-            size_t as_chk = (size_t)M * (size_t)K, bs_chk = (size_t)K * (size_t)N;
-            if ((a->numel != as_chk && a->numel != nb_chk * as_chk) ||
-                (b->numel != bs_chk && b->numel != nb_chk * bs_chk))
-                return -1;
-        }
+        size_t mn      = (size_t)M * (size_t)N;
+        size_t a_slice = (size_t)M * (size_t)K, b_slice = (size_t)K * (size_t)N;
+        size_t nb = mn ? out->numel / mn : 1;
+        if ((a->numel != a_slice && a->numel != nb * a_slice) ||
+            (b->numel != b_slice && b->numel != nb * b_slice))
+            return -1;
+        int batch       = (int)nb < 1 ? 1 : (int)nb;
+        size_t a_stride = a->numel == a_slice ? 0 : a_slice;
+        size_t b_stride = b->numel == b_slice ? 0 : b_slice;
 
         if (b->quant_type == CML_QUANT_NONE &&
             (out->dtype != DTYPE_FLOAT32 || a->dtype != DTYPE_FLOAT32 ||
              b->dtype != DTYPE_FLOAT32)) {
             if (a->dtype != out->dtype || b->dtype != out->dtype)
                 return -1;
-            size_t mn = (size_t)M * (size_t)N;
-            int batch = (mn > 0) ? (int)(out->numel / mn) : 1;
-            if (batch < 1)
-                batch = 1;
-            size_t a_stride = (a->numel == (size_t)M * (size_t)K) ? 0 : (size_t)M * (size_t)K;
-            size_t b_stride = (b->numel == (size_t)K * (size_t)N) ? 0 : (size_t)K * (size_t)N;
-
             CMLBlasContext* dctx = get_blas_context();
             if (out->dtype == DTYPE_FLOAT64 && batch == 1 && !a_stride && !b_stride && dctx &&
                 dctx->initialized &&
                 cml_blas_dgemm(dctx, (const double*)a->data, (const double*)b->data,
-                               (double*)out->data, M, N, K, 1.0, 0.0) == 0) {
-                node->is_executed = true;
-                out->is_executed  = true;
-                return 0;
-            }
+                               (double*)out->data, M, N, K, 1.0, 0.0) == 0)
+                return mark_executed(node);
 
             if (cpu_matmul_generic(a->data, b->data, out->data, batch, a_stride, b_stride, M, K, N,
-                                   out->dtype) == 0) {
-                node->is_executed = true;
-                out->is_executed  = true;
-                return 0;
-            }
+                                   out->dtype) == 0)
+                return mark_executed(node);
             return -1;
         }
 
-        int QM = b->numel == (size_t)K * (size_t)N ? (int)(a->numel / (size_t)K) : -1;
+        int QM = b->numel == b_slice ? (int)(a->numel / (size_t)K) : -1;
         if (b->quant_type != CML_QUANT_NONE && QM < 0) {
             LOG_ERROR("quantized matmul: weights must be a single [K, N] matrix");
             return -1;
@@ -3235,9 +3443,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                                         b->quant_zero_point, out_data, QM, K, N) == 0)
                 break;
         } else if (b->quant_type == CML_QUANT_NF4 && b->quant_data && b->quant_block_size > 0) {
-            size_t wn = (size_t)K * (size_t)N;
             int num_scales =
-                (int)((wn + (size_t)b->quant_block_size - 1) / (size_t)b->quant_block_size);
+                (int)((b_slice + (size_t)b->quant_block_size - 1) / (size_t)b->quant_block_size);
             const uint8_t* blob = (const uint8_t*)b->quant_data;
             if (cml_qmatmul_nf4(in1_data, blob + (size_t)num_scales * sizeof(float),
                                 (const float*)blob, num_scales, b->quant_block_size, out_data, QM,
@@ -3245,54 +3452,44 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                 break;
         }
 
-        {
-            size_t mn = (size_t)M * (size_t)N;
-            int batch = (mn > 0) ? (int)(out->numel / mn) : 1;
-            if (batch < 1)
-                batch = 1;
-            size_t a_slice = (size_t)M * (size_t)K;
-            size_t b_slice = (size_t)K * (size_t)N;
-            bool a_bcast   = (a->numel == a_slice);
-            bool b_bcast   = (b->numel == b_slice);
 #ifdef CML_TRACE_MM
-            fprintf(stderr,
-                    "TRACE-MM cpu node=%p M=%d N=%d K=%d batch=%d "
-                    "out=%p a=%p b=%p\n",
-                    (void*)node, M, N, K, batch, (void*)out_data, (void*)in1_data, (void*)in2_data);
+        fprintf(stderr,
+                "TRACE-MM cpu node=%p M=%d N=%d K=%d batch=%d "
+                "out=%p a=%p b=%p\n",
+                (void*)node, M, N, K, batch, (void*)out_data, (void*)in1_data, (void*)in2_data);
 #endif
 
-            CMLBlasContext* blas = get_blas_context();
-            bool use_blas        = blas && blas->initialized;
+        CMLBlasContext* blas = get_blas_context();
+        bool use_blas        = blas && blas->initialized;
 
-            if (cml_flag_enabled(CML_FLAG_TILED_MATMUL)) {
-                for (int bi = 0; bi < batch; bi++)
-                    cml_lds_tiled_matmul_ref(in1_data + (size_t)bi * (a_bcast ? 0 : a_slice),
-                                             in2_data + (size_t)bi * (b_bcast ? 0 : b_slice),
-                                             out_data + (size_t)bi * mn, M, N, K, CML_LDS_TILE);
-                break;
-            }
-
-            if (use_blas && batch == 1 && !a_bcast && !b_bcast) {
-                if (cml_blas_sgemm(blas, in1_data, in2_data, out_data, M, N, K, 1.0f, 0.0f) != 0)
-                    LOG_WARNING("BLAS sgemm failed, falling back to naive matmul");
-                else
-                    break;
-            }
-
-            for (int bi = 0; bi < batch; bi++) {
-                const float* ap = in1_data + (size_t)bi * (a_bcast ? 0 : a_slice);
-                const float* bp = in2_data + (size_t)bi * (b_bcast ? 0 : b_slice);
-                float* op_      = out_data + (size_t)bi * mn;
-
-                if (use_blas && cml_blas_sgemm(blas, ap, bp, op_, M, N, K, 1.0f, 0.0f) == 0)
-                    continue;
-
-                if (cml_amx_matmul_f32(ap, bp, op_, M, N, K, K, N, N) == 0)
-                    continue;
-                cml_lds_tiled_matmul_ref(ap, bp, op_, M, N, K, CML_LDS_TILE);
-            }
+        if (cml_flag_enabled(CML_FLAG_TILED_MATMUL)) {
+            for (int bi = 0; bi < batch; bi++)
+                cml_lds_tiled_matmul_ref(in1_data + (size_t)bi * a_stride,
+                                         in2_data + (size_t)bi * b_stride,
+                                         out_data + (size_t)bi * mn, M, N, K, CML_LDS_TILE);
             break;
         }
+
+        if (use_blas && batch == 1 && a_stride && b_stride) {
+            if (cml_blas_sgemm(blas, in1_data, in2_data, out_data, M, N, K, 1.0f, 0.0f) != 0)
+                LOG_WARNING("BLAS sgemm failed, falling back to naive matmul");
+            else
+                break;
+        }
+
+        for (int bi = 0; bi < batch; bi++) {
+            const float* ap = in1_data + (size_t)bi * a_stride;
+            const float* bp = in2_data + (size_t)bi * b_stride;
+            float* op_      = out_data + (size_t)bi * mn;
+
+            if (use_blas && cml_blas_sgemm(blas, ap, bp, op_, M, N, K, 1.0f, 0.0f) == 0)
+                continue;
+
+            if (cml_amx_matmul_f32(ap, bp, op_, M, N, K, K, N, N) == 0)
+                continue;
+            cml_lds_tiled_matmul_ref(ap, bp, op_, M, N, K, CML_LDS_TILE);
+        }
+        break;
     }
 
     case UOP_CMPLT:
@@ -3301,11 +3498,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         if (in1_numel == in2_numel && in1_numel == out->numel) {
             simd_cmplt_f32(in1_data, in2_data, out_data, out->numel);
         } else {
-            for (size_t i = 0; i < out->numel; i++) {
-                size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-                size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-                out_data[i] = (in1_data[i1] < in2_data[i2]) ? 1.0f : 0.0f;
-            }
+            BINARY_LOOP((a < b) ? 1.0f : 0.0f)
         }
         break;
 
@@ -3315,38 +3508,26 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         if (in1_numel == in2_numel && in1_numel == out->numel) {
             simd_max_f32_parallel(in1_data, in2_data, out_data, out->numel);
         } else {
-            for (size_t i = 0; i < out->numel; i++) {
-                size_t i1 = BROADCAST_IDX(node->inputs[0], out, i);
-                size_t i2 = BROADCAST_IDX(node->inputs[1], out, i);
-                float a = in1_data[i1], b = in2_data[i2];
-                out_data[i] = ((a != a) || (b != b)) ? (a + b) : (a > b ? a : b);
-            }
+            BINARY_LOOP(((a != a) || (b != b)) ? (a + b) : (a > b ? a : b))
         }
         break;
 
     case UOP_WHERE: {
         if (node->num_inputs < 3)
             return -1;
-        float* cond_data = (float*)node->inputs[0]->data;
-        float* a_data    = (float*)node->inputs[1]->data;
-        float* b_data    = (float*)node->inputs[2]->data;
-        if (!cond_data || !a_data || !b_data)
+        float* a_data = (float*)node->inputs[1]->data;
+        float* b_data = (float*)node->inputs[2]->data;
+        if (!node->inputs[0]->data || !a_data || !b_data)
             return -1;
 
         size_t cond_numel = node->inputs[0]->numel;
         size_t a_numel    = node->inputs[1]->numel;
         size_t b_numel    = node->inputs[2]->numel;
 
-        float* cond_f32 = NULL;
-        if (node->inputs[0]->dtype != DTYPE_FLOAT32) {
-            cond_f32 = (float*)cml_malloc(cond_numel * sizeof(float));
-            if (!cond_f32 || cml_cast_buffer(node->inputs[0]->data, node->inputs[0]->dtype,
-                                             cond_f32, DTYPE_FLOAT32, cond_numel) != 0) {
-                cml_free(cond_f32);
-                return -1;
-            }
-            cond_data = cond_f32;
-        }
+        void* cond_f32;
+        const float* cond_data = operand_as(node->inputs[0], DTYPE_FLOAT32, &cond_f32);
+        if (!cond_data)
+            return -1;
 
         if (!cond_f32 && cond_numel == a_numel && a_numel == b_numel && a_numel == out->numel) {
             simd_where_f32(cond_data, a_data, b_data, out_data, out->numel);
@@ -3384,11 +3565,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         if (!pp || !pp->perm || nd > CML_MAX_NDIM)
             return -1;
         size_t in_strides[16];
-        size_t s = 1;
-        for (int i = nd - 1; i >= 0; i--) {
-            in_strides[i] = s;
-            s *= (size_t)in->shape[i];
-        }
+        strides_nd(in->shape, nd, in_strides);
         size_t perm_stride[16];
         int out_dim[16];
         for (int i = 0; i < nd; i++) {
@@ -3440,13 +3617,9 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             LOG_ERROR("UOP_GATHER: dim %d out of range for %d-dim input", dim, input->ndim);
             return -1;
         }
-        size_t outer_size = 1, inner_size = 1;
-        for (int d = 0; d < dim; d++)
-            outer_size *= (size_t)input->shape[d];
-        for (int d = dim + 1; d < input->ndim; d++)
-            inner_size *= (size_t)input->shape[d];
-        size_t dim_size = (size_t)input->shape[dim];
-        size_t picks    = outer_size == 1 ? indices->numel : outer_size;
+        size_t outer_size, dim_size, inner_size;
+        cml_lanes_of(input, dim, &outer_size, &dim_size, &inner_size);
+        size_t picks = outer_size == 1 ? indices->numel : outer_size;
         if ((outer_size != 1 && indices->numel != outer_size) || picks * inner_size != out->numel) {
             LOG_ERROR("UOP_GATHER: %zu indices do not match %zu rows", indices->numel, outer_size);
             return -1;
@@ -3506,68 +3679,33 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_PROD: {
-        if (!in1_data)
-            return -1;
-        {
-            ReduceParams* rp = (ReduceParams*)node->params;
-            int dim          = (rp && rp->dims && rp->num_dims > 0) ? rp->dims[0] : -1;
-            if (rp && rp->dims && rp->num_dims > 0 && dim < 0)
-                dim += node->inputs[0]->ndim;
-            reduce_axis_f32(in1_data, node->inputs[0], dim, out_data, RAX_PROD);
-        }
-        break;
-    }
-
+    case UOP_PROD:
     case UOP_ARGMAX:
-    case UOP_ARGMIN: {
+    case UOP_ARGMIN:
+    case UOP_MIN_REDUCE:
+    case UOP_VAR:
+    case UOP_STD:
+    case UOP_ANY:
+    case UOP_ALL:
+    case UOP_LOGSUMEXP:
         if (!in1_data || in1_numel == 0)
             return -1;
-        {
-            ReduceParams* rp = (ReduceParams*)node->params;
-            int dim          = (rp && rp->dims && rp->num_dims > 0) ? rp->dims[0] : -1;
-            if (rp && rp->dims && rp->num_dims > 0 && dim < 0)
-                dim += node->inputs[0]->ndim;
-            reduce_axis_f32(in1_data, node->inputs[0], dim, out_data,
-                            node->type == UOP_ARGMIN ? RAX_ARGMIN : RAX_ARGMAX);
-        }
+        reduce_axis_f32(in1_data, node->inputs[0], (const ReduceParams*)node->params, out_data,
+                        node->type);
         break;
-    }
 
-    case UOP_CUMSUM: {
+    case UOP_CUMSUM:
+    case UOP_CUMPROD:
+    case UOP_CUMMAX:
+    case UOP_CUMMIN:
+    case UOP_LOGCUMSUMEXP:
         if (!in1_data)
             return -1;
-        {
-            CumsumParams* cp = (CumsumParams*)node->params;
-            int dim          = cp ? cp->dim : (node->inputs[0]->ndim - 1);
-            cum_axis_f32(in1_data, node->inputs[0], dim, out_data, CAX_SUM);
-        }
+        cum_axis_f32(in1_data, node->inputs[0], (const CumsumParams*)node->params, out_data,
+                     node->type);
         break;
-    }
 
-    case UOP_TRIU: {
-        if (!in1_data || node->inputs[0]->ndim < 2)
-            return -1;
-        TriParams* tp = (TriParams*)node->params;
-        int diagonal  = tp ? tp->diagonal : 0;
-        Tensor* inp   = node->inputs[0];
-        int rows      = inp->shape[inp->ndim - 2];
-        int cols      = inp->shape[inp->ndim - 1];
-        if (rows <= 0 || cols <= 0)
-            break;
-        size_t batch = in1_numel / ((size_t)rows * (size_t)cols);
-
-        for (size_t b = 0; b < batch; b++) {
-            for (int r = 0; r < rows; r++) {
-                for (int c = 0; c < cols; c++) {
-                    size_t idx    = b * (size_t)(rows * cols) + (size_t)(r * cols + c);
-                    out_data[idx] = (c >= r + diagonal) ? in1_data[idx] : 0.0f;
-                }
-            }
-        }
-        break;
-    }
-
+    case UOP_TRIU:
     case UOP_TRIL: {
         if (!in1_data || node->inputs[0]->ndim < 2)
             return -1;
@@ -3578,13 +3716,15 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         int cols      = inp->shape[inp->ndim - 1];
         if (rows <= 0 || cols <= 0)
             break;
+        bool upper   = node->type == UOP_TRIU;
         size_t batch = in1_numel / ((size_t)rows * (size_t)cols);
 
         for (size_t b = 0; b < batch; b++) {
             for (int r = 0; r < rows; r++) {
                 for (int c = 0; c < cols; c++) {
                     size_t idx    = b * (size_t)(rows * cols) + (size_t)(r * cols + c);
-                    out_data[idx] = (c <= r + diagonal) ? in1_data[idx] : 0.0f;
+                    bool keep     = upper ? c >= r + diagonal : c <= r + diagonal;
+                    out_data[idx] = keep ? in1_data[idx] : 0.0f;
                 }
             }
         }
@@ -3603,49 +3743,11 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_CUMPROD: {
-        if (!in1_data)
-            return -1;
-        {
-            CumsumParams* cp = (CumsumParams*)node->params;
-            int dim          = cp ? cp->dim : (node->inputs[0]->ndim - 1);
-            cum_axis_f32(in1_data, node->inputs[0], dim, out_data, CAX_PROD);
-        }
-        break;
-    }
+        BINARY_CASE(UOP_BITWISE_AND, (float)((int32_t)a & (int32_t)b))
 
-    case UOP_BITWISE_AND: {
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            int32_t a   = (int32_t)in1_data[BROADCAST_IDX(node->inputs[0], out, i)];
-            int32_t b   = (int32_t)in2_data[BROADCAST_IDX(node->inputs[1], out, i)];
-            out_data[i] = (float)(a & b);
-        }
-        break;
-    }
+        BINARY_CASE(UOP_BITWISE_OR, (float)((int32_t)a | (int32_t)b))
 
-    case UOP_BITWISE_OR: {
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            int32_t a   = (int32_t)in1_data[BROADCAST_IDX(node->inputs[0], out, i)];
-            int32_t b   = (int32_t)in2_data[BROADCAST_IDX(node->inputs[1], out, i)];
-            out_data[i] = (float)(a | b);
-        }
-        break;
-    }
-
-    case UOP_BITWISE_XOR: {
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            int32_t a   = (int32_t)in1_data[BROADCAST_IDX(node->inputs[0], out, i)];
-            int32_t b   = (int32_t)in2_data[BROADCAST_IDX(node->inputs[1], out, i)];
-            out_data[i] = (float)(a ^ b);
-        }
-        break;
-    }
+        BINARY_CASE(UOP_BITWISE_XOR, (float)((int32_t)a ^ (int32_t)b))
 
     case UOP_BITWISE_NOT: {
         if (!in1_data)
@@ -3698,46 +3800,13 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
 
         UNARY_CASE(UOP_LOGICAL_NOT, (x == 0.0f) ? 1.0f : 0.0f)
 
-    case UOP_IDIV:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = floorf(in1_data[i1] / in2_data[i2]);
-        }
-        break;
+        BINARY_CASE(UOP_IDIV, floorf(a / b))
 
-    case UOP_MOD:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = fmodf(in1_data[i1], in2_data[i2]);
-        }
-        break;
+        BINARY_CASE(UOP_MOD, fmodf(a, b))
 
-    case UOP_MINIMUM:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1 = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2 = BROADCAST_IDX(node->inputs[1], out, i);
-            float a = in1_data[i1], b = in2_data[i2];
-            out_data[i] = ((a != a) || (b != b)) ? (a + b) : (a < b ? a : b);
-        }
-        break;
+        BINARY_CASE(UOP_MINIMUM, ((a != a) || (b != b)) ? (a + b) : (a < b ? a : b))
 
-    case UOP_COPYSIGN:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = copysignf(in1_data[i1], in2_data[i2]);
-        }
-        break;
+        BINARY_CASE(UOP_COPYSIGN, copysignf(a, b))
 
     case UOP_LOGADDEXP:
         if (!in1_data || !in2_data)
@@ -3752,16 +3821,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
 
     case UOP_LSHIFT:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1 = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2 = BROADCAST_IDX(node->inputs[1], out, i);
-            int64_t a = (int64_t)in1_data[i1], sh = (int64_t)in2_data[i2];
-            out_data[i] = (float)((sh >= 0 && sh < 64) ? (int64_t)((uint64_t)a << sh) : 0);
-        }
-        break;
-
     case UOP_RSHIFT:
         if (!in1_data || !in2_data)
             return -1;
@@ -3769,168 +3828,26 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             size_t i1 = BROADCAST_IDX(node->inputs[0], out, i);
             size_t i2 = BROADCAST_IDX(node->inputs[1], out, i);
             int64_t a = (int64_t)in1_data[i1], sh = (int64_t)in2_data[i2];
-            out_data[i] = (float)((sh >= 0 && sh < 64) ? (a >> sh) : (a < 0 ? -1 : 0));
+            bool in_range = sh >= 0 && sh < 64;
+            out_data[i] =
+                (float)(node->type == UOP_LSHIFT ? (in_range ? (int64_t)((uint64_t)a << sh) : 0)
+                                                 : (in_range ? (a >> sh) : (a < 0 ? -1 : 0)));
         }
         break;
 
-    case UOP_LOGICAL_AND:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = (in1_data[i1] != 0.0f && in2_data[i2] != 0.0f) ? 1.0f : 0.0f;
-        }
-        break;
+        BINARY_CASE(UOP_LOGICAL_AND, (a != 0.0f && b != 0.0f) ? 1.0f : 0.0f)
 
-    case UOP_LOGICAL_OR:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = (in1_data[i1] != 0.0f || in2_data[i2] != 0.0f) ? 1.0f : 0.0f;
-        }
-        break;
+        BINARY_CASE(UOP_LOGICAL_OR, (a != 0.0f || b != 0.0f) ? 1.0f : 0.0f)
 
-    case UOP_CMPEQ:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = (in1_data[i1] == in2_data[i2]) ? 1.0f : 0.0f;
-        }
-        break;
+        BINARY_CASE(UOP_CMPEQ, (a == b) ? 1.0f : 0.0f)
 
-    case UOP_CMPNE:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = (in1_data[i1] != in2_data[i2]) ? 1.0f : 0.0f;
-        }
-        break;
+        BINARY_CASE(UOP_CMPNE, (a != b) ? 1.0f : 0.0f)
 
-    case UOP_CMPLE:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = (in1_data[i1] <= in2_data[i2]) ? 1.0f : 0.0f;
-        }
-        break;
+        BINARY_CASE(UOP_CMPLE, (a <= b) ? 1.0f : 0.0f)
 
-    case UOP_CMPGT:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = (in1_data[i1] > in2_data[i2]) ? 1.0f : 0.0f;
-        }
-        break;
+        BINARY_CASE(UOP_CMPGT, (a > b) ? 1.0f : 0.0f)
 
-    case UOP_CMPGE:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i] = (in1_data[i1] >= in2_data[i2]) ? 1.0f : 0.0f;
-        }
-        break;
-
-    case UOP_MIN_REDUCE: {
-        if (!in1_data)
-            return -1;
-        {
-            ReduceParams* rp = (ReduceParams*)node->params;
-            int dim          = (rp && rp->dims && rp->num_dims > 0) ? rp->dims[0] : -1;
-            if (rp && rp->dims && rp->num_dims > 0 && dim < 0)
-                dim += node->inputs[0]->ndim;
-            reduce_axis_f32(in1_data, node->inputs[0], dim, out_data, RAX_MIN);
-        }
-        break;
-    }
-
-    case UOP_VAR:
-    case UOP_STD: {
-        if (!in1_data)
-            return -1;
-        {
-            ReduceParams* rp = (ReduceParams*)node->params;
-            int dim          = (rp && rp->dims && rp->num_dims > 0) ? rp->dims[0] : -1;
-            if (rp && rp->dims && rp->num_dims > 0 && dim < 0)
-                dim += node->inputs[0]->ndim;
-            reduce_axis_f32(in1_data, node->inputs[0], dim, out_data,
-                            node->type == UOP_STD ? RAX_STD : RAX_VAR);
-        }
-        break;
-    }
-
-    case UOP_ANY: {
-        if (!in1_data)
-            return -1;
-        {
-            ReduceParams* rp = (ReduceParams*)node->params;
-            int dim          = (rp && rp->dims && rp->num_dims > 0) ? rp->dims[0] : -1;
-            if (rp && rp->dims && rp->num_dims > 0 && dim < 0)
-                dim += node->inputs[0]->ndim;
-            reduce_axis_f32(in1_data, node->inputs[0], dim, out_data, RAX_ANY);
-        }
-        break;
-    }
-
-    case UOP_ALL: {
-        if (!in1_data)
-            return -1;
-        {
-            ReduceParams* rp = (ReduceParams*)node->params;
-            int dim          = (rp && rp->dims && rp->num_dims > 0) ? rp->dims[0] : -1;
-            if (rp && rp->dims && rp->num_dims > 0 && dim < 0)
-                dim += node->inputs[0]->ndim;
-            reduce_axis_f32(in1_data, node->inputs[0], dim, out_data, RAX_ALL);
-        }
-        break;
-    }
-
-    case UOP_LOGSUMEXP: {
-        if (!in1_data)
-            return -1;
-        {
-            ReduceParams* rp = (ReduceParams*)node->params;
-            int dim          = (rp && rp->dims && rp->num_dims > 0) ? rp->dims[0] : -1;
-            if (rp && rp->dims && rp->num_dims > 0 && dim < 0)
-                dim += node->inputs[0]->ndim;
-            reduce_axis_f32(in1_data, node->inputs[0], dim, out_data, RAX_LOGSUMEXP);
-        }
-        break;
-    }
-
-    case UOP_CUMMAX: {
-        if (!in1_data)
-            return -1;
-        {
-            CumsumParams* cp = (CumsumParams*)node->params;
-            int dim          = cp ? cp->dim : (node->inputs[0]->ndim - 1);
-            cum_axis_f32(in1_data, node->inputs[0], dim, out_data, CAX_MAX);
-        }
-        break;
-    }
-
-    case UOP_CUMMIN: {
-        if (!in1_data)
-            return -1;
-        {
-            CumsumParams* cp = (CumsumParams*)node->params;
-            int dim          = cp ? cp->dim : (node->inputs[0]->ndim - 1);
-            cum_axis_f32(in1_data, node->inputs[0], dim, out_data, CAX_MIN);
-        }
-        break;
-    }
+        BINARY_CASE(UOP_CMPGE, (a >= b) ? 1.0f : 0.0f)
 
     case UOP_CAT: {
         {
@@ -3940,13 +3857,9 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                 dim += out->ndim;
             if (dim < 0 || dim >= out->ndim)
                 return -1;
-            size_t outer = 1, inner = 1;
-            for (int i = 0; i < dim; i++)
-                outer *= (size_t)out->shape[i];
-            for (int i = dim + 1; i < out->ndim; i++)
-                inner *= (size_t)out->shape[i];
-            size_t out_dim = (size_t)out->shape[dim];
-            size_t off     = 0;
+            size_t outer, out_dim, inner;
+            cml_lanes_of(out, dim, &outer, &out_dim, &inner);
+            size_t off = 0;
             for (int t = 0; t < node->num_inputs; t++) {
                 Tensor* it = node->inputs[t];
                 if (!it || !it->data)
@@ -4027,13 +3940,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_FLATTEN: {
-        if (!in1_data)
-            return -1;
-        memcpy(out_data, in1_data, out->numel * sizeof(float));
-        break;
-    }
-
+    case UOP_FLATTEN:
     case UOP_UNFLATTEN: {
         if (!in1_data)
             return -1;
@@ -4175,11 +4082,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         } else if (inp->ndim <= CML_MAX_NDIM) {
             int nd = inp->ndim;
             size_t in_str[16];
-            size_t st = 1;
-            for (int d = nd - 1; d >= 0; d--) {
-                in_str[d] = st;
-                st *= (size_t)inp->shape[d];
-            }
+            strides_nd(inp->shape, nd, in_str);
             size_t src = 0;
             int coord[16];
             for (int d = 0; d < nd; d++) {
@@ -4202,17 +4105,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_LOGCUMSUMEXP: {
-        if (!in1_data)
-            return -1;
-        {
-            CumsumParams* cp = (CumsumParams*)node->params;
-            int dim          = cp ? cp->dim : (node->inputs[0]->ndim - 1);
-            cum_axis_f32(in1_data, node->inputs[0], dim, out_data, CAX_LOGSUMEXP);
-        }
-        break;
-    }
-
     case UOP_RELU:
         if (!in1_data)
             return -1;
@@ -4222,10 +4114,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                 out_data[i] = x < 0.0f ? 0.0f : x;
             }
         } else {
-            for (size_t i = 0; i < out->numel; i++) {
-                float x     = in1_data[i % in1_numel];
-                out_data[i] = x < 0.0f ? 0.0f : x;
-            }
+            UNARY_LOOP(x < 0.0f ? 0.0f : x)
         }
         break;
 
@@ -4247,93 +4136,35 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             return -1;
         ClampParams* cp = (ClampParams*)node->params;
         float alpha     = cp ? cp->min_val : 1.0f;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x     = in1_data[i % in1_numel];
-            out_data[i] = x > 0.0f ? x : alpha * (expf(x / alpha) - 1.0f);
-        }
+        UNARY_LOOP(x > 0.0f ? x : alpha * (expf(x / alpha) - 1.0f))
         break;
     }
 
-    case UOP_QUICK_GELU:
-        if (!in1_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x     = in1_data[i % in1_numel];
-            float sig   = 1.0f / (1.0f + expf(-1.702f * x));
-            out_data[i] = x * sig;
-        }
-        break;
+        UNARY_CASE(UOP_QUICK_GELU, x * (1.0f / (1.0f + expf(-1.702f * x))))
 
-    case UOP_SOFTPLUS:
-        if (!in1_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x     = in1_data[i % in1_numel];
-            out_data[i] = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
-        }
-        break;
+        UNARY_CASE(UOP_SOFTPLUS, fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x))))
 
         UNARY_CASE(UOP_SOFTSIGN, x / (1.0f + fabsf(x)))
 
-    case UOP_LOGSIGMOID:
-        if (!in1_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x = in1_data[i % in1_numel];
-
-            out_data[i] = fminf(x, 0.0f) - log1pf(expf(-fabsf(x)));
-        }
-        break;
+        UNARY_CASE(UOP_LOGSIGMOID, fminf(x, 0.0f) - log1pf(expf(-fabsf(x))))
 
     case UOP_ELU: {
         if (!in1_data)
             return -1;
         ClampParams* cp = (ClampParams*)node->params;
         float alpha     = cp ? cp->min_val : 1.0f;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x     = in1_data[i % in1_numel];
-            out_data[i] = x > 0.0f ? x : alpha * (expf(x) - 1.0f);
-        }
+        UNARY_LOOP(x > 0.0f ? x : alpha * (expf(x) - 1.0f))
         break;
     }
 
-    case UOP_SELU: {
-        if (!in1_data)
-            return -1;
-        const float selu_alpha = 1.6732632423543772f;
-        const float selu_scale = 1.0507009873554805f;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x     = in1_data[i % in1_numel];
-            out_data[i] = selu_scale * (x > 0.0f ? x : selu_alpha * (expf(x) - 1.0f));
-        }
-        break;
-    }
+        UNARY_CASE(UOP_SELU,
+                   1.0507009873554805f * (x > 0.0f ? x : 1.6732632423543772f * (expf(x) - 1.0f)))
 
-    case UOP_MISH:
-        if (!in1_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x     = in1_data[i % in1_numel];
-            float sp    = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
-            out_data[i] = x * tanhf(sp);
-        }
-        break;
+        UNARY_CASE(UOP_MISH, x * tanhf(fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)))))
 
         UNARY_CASE(UOP_SILU, x / (1.0f + expf(-x)))
 
-    case UOP_HARDSWISH:
-        if (!in1_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x = in1_data[i % in1_numel];
-            if (x >= 3.0f)
-                out_data[i] = x;
-            else if (x <= -3.0f)
-                out_data[i] = 0.0f;
-            else
-                out_data[i] = x * (x + 3.0f) / 6.0f;
-        }
-        break;
+        UNARY_CASE(UOP_HARDSWISH, x >= 3.0f ? x : (x <= -3.0f ? 0.0f : x * (x + 3.0f) / 6.0f))
 
     case UOP_MASKED_SELECT: {
         if (!in1_data)
@@ -4380,32 +4211,14 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         int last_dim     = node->inputs[0]->shape[ndim_in - 1];
         int num_windows  = (last_dim - ks) / stride + 1;
 
-        if (ndim_in == 1) {
+        size_t batch_size = 1;
+        for (int d = 0; d < ndim_in - 1; d++)
+            batch_size *= (size_t)node->inputs[0]->shape[d];
+        for (size_t b = 0; b < batch_size; b++) {
             for (int w = 0; w < num_windows; w++) {
                 for (int k = 0; k < ks; k++) {
-                    out_data[w * ks + k] = in1_data[w * stride + k];
-                }
-            }
-        } else if (ndim_in == 2) {
-            int N = node->inputs[0]->shape[0];
-            for (int n = 0; n < N; n++) {
-                for (int w = 0; w < num_windows; w++) {
-                    for (int k = 0; k < ks; k++) {
-                        out_data[(n * num_windows + w) * ks + k] =
-                            in1_data[n * last_dim + w * stride + k];
-                    }
-                }
-            }
-        } else {
-            size_t batch_size = 1;
-            for (int d = 0; d < ndim_in - 1; d++)
-                batch_size *= (size_t)node->inputs[0]->shape[d];
-            for (size_t b = 0; b < batch_size; b++) {
-                for (int w = 0; w < num_windows; w++) {
-                    for (int k = 0; k < ks; k++) {
-                        out_data[(b * (size_t)num_windows + w) * ks + k] =
-                            in1_data[b * (size_t)last_dim + w * stride + k];
-                    }
+                    out_data[(b * (size_t)num_windows + w) * ks + k] =
+                        in1_data[b * (size_t)last_dim + w * stride + k];
                 }
             }
         }
@@ -4504,12 +4317,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             dim += src->ndim;
         if (dim < 0 || dim >= src->ndim)
             return -1;
-        size_t outer = 1, inner = 1;
-        for (int d = 0; d < dim; d++)
-            outer *= (size_t)src->shape[d];
-        for (int d = dim + 1; d < src->ndim; d++)
-            inner *= (size_t)src->shape[d];
-        size_t src_dim = (size_t)src->shape[dim];
+        size_t outer, src_dim, inner;
+        cml_lanes_of(src, dim, &outer, &src_dim, &inner);
         size_t out_dim = (size_t)sp->dim_size;
         bool per_elem  = idx_tensor->numel == src->numel;
         memset(out_data, 0, out->numel * sizeof(float));
@@ -4581,11 +4390,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             return -1;
 
         if (out->dtype != DTYPE_FLOAT32) {
-            if (cpu_conv2d_generic(node, out->dtype) == 0) {
-                node->is_executed = true;
-                out->is_executed  = true;
-                return 0;
-            }
+            if (cpu_conv2d_generic(node, out->dtype) == 0)
+                return mark_executed(node);
             return -1;
         }
 
@@ -5323,650 +5129,29 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_GRU_CELL: {
-        float *ihtmp, *hhtmp, *hdtmp, *otmp;
-        if (node->num_inputs < 3)
+    case UOP_GRU_CELL:
+    case UOP_GRU_CELL_BWD:
+    case UOP_LSTM_CELL:
+    case UOP_LSTM_CELL_BWD:
+    case UOP_RNN_CELL:
+    case UOP_RNN_CELL_BWD:
+    case UOP_LAYERNORM:
+    case UOP_LAYERNORM_BWD:
+    case UOP_RMSNORM:
+    case UOP_RMSNORM_BWD:
+    case UOP_SOFTMAX:
+    case UOP_SOFTMAX_BWD:
+    case UOP_LOG_SOFTMAX:
+    case UOP_LOG_SOFTMAX_BWD:
+    case UOP_SDPA:
+        if (exec_composite_f32(node, out) != 0)
             return -1;
-        const float* ih = fused_f32_in(node->inputs[0], &ihtmp);
-        const float* hh = fused_f32_in(node->inputs[1], &hhtmp);
-        const float* hd = fused_f32_in(node->inputs[2], &hdtmp);
-        float* out_f    = fused_f32_out(out, &otmp);
-        if (!ih || !hh || !hd || !out_f) {
-            cml_free(ihtmp);
-            cml_free(hhtmp);
-            cml_free(hdtmp);
-            cml_free(otmp);
-            return -1;
-        }
-        int B = node->inputs[0]->shape[0];
-        int H = (int)out->shape[1];
-        for (int b = 0; b < B; b++) {
-            const float* ihb = ih + (size_t)b * 3 * H;
-            const float* hhb = hh + (size_t)b * 3 * H;
-            const float* hdb = hd + (size_t)b * H;
-            float* ob        = out_f + (size_t)b * H;
-            for (int j = 0; j < H; j++) {
-                float r = 1.0f / (1.0f + expf(-(ihb[j] + hhb[j])));
-                float z = 1.0f / (1.0f + expf(-(ihb[H + j] + hhb[H + j])));
-                float n = tanhf(ihb[2 * H + j] + r * hhb[2 * H + j]);
-                ob[j]   = n + z * (hdb[j] - n);
-            }
-        }
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(ihtmp);
-        cml_free(hhtmp);
-        cml_free(hdtmp);
-        cml_free(otmp);
         break;
-    }
 
-    case UOP_GRU_CELL_BWD: {
-        float *gtmp, *ihtmp, *hhtmp, *hdtmp, *otmp;
-        if (node->num_inputs < 4)
+    case UOP_FUSED_ELEMENTWISE:
+        if (run_fused_f32(node, out_data, out->numel, false) != 0)
             return -1;
-        const float* g  = fused_f32_in(node->inputs[0], &gtmp);
-        const float* ih = fused_f32_in(node->inputs[1], &ihtmp);
-        const float* hh = fused_f32_in(node->inputs[2], &hhtmp);
-        const float* hd = fused_f32_in(node->inputs[3], &hdtmp);
-        float* out_f    = fused_f32_out(out, &otmp);
-        if (!g || !ih || !hh || !hd || !out_f) {
-            cml_free(gtmp);
-            cml_free(ihtmp);
-            cml_free(hhtmp);
-            cml_free(hdtmp);
-            cml_free(otmp);
-            return -1;
-        }
-        int B = node->inputs[0]->shape[0];
-        int H = node->inputs[0]->shape[1];
-        for (int b = 0; b < B; b++) {
-            const float* gb  = g + (size_t)b * H;
-            const float* ihb = ih + (size_t)b * 3 * H;
-            const float* hhb = hh + (size_t)b * 3 * H;
-            const float* hdb = hd + (size_t)b * H;
-            float* ob        = out_f + (size_t)b * 7 * H;
-            for (int j = 0; j < H; j++) {
-                float r       = 1.0f / (1.0f + expf(-(ihb[j] + hhb[j])));
-                float z       = 1.0f / (1.0f + expf(-(ihb[H + j] + hhb[H + j])));
-                float n       = tanhf(ihb[2 * H + j] + r * hhb[2 * H + j]);
-                float gj      = gb[j];
-                float dn      = gj * (1.0f - z);
-                float dz      = gj * (hdb[j] - n);
-                float dhidden = gj * z;
-                float d_an    = dn * (1.0f - n * n);
-                float dr      = d_an * hhb[2 * H + j];
-                float d_az    = dz * z * (1.0f - z);
-                float d_ar    = dr * r * (1.0f - r);
-                ob[j]         = d_ar;
-                ob[H + j]     = d_az;
-                ob[2 * H + j] = d_an;
-                ob[3 * H + j] = d_ar;
-                ob[4 * H + j] = d_az;
-                ob[5 * H + j] = d_an * r;
-                ob[6 * H + j] = dhidden;
-            }
-        }
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(gtmp);
-        cml_free(ihtmp);
-        cml_free(hhtmp);
-        cml_free(hdtmp);
-        cml_free(otmp);
         break;
-    }
-
-    case UOP_LSTM_CELL: {
-        float *gatmp, *cptmp, *otmp;
-        if (node->num_inputs < 2)
-            return -1;
-        const float* ga = fused_f32_in(node->inputs[0], &gatmp);
-        const float* cp = fused_f32_in(node->inputs[1], &cptmp);
-        float* out_f    = fused_f32_out(out, &otmp);
-        if (!ga || !cp || !out_f) {
-            cml_free(gatmp);
-            cml_free(cptmp);
-            cml_free(otmp);
-            return -1;
-        }
-        int B = node->inputs[1]->shape[0];
-        int H = node->inputs[1]->shape[1];
-        for (int b = 0; b < B; b++) {
-            const float* gb = ga + (size_t)b * 4 * H;
-            const float* cb = cp + (size_t)b * H;
-            float* ob       = out_f + (size_t)b * 2 * H;
-            for (int j = 0; j < H; j++) {
-                float ig  = 1.0f / (1.0f + expf(-gb[j]));
-                float fg  = 1.0f / (1.0f + expf(-gb[H + j]));
-                float gg  = tanhf(gb[2 * H + j]);
-                float og  = 1.0f / (1.0f + expf(-gb[3 * H + j]));
-                float cn  = fg * cb[j] + ig * gg;
-                ob[j]     = og * tanhf(cn);
-                ob[H + j] = cn;
-            }
-        }
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(gatmp);
-        cml_free(cptmp);
-        cml_free(otmp);
-        break;
-    }
-
-    case UOP_LSTM_CELL_BWD: {
-        float *gptmp, *gatmp, *cptmp, *otmp;
-        if (node->num_inputs < 3)
-            return -1;
-        const float* gp = fused_f32_in(node->inputs[0], &gptmp);
-        const float* ga = fused_f32_in(node->inputs[1], &gatmp);
-        const float* cp = fused_f32_in(node->inputs[2], &cptmp);
-        float* out_f    = fused_f32_out(out, &otmp);
-        if (!gp || !ga || !cp || !out_f) {
-            cml_free(gptmp);
-            cml_free(gatmp);
-            cml_free(cptmp);
-            cml_free(otmp);
-            return -1;
-        }
-        int B = node->inputs[2]->shape[0];
-        int H = node->inputs[2]->shape[1];
-        for (int b = 0; b < B; b++) {
-            const float* gpb = gp + (size_t)b * 2 * H;
-            const float* gb  = ga + (size_t)b * 4 * H;
-            const float* cb  = cp + (size_t)b * H;
-            float* ob        = out_f + (size_t)b * 5 * H;
-            for (int j = 0; j < H; j++) {
-                float ig      = 1.0f / (1.0f + expf(-gb[j]));
-                float fg      = 1.0f / (1.0f + expf(-gb[H + j]));
-                float gg      = tanhf(gb[2 * H + j]);
-                float og      = 1.0f / (1.0f + expf(-gb[3 * H + j]));
-                float cn      = fg * cb[j] + ig * gg;
-                float tc      = tanhf(cn);
-                float gh      = gpb[j];
-                float gc      = gpb[H + j];
-                float do_     = gh * tc;
-                float dtc     = gh * og;
-                float dcnew   = gc + dtc * (1.0f - tc * tc);
-                float df      = dcnew * cb[j];
-                float di      = dcnew * gg;
-                float dg      = dcnew * ig;
-                ob[j]         = di * ig * (1.0f - ig);
-                ob[H + j]     = df * fg * (1.0f - fg);
-                ob[2 * H + j] = dg * (1.0f - gg * gg);
-                ob[3 * H + j] = do_ * og * (1.0f - og);
-                ob[4 * H + j] = dcnew * fg;
-            }
-        }
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(gptmp);
-        cml_free(gatmp);
-        cml_free(cptmp);
-        cml_free(otmp);
-        break;
-    }
-
-    case UOP_RNN_CELL: {
-        float *ihtmp, *hhtmp, *otmp;
-        const float* ih = fused_f32_in(node->inputs[0], &ihtmp);
-        const float* hh = fused_f32_in(node->inputs[1], &hhtmp);
-        float* out_f    = fused_f32_out(out, &otmp);
-        if (!ih || !hh || !out_f) {
-            cml_free(ihtmp);
-            cml_free(hhtmp);
-            cml_free(otmp);
-            return -1;
-        }
-        for (size_t i = 0; i < out->numel; i++)
-            out_f[i] = tanhf(ih[i] + hh[i]);
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(ihtmp);
-        cml_free(hhtmp);
-        cml_free(otmp);
-        break;
-    }
-
-    case UOP_RNN_CELL_BWD: {
-        float *gtmp, *htmp, *otmp;
-        const float* g = fused_f32_in(node->inputs[0], &gtmp);
-        const float* h = fused_f32_in(node->inputs[1], &htmp);
-        float* out_f   = fused_f32_out(out, &otmp);
-        if (!g || !h || !out_f) {
-            cml_free(gtmp);
-            cml_free(htmp);
-            cml_free(otmp);
-            return -1;
-        }
-        for (size_t i = 0; i < out->numel; i++)
-            out_f[i] = g[i] * (1.0f - h[i] * h[i]);
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(gtmp);
-        cml_free(htmp);
-        cml_free(otmp);
-        break;
-    }
-
-    case UOP_LAYERNORM: {
-        LayerNormUOpParams* p = (LayerNormUOpParams*)node->params;
-        bool want_gm          = node->num_inputs >= 3 && node->inputs[1];
-        bool want_bt          = node->num_inputs >= 3 && node->inputs[2];
-        float *xtmp, *gmtmp = NULL, *bttmp = NULL, *otmp;
-        const float* x  = fused_f32_in(node->inputs[0], &xtmp);
-        const float* gm = want_gm ? fused_f32_in(node->inputs[1], &gmtmp) : NULL;
-        const float* bt = want_bt ? fused_f32_in(node->inputs[2], &bttmp) : NULL;
-        float* out_f    = fused_f32_out(out, &otmp);
-        if (!x || !p || !out_f || (want_gm && !gm) || (want_bt && !bt)) {
-            cml_free(xtmp);
-            cml_free(gmtmp);
-            cml_free(bttmp);
-            cml_free(otmp);
-            return -1;
-        }
-        int D       = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
-        size_t rows = node->inputs[0]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
-            const float* xr = x + r * D;
-            float* yr       = out_f + r * D;
-            float mean      = 0.0f;
-            for (int j = 0; j < D; j++)
-                mean += xr[j];
-            mean /= (float)D;
-            float var = 0.0f;
-            for (int j = 0; j < D; j++) {
-                float d = xr[j] - mean;
-                var += d * d;
-            }
-            var /= (float)D;
-            float inv = 1.0f / sqrtf(var + p->eps);
-            for (int j = 0; j < D; j++) {
-                float xh = (xr[j] - mean) * inv;
-                yr[j]    = gm ? xh * gm[j] + (bt ? bt[j] : 0.0f) : xh;
-            }
-        }
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(xtmp);
-        cml_free(gmtmp);
-        cml_free(bttmp);
-        cml_free(otmp);
-        break;
-    }
-
-    case UOP_LAYERNORM_BWD: {
-        LayerNormUOpParams* p = (LayerNormUOpParams*)node->params;
-        bool want_gm          = node->num_inputs >= 3 && node->inputs[2];
-        float *gtmp, *xtmp, *gmtmp = NULL, *otmp;
-        const float* g  = fused_f32_in(node->inputs[0], &gtmp);
-        const float* x  = fused_f32_in(node->inputs[1], &xtmp);
-        const float* gm = want_gm ? fused_f32_in(node->inputs[2], &gmtmp) : NULL;
-        float* out_f    = fused_f32_out(out, &otmp);
-        if (!g || !x || !p || !out_f || (want_gm && !gm)) {
-            cml_free(gtmp);
-            cml_free(xtmp);
-            cml_free(gmtmp);
-            cml_free(otmp);
-            return -1;
-        }
-        int D         = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
-        size_t rows   = node->inputs[1]->numel / (size_t)D;
-        float* dx     = out_f;
-        float* dgamma = out_f + rows * (size_t)D;
-        float* dbeta  = dgamma + D;
-        for (int j = 0; j < D; j++) {
-            dgamma[j] = 0.0f;
-            dbeta[j]  = 0.0f;
-        }
-        for (size_t r = 0; r < rows; r++) {
-            const float* xr = x + r * D;
-            const float* gr = g + r * D;
-            float* dxr      = dx + r * D;
-            float mean      = 0.0f;
-            for (int j = 0; j < D; j++)
-                mean += xr[j];
-            mean /= (float)D;
-            float var = 0.0f;
-            for (int j = 0; j < D; j++) {
-                float d = xr[j] - mean;
-                var += d * d;
-            }
-            var /= (float)D;
-            float inv = 1.0f / sqrtf(var + p->eps);
-            float s1 = 0.0f, s2 = 0.0f;
-            for (int j = 0; j < D; j++) {
-                float xh    = (xr[j] - mean) * inv;
-                float dxhat = gm ? gr[j] * gm[j] : gr[j];
-                s1 += dxhat;
-                s2 += dxhat * xh;
-                dgamma[j] += gr[j] * xh;
-                dbeta[j] += gr[j];
-            }
-            float m1 = s1 / (float)D, m2 = s2 / (float)D;
-            for (int j = 0; j < D; j++) {
-                float xh    = (xr[j] - mean) * inv;
-                float dxhat = gm ? gr[j] * gm[j] : gr[j];
-                dxr[j]      = inv * (dxhat - m1 - xh * m2);
-            }
-        }
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(gtmp);
-        cml_free(xtmp);
-        cml_free(gmtmp);
-        cml_free(otmp);
-        break;
-    }
-
-    case UOP_RMSNORM: {
-        LayerNormUOpParams* p = (LayerNormUOpParams*)node->params;
-        float *xtmp, *wtmp, *otmp;
-        const float* x = fused_f32_in(node->inputs[0], &xtmp);
-        const float* w = fused_f32_in(node->inputs[1], &wtmp);
-        float* out_f   = fused_f32_out(out, &otmp);
-        if (!x || !w || !p || !out_f) {
-            cml_free(xtmp);
-            cml_free(wtmp);
-            cml_free(otmp);
-            return -1;
-        }
-        int D       = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
-        size_t rows = node->inputs[0]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
-            const float* xr = x + r * D;
-            float* yr       = out_f + r * D;
-            float ms        = 0.0f;
-            for (int j = 0; j < D; j++)
-                ms += xr[j] * xr[j];
-            ms /= (float)D;
-            float inv = 1.0f / sqrtf(ms + p->eps);
-            for (int j = 0; j < D; j++)
-                yr[j] = xr[j] * inv * w[j];
-        }
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(xtmp);
-        cml_free(wtmp);
-        cml_free(otmp);
-        break;
-    }
-
-    case UOP_RMSNORM_BWD: {
-        LayerNormUOpParams* p = (LayerNormUOpParams*)node->params;
-        float *gtmp, *xtmp, *wtmp, *otmp;
-        const float* g = fused_f32_in(node->inputs[0], &gtmp);
-        const float* x = fused_f32_in(node->inputs[1], &xtmp);
-        const float* w = fused_f32_in(node->inputs[2], &wtmp);
-        float* out_f   = fused_f32_out(out, &otmp);
-        if (!g || !x || !w || !p || !out_f) {
-            cml_free(gtmp);
-            cml_free(xtmp);
-            cml_free(wtmp);
-            cml_free(otmp);
-            return -1;
-        }
-        int D          = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
-        size_t rows    = node->inputs[1]->numel / (size_t)D;
-        float* dx      = out_f;
-        float* dweight = out_f + rows * (size_t)D;
-        for (int j = 0; j < D; j++)
-            dweight[j] = 0.0f;
-        for (size_t r = 0; r < rows; r++) {
-            const float* xr = x + r * D;
-            const float* gr = g + r * D;
-            float* dxr      = dx + r * D;
-            float ms        = 0.0f;
-            for (int j = 0; j < D; j++)
-                ms += xr[j] * xr[j];
-            ms /= (float)D;
-            float inv = 1.0f / sqrtf(ms + p->eps);
-            float m2  = 0.0f;
-            for (int j = 0; j < D; j++) {
-                float xh = xr[j] * inv;
-                dweight[j] += gr[j] * xh;
-                m2 += gr[j] * w[j] * xh;
-            }
-            m2 /= (float)D;
-            for (int j = 0; j < D; j++) {
-                float xh = xr[j] * inv;
-                dxr[j]   = inv * (gr[j] * w[j] - xh * m2);
-            }
-        }
-        if (otmp)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(gtmp);
-        cml_free(xtmp);
-        cml_free(wtmp);
-        cml_free(otmp);
-        break;
-    }
-
-    case UOP_SOFTMAX: {
-        float *xtmp, *ytmp;
-        const float* x = fused_f32_in(node->inputs[0], &xtmp);
-        float* y       = fused_f32_out(out, &ytmp);
-        if (!x || !y) {
-            cml_free(xtmp);
-            cml_free(ytmp);
-            return -1;
-        }
-        int D       = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
-        size_t rows = node->inputs[0]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
-            const float* xr = x + r * D;
-            float* yr       = y + r * D;
-            float m         = xr[0];
-            for (int j = 1; j < D; j++)
-                if (xr[j] > m)
-                    m = xr[j];
-            float s = 0.0f;
-            for (int j = 0; j < D; j++) {
-                float e = expf(xr[j] - m);
-                yr[j]   = e;
-                s += e;
-            }
-            float inv = (s > 0.0f) ? 1.0f / s : 0.0f;
-            for (int j = 0; j < D; j++)
-                yr[j] *= inv;
-        }
-        if (ytmp)
-            cml_cast_buffer(ytmp, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(xtmp);
-        cml_free(ytmp);
-        break;
-    }
-
-    case UOP_SOFTMAX_BWD: {
-        float *gtmp, *ytmp2, *dtmp;
-        const float* g = fused_f32_in(node->inputs[0], &gtmp);
-        const float* y = fused_f32_in(node->inputs[1], &ytmp2);
-        float* dxo     = fused_f32_out(out, &dtmp);
-        if (!g || !y || !dxo) {
-            cml_free(gtmp);
-            cml_free(ytmp2);
-            cml_free(dtmp);
-            return -1;
-        }
-        int D       = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
-        size_t rows = node->inputs[1]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
-            const float* gr = g + r * D;
-            const float* yr = y + r * D;
-            float* dxr      = dxo + r * D;
-            float dot       = 0.0f;
-            for (int j = 0; j < D; j++)
-                dot += gr[j] * yr[j];
-            for (int j = 0; j < D; j++)
-                dxr[j] = yr[j] * (gr[j] - dot);
-        }
-        if (dtmp)
-            cml_cast_buffer(dtmp, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(gtmp);
-        cml_free(ytmp2);
-        cml_free(dtmp);
-        break;
-    }
-
-    case UOP_LOG_SOFTMAX: {
-        float *xtmp, *ytmp;
-        const float* x = fused_f32_in(node->inputs[0], &xtmp);
-        float* y       = fused_f32_out(out, &ytmp);
-        if (!x || !y) {
-            cml_free(xtmp);
-            cml_free(ytmp);
-            return -1;
-        }
-        int D       = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
-        size_t rows = node->inputs[0]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
-            const float* xr = x + r * D;
-            float* yr       = y + r * D;
-            float m         = xr[0];
-            for (int j = 1; j < D; j++)
-                if (xr[j] > m)
-                    m = xr[j];
-            float s = 0.0f;
-            for (int j = 0; j < D; j++)
-                s += expf(xr[j] - m);
-            float logs = logf(s);
-            for (int j = 0; j < D; j++)
-                yr[j] = (xr[j] - m) - logs;
-        }
-        if (ytmp)
-            cml_cast_buffer(ytmp, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(xtmp);
-        cml_free(ytmp);
-        break;
-    }
-
-    case UOP_LOG_SOFTMAX_BWD: {
-        float *gtmp, *ytmp2, *dtmp;
-        const float* g = fused_f32_in(node->inputs[0], &gtmp);
-        const float* y = fused_f32_in(node->inputs[1], &ytmp2);
-        float* dxo     = fused_f32_out(out, &dtmp);
-        if (!g || !y || !dxo) {
-            cml_free(gtmp);
-            cml_free(ytmp2);
-            cml_free(dtmp);
-            return -1;
-        }
-        int D       = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
-        size_t rows = node->inputs[1]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
-            const float* gr = g + r * D;
-            const float* yr = y + r * D;
-            float* dxr      = dxo + r * D;
-            float sum       = 0.0f;
-            for (int j = 0; j < D; j++)
-                sum += gr[j];
-            for (int j = 0; j < D; j++)
-                dxr[j] = gr[j] - expf(yr[j]) * sum;
-        }
-        if (dtmp)
-            cml_cast_buffer(dtmp, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(gtmp);
-        cml_free(ytmp2);
-        cml_free(dtmp);
-        break;
-    }
-
-    case UOP_SDPA: {
-        SDPAUOpParams* p = (SDPAUOpParams*)node->params;
-        if (!p)
-            return -1;
-        if (node->num_inputs < 3 + (p->has_mask ? 1 : 0) + (p->has_bias ? 1 : 0))
-            return -1;
-        Tensor* mask_t = p->has_mask ? node->inputs[3] : NULL;
-        Tensor* bias_t = p->has_bias ? node->inputs[p->has_mask ? 4 : 3] : NULL;
-        float *qt, *kt, *vt, *mt = NULL, *bt = NULL, *ot;
-        const float* q    = fused_f32_in(node->inputs[0], &qt);
-        const float* k    = fused_f32_in(node->inputs[1], &kt);
-        const float* v    = fused_f32_in(node->inputs[2], &vt);
-        const float* mask = mask_t ? fused_f32_in(mask_t, &mt) : NULL;
-        const float* bias = bias_t ? fused_f32_in(bias_t, &bt) : NULL;
-        float* out_f      = fused_f32_out(out, &ot);
-        if (!q || !k || !v || !out_f || (p->has_mask && !mask) || (p->has_bias && !bias)) {
-            cml_free(qt);
-            cml_free(kt);
-            cml_free(vt);
-            cml_free(mt);
-            cml_free(bt);
-            cml_free(ot);
-            return -1;
-        }
-        int B       = node->inputs[0]->shape[0];
-        int H       = node->inputs[0]->shape[1];
-        int Sq      = node->inputs[0]->shape[2];
-        int Dq      = node->inputs[0]->shape[3];
-        int Sk      = node->inputs[1]->shape[2];
-        int Dv      = node->inputs[2]->shape[3];
-        float scale = p->scale;
-        for (int b = 0; b < B; b++) {
-            for (int h = 0; h < H; h++) {
-                const float* qbh = q + (((size_t)b * H + h) * Sq) * Dq;
-                const float* kbh = k + (((size_t)b * H + h) * Sk) * Dq;
-                const float* vbh = v + (((size_t)b * H + h) * Sk) * Dv;
-                float* obh       = out_f + (((size_t)b * H + h) * Sq) * Dv;
-                for (int sq = 0; sq < Sq; sq++) {
-                    const float* qr = qbh + (size_t)sq * Dq;
-                    float* orow     = obh + (size_t)sq * Dv;
-                    float m = -1e30f, l = 0.0f;
-                    for (int d = 0; d < Dv; d++)
-                        orow[d] = 0.0f;
-                    for (int sk = 0; sk < Sk; sk++) {
-                        const float* kr = kbh + (size_t)sk * Dq;
-                        float dot       = 0.0f;
-                        for (int d = 0; d < Dq; d++)
-                            dot += qr[d] * kr[d];
-                        float s = dot * scale;
-                        if (bias)
-                            s += bias[sdpa_bcast_index(bias_t, b, h, sq, sk)];
-                        if (mask && mask[sdpa_bcast_index(mask_t, b, h, sq, sk)] != 0.0f)
-                            s = -1e9f;
-                        float mnew      = (s > m) ? s : m;
-                        float resc      = expf(m - mnew);
-                        float pe        = expf(s - mnew);
-                        l               = l * resc + pe;
-                        const float* vr = vbh + (size_t)sk * Dv;
-                        for (int d = 0; d < Dv; d++)
-                            orow[d] = orow[d] * resc + pe * vr[d];
-                        m = mnew;
-                    }
-                    float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
-                    for (int d = 0; d < Dv; d++)
-                        orow[d] *= inv;
-                }
-            }
-        }
-        if (ot)
-            cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
-        cml_free(qt);
-        cml_free(kt);
-        cml_free(vt);
-        cml_free(mt);
-        cml_free(bt);
-        cml_free(ot);
-        break;
-    }
-
-    case UOP_FUSED_ELEMENTWISE: {
-        const FusedElementwiseParams* fp = (const FusedElementwiseParams*)node->params;
-        const float* ind[32];
-        size_t innum[32];
-        int ni = fused_bind(node, fp, 0, false, ind, innum);
-        if (ni < 0 || !out_data)
-            return -1;
-        size_t total = out->numel;
-        if (!fused_index_maps_valid(fp, ni, innum))
-            return -1;
-        float* tmp = (float*)cml_malloc((size_t)fp->num_steps * FE_BLK * sizeof(float));
-        if (!tmp)
-            return -1;
-        fused_eval_range(fp, ind, innum, tmp, 0, total, out_data, false);
-        cml_free(tmp);
-        break;
-    }
 
     default:
         LOG_ERROR("CPU execute: unsupported op type %d (%s)", node->type,
@@ -5975,19 +5160,19 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
     }
 
     if (node->type == UOP_MATMUL && node->params && out->dtype == DTYPE_FLOAT32 && out_data &&
-        cml_apply_matmul_epilogue(node, out_data, out->numel) != 0) {
+        run_fused_f32(node, out_data, out->numel, true) != 0) {
         LOG_ERROR("matmul epilogue: invalid fused params");
         return -1;
     }
 
     tensor_storage_drop_if_detached(out);
-    node->is_executed = true;
-    out->is_executed  = true;
-
-    return 0;
+    return mark_executed(node);
 }
 
+#undef UNARY_LOOP
 #undef UNARY_CASE
+#undef BINARY_LOOP
+#undef BINARY_CASE
 
 static _Thread_local size_t g_cpu_exec_calls       = 0;
 static _Thread_local size_t g_total_nodes_executed = 0;
@@ -6237,8 +5422,7 @@ static int cml_run_program(const CMLExecProgram* prog) {
         case CML_DISPATCH_VULKAN: {
             CMLVulkanBackend* vk = cml_vulkan_get_backend();
             if (vk && cml_vulkan_execute_node(vk, node) == 0) {
-                node->is_executed         = true;
-                node->output->is_executed = true;
+                mark_executed(node);
                 g_total_nodes_executed++;
                 continue;
             }
@@ -6253,8 +5437,7 @@ static int cml_run_program(const CMLExecProgram* prog) {
                 _rc = cpu_execute_node(node);
             else {
                 tensor_storage_drop_if_detached(node->output);
-                node->is_executed         = true;
-                node->output->is_executed = true;
+                mark_executed(node);
             }
             break;
         case CML_DISPATCH_JIT:

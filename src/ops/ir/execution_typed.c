@@ -38,6 +38,18 @@ static Tensor* in_at(struct IRNode* node, int i) {
 }
 
 /**
+ * Add `v` to element `i` of a buffer of any dtype.
+ * @param d (void*)
+ * @param i (size_t)
+ * @param dt (DType)
+ * @param v (double)
+ * @return (void)
+ */
+static inline void add_f64(void* d, size_t i, DType dt, double v) {
+    cml_store_f64(d, i, dt, cml_load_f64(d, i, dt) + v);
+}
+
+/**
  * Resolve a possibly-negative axis against `ndim`; -1 if out of range.
  * @param dim (int)
  * @param ndim (int)
@@ -933,11 +945,7 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         if (!ad || !p || !p->perm || nd <= 0 || nd > 16)
             return -1;
         size_t in_str[16], pstr[16];
-        size_t s = 1;
-        for (int i = nd - 1; i >= 0; i--) {
-            in_str[i] = s;
-            s *= (size_t)a->shape[i];
-        }
+        strides_nd(a->shape, nd, in_str);
         for (int i = 0; i < nd; i++)
             pstr[i] = in_str[p->perm[i]];
         int coord[16] = {0};
@@ -978,11 +986,8 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         int nd          = a ? a->ndim : 0;
         if (!ad || !p || nd <= 0 || nd > 16)
             return -1;
-        size_t in_str[16], s = 1;
-        for (int d = nd - 1; d >= 0; d--) {
-            in_str[d] = s;
-            s *= (size_t)a->shape[d];
-        }
+        size_t in_str[16];
+        strides_nd(a->shape, nd, in_str);
         size_t src    = 0;
         int coord[16] = {0};
         for (int d = 0; d < nd; d++)
@@ -1010,12 +1015,8 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         if (dim < 0 || node->num_inputs < 1)
             return -1;
 
-        size_t outer = 1, inner = 1;
-        for (int d = 0; d < dim; d++)
-            outer *= (size_t)out->shape[d];
-        for (int d = dim + 1; d < out->ndim; d++)
-            inner *= (size_t)out->shape[d];
-        size_t out_count = (size_t)out->shape[dim];
+        size_t outer, out_count, inner;
+        cml_lanes_of(out, dim, &outer, &out_count, &inner);
 
         size_t placed = 0;
         for (int t = 0; t < node->num_inputs; t++) {
@@ -1046,13 +1047,9 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         Tensor* src = in_at(node, 2);
         if (!ad || !idx || !idx->data || !src || !src->data)
             return -1;
-        {
-            ScatterParams* p = (ScatterParams*)node->params;
-            int dim          = p ? p->dim : 0;
-            if (dim < 0)
-                dim += out->ndim;
-            return scatter_nd_typed(node, ad, idx, src, out, od, dim, esz);
-        }
+        ScatterParams* p = (ScatterParams*)node->params;
+        return scatter_nd_typed(node, ad, idx, src, out, od, axis_of(p ? p->dim : 0, out->ndim),
+                                esz);
     }
 
     case UOP_GATHER: {
@@ -1060,18 +1057,12 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         if (!ad || !od || !idx || !idx->data || idx->numel == 0)
             return -1;
         GatherParams* p = (GatherParams*)node->params;
-        int dim         = p ? p->dim : -1;
+        int dim         = axis_of(p ? p->dim : -1, a->ndim);
         if (dim < 0)
-            dim += a->ndim;
-        if (dim < 0 || dim >= a->ndim)
             return -1;
 
-        size_t outer = 1, inner = 1;
-        for (int d = 0; d < dim; d++)
-            outer *= (size_t)a->shape[d];
-        for (int d = dim + 1; d < a->ndim; d++)
-            inner *= (size_t)a->shape[d];
-        size_t dim_size = (size_t)a->shape[dim];
+        size_t outer, dim_size, inner;
+        cml_lanes_of(a, dim, &outer, &dim_size, &inner);
 
         size_t picks = outer == 1 ? idx->numel : outer;
         if ((outer != 1 && idx->numel != outer) || picks * inner != out->numel)
@@ -1759,76 +1750,54 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
             for (int w = 0; w < nw; w++)
                 for (int k = 0; k < ks; k++) {
                     size_t oi = b * (size_t)L + (size_t)(w * st + k);
-                    cml_store_f64(
-                        od, oi, out->dtype,
-                        cml_load_f64(od, oi, out->dtype) +
+                    add_f64(od, oi, out->dtype,
                             cml_load_f64(a->data, (b * (size_t)nw + w) * ks + k, a->dtype));
                 }
         return 0;
     }
 
-    case UOP_IM2COL: {
-        Im2colParams* p = (Im2colParams*)node->params;
-        if (!a || !a->data || !p || a->ndim != 4)
-            return -1;
-        int N = a->shape[0], C = a->shape[1], H = a->shape[2], W = a->shape[3];
-        int OH   = (H + 2 * p->ph - p->dh * (p->kh - 1) - 1) / p->sh + 1;
-        int OW   = (W + 2 * p->pw - p->dw * (p->kw - 1) - 1) / p->sw + 1;
-        size_t K = (size_t)C * p->kh * p->kw;
-        for (size_t i = 0; i < out->numel; i++)
-            cml_store_f64(od, i, out->dtype, 0.0);
-        for (int n = 0; n < N; n++)
-            for (int c = 0; c < C; c++)
-                for (int ki = 0; ki < p->kh; ki++)
-                    for (int kj = 0; kj < p->kw; kj++) {
-                        size_t col = ((size_t)c * p->kh + ki) * p->kw + kj;
-                        for (int oh = 0; oh < OH; oh++) {
-                            int ih = oh * p->sh + ki * p->dh - p->ph;
-                            if (ih < 0 || ih >= H)
-                                continue;
-                            for (int ow = 0; ow < OW; ow++) {
-                                int iw = ow * p->sw + kj * p->dw - p->pw;
-                                if (iw < 0 || iw >= W)
-                                    continue;
-                                size_t row = (size_t)(n * OH + oh) * OW + ow;
-                                size_t si  = (((size_t)n * C + c) * H + ih) * W + iw;
-                                cml_store_f64(od, row * K + col, out->dtype,
-                                              cml_load_f64(a->data, si, a->dtype));
-                            }
-                        }
-                    }
-        return 0;
-    }
-
+    case UOP_IM2COL:
     case UOP_COL2IM: {
-        Col2imParams* p = (Col2imParams*)node->params;
-        if (!a || !a->data || !p)
+        bool to_col = node->type == UOP_IM2COL;
+        if (!a || !a->data || !node->params || (to_col && a->ndim != 4))
             return -1;
-        int C = p->C, H = p->H, W = p->W;
-        int OH   = (H + 2 * p->ph - p->dh * (p->kh - 1) - 1) / p->sh + 1;
-        int OW   = (W + 2 * p->pw - p->dw * (p->kw - 1) - 1) / p->sw + 1;
-        size_t K = (size_t)C * p->kh * p->kw;
-        int N    = (OH * OW > 0) ? (int)(a->shape[0] / (OH * OW)) : 0;
+        Col2imParams g;
+        if (to_col) {
+            const Im2colParams* ip = (const Im2colParams*)node->params;
+            g = (Col2imParams){ip->kh, ip->kw, ip->sh,      ip->sw,      ip->ph,     ip->pw,
+                               ip->dh, ip->dw, a->shape[1], a->shape[2], a->shape[3]};
+        } else {
+            g = *(const Col2imParams*)node->params;
+        }
+        int C = g.C, H = g.H, W = g.W;
+        int OH   = (H + 2 * g.ph - g.dh * (g.kh - 1) - 1) / g.sh + 1;
+        int OW   = (W + 2 * g.pw - g.dw * (g.kw - 1) - 1) / g.sw + 1;
+        size_t K = (size_t)C * g.kh * g.kw;
+        int N    = to_col ? a->shape[0] : (OH * OW > 0) ? a->shape[0] / (OH * OW) : 0;
         for (size_t i = 0; i < out->numel; i++)
             cml_store_f64(od, i, out->dtype, 0.0);
         for (int n = 0; n < N; n++)
             for (int c = 0; c < C; c++)
-                for (int ki = 0; ki < p->kh; ki++)
-                    for (int kj = 0; kj < p->kw; kj++) {
-                        size_t col = ((size_t)c * p->kh + ki) * p->kw + kj;
+                for (int ki = 0; ki < g.kh; ki++)
+                    for (int kj = 0; kj < g.kw; kj++) {
+                        size_t col = ((size_t)c * g.kh + ki) * g.kw + kj;
                         for (int oh = 0; oh < OH; oh++) {
-                            int ih = oh * p->sh + ki * p->dh - p->ph;
+                            int ih = oh * g.sh + ki * g.dh - g.ph;
                             if (ih < 0 || ih >= H)
                                 continue;
                             for (int ow = 0; ow < OW; ow++) {
-                                int iw = ow * p->sw + kj * p->dw - p->pw;
+                                int iw = ow * g.sw + kj * g.dw - g.pw;
                                 if (iw < 0 || iw >= W)
                                     continue;
                                 size_t row = (size_t)(n * OH + oh) * OW + ow;
-                                size_t oi  = (((size_t)n * C + c) * H + ih) * W + iw;
-                                cml_store_f64(od, oi, out->dtype,
-                                              cml_load_f64(od, oi, out->dtype) +
-                                                  cml_load_f64(a->data, row * K + col, a->dtype));
+                                size_t px  = (((size_t)n * C + c) * H + ih) * W + iw;
+                                size_t at  = row * K + col;
+                                if (to_col)
+                                    cml_store_f64(od, at, out->dtype,
+                                                  cml_load_f64(a->data, px, a->dtype));
+                                else
+                                    add_f64(od, px, out->dtype,
+                                            cml_load_f64(a->data, at, a->dtype));
                             }
                         }
                     }
@@ -1843,12 +1812,9 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
         int dim = axis_of(p->dim, src->ndim);
         if (dim < 0)
             return -1;
-        size_t outer = 1, inner = 1;
-        for (int d = 0; d < dim; d++)
-            outer *= (size_t)src->shape[d];
-        for (int d = dim + 1; d < src->ndim; d++)
-            inner *= (size_t)src->shape[d];
-        size_t sdim = (size_t)src->shape[dim], odim = (size_t)p->dim_size;
+        size_t outer, sdim, inner;
+        cml_lanes_of(src, dim, &outer, &sdim, &inner);
+        size_t odim   = (size_t)p->dim_size;
         bool per_elem = a->numel == src->numel;
         for (size_t i = 0; i < out->numel; i++)
             cml_store_f64(od, i, out->dtype, 0.0);
@@ -1864,9 +1830,7 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                     if (k < 0 || k >= (int)odim)
                         continue;
                     size_t oi = (o * odim + (size_t)k) * inner + m;
-                    cml_store_f64(
-                        od, oi, out->dtype,
-                        cml_load_f64(od, oi, out->dtype) +
+                    add_f64(od, oi, out->dtype,
                             cml_load_f64(src->data, (o * sdim + j) * inner + m, src->dtype));
                 }
             }
@@ -1953,9 +1917,8 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                                         continue;
                                     size_t wi = (((size_t)ic * OC + oc) * KH + kh) * KW + kw;
                                     size_t oi = (((size_t)b * OC + oc) * OH + oh) * OW + ow;
-                                    cml_store_f64(od, oi, out->dtype,
-                                                  cml_load_f64(od, oi, out->dtype) +
-                                                      v * cml_load_f64(w->data, wi, w->dtype));
+                                    add_f64(od, oi, out->dtype,
+                                            v * cml_load_f64(w->data, wi, w->dtype));
                                 }
                             }
                     }
@@ -1965,9 +1928,8 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                     for (int oh = 0; oh < OH; oh++)
                         for (int ow = 0; ow < OW; ow++) {
                             size_t oi = (((size_t)b * OC + oc) * OH + oh) * OW + ow;
-                            cml_store_f64(od, oi, out->dtype,
-                                          cml_load_f64(od, oi, out->dtype) +
-                                              cml_load_f64(bi->data, (size_t)oc, bi->dtype));
+                            add_f64(od, oi, out->dtype,
+                                    cml_load_f64(bi->data, (size_t)oc, bi->dtype));
                         }
         return 0;
     }
@@ -2015,9 +1977,7 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
                                                 ((((size_t)b * OC + oc) * OD + odp) * OH + oh) *
                                                     OW +
                                                 ow;
-                                            cml_store_f64(
-                                                od, oi, out->dtype,
-                                                cml_load_f64(od, oi, out->dtype) +
+                                            add_f64(od, oi, out->dtype,
                                                     v * cml_load_f64(w->data, wi, w->dtype));
                                         }
                                     }
@@ -2026,9 +1986,7 @@ static int exec_compute(struct IRNode* node, Tensor* out) {
         if (bi && bi->data)
             for (size_t i = 0; i < out->numel; i++) {
                 size_t oc = (i / ((size_t)OD * OH * OW)) % (size_t)OC;
-                cml_store_f64(od, i, out->dtype,
-                              cml_load_f64(od, i, out->dtype) +
-                                  cml_load_f64(bi->data, oc, bi->dtype));
+                add_f64(od, i, out->dtype, cml_load_f64(bi->data, oc, bi->dtype));
             }
         return 0;
     }
@@ -2222,13 +2180,8 @@ static int typed_unview_output(Tensor* out, bool shared) {
         out->from_buffer_cache = true;
     }
     out->storage_offset = 0;
-    if (out->strides) {
-        size_t st = 1;
-        for (int d = out->ndim - 1; d >= 0; d--) {
-            out->strides[d] = st;
-            st *= (size_t)out->shape[d];
-        }
-    }
+    if (out->strides)
+        strides_nd(out->shape, out->ndim, out->strides);
     out->is_contiguous = true;
     return 0;
 }
