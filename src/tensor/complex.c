@@ -289,6 +289,8 @@ Tensor* view_as_complex(Tensor* t) {
         LOG_ERROR("view_as_complex: last dim must be 2");
         return NULL;
     }
+    if (t->requires_grad)
+        LOG_WARNING("view_as_complex: complex tensors are non-differentiable; grad will not flow");
     DType cdtype = cml_real_to_complex_dtype(t->dtype);
     int ndim     = t->ndim - 1;
     int one      = 1;

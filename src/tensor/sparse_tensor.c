@@ -1,3 +1,5 @@
+#include "tensor/numeric_internal.h"
+#include <limits.h>
 #include "tensor/sparse_tensor.h"
 #include "tensor/tensor.h"
 #include "core/logging.h"
@@ -239,6 +241,31 @@ SparseCOOData* sparse_from_dense(Tensor* dense) {
 }
 
 /**
+ * Differentiable COO to dense through the entries' flat positions.
+ * @param sparse (SparseCOOData*)
+ * @param config (const TensorConfig*)
+ * @return (Tensor*)
+ */
+static Tensor* coo_to_dense_lazy(SparseCOOData* sparse, const TensorConfig* config) {
+    int nd = sparse->dense_ndim, nnz = sparse->nnz;
+    int* at = num_ready(sparse->indices) ? cml_malloc((size_t)nnz * sizeof(int)) : NULL;
+    if (!at || tensor_numel(sparse->dense_shape, nd) >= INT_MAX) {
+        cml_free(at);
+        return NULL;
+    }
+    for (int i = 0; i < nnz; i++) {
+        at[i] = 0;
+        for (int d = 0; d < nd && at[i] >= 0; d++) {
+            int c = (int)num_at(sparse->indices, (size_t)i * nd + d), n = sparse->dense_shape[d];
+            at[i] = c < 0 || c >= n ? -1 : at[i] * n + c;
+        }
+    }
+    Tensor* out = num_scatter_sum(sparse->values, at, sparse->dense_shape, nd, config);
+    cml_free(at);
+    return out;
+}
+
+/**
  * Scatter the COO entries into a freshly-zeroed dense tensor, summing duplicate
  * coordinates. Out-of-range flat indices are skipped. Returns NULL on error.
  * @param sparse (SparseCOOData*)
@@ -250,6 +277,8 @@ Tensor* sparse_to_dense(SparseCOOData* sparse, const TensorConfig* config) {
         LOG_ERROR("sparse_to_dense: NULL input");
         return NULL;
     }
+    if (sparse->nnz > 0 && num_wants_grad(sparse->values))
+        return coo_to_dense_lazy(sparse, config);
 
     Tensor* output = tensor_zeros(sparse->dense_shape, sparse->dense_ndim, config);
     if (!output) {

@@ -1,3 +1,5 @@
+#include "tensor/numeric_internal.h"
+#include <limits.h>
 #include "tensor/sparse_tensor.h"
 #include "tensor/tensor.h"
 #include "core/logging.h"
@@ -407,6 +409,30 @@ SparseCSCData* sparse_csr_to_csc(SparseCSRData* csr) {
 }
 
 /**
+ * Differentiable scatter of CSR values into a dense [rows, cols] matrix, or summed over it.
+ * @param csr (SparseCSRData*)
+ * @param dim (int) -1 for the full sum, 0 or 1 for the axis summed away, 2 for the dense matrix
+ * @param config (const TensorConfig*)
+ * @return (Tensor*)
+ */
+static Tensor* csr_scatter_lazy(SparseCSRData* csr, int dim, const TensorConfig* config) {
+    const int32_t *crow, *cidx;
+    const float* vals;
+    csr_arrays(csr, &crow, &cidx, &vals);
+    size_t total = (size_t)csr->rows * (size_t)csr->cols;
+    int* at      = total < INT_MAX ? cml_malloc((size_t)csr->nnz * sizeof(int)) : NULL;
+    if (!at)
+        return NULL;
+    for (int r = 0; r < csr->rows; r++)
+        for (int p = crow[r]; p < crow[r + 1]; p++)
+            at[p] = dim < 0 ? 0 : (dim == 0 ? cidx[p] : (dim == 1 ? r : r * csr->cols + cidx[p]));
+    int shape[2] = {dim < 0 ? 1 : (dim == 0 ? csr->cols : csr->rows), csr->cols};
+    Tensor* out  = num_scatter_sum(csr->values, at, shape, dim == 2 ? 2 : 1, config);
+    cml_free(at);
+    return out;
+}
+
+/**
  * Scatter CSR entries into a freshly-zeroed dense tensor.
  * @param csr (SparseCSRData*)
  * @param config (const TensorConfig*)
@@ -417,6 +443,8 @@ Tensor* sparse_csr_to_dense(SparseCSRData* csr, const TensorConfig* config) {
         LOG_ERROR("sparse_csr_to_dense: NULL input");
         return NULL;
     }
+    if (csr->nnz > 0 && num_wants_grad(csr->values))
+        return csr_scatter_lazy(csr, 2, config);
     int shape[]    = {csr->rows, csr->cols};
     Tensor* output = tensor_zeros(shape, 2, config);
     if (!output) {
@@ -798,6 +826,8 @@ Tensor* sparse_sum(SparseCSRData* csr, int dim, const TensorConfig* config) {
         LOG_ERROR("sparse_sum: dim %d out of range for a 2D tensor", dim);
         return NULL;
     }
+    if (csr->nnz > 0 && num_wants_grad(csr->values))
+        return csr_scatter_lazy(csr, dim, config);
     int out_len    = dim < 0 ? 1 : (dim == 0 ? csr->cols : csr->rows);
     int shape[]    = {out_len};
     Tensor* output = tensor_zeros(shape, 1, config);

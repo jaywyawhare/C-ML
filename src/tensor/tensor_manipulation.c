@@ -1,3 +1,6 @@
+#include <limits.h>
+#include "ops/uops_internal.h"
+#include "tensor/numeric_internal.h"
 #include "tensor/tensor.h"
 #include "tensor/tensor_views.h"
 #include "tensor/tensor_manipulation.h"
@@ -167,8 +170,41 @@ static size_t gather_storage_offset(const Tensor* t, const int* idx) {
 }
 
 /**
+ * Differentiable elementwise gather: select flat positions of `input`; NULL on a bad index.
+ * @param input (Tensor*)
+ * @param indices (Tensor*) shaped like input except along dim
+ * @param dim (int)
+ * @return (Tensor*)
+ */
+static Tensor* gather_lazy(Tensor* input, Tensor* indices, int dim) {
+    int total = (int)input->numel, n = input->shape[dim], picked = indices->shape[dim];
+    size_t inner = 1;
+    for (int d = dim + 1; d < input->ndim; d++)
+        inner *= (size_t)input->shape[d];
+    int* flat = num_ready(indices) && input->numel <= INT_MAX && indices->numel <= INT_MAX
+                    ? cml_malloc((indices->numel + 1) * sizeof(int))
+                    : NULL;
+    if (!flat)
+        return NULL;
+    for (size_t i = 0; i < indices->numel; i++) {
+        double at = num_at(indices, i);
+        if (!(at >= 0.0 && at < (double)n)) {
+            LOG_ERROR("tensor_gather: index %g out of range [0, %d)", at, n);
+            cml_free(flat);
+            return NULL;
+        }
+        size_t outer = i / (inner * (size_t)picked);
+        flat[i]      = (int)((outer * (size_t)n + (size_t)at) * inner + i % inner);
+    }
+    Tensor* out = uop_index_select(uop_reshape_to(input, &total, 1), 0, flat, (int)indices->numel);
+    cml_free(flat);
+    return out ? uop_reshape_to(out, indices->shape, indices->ndim) : NULL;
+}
+
+/**
  * Gather along `dim` by `indices`. 1-D indices use the lazy uop_gather; multi-dim
- * indices take an eager path and must match `input`'s rank. NULL on error.
+ * indices must match `input`'s rank and run eagerly, or lazily when `input` is being
+ * differentiated. NULL on error.
  * @param input (Tensor*)
  * @param indices (Tensor*)
  * @param dim (int)
@@ -203,6 +239,8 @@ Tensor* tensor_gather(Tensor* input, Tensor* indices, int dim) {
             return NULL;
         }
     }
+    if (num_wants_grad(input))
+        return gather_lazy(input, indices, normalized_dim);
 
     TensorConfig config = (TensorConfig){
         .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};

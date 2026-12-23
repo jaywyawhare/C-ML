@@ -471,6 +471,10 @@ endif()
 
 set(TENSOR_SOURCES
     src/tensor/tensor.c
+    src/tensor/numeric_internal.c
+    src/tensor/tensor_linalg.c
+    src/tensor/tensor_signal.c
+    src/tensor/tensor_stats.c
     src/tensor/tensor_views.c
     src/tensor/tensor_manipulation.c
     src/tensor/tensor_compare.c
