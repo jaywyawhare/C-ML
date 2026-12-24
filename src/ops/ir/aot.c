@@ -48,7 +48,7 @@ AOTCompileOptions cml_aot_default_options(void) {
                               .function_name        = "cml_model_forward",
                               .format               = AOT_FORMAT_SHARED_LIB,
                               .position_independent = true,
-                              .runtime_index_maps   = false};
+                              .runtime_operands     = false};
     return opts;
 }
 
@@ -602,6 +602,18 @@ static bool aot_fused_operands_ok(struct IRNode* node, Tensor* output) {
 }
 
 /**
+ * Whether a fused node computes in double because an operand is not f32.
+ * @param node const struct IRNode*
+ * @return bool
+ */
+static bool aot_fused_typed(const struct IRNode* node) {
+    bool typed = node->output->dtype != DTYPE_FLOAT32;
+    for (int k = 0; k < node->num_inputs; k++)
+        typed |= node->inputs[k]->dtype != DTYPE_FLOAT32;
+    return typed;
+}
+
+/**
  * Whether a fused node has complete steps, usable operands and index maps inside those operands.
  * @param node struct IRNode*
  * @return bool
@@ -622,27 +634,190 @@ static bool aot_fused_node_ok(struct IRNode* node) {
     return true;
 }
 
+typedef enum { AOT_OPERAND_FULL, AOT_OPERAND_ONE, AOT_OPERAND_WRAP, AOT_OPERAND_MAP } AotOperand;
+
+/**
+ * Classify how a fused node reads input k; with the ops and dtypes this fixes the kernel text.
+ * @param node const struct IRNode*
+ * @param k int
+ * @return AotOperand
+ */
+static AotOperand aot_operand_class(const struct IRNode* node, int k) {
+    const FusedElementwiseParams* fp = node->params;
+    size_t n                         = node->inputs[k]->numel;
+    if (fp->in_map && fp->in_map[k])
+        return AOT_OPERAND_MAP;
+    if (n == node->output->numel)
+        return AOT_OPERAND_FULL;
+    return n == 1 ? AOT_OPERAND_ONE : AOT_OPERAND_WRAP;
+}
+
+static const char AOT_V4_PRELUDE[] =
+    "#if defined(__x86_64__) && defined(__GNUC__)\n"
+    "#define CML_V4 1\n"
+    "typedef float cml_v4 __attribute__((vector_size(16)));\n"
+    "typedef int32_t cml_v4i __attribute__((vector_size(16)));\n"
+    "typedef float cml_v4u __attribute__((vector_size(16), aligned(4), may_alias));\n"
+    "#define V4_FN(name) static inline __attribute__((unused)) cml_v4 cml_v4_##name\n"
+    "#define V4_ALL(x) ((cml_v4){(x), (x), (x), (x)})\n"
+    "#define V4_BIN(name, insn) V4_FN(name)(cml_v4 a, cml_v4 b) {\\\n"
+    "    __asm__(insn \" %1, %0\" : \"+x\"(a) : \"x\"(b)); return a; }\n"
+    "V4_BIN(add, \"addps\") V4_BIN(sub, \"subps\") V4_BIN(mul, \"mulps\")\n"
+    "V4_BIN(div, \"divps\") V4_BIN(gt_or_b, \"maxps\") V4_BIN(lt_or_b, \"minps\")\n"
+    "V4_FN(pick)(cml_v4i m, cml_v4 a, cml_v4 b) {\n"
+    "    return (cml_v4)((m & (cml_v4i)a) | (~m & (cml_v4i)b)); }\n"
+    "V4_FN(max)(cml_v4 a, cml_v4 b) {\n"
+    "    return cml_v4_pick((a != a) | (b != b), cml_v4_add(a, b), cml_v4_gt_or_b(a, b)); }\n"
+    "V4_FN(min)(cml_v4 a, cml_v4 b) {\n"
+    "    return cml_v4_pick((a != a) | (b != b), cml_v4_add(a, b), cml_v4_lt_or_b(a, b)); }\n"
+    "V4_FN(neg)(cml_v4 a) { return (cml_v4)((cml_v4i)a ^ (cml_v4i)V4_ALL(-0.0f)); }\n"
+    "V4_FN(abs)(cml_v4 a) { return (cml_v4)((cml_v4i)a & ~(cml_v4i)V4_ALL(-0.0f)); }\n"
+    "V4_FN(relu)(cml_v4 a) { return cml_v4_gt_or_b(V4_ALL(0.0f), a); }\n"
+    "V4_FN(recip)(cml_v4 a) { return cml_v4_div(V4_ALL(1.0f), a); }\n"
+    "V4_FN(sqrt)(cml_v4 a) { __asm__(\"sqrtps %0, %0\" : \"+x\"(a)); return a; }\n"
+    "V4_FN(where)(cml_v4 c, cml_v4 a, cml_v4 b) {\n"
+    "    return cml_v4_pick(c != V4_ALL(0.0f), a, b); }\n"
+    "#define V4_CMP(name, op) V4_FN(name)(cml_v4 a, cml_v4 b) {\\\n"
+    "    return (cml_v4)((a op b) & (cml_v4i)V4_ALL(1.0f)); }\n"
+    "V4_CMP(lt, <) V4_CMP(le, <=) V4_CMP(gt, >) V4_CMP(ge, >=) V4_CMP(eq, ==) V4_CMP(ne, !=)\n"
+    "#define V4_LIBM(name) V4_FN(name)(cml_v4 a) {\\\n"
+    "    __asm__(\"\" : \"+x\"(a));\\\n"
+    "    return (cml_v4){name##f(a[0]), name##f(a[1]), name##f(a[2]), name##f(a[3])}; }\n"
+    "V4_LIBM(exp) V4_LIBM(log) V4_LIBM(sin) V4_LIBM(cos) V4_LIBM(tanh)\n"
+    "V4_FN(pow)(cml_v4 a, cml_v4 b) {\n"
+    "    __asm__(\"\" : \"+x\"(a), \"+x\"(b));\n"
+    "    return (cml_v4){powf(a[0], b[0]), powf(a[1], b[1]), powf(a[2], b[2]),\n"
+    "                    powf(a[3], b[3])}; }\n"
+    "V4_FN(wrap)(const float* d, int64_t n, int64_t i) {\n"
+    "    int64_t p = i % n;\n"
+    "    if (p + 4 <= n) return *(const cml_v4u*)(d + p);\n"
+    "    return (cml_v4){d[p], d[(p + 1) % n], d[(p + 2) % n], d[(p + 3) % n]}; }\n"
+    "V4_FN(map)(const float* d, const int64_t* m, CmlIxCursor* c) {\n"
+    "    int64_t x[4];\n"
+    "    for (int l = 0; l < 4; l++) { x[l] = cml_ixmap_at(m, c); cml_ixmap_next(m, c); }\n"
+    "    return (cml_v4){d[x[0]], d[x[1]], d[x[2]], d[x[3]]}; }\n"
+    "#endif\n\n";
+
+static const char AOT_RUNTIME_PRELUDE[] =
+    "static inline __attribute__((unused)) int64_t cml_to_i64(double v) {\n"
+    "    return v != v ? 0 : v >= 9223372036854775808.0 ? INT64_MAX\n"
+    "         : v < -9223372036854775808.0 ? INT64_MIN : (int64_t)v; }\n"
+    "static inline __attribute__((unused)) uint64_t cml_to_u64(double v) {\n"
+    "    return v >= 18446744073709551616.0 ? UINT64_MAX\n"
+    "         : v >= 9223372036854775808.0 ? (uint64_t)v : (uint64_t)cml_to_i64(v); }\n"
+    "#ifdef CML_V4\n"
+    "V4_FN(cycle)(const float* d, int64_t n, int64_t* at) {\n"
+    "    int64_t p = *at, x[4];\n"
+    "    if (p + 4 < n) { *at = p + 4; return *(const cml_v4u*)(d + p); }\n"
+    "    for (int l = 0; l < 4; l++) { x[l] = p; if (++p == n) p = 0; }\n"
+    "    *at = p;\n"
+    "    return (cml_v4){d[x[0]], d[x[1]], d[x[2]], d[x[3]]}; }\n"
+    "#endif\n\n";
+
+static const char* const AOT_V4_OPS[UOP_COUNT] = {
+    [UOP_ADD] = "add",     [UOP_SUB] = "sub",     [UOP_MUL] = "mul",     [UOP_DIV] = "div",
+    [UOP_MAX] = "max",     [UOP_MINIMUM] = "min", [UOP_POW] = "pow",     [UOP_NEG] = "neg",
+    [UOP_RECIP] = "recip", [UOP_EXP] = "exp",     [UOP_LOG] = "log",     [UOP_SQRT] = "sqrt",
+    [UOP_SIN] = "sin",     [UOP_COS] = "cos",     [UOP_ABS] = "abs",     [UOP_RELU] = "relu",
+    [UOP_CMPLT] = "lt",    [UOP_CMPLE] = "le",    [UOP_CMPGT] = "gt",    [UOP_CMPGE] = "ge",
+    [UOP_CMPEQ] = "eq",    [UOP_CMPNE] = "ne",    [UOP_WHERE] = "where", [UOP_TANH] = "tanh",
+};
+
+/**
+ * Write the C expression of a FILL step's constant: a literal, or a read of the runtime constants.
+ * @param buf char*
+ * @param cap size_t
+ * @param fp const FusedElementwiseParams*
+ * @param step int
+ * @param runtime bool
+ * @return const char*
+ */
+static const char* aot_konst(char* buf, size_t cap, const FusedElementwiseParams* fp, int step,
+                             bool runtime) {
+    if (!runtime)
+        return aot_f32(buf, cap, fp->konst[step]);
+    snprintf(buf, cap, "konst[%d]", step);
+    return buf;
+}
+
+/**
+ * Emit the four-lane loop of an all-f32 fused node; it leaves `i` at the first remaining element.
+ * @param cf FILE*
+ * @param map AotBufMap*
+ * @param node struct IRNode*
+ * @param end const char* - C expression of the end element
+ * @param runtime bool - read sizes and constants from the arguments instead of baking them
+ * @return void
+ */
+static void aot_emit_fused_v4(FILE* cf, AotBufMap* map, struct IRNode* node, const char* end,
+                              bool runtime) {
+    FusedElementwiseParams* fp = node->params;
+    for (int s = 0; s < fp->num_steps; s++)
+        if (fp->op[s] == UOP_FILL ? !fp->konst : !AOT_V4_OPS[fp->op[s]])
+            return;
+    char ptr[64], lit[48];
+    fprintf(cf, "#ifdef CML_V4\n");
+    for (int k = 0; k < node->num_inputs; k++) {
+        if (aot_operand_class(node, k) != AOT_OPERAND_ONE)
+            continue;
+        aot_ptr_expr(map, node->inputs[k], ptr, sizeof(ptr));
+        fprintf(cf, "    const cml_v4 u%d = V4_ALL(((float*)%s)[0]);\n", k, ptr);
+    }
+    for (int s = 0; s < fp->num_steps; s++)
+        if (fp->op[s] == UOP_FILL)
+            fprintf(cf, "    const cml_v4 s%d = V4_ALL(%s);\n", s,
+                    aot_konst(lit, sizeof(lit), fp, s, runtime));
+    fprintf(cf, "    for (; i + 4 <= %s; i += 4) {\n", end);
+    for (int k = 0; k < node->num_inputs; k++) {
+        AotOperand cls = aot_operand_class(node, k);
+        aot_ptr_expr(map, node->inputs[k], ptr, sizeof(ptr));
+        if (cls == AOT_OPERAND_MAP)
+            fprintf(cf, "        const cml_v4 u%d = cml_v4_map((float*)%s, m%d, &c%d);\n", k, ptr,
+                    k, k);
+        else if (cls == AOT_OPERAND_FULL)
+            fprintf(cf, "        const cml_v4 u%d = *(const cml_v4u*)((float*)%s + i);\n", k, ptr);
+        else if (cls == AOT_OPERAND_WRAP && runtime)
+            fprintf(cf, "        const cml_v4 u%d = cml_v4_cycle((float*)%s, n%d, &p%d);\n", k, ptr,
+                    k, k);
+        else if (cls == AOT_OPERAND_WRAP)
+            fprintf(cf, "        const cml_v4 u%d = cml_v4_wrap((float*)%s, %zu, i);\n", k, ptr,
+                    node->inputs[k]->numel);
+    }
+    for (int s = 0; s < fp->num_steps; s++) {
+        if (fp->op[s] == UOP_FILL)
+            continue;
+        fprintf(cf, "        const cml_v4 s%d = cml_v4_%s(", s, AOT_V4_OPS[fp->op[s]]);
+        int refs[3] = {fp->a[s], fp->b[s], fp->c[s]};
+        for (int k = 0; k < 3 && refs[k] != FUSED_UNUSED_REF; k++)
+            fprintf(cf, "%s%c%d", k ? ", " : "", refs[k] < 0 ? 's' : 'u',
+                    refs[k] < 0 ? -(refs[k] + 1) : refs[k]);
+        fprintf(cf, ");\n");
+    }
+    aot_ptr_expr(map, node->output, ptr, sizeof(ptr));
+    fprintf(cf, "        *(cml_v4u*)((float*)%s + i) = s%d;\n    }\n#endif\n", ptr,
+            fp->num_steps - 1);
+}
+
 /**
  * Emit a fused elementwise loop into the C file; false if the node cannot be emitted.
  * @param cf FILE*
  * @param map AotBufMap*
  * @param node struct IRNode*
- * @param index_base int - first input slot holding index maps, negative to bake them in
+ * @param index_base int - first input slot of the runtime operands, negative to bake them in
  * @return bool
  */
 static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int index_base) {
     if (!aot_fused_node_ok(node))
         return false;
     FusedElementwiseParams* fp = node->params;
-    bool typed                 = node->output->dtype != DTYPE_FLOAT32;
-    for (int k = 0; k < node->num_inputs; k++)
-        typed |= node->inputs[k]->dtype != DTYPE_FLOAT32;
+    bool typed                 = aot_fused_typed(node);
+    bool runtime               = index_base >= 0;
     fprintf(cf, "    {\n");
-    const char* start = index_base >= 0 ? "outputs[0]->sizes[1]" : "0";
+    const char* start = runtime ? "outputs[0]->sizes[1]" : "0";
     for (int k = 0; fp->in_map && k < node->num_inputs; k++) {
         if (!fp->in_map[k])
             continue;
-        if (index_base >= 0) {
+        if (runtime) {
             fprintf(cf, "    const int64_t* m%d = (const int64_t*)inputs[%d]->aligned;\n", k,
                     index_base++);
         } else {
@@ -654,11 +829,23 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
         fprintf(cf, "    CmlIxCursor c%d;\n    cml_ixmap_seek(m%d, &c%d, %s);\n", k, k, k, start);
     }
     const char* compute_type = typed ? "double" : "float";
-    if (index_base >= 0)
-        fprintf(cf,
-                "    for (int64_t i = outputs[0]->sizes[1]; i < outputs[0]->sizes[2]; i++) {\n");
+    char end[32]             = "end";
+    if (runtime)
+        fprintf(cf, "    const int64_t end = outputs[0]->sizes[2];\n");
     else
-        fprintf(cf, "    for (int64_t i = 0; i < %zu; i++) {\n", node->output->numel);
+        snprintf(end, sizeof(end), "%zu", node->output->numel);
+    if (runtime && fp->konst)
+        fprintf(cf, "    const float* konst = inputs[%d]->aligned;\n    (void)konst;\n",
+                index_base);
+    for (int k = 0; runtime && k < node->num_inputs; k++)
+        if (aot_operand_class(node, k) == AOT_OPERAND_WRAP)
+            fprintf(cf,
+                    "    const int64_t n%d = inputs[%d]->sizes[0];\n    int64_t p%d = %s %% n%d;\n",
+                    k, aot_map_find(map, node->inputs[k])->index, k, start, k);
+    fprintf(cf, "    int64_t i = %s;\n", start);
+    if (!typed && (runtime || node->output->numel >= 4))
+        aot_emit_fused_v4(cf, map, node, end, runtime);
+    fprintf(cf, "    for (; i < %s; i++) {\n", end);
     for (int k = 0; fp->in_map && k < node->num_inputs; k++)
         if (fp->in_map[k])
             fprintf(cf, "        const int64_t x%d = cml_ixmap_at(m%d, &c%d);\n", k, k, k);
@@ -673,7 +860,7 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
                 return false;
             char lit[48];
             fprintf(cf, "        volatile %s r%d = %s;\n", compute_type, step,
-                    aot_f32(lit, sizeof(lit), fp->konst[step]));
+                    aot_konst(lit, sizeof(lit), fp, step, runtime));
             continue;
         }
         int arity = op == UOP_WHERE ? 3 : binary ? 2 : 1;
@@ -693,12 +880,15 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
                 aot_ptr_expr(map, node->inputs[ref], ptr, sizeof(ptr));
                 Tensor* in = node->inputs[ref];
                 char at[32];
-                if (fp->in_map && fp->in_map[ref])
+                AotOperand cls = aot_operand_class(node, ref);
+                if (cls == AOT_OPERAND_MAP)
                     snprintf(at, sizeof(at), "x%d", ref);
-                else if (in->numel == node->output->numel)
+                else if (cls == AOT_OPERAND_FULL)
                     snprintf(at, sizeof(at), "i");
-                else if (in->numel == 1)
+                else if (cls == AOT_OPERAND_ONE)
                     snprintf(at, sizeof(at), "0");
+                else if (runtime)
+                    snprintf(at, sizeof(at), "p%d", ref);
                 else
                     snprintf(at, sizeof(at), "i %% %zu", in->numel);
                 const char* storage = aot_dtype_name(in->dtype);
@@ -746,7 +936,9 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
                                    node->output->dtype == DTYPE_FLOAT64 ||
                                    node->output->dtype == DTYPE_BOOL
                                      ? ""
-                                     : "(int64_t)";
+                                 : !runtime                            ? "(int64_t)"
+                                 : node->output->dtype == DTYPE_UINT64 ? "cml_to_u64"
+                                                                       : "cml_to_i64";
         const char* narrow     = aot_dtype_narrow(node->output->dtype);
         if (narrow)
             fprintf(cf, "        ((%s*)%s)[i] = %s((float)r%d);\n",
@@ -757,6 +949,9 @@ static bool aot_emit_fused(FILE* cf, AotBufMap* map, struct IRNode* node, int in
         for (int k = 0; fp->in_map && k < node->num_inputs; k++)
             if (fp->in_map[k])
                 fprintf(cf, "        cml_ixmap_next(m%d, &c%d);\n", k, k);
+        for (int k = 0; runtime && k < node->num_inputs; k++)
+            if (aot_operand_class(node, k) == AOT_OPERAND_WRAP)
+                fprintf(cf, "        if (++p%d == n%d) p%d = 0;\n", k, k, k);
         fprintf(cf, "    } }\n");
     }
     return true;
@@ -914,15 +1109,19 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
                 math_ops[k], math_ops[k]);
     fprintf(cf, "#define pow(x,y) _Generic((x), float: powf, default: pow)(x,y)\n");
 
+    fputs(AOT_V4_PRELUDE, cf);
+    if (opts->runtime_operands)
+        fputs(AOT_RUNTIME_PRELUDE, cf);
     fprintf(cf, AOT_MEMREF_DECL, "MemRef");
     {
         Tensor* o = tail->output;
+        int ndim  = opts->runtime_operands ? 0 : o->ndim;
         fprintf(cf, "const int cml_model_output_dtype = %d;\n", (int)o->dtype);
-        fprintf(cf, "const int cml_model_output_ndim = %d;\n", o->ndim);
+        fprintf(cf, "const int cml_model_output_ndim = %d;\n", ndim);
         fprintf(cf, "const int cml_model_output_shape[] = {");
-        for (int d = 0; d < o->ndim; d++)
+        for (int d = 0; d < ndim; d++)
             fprintf(cf, "%s%d", d ? ", " : "", o->shape[d]);
-        fprintf(cf, "%s};\n\n", o->ndim ? "" : "0");
+        fprintf(cf, "%s};\n\n", ndim ? "" : "0");
         const char* field[] = {"numel", "dtype"};
         fprintf(cf, "const int cml_model_num_inputs = %d;\n", num_inputs);
         for (int f = 0; f < 2; f++) {
@@ -930,8 +1129,9 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
             for (int i = 0; i < map.count; i++)
                 if (map.items[i].kind == AOT_KIND_INPUT)
                     fprintf(cf, "%lld, ",
-                            f ? (long long)map.items[i].t->dtype
-                              : (long long)map.items[i].t->numel);
+                            f                        ? (long long)map.items[i].t->dtype
+                            : opts->runtime_operands ? 0LL
+                                                     : (long long)map.items[i].t->numel);
             fprintf(cf, "0};\n");
         }
     }
@@ -1035,7 +1235,7 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
 
         switch (node->type) {
         case UOP_FUSED_ELEMENTWISE:
-            emit_ok = aot_emit_fused(cf, &map, node, opts->runtime_index_maps ? num_inputs : -1);
+            emit_ok = aot_emit_fused(cf, &map, node, opts->runtime_operands ? num_inputs : -1);
             break;
         case UOP_CLAMP: {
             ClampParams* p = (ClampParams*)node->params;
@@ -1622,8 +1822,8 @@ typedef int (*AotFusedFn)(AotMemRef**, AotMemRef**);
 
 typedef struct {
     AotFusedFn fn;
-    AotMemRef desc[64];
-    AotMemRef* in[64];
+    AotMemRef desc[65];
+    AotMemRef* in[65];
     AotMemRef out;
     int n;
 } AotFusedLaunch;
@@ -1713,18 +1913,21 @@ static bool aot_file_equals(const char* path, const char* data, size_t len) {
 }
 
 /**
- * Load the kernel built from `source` from the disk cache, compiling and storing it on a miss.
+ * Load the kernel built from `source` from the disk cache; a miss compiles it if asked to.
  * @param graph (struct CMLGraph*)
  * @param opts (const AOTCompileOptions*)
  * @param key (uint64_t)
  * @param source (const char*)
  * @param source_len (size_t)
+ * @param compile (bool)
  * @return (CMLAOTModel*)
  */
 static CMLAOTModel* aot_compile_cached(struct CMLGraph* graph, const AOTCompileOptions* opts,
-                                       uint64_t key, const char* source, size_t source_len) {
+                                       uint64_t key, const char* source, size_t source_len,
+                                       bool compile) {
     char dir[320], so_path[400], src_path[400];
-    if (aot_disk_dir(dir, sizeof(dir))) {
+    bool disk = aot_disk_dir(dir, sizeof(dir)) != NULL;
+    if (disk) {
         snprintf(so_path, sizeof(so_path), "%s/%016llx.so", dir, (unsigned long long)key);
         snprintf(src_path, sizeof(src_path), "%s/%016llx.c", dir, (unsigned long long)key);
         if (aot_file_equals(src_path, source, source_len)) {
@@ -1732,6 +1935,10 @@ static CMLAOTModel* aot_compile_cached(struct CMLGraph* graph, const AOTCompileO
             if (m)
                 return m;
         }
+    }
+    if (!compile)
+        return NULL;
+    if (disk) {
         char tmp_so[440], tmp_src[440];
         snprintf(tmp_so, sizeof(tmp_so), "%s.%ld.tmp", so_path, (long)getpid());
         snprintf(tmp_src, sizeof(tmp_src), "%s.%ld.tmp", src_path, (long)getpid());
@@ -1761,53 +1968,38 @@ static CMLAOTModel* aot_compile_cached(struct CMLGraph* graph, const AOTCompileO
 }
 
 /**
- * Serialize all the fused emitter reads into a cache key; caller frees, NULL if not emittable.
+ * Serialize all the fused emitter reads into a cache key; caller frees, NULL if out of memory.
  * @param node (struct IRNode*)
  * @param len_out (size_t*)
  * @return (char*)
  */
 static char* aot_fused_key(struct IRNode* node, size_t* len_out) {
     FusedElementwiseParams* fp = node->params;
-    Tensor* out                = node->output;
     int ns = fp->num_steps, ni = node->num_inputs;
-    size_t len = 5 * sizeof(int) + sizeof(size_t) + (size_t)out->ndim * sizeof(int) +
-                 (size_t)ni * (3 * sizeof(int) + sizeof(size_t)) +
-                 (size_t)ns * (sizeof(UOpType) + 3 * sizeof(int) + sizeof(float));
-    char* key = malloc(len);
+    *len_out = (size_t)(4 + 3 * ni + 4 * ns) * sizeof(int);
+    int* key = malloc(*len_out);
     if (!key)
         return NULL;
-    char* w = key;
-#define AOT_KEY_PUT(ptr, n)                                                                        \
-    do {                                                                                           \
-        if ((n) > 0)                                                                               \
-            memcpy(w, (ptr), (n));                                                                 \
-        w += (n);                                                                                  \
-    } while (0)
-    int head[5] = {(int)out->dtype, out->ndim, ni, ns, fp->konst != NULL};
-    AOT_KEY_PUT(head, sizeof(head));
-    AOT_KEY_PUT(&out->numel, sizeof(size_t));
-    AOT_KEY_PUT(out->shape, (size_t)out->ndim * sizeof(int));
+    int* w = key;
+    *w++   = (int)node->output->dtype;
+    *w++   = ni;
+    *w++   = ns;
+    *w++   = fp->konst != NULL;
     for (int k = 0; k < ni; k++) {
-        Tensor* in = node->inputs[k];
-        int first  = k;
-        for (int j = 0; j < k; j++)
-            if (node->inputs[j] == in) {
-                first = j;
-                break;
-            }
-        int desc[3] = {(int)in->dtype, first, fp->in_map && fp->in_map[k]};
-        AOT_KEY_PUT(desc, sizeof(desc));
-        AOT_KEY_PUT(&in->numel, sizeof(size_t));
+        int first = 0;
+        while (node->inputs[first] != node->inputs[k])
+            first++;
+        *w++ = (int)node->inputs[k]->dtype;
+        *w++ = first;
+        *w++ = (int)aot_operand_class(node, k);
     }
-    AOT_KEY_PUT(fp->op, (size_t)ns * sizeof(UOpType));
-    AOT_KEY_PUT(fp->a, (size_t)ns * sizeof(int));
-    AOT_KEY_PUT(fp->b, (size_t)ns * sizeof(int));
-    AOT_KEY_PUT(fp->c, (size_t)ns * sizeof(int));
-    if (fp->konst)
-        AOT_KEY_PUT(fp->konst, (size_t)ns * sizeof(float));
-#undef AOT_KEY_PUT
-    *len_out = (size_t)(w - key);
-    return key;
+    for (int s = 0; s < ns; s++) {
+        *w++ = (int)fp->op[s];
+        *w++ = fp->a[s];
+        *w++ = fp->b[s];
+        *w++ = fp->c[s];
+    }
+    return (char*)key;
 }
 
 /**
@@ -1831,16 +2023,73 @@ static CMLAOTModel* aot_cache_get(CMLKernelCache* cache, uint64_t key, const cha
     }
     return NULL;
 }
+
+#define AOT_REPAY_WORK_TYPED (UINT64_C(1) << 23)
+#define AOT_REPAY_WORK_F32 (UINT64_C(1) << 28)
+#define AOT_F32_KERNEL_MIN_ELEMS 1024
+
+typedef enum { AOT_WORK_WAIT, AOT_WORK_PROBE, AOT_WORK_COMPILE } AotWork;
+
+/**
+ * Whether a compiled kernel can beat the interpreter on this fused node.
+ * @param node const struct IRNode*
+ * @return bool
+ */
+static bool aot_kernel_can_win(const struct IRNode* node) {
+    const FusedElementwiseParams* fp = node->params;
+    if (aot_fused_typed(node))
+        return true;
+    if (node->output->numel < AOT_F32_KERNEL_MIN_ELEMS ||
+        node->output->numel >= CML_CPU_PARALLEL_MIN)
+        return false;
+    for (int s = 0; s < fp->num_steps; s++)
+        if (fp->op[s] == UOP_EXP || fp->op[s] == UOP_LOG || fp->op[s] == UOP_TANH ||
+            fp->op[s] == UOP_SIN || fp->op[s] == UOP_POW)
+            return false;
+    return true;
+}
+
+/**
+ * Charge one interpreted run to an expression; caller holds g_aot_cache_lock.
+ * @param node const struct IRNode*
+ * @param key uint64_t
+ * @return AotWork - probe the disk on first sight, compile once the work would have repaid it
+ */
+static AotWork aot_charge_work(const struct IRNode* node, uint64_t key) {
+    static struct {
+        uint64_t key, work;
+    } seen[1024 + 8];
+    const FusedElementwiseParams* fp = node->params;
+    uint64_t limit = aot_fused_typed(node) ? AOT_REPAY_WORK_TYPED : AOT_REPAY_WORK_F32;
+    size_t at      = key % 1024;
+    for (size_t s = at, base = at; s < base + 8; s++) {
+        if (seen[s].key == key) {
+            at = s;
+            break;
+        }
+        if (seen[s].work < seen[at].work)
+            at = s;
+    }
+    bool first = seen[at].key != key;
+    seen[at].work =
+        (first ? 0 : seen[at].work) + (uint64_t)node->output->numel * (uint64_t)fp->num_steps;
+    seen[at].key = key;
+    if (seen[at].work < limit)
+        return first ? AOT_WORK_PROBE : AOT_WORK_WAIT;
+    seen[at].key = seen[at].work = 0;
+    return AOT_WORK_COMPILE;
+}
 #endif
 
 /**
- * Compile a fused elementwise node to a native kernel, reusing the memory and disk caches.
+ * Find a fused node's kernel in memory or on disk, compiling it now or once its work repays that.
  * @param node struct IRNode*
+ * @param now bool
  * @return CMLAOTModel*
  */
-CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
+static CMLAOTModel* aot_fused_model(struct IRNode* node, bool now) {
 #ifdef CML_HAS_LLVM_BACKEND
-    if (!aot_fused_node_ok(node))
+    if (!aot_fused_node_ok(node) || (!now && !aot_kernel_can_win(node)))
         return NULL;
     size_t desc_len = 0;
     char* desc      = aot_fused_key(node, &desc_len);
@@ -1856,20 +2105,21 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
     CMLKernelEntry* entry;
     pthread_mutex_lock(&g_aot_cache_lock);
     CMLAOTModel* cached = aot_cache_get(cache, key, desc, desc_len, &entry);
+    AotWork work        = cached || now ? AOT_WORK_COMPILE : aot_charge_work(node, key);
     pthread_mutex_unlock(&g_aot_cache_lock);
-    if (cached) {
+    if (cached || work == AOT_WORK_WAIT) {
         free(desc);
         return cached;
     }
 
-    struct IRNode copy      = *node;
-    copy.next               = NULL;
-    struct CMLGraph graph   = {.head = &copy, .tail = &copy, .node_count = 1};
-    AOTCompileOptions opts  = cml_aot_default_options();
-    opts.runtime_index_maps = true;
-    char* source            = NULL;
-    size_t source_len       = 0;
-    FILE* mem               = open_memstream(&source, &source_len);
+    struct IRNode copy     = *node;
+    copy.next              = NULL;
+    struct CMLGraph graph  = {.head = &copy, .tail = &copy, .node_count = 1};
+    AOTCompileOptions opts = cml_aot_default_options();
+    opts.runtime_operands  = true;
+    char* source           = NULL;
+    size_t source_len      = 0;
+    FILE* mem              = open_memstream(&source, &source_len);
     bool emitted = mem && aot_emit_source(mem, &graph, &opts, opts.function_name, NULL, 0);
     if (mem)
         fclose(mem);
@@ -1877,7 +2127,7 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
         emitted
             ? aot_compile_cached(&graph, &opts,
                                  cml_fnv1a_bytes((uint64_t)CML_KERNEL_CPU_AOT, source, source_len),
-                                 source, source_len)
+                                 source, source_len, work == AOT_WORK_COMPILE)
             : NULL;
     free(source);
     if (!model) {
@@ -1899,10 +2149,24 @@ CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) {
     pthread_mutex_unlock(&g_aot_cache_lock);
     return model;
 #else
-    (void)node;
+    (void)node, (void)now;
     return NULL;
 #endif
 }
+
+/**
+ * Compile a fused elementwise node to a native kernel, reusing the memory and disk caches.
+ * @param node struct IRNode*
+ * @return CMLAOTModel*
+ */
+CMLAOTModel* cml_aot_compile_fused(struct IRNode* node) { return aot_fused_model(node, true); }
+
+/**
+ * Return the kernel to run a fused node with, or NULL while the interpreter is the better choice.
+ * @param node struct IRNode*
+ * @return CMLAOTModel*
+ */
+CMLAOTModel* cml_aot_select_fused(struct IRNode* node) { return aot_fused_model(node, false); }
 
 /**
  * Run a compiled fused kernel with distinct inputs; 1 when buffers no longer allow it.
@@ -1919,12 +2183,14 @@ int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* outpu
     if (!aot_fused_operands_ok(node, output))
         return 1;
     if (!output->data && output->numel > 0) {
-        output->data      = cml_calloc(output->numel, cml_dtype_size(output->dtype));
+        output->data      = cml_malloc(output->numel * cml_dtype_size(output->dtype));
         output->owns_data = true;
     }
     if (!output->data)
         return -1;
-    AotFusedLaunch L = {.fn = (AotFusedFn)model->forward_fn};
+    AotFusedLaunch L;
+    L.fn = (AotFusedFn)model->forward_fn;
+    L.n  = 0;
     Tensor* uniq[32];
     for (int k = 0; k < node->num_inputs; k++) {
         Tensor* in = node->inputs[k];
@@ -1942,6 +2208,8 @@ int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* outpu
     for (int k = 0; k < node->num_inputs && fp->in_map; k++)
         if (fp->in_map[k])
             L.desc[L.n++] = aot_memref(fp->in_map[k], fp->in_map[k][0]);
+    if (fp->konst)
+        L.desc[L.n++] = aot_memref(fp->konst, fp->num_steps);
     for (int i = 0; i < L.n; i++)
         L.in[i] = &L.desc[i];
     L.out = aot_memref(output->data, (int64_t)output->numel);

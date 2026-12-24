@@ -39,7 +39,7 @@ typedef struct {
     const char* function_name;
     AOTOutputFormat format;
     bool position_independent;
-    bool runtime_index_maps;
+    bool runtime_operands;
 } AOTCompileOptions;
 
 typedef struct CMLAOTModel {
@@ -87,6 +87,7 @@ int cml_aot_execute(CMLAOTModel* model, Tensor** inputs, int num_inputs, Tensor*
                     int num_outputs);
 void cml_aot_free(CMLAOTModel* model);
 CMLAOTModel* cml_aot_compile_fused(struct IRNode* node);
+CMLAOTModel* cml_aot_select_fused(struct IRNode* node);
 int cml_aot_execute_fused(CMLAOTModel* model, struct IRNode* node, Tensor* output);
 int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* function_name);
 
