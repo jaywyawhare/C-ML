@@ -120,26 +120,17 @@ static Tensor* swiglu_ffn(Tensor* x, Tensor* gate_proj, Tensor* up_proj, Tensor*
     if (!x || !gate_proj || !up_proj || !down_proj)
         return NULL;
 
-    Tensor* gate_out = uop_matmul(x, gate_proj);
-    if (!gate_out)
-        return NULL;
-
-    Tensor* gate_activated = uop_silu(gate_out);
-    if (!gate_activated)
-        return NULL;
-
-    Tensor* up_out = uop_matmul(x, up_proj);
-    if (!up_out)
-        return NULL;
-
-    Tensor* combined = uop_mul(gate_activated, up_out);
-    if (!combined)
-        return NULL;
-
-    Tensor* output = uop_matmul(combined, down_proj);
+    Tensor* gate_out       = uop_matmul(x, gate_proj);
+    Tensor* gate_activated = gate_out ? uop_silu(gate_out) : NULL;
+    Tensor* up_out         = gate_activated ? uop_matmul(x, up_proj) : NULL;
+    Tensor* combined       = up_out ? uop_mul(gate_activated, up_out) : NULL;
+    Tensor* output         = combined ? uop_matmul(combined, down_proj) : NULL;
     if (output)
         tensor_ensure_executed(output);
-
+    tensor_free(combined);
+    tensor_free(up_out);
+    tensor_free(gate_activated);
+    tensor_free(gate_out);
     return output;
 }
 
@@ -586,6 +577,87 @@ static Tensor* embed_tokens_lookup(Tensor* embed, const int* token_ids, int seq_
 }
 
 /**
+ * Reshape @p t to one batch of heads and apply rotary embeddings to it in place.
+ * @param t (Tensor*) - [seq, heads*dim]
+ * @param heads (int)
+ * @param start_pos (int)
+ * @param rope (const CMLRoPEConfig*)
+ * @return (bool)
+ */
+static bool rope_rows(Tensor* t, int heads, int start_pos, const CMLRoPEConfig* rope) {
+    int shape[]  = {1, t->shape[0], heads, rope->dim};
+    Tensor* view = tensor_reshape(t, shape, 4);
+    bool ok      = view && cml_rope_forward(view, start_pos, rope);
+    tensor_free(view);
+    return ok;
+}
+
+/**
+ * Cached causal self-attention over @p normed, projected back to the hidden size.
+ * @param model (CMLLLaMAModel*)
+ * @param layer (CMLLLaMALayer*)
+ * @param normed (Tensor*)
+ * @param start_pos (int) - position of the first token in the KV cache
+ * @return (Tensor*)
+ */
+static Tensor* llama_attention(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tensor* normed,
+                               int start_pos) {
+    const CMLLLaMAConfig* cfg = &model->config;
+    int head_dim              = cfg->hidden_size / cfg->num_heads;
+    CMLRoPEConfig rope        = {
+               .dim = head_dim, .max_seq_len = cfg->max_seq_len, .base = cfg->rope_theta};
+    CMLGQAConfig gqa = {.num_heads    = cfg->num_heads,
+                        .num_kv_heads = cfg->num_kv_heads,
+                        .head_dim     = head_dim,
+                        .scale        = 0.0f,
+                        .causal       = true};
+    Tensor* weight[] = {layer->q_proj, layer->k_proj, layer->v_proj};
+    Tensor *qkv[3] = {0}, *batched[3] = {0}, *attn = NULL, *flat = NULL, *out = NULL;
+
+    bool ok = true;
+    for (int i = 0; i < 3 && ok; i++) {
+        qkv[i] = uop_matmul(normed, weight[i]);
+        ok     = qkv[i] && tensor_ensure_executed(qkv[i]) == 0;
+    }
+    ok = ok && rope_rows(qkv[0], cfg->num_heads, start_pos, &rope) &&
+         rope_rows(qkv[1], cfg->num_kv_heads, start_pos, &rope);
+    for (int i = 0; i < 3 && ok; i++) {
+        int shape[] = {1, qkv[i]->shape[0], qkv[i]->shape[1]};
+        batched[i]  = tensor_reshape(qkv[i], shape, 3);
+        ok          = batched[i] != NULL;
+    }
+    if (ok)
+        attn = cml_gqa_forward_cached(batched[0], batched[1], batched[2], layer->kv_cache, &gqa);
+    if (attn)
+        flat = tensor_reshape(attn, (int[]){attn->shape[1], attn->shape[2]}, 2);
+    if (flat)
+        out = uop_matmul(flat, layer->o_proj);
+    if (out)
+        tensor_ensure_executed(out);
+    tensor_free(flat);
+    tensor_free(attn);
+    for (int i = 0; i < 3; i++) {
+        tensor_free(batched[i]);
+        tensor_free(qkv[i]);
+    }
+    return out;
+}
+
+/**
+ * Add @p delta to @p base and free @p delta.
+ * @param base (Tensor*)
+ * @param delta (Tensor*) - may be NULL, giving NULL
+ * @return (Tensor*)
+ */
+static Tensor* add_residual(Tensor* base, Tensor* delta) {
+    Tensor* sum = delta ? uop_add(base, delta) : NULL;
+    if (sum)
+        tensor_ensure_executed(sum);
+    tensor_free(delta);
+    return sum;
+}
+
+/**
  * Run one decoder layer: cached causal attention, then the FFN, each with pre-norm and residual.
  * @param model (CMLLLaMAModel*)
  * @param layer (CMLLLaMALayer*)
@@ -595,100 +667,18 @@ static Tensor* embed_tokens_lookup(Tensor* embed, const int* token_ids, int seq_
  */
 static Tensor* llama_layer_run(CMLLLaMAModel* model, CMLLLaMALayer* layer, Tensor* hidden,
                                int start_pos) {
-    const CMLLLaMAConfig* cfg = &model->config;
-    int head_dim              = cfg->hidden_size / cfg->num_heads;
-
-    Tensor* normed = rms_norm(hidden, layer->input_layernorm, cfg->rms_norm_eps);
-    if (!normed)
-        return NULL;
-
-    Tensor* Q = uop_matmul(normed, layer->q_proj);
-    Tensor* K = uop_matmul(normed, layer->k_proj);
-    Tensor* V = uop_matmul(normed, layer->v_proj);
-    if (Q)
-        tensor_ensure_executed(Q);
-    if (K)
-        tensor_ensure_executed(K);
-    if (V)
-        tensor_ensure_executed(V);
-
-    if (!Q || !K || !V)
-        return NULL;
-
-    CMLRoPEConfig rope_cfg = {
-        .dim = head_dim, .max_seq_len = cfg->max_seq_len, .base = cfg->rope_theta};
-
-    int rope_seq    = Q->shape[0];
-    int q_rope_4d[] = {1, rope_seq, cfg->num_heads, head_dim};
-    int k_rope_4d[] = {1, rope_seq, cfg->num_kv_heads, head_dim};
-    Tensor* Q_view  = tensor_reshape(Q, q_rope_4d, 4);
-    Tensor* K_view  = tensor_reshape(K, k_rope_4d, 4);
-    bool rope_ok    = Q_view && K_view && cml_rope_forward(Q_view, start_pos, &rope_cfg) &&
-                   cml_rope_forward(K_view, start_pos, &rope_cfg);
-    if (Q_view)
-        tensor_free(Q_view);
-    if (K_view)
-        tensor_free(K_view);
-    if (!rope_ok)
-        return NULL;
-    Tensor* Q_rope = Q;
-    Tensor* K_rope = K;
-
-    CMLGQAConfig gqa_cfg = {.num_heads    = cfg->num_heads,
-                            .num_kv_heads = cfg->num_kv_heads,
-                            .head_dim     = head_dim,
-                            .scale        = 0.0f,
-                            .causal       = true};
-
-    int seq_len = Q_rope->shape[0];
-    int q_3d[]  = {1, seq_len, Q_rope->shape[Q_rope->ndim - 1]};
-    int k_3d[]  = {1, seq_len, K_rope->shape[K_rope->ndim - 1]};
-    int v_3d[]  = {1, seq_len, V->shape[V->ndim - 1]};
-
-    Tensor* Q3 = tensor_reshape(Q_rope, q_3d, 3);
-    Tensor* K3 = tensor_reshape(K_rope, k_3d, 3);
-    Tensor* V3 = tensor_reshape(V, v_3d, 3);
-
-    Tensor* attn_out = cml_gqa_forward_cached(Q3, K3, V3, layer->kv_cache, &gqa_cfg);
-    tensor_free(Q3);
-    tensor_free(K3);
-    tensor_free(V3);
-
-    if (!attn_out)
-        return NULL;
-
-    int out_2d[]    = {attn_out->shape[1], attn_out->shape[2]};
-    Tensor* attn_2d = tensor_reshape(attn_out, out_2d, 2);
-
-    Tensor* attn_proj = uop_matmul(attn_2d, layer->o_proj);
-    if (attn_proj)
-        tensor_ensure_executed(attn_proj);
-    tensor_free(attn_2d);
-    tensor_free(attn_out);
-    if (!attn_proj)
-        return NULL;
-
-    Tensor* residual1 = uop_add(hidden, attn_proj);
-    if (residual1)
-        tensor_ensure_executed(residual1);
-    if (!residual1)
-        return NULL;
-
-    Tensor* normed2 = rms_norm(residual1, layer->post_attn_layernorm, cfg->rms_norm_eps);
-    if (!normed2)
-        return NULL;
-
-    Tensor* ffn_out = swiglu_ffn(normed2, layer->gate_proj, layer->up_proj, layer->down_proj);
-    if (ffn_out)
-        tensor_ensure_executed(ffn_out);
-    if (!ffn_out)
-        return NULL;
-
-    Tensor* output = uop_add(residual1, ffn_out);
-    if (output)
-        tensor_ensure_executed(output);
-
-    return output;
+    float eps      = model->config.rms_norm_eps;
+    Tensor* normed = rms_norm(hidden, layer->input_layernorm, eps);
+    Tensor* mid =
+        normed ? add_residual(hidden, llama_attention(model, layer, normed, start_pos)) : NULL;
+    tensor_free(normed);
+    normed      = mid ? rms_norm(mid, layer->post_attn_layernorm, eps) : NULL;
+    Tensor* out = normed ? add_residual(mid, swiglu_ffn(normed, layer->gate_proj, layer->up_proj,
+                                                        layer->down_proj))
+                         : NULL;
+    tensor_free(normed);
+    tensor_free(mid);
+    return out;
 }
 
 /**

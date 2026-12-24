@@ -10,6 +10,7 @@
 #include "core/gguf_quant.h"
 #include "core/threefry.h"
 #include "alloc/cml_allocator.h"
+#include "ops/ir/internal.h"
 #include "test_harness.h"
 #include "llama_test_model.h"
 
@@ -145,6 +146,32 @@ static int test_forward_single_token(void) {
     }
     int ok = logits->ndim == 2 && logits->shape[0] == 1 && logits->shape[1] == cfg.vocab_size;
     tensor_free(logits);
+    cml_llama_free(model);
+    return ok;
+}
+
+/**
+ * Decoding must free every intermediate: the graph keeps no more results after many tokens.
+ * @return (int)
+ */
+static int test_forward_frees_intermediates(void) {
+    CMLLLaMAConfig cfg   = tiny_test_config();
+    CMLLLaMAModel* model = cml_llama_create(&cfg);
+    if (!model || init_model_random(model) != 0) {
+        cml_llama_free(model);
+        return 0;
+    }
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    int before = 0, ok = 1;
+    for (int i = 0; ok && i < 12; i++) {
+        int token      = i;
+        Tensor* logits = cml_llama_forward(model, &token, 1);
+        ok             = logits && tensor_data_ptr(logits);
+        tensor_free(logits);
+        if (i == 2)
+            before = ir->detached_count;
+    }
+    ok = ok && ir->detached_count <= before;
     cml_llama_free(model);
     return ok;
 }
@@ -688,6 +715,7 @@ int main(void) {
 
     TEST(forward_basic);
     TEST(forward_single_token);
+    TEST(forward_frees_intermediates);
     TEST(forward_no_weights);
     TEST(forward_invalid_args);
 
