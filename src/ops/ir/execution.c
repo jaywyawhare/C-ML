@@ -1544,6 +1544,34 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
             dst[j] = (expr);                                                                       \
         break;
 
+#define FUSED_ARITH(uop, finite, nan)                                                              \
+    case uop:                                                                                      \
+        if (block_has_nan(pa, pb, bs))                                                             \
+            for (int j = 0; j < bs; j++) {                                                         \
+                float a = pa[j], b = pb[j];                                                        \
+                dst[j] = a != a ? a + a : (nan);                                                   \
+            }                                                                                      \
+        else                                                                                       \
+            for (int j = 0; j < bs; j++) {                                                         \
+                float a = pa[j], b = pb[j];                                                        \
+                dst[j] = (finite);                                                                 \
+            }                                                                                      \
+        break;
+
+/**
+ * Whether either operand block holds a NaN, whose payload depends on the operand order.
+ * @param a (const float*)
+ * @param b (const float*)
+ * @param n (int)
+ * @return (bool)
+ */
+static bool block_has_nan(const float* a, const float* b, int n) {
+    int nan = 0;
+    for (int j = 0; j < n; j++)
+        nan |= (a[j] != a[j]) | (b[j] != b[j]);
+    return nan;
+}
+
 /**
  * Evaluate one elementwise op over a block of `bs` floats.
  * @param t (UOpType)
@@ -1558,29 +1586,25 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
 static void fused_eval_block(UOpType t, const float* pa, const float* pb, const float* pc, float k,
                              float* dst, int bs) {
     switch (t) {
-        FUSED_CASE(UOP_ADD, pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] + pb[j])
-        FUSED_CASE(UOP_SUB, pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] - pb[j])
-        FUSED_CASE(UOP_MUL, pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] * pb[j])
-        FUSED_CASE(UOP_DIV, pa[j] != pa[j] ? pa[j] + pa[j] : pa[j] / pb[j])
-    case UOP_MAX:
-        for (int j = 0; j < bs; j++) {
-            float a = pa[j], b = pb[j];
-            dst[j] = a != a ? a + a : b != b ? b + b : (a > b ? a : b);
-        }
-        break;
-    case UOP_MINIMUM:
-        for (int j = 0; j < bs; j++) {
-            float a = pa[j], b = pb[j];
-            dst[j] = a != a ? a + a : b != b ? b + b : (a < b ? a : b);
-        }
-        break;
+        FUSED_ARITH(UOP_ADD, a + b, a + b)
+        FUSED_ARITH(UOP_SUB, a - b, a - b)
+        FUSED_ARITH(UOP_MUL, a * b, a * b)
+        FUSED_ARITH(UOP_DIV, a / b, a / b)
+        FUSED_ARITH(UOP_MAX, a > b ? a : b, b != b ? b + b : (a > b ? a : b))
+        FUSED_ARITH(UOP_MINIMUM, a < b ? a : b, b != b ? b + b : (a < b ? a : b))
         FUSED_CASE(UOP_POW, powf(pa[j], pb[j]))
         FUSED_CASE(UOP_NEG, -pa[j])
         FUSED_CASE(UOP_RECIP, 1.0f / pa[j])
-        FUSED_CASE(UOP_EXP, expf(pa[j]))
-        FUSED_CASE(UOP_LOG, logf(pa[j]))
+    case UOP_EXP:
+        simd_libm_exp_f32(pa, dst, (size_t)bs);
+        break;
+    case UOP_LOG:
+        simd_log_f32(pa, dst, (size_t)bs);
+        break;
         FUSED_CASE(UOP_SQRT, sqrtf(pa[j]))
-        FUSED_CASE(UOP_SIN, sinf(pa[j]))
+    case UOP_SIN:
+        simd_sin_f32(pa, dst, (size_t)bs);
+        break;
         FUSED_CASE(UOP_COS, cosf(pa[j]))
         FUSED_CASE(UOP_ABS, fabsf(pa[j]))
         FUSED_CASE(UOP_RELU, pa[j] < 0.0f ? 0.0f : pa[j])
@@ -1598,6 +1622,7 @@ static void fused_eval_block(UOpType t, const float* pa, const float* pb, const 
 }
 
 #undef FUSED_CASE
+#undef FUSED_ARITH
 
 /**
  * Check every fused step's operand refs against the op's arity, prior steps and the input count.
@@ -1734,6 +1759,35 @@ static void fused_eval_range(const FusedElementwiseParams* fp, const float* cons
     }
 }
 
+typedef struct {
+    const FusedElementwiseParams* fp;
+    const float* const* ind;
+    const size_t* innum;
+    float* out;
+    size_t total;
+    bool epilogue;
+    atomic_bool failed;
+} FusedJob;
+
+/**
+ * Evaluate blocks [start, end) of a fused program into the output.
+ * @param data (void*) - FusedJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void fused_task(void* data, size_t start, size_t end) {
+    FusedJob* job = data;
+    float* tmp    = cml_malloc((size_t)job->fp->num_steps * FE_BLK * sizeof(float));
+    if (!tmp) {
+        atomic_store(&job->failed, true);
+        return;
+    }
+    size_t i0 = start * FE_BLK, i1 = end * FE_BLK < job->total ? end * FE_BLK : job->total;
+    fused_eval_range(job->fp, job->ind, job->innum, tmp, i0, i1 - i0, job->out + i0, job->epilogue);
+    cml_free(tmp);
+}
+
 /**
  * Run a node's fused step program over the output, or over the GEMM result already in it.
  * @param node (struct IRNode*)
@@ -1751,12 +1805,9 @@ static int run_fused_f32(struct IRNode* node, float* out_data, size_t total, boo
     int ni = fused_bind(node, fp, epilogue ? 2 : 0, epilogue, ind, innum);
     if (ni < 0 || (!epilogue && !fused_index_maps_valid(fp, ni, innum)))
         return -1;
-    float* tmp = (float*)cml_malloc((size_t)fp->num_steps * FE_BLK * sizeof(float));
-    if (!tmp)
-        return -1;
-    fused_eval_range(fp, ind, innum, tmp, 0, total, out_data, epilogue);
-    cml_free(tmp);
-    return 0;
+    FusedJob job = {fp, ind, innum, out_data, total, epilogue, false};
+    cpu_parallel(fused_task, &job, (total + FE_BLK - 1) / FE_BLK, total);
+    return atomic_load(&job.failed) ? -1 : 0;
 }
 
 /**
@@ -5594,7 +5645,7 @@ static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
         if (out->jit) {
             step->dispatch = CML_DISPATCH_JIT;
             if (p->output && !(p->is_executed && p->output->is_executed) &&
-                p->type == UOP_FUSED_ELEMENTWISE)
+                p->type == UOP_FUSED_ELEMENTWISE && p->output->numel < CML_CPU_PARALLEL_MIN)
                 step->kernel = cml_aot_compile_fused(p);
             if (step->kernel)
                 step->dispatch = CML_DISPATCH_FUSED;
@@ -5993,10 +6044,12 @@ static __thread char* g_viz_kernels_after  = NULL;
 void cml_ir_prepare_cpu(CMLGraph_t ir) {
     char* before = cml_viz_enabled() ? cml_ir_export_kernel_analysis(ir, false) : NULL;
     if (cml_ir_use_fusion_scheduler()) {
-        bool has_grad = false;
-        for (struct IRNode* p = ir->head; p && !has_grad; p = p->next)
+        bool has_grad = false, large = false;
+        for (struct IRNode* p = ir->head; p && !has_grad; p = p->next) {
             has_grad = p->requires_grad;
-        if (!ir->is_decomposed && !has_grad)
+            large |= !p->is_executed && p->output && p->output->numel >= CML_CPU_PARALLEL_MIN;
+        }
+        if (!has_grad && (large || !ir->is_decomposed))
             cml_ir_decompose(ir);
         cml_ir_fuse_elementwise(ir);
         cml_ir_fuse_into_consumers(ir);
