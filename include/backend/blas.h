@@ -54,8 +54,20 @@ typedef struct CMLBlasContext {
     void (*fn_set_threads)(int);
     int max_threads;
     int cur_threads;
+    int live_threads;
+    bool auto_threads;
 
 } CMLBlasContext;
+
+typedef struct {
+    const float* A;
+    const float* B;
+    float* C;
+    int M, N, K;
+    int lda, ldb, ldc;
+    float alpha, beta;
+    bool transA, transB;
+} CMLGemm;
 
 bool cml_blas_available(void);
 CMLBlasContext* cml_blas_init(void);
@@ -100,6 +112,10 @@ int cml_blas_sgemm(CMLBlasContext* ctx, const float* A, const float* B, float* C
  */
 int cml_blas_sgemm_ex(CMLBlasContext* ctx, const float* A, const float* B, float* C, int M, int N,
                       int K, float alpha, float beta, bool transA, bool transB);
+
+bool cml_blas_serial_begin(CMLBlasContext* ctx);
+void cml_blas_serial_end(CMLBlasContext* ctx);
+void cml_blas_sgemm_ld(CMLBlasContext* ctx, const CMLGemm* p);
 
 /**
  * Double-precision matrix multiply C = alpha * A @ B + beta * C, row-major, through cblas_dgemm.

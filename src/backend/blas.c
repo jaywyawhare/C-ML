@@ -1,4 +1,5 @@
 #include "backend/blas.h"
+#include "backend/threadpool.h"
 #include "backend/profiling.h"
 #include "core/logging.h"
 #include "ops/simd_math.h"
@@ -40,7 +41,8 @@
 #define LIB_CLOSE(handle) ((void)0)
 #endif
 
-static pthread_mutex_t g_blas_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_blas_lock     = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_product_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 /**
  * Acquire the global BLAS context lock.
@@ -171,8 +173,9 @@ static void tune_blas_threading(CMLBlasContext* ctx) {
     if (!ctx || !ctx->lib_handle)
         return;
 
-    ctx->max_threads = default_thread_count();
-    ctx->cur_threads = ctx->max_threads;
+    ctx->max_threads  = default_thread_count();
+    ctx->cur_threads  = ctx->max_threads;
+    ctx->live_threads = ctx->max_threads;
 
     void (*mkl_set_num_threads)(int) = LIB_SYM(ctx->lib_handle, "MKL_Set_Num_Threads");
     if (!mkl_set_num_threads)
@@ -192,6 +195,7 @@ static void tune_blas_threading(CMLBlasContext* ctx) {
     if (openblas_set) {
         if (!getenv("OPENBLAS_NUM_THREADS") && !getenv("OMP_NUM_THREADS")) {
             openblas_set(ctx->max_threads);
+            ctx->auto_threads = true;
         }
         ctx->fn_set_threads = openblas_set;
         ctx->is_openblas    = true;
@@ -321,6 +325,7 @@ void cml_blas_set_num_threads(int n) {
     if (!ctx || !ctx->initialized)
         return;
     bool applied = false;
+    pthread_rwlock_wrlock(&g_product_lock);
     if (ctx->is_ilp64) {
         if (ctx->ilp64_set_threads) {
             ctx->ilp64_set_threads((int64_t)n);
@@ -330,8 +335,11 @@ void cml_blas_set_num_threads(int n) {
         ctx->fn_set_threads(n);
         applied = true;
     }
-    if (applied)
-        ctx->cur_threads = n;
+    if (applied) {
+        ctx->cur_threads  = n;
+        ctx->live_threads = n;
+    }
+    pthread_rwlock_unlock(&g_product_lock);
 }
 
 /**
@@ -433,6 +441,206 @@ static void sgemm_avx_small(const float* A, const float* B, float* C, int M, int
 #endif
 
 #define SMALL_GEMM_THRESHOLD (64 * 64 * 64)
+#define THREADED_GEMM_THRESHOLD (8ll << 20)
+#define POOL_GEMM_MAX (256ll << 20)
+#define GEMM_PIECE (512ll << 10)
+#define GEMM_SPLIT_ALIGN 16
+
+/**
+ * Start a library product, giving OpenBLAS one thread when it is too small to share.
+ * @param ctx (CMLBlasContext*)
+ * @param flops (long long) - multiply-adds
+ * @return (void)
+ */
+static void product_begin(CMLBlasContext* ctx, long long flops) {
+    if (ctx->auto_threads && pthread_rwlock_trywrlock(&g_product_lock) == 0) {
+        int want = flops < THREADED_GEMM_THRESHOLD ? 1 : ctx->cur_threads;
+        if (ctx->live_threads != want) {
+            ctx->fn_set_threads(want);
+            ctx->live_threads = want;
+        }
+        pthread_rwlock_unlock(&g_product_lock);
+    }
+    pthread_rwlock_rdlock(&g_product_lock);
+}
+
+/**
+ * Finish a product started with product_begin.
+ * @return (void)
+ */
+static void product_end(void) { pthread_rwlock_unlock(&g_product_lock); }
+
+/**
+ * Hold OpenBLAS at one thread so that pool tasks can each run products with cml_blas_sgemm_ld.
+ * @param ctx (CMLBlasContext*) - NULL when no library is loaded
+ * @return (bool) - false when the library's thread count is not ours to change; nothing is held
+ */
+bool cml_blas_serial_begin(CMLBlasContext* ctx) {
+    if (!ctx)
+        return true;
+    if (!ctx->auto_threads)
+        return false;
+    pthread_rwlock_rdlock(&g_product_lock);
+    while (ctx->live_threads != 1) {
+        pthread_rwlock_unlock(&g_product_lock);
+        pthread_rwlock_wrlock(&g_product_lock);
+        ctx->fn_set_threads(1);
+        ctx->live_threads = 1;
+        pthread_rwlock_unlock(&g_product_lock);
+        pthread_rwlock_rdlock(&g_product_lock);
+    }
+    return true;
+}
+
+/**
+ * End a region started by a successful cml_blas_serial_begin.
+ * @param ctx (CMLBlasContext*)
+ * @return (void)
+ */
+void cml_blas_serial_end(CMLBlasContext* ctx) {
+    if (ctx)
+        product_end();
+}
+
+/**
+ * Row vector times matrix, c = alpha*a*op(B) + beta*c; false when the library has no sgemv.
+ * @param ctx (CMLBlasContext*)
+ * @param p (const CMLGemm*)
+ * @return (bool)
+ */
+static bool gemm_one_row(CMLBlasContext* ctx, const CMLGemm* p) {
+    if (!ctx->cblas_sgemv)
+        return false;
+    if (p->beta == 0.0f)
+        memset(p->C, 0, (size_t)p->N * sizeof(float));
+    int rows = p->transB ? p->N : p->K, cols = p->transB ? p->K : p->N;
+    ctx->cblas_sgemv(CML_BLAS_ROW_MAJOR, p->transB ? CML_BLAS_NO_TRANS : CML_BLAS_TRANS, rows, cols,
+                     p->alpha, p->B, p->ldb, p->A, p->transA ? p->lda : 1, p->beta, p->C, 1);
+    return true;
+}
+
+/**
+ * Call the loaded library's row-major float32 GEMM; -1 when it exports none.
+ * @param ctx (CMLBlasContext*)
+ * @param p (const CMLGemm*)
+ * @return (int)
+ */
+static int sgemm_dispatch(CMLBlasContext* ctx, const CMLGemm* p) {
+    if (p->M == 1 && gemm_one_row(ctx, p))
+        return 0;
+
+    int ta = p->transA ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS;
+    int tb = p->transB ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS;
+
+    if (ctx->is_ilp64 && ctx->ilp64_sgemm) {
+        ctx->ilp64_sgemm((int64_t)CML_BLAS_ROW_MAJOR, (int64_t)ta, (int64_t)tb, (int64_t)p->M,
+                         (int64_t)p->N, (int64_t)p->K, p->alpha, p->A, (int64_t)p->lda, p->B,
+                         (int64_t)p->ldb, p->beta, p->C, (int64_t)p->ldc);
+        return 0;
+    }
+    if (ctx->cblas_sgemm) {
+        ctx->cblas_sgemm(CML_BLAS_ROW_MAJOR, ta, tb, p->M, p->N, p->K, p->alpha, p->A, p->lda, p->B,
+                         p->ldb, p->beta, p->C, p->ldc);
+        return 0;
+    }
+    if (ctx->sgemm_) {
+        char fta = p->transB ? 'T' : 'N';
+        char ftb = p->transA ? 'T' : 'N';
+        ctx->sgemm_(&fta, &ftb, &p->N, &p->M, &p->K, &p->alpha, p->B, &p->ldb, p->A, &p->lda,
+                    &p->beta, p->C, &p->ldc);
+        return 0;
+    }
+    return -1;
+}
+
+/**
+ * Run one product on the calling thread, inside a cml_blas_serial_begin region when tasks share it.
+ * @param ctx (CMLBlasContext*) - NULL for plain loops
+ * @param p (const CMLGemm*)
+ * @return (void)
+ */
+void cml_blas_sgemm_ld(CMLBlasContext* ctx, const CMLGemm* p) {
+#if defined(__AVX2__) || defined(__AVX__)
+    if (!p->transA && !p->transB && p->lda == p->K && p->ldb == p->N && p->ldc == p->N &&
+        (long long)p->M * p->N * p->K < SMALL_GEMM_THRESHOLD) {
+        sgemm_avx_small(p->A, p->B, p->C, p->M, p->N, p->K, p->alpha, p->beta);
+        return;
+    }
+#endif
+    if (ctx && sgemm_dispatch(ctx, p) == 0)
+        return;
+    size_t am = p->transA ? 1 : (size_t)p->lda, ak = p->transA ? (size_t)p->lda : 1;
+    size_t bk = p->transB ? 1 : (size_t)p->ldb, bn = p->transB ? (size_t)p->ldb : 1;
+    for (size_t m = 0; m < (size_t)p->M; m++) {
+        float* row = p->C + m * (size_t)p->ldc;
+        for (int n = 0; n < p->N; n++)
+            row[n] = p->beta == 0.0f ? 0.0f : row[n] * p->beta;
+        for (size_t k = 0; k < (size_t)p->K; k++) {
+            float a = p->alpha * p->A[m * am + k * ak];
+            for (size_t n = 0; n < (size_t)p->N; n++)
+                row[n] += a * p->B[k * bk + n * bn];
+        }
+    }
+}
+
+typedef struct {
+    CMLBlasContext* ctx;
+    CMLGemm whole;
+    size_t pieces;
+} GemmSplit;
+
+/**
+ * Compute pieces [start, end) of a product cut along the longer side of its result.
+ * @param data (void*) - GemmSplit
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void gemm_split_task(void* data, size_t start, size_t end) {
+    const GemmSplit* s = data;
+    CMLGemm p          = s->whole;
+    bool by_row        = p.M >= p.N;
+    size_t len         = (size_t)(by_row ? p.M : p.N);
+    size_t step        = (len / s->pieces + GEMM_SPLIT_ALIGN) & ~(size_t)(GEMM_SPLIT_ALIGN - 1);
+    size_t lo = start * step < len ? start * step : len, hi = end * step < len ? end * step : len;
+    if (lo >= hi)
+        return;
+    if (by_row) {
+        p.A += p.transA ? lo : lo * (size_t)p.lda;
+        p.C += lo * (size_t)p.ldc;
+        p.M = (int)(hi - lo);
+    } else {
+        p.B += p.transB ? lo * (size_t)p.ldb : lo;
+        p.C += lo;
+        p.N = (int)(hi - lo);
+    }
+    sgemm_dispatch(s->ctx, &p);
+}
+
+/**
+ * Run a float32 GEMM on the library, middling ones cut up over the thread pool; -1 on failure.
+ * @param ctx (CMLBlasContext*)
+ * @param p (const CMLGemm*)
+ * @return (int)
+ */
+static int sgemm_library(CMLBlasContext* ctx, const CMLGemm* p) {
+    long long flops = (long long)p->M * p->N * p->K;
+    if (flops >= 2 * GEMM_PIECE && flops < POOL_GEMM_MAX && ctx->cur_threads > 1 &&
+        cml_blas_serial_begin(ctx)) {
+        GemmSplit split = {ctx, *p, (size_t)(flops / GEMM_PIECE)};
+        size_t workers  = threadpool_get_num_threads(threadpool_get_global());
+        split.pieces    = split.pieces < workers ? split.pieces : workers;
+        int rc          = ctx->cblas_sgemm || ctx->sgemm_ ? 0 : -1;
+        if (rc == 0)
+            threadpool_parallel_for(NULL, gemm_split_task, &split, split.pieces);
+        cml_blas_serial_end(ctx);
+        return rc;
+    }
+    product_begin(ctx, flops);
+    int rc = sgemm_dispatch(ctx, p);
+    product_end();
+    return rc;
+}
 
 /**
  * Compute C = alpha*A*B + beta*C for row-major float32 matrices; 0 on success, -1 on error.
@@ -468,21 +676,8 @@ int cml_blas_sgemm(CMLBlasContext* ctx, const float* A, const float* B, float* C
     }
 #endif
 
-    if (ctx->is_ilp64 && ctx->ilp64_sgemm) {
-        int64_t ord = CML_BLAS_ROW_MAJOR, nt = CML_BLAS_NO_TRANS;
-        ctx->ilp64_sgemm(ord, nt, nt, M, N, K, alpha, A, K, B, N, beta, C, N);
+    if (sgemm_library(ctx, &(CMLGemm){A, B, C, M, N, K, K, N, N, alpha, beta, false, false}) == 0)
         return 0;
-    }
-    if (ctx->cblas_sgemm) {
-        ctx->cblas_sgemm(CML_BLAS_ROW_MAJOR, CML_BLAS_NO_TRANS, CML_BLAS_NO_TRANS, M, N, K, alpha,
-                         A, K, B, N, beta, C, N);
-        return 0;
-    }
-    if (ctx->sgemm_) {
-        char tA = 'N', tB = 'N';
-        ctx->sgemm_(&tA, &tB, &N, &M, &K, &alpha, B, &N, A, &K, &beta, C, &N);
-        return 0;
-    }
     LOG_ERROR("No sgemm function available");
     return -1;
 }
@@ -508,8 +703,10 @@ int cml_blas_dgemm(CMLBlasContext* ctx, const double* A, const double* B, double
         return -1;
     if (!ctx->cblas_dgemm)
         return -1;
+    product_begin(ctx, (long long)M * N * K);
     ctx->cblas_dgemm(CML_BLAS_ROW_MAJOR, CML_BLAS_NO_TRANS, CML_BLAS_NO_TRANS, M, N, K, alpha, A, K,
                      B, N, beta, C, N);
+    product_end();
     return 0;
 }
 
@@ -574,30 +771,8 @@ int cml_blas_sgemm_ex(CMLBlasContext* ctx, const float* A, const float* B, float
     }
 #endif
 
-    int ta  = transA ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS;
-    int tb  = transB ? CML_BLAS_TRANS : CML_BLAS_NO_TRANS;
-    int lda = transA ? M : K;
-    int ldb = transB ? K : N;
-
-    if (ctx->is_ilp64 && ctx->ilp64_sgemm) {
-        ctx->ilp64_sgemm((int64_t)CML_BLAS_ROW_MAJOR, (int64_t)ta, (int64_t)tb, (int64_t)M,
-                         (int64_t)N, (int64_t)K, alpha, A, (int64_t)lda, B, (int64_t)ldb, beta, C,
-                         (int64_t)N);
-        return 0;
-    }
-    if (ctx->cblas_sgemm) {
-        ctx->cblas_sgemm(CML_BLAS_ROW_MAJOR, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, N);
-        return 0;
-    }
-    if (ctx->sgemm_) {
-        char fta = transB ? 'T' : 'N';
-        char ftb = transA ? 'T' : 'N';
-        int flda = transB ? K : N;
-        int fldb = transA ? M : K;
-        ctx->sgemm_(&fta, &ftb, &N, &M, &K, &alpha, B, &flda, A, &fldb, &beta, C, &N);
-        return 0;
-    }
-    return -1;
+    return sgemm_library(ctx, &(CMLGemm){A, B, C, M, N, K, transA ? M : K, transB ? K : N, N, alpha,
+                                         beta, transA, transB});
 }
 
 /**
@@ -628,8 +803,10 @@ int cml_blas_sgemv(CMLBlasContext* ctx, const float* A, const float* x, float* y
         return 0;
     }
     if (ctx->cblas_sgemv) {
+        product_begin(ctx, (long long)M * N);
         ctx->cblas_sgemv(CML_BLAS_ROW_MAJOR, CML_BLAS_NO_TRANS, M, N, alpha, A, N, x, 1, beta, y,
                          1);
+        product_end();
         return 0;
     }
 
