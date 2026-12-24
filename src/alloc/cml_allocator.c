@@ -260,6 +260,7 @@ static const size_t SIZE_CLASSES[] = {
     5632,  6144,  6656,  7168,  7680,  8192,  9216,  10240, 11264, 12288, 14336,
     16384, 18432, 20480, 22528, 24576, 28672, 32768, 40960, 49152, 65536, 98304};
 #define NUM_SIZE_CLASSES (sizeof(SIZE_CLASSES) / sizeof(SIZE_CLASSES[0]))
+#define CML_FINE_CLASSES 16
 
 /**
  * Return the index of the smallest size class that holds size bytes, or -1 if none is big enough.
@@ -267,9 +268,9 @@ static const size_t SIZE_CLASSES[] = {
  * @return (int)
  */
 static inline int size_to_class(size_t size) {
-    if (size <= SIZE_CLASSES[0])
-        return 0;
-    for (size_t i = 0; i < NUM_SIZE_CLASSES; ++i) {
+    if (size <= SIZE_CLASSES[CML_FINE_CLASSES - 1])
+        return size ? (int)((size - 1) / SIZE_CLASSES[0]) : 0;
+    for (size_t i = CML_FINE_CLASSES; i < NUM_SIZE_CLASSES; ++i) {
         if (size <= SIZE_CLASSES[i])
             return i;
     }
@@ -358,8 +359,8 @@ static void init_once(void) { pthread_once(&g_init_once, init_central_bins); }
  * @return (void)
  */
 static inline void ensure_init(void) {
-    init_once();
     if (!tl_cache.initialized) {
+        init_once();
         memset(&tl_cache, 0, sizeof(tl_cache));
         tl_cache.initialized = true;
         pthread_setspecific(g_tl_flush_key, &tl_cache);
