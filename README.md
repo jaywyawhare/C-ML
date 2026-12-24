@@ -33,20 +33,19 @@
   <a href="https://github.com/jaywyawhare/C-ML/releases"><b>Releases</b></a>
 </p>
 
-C-ML is a machine learning library written from scratch in C11. It covers
-tensors, autograd, 28 layers and the optimizers to train them, a compiler that
-fuses ops and emits GPU kernels (PTX, SPIR-V, WGSL, MSL), distributed training,
-LLM inference, and model I/O for GGUF, ONNX and SafeTensors. It has no required
-dependencies.
+C-ML is a machine learning library written from scratch in C11. It has tensors,
+autograd, the usual layers and optimizers, and a compiler that fuses ops and
+generates CPU and GPU kernels. It can train small models, run LLaMA from a GGUF
+file, and read ONNX and SafeTensors. Nothing beyond a C compiler and CMake is
+required. LLVM and BLAS are used if they are installed.
 
 ## Quick start
-
-Build the library, tests and examples:
 
 ```bash
 git clone https://github.com/jaywyawhare/C-ML.git
 cd C-ML && mkdir -p build && cd build
 cmake -DBUILD_EXAMPLES=ON -DBUILD_TESTS=ON .. && make -j$(nproc)
+./bin/hello_cml
 ```
 
 Fit `y = 2x + 1` with one linear layer:
@@ -84,7 +83,8 @@ int main(void) {
 }
 ```
 
-The [examples guide](docs/examples.md) has 17 more tutorials, from XOR and linear regression to RNNs, GANs and a Transformer encoder.
+There are more programs like this in [examples](examples/README.md), from XOR up to a
+transformer encoder.
 
 ### Python
 
@@ -93,36 +93,36 @@ cd python && pip install cffi && python3 cml/build_cffi.py && pip install -e .
 python3 -c "import cml; cml.init(); print('ok'); cml.cleanup()"
 ```
 
-See the [Python guide](python/README.md) for the PyTorch-style API.
+Run this after the C build above. The API follows PyTorch, see the
+[Python README](python/README.md).
 
 ## Features
 
-| Area | What's included |
+| Area | What's there |
 |:--|:--|
-| **Layers** | 28 layers: Linear, Conv1d/2d/3d, ConvTranspose, RNN, LSTM, GRU, Transformer, BatchNorm, LayerNorm, RMSNorm, pooling, Dropout, PixelShuffle |
-| **Training** | 11 optimizers · 13 losses · 8 LR schedulers · gradient checkpointing · DDP · pipeline and tensor parallelism |
-| **LLMs** | LLaMA 7B–70B · LoRA / QLoRA · Flash Attention · GQA · ALiBi · RoPE scaling · paged and sliding-window KV cache · MoE · ring attention · speculative decoding · continuous-batching server |
-| **Compiler** | IR with 9 fusion patterns plus user-defined ones · linearization · codegen to C, PTX, SPIR-V, WGSL and MSL · AOT and JIT · kernel cache |
-| **Runtime** | LLVM JIT with shape-specialized SIMD and an interpreter fallback · f32, f64, f16, bf16 and int dtypes · BLAS · TLSF allocator · memory and thread pools |
-| **Model I/O** | GGUF · SafeTensors · ONNX · PyTorch checkpoints · int8, int4 and NF4 quantization · quantized GGUF matmul (Q8_0, Q4_0, Q4_K) |
-| **Python** | CFFI bindings · NumPy interop · operator overloading |
+| **Layers** | Linear, Conv1d/2d/3d, ConvTranspose, RNN, LSTM, GRU, Transformer, BatchNorm, LayerNorm, RMSNorm, pooling, Dropout, PixelShuffle |
+| **Training** | 11 optimizers, 14 losses, 8 LR schedulers, gradient checkpointing, DDP, pipeline and tensor parallelism |
+| **LLMs** | LLaMA, LoRA and QLoRA, flash attention, GQA, ALiBi, RoPE scaling, paged and sliding-window KV cache, MoE, speculative decoding, batching server |
+| **Compiler** | Lazy IR, op fusion, codegen to C, PTX, SPIR-V, WGSL and MSL, AOT and JIT, kernel cache |
+| **Runtime** | LLVM JIT with an interpreter fallback, f32, f64, f16, bf16 and int dtypes, TLSF allocator, thread pool |
+| **Model I/O** | GGUF, SafeTensors, ONNX, PyTorch checkpoints, int8, int4 and NF4 quantization |
 
 ## Backend status
 
-CI runs every GPU path through the CPU reference backend, mocks and emulators.
-Driver calls are only proven correct on real hardware, so the GPU backends are
-marked accordingly. Status as of 2026-12:
+CI has no GPUs. It tests the GPU code against a CPU reference backend, mocks and
+emulators, so only the backends marked hardware-tested have run on a real device.
+Status as of December 2026:
 
-| Backend | Status | What that means |
+| Backend | Status | Notes |
 |:--|:--|:--|
-| CPU: SIMD, BLAS, LLVM JIT | **Stable** | Default backend; the full test suite runs on it |
-| HCQ queues, signals, pipelines | **Stable** | Same dispatch path for every backend, tested on the CPU reference |
-| Metal | **Hardware-tested** | Full test suite passes on Apple silicon, including Metal dispatch |
-| WebGPU (wgpu-native) | **Hardware-tested** | Per-op WGSL kernels (element-wise, broadcast, reductions, matmul, conv2d) match the CPU on an Intel Iris Xe via Vulkan; graphs with ops lacking a WGSL kernel are rejected |
-| CUDA, ROCm, OpenCL, Vulkan | **Build-verified** | Compile everywhere, load at runtime and fail cleanly without hardware; not yet validated on a GPU |
-| NV (RM ioctl), AMD (KFD) drivers | **Experimental** | Covered by mock tests; real ioctl paths need hardware |
-| Multi-GPU: peer copy, device placement | **Simulated** | Runs on the device simulator only |
-| Adreno, Hexagon, Thunder, USB | **Placeholder** | Stub or generic kernels; not for production |
+| CPU (SIMD, BLAS, LLVM JIT) | **Stable** | Default. The full test suite runs here |
+| HCQ queues and signals | **Stable** | Shared dispatch path, tested on the CPU reference |
+| Metal | **Hardware-tested** | Test suite passes on Apple silicon |
+| WebGPU (wgpu-native) | **Hardware-tested** | Matches the CPU on an Intel Iris Xe. Graphs containing an op without a WGSL kernel are rejected |
+| CUDA, ROCm, OpenCL, Vulkan | **Build-verified** | Compiles, and fails cleanly when there is no device. Not yet run on a GPU |
+| NV and AMD kernel drivers | **Experimental** | Mock tests only |
+| Multi-GPU | **Simulated** | Device simulator only |
+| Adreno, Hexagon, Thunder, USB | **Placeholder** | Stubs or generic kernels, don't use them |
 
 ## Architecture
 
@@ -136,7 +136,7 @@ config:
 ---
 flowchart TB
     user["<b>Your code</b><br/>C or Python"]
-    api["<b>Public API</b><br/>28 layers · optimizers · losses · LLM ops · serving"]
+    api["<b>Public API</b><br/>layers · optimizers · losses · LLM ops · serving"]
     autograd["<b>Autograd</b><br/>dynamic graphs · checkpointing · distributed"]
     ops["<b>Tensor ops</b><br/>broadcasting · SIMD · BLAS"]
     subgraph compiler["Compiler"]

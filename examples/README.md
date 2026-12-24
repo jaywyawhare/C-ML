@@ -1,217 +1,77 @@
-# C-ML Examples
+# Examples
 
-## Building
-
-All examples are built automatically when using CMake with `-DBUILD_EXAMPLES=ON`:
+Build from the repo root:
 
 ```bash
 mkdir -p build && cd build
-cmake -DBUILD_EXAMPLES=ON ..
-make -j$(nproc)
+cmake -DBUILD_EXAMPLES=ON .. && make -j$(nproc)
+./bin/hello_cml
 ```
 
-Binaries are placed in `build/`.
+Every C example ends up in `build/bin/` under the name of its source file. Airline and
+Digits are built in. The other datasets are downloaded on the first run.
 
 ## Tutorials
 
-Step-by-step examples that progressively introduce CML features.
+Start with `hello_cml`, `tensor_ops` and `simple_xor`. The rest can be read in any order.
 
-### hello_cml - Minimal Example
-
-Minimal forward pass through a linear layer. Good starting point.
-
-```bash
-./build/hello_cml
-```
-
-### simple_xor - XOR Training
-
-Classic XOR problem with a full training loop. Demonstrates the complete train-evaluate cycle.
-
-```bash
-./build/simple_xor
-```
-
-### ex01 - Tensor Operations
-
-Basic tensor creation, element-wise arithmetic, reductions, and shape manipulation. No dataset required.
-
-```bash
-./build/tensor_ops
-```
-
-### ex02 - Linear Regression
-
-Linear regression trained with SGD on the Boston Housing dataset. Demonstrates `cml_dataset_load()`, `dataset_normalize()`, and `dataset_split()`.
-
-```bash
-./build/linear_regression
-```
-
-### ex03 - Logistic Regression
-
-Binary classification using sigmoid + BCE loss on the Breast Cancer dataset.
-
-```bash
-./build/logistic_regression
-```
-
-### ex04 - MLP Classifier
-
-Multi-class classification with a 2-layer MLP on the Iris dataset. Shows Sequential model building and MSE training.
-
-```bash
-./build/mlp_classifier
-```
-
-### ex05 - Autoencoder
-
-Autoencoder with an encoder-decoder architecture and bottleneck layer. Trained on Digits 8x8 images.
-
-```bash
-./build/autoencoder
-```
-
-### ex06 - Image Classification
-
-Image classification MLP that processes 8x8 digit images using raw pixel features. Uses Digits dataset with BCE loss.
-
-```bash
-./build/conv_net
-```
-
-### ex07 - RNN Sequence Prediction
-
-RNN-based time series prediction on the Airline passengers dataset. Demonstrates `cml_nn_rnn_cell()` with sliding window input.
-
-```bash
-./build/rnn_sequence
-```
-
-### ex08 - LSTM Time Series
-
-LSTM-based time series forecasting on Airline data. Shows `cml_nn_lstm_cell()` with hidden and cell state management.
-
-```bash
-./build/lstm_timeseries
-```
-
-### ex09 - GRU Classifier
-
-GRU-based sequence classifier on the Iris dataset. Demonstrates `cml_nn_gru_cell()` processing features as a sequence.
-
-```bash
-./build/gru_classifier
-```
-
-### ex10 - Embedding
-
-Embedding lookup table demo. Shows `cml_nn_embedding()` for mapping integer indices to dense vectors.
-
-```bash
-./build/embedding
-```
-
-### ex11 - GAN
-
-Generative Adversarial Network with separate generator and discriminator networks. Trained on Digits 8x8.
-
-```bash
-./build/gan
-```
-
-### ex12 - Multi-Task Learning
-
-Multi-task learning with shared layers and task-specific heads. Uses the Wine dataset with two prediction targets.
-
-```bash
-./build/multi_task
-```
-
-### ex13 - Transformer Encoder
-
-Demonstrates `cml_nn_multihead_attention()` and `cml_nn_transformer_encoder_layer()` with self-attention on synthetic sequences.
-
-```bash
-./build/transformer
-```
-
-### ex14 - LR Scheduler Comparison
-
-Compares learning rate schedulers (Step, Exponential, Cosine, ReduceOnPlateau) side-by-side on Boston Housing regression.
-
-```bash
-./build/lr_scheduler
-```
-
-### ex15 - Activation Functions Showcase
-
-Trains separate networks using all 12 activation functions (ReLU, Sigmoid, Tanh, LeakyReLU, GELU, ELU, SELU, SiLU, Mish, HardSwish, Softmax, LogSoftmax) and compares convergence.
-
-```bash
-./build/activations
-```
-
-## Benchmarks
-
-Performance measurement tools.
-
-### bench_forward - Forward Pass Benchmark
-
-Benchmarks forward pass throughput for various layer types and sizes.
-
-```bash
-./build/bench_forward
-```
-
-### bench_gemm - GEMM Benchmark
-
-Benchmarks general matrix multiply (GEMM) performance across different matrix sizes.
-
-```bash
-./build/bench_gemm
-```
+| Program | What it does | Data |
+|---------|--------------|------|
+| `hello_cml` | One forward pass through a linear layer | none |
+| `tensor_ops` | Creating tensors, arithmetic, reductions, reshaping | none |
+| `simple_xor` | Smallest full training loop | XOR |
+| `linear_regression` | Regression with SGD, plus dataset loading, normalizing and splitting | Boston Housing |
+| `logistic_regression` | Binary classification | Breast Cancer |
+| `mlp_classifier` | Multi-class MLP | Iris |
+| `autoencoder` | Encoder and decoder around a bottleneck | Digits 8x8 |
+| `conv_net` | Digit classifier. Despite the name it is an MLP on raw pixels | Digits 8x8 |
+| `rnn_sequence` | Time series with an RNN cell | Airline |
+| `lstm_timeseries` | Same task with an LSTM cell | Airline |
+| `gru_classifier` | Classification with a GRU cell, reading features as a sequence | Iris |
+| `embedding` | Embedding lookup | none |
+| `transformer` | Multi-head attention and an encoder layer | synthetic |
+| `gan` | Generator and discriminator trained together | Digits 8x8 |
+| `multi_task` | Shared layers with two output heads | Wine |
+| `lr_scheduler` | Step, exponential, cosine and plateau schedules compared | Boston Housing |
+| `activations` | Prints 10 activations, then trains with 5 of them | Breast Cancer |
+| `torch_c_example` | Linear regression through the torch-style C API | Boston Housing |
 
 ## Demos
 
-Feature demonstrations and advanced usage patterns.
+| Program | What it does |
+|---------|--------------|
+| `autograd_example` | Computing gradients |
+| `training_loop_example` | Training loop with metrics and early stopping |
+| `early_stopping_lr_scheduler` | Early stopping with an LR schedule |
+| `mnist_cnn` | CNN on MNIST, downloads the data itself |
+| `mnist_example` | MNIST from local IDX files: `./bin/mnist_example <dir>` |
+| `auto_capture_example` | Automatic graph capture |
+| `comprehensive_fusion_example` | Op fusion |
+| `dead_code_example` | Dead code elimination |
+| `export_graph` | Writes the computation graph to a JSON file |
+| `print_kernels` | Prints the execution plan of a matmul as pseudocode: `./bin/print_kernels <size>` |
 
-| Demo | Description |
-|------|-------------|
-| `autograd_example` | Automatic differentiation and gradient computation |
-| `auto_capture_example` | Automatic graph capture for optimization |
-| `comprehensive_fusion_example` | IR fusion pass demonstration |
-| `dead_code_example` | Dead code elimination optimization |
-| `early_stopping_lr_scheduler` | Early stopping with learning rate scheduling |
-| `export_graph` | Export computation graph to DOT format |
-| `mnist_example` | MNIST digit classification |
-| `print_kernels` | Print generated IR kernels |
-| `training_loop_example` | Complete training loop with metrics |
+## Models
 
-Run any demo:
+These build a model from the zoo with random weights. They show the API, not useful
+predictions.
+
+`bert`, `clip`, `convnext`, `efficientnet`, `gpt2`, `inception`, `mask_rcnn`, `resnet`,
+`retinanet`, `rnnt`, `stable_diffusion`, `t5`, `unet`, `unet3d`, `vit`, `whisper`, `yolov8`
+
+To run a real LLaMA model, pass a GGUF file:
 
 ```bash
-./build/<demo_name>
+./bin/llama_inference model.gguf -p "Once upon a time" -n 128
 ```
 
-## Summary Table
+## Experiment tracking
 
-| Example | Task | Dataset | Key APIs |
-|---------|------|---------|----------|
-| ex01 | Tensor ops | - | `cml_add`, `cml_matmul`, `cml_sum` |
-| ex02 | Regression | Boston Housing | `cml_dataset_load`, `cml_optim_sgd` |
-| ex03 | Binary classification | Breast Cancer | `cml_nn_bce_loss`, `cml_nn_sigmoid` |
-| ex04 | Multi-class classification | Iris | `cml_nn_sequential`, `cml_nn_linear` |
-| ex05 | Autoencoder | Digits 8x8 | `cml_nn_sequential`, bottleneck |
-| ex06 | Image classification | Digits 8x8 | `cml_nn_linear`, `cml_nn_relu` |
-| ex07 | Time series | Airline | `cml_nn_rnn_cell` |
-| ex08 | Time series | Airline | `cml_nn_lstm_cell` |
-| ex09 | Sequence classification | Iris | `cml_nn_gru_cell` |
-| ex10 | Embedding | - | `cml_nn_embedding` |
-| ex11 | Generative | Digits 8x8 | GAN training loop |
-| ex12 | Multi-task | Wine | Shared layers |
-| ex13 | Self-attention | - | `cml_nn_transformer_encoder_layer` |
-| ex14 | Scheduler comparison | Boston Housing | `lr_scheduler_*` |
-| ex15 | Activation comparison | Breast Cancer | All activation layers |
-| hello_cml | Forward pass | - | `cml_nn_linear` |
-| simple_xor | Full training | XOR | Complete training loop |
+`experiment_demo`, `sweep_runner` and `hyperband_sweep` are C programs that log runs to
+the tracker. `bayes_sweep.py`, `launch_demo.py` and `weave_demo.py` do the same from
+Python. Run them from the repo root, then open the UI with `python3 viz/serve.py`.
+
+## Benchmarks
+
+`bench_forward` times forward passes, `bench_gemm` times matrix multiply, and
+`mlperf_resnet50` is a ResNet-50 training run in the MLPerf style.
