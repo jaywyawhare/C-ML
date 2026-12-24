@@ -240,21 +240,9 @@ static void cml_ir_free_node_params(struct IRNode* node) {
         }
         break;
     }
-    case UOP_CONV2D: {
-        Conv2DParams* p = (Conv2DParams*)node->params;
-        if (p) {
-            if (p->kernel_size)
-                cml_free(p->kernel_size);
-            if (p->stride)
-                cml_free(p->stride);
-            if (p->padding)
-                cml_free(p->padding);
-            if (p->dilation)
-                cml_free(p->dilation);
-            cml_free(p);
-        }
+    case UOP_CONV2D:
+        cml_conv2d_params_free((Conv2DParams*)node->params);
         break;
-    }
     case UOP_SORT:
     case UOP_ARGSORT: {
         SortParams* p = (SortParams*)node->params;

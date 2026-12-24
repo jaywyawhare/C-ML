@@ -84,3 +84,53 @@ bool cml_gpu_is_view_op(UOpType type) {
     return type == UOP_RESHAPE || type == UOP_EXPAND || type == UOP_PERMUTE || type == UOP_STRIDE ||
            type == UOP_SLICE;
 }
+
+/**
+ * True when out is the 2-D matrix product shape of a and b.
+ * @param a (const Tensor*)
+ * @param b (const Tensor*)
+ * @param out (const Tensor*)
+ * @return (bool)
+ */
+bool cml_gpu_matmul_2d_ok(const Tensor* a, const Tensor* b, const Tensor* out) {
+    return a->ndim == 2 && b->ndim == 2 && a->shape[1] == b->shape[0] &&
+           out->numel == (size_t)a->shape[0] * (size_t)b->shape[1];
+}
+
+/**
+ * True for an ungrouped, undilated NCHW conv2d whose input, weight and output shapes agree.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+bool cml_gpu_conv2d_ok(const struct IRNode* node) {
+    const Conv2DParams* cp = (const Conv2DParams*)node->params;
+    if (!cp || node->num_inputs < 2 || cp->groups > 1 ||
+        (cp->dilation && (cp->dilation[0] != 1 || cp->dilation[1] != 1)))
+        return false;
+    const Tensor *in = node->inputs[0], *w = node->inputs[1], *out = node->output;
+    return in->ndim == 4 && w->ndim == 4 && out->ndim == 4 && w->shape[1] == in->shape[1] &&
+           out->shape[0] == in->shape[0] && out->shape[1] == w->shape[0];
+}
+
+/**
+ * True for a gather along the last axis of a 2-D input with every used index in range.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+bool cml_gpu_gather_ok(const struct IRNode* node) {
+    if (node->num_inputs < 2)
+        return false;
+    const Tensor *in = node->inputs[0], *idx = node->inputs[1], *out = node->output;
+    const GatherParams* p = (const GatherParams*)node->params;
+    int dim               = p ? p->dim : -1;
+    if (dim < 0)
+        dim += in->ndim;
+    if (in->ndim != 2 || idx->ndim != 1 || dim != 1 || !idx->data ||
+        out->numel != (size_t)in->shape[0] || idx->numel < out->numel)
+        return false;
+    const float* iv = (const float*)idx->data;
+    for (size_t i = 0; i < out->numel; i++)
+        if (!(iv[i] >= 0.0f && iv[i] < (float)in->shape[1]))
+            return false;
+    return true;
+}

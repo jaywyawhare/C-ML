@@ -63,6 +63,22 @@ int cml_fusion_register_pattern(FusionPatternRegistry* registry, const char* nam
                                 FusionPatternKind kind, FusionTarget target, int priority,
                                 FusionMatchFn match, FusionEmitFn emit);
 
+/**
+ * Match an EXP, SUM, RECIP, MUL softmax chain along first users.
+ * @param exp (struct IRNode*)
+ * @param chain (struct IRNode**) - receives the four matched nodes
+ * @return (bool)
+ */
+bool cml_fusion_match_softmax(struct IRNode* exp, struct IRNode* chain[4]);
+
+/**
+ * Match a MEAN, SUB, SQUARE, MEAN layernorm variance chain.
+ * @param mean (struct IRNode*)
+ * @param chain (struct IRNode**) - receives the four matched nodes
+ * @return (bool)
+ */
+bool cml_fusion_match_variance(struct IRNode* mean, struct IRNode* chain[4]);
+
 #ifdef __cplusplus
 }
 #endif

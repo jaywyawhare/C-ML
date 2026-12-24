@@ -18,7 +18,7 @@
  * @param p (Conv2DParams*)
  * @return (void)
  */
-static void conv2d_params_free_local(Conv2DParams* p) {
+void cml_conv2d_params_free(Conv2DParams* p) {
     if (!p)
         return;
     if (p->kernel_size)
@@ -670,7 +670,7 @@ Tensor* uop_conv2d(Tensor* input, Tensor* weight, Tensor* bias, Conv2DParams* pa
     params_copy->dilation    = cml_malloc(2 * sizeof(int));
     if (!params_copy->kernel_size || !params_copy->stride || !params_copy->padding ||
         !params_copy->dilation) {
-        conv2d_params_free_local(params_copy);
+        cml_conv2d_params_free(params_copy);
         error_stack_push(CM_OPERATION_FAILED, "uop_conv2d: params alloc failed", __FILE__, __LINE__,
                          __func__);
         return NULL;
@@ -692,7 +692,7 @@ Tensor* uop_conv2d(Tensor* input, Tensor* weight, Tensor* bias, Conv2DParams* pa
 
     CMLGraph_t ir = cml_ir_get_or_create_context();
     if (!ir) {
-        conv2d_params_free_local(params_copy);
+        cml_conv2d_params_free(params_copy);
         return NULL;
     }
 
@@ -700,7 +700,7 @@ Tensor* uop_conv2d(Tensor* input, Tensor* weight, Tensor* bias, Conv2DParams* pa
     int num_inputs    = bias ? 3 : 2;
 
     if (cml_ir_add_uop(ir, UOP_CONV2D, inputs, num_inputs, params_copy) != 0) {
-        conv2d_params_free_local(params_copy);
+        cml_conv2d_params_free(params_copy);
         return NULL;
     }
 

@@ -323,32 +323,7 @@ int winograd_conv2d(const float* input, const float* weight, const float* bias, 
     if (!U)
         return -1;
 
-    {
-        float G_flat[6 * 3];
-        float GT_flat[3 * 6];
-        float tmp_w[6 * 3];
-
-        if (config->variant == WINOGRAD_F2x2_3x3) {
-            flatten_G(&G_2x2[0][0], G_flat, 4, 3);
-            mat_transpose(G_flat, GT_flat, 4, 3);
-        } else {
-            flatten_G(&G_4x4[0][0], G_flat, 6, 3);
-            mat_transpose(G_flat, GT_flat, 6, 3);
-        }
-
-        for (int g = 0; g < groups; g++) {
-            for (int oc_g = 0; oc_g < out_channels_per_group; oc_g++) {
-                int oc = g * out_channels_per_group + oc_g;
-                for (int ic_g = 0; ic_g < in_channels_per_group; ic_g++) {
-                    const float* kern =
-                        weight + ((size_t)oc * in_channels_per_group + ic_g) * ks * ks;
-                    float* u_ptr = U + ((size_t)oc * in_channels_per_group + ic_g) * ts * ts;
-
-                    mat_mul_triple(G_flat, kern, GT_flat, u_ptr, ts, ks, ks, ts, tmp_w);
-                }
-            }
-        }
-    }
+    winograd_transform_weight(weight, out_channels, in_channels_per_group, config, U);
 
     float BT_flat[6 * 6];
     float B_flat[6 * 6];

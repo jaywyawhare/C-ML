@@ -1,5 +1,6 @@
 #include "ops/ir/gpu/ptx_codegen.h"
 #include "ops/ir/gpu/cuda_backend.h"
+#include "ops/ir/gpu/gpu_match.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/kernel_ir.h"
 #include "ops/ir/execution.h"
@@ -1029,9 +1030,8 @@ static int ptx_execute_node(CMLPTXCodegen* cg, struct IRNode* node) {
             return -1;
         Tensor* a = node->inputs[0];
         Tensor* b = node->inputs[1];
-        if (a->ndim != 2 || b->ndim != 2 || a->shape[1] != b->shape[0] ||
-            !ptx_dense_f32(a, a->numel) || !ptx_dense_f32(b, b->numel) ||
-            out->numel != (size_t)a->shape[0] * (size_t)b->shape[1])
+        if (!cml_gpu_matmul_2d_ok(a, b, out) || !ptx_dense_f32(a, a->numel) ||
+            !ptx_dense_f32(b, b->numel))
             return -1;
 
         ptx_code = cml_ptx_gen_matmul(cg, fn_name);

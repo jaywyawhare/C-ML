@@ -7,11 +7,9 @@
 #include <string.h>
 #include "alloc/cml_allocator.h"
 
-#define AUTOMATON_INITIAL_TABLE_CAP 256
 #define AUTOMATON_MAX_ARITY CML_PATTERN_MAX_INPUTS
 #define AUTOMATON_DEAD_STATE 0
 #define AUTOMATON_WILDCARD_STATE 1
-#define AUTOMATON_INITIAL_STATES_CAP 64
 
 struct CMLAutomatonState {
     int id;
@@ -69,23 +67,33 @@ static uint64_t transition_key(int op_type, const int* child_states, int arity) 
 }
 
 /**
+ * Slot holding a key, or the free slot it would go in; NULL when the table is empty or full.
+ * @param aut (const CMLAutomaton*)
+ * @param key (uint64_t)
+ * @return (CMLTransition*)
+ */
+static CMLTransition* transition_slot(const CMLAutomaton* aut, uint64_t key) {
+    if (aut->table_capacity == 0 || !aut->transitions)
+        return NULL;
+    uint64_t idx = key % (uint64_t)aut->table_capacity;
+    for (int probe = 0; probe < aut->table_capacity; probe++) {
+        CMLTransition* t =
+            &aut->transitions[(idx + (uint64_t)probe) % (uint64_t)aut->table_capacity];
+        if (!t->occupied || t->key == key)
+            return t;
+    }
+    return NULL;
+}
+
+/**
  * Look up a transition's result state by key, returning the dead state on a miss.
  * @param aut (const CMLAutomaton*)
  * @param key (uint64_t)
  * @return (int)
  */
 static int transition_lookup(const CMLAutomaton* aut, uint64_t key) {
-    if (aut->table_capacity == 0)
-        return AUTOMATON_DEAD_STATE;
-    uint64_t idx = key % (uint64_t)aut->table_capacity;
-    for (int probe = 0; probe < aut->table_capacity; probe++) {
-        uint64_t slot = (idx + (uint64_t)probe) % (uint64_t)aut->table_capacity;
-        if (!aut->transitions[slot].occupied)
-            return AUTOMATON_DEAD_STATE;
-        if (aut->transitions[slot].key == key)
-            return aut->transitions[slot].result_state;
-    }
-    return AUTOMATON_DEAD_STATE;
+    const CMLTransition* t = transition_slot(aut, key);
+    return t && t->occupied ? t->result_state : AUTOMATON_DEAD_STATE;
 }
 
 static void transition_grow(CMLAutomaton* aut);
@@ -100,24 +108,16 @@ static void transition_grow(CMLAutomaton* aut);
 static void transition_insert(CMLAutomaton* aut, uint64_t key, int result_state) {
     if (aut->num_transitions * 2 >= aut->table_capacity)
         transition_grow(aut);
-    if (aut->table_capacity == 0 || !aut->transitions)
-        return;
 
-    uint64_t idx = key % (uint64_t)aut->table_capacity;
-    for (int probe = 0; probe < aut->table_capacity; probe++) {
-        uint64_t slot = (idx + (uint64_t)probe) % (uint64_t)aut->table_capacity;
-        if (!aut->transitions[slot].occupied) {
-            aut->transitions[slot].key          = key;
-            aut->transitions[slot].result_state = result_state;
-            aut->transitions[slot].occupied     = true;
-            aut->num_transitions++;
-            return;
-        }
-        if (aut->transitions[slot].key == key) {
-            aut->transitions[slot].result_state = result_state;
-            return;
-        }
+    CMLTransition* t = transition_slot(aut, key);
+    if (!t)
+        return;
+    if (!t->occupied) {
+        t->key      = key;
+        t->occupied = true;
+        aut->num_transitions++;
     }
+    t->result_state = result_state;
 }
 
 /**

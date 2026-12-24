@@ -1520,29 +1520,22 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
     } else if (is_reduction(type)) {
         if (node->num_inputs < 1 || !node->inputs[0]->data)
             return JIT_UNHANDLED;
-        Tensor* inp   = node->inputs[0];
-        int64_t outer = 1, inner = 1, count = (int64_t)inp->numel;
+        Tensor* inp  = node->inputs[0];
+        size_t outer = 1, inner = 1, count = inp->numel;
         ReduceParams* rp = (ReduceParams*)node->params;
         if (rp && rp->num_dims == 1 && inp->ndim >= 1) {
             int rdim = rp->dims[0];
             if (rdim < 0)
                 rdim += inp->ndim;
-            if (rdim >= 0 && rdim < inp->ndim) {
-                count = (int64_t)inp->shape[rdim];
-                inner = 1;
-                for (int d = rdim + 1; d < inp->ndim; d++)
-                    inner *= (int64_t)inp->shape[d];
-                outer = 1;
-                for (int d = 0; d < rdim; d++)
-                    outer *= (int64_t)inp->shape[d];
-            }
+            if (rdim >= 0 && rdim < inp->ndim)
+                cml_lanes_of(inp, rdim, &outer, &count, &inner);
         }
-        if ((int64_t)out->numel != outer * inner || count <= 0 || inp->numel == 0)
+        if (out->numel != outer * inner || count == 0 || inp->numel == 0)
             return JIT_UNHANDLED;
         s0 = (int64_t)inp->numel;
-        s1 = outer;
-        s2 = inner;
-        s3 = count;
+        s1 = (int64_t)outer;
+        s2 = (int64_t)inner;
+        s3 = (int64_t)count;
     } else if (type == UOP_MATMUL) {
         if (node->num_inputs < 2 || !node->inputs[0]->data || !node->inputs[1]->data)
             return JIT_UNHANDLED;

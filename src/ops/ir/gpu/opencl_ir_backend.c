@@ -1645,20 +1645,7 @@ int cml_opencl_execute_graph(CMLOpenCLIRBackend* b, CMLGraph_t ir) {
 
         Tensor* out = node->output;
 
-        if (cml_gpu_is_view_op(node->type)) {
-            ocl_inputs_to_host(b, node);
-            if (cpu_execute_node(node) != 0) {
-                status = -1;
-                break;
-            }
-            ocl_invalidate_device_copy(b, out);
-            node->is_executed = true;
-            out->is_executed  = true;
-            node              = node->next;
-            continue;
-        }
-
-        if (!is_gpu_supported(node->type)) {
+        if (cml_gpu_is_view_op(node->type) || !is_gpu_supported(node->type)) {
             ocl_inputs_to_host(b, node);
             if (cpu_execute_node(node) != 0) {
                 status = -1;

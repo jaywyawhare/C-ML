@@ -1,4 +1,5 @@
 #include "ops/ir/gpu/webgpu_backend.h"
+#include "ops/ir/gpu/gpu_match.h"
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "core/logging.h"
@@ -9,8 +10,6 @@
 #include <stdarg.h>
 #include <math.h>
 #include "alloc/cml_allocator.h"
-
-#define TILE_SIZE 16
 
 #define WGSL_ISNAN_FN                                                                              \
     "fn cml_isnan(v : f32) -> bool {\n"                                                            \
@@ -746,8 +745,7 @@ static int wgsl_plan_node(struct IRNode* node, WGSLPlan* plan) {
             return -1;
         Tensor* a = node->inputs[0];
         Tensor* b = node->inputs[1];
-        if (a->ndim != 2 || b->ndim != 2 || a->shape[1] != b->shape[0] ||
-            out->numel != (size_t)a->shape[0] * (size_t)b->shape[1])
+        if (!cml_gpu_matmul_2d_ok(a, b, out))
             return -1;
         plan->params[0]     = (uint32_t)a->shape[0];
         plan->params[1]     = (uint32_t)b->shape[1];
@@ -760,17 +758,13 @@ static int wgsl_plan_node(struct IRNode* node, WGSLPlan* plan) {
     }
     case UOP_CONV2D: {
         Conv2DParams* cp = (Conv2DParams*)node->params;
-        if (!cp || node->num_inputs != 2 || cp->groups > 1)
+        if (node->num_inputs != 2 || !cml_gpu_conv2d_ok(node))
             return -1;
         Tensor* in = node->inputs[0];
         Tensor* w  = node->inputs[1];
         int sh = cp->stride ? cp->stride[0] : 1, sw = cp->stride ? cp->stride[1] : 1;
         int ph = cp->padding ? cp->padding[0] : 0, pw = cp->padding ? cp->padding[1] : 0;
-        if (sh != sw || ph != pw || sh <= 0 || ph < 0 ||
-            (cp->dilation && (cp->dilation[0] != 1 || cp->dilation[1] != 1)))
-            return -1;
-        if (in->ndim != 4 || w->ndim != 4 || out->ndim != 4 || w->shape[1] != in->shape[1] ||
-            out->shape[0] != in->shape[0] || out->shape[1] != w->shape[0])
+        if (sh != sw || ph != pw || sh <= 0 || ph < 0)
             return -1;
         uint32_t vals[11] = {(uint32_t)in->shape[0],  (uint32_t)in->shape[1], (uint32_t)w->shape[0],
                              (uint32_t)in->shape[2],  (uint32_t)in->shape[3], (uint32_t)w->shape[2],
@@ -782,22 +776,9 @@ static int wgsl_plan_node(struct IRNode* node, WGSLPlan* plan) {
         return 0;
     }
     case UOP_GATHER: {
-        if (node->num_inputs < 2)
+        if (!cml_gpu_gather_ok(node))
             return -1;
-        Tensor* in      = node->inputs[0];
-        Tensor* idx     = node->inputs[1];
-        GatherParams* p = (GatherParams*)node->params;
-        int dim         = p ? p->dim : -1;
-        if (dim < 0)
-            dim += in->ndim;
-        if (in->ndim != 2 || idx->ndim != 1 || dim != 1 || out->numel != (size_t)in->shape[0] ||
-            idx->numel < out->numel)
-            return -1;
-        const float* iv = (const float*)idx->data;
-        for (size_t i = 0; i < out->numel; i++)
-            if (!(iv[i] >= 0.0f && iv[i] < (float)in->shape[1]))
-                return -1;
-        plan->params[1]    = (uint32_t)in->shape[1];
+        plan->params[1]    = (uint32_t)node->inputs[0]->shape[1];
         plan->params_bytes = 8;
         plan->num_inputs   = 2;
         return 0;

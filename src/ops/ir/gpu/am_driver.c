@@ -1757,6 +1757,34 @@ static int am_find_kernel_descriptor(const void* code_object, size_t code_size,
         *out_offset = kd_offset;
     return 0;
 }
+
+/**
+ * Read the msgpack uint that follows `key` when the key sits at offset `pos` of the note.
+ * @param desc (const char*)
+ * @param len (uint32_t)
+ * @param pos (uint32_t)
+ * @param key (const char*)
+ * @param out (uint32_t*) - left alone when the key or its value is absent
+ * @return (void)
+ */
+static void msgpack_uint_after(const char* desc, uint32_t len, uint32_t pos, const char* key,
+                               uint32_t* out) {
+    uint32_t start = pos + (uint32_t)strlen(key);
+    if (start >= len || memcmp(desc + pos, key, start - pos) != 0)
+        return;
+    for (uint32_t k = start; k < len && k < start + 9; k++) {
+        uint8_t b = (uint8_t)desc[k];
+        if (b > 0 && b < 0x80) {
+            *out = b;
+            return;
+        }
+        if (b == 0xce && k + 4 < len) {
+            *out = (uint32_t)(((uint8_t)desc[k + 1] << 24) | ((uint8_t)desc[k + 2] << 16) |
+                              ((uint8_t)desc[k + 3] << 8) | ((uint8_t)desc[k + 4]));
+            return;
+        }
+    }
+}
 #endif
 
 /**
@@ -1890,60 +1918,12 @@ CMLAMKernel* cml_am_kernel_load(CMLAMDriver* drv, const void* code_object, size_
                                 if (desc[d] != '.')
                                     continue;
 
-                                if (d + 21 < desc_len &&
-                                    memcmp(desc + d, ".kernarg_segment_size", 21) == 0) {
-                                    for (uint32_t k = d + 21; k < desc_len && k < d + 30; k++) {
-                                        uint8_t b = (uint8_t)desc[k];
-                                        if (b > 0 && b < 0x80) {
-                                            kernel->kernarg_size = b;
-                                            break;
-                                        }
-                                        if (b == 0xce && k + 4 < desc_len) {
-                                            kernel->kernarg_size =
-                                                (uint32_t)(((uint8_t)desc[k + 1] << 24) |
-                                                           ((uint8_t)desc[k + 2] << 16) |
-                                                           ((uint8_t)desc[k + 3] << 8) |
-                                                           ((uint8_t)desc[k + 4]));
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (d + 25 < desc_len &&
-                                    memcmp(desc + d, ".group_segment_fixed_size", 25) == 0) {
-                                    for (uint32_t k = d + 25; k < desc_len && k < d + 34; k++) {
-                                        uint8_t b = (uint8_t)desc[k];
-                                        if (b > 0 && b < 0x80) {
-                                            kernel->group_segment_size = b;
-                                            break;
-                                        }
-                                        if (b == 0xce && k + 4 < desc_len) {
-                                            kernel->group_segment_size =
-                                                (uint32_t)(((uint8_t)desc[k + 1] << 24) |
-                                                           ((uint8_t)desc[k + 2] << 16) |
-                                                           ((uint8_t)desc[k + 3] << 8) |
-                                                           ((uint8_t)desc[k + 4]));
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (d + 27 < desc_len &&
-                                    memcmp(desc + d, ".private_segment_fixed_size", 27) == 0) {
-                                    for (uint32_t k = d + 27; k < desc_len && k < d + 36; k++) {
-                                        uint8_t b = (uint8_t)desc[k];
-                                        if (b > 0 && b < 0x80) {
-                                            kernel->private_segment_size = b;
-                                            break;
-                                        }
-                                        if (b == 0xce && k + 4 < desc_len) {
-                                            kernel->private_segment_size =
-                                                (uint32_t)(((uint8_t)desc[k + 1] << 24) |
-                                                           ((uint8_t)desc[k + 2] << 16) |
-                                                           ((uint8_t)desc[k + 3] << 8) |
-                                                           ((uint8_t)desc[k + 4]));
-                                            break;
-                                        }
-                                    }
-                                }
+                                msgpack_uint_after(desc, desc_len, d, ".kernarg_segment_size",
+                                                   &kernel->kernarg_size);
+                                msgpack_uint_after(desc, desc_len, d, ".group_segment_fixed_size",
+                                                   &kernel->group_segment_size);
+                                msgpack_uint_after(desc, desc_len, d, ".private_segment_fixed_size",
+                                                   &kernel->private_segment_size);
                             }
                         }
 

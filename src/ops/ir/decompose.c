@@ -1120,34 +1120,19 @@ static int decompose_logical_not(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * Decompose LOGICAL_AND as where(a, where(b, 1, 0), 0).
+ * Lower LOGICAL_AND to where(a, b ? 1 : 0, 0) and LOGICAL_OR to where(a, 1, b ? 1 : 0).
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
  * @return (int)
  */
-static int decompose_logical_and(CMLGraph_t ir, struct IRNode* node) {
-    Chain c       = chain_for(ir, node);
-    Tensor* one   = chain_fill(&c, 1.0f);
-    Tensor* zero  = chain_fill(&c, 0.0f);
-    Tensor* inner = chain_where(&c, node->inputs[1], one, zero);
-    Tensor* zero2 = chain_fill(&c, 0.0f);
-    chain_where(&c, node->inputs[0], inner, zero2);
-    return chain_commit(&c, node);
-}
-
-/**
- * LOGICAL_OR: where(a, 1, where(b, 1, 0))
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_logical_or(CMLGraph_t ir, struct IRNode* node) {
-    Chain c       = chain_for(ir, node);
-    Tensor* one   = chain_fill(&c, 1.0f);
-    Tensor* zero  = chain_fill(&c, 0.0f);
-    Tensor* inner = chain_where(&c, node->inputs[1], one, zero);
-    Tensor* one2  = chain_fill(&c, 1.0f);
-    chain_where(&c, node->inputs[0], one2, inner);
+static int decompose_logical_binary(CMLGraph_t ir, struct IRNode* node) {
+    bool is_or      = node->type == UOP_LOGICAL_OR;
+    Chain c         = chain_for(ir, node);
+    Tensor* one     = chain_fill(&c, 1.0f);
+    Tensor* zero    = chain_fill(&c, 0.0f);
+    Tensor* inner   = chain_where(&c, node->inputs[1], one, zero);
+    Tensor* decided = chain_fill(&c, is_or ? 1.0f : 0.0f);
+    chain_where(&c, node->inputs[0], is_or ? decided : inner, is_or ? inner : decided);
     return chain_commit(&c, node);
 }
 
@@ -1643,11 +1628,11 @@ static Tensor* chain_reduce_last(Chain* c, UOpType type, Tensor* in) {
  * Decompose POOL2D into unfold, permute and reduce primitives; returns -1 for unsupported cases.
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
- * @param is_max (bool)
  * @return (int)
  */
-static int decompose_pool2d(CMLGraph_t ir, struct IRNode* node, bool is_max) {
-    Tensor* x = node->inputs[0];
+static int decompose_pool2d(CMLGraph_t ir, struct IRNode* node) {
+    bool is_max = node->type == UOP_MAXPOOL2D;
+    Tensor* x   = node->inputs[0];
     if (!x || x->ndim != 4)
         return 0;
     Pool2DParams* p = (Pool2DParams*)node->params;
@@ -1686,25 +1671,6 @@ static int decompose_pool2d(CMLGraph_t ir, struct IRNode* node, bool is_max) {
         chain_binary(&c, UOP_MUL, cur, inv);
     }
     return chain_commit(&c, node);
-}
-
-/**
- * MAXPOOL2D: delegate to the shared pool2d decomposition in max mode.
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_maxpool2d(CMLGraph_t ir, struct IRNode* node) {
-    return decompose_pool2d(ir, node, true);
-}
-/**
- * AVGPOOL2D: delegate to the shared pool2d decomposition in average mode.
- * @param ir (CMLGraph_t)
- * @param node (struct IRNode*)
- * @return (int)
- */
-static int decompose_avgpool2d(CMLGraph_t ir, struct IRNode* node) {
-    return decompose_pool2d(ir, node, false);
 }
 
 /**
@@ -1993,8 +1959,8 @@ static void lower_pm_build_once(void) {
     lower_rule_register(UOP_SINH, decompose_sinh);
     lower_rule_register(UOP_COSH, decompose_cosh);
     lower_rule_register(UOP_ATANH, decompose_atanh);
-    lower_rule_register(UOP_MAXPOOL2D, decompose_maxpool2d);
-    lower_rule_register(UOP_AVGPOOL2D, decompose_avgpool2d);
+    lower_rule_register(UOP_MAXPOOL2D, decompose_pool2d);
+    lower_rule_register(UOP_AVGPOOL2D, decompose_pool2d);
     lower_rule_register(UOP_CONV3D, decompose_conv3d);
     lower_rule_register(UOP_CONV_TRANSPOSE2D, decompose_conv_transpose2d);
     lower_rule_register(UOP_CONV_TRANSPOSE3D, decompose_conv_transpose3d);
@@ -2003,8 +1969,8 @@ static void lower_pm_build_once(void) {
     lower_rule_register(UOP_STD, decompose_std);
     lower_rule_register(UOP_MIN_REDUCE, decompose_min_reduce);
     lower_rule_register(UOP_LOGICAL_NOT, decompose_logical_not);
-    lower_rule_register(UOP_LOGICAL_AND, decompose_logical_and);
-    lower_rule_register(UOP_LOGICAL_OR, decompose_logical_or);
+    lower_rule_register(UOP_LOGICAL_AND, decompose_logical_binary);
+    lower_rule_register(UOP_LOGICAL_OR, decompose_logical_binary);
     lower_rule_register(UOP_CLAMP, decompose_clamp);
     lower_rule_register(UOP_ELU, decompose_elu);
     lower_rule_register(UOP_SELU, decompose_selu);

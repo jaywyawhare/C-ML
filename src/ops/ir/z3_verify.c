@@ -509,25 +509,6 @@ CMLVerifyResult cml_z3_verify_schedule(CMLZ3Verifier* v, CMLGraph_t ir, void* sc
     return cml_z3_verify_bounds(v, ir);
 }
 
-/**
- * Report cumulative check/pass/fail counts for the verifier (any arg may be NULL).
- * @param v (const CMLZ3Verifier*)
- * @param checks (int*)
- * @param passed (int*)
- * @param failed (int*)
- * @return (void)
- */
-void cml_z3_verifier_stats(const CMLZ3Verifier* v, int* checks, int* passed, int* failed) {
-    if (!v)
-        return;
-    if (checks)
-        *checks = v->num_checks;
-    if (passed)
-        *passed = v->num_passed;
-    if (failed)
-        *failed = v->num_failed;
-}
-
 #else
 
 /**
@@ -596,8 +577,10 @@ CMLVerifyResult cml_z3_verify_schedule(CMLZ3Verifier* v, CMLGraph_t ir, void* sc
     return CML_VERIFY_UNSUPPORTED;
 }
 
+#endif
+
 /**
- * No-Z3 build: report whatever counters the verifier accumulated.
+ * Report cumulative check/pass/fail counts for the verifier (any arg may be NULL).
  * @param v (const CMLZ3Verifier*)
  * @param checks (int*)
  * @param passed (int*)
@@ -614,5 +597,3 @@ void cml_z3_verifier_stats(const CMLZ3Verifier* v, int* checks, int* passed, int
     if (failed)
         *failed = v->num_failed;
 }
-
-#endif

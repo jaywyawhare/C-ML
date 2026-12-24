@@ -13,7 +13,6 @@
 #include "ops/ir/rangeify.h"
 #include "ops/ir/index_map.h"
 
-#define CML_MATMUL_MAX_BLOCK 256
 #include "ops/ir/tiny_jit.h"
 #include "ops/ir/graph_cache.h"
 #include "ops/ir/schedule.h"
@@ -2845,6 +2844,29 @@ not_empty_reduction:;
 }
 
 /**
+ * Mean and inverse standard deviation of one row, with eps added to the variance.
+ * @param x (const float*)
+ * @param n (int)
+ * @param eps (float)
+ * @param mean_out (float*)
+ * @return (float)
+ */
+static inline float row_inv_std(const float* x, int n, float eps, float* mean_out) {
+    float mean = 0.0f;
+    for (int j = 0; j < n; j++)
+        mean += x[j];
+    mean /= (float)n;
+    float var = 0.0f;
+    for (int j = 0; j < n; j++) {
+        float d = x[j] - mean;
+        var += d * d;
+    }
+    var /= (float)n;
+    *mean_out = mean;
+    return 1.0f / sqrtf(var + eps);
+}
+
+/**
  * Evaluate a recurrent cell, normalisation, softmax or attention node on f32 operands.
  * @param node (struct IRNode*)
  * @param in (const float* const*) - one entry per input, NULL for an absent optional one
@@ -2984,17 +3006,8 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
         for (size_t r = 0; r < rows; r++) {
             const float* xr = x + r * D;
             float* yr       = out_f + r * D;
-            float mean      = 0.0f;
-            for (int j = 0; j < D; j++)
-                mean += xr[j];
-            mean /= (float)D;
-            float var = 0.0f;
-            for (int j = 0; j < D; j++) {
-                float d = xr[j] - mean;
-                var += d * d;
-            }
-            var /= (float)D;
-            float inv = 1.0f / sqrtf(var + p->eps);
+            float mean;
+            float inv = row_inv_std(xr, D, p->eps, &mean);
             for (int j = 0; j < D; j++) {
                 float xh = (xr[j] - mean) * inv;
                 yr[j]    = gm ? xh * gm[j] + (bt ? bt[j] : 0.0f) : xh;
@@ -3019,17 +3032,8 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
             const float* xr = x + r * D;
             const float* gr = g + r * D;
             float* dxr      = dx + r * D;
-            float mean      = 0.0f;
-            for (int j = 0; j < D; j++)
-                mean += xr[j];
-            mean /= (float)D;
-            float var = 0.0f;
-            for (int j = 0; j < D; j++) {
-                float d = xr[j] - mean;
-                var += d * d;
-            }
-            var /= (float)D;
-            float inv = 1.0f / sqrtf(var + p->eps);
+            float mean;
+            float inv = row_inv_std(xr, D, p->eps, &mean);
             float s1 = 0.0f, s2 = 0.0f;
             for (int j = 0; j < D; j++) {
                 float xh    = (xr[j] - mean) * inv;

@@ -312,6 +312,13 @@ static inline size_t cml_bcast_index(const Tensor* inp, const Tensor* out, size_
     return idx;
 }
 
+/**
+ * Free a Conv2DParams and the arrays it owns.
+ * @param p (Conv2DParams*) - may be NULL
+ * @return (void)
+ */
+void cml_conv2d_params_free(Conv2DParams* p);
+
 size_t cml_nonzero_nd(const Tensor* inp, void* out, DType odt, size_t out_numel);
 
 /**

@@ -273,15 +273,15 @@ static int vk_copy_buffer(CMLVulkanBackend* vk, VkBuffer src, VkBuffer dst, size
 }
 
 /**
- * H2D copy via a mapped host-visible staging buffer copied into the device buffer.
- * @param queue (CMLHCQQueue*)
+ * Copy between host memory and a device buffer through a host-visible staging buffer.
  * @param dst (void*)
  * @param src (const void*)
  * @param bytes (size_t)
+ * @param upload (bool) - true when dst is the device buffer, false when src is
  * @return (int)
  */
-int cml_hcq_vulkan_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, size_t bytes) {
-    if (!queue || !dst || !src || bytes == 0)
+static int vk_staged_copy(void* dst, const void* src, size_t bytes, bool upload) {
+    if (!dst || !src || bytes == 0)
         return -1;
 
     CMLVulkanBackend* vk = cml_dispatch_get_vulkan_backend();
@@ -290,20 +290,40 @@ int cml_hcq_vulkan_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, si
 
     VkBuffer staging           = NULL;
     VkDeviceMemory staging_mem = NULL;
-    if (vk_create_staging_buffer(vk, bytes, VK_BUF_USAGE_TRANSFER_SRC, &staging, &staging_mem) != 0)
+    if (vk_create_staging_buffer(vk, bytes,
+                                 upload ? VK_BUF_USAGE_TRANSFER_SRC : VK_BUF_USAGE_TRANSFER_DST,
+                                 &staging, &staging_mem) != 0)
         return -1;
 
-    int rc       = -1;
-    void* mapped = NULL;
-    if (vk->vkMapMemory(vk->device, staging_mem, 0, (uint64_t)bytes, 0, &mapped) == VK_SUCCESS) {
-        memcpy(mapped, src, bytes);
-        vk->vkUnmapMemory(vk->device, staging_mem);
-        rc = vk_copy_buffer(vk, staging, (VkBuffer)dst, bytes);
+    int rc = upload ? 0 : vk_copy_buffer(vk, (VkBuffer)src, staging, bytes);
+    if (rc == 0) {
+        void* mapped = NULL;
+        if (vk->vkMapMemory(vk->device, staging_mem, 0, (uint64_t)bytes, 0, &mapped) ==
+            VK_SUCCESS) {
+            memcpy(upload ? mapped : dst, upload ? src : mapped, bytes);
+            vk->vkUnmapMemory(vk->device, staging_mem);
+            if (upload)
+                rc = vk_copy_buffer(vk, staging, (VkBuffer)dst, bytes);
+        } else {
+            rc = -1;
+        }
     }
 
     vk->vkFreeMemory(vk->device, staging_mem, NULL);
     vk->vkDestroyBuffer(vk->device, staging, NULL);
     return rc;
+}
+
+/**
+ * H2D copy via a mapped host-visible staging buffer copied into the device buffer.
+ * @param queue (CMLHCQQueue*)
+ * @param dst (void*)
+ * @param src (const void*)
+ * @param bytes (size_t)
+ * @return (int)
+ */
+int cml_hcq_vulkan_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, size_t bytes) {
+    return queue ? vk_staged_copy(dst, src, bytes, true) : -1;
 }
 
 /**
@@ -315,33 +335,7 @@ int cml_hcq_vulkan_memcpy_h2d(CMLHCQQueue* queue, void* dst, const void* src, si
  * @return (int)
  */
 int cml_hcq_vulkan_memcpy_d2h(CMLHCQQueue* queue, void* dst, const void* src, size_t bytes) {
-    if (!queue || !dst || !src || bytes == 0)
-        return -1;
-
-    CMLVulkanBackend* vk = cml_dispatch_get_vulkan_backend();
-    if (!vk || !vk->initialized)
-        return -1;
-
-    VkBuffer staging           = NULL;
-    VkDeviceMemory staging_mem = NULL;
-    if (vk_create_staging_buffer(vk, bytes, VK_BUF_USAGE_TRANSFER_DST, &staging, &staging_mem) != 0)
-        return -1;
-
-    int rc = vk_copy_buffer(vk, (VkBuffer)src, staging, bytes);
-    if (rc == 0) {
-        void* mapped = NULL;
-        if (vk->vkMapMemory(vk->device, staging_mem, 0, (uint64_t)bytes, 0, &mapped) ==
-            VK_SUCCESS) {
-            memcpy(dst, mapped, bytes);
-            vk->vkUnmapMemory(vk->device, staging_mem);
-        } else {
-            rc = -1;
-        }
-    }
-
-    vk->vkFreeMemory(vk->device, staging_mem, NULL);
-    vk->vkDestroyBuffer(vk->device, staging, NULL);
-    return rc;
+    return queue ? vk_staged_copy(dst, src, bytes, false) : -1;
 }
 
 /**

@@ -160,6 +160,56 @@ static int emit_elementwise_chain(FusionMatch* match, struct CMLGraph* ir) {
 }
 
 /**
+ * Match an EXP, SUM, RECIP, MUL softmax chain along first users.
+ * @param exp (struct IRNode*)
+ * @param chain (struct IRNode**) - receives the four matched nodes
+ * @return (bool)
+ */
+bool cml_fusion_match_softmax(struct IRNode* exp, struct IRNode* chain[4]) {
+    static const UOpType ops[4] = {UOP_EXP, UOP_SUM, UOP_RECIP, UOP_MUL};
+    struct IRNode* cur          = exp;
+    for (int i = 0; i < 4; i++) {
+        if (!cur || cur->type != ops[i])
+            return false;
+        chain[i] = cur;
+        cur      = first_user(cur);
+    }
+    return true;
+}
+
+/**
+ * Match a MEAN, SUB, SQUARE, MEAN layernorm variance chain.
+ * @param mean (struct IRNode*)
+ * @param chain (struct IRNode**) - receives the four matched nodes
+ * @return (bool)
+ */
+bool cml_fusion_match_variance(struct IRNode* mean, struct IRNode* chain[4]) {
+    if (!mean || mean->type != UOP_MEAN)
+        return false;
+
+    struct IRNode* sub = first_user(mean);
+    if (!sub || sub->type != UOP_SUB)
+        return false;
+
+    struct IRNode* sq = NULL;
+    for (int i = 0; i < sub->use_count && sub->users && !sq; i++)
+        if (sub->users[i] && sub->users[i]->type == UOP_SQUARE)
+            sq = sub->users[i];
+    if (!sq)
+        return false;
+
+    struct IRNode* var_mean = first_user(sq);
+    if (!var_mean || var_mean->type != UOP_MEAN)
+        return false;
+
+    chain[0] = mean;
+    chain[1] = sub;
+    chain[2] = sq;
+    chain[3] = var_mean;
+    return true;
+}
+
+/**
  * Match the EXP->SUM->RECIP->MUL->SUB softmax + cross-entropy backward pattern.
  * @param start (struct IRNode*)
  * @param ir (struct CMLGraph*)
@@ -167,27 +217,15 @@ static int emit_elementwise_chain(FusionMatch* match, struct CMLGraph* ir) {
  */
 static FusionMatch* match_softmax_ce_bwd(struct IRNode* start, struct CMLGraph* ir) {
     (void)ir;
-    if (!start || start->type != UOP_EXP)
+    struct IRNode* nodes[5];
+    if (!cml_fusion_match_softmax(start, nodes))
         return NULL;
 
-    struct IRNode* sum_node = first_user(start);
-    if (!sum_node || sum_node->type != UOP_SUM)
+    nodes[4] = first_user(nodes[3]);
+    if (!nodes[4] || nodes[4]->type != UOP_SUB)
         return NULL;
 
-    struct IRNode* recip_node = first_user(sum_node);
-    if (!recip_node || recip_node->type != UOP_RECIP)
-        return NULL;
-
-    struct IRNode* mul_node = first_user(recip_node);
-    if (!mul_node || mul_node->type != UOP_MUL)
-        return NULL;
-
-    struct IRNode* sub_node = first_user(mul_node);
-    if (!sub_node || sub_node->type != UOP_SUB)
-        return NULL;
-
-    FusionMatch* match =
-        match_create((struct IRNode*[]){start, sum_node, recip_node, mul_node, sub_node}, 5);
+    FusionMatch* match = match_create(nodes, 5);
     if (match)
         LOG_DEBUG("Fusion pattern matched: Softmax + CrossEntropy backward");
     return match;
@@ -222,43 +260,21 @@ static int emit_softmax_ce_bwd(FusionMatch* match, struct CMLGraph* ir) {
  */
 static FusionMatch* match_layernorm_bwd(struct IRNode* start, struct CMLGraph* ir) {
     (void)ir;
-    if (!start || start->type != UOP_MEAN)
+    struct IRNode* nodes[5];
+    if (!cml_fusion_match_variance(start, nodes))
         return NULL;
 
-    struct IRNode* sub = first_user(start);
-    if (!sub || sub->type != UOP_SUB)
-        return NULL;
-
-    struct IRNode* sq = NULL;
-    if (sub->use_count >= 1 && sub->users) {
-        for (int i = 0; i < sub->use_count; i++) {
-            if (sub->users[i] && sub->users[i]->type == UOP_SQUARE) {
-                sq = sub->users[i];
-                break;
-            }
-        }
+    struct IRNode* var_mean = nodes[3];
+    nodes[4]                = NULL;
+    for (int i = 0; i < var_mean->use_count && var_mean->users && !nodes[4]; i++) {
+        struct IRNode* u = var_mean->users[i];
+        if (u && (u->type == UOP_RSQRT || u->type == UOP_SQRT))
+            nodes[4] = u;
     }
-    if (!sq)
+    if (!nodes[4])
         return NULL;
 
-    struct IRNode* var_mean = first_user(sq);
-    if (!var_mean || var_mean->type != UOP_MEAN)
-        return NULL;
-
-    struct IRNode* rsqrt = NULL;
-    if (var_mean->use_count >= 1 && var_mean->users) {
-        for (int i = 0; i < var_mean->use_count; i++) {
-            struct IRNode* u = var_mean->users[i];
-            if (u && (u->type == UOP_RSQRT || u->type == UOP_SQRT)) {
-                rsqrt = u;
-                break;
-            }
-        }
-    }
-    if (!rsqrt)
-        return NULL;
-
-    FusionMatch* match = match_create((struct IRNode*[]){start, sub, sq, var_mean, rsqrt}, 5);
+    FusionMatch* match = match_create(nodes, 5);
     if (match)
         LOG_DEBUG("Fusion pattern matched: LayerNorm + backward");
     return match;

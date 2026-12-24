@@ -43,6 +43,29 @@ bool cml_gpu_is_full_reduce(UOpType type);
  */
 bool cml_gpu_is_view_op(UOpType type);
 
+/**
+ * True when out is the 2-D matrix product shape of a and b.
+ * @param a (const Tensor*)
+ * @param b (const Tensor*)
+ * @param out (const Tensor*)
+ * @return (bool)
+ */
+bool cml_gpu_matmul_2d_ok(const Tensor* a, const Tensor* b, const Tensor* out);
+
+/**
+ * True for an ungrouped, undilated NCHW conv2d whose input, weight and output shapes agree.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+bool cml_gpu_conv2d_ok(const struct IRNode* node);
+
+/**
+ * True for a gather along the last axis of a 2-D input with every used index in range.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+bool cml_gpu_gather_ok(const struct IRNode* node);
+
 #ifdef __cplusplus
 }
 #endif

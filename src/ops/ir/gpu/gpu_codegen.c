@@ -1267,48 +1267,14 @@ static bool gpu_node_supported(struct IRNode* node) {
     }
     if (cml_gpu_is_full_reduce(type))
         return node->num_inputs >= 1 && out->numel == 1 && node->inputs[0]->numel > 0;
-    if (type == UOP_MATMUL) {
-        if (node->num_inputs < 2)
-            return false;
-        Tensor* a = node->inputs[0];
-        Tensor* b = node->inputs[1];
-        return a->ndim == 2 && b->ndim == 2 && a->shape[1] == b->shape[0] &&
-               out->numel == (size_t)a->shape[0] * (size_t)b->shape[1];
-    }
-    if (type == UOP_CONV2D) {
-        Conv2DParams* cp = (Conv2DParams*)node->params;
-        if (!cp || node->num_inputs < 2 || cp->groups > 1)
-            return false;
-        if (cp->dilation && (cp->dilation[0] != 1 || cp->dilation[1] != 1))
-            return false;
-        Tensor* in = node->inputs[0];
-        Tensor* w  = node->inputs[1];
-        if (in->ndim != 4 || w->ndim != 4 || out->ndim != 4 || w->shape[1] != in->shape[1] ||
-            out->shape[0] != in->shape[0] || out->shape[1] != w->shape[0])
-            return false;
-        if (node->num_inputs >= 3 && node->inputs[2] &&
-            node->inputs[2]->numel != (size_t)w->shape[0])
-            return false;
-        return true;
-    }
-    if (type == UOP_GATHER) {
-        if (node->num_inputs < 2)
-            return false;
-        Tensor* in      = node->inputs[0];
-        Tensor* idx     = node->inputs[1];
-        GatherParams* p = (GatherParams*)node->params;
-        int dim         = p ? p->dim : -1;
-        if (dim < 0)
-            dim += in->ndim;
-        if (in->ndim != 2 || idx->ndim != 1 || dim != 1 || !idx->data ||
-            out->numel != (size_t)in->shape[0] || idx->numel < out->numel)
-            return false;
-        const float* iv = (const float*)idx->data;
-        for (size_t i = 0; i < out->numel; i++)
-            if (!(iv[i] >= 0.0f && iv[i] < (float)in->shape[1]))
-                return false;
-        return true;
-    }
+    if (type == UOP_MATMUL)
+        return node->num_inputs >= 2 && cml_gpu_matmul_2d_ok(node->inputs[0], node->inputs[1], out);
+    if (type == UOP_CONV2D)
+        return cml_gpu_conv2d_ok(node) &&
+               (node->num_inputs < 3 || !node->inputs[2] ||
+                node->inputs[2]->numel == (size_t)node->inputs[1]->shape[0]);
+    if (type == UOP_GATHER)
+        return cml_gpu_gather_ok(node);
     if (type == UOP_PERMUTE) {
         PermuteParams* p = (PermuteParams*)node->params;
         return p && p->perm && p->num_dims == 2 && p->perm[0] == 1 && p->perm[1] == 0;

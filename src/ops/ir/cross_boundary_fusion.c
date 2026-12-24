@@ -8,94 +8,16 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Match an EXP, SUM, RECIP, MUL softmax chain for softmax and cross-entropy fusion.
- * @param node (struct IRNode*)
- * @param chain_len (int*)
- * @return (bool)
- */
-static bool match_softmax_sequence(struct IRNode* node, int* chain_len) {
-    if (!node || node->type != UOP_EXP)
-        return false;
-
-    struct IRNode* sum_node = NULL;
-    if (node->use_count == 1 && node->users)
-        sum_node = node->users[0];
-    if (!sum_node || sum_node->type != UOP_SUM)
-        return false;
-
-    struct IRNode* recip_node = NULL;
-    if (sum_node->use_count >= 1 && sum_node->users)
-        recip_node = sum_node->users[0];
-    if (!recip_node || recip_node->type != UOP_RECIP)
-        return false;
-
-    struct IRNode* mul_node = NULL;
-    if (recip_node->use_count >= 1 && recip_node->users)
-        mul_node = recip_node->users[0];
-    if (!mul_node || mul_node->type != UOP_MUL)
-        return false;
-
-    *chain_len = 4;
-    return true;
-}
-
-/**
- * Match a MEAN, SUB, SQUARE, MEAN, RSQRT LayerNorm chain.
- * @param node (struct IRNode*)
- * @param chain_len (int*)
- * @return (bool)
- */
-static bool match_layernorm_sequence(struct IRNode* node, int* chain_len) {
-    if (!node || node->type != UOP_MEAN)
-        return false;
-
-    struct IRNode* sub = NULL;
-    if (node->use_count >= 1 && node->users)
-        sub = node->users[0];
-    if (!sub || sub->type != UOP_SUB)
-        return false;
-
-    struct IRNode* sq = NULL;
-    if (sub->use_count >= 1 && sub->users) {
-        for (int i = 0; i < sub->use_count; i++) {
-            if (sub->users[i] && sub->users[i]->type == UOP_SQUARE) {
-                sq = sub->users[i];
-                break;
-            }
-        }
-    }
-    if (!sq)
-        return false;
-
-    struct IRNode* var_mean = NULL;
-    if (sq->use_count >= 1 && sq->users)
-        var_mean = sq->users[0];
-    if (!var_mean || var_mean->type != UOP_MEAN)
-        return false;
-
-    *chain_len = 4;
-    return true;
-}
-
-/**
  * Match QUICK_GELU or a MUL fed through SIGMOID for GELU fusion.
  * @param node (struct IRNode*)
- * @param chain_len (int*)
  * @return (bool)
  */
-static bool match_gelu_sequence(struct IRNode* node, int* chain_len) {
+static bool match_gelu_sequence(struct IRNode* node) {
     if (!node)
         return false;
 
-    if (node->type == UOP_QUICK_GELU) {
-        *chain_len = 1;
+    if (node->type == UOP_QUICK_GELU || node->type == UOP_SILU)
         return true;
-    }
-
-    if (node->type == UOP_SILU) {
-        *chain_len = 1;
-        return true;
-    }
 
     if (node->type != UOP_MUL)
         return false;
@@ -108,10 +30,8 @@ static bool match_gelu_sequence(struct IRNode* node, int* chain_len) {
 
         if (node->inputs[i]) {
             cur = node->forward_node;
-            if (cur && cur->type == UOP_SIGMOID) {
-                *chain_len = 2;
+            if (cur && cur->type == UOP_SIGMOID)
                 return true;
-            }
         }
     }
 
@@ -189,14 +109,14 @@ int cml_cross_boundary_analyze(CMLFusionSchedule* sched, CMLCrossBoundaryFusion*
             if (!node || node->is_fused)
                 continue;
 
-            int chain_len = 0;
-            int pattern   = -1;
+            struct IRNode* chain[4];
+            int pattern = -1;
 
-            if (match_softmax_sequence(node, &chain_len)) {
+            if (node->use_count == 1 && cml_fusion_match_softmax(node, chain)) {
                 pattern = CBF_SOFTMAX_CE;
-            } else if (match_layernorm_sequence(node, &chain_len)) {
+            } else if (cml_fusion_match_variance(node, chain)) {
                 pattern = CBF_LAYERNORM_BWD;
-            } else if (match_gelu_sequence(node, &chain_len)) {
+            } else if (match_gelu_sequence(node)) {
                 pattern = CBF_GELU_BWD;
             }
 

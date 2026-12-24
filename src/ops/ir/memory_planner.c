@@ -107,36 +107,12 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
     int* slot_last     = cml_malloc((size_t)num_buffers * sizeof(int));
     int* buf_slot      = cml_malloc((size_t)num_buffers * sizeof(int));
 
-    if (!slot_sizes || !slot_owner || !slot_first || !slot_last || !buf_slot) {
-        cml_free(sorted);
-        cml_free(slot_sizes);
-        cml_free(slot_owner);
-        cml_free(slot_first);
-        cml_free(slot_last);
-        cml_free(buf_slot);
-        cml_memory_plan_free(plan);
-        return NULL;
-    }
-
     int** slot_bufs  = cml_calloc((size_t)num_buffers, sizeof(int*));
     int* slot_nbuf   = cml_calloc((size_t)num_buffers, sizeof(int));
     int* slot_bufcap = cml_calloc((size_t)num_buffers, sizeof(int));
 
-    if (!slot_bufs || !slot_nbuf || !slot_bufcap) {
-        cml_free(sorted);
-        cml_free(slot_sizes);
-        cml_free(slot_owner);
-        cml_free(slot_first);
-        cml_free(slot_last);
-        cml_free(buf_slot);
-        cml_free(slot_bufs);
-        cml_free(slot_nbuf);
-        cml_free(slot_bufcap);
-        cml_memory_plan_free(plan);
-        return NULL;
-    }
-
-    bool oom = false;
+    bool oom = !slot_sizes || !slot_owner || !slot_first || !slot_last || !buf_slot || !slot_bufs ||
+               !slot_nbuf || !slot_bufcap;
     for (int si = 0; si < num_buffers && !oom; si++) {
         int idx   = sorted[si].index;
         size_t sz = sizes[idx];
@@ -207,19 +183,9 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
         }
     }
     if (oom) {
-        for (int s = 0; s < num_slots; s++)
-            cml_free(slot_bufs[s]);
-        cml_free(slot_bufs);
-        cml_free(slot_nbuf);
-        cml_free(slot_bufcap);
-        cml_free(sorted);
-        cml_free(slot_sizes);
-        cml_free(slot_owner);
-        cml_free(slot_first);
-        cml_free(slot_last);
-        cml_free(buf_slot);
         cml_memory_plan_free(plan);
-        return NULL;
+        plan = NULL;
+        goto cleanup;
     }
 
     size_t offset = 0;
@@ -255,6 +221,7 @@ CMLMemoryPlan* cml_memory_plan_create(int num_buffers, size_t* sizes, int* first
     }
     plan->peak_memory = peak;
 
+cleanup:
     for (int s = 0; s < num_slots; s++)
         cml_free(slot_bufs[s]);
     cml_free(slot_bufs);

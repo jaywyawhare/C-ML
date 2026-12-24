@@ -87,6 +87,19 @@ static int build_ring_steps(ScheduleAllReduce* ar) {
 }
 
 /**
+ * One step that moves the whole buffer from src to dst.
+ * @param ar (const ScheduleAllReduce*)
+ * @param src (int)
+ * @param dst (int)
+ * @param reduce (bool)
+ * @return (AllReduceStep)
+ */
+static AllReduceStep whole_buffer_step(const ScheduleAllReduce* ar, int src, int dst, bool reduce) {
+    return (AllReduceStep){
+        .src_rank = src, .dst_rank = dst, .chunk_bytes = ar->buffer_bytes, .is_reduce = reduce};
+}
+
+/**
  * Build flat (star) steps: every rank reduces into rank 0, then rank 0 broadcasts back.
  * @param ar (ScheduleAllReduce*)
  * @return (int)
@@ -99,20 +112,10 @@ static int build_flat_steps(ScheduleAllReduce* ar) {
         return -1;
     int s = 0;
     for (int rank = 1; rank < n; ++rank) {
-        ar->steps[s].src_rank     = rank;
-        ar->steps[s].dst_rank     = 0;
-        ar->steps[s].chunk_offset = 0;
-        ar->steps[s].chunk_bytes  = ar->buffer_bytes;
-        ar->steps[s].is_reduce    = true;
-        ++s;
+        ar->steps[s++] = whole_buffer_step(ar, rank, 0, true);
     }
     for (int rank = 1; rank < n; ++rank) {
-        ar->steps[s].src_rank     = 0;
-        ar->steps[s].dst_rank     = rank;
-        ar->steps[s].chunk_offset = 0;
-        ar->steps[s].chunk_bytes  = ar->buffer_bytes;
-        ar->steps[s].is_reduce    = false;
-        ++s;
+        ar->steps[s++] = whole_buffer_step(ar, 0, rank, false);
     }
     ar->num_steps   = s;
     ar->chunk_count = 1;
@@ -134,12 +137,7 @@ static int build_tree_steps(ScheduleAllReduce* ar) {
     int s = 0;
     for (int stride = 1; stride < n; stride <<= 1) {
         for (int rank = 0; rank + stride < n; rank += 2 * stride) {
-            ar->steps[s].src_rank     = rank + stride;
-            ar->steps[s].dst_rank     = rank;
-            ar->steps[s].chunk_offset = 0;
-            ar->steps[s].chunk_bytes  = ar->buffer_bytes;
-            ar->steps[s].is_reduce    = true;
-            ++s;
+            ar->steps[s++] = whole_buffer_step(ar, rank + stride, rank, true);
         }
     }
     int top = 1;
@@ -147,12 +145,7 @@ static int build_tree_steps(ScheduleAllReduce* ar) {
         top <<= 1;
     for (int stride = top >> 1; stride >= 1; stride >>= 1) {
         for (int rank = 0; rank + stride < n; rank += 2 * stride) {
-            ar->steps[s].src_rank     = rank;
-            ar->steps[s].dst_rank     = rank + stride;
-            ar->steps[s].chunk_offset = 0;
-            ar->steps[s].chunk_bytes  = ar->buffer_bytes;
-            ar->steps[s].is_reduce    = false;
-            ++s;
+            ar->steps[s++] = whole_buffer_step(ar, rank, rank + stride, false);
         }
     }
     ar->num_steps   = s;
