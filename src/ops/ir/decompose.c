@@ -1925,6 +1925,15 @@ static bool lower_guard_float_no_grad(const struct IRNode* node) {
 }
 
 /**
+ * Lower convolutions only where the float32 kernels do not apply.
+ * @param node const struct IRNode*
+ * @return bool
+ */
+static bool lower_guard_conv(const struct IRNode* node) {
+    return !cml_conv_has_f32_kernel(node->inputs[0], node->inputs[1]);
+}
+
+/**
  * Register one lowering rewrite rule (op pattern -> decompose emitter).
  * @param op UOpType composite op the rule matches
  * @param fn CMLDecomposeFn emitter that lowers the op to primitive IR
@@ -1993,15 +2002,18 @@ static void lower_pm_build_once(void) {
     lower_rule_register(UOP_SELU, decompose_selu);
     lower_rule_register(UOP_CELU, decompose_celu);
     lower_rule_register(UOP_SOFTSIGN, decompose_softsign);
-    g_lower_rules[g_lower_by_op[UOP_SIGN]].guard       = lower_guard_no_grad;
-    g_lower_rules[g_lower_by_op[UOP_SIGMOID]].guard    = lower_guard_float_no_grad;
-    g_lower_rules[g_lower_by_op[UOP_AVGPOOL2D]].guard  = lower_guard_float;
-    g_lower_rules[g_lower_by_op[UOP_MEAN]].guard       = lower_guard_f32_class;
-    g_lower_rules[g_lower_by_op[UOP_VAR]].guard        = lower_guard_f32_nonempty;
-    g_lower_rules[g_lower_by_op[UOP_STD]].guard        = lower_guard_std;
-    g_lower_rules[g_lower_by_op[UOP_IDIV]].guard       = lower_guard_float;
-    g_lower_rules[g_lower_by_op[UOP_MOD]].guard        = lower_guard_float;
-    g_lower_rules[g_lower_by_op[UOP_MIN_REDUCE]].guard = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_SIGN]].guard             = lower_guard_no_grad;
+    g_lower_rules[g_lower_by_op[UOP_SIGMOID]].guard          = lower_guard_float_no_grad;
+    g_lower_rules[g_lower_by_op[UOP_AVGPOOL2D]].guard        = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_MEAN]].guard             = lower_guard_f32_class;
+    g_lower_rules[g_lower_by_op[UOP_VAR]].guard              = lower_guard_f32_nonempty;
+    g_lower_rules[g_lower_by_op[UOP_STD]].guard              = lower_guard_std;
+    g_lower_rules[g_lower_by_op[UOP_IDIV]].guard             = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_MOD]].guard              = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_MIN_REDUCE]].guard       = lower_guard_float;
+    g_lower_rules[g_lower_by_op[UOP_CONV3D]].guard           = lower_guard_conv;
+    g_lower_rules[g_lower_by_op[UOP_CONV_TRANSPOSE2D]].guard = lower_guard_conv;
+    g_lower_rules[g_lower_by_op[UOP_CONV_TRANSPOSE3D]].guard = lower_guard_conv;
 }
 
 /**

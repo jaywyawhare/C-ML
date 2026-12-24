@@ -375,6 +375,156 @@ static void conv2d_group_vjp(Conv2DParams* cp, Tensor* x, Tensor* w, Tensor* g, 
     }
 }
 
+typedef struct {
+    int nsp, groups;
+    const int *stride, *padding, *dilation;
+} ConvGeom;
+
+/**
+ * Emit a convolution, or a transposed one when `extra` holds its output padding.
+ * @param c (const ConvGeom*)
+ * @param x (Tensor*)
+ * @param w (Tensor*)
+ * @param extra (const int*)
+ * @return (Tensor*)
+ */
+static Tensor* ad_conv(const ConvGeom* c, Tensor* x, Tensor* w, const int* extra) {
+    if (!x || !w)
+        return NULL;
+    if (c->nsp == 2 && !extra) {
+        Conv2DParams p = {.stride   = (int*)c->stride,
+                          .padding  = (int*)c->padding,
+                          .dilation = (int*)c->dilation,
+                          .groups   = c->groups};
+        return uop_conv2d(x, w, NULL, &p);
+    }
+    ConvTranspose2DParams t2 = {.groups = c->groups};
+    ConvTranspose3DParams t3 = {0};
+    Conv3DParams p3          = {0};
+    for (int i = 0; i < c->nsp; i++) {
+        t3.stride[i] = p3.stride[i] = c->stride[i];
+        t3.padding[i] = p3.padding[i] = c->padding[i];
+        t3.dilation[i] = p3.dilation[i] = c->dilation[i];
+        t3.output_padding[i]            = extra ? extra[i] : 0;
+    }
+    if (!extra)
+        return uop_conv3d(x, w, NULL, &p3);
+    if (c->nsp == 3)
+        return uop_conv_transpose3d(x, w, NULL, &t3);
+    for (int i = 0; i < 2; i++) {
+        t2.stride[i]         = c->stride[i];
+        t2.padding[i]        = c->padding[i];
+        t2.dilation[i]       = c->dilation[i];
+        t2.output_padding[i] = extra[i];
+    }
+    return uop_conv_transpose2d(x, w, NULL, &t2);
+}
+
+/**
+ * Crop the trailing spatial axes of `t` to those of `like`.
+ * @param t (Tensor*)
+ * @param like (const Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* ad_crop_spatial(Tensor* t, const Tensor* like) {
+    if (!t)
+        return NULL;
+    int start[CML_MAX_NDIM] = {0}, end[CML_MAX_NDIM];
+    bool same               = true;
+    for (int i = 0; i < t->ndim; i++) {
+        end[i] = i < 2 ? t->shape[i] : like->shape[i];
+        same &= end[i] == t->shape[i];
+    }
+    return same ? t : uop_shrink(t, start, end, t->ndim);
+}
+
+/**
+ * Gradient of conv(x, w) = y with respect to x, a transposed convolution of g.
+ * @param c (const ConvGeom*)
+ * @param x (const Tensor*)
+ * @param w (Tensor*)
+ * @param g (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* conv_input_vjp(const ConvGeom* c, const Tensor* x, Tensor* w, Tensor* g) {
+    int extra[3];
+    for (int i = 0; i < c->nsp; i++)
+        extra[i] = x->shape[2 + i] - ((g->shape[2 + i] - 1) * c->stride[i] - 2 * c->padding[i] +
+                                      c->dilation[i] * (w->shape[2 + i] - 1) + 1);
+    return ad_conv(c, g, w, extra);
+}
+
+/**
+ * Gradient of conv(x, w) = y with respect to w, a convolution of x by g over the batch axis.
+ * @param c (const ConvGeom*)
+ * @param x (Tensor*)
+ * @param w (const Tensor*)
+ * @param g (Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* conv_weight_vjp(const ConvGeom* c, Tensor* x, const Tensor* w, Tensor* g) {
+    int swap[5] = {1, 0, 2, 3, 4}, nd = c->nsp + 2;
+    Tensor* xt;
+    if (c->groups > 1) {
+        int split[5] = {x->shape[0], c->groups, w->shape[1], x->shape[2], x->shape[3]};
+        int perm[5]  = {2, 1, 0, 3, 4};
+        int flat[4]  = {w->shape[1], c->groups * x->shape[0], x->shape[2], x->shape[3]};
+        xt           = ad_reshape(ad_permute(ad_reshape(x, split, 5), perm, 5), flat, 4);
+    } else {
+        xt = ad_permute(x, swap, nd);
+    }
+    ConvGeom t = *c;
+    t.stride   = c->dilation;
+    t.dilation = c->stride;
+    Tensor* dw = ad_conv(&t, xt, ad_permute(g, swap, nd), NULL);
+    return ad_permute(ad_crop_spatial(dw, w), swap, nd);
+}
+
+/**
+ * Accumulate the gradients of a float32 convolution or transposed convolution node.
+ * @param m (GradMap*)
+ * @param nd (struct IRNode*)
+ * @param c (const ConvGeom*)
+ * @param g (Tensor*)
+ * @param transposed (bool)
+ * @return (void)
+ */
+static void conv_vjp(GradMap* m, struct IRNode* nd, const ConvGeom* c, Tensor* g, bool transposed) {
+    Tensor *x = nd->inputs[0], *w = nd->inputs[1];
+    Tensor* bias = nd->num_inputs > 2 ? nd->inputs[2] : NULL;
+    if (x->requires_grad)
+        gm_accum(m, x,
+                 transposed ? ad_crop_spatial(ad_conv(c, g, w, NULL), x)
+                            : conv_input_vjp(c, x, w, g));
+    if (w->requires_grad)
+        gm_accum(m, w, transposed ? conv_weight_vjp(c, g, w, x) : conv_weight_vjp(c, x, w, g));
+    if (bias) {
+        int dims[4] = {0, 2, 3, 4};
+        gm_accum(m, bias, ad_sum(g, dims, c->nsp + 1, false));
+    }
+}
+
+/** d(conv3d). */
+static void vjp_conv3d(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)a, (void)b;
+    const Conv3DParams* p = nd->params;
+    conv_vjp(m, nd, &(ConvGeom){3, 1, p->stride, p->padding, p->dilation}, g, false);
+}
+
+/** d(conv_transpose2d). */
+static void vjp_conv_transpose2d(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)a, (void)b;
+    const ConvTranspose2DParams* p = nd->params;
+    conv_vjp(m, nd, &(ConvGeom){2, p->groups, p->stride, p->padding, p->dilation}, g, true);
+}
+
+/** d(conv_transpose3d). */
+static void vjp_conv_transpose3d(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
+    (void)a, (void)b;
+    const ConvTranspose3DParams* p = nd->params;
+    conv_vjp(m, nd, &(ConvGeom){3, 1, p->stride, p->padding, p->dilation}, g, true);
+}
+
 /**
  * Sum `g` over its broadcast axes so it has the target shape again.
  * @param g (Tensor*)
@@ -1536,6 +1686,9 @@ static void grad_pm_build_once(void) {
     grad_rule_register(UOP_EXPAND, vjp_expand);
     grad_rule_register(UOP_UNFOLD, vjp_unfold);
     grad_rule_register(UOP_FOLD, vjp_fold);
+    grad_rule_register(UOP_CONV3D, vjp_conv3d);
+    grad_rule_register(UOP_CONV_TRANSPOSE2D, vjp_conv_transpose2d);
+    grad_rule_register(UOP_CONV_TRANSPOSE3D, vjp_conv_transpose3d);
     grad_rule_register(UOP_IM2COL, vjp_im2col);
     grad_rule_register(UOP_COL2IM, vjp_col2im);
     grad_rule_register(UOP_GATHER, vjp_gather);
@@ -1653,6 +1806,10 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         int Cout = w->shape[0];
         if (Cin % G != 0 || Cout % G != 0 || w->shape[1] != Cin / G)
             break;
+        if (cml_conv_has_f32_kernel(a, w)) {
+            conv_vjp(m, nd, &(ConvGeom){2, G, cp->stride, cp->padding, cp->dilation}, g, false);
+            break;
+        }
 
         if (nd->num_inputs > 2 && nd->inputs[2]) {
             int gp[4]    = {0, 2, 3, 1};

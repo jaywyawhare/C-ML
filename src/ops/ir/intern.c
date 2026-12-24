@@ -357,6 +357,7 @@ static uint64_t node_code_hash(uint64_t h, const struct IRNode* node) {
         CODE_FOLD(p->output_padding);
         CODE_FOLD(p->dilation);
         CODE_FOLD(p->use_bias);
+        CODE_FOLD(p->groups);
         break;
     }
     case UOP_CONV_TRANSPOSE3D: {

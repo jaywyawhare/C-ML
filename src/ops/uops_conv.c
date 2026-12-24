@@ -278,6 +278,10 @@ static Tensor* uop_pool2d(Tensor* input, Pool2DParams* params, UOpType type) {
     return build_owned_node(type, &input, 1, params_copy, output_shape, 4);
 }
 
+bool cml_conv_has_f32_kernel(const Tensor* x, const Tensor* w) {
+    return x->dtype == DTYPE_FLOAT32 && w->dtype == DTYPE_FLOAT32;
+}
+
 /**
  * Dilated 3D convolution as sliding windows times the flattened kernels; differentiable.
  * @param x (Tensor*)
@@ -412,7 +416,8 @@ static Tensor* uop_conv3d_like(Tensor* input, Tensor* weight, Tensor* bias,
     int out_width  = (in_width + 2 * pad_w - dilation_w * (kernel_w - 1) - 1) / stride_w + 1;
     if (out_depth <= 0 || out_height <= 0 || out_width <= 0)
         return NULL;
-    if (cml_dtype_is_float(input->dtype) && (dilation_d > 1 || dilation_h > 1 || dilation_w > 1))
+    if (cml_dtype_is_float(input->dtype) && !cml_conv_has_f32_kernel(input, weight) &&
+        (dilation_d > 1 || dilation_h > 1 || dilation_w > 1))
         return conv3d_dilated(input, weight, bias, params);
 
     Conv3DParams* params_copy = cml_calloc(1, sizeof(Conv3DParams));
@@ -455,11 +460,15 @@ static Tensor* uop_conv_transpose2d_like(Tensor* input, Tensor* weight, Tensor* 
     int in_height          = input->shape[2];
     int in_width           = input->shape[3];
     int weight_in_channels = weight->shape[0];
-    int out_channels       = weight->shape[1];
+    int groups             = params->groups > 1 ? params->groups : 1;
+    int out_channels       = weight->shape[1] * groups;
     int kernel_h           = weight->shape[2];
     int kernel_w           = weight->shape[3];
     if (in_channels != weight_in_channels)
         return NULL;
+    if (in_channels % groups != 0 || (groups > 1 && !cml_conv_has_f32_kernel(input, weight))) {
+        CML_ERR_NULL("ConvTranspose2D: groups need float32 and must divide the input channels");
+    }
     for (int i = 0; i < 2; i++) {
         if (params->stride[i] <= 0 || params->dilation[i] <= 0 || params->padding[i] < 0 ||
             params->output_padding[i] < 0) {
@@ -480,7 +489,7 @@ static Tensor* uop_conv_transpose2d_like(Tensor* input, Tensor* weight, Tensor* 
     bool general = false;
     for (int i = 0; i < 2; i++)
         general |= params->output_padding[i] > 0 || params->dilation[i] > 1;
-    if (general && cml_dtype_is_float(input->dtype))
+    if (general && cml_dtype_is_float(input->dtype) && !cml_conv_has_f32_kernel(input, weight))
         return conv_transpose_general(input, weight, bias, 2, params->stride, params->padding,
                                       params->output_padding, params->dilation);
 
@@ -547,7 +556,7 @@ static Tensor* uop_conv_transpose3d_like(Tensor* input, Tensor* weight, Tensor* 
     bool general = false;
     for (int i = 0; i < 3; i++)
         general |= params->output_padding[i] > 0 || params->dilation[i] > 1;
-    if (general && cml_dtype_is_float(input->dtype))
+    if (general && cml_dtype_is_float(input->dtype) && !cml_conv_has_f32_kernel(input, weight))
         return conv_transpose_general(input, weight, bias, 3, params->stride, params->padding,
                                       params->output_padding, params->dilation);
 

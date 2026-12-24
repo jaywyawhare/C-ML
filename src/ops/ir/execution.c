@@ -47,16 +47,6 @@
 #include <strings.h>
 #include <math.h>
 
-#ifdef __SSE__
-#include <xmmintrin.h>
-#include <emmintrin.h>
-#endif
-
-#ifdef __AVX__
-#include <immintrin.h>
-#include "alloc/cml_allocator.h"
-#endif
-
 static CMLBlasContext* g_exec_blas_ctx = NULL;
 
 #ifdef CML_HAS_LLVM_BACKEND
@@ -354,49 +344,36 @@ CMLBlasContext* get_blas_context(void) {
     return g_exec_blas_ctx;
 }
 
-#ifdef __SSE__
-static inline void wino_f23_input_transform(const float d[16], float V[16]) {
-    __m128 d0 = _mm_loadu_ps(&d[0]);
-    __m128 d1 = _mm_loadu_ps(&d[4]);
-    __m128 d2 = _mm_loadu_ps(&d[8]);
-    __m128 d3 = _mm_loadu_ps(&d[12]);
+#define WINO_BLOCK SIMD_PANEL
 
-    __m128 t0 = _mm_sub_ps(d0, d2);
-    __m128 t1 = _mm_add_ps(d1, d2);
-    __m128 t2 = _mm_sub_ps(d2, d1);
-    __m128 t3 = _mm_sub_ps(d1, d3);
-
-    _MM_TRANSPOSE4_PS(t0, t1, t2, t3);
-
-    __m128 v0 = _mm_sub_ps(t0, t2);
-    __m128 v1 = _mm_add_ps(t1, t2);
-    __m128 v2 = _mm_sub_ps(t2, t1);
-    __m128 v3 = _mm_sub_ps(t1, t3);
-
-    _MM_TRANSPOSE4_PS(v0, v1, v2, v3);
-
-    _mm_storeu_ps(&V[0], v0);
-    _mm_storeu_ps(&V[4], v1);
-    _mm_storeu_ps(&V[8], v2);
-    _mm_storeu_ps(&V[12], v3);
-}
-#else
-static inline void wino_f23_input_transform(const float d[16], float V[16]) {
-    float t[16];
-    for (int j = 0; j < 4; j++) {
-        t[0 * 4 + j] = d[0 * 4 + j] - d[2 * 4 + j];
-        t[1 * 4 + j] = d[1 * 4 + j] + d[2 * 4 + j];
-        t[2 * 4 + j] = -d[1 * 4 + j] + d[2 * 4 + j];
-        t[3 * 4 + j] = d[1 * 4 + j] - d[3 * 4 + j];
-    }
-    for (int i = 0; i < 4; i++) {
-        V[i * 4 + 0] = t[i * 4 + 0] - t[i * 4 + 2];
-        V[i * 4 + 1] = t[i * 4 + 1] + t[i * 4 + 2];
-        V[i * 4 + 2] = -t[i * 4 + 1] + t[i * 4 + 2];
-        V[i * 4 + 3] = t[i * 4 + 1] - t[i * 4 + 3];
+/**
+ * Winograd F(2,3) input transform V = B^T * d * B of WINO_BLOCK tiles at once.
+ * @param d (const float[16][WINO_BLOCK])
+ * @param V (float*) - point p at V[p * step]
+ * @param step (size_t)
+ * @return (void)
+ */
+static void wino_f23_input_transform(const float d[16][WINO_BLOCK], float* V, size_t step) {
+    float t[16][WINO_BLOCK];
+    for (int j = 0; j < 4; j++)
+        for (int l = 0; l < WINO_BLOCK; l++) {
+            t[j][l]      = d[j][l] - d[8 + j][l];
+            t[4 + j][l]  = d[4 + j][l] + d[8 + j][l];
+            t[8 + j][l]  = d[8 + j][l] - d[4 + j][l];
+            t[12 + j][l] = d[4 + j][l] - d[12 + j][l];
+        }
+    for (int i = 0; i < 16; i += 4) {
+        float *v0 = V + (size_t)i * step, *v1 = v0 + step, *v2 = v1 + step, *v3 = v2 + step;
+        for (int l = 0; l < WINO_BLOCK; l++)
+            v0[l] = t[i][l] - t[i + 2][l];
+        for (int l = 0; l < WINO_BLOCK; l++)
+            v1[l] = t[i + 1][l] + t[i + 2][l];
+        for (int l = 0; l < WINO_BLOCK; l++)
+            v2[l] = t[i + 2][l] - t[i + 1][l];
+        for (int l = 0; l < WINO_BLOCK; l++)
+            v3[l] = t[i + 1][l] - t[i + 3][l];
     }
 }
-#endif
 
 /**
  * Compute the Winograd F(2,3) weight transform U = G * g * G^T of a 3x3 filter.
@@ -420,37 +397,29 @@ static inline void wino_f23_weight_transform(const float g[9], float U[16]) {
     }
 }
 
-#ifdef __SSE__
-static inline void wino_f23_output_transform(const float M[16], float Y[4]) {
-    __m128 m0 = _mm_loadu_ps(&M[0]);
-    __m128 m1 = _mm_loadu_ps(&M[4]);
-    __m128 m2 = _mm_loadu_ps(&M[8]);
-    __m128 m3 = _mm_loadu_ps(&M[12]);
-
-    __m128 t0 = _mm_add_ps(_mm_add_ps(m0, m1), m2);
-    __m128 t1 = _mm_sub_ps(_mm_sub_ps(m1, m2), m3);
-
-    float t0v[4], t1v[4];
-    _mm_storeu_ps(t0v, t0);
-    _mm_storeu_ps(t1v, t1);
-    Y[0] = t0v[0] + t0v[1] + t0v[2];
-    Y[1] = t0v[1] - t0v[2] - t0v[3];
-    Y[2] = t1v[0] + t1v[1] + t1v[2];
-    Y[3] = t1v[1] - t1v[2] - t1v[3];
-}
-#else
-static inline void wino_f23_output_transform(const float M[16], float Y[4]) {
-    float t[8];
+/**
+ * Winograd F(2,3) output transform Y = A^T * M * A of WINO_BLOCK tiles at once.
+ * @param M (const float*) - point p at M[p * step]
+ * @param step (size_t)
+ * @param Y (float[4][WINO_BLOCK])
+ * @return (void)
+ */
+static void wino_f23_output_transform(const float* M, size_t step, float Y[4][WINO_BLOCK]) {
+    float t[8][WINO_BLOCK];
     for (int j = 0; j < 4; j++) {
-        t[0 * 4 + j] = M[0 * 4 + j] + M[1 * 4 + j] + M[2 * 4 + j];
-        t[1 * 4 + j] = M[1 * 4 + j] - M[2 * 4 + j] - M[3 * 4 + j];
+        const float *m0 = M + (size_t)j * step, *m1 = m0 + 4 * step, *m2 = m1 + 4 * step,
+                    *m3 = m2 + 4 * step;
+        for (int l = 0; l < WINO_BLOCK; l++) {
+            t[j][l]     = m0[l] + m1[l] + m2[l];
+            t[4 + j][l] = m1[l] - m2[l] - m3[l];
+        }
     }
-    Y[0] = t[0] + t[1] + t[2];
-    Y[1] = t[1] - t[2] - t[3];
-    Y[2] = t[4] + t[5] + t[6];
-    Y[3] = t[5] - t[6] - t[7];
+    for (int i = 0; i < 2; i++)
+        for (int l = 0; l < WINO_BLOCK; l++) {
+            Y[2 * i][l]     = t[4 * i][l] + t[4 * i + 1][l] + t[4 * i + 2][l];
+            Y[2 * i + 1][l] = t[4 * i + 1][l] - t[4 * i + 2][l] - t[4 * i + 3][l];
+        }
 }
-#endif
 
 /**
  * Flag a node and its output as executed.
@@ -496,8 +465,6 @@ static int cml_index_read(const Tensor* t, size_t i) {
     }
 }
 
-#define WINO_BLOCK 64
-
 typedef struct {
     const float *input, *bias, *U;
     float* output;
@@ -505,34 +472,6 @@ typedef struct {
     size_t total_tiles;
     atomic_bool failed;
 } WinoJob;
-
-/**
- * M = U * V for one Winograd point, with rows of WINO_BLOCK tiles.
- * @param U (const float*) - [oc, ic]
- * @param V (const float*) - [ic, WINO_BLOCK]
- * @param M (float*) - [oc, WINO_BLOCK]
- * @param oc (int)
- * @param ic (int)
- * @return (void)
- */
-static void wino_point_matmul(const float* restrict U, const float* restrict V, float* restrict M,
-                              int oc, int ic) {
-    for (int o = 0; o < oc; o++) {
-        const float* u    = U + (size_t)o * ic;
-        float* restrict m = M + (size_t)o * WINO_BLOCK;
-        memset(m, 0, WINO_BLOCK * sizeof(float));
-        int k = 0;
-        for (; k + 4 <= ic; k += 4) {
-            const float* v = V + (size_t)k * WINO_BLOCK;
-            for (int t = 0; t < WINO_BLOCK; t++)
-                m[t] += u[k] * v[t] + u[k + 1] * v[WINO_BLOCK + t] +
-                        u[k + 2] * v[2 * WINO_BLOCK + t] + u[k + 3] * v[3 * WINO_BLOCK + t];
-        }
-        for (; k < ic; k++)
-            for (int t = 0; t < WINO_BLOCK; t++)
-                m[t] += u[k] * V[(size_t)k * WINO_BLOCK + t];
-    }
-}
 
 /**
  * Transform, multiply and write back blocks [start, end) of WINO_BLOCK tiles.
@@ -557,54 +496,80 @@ static void wino_task(void* data, size_t start, size_t end) {
         size_t first = blk * WINO_BLOCK;
         int tiles =
             (int)(job->total_tiles - first < WINO_BLOCK ? job->total_tiles - first : WINO_BLOCK);
+        size_t image[WINO_BLOCK];
+        int row[WINO_BLOCK], col[WINO_BLOCK];
+        for (int t = 0; t < tiles; t++) {
+            size_t tile = (first + t) % per_image;
+            image[t]    = (first + t) / per_image;
+            row[t]      = (int)(tile / job->tiles_w) * 2;
+            col[t]      = (int)(tile % job->tiles_w) * 2;
+        }
         for (int g = 0; g < job->groups; g++) {
-            for (int t = 0; t < tiles; t++) {
-                size_t b = (first + t) / per_image, tile = (first + t) % per_image;
-                int top     = (int)(tile / job->tiles_w) * 2 - job->pad_h;
-                int left    = (int)(tile % job->tiles_w) * 2 - job->pad_w;
-                bool inside = top >= 0 && left >= 0 && top + 4 <= H && left + 4 <= W;
-                for (int ic = 0; ic < ic_pg; ic++) {
+            for (int ic = 0; ic < ic_pg; ic++) {
+                float d[16][WINO_BLOCK] = {{0}};
+                for (int t = 0; t < tiles; t++) {
+                    int top = row[t] - job->pad_h, left = col[t] - job->pad_w;
                     const float* plane =
-                        job->input + ((b * job->in_channels + (size_t)g * ic_pg + ic) * H) * W;
-                    float d[16], v[16];
-                    for (int i = 0; i < 4; i++)
-                        for (int j = 0; j < 4; j++) {
-                            int y = top + i, x = left + j;
-                            d[i * 4 + j] = inside || (y >= 0 && y < H && x >= 0 && x < W)
-                                               ? plane[(size_t)y * W + x]
-                                               : 0.0f;
-                        }
-                    wino_f23_input_transform(d, v);
-                    for (int p = 0; p < 16; p++)
-                        V[((size_t)p * ic_pg + ic) * WINO_BLOCK + t] = v[p];
+                        job->input +
+                        ((image[t] * job->in_channels + (size_t)g * ic_pg + ic) * H) * W;
+                    bool inside = top >= 0 && left >= 0 && top + 4 <= H && left + 4 <= W;
+                    for (int p = 0; p < 16; p++) {
+                        int y = top + p / 4, x = left + p % 4;
+                        if (inside || (y >= 0 && y < H && x >= 0 && x < W))
+                            d[p][t] = plane[(size_t)y * W + x];
+                    }
                 }
+                wino_f23_input_transform((const float (*)[WINO_BLOCK])d, V + ic * WINO_BLOCK,
+                                         (size_t)ic_pg * WINO_BLOCK);
             }
 
             const float* U = job->U + (size_t)g * 16 * oc_pg * ic_pg;
-            for (int p = 0; p < 16; p++)
-                wino_point_matmul(U + (size_t)p * oc_pg * ic_pg, V + (size_t)p * ic_pg * WINO_BLOCK,
-                                  M + (size_t)p * oc_pg * WINO_BLOCK, oc_pg, ic_pg);
+            memset(M, 0, (size_t)16 * oc_pg * WINO_BLOCK * sizeof(float));
+            for (size_t p = 0; p < 16; p++)
+                simd_panel_gemm_f32(U + p * oc_pg * ic_pg, ic_pg, 1, V + p * ic_pg * WINO_BLOCK,
+                                    M + p * oc_pg * WINO_BLOCK, WINO_BLOCK, oc_pg, ic_pg,
+                                    WINO_BLOCK);
 
-            for (int t = 0; t < tiles; t++) {
-                size_t b = (first + t) / per_image, tile = (first + t) % per_image;
-                int row = (int)(tile / job->tiles_w) * 2, col = (int)(tile % job->tiles_w) * 2;
-                for (int oc = 0; oc < oc_pg; oc++) {
-                    int channel = g * oc_pg + oc;
-                    float m[16], y[4];
-                    for (int p = 0; p < 16; p++)
-                        m[p] = M[((size_t)p * oc_pg + oc) * WINO_BLOCK + t];
-                    wino_f23_output_transform(m, y);
-                    float bias = job->bias ? job->bias[channel] : 0.0f;
+            for (int oc = 0; oc < oc_pg; oc++) {
+                int channel = g * oc_pg + oc;
+                float bias  = job->bias ? job->bias[channel] : 0.0f;
+                float y[4][WINO_BLOCK];
+                wino_f23_output_transform(M + oc * WINO_BLOCK, (size_t)oc_pg * WINO_BLOCK, y);
+                for (int t = 0; t < tiles; t++) {
                     float* plane =
-                        job->output + ((b * job->out_channels + channel) * out_h) * out_w;
-                    for (int i = 0; i < 2 && row + i < out_h; i++)
-                        for (int j = 0; j < 2 && col + j < out_w; j++)
-                            plane[(size_t)(row + i) * out_w + col + j] = y[i * 2 + j] + bias;
+                        job->output + ((image[t] * job->out_channels + channel) * out_h) * out_w;
+                    for (int i = 0; i < 2 && row[t] + i < out_h; i++)
+                        for (int j = 0; j < 2 && col[t] + j < out_w; j++)
+                            plane[(size_t)(row[t] + i) * out_w + col[t] + j] =
+                                y[i * 2 + j][t] + bias;
                 }
             }
         }
     }
     cml_free(V);
+}
+
+typedef struct {
+    const float* weight;
+    float* U;
+    size_t pairs;
+} WinoWeightJob;
+
+/**
+ * Transform filters [start, end), storing U as [groups, 16, pairs].
+ * @param data (void*) - WinoWeightJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void wino_weight_task(void* data, size_t start, size_t end) {
+    const WinoWeightJob* j = data;
+    for (size_t f = start; f < end; f++) {
+        float u[16];
+        wino_f23_weight_transform(j->weight + f * 9, u);
+        for (size_t p = 0; p < 16; p++)
+            j->U[(f / j->pairs * 16 + p) * j->pairs + f % j->pairs] = u[p];
+    }
 }
 
 /**
@@ -634,13 +599,8 @@ static int winograd_conv2d_blocked(const float* input, const float* weight, cons
     float* U     = cml_malloc((size_t)groups * 16 * pairs * sizeof(float));
     if (!U)
         return -1;
-    for (int g = 0; g < groups; g++)
-        for (size_t k = 0; k < pairs; k++) {
-            float u[16];
-            wino_f23_weight_transform(weight + (g * pairs + k) * 9, u);
-            for (int p = 0; p < 16; p++)
-                U[((size_t)g * 16 + p) * pairs + k] = u[p];
-        }
+    WinoWeightJob weights = {weight, U, pairs};
+    cpu_parallel(wino_weight_task, &weights, groups * pairs, groups * pairs * 16);
 
     WinoJob job     = {.input        = input,
                        .bias         = bias,
@@ -2149,15 +2109,6 @@ static void softmax_lanes_task(void* data, size_t start, size_t end) {
     }
 }
 
-typedef struct {
-    const float* in;
-    const float* w;
-    const float* bias;
-    float* out;
-    int batch, in_channels, out_channels, in_h, in_w, out_h, out_w;
-    int kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w;
-} DirectConvData;
-
 #define LANE_GATHER 16
 
 /**
@@ -2485,59 +2436,6 @@ static int diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* out
         out[i] = in[src + r * in_str[dim1] + c * in_str[dim2]];
     }
     return 0;
-}
-
-/**
- * Thread-pool task computing a contiguous range of (batch, out_channel, out_row) conv outputs.
- * @param vd (void*)
- * @param start (size_t)
- * @param end (size_t)
- * @return (void)
- */
-static void direct_conv_task(void* vd, size_t start, size_t end) {
-    DirectConvData* d = (DirectConvData*)vd;
-    int OC = d->out_channels, OH = d->out_h, OW = d->out_w, IC = d->in_channels;
-    int IH = d->in_h, IW = d->in_w, KH = d->kernel_h, KW = d->kernel_w;
-    for (size_t idx = start; idx < end; idx++) {
-        int oh           = (int)(idx % (size_t)OH);
-        size_t t         = idx / (size_t)OH;
-        int oc           = (int)(t % (size_t)OC);
-        int n            = (int)(t / (size_t)OC);
-        const float* woc = d->w + (size_t)oc * IC * KH * KW;
-        float b0         = d->bias ? d->bias[oc] : 0.0f;
-        float* orow      = d->out + (((size_t)n * OC + oc) * OH + oh) * OW;
-        for (int ow = 0; ow < OW; ow++)
-            orow[ow] = b0;
-        for (int ic = 0; ic < IC; ic++) {
-            const float* inb = d->in + ((size_t)n * IC + ic) * IH * IW;
-            const float* win = woc + (size_t)ic * KH * KW;
-            for (int kh_i = 0; kh_i < KH; kh_i++) {
-                int ih = oh * d->stride_h + kh_i * d->dilation_h - d->pad_h;
-                if (ih < 0 || ih >= IH)
-                    continue;
-                const float* irow = inb + (size_t)ih * IW;
-                const float* wrow = win + (size_t)kh_i * KW;
-                for (int kw_i = 0; kw_i < KW; kw_i++) {
-                    float wv = wrow[kw_i];
-                    if (d->stride_w == 1 && d->dilation_w == 1) {
-                        int off   = kw_i - d->pad_w;
-                        int ow_lo = off < 0 ? -off : 0;
-                        int ow_hi = IW - off;
-                        if (ow_hi > OW)
-                            ow_hi = OW;
-                        for (int ow = ow_lo; ow < ow_hi; ow++)
-                            orow[ow] += wv * irow[ow + off];
-                    } else {
-                        for (int ow = 0; ow < OW; ow++) {
-                            int iw = ow * d->stride_w + kw_i * d->dilation_w - d->pad_w;
-                            if (iw >= 0 && iw < IW)
-                                orow[ow] += wv * irow[iw];
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /**
@@ -4055,43 +3953,570 @@ static void fold_task(void* data, size_t start, size_t end) {
 }
 
 typedef struct {
-    const float* in;
-    float* col;
-    int in_h, in_w, out_h, out_w, kh, kw, sh, sw, ph, pw, dh, dw;
-} ConvColJob;
+    const float *src, *w, *bias;
+    float* dst;
+    int in[3], pos[3], k[3], s[3], p[3], d[3];
+    size_t batch, groups, ic, oc, in_size, positions, taps, chunk;
+} ConvJob;
+
+typedef struct {
+    int at[SIMD_PANEL][3], lo[3], hi[3];
+    ptrdiff_t off[SIMD_PANEL];
+    size_t cols;
+    bool run;
+} ConvPanel;
+
+typedef struct {
+    int at[3];
+    size_t plane;
+} ConvTap;
+
+#define CONV_DEPTH 256
+#define CONV_CHUNK 24
 
 /**
- * Fill the im2col rows of kernel taps [start, end), zero where the window leaves the image.
- * @param data (void*) - ConvColJob
+ * Locate the input windows of up to SIMD_PANEL consecutive output positions.
+ * @param j (const ConvJob*)
+ * @param first (size_t)
+ * @param pn (ConvPanel*)
+ * @return (void)
+ */
+static void conv_panel_init(const ConvJob* j, size_t first, ConvPanel* pn) {
+    pn->cols = j->positions - first < SIMD_PANEL ? j->positions - first : SIMD_PANEL;
+    int pos[3];
+    for (int a = 2; a >= 0; a--) {
+        pos[a] = (int)(first % (size_t)j->pos[a]);
+        first /= (size_t)j->pos[a];
+    }
+    for (size_t l = 0; l < pn->cols; l++) {
+        int* at = pn->at[l];
+        for (int a = 0; a < 3; a++) {
+            at[a]     = pos[a] * j->s[a] - j->p[a];
+            pn->lo[a] = l && pn->lo[a] < at[a] ? pn->lo[a] : at[a];
+            pn->hi[a] = l && pn->hi[a] > at[a] ? pn->hi[a] : at[a];
+        }
+        pn->off[l] = ((ptrdiff_t)at[0] * j->in[1] + at[1]) * j->in[2] + at[2];
+        for (int a = 2; a >= 0 && ++pos[a] == j->pos[a]; a--)
+            pos[a] = 0;
+    }
+    pn->run = pn->cols == SIMD_PANEL && pn->off[SIMD_PANEL - 1] - pn->off[0] == SIMD_PANEL - 1 &&
+              pn->lo[1] == pn->hi[1] && pn->lo[0] == pn->hi[0];
+}
+
+/**
+ * Coordinates of flat kernel tap `tap`, counted over channels and then kernel cells.
+ * @param j (const ConvJob*)
+ * @param tap (size_t)
+ * @return (ConvTap)
+ */
+static ConvTap conv_tap_at(const ConvJob* j, size_t tap) {
+    ConvTap t   = {.plane = tap / j->taps * j->in_size};
+    size_t rest = tap % j->taps;
+    for (int a = 2; a >= 0; a--) {
+        t.at[a] = (int)(rest % (size_t)j->k[a]);
+        rest /= (size_t)j->k[a];
+    }
+    return t;
+}
+
+/**
+ * Advance to the next kernel tap.
+ * @param j (const ConvJob*)
+ * @param t (ConvTap*)
+ * @return (void)
+ */
+static inline void conv_tap_next(const ConvJob* j, ConvTap* t) {
+    for (int a = 2; a >= 0; a--) {
+        if (++t->at[a] < j->k[a])
+            return;
+        t->at[a] = 0;
+    }
+    t->plane += j->in_size;
+}
+
+/**
+ * Offset of a tap from its window origin; true when every lane of the panel stays in the image.
+ * @param j (const ConvJob*)
+ * @param pn (const ConvPanel*)
+ * @param t (const ConvTap*)
+ * @param off (ptrdiff_t*)
+ * @return (bool)
+ */
+static inline bool conv_tap_inside(const ConvJob* j, const ConvPanel* pn, const ConvTap* t,
+                                   ptrdiff_t* off) {
+    bool inside = true;
+    *off        = 0;
+    for (int a = 0; a < 3; a++) {
+        int step = t->at[a] * j->d[a];
+        *off     = *off * j->in[a] + step;
+        inside &= pn->lo[a] + step >= 0 && pn->hi[a] + step < j->in[a];
+    }
+    *off += (ptrdiff_t)t->plane;
+    return inside;
+}
+
+/**
+ * Whether lane l of a panel reads inside the image at a tap.
+ * @param j (const ConvJob*)
+ * @param pn (const ConvPanel*)
+ * @param t (const ConvTap*)
+ * @param l (size_t)
+ * @return (bool)
+ */
+static bool conv_lane_inside(const ConvJob* j, const ConvPanel* pn, const ConvTap* t, size_t l) {
+    for (int a = 0; a < 3; a++) {
+        int at = pn->at[l][a] + t->at[a] * j->d[a];
+        if (at < 0 || at >= j->in[a])
+            return false;
+    }
+    return true;
+}
+
+/**
+ * Read the pixels under taps [tap, tap + n) of a panel's windows, zero outside the image.
+ * @param j (const ConvJob*)
+ * @param pn (const ConvPanel*)
+ * @param image (const float*)
+ * @param tap (size_t)
+ * @param n (size_t)
+ * @param buf (float*) - [n, SIMD_PANEL]
+ * @return (void)
+ */
+static void conv_gather(const ConvJob* j, const ConvPanel* pn, const float* image, size_t tap,
+                        size_t n, float* buf) {
+    ConvTap t = conv_tap_at(j, tap);
+    for (size_t i = 0; i < n; i++, buf += SIMD_PANEL, conv_tap_next(j, &t)) {
+        ptrdiff_t off;
+        bool inside = conv_tap_inside(j, pn, &t, &off);
+        if (inside && pn->run)
+            memcpy(buf, image + (off + pn->off[0]), SIMD_PANEL * sizeof(float));
+        else if (inside)
+            for (size_t l = 0; l < pn->cols; l++)
+                buf[l] = image[off + pn->off[l]];
+        else
+            for (size_t l = 0; l < pn->cols; l++)
+                buf[l] = conv_lane_inside(j, pn, &t, l) ? image[off + pn->off[l]] : 0.0f;
+    }
+}
+
+/**
+ * Add taps [tap, tap + n) of a panel's windows into the image, the adjoint of conv_gather.
+ * @param j (const ConvJob*)
+ * @param pn (const ConvPanel*)
+ * @param image (float*)
+ * @param tap (size_t)
+ * @param n (size_t)
+ * @param buf (const float*) - [n, SIMD_PANEL]
+ * @return (void)
+ */
+static void conv_scatter(const ConvJob* j, const ConvPanel* pn, float* image, size_t tap, size_t n,
+                         const float* buf) {
+    ConvTap t = conv_tap_at(j, tap);
+    for (size_t i = 0; i < n; i++, buf += SIMD_PANEL, conv_tap_next(j, &t)) {
+        ptrdiff_t off;
+        bool inside = conv_tap_inside(j, pn, &t, &off);
+        if (inside && pn->run) {
+            float* row = image + (off + pn->off[0]);
+            for (int l = 0; l < SIMD_PANEL; l++)
+                row[l] += buf[l];
+        } else {
+            for (size_t l = 0; l < pn->cols; l++)
+                if (inside || conv_lane_inside(j, pn, &t, l))
+                    image[off + pn->off[l]] += buf[l];
+        }
+    }
+}
+
+/**
+ * Convolve units [start, end), each one panel of output positions for one chunk of channels.
+ * @param data (void*) - ConvJob
  * @param start (size_t)
  * @param end (size_t)
  * @return (void)
  */
-static void conv_col_task(void* data, size_t start, size_t end) {
-    const ConvColJob* j = data;
-    size_t taps         = (size_t)j->kh * j->kw;
-    for (size_t row = start; row < end; row++) {
-        const float* plane = j->in + row / taps * j->in_h * j->in_w;
-        int top            = (int)(row % taps) / j->kw * j->dh - j->ph;
-        int left           = (int)(row % taps) % j->kw * j->dw - j->pw;
-        float* dst         = j->col + row * j->out_h * j->out_w;
-        for (int oh = 0; oh < j->out_h; oh++, dst += j->out_w) {
-            int ih = top + oh * j->sh;
-            if (ih < 0 || ih >= j->in_h) {
-                memset(dst, 0, (size_t)j->out_w * sizeof(float));
-                continue;
-            }
-            const float* src = plane + (size_t)ih * j->in_w;
-            if (j->sw == 1 && left >= 0 && left + j->out_w <= j->in_w) {
-                memcpy(dst, src + left, (size_t)j->out_w * sizeof(float));
-                continue;
-            }
-            for (int ow = 0; ow < j->out_w; ow++) {
-                int iw  = left + ow * j->sw;
-                dst[ow] = iw >= 0 && iw < j->in_w ? src[iw] : 0.0f;
+static void conv_task(void* data, size_t start, size_t end) {
+    const ConvJob* j                                = data;
+    _Alignas(64) float buf[CONV_DEPTH * SIMD_PANEL] = {0};
+    size_t panels = (j->positions + SIMD_PANEL - 1) / SIMD_PANEL, depth = j->ic * j->taps;
+    size_t chunks = (j->oc + j->chunk - 1) / j->chunk;
+    for (size_t u = start, step; u < end; u += step) {
+        size_t chunk = u % chunks, first = u / chunks % panels * SIMD_PANEL;
+        size_t image = u / chunks / panels, row = chunk * j->chunk;
+        step           = end - u < chunks - chunk ? end - u : chunks - chunk;
+        size_t limit   = row + step * j->chunk < j->oc ? row + step * j->chunk : j->oc;
+        size_t channel = image % j->groups * j->oc + row;
+        float* out     = j->dst + (image * j->oc + row) * j->positions + first;
+        ConvPanel pn;
+        conv_panel_init(j, first, &pn);
+        for (size_t r = 0; r < limit - row; r++)
+            for (size_t l = 0; l < pn.cols; l++)
+                out[r * j->positions + l] = j->bias ? j->bias[channel + r] : 0.0f;
+        for (size_t k = 0; k < depth; k += CONV_DEPTH) {
+            size_t n = depth - k < CONV_DEPTH ? depth - k : CONV_DEPTH;
+            conv_gather(j, &pn, j->src + image * j->ic * j->in_size, k, n, buf);
+            simd_panel_gemm_f32(j->w + channel * depth + k, depth, 1, buf, out, j->positions,
+                                limit - row, n, pn.cols);
+        }
+    }
+}
+
+/**
+ * Run the adjoint of conv_task for units [start, end), each one chunk of image channels.
+ * @param data (void*) - ConvJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void conv_transpose_task(void* data, size_t start, size_t end) {
+    const ConvJob* j                                = data;
+    _Alignas(64) float buf[CONV_DEPTH * SIMD_PANEL] = {0};
+    size_t chunks = (j->ic + j->chunk - 1) / j->chunk, depth = j->ic * j->taps;
+    for (size_t u = start; u < end; u++) {
+        size_t image = u / chunks, group = image % j->groups, c0 = u % chunks * j->chunk;
+        size_t c1      = c0 + j->chunk < j->ic ? c0 + j->chunk : j->ic;
+        float* out     = j->dst + image * j->ic * j->in_size;
+        const float* w = j->w + group * j->oc * depth;
+        for (size_t c = c0; c < c1; c++)
+            for (size_t i = 0; i < j->in_size; i++)
+                out[c * j->in_size + i] = j->bias ? j->bias[group * j->ic + c] : 0.0f;
+        for (size_t first = 0; first < j->positions; first += SIMD_PANEL) {
+            ConvPanel pn;
+            conv_panel_init(j, first, &pn);
+            for (size_t k = 0; k < j->oc; k += CONV_DEPTH) {
+                size_t n = j->oc - k < CONV_DEPTH ? j->oc - k : CONV_DEPTH;
+                for (size_t i = 0; i < n; i++)
+                    memcpy(buf + i * SIMD_PANEL,
+                           j->src + (image * j->oc + k + i) * j->positions + first,
+                           pn.cols * sizeof(float));
+                for (size_t t = c0 * j->taps, m; t < c1 * j->taps; t += m) {
+                    float acc[CONV_CHUNK * SIMD_PANEL] = {0};
+                    m = c1 * j->taps - t < CONV_CHUNK ? c1 * j->taps - t : CONV_CHUNK;
+                    simd_panel_gemm_f32(w + k * depth + t, 1, depth, buf, acc, SIMD_PANEL, m, n,
+                                        SIMD_PANEL);
+                    conv_scatter(j, &pn, out, t, m, acc);
+                }
             }
         }
     }
+}
+
+#define CONV_PARTS 16
+#define CONV_PART_FLOATS ((size_t)1 << 22)
+#define CONV_CHUNK_PANELS 4
+
+typedef struct {
+    ConvJob taps;
+    const ConvJob* conv;
+    float* acc;
+    size_t rows, oc_panels, tap_panels, parts;
+} ConvWideJob;
+
+/**
+ * Accumulate units [start, end) of a wide convolution over their share of the kernel taps.
+ * @param data (void*) - ConvWideJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void conv_wide_task(void* data, size_t start, size_t end) {
+    const ConvWideJob* wide = data;
+    const ConvJob* j        = wide->conv;
+    size_t chunks           = (wide->oc_panels + CONV_CHUNK_PANELS - 1) / CONV_CHUNK_PANELS;
+    size_t cells            = wide->rows * SIMD_PANEL;
+    _Alignas(64) float buf[CONV_DEPTH * SIMD_PANEL] = {0};
+    for (size_t u = start; u < end; u++) {
+        size_t part = u % wide->parts, group = u / wide->parts / chunks;
+        size_t q0 = u / wide->parts % chunks * CONV_CHUNK_PANELS;
+        size_t q1 =
+            q0 + CONV_CHUNK_PANELS < wide->oc_panels ? q0 + CONV_CHUNK_PANELS : wide->oc_panels;
+        float* acc =
+            wide->acc + (group * wide->oc_panels * wide->parts + q0 * wide->parts + part) * cells;
+        for (size_t q = q0; q < q1; q++)
+            memset(acc + (q - q0) * wide->parts * cells, 0, cells * sizeof(float));
+        for (size_t t = wide->tap_panels * part / wide->parts;
+             t < wide->tap_panels * (part + 1) / wide->parts; t++) {
+            size_t per_plane = wide->tap_panels / j->ic, plane = t / per_plane;
+            size_t first = t % per_plane * SIMD_PANEL;
+            _Alignas(64) float w[CONV_CHUNK_PANELS][SIMD_PANEL][SIMD_PANEL] = {{{0}}};
+            ConvPanel pn;
+            conv_panel_init(&wide->taps, first, &pn);
+            for (size_t o = q0 * SIMD_PANEL; o < q1 * SIMD_PANEL && o < j->oc; o++) {
+                const float* row = j->w + ((group * j->oc + o) * j->ic + plane) * j->taps + first;
+                for (size_t l = 0; l < pn.cols; l++)
+                    w[o / SIMD_PANEL - q0][l][o % SIMD_PANEL] = row[l];
+            }
+            for (size_t r = 0; r < wide->rows; r += CONV_DEPTH) {
+                size_t n = wide->rows - r < CONV_DEPTH ? wide->rows - r : CONV_DEPTH;
+                conv_gather(&wide->taps, &pn, j->src + (group * j->ic + plane) * j->in_size, r, n,
+                            buf);
+                for (size_t q = q0; q < q1; q++)
+                    simd_panel_gemm_f32(buf, SIMD_PANEL, 1, w[q - q0][0],
+                                        acc + (q - q0) * wide->parts * cells + r * SIMD_PANEL,
+                                        SIMD_PANEL, n, pn.cols, SIMD_PANEL);
+            }
+        }
+    }
+}
+
+/**
+ * Sum the parts of output channel panels [start, end) and write them out.
+ * @param data (void*) - ConvWideJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void conv_wide_reduce_task(void* data, size_t start, size_t end) {
+    const ConvWideJob* wide = data;
+    const ConvJob* j        = wide->conv;
+    size_t cells            = wide->rows * SIMD_PANEL;
+    for (size_t q = start; q < end; q++) {
+        float* acc = wide->acc + q * wide->parts * cells;
+        for (size_t part = 1; part < wide->parts; part++)
+            for (size_t i = 0; i < cells; i++)
+                acc[i] += acc[part * cells + i];
+        size_t o0 = q % wide->oc_panels * SIMD_PANEL;
+        for (size_t o = o0; o < o0 + SIMD_PANEL && o < j->oc; o++) {
+            size_t channel = q / wide->oc_panels * j->oc + o;
+            float bias     = j->bias ? j->bias[channel] : 0.0f;
+            for (size_t r = 0; r < wide->rows; r++)
+                j->dst[(r / j->positions * j->groups * j->oc + channel) * j->positions +
+                       r % j->positions] = acc[r * SIMD_PANEL + o - o0] + bias;
+        }
+    }
+}
+
+/**
+ * Convolve with a kernel larger than the output, as a weight gradient is, tap panel by tap panel.
+ * @param j (const ConvJob*)
+ * @return (bool) - false if out of memory
+ */
+static bool conv_wide(const ConvJob* j) {
+    ConvWideJob wide = {.taps       = *j,
+                        .conv       = j,
+                        .rows       = j->batch * j->positions,
+                        .oc_panels  = (j->oc + SIMD_PANEL - 1) / SIMD_PANEL,
+                        .tap_panels = j->ic * ((j->taps + SIMD_PANEL - 1) / SIMD_PANEL)};
+    for (int a = 0; a < 3; a++) {
+        wide.taps.pos[a] = j->k[a], wide.taps.k[a] = j->pos[a];
+        wide.taps.s[a] = j->d[a], wide.taps.d[a] = j->s[a];
+    }
+    wide.taps.positions = j->taps;
+    wide.taps.taps      = j->positions;
+    wide.taps.in_size   = j->groups * j->ic * j->in_size;
+    size_t panels = j->groups * wide.oc_panels, cells = panels * wide.rows * SIMD_PANEL;
+    wide.parts =
+        wide.tap_panels / CONV_PARTS < CONV_PARTS ? wide.tap_panels / CONV_PARTS : CONV_PARTS;
+    if (wide.parts > CONV_PART_FLOATS / cells)
+        wide.parts = CONV_PART_FLOATS / cells;
+    if (wide.parts < 1)
+        wide.parts = 1;
+    wide.acc = cml_malloc(wide.parts * cells * sizeof(float));
+    if (!wide.acc)
+        return false;
+    size_t chunks = (wide.oc_panels + CONV_CHUNK_PANELS - 1) / CONV_CHUNK_PANELS;
+    cpu_parallel(conv_wide_task, &wide, j->groups * chunks * wide.parts,
+                 wide.rows * panels * wide.tap_panels * SIMD_PANEL * SIMD_PANEL);
+    cpu_parallel(conv_wide_reduce_task, &wide, panels, wide.parts * cells);
+    cml_free(wide.acc);
+    return true;
+}
+
+/**
+ * Convolve output rows [start, end) of single-channel groups.
+ * @param data (void*) - ConvJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void conv_depthwise_task(void* data, size_t start, size_t end) {
+    const ConvJob* j = data;
+    int width = j->in[2], n = j->pos[2], reach = j->d[2] * (j->k[2] - 1), pad = j->p[2];
+    int step = j->s[2], last = width - 1 - reach + pad;
+    int lo = (pad + step - 1) / step, hi = last < 0 ? 0 : last / step + 1;
+    lo = lo < n ? lo : n;
+    hi = hi < n ? hi : n;
+    hi = hi > lo ? hi : lo;
+    for (size_t u = start; u < end; u++) {
+        int oh             = (int)(u % (size_t)j->pos[1]),
+            od             = (int)(u / (size_t)j->pos[1] % (size_t)j->pos[0]);
+        size_t plane       = u / ((size_t)j->pos[1] * j->pos[0]);
+        size_t channel     = plane % (j->groups * j->oc);
+        const float* w     = j->w + channel * j->taps;
+        const float* image = j->src + plane / j->oc * j->in_size;
+        float* out         = j->dst + u * (size_t)n;
+        for (int i = 0; i < n; i++)
+            out[i] = j->bias ? j->bias[channel] : 0.0f;
+        for (int t = 0; t < j->k[0] * j->k[1]; t++, w += j->k[2]) {
+            int z = od * j->s[0] + t / j->k[1] * j->d[0] - j->p[0];
+            int y = oh * j->s[1] + t % j->k[1] * j->d[1] - j->p[1];
+            if (z < 0 || z >= j->in[0] || y < 0 || y >= j->in[1])
+                continue;
+            const float* row = image + ((size_t)z * j->in[1] + y) * width;
+            if (step == 1 && hi > lo)
+                simd_fir_f32(row + (lo - pad), w, (size_t)j->k[2], (size_t)j->d[2], out + lo,
+                             (size_t)(hi - lo));
+            for (int i = lo; step > 1 && i < hi; i++) {
+                const float* x = row + (i * step - pad);
+                for (int k = 0; k < j->k[2]; k++)
+                    out[i] += w[k] * x[k * j->d[2]];
+            }
+            for (int i = 0; i < n; i = i + 1 == lo ? hi : i + 1)
+                for (int k = 0; k < j->k[2] && (i < lo || i >= hi); k++) {
+                    int x = i * step + k * j->d[2] - pad;
+                    if (x >= 0 && x < width)
+                        out[i] += w[k] * row[x];
+                }
+        }
+    }
+}
+
+/**
+ * Rewrite a unit-stride transposed convolution as a plain one with flipped, transposed kernels.
+ * @param j (const ConvJob*)
+ * @param plain (ConvJob*)
+ * @return (float*) - the flipped kernels, NULL if no plain convolution matches or out of memory
+ */
+static float* conv_flip(const ConvJob* j, ConvJob* plain) {
+    *plain           = *j;
+    plain->ic        = j->oc;
+    plain->oc        = j->ic;
+    plain->in_size   = j->positions;
+    plain->positions = j->in_size;
+    for (int a = 0; a < 3; a++) {
+        int reach     = j->d[a] * (j->k[a] - 1);
+        plain->in[a]  = j->pos[a];
+        plain->pos[a] = j->in[a];
+        plain->p[a]   = reach - j->p[a];
+        if (j->s[a] != 1 || plain->p[a] < 0 || j->in[a] != j->pos[a] + reach - 2 * j->p[a])
+            return NULL;
+    }
+    size_t pairs   = j->ic * j->oc;
+    float* flipped = cml_malloc(j->groups * pairs * j->taps * sizeof(float));
+    for (size_t f = 0; flipped && f < j->groups * pairs; f++) {
+        size_t to = (f / pairs * j->ic + f % j->ic) * j->oc + f / j->ic % j->oc;
+        for (size_t t = 0; t < j->taps; t++)
+            flipped[(to + 1) * j->taps - 1 - t] = j->w[f * j->taps + t];
+    }
+    plain->w = flipped;
+    return flipped;
+}
+
+/**
+ * Whether the Winograd F(2,3) kernel covers a convolution with `channels` inputs per group.
+ * @param j (const ConvJob*)
+ * @param channels (size_t)
+ * @return (bool)
+ */
+static bool conv_fits_winograd(const ConvJob* j, size_t channels) {
+    return channels >= 16 && j->k[0] == 1 && j->in[0] == 1 && j->k[1] == 3 && j->k[2] == 3 &&
+           j->s[1] == 1 && j->s[2] == 1 && j->d[1] == 1 && j->d[2] == 1;
+}
+
+/**
+ * Run a plain convolution with the kernel that suits its shape.
+ * @param j (ConvJob*)
+ * @param winograd (bool) - whether the Winograd kernel is allowed
+ * @return (void)
+ */
+static void conv_run(ConvJob* j, bool winograd) {
+    size_t work = j->batch * j->groups * j->positions * j->taps * j->ic * j->oc;
+    if (winograd && conv_fits_winograd(j, j->ic) &&
+        winograd_conv2d_blocked(j->src, j->w, j->bias, j->dst, (int)j->batch,
+                                (int)(j->ic * j->groups), (int)(j->oc * j->groups), j->in[1],
+                                j->in[2], j->p[1], j->p[2], (int)j->groups) == 0)
+        return;
+    if (j->taps > j->positions && conv_wide(j))
+        return;
+    if (j->ic == 1 && j->groups > 1) {
+        cpu_parallel(conv_depthwise_task, j,
+                     j->batch * j->groups * j->oc * (size_t)j->pos[0] * (size_t)j->pos[1], work);
+        return;
+    }
+    j->chunk = CONV_CHUNK;
+    cpu_parallel(conv_task, j,
+                 j->batch * j->groups * ((j->oc + CONV_CHUNK - 1) / CONV_CHUNK) *
+                     ((j->positions + SIMD_PANEL - 1) / SIMD_PANEL),
+                 work);
+}
+
+/**
+ * Float32 convolution or transposed convolution over 2 or 3 spatial axes.
+ * @param node (struct IRNode*)
+ * @param out_data (float*)
+ * @return (int) - 0, or -1 on missing operands or parameters
+ */
+static int cpu_conv_f32(struct IRNode* node, float* out_data) {
+    const Tensor *x = node->inputs[0], *w = node->inputs[1], *out = node->output;
+    const Tensor* bias = node->num_inputs >= 3 ? node->inputs[2] : NULL;
+    int nsp            = x->ndim - 2;
+    if (!x->data || !w->data || nsp < 2 || nsp > 3 || w->ndim != x->ndim)
+        return -1;
+    bool transposed = false, winograd = false;
+    const int *stride = NULL, *padding = NULL, *dilation = NULL;
+    int groups = 1;
+    if (node->type == UOP_CONV2D && node->params) {
+        const Conv2DParams* p = node->params;
+        stride = p->stride, padding = p->padding, dilation = p->dilation, groups = p->groups;
+        winograd = p->use_winograd;
+    } else if (node->type == UOP_CONV3D && node->params) {
+        const Conv3DParams* p = node->params;
+        stride = p->stride, padding = p->padding, dilation = p->dilation;
+    } else if (node->type == UOP_CONV_TRANSPOSE2D && node->params) {
+        const ConvTranspose2DParams* p = node->params;
+        stride = p->stride, padding = p->padding, dilation = p->dilation, groups = p->groups;
+        transposed = true;
+        winograd   = winograd_beneficial(x->shape[1], out->shape[1], x->shape[2], x->shape[3]);
+    } else if (node->type == UOP_CONV_TRANSPOSE3D && node->params) {
+        const ConvTranspose3DParams* p = node->params;
+        stride = p->stride, padding = p->padding, dilation = p->dilation;
+        transposed = true;
+    } else if (node->type != UOP_CONV2D) {
+        return -1;
+    }
+
+    const Tensor *image = transposed ? out : x, *windows = transposed ? x : out;
+    ConvJob job = {.src       = x->data,
+                   .w         = w->data,
+                   .bias      = bias ? bias->data : NULL,
+                   .dst       = out_data,
+                   .batch     = (size_t)x->shape[0],
+                   .groups    = groups > 1 ? (size_t)groups : 1,
+                   .ic        = (size_t)w->shape[1],
+                   .in_size   = 1,
+                   .positions = 1,
+                   .taps      = 1};
+    job.oc      = (size_t)w->shape[0] / job.groups;
+    for (int a = 0; a < 3; a++) {
+        int i     = a - (3 - nsp);
+        job.in[a] = i < 0 ? 1 : image->shape[2 + i];
+        job.k[a] = i < 0 ? 1 : w->shape[2 + i], job.pos[a] = i < 0 ? 1 : windows->shape[2 + i];
+        job.s[a] = i < 0 || !stride ? 1 : stride[i], job.p[a] = i < 0 || !padding ? 0 : padding[i];
+        job.d[a] = i < 0 || !dilation ? 1 : dilation[i];
+        job.in_size *= (size_t)job.in[a];
+        job.positions *= (size_t)job.pos[a];
+        job.taps *= (size_t)job.k[a];
+    }
+    if (cml_flag_was_set(CML_FLAG_WINO))
+        winograd = cml_flag(CML_FLAG_WINO) > 0;
+    if (out->numel == 0)
+        return 0;
+    if (!transposed) {
+        conv_run(&job, winograd);
+        return 0;
+    }
+    bool flips = (winograd && conv_fits_winograd(&job, job.oc)) || (job.oc == 1 && job.groups > 1);
+    ConvJob plain;
+    float* flipped = flips ? conv_flip(&job, &plain) : NULL;
+    if (flipped) {
+        conv_run(&plain, winograd);
+        cml_free(flipped);
+        return 0;
+    }
+    job.chunk = job.taps < CONV_CHUNK ? CONV_CHUNK / job.taps : 1;
+    cpu_parallel(conv_transpose_task, &job,
+                 job.batch * job.groups * ((job.ic + job.chunk - 1) / job.chunk),
+                 job.batch * job.groups * job.positions * job.taps * job.ic * job.oc);
+    return 0;
 }
 
 /**
@@ -4645,425 +5070,17 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             return -1;
         }
 
-        Conv2DParams* p  = (Conv2DParams*)node->params;
-        int batch        = input_t->shape[0];
-        int in_channels  = input_t->shape[1];
-        int in_h         = input_t->shape[2];
-        int in_w         = input_t->shape[3];
-        int out_channels = weight_t->shape[0];
-        int kernel_h     = weight_t->shape[2];
-        int kernel_w     = weight_t->shape[3];
-        int stride_h     = p && p->stride ? p->stride[0] : 1;
-        int stride_w     = p && p->stride ? p->stride[1] : 1;
-        int pad_h        = p && p->padding ? p->padding[0] : 0;
-        int pad_w        = p && p->padding ? p->padding[1] : 0;
-        int dilation_h   = p && p->dilation ? p->dilation[0] : 1;
-        int dilation_w   = p && p->dilation ? p->dilation[1] : 1;
-        int groups       = p ? p->groups : 1;
-        if (groups < 1)
-            groups = 1;
-
-        int out_h = out->shape[2];
-        int out_w = out->shape[3];
-
-        float* bias_data = NULL;
-        if (node->num_inputs >= 3 && node->inputs[2])
-            bias_data = (float*)node->inputs[2]->data;
-
-        int ch_per_group_in  = in_channels / groups;
-        int ch_per_group_out = out_channels / groups;
-
-        CMLBlasContext* conv_blas = get_blas_context();
-
-        if (groups == 1 && in_channels < 16 && out->dtype == DTYPE_FLOAT32) {
-            DirectConvData dcd = {in1_data,    in2_data,     bias_data,  out_data,  batch,
-                                  in_channels, out_channels, in_h,       in_w,      out_h,
-                                  out_w,       kernel_h,     kernel_w,   stride_h,  stride_w,
-                                  pad_h,       pad_w,        dilation_h, dilation_w};
-            size_t units       = (size_t)batch * out_channels * out_h;
-            if ((size_t)batch * out_channels * out_h * out_w >= 4096)
-                threadpool_parallel_for(threadpool_get_global(), direct_conv_task, &dcd, units);
-            else
-                direct_conv_task(&dcd, 0, units);
-            break;
-        }
-
-        bool wino_ok = cml_flag_was_set(CML_FLAG_WINO) ? (cml_flag(CML_FLAG_WINO) > 0)
-                                                       : (p && p->use_winograd);
-        if (p && wino_ok && ch_per_group_in >= 16 && kernel_h == 3 && kernel_w == 3 &&
-            stride_h == 1 && stride_w == 1 && dilation_h == 1 && dilation_w == 1) {
-            int ret =
-                winograd_conv2d_blocked(in1_data, in2_data, bias_data, out_data, batch, in_channels,
-                                        out_channels, in_h, in_w, pad_h, pad_w, groups);
-            if (ret == 0)
-                break;
-        }
-
-        size_t col_h    = (size_t)ch_per_group_in * kernel_h * kernel_w;
-        size_t col_w    = (size_t)out_h * out_w;
-        int spatial     = out_h * out_w;
-        int fast_im2col = (stride_h == 1 && stride_w == 1 && dilation_h == 1 && dilation_w == 1 &&
-                           pad_h == 0 && pad_w == 0);
-
-        int use_batched    = (groups == 1 && fast_im2col && batch > 1 && col_h * col_w < 4096);
-        size_t total_col_w = use_batched ? col_w * batch : col_w;
-        size_t needed      = col_h * total_col_w * sizeof(float);
-
-        float* col_buf               = NULL;
-        static float* s_col_buf      = NULL;
-        static size_t s_col_buf_size = 0;
-
-        if (conv_blas && conv_blas->initialized) {
-            if (needed > s_col_buf_size) {
-                cml_free(s_col_buf);
-                s_col_buf      = (float*)cml_malloc(needed);
-                s_col_buf_size = s_col_buf ? needed : 0;
-            }
-            col_buf = s_col_buf;
-        }
-
-        if (col_buf && use_batched) {
-            for (int b = 0; b < batch; b++) {
-                size_t b_offset = (size_t)b * col_w;
-                for (int ic = 0; ic < ch_per_group_in; ic++) {
-                    const float* in_ch = in1_data + ((size_t)b * in_channels + ic) * (in_h * in_w);
-                    for (int kh_i = 0; kh_i < kernel_h; kh_i++) {
-                        for (int kw_i = 0; kw_i < kernel_w; kw_i++) {
-                            size_t col_row = ((size_t)ic * kernel_h + kh_i) * kernel_w + kw_i;
-                            float* col_dst = col_buf + col_row * total_col_w + b_offset;
-                            for (int oh_i = 0; oh_i < out_h; oh_i++) {
-                                memcpy(col_dst + oh_i * out_w, in_ch + (oh_i + kh_i) * in_w + kw_i,
-                                       (size_t)out_w * sizeof(float));
-                            }
-                        }
-                    }
-                }
-            }
-
-            static float* s_gemm_buf      = NULL;
-            static size_t s_gemm_buf_size = 0;
-            size_t gemm_sz                = (size_t)out_channels * total_col_w * sizeof(float);
-            if (gemm_sz > s_gemm_buf_size) {
-                cml_free(s_gemm_buf);
-                s_gemm_buf      = (float*)cml_malloc(gemm_sz);
-                s_gemm_buf_size = s_gemm_buf ? gemm_sz : 0;
-            }
-
-            if (!s_gemm_buf)
-                return -1;
-            {
-                cml_blas_sgemm(conv_blas, in2_data, col_buf, s_gemm_buf, out_channels,
-                               (int)total_col_w, (int)col_h, 1.0f, 0.0f);
-
-                for (int oc = 0; oc < out_channels; oc++) {
-                    const float* src_row = s_gemm_buf + (size_t)oc * total_col_w;
-                    for (int b = 0; b < batch; b++) {
-                        float* dst = out_data + ((size_t)b * out_channels + oc) * spatial;
-                        memcpy(dst, src_row + (size_t)b * col_w, spatial * sizeof(float));
-                    }
-                }
-
-                if (bias_data) {
-                    for (int b = 0; b < batch; b++) {
-                        for (int oc = 0; oc < out_channels; oc++) {
-                            float bv   = bias_data[oc];
-                            float* row = out_data + ((size_t)b * out_channels + oc) * spatial;
-                            for (int j = 0; j < spatial; j++)
-                                row[j] += bv;
-                        }
-                    }
-                }
-            }
-        } else if (col_buf) {
-            for (int b = 0; b < batch; b++) {
-                for (int g = 0; g < groups; g++) {
-                    ConvColJob job = {in1_data +
-                                          ((size_t)b * in_channels + (size_t)g * ch_per_group_in) *
-                                              in_h * in_w,
-                                      col_buf,
-                                      in_h,
-                                      in_w,
-                                      out_h,
-                                      out_w,
-                                      kernel_h,
-                                      kernel_w,
-                                      stride_h,
-                                      stride_w,
-                                      pad_h,
-                                      pad_w,
-                                      dilation_h,
-                                      dilation_w};
-                    cpu_parallel(conv_col_task, &job, col_h, col_h * col_w);
-
-                    int oc_offset  = g * ch_per_group_out;
-                    float* out_ptr = out_data + ((size_t)b * out_channels + oc_offset) * spatial;
-                    const float* w_ptr = in2_data + (size_t)oc_offset * col_h;
-
-                    cml_blas_sgemm(conv_blas, w_ptr, col_buf, out_ptr, ch_per_group_out, (int)col_w,
-                                   (int)col_h, 1.0f, 0.0f);
-
-                    if (bias_data) {
-                        for (int oc = oc_offset; oc < oc_offset + ch_per_group_out; oc++) {
-                            float bv   = bias_data[oc];
-                            float* row = out_data + ((size_t)b * out_channels + oc) * spatial;
-                            for (int j = 0; j < spatial; j++)
-                                row[j] += bv;
-                        }
-                    }
-                }
-            }
-        } else {
-            for (int b = 0; b < batch; b++) {
-                for (int g = 0; g < groups; g++) {
-                    for (int oc = 0; oc < ch_per_group_out; oc++) {
-                        int oc_abs = g * ch_per_group_out + oc;
-                        for (int oh_i = 0; oh_i < out_h; oh_i++) {
-                            for (int ow_i = 0; ow_i < out_w; ow_i++) {
-                                float sum = 0.0f;
-                                for (int ic = 0; ic < ch_per_group_in; ic++) {
-                                    int ic_abs = g * ch_per_group_in + ic;
-                                    for (int kh_i = 0; kh_i < kernel_h; kh_i++) {
-                                        for (int kw_i = 0; kw_i < kernel_w; kw_i++) {
-                                            int ih = oh_i * stride_h - pad_h + kh_i * dilation_h;
-                                            int iw = ow_i * stride_w - pad_w + kw_i * dilation_w;
-                                            if (ih >= 0 && ih < in_h && iw >= 0 && iw < in_w) {
-                                                size_t in_idx = ((size_t)b * in_channels + ic_abs) *
-                                                                    (in_h * in_w) +
-                                                                ih * in_w + iw;
-                                                size_t w_idx =
-                                                    ((size_t)oc_abs * (in_channels / groups) + ic) *
-                                                        (kernel_h * kernel_w) +
-                                                    kh_i * kernel_w + kw_i;
-                                                sum += in1_data[in_idx] * in2_data[w_idx];
-                                            }
-                                        }
-                                    }
-                                }
-                                if (bias_data)
-                                    sum += bias_data[oc_abs];
-                                size_t out_idx =
-                                    ((size_t)b * out_channels + oc_abs) * (out_h * out_w) +
-                                    oh_i * out_w + ow_i;
-                                out_data[out_idx] = sum;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        break;
-    }
-
-    case UOP_CONV3D: {
-        if (!in1_data || !in2_data || !node->params)
+        if (cpu_conv_f32(node, out_data) != 0)
             return -1;
-        Tensor* input_t  = node->inputs[0];
-        Tensor* weight_t = node->inputs[1];
-        Conv3DParams* p  = (Conv3DParams*)node->params;
-        int batch = input_t->shape[0], in_channels = input_t->shape[1];
-        int in_depth = input_t->shape[2], in_height = input_t->shape[3],
-            in_width     = input_t->shape[4];
-        int out_channels = weight_t->shape[0];
-        int kernel_d = weight_t->shape[2], kernel_h = weight_t->shape[3],
-            kernel_w  = weight_t->shape[4];
-        int out_depth = out->shape[2], out_height = out->shape[3], out_width = out->shape[4];
-        float* bias_data =
-            (node->num_inputs >= 3 && node->inputs[2]) ? (float*)node->inputs[2]->data : NULL;
-
-        for (int b = 0; b < batch; b++) {
-            for (int oc = 0; oc < out_channels; oc++) {
-                for (int od = 0; od < out_depth; od++) {
-                    for (int oh = 0; oh < out_height; oh++) {
-                        for (int ow = 0; ow < out_width; ow++) {
-                            float sum = bias_data ? bias_data[oc] : 0.0f;
-                            for (int ic = 0; ic < in_channels; ic++) {
-                                for (int kd = 0; kd < kernel_d; kd++) {
-                                    int iz =
-                                        od * p->stride[0] - p->padding[0] + kd * p->dilation[0];
-                                    if (iz < 0 || iz >= in_depth)
-                                        continue;
-                                    for (int kh = 0; kh < kernel_h; kh++) {
-                                        int iy =
-                                            oh * p->stride[1] - p->padding[1] + kh * p->dilation[1];
-                                        if (iy < 0 || iy >= in_height)
-                                            continue;
-                                        for (int kw = 0; kw < kernel_w; kw++) {
-                                            int ix = ow * p->stride[2] - p->padding[2] +
-                                                     kw * p->dilation[2];
-                                            if (ix < 0 || ix >= in_width)
-                                                continue;
-                                            size_t in_idx =
-                                                ((((size_t)b * in_channels + ic) * in_depth + iz) *
-                                                     in_height +
-                                                 iy) *
-                                                    in_width +
-                                                ix;
-                                            size_t w_idx =
-                                                ((((size_t)oc * in_channels + ic) * kernel_d + kd) *
-                                                     kernel_h +
-                                                 kh) *
-                                                    kernel_w +
-                                                kw;
-                                            sum += in1_data[in_idx] * in2_data[w_idx];
-                                        }
-                                    }
-                                }
-                            }
-                            size_t out_idx =
-                                ((((size_t)b * out_channels + oc) * out_depth + od) * out_height +
-                                 oh) *
-                                    out_width +
-                                ow;
-                            out_data[out_idx] = sum;
-                        }
-                    }
-                }
-            }
-        }
         break;
     }
 
-    case UOP_CONV_TRANSPOSE2D: {
-        if (!in1_data || !in2_data || !node->params)
+    case UOP_CONV3D:
+    case UOP_CONV_TRANSPOSE2D:
+    case UOP_CONV_TRANSPOSE3D:
+        if (!in1_data || !in2_data || cpu_conv_f32(node, out_data) != 0)
             return -1;
-        Tensor* input_t          = node->inputs[0];
-        Tensor* weight_t         = node->inputs[1];
-        ConvTranspose2DParams* p = (ConvTranspose2DParams*)node->params;
-        int batch = input_t->shape[0], in_channels = input_t->shape[1];
-        int in_height = input_t->shape[2], in_width = input_t->shape[3];
-        int out_channels = weight_t->shape[1];
-        int kernel_h = weight_t->shape[2], kernel_w = weight_t->shape[3];
-        int out_height = out->shape[2], out_width = out->shape[3];
-        memset(out_data, 0, out->numel * sizeof(float));
-
-        for (int b = 0; b < batch; b++) {
-            for (int ic = 0; ic < in_channels; ic++) {
-                for (int ih = 0; ih < in_height; ih++) {
-                    for (int iw = 0; iw < in_width; iw++) {
-                        float in_val =
-                            in1_data[((b * in_channels + ic) * in_height + ih) * in_width + iw];
-                        for (int oc = 0; oc < out_channels; oc++) {
-                            for (int kh = 0; kh < kernel_h; kh++) {
-                                int oh = ih * p->stride[0] - p->padding[0] + kh * p->dilation[0];
-                                if (oh < 0 || oh >= out_height)
-                                    continue;
-                                for (int kw = 0; kw < kernel_w; kw++) {
-                                    int ow =
-                                        iw * p->stride[1] - p->padding[1] + kw * p->dilation[1];
-                                    if (ow < 0 || ow >= out_width)
-                                        continue;
-                                    size_t w_idx =
-                                        (((size_t)ic * out_channels + oc) * kernel_h + kh) *
-                                            kernel_w +
-                                        kw;
-                                    size_t out_idx =
-                                        (((size_t)b * out_channels + oc) * out_height + oh) *
-                                            out_width +
-                                        ow;
-                                    out_data[out_idx] += in_val * in2_data[w_idx];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (node->num_inputs >= 3 && node->inputs[2]) {
-            float* bias_data = (float*)node->inputs[2]->data;
-            if (bias_data) {
-                for (int b = 0; b < batch; b++)
-                    for (int oc = 0; oc < out_channels; oc++)
-                        for (int oh = 0; oh < out_height; oh++)
-                            for (int ow = 0; ow < out_width; ow++)
-                                out_data[((b * out_channels + oc) * out_height + oh) * out_width +
-                                         ow] += bias_data[oc];
-            }
-        }
         break;
-    }
-
-    case UOP_CONV_TRANSPOSE3D: {
-        if (!in1_data || !in2_data || !node->params)
-            return -1;
-        Tensor* input_t          = node->inputs[0];
-        Tensor* weight_t         = node->inputs[1];
-        ConvTranspose3DParams* p = (ConvTranspose3DParams*)node->params;
-        int batch = input_t->shape[0], in_channels = input_t->shape[1];
-        int in_depth = input_t->shape[2], in_height = input_t->shape[3],
-            in_width     = input_t->shape[4];
-        int out_channels = weight_t->shape[1];
-        int kernel_d = weight_t->shape[2], kernel_h = weight_t->shape[3],
-            kernel_w  = weight_t->shape[4];
-        int out_depth = out->shape[2], out_height = out->shape[3], out_width = out->shape[4];
-        memset(out_data, 0, out->numel * sizeof(float));
-
-        for (int b = 0; b < batch; b++) {
-            for (int ic = 0; ic < in_channels; ic++) {
-                for (int id = 0; id < in_depth; id++) {
-                    for (int ih = 0; ih < in_height; ih++) {
-                        for (int iw = 0; iw < in_width; iw++) {
-                            float in_val =
-                                in1_data[((((size_t)b * in_channels + ic) * in_depth + id) *
-                                              in_height +
-                                          ih) *
-                                             in_width +
-                                         iw];
-                            for (int oc = 0; oc < out_channels; oc++) {
-                                for (int kd = 0; kd < kernel_d; kd++) {
-                                    int od =
-                                        id * p->stride[0] - p->padding[0] + kd * p->dilation[0];
-                                    if (od < 0 || od >= out_depth)
-                                        continue;
-                                    for (int kh = 0; kh < kernel_h; kh++) {
-                                        int oh =
-                                            ih * p->stride[1] - p->padding[1] + kh * p->dilation[1];
-                                        if (oh < 0 || oh >= out_height)
-                                            continue;
-                                        for (int kw = 0; kw < kernel_w; kw++) {
-                                            int ow = iw * p->stride[2] - p->padding[2] +
-                                                     kw * p->dilation[2];
-                                            if (ow < 0 || ow >= out_width)
-                                                continue;
-                                            size_t w_idx =
-                                                ((((size_t)ic * out_channels + oc) * kernel_d +
-                                                  kd) *
-                                                     kernel_h +
-                                                 kh) *
-                                                    kernel_w +
-                                                kw;
-                                            size_t out_idx =
-                                                ((((size_t)b * out_channels + oc) * out_depth +
-                                                  od) *
-                                                     out_height +
-                                                 oh) *
-                                                    out_width +
-                                                ow;
-                                            out_data[out_idx] += in_val * in2_data[w_idx];
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (node->num_inputs >= 3 && node->inputs[2]) {
-            float* bias_data = (float*)node->inputs[2]->data;
-            if (bias_data) {
-                int spatial = out_depth * out_height * out_width;
-                for (int b = 0; b < batch; b++)
-                    for (int oc = 0; oc < out_channels; oc++) {
-                        size_t base = ((size_t)b * out_channels + oc) * spatial;
-                        for (int i = 0; i < spatial; i++)
-                            out_data[base + i] += bias_data[oc];
-                    }
-            }
-        }
-        break;
-    }
 
     case UOP_MAXPOOL2D:
     case UOP_AVGPOOL2D: {

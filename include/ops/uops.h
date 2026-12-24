@@ -428,6 +428,7 @@ typedef struct {
     int output_padding[2];
     int dilation[2];
     bool use_bias;
+    int groups;
 } ConvTranspose2DParams;
 
 typedef struct {
@@ -1011,6 +1012,14 @@ typedef struct {
     bool has_mask;
     bool has_bias;
 } SDPAUOpParams;
+
+/**
+ * Whether the float32 convolution kernels cover these operands.
+ * @param x (const Tensor*)
+ * @param w (const Tensor*)
+ * @return (bool)
+ */
+bool cml_conv_has_f32_kernel(const Tensor* x, const Tensor* w);
 
 /**
  * Fused scaled-dot-product attention over [B,H,S,D] with optional mask and additive bias.

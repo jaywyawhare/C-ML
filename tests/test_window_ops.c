@@ -219,12 +219,75 @@ static int test_conv_transpose_general(void) {
     return ok && ran > 50;
 }
 
+/**
+ * Random grouped 2-D convolutions and both their gradients equal the direct sums.
+ * @return (int)
+ */
+static int test_conv2d_gradients(void) {
+    int ok = 1, ran = 0;
+    for (int trial = 0; trial < 40 && ok; trial++) {
+        int groups = trial % 4 == 0 ? 6 : pick(1, 2), ic = trial % 4 == 0 ? 1 : pick(1, 20);
+        int oc = trial % 4 == 0 ? 1 : pick(1, 18), unit = trial % 3 == 0;
+        int s[2], pad[2], d[2], out[2], fits = 1;
+        int xs[4] = {2, groups * ic, pick(5, 20), pick(5, 20)};
+        int ws[4] = {groups * oc, ic, unit ? 3 : pick(1, 4), unit ? 3 : pick(1, 4)};
+        for (int a = 0; a < 2; a++) {
+            s[a]     = unit ? 1 : pick(1, 3);
+            d[a]     = unit ? 1 : pick(1, 2);
+            pad[a]   = pick(0, 2);
+            int span = xs[2 + a] + 2 * pad[a] - d[a] * (ws[2 + a] - 1) - 1;
+            out[a]   = span / s[a] + 1;
+            fits &= span >= 0;
+        }
+        if (!fits)
+            continue;
+        Conv2DParams p = {.stride = s, .padding = pad, .dilation = d, .groups = groups};
+        int gs[4]      = {2, ws[0], out[0], out[1]};
+        Tensor *x = noise(xs, 4), *w = noise(ws, 4), *g = noise(gs, 4);
+        x->requires_grad = w->requires_grad = true;
+        double *y = calloc(g->numel, sizeof(double)), *dx = calloc(x->numel, sizeof(double)),
+               *dw      = calloc(w->numel, sizeof(double));
+        const float *xv = tensor_data_ptr(x), *wv = tensor_data_ptr(w), *gv = tensor_data_ptr(g);
+        for (size_t i = 0; i < g->numel; i++)
+            for (int t = 0; t < ic * ws[2] * ws[3]; t++) {
+                int channel = (int)(i / (size_t)(out[0] * out[1])), o = channel % ws[0];
+                int at = (int)(i % (size_t)(out[0] * out[1])), taps = ws[2] * ws[3];
+                int row = at / out[1] * s[0] - pad[0] + t % taps / ws[3] * d[0];
+                int col = at % out[1] * s[1] - pad[1] + t % ws[3] * d[1];
+                if (row < 0 || row >= xs[2] || col < 0 || col >= xs[3])
+                    continue;
+                int from  = channel / ws[0] * xs[1] + o / oc * ic + t / taps;
+                size_t xi = (size_t)((from * xs[2] + row) * xs[3] + col);
+                size_t wi = (size_t)(o * ic * taps + t);
+                y[i] += (double)xv[xi] * wv[wi];
+                dx[xi] += (double)gv[i] * wv[wi];
+                dw[wi] += (double)gv[i] * xv[xi];
+            }
+        Tensor* got = uop_conv2d(x, w, NULL, &p);
+        tensor_backward(uop_sum(uop_mul(got, g), NULL), NULL, true, false);
+        ok = differs(got, y, g->numel) == 0 && differs(x->grad, dx, x->numel) == 0 &&
+             differs(w->grad, dw, w->numel) == 0;
+        if (!ok)
+            printf("\n  groups %d channels %d -> %d kernel %dx%d\n", groups, ic, oc, ws[2], ws[3]);
+        ran++;
+        free(y);
+        free(dx);
+        free(dw);
+        tensor_free(x);
+        tensor_free(w);
+        tensor_free(g);
+        cml_reset_ir_context();
+    }
+    return ok && ran > 25;
+}
+
 int main(void) {
     cml_init();
     printf("=== Window ops against direct loops ===\n");
     TEST(pool_matches_loops);
     TEST(conv3d_dilated);
     TEST(conv_transpose_general);
+    TEST(conv2d_gradients);
     cml_cleanup();
     return TEST_SUMMARY();
 }
