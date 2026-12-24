@@ -2180,33 +2180,232 @@ int cml_tokenizer_vocab_size(const CMLTokenizer* tok) {
 }
 
 typedef struct {
-    uint64_t key;
-    int a, b, count, used;
-} BPEPairSlot;
+    int a, b, count;
+    int* at;
+    int num_at, cap_at;
+} BPEPair;
 
-/** Find or insert the slot for pair (a,b); returns its index, or -1 if the table is full.
- * @param slots (BPEPairSlot*)
- * @param cap (int)
+typedef struct {
+    int *sym, *next, *prev;
+    int len;
+    BPEPair* pairs;
+    int num_pairs, cap_pairs;
+    int* table;
+    int table_size;
+} BPETrainer;
+
+/**
+ * Table slot holding pair (a, b), or the empty slot where it belongs.
+ * @param t (const BPETrainer*)
  * @param a (int)
  * @param b (int)
- * @return (int) */
-static int bpe_pair_slot(BPEPairSlot* slots, int cap, int a, int b) {
+ * @return (int)
+ */
+static int bpe_pair_slot(const BPETrainer* t, int a, int b) {
     uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
-    int h        = (int)((key * 1099511628211ULL) % (uint64_t)cap);
-    for (int probe = 0; probe < cap; probe++) {
-        int i = (h + probe) % cap;
-        if (!slots[i].used) {
-            slots[i].used  = 1;
-            slots[i].key   = key;
-            slots[i].a     = a;
-            slots[i].b     = b;
-            slots[i].count = 0;
-            return i;
-        }
-        if (slots[i].key == key)
-            return i;
+    int slot     = (int)(((key * 0x9E3779B97F4A7C15ULL) >> 33) & (uint64_t)(t->table_size - 1));
+    while (t->table[slot] >= 0 &&
+           (t->pairs[t->table[slot]].a != a || t->pairs[t->table[slot]].b != b))
+        slot = (slot + 1) & (t->table_size - 1);
+    return slot;
+}
+
+/**
+ * Make room for one more pair; false when out of memory.
+ * @param t (BPETrainer*)
+ * @return (bool)
+ */
+static bool bpe_pairs_reserve(BPETrainer* t) {
+    if (t->num_pairs < t->cap_pairs)
+        return true;
+    int cap        = t->cap_pairs ? t->cap_pairs * 2 : 512;
+    BPEPair* pairs = cml_realloc(t->pairs, (size_t)cap * sizeof(BPEPair));
+    if (!pairs)
+        return false;
+    t->pairs   = pairs;
+    int* table = cml_malloc((size_t)cap * 2 * sizeof(int));
+    if (!table)
+        return false;
+    cml_free(t->table);
+    t->table      = table;
+    t->table_size = cap * 2;
+    t->cap_pairs  = cap;
+    memset(table, -1, (size_t)cap * 2 * sizeof(int));
+    for (int i = 0; i < t->num_pairs; i++)
+        table[bpe_pair_slot(t, pairs[i].a, pairs[i].b)] = i;
+    return true;
+}
+
+/**
+ * Count the pair starting at place at; false when out of memory.
+ * @param t (BPETrainer*)
+ * @param at (int)
+ * @return (bool)
+ */
+static bool bpe_pair_add(BPETrainer* t, int at) {
+    if (!bpe_pairs_reserve(t))
+        return false;
+    int a = t->sym[at], b = t->sym[t->next[at]], slot = bpe_pair_slot(t, a, b);
+    if (t->table[slot] < 0) {
+        t->table[slot]           = t->num_pairs;
+        t->pairs[t->num_pairs++] = (BPEPair){.a = a, .b = b};
+    }
+    BPEPair* pair = &t->pairs[t->table[slot]];
+    if (pair->num_at == pair->cap_at) {
+        int cap = pair->cap_at ? pair->cap_at * 2 : 4;
+        int* to = cml_realloc(pair->at, (size_t)cap * sizeof(int));
+        if (!to)
+            return false;
+        pair->at     = to;
+        pair->cap_at = cap;
+    }
+    pair->at[pair->num_at++] = at;
+    pair->count++;
+    return true;
+}
+
+/**
+ * Whether pair still starts at place at.
+ * @param t (const BPETrainer*)
+ * @param pair (const BPEPair*)
+ * @param at (int)
+ * @return (bool)
+ */
+static bool bpe_pair_live(const BPETrainer* t, const BPEPair* pair, int at) {
+    return t->sym[at] == pair->a && t->next[at] >= 0 && t->sym[t->next[at]] == pair->b;
+}
+
+/**
+ * Heap entry of a pair: the highest count first, then the pair whose last place comes first.
+ * @param t (BPETrainer*)
+ * @param index (int)
+ * @return (BPEHeapItem)
+ */
+static BPEHeapItem bpe_pair_entry(BPETrainer* t, int index) {
+    BPEPair* pair = &t->pairs[index];
+    while (pair->num_at > 0 && !bpe_pair_live(t, pair, pair->at[pair->num_at - 1]))
+        pair->num_at--;
+    int last = pair->num_at > 0 ? pair->at[pair->num_at - 1] : -1;
+    return (BPEHeapItem){-pair->count, last, index, 0, 0};
+}
+
+/**
+ * Pop the pair to merge next, re-pushing entries whose key is stale; -1 when none occurs twice.
+ * @param t (BPETrainer*)
+ * @param heap (BPEHeapItem*)
+ * @param heap_n (int*)
+ * @return (int)
+ */
+static int bpe_pop_pair(BPETrainer* t, BPEHeapItem* heap, int* heap_n) {
+    while (*heap_n > 0) {
+        BPEHeapItem top = bpe_heap_pop(heap, heap_n), now = bpe_pair_entry(t, top.right);
+        if (now.rank > -2)
+            continue;
+        if (now.rank == top.rank && now.left == top.left)
+            return top.right;
+        bpe_heap_push(heap, heap_n, now);
     }
     return -1;
+}
+
+/**
+ * Replace every occurrence of a pair, left to right, by symbol id; false when out of memory.
+ * @param t (BPETrainer*)
+ * @param index (int)
+ * @param id (int)
+ * @return (bool)
+ */
+static bool bpe_merge_pair(BPETrainer* t, int index, int id) {
+    BPEPair pair = t->pairs[index];
+    for (int i = 0; i < pair.num_at; i++) {
+        int at = pair.at[i];
+        if (!bpe_pair_live(t, &pair, at))
+            continue;
+        int left = t->prev[at], gone = t->next[at], right = t->next[gone];
+        t->pairs[index].count--;
+        if (left >= 0)
+            t->pairs[t->table[bpe_pair_slot(t, t->sym[left], pair.a)]].count--;
+        if (right >= 0) {
+            t->pairs[t->table[bpe_pair_slot(t, pair.b, t->sym[right])]].count--;
+            t->prev[right] = at;
+        }
+        t->sym[at]   = id;
+        t->sym[gone] = -1;
+        t->next[at]  = right;
+        if ((left >= 0 && !bpe_pair_add(t, left)) || (right >= 0 && !bpe_pair_add(t, at)))
+            return false;
+    }
+    return true;
+}
+
+/**
+ * Push pairs [from, num_pairs) onto a heap grown to hold every pair; false when out of memory.
+ * @param t (BPETrainer*)
+ * @param heap (BPEHeapItem**)
+ * @param heap_n (int*)
+ * @param from (int)
+ * @return (bool)
+ */
+static bool bpe_push_pairs(BPETrainer* t, BPEHeapItem** heap, int* heap_n, int from) {
+    BPEHeapItem* grown = cml_realloc(*heap, (size_t)(t->cap_pairs + 1) * sizeof(BPEHeapItem));
+    if (!grown)
+        return false;
+    *heap = grown;
+    for (; from < t->num_pairs; from++)
+        bpe_heap_push(grown, heap_n, bpe_pair_entry(t, from));
+    return true;
+}
+
+/**
+ * Free the arrays of a trainer.
+ * @param t (BPETrainer*)
+ * @return (void)
+ */
+static void bpe_trainer_free(BPETrainer* t) {
+    for (int i = 0; i < t->num_pairs; i++)
+        cml_free(t->pairs[i].at);
+    cml_free(t->pairs);
+    cml_free(t->table);
+    cml_free(t->sym);
+    cml_free(t->next);
+    cml_free(t->prev);
+}
+
+/**
+ * Load a corpus as linked symbols, dropping bytes without an id, and count its pairs.
+ * @param t (BPETrainer*) zeroed
+ * @param corpus (const char**)
+ * @param num_docs (int)
+ * @param byte_id (const int*) symbol of each byte, or -1
+ * @return (bool) false when out of memory
+ */
+static bool bpe_trainer_load(BPETrainer* t, const char** corpus, int num_docs, const int* byte_id) {
+    size_t total = 1;
+    for (int d = 0; d < num_docs; d++)
+        total += corpus[d] ? strlen(corpus[d]) : 0;
+    if (total > INT_MAX / 2)
+        return false;
+    t->sym  = cml_malloc(total * sizeof(int));
+    t->next = cml_malloc(total * sizeof(int));
+    t->prev = cml_malloc(total * sizeof(int));
+    if (!t->sym || !t->next || !t->prev)
+        return false;
+    for (int d = 0; d < num_docs; d++)
+        for (int i = 0, last = -1; corpus[d] && corpus[d][i]; i++) {
+            int id = byte_id[(unsigned char)corpus[d][i]];
+            if (id < 0)
+                continue;
+            t->sym[t->len]  = id;
+            t->next[t->len] = -1;
+            t->prev[t->len] = last;
+            if (last >= 0)
+                t->next[last] = t->len;
+            last = t->len++;
+        }
+    for (int i = 0; i < t->len; i++)
+        if (t->next[i] >= 0 && !bpe_pair_add(t, i))
+            return false;
+    return true;
 }
 
 /**
@@ -2224,13 +2423,9 @@ CMLTokenizer* cml_tokenizer_train(const char** corpus, int num_docs, int target_
 
     char** vocab       = cml_calloc((size_t)target_vocab_size, sizeof(char*));
     char** merge_pairs = cml_calloc((size_t)target_vocab_size, sizeof(char*));
-    int** seqs         = cml_calloc((size_t)num_docs, sizeof(int*));
-    int* slen          = cml_calloc((size_t)num_docs, sizeof(int));
-    if (!vocab || !merge_pairs || !seqs || !slen) {
+    if (!vocab || !merge_pairs) {
         cml_free(vocab);
         cml_free(merge_pairs);
-        cml_free(seqs);
-        cml_free(slen);
         return NULL;
     }
     int vocab_size = 0, num_merges = 0;
@@ -2252,56 +2447,17 @@ CMLTokenizer* cml_tokenizer_train(const char** corpus, int num_docs, int target_
         }
     }
 
-    for (int d = 0; d < num_docs; d++) {
-        const char* s = corpus[d];
-        int len       = s ? (int)strlen(s) : 0;
-        slen[d]       = len;
-        if (len == 0)
-            continue;
-        seqs[d] = cml_malloc((size_t)len * sizeof(int));
-        if (!seqs[d]) {
-            slen[d] = 0;
-            continue;
-        }
-        int w = 0;
-        for (int i = 0; i < len; i++)
-            if (byte_id[(unsigned char)s[i]] >= 0)
-                seqs[d][w++] = byte_id[(unsigned char)s[i]];
-        slen[d] = w;
-    }
-
-    while (vocab_size < target_vocab_size) {
-        long total = 0;
-        for (int d = 0; d < num_docs; d++)
-            if (slen[d] > 1)
-                total += slen[d] - 1;
-        if (total <= 0)
+    BPETrainer trainer = {0};
+    BPEHeapItem* heap  = NULL;
+    int heap_n = 0, seen = 0;
+    bool ok = bpe_trainer_load(&trainer, corpus, num_docs, byte_id);
+    while (ok && vocab_size < target_vocab_size) {
+        ok       = bpe_push_pairs(&trainer, &heap, &heap_n, seen);
+        seen     = trainer.num_pairs;
+        int best = ok ? bpe_pop_pair(&trainer, heap, &heap_n) : -1;
+        if (best < 0)
             break;
-        int cap = 16;
-        while ((long)cap < total * 2 + 16)
-            cap <<= 1;
-        BPEPairSlot* slots = cml_calloc((size_t)cap, sizeof(BPEPairSlot));
-        if (!slots)
-            break;
-
-        int best = -1, best_count = 0;
-        for (int d = 0; d < num_docs; d++)
-            for (int i = 0; i + 1 < slen[d]; i++) {
-                int idx = bpe_pair_slot(slots, cap, seqs[d][i], seqs[d][i + 1]);
-                if (idx < 0)
-                    continue;
-                slots[idx].count++;
-                if (slots[idx].count > best_count) {
-                    best_count = slots[idx].count;
-                    best       = idx;
-                }
-            }
-        if (best < 0 || best_count < 2) {
-            cml_free(slots);
-            break;
-        }
-        int a = slots[best].a, b = slots[best].b;
-        cml_free(slots);
+        int a = trainer.pairs[best].a, b = trainer.pairs[best].b;
 
         size_t na = strlen(vocab[a]), nb = strlen(vocab[b]);
         char* ns = cml_malloc(na + nb + 1);
@@ -2321,20 +2477,10 @@ CMLTokenizer* cml_tokenizer_train(const char** corpus, int num_docs, int target_
         vocab[vocab_size++]       = ns;
         merge_pairs[num_merges++] = rule;
 
-        for (int d = 0; d < num_docs; d++) {
-            int w = 0;
-            for (int i = 0; i < slen[d];) {
-                if (i + 1 < slen[d] && seqs[d][i] == a && seqs[d][i + 1] == b) {
-                    seqs[d][w++] = new_id;
-                    i += 2;
-                } else {
-                    seqs[d][w++] = seqs[d][i];
-                    i += 1;
-                }
-            }
-            slen[d] = w;
-        }
+        ok = bpe_merge_pair(&trainer, best, new_id);
     }
+    bpe_trainer_free(&trainer);
+    cml_free(heap);
 
     CMLTokenizer* tok = cml_tokenizer_create(vocab, vocab_size, merge_pairs, num_merges);
 
@@ -2342,11 +2488,7 @@ CMLTokenizer* cml_tokenizer_train(const char** corpus, int num_docs, int target_
         cml_free(vocab[i]);
     for (int i = 0; i < num_merges; i++)
         cml_free(merge_pairs[i]);
-    for (int d = 0; d < num_docs; d++)
-        cml_free(seqs[d]);
     cml_free(vocab);
     cml_free(merge_pairs);
-    cml_free(seqs);
-    cml_free(slen);
     return tok;
 }

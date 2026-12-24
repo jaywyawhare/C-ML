@@ -566,6 +566,21 @@ static int test_kv_cache_survives_ir_reset(void) {
     return ok;
 }
 
+/**
+ * Training merges the most frequent pair, and among equals the one whose last place comes first.
+ * @return (int)
+ */
+static int test_tokenizer_train_merges(void) {
+    const char* corpus[] = {"xyxyzwzwaaaaa", NULL, "aab"};
+    const char* expect[] = {"x", "y", "z", "w", "a", "b", "aa", "xy", "zw"};
+    CMLTokenizer* tok    = cml_tokenizer_train(corpus, 3, 9);
+    int ok               = tok && tok->vocab_size == 9 && tok->num_merges == 3;
+    for (int i = 0; ok && i < 9; i++)
+        ok = strcmp(tok->vocab[i], expect[i]) == 0;
+    cml_tokenizer_free(tok);
+    return ok;
+}
+
 /** SentencePiece with a merge list ranks pairs by merge order, not score. @return int */
 static int test_tokenizer_sentencepiece_merge_rank(void) {
     char* vocab[]      = {"<unk>", "<s>", "\xe2\x96\x81", "a", "b", "c", "ab", "bc"};
@@ -621,6 +636,7 @@ int main(void) {
     TEST(tokenizer_vocab_size);
     TEST(tokenizer_unknown_token);
     TEST(tokenizer_bpe_merge);
+    TEST(tokenizer_train_merges);
     TEST(tokenizer_sentencepiece_merge_rank);
 
     return TEST_SUMMARY();
