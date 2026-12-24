@@ -75,7 +75,7 @@ else:
         return JSONResponse(
             {
                 "error": "UI not found",
-                "message": "Static UI files not bundled. Run: npm run build in viz-ui/",
+                "message": "Static UI files not bundled",
                 "api_endpoints": [
                     "/graph",
                     "/training",

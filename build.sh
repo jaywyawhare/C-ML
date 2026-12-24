@@ -5,7 +5,7 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
 OS="unknown"
 if [[ "$OSTYPE" == "linux-gnu"* ]]; then
@@ -51,10 +51,6 @@ check_dependencies() {
         print_warning "python3 not found - visualization server will not work"
     fi
 
-    if ! command -v npm &> /dev/null; then
-        print_warning "npm not found - frontend build will be skipped"
-    fi
-
     if [ ${#missing_deps[@]} -ne 0 ]; then
         print_error "Missing required dependencies: ${missing_deps[*]}"
         echo ""
@@ -81,25 +77,6 @@ build_lib() {
     make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
     cd ..
     print_success "Library built successfully"
-}
-
-build_frontend() {
-    if ! command -v npm &> /dev/null; then
-        print_warning "npm not found - skipping frontend build"
-        return
-    fi
-
-    print_info "Building frontend..."
-    cd viz-ui
-
-    if [ ! -d "node_modules" ]; then
-        print_info "Installing npm dependencies..."
-        npm install
-    fi
-
-    npm run build
-    cd ..
-    print_success "Frontend built successfully"
 }
 
 install_lib() {
@@ -142,15 +119,6 @@ clean_build() {
 
     if [ -d "build" ]; then
         rm -rf build
-    fi
-
-    if [ -d "viz-ui/dist" ]; then
-        rm -rf viz-ui/dist
-    fi
-
-    if [ -d "viz-ui/node_modules" ]; then
-        print_info "Removing node_modules..."
-        rm -rf viz-ui/node_modules
     fi
 
     print_success "Clean complete"
@@ -229,9 +197,8 @@ C-ML Build Script
 Usage: ./build.sh [command] [args]
 
 Commands:
-  all         Build everything (library + frontend)
-  lib         Build only the C library
-  frontend    Build only the frontend
+  all         Check dependencies and build the library
+  lib         Same as all, without the next-steps text
   install     Install the library system-wide (requires sudo)
   test        Run tests
   run [name]  Run an example with visualization (default: training_loop_example)
@@ -240,7 +207,7 @@ Commands:
   help        Show this help message
 
 Examples:
-  ./build.sh all                          # Build library and frontend
+  ./build.sh all                          # Build the library
   ./build.sh run                          # Run training example with viz
   ./build.sh run simple_xor               # Run specific example
   ./build.sh viz                          # Start visualization dashboard
@@ -248,7 +215,7 @@ Examples:
   ./build.sh clean                        # Clean all build files
 
 Visualization Workflow:
-  1. ./build.sh all                       # Build everything
+  1. ./build.sh all                       # Build the library
   2. ./build.sh run training_loop_example # Run training with data export
   3. ./build.sh viz                        # Open dashboard at localhost:8001
 
@@ -267,7 +234,6 @@ main() {
         all)
             check_dependencies
             build_lib
-            build_frontend
             print_success "Build complete!"
             echo ""
             echo "Next steps:"
@@ -281,9 +247,6 @@ main() {
         lib)
             check_dependencies
             build_lib
-            ;;
-        frontend)
-            build_frontend
             ;;
         install)
             install_lib

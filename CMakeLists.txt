@@ -962,16 +962,6 @@ install(FILES scripts/viz.py
     DESTINATION ${VIZ_INSTALL_DIR}
     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
 )
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/fastapi_server.py")
-    install(FILES scripts/fastapi_server.py
-        DESTINATION ${VIZ_INSTALL_DIR}
-        PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-    )
-endif()
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/viz-ui/dist")
-    install(DIRECTORY viz-ui/dist DESTINATION ${VIZ_INSTALL_DIR}/viz-ui)
-endif()
 
 option(BUILD_SIM  "Build the seeded simulation / OOM-sweep test harness" ON)
 option(BUILD_FUZZ "Build libFuzzer / AFL fuzz entry points (requires clang)" OFF)
