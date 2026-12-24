@@ -40,6 +40,8 @@ void simd_sin_f32(const float* in, float* out, size_t n);
 void simd_cos_f32(const float* in, float* out, size_t n);
 void simd_tan_f32(const float* in, float* out, size_t n);
 void simd_tanh_f32(const float* in, float* out, size_t n);
+void simd_erf_f32(const float* in, float* out, size_t n);
+void simd_atan_f32(const float* in, float* out, size_t n);
 void simd_sigmoid_f32(const float* in, float* out, size_t n);
 void simd_neg_f32(const float* in, float* out, size_t n);
 
@@ -73,6 +75,13 @@ void simd_div_f32(const float* a, const float* b, float* out, size_t n);
 void simd_where_f32(const float* cond, const float* a, const float* b, float* out, size_t n);
 
 void simd_transpose_f32(const float* in, float* out, int rows, int cols);
+
+#define SIMD_PANEL 16
+
+void simd_panel_gemm_f32(const float* a, size_t rs, size_t cs, const float* b, float* c, size_t ldc,
+                         size_t rows, size_t depth, size_t cols);
+void simd_fir_f32(const float* in, const float* w, size_t taps, size_t dilation, float* out,
+                  size_t n);
 
 /**
  * out[i] = a[i] + scalar
