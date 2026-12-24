@@ -41,6 +41,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <math.h>
@@ -520,9 +521,119 @@ static int cml_index_read(const Tensor* t, size_t i) {
     }
 }
 
+#define WINO_BLOCK 64
+
+typedef struct {
+    const float *input, *bias, *U;
+    float* output;
+    int in_channels, out_channels, H, W, out_h, out_w, pad_h, pad_w, groups, tiles_h, tiles_w;
+    size_t total_tiles;
+    atomic_bool failed;
+} WinoJob;
+
 /**
- * Winograd F(2,3) conv2d using add/sub-only transforms and batched GEMM at each of the 16 points.
- * @param blas (CMLBlasContext*)
+ * M = U * V for one Winograd point, with rows of WINO_BLOCK tiles.
+ * @param U (const float*) - [oc, ic]
+ * @param V (const float*) - [ic, WINO_BLOCK]
+ * @param M (float*) - [oc, WINO_BLOCK]
+ * @param oc (int)
+ * @param ic (int)
+ * @return (void)
+ */
+static void wino_point_matmul(const float* restrict U, const float* restrict V, float* restrict M,
+                              int oc, int ic) {
+    for (int o = 0; o < oc; o++) {
+        const float* u    = U + (size_t)o * ic;
+        float* restrict m = M + (size_t)o * WINO_BLOCK;
+        memset(m, 0, WINO_BLOCK * sizeof(float));
+        int k = 0;
+        for (; k + 4 <= ic; k += 4) {
+            const float* v = V + (size_t)k * WINO_BLOCK;
+            for (int t = 0; t < WINO_BLOCK; t++)
+                m[t] += u[k] * v[t] + u[k + 1] * v[WINO_BLOCK + t] +
+                        u[k + 2] * v[2 * WINO_BLOCK + t] + u[k + 3] * v[3 * WINO_BLOCK + t];
+        }
+        for (; k < ic; k++)
+            for (int t = 0; t < WINO_BLOCK; t++)
+                m[t] += u[k] * V[(size_t)k * WINO_BLOCK + t];
+    }
+}
+
+/**
+ * Transform, multiply and write back blocks [start, end) of WINO_BLOCK tiles.
+ * @param data (void*) - WinoJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void wino_task(void* data, size_t start, size_t end) {
+    WinoJob* job = data;
+    int ic_pg = job->in_channels / job->groups, oc_pg = job->out_channels / job->groups;
+    int H = job->H, W = job->W, out_h = job->out_h, out_w = job->out_w;
+    size_t per_image = (size_t)job->tiles_h * job->tiles_w;
+    float* V         = cml_calloc((size_t)16 * (ic_pg + oc_pg) * WINO_BLOCK, sizeof(float));
+    if (!V) {
+        atomic_store(&job->failed, true);
+        return;
+    }
+    float* M = V + (size_t)16 * ic_pg * WINO_BLOCK;
+
+    for (size_t blk = start; blk < end; blk++) {
+        size_t first = blk * WINO_BLOCK;
+        int tiles =
+            (int)(job->total_tiles - first < WINO_BLOCK ? job->total_tiles - first : WINO_BLOCK);
+        for (int g = 0; g < job->groups; g++) {
+            for (int t = 0; t < tiles; t++) {
+                size_t b = (first + t) / per_image, tile = (first + t) % per_image;
+                int top     = (int)(tile / job->tiles_w) * 2 - job->pad_h;
+                int left    = (int)(tile % job->tiles_w) * 2 - job->pad_w;
+                bool inside = top >= 0 && left >= 0 && top + 4 <= H && left + 4 <= W;
+                for (int ic = 0; ic < ic_pg; ic++) {
+                    const float* plane =
+                        job->input + ((b * job->in_channels + (size_t)g * ic_pg + ic) * H) * W;
+                    float d[16], v[16];
+                    for (int i = 0; i < 4; i++)
+                        for (int j = 0; j < 4; j++) {
+                            int y = top + i, x = left + j;
+                            d[i * 4 + j] = inside || (y >= 0 && y < H && x >= 0 && x < W)
+                                               ? plane[(size_t)y * W + x]
+                                               : 0.0f;
+                        }
+                    wino_f23_input_transform(d, v);
+                    for (int p = 0; p < 16; p++)
+                        V[((size_t)p * ic_pg + ic) * WINO_BLOCK + t] = v[p];
+                }
+            }
+
+            const float* U = job->U + (size_t)g * 16 * oc_pg * ic_pg;
+            for (int p = 0; p < 16; p++)
+                wino_point_matmul(U + (size_t)p * oc_pg * ic_pg, V + (size_t)p * ic_pg * WINO_BLOCK,
+                                  M + (size_t)p * oc_pg * WINO_BLOCK, oc_pg, ic_pg);
+
+            for (int t = 0; t < tiles; t++) {
+                size_t b = (first + t) / per_image, tile = (first + t) % per_image;
+                int row = (int)(tile / job->tiles_w) * 2, col = (int)(tile % job->tiles_w) * 2;
+                for (int oc = 0; oc < oc_pg; oc++) {
+                    int channel = g * oc_pg + oc;
+                    float m[16], y[4];
+                    for (int p = 0; p < 16; p++)
+                        m[p] = M[((size_t)p * oc_pg + oc) * WINO_BLOCK + t];
+                    wino_f23_output_transform(m, y);
+                    float bias = job->bias ? job->bias[channel] : 0.0f;
+                    float* plane =
+                        job->output + ((b * job->out_channels + channel) * out_h) * out_w;
+                    for (int i = 0; i < 2 && row + i < out_h; i++)
+                        for (int j = 0; j < 2 && col + j < out_w; j++)
+                            plane[(size_t)(row + i) * out_w + col + j] = y[i * 2 + j] + bias;
+                }
+            }
+        }
+    }
+    cml_free(V);
+}
+
+/**
+ * Winograd F(2,3) conv2d over cache-sized blocks of tiles, spread across the thread pool.
  * @param input (const float*)
  * @param weight (const float*)
  * @param bias (const float*)
@@ -537,144 +648,45 @@ static int cml_index_read(const Tensor* t, size_t i) {
  * @param groups (int)
  * @return (int)
  */
-static int winograd_conv2d_blas(CMLBlasContext* blas, const float* input, const float* weight,
-                                const float* bias, float* output, int batch, int in_channels,
-                                int out_channels, int H, int W, int pad_h, int pad_w, int groups) {
-    const int ks = 3, ot = 2;
-    int out_h = H + 2 * pad_h - ks + 1;
-    int out_w = W + 2 * pad_w - ks + 1;
+static int winograd_conv2d_blocked(const float* input, const float* weight, const float* bias,
+                                   float* output, int batch, int in_channels, int out_channels,
+                                   int H, int W, int pad_h, int pad_w, int groups) {
+    int out_h = H + 2 * pad_h - 2, out_w = W + 2 * pad_w - 2;
     if (out_h <= 0 || out_w <= 0)
         return -1;
-
-    int tiles_h     = (out_h + ot - 1) / ot;
-    int tiles_w     = (out_w + ot - 1) / ot;
-    int total_tiles = batch * tiles_h * tiles_w;
-
-    int ic_pg = in_channels / groups;
-    int oc_pg = out_channels / groups;
-
-    size_t U_sz  = (size_t)16 * oc_pg * ic_pg;
-    size_t V_sz  = (size_t)16 * ic_pg * total_tiles;
-    size_t M_sz  = (size_t)16 * oc_pg * total_tiles;
-    float* U_buf = (float*)cml_malloc(U_sz * sizeof(float));
-    float* V_buf = (float*)cml_malloc(V_sz * sizeof(float));
-    float* M_buf = (float*)cml_malloc(M_sz * sizeof(float));
-    if (!U_buf || !V_buf || !M_buf) {
-        cml_free(U_buf);
-        cml_free(V_buf);
-        cml_free(M_buf);
+    int ic_pg = in_channels / groups, oc_pg = out_channels / groups;
+    size_t pairs = (size_t)oc_pg * ic_pg;
+    float* U     = cml_malloc((size_t)groups * 16 * pairs * sizeof(float));
+    if (!U)
         return -1;
-    }
-
-    memset(output, 0, (size_t)batch * out_channels * out_h * out_w * sizeof(float));
-
-    for (int g = 0; g < groups; g++) {
-        int ic_start = g * ic_pg;
-        int oc_start = g * oc_pg;
-
-        for (int oc = 0; oc < oc_pg; oc++) {
-            for (int ic = 0; ic < ic_pg; ic++) {
-                const float* w = weight + ((size_t)(oc_start + oc) * ic_pg + ic) * 9;
-                float U[16];
-                wino_f23_weight_transform(w, U);
-                for (int p = 0; p < 16; p++)
-                    U_buf[p * oc_pg * ic_pg + oc * ic_pg + ic] = U[p];
-            }
+    for (int g = 0; g < groups; g++)
+        for (size_t k = 0; k < pairs; k++) {
+            float u[16];
+            wino_f23_weight_transform(weight + (g * pairs + k) * 9, u);
+            for (int p = 0; p < 16; p++)
+                U[((size_t)g * 16 + p) * pairs + k] = u[p];
         }
 
-        for (int b = 0; b < batch; b++) {
-            for (int th = 0; th < tiles_h; th++) {
-                for (int tw = 0; tw < tiles_w; tw++) {
-                    int tile_idx = b * tiles_h * tiles_w + th * tiles_w + tw;
-                    int trow = th * ot, tcol = tw * ot;
-
-                    for (int ic = 0; ic < ic_pg; ic++) {
-                        const float* in_ch =
-                            input + ((size_t)b * in_channels + ic_start + ic) * H * W;
-                        float d[16];
-                        for (int i = 0; i < 4; i++) {
-                            int r = trow + i - pad_h;
-                            for (int j = 0; j < 4; j++) {
-                                int c = tcol + j - pad_w;
-                                d[i * 4 + j] =
-                                    (r >= 0 && r < H && c >= 0 && c < W) ? in_ch[r * W + c] : 0.0f;
-                            }
-                        }
-                        float V[16];
-                        wino_f23_input_transform(d, V);
-                        for (int p = 0; p < 16; p++)
-                            V_buf[p * ic_pg * total_tiles + ic * total_tiles + tile_idx] = V[p];
-                    }
-                }
-            }
-        }
-
-        if (ic_pg >= 8) {
-            for (int p = 0; p < 16; p++) {
-                float* Up = U_buf + (size_t)p * oc_pg * ic_pg;
-                float* Vp = V_buf + (size_t)p * ic_pg * total_tiles;
-                float* Mp = M_buf + (size_t)p * oc_pg * total_tiles;
-                cml_blas_sgemm(blas, Up, Vp, Mp, oc_pg, total_tiles, ic_pg, 1.0f, 0.0f);
-            }
-        } else {
-            for (int p = 0; p < 16; p++) {
-                const float* Up = U_buf + (size_t)p * oc_pg * ic_pg;
-                const float* Vp = V_buf + (size_t)p * ic_pg * total_tiles;
-                float* Mp       = M_buf + (size_t)p * oc_pg * total_tiles;
-                for (int oc = 0; oc < oc_pg; oc++) {
-                    const float* u_row = Up + oc * ic_pg;
-                    float* m_row       = Mp + oc * total_tiles;
-                    memset(m_row, 0, total_tiles * sizeof(float));
-                    for (int ic = 0; ic < ic_pg; ic++) {
-                        float u_val        = u_row[ic];
-                        const float* v_row = Vp + ic * total_tiles;
-                        for (int t = 0; t < total_tiles; t++)
-                            m_row[t] += u_val * v_row[t];
-                    }
-                }
-            }
-        }
-
-        for (int b = 0; b < batch; b++) {
-            for (int th = 0; th < tiles_h; th++) {
-                for (int tw = 0; tw < tiles_w; tw++) {
-                    int tile_idx = b * tiles_h * tiles_w + th * tiles_w + tw;
-                    int out_row = th * ot, out_col = tw * ot;
-
-                    for (int oc = 0; oc < oc_pg; oc++) {
-                        float Mtile[16];
-                        for (int p = 0; p < 16; p++)
-                            Mtile[p] = M_buf[p * oc_pg * total_tiles + oc * total_tiles + tile_idx];
-
-                        float Y[4];
-                        wino_f23_output_transform(Mtile, Y);
-
-                        float* out_plane =
-                            output + ((size_t)b * out_channels + oc_start + oc) * out_h * out_w;
-                        for (int i = 0; i < 2 && out_row + i < out_h; i++)
-                            for (int j = 0; j < 2 && out_col + j < out_w; j++)
-                                out_plane[(out_row + i) * out_w + (out_col + j)] += Y[i * 2 + j];
-                    }
-                }
-            }
-        }
-
-        if (bias) {
-            for (int b = 0; b < batch; b++)
-                for (int oc = 0; oc < oc_pg; oc++) {
-                    float bv = bias[oc_start + oc];
-                    float* out_plane =
-                        output + ((size_t)b * out_channels + oc_start + oc) * out_h * out_w;
-                    for (int i = 0; i < out_h * out_w; i++)
-                        out_plane[i] += bv;
-                }
-        }
-    }
-
-    cml_free(U_buf);
-    cml_free(V_buf);
-    cml_free(M_buf);
-    return 0;
+    WinoJob job     = {.input        = input,
+                       .bias         = bias,
+                       .U            = U,
+                       .output       = output,
+                       .in_channels  = in_channels,
+                       .out_channels = out_channels,
+                       .H            = H,
+                       .W            = W,
+                       .out_h        = out_h,
+                       .out_w        = out_w,
+                       .pad_h        = pad_h,
+                       .pad_w        = pad_w,
+                       .groups       = groups,
+                       .tiles_h      = (out_h + 1) / 2,
+                       .tiles_w      = (out_w + 1) / 2};
+    job.total_tiles = (size_t)batch * job.tiles_h * job.tiles_w;
+    cpu_parallel(wino_task, &job, (job.total_tiles + WINO_BLOCK - 1) / WINO_BLOCK,
+                 job.total_tiles * 16 * (pairs * groups));
+    cml_free(U);
+    return atomic_load(&job.failed) ? -1 : 0;
 }
 
 typedef struct {
@@ -3380,6 +3392,46 @@ static void fold_task(void* data, size_t start, size_t end) {
     }
 }
 
+typedef struct {
+    const float* in;
+    float* col;
+    int in_h, in_w, out_h, out_w, kh, kw, sh, sw, ph, pw, dh, dw;
+} ConvColJob;
+
+/**
+ * Fill the im2col rows of kernel taps [start, end), zero where the window leaves the image.
+ * @param data (void*) - ConvColJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void conv_col_task(void* data, size_t start, size_t end) {
+    const ConvColJob* j = data;
+    size_t taps         = (size_t)j->kh * j->kw;
+    for (size_t row = start; row < end; row++) {
+        const float* plane = j->in + row / taps * j->in_h * j->in_w;
+        int top            = (int)(row % taps) / j->kw * j->dh - j->ph;
+        int left           = (int)(row % taps) % j->kw * j->dw - j->pw;
+        float* dst         = j->col + row * j->out_h * j->out_w;
+        for (int oh = 0; oh < j->out_h; oh++, dst += j->out_w) {
+            int ih = top + oh * j->sh;
+            if (ih < 0 || ih >= j->in_h) {
+                memset(dst, 0, (size_t)j->out_w * sizeof(float));
+                continue;
+            }
+            const float* src = plane + (size_t)ih * j->in_w;
+            if (j->sw == 1 && left >= 0 && left + j->out_w <= j->in_w) {
+                memcpy(dst, src + left, (size_t)j->out_w * sizeof(float));
+                continue;
+            }
+            for (int ow = 0; ow < j->out_w; ow++) {
+                int iw  = left + ow * j->sw;
+                dst[ow] = iw >= 0 && iw < j->in_w ? src[iw] : 0.0f;
+            }
+        }
+    }
+}
+
 /**
  * Interpreter fallback dispatch: runs one op by type when no table handler applies.
  * @param node struct IRNode* op node to execute
@@ -4498,12 +4550,11 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
 
         bool wino_ok = cml_flag_was_set(CML_FLAG_WINO) ? (cml_flag(CML_FLAG_WINO) > 0)
                                                        : (p && p->use_winograd);
-        if (p && wino_ok && conv_blas && conv_blas->initialized && ch_per_group_in >= 16 &&
-            kernel_h == 3 && kernel_w == 3 && stride_h == 1 && stride_w == 1 && dilation_h == 1 &&
-            dilation_w == 1) {
+        if (p && wino_ok && ch_per_group_in >= 16 && kernel_h == 3 && kernel_w == 3 &&
+            stride_h == 1 && stride_w == 1 && dilation_h == 1 && dilation_w == 1) {
             int ret =
-                winograd_conv2d_blas(conv_blas, in1_data, in2_data, bias_data, out_data, batch,
-                                     in_channels, out_channels, in_h, in_w, pad_h, pad_w, groups);
+                winograd_conv2d_blocked(in1_data, in2_data, bias_data, out_data, batch, in_channels,
+                                        out_channels, in_h, in_w, pad_h, pad_w, groups);
             if (ret == 0)
                 break;
         }
@@ -4586,51 +4637,23 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         } else if (col_buf) {
             for (int b = 0; b < batch; b++) {
                 for (int g = 0; g < groups; g++) {
-                    if (fast_im2col) {
-                        for (int ic = 0; ic < ch_per_group_in; ic++) {
-                            int ic_abs = g * ch_per_group_in + ic;
-                            const float* in_ch =
-                                in1_data + ((size_t)b * in_channels + ic_abs) * (in_h * in_w);
-                            for (int kh_i = 0; kh_i < kernel_h; kh_i++) {
-                                for (int kw_i = 0; kw_i < kernel_w; kw_i++) {
-                                    size_t col_row =
-                                        ((size_t)ic * kernel_h + kh_i) * kernel_w + kw_i;
-                                    float* col_dst = col_buf + col_row * col_w;
-                                    for (int oh_i = 0; oh_i < out_h; oh_i++) {
-                                        memcpy(col_dst + oh_i * out_w,
-                                               in_ch + (oh_i + kh_i) * in_w + kw_i,
-                                               (size_t)out_w * sizeof(float));
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        for (int ic = 0; ic < ch_per_group_in; ic++) {
-                            int ic_abs = g * ch_per_group_in + ic;
-                            for (int kh_i = 0; kh_i < kernel_h; kh_i++) {
-                                for (int kw_i = 0; kw_i < kernel_w; kw_i++) {
-                                    size_t col_row =
-                                        ((size_t)ic * kernel_h + kh_i) * kernel_w + kw_i;
-                                    for (int oh_i = 0; oh_i < out_h; oh_i++) {
-                                        for (int ow_i = 0; ow_i < out_w; ow_i++) {
-                                            int ih = oh_i * stride_h - pad_h + kh_i * dilation_h;
-                                            int iw = ow_i * stride_w - pad_w + kw_i * dilation_w;
-                                            size_t col_col = (size_t)oh_i * out_w + ow_i;
-                                            if (ih >= 0 && ih < in_h && iw >= 0 && iw < in_w) {
-                                                size_t in_idx = ((size_t)b * in_channels + ic_abs) *
-                                                                    (in_h * in_w) +
-                                                                ih * in_w + iw;
-                                                col_buf[col_row * col_w + col_col] =
-                                                    in1_data[in_idx];
-                                            } else {
-                                                col_buf[col_row * col_w + col_col] = 0.0f;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    ConvColJob job = {in1_data +
+                                          ((size_t)b * in_channels + (size_t)g * ch_per_group_in) *
+                                              in_h * in_w,
+                                      col_buf,
+                                      in_h,
+                                      in_w,
+                                      out_h,
+                                      out_w,
+                                      kernel_h,
+                                      kernel_w,
+                                      stride_h,
+                                      stride_w,
+                                      pad_h,
+                                      pad_w,
+                                      dilation_h,
+                                      dilation_w};
+                    cpu_parallel(conv_col_task, &job, col_h, col_h * col_w);
 
                     int oc_offset  = g * ch_per_group_out;
                     float* out_ptr = out_data + ((size_t)b * out_channels + oc_offset) * spatial;
