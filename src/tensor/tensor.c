@@ -1986,20 +1986,29 @@ Tensor* tensor_randperm(int n, const TensorConfig* config) {
 
     size_t esz = cml_dtype_size(dtype);
     void* buf  = cml_malloc((size_t)n * esz);
-    if (!buf)
+    int* order = cml_malloc((size_t)n * sizeof(int));
+    if (!buf || !order) {
+        cml_free(order);
+        cml_free(buf);
         return NULL;
-    for (int i = 0; i < n; i++)
-        cml_store_f64(buf, (size_t)i, dtype, (float)i);
-    CMLRNGState rng = cml_rng_reserve((size_t)n, 1);
-    for (int i = n - 1; i > 0; i--) {
-        uint32_t w[2];
-        cml_rng_uint32(&rng, w, 2);
-        int j = (int)((((uint64_t)w[0] << 32) | w[1]) % (uint64_t)(i + 1));
-        uint8_t tmp[16];
-        memcpy(tmp, (uint8_t*)buf + (size_t)i * esz, esz);
-        memcpy((uint8_t*)buf + (size_t)i * esz, (uint8_t*)buf + (size_t)j * esz, esz);
-        memcpy((uint8_t*)buf + (size_t)j * esz, tmp, esz);
     }
+    for (int i = 0; i < n; i++)
+        order[i] = i;
+    CMLRNGState rng = cml_rng_reserve((size_t)n, 1);
+    uint32_t w[256][4];
+    for (int i = n - 1, k = 256; i > 0; i--, k++) {
+        if (k == 256) {
+            cml_rng_uint32(&rng, w[0], 4 * (size_t)(i < 256 ? i : 256));
+            k = 0;
+        }
+        int j    = (int)((((uint64_t)w[k][0] << 32) | w[k][1]) % (uint64_t)(i + 1));
+        int tmp  = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+    }
+    for (int i = 0; i < n; i++)
+        cml_store_f64(buf, (size_t)i, dtype, (float)order[i]);
+    cml_free(order);
     Tensor* out = uop_const(buf, (size_t)n * esz, shape, 1, dtype, device);
     cml_free(buf);
     return out;

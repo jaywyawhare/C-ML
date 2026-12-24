@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 #include "core/threefry.h"
+#include "ops/ir/internal.h"
 #include "cml.h"
 #include "test_harness.h"
 
@@ -181,6 +182,35 @@ static int test_lazy_draw_consumes_at_creation(void) {
     return counter == 2;
 }
 
+static int test_large_fill_keeps_its_numbers(void) {
+    int shape[] = {70001};
+    cml_rng_set_global_seed(42);
+    Tensor* t = tensor_rand(shape, 1, &cpu_f32);
+    int ok    = t && tensor_ensure_executed(t) == 0 &&
+             cml_fnv1a_bytes(CML_FNV_OFFSET_BASIS, tensor_data_ptr(t), 70001 * sizeof(float)) ==
+                 0x4308feb888f16099ULL;
+    tensor_free(t);
+    cml_reset_ir_context();
+    return ok;
+}
+
+static int test_large_fill_matches_single_draws(void) {
+    enum { N = 5003 };
+    float* batch = malloc(N * sizeof(float));
+    CMLRNGState a, b;
+    cml_rng_init(&a, 11);
+    cml_rng_init(&b, 11);
+    cml_rng_normal(&a, batch, N);
+    int ok = 1;
+    for (int i = 0; ok && i + 1 < N; i += 2) {
+        float pair[2];
+        cml_rng_normal(&b, pair, 2);
+        ok = memcmp(pair, batch + i, sizeof(pair)) == 0;
+    }
+    free(batch);
+    return ok;
+}
+
 int main(void) {
     printf("Threefry PRNG Tests\n");
 
@@ -196,6 +226,8 @@ int main(void) {
     TEST(normal_single);
     TEST(lazy_draw_order_independent);
     TEST(lazy_draw_consumes_at_creation);
+    TEST(large_fill_keeps_its_numbers);
+    TEST(large_fill_matches_single_draws);
 
     return TEST_SUMMARY();
 }
