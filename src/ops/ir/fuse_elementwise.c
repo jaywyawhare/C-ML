@@ -6,6 +6,7 @@
 #include "ops/ir/rangeify.h"
 #include "core/logging.h"
 #include "core/cml_flags.h"
+#include "backend/threadpool.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,7 @@ int cml_fuse_elementwise_supported(UOpType t) {
     case UOP_RECIP:
     case UOP_EXP:
     case UOP_LOG:
+    case UOP_TANH:
     case UOP_SQRT:
     case UOP_SIN:
     case UOP_COS:
@@ -68,12 +70,7 @@ static int find_idx(struct IRNode** nodes, int n, struct IRNode* p) {
     if (!p)
         return -1;
     int i = p->scratch_idx;
-    if (i >= 0 && i < n && nodes[i] == p)
-        return i;
-    for (i = 0; i < n; i++)
-        if (nodes[i] == p)
-            return i;
-    return -1;
+    return i >= 0 && i < n && nodes[i] == p ? i : -1;
 }
 
 /**
@@ -323,14 +320,15 @@ static void fe_count_reads(struct IRNode** nodes, int n, int* use, struct IRNode
 /**
  * Rebuild the node list, repoint edges of folded nodes to their replacements and free those nodes.
  * @param ir (CMLGraph_t)
+ * @param prev (struct IRNode*) - last executed node before the pass, or NULL
  * @param nodes (struct IRNode**)
  * @param n (int)
  * @param doomed (FeDoomed*)
  * @param nd (int)
  * @return (void)
  */
-static void fe_commit(CMLGraph_t ir, struct IRNode** nodes, int n, FeDoomed* doomed, int nd) {
-    struct IRNode* prev = NULL;
+static void fe_commit(CMLGraph_t ir, struct IRNode* prev, struct IRNode** nodes, int n,
+                      FeDoomed* doomed, int nd) {
     for (int i = 0; i < n; i++) {
         if (!nodes[i])
             continue;
@@ -368,8 +366,10 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
     if (!ir || !ir->head || !cml_ir_fusion_enabled())
         return 0;
 
-    int n = 0;
-    for (struct IRNode* p = ir->head; p; p = p->next)
+    struct IRNode* before;
+    struct IRNode* start = cml_ir_first_pending(ir, &before);
+    int n                = 0;
+    for (struct IRNode* p = start; p; p = p->next)
         n++;
     if (n < 2)
         return 0;
@@ -379,7 +379,7 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
         return 0;
     {
         int i = 0;
-        for (struct IRNode* p = ir->head; p; p = p->next) {
+        for (struct IRNode* p = start; p; p = p->next) {
             nodes[i]       = p;
             p->scratch_idx = i++;
         }
@@ -415,7 +415,8 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
 
     for (int r = n - 1; r >= 0; r--) {
         struct IRNode* root = nodes[r];
-        if (!root || consumed[r] || !cml_fuse_elementwise_supported(root->type))
+        if (!root || consumed[r] || root->type == UOP_TANH ||
+            !cml_fuse_elementwise_supported(root->type))
             continue;
         if (root->is_executed || (root->output && root->output->is_executed))
             continue;
@@ -446,7 +447,10 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
                     continue;
                 if (prod->is_executed || (prod->output && prod->output->is_executed))
                     continue;
-                if (use[pid] != 1 || !absorbable(prod))
+                if ((use[pid] != 1 && use[pid] != member_reads(members, m, prod->output)) ||
+                    !absorbable(prod))
+                    continue;
+                if (prod->type == UOP_TANH && onumel < CML_CPU_PARALLEL_MIN)
                     continue;
                 if (node_numel(prod) != onumel)
                     continue;
@@ -646,7 +650,7 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
     }
 
     if (fused_count > 0)
-        fe_commit(ir, nodes, n, doomed, ndoomed);
+        fe_commit(ir, before, nodes, n, doomed, ndoomed);
     cml_free(nodes);
     cml_free(use);
     cml_free(consumed);
@@ -688,47 +692,16 @@ static bool node_foldable(const struct IRNode* n) {
 }
 
 /**
- * Unlink a folded-away node from the graph list and free it.
+ * Detach a folded-away node, leaving its unlinking and freeing to fe_commit.
  * @param ir (CMLGraph_t)
  * @param F (struct IRNode*)
  * @param heir (struct IRNode*)
  * @return (void)
  */
-static void unlink_folded(CMLGraph_t ir, struct IRNode* F, struct IRNode* heir) {
-    struct IRNode* prev = NULL;
-    for (struct IRNode* p = ir->head; p && p != F; p = p->next)
-        prev = p;
-    if (prev)
-        prev->next = F->next;
-    else
-        ir->head = F->next;
-    if (ir->tail == F)
-        ir->tail = prev;
-    cml_ir_replace_refs(ir, F, heir);
+static void detach_folded(CMLGraph_t ir, struct IRNode* F, struct IRNode* heir) {
     F->output = NULL;
     cml_ir_hand_off_edge_refs(F, heir, heir);
-    cml_ir_destroy_node(ir, F);
     ir->node_count -= 1;
-}
-
-/**
- * Move node M to just before the later node F, so it runs after every other input of F.
- * @param ir (CMLGraph_t)
- * @param M (struct IRNode*)
- * @param F (struct IRNode*)
- * @return (void)
- */
-static void move_before(CMLGraph_t ir, struct IRNode* M, struct IRNode* F) {
-    if (M->next == F)
-        return;
-    struct IRNode** link = &ir->head;
-    while (*link && *link != M)
-        link = &(*link)->next;
-    *link = M->next;
-    while (*link && *link != F)
-        link = &(*link)->next;
-    *link   = M;
-    M->next = F;
 }
 
 /**
@@ -793,14 +766,12 @@ static bool fold_matmul_epilogue(CMLGraph_t ir, struct IRNode* M, struct IRNode*
     cml_ir_set_output_shape(M, F->output_shape, F->output_ndim);
     F->output_shape = NULL;
     M->id           = F->id;
-    cml_ir_replace_refs(ir, M, NULL);
-    move_before(ir, M, F);
-    unlink_folded(ir, F, M);
+    detach_folded(ir, F, M);
     return true;
 }
 
 /**
- * Fold the elementwise producer F into its single-axis SUM, MEAN or MAX_REDUCE consumer R.
+ * Fold the elementwise producer F into its single-axis reduction, or whole SUM or MEAN, R.
  * @param ir (CMLGraph_t)
  * @param F (struct IRNode*)
  * @param R (struct IRNode*)
@@ -810,7 +781,7 @@ static bool fold_reduce_prologue(CMLGraph_t ir, struct IRNode* F, struct IRNode*
     if (!is_slab_reduce(R->type))
         return false;
     const ReduceParams* rp = (const ReduceParams*)R->params;
-    if (!rp || R->prologue || rp->num_dims != 1 || !rp->dims || R->num_inputs != 1)
+    if (R->prologue || R->num_inputs != 1)
         return false;
     FusedElementwiseParams* sf = (FusedElementwiseParams*)F->params;
     if (F->type != UOP_FUSED_ELEMENTWISE || !sf || sf->num_steps <= 0)
@@ -822,8 +793,13 @@ static bool fold_reduce_prologue(CMLGraph_t ir, struct IRNode* F, struct IRNode*
             return false;
     Tensor* mid  = F->output;
     size_t outer = 0, len = 0, inner = 0;
-    if (!cml_reduce_axis_split(mid->shape, mid->ndim, rp, &outer, &len, &inner) || len == 0 ||
-        inner == 0 || node_numel(R) != outer * inner)
+    if (!cml_reduce_axis_split(mid->shape, mid->ndim, rp, &outer, &len, &inner)) {
+        if (R->type == UOP_MAX_REDUCE)
+            return false;
+        outer = inner = 1;
+        len           = mid->numel;
+    }
+    if (len == 0 || inner == 0 || node_numel(R) != outer * inner)
         return false;
 
     bool held_mid = R->edge_refs & 1;
@@ -841,7 +817,7 @@ static bool fold_reduce_prologue(CMLGraph_t ir, struct IRNode* F, struct IRNode*
 
     mid->ir_node = NULL;
     cml_ir_adopt_detached(ir, mid);
-    unlink_folded(ir, F, NULL);
+    detach_folded(ir, F, NULL);
     if (held_mid)
         tensor_free(mid);
     return true;
@@ -884,23 +860,25 @@ static bool fold_matmul_transpose(CMLGraph_t ir, struct IRNode* P, struct IRNode
 
     mid->ir_node = NULL;
     cml_ir_adopt_detached(ir, mid);
-    unlink_folded(ir, P, NULL);
+    detach_folded(ir, P, NULL);
     if (held)
         tensor_free(mid);
     return true;
 }
 
 /**
- * Fold one single-use producer into its consumer (matmul transpose or epilogue, reduce prologue).
+ * Fold single-use producers into their consumers (matmul transpose or epilogue, reduce prologue).
  * @param ir (CMLGraph_t)
- * @return (int)
+ * @return (int) - number of nodes folded away
  */
 static int fuse_into_consumer_once(CMLGraph_t ir) {
     if (!ir || !ir->head || !cml_ir_fusion_enabled())
         return 0;
-    int n          = 0;
-    bool candidate = false;
-    for (struct IRNode* p = ir->head; p; p = p->next, n++)
+    struct IRNode* before;
+    struct IRNode* start = cml_ir_first_pending(ir, &before);
+    int n                = 0;
+    bool candidate       = false;
+    for (struct IRNode* p = start; p; p = p->next, n++)
         candidate = candidate || ((p->type == UOP_FUSED_ELEMENTWISE || p->type == UOP_PERMUTE) &&
                                   node_foldable(p));
     if (n < 2 || !candidate)
@@ -908,14 +886,16 @@ static int fuse_into_consumer_once(CMLGraph_t ir) {
 
     struct IRNode** nodes = cml_malloc((size_t)n * sizeof(struct IRNode*));
     int* use              = cml_calloc((size_t)n * 3, sizeof(int));
-    if (!nodes || !use) {
+    FeDoomed* doomed      = cml_malloc((size_t)n * sizeof(FeDoomed));
+    if (!nodes || !use || !doomed) {
         cml_free(nodes);
         cml_free(use);
+        cml_free(doomed);
         return 0;
     }
     {
         int i = 0;
-        for (struct IRNode* p = ir->head; p; p = p->next) {
+        for (struct IRNode* p = start; p; p = p->next) {
             nodes[i]       = p;
             p->scratch_idx = i++;
         }
@@ -934,7 +914,7 @@ static int fuse_into_consumer_once(CMLGraph_t ir) {
     }
 
     int fused = 0;
-    for (int i = 0; i < n && !fused; i++) {
+    for (int i = 0; i < n; i++) {
         struct IRNode* P = nodes[i];
         if (use[i] != 1 || !node_foldable(P) || !absorbable(P))
             continue;
@@ -942,12 +922,22 @@ static int fuse_into_consumer_once(CMLGraph_t ir) {
         int k            = cons_k[i];
         if (!node_foldable(C) || C->inputs[k] != P->output)
             continue;
-        fused = fold_matmul_transpose(ir, P, C, k) || fold_matmul_epilogue(ir, P, C, k) ||
-                fold_reduce_prologue(ir, P, C);
+        if (fold_matmul_epilogue(ir, P, C, k)) {
+            doomed[fused++] = (FeDoomed){C, P};
+            nodes[cons[i]]  = P;
+        } else if (fold_matmul_transpose(ir, P, C, k) || fold_reduce_prologue(ir, P, C)) {
+            doomed[fused++] = (FeDoomed){P, NULL};
+        } else {
+            continue;
+        }
+        nodes[i] = NULL;
     }
 
+    if (fused)
+        fe_commit(ir, before, nodes, n, doomed, fused);
     cml_free(nodes);
     cml_free(use);
+    cml_free(doomed);
     return fused;
 }
 
@@ -957,9 +947,9 @@ static int fuse_into_consumer_once(CMLGraph_t ir) {
  * @return (int)
  */
 int cml_ir_fuse_into_consumers(CMLGraph_t ir) {
-    int total = 0;
-    while (fuse_into_consumer_once(ir) > 0)
-        total++;
+    int total = 0, f;
+    while ((f = fuse_into_consumer_once(ir)) > 0)
+        total += f;
     return total;
 }
 

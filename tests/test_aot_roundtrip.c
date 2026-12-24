@@ -384,7 +384,7 @@ static void test_fused_bits(void) {
     UOpType ops[]    = {UOP_ADD,   UOP_SUB,     UOP_MUL,   UOP_DIV,   UOP_CMPLT, UOP_POW,
                         UOP_MAX,   UOP_MINIMUM, UOP_CMPLE, UOP_CMPGT, UOP_CMPGE, UOP_CMPEQ,
                         UOP_CMPNE, UOP_WHERE,   UOP_NEG,   UOP_RECIP, UOP_ABS,   UOP_EXP,
-                        UOP_LOG,   UOP_SQRT,    UOP_SIN,   UOP_COS,   UOP_RELU};
+                        UOP_LOG,   UOP_SQRT,    UOP_SIN,   UOP_COS,   UOP_RELU,  UOP_TANH};
     int ar[] = {0, -1}, br[] = {1, 0}, cr[] = {FUSED_UNUSED_REF, FUSED_UNUSED_REF};
     float konst[]             = {0, 0};
     UOpType chain[]           = {UOP_MUL, UOP_ADD};
@@ -436,8 +436,8 @@ static void test_fused_bits(void) {
             node.output = &out;
         }
     }
-    UOpType unsupported[] = {UOP_TAN,  UOP_MOD,  UOP_IDIV, UOP_FLOOR,
-                             UOP_CEIL, UOP_SIGN, UOP_TANH, UOP_SIGMOID};
+    UOpType unsupported[] = {UOP_TAN,  UOP_MOD,  UOP_IDIV,   UOP_FLOOR,
+                             UOP_CEIL, UOP_SIGN, UOP_SIGMOID};
     for (size_t k = 0; k < sizeof(unsupported) / sizeof(unsupported[0]); k++) {
         chain[0] = unsupported[k];
         br[0]    = cml_cstyle_binary_expr(unsupported[k]) ? 1 : FUSED_UNUSED_REF;
@@ -528,6 +528,70 @@ static void test_fused_bits(void) {
     } else
         REQUIRE(unsetenv("PATH") == 0);
 
+#endif
+}
+
+/**
+ * Compiled expressions are reused for new sizes and constants, and cold ones are not compiled.
+ * @return void
+ */
+static void test_fused_compile_policy(void) {
+#ifdef CML_HAS_LLVM_BACKEND
+    enum { N = 3000 };
+    double xd[N], yd[N], expected[N], result[N];
+    UOpType ops[]  = {UOP_FILL, UOP_MUL, UOP_ADD, UOP_NEG, UOP_SUB};
+    int ar[]       = {FUSED_UNUSED_REF, 0, -2, -3, -4},
+        br[]       = {FUSED_UNUSED_REF, -1, 1, FUSED_UNUSED_REF, 1};
+    int cr[]       = {FUSED_UNUSED_REF, FUSED_UNUSED_REF, FUSED_UNUSED_REF, FUSED_UNUSED_REF,
+                      FUSED_UNUSED_REF};
+    float konst[5] = {0};
+    FusedElementwiseParams fp = {
+        .num_steps = 5, .op = ops, .a = ar, .b = br, .c = cr, .konst = konst};
+    char dir[512];
+    REQUIRE(cml_make_temp_dir(dir, sizeof(dir), "cml_policy"));
+    char* saved_cache = getenv("CACHE_DIR") ? strdup(getenv("CACHE_DIR")) : NULL;
+    char* saved_path  = getenv("PATH") ? strdup(getenv("PATH")) : NULL;
+    REQUIRE(saved_path && setenv("CACHE_DIR", dir, 1) == 0);
+    DType types[] = {DTYPE_FLOAT32, DTYPE_FLOAT64, DTYPE_INT64};
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+        DType dt = types[t];
+        for (int i = 0; i < N; i++) {
+            cml_store_f64(xd, i, dt, dt != DTYPE_INT64 && i % 7 == 0 ? NAN : (i % 11) - 5.0);
+            cml_store_f64(yd, i, dt, (i % 5) * 0.5);
+        }
+        Tensor x           = {.data = xd, .dtype = dt, .numel = N};
+        Tensor y           = {.data = yd, .dtype = dt, .numel = 7};
+        Tensor out         = {.data = expected, .dtype = dt, .numel = N, .owns_data = true};
+        Tensor got         = {.data = result, .dtype = dt, .numel = N, .owns_data = true};
+        Tensor* inputs[]   = {&x, &y};
+        struct IRNode node = fused_node(&fp, inputs, &out);
+        REQUIRE(cml_aot_select_fused(&node) == NULL);
+        CMLAOTModel* model = NULL;
+        int calls          = 1;
+        for (; !model && calls < 200000; calls++)
+            model = cml_aot_select_fused(&node);
+        REQUIRE(model != NULL && calls > 100);
+        REQUIRE(setenv("PATH", "/nonexistent", 1) == 0);
+        int sizes[] = {2, 3, 5, 64, 1031, 2999};
+        for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+            x.numel = out.numel = got.numel = (size_t)sizes[k];
+            y.numel                         = k == 0 ? 3 : (size_t)sizes[k] - 1;
+            konst[0]                        = dt == DTYPE_INT64 && k == 3 ? NAN : 1.5f + (float)k;
+            CMLAOTModel* again              = cml_aot_compile_fused(&node);
+            REQUIRE(again == model);
+            cml_aot_free(again);
+            REQUIRE(cpu_execute_node(&node) == 0);
+            check_kernel_bits(&node, &got, out.numel * cml_dtype_size(dt));
+        }
+        REQUIRE(setenv("PATH", saved_path, 1) == 0);
+        cml_aot_free(model);
+    }
+    REQUIRE(saved_cache ? setenv("CACHE_DIR", saved_cache, 1) == 0 : unsetenv("CACHE_DIR") == 0);
+    free(saved_cache);
+    free(saved_path);
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "rm -r '%s'", dir);
+    REQUIRE(system(cmd) == 0);
 #endif
 }
 
@@ -1187,6 +1251,7 @@ int main(void) {
     }
 
     test_fused_bits();
+    test_fused_compile_policy();
     test_fused_dtypes();
     test_fused_idiv();
     test_fused_f32_sweep();
