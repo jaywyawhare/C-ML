@@ -3308,6 +3308,78 @@ static int exec_composite_f32(struct IRNode* node, Tensor* out) {
     return ok ? 0 : -1;
 }
 
+typedef struct {
+    const float* in;
+    float* out;
+    size_t n, step;
+    BcastIter it;
+} PermuteJob;
+
+/**
+ * Copy output rows [start, end) of an n-d permute.
+ * @param data (void*) - PermuteJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void permute_task(void* data, size_t start, size_t end) {
+    const PermuteJob* j = data;
+    BcastIter it        = j->it;
+    bcast_iter_seek(&it, start);
+    for (size_t r = start; r < end; r++) {
+        const float* in = j->in + bcast_iter_next(&it);
+        float* out      = j->out + r * j->n;
+        if (j->step == 1)
+            memcpy(out, in, j->n * sizeof(float));
+        else
+            for (size_t i = 0; i < j->n; i++)
+                out[i] = in[i * j->step];
+    }
+}
+
+typedef struct {
+    const float* in;
+    float* out;
+    int len, windows, kernel, stride;
+} UnfoldJob;
+
+/**
+ * Copy the sliding windows of input rows [start, end).
+ * @param data (void*) - UnfoldJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void unfold_task(void* data, size_t start, size_t end) {
+    const UnfoldJob* j = data;
+    for (size_t b = start; b < end; b++) {
+        const float* in = j->in + b * (size_t)j->len;
+        float* out      = j->out + b * (size_t)j->windows * (size_t)j->kernel;
+        for (int w = 0; w < j->windows; w++, in += j->stride, out += j->kernel)
+            for (int k = 0; k < j->kernel; k++)
+                out[k] = in[k];
+    }
+}
+
+/**
+ * Scatter-add windows back into output rows [start, end), the adjoint of unfold_task.
+ * @param data (void*) - UnfoldJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void fold_task(void* data, size_t start, size_t end) {
+    const UnfoldJob* j = data;
+    for (size_t b = start; b < end; b++) {
+        const float* in = j->in + b * (size_t)j->windows * (size_t)j->kernel;
+        float* out      = j->out + b * (size_t)j->len;
+        memset(out, 0, (size_t)j->len * sizeof(float));
+        for (int w = 0; w < j->windows; w++, in += j->kernel, out += j->stride)
+            for (int k = 0; k < j->kernel; k++)
+                out[k] += in[k];
+    }
+}
+
 /**
  * Interpreter fallback dispatch: runs one op by type when no table handler applies.
  * @param node struct IRNode* op node to execute
@@ -3569,31 +3641,20 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         }
 
         int nd = in->ndim;
-        if (!pp || !pp->perm || nd > CML_MAX_NDIM)
+        if (!pp || !pp->perm || nd < 1 || nd > CML_MAX_NDIM)
             return -1;
-        size_t in_strides[16];
+        if (out->numel == 0)
+            break;
+        size_t in_strides[CML_MAX_NDIM];
         strides_nd(in->shape, nd, in_strides);
-        size_t perm_stride[16];
-        int out_dim[16];
-        for (int i = 0; i < nd; i++) {
-            perm_stride[i] = in_strides[pp->perm[i]];
-            out_dim[i]     = out->shape[i];
-        }
-        int coord[16];
-        for (int i = 0; i < nd; i++)
-            coord[i] = 0;
-        size_t in_lin = 0;
-        size_t numel  = out->numel;
-        for (size_t o = 0; o < numel; o++) {
-            out_data[o] = in_data_perm[in_lin];
-            for (int i = nd - 1; i >= 0; i--) {
-                in_lin += perm_stride[i];
-                if (++coord[i] < out_dim[i])
-                    break;
-                coord[i] = 0;
-                in_lin -= perm_stride[i] * (size_t)out_dim[i];
-            }
-        }
+        PermuteJob job = {.in   = in_data_perm,
+                          .out  = out_data,
+                          .n    = (size_t)out->shape[nd - 1],
+                          .step = in_strides[pp->perm[nd - 1]],
+                          .it   = {.shape = out->shape, .ndim = nd - 1}};
+        for (int i = 0; i < nd - 1; i++)
+            job.it.stride[i] = in_strides[pp->perm[i]];
+        cpu_parallel(permute_task, &job, out->numel / job.n, out->numel);
         break;
     }
 
@@ -4221,14 +4282,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         size_t batch_size = 1;
         for (int d = 0; d < ndim_in - 1; d++)
             batch_size *= (size_t)node->inputs[0]->shape[d];
-        for (size_t b = 0; b < batch_size; b++) {
-            for (int w = 0; w < num_windows; w++) {
-                for (int k = 0; k < ks; k++) {
-                    out_data[(b * (size_t)num_windows + w) * ks + k] =
-                        in1_data[b * (size_t)last_dim + w * stride + k];
-                }
-            }
-        }
+        UnfoldJob job = {in1_data, out_data, last_dim, num_windows, ks, stride};
+        cpu_parallel(unfold_task, &job, batch_size, out->numel);
         break;
     }
 
@@ -4301,12 +4356,8 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         size_t batch   = 1;
         for (int d = 0; d < ndim_in - 2; d++)
             batch *= (size_t)node->inputs[0]->shape[d];
-        memset(out_data, 0, out->numel * sizeof(float));
-        for (size_t b = 0; b < batch; b++)
-            for (int w = 0; w < nw; w++)
-                for (int k = 0; k < ks; k++)
-                    out_data[b * (size_t)L + (size_t)(w * stride + k)] +=
-                        in1_data[(b * (size_t)nw + w) * ks + k];
+        UnfoldJob job = {in1_data, out_data, L, nw, ks, stride};
+        cpu_parallel(fold_task, &job, batch, in1_numel);
         break;
     }
 
