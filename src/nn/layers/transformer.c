@@ -14,57 +14,19 @@
 #include "alloc/cml_allocator.h"
 
 /**
- * Normalize x over its last dim, then apply weight and bias if both are given; NULL on failure.
+ * Normalize x over its last dim, then apply weight and bias; NULL on failure.
  * @param x (Tensor*)
- * @param weight (Tensor*)
- * @param bias (Tensor*)
+ * @param weight (const Parameter*)
+ * @param bias (const Parameter*)
  * @param eps (float)
  * @return (Tensor*)
  */
-static Tensor* apply_layernorm(Tensor* x, Tensor* weight, Tensor* bias, float eps) {
-    if (!x)
-        return NULL;
-    int last_dim    = x->ndim - 1;
-    ReduceParams rp = {.dims = &last_dim, .num_dims = 1, .keepdim = true};
-
-    Tensor* mean = uop_mean(x, &rp);
-    if (!mean)
-        return NULL;
-    Tensor* centered = uop_sub(x, mean);
-    if (!centered)
-        return NULL;
-    Tensor* sq = uop_mul(centered, centered);
-    if (!sq)
-        return NULL;
-    Tensor* var = uop_mean(sq, &rp);
-    if (!var)
-        return NULL;
-
-    TensorConfig cfg = {
-        .dtype = x->dtype, .device = x->device, .has_dtype = true, .has_device = true};
-    Tensor* eps_t = tensor_full(var->shape, var->ndim, &cfg, eps);
-    if (!eps_t)
-        return NULL;
-
-    Tensor* std = uop_sqrt(uop_add(var, eps_t));
-    if (!std)
-        return NULL;
-    Tensor* norm = uop_div(centered, std);
-    if (!norm)
-        return NULL;
-
-    if (weight && bias) {
-        ExpandParams ep = {.new_shape = x->shape, .new_ndim = x->ndim};
-        Tensor* w_b     = uop_expand(weight, &ep);
-        Tensor* b_b     = uop_expand(bias, &ep);
-        if (!w_b || !b_b)
-            return NULL;
-        Tensor* scaled = uop_mul(w_b, norm);
-        if (!scaled)
-            return NULL;
-        return uop_add(scaled, b_b);
-    }
-    return norm;
+static Tensor* apply_layernorm(Tensor* x, const Parameter* weight, const Parameter* bias,
+                               float eps) {
+    int cols  = x->shape[x->ndim - 1];
+    Tensor* y = nn_norm_rowwise(x, (int)(x->numel / (size_t)cols), cols, eps);
+    return nn_norm_affine(uop_reshape_to(y, x->shape, x->ndim), weight, bias, x->shape, x->ndim,
+                          x->ndim - 1);
 }
 
 /**
@@ -82,7 +44,7 @@ static Tensor* residual_norm(Tensor* x, Tensor* sub, float dropout, bool trainin
                              const Parameter* weight, const Parameter* bias, float eps) {
     sub         = nn_dropout_apply(sub, dropout, training);
     Tensor* sum = sub ? uop_add(x, sub) : NULL;
-    return sum ? apply_layernorm(sum, weight->tensor, bias->tensor, eps) : NULL;
+    return sum ? apply_layernorm(sum, weight, bias, eps) : NULL;
 }
 
 /**
@@ -582,8 +544,7 @@ static Tensor* transformer_encoder_forward(Module* module, Tensor* input) {
         owns_x = true;
     }
 
-    Tensor* out =
-        apply_layernorm(x, enc->norm_weight->tensor, enc->norm_bias->tensor, enc->norm_eps);
+    Tensor* out = apply_layernorm(x, enc->norm_weight, enc->norm_bias, enc->norm_eps);
     if (owns_x)
         tensor_free(x);
     return out;
@@ -817,8 +778,7 @@ static Tensor* transformer_decoder_forward(Module* module, Tensor* input) {
         owns_x = true;
     }
 
-    Tensor* out =
-        apply_layernorm(x, dec->norm_weight->tensor, dec->norm_bias->tensor, dec->norm_eps);
+    Tensor* out = apply_layernorm(x, dec->norm_weight, dec->norm_bias, dec->norm_eps);
     if (owns_x)
         tensor_free(x);
     return out;

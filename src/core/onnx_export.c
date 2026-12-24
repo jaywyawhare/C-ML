@@ -1000,6 +1000,7 @@ int cml_onnx_export_graph(struct CMLGraph* ir_handle, Tensor** graph_inputs, int
         return -1;
     }
     CMLGraph_t ir = (CMLGraph_t)ir_handle;
+    cml_ir_expand_channel_norms(ir);
 
     ExportCtx c;
     memset(&c, 0, sizeof(c));

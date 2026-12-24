@@ -552,6 +552,8 @@ static void cml_ir_free_node_params(struct IRNode* node) {
     case UOP_RMSNORM:
     case UOP_RMSNORM_BWD:
     case UOP_SDPA:
+    case UOP_CHANNEL_NORM:
+    case UOP_MAX_REDUCE_BWD:
         cml_free(node->params);
         break;
     default:

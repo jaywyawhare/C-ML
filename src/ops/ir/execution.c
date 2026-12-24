@@ -3422,6 +3422,234 @@ static int norm_lane(const float* x, int n, size_t r, size_t lo, size_t hi, floa
     return (int)(r - first);
 }
 
+typedef struct {
+    const float *g, *x, *weight, *bias, *sums;
+    const float* const* in;
+    float *out, *work;
+    float *shift, *scale;
+    size_t rows, cols, channels, per_group;
+    bool pooled;
+    ChannelNormPart part;
+    atomic_bool failed;
+} ChannelNormJob;
+
+/**
+ * Statistics slot of row r.
+ * @param j (const ChannelNormJob*)
+ * @param r (size_t)
+ * @return (size_t)
+ */
+static inline size_t channel_norm_slot(const ChannelNormJob* j, size_t r) {
+    return j->pooled ? r % j->channels : r / j->per_group;
+}
+
+/**
+ * Sum each run [start, end), or its squared distance from the mean once `shift` is known.
+ * @param data (void*) - ChannelNormJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void channel_norm_stats_task(void* data, size_t start, size_t end) {
+    ChannelNormJob* j = data;
+    size_t n          = j->cols * (j->pooled ? 1 : j->per_group);
+    float inv = 1.0f / (float)n, *tmp = j->shift ? cml_malloc(n * sizeof(float)) : NULL;
+    if (j->shift && !tmp) {
+        atomic_store(&j->failed, true);
+        return;
+    }
+    for (size_t r = start; r < end; r++) {
+        const float* x = j->x + r * n;
+        if (tmp) {
+            float shift = j->shift[j->pooled ? r % j->channels : r];
+            for (size_t i = 0; i < n; i++) {
+                float d = x[i] + shift;
+                tmp[i]  = d * d;
+            }
+            x = tmp;
+        }
+        j->work[r] = simd_sum_float(x, n) * inv;
+    }
+    cml_free(tmp);
+}
+
+/**
+ * Sum of a run and of its products with the normalized input.
+ * @param g (const float*)
+ * @param x (const float*)
+ * @param n (size_t)
+ * @param shift (float)
+ * @param scale (float)
+ * @param sum (float*)
+ * @param dot (float*)
+ * @return (void)
+ */
+static void channel_norm_run_sums(const float* g, const float* x, size_t n, float shift,
+                                  float scale, float* sum, float* dot) {
+    enum { LANES = 16, BLOCK = 64 * LANES };
+    double total = 0.0, total_dot = 0.0;
+    for (size_t at = 0; at < n; at += BLOCK) {
+        float s[LANES] = {0}, d[LANES] = {0};
+        size_t i = at, end = n - at < BLOCK ? n : at + BLOCK;
+        for (; i + LANES <= end; i += LANES)
+            for (int l = 0; l < LANES; l++) {
+                s[l] += g[i + l];
+                d[l] += g[i + l] * ((x[i + l] + shift) * scale);
+            }
+        for (int l = 0; i < end; i++, l++) {
+            s[l] += g[i];
+            d[l] += g[i] * ((x[i] + shift) * scale);
+        }
+        for (int l = 0; l < LANES; l++) {
+            total += (double)s[l];
+            total_dot += (double)d[l];
+        }
+    }
+    *sum = (float)total;
+    *dot = (float)total_dot;
+}
+
+/**
+ * Normalize, or differentiate the normalization of, channel runs [start, end).
+ * @param data (void*) - ChannelNormJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void channel_norm_task(void* data, size_t start, size_t end) {
+    const ChannelNormJob* j = data;
+    size_t n                = j->cols;
+    for (size_t r = start; r < end; r++) {
+        size_t k = channel_norm_slot(j, r), c = r % j->channels;
+        const float *x = j->x + r * n, *g = j->g ? j->g + r * n : NULL;
+        float* restrict y = j->out + r * n;
+        float shift = j->shift[k], scale = j->scale[k];
+        if (j->part == CHANNEL_NORM_SUMS) {
+            channel_norm_run_sums(g, x, n, shift, scale, &j->out[r], &j->out[j->rows + r]);
+        } else if (j->part == CHANNEL_NORM_DX) {
+            float w = j->weight ? j->weight[c] : 1.0f, mean = j->work[2 * k];
+            float dot = j->work[2 * k + 1];
+            for (size_t i = 0; i < n; i++)
+                y[i] = scale * (g[i] * w - mean - (x[i] + shift) * scale * dot);
+        } else if (j->weight) {
+            float w = j->weight[c], b = j->bias[c];
+            for (size_t i = 0; i < n; i++)
+                y[i] = w * ((x[i] + shift) / scale) + b;
+        } else {
+            for (size_t i = 0; i < n; i++)
+                y[i] = (x[i] + shift) / scale;
+        }
+    }
+}
+
+/**
+ * Mean, or variance once `shift` is set, of every group, rounded like the reductions it stands for.
+ * @param j (ChannelNormJob*) - `work` holds a value per run
+ * @param slots (size_t)
+ * @return (void)
+ */
+static void channel_norm_stat(ChannelNormJob* j, size_t slots) {
+    cpu_parallel(channel_norm_stats_task, j, j->pooled ? j->rows : slots, j->rows * j->cols);
+    if (!j->pooled) {
+        memcpy(j->out, j->work, slots * sizeof(float));
+        return;
+    }
+    size_t batch = j->rows / j->channels;
+    reduce_slab_f32(UOP_SUM, j->work, batch, slots, slots, j->out);
+    for (size_t k = 0; k < slots; k++)
+        j->out[k] *= 1.0f / (float)batch;
+}
+
+/**
+ * Run one part of a channel normalization.
+ * @param node (const struct IRNode*)
+ * @param out (float*)
+ * @return (int) 0, or -1 when operands are missing or memory runs out
+ */
+static int exec_channel_norm(const struct IRNode* node, float* out) {
+    const ChannelNormUOpParams* p = node->params;
+    const float* in[6]            = {NULL};
+    for (int i = 0; i < node->num_inputs && i < 6; i++)
+        in[i] = node->inputs[i]->data;
+    int at           = p->part == CHANNEL_NORM_SUMS || p->part == CHANNEL_NORM_DX;
+    const Tensor* xt = node->inputs[at];
+    ChannelNormJob j = {.x = in[at], .out = out, .part = p->part, .pooled = p->groups == 0};
+    j.channels       = (size_t)xt->shape[1];
+    j.rows           = (size_t)xt->shape[0] * j.channels;
+    j.cols           = xt->numel / j.rows;
+    j.per_group      = p->groups ? j.channels / (size_t)p->groups : 1;
+    size_t slots     = j.pooled ? j.channels : j.rows / j.per_group;
+    j.work           = cml_malloc((j.rows + 4 * slots) * sizeof(float));
+    if (!j.work)
+        return -1;
+    if (p->part != CHANNEL_NORM_MEAN) {
+        j.shift = j.work + j.rows + 2 * slots;
+        for (size_t k = 0; k < slots; k++)
+            j.shift[k] = -in[at + 1][k];
+    }
+    if (p->part == CHANNEL_NORM_MEAN || p->part == CHANNEL_NORM_VAR) {
+        channel_norm_stat(&j, slots);
+    } else {
+        j.scale = j.shift + slots;
+        for (size_t k = 0; k < slots; k++) {
+            float std  = sqrtf(in[at + 2][k] + p->eps);
+            j.scale[k] = at ? 1.0f / std : std;
+        }
+        if (at)
+            j.g = in[0];
+        j.weight = p->part == CHANNEL_NORM_DX ? in[5] : in[3];
+        j.bias   = in[4];
+        if (p->part == CHANNEL_NORM_DX) {
+            memset(j.work, 0, 2 * slots * sizeof(float));
+            float count = (float)(xt->numel / slots);
+            for (size_t r = 0; r < j.rows; r++) {
+                float w = (j.weight ? j.weight[r % j.channels] : 1.0f) / count;
+                j.work[2 * channel_norm_slot(&j, r)] += w * in[4][r];
+                j.work[2 * channel_norm_slot(&j, r) + 1] += w * in[4][j.rows + r];
+            }
+        }
+        cpu_parallel(channel_norm_task, &j, j.rows, xt->numel);
+    }
+    cml_free(j.work);
+    return atomic_load(&j.failed) ? -1 : 0;
+}
+
+typedef struct {
+    const float *g, *x, *max;
+    float* out;
+    size_t len, inner;
+} MaxBwdJob;
+
+/**
+ * Hand each maximum's gradient to the elements that reach it, for outer slabs [start, end).
+ * @param data (void*) - MaxBwdJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void max_reduce_bwd_task(void* data, size_t start, size_t end) {
+    const MaxBwdJob* j = data;
+    for (size_t o = start; o < end; o++)
+        for (size_t at = 0, w; at < j->inner; at += w) {
+            float hit[PROLOGUE_WIDTH] = {0}, miss[PROLOGUE_WIDTH];
+            w              = j->inner - at < PROLOGUE_WIDTH ? j->inner - at : PROLOGUE_WIDTH;
+            size_t lane    = o * j->inner + at;
+            const float *g = j->g + lane, *max = j->max + lane;
+            const float* x = j->x + o * j->len * j->inner + at;
+            float* out     = j->out + o * j->len * j->inner + at;
+            for (size_t r = 0; r < j->len; r++)
+                for (size_t c = 0; c < w; c++)
+                    hit[c] += x[r * j->inner + c] >= max[c] ? 1.0f : 0.0f;
+            for (size_t c = 0; c < w; c++) {
+                miss[c] = g[c] * (0.0f / hit[c]);
+                hit[c]  = g[c] * (1.0f / hit[c]);
+            }
+            for (size_t r = 0; r < j->len; r++)
+                for (size_t c = 0; c < w; c++)
+                    out[r * j->inner + c] = x[r * j->inner + c] >= max[c] ? hit[c] : miss[c];
+        }
+}
+
 /**
  * Evaluate a recurrent cell, normalisation, softmax or attention node on f32 operands.
  * @param node (struct IRNode*)
@@ -4584,6 +4812,18 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             cpu_parallel(reduce_columns_task, &job, inner, in1_numel);
         else
             cpu_parallel(reduce_outer_task, &job, outer, in1_numel);
+        break;
+    }
+
+    case UOP_CHANNEL_NORM:
+        if (exec_channel_norm(node, out_data) != 0)
+            return -1;
+        break;
+
+    case UOP_MAX_REDUCE_BWD: {
+        const MaxReduceBwdParams* p = (const MaxReduceBwdParams*)node->params;
+        MaxBwdJob job = {in1_data, in2_data, node->inputs[2]->data, out_data, p->len, p->inner};
+        cpu_parallel(max_reduce_bwd_task, &job, out->numel / (p->len * p->inner), out->numel);
         break;
     }
 
@@ -6055,6 +6295,16 @@ static int ir_resolve_env_backend(CMLBackendType* out_backend, CMLDispatchContex
     *out_backend = backend;
     *out_ctx     = rctx;
     return backend != CML_BACKEND_CPU_FALLBACK && rctx != NULL;
+}
+
+/**
+ * Whether graphs run on the CPU executor, so CPU-only composite ops may be built.
+ * @return (bool)
+ */
+bool cml_ir_targets_cpu(void) {
+    CMLBackendType backend;
+    CMLDispatchContext* ctx;
+    return !ir_resolve_env_backend(&backend, &ctx);
 }
 
 /**

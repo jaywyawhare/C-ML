@@ -108,6 +108,8 @@ BatchNormState* nn_batchnorm_new(const char* name, int input_ndim, int num_featu
 Tensor* nn_norm_affine(Tensor* x, const Parameter* weight, const Parameter* bias, const int* shape,
                        int ndim, int channel_dim);
 
+Tensor* nn_norm_groups(Tensor* x, const Parameter* weight, const Parameter* bias, int per_group,
+                       float eps);
 Tensor* nn_norm_rowwise(Tensor* x, int rows, int cols, float eps);
 
 void nn_tensor_param_alias(Tensor* t);

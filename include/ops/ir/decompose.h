@@ -30,6 +30,13 @@ bool cml_ir_decompose_pending(CMLGraph_t ir);
  */
 int cml_ir_decompose_from(CMLGraph_t ir, struct IRNode* start);
 
+/**
+ * Rewrite CPU-only normalization nodes with primitive ops, for code that writes graphs out.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+void cml_ir_expand_channel_norms(CMLGraph_t ir);
+
 #ifdef __cplusplus
 }
 #endif

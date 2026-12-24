@@ -189,7 +189,9 @@ typedef enum {
     X(LOG_SOFTMAX, "LOG_SOFTMAX", COMPOSITE, 1)                                                    \
     X(LOG_SOFTMAX_BWD, "LOG_SOFTMAX_BWD", COMPOSITE, 2)                                            \
     X(SDPA, "SDPA", COMPOSITE, -1)                                                                 \
-    X(CAST, "CAST", OTHER, 1)
+    X(CAST, "CAST", OTHER, 1)                                                                      \
+    X(CHANNEL_NORM, "CHANNEL_NORM", COMPOSITE, -1)                                                 \
+    X(MAX_REDUCE_BWD, "MAX_REDUCE_BWD", COMPOSITE, 3)
 
 #define CML_UOP_ENUM_ENTRY(e, name, kind, arity) UOP_##e,
 typedef enum { CML_UOP_LIST(CML_UOP_ENUM_ENTRY) UOP_COUNT } UOpType;
@@ -1007,6 +1009,25 @@ typedef struct {
     float eps;
 } LayerNormUOpParams;
 
+typedef enum {
+    CHANNEL_NORM_MEAN,
+    CHANNEL_NORM_VAR,
+    CHANNEL_NORM_APPLY,
+    CHANNEL_NORM_SUMS,
+    CHANNEL_NORM_DX,
+} ChannelNormPart;
+
+typedef struct {
+    ChannelNormPart part;
+    int groups;
+    float eps;
+} ChannelNormUOpParams;
+
+typedef struct {
+    size_t len;
+    size_t inner;
+} MaxReduceBwdParams;
+
 typedef struct {
     float scale;
     bool has_mask;
@@ -1020,6 +1041,28 @@ typedef struct {
  * @return (bool)
  */
 bool cml_conv_has_f32_kernel(const Tensor* x, const Tensor* w);
+
+/**
+ * One pass of batch (groups = 0), group or instance normalization of a float32 [N, C, ...] tensor.
+ * @param part (ChannelNormPart) - statistic, output or gradient to compute
+ * @param inputs (Tensor**) - [grad,] x[, mean[, var]][, sums][, weight[, bias]], as part reads them
+ * @param num_inputs (int)
+ * @param groups (int) - channel groups per sample, or 0 for channels pooled over the batch
+ * @param eps (float)
+ * @return (Tensor*)
+ */
+Tensor* uop_channel_norm(ChannelNormPart part, Tensor** inputs, int num_inputs, int groups,
+                         float eps);
+
+/**
+ * Gradient of a float32 single-axis maximum, split evenly between tied elements.
+ * @param grad (Tensor*) - gradient of the maximum
+ * @param x (Tensor*) - reduced tensor
+ * @param max (Tensor*) - its maximum
+ * @param params (const ReduceParams*)
+ * @return (Tensor*) - NULL when the reduction is not over a single axis
+ */
+Tensor* uop_max_reduce_bwd(Tensor* grad, Tensor* x, Tensor* max, const ReduceParams* params);
 
 /**
  * Fused scaled-dot-product attention over [B,H,S,D] with optional mask and additive bias.

@@ -34,11 +34,11 @@ static Tensor* layernorm2d_forward(Module* module, Tensor* input) {
         return NULL;
 
     Tensor* mean = uop_reshape_to(uop_mean_dim(input, 1, false), stat, 4);
-    Tensor* diff = uop_sub(input, uop_expand_to(mean, input->shape, 4));
+    Tensor* diff = uop_sub(input, mean);
     Tensor* var  = uop_reshape_to(uop_mean_dim(uop_mul(diff, diff), 1, false), stat, 4);
     Tensor* std  = uop_sqrt(uop_add(var, eps_tensor));
     tensor_free(eps_tensor);
-    Tensor* normalized = uop_div(diff, uop_expand_to(std, input->shape, 4));
+    Tensor* normalized = uop_div(diff, std);
     if (!normalized)
         return NULL;
 

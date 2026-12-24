@@ -442,6 +442,16 @@ static uint64_t node_code_hash(uint64_t h, const struct IRNode* node) {
     case UOP_RMSNORM_BWD:
         CODE_FOLD(((const LayerNormUOpParams*)params)->eps);
         break;
+    case UOP_CHANNEL_NORM: {
+        const ChannelNormUOpParams* p = params;
+        CODE_FOLD(p->part);
+        CODE_FOLD(p->groups);
+        CODE_FOLD(p->eps);
+        break;
+    }
+    case UOP_MAX_REDUCE_BWD:
+        CODE_FOLD(*(const MaxReduceBwdParams*)params);
+        break;
     case UOP_SDPA: {
         const SDPAUOpParams* p = params;
         CODE_FOLD(p->scale);

@@ -626,6 +626,16 @@ Tensor* uop_sum(Tensor* a, ReduceParams* params) { return uop_reduce(a, params, 
 Tensor* uop_max_reduce(Tensor* a, ReduceParams* params) {
     return uop_reduce(a, params, UOP_MAX_REDUCE);
 }
+
+Tensor* uop_max_reduce_bwd(Tensor* grad, Tensor* x, Tensor* max, const ReduceParams* params) {
+    size_t outer;
+    MaxReduceBwdParams bwd = {0};
+    if (!grad || !x || !max ||
+        !cml_reduce_axis_split(x->shape, x->ndim, params, &outer, &bwd.len, &bwd.inner))
+        return NULL;
+    return build_node(UOP_MAX_REDUCE_BWD, (Tensor*[]){grad, x, max}, 3, &bwd, sizeof(bwd), x->shape,
+                      x->ndim);
+}
 /**
  * Lazy mean reduction over `params` axes.
  * @param a (Tensor*)
@@ -1334,6 +1344,24 @@ Tensor* uop_layernorm_bwd(Tensor* grad_y, Tensor* x, Tensor* gamma, float eps) {
     LayerNormUOpParams params = {.eps = eps};
     return build_node(UOP_LAYERNORM_BWD, (Tensor*[]){grad_y, x, gamma}, gamma ? 3 : 2, &params,
                       sizeof(params), &packed, 1);
+}
+
+Tensor* uop_channel_norm(ChannelNormPart part, Tensor** inputs, int num_inputs, int groups,
+                         float eps) {
+    for (int i = 0; i < num_inputs; i++)
+        if (!inputs[i] || inputs[i]->dtype != DTYPE_FLOAT32)
+            CML_ERR_NULL("uop_channel_norm: missing or non-float32 operand");
+    const Tensor* x = inputs[part == CHANNEL_NORM_SUMS || part == CHANNEL_NORM_DX];
+    if (x->ndim < 2 || x->numel == 0)
+        CML_ERR_NULL("uop_channel_norm: x must be a non-empty [N, C, ...] tensor");
+    int N = x->shape[0], C = x->shape[1];
+    ChannelNormUOpParams params = {part, groups, eps};
+    int stat[]                  = {groups ? N * groups : C};
+    int sums[]                  = {2, N, C};
+    bool is_stat                = part == CHANNEL_NORM_MEAN || part == CHANNEL_NORM_VAR;
+    int* shape                  = is_stat ? stat : part == CHANNEL_NORM_SUMS ? sums : x->shape;
+    int ndim                    = is_stat ? 1 : part == CHANNEL_NORM_SUMS ? 3 : x->ndim;
+    return build_node(UOP_CHANNEL_NORM, inputs, num_inputs, &params, sizeof(params), shape, ndim);
 }
 
 /**

@@ -103,6 +103,7 @@ int cml_fuse_elementwise_supported(UOpType t);
  * @return (void)
  */
 void cml_ir_fuse_set_allow_grad(int on);
+bool cml_ir_targets_cpu(void);
 int cml_ir_is_view_op(int type);
 
 /**

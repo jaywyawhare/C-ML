@@ -2042,6 +2042,67 @@ static CMLDecomposeFn lower_pm_match(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
+ * Append the per-channel or per-group mean of a view as a [K] tensor.
+ * @param c (Chain*)
+ * @param v (Tensor*) - [N, C, S] pooled over the batch, or [K, L]
+ * @return (Tensor*)
+ */
+static Tensor* chain_stat_mean(Chain* c, Tensor* v) {
+    int last  = v ? v->ndim - 1 : 0;
+    Tensor* m = chain_reduce_axis(c, UOP_MEAN, v, last);
+    return last == 2 ? chain_reduce_axis(c, UOP_MEAN, m, 0) : m;
+}
+
+/**
+ * Rewrite the forward part of a CHANNEL_NORM node with primitive ops.
+ * @param ir (CMLGraph_t)
+ * @param node (struct IRNode*)
+ * @return (int)
+ */
+static int expand_channel_norm(CMLGraph_t ir, struct IRNode* node) {
+    const ChannelNormUOpParams* p = node->params;
+    if (p->part == CHANNEL_NORM_SUMS || p->part == CHANNEL_NORM_DX)
+        return 0;
+    Tensor* x    = node->inputs[0];
+    int channels = x->shape[1], groups = p->groups;
+    int slots   = groups ? x->shape[0] * groups : channels;
+    int run     = (int)(x->numel / (size_t)(groups ? slots : x->shape[0] * channels));
+    int wide[3] = {groups ? slots : x->shape[0], groups ? run : channels, run};
+    int stat[3] = {groups ? slots : 1, groups ? 1 : channels, 1};
+    int ndim    = groups ? 2 : 3;
+    Chain c     = {.ir = ir, .shape = wide, .ndim = ndim};
+    Tensor* v   = chain_to_shape(&c, UOP_RESHAPE, x, wide, ndim);
+    if (p->part != CHANNEL_NORM_APPLY) {
+        node->requires_grad = node->output->requires_grad = x->requires_grad;
+        if (p->part == CHANNEL_NORM_VAR) {
+            Tensor* d = chain_binary(&c, UOP_SUB, v,
+                                     chain_to_shape(&c, UOP_RESHAPE, node->inputs[1], stat, ndim));
+            v         = chain_binary(&c, UOP_MUL, d, d);
+        }
+        chain_stat_mean(&c, v);
+        return chain_commit(&c, node);
+    }
+    Tensor* mean = chain_to_shape(&c, UOP_RESHAPE, node->inputs[1], stat, ndim);
+    Tensor* var  = chain_to_shape(&c, UOP_RESHAPE, node->inputs[2], stat, ndim);
+    Tensor* eps  = chain_push(&c, insert_fill_node(ir, (int[]){1}, 1, p->eps, DTYPE_FLOAT32));
+    Tensor* std  = chain_emit(&c, UOP_ADD, (Tensor*[]){var, eps}, 2, NULL, stat, ndim);
+    std          = chain_emit(&c, UOP_SQRT, &std, 1, NULL, stat, ndim);
+    Tensor* y    = chain_binary(&c, UOP_DIV, chain_binary(&c, UOP_SUB, v, mean), std);
+    y            = chain_to_shape(&c, UOP_RESHAPE, y, x->shape, x->ndim);
+    if (node->num_inputs > 3) {
+        int affine[CML_MAX_NDIM] = {1, channels};
+        for (int i = 2; i < x->ndim; i++)
+            affine[i] = 1;
+        c.shape       = x->shape;
+        c.ndim        = x->ndim;
+        Tensor* gamma = chain_to_shape(&c, UOP_RESHAPE, node->inputs[3], affine, x->ndim);
+        Tensor* beta  = chain_to_shape(&c, UOP_RESHAPE, node->inputs[4], affine, x->ndim);
+        chain_binary(&c, UOP_ADD, chain_binary(&c, UOP_MUL, gamma, y), beta);
+    }
+    return chain_commit(&c, node);
+}
+
+/**
  * Run one lowering on a node, dropping what it built when it fails.
  * @param ir (CMLGraph_t)
  * @param node (struct IRNode*)
@@ -2074,6 +2135,20 @@ static bool lower_node(CMLGraph_t ir, struct IRNode* node, struct IRNode** prev,
     g_lowering_prev   = NULL;
     g_last_chain_tail = NULL;
     return !failed && g_decompose_counter != counter_before;
+}
+
+/**
+ * Rewrite CPU-only normalization nodes with primitive ops, for code that writes graphs out.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+void cml_ir_expand_channel_norms(CMLGraph_t ir) {
+    struct IRNode *prev = NULL, *next;
+    for (struct IRNode* node = ir->head; node; node = next) {
+        next = node->next;
+        lower_node(ir, node, &prev, node->type == UOP_CHANNEL_NORM ? expand_channel_norm : NULL);
+    }
+    retired_flush(ir);
 }
 
 /**

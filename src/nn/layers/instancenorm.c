@@ -28,13 +28,7 @@ static Tensor* instancenorm2d_forward(Module* module, Tensor* input) {
         return NULL;
     }
 
-    Tensor* normalized = nn_norm_rowwise(input, input->shape[0] * channels,
-                                         input->shape[2] * input->shape[3], in->eps);
-    Tensor* output     = uop_reshape_to(normalized, input->shape, 4);
-    if (!output)
-        return NULL;
-
-    return nn_norm_affine(output, in->weight, in->bias, input->shape, 4, 1);
+    return nn_norm_groups(input, in->weight, in->bias, 1, in->eps);
 }
 
 /**

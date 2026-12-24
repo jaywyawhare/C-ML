@@ -1669,6 +1669,7 @@ static int aot_compile_graph(CMLGraph_t ir, const char* output_path,
         return -1;
     }
 
+    cml_ir_expand_channel_norms(ir);
     AOTCompileOptions opts = options ? *options : cml_aot_default_options();
 
     const char* func_name = opts.function_name ? opts.function_name : "cml_model_forward";

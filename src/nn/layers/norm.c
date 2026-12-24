@@ -4,11 +4,13 @@
 #include "nn.h"
 #include "tensor/tensor.h"
 #include "ops/uops.h"
+#include "ops/ir/execution.h"
+#include "autograd/autograd.h"
 #include "core/logging.h"
 #include <string.h>
 #include "alloc/cml_allocator.h"
 
-#define NORM_MAX_NDIM 5
+#define NORM_MAX_NDIM CML_MAX_NDIM
 
 /**
  * Write shape to out with every dim set to 1 except channel_dim.
@@ -47,6 +49,35 @@ Tensor* nn_norm_affine(Tensor* x, const Parameter* weight, const Parameter* bias
 }
 
 /**
+ * Normalize the channels of [N, C, ...] x with the single-pass op built for training on the CPU.
+ * @param x (Tensor*)
+ * @param weight (const Parameter*)
+ * @param bias (const Parameter*)
+ * @param groups (int) - channel groups per sample, or 0 for channels pooled over the batch
+ * @param eps (float)
+ * @param stats (Tensor**) - receives the mean and variance per statistic group; may be NULL
+ * @return (Tensor*) - NULL when the op does not apply and the primitive ops must be used
+ */
+static Tensor* norm_channels(Tensor* x, const Parameter* weight, const Parameter* bias, int groups,
+                             float eps, Tensor** stats) {
+    if (!autograd_is_grad_enabled() || x->dtype != DTYPE_FLOAT32 || x->numel == 0 ||
+        !weight != !bias || !cml_ir_targets_cpu())
+        return NULL;
+    Tensor* in[5] = {x, NULL, NULL, weight ? weight->tensor : NULL, bias ? bias->tensor : NULL};
+    if (!x->requires_grad && !(weight && (in[3]->requires_grad || in[4]->requires_grad)))
+        return NULL;
+    if (weight && (in[3]->dtype != DTYPE_FLOAT32 || in[4]->dtype != DTYPE_FLOAT32))
+        return NULL;
+    autograd_set_grad_mode(false);
+    in[1] = uop_channel_norm(CHANNEL_NORM_MEAN, in, 1, groups, eps);
+    in[2] = in[1] ? uop_channel_norm(CHANNEL_NORM_VAR, in, 2, groups, eps) : NULL;
+    autograd_set_grad_mode(true);
+    if (stats)
+        memcpy(stats, in + 1, 2 * sizeof(Tensor*));
+    return in[2] ? uop_channel_norm(CHANNEL_NORM_APPLY, in, weight ? 5 : 3, groups, eps) : NULL;
+}
+
+/**
  * Normalize x, viewed as [rows, cols], to zero mean and unit variance per row; NULL on failure.
  * @param x (Tensor*)
  * @param rows (int)
@@ -58,12 +89,17 @@ Tensor* nn_norm_rowwise(Tensor* x, int rows, int cols, float eps) {
     if (!x)
         return NULL;
 
-    int flat[] = {rows, cols};
-    int stat[] = {rows, 1};
+    int runs[]    = {rows, 1, cols};
+    int flat[]    = {rows, cols};
+    int stat[]    = {rows, 1};
+    Tensor* x3    = uop_reshape_to(x, runs, 3);
+    Tensor* fused = x3 ? norm_channels(x3, NULL, NULL, 1, eps, NULL) : NULL;
+    if (fused)
+        return fused;
 
     Tensor* x2   = uop_reshape_to(x, flat, 2);
     Tensor* mean = uop_reshape_to(uop_mean_dim(x2, 1, false), stat, 2);
-    Tensor* diff = uop_sub(x2, uop_expand_to(mean, flat, 2));
+    Tensor* diff = uop_sub(x2, mean);
     Tensor* var  = uop_reshape_to(uop_mean_dim(uop_mul(diff, diff), 1, false), stat, 2);
 
     TensorConfig config = {
@@ -75,7 +111,30 @@ Tensor* nn_norm_rowwise(Tensor* x, int rows, int cols, float eps) {
     Tensor* std = uop_sqrt(uop_add(var, eps_tensor));
     tensor_free(eps_tensor);
 
-    return uop_div(diff, uop_expand_to(std, flat, 2));
+    return uop_div(diff, std);
+}
+
+/**
+ * Normalize [N, C, ...] x over runs of per_group channels, then apply weight and bias if given.
+ * @param x (Tensor*)
+ * @param weight (const Parameter*)
+ * @param bias (const Parameter*)
+ * @param per_group (int) - divides C
+ * @param eps (float)
+ * @return (Tensor*) - NULL on failure
+ */
+Tensor* nn_norm_groups(Tensor* x, const Parameter* weight, const Parameter* bias, int per_group,
+                       float eps) {
+    int groups    = x->shape[1] / per_group;
+    Tensor* fused = norm_channels(x, weight, bias, groups, eps, NULL);
+    if (fused)
+        return fused;
+
+    int cols = per_group;
+    for (int i = 2; i < x->ndim; i++)
+        cols *= x->shape[i];
+    Tensor* y = nn_norm_rowwise(x, x->shape[0] * groups, cols, eps);
+    return nn_norm_affine(uop_reshape_to(y, x->shape, x->ndim), weight, bias, x->shape, x->ndim, 1);
 }
 
 /**
@@ -173,6 +232,15 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
     Tensor* std_broadcast = NULL;
 
     if (use_batch_stats) {
+        bool track = training && bn->track_running_stats && bn->running_mean && bn->running_var;
+        Tensor* stats[2];
+        Tensor* output = norm_channels(input, bn->weight, bn->bias, 0, bn->eps, stats);
+        if (output) {
+            if (track)
+                batchnorm_defer_stats(bn, stats[0], stats[1], (size_t)batch * (size_t)spatial);
+            return output;
+        }
+
         int grouped[]     = {batch, channels, spatial};
         Tensor* x3        = uop_reshape_to(input, grouped, 3);
         Tensor* mean      = uop_mean_dim(uop_mean_dim(x3, 2, true), 0, true);
@@ -180,7 +248,7 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
         Tensor* var = uop_mean_dim(uop_mean_dim(uop_mul(centered3, centered3), 2, true), 0, true);
         if (!mean || !var)
             return NULL;
-        if (training && bn->track_running_stats && bn->running_mean && bn->running_var)
+        if (track)
             batchnorm_defer_stats(bn, mean, var, (size_t)batch * (size_t)spatial);
 
         int one_shape[]    = {1};

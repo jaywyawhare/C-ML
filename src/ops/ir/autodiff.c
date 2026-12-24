@@ -35,6 +35,7 @@ typedef struct GradMap {
     bool oom;
     long accums;
     bool failed;
+    bool differentiable;
     struct GradMap* live;
 } GradMap;
 
@@ -1571,6 +1572,13 @@ static void vjp_where(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
 /** d(max_reduce): gradient split evenly between tied maxima. */
 static void vjp_max_reduce(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
     (void)b;
+    Tensor* packed = !m->differentiable && a->dtype == DTYPE_FLOAT32 && cml_ir_targets_cpu()
+                         ? uop_max_reduce_bwd(g, a, nd->output, (ReduceParams*)nd->params)
+                         : NULL;
+    if (packed) {
+        gm_accum(m, a, packed);
+        return;
+    }
     Tensor* ge = ad_reduced_to_input(nd, g, a);
     Tensor* oe = ad_reduced_to_input(nd, nd->output, a);
     if (!ge || !oe)
@@ -1732,6 +1740,81 @@ static CMLVjpFn grad_pm_match(CMLGraph_t ir, struct IRNode* nd) {
     if (cml_pattern_match(ir, g_grad_rules[ri].pattern, nd, &mr))
         return g_grad_rules[ri].fn;
     return NULL;
+}
+
+/**
+ * Row `row` of a stacked [2, C] tensor, reshaped like `like`.
+ * @param pair (Tensor*)
+ * @param row (int)
+ * @param like (const Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* ad_pair_row(Tensor* pair, int row, const Tensor* like) {
+    if (!pair)
+        return NULL;
+    int from[2] = {row, 0}, to[2] = {row + 1, pair->shape[1]};
+    return ad_reshape(uop_shrink(pair, from, to, 2), like->shape, like->ndim);
+}
+
+/**
+ * Channel normalization gradients from ops that can be differentiated again.
+ * @param m (GradMap*)
+ * @param nd (struct IRNode*)
+ * @param g (Tensor*)
+ * @return (void)
+ */
+static void channel_norm_vjp_differentiable(GradMap* m, struct IRNode* nd, Tensor* g) {
+    const ChannelNormUOpParams* p = nd->params;
+    Tensor* x                     = nd->inputs[0];
+    Tensor* weight                = nd->num_inputs > 3 ? nd->inputs[3] : NULL;
+    int N = x->shape[0], C = x->shape[1], S = (int)(x->numel / ((size_t)N * (size_t)C));
+    int runs[3] = {N, C, S}, channel[3] = {1, C, 1}, axes[2] = {0, 2};
+    int grouped[3]  = {1, N * p->groups, p->groups ? C / p->groups * S : 0};
+    int* view       = p->groups ? grouped : runs;
+    ReduceParams rk = {axes, 2, true};
+    Tensor* xv      = ad_reshape(x, view, 3);
+    Tensor* xc      = uop_sub(xv, uop_mean(xv, &rk));
+    Tensor* var     = uop_mean(uop_mul(xc, xc), &rk);
+    Tensor* inv     = uop_rsqrt(uop_add(var, ad_k(var, p->eps)));
+    Tensor* xhat    = uop_mul(xc, inv);
+    Tensor* gr      = ad_reshape(g, runs, 3);
+    Tensor* gw      = weight ? uop_mul(gr, ad_reshape(weight, channel, 3)) : gr;
+    Tensor* gv      = ad_reshape(gw, view, 3);
+    Tensor* along   = uop_mul(xhat, uop_mean(uop_mul(gv, xhat), &rk));
+    Tensor* dx      = uop_mul(inv, uop_sub(uop_sub(gv, uop_mean(gv, &rk)), along));
+    gm_accum(m, x, ad_reshape(dx, x->shape, x->ndim));
+    if (weight) {
+        Tensor* dw = ad_sum(uop_mul(gr, ad_reshape(xhat, runs, 3)), axes, 2, false);
+        gm_accum(m, weight, ad_reshape(dw, weight->shape, weight->ndim));
+        gm_accum(m, nd->inputs[4], ad_sum(gr, axes, 2, false));
+    }
+}
+
+/**
+ * Accumulate the gradients of a channel normalization's input, weight and bias.
+ * @param m (GradMap*)
+ * @param nd (struct IRNode*)
+ * @param g (Tensor*)
+ * @return (void)
+ */
+static void channel_norm_vjp(GradMap* m, struct IRNode* nd, Tensor* g) {
+    const ChannelNormUOpParams* p = nd->params;
+    if (p->part != CHANNEL_NORM_APPLY)
+        return;
+    if (m->differentiable) {
+        channel_norm_vjp_differentiable(m, nd, g);
+        return;
+    }
+    Tensor* x      = nd->inputs[0];
+    Tensor* weight = nd->num_inputs > 3 ? nd->inputs[3] : NULL;
+    Tensor* in[6]  = {g, x, nd->inputs[1], nd->inputs[2], NULL, weight};
+    in[4]          = uop_channel_norm(CHANNEL_NORM_SUMS, in, 4, p->groups, p->eps);
+    gm_accum(m, x, uop_channel_norm(CHANNEL_NORM_DX, in, weight ? 6 : 5, p->groups, p->eps));
+    if (weight) {
+        Tensor* totals = ad_sum(in[4], (int[]){1}, 1, false);
+        gm_accum(m, nd->inputs[4], ad_pair_row(totals, 0, nd->inputs[4]));
+        gm_accum(m, weight, ad_pair_row(totals, 1, weight));
+    }
 }
 
 /**
@@ -2015,6 +2098,9 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         }
         break;
     }
+    case UOP_CHANNEL_NORM:
+        channel_norm_vjp(m, nd, g);
+        break;
     case UOP_RMSNORM: {
         Tensor* x      = a;
         Tensor* weight = (nd->num_inputs >= 2) ? nd->inputs[1] : NULL;
@@ -2227,7 +2313,7 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
             nodes[i++] = p;
     }
 
-    GradMap map  = {0};
+    GradMap map  = {.differentiable = differentiable_grads};
     GradMap live = {0};
     grad_pm_build();
 
