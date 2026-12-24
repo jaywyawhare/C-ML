@@ -3,12 +3,6 @@
 Run with:  cd python && python3 -m pytest tests/test_distributed_py.py -q
 """
 
-import os
-import sys
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-os.environ.setdefault("CML_LOG_LEVEL", "ERROR")
-
 import numpy as np
 import pytest
 

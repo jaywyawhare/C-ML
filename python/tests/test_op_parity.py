@@ -5,12 +5,6 @@ then compare the forward output and the input gradient (via sum().backward()).
 
 Run:  cd python && PYTHONPATH=. python -m pytest tests/test_op_parity.py -q
 """
-import os
-import sys
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-os.environ.setdefault("CML_LOG_LEVEL", "ERROR")
-
 import numpy as np
 import pytest
 
