@@ -87,6 +87,19 @@ static void host_matmul(const double* A, const double* B, double* C, int m, int 
 }
 
 /**
+ * Subtract f * x from y.
+ * @param y (double*)
+ * @param x (const double*)
+ * @param f (double)
+ * @param n (int)
+ * @return (void)
+ */
+static void sub_scaled(double* restrict y, const double* restrict x, double f, int n) {
+    for (int i = 0; i < n; i++)
+        y[i] -= f * x[i];
+}
+
+/**
  * Factor a in place into L and U with partial pivoting; returns -1 if it is singular.
  * @param a (double*)
  * @param n (int)
@@ -119,8 +132,7 @@ static int lu_decompose(double* a, int n, int* piv, double* sign) {
         for (int r = col + 1; r < n; r++) {
             double f               = a[(size_t)r * n + col] / a[(size_t)col * n + col];
             a[(size_t)r * n + col] = f;
-            for (int c = col + 1; c < n; c++)
-                a[(size_t)r * n + c] -= f * a[(size_t)col * n + c];
+            sub_scaled(a + (size_t)r * n + col + 1, a + (size_t)col * n + col + 1, f, n - col - 1);
         }
     }
     return 0;
@@ -136,21 +148,20 @@ static int lu_decompose(double* a, int n, int* piv, double* sign) {
  * @return (bool)
  */
 static bool lu_solve(const double* lu, int n, const int* piv, double* b, int k) {
-    double* x = cml_malloc((size_t)n * sizeof(double));
-    for (int c = 0; x && c < k; c++) {
-        for (int i = 0; i < n; i++) {
-            x[i] = b[(size_t)piv[i] * k + c];
-            for (int j = 0; j < i; j++)
-                x[i] -= lu[(size_t)i * n + j] * x[j];
-        }
-        for (int i = n - 1; i >= 0; i--) {
-            for (int j = i + 1; j < n; j++)
-                x[i] -= lu[(size_t)i * n + j] * x[j];
-            x[i] /= lu[(size_t)i * n + i];
-        }
-        for (int i = 0; i < n; i++)
-            b[(size_t)i * k + c] = x[i];
+    double* x = cml_malloc(((size_t)n * k + 1) * sizeof(double));
+    for (int i = 0; x && i < n; i++) {
+        memcpy(x + (size_t)i * k, b + (size_t)piv[i] * k, (size_t)k * sizeof(double));
+        for (int j = 0; j < i; j++)
+            sub_scaled(x + (size_t)i * k, x + (size_t)j * k, lu[(size_t)i * n + j], k);
     }
+    for (int i = n - 1; x && i >= 0; i--) {
+        for (int j = i + 1; j < n; j++)
+            sub_scaled(x + (size_t)i * k, x + (size_t)j * k, lu[(size_t)i * n + j], k);
+        for (int c = 0; c < k; c++)
+            x[(size_t)i * k + c] /= lu[(size_t)i * n + i];
+    }
+    if (x)
+        memcpy(b, x, (size_t)n * k * sizeof(double));
     cml_free(x);
     return x != NULL;
 }
@@ -451,6 +462,28 @@ float tensor_trace(Tensor* a) {
 }
 
 /**
+ * Apply the reflection I - 2 v v^T / vv from the left to a row-major [rows, cols] block.
+ * @param a (double*) first row of the block
+ * @param rows (int)
+ * @param cols (int)
+ * @param stride (int)
+ * @param v (const double*)
+ * @param vv (double)
+ * @param dot (double*) scratch of cols entries
+ * @return (void)
+ */
+static void reflect_rows(double* a, int rows, int cols, int stride, const double* v, double vv,
+                         double* dot) {
+    memset(dot, 0, (size_t)cols * sizeof(double));
+    for (int i = 0; i < rows; i++)
+        sub_scaled(dot, a + (size_t)i * stride, -v[i], cols);
+    for (int c = 0; c < cols; c++)
+        dot[c] = 2.0 * dot[c] / vv;
+    for (int i = 0; i < rows; i++)
+        sub_scaled(a + (size_t)i * stride, dot, v[i], cols);
+}
+
+/**
  * Reduced Householder QR of an [m, n] host matrix into Q [m, k] and R [k, n], k = min(m, n).
  * @param a (const double*)
  * @param m (int)
@@ -462,9 +495,10 @@ float tensor_trace(Tensor* a) {
 static bool host_qr(const double* a, int m, int n, double** Q, double** R) {
     int k     = m < n ? m : n;
     double* r = cml_malloc((size_t)m * n * sizeof(double));
-    double* q = identity(m);
-    double* v = cml_malloc((size_t)m * sizeof(double));
-    bool ok   = r && q && v;
+    double* q = cml_malloc((size_t)m * k * sizeof(double) + 1);
+    double* h = identity(m);
+    double* v = cml_malloc(((size_t)m + (m > n ? m : n)) * sizeof(double));
+    bool ok   = r && q && h && v;
     if (ok)
         memcpy(r, a, (size_t)m * n * sizeof(double));
     for (int j = 0; ok && j < k; j++) {
@@ -478,27 +512,16 @@ static bool host_qr(const double* a, int m, int n, double** Q, double** R) {
             vv += v[i] * v[i];
         if (!(vv > 0.0))
             continue;
-        for (int c = j; c < n; c++) {
-            double dot = 0.0;
-            for (int i = j; i < m; i++)
-                dot += v[i] * r[(size_t)i * n + c];
-            for (int i = j; i < m; i++)
-                r[(size_t)i * n + c] -= 2.0 * dot / vv * v[i];
-        }
+        reflect_rows(r + (size_t)j * n + j, m - j, n - j, n, v + j, vv, v + m);
         for (int i = j + 1; i < m; i++)
             r[(size_t)i * n + j] = 0.0;
-        for (int row = 0; row < m; row++) {
-            double dot = 0.0;
-            for (int i = j; i < m; i++)
-                dot += q[(size_t)row * m + i] * v[i];
-            for (int i = j; i < m; i++)
-                q[(size_t)row * m + i] -= 2.0 * dot / vv * v[i];
-        }
+        reflect_rows(h + (size_t)j * m, m - j, m, m, v + j, vv, v + m);
     }
     cml_free(v);
     for (int i = 0; ok && i < m; i++)
         for (int j = 0; j < k; j++)
-            q[(size_t)i * k + j] = q[(size_t)i * m + j];
+            q[(size_t)i * k + j] = h[(size_t)j * m + i];
+    cml_free(h);
     if (!ok) {
         cml_free(r);
         cml_free(q);
@@ -568,37 +591,33 @@ QRResult tensor_qr(Tensor* a) {
 }
 
 /**
- * Rotate columns p and q of a row-major matrix by (c, s).
- * @param a (double*)
- * @param rows (int)
- * @param cols (int)
- * @param p (int)
- * @param q (int)
+ * Rotate two vectors in place: x, y = c x - s y, s x + c y.
+ * @param x (double*)
+ * @param y (double*)
+ * @param n (int)
  * @param c (double)
  * @param s (double)
  * @return (void)
  */
-static void rotate_columns(double* a, int rows, int cols, int p, int q, double c, double s) {
-    for (int i = 0; i < rows; i++) {
-        double x = a[(size_t)i * cols + p], y = a[(size_t)i * cols + q];
-        a[(size_t)i * cols + p] = c * x - s * y;
-        a[(size_t)i * cols + q] = s * x + c * y;
+static void rotate_pair(double* restrict x, double* restrict y, int n, double c, double s) {
+    for (int i = 0; i < n; i++) {
+        double u = x[i], v = y[i];
+        x[i] = c * u - s * v;
+        y[i] = s * u + c * v;
     }
 }
 
 /**
- * Return the sign that makes column j's largest-magnitude entry positive.
+ * Return the sign that makes a vector's largest-magnitude entry positive.
  * @param a (const double*)
- * @param rows (int)
- * @param cols (int)
- * @param j (int)
+ * @param n (int)
  * @return (double)
  */
-static double column_sign(const double* a, int rows, int cols, int j) {
+static double leading_sign(const double* a, int n) {
     double top = 0.0;
-    for (int i = 0; i < rows; i++)
-        if (fabs(a[(size_t)i * cols + j]) > fabs(top) * (1.0 + 1e-6))
-            top = a[(size_t)i * cols + j];
+    for (int i = 0; i < n; i++)
+        if (fabs(a[i]) > fabs(top) * (1.0 + 1e-6))
+            top = a[i];
     return top < 0.0 ? -1.0 : 1.0;
 }
 
@@ -627,15 +646,17 @@ static bool host_svd(const double* a, int m, int n, double* U, double* S, double
     double* len = cml_calloc((size_t)n, sizeof(double));
     int* order  = cml_malloc((size_t)n * sizeof(int));
     bool ok = W && R && len && order, moved = true;
-    if (ok)
-        memcpy(W, a, (size_t)m * n * sizeof(double));
+    for (int j = 0; ok && j < n; j++)
+        for (int i = 0; i < m; i++)
+            W[(size_t)j * m + i] = a[(size_t)i * n + j];
     for (int sweep = 0; ok && moved && sweep < 100; sweep++) {
         moved = false;
         for (int p = 0; p < n - 1; p++)
             for (int q = p + 1; q < n; q++) {
+                double *wp = W + (size_t)p * m, *wq = W + (size_t)q * m;
                 double pp = 0.0, qq = 0.0, pq = 0.0;
                 for (int i = 0; i < m; i++) {
-                    double x = W[(size_t)i * n + p], y = W[(size_t)i * n + q];
+                    double x = wp[i], y = wq[i];
                     pp += x * x;
                     qq += y * y;
                     pq += x * y;
@@ -645,14 +666,14 @@ static bool host_svd(const double* a, int m, int n, double* U, double* S, double
                 double tau = (qq - pp) / (2.0 * pq);
                 double t   = (tau >= 0.0 ? 1.0 : -1.0) / (fabs(tau) + sqrt(1.0 + tau * tau));
                 double c   = 1.0 / sqrt(1.0 + t * t);
-                rotate_columns(W, m, n, p, q, c, t * c);
-                rotate_columns(R, n, n, p, q, c, t * c);
+                rotate_pair(wp, wq, m, c, t * c);
+                rotate_pair(R + (size_t)p * n, R + (size_t)q * n, n, c, t * c);
                 moved = true;
             }
     }
     for (int j = 0; ok && j < n; j++) {
         for (int i = 0; i < m; i++)
-            len[j] += W[(size_t)i * n + j] * W[(size_t)i * n + j];
+            len[j] += W[(size_t)j * m + i] * W[(size_t)j * m + i];
         len[j]   = sqrt(len[j]);
         int slot = j;
         for (; slot > 0 && len[order[slot - 1]] < len[j]; slot--)
@@ -661,12 +682,12 @@ static bool host_svd(const double* a, int m, int n, double* U, double* S, double
     }
     for (int j = 0; ok && j < k; j++) {
         int src     = order[j];
-        double sign = column_sign(R, n, n, src);
+        double sign = leading_sign(R + (size_t)src * n, n);
         S[j]        = len[src];
         for (int i = 0; i < m; i++)
-            U[(size_t)i * k + j] = S[j] > 1e-300 ? sign * W[(size_t)i * n + src] / S[j] : 0.0;
+            U[(size_t)i * k + j] = S[j] > 1e-300 ? sign * W[(size_t)src * m + i] / S[j] : 0.0;
         for (int i = 0; i < n; i++)
-            V[(size_t)i * k + j] = sign * R[(size_t)i * n + src];
+            V[(size_t)i * k + j] = sign * R[(size_t)src * n + i];
     }
     cml_free(W);
     cml_free(R);
@@ -864,6 +885,106 @@ Tensor* tensor_pinv(Tensor* a) {
     return out;
 }
 
+typedef struct {
+    int q;
+    double c, s;
+} Rotation;
+
+/**
+ * Apply column rotations [from, to) to consecutive rows, all rows of one rotation at a time.
+ * @param a (double*) first row
+ * @param n (int) row length
+ * @param rows (int) at most 4
+ * @param p (int) column shared by every rotation
+ * @param rot (const Rotation*)
+ * @param from (int)
+ * @param to (int)
+ * @return (void)
+ */
+static inline void rotate_rows(double* restrict a, int n, int rows, int p,
+                               const Rotation* restrict rot, int from, int to) {
+    double x[4];
+    for (int r = 0; r < rows; r++)
+        x[r] = a[(size_t)r * n + p];
+    for (int t = from; t < to; t++) {
+        double* col = a + rot[t].q;
+        double c = rot[t].c, s = rot[t].s;
+        for (int r = 0; r < rows; r++) {
+            double u = x[r], v = col[(size_t)r * n];
+            x[r]               = c * u - s * v;
+            col[(size_t)r * n] = s * u + c * v;
+        }
+    }
+    for (int r = 0; r < rows; r++)
+        a[(size_t)r * n + p] = x[r];
+}
+
+/**
+ * Apply column rotations [from, to) to rows [lo, hi), four rows at a time.
+ * @param a (double*) row-major [n, n]
+ * @param n (int)
+ * @param lo (int)
+ * @param hi (int)
+ * @param p (int)
+ * @param rot (const Rotation*)
+ * @param from (int)
+ * @param to (int)
+ * @return (void)
+ */
+static void rotate_block(double* a, int n, int lo, int hi, int p, const Rotation* rot, int from,
+                         int to) {
+    for (; lo + 4 <= hi && from < to; lo += 4)
+        rotate_rows(a + (size_t)lo * n, n, 4, p, rot, from, to);
+    for (; lo < hi && from < to; lo++)
+        rotate_rows(a + (size_t)lo * n, n, 1, p, rot, from, to);
+}
+
+/**
+ * One cyclic Jacobi sweep over a symmetric A, accumulating eigenvectors as rows of R.
+ * @param A (double*) [n, n]
+ * @param R (double*) [n, n]
+ * @param n (int)
+ * @param rot (Rotation*) scratch of n entries
+ * @param done (int*) scratch of n entries, the rotations each row has had
+ * @return (bool) whether anything was rotated
+ */
+static bool jacobi_sweep(double* A, double* R, int n, Rotation* rot, int* done) {
+    bool moved = false;
+    for (int p = 0; p < n; p++) {
+        double* ap = A + (size_t)p * n;
+        int count  = 0;
+        for (int lo = p + 1; lo < n; lo += 4) {
+            int hi = lo + 4 < n ? lo + 4 : n, before = count;
+            rotate_block(A, n, lo, hi, p, rot, 0, before);
+            for (int q = lo; q < hi; q++) {
+                double* aq = A + (size_t)q * n;
+                double pq = ap[q], pp = ap[p], qq = aq[q];
+                done[q] = before;
+                if (!(fabs(pq) > 1e-16 * (fabs(pp) + fabs(qq))) || fabs(pq) < 1e-300)
+                    continue;
+                double tau = (qq - pp) / (2.0 * pq);
+                double t   = (tau >= 0.0 ? 1.0 : -1.0) / (fabs(tau) + sqrt(1.0 + tau * tau));
+                double c = 1.0 / sqrt(1.0 + t * t), s = t * c;
+                rot[count++] = (Rotation){q, c, s};
+                rotate_rows(ap, n, 1, p, rot, count - 1, count);
+                rotate_rows(aq, n, 1, p, rot, before, count);
+                done[q] = count;
+                rotate_pair(ap, aq, n, c, s);
+                rotate_pair(R + (size_t)p * n, R + (size_t)q * n, n, c, s);
+            }
+            for (int q = lo; q < hi; q++) {
+                rotate_block(A, n, q, q + 1, p, rot, done[q], count);
+                done[q] = count;
+            }
+        }
+        rotate_block(A, n, 0, p, p, rot, 0, count);
+        for (int lo = p + 1; lo < n; lo += 4)
+            rotate_block(A, n, lo, lo + 4 < n ? lo + 4 : n, p, rot, done[lo], count);
+        moved |= count > 0;
+    }
+    return moved;
+}
+
 /**
  * Compute ascending eigenvalues and column eigenvectors of a symmetric matrix; NULL on failure.
  * @param a (Tensor*)
@@ -875,35 +996,18 @@ EigResult tensor_eigh(Tensor* a) {
         return out;
     int n = a->shape[0], shape[] = {n, n};
     double *A = num_load(a), *R = identity(n);
-    double* w = cml_malloc((size_t)n * sizeof(double));
-    double* V = cml_malloc((size_t)n * n * sizeof(double));
-    int* idx  = cml_malloc((size_t)n * sizeof(int));
-    bool ok = A && R && w && V && idx, moved = true;
+    double* w     = cml_malloc((size_t)n * sizeof(double));
+    double* V     = cml_malloc((size_t)n * n * sizeof(double));
+    int* idx      = cml_malloc((size_t)n * sizeof(int));
+    Rotation* rot = cml_malloc((size_t)n * sizeof(Rotation));
+    bool ok = A && R && w && V && idx && rot, moved = true;
     for (int i = 0; ok && i < n; i++)
         for (int j = 0; j < i; j++)
             A[(size_t)i * n + j] = A[(size_t)j * n + i] =
                 0.5 * (A[(size_t)i * n + j] + A[(size_t)j * n + i]);
-    for (int sweep = 0; ok && moved && sweep < 100; sweep++) {
-        moved = false;
-        for (int p = 0; p < n; p++)
-            for (int q = p + 1; q < n; q++) {
-                double pq = A[(size_t)p * n + q], pp = A[(size_t)p * n + p];
-                double qq = A[(size_t)q * n + q];
-                if (!(fabs(pq) > 1e-16 * (fabs(pp) + fabs(qq))) || fabs(pq) < 1e-300)
-                    continue;
-                double tau = (qq - pp) / (2.0 * pq);
-                double t   = (tau >= 0.0 ? 1.0 : -1.0) / (fabs(tau) + sqrt(1.0 + tau * tau));
-                double c = 1.0 / sqrt(1.0 + t * t), s = t * c;
-                rotate_columns(A, n, n, p, q, c, s);
-                for (int i = 0; i < n; i++) {
-                    double x = A[(size_t)p * n + i], y = A[(size_t)q * n + i];
-                    A[(size_t)p * n + i] = c * x - s * y;
-                    A[(size_t)q * n + i] = s * x + c * y;
-                }
-                rotate_columns(R, n, n, p, q, c, s);
-                moved = true;
-            }
-    }
+    for (int sweep = 0; ok && moved && sweep < 100; sweep++)
+        moved = jacobi_sweep(A, R, n, rot, idx);
+    cml_free(rot);
     for (int j = 0; ok && j < n; j++) {
         int slot = j;
         for (; slot > 0 && A[(size_t)idx[slot - 1] * (n + 1)] > A[(size_t)j * (n + 1)]; slot--)
@@ -911,10 +1015,10 @@ EigResult tensor_eigh(Tensor* a) {
         idx[slot] = j;
     }
     for (int j = 0; ok && j < n; j++) {
-        double sign = column_sign(R, n, n, idx[j]);
+        double sign = leading_sign(R + (size_t)idx[j] * n, n);
         w[j]        = A[(size_t)idx[j] * (n + 1)];
         for (int i = 0; i < n; i++)
-            V[(size_t)i * n + j] = sign * R[(size_t)i * n + idx[j]];
+            V[(size_t)i * n + j] = sign * R[(size_t)idx[j] * n + i];
     }
     if (ok && num_wants_grad(a)) {
         for (int i = 0; i < n; i++)
@@ -960,14 +1064,13 @@ Tensor* tensor_solve_triangular(Tensor* a, Tensor* b, bool lower) {
     for (int pass = 0; ok && pass <= grad; pass++) {
         double* y = pass ? inv : x;
         int cols  = pass ? n : k;
-        for (int c = 0; c < cols; c++)
-            for (int step = 0; step < n; step++) {
-                int i    = lower ? step : n - 1 - step;
-                double s = y[(size_t)i * cols + c];
-                for (int j = lower ? 0 : i + 1; j < (lower ? i : n); j++)
-                    s -= A[(size_t)i * n + j] * y[(size_t)j * cols + c];
-                y[(size_t)i * cols + c] = s / A[(size_t)i * n + i];
-            }
+        for (int step = 0; step < n; step++) {
+            int i = lower ? step : n - 1 - step;
+            for (int j = lower ? 0 : i + 1; j < (lower ? i : n); j++)
+                sub_scaled(y + (size_t)i * cols, y + (size_t)j * cols, A[(size_t)i * n + j], cols);
+            for (int c = 0; c < cols; c++)
+                y[(size_t)i * cols + c] /= A[(size_t)i * n + i];
+        }
     }
     Tensor* out = NULL;
     if (ok) {
