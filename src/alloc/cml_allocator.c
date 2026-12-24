@@ -319,19 +319,7 @@ static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 
 static __thread ThreadCache tl_cache = {0};
 
-/**
- * Forward
- * @param cls (int)
- * @param user_size (size_t)
- * @return (void*)
- */
-static void* alloc_from_class(int cls, size_t user_size);
-static void free_to_class(int cls, void* user_ptr, size_t user_size);
-static void* alloc_large(size_t size);
-static void free_large(void* ptr);
 static void init_once(void);
-static Slab* carve_new_slab(int cls);
-static void refill_from_central(int cls);
 static void flush_local_to_central(int cls, int keep);
 
 static pthread_key_t g_tl_flush_key;
@@ -526,6 +514,22 @@ static void flush_local_to_central(int cls, int keep) {
 }
 
 /**
+ * Stamp a raw block's header, count the allocation and return the user pointer.
+ * @param raw (void*)
+ * @param size (size_t)
+ * @param class_idx (int)
+ * @return (void*)
+ */
+static void* stamp_block(void* raw, size_t size, int class_idx) {
+    AllocHeader* hdr = (AllocHeader*)raw;
+    hdr->size        = size;
+    hdr->class_idx   = (uint16_t)class_idx;
+    hdr->magic       = ALLOC_MAGIC;
+    stats_on_alloc(size);
+    return user_from_header(hdr);
+}
+
+/**
  * Allocate one block of a size class from the thread cache, central list, new slab or system.
  * @param cls (int)
  * @param user_size (size_t)
@@ -534,53 +538,22 @@ static void flush_local_to_central(int cls, int keep) {
 static void* alloc_from_class(int cls, size_t user_size) {
     ensure_init();
 
-    FreeNode* node = tl_cache.heads[cls];
-    if (node) {
-        tl_cache.heads[cls] = node->next;
-        tl_cache.counts[cls]--;
-        AllocHeader* hdr = (AllocHeader*)((char*)node - CML_HEADER_SIZE);
-        hdr->size        = user_size;
-        hdr->class_idx   = (uint16_t)cls;
-        hdr->magic       = ALLOC_MAGIC;
-
-        stats_on_alloc(user_size);
-        return user_from_header(hdr);
-    }
-
-    if (tl_cache.counts[cls] == 0) {
+    if (!tl_cache.heads[cls] && tl_cache.counts[cls] == 0)
         refill_from_central(cls);
-    }
-
-    node = tl_cache.heads[cls];
-    if (!node) {
+    if (!tl_cache.heads[cls]) {
         (void)carve_new_slab(cls);
         refill_from_central(cls);
-        node = tl_cache.heads[cls];
     }
 
+    FreeNode* node = tl_cache.heads[cls];
     if (!node) {
-        size_t bin = class_to_size(cls);
-        void* raw  = system_malloc(CML_HEADER_SIZE + bin);
-        if (!raw)
-            return NULL;
-        AllocHeader* hdr = (AllocHeader*)raw;
-        hdr->size        = user_size;
-        hdr->class_idx   = (uint16_t)cls;
-        hdr->magic       = ALLOC_MAGIC;
-        stats_on_alloc(user_size);
-        return user_from_header(hdr);
+        void* raw = system_malloc(CML_HEADER_SIZE + class_to_size(cls));
+        return raw ? stamp_block(raw, user_size, cls) : NULL;
     }
 
     tl_cache.heads[cls] = node->next;
     tl_cache.counts[cls]--;
-
-    AllocHeader* hdr = (AllocHeader*)((char*)node - CML_HEADER_SIZE);
-    hdr->size        = user_size;
-    hdr->class_idx   = (uint16_t)cls;
-    hdr->magic       = ALLOC_MAGIC;
-
-    stats_on_alloc(user_size);
-    return user_from_header(hdr);
+    return stamp_block((char*)node - CML_HEADER_SIZE, user_size, cls);
 }
 
 #define CML_LARGE_CACHE_MAX 64
@@ -660,14 +633,8 @@ static void* alloc_large(size_t size) {
         if (!raw)
             return NULL;
     }
-    AllocHeader* hdr = (AllocHeader*)raw;
-    hdr->size        = size;
-    hdr->class_idx   = 0xffff;
-    hdr->magic       = ALLOC_MAGIC;
-    hdr->slack       = (uint32_t)(capacity - total);
-
-    stats_on_alloc(size);
-    return user_from_header(hdr);
+    ((AllocHeader*)raw)->slack = (uint32_t)(capacity - total);
+    return stamp_block(raw, size, 0xffff);
 }
 
 /**
