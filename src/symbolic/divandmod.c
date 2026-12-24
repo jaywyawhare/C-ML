@@ -186,6 +186,20 @@ SymExpr* sym_floordiv(SymExpr* a, SymExpr* b) {
 }
 
 /**
+ * Whether e is a constant multiple of m, or a product with such a constant factor.
+ * @param e (const SymExpr*)
+ * @param m (int64_t)
+ * @return (bool)
+ */
+static bool is_const_multiple(const SymExpr* e, int64_t m) {
+    int64_t cv;
+    if (is_const_any(e, &cv))
+        return cv % m == 0;
+    return e->type == SYM_MUL && ((is_const_any(e->binop.right, &cv) && cv % m == 0) ||
+                                  (is_const_any(e->binop.left, &cv) && cv % m == 0));
+}
+
+/**
  * Build a simplified non-negative modulo node; NULL unless b is constant or provably positive.
  * @param a (SymExpr*)
  * @param b (SymExpr*)
@@ -208,28 +222,15 @@ SymExpr* sym_mod_pos(SymExpr* a, SymExpr* b) {
     if (is_const(a, 0))
         return sym_const(0);
 
-    if (is_const_any(b, &bv) && bv > 0 && a->type == SYM_MUL) {
-        int64_t cv;
-        if ((is_const_any(a->binop.right, &cv) && cv % bv == 0) ||
-            (is_const_any(a->binop.left, &cv) && cv % bv == 0))
-            return sym_const(0);
-    }
+    if (is_const_any(b, &bv) && bv > 0 && is_const_multiple(a, bv))
+        return sym_const(0);
 
     if (is_const_any(b, &bv) && bv > 0 && a->type == SYM_ADD) {
         SymExpr* terms[2] = {a->binop.left, a->binop.right};
         for (int t = 0; t < 2; ++t) {
             SymExpr* term = terms[t];
             SymExpr* rest = terms[1 - t];
-            int64_t cv;
-            bool divisible = false;
-            if (is_const_any(term, &cv) && cv % bv == 0)
-                divisible = true;
-            else if (term->type == SYM_MUL) {
-                if ((is_const_any(term->binop.right, &cv) && cv % bv == 0) ||
-                    (is_const_any(term->binop.left, &cv) && cv % bv == 0))
-                    divisible = true;
-            }
-            if (divisible) {
+            if (is_const_multiple(term, bv)) {
                 int64_t rmin = sym_expr_min(rest);
                 int64_t rmax = sym_expr_max(rest);
                 if (rmin >= 0 && rmax < bv) {
