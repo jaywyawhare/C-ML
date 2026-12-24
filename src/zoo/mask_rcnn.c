@@ -3,6 +3,7 @@
 #include "nn/layers.h"
 #include "nn/roi_ops.h"
 #include "ops/uops.h"
+#include "tensor/numeric_internal.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
 #include <math.h>
@@ -117,25 +118,6 @@ static void clip_box(float* box, int w, int h) {
     box[3] = fminf(fmaxf(box[3], 0.0f), (float)h);
 }
 
-typedef struct {
-    float score;
-    int index;
-} Ranked;
-
-/**
- * qsort order: decreasing score, then increasing index.
- * @param a (const void*)
- * @param b (const void*)
- * @return (int)
- */
-static int rank_desc(const void* a, const void* b) {
-    const Ranked* x = a;
-    const Ranked* y = b;
-    if (x->score != y->score)
-        return x->score > y->score ? -1 : 1;
-    return (x->index > y->index) - (x->index < y->index);
-}
-
 /**
  * Append image b's region proposals to out, after decoding, clipping and NMS; -1 on failure.
  * @param net (const MaskRCNN*)
@@ -163,9 +145,9 @@ static int rpn_proposals(const MaskRCNN* net, Tensor** obj, Tensor** del, int b,
         float sizes[16];
         for (int s = 0; s < S; s++)
             sizes[s] = 32.0f * (float)(1 << l) * exp2f((float)s / (float)S);
-        float* anchors = cml_malloc((size_t)n * 4 * sizeof(float));
-        Ranked* rank   = cml_malloc((size_t)n * sizeof(Ranked));
-        int* lv        = cml_realloc(levels, (boxes.len / 4 + (size_t)n) * sizeof(int));
+        float* anchors       = cml_malloc((size_t)n * 4 * sizeof(float));
+        CMLScoredIndex* rank = cml_malloc((size_t)n * sizeof(CMLScoredIndex));
+        int* lv              = cml_realloc(levels, (boxes.len / 4 + (size_t)n) * sizeof(int));
         if (lv)
             levels = lv;
         if (!od || !dd || !anchors || !rank || !lv ||
@@ -174,9 +156,9 @@ static int rpn_proposals(const MaskRCNN* net, Tensor** obj, Tensor** del, int b,
         } else {
             for (int i = 0; i < n; i++) {
                 int a = i % A, y = (i / A) / Wl, x = (i / A) % Wl;
-                rank[i] = (Ranked){od[(((size_t)b * A + a) * Hl + y) * Wl + x], i};
+                rank[i] = (CMLScoredIndex){od[(((size_t)b * A + a) * Hl + y) * Wl + x], i};
             }
-            qsort(rank, (size_t)n, sizeof(Ranked), rank_desc);
+            qsort(rank, (size_t)n, sizeof(CMLScoredIndex), cml_scored_index_desc);
             int k = c->rpn_pre_nms_top_n < n ? c->rpn_pre_nms_top_n : n;
             for (int t = 0; t < k && rc == 0; t++) {
                 int i = rank[t].index, a = i % A, y = (i / A) / Wl, x = (i / A) % Wl;

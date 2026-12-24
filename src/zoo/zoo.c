@@ -2,6 +2,7 @@
 #include "autograd/forward_ops.h"
 #include <math.h>
 #include "ops/uops.h"
+#include "tensor/tensor_manipulation.h"
 #include "zoo/resnet.h"
 #include "zoo/gpt2.h"
 #include "zoo/bert.h"
@@ -798,6 +799,50 @@ Module* cml_zoo_create(CMLZooModel model, const CMLZooConfig* config) {
 }
 
 /**
+ * Residual self-attention over norm1 then residual MLP over norm2; NULL on failure.
+ * @param input (Tensor*)
+ * @param norm1 (Module*)
+ * @param attn (MultiHeadAttention*)
+ * @param norm2 (Module*)
+ * @param mlp (Module*)
+ * @param causal (bool)
+ * @return (Tensor*)
+ */
+Tensor* zoo_prenorm_residual(Tensor* input, Module* norm1, MultiHeadAttention* attn, Module* norm2,
+                             Module* mlp, bool causal) {
+    Tensor* normed = module_forward(norm1, input);
+    if (!normed)
+        return NULL;
+
+    Tensor* mask = NULL;
+    if (causal) {
+        int seq = input->shape[input->ndim - 2];
+        mask    = nn_causal_mask(seq, seq);
+        if (!mask)
+            return NULL;
+    }
+
+    Tensor* attn_out = multihead_attention_forward(attn, normed, normed, normed, mask);
+    tensor_free(mask);
+    if (!attn_out)
+        return NULL;
+
+    Tensor* x = tensor_add(input, attn_out);
+    if (!x)
+        return NULL;
+
+    normed = module_forward(norm2, x);
+    if (!normed)
+        return NULL;
+
+    Tensor* mlp_out = module_forward(mlp, normed);
+    if (!mlp_out)
+        return NULL;
+
+    return tensor_add(x, mlp_out);
+}
+
+/**
  * Pre-norm transformer block forward: residual self-attention then residual GELU MLP.
  * @param module (Module*)
  * @param input (Tensor*)
@@ -807,37 +852,8 @@ static Tensor* zoo_prenorm_block_forward(Module* module, Tensor* input) {
     ZooPreNormBlock* block = (ZooPreNormBlock*)module;
     if (!block || !input)
         return NULL;
-
-    Tensor* normed = module_forward((Module*)block->norm1, input);
-    if (!normed)
-        return NULL;
-
-    Tensor* mask = NULL;
-    if (block->causal) {
-        int seq = input->shape[input->ndim - 2];
-        mask    = nn_causal_mask(seq, seq);
-        if (!mask)
-            return NULL;
-    }
-
-    Tensor* attn_out = multihead_attention_forward(block->attn, normed, normed, normed, mask);
-    tensor_free(mask);
-    if (!attn_out)
-        return NULL;
-
-    Tensor* x = tensor_add(input, attn_out);
-    if (!x)
-        return NULL;
-
-    normed = module_forward((Module*)block->norm2, x);
-    if (!normed)
-        return NULL;
-
-    Tensor* mlp_out = module_forward((Module*)block->mlp, normed);
-    if (!mlp_out)
-        return NULL;
-
-    return tensor_add(x, mlp_out);
+    return zoo_prenorm_residual(input, (Module*)block->norm1, block->attn, (Module*)block->norm2,
+                                (Module*)block->mlp, block->causal);
 }
 
 /**
@@ -985,6 +1001,43 @@ Tensor* zoo_position_ids(int start, int seq) {
         data[i] = (float)(start + i);
     ids->is_executed = true;
     return ids;
+}
+
+/**
+ * Embed an image as [batch, 1 + num_patches, dim]: class token, then patches, plus positions.
+ * @param patch_embed (Conv2d*)
+ * @param image (Tensor*)
+ * @param num_patches (int)
+ * @param dim (int)
+ * @param cls_token (const Parameter*)
+ * @param pos_embed (const Parameter*)
+ * @return (Tensor*)
+ */
+Tensor* zoo_patch_tokens(Conv2d* patch_embed, Tensor* image, int num_patches, int dim,
+                         const Parameter* cls_token, const Parameter* pos_embed) {
+    Tensor* patches = module_forward((Module*)patch_embed, image);
+    if (!patches || patches->ndim != 4)
+        return NULL;
+
+    int batch = patches->shape[0];
+    if (patches->shape[1] != dim || patches->shape[2] * patches->shape[3] != num_patches)
+        return NULL;
+
+    int flat_shape[] = {batch, dim, num_patches};
+    patches          = uop_reshape_to(patches, flat_shape, 3);
+    if (!patches)
+        return NULL;
+    patches = tensor_transpose(patches, 1, 2);
+    if (!patches)
+        return NULL;
+
+    int cls_shape[] = {batch, 1, dim};
+    Tensor* cls     = tensor_expand(cls_token->tensor, cls_shape, 3);
+    if (!cls)
+        return NULL;
+    Tensor* tensors[] = {cls, patches};
+    Tensor* x         = tensor_concat(tensors, 2, 1);
+    return x ? tensor_add(x, pos_embed->tensor) : NULL;
 }
 
 /**

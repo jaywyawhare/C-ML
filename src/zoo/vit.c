@@ -104,34 +104,8 @@ static Tensor* vit_forward(Module* module, Tensor* input) {
     if (!vit || !input)
         return NULL;
 
-    Tensor* patches = module_forward((Module*)vit->patch_embed, input);
-    if (!patches || patches->ndim != 4)
-        return NULL;
-
-    int batch   = patches->shape[0];
-    int seq_len = vit->num_patches;
-    int dim     = vit->hidden_size;
-    if (patches->shape[1] != dim || patches->shape[2] * patches->shape[3] != seq_len)
-        return NULL;
-
-    int flat_shape[] = {batch, dim, seq_len};
-    patches          = uop_reshape_to(patches, flat_shape, 3);
-    if (!patches)
-        return NULL;
-    patches = tensor_transpose(patches, 1, 2);
-    if (!patches)
-        return NULL;
-
-    int cls_shape[] = {batch, 1, dim};
-    Tensor* cls     = tensor_expand(vit->cls_token->tensor, cls_shape, 3);
-    if (!cls)
-        return NULL;
-    Tensor* tensors[] = {cls, patches};
-    Tensor* x         = tensor_concat(tensors, 2, 1);
-    if (!x)
-        return NULL;
-
-    x = tensor_add(x, vit->pos_embed->tensor);
+    Tensor* x = zoo_patch_tokens(vit->patch_embed, input, vit->num_patches, vit->hidden_size,
+                                 vit->cls_token, vit->pos_embed);
     if (!x)
         return NULL;
 

@@ -55,6 +55,25 @@ static void residual_block_free(Module* module) {
 }
 
 /**
+ * Append a bias-free Conv2d and its BatchNorm2d to a sequential.
+ * @param seq (Sequential*)
+ * @param in_ch (int)
+ * @param out_ch (int)
+ * @param kernel (int)
+ * @param stride (int)
+ * @param padding (int)
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @return (void)
+ */
+static void add_conv_bn(Sequential* seq, int in_ch, int out_ch, int kernel, int stride, int padding,
+                        DType dtype, DeviceType device) {
+    sequential_add(
+        seq, (Module*)nn_conv2d(in_ch, out_ch, kernel, stride, padding, 1, false, dtype, device));
+    sequential_add(seq, (Module*)nn_batchnorm2d(out_ch, 1e-5f, 0.1f, true, true, dtype, device));
+}
+
+/**
  * Create a residual block with an empty conv stack and a shortcut if the shape changes.
  * @param name (const char*)
  * @param in_channels (int)
@@ -88,10 +107,7 @@ static ResidualBlock* residual_block_new(const char* name, int in_channels, int 
             module_free((Module*)block);
             return NULL;
         }
-        sequential_add(block->downsample, (Module*)nn_conv2d(in_channels, out_channels, 1, stride,
-                                                             0, 1, false, dtype, device));
-        sequential_add(block->downsample, (Module*)nn_batchnorm2d(out_channels, 1e-5f, 0.1f, true,
-                                                                  true, dtype, device));
+        add_conv_bn(block->downsample, in_channels, out_channels, 1, stride, 0, dtype, device);
     }
 
     return block;
@@ -126,22 +142,11 @@ static Module* create_bottleneck(int in_channels, int mid_channels, int out_chan
     if (!block)
         return NULL;
 
-    sequential_add(block->conv,
-                   (Module*)nn_conv2d(in_channels, mid_channels, 1, 1, 0, 1, false, dtype, device));
-    sequential_add(block->conv,
-                   (Module*)nn_batchnorm2d(mid_channels, 1e-5f, 0.1f, true, true, dtype, device));
+    add_conv_bn(block->conv, in_channels, mid_channels, 1, 1, 0, dtype, device);
     sequential_add(block->conv, (Module*)nn_relu(false));
-
-    sequential_add(block->conv, (Module*)nn_conv2d(mid_channels, mid_channels, 3, stride, 1, 1,
-                                                   false, dtype, device));
-    sequential_add(block->conv,
-                   (Module*)nn_batchnorm2d(mid_channels, 1e-5f, 0.1f, true, true, dtype, device));
+    add_conv_bn(block->conv, mid_channels, mid_channels, 3, stride, 1, dtype, device);
     sequential_add(block->conv, (Module*)nn_relu(false));
-
-    sequential_add(block->conv, (Module*)nn_conv2d(mid_channels, out_channels, 1, 1, 0, 1, false,
-                                                   dtype, device));
-    sequential_add(block->conv,
-                   (Module*)nn_batchnorm2d(out_channels, 1e-5f, 0.1f, true, true, dtype, device));
+    add_conv_bn(block->conv, mid_channels, out_channels, 1, 1, 0, dtype, device);
 
     return residual_block_finish(block);
 }
@@ -162,15 +167,9 @@ static Module* create_basic_block(int in_channels, int out_channels, int stride,
     if (!block)
         return NULL;
 
-    sequential_add(block->conv, (Module*)nn_conv2d(in_channels, out_channels, 3, stride, 1, 1,
-                                                   false, dtype, device));
-    sequential_add(block->conv,
-                   (Module*)nn_batchnorm2d(out_channels, 1e-5f, 0.1f, true, true, dtype, device));
+    add_conv_bn(block->conv, in_channels, out_channels, 3, stride, 1, dtype, device);
     sequential_add(block->conv, (Module*)nn_relu(false));
-    sequential_add(block->conv, (Module*)nn_conv2d(out_channels, out_channels, 3, 1, 1, 1, false,
-                                                   dtype, device));
-    sequential_add(block->conv,
-                   (Module*)nn_batchnorm2d(out_channels, 1e-5f, 0.1f, true, true, dtype, device));
+    add_conv_bn(block->conv, out_channels, out_channels, 3, 1, 1, dtype, device);
 
     return residual_block_finish(block);
 }
@@ -243,8 +242,7 @@ static Module* resnet_create(const char* name, const int* blocks, bool bottlenec
     if (!model)
         return NULL;
 
-    sequential_add(model, (Module*)nn_conv2d(3, 64, 7, 2, 3, 1, false, dtype, device));
-    sequential_add(model, (Module*)nn_batchnorm2d(64, 1e-5f, 0.1f, true, true, dtype, device));
+    add_conv_bn(model, 3, 64, 7, 2, 3, dtype, device);
     sequential_add(model, (Module*)nn_relu(false));
     sequential_add(model, (Module*)nn_maxpool2d(3, 2, 1, 1, false));
 

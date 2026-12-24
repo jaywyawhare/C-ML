@@ -3,6 +3,7 @@
 #include "nn/layers.h"
 #include "nn/roi_ops.h"
 #include "ops/uops.h"
+#include "tensor/numeric_internal.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
 #include <stdio.h>
@@ -459,25 +460,6 @@ static void yolo_decode_levels(const float* const* lv, const int* hs, const int*
     }
 }
 
-typedef struct {
-    float score;
-    int index;
-} YoloRanked;
-
-/**
- * qsort order: decreasing score, then increasing index.
- * @param a (const void*)
- * @param b (const void*)
- * @return (int)
- */
-static int yolo_rank_desc(const void* a, const void* b) {
-    const YoloRanked* x = a;
-    const YoloRanked* y = b;
-    if (x->score != y->score)
-        return x->score > y->score ? -1 : 1;
-    return (x->index > y->index) - (x->index < y->index);
-}
-
 /**
  * Run confidence filtering and NMS on one image; returns the number of boxes kept or -1.
  * @param yb (const float*) - decoded predictions [4 + nc, A]
@@ -493,8 +475,8 @@ static int yolo_rank_desc(const void* a, const void* b) {
  */
 static int yolo_nms_image(const float* yb, int nc, int A, float conf, float iou, int max_det,
                           float* boxes, float* scores, float* labels) {
-    YoloRanked* cand = cml_malloc((size_t)A * sizeof(YoloRanked));
-    int* cls         = cml_malloc((size_t)A * sizeof(int));
+    CMLScoredIndex* cand = cml_malloc((size_t)A * sizeof(CMLScoredIndex));
+    int* cls             = cml_malloc((size_t)A * sizeof(int));
     if (!cand || !cls) {
         cml_free(cand);
         cml_free(cls);
@@ -509,10 +491,10 @@ static int yolo_nms_image(const float* yb, int nc, int A, float conf, float iou,
         float s = yb[(size_t)(4 + best) * A + a];
         if (s > conf) {
             cls[a]    = best;
-            cand[n++] = (YoloRanked){s, a};
+            cand[n++] = (CMLScoredIndex){s, a};
         }
     }
-    qsort(cand, (size_t)n, sizeof(YoloRanked), yolo_rank_desc);
+    qsort(cand, (size_t)n, sizeof(CMLScoredIndex), cml_scored_index_desc);
     if (n > YOLO_MAX_NMS)
         n = YOLO_MAX_NMS;
     float* cb = cml_malloc((size_t)(n > 0 ? n : 1) * 4 * sizeof(float));

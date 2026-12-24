@@ -191,6 +191,32 @@ ZooPreNormBlock* zoo_prenorm_block_ex(const char* name, int dim, int n_head, int
                                       DeviceType device);
 
 /**
+ * Residual self-attention over norm1 then residual MLP over norm2; NULL on failure.
+ * @param input (Tensor*)
+ * @param norm1 (Module*)
+ * @param attn (MultiHeadAttention*)
+ * @param norm2 (Module*)
+ * @param mlp (Module*)
+ * @param causal (bool)
+ * @return (Tensor*)
+ */
+Tensor* zoo_prenorm_residual(Tensor* input, Module* norm1, MultiHeadAttention* attn, Module* norm2,
+                             Module* mlp, bool causal);
+
+/**
+ * Embed an image as [batch, 1 + num_patches, dim]: class token, then patches, plus positions.
+ * @param patch_embed (Conv2d*)
+ * @param image (Tensor*)
+ * @param num_patches (int)
+ * @param dim (int)
+ * @param cls_token (const Parameter*)
+ * @param pos_embed (const Parameter*)
+ * @return (Tensor*)
+ */
+Tensor* zoo_patch_tokens(Conv2d* patch_embed, Tensor* image, int num_patches, int dim,
+                         const Parameter* cls_token, const Parameter* pos_embed);
+
+/**
  * [1, seq] float32 CPU index tensor 0..seq-1 (offset by @p start) for position embeddings.
  * @param start (int)
  * @param seq (int)

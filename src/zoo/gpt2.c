@@ -65,33 +65,8 @@ static Tensor* gpt2_block_forward(Module* module, Tensor* input) {
     if (!block || !input)
         return NULL;
 
-    Tensor* normed = module_forward((Module*)block->ln_attn, input);
-    if (!normed)
-        return NULL;
-
-    int seq      = input->shape[input->ndim - 2];
-    Tensor* mask = nn_causal_mask(seq, seq);
-    if (!mask)
-        return NULL;
-
-    Tensor* attn_out = multihead_attention_forward(block->attn, normed, normed, normed, mask);
-    tensor_free(mask);
-    if (!attn_out)
-        return NULL;
-
-    Tensor* x = tensor_add(input, attn_out);
-    if (!x)
-        return NULL;
-
-    normed = module_forward((Module*)block->ln_mlp, x);
-    if (!normed)
-        return NULL;
-
-    Tensor* mlp_out = module_forward((Module*)block->mlp, normed);
-    if (!mlp_out)
-        return NULL;
-
-    return tensor_add(x, mlp_out);
+    return zoo_prenorm_residual(input, (Module*)block->ln_attn, block->attn, (Module*)block->ln_mlp,
+                                (Module*)block->mlp, true);
 }
 
 /**

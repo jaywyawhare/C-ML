@@ -176,34 +176,8 @@ Tensor* clip_encode_image(Module* module, Tensor* image) {
     if (!clip || !image)
         return NULL;
 
-    Tensor* patches = module_forward((Module*)clip->vision_patch_embed, image);
-    if (!patches || patches->ndim != 4)
-        return NULL;
-
-    int batch   = patches->shape[0];
-    int seq_len = clip->num_vision_patches;
-    int dim     = clip->vision_dim;
-    if (patches->shape[1] != dim || patches->shape[2] * patches->shape[3] != seq_len)
-        return NULL;
-
-    int flat_shape[] = {batch, dim, seq_len};
-    patches          = uop_reshape_to(patches, flat_shape, 3);
-    if (!patches)
-        return NULL;
-    patches = tensor_transpose(patches, 1, 2);
-    if (!patches)
-        return NULL;
-
-    int cls_shape[] = {batch, 1, dim};
-    Tensor* cls     = tensor_expand(clip->vision_cls_token->tensor, cls_shape, 3);
-    if (!cls)
-        return NULL;
-    Tensor* tensors[] = {cls, patches};
-    Tensor* x         = tensor_concat(tensors, 2, 1);
-    if (!x)
-        return NULL;
-
-    x = tensor_add(x, clip->vision_pos_embed->tensor);
+    Tensor* x = zoo_patch_tokens(clip->vision_patch_embed, image, clip->num_vision_patches,
+                                 clip->vision_dim, clip->vision_cls_token, clip->vision_pos_embed);
     if (!x)
         return NULL;
 
