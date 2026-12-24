@@ -83,17 +83,6 @@ CMLLLVMBackend* cml_get_llvm_backend(void) {
     return g_llvm_backend;
 }
 
-/**
- * Whether the LLVM JIT is enabled; DISABLE_JIT=1, JIT=0 or BACKEND=interp turns it off.
- * @return (int)
- */
-static int cml_ir_use_jit(void) {
-    pthread_once(&g_llvm_backend_once, llvm_backend_once);
-    if (!g_jit_flags_enabled)
-        return 0;
-    const char* be = getenv("BACKEND");
-    return !(be && (strcasecmp(be, "interp") == 0 || strcasecmp(be, "interpreter") == 0));
-}
 #endif
 
 #ifdef CML_HAS_VULKAN
@@ -5656,15 +5645,54 @@ static void exec_program_free(CMLExecProgram* p) {
     }
 }
 
+static __thread int g_exec_depth = 0;
+static __thread const char* g_exec_backend_name;
+static __thread bool g_exec_backend_read;
+
 /**
- * LOWER: collect the graph's nodes into an ordered execution program.
- * @param ir CMLGraph_t decomposed graph
+ * Enter an executor scope on this thread (nested realizations then never retire nodes).
+ * @return (void)
+ */
+void cml_ir_exec_enter(void) {
+    if (g_exec_depth++ == 0)
+        g_exec_backend_read = false;
+}
+
+/**
+ * Value of the BACKEND variable, read once per outermost executor scope; may be NULL.
+ * @return (const char*)
+ */
+static const char* exec_backend_name(void) {
+    if (!g_exec_backend_read || g_exec_depth == 0) {
+        g_exec_backend_name = getenv("BACKEND");
+        g_exec_backend_read = true;
+    }
+    return g_exec_backend_name;
+}
+
+#ifdef CML_HAS_LLVM_BACKEND
+/**
+ * Whether the LLVM JIT is enabled; DISABLE_JIT=1, JIT=0 or BACKEND=interp turns it off.
+ * @return (int)
+ */
+static int cml_ir_use_jit(void) {
+    pthread_once(&g_llvm_backend_once, llvm_backend_once);
+    if (!g_jit_flags_enabled)
+        return 0;
+    const char* be = exec_backend_name();
+    return !(be && (strcasecmp(be, "interp") == 0 || strcasecmp(be, "interpreter") == 0));
+}
+#endif
+
+/**
+ * LOWER: collect start and the nodes after it into an ordered execution program.
+ * @param start struct IRNode* first node to run in a decomposed graph
  * @param out CMLExecProgram* program to fill
  * @return int 0 on success, -1 on allocation failure
  */
-static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
+static int cml_lower_to_program(struct IRNode* start, CMLExecProgram* out) {
     size_t n = 0;
-    for (struct IRNode* p = ir->head; p; p = p->next)
+    for (struct IRNode* p = start; p; p = p->next)
         n++;
     out->steps     = n ? (CMLExecStep*)cml_malloc(n * sizeof(CMLExecStep)) : NULL;
     out->num_steps = 0;
@@ -5673,7 +5701,7 @@ static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
 #ifdef CML_HAS_LLVM_BACKEND
     out->jit = cml_ir_use_jit() ? cml_get_llvm_backend() : NULL;
 #endif
-    for (struct IRNode* p = ir->head; p; p = p->next) {
+    for (struct IRNode* p = start; p; p = p->next) {
         CMLExecStep* step = &out->steps[out->num_steps++];
         step->node        = p;
         step->dispatch    = CML_DISPATCH_CPU;
@@ -5682,8 +5710,8 @@ static int cml_lower_to_program(CMLGraph_t ir, CMLExecProgram* out) {
         if (out->jit) {
             step->dispatch = CML_DISPATCH_JIT;
             if (p->output && !(p->is_executed && p->output->is_executed) &&
-                p->type == UOP_FUSED_ELEMENTWISE && p->output->numel < CML_CPU_PARALLEL_MIN)
-                step->kernel = cml_aot_compile_fused(p);
+                p->type == UOP_FUSED_ELEMENTWISE)
+                step->kernel = cml_aot_select_fused(p);
             if (step->kernel)
                 step->dispatch = CML_DISPATCH_FUSED;
         }
@@ -5804,6 +5832,30 @@ static void exec_record_failure(struct IRNode* node, bool quiet, int* first_erro
 }
 
 /**
+ * Give a reshape its input's buffer instead of a copy when nothing else holds that input.
+ * @param node (struct IRNode*)
+ * @return (bool) - false when the reshape still has to run
+ */
+static bool reshape_takes_input(struct IRNode* node) {
+    Tensor *out = node->output,
+           *in  = node->num_inputs == 1 && node->inputs ? node->inputs[0] : NULL;
+    if ((node->type != UOP_RESHAPE && node->type != UOP_FLATTEN && node->type != UOP_UNFLATTEN) ||
+        node->requires_grad || !in || !in->data || !in->ir_node || !in->ir_node->is_executed ||
+        in->external_refs > 0 || in->ref_count > 1 + in->lent_refs + in->graph_internal ||
+        !in->owns_data || !in->is_contiguous || in->storage_offset != 0 ||
+        in->numel != out->numel || in->dtype != out->dtype || in->device != out->device ||
+        out->storage || (out->data && out->owns_data))
+        return false;
+    tensor_storage_share(out, in);
+    if (!out->storage)
+        return false;
+    out->data      = in->data;
+    out->owns_data = false;
+    mark_executed(node);
+    return true;
+}
+
+/**
  * Run lowered steps, reporting the first failing step.
  * @param prog const CMLExecProgram*
  * @return int
@@ -5824,6 +5876,11 @@ static int cml_run_program(const CMLExecProgram* prog) {
 
         if (exec_inputs_failed(node)) {
             exec_record_failure(node, true, &first_error);
+            continue;
+        }
+
+        if (reshape_takes_input(node)) {
+            g_total_nodes_executed++;
             continue;
         }
 
@@ -5884,6 +5941,21 @@ static int cml_run_program(const CMLExecProgram* prog) {
 }
 
 /**
+ * Hash the op, dtype and size of start and the nodes after it, which fix a plan's buffers.
+ * @param start (const struct IRNode*)
+ * @return (uint64_t)
+ */
+static uint64_t plan_signature(const struct IRNode* start) {
+    uint64_t h = CML_FNV_OFFSET_BASIS;
+    for (const struct IRNode* n = start; n; n = n->next) {
+        uint64_t key[2] = {((uint64_t)n->type << 32) | (uint64_t)n->output_dtype,
+                           n->output ? n->output->numel : 0};
+        h               = cml_fnv1a_bytes(h, key, sizeof(key));
+    }
+    return h;
+}
+
+/**
  * Whether this graph signature was seen recently on this thread; records it if not.
  * @param sig uint64_t
  * @return bool
@@ -5898,14 +5970,6 @@ static bool plan_signature_seen_before(uint64_t sig) {
     next       = (next + 1) & 7;
     return false;
 }
-
-static __thread int g_exec_depth = 0;
-
-/**
- * Enter an executor scope on this thread (nested realizations then never retire nodes).
- * @return (void)
- */
-void cml_ir_exec_enter(void) { g_exec_depth++; }
 
 /**
  * Leave an executor scope entered with cml_ir_exec_enter.
@@ -5931,8 +5995,9 @@ static int cpu_execute_ir_impl(CMLGraph_t ir) {
 
     cml_ir_decompose(ir);
 
-    uint64_t sig           = cml_ir_graph_hash(ir);
-    CMLGraphCache* cache   = sig ? cml_get_graph_cache() : NULL;
+    struct IRNode* start   = cml_ir_first_pending(ir, NULL);
+    uint64_t sig           = plan_signature(start);
+    CMLGraphCache* cache   = start ? cml_get_graph_cache() : NULL;
     CMLExecutionPlan* plan = NULL;
 
     if (!cache) {
@@ -5947,7 +6012,7 @@ static int cpu_execute_ir_impl(CMLGraph_t ir) {
         }
     }
     if (plan && plan->valid) {
-        struct IRNode* node = ir->head;
+        struct IRNode* node = start;
         size_t idx          = 0;
         while (node && idx < plan->num_nodes) {
             Tensor* holder = plan->output_tensors[idx];
@@ -5975,7 +6040,7 @@ static int cpu_execute_ir_impl(CMLGraph_t ir) {
     }
 
     CMLExecProgram prog = {0};
-    if (cml_lower_to_program(ir, &prog) != 0)
+    if (cml_lower_to_program(start, &prog) != 0)
         return -1;
     int rc = cml_run_program(&prog);
     exec_program_free(&prog);
@@ -5983,7 +6048,7 @@ static int cpu_execute_ir_impl(CMLGraph_t ir) {
         return rc;
 
     if (cache && (!plan || !plan->valid) && plan_signature_seen_before(sig)) {
-        CMLExecutionPlan* new_plan = cml_create_execution_plan(ir);
+        CMLExecutionPlan* new_plan = cml_create_execution_plan(start, sig);
         if (new_plan && cml_graph_cache_insert(cache, sig, new_plan) != 0)
             cml_free_execution_plan(new_plan);
     }
@@ -6059,6 +6124,7 @@ void cml_ir_clear_executed(CMLGraph_t ir) {
     if (!ir)
         return;
     cml_ir_set_retain_executed(ir, true);
+    cml_ir_unsettle(ir);
     for (struct IRNode* p = ir->head; p; p = p->next) {
         if (p->num_inputs <= 0)
             continue;
@@ -6081,15 +6147,18 @@ static __thread char* g_viz_kernels_after  = NULL;
 void cml_ir_prepare_cpu(CMLGraph_t ir) {
     char* before = cml_viz_enabled() ? cml_ir_export_kernel_analysis(ir, false) : NULL;
     if (cml_ir_use_fusion_scheduler()) {
-        bool has_grad = false, large = false;
-        for (struct IRNode* p = ir->head; p && !has_grad; p = p->next) {
-            has_grad = p->requires_grad;
-            large |= !p->is_executed && p->output && p->output->numel >= CML_CPU_PARALLEL_MIN;
-        }
-        if (!has_grad && (large || !ir->is_decomposed))
+        bool lower = !ir->is_decomposed;
+        for (struct IRNode* p = cml_ir_first_pending(ir, NULL); p && !lower; p = p->next)
+            lower = !p->is_executed && p->output && p->output->numel >= CML_CPU_PARALLEL_MIN;
+        for (struct IRNode* p = ir->head; p && lower; p = p->next)
+            lower = !p->requires_grad;
+        if (lower)
             cml_ir_decompose(ir);
-        cml_ir_fuse_elementwise(ir);
-        cml_ir_fuse_into_consumers(ir);
+        const struct IRNode* pending = cml_ir_first_pending(ir, NULL);
+        if (pending && pending->next) {
+            cml_ir_fuse_elementwise(ir);
+            cml_ir_fuse_into_consumers(ir);
+        }
     }
     cml_ir_decompose(ir);
     if (before) {
@@ -6199,7 +6268,7 @@ static int ir_resolve_env_backend(CMLBackendType* out_backend, CMLDispatchContex
     static __thread char seen[32]            = {0};
     static __thread CMLBackendType backend   = CML_BACKEND_CPU_FALLBACK;
     static __thread CMLDispatchContext* rctx = NULL;
-    const char* env                          = getenv("BACKEND");
+    const char* env                          = exec_backend_name();
     if (!resolved || strncmp(seen, env ? env : "", sizeof(seen) - 1) != 0) {
         backend = CML_BACKEND_CPU_FALLBACK;
         rctx    = NULL;
@@ -6340,12 +6409,12 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
             target_node = target_output->ir_node;
     }
 
-    for (struct IRNode* n = ir->head; n; n = n->next)
+    struct IRNode* node = cml_ir_first_pending(ir, NULL);
+    for (struct IRNode* n = node; n; n = n == target_node ? NULL : n->next)
         n->is_used = false;
     if (dce_mark_cone(target_node) != 0)
         return -1;
 
-    struct IRNode* node = ir->head;
     int first_error     = 0;
     const int debug     = cml_flag(CML_FLAG_DEBUG);
     const int check_nan = cml_flag_enabled(CML_FLAG_CHECK_NAN);

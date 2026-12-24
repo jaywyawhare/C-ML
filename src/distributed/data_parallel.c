@@ -2,6 +2,7 @@
 #include "distributed/distributed.h"
 #include "core/logging.h"
 #include "ops/ir/execution.h"
+#include "ops/ir/internal.h"
 #include "tensor/realize.h"
 #include <stdlib.h>
 #include <string.h>
@@ -305,6 +306,7 @@ static void ddp_unbind_views(CMLDataParallel* ddp) {
             LOG_ERROR("DDP: could not un-alias gradient for param %d", i);
             g->data        = NULL;
             g->is_executed = false;
+            cml_ir_unsettle(g->ir_context);
             continue;
         }
         memcpy(owned, g->data, nbytes);

@@ -40,7 +40,7 @@ typedef struct CMLGraphCache {
 CMLGraphCache* cml_graph_cache_create(size_t max_entries);
 CMLExecutionPlan* cml_graph_cache_lookup(CMLGraphCache* cache, uint64_t signature);
 int cml_graph_cache_insert(CMLGraphCache* cache, uint64_t signature, CMLExecutionPlan* plan);
-CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir);
+CMLExecutionPlan* cml_create_execution_plan(struct IRNode* start, uint64_t signature);
 void cml_free_execution_plan(CMLExecutionPlan* plan);
 CMLGraphCache* cml_get_graph_cache(void);
 void cml_graph_cache_print_stats(CMLGraphCache* cache);

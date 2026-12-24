@@ -47,8 +47,6 @@ struct IRNode {
     Tensor** inputs;
     Tensor* output;
 
-    int** input_shapes;
-    int* input_ndims;
     int* output_shape;
     int output_ndim;
     DType output_dtype;
@@ -162,6 +160,7 @@ struct CMLGraph {
     bool has_backward_nodes;
     bool graph_owns_results;
     struct IRNode* decomposed_frontier;
+    struct IRNode* settled;
 
     Tensor** grad_publish_log;
     int grad_publish_count;
@@ -212,6 +211,21 @@ int cml_ir_grad_log_append(CMLGraph_t ir, Tensor* t);
 void cml_ir_grad_log_free(CMLGraph_t ir);
 
 void cml_ir_unlink_node(CMLGraph_t ir, struct IRNode* node);
+
+/**
+ * First node still to execute, or NULL; every node before it already ran.
+ * @param ir (CMLGraph_t)
+ * @param before (struct IRNode**) - receives the preceding node, may be NULL
+ * @return (struct IRNode*)
+ */
+struct IRNode* cml_ir_first_pending(CMLGraph_t ir, struct IRNode** before);
+
+/**
+ * Make the next search for pending nodes start from the head; call after un-executing a result.
+ * @param ir (CMLGraph_t) - may be NULL
+ * @return (void)
+ */
+void cml_ir_unsettle(CMLGraph_t ir);
 
 /**
  * Producer of @p node's input @p i, or NULL when that input comes from outside the graph.

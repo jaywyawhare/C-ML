@@ -293,6 +293,51 @@ static int test_add_keeps_caller_order(void) {
     return ok;
 }
 
+static int test_dropped_grad_results_retire(void) {
+    float wv[4] = {1, 2, 3, 4}, xv[4] = {5, 6, 7, 8};
+    int shape[] = {4};
+    Tensor* w   = tensor_from_data(wv, shape, 1, NULL);
+    Tensor* x   = tensor_from_data(xv, shape, 1, NULL);
+    cml_set_requires_grad(w, true);
+
+    Tensor* kept  = cml_mul(cml_mul(w, x), x);
+    int ok        = tensor_ensure_executed(kept) == 0;
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    int peak      = 0;
+    for (int i = 0; i < 600; i++) {
+        Tensor* y = cml_mul(w, x);
+        Tensor* z = cml_add(y, x);
+        ok &= tensor_ensure_executed(z) == 0 && tensor_get_float(z, 3) == 40.0f;
+        tensor_free(z);
+        tensor_free(y);
+        peak = ir->node_count > peak ? ir->node_count : peak;
+    }
+    ok &= peak <= 256;
+
+    tensor_backward(tensor_sum(kept, 0, false), NULL, false, false);
+    ok &= w->grad && tensor_get_float(w->grad, 0) == 25.0f && tensor_get_float(w->grad, 3) == 64.0f;
+    cml_reset_ir_context();
+    tensor_free(w);
+    tensor_free(x);
+    return ok;
+}
+
+static int test_executed_duplicates_share_one_entry(void) {
+    float v[4]  = {1, 2, 3, 4};
+    int shape[] = {4};
+    Tensor* a   = tensor_from_data(v, shape, 1, NULL);
+    Tensor* out[8];
+    int ok = 1;
+    for (int i = 0; i < 8; i++) {
+        out[i] = cml_add(a, a);
+        ok &= tensor_ensure_executed(out[i]) == 0;
+    }
+    ok &= cml_ir_get_or_create_context()->intern_table->count == 1 && out[0] != out[7];
+    cml_reset_ir_context();
+    tensor_free(a);
+    return ok;
+}
+
 int main(void) {
     printf("test_intern\n\n");
 
@@ -313,6 +358,8 @@ int main(void) {
     TEST(commutative_cse);
     TEST(tensor_refs_dedup);
     TEST(add_keeps_caller_order);
+    TEST(dropped_grad_results_retire);
+    TEST(executed_duplicates_share_one_entry);
 
     return TEST_SUMMARY();
 }

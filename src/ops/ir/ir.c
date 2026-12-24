@@ -29,10 +29,10 @@ static int cml_stack_is_internal(const char* folded);
 #define CML_UOP_NAME_ENTRY(e, name, kind, arity) name,
 #define CML_UOP_KIND_ENTRY(e, name, kind, arity) CML_UOP_KIND_##kind,
 #define CML_UOP_ARITY_ENTRY(e, name, kind, arity) arity,
-#define CML_IR_RETIRE_MIN_NODES 64
+#define CML_IR_RETIRE_MIN_NODES 16
 #define CML_IR_GROWTH_WARN (1 << 16)
 
-enum { RETIRE_SEEN = 1, RETIRE_GRAD = 2, RETIRE_DROP = 4, RETIRE_TAINT = 8 };
+enum { RETIRE_SEEN = 1, RETIRE_GRAD = 2, RETIRE_DROP = 4, RETIRE_TAINT = 8, RETIRE_DEAD = 16 };
 static const char* const g_uop_names[UOP_COUNT]   = {CML_UOP_LIST(CML_UOP_NAME_ENTRY)};
 static const unsigned char g_uop_kinds[UOP_COUNT] = {CML_UOP_LIST(CML_UOP_KIND_ENTRY)};
 static const signed char g_uop_arities[UOP_COUNT] = {CML_UOP_LIST(CML_UOP_ARITY_ENTRY)};
@@ -592,16 +592,6 @@ static void cml_ir_release_node_storage(struct IRNode* node) {
         node->inputs = NULL;
     }
 
-    if (node->input_shapes) {
-        for (int i = 0; i < node->num_inputs; i++)
-            cml_free(node->input_shapes[i]);
-        cml_free(node->input_shapes);
-        node->input_shapes = NULL;
-    }
-    if (node->input_ndims) {
-        cml_free(node->input_ndims);
-        node->input_ndims = NULL;
-    }
     if (node->output_shape) {
         cml_free(node->output_shape);
         node->output_shape = NULL;
@@ -664,6 +654,8 @@ void cml_ir_destroy_node(CMLGraph_t ir, struct IRNode* node) {
             ir->last_result = NULL;
         if (ir->decomposed_frontier == node)
             ir->decomposed_frontier = ir->tail;
+        if (ir->settled == node)
+            ir->settled = NULL;
     }
     cml_ir_release_node_storage(node);
     cml_free(node);
@@ -1132,11 +1124,14 @@ static void prune_unread(CMLGraph_t ir) {
     ref_list_reindex(ir->tensor_refs, w, ir->tensor_capacity);
     for (int i = 0; i < ir->detached_count; i++) {
         Tensor* t = ir->detached_outputs[i];
-        if (!t || !t->graph_internal ||
+        bool lent = t && t->external_refs == 0 && t->ref_count <= t->lent_refs;
+        if (!t || !(t->graph_internal || lent) ||
             (nl && bsearch(&t, live, (size_t)nl, sizeof(Tensor*), tensor_ptr_cmp)))
             continue;
         ir->detached_outputs[i] = NULL;
-        if (t->ref_count > 1 || t->external_refs > 0)
+        if (lent)
+            t->ref_count = 1;
+        else if (t->ref_count > 1 || t->external_refs > 0)
             t->ir_context = NULL;
         tensor_free(t);
     }
@@ -1203,6 +1198,53 @@ static void retire_release_edges(CMLGraph_t ir) {
 }
 
 /**
+ * Set scratch_idx to RETIRE_DEAD on nodes whose results nothing can reach any more, else to 0.
+ * @param ir (CMLGraph_t)
+ * @return (void)
+ */
+static void retire_mark_dead(CMLGraph_t ir) {
+    typedef struct {
+        struct IRNode* node;
+        int dead_refs;
+        bool read;
+    } Use;
+    size_t n = 0;
+    for (struct IRNode* p = ir->head; p; p = p->next) {
+        p->scratch_idx = 0;
+        n++;
+    }
+    Use* uses = cml_calloc(n, sizeof(Use));
+    if (!uses)
+        return;
+    int i = 0;
+    for (struct IRNode* p = ir->head; p; p = p->next) {
+        p->scratch_idx = i;
+        uses[i++].node = p;
+    }
+    while (i-- > 0) {
+        struct IRNode* p  = uses[i].node;
+        const Tensor* out = p->output;
+        bool dead =
+            !uses[i].read && !p->forward_node && !p->backward_node &&
+            (!out || (p->is_executed && out->ir_node == p && out->external_refs == 0 &&
+                      out->ref_count >= uses[i].dead_refs &&
+                      out->ref_count <= uses[i].dead_refs + out->lent_refs + out->graph_internal));
+        for (int k = 0; p->inputs && k < p->num_inputs; k++) {
+            struct IRNode* src = cml_ir_producer(p, k);
+            if (!src && p->inputs[k])
+                src = p->inputs[k]->ir_node;
+            if (!src || src->scratch_idx < 0 || src->scratch_idx >= i ||
+                uses[src->scratch_idx].node != src || src->output != p->inputs[k])
+                continue;
+            uses[src->scratch_idx].read |= !dead;
+            uses[src->scratch_idx].dead_refs += cml_edge_ref_has(p, k);
+        }
+        p->scratch_idx = dead ? RETIRE_DEAD : 0;
+    }
+    cml_free(uses);
+}
+
+/**
  * Retire executed nodes that no later work can read, adopting their outputs into the graph.
  * @param ir (CMLGraph_t)
  * @return (int)
@@ -1211,18 +1253,18 @@ int cml_ir_retire_executed(CMLGraph_t ir) {
     if (!ir || ir->retain_executed || ir->backward_head)
         return 0;
 
-    for (struct IRNode* n = ir->head; n; n = n->next)
-        n->scratch_idx = 0;
+    retire_mark_dead(ir);
 
     struct IRNode* survivor = NULL;
     int dropped             = 0;
     for (struct IRNode* n = ir->head; n; n = n->next) {
+        bool dead      = n->scratch_idx & RETIRE_DEAD;
         bool taint     = retire_taints_grad(n);
         n->scratch_idx = RETIRE_SEEN | (taint ? RETIRE_TAINT : 0) |
                          (retire_keeps_for_grad(n, taint) ? RETIRE_GRAD : 0);
         bool was_ready  = n->retire_ready;
         n->retire_ready = retire_candidate(ir, n);
-        bool drop       = was_ready && n->retire_ready;
+        bool drop       = dead || (was_ready && n->retire_ready);
         if (drop && n == ir->decomposed_frontier) {
             if (survivor)
                 ir->decomposed_frontier = survivor;
@@ -1477,7 +1519,9 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     uint64_t hash =
         cml_intern_hash_node((int)type, dtype, input_nodes, inputs, key_count, pkey, plen);
 
-    if (ir->intern_table && num_inputs > 0 && (params == NULL || plen > 0)) {
+    bool keyed           = ir->intern_table && num_inputs > 0 && (!params || plen > 0);
+    struct IRNode* stale = NULL;
+    if (keyed) {
         struct IRNode* existing = cml_intern_lookup(ir->intern_table, hash, (int)type, dtype,
                                                     input_nodes, inputs, key_count, pkey, plen);
         if (existing && existing->output && !existing->is_executed &&
@@ -1492,6 +1536,10 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
             }
             return 0;
         }
+        if (existing && existing->is_executed)
+            stale = existing;
+        else if (existing)
+            keyed = false;
     }
 
     struct IRNode* node = cml_calloc(1, sizeof(struct IRNode));
@@ -1545,8 +1593,6 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     node->next   = NULL;
     node->output = NULL;
 
-    node->input_shapes = NULL;
-    node->input_ndims  = NULL;
     node->output_shape = NULL;
     node->output_ndim  = 0;
     node->broadcast    = NULL;
@@ -1605,8 +1651,10 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     }
     node->hash = hash;
 
-    if (ir->intern_table)
+    if (keyed) {
+        cml_intern_remove(ir->intern_table, stale);
         cml_intern_insert(ir->intern_table, node);
+    }
 
     if (!ir->head) {
         ir->head = node;
@@ -1734,21 +1782,7 @@ const char* cml_shape_format(const int* shape, int ndim, char* buf, size_t size)
 }
 
 /**
- * Free the per-input shape copies gathered by cml_ir_compute_broadcast_shape.
- * @param shapes (int**)
- * @param ndims (int*)
- * @param count (int)
- * @return (void)
- */
-static void ir_free_input_shapes(int** shapes, int* ndims, int count) {
-    for (int j = 0; shapes && j < count; j++)
-        cml_free(shapes[j]);
-    cml_free(shapes);
-    cml_free(ndims);
-}
-
-/**
- * Replace a node's input list, freeing the old inputs, producers and recorded input shapes.
+ * Replace a node's input list, freeing the old inputs and producers.
  * @param node (struct IRNode*)
  * @param inputs (Tensor**)
  * @param input_nodes (struct IRNode**)
@@ -1756,9 +1790,6 @@ static void ir_free_input_shapes(int** shapes, int* ndims, int count) {
  * @return (void)
  */
 void cml_ir_set_inputs(struct IRNode* node, Tensor** inputs, struct IRNode** input_nodes, int n) {
-    ir_free_input_shapes(node->input_shapes, node->input_ndims, node->num_inputs);
-    node->input_shapes = NULL;
-    node->input_ndims  = NULL;
     cml_free(node->inputs);
     cml_free(node->input_nodes);
     node->inputs      = inputs;
@@ -1777,83 +1808,53 @@ int cml_ir_compute_broadcast_shape(struct IRNode* node) {
         return -1;
     }
 
-    if (node->input_shapes) {
-        for (int i = 0; i < node->num_inputs; i++)
-            cml_free(node->input_shapes[i]);
-        cml_free(node->input_shapes);
-        node->input_shapes = NULL;
-    }
-    cml_free(node->input_ndims);
-    node->input_ndims = NULL;
-
     const char* op = uop_type_to_string(node->type);
-
-    int** input_shapes = cml_calloc((size_t)node->num_inputs, sizeof(int*));
-    int* input_ndims   = cml_malloc((size_t)node->num_inputs * sizeof(int));
-    if (!input_shapes || !input_ndims) {
-        LOG_ERROR("%s: out of memory computing broadcast shape", op);
-        ir_free_input_shapes(input_shapes, input_ndims, 0);
-        return -1;
-    }
-
+    const int* shape;
+    int ndim, max_ndim = 0;
     for (int i = 0; i < node->num_inputs; i++) {
-        const int* src = NULL;
-        if (!node->inputs[i] || !ir_tensor_resolve_shape(node->inputs[i], &src, &input_ndims[i])) {
+        if (!ir_tensor_resolve_shape(node->inputs[i], &shape, &ndim)) {
             LOG_ERROR("%s: cannot resolve the shape of input %d for broadcasting", op, i);
-            ir_free_input_shapes(input_shapes, input_ndims, i);
             return -1;
         }
-        input_shapes[i] = tensor_shape_copy((int*)src, input_ndims[i]);
-        if (!input_shapes[i]) {
-            LOG_ERROR("%s: out of memory computing broadcast shape", op);
-            ir_free_input_shapes(input_shapes, input_ndims, i);
-            return -1;
-        }
-    }
-
-    int max_ndim = 0;
-    for (int i = 0; i < node->num_inputs; i++) {
-        if (input_ndims[i] > max_ndim)
-            max_ndim = input_ndims[i];
+        if (ndim > max_ndim)
+            max_ndim = ndim;
     }
 
     int* output_shape = cml_malloc((size_t)max_ndim * sizeof(int));
     if (!output_shape) {
         LOG_ERROR("%s: out of memory computing broadcast shape", op);
-        ir_free_input_shapes(input_shapes, input_ndims, node->num_inputs);
         return -1;
     }
 
     for (int d = 0; d < max_ndim; d++) {
-        int max_dim = 1;
-        int max_src = -1;
+        int max_dim          = 1;
+        int max_src_ndim     = 0;
+        const int* max_shape = NULL;
         for (int i = 0; i < node->num_inputs; i++) {
-            int dim_idx = input_ndims[i] - max_ndim + d;
+            ir_tensor_resolve_shape(node->inputs[i], &shape, &ndim);
+            int dim_idx = ndim - max_ndim + d;
             if (dim_idx < 0)
                 continue;
-            int dim = input_shapes[i][dim_idx];
+            int dim = shape[dim_idx];
             if (dim == 1)
                 continue;
-            if (max_src >= 0 && dim != max_dim) {
+            if (max_shape && dim != max_dim) {
                 char sa[128], sb[128];
-                LOG_ERROR(
-                    "%s: shapes %s and %s are not broadcastable (dim %d: %d vs %d)", op,
-                    cml_shape_format(input_shapes[max_src], input_ndims[max_src], sa, sizeof(sa)),
-                    cml_shape_format(input_shapes[i], input_ndims[i], sb, sizeof(sb)), d - max_ndim,
-                    max_dim, dim);
+                LOG_ERROR("%s: shapes %s and %s are not broadcastable (dim %d: %d vs %d)", op,
+                          cml_shape_format(max_shape, max_src_ndim, sa, sizeof(sa)),
+                          cml_shape_format(shape, ndim, sb, sizeof(sb)), d - max_ndim, max_dim,
+                          dim);
                 cml_free(output_shape);
-                ir_free_input_shapes(input_shapes, input_ndims, node->num_inputs);
                 return -1;
             }
-            max_dim = dim;
-            max_src = i;
+            max_dim      = dim;
+            max_shape    = shape;
+            max_src_ndim = ndim;
         }
         output_shape[d] = max_dim;
     }
 
     cml_ir_set_output_shape(node, output_shape, max_ndim);
-    node->input_shapes = input_shapes;
-    node->input_ndims  = input_ndims;
 
     return 0;
 }
@@ -1868,6 +1869,28 @@ struct IRNode* cml_ir_producer(const struct IRNode* node, int i) {
     if (!node || !node->input_nodes || i < 0 || i >= node->num_inputs)
         return NULL;
     return node->input_nodes[i];
+}
+
+/**
+ * First node still to execute, or NULL; every node before it already ran.
+ * @param ir (CMLGraph_t)
+ * @param before (struct IRNode**) - receives the preceding node, may be NULL
+ * @return (struct IRNode*)
+ */
+struct IRNode* cml_ir_first_pending(CMLGraph_t ir, struct IRNode** before) {
+    struct IRNode* prev = ir->settled;
+    struct IRNode* n    = prev ? prev->next : ir->head;
+    for (; n && (!n->output || (n->is_executed && n->output->is_executed)); n = n->next)
+        prev = n;
+    ir->settled = prev;
+    if (before)
+        *before = prev;
+    return n;
+}
+
+void cml_ir_unsettle(CMLGraph_t ir) {
+    if (ir)
+        ir->settled = NULL;
 }
 
 /**
@@ -1918,6 +1941,7 @@ const char* cml_ir_input_label(const struct IRNode* node, int i, char* buf, size
 void cml_ir_unlink_node(CMLGraph_t ir, struct IRNode* node) {
     if (!ir || !node)
         return;
+    ir->settled = NULL;
 
     if (ir->head == node) {
         ir->head = node->next;
@@ -1976,6 +2000,7 @@ void cml_ir_insert_before(CMLGraph_t ir, struct IRNode* new_node, struct IRNode*
         return;
     }
 
+    ir->settled = NULL;
     if (ir->head == before) {
         new_node->next = before;
         ir->head       = new_node;

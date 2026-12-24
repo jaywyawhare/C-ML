@@ -160,38 +160,21 @@ int cml_graph_cache_insert(CMLGraphCache* cache, uint64_t signature, CMLExecutio
 }
 
 /**
- * Number of nodes in the graph's forward list.
- * @param ir (CMLGraph_t)
- * @return (size_t)
- */
-static size_t count_nodes(CMLGraph_t ir) {
-    size_t count        = 0;
-    struct IRNode* node = ir->head;
-    while (node) {
-        count++;
-        node = node->next;
-    }
-    return count;
-}
-
-/**
- * Build a reusable execution plan with preallocated output buffers; NULL on failure.
- * @param ir (CMLGraph_t)
+ * Build a reusable plan with preallocated buffers for start and later nodes; NULL on failure.
+ * @param start (struct IRNode*)
+ * @param signature (uint64_t)
  * @return (CMLExecutionPlan*)
  */
-CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir) {
-    if (!ir)
+CMLExecutionPlan* cml_create_execution_plan(struct IRNode* start, uint64_t signature) {
+    if (!start)
         return NULL;
 
     CMLExecutionPlan* plan = cml_calloc(1, sizeof(CMLExecutionPlan));
     if (!plan)
         return NULL;
 
-    plan->num_nodes = count_nodes(ir);
-    if (plan->num_nodes == 0) {
-        cml_free(plan);
-        return NULL;
-    }
+    for (struct IRNode* n = start; n; n = n->next)
+        plan->num_nodes++;
 
     plan->buffers        = cml_calloc(plan->num_nodes, sizeof(float*));
     plan->buffer_sizes   = cml_calloc(plan->num_nodes, sizeof(size_t));
@@ -202,7 +185,7 @@ CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir) {
         return NULL;
     }
 
-    struct IRNode* node = ir->head;
+    struct IRNode* node = start;
     size_t idx          = 0;
     while (node && idx < plan->num_nodes) {
         if (node->output && node->output->numel > 0 && node->output->owns_data &&
@@ -223,7 +206,7 @@ CMLExecutionPlan* cml_create_execution_plan(CMLGraph_t ir) {
         node = node->next;
     }
 
-    plan->signature = cml_ir_graph_hash(ir);
+    plan->signature = signature;
     plan->valid     = true;
 
     return plan;
@@ -245,6 +228,8 @@ static void plan_detach_tensor(CMLExecutionPlan* plan, size_t i, Tensor* t) {
     t->data        = owned;
     t->owns_data   = owned != NULL;
     t->is_executed = owned != NULL;
+    if (!owned)
+        cml_ir_unsettle(t->ir_context);
 }
 
 /**

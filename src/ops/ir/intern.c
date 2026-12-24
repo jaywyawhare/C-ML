@@ -484,20 +484,15 @@ uint64_t cml_ir_graph_code_hash(CMLGraph_t ir) {
 #undef CODE_FOLD_ARR
 
 /**
- * Fold a uint64 into an FNV-1a hash.
+ * Fold a whole word into an interning hash, spreading it over the low probe bits.
  * @param h (uint64_t)
  * @param v (uint64_t)
  * @return (uint64_t)
  */
-static uint64_t fnv1a_u64(uint64_t h, uint64_t v) { return cml_fnv1a_bytes(h, &v, sizeof(v)); }
-
-/**
- * Fold an int into an FNV-1a hash.
- * @param h (uint64_t)
- * @param v (int)
- * @return (uint64_t)
- */
-static uint64_t fnv1a_i32(uint64_t h, int v) { return cml_fnv1a_bytes(h, &v, sizeof(v)); }
+static uint64_t intern_hash_word(uint64_t h, uint64_t v) {
+    h = (h ^ v) * 0x9E3779B97F4A7C15ULL;
+    return h ^ (h >> 32);
+}
 
 #include "tensor/tensor.h"
 #include "alloc/cml_allocator.h"
@@ -589,7 +584,7 @@ size_t cml_node_params_serialize(int op_type, const void* params, unsigned char*
 }
 
 /**
- * Hash an op with its dtype, inputs and argument bytes; leaf inputs hash by tensor identity.
+ * Hash an op with its dtype, argument bytes and the identity of its input nodes or tensors.
  * @param op_type (int)
  * @param dtype (int)
  * @param inputs (struct IRNode**)
@@ -602,16 +597,16 @@ size_t cml_node_params_serialize(int op_type, const void* params, unsigned char*
 uint64_t cml_intern_hash_node(int op_type, int dtype, struct IRNode** inputs, Tensor** raw_inputs,
                               int num_inputs, const void* arg_bytes, size_t arg_len) {
     uint64_t h = FNV_OFFSET_BASIS;
-    h          = fnv1a_i32(h, op_type);
-    h          = fnv1a_i32(h, dtype);
-    h          = fnv1a_i32(h, num_inputs);
+    h          = intern_hash_word(h, (uint64_t)op_type);
+    h          = intern_hash_word(h, (uint64_t)dtype);
+    h          = intern_hash_word(h, (uint64_t)num_inputs);
     for (int i = 0; i < num_inputs; i++) {
         if (inputs[i]) {
-            h = fnv1a_u64(h, inputs[i]->hash);
+            h = intern_hash_word(h, (uint64_t)(uintptr_t)inputs[i]);
         } else if (raw_inputs && raw_inputs[i]) {
-            h = fnv1a_u64(h, (uint64_t)(uintptr_t)raw_inputs[i]);
+            h = intern_hash_word(h, (uint64_t)(uintptr_t)raw_inputs[i]);
         } else {
-            h = fnv1a_u64(h, 0);
+            h = intern_hash_word(h, 0);
         }
     }
     if (arg_bytes && arg_len > 0)

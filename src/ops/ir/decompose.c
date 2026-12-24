@@ -116,6 +116,7 @@ static struct IRNode* create_primitive_node(CMLGraph_t ir, UOpType type, Tensor*
     out_tensor->ir_node        = node;
     out_tensor->ir_context     = ir;
     out_tensor->graph_internal = true;
+    out_tensor->lent_refs      = 0;
     node->output               = out_tensor;
 
     if (out_shape && out_ndim > 0) {
@@ -297,6 +298,8 @@ static void replace_node_with_chain(CMLGraph_t ir, struct IRNode* original,
 
     Tensor* orig_output  = original->output;
     Tensor* chain_output = chain_tail->output;
+    if (!orig_output || original->is_executed)
+        cml_ir_unsettle(ir);
 
     if (orig_output && chain_output) {
         orig_output->ir_node = chain_tail;
@@ -2027,18 +2030,49 @@ static CMLDecomposeFn lower_pm_match(CMLGraph_t ir, struct IRNode* node) {
 }
 
 /**
- * Lower composite ops from start to a fixpoint, since some rules emit further composites.
+ * Run one lowering on a node, dropping what it built when it fails.
  * @param ir (CMLGraph_t)
- * @param start (struct IRNode*)
+ * @param node (struct IRNode*)
+ * @param prev (struct IRNode**) - the node before it; advanced past the node or its replacement
+ * @param fn (CMLDecomposeFn) - NULL leaves the node alone
+ * @return (bool) - true when the node was replaced
+ */
+static bool lower_node(CMLGraph_t ir, struct IRNode* node, struct IRNode** prev,
+                       CMLDecomposeFn fn) {
+    g_lowering_src     = node;
+    g_lowering_prev    = *prev;
+    g_last_chain_tail  = NULL;
+    g_pending_n        = 0;
+    int counter_before = g_decompose_counter;
+    bool failed        = false;
+    if (fn) {
+        bool grad_mode = autograd_is_grad_enabled();
+        if (!node->requires_grad)
+            autograd_set_grad_mode(false);
+        failed = fn(ir, node) != 0;
+        autograd_set_grad_mode(grad_mode);
+        if (failed) {
+            LOG_WARNING("Failed to decompose op type %d", node->type);
+            pending_discard(ir);
+        }
+    }
+    *prev             = g_last_chain_tail ? g_last_chain_tail : node;
+    g_pending_n       = 0;
+    g_lowering_src    = NULL;
+    g_lowering_prev   = NULL;
+    g_last_chain_tail = NULL;
+    return !failed && g_decompose_counter != counter_before;
+}
+
+/**
+ * Lower composite ops after `before` to a fixpoint, since some rules emit further composites.
+ * @param ir (CMLGraph_t)
+ * @param before (struct IRNode*) - node preceding the first one to lower, NULL for the head
  * @return (int)
  */
-static int decompose_scan(CMLGraph_t ir, struct IRNode* start) {
+static int decompose_scan(CMLGraph_t ir, struct IRNode* before) {
     LOG_DEBUG("Running IR decomposition pass");
     lower_pm_build();
-
-    struct IRNode* before = NULL;
-    for (struct IRNode* n = ir->head; n && n != start; n = n->next)
-        before = n;
 
     const int MAX_PASSES = 24;
     for (int pass = 0; pass < MAX_PASSES; pass++) {
@@ -2048,34 +2082,9 @@ static int decompose_scan(CMLGraph_t ir, struct IRNode* start) {
 
         while (node) {
             struct IRNode* next = node->next;
-
-            g_lowering_src    = node;
-            g_lowering_prev   = prev;
-            g_last_chain_tail = NULL;
-            g_pending_n       = 0;
-
-            CMLDecomposeFn dfn = cml_ir_node_host_fused(node) ? NULL : lower_pm_match(ir, node);
-            if (dfn) {
-                int counter_before = g_decompose_counter;
-                bool grad_mode     = autograd_is_grad_enabled();
-                if (!node->requires_grad)
-                    autograd_set_grad_mode(false);
-                int result = dfn(ir, node);
-                autograd_set_grad_mode(grad_mode);
-                if (result != 0) {
-                    LOG_WARNING("Failed to decompose op type %d", node->type);
-                    pending_discard(ir);
-                } else if (g_decompose_counter != counter_before) {
-                    lowered++;
-                }
-            }
-
-            prev              = g_last_chain_tail ? g_last_chain_tail : node;
-            g_pending_n       = 0;
-            g_lowering_src    = NULL;
-            g_lowering_prev   = NULL;
-            g_last_chain_tail = NULL;
-            node              = next;
+            CMLDecomposeFn dfn  = cml_ir_node_host_fused(node) ? NULL : lower_pm_match(ir, node);
+            lowered += lower_node(ir, node, &prev, dfn);
+            node = next;
         }
 
         if (lowered == 0)
@@ -2098,9 +2107,9 @@ int cml_ir_decompose(CMLGraph_t ir) {
     if (!ir)
         return -1;
     if (!ir->is_decomposed)
-        return ir->head ? decompose_scan(ir, ir->head) : 0;
+        return ir->head ? decompose_scan(ir, NULL) : 0;
     if (cml_ir_decompose_pending(ir))
-        return decompose_scan(ir, ir->decomposed_frontier->next);
+        return decompose_scan(ir, ir->decomposed_frontier);
     return 0;
 }
 
@@ -2128,5 +2137,8 @@ int cml_ir_decompose_from(CMLGraph_t ir, struct IRNode* start) {
         return -1;
     if (!start)
         return 0;
-    return decompose_scan(ir, start);
+    struct IRNode* before = NULL;
+    for (struct IRNode* n = ir->head; n && n != start; n = n->next)
+        before = n;
+    return decompose_scan(ir, before);
 }

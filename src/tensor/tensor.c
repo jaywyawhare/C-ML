@@ -42,14 +42,29 @@ uint64_t cml_tensor_uid(Tensor* t) {
     return t->uid;
 }
 
+static _Thread_local int g_result_loans = 0;
+
+/**
+ * Set whether the references this thread gets on op results are lent to the graph.
+ * @param count (int) - 0 or 1
+ * @return (int) - the previous count
+ */
+int tensor_lend_results(int count) {
+    int prev       = g_result_loans;
+    g_result_loans = count;
+    return prev;
+}
+
 /**
  * Allocate a zeroed Tensor struct stamped with its creation-order uid.
  * @return (Tensor*)
  */
 Tensor* tensor_struct_new(void) {
     Tensor* t = cml_calloc(1, sizeof(Tensor));
-    if (t)
-        t->uid = g_tensor_uid_next++;
+    if (t) {
+        t->uid       = g_tensor_uid_next++;
+        t->lent_refs = g_result_loans;
+    }
     return t;
 }
 
@@ -229,7 +244,8 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
                  memcmp(t->shape, n->output_shape, (size_t)n->output_ndim * sizeof(int)) != 0)) {
                 if (tensor_refresh_shape_from_node(t, n) != 0) {
                     t->is_executed = false;
-                    *rc            = -1;
+                    cml_ir_unsettle(t->ir_context);
+                    *rc = -1;
                     return NULL;
                 }
                 t->is_contiguous  = true;
@@ -238,7 +254,8 @@ static void* tensor_data_ptr_rc(Tensor* t, int* rc) {
 
             if (!t->data && t->numel > 0) {
                 t->is_executed = false;
-                *rc            = -1;
+                cml_ir_unsettle(t->ir_context);
+                *rc = -1;
                 CML_ERR_NULL("execution completed without producing the tensor's data");
             }
         } else {
@@ -873,8 +890,10 @@ Tensor* tensor_from_ir_node(struct IRNode* node, CMLGraph_t ir_context) {
     }
 
     if (node->output) {
-        if (!ir_context->graph_owns_results)
+        if (!ir_context->graph_owns_results) {
             node->output->ref_count++;
+            node->output->lent_refs += g_result_loans;
+        }
         if (node->output_shape)
             tensor_refresh_shape_from_node(node->output, node);
         node->output->ir_node    = node;

@@ -99,6 +99,7 @@ typedef struct Tensor {
     uint64_t uid;
     bool grad_released;
     bool graph_internal;
+    int lent_refs;
     struct Tensor** plan_slot;
 } Tensor;
 
@@ -211,6 +212,8 @@ Tensor* tensor_from_data(const void* data, const int* shape, int ndim, const Ten
 #include "tensor/tensor_views.h"
 
 void tensor_free(Tensor* t);
+
+int tensor_lend_results(int count);
 
 /**
  * Record an external owner's hold on t so graph teardown detaches it instead of freeing it.

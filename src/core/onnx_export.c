@@ -669,7 +669,7 @@ static const char* map_uop(struct IRNode* n) {
 }
 
 /**
- * Rank of node input i, preferring the input_ndims snapshot; 0 if unknown.
+ * Rank of node input i; 0 if unknown.
  * @param n (struct IRNode*)
  * @param i (int)
  * @return (int)
@@ -677,8 +677,6 @@ static const char* map_uop(struct IRNode* n) {
 static int input_rank(struct IRNode* n, int i) {
     if (i < 0 || i >= n->num_inputs)
         return 0;
-    if (n->input_ndims)
-        return n->input_ndims[i];
     return (n->inputs && n->inputs[i]) ? n->inputs[i]->ndim : 0;
 }
 /**
