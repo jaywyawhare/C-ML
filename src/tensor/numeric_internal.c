@@ -7,6 +7,14 @@
 #include <limits.h>
 #include <math.h>
 
+int cml_scored_index_desc(const void* a, const void* b) {
+    const CMLScoredIndex* x = a;
+    const CMLScoredIndex* y = b;
+    if (x->score != y->score)
+        return x->score > y->score ? -1 : 1;
+    return (x->index > y->index) - (x->index < y->index);
+}
+
 double num_at(Tensor* t, size_t i) {
     return cml_load_f64(t->data, tensor_flat_offset(t, i), t->dtype);
 }
@@ -81,6 +89,16 @@ Tensor* num_tangent(Tensor* t) {
     Tensor* c    = data ? num_const(data, t->shape, t->ndim, t) : NULL;
     cml_free(data);
     return c ? uop_sub(t, c) : NULL;
+}
+
+Tensor* num_safe_sqrt(Tensor* sq) {
+    if (!sq)
+        return NULL;
+    Tensor* zero = uop_fill_ex(sq->shape, sq->ndim, 0.0f, sq->dtype, sq->device);
+    Tensor* one  = uop_fill_ex(sq->shape, sq->ndim, 1.0f, sq->dtype, sq->device);
+    Tensor* some = uop_cmpgt(sq, zero);
+    Tensor* root = uop_sqrt(uop_where(&(WhereParams){some, sq, one}));
+    return root ? uop_where(&(WhereParams){some, root, zero}) : NULL;
 }
 
 Tensor* num_sum_all(Tensor* t) {

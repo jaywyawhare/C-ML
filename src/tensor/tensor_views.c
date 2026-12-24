@@ -82,41 +82,13 @@ Tensor* tensor_reshape_view(Tensor* t, int* new_shape, int new_ndim) {
 
     bool shareable = t->storage || (t->owns_data && !t->buffer_handle);
     if (shareable && can_reshape_as_view(t, new_shape, new_ndim)) {
-        Tensor* view = tensor_struct_new();
-        if (!view) {
-            LOG_ERROR("Failed to allocate memory for tensor view");
+        size_t* strides = compute_contiguous_strides(new_shape, new_ndim);
+        Tensor* view    = strides
+                              ? tensor_strided_view(t, new_shape, new_ndim, strides, t->storage_offset)
+                              : NULL;
+        cml_free(strides);
+        if (!view)
             return NULL;
-        }
-
-        view->shape = tensor_shape_copy(new_shape, new_ndim);
-        if (!view->shape) {
-            cml_free(view);
-            return NULL;
-        }
-
-        view->strides = compute_contiguous_strides(new_shape, new_ndim);
-        if (!view->strides) {
-            cml_free(view->shape);
-            cml_free(view);
-            return NULL;
-        }
-
-        view->data           = t->data;
-        view->ndim           = new_ndim;
-        view->numel          = new_numel;
-        view->dtype          = t->dtype;
-        view->device         = t->device;
-        view->storage_offset = t->storage_offset;
-
-        view->is_contiguous = true;
-        view->owns_data     = false;
-
-        view->grad          = NULL;
-        view->requires_grad = t->requires_grad;
-        view->ref_count     = 1;
-        view->base          = t->base ? t->base : t;
-        view->storage       = NULL;
-        tensor_storage_share(view, t);
 
         LOG_DEBUG("Created reshape view: (%d, ...) -> (%d, ...)", t->ndim, new_ndim);
 

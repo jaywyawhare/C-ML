@@ -1082,14 +1082,7 @@ Tensor* tensor_robust_scale(Tensor* x) {
  */
 static Tensor* l2_norm(Tensor* x, int dim) {
     Tensor* sq = x ? uop_square(uop_cast(x, DTYPE_FLOAT64)) : NULL;
-    sq         = !sq ? NULL : (dim < 0 ? num_sum_all(sq) : uop_sum_dim(sq, dim, true));
-    if (!sq)
-        return NULL;
-    Tensor* zero = uop_fill_ex(sq->shape, sq->ndim, 0.0f, sq->dtype, sq->device);
-    Tensor* one  = uop_fill_ex(sq->shape, sq->ndim, 1.0f, sq->dtype, sq->device);
-    Tensor* some = uop_cmpgt(sq, zero);
-    Tensor* root = uop_sqrt(uop_where(&(WhereParams){some, sq, one}));
-    return root ? uop_where(&(WhereParams){some, root, zero}) : NULL;
+    return num_safe_sqrt(!sq ? NULL : (dim < 0 ? num_sum_all(sq) : uop_sum_dim(sq, dim, true)));
 }
 
 /**

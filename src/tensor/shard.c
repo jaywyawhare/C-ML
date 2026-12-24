@@ -535,61 +535,40 @@ CMLShardedTensor* sharded_matmul(CMLShardedTensor* a, CMLShardedTensor* b) {
         return NULL;
     }
 
-    if (a->axis == 1 && b->axis == 0) {
-        int out_shape[2] = {M, N};
-
-        CMLShardedTensor* partial = sharded_tensor_alloc(num_shards, 2, out_shape, a->devices, 0);
-        if (!partial)
-            return NULL;
-
-        for (int s = 0; s < num_shards; s++) {
-            Tensor* sa = a->shards[s];
-            Tensor* sb = b->shards[s];
-            if (!sa || !sb || sa->ndim != 2 || sb->ndim != 2 || sa->shape[0] != M ||
-                sb->shape[1] != N || sa->shape[1] != sb->shape[0]) {
-                LOG_ERROR("sharded_matmul: shard %d shapes are incompatible", s);
-                sharded_tensor_free(partial);
-                return NULL;
-            }
-            partial->shards[s] = shard_matmul(sa, sb, a->devices[s]);
-            if (!partial->shards[s]) {
-                sharded_tensor_free(partial);
-                return NULL;
-            }
-        }
-
-        CMLShardedTensor* result = sharded_allreduce_sum(partial);
-        sharded_tensor_free(partial);
-        return result;
-    } else if (a->axis == 0) {
-        int out_shape[2]         = {M, N};
-        CMLShardedTensor* result = sharded_tensor_alloc(num_shards, 2, out_shape, a->devices, 0);
-        if (!result)
-            return NULL;
-
-        for (int s = 0; s < num_shards; s++) {
-            Tensor* sa = a->shards[s];
-            Tensor* sb = b->shards[s];
-            if (!sa || !sb || sa->ndim != 2 || sb->ndim != 2 || sa->shape[1] != K ||
-                sb->shape[0] != K || sb->shape[1] != N) {
-                LOG_ERROR("sharded_matmul: shard %d shapes are incompatible (B must be replicated)",
-                          s);
-                sharded_tensor_free(result);
-                return NULL;
-            }
-            result->shards[s] = shard_matmul(sa, sb, a->devices[s]);
-            if (!result->shards[s]) {
-                sharded_tensor_free(result);
-                return NULL;
-            }
-        }
-
-        return result;
-    } else {
+    bool reduce = a->axis == 1 && b->axis == 0;
+    if (!reduce && a->axis != 0) {
         LOG_ERROR("sharded_matmul: unsupported sharding config (a.axis=%d, b.axis=%d)", a->axis,
                   b->axis);
         return NULL;
     }
+
+    int out_shape[2]         = {M, N};
+    CMLShardedTensor* result = sharded_tensor_alloc(num_shards, 2, out_shape, a->devices, 0);
+    if (!result)
+        return NULL;
+
+    for (int s = 0; s < num_shards; s++) {
+        Tensor* sa = a->shards[s];
+        Tensor* sb = b->shards[s];
+        if (!sa || !sb || sa->ndim != 2 || sb->ndim != 2 || sb->shape[1] != N ||
+            sa->shape[1] != sb->shape[0] || (reduce ? sa->shape[0] != M : sa->shape[1] != K)) {
+            LOG_ERROR("sharded_matmul: shard %d shapes are incompatible%s", s,
+                      reduce ? "" : " (B must be replicated)");
+            sharded_tensor_free(result);
+            return NULL;
+        }
+        result->shards[s] = shard_matmul(sa, sb, a->devices[s]);
+        if (!result->shards[s]) {
+            sharded_tensor_free(result);
+            return NULL;
+        }
+    }
+    if (!reduce)
+        return result;
+
+    CMLShardedTensor* total = sharded_allreduce_sum(result);
+    sharded_tensor_free(result);
+    return total;
 }
 
 /**

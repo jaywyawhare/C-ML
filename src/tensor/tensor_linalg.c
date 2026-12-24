@@ -1220,12 +1220,5 @@ Tensor* tensor_cdist(Tensor* a, Tensor* b) {
     }
     int as[] = {m, 1, d}, bs[] = {1, n, d};
     Tensor* diff = uop_sub(uop_reshape_to(a, as, 3), uop_reshape_to(b, bs, 3));
-    Tensor* sq   = diff ? uop_sum_dim(uop_square(diff), 2, false) : NULL;
-    if (!sq)
-        return NULL;
-    Tensor* zero = uop_fill_ex(shape, 2, 0.0f, sq->dtype, sq->device);
-    Tensor* one  = uop_fill_ex(shape, 2, 1.0f, sq->dtype, sq->device);
-    Tensor* some = uop_cmpgt(sq, zero);
-    Tensor* root = uop_sqrt(uop_where(&(WhereParams){some, sq, one}));
-    return root ? uop_where(&(WhereParams){some, root, zero}) : NULL;
+    return num_safe_sqrt(diff ? uop_sum_dim(uop_square(diff), 2, false) : NULL);
 }

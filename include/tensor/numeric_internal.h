@@ -4,6 +4,19 @@
 #include "autograd/custom_function.h"
 #include "tensor/tensor.h"
 
+typedef struct {
+    float score;
+    int index;
+} CMLScoredIndex;
+
+/**
+ * qsort order over CMLScoredIndex: decreasing score, then increasing index.
+ * @param a (const void*)
+ * @param b (const void*)
+ * @return (int)
+ */
+int cml_scored_index_desc(const void* a, const void* b);
+
 /**
  * Element i of an executed tensor as a double.
  * @param t (Tensor*)
@@ -88,6 +101,13 @@ Tensor* num_t(Tensor* t);
  * @return (Tensor*)
  */
 Tensor* num_tangent(Tensor* t);
+
+/**
+ * Elementwise square root of a non-negative tensor whose gradient is zero, not infinite, at zero.
+ * @param sq (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* num_safe_sqrt(Tensor* sq);
 
 /**
  * Sum over every element, shape [1].
