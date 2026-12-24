@@ -214,6 +214,25 @@ static Tensor* ad_where(Tensor* cond, Tensor* x, Tensor* y) {
 }
 
 /**
+ * Whether t is a constant fill of value v that nobody has written to since.
+ * @param t (const Tensor*)
+ * @param v (float)
+ * @return (bool)
+ */
+static bool ad_is_fill(const Tensor* t, float v) {
+    const struct IRNode* n = t->ir_node;
+    if (!n || n->type != UOP_FILL || !n->params || ((const FillParams*)n->params)->value != v)
+        return false;
+    if (!t->data)
+        return true;
+    const float* d = t->dtype == DTYPE_FLOAT32 ? (const float*)t->data : NULL;
+    size_t i       = 0;
+    while (d && i < t->numel && d[i] == v)
+        i++;
+    return d && i == t->numel;
+}
+
+/**
  * Reshape helper that packs shape into ReshapeParams and emits a RESHAPE uop.
  * @param x (Tensor*)
  * @param shape (const int*)
@@ -1421,19 +1440,21 @@ static Tensor* ad_take_along(Tensor* t, Tensor* idx, int dim) {
         cml_free(base);
         return NULL;
     }
+    int last = t->ndim - 1, n = idx->shape[last];
     int64_t along = 1;
-    for (int d = t->ndim - 1; d > dim; d--)
+    for (int d = last; d > dim; d--)
         along *= t->shape[d];
-    for (size_t i = 0; i < idx->numel; i++) {
-        size_t rem     = i;
-        int64_t stride = 1;
-        base[i]        = 0;
-        for (int d = t->ndim - 1; d >= 0; d--) {
+    for (size_t i = 0; i < idx->numel; i += (size_t)n) {
+        size_t rem     = i / (size_t)n;
+        int64_t stride = t->shape[last], row = 0;
+        for (int d = last - 1; d >= 0; d--) {
             if (d != dim)
-                base[i] += (int64_t)(rem % (size_t)idx->shape[d]) * stride;
+                row += (int64_t)(rem % (size_t)idx->shape[d]) * stride;
             rem /= (size_t)idx->shape[d];
             stride *= t->shape[d];
         }
+        for (int c = 0; c < n; c++)
+            base[i + (size_t)c] = row + (dim == last ? 0 : c);
     }
     int flat_t = (int)t->numel, flat_i = (int)idx->numel;
     Tensor* off = uop_const(base, idx->numel * sizeof(int64_t), &flat_i, 1, DTYPE_INT64, t->device);
@@ -1547,15 +1568,23 @@ static void vjp_masked_select(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* 
 
 /** d(pow): da = g*b*a^(b-1), 0 where b=0; db = g*out*ln(a), 0 where a=0 and b>=0. */
 static void vjp_pow(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tensor* b) {
-    Tensor* out  = nd->output;
-    Tensor* da   = uop_mul(uop_mul(g, b), uop_pow(a, uop_sub(b, ad_k(b, 1.0f))));
-    Tensor* db   = uop_mul(uop_mul(g, out), uop_log(a));
-    Tensor* flat = uop_mul(uop_cmpeq(a, ad_k(a, 0.0f)), uop_cmpge(b, ad_k(b, 0.0f)));
-    Tensor* zero = ad_k(g, 0.0f);
-    da           = ad_where(uop_cmpeq(b, ad_k(b, 0.0f)), zero, da);
-    db           = ad_where(flat, zero, db);
-    gm_accum(m, a, unbroadcast(da, a->shape, a->ndim));
-    gm_accum(m, b, unbroadcast(db, b->shape, b->ndim));
+    bool wants_b = gm_wants(m, b);
+    if (gm_wants(m, a)) {
+        Tensor* da = uop_mul(g, b);
+        if (!wants_b && ad_is_fill(b, 2.0f)) {
+            da = uop_mul(da, a);
+        } else {
+            da = uop_mul(da, uop_pow(a, uop_sub(b, ad_k(b, 1.0f))));
+            da = ad_where(uop_cmpeq(b, ad_k(b, 0.0f)), ad_k(g, 0.0f), da);
+        }
+        gm_accum(m, a, unbroadcast(da, a->shape, a->ndim));
+    }
+    if (wants_b) {
+        Tensor* db   = uop_mul(uop_mul(g, nd->output), uop_log(a));
+        Tensor* flat = uop_mul(uop_cmpeq(a, ad_k(a, 0.0f)), uop_cmpge(b, ad_k(b, 0.0f)));
+        db           = ad_where(flat, ad_k(g, 0.0f), db);
+        gm_accum(m, b, unbroadcast(db, b->shape, b->ndim));
+    }
 }
 
 /** d(where): inputs [cond,a,b]; gradient flows only to a and b. */

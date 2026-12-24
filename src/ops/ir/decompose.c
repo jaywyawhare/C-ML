@@ -586,7 +586,9 @@ static int decompose_abs(CMLGraph_t ir, struct IRNode* node) {
 static int decompose_relu(CMLGraph_t ir, struct IRNode* node) {
     Tensor* x    = node->inputs[0];
     Chain c      = chain_like(ir, x);
-    Tensor* zero = chain_fill(&c, 0.0f);
+    Tensor* zero = node->requires_grad
+                       ? chain_push(&c, insert_fill_node(ir, (int[]){1}, 1, 0.0f, DTYPE_FLOAT32))
+                       : chain_fill(&c, 0.0f);
     chain_binary(&c, UOP_MAX, zero, x);
     return chain_commit(&c, node);
 }
@@ -1664,7 +1666,7 @@ static int decompose_pool2d(CMLGraph_t ir, struct IRNode* node) {
 
     UOpType rtype = is_max ? UOP_MAX_REDUCE : UOP_SUM;
     int n = x->shape[0], ch = x->shape[1], h = x->shape[2] + 2 * ph, w = x->shape[3] + 2 * pw;
-    if (!node->requires_grad && kh == sh && kw == sw && h % kh == 0 && w % kw == 0) {
+    if (kh == sh && kw == sw && h % kh == 0 && w % kw == 0) {
         cur = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){n, ch, h / kh, kh, w}, 5);
         cur = chain_reduce_axis(&c, rtype, cur, 3);
         cur = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){n, ch, h / kh, w / kw, kw}, 5);
@@ -1870,6 +1872,26 @@ static pthread_once_t g_lower_pm_once = PTHREAD_ONCE_INIT;
 static bool lower_guard_no_grad(const struct IRNode* node) { return !node->requires_grad; }
 
 /**
+ * Keep bool comparisons whole: only the CPU runs them, and it has a direct kernel.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+static bool lower_guard_not_bool(const struct IRNode* node) {
+    return !node->output || node->output->dtype != DTYPE_BOOL;
+}
+
+/**
+ * Keep subtractions within one signed integer dtype whole; multiplying by -1 only adds passes.
+ * @param node (const struct IRNode*)
+ * @return (bool)
+ */
+static bool lower_guard_not_int(const struct IRNode* node) {
+    DType d = node->num_inputs == 2 ? node->inputs[0]->dtype : DTYPE_FLOAT32;
+    return cml_dtype_is_float(neg_fill_dtype(d)) || node->inputs[1]->dtype != d || !node->output ||
+           node->output->dtype != d;
+}
+
+/**
  * DIV/IDIV/MOD lower through float reciprocals and floors, so only float results may lower.
  * @param node const struct IRNode* candidate node
  * @return bool true if the node's result dtype is floating point
@@ -2002,6 +2024,10 @@ static void lower_pm_build_once(void) {
     lower_rule_register(UOP_SELU, decompose_selu);
     lower_rule_register(UOP_CELU, decompose_celu);
     lower_rule_register(UOP_SOFTSIGN, decompose_softsign);
+    static const UOpType compares[] = {UOP_CMPEQ, UOP_CMPNE, UOP_CMPLE, UOP_CMPGT, UOP_CMPGE};
+    for (size_t i = 0; i < sizeof(compares) / sizeof(compares[0]); i++)
+        g_lower_rules[g_lower_by_op[compares[i]]].guard = lower_guard_not_bool;
+    g_lower_rules[g_lower_by_op[UOP_SUB]].guard              = lower_guard_not_int;
     g_lower_rules[g_lower_by_op[UOP_SIGN]].guard             = lower_guard_no_grad;
     g_lower_rules[g_lower_by_op[UOP_SIGMOID]].guard          = lower_guard_float_no_grad;
     g_lower_rules[g_lower_by_op[UOP_AVGPOOL2D]].guard        = lower_guard_float;

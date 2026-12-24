@@ -1,8 +1,10 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "cml.h"
+#include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "tensor/dtype_access.h"
 #include "test_harness.h"
@@ -249,6 +251,70 @@ static int test_float64_nn_ops(void) {
     return bad == 0;
 }
 
+/** An integer subtraction reaches the CPU as one node instead of a fill, a multiply and an add. */
+static int test_integer_sub_stays_whole(void) {
+    static const DType signed_ints[] = {DTYPE_INT8, DTYPE_INT16, DTYPE_INT32, DTYPE_INT64};
+    for (int d = 0; d < 4; d++) {
+        Tensor* a = typed(signed_ints[d], (double[]){-128, 127, 5}, 1, 3);
+        Tensor* b = typed(signed_ints[d], (double[]){-128, 100, 7}, 1, 3);
+        Tensor* t = uop_sub(a, b);
+        if (!t || !t->ir_node || cml_ir_decompose(t->ir_context) != 0 || !t->ir_node ||
+            t->ir_node->type != UOP_SUB || !HOLDS(t, signed_ints[d], 0, 27, -2))
+            return 0;
+    }
+    return 1;
+}
+
+#define SWEEP 600
+
+/** Casts, selects and minima match the element accessors, with blocks int32 cannot hold. */
+static int test_blocks_match_elements(void) {
+    static const DType types[] = {DTYPE_BOOL,   DTYPE_INT8,    DTYPE_UINT8,  DTYPE_INT16,
+                                  DTYPE_UINT16, DTYPE_INT32,   DTYPE_UINT32, DTYPE_INT64,
+                                  DTYPE_UINT64, DTYPE_FLOAT32, DTYPE_FLOAT64};
+    static const double wide[] = {2147483647.0, -2147483648.0, 4294967296.0, 1e30, NAN, -INFINITY};
+    double small[SWEEP], mixed[SWEEP];
+    for (int i = 0; i < SWEEP; i++) {
+        small[i] = (i * 37 % 251 - 125) * 0.5;
+        mixed[i] = i > 300 && i % 9 == 0 ? wide[i / 9 % 6] : small[SWEEP - 1 - i];
+    }
+    for (int f = 0; f < 11; f++) {
+        Tensor* x   = typed(types[f], small, 1, SWEEP);
+        Tensor* y   = typed(types[f], mixed, 1, SWEEP);
+        Tensor* min = uop_minimum(x, y);
+        Tensor* mf  = uop_masked_fill(x, y, 3.0f);
+        if (!min || !mf || tensor_ensure_executed(min) != 0 || tensor_ensure_executed(mf) != 0)
+            return 0;
+        for (size_t i = 0; i < SWEEP; i++) {
+            double a = cml_load_f64(x->data, i, types[f]), b = cml_load_f64(y->data, i, types[f]);
+            double low  = isnan(b) ? b : (a < b ? a : b);
+            double got  = cml_load_f64(min->data, i, types[f]);
+            double fill = types[f] == DTYPE_BOOL ? 1.0 : 3.0;
+            bool same   = isnan(low) ? isnan(got) : got == low;
+            if ((!same && types[f] != DTYPE_UINT64) ||
+                cml_load_f64(mf->data, i, types[f]) != (b != 0.0 ? fill : a))
+                return 0;
+        }
+        for (int k = 0; k < 11; k++) {
+            Tensor* c = uop_cast(y, types[k]);
+            char want[16], *got = c && tensor_ensure_executed(c) == 0 ? c->data : NULL;
+            size_t esz    = cml_dtype_size(types[k]);
+            bool int_pair = cml_dtype_is_int(types[f]) && cml_dtype_is_int(types[k]);
+            for (size_t i = 0; got && i < SWEEP; i++) {
+                if (int_pair)
+                    cml_store_i64(want, 0, types[k], cml_load_i64(y->data, i, types[f]));
+                else
+                    cml_store_f64(want, 0, types[k], cml_load_f64(y->data, i, types[f]));
+                if (memcmp(want, got + i * esz, esz) != 0)
+                    got = NULL;
+            }
+            if (!got)
+                return 0;
+        }
+    }
+    return 1;
+}
+
 int main(void) {
     cml_init();
     printf("=== Dtype semantics ===\n");
@@ -259,6 +325,8 @@ int main(void) {
     TEST(typed_kernels);
     TEST(empty_operands);
     TEST(float64_nn_ops);
+    TEST(integer_sub_stays_whole);
+    TEST(blocks_match_elements);
     cml_cleanup();
     return TEST_SUMMARY();
 }

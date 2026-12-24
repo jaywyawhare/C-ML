@@ -160,21 +160,25 @@ Tensor* uop_adaptive_pool_nd(Tensor* x, int nspatial, const int* out_size, bool 
             if (j == dim)
                 split[k++] = width;
         }
-        size_t cells   = (size_t)out * width;
+        bool even = len % out == 0;
+        int rows = even ? 1 : out, cols = even ? 1 : width;
+        size_t cells   = (size_t)rows * cols;
         int* index     = cml_malloc(cells * sizeof(int));
         float* weights = cml_malloc(cells * sizeof(float));
-        for (int o = 0; index && weights && o < out; o++) {
+        for (int o = 0; index && weights && o < rows; o++) {
             int lo = (int)((long)o * len / out);
             int n  = (int)((((long)o + 1) * len + out - 1) / out) - lo;
-            for (int j = 0; j < width; j++) {
-                index[o * width + j]   = lo + (j < n ? j : 0);
-                weights[o * width + j] = j < n ? 1.0f / (float)n : 0.0f;
+            for (int j = 0; j < cols; j++) {
+                index[o * cols + j]   = lo + (j < n ? j : 0);
+                weights[o * cols + j] = j < n ? 1.0f / (float)n : 0.0f;
             }
         }
         int nd = x->ndim, ws[17];
         for (int j = 0; j <= nd; j++)
-            ws[j] = j == dim ? out : (j == dim + 1 ? width : 1);
-        Tensor* t = index && weights ? uop_index_select(x, dim, index, (int)cells) : NULL;
+            ws[j] = j == dim ? rows : (j == dim + 1 ? cols : 1);
+        Tensor* t = !index || !weights ? NULL
+                    : even             ? x
+                                       : uop_index_select(x, dim, index, (int)cells);
         t         = t ? uop_reshape_to(t, split, nd + 1) : NULL;
         if (t && !is_max) {
             Tensor* w =
