@@ -15,7 +15,7 @@ CMLLLVMBackend* cml_llvm_backend_init(void);
 void cml_llvm_backend_destroy(CMLLLVMBackend* backend);
 
 /**
- * Compile and run the graph's unexecuted nodes, falling back to the interpreter per node.
+ * Run the graph's unexecuted nodes, falling back to the interpreter per node.
  * @param backend (CMLLLVMBackend*)
  * @param ir (CMLGraph_t)
  * @return (int) - 0 on success, -1 on error

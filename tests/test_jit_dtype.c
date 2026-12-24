@@ -6,6 +6,7 @@
 #include "ops/uops.h"
 #include "ops/ir/context.h"
 #include "ops/ir/llvm/llvm_backend.h"
+#include "llvm_hot.h"
 #include <string.h>
 
 int main(void) {
@@ -29,10 +30,8 @@ int main(void) {
     Tensor* m   = uop_mul(a, b);
     Tensor* n   = uop_neg(a);
 
-    CMLGraph_t ir = cml_ir_get_or_create_context();
-    int rc        = cml_llvm_execute(be, ir);
-
-    int ok = rc == 0 && c->data && c->dtype == DTYPE_FLOAT64;
+    int ok = runs_compiled(be, c, HOT_CALLS) && runs_compiled(be, m, HOT_CALLS) &&
+             runs_compiled(be, n, HOT_CALLS) && c->data && c->dtype == DTYPE_FLOAT64;
     if (ok) {
         const double* cd = (const double*)c->data;
         const double* md = (const double*)m->data;
@@ -42,15 +41,15 @@ int main(void) {
     }
     CHECK("jit_f64_elementwise", ok);
 
-    float xf[] = {1.0f, 2.0f, 3.0f};
-    float yf[] = {4.0f, 5.0f, 6.0f};
-    Tensor* x  = tensor_from_data(xf, (int[]){3}, 1, &cpu_f32);
-    Tensor* y  = tensor_from_data(yf, (int[]){3}, 1, &cpu_f32);
-    Tensor* z  = uop_add(x, y);
-    cml_llvm_execute(be, cml_ir_get_or_create_context());
+    float xf[]      = {1.0f, 2.0f, 3.0f};
+    float yf[]      = {4.0f, 5.0f, 6.0f};
+    Tensor* x       = tensor_from_data(xf, (int[]){3}, 1, &cpu_f32);
+    Tensor* y       = tensor_from_data(yf, (int[]){3}, 1, &cpu_f32);
+    Tensor* z       = uop_add(x, y);
+    int zok         = runs_compiled(be, z, HOT_CALLS);
     const float* zd = (const float*)z->data;
-    CHECK("jit_f32_still_works",
-          z->dtype == DTYPE_FLOAT32 && zd && zd[0] == 5.0f && zd[1] == 7.0f && zd[2] == 9.0f);
+    CHECK("jit_f32_still_works", zok && z->dtype == DTYPE_FLOAT32 && zd && zd[0] == 5.0f &&
+                                     zd[1] == 7.0f && zd[2] == 9.0f);
 
     float rv[]       = {1, 2, 3, 4, 5, 6};
     Tensor* rt       = tensor_from_data(rv, (int[]){2, 3}, 2, &cpu_f32);
@@ -95,8 +94,8 @@ int main(void) {
     Tensor* l0   = tensor_from_data(la, (int[]){2}, 1, &cpu_i64);
     Tensor* l1   = tensor_from_data(lb, (int[]){2}, 1, &cpu_i64);
     Tensor* lmul = uop_mul(l0, l1);
-    cml_llvm_execute(be, cml_ir_get_or_create_context());
-    int iok = isum->data && ineg->data && lmul->data;
+    int iok      = runs_compiled(be, isum, HOT_CALLS) && runs_compiled(be, ineg, HOT_CALLS) &&
+              runs_compiled(be, lmul, HOT_CALLS) && isum->data && ineg->data && lmul->data;
     if (iok) {
         const int32_t* s  = (const int32_t*)isum->data;
         const int32_t* n2 = (const int32_t*)ineg->data;
