@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1504,49 +1505,117 @@ static int exec_cumulative(struct IRNode* node, Tensor* out) {
 }
 
 typedef struct {
-    double f;
-    int64_t i;
+    uint64_t bits;
     size_t at;
 } SortKey;
 
+#define SORT_RADIX_MIN 64
+#define SORT_WORK 16
+
 /**
- * Strict ascending order of two sort keys, with NaN above every number.
- * @param x (const SortKey*)
- * @param y (const SortKey*)
- * @return (bool)
+ * Map an element to bits whose unsigned order is its sort order, with every NaN equal and on top.
+ * @param d (const void*)
+ * @param i (size_t)
+ * @param dt (DType)
+ * @return (uint64_t)
  */
-static bool key_less(const SortKey* x, const SortKey* y) {
-    if (y->f != y->f)
-        return x->f == x->f;
-    return x->f < y->f || (x->f == y->f && x->i < y->i);
+static inline uint64_t sort_bits(const void* d, size_t i, DType dt) {
+    if (!cml_dtype_is_float(dt)) {
+        uint64_t v = (uint64_t)cml_load_i64(d, i, dt);
+        return dt == DTYPE_UINT64 ? v : v ^ (1ULL << 63);
+    }
+    double f = cml_load_f64(d, i, dt);
+    if (f != f)
+        return UINT64_MAX;
+    f = f == 0.0 ? 0.0 : f;
+    uint64_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u >> 63 ? ~u : u | (1ULL << 63);
 }
 
 /**
- * Stable bottom-up merge sort.
+ * Stable ascending sort by bits: insertion for short runs, else a radix pass per differing byte.
  * @param keys (SortKey*) sorted in place
  * @param scratch (SortKey*) room for @p n keys
  * @param n (size_t)
- * @param desc (bool)
  * @return (void)
  */
-static void sort_keys(SortKey* keys, SortKey* scratch, size_t n, bool desc) {
-    SortKey *from = keys, *to = scratch;
-    for (size_t width = 1; width < n; width *= 2) {
-        for (size_t lo = 0; lo < n; lo += 2 * width) {
-            size_t mid = lo + width < n ? lo + width : n, hi = mid + width < n ? mid + width : n;
-            size_t l = lo, r = mid;
-            for (size_t o = lo; o < hi; o++) {
-                bool right = l == mid || (r < hi && (desc ? key_less(&from[l], &from[r])
-                                                          : key_less(&from[r], &from[l])));
-                to[o]      = from[right ? r++ : l++];
-            }
+static void sort_keys(SortKey* keys, SortKey* scratch, size_t n) {
+    if (n < SORT_RADIX_MIN) {
+        for (size_t i = 1; i < n; i++) {
+            SortKey k = keys[i];
+            size_t j  = i;
+            for (; j > 0 && keys[j - 1].bits > k.bits; j--)
+                keys[j] = keys[j - 1];
+            keys[j] = k;
         }
+        return;
+    }
+    uint64_t differ = 0;
+    for (size_t i = 1; i < n; i++)
+        differ |= keys[i].bits ^ keys[0].bits;
+    SortKey *from = keys, *to = scratch;
+    for (int shift = 0; shift < 64; shift += 8) {
+        if (!(differ >> shift & 255))
+            continue;
+        size_t next[256] = {0};
+        for (size_t i = 0; i < n; i++)
+            next[from[i].bits >> shift & 255]++;
+        for (size_t b = 0, sum = 0; b < 256; b++) {
+            size_t c = next[b];
+            next[b]  = sum;
+            sum += c;
+        }
+        for (size_t i = 0; i < n; i++)
+            to[next[from[i].bits >> shift & 255]++] = from[i];
         SortKey* swap = from;
         from          = to;
         to            = swap;
     }
     if (from != keys)
         memcpy(keys, from, n * sizeof(*keys));
+}
+
+typedef struct {
+    const Tensor* in;
+    Tensor* out;
+    size_t cnt, inner, k;
+    bool desc, want_idx;
+    atomic_bool failed;
+} OrderJob;
+
+/**
+ * Order lanes [start, end) and write the first k values or indices of each.
+ * @param data (void*) - OrderJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void order_task(void* data, size_t start, size_t end) {
+    OrderJob* j     = data;
+    const Tensor* a = j->in;
+    size_t esz      = cml_dtype_size(a->dtype);
+    uint64_t flip   = j->desc ? UINT64_MAX : 0;
+    SortKey* keys   = start < end ? cml_malloc(2 * j->cnt * sizeof(SortKey)) : NULL;
+    if (!keys) {
+        if (start < end)
+            atomic_store(&j->failed, true);
+        return;
+    }
+    for (size_t lane = start; lane < end; lane++) {
+        size_t m = lane % j->inner, slab = lane - m, base = slab * j->cnt + m;
+        for (size_t i = 0; i < j->cnt; i++)
+            keys[i] = (SortKey){sort_bits(a->data, base + i * j->inner, a->dtype) ^ flip, i};
+        sort_keys(keys, keys + j->cnt, j->cnt);
+        for (size_t i = 0; i < j->k; i++) {
+            size_t oi = slab * j->k + i * j->inner + m;
+            if (j->want_idx)
+                cml_store_f64(j->out->data, oi, j->out->dtype, (double)keys[i].at);
+            else
+                ELEM_COPY(j->out->data, oi, a->data, base + keys[i].at * j->inner, esz);
+        }
+    }
+    cml_free(keys);
 }
 
 /**
@@ -1588,32 +1657,9 @@ static int exec_order(struct IRNode* node, Tensor* out) {
         k = cnt;
     if (cnt == 0)
         return 0;
-    SortKey* keys = cml_malloc(2 * cnt * sizeof(SortKey));
-    if (!keys)
-        return -1;
-    bool is_float = cml_dtype_is_float(a->dtype);
-    for (size_t o = 0; o < outer; o++)
-        for (size_t m = 0; m < inner; m++) {
-            size_t base = o * cnt * inner + m;
-            for (size_t j = 0; j < cnt; j++) {
-                size_t at = base + j * inner;
-                int64_t v = is_float ? 0 : cml_load_i64(a->data, at, a->dtype);
-                keys[j]   = (SortKey){.f  = is_float ? cml_load_f64(a->data, at, a->dtype) : 0.0,
-                                      .i  = a->dtype == DTYPE_UINT64 ? v ^ INT64_MIN : v,
-                                      .at = j};
-            }
-            sort_keys(keys, keys + cnt, cnt, desc);
-            for (size_t i = 0; i < k; i++) {
-                size_t oi = (o * k + i) * inner + m;
-                if (want_idx)
-                    cml_store_f64(out->data, oi, out->dtype, (double)keys[i].at);
-                else
-                    ELEM_COPY(out->data, oi, a->data, base + keys[i].at * inner,
-                              cml_dtype_size(a->dtype));
-            }
-        }
-    cml_free(keys);
-    return 0;
+    OrderJob job = {a, out, cnt, inner, k, desc, want_idx, false};
+    cpu_parallel(order_task, &job, outer * inner, a->numel * SORT_WORK);
+    return atomic_load(&job.failed) ? -1 : 0;
 }
 
 static int exec_compute(struct IRNode* node, Tensor* out) {
