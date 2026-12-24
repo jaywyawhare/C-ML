@@ -7,7 +7,7 @@
 int main(void) {
     cml_init();
 
-    CMLGraph_t ir = cml_ir_new(IR_TARGET_CUDA);
+    CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
     if (!ir) {
         fprintf(stderr, "Failed to create IR context\n");
         cml_cleanup();
@@ -43,6 +43,22 @@ int main(void) {
     Tensor* d = tensor_mul(c, a);
     Tensor* e = tensor_exp(d);
 
+    cml_ir_disable_auto_capture();
+
+    char* captured = cml_ir_to_string(ir);
+    if (captured) {
+        printf("\nCaptured graph:\n%s", captured);
+        cml_free(captured);
+    }
+
+    cml_ir_optimize(ir);
+
+    char* optimized = cml_ir_to_string(ir);
+    if (optimized) {
+        printf("\nAfter optimization:\n%s", optimized);
+        cml_free(optimized);
+    }
+
     printf("\nExecuting graph on CPU to verify results...\n");
     float* result_data = (float*)tensor_data_ptr(e);
 
@@ -61,14 +77,6 @@ int main(void) {
         printf("Failed to execute graph!\n");
     }
 
-    cml_ir_optimize(ir);
-
-    char* cuda_code = cml_ir_compile(ir, NULL);
-    if (cuda_code) {
-        printf("\nGenerated CUDA code (after optimization/fusion):\n%s\n", cuda_code);
-        cml_free(cuda_code);
-    }
-
     if (e)
         tensor_free(e);
     if (d)
@@ -78,7 +86,6 @@ int main(void) {
     tensor_free(b);
     tensor_free(a);
 
-    cml_ir_disable_auto_capture();
     cml_ir_free(ir);
     cml_cleanup();
 

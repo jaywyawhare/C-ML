@@ -12,7 +12,7 @@ int main(void) {
 
     printf("Comprehensive Fusion Example\n\n");
 
-    CMLGraph_t ir = cml_ir_new(IR_TARGET_CUDA);
+    CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
     if (!ir) {
         fprintf(stderr, "Failed to create IR context\n");
         cml_cleanup();
@@ -52,15 +52,15 @@ int main(void) {
 
     printf("\nCreating computation graph\n");
 
-    printf("\n1. FUSION_FMA test: result1 = a * b + c\n");
+    printf("\n1. Multiply and add: result1 = a * b + c\n");
     Tensor* mul_ab  = tensor_mul(a, b);
     Tensor* result1 = tensor_add(mul_ab, c);
 
     printf("2. Long chain test: result2 = sqrt(exp(log(a + c)))\n");
-    Tensor* add_ac     = tensor_add(a, c);
-    Tensor* log_chain  = tensor_log(add_ac);
-    Tensor* exp_chain  = tensor_exp(log_chain);
-    Tensor* result2    = tensor_sqrt(exp_chain);
+    Tensor* add_ac    = tensor_add(a, c);
+    Tensor* log_chain = tensor_log(add_ac);
+    Tensor* exp_chain = tensor_exp(log_chain);
+    Tensor* result2   = tensor_sqrt(exp_chain);
 
     printf("3. Complex chain: result3 = exp((a*c)/(b+c)) - sqrt(b)\n");
     Tensor* mul_ac     = tensor_mul(a, c);
@@ -75,7 +75,7 @@ int main(void) {
     Tensor* dead_add = tensor_add(dead_mul, a);
     Tensor* dead_exp = tensor_exp(dead_add);
 
-    printf("5. NEG fusion test: result4 = exp(-a) + log(b)\n");
+    printf("5. Negate, exp and log: result4 = exp(-a) + log(b)\n");
     Tensor* neg_a     = tensor_neg(a);
     Tensor* exp_neg_a = tensor_exp(neg_a);
     Tensor* log_b     = tensor_log(b);
@@ -99,63 +99,10 @@ int main(void) {
     Tensor* sum4         = tensor_add(sum3, result5);
     Tensor* final_result = tensor_add(sum4, result6);
 
-    printf("\nExecuting computation graphs\n");
-
-    float* r1 = (float*)tensor_data_ptr(result1);
-    float* r2 = (float*)tensor_data_ptr(result2);
-    float* r3 = (float*)tensor_data_ptr(result3);
-    float* r4 = (float*)tensor_data_ptr(result4);
-    float* r5 = (float*)tensor_data_ptr(result5);
-    float* r6 = (float*)tensor_data_ptr(result6);
-    float* rf = (float*)tensor_data_ptr(final_result);
-
-    int ok = 1;
-    if (!r1 || !r2 || !r3 || !r4 || !r5 || !r6 || !rf) {
-        printf("ERROR: One or more results returned NULL\n");
-        if (!r1) printf("  result1 is NULL\n");
-        if (!r2) printf("  result2 is NULL\n");
-        if (!r3) printf("  result3 is NULL\n");
-        if (!r4) printf("  result4 is NULL\n");
-        if (!r5) printf("  result5 is NULL\n");
-        if (!r6) printf("  result6 is NULL\n");
-        if (!rf) printf("  final_result is NULL\n");
-        ok = 0;
-    }
-
-    if (ok) {
-        printf("\nResults (first 4 elements):\n");
-        printf("result1[0-3]: [%.4f, %.4f, %.4f, %.4f]\n",
-               (double)r1[0], (double)r1[1], (double)r1[2], (double)r1[3]);
-        printf("result2[0-3]: [%.4f, %.4f, %.4f, %.4f]\n",
-               (double)r2[0], (double)r2[1], (double)r2[2], (double)r2[3]);
-        printf("result3[0-3]: [%.4f, %.4f, %.4f, %.4f]\n",
-               (double)r3[0], (double)r3[1], (double)r3[2], (double)r3[3]);
-        printf("result4[0-3]: [%.4f, %.4f, %.4f, %.4f]\n",
-               (double)r4[0], (double)r4[1], (double)r4[2], (double)r4[3]);
-        printf("result5[0-3]: [%.4f, %.4f, %.4f, %.4f]\n",
-               (double)r5[0], (double)r5[1], (double)r5[2], (double)r5[3]);
-        printf("result6[0-3]: [%.4f, %.4f, %.4f, %.4f]\n",
-               (double)r6[0], (double)r6[1], (double)r6[2], (double)r6[3]);
-
-        printf("\nVerification:\n");
-        int pass = 1;
-        for (int i = 0; i < 4; i++) {
-            float ai = a_data[i], bi = b_data[i], ci = c_data[i];
-
-            float e1 = ai * bi + ci;
-            int ok1 = fabsf(r1[i] - e1) < 1e-3f;
-            if (!ok1) { printf("  FAIL result1[%d]: got=%.4f expected=%.4f\n", i, (double)r1[i], (double)e1); pass = 0; }
-
-            float e2 = sqrtf(ai + ci);
-            int ok2 = fabsf(r2[i] - e2) < 0.01f;
-            if (!ok2) { printf("  FAIL result2[%d]: got=%.4f expected=%.4f\n", i, (double)r2[i], (double)e2); pass = 0; }
-
-            float e6 = ai + bi * ci;
-            int ok6 = fabsf(r6[i] - e6) < 1e-3f;
-            if (!ok6) { printf("  FAIL result6[%d]: got=%.4f expected=%.4f\n", i, (double)r6[i], (double)e6); pass = 0; }
-        }
-        if (pass) printf("  All verifications passed!\n");
-    }
+    Tensor* results[] = {result1, result2, result3, result4, result5, result6, final_result};
+    for (int i = 0; i < 7; i++)
+        tensor_pin(results[i]);
+    cml_ir_disable_auto_capture();
 
     printf("\nExporting kernel analysis\n");
     char* raw_json = cml_ir_export_kernel_analysis(ir, false);
@@ -193,42 +140,114 @@ int main(void) {
         cml_free(ir_str);
     }
 
-    tensor_free(final_result);
+    printf("\nExecuting the optimized graph\n");
+
+    float* r1 = (float*)tensor_data_ptr(result1);
+    float* r2 = (float*)tensor_data_ptr(result2);
+    float* r3 = (float*)tensor_data_ptr(result3);
+    float* r4 = (float*)tensor_data_ptr(result4);
+    float* r5 = (float*)tensor_data_ptr(result5);
+    float* r6 = (float*)tensor_data_ptr(result6);
+    float* rf = (float*)tensor_data_ptr(final_result);
+
+    int ok = 1;
+    if (!r1 || !r2 || !r3 || !r4 || !r5 || !r6 || !rf) {
+        printf("ERROR: One or more results returned NULL\n");
+        if (!r1)
+            printf("  result1 is NULL\n");
+        if (!r2)
+            printf("  result2 is NULL\n");
+        if (!r3)
+            printf("  result3 is NULL\n");
+        if (!r4)
+            printf("  result4 is NULL\n");
+        if (!r5)
+            printf("  result5 is NULL\n");
+        if (!r6)
+            printf("  result6 is NULL\n");
+        if (!rf)
+            printf("  final_result is NULL\n");
+        ok = 0;
+    }
+
+    if (ok) {
+        printf("\nResults (first 4 elements):\n");
+        printf("result1[0-3]: [%.4f, %.4f, %.4f, %.4f]\n", (double)r1[0], (double)r1[1],
+               (double)r1[2], (double)r1[3]);
+        printf("result2[0-3]: [%.4f, %.4f, %.4f, %.4f]\n", (double)r2[0], (double)r2[1],
+               (double)r2[2], (double)r2[3]);
+        printf("result3[0-3]: [%.4f, %.4f, %.4f, %.4f]\n", (double)r3[0], (double)r3[1],
+               (double)r3[2], (double)r3[3]);
+        printf("result4[0-3]: [%.4f, %.4f, %.4f, %.4f]\n", (double)r4[0], (double)r4[1],
+               (double)r4[2], (double)r4[3]);
+        printf("result5[0-3]: [%.4f, %.4f, %.4f, %.4f]\n", (double)r5[0], (double)r5[1],
+               (double)r5[2], (double)r5[3]);
+        printf("result6[0-3]: [%.4f, %.4f, %.4f, %.4f]\n", (double)r6[0], (double)r6[1],
+               (double)r6[2], (double)r6[3]);
+
+        printf("\nVerification:\n");
+        int pass = 1;
+        for (int i = 0; i < 4; i++) {
+            float ai = a_data[i], bi = b_data[i], ci = c_data[i];
+
+            float e1 = ai * bi + ci;
+            int ok1  = fabsf(r1[i] - e1) < 1e-3f;
+            if (!ok1) {
+                printf("  FAIL result1[%d]: got=%.4f expected=%.4f\n", i, (double)r1[i],
+                       (double)e1);
+                pass = 0;
+            }
+
+            float e2 = sqrtf(ai + ci);
+            int ok2  = fabsf(r2[i] - e2) < 0.01f;
+            if (!ok2) {
+                printf("  FAIL result2[%d]: got=%.4f expected=%.4f\n", i, (double)r2[i],
+                       (double)e2);
+                pass = 0;
+            }
+
+            float e6 = ai + bi * ci;
+            int ok6  = fabsf(r6[i] - e6) < 1e-3f;
+            if (!ok6) {
+                printf("  FAIL result6[%d]: got=%.4f expected=%.4f\n", i, (double)r6[i],
+                       (double)e6);
+                pass = 0;
+            }
+        }
+        if (pass)
+            printf("  All verifications passed!\n");
+    }
+
+    for (int i = 0; i < 7; i++)
+        tensor_release(results[i]);
     tensor_free(sum4);
     tensor_free(sum3);
     tensor_free(sum2);
     tensor_free(sum1);
-    tensor_free(result6);
     tensor_free(mul_bc);
-    tensor_free(result5);
     tensor_free(exp_long);
     tensor_free(log_long);
     tensor_free(sqrt_long1);
     tensor_free(add_ab);
-    tensor_free(result4);
     tensor_free(log_b);
     tensor_free(exp_neg_a);
     tensor_free(neg_a);
     tensor_free(dead_exp);
     tensor_free(dead_add);
     tensor_free(dead_mul);
-    tensor_free(result3);
     tensor_free(sqrt_b);
     tensor_free(exp_result);
     tensor_free(div_result);
     tensor_free(add_bc);
     tensor_free(mul_ac);
-    tensor_free(result2);
     tensor_free(exp_chain);
     tensor_free(log_chain);
     tensor_free(add_ac);
-    tensor_free(result1);
     tensor_free(mul_ab);
     tensor_free(c);
     tensor_free(b);
     tensor_free(a);
 
-    cml_ir_disable_auto_capture();
     cml_ir_free(ir);
     cml_cleanup();
 
