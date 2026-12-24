@@ -79,21 +79,23 @@ static void dequantize_q8_0(const void* src, float* dst, size_t num_blocks) {
 }
 
 /**
- * Unpack the 12-byte packed 6-bit sub-block scales and mins used by K-quants.
- * @param sc_raw (const uint8_t*)
- * @param sc (uint8_t*)
- * @param mn (uint8_t*)
+ * Scales and mins of a K-quant super-block: packed 6-bit values times the block's d and dmin.
+ * @param sc_raw (const uint8_t*) - 12 packed bytes
+ * @param d (float)
+ * @param dmin (float)
+ * @param sc (float*) - receives 8 scales
+ * @param mn (float*) - receives 8 mins
  * @return (void)
  */
-static void unpack_k_scales(const uint8_t* sc_raw, uint8_t* sc, uint8_t* mn) {
+static void unpack_k_scales(const uint8_t* sc_raw, float d, float dmin, float* sc, float* mn) {
     for (int i = 0; i < 4; i++) {
-        sc[i] = sc_raw[i] & 0x3Fu;
-        mn[i] = sc_raw[i + 4] & 0x3Fu;
+        sc[i] = d * (float)(sc_raw[i] & 0x3Fu);
+        mn[i] = dmin * (float)(sc_raw[i + 4] & 0x3Fu);
     }
     for (int i = 4; i < 8; i++) {
         const int j = i - 4;
-        sc[i]       = (uint8_t)((sc_raw[j + 8] & 0x0Fu) | ((sc_raw[j] >> 6) << 4));
-        mn[i]       = (uint8_t)((sc_raw[j + 8] >> 4) | ((sc_raw[j + 4] >> 6) << 4));
+        sc[i]       = d * (float)((sc_raw[j + 8] & 0x0Fu) | ((sc_raw[j] >> 6) << 4));
+        mn[i]       = dmin * (float)((sc_raw[j + 8] >> 4) | ((sc_raw[j + 4] >> 6) << 4));
     }
 }
 
@@ -108,21 +110,16 @@ static void dequantize_q4_k(const void* src, float* dst, size_t num_blocks) {
     const BlockQ4_K* blocks = (const BlockQ4_K*)src;
 
     for (size_t b = 0; b < num_blocks; b++) {
-        const BlockQ4_K* blk  = &blocks[b];
-        const float d         = fp16_to_float(blk->d);
-        const float dmin      = fp16_to_float(blk->dmin);
-        const uint8_t* sc_raw = blk->scales;
-
-        uint8_t sc[8];
-        uint8_t mn[8];
-        unpack_k_scales(sc_raw, sc, mn);
+        const BlockQ4_K* blk = &blocks[b];
+        float sc[8], mn[8];
+        unpack_k_scales(blk->scales, fp16_to_float(blk->d), fp16_to_float(blk->dmin), sc, mn);
 
         for (int j = 0; j < 4; j++) {
             const uint8_t* q = blk->qs + j * 32;
-            const float d1   = d * (float)sc[2 * j];
-            const float m1   = dmin * (float)mn[2 * j];
-            const float d2   = d * (float)sc[2 * j + 1];
-            const float m2   = dmin * (float)mn[2 * j + 1];
+            const float d1   = sc[2 * j];
+            const float m1   = mn[2 * j];
+            const float d2   = sc[2 * j + 1];
+            const float m2   = mn[2 * j + 1];
             float* y         = dst + b * QK_K + j * 64;
             for (int l = 0; l < 32; l++) {
                 y[l]      = (float)(q[l] & 0x0Fu) * d1 - m1;
@@ -143,21 +140,16 @@ static void dequantize_q5_k(const void* src, float* dst, size_t num_blocks) {
     const BlockQ5_K* blocks = (const BlockQ5_K*)src;
 
     for (size_t b = 0; b < num_blocks; b++) {
-        const BlockQ5_K* blk  = &blocks[b];
-        const float d         = fp16_to_float(blk->d);
-        const float dmin      = fp16_to_float(blk->dmin);
-        const uint8_t* sc_raw = blk->scales;
-
-        uint8_t sc[8];
-        uint8_t mn[8];
-        unpack_k_scales(sc_raw, sc, mn);
+        const BlockQ5_K* blk = &blocks[b];
+        float sc[8], mn[8];
+        unpack_k_scales(blk->scales, fp16_to_float(blk->d), fp16_to_float(blk->dmin), sc, mn);
 
         for (int j = 0; j < 4; j++) {
             const uint8_t* q = blk->qs + j * 32;
-            const float d1   = d * (float)sc[2 * j];
-            const float m1   = dmin * (float)mn[2 * j];
-            const float d2   = d * (float)sc[2 * j + 1];
-            const float m2   = dmin * (float)mn[2 * j + 1];
+            const float d1   = sc[2 * j];
+            const float m1   = mn[2 * j];
+            const float d2   = sc[2 * j + 1];
+            const float m2   = mn[2 * j + 1];
             const uint8_t u1 = (uint8_t)(1u << (2 * j));
             const uint8_t u2 = (uint8_t)(2u << (2 * j));
             float* y         = dst + b * QK_K + j * 64;
@@ -468,18 +460,15 @@ static void q4k_matmul_cols(void* data, size_t start, size_t end) {
             float acc         = 0.0f;
             for (int b = 0; b < kb; b++) {
                 const BlockQ4_K* blk = &row[b];
-                const float d        = fp16_to_float(blk->d);
-                const float dmin     = fp16_to_float(blk->dmin);
-                uint8_t sc[8], mn[8];
-                unpack_k_scales(blk->scales, sc, mn);
+                float sc[8], mn[8];
+                unpack_k_scales(blk->scales, fp16_to_float(blk->d), fp16_to_float(blk->dmin), sc,
+                                mn);
                 for (int j = 0; j < 4; j++) {
                     const uint8_t* q  = blk->qs + j * 32;
                     const float* xb   = x + b * QK_K + j * 64;
                     const float* sums = xsum + b * 8 + j * 2;
-                    acc += d * (float)sc[2 * j] * q4k_dot32(q, xb, 0) -
-                           dmin * (float)mn[2 * j] * sums[0];
-                    acc += d * (float)sc[2 * j + 1] * q4k_dot32(q, xb + 32, 4) -
-                           dmin * (float)mn[2 * j + 1] * sums[1];
+                    acc += sc[2 * j] * q4k_dot32(q, xb, 0) - mn[2 * j] * sums[0];
+                    acc += sc[2 * j + 1] * q4k_dot32(q, xb + 32, 4) - mn[2 * j + 1] * sums[1];
                 }
             }
             job->y[(size_t)mi * job->n + ni] = acc;

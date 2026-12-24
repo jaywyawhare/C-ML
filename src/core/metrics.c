@@ -2,6 +2,7 @@
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
 #include <math.h>
+#include <stdbool.h>
 #include <stdlib.h>
 
 /**
@@ -730,14 +731,17 @@ float cml_log_loss(const int* y_true, const float* y_prob, int n, int num_classe
     return (float)(sum / n);
 }
 
-/** Balanced accuracy: the macro average of per-class recall over classes with support.
+/**
+ * Mean over classes with a nonzero denominator of the per-class recall or Jaccard index.
  * @param y_true (const int*)
  * @param y_pred (const int*)
  * @param n (int)
  * @param num_classes (int)
+ * @param jaccard (bool)
  * @return (float)
  */
-float cml_balanced_accuracy(const int* y_true, const int* y_pred, int n, int num_classes) {
+static float macro_class_score(const int* y_true, const int* y_pred, int n, int num_classes,
+                               bool jaccard) {
     CMLConfusionMatrix* cm = cml_confusion_matrix(y_true, y_pred, n, num_classes);
     if (!cm)
         return 0.0f;
@@ -746,13 +750,25 @@ float cml_balanced_accuracy(const int* y_true, const int* y_pred, int n, int num
     for (int c = 0; c < num_classes; c++) {
         long tp, fp, fn, support;
         class_counts(cm, c, &tp, &fp, &fn, &support);
-        if (support > 0) {
-            sum += (double)tp / support;
+        long denom = jaccard ? tp + fp + fn : support;
+        if (denom > 0) {
+            sum += (double)tp / denom;
             present++;
         }
     }
     cml_confusion_matrix_free(cm);
     return present ? (float)(sum / present) : 0.0f;
+}
+
+/** Balanced accuracy: the macro average of per-class recall over classes with support.
+ * @param y_true (const int*)
+ * @param y_pred (const int*)
+ * @param n (int)
+ * @param num_classes (int)
+ * @return (float)
+ */
+float cml_balanced_accuracy(const int* y_true, const int* y_pred, int n, int num_classes) {
+    return macro_class_score(y_true, y_pred, n, num_classes, false);
 }
 
 /** Macro-averaged Jaccard score (intersection over union) over classes with non-empty union.
@@ -763,22 +779,7 @@ float cml_balanced_accuracy(const int* y_true, const int* y_pred, int n, int num
  * @return (float)
  */
 float cml_jaccard_score(const int* y_true, const int* y_pred, int n, int num_classes) {
-    CMLConfusionMatrix* cm = cml_confusion_matrix(y_true, y_pred, n, num_classes);
-    if (!cm)
-        return 0.0f;
-    double sum  = 0.0;
-    int present = 0;
-    for (int c = 0; c < num_classes; c++) {
-        long tp, fp, fn, support;
-        class_counts(cm, c, &tp, &fp, &fn, &support);
-        long uni = tp + fp + fn;
-        if (uni > 0) {
-            sum += (double)tp / uni;
-            present++;
-        }
-    }
-    cml_confusion_matrix_free(cm);
-    return present ? (float)(sum / present) : 0.0f;
+    return macro_class_score(y_true, y_pred, n, num_classes, true);
 }
 
 /** Hamming loss: the fraction of labels that are misclassified (1 - accuracy).

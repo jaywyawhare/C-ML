@@ -756,52 +756,32 @@ static float* nifti_read_volume(const char* path, int* dims_out, int* ndim_out) 
         return NULL;
     }
 
+    size_t elem = hdr.datatype == 4   ? sizeof(short)
+                  : hdr.datatype == 2 ? sizeof(unsigned char)
+                  : hdr.datatype == 8 ? sizeof(int)
+                                      : 0;
+    bool ok     = false;
     if (hdr.datatype == 16) {
-        if (fread(data, sizeof(float), nvox, f) != nvox) {
-            cml_free(data);
-            fclose(f);
-            return NULL;
-        }
-    } else if (hdr.datatype == 4) {
-        short* raw = cml_malloc(nvox * sizeof(short));
-        if (!raw || fread(raw, sizeof(short), nvox, f) != nvox) {
-            cml_free(raw);
-            cml_free(data);
-            fclose(f);
-            return NULL;
-        }
-        for (size_t i = 0; i < nvox; i++)
-            data[i] = (float)raw[i];
+        ok = fread(data, sizeof(float), nvox, f) == nvox;
+    } else if (elem) {
+        void* raw = cml_malloc(nvox * elem);
+        ok        = raw && fread(raw, elem, nvox, f) == nvox;
+        if (ok && hdr.datatype == 4)
+            for (size_t i = 0; i < nvox; i++)
+                data[i] = (float)((const short*)raw)[i];
+        else if (ok && hdr.datatype == 2)
+            for (size_t i = 0; i < nvox; i++)
+                data[i] = (float)((const unsigned char*)raw)[i];
+        else if (ok)
+            for (size_t i = 0; i < nvox; i++)
+                data[i] = (float)((const int*)raw)[i];
         cml_free(raw);
-    } else if (hdr.datatype == 2) {
-        unsigned char* raw = cml_malloc(nvox);
-        if (!raw || fread(raw, 1, nvox, f) != nvox) {
-            cml_free(raw);
-            cml_free(data);
-            fclose(f);
-            return NULL;
-        }
-        for (size_t i = 0; i < nvox; i++)
-            data[i] = (float)raw[i];
-        cml_free(raw);
-    } else if (hdr.datatype == 8) {
-        int* raw = cml_malloc(nvox * sizeof(int));
-        if (!raw || fread(raw, sizeof(int), nvox, f) != nvox) {
-            cml_free(raw);
-            cml_free(data);
-            fclose(f);
-            return NULL;
-        }
-        for (size_t i = 0; i < nvox; i++)
-            data[i] = (float)raw[i];
-        cml_free(raw);
-    } else {
+    }
+    fclose(f);
+    if (!ok) {
         cml_free(data);
-        fclose(f);
         return NULL;
     }
-
-    fclose(f);
     if (hdr.scl_slope != 0.0f && isfinite(hdr.scl_slope) && isfinite(hdr.scl_inter) &&
         (hdr.scl_slope != 1.0f || hdr.scl_inter != 0.0f))
         for (size_t i = 0; i < nvox; i++)

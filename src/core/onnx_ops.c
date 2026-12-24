@@ -542,6 +542,23 @@ static Tensor* op_gemm(const CMLONNXNode* n, TensorMap* m) {
 }
 
 /**
+ * Copy the first two values of an INTS attribute to out; false, leaving out alone, if absent.
+ * @param n (const CMLONNXNode*)
+ * @param name (const char*)
+ * @param out (int*)
+ * @return (bool)
+ */
+static bool attr_pair(const CMLONNXNode* n, const char* name, int* out) {
+    int count        = 0;
+    const int64_t* v = attr_ints(n, name, &count);
+    if (!v || count < 2)
+        return false;
+    out[0] = (int)v[0];
+    out[1] = (int)v[1];
+    return true;
+}
+
+/**
  * True when kernel, stride and dilation are positive and padding non-negative on both axes.
  * @param ks (const int*)
  * @param st (const int*)
@@ -560,6 +577,68 @@ static bool window_params_valid(const int* ks, const int* st, const int* dl, con
 }
 
 /**
+ * Resolve auto_pad or pads into symmetric padding for a 4-D input and validate the window.
+ * @param n (const CMLONNXNode*)
+ * @param x (const Tensor*)
+ * @param who (const char*) - op name for errors
+ * @param conv (bool) - convolution rather than pooling, which also accepts a two-value pads
+ * @param ks (const int*)
+ * @param st (const int*)
+ * @param dl (const int*)
+ * @param pd (int*) - holds the default on entry
+ * @return (bool)
+ */
+static bool window_padding(const CMLONNXNode* n, const Tensor* x, const char* who, bool conv,
+                           const int* ks, const int* st, const int* dl, int* pd) {
+    if (!window_params_valid(ks, st, dl, pd))
+        return false;
+    int pcount          = 0;
+    const int64_t* pads = attr_ints(n, "pads", &pcount);
+    char auto_pad[32]   = {0};
+    bool has_auto       = attr_string(n, "auto_pad", auto_pad, sizeof(auto_pad));
+    if (has_auto && strcmp(auto_pad, "NOTSET") != 0) {
+        if (strcmp(auto_pad, "VALID") == 0) {
+            pd[0] = pd[1] = 0;
+        } else if (strcmp(auto_pad, "SAME_UPPER") == 0 || strcmp(auto_pad, "SAME_LOWER") == 0) {
+            if (x->ndim != 4) {
+                LOG_ERROR("onnx_ops: %s auto_pad=%s needs a 4-D input", who, auto_pad);
+                return false;
+            }
+            for (int i = 0; i < 2; i++) {
+                int in     = x->shape[2 + i];
+                int eff_k  = (ks[i] - 1) * dl[i] + 1;
+                int out    = (in + st[i] - 1) / st[i];
+                int needed = (out - 1) * st[i] + eff_k - in;
+                if (needed < 0)
+                    needed = 0;
+                if (needed % 2 != 0) {
+                    LOG_ERROR("onnx_ops: %s auto_pad=%s needs asymmetric padding on axis %d, "
+                              "which this %s op cannot express",
+                              who, auto_pad, i, conv ? "conv" : "pooling");
+                    return false;
+                }
+                pd[i] = needed / 2;
+            }
+        } else {
+            LOG_ERROR("onnx_ops: %s auto_pad '%s' not supported by importer", who, auto_pad);
+            return false;
+        }
+    } else if (pads && pcount >= 4) {
+        if (pads[0] != pads[2] || pads[1] != pads[3]) {
+            LOG_ERROR("onnx_ops: %s asymmetric pads [%lld,%lld,%lld,%lld] cannot be expressed", who,
+                      (long long)pads[0], (long long)pads[1], (long long)pads[2],
+                      (long long)pads[3]);
+            return false;
+        }
+        pd[0] = (int)pads[0];
+        pd[1] = (int)pads[1];
+    } else if (conv) {
+        attr_pair(n, "pads", pd);
+    }
+    return window_params_valid(ks, st, dl, pd);
+}
+
+/**
  * Run an ONNX 2-D Conv; NULL for asymmetric padding, which is not supported.
  * @param n (const CMLONNXNode*)
  * @param m (TensorMap*)
@@ -572,82 +651,20 @@ static Tensor* op_conv(const CMLONNXNode* n, TensorMap* m) {
     if (!x || !w)
         return NULL;
 
-    int kcount                  = 0;
-    const int64_t* kernel_shape = attr_ints(n, "kernel_shape", &kcount);
-    int scount                  = 0;
-    const int64_t* strides_v    = attr_ints(n, "strides", &scount);
-    int pcount                  = 0;
-    const int64_t* pads         = attr_ints(n, "pads", &pcount);
-    int dcount                  = 0;
-    const int64_t* dilations    = attr_ints(n, "dilations", &dcount);
-    int group                   = (int)attr_int(n, "group", 1);
+    int group = (int)attr_int(n, "group", 1);
 
     int ks[2] = {3, 3};
     int st[2] = {1, 1};
     int pd[2] = {0, 0};
     int dl[2] = {1, 1};
 
-    if (kernel_shape && kcount >= 2) {
-        ks[0] = (int)kernel_shape[0];
-        ks[1] = (int)kernel_shape[1];
-    } else if (w->ndim >= 4) {
+    if (!attr_pair(n, "kernel_shape", ks) && w->ndim >= 4) {
         ks[0] = w->shape[2];
         ks[1] = w->shape[3];
     }
-    if (strides_v && scount >= 2) {
-        st[0] = (int)strides_v[0];
-        st[1] = (int)strides_v[1];
-    }
-    if (dilations && dcount >= 2) {
-        dl[0] = (int)dilations[0];
-        dl[1] = (int)dilations[1];
-    }
-    if (!window_params_valid(ks, st, dl, pd))
-        return NULL;
-    char auto_pad[32] = {0};
-    bool has_auto     = attr_string(n, "auto_pad", auto_pad, sizeof(auto_pad));
-    if (has_auto && strcmp(auto_pad, "NOTSET") != 0) {
-        if (strcmp(auto_pad, "VALID") == 0) {
-            pd[0] = pd[1] = 0;
-        } else if (strcmp(auto_pad, "SAME_UPPER") == 0 || strcmp(auto_pad, "SAME_LOWER") == 0) {
-            if (x->ndim != 4) {
-                LOG_ERROR("onnx_ops: Conv auto_pad=%s needs a 4-D input", auto_pad);
-                return NULL;
-            }
-            for (int i = 0; i < 2; i++) {
-                int in     = x->shape[2 + i];
-                int eff_k  = (ks[i] - 1) * dl[i] + 1;
-                int out    = (in + st[i] - 1) / st[i];
-                int needed = (out - 1) * st[i] + eff_k - in;
-                if (needed < 0)
-                    needed = 0;
-                if (needed % 2 != 0) {
-                    LOG_ERROR("onnx_ops: Conv auto_pad=%s needs asymmetric padding on axis %d, "
-                              "which this conv op cannot express",
-                              auto_pad, i);
-                    return NULL;
-                }
-                pd[i] = needed / 2;
-            }
-        } else {
-            LOG_ERROR("onnx_ops: Conv auto_pad '%s' not supported by importer", auto_pad);
-            return NULL;
-        }
-    } else if (pads && pcount >= 4) {
-        if (pads[0] != pads[2] || pads[1] != pads[3]) {
-            LOG_ERROR("onnx_ops: Conv asymmetric pads [%lld,%lld,%lld,%lld] cannot be expressed",
-                      (long long)pads[0], (long long)pads[1], (long long)pads[2],
-                      (long long)pads[3]);
-            return NULL;
-        }
-        pd[0] = (int)pads[0];
-        pd[1] = (int)pads[1];
-    } else if (pads && pcount >= 2) {
-        pd[0] = (int)pads[0];
-        pd[1] = (int)pads[1];
-    }
-
-    if (!window_params_valid(ks, st, dl, pd))
+    attr_pair(n, "strides", st);
+    attr_pair(n, "dilations", dl);
+    if (!window_padding(n, x, "Conv", true, ks, st, dl, pd))
         return NULL;
 
     Conv2DParams params = {
@@ -698,72 +715,16 @@ static Tensor* op_batchnorm(const CMLONNXNode* n, TensorMap* m) {
  */
 static bool pool_params_from_node(const CMLONNXNode* n, const Tensor* x, Pool2DParams* p,
                                   const char* who) {
-    int kcount                  = 0;
-    const int64_t* kernel_shape = attr_ints(n, "kernel_shape", &kcount);
-    if (!kernel_shape || kcount < 2) {
+    memset(p, 0, sizeof(*p));
+    p->stride[0] = p->stride[1] = 1;
+    p->dilation[0] = p->dilation[1] = 1;
+    if (!attr_pair(n, "kernel_shape", p->kernel_size)) {
         LOG_ERROR("onnx_ops: %s requires a 2-D kernel_shape", who);
         return false;
     }
-
-    memset(p, 0, sizeof(*p));
-    p->kernel_size[0] = (int)kernel_shape[0];
-    p->kernel_size[1] = (int)kernel_shape[1];
-    p->stride[0] = p->stride[1] = 1;
-    p->dilation[0] = p->dilation[1] = 1;
-
-    int scount = 0, dcount = 0, pcount = 0;
-    const int64_t* strides   = attr_ints(n, "strides", &scount);
-    const int64_t* dilations = attr_ints(n, "dilations", &dcount);
-    const int64_t* pads      = attr_ints(n, "pads", &pcount);
-
-    if (strides && scount >= 2) {
-        p->stride[0] = (int)strides[0];
-        p->stride[1] = (int)strides[1];
-    }
-    if (dilations && dcount >= 2) {
-        p->dilation[0] = (int)dilations[0];
-        p->dilation[1] = (int)dilations[1];
-    }
-
-    if (!window_params_valid(p->kernel_size, p->stride, p->dilation, p->padding))
-        return false;
-    char auto_pad[32] = {0};
-    bool has_auto     = attr_string(n, "auto_pad", auto_pad, sizeof(auto_pad));
-    if (has_auto && strcmp(auto_pad, "NOTSET") != 0) {
-        if (strcmp(auto_pad, "VALID") == 0) {
-            p->padding[0] = p->padding[1] = 0;
-        } else if (strcmp(auto_pad, "SAME_UPPER") == 0 || strcmp(auto_pad, "SAME_LOWER") == 0) {
-            for (int i = 0; i < 2; i++) {
-                int in     = x->shape[2 + i];
-                int eff_k  = (p->kernel_size[i] - 1) * p->dilation[i] + 1;
-                int out    = (in + p->stride[i] - 1) / p->stride[i];
-                int needed = (out - 1) * p->stride[i] + eff_k - in;
-                if (needed < 0)
-                    needed = 0;
-                if (needed % 2 != 0) {
-                    LOG_ERROR("onnx_ops: %s auto_pad=%s needs asymmetric padding on axis %d, "
-                              "which this pooling op cannot express",
-                              who, auto_pad, i);
-                    return false;
-                }
-                p->padding[i] = needed / 2;
-            }
-        } else {
-            LOG_ERROR("onnx_ops: %s auto_pad '%s' not supported by importer", who, auto_pad);
-            return false;
-        }
-    } else if (pads && pcount >= 4) {
-        if (pads[0] != pads[2] || pads[1] != pads[3]) {
-            LOG_ERROR("onnx_ops: %s asymmetric pads [%lld,%lld,%lld,%lld] cannot be expressed", who,
-                      (long long)pads[0], (long long)pads[1], (long long)pads[2],
-                      (long long)pads[3]);
-            return false;
-        }
-        p->padding[0] = (int)pads[0];
-        p->padding[1] = (int)pads[1];
-    }
-
-    if (!window_params_valid(p->kernel_size, p->stride, p->dilation, p->padding))
+    attr_pair(n, "strides", p->stride);
+    attr_pair(n, "dilations", p->dilation);
+    if (!window_padding(n, x, who, false, p->kernel_size, p->stride, p->dilation, p->padding))
         return false;
     p->ceil_mode         = attr_int(n, "ceil_mode", 0) != 0;
     p->count_include_pad = attr_int(n, "count_include_pad", 0) != 0;
@@ -795,29 +756,12 @@ static Tensor* op_conv_transpose(const CMLONNXNode* n, TensorMap* m) {
     p.dilation[0] = p.dilation[1] = 1;
     p.use_bias                    = (b != NULL);
 
-    int kc = 0, sc = 0, dc = 0, pc = 0, oc = 0;
-    const int64_t* kernel_shape = attr_ints(n, "kernel_shape", &kc);
-    const int64_t* strides      = attr_ints(n, "strides", &sc);
-    const int64_t* dilations    = attr_ints(n, "dilations", &dc);
-    const int64_t* pads         = attr_ints(n, "pads", &pc);
-    const int64_t* out_pads     = attr_ints(n, "output_padding", &oc);
-
-    if (kernel_shape && kc >= 2) {
-        p.kernel_size[0] = (int)kernel_shape[0];
-        p.kernel_size[1] = (int)kernel_shape[1];
-    }
-    if (strides && sc >= 2) {
-        p.stride[0] = (int)strides[0];
-        p.stride[1] = (int)strides[1];
-    }
-    if (dilations && dc >= 2) {
-        p.dilation[0] = (int)dilations[0];
-        p.dilation[1] = (int)dilations[1];
-    }
-    if (out_pads && oc >= 2) {
-        p.output_padding[0] = (int)out_pads[0];
-        p.output_padding[1] = (int)out_pads[1];
-    }
+    attr_pair(n, "kernel_shape", p.kernel_size);
+    attr_pair(n, "strides", p.stride);
+    attr_pair(n, "dilations", p.dilation);
+    attr_pair(n, "output_padding", p.output_padding);
+    int pc              = 0;
+    const int64_t* pads = attr_ints(n, "pads", &pc);
 
     char auto_pad[32] = {0};
     if (attr_string(n, "auto_pad", auto_pad, sizeof(auto_pad)) && strcmp(auto_pad, "NOTSET") != 0 &&
@@ -825,17 +769,11 @@ static Tensor* op_conv_transpose(const CMLONNXNode* n, TensorMap* m) {
         LOG_ERROR("onnx_ops: ConvTranspose auto_pad '%s' not supported by importer", auto_pad);
         return NULL;
     }
-    if (pads && pc >= 4) {
-        if (pads[0] != pads[2] || pads[1] != pads[3]) {
-            LOG_ERROR("onnx_ops: ConvTranspose asymmetric pads cannot be expressed");
-            return NULL;
-        }
-        p.padding[0] = (int)pads[0];
-        p.padding[1] = (int)pads[1];
-    } else if (pads && pc >= 2) {
-        p.padding[0] = (int)pads[0];
-        p.padding[1] = (int)pads[1];
+    if (pads && pc >= 4 && (pads[0] != pads[2] || pads[1] != pads[3])) {
+        LOG_ERROR("onnx_ops: ConvTranspose asymmetric pads cannot be expressed");
+        return NULL;
     }
+    attr_pair(n, "pads", p.padding);
 
     if (attr_int(n, "group", 1) != 1) {
         LOG_ERROR("onnx_ops: grouped ConvTranspose not supported by importer");

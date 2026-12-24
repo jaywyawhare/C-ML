@@ -560,6 +560,77 @@ static char** copy_class_names(char** names, int count) {
 }
 
 /**
+ * Set a split's sample count and copy the row layout, dtype and device of its source.
+ * @param dst (Dataset*)
+ * @param src (const Dataset*)
+ * @param num_samples (int)
+ * @return (void)
+ */
+static void init_split(Dataset* dst, const Dataset* src, int num_samples) {
+    dst->num_samples = num_samples;
+    dst->input_size  = src->input_size;
+    dst->output_size = src->output_size;
+    dst->dtype       = src->dtype;
+    dst->device      = src->device;
+}
+
+/**
+ * Copy a pair of per-feature statistics into fresh buffers; nothing if the source lacks either.
+ * @param a (const float*)
+ * @param b (const float*)
+ * @param count (int)
+ * @param dst_a (float**)
+ * @param dst_b (float**)
+ * @return (void)
+ */
+static void copy_stat_pair(const float* a, const float* b, int count, float** dst_a,
+                           float** dst_b) {
+    if (!a || !b)
+        return;
+    size_t bytes = (size_t)count * sizeof(float);
+    *dst_a       = cml_malloc(bytes);
+    *dst_b       = cml_malloc(bytes);
+    if (*dst_a && *dst_b) {
+        memcpy(*dst_a, a, bytes);
+        memcpy(*dst_b, b, bytes);
+    }
+}
+
+/**
+ * Copy rows [start, start+count) of `src` (data `sx`/`sy`) into fresh X/y tensors on `dst`.
+ * @param src (const Dataset*)
+ * @param sx (const float*)
+ * @param sy (const float*)
+ * @param start (int)
+ * @param count (int)
+ * @param dst (Dataset*)
+ * @return (int)
+ */
+static int fill_slice(const Dataset* src, const float* sx, const float* sy, int start, int count,
+                      Dataset* dst) {
+    int x_shape[]    = {count, src->input_size};
+    int y_shape[]    = {count, src->output_size};
+    TensorConfig cfg = {
+        .dtype = src->dtype, .device = src->device, .has_dtype = true, .has_device = true};
+    dst->X = tensor_from_data(sx + (size_t)start * src->input_size, x_shape, 2, &cfg);
+    dst->y = tensor_from_data(sy + (size_t)start * src->output_size, y_shape, 2, &cfg);
+    return dst->X && dst->y ? 0 : -1;
+}
+
+/**
+ * Free the datasets of a failed split and clear the caller's pointers.
+ * @param sets (Dataset***)
+ * @param count (int)
+ * @return (void)
+ */
+static void discard_splits(Dataset** const* sets, int count) {
+    for (int i = 0; i < count; i++) {
+        dataset_free(*sets[i]);
+        *sets[i] = NULL;
+    }
+}
+
+/**
  * Copy the first train_ratio of the rows into a new train set and the rest into a validation set.
  * @param dataset (Dataset*)
  * @param train_ratio (float)
@@ -595,148 +666,36 @@ int dataset_split(Dataset* dataset, float train_ratio, Dataset** train_dataset,
         *train_dataset = NULL;
         return -1;
     }
-    (*train_dataset)->num_samples   = train_size;
-    (*train_dataset)->input_size    = dataset->input_size;
-    (*train_dataset)->output_size   = dataset->output_size;
-    (*train_dataset)->dtype         = dataset->dtype;
-    (*train_dataset)->device        = dataset->device;
-    (*train_dataset)->num_classes   = dataset->num_classes;
-    (*train_dataset)->is_normalized = dataset->is_normalized;
-    (*train_dataset)->class_names   = copy_class_names(dataset->class_names, dataset->num_classes);
-
-    (*val_dataset)->num_samples   = val_size;
-    (*val_dataset)->input_size    = dataset->input_size;
-    (*val_dataset)->output_size   = dataset->output_size;
-    (*val_dataset)->dtype         = dataset->dtype;
-    (*val_dataset)->device        = dataset->device;
-    (*val_dataset)->num_classes   = dataset->num_classes;
-    (*val_dataset)->is_normalized = dataset->is_normalized;
-    (*val_dataset)->class_names   = copy_class_names(dataset->class_names, dataset->num_classes);
-
-    if (dataset->feature_mins && dataset->feature_maxs) {
-        size_t stat_sz                 = (size_t)dataset->input_size * sizeof(float);
-        (*train_dataset)->feature_mins = cml_malloc(stat_sz);
-        (*train_dataset)->feature_maxs = cml_malloc(stat_sz);
-        (*val_dataset)->feature_mins   = cml_malloc(stat_sz);
-        (*val_dataset)->feature_maxs   = cml_malloc(stat_sz);
-        if ((*train_dataset)->feature_mins && (*train_dataset)->feature_maxs) {
-            memcpy((*train_dataset)->feature_mins, dataset->feature_mins, stat_sz);
-            memcpy((*train_dataset)->feature_maxs, dataset->feature_maxs, stat_sz);
-        }
-        if ((*val_dataset)->feature_mins && (*val_dataset)->feature_maxs) {
-            memcpy((*val_dataset)->feature_mins, dataset->feature_mins, stat_sz);
-            memcpy((*val_dataset)->feature_maxs, dataset->feature_maxs, stat_sz);
-        }
-    }
-    if (dataset->feature_means && dataset->feature_stds) {
-        size_t stat_sz                  = (size_t)dataset->input_size * sizeof(float);
-        (*train_dataset)->feature_means = cml_malloc(stat_sz);
-        (*train_dataset)->feature_stds  = cml_malloc(stat_sz);
-        (*val_dataset)->feature_means   = cml_malloc(stat_sz);
-        (*val_dataset)->feature_stds    = cml_malloc(stat_sz);
-        if ((*train_dataset)->feature_means && (*train_dataset)->feature_stds) {
-            memcpy((*train_dataset)->feature_means, dataset->feature_means, stat_sz);
-            memcpy((*train_dataset)->feature_stds, dataset->feature_stds, stat_sz);
-        }
-        if ((*val_dataset)->feature_means && (*val_dataset)->feature_stds) {
-            memcpy((*val_dataset)->feature_means, dataset->feature_means, stat_sz);
-            memcpy((*val_dataset)->feature_stds, dataset->feature_stds, stat_sz);
-        }
+    Dataset** const sets[] = {train_dataset, val_dataset};
+    const int sizes[]      = {train_size, val_size};
+    for (int i = 0; i < 2; i++) {
+        Dataset* d = *sets[i];
+        init_split(d, dataset, sizes[i]);
+        d->num_classes   = dataset->num_classes;
+        d->is_normalized = dataset->is_normalized;
+        d->class_names   = copy_class_names(dataset->class_names, dataset->num_classes);
+        copy_stat_pair(dataset->feature_mins, dataset->feature_maxs, dataset->input_size,
+                       &d->feature_mins, &d->feature_maxs);
+        copy_stat_pair(dataset->feature_means, dataset->feature_stds, dataset->input_size,
+                       &d->feature_means, &d->feature_stds);
     }
 
     if (dataset->X && dataset->y) {
-        int train_input_shape[]  = {train_size, dataset->input_size};
-        int train_target_shape[] = {train_size, dataset->output_size};
-
-        float* source_X_data = (float*)tensor_data_ptr(dataset->X);
-        float* source_y_data = (float*)tensor_data_ptr(dataset->y);
-
-        if (!source_X_data || !source_y_data) {
+        const float* sx = (const float*)tensor_data_ptr(dataset->X);
+        const float* sy = (const float*)tensor_data_ptr(dataset->y);
+        if (!sx || !sy) {
             LOG_ERROR("Failed to access source tensor data");
-            dataset_free(*train_dataset);
-            dataset_free(*val_dataset);
-            *train_dataset = NULL;
-            *val_dataset   = NULL;
+            discard_splits(sets, 2);
             return -1;
         }
-        float* train_X =
-            cml_malloc((size_t)train_size * (size_t)dataset->input_size * sizeof(float));
-        float* train_y =
-            cml_malloc((size_t)train_size * (size_t)dataset->output_size * sizeof(float));
-
-        if (!train_X || !train_y) {
-            LOG_ERROR("Failed to allocate training data");
-            if (train_X)
-                cml_free(train_X);
-            if (train_y)
-                cml_free(train_y);
-            dataset_free(*train_dataset);
-            dataset_free(*val_dataset);
-            *train_dataset = NULL;
-            *val_dataset   = NULL;
-            return -1;
-        }
-
-        memcpy(train_X, source_X_data,
-               (size_t)train_size * (size_t)dataset->input_size * sizeof(float));
-        memcpy(train_y, source_y_data,
-               (size_t)train_size * (size_t)dataset->output_size * sizeof(float));
-
-        TensorConfig train_config = {.dtype      = dataset->dtype,
-                                     .device     = dataset->device,
-                                     .has_dtype  = true,
-                                     .has_device = true};
-        (*train_dataset)->X       = tensor_from_data(train_X, train_input_shape, 2, &train_config);
-        (*train_dataset)->y       = tensor_from_data(train_y, train_target_shape, 2, &train_config);
-        cml_free(train_X);
-        cml_free(train_y);
-
-        if (!(*train_dataset)->X || !(*train_dataset)->y) {
+        if (fill_slice(dataset, sx, sy, 0, train_size, *train_dataset) != 0) {
             LOG_ERROR("Failed to create training tensors");
-            dataset_free(*train_dataset);
-            dataset_free(*val_dataset);
-            *train_dataset = NULL;
-            *val_dataset   = NULL;
+            discard_splits(sets, 2);
             return -1;
         }
-        float* val_X = cml_malloc((size_t)val_size * (size_t)dataset->input_size * sizeof(float));
-        float* val_y = cml_malloc((size_t)val_size * (size_t)dataset->output_size * sizeof(float));
-
-        if (!val_X || !val_y) {
-            LOG_ERROR("Failed to allocate validation data");
-            if (val_X)
-                cml_free(val_X);
-            if (val_y)
-                cml_free(val_y);
-            dataset_free(*train_dataset);
-            dataset_free(*val_dataset);
-            *train_dataset = NULL;
-            *val_dataset   = NULL;
-            return -1;
-        }
-
-        memcpy(val_X, source_X_data + (size_t)train_size * dataset->input_size,
-               (size_t)val_size * (size_t)dataset->input_size * sizeof(float));
-        memcpy(val_y, source_y_data + (size_t)train_size * dataset->output_size,
-               (size_t)val_size * (size_t)dataset->output_size * sizeof(float));
-
-        int val_input_shape[]   = {val_size, dataset->input_size};
-        int val_target_shape[]  = {val_size, dataset->output_size};
-        TensorConfig val_config = {.dtype      = dataset->dtype,
-                                   .device     = dataset->device,
-                                   .has_dtype  = true,
-                                   .has_device = true};
-        (*val_dataset)->X       = tensor_from_data(val_X, val_input_shape, 2, &val_config);
-        (*val_dataset)->y       = tensor_from_data(val_y, val_target_shape, 2, &val_config);
-        cml_free(val_X);
-        cml_free(val_y);
-
-        if (!(*val_dataset)->X || !(*val_dataset)->y) {
+        if (fill_slice(dataset, sx, sy, train_size, val_size, *val_dataset) != 0) {
             LOG_ERROR("Failed to create validation tensors");
-            dataset_free(*train_dataset);
-            dataset_free(*val_dataset);
-            *train_dataset = NULL;
-            *val_dataset   = NULL;
+            discard_splits(sets, 2);
             return -1;
         }
 
@@ -748,27 +707,6 @@ int dataset_split(Dataset* dataset, float train_ratio, Dataset** train_dataset,
     }
 
     return 0;
-}
-
-/**
- * Copy rows [start, start+count) of `src` (data `sx`/`sy`) into fresh X/y tensors on `dst`.
- * @param src (const Dataset*)
- * @param sx (const float*)
- * @param sy (const float*)
- * @param start (int)
- * @param count (int)
- * @param dst (Dataset*)
- * @return (int)
- */
-static int fill_slice(const Dataset* src, const float* sx, const float* sy, int start, int count,
-                      Dataset* dst) {
-    int x_shape[]    = {count, src->input_size};
-    int y_shape[]    = {count, src->output_size};
-    TensorConfig cfg = {
-        .dtype = src->dtype, .device = src->device, .has_dtype = true, .has_device = true};
-    dst->X = tensor_from_data(sx + (size_t)start * src->input_size, x_shape, 2, &cfg);
-    dst->y = tensor_from_data(sy + (size_t)start * src->output_size, y_shape, 2, &cfg);
-    return dst->X && dst->y ? 0 : -1;
 }
 
 /**
@@ -839,35 +777,16 @@ int dataset_split_three(Dataset* dataset, float train_ratio, float val_ratio,
             fill_slice(dataset, sx, sy, train_size, val_size, *val_dataset) != 0 ||
             fill_slice(dataset, sx, sy, train_size + val_size, test_size, *test_dataset) != 0) {
             LOG_ERROR("Failed to build split datasets");
-            dataset_free(*train_dataset);
-            dataset_free(*val_dataset);
-            dataset_free(*test_dataset);
-            *train_dataset = NULL;
-            *val_dataset   = NULL;
-            *test_dataset  = NULL;
+            discard_splits((Dataset** const[]){train_dataset, val_dataset, test_dataset}, 3);
             return -1;
         }
     }
-    (*train_dataset)->num_samples = train_size;
-    (*train_dataset)->input_size  = dataset->input_size;
-    (*train_dataset)->output_size = dataset->output_size;
-    (*train_dataset)->dtype       = dataset->dtype;
-    (*train_dataset)->device      = dataset->device;
-    (*train_dataset)->is_loaded   = true;
-
-    (*val_dataset)->num_samples = val_size;
-    (*val_dataset)->input_size  = dataset->input_size;
-    (*val_dataset)->output_size = dataset->output_size;
-    (*val_dataset)->dtype       = dataset->dtype;
-    (*val_dataset)->device      = dataset->device;
+    init_split(*train_dataset, dataset, train_size);
+    init_split(*val_dataset, dataset, val_size);
+    init_split(*test_dataset, dataset, test_size);
+    (*train_dataset)->is_loaded = true;
     (*val_dataset)->is_loaded   = true;
-
-    (*test_dataset)->num_samples = test_size;
-    (*test_dataset)->input_size  = dataset->input_size;
-    (*test_dataset)->output_size = dataset->output_size;
-    (*test_dataset)->dtype       = dataset->dtype;
-    (*test_dataset)->device      = dataset->device;
-    (*test_dataset)->is_loaded   = true;
+    (*test_dataset)->is_loaded  = true;
 
     return 0;
 }

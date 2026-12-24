@@ -187,8 +187,6 @@ static bool pb_field_packed_int64(PBBuf* b, int field, const int64_t* v, int n) 
 
 #define OATTR_FLOAT 1
 #define OATTR_INT 2
-#define OATTR_STRING 3
-#define OATTR_FLOATS 6
 #define OATTR_INTS 7
 
 typedef struct {
@@ -681,6 +679,22 @@ static int input_rank(struct IRNode* n, int i) {
         return n->input_ndims[i];
     return (n->inputs && n->inputs[i]) ? n->inputs[i]->ndim : 0;
 }
+/**
+ * Append a 2-D window op's kernel_shape, strides, dilations and symmetric pads; false on failure.
+ * @param attrs (AttrList*)
+ * @param kernel (const int*)
+ * @param stride (const int*)
+ * @param dilation (const int*) - NULL omits the attribute
+ * @param padding (const int*)
+ * @return (bool)
+ */
+static bool attr_window2d(AttrList* attrs, const int* kernel, const int* stride,
+                          const int* dilation, const int* padding) {
+    return attr_ints(attrs, "kernel_shape", (int64_t[]){kernel[0], kernel[1]}, 2) &&
+           attr_ints(attrs, "strides", (int64_t[]){stride[0], stride[1]}, 2) &&
+           (!dilation || attr_ints(attrs, "dilations", (int64_t[]){dilation[0], dilation[1]}, 2)) &&
+           attr_ints(attrs, "pads", (int64_t[]){padding[0], padding[1], padding[0], padding[1]}, 4);
+}
 
 /**
  * Attributes for ops carrying parameters. Returns false on error.
@@ -752,13 +766,7 @@ static bool build_attrs(ExportCtx* c, struct IRNode* n, AttrList* attrs) {
             ctx_error(c, "Conv2D missing params");
             return false;
         }
-        return attr_ints(attrs, "kernel_shape", (int64_t[]){p->kernel_size[0], p->kernel_size[1]},
-                         2) &&
-               attr_ints(attrs, "strides", (int64_t[]){p->stride[0], p->stride[1]}, 2) &&
-               attr_ints(attrs, "dilations", (int64_t[]){p->dilation[0], p->dilation[1]}, 2) &&
-               attr_ints(attrs, "pads",
-                         (int64_t[]){p->padding[0], p->padding[1], p->padding[0], p->padding[1]},
-                         4) &&
+        return attr_window2d(attrs, p->kernel_size, p->stride, p->dilation, p->padding) &&
                attr_int(attrs, "group", p->groups);
     }
     case UOP_CONV_TRANSPOSE2D: {
@@ -767,13 +775,7 @@ static bool build_attrs(ExportCtx* c, struct IRNode* n, AttrList* attrs) {
             ctx_error(c, "ConvTranspose2D missing params");
             return false;
         }
-        return attr_ints(attrs, "kernel_shape", (int64_t[]){p->kernel_size[0], p->kernel_size[1]},
-                         2) &&
-               attr_ints(attrs, "strides", (int64_t[]){p->stride[0], p->stride[1]}, 2) &&
-               attr_ints(attrs, "dilations", (int64_t[]){p->dilation[0], p->dilation[1]}, 2) &&
-               attr_ints(attrs, "pads",
-                         (int64_t[]){p->padding[0], p->padding[1], p->padding[0], p->padding[1]},
-                         4) &&
+        return attr_window2d(attrs, p->kernel_size, p->stride, p->dilation, p->padding) &&
                attr_ints(attrs, "output_padding",
                          (int64_t[]){p->output_padding[0], p->output_padding[1]}, 2);
     }
@@ -784,12 +786,7 @@ static bool build_attrs(ExportCtx* c, struct IRNode* n, AttrList* attrs) {
             ctx_error(c, "pool op missing params");
             return false;
         }
-        bool ok =
-            attr_ints(attrs, "kernel_shape", (int64_t[]){p->kernel_size[0], p->kernel_size[1]},
-                      2) &&
-            attr_ints(attrs, "strides", (int64_t[]){p->stride[0], p->stride[1]}, 2) &&
-            attr_ints(attrs, "pads",
-                      (int64_t[]){p->padding[0], p->padding[1], p->padding[0], p->padding[1]}, 4);
+        bool ok = attr_window2d(attrs, p->kernel_size, p->stride, NULL, p->padding);
         if (n->type == UOP_MAXPOOL2D)
             ok = attr_int(attrs, "ceil_mode", p->ceil_mode ? 1 : 0) && ok;
         else
