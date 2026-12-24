@@ -1795,6 +1795,38 @@ static int matmul_transposed_f32(struct IRNode* node, float* out_data) {
 }
 
 /**
+ * Maximum of a contiguous run where any NaN wins; the lanes only settle clear-cut results.
+ * @param in (const float*)
+ * @param len (size_t)
+ * @return (float)
+ */
+static float max_run_f32(const float* in, size_t len) {
+    enum { LANES = 32 };
+    if (len >= 2 * LANES) {
+        float lane[LANES];
+        memcpy(lane, in, sizeof(lane));
+        size_t r = LANES;
+        for (; r + LANES <= len; r += LANES)
+            for (int l = 0; l < LANES; l++) {
+                float v = in[r + l];
+                lane[l] = (v != v) | (v > lane[l]) ? v : lane[l];
+            }
+        float mx = lane[0];
+        for (int l = 1; l < LANES; l++)
+            mx = lane[l] != lane[l] || lane[l] > mx ? lane[l] : mx;
+        for (; r < len; r++)
+            mx = in[r] != in[r] || in[r] > mx ? in[r] : mx;
+        if (mx == mx && mx != 0.0f)
+            return mx;
+    }
+    float mx = in[0];
+    for (size_t r = 1; r < len; r++)
+        if (in[r] != in[r] || in[r] > mx)
+            mx = in[r];
+    return mx;
+}
+
+/**
  * Reduce a [len, w] slab with row stride `stride` down its columns for SUM, MEAN or MAX_REDUCE.
  * @param t (UOpType)
  * @param in (const float*)
@@ -1807,14 +1839,16 @@ static int matmul_transposed_f32(struct IRNode* node, float* out_data) {
 static void reduce_slab_f32(UOpType t, const float* in, size_t len, size_t w, size_t stride,
                             float* out) {
     if (t == UOP_MAX_REDUCE) {
-        for (size_t c = 0; c < w; c++) {
-            float mx = in[c];
-            for (size_t r = 1; r < len; r++) {
-                float v = in[r * stride + c];
-                if (v != v || v > mx)
-                    mx = v;
-            }
-            out[c] = mx;
+        if (w == 1 && stride == 1) {
+            out[0] = max_run_f32(in, len);
+            return;
+        }
+        float* restrict mx = out;
+        memcpy(mx, in, w * sizeof(float));
+        for (size_t r = 1; r < len; r++) {
+            const float* v = in + r * stride;
+            for (size_t c = 0; c < w; c++)
+                mx[c] = (v[c] != v[c]) | (v[c] > mx[c]) ? v[c] : mx[c];
         }
         return;
     }
@@ -1825,6 +1859,50 @@ static void reduce_slab_f32(UOpType t, const float* in, size_t len, size_t w, si
     if (t == UOP_MEAN && len > 0)
         for (size_t c = 0; c < w; c++)
             out[c] /= (float)len;
+}
+
+#define PROLOGUE_WIDTH 64
+
+typedef struct {
+    const struct IRNode* node;
+    const float* const* ind;
+    const size_t* innum;
+    float* out;
+    size_t blocks;
+    atomic_bool failed;
+} PrologueJob;
+
+/**
+ * Evaluate and reduce column blocks [start, end), counted across all outer slabs.
+ * @param data (void*) - PrologueJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void reduce_prologue_task(void* data, size_t start, size_t end) {
+    PrologueJob* j                   = data;
+    const FusedElementwiseParams* fp = j->node->prologue;
+    size_t len = j->node->prologue_len, inner = j->node->prologue_inner;
+    size_t width   = inner < PROLOGUE_WIDTH ? inner : PROLOGUE_WIDTH;
+    size_t scratch = (size_t)fp->num_steps * FE_BLK;
+    float* tmp     = cml_malloc((scratch + len * width) * sizeof(float));
+    if (!tmp) {
+        atomic_store(&j->failed, true);
+        return;
+    }
+    float* slab = tmp + scratch;
+    for (size_t b = start; b < end; b++) {
+        size_t o = b / j->blocks, c0 = b % j->blocks * width;
+        size_t w = inner - c0 < width ? inner - c0 : width;
+        if (inner == 1)
+            fused_eval_range(fp, j->ind, j->innum, tmp, o * len, len, slab, false);
+        else
+            for (size_t r = 0; r < len; r++)
+                fused_eval_range(fp, j->ind, j->innum, tmp, (o * len + r) * inner + c0, w,
+                                 slab + r * w, false);
+        reduce_slab_f32(j->node->type, slab, len, w, w, j->out + o * inner + c0);
+    }
+    cml_free(tmp);
 }
 
 /**
@@ -1843,27 +1921,55 @@ static int cml_apply_reduce_prologue(struct IRNode* node, float* out_data, size_
     if (!out_data || ni < 0 || len == 0 || inner == 0 || total % inner ||
         !fused_index_maps_valid(fp, ni, innum))
         return -1;
-    size_t outer   = total / inner;
-    size_t width   = inner < 64 ? inner : 64;
-    size_t scratch = (size_t)fp->num_steps * FE_BLK;
-    float* tmp     = (float*)cml_malloc((scratch + len * width) * sizeof(float));
-    if (!tmp)
-        return -1;
-    float* slab = tmp + scratch;
-    for (size_t o = 0; o < outer; o++) {
-        for (size_t c0 = 0; c0 < inner; c0 += width) {
-            size_t w = inner - c0 < width ? inner - c0 : width;
-            if (inner == 1)
-                fused_eval_range(fp, ind, innum, tmp, o * len, len, slab, false);
-            else
-                for (size_t r = 0; r < len; r++)
-                    fused_eval_range(fp, ind, innum, tmp, (o * len + r) * inner + c0, w,
-                                     slab + r * w, false);
-            reduce_slab_f32(node->type, slab, len, w, w, out_data + o * inner + c0);
+    PrologueJob job = {.node = node, .ind = ind, .innum = innum, .out = out_data};
+    job.blocks      = (inner + PROLOGUE_WIDTH - 1) / PROLOGUE_WIDTH;
+    cpu_parallel(reduce_prologue_task, &job, total / inner * job.blocks, total * len);
+    return atomic_load(&job.failed) ? -1 : 0;
+}
+
+typedef struct {
+    UOpType type;
+    const float* in;
+    float* out;
+    size_t len, inner;
+} ReduceJob;
+
+/**
+ * Reduce outer slabs [start, end).
+ * @param data (void*) - ReduceJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void reduce_outer_task(void* data, size_t start, size_t end) {
+    enum { SHORT = 16, ROWS = 64 };
+    const ReduceJob* j = data;
+    size_t o           = start;
+    if (j->inner == 1 && j->len <= SHORT)
+        for (; o + ROWS <= end; o += ROWS) {
+            float cols[SHORT * ROWS];
+            const float* in = j->in + o * j->len;
+            for (size_t k = 0; k < j->len; k++)
+                for (size_t r = 0; r < ROWS; r++)
+                    cols[k * ROWS + r] = in[r * j->len + k];
+            reduce_slab_f32(j->type, cols, j->len, ROWS, ROWS, j->out + o);
         }
-    }
-    cml_free(tmp);
-    return 0;
+    for (; o < end; o++)
+        reduce_slab_f32(j->type, j->in + o * j->len * j->inner, j->len, j->inner, j->inner,
+                        j->out + o * j->inner);
+}
+
+/**
+ * Reduce columns [start, end) of a single slab.
+ * @param data (void*) - ReduceJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void reduce_columns_task(void* data, size_t start, size_t end) {
+    const ReduceJob* j = data;
+    if (start < end)
+        reduce_slab_f32(j->type, j->in + start, j->len, end - start, j->inner, j->out + start);
 }
 
 typedef struct {
@@ -3488,9 +3594,11 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         size_t outer = 0, len = 0, inner = 0;
         if (cml_reduce_axis_split(inp->shape, inp->ndim, (const ReduceParams*)node->params, &outer,
                                   &len, &inner)) {
-            for (size_t o = 0; o < outer; o++)
-                reduce_slab_f32(node->type, in1_data + o * len * inner, len, inner, inner,
-                                out_data + o * inner);
+            ReduceJob job = {node->type, in1_data, out_data, len, inner};
+            if (outer == 1)
+                cpu_parallel(reduce_columns_task, &job, inner, in1_numel);
+            else
+                cpu_parallel(reduce_outer_task, &job, outer, in1_numel);
         } else if (node->type == UOP_MAX_REDUCE) {
             out_data[0] = simd_max_float(in1_data, in1_numel);
         } else {
