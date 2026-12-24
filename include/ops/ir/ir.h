@@ -30,12 +30,10 @@ struct IRNode* cml_ir_get_tail(CMLGraph_t ir);
 const char* uop_type_to_string(UOpType type);
 
 /**
- *
+ * Render the graph as a human-readable listing of numbered ops; free it with cml_free.
  * @param ir (CMLGraph_t)
- * @param output_file (const char*)
  * @return (char*)
  */
-char* cml_ir_compile(CMLGraph_t ir, const char* output_file);
 char* cml_ir_to_string(CMLGraph_t ir);
 
 /**

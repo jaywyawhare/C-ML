@@ -1643,21 +1643,6 @@ struct IRNode* cml_ir_get_tail(CMLGraph_t ir) {
 }
 
 /**
- * Legacy codegen entry point, now removed; always logs an error and returns NULL.
- * @param ir (CMLGraph_t)
- * @param output_file (const char*)
- * @return (char*)
- */
-char* cml_ir_compile(CMLGraph_t ir, const char* output_file) {
-    if (!ir)
-        return NULL;
-
-    LOG_ERROR("Legacy codegen has been removed. Please use the LLVM backend.");
-    (void)output_file;
-    return NULL;
-}
-
-/**
  * Render the graph as a human-readable listing of numbered ops. Caller frees.
  * @param ir (CMLGraph_t)
  * @return (char*)
