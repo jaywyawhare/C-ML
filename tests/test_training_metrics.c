@@ -27,14 +27,8 @@ int main(void) {
     FILE* f = fopen(path, "r");
     CHECK("export_json produced a file", f != NULL);
     if (f) {
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        char* buf  = (char*)malloc((size_t)sz + 1);
-        size_t got = fread(buf, 1, (size_t)sz, f);
-        buf[got]   = '\0';
-        fclose(f);
-        CHECK("JSON file is non-empty", sz > 0);
+        char* buf = read_text(f);
+        CHECK("JSON file is non-empty", buf[0] != '\0');
         CHECK("JSON contains a 'loss' field", strstr(buf, "loss") != NULL);
         free(buf);
         remove(path);

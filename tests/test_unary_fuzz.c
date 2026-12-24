@@ -1,11 +1,8 @@
 #include "cml.h"
-#include "test_require.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-#include "test_harness.h"
-
-static int checks = 0, failures = 0;
+#include "fuzz_shape.h"
 
 static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
 typedef enum { DOM_ANY, DOM_POS, DOM_UNIT, DOM_GE1, DOM_SMALL, DOM_INT } Domain;
@@ -142,10 +139,8 @@ static float sample(Domain d, int k) {
 }
 
 static void one_case(const UnaryOp* op, int iter) {
-    int nd = rng_int(1, 4);
-    int shape[4];
-    for (int i = 0; i < nd; i++)
-        shape[i] = rng_int(1, 4);
+    int shape[MAXD];
+    int nd = random_shape(shape, MAXD, 4);
 
     Tensor* a = tensor_zeros(shape, nd, &cpu_f32);
     if (!a) {
@@ -165,18 +160,10 @@ static void one_case(const UnaryOp* op, int iter) {
     }
     tensor_ensure_executed(r);
 
-    int bad = (r->ndim != nd);
-    for (int i = 0; !bad && i < nd; i++)
-        if (r->shape[i] != shape[i])
-            bad = 1;
-    if (bad) {
-        printf("  %-13s iter %d: shape [", op->name, iter);
-        for (int i = 0; i < r->ndim; i++)
-            printf("%d%s", r->shape[i], i + 1 < r->ndim ? "," : "");
-        printf("], input was [");
-        for (int i = 0; i < nd; i++)
-            printf("%d%s", shape[i], i + 1 < nd ? "," : "");
-        printf("]\n");
+    if (!shape_is(r, shape, nd)) {
+        printf("  %-13s iter %d: shape ", op->name, iter);
+        print_dims("[", r->shape, r->ndim, "], input was ");
+        print_dims("[", shape, nd, "]\n");
         failures++;
         cml_reset_ir_context();
         return;

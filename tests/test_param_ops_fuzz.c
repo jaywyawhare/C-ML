@@ -1,43 +1,39 @@
 #include "cml.h"
-#include "test_require.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-#include "test_harness.h"
-
-static int checks = 0, failures = 0;
+#include "fuzz_shape.h"
 
 static uint64_t rng_state = 0xD1B54A32D192ED03ULL;
-#define MAXD 4
 #define MAXN 256
 
-static Tensor* mk(const int* shape, int ndim, int seed) {
-    Tensor* t = tensor_zeros((int*)shape, ndim, &cpu_f32);
-    if (!t)
+/**
+ * Seeded input with its values copied out; NULL when it cannot be built or is too large.
+ * @param shape (const int*)
+ * @param nd (int)
+ * @param seed (int)
+ * @param saved (float*) - receives up to MAXN values
+ * @return (Tensor*)
+ */
+static Tensor* case_input(const int* shape, int nd, int seed, float* saved) {
+    Tensor* a = halves_tensor(shape, nd, seed);
+    if (!a) {
+        failures++;
         return NULL;
-    for (size_t i = 0; i < t->numel; i++)
-        tensor_set_float(t, i, (float)(((int)(i * 7 + (size_t)seed * 3) % 23) - 11) * 0.5f);
-    return t;
+    }
+    if (a->numel > MAXN) {
+        cml_reset_ir_context();
+        return NULL;
+    }
+    memcpy(saved, tensor_data_ptr(a), a->numel * sizeof(float));
+    return a;
 }
 
 static void fail_shape(const char* name, Tensor* r, const int* want, int want_nd) {
-    printf("  %-14s shape [", name);
-    for (int i = 0; i < r->ndim; i++)
-        printf("%d%s", r->shape[i], i + 1 < r->ndim ? "," : "");
-    printf("], expected [");
-    for (int i = 0; i < want_nd; i++)
-        printf("%d%s", want[i], i + 1 < want_nd ? "," : "");
-    printf("]\n");
+    printf("  %-14s shape ", name);
+    print_dims("[", r->shape, r->ndim, "], expected ");
+    print_dims("[", want, want_nd, "]\n");
     failures++;
-}
-
-static int shape_is(Tensor* r, const int* want, int want_nd) {
-    if (r->ndim != want_nd)
-        return 0;
-    for (int i = 0; i < want_nd; i++)
-        if (r->shape[i] != want[i])
-            return 0;
-    return 1;
 }
 
 static int close_enough(float got, double want) {
@@ -80,24 +76,14 @@ static Tensor* act_build(int op, Tensor* a, float p) {
 }
 
 static void act_case(int op, int iter) {
-    int nd = rng_int(1, MAXD);
     int shape[MAXD];
-    for (int i = 0; i < nd; i++)
-        shape[i] = rng_int(1, 4);
-
-    Tensor* a = mk(shape, nd, iter + 1);
-    if (!a) {
-        failures++;
-        return;
-    }
-    if (a->numel > MAXN) {
-        cml_reset_ir_context();
-        return;
-    }
+    int nd = random_shape(shape, MAXD, 4);
 
     float saved[MAXN];
+    Tensor* a = case_input(shape, nd, iter + 1, saved);
+    if (!a)
+        return;
     size_t n = a->numel;
-    memcpy(saved, tensor_data_ptr(a), n * sizeof(float));
 
     float p = (op == A_LEAKY) ? (float)rng_int(1, 40) * 0.01f : (float)rng_int(5, 30) * 0.1f;
 
@@ -137,7 +123,7 @@ static void act_case(int op, int iter) {
  */
 static void act_nan_case(int op) {
     int shape[1] = {3};
-    Tensor* a    = mk(shape, 1, 1);
+    Tensor* a    = halves_tensor(shape, 1, 1);
     if (!a) {
         failures++;
         return;
@@ -169,25 +155,15 @@ static const char* dim_name(int o) {
 }
 
 static void dim_case(int op, int iter) {
-    int nd = rng_int(1, MAXD);
     int shape[MAXD];
-    for (int i = 0; i < nd; i++)
-        shape[i] = rng_int(1, 4);
+    int nd    = random_shape(shape, MAXD, 4);
     int dim   = rng_int(0, nd - 1);
     bool keep = (rng_int(0, 1) == 1);
 
-    Tensor* a = mk(shape, nd, iter + 7);
-    if (!a) {
-        failures++;
-        return;
-    }
-    if (a->numel > MAXN) {
-        cml_reset_ir_context();
-        return;
-    }
-
     float saved[MAXN];
-    memcpy(saved, tensor_data_ptr(a), a->numel * sizeof(float));
+    Tensor* a = case_input(shape, nd, iter + 7, saved);
+    if (!a)
+        return;
 
     Tensor* r = op == D_SUM    ? uop_sum_dim(a, dim, keep)
                 : op == D_MEAN ? uop_mean_dim(a, dim, keep)
@@ -220,11 +196,8 @@ static void dim_case(int op, int iter) {
         return;
     }
 
-    size_t outer = 1, inner = 1, count = (size_t)shape[dim];
-    for (int i = 0; i < dim; i++)
-        outer *= (size_t)shape[i];
-    for (int i = dim + 1; i < nd; i++)
-        inner *= (size_t)shape[i];
+    size_t outer, inner, count = (size_t)shape[dim];
+    lane_extents(shape, nd, dim, &outer, &inner);
 
     for (size_t o = 0; o < outer; o++) {
         for (size_t m = 0; m < inner; m++) {
@@ -261,24 +234,14 @@ static void dim_case(int op, int iter) {
 }
 
 static void softmax_case(int iter) {
-    int nd = rng_int(1, MAXD);
     int shape[MAXD];
-    for (int i = 0; i < nd; i++)
-        shape[i] = rng_int(1, 4);
+    int nd  = random_shape(shape, MAXD, 4);
     int dim = rng_int(0, nd - 1);
 
-    Tensor* a = mk(shape, nd, iter + 13);
-    if (!a) {
-        failures++;
-        return;
-    }
-    if (a->numel > MAXN) {
-        cml_reset_ir_context();
-        return;
-    }
-
     float saved[MAXN];
-    memcpy(saved, tensor_data_ptr(a), a->numel * sizeof(float));
+    Tensor* a = case_input(shape, nd, iter + 13, saved);
+    if (!a)
+        return;
 
     Tensor* r = uop_softmax(a, dim);
     checks++;
@@ -296,11 +259,8 @@ static void softmax_case(int iter) {
         return;
     }
 
-    size_t outer = 1, inner = 1, count = (size_t)shape[dim];
-    for (int i = 0; i < dim; i++)
-        outer *= (size_t)shape[i];
-    for (int i = dim + 1; i < nd; i++)
-        inner *= (size_t)shape[i];
+    size_t outer, inner, count = (size_t)shape[dim];
+    lane_extents(shape, nd, dim, &outer, &inner);
 
     for (size_t o = 0; o < outer; o++) {
         for (size_t m = 0; m < inner; m++) {
@@ -330,20 +290,13 @@ static void softmax_case(int iter) {
 }
 
 static void masked_fill_case(int iter) {
-    int nd = rng_int(1, MAXD);
     int shape[MAXD];
-    for (int i = 0; i < nd; i++)
-        shape[i] = rng_int(1, 4);
+    int nd = random_shape(shape, MAXD, 4);
 
-    Tensor* a = mk(shape, nd, iter + 17);
-    if (!a) {
-        failures++;
+    float saved[MAXN];
+    Tensor* a = case_input(shape, nd, iter + 17, saved);
+    if (!a)
         return;
-    }
-    if (a->numel > MAXN) {
-        cml_reset_ir_context();
-        return;
-    }
 
     Tensor* mask = tensor_zeros(shape, nd, &cpu_f32);
     if (!mask) {
@@ -352,9 +305,8 @@ static void masked_fill_case(int iter) {
         return;
     }
 
-    float saved[MAXN], msk[MAXN];
+    float msk[MAXN];
     size_t n = a->numel;
-    memcpy(saved, tensor_data_ptr(a), n * sizeof(float));
     for (size_t i = 0; i < n; i++) {
         float m = (float)rng_int(0, 1);
         tensor_set_float(mask, i, m);
@@ -392,10 +344,8 @@ static void masked_fill_case(int iter) {
 }
 
 static void unflatten_case(int iter) {
-    int nd = rng_int(1, 3);
     int shape[MAXD];
-    for (int i = 0; i < nd; i++)
-        shape[i] = rng_int(1, 4);
+    int nd  = random_shape(shape, 3, 4);
     int dim = rng_int(0, nd - 1);
 
     int d = shape[dim], f = 1;
@@ -406,19 +356,11 @@ static void unflatten_case(int iter) {
         }
     int sizes[2] = {f, d / f};
 
-    Tensor* a = mk(shape, nd, iter + 23);
-    if (!a) {
-        failures++;
-        return;
-    }
-    if (a->numel > MAXN) {
-        cml_reset_ir_context();
-        return;
-    }
-
     float saved[MAXN];
+    Tensor* a = case_input(shape, nd, iter + 23, saved);
+    if (!a)
+        return;
     size_t n = a->numel;
-    memcpy(saved, tensor_data_ptr(a), n * sizeof(float));
 
     Tensor* r = uop_unflatten(a, dim, sizes, 2);
     checks++;
@@ -461,24 +403,14 @@ static void unflatten_case(int iter) {
 
 static void split_case(int iter, int use_chunk) {
     const char* nm = use_chunk ? "chunk" : "split";
-    int nd         = rng_int(1, 3);
     int shape[MAXD];
-    for (int i = 0; i < nd; i++)
-        shape[i] = rng_int(1, 5);
+    int nd  = random_shape(shape, 3, 5);
     int dim = rng_int(0, nd - 1);
 
-    Tensor* a = mk(shape, nd, iter + 29);
-    if (!a) {
-        failures++;
-        return;
-    }
-    if (a->numel > MAXN) {
-        cml_reset_ir_context();
-        return;
-    }
-
     float saved[MAXN];
-    memcpy(saved, tensor_data_ptr(a), a->numel * sizeof(float));
+    Tensor* a = case_input(shape, nd, iter + 29, saved);
+    if (!a)
+        return;
 
     int dim_size = shape[dim];
     int arg      = rng_int(1, dim_size);
@@ -503,11 +435,8 @@ static void split_case(int iter, int use_chunk) {
         return;
     }
 
-    size_t outer = 1, inner = 1;
-    for (int i = 0; i < dim; i++)
-        outer *= (size_t)shape[i];
-    for (int i = dim + 1; i < nd; i++)
-        inner *= (size_t)shape[i];
+    size_t outer, inner;
+    lane_extents(shape, nd, dim, &outer, &inner);
 
     int bad = 0;
     for (int k = 0; k < n_out && !bad; k++) {
@@ -571,18 +500,10 @@ static void expand_case(int iter) {
     for (int i = 0; i < nd; i++)
         out_shape[prepend + i] = (in_shape[i] == 1) ? rng_int(1, 3) : in_shape[i];
 
-    Tensor* a = mk(in_shape, nd, iter + 31);
-    if (!a) {
-        failures++;
-        return;
-    }
-    if (a->numel > MAXN) {
-        cml_reset_ir_context();
-        return;
-    }
-
     float saved[MAXN];
-    memcpy(saved, tensor_data_ptr(a), a->numel * sizeof(float));
+    Tensor* a = case_input(in_shape, nd, iter + 31, saved);
+    if (!a)
+        return;
 
     Tensor* r = uop_expand_to(a, out_shape, out_nd);
     checks++;

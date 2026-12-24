@@ -8,9 +8,6 @@
 #define APPROX(a, b) (fabsf((a) - (b)) < 1e-4f)
 #define APPROX_REL(a, b) (fabsf((a) - (b)) <= 1e-3f * (0.5f * (fabsf(a) + fabsf(b)) + 1e-8f))
 
-#define MAKE1D(arr)                                                                                \
-    tensor_from_data((arr), (int[]){(int)(sizeof(arr) / sizeof(arr[0]))}, 1, &cpu_f32)
-
 static int test_sin_cos_identity(void) {
     float data[] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, -1.0f, -2.5f};
     int n        = (int)(sizeof(data) / sizeof(data[0]));
@@ -456,20 +453,7 @@ static int test_minimum(void) {
     float a[]   = {1.0f, 5.0f, -2.0f, 3.0f};
     float b[]   = {2.0f, 3.0f, 1.0f, -1.0f};
     float exp[] = {1.0f, 3.0f, -2.0f, -1.0f};
-    int n       = 4;
-    int shape[] = {n};
-    Tensor* ta  = tensor_from_data(a, shape, 1, &cpu_f32);
-    Tensor* tb  = tensor_from_data(b, shape, 1, &cpu_f32);
-    Tensor* out = uop_minimum(ta, tb);
-    tensor_ensure_executed(out);
-    float* d = out->data;
-    for (int i = 0; i < n; i++)
-        if (!APPROX(d[i], exp[i]))
-            return 0;
-    tensor_free(ta);
-    tensor_free(tb);
-    tensor_free(out);
-    return 1;
+    return binary_op_gives(f32_vec(a, 4), f32_vec(b, 4), uop_minimum, exp, 4, 1e-4f);
 }
 
 static int test_mod(void) {
@@ -477,20 +461,7 @@ static int test_mod(void) {
     float b[] = {3.0f, 3.0f, -3.0f, -3.0f};
 
     float exp[] = {1.0f, -1.0f, 1.0f, -1.0f};
-    int n       = 4;
-    int shape[] = {n};
-    Tensor* ta  = tensor_from_data(a, shape, 1, &cpu_f32);
-    Tensor* tb  = tensor_from_data(b, shape, 1, &cpu_f32);
-    Tensor* out = uop_mod(ta, tb);
-    tensor_ensure_executed(out);
-    float* d = out->data;
-    for (int i = 0; i < n; i++)
-        if (!APPROX(d[i], exp[i]))
-            return 0;
-    tensor_free(ta);
-    tensor_free(tb);
-    tensor_free(out);
-    return 1;
+    return binary_op_gives(f32_vec(a, 4), f32_vec(b, 4), uop_mod, exp, 4, 1e-4f);
 }
 
 static int test_logaddexp(void) {
@@ -519,40 +490,14 @@ static int test_copysign(void) {
     float a[]   = {3.0f, -3.0f, 3.0f, -3.0f};
     float b[]   = {1.0f, 1.0f, -1.0f, -1.0f};
     float exp[] = {3.0f, 3.0f, -3.0f, -3.0f};
-    int n       = 4;
-    int shape[] = {n};
-    Tensor* ta  = tensor_from_data(a, shape, 1, &cpu_f32);
-    Tensor* tb  = tensor_from_data(b, shape, 1, &cpu_f32);
-    Tensor* out = uop_copysign(ta, tb);
-    tensor_ensure_executed(out);
-    float* d = out->data;
-    for (int i = 0; i < n; i++)
-        if (!APPROX(d[i], exp[i]))
-            return 0;
-    tensor_free(ta);
-    tensor_free(tb);
-    tensor_free(out);
-    return 1;
+    return binary_op_gives(f32_vec(a, 4), f32_vec(b, 4), uop_copysign, exp, 4, 1e-4f);
 }
 
 static int test_idiv(void) {
     float a[]   = {7.0f, -7.0f, 7.0f, -7.0f};
     float b[]   = {3.0f, 3.0f, -3.0f, -3.0f};
     float exp[] = {2.0f, -3.0f, -3.0f, 2.0f};
-    int n       = 4;
-    int shape[] = {n};
-    Tensor* ta  = tensor_from_data(a, shape, 1, &cpu_f32);
-    Tensor* tb  = tensor_from_data(b, shape, 1, &cpu_f32);
-    Tensor* out = uop_idiv(ta, tb);
-    tensor_ensure_executed(out);
-    float* d = out->data;
-    for (int i = 0; i < n; i++)
-        if (!APPROX(d[i], exp[i]))
-            return 0;
-    tensor_free(ta);
-    tensor_free(tb);
-    tensor_free(out);
-    return 1;
+    return binary_op_gives(f32_vec(a, 4), f32_vec(b, 4), uop_idiv, exp, 4, 1e-4f);
 }
 
 int main(void) {

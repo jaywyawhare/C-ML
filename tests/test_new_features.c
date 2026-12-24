@@ -511,38 +511,41 @@ static int test_interpolate_bilinear_corners(void) {
     return ok;
 }
 
-static int test_maxpool1d(void) {
-    MaxPool1d* pool = nn_maxpool1d(3, 1, 0, 1, false);
-    float data[]    = {1.0f, 3.0f, 2.0f, 5.0f, 4.0f};
-    int shape[]     = {1, 1, 5};
-    Tensor* input   = tensor_from_data(data, shape, 3, &cpu_f32);
-    Tensor* output  = run_module((Module*)pool, input);
-    int ok          = output && output->shape[2] == 3;
+/**
+ * Whether a module maps a [1,1,n] input to the given [1,1,n_want] output; frees the module.
+ * @param pool (Module*)
+ * @param data (const float*)
+ * @param n (int)
+ * @param want (const float*)
+ * @param n_want (int)
+ * @return (int)
+ */
+static int pool1d_gives(Module* pool, const float* data, int n, const float* want, int n_want) {
+    int shape[]    = {1, 1, n};
+    Tensor* input  = tensor_from_data(data, shape, 3, &cpu_f32);
+    Tensor* output = run_module(pool, input);
+    int ok         = output && output->shape[2] == n_want;
     if (ok) {
         float* o = output->data;
-        ok       = APPROX(o[0], 3.0f) && APPROX(o[1], 5.0f) && APPROX(o[2], 5.0f);
+        for (int i = 0; i < n_want; i++)
+            ok = ok && APPROX(o[i], want[i]);
     }
     tensor_free(input);
     tensor_free(output);
-    module_free((Module*)pool);
+    module_free(pool);
     return ok;
 }
 
+static int test_maxpool1d(void) {
+    float data[] = {1.0f, 3.0f, 2.0f, 5.0f, 4.0f};
+    return pool1d_gives((Module*)nn_maxpool1d(3, 1, 0, 1, false), data, 5,
+                        (float[]){3.0f, 5.0f, 5.0f}, 3);
+}
+
 static int test_avgpool1d(void) {
-    AvgPool1d* pool = nn_avgpool1d(2, 2, 0, false, false);
-    float data[]    = {1.0f, 3.0f, 5.0f, 7.0f};
-    int shape[]     = {1, 1, 4};
-    Tensor* input   = tensor_from_data(data, shape, 3, &cpu_f32);
-    Tensor* output  = run_module((Module*)pool, input);
-    int ok          = output && output->shape[2] == 2;
-    if (ok) {
-        float* o = output->data;
-        ok       = APPROX(o[0], 2.0f) && APPROX(o[1], 6.0f);
-    }
-    tensor_free(input);
-    tensor_free(output);
-    module_free((Module*)pool);
-    return ok;
+    float data[] = {1.0f, 3.0f, 5.0f, 7.0f};
+    return pool1d_gives((Module*)nn_avgpool1d(2, 2, 0, false, false), data, 4,
+                        (float[]){2.0f, 6.0f}, 2);
 }
 
 static int test_adaptive_avgpool2d(void) {
@@ -560,20 +563,8 @@ static int test_adaptive_avgpool2d(void) {
 }
 
 static int test_adaptive_avgpool1d(void) {
-    AdaptiveAvgPool1d* pool = nn_adaptive_avgpool1d(2);
-    float data[]            = {1.0f, 2.0f, 3.0f, 4.0f};
-    int shape[]             = {1, 1, 4};
-    Tensor* input           = tensor_from_data(data, shape, 3, &cpu_f32);
-    Tensor* output          = run_module((Module*)pool, input);
-    int ok                  = output && output->shape[2] == 2;
-    if (ok) {
-        float* o = output->data;
-        ok       = APPROX(o[0], 1.5f) && APPROX(o[1], 3.5f);
-    }
-    tensor_free(input);
-    tensor_free(output);
-    module_free((Module*)pool);
-    return ok;
+    float data[] = {1.0f, 2.0f, 3.0f, 4.0f};
+    return pool1d_gives((Module*)nn_adaptive_avgpool1d(2), data, 4, (float[]){1.5f, 3.5f}, 2);
 }
 
 static int test_nadam_optimizer(void) {

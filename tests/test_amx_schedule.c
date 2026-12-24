@@ -1,7 +1,7 @@
 #include "ops/ir/gpu/amx.h"
+#include "matmul_ref.h"
 #include "test_require.h"
 #include <stdio.h>
-#include <stdlib.h>
 
 static void test_naive_spills_every_step(void) {
     printf("  test_naive_spills_every_step...");
@@ -55,40 +55,12 @@ static void test_distinct_tiles_not_cancelled(void) {
     printf(" PASS\n");
 }
 
-static void naive_mm(const float* A, const float* B, float* C, int M, int N, int K) {
-    for (int r = 0; r < M; r++)
-        for (int c = 0; c < N; c++) {
-            float s = 0.0f;
-            for (int i = 0; i < K; i++)
-                s += A[r * K + i] * B[i * N + c];
-            C[r * N + c] = s;
-        }
+static int amx_mm(const float* A, const float* B, float* C, int M, int N, int K) {
+    return cml_amx_matmul_f32(A, B, C, M, N, K, K, N, N);
 }
 
 static int mm_shape(int M, int N, int K) {
-    float* A  = malloc((size_t)M * K * sizeof(float));
-    float* B  = malloc((size_t)K * N * sizeof(float));
-    float* C0 = malloc((size_t)M * N * sizeof(float));
-    float* C1 = malloc((size_t)M * N * sizeof(float));
-    for (int i = 0; i < M * K; i++)
-        A[i] = (float)((i * 3) % 17 - 8) * 0.1f;
-    for (int i = 0; i < K * N; i++)
-        B[i] = (float)((i * 5) % 13 - 6) * 0.2f;
-    naive_mm(A, B, C0, M, N, K);
-    int rc = cml_amx_matmul_f32(A, B, C1, M, N, K, K, N, N);
-    int ok = (rc == 0);
-    for (int i = 0; ok && i < M * N; i++) {
-        float d = C0[i] - C1[i];
-        if (d < 0)
-            d = -d;
-        if (d > 1e-3f)
-            ok = 0;
-    }
-    free(A);
-    free(B);
-    free(C0);
-    free(C1);
-    return ok;
+    return matmul_matches(amx_mm, (int[]){M, N, K}, (int[]){3, 17}, (int[]){5, 13}, 0.0f);
 }
 
 static void test_matmul_matches_naive(void) {

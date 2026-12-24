@@ -1,32 +1,8 @@
 #include <math.h>
 #include <stdio.h>
-#include "cml.h"
-#include "nn.h"
 #include "nn/state.h"
-#include "tensor/tensor.h"
+#include "module_params.h"
 #include "test_harness.h"
-
-static void set_all(Module* m, float v) {
-    Parameter** p = NULL;
-    int np        = 0;
-    module_collect_parameters(m, &p, &np, true);
-    for (int i = 0; i < np; i++) {
-        float* d = (float*)tensor_data_ptr(p[i]->tensor);
-        for (size_t j = 0; j < p[i]->tensor->numel; j++)
-            d[j] = v;
-    }
-    cml_free(p);
-}
-
-static float first_param(Module* m) {
-    Parameter** p = NULL;
-    int np        = 0;
-    module_collect_parameters(m, &p, &np, true);
-    float* d = (float*)tensor_data_ptr(p[0]->tensor);
-    float v  = d ? d[0] : 0.0f;
-    cml_free(p);
-    return v;
-}
 
 static int test_ema(void) {
     Module* m = (Module*)cml_nn_linear(3, 2, DTYPE_FLOAT32, DEVICE_CPU, true);

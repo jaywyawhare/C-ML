@@ -8,16 +8,6 @@
 #include "ops/ir/llvm/llvm_backend.h"
 #include <string.h>
 
-#ifdef CML_HAS_LLVM_BACKEND
-static const TensorConfig cfg_f64 = {
-    .dtype = DTYPE_FLOAT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
-static const TensorConfig cfg_i32 = {
-    .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-static const TensorConfig cfg_i64 = {
-    .dtype = DTYPE_INT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-#endif
-
 int main(void) {
     printf("=== JIT typed codegen (f64) ===\n");
 #ifndef CML_HAS_LLVM_BACKEND
@@ -33,8 +23,8 @@ int main(void) {
 
     double av[] = {1.5, 2.5, 1e8};
     double bv[] = {0.5, 0.5, 1.0};
-    Tensor* a   = tensor_from_data(av, (int[]){3}, 1, &cfg_f64);
-    Tensor* b   = tensor_from_data(bv, (int[]){3}, 1, &cfg_f64);
+    Tensor* a   = tensor_from_data(av, (int[]){3}, 1, &cpu_f64);
+    Tensor* b   = tensor_from_data(bv, (int[]){3}, 1, &cpu_f64);
     Tensor* c   = uop_add(a, b);
     Tensor* m   = uop_mul(a, b);
     Tensor* n   = uop_neg(a);
@@ -96,14 +86,14 @@ int main(void) {
 
     int32_t ia[] = {16777216, 3, -5};
     int32_t ib[] = {1, 4, 5};
-    Tensor* i0   = tensor_from_data(ia, (int[]){3}, 1, &cfg_i32);
-    Tensor* i1   = tensor_from_data(ib, (int[]){3}, 1, &cfg_i32);
+    Tensor* i0   = tensor_from_data(ia, (int[]){3}, 1, &cpu_i32);
+    Tensor* i1   = tensor_from_data(ib, (int[]){3}, 1, &cpu_i32);
     Tensor* isum = uop_add(i0, i1);
     Tensor* ineg = uop_neg(i0);
     int64_t la[] = {1000000, 7};
     int64_t lb[] = {1000000, 8};
-    Tensor* l0   = tensor_from_data(la, (int[]){2}, 1, &cfg_i64);
-    Tensor* l1   = tensor_from_data(lb, (int[]){2}, 1, &cfg_i64);
+    Tensor* l0   = tensor_from_data(la, (int[]){2}, 1, &cpu_i64);
+    Tensor* l1   = tensor_from_data(lb, (int[]){2}, 1, &cpu_i64);
     Tensor* lmul = uop_mul(l0, l1);
     cml_llvm_execute(be, cml_ir_get_or_create_context());
     int iok = isum->data && ineg->data && lmul->data;

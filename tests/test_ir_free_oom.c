@@ -9,26 +9,39 @@
 #include "test_require.h"
 
 /**
+ * Free the graph of exp(-x) and report the references x held before and after.
+ * @param fail_alloc (int) - make the first allocation of the teardown fail
+ * @param held (int*)
+ * @param after (int*)
+ * @return (void)
+ */
+static void teardown_refs(int fail_alloc, int* held, int* after) {
+    cml_reset_ir_context();
+    float d[4] = {1, 2, 3, 4};
+    Tensor* x  = f32_vec(d, 4);
+    REQUIRE(x);
+    Tensor* y = uop_exp(uop_neg(x));
+    REQUIRE(y && y->ir_context);
+    *held = x->ref_count;
+    if (fail_alloc)
+        cml_malloc_fault_after(0);
+    cml_ir_free(y->ir_context);
+    cml_malloc_fault_reset();
+    *after = x->ref_count;
+    tensor_free(x);
+    cml_reset_ir_context();
+}
+
+/**
  * Graph teardown releases its reference on a leaf input even when its first allocation fails.
  * @return (int)
  */
 static int test_free_releases_refs_under_oom(void) {
-    cml_reset_ir_context();
-    float d[4] = {1, 2, 3, 4};
-    int sh[1]  = {4};
-    Tensor* x  = tensor_from_data(d, sh, 1, &cpu_f32);
-    REQUIRE(x);
-    Tensor* y = uop_exp(uop_neg(x));
-    REQUIRE(y && y->ir_context);
-    int held = x->ref_count;
-    cml_malloc_fault_after(0);
-    cml_ir_free(y->ir_context);
-    cml_malloc_fault_reset();
-    int ok = held == 2 && x->ref_count == 1;
+    int held, after;
+    teardown_refs(1, &held, &after);
+    int ok = held == 2 && after == 1;
     if (!ok)
-        printf("(held=%d after=%d) ", held, x->ref_count);
-    tensor_free(x);
-    cml_reset_ir_context();
+        printf("(held=%d after=%d) ", held, after);
     return ok;
 }
 
@@ -37,18 +50,9 @@ static int test_free_releases_refs_under_oom(void) {
  * @return (int)
  */
 static int test_free_releases_refs(void) {
-    cml_reset_ir_context();
-    float d[4] = {1, 2, 3, 4};
-    int sh[1]  = {4};
-    Tensor* x  = tensor_from_data(d, sh, 1, &cpu_f32);
-    REQUIRE(x);
-    Tensor* y = uop_exp(uop_neg(x));
-    REQUIRE(y && y->ir_context);
-    cml_ir_free(y->ir_context);
-    int ok = x->ref_count == 1;
-    tensor_free(x);
-    cml_reset_ir_context();
-    return ok;
+    int held, after;
+    teardown_refs(0, &held, &after);
+    return after == 1;
 }
 
 int main(void) {

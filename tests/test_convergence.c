@@ -15,6 +15,42 @@ static float get_scalar(Tensor* t) {
     return p ? p[0] : INFINITY;
 }
 
+/**
+ * Full-batch training loop.
+ * @param model (Module*)
+ * @param optimizer (Optimizer*)
+ * @param X (Tensor*)
+ * @param Y (Tensor*)
+ * @param loss_fn (Tensor* (*)(Tensor*, Tensor*))
+ * @param epochs (int)
+ * @param log_every (int)
+ * @return (float) loss of the last epoch
+ */
+static float train(Module* model, Optimizer* optimizer, Tensor* X, Tensor* Y,
+                   Tensor* (*loss_fn)(Tensor*, Tensor*), int epochs, int log_every) {
+    float final_loss = INFINITY;
+
+    for (int epoch = 0; epoch < epochs; epoch++) {
+        optimizer_zero_grad(optimizer);
+
+        Tensor* out  = module_forward(model, X);
+        Tensor* loss = loss_fn(out, Y);
+        final_loss   = get_scalar(loss);
+
+        tensor_backward(loss, NULL, false, false);
+        optimizer_step(optimizer);
+
+        if ((epoch + 1) % log_every == 0) {
+            printf("    epoch %4d  loss = %.6f\n", epoch + 1, (double)final_loss);
+        }
+
+        tensor_free(loss);
+        tensor_free(out);
+        cml_ir_reset_global_context();
+    }
+    return final_loss;
+}
+
 static int test_xor_mlp(void) {
     printf("  [XOR MLP] Sequential(Linear(2,4)+Tanh+Linear(4,1)+Sigmoid), Adam lr=0.05, 2000 "
            "epochs\n");
@@ -47,26 +83,7 @@ static int test_xor_mlp(void) {
     if (Y)
         tensor_realize(Y);
 
-    float final_loss = INFINITY;
-
-    for (int epoch = 0; epoch < 2000; epoch++) {
-        optimizer_zero_grad(optimizer);
-
-        Tensor* out  = module_forward((Module*)model, X);
-        Tensor* loss = tensor_bce_loss(out, Y);
-        final_loss   = get_scalar(loss);
-
-        tensor_backward(loss, NULL, false, false);
-        optimizer_step(optimizer);
-
-        if ((epoch + 1) % 500 == 0) {
-            printf("    epoch %4d  loss = %.6f\n", epoch + 1, (double)final_loss);
-        }
-
-        tensor_free(loss);
-        tensor_free(out);
-        cml_ir_reset_global_context();
-    }
+    float final_loss = train((Module*)model, optimizer, X, Y, tensor_bce_loss, 2000, 500);
 
     int pass = (final_loss < 0.01f);
     printf("    final loss = %.6f  (threshold < 0.01) => %s\n", (double)final_loss,
@@ -114,26 +131,7 @@ static int test_linear_regression(void) {
     if (Y)
         tensor_realize(Y);
 
-    float final_loss = INFINITY;
-
-    for (int epoch = 0; epoch < 500; epoch++) {
-        optimizer_zero_grad(optimizer);
-
-        Tensor* out  = module_forward(model, X);
-        Tensor* loss = tensor_mse_loss(out, Y);
-        final_loss   = get_scalar(loss);
-
-        tensor_backward(loss, NULL, false, false);
-        optimizer_step(optimizer);
-
-        if ((epoch + 1) % 100 == 0) {
-            printf("    epoch %4d  loss = %.6f\n", epoch + 1, (double)final_loss);
-        }
-
-        tensor_free(loss);
-        tensor_free(out);
-        cml_ir_reset_global_context();
-    }
+    float final_loss = train(model, optimizer, X, Y, tensor_mse_loss, 500, 100);
 
     float learned_weight = 0.0f;
     float learned_bias   = 0.0f;
@@ -228,26 +226,7 @@ static int test_conv2d_pattern(void) {
     if (Y)
         tensor_realize(Y);
 
-    float final_loss = INFINITY;
-
-    for (int epoch = 0; epoch < 500; epoch++) {
-        optimizer_zero_grad(optimizer);
-
-        Tensor* out  = module_forward((Module*)model, X);
-        Tensor* loss = tensor_mse_loss(out, Y);
-        final_loss   = get_scalar(loss);
-
-        tensor_backward(loss, NULL, false, false);
-        optimizer_step(optimizer);
-
-        if ((epoch + 1) % 100 == 0) {
-            printf("    epoch %4d  loss = %.6f\n", epoch + 1, (double)final_loss);
-        }
-
-        tensor_free(loss);
-        tensor_free(out);
-        cml_ir_reset_global_context();
-    }
+    train((Module*)model, optimizer, X, Y, tensor_mse_loss, 500, 100);
 
     Tensor* preds    = module_forward((Module*)model, X);
     float* pred_data = (float*)tensor_data_ptr(preds);

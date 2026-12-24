@@ -39,6 +39,25 @@ static Tensor* via_softmax(Tensor* x) { return uop_softmax(x, -1); }
 static Tensor* via_mul(Tensor* x) { return uop_mul(x, x); }
 
 /**
+ * Backpropagate a fixed weighted sum of softmax(xd).
+ * @param xd (const float*)
+ * @param wt (Tensor**) - receives the weights, freed by the caller
+ * @param create_graph (bool)
+ * @return (Tensor*) the input leaf
+ */
+static Tensor* weighted_softmax_backward(const float* xd, Tensor** wt, bool create_graph) {
+    float w[D]       = {1.0f, -0.5f, 0.25f, 0.75f};
+    int s[]          = {1, D};
+    Tensor* x        = cml_tensor((float*)xd, s, 2, &cpu_f32);
+    x->requires_grad = true;
+    Tensor* y        = uop_softmax(x, -1);
+    *wt              = cml_tensor(w, s, 2, &cpu_f32);
+    Tensor* loss     = uop_sum(uop_mul(y, *wt), &(ReduceParams){0});
+    tensor_backward(loss, NULL, false, create_graph);
+    return x;
+}
+
+/**
  * Double-backward gradient of sum(grad^2) through softmax and its finite difference at x[idx].
  * @param analytic_out (float*)
  * @param numeric_out (float*)
@@ -47,19 +66,10 @@ static Tensor* via_mul(Tensor* x) { return uop_mul(x, x); }
  */
 static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx) {
     float xd[D] = {0.3f, -0.2f, 0.5f, 0.1f};
-    int s[]     = {1, D};
-
-    float w[D] = {1.0f, -0.5f, 0.25f, 0.75f};
 
     {
-        Tensor* x        = cml_tensor(xd, s, 2, &cpu_f32);
-        x->requires_grad = true;
-        Tensor* y        = uop_softmax(x, -1);
-        Tensor* wt       = cml_tensor(w, s, 2, &cpu_f32);
-        Tensor* wy       = uop_mul(y, wt);
-        ReduceParams rp  = {0};
-        Tensor* loss     = uop_sum(wy, &rp);
-        tensor_backward(loss, NULL, false, true);
+        Tensor* wt;
+        Tensor* x = weighted_softmax_backward(xd, &wt, true);
         if (!x->grad || !x->grad->requires_grad) {
             cml_reset_ir_context();
             tensor_free(x);
@@ -68,7 +78,7 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
         }
         Tensor* g   = x->grad;
         Tensor* gg  = uop_mul(g, g);
-        Tensor* pen = uop_sum(gg, &rp);
+        Tensor* pen = uop_sum(gg, &(ReduceParams){0});
         tensor_backward(pen, NULL, false, false);
         if (!x->grad) {
             cml_reset_ir_context();
@@ -90,14 +100,8 @@ static int softmax_double_grad(float* analytic_out, float* numeric_out, int idx)
         for (int j = 0; j < D; j++)
             xp[j] = xd[j];
         xp[idx] += (k == 0 ? eps : -eps);
-        Tensor* x        = cml_tensor(xp, s, 2, &cpu_f32);
-        x->requires_grad = true;
-        Tensor* y        = uop_softmax(x, -1);
-        Tensor* wt       = cml_tensor(w, s, 2, &cpu_f32);
-        Tensor* wy       = uop_mul(y, wt);
-        ReduceParams rp  = {0};
-        Tensor* loss     = uop_sum(wy, &rp);
-        tensor_backward(loss, NULL, false, false);
+        Tensor* wt;
+        Tensor* x      = weighted_softmax_backward(xp, &wt, false);
         const float* g = x->grad ? (const float*)tensor_data_ptr(x->grad) : NULL;
         float s2       = 0.0f;
         for (int j = 0; j < D; j++)

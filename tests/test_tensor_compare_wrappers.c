@@ -212,12 +212,17 @@ static int test_unfold_forward(void) {
     return ok;
 }
 
-static int test_movedim_forward(void) {
+/**
+ * Whether op(x, 0, 1) transposes a 2x3 matrix.
+ * @param op (Tensor* (*)(Tensor*, int, int))
+ * @return (int)
+ */
+static int transposes_2x3(Tensor* (*op)(Tensor*, int, int)) {
     cml_reset_ir_context();
     float d[6] = {1, 2, 3, 4, 5, 6};
     int sh[2]  = {2, 3};
     Tensor* x  = mk(d, sh, 2);
-    Tensor* y  = tensor_movedim(x, 0, 1);
+    Tensor* y  = op(x, 0, 1);
     float e[6] = {1, 4, 2, 5, 3, 6};
     int ok     = y && y->shape[0] == 3 && y->shape[1] == 2 && values_match(y, e, 6);
     tensor_free(x);
@@ -226,19 +231,8 @@ static int test_movedim_forward(void) {
     return ok;
 }
 
-static int test_swapaxes_forward(void) {
-    cml_reset_ir_context();
-    float d[6] = {1, 2, 3, 4, 5, 6};
-    int sh[2]  = {2, 3};
-    Tensor* x  = mk(d, sh, 2);
-    Tensor* y  = tensor_swapaxes(x, 0, 1);
-    float e[6] = {1, 4, 2, 5, 3, 6};
-    int ok     = y && y->shape[0] == 3 && y->shape[1] == 2 && values_match(y, e, 6);
-    tensor_free(x);
-    tensor_free(y);
-    cml_reset_ir_context();
-    return ok;
-}
+static int test_movedim_forward(void) { return transposes_2x3(tensor_movedim); }
+static int test_swapaxes_forward(void) { return transposes_2x3(tensor_swapaxes); }
 
 static float forward_sum(UnFn op, const float* data, int* shape, int ndim, int n) {
     cml_reset_ir_context();

@@ -19,25 +19,7 @@ static int test_forward_add(void) {
 
     cml_set_requires_grad(a, true);
     cml_set_requires_grad(b, true);
-
-    Tensor* c = cml_add(a, b);
-    if (!c)
-        return 0;
-
-    tensor_ensure_executed(c);
-    if (!c->data) {
-        tensor_free(a);
-        tensor_free(b);
-        tensor_free(c);
-        return 0;
-    }
-    float* cd = (float*)c->data;
-    int ok    = APPROX_EQ(cd[0], 6.0f) && APPROX_EQ(cd[3], 12.0f);
-
-    tensor_free(a);
-    tensor_free(b);
-    tensor_free(c);
-    return ok;
+    return binary_op_gives(a, b, cml_add, (float[]){6.0f, 8.0f, 10.0f, 12.0f}, 4, 1e-4f);
 }
 
 static int test_forward_mul(void) {
@@ -49,24 +31,7 @@ static int test_forward_mul(void) {
         return 0;
 
     cml_set_requires_grad(a, true);
-    Tensor* c = cml_mul(a, b);
-    if (!c)
-        return 0;
-
-    tensor_ensure_executed(c);
-    if (!c->data) {
-        tensor_free(a);
-        tensor_free(b);
-        tensor_free(c);
-        return 0;
-    }
-    float* cd = (float*)c->data;
-    int ok    = APPROX_EQ(cd[0], 8.0f) && APPROX_EQ(cd[1], 15.0f);
-
-    tensor_free(a);
-    tensor_free(b);
-    tensor_free(c);
-    return ok;
+    return binary_op_gives(a, b, cml_mul, (float[]){8.0f, 15.0f}, 2, 1e-4f);
 }
 
 static int test_backward_simple(void) {

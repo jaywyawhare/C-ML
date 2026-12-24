@@ -4,34 +4,7 @@
 #include <string.h>
 #include "alloc/cml_allocator.h"
 
-#include "test_harness.h"
-
-#undef TEST
-#define TEST(name)                                                                                 \
-    do {                                                                                           \
-        printf("  TEST: %-50s ", #name);                                                           \
-    } while (0)
-
-#define PASS()                                                                                     \
-    do {                                                                                           \
-        printf("[PASS]\n");                                                                        \
-        tests_run++;                                                                               \
-        tests_passed++;                                                                            \
-    } while (0)
-
-#define FAIL(msg)                                                                                  \
-    do {                                                                                           \
-        printf("[FAIL] %s\n", (msg));                                                              \
-        tests_run++;                                                                               \
-    } while (0)
-
-#define ASSERT_NOT_NULL(ptr)                                                                       \
-    do {                                                                                           \
-        if ((ptr) == NULL) {                                                                       \
-            FAIL(#ptr " is NULL");                                                                 \
-            return;                                                                                \
-        }                                                                                          \
-    } while (0)
+#include "test_pass_fail.h"
 
 #define ASSERT_CONTAINS(haystack, needle)                                                          \
     do {                                                                                           \
@@ -435,29 +408,25 @@ static void test_bounds_check(void) {
  * Each unary op emits well-formed PTX with an instruction specific to it.
  * @return (void)
  */
-static void test_new_unary_ops(void) {
-    struct {
-        UOpType op;
-        const char* name;
-        const char* sig;
-    } cases[] = {
-        {UOP_TAN, "ptx_tan", "div.rn.f32"},
-        {UOP_GELU, "ptx_gelu", "ex2.approx.f32"},
-        {UOP_QUICK_GELU, "ptx_quick_gelu", "rcp.rn.f32"},
-        {UOP_LEAKY_RELU, "ptx_leaky_relu", "selp.f32"},
-        {UOP_HARD_SIGMOID, "ptx_hard_sigmoid", "selp.f32"},
-        {UOP_HARD_TANH, "ptx_hard_tanh", "selp.f32"},
-        {UOP_RELU6, "ptx_relu6", "selp.f32"},
-        {UOP_SQUARE, "ptx_square", "mul.f32"},
-        {UOP_RSQRT, "ptx_rsqrt", "sqrt.rn.f32"},
-        {UOP_EXP2, "ptx_exp2", "ex2.approx.f32"},
-        {UOP_LOG2, "ptx_log2", "lg2.approx.f32"},
-        {UOP_SIGN, "ptx_sign", "selp.f32"},
-    };
+typedef struct {
+    UOpType op;
+    const char* name;
+    const char* sig;
+} EmitCase;
+
+/**
+ * Check that each op emits an entry point containing its signature instruction.
+ * @param cases (const EmitCase*)
+ * @param n (size_t)
+ * @param emit (char* (*)(CMLPTXCodegen*, UOpType, const char*))
+ * @return (void)
+ */
+static void check_emitters(const EmitCase* cases, size_t n,
+                           char* (*emit)(CMLPTXCodegen*, UOpType, const char*)) {
     CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    for (size_t i = 0; i < n; i++) {
         printf("  TEST: %-50s ", cases[i].name);
-        char* p = cml_ptx_gen_unary(cg, cases[i].op, cases[i].name);
+        char* p = emit(cg, cases[i].op, cases[i].name);
         if (!p) {
             FAIL("emitter returned NULL");
             continue;
@@ -473,33 +442,31 @@ static void test_new_unary_ops(void) {
     cml_ptx_codegen_destroy(cg);
 }
 
+static void test_new_unary_ops(void) {
+    EmitCase cases[] = {
+        {UOP_TAN, "ptx_tan", "div.rn.f32"},
+        {UOP_GELU, "ptx_gelu", "ex2.approx.f32"},
+        {UOP_QUICK_GELU, "ptx_quick_gelu", "rcp.rn.f32"},
+        {UOP_LEAKY_RELU, "ptx_leaky_relu", "selp.f32"},
+        {UOP_HARD_SIGMOID, "ptx_hard_sigmoid", "selp.f32"},
+        {UOP_HARD_TANH, "ptx_hard_tanh", "selp.f32"},
+        {UOP_RELU6, "ptx_relu6", "selp.f32"},
+        {UOP_SQUARE, "ptx_square", "mul.f32"},
+        {UOP_RSQRT, "ptx_rsqrt", "sqrt.rn.f32"},
+        {UOP_EXP2, "ptx_exp2", "ex2.approx.f32"},
+        {UOP_LOG2, "ptx_log2", "lg2.approx.f32"},
+        {UOP_SIGN, "ptx_sign", "selp.f32"},
+    };
+    check_emitters(cases, sizeof(cases) / sizeof(cases[0]), cml_ptx_gen_unary);
+}
+
 static void test_new_binary_ops(void) {
-    struct {
-        UOpType op;
-        const char* name;
-        const char* sig;
-    } cases[] = {
+    EmitCase cases[] = {
         {UOP_MINIMUM, "ptx_minimum", "setp.lt.f32"}, {UOP_CMPGT, "ptx_cmpgt", "setp.gt.f32"},
         {UOP_CMPGE, "ptx_cmpge", "setp.ge.f32"},     {UOP_CMPLE, "ptx_cmple", "setp.le.f32"},
         {UOP_CMPEQ, "ptx_cmpeq", "setp.eq.f32"},     {UOP_CMPNE, "ptx_cmpne", "setp.neu.f32"},
     };
-    CMLPTXCodegen* cg = cml_ptx_codegen_create(50, NULL);
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        printf("  TEST: %-50s ", cases[i].name);
-        char* p = cml_ptx_gen_binary(cg, cases[i].op, cases[i].name);
-        if (!p) {
-            FAIL("emitter returned NULL");
-            continue;
-        }
-        if (!strstr(p, ".entry") || !strstr(p, cases[i].sig)) {
-            FAIL("missing signature instruction");
-            cml_free(p);
-            continue;
-        }
-        cml_free(p);
-        PASS();
-    }
-    cml_ptx_codegen_destroy(cg);
+    check_emitters(cases, sizeof(cases) / sizeof(cases[0]), cml_ptx_gen_binary);
 }
 
 int main(void) {

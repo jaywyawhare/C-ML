@@ -12,13 +12,6 @@
 #include "test_harness.h"
 
 static uint32_t s_rng = 0xca7f00du;
-static float randf(float lo, float hi) {
-    s_rng ^= s_rng << 13;
-    s_rng ^= s_rng >> 17;
-    s_rng ^= s_rng << 5;
-    return lo + ((float)(s_rng & 0xffffff) / (float)0xffffff) * (hi - lo);
-}
-
 /**
  * A MINMAX observer tracks the extremes across batches and clears on reset.
  * @return (int)

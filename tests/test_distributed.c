@@ -226,58 +226,57 @@ static bool test_gloo_backend_create(void) {
     return ok;
 }
 
-static bool test_pipeline_create_free(void) {
-    Linear* l1 = nn_linear(4, 4, DTYPE_FLOAT32, DEVICE_CPU, true);
-    Linear* l2 = nn_linear(4, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
-    if (!l1 || !l2) {
-        if (l1)
-            module_free(&l1->base);
-        if (l2)
-            module_free(&l2->base);
-        return false;
-    }
-    Module* m1 = &l1->base;
-    Module* m2 = &l2->base;
+static void free_stages(PipelineStage* stages) {
+    for (int i = 0; i < 2; i++)
+        if (stages[i].module)
+            module_free(stages[i].module);
+}
 
-    PipelineStage stages[2] = {{.module = m1, .device_id = 0, .device = DEVICE_CPU, .stage_id = 0},
-                               {.module = m2, .device_id = 0, .device = DEVICE_CPU, .stage_id = 1}};
+/**
+ * Build a 4-to-4 and a 4-to-2 linear stage.
+ * @param stages (PipelineStage*) - receives two stages, released with free_stages
+ * @return (bool)
+ */
+static bool two_stages(PipelineStage* stages) {
+    for (int i = 0; i < 2; i++)
+        stages[i] = (PipelineStage){
+            .module    = (Module*)nn_linear(4, i ? 2 : 4, DTYPE_FLOAT32, DEVICE_CPU, true),
+            .device_id = 0,
+            .device    = DEVICE_CPU,
+            .stage_id  = i};
+    if (stages[0].module && stages[1].module)
+        return true;
+    free_stages(stages);
+    return false;
+}
+
+static bool test_pipeline_create_free(void) {
+    PipelineStage stages[2];
+    if (!two_stages(stages))
+        return false;
 
     CMLPipelineParallel* pipeline = cml_pipeline_create(stages, 2, NULL);
     if (!pipeline) {
-        module_free(m1);
-        module_free(m2);
+        free_stages(stages);
         return false;
     }
 
     bool ok = pipeline->num_stages == 2 && pipeline->num_micro_batches == 4;
 
     cml_pipeline_free(pipeline);
-    module_free(m1);
-    module_free(m2);
+    free_stages(stages);
     return ok;
 }
 
 SINGLE_RANK_TEST(pipeline_forward) {
-    Linear* l1 = nn_linear(4, 4, DTYPE_FLOAT32, DEVICE_CPU, true);
-    Linear* l2 = nn_linear(4, 2, DTYPE_FLOAT32, DEVICE_CPU, true);
-    if (!l1 || !l2) {
-        if (l1)
-            module_free(&l1->base);
-        if (l2)
-            module_free(&l2->base);
+    PipelineStage stages[2];
+    if (!two_stages(stages))
         return false;
-    }
-    Module* m1 = &l1->base;
-    Module* m2 = &l2->base;
-
-    PipelineStage stages[2] = {{.module = m1, .device_id = 0, .device = DEVICE_CPU, .stage_id = 0},
-                               {.module = m2, .device_id = 0, .device = DEVICE_CPU, .stage_id = 1}};
 
     PipelineConfig config         = {.num_micro_batches = 2, .num_stages = 2, .interleaved = false};
     CMLPipelineParallel* pipeline = cml_pipeline_create(stages, 2, &config);
     if (!pipeline) {
-        module_free(m1);
-        module_free(m2);
+        free_stages(stages);
         return false;
     }
 
@@ -287,8 +286,7 @@ SINGLE_RANK_TEST(pipeline_forward) {
     Tensor* input = f32_mat(x_data, 4, 4);
     if (!input) {
         cml_pipeline_free(pipeline);
-        module_free(m1);
-        module_free(m2);
+        free_stages(stages);
         return false;
     }
 
@@ -302,8 +300,7 @@ SINGLE_RANK_TEST(pipeline_forward) {
     tensor_free(input);
     cml_ir_reset_global_context();
     cml_pipeline_free(pipeline);
-    module_free(m1);
-    module_free(m2);
+    free_stages(stages);
     return ok;
 }
 

@@ -10,13 +10,6 @@
 #include "core/gguf_quant.h"
 
 static uint32_t s_rng = 0x1234567u;
-static float randf(float lo, float hi) {
-    s_rng ^= s_rng << 13;
-    s_rng ^= s_rng >> 17;
-    s_rng ^= s_rng << 5;
-    return lo + ((float)(s_rng & 0xffffff) / (float)0xffffff) * (hi - lo);
-}
-
 /**
  * n uniform values in [lo, hi].
  * @param n (size_t)

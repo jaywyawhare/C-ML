@@ -1,34 +1,13 @@
-#include "cml.h"
-#include "tensor/tensor.h"
+#include "channel_shuffle.h"
 #include "test_harness.h"
 #include <stdio.h>
 #include <stdlib.h>
-
-extern long cml_st_fuse_hits;
 
 #define N 6
 #define C 12
 #define LAYERS 6
 
-static int shuffle_src(int j, int g) { return (j % g) * (C / g) + j / g; }
-static float relu(float x) { return x > 0 ? x : 0; }
-
 static const int GROUPS[LAYERS] = {2, 3, 4, 6, 2, 3};
-
-static Tensor* shuffle_layer(Tensor* x, int g, Tensor* bias) {
-    int s1[3]  = {N, g, C / g};
-    Tensor* r1 = cml_reshape(x, s1, 3);
-    Tensor* t  = cml_transpose(r1, 1, 2);
-    int s2[2]  = {N, C};
-    Tensor* r2 = cml_reshape(t, s2, 2);
-    Tensor* a  = cml_relu(r2);
-    Tensor* y  = cml_add(a, bias);
-    tensor_free(r1);
-    tensor_free(t);
-    tensor_free(r2);
-    tensor_free(a);
-    return y;
-}
 
 static int test_deep_shufflenet(void) {
     float xd[N * C], bd[N * C];
@@ -45,7 +24,7 @@ static int test_deep_shufflenet(void) {
     Tensor* biases[LAYERS];
     for (int l = 0; l < LAYERS; l++) {
         biases[l] = cml_tensor(bd, sh, 2, NULL);
-        Tensor* y = shuffle_layer(cur, GROUPS[l], biases[l]);
+        Tensor* y = shuffle_block(cur, N, C, GROUPS[l], biases[l]);
         holds[l]  = y;
         cur       = y;
     }
@@ -61,7 +40,7 @@ static int test_deep_shufflenet(void) {
     for (int l = 0; l < LAYERS; l++) {
         for (int n = 0; n < N; n++)
             for (int j = 0; j < C; j++)
-                nxt[n * C + j] = relu(ref[n * C + shuffle_src(j, GROUPS[l])]) + bd[n * C + j];
+                nxt[n * C + j] = relu(ref[n * C + shuffle_src(j, C, GROUPS[l])]) + bd[n * C + j];
         for (int i = 0; i < N * C; i++)
             ref[i] = nxt[i];
     }

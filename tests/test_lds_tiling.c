@@ -1,48 +1,16 @@
 #include "ops/ir/gpu/lds_tiling.h"
+#include "matmul_ref.h"
 #include "test_require.h"
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-static void naive_matmul(const float* A, const float* B, float* C, int M, int N, int K) {
-    for (int r = 0; r < M; r++)
-        for (int c = 0; c < N; c++) {
-            float s = 0.0f;
-            for (int i = 0; i < K; i++)
-                s += A[r * K + i] * B[i * N + c];
-            C[r * N + c] = s;
-        }
-}
-
-static int close_enough(const float* a, const float* b, int n) {
-    for (int i = 0; i < n; i++) {
-        float d = a[i] - b[i];
-        if (d < 0)
-            d = -d;
-        float scale = a[i] < 0 ? -a[i] : a[i];
-        if (d > 1e-3f * (1.0f + scale))
-            return 0;
-    }
-    return 1;
+static int tiled_mm(const float* A, const float* B, float* C, int M, int N, int K) {
+    cml_lds_tiled_matmul_ref(A, B, C, M, N, K, CML_LDS_TILE);
+    return 0;
 }
 
 static int one_shape(int M, int N, int K) {
-    float* A  = malloc((size_t)M * K * sizeof(float));
-    float* B  = malloc((size_t)K * N * sizeof(float));
-    float* C0 = malloc((size_t)M * N * sizeof(float));
-    float* C1 = malloc((size_t)M * N * sizeof(float));
-    for (int i = 0; i < M * K; i++)
-        A[i] = (float)((i * 7) % 13 - 6) * 0.1f;
-    for (int i = 0; i < K * N; i++)
-        B[i] = (float)((i * 5) % 11 - 5) * 0.2f;
-    naive_matmul(A, B, C0, M, N, K);
-    cml_lds_tiled_matmul_ref(A, B, C1, M, N, K, CML_LDS_TILE);
-    int ok = close_enough(C0, C1, M * N);
-    free(A);
-    free(B);
-    free(C0);
-    free(C1);
-    return ok;
+    return matmul_matches(tiled_mm, (int[]){M, N, K}, (int[]){7, 13}, (int[]){5, 11}, 1.0f);
 }
 
 static void test_tiled_matches_naive(void) {

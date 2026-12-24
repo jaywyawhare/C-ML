@@ -157,16 +157,8 @@ static int test_fusion_reduce_breaks_fusion(void) {
 }
 
 static int test_fusion_matmul_bias_fused(void) {
-    CMLGraph_t g = cml_ir_new(IR_TARGET_C);
-    Tensor* a    = empty_mat(4, 8);
-    Tensor* b    = empty_mat(8, 4);
-    Tensor* bias = empty_mat(1, 4);
-
-    Tensor* ins_mm[2] = {a, b};
-    cml_ir_add_uop(g, UOP_MATMUL, ins_mm, 2, NULL);
-
-    Tensor* ins_add[2] = {a, bias};
-    cml_ir_add_uop(g, UOP_ADD, ins_add, 2, NULL);
+    Tensor* ab_bias[3];
+    CMLGraph_t g = matmul_bias_graph(ab_bias);
 
     CMLFusionSchedule* s = cml_fusion_schedule_create(g, NULL);
     int ok               = (s != NULL && s->num_groups == 1);
@@ -174,10 +166,8 @@ static int test_fusion_matmul_bias_fused(void) {
         ok = (s->groups[0]->type == SCHED_MATMUL && s->groups[0]->num_nodes == 2);
     }
     cml_fusion_schedule_free(s);
-    cml_ir_free(g);
-    tensor_free(a);
-    tensor_free(b);
-    tensor_free(bias);
+    ab_graph_free(g, ab_bias);
+    tensor_free(ab_bias[2]);
     return ok;
 }
 

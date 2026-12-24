@@ -3,28 +3,9 @@
 #include <string.h>
 #include <math.h>
 #include "cml.h"
-#include "ops/ir/internal.h"
 #include "ops/ir/flamegraph.h"
 #include "test_harness.h"
-
-static struct IRNode* make_node(UOpType type, int numel) {
-    struct IRNode* n = (struct IRNode*)calloc(1, sizeof(struct IRNode));
-    if (!n)
-        return NULL;
-    n->type         = type;
-    n->output_ndim  = 1;
-    n->output_shape = (int*)malloc(sizeof(int));
-    if (n->output_shape)
-        n->output_shape[0] = numel;
-    return n;
-}
-
-static void free_node(struct IRNode* n) {
-    if (!n)
-        return;
-    free(n->output_shape);
-    free(n);
-}
+#include "flame_node.h"
 
 int main(void) {
     setenv("FLAMEGRAPH", "1", 1);
@@ -35,9 +16,9 @@ int main(void) {
     cml_flame_reset();
     CHECK("reset clears the buffer", cml_flame_num_spans() == 0);
 
-    struct IRNode* mm  = make_node(UOP_MATMUL, 4096);
-    struct IRNode* add = make_node(UOP_ADD, 4096);
-    struct IRNode* mm2 = make_node(UOP_MATMUL, 64);
+    struct IRNode* mm  = flame_node(UOP_MATMUL, 4096);
+    struct IRNode* add = flame_node(UOP_ADD, 4096);
+    struct IRNode* mm2 = flame_node(UOP_MATMUL, 64);
     CHECK("nodes built", mm && add && mm2);
     if (!mm || !add || !mm2)
         return 1;
@@ -63,13 +44,7 @@ int main(void) {
     FILE* f = fopen(path, "r");
     CHECK("export produced a file", f != NULL);
     if (f) {
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        char* buf  = (char*)malloc((size_t)sz + 1);
-        size_t got = fread(buf, 1, (size_t)sz, f);
-        buf[got]   = '\0';
-        fclose(f);
+        char* buf = read_text(f);
 
         CHECK("marked as aggregated", strstr(buf, "\"aggregated\":true") != NULL);
         CHECK("num_spans is total executions", strstr(buf, "\"num_spans\":153") != NULL);
@@ -104,8 +79,8 @@ int main(void) {
     cml_flame_reset();
     CHECK("reset after export", cml_flame_num_spans() == 0);
 
-    free_node(mm);
-    free_node(add);
-    free_node(mm2);
+    free(mm);
+    free(add);
+    free(mm2);
     return TEST_SUMMARY();
 }

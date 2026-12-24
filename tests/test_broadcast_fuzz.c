@@ -1,63 +1,11 @@
 #include "cml.h"
-#include "test_require.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
-#include "test_harness.h"
-
-static int checks = 0, failures = 0;
+#include "fuzz_shape.h"
 
 static uint64_t rng_state = 0x2545F4914F6CDD1DULL;
-#define MAXD 4
-
-/**
- * Row-major strides, with 0 for a stretched dim so indexing repeats it.
- * @param shape (const int*)
- * @param ndim (int)
- * @param out_shape (const int*)
- * @param out_ndim (int)
- * @param strides (size_t*)
- * @return (void)
- */
-static void bcast_strides(const int* shape, int ndim, const int* out_shape, int out_ndim,
-                          size_t* strides) {
-    size_t acc = 1;
-    size_t own[MAXD];
-    for (int i = ndim - 1; i >= 0; i--) {
-        own[i] = acc;
-        acc *= (size_t)shape[i];
-    }
-    for (int i = 0; i < out_ndim; i++)
-        strides[i] = 0;
-    for (int k = 1; k <= ndim; k++) {
-        int si = ndim - k, oi = out_ndim - k;
-        strides[oi] = (shape[si] == 1 && out_shape[oi] != 1) ? 0 : own[si];
-    }
-}
-
-static size_t ref_index(const size_t* strides, const int* out_shape, int out_ndim, size_t flat) {
-    size_t idx = 0;
-    for (int i = out_ndim - 1; i >= 0; i--) {
-        size_t coord = flat % (size_t)out_shape[i];
-        flat /= (size_t)out_shape[i];
-        idx += coord * strides[i];
-    }
-    return idx;
-}
-
-static int g_lo = -5, g_hi = 5;
-
-static Tensor* make(const int* shape, int ndim, int seed) {
-    Tensor* t = tensor_zeros((int*)shape, ndim, &cpu_f32);
-    if (!t)
-        return NULL;
-    for (size_t i = 0; i < t->numel; i++)
-        tensor_set_float(
-            t, i,
-            (float)(g_lo + (int)(((size_t)i * 3 + (size_t)seed * 7) % (size_t)(g_hi - g_lo + 1))));
-    return t;
-}
 
 typedef enum {
     BOP_ADD,
@@ -282,12 +230,8 @@ static void one_case(int iter, int opsel) {
 
     int alo, ahi, blo, bhi;
     op_ranges(opsel, &alo, &ahi, &blo, &bhi);
-    g_lo      = alo;
-    g_hi      = ahi;
-    Tensor* a = make(ash, and_, iter + 1);
-    g_lo      = blo;
-    g_hi      = bhi;
-    Tensor* b = make(bsh, bnd, iter + 2);
+    Tensor* a = ints_tensor(ash, and_, iter + 1, alo, ahi);
+    Tensor* b = ints_tensor(bsh, bnd, iter + 2, blo, bhi);
     if (!a || !b) {
         failures++;
         cml_reset_ir_context();
@@ -305,24 +249,12 @@ static void one_case(int iter, int opsel) {
     }
     tensor_ensure_executed(r);
 
-    int bad_shape = (r->ndim != ond);
-    for (int i = 0; !bad_shape && i < ond; i++)
-        if (r->shape[i] != osh[i])
-            bad_shape = 1;
-    if (bad_shape) {
-        printf("  %s iter %d: shape [", op_name(opsel), iter);
-        for (int i = 0; i < r->ndim; i++)
-            printf("%d%s", r->shape[i], i + 1 < r->ndim ? "," : "");
-        printf("], expected [");
-        for (int i = 0; i < ond; i++)
-            printf("%d%s", osh[i], i + 1 < ond ? "," : "");
-        printf("]   a=[");
-        for (int k = 0; k < and_; k++)
-            printf("%d%s", ash[k], k + 1 < and_ ? "," : "");
-        printf("] b=[");
-        for (int k = 0; k < bnd; k++)
-            printf("%d%s", bsh[k], k + 1 < bnd ? "," : "");
-        printf("]\n");
+    if (!shape_is(r, osh, ond)) {
+        printf("  %s iter %d: shape ", op_name(opsel), iter);
+        print_dims("[", r->shape, r->ndim, "], expected ");
+        print_dims("[", osh, ond, "]   ");
+        print_dims("a=[", ash, and_, "] ");
+        print_dims("b=[", bsh, bnd, "]\n");
         failures++;
         cml_reset_ir_context();
         return;
@@ -340,17 +272,10 @@ static void one_case(int iter, int opsel) {
                          ? (fabsf(want) * 1e-5f + 1e-5f)
                          : 0.0f;
         if (fabsf(got - want) > tol) {
-            printf("  %s iter %d: [%zu] = %g, expected %g   a=[", op_name(opsel), iter, i, got,
-                   want);
-            for (int k = 0; k < and_; k++)
-                printf("%d%s", ash[k], k + 1 < and_ ? "," : "");
-            printf("] b=[");
-            for (int k = 0; k < bnd; k++)
-                printf("%d%s", bsh[k], k + 1 < bnd ? "," : "");
-            printf("] out=[");
-            for (int k = 0; k < ond; k++)
-                printf("%d%s", osh[k], k + 1 < ond ? "," : "");
-            printf("]\n");
+            printf("  %s iter %d: [%zu] = %g, expected %g   ", op_name(opsel), iter, i, got, want);
+            print_dims("a=[", ash, and_, "] ");
+            print_dims("b=[", bsh, bnd, "] ");
+            print_dims("out=[", osh, ond, "]\n");
             failures++;
             break;
         }

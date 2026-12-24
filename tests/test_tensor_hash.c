@@ -32,61 +32,43 @@ static int test_hash_basic(void) {
     return ok;
 }
 
-static int test_hash_deterministic(void) {
+/**
+ * Compare the digests of two vectors.
+ * @param a (const float*)
+ * @param b (const float*)
+ * @param n (int)
+ * @param keccak (bool) - 32-byte tensor_keccak instead of tensor_hash
+ * @return (int) 1 if equal, 0 if not, -1 on setup failure
+ */
+static int digests_equal(const float* a, const float* b, int n, bool keccak) {
     CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
     if (!ir)
-        return 0;
+        return -1;
     cml_ir_set_global_context(ir);
 
-    float data[] = {1.0f, 2.0f, 3.0f};
-    int shape[]  = {3};
-
-    Tensor* t1 = tensor_from_data(data, shape, 1, NULL);
-    Tensor* t2 = tensor_from_data(data, shape, 1, NULL);
-    if (!t1 || !t2) {
-        tensor_free(t1);
-        tensor_free(t2);
-        cml_ir_free(ir);
-        return 0;
+    Tensor* t1 = tensor_from_data(a, &n, 1, NULL);
+    Tensor* t2 = tensor_from_data(b, &n, 1, NULL);
+    int equal  = -1;
+    if (t1 && t2 && keccak) {
+        uint8_t h1[32], h2[32];
+        tensor_keccak(t1, h1, 32);
+        tensor_keccak(t2, h2, 32);
+        equal = memcmp(h1, h2, 32) == 0;
+    } else if (t1 && t2) {
+        equal = tensor_hash(t1) == tensor_hash(t2);
     }
-
-    uint64_t h1 = tensor_hash(t1);
-    uint64_t h2 = tensor_hash(t2);
-
-    int ok = (h1 == h2);
     tensor_free(t1);
     tensor_free(t2);
     cml_ir_free(ir);
-    return ok;
+    return equal;
+}
+
+static int test_hash_deterministic(void) {
+    return digests_equal((float[]){1.0f, 2.0f, 3.0f}, (float[]){1.0f, 2.0f, 3.0f}, 3, false) == 1;
 }
 
 static int test_hash_different_data(void) {
-    CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
-    if (!ir)
-        return 0;
-    cml_ir_set_global_context(ir);
-
-    float data1[] = {1.0f, 2.0f};
-    float data2[] = {3.0f, 4.0f};
-    int shape[]   = {2};
-
-    Tensor* t1 = tensor_from_data(data1, shape, 1, NULL);
-    Tensor* t2 = tensor_from_data(data2, shape, 1, NULL);
-    if (!t1 || !t2) {
-        tensor_free(t1);
-        tensor_free(t2);
-        cml_ir_free(ir);
-        return 0;
-    }
-
-    uint64_t h1 = tensor_hash(t1);
-    uint64_t h2 = tensor_hash(t2);
-
-    int ok = (h1 != h2);
-    tensor_free(t1);
-    tensor_free(t2);
-    cml_ir_free(ir);
-    return ok;
+    return digests_equal((float[]){1.0f, 2.0f}, (float[]){3.0f, 4.0f}, 2, false) == 0;
 }
 
 static int test_hash_null(void) { return tensor_hash(NULL) == 0; }
@@ -127,62 +109,11 @@ static int test_keccak_basic(void) {
 }
 
 static int test_keccak_deterministic(void) {
-    CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
-    if (!ir)
-        return 0;
-    cml_ir_set_global_context(ir);
-
-    float data[] = {5.0f, 6.0f, 7.0f};
-    int shape[]  = {3};
-
-    Tensor* t1 = tensor_from_data(data, shape, 1, NULL);
-    Tensor* t2 = tensor_from_data(data, shape, 1, NULL);
-    if (!t1 || !t2) {
-        tensor_free(t1);
-        tensor_free(t2);
-        cml_ir_free(ir);
-        return 0;
-    }
-
-    uint8_t h1[32], h2[32];
-    tensor_keccak(t1, h1, 32);
-    tensor_keccak(t2, h2, 32);
-
-    int ok = (memcmp(h1, h2, 32) == 0);
-    tensor_free(t1);
-    tensor_free(t2);
-    cml_ir_free(ir);
-    return ok;
+    return digests_equal((float[]){5.0f, 6.0f, 7.0f}, (float[]){5.0f, 6.0f, 7.0f}, 3, true) == 1;
 }
 
 static int test_keccak_different_data(void) {
-    CMLGraph_t ir = cml_ir_new(IR_TARGET_C);
-    if (!ir)
-        return 0;
-    cml_ir_set_global_context(ir);
-
-    float data1[] = {1.0f};
-    float data2[] = {2.0f};
-    int shape[]   = {1};
-
-    Tensor* t1 = tensor_from_data(data1, shape, 1, NULL);
-    Tensor* t2 = tensor_from_data(data2, shape, 1, NULL);
-    if (!t1 || !t2) {
-        tensor_free(t1);
-        tensor_free(t2);
-        cml_ir_free(ir);
-        return 0;
-    }
-
-    uint8_t h1[32], h2[32];
-    tensor_keccak(t1, h1, 32);
-    tensor_keccak(t2, h2, 32);
-
-    int ok = (memcmp(h1, h2, 32) != 0);
-    tensor_free(t1);
-    tensor_free(t2);
-    cml_ir_free(ir);
-    return ok;
+    return digests_equal((float[]){1.0f}, (float[]){2.0f}, 1, true) == 0;
 }
 
 static int test_keccak_short_output(void) {

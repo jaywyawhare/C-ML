@@ -8,9 +8,6 @@
 #include "test_harness.h"
 #include "test_require.h"
 
-static TensorConfig i32cfg = {
-    .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 #define ROWS 4
 #define COLS 3
 #define NNZ 5
@@ -27,8 +24,8 @@ static Tensor* vec_of(const void* xs, int n, const TensorConfig* config) {
 }
 
 static SparseCSRData* make_csr(void) {
-    Tensor* crow     = vec_of(g_crow, ROWS + 1, &i32cfg);
-    Tensor* col      = vec_of(g_col, NNZ, &i32cfg);
+    Tensor* crow     = vec_of(g_crow, ROWS + 1, &cpu_i32);
+    Tensor* col      = vec_of(g_col, NNZ, &cpu_i32);
     Tensor* val      = vec_of(g_val, NNZ, &cpu_f32);
     SparseCSRData* c = sparse_csr_create(crow, col, val, ROWS, COLS);
     tensor_free(crow);

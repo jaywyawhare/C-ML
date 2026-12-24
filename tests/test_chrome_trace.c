@@ -2,30 +2,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cml.h"
-#include "ops/ir/internal.h"
 #include "ops/ir/flamegraph.h"
 #include "test_harness.h"
+#include "flame_node.h"
 
 #define NUM_RECORDS 15
-
-static struct IRNode* make_node(UOpType type, int numel) {
-    struct IRNode* n = (struct IRNode*)calloc(1, sizeof(struct IRNode));
-    if (!n)
-        return NULL;
-    n->type         = type;
-    n->output_ndim  = 1;
-    n->output_shape = (int*)malloc(sizeof(int));
-    if (n->output_shape)
-        n->output_shape[0] = numel;
-    return n;
-}
-
-static void free_node(struct IRNode* n) {
-    if (!n)
-        return;
-    free(n->output_shape);
-    free(n);
-}
 
 static int braces_balanced(const char* s) {
     int depth = 0, in_str = 0;
@@ -84,8 +65,8 @@ int main(void) {
     CHECK("capture enabled by FLAMEGRAPH=1", cml_flame_enabled() != 0);
     cml_flame_reset();
 
-    struct IRNode* mm  = make_node(UOP_MATMUL, 4096);
-    struct IRNode* add = make_node(UOP_ADD, 4096);
+    struct IRNode* mm  = flame_node(UOP_MATMUL, 4096);
+    struct IRNode* add = flame_node(UOP_ADD, 4096);
     CHECK("nodes built", mm && add);
     if (!mm || !add)
         return 1;
@@ -103,13 +84,7 @@ int main(void) {
     FILE* f = fopen(path, "r");
     CHECK("export produced a file", f != NULL);
     if (f) {
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        char* buf  = (char*)malloc((size_t)sz + 1);
-        size_t got = fread(buf, 1, (size_t)sz, f);
-        buf[got]   = '\0';
-        fclose(f);
+        char* buf = read_text(f);
 
         CHECK("balanced braces", braces_balanced(buf));
         CHECK("traceEvents array present", strstr(buf, "{\"traceEvents\":[") != NULL);
@@ -162,7 +137,7 @@ int main(void) {
     cml_flame_reset();
     CHECK("no spans after reset blocks export", cml_flame_export_chrome_trace(path) == -1);
 
-    free_node(mm);
-    free_node(add);
+    free(mm);
+    free(add);
     return TEST_SUMMARY();
 }

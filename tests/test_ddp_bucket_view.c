@@ -67,6 +67,31 @@ static void fixture_free(Fixture* f) {
 }
 
 /**
+ * Start a one-rank process group and a fixture in it.
+ * @param f (Fixture*)
+ * @return (bool)
+ */
+static bool dist_fixture_init(Fixture* f) {
+    REQUIRE(cml_dist_init(DIST_BACKEND_GLOO, 1, 0) == 0);
+    if (fixture_init(f))
+        return true;
+    fixture_free(f);
+    cml_dist_destroy();
+    return false;
+}
+
+static void dist_fixture_free(Fixture* f) {
+    fixture_free(f);
+    cml_dist_destroy();
+}
+
+static CMLDataParallel* bucket_view_ddp(Module* module) {
+    DDPConfig cfg               = cml_ddp_default_config();
+    cfg.gradient_as_bucket_view = 1;
+    return cml_ddp_create(module, &cfg);
+}
+
+/**
  * Offset of a parameter within its bucket, counting parameters without a gradient too.
  * @param ddp (CMLDataParallel*)
  * @param idx (int)
@@ -108,18 +133,11 @@ static int snapshot_grads(CMLDataParallel* ddp, float* out, int cap) {
  * @return (bool)
  */
 static bool test_grads_alias_bucket_slots(void) {
-    REQUIRE(cml_dist_init(DIST_BACKEND_GLOO, 1, 0) == 0);
-
     Fixture f;
-    if (!fixture_init(&f)) {
-        fixture_free(&f);
-        cml_dist_destroy();
+    if (!dist_fixture_init(&f))
         return false;
-    }
 
-    DDPConfig cfg               = cml_ddp_default_config();
-    cfg.gradient_as_bucket_view = 1;
-    CMLDataParallel* ddp        = cml_ddp_create(f.module, &cfg);
+    CMLDataParallel* ddp = bucket_view_ddp(f.module);
     REQUIRE(ddp && ddp->grad_is_view);
 
     bool ok = cml_ddp_sync_gradients(ddp) == 0;
@@ -151,8 +169,7 @@ static bool test_grads_alias_bucket_slots(void) {
     }
 
     cml_ddp_free(ddp);
-    fixture_free(&f);
-    cml_dist_destroy();
+    dist_fixture_free(&f);
     return ok;
 }
 
@@ -161,14 +178,9 @@ static bool test_grads_alias_bucket_slots(void) {
  * @return (bool)
  */
 static bool test_default_config_does_not_alias(void) {
-    REQUIRE(cml_dist_init(DIST_BACKEND_GLOO, 1, 0) == 0);
-
     Fixture f;
-    if (!fixture_init(&f)) {
-        fixture_free(&f);
-        cml_dist_destroy();
+    if (!dist_fixture_init(&f))
         return false;
-    }
 
     CMLDataParallel* ddp = cml_ddp_create(f.module, NULL);
     REQUIRE(ddp);
@@ -192,8 +204,7 @@ static bool test_default_config_does_not_alias(void) {
     }
 
     cml_ddp_free(ddp);
-    fixture_free(&f);
-    cml_dist_destroy();
+    dist_fixture_free(&f);
     return ok;
 }
 
@@ -205,34 +216,22 @@ static bool test_alias_preserves_gradient_values(void) {
     float base[64], viewed[64];
     int n_base = 0, n_view = 0;
 
-    REQUIRE(cml_dist_init(DIST_BACKEND_GLOO, 1, 0) == 0);
     Fixture f;
-    if (!fixture_init(&f)) {
-        fixture_free(&f);
-        cml_dist_destroy();
+    if (!dist_fixture_init(&f))
         return false;
-    }
     CMLDataParallel* d0 = cml_ddp_create(f.module, NULL);
     REQUIRE(d0 && cml_ddp_sync_gradients(d0) == 0);
     n_base = snapshot_grads(d0, base, 64);
     cml_ddp_free(d0);
-    fixture_free(&f);
-    cml_dist_destroy();
+    dist_fixture_free(&f);
 
-    REQUIRE(cml_dist_init(DIST_BACKEND_GLOO, 1, 0) == 0);
-    if (!fixture_init(&f)) {
-        fixture_free(&f);
-        cml_dist_destroy();
+    if (!dist_fixture_init(&f))
         return false;
-    }
-    DDPConfig cfg               = cml_ddp_default_config();
-    cfg.gradient_as_bucket_view = 1;
-    CMLDataParallel* d1         = cml_ddp_create(f.module, &cfg);
+    CMLDataParallel* d1 = bucket_view_ddp(f.module);
     REQUIRE(d1 && cml_ddp_sync_gradients(d1) == 0);
     n_view = snapshot_grads(d1, viewed, 64);
     cml_ddp_free(d1);
-    fixture_free(&f);
-    cml_dist_destroy();
+    dist_fixture_free(&f);
 
     if (n_base != n_view || n_base == 0) {
         printf("(count %d vs %d) ", n_base, n_view);
@@ -252,18 +251,11 @@ static bool test_alias_preserves_gradient_values(void) {
  * @return (bool)
  */
 static bool test_grads_survive_ddp_free(void) {
-    REQUIRE(cml_dist_init(DIST_BACKEND_GLOO, 1, 0) == 0);
-
     Fixture f;
-    if (!fixture_init(&f)) {
-        fixture_free(&f);
-        cml_dist_destroy();
+    if (!dist_fixture_init(&f))
         return false;
-    }
 
-    DDPConfig cfg               = cml_ddp_default_config();
-    cfg.gradient_as_bucket_view = 1;
-    CMLDataParallel* ddp        = cml_ddp_create(f.module, &cfg);
+    CMLDataParallel* ddp = bucket_view_ddp(f.module);
     REQUIRE(ddp && cml_ddp_sync_gradients(ddp) == 0);
 
     float before[64];
@@ -303,8 +295,7 @@ static bool test_grads_survive_ddp_free(void) {
     }
 
     free(tensors);
-    fixture_free(&f);
-    cml_dist_destroy();
+    dist_fixture_free(&f);
     return ok;
 }
 
@@ -313,18 +304,11 @@ static bool test_grads_survive_ddp_free(void) {
  * @return (bool)
  */
 static bool test_repeated_sync_is_stable(void) {
-    REQUIRE(cml_dist_init(DIST_BACKEND_GLOO, 1, 0) == 0);
-
     Fixture f;
-    if (!fixture_init(&f)) {
-        fixture_free(&f);
-        cml_dist_destroy();
+    if (!dist_fixture_init(&f))
         return false;
-    }
 
-    DDPConfig cfg               = cml_ddp_default_config();
-    cfg.gradient_as_bucket_view = 1;
-    CMLDataParallel* ddp        = cml_ddp_create(f.module, &cfg);
+    CMLDataParallel* ddp = bucket_view_ddp(f.module);
     REQUIRE(ddp);
 
     float first[64], second[64];
@@ -355,8 +339,7 @@ static bool test_repeated_sync_is_stable(void) {
 
     free(ptrs);
     cml_ddp_free(ddp);
-    fixture_free(&f);
-    cml_dist_destroy();
+    dist_fixture_free(&f);
     return ok;
 }
 

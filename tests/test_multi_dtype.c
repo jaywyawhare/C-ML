@@ -6,18 +6,11 @@
 #include "test_harness.h"
 #include "ops/uops.h"
 
-static const TensorConfig cfg_f64 = {
-    .dtype = DTYPE_FLOAT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-static const TensorConfig cfg_i32 = {
-    .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-static const TensorConfig cfg_i64 = {
-    .dtype = DTYPE_INT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 static int test_f64_arith(void) {
     double a[] = {1.0, 2.5, -3.0, 4.0};
     double b[] = {0.5, 0.5, 2.0, 8.0};
-    Tensor* ta = tensor_from_data(a, (int[]){4}, 1, &cfg_f64);
-    Tensor* tb = tensor_from_data(b, (int[]){4}, 1, &cfg_f64);
+    Tensor* ta = tensor_from_data(a, (int[]){4}, 1, &cpu_f64);
+    Tensor* tb = tensor_from_data(b, (int[]){4}, 1, &cpu_f64);
 
     Tensor* s = uop_add(ta, tb);
     tensor_ensure_executed(s);
@@ -50,8 +43,8 @@ static int test_f64_arith(void) {
 static int test_f64_precision(void) {
     double a[] = {1e8};
     double b[] = {1.0};
-    Tensor* ta = tensor_from_data(a, (int[]){1}, 1, &cfg_f64);
-    Tensor* tb = tensor_from_data(b, (int[]){1}, 1, &cfg_f64);
+    Tensor* ta = tensor_from_data(a, (int[]){1}, 1, &cpu_f64);
+    Tensor* tb = tensor_from_data(b, (int[]){1}, 1, &cpu_f64);
     Tensor* s  = uop_add(ta, tb);
     tensor_ensure_executed(s);
     double got = ((const double*)s->data)[0];
@@ -69,8 +62,8 @@ static int test_f64_precision(void) {
 static int test_i32_exact(void) {
     int32_t a[] = {16777216, 100, 7};
     int32_t b[] = {1, 25, 6};
-    Tensor* ta  = tensor_from_data(a, (int[]){3}, 1, &cfg_i32);
-    Tensor* tb  = tensor_from_data(b, (int[]){3}, 1, &cfg_i32);
+    Tensor* ta  = tensor_from_data(a, (int[]){3}, 1, &cpu_i32);
+    Tensor* tb  = tensor_from_data(b, (int[]){3}, 1, &cpu_i32);
     Tensor* s   = uop_add(ta, tb);
     tensor_ensure_executed(s);
     Tensor* p = uop_mul(ta, tb);
@@ -93,8 +86,8 @@ static int test_i32_exact(void) {
 static int test_i64_exact(void) {
     int64_t a[] = {1000000, 9};
     int64_t b[] = {1000000, 8};
-    Tensor* ta  = tensor_from_data(a, (int[]){2}, 1, &cfg_i64);
-    Tensor* tb  = tensor_from_data(b, (int[]){2}, 1, &cfg_i64);
+    Tensor* ta  = tensor_from_data(a, (int[]){2}, 1, &cpu_i64);
+    Tensor* tb  = tensor_from_data(b, (int[]){2}, 1, &cpu_i64);
     Tensor* p   = uop_mul(ta, tb);
     tensor_ensure_executed(p);
     const int64_t* pd = (const int64_t*)p->data;
@@ -116,7 +109,7 @@ static int test_i64_sum_exact(void) {
     for (int r = 0; r < 2; r++)
         for (int i = 0; i < N; i++)
             a[r * N + i] = i == 0 ? big + r : 1;
-    Tensor* ta = tensor_from_data(a, (int[]){2, N}, 2, &cfg_i64);
+    Tensor* ta = tensor_from_data(a, (int[]){2, N}, 2, &cpu_i64);
 
     Tensor* all = uop_sum(ta, &(ReduceParams){NULL, 0, false});
     tensor_ensure_executed(all);
@@ -141,8 +134,8 @@ static int test_i64_sum_exact(void) {
 static int test_f64_broadcast(void) {
     double v[] = {1.0, 2.0, 3.0, 4.0};
     double s[] = {2.5};
-    Tensor* tv = tensor_from_data(v, (int[]){4}, 1, &cfg_f64);
-    Tensor* ts = tensor_from_data(s, (int[]){1}, 1, &cfg_f64);
+    Tensor* tv = tensor_from_data(v, (int[]){4}, 1, &cpu_f64);
+    Tensor* ts = tensor_from_data(s, (int[]){1}, 1, &cpu_f64);
     Tensor* r  = uop_mul(tv, ts);
     tensor_ensure_executed(r);
     const double* rd = (const double*)r->data;
@@ -161,7 +154,7 @@ static int test_f64_broadcast(void) {
  */
 static int test_f64_unary(void) {
     double a[] = {0.5, 1.0, 2.0, 4.0};
-    Tensor* ta = tensor_from_data(a, (int[]){4}, 1, &cfg_f64);
+    Tensor* ta = tensor_from_data(a, (int[]){4}, 1, &cpu_f64);
 
     Tensor* ng = uop_neg(ta);
     tensor_ensure_executed(ng);
@@ -193,7 +186,7 @@ static int test_f64_unary(void) {
  */
 static int test_int_unary(void) {
     int32_t a[] = {-5, 3, -100, 42};
-    Tensor* ta  = tensor_from_data(a, (int[]){4}, 1, &cfg_i32);
+    Tensor* ta  = tensor_from_data(a, (int[]){4}, 1, &cpu_i32);
     Tensor* ng  = uop_neg(ta);
     tensor_ensure_executed(ng);
     Tensor* ab = uop_abs(ta);
@@ -214,7 +207,7 @@ static int test_int_unary(void) {
  */
 static int test_reductions_global(void) {
     double a[]      = {1.0, 2.0, 3.0, 4.0, 5.0};
-    Tensor* ta      = tensor_from_data(a, (int[]){5}, 1, &cfg_f64);
+    Tensor* ta      = tensor_from_data(a, (int[]){5}, 1, &cpu_f64);
     ReduceParams rp = {NULL, 0, false};
     Tensor* s       = uop_sum(ta, &rp);
     tensor_ensure_executed(s);
@@ -224,13 +217,13 @@ static int test_reductions_global(void) {
              fabs(((const double*)m->data)[0] - 3.0) < 1e-12;
 
     int64_t b[] = {1000000000000LL, 2000000000000LL, 3};
-    Tensor* tb  = tensor_from_data(b, (int[]){3}, 1, &cfg_i64);
+    Tensor* tb  = tensor_from_data(b, (int[]){3}, 1, &cpu_i64);
     Tensor* sb  = uop_sum(tb, &rp);
     tensor_ensure_executed(sb);
     ok = ok && ((const int64_t*)sb->data)[0] == 3000000000003LL;
 
     int32_t c[] = {3, -7, 42, 10};
-    Tensor* tc  = tensor_from_data(c, (int[]){4}, 1, &cfg_i32);
+    Tensor* tc  = tensor_from_data(c, (int[]){4}, 1, &cpu_i32);
     Tensor* mx  = uop_max_reduce(tc, &rp);
     tensor_ensure_executed(mx);
     Tensor* mn = uop_min_reduce(tc, &rp);
@@ -254,7 +247,7 @@ static int test_reductions_global(void) {
  */
 static int test_reductions_axis(void) {
     double a[] = {1, 2, 3, 4, 5, 6};
-    Tensor* ta = tensor_from_data(a, (int[]){2, 3}, 2, &cfg_f64);
+    Tensor* ta = tensor_from_data(a, (int[]){2, 3}, 2, &cpu_f64);
 
     int d1           = 1;
     ReduceParams rp1 = {&d1, 1, false};
@@ -285,7 +278,7 @@ static int test_promotion(void) {
     float af[]  = {1.0f, 2.0f, 3.0f};
     double bd[] = {0.5, 0.5, 0.5};
     Tensor* ta  = tensor_from_data(af, (int[]){3}, 1, &cpu_f32);
-    Tensor* tb  = tensor_from_data(bd, (int[]){3}, 1, &cfg_f64);
+    Tensor* tb  = tensor_from_data(bd, (int[]){3}, 1, &cpu_f64);
 
     Tensor* s = uop_add(ta, tb);
     tensor_ensure_executed(s);
@@ -295,8 +288,8 @@ static int test_promotion(void) {
 
     int32_t ai[] = {1000000};
     int64_t bi[] = {1000000000000LL};
-    Tensor* tia  = tensor_from_data(ai, (int[]){1}, 1, &cfg_i32);
-    Tensor* tib  = tensor_from_data(bi, (int[]){1}, 1, &cfg_i64);
+    Tensor* tia  = tensor_from_data(ai, (int[]){1}, 1, &cpu_i32);
+    Tensor* tib  = tensor_from_data(bi, (int[]){1}, 1, &cpu_i64);
     Tensor* si   = uop_add(tia, tib);
     tensor_ensure_executed(si);
     ok = ok && si->dtype == DTYPE_INT64 && ((const int64_t*)si->data)[0] == 1000001000000LL;
@@ -316,7 +309,7 @@ static int test_promotion(void) {
  */
 static int test_cast_precision(void) {
     int64_t a[] = {9007199254740993LL, 5};
-    Tensor* ta  = tensor_from_data(a, (int[]){2}, 1, &cfg_i64);
+    Tensor* ta  = tensor_from_data(a, (int[]){2}, 1, &cpu_i64);
     Tensor* tb  = tensor_cast(ta, DTYPE_INT32);
     Tensor* tc  = tensor_cast(ta, DTYPE_INT64);
     int ok      = tb->dtype == DTYPE_INT32 && tc->dtype == DTYPE_INT64 &&
@@ -335,8 +328,8 @@ static int test_cast_precision(void) {
 static int test_comparisons(void) {
     int32_t a[] = {1, 5, 3, 2};
     int32_t b[] = {2, 2, 2, 2};
-    Tensor* ta  = tensor_from_data(a, (int[]){4}, 1, &cfg_i32);
-    Tensor* tb  = tensor_from_data(b, (int[]){4}, 1, &cfg_i32);
+    Tensor* ta  = tensor_from_data(a, (int[]){4}, 1, &cpu_i32);
+    Tensor* tb  = tensor_from_data(b, (int[]){4}, 1, &cpu_i32);
 
     Tensor* lt = uop_cmplt(ta, tb);
     tensor_ensure_executed(lt);
@@ -349,8 +342,8 @@ static int test_comparisons(void) {
 
     double c[] = {1.0, 2.0, 3.0};
     double d[] = {1.0, 9.0, 3.0};
-    Tensor* tc = tensor_from_data(c, (int[]){3}, 1, &cfg_f64);
-    Tensor* td = tensor_from_data(d, (int[]){3}, 1, &cfg_f64);
+    Tensor* tc = tensor_from_data(c, (int[]){3}, 1, &cpu_f64);
+    Tensor* td = tensor_from_data(d, (int[]){3}, 1, &cpu_f64);
     Tensor* eq = uop_cmpeq(tc, td);
     tensor_ensure_executed(eq);
     const uint8_t* ed = (const uint8_t*)eq->data;
@@ -383,8 +376,8 @@ static int test_comparisons(void) {
 static int test_matmul(void) {
     double a[] = {1, 2, 3, 4, 5, 6};
     double b[] = {7, 8, 9, 10, 11, 12};
-    Tensor* ta = tensor_from_data(a, (int[]){2, 3}, 2, &cfg_f64);
-    Tensor* tb = tensor_from_data(b, (int[]){3, 2}, 2, &cfg_f64);
+    Tensor* ta = tensor_from_data(a, (int[]){2, 3}, 2, &cpu_f64);
+    Tensor* tb = tensor_from_data(b, (int[]){3, 2}, 2, &cpu_f64);
     Tensor* c  = uop_matmul(ta, tb);
     tensor_ensure_executed(c);
     const double* cd = (const double*)c->data;
@@ -393,8 +386,8 @@ static int test_matmul(void) {
 
     int32_t ai[] = {1, 2, 3, 4};
     int32_t bi[] = {5, 6, 7, 8};
-    Tensor* tia  = tensor_from_data(ai, (int[]){2, 2}, 2, &cfg_i32);
-    Tensor* tib  = tensor_from_data(bi, (int[]){2, 2}, 2, &cfg_i32);
+    Tensor* tia  = tensor_from_data(ai, (int[]){2, 2}, 2, &cpu_i32);
+    Tensor* tib  = tensor_from_data(bi, (int[]){2, 2}, 2, &cpu_i32);
     Tensor* ci   = uop_matmul(tia, tib);
     tensor_ensure_executed(ci);
     const int32_t* cid = (const int32_t*)ci->data;
@@ -403,8 +396,8 @@ static int test_matmul(void) {
 
     double pa[] = {1e8, 1.0};
     double pb[] = {1.0, 1.0};
-    Tensor* tpa = tensor_from_data(pa, (int[]){1, 2}, 2, &cfg_f64);
-    Tensor* tpb = tensor_from_data(pb, (int[]){2, 1}, 2, &cfg_f64);
+    Tensor* tpa = tensor_from_data(pa, (int[]){1, 2}, 2, &cpu_f64);
+    Tensor* tpb = tensor_from_data(pb, (int[]){2, 1}, 2, &cpu_f64);
     Tensor* pc  = uop_matmul(tpa, tpb);
     tensor_ensure_executed(pc);
     ok = ok && ((const double*)pc->data)[0] == 100000001.0;
@@ -428,8 +421,8 @@ static int test_matmul(void) {
 static int test_conv2d(void) {
     double in[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
     double w[]  = {1, 0, 0, 1};
-    Tensor* ti  = tensor_from_data(in, (int[]){1, 1, 3, 3}, 4, &cfg_f64);
-    Tensor* tw  = tensor_from_data(w, (int[]){1, 1, 2, 2}, 4, &cfg_f64);
+    Tensor* ti  = tensor_from_data(in, (int[]){1, 1, 3, 3}, 4, &cpu_f64);
+    Tensor* tw  = tensor_from_data(w, (int[]){1, 1, 2, 2}, 4, &cpu_f64);
 
     int ks[] = {2, 2}, st[] = {1, 1}, pd[] = {0, 0}, dl[] = {1, 1};
     Conv2DParams p = {.kernel_size  = ks,

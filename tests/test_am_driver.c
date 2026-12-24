@@ -25,6 +25,22 @@ static bool g_hw_available = false;
         }                                                                                          \
     } while (0)
 
+/**
+ * Create and initialize a driver.
+ * @param created (bool*) - whether creation succeeded even if init did not; may be NULL
+ * @return (CMLAMDriver*) or NULL
+ */
+static CMLAMDriver* ready_driver(bool* created) {
+    CMLAMDriver* drv = cml_am_driver_create();
+    if (created)
+        *created = drv != NULL;
+    if (drv && cml_am_driver_init(drv) != 0) {
+        cml_am_driver_free(drv);
+        return NULL;
+    }
+    return drv;
+}
+
 static bool test_availability_check(void) {
     bool a = cml_am_driver_available();
     bool b = cml_am_driver_available();
@@ -70,14 +86,10 @@ static bool test_init(void) {
 static bool test_buffer_create_gtt(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     CMLAMBuffer* buf = cml_am_buffer_create(drv, 4096, false);
     if (!buf) {
@@ -95,14 +107,10 @@ static bool test_buffer_create_gtt(void) {
 static bool test_buffer_create_vram(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     CMLAMBuffer* buf = cml_am_buffer_create(drv, 4096, true);
     if (!buf) {
@@ -120,14 +128,10 @@ static bool test_buffer_create_vram(void) {
 static bool test_buffer_upload_download(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     size_t size      = 256 * sizeof(float);
     CMLAMBuffer* buf = cml_am_buffer_create(drv, size, false);
@@ -202,14 +206,10 @@ static bool test_kernel_free_null(void) {
 static bool test_synchronize_no_work(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     int ret = cml_am_synchronize(drv);
     cml_am_driver_free(drv);
@@ -239,14 +239,10 @@ static bool test_execute_graph_null(void) {
 static bool test_buffer_create_zero_size(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     CMLAMBuffer* buf = cml_am_buffer_create(drv, 0, false);
     cml_am_driver_free(drv);
@@ -299,14 +295,10 @@ static bool test_enumerate_gpus_null(void) {
 static bool test_signal_create_free(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     CMLAMSignal* sig = cml_am_signal_create(drv, 0);
     if (!sig) {
@@ -334,14 +326,10 @@ static bool test_signal_wait_null(void) {
 static bool test_signal_immediate_wait(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     CMLAMSignal* sig = cml_am_signal_create(drv, 42);
     if (!sig) {
@@ -358,14 +346,10 @@ static bool test_signal_immediate_wait(void) {
 static bool test_multi_queue_create(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     if (drv->num_compute_queues < 1) {
         cml_am_driver_free(drv);
@@ -405,14 +389,10 @@ static bool test_multi_queue_bounds(void) {
 static bool test_sdma_queue(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     if (!drv->has_sdma) {
         printf("(SDMA not available) ");
@@ -428,14 +408,10 @@ static bool test_sdma_queue(void) {
 static bool test_sdma_copy(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     if (!drv->has_sdma) {
         printf("SKIP (no SDMA) ");
@@ -490,14 +466,10 @@ static bool test_validate_lds(void) {
 static bool test_validate_lds_hw(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     bool ok      = cml_am_validate_lds(drv, 1024);
     bool too_big = !cml_am_validate_lds(drv, 1024 * 1024);
@@ -509,14 +481,10 @@ static bool test_validate_lds_hw(void) {
 static bool test_scratch_alloc(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     int ret = cml_am_alloc_scratch(drv, 256, 32);
     if (ret != 0) {
@@ -546,14 +514,10 @@ static bool test_barrier_null(void) {
 static bool test_gpu_hang_check(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     int status = cml_am_check_gpu_hang(drv);
     printf("(hang_status=%d) ", status);
@@ -583,14 +547,10 @@ static bool test_kd_parse_bad_elf(void) {
 static bool test_gpu_info_topology(void) {
     SKIP_IF_NO_HW();
 
-    CMLAMDriver* drv = cml_am_driver_create();
+    bool created;
+    CMLAMDriver* drv = ready_driver(&created);
     if (!drv)
-        return false;
-
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return true;
-    }
+        return created;
 
     bool ok = true;
     if (drv->gpu_id == 0)
@@ -660,13 +620,9 @@ static bool test_mock_driver_init(void) {
 }
 
 static bool test_mock_buffer_lifecycle(void) {
-    CMLAMDriver* drv = cml_am_driver_create();
+    CMLAMDriver* drv = ready_driver(NULL);
     if (!drv)
         return false;
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
 
     size_t size      = 256 * sizeof(float);
     CMLAMBuffer* buf = cml_am_buffer_create(drv, size, false);
@@ -726,21 +682,11 @@ static bool test_mock_buffer_lifecycle(void) {
 }
 
 static bool test_mock_kernel_launch(void) {
-    CMLAMDriver* drv = cml_am_driver_create();
+    CMLAMDriver* drv = ready_driver(NULL);
     if (!drv)
         return false;
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
 
-    uint8_t fake_elf[256];
-    memset(fake_elf, 0, sizeof(fake_elf));
-    fake_elf[0] = 0x7f;
-    fake_elf[1] = 'E';
-    fake_elf[2] = 'L';
-    fake_elf[3] = 'F';
-    fake_elf[4] = 2;
+    uint8_t fake_elf[256] = {0x7f, 'E', 'L', 'F', 2};
 
     CMLAMKernel* kernel = cml_am_kernel_load(drv, fake_elf, sizeof(fake_elf), "mock_kernel");
     if (!kernel) {
@@ -771,13 +717,9 @@ static bool test_mock_kernel_launch(void) {
 }
 
 static bool test_mock_sdma_copy(void) {
-    CMLAMDriver* drv = cml_am_driver_create();
+    CMLAMDriver* drv = ready_driver(NULL);
     if (!drv)
         return false;
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
 
     if (!drv->has_sdma) {
         printf("(mock SDMA not available) ");
@@ -821,13 +763,9 @@ static bool test_mock_sdma_copy(void) {
 }
 
 static bool test_mock_multi_queue(void) {
-    CMLAMDriver* drv = cml_am_driver_create();
+    CMLAMDriver* drv = ready_driver(NULL);
     if (!drv)
         return false;
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
 
     if (drv->num_compute_queues < 1) {
         cml_am_driver_free(drv);
@@ -852,13 +790,9 @@ static bool test_mock_multi_queue(void) {
 }
 
 static bool test_mock_signal_system(void) {
-    CMLAMDriver* drv = cml_am_driver_create();
+    CMLAMDriver* drv = ready_driver(NULL);
     if (!drv)
         return false;
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
 
     CMLAMSignal* sig = cml_am_signal_create(drv, 0);
     if (!sig) {
@@ -879,13 +813,7 @@ static bool test_mock_signal_system(void) {
         return false;
     }
 
-    uint8_t fake_elf[256];
-    memset(fake_elf, 0, sizeof(fake_elf));
-    fake_elf[0] = 0x7f;
-    fake_elf[1] = 'E';
-    fake_elf[2] = 'L';
-    fake_elf[3] = 'F';
-    fake_elf[4] = 2;
+    uint8_t fake_elf[256] = {0x7f, 'E', 'L', 'F', 2};
 
     CMLAMKernel* kernel = cml_am_kernel_load(drv, fake_elf, sizeof(fake_elf), "sig_test");
     if (!kernel) {
@@ -918,13 +846,9 @@ static bool test_mock_signal_system(void) {
 }
 
 static bool test_mock_barrier_and(void) {
-    CMLAMDriver* drv = cml_am_driver_create();
+    CMLAMDriver* drv = ready_driver(NULL);
     if (!drv)
         return false;
-    if (cml_am_driver_init(drv) != 0) {
-        cml_am_driver_free(drv);
-        return false;
-    }
 
     CMLAMSignal* dep1 = cml_am_signal_create(drv, 1);
     CMLAMSignal* dep2 = cml_am_signal_create(drv, 1);

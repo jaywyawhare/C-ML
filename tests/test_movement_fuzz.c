@@ -1,14 +1,10 @@
 #include "cml.h"
-#include "test_require.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-#include "test_harness.h"
-
-static int checks = 0, failures = 0;
+#include "fuzz_shape.h"
 
 static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
-#define MAXD 4
 
 typedef enum {
     M_ROLL,
@@ -35,8 +31,6 @@ static const char* mv_name(int o) {
     return n[o];
 }
 
-static TensorConfig cfg(void) { return cpu_f32; }
-
 /**
  * Distinct values so a misplaced element is always visible.
  * @param shape (const int*)
@@ -46,8 +40,7 @@ static TensorConfig cfg(void) { return cpu_f32; }
  * @return (Tensor*)
  */
 static Tensor* mk(const int* shape, int ndim, float base, float step) {
-    TensorConfig c = cfg();
-    Tensor* t      = tensor_zeros((int*)shape, ndim, &c);
+    Tensor* t = tensor_zeros((int*)shape, ndim, &cpu_f32);
     if (!t)
         return NULL;
     for (size_t i = 0; i < t->numel; i++)
@@ -87,10 +80,9 @@ static size_t numel_of(const int* shape, int ndim) {
 }
 
 static void report(int op, int iter, const char* what, const int* sh, int nd, int p0, int p1) {
-    printf("  %-18s iter %d: %s   input [", mv_name(op), iter, what);
-    for (int d = 0; d < nd; d++)
-        printf("%d%s", sh[d], d + 1 < nd ? "," : "");
-    printf("] params (%d, %d)\n", p0, p1);
+    printf("  %-18s iter %d: %s   input ", mv_name(op), iter, what);
+    print_dims("[", sh, nd, "]");
+    printf(" params (%d, %d)\n", p0, p1);
     failures++;
 }
 
@@ -254,10 +246,8 @@ static float ref_gather(const int* c, void* v) {
 }
 
 static void one_case(int op, int iter) {
-    int nd = rng_int(1, MAXD);
     int shape[MAXD];
-    for (int d = 0; d < nd; d++)
-        shape[d] = rng_int(1, 4);
+    int nd  = random_shape(shape, MAXD, 4);
     int dim = rng_int(0, nd - 1);
 
     Tensor* a = mk(shape, nd, 1.0f, 1.0f);

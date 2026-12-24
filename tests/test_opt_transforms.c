@@ -71,30 +71,49 @@ static int test_apply_null(void) {
     return ok;
 }
 
+/**
+ * Apply a single optimization to axis 0.
+ * @param prog (LinearProgram*)
+ * @param type (CMLOptType)
+ * @param amount (int)
+ * @return (int) result of cml_opt_apply
+ */
+static int apply_one(LinearProgram* prog, CMLOptType type, int amount) {
+    CMLOptList* opts = cml_opt_list_create();
+    cml_opt_list_add(opts, type, 0, amount);
+    int rc = cml_opt_apply(opts, prog);
+    cml_opt_list_free(opts);
+    return rc;
+}
+
+/**
+ * Program over extents with one optimization applied to axis 0.
+ * @param extents (const int*)
+ * @param n (int)
+ * @param type (CMLOptType)
+ * @param amount (int)
+ * @return (LinearProgram*) or NULL when it cannot be built or optimized
+ */
+static LinearProgram* transformed_prog(const int* extents, int n, CMLOptType type, int amount) {
+    LinearProgram* prog = make_prog(n, extents, UOP_ADD);
+    if (prog && apply_one(prog, type, amount) != 0) {
+        linear_program_free(prog);
+        return NULL;
+    }
+    return prog;
+}
+
 static int test_unroll_basic(void) {
-    int extents[]       = {32, 16};
-    LinearProgram* prog = make_prog(2, extents, UOP_ADD);
+    LinearProgram* prog = transformed_prog((int[]){32, 16}, 2, OPT_UNROLL, 4);
     if (!prog)
         return 0;
 
-    CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_UNROLL, 0, 4);
-
-    int rc = cml_opt_apply(opts, prog);
-    if (rc != 0) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
     if (prog->loop_axes[0] != 8) {
         printf("(expected axis 0 = 8, got %d) ", prog->loop_axes[0]);
-        cml_opt_list_free(opts);
         linear_program_free(prog);
         return 0;
     }
 
-    cml_opt_list_free(opts);
     linear_program_free(prog);
     return 1;
 }
@@ -104,36 +123,18 @@ static int test_unroll_bad_factor(void) {
     LinearProgram* prog = make_prog(1, extents, UOP_ADD);
     if (!prog)
         return 0;
-
-    CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_UNROLL, 0, 5);
-
-    int rc = cml_opt_apply(opts, prog);
-    int ok = rc != 0;
-    cml_opt_list_free(opts);
+    int ok = apply_one(prog, OPT_UNROLL, 5) != 0;
     linear_program_free(prog);
     return ok;
 }
 
 static int test_upcast_basic(void) {
-    int extents[]       = {64};
-    LinearProgram* prog = make_prog(1, extents, UOP_ADD);
+    LinearProgram* prog = transformed_prog((int[]){64}, 1, OPT_UPCAST, 4);
     if (!prog)
         return 0;
 
-    CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_UPCAST, 0, 4);
-
-    int rc = cml_opt_apply(opts, prog);
-    if (rc != 0) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
     if (prog->loop_axes[0] != 16) {
         printf("(expected 16, got %d) ", prog->loop_axes[0]);
-        cml_opt_list_free(opts);
         linear_program_free(prog);
         return 0;
     }
@@ -147,12 +148,10 @@ static int test_upcast_basic(void) {
     }
     if (!found_vec) {
         printf("(no vec_width=4 found) ");
-        cml_opt_list_free(opts);
         linear_program_free(prog);
         return 0;
     }
 
-    cml_opt_list_free(opts);
     linear_program_free(prog);
     return 1;
 }
@@ -162,87 +161,52 @@ static int test_upcast_non_power2(void) {
     LinearProgram* prog = make_prog(1, extents, UOP_ADD);
     if (!prog)
         return 0;
-
-    CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_UPCAST, 0, 3);
-
-    int rc = cml_opt_apply(opts, prog);
-    int ok = rc != 0;
-    cml_opt_list_free(opts);
+    int ok = apply_one(prog, OPT_UPCAST, 3) != 0;
     linear_program_free(prog);
     return ok;
 }
 
 static int test_group_basic(void) {
-    int extents[]       = {256};
-    LinearProgram* prog = make_prog(1, extents, UOP_ADD);
+    LinearProgram* prog = transformed_prog((int[]){256}, 1, OPT_GROUP, 32);
     if (!prog)
         return 0;
 
-    CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_GROUP, 0, 32);
-
-    int rc = cml_opt_apply(opts, prog);
-    if (rc != 0) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
     if (prog->loop_axes[0] != 8) {
         printf("(expected 8, got %d) ", prog->loop_axes[0]);
-        cml_opt_list_free(opts);
         linear_program_free(prog);
         return 0;
     }
     if (prog->group_dims[0] != 32) {
         printf("(expected group_dims[0]=32, got %d) ", prog->group_dims[0]);
-        cml_opt_list_free(opts);
         linear_program_free(prog);
         return 0;
     }
 
-    cml_opt_list_free(opts);
     linear_program_free(prog);
     return 1;
 }
 
 static int test_local_basic(void) {
-    int extents[]       = {128};
-    LinearProgram* prog = make_prog(1, extents, UOP_ADD);
+    LinearProgram* prog = transformed_prog((int[]){128}, 1, OPT_LOCAL, 16);
     if (!prog)
         return 0;
 
-    CMLOptList* opts = cml_opt_list_create();
-    cml_opt_list_add(opts, OPT_LOCAL, 0, 16);
-
-    int rc = cml_opt_apply(opts, prog);
-    if (rc != 0) {
-        cml_opt_list_free(opts);
-        linear_program_free(prog);
-        return 0;
-    }
-
     if (prog->loop_axes[0] != 8) {
         printf("(expected 8, got %d) ", prog->loop_axes[0]);
-        cml_opt_list_free(opts);
         linear_program_free(prog);
         return 0;
     }
     if (!prog->has_local_memory) {
         printf("(expected has_local_memory) ");
-        cml_opt_list_free(opts);
         linear_program_free(prog);
         return 0;
     }
     if (prog->local_mem_used != 16 * sizeof(float)) {
         printf("(bad local_mem_used) ");
-        cml_opt_list_free(opts);
         linear_program_free(prog);
         return 0;
     }
 
-    cml_opt_list_free(opts);
     linear_program_free(prog);
     return 1;
 }

@@ -10,9 +10,6 @@
 #include "tensor/sparse_tensor.h"
 #include "test_harness.h"
 
-static TensorConfig i32cfg = {
-    .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-
 #define M 4
 #define K 3
 #define N 2
@@ -57,7 +54,7 @@ static void fixture_free(SpmmFixture* fx) {
 static int run_spmm_backward(SpmmFixture* fx, const float* xs, const float* bs, bool create_graph) {
     memset(fx, 0, sizeof(*fx));
     int idx_shape[2] = {NNZ, 2};
-    fx->indices      = tensor_zeros(idx_shape, 2, &i32cfg);
+    fx->indices      = tensor_zeros(idx_shape, 2, &cpu_i32);
     int val_shape[1] = {NNZ};
     fx->values       = tensor_zeros(val_shape, 1, &cpu_f32);
     int b_shape[2]   = {K, N};
@@ -242,7 +239,7 @@ static int test_zero_density(void) {
     cml_reset_ir_context();
 
     int idx_shape[2] = {0, 2};
-    Tensor* indices  = tensor_empty(idx_shape, 2, &i32cfg);
+    Tensor* indices  = tensor_empty(idx_shape, 2, &cpu_i32);
     int val_shape[1] = {0};
     Tensor* values   = tensor_empty(val_shape, 1, &cpu_f32);
     int b_shape[2]   = {K, N};

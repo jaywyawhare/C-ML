@@ -123,103 +123,29 @@ static int test_2d_creation(void) {
 static int test_add(void) {
     float a_data[] = {1.0f, 2.0f, 3.0f, 4.0f};
     float b_data[] = {5.0f, 6.0f, 7.0f, 8.0f};
-    Tensor* a      = cml_tensor_2d(a_data, 2, 2);
-    Tensor* b      = cml_tensor_2d(b_data, 2, 2);
-    if (!a || !b)
-        return 0;
-    Tensor* c = cml_add(a, b);
-    if (!c)
-        return 0;
-    tensor_ensure_executed(c);
-    if (!c->data) {
-        tensor_free(a);
-        tensor_free(b);
-        tensor_free(c);
-        return 0;
-    }
-    float* cd = (float*)c->data;
-    int ok    = APPROX_EQ(cd[0], 6.0f) && APPROX_EQ(cd[1], 8.0f) && APPROX_EQ(cd[2], 10.0f) &&
-             APPROX_EQ(cd[3], 12.0f);
-    tensor_free(a);
-    tensor_free(b);
-    tensor_free(c);
-    return ok;
+    return binary_op_gives(cml_tensor_2d(a_data, 2, 2), cml_tensor_2d(b_data, 2, 2), cml_add,
+                           (float[]){6.0f, 8.0f, 10.0f, 12.0f}, 4, 1e-5f);
 }
 
 static int test_sub(void) {
     float a_data[] = {5.0f, 6.0f};
     float b_data[] = {1.0f, 2.0f};
-    Tensor* a      = cml_tensor_1d(a_data, 2);
-    Tensor* b      = cml_tensor_1d(b_data, 2);
-    if (!a || !b)
-        return 0;
-    Tensor* c = cml_sub(a, b);
-    if (!c)
-        return 0;
-    tensor_ensure_executed(c);
-    if (!c->data) {
-        tensor_free(a);
-        tensor_free(b);
-        tensor_free(c);
-        return 0;
-    }
-    float* cd = (float*)c->data;
-    int ok    = APPROX_EQ(cd[0], 4.0f) && APPROX_EQ(cd[1], 4.0f);
-    tensor_free(a);
-    tensor_free(b);
-    tensor_free(c);
-    return ok;
+    return binary_op_gives(cml_tensor_1d(a_data, 2), cml_tensor_1d(b_data, 2), cml_sub,
+                           (float[]){4.0f, 4.0f}, 2, 1e-5f);
 }
 
 static int test_mul(void) {
     float a_data[] = {2.0f, 3.0f};
     float b_data[] = {4.0f, 5.0f};
-    Tensor* a      = cml_tensor_1d(a_data, 2);
-    Tensor* b      = cml_tensor_1d(b_data, 2);
-    if (!a || !b)
-        return 0;
-    Tensor* c = cml_mul(a, b);
-    if (!c)
-        return 0;
-    tensor_ensure_executed(c);
-    if (!c->data) {
-        tensor_free(a);
-        tensor_free(b);
-        tensor_free(c);
-        return 0;
-    }
-    float* cd = (float*)c->data;
-    int ok    = APPROX_EQ(cd[0], 8.0f) && APPROX_EQ(cd[1], 15.0f);
-    tensor_free(a);
-    tensor_free(b);
-    tensor_free(c);
-    return ok;
+    return binary_op_gives(cml_tensor_1d(a_data, 2), cml_tensor_1d(b_data, 2), cml_mul,
+                           (float[]){8.0f, 15.0f}, 2, 1e-5f);
 }
 
 static int test_matmul(void) {
     float a_data[] = {1.0f, 2.0f, 3.0f, 4.0f};
     float b_data[] = {5.0f, 6.0f, 7.0f, 8.0f};
-    Tensor* a      = cml_tensor_2d(a_data, 2, 2);
-    Tensor* b      = cml_tensor_2d(b_data, 2, 2);
-    if (!a || !b)
-        return 0;
-    Tensor* c = cml_matmul(a, b);
-    if (!c)
-        return 0;
-    tensor_ensure_executed(c);
-    if (!c->data) {
-        tensor_free(a);
-        tensor_free(b);
-        tensor_free(c);
-        return 0;
-    }
-    float* cd = (float*)c->data;
-    int ok    = APPROX_EQ(cd[0], 19.0f) && APPROX_EQ(cd[1], 22.0f) && APPROX_EQ(cd[2], 43.0f) &&
-             APPROX_EQ(cd[3], 50.0f);
-    tensor_free(a);
-    tensor_free(b);
-    tensor_free(c);
-    return ok;
+    return binary_op_gives(cml_tensor_2d(a_data, 2, 2), cml_tensor_2d(b_data, 2, 2), cml_matmul,
+                           (float[]){19.0f, 22.0f, 43.0f, 50.0f}, 4, 1e-5f);
 }
 
 static int test_reshape(void) {

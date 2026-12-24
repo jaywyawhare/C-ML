@@ -70,8 +70,7 @@ static int validate_spirv(const uint32_t* w, size_t nbytes) {
  * Checks the structural rules spirv-val enforces that the emitters once broke.
  * @param w const uint32_t* - module words
  * @param nbytes size_t - module size in bytes
- * @return int - 1 if the import is GLSL.std.450, no constant follows the first
- * function, and every OpLoopMerge is followed by a branch
+ * @return int - 1 if every rule holds
  */
 static int spirv_structure_ok(const uint32_t* w, size_t nbytes) {
     if (!w)

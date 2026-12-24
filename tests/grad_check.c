@@ -450,19 +450,6 @@ static int required_passed = 0;
         }                                                                                          \
     } while (0)
 
-#define RUN_TEST_XFAIL(fn)                                                                         \
-    do {                                                                                           \
-        tests_run++;                                                                               \
-        printf("  [%2d] %-25s ... ", tests_run, #fn);                                              \
-        if (check_##fn()) {                                                                        \
-            printf("PASS (xfail cleared!)\n");                                                     \
-            tests_passed++;                                                                        \
-        } else {                                                                                   \
-            printf("XFAIL\n");                                                                     \
-            tests_passed++;                                                                        \
-        }                                                                                          \
-    } while (0)
-
 int main(void) {
     unsigned seed        = 20240517u;
     const char* seed_env = getenv("GRAD_CHECK_SEED");

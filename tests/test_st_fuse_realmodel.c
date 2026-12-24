@@ -1,28 +1,6 @@
-#include "cml.h"
-#include "tensor/tensor.h"
+#include "channel_shuffle.h"
 #include "test_harness.h"
 #include <stdlib.h>
-
-extern long cml_st_fuse_hits;
-
-static float relu(float x) { return x > 0 ? x : 0; }
-
-static int shuffle_src(int j, int C, int g) { return (j % g) * (C / g) + j / g; }
-
-static Tensor* shuffle_block(Tensor* x, int N, int C, int g, Tensor* bias) {
-    int s1[3]  = {N, g, C / g};
-    Tensor* r1 = cml_reshape(x, s1, 3);
-    Tensor* t  = cml_transpose(r1, 1, 2);
-    int s2[2]  = {N, C};
-    Tensor* r2 = cml_reshape(t, s2, 2);
-    Tensor* a  = cml_relu(r2);
-    Tensor* y  = cml_add(a, bias);
-    tensor_free(r1);
-    tensor_free(t);
-    tensor_free(r2);
-    tensor_free(a);
-    return y;
-}
 
 static int test_channel_shuffle(void) {
     const int N = 4, C = 8;

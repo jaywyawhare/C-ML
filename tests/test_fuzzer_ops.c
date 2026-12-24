@@ -43,34 +43,34 @@ static int make_shape(int* shape, int* ndim_out, int max_numel) {
     return numel;
 }
 
-static Tensor* make_positive_tensor(int* shape, int ndim, float range) {
-    int n = 1;
-    for (int i = 0; i < ndim; i++)
-        n *= shape[i];
+static Tensor* make_uniform_tensor(int* shape, int ndim, float lo, float hi) {
+    int n       = (int)tensor_numel(shape, ndim);
     float* data = cml_malloc(n * sizeof(float));
     for (int i = 0; i < n; i++)
-        data[i] = rng_float(0.01f, range);
+        data[i] = rng_float(lo, hi);
     Tensor* t = tensor_from_data(data, shape, ndim, &cpu_f32);
     cml_free(data);
     return t;
 }
 
 static Tensor* make_signed_tensor(int* shape, int ndim, float range) {
-    int n = 1;
-    for (int i = 0; i < ndim; i++)
-        n *= shape[i];
-    float* data = cml_malloc(n * sizeof(float));
-    for (int i = 0; i < n; i++)
-        data[i] = rng_float(-range, range);
-    Tensor* t = tensor_from_data(data, shape, ndim, &cpu_f32);
-    cml_free(data);
-    return t;
+    return make_uniform_tensor(shape, ndim, -range, range);
+}
+
+/**
+ * Operand for a crash fuzz: positive values below 5, or signed values below 3.
+ * @param shape (int*)
+ * @param ndim (int)
+ * @param positive (int)
+ * @return (Tensor*)
+ */
+static Tensor* make_operand(int* shape, int ndim, int positive) {
+    return positive ? make_uniform_tensor(shape, ndim, 0.01f, 5.0f)
+                    : make_signed_tensor(shape, ndim, 3.0f);
 }
 
 static Tensor* make_asin_safe_tensor(int* shape, int ndim) {
-    int n = 1;
-    for (int i = 0; i < ndim; i++)
-        n *= shape[i];
+    int n       = (int)tensor_numel(shape, ndim);
     float* data = cml_malloc(n * sizeof(float));
     for (int i = 0; i < n; i++) {
         data[i] = (float)sin((double)rng_range(0, 1000) / 100.0);
@@ -86,8 +86,7 @@ static int test_unary_op_no_crash(UnaryOp op, const char* name, int use_positive
     for (int trial = 0; trial < n_trials; trial++) {
         int shape[8], ndim;
         make_shape(shape, &ndim, 512);
-        Tensor* x = use_positive ? make_positive_tensor(shape, ndim, 5.0f)
-                                 : make_signed_tensor(shape, ndim, 3.0f);
+        Tensor* x = make_operand(shape, ndim, use_positive);
         if (!x) {
             failures++;
             continue;
@@ -170,10 +169,8 @@ static int test_binary_op_no_crash(BinaryOp op, const char* name, int use_positi
     for (int trial = 0; trial < n_trials; trial++) {
         int shape[8], ndim;
         make_shape(shape, &ndim, 256);
-        Tensor* a = use_positive ? make_positive_tensor(shape, ndim, 5.0f)
-                                 : make_signed_tensor(shape, ndim, 3.0f);
-        Tensor* b = use_positive ? make_positive_tensor(shape, ndim, 5.0f)
-                                 : make_signed_tensor(shape, ndim, 3.0f);
+        Tensor* a = make_operand(shape, ndim, use_positive);
+        Tensor* b = make_operand(shape, ndim, use_positive);
         if (!a || !b) {
             tensor_free(a);
             tensor_free(b);
@@ -214,7 +211,13 @@ static int test_logical_and(void) { return FUZZ_BINARY(uop_logical_and, 0); }
 static int test_logical_or(void) { return FUZZ_BINARY(uop_logical_or, 0); }
 static int test_logaddexp(void) { return FUZZ_BINARY(uop_logaddexp, 0); }
 static int test_copysign(void) { return FUZZ_BINARY(uop_copysign, 0); }
-static int test_reduce_shape(void) {
+/**
+ * Reduce random tensors over a random dim.
+ * @param op (Tensor* (*)(Tensor*, ReduceParams*))
+ * @param check_ndim (int) - also require the output rank
+ * @return (int)
+ */
+static int check_reduce(Tensor* (*op)(Tensor*, ReduceParams*), int check_ndim) {
     int failures = 0;
     for (int trial = 0; trial < 30; trial++) {
         int shape[8], ndim;
@@ -228,7 +231,7 @@ static int test_reduce_shape(void) {
         int dim         = rng_range(0, ndim);
         int dims[1]     = {dim};
         ReduceParams rp = {dims, 1, false};
-        Tensor* s       = uop_sum(x, &rp);
+        Tensor* s       = op(x, &rp);
         if (!s) {
             tensor_free(x);
             failures++;
@@ -238,7 +241,7 @@ static int test_reduce_shape(void) {
         int expected_ndim = ndim - 1;
         if (expected_ndim < 1)
             expected_ndim = 1;
-        if (s->ndim != expected_ndim && ndim > 1) {
+        if (check_ndim && s->ndim != expected_ndim && ndim > 1) {
             fprintf(stderr, "    [sum] expected ndim %d got %d\n", expected_ndim, s->ndim);
             failures++;
         }
@@ -248,30 +251,8 @@ static int test_reduce_shape(void) {
     return (failures == 0);
 }
 
-static int test_mean_shape(void) {
-    int failures = 0;
-    for (int trial = 0; trial < 30; trial++) {
-        int shape[8], ndim;
-        make_shape(shape, &ndim, 256);
-        Tensor* x = make_signed_tensor(shape, ndim, 3.0f);
-        if (!x) {
-            failures++;
-            continue;
-        }
-        int dim         = rng_range(0, ndim);
-        int dims[1]     = {dim};
-        ReduceParams rp = {dims, 1, false};
-        Tensor* m       = uop_mean(x, &rp);
-        if (!m) {
-            tensor_free(x);
-            failures++;
-            continue;
-        }
-        tensor_free(m);
-        tensor_free(x);
-    }
-    return (failures == 0);
-}
+static int test_reduce_shape(void) { return check_reduce(uop_sum, 1); }
+static int test_mean_shape(void) { return check_reduce(uop_mean, 0); }
 
 static int test_reshape_numel(void) {
     int failures = 0;

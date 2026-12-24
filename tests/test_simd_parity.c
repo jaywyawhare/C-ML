@@ -13,14 +13,6 @@ static const int SIZES[] = {1, 2, 3, 7, 8, 15, 16, 17, 31, 63, 64, 127, 256, 102
 static const int N_SIZES = (int)(sizeof(SIZES) / sizeof(SIZES[0]));
 
 static uint32_t s_rng = 0x9e3779b9u;
-static float randf(float lo, float hi) {
-    s_rng ^= s_rng << 13;
-    s_rng ^= s_rng >> 17;
-    s_rng ^= s_rng << 5;
-    float u = (float)(s_rng & 0xffffff) / (float)0xffffff;
-    return lo + u * (hi - lo);
-}
-
 static int close_to(float a, float b, float atol, float rtol) {
     float d = fabsf(a - b);
     if (d <= atol)

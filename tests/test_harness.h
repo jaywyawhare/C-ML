@@ -25,6 +25,12 @@ TEST_UNUSED static int tests_passed;
 
 TEST_UNUSED static const TensorConfig cpu_f32 = {
     .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+TEST_UNUSED static const TensorConfig cpu_f64 = {
+    .dtype = DTYPE_FLOAT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+TEST_UNUSED static const TensorConfig cpu_i32 = {
+    .dtype = DTYPE_INT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+TEST_UNUSED static const TensorConfig cpu_i64 = {
+    .dtype = DTYPE_INT64, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
 
 #define TEST_CASE(name)                                                                            \
     do {                                                                                           \
@@ -168,6 +174,41 @@ static inline int run_ranks(int world_size, int (*run_rank)(int)) {
 #endif
 
 /**
+ * Rest of an open file as a string, closing it.
+ * @param f (FILE*)
+ * @return (char*) heap copy, freed by the caller
+ */
+static inline char* read_text(FILE* f) {
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char* text                            = (char*)malloc((size_t)size + 1);
+    text[fread(text, 1, (size_t)size, f)] = '\0';
+    fclose(f);
+    return text;
+}
+
+/**
+ * Whether op(a, b) runs and gives exactly the n values of want within tol; frees a and b.
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @param op (Tensor* (*)(Tensor*, Tensor*))
+ * @param want (const float*)
+ * @param n (int)
+ * @param tol (float)
+ * @return (int)
+ */
+static inline int binary_op_gives(Tensor* a, Tensor* b, Tensor* (*op)(Tensor*, Tensor*),
+                                  const float* want, int n, float tol) {
+    Tensor* c = a && b ? op(a, b) : NULL;
+    int ok    = c && tensor_ensure_executed(c) == 0 && c->data && tensor_matches(c, want, n, tol);
+    tensor_free(a);
+    tensor_free(b);
+    tensor_free(c);
+    return ok;
+}
+
+/**
  * CPU float32 vector holding a copy of data.
  * @param data (const float*)
  * @param n (int)
@@ -249,6 +290,21 @@ static inline void ab_graph_free(CMLGraph_t g, Tensor** ab) {
 }
 
 /**
+ * C-target graph of a 4x8 by 8x4 matmul followed by an add of the 1x4 bias.
+ * @param ab_bias (Tensor**) - receives the two operands and the bias
+ * @return (CMLGraph_t)
+ */
+static inline CMLGraph_t matmul_bias_graph(Tensor** ab_bias) {
+    CMLGraph_t g = cml_ir_new(IR_TARGET_C);
+    ab_bias[0]   = empty_mat(4, 8);
+    ab_bias[1]   = empty_mat(8, 4);
+    ab_bias[2]   = empty_mat(1, 4);
+    cml_ir_add_uop(g, UOP_MATMUL, ab_bias, 2, NULL);
+    cml_ir_add_uop(g, UOP_ADD, (Tensor*[]){ab_bias[0], ab_bias[2]}, 2, NULL);
+    return g;
+}
+
+/**
  * Set element i to scale * (i % period - offset).
  * @param t (Tensor*)
  * @param period (int)
@@ -296,6 +352,21 @@ static inline uint64_t rng_next(void) {
  */
 static inline int rng_int(int lo, int hi) {
     return lo + (int)(rng_next() % (uint64_t)(hi - lo + 1));
+}
+
+TEST_UNUSED static uint32_t s_rng;
+
+/**
+ * Random float in [lo, hi] from xorshift32; a test seeds it by defining s_rng with an initializer.
+ * @param lo (float)
+ * @param hi (float)
+ * @return (float)
+ */
+static inline float randf(float lo, float hi) {
+    s_rng ^= s_rng << 13;
+    s_rng ^= s_rng >> 17;
+    s_rng ^= s_rng << 5;
+    return lo + ((float)(s_rng & 0xffffff) / (float)0xffffff) * (hi - lo);
 }
 
 /** Storage for this process's private scratch directory path (empty until first use). */

@@ -14,13 +14,16 @@ typedef struct MockModelCtx {
     int predict_token;
 } MockModelCtx;
 
-static Tensor* mock_forward(void* model_ctx, const int* token_ids, int seq_len) {
-    (void)token_ids;
-
-    MockModelCtx* ctx = (MockModelCtx*)model_ctx;
-    int predict       = ctx->predict_token;
-
-    int shape[]    = {seq_len, MOCK_VOCAB_SIZE};
+/**
+ * Logits that put all weight on one token per row.
+ * @param rows (int)
+ * @param split (int) - rows before this one pick first, the rest pick rest
+ * @param first (int)
+ * @param rest (int)
+ * @return (Tensor*) or NULL
+ */
+static Tensor* one_hot_logits(int rows, int split, int first, int rest) {
+    int shape[]    = {rows, MOCK_VOCAB_SIZE};
     Tensor* logits = tensor_zeros(shape, 2, &cpu_f32);
     if (!logits)
         return NULL;
@@ -31,12 +34,15 @@ static Tensor* mock_forward(void* model_ctx, const int* token_ids, int seq_len) 
         tensor_free(logits);
         return NULL;
     }
-
-    for (int r = 0; r < seq_len; r++) {
-        data[r * MOCK_VOCAB_SIZE + predict] = 10.0f;
-    }
-
+    for (int r = 0; r < rows; r++)
+        data[r * MOCK_VOCAB_SIZE + (r < split ? first : rest)] = 10.0f;
     return logits;
+}
+
+static Tensor* mock_forward(void* model_ctx, const int* token_ids, int seq_len) {
+    (void)token_ids;
+    int predict = ((MockModelCtx*)model_ctx)->predict_token;
+    return one_hot_logits(seq_len, 0, predict, predict);
 }
 
 static int mock_sample(void* model_ctx, Tensor* logits, float temperature) {
@@ -73,31 +79,8 @@ typedef struct PartialAgreeCtx {
 
 static Tensor* partial_agree_forward(void* model_ctx, const int* token_ids, int seq_len) {
     (void)token_ids;
-
     PartialAgreeCtx* ctx = (PartialAgreeCtx*)model_ctx;
-
-    int shape[]    = {seq_len, MOCK_VOCAB_SIZE};
-    Tensor* logits = tensor_zeros(shape, 2, &cpu_f32);
-    if (!logits)
-        return NULL;
-    tensor_ensure_executed(logits);
-
-    float* data = (float*)tensor_data_ptr(logits);
-    if (!data) {
-        tensor_free(logits);
-        return NULL;
-    }
-
-    for (int r = 0; r < seq_len; r++) {
-        int tok = (r < ctx->agree_count) ? ctx->agree_token : ctx->disagree_token;
-        data[r * MOCK_VOCAB_SIZE + tok] = 10.0f;
-    }
-
-    return logits;
-}
-
-static int partial_agree_sample(void* model_ctx, Tensor* logits, float temperature) {
-    return mock_sample(model_ctx, logits, temperature);
+    return one_hot_logits(seq_len, ctx->agree_count, ctx->agree_token, ctx->disagree_token);
 }
 
 static int test_create_free(void) {
@@ -275,7 +258,7 @@ static int test_partial_agreement(void) {
     cml_speculative_set_draft_model(dec, &draft_ctx, mock_forward, mock_sample);
 
     PartialAgreeCtx target_ctx = {.agree_count = 5, .agree_token = 7, .disagree_token = 13};
-    cml_speculative_set_target_model(dec, &target_ctx, partial_agree_forward, partial_agree_sample);
+    cml_speculative_set_target_model(dec, &target_ctx, partial_agree_forward, mock_sample);
 
     int prefix[]              = {1, 2, 3};
     CMLSpeculativeResult* res = cml_speculative_decode_step(dec, prefix, 3);

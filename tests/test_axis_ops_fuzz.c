@@ -1,14 +1,10 @@
 #include "cml.h"
-#include "test_require.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-#include "test_harness.h"
-
-static int checks = 0, failures = 0;
+#include "fuzz_shape.h"
 
 static uint64_t rng_state = 0x853C49E6748FEA9BULL;
-#define MAXD 4
 
 typedef enum {
     R_SUM,
@@ -41,15 +37,6 @@ static const char* ax_name(int o) {
     return n[o];
 }
 static int is_reduction(int o) { return o <= R_ARGMIN; }
-
-static Tensor* mk(const int* shape, int ndim, int seed) {
-    Tensor* t = tensor_zeros((int*)shape, ndim, &cpu_f32);
-    if (!t)
-        return NULL;
-    for (size_t i = 0; i < t->numel; i++)
-        tensor_set_float(t, i, (float)(((int)(i * 7 + (size_t)seed * 3) % 23) - 11) * 0.5f);
-    return t;
-}
 
 static Tensor* build(int op, Tensor* a, int axis) {
     int dims[1]     = {axis};
@@ -241,13 +228,11 @@ static void ref_lane(int op, const float* in, size_t base, size_t inner, size_t 
 }
 
 static void one_case(int op, int iter) {
-    int nd = rng_int(1, MAXD);
     int shape[MAXD];
-    for (int i = 0; i < nd; i++)
-        shape[i] = rng_int(1, 4);
+    int nd   = random_shape(shape, MAXD, 4);
     int axis = rng_int(0, nd - 1);
 
-    Tensor* a = mk(shape, nd, iter + 1);
+    Tensor* a = halves_tensor(shape, nd, iter + 1);
     if (!a) {
         failures++;
         return;
@@ -278,11 +263,8 @@ static void one_case(int op, int iter) {
     }
     tensor_ensure_executed(r);
 
-    size_t outer = 1, inner = 1, count = (size_t)shape[axis];
-    for (int i = 0; i < axis; i++)
-        outer *= (size_t)shape[i];
-    for (int i = axis + 1; i < nd; i++)
-        inner *= (size_t)shape[i];
+    size_t outer, inner, count = (size_t)shape[axis];
+    lane_extents(shape, nd, axis, &outer, &inner);
 
     int want_nd = is_reduction(op) ? (nd == 1 ? 1 : nd - 1) : nd;
     int want[MAXD];
@@ -298,26 +280,18 @@ static void one_case(int op, int iter) {
         for (int i = 0; i < nd; i++)
             want[w++] = shape[i];
     }
-    int bad = (r->ndim != want_nd);
-    for (int i = 0; !bad && i < want_nd; i++)
-        if (r->shape[i] != want[i])
-            bad = 1;
-    if (bad) {
-        printf("  %-11s iter %d: shape [", ax_name(op), iter);
-        for (int i = 0; i < r->ndim; i++)
-            printf("%d%s", r->shape[i], i + 1 < r->ndim ? "," : "");
-        printf("], expected [");
-        for (int i = 0; i < want_nd; i++)
-            printf("%d%s", want[i], i + 1 < want_nd ? "," : "");
-        printf("]   input [");
-        for (int i = 0; i < nd; i++)
-            printf("%d%s", shape[i], i + 1 < nd ? "," : "");
-        printf("] axis %d\n", axis);
+    if (!shape_is(r, want, want_nd)) {
+        printf("  %-11s iter %d: shape ", ax_name(op), iter);
+        print_dims("[", r->shape, r->ndim, "], expected ");
+        print_dims("[", want, want_nd, "]   input ");
+        print_dims("[", shape, nd, "]");
+        printf(" axis %d\n", axis);
         failures++;
         cml_reset_ir_context();
         return;
     }
 
+    int bad = 0;
     float lane[64];
     for (size_t o = 0; o < outer && !bad; o++) {
         for (size_t m = 0; m < inner; m++) {
@@ -331,11 +305,10 @@ static void one_case(int op, int iter) {
                 float got = tensor_get_float(r, oi);
                 float tol = fabsf(lane[j]) * 1e-4f + 1e-4f;
                 if (fabsf(got - lane[j]) > tol) {
-                    printf("  %-11s iter %d: [%zu] = %g, expected %g   shape [", ax_name(op), iter,
+                    printf("  %-11s iter %d: [%zu] = %g, expected %g   shape ", ax_name(op), iter,
                            oi, got, lane[j]);
-                    for (int i = 0; i < nd; i++)
-                        printf("%d%s", shape[i], i + 1 < nd ? "," : "");
-                    printf("] axis %d\n", axis);
+                    print_dims("[", shape, nd, "]");
+                    printf(" axis %d\n", axis);
                     failures++;
                     bad = 1;
                     break;
