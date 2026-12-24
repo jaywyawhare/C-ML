@@ -718,6 +718,43 @@ static bool bcast_iter_init(BcastIter* it, Tensor* inp, Tensor* out_t) {
 }
 
 /**
+ * Position the iterator at output element i.
+ * @param it (BcastIter*)
+ * @param i (size_t)
+ * @return (void)
+ */
+static void bcast_iter_seek(BcastIter* it, size_t i) {
+    it->src = 0;
+    for (int d = it->ndim - 1; d >= 0; d--) {
+        it->coord[d] = i % (size_t)it->shape[d];
+        it->src += it->coord[d] * it->stride[d];
+        i /= (size_t)it->shape[d];
+    }
+}
+
+/**
+ * Drop the trailing dims over which both sources step uniformly, leaving iterators over runs.
+ * @param a (BcastIter*)
+ * @param b (BcastIter*)
+ * @param sa (size_t*) - step of a within a run, 0 or 1
+ * @param sb (size_t*) - step of b within a run, 0 or 1
+ * @return (size_t) elements per run
+ */
+static size_t bcast_split_runs(BcastIter* a, BcastIter* b, size_t* sa, size_t* sb) {
+    int d      = a->ndim;
+    size_t run = 1;
+    while (d > 0 && a->shape[d - 1] == 1)
+        d--;
+    *sa = d > 0 ? a->stride[d - 1] : 0;
+    *sb = d > 0 ? b->stride[d - 1] : 0;
+    while (d > 0 && (a->shape[d - 1] == 1 ||
+                     (a->stride[d - 1] == *sa * run && b->stride[d - 1] == *sb * run)))
+        run *= (size_t)a->shape[--d];
+    a->ndim = b->ndim = d;
+    return run;
+}
+
+/**
  * Current broadcast source index, then advance to the next output element.
  * @param it (BcastIter*)
  * @return (size_t)
@@ -734,6 +771,35 @@ static inline size_t bcast_iter_next(BcastIter* it) {
     return cur;
 }
 
+typedef struct {
+    const float* in;
+    float* out;
+    size_t run, step;
+    BcastIter it;
+} BroadcastJob;
+
+/**
+ * Fill output runs [start, end) of a broadcast copy.
+ * @param data (void*) - BroadcastJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void broadcast_task(void* data, size_t start, size_t end) {
+    const BroadcastJob* j = data;
+    BcastIter it          = j->it;
+    bcast_iter_seek(&it, start);
+    for (size_t r = start; r < end; r++) {
+        const float* in = j->in + bcast_iter_next(&it);
+        float* out      = j->out + r * j->run;
+        if (j->step)
+            memcpy(out, in, j->run * sizeof(float));
+        else
+            for (size_t i = 0; i < j->run; i++)
+                out[i] = in[0];
+    }
+}
+
 /**
  * Copy a float32 input into contiguous `out`, broadcast to the shape of `out_t`.
  * @param out (float*)
@@ -743,105 +809,17 @@ static inline size_t bcast_iter_next(BcastIter* it) {
  * @return (void)
  */
 static void fast_broadcast_f32(float* out, const float* in, Tensor* inp, Tensor* out_t) {
-    size_t n = out_t->numel;
-    if (n == 0)
+    BroadcastJob job = {.in = in, .out = out};
+    if (out_t->numel == 0)
         return;
-    if (inp->numel == 1) {
-        float v = in[0];
-        for (size_t i = 0; i < n; i++)
-            out[i] = v;
-        return;
-    }
-    if (inp->numel == n) {
-        memcpy(out, in, n * sizeof(float));
-        return;
-    }
-
-    int ndim     = out_t->ndim;
-    int inp_ndim = inp->ndim;
-    if (ndim <= 0 || ndim > CML_MAX_NDIM || inp_ndim > CML_MAX_NDIM) {
-        for (size_t i = 0; i < n; i++)
+    if (!bcast_iter_init(&job.it, inp, out_t)) {
+        for (size_t i = 0; i < out_t->numel; i++)
             out[i] = in[cml_bcast_index(inp, out_t, i)];
         return;
     }
-
-    size_t inp_strides[CML_MAX_NDIM];
-    strides_nd(inp->shape, inp_ndim, inp_strides);
-
-    size_t src_stride[CML_MAX_NDIM];
-    for (int d = 0; d < ndim; d++) {
-        int inp_d = d - (ndim - inp_ndim);
-        src_stride[d] =
-            (inp_d >= 0 && inp_d < inp_ndim && inp->shape[inp_d] > 1) ? inp_strides[inp_d] : 0;
-    }
-
-    size_t block   = 1;
-    int block_dims = 0;
-    size_t expect  = 1;
-    for (int d = ndim - 1; d >= 0; d--) {
-        if (src_stride[d] != expect)
-            break;
-        block *= (size_t)out_t->shape[d];
-        expect *= (size_t)out_t->shape[d];
-        block_dims++;
-    }
-
-    int outer = ndim - block_dims;
-    if (outer == 0) {
-        memcpy(out, in, n * sizeof(float));
-        return;
-    }
-
-    size_t coord[CML_MAX_NDIM] = {0};
-    size_t src                 = 0;
-    for (size_t off = 0; off < n; off += block) {
-        if (block == 1)
-            out[off] = in[src];
-        else
-            memcpy(out + off, in + src, block * sizeof(float));
-        for (int d = outer - 1; d >= 0; d--) {
-            coord[d]++;
-            src += src_stride[d];
-            if (coord[d] < (size_t)out_t->shape[d])
-                break;
-            src -= src_stride[d] * (size_t)out_t->shape[d];
-            coord[d] = 0;
-        }
-    }
-}
-
-/**
- * Classify a broadcast: 0 generic, 1 b repeats per row, 2 [R,C] op [R,1], 3 a repeats per row.
- * @param a (Tensor*)
- * @param b (Tensor*)
- * @param out (Tensor*)
- * @param rows (size_t*)
- * @param cols (size_t*)
- * @return (int)
- */
-static inline int _detect_broadcast_2d(Tensor* a, Tensor* b, Tensor* out, size_t* rows,
-                                       size_t* cols) {
-    if (out->ndim < 1 || out->numel == 0 || !out->is_contiguous)
-        return 0;
-    Tensor* full  = a->numel == out->numel ? a : b->numel == out->numel ? b : NULL;
-    Tensor* small = full == a ? b : a;
-    if (!full || small->numel == out->numel || !full->is_contiguous)
-        return 0;
-    size_t c = small->is_contiguous
-                   ? tensor_trailing_bcast_numel(small->shape, small->ndim, out->shape, out->ndim)
-                   : 0;
-    if (c && c == small->numel) {
-        *cols = c;
-        *rows = out->numel / c;
-        return small == b ? 1 : 3;
-    }
-    if (out->ndim == 2 && small == b && b->ndim == 2 && b->shape[0] == out->shape[0] &&
-        b->shape[1] == 1 && b->is_contiguous) {
-        *rows = (size_t)out->shape[0];
-        *cols = (size_t)out->shape[1];
-        return 2;
-    }
-    return 0;
+    BcastIter same = job.it;
+    job.run        = bcast_split_runs(&job.it, &same, &job.step, &job.step);
+    cpu_parallel(broadcast_task, &job, out_t->numel / job.run, out_t->numel);
 }
 
 static int is_half_dtype(DType d) { return d == DTYPE_FLOAT16 || d == DTYPE_BFLOAT16; }
@@ -2534,40 +2512,83 @@ static int try_unary_act(struct IRNode* node, Tensor* out, float* out_data, cons
 }
 
 typedef void (*SimdBinFn)(const float*, const float*, float*, size_t);
-typedef void (*ColBcastFn)(const float*, const float*, float*, size_t, size_t);
-typedef float (*ScalarBinFn)(float, float);
 
-static void col_add(const float* a, const float* b, float* o, size_t rows, size_t cols) {
-    for (size_t r = 0; r < rows; r++)
-        simd_add_scalar_f32(a + r * cols, b[r], o + r * cols, cols);
+/**
+ * out[i] = a[i * sa] op b[i * sb] for steps of 0 or 1.
+ * @param op (UOpType)
+ * @param a (const float*)
+ * @param sa (size_t)
+ * @param b (const float*)
+ * @param sb (size_t)
+ * @param out (float*)
+ * @param n (size_t)
+ * @return (void)
+ */
+static void binary_run(UOpType op, const float* a, size_t sa, const float* b, size_t sb, float* out,
+                       size_t n) {
+#define BINARY_RUN(OP)                                                                             \
+    if (sa && sb)                                                                                  \
+        for (size_t i = 0; i < n; i++)                                                             \
+            out[i] = a[i] OP b[i];                                                                 \
+    else if (sa)                                                                                   \
+        for (size_t i = 0; i < n; i++)                                                             \
+            out[i] = a[i] OP b[0];                                                                 \
+    else                                                                                           \
+        for (size_t i = 0; i < n; i++)                                                             \
+            out[i] = a[0] OP b[sb * i];
+    switch (op) {
+    case UOP_ADD:
+        BINARY_RUN(+)
+        break;
+    case UOP_SUB:
+        BINARY_RUN(-)
+        break;
+    case UOP_MUL:
+        BINARY_RUN(*)
+        break;
+    default:
+        BINARY_RUN(/)
+        break;
+    }
+#undef BINARY_RUN
 }
-static void col_sub(const float* a, const float* b, float* o, size_t rows, size_t cols) {
-    for (size_t r = 0; r < rows; r++)
-        simd_add_scalar_f32(a + r * cols, -b[r], o + r * cols, cols);
+
+typedef struct {
+    UOpType op;
+    const float *a, *b;
+    float* out;
+    size_t run, sa, sb;
+    BcastIter ia, ib;
+} BinaryJob;
+
+/**
+ * Evaluate runs [start, end) of a broadcast binary op.
+ * @param data (void*) - BinaryJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void binary_task(void* data, size_t start, size_t end) {
+    const BinaryJob* j = data;
+    BcastIter ia = j->ia, ib = j->ib;
+    bcast_iter_seek(&ia, start);
+    bcast_iter_seek(&ib, start);
+    for (size_t r = start; r < end; r++)
+        binary_run(j->op, j->a + bcast_iter_next(&ia), j->sa, j->b + bcast_iter_next(&ib), j->sb,
+                   j->out + r * j->run, j->run);
 }
-static void col_mul(const float* a, const float* b, float* o, size_t rows, size_t cols) {
-    for (size_t r = 0; r < rows; r++)
-        simd_mul_scalar_f32(a + r * cols, b[r], o + r * cols, cols);
-}
-static float ba_add(float x, float y) { return x + y; }
-static float ba_sub(float x, float y) { return x - y; }
-static float ba_mul(float x, float y) { return x * y; }
-static float ba_div(float x, float y) { return x / y; }
 
 typedef struct {
     int op;
     SimdBinFn par;
-    SimdBinFn row;
-    ColBcastFn col;
-    ScalarBinFn scalar;
 } BinaryActEntry;
 
 static const BinaryActEntry BINARY_ACTS[] = {
-    {UOP_ADD, simd_add_f32_parallel, simd_add_f32, col_add, ba_add},
-    {UOP_SUB, simd_sub_f32_parallel, simd_sub_f32, col_sub, ba_sub},
-    {UOP_MUL, simd_mul_f32_parallel, simd_mul_f32, col_mul, ba_mul},
-    {UOP_DIV, simd_div_f32_parallel, NULL, NULL, ba_div},
-    {0, NULL, NULL, NULL, NULL},
+    {UOP_ADD, simd_add_f32_parallel},
+    {UOP_SUB, simd_sub_f32_parallel},
+    {UOP_MUL, simd_mul_f32_parallel},
+    {UOP_DIV, simd_div_f32_parallel},
+    {0, NULL},
 };
 
 /**
@@ -2592,32 +2613,14 @@ static int try_binary_act(struct IRNode* node, Tensor* out, float* out_data, con
             e->par(in1_data, in2_data, out_data, out->numel);
             return 1;
         }
-        size_t rows, cols;
-        int bcast = (e->row && e->col)
-                        ? _detect_broadcast_2d(node->inputs[0], node->inputs[1], out, &rows, &cols)
-                        : 0;
-        if (bcast == 1)
-            for (size_t r = 0; r < rows; r++)
-                e->row(in1_data + r * cols, in2_data, out_data + r * cols, cols);
-        else if (bcast == 3)
-            for (size_t r = 0; r < rows; r++)
-                e->row(in1_data, in2_data + r * cols, out_data + r * cols, cols);
-        else if (bcast == 2)
-            e->col(in1_data, in2_data, out_data, rows, cols);
-        else {
-            BcastIter ia, ib;
-            if (bcast_iter_init(&ia, node->inputs[0], out) &&
-                bcast_iter_init(&ib, node->inputs[1], out)) {
-                for (size_t i = 0; i < out->numel; i++) {
-                    size_t ai   = bcast_iter_next(&ia);
-                    out_data[i] = e->scalar(in1_data[ai], in2_data[bcast_iter_next(&ib)]);
-                }
-            } else {
-                for (size_t i = 0; i < out->numel; i++)
-                    out_data[i] = e->scalar(in1_data[cml_bcast_index(node->inputs[0], out, i)],
-                                            in2_data[cml_bcast_index(node->inputs[1], out, i)]);
-            }
-        }
+        if (out->numel == 0)
+            return 1;
+        BinaryJob job = {.op = node->type, .a = in1_data, .b = in2_data, .out = out_data};
+        if (!bcast_iter_init(&job.ia, node->inputs[0], out) ||
+            !bcast_iter_init(&job.ib, node->inputs[1], out))
+            return 0;
+        job.run = bcast_split_runs(&job.ia, &job.ib, &job.sa, &job.sb);
+        cpu_parallel(binary_task, &job, out->numel / job.run, out->numel);
         return 1;
     }
     return 0;
