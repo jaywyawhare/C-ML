@@ -2252,6 +2252,53 @@ static void repeat_interleave_axis_f32(const float* in, const Tensor* inp, int r
                         in[(o * count + j) * inner + m];
 }
 
+typedef struct {
+    const float* in;
+    float* out;
+    const int *in_shape, *out_shape, *pad_widths;
+    size_t in_str[CML_MAX_NDIM];
+    int nd;
+    PadMode mode;
+    float value;
+} PadJob;
+
+/**
+ * Fill output rows [start, end) of an n-d pad.
+ * @param data (void*) - PadJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void pad_task(void* data, size_t start, size_t end) {
+    const PadJob* j = data;
+    int last = j->nd - 1, n = j->in_shape[last], w = j->out_shape[last];
+    int before = j->pad_widths[2 * last];
+    int lo     = before < 0 ? 0 : before > w ? w : before;
+    int hi     = before + n < w ? before + n : w;
+    hi         = hi < lo ? lo : hi;
+    for (size_t r = start; r < end; r++) {
+        float* out = j->out + r * (size_t)w;
+        size_t rem = r, src = 0;
+        bool ok = true;
+        for (int d = last - 1; d >= 0 && ok; d--) {
+            int c = (int)(rem % (size_t)j->out_shape[d]) - j->pad_widths[2 * d];
+            rem /= (size_t)j->out_shape[d];
+            c  = cml_pad_source_index(j->mode, c, j->in_shape[d]);
+            ok = c >= 0;
+            src += ok ? (size_t)c * j->in_str[d] : 0;
+        }
+        for (int i = 0; i < w; i++) {
+            if (ok && i == lo && hi > lo) {
+                memcpy(out + lo, j->in + src + (lo - before), (size_t)(hi - lo) * sizeof(float));
+                i = hi - 1;
+                continue;
+            }
+            int c  = ok ? cml_pad_source_index(j->mode, i - before, n) : -1;
+            out[i] = c >= 0 ? j->in[src + (size_t)c] : j->value;
+        }
+    }
+}
+
 /**
  * N-dimensional pad; pad_widths is [before0, after0, before1, after1, ...].
  * @param in (const float*)
@@ -2268,26 +2315,11 @@ static int pad_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t,
     int nd = inp->ndim;
     if (nd <= 0 || nd > CML_MAX_NDIM || out_t->ndim != nd)
         return -1;
-    size_t in_str[CML_MAX_NDIM], out_str[CML_MAX_NDIM];
-    strides_nd(inp->shape, nd, in_str);
-    strides_nd(out_t->shape, nd, out_str);
-
-    for (size_t i = 0; i < out_t->numel; i++) {
-        size_t rem = i, src = 0;
-        int ok = 1;
-        for (int d = 0; d < nd; d++) {
-            int coord = (int)(rem / out_str[d]);
-            rem %= out_str[d];
-            int sc = coord - pad_widths[2 * d];
-            sc     = cml_pad_source_index(mode, sc, inp->shape[d]);
-            if (sc < 0) {
-                ok = 0;
-                break;
-            }
-            src += (size_t)sc * in_str[d];
-        }
-        out[i] = ok ? in[src] : value;
-    }
+    if (out_t->numel == 0)
+        return 0;
+    PadJob job = {in, out, inp->shape, out_t->shape, pad_widths, {0}, nd, mode, value};
+    strides_nd(inp->shape, nd, job.in_str);
+    cpu_parallel(pad_task, &job, out_t->numel / (size_t)out_t->shape[nd - 1], out_t->numel);
     return 0;
 }
 
