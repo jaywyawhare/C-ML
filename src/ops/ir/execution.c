@@ -3034,27 +3034,58 @@ not_empty_reduction:;
     return exec_default(node, out, out_data, in1_data, in2_data, in1_numel, in2_numel);
 }
 
+#define NORM_LANES 8
+
 /**
- * Mean and inverse standard deviation of one row, with eps added to the variance.
+ * Mean and inverse standard deviation, eps added to the variance, of `rows` consecutive rows.
  * @param x (const float*)
- * @param n (int)
+ * @param n (int) - row length
+ * @param rows (int) - 1 or NORM_LANES
  * @param eps (float)
- * @param mean_out (float*)
- * @return (float)
+ * @param mean (float*)
+ * @param inv (float*)
+ * @return (void)
  */
-static inline float row_inv_std(const float* x, int n, float eps, float* mean_out) {
-    float mean = 0.0f;
+static inline void rows_inv_std(const float* x, int n, int rows, float eps, float* restrict mean,
+                                float* restrict inv) {
+    float sum[NORM_LANES] = {0}, var[NORM_LANES] = {0};
     for (int j = 0; j < n; j++)
-        mean += x[j];
-    mean /= (float)n;
-    float var = 0.0f;
-    for (int j = 0; j < n; j++) {
-        float d = x[j] - mean;
-        var += d * d;
+        for (int r = 0; r < rows; r++)
+            sum[r] += x[(size_t)r * n + j];
+    for (int r = 0; r < rows; r++)
+        mean[r] = sum[r] / (float)n;
+    for (int j = 0; j < n; j++)
+        for (int r = 0; r < rows; r++) {
+            float d = x[(size_t)r * n + j] - mean[r];
+            var[r] += d * d;
+        }
+    for (int r = 0; r < rows; r++)
+        inv[r] = 1.0f / sqrtf(var[r] / (float)n + eps);
+}
+
+/**
+ * Mean and inverse standard deviation of row r, computed NORM_LANES rows at a time.
+ * @param x (const float*) - row 0
+ * @param n (int) - row length
+ * @param r (size_t) - row, visited in increasing order from lo
+ * @param lo (size_t)
+ * @param hi (size_t)
+ * @param eps (float)
+ * @param mean (float*) - NORM_LANES entries kept between calls
+ * @param inv (float*) - NORM_LANES entries kept between calls
+ * @return (int) lane holding row r
+ */
+static int norm_lane(const float* x, int n, size_t r, size_t lo, size_t hi, float eps, float* mean,
+                     float* inv) {
+    if (hi - lo < NORM_LANES) {
+        rows_inv_std(x + r * n, n, 1, eps, mean, inv);
+        return 0;
     }
-    var /= (float)n;
-    *mean_out = mean;
-    return 1.0f / sqrtf(var + eps);
+    size_t group = r - (r - lo) % NORM_LANES;
+    size_t first = group + NORM_LANES <= hi ? group : hi - NORM_LANES;
+    if (r == group)
+        rows_inv_std(x + first * n, n, NORM_LANES, eps, mean, inv);
+    return (int)(r - first);
 }
 
 /**
@@ -3062,9 +3093,12 @@ static inline float row_inv_std(const float* x, int n, float eps, float* mean_ou
  * @param node (struct IRNode*)
  * @param in (const float* const*) - one entry per input, NULL for an absent optional one
  * @param out_f (float*)
+ * @param lo (size_t) - first row, for the kinds composite_rows splits
+ * @param hi (size_t)
  * @return (void)
  */
-static void composite_f32(struct IRNode* node, const float* const* in, float* out_f) {
+static void composite_f32(struct IRNode* node, const float* const* in, float* out_f, size_t lo,
+                          size_t hi) {
     const Tensor* out = node->output;
     switch (node->type) {
     case UOP_GRU_CELL: {
@@ -3192,13 +3226,13 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
     case UOP_LAYERNORM: {
         const LayerNormUOpParams* p = (const LayerNormUOpParams*)node->params;
         const float *x = in[0], *gm = in[1], *bt = in[2];
-        int D       = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
-        size_t rows = node->inputs[0]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
+        int D = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
+        float means[NORM_LANES], invs[NORM_LANES];
+        for (size_t r = lo; r < hi; r++) {
             const float* xr = x + r * D;
             float* yr       = out_f + r * D;
-            float mean;
-            float inv = row_inv_std(xr, D, p->eps, &mean);
+            int lane        = norm_lane(x, D, r, lo, hi, p->eps, means, invs);
+            float mean = means[lane], inv = invs[lane];
             for (int j = 0; j < D; j++) {
                 float xh = (xr[j] - mean) * inv;
                 yr[j]    = gm ? xh * gm[j] + (bt ? bt[j] : 0.0f) : xh;
@@ -3219,12 +3253,13 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
             dgamma[j] = 0.0f;
             dbeta[j]  = 0.0f;
         }
+        float means[NORM_LANES], invs[NORM_LANES];
         for (size_t r = 0; r < rows; r++) {
             const float* xr = x + r * D;
             const float* gr = g + r * D;
             float* dxr      = dx + r * D;
-            float mean;
-            float inv = row_inv_std(xr, D, p->eps, &mean);
+            int lane        = norm_lane(x, D, r, 0, rows, p->eps, means, invs);
+            float mean = means[lane], inv = invs[lane];
             float s1 = 0.0f, s2 = 0.0f;
             for (int j = 0; j < D; j++) {
                 float xh    = (xr[j] - mean) * inv;
@@ -3247,9 +3282,8 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
     case UOP_RMSNORM: {
         const LayerNormUOpParams* p = (const LayerNormUOpParams*)node->params;
         const float *x = in[0], *w = in[1];
-        int D       = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
-        size_t rows = node->inputs[0]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
+        int D = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
+        for (size_t r = lo; r < hi; r++) {
             const float* xr = x + r * D;
             float* yr       = out_f + r * D;
             float ms        = 0.0f;
@@ -3299,8 +3333,7 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
     case UOP_SOFTMAX: {
         const float* x = in[0];
         int D          = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
-        size_t rows    = node->inputs[0]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
+        for (size_t r = lo; r < hi; r++) {
             const float* xr = x + r * D;
             float* yr       = out_f + r * D;
             float m         = xr[0];
@@ -3322,9 +3355,8 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
 
     case UOP_SOFTMAX_BWD: {
         const float *g = in[0], *y = in[1];
-        int D       = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
-        size_t rows = node->inputs[1]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
+        int D = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
+        for (size_t r = lo; r < hi; r++) {
             const float* gr = g + r * D;
             const float* yr = y + r * D;
             float* dxr      = out_f + r * D;
@@ -3340,8 +3372,7 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
     case UOP_LOG_SOFTMAX: {
         const float* x = in[0];
         int D          = node->inputs[0]->shape[node->inputs[0]->ndim - 1];
-        size_t rows    = node->inputs[0]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
+        for (size_t r = lo; r < hi; r++) {
             const float* xr = x + r * D;
             float* yr       = out_f + r * D;
             float m         = xr[0];
@@ -3360,9 +3391,8 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
 
     case UOP_LOG_SOFTMAX_BWD: {
         const float *g = in[0], *y = in[1];
-        int D       = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
-        size_t rows = node->inputs[1]->numel / (size_t)D;
-        for (size_t r = 0; r < rows; r++) {
+        int D = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
+        for (size_t r = lo; r < hi; r++) {
             const float* gr = g + r * D;
             const float* yr = y + r * D;
             float* dxr      = out_f + r * D;
@@ -3381,55 +3411,92 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
         int bias_at       = p->has_mask ? 4 : 3;
         const float* mask = p->has_mask ? in[3] : NULL;
         const float* bias = p->has_bias ? in[bias_at] : NULL;
-        int B             = node->inputs[0]->shape[0];
         int H             = node->inputs[0]->shape[1];
         int Sq            = node->inputs[0]->shape[2];
         int Dq            = node->inputs[0]->shape[3];
         int Sk            = node->inputs[1]->shape[2];
         int Dv            = node->inputs[2]->shape[3];
         float scale       = p->scale;
-        for (int b = 0; b < B; b++) {
-            for (int h = 0; h < H; h++) {
-                const float* qbh = q + (((size_t)b * H + h) * Sq) * Dq;
-                const float* kbh = k + (((size_t)b * H + h) * Sk) * Dq;
-                const float* vbh = v + (((size_t)b * H + h) * Sk) * Dv;
-                float* obh       = out_f + (((size_t)b * H + h) * Sq) * Dv;
-                for (int sq = 0; sq < Sq; sq++) {
-                    const float* qr = qbh + (size_t)sq * Dq;
-                    float* orow     = obh + (size_t)sq * Dv;
-                    float m = -1e30f, l = 0.0f;
-                    for (int d = 0; d < Dv; d++)
-                        orow[d] = 0.0f;
-                    for (int sk = 0; sk < Sk; sk++) {
-                        const float* kr = kbh + (size_t)sk * Dq;
-                        float dot       = 0.0f;
-                        for (int d = 0; d < Dq; d++)
-                            dot += qr[d] * kr[d];
-                        float s = dot * scale;
-                        if (bias)
-                            s += bias[sdpa_bcast_index(node->inputs[bias_at], b, h, sq, sk)];
-                        if (mask && mask[sdpa_bcast_index(node->inputs[3], b, h, sq, sk)] != 0.0f)
-                            s = -1e9f;
-                        float mnew      = (s > m) ? s : m;
-                        float resc      = expf(m - mnew);
-                        float pe        = expf(s - mnew);
-                        l               = l * resc + pe;
-                        const float* vr = vbh + (size_t)sk * Dv;
-                        for (int d = 0; d < Dv; d++)
-                            orow[d] = orow[d] * resc + pe * vr[d];
-                        m = mnew;
-                    }
-                    float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
-                    for (int d = 0; d < Dv; d++)
-                        orow[d] *= inv;
-                }
+        for (size_t r = lo; r < hi; r++) {
+            size_t bh        = r / Sq;
+            int b            = (int)(bh / H);
+            int h            = (int)(bh % H);
+            int sq           = (int)(r % Sq);
+            const float* kbh = k + (bh * Sk) * Dq;
+            const float* vbh = v + (bh * Sk) * Dv;
+            const float* qr  = q + r * Dq;
+            float* orow      = out_f + r * Dv;
+            float m = -1e30f, l = 0.0f;
+            for (int d = 0; d < Dv; d++)
+                orow[d] = 0.0f;
+            for (int sk = 0; sk < Sk; sk++) {
+                const float* kr = kbh + (size_t)sk * Dq;
+                float dot       = 0.0f;
+                for (int d = 0; d < Dq; d++)
+                    dot += qr[d] * kr[d];
+                float s = dot * scale;
+                if (bias)
+                    s += bias[sdpa_bcast_index(node->inputs[bias_at], b, h, sq, sk)];
+                if (mask && mask[sdpa_bcast_index(node->inputs[3], b, h, sq, sk)] != 0.0f)
+                    s = -1e9f;
+                float mnew      = (s > m) ? s : m;
+                float resc      = expf(m - mnew);
+                float pe        = expf(s - mnew);
+                l               = l * resc + pe;
+                const float* vr = vbh + (size_t)sk * Dv;
+                for (int d = 0; d < Dv; d++)
+                    orow[d] = orow[d] * resc + pe * vr[d];
+                m = mnew;
             }
+            float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+            for (int d = 0; d < Dv; d++)
+                orow[d] *= inv;
         }
         break;
     }
 
     default:
         break;
+    }
+}
+
+typedef struct {
+    struct IRNode* node;
+    const float* const* in;
+    float* out;
+} CompositeJob;
+
+/**
+ * Evaluate rows [start, end) of a composite node.
+ * @param data (void*) - CompositeJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void composite_task(void* data, size_t start, size_t end) {
+    const CompositeJob* j = data;
+    composite_f32(j->node, j->in, j->out, start, end);
+}
+
+/**
+ * Number of independent rows of a composite node, or 1 when it must run whole.
+ * @param node (const struct IRNode*)
+ * @return (size_t)
+ */
+static size_t composite_rows(const struct IRNode* node) {
+    const Tensor* x = node->inputs[0];
+    switch (node->type) {
+    case UOP_LAYERNORM:
+    case UOP_RMSNORM:
+    case UOP_SOFTMAX:
+    case UOP_SOFTMAX_BWD:
+    case UOP_LOG_SOFTMAX:
+    case UOP_LOG_SOFTMAX_BWD:
+        return x->numel / (size_t)x->shape[x->ndim - 1];
+    case UOP_SDPA:
+        return (size_t)x->shape[0] * x->shape[1] * x->shape[2];
+    default:
+        return 1;
     }
 }
 
@@ -3486,7 +3553,11 @@ static int exec_composite_f32(struct IRNode* node, Tensor* out) {
             ok = false;
     }
     if (ok) {
-        composite_f32(node, in, out_f);
+        size_t work = node->inputs[0]->numel;
+        if (node->type == UOP_SDPA)
+            work *= (size_t)node->inputs[1]->shape[2];
+        CompositeJob job = {node, in, out_f};
+        cpu_parallel(composite_task, &job, composite_rows(node), work);
         if (otmp)
             cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
     }
