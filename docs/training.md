@@ -36,12 +36,13 @@ Dataset* ds = cml_dataset_load("iris");
 dataset_normalize(ds, "minmax");
 Dataset *train, *test;
 dataset_split(ds, 0.8f, &train, &test);
+Tensor* labels = tensor_reshape(train->y, &train->num_samples, 1);
 
 cml_nn_module_set_training((Module*)model, true);
 for (int epoch = 0; epoch < 100; epoch++) {
     cml_optim_zero_grad(optimizer);
     Tensor* outputs = cml_nn_module_forward((Module*)model, train->X);
-    Tensor* loss = cml_nn_mse_loss(outputs, train->y);
+    Tensor* loss = cml_nn_cross_entropy_loss(outputs, labels);
     cml_backward(loss, NULL, false, false);
     cml_optim_step(optimizer);
 
