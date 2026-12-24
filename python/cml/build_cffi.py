@@ -458,6 +458,7 @@ ffi.cdef(
     float tensor_get_float(Tensor* t, size_t idx);
     void tensor_set_float(Tensor* t, size_t idx, float value);
     void* tensor_data_ptr(Tensor* t);
+    void threadpool_memcpy(void* dst, const void* src, size_t n);
     int tensor_ensure_executed(Tensor* t);
     bool tensor_is_scalar(Tensor* t);
     bool tensor_is_contiguous(Tensor* t);
@@ -1421,6 +1422,7 @@ ffi.set_source(
     #include "cml.h"
     #include "nn/distributions.h"
     #include "tensor/tensor.h"
+    #include "backend/threadpool.h"
     #include "tensor/tensor_compare.h"
     #include "tensor/complex.h"
     #include "ops/ir/autodiff.h"

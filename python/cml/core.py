@@ -1324,11 +1324,8 @@ class Tensor:
 
         numel = self.numel
         shape = self.shape
-        np_dtype = DTYPE_TO_NUMPY.get(self.dtype, np.float32)
-        dtype_size = np.dtype(np_dtype).itemsize
-
-        buffer = ffi.buffer(data_ptr, numel * dtype_size)
-        arr = np.frombuffer(buffer, dtype=np_dtype).copy()
+        arr = np.empty(numel, dtype=DTYPE_TO_NUMPY.get(self.dtype, np.float32))
+        lib.threadpool_memcpy(ffi.from_buffer(arr), data_ptr, arr.nbytes)
 
         if shape:
             arr = arr.reshape(shape)
