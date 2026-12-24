@@ -1,6 +1,21 @@
 import { useEffect, useRef } from 'react'
 import * as THREE from 'three'
 
+const HEATMAP_GLSL = `
+        vec3 heatmap(float t) {
+          vec3 a = vec3(0.02, 0.01, 0.01);
+          vec3 b = vec3(0.45, 0.04, 0.02);
+          vec3 c = vec3(0.85, 0.22, 0.02);
+          vec3 d = vec3(0.96, 0.55, 0.05);
+          vec3 e = vec3(1.00, 0.90, 0.50);
+
+          if (t < 0.15) return mix(a, b, t / 0.15);
+          if (t < 0.35) return mix(b, c, (t - 0.15) / 0.20);
+          if (t < 0.60) return mix(c, d, (t - 0.35) / 0.25);
+          return mix(d, e, clamp((t - 0.60) / 0.40, 0.0, 1.0));
+        }
+`
+
 export function useLossLandscape() {
   const canvasRef = useRef(null)
 
@@ -88,18 +103,7 @@ export function useLossLandscape() {
         uniform float uTime;
         uniform vec3 uBallPos;
 
-        vec3 heatmap(float t) {
-          vec3 a = vec3(0.02, 0.01, 0.01);
-          vec3 b = vec3(0.45, 0.04, 0.02);
-          vec3 c = vec3(0.85, 0.22, 0.02);
-          vec3 d = vec3(0.96, 0.55, 0.05);
-          vec3 e = vec3(1.00, 0.90, 0.50);
-
-          if (t < 0.15) return mix(a, b, t / 0.15);
-          if (t < 0.35) return mix(b, c, (t - 0.15) / 0.20);
-          if (t < 0.60) return mix(c, d, (t - 0.35) / 0.25);
-          return mix(d, e, clamp((t - 0.60) / 0.40, 0.0, 1.0));
-        }
+        ${HEATMAP_GLSL}
 
         void main() {
           vec3 n = normalize(vNormal);
@@ -115,11 +119,9 @@ export function useLossLandscape() {
           vec3 halfDir = normalize(lightDir1 + viewDir);
           float spec = pow(max(dot(n, halfDir), 0.0), 40.0) * 0.5 * vHeight;
 
-          // Subtle ball shadow on surface
           float ballDxz = length(vPos.xz - uBallPos.xz);
           float shadow = smoothstep(1.5, 0.3, ballDxz) * 0.15;
 
-          // Grid lines
           float gridScale = 0.8;
           vec2 gridUV = vPos.xz * gridScale;
           vec2 gridAbs = abs(fract(gridUV - 0.5) - 0.5);
@@ -128,7 +130,6 @@ export function useLossLandscape() {
           gridLine *= gridFade * 0.15;
           vec3 gridColor = vec3(0.96, 0.62, 0.08);
 
-          // Edge fade
           float edgeDist = max(abs(vPos.x), abs(vPos.z));
           float edgeFade = 1.0 - smoothstep(9.0, 12.0, edgeDist);
 
@@ -239,34 +240,19 @@ export function useLossLandscape() {
         uniform float uTime;
         uniform vec3 uCamPos;
 
-        // Same heatmap as surface - ball reflects landscape
-        vec3 heatmap(float t) {
-          vec3 a = vec3(0.02, 0.01, 0.01);
-          vec3 b = vec3(0.45, 0.04, 0.02);
-          vec3 c = vec3(0.85, 0.22, 0.02);
-          vec3 d = vec3(0.96, 0.55, 0.05);
-          vec3 e = vec3(1.00, 0.90, 0.50);
-          if (t < 0.15) return mix(a, b, t / 0.15);
-          if (t < 0.35) return mix(b, c, (t - 0.15) / 0.20);
-          if (t < 0.60) return mix(c, d, (t - 0.35) / 0.25);
-          return mix(d, e, clamp((t - 0.60) / 0.40, 0.0, 1.0));
-        }
+        ${HEATMAP_GLSL}
 
         void main() {
           vec3 viewDir = normalize(uCamPos - vWorldPos);
           vec3 n = normalize(vNorm);
 
-          // Fake environment reflection - map reflect direction to heatmap
           float envT = clamp(vReflect.y * 0.5 + 0.5, 0.0, 1.0);
           vec3 envColor = heatmap(envT) * 0.6;
 
-          // Chrome base - dark silver tinted by environment
           vec3 chrome = vec3(0.6, 0.6, 0.65);
 
-          // Fresnel - edges reflect more (like real metal)
           float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 4.0);
 
-          // Strong dual specular highlights
           vec3 light1 = normalize(vec3(0.5, 1.0, 0.3));
           vec3 light2 = normalize(vec3(-0.3, 0.8, -0.5));
           float spec1 = pow(max(dot(reflect(-light1, n), viewDir), 0.0), 60.0);
@@ -274,11 +260,9 @@ export function useLossLandscape() {
           vec3 specular = vec3(1.0, 0.95, 0.85) * spec1 * 1.2
                         + vec3(0.8, 0.85, 1.0) * spec2 * 0.4;
 
-          // Compose - metal = chrome tinted by environment + fresnel + specular
           vec3 color = mix(chrome * 0.3, envColor + chrome * 0.2, fresnel * 0.7 + 0.3)
                      + specular;
 
-          // Slight ambient so it's never invisible
           color += vec3(0.08, 0.08, 0.1);
 
           gl_FragColor = vec4(color, 1.0);

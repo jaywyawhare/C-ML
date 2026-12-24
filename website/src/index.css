@@ -71,15 +71,6 @@ body {
 
 ::selection { background: var(--accent-soft); color: var(--text); }
 
-.eyebrow {
-  font-family: var(--font-mono);
-  font-size: var(--fs-eyebrow);
-  font-weight: 500;
-  letter-spacing: var(--tracking-eyebrow);
-  text-transform: uppercase;
-  color: var(--accent);
-}
-
 :where(a, button, input, select, textarea, [tabindex]):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
@@ -698,18 +689,12 @@ section {
   gap: 6px;
 }
 
-.arch-row-3 { grid-template-columns: repeat(3, 1fr); }
 .arch-row-4 { grid-template-columns: repeat(4, 1fr); }
 .arch-row-5 { grid-template-columns: repeat(5, 1fr); }
-.arch-row-6 { grid-template-columns: repeat(6, 1fr); }
-.arch-row-7 { grid-template-columns: repeat(7, 1fr); }
 
 @media (max-width: 640px) {
-  .arch-row-3 { grid-template-columns: 1fr; }
   .arch-row-4 { grid-template-columns: repeat(2, 1fr); }
   .arch-row-5 { grid-template-columns: repeat(3, 1fr); }
-  .arch-row-6 { grid-template-columns: repeat(3, 1fr); }
-  .arch-row-7 { grid-template-columns: repeat(3, 1fr); }
   .arch-diagram { max-width: 100%; }
 }
 

@@ -1,8 +1,4 @@
-import { useEffect, useRef } from 'react'
-import gsap from 'gsap'
-import { ScrollTrigger } from 'gsap/ScrollTrigger'
-
-gsap.registerPlugin(ScrollTrigger)
+import { slideUp, useReveal } from '../hooks/useReveal'
 
 const features = [
   {
@@ -68,27 +64,10 @@ const features = [
 ]
 
 export default function Features() {
-  const ref = useRef(null)
-
-  useEffect(() => {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-    const el = ref.current
-    if (!el) return
-
-    const ctx = gsap.context(() => {
-      gsap.fromTo('.section-header-feat',
-        { y: 24, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.6, ease: 'power2.out',
-          scrollTrigger: { trigger: el, start: 'top 85%' } }
-      )
-      gsap.fromTo(el.querySelectorAll('.feat'),
-        { y: 30, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.5, stagger: 0.04, ease: 'power2.out',
-          scrollTrigger: { trigger: el, start: 'top 75%' } }
-      )
-    })
-    return () => ctx.revert()
-  }, [])
+  const ref = useReveal(el => {
+    slideUp('.section-header-feat', 24, el, 'top 85%', { duration: 0.6 })
+    slideUp(el.querySelectorAll('.feat'), 30, el, 'top 75%', { duration: 0.5, stagger: 0.04 })
+  })
 
   return (
     <section id="features" ref={ref}>

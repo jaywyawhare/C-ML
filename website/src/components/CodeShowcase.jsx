@@ -1,9 +1,6 @@
-import { useState, useCallback, useEffect, useRef } from 'react'
+import { useState, useCallback } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import gsap from 'gsap'
-import { ScrollTrigger } from 'gsap/ScrollTrigger'
-
-gsap.registerPlugin(ScrollTrigger)
+import { slideUp, useReveal } from '../hooks/useReveal'
 
 const tabs = [
   { id: 'quick', label: 'Quick Start' },
@@ -29,7 +26,7 @@ int main(void) {
     model = cml_nn_sequential_add(model, (Module*)cml_nn_linear(16, 3, dt, dev, true));
 
     // Forward pass
-    Tensor* input = tensor_randn((int[]){1, 4}, 2, dt, dev);
+    Tensor* input = tensor_randn((int[]){1, 4}, 2, NULL);
     Tensor* output = cml_nn_module_forward((Module*)model, input);
 
     cml_cleanup();
@@ -49,7 +46,7 @@ int main(void) {
         {'    '}model = <span className="fn">cml_nn_sequential_add</span>(model, (<span className="type">Module</span>*)<span className="fn">cml_nn_linear</span>(<span className="num">16</span>, <span className="num">3</span>, dt, dev, <span className="kw">true</span>));{'\n\n'}
         {'    '}<span className="cm">// Forward pass</span>{'\n'}
         {'    '}<span className="type">Tensor</span>* input = <span className="fn">tensor_randn</span>((<span className="type">int</span>[]){'{'}
-        <span className="num">1</span>, <span className="num">4</span>{'}'}, <span className="num">2</span>, dt, dev);{'\n'}
+        <span className="num">1</span>, <span className="num">4</span>{'}'}, <span className="num">2</span>, <span className="kw">NULL</span>);{'\n'}
         {'    '}<span className="type">Tensor</span>* output = <span className="fn">cml_nn_module_forward</span>((<span className="type">Module</span>*)model, input);{'\n\n'}
         {'    '}<span className="fn">cml_cleanup</span>();{'\n'}
         {'    '}<span className="kw">return</span> <span className="num">0</span>;{'\n'}
@@ -112,7 +109,10 @@ Dataset* ds = cml_dataset_load("iris");
 dataset_normalize(ds, "minmax");
 Dataset *train, *test;
 dataset_split(ds, 0.8f, &train, &test);
+Tensor* labels = tensor_reshape(train->y, &train->num_samples, 1);  // 1-D class indices
 
+DeviceType dev = cml_get_default_device();
+DType dt = cml_get_default_dtype();
 Sequential* model = cml_nn_sequential();
 model = cml_nn_sequential_add(model, (Module*)cml_nn_linear(4, 16, dt, dev, true));
 model = cml_nn_sequential_add(model, (Module*)cml_nn_relu(false));
@@ -123,7 +123,7 @@ Optimizer* opt = cml_optim_adam_for_model((Module*)model, 0.01f, 0.0f, 0.9f, 0.9
 for (int epoch = 0; epoch < 100; epoch++) {
     cml_optim_zero_grad(opt);
     Tensor* out = cml_nn_module_forward((Module*)model, train->X);
-    Tensor* loss = cml_nn_mse_loss(out, train->y);
+    Tensor* loss = cml_nn_cross_entropy_loss(out, labels);
     cml_backward(loss, NULL, false, false);
     cml_optim_step(opt);
 }`,
@@ -134,7 +134,10 @@ for (int epoch = 0; epoch < 100; epoch++) {
         <span className="type">Dataset</span>* ds = <span className="fn">cml_dataset_load</span>(<span className="str">"iris"</span>);{'\n'}
         <span className="fn">dataset_normalize</span>(ds, <span className="str">"minmax"</span>);{'\n'}
         <span className="type">Dataset</span> *train, *test;{'\n'}
-        <span className="fn">dataset_split</span>(ds, <span className="num">0.8f</span>, &train, &test);{'\n\n'}
+        <span className="fn">dataset_split</span>(ds, <span className="num">0.8f</span>, &train, &test);{'\n'}
+        <span className="type">Tensor</span>* labels = <span className="fn">tensor_reshape</span>(train{'->'}y, &train{'->'}num_samples, <span className="num">1</span>);{'  '}<span className="cm">// 1-D class indices</span>{'\n\n'}
+        <span className="type">DeviceType</span> dev = <span className="fn">cml_get_default_device</span>();{'\n'}
+        <span className="type">DType</span> dt = <span className="fn">cml_get_default_dtype</span>();{'\n'}
         <span className="type">Sequential</span>* model = <span className="fn">cml_nn_sequential</span>();{'\n'}
         model = <span className="fn">cml_nn_sequential_add</span>(model, (<span className="type">Module</span>*)<span className="fn">cml_nn_linear</span>(<span className="num">4</span>, <span className="num">16</span>, dt, dev, <span className="kw">true</span>));{'\n'}
         model = <span className="fn">cml_nn_sequential_add</span>(model, (<span className="type">Module</span>*)<span className="fn">cml_nn_relu</span>(<span className="kw">false</span>));{'\n'}
@@ -144,7 +147,7 @@ for (int epoch = 0; epoch < 100; epoch++) {
         <span className="kw">for</span> (<span className="type">int</span> epoch = <span className="num">0</span>; epoch {'<'} <span className="num">100</span>; epoch++) {'{\n'}
         {'    '}<span className="fn">cml_optim_zero_grad</span>(opt);{'\n'}
         {'    '}<span className="type">Tensor</span>* out = <span className="fn">cml_nn_module_forward</span>((<span className="type">Module</span>*)model, train{'->'}X);{'\n'}
-        {'    '}<span className="type">Tensor</span>* loss = <span className="fn">cml_nn_mse_loss</span>(out, train{'->'}y);{'\n'}
+        {'    '}<span className="type">Tensor</span>* loss = <span className="fn">cml_nn_cross_entropy_loss</span>(out, labels);{'\n'}
         {'    '}<span className="fn">cml_backward</span>(loss, <span className="kw">NULL</span>, <span className="kw">false</span>, <span className="kw">false</span>);{'\n'}
         {'    '}<span className="fn">cml_optim_step</span>(opt);{'\n'}
         {'}'}
@@ -190,38 +193,46 @@ dataset_split(iris, 0.8f, &train, &test);
   gpu: {
     plain: `#include "cml.h"
 
-// Automatic GPU dispatch: CUDA -> ROCm -> Vulkan -> Metal -> WebGPU -> OpenCL -> CPU
-DeviceType dev = cml_get_default_device();  // Auto-detects best backend
+// Automatic GPU dispatch: CUDA -> ROCm -> OpenCL -> Metal -> Vulkan -> WebGPU -> CPU
+DeviceType dev = device_get_best_available();  // Auto-detects best backend
 
 // Create tensors on GPU
-Tensor* a = tensor_randn((int[]){1024, 1024}, 2, DTYPE_FLOAT32, dev);
-Tensor* b = tensor_randn((int[]){1024, 1024}, 2, DTYPE_FLOAT32, dev);
+TensorConfig cfg = {.device = dev, .has_device = true};
+Tensor* a = tensor_randn((int[]){1024, 1024}, 2, &cfg);
+Tensor* b = tensor_randn((int[]){1024, 1024}, 2, &cfg);
 
 // Operations automatically dispatched to GPU
 Tensor* c = tensor_matmul(a, b);
+tensor_ensure_executed(c);
 
 // IR graph optimization with kernel fusion
-IRGraph* graph = ir_graph_create();
-ir_graph_add_op(graph, IR_MATMUL, a, b);
-ir_graph_optimize(graph);  // Fuses ops, eliminates redundancy
-ir_graph_execute(graph);`,
+CMLGraph_t graph = cml_ir_new(IR_TARGET_C);
+cml_ir_enable_auto_capture(graph);
+Tensor* d = tensor_relu(tensor_add(c, a));
+cml_ir_disable_auto_capture();
+cml_ir_optimize(graph);  // Fuses ops, eliminates redundancy
+cml_ir_execute(graph);`,
     jsx: (
       <>
         <span className="pp">#include</span> <span className="str">"cml.h"</span>{'\n\n'}
-        <span className="cm">{'// Automatic GPU dispatch: CUDA -> ROCm -> Vulkan -> Metal -> WebGPU -> OpenCL -> CPU'}</span>{'\n'}
-        <span className="type">DeviceType</span> dev = <span className="fn">cml_get_default_device</span>();{'  '}<span className="cm">{'// Auto-detects best backend'}</span>{'\n\n'}
+        <span className="cm">{'// Automatic GPU dispatch: CUDA -> ROCm -> OpenCL -> Metal -> Vulkan -> WebGPU -> CPU'}</span>{'\n'}
+        <span className="type">DeviceType</span> dev = <span className="fn">device_get_best_available</span>();{'  '}<span className="cm">{'// Auto-detects best backend'}</span>{'\n\n'}
         <span className="cm">// Create tensors on GPU</span>{'\n'}
+        <span className="type">TensorConfig</span> cfg = {'{'}.device = dev, .has_device = <span className="kw">true</span>{'}'};{'\n'}
         <span className="type">Tensor</span>* a = <span className="fn">tensor_randn</span>((<span className="type">int</span>[]){'{'}
-        <span className="num">1024</span>, <span className="num">1024</span>{'}'}, <span className="num">2</span>, DTYPE_FLOAT32, dev);{'\n'}
+        <span className="num">1024</span>, <span className="num">1024</span>{'}'}, <span className="num">2</span>, &cfg);{'\n'}
         <span className="type">Tensor</span>* b = <span className="fn">tensor_randn</span>((<span className="type">int</span>[]){'{'}
-        <span className="num">1024</span>, <span className="num">1024</span>{'}'}, <span className="num">2</span>, DTYPE_FLOAT32, dev);{'\n\n'}
+        <span className="num">1024</span>, <span className="num">1024</span>{'}'}, <span className="num">2</span>, &cfg);{'\n\n'}
         <span className="cm">// Operations automatically dispatched to GPU</span>{'\n'}
-        <span className="type">Tensor</span>* c = <span className="fn">tensor_matmul</span>(a, b);{'\n\n'}
+        <span className="type">Tensor</span>* c = <span className="fn">tensor_matmul</span>(a, b);{'\n'}
+        <span className="fn">tensor_ensure_executed</span>(c);{'\n\n'}
         <span className="cm">// IR graph optimization with kernel fusion</span>{'\n'}
-        <span className="type">IRGraph</span>* graph = <span className="fn">ir_graph_create</span>();{'\n'}
-        <span className="fn">ir_graph_add_op</span>(graph, IR_MATMUL, a, b);{'\n'}
-        <span className="fn">ir_graph_optimize</span>(graph);{'  '}<span className="cm">// Fuses ops, eliminates redundancy</span>{'\n'}
-        <span className="fn">ir_graph_execute</span>(graph);
+        <span className="type">CMLGraph_t</span> graph = <span className="fn">cml_ir_new</span>(IR_TARGET_C);{'\n'}
+        <span className="fn">cml_ir_enable_auto_capture</span>(graph);{'\n'}
+        <span className="type">Tensor</span>* d = <span className="fn">tensor_relu</span>(<span className="fn">tensor_add</span>(c, a));{'\n'}
+        <span className="fn">cml_ir_disable_auto_capture</span>();{'\n'}
+        <span className="fn">cml_ir_optimize</span>(graph);{'  '}<span className="cm">// Fuses ops, eliminates redundancy</span>{'\n'}
+        <span className="fn">cml_ir_execute</span>(graph);
       </>
     ),
   },
@@ -230,25 +241,13 @@ ir_graph_execute(graph);`,
 export default function CodeShowcase() {
   const [tab, setTab] = useState('quick')
   const [copyLabel, setCopyLabel] = useState('copy')
-  const ref = useRef(null)
+  const ref = useReveal(el => slideUp(el, 30, el, 'top 80%', { duration: 0.6 }))
 
   const onCopy = useCallback(() => {
     navigator.clipboard.writeText(code[tab].plain)
     setCopyLabel('copied')
     setTimeout(() => setCopyLabel('copy'), 1200)
   }, [tab])
-
-  useEffect(() => {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-    const ctx = gsap.context(() => {
-      gsap.fromTo(ref.current,
-        { y: 30, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.6, ease: 'power2.out',
-          scrollTrigger: { trigger: ref.current, start: 'top 80%' } }
-      )
-    })
-    return () => ctx.revert()
-  }, [])
 
   return (
     <section id="code" ref={ref} style={{ opacity: 0 }}>

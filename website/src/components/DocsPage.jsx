@@ -94,6 +94,14 @@ function stripFrontmatter(text) {
   return text
 }
 
+const stripMarkup = text => text.replace(/[`*_~]/g, '')
+
+const slugify = text => stripMarkup(text).toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-')
+
+const headingWithId = Tag => ({ children, ...props }) => (
+  <Tag id={slugify(String(children))} {...props}>{children}</Tag>
+)
+
 function extractHeadings(md) {
   const headings = []
   const lines = md.split('\n')
@@ -102,8 +110,8 @@ function extractHeadings(md) {
     if (m) {
       headings.push({
         level: m[1].length,
-        text: m[2].replace(/[`*_~]/g, ''),
-        id: m[2].replace(/[`*_~]/g, '').toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-'),
+        text: stripMarkup(m[2]),
+        id: slugify(m[2]),
       })
     }
   }
@@ -345,24 +353,15 @@ export default function DocsPage() {
                   }
                   return <CodeBlock className={className}>{children}</CodeBlock>
                 },
-                h2({ children, ...props }) {
-                  const text = String(children).replace(/[`*_~]/g, '')
-                  const id = text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-')
-                  return <h2 id={id} {...props}>{children}</h2>
-                },
-                h3({ children, ...props }) {
-                  const text = String(children).replace(/[`*_~]/g, '')
-                  const id = text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-')
-                  return <h3 id={id} {...props}>{children}</h3>
-                },
+                h2: headingWithId('h2'),
+                h3: headingWithId('h3'),
                 a({ href, children, ...props }) {
                   if (!href) return <a {...props}>{children}</a>
                   if (href.endsWith('.md')) {
-                    const docSlug = href.replace(/^(\.\.\/)*/, '').replace(/\.md$/, '')
-                    if (allItems.some(i => i.slug === docSlug || i.file === href.replace(/^(\.\.\/)*/, ''))) {
-                      const found = allItems.find(i => i.slug === docSlug || i.file === href.replace(/^(\.\.\/)*/, ''))
-                      if (found) return <Link to={`/docs/${found.slug}`} {...props}>{children}</Link>
-                    }
+                    const file = href.replace(/^(\.\.\/)*/, '')
+                    const docSlug = file.replace(/\.md$/, '')
+                    const found = allItems.find(i => i.slug === docSlug || i.file === file)
+                    if (found) return <Link to={`/docs/${found.slug}`} {...props}>{children}</Link>
                   }
                   if (href.startsWith('/docs/')) {
                     const docSlug = href.replace(/^\/docs\//, '')

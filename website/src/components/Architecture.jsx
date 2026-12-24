@@ -1,8 +1,4 @@
-import { useEffect, useRef } from 'react'
-import gsap from 'gsap'
-import { ScrollTrigger } from 'gsap/ScrollTrigger'
-
-gsap.registerPlugin(ScrollTrigger)
+import { slideUp, useReveal } from '../hooks/useReveal'
 
 const layers = [
   {
@@ -135,24 +131,11 @@ function Connector({ style }) {
 }
 
 export default function Architecture() {
-  const ref = useRef(null)
-
-  useEffect(() => {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-    const ctx = gsap.context(() => {
-      gsap.fromTo('.arch-header',
-        { y: 24, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.6, ease: 'power2.out',
-          scrollTrigger: { trigger: ref.current, start: 'top 85%' } }
-      )
-      gsap.fromTo(ref.current.querySelectorAll('.arch-card, .arch-row, .arch-connector'),
-        { y: 24, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.45, stagger: 0.06, ease: 'power2.out',
-          scrollTrigger: { trigger: ref.current, start: 'top 75%' } }
-      )
-    })
-    return () => ctx.revert()
-  }, [])
+  const ref = useReveal(el => {
+    slideUp('.arch-header', 24, el, 'top 85%', { duration: 0.6 })
+    slideUp(el.querySelectorAll('.arch-card, .arch-row, .arch-connector'), 24, el, 'top 75%',
+      { duration: 0.45, stagger: 0.06 })
+  })
 
   return (
     <section id="architecture" ref={ref}>
