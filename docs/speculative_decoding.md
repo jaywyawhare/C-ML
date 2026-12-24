@@ -36,11 +36,11 @@ Draft model            Target model           Accept/Reject
   sequentially           in one forward pass       accept until mismatch
 ```
 
-**Phase 1 - Draft:** Autoregressively generate K tokens using the draft model. Each step feeds the growing sequence back to get the next draft token.
+**Phase 1, draft:** Autoregressively generate K tokens using the draft model. Each step feeds the growing sequence back to get the next draft token.
 
-**Phase 2 - Verify:** Concatenate the prefix with all K draft tokens and run a single forward pass of the target model to produce logits for every position.
+**Phase 2, verify:** Concatenate the prefix with all K draft tokens and run a single forward pass of the target model to produce logits for every position.
 
-**Phase 3 - Accept/Reject:**
+**Phase 3, accept or reject:**
 
 - Compare each draft token against the target model's argmax prediction at the corresponding position
 - Accept tokens sequentially until the first mismatch
@@ -155,10 +155,10 @@ cml_speculative_free(dec);
 
 Each `CMLSpeculativeResult` includes detailed timing:
 
-- **`draft_time_ms`** - Time spent in draft model forward passes
-- **`verify_time_ms`** - Time spent in target model verification
-- **`total_time_ms`** - Wall-clock time for the full step
-- **`acceptance_rate`** - Fraction of draft tokens accepted (0.0-1.0)
+- **`draft_time_ms`**: Time spent in draft model forward passes
+- **`verify_time_ms`**: Time spent in target model verification
+- **`total_time_ms`**: Wall-clock time for the full step
+- **`acceptance_rate`**: Fraction of draft tokens accepted (0.0-1.0)
 
 The decoder also tracks lifetime statistics via `cml_speculative_acceptance_rate()`, which returns the cumulative acceptance rate across all decode steps. A higher acceptance rate means the draft model closely matches the target, yielding greater speedups.
 

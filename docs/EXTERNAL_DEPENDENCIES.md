@@ -2,7 +2,7 @@
 
 ## Required
 
-**C11 Compiler** - GCC 4.9+, Clang 3.5+, or MSVC 2015+.
+**C11 compiler:** GCC, Clang or MinGW.
 
 **CMake 3.16+**
 
@@ -12,9 +12,9 @@ sudo pacman -S cmake                # Arch
 brew install cmake                  # macOS
 ```
 
-**libm** - standard math library, included with all C compilers.
+**libm:** comes with the compiler.
 
-**libdl** - runtime loading of optional libraries. Included on Linux/macOS.
+**libdl:** runtime loading of optional libraries. Included on Linux/macOS.
 
 
 ## Optional (Recommended)
@@ -32,24 +32,6 @@ sudo dnf install openblas-devel        # Fedora
 macOS uses the built-in Accelerate framework by default.
 
 Override: `BLAS_LIB=/path/to/libblas.so`
-
-### SLEEF
-
-Vectorized SIMD math (exp, log, sin, cos, etc.). Dynamically loaded at runtime if available.
-
-```bash
-sudo apt-get install libsleef-dev      # Ubuntu/Debian
-sudo dnf install sleef-devel           # Fedora
-```
-
-Arch Linux - not in the official repos. Build from source:
-
-```bash
-git clone https://github.com/shibatch/sleef.git
-cd sleef && mkdir build && cd build
-cmake .. -DCMAKE_INSTALL_PREFIX=/usr/local
-make -j$(nproc) && sudo make install
-```
 
 ### LLVM (JIT backend)
 
@@ -92,12 +74,11 @@ See https://vulkan.lunarg.com/sdk/home
 
 | Dependency   | Required | Used For        | Install               |
 | ------------ | -------- | --------------- | --------------------- |
-| C11 compiler | Yes      | Compilation     | GCC/Clang/MSVC        |
+| C11 compiler | Yes      | Compilation     | GCC/Clang/MinGW       |
 | CMake 3.16+  | Yes      | Build system    | Package manager       |
 | libm         | Yes      | Math functions  | Included              |
 | libdl        | Yes      | Dynamic loading | Included              |
 | OpenBLAS/MKL | No       | Fast matrix ops | Package manager       |
-| SLEEF        | No       | SIMD math       | Source build on Arch  |
 | LLVM 18+     | No       | JIT compilation | Package manager       |
 | curl/wget    | No       | Dataset download| Usually pre-installed |
 | CUDA         | No       | NVIDIA GPU      | CUDA Toolkit          |
@@ -110,7 +91,6 @@ See https://vulkan.lunarg.com/sdk/home
 gcc --version
 cmake --version
 ldconfig -p | grep -i openblas
-ldconfig -p | grep sleef
 llvm-config --version
 which curl wget
 ```

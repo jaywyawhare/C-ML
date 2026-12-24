@@ -245,7 +245,7 @@ module_save_safetensors(model, "exported.safetensors");
 
 ### Notes
 
-- SafeTensors is designed for safe, fast loading - no arbitrary code execution (unlike pickle-based formats).
+- SafeTensors is designed for safe, fast loading, with no arbitrary code execution (unlike pickle-based formats).
 - The API mirrors the GGUF API for consistency.
 - Compatible with the Hugging Face `safetensors` Python library.
 
@@ -393,7 +393,7 @@ Tensor* nf4 = cml_quantize_nf4(float_tensor, 64, &scales, &num_scales);
 
 size_t original_numel = 4096;
 Tensor* restored_nf4 = cml_dequantize_nf4(nf4, scales, num_scales, 64, original_numel);
-free(scales);
+cml_free(scales);
 ```
 
 ### Notes
@@ -429,7 +429,7 @@ Quantize the weight matrix once with `cml_quantize_int8_row` (giving `Wq` and `W
 
 **Header:** `include/core/model_architecture.h`
 
-Extract and export a model's architecture as structured JSON for visualization and documentation purposes. This is not a weight serialization format - it captures layer types, shapes, parameter counts, and connectivity.
+Extract and export a model's architecture as structured JSON for visualization and documentation purposes. This is not a weight serialization format. It captures layer types, shapes, parameter counts, and connectivity.
 
 ### Key API
 
@@ -459,7 +459,7 @@ model_architecture_free(arch);
 - The `LayerInfo` struct captures type, dimensions, kernel size, stride, padding, bias presence, and parameter count for each layer.
 - Each layer can carry a `details` string with additional JSON-encoded information.
 - Handles Sequential, Linear, Conv2d, and other standard module types.
-- This is for introspection and visualization only - it does not save or load weights.
+- This is for introspection and visualization only. It does not save or load weights.
 
 
 ## Format Comparison

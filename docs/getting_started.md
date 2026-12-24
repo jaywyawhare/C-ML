@@ -1,18 +1,15 @@
 # Getting Started with C-ML
 
-A practical guide to building, linking, and writing your first programs with C-ML.
+How to build C-ML, link against it and train a first model.
 
 ## Prerequisites
 
-- **C11 compatible compiler**: GCC 4.9+, Clang 3.5+, or MSVC 2015+
-- **CMake 3.16+** (or GNU Make)
-- **Math library** (libm, included on most systems)
-- **Optional**: OpenBLAS or Intel MKL for BLAS-accelerated matrix operations
-- **Optional**: SLEEF for vectorized transcendental math (exp, log, tanh)
+- A C11 compiler (GCC, Clang or MinGW)
+- CMake 3.16+
+- Optional: OpenBLAS or MKL for faster matmul
+- Optional: LLVM for the JIT
 
 ## Building
-
-### CMake (recommended)
 
 ```bash
 git clone https://github.com/jaywyawhare/C-ML.git
@@ -22,16 +19,8 @@ cmake -DBUILD_EXAMPLES=ON -DBUILD_TESTS=ON ..
 make -j$(nproc)
 ```
 
-This produces `build/lib/libcml_static.a`, all example binaries in `build/bin/`, and test binaries in the build tree.
-
-### Makefile
-
-```bash
-make          # Standard build
-make release  # Optimized (-O3, LTO)
-make debug    # Debug build with sanitizers
-make test     # Build + run all tests
-```
+The library is in `build/lib/` (`libcml.a` and `libcml.so`). Examples and tests are in
+`build/bin/`. Run the tests with `ctest` from `build/`.
 
 ## Your First Program
 
@@ -56,7 +45,7 @@ int main(void) {
     Tensor* input = cml_tensor(input_data, shape, 2, NULL);
     Tensor* output = cml_nn_sequential_forward(model, input);
 
-    // Lazy execution - force evaluation before reading data
+    // Ops are lazy, this runs the graph
     tensor_ensure_executed(output);
     printf("Output: [%.4f, %.4f]\n",
            tensor_get_float(output, 0),
@@ -70,13 +59,13 @@ int main(void) {
 Compile and run:
 
 ```bash
-gcc -std=c11 -O2 hello.c -I./include -L./build/lib -lcml_static -lm -ldl -o hello
-./hello
+gcc -std=c11 -O2 hello.c -I./include -L./build/lib -lcml -lm -o hello
+LD_LIBRARY_PATH=./build/lib ./hello
 ```
 
 ## Training a Model
 
-This example trains a 3-class MLP classifier on the built-in Iris dataset:
+This example trains a 3-class MLP classifier on the Iris dataset, which is downloaded on first use:
 
 ```c
 #include "cml.h"
@@ -93,7 +82,7 @@ int main(void) {
 
     int nc = ds->num_classes;  // 3
 
-    // Build one-hot targets (BCE training avoids cross-entropy gather issues)
+    // One-hot targets for the BCE loss
     int n_train = train->num_samples;
     float* train_y = (float*)tensor_data_ptr(train->y);
     float* onehot = calloc(n_train * nc, sizeof(float));
@@ -153,32 +142,25 @@ int main(void) {
 
 ## Running Examples
 
-After building with `-DBUILD_EXAMPLES=ON`, all example binaries are in `build/bin/`:
-
 ```bash
-./build/bin/tensor_ops      # Basic tensor operations
-./build/bin/mlp_classifier  # Iris classification
-./build/bin/hello_cml            # Smoke test
+./build/bin/tensor_ops
+./build/bin/mlp_classifier
 ```
 
-See the [Examples](examples.md) page for the full list of 15+ examples covering linear regression, autoencoders, CNNs, RNNs, LSTMs, transformers, GANs, and more.
+[Examples](examples.md) lists them all.
 
 ## Python Bindings
 
-C-ML includes Python bindings via CFFI. After building the C library:
-
 ```bash
-cd python
-pip install cffi
-python cml/build_cffi.py
-python -c "import cml; cml.init(); print('OK'); cml.cleanup()"
+pip install ./python
+python3 -c "import cml; cml.init(); print('ok'); cml.cleanup()"
 ```
 
-See [Python Bindings](python_installation.md) for full setup instructions and usage examples.
+See [Python Bindings](python_installation.md) for details.
 
 ## Next Steps
 
-- [API Reference](api_reference.md) - complete function and type documentation
-- [Neural Network Layers](nn_layers.md) - available layers (Linear, Conv, RNN, Transformer, etc.)
-- [Training Guide](training.md) - optimizers, loss functions, learning rate schedulers
-- [Datasets](datasets.md) - built-in datasets and data loading utilities
+- [API Reference](api_reference.md)
+- [Neural Network Layers](nn_layers.md)
+- [Training](training.md)
+- [Datasets](datasets.md)

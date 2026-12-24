@@ -18,7 +18,7 @@ This document covers C-ML's advanced neural network modules for LLM fine-tuning,
 
 **File:** `include/nn/lora.h`
 
-LoRA (Low-Rank Adaptation) freezes pre-trained weights and injects small trainable rank-decomposition matrices, drastically reducing trainable parameter count. For a linear layer `y = xW^T`, LoRA modifies it to:
+LoRA (Low-Rank Adaptation) freezes pre-trained weights and injects small trainable rank-decomposition matrices, so far fewer parameters need training. For a linear layer `y = xW^T`, LoRA modifies it to:
 
 ```
 y = xW^T + (alpha / rank) * x @ A^T @ B^T
@@ -329,7 +329,8 @@ CMLGenerationResult* cml_llama_generate(CMLLLaMAModel* model, const char* prompt
                                          const CMLGenerationConfig* config);
 void cml_generation_result_free(CMLGenerationResult* result);
 
-int  cml_llama_sample_token(Tensor* logits, const CMLGenerationConfig* config);
+int  cml_llama_sample_token(Tensor* logits, const CMLGenerationConfig* config,
+                            const int* history, int history_len, float* out_logprob);
 void cml_llama_reset(CMLLLaMAModel* model);
 ```
 
@@ -408,7 +409,7 @@ cml_llama_free(model);
 
 **File:** `include/nn/serving.h`
 
-Scheduling infrastructure for serving multiple concurrent LLM inference requests with continuous batching. Handles request queuing, batch admission, and lifecycle tracking. This is the bookkeeping layer - the actual forward pass is performed externally.
+Scheduling infrastructure for serving multiple concurrent LLM inference requests with continuous batching. Handles request queuing, batch admission, and lifecycle tracking. This is the bookkeeping only. The actual forward pass is performed externally.
 
 ### Request Lifecycle
 

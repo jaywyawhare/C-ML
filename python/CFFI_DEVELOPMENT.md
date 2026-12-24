@@ -5,7 +5,7 @@ How to extend the Python bindings.
 ## Architecture
 
 ```
-include/*.h  →  build_cffi.py (cdef)  →  _cml_lib.so  →  Python wrappers  →  User code
+include/*.h -> build_cffi.py (cdef) -> _cml_lib.so -> Python wrappers -> your code
 ```
 
 | File | Role |
@@ -24,7 +24,7 @@ include/*.h  →  build_cffi.py (cdef)  →  _cml_lib.so  →  Python wrappers  
 2. Add the Python wrapper in the appropriate module
 3. Rebuild: `python3 cml/build_cffi.py`
 
-Example - wrapping `cml_nn_my_layer`:
+For example, to wrap `cml_nn_my_layer`:
 
 ```python
 # build_cffi.py
@@ -43,7 +43,7 @@ Only `Adam` and `SGD` have `_for_model` convenience constructors in C. All other
 ```python
 class MyOpt(Optimizer):
     def __init__(self, model, lr=0.01):
-        params, num = _collect_parameters(model._module)
+        params, num = _collect_parameters(model)
         super().__init__(lib.cml_optim_my_opt(params, num, lr))
 ```
 
@@ -60,6 +60,6 @@ python3 cml/build_cffi.py                                      # rebuild binding
 
 - Every C function in `cml.h` should have a declaration in `build_cffi.py`
 - Python wrappers should match C signatures exactly (don't invent parameters)
-- One `Tensor` class in `core.py` - no subclasses
+- One `Tensor` class in `core.py`, no subclasses
 - Submodules own their domain: `nn.py` for layers, `optim.py` for optimizers, etc.
 - Top-level `cml.*` only re-exports the most common functions

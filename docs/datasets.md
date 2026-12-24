@@ -1,6 +1,6 @@
 # Dataset Hub
 
-C-ML provides a dataset hub for one-liner dataset loading with automatic download and caching.
+`cml_dataset_load(name)` downloads a dataset the first time and reads it from the cache after that.
 
 ## Quick Start
 
@@ -41,6 +41,7 @@ int main(void) {
 | `mnist` | 70,000 | 784 | 10 | Classification | IDX format (download) |
 | `fashion_mnist` | 70,000 | 784 | 10 | Classification | IDX format (download) |
 | `cifar10` | 60,000 | 3,072 | 10 | Classification | Binary (download) |
+| `cifar100` | 60,000 | 3,072 | 100 | Classification | Binary (download) |
 | `airline` | 144 | 1 | - | Time series | Built-in |
 | `digits` | 1,797 | 64 | 10 | Classification | Built-in |
 
@@ -158,8 +159,7 @@ Dataset* ds = cml_dataset_from_csv("my_data.csv", -1);
 Dataset* ds = cml_dataset_from_csv("my_data.csv", 0);
 ```
 
-## Environment
+## Cache location
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `CML_DATASET_DIR` | `~/.cml/datasets/` | Cache directory for downloaded datasets |
+Downloads go to `~/.cml/datasets/`. Call `cml_dataset_set_cache_dir()` before loading to use
+another directory.

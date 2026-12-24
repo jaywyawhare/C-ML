@@ -1,42 +1,30 @@
 # Installation
 
-## Quick Start
+You need Python 3.8+, CMake 3.16+ and a C11 compiler. LLVM is optional and enables the JIT.
+From the repo root:
 
 ```bash
-# 1. Build C library
-cd C-ML
 mkdir -p build && cd build && cmake .. && make -j$(nproc)
-
-# 2. Build Python bindings
 cd ../python
 pip install cffi
 python3 cml/build_cffi.py
-
-# 3. Install
 pip install -e .
-
-# 4. Verify
 python3 -c "import cml; cml.init(); print('ok'); cml.cleanup()"
 ```
 
-## Requirements
+## Platform notes
 
-- Python 3.8+
-- `cffi` package
-- C-ML library (built via CMake)
-- LLVM 18+ (optional, for JIT backend)
+**Linux:** `sudo apt install python3-dev` on Debian and Ubuntu, `sudo pacman -S python` on Arch.
 
-## Platform Notes
+**macOS:** if you use LLVM from Homebrew, run `export LDFLAGS="-L$(brew --prefix llvm)/lib"` first.
 
-**Linux**: `sudo apt install python3-dev` (Debian/Ubuntu) or `sudo pacman -S python` (Arch).
+**Windows:** use WSL2. CI also builds native wheels with MinGW.
 
-**macOS**: `brew install python3`. If using Homebrew LLVM: `export LDFLAGS="-L$(brew --prefix llvm)/lib"`.
-
-**Windows**: Use WSL2. Native builds require Visual Studio + CMake.
-
-## Development Mode
+## Development
 
 ```bash
-pip install -e ".[dev]"    # editable install
-pytest tests/              # run tests
+pip install -e ".[dev]"
+pytest tests/
 ```
+
+Troubleshooting is in [docs/python_installation.md](../docs/python_installation.md).

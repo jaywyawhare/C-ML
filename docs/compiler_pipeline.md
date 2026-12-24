@@ -1,6 +1,11 @@
 # Compiler & IR Pipeline
 
-End-to-end reference for the CML compilation pipeline, from IR graph construction through scheduling, linearization, code generation, caching, and execution.
+How an IR graph becomes native code, and the APIs for each stage.
+
+The normal CPU path is short: `cml_ir_prepare_cpu()` lowers composite ops and fuses the graph,
+each fused node is compiled and cached, then the graph runs. The rewrite registry, the
+schedulers in `schedule.h`, linearization and GPU graph capture are separate APIs you call
+yourself. They are not steps of every execution.
 
 For related topics see: [Graph Mode](graph_mode.md), [Linearization](linearization.md), [Optimizations](optimizations.md).
 
@@ -44,7 +49,7 @@ IR Graph (CMLGraph_t)
 [7] Execution
     |-- AOT compile   (aot.h)
     |-- Graph capture  (graph_capture.h)
-    |-- (TinyJit replay: UNUSED - tiny_jit.c not integrated)
+    |-- TinyJit replay (tiny_jit.h), with TINYJIT=1
 ```
 
 
@@ -52,7 +57,7 @@ IR Graph (CMLGraph_t)
 
 **Header:** `include/ops/ir/pattern_matcher.h`
 
-Declarative `(pattern -> replacement)` rules that rewrite IR subgraphs until convergence. This is the primary optimization pass before scheduling.
+Declarative `(pattern -> replacement)` rules that rewrite IR subgraphs until convergence. Gradient rules and lowering use the same matcher.
 
 ### Key Types
 
@@ -85,7 +90,7 @@ int  cml_rewrite_apply(CMLRewriteRegistry* reg, CMLGraph_t ir, int max_iteration
 
 **Header:** `include/ops/ir/z3_verify.h`
 
-Uses the Z3 SMT solver to prove that IR transformations preserve semantics. Primarily useful during development and testing.
+Uses the Z3 SMT solver to prove that IR transformations preserve semantics. Set `CML_Z3_VERIFY=1` to run the bounds check in `cml_ir_optimize()`.
 
 ### API
 
@@ -245,7 +250,7 @@ void cml_kernel_cache_set_free_fn(CMLKernelBackend backend, CMLKernelFreeFn free
 
 ## Stage 7: Execution
 
-Two execution strategies exist depending on the use case (TinyJit below is not integrated).
+Besides the default executor there are three other ways to run a graph.
 
 ### AOT (Ahead-of-Time) Compilation
 
@@ -280,22 +285,12 @@ int cml_aot_generate_header(CMLGraph_t ir, const char* header_path, const char* 
 | `include_weights` | Bake module parameters into the binary as read-only data (`cml_aot_compile_module` only); only the sample input stays a runtime argument |
 | `generate_header` | Emit companion `.h` file |
 
-### TinyJit (Capture-and-Replay) - **NOT INTEGRATED**
+### TinyJit
 
 **Header:** `include/ops/ir/tiny_jit.h`
 
-> **WARNING:** This module is dead code - it was never integrated into the execution pipeline.
-
-The TinyJit module was designed to provide capture-and-replay JIT compilation:
-- On first execution, runs the graph normally and records the kernel launch trace
-- Subsequent calls with the same graph hash and shapes replay the cached trace
-- Bypasses scheduling and codegen entirely
-
-However, the module is **never called** anywhere in the codebase. All functions are dead:
-- `cml_tinyjit_create()` - defined but never invoked
-- `cml_tinyjit_execute()` - defined but never invoked
-
-**Recommendation:** Remove `tiny_jit.c` and `tiny_jit.h` from the build when ready to clean up dead code.
+Records a graph the first time it runs and replays it when the same graph and shapes come back.
+Off by default. Set `TINYJIT=1` to send CPU graphs through it.
 
 ### GPU Graph Capture
 
@@ -337,18 +332,4 @@ cml_aot_compile_module((Module*)net, sample_input, "model.so", &opts);
 CMLAOTModel* model = cml_aot_load("model.so");
 cml_aot_execute(model, inputs, 1, outputs, 1);
 cml_aot_free(model);
-```
-
-### TinyJit path (training loops) - **NOT AVAILABLE**
-
-> **WARNING:** This code example demonstrates intended but unimplemented functionality.
-> The TinyJit module is dead code and is never called anywhere in the codebase.
-
-```c
-// NOT FUNCTIONAL - TinyJit is dead code
-// CMLTinyJit* jit = cml_tinyjit_create();
-// for (int step = 0; step < 1000; step++) {
-//     cml_tinyjit_execute(jit, ir);  // never called
-// }
-// cml_tinyjit_free(jit);
 ```

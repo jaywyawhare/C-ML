@@ -78,7 +78,7 @@ Each backend implements the `DistCommOps` vtable (defined in
 DistCommOps* cml_dist_create_nccl_backend(void);
 DistCommOps* cml_dist_create_mpi_backend(void);
 DistCommOps* cml_dist_create_gloo_backend(void);
-void         cml_dist_free_backend(DistCommOps* ops);
+void         cml_dist_free_backend(DistCommOps* ops, void* backend_ctx);
 ```
 
 
@@ -275,8 +275,8 @@ typedef struct PipelineStage {
 #include "distributed/pipeline_parallel.h"
 
 PipelineStage stages[2] = {
-    { .module = encoder, .device_id = 0, .device = DEVICE_GPU, .stage_id = 0 },
-    { .module = decoder, .device_id = 1, .device = DEVICE_GPU, .stage_id = 1 },
+    { .module = encoder, .device_id = 0, .device = DEVICE_CUDA, .stage_id = 0 },
+    { .module = decoder, .device_id = 1, .device = DEVICE_CUDA, .stage_id = 1 },
 };
 
 PipelineConfig cfg = { .num_micro_batches = 8, .num_stages = 2, .interleaved = true };
@@ -417,58 +417,41 @@ Backend name strings: `"nccl"`, `"mpi"`, `"gloo"`.
 ### C
 
 ```c
+#include "cml.h"
 #include "distributed/distributed.h"
 #include "distributed/data_parallel.h"
-#include "nn.h"
-#include "optim.h"
+#include <stdio.h>
 
-int main(int argc, char** argv) {
-    if (cml_dist_init(DIST_BACKEND_NCCL, -1, -1) != 0) {
-        fprintf(stderr, "Failed to init distributed\n");
+int main(void) {
+    cml_init();
+    if (cml_dist_init(DIST_BACKEND_GLOO, -1, -1) != 0)
         return 1;
-    }
+    int rank = cml_dist_get_rank();
 
-    int rank       = cml_dist_get_rank();
-    int world_size = cml_dist_get_world_size();
-    printf("Rank %d/%d\n", rank, world_size);
+    Module* model = (Module*)cml_nn_linear(4, 1, DTYPE_FLOAT32, DEVICE_CPU, true);
+    CMLDataParallel* ddp = cml_ddp_create(model, NULL);   // broadcasts rank 0's weights
+    Optimizer* opt = cml_optim_sgd_for_model(model, 0.05f, 0.0f, 0.0f);
 
-    Module* model = module_create("mlp");
-    module_add_layer(model, linear_create(784, 256));
-    module_add_layer(model, linear_create(256, 10));
+    cml_seed(0);                                          // same global batch on every rank
+    int shape[] = {32, 4};
+    Tensor* x = cml_randn(shape, 2, NULL);
+    Tensor* y = cml_ones_2d(32, 1);
+    Tensor* my_x = cml_ddp_shard_input(ddp, x);           // this rank's slice
+    Tensor* my_y = cml_ddp_shard_input(ddp, y);
 
-    // Broadcasts params from rank 0, sets up buckets
-    DDPConfig cfg = cml_ddp_default_config();
-    cfg.bucket_size_bytes = 25 * 1024 * 1024;  // 25 MB
-    CMLDataParallel* ddp = cml_ddp_create(model, &cfg);
-
-    Optimizer* opt = optimizer_adam_create(model, 1e-3f);
-
-    for (int epoch = 0; epoch < 10; epoch++) {
-        Tensor* input  = load_data_shard(rank, world_size, epoch);
-        Tensor* target = load_label_shard(rank, world_size, epoch);
-
-        Tensor* output = cml_ddp_forward(ddp, input);
-        Tensor* loss   = mse_loss(output, target);
-
-        tensor_backward(loss);
-
-        cml_ddp_sync_gradients(ddp);   // all-reduce + average
-
-        optimizer_step(opt);
-        optimizer_zero_grad(opt);
-
-        cml_dist_barrier();  // keep ranks in sync for logging
-
-        if (rank == 0) {
-            printf("Epoch %d complete\n", epoch);
-        }
+    for (int step = 0; step < 10; step++) {
+        cml_optim_zero_grad(opt);
+        Tensor* loss = cml_nn_mse_loss(cml_ddp_forward(ddp, my_x), my_y);
+        cml_backward(loss, NULL, false, false);
+        cml_ddp_sync_gradients(ddp);                      // all-reduce and average
+        cml_optim_step(opt);
+        if (rank == 0)
+            printf("step %d  loss %.4f\n", step, tensor_get_float(loss, 0));
     }
 
     cml_ddp_free(ddp);
-    optimizer_free(opt);
-    module_free(model);
     cml_dist_destroy();
-
+    cml_cleanup();
     return 0;
 }
 ```
@@ -479,35 +462,27 @@ int main(int argc, char** argv) {
 import cml
 import cml.distributed as dist
 
-dist.init_process_group(backend="nccl")
-rank       = dist.get_rank()
-world_size = dist.get_world_size()
-print(f"Rank {rank}/{world_size}")
+cml.init()
+dist.init_process_group(backend="gloo")
+rank = dist.get_rank()
 
 model = cml.Sequential()
-model.add(cml.Linear(784, 256))
-model.add(cml.Linear(256, 10))
+model.add(cml.Linear(4, 1))
+ddp = dist.DistributedDataParallel(model)
+optimizer = cml.SGD(model, lr=0.05)
 
-ddp_model = dist.DistributedDataParallel(model, bucket_size_mb=25)
+cml.seed(0)
+x = ddp.shard_input(cml.randn([32, 4]))
+y = ddp.shard_input(cml.ones([32, 1]))
 
-optimizer = cml.Adam(model.parameters(), lr=1e-3)
-
-for epoch in range(10):
-    input_data, target = load_data_shard(rank, world_size, epoch)
-
-    output = ddp_model(input_data)
-    loss = cml.mse_loss(output, target)
-
-    cml.backward(loss)
-    ddp_model.sync_gradients()
-
-    optimizer.step()
+for step in range(10):
     optimizer.zero_grad()
-
-    dist.barrier()
-
+    loss = cml.mse_loss(ddp(x), y)
+    cml.backward(loss)
+    ddp.sync_gradients()
+    optimizer.step()
     if rank == 0:
-        print(f"Epoch {epoch} complete")
+        print(step, loss.numpy())
 
 dist.destroy_process_group()
 ```

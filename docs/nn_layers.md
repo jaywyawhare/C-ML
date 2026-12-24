@@ -114,7 +114,7 @@ module_free((Module*)model);
 
 ### ModuleList
 
-A dynamic, ordered collection of modules. Unlike `Sequential`, a `ModuleList` does not define a forward pass - you iterate over it manually.
+A dynamic, ordered collection of modules. Unlike `Sequential`, a `ModuleList` does not define a forward pass, so you iterate over it manually.
 
 ```c
 ModuleList* nn_module_list(void);
@@ -663,11 +663,7 @@ Tensor* output = cml_nn_module_forward((Module*)bn, input);
 
 **BatchNorm1d/2d/3d share one implementation.** The three public types are
 aliases of a common `BatchNormState`, and the forward pass differs only in the
-input rank it accepts - so the per-channel statistics are computed identically
-across the family. If you previously relied on `BatchNorm2d`/`3d` output with
-batch > 1, note that their statistics changed: the old path grouped elements in a
-way that only coincided with per-channel grouping when the batch size was 1.
-BatchNorm1d was already correct and is unchanged.
+input rank it accepts.
 
 ### BatchNorm2d
 
@@ -1050,7 +1046,7 @@ Tensor* eval_out = cml_nn_module_forward((Module*)drop, input);
 
 ### Flatten
 
-Flattens a contiguous range of dimensions into a single dimension. Essential for connecting convolutional feature extractors to linear classifier heads.
+Flattens a contiguous range of dimensions into a single dimension. Used to connect convolutional feature extractors to linear classifier heads.
 
 ```c
 Flatten* nn_flatten(int start_dim, int end_dim);

@@ -1,17 +1,19 @@
 # GPU Backends
 
-C-ML supports multiple GPU and accelerator backends for compute kernel execution. All backends use dynamic library loading (dlopen/dlsym) at runtime, so no compile-time SDK dependencies are required - only the appropriate runtime libraries must be present on the system.
+GPU libraries are loaded at runtime with `dlopen`, so you don't need an SDK to build. The one exception is WebGPU, which needs the wgpu-native headers.
+
+Most of these backends have not run on real hardware yet. Check the [backend status](https://github.com/jaywyawhare/C-ML#backend-status) first.
 
 ## Backend Summary
 
 | Backend | Hardware | Shading Language | CMake Flag | Default |
 |---|---|---|---|---|
 | [CUDA](#cuda-backend) | NVIDIA GPUs | PTX / CUDA C | `ENABLE_CUDA` | ON |
-| [NV Driver](#nvidia-direct-driver) | NVIDIA GPUs | PTX (via ptxas) | (built with CUDA) | - |
+| [NV Driver](#nvidia-direct-driver) | NVIDIA GPUs | PTX (via ptxas) | `ENABLE_NV_DRIVER` | OFF |
 | [ROCm/HIP](#rocmhip-backend) | AMD GPUs | HIP / HSACO | `ENABLE_ROCM` | ON |
-| [AM Driver](#amd-direct-driver) | AMD RDNA3/4 GPUs | AMDGPU ELF (via LLVM) | (built with ROCm) | - |
+| [AM Driver](#amd-direct-driver) | AMD RDNA3/4 GPUs | AMDGPU ELF (via LLVM) | `ENABLE_AM_DRIVER` | OFF |
 | [Vulkan](#vulkan-backend) | Any Vulkan GPU | SPIR-V | `ENABLE_VULKAN` | ON |
-| [SPIR-V Codegen](#spir-v-codegen) | (Vulkan GPUs) | SPIR-V binary | (built with Vulkan) | - |
+| [SPIR-V shaders](#vulkan-spir-v-shaders) | (Vulkan GPUs) | SPIR-V binary | (built with Vulkan) | - |
 | [WebGPU](#webgpu-backend) | Any wgpu-native GPU | WGSL | `ENABLE_WEBGPU` | OFF |
 | [Metal](#metal-backend) | Apple GPUs (macOS) | MSL | `ENABLE_METAL` | ON (macOS) |
 | [OpenCL](#opencl-backend) | Any OpenCL device | OpenCL C | `ENABLE_OPENCL` | ON |
@@ -31,8 +33,8 @@ The CUDA backend dynamically loads the CUDA driver API at runtime. It supports t
 
 ### Key Types
 
-- `CMLCUDABackend` - Backend context holding device state, stream, and dlsym'd function pointers.
-- `CMLCUDAKernel` - Compiled kernel with module, function handle, and launch configuration.
+- `CMLCUDABackend`: Backend context holding device state, stream, and dlsym'd function pointers.
+- `CMLCUDAKernel`: Compiled kernel with module, function handle, and launch configuration.
 
 ### API
 
@@ -111,10 +113,10 @@ This backend bypasses `libcuda.so` entirely. It opens NVIDIA device files direct
 
 ### Key Types
 
-- `CMLNVDriver` - Driver context with file descriptors, RM object hierarchy (client/device/subdevice/channel), GPFIFO, and VA allocator.
-- `CMLNVBuffer` - GPU buffer with virtual address, optional CPU mapping, and RM handle.
-- `CMLNVKernel` - Compiled CUBIN blob loaded to GPU memory.
-- `CMLNVGPFIFO` - Ring buffer of GPU FIFO entries for command submission.
+- `CMLNVDriver`: Driver context with file descriptors, RM object hierarchy (client/device/subdevice/channel), GPFIFO, and VA allocator.
+- `CMLNVBuffer`: GPU buffer with virtual address, optional CPU mapping, and RM handle.
+- `CMLNVKernel`: Compiled CUBIN blob loaded to GPU memory.
+- `CMLNVGPFIFO`: Ring buffer of GPU FIFO entries for command submission.
 
 ### API
 
@@ -162,8 +164,8 @@ The ROCm backend dynamically loads the HIP runtime. It provides kernel compilati
 
 ### Key Types
 
-- `CMLROCmBackend` - Backend context with HIP device, context, stream, and dlsym'd function pointers.
-- `CMLROCmKernel` - Compiled kernel with module, function handle, and launch dimensions.
+- `CMLROCmBackend`: Backend context with HIP device, context, stream, and dlsym'd function pointers.
+- `CMLROCmKernel`: Compiled kernel with module, function handle, and launch dimensions.
 
 ### API
 
@@ -209,10 +211,10 @@ This backend bypasses `libamdhip64.so` entirely. It opens `/dev/kfd` directly an
 
 ### Key Types
 
-- `CMLAMDriver` - Driver context with KFD/DRM file descriptors, GPU info, AQL queue, and VA allocator.
-- `CMLAMBuffer` - GPU buffer with virtual address, optional CPU mapping, KFD handle. Can be VRAM or GTT (system memory).
-- `CMLAMKernel` - ELF code object loaded to GPU memory.
-- `CMLAMQueue` - AQL hardware queue with ring buffer of 64-byte dispatch packets and a doorbell register.
+- `CMLAMDriver`: Driver context with KFD/DRM file descriptors, GPU info, AQL queue, and VA allocator.
+- `CMLAMBuffer`: GPU buffer with virtual address, optional CPU mapping, KFD handle. Can be VRAM or GTT (system memory).
+- `CMLAMKernel`: ELF code object loaded to GPU memory.
+- `CMLAMQueue`: AQL hardware queue with ring buffer of 64-byte dispatch packets and a doorbell register.
 
 ### API
 
@@ -260,9 +262,9 @@ A cross-vendor compute backend that dynamically loads all Vulkan functions at ru
 
 ### Key Types
 
-- `CMLVulkanBackend` - Full Vulkan state: instance, device, queue, command pool, device info, and all function pointers.
-- `CMLVulkanBuffer` - Buffer with device memory. Can be device-local (GPU-only) or host-visible (staging).
-- `CMLVulkanKernel` - Compiled compute pipeline from SPIR-V: shader module, pipeline layout, descriptor set.
+- `CMLVulkanBackend`: Full Vulkan state: instance, device, queue, command pool, device info, and all function pointers.
+- `CMLVulkanBuffer`: Buffer with device memory. Can be device-local (GPU-only) or host-visible (staging).
+- `CMLVulkanKernel`: Compiled compute pipeline from SPIR-V: shader module, pipeline layout, descriptor set.
 
 ### API
 
@@ -333,8 +335,8 @@ when no library or adapter is available.
 
 ### Key Types
 
-- `CMLWebGPUBackend` - Backend context with wgpu instance, adapter, device, queue, and the resolved entry-point table.
-- `CMLWebGPUKernel` - Compiled compute pipeline from WGSL source.
+- `CMLWebGPUBackend`: Backend context with wgpu instance, adapter, device, queue, and the resolved entry-point table.
+- `CMLWebGPUKernel`: Compiled compute pipeline from WGSL source.
 
 ### API
 
@@ -386,7 +388,7 @@ Uses the Metal API (`MTLDevice`, `MTLCommandQueue`, `MTLComputePipelineState`) f
 
 ### Kernel strategy
 
-**Static kernels** - 8 `MTLComputePipelineState` objects compiled once at `cml_metal_backend_init` from a single embedded MSL source:
+**Static kernels**: 8 `MTLComputePipelineState` objects compiled once at `cml_metal_backend_init` from a single embedded MSL source:
 
 | PSO | Description |
 |-----|-------------|
@@ -401,7 +403,7 @@ Uses the Metal API (`MTLDevice`, `MTLCommandQueue`, `MTLComputePipelineState`) f
 
 `k_matmul_opt` dispatches when `M%64==0 && N%64==0 && K%16==0`; otherwise falls back to 16×16 tiling. `k_matmul_fused_bias_relu` is selected when the graph contains a MATMUL→ADD(bias)→RELU chain.
 
-**Dynamic kernel cache** - 48-entry table (`dyn_cache`) keyed by `UOpType`; `cml_metal_generate_msl` takes only the op type, so one kernel per type is exact. MSL for an unsupported op is generated by `cml_metal_generate_msl`, compiled with `newLibraryWithSource:`, and its `MTLComputePipelineState` is retained in the cache. All subsequent graph executions reuse the cached PSO. Cache entries are CFReleased in `cml_metal_backend_free`.
+**Dynamic kernel cache**: 48-entry table (`dyn_cache`) keyed by `UOpType`; `cml_metal_generate_msl` takes only the op type, so one kernel per type is exact. MSL for an unsupported op is generated by `cml_metal_generate_msl`, compiled with `newLibraryWithSource:`, and its `MTLComputePipelineState` is retained in the cache. All subsequent graph executions reuse the cached PSO. Cache entries are CFReleased in `cml_metal_backend_free`.
 
 Supported op types via codegen: binary (add, sub, mul, div, pow, cmplt, mod, idiv, max), unary (neg, exp, log, sqrt, recip, abs, sin, cos, tan, floor, ceil), activations (relu, sigmoid, tanh, relu6, elu, selu, silu, mish, hardswish), reductions (sum, max, min, mean, prod), fill, where, gather, matmul, conv2d.
 
@@ -409,7 +411,7 @@ Ops with no codegen path fall back to CPU: the tensor is downloaded (D2H), the C
 
 ### Buffer cache
 
-256-entry table (`buffers[]`) mapping CPU `data_ptr → MTLBuffer`. On Apple Silicon, `MTLResourceStorageModeShared` gives unified CPU/GPU memory - H2D and D2H are `memcpy`, not PCIe transfers.
+256-entry table (`buffers[]`) mapping CPU `data_ptr → MTLBuffer`. On Apple Silicon, `MTLResourceStorageModeShared` gives unified CPU/GPU memory: H2D and D2H are `memcpy`, not PCIe transfers.
 
 - **Input buffers** (`is_input=true`): marked by `cml_metal_get_or_upload_buffer`. Survive graph executions; re-uploaded only when the CPU pointer's content changes.
 - **Output buffers**: allocated by `cml_metal_alloc_output_buffer`, pooled by tensor pointer.
@@ -578,11 +580,10 @@ cmake -B build \
   -DENABLE_VULKAN=ON \
   -DENABLE_OPENCL=ON \
   -DENABLE_METAL=ON \
-  -DENABLE_WEBGPU=OFF \
-  ..
+  -DENABLE_WEBGPU=OFF
 ```
 
-All backends except WebGPU are enabled by default (Metal only on macOS). Each backend is compiled conditionally and uses dynamic loading, so the build will succeed even if the corresponding SDK/drivers are not installed - the `cml_*_available()` check will simply return `false` at runtime.
+WebGPU and the two direct drivers are off by default, and Metal is only built on macOS. The rest are on. Each backend is compiled conditionally and uses dynamic loading, so the build works without the drivers, and `cml_*_available()` returns `false` at runtime.
 
 ## Common Pattern
 

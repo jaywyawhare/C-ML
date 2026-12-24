@@ -1,7 +1,6 @@
 # C-ML Quickstart
 
-C-ML is a machine-learning framework written in C (~110K LOC) with PyTorch-style
-Python bindings. This tutorial covers the essentials in ~10 minutes.
+The basics of C-ML from Python: tensors, ops and a training loop.
 
 ## Installation
 
@@ -10,7 +9,7 @@ Python bindings. This tutorial covers the essentials in ~10 minutes.
 pip install ./python
 ```
 
-Requires: CMake ≥ 3.16, a C11 compiler, LLVM (for the JIT backend), Python 3.9+.
+You need CMake 3.16+, a C11 compiler and Python 3.8+. LLVM is optional and enables the JIT.
 
 ## Tensors
 
@@ -40,8 +39,7 @@ sel = cml.where(a > 2.0, a, -a)
 sh  = a.reshape(3, 2).roll(1, axis=0)
 ```
 
-The numpy-API breadth matrix (`python/tests/test_numpy_matrix.py`) documents
-exactly which operations agree with numpy and where conventions differ.
+`python/tests/test_numpy_matrix.py` shows which ops match numpy and where they differ.
 
 ## Autograd and training
 
@@ -63,13 +61,12 @@ for step in range(100):
     loss = closses.mse_loss(pred, cml.Tensor(Y))
     loss.backward()
     opt.step()
-    opt.zero_grad()                        # graph resets inside step()
+    opt.zero_grad()                        # step() already reset the graph
 ```
 
-Gradients land on `param.grad`; `cml.reset_graph()` fully clears the global
-graph between models. Training parity against PyTorch is pinned by
-`python/tests/test_torch_parity.py` - MLP **and** CNN loss curves match to
-~1e-06 per step.
+After `backward()`, gradients are in `param.grad`. Call `cml.reset_graph()` to
+clear the graph between models. `python/tests/test_torch_parity.py` checks loss curves against
+PyTorch for an MLP, a CNN and a transformer block.
 
 ## Where to go next
 

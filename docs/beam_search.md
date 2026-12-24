@@ -11,7 +11,7 @@ The OpenCL IR backend has a built-in GEMM-specific autotuner that generates and 
 
 ### How It Works
 
-At backend init, a set of parameterized `beam_gemm_N` kernels is compiled - each with different tile sizes and register blocks. On the first GEMM call for a given (M, N, K) shape, the autotuner benchmarks all applicable variants and caches the winner. Subsequent calls for the same shape use the cached variant with zero tuning overhead.
+At backend init, a set of parameterized `beam_gemm_N` kernels is compiled, each with different tile sizes and register blocks. On the first GEMM call for a given (M, N, K) shape, the autotuner benchmarks all applicable variants and caches the winner. Subsequent calls for the same shape use the cached variant with zero tuning overhead.
 
 ```
 Backend init:
@@ -55,8 +55,8 @@ export BEAM=4    # Enable, limiting the search to the first 4 applicable variant
 ```
 
 When disabled, the backend falls back to:
-- `matmul` - for M,N multiples of 128 and K multiple of 16
-- `matmul_naive` - for all other shapes
+- `matmul`: for M,N multiples of 128 and K multiple of 16
+- `matmul_naive`: for all other shapes
 
 ### Logging
 

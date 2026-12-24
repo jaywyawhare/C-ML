@@ -1,6 +1,6 @@
-# CML Easy API
+# Easy API
 
-High-level convenience functions for rapid prototyping.
+Helpers for building and training a small network in a few lines.
 
 ```python
 import cml
@@ -24,7 +24,7 @@ Build a feedforward network. Returns a `Sequential` model.
 
 ### `train_model(model, X, y, epochs=10, **opts)`
 
-Train with sensible defaults. Options: `batch_size`, `learning_rate`, `loss_fn` ("mse", "mae", "cross_entropy", "bce"), `optimizer` ("adam", "sgd", "rmsprop", "adamw", "nadam", "lamb", "lars"), `verbose`.
+Trains the model and returns the loss per epoch. Options: `batch_size`, `learning_rate`, `loss_fn` ("mse", "mae", "cross_entropy", "bce"), `optimizer` ("adam", "sgd", "rmsprop", "adamw", "nadam", "lamb", "lars"), `verbose`.
 
 ### `evaluate_model(model, X_test, y_test, loss_fn="mse")`
 

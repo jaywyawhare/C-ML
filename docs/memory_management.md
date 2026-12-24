@@ -21,8 +21,8 @@ malloc / device_alloc (CPU, GPU, etc.)
 ```
 
 **Header files:**
-- `include/alloc/cml_allocator.h` - Size-class allocator (`cml_malloc` / `cml_free`)
-- `include/alloc/tlsf_alloc.h` - TLSF allocator
+- `include/alloc/cml_allocator.h`: Size-class allocator (`cml_malloc` / `cml_free`)
+- `include/alloc/tlsf_alloc.h`: TLSF allocator
 
 **Source files:**
 - `src/alloc/cml_allocator.c`
@@ -36,7 +36,7 @@ The TLSF allocator provides **O(1) time** allocation and deallocation with bound
 
 TLSF uses a two-level bitmap index to locate free blocks:
 
-- **First level (FL):** `floor(log2(size))` - groups blocks by power-of-two size ranges.
+- **First level (FL):** `floor(log2(size))`, which groups blocks by power-of-two size ranges.
 - **Second level (SL):** subdivides each FL range into 16 equal parts for finer granularity.
 - Bitmaps at each level allow O(1) lookup of the best-fit free block using hardware bit-scan instructions (`__builtin_clz`, `__builtin_ctz`).
 
@@ -110,13 +110,13 @@ allocators above. A tensor carries two counters:
 | Field | Meaning |
 |---|---|
 | `ref_count` | Internal graph/API references. `tensor_free()` decrements it and only proceeds once it reaches 0. |
-| `external_refs` | References held **outside** the C core - e.g. a Python (or other language) wrapper that will free the tensor itself. |
+| `external_refs` | References held **outside** the C core, e.g. a Python (or other language) wrapper that will free the tensor itself. |
 
 ### Why external references exist
 
 C-ML executes lazily and rewrites/tears down the IR graph at run boundaries (and,
 per step, inside `optimizer.step()`). A language binding, however, may still hold a
-wrapper object pointing at a tensor that the graph teardown is about to free - which would leave the wrapper with a dangling pointer (use-after-free). The
+wrapper object pointing at a tensor that the graph teardown is about to free, which would leave the wrapper with a dangling pointer (use-after-free). The
 `external_refs` counter closes that gap.
 
 ### API

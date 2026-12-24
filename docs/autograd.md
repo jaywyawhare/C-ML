@@ -14,9 +14,9 @@ autograd_shutdown();
 
 ### Initialization
 
-- `autograd_init()` - Initialize autograd engine
-- `autograd_shutdown()` - Shutdown autograd engine
-- `autograd_get_engine()` - Get global autograd engine
+- `autograd_init()`: Initialize autograd engine
+- `autograd_shutdown()`: Shutdown autograd engine
+- `autograd_get_engine()`: Get global autograd engine
 
 ### Gradient Mode
 

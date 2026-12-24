@@ -1,6 +1,6 @@
 # API Reference
 
-Complete API reference for the C-ML library.
+The C API, by area. Include `cml.h` for nearly all of it.
 
 ## Table of Contents
 
@@ -115,7 +115,8 @@ they execute, so `cml_manual_seed` followed by the same calls always reproduces 
 
 ```c
 int shape[] = {2, 3};
-TensorConfig cfg = tensor_config_with_dtype_device(DTYPE_FLOAT32, DEVICE_CPU);
+TensorConfig cfg = {.dtype = DTYPE_FLOAT32, .device = DEVICE_CPU,
+                    .has_dtype = true, .has_device = true};
 
 Tensor* a = cml_zeros(shape, 2, &cfg);
 Tensor* b = cml_ones(shape, 2, NULL);   // NULL = default config
@@ -429,8 +430,6 @@ optimizer_free(opt);
 
 ## LR Schedulers
 
-Learning rate schedulers adjust the optimizer learning rate over time.
-
 ### Constructors
 
 ```c
@@ -438,10 +437,13 @@ LRScheduler* lr_scheduler_step(Optimizer* opt, int step_size, float gamma);
 LRScheduler* lr_scheduler_exponential(Optimizer* opt, float gamma);
 LRScheduler* lr_scheduler_cosine_annealing(Optimizer* opt, int T_max, float eta_min);
 LRScheduler* lr_scheduler_reduce_on_plateau(Optimizer* opt, float factor,
-                                             int patience, float threshold,
-                                             bool mode_min);
+                                             int patience, float min_lr);
 LRScheduler* lr_scheduler_multi_step(Optimizer* opt, int* milestones,
                                       int num_milestones, float gamma);
+LRScheduler* lr_scheduler_one_cycle(Optimizer* opt, float max_lr, int total_steps,
+                                    float pct_start, float div_factor, float final_div_factor);
+LRScheduler* lr_scheduler_polynomial(Optimizer* opt, int total_iters, float power, float min_lr);
+LRScheduler* lr_scheduler_warmup(LRScheduler* inner, int warmup_steps, float warmup_start_factor);
 ```
 
 | Scheduler           | Description                                            |
@@ -451,6 +453,9 @@ LRScheduler* lr_scheduler_multi_step(Optimizer* opt, int* milestones,
 | `cosine_annealing`  | Cosine decay from initial LR to `eta_min` over `T_max` |
 | `reduce_on_plateau` | Reduce LR by `factor` if metric stalls for `patience`  |
 | `multi_step`        | Multiply LR by `gamma` at each milestone epoch         |
+| `one_cycle`         | Rise to `max_lr`, then anneal                          |
+| `polynomial`        | Polynomial decay to `min_lr` over `total_iters`        |
+| `warmup`            | Linear warmup, then hands over to `inner`              |
 
 ### Operations
 
@@ -529,7 +534,7 @@ All loss functions return a scalar tensor. Call `cml_backward()` on the result t
 
 ## Autograd
 
-C-ML provides automatic differentiation through a tape-based autograd engine.
+Gradients are built as a graph of IR ops from the forward graph. See [Autograd](autograd.md).
 
 ```c
 void cml_backward(Tensor* tensor, Tensor* gradient,
@@ -590,7 +595,8 @@ Dataset* cml_dataset_load(const char* name);
 | `"mnist"`         | Handwritten digits            | 70000   | 784      | 10      |
 | `"fashion_mnist"` | Fashion article images        | 70000   | 784      | 10      |
 | `"cifar10"`       | Tiny color images             | 60000   | 3072     | 10      |
-| `"airline"`       | Airline passenger forecasting | varies  | varies   | -      |
+| `"cifar100"`      | Tiny color images             | 60000   | 3072     | 100     |
+| `"airline"`       | Airline passenger forecasting | 144     | 1        | -       |
 | `"digits"`        | Smaller handwritten digits    | 1797    | 64       | 10      |
 
 ### From CSV
@@ -699,7 +705,7 @@ int model_load_checkpoint(Module* model, Optimizer* opt,
                           int* epoch, float* loss, const char* filepath);
 ```
 
-Checkpoints include model weights, optimizer state, current epoch, and loss value - everything needed to resume training.
+Checkpoints include model weights, optimizer state, current epoch, and loss value, which is enough to resume training.
 
 ### Example
 
@@ -745,7 +751,7 @@ CleanupContext* cleanup_context_create(void);
 void cml_register_cleanup_context(CleanupContext* ctx);
 ```
 
-A cleanup context tracks allocated resources and frees them on program exit. `cleanup_context_create()` automatically registers with the global atexit handler via `cml_register_cleanup_context` - do not call `cleanup_context_free()` manually if atexit will handle it (double-free risk).
+A cleanup context tracks allocated resources and frees them on program exit. `cleanup_context_create()` automatically registers with the global atexit handler via `cml_register_cleanup_context`. Do not call `cleanup_context_free()` manually if atexit will handle it (double-free risk).
 
 ### Resource Tracking
 
@@ -948,9 +954,9 @@ profiler_free(prof);
 
 ## See Also
 
-- [Neural Network Layers](nn_layers.md) - Detailed layer reference
-- [Autograd System](autograd.md) - Automatic differentiation internals
-- [Graph Mode](graph_mode.md) - Lazy execution and IR
-- [Getting Started](getting_started.md) - Build, install, first program
-- [Datasets](datasets.md) - Dataset hub and loading
-- [Miscellaneous APIs](miscellaneous.md) - Sparse tensors, image dtypes, augmentation, Winograd, symbolic shapes, SIMD, disk backend, CMake integration
+- [Neural Network Layers](nn_layers.md): Detailed layer reference
+- [Autograd System](autograd.md): Automatic differentiation internals
+- [Graph Mode](graph_mode.md): Lazy execution and IR
+- [Getting Started](getting_started.md): Build, install, first program
+- [Datasets](datasets.md): Dataset hub and loading
+- [Miscellaneous APIs](miscellaneous.md): Sparse tensors, image dtypes, augmentation, Winograd, symbolic shapes, SIMD, disk backend, CMake integration

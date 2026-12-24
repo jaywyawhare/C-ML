@@ -1,6 +1,6 @@
 # Miscellaneous APIs
 
-Additional C-ML subsystems covering sparse tensors, image dtypes, data augmentation, Winograd convolution, symbolic computation, SIMD vectorization, disk-backed storage, and CMake/pkg-config integration.
+Additional C-ML subsystems covering sparse tensors, image dtypes, data augmentation, Winograd convolution, symbolic computation, vector math, disk-backed storage, and CMake/pkg-config integration.
 
 ## Table of Contents
 
@@ -9,14 +9,14 @@ Additional C-ML subsystems covering sparse tensors, image dtypes, data augmentat
 - [Data Augmentation](#data-augmentation)
 - [Winograd Convolution](#winograd-convolution)
 - [Symbolic Computation](#symbolic-computation)
-- [SIMD Vectorization](#simd-vectorization)
+- [Vector Math](#vector-math)
 - [Disk Backend](#disk-backend)
 - [CMake Integration](#cmake-integration)
 
 
 ## Sparse Tensors
 
-Sparse COO (Coordinate) format stores only non-zero entries as `(indices, values)` pairs, dramatically reducing memory for tensors where most elements are zero.
+Sparse COO (Coordinate) format stores only non-zero entries as `(indices, values)` pairs, reducing memory for tensors where most elements are zero.
 
 ```c
 #include "tensor/sparse_tensor.h"
@@ -318,9 +318,9 @@ SymExpr* sym_max_expr(SymExpr* a, SymExpr* b);
 int64_t sym_expr_min(const SymExpr* e);   // Minimum possible value
 int64_t sym_expr_max(const SymExpr* e);   // Maximum possible value
 
-// Substitute variable values and compute result
-int64_t sym_eval(const SymExpr* e, const char** var_names,
-                 const int64_t* values, int num_vars);
+// Substitute variable values and store the result in *out
+int sym_eval(const SymExpr* e, const char** var_names,
+             const int64_t* values, int num_vars, int64_t* out);
 ```
 
 ### Simplification and Debug
@@ -367,7 +367,8 @@ printf("min elements = %ld, max elements = %ld\n",
 // Evaluate with concrete values
 const char* names[] = {"batch", "seq"};
 int64_t vals[] = {32, 512};
-int64_t result = sym_eval(total, names, vals, 2);  // 16384
+int64_t result;
+sym_eval(total, names, vals, 2, &result);  // 16384
 
 sym_expr_release(total);
 sym_expr_release(seq);
@@ -375,27 +376,10 @@ sym_expr_release(batch);
 ```
 
 
-## SIMD Vectorization
+## Vector Math
 
-C-ML provides three SIMD headers for low-level vectorized operations. These are used internally by the tensor engine but are also available for direct use.
-
-Platform support: SSE/SSE4, AVX/AVX2, AVX-512, and ARM NEON, with runtime detection and scalar fallbacks.
-
-### Runtime Capability Detection
-
-```c
-#include "ops/simd_math.h"
-
-typedef struct {
-    bool has_sse, has_sse4, has_avx, has_avx2, has_avx512;
-    bool has_neon;
-    bool has_sleef;   // SLEEF library available for high-accuracy transcendentals
-} CMLSimdCaps;
-
-CMLSimdCaps        cml_detect_simd_caps(void);
-const CMLSimdCaps* cml_get_simd_caps(void);   // Cached (lazy init)
-void               cml_print_simd_caps(void);
-```
+Elementwise and reduction helpers over plain `float` arrays. They are ordinary loops that the
+compiler vectorizes, so build with `CML_NATIVE_OPTIMIZATIONS=ON` to get the most from your CPU.
 
 ### Reduction Operations (`simd_utils.h`)
 
@@ -405,7 +389,6 @@ void               cml_print_simd_caps(void);
 float simd_sum_float(const float* data, size_t count);
 float simd_sum_float_strided(const float* data, size_t count, size_t stride);
 float simd_max_float(const float* data, size_t count);
-float simd_min_float(const float* data, size_t count);
 ```
 
 ### Vectorized Math (`simd_math.h`)
@@ -431,7 +414,7 @@ Binary operations (all follow `void fn(const float* a, const float* b, float* ou
 
 `simd_add_f32`, `simd_sub_f32`, `simd_mul_f32`, `simd_div_f32`, `simd_pow_f32`, `simd_min_f32`, `simd_max_f32`, `simd_cmplt_f32`, `simd_cmpgt_f32`
 
-Ternary: `simd_where_f32(cond, a, b, out, n)` - conditional select.
+Ternary: `simd_where_f32(cond, a, b, out, n)`, a conditional select.
 
 Broadcast helpers: `simd_add_scalar_f32`, `simd_mul_scalar_f32`, `simd_add_broadcast_f32`, `simd_mul_broadcast_f32`, `simd_max_broadcast_f32`.
 

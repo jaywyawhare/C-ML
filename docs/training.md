@@ -1,6 +1,6 @@
 # Training API
 
-Complete guide to training neural networks with C-ML.
+Training loops, optimizers, schedulers, losses and metrics.
 
 ## Table of Contents
 
@@ -104,8 +104,6 @@ optimizer_free(optimizer);
 
 ## LR Schedulers
 
-Learning rate schedulers adjust the learning rate during training.
-
 ### Available Schedulers
 
 ```c
@@ -114,7 +112,7 @@ Learning rate schedulers adjust the learning rate during training.
 LRScheduler* sched = lr_scheduler_step(optimizer, 30, 0.1f);
 LRScheduler* sched = lr_scheduler_exponential(optimizer, 0.95f);
 LRScheduler* sched = lr_scheduler_cosine_annealing(optimizer, 100, 1e-6f);
-LRScheduler* sched = lr_scheduler_reduce_on_plateau(optimizer, 0.1f, 10, 1e-4f, true);
+LRScheduler* sched = lr_scheduler_reduce_on_plateau(optimizer, 0.1f, 10, 1e-6f);
 
 int milestones[] = {30, 60, 90};
 LRScheduler* sched = lr_scheduler_multi_step(optimizer, milestones, 3, 0.1f);
@@ -127,7 +125,7 @@ for (int epoch = 0; epoch < num_epochs; epoch++) {
     // ... training loop ...
 
     lr_scheduler_step_epoch(sched);
-    lr_scheduler_step_metric(sched, val_loss);  // for ReduceOnPlateau
+    // for ReduceOnPlateau, call this instead: lr_scheduler_step_metric(sched, val_loss);
 
     float current_lr = lr_scheduler_get_lr(sched);
 }
@@ -135,7 +133,7 @@ for (int epoch = 0; epoch < num_epochs; epoch++) {
 lr_scheduler_free(sched);
 ```
 
-See `examples/tutorials/lr_scheduler.c` for a comparison of all schedulers.
+See `examples/tutorials/lr_scheduler.c` for a comparison of four of them.
 
 ## Loss Functions
 
@@ -235,7 +233,7 @@ typedef struct {
 } DistributionSummary;
 ```
 
-A norm averages away the failure modes that matter - a few exploding channels, a
+A norm averages away the failure modes that matter: a few exploding channels, a
 layer that stopped moving, units that died. The bands show them directly.
 Percentiles come from a fixed-bin histogram over `[min, max]` rather than a sort,
 which would mean ordering every parameter in the model once per epoch.
@@ -260,7 +258,6 @@ CleanupContext* cleanup = cleanup_context_create();
 cleanup_register_model(cleanup, (Module*)model);
 cleanup_register_optimizer(cleanup, optimizer);
 cleanup_register_tensor(cleanup, tensor);
-cleanup_register_dataset(cleanup, dataset);
 
 cml_register_cleanup_context(cleanup);
 ```

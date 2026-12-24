@@ -1,18 +1,13 @@
 # Contributing to C-ML
 
-Thank you for your interest in contributing to C-ML! This guide will help you
-get started.
-
 ## Build Instructions
 
 ### Prerequisites
 
-- C compiler with C11 support (GCC 7+, Clang 5+, MSVC 2017+)
-- CMake 3.16 or later
-- (Optional) LLVM 19+ for JIT backend
-- (Optional) CUDA Toolkit for NVIDIA GPU support
-- (Optional) ROCm/HIP for AMD GPU support
-- (Optional) OpenCL for portable GPU compute
+- A C11 compiler and CMake 3.16+
+- Optional: LLVM for the JIT backend
+
+GPU libraries are loaded at runtime, so you don't need any SDK to build.
 
 ### Building
 
@@ -22,7 +17,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j$(nproc)
 
 # Run tests
-cd build && ctest --output-on-failure
+(cd build && ctest --output-on-failure -j$(nproc))
 
 # Install
 cmake --install build --prefix /usr/local
@@ -65,23 +60,26 @@ cmake --install build --prefix /usr/local
 
 ```c
 /**
- * @brief Create a new FooBar layer
- * @param input_size Input dimension
- * @param output_size Output dimension
- * @return New FooBar, or NULL on failure
+ * Create a FooBar layer.
+ * @param input_size int - input dimension
+ * @param output_size int - output dimension
+ * @return FooBar* - NULL on failure
  */
 FooBar* nn_foobar(int input_size, int output_size, DType dtype, DeviceType device) {
-    FooBar* fb = calloc(1, sizeof(FooBar));
-    if (!fb) return NULL;
+    FooBar* fb = cml_calloc(1, sizeof(FooBar));
+    if (!fb)
+        return NULL;
 
     module_init(&fb->base, "FooBar", foobar_forward, foobar_free);
-    fb->input_size = input_size;
+    fb->input_size  = input_size;
     fb->output_size = output_size;
-    // ... initialize weights ...
-
     return fb;
 }
 ```
+
+Every function needs a one-line docblock like this one. `scripts/check_docblocks.py` checks it,
+and `scripts/format.sh fix` formats the code. `scripts/setup-hooks.sh` installs both as a
+pre-commit hook.
 
 ## Testing
 
@@ -105,18 +103,18 @@ Tests are auto-discovered by CMake from `tests/*.c`. Each test file should:
 
 ### Gradient Checks
 
-Use `numerical_grad_check()` to verify analytical gradients:
+`tests/grad_check.c` compares gradients with central finite differences,
+`(f(x+eps) - f(x-eps)) / (2*eps)`. Add your layer there with `numerical_grad_check()`:
 
 ```c
-// Central finite differences: (f(x+eps) - f(x-eps)) / (2*eps)
-bool ok = numerical_grad_check(param_tensor, loss_fn, /*eps=*/1e-3, /*tol=*/1e-2);
+ok = ok && numerical_grad_check(name, weight->tensor, layer_loss, &ctx, EPS, TOL);
 ```
 
 ## Pull Request Process
 
 1. **Fork** the repository and create a feature branch from `master`
 2. **Implement** your changes following the code style guide
-3. **Test** thoroughly - all existing tests must pass
+3. **Test**: all existing tests must pass
 4. **Document** new public APIs in the appropriate header files
 5. **Submit** a pull request with a clear description
 
@@ -133,16 +131,16 @@ Use concise, descriptive commit messages:
 Types: `feat`, `fix`, `refactor`, `test`, `docs`, `build`, `ci`
 
 Examples:
-- `feat: Add ConvTranspose3d layer`
-- `fix: Prevent NULL dereference in tensor_clone`
-- `test: Add gradient checks for all normalization layers`
+- `feat: add ConvTranspose3d layer`
+- `fix: null dereference in tensor_clone`
+- `test: gradient checks for normalization layers`
 
 ## Architecture Overview
 
 ```
 C-ML/
 ├── include/           # Public headers
-│   ├── cml.h         # Main entry point - includes everything
+│   ├── cml.h         # Main entry point
 │   ├── core/         # Config, logging, training, serialization
 │   ├── tensor/       # Tensor struct and operations
 │   ├── autograd/     # Automatic differentiation
@@ -155,7 +153,7 @@ C-ML/
 ├── src/              # Implementation (mirrors include/)
 ├── tests/            # Test suite (auto-discovered by CMake)
 ├── examples/         # Tutorials, benchmarks, demos
-├── docs/             # MkDocs documentation
+├── docs/             # Documentation, also published on the website
 └── python/           # Python bindings
 ```
 
