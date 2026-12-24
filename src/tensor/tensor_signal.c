@@ -7,11 +7,78 @@
 #include "tensor/numeric_internal.h"
 #include "tensor/tensor.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
+#define FFT_CACHED_STAGES 16
+
+typedef struct {
+    int n, m;
+    double sign;
+    double* buf;
+} FftPlan;
+
 /**
- * In-place power-of-two FFT; the inverse is not normalized.
+ * Cosines then sines of pi k / half for k < half; kept for the process when half is small.
+ * @param level (int) log2 of half
+ * @return (double*) release with stage_release
+ */
+static double* stage_twiddles(int level) {
+    static double* _Atomic cache[FFT_CACHED_STAGES];
+    double* tw = level < FFT_CACHED_STAGES ? atomic_load(&cache[level]) : NULL;
+    if (tw)
+        return tw;
+    int half = 1 << level;
+    tw       = cml_malloc((size_t)half * 2 * sizeof(double));
+    for (int k = 0; tw && k < half; k++) {
+        tw[k]        = cos(2.0 * M_PI * k / (2.0 * half));
+        tw[half + k] = sin(2.0 * M_PI * k / (2.0 * half));
+    }
+    double* first = NULL;
+    if (tw && level < FFT_CACHED_STAGES &&
+        !atomic_compare_exchange_strong(&cache[level], &first, tw)) {
+        cml_free(tw);
+        return first;
+    }
+    return tw;
+}
+
+/**
+ * Free a stage table that stage_twiddles did not keep.
+ * @param tw (double*)
+ * @param level (int)
+ * @return (void)
+ */
+static void stage_release(double* tw, int level) {
+    if (level >= FFT_CACHED_STAGES)
+        cml_free(tw);
+}
+
+/**
+ * Combine two half-length transforms in place.
+ * @param re (double*)
+ * @param im (double*)
+ * @param tw (const double*) stage_twiddles table
+ * @param half (int)
+ * @param sign (double)
+ * @return (void)
+ */
+static void fft_butterflies(double* restrict re, double* restrict im, const double* restrict tw,
+                            int half, double sign) {
+    double* restrict hr = re + half, * restrict hi = im + half;
+    for (int k = 0; k < half; k++) {
+        double wr = tw[k], wi = sign * tw[half + k];
+        double vr = hr[k] * wr - hi[k] * wi, vi = hr[k] * wi + hi[k] * wr;
+        hr[k] = re[k] - vr;
+        hi[k] = im[k] - vi;
+        re[k] += vr;
+        im[k] += vi;
+    }
+}
+
+/**
+ * Unnormalized in-place FFT of a power-of-two length; -1 when out of memory.
  * @param re (double*)
  * @param im (double*)
  * @param n (int)
@@ -19,13 +86,6 @@
  * @return (int)
  */
 static int fft_radix2(double* re, double* im, int n, double sign) {
-    double* tw = cml_malloc(((size_t)n + 1) * sizeof(double));
-    if (!tw)
-        return -1;
-    for (int k = 0; k < n / 2; k++) {
-        tw[2 * k]     = cos(2.0 * M_PI * k / n);
-        tw[2 * k + 1] = sign * sin(2.0 * M_PI * k / n);
-    }
     for (int i = 1, j = 0; i < n; i++) {
         int bit = n >> 1;
         for (; j & bit; bit >>= 1)
@@ -40,49 +100,42 @@ static int fft_radix2(double* re, double* im, int n, double sign) {
             im[j]    = t;
         }
     }
-    for (int half = 1; half < n; half *= 2) {
-        int step = n / (2 * half);
+    for (int level = 0; 1 << level < n; level++) {
+        int half   = 1 << level;
+        double* tw = stage_twiddles(level);
+        if (!tw)
+            return -1;
         for (int i = 0; i < n; i += 2 * half)
-            for (int k = 0; k < half; k++) {
-                double wr = tw[2 * k * step], wi = tw[2 * k * step + 1];
-                double xr = re[i + k + half], xi = im[i + k + half];
-                double vr = xr * wr - xi * wi, vi = xr * wi + xi * wr;
-                re[i + k + half] = re[i + k] - vr;
-                im[i + k + half] = im[i + k] - vi;
-                re[i + k] += vr;
-                im[i + k] += vi;
-            }
+            fft_butterflies(re + i, im + i, tw, half, sign);
+        stage_release(tw, level);
     }
-    cml_free(tw);
     return 0;
 }
 
 /**
- * Compute an unnormalized FFT of any length in place; returns -1 on failure.
- * @param re (double*)
- * @param im (double*)
+ * Prepare transforms of length n, with a chirp unless n is a power of two; false on failure.
+ * @param plan (FftPlan*) release its buf with cml_free
  * @param n (int)
  * @param sign (double) -1 forward, +1 inverse
- * @return (int)
+ * @return (bool)
  */
-static int fft_any(double* re, double* im, int n, double sign) {
+static bool fft_plan(FftPlan* plan, int n, double sign) {
+    *plan = (FftPlan){.n = n, .m = 1, .sign = sign};
     if (n <= 0 || n > 1 << 28)
-        return -1;
+        return false;
     if ((n & (n - 1)) == 0)
-        return fft_radix2(re, im, n, sign);
-    int m = 1;
-    while (m < 2 * n - 1)
-        m *= 2;
-    double* buf = cml_calloc((size_t)m * 4 + (size_t)n * 2, sizeof(double));
-    if (!buf)
-        return -1;
-    double *ar = buf, *ai = ar + m, *br = ai + m, *bi = br + m, *cr = bi + m, *ci = cr + n;
+        return true;
+    while (plan->m < 2 * n - 1)
+        plan->m *= 2;
+    int m     = plan->m;
+    plan->buf = cml_calloc((size_t)m * 4 + (size_t)n * 2, sizeof(double));
+    if (!plan->buf)
+        return false;
+    double *br = plan->buf, *bi = br + m, *cr = bi + m, *ci = cr + n;
     for (int k = 0; k < n; k++) {
         double ang = M_PI * (double)((long long)k * k % (2LL * n)) / n;
         cr[k]      = cos(ang);
         ci[k]      = sign * sin(ang);
-        ar[k]      = re[k] * cr[k] - im[k] * ci[k];
-        ai[k]      = re[k] * ci[k] + im[k] * cr[k];
         br[k]      = cr[k];
         bi[k]      = -ci[k];
         if (k > 0) {
@@ -90,7 +143,27 @@ static int fft_any(double* re, double* im, int n, double sign) {
             bi[m - k] = bi[k];
         }
     }
-    int rc = fft_radix2(ar, ai, m, -1.0) || fft_radix2(br, bi, m, -1.0);
+    return fft_radix2(br, bi, m, -1.0) == 0;
+}
+
+/**
+ * Compute the planned unnormalized FFT in place; returns -1 on failure.
+ * @param plan (const FftPlan*)
+ * @param re (double*)
+ * @param im (double*)
+ * @return (int)
+ */
+static int fft_run(const FftPlan* plan, double* re, double* im) {
+    int n = plan->n, m = plan->m;
+    if (!plan->buf)
+        return fft_radix2(re, im, n, plan->sign);
+    double *br = plan->buf, *bi = br + m, *cr = bi + m, *ci = cr + n, *ar = ci + n, *ai = ar + m;
+    memset(ar, 0, (size_t)m * 2 * sizeof(double));
+    for (int k = 0; k < n; k++) {
+        ar[k] = re[k] * cr[k] - im[k] * ci[k];
+        ai[k] = re[k] * ci[k] + im[k] * cr[k];
+    }
+    int rc = fft_radix2(ar, ai, m, -1.0);
     for (int i = 0; !rc && i < m; i++) {
         double r = ar[i] * br[i] - ai[i] * bi[i];
         ai[i]    = ar[i] * bi[i] + ai[i] * br[i];
@@ -101,7 +174,6 @@ static int fft_any(double* re, double* im, int n, double sign) {
         re[k] = (ar[k] * cr[k] - ai[k] * ci[k]) / m;
         im[k] = (ar[k] * ci[k] + ai[k] * cr[k]) / m;
     }
-    cml_free(buf);
     return rc ? -1 : 0;
 }
 
@@ -121,7 +193,9 @@ int cml_fft_1d(float* re, float* im, int n, int inverse) {
         buf[i]     = re[i];
         buf[n + i] = im[i];
     }
-    int rc = fft_any(buf, buf + n, n, inverse ? 1.0 : -1.0);
+    FftPlan plan;
+    int rc = fft_plan(&plan, n, inverse ? 1.0 : -1.0) ? fft_run(&plan, buf, buf + n) : -1;
+    cml_free(plan.buf);
     for (int i = 0; rc == 0 && i < n; i++) {
         re[i] = (float)(inverse ? buf[i] / n : buf[i]);
         im[i] = (float)(inverse ? buf[n + i] / n : buf[n + i]);
@@ -145,6 +219,8 @@ static Tensor* fft_host(Tensor* x, double sign, bool scaled) {
     bool ok = v && line;
     for (int d = x->ndim - 2; ok && d >= 0; stride *= x->shape[d], d--) {
         int n = x->shape[d];
+        FftPlan plan;
+        ok = fft_plan(&plan, n, sign);
         for (int first = 0; ok && first < points; first++) {
             if (first / stride % n != 0)
                 continue;
@@ -152,12 +228,13 @@ static Tensor* fft_host(Tensor* x, double sign, bool scaled) {
                 line[i]     = v[2 * (first + (size_t)i * stride)];
                 line[n + i] = v[2 * (first + (size_t)i * stride) + 1];
             }
-            ok = fft_any(line, line + n, n, sign) == 0;
+            ok = fft_run(&plan, line, line + n) == 0;
             for (int i = 0; i < n; i++) {
                 v[2 * (first + (size_t)i * stride)]     = line[i];
                 v[2 * (first + (size_t)i * stride) + 1] = line[n + i];
             }
         }
+        cml_free(plan.buf);
     }
     for (size_t i = 0; ok && scaled && i < x->numel; i++)
         v[i] /= points;
