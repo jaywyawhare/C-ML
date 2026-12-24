@@ -41,8 +41,8 @@ Tensor* nn_norm_affine(Tensor* x, const Parameter* weight, const Parameter* bias
     int stat_shape[NORM_MAX_NDIM];
     channel_broadcast_shape(stat_shape, shape, ndim, channel_dim);
 
-    Tensor* gamma = uop_expand_to(uop_reshape_to(weight->tensor, stat_shape, ndim), shape, ndim);
-    Tensor* beta  = uop_expand_to(uop_reshape_to(bias->tensor, stat_shape, ndim), shape, ndim);
+    Tensor* gamma = uop_reshape_to(weight->tensor, stat_shape, ndim);
+    Tensor* beta  = uop_reshape_to(bias->tensor, stat_shape, ndim);
     return uop_add(uop_mul(gamma, x), beta);
 }
 
@@ -202,9 +202,7 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
             LOG_ERROR("%s: missing mean or variance tensor", module->name);
             return NULL;
         }
-        Tensor* mean_broadcast = uop_expand_to(uop_reshape_to(mean_tensor, stat_shape, input->ndim),
-                                               input->shape, input->ndim);
-        centered               = uop_sub(input, mean_broadcast);
+        centered = uop_sub(input, uop_reshape_to(mean_tensor, stat_shape, input->ndim));
 
         int channel_shape[] = {channels};
         Tensor* eps_tensor  = tensor_full(channel_shape, 1, &config, bn->eps);
@@ -212,8 +210,7 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
             return NULL;
         Tensor* std = uop_sqrt(uop_add(var_tensor, eps_tensor));
         tensor_free(eps_tensor);
-        std_broadcast =
-            uop_expand_to(uop_reshape_to(std, stat_shape, input->ndim), input->shape, input->ndim);
+        std_broadcast = uop_reshape_to(std, stat_shape, input->ndim);
     }
 
     Tensor* normalized = uop_div(centered, std_broadcast);
