@@ -1860,7 +1860,7 @@ static float max_run_f32(const float* in, size_t len) {
         for (; r + LANES <= len; r += LANES)
             for (int l = 0; l < LANES; l++) {
                 float v = in[r + l];
-                lane[l] = (v != v) | (v > lane[l]) ? v : lane[l];
+                lane[l] = ((v != v) | (v > lane[l])) ? v : lane[l];
             }
         float mx = lane[0];
         for (int l = 1; l < LANES; l++)
@@ -1899,7 +1899,7 @@ static void reduce_slab_f32(UOpType t, const float* in, size_t len, size_t w, si
         for (size_t r = 1; r < len; r++) {
             const float* v = in + r * stride;
             for (size_t c = 0; c < w; c++)
-                mx[c] = (v[c] != v[c]) | (v[c] > mx[c]) ? v[c] : mx[c];
+                mx[c] = ((v[c] != v[c]) | (v[c] > mx[c])) ? v[c] : mx[c];
         }
         return;
     }
