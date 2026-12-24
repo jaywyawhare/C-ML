@@ -284,6 +284,27 @@ def test_module_results_shared_with_the_caller_survive():
     np.testing.assert_array_equal(flat.numpy(), x.numpy().reshape(2, 4, 64))
 
 
+def test_optimizer_and_scheduler_keep_their_targets_alive():
+    """Freeing the caller's model used to leave the optimizer with dangling parameters."""
+    script = """
+import gc
+import numpy as np
+import cml, cml.nn as nn, cml.optim as optim
+for kind in (optim.SGD, optim.Adam, optim.RMSprop):
+    opt = kind(nn.Sequential(nn.Linear(64, 64), nn.Linear(64, 64)))
+    gc.collect()
+    [cml.Tensor(np.ones((64, 64), np.float32)).numpy() for _ in range(50)]
+    opt.zero_grad(); opt.step(); opt.zero_grad()
+for _ in range(50):
+    warm = optim.WarmupLR(optim.StepLR(optim.SGD(nn.Linear(3, 3), lr=0.5), 2), 3)
+    rates = [warm.step() for _ in range(6)]
+    del warm
+    gc.collect()
+print(rates[-1])
+"""
+    assert float(_run_script(script, MALLOC_PERTURB_="165")) == pytest.approx(0.05)
+
+
 def test_failed_op_stops_lending_results():
     """An op that raises must not leave later results marked as temporaries."""
     from cml._cml_lib import lib

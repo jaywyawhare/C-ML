@@ -20,15 +20,16 @@ def _collect_parameters(model):
     ret = lib.module_collect_parameters(_as_module(model), params_out, num_params_out, True)
     if ret != 0:
         raise RuntimeError("Failed to collect parameters from model")
-    return params_out[0], num_params_out[0]
+    return ffi.gc(params_out[0], lib.cml_free), num_params_out[0]
 
 
 class Optimizer:
     """Base optimizer wrapping a C Optimizer pointer."""
 
-    def __init__(self, c_optimizer):
-        """Wrap an existing C Optimizer handle."""
+    def __init__(self, c_optimizer, model=None):
+        """Wrap an existing C Optimizer handle, keeping the model that owns its parameters alive."""
         self._optimizer = c_optimizer
+        self._model = model
 
     def step(self):
         """Apply one parameter update; like torch.optim.Optimizer.step."""
@@ -81,7 +82,7 @@ class Adam(Optimizer):
             _as_module(model), float(lr), float(weight_decay),
             float(beta1), float(beta2), float(epsilon)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class SGD(Optimizer):
@@ -90,7 +91,7 @@ class SGD(Optimizer):
         optimizer = lib.cml_optim_sgd_for_model(
             _as_module(model), float(lr), float(momentum), float(weight_decay)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class RMSprop(Optimizer):
@@ -101,7 +102,7 @@ class RMSprop(Optimizer):
             params, num_params, float(lr), float(weight_decay),
             float(alpha), float(epsilon)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class AdaGrad(Optimizer):
@@ -111,7 +112,7 @@ class AdaGrad(Optimizer):
         optimizer = lib.cml_optim_adagrad(
             params, num_params, float(lr), float(weight_decay), float(epsilon)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class AdamW(Optimizer):
@@ -124,7 +125,7 @@ class AdamW(Optimizer):
             params, num_params, float(lr), float(weight_decay),
             float(beta1), float(beta2), float(epsilon)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class NAdam(Optimizer):
@@ -137,7 +138,7 @@ class NAdam(Optimizer):
             params, num_params, float(lr), float(weight_decay),
             float(beta1), float(beta2), float(epsilon)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class Adamax(Optimizer):
@@ -148,7 +149,7 @@ class Adamax(Optimizer):
             params, num_params, float(lr), float(weight_decay),
             float(beta1), float(beta2), float(epsilon)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class Adadelta(Optimizer):
@@ -158,7 +159,7 @@ class Adadelta(Optimizer):
         optimizer = lib.cml_optim_adadelta(
             params, num_params, float(rho), float(weight_decay), float(epsilon)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class LAMB(Optimizer):
@@ -171,7 +172,7 @@ class LAMB(Optimizer):
             params, num_params, float(lr), float(weight_decay),
             float(beta1), float(beta2), float(epsilon)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class LARS(Optimizer):
@@ -184,7 +185,7 @@ class LARS(Optimizer):
             params, num_params, float(lr), float(momentum),
             float(weight_decay), float(trust_coefficient)
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class Muon(Optimizer):
@@ -195,15 +196,17 @@ class Muon(Optimizer):
             params, num_params, float(lr), float(momentum),
             float(weight_decay), nesterov
         )
-        super().__init__(optimizer)
+        super().__init__(optimizer, model)
 
 
 class LRScheduler:
     """Base learning rate scheduler wrapping a C LRScheduler pointer."""
 
-    def __init__(self, c_scheduler):
-        """Wrap an existing C LRScheduler handle."""
+    def __init__(self, c_scheduler, target=None):
+        """Wrap an existing C LRScheduler handle, keeping the object it drives alive."""
         self._scheduler = c_scheduler
+        self._target = target
+        self._owned = True
 
     def step(self, metric=0.0):
         """Update the learning rate. Returns the new learning rate.
@@ -218,8 +221,8 @@ class LRScheduler:
         return lib.cml_lr_scheduler_get_lr(self._scheduler)
 
     def __del__(self):
-        """Free the underlying C scheduler."""
-        if hasattr(self, '_scheduler') and self._scheduler != ffi.NULL:
+        """Free the underlying C scheduler, unless a warmup wrapper owns it."""
+        if getattr(self, '_owned', False) and self._scheduler != ffi.NULL:
             lib.cml_lr_scheduler_free(self._scheduler)
 
 
@@ -231,7 +234,7 @@ class StepLR(LRScheduler):
         scheduler = lib.cml_lr_scheduler_step(
             optimizer._optimizer, int(step_size), float(gamma)
         )
-        super().__init__(scheduler)
+        super().__init__(scheduler, optimizer)
 
 
 class ExponentialLR(LRScheduler):
@@ -242,7 +245,7 @@ class ExponentialLR(LRScheduler):
         scheduler = lib.cml_lr_scheduler_exponential(
             optimizer._optimizer, float(gamma)
         )
-        super().__init__(scheduler)
+        super().__init__(scheduler, optimizer)
 
 
 class CosineAnnealingLR(LRScheduler):
@@ -253,7 +256,7 @@ class CosineAnnealingLR(LRScheduler):
         scheduler = lib.cml_lr_scheduler_cosine(
             optimizer._optimizer, int(T_max), float(eta_min)
         )
-        super().__init__(scheduler)
+        super().__init__(scheduler, optimizer)
 
 
 class ReduceOnPlateau(LRScheduler):
@@ -264,7 +267,7 @@ class ReduceOnPlateau(LRScheduler):
         scheduler = lib.cml_lr_scheduler_reduce_on_plateau(
             optimizer._optimizer, float(factor), int(patience), float(min_lr)
         )
-        super().__init__(scheduler)
+        super().__init__(scheduler, optimizer)
 
 
 class OneCycleLR(LRScheduler):
@@ -277,7 +280,7 @@ class OneCycleLR(LRScheduler):
             optimizer._optimizer, float(max_lr), int(total_steps),
             float(pct_start), float(div_factor), float(final_div_factor)
         )
-        super().__init__(scheduler)
+        super().__init__(scheduler, optimizer)
 
 
 class MultiStepLR(LRScheduler):
@@ -289,7 +292,7 @@ class MultiStepLR(LRScheduler):
         scheduler = lib.cml_lr_scheduler_multi_step(
             optimizer._optimizer, milestones_arr, len(milestones), float(gamma)
         )
-        super().__init__(scheduler)
+        super().__init__(scheduler, optimizer)
 
 
 class PolynomialLR(LRScheduler):
@@ -300,7 +303,7 @@ class PolynomialLR(LRScheduler):
         scheduler = lib.cml_lr_scheduler_polynomial(
             optimizer._optimizer, int(total_iters), float(power), float(min_lr)
         )
-        super().__init__(scheduler)
+        super().__init__(scheduler, optimizer)
 
 
 class WarmupLR(LRScheduler):
@@ -311,4 +314,5 @@ class WarmupLR(LRScheduler):
         scheduler = lib.cml_lr_scheduler_warmup(
             inner_scheduler._scheduler, int(warmup_steps), float(warmup_start_factor)
         )
-        super().__init__(scheduler)
+        super().__init__(scheduler, inner_scheduler)
+        inner_scheduler._owned = scheduler == ffi.NULL
