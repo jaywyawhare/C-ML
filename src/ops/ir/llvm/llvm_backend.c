@@ -5,6 +5,7 @@
 #include "ops/ir/internal.h"
 #include "ops/ir/execution.h"
 #include "ops/ir/process_replay.h"
+#include "core/cml_flags.h"
 #include "core/logging.h"
 #include "backend/blas.h"
 #include "backend/threadpool.h"
@@ -918,82 +919,6 @@ static LLVMModuleRef build_gather_op(LLVMContextRef ctx, const char* fn_name, in
     return end_loop_kernel(&k, &loop);
 }
 
-static LLVMModuleRef build_permute_2d(LLVMContextRef ctx, const char* fn_name, int64_t rows,
-                                      int64_t cols) {
-    LLVMKernel k       = begin_kernel(ctx, fn_name, DTYPE_FLOAT32, 2, 2);
-    LLVMModuleRef mod  = k.mod;
-    LLVMValueRef fn    = k.fn;
-    LLVMBuilderRef bld = k.bld;
-    LLVMTypeRef f32 = k.f32, i64 = k.i64;
-
-    LLVMValueRef in_p = LLVMGetParam(fn, 0);
-    LLVMValueRef out  = LLVMGetParam(fn, 1);
-    LLVMValueRef M    = LLVMConstInt(i64, (unsigned long long)rows, 0);
-    LLVMValueRef N    = LLVMConstInt(i64, (unsigned long long)cols, 0);
-
-    LLVMBasicBlockRef i_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "i.hdr");
-    LLVMBasicBlockRef j_hdr  = LLVMAppendBasicBlockInContext(ctx, fn, "j.hdr");
-    LLVMBasicBlockRef j_body = LLVMAppendBasicBlockInContext(ctx, fn, "j.body");
-    LLVMBasicBlockRef j_exit = LLVMAppendBasicBlockInContext(ctx, fn, "j.exit");
-    LLVMBasicBlockRef i_exit = LLVMAppendBasicBlockInContext(ctx, fn, "i.exit");
-
-    LLVMValueRef zero = LLVMConstInt(i64, 0, 0);
-    LLVMValueRef one  = LLVMConstInt(i64, 1, 0);
-
-    LLVMBuildBr(bld, i_hdr);
-
-    LLVMPositionBuilderAtEnd(bld, i_hdr);
-    LLVMValueRef iv = LLVMBuildPhi(bld, i64, "i");
-    LLVMBuildCondBr(bld, LLVMBuildICmp(bld, LLVMIntULT, iv, M, "ic"), j_hdr, i_exit);
-
-    LLVMPositionBuilderAtEnd(bld, j_hdr);
-    LLVMValueRef jv = LLVMBuildPhi(bld, i64, "j");
-    LLVMBuildCondBr(bld, LLVMBuildICmp(bld, LLVMIntULT, jv, N, "jc"), j_body, j_exit);
-
-    LLVMPositionBuilderAtEnd(bld, j_body);
-    LLVMValueRef in_off  = LLVMBuildAdd(bld, LLVMBuildMul(bld, iv, N, "iN"), jv, "io");
-    LLVMValueRef out_off = LLVMBuildAdd(bld, LLVMBuildMul(bld, jv, M, "jM"), iv, "oo");
-    LLVMValueRef vv =
-        LLVMBuildLoad2(bld, f32, LLVMBuildGEP2(bld, f32, in_p, &in_off, 1, "pin"), "v");
-    LLVMBuildStore(bld, vv, LLVMBuildGEP2(bld, f32, out, &out_off, 1, "pout"));
-    LLVMValueRef jn = LLVMBuildAdd(bld, jv, one, "j.next");
-    LLVMBuildBr(bld, j_hdr);
-
-    LLVMPositionBuilderAtEnd(bld, j_exit);
-    LLVMValueRef in2 = LLVMBuildAdd(bld, iv, one, "i.next");
-    LLVMBuildBr(bld, i_hdr);
-
-    LLVMPositionBuilderAtEnd(bld, i_exit);
-    LLVMBuildRetVoid(bld);
-
-    LLVMValueRef jv_in[]   = {zero, jn};
-    LLVMBasicBlockRef jb[] = {i_hdr, j_body};
-    LLVMAddIncoming(jv, jv_in, jb, 2);
-    LLVMValueRef iv_in[]   = {zero, in2};
-    LLVMBasicBlockRef ib[] = {k.entry, j_exit};
-    LLVMAddIncoming(iv, iv_in, ib, 2);
-
-    LLVMDisposeBuilder(bld);
-    return mod;
-}
-
-static LLVMModuleRef build_reshape_op(LLVMContextRef ctx, const char* fn_name, int64_t n_elems) {
-    LLVMKernel k       = begin_kernel(ctx, fn_name, DTYPE_FLOAT32, 2, 1);
-    LLVMValueRef fn    = k.fn;
-    LLVMBuilderRef bld = k.bld;
-    LLVMTypeRef f32 = k.f32, i64 = k.i64;
-
-    LLVMValueRef in_p = LLVMGetParam(fn, 0);
-    LLVMValueRef out  = LLVMGetParam(fn, 1);
-    LLVMValueRef n    = LLVMConstInt(i64, (unsigned long long)n_elems, 0);
-
-    LoopInfo loop = emit_loop(bld, ctx, fn, LLVMConstInt(i64, 0, 0), n, "copy");
-    LLVMValueRef v =
-        LLVMBuildLoad2(bld, f32, LLVMBuildGEP2(bld, f32, in_p, &loop.i, 1, "pin"), "v");
-    LLVMBuildStore(bld, v, LLVMBuildGEP2(bld, f32, out, &loop.i, 1, "pout"));
-    return end_loop_kernel(&k, &loop);
-}
-
 /**
  * Build an LLVM module computing the matrix product C = A * B.
  * @param ctx (LLVMContextRef)
@@ -1275,6 +1200,16 @@ static bool is_unary_op(UOpType t) {
 }
 
 /**
+ * True for the libm ops the interpreter vectorizes, which LLVM would call one element at a time.
+ * @param t (UOpType)
+ * @return (bool)
+ */
+static bool has_vector_libm(UOpType t) {
+    return t == UOP_LOG || t == UOP_SIN || t == UOP_TANH || t == UOP_SIGMOID ||
+           (t == UOP_EXP && cml_flag(CML_FLAG_TRANSCENDENTAL) < 2);
+}
+
+/**
  * True for the reductions the JIT builds; SUM/MEAN run on the shared pairwise kernel instead.
  * @param t (UOpType)
  * @return (bool)
@@ -1487,6 +1422,9 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             return JIT_UNHANDLED;
     }
 
+    if (edt == DTYPE_FLOAT32 && has_vector_libm(type))
+        return JIT_UNHANDLED;
+
     if (type == UOP_CONV2D || type == UOP_STRIDE || type == UOP_SLICE ||
         cml_ir_node_host_fused(node))
         return JIT_UNHANDLED;
@@ -1576,18 +1514,14 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         }
         s0 = (int64_t)out->numel;
         s1 = (int64_t)inp->shape[inp->ndim - 1];
-    } else if (type == UOP_PERMUTE) {
-        PermuteParams* _pp = (PermuteParams*)node->params;
-        if (node->num_inputs < 1 || !node->inputs[0]->data || node->inputs[0]->ndim != 2 || !_pp ||
-            !_pp->perm || _pp->num_dims != 2 || _pp->perm[0] != 1 || _pp->perm[1] != 0)
-            return JIT_UNHANDLED;
-        s0 = (int64_t)node->inputs[0]->shape[0];
-        s1 = (int64_t)node->inputs[0]->shape[1];
     } else if (type == UOP_RESHAPE) {
-        if (node->num_inputs < 1 || !node->inputs[0]->data)
+        if (node->num_inputs < 1 || !node->inputs[0]->data || node->inputs[0]->numel != out->numel)
             return JIT_UNHANDLED;
-        s0 = (int64_t)out->numel;
-        s1 = (int64_t)node->inputs[0]->numel;
+        if (out->data != node->inputs[0]->data)
+            threadpool_memcpy(out->data, node->inputs[0]->data, out->numel * sizeof(float));
+        node->is_executed = true;
+        out->is_executed  = true;
+        return 0;
     } else {
         LOG_DEBUG("LLVM: Unsupported op %d, CPU fallback", type);
         return JIT_UNHANDLED;
@@ -1630,10 +1564,6 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
             mod = build_where_op(kern_ctx, fn_name, s0, s1, s2, s3);
         } else if (type == UOP_GATHER) {
             mod = build_gather_op(kern_ctx, fn_name, s0, s1);
-        } else if (type == UOP_PERMUTE) {
-            mod = build_permute_2d(kern_ctx, fn_name, s0, s1);
-        } else if (type == UOP_RESHAPE) {
-            mod = build_reshape_op(kern_ctx, fn_name, s0);
         }
 
         if (!mod) {
@@ -1679,12 +1609,9 @@ static int llvm_execute_node(CMLLLVMBackend* backend, struct IRNode* node) {
         jv_run((void*)fn, dst, (int64_t)out->numel, p ? p->value : 0.0f);
     } else if (type == UOP_WHERE) {
         jw_run((void*)fn, in[0], in[1], in[2], dst, s0, s1, s2, s3);
-    } else if (type == UOP_GATHER) {
+    } else {
         typedef void (*gfn_t)(float*, float*, float*, int64_t, int64_t);
         ((gfn_t)(void*)fn)(in[0], in[1], dst, s0, s1);
-    } else {
-        typedef void (*cfn_t)(float*, float*, int64_t, int64_t);
-        ((cfn_t)(void*)fn)(in[0], dst, s0, s1);
     }
 
     node->is_executed = true;
