@@ -462,6 +462,16 @@ int module_save(Module* module, const char* filepath) {
 }
 
 /**
+ * Name of the i-th load target, or NULL.
+ * @param targets (const void*) - NamedBuffer array
+ * @param i (int)
+ * @return (const char*)
+ */
+static const char* target_name_at(const void* targets, int i) {
+    return ((const NamedBuffer*)targets)[i].name;
+}
+
+/**
  * Load count tensor records into targets by name or index; -1 on error or if a target is unfilled.
  * @param file (FILE*)
  * @param count (int)
@@ -475,7 +485,9 @@ static int load_named_records(FILE* file, int count, NamedBuffer* targets, int n
     bool* loaded = cml_calloc((size_t)(num_targets > 0 ? num_targets : 1), 1);
     if (!loaded)
         return -1;
-    int rc = 0;
+    int rc             = 0;
+    CMLNameIndex index = {0};
+    cml_name_index_sync(&index, target_name_at, targets, num_targets);
     for (int i = 0; i < count; i++) {
         int32_t name_len = 0;
         if (fread(&name_len, sizeof(int32_t), 1, file) != 1 || name_len < 0) {
@@ -503,11 +515,7 @@ static int load_named_records(FILE* file, int count, NamedBuffer* targets, int n
         }
         int target = -1;
         if (name) {
-            for (int j = 0; j < num_targets; j++)
-                if (targets[j].name && strcmp(targets[j].name, name) == 0) {
-                    target = j;
-                    break;
-                }
+            target = cml_name_index_find(&index, target_name_at, targets, num_targets, name);
         } else if (i < num_targets) {
             target = i;
         }
@@ -520,6 +528,7 @@ static int load_named_records(FILE* file, int count, NamedBuffer* targets, int n
         cml_free(name);
         tensor_free(record);
     }
+    cml_name_index_reset(&index);
     for (int j = 0; rc == 0 && j < num_targets; j++) {
         if (targets[j].tensor && !loaded[j]) {
             LOG_ERROR("Missing %s '%s' in model file", what,

@@ -11,6 +11,14 @@
 #define SD_INIT_CAP 32
 
 /**
+ * Key of a state dict's i-th entry.
+ * @param sd (const void*)
+ * @param i (int)
+ * @return (const char*)
+ */
+static const char* key_at(const void* sd, int i) { return ((const StateDict*)sd)->entries[i].key; }
+
+/**
  * Allocate an empty state dict with an initial entry capacity; NULL on OOM.
  * @return (StateDict*)
  */
@@ -39,6 +47,7 @@ void nn_state_dict_free(StateDict* sd) {
     for (int i = 0; i < sd->count; ++i)
         cml_free(sd->entries[i].key);
 
+    cml_name_index_reset(&sd->index);
     cml_free(sd->entries);
     cml_free(sd);
 }
@@ -53,11 +62,10 @@ void nn_state_dict_free(StateDict* sd) {
 int nn_state_dict_set(StateDict* sd, const char* key, Tensor* value) {
     if (!sd || !key)
         return -1;
-    for (int i = 0; i < sd->count; ++i) {
-        if (strcmp(sd->entries[i].key, key) == 0) {
-            sd->entries[i].value = value;
-            return 0;
-        }
+    int i = cml_name_index_find(&sd->index, key_at, sd, sd->count, key);
+    if (i >= 0) {
+        sd->entries[i].value = value;
+        return 0;
     }
     if (sd->count >= sd->capacity) {
         int new_cap         = sd->capacity * 2;
@@ -72,6 +80,7 @@ int nn_state_dict_set(StateDict* sd, const char* key, Tensor* value) {
     if (!sd->entries[sd->count].key)
         return -1;
     ++sd->count;
+    cml_name_index_sync(&sd->index, key_at, sd, sd->count);
     return 0;
 }
 
@@ -84,10 +93,8 @@ int nn_state_dict_set(StateDict* sd, const char* key, Tensor* value) {
 Tensor* nn_state_dict_get(const StateDict* sd, const char* key) {
     if (!sd || !key)
         return NULL;
-    for (int i = 0; i < sd->count; ++i)
-        if (strcmp(sd->entries[i].key, key) == 0)
-            return sd->entries[i].value;
-    return NULL;
+    int i = cml_name_index_find(&sd->index, key_at, sd, sd->count, key);
+    return i < 0 ? NULL : sd->entries[i].value;
 }
 
 /**
@@ -99,15 +106,14 @@ Tensor* nn_state_dict_get(const StateDict* sd, const char* key) {
 int nn_state_dict_remove(StateDict* sd, const char* key) {
     if (!sd || !key)
         return 0;
-    for (int i = 0; i < sd->count; ++i) {
-        if (strcmp(sd->entries[i].key, key) == 0) {
-            cml_free(sd->entries[i].key);
-            sd->entries[i] = sd->entries[sd->count - 1];
-            --sd->count;
-            return 1;
-        }
-    }
-    return 0;
+    int i = cml_name_index_find(&sd->index, key_at, sd, sd->count, key);
+    if (i < 0)
+        return 0;
+    cml_name_index_reset(&sd->index);
+    cml_free(sd->entries[i].key);
+    sd->entries[i] = sd->entries[sd->count - 1];
+    --sd->count;
+    return 1;
 }
 
 /**

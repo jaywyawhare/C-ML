@@ -3,6 +3,7 @@
 #include "tensor/dtype_access.h"
 #include "core/serialization.h"
 #include "core/logging.h"
+#include "core/name_index.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,7 +11,6 @@
 #include "alloc/cml_allocator.h"
 
 #define GGUF_VERSION 3
-#define MAX_TENSORS 4096
 #define GGUF_MAX_DIMS 8
 #define GGUF_MAX_ARRAY_DEPTH 8
 #define GGUF_DEFAULT_ALIGNMENT 32
@@ -47,6 +47,8 @@ struct GGUFContext {
     uint8_t* write_data;
     size_t write_data_size;
     size_t write_data_cap;
+    int tensors_cap;
+    CMLNameIndex index;
 };
 
 static const struct {
@@ -403,6 +405,16 @@ static int scalar_int(GGUFContext* ctx, const char* key, int fallback) {
 }
 
 /**
+ * Name of the i-th tensor record, or NULL.
+ * @param ctx (const void*) - GGUFContext
+ * @param i (int)
+ * @return (const char*)
+ */
+static const char* tensor_name_at(const void* ctx, int i) {
+    return ((const GGUFContext*)ctx)->tensors[i].name;
+}
+
+/**
  * Open a GGUF file, reading tokenizer metadata and tensor descriptors.
  * @param filepath (const char*)
  * @return (GGUFContext*)
@@ -524,6 +536,7 @@ GGUFContext* gguf_open_read(const char* filepath) {
     long pos = ftell(f);
     if (pos < 0)
         goto malformed;
+    cml_name_index_sync(&ctx->index, tensor_name_at, ctx, ctx->num_tensors);
     ctx->data_offset = ((uint64_t)pos + ctx->alignment - 1) & ~(uint64_t)(ctx->alignment - 1);
 
     return ctx;
@@ -545,10 +558,9 @@ GGUFContext* gguf_open_write(const char* filepath) {
         return NULL;
     ctx->filepath       = cml_strdup(filepath);
     ctx->is_write       = true;
-    ctx->tensors        = cml_calloc(MAX_TENSORS, sizeof(GGUFTensorInfo));
     ctx->write_data_cap = 4096;
     ctx->write_data     = cml_malloc(ctx->write_data_cap);
-    if (!ctx->tensors || !ctx->write_data) {
+    if (!ctx->write_data) {
         gguf_close(ctx);
         return NULL;
     }
@@ -615,6 +627,7 @@ void gguf_close(GGUFContext* ctx) {
         }
         cml_free(ctx->tensors);
     }
+    cml_name_index_reset(&ctx->index);
     free_string_list(ctx->tok.tokens, ctx->tok.num_tokens);
     free_string_list(ctx->tok.merges, ctx->tok.num_merges);
     cml_free(ctx->tok.scores);
@@ -673,10 +686,7 @@ const char* gguf_get_tensor_name(GGUFContext* ctx, int index) {
  * @return (int)
  */
 static int find_tensor(GGUFContext* ctx, const char* name) {
-    for (int i = 0; i < ctx->num_tensors; i++)
-        if (ctx->tensors[i].name && strcmp(ctx->tensors[i].name, name) == 0)
-            return i;
-    return -1;
+    return cml_name_index_find(&ctx->index, tensor_name_at, ctx, ctx->num_tensors, name);
 }
 
 /**
@@ -829,8 +839,14 @@ Tensor* gguf_read_linear(GGUFContext* ctx, const char* name) { return gguf_read(
 int gguf_write_tensor(GGUFContext* ctx, const char* name, Tensor* tensor) {
     if (!ctx || !name || !tensor || !ctx->is_write)
         return -1;
-    if (ctx->write_count >= MAX_TENSORS)
-        return -1;
+    if (ctx->write_count >= ctx->tensors_cap) {
+        int cap               = ctx->tensors_cap ? ctx->tensors_cap * 2 : 64;
+        GGUFTensorInfo* grown = cml_realloc(ctx->tensors, (size_t)cap * sizeof(GGUFTensorInfo));
+        if (!grown)
+            return -1;
+        ctx->tensors     = grown;
+        ctx->tensors_cap = cap;
+    }
 
     GGUFTensorType type;
     if (!dtype_to_gguf_type(tensor->dtype, &type) || tensor->ndim > GGUF_MAX_DIMS) {

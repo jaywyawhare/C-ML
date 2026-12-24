@@ -384,6 +384,7 @@ ffi.cdef(
         struct Module** children;
         int num_children;
         int children_capacity;
+        ...;
     } Module;
 
     // Opaque struct typedefs (Python only uses pointers to these)

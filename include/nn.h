@@ -3,6 +3,7 @@
 
 #include "tensor/tensor.h"
 #include "core/logging.h"
+#include "core/name_index.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,10 @@ typedef struct Module {
     struct Module** children;
     int num_children;
     int children_capacity;
+
+    CMLNameIndex parameter_index;
+    CMLNameIndex buffer_index;
+    size_t track_slot;
 } Module;
 
 int module_add_buffer(Module* module, Tensor* tensor, const char* name);

@@ -2,14 +2,13 @@
 #include "core/serialization.h"
 #include "core/logging.h"
 #include "core/json.h"
+#include "core/name_index.h"
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "alloc/cml_allocator.h"
-
-#define MAX_TENSORS 4096
 
 typedef struct SafeTensorInfo {
     char* name;
@@ -32,6 +31,8 @@ struct SafeTensorsContext {
     uint8_t* write_data;
     size_t write_data_size;
     size_t write_data_cap;
+    int tensors_cap;
+    CMLNameIndex index;
 };
 
 /**
@@ -114,16 +115,23 @@ static bool safetensor_str_to_dtype(const char* str, DType* out) {
 }
 
 /**
+ * Name of the i-th tensor record, or NULL.
+ * @param ctx (const void*) - SafeTensorsContext
+ * @param i (int)
+ * @return (const char*)
+ */
+static const char* tensor_name_at(const void* ctx, int i) {
+    return ((const SafeTensorsContext*)ctx)->tensors[i].name;
+}
+
+/**
  * Index of the tensor called `name` in an opened-for-read file, or -1 if absent.
  * @param ctx (SafeTensorsContext*)
  * @param name (const char*)
  * @return (int)
  */
 static int find_tensor(SafeTensorsContext* ctx, const char* name) {
-    for (int i = 0; i < ctx->num_tensors; i++)
-        if (ctx->tensors[i].name && strcmp(ctx->tensors[i].name, name) == 0)
-            return i;
-    return -1;
+    return cml_name_index_find(&ctx->index, tensor_name_at, ctx, ctx->num_tensors, name);
 }
 
 /**
@@ -208,12 +216,6 @@ SafeTensorsContext* safetensors_open_read(const char* filepath) {
     ctx->filepath    = cml_strdup(filepath);
     ctx->is_write    = false;
     ctx->header_size = header_size;
-    ctx->tensors     = cml_calloc(MAX_TENSORS, sizeof(SafeTensorInfo));
-    if (!ctx->tensors) {
-        cml_free(header);
-        safetensors_close(ctx);
-        return NULL;
-    }
 
     char err[128];
     CMLJsonValue* root = cml_json_parse(header, header_size, err, sizeof(err));
@@ -223,14 +225,17 @@ SafeTensorsContext* safetensors_open_read(const char* filepath) {
                   root ? "wrong type" : err);
         goto malformed;
     }
+    ctx->tensors = cml_calloc(root->count + 1, sizeof(SafeTensorInfo));
+    if (!ctx->tensors || root->count > INT_MAX)
+        goto malformed;
     for (size_t m = 0; m < root->count; m++) {
         const char* name = cml_json_key_at(root, m);
         if (strcmp(name, "__metadata__") == 0)
             continue;
         if (strlen(name) != root->key_lengths[m] || find_tensor(ctx, name) >= 0 ||
-            ctx->num_tensors >= MAX_TENSORS ||
             !parse_tensor_info(&root->items[m], name, &ctx->tensors[ctx->num_tensors++]))
             goto malformed;
+        cml_name_index_sync(&ctx->index, tensor_name_at, ctx, ctx->num_tensors);
     }
     cml_json_free(root);
     return ctx;
@@ -253,10 +258,9 @@ SafeTensorsContext* safetensors_open_write(const char* filepath) {
         return NULL;
     ctx->filepath       = cml_strdup(filepath);
     ctx->is_write       = true;
-    ctx->tensors        = cml_calloc(MAX_TENSORS, sizeof(SafeTensorInfo));
     ctx->write_data_cap = 4096;
     ctx->write_data     = cml_malloc(ctx->write_data_cap);
-    if (!ctx->tensors || !ctx->write_data) {
+    if (!ctx->write_data) {
         safetensors_close(ctx);
         return NULL;
     }
@@ -340,6 +344,7 @@ void safetensors_close(SafeTensorsContext* ctx) {
         }
         cml_free(ctx->tensors);
     }
+    cml_name_index_reset(&ctx->index);
     cml_free(ctx->filepath);
     cml_free(ctx->write_data);
     cml_free(ctx);
@@ -419,8 +424,16 @@ Tensor* safetensors_read_tensor(SafeTensorsContext* ctx, const char* name) {
 int safetensors_write_tensor(SafeTensorsContext* ctx, const char* name, Tensor* tensor) {
     if (!ctx || !name || !tensor || !ctx->is_write)
         return -1;
-    if (ctx->write_count >= MAX_TENSORS || tensor->ndim > 8)
+    if (tensor->ndim > 8)
         return -1;
+    if (ctx->write_count >= ctx->tensors_cap) {
+        int cap               = ctx->tensors_cap ? ctx->tensors_cap * 2 : 64;
+        SafeTensorInfo* grown = cml_realloc(ctx->tensors, (size_t)cap * sizeof(SafeTensorInfo));
+        if (!grown)
+            return -1;
+        ctx->tensors     = grown;
+        ctx->tensors_cap = cap;
+    }
 
     const char* dtype_str = dtype_to_safetensor_str(tensor->dtype);
     if (!dtype_str) {

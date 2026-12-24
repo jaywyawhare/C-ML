@@ -124,6 +124,8 @@ static void module_list_adopt_params(ModuleList* list, Module* module, int index
  * @return void
  */
 static void container_clear_params(Module* container) {
+    cml_name_index_reset(&container->parameter_index);
+    cml_name_index_reset(&container->buffer_index);
     for (int i = 0; i < container->num_parameters; i++) {
         Parameter* p = container->parameters[i];
         if (!p)

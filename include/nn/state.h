@@ -19,6 +19,7 @@ typedef struct StateDict {
     StateDictEntry* entries;
     int count;
     int capacity;
+    CMLNameIndex index;
 } StateDict;
 
 StateDict* nn_state_dict_create(void);

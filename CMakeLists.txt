@@ -288,6 +288,7 @@ set(CORE_SOURCES
     src/core/experiment.c
     src/core/serialization.c
     src/core/gguf.c
+    src/core/name_index.c
     src/core/safetensors.c
     src/core/json.c
     src/core/cleanup.c

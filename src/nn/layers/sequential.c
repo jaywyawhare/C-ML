@@ -114,6 +114,8 @@ int sequential_add(Sequential* seq, Module* module) {
         seq->capacity = new_capacity;
     }
 
+    extern void cml_untrack_module(Module*);
+    cml_untrack_module(module);
     seq->modules[seq->num_modules] = module;
     module_add_child((Module*)seq, module);
     int module_index = seq->num_modules;

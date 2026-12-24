@@ -98,13 +98,40 @@ static void ptr_table_reset(PtrTable* t) {
 }
 
 /**
+ * Close the gaps left by untracked modules once they fill at least half of a full table.
+ * @return (void)
+ */
+static void compact_tracked_modules(void) {
+    PtrTable* t = &g_tracked_modules;
+    size_t live = 0;
+    for (size_t i = 0; i < t->count; i++)
+        live += t->items[i] != NULL;
+    if (live > t->capacity / 2)
+        return;
+    live = 0;
+    for (size_t i = 0; i < t->count; i++) {
+        Module* m = t->items[i];
+        if (!m)
+            continue;
+        t->items[live++] = m;
+        m->track_slot    = live;
+    }
+    t->count = live;
+}
+
+/**
  * Register a module for automatic teardown at cleanup/at-exit.
  * @param module (Module*)
  * @return (void)
  */
 void cml_track_module(Module* module) {
-    if (module && g_cml_initialized)
-        ptr_table_add(&g_tracked_modules, module);
+    if (!module || !g_cml_initialized)
+        return;
+    if (g_tracked_modules.count == g_tracked_modules.capacity)
+        compact_tracked_modules();
+    size_t before = g_tracked_modules.count;
+    ptr_table_add(&g_tracked_modules, module);
+    module->track_slot = g_tracked_modules.count > before ? g_tracked_modules.count : 0;
 }
 
 /**
@@ -112,7 +139,15 @@ void cml_track_module(Module* module) {
  * @param module (Module*)
  * @return (void)
  */
-void cml_untrack_module(Module* module) { ptr_table_remove(&g_tracked_modules, module); }
+void cml_untrack_module(Module* module) {
+    if (!module || !module->track_slot)
+        return;
+    PtrTable* t                      = &g_tracked_modules;
+    t->items[module->track_slot - 1] = NULL;
+    module->track_slot               = 0;
+    while (t->count > 0 && !t->items[t->count - 1])
+        t->count--;
+}
 
 /**
  * Register an optimizer for automatic teardown at cleanup/at-exit.

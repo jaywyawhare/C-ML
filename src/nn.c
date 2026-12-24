@@ -43,6 +43,27 @@ static int realize_module_tensor(Tensor* tensor, const char* caller, const char*
 }
 
 /**
+ * Name of a module's i-th parameter, or NULL if the slot or name is empty.
+ * @param module (const void*)
+ * @param i (int)
+ * @return (const char*)
+ */
+static const char* parameter_name_at(const void* module, int i) {
+    const Parameter* p = ((const Module*)module)->parameters[i];
+    return p ? p->name : NULL;
+}
+
+/**
+ * Name of a module's i-th buffer, or NULL.
+ * @param module (const void*)
+ * @param i (int)
+ * @return (const char*)
+ */
+static const char* buffer_name_at(const void* module, int i) {
+    return ((const Module*)module)->buffer_names[i];
+}
+
+/**
  * Register a borrowed non-trainable buffer by name; returns -1 on a duplicate name or error.
  * @param module (Module*)
  * @param tensor (Tensor*)
@@ -55,7 +76,8 @@ int module_add_buffer(Module* module, Tensor* tensor, const char* name) {
     if (realize_module_tensor(tensor, __func__, name) != 0)
         return -1;
 
-    if (module_get_buffer(module, name)) {
+    if (cml_name_index_find(&module->buffer_index, buffer_name_at, module, module->num_buffers,
+                            name) >= 0) {
         LOG_WARNING("Buffer '%s' already exists in module '%s'", name, module->name);
         return -1;
     }
@@ -83,6 +105,7 @@ int module_add_buffer(Module* module, Tensor* tensor, const char* name) {
     module->buffers[module->num_buffers]      = tensor;
     module->buffer_names[module->num_buffers] = copy;
     module->num_buffers++;
+    cml_name_index_sync(&module->buffer_index, buffer_name_at, module, module->num_buffers);
     return 0;
 }
 
@@ -96,11 +119,9 @@ Tensor* module_get_buffer(Module* module, const char* name) {
     if (!module || !name)
         return NULL;
     module_sync(module);
-    for (int i = 0; i < module->num_buffers; i++) {
-        if (module->buffer_names[i] && strcmp(module->buffer_names[i], name) == 0)
-            return module->buffers[i];
-    }
-    return NULL;
+    int i = cml_name_index_find(&module->buffer_index, buffer_name_at, module, module->num_buffers,
+                                name);
+    return i < 0 ? NULL : module->buffers[i];
 }
 
 /**
@@ -130,6 +151,9 @@ int module_init(Module* module, const char* name, ForwardFn forward, FreeFn free
     module->children            = NULL;
     module->num_children        = 0;
     module->children_capacity   = 0;
+    module->parameter_index     = (CMLNameIndex){0};
+    module->buffer_index        = (CMLNameIndex){0};
+    module->track_slot          = 0;
     module->training            = true;
     module->user_data           = NULL;
     module->version             = "1.0.0";
@@ -169,6 +193,9 @@ void module_free(Module* module) {
 
     cml_untrack_module(module);
     training_metrics_forget(module);
+
+    cml_name_index_reset(&module->parameter_index);
+    cml_name_index_reset(&module->buffer_index);
 
     void (*specialized_free)(Module*) = module->free;
 
@@ -277,6 +304,8 @@ int module_add_parameter(Module* module, Tensor* tensor, const char* name, bool 
 
     module->parameters[module->num_parameters] = param;
     module->num_parameters++;
+    cml_name_index_sync(&module->parameter_index, parameter_name_at, module,
+                        module->num_parameters);
 
     LOG_DEBUG("Added parameter '%s' to module '%s' (total: %d)", name, module->name,
               module->num_parameters);
@@ -318,15 +347,9 @@ Parameter* module_get_parameter(Module* module, const char* name) {
     if (!module || !name)
         return NULL;
 
-    for (int i = 0; i < module->num_parameters; i++) {
-        if (module->parameters[i] && module->parameters[i]->name) {
-            if (strcmp(module->parameters[i]->name, name) == 0) {
-                return module->parameters[i];
-            }
-        }
-    }
-
-    return NULL;
+    int i = cml_name_index_find(&module->parameter_index, parameter_name_at, module,
+                                module->num_parameters, name);
+    return i < 0 ? NULL : module->parameters[i];
 }
 
 /**
