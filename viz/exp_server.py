@@ -225,6 +225,16 @@ def q(sql, args=()):
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
+def _arg(qs, name, default=""):
+    """First value of a query-string parameter."""
+    return qs.get(name, [default])[0]
+
+
+def _config_and_summary(r, metrics):
+    """Decode a run row's config, and its summary overlaid with the latest metrics."""
+    return json.loads(r["config"] or "{}"), {**json.loads(r["summary"] or "{}"), **metrics}
+
+
 def _run_summary(rid):
     """Last value of every scalar key for a run (used for run table + sidebar)."""
     s = q("""SELECT name, value FROM scalars WHERE run=? AND step=
@@ -247,28 +257,26 @@ def api_runs(_):
     rows = q("SELECT * FROM runs ORDER BY created")
     latest = _all_run_summaries()
     for r in rows:
-        r["config"] = json.loads(r["config"] or "{}")
+        r["config"], r["summary"] = _config_and_summary(r, latest.get(r["id"], {}))
         r["tags"] = json.loads(r["tags"] or "[]")
-        r["summary"] = {**json.loads(r["summary"] or "{}"), **latest.get(r["id"], {})}
     return rows
 
 
 def api_overview(qs):
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     rows = q("SELECT * FROM runs WHERE id=?", (rid,))
     if not rows:
         return {}
     r = rows[0]
-    r["config"] = json.loads(r["config"] or "{}")
+    r["config"], r["summary"] = _config_and_summary(r, _run_summary(rid))
     r["tags"] = json.loads(r["tags"] or "[]")
-    r["summary"] = {**json.loads(r["summary"] or "{}"), **_run_summary(rid)}
     r["n_scalars"] = q("SELECT COUNT(*) c FROM scalars WHERE run=?", (rid,))[0]["c"]
     r["n_metrics"] = q("SELECT COUNT(DISTINCT name) c FROM scalars WHERE run=?", (rid,))[0]["c"]
     return r
 
 
 def api_logs(qs):
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     p = os.path.join(RUNS_DIR, rid, "console.log")
     return {"text": open(p).read() if os.path.isfile(p) else ""}
 
@@ -282,8 +290,8 @@ def api_table(_):
 
 
 def api_export(qs):
-    rid = qs.get("run", [""])[0]
-    keys = [x for x in (qs.get("keys", [""])[0].split(",")) if x] or \
+    rid = _arg(qs, "run")
+    keys = [x for x in (_arg(qs, "keys").split(",")) if x] or \
            [x["name"] for x in q("SELECT DISTINCT name FROM scalars WHERE run=?", (rid,))]
     steps = {}
     for k in keys:
@@ -308,14 +316,10 @@ def _pearson(xs, ys):
 
 def api_importance(qs):
     """Correlation of each numeric hyperparameter with a target metric across a sweep."""
-    sid = qs.get("id", [""])[0]
-    target = qs.get("target", ["best_val_accuracy"])[0]
+    sid = _arg(qs, "id")
+    target = _arg(qs, "target", "best_val_accuracy")
     rows = q("SELECT id, config, summary FROM runs WHERE sweep=?", (sid,))
-    runs = []
-    for r in rows:
-        cfg = json.loads(r["config"] or "{}")
-        summ = {**json.loads(r["summary"] or "{}"), **_run_summary(r["id"])}
-        runs.append((cfg, summ))
+    runs = [_config_and_summary(r, _run_summary(r["id"])) for r in rows]
     tvals = [s.get(target) for _, s in runs]
     if any(v is None for v in tvals) or len(runs) < 2:
         return {"target": target, "importance": [], "note": "need >=2 runs with the target metric"}
@@ -335,8 +339,8 @@ def api_keys(_):
 
 
 def api_metrics(qs):
-    runs = [x for x in (qs.get("runs", [""])[0].split(",")) if x]
-    keys = [x for x in (qs.get("keys", [""])[0].split(",")) if x]
+    runs = [x for x in (_arg(qs, "runs").split(",")) if x]
+    keys = [x for x in (_arg(qs, "keys").split(",")) if x]
     out = {}
     for rid in runs:
         out[rid] = {}
@@ -347,28 +351,28 @@ def api_metrics(qs):
 
 
 def api_histograms(qs):
-    rid = qs.get("run", [""])[0]
-    name = qs.get("name", [""])[0]
+    rid = _arg(qs, "run")
+    name = _arg(qs, "name")
     return q("SELECT step, mn, mx, counts FROM hists WHERE run=? AND name=? ORDER BY step", (rid, name))
 
 
 def api_histkeys(qs):
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     return [x["name"] for x in q("SELECT DISTINCT name FROM hists WHERE run=? ORDER BY name", (rid,))]
 
 
 def api_system(qs):
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     return q("SELECT step, cpu, rss, wall FROM systemm WHERE run=? ORDER BY step", (rid,))
 
 
 def api_media(qs):
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     return q("SELECT kind, name, step, w, h, path, csv FROM media WHERE run=?", (rid,))
 
 
 def api_artifacts(qs):
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     return q("SELECT name, atype, path, size, hash, aliases FROM artifacts WHERE run=?", (rid,))
 
 
@@ -382,7 +386,7 @@ def api_registry(_):
 
 def api_alerts(qs):
     """Alerts for one run, or all runs (with run names) if no run given."""
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     if rid:
         return q("SELECT level, message, wall FROM alerts WHERE run=? ORDER BY wall", (rid,))
     return q("""SELECT a.level, a.message, a.wall, a.run, r.name AS run_name
@@ -391,7 +395,7 @@ def api_alerts(qs):
 
 def api_agg(qs):
     """Per-metric aggregation (last/min/max/mean) for a run's summary."""
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     out = {}
     for row in q("""SELECT name, MIN(value) mn, MAX(value) mx, AVG(value) av, COUNT(*) n
                     FROM scalars WHERE run=? GROUP BY name""", (rid,)):
@@ -404,8 +408,8 @@ def api_agg(qs):
 
 def api_group(qs):
     """Group runs by a config key; return mean±std of a metric per step, per group."""
-    key = qs.get("key", ["train/loss"])[0]
-    groupby = qs.get("groupby", ["optimizer"])[0]
+    key = _arg(qs, "key", "train/loss")
+    groupby = _arg(qs, "groupby", "optimizer")
     runs = q("SELECT id, config FROM runs")
     groups = {}
     for r in runs:
@@ -430,7 +434,7 @@ def api_group(qs):
 
 
 def api_curves(qs):
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     rows = q("SELECT name, xlabel, ylabel, xs, ys FROM curves WHERE run=?", (rid,))
     for r in rows:
         r["xs"] = json.loads(r["xs"]); r["ys"] = json.loads(r["ys"])
@@ -439,15 +443,14 @@ def api_curves(qs):
 
 def api_diff(qs):
     """Side-by-side diff of two runs: config + metric summary."""
-    a, b = qs.get("a", [""])[0], qs.get("b", [""])[0]
+    a, b = _arg(qs, "a"), _arg(qs, "b")
     def load(rid):
         rows = q("SELECT id, name, config, summary FROM runs WHERE id=?", (rid,))
         if not rows:
             return None
         r = rows[0]
-        return {"id": r["id"], "name": r["name"],
-                "config": json.loads(r["config"] or "{}"),
-                "summary": {**json.loads(r["summary"] or "{}"), **_run_summary(rid)}}
+        config, summary = _config_and_summary(r, _run_summary(rid))
+        return {"id": r["id"], "name": r["name"], "config": config, "summary": summary}
     ra, rb = load(a), load(b)
     if not ra or not rb:
         return {"error": "both a and b runs required"}
@@ -460,8 +463,8 @@ def api_diff(qs):
 
 
 def api_richtable(qs):
-    rid = qs.get("run", [""])[0]
-    name = qs.get("name", [""])[0]
+    rid = _arg(qs, "run")
+    name = _arg(qs, "name")
     rows = q("SELECT columns, rows FROM richtables WHERE run=? AND name=?", (rid, name))
     if not rows:
         return {"columns": [], "rows": []}
@@ -469,7 +472,7 @@ def api_richtable(qs):
 
 
 def api_richtable_list(qs):
-    rid = qs.get("run", [""])[0]
+    rid = _arg(qs, "run")
     return [r["name"] for r in q("SELECT DISTINCT name FROM richtables WHERE run=?", (rid,))]
 
 
@@ -548,7 +551,7 @@ def api_traces(_):
 
 
 def api_trace(qs):
-    tid = qs.get("id", [""])[0]
+    tid = _arg(qs, "id")
     for t in _files("traces"):
         if t["id"] == tid:
             return t
@@ -623,7 +626,7 @@ def api_delete(body):
 
 
 def api_sweep(qs):
-    sid = qs.get("id", [""])[0]
+    sid = _arg(qs, "id")
     rows = q("SELECT id, name, config FROM runs WHERE sweep=? ORDER BY created", (sid,))
     for r in rows:
         r["config"] = json.loads(r["config"] or "{}")
@@ -685,8 +688,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception as ex:
                 return self._send({"error": str(ex)}, code=500)
         if path == "/api/image":
-            rid = qs.get("run", [""])[0]
-            rel = qs.get("path", [""])[0]
+            rid = _arg(qs, "run")
+            rel = _arg(qs, "path")
             full = os.path.join(RUNS_DIR, rid, rel)
             if os.path.isfile(full) and os.path.abspath(full).startswith(os.path.abspath(RUNS_DIR)):
                 return self._send(open(full, "rb").read(), "application/octet-stream")

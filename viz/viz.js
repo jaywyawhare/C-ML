@@ -914,66 +914,6 @@ function renderModelArchitecture(modelSummary) {
   });
 }
 
-function transpileOp(op, backend, index) {
-  const { type, inputs, output } = op;
-  const in0 = inputs[0] || "in0", in1 = inputs[1] || "in1";
-  const out = output || `t${index !== undefined ? index : ""}`;
-
-  const gpuMap = {
-    ADD: `${out} = ${in0} + ${in1};`, SUB: `${out} = ${in0} - ${in1};`,
-    MUL: `${out} = ${in0} * ${in1};`, DIV: `${out} = ${in0} / ${in1};`,
-    NEG: `${out} = -${in0};`, RECIP: `${out} = 1.0f / ${in0};`,
-    EXP: `${out} = exp(${in0});`, LOG: `${out} = log(${in0});`,
-    SQRT: `${out} = sqrt(${in0});`, ABS: `${out} = abs(${in0});`,
-    SIN: `${out} = sin(${in0});`, COS: `${out} = cos(${in0});`,
-    MAX: `${out} = max(${in0}, ${in1});`, MIN: `${out} = min(${in0}, ${in1});`,
-    RELU: `${out} = max(${in0}, 0.0f);`,
-    SIGMOID: `${out} = 1.0f / (1.0f + exp(-${in0}));`,
-    UNKNOWN: `${out} = 1.0f / (1.0f + exp(-${in0}));`,
-    TANH: `${out} = tanh(${in0});`,
-    MATMUL: `// Matrix Multiplication\n    ${out} = 0.0f;\n    for (int k = 0; k < K; ++k) {\n        ${out} += ${in0}[row * K + k] * ${in1}[k * N + col];\n    }`,
-    MEAN: `// Reduction: Mean\n    float sum = 0.0f;\n    for (int j = 0; j < n; j++) sum += ${in0}[j];\n    ${out} = sum / (float)n;`,
-    SUM: `// Reduction: Sum\n    float sum = 0.0f;\n    for (int j = 0; j < n; j++) sum += ${in0}[j];\n    ${out} = sum;`,
-    FILL: `${out} = 0.0f; // Constant fill`,
-  };
-  const viewOps = ["PERMUTE", "RESHAPE", "EXPAND", "SLICE", "STRIDE"];
-  const cMap = {
-    ADD: `${out}[i] = ${in0}[i] + ${in1}[i];`, SUB: `${out}[i] = ${in0}[i] - ${in1}[i];`,
-    MUL: `${out}[i] = ${in0}[i] * ${in1}[i];`, DIV: `${out}[i] = ${in0}[i] / ${in1}[i];`,
-    NEG: `${out}[i] = -${in0}[i];`, RECIP: `${out}[i] = 1.0f / ${in0}[i];`,
-    EXP: `${out}[i] = expf(${in0}[i]);`, LOG: `${out}[i] = logf(${in0}[i]);`,
-    SQRT: `${out}[i] = sqrtf(${in0}[i]);`, ABS: `${out}[i] = fabsf(${in0}[i]);`,
-    SIN: `${out}[i] = sinf(${in0}[i]);`, COS: `${out}[i] = cosf(${in0}[i]);`,
-    MAX: `${out}[i] = fmaxf(${in0}[i], ${in1}[i]);`, MIN: `${out}[i] = fminf(${in0}[i], ${in1}[i]);`,
-    RELU: `${out}[i] = fmaxf(${in0}[i], 0.0f);`,
-    SIGMOID: `${out}[i] = 1.0f / (1.0f + expf(-${in0}[i]));`,
-    UNKNOWN: `${out}[i] = 1.0f / (1.0f + expf(-${in0}[i]));`,
-    TANH: `${out}[i] = tanhf(${in0}[i]);`,
-    MATMUL: `for (int m = 0; m < M; m++) {\n        for (int n = 0; n < N; n++) {\n            float sum = 0.0f;\n            for (int k = 0; k < K; k++) sum += ${in0}[m*K+k] * ${in1}[k*N+n];\n            ${out}[m*N+n] = sum;\n        }\n    }`,
-    MEAN: `float sum = 0.0f;\n        for (int j = 0; j < n; j++) sum += ${in0}[j];\n        ${out}[0] = sum / (float)n;`,
-    SUM: `float sum = 0.0f;\n        for (int j = 0; j < n; j++) sum += ${in0}[j];\n        ${out}[0] = sum;`,
-    FILL: `${out}[i] = 0.0f; // Constant fill`,
-  };
-  const simdMap = {
-    ADD: `_mm256_store_ps(${out}, _mm256_add_ps(_mm256_load_ps(${in0}), _mm256_load_ps(${in1})));`,
-    SUB: `_mm256_store_ps(${out}, _mm256_sub_ps(_mm256_load_ps(${in0}), _mm256_load_ps(${in1})));`,
-    MUL: `_mm256_store_ps(${out}, _mm256_mul_ps(_mm256_load_ps(${in0}), _mm256_load_ps(${in1})));`,
-    DIV: `_mm256_store_ps(${out}, _mm256_div_ps(_mm256_load_ps(${in0}), _mm256_load_ps(${in1})));`,
-    MAX: `_mm256_store_ps(${out}, _mm256_max_ps(_mm256_load_ps(${in0}), _mm256_load_ps(${in1})));`,
-    MIN: `_mm256_store_ps(${out}, _mm256_min_ps(_mm256_load_ps(${in0}), _mm256_load_ps(${in1})));`,
-    SQRT: `_mm256_store_ps(${out}, _mm256_sqrt_ps(_mm256_load_ps(${in0})));`,
-  };
-
-  if (viewOps.includes(type)) {
-    const tag = (backend === "c" || backend === "cpu" || backend === "c_simd") ? "View" : "View operation";
-    return `// ${tag}: ${type} (${backend === "c" || backend === "cpu" ? "zero-copy" : "memory layout change"})`;
-  }
-
-  if (backend === "c_simd") return simdMap[type] || `// ${type}: Scalar fallback needed for SIMD`;
-  if (backend === "c" || backend === "cpu") return cMap[type] || `// ${type}: Custom kernel`;
-  return gpuMap[type] || `// ${type}: Custom operation`;
-}
-
 const SIMD_OP = {
   ADD: (a, b) => `_mm256_add_ps(${a}, ${b})`,
   SUB: (a, b) => `_mm256_sub_ps(${a}, ${b})`,
@@ -2253,8 +2193,6 @@ function renderTrainingView() {
   })();
   const latestValidationAccuracy = d.validation_accuracy ?? d.val_accuracy ?? (completedValidationAccuracies.length > 0 ? completedValidationAccuracies[completedValidationAccuracies.length - 1] : null);
 
-  const learningRate = d.learning_rate ?? d.lr ?? d.current_lr ?? null;
-  const lrHistory = d.epoch_learning_rates || d.lr_history || d.learning_rate_history || null;
   const effectiveMaxEpochs = (d.early_stopped && d.actual_epochs)
     ? d.actual_epochs
     : Math.max(completedEpochs, completedValidationLosses.length, completedValidationAccuracies.length, completedTestingLosses.length, completedTestingAccuracies.length, d.num_epochs || completedEpochs);

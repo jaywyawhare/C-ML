@@ -44,6 +44,20 @@ const VizCharts = (() => {
     return pos.length ? Math.min(...pos) : 1e-6;
   }
 
+  function createPlot(container, W, H, M, x, y, xTicks, yAxis) {
+    const w = W - M.left - M.right, h = H - M.top - M.bottom;
+    const g = d3.select(container).append("svg").attr("width", W).attr("height", H)
+      .append("g").attr("transform", `translate(${M.left},${M.top})`);
+    g.append("g").attr("class", "grid").attr("transform", `translate(0,${h})`)
+      .call(d3.axisBottom(x).tickSize(-h).tickFormat(""));
+    g.append("g").attr("class", "grid")
+      .call(d3.axisLeft(y).tickSize(-w).tickFormat(""));
+    g.append("g").attr("class", "axis").attr("transform", `translate(0,${h})`)
+      .call(d3.axisBottom(x).ticks(xTicks).tickFormat(d3.format("d")));
+    g.append("g").attr("class", "axis").call(yAxis);
+    return g;
+  }
+
   function createDistributionChart(container, dist, opts) {
     const o = opts || {};
     container.innerHTML = "";
@@ -65,21 +79,12 @@ const VizCharts = (() => {
     const yMin = d3.min(lo), yMax = d3.max(hi);
     if (yMin == null || yMax == null) return;
 
-    const svg = d3.select(container).append("svg").attr("width", W).attr("height", H);
-    const g = svg.append("g").attr("transform", `translate(${MARGIN.left},${MARGIN.top})`);
-
     const x = d3.scaleLinear().domain([1, n]).range([0, w]);
     const pad = (yMax - yMin) * 0.05 || 1e-6;
     const y = d3.scaleLinear().domain([yMin - pad, yMax + pad]).range([h, 0]).nice();
 
-    g.append("g").attr("class", "grid").attr("transform", `translate(0,${h})`)
-      .call(d3.axisBottom(x).tickSize(-h).tickFormat(""));
-    g.append("g").attr("class", "grid")
-      .call(d3.axisLeft(y).tickSize(-w).tickFormat(""));
-    g.append("g").attr("class", "axis").attr("transform", `translate(0,${h})`)
-      .call(d3.axisBottom(x).ticks(Math.min(n, 10)).tickFormat(d3.format("d")));
-    g.append("g").attr("class", "axis")
-      .call(d3.axisLeft(y).ticks(6).tickFormat(tickLabel));
+    const g = createPlot(container, W, H, MARGIN, x, y, Math.min(n, 10),
+      d3.axisLeft(y).ticks(6).tickFormat(tickLabel));
 
     const color = o.color || SERIES.training;
     const band = (loArr, hiArr, opacity) => {
@@ -112,12 +117,17 @@ const VizCharts = (() => {
 
     container.innerHTML = "";
 
+    const suffix = isAccuracy ? "Accuracy" : "Loss";
+    const series = [
+      { label: "Training", key: "training" + suffix, color: SERIES.training, on: visible.training },
+      { label: "Testing", key: "testing" + suffix, color: SERIES.testing, on: visible.testing, dashed: true },
+      { label: "Validation", key: "validation" + suffix, color: SERIES.validation, on: visible.validation },
+    ].filter(s => s.on);
+
     chartData = downsample(chartData, opts.maxPoints || 1000);
 
     if (smoothing > 0) {
-      const keys = isAccuracy
-        ? ["trainingAccuracy", "testingAccuracy", "validationAccuracy"]
-        : ["trainingLoss", "testingLoss", "validationLoss"];
+      const keys = series.map(s => s.key);
       const smoothed = {};
       keys.forEach(k => { smoothed[k] = smoothSeries(chartData.map(d => d[k]), smoothing); });
       chartData = chartData.map((d, i) => {
@@ -136,22 +146,7 @@ const VizCharts = (() => {
 
     if (w <= 0 || h <= 0) return;
 
-    const svg = d3.select(container)
-      .append("svg")
-      .attr("width", W)
-      .attr("height", H);
-
-    const g = svg.append("g")
-      .attr("transform", `translate(${M.left},${M.top})`);
-
-    const trainKey = isAccuracy ? "trainingAccuracy" : "trainingLoss";
-    const testKey  = isAccuracy ? "testingAccuracy"  : "testingLoss";
-    const valKey   = isAccuracy ? "validationAccuracy": "validationLoss";
-
-    let yVals = [];
-    if (visible.training)   yVals = yVals.concat(chartData.map(d => d[trainKey]).filter(v => v != null));
-    if (visible.testing)    yVals = yVals.concat(chartData.map(d => d[testKey]).filter(v => v != null));
-    if (visible.validation) yVals = yVals.concat(chartData.map(d => d[valKey]).filter(v => v != null));
+    let yVals = series.flatMap(s => chartData.map(d => d[s.key]).filter(v => v != null));
     if (yVals.length === 0) yVals = [0, 1];
 
     const yMin = d3.min(yVals);
@@ -172,20 +167,6 @@ const VizCharts = (() => {
           .range([h, 0])
           .nice();
 
-    g.append("g")
-      .attr("class", "grid")
-      .attr("transform", `translate(0,${h})`)
-      .call(d3.axisBottom(x).tickSize(-h).tickFormat(""));
-
-    g.append("g")
-      .attr("class", "grid")
-      .call(d3.axisLeft(y).tickSize(-w).tickFormat(""));
-
-    g.append("g")
-      .attr("class", "axis")
-      .attr("transform", `translate(0,${h})`)
-      .call(d3.axisBottom(x).ticks(Math.min(chartData.length, 10)).tickFormat(d3.format("d")));
-
     const yTicks = y.ticks(6);
     const pctFmt = d3.format(`.${d3.precisionFixed(yTicks.length > 1 ? yTicks[1] - yTicks[0] : 1)}f`);
     const yAxis = isAccuracy
@@ -194,9 +175,7 @@ const VizCharts = (() => {
         ? d3.axisLeft(y).ticks(6, "~g")
         : d3.axisLeft(y).ticks(6);
 
-    g.append("g")
-      .attr("class", "axis")
-      .call(yAxis);
+    const g = createPlot(container, W, H, M, x, y, Math.min(chartData.length, 10), yAxis);
 
     const line = d3.line()
       .defined(d => d != null)
@@ -204,7 +183,7 @@ const VizCharts = (() => {
       .x((d, i) => x(chartData[i].epoch))
       .y(d => y(d));
 
-    function drawSeries(key, color, isDashed) {
+    function drawSeries({ key, color, dashed }) {
       const vals = chartData.map(d => d[key]);
       const defined = vals.map((v, i) => ({ v, i })).filter(d => d.v != null);
       if (defined.length === 0) return;
@@ -218,22 +197,13 @@ const VizCharts = (() => {
         .attr("stroke-linecap", "round")
         .attr("d", line);
 
-      if (isDashed) path.attr("stroke-dasharray", "6 4");
+      if (dashed) path.attr("stroke-dasharray", "6 4");
     }
 
-    const trainColor = SERIES.training;
-    const testColor  = SERIES.testing;
-    const valColor   = SERIES.validation;
-
-    if (visible.training)   drawSeries(trainKey, trainColor, false);
-    if (visible.testing)    drawSeries(testKey,  testColor,  true);
-    if (visible.validation) drawSeries(valKey,   valColor,   false);
+    series.forEach(drawSeries);
 
     const ends = [];
-    [[visible.training, trainKey, trainColor],
-     [visible.testing, testKey, testColor],
-     [visible.validation, valKey, valColor]].forEach(([on, key, color]) => {
-      if (!on) return;
+    series.forEach(({ key, color }) => {
       for (let i = chartData.length - 1; i >= 0; i--) {
         const v = chartData[i][key];
         if (v == null || !isFinite(v)) continue;
@@ -276,22 +246,15 @@ const VizCharts = (() => {
       .attr("fill", "none")
       .attr("pointer-events", "all");
 
-    const activeDots = [];
     const surfaceRing = tok("--bg-elev");
-    function addActiveDot(color) {
-      const dot = g.append("circle")
+    series.forEach(s => {
+      s.dot = g.append("circle")
         .attr("r", 5)
-        .attr("fill", color)
+        .attr("fill", s.color)
         .attr("stroke", surfaceRing)
         .attr("stroke-width", 2)
         .style("display", "none");
-      activeDots.push(dot);
-      return dot;
-    }
-
-    const trainDot = visible.training   ? addActiveDot(trainColor) : null;
-    const testDot  = visible.testing    ? addActiveDot(testColor)  : null;
-    const valDot   = visible.validation ? addActiveDot(valColor)   : null;
+    });
 
     overlay
       .on("mousemove", function(event) {
@@ -302,21 +265,12 @@ const VizCharts = (() => {
         if (!d) return;
 
         let lines = [`<b>Epoch: ${d.epoch}</b>`];
-        if (visible.training && d[trainKey] != null) {
-          const v = isAccuracy ? `${d[trainKey].toFixed(2)}%` : d[trainKey].toPrecision(4);
-          lines.push(`Training: ${v}`);
-          trainDot.attr("cx", x(d.epoch)).attr("cy", y(d[trainKey])).style("display", null);
-        }
-        if (visible.testing && d[testKey] != null) {
-          const v = isAccuracy ? `${d[testKey].toFixed(2)}%` : d[testKey].toPrecision(4);
-          lines.push(`Testing: ${v}`);
-          testDot.attr("cx", x(d.epoch)).attr("cy", y(d[testKey])).style("display", null);
-        }
-        if (visible.validation && d[valKey] != null) {
-          const v = isAccuracy ? `${d[valKey].toFixed(2)}%` : d[valKey].toPrecision(4);
-          lines.push(`Validation: ${v}`);
-          valDot.attr("cx", x(d.epoch)).attr("cy", y(d[valKey])).style("display", null);
-        }
+        series.forEach(({ label, key, dot }) => {
+          const v = d[key];
+          if (v == null) return;
+          lines.push(`${label}: ${isAccuracy ? `${v.toFixed(2)}%` : v.toPrecision(4)}`);
+          dot.attr("cx", x(d.epoch)).attr("cy", y(v)).style("display", null);
+        });
 
         tooltip.innerHTML = lines.join("<br>");
         tooltip.style.display = "block";
@@ -333,7 +287,7 @@ const VizCharts = (() => {
       })
       .on("mouseleave", function() {
         tooltip.style.display = "none";
-        activeDots.forEach(d => d.style("display", "none"));
+        series.forEach(s => s.dot.style("display", "none"));
       });
   }
 
@@ -343,6 +297,5 @@ const VizCharts = (() => {
     return ro;
   }
 
-  return { createChart, createDistributionChart, smoothSeries, downsample,
-           positiveFloor, observeResize, SERIES };
+  return { createChart, createDistributionChart, observeResize, SERIES };
 })();

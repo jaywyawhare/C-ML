@@ -1,9 +1,7 @@
 :root {
-
   --exp-topbar-h: 44px;
 }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font-size: var(--fs-300); }
+body { margin: 0; }
 .theme-toggle {
   align-self: center; cursor: pointer; user-select: none;
   font-size: var(--fs-200); color: var(--muted);
@@ -139,7 +137,6 @@ table.grid tr:hover td { background: var(--bg-elev2); }
 
 .axis text { fill: var(--muted); font-size: 10px; font-family: var(--font); }
 .axis path, .axis line { stroke: var(--border-2); }
-.grid-line { stroke: var(--grid-major); }
 
 .legend { display: flex; gap: var(--sp-3); flex-wrap: wrap; margin-top: 6px; max-height: 96px; overflow-y: auto; }
 .legend span { display: flex; align-items: center; gap: 5px; color: var(--text-dim); font-size: var(--fs-200); }
@@ -185,11 +182,9 @@ table.grid tr:hover td { background: var(--bg-elev2); }
   width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center;
   border-radius: var(--radius-sm);
 }
-.run-act:hover { background: var(--bg-elev2); }
-.run-act:hover { color: var(--text); }
+.run-act:hover { background: var(--bg-elev2); color: var(--text); }
 .run-act.on { color: var(--accent); }
 .hidden-run { opacity: 0.45; }
-.run-tags { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
 .tag {
   font-size: var(--fs-100); padding: 0 6px; border-radius: var(--radius-sm);
   background: var(--bg-elev2); color: var(--text-dim); border: 1px solid var(--border);

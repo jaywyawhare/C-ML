@@ -8,8 +8,6 @@
   <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="viz.css">
   <link rel="stylesheet" href="assets/styles/github-dark.min.css">
-  <!-- When embedded in the unified shell (?embed=1) the shell provides the
-       top-level nav, so hide this app's own topbar and let the panel fill. -->
   <style>
     html.embed .topbar { display: none !important; }
     html.embed, html.embed body, html.embed .app, html.embed .main-content { height: 100%; }
@@ -22,7 +20,6 @@
 <body>
   <div class="app">
     <div class="main-content">
-      <!-- Topbar -->
       <div class="topbar">
         <div class="topbar-logo">
           <div class="title">c-ml <span class="title-sep">/</span> viz</div>
@@ -43,25 +40,18 @@
         </div>
       </div>
 
-      <!-- Panel -->
       <div class="panel">
         <div class="panel-body">
-          <!-- Graph Tab -->
           <div id="tab-graph" class="tab-content active"></div>
-          <!-- Training Tab -->
           <div id="tab-training" class="tab-content"></div>
-          <!-- CodeGen Tab -->
           <div id="tab-codegen" class="tab-content"></div>
-          <!-- Rewrites Tab -->
           <div id="tab-rewrites" class="tab-content"></div>
-          <!-- Profile Tab -->
           <div id="tab-flamegraph" class="tab-content"></div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- Vendored libs -->
   <script src="assets/cytoscape.min.js"></script>
   <script src="assets/dagre.min.js"></script>
   <script src="assets/cytoscape-dagre.js"></script>
@@ -71,7 +61,6 @@
   <script src="assets/highlight.min.js"></script>
   <script src="assets/languages/c.min.js"></script>
 
-  <!-- App code -->
   <script src="tokens.js"></script>
   <script src="viz-charts.js"></script>
   <script src="viz.js"></script>

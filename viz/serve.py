@@ -133,18 +133,8 @@ class VizHandler(SimpleHTTPRequestHandler):
             self._json_response({"status": "ok"})
         elif path == "/status":
             self._handle_status()
-        elif path == "/graph":
-            self._handle_data("graph")
-        elif path == "/training":
-            self._handle_data("training")
-        elif path == "/model_architecture":
-            self._handle_data("model_architecture")
-        elif path == "/kernels":
-            self._handle_data("kernels")
-        elif path == "/flamegraph":
-            self._handle_data("flamegraph")
-        elif path == "/rewrites":
-            self._handle_data("rewrites")
+        elif path[1:] in DATA_FILES:
+            self._handle_data(path[1:])
         elif path == "/graph/stream":
             self._handle_sse("graph")
         elif path == "/training/stream":
@@ -242,25 +232,23 @@ class VizHandler(SimpleHTTPRequestHandler):
     def _sse_write(self, data: bytes):
         """Write an SSE data frame. Re-serializes as compact JSON to avoid
         multi-line issues (SSE requires each line prefixed with 'data: ')."""
-        try:
-            compact = json.dumps(json.loads(data), separators=(",", ":")).encode()
-            self.wfile.write(b"data: " + compact + b"\n\n")
-            self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            raise
+        compact = json.dumps(json.loads(data), separators=(",", ":")).encode()
+        self.wfile.write(b"data: " + compact + b"\n\n")
+        self.wfile.flush()
 
     def _json_response(self, obj, status=200):
         raw = json.dumps(obj, separators=(",", ":")).encode()
         self._send_bytes(raw, "application/json", status=status)
 
-    def _send_bytes(self, raw: bytes, content_type: str, status=200, etag=None):
+    def _send_bytes(self, raw: bytes, content_type: str, status=200, etag=None,
+                    cache_control="private, max-age=1"):
         """Send bytes with optional GZip compression and ETag."""
         self.send_response(status)
         self.send_header("Content-Type", content_type)
 
         if etag:
             self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "private, max-age=1")
+            self.send_header("Cache-Control", cache_control)
 
         accept_encoding = self.headers.get("Accept-Encoding", "")
         if "gzip" in accept_encoding and len(raw) > 100:
@@ -305,23 +293,7 @@ class VizHandler(SimpleHTTPRequestHandler):
             return
 
         cache_control = "public, max-age=31536000, immutable" if "/assets/" in rel_path else "no-cache"
-
-        self.send_response(200)
-        self.send_header("Content-Type", ct)
-        self.send_header("ETag", etag)
-        self.send_header("Cache-Control", cache_control)
-
-        accept_encoding = self.headers.get("Accept-Encoding", "")
-        if "gzip" in accept_encoding and len(raw) > 100:
-            compressed = gzip.compress(raw, compresslevel=6)
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Length", str(len(compressed)))
-            self.end_headers()
-            self.wfile.write(compressed)
-        else:
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+        self._send_bytes(raw, ct, etag=etag, cache_control=cache_control)
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):

@@ -9,9 +9,6 @@
   <link rel="stylesheet" href="dashboard.css">
 </head>
 <body>
-  <!-- Unified top-level shell: one topbar + one server, each view is a same-origin
-       iframe (the Visualizer and Experiment-tracker apps declare colliding globals,
-       so they are isolated per-frame rather than merged onto one page). -->
   <header class="shell-topbar">
     <a class="shell-brand" href="#experiments" aria-label="C-ML home">
       <span class="shell-brand-name">c-ml</span>
@@ -38,11 +35,6 @@
   </header>
 
   <main class="shell-body">
-    <!-- Views: the experiment tracker + the visualizer, isolated same-origin frames. -->
-    <!-- No loading="lazy": these start display:none and the router assigns src
-         while they are still hidden, so a lazy frame can be judged permanently
-         out-of-viewport and never load. Deferral is already handled by the
-         router, which leaves src empty until a view is first activated. -->
     <iframe class="shell-frame" id="frame-experiments" title="Experiments"></iframe>
     <iframe class="shell-frame" id="frame-viz" title="Visualizer"></iframe>
     <div class="shell-empty" id="shell-empty" hidden></div>

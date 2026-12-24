@@ -31,8 +31,6 @@ const SECTIONS = [
 ];
 
 const sectionOf = (id) => SECTIONS.find(s => s.views.some(v => v.id === id)) || SECTIONS[0];
-const viewLabel = (id) => (SECTIONS.flatMap(s => s.views).find(v => v.id === id) || {}).label || id;
-const ALL_VIEW_IDS = SECTIONS.flatMap(s => s.views.map(v => v.id));
 
 const S = {
   runs: [],
@@ -67,6 +65,9 @@ function el(tag, attrs = {}, ...kids) {
   return e;
 }
 const api = (path) => fetch(path).then(r => r.json());
+const cardHead = (...kids) => el("h4", {}, el("span", { class: "accent" }), ...kids);
+const rightBadge = (text) => el("span", { class: "badge", style: { marginLeft: "auto" } }, text);
+const thead = (labels) => el("thead", {}, el("tr", {}, ...labels.map(h => el("th", {}, h))));
 
 async function boot() {
   S.theme = cmlTheme();
@@ -235,6 +236,15 @@ function render() {
   }[S.tab] || renderCharts)(c);
 }
 
+const loadMetrics = (runs, keys) =>
+  api(`/api/metrics?runs=${runs.map(r => r.id).join(",")}&keys=${keys.map(encodeURIComponent).join(",")}`);
+
+function metricSeries(metrics, runs, key) {
+  const series = {};
+  runs.forEach(r => { const d = (metrics[r.id] || {})[key] || []; if (d.length) series[r.id] = d; });
+  return series;
+}
+
 async function renderCharts(c) {
   const runs = selectedRuns();
   if (!runs.length) {
@@ -279,7 +289,7 @@ async function renderCharts(c) {
   if (S.groupBy) {
     const groupColors = {};
     for (const k of keys) {
-      const card = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), k, el("span", { class: "badge", style: { marginLeft: "auto" } }, "grouped by " + S.groupBy)));
+      const card = el("div", { class: "card" }, cardHead(k, rightBadge("grouped by " + S.groupBy)));
       const plot = el("div"); card.append(plot); grid.append(card);
       const gd = await api(`/api/group?key=${encodeURIComponent(k)}&groupby=${encodeURIComponent(S.groupBy)}`);
       const gnames = Object.keys(gd.groups);
@@ -291,18 +301,21 @@ async function renderCharts(c) {
   }
 
   const selAll = S.runs.filter(r => S.selected.has(r.id));
-  const metrics = await api(`/api/metrics?runs=${selAll.map(r => r.id).join(",")}&keys=${keys.map(encodeURIComponent).join(",")}`);
+  const metrics = await loadMetrics(selAll, keys);
   keys.forEach(k => {
-    const card = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), k));
+    const card = el("div", { class: "card" }, cardHead(k));
     const plot = el("div");
     card.append(plot);
     grid.append(card);
-    const series = {};
-    runs.forEach(r => { const d = (metrics[r.id] || {})[k] || []; if (d.length) series[r.id] = d; });
-    lineChart(plot, series, { logY: S.logY, xKey: S.xKey, smooth: S.smooth });
+    lineChart(plot, metricSeries(metrics, runs, k), { logY: S.logY, xKey: S.xKey, smooth: S.smooth });
     const legendIds = selAll.map(r => r.id).filter(id => ((metrics[id] || {})[k] || []).length);
     card.append(legend(legendIds));
   });
+}
+
+function drawAxes(svg, H, m, xAxis, yAxis) {
+  svg.append("g").attr("class", "axis").attr("transform", `translate(0,${H - m.b})`).call(xAxis);
+  svg.append("g").attr("class", "axis").attr("transform", `translate(${m.l},0)`).call(yAxis);
 }
 
 function bandChart(container, groups, colors, opts) {
@@ -315,8 +328,7 @@ function bandChart(container, groups, colors, opts) {
   const lo = d3.min(all, d => d.mean - d.std), hi = d3.max(all, d => d.mean + d.std);
   const y = (opts.logY ? d3.scaleLog().clamp(true) : d3.scaleLinear())
     .domain([opts.logY ? Math.max(1e-6, lo) : Math.min(0, lo), hi || 1]).range([H - m.b, m.t]).nice();
-  svg.append("g").attr("class", "axis").attr("transform", `translate(0,${H - m.b})`).call(d3.axisBottom(x).ticks(5).tickSizeOuter(0));
-  svg.append("g").attr("class", "axis").attr("transform", `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(5).tickFormat(d3.format("~g")));
+  drawAxes(svg, H, m, d3.axisBottom(x).ticks(5).tickSizeOuter(0), d3.axisLeft(y).ticks(5).tickFormat(fmtVal));
   names.forEach(g => {
     const s = groups[g], col = colors[g];
     const area = d3.area().x(d => x(d.step)).y0(d => y(Math.max(opts.logY ? 1e-6 : -1e9, d.mean - d.std))).y1(d => y(d.mean + d.std));
@@ -359,8 +371,7 @@ function lineChart(container, seriesByRun, opts) {
   } else {
     y = d3.scaleLinear().domain([Math.min(0, d3.min(yVals)), d3.max(yVals) || 1]).nice().range([H - m.b, m.t]);
   }
-  svg.append("g").attr("class", "axis").attr("transform", `translate(0,${H - m.b})`).call(d3.axisBottom(x).ticks(5).tickSizeOuter(0));
-  svg.append("g").attr("class", "axis").attr("transform", `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(5).tickFormat(d3.format("~g")));
+  drawAxes(svg, H, m, d3.axisBottom(x).ticks(5).tickSizeOuter(0), d3.axisLeft(y).ticks(5).tickFormat(fmtVal));
   const line = d3.line().x(d => x(d.x)).y(d => y(d.y)).defined(d => d.y != null && (!opts.logY || d.y > 0));
   runs.forEach(rid => {
     svg.append("path").datum(data[rid])
@@ -454,7 +465,7 @@ function renderConfig(c) {
     body.append(tr);
   });
   table.append(body);
-  c.append(el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Hyperparameters", el("span", { class: "badge", style: { marginLeft: "auto" } }, "amber = differs")), table));
+  c.append(el("div", { class: "card" }, cardHead("Hyperparameters", rightBadge("amber = differs")), table));
 }
 
 async function renderHistograms(c) {
@@ -471,7 +482,7 @@ async function renderHistograms(c) {
   c.append(host);
   const draw = async (name) => {
     host.innerHTML = "";
-    host.append(el("h4", {}, el("span", { class: "accent" }), name, el("span", { class: "badge", style: { marginLeft: "auto" } }, "distribution over training")));
+    host.append(cardHead(name, rightBadge("distribution over training")));
     const data = await api(`/api/histograms?run=${run.id}&name=${encodeURIComponent(name)}`);
     if (!data.length) return;
     data.forEach(d => d.counts = JSON.parse(d.counts));
@@ -493,9 +504,9 @@ async function renderHistograms(c) {
           .attr("fill", cnt > 0 ? color(Math.log(1 + cnt)) : tok("--bg-elev2"));
       });
     });
-    svg.append("g").attr("class", "axis").attr("transform", `translate(0,${H - m.b})`)
-      .call(d3.axisBottom(x).tickValues(x.domain().filter((_, i) => i % Math.ceil(data.length / 8) === 0)).tickSizeOuter(0));
-    svg.append("g").attr("class", "axis").attr("transform", `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(6).tickFormat(d3.format("~g")));
+    drawAxes(svg, H, m,
+      d3.axisBottom(x).tickValues(x.domain().filter((_, i) => i % Math.ceil(data.length / 8) === 0)).tickSizeOuter(0),
+      d3.axisLeft(y).ticks(6).tickFormat(fmtVal));
     host.append(el("div", { class: "legend" }, el("span", {}, "x = training step, y = value, brightness = count (log)")));
   };
   draw(keys[0]);
@@ -507,7 +518,7 @@ async function renderSystem(c) {
   const grid = el("div", { class: "panel-grid" });
   c.append(el("div", { class: "controls" }, el("label", {}, "System utilization over selected runs")), grid);
   for (const metric of [["cpu", "CPU %"], ["rss", "Memory (MB)"]]) {
-    const card = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), metric[1]));
+    const card = el("div", { class: "card" }, cardHead(metric[1]));
     const plot = el("div"); card.append(plot); grid.append(card);
     const series = {};
     for (const r of runs) {
@@ -519,6 +530,15 @@ async function renderSystem(c) {
   }
 }
 
+async function paintImage(canvas, runId, path, w, h) {
+  const buf = await fetch(`/api/image?run=${runId}&path=${encodeURIComponent(path)}`).then(x => x.arrayBuffer());
+  const rgb = new Uint8Array(buf), img = new ImageData(w, h);
+  for (let p = 0, q = 0; p < rgb.length; p += 3, q += 4) {
+    img.data[q] = rgb[p]; img.data[q + 1] = rgb[p + 1]; img.data[q + 2] = rgb[p + 2]; img.data[q + 3] = 255;
+  }
+  canvas.getContext("2d").putImageData(img, 0, 0);
+}
+
 async function renderMedia(c) {
   const runs = selectedRuns();
   if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
@@ -527,22 +547,17 @@ async function renderMedia(c) {
   for (const r of runs) {
     const items = await api(`/api/media?run=${r.id}`);
     for (const it of items) {
-      const card = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), `${it.name}, ${S.label[r.id] || r.name}`));
+      const card = el("div", { class: "card" }, cardHead(`${it.name}, ${S.label[r.id] || r.name}`));
       if (it.kind === "image") {
         const cv = el("canvas", { width: it.w, height: it.h, class: "media-img",
           style: { width: Math.min(260, it.w * 3) + "px", height: "auto" } });
         card.append(cv);
         grid.append(card);
-        const buf = await fetch(`/api/image?run=${r.id}&path=${encodeURIComponent(it.path)}`).then(x => x.arrayBuffer());
-        const rgb = new Uint8Array(buf), img = new ImageData(it.w, it.h);
-        for (let p = 0, q = 0; p < rgb.length; p += 3, q += 4) {
-          img.data[q] = rgb[p]; img.data[q + 1] = rgb[p + 1]; img.data[q + 2] = rgb[p + 2]; img.data[q + 3] = 255;
-        }
-        cv.getContext("2d").putImageData(img, 0, 0);
+        await paintImage(cv, r.id, it.path, it.w, it.h);
       } else if (it.kind === "table") {
         const rows = it.csv.trim().split("\n").map(l => l.split(","));
         const t = el("table", { class: "grid" });
-        t.append(el("thead", {}, el("tr", {}, ...rows[0].map(h => el("th", {}, h)))));
+        t.append(thead(rows[0]));
         t.append(el("tbody", {}, ...rows.slice(1).map(r2 => el("tr", {}, ...r2.map(v => el("td", {}, v))))));
         card.append(t);
         grid.append(card);
@@ -585,8 +600,8 @@ async function renderSweep(c) {
 
     const imp = await api(`/api/importance?id=${encodeURIComponent(sid)}&target=best_val_accuracy`);
     const ic = el("div", { class: "card", style: { marginTop: "14px" } },
-      el("h4", {}, el("span", { class: "accent" }), "Hyperparameter importance",
-        el("span", { class: "badge", style: { marginLeft: "auto" } }, "corr. with " + imp.target)));
+      cardHead("Hyperparameter importance",
+        rightBadge("corr. with " + imp.target)));
     if (!imp.importance || !imp.importance.length) {
       ic.append(el("div", { class: "empty" }, imp.note || "not enough runs"));
     } else {
@@ -603,30 +618,6 @@ async function renderSweep(c) {
     host.after(ic);
   };
   draw(sweeps[0]);
-}
-
-async function renderArtifacts(c) {
-  const runs = selectedRuns();
-  if (!runs.length) return c.append(el("div", { class: "empty" }, "Select a run."));
-  const table = el("table", { class: "grid" });
-  table.append(el("thead", {}, el("tr", {}, ...["Run", "Name", "Type", "Path", "Size", "Hash"].map(h => el("th", {}, h)))));
-  const body = el("tbody", {});
-  let any = false;
-  for (const r of runs) {
-    const arts = await api(`/api/artifacts?run=${r.id}`);
-    arts.forEach(a => {
-      any = true;
-      body.append(el("tr", {},
-        el("td", {}, el("span", { style: { color: S.color[r.id] } }, "● "), S.label[r.id] || r.name),
-        el("td", {}, a.name), el("td", {}, el("span", { class: "badge" }, a.atype)),
-        el("td", { style: { color: "var(--muted)" } }, a.path),
-        el("td", {}, (a.size / 1024).toFixed(1) + " KB"),
-        el("td", { style: { color: "var(--muted)" } }, (a.hash || "").slice(0, 12))));
-    });
-  }
-  table.append(body);
-  c.append(el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Artifacts & lineage"),
-    any ? table : el("div", { class: "empty" }, "No artifacts logged.")));
 }
 
 async function renderTable(c) {
@@ -671,7 +662,7 @@ async function renderTable(c) {
   });
   table.append(body);
   c.append(el("div", { class: "card" },
-    el("h4", {}, el("span", { class: "accent" }), "Runs", el("span", { class: "badge", style: { marginLeft: "auto" } }, `${runs.length} runs, click a header to sort`)),
+    cardHead("Runs", rightBadge(`${runs.length} runs, click a header to sort`)),
     el("div", { style: { overflowX: "auto" } }, table)));
 }
 
@@ -690,7 +681,7 @@ async function renderOverview(c) {
     const notesIn = el("textarea", { class: "select", rows: "2", style: { width: "100%", resize: "vertical" } });
     notesIn.value = r.notes || "";
     const save = el("button", { class: "btn", onclick: async () => {
-      await postUpdate(r.id, { name: nameIn.value, tags: tagsIn.value.split(",").map(s => s.trim()).filter(Boolean), notes: notesIn.value });
+      await postAction("/api/update", { run: r.id, name: nameIn.value, tags: tagsIn.value.split(",").map(s => s.trim()).filter(Boolean), notes: notesIn.value });
       await loadRuns(); render();
     } }, "Save");
 
@@ -724,7 +715,7 @@ async function renderLogs(c) {
   const draw = async (rid) => {
     host.innerHTML = "";
     const { text } = await api(`/api/logs?run=${rid}`);
-    host.append(el("h4", {}, el("span", { class: "accent" }), "Console output"),
+    host.append(cardHead("Console output"),
       el("pre", { class: "logs" }, text || "(no console output)"));
   };
   draw(runs[0].id);
@@ -733,7 +724,7 @@ async function renderLogs(c) {
 async function renderRegistry(c) {
   const reg = await api("/api/registry");
   const table = el("table", { class: "grid" });
-  table.append(el("thead", {}, el("tr", {}, ...["Model", "Aliases", "Run", "Size", "Hash"].map(h => el("th", {}, h)))));
+  table.append(thead(["Model", "Aliases", "Run", "Size", "Hash"]));
   const body = el("tbody", {});
   reg.forEach(a => {
     const aliases = (a.aliases || "").split(",").filter(Boolean).map(x =>
@@ -746,12 +737,8 @@ async function renderRegistry(c) {
   });
   table.append(body);
   c.append(el("div", { class: "card" },
-    el("h4", {}, el("span", { class: "accent" }), "Model registry", el("span", { class: "badge", style: { marginLeft: "auto" } }, `${reg.length} versioned artifact(s)`)),
+    cardHead("Model registry", rightBadge(`${reg.length} versioned artifact(s)`)),
     reg.length ? table : el("div", { class: "empty" }, "No aliased artifacts.")));
-}
-
-function postUpdate(run, fields) {
-  return fetch("/api/update", { method: "POST", body: JSON.stringify({ run, ...fields }) }).then(r => r.json());
 }
 
 async function renderCurves(c) {
@@ -767,7 +754,7 @@ async function renderCurves(c) {
   const grid = el("div", { class: "panel-grid" });
   c.append(grid);
   names.forEach(name => {
-    const card = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), name));
+    const card = el("div", { class: "card" }, cardHead(name));
     const plot = el("div"); card.append(plot); grid.append(card);
     const series = {};
     byName[name].forEach(cur => series[cur.run] = cur.xs.map((x, i) => ({ x, y: cur.ys[i] })));
@@ -783,8 +770,7 @@ function xyChart(container, seriesByRun, meta) {
   const svg = d3.select(container).append("svg").attr("width", W).attr("height", H);
   const x = d3.scaleLinear().domain(d3.extent(all, d => d.x)).range([m.l, W - m.r]);
   const y = d3.scaleLinear().domain([d3.min(all, d => d.y), d3.max(all, d => d.y)]).nice().range([H - m.b, m.t]);
-  svg.append("g").attr("class", "axis").attr("transform", `translate(0,${H - m.b})`).call(d3.axisBottom(x).ticks(5).tickSizeOuter(0));
-  svg.append("g").attr("class", "axis").attr("transform", `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(5));
+  drawAxes(svg, H, m, d3.axisBottom(x).ticks(5).tickSizeOuter(0), d3.axisLeft(y).ticks(5));
   svg.append("text").attr("x", W / 2).attr("y", H - 4).attr("text-anchor", "middle").attr("fill", "var(--muted)").attr("font-size", "10").text(meta.xlabel || "x");
   const line = d3.line().x(d => x(d.x)).y(d => y(d.y));
   runs.forEach(r => svg.append("path").datum(seriesByRun[r]).attr("fill", "none").attr("stroke", S.color[r]).attr("stroke-width", 1.8).attr("d", line));
@@ -793,7 +779,7 @@ function xyChart(container, seriesByRun, meta) {
 async function renderDiff(c) {
   const runs = S.runs;
   if (runs.length < 2) return c.append(el("div", { class: "empty" }, "Need at least 2 runs."));
-  const sel = selfrom => {
+  const sel = () => {
     const s = el("select", { class: "select" });
     runs.forEach(r => s.append(el("option", { value: r.id }, r.name)));
     return s;
@@ -809,14 +795,14 @@ async function renderDiff(c) {
   if (d.error) return c.append(el("div", { class: "empty" }, d.error));
   const section = (title, rows) => {
     const table = el("table", { class: "grid" });
-    table.append(el("thead", {}, el("tr", {}, el("th", {}, title), el("th", {}, d.a.name), el("th", {}, d.b.name))));
+    table.append(thead([title, d.a.name, d.b.name]));
     const body = el("tbody", {});
     rows.forEach(x => body.append(el("tr", { style: x.same ? {} : { background: "color-mix(in srgb, var(--warn) 7%, transparent)" } },
       el("td", { style: { color: "var(--muted)" } }, x.key),
       el("td", { style: x.same ? {} : { color: "var(--warn)" } }, fmt(x.a)),
       el("td", { style: x.same ? {} : { color: "var(--warn)" } }, fmt(x.b)))));
     table.append(body);
-    return el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), title), table);
+    return el("div", { class: "card" }, cardHead(title), table);
   };
   const fmt = v => v == null ? " - " : typeof v === "number" ? (+v).toFixed(4) : String(v);
   c.append(el("div", { class: "panel-grid", style: { gridTemplateColumns: "1fr 1fr" } },
@@ -827,7 +813,7 @@ async function renderAlerts(c) {
   const alerts = await api("/api/alerts");
   if (!alerts.length) return c.append(el("div", { class: "empty" }, "No alerts 🎉 - all runs healthy."));
   const wrap = el("div", { class: "card" },
-    el("h4", {}, el("span", { class: "accent" }), "Alerts", el("span", { class: "badge", style: { marginLeft: "auto" } }, `${alerts.length}`)));
+    cardHead("Alerts", rightBadge(`${alerts.length}`)));
   alerts.forEach(a => {
     wrap.append(el("div", { class: "alert alert-" + (a.level || "info") },
       el("span", { class: "alert-lvl" }, (a.level || "info").toUpperCase()),
@@ -845,10 +831,10 @@ async function renderReports(c) {
   const prev = el("div", { class: "report-preview" });
   prev.innerHTML = mdToHtml(S.reportMd);
   c.append(el("div", { class: "panel-grid", style: { gridTemplateColumns: "1fr 1fr" } },
-    el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Markdown"), ta),
-    el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Preview"), prev)));
+    el("div", { class: "card" }, cardHead("Markdown"), ta),
+    el("div", { class: "card" }, cardHead("Preview"), prev)));
 
-  const bar = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Final val/accuracy by run"));
+  const bar = el("div", { class: "card" }, cardHead("Final val/accuracy by run"));
   const plot = el("div"); bar.append(plot); c.append(bar);
   const data = runs.map(r => ({ name: r.name, id: r.id, v: (r.summary && (r.summary["val/accuracy"] ?? r.summary["best_val_accuracy"])) || 0 }));
   barChart(plot, data);
@@ -902,15 +888,14 @@ async function renderDashboard(c) {
   const grid = el("div", { class: "panel-grid dash-grid" });
   c.append(grid);
   if (!runs.length) { grid.append(el("div", { class: "empty" }, "Select runs.")); return; }
-  const metrics = await api(`/api/metrics?runs=${runs.map(r => r.id).join(",")}&keys=${panels.map(encodeURIComponent).join(",")}`);
+  const metrics = await loadMetrics(runs, panels);
   panels.forEach((k, i) => {
     const card = el("div", { class: "card dash-panel", draggable: "true", "data-i": i });
     card.append(el("h4", {}, el("span", { class: "drag-handle", title: "drag" }, "⠿"), el("span", { class: "accent" }), k,
       el("span", { class: "run-act", style: { marginLeft: "auto" }, title: "remove",
         onclick: () => { const p = dashPanels(); p.splice(p.indexOf(k), 1); saveDash(p); render(); } }, "✕")));
     const plot = el("div"); card.append(plot);
-    const series = {}; runs.forEach(r => { const d = (metrics[r.id] || {})[k] || []; if (d.length) series[r.id] = d; });
-    lineChart(plot, series, { logY: false, xKey: "step", smooth: S.smooth });
+    lineChart(plot, metricSeries(metrics, runs, k), { logY: false, xKey: "step", smooth: S.smooth });
     card.addEventListener("dragstart", e => e.dataTransfer.setData("i", String(i)));
     card.addEventListener("dragover", e => e.preventDefault());
     card.addEventListener("drop", e => { e.preventDefault(); const from = +e.dataTransfer.getData("i"); const p = dashPanels(); const [m] = p.splice(from, 1); p.splice(i, 0, m); saveDash(p); render(); });
@@ -931,7 +916,7 @@ async function renderLaunch(c) {
 
   const jobs = await api("/api/jobs");
   const table = el("table", { class: "grid" });
-  table.append(el("thead", {}, el("tr", {}, ...["Job", "Status", "Exit", "Command", "Output"].map(h => el("th", {}, h)))));
+  table.append(thead(["Job", "Status", "Exit", "Command", "Output"]));
   const body = el("tbody", {});
   jobs.slice().reverse().forEach(j => body.append(el("tr", {},
     el("td", {}, j.name),
@@ -940,20 +925,20 @@ async function renderLaunch(c) {
     el("td", { style: { color: "var(--muted)", fontFamily: "ui-monospace,monospace", fontSize: "11px" } }, j.command),
     el("td", { style: { color: "var(--muted)", fontSize: "11px", maxWidth: "240px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, (j.output || "").split("\n").pop()))));
   table.append(body);
-  c.append(el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), "Job queue", el("span", { class: "badge", style: { marginLeft: "auto" } }, `${jobs.length} jobs`)),
+  c.append(el("div", { class: "card" }, cardHead("Job queue", rightBadge(`${jobs.length} jobs`)),
     jobs.length ? table : el("div", { class: "empty" }, "No jobs - submit one above or run examples/launch_demo.py")));
 }
 
 async function renderWeave(c) {
   const traces = await api("/api/traces");
   if (!traces.length) return c.append(el("div", { class: "empty" }, "No traces - run examples/weave_demo.py"));
-  const list = el("div", { class: "card", style: { flex: "0 0 280px" } }, el("h4", {}, el("span", { class: "accent" }), "Traces"));
+  const list = el("div", { class: "card", style: { flex: "0 0 280px" } }, cardHead("Traces"));
   const detail = el("div", { class: "card", style: { flex: "1" } });
   const draw = async (tid) => {
     detail.innerHTML = "";
     const t = await api(`/api/trace?id=${tid}`);
-    detail.append(el("h4", {}, el("span", { class: "accent" }), t.name,
-      el("span", { class: "badge", style: { marginLeft: "auto" } }, `${t.tokens_in}→${t.tokens_out} tok, $${t.total_cost}, ${t.latency_ms}ms`)));
+    detail.append(cardHead(t.name,
+      rightBadge(`${t.tokens_in}→${t.tokens_out} tok, $${t.total_cost}, ${t.latency_ms}ms`)));
     const byId = {}; t.spans.forEach(s => byId[s.id] = { ...s, kids: [] });
     const roots = [];
     t.spans.forEach(s => (s.parent && byId[s.parent] ? byId[s.parent].kids : roots).push(byId[s.id]));
@@ -986,7 +971,7 @@ async function renderTables(c) {
     for (const name of names) {
       any = true;
       const t = await api(`/api/richtable?run=${r.id}&name=${encodeURIComponent(name)}`);
-      const card = el("div", { class: "card" }, el("h4", {}, el("span", { class: "accent" }), `${name}, ${r.name}`));
+      const card = el("div", { class: "card" }, cardHead(`${name}, ${r.name}`));
       const table = el("table", { class: "grid" });
       let sortCol = null, sortDir = 1;
       const rebuild = () => {
@@ -1003,11 +988,7 @@ async function renderTables(c) {
             if (v && typeof v === "object" && v.img) {
               const cv = el("canvas", { width: v.w, height: v.h, class: "media-img", style: { width: "32px", height: "32px" } });
               tr.append(el("td", {}, cv));
-              fetch(`/api/image?run=${r.id}&path=${encodeURIComponent(v.img)}`).then(x => x.arrayBuffer()).then(buf => {
-                const rgb = new Uint8Array(buf), im = new ImageData(v.w, v.h);
-                for (let p = 0, q = 0; p < rgb.length; p += 3, q += 4) { im.data[q] = rgb[p]; im.data[q + 1] = rgb[p + 1]; im.data[q + 2] = rgb[p + 2]; im.data[q + 3] = 255; }
-                cv.getContext("2d").putImageData(im, 0, 0);
-              });
+              paintImage(cv, r.id, v.img, v.w, v.h);
             } else tr.append(el("td", {}, v != null ? String(v) : " - "));
           });
           body.append(tr);
@@ -1033,7 +1014,7 @@ async function renderLineage(c) {
       el("span", { class: "legend", style: { marginLeft: "12px", gap: "14px" } },
         el("span", {}, el("i", { style: { background: "var(--cat-3)", width: "10px", height: "10px", borderRadius: "50%" } }), "artifact"),
         el("span", {}, el("i", { style: { background: "var(--cat-1)", width: "10px", height: "10px", borderRadius: "2px" } }), "run")),
-      el("span", { class: "badge", style: { marginLeft: "auto" } }, `${nArt} artifacts, ${nRun} runs, ${g.edges.length} edges`)),
+      rightBadge(`${nArt} artifacts, ${nRun} runs, ${g.edges.length} edges`)),
     cyDiv));
   requestAnimationFrame(() => {
     if (typeof cytoscape === "undefined") { cyDiv.append(el("div", { class: "empty" }, "cytoscape not loaded")); return; }

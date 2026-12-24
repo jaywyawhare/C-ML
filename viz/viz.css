@@ -248,22 +248,6 @@ button { font-family: inherit; }
   background: transparent;
 }
 
-.hint-box {
-  padding: var(--sp-2) var(--sp-3);
-  background: var(--bg-inset);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-}
-
-.hint-box code {
-  font-size: var(--fs-200);
-  color: var(--text);
-  font-family: var(--mono);
-}
-
 .codegen-layout {
   height: 100%;
   display: flex;
@@ -924,7 +908,6 @@ button { font-family: inherit; }
   color: var(--muted);
   transition: border-color var(--dur-1) var(--ease);
 }
-.graph-search:focus-within { border-color: var(--accent); }
 .graph-search:focus-within {
   border-color: var(--accent);
   color: var(--text-dim);
@@ -1111,13 +1094,6 @@ button { font-family: inherit; }
   flex-direction: column;
   gap: 16px;
 }
-#tab-flamegraph .flame-section {
-  margin: 0 0 var(--sp-4) 0;
-  padding: var(--sp-3) var(--sp-4) var(--sp-4);
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-}
 
 .prof-readout {
   display: flex;
@@ -1134,11 +1110,6 @@ button { font-family: inherit; }
 .prof-stat:first-child { padding-left: 0; border-left: 0; }
 .prof-stat-label { font-size: var(--fs-200); color: var(--muted); }
 .prof-stat-value {
-  margin-top: 2px; font-size: var(--fs-700); font-weight: 500;
-  color: var(--text); font-variant-numeric: tabular-nums;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.prof-stat.hot .prof-stat-value {
   margin-top: 2px; font-size: var(--fs-700); font-weight: 500;
   color: var(--text); font-variant-numeric: tabular-nums;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1205,13 +1176,11 @@ button { font-family: inherit; }
 .flame-refresh:hover { color: var(--text); border-color: var(--muted-2); }
 .flame-sub { margin: 4px 0 10px; font-size: var(--fs-200); color: var(--muted); font-variant-numeric: tabular-nums; }
 
-.flame-crumb { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
 .flame-crumb-btn {
   cursor: pointer; font: inherit; font-family: var(--mono); font-size: var(--fs-200); color: var(--accent);
   background: transparent; border: 0; padding: 0;
 }
 .flame-crumb-btn:hover { text-decoration: underline; }
-.flame-crumb-cur { font-family: var(--mono); font-size: 12px; color: var(--muted); }
 
 .flame-chart {
   position: relative;
@@ -1332,8 +1301,6 @@ button { font-family: inherit; }
 .flame-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 12px; }
 .flame-leg-title { font-size: var(--fs-200); font-weight: 500; color: var(--text-dim); }
 .flame-leg-hint { font-size: 11.5px; color: var(--muted); }
-.flame-leg { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-200); color: var(--text-dim); }
-.flame-leg i { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
 
 .flame-empty {
   margin-top: 10px; padding: var(--sp-4); font-size: var(--fs-300); line-height: var(--lh-body);
