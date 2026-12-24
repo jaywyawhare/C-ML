@@ -11,6 +11,15 @@ extern "C" {
 typedef struct CMLRingExchange CMLRingExchange;
 
 /**
+ * Element count of chunk c when count elements are cut into chunk-sized pieces.
+ * @param c (int)
+ * @param chunk (size_t)
+ * @param count (size_t)
+ * @return (size_t)
+ */
+size_t cml_ring_chunk_len(int c, size_t chunk, size_t count);
+
+/**
  * In-place ring all-reduce of count float32 values; 0 on success, -1 on error.
  * @param data (float*)
  * @param count (size_t)

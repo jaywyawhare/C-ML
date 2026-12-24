@@ -185,7 +185,7 @@ static void ring_view(Tensor* t, int* shape, float* data, size_t count) {
  * @param count (size_t)
  * @return (size_t)
  */
-static size_t chunk_len(int c, size_t chunk, size_t count) {
+size_t cml_ring_chunk_len(int c, size_t chunk, size_t count) {
     size_t off = (size_t)c * chunk;
     return off >= count ? 0 : (count - off < chunk ? count - off : chunk);
 }
@@ -212,7 +212,7 @@ static int ring_reduce_phase(CMLRingExchange* ex, float* data, size_t count, siz
     for (int step = 0; step < world_size - 1; step++) {
         int sc    = ((rank - step + shift) % world_size + world_size) % world_size;
         int rc    = ((rank - step - 1 + shift) % world_size + world_size) % world_size;
-        size_t sn = chunk_len(sc, chunk, count), rn = chunk_len(rc, chunk, count);
+        size_t sn = cml_ring_chunk_len(sc, chunk, count), rn = cml_ring_chunk_len(rc, chunk, count);
         Tensor st, rt;
         ring_view(&st, send_shape, data + (size_t)sc * chunk, sn);
         ring_view(&rt, recv_shape, recv_buf, rn);
@@ -268,9 +268,9 @@ int cml_ring_allreduce(float* data, size_t count, int world_size, int rank, Dist
         int sc       = (rank - step + 1 + world_size) % world_size;
         int rc_chunk = (rank - step + world_size) % world_size;
         Tensor st, rt;
-        ring_view(&st, send_shape, data + (size_t)sc * chunk, chunk_len(sc, chunk, count));
+        ring_view(&st, send_shape, data + (size_t)sc * chunk, cml_ring_chunk_len(sc, chunk, count));
         ring_view(&rt, recv_shape, data + (size_t)rc_chunk * chunk,
-                  chunk_len(rc_chunk, chunk, count));
+                  cml_ring_chunk_len(rc_chunk, chunk, count));
         rc = cml_ring_exchange(ex, &st, right, &rt, left, world_size + step);
     }
     cml_ring_exchange_close(ex);

@@ -58,52 +58,6 @@ static void set_peer_sockopts(int fd) {
 }
 
 /**
- * Send exactly len bytes, retrying short writes and EINTR; 0 on success, -1 on error.
- * @param fd (int)
- * @param buf (const void*)
- * @param len (size_t)
- * @return (int)
- */
-static int send_all(int fd, const void* buf, size_t len) {
-    const char* p    = (const char*)buf;
-    size_t remaining = len;
-    while (remaining > 0) {
-        ssize_t n = send(fd, p, remaining, GLOO_SEND_FLAGS);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR)
-                continue;
-            return -1;
-        }
-        p += n;
-        remaining -= (size_t)n;
-    }
-    return 0;
-}
-
-/**
- * Receive exactly len bytes from a socket; 0 on success, -1 on error or if the peer closed.
- * @param fd (int)
- * @param buf (void*)
- * @param len (size_t)
- * @return (int)
- */
-static int recv_all(int fd, void* buf, size_t len) {
-    char* p          = (char*)buf;
-    size_t remaining = len;
-    while (remaining > 0) {
-        ssize_t n = recv(fd, p, remaining, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR)
-                continue;
-            return -1;
-        }
-        p += n;
-        remaining -= (size_t)n;
-    }
-    return 0;
-}
-
-/**
  * Forward declaration so async can call allreduce
  * @param tensor (Tensor*)
  * @param op (DistReduceOp)
@@ -141,15 +95,15 @@ static int gloo_send(Tensor* tensor, int dst_rank, int tag, void* ctx) {
 
     size_t data_size = tensor->numel * cml_dtype_size(tensor->dtype);
 
-    if (send_all(fd, &tag, sizeof(tag)) != 0) {
+    if (cml_sock_send_all(fd, &tag, sizeof(tag), GLOO_SEND_FLAGS) != 0) {
         LOG_ERROR("Gloo send: failed to send tag to rank %d", dst_rank);
         return -1;
     }
-    if (send_all(fd, &data_size, sizeof(data_size)) != 0) {
+    if (cml_sock_send_all(fd, &data_size, sizeof(data_size), GLOO_SEND_FLAGS) != 0) {
         LOG_ERROR("Gloo send: failed to send size to rank %d", dst_rank);
         return -1;
     }
-    if (send_all(fd, tensor->data, data_size) != 0) {
+    if (cml_sock_send_all(fd, tensor->data, data_size, GLOO_SEND_FLAGS) != 0) {
         LOG_ERROR("Gloo send: failed to send data to rank %d", dst_rank);
         return -1;
     }
@@ -188,7 +142,7 @@ static int gloo_recv(Tensor* tensor, int src_rank, int tag, void* ctx) {
     int recv_tag     = 0;
     size_t recv_size = 0;
 
-    if (recv_all(fd, &recv_tag, sizeof(recv_tag)) != 0) {
+    if (cml_sock_recv_all(fd, &recv_tag, sizeof(recv_tag)) != 0) {
         LOG_ERROR("Gloo recv: failed to receive tag from rank %d", src_rank);
         return -1;
     }
@@ -197,7 +151,7 @@ static int gloo_recv(Tensor* tensor, int src_rank, int tag, void* ctx) {
                   src_rank);
         return -1;
     }
-    if (recv_all(fd, &recv_size, sizeof(recv_size)) != 0) {
+    if (cml_sock_recv_all(fd, &recv_size, sizeof(recv_size)) != 0) {
         LOG_ERROR("Gloo recv: failed to receive size from rank %d", src_rank);
         return -1;
     }
@@ -209,7 +163,7 @@ static int gloo_recv(Tensor* tensor, int src_rank, int tag, void* ctx) {
         return -1;
     }
 
-    if (recv_all(fd, tensor->data, recv_size) != 0) {
+    if (cml_sock_recv_all(fd, tensor->data, recv_size) != 0) {
         LOG_ERROR("Gloo recv: failed to receive data from rank %d", src_rank);
         return -1;
     }
@@ -445,15 +399,15 @@ static int gloo_barrier(void* ctx) {
     int ws = gctx->world_size, rank = gctx->rank;
     if (rank == 0) {
         for (int p = 1; p < ws; p++)
-            if (recv_all(gctx->peer_fds[p], &token, 1) != 0)
+            if (cml_sock_recv_all(gctx->peer_fds[p], &token, 1) != 0)
                 return -1;
         for (int p = 1; p < ws; p++)
-            if (send_all(gctx->peer_fds[p], &token, 1) != 0)
+            if (cml_sock_send_all(gctx->peer_fds[p], &token, 1, GLOO_SEND_FLAGS) != 0)
                 return -1;
     } else {
-        if (send_all(gctx->peer_fds[0], &token, 1) != 0)
+        if (cml_sock_send_all(gctx->peer_fds[0], &token, 1, GLOO_SEND_FLAGS) != 0)
             return -1;
-        if (recv_all(gctx->peer_fds[0], &token, 1) != 0)
+        if (cml_sock_recv_all(gctx->peer_fds[0], &token, 1) != 0)
             return -1;
     }
     return 0;
@@ -606,7 +560,7 @@ static int gloo_init(void* ctx, int world_size, int rank) {
             goto cleanup_error;
         }
 
-        if (send_all(sock, &rank, sizeof(rank)) != 0) {
+        if (cml_sock_send_all(sock, &rank, sizeof(rank), GLOO_SEND_FLAGS) != 0) {
             LOG_ERROR("Gloo init: failed to send rank to peer %d", peer);
             close(sock);
             goto cleanup_error;
@@ -633,7 +587,7 @@ static int gloo_init(void* ctx, int world_size, int rank) {
         }
 
         int peer_rank = -1;
-        if (recv_all(client_fd, &peer_rank, sizeof(peer_rank)) != 0) {
+        if (cml_sock_recv_all(client_fd, &peer_rank, sizeof(peer_rank)) != 0) {
             LOG_ERROR("Gloo init: failed to receive peer rank");
             close(client_fd);
             goto cleanup_error;

@@ -59,54 +59,6 @@ static NCCLContext* g_nccl_ctx = NULL;
 static NCCLContext* nccl_get_ctx(void* ctx) { return ctx ? (NCCLContext*)ctx : g_nccl_ctx; }
 
 /**
- * Send exactly len bytes on a socket; 0 on success, -1 on error.
- * @param fd (int)
- * @param buf (const void*)
- * @param len (size_t)
- * @return (int)
- */
-static int send_all_bytes(int fd, const void* buf, size_t len) {
-    const char* p    = (const char*)buf;
-    size_t remaining = len;
-    while (remaining > 0) {
-        ssize_t n = send(fd, p, remaining, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        p += n;
-        remaining -= (size_t)n;
-    }
-    return 0;
-}
-
-/**
- * Receive exactly @p len bytes from @p fd, retrying on short reads and EINTR.
- * @param fd (int)
- * @param buf (void*)
- * @param len (size_t)
- * @return (int)
- */
-static int recv_all_bytes(int fd, void* buf, size_t len) {
-    char* p          = (char*)buf;
-    size_t remaining = len;
-    while (remaining > 0) {
-        ssize_t n = recv(fd, p, remaining, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        p += n;
-        remaining -= (size_t)n;
-    }
-    return 0;
-}
-
-/**
  * Distribute the NCCL unique ID to all ranks over TCP, served by rank 0 on MASTER_ADDR:NCCL_PORT.
  * @param nccl (NCCLContext*)
  * @param world_size (int)
@@ -180,13 +132,13 @@ static int nccl_exchange_unique_id(NCCLContext* nccl, int world_size, int rank, 
             }
 
             int peer_rank = -1;
-            if (recv_all_bytes(client_fd, &peer_rank, sizeof(peer_rank)) != 0) {
+            if (cml_sock_recv_all(client_fd, &peer_rank, sizeof(peer_rank)) != 0) {
                 LOG_ERROR("NCCL bootstrap: failed to receive peer rank");
                 close(client_fd);
                 close(listen_fd);
                 return -1;
             }
-            if (send_all_bytes(client_fd, unique_id, NCCL_UNIQUE_ID_BYTES) != 0) {
+            if (cml_sock_send_all(client_fd, unique_id, NCCL_UNIQUE_ID_BYTES, 0) != 0) {
                 LOG_ERROR("NCCL bootstrap: failed to send unique id to rank %d", peer_rank);
                 close(client_fd);
                 close(listen_fd);
@@ -215,12 +167,12 @@ static int nccl_exchange_unique_id(NCCLContext* nccl, int world_size, int rank, 
         return -1;
     }
 
-    if (send_all_bytes(sock, &rank, sizeof(rank)) != 0) {
+    if (cml_sock_send_all(sock, &rank, sizeof(rank), 0) != 0) {
         LOG_ERROR("NCCL bootstrap: failed to send rank %d", rank);
         close(sock);
         return -1;
     }
-    if (recv_all_bytes(sock, unique_id, NCCL_UNIQUE_ID_BYTES) != 0) {
+    if (cml_sock_recv_all(sock, unique_id, NCCL_UNIQUE_ID_BYTES) != 0) {
         LOG_ERROR("NCCL bootstrap: failed to receive unique id at rank %d", rank);
         close(sock);
         return -1;

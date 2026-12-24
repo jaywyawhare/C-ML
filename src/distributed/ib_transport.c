@@ -1,4 +1,5 @@
 #include "distributed/ib_transport.h"
+#include "distributed/ring_allreduce.h"
 #include "core/logging.h"
 #include <stdlib.h>
 #include <string.h>
@@ -272,48 +273,6 @@ static uint64_t mock_wc_wrid = 0;
 static int mock_wc_status    = 0;
 
 /**
- * Send exactly @p n bytes on mock socket @p fd (short-write loop, EINTR retry).
- * @param fd (int)
- * @param b (const void*)
- * @param n (size_t)
- * @return (int)
- */
-static int mock_send_all(int fd, const void* b, size_t n) {
-    const char* p = b;
-    while (n) {
-        ssize_t k = send(fd, p, n, 0);
-        if (k <= 0) {
-            if (k < 0 && errno == EINTR)
-                continue;
-            return -1;
-        }
-        p += k;
-        n -= (size_t)k;
-    }
-    return 0;
-}
-/**
- * Receive exactly n bytes from a mock socket; 0 on success, -1 on error or if the peer closed.
- * @param fd (int)
- * @param b (void*)
- * @param n (size_t)
- * @return (int)
- */
-static int mock_recv_all(int fd, void* b, size_t n) {
-    char* p = b;
-    while (n) {
-        ssize_t k = recv(fd, p, n, 0);
-        if (k <= 0) {
-            if (k < 0 && errno == EINTR)
-                continue;
-            return -1;
-        }
-        p += k;
-        n -= (size_t)k;
-    }
-    return 0;
-}
-/**
  * Return 1 if the mock memory registration handed out this key, else 0.
  * @param lkey (uint32_t)
  * @return (int)
@@ -509,7 +468,8 @@ static int mock_post_send(ibv_qp* q, ibv_send_wr* wr, ibv_send_wr** bad) {
             "MOCK IB post_send: invalid SGE lkey=%u / peer=%d (lkey must be a registered MR key)",
             sge ? sge->lkey : 0, peer);
     else if (sge->length > 0)
-        ok = (mock_send_all(mock_fds[peer], (const void*)(uintptr_t)sge->addr, sge->length) == 0);
+        ok = (cml_sock_send_all(mock_fds[peer], (const void*)(uintptr_t)sge->addr, sge->length,
+                                0) == 0);
     mock_pending   = 1;
     mock_wc_wrid   = wr->wr_id;
     mock_wc_status = ok ? 0 : 1;
@@ -532,7 +492,7 @@ static int mock_post_recv(ibv_qp* q, ibv_recv_wr* wr, ibv_recv_wr** bad) {
     if (!ok)
         LOG_ERROR("MOCK IB post_recv: invalid SGE lkey=%u / peer=%d", sge ? sge->lkey : 0, peer);
     else if (sge->length > 0)
-        ok = (mock_recv_all(mock_fds[peer], (void*)(uintptr_t)sge->addr, sge->length) == 0);
+        ok = (cml_sock_recv_all(mock_fds[peer], (void*)(uintptr_t)sge->addr, sge->length) == 0);
     mock_pending   = 1;
     mock_wc_wrid   = wr->wr_id;
     mock_wc_status = ok ? 0 : 1;
@@ -641,7 +601,7 @@ static int mock_build_mesh(int rank, int ws) {
             close(lfd);
             return -1;
         }
-        if (mock_send_all(s, &rank, sizeof(rank)) != 0) {
+        if (cml_sock_send_all(s, &rank, sizeof(rank), 0) != 0) {
             close(s);
             close(lfd);
             return -1;
@@ -655,7 +615,8 @@ static int mock_build_mesh(int rank, int ws) {
             return -1;
         }
         int pr = -1;
-        if (mock_recv_all(c, &pr, sizeof(pr)) != 0 || pr < 0 || pr >= rank || mock_fds[pr] >= 0) {
+        if (cml_sock_recv_all(c, &pr, sizeof(pr)) != 0 || pr < 0 || pr >= rank ||
+            mock_fds[pr] >= 0) {
             close(c);
             close(lfd);
             return -1;
@@ -1284,13 +1245,8 @@ int cml_ib_allreduce(CMLIBTransport* ib, void* buf, size_t size, int elem_size) 
 
         size_t send_off = (size_t)send_chunk * chunk;
         size_t recv_off = (size_t)recv_chunk * chunk;
-        size_t sc       = chunk;
-        size_t rc       = chunk;
-
-        if (send_off + sc > count)
-            sc = (send_off < count) ? count - send_off : 0;
-        if (recv_off + rc > count)
-            rc = (recv_off < count) ? count - recv_off : 0;
+        size_t sc       = cml_ring_chunk_len(send_chunk, chunk, count);
+        size_t rc       = cml_ring_chunk_len(recv_chunk, chunk, count);
 
         if (ib_ring_sendrecv(ib, right, data + send_off, sc * (size_t)elem_size, left, recv_buf,
                              rc * (size_t)elem_size, rank) != 0) {
@@ -1308,13 +1264,8 @@ int cml_ib_allreduce(CMLIBTransport* ib, void* buf, size_t size, int elem_size) 
 
         size_t send_off = (size_t)send_chunk * chunk;
         size_t recv_off = (size_t)recv_chunk * chunk;
-        size_t sc       = chunk;
-        size_t rc       = chunk;
-
-        if (send_off + sc > count)
-            sc = (send_off < count) ? count - send_off : 0;
-        if (recv_off + rc > count)
-            rc = (recv_off < count) ? count - recv_off : 0;
+        size_t sc       = cml_ring_chunk_len(send_chunk, chunk, count);
+        size_t rc       = cml_ring_chunk_len(recv_chunk, chunk, count);
 
         if (ib_ring_sendrecv(ib, right, data + send_off, sc * (size_t)elem_size, left,
                              data + recv_off, rc * (size_t)elem_size, rank) != 0) {
