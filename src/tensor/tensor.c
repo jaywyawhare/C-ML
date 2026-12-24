@@ -23,6 +23,7 @@
 #include "core/training_metrics.h"
 #include "core/cml_flags.h"
 #include "backend/device.h"
+#include "backend/threadpool.h"
 #include "core/error_stack.h"
 #include "core/config.h"
 #include "core/threefry.h"
@@ -1884,8 +1885,130 @@ Tensor* tensor_xavier_normal(int* shape, int ndim, int fan_in, int fan_out,
     return init_normal(shape, ndim, sqrtf(2.0f / (float)(fan_in + fan_out)), config);
 }
 
+#define EACH_I32_DTYPE(X)                                                                          \
+    X(DTYPE_BOOL)                                                                                  \
+    X(DTYPE_INT8)                                                                                  \
+    X(DTYPE_INT16)                                                                                 \
+    X(DTYPE_INT32)                                                                                 \
+    X(DTYPE_UINT8)                                                                                 \
+    X(DTYPE_UINT16)
+#define EACH_INT_DTYPE(X)                                                                          \
+    EACH_I32_DTYPE(X)                                                                              \
+    X(DTYPE_INT64)                                                                                 \
+    X(DTYPE_UINT32)                                                                                \
+    X(DTYPE_UINT64)
+#define EACH_DIRECT_DTYPE(X)                                                                       \
+    X(DTYPE_FLOAT16)                                                                               \
+    X(DTYPE_BFLOAT16)                                                                              \
+    X(DTYPE_FLOAT32)                                                                               \
+    X(DTYPE_FLOAT64)                                                                               \
+    EACH_INT_DTYPE(X)
+
+#define CAST_BLOCK 256
+
+typedef struct {
+    const void* src;
+    void* dst;
+    DType from, to;
+} CastJob;
+
 /**
- * Convert n elements between dtypes; returns -1 for float16, bfloat16 and float8 types.
+ * Store an int32 as element i of a buffer of any directly convertible dtype.
+ * @param p (void*)
+ * @param i (size_t)
+ * @param d (DType)
+ * @param v (int32_t)
+ * @return (void)
+ */
+static inline void store_i32(void* p, size_t i, DType d, int32_t v) {
+    if (d == DTYPE_FLOAT32)
+        ((float*)p)[i] = (float)v;
+    else if (d == DTYPE_BOOL)
+        ((uint8_t*)p)[i] = v != 0;
+    else if (cml_dtype_is_int(d))
+        cml_store_i64(p, i, d, v);
+    else
+        cml_store_f64(p, i, d, (double)v);
+}
+
+/**
+ * Whether every value truncates to an int32; a NaN does not.
+ * @param v (const double*)
+ * @param n (size_t)
+ * @return (bool)
+ */
+static bool block_fits_i32(const double* v, size_t n) {
+    int wide = 0;
+    for (size_t k = 0; k < n; k++)
+        wide |= !(v[k] > -2147483649.0) | !(v[k] < 2147483648.0);
+    return !wide;
+}
+
+/**
+ * Convert elements [start, end), a block at a time through int32, int64 or double.
+ * @param data (void*) - CastJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void cast_task(void* data, size_t start, size_t end) {
+#define CAST_LOOP(DT, STMT)                                                                        \
+    case DT:                                                                                       \
+        for (size_t k = 0; k < n; k++)                                                             \
+            STMT;                                                                                  \
+        break;
+#define LOAD_I32(DT) CAST_LOOP(DT, narrow[k] = (int32_t)cml_load_i64(j->src, i + k, DT))
+#define STORE_I32(DT) CAST_LOOP(DT, store_i32(j->dst, i + k, DT, narrow[k]))
+#define LOAD_I64(DT) CAST_LOOP(DT, ints[k] = cml_load_i64(j->src, i + k, DT))
+#define LOAD_F64(DT) CAST_LOOP(DT, reals[k] = cml_load_f64(j->src, i + k, DT))
+#define STORE_I64(DT) CAST_LOOP(DT, cml_store_i64(j->dst, i + k, DT, ints[k]))
+#define STORE_F64(DT) CAST_LOOP(DT, cml_store_f64(j->dst, i + k, DT, reals[k]))
+#define CAST_SWITCH(DT, EACH, OP)                                                                  \
+    switch (DT) {                                                                                  \
+        EACH(OP)                                                                                   \
+    default:                                                                                       \
+        break;                                                                                     \
+    }
+    const CastJob* j = data;
+    bool from_i32    = cml_dtype_is_int(j->from) && j->from != DTYPE_UINT32 &&
+                    cml_dtype_size(j->from) <= sizeof(int32_t) && j->to != DTYPE_INT64 &&
+                    j->to != DTYPE_UINT64;
+    bool int_to_int  = cml_dtype_is_int(j->from) && cml_dtype_is_int(j->to);
+    bool real_to_int = cml_dtype_is_int(j->to) && j->to != DTYPE_BOOL;
+    int32_t narrow[CAST_BLOCK];
+    int64_t ints[CAST_BLOCK];
+    double reals[CAST_BLOCK];
+    for (size_t i = start, n; i < end; i += n) {
+        n = end - i < CAST_BLOCK ? end - i : CAST_BLOCK;
+        if (from_i32) {
+            CAST_SWITCH(j->from, EACH_I32_DTYPE, LOAD_I32)
+            CAST_SWITCH(j->to, EACH_DIRECT_DTYPE, STORE_I32)
+        } else if (int_to_int) {
+            CAST_SWITCH(j->from, EACH_INT_DTYPE, LOAD_I64)
+            CAST_SWITCH(j->to, EACH_INT_DTYPE, STORE_I64)
+        } else {
+            CAST_SWITCH(j->from, EACH_DIRECT_DTYPE, LOAD_F64)
+            if (real_to_int && block_fits_i32(reals, n)) {
+                for (size_t k = 0; k < n; k++)
+                    narrow[k] = (int32_t)reals[k];
+                CAST_SWITCH(j->to, EACH_INT_DTYPE, STORE_I32)
+                continue;
+            }
+            CAST_SWITCH(j->to, EACH_DIRECT_DTYPE, STORE_F64)
+        }
+    }
+#undef CAST_SWITCH
+#undef STORE_I32
+#undef LOAD_I32
+#undef STORE_F64
+#undef STORE_I64
+#undef LOAD_F64
+#undef LOAD_I64
+#undef CAST_LOOP
+}
+
+/**
+ * Convert n elements between dtypes; returns -1 for float8 and complex types.
  * @param src (const void*)
  * @param from (DType)
  * @param dst (void*)
@@ -1898,13 +2021,8 @@ int cml_cast_buffer(const void* src, DType from, void* dst, DType to, size_t n) 
         return -1;
     if (!cml_dtype_direct(from) || !cml_dtype_direct(to))
         return -1;
-    bool int_to_int = cml_dtype_is_int(from) && cml_dtype_is_int(to);
-    for (size_t i = 0; i < n; i++) {
-        if (int_to_int)
-            cml_store_i64(dst, i, to, cml_load_i64(src, i, from));
-        else
-            cml_store_f64(dst, i, to, cml_load_f64(src, i, from));
-    }
+    CastJob job = {src, dst, from, to};
+    cpu_parallel(cast_task, &job, n, n);
     return 0;
 }
 

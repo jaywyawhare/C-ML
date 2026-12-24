@@ -1,6 +1,7 @@
 #include "tensor/numeric_internal.h"
 #include "alloc/cml_allocator.h"
 #include "autograd/autograd.h"
+#include "backend/threadpool.h"
 #include "ops/ir/execution.h"
 #include "ops/uops.h"
 #include "tensor/dtype_access.h"
@@ -30,6 +31,9 @@ bool num_ready(Tensor* t) {
 
 double* num_load(Tensor* t) {
     double* out = num_ready(t) ? cml_malloc((t->numel + 1) * sizeof(double)) : NULL;
+    if (out && t->is_contiguous && !t->storage_offset &&
+        cml_cast_buffer(t->data, t->dtype, out, DTYPE_FLOAT64, t->numel) == 0)
+        return out;
     for (size_t i = 0; out && i < t->numel; i++)
         out[i] = num_at(t, i);
     return out;
@@ -39,14 +43,16 @@ Tensor* num_store(const double* data, const int* shape, int ndim, Tensor* ref) {
     Tensor* t = data ? tensor_create(ref->dtype, ref->device, ndim, (int*)shape, false) : NULL;
     if (!t)
         return NULL;
-    bool isint = cml_dtype_is_int(t->dtype);
+    bool isint     = cml_dtype_is_int(t->dtype);
+    t->is_executed = true;
+    if (!isint && cml_cast_buffer(data, DTYPE_FLOAT64, t->data, t->dtype, t->numel) == 0)
+        return t;
     for (size_t i = 0; i < t->numel; i++) {
         if (isint)
             cml_store_i64(t->data, i, t->dtype, (int64_t)data[i]);
         else
             cml_store_f64(t->data, i, t->dtype, data[i]);
     }
-    t->is_executed = true;
     return t;
 }
 
@@ -145,21 +151,56 @@ Tensor* num_host_op(CMLCustomForward fwd, CMLCustomBackward bwd, Tensor** inputs
     return cml_autograd_function_apply(fwd, bwd, inputs, n, user_data);
 }
 
+typedef struct {
+    const double* x;
+    const double* y;
+    double* out;
+    int n, d;
+} PairwiseJob;
+
+/**
+ * Fill distance rows [start, end), accumulating one coordinate at a time over a tile of y rows.
+ * @param data (void*) PairwiseJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void pairwise_rows(void* data, size_t start, size_t end) {
+    const PairwiseJob* job = data;
+    enum { TILE = 256 };
+    for (int lo = 0; lo < job->n; lo += TILE) {
+        int len = job->n - lo < TILE ? job->n - lo : TILE;
+        for (size_t i = start; i < end; i++) {
+            double sum[TILE] = {0};
+            for (int k = 0; k < job->d; k++) {
+                double at       = job->x[i * job->d + k];
+                const double* y = job->y + (size_t)k * job->n + lo;
+                for (int j = 0; j < len; j++) {
+                    double diff = at - y[j];
+                    sum[j] += diff * diff;
+                }
+            }
+            for (int j = 0; j < len; j++)
+                job->out[i * job->n + lo + j] = sqrt(sum[j]);
+        }
+    }
+}
+
 double* num_pairwise(Tensor* a, Tensor* b) {
     int m = a->shape[0], n = b->shape[0], d = a->shape[1];
     double *x = num_load(a), *y = num_load(b);
-    double* out = x && y ? cml_malloc(((size_t)m * n + 1) * sizeof(double)) : NULL;
-    for (int i = 0; out && i < m; i++)
-        for (int j = 0; j < n; j++) {
-            double s = 0.0;
-            for (int k = 0; k < d; k++) {
-                double diff = x[(size_t)i * d + k] - y[(size_t)j * d + k];
-                s += diff * diff;
-            }
-            out[(size_t)i * n + j] = sqrt(s);
-        }
+    double* columns = cml_malloc(((size_t)n * d + 1) * sizeof(double));
+    double* out     = x && y && columns ? cml_malloc(((size_t)m * n + 1) * sizeof(double)) : NULL;
+    if (out) {
+        for (int j = 0; j < n; j++)
+            for (int k = 0; k < d; k++)
+                columns[(size_t)k * n + j] = y[(size_t)j * d + k];
+        PairwiseJob job = {x, columns, out, n, d};
+        cpu_parallel(pairwise_rows, &job, (size_t)m, (size_t)m * n * d);
+    }
     cml_free(x);
     cml_free(y);
+    cml_free(columns);
     return out;
 }
 

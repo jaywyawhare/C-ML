@@ -156,6 +156,8 @@ static inline double cml_load_f64(const void* p, size_t i, DType d) {
         return (double)((const float*)p)[2 * i];
     case DTYPE_COMPLEX128:
         return ((const double*)p)[2 * i];
+    case DTYPE_UINT32:
+        return (double)((const uint32_t*)p)[i];
     default:
         return (double)cml_load_i64(p, i, d);
     }

@@ -11,27 +11,17 @@
  * @return (uint16_t)
  */
 static inline uint16_t float_to_fp16(float f) {
-    uint32_t x;
+    uint32_t x, tiny;
     memcpy(&x, &f, sizeof(x));
-    uint32_t sign = (x >> 16) & 0x8000;
-    uint32_t ax   = x & 0x7FFFFFFF;
-    if (ax > 0x7F800000)
-        return (uint16_t)(sign | 0x7E00 | ((ax >> 13) & 0x3FF));
-    if (ax >= 0x477FF000)
-        return (uint16_t)(sign | 0x7C00);
-    if (ax >= 0x38800000) {
-        ax = ax - 0x38000000 + 0xFFF + ((ax >> 13) & 1);
-        return (uint16_t)(sign | (ax >> 13));
-    }
-    if (ax <= 0x33000000)
-        return (uint16_t)sign;
-    uint32_t shift = 126 - (ax >> 23);
-    uint32_t m     = (ax & 0x7FFFFF) | 0x800000;
-    uint32_t r     = m >> shift;
-    uint32_t rem   = m & ((1u << shift) - 1);
-    uint32_t half  = 1u << (shift - 1);
-    if (rem > half || (rem == half && (r & 1)))
-        r++;
+    uint32_t sign   = (x >> 16) & 0x8000;
+    uint32_t ax     = x & 0x7FFFFFFF;
+    float shifted   = fabsf(f) + 0.5f;
+    uint32_t normal = (ax - 0x38000000 + 0xFFF + ((ax >> 13) & 1)) >> 13;
+    uint32_t nan    = 0x7E00 | ((ax >> 13) & 0x3FF);
+    memcpy(&tiny, &shifted, sizeof(tiny));
+    uint32_t r = ax < 0x38800000 ? tiny - 0x3F000000 : normal;
+    r          = ax >= 0x477FF000 ? 0x7C00 : r;
+    r          = ax > 0x7F800000 ? nan : r;
     return (uint16_t)(sign | r);
 }
 
@@ -41,28 +31,13 @@ static inline uint16_t float_to_fp16(float f) {
  * @return (float)
  */
 static inline float fp16_to_float(uint16_t h) {
-    uint32_t sign = ((uint32_t)h & 0x8000) << 16;
-    uint32_t exp  = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x3FF;
-    uint32_t result;
-    if (exp == 0) {
-        if (mant == 0) {
-            result = sign;
-        } else {
-            uint32_t e = 113;
-            while ((mant & 0x400) == 0) {
-                mant <<= 1;
-                e--;
-            }
-            result = sign | (e << 23) | ((mant & 0x3FF) << 13);
-        }
-    } else if (exp == 31) {
-        result = sign | 0x7F800000 | (mant << 13);
-    } else {
-        result = sign | ((exp - 15 + 127) << 23) | (mant << 13);
-    }
-    float f;
-    memcpy(&f, &result, sizeof(f));
+    uint32_t mag = h & 0x7FFF, bits;
+    float f      = (float)(int32_t)mag * 0x1p-24f;
+    memcpy(&bits, &f, sizeof(bits));
+    bits = mag >= 0x400 ? (mag << 13) + 0x38000000 : bits;
+    bits = mag >= 0x7C00 ? (mag << 13) + 0x70000000 : bits;
+    bits |= ((uint32_t)h & 0x8000) << 16;
+    memcpy(&f, &bits, sizeof(f));
     return f;
 }
 
