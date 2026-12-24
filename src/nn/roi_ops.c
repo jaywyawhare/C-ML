@@ -1,6 +1,7 @@
 #include "nn/roi_ops.h"
 #include "autograd/custom_function.h"
 #include "ops/uops.h"
+#include "tensor/numeric_internal.h"
 #include "alloc/cml_allocator.h"
 
 #include <math.h>
@@ -343,25 +344,6 @@ Tensor* cml_multiscale_roi_align(Tensor** feats, int num_levels, int img_h, cons
     return out;
 }
 
-typedef struct {
-    float score;
-    int index;
-} ScoredIndex;
-
-/**
- * qsort order: decreasing score, then increasing index.
- * @param a (const void*)
- * @param b (const void*)
- * @return (int)
- */
-static int by_score_desc(const void* a, const void* b) {
-    const ScoredIndex* x = a;
-    const ScoredIndex* y = b;
-    if (x->score != y->score)
-        return x->score > y->score ? -1 : 1;
-    return (x->index > y->index) - (x->index < y->index);
-}
-
 /**
  * Intersection over union of two (x1, y1, x2, y2) boxes (torchvision box_iou).
  * @return (float)
@@ -384,16 +366,16 @@ int cml_nms(const float* boxes, const float* scores, const int* categories, int 
         return -1;
     if (n == 0)
         return 0;
-    ScoredIndex* order = cml_malloc((size_t)n * sizeof(ScoredIndex));
-    unsigned char* off = cml_calloc((size_t)n, 1);
+    CMLScoredIndex* order = cml_malloc((size_t)n * sizeof(CMLScoredIndex));
+    unsigned char* off    = cml_calloc((size_t)n, 1);
     if (!order || !off) {
         cml_free(order);
         cml_free(off);
         return -1;
     }
     for (int i = 0; i < n; i++)
-        order[i] = (ScoredIndex){scores[i], i};
-    qsort(order, (size_t)n, sizeof(ScoredIndex), by_score_desc);
+        order[i] = (CMLScoredIndex){scores[i], i};
+    qsort(order, (size_t)n, sizeof(CMLScoredIndex), cml_scored_index_desc);
 
     int kept = 0;
     for (int i = 0; i < n; i++) {

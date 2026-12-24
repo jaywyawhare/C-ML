@@ -65,6 +65,10 @@ Parameter* nn_add_bias_param(Module* module, int size, DType dtype, DeviceType d
 
 Parameter* nn_add_weight_param(Module* module, Tensor* weight);
 
+int nn_add_conv_params(Module* module, const int* shape, int ndim, int fan_in, int bias_size,
+                       DType dtype, DeviceType device, Parameter** weight_out,
+                       Parameter** bias_out);
+
 int nn_add_affine_params(Module* module, int size, DType dtype, DeviceType device,
                          Parameter** weight_out, Parameter** bias_out);
 

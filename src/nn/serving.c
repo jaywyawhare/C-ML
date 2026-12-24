@@ -21,6 +21,34 @@ static double serving_time_ms(void) {
 }
 
 /**
+ * Queue offset from the head of a pending request, or -1 if it is not queued.
+ * @param ctx (const CMLServingContext*)
+ * @param request_id (int)
+ * @return (int)
+ */
+static int queue_index(const CMLServingContext* ctx, int request_id) {
+    for (int i = 0; i < ctx->queue_count; i++) {
+        const CMLSequenceRequest* req = ctx->queue[(ctx->queue_head + i) % ctx->queue_capacity];
+        if (req && req->request_id == request_id)
+            return i;
+    }
+    return -1;
+}
+
+/**
+ * Active-batch index of a request, or -1 if it is not running.
+ * @param ctx (const CMLServingContext*)
+ * @param request_id (int)
+ * @return (int)
+ */
+static int active_index(const CMLServingContext* ctx, int request_id) {
+    for (int i = 0; i < ctx->batch_size; i++)
+        if (ctx->active_batch[i] && ctx->active_batch[i]->request_id == request_id)
+            return i;
+    return -1;
+}
+
+/**
  * Find a request by id across both the pending queue and the active batch.
  * @param ctx (CMLServingContext*)
  * @param request_id (int)
@@ -30,20 +58,11 @@ static CMLSequenceRequest* find_request(CMLServingContext* ctx, int request_id) 
     if (!ctx)
         return NULL;
 
-    for (int i = 0; i < ctx->queue_count; i++) {
-        int idx = (ctx->queue_head + i) % ctx->queue_capacity;
-        if (ctx->queue[idx] && ctx->queue[idx]->request_id == request_id) {
-            return ctx->queue[idx];
-        }
-    }
-
-    for (int i = 0; i < ctx->batch_size; i++) {
-        if (ctx->active_batch[i] && ctx->active_batch[i]->request_id == request_id) {
-            return ctx->active_batch[i];
-        }
-    }
-
-    return NULL;
+    int i = queue_index(ctx, request_id);
+    if (i >= 0)
+        return ctx->queue[(ctx->queue_head + i) % ctx->queue_capacity];
+    i = active_index(ctx, request_id);
+    return i >= 0 ? ctx->active_batch[i] : NULL;
 }
 
 /**
@@ -533,14 +552,7 @@ int cml_serving_finish_request(CMLServingContext* ctx, int request_id) {
     if (!ctx)
         return -1;
 
-    int found_idx = -1;
-    for (int i = 0; i < ctx->batch_size; i++) {
-        if (ctx->active_batch[i] && ctx->active_batch[i]->request_id == request_id) {
-            found_idx = i;
-            break;
-        }
-    }
-
+    int found_idx = active_index(ctx, request_id);
     if (found_idx < 0) {
         LOG_WARNING("cml_serving_finish_request: request %d not in active batch", request_id);
         return -1;
@@ -585,18 +597,10 @@ int cml_serving_cancel(CMLServingContext* ctx, int request_id) {
     if (!ctx)
         return -1;
 
-    for (int i = 0; i < ctx->batch_size; i++)
-        if (ctx->active_batch[i] && ctx->active_batch[i]->request_id == request_id)
-            return cml_serving_finish_request(ctx, request_id);
+    if (active_index(ctx, request_id) >= 0)
+        return cml_serving_finish_request(ctx, request_id);
 
-    int found = -1;
-    for (int i = 0; i < ctx->queue_count; i++) {
-        int idx = (ctx->queue_head + i) % ctx->queue_capacity;
-        if (ctx->queue[idx] && ctx->queue[idx]->request_id == request_id) {
-            found = i;
-            break;
-        }
-    }
+    int found = queue_index(ctx, request_id);
     if (found < 0) {
         LOG_WARNING("cml_serving_cancel: request %d not found", request_id);
         return -1;

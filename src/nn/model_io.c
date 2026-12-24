@@ -10,8 +10,8 @@
 #include <stdbool.h>
 #include "alloc/cml_allocator.h"
 
-#define CML_MODEL_MAGIC "CML\0"
-#define CML_CKPT_MAGIC "CKP\0"
+#define CML_MODEL_MAGIC "CML"
+#define CML_CKPT_MAGIC "CKP"
 #define CML_MODEL_VERSION 1
 
 #define CML_IO_MAX_NAME_LEN 4096
@@ -133,7 +133,7 @@ int model_save(Module* model, const char* filepath) {
     FILE* f = cml_atomic_open(filepath);
     if (!f)
         return -1;
-    bool ok          = io_write(f, "CML", 4);
+    bool ok          = io_write(f, CML_MODEL_MAGIC, 4);
     uint32_t version = CML_MODEL_VERSION;
     ok               = ok && io_write(f, &version, sizeof(version));
     ok               = ok && write_model_params(f, model);
@@ -248,7 +248,7 @@ int model_load(Module* model, const char* filepath) {
     }
     char magic[4];
     int32_t num_params = 0;
-    if (!io_read(f, magic, 4) || memcmp(magic, "CML", 3) != 0) {
+    if (!io_read(f, magic, 4) || memcmp(magic, CML_MODEL_MAGIC, 3) != 0) {
         LOG_ERROR("Invalid model file magic");
         fclose(f);
         return -1;
@@ -333,7 +333,7 @@ int model_save_checkpoint(Module* model, Optimizer* optimizer, int epoch, float 
     FILE* f = cml_atomic_open(filepath);
     if (!f)
         return -1;
-    bool ok          = io_write(f, "CKP", 4);
+    bool ok          = io_write(f, CML_CKPT_MAGIC, 4);
     uint32_t version = CML_MODEL_VERSION;
     ok               = ok && io_write(f, &version, sizeof(version));
 
@@ -384,7 +384,7 @@ int model_load_checkpoint(Module* model, Optimizer* optimizer, int* epoch, float
     }
 
     char magic[4];
-    if (!io_read(f, magic, 4) || memcmp(magic, "CKP", 3) != 0) {
+    if (!io_read(f, magic, 4) || memcmp(magic, CML_CKPT_MAGIC, 3) != 0) {
         LOG_ERROR("Invalid checkpoint magic");
         fclose(f);
         return -1;

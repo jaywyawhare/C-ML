@@ -1,5 +1,4 @@
 #include "nn/layers/conv1d.h"
-#include "nn/init.h"
 #include "nn.h"
 #include "tensor/tensor.h"
 #include "ops/uops.h"
@@ -128,24 +127,10 @@ Conv1d* nn_conv1d(int in_channels, int out_channels, int kernel_size, int stride
     conv->use_bias     = use_bias;
     conv->groups       = 1;
     int weight_shape[] = {out_channels, in_channels, kernel_size};
-    TensorConfig config =
-        (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    Tensor* weight = tensor_empty(weight_shape, 3, &config);
-    if (weight)
-        nn_init_kaiming(weight, in_channels, kernel_size);
-    Parameter* weight_param = nn_add_weight_param((Module*)conv, weight);
-    if (!weight_param)
+    if (nn_add_conv_params((Module*)conv, weight_shape, 3, in_channels,
+                           use_bias ? out_channels : -1, dtype, device, &conv->weight,
+                           &conv->bias) != 0)
         return NULL;
-    conv->weight = weight_param;
-
-    if (use_bias) {
-        conv->bias = nn_add_bias_param((Module*)conv, out_channels, dtype, device, NULL);
-        if (!conv->bias)
-            return NULL;
-        nn_init_bias(conv->bias->tensor, in_channels * kernel_size);
-    } else {
-        conv->bias = NULL;
-    }
 
     return conv;
 }

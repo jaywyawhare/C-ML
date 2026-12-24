@@ -12,6 +12,28 @@
 #include "alloc/cml_allocator.h"
 
 /**
+ * Pool a [N, C, H, W] input with op; NULL on a bad rank or non-positive output size.
+ * @param input (Tensor*)
+ * @param name (const char*) - layer name for the rank error
+ * @param p (Pool2DParams)
+ * @param op (Tensor* (*)(Tensor*, Pool2DParams*))
+ * @return (Tensor*)
+ */
+static Tensor* pool2d_forward(Tensor* input, const char* name, Pool2DParams p,
+                              Tensor* (*op)(Tensor*, Pool2DParams*)) {
+    if (input->ndim != 4) {
+        LOG_ERROR("%s expects 4D input [batch, channels, height, width], got %dD", name,
+                  input->ndim);
+        return NULL;
+    }
+    for (int i = 0; i < 2; i++)
+        if (cml_pool_out_dim(input->shape[2 + i], p.kernel_size[i], p.stride[i], p.padding[i],
+                             p.dilation[i], p.ceil_mode) <= 0)
+            return NULL;
+    return op(input, &p);
+}
+
+/**
  * Max-pool a [N, C, H, W] input; NULL on a bad rank or non-positive output size.
  * @param module (Module*)
  * @param input (Tensor*)
@@ -22,40 +44,15 @@ static Tensor* maxpool2d_forward(Module* module, Tensor* input) {
 
     if (!pool || !input)
         return NULL;
-    if (input->ndim != 4) {
-        LOG_ERROR("MaxPool2d expects 4D input [batch, channels, height, width], got %dD",
-                  input->ndim);
-        return NULL;
-    }
-
-    int in_height = input->shape[2];
-    int in_width  = input->shape[3];
-
-    int kernel_h   = pool->kernel_size[0];
-    int kernel_w   = pool->kernel_size[1];
-    int stride_h   = pool->stride[0];
-    int stride_w   = pool->stride[1];
-    int padding_h  = pool->padding[0];
-    int padding_w  = pool->padding[1];
-    int dilation_h = pool->dilation[0];
-    int dilation_w = pool->dilation[1];
-
-    int out_height =
-        cml_pool_out_dim(in_height, kernel_h, stride_h, padding_h, dilation_h, pool->ceil_mode);
-    int out_width =
-        cml_pool_out_dim(in_width, kernel_w, stride_w, padding_w, dilation_w, pool->ceil_mode);
-    if (out_height <= 0 || out_width <= 0)
-        return NULL;
-
     Pool2DParams params = {
-        .kernel_size       = {kernel_h, kernel_w},
-        .stride            = {stride_h, stride_w},
-        .padding           = {padding_h, padding_w},
-        .dilation          = {dilation_h, dilation_w},
+        .kernel_size       = {pool->kernel_size[0], pool->kernel_size[1]},
+        .stride            = {pool->stride[0], pool->stride[1]},
+        .padding           = {pool->padding[0], pool->padding[1]},
+        .dilation          = {pool->dilation[0], pool->dilation[1]},
         .ceil_mode         = pool->ceil_mode,
         .count_include_pad = false,
     };
-    return uop_maxpool2d(input, &params);
+    return pool2d_forward(input, "MaxPool2d", params, uop_maxpool2d);
 }
 
 /**
@@ -101,35 +98,15 @@ static Tensor* avgpool2d_forward(Module* module, Tensor* input) {
 
     if (!pool || !input)
         return NULL;
-    if (input->ndim != 4) {
-        LOG_ERROR("AvgPool2d expects 4D input [batch, channels, height, width], got %dD",
-                  input->ndim);
-        return NULL;
-    }
-
-    int in_height = input->shape[2];
-    int in_width  = input->shape[3];
-
-    int kernel_h   = pool->kernel_size[0];
-    int kernel_w   = pool->kernel_size[1];
-    int stride_h   = pool->stride[0];
-    int stride_w   = pool->stride[1];
-    int padding_h  = pool->padding[0];
-    int padding_w  = pool->padding[1];
-    int out_height = cml_pool_out_dim(in_height, kernel_h, stride_h, padding_h, 1, pool->ceil_mode);
-    int out_width  = cml_pool_out_dim(in_width, kernel_w, stride_w, padding_w, 1, pool->ceil_mode);
-    if (out_height <= 0 || out_width <= 0)
-        return NULL;
-
     Pool2DParams params = {
-        .kernel_size       = {kernel_h, kernel_w},
-        .stride            = {stride_h, stride_w},
-        .padding           = {padding_h, padding_w},
+        .kernel_size       = {pool->kernel_size[0], pool->kernel_size[1]},
+        .stride            = {pool->stride[0], pool->stride[1]},
+        .padding           = {pool->padding[0], pool->padding[1]},
         .dilation          = {1, 1},
         .ceil_mode         = pool->ceil_mode,
         .count_include_pad = pool->count_include_pad,
     };
-    return uop_avgpool2d(input, &params);
+    return pool2d_forward(input, "AvgPool2d", params, uop_avgpool2d);
 }
 
 /**

@@ -9,6 +9,7 @@
 #include "tensor/realize.h"
 #include "autograd/autograd.h"
 #include "ops/ir/internal.h"
+#include "nn/init.h"
 #include "nn/layers/sequential.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -373,6 +374,44 @@ Parameter* nn_add_weight_param(Module* module, Tensor* weight) {
         return NULL;
     }
     return module_get_parameter(module, "weight");
+}
+
+/**
+ * Add a Kaiming "weight" and an optional "bias" to a conv layer; frees the module on failure.
+ * @param module (Module*)
+ * @param shape (const int*) - weight shape, two channel dims then the kernel dims
+ * @param ndim (int)
+ * @param fan_in (int) - input channels per output
+ * @param bias_size (int) - negative for no bias
+ * @param dtype (DType)
+ * @param device (DeviceType)
+ * @param weight_out (Parameter**)
+ * @param bias_out (Parameter**)
+ * @return (int)
+ */
+int nn_add_conv_params(Module* module, const int* shape, int ndim, int fan_in, int bias_size,
+                       DType dtype, DeviceType device, Parameter** weight_out,
+                       Parameter** bias_out) {
+    int kernel_volume = 1;
+    for (int i = 2; i < ndim; i++)
+        kernel_volume *= shape[i];
+    TensorConfig cfg = {.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
+    Tensor* weight   = tensor_empty((int*)shape, ndim, &cfg);
+    if (weight)
+        nn_init_kaiming(weight, fan_in, kernel_volume);
+    Parameter* weight_param = nn_add_weight_param(module, weight);
+    if (!weight_param)
+        return -1;
+    *weight_out = weight_param;
+    *bias_out   = NULL;
+    if (bias_size < 0)
+        return 0;
+    Parameter* bias_param = nn_add_bias_param(module, bias_size, dtype, device, NULL);
+    if (!bias_param)
+        return -1;
+    *bias_out = bias_param;
+    nn_init_bias(bias_param->tensor, fan_in * kernel_volume);
+    return 0;
 }
 
 /**

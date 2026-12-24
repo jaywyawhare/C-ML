@@ -547,6 +547,15 @@ static int prune_mag_cmp(const void* a, const void* b) {
     return (x > y) - (x < y);
 }
 
+/**
+ * Host data of a float32 tensor, or NULL for any other dtype.
+ * @param t (Tensor*)
+ * @return (float*)
+ */
+static float* f32_data(Tensor* t) {
+    return t && t->dtype == DTYPE_FLOAT32 ? (float*)tensor_data_ptr(t) : NULL;
+}
+
 /** Fraction of float32 parameter weights that are exactly zero.
  * @param model (const Module*)
  * @return (float)
@@ -560,12 +569,8 @@ float cml_model_sparsity(const Module* model) {
     size_t total = 0, zeros = 0;
     for (int i = 0; i < np; i++) {
         Tensor* t = p[i]->tensor;
-        if (!t || t->dtype != DTYPE_FLOAT32)
-            continue;
-        float* d = (float*)tensor_data_ptr(t);
-        if (!d)
-            continue;
-        for (size_t j = 0; j < t->numel; j++) {
+        float* d  = f32_data(t);
+        for (size_t j = 0; d && j < t->numel; j++) {
             total++;
             if (d[j] == 0.0f)
                 zeros++;
@@ -607,12 +612,8 @@ float cml_prune_magnitude(Module* model, float sparsity) {
     size_t idx = 0;
     for (int i = 0; i < np; i++) {
         Tensor* t = p[i]->tensor;
-        if (!t || t->dtype != DTYPE_FLOAT32)
-            continue;
-        float* d = (float*)tensor_data_ptr(t);
-        if (!d)
-            continue;
-        for (size_t j = 0; j < t->numel; j++)
+        float* d  = f32_data(t);
+        for (size_t j = 0; d && j < t->numel; j++)
             mags[idx++] = fabsf(d[j]);
     }
     qsort(mags, idx, sizeof(float), prune_mag_cmp);
@@ -627,12 +628,8 @@ float cml_prune_magnitude(Module* model, float sparsity) {
     cml_free(mags);
     for (int i = 0; i < np; i++) {
         Tensor* t = p[i]->tensor;
-        if (!t || t->dtype != DTYPE_FLOAT32)
-            continue;
-        float* d = (float*)tensor_data_ptr(t);
-        if (!d)
-            continue;
-        for (size_t j = 0; j < t->numel; j++)
+        float* d  = f32_data(t);
+        for (size_t j = 0; d && j < t->numel; j++)
             if (fabsf(d[j]) < threshold)
                 d[j] = 0.0f;
     }

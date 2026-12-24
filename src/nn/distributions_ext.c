@@ -4,47 +4,14 @@
 #include <stdlib.h>
 
 #include "cml.h"
+#include "distributions_internal.h"
 #include "ops/uops.h"
 #include "core/threefry.h"
 #include "tensor/numeric_internal.h"
 
-#define LOG_2PI 1.8378770664093453f
 #define LOG_PI 1.1447298858494002f
 #define LOG_4PI 2.5310242469692907f
 #define CML_PI 3.14159265358979323846f
-
-/**
- * Sum over the last axis.
- * @param t (Tensor*)
- * @param keepdim (bool)
- * @return (Tensor*)
- */
-static Tensor* sum_last(Tensor* t, bool keepdim) {
-    return t ? cml_sum(t, t->ndim - 1, keepdim) : NULL;
-}
-
-/**
- * Differentiable t + c.
- * @param t (Tensor*)
- * @param c (float)
- * @return (Tensor*)
- */
-static Tensor* add_c(Tensor* t, float c) { return cml_add(t, cml_full_like(t, c)); }
-
-/**
- * Differentiable t * c.
- * @param t (Tensor*)
- * @param c (float)
- * @return (Tensor*)
- */
-static Tensor* mul_c(Tensor* t, float c) { return cml_mul(t, cml_full_like(t, c)); }
-
-/**
- * Differentiable 1 - t.
- * @param t (Tensor*)
- * @return (Tensor*)
- */
-static Tensor* one_minus(Tensor* t) { return add_c(mul_c(t, -1.0f), 1.0f); }
 
 /**
  * lgamma(a) + lgamma(b) - lgamma(a+b).

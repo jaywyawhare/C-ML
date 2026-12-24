@@ -69,17 +69,35 @@ ModuleList* nn_module_list(void) {
 }
 
 /**
- * Re-export a child's state buffers on a container under "<prefix>.<module>.<buffer>".
- * @param container Module*
- * @param module Module*
- * @param prefix const char*
- * @return void
+ * Adopt a child, aliasing its parameters and buffers as "<prefix>.<module>.<name>".
+ * @param container (Module*)
+ * @param module (Module*)
+ * @param prefix (const char*)
+ * @return (void)
  */
-static void container_adopt_buffers(Module* container, Module* module, const char* prefix) {
+static void container_adopt(Module* container, Module* module, const char* prefix) {
+    module_add_child(container, module);
+    Parameter** params = NULL;
+    int num_params     = 0;
+    if (module_collect_parameters(module, &params, &num_params, true) != 0)
+        return;
+
+    char name[256];
+    for (int i = 0; i < num_params; i++) {
+        if (!params[i])
+            continue;
+        snprintf(name, sizeof(name), "%s.%s.%s", prefix, module->name,
+                 params[i]->name ? params[i]->name : "unnamed");
+        Tensor* pt = params[i]->tensor;
+        nn_tensor_param_alias(pt);
+        if (module_add_parameter(container, pt, name, params[i]->requires_grad) != 0)
+            pt->ref_count--;
+    }
+    cml_free(params);
+
     for (int i = 0; i < module->num_buffers; i++) {
         if (!module->buffers[i])
             continue;
-        char name[256];
         snprintf(name, sizeof(name), "%s.%s.%s", prefix, module->name,
                  (module->buffer_names && module->buffer_names[i]) ? module->buffer_names[i]
                                                                    : "buf");
@@ -95,30 +113,9 @@ static void container_adopt_buffers(Module* container, Module* module, const cha
  * @return (void)
  */
 static void module_list_adopt_params(ModuleList* list, Module* module, int index) {
-    module_add_child((Module*)list, module);
-    Parameter** params = NULL;
-    int num_params     = 0;
-    if (module_collect_parameters(module, &params, &num_params, true) != 0)
-        return;
-
-    for (int i = 0; i < num_params; i++) {
-        if (!params[i])
-            continue;
-        char param_name[256];
-        snprintf(param_name, sizeof(param_name), "%d.%s.%s", index, module->name,
-                 params[i]->name ? params[i]->name : "unnamed");
-        Tensor* pt = params[i]->tensor;
-        nn_tensor_param_alias(pt);
-        if (module_add_parameter((Module*)list, pt, param_name, params[i]->requires_grad) != 0)
-            pt->ref_count--;
-    }
-
-    if (params)
-        cml_free(params);
-
     char prefix[32];
     snprintf(prefix, sizeof(prefix), "%d", index);
-    container_adopt_buffers((Module*)list, module, prefix);
+    container_adopt((Module*)list, module, prefix);
 }
 
 /**
@@ -156,15 +153,12 @@ static void module_list_rebuild_params(ModuleList* list) {
 }
 
 /**
- * Append a module, which the list then owns; returns -1 on NULL args or allocation failure.
+ * Make room for one more module and untrack the incoming one; -1 on allocation failure.
  * @param list (ModuleList*)
  * @param module (Module*)
  * @return (int)
  */
-int module_list_append(ModuleList* list, Module* module) {
-    if (!list || !module)
-        return -1;
-
+static int module_list_reserve(ModuleList* list, Module* module) {
     if (list->num_modules >= list->capacity) {
         int new_cap       = list->capacity == 0 ? 8 : list->capacity * 2;
         Module** new_mods = cml_realloc(list->modules, (size_t)new_cap * sizeof(Module*));
@@ -176,6 +170,21 @@ int module_list_append(ModuleList* list, Module* module) {
 
     extern void cml_untrack_module(Module*);
     cml_untrack_module(module);
+    return 0;
+}
+
+/**
+ * Append a module, which the list then owns; returns -1 on NULL args or allocation failure.
+ * @param list (ModuleList*)
+ * @param module (Module*)
+ * @return (int)
+ */
+int module_list_append(ModuleList* list, Module* module) {
+    if (!list || !module)
+        return -1;
+
+    if (module_list_reserve(list, module) != 0)
+        return -1;
 
     list->modules[list->num_modules] = module;
     int module_index                 = list->num_modules;
@@ -196,17 +205,8 @@ int module_list_insert(ModuleList* list, int index, Module* module) {
     if (!list || !module || index < 0 || index > list->num_modules)
         return -1;
 
-    if (list->num_modules >= list->capacity) {
-        int new_cap       = list->capacity == 0 ? 8 : list->capacity * 2;
-        Module** new_mods = cml_realloc(list->modules, (size_t)new_cap * sizeof(Module*));
-        if (!new_mods)
-            return -1;
-        list->modules  = new_mods;
-        list->capacity = new_cap;
-    }
-
-    extern void cml_untrack_module(Module*);
-    cml_untrack_module(module);
+    if (module_list_reserve(list, module) != 0)
+        return -1;
 
     for (int i = list->num_modules; i > index; i--) {
         list->modules[i] = list->modules[i - 1];
@@ -317,7 +317,6 @@ ModuleDict* nn_module_dict(void) {
     return dict;
 }
 
-static void module_dict_adopt_params(ModuleDict* dict, const char* key, Module* module);
 static void module_dict_rebuild_params(ModuleDict* dict);
 
 /**
@@ -358,39 +357,9 @@ int module_dict_add(ModuleDict* dict, const char* key, Module* module) {
     if (!dict->entries[dict->num_entries].key)
         return -1;
     dict->num_entries++;
-    module_dict_adopt_params(dict, key, module);
+    container_adopt((Module*)dict, module, key);
 
     return 0;
-}
-
-/**
- * Re-export a ModuleDict child's parameters under "<key>.<module>.<param>", aliasing tensors.
- * @param dict ModuleDict*
- * @param key const char*
- * @param module Module*
- * @return void
- */
-static void module_dict_adopt_params(ModuleDict* dict, const char* key, Module* module) {
-    module_add_child((Module*)dict, module);
-    Parameter** params = NULL;
-    int num_params     = 0;
-    if (module_collect_parameters(module, &params, &num_params, true) == 0) {
-        for (int i = 0; i < num_params; i++) {
-            if (params[i]) {
-                char param_name[256];
-                snprintf(param_name, sizeof(param_name), "%s.%s.%s", key, module->name,
-                         params[i]->name ? params[i]->name : "unnamed");
-                Tensor* pt = params[i]->tensor;
-                nn_tensor_param_alias(pt);
-                if (module_add_parameter((Module*)dict, pt, param_name, params[i]->requires_grad) !=
-                    0)
-                    pt->ref_count--;
-            }
-        }
-        if (params)
-            cml_free(params);
-    }
-    container_adopt_buffers((Module*)dict, module, key);
 }
 
 /**
@@ -402,7 +371,7 @@ static void module_dict_rebuild_params(ModuleDict* dict) {
     container_clear_params((Module*)dict);
     for (int i = 0; i < dict->num_entries; i++)
         if (dict->entries[i].module)
-            module_dict_adopt_params(dict, dict->entries[i].key, dict->entries[i].module);
+            container_adopt((Module*)dict, dict->entries[i].module, dict->entries[i].key);
 }
 
 /**

@@ -68,6 +68,24 @@ static Tensor* apply_layernorm(Tensor* x, Tensor* weight, Tensor* bias, float ep
 }
 
 /**
+ * Post-norm residual step: LayerNorm of x plus dropout of the sublayer output; NULL on failure.
+ * @param x (Tensor*)
+ * @param sub (Tensor*) - NULL is passed through as a failure
+ * @param dropout (float)
+ * @param training (bool)
+ * @param weight (const Parameter*)
+ * @param bias (const Parameter*)
+ * @param eps (float)
+ * @return (Tensor*)
+ */
+static Tensor* residual_norm(Tensor* x, Tensor* sub, float dropout, bool training,
+                             const Parameter* weight, const Parameter* bias, float eps) {
+    sub         = nn_dropout_apply(sub, dropout, training);
+    Tensor* sum = sub ? uop_add(x, sub) : NULL;
+    return sum ? apply_layernorm(sum, weight->tensor, bias->tensor, eps) : NULL;
+}
+
+/**
  * Register a named parameter into *out; on failure frees tensor and module and returns -1.
  * @param module (Module*)
  * @param tensor (Tensor*)
@@ -401,33 +419,20 @@ static Tensor* encoder_layer_forward(Module* module, Tensor* input) {
 
     bool training = module_is_training(module);
     Tensor* attn  = multihead_attention_forward(layer->self_attn, input, input, input, NULL);
-    attn          = nn_dropout_apply(attn, layer->dropout, training);
-    if (!attn)
-        return NULL;
-    Tensor* x1 = uop_add(input, attn);
-    if (!x1)
-        return NULL;
-    Tensor* x1_ln = apply_layernorm(x1, layer->norm1_weight->tensor, layer->norm1_bias->tensor,
-                                    layer->norm_eps);
-    if (!x1_ln)
+    Tensor* x     = residual_norm(input, attn, layer->dropout, training, layer->norm1_weight,
+                                  layer->norm1_bias, layer->norm_eps);
+    if (!x)
         return NULL;
 
-    Tensor* ff1 = uop_linear(x1_ln, layer->linear1_weight->tensor, layer->linear1_bias->tensor);
+    Tensor* ff1 = uop_linear(x, layer->linear1_weight->tensor, layer->linear1_bias->tensor);
     if (!ff1)
         return NULL;
     Tensor* ff1_act = nn_dropout_apply(uop_relu(ff1), layer->dropout, training);
     if (!ff1_act)
         return NULL;
     Tensor* ff2 = uop_linear(ff1_act, layer->linear2_weight->tensor, layer->linear2_bias->tensor);
-    ff2         = nn_dropout_apply(ff2, layer->dropout, training);
-    if (!ff2)
-        return NULL;
-
-    Tensor* x2 = uop_add(x1_ln, ff2);
-    if (!x2)
-        return NULL;
-    return apply_layernorm(x2, layer->norm2_weight->tensor, layer->norm2_bias->tensor,
-                           layer->norm_eps);
+    return residual_norm(x, ff2, layer->dropout, training, layer->norm2_weight, layer->norm2_bias,
+                         layer->norm_eps);
 }
 
 /**
@@ -686,28 +691,16 @@ Tensor* transformer_decoder_layer_forward(TransformerDecoderLayer* layer, Tensor
 
     bool training     = module_is_training((Module*)layer);
     Tensor* self_attn = multihead_attention_forward(layer->self_attn, tgt, tgt, tgt, tgt_mask);
-    self_attn         = nn_dropout_apply(self_attn, layer->dropout, training);
-    if (!self_attn)
-        return NULL;
-    Tensor* x1 = uop_add(tgt, self_attn);
-    if (!x1)
-        return NULL;
-    Tensor* x = apply_layernorm(x1, layer->norm1_weight->tensor, layer->norm1_bias->tensor,
-                                layer->norm_eps);
+    Tensor* x         = residual_norm(tgt, self_attn, layer->dropout, training, layer->norm1_weight,
+                                      layer->norm1_bias, layer->norm_eps);
     if (!x)
         return NULL;
 
     if (memory) {
         Tensor* cross_attn =
             multihead_attention_forward(layer->cross_attn, x, memory, memory, memory_mask);
-        cross_attn = nn_dropout_apply(cross_attn, layer->dropout, training);
-        if (!cross_attn)
-            return NULL;
-        Tensor* x2 = uop_add(x, cross_attn);
-        if (!x2)
-            return NULL;
-        x = apply_layernorm(x2, layer->norm2_weight->tensor, layer->norm2_bias->tensor,
-                            layer->norm_eps);
+        x = residual_norm(x, cross_attn, layer->dropout, training, layer->norm2_weight,
+                          layer->norm2_bias, layer->norm_eps);
         if (!x)
             return NULL;
     }
@@ -719,14 +712,8 @@ Tensor* transformer_decoder_layer_forward(TransformerDecoderLayer* layer, Tensor
     if (!ff1_act)
         return NULL;
     Tensor* ff2 = uop_linear(ff1_act, layer->linear2_weight->tensor, layer->linear2_bias->tensor);
-    ff2         = nn_dropout_apply(ff2, layer->dropout, training);
-    if (!ff2)
-        return NULL;
-    Tensor* x3 = uop_add(x, ff2);
-    if (!x3)
-        return NULL;
-    return apply_layernorm(x3, layer->norm3_weight->tensor, layer->norm3_bias->tensor,
-                           layer->norm_eps);
+    return residual_norm(x, ff2, layer->dropout, training, layer->norm3_weight, layer->norm3_bias,
+                         layer->norm_eps);
 }
 
 /**

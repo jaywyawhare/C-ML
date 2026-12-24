@@ -3,40 +3,11 @@
 #include <math.h>
 
 #include "cml.h"
+#include "distributions_internal.h"
 #include "ops/uops.h"
 #include "tensor/numeric_internal.h"
 
-#define LOG_2PI 1.8378770664093453f
 #define HALF_LOG_2PIE 1.4189385332046727f
-
-/**
- * Sum over the last axis.
- * @param t (Tensor*)
- * @param keepdim (bool)
- * @return (Tensor*)
- */
-static Tensor* sum_last(Tensor* t, bool keepdim) {
-    return t ? cml_sum(t, t->ndim - 1, keepdim) : NULL;
-}
-
-/**
- * Elementwise add of a scalar constant (autograd-safe: constant has no grad).
- * @param t (Tensor*)
- * @param c (float)
- * @return (Tensor*)
- */
-static Tensor* add_c(Tensor* t, float c) { return cml_add(t, cml_full_like(t, c)); }
-
-/**
- * Elementwise multiply by a scalar constant.
- * @param t (Tensor*)
- * @param c (float)
- * @return (Tensor*)
- */
-static Tensor* mul_c(Tensor* t, float c) { return cml_mul(t, cml_full_like(t, c)); }
-
-/** 1 - t, as a differentiable expression. */
-static Tensor* one_minus(Tensor* t) { return add_c(mul_c(t, -1.0f), 1.0f); }
 
 Tensor* cml_normal_rsample(Tensor* loc, Tensor* scale) {
     if (!loc || !scale)

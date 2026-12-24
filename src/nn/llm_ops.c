@@ -1288,6 +1288,34 @@ static Tensor* moe_lazy(CMLMoELayer* moe, Tensor* input) {
     }
     return out ? uop_reshape_to(out, input->shape, 3) : NULL;
 }
+/**
+ * Softmax gate probabilities [total_tokens, num_experts] in a fresh buffer; NULL on failure.
+ * @param in_data (const float*) - [total_tokens, input_dim]
+ * @param gate_w (const float*) - [input_dim, num_experts]
+ * @param total_tokens (int)
+ * @param input_dim (int)
+ * @param num_experts (int)
+ * @return (float*)
+ */
+static float* moe_gate_probs(const float* in_data, const float* gate_w, int total_tokens,
+                             int input_dim, int num_experts) {
+    float* probs = (float*)cml_calloc((size_t)total_tokens * num_experts, sizeof(float));
+    if (!probs)
+        return NULL;
+
+    for (int t = 0; t < total_tokens; t++) {
+        for (int e = 0; e < num_experts; e++) {
+            float sum = 0.0f;
+            for (int d = 0; d < input_dim; d++) {
+                sum += in_data[t * input_dim + d] * gate_w[d * num_experts + e];
+            }
+            probs[t * num_experts + e] = sum;
+        }
+    }
+
+    cml_softmax_rows_inplace(probs, total_tokens, num_experts);
+    return probs;
+}
 
 /**
  * Run each token through its top-k experts and sum the outputs by gate weight; NULL on failure.
@@ -1333,23 +1361,11 @@ Tensor* cml_moe_forward(CMLMoELayer* moe, Tensor* input) {
         return NULL;
     }
 
-    float* gate_scores = (float*)cml_calloc((size_t)total_tokens * num_experts, sizeof(float));
+    float* gate_scores = moe_gate_probs(in_data, gate_w, total_tokens, input_dim, num_experts);
     if (!gate_scores) {
         LOG_ERROR("cml_moe_forward: allocation failed");
         return NULL;
     }
-
-    for (int t = 0; t < total_tokens; t++) {
-        for (int e = 0; e < num_experts; e++) {
-            float sum = 0.0f;
-            for (int d = 0; d < input_dim; d++) {
-                sum += in_data[t * input_dim + d] * gate_w[d * num_experts + e];
-            }
-            gate_scores[t * num_experts + e] = sum;
-        }
-    }
-
-    cml_softmax_rows_inplace(gate_scores, total_tokens, num_experts);
 
     int* top_k_indices   = (int*)cml_malloc((size_t)total_tokens * top_k * sizeof(int));
     float* top_k_weights = (float*)cml_malloc((size_t)total_tokens * top_k * sizeof(float));
@@ -1515,23 +1531,11 @@ Tensor* cml_moe_get_routing(CMLMoELayer* moe, Tensor* input) {
         return NULL;
     }
 
-    float* routing = (float*)cml_calloc((size_t)total_tokens * num_experts, sizeof(float));
+    float* routing = moe_gate_probs(in_data, gate_w, total_tokens, input_dim, num_experts);
     if (!routing) {
         LOG_ERROR("cml_moe_get_routing: allocation failed");
         return NULL;
     }
-
-    for (int t = 0; t < total_tokens; t++) {
-        for (int e = 0; e < num_experts; e++) {
-            float sum = 0.0f;
-            for (int d = 0; d < input_dim; d++) {
-                sum += in_data[t * input_dim + d] * gate_w[d * num_experts + e];
-            }
-            routing[t * num_experts + e] = sum;
-        }
-    }
-
-    cml_softmax_rows_inplace(routing, total_tokens, num_experts);
 
     int out_shape[]      = {total_tokens, num_experts};
     TensorConfig out_cfg = {

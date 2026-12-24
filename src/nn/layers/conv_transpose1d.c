@@ -1,5 +1,4 @@
 #include "nn/layers/conv_transpose1d.h"
-#include "nn/init.h"
 #include "nn.h"
 #include "tensor/tensor.h"
 #include "ops/uops.h"
@@ -123,23 +122,10 @@ ConvTranspose1d* nn_conv_transpose1d(int in_channels, int out_channels, int kern
     layer->dilation       = 1;
     layer->use_bias       = use_bias;
     int weight_shape[]    = {in_channels, out_channels, kernel_size};
-    TensorConfig config =
-        (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    Tensor* weight = tensor_empty(weight_shape, 3, &config);
-    if (weight)
-        nn_init_kaiming(weight, out_channels, kernel_size);
-    layer->weight = nn_add_weight_param((Module*)layer, weight);
-    if (!layer->weight)
+    if (nn_add_conv_params((Module*)layer, weight_shape, 3, out_channels,
+                           use_bias ? out_channels : -1, dtype, device, &layer->weight,
+                           &layer->bias) != 0)
         return NULL;
-
-    if (use_bias) {
-        layer->bias = nn_add_bias_param((Module*)layer, out_channels, dtype, device, NULL);
-        if (!layer->bias)
-            return NULL;
-        nn_init_bias(layer->bias->tensor, out_channels * kernel_size);
-    } else {
-        layer->bias = NULL;
-    }
 
     return layer;
 }

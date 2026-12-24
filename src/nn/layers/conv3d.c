@@ -1,5 +1,4 @@
 #include "nn/layers/conv3d.h"
-#include "nn/init.h"
 #include "nn.h"
 #include "tensor/tensor.h"
 #include "ops/uops.h"
@@ -85,24 +84,10 @@ Conv3d* nn_conv3d(int in_channels, int out_channels, int kernel_size, int stride
     conv3d->use_bias       = use_bias;
     conv3d->groups         = 1;
     int weight_shape[]     = {out_channels, in_channels, kernel_size, kernel_size, kernel_size};
-    TensorConfig config =
-        (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    Tensor* weight = tensor_empty(weight_shape, 5, &config);
-    if (weight)
-        nn_init_kaiming(weight, in_channels, kernel_size * kernel_size * kernel_size);
-    Parameter* weight_param = nn_add_weight_param((Module*)conv3d, weight);
-    if (!weight_param)
+    if (nn_add_conv_params((Module*)conv3d, weight_shape, 5, in_channels,
+                           use_bias ? out_channels : -1, dtype, device, &conv3d->weight,
+                           &conv3d->bias) != 0)
         return NULL;
-    conv3d->weight = weight_param;
-
-    if (use_bias) {
-        conv3d->bias = nn_add_bias_param((Module*)conv3d, out_channels, dtype, device, NULL);
-        if (!conv3d->bias)
-            return NULL;
-        nn_init_bias(conv3d->bias->tensor, in_channels * kernel_size * kernel_size * kernel_size);
-    } else {
-        conv3d->bias = NULL;
-    }
 
     return conv3d;
 }

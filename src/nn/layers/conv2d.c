@@ -1,5 +1,4 @@
 #include "nn/layers/conv2d.h"
-#include "nn/init.h"
 #include "nn.h"
 #include "tensor/tensor.h"
 #include "autograd/forward_ops.h"
@@ -117,24 +116,10 @@ Conv2d* nn_conv2d_grouped(int in_channels, int out_channels, int kernel_size, in
     conv2d->use_bias       = use_bias;
     conv2d->groups         = groups;
     int weight_shape[]     = {out_channels, in_channels / groups, kernel_size, kernel_size};
-    TensorConfig config =
-        (TensorConfig){.dtype = dtype, .device = device, .has_dtype = true, .has_device = true};
-    Tensor* weight = tensor_empty(weight_shape, 4, &config);
-    if (weight)
-        nn_init_kaiming(weight, in_channels / groups, kernel_size * kernel_size);
-    Parameter* weight_param = nn_add_weight_param((Module*)conv2d, weight);
-    if (!weight_param)
+    if (nn_add_conv_params((Module*)conv2d, weight_shape, 4, in_channels / groups,
+                           use_bias ? out_channels : -1, dtype, device, &conv2d->weight,
+                           &conv2d->bias) != 0)
         return NULL;
-    conv2d->weight = weight_param;
-
-    if (use_bias) {
-        conv2d->bias = nn_add_bias_param((Module*)conv2d, out_channels, dtype, device, NULL);
-        if (!conv2d->bias)
-            return NULL;
-        nn_init_bias(conv2d->bias->tensor, in_channels / groups * kernel_size * kernel_size);
-    } else {
-        conv2d->bias = NULL;
-    }
 
     return conv2d;
 }
