@@ -1610,18 +1610,22 @@ static Tensor* chain_add_bias(Chain* c, Tensor* y, Tensor* bias) {
 }
 
 /**
- * Append a reduction of the last axis, without keeping it.
+ * Append a reduction of one axis, without keeping it.
  * @param c (Chain*)
  * @param type (UOpType)
  * @param in (Tensor*)
+ * @param axis (int)
  * @return (Tensor*)
  */
-static Tensor* chain_reduce_last(Chain* c, UOpType type, Tensor* in) {
+static Tensor* chain_reduce_axis(Chain* c, UOpType type, Tensor* in, int axis) {
     if (c->failed)
         return NULL;
-    int last        = in->ndim - 1;
-    ReduceParams rp = {&last, 1, false};
-    return chain_reduce(c, type, in, &rp, false, in->shape, last);
+    int shape[CML_MAX_NDIM], n = 0;
+    for (int i = 0; i < in->ndim; i++)
+        if (i != axis)
+            shape[n++] = in->shape[i];
+    ReduceParams rp = {&axis, 1, false};
+    return chain_reduce(c, type, in, &rp, false, shape, n);
 }
 
 /**
@@ -1656,18 +1660,28 @@ static int decompose_pool2d(CMLGraph_t ir, struct IRNode* node) {
         cur = chain_pad(&c, cur, (int[]){0, 0, 0, 0, ph, ph, pw, pw}, is_max ? -INFINITY : 0.0f);
 
     UOpType rtype = is_max ? UOP_MAX_REDUCE : UOP_SUM;
-    cur           = chain_unfold_last(&c, cur, kw, sw);
-    cur           = chain_permute(&c, cur, (int[]){0, 1, 3, 4, 2});
-    cur           = chain_unfold_last(&c, cur, kh, sh);
-    cur           = chain_reduce_last(&c, rtype, cur);
-    cur           = chain_permute(&c, cur, (int[]){0, 1, 2, 4, 3});
-    cur           = chain_reduce_last(&c, rtype, cur);
-    cur           = chain_permute(&c, cur, (int[]){0, 1, 3, 2});
+    int n = x->shape[0], ch = x->shape[1], h = x->shape[2] + 2 * ph, w = x->shape[3] + 2 * pw;
+    if (!node->requires_grad && kh == sh && kw == sw && h % kh == 0 && w % kw == 0) {
+        cur = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){n, ch, h / kh, kh, w}, 5);
+        cur = chain_reduce_axis(&c, rtype, cur, 3);
+        cur = chain_to_shape(&c, UOP_RESHAPE, cur, (int[]){n, ch, h / kh, w / kw, kw}, 5);
+        cur = chain_reduce_axis(&c, rtype, cur, 4);
+    } else {
+        cur = chain_unfold_last(&c, cur, kw, sw);
+        cur = chain_permute(&c, cur, (int[]){0, 1, 3, 4, 2});
+        cur = chain_unfold_last(&c, cur, kh, sh);
+        cur = chain_reduce_axis(&c, rtype, cur, 5);
+        cur = chain_permute(&c, cur, (int[]){0, 1, 2, 4, 3});
+        cur = chain_reduce_axis(&c, rtype, cur, 4);
+        cur = chain_permute(&c, cur, (int[]){0, 1, 3, 2});
+    }
 
     if (!is_max && !c.failed) {
+        c.shape     = (int[]){1};
+        c.ndim      = 1;
+        Tensor* inv = chain_fill(&c, (kh * kw > 0) ? 1.0f / (float)(kh * kw) : 0.0f);
         c.shape     = cur->shape;
         c.ndim      = cur->ndim;
-        Tensor* inv = chain_fill(&c, (kh * kw > 0) ? 1.0f / (float)(kh * kw) : 0.0f);
         chain_binary(&c, UOP_MUL, cur, inv);
     }
     return chain_commit(&c, node);
