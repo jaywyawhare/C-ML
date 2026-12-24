@@ -2,6 +2,7 @@
 #include "ops/simd_math.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <stdatomic.h>
 #include <unistd.h>
 #include <signal.h>
@@ -92,6 +93,17 @@ int main(void) {
         ok = ok && hammer_ok;
         free(g_hits);
     }
+
+    for (size_t n = 1; n < (size_t)8 << 20; n = n * 7 + 1) {
+        unsigned char *src = malloc(n), *dst = calloc(n + 1, 1);
+        for (size_t i = 0; i < n; i++)
+            src[i] = (unsigned char)(i * 131 + (i >> 9));
+        threadpool_memcpy(dst, src, n);
+        ok = ok && memcmp(dst, src, n) == 0 && dst[n] == 0;
+        free(src);
+        free(dst);
+    }
+    printf("  parallel memcpy: %s\n", ok ? "PASS" : "FAIL");
 
     alarm(0);
     printf("%s\n", ok ? "ALL THREADPOOL TESTS PASS" : "THREADPOOL TESTS FAILED");

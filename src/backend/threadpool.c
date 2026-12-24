@@ -6,6 +6,7 @@
 #include "core/logging.h"
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -274,6 +275,40 @@ void threadpool_parallel_for(ThreadPool* pool, TaskFunc func, void* data, size_t
         pthread_cond_wait(&pool->work_done, &pool->mutex);
     pthread_mutex_unlock(&pool->mutex);
     pthread_mutex_unlock(&pool->submit_lock);
+}
+
+#define COPY_PARALLEL_MIN_BYTES ((size_t)1 << 20)
+
+typedef struct {
+    char* dst;
+    const char* src;
+} CopyJob;
+
+/**
+ * Copy bytes [start, end).
+ * @param data (void*) - CopyJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void copy_task(void* data, size_t start, size_t end) {
+    const CopyJob* job = data;
+    memcpy(job->dst + start, job->src + start, end - start);
+}
+
+/**
+ * memcpy that splits large copies, and the page faults of a fresh destination, over the pool.
+ * @param dst (void*)
+ * @param src (const void*)
+ * @param n (size_t)
+ * @return (void)
+ */
+void threadpool_memcpy(void* dst, const void* src, size_t n) {
+    CopyJob job = {dst, src};
+    if (n >= COPY_PARALLEL_MIN_BYTES)
+        threadpool_parallel_for(NULL, copy_task, &job, n);
+    else
+        copy_task(&job, 0, n);
 }
 
 /**

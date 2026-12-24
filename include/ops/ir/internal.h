@@ -5,6 +5,7 @@
 #include "ops/ir/ir.h"
 #include "ops/ir/intern.h"
 #include "tensor/tensor.h"
+#include "backend/threadpool.h"
 #include <stdbool.h>
 
 typedef enum {
