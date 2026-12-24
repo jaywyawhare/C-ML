@@ -14,18 +14,13 @@ int main(void) {
     {
         CMLBlasContext* blas = cml_blas_get_context();
         if (blas && blas->initialized) {
-            float* X   = cml_malloc(sizeof(float) * batch * in_f);
-            float* W1  = cml_malloc(sizeof(float) * hid * in_f);
-            float* B1  = cml_malloc(sizeof(float) * hid);
+            float* X   = random_buf(batch * in_f);
+            float* W1  = random_buf(hid * in_f);
+            float* B1  = random_buf(hid);
             float* H   = cml_malloc(sizeof(float) * batch * hid);
-            float* W2  = cml_malloc(sizeof(float) * out_f * hid);
-            float* B2  = cml_malloc(sizeof(float) * out_f);
+            float* W2  = random_buf(out_f * hid);
+            float* B2  = random_buf(out_f);
             float* OUT = cml_malloc(sizeof(float) * batch * out_f);
-            fill_random(X, batch * in_f);
-            fill_random(W1, hid * in_f);
-            fill_random(B1, hid);
-            fill_random(W2, out_f * hid);
-            fill_random(B2, out_f);
 
             enum { TRIALS = 30, REPS = 20 };
             double samples[TRIALS];
@@ -45,19 +40,11 @@ int main(void) {
     }
 
     {
-        int x_shape[]    = {batch, in_f};
-        TensorConfig cfg = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        float* x_data = cml_malloc(sizeof(float) * batch * in_f);
-        fill_random(x_data, batch * in_f);
-        Tensor* X = cml_tensor(x_data, x_shape, 2, &cfg);
+        int x_shape[] = {batch, in_f};
+        float* x_data = random_buf(batch * in_f);
+        Tensor* X     = cml_tensor(x_data, x_shape, 2, &cpu_f32);
 
-        Sequential* model = cml_nn_sequential();
-        cml_nn_sequential_add(model,
-                              (Module*)cml_nn_linear(in_f, hid, DTYPE_FLOAT32, DEVICE_CPU, true));
-        cml_nn_sequential_add(model, (Module*)cml_nn_relu(false));
-        cml_nn_sequential_add(model,
-                              (Module*)cml_nn_linear(hid, out_f, DTYPE_FLOAT32, DEVICE_CPU, true));
+        Sequential* model = mlp_model(in_f, hid, out_f, DEVICE_CPU);
 
         {
             enum { TRIALS = 30, REPS = 20 };
@@ -71,10 +58,6 @@ int main(void) {
         }
 
         double t_matmul1 = 0, t_ir_reset = 0;
-
-        Parameter* params_arr[10];
-        int np = 0;
-        module_collect_parameters((Module*)model, (Parameter***)&params_arr, &np, true);
 
         for (int i = 0; i < iters; i++) {
             double t;
@@ -107,12 +90,10 @@ int main(void) {
             int col_h = ic * kh * kw;
             int col_w = oh * ow;
 
-            float* input  = cml_malloc(sizeof(float) * cb * ic * ih * iw);
-            float* weight = cml_malloc(sizeof(float) * oc * col_h);
+            float* input  = random_buf(cb * ic * ih * iw);
+            float* weight = random_buf(oc * col_h);
             float* col    = cml_malloc(sizeof(float) * col_h * col_w);
             float* output = cml_malloc(sizeof(float) * cb * oc * oh * ow);
-            fill_random(input, cb * ic * ih * iw);
-            fill_random(weight, oc * col_h);
 
             enum { TRIALS = 30, REPS = 20 };
             double samples[TRIALS];
@@ -131,12 +112,9 @@ int main(void) {
 
     {
         int cb = 8, ic = 3, h = 32, w = 32, oc = 16, ksize = 3;
-        int x_shape[]    = {cb, ic, h, w};
-        TensorConfig cfg = {
-            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-        float* x_data = cml_malloc(sizeof(float) * cb * ic * h * w);
-        fill_random(x_data, cb * ic * h * w);
-        Tensor* X = cml_tensor(x_data, x_shape, 4, &cfg);
+        int x_shape[] = {cb, ic, h, w};
+        float* x_data = random_buf(cb * ic * h * w);
+        Tensor* X     = cml_tensor(x_data, x_shape, 4, &cpu_f32);
 
         Conv2d* conv = cml_nn_conv2d(ic, oc, ksize, 1, 0, 1, true, DTYPE_FLOAT32, DEVICE_CPU);
 

@@ -13,6 +13,17 @@ from bench_common import (
     run_c_binary,
 )
 
+def median_call_ms(fn, iters, *args):
+    """Median ms per fn(*args) call over five runs of iters calls."""
+    def run():
+        t0 = now()
+        for _ in range(iters):
+            fn(*args)
+        return (now() - t0) / iters * 1e3
+
+    return median_of(run, runs=5)
+
+
 def bench_tinygrad(device=None):
     import numpy as np
     from tinygrad import Tensor as TgTensor
@@ -43,6 +54,18 @@ def _bench_tinygrad_body(np, TgTensor, tg_nn, TinyJit):
     def _pool_size(N):
         return RUNS * _iters_for(N) + 3
 
+    def pool_ms(jit, it, iters):
+        """Median ms per jit call, each run drawing fresh argument tuples from it."""
+        def run():
+            batch = [next(it) for _ in range(iters)]
+            t0 = now()
+            for args in batch:
+                out = jit(*args)
+            out.numpy()
+            return (now() - t0) / iters * 1e3
+
+        return median_of(run, runs=RUNS)
+
     for N in [512, 1024, 2048]:
         iters = _iters_for(N)
         pool = [(TgTensor(np.random.randn(N, N).astype(np.float32)),
@@ -57,15 +80,7 @@ def _bench_tinygrad_body(np, TgTensor, tg_nn, TinyJit):
         for a, b in [next(it) for _ in range(3)]:
             gemm_jit(a, b)
 
-        def run(it=it, iters=iters):
-            pairs = [next(it) for _ in range(iters)]
-            t0 = now()
-            for a, b in pairs:
-                out = gemm_jit(a, b)
-            out.numpy()
-            return (now() - t0) / iters * 1e3
-
-        results[f"gemm_{N}"] = median_of(run, runs=RUNS)
+        results[f"gemm_{N}"] = pool_ms(gemm_jit, it, iters)
         del pool, it
 
     for N in [512, 1024, 2048]:
@@ -83,15 +98,7 @@ def _bench_tinygrad_body(np, TgTensor, tg_nn, TinyJit):
         for a, b, bias in [next(it) for _ in range(3)]:
             fused_jit(a, b, bias)
 
-        def run(it=it, iters=iters):
-            pairs = [next(it) for _ in range(iters)]
-            t0 = now()
-            for a, b, bias in pairs:
-                out = fused_jit(a, b, bias)
-            out.numpy()
-            return (now() - t0) / iters * 1e3
-
-        results[f"fused_{N}"] = median_of(run, runs=RUNS)
+        results[f"fused_{N}"] = pool_ms(fused_jit, it, iters)
         del pool, it
 
     class TgMLP:
@@ -114,19 +121,11 @@ def _bench_tinygrad_body(np, TgTensor, tg_nn, TinyJit):
     @TinyJit
     def mlp_jit(x): return model(x).realize()
 
-    it = iter(x_pool)
-    for x in [next(it) for _ in range(5)]:
+    it = zip(x_pool)
+    for (x,) in [next(it) for _ in range(5)]:
         mlp_jit(x)
 
-    def run(it=it):
-        xs = [next(it) for _ in range(MLP_ITERS)]
-        t0 = now()
-        for x in xs:
-            out = mlp_jit(x)
-        out.numpy()
-        return (now() - t0) / MLP_ITERS * 1e3
-
-    results["mlp_forward"] = median_of(run, runs=RUNS)
+    results["mlp_forward"] = pool_ms(mlp_jit, it, MLP_ITERS)
 
     import gc
     from tinygrad.nn import optim as tg_optim
@@ -176,19 +175,11 @@ def _bench_tinygrad_body(np, TgTensor, tg_nn, TinyJit):
     @TinyJit
     def conv_jit(x): return conv(x).realize()
 
-    it = iter(xc_pool)
-    for x in [next(it) for _ in range(5)]:
+    it = zip(xc_pool)
+    for (x,) in [next(it) for _ in range(5)]:
         conv_jit(x)
 
-    def run(it=it):
-        xs = [next(it) for _ in range(CONV_ITERS)]
-        t0 = now()
-        for x in xs:
-            out = conv_jit(x)
-        out.numpy()
-        return (now() - t0) / CONV_ITERS * 1e3
-
-    results["conv2d_forward"] = median_of(run, runs=RUNS)
+    results["conv2d_forward"] = pool_ms(conv_jit, it, CONV_ITERS)
     return results
 
 def bench_tensorflow():
@@ -219,13 +210,7 @@ def bench_tensorflow():
         for _ in range(3):
             matmul(a, b)
 
-        def run(a=a, b=b):
-            t0 = now()
-            for _ in range(5):
-                matmul(a, b)
-            return (now() - t0) / 5 * 1e3
-
-        results[f"gemm_{N}"] = median_of(run, runs=5)
+        results[f"gemm_{N}"] = median_call_ms(matmul, 5, a, b)
 
     fused = tf.function(lambda a, b, bias: tf.nn.relu(tf.matmul(a, b) + bias))
     for N in [512, 1024, 2048]:
@@ -235,13 +220,7 @@ def bench_tensorflow():
         for _ in range(3):
             fused(a, b, bias)
 
-        def run(a=a, b=b, bias=bias):
-            t0 = now()
-            for _ in range(5):
-                fused(a, b, bias)
-            return (now() - t0) / 5 * 1e3
-
-        results[f"fused_{N}"] = median_of(run, runs=5)
+        results[f"fused_{N}"] = median_call_ms(fused, 5, a, b, bias)
 
     model = tf.keras.Sequential([
         tf.keras.layers.Dense(128, activation="relu", input_shape=(784,)),
@@ -253,13 +232,7 @@ def bench_tensorflow():
     for _ in range(5):
         infer(x)
 
-    def run_fwd():
-        t0 = now()
-        for _ in range(100):
-            infer(x)
-        return (now() - t0) / 100 * 1e3
-
-    results["mlp_forward"] = median_of(run_fwd, runs=5)
+    results["mlp_forward"] = median_call_ms(infer, 100, x)
 
     target = tf.constant(np.random.randn(64, 10).astype(np.float32))
     opt = tf.keras.optimizers.SGD(learning_rate=0.01)
@@ -276,13 +249,7 @@ def bench_tensorflow():
     for _ in range(5):
         train_step(x, target)
 
-    def run_train():
-        t0 = now()
-        for _ in range(50):
-            train_step(x, target)
-        return (now() - t0) / 50 * 1e3
-
-    results["mlp_train_step"] = median_of(run_train, runs=5)
+    results["mlp_train_step"] = median_call_ms(train_step, 50, x, target)
 
     conv = tf.keras.layers.Conv2D(16, 3, input_shape=(32, 32, 3))
     x_conv = tf.constant(np.random.randn(8, 32, 32, 3).astype(np.float32))
@@ -290,13 +257,7 @@ def bench_tensorflow():
     for _ in range(5):
         conv_fn(x_conv)
 
-    def run_conv():
-        t0 = now()
-        for _ in range(100):
-            conv_fn(x_conv)
-        return (now() - t0) / 100 * 1e3
-
-    results["conv2d_forward"] = median_of(run_conv, runs=5)
+    results["conv2d_forward"] = median_call_ms(conv_fn, 100, x_conv)
 
     return results
 
@@ -333,14 +294,7 @@ def bench_numpy():
         for _ in range(3):
             np.dot(a, b)
 
-        def run(a=a, b=b):
-            t0 = now()
-            for _ in range(5):
-                np.dot(a, b)
-            return (now() - t0) / 5 * 1e3
-
-        ms = median_of(run, runs=5)
-        results[f"gemm_{N}"] = ms
+        results[f"gemm_{N}"] = median_call_ms(np.dot, 5, a, b)
 
     for N in [512, 1024, 2048]:
         a = np.random.randn(N, N).astype(np.float32)
@@ -396,13 +350,7 @@ def bench_numpy():
     for _ in range(5):
         numpy_train_step()
 
-    def run():
-        t0 = now()
-        for _ in range(50):
-            numpy_train_step()
-        return (now() - t0) / 50 * 1e3
-
-    results["mlp_train_step"] = median_of(run, runs=5)
+    results["mlp_train_step"] = median_call_ms(numpy_train_step, 50)
 
     weight_c = np.random.randn(16, 3, 3, 3).astype(np.float32)
     x_conv = np.random.randn(8, 3, 32, 32).astype(np.float32)
@@ -422,13 +370,7 @@ def bench_numpy():
     for _ in range(5):
         numpy_conv2d(x_conv, weight_c)
 
-    def run():
-        t0 = now()
-        for _ in range(100):
-            numpy_conv2d(x_conv, weight_c)
-        return (now() - t0) / 100 * 1e3
-
-    results["conv2d_forward"] = median_of(run, runs=5)
+    results["conv2d_forward"] = median_call_ms(numpy_conv2d, 100, x_conv, weight_c)
 
     return results
 

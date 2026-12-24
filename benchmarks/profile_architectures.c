@@ -7,10 +7,8 @@ enum { TRIALS = 30, REPS = 20 };
 static Tensor* fixed_tensor(float* backing, int rows, int cols, float base) {
     for (int i = 0; i < rows * cols; i++)
         backing[i] = base + 0.01f * (float)((i % 17) - 8);
-    TensorConfig cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
     int shape[2] = {rows, cols};
-    return cml_tensor(backing, shape, 2, &cfg);
+    return cml_tensor(backing, shape, 2, &cpu_f32);
 }
 
 int main(void) {
@@ -82,10 +80,7 @@ int main(void) {
 
     printf("\n=== Backward pass (MLP 128->256->10, batch=32) ===\n");
     {
-        Sequential* net = cml_nn_sequential();
-        sequential_add(net, (Module*)cml_nn_linear(128, 256, DTYPE_FLOAT32, DEVICE_CPU, true));
-        sequential_add(net, (Module*)cml_nn_relu(false));
-        sequential_add(net, (Module*)cml_nn_linear(256, 10, DTYPE_FLOAT32, DEVICE_CPU, true));
+        Sequential* net = mlp_model(128, 256, 10, DEVICE_CPU);
         float xb[32 * 128], yb[32 * 10];
         Tensor* X = fixed_tensor(xb, 32, 128, 0.2f);
         Tensor* Y = fixed_tensor(yb, 32, 10, 0.1f);
@@ -110,10 +105,7 @@ int main(void) {
 
     printf("\n=== Optimizer step (MLP params, grads materialized) ===\n");
     {
-        Sequential* net = cml_nn_sequential();
-        sequential_add(net, (Module*)cml_nn_linear(128, 256, DTYPE_FLOAT32, DEVICE_CPU, true));
-        sequential_add(net, (Module*)cml_nn_relu(false));
-        sequential_add(net, (Module*)cml_nn_linear(256, 10, DTYPE_FLOAT32, DEVICE_CPU, true));
+        Sequential* net    = mlp_model(128, 256, 10, DEVICE_CPU);
         Parameter** params = NULL;
         int np             = 0;
         module_collect_parameters((Module*)net, &params, &np, true);

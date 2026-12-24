@@ -11,14 +11,42 @@ static double now_ms(void) {
 
 static Tensor* randn_f32(int* shape, int ndim) {
     TorchTensorOptions o = torch_options();
-    o = torch_options_dtype(o, DTYPE_FLOAT32);
-    o = torch_options_device(o, DEVICE_CPU);
-    Tensor* t = torch_randn(shape, ndim, &o);
+    o                    = torch_options_dtype(o, DTYPE_FLOAT32);
+    o                    = torch_options_device(o, DEVICE_CPU);
+    Tensor* t            = torch_randn(shape, ndim, &o);
     if (!t || torch_realize(t) != 0) {
         fprintf(stderr, "bench_torch_eager: tensor setup failed\n");
         exit(1);
     }
     return t;
+}
+
+/**
+ * Time lazy two-layer MLP inference, resetting the IR after every pass.
+ * @param x Tensor* - input batch
+ * @param w1 Tensor* - first layer weight
+ * @param b1 Tensor* - first layer bias
+ * @param w2 Tensor* - second layer weight
+ * @param b2 Tensor* - second layer bias
+ * @param iters int - number of passes
+ * @param reset void (*)(void) - IR reset to run after each pass
+ * @return double - total milliseconds
+ */
+static double lazy_ms(Tensor* x, Tensor* w1, Tensor* b1, Tensor* w2, Tensor* b2, int iters,
+                      void (*reset)(void)) {
+    double t0 = now_ms();
+    for (int i = 0; i < iters; i++) {
+        Tensor* w1t = torch_transpose(w1, 0, 1);
+        Tensor* h   = torch_matmul(x, w1t);
+        Tensor* hb  = torch_add(h, b1);
+        Tensor* a   = torch_relu(hb);
+        Tensor* w2t = torch_transpose(w2, 0, 1);
+        Tensor* h2  = torch_matmul(a, w2t);
+        Tensor* y   = torch_add(h2, b2);
+        torch_tensor_data_ptr(y);
+        reset();
+    }
+    return now_ms() - t0;
 }
 
 int main(void) {
@@ -45,36 +73,11 @@ int main(void) {
     torch_set_eager_mode(false);
     torch_no_grad();
 
-    double t0 = now_ms();
-    for (int i = 0; i < ITERS; i++) {
-        Tensor* w1t = torch_transpose(w1, 0, 1);
-        Tensor* h   = torch_matmul(x, w1t);
-        Tensor* hb  = torch_add(h, b1);
-        Tensor* a   = torch_relu(hb);
-        Tensor* w2t = torch_transpose(w2, 0, 1);
-        Tensor* h2  = torch_matmul(a, w2t);
-        Tensor* y   = torch_add(h2, b2);
-        torch_tensor_data_ptr(y);
-        torch_reset_ir();
-    }
-    double t_hard = now_ms() - t0;
-
-    t0 = now_ms();
-    for (int i = 0; i < ITERS; i++) {
-        Tensor* w1t = torch_transpose(w1, 0, 1);
-        Tensor* h   = torch_matmul(x, w1t);
-        Tensor* hb  = torch_add(h, b1);
-        Tensor* a   = torch_relu(hb);
-        Tensor* w2t = torch_transpose(w2, 0, 1);
-        Tensor* h2  = torch_matmul(a, w2t);
-        Tensor* y   = torch_add(h2, b2);
-        torch_tensor_data_ptr(y);
-        torch_reset_ir_soft();
-    }
-    double t_soft = now_ms() - t0;
+    double t_hard = lazy_ms(x, w1, b1, w2, b2, ITERS, torch_reset_ir);
+    double t_soft = lazy_ms(x, w1, b1, w2, b2, ITERS, torch_reset_ir_soft);
 
     torch_inference_mode(true);
-    t0 = now_ms();
+    double t0 = now_ms();
     for (int i = 0; i < ITERS; i++) {
         Tensor* h = torch_linear_relu(x, w1, b1);
         Tensor* y = torch_linear(h, w2, b2);
