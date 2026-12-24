@@ -771,14 +771,12 @@ static int is_comparison_op(UOpType t) {
 }
 
 /**
- * True for element-wise binary arithmetic and comparison UOps.
+ * True for the element-wise binary arithmetic UOps handled by cpu_binary_generic.
  * @param t (UOpType)
  * @return (int)
  */
 static int is_elementwise_binary(UOpType t) {
-    return t == UOP_ADD || t == UOP_SUB || t == UOP_MUL || t == UOP_DIV || t == UOP_MAX ||
-           t == UOP_CMPLT || t == UOP_CMPGT || t == UOP_CMPLE || t == UOP_CMPGE || t == UOP_CMPEQ ||
-           t == UOP_CMPNE;
+    return t == UOP_ADD || t == UOP_SUB || t == UOP_MUL || t == UOP_DIV || t == UOP_MAX;
 }
 
 #define CML_BCAST_BINARY(CTYPE, EXPR)                                                              \
@@ -786,52 +784,43 @@ static int is_elementwise_binary(UOpType t) {
         const CTYPE* A = (const CTYPE*)in1;                                                        \
         const CTYPE* B = (const CTYPE*)in2;                                                        \
         CTYPE* O       = (CTYPE*)out;                                                              \
-        for (size_t i = 0; i < n; i++) {                                                           \
-            size_t i1 = bmap1 ? bmap1[i] : i;                                                      \
-            size_t i2 = bmap2 ? bmap2[i] : i;                                                      \
-            CTYPE x = A[i1], y = B[i2];                                                            \
-            O[i] = (EXPR);                                                                         \
-        }                                                                                          \
+        if (s1 && s2)                                                                              \
+            for (size_t i = 0; i < n; i++) {                                                       \
+                CTYPE x = A[i], y = B[i];                                                          \
+                O[i] = (EXPR);                                                                     \
+            }                                                                                      \
+        else if (s1)                                                                               \
+            for (size_t i = 0; i < n; i++) {                                                       \
+                CTYPE x = A[i], y = B[0];                                                          \
+                O[i] = (EXPR);                                                                     \
+            }                                                                                      \
+        else                                                                                       \
+            for (size_t i = 0; i < n; i++) {                                                       \
+                CTYPE x = A[0], y = B[i * s2];                                                     \
+                O[i] = (EXPR);                                                                     \
+            }                                                                                      \
     } while (0)
 
-#define CML_CMP_CASES(CTYPE)                                                                       \
-    case UOP_CMPLT:                                                                                \
-        CML_BCAST_BINARY(CTYPE, (CTYPE)(x < y));                                                   \
-        return 0;                                                                                  \
-    case UOP_CMPGT:                                                                                \
-        CML_BCAST_BINARY(CTYPE, (CTYPE)(x > y));                                                   \
-        return 0;                                                                                  \
-    case UOP_CMPLE:                                                                                \
-        CML_BCAST_BINARY(CTYPE, (CTYPE)(x <= y));                                                  \
-        return 0;                                                                                  \
-    case UOP_CMPGE:                                                                                \
-        CML_BCAST_BINARY(CTYPE, (CTYPE)(x >= y));                                                  \
-        return 0;                                                                                  \
-    case UOP_CMPEQ:                                                                                \
-        CML_BCAST_BINARY(CTYPE, (CTYPE)(x == y));                                                  \
-        return 0;                                                                                  \
-    case UOP_CMPNE:                                                                                \
-        CML_BCAST_BINARY(CTYPE, (CTYPE)(x != y));                                                  \
-        return 0;
+#define CML_FIRST_NAN(x, r) (sizeof(x) == sizeof(float) && (x) != (x) ? (x) + (x) : (r))
 
 #define CML_BINARY_FLOAT(CTYPE)                                                                    \
     switch (type) {                                                                                \
     case UOP_ADD:                                                                                  \
-        CML_BCAST_BINARY(CTYPE, x + y);                                                            \
+        CML_BCAST_BINARY(CTYPE, CML_FIRST_NAN(x, x + y));                                          \
         return 0;                                                                                  \
     case UOP_SUB:                                                                                  \
         CML_BCAST_BINARY(CTYPE, x - y);                                                            \
         return 0;                                                                                  \
     case UOP_MUL:                                                                                  \
-        CML_BCAST_BINARY(CTYPE, x * y);                                                            \
+        CML_BCAST_BINARY(CTYPE, CML_FIRST_NAN(x, x * y));                                          \
         return 0;                                                                                  \
     case UOP_DIV:                                                                                  \
         CML_BCAST_BINARY(CTYPE, x / y);                                                            \
         return 0;                                                                                  \
     case UOP_MAX:                                                                                  \
-        CML_BCAST_BINARY(CTYPE, ((x != x) || (y != y)) ? (x + y) : (x > y ? x : y));               \
+        CML_BCAST_BINARY(CTYPE,                                                                    \
+                         ((x != x) || (y != y)) ? CML_FIRST_NAN(x, x + y) : (x > y ? x : y));      \
         return 0;                                                                                  \
-        CML_CMP_CASES(CTYPE)                                                                       \
     default:                                                                                       \
         return -1;                                                                                 \
     }
@@ -855,53 +844,37 @@ static int is_elementwise_binary(UOpType t) {
     case UOP_MAX:                                                                                  \
         CML_BCAST_BINARY(CTYPE, x > y ? x : y);                                                    \
         return 0;                                                                                  \
-        CML_CMP_CASES(CTYPE)                                                                       \
+    default:                                                                                       \
+        return -1;                                                                                 \
+    }
+
+#define CML_BINARY_BOOL(CTYPE)                                                                     \
+    switch (type) {                                                                                \
+    case UOP_ADD:                                                                                  \
+    case UOP_MAX:                                                                                  \
+        CML_BCAST_BINARY(CTYPE, (x | y) != 0);                                                     \
+        return 0;                                                                                  \
+    case UOP_MUL:                                                                                  \
+        CML_BCAST_BINARY(CTYPE, (x != 0) & (y != 0));                                              \
+        return 0;                                                                                  \
     default:                                                                                       \
         return -1;                                                                                 \
     }
 
 /**
- * Build the broadcast index map of one operand; caller frees, NULL if it needs none.
- * @param in (Tensor*)
- * @param out (Tensor*)
- * @return (size_t*)
- */
-static size_t* build_bcast_map(Tensor* in, Tensor* out) {
-    if (!in || !out || in->numel == out->numel)
-        return NULL;
-    size_t* m = (size_t*)cml_malloc(out->numel * sizeof(size_t));
-    if (!m)
-        return NULL;
-    BcastIter it;
-    if (bcast_iter_init(&it, in, out)) {
-        for (size_t i = 0; i < out->numel; i++)
-            m[i] = bcast_iter_next(&it);
-    } else {
-        for (size_t i = 0; i < out->numel; i++)
-            m[i] = cml_bcast_index(in, out, i);
-    }
-    return m;
-}
-
-/**
- * Dtype-generic element-wise binary kernel with per-operand broadcast maps; 0, -1 on bad dtype.
+ * Dtype-generic element-wise binary kernel over operands stepping by 0 or 1; -1 on bad dtype.
  * @param type (UOpType)
  * @param in1 (const void*)
- * @param in1_n (size_t)
+ * @param s1 (size_t)
  * @param in2 (const void*)
- * @param in2_n (size_t)
+ * @param s2 (size_t)
  * @param out (void*)
  * @param n (size_t)
  * @param dt (DType)
- * @param bmap1 (const size_t*)
- * @param bmap2 (const size_t*)
  * @return (int)
  */
-static int cpu_binary_generic(UOpType type, const void* in1, size_t in1_n, const void* in2,
-                              size_t in2_n, void* out, size_t n, DType dt, const size_t* bmap1,
-                              const size_t* bmap2) {
-    (void)in1_n;
-    (void)in2_n;
+static int cpu_binary_generic(UOpType type, const void* in1, size_t s1, const void* in2, size_t s2,
+                              void* out, size_t n, DType dt) {
     switch (dt) {
     case DTYPE_FLOAT32:
         CML_BINARY_FLOAT(float);
@@ -923,8 +896,40 @@ static int cpu_binary_generic(UOpType type, const void* in1, size_t in1_n, const
         CML_BINARY_INT(uint32_t);
     case DTYPE_UINT64:
         CML_BINARY_INT(uint64_t);
+    case DTYPE_BOOL:
+        CML_BINARY_BOOL(uint8_t);
     default:
         return -1;
+    }
+}
+
+typedef struct {
+    UOpType type;
+    DType dt;
+    const char *a, *b;
+    char* out;
+    size_t run, sa, sb;
+    BcastIter ia, ib;
+} TypedBinaryJob;
+
+/**
+ * Evaluate output elements [start, end) of a broadcast binary op of any dtype.
+ * @param data (void*) - TypedBinaryJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void typed_binary_task(void* data, size_t start, size_t end) {
+    const TypedBinaryJob* j = data;
+    BcastIter ia = j->ia, ib = j->ib;
+    size_t esz = cml_dtype_size(j->dt), at = start % j->run;
+    bcast_iter_seek(&ia, start / j->run);
+    bcast_iter_seek(&ib, start / j->run);
+    for (size_t n; start < end; start += n, at = 0) {
+        n = j->run - at < end - start ? j->run - at : end - start;
+        cpu_binary_generic(j->type, j->a + (bcast_iter_next(&ia) + at * j->sa) * esz, j->sa,
+                           j->b + (bcast_iter_next(&ib) + at * j->sb) * esz, j->sb,
+                           j->out + start * esz, n, j->dt);
     }
 }
 
@@ -958,9 +963,8 @@ static int is_elementwise_unary(UOpType t) {
         const CTYPE* A = (const CTYPE*)in;                                                         \
         CTYPE* O       = (CTYPE*)out;                                                              \
         for (size_t i = 0; i < n; i++) {                                                           \
-            size_t ii = (in_n == n) ? i : (in_n <= 1 ? 0 : i % in_n);                              \
-            CTYPE x   = A[ii];                                                                     \
-            O[i]      = (EXPR);                                                                    \
+            CTYPE x = A[i];                                                                        \
+            O[i]    = (EXPR);                                                                      \
         }                                                                                          \
     } while (0)
 
@@ -1025,14 +1029,12 @@ static int is_elementwise_unary(UOpType t) {
  * Dtype-generic element-wise unary kernel (half types compute in f32); 0, -1 on bad dtype/op.
  * @param type (UOpType)
  * @param in (const void*)
- * @param in_n (size_t)
  * @param out (void*)
  * @param n (size_t)
  * @param dt (DType)
  * @return (int)
  */
-static int cpu_unary_generic(UOpType type, const void* in, size_t in_n, void* out, size_t n,
-                             DType dt) {
+static int cpu_unary_generic(UOpType type, const void* in, void* out, size_t n, DType dt) {
     switch (dt) {
     case DTYPE_FLOAT32:
         CML_UNARY_FLOAT(float, f);
@@ -1059,6 +1061,31 @@ static int cpu_unary_generic(UOpType type, const void* in, size_t in_n, void* ou
     }
 }
 
+typedef struct {
+    UOpType type;
+    DType dt;
+    const char* in;
+    char* out;
+    size_t in_n;
+} TypedUnaryJob;
+
+/**
+ * Evaluate output elements [start, end) of a unary op of any dtype, repeating a shorter input.
+ * @param data (void*) - TypedUnaryJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void typed_unary_task(void* data, size_t start, size_t end) {
+    const TypedUnaryJob* j = data;
+    size_t esz             = cml_dtype_size(j->dt);
+    for (size_t at, n; start < end; start += n) {
+        at = start % j->in_n;
+        n  = j->in_n - at < end - start ? j->in_n - at : end - start;
+        cpu_unary_generic(j->type, j->in + at * esz, j->out + start * esz, n, j->dt);
+    }
+}
+
 /**
  * True for the reductions handled by cpu_reduce_generic (sum/mean/max/min).
  * @param t (UOpType)
@@ -1068,40 +1095,101 @@ static int is_reduction_op(UOpType t) {
     return t == UOP_SUM || t == UOP_MEAN || t == UOP_MAX_REDUCE || t == UOP_MIN_REDUCE;
 }
 
-/**
- * Pairwise sum or mean of `count` floats, accumulated in the input's own float type.
- * @param in (const void*)
- * @param dt (DType)
- * @param start (size_t) - first element index
- * @param count (size_t)
- * @param inner (size_t) - stride between elements
- * @param mean (bool)
- * @return (double)
- */
-static double reduce_fsum_at(const void* in, DType dt, size_t start, size_t count, size_t inner,
-                             bool mean) {
-    if (dt == DTYPE_FLOAT32) {
-        float s = simd_sum_float_strided((const float*)in + start, count, inner);
-        return mean ? (double)(s / (float)count) : (double)s;
-    }
-    double s = simd_sum_double_strided((const double*)in + start, count, inner);
-    return mean ? s / (double)count : s;
-}
+#define LANE_BLOCK 64
+
+typedef struct {
+    UOpType type;
+    DType dt;
+    const void* in;
+    void* out;
+    size_t count, inner;
+} TypedReduceJob;
 
 /**
- * Exact 64-bit integer sum of `count` elements at `start` with stride `inner`.
- * @param in (const void*)
- * @param dt (DType)
+ * Reduce lanes [start, end), up to LANE_BLOCK neighbouring columns at a time.
+ * @param data (void*) - TypedReduceJob
  * @param start (size_t)
- * @param count (size_t)
- * @param inner (size_t)
- * @return (int64_t)
+ * @param end (size_t)
+ * @return (void)
  */
-static int64_t reduce_isum_at(const void* in, DType dt, size_t start, size_t count, size_t inner) {
-    int64_t s = 0;
-    for (size_t r = 0; r < count; r++)
-        s += cml_load_i64(in, start + r * inner, dt);
-    return s;
+static void typed_reduce_task(void* data, size_t start, size_t end) {
+    const TypedReduceJob* j = data;
+    UOpType type            = j->type;
+    size_t count = j->count, inner = j->inner;
+#define REDUCE_EXTREME(CTYPE, OP, W)                                                               \
+    for (size_t c = 0; c < W; c++)                                                                 \
+        m[c] = A[c];                                                                               \
+    for (size_t r = 1; r < count; r++)                                                             \
+        for (size_t c = 0; c < W; c++) {                                                           \
+            CTYPE v = A[r * inner + c];                                                            \
+            if (v != v || v OP m[c])                                                               \
+                m[c] = v;                                                                          \
+        }                                                                                          \
+    memcpy(O, m, W * sizeof(CTYPE));
+#define REDUCE_WIDTHS(LOOP, ...)                                                                   \
+    if (w == 1) {                                                                                  \
+        LOOP(__VA_ARGS__, 1)                                                                       \
+    } else {                                                                                       \
+        LOOP(__VA_ARGS__, w)                                                                       \
+    }
+#define REDUCE_CASE(DT, CTYPE, ...)                                                                \
+    case DT: {                                                                                     \
+        const CTYPE* A = (const CTYPE*)j->in + base;                                               \
+        CTYPE* O       = (CTYPE*)j->out + p;                                                       \
+        CTYPE m[LANE_BLOCK];                                                                       \
+        if (type == UOP_MAX_REDUCE) {                                                              \
+            REDUCE_WIDTHS(REDUCE_EXTREME, CTYPE, >)                                                \
+        } else if (type == UOP_MIN_REDUCE) {                                                       \
+            REDUCE_WIDTHS(REDUCE_EXTREME, CTYPE, <)                                                \
+        } else {                                                                                   \
+            __VA_ARGS__                                                                            \
+        }                                                                                          \
+        break;                                                                                     \
+    }
+#define REDUCE_FLOAT(DT, CTYPE, SUM)                                                               \
+    REDUCE_CASE(DT, CTYPE, {                                                                       \
+        SUM(A, count, w, inner, O);                                                                \
+        for (size_t c = 0; c < w; c++) {                                                           \
+            if (O[c] != O[c])                                                                      \
+                SUM(A + c, count, 1, inner, O + c);                                                \
+            if (type == UOP_MEAN)                                                                  \
+                O[c] /= (CTYPE)count;                                                              \
+        }                                                                                          \
+    })
+#define REDUCE_INT_SUM(CTYPE, W)                                                                   \
+    uint64_t sum[LANE_BLOCK] = {0};                                                                \
+    for (size_t r = 0; r < count; r++)                                                             \
+        for (size_t c = 0; c < W; c++)                                                             \
+            sum[c] += (uint64_t)A[r * inner + c];                                                  \
+    for (size_t c = 0; c < W; c++)                                                                 \
+        O[c] = type == UOP_MEAN ? (CTYPE)((double)(int64_t)sum[c] / (double)count) : (CTYPE)sum[c];
+#define REDUCE_INT(DT, CTYPE) REDUCE_CASE(DT, CTYPE, REDUCE_WIDTHS(REDUCE_INT_SUM, CTYPE))
+    for (size_t p = start, w; p < end; p += w) {
+        size_t col = p % inner, base = p / inner * count * inner + col;
+        w = inner - col < end - p ? inner - col : end - p;
+        w = w < LANE_BLOCK ? w : LANE_BLOCK;
+        switch (j->dt) {
+            REDUCE_FLOAT(DTYPE_FLOAT32, float, simd_sum_float_columns)
+            REDUCE_FLOAT(DTYPE_FLOAT64, double, simd_sum_double_columns)
+            REDUCE_INT(DTYPE_INT64, int64_t)
+            REDUCE_INT(DTYPE_INT32, int32_t)
+            REDUCE_INT(DTYPE_INT16, int16_t)
+            REDUCE_INT(DTYPE_INT8, int8_t)
+            REDUCE_INT(DTYPE_BOOL, uint8_t)
+            REDUCE_INT(DTYPE_UINT8, uint8_t)
+            REDUCE_INT(DTYPE_UINT16, uint16_t)
+            REDUCE_INT(DTYPE_UINT32, uint32_t)
+            REDUCE_INT(DTYPE_UINT64, uint64_t)
+        default:
+            break;
+        }
+    }
+#undef REDUCE_INT
+#undef REDUCE_INT_SUM
+#undef REDUCE_FLOAT
+#undef REDUCE_CASE
+#undef REDUCE_WIDTHS
+#undef REDUCE_EXTREME
 }
 
 /**
@@ -1134,75 +1222,11 @@ static int cpu_reduce_generic(struct IRNode* node, const void* in, void* outp, D
     if (count == 0)
         return -1;
 
-#define CML_REDUCE_T(CTYPE)                                                                          \
-    do {                                                                                             \
-        const CTYPE* A = (const CTYPE*)in;                                                           \
-        CTYPE* O       = (CTYPE*)outp;                                                               \
-        for (size_t p = 0; p < nout; p++) {                                                          \
-            size_t start = (p / inner) * count * inner + (p % inner);                                \
-            if (type == UOP_MAX_REDUCE) {                                                            \
-                CTYPE m = A[start];                                                                  \
-                for (size_t r = 1; r < count; r++) {                                                 \
-                    CTYPE v = A[start + r * inner];                                                  \
-                    if (v != v || v > m)                                                             \
-                        m = v;                                                                       \
-                }                                                                                    \
-                O[p] = m;                                                                            \
-            } else if (type == UOP_MIN_REDUCE) {                                                     \
-                CTYPE m = A[start];                                                                  \
-                for (size_t r = 1; r < count; r++) {                                                 \
-                    CTYPE v = A[start + r * inner];                                                  \
-                    if (v != v || v < m)                                                             \
-                        m = v;                                                                       \
-                }                                                                                    \
-                O[p] = m;                                                                            \
-            } else {                                                                                 \
-                if (dt == DTYPE_FLOAT32 || dt == DTYPE_FLOAT64) {                                    \
-                    O[p] = (CTYPE)reduce_fsum_at(A, dt, start, count, inner, type == UOP_MEAN);      \
-                } else {                                                                             \
-                    int64_t is = reduce_isum_at(A, dt, start, count, inner);                         \
-                    O[p]       = type == UOP_MEAN ? (CTYPE)((double)is / (double)count) : (CTYPE)is; \
-                }                                                                                    \
-            }                                                                                        \
-        }                                                                                            \
-    } while (0)
-
-    switch (dt) {
-    case DTYPE_FLOAT32:
-        CML_REDUCE_T(float);
-        return 0;
-    case DTYPE_FLOAT64:
-        CML_REDUCE_T(double);
-        return 0;
-    case DTYPE_INT64:
-        CML_REDUCE_T(int64_t);
-        return 0;
-    case DTYPE_INT32:
-        CML_REDUCE_T(int32_t);
-        return 0;
-    case DTYPE_INT16:
-        CML_REDUCE_T(int16_t);
-        return 0;
-    case DTYPE_INT8:
-        CML_REDUCE_T(int8_t);
-        return 0;
-    case DTYPE_UINT8:
-    case DTYPE_BOOL:
-        CML_REDUCE_T(uint8_t);
-        return 0;
-    case DTYPE_UINT16:
-        CML_REDUCE_T(uint16_t);
-        return 0;
-    case DTYPE_UINT32:
-        CML_REDUCE_T(uint32_t);
-        return 0;
-    case DTYPE_UINT64:
-        CML_REDUCE_T(uint64_t);
-        return 0;
-    default:
+    if (!cml_dtype_is_int(dt) && dt != DTYPE_FLOAT32 && dt != DTYPE_FLOAT64)
         return -1;
-    }
-#undef CML_REDUCE_T
+    TypedReduceJob job = {type, dt, in, outp, count, inner};
+    cpu_parallel(typed_reduce_task, &job, nout, inp->numel);
+    return 0;
 }
 
 /**
@@ -1432,8 +1456,20 @@ static inline const float* fused_operand_block(int ref, const float* const* ind,
         }
         CmlIxCursor cur;
         cml_ixmap_seek(m, &cur, (int64_t)i0);
-        for (int j = 0; j < bs; j++) {
-            splat[j] = b[cml_ixmap_at(m, &cur)];
+        int64_t last = m[1] == 1 ? m[2] - 1 : -1, step = last < 0 ? 0 : m[4 + m[2] + last];
+        for (int64_t j = 0, run; j < bs; j += run) {
+            const float* p = b + cml_ixmap_at(m, &cur);
+            run            = last < 0 ? 1 : m[4 + last] - cur.c[last];
+            run            = run < bs - j ? run : bs - j;
+            if (step == 1)
+                memcpy(splat + j, p, (size_t)run * sizeof(float));
+            else
+                for (int64_t i = 0; i < run; i++)
+                    splat[j + i] = step ? p[i * step] : p[0];
+            if (last >= 0) {
+                cur.c[last] += run - 1;
+                cur.a += (run - 1) * step;
+            }
             cml_ixmap_next(m, &cur);
         }
         return splat;
@@ -1516,7 +1552,9 @@ static void fused_eval_block(UOpType t, const float* pa, const float* pb, const 
         FUSED_ARITH(UOP_DIV, a / b, a / b)
         FUSED_ARITH(UOP_MAX, a > b ? a : b, b != b ? b + b : (a > b ? a : b))
         FUSED_ARITH(UOP_MINIMUM, a < b ? a : b, b != b ? b + b : (a < b ? a : b))
-        FUSED_CASE(UOP_POW, powf(pa[j], pb[j]))
+    case UOP_POW:
+        simd_pow_f32(pa, pb, dst, (size_t)bs);
+        break;
         FUSED_CASE(UOP_NEG, -pa[j])
         FUSED_CASE(UOP_RECIP, 1.0f / pa[j])
     case UOP_EXP:
@@ -1525,7 +1563,12 @@ static void fused_eval_block(UOpType t, const float* pa, const float* pb, const 
     case UOP_LOG:
         simd_log_f32(pa, dst, (size_t)bs);
         break;
-        FUSED_CASE(UOP_SQRT, sqrtf(pa[j]))
+    case UOP_SQRT:
+        simd_sqrt_f32(pa, dst, (size_t)bs);
+        break;
+    case UOP_TANH:
+        simd_tanh_f32(pa, dst, (size_t)bs);
+        break;
     case UOP_SIN:
         simd_sin_f32(pa, dst, (size_t)bs);
         break;
@@ -1538,7 +1581,9 @@ static void fused_eval_block(UOpType t, const float* pa, const float* pb, const 
         FUSED_CASE(UOP_CMPGE, pa[j] >= pb[j] ? 1.0f : 0.0f)
         FUSED_CASE(UOP_CMPEQ, pa[j] == pb[j] ? 1.0f : 0.0f)
         FUSED_CASE(UOP_CMPNE, pa[j] != pb[j] ? 1.0f : 0.0f)
-        FUSED_CASE(UOP_WHERE, pa[j] != 0.0f ? pb[j] : pc[j])
+    case UOP_WHERE:
+        simd_where_f32(pa, pb, pc, dst, (size_t)bs);
+        break;
         FUSED_CASE(UOP_FILL, k)
     default:
         break;
@@ -1769,6 +1814,30 @@ static int matmul_transposed_f32(struct IRNode* node, float* out_data) {
     return 0;
 }
 
+typedef struct {
+    CMLBlasContext* blas;
+    CMLGemm first;
+    size_t a_stride, b_stride, c_stride;
+} BatchGemmJob;
+
+/**
+ * Compute products [start, end) of a batch inside a serial BLAS region.
+ * @param data (void*) - BatchGemmJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void batch_gemm_task(void* data, size_t start, size_t end) {
+    const BatchGemmJob* j = data;
+    for (size_t i = start; i < end; i++) {
+        CMLGemm p = j->first;
+        p.A += i * j->a_stride;
+        p.B += i * j->b_stride;
+        p.C += i * j->c_stride;
+        cml_blas_sgemm_ld(j->blas, &p);
+    }
+}
+
 /**
  * Maximum of a contiguous run where any NaN wins; the lanes only settle clear-cut results.
  * @param in (const float*)
@@ -1869,8 +1938,8 @@ static void reduce_prologue_task(void* data, size_t start, size_t end) {
     for (size_t b = start; b < end; b++) {
         size_t o = b / j->blocks, c0 = b % j->blocks * width;
         size_t w = inner - c0 < width ? inner - c0 : width;
-        if (inner == 1)
-            fused_eval_range(fp, j->ind, j->innum, tmp, o * len, len, slab, false);
+        if (w == inner)
+            fused_eval_range(fp, j->ind, j->innum, tmp, o * len * inner, len * inner, slab, false);
         else
             for (size_t r = 0; r < len; r++)
                 fused_eval_range(fp, j->ind, j->innum, tmp, (o * len + r) * inner + c0, w,
@@ -1878,6 +1947,82 @@ static void reduce_prologue_task(void* data, size_t start, size_t end) {
         reduce_slab_f32(j->node->type, slab, len, w, w, j->out + o * inner + c0);
     }
     cml_free(tmp);
+}
+
+#define RUN_LEAVES 256
+#define RUN_LEAF_MIN 4096
+
+typedef struct {
+    UOpType type;
+    const float* in;
+    const PrologueJob* pro;
+    size_t at[RUN_LEAVES + 1];
+    float part[RUN_LEAVES];
+    atomic_bool failed;
+} RunJob;
+
+/**
+ * Reduce leaves [start, end) of a run, evaluating its prologue first when it has one.
+ * @param data (void*) - RunJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void reduce_run_task(void* data, size_t start, size_t end) {
+    RunJob* j                        = data;
+    const FusedElementwiseParams* fp = j->pro ? j->pro->node->prologue : NULL;
+    size_t scratch = fp ? (size_t)fp->num_steps * FE_BLK : 0, longest = 0;
+    for (size_t k = start; k < end; k++)
+        longest = j->at[k + 1] - j->at[k] > longest ? j->at[k + 1] - j->at[k] : longest;
+    float* tmp = fp && start < end ? cml_malloc((scratch + longest) * sizeof(float)) : NULL;
+    if (fp && start < end && !tmp) {
+        atomic_store(&j->failed, true);
+        return;
+    }
+    for (size_t k = start; k < end; k++) {
+        size_t at = j->at[k], n = j->at[k + 1] - at;
+        const float* in = fp ? tmp + scratch : j->in + at;
+        if (fp)
+            fused_eval_range(fp, j->pro->ind, j->pro->innum, tmp, at, n, tmp + scratch, false);
+        j->part[k] = j->type == UOP_MAX_REDUCE ? max_run_f32(in, n) : simd_sum_float(in, n);
+    }
+    cml_free(tmp);
+}
+
+/**
+ * SUM, MEAN or MAX_REDUCE of one run in parallel, redone whole when the sum is NaN.
+ * @param t (UOpType)
+ * @param in (const float*) - the run, unless a prologue produces it
+ * @param pro (const PrologueJob*) - or NULL
+ * @param n (size_t)
+ * @param out (float*)
+ * @return (int) 0, or -1 when out of memory
+ */
+static int reduce_run_f32(UOpType t, const float* in, const PrologueJob* pro, size_t n,
+                          float* out) {
+    RunJob job = {.type = t, .in = in, .pro = pro};
+    for (size_t most = RUN_LEAVES;; most = 1) {
+        size_t leaves = 1;
+        while (leaves < most && n / leaves >= 2 * RUN_LEAF_MIN)
+            leaves *= 2;
+        job.at[leaves] = n;
+        for (size_t step = leaves; step > 1; step /= 2)
+            for (size_t k = 0; k < leaves; k += step)
+                job.at[k + step / 2] = job.at[k] + (job.at[k + step] - job.at[k]) / 2;
+        cpu_parallel(reduce_run_task, &job, leaves, n);
+        if (atomic_load(&job.failed))
+            return -1;
+        if (t == UOP_MAX_REDUCE) {
+            *out = max_run_f32(job.part, leaves);
+            return 0;
+        }
+        for (size_t step = 1; step < leaves; step *= 2)
+            for (size_t k = 0; k < leaves; k += 2 * step)
+                job.part[k] += job.part[k + step];
+        *out = t == UOP_MEAN ? job.part[0] / (float)n : job.part[0];
+        if (*out == *out || leaves == 1)
+            return 0;
+    }
 }
 
 /**
@@ -1897,7 +2042,9 @@ static int cml_apply_reduce_prologue(struct IRNode* node, float* out_data, size_
         !fused_index_maps_valid(fp, ni, innum))
         return -1;
     PrologueJob job = {.node = node, .ind = ind, .innum = innum, .out = out_data};
-    job.blocks      = (inner + PROLOGUE_WIDTH - 1) / PROLOGUE_WIDTH;
+    if (total == 1)
+        return reduce_run_f32(node->type, NULL, &job, len, out_data);
+    job.blocks = (inner + PROLOGUE_WIDTH - 1) / PROLOGUE_WIDTH;
     cpu_parallel(reduce_prologue_task, &job, total / inner * job.blocks, total * len);
     return atomic_load(&job.failed) ? -1 : 0;
 }
@@ -1947,7 +2094,19 @@ static void reduce_columns_task(void* data, size_t start, size_t end) {
         reduce_slab_f32(j->type, j->in + start, j->len, end - start, j->inner, j->out + start);
 }
 
-#define SOFTMAX_BLOCK 64
+/**
+ * Write exp(in[i] - top) for a contiguous run.
+ * @param in (const float*)
+ * @param out (float*)
+ * @param n (size_t)
+ * @param top (float)
+ * @return (void)
+ */
+static void exp_shifted(const float* in, float* out, size_t n, float top) {
+    for (size_t i = 0; i < n; i++)
+        out[i] = in[i] - top;
+    simd_libm_exp_f32(out, out, n);
+}
 
 /**
  * Softmax of lanes [start, end), walking neighbouring lanes together row by row.
@@ -1958,17 +2117,31 @@ static void reduce_columns_task(void* data, size_t start, size_t end) {
  */
 static void softmax_lanes_task(void* data, size_t start, size_t end) {
     const ReduceJob* j = data;
-    float top[SOFTMAX_BLOCK], sum[SOFTMAX_BLOCK];
+    float top[LANE_BLOCK], sum[LANE_BLOCK];
     for (size_t lane = start, w; lane < end; lane += w) {
         size_t m     = lane % j->inner;
         w            = end - lane < j->inner - m ? end - lane : j->inner - m;
-        w            = w < SOFTMAX_BLOCK ? w : SOFTMAX_BLOCK;
+        w            = w < LANE_BLOCK ? w : LANE_BLOCK;
         size_t base  = (lane - m) * j->len + m;
         size_t limit = base + j->len * j->inner;
         reduce_slab_f32(UOP_MAX_REDUCE, j->in + base, j->len, w, j->inner, top);
-        for (size_t r = base; r < limit; r += j->inner)
+        if (j->inner == 1) {
+            float* run = j->out + base;
+            exp_shifted(j->in + base, run, j->len, top[0]);
+            reduce_slab_f32(UOP_SUM, run, j->len, 1, 1, sum);
+            float total = sum[0];
+            for (size_t i = 0; i < j->len; i++)
+                run[i] /= total;
+            continue;
+        }
+        for (size_t r = base; r < limit; r += j->inner) {
             for (size_t c = 0; c < w; c++)
-                j->out[r + c] = expf(j->in[r + c] - top[c]);
+                j->out[r + c] = j->in[r + c] - top[c];
+            if (w < j->inner)
+                simd_libm_exp_f32(j->out + r, j->out + r, w);
+        }
+        if (w == j->inner)
+            simd_libm_exp_f32(j->out + base, j->out + base, limit - base);
         reduce_slab_f32(UOP_SUM, j->out + base, j->len, w, j->inner, sum);
         for (size_t r = base; r < limit; r += j->inner)
             for (size_t c = 0; c < w; c++)
@@ -1985,6 +2158,168 @@ typedef struct {
     int kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w;
 } DirectConvData;
 
+#define LANE_GATHER 16
+
+/**
+ * Index of the extreme of each of w neighbouring lanes; the first NaN or first best value wins.
+ * @param in (const float*)
+ * @param len (size_t)
+ * @param w (size_t) - at most LANE_BLOCK
+ * @param stride (size_t) - elements between rows
+ * @param largest (bool)
+ * @param best (float*)
+ * @param at (uint32_t*)
+ * @return (void)
+ */
+static void arg_lanes(const float* in, size_t len, size_t w, size_t stride, bool largest,
+                      float* restrict best, uint32_t* restrict at) {
+    float sign = largest ? 1.0f : -1.0f;
+    for (size_t c = 0; c < w; c++) {
+        best[c] = in[c] * sign;
+        at[c]   = 0;
+    }
+    for (size_t r = 1; r < len; r++) {
+        const float* row = in + r * stride;
+        for (size_t c = 0; c < w; c++) {
+            float v    = row[c] * sign;
+            int better = (best[c] == best[c]) & ((v != v) | (v > best[c]));
+            best[c]    = better ? v : best[c];
+            at[c]      = better ? (uint32_t)r : at[c];
+        }
+    }
+}
+
+/**
+ * Index of the extreme of one contiguous run, by the same rule as arg_lanes.
+ * @param in (const float*)
+ * @param len (size_t)
+ * @param largest (bool)
+ * @return (size_t)
+ */
+static size_t arg_run(const float* in, size_t len, bool largest) {
+    float best[LANE_BLOCK];
+    uint32_t at[LANE_BLOCK];
+    size_t rows = len / LANE_BLOCK, w = rows ? LANE_BLOCK : 1, pick = 0;
+    arg_lanes(in, rows ? rows : len, w, w, largest, best, at);
+    if (!rows)
+        return at[0];
+    for (size_t c = 0; c < w; c++) {
+        size_t p = (size_t)at[c] * w + c;
+        float a = in[p], b = in[pick];
+        bool beats = a == b ? p < pick : largest ? a > b : a < b;
+        if (a != a ? b == b || p < pick : b == b && beats)
+            pick = p;
+    }
+    for (size_t p = rows * w; p < len && in[pick] == in[pick]; p++)
+        if (in[p] != in[p] || (largest ? in[p] > in[pick] : in[p] < in[pick]))
+            pick = p;
+    return pick;
+}
+
+/**
+ * Reduce w lanes together in double precision, each folded in element order.
+ * @param t (UOpType)
+ * @param in (const float*)
+ * @param len (size_t)
+ * @param w (size_t) - at most LANE_BLOCK, or LANE_GATHER unless lanes are adjacent
+ * @param stride (size_t) - elements between rows
+ * @param step (size_t) - elements between lanes
+ * @param out (float*)
+ * @return (void)
+ */
+static void fold_lanes(UOpType t, const float* in, size_t len, size_t w, size_t stride, size_t step,
+                       float* out) {
+    double acc[LANE_BLOCK], aux[LANE_BLOCK] = {0};
+    float tmp[LANE_GATHER];
+    int passes = t == UOP_LOGSUMEXP || t == UOP_VAR || t == UOP_STD ? 2 : 1;
+    for (size_t c = 0; c < w; c++)
+        acc[c] = t == UOP_PROD || t == UOP_ALL               ? 1.0
+                 : t == UOP_MIN_REDUCE || t == UOP_LOGSUMEXP ? (double)in[c * step]
+                                                             : 0.0;
+#define LANES(cond, expr)                                                                          \
+    if (cond) {                                                                                    \
+        for (size_t c = 0; c < w; c++) {                                                           \
+            double v = row[c];                                                                     \
+            expr;                                                                                  \
+        }                                                                                          \
+        break;                                                                                     \
+    }
+    for (int pass = 0; pass < passes; pass++) {
+        for (size_t r = 0; r < len; r++) {
+            const float* row = in + r * stride;
+            if (step != 1 && w > 1) {
+                for (size_t c = 0; c < w; c++)
+                    tmp[c] = row[c * step];
+                row = tmp;
+            }
+            switch (t) {
+            case UOP_PROD:
+                LANES(true, acc[c] = acc[c] != acc[c] ? acc[c] : acc[c] * v)
+            case UOP_ANY:
+                LANES(true, acc[c] = v != 0.0 ? 1.0 : acc[c])
+            case UOP_ALL:
+                LANES(true, acc[c] = v == 0.0 ? 0.0 : acc[c])
+            case UOP_MIN_REDUCE:
+                LANES(true, acc[c] = v != v || v < acc[c] ? v : acc[c])
+            case UOP_LOGSUMEXP:
+                LANES(pass == 0, acc[c] = v > acc[c] ? v : acc[c])
+                LANES(true, aux[c] = aux[c] != aux[c] ? aux[c] : aux[c] + exp(v - acc[c]))
+            default:
+                LANES(pass == 0, acc[c] += v)
+                LANES(true, aux[c] += (v - acc[c]) * (v - acc[c]))
+            }
+            if (w == 1 && ((t == UOP_ANY && acc[0] == 1.0) || (t == UOP_ALL && acc[0] == 0.0)))
+                break;
+        }
+        if (passes == 2 && pass == 0 && t != UOP_LOGSUMEXP)
+            for (size_t c = 0; c < w; c++)
+                acc[c] /= (double)len;
+    }
+#undef LANES
+    for (size_t c = 0; c < w; c++) {
+        double v = aux[c] / (double)len;
+        out[c]   = (float)(passes == 1          ? acc[c]
+                           : t == UOP_LOGSUMEXP ? (isinf(acc[c]) ? acc[c] : acc[c] + log(aux[c]))
+                           : t == UOP_STD       ? sqrt(v)
+                                                : v);
+    }
+}
+
+/**
+ * Reduce lanes [start, end), walking neighbouring lanes together row by row.
+ * @param data (void*) - ReduceJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void reduce_lanes_task(void* data, size_t start, size_t end) {
+    const ReduceJob* j = data;
+    bool arg = j->type == UOP_ARGMAX || j->type == UOP_ARGMIN, largest = j->type == UOP_ARGMAX;
+    for (size_t lane = start, w; lane < end; lane += w) {
+        size_t m        = lane % j->inner;
+        const float* in = j->in + (lane - m) * j->len + m;
+        if (j->inner == 1) {
+            w = arg ? 1 : end - lane < LANE_GATHER ? end - lane : LANE_GATHER;
+            if (arg)
+                j->out[lane] = (float)arg_run(in, j->len, largest);
+            else
+                fold_lanes(j->type, in, j->len, w, 1, j->len, j->out + lane);
+            continue;
+        }
+        w = end - lane < j->inner - m ? end - lane : j->inner - m;
+        w = w < LANE_BLOCK ? w : LANE_BLOCK;
+        if (arg) {
+            float best[LANE_BLOCK];
+            uint32_t at[LANE_BLOCK];
+            arg_lanes(in, j->len, w, j->inner, largest, best, at);
+            for (size_t c = 0; c < w; c++)
+                j->out[lane + c] = (float)at[c];
+        } else {
+            fold_lanes(j->type, in, j->len, w, j->inner, 1, j->out + lane);
+        }
+    }
+}
+
 /**
  * f32 reduction `kind` over the axis named by the node params, or over the whole tensor.
  * @param in (const float*)
@@ -1999,93 +2334,14 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, const ReducePara
     int dim = -1;
     if (rp && rp->dims && rp->num_dims > 0)
         dim = rp->dims[0] < 0 ? rp->dims[0] + inp->ndim : rp->dims[0];
-    size_t outer = 1, inner = 1, count = inp->numel;
+    size_t outer  = 1;
+    ReduceJob job = {.type = kind, .in = in, .out = out, .len = inp->numel, .inner = 1};
     if (dim >= 0 && dim < inp->ndim)
-        cml_lanes_of(inp, dim, &outer, &count, &inner);
-    if (count == 0)
+        cml_lanes_of(inp, dim, &outer, &job.len, &job.inner);
+    if (job.len == 0)
         return;
-
-    for (size_t o = 0; o < outer; o++) {
-        for (size_t m = 0; m < inner; m++) {
-            size_t base = o * count * inner + m;
-            double acc;
-            switch (kind) {
-            case UOP_PROD:
-                acc = 1.0;
-                for (size_t j = 0; j < count; j++)
-                    acc *= in[base + j * inner];
-                break;
-            case UOP_ANY:
-                acc = 0.0;
-                for (size_t j = 0; j < count; j++)
-                    if (in[base + j * inner] != 0.0f) {
-                        acc = 1.0;
-                        break;
-                    }
-                break;
-            case UOP_ALL:
-                acc = 1.0;
-                for (size_t j = 0; j < count; j++)
-                    if (in[base + j * inner] == 0.0f) {
-                        acc = 0.0;
-                        break;
-                    }
-                break;
-            case UOP_ARGMAX:
-            case UOP_ARGMIN: {
-                double best = in[base];
-                size_t bi   = 0;
-                for (size_t j = 1; j < count; j++) {
-                    double v = in[base + j * inner];
-                    int better =
-                        best == best && (v != v || (kind == UOP_ARGMAX ? v > best : v < best));
-                    if (better) {
-                        best = v;
-                        bi   = j;
-                    }
-                }
-                acc = (double)bi;
-                break;
-            }
-            case UOP_MIN_REDUCE: {
-                double mn = in[base];
-                for (size_t j = 1; j < count; j++) {
-                    double v = in[base + j * inner];
-                    if (v != v || v < mn)
-                        mn = v;
-                }
-                acc = mn;
-                break;
-            }
-            case UOP_LOGSUMEXP: {
-                double mx = in[base];
-                for (size_t j = 1; j < count; j++)
-                    if (in[base + j * inner] > mx)
-                        mx = in[base + j * inner];
-                double sum = 0.0;
-                for (size_t j = 0; j < count; j++)
-                    sum += exp(in[base + j * inner] - mx);
-                acc = isinf(mx) ? mx : mx + log(sum);
-                break;
-            }
-            default: {
-                double mean = 0.0;
-                for (size_t j = 0; j < count; j++)
-                    mean += in[base + j * inner];
-                mean /= (double)count;
-                double v = 0.0;
-                for (size_t j = 0; j < count; j++) {
-                    double d = in[base + j * inner] - mean;
-                    v += d * d;
-                }
-                v /= (double)count;
-                acc = kind == UOP_STD ? sqrt(v) : v;
-                break;
-            }
-            }
-            out[o * inner + m] = (float)acc;
-        }
-    }
+    size_t cost = kind == UOP_LOGSUMEXP ? 8 : 1;
+    cpu_parallel(reduce_lanes_task, &job, outer * job.inner, inp->numel * cost);
 }
 
 #define CUM_BLOCK 256
@@ -2230,33 +2486,6 @@ static int diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* out
     }
     return 0;
 }
-
-#define UNARY_LOOP(expr)                                                                           \
-    for (size_t i = 0; i < out->numel; i++) {                                                      \
-        float x     = in1_data[i % in1_numel];                                                     \
-        out_data[i] = (expr);                                                                      \
-    }
-
-#define UNARY_CASE(uop, expr)                                                                      \
-    case uop:                                                                                      \
-        if (!in1_data)                                                                             \
-            return -1;                                                                             \
-        UNARY_LOOP(expr)                                                                           \
-        break;
-
-#define BINARY_LOOP(expr)                                                                          \
-    for (size_t i = 0; i < out->numel; i++) {                                                      \
-        float a     = in1_data[BROADCAST_IDX(node->inputs[0], out, i)];                            \
-        float b     = in2_data[BROADCAST_IDX(node->inputs[1], out, i)];                            \
-        out_data[i] = (expr);                                                                      \
-    }
-
-#define BINARY_CASE(uop, expr)                                                                     \
-    case uop:                                                                                      \
-        if (!in1_data || !in2_data)                                                                \
-            return -1;                                                                             \
-        BINARY_LOOP(expr)                                                                          \
-        break;
 
 /**
  * Thread-pool task computing a contiguous range of (batch, out_channel, out_row) conv outputs.
@@ -2466,184 +2695,563 @@ static int try_rangeify_movement(struct IRNode* node) {
     return 1;
 }
 
-typedef void (*SimdUnaryFn)(const float*, float*, size_t);
-typedef float (*ScalarUnaryFn)(float);
-typedef struct {
-    int op;
-    SimdUnaryFn simd;
-    ScalarUnaryFn scalar;
-} UnaryActEntry;
+#define UNARY_CASE(uop, expr)                                                                      \
+    case uop:                                                                                      \
+        for (size_t i = 0; i < n; i++) {                                                           \
+            float x = in[i];                                                                       \
+            out[i]  = (expr);                                                                      \
+        }                                                                                          \
+        return true;
 
-static float ua_neg(float x) { return -x; }
-static float ua_exp(float x) { return expf(x); }
-static float ua_log(float x) { return logf(x); }
-static float ua_sqrt(float x) { return sqrtf(x); }
-static float ua_abs(float x) { return fabsf(x); }
-static float ua_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
-static float ua_tanh(float x) { return tanhf(x); }
-static float ua_sin(float x) { return sinf(x); }
-static float ua_cos(float x) { return cosf(x); }
-static float ua_tan(float x) { return tanf(x); }
-static float ua_recip(float x) { return 1.0f / x; }
-
-static const UnaryActEntry UNARY_ACTS[] = {
-    {UOP_NEG, simd_neg_f32_parallel, ua_neg},
-    {UOP_EXP, simd_exp_f32_parallel, ua_exp},
-    {UOP_LOG, simd_log_f32_parallel, ua_log},
-    {UOP_SQRT, simd_sqrt_f32_parallel, ua_sqrt},
-    {UOP_ABS, simd_abs_f32_parallel, ua_abs},
-    {UOP_SIGMOID, simd_sigmoid_f32_parallel, ua_sigmoid},
-    {UOP_TANH, simd_tanh_f32_parallel, ua_tanh},
-    {UOP_SIN, simd_sin_f32_parallel, ua_sin},
-    {UOP_COS, simd_cos_f32_parallel, ua_cos},
-    {UOP_TAN, simd_tan_f32_parallel, ua_tan},
-    {UOP_RECIP, simd_recip_f32, ua_recip},
-    {0, NULL, NULL},
-};
+#define UNARY_SIMD(uop, fn)                                                                        \
+    case uop:                                                                                      \
+        fn(in, out, n);                                                                            \
+        return true;
 
 /**
- * Execute an elementwise-unary f32 op via the handler table.
- * @param node struct IRNode*
- * @param out Tensor*
- * @param out_data float*
- * @param in1_data const float*
- * @param in1_numel size_t
- * @return int
- */
-static int try_unary_act(struct IRNode* node, Tensor* out, float* out_data, const float* in1_data,
-                         size_t in1_numel) {
-    for (const UnaryActEntry* e = UNARY_ACTS; e->simd; e++) {
-        if (e->op != (int)node->type)
-            continue;
-        if (!in1_data)
-            return 0;
-        if (in1_numel == out->numel)
-            e->simd(in1_data, out_data, out->numel);
-        else
-            for (size_t i = 0; i < out->numel; i++)
-                out_data[i] = e->scalar(in1_data[i % in1_numel]);
-        return 1;
-    }
-    return 0;
-}
-
-typedef void (*SimdBinFn)(const float*, const float*, float*, size_t);
-
-/**
- * out[i] = a[i * sa] op b[i * sb] for steps of 0 or 1.
- * @param op (UOpType)
- * @param a (const float*)
- * @param sa (size_t)
- * @param b (const float*)
- * @param sb (size_t)
- * @param out (float*)
+ * Evaluate an elementwise unary op over n <= FE_BLK contiguous floats.
+ * @param t (UOpType)
+ * @param cp (const ClampParams*) - op params, may be NULL
+ * @param in (const float*)
+ * @param out (float*) - must not overlap in
  * @param n (size_t)
- * @return (void)
+ * @return (bool) - false when the op has no kernel here
  */
-static void binary_run(UOpType op, const float* a, size_t sa, const float* b, size_t sb, float* out,
-                       size_t n) {
-#define BINARY_RUN(OP)                                                                             \
-    if (sa && sb)                                                                                  \
-        for (size_t i = 0; i < n; i++)                                                             \
-            out[i] = a[i] OP b[i];                                                                 \
-    else if (sa)                                                                                   \
-        for (size_t i = 0; i < n; i++)                                                             \
-            out[i] = a[i] OP b[0];                                                                 \
-    else                                                                                           \
-        for (size_t i = 0; i < n; i++)                                                             \
-            out[i] = a[0] OP b[sb * i];
-    switch (op) {
-    case UOP_ADD:
-        BINARY_RUN(+)
-        break;
-    case UOP_SUB:
-        BINARY_RUN(-)
-        break;
-    case UOP_MUL:
-        BINARY_RUN(*)
-        break;
-    default:
-        BINARY_RUN(/)
-        break;
+static bool unary_block_f32(UOpType t, const ClampParams* cp, const float* in, float* out,
+                            size_t n) {
+    switch (t) {
+        UNARY_SIMD(UOP_NEG, simd_neg_f32)
+        UNARY_SIMD(UOP_EXP, simd_exp_f32)
+        UNARY_SIMD(UOP_LOG, simd_log_f32)
+        UNARY_SIMD(UOP_SQRT, simd_sqrt_f32)
+        UNARY_SIMD(UOP_ABS, simd_abs_f32)
+        UNARY_SIMD(UOP_SIGMOID, simd_sigmoid_f32)
+        UNARY_SIMD(UOP_TANH, simd_tanh_f32)
+        UNARY_SIMD(UOP_SIN, simd_sin_f32)
+        UNARY_SIMD(UOP_COS, simd_cos_f32)
+        UNARY_SIMD(UOP_TAN, simd_tan_f32)
+        UNARY_SIMD(UOP_RECIP, simd_recip_f32)
+        UNARY_CASE(UOP_SIGN, (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f))
+        UNARY_CASE(UOP_FLOOR, floorf(x))
+        UNARY_CASE(UOP_CEIL, ceilf(x))
+        UNARY_CASE(UOP_ROUND, rintf(x))
+        UNARY_CASE(UOP_TRUNC, truncf(x))
+        UNARY_CASE(UOP_LOG2, log2f(x))
+        UNARY_CASE(UOP_LOG10, log10f(x))
+        UNARY_CASE(UOP_EXP2, exp2f(x))
+        UNARY_CASE(UOP_ASIN, asinf(x))
+        UNARY_CASE(UOP_ACOS, acosf(x))
+        UNARY_SIMD(UOP_ATAN, simd_atan_f32)
+        UNARY_CASE(UOP_SINH, sinhf(x))
+        UNARY_CASE(UOP_COSH, coshf(x))
+        UNARY_CASE(UOP_ASINH, asinhf(x))
+        UNARY_CASE(UOP_ACOSH, acoshf(x))
+        UNARY_CASE(UOP_ATANH, atanhf(x))
+        UNARY_CASE(UOP_SQUARE, x * x)
+        UNARY_CASE(UOP_RSQRT, 1.0f / sqrtf(x))
+        UNARY_SIMD(UOP_ERF, simd_erf_f32)
+        UNARY_CASE(UOP_ERFC, erfcf(x))
+        UNARY_CASE(UOP_ISINF, isinf(x) ? 1.0f : 0.0f)
+        UNARY_CASE(UOP_ISNAN, isnan(x) ? 1.0f : 0.0f)
+        UNARY_CASE(UOP_ISFINITE, isfinite(x) ? 1.0f : 0.0f)
+        UNARY_CASE(UOP_LOGICAL_NOT, (x == 0.0f) ? 1.0f : 0.0f)
+        UNARY_CASE(UOP_BITWISE_NOT, (float)(~(int32_t)x))
+        UNARY_CASE(UOP_RELU, x < 0.0f ? 0.0f : x)
+        UNARY_CASE(UOP_RELU6, isnan(x) ? x : fminf(fmaxf(x, 0.0f), 6.0f))
+        UNARY_CASE(UOP_HARD_SIGMOID, isnan((x + 3.0f) / 6.0f)
+                                         ? (x + 3.0f) / 6.0f
+                                         : fminf(fmaxf((x + 3.0f) / 6.0f, 0.0f), 1.0f))
+        UNARY_CASE(UOP_HARD_TANH, isnan(x) ? x : fminf(fmaxf(x, -1.0f), 1.0f))
+        UNARY_CASE(UOP_QUICK_GELU, x * (1.0f / (1.0f + expf(-1.702f * x))))
+        UNARY_CASE(UOP_SOFTSIGN, x / (1.0f + fabsf(x)))
+        UNARY_CASE(UOP_SELU,
+                   1.0507009873554805f * (x > 0.0f ? x : 1.6732632423543772f * (expf(x) - 1.0f)))
+        UNARY_CASE(UOP_SILU, x / (1.0f + expf(-x)))
+        UNARY_CASE(UOP_HARDSWISH, x >= 3.0f ? x : (x <= -3.0f ? 0.0f : x * (x + 3.0f) / 6.0f))
+    case UOP_SOFTPLUS:
+    case UOP_LOGSIGMOID:
+    case UOP_MISH:
+        for (size_t i = 0; i < n; i++)
+            out[i] = -fabsf(in[i]);
+        simd_libm_exp_f32(out, out, n);
+        for (size_t i = 0; i < n; i++)
+            out[i] = t == UOP_LOGSIGMOID ? fminf(in[i], 0.0f) - log1pf(out[i])
+                                         : fmaxf(in[i], 0.0f) + log1pf(out[i]);
+        if (t == UOP_MISH) {
+            simd_tanh_f32(out, out, n);
+            for (size_t i = 0; i < n; i++)
+                out[i] = out[i] != out[i] ? out[i] : in[i] * out[i];
+        }
+        return true;
+    case UOP_ELU:
+    case UOP_CELU: {
+        float alpha = cp ? cp->min_val : 1.0f, scale = t == UOP_CELU ? alpha : 1.0f;
+        for (size_t i = 0; i < n; i++)
+            out[i] = in[i] > 0.0f ? in[i] : alpha * (expf(in[i] / scale) - 1.0f);
+        return true;
     }
-#undef BINARY_RUN
+    case UOP_CLAMP: {
+        float lo = cp ? cp->min_val : -INFINITY, hi = cp ? cp->max_val : INFINITY;
+        for (size_t i = 0; i < n; i++) {
+            float x = in[i] < lo ? lo : in[i];
+            out[i]  = x > hi ? hi : x;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
 }
 
+#undef UNARY_CASE
+#undef UNARY_SIMD
+
 typedef struct {
-    UOpType op;
-    const float *a, *b;
+    UOpType type;
+    const ClampParams* params;
+    const float* in;
     float* out;
-    size_t run, sa, sb;
-    BcastIter ia, ib;
-} BinaryJob;
+    size_t in_n;
+} UnaryJob;
 
 /**
- * Evaluate runs [start, end) of a broadcast binary op.
- * @param data (void*) - BinaryJob
+ * Evaluate elements [start, end) of a unary op, repeating an input shorter than the output.
+ * @param data (void*) - UnaryJob
  * @param start (size_t)
  * @param end (size_t)
  * @return (void)
  */
-static void binary_task(void* data, size_t start, size_t end) {
-    const BinaryJob* j = data;
-    BcastIter ia = j->ia, ib = j->ib;
-    bcast_iter_seek(&ia, start);
-    bcast_iter_seek(&ib, start);
-    for (size_t r = start; r < end; r++)
-        binary_run(j->op, j->a + bcast_iter_next(&ia), j->sa, j->b + bcast_iter_next(&ib), j->sb,
-                   j->out + r * j->run, j->run);
+static void unary_task(void* data, size_t start, size_t end) {
+    const UnaryJob* j = data;
+    float tmp[FE_BLK];
+    for (size_t i = start, n; i < end; i += n) {
+        n               = end - i < FE_BLK ? end - i : FE_BLK;
+        size_t p        = i % j->in_n;
+        const float* in = j->in + p;
+        if (p + n > j->in_n || in == j->out + i) {
+            for (size_t k = 0; k < n; k++)
+                tmp[k] = j->in[(i + k) % j->in_n];
+            in = tmp;
+        }
+        unary_block_f32(j->type, j->params, in, j->out + i, n);
+    }
 }
 
-typedef struct {
-    int op;
-    SimdBinFn par;
-} BinaryActEntry;
-
-static const BinaryActEntry BINARY_ACTS[] = {
-    {UOP_ADD, simd_add_f32_parallel},
-    {UOP_SUB, simd_sub_f32_parallel},
-    {UOP_MUL, simd_mul_f32_parallel},
-    {UOP_DIV, simd_div_f32_parallel},
-    {0, NULL},
-};
+#define ELEMENTWISE_WORK 8
 
 /**
- * Execute an elementwise-binary f32 op via the handler table.
+ * Execute an elementwise unary f32 op.
  * @param node struct IRNode*
  * @param out Tensor*
  * @param out_data float*
- * @param in1_data const float*
- * @param in2_data const float*
- * @param in1_numel size_t
- * @param in2_numel size_t
- * @return int
+ * @param in float*
+ * @param in_n size_t
+ * @return int 0 on success, -1 when there is no input or no kernel
  */
-static int try_binary_act(struct IRNode* node, Tensor* out, float* out_data, const float* in1_data,
-                          const float* in2_data, size_t in1_numel, size_t in2_numel) {
-    for (const BinaryActEntry* e = BINARY_ACTS; e->par; e++) {
-        if (e->op != (int)node->type)
-            continue;
-        if (!in1_data || !in2_data)
-            return 0;
-        if (in1_numel == in2_numel && in1_numel == out->numel) {
-            e->par(in1_data, in2_data, out_data, out->numel);
-            return 1;
-        }
-        if (out->numel == 0)
-            return 1;
-        BinaryJob job = {.op = node->type, .a = in1_data, .b = in2_data, .out = out_data};
-        if (!bcast_iter_init(&job.ia, node->inputs[0], out) ||
-            !bcast_iter_init(&job.ib, node->inputs[1], out))
-            return 0;
-        job.run = bcast_split_runs(&job.ia, &job.ib, &job.sa, &job.sb);
-        cpu_parallel(binary_task, &job, out->numel / job.run, out->numel);
-        return 1;
-    }
+static int exec_unary_f32(struct IRNode* node, Tensor* out, float* out_data, const float* in,
+                          size_t in_n) {
+    UnaryJob job = {node->type, (const ClampParams*)node->params, in, out_data, in_n};
+    if (!in || !in_n || !unary_block_f32(node->type, NULL, in, out_data, 0))
+        return -1;
+    cpu_parallel(unary_task, &job, out->numel, out->numel * ELEMENTWISE_WORK);
     return 0;
 }
 
+typedef struct {
+    const char* data;
+    size_t esz, run, step;
+    BcastIter it;
+} ElemSrc;
+
+/**
+ * Bind an operand of a broadcast elementwise op.
+ * @param s (ElemSrc*)
+ * @param t (Tensor*)
+ * @param data (const void*) - values of t
+ * @param esz (size_t) - element size of data
+ * @param out (Tensor*)
+ * @return (bool)
+ */
+static bool elem_src_init(ElemSrc* s, Tensor* t, const void* data, size_t esz, Tensor* out) {
+    if (!data || !t->numel || !bcast_iter_init(&s->it, t, out))
+        return false;
+    BcastIter same = s->it;
+    s->data        = data;
+    s->esz         = esz;
+    s->run         = bcast_split_runs(&s->it, &same, &s->step, &s->step);
+    return true;
+}
+
+/**
+ * Operand values for output elements [i, i + n), gathered into tmp unless already contiguous.
+ * @param s (const ElemSrc*)
+ * @param i (size_t)
+ * @param n (size_t)
+ * @param tmp (void*)
+ * @param held (const char**) - source of the scalar that fills tmp, or NULL
+ * @return (const void*)
+ */
+static const void* elem_src_block(const ElemSrc* s, size_t i, size_t n, void* tmp,
+                                  const char** held) {
+    BcastIter it = s->it;
+    size_t skip  = i % s->run;
+    bcast_iter_seek(&it, i / s->run);
+    for (size_t k = 0, m; k < n; k += m, skip = 0) {
+        const char* src = s->data + (bcast_iter_next(&it) + skip * s->step) * s->esz;
+        char* dst       = (char*)tmp + k * s->esz;
+        m               = s->run - skip < n - k ? s->run - skip : n - k;
+        if (m == n && s->step)
+            return src;
+        if (m == n && *held == src)
+            return tmp;
+        *held = NULL;
+        if (s->step) {
+            memcpy(dst, src, m * s->esz);
+            continue;
+        }
+        size_t bytes = (m == n ? FE_BLK : m) * s->esz;
+        memcpy(dst, src, s->esz);
+        for (size_t done = s->esz; done < bytes; done *= 2)
+            memcpy(dst + done, dst, done < bytes - done ? done : bytes - done);
+        *held = m == n ? src : NULL;
+    }
+    return tmp;
+}
+
+typedef struct {
+    void (*kernel)(UOpType, DType, const void* const*, void*, size_t);
+    UOpType type;
+    DType dtype;
+    int num_src;
+    ElemSrc src[3];
+    char* out;
+    size_t out_esz;
+} ElemJob;
+
+/**
+ * Evaluate output elements [start, end) of a broadcast elementwise op, a block at a time.
+ * @param data (void*) - ElemJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void elem_task(void* data, size_t start, size_t end) {
+    const ElemJob* j    = data;
+    const char* held[3] = {NULL, NULL, NULL};
+    uint64_t tmp[3][FE_BLK];
+    for (size_t i = start, n; i < end; i += n) {
+        const void* in[3] = {NULL, NULL, NULL};
+        n                 = end - i < FE_BLK ? end - i : FE_BLK;
+        for (int k = 0; k < j->num_src; k++)
+            in[k] = elem_src_block(&j->src[k], i, n, tmp[k], &held[k]);
+        j->kernel(j->type, j->dtype, in, j->out + i * j->out_esz, n);
+    }
+}
+
+/**
+ * log(exp(a) + exp(b)), infinite when the larger operand is.
+ * @param a (float)
+ * @param b (float)
+ * @return (float)
+ */
+static inline float logaddexp_f32(float a, float b) {
+    float mx = fmaxf(a, b);
+    return isinf(mx) ? mx : mx + logf(expf(a - mx) + expf(b - mx));
+}
+
+/**
+ * Shift the integer part of a by b bits; shifts outside [0, 64) leave only the sign.
+ * @param a (float)
+ * @param b (float)
+ * @param left (bool)
+ * @return (float)
+ */
+static inline float shift_f32(float a, float b, bool left) {
+    int64_t v = (int64_t)a, sh = (int64_t)b;
+    bool in_range = sh >= 0 && sh < 64;
+    if (left)
+        return (float)(in_range ? (int64_t)((uint64_t)v << sh) : 0);
+    return (float)(in_range ? v >> sh : (v < 0 ? -1 : 0));
+}
+
+/**
+ * Evaluate an elementwise binary op over n contiguous float pairs.
+ * @param t (UOpType)
+ * @param dt (DType)
+ * @param in (const void* const*)
+ * @param dst (void*)
+ * @param n (size_t)
+ * @return (void)
+ */
+static void binary_kernel_f32(UOpType t, DType dt, const void* const* in, void* dst, size_t n) {
+    const float *pa = in[0], *pb = in[1];
+    float* out = dst;
+    (void)dt;
+#define BINARY_CASE(uop, expr)                                                                     \
+    case uop:                                                                                      \
+        for (size_t i = 0; i < n; i++) {                                                           \
+            float a = pa[i], b = pb[i];                                                            \
+            out[i] = (expr);                                                                       \
+        }                                                                                          \
+        break;
+    switch (t) {
+        BINARY_CASE(UOP_ADD, a + b)
+        BINARY_CASE(UOP_SUB, a - b)
+        BINARY_CASE(UOP_MUL, a * b)
+        BINARY_CASE(UOP_DIV, a / b)
+    case UOP_MAX:
+        simd_max_f32(pa, pb, out, n);
+        break;
+        BINARY_CASE(UOP_MINIMUM, ((a != a) || (b != b)) ? (a + b) : (a < b ? a : b))
+        BINARY_CASE(UOP_IDIV, floorf(a / b))
+        BINARY_CASE(UOP_MOD, fmodf(a, b))
+        BINARY_CASE(UOP_COPYSIGN, copysignf(a, b))
+        BINARY_CASE(UOP_LOGADDEXP, logaddexp_f32(a, b))
+        BINARY_CASE(UOP_LSHIFT, shift_f32(a, b, true))
+        BINARY_CASE(UOP_RSHIFT, shift_f32(a, b, false))
+        BINARY_CASE(UOP_BITWISE_AND, (float)((int32_t)a & (int32_t)b))
+        BINARY_CASE(UOP_BITWISE_OR, (float)((int32_t)a | (int32_t)b))
+        BINARY_CASE(UOP_BITWISE_XOR, (float)((int32_t)a ^ (int32_t)b))
+        BINARY_CASE(UOP_LOGICAL_AND, (a != 0.0f && b != 0.0f) ? 1.0f : 0.0f)
+        BINARY_CASE(UOP_LOGICAL_OR, (a != 0.0f || b != 0.0f) ? 1.0f : 0.0f)
+        BINARY_CASE(UOP_CMPLT, (a < b) ? 1.0f : 0.0f)
+        BINARY_CASE(UOP_CMPLE, (a <= b) ? 1.0f : 0.0f)
+        BINARY_CASE(UOP_CMPGT, (a > b) ? 1.0f : 0.0f)
+        BINARY_CASE(UOP_CMPGE, (a >= b) ? 1.0f : 0.0f)
+        BINARY_CASE(UOP_CMPEQ, (a == b) ? 1.0f : 0.0f)
+        BINARY_CASE(UOP_CMPNE, (a != b) ? 1.0f : 0.0f)
+    default:
+        simd_pow_f32(pa, pb, out, n);
+        break;
+    }
+#undef BINARY_CASE
+}
+
+/**
+ * Execute an elementwise binary f32 op with broadcasting.
+ * @param node struct IRNode*
+ * @param out Tensor*
+ * @param a const float*
+ * @param b const float*
+ * @return int 0 on success, -1 on a missing operand
+ */
+static int exec_binary_f32(struct IRNode* node, Tensor* out, const float* a, const float* b) {
+    ElemJob job = {.kernel  = binary_kernel_f32,
+                   .type    = node->type,
+                   .num_src = 2,
+                   .out     = out->data,
+                   .out_esz = sizeof(float)};
+    if (!a || !b || !elem_src_init(&job.src[0], node->inputs[0], a, sizeof(float), out) ||
+        !elem_src_init(&job.src[1], node->inputs[1], b, sizeof(float), out))
+        return -1;
+    cpu_parallel(elem_task, &job, out->numel, out->numel);
+    return 0;
+}
+
+/**
+ * Compare n contiguous pairs of any real dtype, writing 0/1 bytes.
+ * @param t (UOpType)
+ * @param dt (DType) - dtype of both operands
+ * @param in (const void* const*)
+ * @param dst (void*)
+ * @param n (size_t)
+ * @return (void)
+ */
+static void compare_kernel(UOpType t, DType dt, const void* const* in, void* dst, size_t n) {
+    bool swap     = t == UOP_CMPGT || t == UOP_CMPGE;
+    const void *a = in[swap], *b = in[!swap];
+    uint8_t* out = dst;
+#define COMPARE_LOOP(CTYPE, op)                                                                    \
+    for (size_t i = 0; i < n; i++)                                                                 \
+        out[i] = ((const CTYPE*)a)[i] op((const CTYPE*)b)[i];
+#define COMPARE_CASE(dtype, CTYPE)                                                                 \
+    case dtype:                                                                                    \
+        if (t == UOP_CMPLT || t == UOP_CMPGT)                                                      \
+            COMPARE_LOOP(CTYPE, <)                                                                 \
+        else if (t == UOP_CMPLE || t == UOP_CMPGE)                                                 \
+            COMPARE_LOOP(CTYPE, <=)                                                                \
+        else if (t == UOP_CMPEQ)                                                                   \
+            COMPARE_LOOP(CTYPE, ==)                                                                \
+        else                                                                                       \
+            COMPARE_LOOP(CTYPE, !=)                                                                \
+        break;
+    switch (dt) {
+        COMPARE_CASE(DTYPE_FLOAT32, float)
+        COMPARE_CASE(DTYPE_FLOAT64, double)
+        COMPARE_CASE(DTYPE_INT64, int64_t)
+        COMPARE_CASE(DTYPE_INT32, int32_t)
+        COMPARE_CASE(DTYPE_INT16, int16_t)
+        COMPARE_CASE(DTYPE_INT8, int8_t)
+        COMPARE_CASE(DTYPE_UINT16, uint16_t)
+        COMPARE_CASE(DTYPE_UINT32, uint32_t)
+        COMPARE_CASE(DTYPE_UINT64, uint64_t)
+    default:
+        COMPARE_CASE(DTYPE_UINT8, uint8_t)
+    }
+#undef COMPARE_CASE
+#undef COMPARE_LOOP
+}
+
+/**
+ * Whether promotion from one dtype to another keeps every value exactly.
+ * @param from (DType)
+ * @param to (DType) - result of cml_promote_dtype on `from`
+ * @return (bool)
+ */
+static bool promotes_exactly(DType from, DType to) {
+    size_t esz = cml_dtype_size(from);
+    return from == to || esz <= 2 || (esz == 4 && cml_dtype_size(to) == 8);
+}
+
+/**
+ * Execute a comparison in the operands' promoted dtype, writing 0 or 1 in the output's dtype.
+ * @param node struct IRNode*
+ * @param out Tensor*
+ * @return bool - false when this kernel does not cover the operand dtypes
+ */
+static bool try_compare(struct IRNode* node, Tensor* out) {
+    if (!is_comparison_op(node->type) || node->num_inputs < 2 || !node->inputs[0] ||
+        !node->inputs[1])
+        return false;
+    DType dt = cml_promote_dtype(node->inputs[0]->dtype, node->inputs[1]->dtype);
+    if (is_half_dtype(dt))
+        dt = DTYPE_FLOAT32;
+    if (dt != DTYPE_FLOAT32 && dt != DTYPE_FLOAT64 && !cml_dtype_is_int(dt))
+        return false;
+    if (out->dtype != DTYPE_BOOL &&
+        (!cml_exec_needs_typed(node, out) || !promotes_exactly(node->inputs[0]->dtype, dt) ||
+         !promotes_exactly(node->inputs[1]->dtype, dt)))
+        return false;
+    bool byte   = out->dtype == DTYPE_INT8 || out->dtype == DTYPE_UINT8;
+    ElemJob job = {
+        .kernel = compare_kernel, .type = node->type, .dtype = dt, .num_src = 2, .out_esz = 1};
+    void* tmp[3] = {NULL, NULL, NULL};
+    job.out      = byte ? out->data : result_as(out, DTYPE_BOOL, &tmp[2]);
+    bool ok      = job.out != NULL;
+    for (int k = 0; k < 2 && ok; k++) {
+        const void* data = operand_as(node->inputs[k], dt, &tmp[k]);
+        ok = data && elem_src_init(&job.src[k], node->inputs[k], data, cml_dtype_size(dt), out);
+    }
+    if (ok)
+        cpu_parallel(elem_task, &job, out->numel, out->numel);
+    if (ok && tmp[2])
+        ok = cml_cast_buffer(tmp[2], DTYPE_BOOL, out->data, out->dtype, out->numel) == 0;
+    for (int k = 0; k < 3; k++)
+        cml_free(tmp[k]);
+    return ok;
+}
+
+/**
+ * Pick in[1] where the float mask in[0] is not zero and in[2] elsewhere, on float32 values.
+ * @param t (UOpType)
+ * @param dt (DType)
+ * @param in (const void* const*)
+ * @param dst (void*)
+ * @param n (size_t)
+ * @return (void)
+ */
+static void select_kernel_f32(UOpType t, DType dt, const void* const* in, void* dst, size_t n) {
+    (void)t;
+    (void)dt;
+    simd_where_f32(in[0], in[1], in[2], dst, n);
+}
+
+/**
+ * Pick in[1] where the byte mask in[0] is set and in[2] elsewhere, copying bits.
+ * @param t (UOpType)
+ * @param dt (DType) - dtype of the picked values, at most 8 bytes wide
+ * @param in (const void* const*)
+ * @param dst (void*)
+ * @param n (size_t)
+ * @return (void)
+ */
+static void select_kernel(UOpType t, DType dt, const void* const* in, void* dst, size_t n) {
+    const uint8_t* mask = in[0];
+    (void)t;
+#define SELECT_CASE(esz, CTYPE)                                                                    \
+    case esz: {                                                                                    \
+        const CTYPE *a = in[1], *b = in[2];                                                        \
+        CTYPE* out = dst;                                                                          \
+        for (size_t i = 0; i < n; i++) {                                                           \
+            CTYPE x = a[i], y = b[i];                                                              \
+            out[i] = mask[i] ? x : y;                                                              \
+        }                                                                                          \
+        break;                                                                                     \
+    }
+    switch (cml_dtype_size(dt)) {
+        SELECT_CASE(1, uint8_t)
+        SELECT_CASE(2, uint16_t)
+        SELECT_CASE(4, uint32_t)
+    default:
+        SELECT_CASE(8, uint64_t)
+    }
+#undef SELECT_CASE
+}
+
+/**
+ * Bind an operand of a select as `dt`, converting it through a temporary the caller frees.
+ * @param s (ElemSrc*)
+ * @param t (Tensor*)
+ * @param dt (DType)
+ * @param out (Tensor*)
+ * @param tmp (void**) - receives the converted copy, or NULL
+ * @return (bool) - false when the typed kernel has to run instead
+ */
+static bool select_src_init(ElemSrc* s, Tensor* t, DType dt, Tensor* out, void** tmp) {
+    bool wide = t->dtype == DTYPE_INT64 || t->dtype == DTYPE_UINT64;
+    bool byte = t->dtype == DTYPE_INT8 || t->dtype == DTYPE_UINT8;
+    if (t->numel > out->numel ||
+        (t->data == out->data &&
+         (t->numel != out->numel || cml_dtype_size(t->dtype) != cml_dtype_size(out->dtype))))
+        return false;
+    if (t->dtype != dt && wide && dt != DTYPE_BOOL && cml_dtype_is_int(dt))
+        return false;
+    const void* data = byte && dt == DTYPE_BOOL ? t->data : operand_as(t, dt, tmp);
+    return elem_src_init(s, t, data, cml_dtype_size(dt), out);
+}
+
+/**
+ * Execute WHERE or MASKED_FILL on values of at most 8 bytes.
+ * @param node struct IRNode*
+ * @param out Tensor*
+ * @return bool - false when the node is another op or needs the typed kernel
+ */
+static bool try_select(struct IRNode* node, Tensor* out) {
+    bool fill = node->type == UOP_MASKED_FILL;
+    if ((!fill && node->type != UOP_WHERE) || node->num_inputs < (fill ? 2 : 3))
+        return false;
+    Tensor* mask = node->inputs[fill ? 1 : 0];
+    Tensor* yes  = fill ? NULL : node->inputs[1];
+    Tensor* no   = node->inputs[fill ? 0 : 2];
+    size_t esz   = cml_dtype_size(out->dtype);
+    if (!mask || !no || (!fill && !yes) || (fill && no->dtype != out->dtype) ||
+        esz > sizeof(uint64_t))
+        return false;
+    bool f32          = mask->dtype == DTYPE_FLOAT32 && out->dtype == DTYPE_FLOAT32;
+    void* tmp[3]      = {NULL, NULL, NULL};
+    uint64_t value[2] = {0};
+    ElemJob job       = {.kernel  = f32 ? select_kernel_f32 : select_kernel,
+                         .dtype   = out->dtype,
+                         .num_src = 3,
+                         .out     = out->data,
+                         .out_esz = esz};
+    if (fill) {
+        const MaskedFillParams* mp = node->params;
+        cml_store_f64(value, 0, out->dtype, mp ? (double)mp->value : 0.0);
+        job.src[1] = (ElemSrc){.data = (const char*)value, .esz = esz, .run = out->numel};
+    }
+    bool ok = select_src_init(&job.src[0], mask, f32 ? DTYPE_FLOAT32 : DTYPE_BOOL, out, &tmp[0]) &&
+              (fill || select_src_init(&job.src[1], yes, out->dtype, out, &tmp[1])) &&
+              select_src_init(&job.src[2], no, out->dtype, out, &tmp[2]);
+    if (ok)
+        cpu_parallel(elem_task, &job, out->numel, out->numel);
+    for (int k = 0; k < 3; k++)
+        cml_free(tmp[k]);
+    return ok;
+}
+
 static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float* in1_data,
-                        float* in2_data, size_t in1_numel, size_t in2_numel);
+                        float* in2_data, size_t in1_numel);
 
 /**
  * Multiply by a Q4_K weight with the block kernel, or with BLAS on a dequantized copy.
@@ -2722,7 +3330,6 @@ int cpu_execute_node(struct IRNode* node) {
     float* in1_data  = NULL;
     float* in2_data  = NULL;
     size_t in1_numel = 0;
-    size_t in2_numel = 0;
 
     for (int _i = 0; _i < node->num_inputs && node->inputs; _i++) {
         Tensor* inp = node->inputs[_i];
@@ -2740,12 +3347,8 @@ int cpu_execute_node(struct IRNode* node) {
         in1_data  = (float*)node->inputs[0]->data;
         in1_numel = node->inputs[0]->numel;
     }
-    if (node->num_inputs >= 2 && node->inputs && node->inputs[1]) {
-        in2_data  = (float*)node->inputs[1]->data;
-        in2_numel = node->inputs[1]->numel;
-    }
-
-#define BROADCAST_IDX(tensor_ptr, out_ptr, flat_i) cml_bcast_index(tensor_ptr, out_ptr, flat_i)
+    if (node->num_inputs >= 2 && node->inputs && node->inputs[1])
+        in2_data = (float*)node->inputs[1]->data;
 
     if (node->num_inputs >= 1 && node->inputs && node->inputs[0] && node->inputs[0]->numel == 0 &&
         out->numel > 0 && out->data) {
@@ -2794,32 +3397,25 @@ not_empty_reduction:;
     int _mdt_binary = is_elementwise_binary(node->type) && node->num_inputs >= 2 && node->inputs &&
                       node->inputs[0] && node->inputs[1] &&
                       (out->dtype != DTYPE_FLOAT32 || node->inputs[0]->dtype != DTYPE_FLOAT32 ||
-                       node->inputs[1]->dtype != DTYPE_FLOAT32);
+                       node->inputs[1]->dtype != DTYPE_FLOAT32) &&
+                      (out->dtype != DTYPE_BOOL || (node->inputs[0]->dtype == DTYPE_BOOL &&
+                                                    node->inputs[1]->dtype == DTYPE_BOOL));
     if (_mdt_binary && node->inputs[0]->data && node->inputs[1]->data) {
         DType odt = out->dtype;
-        DType cdt;
-        if (is_comparison_op(node->type)) {
-            cdt = cml_promote_dtype(node->inputs[0]->dtype, node->inputs[1]->dtype);
-            if (is_half_dtype(cdt))
-                cdt = DTYPE_FLOAT32;
-        } else {
-            cdt = is_half_dtype(odt) ? DTYPE_FLOAT32 : odt;
-        }
+        DType cdt = is_half_dtype(odt) ? DTYPE_FLOAT32 : odt;
         void *tmpa, *tmpb, *tmpo;
-        const void* a = operand_as(node->inputs[0], cdt, &tmpa);
-        const void* b = operand_as(node->inputs[1], cdt, &tmpb);
-        void* obuf    = result_as(out, cdt, &tmpo);
-        bool ok       = a && b && obuf;
-        size_t* bmap1 = ok ? build_bcast_map(node->inputs[0], out) : NULL;
-        size_t* bmap2 = ok ? build_bcast_map(node->inputs[1], out) : NULL;
-        if (ok && ((node->inputs[0]->numel != out->numel && !bmap1) ||
-                   (node->inputs[1]->numel != out->numel && !bmap2)))
-            ok = false;
-        int rc = ok ? cpu_binary_generic(node->type, a, in1_numel, b, in2_numel, obuf, out->numel,
-                                         cdt, bmap1, bmap2)
-                    : -1;
-        cml_free(bmap1);
-        cml_free(bmap2);
+        const void* a      = operand_as(node->inputs[0], cdt, &tmpa);
+        const void* b      = operand_as(node->inputs[1], cdt, &tmpb);
+        void* obuf         = result_as(out, cdt, &tmpo);
+        TypedBinaryJob job = {.type = node->type, .dt = cdt, .a = a, .b = b, .out = obuf};
+        int rc             = -1;
+        if (a && b && obuf && bcast_iter_init(&job.ia, node->inputs[0], out) &&
+            bcast_iter_init(&job.ib, node->inputs[1], out))
+            rc = cpu_binary_generic(node->type, a, 0, b, 0, obuf, 0, cdt);
+        if (rc == 0) {
+            job.run = bcast_split_runs(&job.ia, &job.ib, &job.sa, &job.sb);
+            cpu_parallel(typed_binary_task, &job, out->numel, out->numel);
+        }
         if (rc == 0 && tmpo)
             rc = cml_cast_buffer(obuf, cdt, out->data, odt, out->numel);
         cml_free(tmpa);
@@ -2837,10 +3433,14 @@ not_empty_reduction:;
         const void* in = operand_as(node->inputs[0], cdt, &tmpin);
         void* obuf     = result_as(out, cdt, &tmpo);
         int rc         = -1;
-        if (in && obuf)
-            rc = is_reduction_op(node->type)
-                     ? cpu_reduce_generic(node, in, obuf, cdt)
-                     : cpu_unary_generic(node->type, in, in1_numel, obuf, out->numel, cdt);
+        if (in && obuf && is_reduction_op(node->type)) {
+            rc = cpu_reduce_generic(node, in, obuf, cdt);
+        } else if (in && obuf) {
+            TypedUnaryJob job = {node->type, cdt, in, obuf, in1_numel};
+            rc                = cpu_unary_generic(node->type, in, obuf, 0, cdt);
+            if (rc == 0)
+                cpu_parallel(typed_unary_task, &job, out->numel, out->numel);
+        }
         if (rc == 0 && tmpo)
             rc = cml_cast_buffer(obuf, cdt, out->data, out->dtype, out->numel);
         cml_free(tmpin);
@@ -2854,6 +3454,9 @@ not_empty_reduction:;
         return mark_executed(node);
     }
 
+    if (try_compare(node, out) || (cml_exec_needs_typed(node, out) && try_select(node, out)))
+        return mark_executed(node);
+
     if (cml_exec_needs_typed(node, out)) {
         if (cml_exec_typed(node, out) == 0) {
             tensor_storage_drop_if_detached(out);
@@ -2864,7 +3467,7 @@ not_empty_reduction:;
         return -1;
     }
 
-    return exec_default(node, out, out_data, in1_data, in2_data, in1_numel, in2_numel);
+    return exec_default(node, out, out_data, in1_data, in2_data, in1_numel);
 }
 
 #define NORM_LANES 8
@@ -3499,43 +4102,37 @@ static void conv_col_task(void* data, size_t start, size_t end) {
  * @param in1_data float* first input f32 buffer (NULL if absent)
  * @param in2_data float* second input f32 buffer (NULL if absent)
  * @param in1_numel size_t first input element count
- * @param in2_numel size_t second input element count
  * @return int 0 on success, -1 on failure
  */
 static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float* in1_data,
-                        float* in2_data, size_t in1_numel, size_t in2_numel) {
+                        float* in2_data, size_t in1_numel) {
     switch (node->type) {
     case UOP_ADD:
     case UOP_SUB:
     case UOP_MUL:
     case UOP_DIV:
-        if (!try_binary_act(node, out, out_data, in1_data, in2_data, in1_numel, in2_numel))
-            return -1;
-        break;
-
-    case UOP_NEG:
-    case UOP_EXP:
-    case UOP_LOG:
-    case UOP_SQRT:
-    case UOP_ABS:
-    case UOP_SIGMOID:
-    case UOP_TANH:
-    case UOP_SIN:
-    case UOP_COS:
-    case UOP_TAN:
-    case UOP_RECIP:
-        if (!try_unary_act(node, out, out_data, in1_data, in1_numel))
-            return -1;
-        break;
-
     case UOP_POW:
-        if (!in1_data || !in2_data)
+    case UOP_MAX:
+    case UOP_MINIMUM:
+    case UOP_IDIV:
+    case UOP_MOD:
+    case UOP_COPYSIGN:
+    case UOP_LOGADDEXP:
+    case UOP_LSHIFT:
+    case UOP_RSHIFT:
+    case UOP_BITWISE_AND:
+    case UOP_BITWISE_OR:
+    case UOP_BITWISE_XOR:
+    case UOP_LOGICAL_AND:
+    case UOP_LOGICAL_OR:
+    case UOP_CMPLT:
+    case UOP_CMPLE:
+    case UOP_CMPGT:
+    case UOP_CMPGE:
+    case UOP_CMPEQ:
+    case UOP_CMPNE:
+        if (exec_binary_f32(node, out, in1_data, in2_data) != 0)
             return -1;
-        if (in1_numel == out->numel && in2_numel == out->numel) {
-            simd_pow_f32(in1_data, in2_data, out_data, out->numel);
-        } else {
-            BINARY_LOOP(powf(a, b))
-        }
         break;
 
     case UOP_SUM:
@@ -3545,21 +4142,23 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             return -1;
         Tensor* inp  = node->inputs[0];
         size_t outer = 0, len = 0, inner = 0;
-        if (cml_reduce_axis_split(inp->shape, inp->ndim, (const ReduceParams*)node->params, &outer,
-                                  &len, &inner)) {
-            ReduceJob job = {node->type, in1_data, out_data, len, inner};
-            if (outer == 1)
-                cpu_parallel(reduce_columns_task, &job, inner, in1_numel);
-            else
-                cpu_parallel(reduce_outer_task, &job, outer, in1_numel);
-        } else if (node->type == UOP_MAX_REDUCE) {
-            out_data[0] = simd_max_float(in1_data, in1_numel);
-        } else {
-            float sum = simd_sum_float(in1_data, in1_numel);
-            if (node->type == UOP_MEAN && in1_numel > 0)
-                sum /= (float)in1_numel;
-            out_data[0] = sum;
+        bool split = cml_reduce_axis_split(inp->shape, inp->ndim, (const ReduceParams*)node->params,
+                                           &outer, &len, &inner);
+        if (!split || outer * inner == 1) {
+            if (reduce_run_f32(node->type, in1_data, NULL, in1_numel, out_data) != 0)
+                return -1;
+            for (size_t i = 0; !split && out_data[0] != out_data[0] && i < in1_numel; i++)
+                if (node->type == UOP_MAX_REDUCE && in1_data[i] != in1_data[i]) {
+                    out_data[0] = in1_data[i];
+                    break;
+                }
+            break;
         }
+        ReduceJob job = {node->type, in1_data, out_data, len, inner};
+        if (outer == 1)
+            cpu_parallel(reduce_columns_task, &job, inner, in1_numel);
+        else
+            cpu_parallel(reduce_outer_task, &job, outer, in1_numel);
         break;
     }
 
@@ -3669,6 +4268,19 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                 break;
         }
 
+        if (use_blas && batch > 1 && out->numel * (size_t)K >= CML_CPU_PARALLEL_MIN &&
+            cml_blas_serial_begin(blas)) {
+            BatchGemmJob job = {
+                blas,
+                {in1_data, in2_data, out_data, M, N, K, K, N, N, 1.0f, 0.0f, false, false},
+                a_stride,
+                b_stride,
+                mn};
+            threadpool_parallel_for(NULL, batch_gemm_task, &job, (size_t)batch);
+            cml_blas_serial_end(blas);
+            break;
+        }
+
         for (int bi = 0; bi < batch; bi++) {
             const float* ap = in1_data + (size_t)bi * a_stride;
             const float* bp = in2_data + (size_t)bi * b_stride;
@@ -3684,77 +4296,9 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_CMPLT:
-        if (!in1_data || !in2_data)
-            return -1;
-        if (in1_numel == in2_numel && in1_numel == out->numel) {
-            simd_cmplt_f32(in1_data, in2_data, out_data, out->numel);
-        } else {
-            BINARY_LOOP((a < b) ? 1.0f : 0.0f)
-        }
-        break;
-
-    case UOP_MAX:
-        if (!in1_data || !in2_data)
-            return -1;
-        if (in1_numel == in2_numel && in1_numel == out->numel) {
-            simd_max_f32_parallel(in1_data, in2_data, out_data, out->numel);
-        } else {
-            BINARY_LOOP(((a != a) || (b != b)) ? (a + b) : (a > b ? a : b))
-        }
-        break;
-
-    case UOP_WHERE: {
-        if (node->num_inputs < 3)
-            return -1;
-        float* a_data = (float*)node->inputs[1]->data;
-        float* b_data = (float*)node->inputs[2]->data;
-        if (!node->inputs[0]->data || !a_data || !b_data)
-            return -1;
-
-        size_t cond_numel = node->inputs[0]->numel;
-        size_t a_numel    = node->inputs[1]->numel;
-        size_t b_numel    = node->inputs[2]->numel;
-
-        void* cond_f32;
-        const float* cond_data = operand_as(node->inputs[0], DTYPE_FLOAT32, &cond_f32);
-        if (!cond_data)
-            return -1;
-
-        if (!cond_f32 && cond_numel == a_numel && a_numel == b_numel && a_numel == out->numel) {
-            simd_where_f32(cond_data, a_data, b_data, out_data, out->numel);
-        } else {
-            for (size_t i = 0; i < out->numel; i++) {
-                size_t ci   = BROADCAST_IDX(node->inputs[0], out, i);
-                size_t ai   = BROADCAST_IDX(node->inputs[1], out, i);
-                size_t bi   = BROADCAST_IDX(node->inputs[2], out, i);
-                out_data[i] = (cond_data[ci] != 0.0f) ? a_data[ai] : b_data[bi];
-            }
-        }
-        cml_free(cond_f32);
-        break;
-    }
-
-    case UOP_RESHAPE:
-    case UOP_FLATTEN:
-    case UOP_UNFLATTEN:
-    case UOP_EXPAND:
-    case UOP_PERMUTE:
-    case UOP_SLICE:
-    case UOP_SHRINK:
-    case UOP_CAT:
-    case UOP_STACK:
-    case UOP_GATHER:
-    case UOP_ROLL:
-    case UOP_FLIP:
-    case UOP_TILE:
-    case UOP_REPEAT_INTERLEAVE:
-    case UOP_MESHGRID:
-    case UOP_TRIU:
-    case UOP_TRIL:
-    case UOP_PAD:
-    case UOP_SCATTER:
-        if (cml_exec_typed(node, out) != 0)
+    case UOP_WHERE:
+    case UOP_MASKED_FILL:
+        if (!try_select(node, out) && cml_exec_typed(node, out) != 0)
             return -1;
         break;
 
@@ -3763,47 +4307,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         float value        = params ? params->value : 0.0f;
         if (cml_cpu_lazy_fill(out, value) != 0)
             return -1;
-        break;
-    }
-
-        UNARY_CASE(UOP_SIGN, (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f))
-
-        UNARY_CASE(UOP_FLOOR, floorf(x))
-
-        UNARY_CASE(UOP_CEIL, ceilf(x))
-
-        UNARY_CASE(UOP_ROUND, rintf(x))
-
-        UNARY_CASE(UOP_LOG2, log2f(x))
-
-        UNARY_CASE(UOP_EXP2, exp2f(x))
-
-        UNARY_CASE(UOP_ASIN, asinf(x))
-
-        UNARY_CASE(UOP_ACOS, acosf(x))
-
-        UNARY_CASE(UOP_ATAN, atanf(x))
-
-        UNARY_CASE(UOP_SQUARE, x * x)
-
-        UNARY_CASE(UOP_RSQRT, 1.0f / sqrtf(x))
-
-        UNARY_CASE(UOP_ERF, erff(x))
-
-    case UOP_CLAMP: {
-        if (!in1_data)
-            return -1;
-        ClampParams* cp = (ClampParams*)node->params;
-        float mn        = cp ? cp->min_val : -INFINITY;
-        float mx        = cp ? cp->max_val : INFINITY;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x = in1_data[i % in1_numel];
-            if (x < mn)
-                x = mn;
-            if (x > mx)
-                x = mx;
-            out_data[i] = x;
-        }
         break;
     }
 
@@ -3833,16 +4336,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                      node->type);
         break;
 
-    case UOP_BITWISE_NOT: {
-        if (!in1_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            int32_t a   = (int32_t)in1_data[i];
-            out_data[i] = (float)(~a);
-        }
-        break;
-    }
-
     case UOP_NONZERO: {
         if (!in1_data)
             return -1;
@@ -3850,88 +4343,28 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_MASKED_FILL: {
-        if (!in1_data || !in2_data)
+    case UOP_RESHAPE:
+    case UOP_FLATTEN:
+    case UOP_UNFLATTEN:
+    case UOP_EXPAND:
+    case UOP_PERMUTE:
+    case UOP_SLICE:
+    case UOP_SHRINK:
+    case UOP_CAT:
+    case UOP_STACK:
+    case UOP_GATHER:
+    case UOP_ROLL:
+    case UOP_FLIP:
+    case UOP_TILE:
+    case UOP_REPEAT_INTERLEAVE:
+    case UOP_MESHGRID:
+    case UOP_TRIU:
+    case UOP_TRIL:
+    case UOP_PAD:
+    case UOP_SCATTER:
+        if (cml_exec_typed(node, out) != 0)
             return -1;
-        MaskedFillParams* mfp = (MaskedFillParams*)node->params;
-        float fill_val        = mfp ? mfp->value : 0.0f;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t mask_idx = BROADCAST_IDX(node->inputs[1], out, i);
-            out_data[i]     = (in2_data[mask_idx] != 0.0f) ? fill_val : in1_data[i];
-        }
         break;
-    }
-
-        UNARY_CASE(UOP_LOG10, log10f(x))
-
-        UNARY_CASE(UOP_SINH, sinhf(x))
-
-        UNARY_CASE(UOP_COSH, coshf(x))
-
-        UNARY_CASE(UOP_ASINH, asinhf(x))
-
-        UNARY_CASE(UOP_ACOSH, acoshf(x))
-
-        UNARY_CASE(UOP_ATANH, atanhf(x))
-
-        UNARY_CASE(UOP_TRUNC, truncf(x))
-
-        UNARY_CASE(UOP_ISINF, isinf(x) ? 1.0f : 0.0f)
-
-        UNARY_CASE(UOP_ISNAN, isnan(x) ? 1.0f : 0.0f)
-
-        UNARY_CASE(UOP_ISFINITE, isfinite(x) ? 1.0f : 0.0f)
-
-        UNARY_CASE(UOP_LOGICAL_NOT, (x == 0.0f) ? 1.0f : 0.0f)
-
-        BINARY_CASE(UOP_IDIV, floorf(a / b))
-
-        BINARY_CASE(UOP_MOD, fmodf(a, b))
-
-        BINARY_CASE(UOP_MINIMUM, ((a != a) || (b != b)) ? (a + b) : (a < b ? a : b))
-
-        BINARY_CASE(UOP_COPYSIGN, copysignf(a, b))
-
-    case UOP_LOGADDEXP:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1   = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2   = BROADCAST_IDX(node->inputs[1], out, i);
-            float a_val = in1_data[i1], b_val = in2_data[i2];
-            float mx    = fmaxf(a_val, b_val);
-            out_data[i] = isinf(mx) ? mx : mx + logf(expf(a_val - mx) + expf(b_val - mx));
-        }
-        break;
-
-    case UOP_LSHIFT:
-    case UOP_RSHIFT:
-        if (!in1_data || !in2_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t i1 = BROADCAST_IDX(node->inputs[0], out, i);
-            size_t i2 = BROADCAST_IDX(node->inputs[1], out, i);
-            int64_t a = (int64_t)in1_data[i1], sh = (int64_t)in2_data[i2];
-            bool in_range = sh >= 0 && sh < 64;
-            out_data[i] =
-                (float)(node->type == UOP_LSHIFT ? (in_range ? (int64_t)((uint64_t)a << sh) : 0)
-                                                 : (in_range ? (a >> sh) : (a < 0 ? -1 : 0)));
-        }
-        break;
-
-        BINARY_CASE(UOP_LOGICAL_AND, (a != 0.0f && b != 0.0f) ? 1.0f : 0.0f)
-
-        BINARY_CASE(UOP_LOGICAL_OR, (a != 0.0f || b != 0.0f) ? 1.0f : 0.0f)
-
-        BINARY_CASE(UOP_CMPEQ, (a == b) ? 1.0f : 0.0f)
-
-        BINARY_CASE(UOP_CMPNE, (a != b) ? 1.0f : 0.0f)
-
-        BINARY_CASE(UOP_CMPLE, (a <= b) ? 1.0f : 0.0f)
-
-        BINARY_CASE(UOP_CMPGT, (a > b) ? 1.0f : 0.0f)
-
-        BINARY_CASE(UOP_CMPGE, (a >= b) ? 1.0f : 0.0f)
 
     case UOP_DIAG: {
         if (!in1_data)
@@ -3980,8 +4413,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-        UNARY_CASE(UOP_ERFC, erfcf(x))
-
     case UOP_TRACE: {
         if (!in1_data)
             return -1;
@@ -3994,67 +4425,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         out_data[0] = sum;
         break;
     }
-
-    case UOP_RELU:
-        if (!in1_data)
-            return -1;
-        if (in1_numel == out->numel) {
-            for (size_t i = 0; i < out->numel; i++) {
-                float x     = in1_data[i];
-                out_data[i] = x < 0.0f ? 0.0f : x;
-            }
-        } else {
-            UNARY_LOOP(x < 0.0f ? 0.0f : x)
-        }
-        break;
-
-        UNARY_CASE(UOP_RELU6, isnan(x) ? x : fminf(fmaxf(x, 0.0f), 6.0f))
-
-    case UOP_HARD_SIGMOID:
-        if (!in1_data)
-            return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            float x     = (in1_data[i % in1_numel] + 3.0f) / 6.0f;
-            out_data[i] = isnan(x) ? x : fminf(fmaxf(x, 0.0f), 1.0f);
-        }
-        break;
-
-        UNARY_CASE(UOP_HARD_TANH, isnan(x) ? x : fminf(fmaxf(x, -1.0f), 1.0f))
-
-    case UOP_CELU: {
-        if (!in1_data)
-            return -1;
-        ClampParams* cp = (ClampParams*)node->params;
-        float alpha     = cp ? cp->min_val : 1.0f;
-        UNARY_LOOP(x > 0.0f ? x : alpha * (expf(x / alpha) - 1.0f))
-        break;
-    }
-
-        UNARY_CASE(UOP_QUICK_GELU, x * (1.0f / (1.0f + expf(-1.702f * x))))
-
-        UNARY_CASE(UOP_SOFTPLUS, fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x))))
-
-        UNARY_CASE(UOP_SOFTSIGN, x / (1.0f + fabsf(x)))
-
-        UNARY_CASE(UOP_LOGSIGMOID, fminf(x, 0.0f) - log1pf(expf(-fabsf(x))))
-
-    case UOP_ELU: {
-        if (!in1_data)
-            return -1;
-        ClampParams* cp = (ClampParams*)node->params;
-        float alpha     = cp ? cp->min_val : 1.0f;
-        UNARY_LOOP(x > 0.0f ? x : alpha * (expf(x) - 1.0f))
-        break;
-    }
-
-        UNARY_CASE(UOP_SELU,
-                   1.0507009873554805f * (x > 0.0f ? x : 1.6732632423543772f * (expf(x) - 1.0f)))
-
-        UNARY_CASE(UOP_MISH, x * tanhf(fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)))))
-
-        UNARY_CASE(UOP_SILU, x / (1.0f + expf(-x)))
-
-        UNARY_CASE(UOP_HARDSWISH, x >= 3.0f ? x : (x <= -3.0f ? 0.0f : x * (x + 3.0f) / 6.0f))
 
     case UOP_MASKED_SELECT: {
         if (!in1_data)
@@ -4779,9 +5149,9 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         }
         float* t_data = t_is_tensor ? (float*)node->inputs[2]->data : NULL;
         for (size_t i = 0; i < out->numel; i++) {
-            float a     = in1_data[BROADCAST_IDX(node->inputs[0], out, i)];
-            float b     = in2_data[BROADCAST_IDX(node->inputs[1], out, i)];
-            float t     = t_data ? t_data[BROADCAST_IDX(node->inputs[2], out, i)] : t_scalar;
+            float a     = in1_data[cml_bcast_index(node->inputs[0], out, i)];
+            float b     = in2_data[cml_bcast_index(node->inputs[1], out, i)];
+            float t     = t_data ? t_data[cml_bcast_index(node->inputs[2], out, i)] : t_scalar;
             out_data[i] = a + t * (b - a);
         }
         break;
@@ -4948,9 +5318,12 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
 
     default:
-        LOG_ERROR("CPU execute: unsupported op type %d (%s)", node->type,
-                  uop_type_to_string(node->type));
-        return -1;
+        if (exec_unary_f32(node, out, out_data, in1_data, in1_numel) != 0) {
+            LOG_ERROR("CPU execute: unsupported op type %d (%s)", node->type,
+                      uop_type_to_string(node->type));
+            return -1;
+        }
+        break;
     }
 
     if (node->type == UOP_MATMUL && node->params && out->dtype == DTYPE_FLOAT32 && out_data &&
@@ -4962,11 +5335,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
     tensor_storage_drop_if_detached(out);
     return mark_executed(node);
 }
-
-#undef UNARY_LOOP
-#undef UNARY_CASE
-#undef BINARY_LOOP
-#undef BINARY_CASE
 
 static _Thread_local size_t g_cpu_exec_calls       = 0;
 static _Thread_local size_t g_total_nodes_executed = 0;
@@ -5043,6 +5411,15 @@ static __thread bool g_exec_backend_read;
 void cml_ir_exec_enter(void) {
     if (g_exec_depth++ == 0)
         g_exec_backend_read = false;
+}
+
+/**
+ * Leave an executor scope entered with cml_ir_exec_enter.
+ * @return (void)
+ */
+void cml_ir_exec_leave(void) {
+    if (g_exec_depth > 0)
+        g_exec_depth--;
 }
 
 /**
@@ -5356,15 +5733,6 @@ static bool plan_signature_seen_before(uint64_t sig) {
     seen[next] = sig;
     next       = (next + 1) & 7;
     return false;
-}
-
-/**
- * Leave an executor scope entered with cml_ir_exec_enter.
- * @return (void)
- */
-void cml_ir_exec_leave(void) {
-    if (g_exec_depth > 0)
-        g_exec_depth--;
 }
 
 /**
