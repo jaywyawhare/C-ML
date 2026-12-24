@@ -1,63 +1,50 @@
 #include "nn/sampling.h"
 #include "nn/llm_ops.h"
 #include "alloc/cml_allocator.h"
+#include "ops/ir/internal.h"
+#include "ops/simd_math.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
-typedef struct {
-    float v;
-    int i;
-} IdxVal;
-
-/** Descending comparator on value (ties broken by ascending index for stability). */
-static int idxval_desc(const void* a, const void* b) {
-    const IdxVal* x = (const IdxVal*)a;
-    const IdxVal* y = (const IdxVal*)b;
-    if (x->v < y->v)
-        return 1;
-    if (x->v > y->v)
-        return -1;
-    return x->i - y->i;
-}
-
-/** Ascending comparator on value (ties broken by ascending index for stability). */
-static int idxval_asc(const void* a, const void* b) {
-    const IdxVal* x = (const IdxVal*)a;
-    const IdxVal* y = (const IdxVal*)b;
-    if (x->v < y->v)
-        return -1;
-    if (x->v > y->v)
-        return 1;
-    return x->i - y->i;
+/**
+ * Indices of n values from largest to smallest, ties by smaller index.
+ * @param values (const float*)
+ * @param n (int)
+ * @return (CMLSortKey*) - index in each entry's at; to cml_free, NULL when out of memory
+ */
+static CMLSortKey* rank_descending(const float* values, int n) {
+    CMLSortKey* keys = cml_malloc(2 * (size_t)n * sizeof(CMLSortKey));
+    if (!keys)
+        return NULL;
+    for (int i = 0; i < n; i++) {
+        float v = values[i] == 0.0f ? 0.0f : values[i];
+        uint32_t u;
+        memcpy(&u, &v, sizeof(u));
+        keys[i] = (CMLSortKey){u >> 31 ? u : ~u & INT32_MAX, (size_t)i};
+    }
+    cml_sort_keys(keys, keys + n, (size_t)n);
+    return keys;
 }
 
 /**
- * Mask logits past the smallest prefix whose probability reaches threshold; returns the kept count.
+ * Accumulate probs in ranked order until threshold and set the remaining logits to -INFINITY.
  * @param logits (float*)
  * @param probs (const float*)
- * @param sorted (const IdxVal*) - descending probability order
+ * @param ranked (const CMLSortKey*)
  * @param n (int)
  * @param threshold (float)
- * @return (int)
+ * @return (int) - number of logits kept
  */
-static int mask_cumprob_tail(float* logits, const float* probs, const IdxVal* sorted, int n,
+static int mask_cumprob_tail(float* logits, const float* probs, const CMLSortKey* ranked, int n,
                              float threshold) {
     float cum = 0.0f;
-    int cut   = n;
-    for (int r = 0; r < n; r++) {
-        cum += probs[sorted[r].i];
-        if (cum >= threshold) {
-            cut = r + 1;
-            break;
-        }
-    }
-    int kept = 0;
-    for (int r = 0; r < n; r++) {
-        if (r >= cut)
-            logits[sorted[r].i] = -INFINITY;
-        else
-            kept++;
-    }
+    int kept  = 0;
+    while (kept < n && !(cum >= threshold))
+        cum += probs[ranked[kept++].at];
+    for (int r = kept; r < n; r++)
+        logits[ranked[r].at] = -INFINITY;
     return kept;
 }
 
@@ -91,16 +78,11 @@ int cml_logits_top_k(float* logits, int n, int k) {
         return 0;
     if (k <= 0 || k >= n)
         return n;
-    IdxVal* iv = (IdxVal*)cml_malloc((size_t)n * sizeof(IdxVal));
-    if (!iv)
+    CMLSortKey* ranked = rank_descending(logits, n);
+    if (!ranked)
         return n;
-    for (int i = 0; i < n; i++) {
-        iv[i].v = logits[i];
-        iv[i].i = i;
-    }
-    qsort(iv, (size_t)n, sizeof(IdxVal), idxval_desc);
-    float threshold = iv[k - 1].v;
-    cml_free(iv);
+    float threshold = logits[ranked[k - 1].at];
+    cml_free(ranked);
     int kept = 0;
     for (int i = 0; i < n; i++) {
         if (logits[i] < threshold)
@@ -117,22 +99,15 @@ int cml_logits_top_p(float* logits, int n, float top_p) {
     if (top_p <= 0.0f || top_p >= 1.0f)
         return n;
 
-    float* probs = (float*)cml_malloc((size_t)n * sizeof(float));
-    IdxVal* iv   = (IdxVal*)cml_malloc((size_t)n * sizeof(IdxVal));
-    if (!probs || !iv) {
-        cml_free(probs);
-        cml_free(iv);
-        return n;
+    float* probs       = (float*)cml_malloc((size_t)n * sizeof(float));
+    CMLSortKey* ranked = rank_descending(logits, n);
+    int kept           = n;
+    if (probs && ranked) {
+        cml_softmax_row_temp(logits, n, 1.0f, probs);
+        kept = mask_cumprob_tail(logits, probs, ranked, n, top_p);
     }
-    cml_softmax_row_temp(logits, n, 1.0f, probs);
-    for (int i = 0; i < n; i++) {
-        iv[i].v = logits[i];
-        iv[i].i = i;
-    }
-    qsort(iv, (size_t)n, sizeof(IdxVal), idxval_desc);
-    int kept = mask_cumprob_tail(logits, probs, iv, n, top_p);
     cml_free(probs);
-    cml_free(iv);
+    cml_free(ranked);
     return kept;
 }
 
@@ -239,26 +214,25 @@ int cml_logits_typical(float* logits, int n, float typical_p) {
     if (typical_p <= 0.0f || typical_p >= 1.0f)
         return n;
 
-    float* probs = (float*)cml_malloc((size_t)n * sizeof(float));
-    IdxVal* iv   = (IdxVal*)cml_malloc((size_t)n * sizeof(IdxVal));
-    if (!probs || !iv) {
-        cml_free(probs);
-        cml_free(iv);
-        return n;
+    float* probs       = (float*)cml_malloc((size_t)n * sizeof(float));
+    float* score       = (float*)cml_malloc((size_t)n * sizeof(float));
+    CMLSortKey* ranked = NULL;
+    int kept           = n;
+    if (probs && score) {
+        cml_softmax_row_temp(logits, n, 1.0f, probs);
+        simd_log_f32(probs, score, (size_t)n);
+        float entropy = 0.0f;
+        for (int i = 0; i < n; i++)
+            if (probs[i] > 0.0f)
+                entropy -= probs[i] * score[i];
+        for (int i = 0; i < n; i++)
+            score[i] = -fabsf((probs[i] > 0.0f ? -score[i] : 1e30f) - entropy);
+        ranked = rank_descending(score, n);
     }
-    cml_softmax_row_temp(logits, n, 1.0f, probs);
-    float entropy = 0.0f;
-    for (int i = 0; i < n; i++)
-        if (probs[i] > 0.0f)
-            entropy -= probs[i] * logf(probs[i]);
-    for (int i = 0; i < n; i++) {
-        float surprisal = (probs[i] > 0.0f) ? -logf(probs[i]) : 1e30f;
-        iv[i].v         = fabsf(surprisal - entropy);
-        iv[i].i         = i;
-    }
-    qsort(iv, (size_t)n, sizeof(IdxVal), idxval_asc);
-    int kept = mask_cumprob_tail(logits, probs, iv, n, typical_p);
+    if (ranked)
+        kept = mask_cumprob_tail(logits, probs, ranked, n, typical_p);
     cml_free(probs);
-    cml_free(iv);
+    cml_free(score);
+    cml_free(ranked);
     return kept;
 }
