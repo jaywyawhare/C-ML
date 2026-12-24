@@ -1,5 +1,6 @@
 #include "core/gguf_quant.h"
 #include "backend/threadpool.h"
+#include "nn/llm_ops.h"
 #include "tensor/dtype_convert.h"
 #include <string.h>
 #include <stdlib.h>
@@ -331,6 +332,52 @@ int gguf_dequantize(GGUFTensorType type, const void* src, float* dst, size_t num
     return 0;
 }
 
+typedef struct {
+    DequantFn fn;
+    const float* x;
+    const uint8_t* w;
+    float* y;
+    size_t type_size;
+    int m, k, n;
+} BlockMatmul;
+
+/**
+ * Compute output columns [start, end) of a BlockMatmul, expanding a few blocks at a time.
+ * @param data (void*) BlockMatmul
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void block_matmul_cols(void* data, size_t start, size_t end) {
+    const BlockMatmul* job = data;
+    enum { TILE = 16 * QK8_0 };
+    float w[TILE];
+    for (size_t ni = start; ni < end; ni++) {
+        for (int mi = 0; mi < job->m; mi++)
+            job->y[(size_t)mi * job->n + ni] = 0.0f;
+        for (int at = 0; at < job->k; at += TILE) {
+            int len    = job->k - at < TILE ? job->k - at : TILE;
+            size_t blk = (ni * (size_t)job->k + at) / QK8_0;
+            job->fn(job->w + blk * job->type_size, w, (size_t)len / QK8_0);
+            for (int mi = 0; mi < job->m; mi++)
+                job->y[(size_t)mi * job->n + ni] +=
+                    cml_attn_dot(job->x + (size_t)mi * job->k + at, w, len);
+        }
+    }
+}
+
+/**
+ * Check a BlockMatmul and run it, on the thread pool when it is large; 0, or -1 on bad arguments.
+ * @param job (BlockMatmul)
+ * @return (int)
+ */
+static int block_matmul_run(BlockMatmul job) {
+    if (!job.x || !job.w || !job.y || job.m <= 0 || job.k <= 0 || job.n <= 0 || job.k % QK8_0 != 0)
+        return -1;
+    cpu_parallel(block_matmul_cols, &job, (size_t)job.n, (size_t)job.m * job.k * job.n);
+    return 0;
+}
+
 /**
  * Compute y[m,n] = x[m,k] * W^T for Q8_0 weights without expanding them; 0, or -1 on bad dims.
  * @param x (const float*)
@@ -342,28 +389,7 @@ int gguf_dequantize(GGUFTensorType type, const void* src, float* dst, size_t num
  * @return (int)
  */
 int gguf_q8_0_matmul(const float* x, const void* w_q8, float* y, int m, int k, int n) {
-    if (!x || !w_q8 || !y || m <= 0 || k <= 0 || n <= 0 || (k % QK8_0) != 0)
-        return -1;
-
-    const BlockQ8_0* blocks = (const BlockQ8_0*)w_q8;
-    const int kb            = k / QK8_0;
-
-    memset(y, 0, (size_t)m * (size_t)n * sizeof(float));
-    for (int mi = 0; mi < m; mi++) {
-        for (int ni = 0; ni < n; ni++) {
-            float acc = 0.0f;
-            for (int b = 0; b < kb; b++) {
-                const BlockQ8_0* blk = &blocks[ni * kb + b];
-                const float d        = fp16_to_float(blk->d);
-                for (int q = 0; q < QK8_0; q++) {
-                    const int kk = b * QK8_0 + q;
-                    acc += x[mi * k + kk] * d * (float)blk->qs[q];
-                }
-            }
-            y[mi * n + ni] = acc;
-        }
-    }
-    return 0;
+    return block_matmul_run((BlockMatmul){dequantize_q8_0, x, w_q8, y, sizeof(BlockQ8_0), m, k, n});
 }
 
 /**
@@ -377,31 +403,7 @@ int gguf_q8_0_matmul(const float* x, const void* w_q8, float* y, int m, int k, i
  * @return (int)
  */
 int gguf_q4_0_matmul(const float* x, const void* w_q4, float* y, int m, int k, int n) {
-    if (!x || !w_q4 || !y || m <= 0 || k <= 0 || n <= 0 || (k % QK4_0) != 0)
-        return -1;
-
-    const BlockQ4_0* blocks = (const BlockQ4_0*)w_q4;
-    const int kb            = k / QK4_0;
-
-    memset(y, 0, (size_t)m * (size_t)n * sizeof(float));
-    for (int mi = 0; mi < m; mi++) {
-        for (int ni = 0; ni < n; ni++) {
-            float acc = 0.0f;
-            for (int b = 0; b < kb; b++) {
-                const BlockQ4_0* blk = &blocks[ni * kb + b];
-                const float d        = fp16_to_float(blk->d);
-                for (int q = 0; q < QK4_0; q++) {
-                    const int kk = b * QK4_0 + q;
-                    const int q4 =
-                        q < QK4_0 / 2 ? (blk->qs[q] & 0x0F) : (blk->qs[q - QK4_0 / 2] >> 4);
-                    const float wv = d * ((float)q4 - 8.0f);
-                    acc += x[mi * k + kk] * wv;
-                }
-            }
-            y[mi * n + ni] = acc;
-        }
-    }
-    return 0;
+    return block_matmul_run((BlockMatmul){dequantize_q4_0, x, w_q4, y, sizeof(BlockQ4_0), m, k, n});
 }
 
 typedef struct {

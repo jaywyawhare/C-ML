@@ -8,60 +8,103 @@
 #include "alloc/cml_allocator.h"
 #include "ops/uops.h"
 #include "autograd/autograd.h"
+#include "backend/threadpool.h"
 
 /**
- * round(v / scale) + zero_point clamped to [lo, hi] without an out-of-range float-to-int cast.
- * @param v (float)
+ * Quantize n floats to round(x / scale) + zero_point clamped to the 256 integers from lo.
+ * @param x (const float*)
+ * @param n (size_t)
  * @param scale (float)
  * @param zero_point (int32_t)
  * @param lo (int32_t)
- * @param hi (int32_t)
- * @return (int32_t)
+ * @param out (uint8_t*)
+ * @return (void)
  */
-static int32_t quantize_clamped(float v, float scale, int32_t zero_point, int32_t lo, int32_t hi) {
-    float q = roundf(v / scale) + (float)zero_point;
-    if (!(q >= (float)lo))
-        return lo;
-    if (q > (float)hi)
-        return hi;
-    return (int32_t)q;
+static void quantize_span(const float* x, size_t n, float scale, int32_t zero_point, int32_t lo,
+                          uint8_t* restrict out) {
+    const float zero = (float)zero_point, low = (float)lo, high = (float)(lo + 255);
+    for (size_t i = 0; i < n; i++) {
+        float v = x[i] / scale, even = rintf(v), step = copysignf(1.0f, v);
+        float q = even + (v - even == 0.5f * step ? step : 0.0f) + zero;
+        q       = q >= low ? q : low;
+        q       = q > high ? high : q;
+        out[i]  = (uint8_t)(int32_t)q;
+    }
 }
 
 /**
- * Smallest and largest element of a tensor; FLT_MAX and -FLT_MAX when it is empty.
- * @param tensor (Tensor*)
+ * Elements of an executed tensor as contiguous floats, borrowed when it already stores them so.
+ * @param t (Tensor*)
+ * @param owned (float**) receives the buffer to cml_free, or NULL
+ * @return (const float*)
+ */
+static const float* float_view(Tensor* t, float** owned) {
+    *owned = NULL;
+    if (t->dtype == DTYPE_FLOAT32 && t->is_contiguous)
+        return (const float*)t->data + t->storage_offset;
+    *owned = cml_malloc((t->numel + 1) * sizeof(float));
+    for (size_t i = 0; *owned && i < t->numel; i++)
+        (*owned)[i] = tensor_get_float(t, i);
+    return *owned;
+}
+
+/**
+ * Smallest and largest value; FLT_MAX and -FLT_MAX when there is none.
+ * @param x (const float*)
+ * @param n (size_t)
  * @param min_val (float*)
  * @param max_val (float*)
  * @return (void)
  */
-static void value_range(Tensor* tensor, float* min_val, float* max_val) {
-    float lo = FLT_MAX, hi = -FLT_MAX;
-    for (size_t i = 0; i < tensor->numel; i++) {
-        float v = tensor_get_float(tensor, i);
-        if (v < lo)
-            lo = v;
-        if (v > hi)
-            hi = v;
+static void value_range(const float* x, size_t n, float* min_val, float* max_val) {
+    enum { LANES = 16 };
+    float lo[LANES], hi[LANES];
+    for (int l = 0; l < LANES; l++) {
+        lo[l] = FLT_MAX;
+        hi[l] = -FLT_MAX;
     }
-    *min_val = lo;
-    *max_val = hi;
+    for (size_t i = 0; i < n; i += LANES) {
+        int len = n - i < LANES ? (int)(n - i) : LANES;
+        for (int l = 0; l < len; l++) {
+            lo[l] = x[i + l] < lo[l] ? x[i + l] : lo[l];
+            hi[l] = x[i + l] > hi[l] ? x[i + l] : hi[l];
+        }
+    }
+    *min_val = lo[0];
+    *max_val = hi[0];
+    for (int l = 1; l < LANES; l++) {
+        *min_val = lo[l] < *min_val ? lo[l] : *min_val;
+        *max_val = hi[l] > *max_val ? hi[l] : *max_val;
+    }
 }
 
 /**
- * Largest magnitude among elements [start, end).
- * @param tensor (Tensor*)
- * @param start (size_t)
- * @param end (size_t)
+ * Value range of an executed tensor; false when it cannot be read.
+ * @param t (Tensor*)
+ * @param min_val (float*)
+ * @param max_val (float*)
+ * @return (bool)
+ */
+static bool tensor_range(Tensor* t, float* min_val, float* max_val) {
+    float* owned;
+    const float* x = float_view(t, &owned);
+    if (x)
+        value_range(x, t->numel, min_val, max_val);
+    cml_free(owned);
+    return x != NULL;
+}
+
+/**
+ * Largest magnitude, 0 when there is none.
+ * @param x (const float*)
+ * @param n (size_t)
  * @return (float)
  */
-static float range_absmax(Tensor* tensor, size_t start, size_t end) {
-    float absmax = 0.0f;
-    for (size_t i = start; i < end; i++) {
-        float av = fabsf(tensor_get_float(tensor, i));
-        if (av > absmax)
-            absmax = av;
-    }
-    return absmax;
+static float range_absmax(const float* x, size_t n) {
+    float lo, hi;
+    value_range(x, n, &lo, &hi);
+    float absmax = fmaxf(fabsf(lo), fabsf(hi));
+    return lo > hi ? 0.0f : absmax;
 }
 
 /**
@@ -74,6 +117,23 @@ static Tensor* empty_like(Tensor* like, DType dtype) {
     TensorConfig config = {
         .dtype = dtype, .device = like->device, .has_dtype = true, .has_device = true};
     return tensor_empty(like->shape, like->ndim, &config);
+}
+
+/**
+ * Write every element quantized to 8 bits into a fresh buffer; false when the tensor is unreadable.
+ * @param t (Tensor*)
+ * @param qp (QuantParams)
+ * @param lo (int32_t) -128 for int8, 0 for uint8
+ * @param out (uint8_t*)
+ * @return (bool)
+ */
+static bool quantize_bytes(Tensor* t, QuantParams qp, int32_t lo, uint8_t* out) {
+    float* owned;
+    const float* x = float_view(t, &owned);
+    if (x)
+        quantize_span(x, t->numel, qp.scale, qp.zero_point, lo, out);
+    cml_free(owned);
+    return x != NULL;
 }
 
 /**
@@ -93,9 +153,7 @@ QuantParams cml_quantize_compute_params(Tensor* tensor, bool symmetric) {
         return params;
 
     float min_val, max_val;
-    value_range(tensor, &min_val, &max_val);
-
-    if (tensor->numel == 0)
+    if (tensor->numel == 0 || !tensor_range(tensor, &min_val, &max_val))
         return params;
     min_val = fminf(min_val, 0.0f);
     max_val = fmaxf(max_val, 0.0f);
@@ -150,10 +208,10 @@ Tensor* cml_quantize_int8(Tensor* tensor, const QuantParams* params, QuantParams
     if (!quantized)
         return NULL;
 
-    int8_t* qdata = (int8_t*)quantized->data;
-    for (size_t i = 0; i < tensor->numel; i++)
-        qdata[i] = (int8_t)quantize_clamped(tensor_get_float(tensor, i), qp.scale, qp.zero_point,
-                                            -128, 127);
+    if (!quantize_bytes(tensor, qp, -128, quantized->data)) {
+        tensor_free(quantized);
+        return NULL;
+    }
 
     return quantized;
 }
@@ -212,21 +270,20 @@ Tensor* cml_quantize_weight_int8(Tensor* weight, bool symmetric) {
     if (!q)
         return NULL;
     tensor_ensure_executed(q);
-    if (!q->data) {
+    if (!q->data || !quantize_bytes(weight, qp, -128, q->data)) {
         tensor_free(q);
         return NULL;
     }
-
-    int8_t* qdata = (int8_t*)q->data;
-    for (size_t i = 0; i < weight->numel; i++)
-        qdata[i] = (int8_t)quantize_clamped(tensor_get_float(weight, i), qp.scale, qp.zero_point,
-                                            -128, 127);
 
     q->quant_type       = CML_QUANT_AFFINE_INT8;
     q->quant_scale      = qp.scale;
     q->quant_zero_point = qp.zero_point;
     return q;
 }
+
+const float CML_NF4_TABLE[16] = {-1.0f,    -0.6962f, -0.5251f, -0.3949f, -0.2844f, -0.1848f,
+                                 -0.0911f, 0.0f,     0.0796f,  0.1609f,  0.2461f,  0.3379f,
+                                 0.4407f,  0.5626f,  0.7230f,  1.0f};
 
 /**
  * Finish a quantized matmul row: y = scale * (y - zero_point * xsum).
@@ -248,6 +305,133 @@ static inline void rescale_row(float* y, int n, float scale, int32_t zero_point,
     }
 }
 
+typedef struct {
+    const float* x;
+    const void* w;
+    float* y;
+    int M, K, N, bits;
+    float scale;
+    int32_t zero_point;
+    const float* scales;
+    int num_scales, block_size;
+} QuantMatmul;
+
+/**
+ * Unpack n 4-bit codes from flat position start; the high nibble holds the even position.
+ * @param w (const void*)
+ * @param start (size_t)
+ * @param n (int)
+ * @param out (uint8_t*)
+ * @return (void)
+ */
+static void unpack_nibbles(const void* w, size_t start, int n, uint8_t* restrict out) {
+    const uint8_t* p = (const uint8_t*)w + (start >> 1);
+    if ((start & 1) && n > 0) {
+        *out++ = *p++ & 0x0F;
+        n--;
+    }
+    for (int i = 0; i < n / 2; i++) {
+        out[2 * i]     = p[i] >> 4;
+        out[2 * i + 1] = p[i] & 0x0F;
+    }
+    if (n & 1)
+        out[n - 1] = p[n / 2] >> 4;
+}
+
+/**
+ * Pack codes, starting at an even flat position, two to a byte.
+ * @param codes (const uint8_t*)
+ * @param n (size_t)
+ * @param packed (uint8_t*)
+ * @return (void)
+ */
+static void pack_nibbles(const uint8_t* restrict codes, size_t n, uint8_t* restrict packed) {
+    for (size_t i = 0; i < n / 2; i++)
+        packed[i] = (uint8_t)(codes[2 * i] << 4 | codes[2 * i + 1]);
+    if (n & 1)
+        packed[n / 2] = (uint8_t)(codes[n - 1] << 4);
+}
+
+/**
+ * Add x times a row of int8 weights to y.
+ * @param y (float*)
+ * @param w (const int8_t*)
+ * @param x (float)
+ * @param n (int)
+ * @return (void)
+ */
+static void add_int8_row(float* restrict y, const int8_t* restrict w, float x, int n) {
+    for (int i = 0; i < n; i++)
+        y[i] += x * (float)w[i];
+}
+
+/**
+ * Compute output columns [start, end) of a QuantMatmul, expanding one tile of a weight row at once.
+ * @param data (void*) QuantMatmul
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void qmatmul_cols(void* data, size_t start, size_t end) {
+    const QuantMatmul* job = data;
+    enum { TILE = 1024 };
+    uint8_t codes[TILE];
+    float w[TILE], block[TILE];
+    for (size_t lo = start; lo < end; lo += TILE) {
+        int len = end - lo < TILE ? (int)(end - lo) : TILE;
+        for (int m = 0; m < job->M; m++)
+            memset(job->y + (size_t)m * job->N + lo, 0, (size_t)len * sizeof(float));
+        for (int k = 0; k < job->K; k++) {
+            size_t at = (size_t)k * job->N + lo;
+            if (job->bits == 8) {
+                const int8_t* row = (const int8_t*)job->w + at;
+                for (int m = 0; m < job->M; m++)
+                    add_int8_row(job->y + (size_t)m * job->N + lo, row,
+                                 job->x[(size_t)m * job->K + k], len);
+                continue;
+            }
+            unpack_nibbles(job->w, at, len, codes);
+            for (int n = 0; n < len; n++)
+                w[n] = job->scales ? CML_NF4_TABLE[codes[n]] : (float)((codes[n] ^ 8) - 8);
+            for (int n = 0; job->scales && n < len;) {
+                size_t blk  = (at + n) / (size_t)job->block_size;
+                size_t stop = (blk + 1) * (size_t)job->block_size - at;
+                float scale =
+                    job->scales[blk < (size_t)job->num_scales ? blk : (size_t)job->num_scales - 1];
+                for (; n < len && (size_t)n < stop; n++)
+                    block[n] = scale;
+            }
+            for (int m = 0; m < job->M; m++) {
+                float* restrict y = job->y + (size_t)m * job->N + lo;
+                float x           = job->x[(size_t)m * job->K + k];
+                for (int n = 0; !job->scales && n < len; n++)
+                    y[n] += x * w[n];
+                for (int n = 0; job->scales && n < len; n++)
+                    y[n] += x * w[n] * block[n];
+            }
+        }
+        for (int m = 0; !job->scales && m < job->M; m++) {
+            float xsum = 0.0f;
+            for (int k = 0; k < job->K; k++)
+                xsum += job->x[(size_t)m * job->K + k];
+            rescale_row(job->y + (size_t)m * job->N + lo, len, job->scale, job->zero_point, xsum);
+        }
+    }
+}
+
+/**
+ * Check a quantized product and run it, on the thread pool when it is large.
+ * @param job (QuantMatmul) scales is NULL for affine weights
+ * @return (int) 0, or -1 on bad arguments
+ */
+static int qmatmul_run(QuantMatmul job) {
+    if (!job.x || !job.w || !job.y || job.M <= 0 || job.K <= 0 || job.N <= 0)
+        return -1;
+    size_t work = (size_t)job.M * job.K * job.N;
+    cpu_parallel(qmatmul_cols, &job, (size_t)job.N, job.bits == 8 ? work / 64 : work);
+    return 0;
+}
+
 /**
  * Compute y[M,N] = x[M,K] * w[K,N] for int8 affine weights; 0 on success, -1 on bad args.
  * @param x (const float*)
@@ -262,90 +446,60 @@ static inline void rescale_row(float* y, int n, float scale, int32_t zero_point,
  */
 int cml_qmatmul_affine_int8(const float* x, const int8_t* w, float scale, int32_t zero_point,
                             float* y, int M, int K, int N) {
-    if (!x || !w || !y || M <= 0 || K <= 0 || N <= 0)
-        return -1;
-
-    for (int m = 0; m < M; m++) {
-        float* yr       = y + (size_t)m * N;
-        const float* xr = x + (size_t)m * K;
-        memset(yr, 0, (size_t)N * sizeof(float));
-
-        float xsum = 0.0f;
-        for (int k = 0; k < K; k++) {
-            float xmk = xr[k];
-            xsum += xmk;
-            const int8_t* wr = w + (size_t)k * N;
-            for (int n = 0; n < N; n++)
-                yr[n] += xmk * (float)wr[n];
-        }
-
-        rescale_row(yr, N, scale, zero_point, xsum);
-    }
-    return 0;
+    return qmatmul_run((QuantMatmul){.x          = x,
+                                     .w          = w,
+                                     .y          = y,
+                                     .M          = M,
+                                     .K          = K,
+                                     .N          = N,
+                                     .bits       = 8,
+                                     .scale      = scale,
+                                     .zero_point = zero_point});
 }
 
 /**
- * Index of the NF4 table entry closest to a normalized value clamped to [-1, 1].
- * @param normalized (float)
- * @return (int)
- */
-static int nf4_find_nearest(float normalized) {
-    if (normalized > 1.0f)
-        normalized = 1.0f;
-    if (normalized < -1.0f)
-        normalized = -1.0f;
-    int best_idx    = 0;
-    float best_dist = fabsf(normalized - CML_NF4_TABLE[0]);
-    for (int i = 1; i < 16; i++) {
-        float dist = fabsf(normalized - CML_NF4_TABLE[i]);
-        if (dist < best_dist) {
-            best_dist = dist;
-            best_idx  = i;
-        }
-    }
-    return best_idx;
-}
-
-/**
- * Nibble order: high nibble = even flat index, low nibble = odd flat index.
- * @param p (const uint8_t*)
- * @param idx (size_t)
- * @return (int)
- */
-static inline int int4_unpack_signed(const uint8_t* p, size_t idx) {
-    uint8_t b   = p[idx >> 1];
-    uint8_t nib = (idx & 1) ? (uint8_t)(b & 0x0F) : (uint8_t)(b >> 4);
-    return (nib & 0x08) ? (int)nib - 16 : (int)nib;
-}
-
-/**
- * Extract the raw 4-bit NF4 table index at flat position `idx`.
- * @param p (const uint8_t*)
- * @param idx (size_t)
- * @return (int)
- */
-static inline int nf4_unpack_index(const uint8_t* p, size_t idx) {
-    uint8_t b = p[idx >> 1];
-    return (idx & 1) ? (int)(b & 0x0F) : (int)(b >> 4);
-}
-
-/**
- * Fill scales with the largest magnitude of each block, at least 1e-10.
- * @param tensor (Tensor*)
+ * NF4 scale of each block, its largest magnitude or 1e-10, and the nearest table code per element.
+ * @param t (Tensor*)
  * @param block_size (int)
- * @param scales (float*)
- * @param num_blocks (int)
- * @return (void)
+ * @param scales (float*) one per block
+ * @param packed (uint8_t*) two codes to a byte
+ * @return (bool) false when the tensor is unreadable
  */
-static void nf4_block_scales(Tensor* tensor, int block_size, float* scales, int num_blocks) {
-    for (int b = 0; b < num_blocks; b++) {
-        size_t start = (size_t)b * (size_t)block_size;
-        size_t end   = start + (size_t)block_size;
-        if (end > tensor->numel)
-            end = tensor->numel;
-        float absmax = range_absmax(tensor, start, end);
+static bool nf4_encode(Tensor* t, int block_size, float* scales, uint8_t* packed) {
+    enum { TILE = 256 };
+    float* owned;
+    const float* x = float_view(t, &owned);
+    uint8_t* codes = cml_malloc(t->numel + 1);
+    for (size_t at = 0, b = 0; x && codes && at < t->numel; at += (size_t)block_size, b++) {
+        size_t end   = t->numel - at < (size_t)block_size ? t->numel : at + (size_t)block_size;
+        float absmax = range_absmax(x + at, end - at);
         scales[b]    = (absmax < 1e-10f) ? 1e-10f : absmax;
+        for (size_t lo = at; lo < end; lo += TILE) {
+            int len = end - lo < TILE ? (int)(end - lo) : TILE;
+            float v[TILE], best[TILE];
+            int code[TILE] = {0};
+            for (int i = 0; i < len; i++) {
+                v[i]    = x[lo + i] / scales[b];
+                v[i]    = v[i] > 1.0f ? 1.0f : v[i];
+                v[i]    = v[i] < -1.0f ? -1.0f : v[i];
+                best[i] = fabsf(v[i] - CML_NF4_TABLE[0]);
+            }
+            for (int c = 1; c < 16; c++)
+                for (int i = 0; i < len; i++) {
+                    float dist = fabsf(v[i] - CML_NF4_TABLE[c]);
+                    code[i]    = dist < best[i] ? c : code[i];
+                    best[i]    = dist < best[i] ? dist : best[i];
+                }
+            for (int i = 0; i < len; i++)
+                codes[lo + i] = (uint8_t)code[i];
+        }
     }
+    bool ok = x && codes;
+    if (ok)
+        pack_nibbles(codes, t->numel, packed);
+    cml_free(codes);
+    cml_free(owned);
+    return ok;
 }
 
 /**
@@ -364,24 +518,29 @@ Tensor* cml_quantize_weight_int4(Tensor* weight) {
         return NULL;
     }
 
-    float scale = range_absmax(weight, 0, weight->numel) / 8.0f;
+    size_t numel = weight->numel, packed_size = (numel + 1) / 2;
+    float* owned;
+    const float* x  = float_view(weight, &owned);
+    uint8_t* codes  = (uint8_t*)cml_malloc(numel);
+    uint8_t* packed = (uint8_t*)cml_malloc(packed_size);
+    float scale     = x ? range_absmax(x, numel) / 8.0f : 0.0f;
     if (scale < 1e-10f)
         scale = 1e-10f;
-
-    size_t packed_size = (weight->numel + 1) / 2;
-    uint8_t* packed    = (uint8_t*)cml_calloc(packed_size, 1);
-    if (!packed) {
-        LOG_ERROR("cml_quantize_weight_int4: failed to allocate payload");
-        return NULL;
+    for (size_t i = 0; x && codes && i < numel; i++) {
+        float qf = x[i] / scale;
+        qf       = qf >= -8.0f ? qf : -8.0f;
+        qf       = qf > 7.0f ? 7.0f : qf;
+        codes[i] = (uint8_t)((int32_t)rintf(qf) & 0x0F);
     }
-    for (size_t i = 0; i < weight->numel; i++) {
-        float qf    = tensor_get_float(weight, i) / scale;
-        int32_t q   = !(qf >= -8.0f) ? -8 : (qf > 7.0f ? 7 : (int32_t)lrintf(qf));
-        uint8_t nib = (uint8_t)(q & 0x0F);
-        if ((i & 1) == 0)
-            packed[i >> 1] |= (uint8_t)(nib << 4);
-        else
-            packed[i >> 1] |= nib;
+    bool ok = x && codes && packed;
+    if (ok)
+        pack_nibbles(codes, numel, packed);
+    cml_free(codes);
+    cml_free(owned);
+    if (!ok) {
+        cml_free(packed);
+        LOG_ERROR("cml_quantize_weight_int4: failed to encode weight");
+        return NULL;
     }
 
     Tensor* q = empty_like(weight, DTYPE_FLOAT32);
@@ -432,18 +591,8 @@ Tensor* cml_quantize_weight_nf4(Tensor* weight, int block_size) {
     float* scales   = (float*)blob;
     uint8_t* packed = blob + (size_t)num_blocks * sizeof(float);
 
-    nf4_block_scales(weight, block_size, scales, num_blocks);
-
-    for (size_t i = 0; i < numel; i++) {
-        float normalized = tensor_get_float(weight, i) / scales[i / (size_t)block_size];
-        uint8_t nib      = (uint8_t)nf4_find_nearest(normalized);
-        if ((i & 1) == 0)
-            packed[i >> 1] |= (uint8_t)(nib << 4);
-        else
-            packed[i >> 1] |= nib;
-    }
-
-    Tensor* q = empty_like(weight, DTYPE_FLOAT32);
+    Tensor* q =
+        nf4_encode(weight, block_size, scales, packed) ? empty_like(weight, DTYPE_FLOAT32) : NULL;
     if (!q) {
         cml_free(blob);
         LOG_ERROR("cml_quantize_weight_nf4: failed to allocate tensor");
@@ -470,26 +619,15 @@ Tensor* cml_quantize_weight_nf4(Tensor* weight, int block_size) {
  */
 int cml_qmatmul_affine_int4(const float* x, const uint8_t* w_packed, float scale,
                             int32_t zero_point, float* y, int M, int K, int N) {
-    if (!x || !w_packed || !y || M <= 0 || K <= 0 || N <= 0)
-        return -1;
-
-    for (int m = 0; m < M; m++) {
-        float* yr       = y + (size_t)m * N;
-        const float* xr = x + (size_t)m * K;
-        memset(yr, 0, (size_t)N * sizeof(float));
-
-        float xsum = 0.0f;
-        for (int k = 0; k < K; k++) {
-            float xmk = xr[k];
-            xsum += xmk;
-            size_t base = (size_t)k * (size_t)N;
-            for (int n = 0; n < N; n++)
-                yr[n] += xmk * (float)int4_unpack_signed(w_packed, base + (size_t)n);
-        }
-
-        rescale_row(yr, N, scale, zero_point, xsum);
-    }
-    return 0;
+    return qmatmul_run((QuantMatmul){.x          = x,
+                                     .w          = w_packed,
+                                     .y          = y,
+                                     .M          = M,
+                                     .K          = K,
+                                     .N          = N,
+                                     .bits       = 4,
+                                     .scale      = scale,
+                                     .zero_point = zero_point});
 }
 
 /**
@@ -507,28 +645,18 @@ int cml_qmatmul_affine_int4(const float* x, const uint8_t* w_packed, float scale
  */
 int cml_qmatmul_nf4(const float* x, const uint8_t* w_packed, const float* scales, int num_scales,
                     int block_size, float* y, int M, int K, int N) {
-    if (!x || !w_packed || !scales || !y || M <= 0 || K <= 0 || N <= 0 || num_scales <= 0 ||
-        block_size <= 0)
+    if (!scales || num_scales <= 0 || block_size <= 0)
         return -1;
-
-    for (int m = 0; m < M; m++) {
-        float* yr       = y + (size_t)m * N;
-        const float* xr = x + (size_t)m * K;
-        memset(yr, 0, (size_t)N * sizeof(float));
-
-        for (int k = 0; k < K; k++) {
-            float xmk   = xr[k];
-            size_t base = (size_t)k * (size_t)N;
-            for (int n = 0; n < N; n++) {
-                size_t idx = base + (size_t)n;
-                int blk    = (int)(idx / (size_t)block_size);
-                if (blk >= num_scales)
-                    blk = num_scales - 1;
-                yr[n] += xmk * CML_NF4_TABLE[nf4_unpack_index(w_packed, idx)] * scales[blk];
-            }
-        }
-    }
-    return 0;
+    return qmatmul_run((QuantMatmul){.x          = x,
+                                     .w          = w_packed,
+                                     .y          = y,
+                                     .M          = M,
+                                     .K          = K,
+                                     .N          = N,
+                                     .bits       = 4,
+                                     .scales     = scales,
+                                     .num_scales = num_scales,
+                                     .block_size = block_size});
 }
 
 /**
@@ -545,16 +673,17 @@ QuantParams cml_quantize_compute_params_uint8(Tensor* tensor) {
         return qp;
 
     float min_val, max_val;
-    value_range(tensor, &min_val, &max_val);
-
-    if (tensor->numel == 0)
+    if (tensor->numel == 0 || !tensor_range(tensor, &min_val, &max_val))
         return qp;
     min_val  = fminf(min_val, 0.0f);
     max_val  = fmaxf(max_val, 0.0f);
     qp.scale = (max_val - min_val) / 255.0f;
     if (qp.scale < 1e-10f)
         qp.scale = 1e-10f;
-    qp.zero_point = quantize_clamped(-min_val, qp.scale, 0, 0, 255);
+    min_val = -min_val;
+    uint8_t zero_point;
+    quantize_span(&min_val, 1, qp.scale, 0, 0, &zero_point);
+    qp.zero_point = zero_point;
     return qp;
 }
 
@@ -597,10 +726,10 @@ Tensor* cml_quantize_uint8(Tensor* tensor, const QuantParams* params, QuantParam
     if (!quantized)
         return NULL;
 
-    uint8_t* qdata = (uint8_t*)quantized->data;
-    for (size_t i = 0; i < tensor->numel; i++)
-        qdata[i] =
-            (uint8_t)quantize_clamped(tensor_get_float(tensor, i), qp.scale, qp.zero_point, 0, 255);
+    if (!quantize_bytes(tensor, qp, 0, quantized->data)) {
+        tensor_free(quantized);
+        return NULL;
+    }
 
     return quantized;
 }
@@ -635,10 +764,6 @@ Tensor* cml_dequantize_uint8(Tensor* tensor, const QuantParams* params) {
 
     return dequantized;
 }
-
-const float CML_NF4_TABLE[16] = {-1.0f,    -0.6962f, -0.5251f, -0.3949f, -0.2844f, -0.1848f,
-                                 -0.0911f, 0.0f,     0.0796f,  0.1609f,  0.2461f,  0.3379f,
-                                 0.4407f,  0.5626f,  0.7230f,  1.0f};
 
 /**
  * Quantize a tensor to packed NF4 codes with per-block absmax scales (caller frees scales).
@@ -685,8 +810,6 @@ Tensor* cml_quantize_nf4(Tensor* tensor, int block_size, float** out_scales, int
         return NULL;
     }
 
-    nf4_block_scales(tensor, block_size, scales, num_blocks);
-
     int packed_shape[1] = {(int)packed_size};
     TensorConfig config = {
         .dtype = DTYPE_UINT8, .device = tensor->device, .has_dtype = true, .has_device = true};
@@ -698,27 +821,12 @@ Tensor* cml_quantize_nf4(Tensor* tensor, int block_size, float** out_scales, int
     }
     tensor_ensure_executed(packed);
     uint8_t* pdata = (uint8_t*)packed->data;
-    memset(pdata, 0, packed_size);
-
-    uint8_t* indices = (uint8_t*)cml_calloc(padded_numel, sizeof(uint8_t));
-    if (!indices) {
+    if (!pdata || !nf4_encode(tensor, block_size, scales, pdata)) {
         cml_free(scales);
         tensor_free(packed);
-        LOG_ERROR("cml_quantize_nf4: failed to allocate index buffer");
+        LOG_ERROR("cml_quantize_nf4: failed to encode tensor");
         return NULL;
     }
-
-    for (size_t i = 0; i < numel; i++) {
-        int block_idx    = (int)(i / (size_t)block_size);
-        float normalized = tensor_get_float(tensor, i) / scales[block_idx];
-        indices[i]       = (uint8_t)nf4_find_nearest(normalized);
-    }
-
-    for (size_t i = 0; i < packed_size; i++) {
-        pdata[i] = (uint8_t)((indices[2 * i] << 4) | (indices[2 * i + 1] & 0x0F));
-    }
-
-    cml_free(indices);
 
     *out_scales     = scales;
     *out_num_scales = num_blocks;
@@ -870,7 +978,8 @@ int cml_qat_observer_update(QatObserver* obs, Tensor* tensor) {
     }
 
     float batch_min, batch_max;
-    value_range(tensor, &batch_min, &batch_max);
+    if (!tensor_range(tensor, &batch_min, &batch_max))
+        return -1;
 
     if (!obs->initialized) {
         obs->running_min = batch_min;
