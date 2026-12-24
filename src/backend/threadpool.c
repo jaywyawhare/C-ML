@@ -143,9 +143,8 @@ static void* worker_thread(void* arg) {
             pthread_mutex_unlock(&pool->mutex);
             break;
         }
-        last_gen++;
-        Batch b = batch_snapshot(pool);
-        b.gen   = (uint32_t)last_gen;
+        last_gen = pool->generation;
+        Batch b  = batch_snapshot(pool);
         pthread_mutex_unlock(&pool->mutex);
 
         drain_chunks(pool, &b);
@@ -233,7 +232,7 @@ void threadpool_destroy(ThreadPool* pool) {
 }
 
 /**
- * Run func over [0, n) in one chunk per worker and wait; runs inline if the pool is busy.
+ * Run func over [0, n) in at most one chunk per worker and wait; runs inline if the pool is busy.
  * @param pool (ThreadPool*)
  * @param func (TaskFunc)
  * @param data (void*)
@@ -258,8 +257,8 @@ void threadpool_parallel_for(ThreadPool* pool, TaskFunc func, void* data, size_t
     pool->func       = func;
     pool->data       = data;
     pool->total      = n;
-    pool->chunk      = (n + pool->num_threads - 1) / pool->num_threads;
-    pool->num_chunks = pool->num_threads;
+    pool->num_chunks = n < pool->num_threads ? n : pool->num_threads;
+    pool->chunk      = (n + pool->num_chunks - 1) / pool->num_chunks;
     pool->generation++;
     atomic_store(&pool->done, CLAIM_MAKE((uint32_t)pool->generation, 0));
     atomic_store(&pool->claim, CLAIM_MAKE(pool->generation, 0));
