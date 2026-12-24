@@ -237,6 +237,33 @@ static Tensor* red_max(Tensor* x) {
     return uop_max_reduce(x, &rp);
 }
 
+/**
+ * Check a vectorized kernel returns libm's exact bits over a stride of all float patterns.
+ * @param name (const char*)
+ * @param simd (unary_simd_fn)
+ * @param ref (unary_ref_fn)
+ * @return (void)
+ */
+static void check_libm_bits(const char* name, unary_simd_fn simd, unary_ref_fn ref) {
+    enum { N = 1024 };
+    float in[N], out[N];
+    int failures = 0;
+    tests_run++;
+    for (uint32_t base = 0; base < 0xffff0000u; base += 0xffff1u) {
+        for (uint32_t i = 0; i < N; i++) {
+            uint32_t bits = base + i * 251u;
+            memcpy(&in[i], &bits, sizeof(bits));
+        }
+        simd(in, out, N);
+        for (int i = 0; i < N; i++) {
+            float r = ref(in[i]);
+            failures += memcmp(&r, &out[i], sizeof(r)) != 0 && !(r != r && out[i] != out[i]);
+        }
+    }
+    printf("  %-10s %s (%d mismatches)\n", name, failures ? "FAIL" : "ok", failures);
+    tests_passed += failures == 0;
+}
+
 int main(void) {
     printf("=== SIMD / shape-specialized JIT parity ===\n");
 
@@ -256,6 +283,13 @@ int main(void) {
     check_unary("tanh", uop_tanh, r_tanh, simd_tanh_f32, -4, 4, AT, RT);
     check_unary("sin", uop_sin, r_sin, simd_sin_f32, -3, 3, AT, RT);
     check_unary("cos", uop_cos, r_cos, simd_cos_f32, -3, 3, AT, RT);
+
+    printf("Bit-exact against libm:\n");
+    check_libm_bits("exp", simd_libm_exp_f32, expf);
+    check_libm_bits("log", simd_log_f32, logf);
+    check_libm_bits("sin", simd_sin_f32, sinf);
+    check_libm_bits("tanh", simd_tanh_f32, tanhf);
+    check_libm_bits("sigmoid", simd_sigmoid_f32, r_sig);
 
     printf("Binary:\n");
     check_binary("add", uop_add, rb_add, simd_add_f32, -5, 5, A0, R0);

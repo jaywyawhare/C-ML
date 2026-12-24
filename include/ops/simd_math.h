@@ -30,6 +30,7 @@ void cml_print_simd_caps(void);
  * @return (void)
  */
 void simd_exp_f32(const float* in, float* out, size_t n);
+void simd_libm_exp_f32(const float* in, float* out, size_t n);
 void simd_log_f32(const float* in, float* out, size_t n);
 void simd_sqrt_f32(const float* in, float* out, size_t n);
 void simd_rsqrt_f32(const float* in, float* out, size_t n);

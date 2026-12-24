@@ -171,4 +171,4 @@ flowchart TB
 
 ## License
 
-[DBaJ-NC-CFL](LICENSE.md), the "Don't Be a Jerk" non-commercial license.
+[DBaJ-NC-CFL](LICENSE.md), the "Don't Be a Jerk" non-commercial license. Third-party notices are in [python/NOTICE](python/NOTICE).
