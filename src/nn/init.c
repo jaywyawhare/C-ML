@@ -25,13 +25,18 @@ static void init_fill_random(Tensor* tensor, bool normal, float offset, float sp
         LOG_ERROR("nn_init: RNG not initialized");
         return;
     }
-    float* samples = cml_malloc(n * sizeof(float));
+    float* samples = tensor->dtype == DTYPE_FLOAT32 ? data : cml_malloc(n * sizeof(float));
     if (!samples)
         return;
     if (normal)
         cml_rng_normal(rng, samples, n);
     else
         cml_rng_uniform(rng, samples, n);
+    if (samples == data) {
+        for (size_t i = 0; i < n; i++)
+            samples[i] = offset + samples[i] * span;
+        return;
+    }
     for (size_t i = 0; i < n; i++)
         cml_store_f64(data, i, tensor->dtype, offset + samples[i] * span);
     cml_free(samples);

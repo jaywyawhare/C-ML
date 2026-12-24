@@ -320,24 +320,18 @@ static int adopt_cell(Module* parent, Module* cell, int layer, int dir) {
 }
 
 /**
- * Lazy slice: [seq, batch, feat] -> [batch, feat] at time step t. NULL on op failure.
+ * Lazy view of time step t of a [seq, batch, feat] tensor as [batch, feat]. NULL on op failure.
  * @param src (Tensor*)
  * @param t (int)
  * @return (Tensor*)
  */
 static Tensor* slice_timestep(Tensor* src, int t) {
-    int batch      = src->shape[1];
-    int feat       = src->shape[2];
-    int starts[]   = {t, 0, 0};
-    int ends[]     = {t + 1, batch, feat};
-    int steps[]    = {1, 1, 1};
-    SliceParams sp = {.start = starts, .end = ends, .step = steps, .num_dims = 3};
-    Tensor* sliced = uop_slice(src, &sp);
-    if (!sliced)
-        return NULL;
-    int shape2[]     = {batch, feat};
-    ReshapeParams rp = {.new_shape = shape2, .new_ndim = 2};
-    return uop_reshape(sliced, &rp);
+    int step[]     = {src->shape[1], src->shape[2]};
+    int rows[]     = {src->shape[0], step[0] * step[1]};
+    int starts[]   = {t, 0};
+    int ends[]     = {t + 1, rows[1]};
+    Tensor* sliced = uop_shrink(uop_reshape_to(src, rows, 2), starts, ends, 2);
+    return uop_reshape_to(sliced, step, 2);
 }
 
 /**

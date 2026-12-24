@@ -2,8 +2,8 @@
 #include "nn.h"
 #include "tensor/tensor.h"
 #include "ops/uops.h"
+#include "ops/uops_internal.h"
 #include "core/logging.h"
-#include "tensor/tensor_views.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -120,29 +120,20 @@ static Tensor* axis_vector(const float* v, int n, int ndim) {
 }
 
 /**
- * Resample x along dim to out samples as a lazy weighted sum of taps; NULL on failure.
+ * Resample the leading axis of x as a lazy weighted sum of taps; NULL on failure.
  * @param x (Tensor*)
- * @param dim (int)
  * @param out (int)
  * @param taps (int)
  * @param idx (const int*)
  * @param w (const float*) - NULL for a plain gather
  * @return (Tensor*)
  */
-static Tensor* resample_axis(Tensor* x, int dim, int out, int taps, const int* idx,
-                             const float* w) {
-    float* fidx = cml_malloc((size_t)out * sizeof(float));
-    if (!fidx)
-        return NULL;
+static Tensor* resample_front(Tensor* x, int out, int taps, const int* idx, const float* w) {
     Tensor* acc = NULL;
     for (int k = 0; k < taps; k++) {
-        for (int o = 0; o < out; o++)
-            fidx[o] = (float)idx[(size_t)k * out + o];
-        Tensor* it = axis_vector(fidx, out, 1);
-        Tensor* g  = it ? tensor_index_select(x, dim, it) : NULL;
-        tensor_free(it);
+        Tensor* g = uop_index_select(x, 0, idx + (size_t)k * out, out);
         if (g && w) {
-            Tensor* wt = axis_vector(w + (size_t)k * out, out, x->ndim - dim);
+            Tensor* wt = axis_vector(w + (size_t)k * out, out, x->ndim);
             g          = wt ? uop_mul(wt, g) : NULL;
             tensor_free(wt);
         }
@@ -150,8 +141,20 @@ static Tensor* resample_axis(Tensor* x, int dim, int out, int taps, const int* i
         if (!acc)
             break;
     }
-    cml_free(fidx);
     return acc;
+}
+
+/**
+ * Move the last `turns` axes of x to the front, keeping their order.
+ * @param x (Tensor*)
+ * @param turns (int)
+ * @return (Tensor*)
+ */
+static Tensor* rotate_axes(Tensor* x, int turns) {
+    int perm[CML_MAX_NDIM];
+    for (int d = 0; d < x->ndim; d++)
+        perm[d] = (d + x->ndim - turns) % x->ndim;
+    return uop_permute(x, &(PermuteParams){perm, x->ndim});
 }
 
 /**
@@ -212,17 +215,23 @@ static Tensor* interpolate_nd(Tensor* x, int ns, const int* out, UpsampleMode mo
             return fast;
     }
     Tensor* y = x;
+    int turns = 0;
     for (int i = ns - 1; i >= 0 && y; i--) {
-        int dim = lead + i, in = x->shape[dim];
+        int in = x->shape[lead + i];
+        turns++;
         if (in == out[i])
             continue;
         int* idx = cml_malloc((size_t)4 * out[i] * sizeof(int));
         float* w = cml_malloc((size_t)4 * out[i] * sizeof(float));
         int taps = idx && w ? axis_taps(mode, in, out[i], align_corners, sf, idx, w) : 0;
-        y        = taps ? resample_axis(y, dim, out[i], taps, idx, taps > 1 ? w : NULL) : NULL;
+        y        = taps ? rotate_axes(y, turns) : NULL;
+        y        = y ? resample_front(y, out[i], taps, idx, taps > 1 ? w : NULL) : NULL;
+        turns    = 0;
         cml_free(idx);
         cml_free(w);
     }
+    if (y && y != x)
+        y = rotate_axes(y, turns + lead);
     return y;
 }
 
