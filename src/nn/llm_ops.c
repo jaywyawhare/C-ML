@@ -9,11 +9,14 @@
 #include <limits.h>
 #include <stdio.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include "alloc/cml_allocator.h"
 #include "cml.h"
+#include "ops/simd_math.h"
 #include "ops/uops_internal.h"
 #include "tensor/numeric_internal.h"
+#include "backend/threadpool.h"
 
 /**
  * Numerically stable row-wise softmax over a [rows, cols] array, in place.
@@ -30,11 +33,12 @@ void cml_softmax_rows_inplace(float* data, int rows, int cols) {
             if (row[c] > max_val)
                 max_val = row[c];
         }
+        for (int c = 0; c < cols; c++)
+            row[c] -= max_val;
+        simd_libm_exp_f32(row, row, (size_t)cols);
         float sum = 0.0f;
-        for (int c = 0; c < cols; c++) {
-            row[c] = expf(row[c] - max_val);
+        for (int c = 0; c < cols; c++)
             sum += row[c];
-        }
         if (sum > 0.0f) {
             float inv = 1.0f / sum;
             for (int c = 0; c < cols; c++) {
@@ -57,14 +61,61 @@ void cml_softmax_row_temp(const float* in, int n, float t, float* out) {
     for (int i = 1; i < n; i++)
         if (in[i] > maxl)
             maxl = in[i];
+    for (int i = 0; i < n; i++)
+        out[i] = (in[i] - maxl) / t;
+    simd_libm_exp_f32(out, out, (size_t)n);
     double denom = 0.0;
-    for (int i = 0; i < n; i++) {
-        out[i] = expf((in[i] - maxl) / t);
+    for (int i = 0; i < n; i++)
         denom += out[i];
-    }
     float inv = denom > 0.0 ? (float)(1.0 / denom) : 0.0f;
     for (int i = 0; i < n; i++)
         out[i] *= inv;
+}
+
+/**
+ * Dot product of two attention vectors, summed over eight lanes.
+ * @param a (const float*)
+ * @param b (const float*)
+ * @param n (int)
+ * @return (float)
+ */
+float cml_attn_dot(const float* a, const float* b, int n) {
+    enum { LANES = 8 };
+    float lane[LANES] = {0}, sum = 0.0f;
+    int i = 0;
+    for (; i + LANES <= n; i += LANES)
+        for (int l = 0; l < LANES; l++)
+            lane[l] += a[i + l] * b[i + l];
+    for (int l = 0; l < LANES; l++)
+        sum += lane[l];
+    for (; i < n; i++)
+        sum += a[i] * b[i];
+    return sum;
+}
+
+/**
+ * Add n weighted value rows to out, in row order.
+ * @param w (const float*)
+ * @param rows (const float*) - row i starts at rows + i*stride
+ * @param stride (size_t)
+ * @param n (int)
+ * @param dim (int)
+ * @param out (float*)
+ * @return (void)
+ */
+void cml_attn_mix_rows(const float* w, const float* rows, size_t stride, int n, int dim,
+                       float* restrict out) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float *a = rows + (size_t)i * stride, *b = a + stride, *c = b + stride,
+                    *e = c + stride;
+        float wa = w[i], wb = w[i + 1], wc = w[i + 2], we = w[i + 3];
+        for (int d = 0; d < dim; d++)
+            out[d] = (((out[d] + wa * a[d]) + wb * b[d]) + wc * c[d]) + we * e[d];
+    }
+    for (; i < n; i++)
+        for (int d = 0; d < dim; d++)
+            out[d] += w[i] * rows[(size_t)i * stride + d];
 }
 
 #define HASH_EMPTY (-1)
@@ -424,6 +475,97 @@ static bool gqa_wants_grad(Tensor* Q, Tensor* K, Tensor* V) {
     return num_wants_grad(Q) || num_wants_grad(K) || num_wants_grad(V);
 }
 
+typedef struct {
+    const float *q, *k, *v, *alibi, *mask;
+    size_t mask_rs, mask_bs;
+    const CMLGQAConfig* cfg;
+    int seq_q, kv_len, tile_q, tile_kv;
+    float scale;
+    float* out;
+    _Atomic bool failed;
+} GqaJob;
+
+/**
+ * Attend from query rows [start, end), counted over batch, head and query position.
+ * @param data (void*) - GqaJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void gqa_rows_task(void* data, size_t start, size_t end) {
+    GqaJob* j               = data;
+    const CMLGQAConfig* cfg = j->cfg;
+    int H = cfg->num_heads, G = cfg->num_kv_heads, D = cfg->head_dim, nq = j->seq_q, nk = j->kv_len;
+    size_t stride = (size_t)G * D;
+    int q_off     = nk > nq ? nk - nq : 0;
+    int sink      = cfg->num_sink_tokens > 0 ? cfg->num_sink_tokens : 0;
+    float* scores = cml_malloc((size_t)nk * sizeof(float));
+    if (!scores) {
+        j->failed = true;
+        return;
+    }
+    for (size_t r = start; r < end; r++) {
+        size_t b = r / ((size_t)H * nq);
+        int h = (int)(r / (size_t)nq % (size_t)H), sq = (int)(r % (size_t)nq);
+        size_t kv_at   = b * nk * stride + (size_t)(h / (H / G)) * D;
+        size_t q_at    = ((b * nq + sq) * H + h) * D;
+        const float* k = j->k + kv_at;
+        int last       = sq + q_off;
+        int seen       = cfg->causal && last < nk ? last + 1 : nk;
+        for (int sk = 0; sk < seen; sk++) {
+            float s = cml_attn_dot(j->q + q_at, k + (size_t)sk * stride, D) * j->scale;
+            if (j->alibi)
+                s += -j->alibi[h] * (float)(last - sk);
+            scores[sk] = s;
+        }
+        for (int sk = seen; sk < nk; sk++)
+            scores[sk] = -1e9f;
+        for (int sk = sink; cfg->window_size > 0 && sk < nk; sk++)
+            if (abs(last - sk) >= cfg->window_size)
+                scores[sk] = -1e9f;
+        const float* mask = j->mask ? j->mask + b * j->mask_bs + sq * j->mask_rs : NULL;
+        for (int sk = 0; mask && sk < nk; sk++)
+            if (mask[sk] == 0.0f)
+                scores[sk] = -1e9f;
+        cml_softmax_rows_inplace(scores, 1, nk);
+        cml_attn_mix_rows(scores, j->v + kv_at, stride, nk, D, j->out + q_at);
+    }
+    cml_free(scores);
+}
+
+/**
+ * Run an attention task over a zeroed output and return it as a [batch, seq_q, heads*dim] tensor.
+ * @param job (GqaJob*) - operands, cfg, lengths and task options; the rest is filled in here
+ * @param task (TaskFunc)
+ * @param batch (int)
+ * @param items (size_t) - length of the range the task splits
+ * @return (Tensor*) - NULL when out of memory
+ */
+static Tensor* gqa_run(GqaJob* job, TaskFunc task, int batch, size_t items) {
+    const CMLGQAConfig* cfg = job->cfg;
+    int H = cfg->num_heads, D = cfg->head_dim;
+    size_t cells   = (size_t)batch * job->seq_q * H * D;
+    float* output  = cml_calloc(cells, sizeof(float));
+    float* alibi   = cfg->use_alibi ? cml_malloc((size_t)H * sizeof(float)) : NULL;
+    Tensor* result = NULL;
+    if (output && (alibi || !cfg->use_alibi)) {
+        cml_alibi_slopes(H, alibi);
+        job->alibi = alibi;
+        job->out   = output;
+        job->scale = cfg->scale > 0.0f ? cfg->scale : 1.0f / sqrtf((float)D);
+        cpu_parallel(task, job, items, cells * job->kv_len);
+        TensorConfig out_cfg = {
+            .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
+        if (!job->failed)
+            result = tensor_from_data(output, (int[]){batch, job->seq_q, H * D}, 3, &out_cfg);
+    }
+    cml_free(alibi);
+    cml_free(output);
+    if (!result)
+        LOG_ERROR("cml_gqa_forward: failed to create output tensor");
+    return result;
+}
+
 /**
  * Compute grouped-query attention over raw buffers, returning a [batch, seq_q, heads*dim] tensor.
  * @param q_data (const float*) - [batch, seq_q, heads*dim]
@@ -438,134 +580,16 @@ static bool gqa_wants_grad(Tensor* Q, Tensor* K, Tensor* V) {
  */
 static Tensor* gqa_attend(const float* q_data, const float* k_data, const float* v_data, int batch,
                           int seq_q, int kv_len, const CMLGQAConfig* config, Tensor* mask) {
-    int num_heads    = config->num_heads;
-    int num_kv_heads = config->num_kv_heads;
-    int head_dim     = config->head_dim;
-    int groups       = num_heads / num_kv_heads;
-    int q_off        = kv_len > seq_q ? kv_len - seq_q : 0;
-    float scale      = config->scale > 0.0f ? config->scale : 1.0f / sqrtf((float)head_dim);
-
-    size_t out_size = (size_t)batch * seq_q * num_heads * head_dim;
-    float* output   = (float*)cml_calloc(out_size, sizeof(float));
-    if (!output) {
-        LOG_ERROR("cml_gqa_forward: allocation failed");
+    if (!gqa_mask_fits(mask, batch, seq_q, kv_len))
         return NULL;
-    }
-
-    float* scores = (float*)cml_malloc((size_t)seq_q * kv_len * sizeof(float));
-    if (!scores) {
-        LOG_ERROR("cml_gqa_forward: scores allocation failed");
-        cml_free(output);
-        return NULL;
-    }
-
-    float* mask_data = NULL;
-    size_t mask_rs = 0, mask_bs = 0;
-    if (!gqa_mask_fits(mask, batch, seq_q, kv_len)) {
-        cml_free(scores);
-        cml_free(output);
-        return NULL;
-    }
+    GqaJob job = {
+        .q = q_data, .k = k_data, .v = v_data, .cfg = config, .seq_q = seq_q, .kv_len = kv_len};
     if (mask) {
-        mask_data = (float*)tensor_data_ptr(mask);
-        mask_rs   = (size_t)mask->shape[mask->ndim - 1];
-        mask_bs   = mask->ndim == 3 ? (size_t)mask->shape[1] * mask_rs : 0;
+        job.mask    = (const float*)tensor_data_ptr(mask);
+        job.mask_rs = (size_t)mask->shape[mask->ndim - 1];
+        job.mask_bs = mask->ndim == 3 ? (size_t)mask->shape[1] * job.mask_rs : 0;
     }
-
-    float* alibi = NULL;
-    if (config->use_alibi) {
-        alibi = (float*)cml_malloc((size_t)num_heads * sizeof(float));
-        if (!alibi) {
-            cml_free(scores);
-            cml_free(output);
-            return NULL;
-        }
-        cml_alibi_slopes(num_heads, alibi);
-    }
-
-    for (int b = 0; b < batch; b++) {
-        for (int h = 0; h < num_heads; h++) {
-            int kv_h = h / groups;
-
-            for (int sq = 0; sq < seq_q; sq++) {
-                for (int sk = 0; sk < kv_len; sk++) {
-                    float dot = 0.0f;
-                    for (int d = 0; d < head_dim; d++) {
-                        float q_val = q_data[((size_t)b * seq_q + sq) * num_heads * head_dim +
-                                             h * head_dim + d];
-                        float k_val = k_data[((size_t)b * kv_len + sk) * num_kv_heads * head_dim +
-                                             kv_h * head_dim + d];
-                        dot += q_val * k_val;
-                    }
-                    float s = dot * scale;
-                    if (alibi)
-                        s += -alibi[h] * (float)(sq + q_off - sk);
-                    scores[sq * kv_len + sk] = s;
-                }
-            }
-
-            if (config->causal) {
-                for (int sq = 0; sq < seq_q; sq++) {
-                    for (int sk = 0; sk < kv_len; sk++) {
-                        if (sk > sq + q_off) {
-                            scores[sq * kv_len + sk] = -1e9f;
-                        }
-                    }
-                }
-            }
-
-            if (config->window_size > 0) {
-                for (int sq = 0; sq < seq_q; sq++) {
-                    for (int sk = config->num_sink_tokens > 0 ? config->num_sink_tokens : 0;
-                         sk < kv_len; sk++) {
-                        int dist = sq + q_off - sk;
-                        if (dist < 0)
-                            dist = -dist;
-                        if (dist >= config->window_size)
-                            scores[sq * kv_len + sk] = -1e9f;
-                    }
-                }
-            }
-
-            if (mask_data) {
-                for (int sq = 0; sq < seq_q; sq++) {
-                    for (int sk = 0; sk < kv_len; sk++) {
-                        if (mask_data[(size_t)b * mask_bs + (size_t)sq * mask_rs + sk] == 0.0f)
-                            scores[sq * kv_len + sk] = -1e9f;
-                    }
-                }
-            }
-
-            cml_softmax_rows_inplace(scores, seq_q, kv_len);
-
-            for (int sq = 0; sq < seq_q; sq++) {
-                for (int d = 0; d < head_dim; d++) {
-                    float sum = 0.0f;
-                    for (int sk = 0; sk < kv_len; sk++) {
-                        float v_val = v_data[((size_t)b * kv_len + sk) * num_kv_heads * head_dim +
-                                             kv_h * head_dim + d];
-                        sum += scores[sq * kv_len + sk] * v_val;
-                    }
-                    output[((size_t)b * seq_q + sq) * num_heads * head_dim + h * head_dim + d] =
-                        sum;
-                }
-            }
-        }
-    }
-
-    cml_free(scores);
-    cml_free(alibi);
-
-    int out_shape[]      = {batch, seq_q, num_heads * head_dim};
-    TensorConfig out_cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(output, out_shape, 3, &out_cfg);
-    cml_free(output);
-
-    if (!result) {
-        LOG_ERROR("cml_gqa_forward: failed to create output tensor");
-    }
-    return result;
+    return gqa_run(&job, gqa_rows_task, batch, (size_t)batch * config->num_heads * seq_q);
 }
 
 /**
@@ -677,10 +701,7 @@ void cml_flash_attention_fold_tile(float* row_max, float* row_sum, float* acc, f
         for (int ki = 0; ki < tkv_len; ki++) {
             int sk            = kv_pos0 + ki;
             const float* krow = k_head + (size_t)ki * kv_stride;
-            float dot         = 0.0f;
-            for (int d = 0; d < head_dim; d++)
-                dot += qrow[d] * krow[d];
-            float s = dot * scale;
+            float s           = cml_attn_dot(qrow, krow, head_dim) * scale;
             if (alibi_slope != 0.0f)
                 s += -alibi_slope * (float)(sq - sk);
             if (causal && sk > sq)
@@ -712,14 +733,14 @@ void cml_flash_attention_fold_tile(float* row_max, float* row_sum, float* acc, f
         for (int d = 0; d < head_dim; d++)
             arow[d] *= rescale;
 
+        float* p       = scores + (size_t)qi * tkv_len;
         float tile_sum = 0.0f;
-        for (int ki = 0; ki < tkv_len; ki++) {
-            float p = expf(scores[qi * tkv_len + ki] - new_max);
-            tile_sum += p;
-            const float* vrow = v_head + (size_t)ki * kv_stride;
-            for (int d = 0; d < head_dim; d++)
-                arow[d] += p * vrow[d];
-        }
+        for (int ki = 0; ki < tkv_len; ki++)
+            p[ki] -= new_max;
+        simd_libm_exp_f32(p, p, (size_t)tkv_len);
+        for (int ki = 0; ki < tkv_len; ki++)
+            tile_sum += p[ki];
+        cml_attn_mix_rows(p, v_head, (size_t)kv_stride, tkv_len, head_dim, arow);
         row_sum[qi] += tile_sum;
         row_max[qi] = new_max;
     }
@@ -746,6 +767,52 @@ void cml_alibi_slopes(int num_heads, float* out) {
 }
 
 /**
+ * Attend from query tiles [start, end), counted over batch, head and tile.
+ * @param data (void*) - GqaJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void gqa_flash_task(void* data, size_t start, size_t end) {
+    GqaJob* j               = data;
+    const CMLGQAConfig* cfg = j->cfg;
+    int H = cfg->num_heads, G = cfg->num_kv_heads, D = cfg->head_dim, nq = j->seq_q, nk = j->kv_len;
+    size_t tiles = ((size_t)nq + j->tile_q - 1) / j->tile_q, tq = (size_t)j->tile_q;
+    int q_off      = nk > nq ? nk - nq : 0;
+    float* row_max = cml_malloc((tq * (2 + (size_t)j->tile_kv + D)) * sizeof(float));
+    if (!row_max) {
+        j->failed = true;
+        return;
+    }
+    float *row_sum = row_max + tq, *scores = row_sum + tq, *acc = scores + tq * j->tile_kv;
+    for (size_t t = start; t < end; t++) {
+        size_t b = t / (tiles * H);
+        int h = (int)(t / tiles % (size_t)H), q0 = (int)(t % tiles) * j->tile_q;
+        int tq_len   = nq - q0 < j->tile_q ? nq - q0 : j->tile_q;
+        size_t kv_at = (b * nk * G + (size_t)(h / (H / G))) * D;
+        size_t q_at  = ((b * nq + q0) * H + h) * D;
+        for (int i = 0; i < tq_len; i++) {
+            row_max[i] = -1e30f;
+            row_sum[i] = 0.0f;
+        }
+        memset(acc, 0, (size_t)tq_len * D * sizeof(float));
+        for (int k0 = 0; k0 < nk; k0 += j->tile_kv) {
+            size_t at = kv_at + (size_t)k0 * G * D;
+            cml_flash_attention_fold_tile(
+                row_max, row_sum, acc, scores, j->q + q_at, H * D, tq_len, q0 + q_off, j->k + at,
+                j->v + at, G * D, nk - k0 < j->tile_kv ? nk - k0 : j->tile_kv, k0, D, j->scale,
+                cfg->causal, cfg->window_size, cfg->num_sink_tokens, j->alibi ? j->alibi[h] : 0.0f);
+        }
+        for (int qi = 0; qi < tq_len; qi++) {
+            float inv_sum = (row_sum[qi] > 0.0f) ? 1.0f / row_sum[qi] : 0.0f;
+            for (int d = 0; d < D; d++)
+                j->out[q_at + (size_t)qi * H * D + d] = acc[qi * D + d] * inv_sum;
+        }
+    }
+    cml_free(row_max);
+}
+
+/**
  * Compute grouped-query attention tile by tile, returning a [batch, seq_q, heads*dim] tensor.
  * @param q_data (const float*) - [batch, seq_q, heads*dim]
  * @param k_data (const float*) - [batch, kv_len, kv_heads*dim]
@@ -760,119 +827,17 @@ void cml_alibi_slopes(int num_heads, float* out) {
 static Tensor* gqa_flash_attend(const float* q_data, const float* k_data, const float* v_data,
                                 int batch, int seq_q, int kv_len, const CMLGQAConfig* config,
                                 const CMLFlashAttentionConfig* flash_config) {
-    int num_heads    = config->num_heads;
-    int num_kv_heads = config->num_kv_heads;
-    int head_dim     = config->head_dim;
-    int groups       = num_heads / num_kv_heads;
-    int q_off        = kv_len > seq_q ? kv_len - seq_q : 0;
-    float scale      = config->scale > 0.0f ? config->scale : 1.0f / sqrtf((float)head_dim);
-
-    int tile_q  = flash_config->tile_size_q;
-    int tile_kv = flash_config->tile_size_kv;
-    if (tile_q <= 0)
-        tile_q = 64;
-    if (tile_kv <= 0)
-        tile_kv = 64;
-
-    size_t out_size = (size_t)batch * seq_q * num_heads * head_dim;
-    float* output   = (float*)cml_calloc(out_size, sizeof(float));
-    if (!output)
-        return NULL;
-
-    float* row_max     = (float*)cml_malloc((size_t)tile_q * sizeof(float));
-    float* row_sum     = (float*)cml_malloc((size_t)tile_q * sizeof(float));
-    float* tile_scores = (float*)cml_malloc((size_t)tile_q * tile_kv * sizeof(float));
-    float* acc         = (float*)cml_malloc((size_t)tile_q * head_dim * sizeof(float));
-
-    if (!row_max || !row_sum || !tile_scores || !acc) {
-        cml_free(output);
-        cml_free(row_max);
-        cml_free(row_sum);
-        cml_free(tile_scores);
-        cml_free(acc);
-        return NULL;
-    }
-
-    int window_size = config->window_size;
-    int num_sink    = config->num_sink_tokens;
-
-    float* alibi = NULL;
-    if (config->use_alibi) {
-        alibi = (float*)cml_malloc((size_t)num_heads * sizeof(float));
-        if (!alibi) {
-            cml_free(output);
-            cml_free(row_max);
-            cml_free(row_sum);
-            cml_free(tile_scores);
-            cml_free(acc);
-            return NULL;
-        }
-        cml_alibi_slopes(num_heads, alibi);
-    }
-
-    for (int b = 0; b < batch; b++) {
-        for (int h = 0; h < num_heads; h++) {
-            int kv_h          = h / groups;
-            float alibi_slope = alibi ? alibi[h] : 0.0f;
-
-            for (int tq_start = 0; tq_start < seq_q; tq_start += tile_q) {
-                int tq_end = tq_start + tile_q;
-                if (tq_end > seq_q)
-                    tq_end = seq_q;
-                int tq_len = tq_end - tq_start;
-
-                for (int i = 0; i < tq_len; i++) {
-                    row_max[i] = -1e30f;
-                    row_sum[i] = 0.0f;
-                }
-                memset(acc, 0, (size_t)tq_len * head_dim * sizeof(float));
-
-                for (int tkv_start = 0; tkv_start < kv_len; tkv_start += tile_kv) {
-                    int tkv_end = tkv_start + tile_kv;
-                    if (tkv_end > kv_len)
-                        tkv_end = kv_len;
-                    int tkv_len = tkv_end - tkv_start;
-
-                    const float* q_head =
-                        q_data + (((size_t)b * seq_q + tq_start) * num_heads + h) * head_dim;
-                    const float* k_head =
-                        k_data +
-                        (((size_t)b * kv_len + tkv_start) * num_kv_heads + kv_h) * head_dim;
-                    const float* v_head =
-                        v_data +
-                        (((size_t)b * kv_len + tkv_start) * num_kv_heads + kv_h) * head_dim;
-
-                    cml_flash_attention_fold_tile(row_max, row_sum, acc, tile_scores, q_head,
-                                                  num_heads * head_dim, tq_len, tq_start + q_off,
-                                                  k_head, v_head, num_kv_heads * head_dim, tkv_len,
-                                                  tkv_start, head_dim, scale, config->causal,
-                                                  window_size, num_sink, alibi_slope);
-                }
-
-                for (int qi = 0; qi < tq_len; qi++) {
-                    int sq        = tq_start + qi;
-                    float inv_sum = (row_sum[qi] > 0.0f) ? 1.0f / row_sum[qi] : 0.0f;
-                    for (int d = 0; d < head_dim; d++) {
-                        output[((size_t)b * seq_q + sq) * num_heads * head_dim + h * head_dim + d] =
-                            acc[qi * head_dim + d] * inv_sum;
-                    }
-                }
-            }
-        }
-    }
-
-    cml_free(row_max);
-    cml_free(row_sum);
-    cml_free(tile_scores);
-    cml_free(acc);
-    cml_free(alibi);
-
-    int out_shape[]      = {batch, seq_q, num_heads * head_dim};
-    TensorConfig out_cfg = {
-        .dtype = DTYPE_FLOAT32, .device = DEVICE_CPU, .has_dtype = true, .has_device = true};
-    Tensor* result = tensor_from_data(output, out_shape, 3, &out_cfg);
-    cml_free(output);
-    return result;
+    int tile_q   = flash_config->tile_size_q > 0 ? flash_config->tile_size_q : 64;
+    GqaJob job   = {.q       = q_data,
+                    .k       = k_data,
+                    .v       = v_data,
+                    .cfg     = config,
+                    .seq_q   = seq_q,
+                    .kv_len  = kv_len,
+                    .tile_q  = tile_q,
+                    .tile_kv = flash_config->tile_size_kv > 0 ? flash_config->tile_size_kv : 64};
+    size_t tiles = ((size_t)seq_q + tile_q - 1) / tile_q;
+    return gqa_run(&job, gqa_flash_task, batch, (size_t)batch * config->num_heads * tiles);
 }
 
 /**

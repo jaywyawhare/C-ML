@@ -40,6 +40,10 @@ void cml_softmax_rows_inplace(float* data, int rows, int cols);
  */
 void cml_softmax_row_temp(const float* in, int n, float t, float* out);
 
+float cml_attn_dot(const float* a, const float* b, int n);
+void cml_attn_mix_rows(const float* w, const float* rows, size_t stride, int n, int dim,
+                       float* out);
+
 CMLKVCache* cml_kv_cache_create(int max_seq_len, int num_kv_heads, int head_dim);
 
 void cml_kv_cache_free(CMLKVCache* cache);

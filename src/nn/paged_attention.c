@@ -1,6 +1,8 @@
 #include "nn/paged_attention.h"
 #include "tensor/tensor.h"
+#include "backend/threadpool.h"
 #include "core/logging.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -326,6 +328,59 @@ int cml_paged_cache_append(CMLPagedKVCache* cache, int seq_id, const float* key,
     return 0;
 }
 
+typedef struct {
+    const CMLPagedKVCache* cache;
+    const CMLBlockTable* bt;
+    const CMLGQAConfig* cfg;
+    const float* q;
+    float* out;
+    int seq_q;
+    float scale;
+    _Atomic bool failed;
+} PagedJob;
+
+/**
+ * Attend from query rows [start, end), counted over head and query position.
+ * @param data (void*) - PagedJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void paged_rows_task(void* data, size_t start, size_t end) {
+    PagedJob* j            = data;
+    const CMLBlockTable* t = j->bt;
+    int H = j->cfg->num_heads, G = j->cfg->num_kv_heads, D = j->cfg->head_dim, nk = t->seq_len;
+    size_t stride = (size_t)G * D;
+    float* scores = cml_malloc((size_t)nk * sizeof(float));
+    if (!scores) {
+        j->failed = true;
+        return;
+    }
+    for (size_t r = start; r < end; r++) {
+        int h = (int)(r / (size_t)j->seq_q), sq = (int)(r % (size_t)j->seq_q), at = 0;
+        size_t q_at = ((size_t)sq * H + h) * D, head = (size_t)(h / (H / G)) * D;
+        for (int bi = 0; bi < t->num_blocks; bi++) {
+            const CMLPageBlock* blk = &j->cache->blocks[t->block_ids[bi]];
+            for (int k = 0; k < blk->num_tokens; k++)
+                scores[at++] =
+                    cml_attn_dot(j->q + q_at, blk->key_data + head + (size_t)k * stride, D) *
+                    j->scale;
+        }
+        for (int sk = nk - j->seq_q + sq + 1; j->cfg->causal && sk < nk; sk++)
+            if (sk >= 0)
+                scores[sk] = -1e9f;
+        cml_softmax_rows_inplace(scores, 1, nk);
+        at = 0;
+        for (int bi = 0; bi < t->num_blocks; bi++) {
+            const CMLPageBlock* blk = &j->cache->blocks[t->block_ids[bi]];
+            cml_attn_mix_rows(scores + at, blk->value_data + head, stride, blk->num_tokens, D,
+                              j->out + q_at);
+            at += blk->num_tokens;
+        }
+    }
+    cml_free(scores);
+}
+
 /**
  * Paged GQA attention over one cache sequence, writing one batch row of output.
  * @param cache (CMLPagedKVCache*)
@@ -338,84 +393,23 @@ int cml_paged_cache_append(CMLPagedKVCache* cache, int seq_id, const float* key,
  */
 static int paged_gqa_forward_seq(CMLPagedKVCache* cache, CMLBlockTable* bt, const float* q_row,
                                  float* out_row, int seq_q, const CMLGQAConfig* config) {
-    int num_heads    = config->num_heads;
-    int num_kv_heads = config->num_kv_heads;
-    int head_dim     = config->head_dim;
-    int groups       = num_heads / num_kv_heads;
-    int kv_len       = bt->seq_len;
-
-    if (kv_len == 0) {
+    if (bt->seq_len == 0) {
         LOG_ERROR("paged attention: sequence has no cached tokens");
         return -1;
     }
-
-    float scale = config->scale;
-    if (scale <= 0.0f)
-        scale = 1.0f / sqrtf((float)head_dim);
-
-    float* scores = (float*)cml_malloc((size_t)seq_q * kv_len * sizeof(float));
-    if (!scores) {
+    PagedJob job = {.cache = cache,
+                    .bt    = bt,
+                    .cfg   = config,
+                    .q     = q_row,
+                    .out   = out_row,
+                    .seq_q = seq_q,
+                    .scale = config->scale > 0.0f ? config->scale
+                                                  : 1.0f / sqrtf((float)config->head_dim)};
+    size_t rows  = (size_t)config->num_heads * seq_q;
+    cpu_parallel(paged_rows_task, &job, rows, rows * bt->seq_len * config->head_dim);
+    if (job.failed)
         LOG_ERROR("paged attention: scores allocation failed");
-        return -1;
-    }
-
-    size_t kv_stride = (size_t)num_kv_heads * head_dim;
-
-    for (int h = 0; h < num_heads; h++) {
-        int kv_h = h / groups;
-
-        for (int sq = 0; sq < seq_q; sq++) {
-            int token_idx = 0;
-            for (int bi = 0; bi < bt->num_blocks; bi++) {
-                int bid           = bt->block_ids[bi];
-                CMLPageBlock* blk = &cache->blocks[bid];
-                int tokens_in_blk = blk->num_tokens;
-
-                for (int t = 0; t < tokens_in_blk; t++, token_idx++) {
-                    float dot = 0.0f;
-                    for (int d = 0; d < head_dim; d++) {
-                        float q_val = q_row[(size_t)sq * num_heads * head_dim + h * head_dim + d];
-                        float k_val = blk->key_data[(size_t)t * kv_stride + kv_h * head_dim + d];
-                        dot += q_val * k_val;
-                    }
-                    scores[sq * kv_len + token_idx] = dot * scale;
-                }
-            }
-        }
-
-        if (config->causal) {
-            for (int sq = 0; sq < seq_q; sq++) {
-                int abs_pos = kv_len - seq_q + sq;
-                for (int sk = 0; sk < kv_len; sk++) {
-                    if (sk > abs_pos) {
-                        scores[sq * kv_len + sk] = -1e9f;
-                    }
-                }
-            }
-        }
-
-        cml_softmax_rows_inplace(scores, seq_q, kv_len);
-
-        for (int sq = 0; sq < seq_q; sq++) {
-            int token_idx = 0;
-            for (int bi = 0; bi < bt->num_blocks; bi++) {
-                int bid           = bt->block_ids[bi];
-                CMLPageBlock* blk = &cache->blocks[bid];
-                int tokens_in_blk = blk->num_tokens;
-
-                for (int t = 0; t < tokens_in_blk; t++, token_idx++) {
-                    float w = scores[sq * kv_len + token_idx];
-                    for (int d = 0; d < head_dim; d++) {
-                        float v_val = blk->value_data[(size_t)t * kv_stride + kv_h * head_dim + d];
-                        out_row[(size_t)sq * num_heads * head_dim + h * head_dim + d] += w * v_val;
-                    }
-                }
-            }
-        }
-    }
-
-    cml_free(scores);
-    return 0;
+    return job.failed ? -1 : 0;
 }
 
 /**
