@@ -278,6 +278,33 @@ static void test_training_loop_bounded(void) {
 }
 
 /**
+ * Forward passes under a tape that never runs backward leave no intermediates behind.
+ * @return (void)
+ */
+static void test_grad_forward_bounded(void) {
+    printf("Test: forward passes without a backward stay bounded\n");
+    cml_reset_ir_context();
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    Module* model = (Module*)cml_nn_avgpool2d(2, 2, 0, false, true);
+    int shape[]   = {2, 3, 8, 8};
+    int max_nodes = 0;
+    for (int it = 0; it < 100; it++) {
+        Tensor* x        = tensor_ones(shape, 4, NULL);
+        x->requires_grad = true;
+        Tensor* y        = module_forward_result(model, x);
+        tensor_ensure_executed(y);
+        tensor_free(y);
+        tensor_free(x);
+        if (node_count(ir) > max_nodes)
+            max_nodes = node_count(ir);
+    }
+    printf("    peak nodes %d\n", max_nodes);
+    CHECK("untrained forwards stay bounded", max_nodes <= RETIRE_BOUND);
+    module_free(model);
+    cml_reset_ir_context();
+}
+
+/**
  * A loop that never frees its results trips the one-time growth warning.
  * @return (void)
  */
@@ -307,6 +334,7 @@ int main(void) {
     test_pinned_graph_reexecutes();
     test_backward_consumes_graph();
     test_training_loop_bounded();
+    test_grad_forward_bounded();
     test_unfreed_results_warn();
     return TEST_SUMMARY();
 }

@@ -541,6 +541,21 @@ Tensor* module_forward(Module* module, Tensor* input) {
 }
 
 /**
+ * Run module_forward and leave every result but the returned one to the graph to free.
+ * @param module (Module*)
+ * @param input (Tensor*)
+ * @return (Tensor*)
+ */
+Tensor* module_forward_result(Module* module, Tensor* input) {
+    int prev    = tensor_lend_results(1);
+    Tensor* out = module_forward(module, input);
+    tensor_lend_results(prev);
+    if (out && out->lent_refs > 0)
+        out->lent_refs--;
+    return out;
+}
+
+/**
  * Register a child module that parent does not own; repeated adds are no-ops, -1 on error.
  * @param parent (Module*)
  * @param child (Module*)

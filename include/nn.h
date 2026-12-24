@@ -121,6 +121,7 @@ Parameter* module_get_parameter(Module* module, const char* name);
 int module_set_parameter(Module* module, const char* name, Tensor* tensor);
 
 Tensor* module_forward(Module* module, Tensor* input);
+Tensor* module_forward_result(Module* module, Tensor* input);
 
 int module_add_child(Module* parent, Module* child);
 

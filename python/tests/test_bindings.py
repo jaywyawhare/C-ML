@@ -4,6 +4,7 @@ Run with:  cd python && python3 -m pytest tests/test_bindings.py -q
 """
 
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -222,3 +223,71 @@ def test_torch_reductions_use_torch_dim_semantics():
     assert ct.sum(x).numpy().sum() == pytest.approx(21.0)
     with pytest.raises(IndexError):
         ct.sum(x, 2)
+
+
+def _run_script(script, **env):
+    """Last word printed by Python source run in a child process with the same import path."""
+    path = os.pathsep.join(p for p in sys.path if p)
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                         env={**os.environ, "PYTHONPATH": path, **env})
+    assert run.returncode == 0, run.stderr[-500:]
+    return run.stdout.split()[-1]
+
+
+_GROWTH_SCRIPT = """
+import os, sys
+import numpy as np
+import cml
+from cml.nn import *
+
+def resident_mb():
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+
+layer = {layer}
+x = cml.Tensor(np.random.default_rng(0).random({shape}, dtype=np.float32))
+for _ in range(40):
+    layer(x).numpy()
+before = resident_mb()
+for _ in range(40):
+    layer(x).numpy()
+print(resident_mb() - before)
+"""
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/statm"), reason="needs /proc")
+@pytest.mark.parametrize("layer, shape", [
+    ("LSTM(64, 64)", (32, 64, 64)),
+    ("Upsample(scale_factor=2)", (8, 16, 32, 32)),
+    ("BatchNorm2d(16)", (8, 16, 32, 32)),
+    ("GroupNorm(4, 16)", (8, 16, 32, 32)),
+    ("Sequential(PixelShuffle(2), ReLU(), Dropout(0.5))", (8, 16, 32, 32)),
+    ("lambda x: x > 0.5", (512, 1024)),
+    ("lambda x: x // 0.5", (512, 1024)),
+    ("lambda x: x.topk(8, 1)[1]", (512, 1024)),
+    ("lambda x: [x.gelu().numpy() for _ in range(100)] and x", (4, 4)),
+])
+def test_repeated_forward_does_not_grow_memory(layer, shape):
+    """Results built on the way to an output are freed without a graph reset."""
+    assert float(_run_script(_GROWTH_SCRIPT.format(layer=layer, shape=shape))) < 8
+
+
+def test_module_results_shared_with_the_caller_survive():
+    """A result the caller also builds stays valid after the layer's own copy is retired."""
+    norm = cml.nn.BatchNorm2d(4)
+    x = cml.Tensor(np.random.default_rng(1).random((2, 4, 8, 8), dtype=np.float32))
+    flat = x.reshape(2, 4, 64)
+    outs = [norm(x) for _ in range(20)]
+    first = outs[0].numpy()
+    for out in outs[1:]:
+        np.testing.assert_array_equal(out.numpy(), first)
+    np.testing.assert_array_equal(flat.numpy(), x.numpy().reshape(2, 4, 64))
+
+
+def test_failed_op_stops_lending_results():
+    """An op that raises must not leave later results marked as temporaries."""
+    from cml._cml_lib import lib
+
+    with pytest.raises(ValueError):
+        cml.Tensor([[1.0, 2.0]]).topk("two")
+    assert lib.tensor_lend_results(0) == 0

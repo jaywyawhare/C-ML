@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from typing import Union, Optional, Tuple
+import functools
 import operator
 import numpy as np
 from cml._cml_lib import ffi, lib
@@ -15,6 +16,19 @@ def _get_lib():
 def _get_ffi():
     """Return the CFFI ``ffi`` instance."""
     return ffi
+
+
+def _lends_temporaries(op):
+    """Decorate an op built from several C ops so the graph frees the intermediate results."""
+    @functools.wraps(op)
+    def call(*args, **kwargs):
+        """Run ``op`` while its results are lent to the graph."""
+        lent = lib.tensor_lend_results(1)
+        try:
+            return op(*args, **kwargs)
+        finally:
+            lib.tensor_lend_results(lent)
+    return call
 
 
 DEVICE_CPU = 0
@@ -205,7 +219,6 @@ def _cmp(self, other, op):
         other = Tensor(np.array([other], dtype=np.float32))
     elif not isinstance(other, Tensor):
         return NotImplemented
-    one  = Tensor(np.ones(1, dtype=np.float32))
     mask = getattr(lib, _CMP_UOPS[op])(self._tensor, other._tensor)
     return Tensor(lib.cml_mul(mask, one._tensor))
 
@@ -219,6 +232,7 @@ def tensor(data, dtype=None, device=None, requires_grad=False) -> "Tensor":
     return Tensor(data, dtype=dtype, device=device, requires_grad=requires_grad)
 
 
+@_lends_temporaries
 def einsum(equation: str, *operands) -> "Tensor":
     """NumPy-style ``einsum("ij,jk->ik", a, b)`` over Tensor operands."""
     ops = [o if isinstance(o, Tensor) else Tensor(o) for o in operands]
@@ -822,6 +836,7 @@ class Tensor:
         """Indices that sort the tensor along ``dim`` (torch.Tensor.argsort)."""
         return Tensor(lib.cml_argsort(self._tensor, dim, descending))
 
+    @_lends_temporaries
     def topk(self, k: int, dim: int = -1, largest: bool = True,
              sorted: bool = True) -> Tuple["Tensor", "Tensor"]:
         """torch-style top-k: returns ``(values, indices)``."""
@@ -1033,10 +1048,12 @@ class Tensor:
         """Elementwise logical NOT (torch.Tensor.logical_not)."""
         return Tensor(lib.uop_logical_not(self._tensor))
 
+    @_lends_temporaries
     def gelu(self) -> "Tensor":
         """GELU activation (torch.nn.functional.gelu)."""
         return Tensor(lib.uop_gelu(self._tensor))
 
+    @_lends_temporaries
     def quick_gelu(self) -> "Tensor":
         """Quick GELU approximation, x * sigmoid(1.702 * x)."""
         return Tensor(lib.uop_quick_gelu(self._tensor))
@@ -1045,6 +1062,7 @@ class Tensor:
         """ReLU6 activation, min(max(x, 0), 6) (torch.nn.functional.relu6)."""
         return Tensor(lib.uop_relu6(self._tensor))
 
+    @_lends_temporaries
     def hard_sigmoid(self) -> "Tensor":
         """Hard sigmoid approximation (torch.nn.functional.hardsigmoid)."""
         return Tensor(lib.uop_hard_sigmoid(self._tensor))
@@ -1084,10 +1102,12 @@ class Tensor:
         """ELU activation: x if x > 0 else alpha * (exp(x) - 1) (torch.nn.functional.elu)."""
         return Tensor(lib.cml_elu(self._tensor, float(alpha)))
 
+    @_lends_temporaries
     def leaky_relu(self, negative_slope: float = 0.01) -> "Tensor":
         """Leaky ReLU: x if x > 0 else negative_slope * x (torch.nn.functional.leaky_relu)."""
         return Tensor(lib.cml_leaky_relu(self._tensor, float(negative_slope)))
 
+    @_lends_temporaries
     def lerp(self, end: "Tensor", weight: float) -> "Tensor":
         """self + weight * (end - self) for a scalar ``weight`` (torch.lerp)."""
         e = end if isinstance(end, Tensor) else Tensor(end)
@@ -1134,8 +1154,7 @@ class Tensor:
         """Run a C comparison wrapper and promote its bool result to a float 0/1
         mask (staying lazy), matching the rest of the Python comparison API."""
         o = other if isinstance(other, Tensor) else Tensor(np.array([other], dtype=np.float32))
-        one = Tensor(np.ones(1, dtype=np.float32))
-        return Tensor(lib.cml_mul(cfn(self._tensor, o._tensor), one._tensor))
+        return Tensor(cfn(self._tensor, o._tensor)).cast(DTYPE_FLOAT32)
 
     def lt(self, other) -> "Tensor":
         """Elementwise ``self < other`` as a 0/1 mask (torch.lt)."""
@@ -1470,12 +1489,9 @@ class Tensor:
     def __floordiv__(self, other: Union[int, float, "Tensor"]) -> "Tensor":
         """Elementwise floor division (``//``); divides then floors the result."""
         if isinstance(other, (int, float)):
-            other_t = Tensor.full(self.shape or [self.size], float(other))
-            result = lib.cml_div(self._tensor, other_t._tensor)
-            return Tensor(lib.cml_floor(result))
+            other = Tensor.full(self.shape or [self.size], float(other))
         if isinstance(other, Tensor):
-            result = lib.cml_div(self._tensor, other._tensor)
-            return Tensor(lib.cml_floor(result))
+            return Tensor(lib.cml_div(self._tensor, other._tensor)).floor()
         raise TypeError("Floor division with tensors not supported")
 
     def __repr__(self) -> str:

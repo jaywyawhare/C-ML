@@ -62,7 +62,7 @@ class Module:
 
     def forward(self, input_tensor):
         """Run the module's forward pass and return the output tensor."""
-        return Tensor(lib.cml_nn_module_forward(self._as_module(), input_tensor._tensor))
+        return Tensor(lib.module_forward_result(self._as_module(), input_tensor._tensor))
 
     def set_training(self, training=True):
         """Set the module's training flag (affects Dropout, BatchNorm, ...)."""

@@ -474,6 +474,7 @@ ffi.cdef(
 
     void module_free(Module* module);
     Tensor* module_forward(Module* module, Tensor* input);
+    Tensor* module_forward_result(Module* module, Tensor* input);
     void module_set_training(Module* module, bool training);
     void module_sync(Module* module);
     bool module_is_training(Module* module);
@@ -1018,6 +1019,7 @@ ffi.cdef(
     void cml_autograd_reset_after_step(void);
     void cml_optim_realize_params(Optimizer* opt);
     int tensor_realize(Tensor* t);
+    int tensor_lend_results(int count);
     void tensor_pin(Tensor* t);
     void tensor_release(Tensor* t);
 
