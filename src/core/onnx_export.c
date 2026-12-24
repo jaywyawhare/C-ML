@@ -596,6 +596,8 @@ static const char* map_uop(struct IRNode* n) {
         return "Sin";
     case UOP_COS:
         return "Cos";
+    case UOP_SOFTMAX:
+        return "Softmax";
     case UOP_TANH:
         return "Tanh";
     case UOP_SIGMOID:
@@ -889,6 +891,33 @@ static int export_special(ExportCtx* c, struct IRNode* n, const char* const* in_
     case UOP_SQUARE: {
         const char* ins[2] = {in_names[0], in_names[0]};
         return emit_node_full(c, "Mul", ins, 2, out_name, NULL) ? 0 : -1;
+    }
+    case UOP_SOFTMAX: {
+        int rank = input_rank(n, 0);
+        if (rank < 1 || rank > CML_MAX_NDIM) {
+            ctx_error(c, "Softmax input rank is unsupported");
+            return -1;
+        }
+        int last       = rank - 1;
+        int dim        = n->params ? ((CumsumParams*)n->params)->dim : last;
+        AttrList axis  = {0};
+        const char* in = in_names[0];
+        if (!attr_int(&axis, "axis", last))
+            return -1;
+        if (dim == last)
+            return emit_node_full(c, "Softmax", &in, 1, out_name, &axis) ? 0 : -1;
+        int64_t perm[CML_MAX_NDIM];
+        for (int i = 0; i < rank; i++)
+            perm[i] = i == dim ? last : i == last ? dim : i;
+        AttrList to = {0}, back = {0};
+        const char* moved = intern_name(c, NULL, out_name, "_moved");
+        const char* probs = intern_name(c, NULL, out_name, "_probs");
+        bool ok           = moved && probs && attr_ints(&to, "perm", perm, rank) &&
+                  attr_ints(&back, "perm", perm, rank) &&
+                  emit_node_full(c, "Transpose", &in, 1, moved, &to) &&
+                  emit_node_full(c, "Softmax", &moved, 1, probs, &axis) &&
+                  emit_node_full(c, "Transpose", &probs, 1, out_name, &back);
+        return ok ? 0 : -1;
     }
     case UOP_FLATTEN: {
         FlattenParams* p = (FlattenParams*)n->params;

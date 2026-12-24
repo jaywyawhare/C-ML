@@ -304,6 +304,39 @@ static void test_roundtrip_maxpool(void) {
     cml_reset_ir_context();
 }
 
+/**
+ * Softmax over every axis survives an export and reimport with the values the kernels produce.
+ * @return (void)
+ */
+static void test_roundtrip_softmax(void) {
+    printf("Test: export/import/run round-trip (Softmax over each axis)\n");
+    int shape[] = {2, 3, 4};
+    float xd[24];
+    for (int i = 0; i < 24; i++)
+        xd[i] = (float)((i * 7) % 11) * 0.3f - 1.0f;
+    TensorConfig cfg = {0};
+
+    for (int dim = 0; dim < 3; dim++) {
+        const char* path = test_tmp_path("cml_onnx_softmax.onnx");
+        Tensor* x        = tensor_from_data(xd, shape, 3, &cfg);
+        Tensor* y        = uop_softmax(x, dim);
+        int rc = cml_onnx_export_graph(y->ir_context, (Tensor*[]){x}, 1, (Tensor*[]){y}, 1, path);
+        CHECK("export succeeded", rc == 0);
+        CMLONNXModel* m = rc == 0 ? reimport(path) : NULL;
+        Tensor* out     = NULL;
+        CHECK("onnx run succeeded", m && cml_onnx_run(m, (Tensor*[]){x}, 1, &out, 1) == 0);
+        const float *got = out ? tensor_data_ptr(out) : NULL, *want = tensor_data_ptr(y);
+        bool ok = got && want;
+        for (int i = 0; i < 24 && ok; i++)
+            ok = APPROX(got[i], want[i]);
+        CHECK("round-trip values match", ok);
+        tensor_free(out);
+        tensor_free(y);
+        tensor_free(x);
+        cml_onnx_free(m);
+    }
+}
+
 int main(void) {
     printf("=== ONNX Export Tests ===\n\n");
 
@@ -312,6 +345,7 @@ int main(void) {
     test_partial_flatten_lowers_to_reshape();
     test_full_flatten_stays_flatten();
     test_roundtrip_maxpool();
+    test_roundtrip_softmax();
 
     return TEST_SUMMARY();
 }
