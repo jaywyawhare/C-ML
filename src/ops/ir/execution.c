@@ -2084,6 +2084,79 @@ static void reduce_axis_f32(const float* in, const Tensor* inp, const ReducePara
     }
 }
 
+#define CUM_BLOCK 256
+
+typedef struct {
+    UOpType kind;
+    const float* in;
+    float* out;
+    size_t count, inner;
+} CumJob;
+
+/**
+ * Fold one value into a running cumulative scan.
+ * @param kind (UOpType)
+ * @param run (double)
+ * @param v (double)
+ * @return (double)
+ */
+static inline double cum_step(UOpType kind, double run, double v) {
+    switch (kind) {
+    case UOP_CUMSUM:
+        return run + v;
+    case UOP_CUMPROD:
+        return run * v;
+    case UOP_CUMMAX:
+        return v != v || v > run ? v : run;
+    case UOP_CUMMIN:
+        return v != v || v < run ? v : run;
+    default: {
+        double mx = run > v ? run : v;
+        return isinf(mx) && mx < 0 ? mx : mx + log(exp(run - mx) + exp(v - mx));
+    }
+    }
+}
+
+/**
+ * Scan lanes [start, end), walking neighbouring lanes together row by row.
+ * @param data (void*) - CumJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void cum_task(void* data, size_t start, size_t end) {
+    const CumJob j = *(const CumJob*)data;
+    double init    = j.kind == UOP_CUMPROD  ? 1.0
+                     : j.kind == UOP_CUMSUM ? 0.0
+                     : j.kind == UOP_CUMMIN ? INFINITY
+                                            : -INFINITY;
+    double run[CUM_BLOCK];
+    for (size_t lane = start, w; lane < end; lane += w) {
+        size_t m    = lane % j.inner;
+        size_t base = (lane - m) * j.count + m;
+        w           = end - lane < j.inner - m ? end - lane : j.inner - m;
+        if (w == 1) {
+            double acc = init;
+            for (size_t i = base, n = 0; n < j.count; n++, i += j.inner) {
+                acc      = cum_step(j.kind, acc, j.in[i]);
+                j.out[i] = (float)acc;
+            }
+            continue;
+        }
+        w = w < CUM_BLOCK ? w : CUM_BLOCK;
+        for (size_t c = 0; c < w; c++)
+            run[c] = init;
+        for (size_t n = 0; n < j.count; n++) {
+            const float* in = j.in + base + n * j.inner;
+            float* out      = j.out + base + n * j.inner;
+            for (size_t c = 0; c < w; c++) {
+                run[c] = cum_step(j.kind, run[c], in[c]);
+                out[c] = (float)run[c];
+            }
+        }
+    }
+}
+
 /**
  * f32 cumulative scan `kind` along the axis named by the node params, the last one by default.
  * @param in (const float*)
@@ -2100,45 +2173,10 @@ static void cum_axis_f32(const float* in, const Tensor* inp, const CumsumParams*
         dim += inp->ndim;
     if (dim < 0 || dim >= inp->ndim)
         dim = inp->ndim - 1;
-    size_t outer, count, inner;
-    cml_lanes_of(inp, dim, &outer, &count, &inner);
-
-    for (size_t o = 0; o < outer; o++) {
-        for (size_t m = 0; m < inner; m++) {
-            size_t base = o * count * inner + m;
-            double run  = (kind == UOP_CUMPROD)        ? 1.0
-                          : (kind == UOP_CUMMAX)       ? -INFINITY
-                          : (kind == UOP_CUMMIN)       ? INFINITY
-                          : (kind == UOP_LOGCUMSUMEXP) ? -INFINITY
-                                                       : 0.0;
-            for (size_t j = 0; j < count; j++) {
-                size_t idx = base + j * inner;
-                double v   = in[idx];
-                switch (kind) {
-                case UOP_CUMSUM:
-                    run += v;
-                    break;
-                case UOP_CUMPROD:
-                    run *= v;
-                    break;
-                case UOP_CUMMAX:
-                    if (v != v || v > run)
-                        run = v;
-                    break;
-                case UOP_CUMMIN:
-                    if (v != v || v < run)
-                        run = v;
-                    break;
-                default: {
-                    double mx = (run > v) ? run : v;
-                    run       = (isinf(mx) && mx < 0) ? mx : mx + log(exp(run - mx) + exp(v - mx));
-                    break;
-                }
-                }
-                out[idx] = (float)run;
-            }
-        }
-    }
+    size_t outer;
+    CumJob job = {.kind = kind, .in = in, .out = out};
+    cml_lanes_of(inp, dim, &outer, &job.count, &job.inner);
+    cpu_parallel(cum_task, &job, outer * job.inner, inp->numel);
 }
 
 /**
