@@ -151,3 +151,63 @@ def test_breadth_matrix():
             "transpose", "sigmoid"}
     have = {n for n, _ in ok}
     assert not (CORE - have), f"core ops missing: {CORE - have}"
+
+
+INT_DTYPES = ("int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64")
+NUMPY_DTYPES = INT_DTYPES + ("float16", "float32", "float64")
+
+
+@pytest.mark.parametrize("name", INT_DTYPES)
+def test_numpy_returns_every_integer_dtype(name):
+    want = np.array([0, 1, 2, 100, np.iinfo(name).max], dtype=name)
+    got = cml.Tensor.from_numpy(want, dtype=name).numpy()
+    assert got.dtype == want.dtype
+    np.testing.assert_array_equal(got, want)
+
+
+def test_numpy_widens_bfloat16():
+    want = np.arange(1001, dtype=np.float32) % 256 - 128.5
+    want[::2] += 0.5
+    got = cml.Tensor(want).cast(cml.core.DTYPE_BFLOAT16).numpy()
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(got[::2], want[::2])
+    np.testing.assert_allclose(got, want, rtol=2**-8)
+
+
+@pytest.mark.parametrize("src", NUMPY_DTYPES)
+def test_large_casts_match_numpy(src):
+    x = (np.arange(70001) % 120).astype(src)
+    t = cml.Tensor.from_numpy(x, dtype=src)
+    for dst in NUMPY_DTYPES:
+        got = t.cast(cml.core.NUMPY_TO_DTYPE[np.dtype(dst).type]).numpy()
+        assert got.dtype == dst
+        np.testing.assert_array_equal(got, x.astype(dst))
+
+
+@pytest.mark.parametrize("name", ("uint8", "float16", "float32", "int64", "complex128"))
+@pytest.mark.parametrize("shape", ((3, 5, 7), (37, 41, 53)))
+def test_movement_matches_numpy(name, shape):
+    x = np.arange(np.prod(shape)).astype(name).reshape(shape)
+    t = cml.Tensor.from_numpy(x, dtype=name)
+    idx = cml.Tensor.from_numpy(np.array([2, 0, 2]), dtype="int64")
+    pairs = [
+        (t[1:, 1:4, ::2], x[1:, 1:4, ::2]),
+        (t[1:, 1:, 1:][1:, ::3], x[1:, 1:, 1:][1:, ::3]),
+        (t.tril(1), np.tril(x, 1)),
+        (t.triu(-1), np.triu(x, -1)),
+        (t.repeat(2, 1, 3), np.tile(x, (2, 1, 3))),
+        (t.pad([1, 2, 0, 3]), np.pad(x, ((0, 0), (0, 3), (1, 2)))),
+        (t.index_select(idx, 0), x[[2, 0, 2]]),
+    ]
+    for p in ((0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+        pairs.append((t.permute(*p), x.transpose(p)))
+    for d in range(3):
+        pairs += [
+            (t.flip(d), np.flip(x, d)),
+            (t.roll(-2, d), np.roll(x, -2, d)),
+            (t.repeat_interleave(3, d), np.repeat(x, 3, d)),
+            (cml.Tensor.cat([t, t], d), np.concatenate([x, x], d)),
+            (cml.Tensor.stack([t, t], d), np.stack([x, x], d)),
+        ]
+    for i, (got, want) in enumerate(pairs):
+        np.testing.assert_array_equal(got.numpy(), want, err_msg=f"case {i}")

@@ -56,6 +56,10 @@ DTYPE_FLOAT16 = 5
 DTYPE_BFLOAT16 = 6
 DTYPE_INT8 = 7
 DTYPE_UINT8 = 8
+DTYPE_INT16 = 9
+DTYPE_UINT16 = 10
+DTYPE_UINT32 = 11
+DTYPE_UINT64 = 12
 DTYPE_COMPLEX64 = 17
 DTYPE_COMPLEX128 = 18
 
@@ -69,6 +73,10 @@ DTYPE_NAMES = {
     DTYPE_BFLOAT16: "bfloat16",
     DTYPE_INT8: "int8",
     DTYPE_UINT8: "uint8",
+    DTYPE_INT16: "int16",
+    DTYPE_UINT16: "uint16",
+    DTYPE_UINT32: "uint32",
+    DTYPE_UINT64: "uint64",
     DTYPE_COMPLEX64: "complex64",
     DTYPE_COMPLEX128: "complex128",
 }
@@ -82,11 +90,17 @@ DTYPE_TO_NUMPY = {
     DTYPE_FLOAT16: np.float16,
     DTYPE_INT8: np.int8,
     DTYPE_UINT8: np.uint8,
+    DTYPE_INT16: np.int16,
+    DTYPE_UINT16: np.uint16,
+    DTYPE_UINT32: np.uint32,
+    DTYPE_UINT64: np.uint64,
     DTYPE_COMPLEX64: np.complex64,
     DTYPE_COMPLEX128: np.complex128,
 }
 
 NUMPY_TO_DTYPE = {v: k for k, v in DTYPE_TO_NUMPY.items()}
+
+_PARALLEL_COPY_BYTES = 1 << 20
 
 
 def init():
@@ -220,7 +234,7 @@ def _cmp(self, other, op):
     elif not isinstance(other, Tensor):
         return NotImplemented
     mask = getattr(lib, _CMP_UOPS[op])(self._tensor, other._tensor)
-    return Tensor(lib.cml_mul(mask, one._tensor))
+    return Tensor(mask).cast(DTYPE_FLOAT32)
 
 
 def tensor(data, dtype=None, device=None, requires_grad=False) -> "Tensor":
@@ -299,19 +313,18 @@ def pad(x, pad_widths, mode: str = "constant", value: float = 0.0) -> "Tensor":
 
 
 class Tensor:
+    _tensor = None
     _shape_cache: Optional[Tuple[int, ...]] = None
+    _borrowed = False
 
     def __init__(self, data=None, dtype=None, device=None, requires_grad=False):
         """Create a tensor from a scalar, (nested) list, tuple or numpy array.
 
         An existing C tensor handle (a CFFI pointer) is wrapped as is.
         """
-        self._shape_cache = None
-        self._borrowed = False
-
         if isinstance(data, ffi.CData):
             self._tensor = data
-            if data != ffi.NULL:
+            if data:
                 lib.tensor_pin(data)
             return
         if data is None:
@@ -333,19 +346,13 @@ class Tensor:
     def borrow(cls, c_tensor):
         """Wrap a C tensor handle owned elsewhere (e.g. a module parameter); never released here."""
         obj = cls.__new__(cls)
-        obj._shape_cache = None
         obj._borrowed = True
         obj._tensor = c_tensor if c_tensor is not None else ffi.NULL
         return obj
 
     def __del__(self):
         """Release this wrapper's external reference to the C tensor (unless borrowed)."""
-        if (
-            not getattr(self, "_borrowed", False)
-            and hasattr(self, "_tensor")
-            and self._tensor is not None
-            and self._tensor != ffi.NULL
-        ):
+        if self._tensor and not self._borrowed:
             lib.tensor_release(self._tensor)
 
     @staticmethod
@@ -392,6 +399,10 @@ class Tensor:
 
     def _binary(self, other, lib_fn):
         """``self <op> other`` with both operands promoted to one dtype."""
+        if isinstance(other, Tensor):
+            a, b = self._tensor, other._tensor
+            if a and b and a.dtype == b.dtype and a.dtype in _PROMOTE_RANK:
+                return Tensor(lib_fn(a, b))
         dt = self._promoted_dtype(other)
         if dt is None:
             return NotImplemented
@@ -451,7 +462,7 @@ class Tensor:
         """Shape as a tuple of ints; ``()`` for a null tensor. Cached after first read."""
         if self._shape_cache is not None:
             return self._shape_cache
-        if self._tensor is None or self._tensor == ffi.NULL:
+        if not self._tensor:
             return ()
         ndim = self._tensor.ndim
         if ndim == 0:
@@ -460,20 +471,20 @@ class Tensor:
         shape_ptr = self._tensor.shape
         if shape_ptr == ffi.NULL:
             return ()
-        self._shape_cache = tuple(shape_ptr[i] for i in range(ndim))
+        self._shape_cache = tuple(shape_ptr[0:ndim])
         return self._shape_cache
 
     @property
     def ndim(self) -> int:
         """Number of dimensions; 0 for a null tensor."""
-        if self._tensor is None or self._tensor == ffi.NULL:
+        if not self._tensor:
             return 0
         return self._tensor.ndim
 
     @property
     def numel(self) -> int:
         """Total element count (torch.Tensor.numel)."""
-        if self._tensor is None or self._tensor == ffi.NULL:
+        if not self._tensor:
             return 0
         return self._tensor.numel
 
@@ -485,28 +496,28 @@ class Tensor:
     @property
     def dtype(self) -> int:
         """Dtype id of this tensor; float32 for a null tensor."""
-        if self._tensor is None or self._tensor == ffi.NULL:
+        if not self._tensor:
             return DTYPE_FLOAT32
         return self._tensor.dtype
 
     @property
     def device(self) -> int:
         """Device id this tensor lives on; CPU for a null tensor."""
-        if self._tensor is None or self._tensor == ffi.NULL:
+        if not self._tensor:
             return DEVICE_CPU
         return self._tensor.device
 
     @property
     def requires_grad(self) -> bool:
         """Whether autograd tracks this tensor (torch.Tensor.requires_grad)."""
-        if self._tensor is None or self._tensor == ffi.NULL:
+        if not self._tensor:
             return False
         return self._tensor.requires_grad
 
     @requires_grad.setter
     def requires_grad(self, value: bool):
         """Enable/disable autograd tracking for this tensor."""
-        if self._tensor is not None and self._tensor != ffi.NULL:
+        if self._tensor:
             lib.cml_set_requires_grad(self._tensor, value)
 
     def requires_grad_(self, requires_grad: bool = True) -> "Tensor":
@@ -517,7 +528,7 @@ class Tensor:
     @property
     def grad(self) -> Optional["Tensor"]:
         """Accumulated gradient as a non-owning view, or None if unset."""
-        if self._tensor is None or self._tensor == ffi.NULL:
+        if not self._tensor:
             return None
         grad_ptr = self._tensor.grad
         if grad_ptr == ffi.NULL:
@@ -527,13 +538,13 @@ class Tensor:
     @property
     def is_contiguous(self) -> bool:
         """Whether the underlying buffer is C-contiguous (torch.Tensor.is_contiguous)."""
-        if self._tensor is None or self._tensor == ffi.NULL:
+        if not self._tensor:
             return True
         return lib.tensor_is_contiguous(self._tensor)
 
     def is_scalar(self) -> bool:
         """Whether this is a scalar (0-d) tensor."""
-        if self._tensor is None or self._tensor == ffi.NULL:
+        if not self._tensor:
             return False
         return lib.tensor_is_scalar(self._tensor)
 
@@ -633,9 +644,9 @@ class Tensor:
         return Tensor(lib.uop_trace(self._tensor))
 
     def gather(self, dim: int, index) -> "Tensor":
-        """Gather values along `dim` using an integer-index tensor."""
+        """Gather along `dim`: whole slices for a 1-D index, else per element (torch.gather)."""
         idx = index if isinstance(index, Tensor) else Tensor(index)
-        return Tensor(lib.uop_gather(self._tensor, idx._tensor, int(dim)))
+        return Tensor(lib.tensor_gather(self._tensor, idx._tensor, int(dim)))
 
     def permute(self, *dims) -> "Tensor":
         """Reorder dimensions (torch.Tensor.permute / np.transpose)."""
@@ -663,8 +674,7 @@ class Tensor:
             raise NotImplementedError("Tensor.norm currently supports p=2 only")
         sq = self * self
         if dim is None:
-            sq = sq.reshape(self.numel)
-            return sq.sum(0).sqrt()
+            return Tensor(lib.uop_sum(sq._tensor, ffi.NULL)).sqrt()
         return sq.sum(dim).sqrt()
 
     def outer(self, other: "Tensor") -> "Tensor":
@@ -876,9 +886,9 @@ class Tensor:
         s = self.sort(d)
         mid = cnt // 2
         if cnt % 2:
-            out = s._gather_indices([mid], d)
+            out = s.narrow(d, mid, 1)
         else:
-            out = s._gather_indices([mid - 1, mid], d).mean(d)
+            out = s.narrow(d, mid - 1, 2).mean(d)
         return out.squeeze(d)
 
     def unique(self) -> "Tensor":
@@ -1328,26 +1338,28 @@ class Tensor:
         return Tensor(lib.cml_div(ones._tensor, self._tensor))
 
     def numpy(self) -> np.ndarray:
-        """Copy to a numpy array (torch.Tensor.numpy); realizes any pending ops."""
-        if self._tensor is None or self._tensor == ffi.NULL:
+        """Copy to a numpy array, as float32 for dtypes numpy lacks (torch.Tensor.numpy)."""
+        t = self._tensor
+        if not t:
             raise RuntimeError("Cannot convert null tensor to numpy")
+        if t.dtype not in DTYPE_TO_NUMPY:
+            return self.cast(DTYPE_FLOAT32).numpy()
 
-        if self.numel == 0:
-            return np.empty(self.shape, dtype=DTYPE_TO_NUMPY.get(self.dtype, np.float32))
+        if t.numel == 0:
+            return np.empty(self.shape, dtype=DTYPE_TO_NUMPY[t.dtype])
 
-        lib.tensor_ensure_executed(self._tensor)
-
-        data_ptr = lib.tensor_data_ptr(self._tensor)
+        data_ptr = lib.tensor_data_ptr(t)
         if data_ptr == ffi.NULL:
             raise RuntimeError("Tensor data is null after execution")
 
-        numel = self.numel
-        shape = self.shape
-        arr = np.empty(numel, dtype=DTYPE_TO_NUMPY.get(self.dtype, np.float32))
-        lib.threadpool_memcpy(ffi.from_buffer(arr), data_ptr, arr.nbytes)
-
-        if shape:
-            arr = arr.reshape(shape)
+        numel = t.numel
+        arr = np.empty(self.shape or numel, dtype=DTYPE_TO_NUMPY[t.dtype])
+        if arr.size != numel:
+            raise ValueError(f"cannot reshape array of size {numel} into shape {self.shape}")
+        if arr.nbytes < _PARALLEL_COPY_BYTES:
+            ffi.memmove(arr, data_ptr, arr.nbytes)
+        else:
+            lib.threadpool_memcpy(ffi.from_buffer(arr), data_ptr, arr.nbytes)
         return arr
 
     def __array__(self, dtype=None) -> np.ndarray:
@@ -1387,7 +1399,7 @@ class Tensor:
             )
 
         shape_array = ffi.new("int[]", shape)
-        data_ptr = ffi.cast("void*", arr.ctypes.data)
+        data_ptr = ffi.from_buffer(arr)
         config = ffi.new("TensorConfig*", {"dtype": target_dtype, "has_dtype": True})
         c_tensor = lib.tensor_from_data(data_ptr, shape_array, len(shape), config)
         if c_tensor == ffi.NULL:
@@ -1754,6 +1766,7 @@ class Tensor:
     @staticmethod
     def stack(tensors: list, dim: int = 0) -> "Tensor":
         """Stack tensors along a new dimension ``dim`` (torch.stack)."""
+        tensors = list(tensors)
         if not tensors:
             raise ValueError("Need at least one tensor to stack")
         c_tensors = ffi.new("Tensor*[]", [t._tensor for t in tensors])
@@ -1762,6 +1775,7 @@ class Tensor:
     @staticmethod
     def cat(tensors: list, dim: int = 0) -> "Tensor":
         """Concatenate tensors along an existing dimension ``dim`` (torch.cat)."""
+        tensors = list(tensors)
         if not tensors:
             raise ValueError("Need at least one tensor")
         c_tensors = ffi.new("Tensor*[]", [t._tensor for t in tensors])

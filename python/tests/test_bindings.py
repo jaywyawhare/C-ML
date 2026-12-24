@@ -305,6 +305,13 @@ print(rates[-1])
     assert float(_run_script(script, MALLOC_PERTURB_="165")) == pytest.approx(0.05)
 
 
+@pytest.mark.parametrize("join", [cml.Tensor.cat, cml.Tensor.stack])
+def test_join_accepts_the_rows_of_an_iterated_tensor(join):
+    rows = np.arange(12, dtype=np.float32).reshape(4, 3)
+    expect = rows.reshape(-1) if join is cml.Tensor.cat else rows
+    np.testing.assert_array_equal(join(cml.Tensor(rows)).numpy(), expect)
+
+
 def test_failed_op_stops_lending_results():
     """An op that raises must not leave later results marked as temporaries."""
     from cml._cml_lib import lib

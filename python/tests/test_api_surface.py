@@ -149,6 +149,63 @@ def test_repeat_interleave_diagonal_cummaxmin():
     assert np.allclose(w.cummin(1).numpy(), np.minimum.accumulate(W, axis=1))
 
 
+@pytest.mark.parametrize("shape,dim", [((300, 400), 0), ((300, 400), 1), ((5, 6, 7), 1), ((2, 3), -1)])
+def test_gather_elementwise_matches_take_along_axis(shape, dim):
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal(shape, dtype=np.float32)
+    ishape = list(shape)
+    ishape[dim] += 3
+    idx = rng.integers(0, shape[dim], ishape)
+    want = np.take_along_axis(a, idx, dim)
+    index = cml.Tensor.from_numpy(idx, dtype=cml.core.DTYPE_INT64)
+    np.testing.assert_array_equal(_t(a).gather(dim, index).numpy(), want)
+    turned = _t(np.moveaxis(a, 0, -1)).movedim(-1, 0)
+    np.testing.assert_array_equal(turned.gather(dim, index).numpy(), want)
+    x = _t(a)
+    x.requires_grad = True
+    x.gather(dim, index).sum().backward()
+    count = np.zeros(shape, np.float32)
+    at = list(np.indices(ishape))
+    at[dim] = idx
+    np.add.at(count, tuple(at), 1)
+    np.testing.assert_array_equal(x.grad.numpy(), count)
+
+
+@pytest.mark.parametrize("shape,dim", [((300, 400), 0), ((300, 400), 1), ((90000,), 0),
+                                       ((3, 200, 150), 1)])
+def test_parallel_scatter_keeps_index_order(shape, dim):
+    rng = np.random.default_rng(1)
+    base = rng.standard_normal(shape, dtype=np.float32)
+    src = rng.standard_normal(shape, dtype=np.float32)
+    idx = rng.integers(0, 9, shape)
+    want, total = base.copy(), np.zeros(shape, np.float32)
+    at = list(np.indices(shape))
+    at[dim] = idx
+    rows = [np.moveaxis(c, dim, 0) for c in at]
+    values = np.moveaxis(src, dim, 0)
+    for j in range(shape[dim]):
+        cell = tuple(c[j] for c in rows)
+        want[cell] = values[j]
+        total[cell] += values[j]
+    index = cml.Tensor.from_numpy(idx, dtype=cml.core.DTYPE_INT64)
+    np.testing.assert_array_equal(_t(base).scatter(dim, index, _t(src)).numpy(), want)
+    np.testing.assert_array_equal(
+        cml.scatter_add(index, _t(src), dim, shape[dim]).numpy(), total)
+
+
+@pytest.mark.parametrize("shape,dim", [((300, 200), 0), ((300, 200), 1), ((5000,), 0)])
+def test_radix_sort_is_stable_with_ties_and_nan(shape, dim):
+    rng = np.random.default_rng(2)
+    a = np.round(rng.standard_normal(shape) * 4).astype(np.float32) / 4
+    a.reshape(-1)[::17] = np.nan
+    a.reshape(-1)[::23] = -np.inf
+    order = np.argsort(a, axis=dim, kind="stable")
+    np.testing.assert_array_equal(_t(a).argsort(dim).numpy(), order)
+    ranked = _t(a).sort(dim).numpy()
+    want = np.take_along_axis(a, order, dim)
+    assert ranked.tobytes() == want.tobytes()
+
+
 def test_scatter():
     base = np.zeros((3, 4), dtype=np.float32)
     idx = np.array([[0, 1, 2, 0]], dtype=np.float32)

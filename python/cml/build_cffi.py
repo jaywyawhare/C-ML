@@ -469,6 +469,7 @@ ffi.cdef(
 
     Tensor* uop_shrink(Tensor* a, int* starts, int* ends, int num_dims);
     Tensor* uop_gather(Tensor* input, Tensor* indices, int dim);
+    Tensor* tensor_gather(Tensor* input, Tensor* indices, int dim);
 
     // Module functions (from nn.h)
 
@@ -664,6 +665,7 @@ ffi.cdef(
     typedef struct { int* dims; int num_dims; bool keepdim; } ReduceParams;
     typedef struct { int* start; int* end; int* step; int num_dims; } SliceParams;
     Tensor* uop_slice(Tensor* a, SliceParams* params);
+    Tensor* uop_sum(Tensor* a, ReduceParams* params);
     Tensor* uop_any(Tensor* a, ReduceParams* params);
     Tensor* uop_all(Tensor* a, ReduceParams* params);
     Tensor* uop_logsumexp(Tensor* a, ReduceParams* params);
@@ -1424,6 +1426,7 @@ ffi.set_source(
     """
     #include "cml.h"
     #include "nn/distributions.h"
+    #include "tensor/tensor_manipulation.h"
     #include "tensor/tensor.h"
     #include "backend/threadpool.h"
     #include "tensor/tensor_compare.h"
