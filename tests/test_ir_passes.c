@@ -65,6 +65,15 @@ static int test_decompose_composites(void) {
     }
 
     {
+        Tensor* x                  = mk23(a);
+        Tensor* y                  = uop_add(uop_softmax(x, 0), uop_softmax(x, 1));
+        static const float want[6] = {0.13745644f, 0.29215434f, 0.71266683f,
+                                      1.04260420f, 1.19730260f, 1.61781508f};
+        exec_and_check("softmax_two_dims", y, want, 6, 1e-5f, &ok);
+        tensor_free(x);
+    }
+
+    {
         Tensor* p = mk23(a);
         Tensor* t = mk23(a);
         for (int i = 0; i < 6; i++)

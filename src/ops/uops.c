@@ -1882,7 +1882,7 @@ Tensor* uop_log_softmax_bwd(Tensor* grad_y, Tensor* y) {
 }
 
 /**
- * Numerically stable softmax along dim, composed from max/exp/sum uops.
+ * Numerically stable softmax along dim, composed from max/exp/sum uops when it needs a gradient.
  * @param x (Tensor*)
  * @param dim (int)
  * @return (Tensor*)
@@ -1900,6 +1900,10 @@ Tensor* uop_softmax(Tensor* x, int dim) {
         return uop_exp(x);
     if (d == ndim - 1)
         return uop_softmax_lastdim(x);
+    if (x->dtype == DTYPE_FLOAT32 && !x->requires_grad) {
+        CumsumParams params = {d};
+        return build_samesize(x, UOP_SOFTMAX, &params, sizeof(params));
+    }
 
     ReduceParams max_params = {0};
     max_params.dims         = &dim;

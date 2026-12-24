@@ -2023,6 +2023,35 @@ static void reduce_columns_task(void* data, size_t start, size_t end) {
         reduce_slab_f32(j->type, j->in + start, j->len, end - start, j->inner, j->out + start);
 }
 
+#define SOFTMAX_BLOCK 64
+
+/**
+ * Softmax of lanes [start, end), walking neighbouring lanes together row by row.
+ * @param data (void*) - ReduceJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void softmax_lanes_task(void* data, size_t start, size_t end) {
+    const ReduceJob* j = data;
+    float top[SOFTMAX_BLOCK], sum[SOFTMAX_BLOCK];
+    for (size_t lane = start, w; lane < end; lane += w) {
+        size_t m     = lane % j->inner;
+        w            = end - lane < j->inner - m ? end - lane : j->inner - m;
+        w            = w < SOFTMAX_BLOCK ? w : SOFTMAX_BLOCK;
+        size_t base  = (lane - m) * j->len + m;
+        size_t limit = base + j->len * j->inner;
+        reduce_slab_f32(UOP_MAX_REDUCE, j->in + base, j->len, w, j->inner, top);
+        for (size_t r = base; r < limit; r += j->inner)
+            for (size_t c = 0; c < w; c++)
+                j->out[r + c] = expf(j->in[r + c] - top[c]);
+        reduce_slab_f32(UOP_SUM, j->out + base, j->len, w, j->inner, sum);
+        for (size_t r = base; r < limit; r += j->inner)
+            for (size_t c = 0; c < w; c++)
+                j->out[r + c] /= sum[c];
+    }
+}
+
 typedef struct {
     const float* in;
     const float* w;
@@ -3607,8 +3636,16 @@ static int exec_composite_f32(struct IRNode* node, Tensor* out) {
         size_t work = node->inputs[0]->numel;
         if (node->type == UOP_SDPA)
             work *= (size_t)node->inputs[1]->shape[2];
-        CompositeJob job = {node, in, out_f};
-        cpu_parallel(composite_task, &job, composite_rows(node), work);
+        if (node->type == UOP_SOFTMAX && node->params) {
+            size_t outer;
+            ReduceJob lanes = {.type = node->type, .in = in[0], .out = out_f};
+            cml_lanes_of(node->inputs[0], ((const CumsumParams*)node->params)->dim, &outer,
+                         &lanes.len, &lanes.inner);
+            cpu_parallel(softmax_lanes_task, &lanes, outer * lanes.inner, work);
+        } else {
+            CompositeJob job = {node, in, out_f};
+            cpu_parallel(composite_task, &job, composite_rows(node), work);
+        }
         if (otmp)
             cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
     }

@@ -1174,6 +1174,25 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
                 emit_ok = false;
                 break;
             }
+            if (node->params) {
+                size_t outer, count, inner;
+                cml_lanes_of(in0, ((const CumsumParams*)node->params)->dim, &outer, &count, &inner);
+                fprintf(
+                    cf,
+                    "    /* SOFTMAX */\n    for (int64_t i = 0; i < %lld; i += %zu)\n"
+                    "        for (int64_t k = 0; k < %zu; k++) {\n"
+                    "            const float* _x = %s + i + k;\n"
+                    "            float* _y = %s + i + k;\n"
+                    "            float m = _x[0];\n"
+                    "            for (int64_t j = %zu; j < %zu; j += %zu)\n"
+                    "                m = (_x[j] != _x[j] || _x[j] > m) ? _x[j] : m;\n"
+                    "            for (int64_t j = 0; j < %zu; j += %zu) _y[j] = expf(_x[j] - m);\n"
+                    "            float s = _cml_sum_pairwise(_y, %zu, %zu);\n"
+                    "            for (int64_t j = 0; j < %zu; j += %zu) _y[j] /= s;\n        }\n",
+                    (long long)n, count * inner, inner, a, o, inner, count * inner, inner,
+                    count * inner, inner, count, inner, count * inner, inner);
+                break;
+            }
             int len = in0->shape[in0->ndim - 1];
             fprintf(cf,
                     "    /* SOFTMAX */\n    for (int64_t i = 0; i < %lld; i += %d) {\n"

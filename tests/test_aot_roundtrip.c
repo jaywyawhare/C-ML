@@ -1121,6 +1121,10 @@ static Tensor* movement_case(int which, Tensor* x) {
         return uop_expand_to(uop_reshape_to(x, high_in, 10), high_out, 10);
     case 6:
         return uop_cumsum(x, 1);
+    case 7:
+        return uop_softmax(x, 0);
+    case 8:
+        return uop_softmax(x, 1);
     default:
         return uop_where(
             &(WhereParams){uop_shrink(x, (int[]){0, 0, 0}, (int[]){1, 3, 1}, 3), x, uop_neg(x)});
@@ -1128,7 +1132,8 @@ static Tensor* movement_case(int which, Tensor* x) {
 }
 
 /**
- * Compiled movement, padding, concat, cumsum and where ops match the CPU kernels bit for bit.
+ * Compiled movement, padding, concat, cumsum, softmax and where ops match the CPU kernels bit for
+ * bit.
  * @return (void)
  */
 static void test_movement_ops(void) {
@@ -1137,7 +1142,7 @@ static void test_movement_ops(void) {
     float data[24];
     for (int i = 0; i < 24; i++)
         data[i] = i % 5 == 0 ? 0.0f : (float)(i * 7 % 24) - 11.5f;
-    for (int which = 0; which < 8; which++) {
+    for (int which = 0; which < 10; which++) {
         cml_ir_reset_global_context();
         Tensor* x    = tensor_from_data(data, shape, 3, NULL);
         Tensor* want = movement_case(which, x);

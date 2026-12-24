@@ -1931,8 +1931,9 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         if (!a)
             break;
         Tensor* dx;
-        if (differentiable_grads) {
-            int ld[1] = {out->ndim - 1};
+        CumsumParams* p = nd->params;
+        if (differentiable_grads || p) {
+            int ld[1] = {p ? p->dim : out->ndim - 1};
             Tensor* s = ad_sum(uop_mul(g, out), ld, 1, true);
             dx        = uop_mul(out, uop_sub(g, ad_expand(s, out->shape, out->ndim)));
         } else {

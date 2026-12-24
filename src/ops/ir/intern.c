@@ -121,6 +121,7 @@ static uint64_t node_code_hash(uint64_t h, const struct IRNode* node) {
     case UOP_CUMMAX:
     case UOP_CUMMIN:
     case UOP_LOGCUMSUMEXP:
+    case UOP_SOFTMAX:
         CODE_FOLD(((const CumsumParams*)params)->dim);
         break;
     case UOP_TRIU:
@@ -547,6 +548,9 @@ size_t cml_node_params_serialize(int op_type, const void* params, unsigned char*
         CAS_PUT(&p->dim, sizeof(int));
         return n;
     }
+    case UOP_SOFTMAX:
+        CAS_PUT(&((const CumsumParams*)params)->dim, sizeof(int));
+        return n;
     case UOP_CAST: {
         const CastParams* p = (const CastParams*)params;
         CAS_PUT(&p->dtype, sizeof(p->dtype));

@@ -258,7 +258,8 @@ static void cml_ir_free_node_params(struct IRNode* node) {
     }
     case UOP_CUMPROD:
     case UOP_CUMMAX:
-    case UOP_CUMMIN: {
+    case UOP_CUMMIN:
+    case UOP_SOFTMAX: {
         CumsumParams* p = (CumsumParams*)node->params;
         if (p)
             cml_free(p);
