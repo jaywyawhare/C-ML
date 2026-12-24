@@ -10,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <time.h>
 #include <stdatomic.h>
 #include <stdarg.h>
 #include <pthread.h>
@@ -261,24 +260,13 @@ static void* worker_prefetch_batches(void* arg) {
     DataLoader* loader   = ctx->loader;
     PrefetchQueue* queue = ctx->queue;
 
-    int prefetch_count = loader->prefetch_factor;
-
     while (!queue->shutdown) {
-        for (int i = 0; i < prefetch_count; i++) {
-            int batch_idx = atomic_fetch_add((_Atomic int*)&loader->prefetch_cursor, 1);
-            if (batch_idx >= loader->total_batches) {
-                break;
-            }
-
-            Batch* batch = load_batch_at_index(loader, batch_idx);
-            if (prefetch_queue_enqueue(queue, batch, batch_idx) != 0 && batch)
-                batch_free(batch);
-        }
-        if (atomic_load((_Atomic int*)&loader->prefetch_cursor) >= loader->total_batches) {
+        int batch_idx = atomic_fetch_add((_Atomic int*)&loader->prefetch_cursor, 1);
+        if (batch_idx >= loader->total_batches)
             break;
-        }
-        struct timespec ts = {0, 1000000};
-        nanosleep(&ts, NULL);
+        Batch* batch = load_batch_at_index(loader, batch_idx);
+        if (prefetch_queue_enqueue(queue, batch, batch_idx) != 0 && batch)
+            batch_free(batch);
     }
 
     return NULL;
