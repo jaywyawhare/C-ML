@@ -146,6 +146,23 @@ static int send_resp(int fd, uint32_t status, const void* payload, uint32_t payl
 }
 
 /**
+ * Send a request that has no reply payload and wait for its status.
+ * @param dev (CMLRemoteDevice*)
+ * @param op (uint32_t)
+ * @param payload (const void*)
+ * @param payload_size (uint32_t)
+ * @return (int) 0 when the server reports success, else -1
+ */
+static int remote_call(CMLRemoteDevice* dev, uint32_t op, const void* payload,
+                       uint32_t payload_size) {
+    uint32_t status, psize = 0;
+    if (send_msg(dev->sock_fd, op, payload, payload_size) != 0 ||
+        recv_resp(dev->sock_fd, &status, NULL, 0, &psize) != 0)
+        return -1;
+    return (status == CML_REMOTE_STATUS_OK) ? 0 : -1;
+}
+
+/**
  * Connect to a remote device server and check it with a ping; NULL on failure.
  * @param host (const char*)
  * @param port (int)
@@ -280,11 +297,7 @@ void cml_remote_free(CMLRemoteDevice* dev, uint64_t handle) {
     if (!cml_remote_is_connected(dev))
         return;
 
-    if (send_msg(dev->sock_fd, CML_REMOTE_OP_FREE, &handle, sizeof(handle)) != 0)
-        return;
-
-    uint32_t status, psize = 0;
-    recv_resp(dev->sock_fd, &status, NULL, 0, &psize);
+    remote_call(dev, CML_REMOTE_OP_FREE, &handle, sizeof(handle));
 }
 
 /**
@@ -312,15 +325,9 @@ int cml_remote_upload(CMLRemoteDevice* dev, uint64_t handle, const void* data, s
     memcpy(payload + sizeof(handle), &data_len, sizeof(data_len));
     memcpy(payload + hdr_size, data, n);
 
-    int ret = send_msg(dev->sock_fd, CML_REMOTE_OP_UPLOAD, payload, (uint32_t)total);
+    int ret = remote_call(dev, CML_REMOTE_OP_UPLOAD, payload, (uint32_t)total);
     cml_free(payload);
-    if (ret != 0)
-        return -1;
-
-    uint32_t status, psize = 0;
-    if (recv_resp(dev->sock_fd, &status, NULL, 0, &psize) != 0)
-        return -1;
-    return (status == CML_REMOTE_STATUS_OK) ? 0 : -1;
+    return ret;
 }
 
 /**
@@ -414,15 +421,9 @@ int cml_remote_execute(CMLRemoteDevice* dev, const char* kernel_source, uint64_t
     off += 12;
     memcpy(payload + off, block, 12);
 
-    int ret = send_msg(dev->sock_fd, CML_REMOTE_OP_EXECUTE, payload, (uint32_t)total);
+    int ret = remote_call(dev, CML_REMOTE_OP_EXECUTE, payload, (uint32_t)total);
     cml_free(payload);
-    if (ret != 0)
-        return -1;
-
-    uint32_t status, psize = 0;
-    if (recv_resp(dev->sock_fd, &status, NULL, 0, &psize) != 0)
-        return -1;
-    return (status == CML_REMOTE_STATUS_OK) ? 0 : -1;
+    return ret;
 }
 
 #define MAX_ALLOCS 4096

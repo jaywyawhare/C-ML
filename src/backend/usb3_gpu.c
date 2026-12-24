@@ -312,6 +312,28 @@ int cml_usb3_gpu_scsi_cmd(CMLUSB3GPU* dev, const uint8_t* cdb, int cdb_len, void
 }
 
 /**
+ * Transfer one 32-bit BAR register at offset via a vendor SCSI command.
+ * @param dev (CMLUSB3GPU*)
+ * @param offset (uint64_t)
+ * @param value (uint32_t*)
+ * @param is_write (bool)
+ * @return (int)
+ */
+static int usb3_bar_xfer32(CMLUSB3GPU* dev, uint64_t offset, uint32_t* value, bool is_write) {
+    uint8_t cdb[10] = {SCSI_VENDOR_CMD,
+                       is_write ? SCSI_BAR_WRITE : SCSI_BAR_READ,
+                       (uint8_t)((offset >> 24) & 0xFF),
+                       (uint8_t)((offset >> 16) & 0xFF),
+                       (uint8_t)((offset >> 8) & 0xFF),
+                       (uint8_t)(offset & 0xFF),
+                       0,
+                       0,
+                       4,
+                       0};
+    return cml_usb3_gpu_scsi_cmd(dev, cdb, sizeof(cdb), value, sizeof(*value), is_write);
+}
+
+/**
  * Read a 32-bit BAR register at offset via a vendor SCSI command.
  * @param dev (CMLUSB3GPU*)
  * @param offset (uint64_t)
@@ -322,22 +344,8 @@ int cml_usb3_gpu_read32(CMLUSB3GPU* dev, uint64_t offset, uint32_t* value) {
     if (!dev || !dev->connected || !value)
         return -1;
 
-    uint8_t cdb[10];
-    memset(cdb, 0, sizeof(cdb));
-    cdb[0] = SCSI_VENDOR_CMD;
-    cdb[1] = SCSI_BAR_READ;
-    cdb[2] = (uint8_t)((offset >> 24) & 0xFF);
-    cdb[3] = (uint8_t)((offset >> 16) & 0xFF);
-    cdb[4] = (uint8_t)((offset >> 8) & 0xFF);
-    cdb[5] = (uint8_t)(offset & 0xFF);
-    cdb[6] = 0;
-    cdb[7] = 0;
-    cdb[8] = 4;
-    cdb[9] = 0;
-
     uint32_t buf = 0;
-    int ret      = cml_usb3_gpu_scsi_cmd(dev, cdb, 10, &buf, sizeof(buf), false);
-    if (ret != 0)
+    if (usb3_bar_xfer32(dev, offset, &buf, false) != 0)
         return -1;
 
     *value = buf;
@@ -354,22 +362,7 @@ int cml_usb3_gpu_read32(CMLUSB3GPU* dev, uint64_t offset, uint32_t* value) {
 int cml_usb3_gpu_write32(CMLUSB3GPU* dev, uint64_t offset, uint32_t value) {
     if (!dev || !dev->connected)
         return -1;
-
-    uint8_t cdb[10];
-    memset(cdb, 0, sizeof(cdb));
-    cdb[0] = SCSI_VENDOR_CMD;
-    cdb[1] = SCSI_BAR_WRITE;
-    cdb[2] = (uint8_t)((offset >> 24) & 0xFF);
-    cdb[3] = (uint8_t)((offset >> 16) & 0xFF);
-    cdb[4] = (uint8_t)((offset >> 8) & 0xFF);
-    cdb[5] = (uint8_t)(offset & 0xFF);
-    cdb[6] = 0;
-    cdb[7] = 0;
-    cdb[8] = 4;
-    cdb[9] = 0;
-
-    uint32_t buf = value;
-    return cml_usb3_gpu_scsi_cmd(dev, cdb, 10, &buf, sizeof(buf), true);
+    return usb3_bar_xfer32(dev, offset, &value, true);
 }
 
 /**
