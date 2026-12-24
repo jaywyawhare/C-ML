@@ -109,7 +109,7 @@ int cml_ir_retire_executed(CMLGraph_t ir);
 void cml_ir_hand_off_edge_refs(struct IRNode* from, struct IRNode* first, struct IRNode* last);
 
 /**
- * Replace a node's input list, freeing the old inputs, producers and recorded input shapes.
+ * Replace a node's input list, freeing the old inputs and producers.
  * @param node (struct IRNode*)
  * @param inputs (Tensor**)
  * @param input_nodes (struct IRNode**)
@@ -300,6 +300,15 @@ const char* cml_ir_scope_current(void);
 void cml_lanes_of(const Tensor* t, int dim, size_t* outer, size_t* count, size_t* inner);
 
 /**
+ * Compute contiguous row-major strides for an n-d shape, in elements.
+ * @param shape (const int*)
+ * @param ndim (int)
+ * @param st (size_t*)
+ * @return (void)
+ */
+void cml_strides_nd(const int* shape, int ndim, size_t* st);
+
+/**
  * Map an output flat index to the matching input flat index under numpy broadcasting.
  * @param inp (const Tensor*)
  * @param out (const Tensor*)
@@ -337,19 +346,6 @@ void cml_conv2d_params_free(Conv2DParams* p);
 size_t cml_nonzero_nd(const Tensor* inp, void* out, DType odt, size_t out_numel);
 
 /**
- * Map flat output index i of a strided slice to its source offset in in; false if out of bounds.
- * @param in (const Tensor*)
- * @param layout (const Tensor*)
- * @param out (const Tensor*)
- * @param sp (const SliceParams*)
- * @param i (size_t)
- * @param src (size_t*)
- * @return (bool)
- */
-bool cml_slice_src(const Tensor* in, const Tensor* layout, const Tensor* out, const SliceParams* sp,
-                   size_t i, size_t* src);
-
-/**
  * Input coordinate that padding reads for a position along one axis.
  * @param mode (PadMode)
  * @param c (int) - position relative to the start of the input
@@ -365,6 +361,69 @@ static inline int cml_pad_source_index(PadMode mode, int c, int n) {
         c = c < 0 ? -c : 2 * n - 2 - c;
     return c < 0 ? 0 : c >= n ? n - 1 : c;
 }
+
+typedef struct {
+    uint64_t bits;
+    size_t at;
+} CMLSortKey;
+
+/**
+ * Stable ascending sort by bits: insertion for short runs, else a radix pass per differing byte.
+ * @param keys (CMLSortKey*) sorted in place
+ * @param scratch (CMLSortKey*) room for @p n keys
+ * @param n (size_t)
+ * @return (void)
+ */
+void cml_sort_keys(CMLSortKey* keys, CMLSortKey* scratch, size_t n);
+
+typedef enum { CML_INDEX_CHECK, CML_INDEX_SKIP, CML_INDEX_TRUNCATE } CMLIndexRule;
+
+typedef void (*CMLIndexVisit)(void* user, const int* at, size_t into, size_t from, size_t along,
+                              size_t step, size_t n);
+
+/**
+ * Walk an index tensor in parallel, visiting the rows of each lane in row-major order.
+ * @param index (const Tensor*)
+ * @param dim (int) - axis the positions run along
+ * @param into_shape (const int*) - dense shape of the indexed side
+ * @param from_shape (const int*) - dense shape of the row side; coordinates past it are skipped
+ * @param rule (CMLIndexRule) - stop at positions out of range, or pass them as -1
+ * @param ordered (bool) - never split a lane, as visits that write cells need
+ * @param visit (CMLIndexVisit) - pairs cell into + i * step + at[i] * along with from + i
+ * @param user (void*)
+ * @return (bool) false when a checked walk met a position out of range
+ */
+bool cml_index_walk(const Tensor* index, int dim, const int* into_shape, const int* from_shape,
+                    CMLIndexRule rule, bool ordered, CMLIndexVisit visit, void* user);
+
+/**
+ * Read the element at each index position along an axis into a dense buffer shaped like index.
+ * @param src (const void*) - dense elements
+ * @param shape (const int*) - shape of src, of the same rank as index
+ * @param index (const Tensor*)
+ * @param dim (int)
+ * @param esz (size_t)
+ * @param out (void*)
+ * @return (bool) false when a position is out of range
+ */
+bool cml_take_along(const void* src, const int* shape, const Tensor* index, int dim, size_t esz,
+                    void* out);
+
+/**
+ * Give a view output its own contiguous buffer before it is written; NULL if out of memory.
+ * @param out (Tensor*)
+ * @param in_data (const float*)
+ * @return (float*)
+ */
+float* cml_unview_output(Tensor* out, const float* in_data);
+
+/**
+ * Run a scatter, one-dimensional gather, sort or small repeat on dense operands.
+ * @param node (const struct IRNode*)
+ * @param out (Tensor*)
+ * @return (bool) false when the general kernels must handle the node
+ */
+bool cml_exec_indexed(const struct IRNode* node, Tensor* out);
 
 const char* uop_type_to_string(UOpType type);
 int cpu_execute_node(struct IRNode* node);

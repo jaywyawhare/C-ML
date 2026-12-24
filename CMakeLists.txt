@@ -335,6 +335,7 @@ set(OPS_SOURCES
     src/ops/ir/context.c
     src/ops/ir/execution.c
     src/ops/ir/execution_typed.c
+    src/ops/ir/execution_index.c
     src/ops/ir/flamegraph.c
     src/ops/ir/cpu_lazy_materialize.c
     src/ops/ir/export.c

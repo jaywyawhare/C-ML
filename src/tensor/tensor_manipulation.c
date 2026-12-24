@@ -1,4 +1,5 @@
 #include <limits.h>
+#include "ops/ir/internal.h"
 #include "ops/uops_internal.h"
 #include "tensor/numeric_internal.h"
 #include "tensor/tensor.h"
@@ -154,18 +155,21 @@ Tensor** tensor_split(Tensor* tensor, int num_splits, int dim, int* split_sizes)
 }
 
 /**
- * Storage element offset of multi-index `idx` in `t`, honoring strides when present.
- * @param t (const Tensor*)
- * @param idx (const int*)
- * @return (size_t)
+ * Write the flat input position of each indexed cell.
+ * @param user (void*) - int per cell
+ * @param at (const int*) - index of each cell
+ * @param into (size_t) - offset of the run in the target
+ * @param from (size_t) - offset of the run in the source
+ * @param along (size_t) - target stride of the indexed dim
+ * @param step (size_t) - target stride of the run
+ * @param n (size_t)
+ * @return (void)
  */
-static size_t gather_storage_offset(const Tensor* t, const int* idx) {
-    size_t off = t->storage_offset, run = 1;
-    for (int d = t->ndim - 1; d >= 0; d--) {
-        off += (size_t)idx[d] * (t->strides ? t->strides[d] : run);
-        run *= (size_t)t->shape[d];
-    }
-    return off;
+static void flat_visit(void* user, const int* at, size_t into, size_t from, size_t along,
+                       size_t step, size_t n) {
+    int* flat = (int*)user + from;
+    for (size_t i = 0; i < n; i++)
+        flat[i] = (int)(into + i * step + (size_t)at[i] * along);
 }
 
 /**
@@ -176,27 +180,20 @@ static size_t gather_storage_offset(const Tensor* t, const int* idx) {
  * @return (Tensor*)
  */
 static Tensor* gather_lazy(Tensor* input, Tensor* indices, int dim) {
-    int total = (int)input->numel, n = input->shape[dim], picked = indices->shape[dim];
-    size_t inner = 1;
-    for (int d = dim + 1; d < input->ndim; d++)
-        inner *= (size_t)input->shape[d];
-    int* flat = num_ready(indices) && input->numel <= INT_MAX && indices->numel <= INT_MAX
+    int total = (int)input->numel;
+    int* flat = input->numel <= INT_MAX && indices->numel <= INT_MAX
                     ? cml_malloc((indices->numel + 1) * sizeof(int))
                     : NULL;
     if (!flat)
         return NULL;
-    for (size_t i = 0; i < indices->numel; i++) {
-        double at = num_at(indices, i);
-        if (!(at >= 0.0 && at < (double)n)) {
-            LOG_ERROR("tensor_gather: index %g out of range [0, %d)", at, n);
-            cml_free(flat);
-            return NULL;
-        }
-        size_t outer = i / (inner * (size_t)picked);
-        flat[i]      = (int)((outer * (size_t)n + (size_t)at) * inner + i % inner);
-    }
-    Tensor* out = uop_index_select(uop_reshape_to(input, &total, 1), 0, flat, (int)indices->numel);
+    bool ok = cml_index_walk(indices, dim, input->shape, indices->shape, CML_INDEX_CHECK, false,
+                             flat_visit, flat);
+    Tensor* out =
+        ok ? uop_index_select(uop_reshape_to(input, &total, 1), 0, flat, (int)indices->numel)
+           : NULL;
     cml_free(flat);
+    if (!ok)
+        LOG_ERROR("tensor_gather: index out of range [0, %d)", input->shape[dim]);
     return out ? uop_reshape_to(out, indices->shape, indices->ndim) : NULL;
 }
 
@@ -225,7 +222,7 @@ Tensor* tensor_gather(Tensor* input, Tensor* indices, int dim) {
         return uop_gather(input, indices, normalized_dim);
     }
 
-    if (indices->ndim != input->ndim) {
+    if (indices->ndim != input->ndim || input->ndim > CML_MAX_NDIM) {
         LOG_ERROR("tensor_gather: indices must have same number of dimensions as input");
         return NULL;
     }
@@ -236,54 +233,29 @@ Tensor* tensor_gather(Tensor* input, Tensor* indices, int dim) {
             return NULL;
         }
     }
+    if (!num_ready(indices))
+        return NULL;
     if (num_wants_grad(input))
         return gather_lazy(input, indices, normalized_dim);
 
     TensorConfig config = (TensorConfig){
         .dtype = input->dtype, .device = input->device, .has_dtype = true, .has_device = true};
-    Tensor* output = tensor_empty(indices->shape, indices->ndim, &config);
-    if (!output)
-        return NULL;
-
-    char* in_data  = (char*)tensor_data_ptr(input);
-    char* out_data = (char*)tensor_data_ptr(output);
-    void* idx_data = tensor_data_ptr(indices);
-    int* out_idx   = cml_malloc((size_t)input->ndim * sizeof(int));
-    if (!in_data || !out_data || !idx_data || !out_idx) {
-        cml_free(out_idx);
+    bool packed    = input->is_contiguous && !input->storage_offset;
+    Tensor* dense  = packed ? input : tensor_contiguous(input);
+    Tensor* output = dense ? tensor_empty(indices->shape, indices->ndim, &config) : NULL;
+    void* from     = output ? tensor_data_ptr(dense) : NULL;
+    void* into     = output ? tensor_data_ptr(output) : NULL;
+    bool ok        = from && into &&
+              cml_take_along(from, input->shape, indices, normalized_dim,
+                             cml_dtype_size(input->dtype), into);
+    if (from && into && !ok)
+        LOG_ERROR("tensor_gather: index out of range [0, %d)", input->shape[normalized_dim]);
+    if (!packed)
+        tensor_free(dense);
+    if (!ok) {
         tensor_free(output);
         return NULL;
     }
-    size_t esize = cml_dtype_size(input->dtype);
-
-    for (size_t i = 0; i < output->numel; i++) {
-        size_t idx = i;
-        for (int d = output->ndim - 1; d >= 0; d--) {
-            out_idx[d] = (int)(idx % (size_t)output->shape[d]);
-            idx /= (size_t)output->shape[d];
-        }
-
-        size_t ioff = gather_storage_offset(indices, out_idx);
-        double fidx = cml_dtype_is_int(indices->dtype)
-                          ? (double)cml_load_i64(idx_data, ioff, indices->dtype)
-                          : cml_load_f64(idx_data, ioff, indices->dtype);
-        if (!(fidx >= 0.0 && fidx < (double)input->shape[normalized_dim])) {
-            cml_free(out_idx);
-            tensor_free(output);
-            LOG_ERROR("tensor_gather: index %g out of range [0, %d)", fidx,
-                      input->shape[normalized_dim]);
-            return NULL;
-        }
-        int gather_idx = (int)fidx;
-
-        int saved               = out_idx[normalized_dim];
-        out_idx[normalized_dim] = gather_idx;
-        size_t in_offset        = gather_storage_offset(input, out_idx);
-        out_idx[normalized_dim] = saved;
-        memcpy(out_data + i * esize, in_data + in_offset * esize, esize);
-    }
-
-    cml_free(out_idx);
     return output;
 }
 

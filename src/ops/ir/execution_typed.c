@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,9 +15,9 @@
 #include "alloc/cml_allocator.h"
 #include "ops/ir/cpu_lazy_materialize.h"
 #include "ops/ir/index_map.h"
+#include "backend/threadpool.h"
 
 static bool cml_exec_out_dtype_is_role(UOpType t);
-static size_t cml_bcast_index(const Tensor* inp, const Tensor* out, size_t flat_i);
 
 /**
  * Broadcast an index into an operand of `n` elements (0 when the operand is scalar/empty).
@@ -484,7 +485,8 @@ static int64_t ipow_wrap(int64_t x, int64_t y) {
  * @param r (int64_t*)
  * @return (int)
  */
-static int binary_i64(UOpType type, int64_t x, int64_t y, bool uns, int64_t* r) {
+static inline __attribute__((always_inline)) int binary_i64(UOpType type, int64_t x, int64_t y,
+                                                            bool uns, int64_t* r) {
     uint64_t ux = (uint64_t)x, uy = (uint64_t)y;
     bool lt = uns ? ux < uy : x < y;
     bool gt = uns ? ux > uy : x > y;
@@ -610,17 +612,113 @@ static int prefers_i64(UOpType t, DType dt) {
     return binary_i64(t, 4, 2, false, &probe) == 0;
 }
 
+typedef struct {
+    struct IRNode* node;
+    Tensor *a, *b, *out;
+} ElementJob;
+
+#define ELEMENT_BLOCK 256
+
+/**
+ * Load the operand values for output elements [i, i + n) as int64.
+ * @param t (const Tensor*)
+ * @param out (const Tensor*)
+ * @param i (size_t)
+ * @param n (size_t)
+ * @param dst (int64_t*)
+ * @return (void)
+ */
+static void load_block_i64(const Tensor* t, const Tensor* out, size_t i, size_t n, int64_t* dst) {
+    if (t->numel == out->numel) {
+        cml_cast_buffer((const char*)t->data + i * cml_dtype_size(t->dtype), t->dtype, dst,
+                        DTYPE_INT64, n);
+        return;
+    }
+    for (size_t k = 0; k < n; k++)
+        dst[k] = cml_load_i64(t->data, cml_bcast_index(t, out, i + k), t->dtype);
+}
+
+/**
+ * Evaluate elements [start, end) of an integer binary op with int64 semantics.
+ * @param data (void*) - ElementJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void binary_i64_task(void* data, size_t start, size_t end) {
+    const ElementJob* j = data;
+    Tensor *a = j->a, *b = j->b, *out = j->out;
+    bool uns   = a->dtype == DTYPE_UINT64 || b->dtype == DTYPE_UINT64;
+    size_t esz = cml_dtype_size(out->dtype);
+    int64_t x[ELEMENT_BLOCK], y[ELEMENT_BLOCK], r[ELEMENT_BLOCK];
+#define I64_CASE(uop)                                                                              \
+    case uop:                                                                                      \
+        for (size_t k = 0; k < n; k++)                                                             \
+            binary_i64(uop, x[k], y[k], uns, &r[k]);                                               \
+        break;
+    for (size_t i = start, n; i < end; i += n) {
+        n = end - i < ELEMENT_BLOCK ? end - i : ELEMENT_BLOCK;
+        load_block_i64(a, out, i, n, x);
+        load_block_i64(b, out, i, n, y);
+        switch (j->node->type) {
+            I64_CASE(UOP_ADD)
+            I64_CASE(UOP_SUB)
+            I64_CASE(UOP_MUL)
+            I64_CASE(UOP_MAX)
+            I64_CASE(UOP_MINIMUM)
+            I64_CASE(UOP_CMPLT)
+            I64_CASE(UOP_CMPGT)
+            I64_CASE(UOP_CMPLE)
+            I64_CASE(UOP_CMPGE)
+            I64_CASE(UOP_CMPEQ)
+            I64_CASE(UOP_CMPNE)
+            I64_CASE(UOP_LOGICAL_AND)
+            I64_CASE(UOP_LOGICAL_OR)
+            I64_CASE(UOP_BITWISE_AND)
+            I64_CASE(UOP_BITWISE_OR)
+            I64_CASE(UOP_BITWISE_XOR)
+            I64_CASE(UOP_LSHIFT)
+            I64_CASE(UOP_RSHIFT)
+            I64_CASE(UOP_IDIV)
+            I64_CASE(UOP_MOD)
+        default:
+            for (size_t k = 0; k < n; k++)
+                binary_i64(j->node->type, x[k], y[k], uns, &r[k]);
+        }
+        cml_cast_buffer(r, DTYPE_INT64, (char*)out->data + i * esz, out->dtype, n);
+    }
+#undef I64_CASE
+}
+
+/**
+ * Evaluate elements [start, end) of a unary or binary op in double.
+ * @param data (void*) - ElementJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void element_f64_task(void* data, size_t start, size_t end) {
+    const ElementJob* j = data;
+    Tensor *a = j->a, *b = j->b, *out = j->out;
+    for (size_t i = start; i < end; i++) {
+        double x = cml_load_f64(a->data, cml_bcast_index(a, out, i), a->dtype), r = 0.0;
+        if (b)
+            binary_f64(j->node->type, x,
+                       cml_load_f64(b->data, cml_bcast_index(b, out, i), b->dtype), &r);
+        else
+            unary_f64(j->node->type, x, &r, j->node);
+        cml_store_f64(out->data, i, out->dtype, r);
+    }
+}
+
 static int exec_unary(struct IRNode* node, Tensor* out) {
     Tensor* a = in_at(node, 0);
     if (!a || !a->data || !out->data)
         return -1;
 
-    if (node->type == UOP_CAST && cml_dtype_is_int(a->dtype) && cml_dtype_is_int(out->dtype)) {
-        for (size_t i = 0; i < out->numel; i++)
-            cml_store_i64(out->data, i, out->dtype,
-                          cml_load_i64(a->data, cml_bcast_index(a, out, i), a->dtype));
+    if (node->type == UOP_CAST && a->numel == out->numel &&
+        cml_cast_buffer(a->data, a->dtype, out->data, out->dtype, out->numel) == 0)
         return 0;
-    }
 
     if (node->type == UOP_BITWISE_NOT) {
         if (!cml_dtype_is_int(a->dtype))
@@ -634,13 +732,8 @@ static int exec_unary(struct IRNode* node, Tensor* out) {
     double probe;
     if (unary_f64(node->type, 0.5, &probe, node) != 0)
         return -1;
-
-    for (size_t i = 0; i < out->numel; i++) {
-        double x = cml_load_f64(a->data, cml_bcast_index(a, out, i), a->dtype), r;
-        if (unary_f64(node->type, x, &r, node) != 0)
-            return -1;
-        cml_store_f64(out->data, i, out->dtype, r);
-    }
+    ElementJob job = {node, a, NULL, out};
+    cpu_parallel(element_f64_task, &job, out->numel, out->numel);
     return 0;
 }
 
@@ -650,16 +743,10 @@ static int exec_binary(struct IRNode* node, Tensor* out) {
     if (!a || !b || !a->data || !b->data || !out->data)
         return -1;
 
+    ElementJob job = {node, a, b, out};
     if (prefers_i64(node->type, a->dtype) && prefers_i64(node->type, b->dtype) &&
         (cml_dtype_is_int(out->dtype) || out->dtype == DTYPE_BOOL)) {
-        bool uns = a->dtype == DTYPE_UINT64 || b->dtype == DTYPE_UINT64;
-        for (size_t i = 0; i < out->numel; i++) {
-            int64_t x = cml_load_i64(a->data, cml_bcast_index(a, out, i), a->dtype);
-            int64_t y = cml_load_i64(b->data, cml_bcast_index(b, out, i), b->dtype);
-            int64_t r;
-            binary_i64(node->type, x, y, uns, &r);
-            cml_store_i64(out->data, i, out->dtype, r);
-        }
+        cpu_parallel(binary_i64_task, &job, out->numel, out->numel);
         return 0;
     }
     if (is_bitwise_op(node->type))
@@ -668,14 +755,7 @@ static int exec_binary(struct IRNode* node, Tensor* out) {
     double probe;
     if (binary_f64(node->type, 1.0, 2.0, &probe) != 0)
         return -1;
-    for (size_t i = 0; i < out->numel; i++) {
-        double x = cml_load_f64(a->data, cml_bcast_index(a, out, i), a->dtype);
-        double y = cml_load_f64(b->data, cml_bcast_index(b, out, i), b->dtype);
-        double r;
-        if (binary_f64(node->type, x, y, &r) != 0)
-            return -1;
-        cml_store_f64(out->data, i, out->dtype, r);
-    }
+    cpu_parallel(element_f64_task, &job, out->numel, out->numel);
     return 0;
 }
 
@@ -694,14 +774,7 @@ static double num_at(struct IRNode* node, int i, size_t j) {
     return (t && t->data) ? cml_load_f64(t->data, j, t->dtype) : 0.0;
 }
 
-/**
- * Compute contiguous row-major strides for an n-d shape.
- * @param shape (const int*)
- * @param ndim (int)
- * @param st (size_t*)
- * @return (void)
- */
-static void strides_nd(const int* shape, int ndim, size_t* st) {
+void cml_strides_nd(const int* shape, int ndim, size_t* st) {
     size_t acc = 1;
     for (int d = ndim - 1; d >= 0; d--) {
         st[d] = acc;
@@ -709,41 +782,324 @@ static void strides_nd(const int* shape, int ndim, size_t* st) {
     }
 }
 
+typedef struct {
+    size_t n;
+    ptrdiff_t dst, src;
+} CopyAxis;
+
+#define COPY_BLOCK 8
+
+typedef struct {
+    char* dst;
+    const char* src;
+    size_t esz;
+    CopyAxis axis[2 * CML_MAX_NDIM];
+    int ndim;
+    size_t rows;
+} CopyJob;
+
 /**
- * Dtype-generic N-D pad kernel copying the input into the (zero-filled) padded output.
- * @param ad (const void*)
- * @param a (const Tensor*)
- * @param out (const Tensor*)
- * @param od (void*)
- * @param p (const PadParams*)
+ * Copy n elements of a fixed size between byte strides; callers pass esz as a constant.
+ * @param d (char*)
+ * @param ds (ptrdiff_t)
+ * @param s (const char*)
+ * @param ss (ptrdiff_t)
+ * @param n (size_t)
  * @param esz (size_t)
  * @return (void)
  */
-static void pad_nd_typed(const void* ad, const Tensor* a, const Tensor* out, void* od,
-                         const PadParams* p, size_t esz) {
-    int nd = a->ndim;
-    size_t in_str[CML_MAX_NDIM], out_str[CML_MAX_NDIM];
-    strides_nd(a->shape, nd, in_str);
-    strides_nd(out->shape, out->ndim, out_str);
+static inline void copy_run_sized(char* restrict d, ptrdiff_t ds, const char* restrict s,
+                                  ptrdiff_t ss, size_t n, size_t esz) {
+    ptrdiff_t e = (ptrdiff_t)esz, m = (ptrdiff_t)n;
+    if (ds == e && ss == 0)
+        for (ptrdiff_t i = 0; i < m; i++)
+            memcpy(d + i * e, s, esz);
+    else if (ds == e && ss == -e)
+        for (ptrdiff_t i = 0; i < m; i++)
+            memcpy(d + i * e, s - i * e, esz);
+    else
+        for (ptrdiff_t i = 0; i < m; i++)
+            memcpy(d + i * ds, s + i * ss, esz);
+}
 
-    for (size_t i = 0; i < out->numel; i++) {
-        size_t rem = i, src = 0;
-        int ok = 1;
-        for (int d = 0; d < nd; d++) {
-            int coord = (int)(rem / out_str[d]);
-            rem %= out_str[d];
-            int sc = coord - p->pad_widths[2 * d];
-            sc     = cml_pad_source_index(p->mode, sc, a->shape[d]);
-            if (sc < 0) {
-                ok = 0;
-                break;
-            }
-            src += (size_t)sc * in_str[d];
+#define COPY_BY_SIZE(ESZ, CALL)                                                                    \
+    switch (ESZ) {                                                                                 \
+    case 1:                                                                                        \
+        CALL(1);                                                                                   \
+        break;                                                                                     \
+    case 2:                                                                                        \
+        CALL(2);                                                                                   \
+        break;                                                                                     \
+    case 4:                                                                                        \
+        CALL(4);                                                                                   \
+        break;                                                                                     \
+    case 8:                                                                                        \
+        CALL(8);                                                                                   \
+        break;                                                                                     \
+    default:                                                                                       \
+        CALL(16);                                                                                  \
+        break;                                                                                     \
+    }
+
+/**
+ * Copy n elements between byte strides; a zero source stride fills.
+ * @param d (char*)
+ * @param ds (ptrdiff_t)
+ * @param s (const char*)
+ * @param ss (ptrdiff_t)
+ * @param n (size_t)
+ * @param esz (size_t)
+ * @return (void)
+ */
+static void copy_run(char* d, ptrdiff_t ds, const char* s, ptrdiff_t ss, size_t n, size_t esz) {
+    if (n > 1 && ds == (ptrdiff_t)esz && ss == ds) {
+        memcpy(d, s, n * esz);
+        return;
+    }
+#define RUN(E) copy_run_sized(d, ds, s, ss, n, E)
+    COPY_BY_SIZE(esz, RUN)
+#undef RUN
+}
+
+/**
+ * Transpose-copy a strip: the source is contiguous along k, the destination along l.
+ * @param d (char*)
+ * @param s (const char*)
+ * @param k (const CopyAxis*)
+ * @param l (const CopyAxis*)
+ * @param nk (size_t)
+ * @param esz (size_t)
+ * @return (void)
+ */
+static inline void copy_strip_sized(char* restrict d, const char* restrict s, const CopyAxis* k,
+                                    const CopyAxis* l, size_t nk, size_t esz) {
+    ptrdiff_t dk = k->dst, sl = l->src;
+    for (size_t l0 = 0; l0 < l->n; l0 += COPY_BLOCK) {
+        size_t l1 = l0 + COPY_BLOCK < l->n ? l0 + COPY_BLOCK : l->n;
+        for (size_t i = 0; i < nk; i++)
+            for (size_t j = l0; j < l1; j++)
+                memcpy(d + (ptrdiff_t)i * dk + j * esz, s + (ptrdiff_t)j * sl + i * esz, esz);
+    }
+}
+
+/**
+ * Copy units [start, end): strips of COPY_BLOCK rows when transposing, else elements.
+ * @param data (void*) - CopyJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void copy_axes_task(void* data, size_t start, size_t end) {
+    const CopyJob* j   = data;
+    const CopyAxis* in = &j->axis[j->ndim - 1];
+    size_t row = j->rows ? 1 : in->n, r = start / row, col = start % row;
+    size_t at[2 * CML_MAX_NDIM];
+    char* d       = j->dst;
+    const char* s = j->src;
+    for (int a = j->ndim - 2; a >= 0; a--) {
+        at[a] = r % j->axis[a].n;
+        r /= j->axis[a].n;
+        d += (ptrdiff_t)at[a] * j->axis[a].dst;
+        s += (ptrdiff_t)at[a] * j->axis[a].src;
+    }
+    for (size_t len; start < end; start += len, col = 0) {
+        len = row - col < end - start ? row - col : end - start;
+        if (j->rows) {
+            size_t done = at[j->ndim - 2] * COPY_BLOCK;
+            size_t nk   = j->rows - done < COPY_BLOCK ? j->rows - done : COPY_BLOCK;
+            CopyAxis k  = {nk, j->axis[j->ndim - 2].dst / COPY_BLOCK, 0};
+#define STRIP(E) copy_strip_sized(d, s, &k, in, nk, E)
+            COPY_BY_SIZE(j->esz, STRIP)
+#undef STRIP
+        } else {
+            copy_run(d + (ptrdiff_t)col * in->dst, in->dst, s + (ptrdiff_t)col * in->src, in->src,
+                     len, j->esz);
         }
-        if (ok)
-            ELEM_COPY(od, i, ad, src, esz);
-        else
-            cml_store_f64(od, i, out->dtype, (double)p->value);
+        for (int a = j->ndim - 2; a >= 0; a--) {
+            d += j->axis[a].dst;
+            s += j->axis[a].src;
+            if (++at[a] < j->axis[a].n)
+                break;
+            d -= (ptrdiff_t)at[a] * j->axis[a].dst;
+            s -= (ptrdiff_t)at[a] * j->axis[a].src;
+            at[a] = 0;
+        }
+    }
+}
+
+/**
+ * Strided copy over a box of axes, outermost first, with strides counted in elements.
+ * @param dst (void*)
+ * @param dst_at (size_t)
+ * @param src (const void*)
+ * @param src_at (size_t)
+ * @param axis (const CopyAxis*)
+ * @param ndim (int)
+ * @param esz (size_t)
+ * @return (void)
+ */
+static void copy_axes(void* dst, size_t dst_at, const void* src, size_t src_at,
+                      const CopyAxis* axis, int ndim, size_t esz) {
+    CopyJob job = {
+        .dst = (char*)dst + dst_at * esz, .src = (const char*)src + src_at * esz, .esz = esz};
+    ptrdiff_t e  = (ptrdiff_t)esz;
+    size_t total = 1;
+    int nd       = 0;
+    for (int a = 0; a < ndim; a++) {
+        CopyAxis x = {axis[a].n, axis[a].dst * e, axis[a].src * e};
+        total *= x.n;
+        if (x.n == 1)
+            continue;
+        ptrdiff_t n = (ptrdiff_t)x.n;
+        if (nd > 0 && job.axis[nd - 1].dst == n * x.dst && job.axis[nd - 1].src == n * x.src) {
+            x.n *= job.axis[nd - 1].n;
+            nd--;
+        }
+        job.axis[nd++] = x;
+    }
+    if (total == 0)
+        return;
+    if (nd == 0)
+        job.axis[nd++] = (CopyAxis){1, e, e};
+    size_t units = total;
+    CopyAxis in  = job.axis[nd - 1];
+    for (int a = nd - 2; a >= 0 && in.dst == e && in.src != e && (in.src != 0 || in.n < COPY_BLOCK);
+         a--) {
+        CopyAxis k = job.axis[a];
+        if (k.src != e)
+            continue;
+        memmove(&job.axis[a], &job.axis[a + 1], (size_t)(nd - 2 - a) * sizeof(CopyAxis));
+        job.rows         = k.n;
+        size_t strips    = (k.n + COPY_BLOCK - 1) / COPY_BLOCK;
+        job.axis[nd - 2] = (CopyAxis){strips, k.dst * COPY_BLOCK, e * COPY_BLOCK};
+        units            = total / (k.n * in.n) * strips;
+        break;
+    }
+    job.ndim = nd;
+    cpu_parallel(copy_axes_task, &job, units, total);
+}
+
+/**
+ * Describe a tensor-shaped output: extents and dense destination strides, zero source strides.
+ * @param out (const Tensor*)
+ * @param axis (CopyAxis*)
+ * @return (void)
+ */
+static void output_axes(const Tensor* out, CopyAxis* axis) {
+    ptrdiff_t step = 1;
+    for (int d = out->ndim - 1; d >= 0; d--) {
+        axis[d] = (CopyAxis){(size_t)out->shape[d], step, 0};
+        step *= out->shape[d];
+    }
+}
+
+typedef struct {
+    const char* in;
+    char* out;
+    size_t esz;
+    const int *in_shape, *out_shape, *pad_widths;
+    size_t in_str[CML_MAX_NDIM];
+    int nd;
+    PadMode mode;
+    double value[2];
+} PadJob;
+
+/**
+ * Fill output rows [start, end) of an n-d pad.
+ * @param data (void*) - PadJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void pad_task(void* data, size_t start, size_t end) {
+    const PadJob* j = data;
+    int last = j->nd - 1, n = j->in_shape[last], w = j->out_shape[last];
+    int before    = j->pad_widths[2 * last];
+    int lo        = before < 0 ? 0 : before > w ? w : before;
+    int hi        = before + n < w ? before + n : w;
+    hi            = hi < lo ? lo : hi;
+    ptrdiff_t esz = (ptrdiff_t)j->esz;
+    for (size_t r = start; r < end; r++) {
+        char* out  = j->out + r * (size_t)w * j->esz;
+        size_t rem = r, src = 0;
+        bool ok = true;
+        for (int d = last - 1; d >= 0 && ok; d--) {
+            int c = (int)(rem % (size_t)j->out_shape[d]) - j->pad_widths[2 * d];
+            rem /= (size_t)j->out_shape[d];
+            c  = cml_pad_source_index(j->mode, c, j->in_shape[d]);
+            ok = c >= 0;
+            src += ok ? (size_t)c * j->in_str[d] : 0;
+        }
+        const char* in = j->in + src * j->esz;
+        for (int i = 0, run; i < w; i += run) {
+            bool inside = ok && i == lo && hi > lo;
+            int c       = ok ? cml_pad_source_index(j->mode, i - before, n) : -1;
+            run         = inside ? hi - lo : c >= 0 ? 1 : ok && i < lo && hi > lo ? lo - i : w - i;
+            if (c >= 0)
+                copy_run(out + i * esz, esz, in + c * esz, esz, (size_t)run, j->esz);
+            else
+                copy_run(out + i * esz, esz, (const char*)j->value, 0, (size_t)run, j->esz);
+        }
+    }
+}
+
+typedef struct {
+    const char* in;
+    char* out;
+    const Tensor* idx;
+    size_t esz, outer, count, inner;
+    atomic_bool failed;
+} GatherJob;
+
+/**
+ * Copy picks [start, end) of a gather, flagging the job when an index is out of bounds.
+ * @param data (void*) - GatherJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void gather_task(void* data, size_t start, size_t end) {
+    GatherJob* j  = data;
+    ptrdiff_t esz = (ptrdiff_t)j->esz;
+    size_t row    = j->inner * j->esz;
+    for (size_t i = start; i < end; i++) {
+        int64_t iv = cml_load_i64(j->idx->data, i, j->idx->dtype);
+        if (iv < 0 || (size_t)iv >= j->count) {
+            LOG_ERROR("GATHER: index %lld out of bounds [0, %zu)", (long long)iv, j->count);
+            atomic_store(&j->failed, true);
+            return;
+        }
+        size_t from = (j->outer == 1 ? 0 : i * j->count) + (size_t)iv;
+        copy_run(j->out + i * row, esz, j->in + from * row, esz, j->inner, j->esz);
+    }
+}
+
+typedef struct {
+    const char* in;
+    char* out;
+    size_t esz, rows, cols;
+    int64_t diagonal;
+    bool upper;
+} TriJob;
+
+/**
+ * Copy the kept side of matrix rows [start, end) and zero the rest.
+ * @param data (void*) - TriJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void tri_task(void* data, size_t start, size_t end) {
+    const TriJob* j = data;
+    size_t width    = j->cols * j->esz;
+    int64_t cols    = (int64_t)j->cols;
+    for (size_t r = start; r < end; r++) {
+        int64_t cut = (int64_t)(r % j->rows) + j->diagonal + (j->upper ? 0 : 1);
+        cut         = cut < 0 ? 0 : cut > cols ? cols : cut;
+        size_t at = (size_t)cut * j->esz, keep = j->upper ? at : 0, zero = j->upper ? 0 : at;
+        char* out = j->out + r * width;
+        memcpy(out + keep, j->in + r * width + keep, j->upper ? width - at : at);
+        memset(out + zero, 0, j->upper ? at : width - at);
     }
 }
 
@@ -772,8 +1128,8 @@ static int scatter_nd_typed(struct IRNode* node, const void* ad, const Tensor* i
         memcpy(od, ad, out->numel * esz);
 
     size_t out_str[CML_MAX_NDIM], src_str[CML_MAX_NDIM];
-    strides_nd(out->shape, nd, out_str);
-    strides_nd(src_t->shape, nd, src_str);
+    cml_strides_nd(out->shape, nd, out_str);
+    cml_strides_nd(src_t->shape, nd, src_str);
     bool same = src_t->dtype == out->dtype;
 
     for (size_t j = 0; j < idx_t->numel; j++) {
@@ -819,7 +1175,7 @@ static int diagonal_nd_typed(const void* ad, const Tensor* a, const Tensor* out,
         return -1;
 
     size_t in_str[CML_MAX_NDIM];
-    strides_nd(a->shape, nd, in_str);
+    cml_strides_nd(a->shape, nd, in_str);
 
     int map[CML_MAX_NDIM], oi = 0;
     for (int d = 0; d < nd; d++)
@@ -860,6 +1216,7 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         return -1;
     const void* ad = a ? a->data : NULL;
     size_t an      = a ? a->numel : 0;
+    CopyAxis axis[2 * CML_MAX_NDIM];
 
     switch (node->type) {
     case UOP_FILL: {
@@ -903,7 +1260,7 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         if (od == ad)
             return 0;
         if (an == out->numel) {
-            memcpy(od, ad, out->numel * esz);
+            threadpool_memcpy(od, ad, out->numel * esz);
             return 0;
         }
         for (size_t i = 0; i < out->numel; i++)
@@ -913,8 +1270,8 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
     case UOP_MESHGRID: {
         if (!ad || an == 0)
             return -1;
-        for (size_t r = 0; r < out->numel / an; r++)
-            memcpy((uint8_t*)od + r * an * esz, ad, an * esz);
+        copy_axes(od, 0, ad, 0, (CopyAxis[]){{out->numel / an, (ptrdiff_t)an, 0}, {an, 1, 1}}, 2,
+                  esz);
         return 0;
     }
 
@@ -923,44 +1280,30 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             return -1;
         if (an == out->numel) {
             if (od != ad)
-                memcpy(od, ad, out->numel * esz);
+                threadpool_memcpy(od, ad, out->numel * esz);
             return 0;
         }
-        if (od == ad) {
-            void* nb = cml_buffer_cache_alloc(out->numel * esz);
-            if (!nb)
-                return -1;
-            out->data              = nb;
-            out->owns_data         = true;
-            out->from_buffer_cache = true;
-            od                     = nb;
+        output_axes(out, axis);
+        ptrdiff_t step = 1;
+        for (int d = out->ndim - 1, id = a->ndim - 1; d >= 0 && id >= 0; d--, id--) {
+            axis[d].src = a->shape[id] > 1 ? step : 0;
+            step *= a->shape[id];
         }
-        for (size_t i = 0; i < out->numel; i++)
-            ELEM_COPY(od, i, ad, cml_bcast_index(a, out, i), esz);
+        copy_axes(od, 0, ad, 0, axis, out->ndim, esz);
         return 0;
     }
 
     case UOP_PERMUTE: {
         PermuteParams* p = (PermuteParams*)node->params;
         int nd           = a ? a->ndim : 0;
-        if (!ad || !p || !p->perm || nd <= 0 || nd > 16)
+        if (!ad || !p || !p->perm || nd <= 0 || nd > CML_MAX_NDIM)
             return -1;
-        size_t in_str[16], pstr[16];
-        strides_nd(a->shape, nd, in_str);
-        for (int i = 0; i < nd; i++)
-            pstr[i] = in_str[p->perm[i]];
-        int coord[16] = {0};
-        size_t lin    = 0;
-        for (size_t o = 0; o < out->numel; o++) {
-            ELEM_COPY(od, o, ad, lin, esz);
-            for (int i = nd - 1; i >= 0; i--) {
-                lin += pstr[i];
-                if (++coord[i] < out->shape[i])
-                    break;
-                coord[i] = 0;
-                lin -= pstr[i] * (size_t)out->shape[i];
-            }
-        }
+        size_t in_str[CML_MAX_NDIM];
+        cml_strides_nd(a->shape, nd, in_str);
+        output_axes(out, axis);
+        for (int d = 0; d < nd; d++)
+            axis[d].src = (ptrdiff_t)in_str[p->perm[d]];
+        copy_axes(od, 0, ad, 0, axis, nd, esz);
         return 0;
     }
 
@@ -973,37 +1316,41 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             memcpy(od, ad, n * esz);
             return 0;
         }
-        memset(od, 0, out->numel * esz);
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t src;
-            if (cml_slice_src(a, a, out, p, i, &src))
-                ELEM_COPY(od, i, ad, src, esz);
+        size_t in_str[CML_MAX_NDIM], covered = 1, dst_at = 0, src_at = a->storage_offset;
+        cml_strides_nd(a->shape, a->ndim, in_str);
+        output_axes(out, axis);
+        for (int d = 0; d < a->ndim; d++) {
+            ptrdiff_t str = (ptrdiff_t)(a->strides ? a->strides[d] : in_str[d]);
+            int64_t step = p->step ? p->step[d] : 1, n = a->shape[d], c = p->start[d];
+            size_t skip = 0, keep = 0;
+            for (; skip < axis[d].n && (c < 0 || c >= n); skip++)
+                c += step;
+            src_at += (size_t)(c * str);
+            for (; skip + keep < axis[d].n && c >= 0 && c < n; keep++)
+                c += step;
+            dst_at += skip * (size_t)axis[d].dst;
+            axis[d] = (CopyAxis){keep, axis[d].dst, step * str};
+            covered *= keep;
         }
+        if (covered != out->numel)
+            memset(od, 0, out->numel * esz);
+        copy_axes(od, dst_at, ad, src_at, axis, a->ndim, esz);
         return 0;
     }
 
     case UOP_SHRINK: {
         ShrinkParams* p = (ShrinkParams*)node->params;
         int nd          = a ? a->ndim : 0;
-        if (!ad || !p || nd <= 0 || nd > 16)
+        if (!ad || !p || nd <= 0 || nd > CML_MAX_NDIM)
             return -1;
-        size_t in_str[16];
-        strides_nd(a->shape, nd, in_str);
-        size_t src    = 0;
-        int coord[16] = {0};
-        for (int d = 0; d < nd; d++)
+        size_t in_str[CML_MAX_NDIM], src = 0;
+        cml_strides_nd(a->shape, nd, in_str);
+        output_axes(out, axis);
+        for (int d = 0; d < nd; d++) {
             src += (size_t)p->starts[d] * in_str[d];
-        for (size_t i = 0; i < out->numel; i++) {
-            if (src < an)
-                ELEM_COPY(od, i, ad, src, esz);
-            for (int d = nd - 1; d >= 0; d--) {
-                src += in_str[d];
-                if (++coord[d] < out->shape[d])
-                    break;
-                coord[d] = 0;
-                src -= in_str[d] * (size_t)out->shape[d];
-            }
+            axis[d].src = (ptrdiff_t)in_str[d];
         }
+        copy_axes(od, 0, ad, src, axis, nd, esz);
         return 0;
     }
 
@@ -1028,16 +1375,16 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             if (placed + cnt > out_count)
                 return -1;
             size_t run = cnt * inner;
-            for (size_t o = 0; o < outer; o++) {
-                size_t dst = (o * out_count + placed) * inner, from = o * run;
-                if (s->dtype == out->dtype)
-                    memcpy((uint8_t*)od + dst * esz, (const uint8_t*)s->data + from * esz,
-                           run * esz);
-                else
+            if (s->dtype == out->dtype)
+                copy_axes(od, placed * inner, s->data, 0,
+                          (CopyAxis[]){{outer, (ptrdiff_t)(out_count * inner), (ptrdiff_t)run},
+                                       {run, 1, 1}},
+                          2, esz);
+            else
+                for (size_t o = 0; o < outer; o++)
                     for (size_t k = 0; k < run; k++)
-                        cml_store_f64(od, dst + k, out->dtype,
-                                      cml_load_f64(s->data, from + k, s->dtype));
-            }
+                        cml_store_f64(od, (o * out_count + placed) * inner + k, out->dtype,
+                                      cml_load_f64(s->data, o * run + k, s->dtype));
             placed += cnt;
         }
         return (placed == out_count) ? 0 : -1;
@@ -1068,18 +1415,9 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         size_t picks = outer == 1 ? idx->numel : outer;
         if ((outer != 1 && idx->numel != outer) || picks * inner != out->numel)
             return -1;
-        for (size_t j = 0; j < picks; j++) {
-            int64_t iv = cml_load_i64(idx->data, j, idx->dtype);
-            if (iv < 0 || (size_t)iv >= dim_size) {
-                LOG_ERROR("typed GATHER: index %lld out of bounds [0, %zu)", (long long)iv,
-                          dim_size);
-                return -1;
-            }
-            size_t row = outer == 1 ? 0 : j;
-            for (size_t k = 0; k < inner; k++)
-                ELEM_COPY(od, j * inner + k, ad, (row * dim_size + (size_t)iv) * inner + k, esz);
-        }
-        return 0;
+        GatherJob job = {ad, od, idx, esz, outer, dim_size, inner, false};
+        cpu_parallel(gather_task, &job, picks, out->numel);
+        return atomic_load(&job.failed) ? -1 : 0;
     }
 
     case UOP_ROLL: {
@@ -1093,12 +1431,12 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         cml_lanes_of(a, dim, &outer, &cnt, &inner);
         if (cnt == 0)
             return 0;
-        int s = (int)(((p->shift % (int)cnt) + (int)cnt) % (int)cnt);
-        for (size_t o = 0; o < outer; o++)
-            for (size_t j = 0; j < cnt; j++)
-                for (size_t m = 0; m < inner; m++)
-                    ELEM_COPY(od, (o * cnt + (j + (size_t)s) % cnt) * inner + m, ad,
-                              (o * cnt + j) * inner + m, esz);
+        size_t s = (size_t)(((p->shift % (int)cnt) + (int)cnt) % (int)cnt);
+        axis[0]  = (CopyAxis){outer, (ptrdiff_t)(cnt * inner), (ptrdiff_t)(cnt * inner)};
+        axis[1]  = (CopyAxis){(cnt - s) * inner, 1, 1};
+        copy_axes(od, s * inner, ad, 0, axis, 2, esz);
+        axis[1].n = s * inner;
+        copy_axes(od, 0, ad, (cnt - s) * inner, axis, 2, esz);
         return 0;
     }
 
@@ -1111,28 +1449,26 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
             return -1;
         size_t outer, cnt, inner;
         cml_lanes_of(a, dim, &outer, &cnt, &inner);
-        for (size_t o = 0; o < outer; o++)
-            for (size_t j = 0; j < cnt; j++)
-                for (size_t m = 0; m < inner; m++)
-                    ELEM_COPY(od, (o * cnt + (cnt - 1 - j)) * inner + m, ad,
-                              (o * cnt + j) * inner + m, esz);
+        ptrdiff_t lane = (ptrdiff_t)inner;
+        axis[0]        = (CopyAxis){outer, (ptrdiff_t)cnt * lane, (ptrdiff_t)cnt * lane};
+        axis[1]        = (CopyAxis){cnt, lane, -lane};
+        axis[2]        = (CopyAxis){inner, 1, 1};
+        copy_axes(od, 0, ad, (cnt - 1) * inner, axis, 3, esz);
         return 0;
     }
 
     case UOP_TILE: {
-        TileParams* p = (TileParams*)node->params;
-        if (!ad || !p)
+        if (!ad || !node->params || an == 0)
             return -1;
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t src = 0, rem = i, str = 1;
-            for (int d = out->ndim - 1; d >= 0; d--) {
-                int coord = (int)(rem % (size_t)out->shape[d]);
-                rem /= (size_t)out->shape[d];
-                src += (size_t)(coord % a->shape[d]) * str;
-                str *= (size_t)a->shape[d];
-            }
-            ELEM_COPY(od, i, ad, src, esz);
+        ptrdiff_t src = 1, dst = 1;
+        for (int d = out->ndim - 1; d >= 0; d--) {
+            int n           = a->shape[d];
+            axis[2 * d + 1] = (CopyAxis){(size_t)n, dst, src};
+            axis[2 * d]     = (CopyAxis){(size_t)(out->shape[d] / n), dst * n, 0};
+            dst *= out->shape[d];
+            src *= n;
         }
+        copy_axes(od, 0, ad, 0, axis, 2 * out->ndim, esz);
         return 0;
     }
 
@@ -1146,12 +1482,10 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         size_t outer, cnt, inner;
         cml_lanes_of(a, dim, &outer, &cnt, &inner);
         size_t reps = (size_t)p->repeats;
-        for (size_t o = 0; o < outer; o++)
-            for (size_t j = 0; j < cnt; j++)
-                for (size_t r = 0; r < reps; r++)
-                    for (size_t m = 0; m < inner; m++)
-                        ELEM_COPY(od, ((o * cnt + j) * reps + r) * inner + m, ad,
-                                  (o * cnt + j) * inner + m, esz);
+        axis[0]     = (CopyAxis){outer * cnt, (ptrdiff_t)(reps * inner), (ptrdiff_t)inner};
+        axis[1]     = (CopyAxis){reps, (ptrdiff_t)inner, 0};
+        axis[2]     = (CopyAxis){inner, 1, 1};
+        copy_axes(od, 0, ad, 0, axis, 3, esz);
         return 0;
     }
 
@@ -1197,21 +1531,11 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         int diag     = p ? p->diagonal : 0;
         if (!ad || a->ndim < 2)
             return -1;
-        int rows = a->shape[a->ndim - 2], cols = a->shape[a->ndim - 1];
-        size_t plane = (size_t)rows * (size_t)cols;
-        bool upper   = (node->type == UOP_TRIU);
-        if (plane == 0)
+        size_t rows = (size_t)a->shape[a->ndim - 2], cols = (size_t)a->shape[a->ndim - 1];
+        if (rows * cols == 0)
             return 0;
-        for (size_t b = 0; b < an / plane; b++)
-            for (int r = 0; r < rows; r++)
-                for (int c = 0; c < cols; c++) {
-                    size_t i  = b * plane + (size_t)r * cols + c;
-                    bool keep = upper ? (c >= r + diag) : (c <= r + diag);
-                    if (keep)
-                        ELEM_COPY(od, i, ad, i, esz);
-                    else
-                        cml_store_f64(od, i, out->dtype, 0.0);
-                }
+        TriJob job = {ad, od, esz, rows, cols, diag, node->type == UOP_TRIU};
+        cpu_parallel(tri_task, &job, an / cols, an);
         return 0;
     }
 
@@ -1284,7 +1608,17 @@ static int layout_kernel(struct IRNode* node, Tensor* out, void* od) {
         if ((!ad && a->numel > 0) || !p || a->ndim <= 0 || a->ndim > CML_MAX_NDIM ||
             out->ndim != a->ndim)
             return -1;
-        pad_nd_typed(ad, a, out, od, p, esz);
+        PadJob job = {.in         = ad,
+                      .out        = od,
+                      .esz        = esz,
+                      .in_shape   = a->shape,
+                      .out_shape  = out->shape,
+                      .pad_widths = p->pad_widths,
+                      .nd         = a->ndim,
+                      .mode       = p->mode};
+        cml_strides_nd(a->shape, a->ndim, job.in_str);
+        cml_store_f64(job.value, 0, out->dtype, (double)p->value);
+        cpu_parallel(pad_task, &job, out->numel / (size_t)out->shape[a->ndim - 1], out->numel);
         return 0;
     }
 
@@ -1504,13 +1838,9 @@ static int exec_cumulative(struct IRNode* node, Tensor* out) {
     return 0;
 }
 
-typedef struct {
-    uint64_t bits;
-    size_t at;
-} SortKey;
-
 #define SORT_RADIX_MIN 64
 #define SORT_WORK 16
+#define SELECT_MAX_K 32
 
 /**
  * Map an element to bits whose unsigned order is its sort order, with every NaN equal and on top.
@@ -1533,18 +1863,11 @@ static inline uint64_t sort_bits(const void* d, size_t i, DType dt) {
     return u >> 63 ? ~u : u | (1ULL << 63);
 }
 
-/**
- * Stable ascending sort by bits: insertion for short runs, else a radix pass per differing byte.
- * @param keys (SortKey*) sorted in place
- * @param scratch (SortKey*) room for @p n keys
- * @param n (size_t)
- * @return (void)
- */
-static void sort_keys(SortKey* keys, SortKey* scratch, size_t n) {
+void cml_sort_keys(CMLSortKey* keys, CMLSortKey* scratch, size_t n) {
     if (n < SORT_RADIX_MIN) {
         for (size_t i = 1; i < n; i++) {
-            SortKey k = keys[i];
-            size_t j  = i;
+            CMLSortKey k = keys[i];
+            size_t j     = i;
             for (; j > 0 && keys[j - 1].bits > k.bits; j--)
                 keys[j] = keys[j - 1];
             keys[j] = k;
@@ -1554,7 +1877,7 @@ static void sort_keys(SortKey* keys, SortKey* scratch, size_t n) {
     uint64_t differ = 0;
     for (size_t i = 1; i < n; i++)
         differ |= keys[i].bits ^ keys[0].bits;
-    SortKey *from = keys, *to = scratch;
+    CMLSortKey *from = keys, *to = scratch;
     for (int shift = 0; shift < 64; shift += 8) {
         if (!(differ >> shift & 255))
             continue;
@@ -1568,9 +1891,9 @@ static void sort_keys(SortKey* keys, SortKey* scratch, size_t n) {
         }
         for (size_t i = 0; i < n; i++)
             to[next[from[i].bits >> shift & 255]++] = from[i];
-        SortKey* swap = from;
-        from          = to;
-        to            = swap;
+        CMLSortKey* swap = from;
+        from             = to;
+        to               = swap;
     }
     if (from != keys)
         memcpy(keys, from, n * sizeof(*keys));
@@ -1592,11 +1915,11 @@ typedef struct {
  * @return (void)
  */
 static void order_task(void* data, size_t start, size_t end) {
-    OrderJob* j     = data;
-    const Tensor* a = j->in;
-    size_t esz      = cml_dtype_size(a->dtype);
-    uint64_t flip   = j->desc ? UINT64_MAX : 0;
-    SortKey* keys   = start < end ? cml_malloc(2 * j->cnt * sizeof(SortKey)) : NULL;
+    OrderJob* j      = data;
+    const Tensor* a  = j->in;
+    size_t esz       = cml_dtype_size(a->dtype);
+    uint64_t flip    = j->desc ? UINT64_MAX : 0;
+    CMLSortKey* keys = start < end ? cml_malloc(2 * j->cnt * sizeof(CMLSortKey)) : NULL;
     if (!keys) {
         if (start < end)
             atomic_store(&j->failed, true);
@@ -1604,9 +1927,20 @@ static void order_task(void* data, size_t start, size_t end) {
     }
     for (size_t lane = start; lane < end; lane++) {
         size_t m = lane % j->inner, slab = lane - m, base = slab * j->cnt + m;
-        for (size_t i = 0; i < j->cnt; i++)
-            keys[i] = (SortKey){sort_bits(a->data, base + i * j->inner, a->dtype) ^ flip, i};
-        sort_keys(keys, keys + j->cnt, j->cnt);
+        bool select = j->k <= SELECT_MAX_K && j->k < j->cnt;
+        for (size_t i = 0, held = 0; i < j->cnt; i++) {
+            CMLSortKey key = {sort_bits(a->data, base + i * j->inner, a->dtype) ^ flip, i};
+            if (!select)
+                keys[i] = key;
+            else if (held < j->k || (j->k && key.bits < keys[j->k - 1].bits)) {
+                size_t at = held < j->k ? held++ : j->k - 1;
+                for (; at > 0 && keys[at - 1].bits > key.bits; at--)
+                    keys[at] = keys[at - 1];
+                keys[at] = key;
+            }
+        }
+        if (!select)
+            cml_sort_keys(keys, keys + j->cnt, j->cnt);
         for (size_t i = 0; i < j->k; i++) {
             size_t oi = slab * j->k + i * j->inner + m;
             if (j->want_idx)
@@ -2211,28 +2545,6 @@ static bool writes_may_clobber_reads(struct IRNode* node) {
 }
 
 /**
- * Give a view output a dense row-major layout, moving it off shared storage first.
- * @param out (Tensor*)
- * @param shared (bool) whether out->data belongs to another tensor
- * @return (int)
- */
-static int typed_unview_output(Tensor* out, bool shared) {
-    if (shared) {
-        void* nb = cml_buffer_cache_alloc(out->numel * cml_dtype_size(out->dtype));
-        if (!nb)
-            return -1;
-        out->data              = nb;
-        out->owns_data         = true;
-        out->from_buffer_cache = true;
-    }
-    out->storage_offset = 0;
-    if (out->strides)
-        strides_nd(out->shape, out->ndim, out->strides);
-    out->is_contiguous = true;
-    return 0;
-}
-
-/**
  * Execute a node with the typed kernels, using a temporary when the output aliases an input.
  * @param node (struct IRNode*)
  * @param out (Tensor*)
@@ -2248,7 +2560,7 @@ int cml_exec_typed(struct IRNode* node, Tensor* out) {
             aliases = true;
 
     if (node->type == UOP_SLICE || node->type == UOP_EXPAND) {
-        if (typed_unview_output(out, aliases || !out->owns_data) != 0)
+        if (!cml_unview_output(out, aliases ? out->data : NULL))
             return -1;
         aliases = false;
     }

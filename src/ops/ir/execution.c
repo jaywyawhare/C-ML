@@ -38,6 +38,7 @@
 #include "core/gguf_quant.h"
 #include "core/quantization.h"
 #include "alloc/tlsf_alloc.h"
+#include "alloc/cml_allocator.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -452,21 +453,6 @@ static inline void wino_f23_output_transform(const float M[16], float Y[4]) {
 #endif
 
 /**
- * Compute contiguous row-major strides for an n-d shape.
- * @param shape (const int*)
- * @param ndim (int)
- * @param st (size_t*)
- * @return (void)
- */
-static void strides_nd(const int* shape, int ndim, size_t* st) {
-    size_t acc = 1;
-    for (int d = ndim - 1; d >= 0; d--) {
-        st[d] = acc;
-        acc *= (size_t)shape[d];
-    }
-}
-
-/**
  * Flag a node and its output as executed.
  * @param node (struct IRNode*)
  * @return (int) - always 0
@@ -770,57 +756,6 @@ static inline size_t bcast_iter_next(BcastIter* it) {
         it->coord[d] = 0;
     }
     return cur;
-}
-
-typedef struct {
-    const float* in;
-    float* out;
-    size_t run, step;
-    BcastIter it;
-} BroadcastJob;
-
-/**
- * Fill output runs [start, end) of a broadcast copy.
- * @param data (void*) - BroadcastJob
- * @param start (size_t)
- * @param end (size_t)
- * @return (void)
- */
-static void broadcast_task(void* data, size_t start, size_t end) {
-    const BroadcastJob* j = data;
-    BcastIter it          = j->it;
-    bcast_iter_seek(&it, start);
-    for (size_t r = start; r < end; r++) {
-        const float* in = j->in + bcast_iter_next(&it);
-        float* out      = j->out + r * j->run;
-        if (j->step)
-            memcpy(out, in, j->run * sizeof(float));
-        else
-            for (size_t i = 0; i < j->run; i++)
-                out[i] = in[0];
-    }
-}
-
-/**
- * Copy a float32 input into contiguous `out`, broadcast to the shape of `out_t`.
- * @param out (float*)
- * @param in (const float*)
- * @param inp (Tensor*)
- * @param out_t (Tensor*)
- * @return (void)
- */
-static void fast_broadcast_f32(float* out, const float* in, Tensor* inp, Tensor* out_t) {
-    BroadcastJob job = {.in = in, .out = out};
-    if (out_t->numel == 0)
-        return;
-    if (!bcast_iter_init(&job.it, inp, out_t)) {
-        for (size_t i = 0; i < out_t->numel; i++)
-            out[i] = in[cml_bcast_index(inp, out_t, i)];
-        return;
-    }
-    BcastIter same = job.it;
-    job.run        = bcast_split_runs(&job.it, &same, &job.step, &job.step);
-    cpu_parallel(broadcast_task, &job, out_t->numel / job.run, out_t->numel);
 }
 
 static int is_half_dtype(DType d) { return d == DTYPE_FLOAT16 || d == DTYPE_BFLOAT16; }
@@ -2249,150 +2184,6 @@ static void cum_axis_f32(const float* in, const Tensor* inp, const CumsumParams*
 }
 
 /**
- * f32 circular shift of elements along one axis by `shift`.
- * @param in (const float*)
- * @param inp (const Tensor*)
- * @param shift (int)
- * @param dim (int)
- * @param out (float*)
- * @return (void)
- */
-static void roll_axis_f32(const float* in, const Tensor* inp, int shift, int dim, float* out) {
-    if (dim < 0)
-        dim += inp->ndim;
-    if (dim < 0 || dim >= inp->ndim)
-        return;
-    size_t outer, count, inner;
-    cml_lanes_of(inp, dim, &outer, &count, &inner);
-    if (count == 0)
-        return;
-    size_t s = (size_t)(((shift % (int)count) + (int)count) % (int)count);
-    for (size_t o = 0; o < outer; o++)
-        for (size_t j = 0; j < count; j++)
-            for (size_t m = 0; m < inner; m++)
-                out[(o * count + (j + s) % count) * inner + m] = in[(o * count + j) * inner + m];
-}
-
-/**
- * f32 reversal of elements along one axis.
- * @param in (const float*)
- * @param inp (const Tensor*)
- * @param dim (int)
- * @param out (float*)
- * @return (void)
- */
-static void flip_axis_f32(const float* in, const Tensor* inp, int dim, float* out) {
-    if (dim < 0)
-        dim += inp->ndim;
-    if (dim < 0 || dim >= inp->ndim)
-        return;
-    size_t outer, count, inner;
-    cml_lanes_of(inp, dim, &outer, &count, &inner);
-    if (count == 0)
-        return;
-    for (size_t o = 0; o < outer; o++)
-        for (size_t j = 0; j < count; j++)
-            for (size_t m = 0; m < inner; m++)
-                out[(o * count + (count - 1 - j)) * inner + m] = in[(o * count + j) * inner + m];
-}
-
-/**
- * f32 repeat-interleave: each slice along `dim` is duplicated `reps` times.
- * @param in (const float*)
- * @param inp (const Tensor*)
- * @param reps (int)
- * @param dim (int)
- * @param out (float*)
- * @return (void)
- */
-static void repeat_interleave_axis_f32(const float* in, const Tensor* inp, int reps, int dim,
-                                       float* out) {
-    if (dim < 0)
-        dim += inp->ndim;
-    if (dim < 0 || dim >= inp->ndim || reps <= 0)
-        return;
-    size_t outer, count, inner;
-    cml_lanes_of(inp, dim, &outer, &count, &inner);
-    for (size_t o = 0; o < outer; o++)
-        for (size_t j = 0; j < count; j++)
-            for (int r = 0; r < reps; r++)
-                for (size_t m = 0; m < inner; m++)
-                    out[(((o * count + j) * (size_t)reps) + (size_t)r) * inner + m] =
-                        in[(o * count + j) * inner + m];
-}
-
-typedef struct {
-    const float* in;
-    float* out;
-    const int *in_shape, *out_shape, *pad_widths;
-    size_t in_str[CML_MAX_NDIM];
-    int nd;
-    PadMode mode;
-    float value;
-} PadJob;
-
-/**
- * Fill output rows [start, end) of an n-d pad.
- * @param data (void*) - PadJob
- * @param start (size_t)
- * @param end (size_t)
- * @return (void)
- */
-static void pad_task(void* data, size_t start, size_t end) {
-    const PadJob* j = data;
-    int last = j->nd - 1, n = j->in_shape[last], w = j->out_shape[last];
-    int before = j->pad_widths[2 * last];
-    int lo     = before < 0 ? 0 : before > w ? w : before;
-    int hi     = before + n < w ? before + n : w;
-    hi         = hi < lo ? lo : hi;
-    for (size_t r = start; r < end; r++) {
-        float* out = j->out + r * (size_t)w;
-        size_t rem = r, src = 0;
-        bool ok = true;
-        for (int d = last - 1; d >= 0 && ok; d--) {
-            int c = (int)(rem % (size_t)j->out_shape[d]) - j->pad_widths[2 * d];
-            rem /= (size_t)j->out_shape[d];
-            c  = cml_pad_source_index(j->mode, c, j->in_shape[d]);
-            ok = c >= 0;
-            src += ok ? (size_t)c * j->in_str[d] : 0;
-        }
-        for (int i = 0; i < w; i++) {
-            if (ok && i == lo && hi > lo) {
-                memcpy(out + lo, j->in + src + (lo - before), (size_t)(hi - lo) * sizeof(float));
-                i = hi - 1;
-                continue;
-            }
-            int c  = ok ? cml_pad_source_index(j->mode, i - before, n) : -1;
-            out[i] = c >= 0 ? j->in[src + (size_t)c] : j->value;
-        }
-    }
-}
-
-/**
- * N-dimensional pad; pad_widths is [before0, after0, before1, after1, ...].
- * @param in (const float*)
- * @param inp (const Tensor*)
- * @param out_t (const Tensor*)
- * @param pad_widths (const int*)
- * @param mode (PadMode)
- * @param value (float)
- * @param out (float*)
- * @return (int) 0, or -1 on an unsupported shape
- */
-static int pad_nd_f32(const float* in, const Tensor* inp, const Tensor* out_t,
-                      const int* pad_widths, PadMode mode, float value, float* out) {
-    int nd = inp->ndim;
-    if (nd <= 0 || nd > CML_MAX_NDIM || out_t->ndim != nd)
-        return -1;
-    if (out_t->numel == 0)
-        return 0;
-    PadJob job = {in, out, inp->shape, out_t->shape, pad_widths, {0}, nd, mode, value};
-    strides_nd(inp->shape, nd, job.in_str);
-    cpu_parallel(pad_task, &job, out_t->numel / (size_t)out_t->shape[nd - 1], out_t->numel);
-    return 0;
-}
-
-/**
  * Extract the diagonal over the (dim1, dim2) plane of a rank-N input into a trailing axis.
  * @param in (const float*)
  * @param inp (const Tensor*)
@@ -2412,7 +2203,7 @@ static int diagonal_nd_f32(const float* in, const Tensor* inp, const Tensor* out
         return -1;
 
     size_t in_str[CML_MAX_NDIM];
-    strides_nd(inp->shape, nd, in_str);
+    cml_strides_nd(inp->shape, nd, in_str);
 
     int map[CML_MAX_NDIM], oi = 0;
     for (int d = 0; d < nd; d++)
@@ -2633,39 +2424,7 @@ static void im2col_task(void* vd, size_t start, size_t end) {
     }
 }
 
-/**
- * Map output element i of a slice to its source offset through `layout`; false when out of bounds.
- * @param in (const Tensor*)
- * @param layout (const Tensor*)
- * @param out (const Tensor*)
- * @param sp (const SliceParams*)
- * @param i (size_t)
- * @param src (size_t*)
- * @return (bool)
- */
-bool cml_slice_src(const Tensor* in, const Tensor* layout, const Tensor* out, const SliceParams* sp,
-                   size_t i, size_t* src) {
-    size_t off = layout->storage_offset, rem = i, contig = 1;
-    for (int d = in->ndim - 1; d >= 0; d--) {
-        size_t coord = rem % (size_t)out->shape[d];
-        rem /= (size_t)out->shape[d];
-        int sc = sp->start[d] + (int)coord * (sp->step ? sp->step[d] : 1);
-        if (sc < 0 || sc >= in->shape[d])
-            return false;
-        off += (size_t)sc * (layout->strides ? layout->strides[d] : contig);
-        contig *= (size_t)layout->shape[d];
-    }
-    *src = off;
-    return true;
-}
-
-/**
- * Give a view output its own contiguous buffer before it is written; NULL if out of memory.
- * @param out (Tensor*)
- * @param in_data (const float*)
- * @return (float*)
- */
-static float* unview_output(Tensor* out, const float* in_data) {
+float* cml_unview_output(Tensor* out, const float* in_data) {
     if (!out->owns_data || out->data == (const void*)in_data) {
         size_t size    = out->numel * cml_dtype_size(out->dtype);
         float* new_buf = (float*)cml_buffer_cache_alloc(size);
@@ -2677,7 +2436,7 @@ static float* unview_output(Tensor* out, const float* in_data) {
     }
     out->storage_offset = 0;
     if (out->strides)
-        strides_nd(out->shape, out->ndim, out->strides);
+        cml_strides_nd(out->shape, out->ndim, out->strides);
     out->is_contiguous = true;
     return (float*)out->data;
 }
@@ -2698,7 +2457,7 @@ static int try_rangeify_movement(struct IRNode* node) {
     if (!in->data || !in->is_contiguous || in->storage_offset != 0 || in->ndim <= 0)
         return 0;
     const float* in_data = (const float*)in->data;
-    if (!unview_output(out, in_data))
+    if (!cml_unview_output(out, in_data))
         return 0;
     if (!cml_rangeify_exec_movement(node))
         return 0;
@@ -3088,6 +2847,11 @@ not_empty_reduction:;
         cml_free(tmpo);
         if (rc == 0)
             return mark_executed(node);
+    }
+
+    if (cml_exec_indexed(node, out)) {
+        tensor_storage_drop_if_detached(out);
+        return mark_executed(node);
     }
 
     if (cml_exec_needs_typed(node, out)) {
@@ -3647,35 +3411,6 @@ static int exec_composite_f32(struct IRNode* node, Tensor* out) {
 typedef struct {
     const float* in;
     float* out;
-    size_t n, step;
-    BcastIter it;
-} PermuteJob;
-
-/**
- * Copy output rows [start, end) of an n-d permute.
- * @param data (void*) - PermuteJob
- * @param start (size_t)
- * @param end (size_t)
- * @return (void)
- */
-static void permute_task(void* data, size_t start, size_t end) {
-    const PermuteJob* j = data;
-    BcastIter it        = j->it;
-    bcast_iter_seek(&it, start);
-    for (size_t r = start; r < end; r++) {
-        const float* in = j->in + bcast_iter_next(&it);
-        float* out      = j->out + r * j->n;
-        if (j->step == 1)
-            memcpy(out, in, j->n * sizeof(float));
-        else
-            for (size_t i = 0; i < j->n; i++)
-                out[i] = in[i * j->step];
-    }
-}
-
-typedef struct {
-    const float* in;
-    float* out;
     int len, windows, kernel, stride;
 } UnfoldJob;
 
@@ -4000,87 +3735,34 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_PERMUTE: {
-        Tensor* in = node->inputs[0];
-        if (!in || !in->data)
+    case UOP_RESHAPE:
+    case UOP_FLATTEN:
+    case UOP_UNFLATTEN:
+    case UOP_EXPAND:
+    case UOP_PERMUTE:
+    case UOP_SLICE:
+    case UOP_SHRINK:
+    case UOP_CAT:
+    case UOP_STACK:
+    case UOP_GATHER:
+    case UOP_ROLL:
+    case UOP_FLIP:
+    case UOP_TILE:
+    case UOP_REPEAT_INTERLEAVE:
+    case UOP_MESHGRID:
+    case UOP_TRIU:
+    case UOP_TRIL:
+    case UOP_PAD:
+    case UOP_SCATTER:
+        if (cml_exec_typed(node, out) != 0)
             return -1;
-        float* in_data_perm = (float*)in->data;
-        PermuteParams* pp   = (PermuteParams*)node->params;
-
-        if (in->ndim == 2 && pp && pp->perm) {
-            if (pp->perm[0] == 1 && pp->perm[1] == 0) {
-                simd_transpose_f32(in_data_perm, out_data, in->shape[0], in->shape[1]);
-                break;
-            }
-            if (pp->perm[0] == 0 && pp->perm[1] == 1) {
-                memcpy(out_data, in_data_perm, out->numel * sizeof(float));
-                break;
-            }
-        }
-
-        int nd = in->ndim;
-        if (!pp || !pp->perm || nd < 1 || nd > CML_MAX_NDIM)
-            return -1;
-        if (out->numel == 0)
-            break;
-        size_t in_strides[CML_MAX_NDIM];
-        strides_nd(in->shape, nd, in_strides);
-        PermuteJob job = {.in   = in_data_perm,
-                          .out  = out_data,
-                          .n    = (size_t)out->shape[nd - 1],
-                          .step = in_strides[pp->perm[nd - 1]],
-                          .it   = {.shape = out->shape, .ndim = nd - 1}};
-        for (int i = 0; i < nd - 1; i++)
-            job.it.stride[i] = in_strides[pp->perm[i]];
-        cpu_parallel(permute_task, &job, out->numel / job.n, out->numel);
         break;
-    }
 
     case UOP_FILL: {
         FillParams* params = (FillParams*)node->params;
         float value        = params ? params->value : 0.0f;
         if (cml_cpu_lazy_fill(out, value) != 0)
             return -1;
-        break;
-    }
-
-    case UOP_GATHER: {
-        if (node->num_inputs < 2)
-            return -1;
-        const float* input_data = (const float*)node->inputs[0]->data;
-        if (!input_data || !node->inputs[1]->data)
-            return -1;
-
-        GatherParams* params = (GatherParams*)node->params;
-        int dim              = params ? params->dim : -1;
-        Tensor* input        = node->inputs[0];
-        Tensor* indices      = node->inputs[1];
-
-        if (dim < 0)
-            dim = input->ndim + dim;
-
-        if (dim < 0 || dim >= input->ndim) {
-            LOG_ERROR("UOP_GATHER: dim %d out of range for %d-dim input", dim, input->ndim);
-            return -1;
-        }
-        size_t outer_size, dim_size, inner_size;
-        cml_lanes_of(input, dim, &outer_size, &dim_size, &inner_size);
-        size_t picks = outer_size == 1 ? indices->numel : outer_size;
-        if ((outer_size != 1 && indices->numel != outer_size) || picks * inner_size != out->numel) {
-            LOG_ERROR("UOP_GATHER: %zu indices do not match %zu rows", indices->numel, outer_size);
-            return -1;
-        }
-        for (size_t j = 0; j < picks; j++) {
-            int idx = cml_index_read(indices, j);
-            if (idx < 0 || idx >= (int)dim_size) {
-                LOG_ERROR("UOP_GATHER: index %d out of bounds [0, %zu)", idx, dim_size);
-                return -1;
-            }
-            size_t row = outer_size == 1 ? 0 : j;
-            for (size_t k = 0; k < inner_size; k++)
-                out_data[j * inner_size + k] =
-                    input_data[(row * dim_size + (size_t)idx) * inner_size + k];
-        }
         break;
     }
 
@@ -4150,50 +3832,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         cum_axis_f32(in1_data, node->inputs[0], (const CumsumParams*)node->params, out_data,
                      node->type);
         break;
-
-    case UOP_TRIU:
-    case UOP_TRIL: {
-        if (!in1_data || node->inputs[0]->ndim < 2)
-            return -1;
-        TriParams* tp = (TriParams*)node->params;
-        int diagonal  = tp ? tp->diagonal : 0;
-        Tensor* inp   = node->inputs[0];
-        int rows      = inp->shape[inp->ndim - 2];
-        int cols      = inp->shape[inp->ndim - 1];
-        if (rows <= 0 || cols <= 0)
-            break;
-        bool upper   = node->type == UOP_TRIU;
-        size_t batch = in1_numel / ((size_t)rows * (size_t)cols);
-
-        for (size_t b = 0; b < batch; b++) {
-            for (int r = 0; r < rows; r++) {
-                for (int c = 0; c < cols; c++) {
-                    size_t idx    = b * (size_t)(rows * cols) + (size_t)(r * cols + c);
-                    bool keep     = upper ? c >= r + diagonal : c <= r + diagonal;
-                    out_data[idx] = keep ? in1_data[idx] : 0.0f;
-                }
-            }
-        }
-        break;
-    }
-
-    case UOP_PAD: {
-        if ((!in1_data && in1_numel > 0) || !node->params)
-            return -1;
-        {
-            PadParams* pp = (PadParams*)node->params;
-            if (pad_nd_f32(in1_data, node->inputs[0], out, pp->pad_widths, pp->mode, pp->value,
-                           out_data) != 0)
-                return -1;
-        }
-        break;
-    }
-
-        BINARY_CASE(UOP_BITWISE_AND, (float)((int32_t)a & (int32_t)b))
-
-        BINARY_CASE(UOP_BITWISE_OR, (float)((int32_t)a | (int32_t)b))
-
-        BINARY_CASE(UOP_BITWISE_XOR, (float)((int32_t)a ^ (int32_t)b))
 
     case UOP_BITWISE_NOT: {
         if (!in1_data)
@@ -4295,105 +3933,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
 
         BINARY_CASE(UOP_CMPGE, (a >= b) ? 1.0f : 0.0f)
 
-    case UOP_CAT: {
-        {
-            CatParams* cp = (CatParams*)node->params;
-            int dim       = cp ? cp->dim : 0;
-            if (dim < 0)
-                dim += out->ndim;
-            if (dim < 0 || dim >= out->ndim)
-                return -1;
-            size_t outer, out_dim, inner;
-            cml_lanes_of(out, dim, &outer, &out_dim, &inner);
-            size_t off = 0;
-            for (int t = 0; t < node->num_inputs; t++) {
-                Tensor* it = node->inputs[t];
-                if (!it || !it->data)
-                    return -1;
-                size_t cnt       = (size_t)it->shape[dim];
-                const float* src = (const float*)it->data;
-                for (size_t o = 0; o < outer; o++)
-                    memcpy(out_data + (o * out_dim + off) * inner, src + o * cnt * inner,
-                           cnt * inner * sizeof(float));
-                off += cnt;
-            }
-        }
-        break;
-    }
-
-    case UOP_STACK: {
-        StackParams* sp = (StackParams*)node->params;
-        int stack_dim   = sp ? sp->dim : 0;
-        int num_t       = node->num_inputs;
-
-        if (out->numel == 0 || num_t <= 0)
-            break;
-        if (stack_dim == 0) {
-            size_t offset = 0;
-            for (int t = 0; t < num_t; t++) {
-                float* tdata = (float*)node->inputs[t]->data;
-                if (!tdata)
-                    return -1;
-                size_t tlen = node->inputs[t]->numel;
-                memcpy(out_data + offset, tdata, tlen * sizeof(float));
-                offset += tlen;
-            }
-        } else {
-            size_t out_numel  = out->numel;
-            size_t per_tensor = out_numel / (size_t)num_t;
-            size_t outer_size = 1;
-            for (int d = 0; d < stack_dim; d++)
-                outer_size *= (size_t)out->shape[d];
-            size_t inner_size = per_tensor / outer_size;
-
-            for (size_t o = 0; o < outer_size; o++) {
-                for (int t = 0; t < num_t; t++) {
-                    float* tdata = (float*)node->inputs[t]->data;
-                    if (!tdata)
-                        return -1;
-                    memcpy(out_data + (o * (size_t)num_t + (size_t)t) * inner_size,
-                           tdata + o * inner_size, inner_size * sizeof(float));
-                }
-            }
-        }
-        break;
-    }
-
-    case UOP_SCATTER: {
-        if (cml_exec_typed(node, out) != 0)
-            return -1;
-        break;
-    }
-
-    case UOP_ROLL: {
-        if (!in1_data)
-            return -1;
-        {
-            RollParams* rp = (RollParams*)node->params;
-            roll_axis_f32(in1_data, node->inputs[0], rp ? rp->shift : 0, rp ? rp->dim : 0,
-                          out_data);
-        }
-        break;
-    }
-
-    case UOP_FLIP: {
-        if (!in1_data)
-            return -1;
-        {
-            FlipParams* fp = (FlipParams*)node->params;
-            flip_axis_f32(in1_data, node->inputs[0], fp ? fp->dim : 0, out_data);
-        }
-        break;
-    }
-
-    case UOP_FLATTEN:
-    case UOP_UNFLATTEN: {
-        if (!in1_data)
-            return -1;
-        memcpy(out_data, in1_data, out->numel * sizeof(float));
-        break;
-    }
-
     case UOP_DIAG: {
         if (!in1_data)
             return -1;
@@ -4443,58 +3982,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
 
         UNARY_CASE(UOP_ERFC, erfcf(x))
 
-    case UOP_TILE: {
-        if (!in1_data)
-            return -1;
-        TileParams* tp = (TileParams*)node->params;
-        Tensor* inp    = node->inputs[0];
-
-        if (inp->ndim == 1) {
-            int n    = inp->shape[0];
-            int reps = tp->repeats[0];
-            for (int r = 0; r < reps; r++)
-                memcpy(out_data + r * n, in1_data, (size_t)n * sizeof(float));
-        } else if (inp->ndim == 2) {
-            int rows = inp->shape[0], cols = inp->shape[1];
-            int rreps = tp->repeats[0], creps = tp->repeats[1];
-            int out_cols = cols * creps;
-            for (int rr = 0; rr < rreps; rr++) {
-                for (int r = 0; r < rows; r++) {
-                    for (int cr = 0; cr < creps; cr++) {
-                        memcpy(out_data + (rr * rows + r) * out_cols + cr * cols,
-                               in1_data + r * cols, (size_t)cols * sizeof(float));
-                    }
-                }
-            }
-        } else {
-            for (size_t i = 0; i < out->numel; i++) {
-                size_t src_idx   = 0;
-                size_t remaining = i;
-                size_t in_stride = 1;
-                for (int d = out->ndim - 1; d >= 0; d--) {
-                    int coord = (int)(remaining % (size_t)out->shape[d]);
-                    remaining /= (size_t)out->shape[d];
-                    int in_coord = coord % inp->shape[d];
-                    src_idx += (size_t)in_coord * in_stride;
-                    in_stride *= (size_t)inp->shape[d];
-                }
-                out_data[i] = in1_data[src_idx];
-            }
-        }
-        break;
-    }
-
-    case UOP_REPEAT_INTERLEAVE: {
-        if (!in1_data)
-            return -1;
-        {
-            RepeatInterleaveParams* rip = (RepeatInterleaveParams*)node->params;
-            repeat_interleave_axis_f32(in1_data, node->inputs[0], rip ? rip->repeats : 1,
-                                       rip ? rip->dim : 0, out_data);
-        }
-        break;
-    }
-
     case UOP_TRACE: {
         if (!in1_data)
             return -1;
@@ -4505,49 +3992,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         for (int i = 0; i < n; i++)
             sum += in1_data[i * cols + i];
         out_data[0] = sum;
-        break;
-    }
-
-    case UOP_SHRINK: {
-        if (!in1_data)
-            return -1;
-        ShrinkParams* sp = (ShrinkParams*)node->params;
-        Tensor* inp      = node->inputs[0];
-
-        if (inp->ndim == 1) {
-            int start = sp->starts[0];
-            int len   = sp->ends[0] - start;
-            memcpy(out_data, in1_data + start, (size_t)len * sizeof(float));
-        } else if (inp->ndim == 2) {
-            int in_cols = inp->shape[1];
-            int r_start = sp->starts[0], c_start = sp->starts[1];
-            int out_rows = sp->ends[0] - r_start, out_cols = sp->ends[1] - c_start;
-            for (int r = 0; r < out_rows; r++)
-                memcpy(out_data + r * out_cols, in1_data + (r_start + r) * in_cols + c_start,
-                       (size_t)out_cols * sizeof(float));
-        } else if (inp->ndim <= CML_MAX_NDIM) {
-            int nd = inp->ndim;
-            size_t in_str[16];
-            strides_nd(inp->shape, nd, in_str);
-            size_t src = 0;
-            int coord[16];
-            for (int d = 0; d < nd; d++) {
-                src += (size_t)sp->starts[d] * in_str[d];
-                coord[d] = 0;
-            }
-            for (size_t i = 0; i < out->numel; i++) {
-                out_data[i] = in1_data[src];
-                for (int d = nd - 1; d >= 0; d--) {
-                    src += in_str[d];
-                    if (++coord[d] < out->shape[d])
-                        break;
-                    coord[d] = 0;
-                    src -= in_str[d] * (size_t)out->shape[d];
-                }
-            }
-        } else {
-            return -1;
-        }
         break;
     }
 
@@ -5325,33 +4769,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
         break;
     }
 
-    case UOP_RESHAPE:
-        if (!in1_data)
-            return -1;
-        if (out_data == in1_data) {
-        } else if (in1_numel == out->numel) {
-            memcpy(out_data, in1_data, out->numel * sizeof(float));
-        } else {
-            for (size_t i = 0; i < out->numel; i++)
-                out_data[i] = in1_data[i % in1_numel];
-        }
-        break;
-
-    case UOP_EXPAND: {
-        if (!in1_data)
-            return -1;
-        out_data = unview_output(out, in1_data);
-        if (!out_data)
-            return -1;
-        if (in1_numel == out->numel) {
-            if (out_data != in1_data)
-                memcpy(out_data, in1_data, out->numel * sizeof(float));
-        } else {
-            fast_broadcast_f32(out_data, in1_data, node->inputs[0], out);
-        }
-        break;
-    }
-
     case UOP_LERP: {
         if (!in1_data || !in2_data)
             return -1;
@@ -5366,26 +4783,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             float b     = in2_data[BROADCAST_IDX(node->inputs[1], out, i)];
             float t     = t_data ? t_data[BROADCAST_IDX(node->inputs[2], out, i)] : t_scalar;
             out_data[i] = a + t * (b - a);
-        }
-        break;
-    }
-
-    case UOP_SLICE: {
-        if (!in1_data)
-            return -1;
-        out_data = unview_output(out, in1_data);
-        if (!out_data)
-            return -1;
-        SliceParams* sp = node->params ? (SliceParams*)node->params : NULL;
-        if (!sp || !sp->start || !sp->end) {
-            size_t n = out->numel < in1_numel ? out->numel : in1_numel;
-            memcpy(out_data, in1_data, n * sizeof(float));
-            break;
-        }
-        Tensor* in = node->inputs[0];
-        for (size_t i = 0; i < out->numel; i++) {
-            size_t src;
-            out_data[i] = cml_slice_src(in, in, out, sp, i, &src) ? in1_data[src] : 0.0f;
         }
         break;
     }
@@ -5417,16 +4814,6 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                 memcpy(out_data + dst_base, in1_data + src_base, inner * sizeof(float));
             }
         }
-        break;
-    }
-
-    case UOP_MESHGRID: {
-        if (!in1_data)
-            return -1;
-        size_t n      = node->inputs[0]->numel;
-        size_t repeat = out->numel / (n > 0 ? n : 1);
-        for (size_t r = 0; r < repeat; r++)
-            memcpy(out_data + r * n, in1_data, n * sizeof(float));
         break;
     }
 

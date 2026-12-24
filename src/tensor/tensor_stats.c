@@ -1,5 +1,6 @@
 #include "alloc/cml_allocator.h"
 #include "core/logging.h"
+#include "ops/ir/internal.h"
 #include "ops/uops.h"
 #include "ops/uops_internal.h"
 #include "tensor/dtype_access.h"
@@ -1493,36 +1494,51 @@ Tensor* tensor_winsorize(Tensor* a, float lower, float upper) {
     return out ? uop_reshape_to(out, a->shape, a->ndim) : NULL;
 }
 
+typedef struct {
+    int mode;
+    double *acc, *count;
+    const double* val;
+} ScatterReduceJob;
+
 /**
- * Map every element of index to flat offsets in the target and in src; -1 marks one to skip.
- * @param self (Tensor*)
- * @param dim (int)
- * @param index (Tensor*)
- * @param src (Tensor*)
- * @param into (long*) offsets in the target
- * @param from (long*) offsets in src
+ * Fold one run of source values into their targets in index order.
+ * @param user (void*) - ScatterReduceJob
+ * @param at (const int*) - index of each cell, negative to skip it
+ * @param into (size_t) - offset of the run in the target
+ * @param from (size_t) - offset of the run in the source
+ * @param along (size_t) - target stride of the indexed dim
+ * @param step (size_t) - target stride of the run
+ * @param n (size_t)
  * @return (void)
  */
-static void scatter_offsets(Tensor* self, int dim, Tensor* index, Tensor* src, long* into,
-                            long* from) {
-    for (size_t i = 0; i < index->numel; i++) {
-        size_t rem = i;
-        long sa = 1, sb = 1;
-        into[i] = from[i] = 0;
-        for (int d = self->ndim - 1; d >= 0; d--) {
-            int c = (int)(rem % (size_t)index->shape[d]);
-            rem /= (size_t)index->shape[d];
-            double at = d == dim ? num_at(index, i) : c;
-            if (!(at >= 0 && at < self->shape[d]) || c >= src->shape[d]) {
-                into[i] = -1;
-                break;
-            }
-            into[i] += (long)at * sa;
-            from[i] += (long)c * sb;
-            sa *= self->shape[d];
-            sb *= src->shape[d];
-        }
+static void scatter_reduce_visit(void* user, const int* at, size_t into, size_t from, size_t along,
+                                 size_t step, size_t n) {
+    const ScatterReduceJob j = *(const ScatterReduceJob*)user;
+#define FOLD(STMT)                                                                                 \
+    for (size_t i = 0; i < n; i++) {                                                               \
+        if (at[i] < 0)                                                                             \
+            continue;                                                                              \
+        size_t cell = into + i * step + (size_t)at[i] * along;                                     \
+        double *a = &j.acc[cell], v = j.val[from + i];                                             \
+        STMT;                                                                                      \
+    }                                                                                              \
+    break;
+    switch (j.mode) {
+    case SCATTER_REDUCE_PROD:
+        FOLD(*a = v != v ? v : *a * v)
+    case SCATTER_REDUCE_AMAX:
+        FOLD(*a = v > *a ? v : *a)
+    case SCATTER_REDUCE_AMIN:
+        FOLD(*a = v < *a ? v : *a)
+    case SCATTER_REDUCE_MEAN:
+        for (size_t i = 0; i < n; i++)
+            if (at[i] >= 0)
+                j.count[into + i * step + (size_t)at[i] * along] += 1.0;
+        __attribute__((fallthrough));
+    default:
+        FOLD(*a += v)
     }
+#undef FOLD
 }
 
 /**
@@ -1536,34 +1552,16 @@ static void scatter_offsets(Tensor* self, int dim, Tensor* index, Tensor* src, l
 static Tensor* scatter_reduce_forward(CMLAutogradContext* ctx, Tensor** in, int n, void* user) {
     int dim = (int)((intptr_t)user / 8), mode = (int)((intptr_t)user % 8);
     Tensor *self = in[0], *index = in[1], *src = in[2], *out = NULL;
+    bool mean   = mode == SCATTER_REDUCE_MEAN;
     double *acc = num_load(self), *val = num_load(src);
-    double* count = cml_malloc((self->numel + 1) * sizeof(double));
-    long* into    = cml_malloc((index->numel + 1) * sizeof(long));
-    long* from    = cml_malloc((index->numel + 1) * sizeof(long));
-    if (acc && val && count && into && from) {
-        scatter_offsets(self, dim, index, src, into, from);
-        for (size_t i = 0; i < self->numel; i++)
+    double* count = mean ? cml_malloc((self->numel + 1) * sizeof(double)) : NULL;
+    if (acc && val && (count || !mean) && num_ready(index)) {
+        for (size_t i = 0; mean && i < self->numel; i++)
             count[i] = 1.0;
-        for (size_t i = 0; i < index->numel; i++) {
-            if (into[i] < 0)
-                continue;
-            double *a = &acc[into[i]], v = val[from[i]];
-            count[into[i]] += 1.0;
-            switch (mode) {
-            case SCATTER_REDUCE_PROD:
-                *a *= v;
-                break;
-            case SCATTER_REDUCE_AMAX:
-                *a = v > *a ? v : *a;
-                break;
-            case SCATTER_REDUCE_AMIN:
-                *a = v < *a ? v : *a;
-                break;
-            default:
-                *a += v;
-            }
-        }
-        for (size_t i = 0; mode == SCATTER_REDUCE_MEAN && i < self->numel; i++)
+        ScatterReduceJob job = {mode, acc, count, val};
+        cml_index_walk(index, dim, self->shape, src->shape, CML_INDEX_SKIP, true,
+                       scatter_reduce_visit, &job);
+        for (size_t i = 0; mean && i < self->numel; i++)
             acc[i] /= count[i];
         out = num_store(acc, self->shape, self->ndim, self);
     }
@@ -1575,9 +1573,49 @@ static Tensor* scatter_reduce_forward(CMLAutogradContext* ctx, Tensor** in, int 
     cml_free(acc);
     cml_free(val);
     cml_free(count);
-    cml_free(into);
-    cml_free(from);
     return out;
+}
+
+typedef struct {
+    int mode;
+    bool share;
+    const double *g, *v, *y;
+    double *w, *zeros, *gv;
+} ScatterReduceGradJob;
+
+/**
+ * Collect one run into the per-target weights, or once `share` is set hand out its gradients.
+ * @param user (void*) - ScatterReduceGradJob
+ * @param at (const int*) - index of each cell, negative to skip it
+ * @param into (size_t) - offset of the run in the target
+ * @param from (size_t) - offset of the run in the source
+ * @param along (size_t) - target stride of the indexed dim
+ * @param step (size_t) - target stride of the run
+ * @param n (size_t)
+ * @return (void)
+ */
+static void scatter_reduce_grad_visit(void* user, const int* at, size_t into, size_t from,
+                                      size_t along, size_t step, size_t n) {
+    const ScatterReduceGradJob j = *(const ScatterReduceGradJob*)user;
+    bool extreme                 = j.mode == SCATTER_REDUCE_AMAX || j.mode == SCATTER_REDUCE_AMIN;
+    bool prod = j.mode == SCATTER_REDUCE_PROD, mean = j.mode == SCATTER_REDUCE_MEAN;
+    for (size_t i = 0; i < n; i++) {
+        if (at[i] < 0)
+            continue;
+        size_t t = into + i * step + (size_t)at[i] * along;
+        double x = prod || extreme ? j.v[from + i] : 0.0;
+        if (prod && j.share) {
+            double all = j.g[t] * j.w[t], z = j.zeros[t];
+            j.gv[from + i] += x == 0.0 ? (z == 1.0) * all : (z == 0.0) * all / x;
+        } else if (prod) {
+            j.zeros[t] += x == 0.0;
+            j.w[t] *= x == 0.0 ? 1.0 : x;
+        } else if (!j.share) {
+            j.w[t] += extreme ? x == j.y[t] : mean;
+        } else if (!extreme || x == j.y[t]) {
+            j.gv[from + i] += j.g[t] / j.w[t];
+        }
+    }
 }
 
 /**
@@ -1595,49 +1633,40 @@ static void scatter_reduce_backward(CMLAutogradContext* ctx, Tensor* grad, Tenso
     int kept     = 0;
     Tensor** t   = cml_autograd_ctx_saved(ctx, &kept);
     Tensor *self = t[0], *index = t[1], *src = t[2];
-    double *g = num_load(grad), *a = num_load(self), *v = num_load(src), *y = num_load(t[3]);
-    double* ga    = cml_calloc(self->numel + 1, sizeof(double));
+    bool prod    = mode == SCATTER_REDUCE_PROD;
+    bool extreme = mode == SCATTER_REDUCE_AMAX || mode == SCATTER_REDUCE_AMIN;
+    bool values  = prod || extreme;
+    double *g = num_load(grad), *a = values ? num_load(self) : NULL;
+    double *v = values ? num_load(src) : NULL, *y = extreme ? num_load(t[3]) : NULL;
+    double* ga    = cml_malloc((self->numel + 1) * sizeof(double));
     double* gv    = cml_calloc(src->numel + 1, sizeof(double));
     double* w     = cml_malloc((self->numel + 1) * sizeof(double));
-    double* zeros = cml_calloc(self->numel + 1, sizeof(double));
-    long* into    = cml_malloc((index->numel + 1) * sizeof(long));
-    long* from    = cml_malloc((index->numel + 1) * sizeof(long));
-    bool ok       = g && a && v && y && ga && gv && w && zeros && into && from;
-    bool mean     = mode == SCATTER_REDUCE_MEAN;
-    bool extreme  = mode == SCATTER_REDUCE_AMAX || mode == SCATTER_REDUCE_AMIN;
-    if (ok)
-        scatter_offsets(self, dim, index, src, into, from);
-    if (ok && mode == SCATTER_REDUCE_PROD) {
+    double* zeros = prod ? cml_malloc((self->numel + 1) * sizeof(double)) : NULL;
+    bool ok = g && ga && gv && w && num_ready(index) && (!values || (a && v)) && (!extreme || y) &&
+              (!prod || zeros);
+    ScatterReduceGradJob job = {mode, false, g, v, y, w, zeros, gv};
+    if (ok && prod) {
         for (size_t i = 0; i < self->numel; i++) {
             zeros[i] = a[i] == 0.0;
             w[i]     = a[i] == 0.0 ? 1.0 : a[i];
         }
-        for (size_t i = 0; i < index->numel; i++)
-            if (into[i] >= 0) {
-                zeros[into[i]] += v[from[i]] == 0.0;
-                w[into[i]] *= v[from[i]] == 0.0 ? 1.0 : v[from[i]];
-            }
+        cml_index_walk(index, dim, self->shape, src->shape, CML_INDEX_SKIP, true,
+                       scatter_reduce_grad_visit, &job);
         for (size_t i = 0; i < self->numel; i++)
             ga[i] = a[i] == 0.0 ? (zeros[i] == 1.0) * g[i] * w[i]
                                 : (zeros[i] == 0.0) * g[i] * w[i] / a[i];
-        for (size_t i = 0; i < index->numel; i++) {
-            if (into[i] < 0)
-                continue;
-            double x = v[from[i]], all = g[into[i]] * w[into[i]], z = zeros[into[i]];
-            gv[from[i]] += x == 0.0 ? (z == 1.0) * all : (z == 0.0) * all / x;
-        }
     } else if (ok) {
         for (size_t i = 0; i < self->numel; i++)
             w[i] = !extreme || a[i] == y[i];
-        for (size_t i = 0; i < index->numel; i++)
-            if (into[i] >= 0)
-                w[into[i]] += extreme ? v[from[i]] == y[into[i]] : mean;
+        cml_index_walk(index, dim, self->shape, src->shape, CML_INDEX_SKIP, true,
+                       scatter_reduce_grad_visit, &job);
         for (size_t i = 0; i < self->numel; i++)
             ga[i] = !extreme || a[i] == y[i] ? g[i] / w[i] : 0.0;
-        for (size_t i = 0; i < index->numel; i++)
-            if (into[i] >= 0 && (!extreme || v[from[i]] == y[into[i]]))
-                gv[from[i]] += g[into[i]] / w[into[i]];
     }
+    job.share = true;
+    if (ok)
+        cml_index_walk(index, dim, self->shape, src->shape, CML_INDEX_SKIP, true,
+                       scatter_reduce_grad_visit, &job);
     (void)n;
     grads[0] = ok ? num_store(ga, self->shape, self->ndim, self) : NULL;
     grads[2] = ok ? num_store(gv, src->shape, src->ndim, src) : NULL;
@@ -1649,8 +1678,6 @@ static void scatter_reduce_backward(CMLAutogradContext* ctx, Tensor* grad, Tenso
     cml_free(gv);
     cml_free(w);
     cml_free(zeros);
-    cml_free(into);
-    cml_free(from);
 }
 
 /**
@@ -1667,7 +1694,8 @@ Tensor* tensor_scatter_reduce(Tensor* self, int dim, Tensor* index, Tensor* src,
     if (!self || !index || !src)
         return NULL;
     dim = dim < 0 ? dim + self->ndim : dim;
-    if (dim < 0 || dim >= self->ndim || index->ndim != self->ndim || src->ndim != self->ndim) {
+    if (dim < 0 || dim >= self->ndim || index->ndim != self->ndim || src->ndim != self->ndim ||
+        self->ndim > CML_MAX_NDIM) {
         LOG_ERROR("tensor_scatter_reduce: need a valid dim and index/src of self's rank");
         return NULL;
     }
