@@ -289,6 +289,13 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
             return NULL;
     }
 
+    if (!attn_drop_active && query->dtype == DTYPE_FLOAT32 &&
+        !(attn_bias && attn_bias->requires_grad)) {
+        Tensor* attn = uop_sdpa_packed(Q, K, V, num_heads, mask, attn_bias);
+        tensor_free(own_mask);
+        return attn ? uop_linear(attn, mha->W_o->tensor, mha->b_o->tensor) : NULL;
+    }
+
     int q_shape4[]    = {batch, seq_q, num_heads, head_dim};
     ReshapeParams qrp = {.new_shape = q_shape4, .new_ndim = 4};
     int k_shape4[]    = {batch, seq_k, num_heads, head_dim};
@@ -314,10 +321,9 @@ static Tensor* mha_forward_impl(MultiHeadAttention* mha, Tensor* query, Tensor* 
         return NULL;
     }
 
-    bool attn_dropout = module_is_training((Module*)mha) && mha->dropout > 0.0f;
-    Tensor* attn_out  = attn_dropout
-                            ? sdpa_with_dropout(Q_h, K_h, V_h, mask, attn_bias, mha->dropout)
-                            : uop_scaled_dot_product_attention_bias(Q_h, K_h, V_h, mask, attn_bias);
+    Tensor* attn_out = attn_drop_active
+                           ? sdpa_with_dropout(Q_h, K_h, V_h, mask, attn_bias, mha->dropout)
+                           : uop_scaled_dot_product_attention_bias(Q_h, K_h, V_h, mask, attn_bias);
     tensor_free(own_mask);
     if (!attn_out)
         return NULL;

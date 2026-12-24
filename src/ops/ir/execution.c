@@ -3422,6 +3422,113 @@ static int norm_lane(const float* x, int n, size_t r, size_t lo, size_t hi, floa
     return (int)(r - first);
 }
 
+/**
+ * Maximum of a softmax row: a leading NaN wins and later ones are skipped.
+ * @param x (const float*)
+ * @param n (int)
+ * @return (float)
+ */
+static float softmax_row_max(const float* x, int n) {
+    enum { LANES = 8 };
+    float m = x[0], lane[LANES];
+    int j   = 0;
+    for (int l = 0; l < LANES; l++)
+        lane[l] = m;
+    for (; j + LANES <= n; j += LANES)
+        for (int l = 0; l < LANES; l++)
+            lane[l] = x[j + l] > lane[l] ? x[j + l] : lane[l];
+    for (int l = 0; l < LANES; l++)
+        m = lane[l] > m ? lane[l] : m;
+    for (; j < n; j++)
+        m = x[j] > m ? x[j] : m;
+    return m;
+}
+
+typedef struct {
+    const float *g, *x, *gamma;
+    float *out, *mean, *inv;
+    size_t rows, cols;
+    float eps;
+} NormBwdJob;
+
+/**
+ * Input gradient and row statistics of layer norm rows [start, end).
+ * @param data (void*) - NormBwdJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void layernorm_bwd_rows(void* data, size_t start, size_t end) {
+    const NormBwdJob* j = data;
+    size_t D            = j->cols;
+    float means[NORM_LANES], invs[NORM_LANES];
+    for (size_t r = start; r < end; r++) {
+        const float *xr = j->x + r * D, *gr = j->g + r * D, *gm = j->gamma;
+        float* dxr = j->out + r * D;
+        int lane   = norm_lane(j->x, (int)D, r, start, end, j->eps, means, invs);
+        float mean = means[lane], inv = invs[lane];
+        j->mean[r] = mean;
+        j->inv[r]  = inv;
+        float s1 = 0.0f, s2 = 0.0f;
+        for (size_t c = 0; c < D; c++) {
+            float dxhat = gm ? gr[c] * gm[c] : gr[c];
+            s1 += dxhat;
+            s2 += dxhat * ((xr[c] - mean) * inv);
+        }
+        float m1 = s1 / (float)D, m2 = s2 / (float)D;
+        for (size_t c = 0; c < D; c++) {
+            float xh    = (xr[c] - mean) * inv;
+            float dxhat = gm ? gr[c] * gm[c] : gr[c];
+            dxr[c]      = inv * (dxhat - m1 - xh * m2);
+        }
+    }
+}
+
+/**
+ * Weight and bias gradients of layer norm columns [start, end), after layernorm_bwd_rows.
+ * @param data (void*) - NormBwdJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void layernorm_bwd_columns(void* data, size_t start, size_t end) {
+    const NormBwdJob* j    = data;
+    size_t D               = j->cols;
+    float* restrict dgamma = j->out + j->rows * D, * restrict dbeta = dgamma + D;
+    for (size_t c = start; c < end; c++)
+        dgamma[c] = dbeta[c] = 0.0f;
+    for (size_t r = 0; r < j->rows; r++) {
+        const float *xr = j->x + r * D, *gr = j->g + r * D;
+        float mean = j->mean[r], inv = j->inv[r];
+        for (size_t c = start; c < end; c++) {
+            dgamma[c] += gr[c] * ((xr[c] - mean) * inv);
+            dbeta[c] += gr[c];
+        }
+    }
+}
+
+/**
+ * Pack the input, weight and bias gradients of a layer norm node into its flat output.
+ * @param node (const struct IRNode*)
+ * @param in (const float* const*)
+ * @param out_f (float*)
+ * @return (bool) false when out of memory
+ */
+static bool layernorm_bwd_f32(const struct IRNode* node, const float* const* in, float* out_f) {
+    const Tensor* x = node->inputs[1];
+    NormBwdJob job  = {in[0], in[1], in[2], out_f, .cols = (size_t)x->shape[x->ndim - 1]};
+    job.eps         = ((const LayerNormUOpParams*)node->params)->eps;
+    job.rows        = x->numel / job.cols;
+    job.mean        = cml_malloc((2 * job.rows + 1) * sizeof(float));
+    if (!job.mean)
+        return false;
+    job.inv = job.mean + job.rows;
+    cpu_parallel(layernorm_bwd_rows, &job, job.rows, x->numel);
+    cpu_parallel(layernorm_bwd_columns, &job, job.cols, x->numel);
+    cml_free(job.mean);
+    return true;
+}
+
 typedef struct {
     const float *g, *x, *weight, *bias, *sums;
     const float* const* in;
@@ -3650,6 +3757,180 @@ static void max_reduce_bwd_task(void* data, size_t start, size_t end) {
         }
 }
 
+#define SDPA_ROWS 64
+
+typedef struct {
+    size_t batch, head;
+    int ld;
+} HeadLayout;
+
+typedef struct {
+    const struct IRNode* node;
+    const float* const* in;
+    float* out;
+    CMLBlasContext* blas;
+    HeadLayout q, k, v, o;
+    size_t heads, blocks;
+    int Sq, Sk, Dq, Dv;
+    atomic_bool failed;
+} SdpaJob;
+
+/**
+ * Layout of [B, H, S, D] rows, or of the same rows packed as [B, S, H * D].
+ * @param packed (bool)
+ * @param heads (size_t)
+ * @param rows (int)
+ * @param width (int)
+ * @return (HeadLayout)
+ */
+static HeadLayout head_layout(bool packed, size_t heads, int rows, int width) {
+    size_t head = (size_t)width * (packed ? 1 : (size_t)rows);
+    return (HeadLayout){heads * (size_t)rows * (size_t)width, head,
+                        packed ? (int)heads * width : width};
+}
+
+/**
+ * Turn the attention scores of query rows [first, first + rows) of one head into probabilities.
+ * @param j (const SdpaJob*)
+ * @param b (int)
+ * @param h (int)
+ * @param first (int)
+ * @param rows (int)
+ * @param s (float*) - rows * Sk scores
+ * @return (void)
+ */
+static void sdpa_probs(const SdpaJob* j, int b, int h, int first, int rows, float* s) {
+    const SDPAUOpParams* p = (const SDPAUOpParams*)j->node->params;
+    int bias_at            = p->has_mask ? 4 : 3;
+    const float* mask      = p->has_mask ? j->in[3] : NULL;
+    const float* bias      = p->has_bias ? j->in[bias_at] : NULL;
+    for (int r = 0; r < rows; r++, s += j->Sk) {
+        for (int c = 0; bias && c < j->Sk; c++)
+            s[c] += bias[sdpa_bcast_index(j->node->inputs[bias_at], b, h, first + r, c)];
+        for (int c = 0; mask && c < j->Sk; c++)
+            if (mask[sdpa_bcast_index(j->node->inputs[3], b, h, first + r, c)] != 0.0f)
+                s[c] = -1e9f;
+        float top = softmax_row_max(s, j->Sk), sum;
+        exp_shifted(s, s, (size_t)j->Sk, top > -1e30f ? top : -1e30f);
+        reduce_slab_f32(UOP_SUM, s, (size_t)j->Sk, 1, 1, &sum);
+        float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        for (int c = 0; c < j->Sk; c++)
+            s[c] *= inv;
+    }
+}
+
+/**
+ * Attend with blocks [start, end) of up to SDPA_ROWS query rows each.
+ * @param data (void*) - SdpaJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void sdpa_task(void* data, size_t start, size_t end) {
+    SdpaJob* j    = data;
+    float scale   = ((const SDPAUOpParams*)j->node->params)->scale;
+    float* scores = cml_malloc((size_t)SDPA_ROWS * (size_t)j->Sk * sizeof(float));
+    if (!scores) {
+        atomic_store(&j->failed, true);
+        return;
+    }
+    for (size_t u = start; u < end; u++) {
+        size_t b = u / j->blocks / j->heads, h = u / j->blocks % j->heads;
+        int first      = (int)(u % j->blocks) * SDPA_ROWS;
+        int rows       = j->Sq - first < SDPA_ROWS ? j->Sq - first : SDPA_ROWS;
+        const float* q = j->in[0] + b * j->q.batch + h * j->q.head + (size_t)first * j->q.ld;
+        const float* k = j->in[1] + b * j->k.batch + h * j->k.head;
+        const float* v = j->in[2] + b * j->v.batch + h * j->v.head;
+        float* o       = j->out + b * j->o.batch + h * j->o.head + (size_t)first * j->o.ld;
+        CMLGemm dots   = {q,       k,     scores, rows, j->Sk, j->Dq, j->q.ld,
+                          j->k.ld, j->Sk, scale,  0.0f, false, true};
+        CMLGemm mix    = {scores,  v,       o,    rows, j->Dv, j->Sk, j->Sk,
+                          j->v.ld, j->o.ld, 1.0f, 0.0f, false, false};
+        cml_blas_sgemm_ld(j->blas, &dots);
+        sdpa_probs(j, (int)b, (int)h, first, rows, scores);
+        cml_blas_sgemm_ld(j->blas, &mix);
+    }
+    cml_free(scores);
+}
+
+/**
+ * Scaled dot-product attention, one pool task per run of query blocks.
+ * @param node (const struct IRNode*)
+ * @param in (const float* const*)
+ * @param out_f (float*)
+ * @return (bool) false when out of memory
+ */
+static bool sdpa_f32(const struct IRNode* node, const float* const* in, float* out_f) {
+    const Tensor *q = node->inputs[0], *k = node->inputs[1], *v = node->inputs[2];
+    int packed  = ((const SDPAUOpParams*)node->params)->packed_heads;
+    size_t H    = (size_t)(packed ? packed : q->shape[1]);
+    int rows_at = packed ? 1 : 2, last = q->ndim - 1;
+    SdpaJob j = {.node = node, .in = in, .out = out_f, .blas = get_blas_context(), .heads = H};
+    j.Sq      = q->shape[rows_at];
+    j.Sk      = k->shape[rows_at];
+    j.Dq      = q->shape[last] / (packed ? packed : 1);
+    j.Dv      = v->shape[last] / (packed ? packed : 1);
+    j.blocks  = ((size_t)j.Sq + SDPA_ROWS - 1) / SDPA_ROWS;
+    j.q       = head_layout(packed, H, j.Sq, j.Dq);
+    j.k       = head_layout(packed, H, j.Sk, j.Dq);
+    j.v       = head_layout(packed, H, j.Sk, j.Dv);
+    j.o       = head_layout(packed, H, j.Sq, j.Dv);
+
+    size_t units = (size_t)q->shape[0] * H * j.blocks;
+    if (cml_blas_serial_begin(j.blas)) {
+        cpu_parallel(sdpa_task, &j, units, q->numel * (size_t)j.Sk);
+        cml_blas_serial_end(j.blas);
+    } else {
+        sdpa_task(&j, 0, units);
+    }
+    return !atomic_load(&j.failed);
+}
+
+/**
+ * Reset gate, update gate and candidate state of n GRU units whose gate blocks lie H apart.
+ * @param ih (const float*)
+ * @param hh (const float*)
+ * @param H (size_t)
+ * @param n (size_t) - at most FE_BLK
+ * @param r (float*)
+ * @param z (float*)
+ * @param c (float*)
+ * @return (void)
+ */
+static void gru_gates(const float* ih, const float* hh, size_t H, size_t n, float* restrict r,
+                      float* restrict z, float* restrict c) {
+    simd_add_f32(ih, hh, r, n);
+    simd_sigmoid_f32(r, r, n);
+    simd_add_f32(ih + H, hh + H, z, n);
+    simd_sigmoid_f32(z, z, n);
+    for (size_t i = 0; i < n; i++)
+        c[i] = ih[2 * H + i] + r[i] * hh[2 * H + i];
+    simd_tanh_f32(c, c, n);
+}
+
+typedef struct {
+    float i[FE_BLK], f[FE_BLK], g[FE_BLK], o[FE_BLK], c[FE_BLK], tc[FE_BLK];
+} LstmGates;
+
+/**
+ * Gates, new cell state and its tanh for n LSTM units whose gate blocks lie H apart.
+ * @param gates (const float*)
+ * @param c_prev (const float*)
+ * @param H (size_t)
+ * @param n (size_t) - at most FE_BLK
+ * @param s (LstmGates*)
+ * @return (void)
+ */
+static void lstm_gates(const float* gates, const float* c_prev, size_t H, size_t n, LstmGates* s) {
+    simd_sigmoid_f32(gates, s->i, n);
+    simd_sigmoid_f32(gates + H, s->f, n);
+    simd_tanh_f32(gates + 2 * H, s->g, n);
+    simd_sigmoid_f32(gates + 3 * H, s->o, n);
+    for (size_t i = 0; i < n; i++)
+        s->c[i] = s->f[i] * c_prev[i] + s->i[i] * s->g[i];
+    simd_tanh_f32(s->c, s->tc, n);
+}
+
 /**
  * Evaluate a recurrent cell, normalisation, softmax or attention node on f32 operands.
  * @param node (struct IRNode*)
@@ -3664,117 +3945,100 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
     const Tensor* out = node->output;
     switch (node->type) {
     case UOP_GRU_CELL: {
-        const float *ih = in[0], *hh = in[1], *hd = in[2];
-        int B = node->inputs[0]->shape[0];
-        int H = (int)out->shape[1];
-        for (int b = 0; b < B; b++) {
-            const float* ihb = ih + (size_t)b * 3 * H;
-            const float* hhb = hh + (size_t)b * 3 * H;
-            const float* hdb = hd + (size_t)b * H;
-            float* ob        = out_f + (size_t)b * H;
-            for (int j = 0; j < H; j++) {
-                float r = 1.0f / (1.0f + expf(-(ihb[j] + hhb[j])));
-                float z = 1.0f / (1.0f + expf(-(ihb[H + j] + hhb[H + j])));
-                float n = tanhf(ihb[2 * H + j] + r * hhb[2 * H + j]);
-                ob[j]   = n + z * (hdb[j] - n);
+        size_t H = (size_t)out->shape[1];
+        for (size_t b = lo; b < hi; b++)
+            for (size_t j = 0; j < H; j += FE_BLK) {
+                const float* hd = in[2] + b * H + j;
+                float* ob       = out_f + b * H + j;
+                float r[FE_BLK], z[FE_BLK], c[FE_BLK];
+                size_t n = H - j < FE_BLK ? H - j : FE_BLK;
+                gru_gates(in[0] + b * 3 * H + j, in[1] + b * 3 * H + j, H, n, r, z, c);
+                for (size_t i = 0; i < n; i++)
+                    ob[i] = c[i] + z[i] * (hd[i] - c[i]);
             }
-        }
         break;
     }
 
     case UOP_GRU_CELL_BWD: {
-        const float *g = in[0], *ih = in[1], *hh = in[2], *hd = in[3];
-        int B = node->inputs[0]->shape[0];
-        int H = node->inputs[0]->shape[1];
-        for (int b = 0; b < B; b++) {
-            const float* gb  = g + (size_t)b * H;
-            const float* ihb = ih + (size_t)b * 3 * H;
-            const float* hhb = hh + (size_t)b * 3 * H;
-            const float* hdb = hd + (size_t)b * H;
-            float* ob        = out_f + (size_t)b * 7 * H;
-            for (int j = 0; j < H; j++) {
-                float r       = 1.0f / (1.0f + expf(-(ihb[j] + hhb[j])));
-                float z       = 1.0f / (1.0f + expf(-(ihb[H + j] + hhb[H + j])));
-                float n       = tanhf(ihb[2 * H + j] + r * hhb[2 * H + j]);
-                float gj      = gb[j];
-                float dn      = gj * (1.0f - z);
-                float dz      = gj * (hdb[j] - n);
-                float dhidden = gj * z;
-                float d_an    = dn * (1.0f - n * n);
-                float dr      = d_an * hhb[2 * H + j];
-                float d_az    = dz * z * (1.0f - z);
-                float d_ar    = dr * r * (1.0f - r);
-                ob[j]         = d_ar;
-                ob[H + j]     = d_az;
-                ob[2 * H + j] = d_an;
-                ob[3 * H + j] = d_ar;
-                ob[4 * H + j] = d_az;
-                ob[5 * H + j] = d_an * r;
-                ob[6 * H + j] = dhidden;
+        size_t H = (size_t)node->inputs[0]->shape[1];
+        for (size_t b = lo; b < hi; b++)
+            for (size_t j = 0; j < H; j += FE_BLK) {
+                const float* g  = in[0] + b * H + j;
+                const float* hh = in[2] + b * 3 * H + j;
+                const float* hd = in[3] + b * H + j;
+                float d[7][FE_BLK];
+                float r[FE_BLK], z[FE_BLK], c[FE_BLK];
+                size_t n = H - j < FE_BLK ? H - j : FE_BLK;
+                gru_gates(in[1] + b * 3 * H + j, hh, H, n, r, z, c);
+                for (size_t i = 0; i < n; i++) {
+                    float dc   = g[i] * (1.0f - z[i]);
+                    float dz   = g[i] * (hd[i] - c[i]);
+                    float d_ac = dc * (1.0f - c[i] * c[i]);
+                    float dr   = d_ac * hh[2 * H + i];
+                    float d_az = dz * z[i] * (1.0f - z[i]);
+                    float d_ar = dr * r[i] * (1.0f - r[i]);
+                    d[0][i]    = d_ar;
+                    d[1][i]    = d_az;
+                    d[2][i]    = d_ac;
+                    d[3][i]    = d_ar;
+                    d[4][i]    = d_az;
+                    d[5][i]    = d_ac * r[i];
+                    d[6][i]    = g[i] * z[i];
+                }
+                for (int k = 0; k < 7; k++)
+                    memcpy(out_f + (b * 7 + k) * H + j, d[k], n * sizeof(float));
             }
-        }
         break;
     }
 
     case UOP_LSTM_CELL: {
-        const float *ga = in[0], *cp = in[1];
-        int B = node->inputs[1]->shape[0];
-        int H = node->inputs[1]->shape[1];
-        for (int b = 0; b < B; b++) {
-            const float* gb = ga + (size_t)b * 4 * H;
-            const float* cb = cp + (size_t)b * H;
-            float* ob       = out_f + (size_t)b * 2 * H;
-            for (int j = 0; j < H; j++) {
-                float ig  = 1.0f / (1.0f + expf(-gb[j]));
-                float fg  = 1.0f / (1.0f + expf(-gb[H + j]));
-                float gg  = tanhf(gb[2 * H + j]);
-                float og  = 1.0f / (1.0f + expf(-gb[3 * H + j]));
-                float cn  = fg * cb[j] + ig * gg;
-                ob[j]     = og * tanhf(cn);
-                ob[H + j] = cn;
+        size_t H = (size_t)node->inputs[1]->shape[1];
+        for (size_t b = lo; b < hi; b++)
+            for (size_t j = 0; j < H; j += FE_BLK) {
+                float* ob = out_f + b * 2 * H + j;
+                LstmGates s;
+                size_t n = H - j < FE_BLK ? H - j : FE_BLK;
+                lstm_gates(in[0] + b * 4 * H + j, in[1] + b * H + j, H, n, &s);
+                for (size_t i = 0; i < n; i++) {
+                    ob[i]     = s.o[i] * s.tc[i];
+                    ob[H + i] = s.c[i];
+                }
             }
-        }
         break;
     }
 
     case UOP_LSTM_CELL_BWD: {
-        const float *gp = in[0], *ga = in[1], *cp = in[2];
-        int B = node->inputs[2]->shape[0];
-        int H = node->inputs[2]->shape[1];
-        for (int b = 0; b < B; b++) {
-            const float* gpb = gp + (size_t)b * 2 * H;
-            const float* gb  = ga + (size_t)b * 4 * H;
-            const float* cb  = cp + (size_t)b * H;
-            float* ob        = out_f + (size_t)b * 5 * H;
-            for (int j = 0; j < H; j++) {
-                float ig      = 1.0f / (1.0f + expf(-gb[j]));
-                float fg      = 1.0f / (1.0f + expf(-gb[H + j]));
-                float gg      = tanhf(gb[2 * H + j]);
-                float og      = 1.0f / (1.0f + expf(-gb[3 * H + j]));
-                float cn      = fg * cb[j] + ig * gg;
-                float tc      = tanhf(cn);
-                float gh      = gpb[j];
-                float gc      = gpb[H + j];
-                float do_     = gh * tc;
-                float dtc     = gh * og;
-                float dcnew   = gc + dtc * (1.0f - tc * tc);
-                float df      = dcnew * cb[j];
-                float di      = dcnew * gg;
-                float dg      = dcnew * ig;
-                ob[j]         = di * ig * (1.0f - ig);
-                ob[H + j]     = df * fg * (1.0f - fg);
-                ob[2 * H + j] = dg * (1.0f - gg * gg);
-                ob[3 * H + j] = do_ * og * (1.0f - og);
-                ob[4 * H + j] = dcnew * fg;
+        size_t H = (size_t)node->inputs[2]->shape[1];
+        for (size_t b = lo; b < hi; b++)
+            for (size_t j = 0; j < H; j += FE_BLK) {
+                const float* gh = in[0] + b * 2 * H + j;
+                const float* cb = in[2] + b * H + j;
+                float d[5][FE_BLK];
+                LstmGates s;
+                size_t n = H - j < FE_BLK ? H - j : FE_BLK;
+                lstm_gates(in[1] + b * 4 * H + j, cb, H, n, &s);
+                for (size_t i = 0; i < n; i++) {
+                    float do_   = gh[i] * s.tc[i];
+                    float dtc   = gh[i] * s.o[i];
+                    float dcnew = gh[H + i] + dtc * (1.0f - s.tc[i] * s.tc[i]);
+                    float df    = dcnew * cb[i];
+                    float di    = dcnew * s.g[i];
+                    float dg    = dcnew * s.i[i];
+                    d[0][i]     = di * s.i[i] * (1.0f - s.i[i]);
+                    d[1][i]     = df * s.f[i] * (1.0f - s.f[i]);
+                    d[2][i]     = dg * (1.0f - s.g[i] * s.g[i]);
+                    d[3][i]     = do_ * s.o[i] * (1.0f - s.o[i]);
+                    d[4][i]     = dcnew * s.f[i];
+                }
+                for (int k = 0; k < 5; k++)
+                    memcpy(out_f + (b * 5 + k) * H + j, d[k], n * sizeof(float));
             }
-        }
         break;
     }
 
     case UOP_RNN_CELL: {
-        const float *ih = in[0], *hh = in[1];
-        for (size_t i = 0; i < out->numel; i++)
-            out_f[i] = tanhf(ih[i] + hh[i]);
+        simd_add_f32(in[0], in[1], out_f, out->numel);
+        simd_tanh_f32(out_f, out_f, out->numel);
         break;
     }
 
@@ -3798,44 +4062,6 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
             for (int j = 0; j < D; j++) {
                 float xh = (xr[j] - mean) * inv;
                 yr[j]    = gm ? xh * gm[j] + (bt ? bt[j] : 0.0f) : xh;
-            }
-        }
-        break;
-    }
-
-    case UOP_LAYERNORM_BWD: {
-        const LayerNormUOpParams* p = (const LayerNormUOpParams*)node->params;
-        const float *g = in[0], *x = in[1], *gm = in[2];
-        int D         = node->inputs[1]->shape[node->inputs[1]->ndim - 1];
-        size_t rows   = node->inputs[1]->numel / (size_t)D;
-        float* dx     = out_f;
-        float* dgamma = out_f + rows * (size_t)D;
-        float* dbeta  = dgamma + D;
-        for (int j = 0; j < D; j++) {
-            dgamma[j] = 0.0f;
-            dbeta[j]  = 0.0f;
-        }
-        float means[NORM_LANES], invs[NORM_LANES];
-        for (size_t r = 0; r < rows; r++) {
-            const float* xr = x + r * D;
-            const float* gr = g + r * D;
-            float* dxr      = dx + r * D;
-            int lane        = norm_lane(x, D, r, 0, rows, p->eps, means, invs);
-            float mean = means[lane], inv = invs[lane];
-            float s1 = 0.0f, s2 = 0.0f;
-            for (int j = 0; j < D; j++) {
-                float xh    = (xr[j] - mean) * inv;
-                float dxhat = gm ? gr[j] * gm[j] : gr[j];
-                s1 += dxhat;
-                s2 += dxhat * xh;
-                dgamma[j] += gr[j] * xh;
-                dbeta[j] += gr[j];
-            }
-            float m1 = s1 / (float)D, m2 = s2 / (float)D;
-            for (int j = 0; j < D; j++) {
-                float xh    = (xr[j] - mean) * inv;
-                float dxhat = gm ? gr[j] * gm[j] : gr[j];
-                dxr[j]      = inv * (dxhat - m1 - xh * m2);
             }
         }
         break;
@@ -3898,16 +4124,11 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
         for (size_t r = lo; r < hi; r++) {
             const float* xr = x + r * D;
             float* yr       = out_f + r * D;
-            float m         = xr[0];
-            for (int j = 1; j < D; j++)
-                if (xr[j] > m)
-                    m = xr[j];
+            float m         = softmax_row_max(xr, D);
+            exp_shifted(xr, yr, (size_t)D, m);
             float s = 0.0f;
-            for (int j = 0; j < D; j++) {
-                float e = expf(xr[j] - m);
-                yr[j]   = e;
-                s += e;
-            }
+            for (int j = 0; j < D; j++)
+                s += yr[j];
             float inv = (s > 0.0f) ? 1.0f / s : 0.0f;
             for (int j = 0; j < D; j++)
                 yr[j] *= inv;
@@ -3937,13 +4158,15 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
         for (size_t r = lo; r < hi; r++) {
             const float* xr = x + r * D;
             float* yr       = out_f + r * D;
-            float m         = xr[0];
-            for (int j = 1; j < D; j++)
-                if (xr[j] > m)
-                    m = xr[j];
-            float s = 0.0f;
-            for (int j = 0; j < D; j++)
-                s += expf(xr[j] - m);
+            float m         = softmax_row_max(xr, D);
+            float s         = 0.0f;
+            for (int j = 0; j < D; j += FE_BLK) {
+                float e[FE_BLK];
+                int n = D - j < FE_BLK ? D - j : FE_BLK;
+                exp_shifted(xr + j, e, (size_t)n, m);
+                for (int i = 0; i < n; i++)
+                    s += e[i];
+            }
             float logs = logf(s);
             for (int j = 0; j < D; j++)
                 yr[j] = (xr[j] - m) - logs;
@@ -3961,58 +4184,13 @@ static void composite_f32(struct IRNode* node, const float* const* in, float* ou
             float sum       = 0.0f;
             for (int j = 0; j < D; j++)
                 sum += gr[j];
-            for (int j = 0; j < D; j++)
-                dxr[j] = gr[j] - expf(yr[j]) * sum;
-        }
-        break;
-    }
-
-    case UOP_SDPA: {
-        const SDPAUOpParams* p = (const SDPAUOpParams*)node->params;
-        const float *q = in[0], *k = in[1], *v = in[2];
-        int bias_at       = p->has_mask ? 4 : 3;
-        const float* mask = p->has_mask ? in[3] : NULL;
-        const float* bias = p->has_bias ? in[bias_at] : NULL;
-        int H             = node->inputs[0]->shape[1];
-        int Sq            = node->inputs[0]->shape[2];
-        int Dq            = node->inputs[0]->shape[3];
-        int Sk            = node->inputs[1]->shape[2];
-        int Dv            = node->inputs[2]->shape[3];
-        float scale       = p->scale;
-        for (size_t r = lo; r < hi; r++) {
-            size_t bh        = r / Sq;
-            int b            = (int)(bh / H);
-            int h            = (int)(bh % H);
-            int sq           = (int)(r % Sq);
-            const float* kbh = k + (bh * Sk) * Dq;
-            const float* vbh = v + (bh * Sk) * Dv;
-            const float* qr  = q + r * Dq;
-            float* orow      = out_f + r * Dv;
-            float m = -1e30f, l = 0.0f;
-            for (int d = 0; d < Dv; d++)
-                orow[d] = 0.0f;
-            for (int sk = 0; sk < Sk; sk++) {
-                const float* kr = kbh + (size_t)sk * Dq;
-                float dot       = 0.0f;
-                for (int d = 0; d < Dq; d++)
-                    dot += qr[d] * kr[d];
-                float s = dot * scale;
-                if (bias)
-                    s += bias[sdpa_bcast_index(node->inputs[bias_at], b, h, sq, sk)];
-                if (mask && mask[sdpa_bcast_index(node->inputs[3], b, h, sq, sk)] != 0.0f)
-                    s = -1e9f;
-                float mnew      = (s > m) ? s : m;
-                float resc      = expf(m - mnew);
-                float pe        = expf(s - mnew);
-                l               = l * resc + pe;
-                const float* vr = vbh + (size_t)sk * Dv;
-                for (int d = 0; d < Dv; d++)
-                    orow[d] = orow[d] * resc + pe * vr[d];
-                m = mnew;
+            for (int j = 0; j < D; j += FE_BLK) {
+                float e[FE_BLK];
+                int n = D - j < FE_BLK ? D - j : FE_BLK;
+                simd_libm_exp_f32(yr + j, e, (size_t)n);
+                for (int i = 0; i < n; i++)
+                    dxr[j + i] = gr[j + i] - (e[i] != e[i] ? e[i] : e[i] * sum);
             }
-            float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
-            for (int d = 0; d < Dv; d++)
-                orow[d] *= inv;
         }
         break;
     }
@@ -4055,8 +4233,11 @@ static size_t composite_rows(const struct IRNode* node) {
     case UOP_LOG_SOFTMAX:
     case UOP_LOG_SOFTMAX_BWD:
         return x->numel / (size_t)x->shape[x->ndim - 1];
-    case UOP_SDPA:
-        return (size_t)x->shape[0] * x->shape[1] * x->shape[2];
+    case UOP_GRU_CELL:
+    case UOP_GRU_CELL_BWD:
+    case UOP_LSTM_CELL:
+    case UOP_LSTM_CELL_BWD:
+        return (size_t)x->shape[0];
     default:
         return 1;
     }
@@ -4116,19 +4297,21 @@ static int exec_composite_f32(struct IRNode* node, Tensor* out) {
     }
     if (ok) {
         size_t work = node->inputs[0]->numel;
-        if (node->type == UOP_SDPA)
-            work *= (size_t)node->inputs[1]->shape[2];
         if (node->type == UOP_SOFTMAX && node->params) {
             size_t outer;
             ReduceJob lanes = {.type = node->type, .in = in[0], .out = out_f};
             cml_lanes_of(node->inputs[0], ((const CumsumParams*)node->params)->dim, &outer,
                          &lanes.len, &lanes.inner);
             cpu_parallel(softmax_lanes_task, &lanes, outer * lanes.inner, work);
+        } else if (node->type == UOP_LAYERNORM_BWD) {
+            ok = layernorm_bwd_f32(node, in, out_f);
+        } else if (node->type == UOP_SDPA) {
+            ok = sdpa_f32(node, in, out_f);
         } else {
             CompositeJob job = {node, in, out_f};
             cpu_parallel(composite_task, &job, composite_rows(node), work);
         }
-        if (otmp)
+        if (ok && otmp)
             cml_cast_buffer(out_f, DTYPE_FLOAT32, out->data, out->dtype, out->numel);
     }
     for (int i = 0; i < n; i++)

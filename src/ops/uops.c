@@ -636,6 +636,7 @@ Tensor* uop_max_reduce_bwd(Tensor* grad, Tensor* x, Tensor* max, const ReducePar
     return build_node(UOP_MAX_REDUCE_BWD, (Tensor*[]){grad, x, max}, 3, &bwd, sizeof(bwd), x->shape,
                       x->ndim);
 }
+
 /**
  * Lazy mean reduction over `params` axes.
  * @param a (Tensor*)
@@ -3508,6 +3509,29 @@ Tensor* uop_pad_replicate(Tensor* a, int* pad_widths, int num_dims) {
 }
 
 /**
+ * Append the attention node over q, k, v and the optional mask and bias.
+ * @param qkv (Tensor* const*)
+ * @param mask (Tensor*)
+ * @param bias (Tensor*)
+ * @param scale (float)
+ * @param packed_heads (int)
+ * @param shape (int*)
+ * @param ndim (int)
+ * @return (Tensor*)
+ */
+static Tensor* build_sdpa(Tensor* const* qkv, Tensor* mask, Tensor* bias, float scale,
+                          int packed_heads, int* shape, int ndim) {
+    SDPAUOpParams params = {scale, mask != NULL, bias != NULL, packed_heads};
+    Tensor* inputs[5]    = {qkv[0], qkv[1], qkv[2]};
+    int ni               = 3;
+    if (mask)
+        inputs[ni++] = mask;
+    if (bias)
+        inputs[ni++] = bias;
+    return build_node(UOP_SDPA, inputs, ni, &params, sizeof(params), shape, ndim);
+}
+
+/**
  * Fused scaled-dot-product attention (UOP_SDPA). q,k,v are [B,H,S,D].
  * @param q (Tensor*)
  * @param k (Tensor*)
@@ -3538,15 +3562,18 @@ Tensor* uop_sdpa(Tensor* q, Tensor* k, Tensor* v, Tensor* mask, Tensor* bias, fl
                 uop_where(&(WhereParams){mask, uop_fill(score->shape, score->ndim, -1e9f), score});
         return score ? uop_matmul(uop_softmax_lastdim(score), v) : NULL;
     }
-    SDPAUOpParams params = {.scale = scale, .has_mask = mask != NULL, .has_bias = bias != NULL};
-    Tensor* inputs[5]    = {q, k, v, NULL, NULL};
-    int ni               = 3;
-    if (mask)
-        inputs[ni++] = mask;
-    if (bias)
-        inputs[ni++] = bias;
     int out_shape[] = {q->shape[0], q->shape[1], q->shape[2], v->shape[3]};
-    return build_node(UOP_SDPA, inputs, ni, &params, sizeof(params), out_shape, 4);
+    return build_sdpa((Tensor*[]){q, k, v}, mask, bias, scale, 0, out_shape, 4);
+}
+
+Tensor* uop_sdpa_packed(Tensor* q, Tensor* k, Tensor* v, int heads, Tensor* mask, Tensor* bias) {
+    if (!q || !k || !v || heads <= 0 || q->ndim != 3 || k->ndim != 3 || v->ndim != 3 ||
+        q->shape[2] != k->shape[2] || k->shape[1] != v->shape[1] || q->shape[2] % heads ||
+        v->shape[2] % heads || k->shape[0] != q->shape[0] || v->shape[0] != q->shape[0])
+        CML_ERR_NULL("uop_sdpa_packed: q/k/v must be matching [B,S,H*D] tensors");
+    int out_shape[] = {q->shape[0], q->shape[1], v->shape[2]};
+    float scale     = 1.0f / sqrtf((float)(q->shape[2] / heads));
+    return build_sdpa((Tensor*[]){q, k, v}, mask, bias, scale, heads, out_shape, 3);
 }
 
 /**

@@ -198,6 +198,59 @@ static int check_bf16(void) {
     return ok;
 }
 
+#define PACKED_H 2
+#define PACKED_S 70
+#define PACKED_D 12
+#define PACKED_N (2 * PACKED_S * PACKED_D)
+
+/**
+ * Attention over [2, S, H * D] operands with the heads packed or split out, and its gradients.
+ * @param packed (bool)
+ * @param causal (bool)
+ * @param out (float*) - PACKED_N outputs, then the q, k and v gradients
+ * @return (void)
+ */
+static void run_packed(bool packed, bool causal, float* out) {
+    static float x[3 * PACKED_N], m[PACKED_S * PACKED_S];
+    for (int i = 0; i < 3 * PACKED_N; i++)
+        x[i] = 0.07f * (float)((i * 31) % 41 - 20);
+    for (int i = 0; i < PACKED_S * PACKED_S; i++)
+        m[i] = i % PACKED_S > i / PACKED_S;
+    int shape[] = {2, PACKED_S, PACKED_D}, square[] = {1, 1, PACKED_S, PACKED_S};
+    int heads[] = {2, PACKED_S, PACKED_H, PACKED_D / PACKED_H}, swap[] = {0, 2, 1, 3};
+    Tensor *leaf[3], *op[3], *mask = causal ? cml_tensor(m, square, 4, &cpu_f32) : NULL;
+    for (int i = 0; i < 3; i++) {
+        leaf[i]                = cml_tensor(x + i * PACKED_N, shape, 3, &cpu_f32);
+        leaf[i]->requires_grad = true;
+        op[i]                  = packed ? leaf[i]
+                                        : uop_permute(uop_reshape(leaf[i], &(ReshapeParams){heads, 4}),
+                                                      &(PermuteParams){swap, 4});
+    }
+    Tensor* y = packed ? uop_sdpa_packed(op[0], op[1], op[2], PACKED_H, mask, NULL)
+                       : uop_scaled_dot_product_attention(op[0], op[1], op[2], mask);
+    if (!packed)
+        y = uop_reshape(uop_permute(y, &(PermuteParams){swap, 4}), &(ReshapeParams){shape, 3});
+    memcpy(out, tensor_data_ptr(y), PACKED_N * sizeof(float));
+    tensor_backward(uop_sum(uop_mul(y, y), &(ReduceParams){0}), NULL, false, false);
+    for (int i = 0; i < 3; i++)
+        copy_grad(out + (i + 1) * PACKED_N, leaf[i], PACKED_N);
+    cml_reset_ir_context();
+}
+
+/**
+ * Packed-head attention and its gradients match splitting the heads out first.
+ * @param causal (bool)
+ * @return (int)
+ */
+static int check_packed(bool causal) {
+    static float split[4 * PACKED_N], packed[4 * PACKED_N];
+    run_packed(false, causal, split);
+    run_packed(true, causal, packed);
+    int ok = arrays_close(packed, split, 4 * PACKED_N, 1e-4f);
+    printf("  %-16s packed-vs-split %s\n", causal ? "causal" : "plain", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(void) {
     cml_init();
     init_data();
@@ -211,6 +264,8 @@ int main(void) {
     ok &= check_grad("mask", 1, 0);
     ok &= check_grad("bias", 0, 1);
     ok &= check_bf16();
+    ok &= check_packed(false);
+    ok &= check_packed(true);
     printf(ok ? "Fused SDPA equivalence holds.\n" : "FAILED.\n");
     return ok ? 0 : 1;
 }

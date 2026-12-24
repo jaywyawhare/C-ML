@@ -1743,6 +1743,27 @@ static CMLVjpFn grad_pm_match(CMLGraph_t ir, struct IRNode* nd) {
 }
 
 /**
+ * Split packed [B, S, H * D] attention operands into [B, H, S, D].
+ * @param x (Tensor*)
+ * @param heads (int)
+ * @return (Tensor*)
+ */
+static Tensor* ad_split_heads(Tensor* x, int heads) {
+    int split[4] = {x->shape[0], x->shape[1], heads, x->shape[2] / heads};
+    return ad_permute(ad_reshape(x, split, 4), (int[]){0, 2, 1, 3}, 4);
+}
+
+/**
+ * Pack a [B, H, S, D] gradient back into the [B, S, H * D] shape of its operand.
+ * @param g (Tensor*)
+ * @param like (const Tensor*)
+ * @return (Tensor*)
+ */
+static Tensor* ad_merge_heads(Tensor* g, const Tensor* like) {
+    return ad_reshape(ad_permute(g, (int[]){0, 2, 1, 3}, 4), like->shape, like->ndim);
+}
+
+/**
  * Row `row` of a stacked [2, C] tensor, reshaped like `like`.
  * @param pair (Tensor*)
  * @param row (int)
@@ -2147,8 +2168,16 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         Tensor* bias = (sp && sp->has_bias) ? nd->inputs[sp->has_mask ? 4 : 3] : NULL;
         float scale  = sp ? sp->scale : 1.0f;
         int swap[4]  = {0, 1, 3, 2};
-        Tensor* kt   = ad_permute(k, swap, 4);
-        Tensor* qk   = uop_matmul(q, kt);
+        int heads    = sp ? sp->packed_heads : 0;
+        Tensor *q0 = q, *k0 = k, *v0 = v;
+        if (heads) {
+            q = ad_split_heads(q, heads);
+            k = ad_split_heads(k, heads);
+            v = ad_split_heads(v, heads);
+            g = ad_split_heads(g, heads);
+        }
+        Tensor* kt = ad_permute(k, swap, 4);
+        Tensor* qk = uop_matmul(q, kt);
         if (!qk)
             break;
         Tensor* sc = uop_mul(qk, ad_k(qk, scale));
@@ -2163,9 +2192,12 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         if (mask)
             ds = uop_masked_fill(ds, mask, 0.0f);
         Tensor* dscores = uop_mul(ds, ad_k(ds, scale));
-        gm_accum(m, q, unbroadcast(uop_matmul(dscores, k), q->shape, q->ndim));
-        gm_accum(m, k, unbroadcast(uop_matmul(ad_permute(dscores, swap, 4), q), k->shape, k->ndim));
-        gm_accum(m, v, unbroadcast(dV, v->shape, v->ndim));
+        Tensor* dQ      = unbroadcast(uop_matmul(dscores, k), q->shape, q->ndim);
+        Tensor* dK = unbroadcast(uop_matmul(ad_permute(dscores, swap, 4), q), k->shape, k->ndim);
+        dV         = unbroadcast(dV, v->shape, v->ndim);
+        gm_accum(m, q0, heads ? ad_merge_heads(dQ, q0) : dQ);
+        gm_accum(m, k0, heads ? ad_merge_heads(dK, k0) : dK);
+        gm_accum(m, v0, heads ? ad_merge_heads(dV, v0) : dV);
         if (bias)
             gm_accum(m, bias, unbroadcast(ds, bias->shape, bias->ndim));
         break;

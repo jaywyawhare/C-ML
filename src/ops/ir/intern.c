@@ -457,6 +457,7 @@ static uint64_t node_code_hash(uint64_t h, const struct IRNode* node) {
         CODE_FOLD(p->scale);
         CODE_FOLD(p->has_mask);
         CODE_FOLD(p->has_bias);
+        CODE_FOLD(p->packed_heads);
         break;
     }
     case UOP_WHERE:

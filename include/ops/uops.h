@@ -1032,6 +1032,7 @@ typedef struct {
     float scale;
     bool has_mask;
     bool has_bias;
+    int packed_heads;
 } SDPAUOpParams;
 
 /**
@@ -1075,6 +1076,18 @@ Tensor* uop_max_reduce_bwd(Tensor* grad, Tensor* x, Tensor* max, const ReducePar
  * @return (Tensor*)
  */
 Tensor* uop_sdpa(Tensor* q, Tensor* k, Tensor* v, Tensor* mask, Tensor* bias, float scale);
+
+/**
+ * Multi-head attention over projected float32 [B,S,H*D] operands, without splitting the heads out.
+ * @param q (Tensor*)
+ * @param k (Tensor*)
+ * @param v (Tensor*)
+ * @param heads (int) - stored as packed_heads, which is 0 for [B,H,S,D] operands
+ * @param mask (Tensor*) - broadcasts to [B,H,Sq,Sk]; nonzero entries are masked out
+ * @param bias (Tensor*) - broadcasts to [B,H,Sq,Sk]; gets no gradient
+ * @return (Tensor*)
+ */
+Tensor* uop_sdpa_packed(Tensor* q, Tensor* k, Tensor* v, int heads, Tensor* mask, Tensor* bias);
 
 typedef struct {
     int kernel_size;
