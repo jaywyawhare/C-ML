@@ -86,6 +86,30 @@ def test_groupnorm_parity():
         "groupnorm grad"
 
 
+def test_batchnorm2d_eval_matches_recorded_forward():
+    """Eval batch norm gives the same bits with and without gradient recording."""
+    layer = cnn.BatchNorm2d(5)
+    x = cml.Tensor(rs.randn(3, 5, 7, 6).astype(np.float32) * 3)
+    layer(x).numpy()
+    layer.eval()
+    recorded = layer(x).numpy()
+    with cml.no_grad():
+        plain = layer(x).numpy()
+    assert recorded.tobytes() == plain.tobytes()
+
+
+@pytest.mark.parametrize("batch,size,ic,oc", [(1, 4, 16, 5), (1, 7, 40, 61), (1, 14, 33, 24),
+                                              (3, 9, 16, 13), (2, 31, 17, 12)])
+def test_conv2d_small_images_and_odd_channels(batch, size, ic, oc):
+    """Few output tiles and partial channel chunks match torch."""
+    layer = cnn.Conv2d(ic, oc, 3, padding=1)
+    w, b = _params(layer)
+    x = rs.randn(batch, ic, size, size).astype(np.float32)
+    want = torch.nn.functional.conv2d(torch.tensor(x), torch.tensor(w), torch.tensor(b).reshape(-1),
+                                      padding=1)
+    assert np.allclose(layer(cml.Tensor(x)).numpy(), want.numpy(), atol=TOL)
+
+
 def test_batchnorm2d_training_parity():
     """Training-mode BN: the backward must flow through the batch mean/var (they
     depend on the input), not treat them as constants."""

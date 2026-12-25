@@ -190,6 +190,25 @@ static void batchnorm_defer_stats(BatchNormState* bn, Tensor* mean, Tensor* var,
 }
 
 /**
+ * BatchNorm by the running statistics in one pass when no gradient is recorded.
+ * @param bn (const BatchNormState*)
+ * @param x (Tensor*)
+ * @return (Tensor*) - NULL when the primitive ops must be used
+ */
+static Tensor* batchnorm_running(const BatchNormState* bn, Tensor* x) {
+    const Parameter *weight = bn->weight, *bias = bn->bias;
+    Tensor* in[5] = {x, bn->running_mean, bn->running_var, weight ? weight->tensor : NULL,
+                     bias ? bias->tensor : NULL};
+    int n         = weight ? 5 : 3;
+    if (x->numel == 0 || !weight != !bias || !cml_ir_targets_cpu())
+        return NULL;
+    for (int i = 0; i < n; i++)
+        if (in[i]->dtype != DTYPE_FLOAT32 || (autograd_is_grad_enabled() && in[i]->requires_grad))
+            return NULL;
+    return uop_channel_norm(CHANNEL_NORM_APPLY, in, n, 0, bn->eps);
+}
+
+/**
  * Shared BatchNorm forward: batch stats in training, running stats in eval, then the affine.
  * @param module (Module*)
  * @param input (Tensor*)
@@ -270,6 +289,9 @@ static Tensor* batchnorm_forward(Module* module, Tensor* input) {
             LOG_ERROR("%s: missing mean or variance tensor", module->name);
             return NULL;
         }
+        Tensor* fused = batchnorm_running(bn, input);
+        if (fused)
+            return fused;
         centered = uop_sub(input, uop_reshape_to(mean_tensor, stat_shape, input->ndim));
 
         int channel_shape[] = {channels};
