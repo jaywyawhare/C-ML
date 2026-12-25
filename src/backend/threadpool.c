@@ -15,6 +15,9 @@
 #include <stdint.h>
 #include "alloc/cml_allocator.h"
 
+#define CHUNKS_PER_THREAD 4
+#define CHUNK_LANES 8
+
 #define CLAIM_MAKE(gen, idx) (((uint64_t)(uint32_t)(gen) << 32) | (uint32_t)(idx))
 #define CLAIM_GEN(c) ((uint32_t)((c) >> 32))
 #define CLAIM_IDX(c) ((uint32_t)((c) & 0xffffffffu))
@@ -232,7 +235,20 @@ void threadpool_destroy(ThreadPool* pool) {
 }
 
 /**
- * Run func over [0, n) in at most one chunk per worker and wait; runs inline if the pool is busy.
+ * Items per chunk, in whole groups of CHUNK_LANES when there is one for every thread.
+ * @param n (size_t)
+ * @param threads (size_t)
+ * @return (size_t)
+ */
+static size_t pool_chunk_size(size_t n, size_t threads) {
+    size_t chunk = (n + threads * CHUNKS_PER_THREAD - 1) / (threads * CHUNKS_PER_THREAD);
+    if (n >= threads * CHUNK_LANES)
+        chunk = (chunk + CHUNK_LANES - 1) / CHUNK_LANES * CHUNK_LANES;
+    return chunk;
+}
+
+/**
+ * Run func over [0, n) in chunks the workers claim as they go; runs inline if the pool is busy.
  * @param pool (ThreadPool*)
  * @param func (TaskFunc)
  * @param data (void*)
@@ -257,8 +273,8 @@ void threadpool_parallel_for(ThreadPool* pool, TaskFunc func, void* data, size_t
     pool->func       = func;
     pool->data       = data;
     pool->total      = n;
-    pool->num_chunks = n < pool->num_threads ? n : pool->num_threads;
-    pool->chunk      = (n + pool->num_chunks - 1) / pool->num_chunks;
+    pool->chunk      = pool_chunk_size(n, pool->num_threads);
+    pool->num_chunks = (n + pool->chunk - 1) / pool->chunk;
     pool->generation++;
     atomic_store(&pool->done, CLAIM_MAKE((uint32_t)pool->generation, 0));
     atomic_store(&pool->claim, CLAIM_MAKE(pool->generation, 0));

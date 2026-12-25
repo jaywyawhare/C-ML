@@ -1176,12 +1176,11 @@ DEFINE_PARALLEL_UNARY(tan)
 typedef struct {
     const float* data;
     float* partial_sums;
-    size_t num_threads;
-    size_t chunk;
+    size_t n, chunk;
 } ParallelSumData;
 
 /**
- * Threadpool trampoline: sum one chunk and store it in the thread's partial-sum slot.
+ * Threadpool trampoline: sum parts [start, end) into their partial-sum slots.
  * @param data (void*)
  * @param start (size_t)
  * @param end (size_t)
@@ -1189,10 +1188,11 @@ typedef struct {
  */
 static void parallel_sum_task(void* data, size_t start, size_t end) {
     ParallelSumData* d = (ParallelSumData*)data;
-    float sum          = simd_sum_float(&d->data[start], end - start);
-    size_t idx         = d->chunk ? start / d->chunk : 0;
-    if (idx < d->num_threads)
-        d->partial_sums[idx] = sum;
+    for (size_t i = start; i < end; i++) {
+        size_t from        = i * d->chunk < d->n ? i * d->chunk : d->n;
+        size_t left        = d->n - from;
+        d->partial_sums[i] = simd_sum_float(d->data + from, left < d->chunk ? left : d->chunk);
+    }
 }
 
 /**
@@ -1216,8 +1216,8 @@ float simd_sum_f32_parallel(const float* data, size_t n) {
     if (!partial_sums)
         return simd_sum_float(data, n);
     size_t chunk          = (n + num_threads - 1) / num_threads;
-    ParallelSumData pdata = {data, partial_sums, num_threads, chunk};
-    threadpool_parallel_for(pool, parallel_sum_task, &pdata, n);
+    ParallelSumData pdata = {data, partial_sums, n, chunk};
+    threadpool_parallel_for(pool, parallel_sum_task, &pdata, num_threads);
     float total = 0.0f;
     for (size_t i = 0; i < num_threads; i++)
         total += partial_sums[i];
