@@ -1,8 +1,8 @@
 name: Nightly
 
 on:
-  schedule:
-    - cron: '0 3 * * *'
+  push:
+    tags: ['v*']
   workflow_dispatch:
 
 jobs:
