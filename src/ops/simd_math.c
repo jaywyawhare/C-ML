@@ -41,7 +41,7 @@ void cml_print_simd_caps(void) {
 }
 
 #define UNARY(name, expr)                                                                          \
-    void name(const float* in, float* out, size_t n) {                                             \
+    CML_SIMD_CLONES void name(const float* in, float* out, size_t n) {                             \
         if (!in || !out || n == 0)                                                                 \
             return;                                                                                \
         for (size_t i = 0; i < n; i++) {                                                           \
@@ -84,14 +84,6 @@ static const double LOG_LOGC[16] = {-0x1.57bf7808caadep-2, -0x1.2bef0a7c06ddbp-2
                                     0x1.aa5aa5df25984p-5,  0x1.c5e53aa362eb4p-4,
                                     0x1.526e57720db08p-3,  0x1.bc2860d224770p-3,
                                     0x1.1058bc8a07ee1p-2,  0x1.4043057b6ee09p-2};
-
-/**
- * Whether the running CPU can execute LIBM_TARGET functions.
- * @return (bool)
- */
-static inline bool cpu_has_fma(void) {
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-}
 
 /**
  * glibc expf over n <= LIBM_BLOCK elements in [EXP_LOWEST, EXP_HIGHEST].
@@ -191,13 +183,15 @@ LIBM_TARGET static bool libm_log_block(const float* restrict in, float* restrict
 }
 
 /**
- * glibc sinf over n <= LIBM_BLOCK elements; false, out unusable, when any |x| >= 120 or is NaN.
+ * glibc sinf or cosf over n <= LIBM_BLOCK elements; false when any |x| >= 120 or is NaN.
  * @param in (const float*)
  * @param out (float*)
  * @param n (int)
+ * @param cosine (bool)
  * @return (bool)
  */
-LIBM_TARGET static bool libm_sin_block(const float* restrict in, float* restrict out, int n) {
+LIBM_TARGET static inline __attribute__((always_inline)) bool
+libm_sincos_block(const float* restrict in, float* restrict out, int n, bool cosine) {
     double sin_v[LIBM_BLOCK], cos_v[LIBM_BLOCK];
     int32_t quad[LIBM_BLOCK];
     int bad = 0;
@@ -215,7 +209,7 @@ LIBM_TARGET static bool libm_sin_block(const float* restrict in, float* restrict
         double c2 = __builtin_fma(0x1.99343027bf8c3p-16, x2, -0x1.6c087e89a359dp-10);
         double s1 = __builtin_fma(x3, -0x1.555545995a603p-3, x);
         double s2 = __builtin_fma(-0x1.994eb3774cf24p-13, x2, 0x1.1107605230bc4p-7);
-        quad[i]   = q;
+        quad[i]   = q + cosine;
         cos_v[i]  = __builtin_fma(c2, x4 * x2, c1);
         sin_v[i]  = __builtin_fma(s2, x3 * x2, s1);
     }
@@ -226,11 +220,33 @@ LIBM_TARGET static bool libm_sin_block(const float* restrict in, float* restrict
         memcpy(&bits, &v, sizeof(bits));
         memcpy(&ix, &in[i], sizeof(ix));
         bits ^= (uint64_t)(quad[i] & 2) << 62;
-        bits |= (uint64_t)(ix == 0x80000000u) << 63;
+        bits |= (uint64_t)(!cosine && ix == 0x80000000u) << 63;
         memcpy(&v, &bits, sizeof(v));
         out[i] = (float)v;
     }
     return true;
+}
+
+/**
+ * glibc sinf over n <= LIBM_BLOCK elements; false, out unusable, when any |x| >= 120 or is NaN.
+ * @param in (const float*)
+ * @param out (float*)
+ * @param n (int)
+ * @return (bool)
+ */
+LIBM_TARGET static bool libm_sin_block(const float* restrict in, float* restrict out, int n) {
+    return libm_sincos_block(in, out, n, false);
+}
+
+/**
+ * glibc cosf over n <= LIBM_BLOCK elements; false, out unusable, when any |x| >= 120 or is NaN.
+ * @param in (const float*)
+ * @param out (float*)
+ * @param n (int)
+ * @return (bool)
+ */
+LIBM_TARGET static bool libm_cos_block(const float* restrict in, float* restrict out, int n) {
+    return libm_sincos_block(in, out, n, true);
 }
 
 /**
@@ -248,15 +264,17 @@ LIBM_TARGET static bool libm_tanh_block(const float* restrict in, float* restric
         return false;
     for (int i = 0; i < n; i++) {
         double x = in[i], z = x * x, z2 = z * z, z4 = z2 * z2;
-        double n0 = (1.0 + z * 0x1.30877b8b72d33p-3) +
-                    z2 * (0x1.694aa09ae9e5ep-8 + z * 0x1.4101377abb729p-14);
-        double n1 = (0x1.e0392b1db0018p-22 + z * 0x1.2533756e546f7p-30) +
-                    z2 * (0x1.d62e5abe6ae8ap-41 + z * 0x1.b06be534182dep-54);
-        double d0 = (1.0 + z * 0x1.ed99131b0ebeap-2) +
-                    z2 * (0x1.0d27ed6c95a69p-5 + z * 0x1.7cbdaca0e9fccp-11);
-        double d1 = (0x1.b4e60b892578ep-18 + z * 0x1.a6f707c5c71abp-26) +
-                    z2 * (0x1.35a8b6e2cd94cp-35 + z * 0x1.ca8230677aa01p-47);
-        out[i] = (float)(x * (n0 + z4 * n1) / (d0 + z4 * d1));
+        double n0 = __builtin_fma(z2, __builtin_fma(z, 0x1.4101377abb729p-14, 0x1.694aa09ae9e5ep-8),
+                                  __builtin_fma(z, 0x1.30877b8b72d33p-3, 1.0));
+        double n1 =
+            __builtin_fma(z2, __builtin_fma(z, 0x1.b06be534182dep-54, 0x1.d62e5abe6ae8ap-41),
+                          __builtin_fma(z, 0x1.2533756e546f7p-30, 0x1.e0392b1db0018p-22));
+        double d0 = __builtin_fma(z2, __builtin_fma(z, 0x1.7cbdaca0e9fccp-11, 0x1.0d27ed6c95a69p-5),
+                                  __builtin_fma(z, 0x1.ed99131b0ebeap-2, 1.0));
+        double d1 =
+            __builtin_fma(z2, __builtin_fma(z, 0x1.ca8230677aa01p-47, 0x1.35a8b6e2cd94cp-35),
+                          __builtin_fma(z, 0x1.a6f707c5c71abp-26, 0x1.b4e60b892578ep-18));
+        out[i] = (float)(x * __builtin_fma(z4, n1, n0) / __builtin_fma(z4, d1, d0));
     }
     return true;
 }
@@ -425,6 +443,58 @@ LIBM_TARGET static bool libm_pow_block(const float* restrict a, const float* res
     return true;
 }
 
+/**
+ * powf with one common exponent: the double power where all within 2^-32 round alike, else powf.
+ * @param a (const float*)
+ * @param e (float)
+ * @param out (float*) - must not overlap a
+ * @param n (int)
+ * @return (bool) false, out unusable, unless |e| is 2, 3, 4 or 0.5 or e is -1
+ */
+LIBM_TARGET static bool libm_pow_const_block(const float* restrict a, float e, float* restrict out,
+                                             int n) {
+    double y[LIBM_BLOCK];
+    float m = fabsf(e);
+    if (m == 2.0f)
+        for (int i = 0; i < n; i++)
+            y[i] = (double)a[i] * a[i];
+    else if (m == 3.0f)
+        for (int i = 0; i < n; i++)
+            y[i] = (double)a[i] * a[i] * a[i];
+    else if (m == 4.0f)
+        for (int i = 0; i < n; i++)
+            y[i] = ((double)a[i] * a[i]) * ((double)a[i] * a[i]);
+    else if (m == 0.5f)
+        for (int i = 0; i < n; i += 4) {
+            float x[4] = {0};
+            memcpy(x, a + i, (size_t)(n - i < 4 ? n - i : 4) * sizeof(float));
+            __m256d v = _mm256_cvtps_pd(_mm_loadu_ps(x));
+            __m256d r = _mm256_sqrt_pd(v), none = _mm256_set1_pd(NAN);
+            __m256d above = _mm256_cmp_pd(v, _mm256_setzero_pd(), _CMP_GT_OQ);
+            _mm256_storeu_pd(y + i, _mm256_blendv_pd(none, r, above));
+        }
+    else if (e == -1.0f)
+        for (int i = 0; i < n; i++)
+            y[i] = a[i];
+    else
+        return false;
+    if (e < 0.0f)
+        for (int i = 0; i < n; i++)
+            y[i] = 1.0 / y[i];
+    for (int at = 0; at < n; at += 32) {
+        int unsure = 0, end = at + 32 < n ? at + 32 : n;
+        for (int i = at; i < end; i++) {
+            float hi = (float)(y[i] * (1.0 + 0x1p-32));
+            out[i]   = (float)(y[i] * (1.0 - 0x1p-32));
+            unsure |= out[i] != hi;
+        }
+        for (int i = at; unsure && i < end; i++)
+            if (out[i] != (float)(y[i] * (1.0 + 0x1p-32)))
+                out[i] = powf(a[i], e);
+    }
+    return true;
+}
+
 typedef struct {
     bool (*block)(const float* restrict, float* restrict, int);
     float (*scalar)(float);
@@ -456,6 +526,14 @@ static LibmKernel LIBM_SIN = {
     -119.9f,
     119.9f,
     {0x1.ab6152p+5f, 0x1.46b80ep+6f, 0x1.46ba88p+6f, 0x1.52e6cp+6f, 0x1.9eb0a8p+6f, 0x1.d0f4aap+6f},
+    NULL,
+    0};
+static LibmKernel LIBM_COS = {
+    libm_cos_block,
+    cosf,
+    -119.9f,
+    119.9f,
+    {0x1.921fb6p+0f, -0x1.921fb6p+0f, 0x1.2d97c8p+2f, -0.0f, 0x1p-13f, 0x1.d0f4aap+6f},
     NULL,
     0};
 static LibmKernel LIBM_TANH = {
@@ -563,8 +641,8 @@ typedef struct {
     float (*scalar)(float);
 } LibmKernel;
 
-static LibmKernel LIBM_EXP = {expf}, LIBM_LOG = {logf}, LIBM_SIN = {sinf}, LIBM_TANH = {tanhf},
-                  LIBM_ERF = {erff}, LIBM_ATAN = {atanf};
+static LibmKernel LIBM_EXP = {expf}, LIBM_LOG = {logf}, LIBM_SIN = {sinf}, LIBM_COS = {cosf},
+                  LIBM_TANH = {tanhf}, LIBM_ERF = {erff}, LIBM_ATAN = {atanf};
 
 /**
  * Apply a libm function elementwise.
@@ -589,6 +667,7 @@ static void libm_map(LibmKernel* k, const float* in, float* out, size_t n) {
 UNARY_LIBM(simd_libm_exp_f32, LIBM_EXP)
 UNARY_LIBM(simd_log_f32, LIBM_LOG)
 UNARY_LIBM(simd_sin_f32, LIBM_SIN)
+UNARY_LIBM(simd_cos_f32, LIBM_COS)
 UNARY_LIBM(simd_tanh_f32, LIBM_TANH)
 UNARY_LIBM(simd_erf_f32, LIBM_ERF)
 UNARY_LIBM(simd_atan_f32, LIBM_ATAN)
@@ -620,7 +699,7 @@ static inline float fast_expf(float x) {
  * @param n (size_t)
  * @return (void)
  */
-void simd_exp_f32(const float* in, float* out, size_t n) {
+CML_SIMD_CLONES void simd_exp_f32(const float* in, float* out, size_t n) {
     if (!in || !out || n == 0)
         return;
     if (cml_flag(CML_FLAG_TRANSCENDENTAL) < 2) {
@@ -631,6 +710,14 @@ void simd_exp_f32(const float* in, float* out, size_t n) {
         out[i] = fast_expf(in[i]);
 }
 
+UNARY(simd_rsqrt_f32, 1.0f / sqrtf(x))
+UNARY(simd_recip_f32, 1.0f / x)
+UNARY(simd_abs_f32, fabsf(x))
+UNARY(simd_tan_f32, tanf(x))
+UNARY(simd_neg_f32, -x)
+
+#undef UNARY
+
 /**
  * Element-wise 1 / (1 + expf(-x)).
  * @param in (const float*)
@@ -638,7 +725,7 @@ void simd_exp_f32(const float* in, float* out, size_t n) {
  * @param n (size_t)
  * @return (void)
  */
-void simd_sigmoid_f32(const float* in, float* out, size_t n) {
+CML_SIMD_CLONES void simd_sigmoid_f32(const float* in, float* out, size_t n) {
     if (!in || !out)
         return;
     float tmp[1024];
@@ -650,15 +737,6 @@ void simd_sigmoid_f32(const float* in, float* out, size_t n) {
             out[i + j] = 1.0f / (1.0f + tmp[j]);
     }
 }
-
-UNARY(simd_rsqrt_f32, 1.0f / sqrtf(x))
-UNARY(simd_recip_f32, 1.0f / x)
-UNARY(simd_abs_f32, fabsf(x))
-UNARY(simd_cos_f32, cosf(x))
-UNARY(simd_tan_f32, tanf(x))
-UNARY(simd_neg_f32, -x)
-
-#undef UNARY
 
 /**
  * Element-wise square root.
@@ -696,7 +774,7 @@ static inline float max_nan_f32(float x, float y) {
 }
 
 #define BINARY(name, expr)                                                                         \
-    void name(const float* a, const float* b, float* out, size_t n) {                              \
+    CML_SIMD_CLONES void name(const float* a, const float* b, float* out, size_t n) {              \
         if (!a || !b || !out || n == 0)                                                            \
             return;                                                                                \
         for (size_t i = 0; i < n; i++) {                                                           \
@@ -731,8 +809,10 @@ void simd_pow_f32(const float* a, const float* b, float* out, size_t n) {
 #ifdef LIBM_BLOCK
     if (n >= LIBM_MIN && libm_pow_usable())
         for (float tmp[LIBM_BLOCK]; i < n;) {
-            int m = n - i < LIBM_BLOCK ? (int)(n - i) : LIBM_BLOCK;
-            if (!libm_pow_block(a + i, b + i, tmp, m))
+            int m     = n - i < LIBM_BLOCK ? (int)(n - i) : LIBM_BLOCK;
+            bool same = memcmp(b + i, b + i + 1, (size_t)(m - 1) * sizeof(float)) == 0;
+            if (!(same && libm_pow_const_block(a + i, b[i], tmp, m)) &&
+                !libm_pow_block(a + i, b + i, tmp, m))
                 for (int j = 0; j < m; j++)
                     tmp[j] = powf(a[i + j], b[i + j]);
             memcpy(out + i, tmp, (size_t)m * sizeof(float));
@@ -752,13 +832,129 @@ void simd_pow_f32(const float* a, const float* b, float* out, size_t n) {
  * @param n (size_t)
  * @return (void)
  */
-void simd_where_f32(const float* cond, const float* a, const float* b, float* out, size_t n) {
+CML_SIMD_CLONES void simd_where_f32(const float* cond, const float* a, const float* b, float* out,
+                                    size_t n) {
     if (!cond || !a || !b || !out || n == 0)
         return;
     for (size_t i = 0; i < n; i++) {
         float x = a[i], y = b[i];
         out[i] = cond[i] != 0.0f ? x : y;
     }
+}
+
+#ifdef LIBM_TARGET
+/**
+ * AVX2 body of simd_exp_sum_f32.
+ * @param in (const float*)
+ * @param rows (size_t)
+ * @param stride (size_t)
+ * @param w (size_t)
+ * @param top (const double*)
+ * @param sum (double*)
+ * @return (void)
+ */
+LIBM_TARGET static void exp_sum_avx2(const float* restrict in, size_t rows, size_t stride, size_t w,
+                                     const double* restrict top, double* restrict sum) {
+    for (size_t r = 0; r < rows; r++, in += stride)
+        for (size_t c = 0; c < w; c++) {
+            double x  = (double)in[c] - top[c];
+            x         = x < -700.0 ? -700.0 : x;
+            double kd = __builtin_fma(0x1.71547652b82fep+5, x, 0x1.8p+52);
+            uint64_t k;
+            memcpy(&k, &kd, sizeof(k));
+            kd -= 0x1.8p+52;
+            double z = __builtin_fma(-0x1.62e42fefa39efp-6, kd, x), z2 = z * z;
+            z          = __builtin_fma(-0x1.abc9e3b39803fp-61, kd, z);
+            uint64_t t = EXP2_TABLE[k & 31] + (k << 47);
+            double s;
+            memcpy(&s, &t, sizeof(s));
+            double hi = __builtin_fma(__builtin_fma(z, 1.0 / 720, 1.0 / 120), z, 1.0 / 24);
+            double lo = __builtin_fma(z, 1.0 / 6, 0.5);
+            sum[c] += __builtin_fma(__builtin_fma(__builtin_fma(hi, z2, lo), z2, z), s, s);
+        }
+}
+
+/**
+ * Transpose an 8 x 8 tile.
+ * @param in (const float*)
+ * @param is (size_t) - elements between input rows
+ * @param out (float*)
+ * @param os (size_t) - elements between output rows
+ * @return (void)
+ */
+LIBM_TARGET static void transpose_tile_avx2(const float* in, size_t is, float* out, size_t os) {
+    __m256 q[8], p[8];
+    for (int k = 0; k < 4; k++) {
+        const float *lo = in + (size_t)k * is, *hi = lo + 4 * is;
+        q[k] = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(lo)), _mm_loadu_ps(hi), 1);
+        q[k + 4] = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(lo + 4)),
+                                        _mm_loadu_ps(hi + 4), 1);
+    }
+    for (int k = 0; k < 8; k += 4) {
+        __m256 a = _mm256_unpacklo_ps(q[k], q[k + 1]), b = _mm256_unpackhi_ps(q[k], q[k + 1]);
+        __m256 c = _mm256_unpacklo_ps(q[k + 2], q[k + 3]);
+        __m256 d = _mm256_unpackhi_ps(q[k + 2], q[k + 3]);
+        p[k]     = _mm256_shuffle_ps(a, c, 0x44);
+        p[k + 1] = _mm256_shuffle_ps(a, c, 0xee);
+        p[k + 2] = _mm256_shuffle_ps(b, d, 0x44);
+        p[k + 3] = _mm256_shuffle_ps(b, d, 0xee);
+    }
+    for (size_t k = 0; k < 8; k++)
+        _mm256_storeu_ps(out + k * os, p[k]);
+}
+#endif
+
+/**
+ * sum[c] += exp(in[r * stride + c] - top[c]) over all rows, each term to within 2^-50.
+ * @param in (const float*)
+ * @param rows (size_t)
+ * @param stride (size_t)
+ * @param w (size_t)
+ * @param top (const double*) - at least the maximum of each column
+ * @param sum (double*)
+ * @return (bool) false, sum untouched, when the CPU has no vector kernel
+ */
+bool simd_exp_sum_f32(const float* in, size_t rows, size_t stride, size_t w, const double* top,
+                      double* sum) {
+#ifdef LIBM_TARGET
+    if (cpu_has_fma()) {
+        exp_sum_avx2(in, rows, stride, w, top, sum);
+        return true;
+    }
+#endif
+    return false;
+}
+
+/**
+ * out[c * os + r] = in[r * is + c] over a block of a larger matrix.
+ * @param in (const float*)
+ * @param is (size_t)
+ * @param out (float*)
+ * @param os (size_t)
+ * @param rows (size_t) - input rows
+ * @param cols (size_t) - input columns
+ * @return (void)
+ */
+void simd_transpose_block_f32(const float* in, size_t is, float* out, size_t os, size_t rows,
+                              size_t cols) {
+#ifdef LIBM_TARGET
+    bool tiles = cpu_has_fma();
+#endif
+    for (size_t c0 = 0; c0 < cols; c0 += 8)
+        for (size_t r0 = 0; r0 < rows; r0 += 8) {
+            const float* tile = in + r0 * is + c0;
+            float* to         = out + c0 * os + r0;
+            size_t nr = rows - r0 < 8 ? rows - r0 : 8, nc = cols - c0 < 8 ? cols - c0 : 8;
+#ifdef LIBM_TARGET
+            if (tiles && nr == 8 && nc == 8) {
+                transpose_tile_avx2(tile, is, to, os);
+                continue;
+            }
+#endif
+            for (size_t c = 0; c < nc; c++)
+                for (size_t r = 0; r < nr; r++)
+                    to[c * os + r] = tile[r * is + c];
+        }
 }
 
 typedef struct {
@@ -776,15 +972,8 @@ typedef struct {
  */
 static void transpose_task(void* data, size_t start, size_t end) {
     const TransposeJob* j = data;
-    for (size_t c0 = start * 8; c0 < end * 8 && c0 < j->cols; c0 += 8) {
-        size_t c1 = c0 + 8 < j->cols ? c0 + 8 : j->cols;
-        for (size_t r0 = 0; r0 < j->rows; r0 += 8) {
-            size_t r1 = r0 + 8 < j->rows ? r0 + 8 : j->rows;
-            for (size_t c = c0; c < c1; c++)
-                for (size_t r = r0; r < r1; r++)
-                    j->out[c * j->rows + r] = j->in[r * j->cols + c];
-        }
-    }
+    size_t c0 = start * 8, c1 = end * 8 < j->cols ? end * 8 : j->cols;
+    simd_transpose_block_f32(j->in + c0, j->cols, j->out + c0 * j->rows, j->rows, j->rows, c1 - c0);
 }
 
 /**
@@ -998,7 +1187,7 @@ void simd_fir_f32(const float* in, const float* w, size_t taps, size_t dilation,
  * @param n (size_t)
  * @return (void)
  */
-void simd_add_scalar_f32(const float* a, float scalar, float* out, size_t n) {
+CML_SIMD_CLONES void simd_add_scalar_f32(const float* a, float scalar, float* out, size_t n) {
     if (!a || !out || n == 0)
         return;
     for (size_t i = 0; i < n; i++)
@@ -1013,7 +1202,7 @@ void simd_add_scalar_f32(const float* a, float scalar, float* out, size_t n) {
  * @param n (size_t)
  * @return (void)
  */
-void simd_mul_scalar_f32(const float* a, float scalar, float* out, size_t n) {
+CML_SIMD_CLONES void simd_mul_scalar_f32(const float* a, float scalar, float* out, size_t n) {
     if (!a || !out || n == 0)
         return;
     for (size_t i = 0; i < n; i++)
@@ -1065,8 +1254,8 @@ DEFINE_BROADCAST_F32(mul, *)
  * @param out_n (size_t)
  * @return (void)
  */
-void simd_max_broadcast_f32(const float* a, size_t a_n, const float* b, size_t b_n, float* out,
-                            size_t out_n) {
+CML_SIMD_CLONES void simd_max_broadcast_f32(const float* a, size_t a_n, const float* b, size_t b_n,
+                                            float* out, size_t out_n) {
     if (!a || !b || !out || out_n == 0 || a_n == 0 || b_n == 0)
         return;
     if (a_n == b_n && a_n == out_n) {

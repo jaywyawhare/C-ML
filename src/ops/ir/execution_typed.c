@@ -10,6 +10,7 @@
 #include "ops/ir/ir.h"
 #include "ops/ir/internal.h"
 #include "ops/uops.h"
+#include "ops/simd_utils.h"
 #include "tensor/dtype_access.h"
 #include "core/logging.h"
 #include "alloc/cml_allocator.h"
@@ -645,7 +646,7 @@ static void load_block_i64(const Tensor* t, const Tensor* out, size_t i, size_t 
  * @param end (size_t)
  * @return (void)
  */
-static void binary_i64_task(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void binary_i64_task(void* data, size_t start, size_t end) {
     const ElementJob* j = data;
     Tensor *a = j->a, *b = j->b, *out = j->out;
     bool uns   = a->dtype == DTYPE_UINT64 || b->dtype == DTYPE_UINT64;
@@ -851,7 +852,8 @@ static inline void copy_run_sized(char* restrict d, ptrdiff_t ds, const char* re
  * @param esz (size_t)
  * @return (void)
  */
-static void copy_run(char* d, ptrdiff_t ds, const char* s, ptrdiff_t ss, size_t n, size_t esz) {
+CML_SIMD_CLONES static void copy_run(char* d, ptrdiff_t ds, const char* s, ptrdiff_t ss, size_t n,
+                                     size_t esz) {
     if (n > 1 && ds == (ptrdiff_t)esz && ss == ds) {
         memcpy(d, s, n * esz);
         return;
@@ -889,7 +891,7 @@ static inline void copy_strip_sized(char* restrict d, const char* restrict s, co
  * @param end (size_t)
  * @return (void)
  */
-static void copy_axes_task(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void copy_axes_task(void* data, size_t start, size_t end) {
     const CopyJob* j   = data;
     const CopyAxis* in = &j->axis[j->ndim - 1];
     size_t row = j->rows ? 1 : in->n, r = start / row, col = start % row;

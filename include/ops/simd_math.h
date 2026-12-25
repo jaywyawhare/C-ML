@@ -74,6 +74,10 @@ void simd_div_f32(const float* a, const float* b, float* out, size_t n);
  */
 void simd_where_f32(const float* cond, const float* a, const float* b, float* out, size_t n);
 
+void simd_transpose_block_f32(const float* in, size_t is, float* out, size_t os, size_t rows,
+                              size_t cols);
+bool simd_exp_sum_f32(const float* in, size_t rows, size_t stride, size_t w, const double* top,
+                      double* sum);
 void simd_transpose_f32(const float* in, float* out, int rows, int cols);
 
 #define SIMD_PANEL 16

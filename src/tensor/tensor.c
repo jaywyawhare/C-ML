@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include "tensor/tensor.h"
 #include "tensor/numeric_internal.h"
+#include "ops/simd_utils.h"
 #include "tensor/dtype_access.h"
 #include "tensor/realize.h"
 #include "core/serialization.h"
@@ -1956,7 +1957,7 @@ static inline void store_i32(void* p, size_t i, DType d, int32_t v) {
  * @param n (size_t)
  * @return (bool)
  */
-static bool block_fits_i32(const double* v, size_t n) {
+CML_SIMD_CLONES static bool block_fits_i32(const double* v, size_t n) {
     int wide = 0;
     for (size_t k = 0; k < n; k++)
         wide |= !(v[k] > -2147483649.0) | !(v[k] < 2147483648.0);
@@ -1970,7 +1971,7 @@ static bool block_fits_i32(const double* v, size_t n) {
  * @param end (size_t)
  * @return (void)
  */
-static void cast_task(void* data, size_t start, size_t end) {
+CML_SIMD_CLONES static void cast_task(void* data, size_t start, size_t end) {
 #define CAST_LOOP(DT, STMT)                                                                        \
     case DT:                                                                                       \
         for (size_t k = 0; k < n; k++)                                                             \

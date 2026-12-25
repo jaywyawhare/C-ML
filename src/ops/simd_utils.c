@@ -5,7 +5,7 @@
 #define CML_PAIRWISE_BLOCK 128
 
 #define CML_DEFINE_SUM_PAIRWISE(NAME, T)                                                           \
-    static T NAME(const T* data, size_t count, size_t stride) {                                    \
+    CML_SIMD_CLONES static T NAME(const T* data, size_t count, size_t stride) {                    \
         if (count <= CML_PAIRWISE_BLOCK) {                                                         \
             T s0 = 0, s1 = 0, s2 = 0, s3 = 0;                                                      \
             size_t i = 0;                                                                          \
@@ -29,7 +29,8 @@ CML_DEFINE_SUM_PAIRWISE(sum_pairwise_f64, double)
 #define CML_COLUMN_BLOCK 64
 
 #define CML_DEFINE_SUM_COLUMNS(NAME, T)                                                            \
-    static void NAME(const T* data, size_t count, size_t stride, size_t w, T* out) {               \
+    CML_SIMD_CLONES static void NAME(const T* data, size_t count, size_t stride, size_t w,         \
+                                     T* out) {                                                     \
         if (count <= CML_PAIRWISE_BLOCK) {                                                         \
             T s0[CML_COLUMN_BLOCK] = {0}, s1[CML_COLUMN_BLOCK] = {0};                              \
             T s2[CML_COLUMN_BLOCK] = {0}, s3[CML_COLUMN_BLOCK] = {0};                              \
@@ -84,7 +85,7 @@ float simd_sum_float(const float* data, size_t count) {
  * @param count (size_t)
  * @return (float)
  */
-float simd_max_float(const float* data, size_t count) {
+CML_SIMD_CLONES float simd_max_float(const float* data, size_t count) {
     if (!data || count == 0)
         return 0.0f;
     float max_val = data[0];
