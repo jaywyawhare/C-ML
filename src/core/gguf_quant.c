@@ -1,11 +1,14 @@
 #include "core/gguf_quant.h"
+#include "backend/blas.h"
 #include "backend/threadpool.h"
 #include "nn/llm_ops.h"
+#include "ops/simd_utils.h"
 #include "tensor/dtype_convert.h"
 #include <string.h>
 #include <stdlib.h>
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
 #include <immintrin.h>
+#define DOT_TARGET __attribute__((target("avx2,fma")))
 #endif
 
 /**
@@ -332,33 +335,158 @@ int gguf_dequantize(GGUFTensorType type, const void* src, float* dst, size_t num
     return 0;
 }
 
+typedef float (*BlockDotFn)(const uint8_t* w, const float* x, const float* xsum, size_t blocks);
+
+#ifdef DOT_TARGET
+/**
+ * Products of 16 signed bytes and 16 floats, summed into eight lanes.
+ * @param q (__m128i)
+ * @param x (const float*)
+ * @return (__m256)
+ */
+DOT_TARGET static inline __m256 dot16_avx2(__m128i q, const float* x) {
+    __m256 lo  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+    __m256 hi  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_unpackhi_epi64(q, q)));
+    __m256 acc = _mm256_fmadd_ps(lo, _mm256_loadu_ps(x), _mm256_setzero_ps());
+    return _mm256_fmadd_ps(hi, _mm256_loadu_ps(x + 8), acc);
+}
+
+/**
+ * Add scale times the products of 32 signed bytes and 32 floats to eight lanes.
+ * @param acc (__m256)
+ * @param scale (float)
+ * @param lo (__m128i) - first 16 bytes
+ * @param hi (__m128i) - last 16 bytes
+ * @param x (const float*)
+ * @return (__m256)
+ */
+DOT_TARGET static inline __m256 dot32_avx2(__m256 acc, float scale, __m128i lo, __m128i hi,
+                                           const float* x) {
+    __m256 s = _mm256_add_ps(dot16_avx2(lo, x), dot16_avx2(hi, x + 16));
+    return _mm256_fmadd_ps(_mm256_set1_ps(scale), s, acc);
+}
+
+/**
+ * Sum of eight lanes.
+ * @param v (__m256)
+ * @return (float)
+ */
+DOT_TARGET static inline float hsum_avx2(__m256 v) {
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    h        = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    return _mm_cvtss_f32(_mm_add_ss(h, _mm_movehdup_ps(h)));
+}
+
+/**
+ * Dot product of Q8_0 blocks and floats.
+ * @param w (const uint8_t*)
+ * @param x (const float*)
+ * @param xsum (const float*) - unused
+ * @param blocks (size_t)
+ * @return (float)
+ */
+DOT_TARGET static float dot_q8_0_avx2(const uint8_t* w, const float* x, const float* xsum,
+                                      size_t blocks) {
+    (void)xsum;
+    const BlockQ8_0* b = (const BlockQ8_0*)w;
+    __m256 acc         = _mm256_setzero_ps();
+    for (size_t i = 0; i < blocks; i++, x += QK8_0) {
+        __m128i lo = _mm_loadu_si128((const __m128i*)b[i].qs);
+        __m128i hi = _mm_loadu_si128((const __m128i*)(b[i].qs + 16));
+        acc        = dot32_avx2(acc, fp16_to_float(b[i].d), lo, hi, x);
+    }
+    return hsum_avx2(acc);
+}
+
+/**
+ * Dot product of Q4_0 blocks and floats.
+ * @param w (const uint8_t*)
+ * @param x (const float*)
+ * @param xsum (const float*) - unused
+ * @param blocks (size_t)
+ * @return (float)
+ */
+DOT_TARGET static float dot_q4_0_avx2(const uint8_t* w, const float* x, const float* xsum,
+                                      size_t blocks) {
+    (void)xsum;
+    const BlockQ4_0* b  = (const BlockQ4_0*)w;
+    const __m128i low   = _mm_set1_epi8(0x0F);
+    const __m128i eight = _mm_set1_epi8(8);
+    __m256 acc          = _mm256_setzero_ps();
+    for (size_t i = 0; i < blocks; i++, x += QK4_0) {
+        __m128i q  = _mm_loadu_si128((const __m128i*)b[i].qs);
+        __m128i lo = _mm_sub_epi8(_mm_and_si128(q, low), eight);
+        __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), low), eight);
+        acc        = dot32_avx2(acc, fp16_to_float(b[i].d), lo, hi, x);
+    }
+    return hsum_avx2(acc);
+}
+
+/**
+ * Dot product of Q4_K super-blocks and floats.
+ * @param w (const uint8_t*)
+ * @param x (const float*)
+ * @param xsum (const float*) - sum of every 32 elements of x
+ * @param blocks (size_t)
+ * @return (float)
+ */
+DOT_TARGET static float dot_q4_k_avx2(const uint8_t* w, const float* x, const float* xsum,
+                                      size_t blocks) {
+    const BlockQ4_K* b = (const BlockQ4_K*)w;
+    const __m128i low  = _mm_set1_epi8(0x0F);
+    __m256 acc         = _mm256_setzero_ps();
+    for (size_t i = 0; i < blocks; i++, xsum += 8) {
+        float sc[8], mn[8];
+        unpack_k_scales(b[i].scales, fp16_to_float(b[i].d), fp16_to_float(b[i].dmin), sc, mn);
+        acc = _mm256_fnmadd_ps(_mm256_loadu_ps(mn), _mm256_loadu_ps(xsum), acc);
+        for (int j = 0; j < 4; j++, x += 64) {
+            __m128i q0 = _mm_loadu_si128((const __m128i*)(b[i].qs + j * 32));
+            __m128i q1 = _mm_loadu_si128((const __m128i*)(b[i].qs + j * 32 + 16));
+            __m128i h0 = _mm_and_si128(_mm_srli_epi16(q0, 4), low);
+            __m128i h1 = _mm_and_si128(_mm_srli_epi16(q1, 4), low);
+            acc = dot32_avx2(acc, sc[2 * j], _mm_and_si128(q0, low), _mm_and_si128(q1, low), x);
+            acc = dot32_avx2(acc, sc[2 * j + 1], h0, h1, x + 32);
+        }
+    }
+    return hsum_avx2(acc);
+}
+#endif
+
+#define BLOCK_COLUMNS 16
+#define BLOCK_GEMM_ROWS 8
+
 typedef struct {
     DequantFn fn;
+    BlockDotFn dot;
+    size_t block, type_size;
     const float* x;
     const uint8_t* w;
     float* y;
-    size_t type_size;
     int m, k, n;
+    const float* xsum;
+    CMLBlasContext* blas;
 } BlockMatmul;
 
 /**
- * Compute output columns [start, end) of a BlockMatmul, expanding a few blocks at a time.
- * @param data (void*) BlockMatmul
+ * Compute output columns [start, end) of a BlockMatmul block by block.
+ * @param job (const BlockMatmul*)
  * @param start (size_t)
  * @param end (size_t)
  * @return (void)
  */
-static void block_matmul_cols(void* data, size_t start, size_t end) {
-    const BlockMatmul* job = data;
-    enum { TILE = 16 * QK8_0 };
+static void block_matmul_dots(const BlockMatmul* job, size_t start, size_t end) {
+    enum { TILE = 2 * QK_K };
+    size_t row = (size_t)job->k / job->block * job->type_size;
     float w[TILE];
     for (size_t ni = start; ni < end; ni++) {
         for (int mi = 0; mi < job->m; mi++)
-            job->y[(size_t)mi * job->n + ni] = 0.0f;
-        for (int at = 0; at < job->k; at += TILE) {
-            int len    = job->k - at < TILE ? job->k - at : TILE;
-            size_t blk = (ni * (size_t)job->k + at) / QK8_0;
-            job->fn(job->w + blk * job->type_size, w, (size_t)len / QK8_0);
+            job->y[(size_t)mi * job->n + ni] =
+                job->dot ? job->dot(job->w + ni * row, job->x + (size_t)mi * job->k,
+                                    job->xsum + (size_t)mi * (job->k / 32), job->k / job->block)
+                         : 0.0f;
+        for (int at = 0; !job->dot && at < job->k; at += TILE) {
+            int len = job->k - at < TILE ? job->k - at : TILE;
+            job->fn(job->w + ni * row + at / job->block * job->type_size, w, len / job->block);
             for (int mi = 0; mi < job->m; mi++)
                 job->y[(size_t)mi * job->n + ni] +=
                     cml_attn_dot(job->x + (size_t)mi * job->k + at, w, len);
@@ -367,16 +495,64 @@ static void block_matmul_cols(void* data, size_t start, size_t end) {
 }
 
 /**
- * Check a BlockMatmul and run it, on the thread pool when it is large; 0, or -1 on bad arguments.
- * @param job (BlockMatmul)
+ * Compute units [start, end) of BLOCK_COLUMNS output columns, by GEMM on expanded rows or by dots.
+ * @param data (void*) BlockMatmul
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void block_matmul_task(void* data, size_t start, size_t end) {
+    const BlockMatmul* job = data;
+    size_t row             = (size_t)job->k / job->block * job->type_size;
+    float* w = job->blas ? malloc((size_t)BLOCK_COLUMNS * job->k * sizeof(float)) : NULL;
+    for (size_t u = start; u < end; u++) {
+        size_t c0 = u * BLOCK_COLUMNS, c1 = c0 + BLOCK_COLUMNS;
+        if (c1 > (size_t)job->n)
+            c1 = (size_t)job->n;
+        if (!w) {
+            block_matmul_dots(job, c0, c1);
+            continue;
+        }
+        job->fn(job->w + c0 * row, w, (c1 - c0) * (size_t)job->k / job->block);
+        cml_blas_sgemm_ld(job->blas,
+                          &(CMLGemm){job->x, w, job->y + c0, job->m, (int)(c1 - c0), job->k, job->k,
+                                     job->k, job->n, 1.0f, 0.0f, false, true});
+    }
+    free(w);
+}
+
+/**
+ * Check a BlockMatmul and run it, on the thread pool when it is large; 0, or -1 on failure.
+ * @param job (BlockMatmul) - format, operands and sizes; the rest is filled in here
  * @return (int)
  */
 static int block_matmul_run(BlockMatmul job) {
-    if (!job.x || !job.w || !job.y || job.m <= 0 || job.k <= 0 || job.n <= 0 || job.k % QK8_0 != 0)
+    if (!job.x || !job.w || !job.y || job.m <= 0 || job.k <= 0 || job.n <= 0 ||
+        job.k % (int)job.block != 0)
         return -1;
-    cpu_parallel(block_matmul_cols, &job, (size_t)job.n, (size_t)job.m * job.k * job.n);
+    CMLBlasContext* blas = job.m >= BLOCK_GEMM_ROWS ? cml_blas_get_context() : NULL;
+    if (blas && blas->initialized && cml_blas_serial_begin(blas))
+        job.blas = blas;
+    size_t sums = (size_t)job.m * (job.k / 32);
+    float* xsum = job.dot && !job.blas ? calloc(sums, sizeof(float)) : NULL;
+    if (!xsum)
+        job.dot = NULL;
+    for (size_t i = 0; xsum && i < sums * 32; i++)
+        xsum[i / 32] += job.x[i];
+    job.xsum = xsum;
+    cpu_parallel(block_matmul_task, &job, ((size_t)job.n + BLOCK_COLUMNS - 1) / BLOCK_COLUMNS,
+                 (size_t)job.m * job.k * job.n);
+    if (job.blas)
+        cml_blas_serial_end(blas);
+    free(xsum);
     return 0;
 }
+
+#ifdef DOT_TARGET
+#define BLOCK_DOT(name) (cpu_has_fma() ? name##_avx2 : NULL)
+#else
+#define BLOCK_DOT(name) NULL
+#endif
 
 /**
  * Compute y[m,n] = x[m,k] * W^T for Q8_0 weights without expanding them; 0, or -1 on bad dims.
@@ -384,12 +560,13 @@ static int block_matmul_run(BlockMatmul job) {
  * @param w_q8 (const void*)
  * @param y (float*)
  * @param m (int)
- * @param k (int)
+ * @param k (int) - a multiple of 32
  * @param n (int)
  * @return (int)
  */
 int gguf_q8_0_matmul(const float* x, const void* w_q8, float* y, int m, int k, int n) {
-    return block_matmul_run((BlockMatmul){dequantize_q8_0, x, w_q8, y, sizeof(BlockQ8_0), m, k, n});
+    return block_matmul_run((BlockMatmul){dequantize_q8_0, BLOCK_DOT(dot_q8_0), QK8_0,
+                                          sizeof(BlockQ8_0), x, w_q8, y, m, k, n, NULL, NULL});
 }
 
 /**
@@ -398,114 +575,26 @@ int gguf_q8_0_matmul(const float* x, const void* w_q8, float* y, int m, int k, i
  * @param w_q4 (const void*)
  * @param y (float*)
  * @param m (int)
- * @param k (int)
+ * @param k (int) - a multiple of 32
  * @param n (int)
  * @return (int)
  */
 int gguf_q4_0_matmul(const float* x, const void* w_q4, float* y, int m, int k, int n) {
-    return block_matmul_run((BlockMatmul){dequantize_q4_0, x, w_q4, y, sizeof(BlockQ4_0), m, k, n});
-}
-
-typedef struct {
-    const float* x;
-    const float* xsum;
-    const BlockQ4_K* w;
-    float* y;
-    int m;
-    int k;
-    int n;
-} Q4KMatmul;
-
-/**
- * Dot product of 32 unsigned nibbles (low or high half of each byte) with 32 floats.
- * @param q const uint8_t* - 32 packed bytes
- * @param x const float* - 32 activations
- * @param shift int - 0 for low nibbles, 4 for high
- * @return float - sum of nibble * x
- */
-static float q4k_dot32(const uint8_t* q, const float* x, int shift) {
-#if defined(__AVX2__) && defined(__FMA__)
-    __m256 acc        = _mm256_setzero_ps();
-    const __m256i low = _mm256_set1_epi32(0x0F);
-    for (int l = 0; l < 32; l += 8) {
-        __m128i bytes = _mm_loadl_epi64((const __m128i*)(q + l));
-        __m256i v = _mm256_and_si256(_mm256_srli_epi32(_mm256_cvtepu8_epi32(bytes), shift), low);
-        acc       = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v), _mm256_loadu_ps(x + l), acc);
-    }
-    __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
-    h        = _mm_add_ps(h, _mm_movehl_ps(h, h));
-    h        = _mm_add_ss(h, _mm_movehdup_ps(h));
-    return _mm_cvtss_f32(h);
-#else
-    float acc = 0.0f;
-    for (int l = 0; l < 32; l++)
-        acc += (float)((q[l] >> shift) & 0x0F) * x[l];
-    return acc;
-#endif
+    return block_matmul_run((BlockMatmul){dequantize_q4_0, BLOCK_DOT(dot_q4_0), QK4_0,
+                                          sizeof(BlockQ4_0), x, w_q4, y, m, k, n, NULL, NULL});
 }
 
 /**
- * Compute output columns [start, end) of a Q4_K matmul.
- * @param data void* - Q4KMatmul job
- * @param start size_t - first output column
- * @param end size_t - one past the last output column
- * @return void
- */
-static void q4k_matmul_cols(void* data, size_t start, size_t end) {
-    const Q4KMatmul* job = data;
-    const int kb         = job->k / QK_K;
-    for (size_t ni = start; ni < end; ni++) {
-        const BlockQ4_K* row = job->w + ni * (size_t)kb;
-        for (int mi = 0; mi < job->m; mi++) {
-            const float* x    = job->x + (size_t)mi * job->k;
-            const float* xsum = job->xsum + (size_t)mi * (job->k / 32);
-            float acc         = 0.0f;
-            for (int b = 0; b < kb; b++) {
-                const BlockQ4_K* blk = &row[b];
-                float sc[8], mn[8];
-                unpack_k_scales(blk->scales, fp16_to_float(blk->d), fp16_to_float(blk->dmin), sc,
-                                mn);
-                for (int j = 0; j < 4; j++) {
-                    const uint8_t* q  = blk->qs + j * 32;
-                    const float* xb   = x + b * QK_K + j * 64;
-                    const float* sums = xsum + b * 8 + j * 2;
-                    acc += sc[2 * j] * q4k_dot32(q, xb, 0) - mn[2 * j] * sums[0];
-                    acc += sc[2 * j + 1] * q4k_dot32(q, xb + 32, 4) - mn[2 * j + 1] * sums[1];
-                }
-            }
-            job->y[(size_t)mi * job->n + ni] = acc;
-        }
-    }
-}
-
-/**
- * y[m,n] = x[m,k] * W^T with W in Q4_K blocks, threaded over output columns.
- * @param x const float* - activations [m, k]
- * @param w_q4k const void* - weights, n rows of k/256 blocks
- * @param y float* - output [m, n]
- * @param m int - rows of x
- * @param k int - reduction length, a multiple of 256
- * @param n int - output columns
- * @return int - 0 on success, -1 on bad dims or allocation failure
+ * Compute y[m,n] = x[m,k] * W^T for Q4_K weights without expanding them; 0, or -1 on bad dims.
+ * @param x (const float*)
+ * @param w_q4k (const void*)
+ * @param y (float*)
+ * @param m (int)
+ * @param k (int) - a multiple of 256
+ * @param n (int)
+ * @return (int)
  */
 int gguf_q4_k_matmul(const float* x, const void* w_q4k, float* y, int m, int k, int n) {
-    if (!x || !w_q4k || !y || m <= 0 || k <= 0 || n <= 0 || (k % QK_K) != 0)
-        return -1;
-    float* xsum = malloc((size_t)m * (size_t)(k / 32) * sizeof(float));
-    if (!xsum)
-        return -1;
-    for (int mi = 0; mi < m; mi++)
-        for (int c = 0; c < k / 32; c++) {
-            float s = 0.0f;
-            for (int l = 0; l < 32; l++)
-                s += x[(size_t)mi * k + c * 32 + l];
-            xsum[(size_t)mi * (k / 32) + c] = s;
-        }
-    Q4KMatmul job = {x, xsum, (const BlockQ4_K*)w_q4k, y, m, k, n};
-    if ((size_t)n * (size_t)k < 65536)
-        q4k_matmul_cols(&job, 0, (size_t)n);
-    else
-        threadpool_parallel_for(NULL, q4k_matmul_cols, &job, (size_t)n);
-    free(xsum);
-    return 0;
+    return block_matmul_run((BlockMatmul){dequantize_q4_k, BLOCK_DOT(dot_q4_k), QK_K,
+                                          sizeof(BlockQ4_K), x, w_q4k, y, m, k, n, NULL, NULL});
 }

@@ -339,24 +339,27 @@ static int test_q4_k_kernel(int M, int K, int N) {
 }
 
 /**
- * uop_matmul on a quant-only Q4_K [K, N] weight; the weight must stay without f32 data.
+ * uop_matmul on a [K, N] weight held only as blocks; the weight must stay without f32 data.
+ * @param type CMLQuantType
+ * @param blocks void* - cml_malloc'd, consumed
+ * @param nbytes size_t
+ * @param wf float* - dequantized weight, consumed
  * @param M int
  * @param K int
  * @param N int
  * @return int
  */
-static int test_q4_k_quant_only(int M, int K, int N) {
-    float* wf;
-    BlockQ4_K* blocks = random_q4_k(K, N, &wf);
-    float* xd         = random_data(M * K, -1.0f, 1.0f);
-    Tensor* x         = tensor_from_data(xd, (int[]){M, K}, 2, &cpu_f32);
-    Tensor* w         = tensor_empty((int[]){K, N}, 2, &cpu_f32);
-    int ok            = x && w && tensor_ensure_executed(w) == 0;
+static int quant_only_matches(CMLQuantType type, void* blocks, size_t nbytes, float* wf, int M,
+                              int K, int N) {
+    float* xd = random_data(M * K, -1.0f, 1.0f);
+    Tensor* x = f32_mat(xd, M, K);
+    Tensor* w = tensor_empty((int[]){K, N}, 2, &cpu_f32);
+    int ok    = x && w && tensor_ensure_executed(w) == 0;
     if (ok) {
         tensor_release_data(w);
-        w->quant_type       = CML_QUANT_GGUF_Q4_K;
+        w->quant_type       = type;
         w->quant_data       = blocks;
-        w->quant_data_bytes = (size_t)N * (K / QK_K) * sizeof(BlockQ4_K);
+        w->quant_data_bytes = nbytes;
         blocks              = NULL;
         Tensor* y           = uop_matmul(x, w);
         ok                  = y && tensor_ensure_executed(y) == 0 && y->data &&
@@ -369,6 +372,44 @@ static int test_q4_k_quant_only(int M, int K, int N) {
     free(xd);
     free(wf);
     return ok;
+}
+
+/**
+ * uop_matmul on a quant-only Q4_K [K, N] weight.
+ * @param M int
+ * @param K int
+ * @param N int
+ * @return int
+ */
+static int test_q4_k_quant_only(int M, int K, int N) {
+    float* wf;
+    BlockQ4_K* blocks = random_q4_k(K, N, &wf);
+    return quant_only_matches(CML_QUANT_GGUF_Q4_K, blocks,
+                              (size_t)N * (K / QK_K) * sizeof(BlockQ4_K), wf, M, K, N);
+}
+
+/**
+ * uop_matmul on a quant-only Q8_0 or Q4_0 [K, N] weight.
+ * @param type CMLQuantType - CML_QUANT_GGUF_Q8_0 or CML_QUANT_GGUF_Q4_0
+ * @param M int
+ * @param K int - multiple of 32
+ * @param N int
+ * @return int
+ */
+static int test_q_0_quant_only(CMLQuantType type, int M, int K, int N) {
+    bool q8      = type == CML_QUANT_GGUF_Q8_0;
+    size_t cells = (size_t)N * K, block = q8 ? sizeof(BlockQ8_0) : sizeof(BlockQ4_0);
+    size_t nbytes = cells / 32 * block;
+    uint8_t* raw  = cml_malloc(nbytes);
+    float* wf     = malloc(cells * sizeof(float));
+    for (size_t i = 0; i < nbytes; i++)
+        raw[i] = (uint8_t)randf(0.0f, 256.0f);
+    for (size_t at = 0; at < nbytes; at += block) {
+        uint16_t d = (uint16_t)(0x2000 | (uint16_t)randf(0.0f, 1023.0f));
+        memcpy(raw + at, &d, sizeof d);
+    }
+    gguf_dequantize(q8 ? GGUF_TENSOR_Q8_0 : GGUF_TENSOR_Q4_0, raw, wf, cells);
+    return quant_only_matches(type, raw, nbytes, wf, M, K, N);
 }
 
 int main(void) {
@@ -392,5 +433,10 @@ int main(void) {
     CHECK("q4_k_quant_only_decode_2x512x24", test_q4_k_quant_only(2, 512, 24));
     CHECK("q4_k_quant_only_kernel_9x512x24", test_q4_k_quant_only(9, 512, 24));
     CHECK("q4_k_quant_only_dequant_16x512x24", test_q4_k_quant_only(16, 512, 24));
+    CHECK("q8_0_quant_only_1x96x33", test_q_0_quant_only(CML_QUANT_GGUF_Q8_0, 1, 96, 33));
+    CHECK("q8_0_quant_only_1x1024x200", test_q_0_quant_only(CML_QUANT_GGUF_Q8_0, 1, 1024, 200));
+    CHECK("q8_0_quant_only_20x544x40", test_q_0_quant_only(CML_QUANT_GGUF_Q8_0, 20, 544, 40));
+    CHECK("q4_0_quant_only_3x96x33", test_q_0_quant_only(CML_QUANT_GGUF_Q4_0, 3, 96, 33));
+    CHECK("q4_0_quant_only_20x544x40", test_q_0_quant_only(CML_QUANT_GGUF_Q4_0, 20, 544, 40));
     return TEST_SUMMARY();
 }

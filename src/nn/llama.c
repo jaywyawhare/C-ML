@@ -380,7 +380,7 @@ static int load_tensor_by_name(CMLLLaMAModel* model, GGUFContext* ctx, const cha
         }
     }
 
-    Tensor* t = w->transpose ? gguf_read_linear(ctx, name) : gguf_read_tensor(ctx, name);
+    Tensor* t = w->transpose ? gguf_read_linear(ctx, name) : gguf_read_f32(ctx, name);
     if (!t)
         return -2;
     if (!llama_shape_ok(t, cfg, w->rows, w->cols)) {
@@ -522,12 +522,16 @@ int cml_llama_load_gguf(CMLLLaMAModel* model, const char* filepath) {
     if (!model->tokenizer)
         model->tokenizer = llama_tokenizer_from_gguf(gguf_get_tokenizer(ctx));
 
-    gguf_close(ctx);
-
     if (!model->lm_head && model->embed_tokens) {
         LOG_INFO("Weight tying: lm_head shares embed_tokens");
-        model->lm_head = model->embed_tokens;
+        model->lm_head = gguf_read_blocks(ctx, "token_embd.weight");
+        if (!model->lm_head)
+            model->lm_head = gguf_read_blocks(ctx, "model.embed_tokens.weight");
+        if (!model->lm_head)
+            model->lm_head = model->embed_tokens;
     }
+
+    gguf_close(ctx);
 
     model->weights_loaded = true;
     LOG_INFO("GGUF loading complete: %d loaded, %d skipped", loaded, skipped);

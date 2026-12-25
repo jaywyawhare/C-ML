@@ -3396,35 +3396,31 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
                         float* in2_data, size_t in1_numel);
 
 /**
- * Multiply by a Q4_K weight with the block kernel, or with BLAS on a dequantized copy.
+ * Multiply by a weight kept in GGUF blocks.
  * @param node struct IRNode* - MATMUL node
  * @param x const float* - activations
  * @param out float* - output
  * @return int - 0 done, 1 not applicable, -1 on failure
  */
-static int matmul_gguf_q4k(struct IRNode* node, const float* x, float* out) {
+static int matmul_gguf(struct IRNode* node, const float* x, float* out) {
     Tensor* a = node->inputs[0];
     Tensor* b = node->num_inputs > 1 ? node->inputs[1] : NULL;
-    if (!b || b->quant_type != CML_QUANT_GGUF_Q4_K || !b->quant_data || node->gemm_trans ||
-        b->ndim != 2 || a->dtype != DTYPE_FLOAT32 || node->output->dtype != DTYPE_FLOAT32)
+    if (!b || !b->quant_data || node->gemm_trans || b->ndim != 2 || a->dtype != DTYPE_FLOAT32 ||
+        node->output->dtype != DTYPE_FLOAT32)
+        return 1;
+    int (*matmul)(const float*, const void*, float*, int, int, int) =
+        b->quant_type == CML_QUANT_GGUF_Q8_0   ? gguf_q8_0_matmul
+        : b->quant_type == CML_QUANT_GGUF_Q4_0 ? gguf_q4_0_matmul
+        : b->quant_type == CML_QUANT_GGUF_Q4_K ? gguf_q4_k_matmul
+                                               : NULL;
+    if (!matmul)
         return 1;
     int K = b->shape[0], N = b->shape[1];
     if (a->shape[a->ndim - 1] != K || a->numel % (size_t)K)
         return -1;
-    int M = (int)(a->numel / (size_t)K);
-    if (M > 12 && b->data)
-        return 1;
-    if (M <= 12)
-        return gguf_q4_k_matmul(x, b->quant_data, out, M, K, N) == 0 ? 0 : -1;
-    float* w = cml_malloc((size_t)N * (size_t)K * sizeof(float));
-    int rc   = w && gguf_dequantize(GGUF_TENSOR_Q4_K, b->quant_data, w, (size_t)N * K) == 0 &&
-                     cml_blas_sgemm_ex(NULL, x, w, out, M, N, K, 1.0f, 0.0f, false, true) == 0
-                   ? 0
-                   : -1;
-    if (rc != 0 && w)
-        rc = gguf_q4_k_matmul(x, b->quant_data, out, M, K, N) == 0 ? 0 : -1;
-    cml_free(w);
-    return rc;
+    if (matmul(x, b->quant_data, out, (int)(a->numel / (size_t)K), K, N) == 0)
+        return 0;
+    return b->data ? 1 : -1;
 }
 
 /**
@@ -5515,7 +5511,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
     }
 
     case UOP_MATMUL: {
-        int qrc = in1_data ? matmul_gguf_q4k(node, in1_data, out_data) : 1;
+        int qrc = in1_data ? matmul_gguf(node, in1_data, out_data) : 1;
         if (qrc <= 0) {
             if (qrc < 0)
                 return -1;
@@ -5571,13 +5567,7 @@ static int exec_default(struct IRNode* node, Tensor* out, float* out_data, float
             LOG_ERROR("quantized matmul: weights must be a single [K, N] matrix");
             return -1;
         }
-        if (b->quant_type == CML_QUANT_GGUF_Q8_0 && b->quant_data) {
-            if (gguf_q8_0_matmul(in1_data, b->quant_data, out_data, QM, K, N) == 0)
-                break;
-        } else if (b->quant_type == CML_QUANT_GGUF_Q4_0 && b->quant_data) {
-            if (gguf_q4_0_matmul(in1_data, b->quant_data, out_data, QM, K, N) == 0)
-                break;
-        } else if (b->quant_type == CML_QUANT_AFFINE_INT8 && b->data) {
+        if (b->quant_type == CML_QUANT_AFFINE_INT8 && b->data) {
             if (cml_qmatmul_affine_int8(in1_data, (const int8_t*)b->data, b->quant_scale,
                                         b->quant_zero_point, out_data, QM, K, N) == 0)
                 break;

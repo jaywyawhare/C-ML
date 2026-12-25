@@ -7,6 +7,7 @@
 #include "cml.h"
 #include "nn/llama.h"
 #include "core/gguf.h"
+#include "tensor/dtype_access.h"
 #include "core/gguf_quant.h"
 #include "core/threefry.h"
 #include "alloc/cml_allocator.h"
@@ -673,11 +674,9 @@ static int test_gguf_read_linear(void) {
          plain->quant_type == CML_QUANT_NONE && !plain->quant_data &&
          memcmp(plain->data, d8, sizeof d8) == 0 && lin8->shape[0] == IN8 &&
          lin8->shape[1] == OUT8 && lin8->quant_type == CML_QUANT_GGUF_Q8_0 && lin8->quant_data &&
-         lin4->shape[0] == IN4 && lin4->shape[1] == OUT4 && !lin4->data &&
-         lin4->quant_type == CML_QUANT_GGUF_Q4_K && lin4->quant_data;
-    for (int o = 0; ok && o < OUT8; o++)
-        for (int i = 0; i < IN8; i++)
-            ok = ok && ((float*)lin8->data)[i * OUT8 + o] == d8[o * IN8 + i];
+         !lin8->data && memcmp(lin8->quant_data, q8, sizeof q8) == 0 && lin4->shape[0] == IN4 &&
+         lin4->shape[1] == OUT4 && !lin4->data && lin4->quant_type == CML_QUANT_GGUF_Q4_K &&
+         lin4->quant_data;
 
     float xd[IN4];
     for (int i = 0; i < IN4; i++)
@@ -699,6 +698,58 @@ static int test_gguf_read_linear(void) {
     tensor_free(lin8);
     tensor_free(lin4);
     return ok;
+}
+
+/**
+ * A half-precision GGUF with tied embeddings loads as float32 and runs like the float32 one.
+ * @return int
+ */
+static int test_gguf_half_weights(void) {
+    const char* path   = test_tmp_path("cml_test_half.gguf");
+    CMLLLaMAConfig cfg = tiny_test_config();
+    cfg.num_layers     = 1;
+    int H = cfg.hidden_size, I = cfg.intermediate_size;
+    struct {
+        const char* name;
+        int shape[2];
+    } weights[] = {{"token_embd.weight", {cfg.vocab_size, H}},
+                   {"output_norm.weight", {H}},
+                   {"blk.0.attn_norm.weight", {H}},
+                   {"blk.0.ffn_norm.weight", {H}},
+                   {"blk.0.attn_q.weight", {H, H}},
+                   {"blk.0.attn_k.weight", {H, H}},
+                   {"blk.0.attn_v.weight", {H, H}},
+                   {"blk.0.attn_output.weight", {H, H}},
+                   {"blk.0.ffn_gate.weight", {I, H}},
+                   {"blk.0.ffn_up.weight", {I, H}},
+                   {"blk.0.ffn_down.weight", {H, I}}};
+    float logits[2][64];
+    int ok = cfg.vocab_size == 64;
+    for (int half = 0; ok && half < 2; half++) {
+        GGUFContext* w = gguf_open_write(path);
+        for (size_t k = 0; ok && k < sizeof(weights) / sizeof(weights[0]); k++) {
+            TensorConfig tc = cpu_f32;
+            tc.dtype        = half ? DTYPE_FLOAT16 : DTYPE_FLOAT32;
+            Tensor* t       = tensor_empty(weights[k].shape, weights[k].shape[1] ? 2 : 1, &tc);
+            ok              = t && tensor_ensure_executed(t) == 0;
+            for (size_t i = 0; ok && i < t->numel; i++)
+                cml_store_f64(t->data, i, t->dtype, (double)((i * 37 + k) % 17) / 64.0 - 0.125);
+            ok = ok && gguf_write_tensor(w, weights[k].name, t) == 0;
+            tensor_free(t);
+        }
+        gguf_close(w);
+        CMLLLaMAModel* model = cml_llama_create(&cfg);
+        int tokens[]         = {3, 17, 5};
+        ok                   = ok && model && cml_llama_load_gguf(model, path) == 0;
+        Tensor* y            = ok ? cml_llama_forward_last(model, tokens, 3) : NULL;
+        ok                   = y && y->numel == 64;
+        if (ok)
+            memcpy(logits[half], tensor_data_ptr(y), sizeof logits[half]);
+        tensor_free(y);
+        cml_llama_free(model);
+    }
+    remove(path);
+    return ok && memcmp(logits[0], logits[1], sizeof logits[0]) == 0;
 }
 
 int main(void) {
@@ -735,6 +786,7 @@ int main(void) {
     TEST(gguf_sentencepiece_tokenizer);
     TEST(gguf_shape_mismatch);
     TEST(gguf_read_linear);
+    TEST(gguf_half_weights);
 
     return TEST_SUMMARY();
 }

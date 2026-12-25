@@ -90,9 +90,11 @@ bool gguf_get_number(GGUFContext* ctx, const char* key, double* out);
  */
 const char* gguf_get_string(GGUFContext* ctx, const char* key);
 Tensor* gguf_read_tensor(GGUFContext* ctx, const char* name);
+Tensor* gguf_read_f32(GGUFContext* ctx, const char* name);
+Tensor* gguf_read_blocks(GGUFContext* ctx, const char* name);
 
 /**
- * Read a GGUF [out, in] projection weight as [in, out]; Q8_0, Q4_0 and Q4_K stay quantized.
+ * Read a GGUF [out, in] projection weight as [in, out]; Q8_0, Q4_0 and Q4_K stay blocks only.
  * @param ctx GGUFContext* - file opened for read
  * @param name const char* - tensor name
  * @return Tensor* - NULL if absent, not 2-D, or unreadable
