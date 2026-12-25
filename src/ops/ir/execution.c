@@ -1593,7 +1593,7 @@ CML_SIMD_CLONES static void fused_eval_block(UOpType t, const float* pa, const f
                                              const float* pc, float k, float* dst, int bs) {
     switch (t) {
         FUSED_ARITH(UOP_ADD, a + b, a + b)
-        FUSED_ARITH(UOP_SUB, a - b, a - b)
+        FUSED_ARITH(UOP_SUB, a - b, b != b ? b + b : a - b)
         FUSED_ARITH(UOP_MUL, a * b, a * b)
         FUSED_ARITH(UOP_DIV, a / b, a / b)
         FUSED_ARITH(UOP_MAX, a > b ? a : b, b != b ? b + b : (a > b ? a : b))
