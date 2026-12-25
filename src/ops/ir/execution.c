@@ -353,7 +353,8 @@ CMLBlasContext* get_blas_context(void) {
  * @param step (size_t)
  * @return (void)
  */
-static void wino_f23_input_transform(const float d[16][WINO_BLOCK], float* V, size_t step) {
+CML_SIMD_CLONES static void wino_f23_input_transform(const float d[16][WINO_BLOCK], float* V,
+                                                     size_t step) {
     float t[16][WINO_BLOCK];
     for (int j = 0; j < 4; j++)
         for (int l = 0; l < WINO_BLOCK; l++) {
@@ -376,25 +377,43 @@ static void wino_f23_input_transform(const float d[16][WINO_BLOCK], float* V, si
 }
 
 /**
- * Compute the Winograd F(2,3) weight transform U = G * g * G^T of a 3x3 filter.
- * @param g (const float[9])
- * @param U (float[16])
+ * Apply the F(2,3) weight transform G along one axis to WINO_BLOCK lanes.
+ * @param g (const float*) - 3 inputs, `from` floats apart
+ * @param from (size_t)
+ * @param u (float*) - 4 outputs, `to` floats apart
+ * @param to (size_t)
  * @return (void)
  */
-static inline void wino_f23_weight_transform(const float g[9], float U[16]) {
-    float t[12];
-    for (int j = 0; j < 3; j++) {
-        t[0 * 3 + j] = g[0 * 3 + j];
-        t[1 * 3 + j] = 0.5f * (g[0 * 3 + j] + g[1 * 3 + j] + g[2 * 3 + j]);
-        t[2 * 3 + j] = 0.5f * (g[0 * 3 + j] - g[1 * 3 + j] + g[2 * 3 + j]);
-        t[3 * 3 + j] = g[2 * 3 + j];
+static inline void wino_f23_weight_axis(const float* restrict g, size_t from, float* restrict u,
+                                        size_t to) {
+    for (size_t l = 0; l < WINO_BLOCK; l++) {
+        float a = g[l], b = g[from + l], c = g[2 * from + l];
+        u[l]          = a;
+        u[to + l]     = 0.5f * (a + b + c);
+        u[2 * to + l] = 0.5f * (a - b + c);
+        u[3 * to + l] = c;
     }
-    for (int i = 0; i < 4; i++) {
-        U[i * 4 + 0] = t[i * 3 + 0];
-        U[i * 4 + 1] = 0.5f * (t[i * 3 + 0] + t[i * 3 + 1] + t[i * 3 + 2]);
-        U[i * 4 + 2] = 0.5f * (t[i * 3 + 0] - t[i * 3 + 1] + t[i * 3 + 2]);
-        U[i * 4 + 3] = t[i * 3 + 2];
-    }
+}
+
+/**
+ * Winograd F(2,3) weight transform U = G * g * G^T of up to WINO_BLOCK 3x3 filters at once.
+ * @param w (const float*) - filters, nine floats each
+ * @param n (size_t)
+ * @param U (float*) - point p at U[p * step]
+ * @param step (size_t)
+ * @return (void)
+ */
+static void wino_f23_weight_transform(const float* w, size_t n, float* U, size_t step) {
+    float g[9 * WINO_BLOCK] = {0}, t[12 * WINO_BLOCK], u[16 * WINO_BLOCK];
+    simd_transpose_block_f32(w, 9, g, WINO_BLOCK, n, 9);
+    for (size_t j = 0; j < 3; j++)
+        wino_f23_weight_axis(g + j * WINO_BLOCK, 3 * WINO_BLOCK, t + j * WINO_BLOCK,
+                             3 * WINO_BLOCK);
+    for (size_t i = 0; i < 4; i++)
+        wino_f23_weight_axis(t + i * 3 * WINO_BLOCK, WINO_BLOCK, u + i * 4 * WINO_BLOCK,
+                             WINO_BLOCK);
+    for (size_t p = 0; p < 16; p++)
+        memcpy(U + p * step, u + p * WINO_BLOCK, n * sizeof(float));
 }
 
 /**
@@ -404,7 +423,8 @@ static inline void wino_f23_weight_transform(const float g[9], float U[16]) {
  * @param Y (float[4][WINO_BLOCK])
  * @return (void)
  */
-static void wino_f23_output_transform(const float* M, size_t step, float Y[4][WINO_BLOCK]) {
+CML_SIMD_CLONES static void wino_f23_output_transform(const float* M, size_t step,
+                                                      float Y[4][WINO_BLOCK]) {
     float t[8][WINO_BLOCK];
     for (int j = 0; j < 4; j++) {
         const float *m0 = M + (size_t)j * step, *m1 = m0 + 4 * step, *m2 = m1 + 4 * step,
@@ -465,6 +485,10 @@ static int cml_index_read(const Tensor* t, size_t i) {
     }
 }
 
+#define WINO_CHUNK 12
+#define WINO_MIN_TILES 8
+#define WINO_MIN_CHANNELS 16
+
 typedef struct {
     const float *src, *w, *bias;
     float* dst;
@@ -473,162 +497,190 @@ typedef struct {
 } ConvJob;
 
 typedef struct {
-    const float *input, *bias, *U;
-    float* output;
-    int in_channels, out_channels, H, W, out_h, out_w, pad_h, pad_w, groups, tiles_h, tiles_w;
-    size_t total_tiles;
+    const ConvJob* conv;
+    float *U, *V;
+    size_t chunks, per_image, tiles_w, tiles, blocks, u_size, v_size;
     atomic_bool failed;
 } WinoJob;
 
 /**
- * Transform, multiply and write back blocks [start, end) of WINO_BLOCK tiles.
+ * Transform the filters of one chunk of output channels, stored as [16, WINO_CHUNK, ic].
+ * @param wino (const WinoJob*)
+ * @param chunk (size_t) - counted over groups
+ * @param U (float*)
+ * @return (void)
+ */
+static void wino_load_weights(const WinoJob* wino, size_t chunk, float* U) {
+    const ConvJob* j = wino->conv;
+    size_t c0 = chunk % wino->chunks * WINO_CHUNK, step = WINO_CHUNK * j->ic;
+    for (size_t c = 0; c < WINO_CHUNK && c0 + c < j->oc; c++) {
+        const float* w = j->w + (chunk / wino->chunks * j->oc + c0 + c) * j->ic * 9;
+        for (size_t i = 0; i < j->ic; i += WINO_BLOCK)
+            wino_f23_weight_transform(w + i * 9, j->ic - i < WINO_BLOCK ? j->ic - i : WINO_BLOCK,
+                                      U + c * j->ic + i, step);
+    }
+}
+
+typedef struct {
+    size_t count, image[WINO_BLOCK];
+    int row[WINO_BLOCK], col[WINO_BLOCK];
+} WinoTiles;
+
+/**
+ * Locate the output tiles of one block.
+ * @param wino (const WinoJob*)
+ * @param block (size_t)
+ * @return (WinoTiles)
+ */
+static WinoTiles wino_tiles(const WinoJob* wino, size_t block) {
+    WinoTiles at;
+    size_t first = block * WINO_BLOCK;
+    at.count     = wino->tiles - first < WINO_BLOCK ? wino->tiles - first : WINO_BLOCK;
+    for (size_t t = 0; t < at.count; t++) {
+        size_t tile = (first + t) % wino->per_image;
+        at.image[t] = (first + t) / wino->per_image;
+        at.row[t]   = (int)(tile / wino->tiles_w) * 2;
+        at.col[t]   = (int)(tile % wino->tiles_w) * 2;
+    }
+    return at;
+}
+
+/**
+ * Transform the input of one block of tiles for every group, stored as [groups, 16, ic, lanes].
+ * @param wino (const WinoJob*)
+ * @param block (size_t)
+ * @param V (float*)
+ * @return (void)
+ */
+static void wino_load_tiles(const WinoJob* wino, size_t block, float* V) {
+    const ConvJob* j = wino->conv;
+    WinoTiles at     = wino_tiles(wino, block);
+    size_t channels  = j->groups * j->ic;
+    int H = j->in[1], W = j->in[2];
+    for (size_t c = 0; c < channels; c++) {
+        float d[16][WINO_BLOCK] = {{0}};
+        for (size_t t = 0; t < at.count; t++) {
+            int top = at.row[t] - j->p[1], left = at.col[t] - j->p[2];
+            const float* plane = j->src + (at.image[t] * channels + c) * j->in_size;
+            bool inside        = top >= 0 && left >= 0 && top + 4 <= H && left + 4 <= W;
+            for (int p = 0; p < 16; p++) {
+                int y = top + p / 4, x = left + p % 4;
+                if (inside || (y >= 0 && y < H && x >= 0 && x < W))
+                    d[p][t] = plane[(size_t)y * W + x];
+            }
+        }
+        wino_f23_input_transform((const float (*)[WINO_BLOCK])d,
+                                 V + (c / j->ic * 16 * j->ic + c % j->ic) * WINO_BLOCK,
+                                 j->ic * WINO_BLOCK);
+    }
+}
+
+/**
+ * Multiply one block of transformed tiles by one chunk of transformed filters and write it back.
+ * @param wino (const WinoJob*)
+ * @param block (size_t)
+ * @param chunk (size_t) - counted over groups
+ * @param V (const float*) - from wino_load_tiles
+ * @param U (const float*) - from wino_load_weights
+ * @return (void)
+ */
+static void wino_multiply(const WinoJob* wino, size_t block, size_t chunk, const float* V,
+                          const float* U) {
+    const ConvJob* j                      = wino->conv;
+    float M[16 * WINO_CHUNK * WINO_BLOCK] = {0};
+    size_t group = chunk / wino->chunks, c0 = chunk % wino->chunks * WINO_CHUNK;
+    size_t rows = j->oc - c0 < WINO_CHUNK ? j->oc - c0 : WINO_CHUNK;
+    int out_h = j->pos[1], out_w = j->pos[2];
+    WinoTiles at = wino_tiles(wino, block);
+    for (size_t p = 0; p < 16; p++)
+        simd_panel_gemm_f32(U + p * WINO_CHUNK * j->ic, j->ic, 1,
+                            V + (group * 16 + p) * j->ic * WINO_BLOCK,
+                            M + p * WINO_CHUNK * WINO_BLOCK, WINO_BLOCK, rows, j->ic, WINO_BLOCK);
+    for (size_t c = 0; c < rows; c++) {
+        size_t channel = group * j->oc + c0 + c;
+        float bias     = j->bias ? j->bias[channel] : 0.0f;
+        float y[4][WINO_BLOCK];
+        wino_f23_output_transform(M + c * WINO_BLOCK, WINO_CHUNK * WINO_BLOCK, y);
+        for (size_t t = 0; t < at.count; t++) {
+            float* plane = j->dst + (at.image[t] * j->groups * j->oc + channel) * j->positions;
+            for (int i = 0; i < 2 && at.row[t] + i < out_h; i++)
+                for (int k = 0; k < 2 && at.col[t] + k < out_w; k++)
+                    plane[(size_t)(at.row[t] + i) * out_w + at.col[t] + k] = y[i * 2 + k][t] + bias;
+        }
+    }
+}
+
+/**
+ * Fill the shared transform for units [start, end): tile blocks for V, channel chunks for U.
+ * @param data (void*) - WinoJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void wino_shared_task(void* data, size_t start, size_t end) {
+    const WinoJob* wino = data;
+    for (size_t i = start; i < end; i++)
+        if (wino->V)
+            wino_load_tiles(wino, i, wino->V + i * wino->v_size);
+        else
+            wino_load_weights(wino, i, wino->U + i * wino->u_size);
+}
+
+/**
+ * Convolve units [start, end), channel chunks when V is shared and tile blocks when U is.
  * @param data (void*) - WinoJob
  * @param start (size_t)
  * @param end (size_t)
  * @return (void)
  */
 static void wino_task(void* data, size_t start, size_t end) {
-    WinoJob* job = data;
-    int ic_pg = job->in_channels / job->groups, oc_pg = job->out_channels / job->groups;
-    int H = job->H, W = job->W, out_h = job->out_h, out_w = job->out_w;
-    size_t per_image = (size_t)job->tiles_h * job->tiles_w;
-    float* V         = cml_calloc((size_t)16 * (ic_pg + oc_pg) * WINO_BLOCK, sizeof(float));
-    if (!V) {
-        atomic_store(&job->failed, true);
+    WinoJob* wino = data;
+    float* local  = cml_malloc((wino->V ? wino->u_size : wino->v_size) * sizeof(float));
+    if (!local) {
+        atomic_store(&wino->failed, true);
         return;
     }
-    float* M = V + (size_t)16 * ic_pg * WINO_BLOCK;
-
-    for (size_t blk = start; blk < end; blk++) {
-        size_t first = blk * WINO_BLOCK;
-        int tiles =
-            (int)(job->total_tiles - first < WINO_BLOCK ? job->total_tiles - first : WINO_BLOCK);
-        size_t image[WINO_BLOCK];
-        int row[WINO_BLOCK], col[WINO_BLOCK];
-        for (int t = 0; t < tiles; t++) {
-            size_t tile = (first + t) % per_image;
-            image[t]    = (first + t) / per_image;
-            row[t]      = (int)(tile / job->tiles_w) * 2;
-            col[t]      = (int)(tile % job->tiles_w) * 2;
-        }
-        for (int g = 0; g < job->groups; g++) {
-            for (int ic = 0; ic < ic_pg; ic++) {
-                float d[16][WINO_BLOCK] = {{0}};
-                for (int t = 0; t < tiles; t++) {
-                    int top = row[t] - job->pad_h, left = col[t] - job->pad_w;
-                    const float* plane =
-                        job->input +
-                        ((image[t] * job->in_channels + (size_t)g * ic_pg + ic) * H) * W;
-                    bool inside = top >= 0 && left >= 0 && top + 4 <= H && left + 4 <= W;
-                    for (int p = 0; p < 16; p++) {
-                        int y = top + p / 4, x = left + p % 4;
-                        if (inside || (y >= 0 && y < H && x >= 0 && x < W))
-                            d[p][t] = plane[(size_t)y * W + x];
-                    }
-                }
-                wino_f23_input_transform((const float (*)[WINO_BLOCK])d, V + ic * WINO_BLOCK,
-                                         (size_t)ic_pg * WINO_BLOCK);
-            }
-
-            const float* U = job->U + (size_t)g * 16 * oc_pg * ic_pg;
-            memset(M, 0, (size_t)16 * oc_pg * WINO_BLOCK * sizeof(float));
-            for (size_t p = 0; p < 16; p++)
-                simd_panel_gemm_f32(U + p * oc_pg * ic_pg, ic_pg, 1, V + p * ic_pg * WINO_BLOCK,
-                                    M + p * oc_pg * WINO_BLOCK, WINO_BLOCK, oc_pg, ic_pg,
-                                    WINO_BLOCK);
-
-            for (int oc = 0; oc < oc_pg; oc++) {
-                int channel = g * oc_pg + oc;
-                float bias  = job->bias ? job->bias[channel] : 0.0f;
-                float y[4][WINO_BLOCK];
-                wino_f23_output_transform(M + oc * WINO_BLOCK, (size_t)oc_pg * WINO_BLOCK, y);
-                for (int t = 0; t < tiles; t++) {
-                    float* plane =
-                        job->output + ((image[t] * job->out_channels + channel) * out_h) * out_w;
-                    for (int i = 0; i < 2 && row[t] + i < out_h; i++)
-                        for (int j = 0; j < 2 && col[t] + j < out_w; j++)
-                            plane[(size_t)(row[t] + i) * out_w + col[t] + j] =
-                                y[i * 2 + j][t] + bias;
-                }
-            }
+    for (size_t i = start; i < end; i++) {
+        if (wino->V) {
+            wino_load_weights(wino, i, local);
+            for (size_t b = 0; b < wino->blocks; b++)
+                wino_multiply(wino, b, i, wino->V + b * wino->v_size, local);
+        } else {
+            wino_load_tiles(wino, i, local);
+            for (size_t c = 0; c < wino->conv->groups * wino->chunks; c++)
+                wino_multiply(wino, i, c, local, wino->U + c * wino->u_size);
         }
     }
-    cml_free(V);
-}
-
-typedef struct {
-    const float* weight;
-    float* U;
-    size_t pairs;
-} WinoWeightJob;
-
-/**
- * Transform filters [start, end), storing U as [groups, 16, pairs].
- * @param data (void*) - WinoWeightJob
- * @param start (size_t)
- * @param end (size_t)
- * @return (void)
- */
-static void wino_weight_task(void* data, size_t start, size_t end) {
-    const WinoWeightJob* j = data;
-    for (size_t f = start; f < end; f++) {
-        float u[16];
-        wino_f23_weight_transform(j->weight + f * 9, u);
-        for (size_t p = 0; p < 16; p++)
-            j->U[(f / j->pairs * 16 + p) * j->pairs + f % j->pairs] = u[p];
-    }
+    cml_free(local);
 }
 
 /**
- * Winograd F(2,3) conv2d over cache-sized blocks of tiles, spread across the thread pool.
- * @param input (const float*)
- * @param weight (const float*)
- * @param bias (const float*)
- * @param output (float*)
- * @param batch (int)
- * @param in_channels (int)
- * @param out_channels (int)
- * @param H (int)
- * @param W (int)
- * @param pad_h (int)
- * @param pad_w (int)
- * @param groups (int)
- * @return (int)
+ * Winograd F(2,3) convolution that keeps the smaller operand transformed and streams the other.
+ * @param j (const ConvJob*) - unit-stride 3x3 convolution
+ * @return (bool) - false when it does not pay off or runs out of memory
  */
-static int winograd_conv2d_blocked(const float* input, const float* weight, const float* bias,
-                                   float* output, int batch, int in_channels, int out_channels,
-                                   int H, int W, int pad_h, int pad_w, int groups) {
-    int out_h = H + 2 * pad_h - 2, out_w = W + 2 * pad_w - 2;
-    if (out_h <= 0 || out_w <= 0)
-        return -1;
-    int ic_pg = in_channels / groups, oc_pg = out_channels / groups;
-    size_t pairs = (size_t)oc_pg * ic_pg;
-    float* U     = cml_malloc((size_t)groups * 16 * pairs * sizeof(float));
-    if (!U)
-        return -1;
-    WinoWeightJob weights = {weight, U, pairs};
-    cpu_parallel(wino_weight_task, &weights, groups * pairs, groups * pairs * 16);
-
-    WinoJob job     = {.input        = input,
-                       .bias         = bias,
-                       .U            = U,
-                       .output       = output,
-                       .in_channels  = in_channels,
-                       .out_channels = out_channels,
-                       .H            = H,
-                       .W            = W,
-                       .out_h        = out_h,
-                       .out_w        = out_w,
-                       .pad_h        = pad_h,
-                       .pad_w        = pad_w,
-                       .groups       = groups,
-                       .tiles_h      = (out_h + 1) / 2,
-                       .tiles_w      = (out_w + 1) / 2};
-    job.total_tiles = (size_t)batch * job.tiles_h * job.tiles_w;
-    cpu_parallel(wino_task, &job, (job.total_tiles + WINO_BLOCK - 1) / WINO_BLOCK,
-                 job.total_tiles * 16 * (pairs * groups));
-    cml_free(U);
-    return atomic_load(&job.failed) ? -1 : 0;
+static bool conv_winograd(const ConvJob* j) {
+    WinoJob wino   = {.conv    = j,
+                      .chunks  = (j->oc + WINO_CHUNK - 1) / WINO_CHUNK,
+                      .tiles_w = ((size_t)j->pos[2] + 1) / 2,
+                      .u_size  = 16 * WINO_CHUNK * j->ic,
+                      .v_size  = 16 * WINO_BLOCK * j->ic * j->groups};
+    wino.per_image = ((size_t)j->pos[1] + 1) / 2 * wino.tiles_w;
+    wino.tiles     = j->batch * wino.per_image;
+    if (wino.tiles < WINO_MIN_TILES)
+        return false;
+    wino.blocks  = (wino.tiles + WINO_BLOCK - 1) / WINO_BLOCK;
+    size_t units = j->groups * wino.chunks;
+    size_t u_all = units * wino.u_size, v_all = wino.blocks * wino.v_size;
+    bool keep_v   = v_all < u_all;
+    float* shared = cml_malloc((keep_v ? v_all : u_all) * sizeof(float));
+    if (!shared)
+        return false;
+    *(keep_v ? &wino.V : &wino.U) = shared;
+    cpu_parallel(wino_shared_task, &wino, keep_v ? wino.blocks : units, keep_v ? v_all : u_all);
+    cpu_parallel(wino_task, &wino, keep_v ? units : wino.blocks, u_all * wino.tiles);
+    cml_free(shared);
+    return !atomic_load(&wino.failed);
 }
 
 typedef struct {
@@ -4928,6 +4980,17 @@ static bool conv_wide(const ConvJob* j) {
 }
 
 /**
+ * Whether a convolution is 2-D with unit stride and dilation and `cells` are 3x3.
+ * @param j (const ConvJob*)
+ * @param cells (const int*) - kernel or output sizes of j
+ * @return (bool)
+ */
+static bool conv_unit_3x3(const ConvJob* j, const int* cells) {
+    return j->k[0] == 1 && j->in[0] == 1 && j->p[0] == 0 && cells[1] == 3 && cells[2] == 3 &&
+           j->s[1] == 1 && j->s[2] == 1 && j->d[1] == 1 && j->d[2] == 1;
+}
+
+/**
  * Convolve output rows [start, end) of single-channel groups.
  * @param data (void*) - ConvJob
  * @param start (size_t)
@@ -5008,17 +5071,6 @@ static float* conv_flip(const ConvJob* j, ConvJob* plain) {
 }
 
 /**
- * Whether the Winograd F(2,3) kernel covers a convolution with `channels` inputs per group.
- * @param j (const ConvJob*)
- * @param channels (size_t)
- * @return (bool)
- */
-static bool conv_fits_winograd(const ConvJob* j, size_t channels) {
-    return channels >= 16 && j->k[0] == 1 && j->in[0] == 1 && j->k[1] == 3 && j->k[2] == 3 &&
-           j->s[1] == 1 && j->s[2] == 1 && j->d[1] == 1 && j->d[2] == 1;
-}
-
-/**
  * Run a plain convolution with the kernel that suits its shape.
  * @param j (ConvJob*)
  * @param winograd (bool) - whether the Winograd kernel is allowed
@@ -5026,10 +5078,7 @@ static bool conv_fits_winograd(const ConvJob* j, size_t channels) {
  */
 static void conv_run(ConvJob* j, bool winograd) {
     size_t work = j->batch * j->groups * j->positions * j->taps * j->ic * j->oc;
-    if (winograd && conv_fits_winograd(j, j->ic) &&
-        winograd_conv2d_blocked(j->src, j->w, j->bias, j->dst, (int)j->batch,
-                                (int)(j->ic * j->groups), (int)(j->oc * j->groups), j->in[1],
-                                j->in[2], j->p[1], j->p[2], (int)j->groups) == 0)
+    if (winograd && j->ic >= WINO_MIN_CHANNELS && conv_unit_3x3(j, j->k) && conv_winograd(j))
         return;
     if (j->taps > j->positions && conv_wide(j))
         return;
@@ -5110,7 +5159,8 @@ static int cpu_conv_f32(struct IRNode* node, float* out_data) {
         conv_run(&job, winograd);
         return 0;
     }
-    bool flips = (winograd && conv_fits_winograd(&job, job.oc)) || (job.oc == 1 && job.groups > 1);
+    bool flips = (winograd && job.oc >= WINO_MIN_CHANNELS && conv_unit_3x3(&job, job.k)) ||
+                 (job.oc == 1 && job.groups > 1);
     ConvJob plain;
     float* flipped = flips ? conv_flip(&job, &plain) : NULL;
     if (flipped) {
