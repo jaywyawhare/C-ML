@@ -6606,11 +6606,23 @@ static bool view_shares_input(struct IRNode* node) {
 }
 
 /**
+ * Count an executed node, and the bytes its graph produced since the last early retirement.
+ * @param ir (CMLGraph_t)
+ * @param node (const struct IRNode*)
+ * @return (void)
+ */
+static void exec_count_node(CMLGraph_t ir, const struct IRNode* node) {
+    g_total_nodes_executed++;
+    ir->retire_bytes += node->output->numel * cml_dtype_size(node->output->dtype);
+}
+
+/**
  * Run lowered steps, reporting the first failing step.
+ * @param ir CMLGraph_t
  * @param prog const CMLExecProgram*
  * @return int
  */
-static int cml_run_program(const CMLExecProgram* prog) {
+static int cml_run_program(CMLGraph_t ir, const CMLExecProgram* prog) {
     int first_error     = 0;
     const int debug     = cml_flag(CML_FLAG_DEBUG);
     const int check_nan = cml_flag_enabled(CML_FLAG_CHECK_NAN);
@@ -6685,7 +6697,7 @@ static int cml_run_program(const CMLExecProgram* prog) {
             cml_flame_record(node, cml_monotonic_ms() - _flame_t0);
         if (debug >= 2)
             exec_debug_step(i, node, dispatch, cml_monotonic_ms() - _flame_t0, _rc);
-        g_total_nodes_executed++;
+        exec_count_node(ir, node);
     }
     return first_error;
 }
@@ -6783,7 +6795,7 @@ static int cpu_execute_ir_impl(CMLGraph_t ir) {
     CMLExecProgram prog = {.plan = plan && plan->valid ? plan : NULL};
     if (cml_lower_to_program(start, &prog) != 0)
         return -1;
-    int rc = cml_run_program(&prog);
+    int rc = cml_run_program(ir, &prog);
     exec_program_free(&prog);
     if (rc != 0)
         return rc;
@@ -6938,15 +6950,17 @@ void cml_end_eager_realize(void) {
 }
 int cml_in_eager_realize(void) { return g_eager_realize_depth > 0; }
 
+#define RETIRE_MIN_BYTES ((size_t)32 << 20)
+
 /**
- * Retire dead executed nodes after a top-level run, unless the graph is pinned or still small.
+ * Retire dead executed nodes around a top-level run when enough piled up and the graph is free.
  * @param ir (CMLGraph_t)
+ * @param due (bool) - whether the caller's limit is reached
  * @return (void)
  */
-static void retire_after_execute(CMLGraph_t ir) {
-    if (!ir || g_exec_depth > 0 || g_in_jit || ir->node_count < ir->retire_watermark ||
-        cml_in_eager_realize() || cml_tinyjit_active() || cml_viz_enabled() ||
-        ir == cml_ir_get_auto_capture_context())
+static void retire_if(CMLGraph_t ir, bool due) {
+    if (!due || g_exec_depth > 0 || g_in_jit || cml_in_eager_realize() || cml_tinyjit_active() ||
+        cml_viz_enabled() || ir == cml_ir_get_auto_capture_context())
         return;
     cml_ir_retire_executed(ir);
 }
@@ -7063,7 +7077,7 @@ int cml_ir_execute(CMLGraph_t ir) {
     int rc = ir_execute_impl(ir);
     cml_ir_exec_leave();
     if (rc == 0)
-        retire_after_execute(ir);
+        retire_if(ir, ir->node_count >= ir->retire_watermark);
     return rc;
 }
 
@@ -7174,7 +7188,7 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
             step++;
             if (rc != 0 || nonfinite)
                 exec_record_failure(node, upstream || nonfinite, &first_error);
-            g_total_nodes_executed++;
+            exec_count_node(ir, node);
         }
         if (node == target_node)
             break;
@@ -7191,10 +7205,14 @@ static int ir_execute_up_to_impl(CMLGraph_t ir, struct IRNode* target_node) {
  * @return (int)
  */
 int cml_ir_execute_up_to(CMLGraph_t ir, struct IRNode* target_node) {
+    if (ir && ir->retire_bytes >= RETIRE_MIN_BYTES) {
+        ir->retire_bytes = 0;
+        retire_if(ir, true);
+    }
     cml_ir_exec_enter();
     int rc = ir_execute_up_to_impl(ir, target_node);
     cml_ir_exec_leave();
     if (rc == 0)
-        retire_after_execute(ir);
+        retire_if(ir, ir->node_count >= ir->retire_watermark);
     return rc;
 }

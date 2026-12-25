@@ -305,6 +305,35 @@ static void test_grad_forward_bounded(void) {
 }
 
 /**
+ * A short graph over large tensors gives up the previous pass before the next one runs.
+ * @return (void)
+ */
+static void test_large_results_retire(void) {
+    cml_reset_ir_context();
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    int shape[]   = {5 << 20};
+    Tensor* x     = tensor_ones(shape, 1, NULL);
+    tensor_ensure_executed(x);
+    size_t worst = 0;
+    for (int it = 0; it < 6; it++) {
+        Tensor* s = uop_cumsum(x, 0);
+        Tensor* y = uop_cumsum(s, 0);
+        tensor_ensure_executed(y);
+        size_t held = 0;
+        for (struct IRNode* p = ir->head; p; p = p->next)
+            if (p->output && p->output != x && p->output->data)
+                held += p->output->numel * sizeof(float);
+        worst = held > worst ? held : worst;
+        tensor_free(s);
+        tensor_free(y);
+    }
+    printf("    peak bytes held %zu\n", worst);
+    CHECK("at most two passes of results are held", worst <= 4 * (size_t)shape[0] * sizeof(float));
+    tensor_free(x);
+    cml_reset_ir_context();
+}
+
+/**
  * A loop that never frees its results trips the one-time growth warning.
  * @return (void)
  */
@@ -335,6 +364,7 @@ int main(void) {
     test_backward_consumes_graph();
     test_training_loop_bounded();
     test_grad_forward_bounded();
+    test_large_results_retire();
     test_unfreed_results_warn();
     return TEST_SUMMARY();
 }

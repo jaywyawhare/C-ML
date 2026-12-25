@@ -146,6 +146,7 @@ struct CMLGraph {
     bool is_optimized;
     bool retain_executed;
     int retire_watermark;
+    size_t retire_bytes;
     bool growth_warned;
     Tensor** execution_results;
     int execution_results_count;
