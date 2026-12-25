@@ -165,6 +165,27 @@ static int member_reads(struct IRNode* const* members, int m, const Tensor* t) {
     return reads;
 }
 
+/**
+ * Order a fusion group, found by walking back from its root, by position in the graph.
+ * @param members (struct IRNode**)
+ * @param m (int)
+ * @return (void)
+ */
+static void sort_members(struct IRNode** members, int m) {
+    for (int i = 0, j = m - 1; i < j; i++, j--) {
+        struct IRNode* t = members[i];
+        members[i]       = members[j];
+        members[j]       = t;
+    }
+    for (int i = 1; i < m; i++) {
+        struct IRNode* t = members[i];
+        int j            = i;
+        for (; j > 0 && members[j - 1]->scratch_idx > t->scratch_idx; j--)
+            members[j] = members[j - 1];
+        members[j] = t;
+    }
+}
+
 static __thread int g_fe_allow_grad = 0;
 /**
  * Toggle whether requires_grad forward chains may be fused (set only around fwd+bwd execute).
@@ -289,18 +310,6 @@ typedef struct {
 } FeDoomed;
 
 /**
- * qsort/bsearch comparator ordering doomed entries by node address.
- * @param a (const void*)
- * @param b (const void*)
- * @return (int)
- */
-static int fe_doomed_cmp(const void* a, const void* b) {
-    uintptr_t x = (uintptr_t)((const FeDoomed*)a)->node;
-    uintptr_t y = (uintptr_t)((const FeDoomed*)b)->node;
-    return (x > y) - (x < y);
-}
-
-/**
  * Adjust the use count of every in-pass producer that `nd` reads by `delta`.
  * @param nodes (struct IRNode**)
  * @param n (int)
@@ -323,12 +332,11 @@ static void fe_count_reads(struct IRNode** nodes, int n, int* use, struct IRNode
  * @param prev (struct IRNode*) - last executed node before the pass, or NULL
  * @param nodes (struct IRNode**)
  * @param n (int)
- * @param doomed (FeDoomed*)
- * @param nd (int)
+ * @param doomed (const FeDoomed*) - folded nodes at their positions in the pass, else empty
  * @return (void)
  */
 static void fe_commit(CMLGraph_t ir, struct IRNode* prev, struct IRNode** nodes, int n,
-                      FeDoomed* doomed, int nd) {
+                      const FeDoomed* doomed) {
     for (int i = 0; i < n; i++) {
         if (!nodes[i])
             continue;
@@ -344,16 +352,14 @@ static void fe_commit(CMLGraph_t ir, struct IRNode* prev, struct IRNode** nodes,
         ir->head = NULL;
     ir->tail = prev;
 
-    qsort(doomed, (size_t)nd, sizeof(*doomed), fe_doomed_cmp);
-    for (struct IRNode* p = ir->head; p; p = p->next)
-        for (int i = 0; p->input_nodes && i < p->num_inputs; i++) {
-            FeDoomed key = {p->input_nodes[i], NULL};
-            FeDoomed* hit =
-                key.node ? bsearch(&key, doomed, (size_t)nd, sizeof(*doomed), fe_doomed_cmp) : NULL;
-            if (hit)
-                p->input_nodes[i] = hit->heir;
+    for (int j = 0; j < n; j++)
+        for (int i = 0; nodes[j] && nodes[j]->input_nodes && i < nodes[j]->num_inputs; i++) {
+            struct IRNode* in = nodes[j]->input_nodes[i];
+            if (in && in->scratch_idx >= 0 && in->scratch_idx < n &&
+                doomed[in->scratch_idx].node == in)
+                nodes[j]->input_nodes[i] = doomed[in->scratch_idx].heir;
         }
-    for (int i = 0; i < nd; i++)
+    for (int i = 0; i < n; i++)
         cml_ir_destroy_node(ir, doomed[i].node);
 }
 
@@ -385,12 +391,13 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
         }
     }
 
-    int* use = cml_calloc((size_t)n * 2, sizeof(int));
+    int* use = cml_calloc((size_t)n * 3, sizeof(int));
     if (!use) {
         cml_free(nodes);
         return 0;
     }
     int* feeds_reduce = use + n;
+    int* step_of      = feeds_reduce + n;
     for (int i = 0; i < n; i++) {
         struct IRNode* nd = nodes[i];
         for (int k = 0; k < nd->num_inputs && nd->inputs; k++) {
@@ -403,8 +410,8 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
     }
 
     char* consumed   = cml_calloc((size_t)n, 1);
-    FeDoomed* doomed = cml_malloc((size_t)n * sizeof(FeDoomed));
-    int fused_count = 0, ndoomed = 0;
+    FeDoomed* doomed = cml_calloc((size_t)n, sizeof(FeDoomed));
+    int fused_count  = 0;
     if (!consumed || !doomed) {
         cml_free(nodes);
         cml_free(use);
@@ -464,13 +471,9 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
                        !root->requires_grad))
             continue;
 
-        for (int i = 0; i < m; i++)
-            for (int j = i + 1; j < m; j++)
-                if (find_idx(nodes, n, members[j]) < find_idx(nodes, n, members[i])) {
-                    struct IRNode* t = members[i];
-                    members[i]       = members[j];
-                    members[j]       = t;
-                }
+        sort_members(members, m);
+        for (int s = 0; s < m; s++)
+            step_of[members[s]->scratch_idx] = s;
 
         Tensor* ext[32];
         struct IRNode* ext_src[32];
@@ -491,16 +494,9 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
             } else {
                 for (int k = 0; k < nd->num_inputs && k < 3; k++) {
                     Tensor* in   = nd->inputs[k];
-                    int internal = -1;
-                    if (in && in->ir_node) {
-                        struct IRNode* prod = (struct IRNode*)in->ir_node;
-                        for (int j = 0; j < s; j++)
-                            if (members[j] == prod) {
-                                internal = j;
-                                break;
-                            }
-                    }
-                    if (internal >= 0) {
+                    int pid      = input_idx(nodes, n, nd, k);
+                    int internal = pid >= 0 ? step_of[pid] : -1;
+                    if (internal >= 0 && internal < s && members[internal] == nodes[pid]) {
                         ref[k] = -(internal + 1);
                     } else {
                         size_t en = in ? in->numel : 0;
@@ -635,22 +631,22 @@ static int fuse_elementwise_once(CMLGraph_t ir) {
                 cnode->output = NULL;
             }
             cml_ir_hand_off_edge_refs(cnode, fnode, fnode);
-            nodes[find_idx(nodes, n, cnode)] = NULL;
-            doomed[ndoomed++]                = (FeDoomed){cnode, NULL};
+            nodes[cnode->scratch_idx]  = NULL;
+            doomed[cnode->scratch_idx] = (FeDoomed){cnode, NULL};
         }
 
         root->output = NULL;
         cml_ir_hand_off_edge_refs(root, fnode, fnode);
         nodes[r]           = fnode;
         fnode->scratch_idx = r;
-        doomed[ndoomed++]  = (FeDoomed){root, fnode};
+        doomed[r]          = (FeDoomed){root, fnode};
 
         ir->node_count -= (m - 1) + ndead;
         fused_count++;
     }
 
     if (fused_count > 0)
-        fe_commit(ir, before, nodes, n, doomed, ndoomed);
+        fe_commit(ir, before, nodes, n, doomed);
     cml_free(nodes);
     cml_free(use);
     cml_free(consumed);
@@ -886,7 +882,7 @@ static int fuse_into_consumer_once(CMLGraph_t ir) {
 
     struct IRNode** nodes = cml_malloc((size_t)n * sizeof(struct IRNode*));
     int* use              = cml_calloc((size_t)n * 3, sizeof(int));
-    FeDoomed* doomed      = cml_malloc((size_t)n * sizeof(FeDoomed));
+    FeDoomed* doomed      = cml_calloc((size_t)n, sizeof(FeDoomed));
     if (!nodes || !use || !doomed) {
         cml_free(nodes);
         cml_free(use);
@@ -923,18 +919,19 @@ static int fuse_into_consumer_once(CMLGraph_t ir) {
         if (!node_foldable(C) || C->inputs[k] != P->output)
             continue;
         if (fold_matmul_epilogue(ir, P, C, k)) {
-            doomed[fused++] = (FeDoomed){C, P};
+            doomed[cons[i]] = (FeDoomed){C, P};
             nodes[cons[i]]  = P;
         } else if (fold_matmul_transpose(ir, P, C, k) || fold_reduce_prologue(ir, P, C)) {
-            doomed[fused++] = (FeDoomed){P, NULL};
+            doomed[i] = (FeDoomed){P, NULL};
         } else {
             continue;
         }
         nodes[i] = NULL;
+        fused++;
     }
 
     if (fused)
-        fe_commit(ir, before, nodes, n, doomed, fused);
+        fe_commit(ir, before, nodes, n, doomed);
     cml_free(nodes);
     cml_free(use);
     cml_free(doomed);

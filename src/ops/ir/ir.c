@@ -906,14 +906,16 @@ static void ref_list_reindex(Tensor** list, int count, int cap) {
 }
 
 /**
- * Whether @p t is in @p list in expected O(1); with @p clear, NULL every entry holding it.
+ * Whether @p t is in @p list in expected O(1), clearing or marking every entry that holds it.
  * @param list (Tensor**)
  * @param cap (int)
  * @param t (const Tensor*)
- * @param clear (bool)
+ * @param clear (bool) - NULL the entries
+ * @param marks (unsigned char*) - set to 1 at their positions, or NULL
  * @return (bool)
  */
-static bool ref_list_find(Tensor** list, int cap, const Tensor* t, bool clear) {
+static bool ref_list_find(Tensor** list, int cap, const Tensor* t, bool clear,
+                          unsigned char* marks) {
     if (!list || cap <= 0)
         return false;
     int* slots = ref_list_index(list, cap);
@@ -922,10 +924,13 @@ static bool ref_list_find(Tensor** list, int cap, const Tensor* t, bool clear) {
     for (int h = ref_list_home(t, 2 * cap); slots[h]; h = (h + 1) & mask) {
         if (list[slots[h] - 1] != t)
             continue;
-        if (!clear)
+        if (!clear && !marks)
             return true;
-        list[slots[h] - 1] = NULL;
-        found              = true;
+        if (marks)
+            marks[slots[h] - 1] = 1;
+        if (clear)
+            list[slots[h] - 1] = NULL;
+        found = true;
     }
     return found;
 }
@@ -954,6 +959,27 @@ static bool ref_list_reserve(Tensor*** list, int count, int* cap, int need) {
 }
 
 /**
+ * Reindex a tensor list after entries left it, giving back capacity a past large graph needed.
+ * @param list (Tensor***)
+ * @param count (int)
+ * @param cap (int*)
+ * @return (void)
+ */
+static void ref_list_settle(Tensor*** list, int count, int* cap) {
+    int ncap = 16;
+    while (ncap < 2 * count)
+        ncap *= 2;
+    Tensor** small = ncap <= *cap / 8 ? cml_malloc(ref_list_bytes(ncap)) : NULL;
+    if (small) {
+        memcpy(small, *list, (size_t)count * sizeof(Tensor*));
+        cml_free(*list);
+        *list = small;
+        *cap  = ncap;
+    }
+    ref_list_reindex(*list, count, *cap);
+}
+
+/**
  * Give the graph ownership of a fused-away node's output; if out of memory it stays unowned.
  * @param ir (CMLGraph_t)
  * @param t (Tensor*)
@@ -975,7 +1001,7 @@ void cml_ir_adopt_detached(CMLGraph_t ir, Tensor* t) {
 void cml_ir_disown_detached(Tensor* t) {
     CMLGraph_t owner = t && !t->ir_node ? t->ir_context : NULL;
     if (owner)
-        ref_list_find(owner->detached_outputs, owner->detached_cap, t, true);
+        ref_list_find(owner->detached_outputs, owner->detached_cap, t, true, NULL);
 }
 
 /**
@@ -1076,19 +1102,10 @@ static void compact_detached(CMLGraph_t ir) {
     for (int i = 0; i < ir->detached_count; i++)
         if (ir->detached_outputs[i])
             ir->detached_outputs[w++] = ir->detached_outputs[i];
+    if (w == ir->detached_count)
+        return;
     ir->detached_count = w;
-    ref_list_reindex(ir->detached_outputs, w, ir->detached_cap);
-}
-
-/**
- * Order tensors by address for bsearch.
- * @param a (const void*)
- * @param b (const void*)
- * @return (int)
- */
-static int tensor_ptr_cmp(const void* a, const void* b) {
-    uintptr_t x = (uintptr_t)*(Tensor* const*)a, y = (uintptr_t)*(Tensor* const*)b;
-    return x < y ? -1 : x > y;
+    ref_list_settle(&ir->detached_outputs, w, &ir->detached_cap);
 }
 
 /**
@@ -1097,38 +1114,38 @@ static int tensor_ptr_cmp(const void* a, const void* b) {
  * @return (void)
  */
 static void prune_unread(CMLGraph_t ir) {
-    int cap = 0;
-    for (struct IRNode* n = ir->head; n; n = n->next)
-        cap += n->num_inputs;
-    Tensor** live = cap ? cml_malloc((size_t)cap * sizeof(Tensor*)) : NULL;
-    if (cap && !live)
+    size_t total        = (size_t)ir->tensor_count + (size_t)ir->detached_count;
+    unsigned char* live = total ? cml_calloc(total, 1) : NULL;
+    if (!live)
         return;
-    int nl = 0;
+    unsigned char* live_detached = live + ir->tensor_count;
     for (struct IRNode* n = ir->head; n; n = n->next)
         for (int i = 0; n->inputs && i < n->num_inputs; i++)
-            if (n->inputs[i] && !(n->input_nodes && n->input_nodes[i]))
-                live[nl++] = n->inputs[i];
-    if (nl > 1)
-        qsort(live, (size_t)nl, sizeof(Tensor*), tensor_ptr_cmp);
+            if (n->inputs[i] && !(n->input_nodes && n->input_nodes[i])) {
+                ref_list_find(ir->tensor_refs, ir->tensor_capacity, n->inputs[i], false, live);
+                ref_list_find(ir->detached_outputs, ir->detached_cap, n->inputs[i], false,
+                              live_detached);
+            }
     int w = 0;
     for (int i = 0; i < ir->tensor_count; i++) {
         Tensor* t = ir->tensor_refs[i];
         if (!t)
             continue;
-        if (nl && bsearch(&t, live, (size_t)nl, sizeof(Tensor*), tensor_ptr_cmp)) {
+        if (live[i])
             ir->tensor_refs[w++] = t;
-            continue;
-        }
-        tensor_free(t);
+        else
+            tensor_free(t);
     }
-    ir->tensor_count      = w;
-    ir->tensor_refs_count = w;
-    ref_list_reindex(ir->tensor_refs, w, ir->tensor_capacity);
+    if (w != ir->tensor_count) {
+        ir->tensor_count      = w;
+        ir->tensor_refs_count = w;
+        ref_list_settle(&ir->tensor_refs, w, &ir->tensor_capacity);
+        ir->tensor_refs_capacity = ir->tensor_capacity;
+    }
     for (int i = 0; i < ir->detached_count; i++) {
         Tensor* t = ir->detached_outputs[i];
         bool lent = t && t->external_refs == 0 && t->ref_count <= t->lent_refs;
-        if (!t || !(t->graph_internal || lent) ||
-            (nl && bsearch(&t, live, (size_t)nl, sizeof(Tensor*), tensor_ptr_cmp)))
+        if (!t || !(t->graph_internal || lent) || live_detached[i])
             continue;
         ir->detached_outputs[i] = NULL;
         if (lent)
@@ -1582,7 +1599,7 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
                 t->ref_count++;
             continue;
         }
-        if (!ref_list_find(ir->tensor_refs, ir->tensor_capacity, t, false)) {
+        if (!ref_list_find(ir->tensor_refs, ir->tensor_capacity, t, false, NULL)) {
             ir->tensor_refs[ir->tensor_count] = t;
             ref_list_index_put(ir->tensor_refs, ir->tensor_capacity, ir->tensor_count++);
             ir->tensor_refs_count = ir->tensor_count;
