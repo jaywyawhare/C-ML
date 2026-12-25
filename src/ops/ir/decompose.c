@@ -2029,6 +2029,7 @@ static void lower_pm_build_once(void) {
         g_lower_rules[g_lower_by_op[compares[i]]].guard = lower_guard_not_bool;
     g_lower_rules[g_lower_by_op[UOP_SUB]].guard              = lower_guard_not_int;
     g_lower_rules[g_lower_by_op[UOP_SIGN]].guard             = lower_guard_no_grad;
+    g_lower_rules[g_lower_by_op[UOP_ABS]].guard              = lower_guard_no_grad;
     g_lower_rules[g_lower_by_op[UOP_SIGMOID]].guard          = lower_guard_float_no_grad;
     g_lower_rules[g_lower_by_op[UOP_AVGPOOL2D]].guard        = lower_guard_float;
     g_lower_rules[g_lower_by_op[UOP_MEAN]].guard             = lower_guard_f32_class;

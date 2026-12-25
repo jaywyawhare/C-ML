@@ -785,8 +785,9 @@ class Tensor:
         return Tensor(lib.tensor_conj(self._tensor))
 
     def abs(self) -> "Tensor":
-        """Magnitude of a complex tensor as a real tensor (torch.Tensor.abs)."""
-        return Tensor(lib.tensor_abs(self._tensor))
+        """Elementwise absolute value, or the magnitude of a complex tensor (torch.Tensor.abs)."""
+        is_complex = self.dtype in (DTYPE_COMPLEX64, DTYPE_COMPLEX128)
+        return Tensor((lib.tensor_abs if is_complex else lib.uop_abs)(self._tensor))
 
     def angle(self) -> "Tensor":
         """Element-wise phase angle of a complex tensor (torch.Tensor.angle)."""

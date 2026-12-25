@@ -1024,6 +1024,7 @@ ffi.cdef(
     int tensor_lend_results(int count);
     void tensor_pin(Tensor* t);
     void tensor_release(Tensor* t);
+    Tensor* uop_abs(Tensor* a);
 
     // tensor/complex.h: complex64/complex128 dtypes
     Tensor* tensor_complex(Tensor* real, Tensor* imag);

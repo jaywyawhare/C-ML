@@ -319,3 +319,25 @@ def test_failed_op_stops_lending_results():
     with pytest.raises(ValueError):
         cml.Tensor([[1.0, 2.0]]).topk("two")
     assert lib.tensor_lend_results(0) == 0
+
+
+_DTYPES = [d for d in cml.core.DTYPE_TO_NUMPY if d < cml.core.DTYPE_COMPLEX64]
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_abs_of_real_and_complex(dtype):
+    values = np.array([0, 3, 7, 1], dtype=cml.core.DTYPE_TO_NUMPY[dtype])
+    if not np.issubdtype(values.dtype, np.unsignedinteger) and values.dtype != bool:
+        values = values * values.dtype.type(-1)
+    out = cml.Tensor.from_numpy(values, dtype=dtype).abs()
+    assert out.dtype == dtype
+    np.testing.assert_array_equal(out.numpy(), np.abs(values))
+    z = np.array([3 + 4j, -5j], dtype=np.complex64)
+    out = cml.Tensor.from_numpy(z, dtype=cml.core.DTYPE_COMPLEX64).abs()
+    np.testing.assert_allclose(out.numpy(), [5.0, 5.0])
+
+
+def test_abs_gradient():
+    x = cml.Tensor([-2.0, 0.0, 3.0], requires_grad=True)
+    x.abs().sum().backward()
+    np.testing.assert_array_equal(x.grad.numpy(), [-1.0, 0.0, 1.0])
