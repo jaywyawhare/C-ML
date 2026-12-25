@@ -442,7 +442,6 @@ static void sgemm_avx_small(const float* A, const float* B, float* C, int M, int
 
 #define SMALL_GEMM_THRESHOLD (64 * 64 * 64)
 #define THREADED_GEMM_THRESHOLD (8ll << 20)
-#define POOL_GEMM_MAX (256ll << 20)
 #define GEMM_PIECE (512ll << 10)
 #define GEMM_SPLIT_ALIGN 16
 
@@ -625,11 +624,10 @@ static void gemm_split_task(void* data, size_t start, size_t end) {
  */
 static int sgemm_library(CMLBlasContext* ctx, const CMLGemm* p) {
     long long flops = (long long)p->M * p->N * p->K;
-    if (flops >= 2 * GEMM_PIECE && flops < POOL_GEMM_MAX && ctx->cur_threads > 1 &&
-        cml_blas_serial_begin(ctx)) {
+    if (flops >= 2 * GEMM_PIECE && ctx->cur_threads > 1 && cml_blas_serial_begin(ctx)) {
         GemmSplit split = {ctx, *p, (size_t)(flops / GEMM_PIECE)};
-        size_t workers  = threadpool_get_num_threads(threadpool_get_global());
-        split.pieces    = split.pieces < workers ? split.pieces : workers;
+        size_t most     = 2 * threadpool_get_num_threads(threadpool_get_global());
+        split.pieces    = split.pieces < most ? split.pieces : most;
         int rc          = ctx->cblas_sgemm || ctx->sgemm_ ? 0 : -1;
         if (rc == 0)
             threadpool_parallel_for(NULL, gemm_split_task, &split, split.pieces);
