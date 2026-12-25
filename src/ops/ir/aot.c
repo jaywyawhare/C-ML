@@ -655,13 +655,27 @@ static AotOperand aot_operand_class(const struct IRNode* node, int k) {
 static const char AOT_V4_PRELUDE[] =
     "#if defined(__x86_64__) && defined(__GNUC__)\n"
     "#define CML_V4 1\n"
-    "typedef float cml_v4 __attribute__((vector_size(16)));\n"
-    "typedef int32_t cml_v4i __attribute__((vector_size(16)));\n"
-    "typedef float cml_v4u __attribute__((vector_size(16), aligned(4), may_alias));\n"
+    "#ifdef __AVX2__\n"
+    "#define CML_VL 8\n"
+    "#define V4_EACH(e) ((cml_v4){e(0), e(1), e(2), e(3), e(4), e(5), e(6), e(7)})\n"
+    "#define V4_INSN(name) \"v\" name \" %1, %0, %0\"\n"
+    "#define V4_SQRT \"vsqrtps\"\n"
+    "#else\n"
+    "#define CML_VL 4\n"
+    "#define V4_EACH(e) ((cml_v4){e(0), e(1), e(2), e(3)})\n"
+    "#define V4_INSN(name) name \" %1, %0\"\n"
+    "#define V4_SQRT \"sqrtps\"\n"
+    "#endif\n"
+    "typedef float cml_v4 __attribute__((vector_size(CML_VL * 4)));\n"
+    "typedef int32_t cml_v4i __attribute__((vector_size(CML_VL * 4)));\n"
+    "typedef float cml_v4u __attribute__((vector_size(CML_VL * 4), aligned(4), may_alias));\n"
     "#define V4_FN(name) static inline __attribute__((unused)) cml_v4 cml_v4_##name\n"
-    "#define V4_ALL(x) ((cml_v4){(x), (x), (x), (x)})\n"
+    "V4_FN(all)(float x) {\n"
+    "#define V4_X(l) x\n"
+    "    return V4_EACH(V4_X); }\n"
+    "#define V4_ALL(x) cml_v4_all(x)\n"
     "#define V4_BIN(name, insn) V4_FN(name)(cml_v4 a, cml_v4 b) {\\\n"
-    "    __asm__(insn \" %1, %0\" : \"+x\"(a) : \"x\"(b)); return a; }\n"
+    "    __asm__(V4_INSN(insn) : \"+x\"(a) : \"x\"(b)); return a; }\n"
     "V4_BIN(add, \"addps\") V4_BIN(sub, \"subps\") V4_BIN(mul, \"mulps\")\n"
     "V4_BIN(div, \"divps\") V4_BIN(gt_or_b, \"maxps\") V4_BIN(lt_or_b, \"minps\")\n"
     "V4_FN(pick)(cml_v4i m, cml_v4 a, cml_v4 b) {\n"
@@ -674,7 +688,7 @@ static const char AOT_V4_PRELUDE[] =
     "V4_FN(abs)(cml_v4 a) { return (cml_v4)((cml_v4i)a & ~(cml_v4i)V4_ALL(-0.0f)); }\n"
     "V4_FN(relu)(cml_v4 a) { return cml_v4_gt_or_b(V4_ALL(0.0f), a); }\n"
     "V4_FN(recip)(cml_v4 a) { return cml_v4_div(V4_ALL(1.0f), a); }\n"
-    "V4_FN(sqrt)(cml_v4 a) { __asm__(\"sqrtps %0, %0\" : \"+x\"(a)); return a; }\n"
+    "V4_FN(sqrt)(cml_v4 a) { __asm__(V4_SQRT \" %0, %0\" : \"+x\"(a)); return a; }\n"
     "V4_FN(where)(cml_v4 c, cml_v4 a, cml_v4 b) {\n"
     "    return cml_v4_pick(c != V4_ALL(0.0f), a, b); }\n"
     "#define V4_CMP(name, op) V4_FN(name)(cml_v4 a, cml_v4 b) {\\\n"
@@ -682,20 +696,24 @@ static const char AOT_V4_PRELUDE[] =
     "V4_CMP(lt, <) V4_CMP(le, <=) V4_CMP(gt, >) V4_CMP(ge, >=) V4_CMP(eq, ==) V4_CMP(ne, !=)\n"
     "#define V4_LIBM(name) V4_FN(name)(cml_v4 a) {\\\n"
     "    __asm__(\"\" : \"+x\"(a));\\\n"
-    "    return (cml_v4){name##f(a[0]), name##f(a[1]), name##f(a[2]), name##f(a[3])}; }\n"
+    "    cml_v4 r = a;\\\n"
+    "    for (int l = 0; l < CML_VL; l++) r[l] = name##f(a[l]);\\\n"
+    "    return r; }\n"
     "V4_LIBM(exp) V4_LIBM(log) V4_LIBM(sin) V4_LIBM(cos) V4_LIBM(tanh)\n"
     "V4_FN(pow)(cml_v4 a, cml_v4 b) {\n"
     "    __asm__(\"\" : \"+x\"(a), \"+x\"(b));\n"
-    "    return (cml_v4){powf(a[0], b[0]), powf(a[1], b[1]), powf(a[2], b[2]),\n"
-    "                    powf(a[3], b[3])}; }\n"
+    "#define V4_POW(l) powf(a[l], b[l])\n"
+    "    return V4_EACH(V4_POW); }\n"
     "V4_FN(wrap)(const float* d, int64_t n, int64_t i) {\n"
     "    int64_t p = i % n;\n"
-    "    if (p + 4 <= n) return *(const cml_v4u*)(d + p);\n"
-    "    return (cml_v4){d[p], d[(p + 1) % n], d[(p + 2) % n], d[(p + 3) % n]}; }\n"
+    "    if (p + CML_VL <= n) return *(const cml_v4u*)(d + p);\n"
+    "#define V4_WRAP(l) d[(p + l) % n]\n"
+    "    return V4_EACH(V4_WRAP); }\n"
+    "#define V4_AT(l) d[x[l]]\n"
     "V4_FN(map)(const float* d, const int64_t* m, CmlIxCursor* c) {\n"
-    "    int64_t x[4];\n"
-    "    for (int l = 0; l < 4; l++) { x[l] = cml_ixmap_at(m, c); cml_ixmap_next(m, c); }\n"
-    "    return (cml_v4){d[x[0]], d[x[1]], d[x[2]], d[x[3]]}; }\n"
+    "    int64_t x[CML_VL];\n"
+    "    for (int l = 0; l < CML_VL; l++) { x[l] = cml_ixmap_at(m, c); cml_ixmap_next(m, c); }\n"
+    "    return V4_EACH(V4_AT); }\n"
     "#endif\n\n";
 
 static const char AOT_RUNTIME_PRELUDE[] =
@@ -707,11 +725,11 @@ static const char AOT_RUNTIME_PRELUDE[] =
     "         : v >= 9223372036854775808.0 ? (uint64_t)v : (uint64_t)cml_to_i64(v); }\n"
     "#ifdef CML_V4\n"
     "V4_FN(cycle)(const float* d, int64_t n, int64_t* at) {\n"
-    "    int64_t p = *at, x[4];\n"
-    "    if (p + 4 < n) { *at = p + 4; return *(const cml_v4u*)(d + p); }\n"
-    "    for (int l = 0; l < 4; l++) { x[l] = p; if (++p == n) p = 0; }\n"
+    "    int64_t p = *at, x[CML_VL];\n"
+    "    if (p + CML_VL < n) { *at = p + CML_VL; return *(const cml_v4u*)(d + p); }\n"
+    "    for (int l = 0; l < CML_VL; l++) { x[l] = p; if (++p == n) p = 0; }\n"
     "    *at = p;\n"
-    "    return (cml_v4){d[x[0]], d[x[1]], d[x[2]], d[x[3]]}; }\n"
+    "    return V4_EACH(V4_AT); }\n"
     "#endif\n\n";
 
 static const char* const AOT_V4_OPS[UOP_COUNT] = {
@@ -741,7 +759,7 @@ static const char* aot_konst(char* buf, size_t cap, const FusedElementwiseParams
 }
 
 /**
- * Emit the four-lane loop of an all-f32 fused node; it leaves `i` at the first remaining element.
+ * Emit the vector loop of an all-f32 fused node; it leaves `i` at the first remaining element.
  * @param cf FILE*
  * @param map AotBufMap*
  * @param node struct IRNode*
@@ -767,7 +785,7 @@ static void aot_emit_fused_v4(FILE* cf, AotBufMap* map, struct IRNode* node, con
         if (fp->op[s] == UOP_FILL)
             fprintf(cf, "    const cml_v4 s%d = V4_ALL(%s);\n", s,
                     aot_konst(lit, sizeof(lit), fp, s, runtime));
-    fprintf(cf, "    for (; i + 4 <= %s; i += 4) {\n", end);
+    fprintf(cf, "    for (; i + CML_VL <= %s; i += CML_VL) {\n", end);
     for (int k = 0; k < node->num_inputs; k++) {
         AotOperand cls = aot_operand_class(node, k);
         aot_ptr_expr(map, node->inputs[k], ptr, sizeof(ptr));
@@ -1095,6 +1113,13 @@ static bool aot_emit_source(FILE* cf, CMLGraph_t ir, const AOTCompileOptions* op
             map.items[i].index = num_intermediates++;
 
     fprintf(cf, "/* Auto-generated by CML AOT compiler */\n");
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (opts->runtime_operands && __builtin_cpu_supports("avx2"))
+        fputs("#if defined(__x86_64__) && !defined(__clang__)\n"
+              "#pragma GCC target(\"avx2\")\n"
+              "#endif\n",
+              cf);
+#endif
     fprintf(cf, "#include <stdint.h>\n");
     fprintf(cf, "#include <math.h>\n");
     fprintf(cf, "#include <string.h>\n");
@@ -2040,8 +2065,7 @@ static bool aot_kernel_can_win(const struct IRNode* node) {
     const FusedElementwiseParams* fp = node->params;
     if (aot_fused_typed(node))
         return true;
-    if (node->output->numel < AOT_F32_KERNEL_MIN_ELEMS ||
-        node->output->numel >= CML_CPU_PARALLEL_MIN)
+    if (node->output->numel < AOT_F32_KERNEL_MIN_ELEMS)
         return false;
     for (int s = 0; s < fp->num_steps; s++)
         if (fp->op[s] == UOP_EXP || fp->op[s] == UOP_LOG || fp->op[s] == UOP_TANH ||
