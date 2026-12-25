@@ -26,7 +26,14 @@ static int autodiff_strict_grad(void) { return cml_flag_enabled(CML_FLAG_STRICT_
 typedef struct {
     Tensor* val;
     Tensor* grad;
+    int pieces;
 } GradPair;
+
+typedef struct {
+    Tensor* grad;
+    int axis, start, end, next;
+} GradPiece;
+
 typedef struct GradMap {
     GradPair* items;
     int count, cap;
@@ -36,6 +43,8 @@ typedef struct GradMap {
     long accums;
     bool failed;
     bool differentiable;
+    GradPiece* pieces;
+    int num_pieces, cap_pieces;
     struct GradMap* live;
 } GradMap;
 
@@ -102,6 +111,7 @@ static bool gm_rehash(GradMap* m) {
 static void gm_free(GradMap* m) {
     cml_free(m->items);
     cml_free(m->slots);
+    cml_free(m->pieces);
 }
 
 /**
@@ -141,9 +151,8 @@ static void gm_put(GradMap* m, Tensor* v, Tensor* g) {
             return;
         }
     }
-    m->items[m->count].val  = v;
-    m->items[m->count].grad = g;
-    int h                   = gm_hash(v, m->nslots);
+    m->items[m->count] = (GradPair){v, g, -1};
+    int h              = gm_hash(v, m->nslots);
     while (m->slots[h] >= 0)
         h = (h + 1) & (m->nslots - 1);
     m->slots[h] = m->count;
@@ -164,6 +173,101 @@ static void gm_accum_add(GradMap* m, Tensor* v, Tensor* contrib) {
     }
     Tensor* g = gm_get(m, v);
     gm_put(m, v, g ? uop_add(g, contrib) : contrib);
+}
+
+/**
+ * Order gradient pieces by axis and then by the range they cover.
+ * @param a (const void*)
+ * @param b (const void*)
+ * @return (int)
+ */
+static int grad_piece_cmp(const void* a, const void* b) {
+    const GradPiece *x = a, *y = b;
+    if (x->axis != y->axis)
+        return x->axis < y->axis ? -1 : 1;
+    if (x->start != y->start)
+        return x->start < y->start ? -1 : 1;
+    return (x->end > y->end) - (x->end < y->end);
+}
+
+/**
+ * Join pieces of one axis that do not overlap, with zeros between them, into a full gradient.
+ * @param v (Tensor*) - the tensor the pieces were sliced from
+ * @param piece (const GradPiece*) - sorted
+ * @param n (int)
+ * @return (Tensor*)
+ */
+static Tensor* grad_pieces_join(Tensor* v, const GradPiece* piece, int n) {
+    int axis = piece->axis, size = v->shape[axis], shape[CML_MAX_NDIM], pw[2 * CML_MAX_NDIM] = {0};
+    if (n == 1) {
+        pw[2 * axis]     = piece->start;
+        pw[2 * axis + 1] = size - piece->end;
+        return uop_pad(piece->grad, pw, v->ndim, 0.0f);
+    }
+    Tensor** parts = cml_malloc((size_t)(2 * n + 1) * sizeof(Tensor*));
+    if (!parts)
+        return NULL;
+    memcpy(shape, v->shape, (size_t)v->ndim * sizeof(int));
+    int count = 0, at = 0;
+    for (int i = 0; i <= n; i++) {
+        int start = i < n ? piece[i].start : size;
+        if (start > at) {
+            shape[axis]    = start - at;
+            parts[count++] = uop_fill_ex(shape, v->ndim, 0.0f, piece->grad->dtype, v->device);
+        }
+        if (i < n) {
+            parts[count++] = piece[i].grad;
+            at             = piece[i].end;
+        }
+    }
+    Tensor* joined = uop_cat(parts, count, axis);
+    cml_free(parts);
+    return joined;
+}
+
+/**
+ * Fold the pieces recorded for item @p i into its gradient, in as few full-size terms as possible.
+ * @param m (GradMap*)
+ * @param i (int)
+ * @return (Tensor*) - the gradient, NULL if there is none
+ */
+static Tensor* gm_resolve(GradMap* m, int i) {
+    if (i < 0 || m->items[i].pieces < 0)
+        return i < 0 ? NULL : m->items[i].grad;
+    int n = 0;
+    for (int p = m->items[i].pieces; p >= 0; p = m->pieces[p].next)
+        n++;
+    GradPiece* left = cml_malloc((size_t)n * 2 * sizeof(GradPiece));
+    if (!left) {
+        m->oom = true;
+        return NULL;
+    }
+    GradPiece* term = left + n;
+    n               = 0;
+    for (int p = m->items[i].pieces; p >= 0; p = m->pieces[p].next)
+        left[n++] = m->pieces[p];
+    m->items[i].pieces = -1;
+    qsort(left, (size_t)n, sizeof(GradPiece), grad_piece_cmp);
+    int unique = 0;
+    for (int p = 1; p < n; p++) {
+        if (grad_piece_cmp(&left[unique], &left[p]) == 0)
+            left[unique].grad = uop_add(left[unique].grad, left[p].grad);
+        else
+            left[++unique] = left[p];
+    }
+    for (n = unique + 1; n > 0;) {
+        int taken = 0, kept = 0;
+        for (int p = 0; p < n; p++) {
+            if (!taken || (left[p].axis == term->axis && left[p].start >= term[taken - 1].end))
+                term[taken++] = left[p];
+            else
+                left[kept++] = left[p];
+        }
+        n = kept;
+        gm_accum_add(m, m->items[i].val, grad_pieces_join(m->items[i].val, term, taken));
+    }
+    cml_free(left);
+    return m->items[i].grad;
 }
 
 /**
@@ -192,6 +296,44 @@ static bool gm_wants(GradMap* m, Tensor* v) { return !m->live || gm_reaches_grad
         else                                                                                       \
             (m)->accums++;                                                                         \
     } while (0)
+
+/**
+ * Accumulate @p g, zero-padded by @p pw, into grad[v], deferring a slice of one axis as a piece.
+ * @param m (GradMap*)
+ * @param v (Tensor*)
+ * @param g (Tensor*)
+ * @param pw (int*) - [before, after] per axis, none negative
+ * @return (void)
+ */
+static void gm_accum_padded(GradMap* m, Tensor* v, Tensor* g, int* pw) {
+    int axis = -1, axes = 0;
+    for (int d = 0; d < v->ndim; d++)
+        if (pw[2 * d] || pw[2 * d + 1])
+            axis = d, axes++;
+    if (axes != 1 || !g || !gm_wants(m, v)) {
+        gm_accum(m, v, axes ? uop_pad(g, pw, v->ndim, 0.0f) : g);
+        return;
+    }
+    if (m->num_pieces == m->cap_pieces) {
+        int cap         = m->cap_pieces ? m->cap_pieces * 2 : 16;
+        GradPiece* grow = cml_realloc(m->pieces, (size_t)cap * sizeof(GradPiece));
+        if (!grow) {
+            m->oom = true;
+            return;
+        }
+        m->pieces     = grow;
+        m->cap_pieces = cap;
+    }
+    if (gm_find(m, v) < 0)
+        gm_put(m, v, NULL);
+    int i = gm_find(m, v);
+    if (i < 0)
+        return;
+    m->accums++;
+    m->pieces[m->num_pieces] =
+        (GradPiece){g, axis, pw[2 * axis], v->shape[axis] - pw[2 * axis + 1], m->items[i].pieces};
+    m->items[i].pieces = m->num_pieces++;
+}
 
 /**
  * A constant shaped like `t`, for gradient expressions that need one.
@@ -1140,7 +1282,7 @@ static void vjp_shrink(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
             pw[2 * d]     = sp->starts[d];
             pw[2 * d + 1] = a->shape[d] - sp->ends[d];
         }
-        gm_accum(m, a, uop_pad(g, pw, a->ndim, 0.0f));
+        gm_accum_padded(m, a, g, pw);
     }
 }
 
@@ -1358,6 +1500,7 @@ static void vjp_slice(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
     if (!sp || !sp->start || !sp->end || ndim > 16)
         return;
     Tensor* dx = g;
+    int pw[32];
     for (int d = 0; d < ndim && dx; d++) {
         int L = a->shape[d];
         int s = sp->start[d];
@@ -1368,14 +1511,11 @@ static void vjp_slice(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tenso
         dx    = uop_dilate_axis(dx, d, k);
         if (!dx)
             break;
-        int len       = dx->shape[d];
-        int pw[32]    = {0};
         pw[2 * d]     = s;
-        pw[2 * d + 1] = L - s - len;
-        dx            = uop_pad(dx, pw, ndim, 0.0f);
+        pw[2 * d + 1] = L - s - dx->shape[d];
     }
     if (dx)
-        gm_accum(m, a, dx);
+        gm_accum_padded(m, a, dx, pw);
 }
 
 /** d(prod): the product of the other elements, exact when some elements are zero. */
@@ -1920,8 +2060,8 @@ static int vjp_default(GradMap* m, struct IRNode* nd, Tensor* g, Tensor* a, Tens
         int TR    = (int)(a->numel / (size_t)Kf);
         gm_accum(m, a, uop_matmul(g, W));
         int gf_s[2] = {TR, Nf}, xf_s[2] = {TR, Kf};
-        Tensor* gf = ad_reshape(g, gf_s, 2);
-        Tensor* xf = ad_reshape(a, xf_s, 2);
+        Tensor* gf = g->ndim == 2 ? g : ad_reshape(g, gf_s, 2);
+        Tensor* xf = a->ndim == 2 ? a : ad_reshape(a, xf_s, 2);
         gm_accum(m, W, uop_matmul(ad_transpose(gf, 2), xf));
         if (nd->num_inputs > 2 && nd->inputs[2]) {
             int d0[1] = {0};
@@ -2393,7 +2533,7 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
     for (int i = n - 1; i >= 0; i--) {
         struct IRNode* nd = nodes[i];
         Tensor* out       = nd->output;
-        Tensor* g         = gm_get(&map, out);
+        Tensor* g         = gm_resolve(&map, gm_find(&map, out));
         if (!g)
             continue;
 
@@ -2431,7 +2571,11 @@ static int build_reverse_pass(CMLGraph_t ir, struct IRNode* loss_node, Tensor* s
             goto fail;
         }
     }
+    for (int i = 0; i < map.count; i++)
+        gm_resolve(&map, i);
     ir->graph_owns_results = false;
+    if (map.failed)
+        goto fail;
     if (map.oom) {
         LOG_ERROR("autograd: out of memory growing the gradient map");
         goto fail;
