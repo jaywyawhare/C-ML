@@ -11,6 +11,7 @@
 #include "tensor/dtype_access.h"
 #include "autograd/autograd.h"
 #include "backend/blas.h"
+#include "backend/threadpool.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,13 +19,15 @@
 #include "alloc/cml_allocator.h"
 
 typedef void (*ParamUpdateFn)(const Optimizer* optimizer, const ParameterGroup* group,
-                              OptimizerParamState* state, float* p, float* g, size_t n, int step);
+                              OptimizerParamState* state, float* restrict p,
+                              const float* restrict g, size_t start, size_t end, int step);
 
 typedef struct OptimAlgo {
     const char* name;
     int nslots;
     int ninit;
     bool momentum_state;
+    bool elementwise;
     ParamUpdateFn update;
 } OptimAlgo;
 
@@ -213,15 +216,17 @@ static inline float decayed(float g, float p, float wd) { return wd > 0.0f ? g +
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
  * @param p (float*)
- * @param g (float*)
- * @param n (size_t)
+ * @param g (const float*)
+ * @param start (size_t)
+ * @param end (size_t)
  * @param step (int)
  * @return (void)
  */
 static void adamw_param(const Optimizer* optimizer, const ParameterGroup* group,
-                        OptimizerParamState* s, float* p, float* g, size_t n, int step) {
-    float* m = (float*)tensor_data_ptr(s->buf[0]);
-    float* v = (float*)tensor_data_ptr(s->buf[1]);
+                        OptimizerParamState* s, float* restrict p, const float* restrict g,
+                        size_t start, size_t end, int step) {
+    float* restrict m = (float*)tensor_data_ptr(s->buf[0]);
+    float* restrict v = (float*)tensor_data_ptr(s->buf[1]);
     if (!m || !v)
         return;
     float* vmax = (optimizer->amsgrad && s->buf[2]) ? (float*)tensor_data_ptr(s->buf[2]) : NULL;
@@ -229,9 +234,12 @@ static void adamw_param(const Optimizer* optimizer, const ParameterGroup* group,
     float b1 = group->beta1, b2 = group->beta2, eps = group->epsilon;
     float bc1 = optim_bias_correction(b1, step);
     float bc2 = optim_bias_correction(b2, step);
-    for (size_t j = 0; j < n; j++) {
-        float d = optim_adamw_delta(g[j], &m[j], &v[j], vmax ? &vmax[j] : NULL, b1, b2, eps, lr,
-                                    bc1, bc2);
+    for (size_t j = start; vmax && j < end; j++) {
+        float d = optim_adamw_delta(g[j], &m[j], &v[j], &vmax[j], b1, b2, eps, lr, bc1, bc2);
+        p[j]    = optim_adamw_apply(p[j], d, lr, wd);
+    }
+    for (size_t j = start; !vmax && j < end; j++) {
+        float d = optim_adamw_delta(g[j], &m[j], &v[j], NULL, b1, b2, eps, lr, bc1, bc2);
         p[j]    = optim_adamw_apply(p[j], d, lr, wd);
     }
 }
@@ -242,23 +250,25 @@ static void adamw_param(const Optimizer* optimizer, const ParameterGroup* group,
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
  * @param p (float*)
- * @param g (float*)
- * @param n (size_t)
+ * @param g (const float*)
+ * @param start (size_t)
+ * @param end (size_t)
  * @param step (int)
  * @return (void)
  */
 static void nadam_param(const Optimizer* optimizer, const ParameterGroup* group,
-                        OptimizerParamState* s, float* p, float* g, size_t n, int step) {
+                        OptimizerParamState* s, float* restrict p, const float* restrict g,
+                        size_t start, size_t end, int step) {
     (void)optimizer;
-    float* m = (float*)tensor_data_ptr(s->buf[0]);
-    float* v = (float*)tensor_data_ptr(s->buf[1]);
+    float* restrict m = (float*)tensor_data_ptr(s->buf[0]);
+    float* restrict v = (float*)tensor_data_ptr(s->buf[1]);
     if (!m || !v)
         return;
     float lr = group->lr, wd = group->weight_decay;
     float b1 = group->beta1, b2 = group->beta2, eps = group->epsilon;
     float bc1 = optim_bias_correction(b1, step);
     float bc2 = optim_bias_correction(b2, step);
-    for (size_t j = 0; j < n; j++) {
+    for (size_t j = start; j < end; j++) {
         float gj = decayed(g[j], p[j], wd);
         optim_adam_moments(&m[j], &v[j], gj, b1, b2);
         float m_hat      = m[j] / bc1;
@@ -274,22 +284,24 @@ static void nadam_param(const Optimizer* optimizer, const ParameterGroup* group,
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
  * @param p (float*)
- * @param g (float*)
- * @param n (size_t)
+ * @param g (const float*)
+ * @param start (size_t)
+ * @param end (size_t)
  * @param step (int)
  * @return (void)
  */
 static void adamax_param(const Optimizer* optimizer, const ParameterGroup* group,
-                         OptimizerParamState* s, float* p, float* g, size_t n, int step) {
+                         OptimizerParamState* s, float* restrict p, const float* restrict g,
+                         size_t start, size_t end, int step) {
     (void)optimizer;
-    float* m = (float*)tensor_data_ptr(s->buf[0]);
-    float* u = (float*)tensor_data_ptr(s->buf[1]);
+    float* restrict m = (float*)tensor_data_ptr(s->buf[0]);
+    float* restrict u = (float*)tensor_data_ptr(s->buf[1]);
     if (!m || !u)
         return;
     float lr = group->lr, wd = group->weight_decay;
     float b1 = group->beta1, b2 = group->beta2, eps = group->epsilon;
     float bc1 = optim_bias_correction(b1, step);
-    for (size_t j = 0; j < n; j++) {
+    for (size_t j = start; j < end; j++) {
         float gj = decayed(g[j], p[j], wd);
         m[j]     = b1 * m[j] + (1.0f - b1) * gj;
         u[j]     = fmaxf(b2 * u[j], fabsf(gj));
@@ -303,20 +315,22 @@ static void adamax_param(const Optimizer* optimizer, const ParameterGroup* group
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
  * @param p (float*)
- * @param g (float*)
- * @param n (size_t)
+ * @param g (const float*)
+ * @param start (size_t)
+ * @param end (size_t)
  * @param step (int)
  * @return (void)
  */
 static void rmsprop_param(const Optimizer* optimizer, const ParameterGroup* group,
-                          OptimizerParamState* s, float* p, float* g, size_t n, int step) {
+                          OptimizerParamState* s, float* restrict p, const float* restrict g,
+                          size_t start, size_t end, int step) {
     (void)optimizer;
     (void)step;
-    float* sq = (float*)tensor_data_ptr(s->buf[0]);
+    float* restrict sq = (float*)tensor_data_ptr(s->buf[0]);
     if (!sq)
         return;
     float lr = group->lr, wd = group->weight_decay, alpha = group->beta1, eps = group->epsilon;
-    for (size_t j = 0; j < n; j++) {
+    for (size_t j = start; j < end; j++) {
         float gj = decayed(g[j], p[j], wd);
         sq[j]    = alpha * sq[j] + (1.0f - alpha) * gj * gj;
         p[j] -= lr * gj / (sqrtf(sq[j]) + eps);
@@ -329,20 +343,22 @@ static void rmsprop_param(const Optimizer* optimizer, const ParameterGroup* grou
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
  * @param p (float*)
- * @param g (float*)
- * @param n (size_t)
+ * @param g (const float*)
+ * @param start (size_t)
+ * @param end (size_t)
  * @param step (int)
  * @return (void)
  */
 static void adagrad_param(const Optimizer* optimizer, const ParameterGroup* group,
-                          OptimizerParamState* s, float* p, float* g, size_t n, int step) {
+                          OptimizerParamState* s, float* restrict p, const float* restrict g,
+                          size_t start, size_t end, int step) {
     (void)optimizer;
     (void)step;
-    float* sum = (float*)tensor_data_ptr(s->buf[0]);
+    float* restrict sum = (float*)tensor_data_ptr(s->buf[0]);
     if (!sum)
         return;
     float lr = group->lr, wd = group->weight_decay, eps = group->epsilon;
-    for (size_t j = 0; j < n; j++) {
+    for (size_t j = start; j < end; j++) {
         float gj = decayed(g[j], p[j], wd);
         sum[j] += gj * gj;
         p[j] -= lr * gj / (sqrtf(sum[j]) + eps);
@@ -355,21 +371,23 @@ static void adagrad_param(const Optimizer* optimizer, const ParameterGroup* grou
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
  * @param p (float*)
- * @param g (float*)
- * @param n (size_t)
+ * @param g (const float*)
+ * @param start (size_t)
+ * @param end (size_t)
  * @param step (int)
  * @return (void)
  */
 static void adadelta_param(const Optimizer* optimizer, const ParameterGroup* group,
-                           OptimizerParamState* s, float* p, float* g, size_t n, int step) {
+                           OptimizerParamState* s, float* restrict p, const float* restrict g,
+                           size_t start, size_t end, int step) {
     (void)optimizer;
     (void)step;
-    float* acc_grad   = (float*)tensor_data_ptr(s->buf[0]);
-    float* acc_update = (float*)tensor_data_ptr(s->buf[1]);
+    float* restrict acc_grad   = (float*)tensor_data_ptr(s->buf[0]);
+    float* restrict acc_update = (float*)tensor_data_ptr(s->buf[1]);
     if (!acc_grad || !acc_update)
         return;
     float rho = group->beta1, wd = group->weight_decay, eps = group->epsilon;
-    for (size_t j = 0; j < n; j++) {
+    for (size_t j = start; j < end; j++) {
         float gj      = decayed(g[j], p[j], wd);
         acc_grad[j]   = rho * acc_grad[j] + (1.0f - rho) * gj * gj;
         float update  = sqrtf(acc_update[j] + eps) / sqrtf(acc_grad[j] + eps) * gj;
@@ -384,13 +402,16 @@ static void adadelta_param(const Optimizer* optimizer, const ParameterGroup* gro
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
  * @param p (float*)
- * @param g (float*)
+ * @param g (const float*)
+ * @param start (size_t) - unused, always 0
  * @param n (size_t)
  * @param step (int)
  * @return (void)
  */
 static void lamb_param(const Optimizer* optimizer, const ParameterGroup* group,
-                       OptimizerParamState* s, float* p, float* g, size_t n, int step) {
+                       OptimizerParamState* s, float* restrict p, const float* restrict g,
+                       size_t start, size_t n, int step) {
+    (void)start;
     (void)optimizer;
     float* m = (float*)tensor_data_ptr(s->buf[0]);
     float* v = (float*)tensor_data_ptr(s->buf[1]);
@@ -431,13 +452,16 @@ static void lamb_param(const Optimizer* optimizer, const ParameterGroup* group,
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
  * @param p (float*)
- * @param g (float*)
+ * @param g (const float*)
+ * @param start (size_t) - unused, always 0
  * @param n (size_t)
  * @param step (int)
  * @return (void)
  */
 static void lars_param(const Optimizer* optimizer, const ParameterGroup* group,
-                       OptimizerParamState* s, float* p, float* g, size_t n, int step) {
+                       OptimizerParamState* s, float* restrict p, const float* restrict g,
+                       size_t start, size_t n, int step) {
+    (void)start;
     (void)optimizer;
     (void)step;
     float lr = group->lr, wd = group->weight_decay, momentum = group->momentum;
@@ -545,13 +569,16 @@ static int muon_orthogonalize(float* G, int rows, int cols) {
  * @param group (const ParameterGroup*)
  * @param s (OptimizerParamState*)
  * @param p (float*)
- * @param g (float*)
+ * @param g (const float*)
+ * @param start (size_t) - unused, always 0
  * @param n (size_t)
  * @param step (int)
  * @return (void)
  */
 static void muon_param(const Optimizer* optimizer, const ParameterGroup* group,
-                       OptimizerParamState* s, float* p, float* g, size_t n, int step) {
+                       OptimizerParamState* s, float* restrict p, const float* restrict g,
+                       size_t start, size_t n, int step) {
+    (void)start;
     (void)step;
     float* buf = (float*)tensor_data_ptr(s->buf[0]);
     float* upd = buf ? cml_malloc(n * sizeof(float)) : NULL;
@@ -577,18 +604,65 @@ static void muon_param(const Optimizer* optimizer, const ParameterGroup* group,
     cml_free(upd);
 }
 
+/**
+ * Host Adam update of elements [start, end) of one parameter, with coupled weight decay.
+ * @param optimizer (const Optimizer*)
+ * @param group (const ParameterGroup*)
+ * @param s (OptimizerParamState*)
+ * @param p (float*)
+ * @param g (const float*)
+ * @param start (size_t)
+ * @param end (size_t)
+ * @param step (int)
+ * @return (void)
+ */
+static void adam_param(const Optimizer* optimizer, const ParameterGroup* group,
+                       OptimizerParamState* s, float* restrict p, const float* restrict g,
+                       size_t start, size_t end, int step) {
+    float* restrict m    = s->buf[0]->data;
+    float* restrict v    = s->buf[1]->data;
+    float* restrict vmax = optimizer->amsgrad && s->buf[2] ? s->buf[2]->data : NULL;
+    float b1 = group->beta1, b2 = group->beta2, eps = group->epsilon, wd = group->weight_decay;
+    float lr_t = optim_adam_lr_t(group->lr, optim_bias_correction(b1, step),
+                                 optim_bias_correction(b2, step));
+    for (size_t j = start; vmax && j < end; j++)
+        p[j] = optim_adam_update(p[j], g[j], &m[j], &v[j], &vmax[j], b1, b2, eps, wd, lr_t);
+    for (size_t j = start; !vmax && j < end; j++)
+        p[j] = optim_adam_update(p[j], g[j], &m[j], &v[j], NULL, b1, b2, eps, wd, lr_t);
+}
+
+/**
+ * Host SGD update of elements [start, end) of one parameter (dampening 0, no Nesterov).
+ * @param optimizer (const Optimizer*)
+ * @param group (const ParameterGroup*)
+ * @param s (OptimizerParamState*) - momentum, NULL without
+ * @param p (float*)
+ * @param g (const float*)
+ * @param start (size_t)
+ * @param end (size_t)
+ * @param step (int)
+ * @return (void)
+ */
+static void sgd_param(const Optimizer* optimizer, const ParameterGroup* group,
+                      OptimizerParamState* s, float* restrict p, const float* restrict g,
+                      size_t start, size_t end, int step) {
+    (void)optimizer;
+    (void)step;
+    float* restrict buf = s && s->buf[0] ? s->buf[0]->data : NULL;
+    float lr = group->lr, wd = group->weight_decay, mu = group->momentum;
+    for (size_t j = start; buf && j < end; j++)
+        p[j] = optim_sgd_update(p[j], g[j], &buf[j], lr, wd, mu, 0.0f, false);
+    for (size_t j = start; !buf && j < end; j++)
+        p[j] = optim_sgd_update(p[j], g[j], NULL, lr, wd, mu, 0.0f, false);
+}
+
 static const OptimAlgo OPTIM_ALGOS[] = {
-    {"SGD", 1, 1, true, NULL},
-    {"Adam", 3, 2, false, NULL},
-    {"AdamW", 3, 2, false, adamw_param},
-    {"Nadam", 3, 2, false, nadam_param},
-    {"AdaMax", 3, 2, false, adamax_param},
-    {"RMSprop", 1, 1, false, rmsprop_param},
-    {"Adagrad", 1, 1, false, adagrad_param},
-    {"AdaDelta", 2, 2, false, adadelta_param},
-    {"LAMB", 2, 2, false, lamb_param},
-    {"LARS", 1, 1, true, lars_param},
-    {"Muon", 1, 1, false, muon_param},
+    {"SGD", 1, 1, true, true, sgd_param},          {"Adam", 3, 2, false, true, adam_param},
+    {"AdamW", 3, 2, false, true, adamw_param},     {"Nadam", 3, 2, false, true, nadam_param},
+    {"AdaMax", 3, 2, false, true, adamax_param},   {"RMSprop", 1, 1, false, true, rmsprop_param},
+    {"Adagrad", 1, 1, false, true, adagrad_param}, {"AdaDelta", 2, 2, false, true, adadelta_param},
+    {"LAMB", 2, 2, false, false, lamb_param},      {"LARS", 1, 1, true, false, lars_param},
+    {"Muon", 1, 1, false, false, muon_param},
 };
 
 /**
@@ -603,6 +677,49 @@ static const OptimAlgo* optim_algo(const char* name) {
         if (strcmp(OPTIM_ALGOS[i].name, name) == 0)
             return &OPTIM_ALGOS[i];
     return NULL;
+}
+
+typedef struct {
+    ParamUpdateFn update;
+    const Optimizer* optimizer;
+    const ParameterGroup* group;
+    OptimizerParamState* state;
+    float* p;
+    const float* g;
+    int step;
+} ParamUpdateJob;
+
+/**
+ * Update elements [start, end) of one parameter.
+ * @param data (void*) - ParamUpdateJob
+ * @param start (size_t)
+ * @param end (size_t)
+ * @return (void)
+ */
+static void param_update_task(void* data, size_t start, size_t end) {
+    const ParamUpdateJob* j = data;
+    j->update(j->optimizer, j->group, j->state, j->p, j->g, start, end, j->step);
+}
+
+/**
+ * Update one parameter, over the thread pool when its rule is elementwise and it is large.
+ * @param optimizer (const Optimizer*)
+ * @param group (const ParameterGroup*)
+ * @param state (OptimizerParamState*)
+ * @param p (float*)
+ * @param g (const float*)
+ * @param n (size_t)
+ * @param step (int)
+ * @return (void)
+ */
+static void param_update(const Optimizer* optimizer, const ParameterGroup* group,
+                         OptimizerParamState* state, float* p, const float* g, size_t n, int step) {
+    const OptimAlgo* algo = optim_algo(optimizer->name);
+    ParamUpdateJob job    = {algo->update, optimizer, group, state, p, g, step};
+    if (algo->elementwise)
+        cpu_parallel(param_update_task, &job, n, n);
+    else
+        param_update_task(&job, 0, n);
 }
 
 /**
@@ -1193,7 +1310,6 @@ static void sgd_step_host(Optimizer* optimizer) {
     for (int g_idx = 0; g_idx < optimizer->num_param_groups; g_idx++) {
         ParameterGroup* group        = &optimizer->param_groups[g_idx];
         OptimizerParamState** states = optim_group_state(optimizer, group);
-        float lr = group->lr, wd = group->weight_decay, mu = group->momentum;
         for (int i = 0; i < group->num_parameters; i++) {
             Parameter* param = group->parameters[i];
             if (!param || !param->tensor || !param->requires_grad)
@@ -1202,12 +1318,8 @@ static void sgd_step_host(Optimizer* optimizer) {
             Tensor* grad = tensor_get_grad(t);
             if (!optim_host_ready(t, grad))
                 continue;
-            Tensor* mom     = (mu > 0.0f && states && states[i]) ? states[i]->buf[0] : NULL;
-            float* p        = (float*)t->data;
-            const float* gd = (const float*)grad->data;
-            float* buf      = (mom && mom->data) ? (float*)mom->data : NULL;
-            for (size_t k = 0; k < t->numel; k++)
-                p[k] = optim_sgd_update(p[k], gd[k], buf ? &buf[k] : NULL, lr, wd, mu, 0.0f, false);
+            param_update(optimizer, group, states ? states[i] : NULL, (float*)tensor_data_ptr(t),
+                         grad->data, t->numel, group->step_count + 1);
         }
         group->step_count++;
     }
@@ -1356,10 +1468,6 @@ static void adam_step(Optimizer* optimizer) {
         if (!states)
             continue;
         int step = group->step_count + 1;
-        float b1 = group->beta1, b2 = group->beta2, eps = group->epsilon;
-        float wd   = group->weight_decay;
-        float lr_t = optim_adam_lr_t(group->lr, optim_bias_correction(b1, step),
-                                     optim_bias_correction(b2, step));
 
         for (int i = 0; i < group->num_parameters; i++) {
             Parameter* param = group->parameters[i];
@@ -1373,23 +1481,17 @@ static void adam_step(Optimizer* optimizer) {
             Tensor* max_sq = optimizer->amsgrad ? states[i]->buf[2] : NULL;
 
             if (inplace) {
-                float* p        = (float*)tensor->data;
-                const float* gd = (const float*)grad->data;
-                float* m        = (float*)states[i]->buf[0]->data;
-                float* v        = (float*)states[i]->buf[1]->data;
-                float* vmax     = (max_sq && max_sq->data) ? (float*)max_sq->data : NULL;
-                for (size_t j = 0; j < tensor->numel; j++)
-                    p[j] = optim_adam_update(p[j], gd[j], &m[j], &v[j], vmax ? &vmax[j] : NULL, b1,
-                                             b2, eps, wd, lr_t);
+                param_update(optimizer, group, states[i], (float*)tensor_data_ptr(tensor),
+                             grad->data, tensor->numel, step);
                 continue;
             }
 
             AdamStepParams ap = {
                 .lr           = group->lr,
-                .beta1        = b1,
-                .beta2        = b2,
-                .eps          = eps,
-                .weight_decay = wd,
+                .beta1        = group->beta1,
+                .beta2        = group->beta2,
+                .eps          = group->epsilon,
+                .weight_decay = group->weight_decay,
                 .step         = step,
                 .amsgrad      = optimizer->amsgrad,
             };
@@ -1410,7 +1512,7 @@ static void adam_step(Optimizer* optimizer) {
  */
 static void host_step(Optimizer* optimizer) {
     const OptimAlgo* algo = optimizer ? optim_algo(optimizer->name) : NULL;
-    if (!algo || !algo->update)
+    if (!algo)
         return;
 
     for (int g_idx = 0; g_idx < optimizer->num_param_groups; g_idx++) {
@@ -1427,7 +1529,7 @@ static void host_step(Optimizer* optimizer) {
             float* param_data = optim_param_buffers(group, i, &grad_data, &numel);
             if (!param_data || (states && !states[i]))
                 continue;
-            algo->update(optimizer, group, states ? states[i] : NULL, param_data, grad_data, numel,
+            param_update(optimizer, group, states ? states[i] : NULL, param_data, grad_data, numel,
                          step);
         }
 

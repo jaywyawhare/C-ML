@@ -507,6 +507,9 @@ set(SYMBOLIC_SOURCES
 )
 
 set(OPTIM_SOURCES src/optim.c src/optim/lr_scheduler.c src/optim_fused.c)
+if(CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    set_source_files_properties(src/optim.c src/optim_fused.c PROPERTIES COMPILE_OPTIONS -fno-math-errno)
+endif()
 
 set(TORCH_SOURCES
     src/torch/torch_c.c
