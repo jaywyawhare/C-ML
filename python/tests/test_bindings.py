@@ -341,3 +341,31 @@ def test_abs_gradient():
     x = cml.Tensor([-2.0, 0.0, 3.0], requires_grad=True)
     x.abs().sum().backward()
     np.testing.assert_array_equal(x.grad.numpy(), [-1.0, 0.0, 1.0])
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("scalar", [2, True, 2.5])
+def test_scalar_operand_promotion(dtype, scalar):
+    """A scalar takes the tensor's dtype; a float widens all but float32/64 to float32."""
+    keeps = not isinstance(scalar, float) or dtype in (cml.core.DTYPE_FLOAT32, cml.core.DTYPE_FLOAT64)
+    want = dtype if keeps else cml.core.DTYPE_FLOAT32
+    x = cml.Tensor.from_numpy(np.ones(3), dtype=dtype)
+    for out in (x + scalar, scalar + x, x * scalar, x - scalar, scalar - x):
+        assert out.dtype == want
+    npt = cml.core.DTYPE_TO_NUMPY[want]
+    np.testing.assert_array_equal((x * scalar).numpy(), np.ones(3, npt) * npt(scalar))
+
+
+def test_scalar_out_of_range_raises():
+    x = cml.Tensor.from_numpy(np.ones(3), dtype=cml.core.DTYPE_INT8)
+    with pytest.raises(OverflowError):
+        x + 200
+    with pytest.raises(OverflowError):
+        x + 2**70
+
+
+def test_equal_scalar_ops_do_not_alias():
+    x = cml.Tensor(np.ones((2, 2), np.float32))
+    a, b = x * 2, x * 2
+    a[0, 0] = 5.0
+    np.testing.assert_array_equal(b.numpy(), np.full((2, 2), 2.0))

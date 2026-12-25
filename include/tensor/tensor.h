@@ -99,6 +99,7 @@ typedef struct Tensor {
     uint64_t uid;
     bool grad_released;
     bool graph_internal;
+    bool shared_scalar;
     int lent_refs;
     struct Tensor** plan_slot;
 } Tensor;
@@ -222,6 +223,22 @@ int tensor_lend_results(int count);
  */
 void tensor_pin(Tensor* t);
 void tensor_release(Tensor* t);
+
+/**
+ * Shared one-element constant for a scalar operand, owned by the current graph and never written.
+ * @param value (double)
+ * @param dtype (DType) - DTYPE_FLOAT32 or DTYPE_FLOAT64
+ * @return (Tensor*) - borrowed until the next call; NULL if dtype cannot hold the value
+ */
+Tensor* tensor_scalar(double value, DType dtype);
+
+/**
+ * tensor_scalar for an integer value and an integer or bool dtype.
+ * @param value (int64_t)
+ * @param dtype (DType)
+ * @return (Tensor*) - borrowed until the next call; NULL if dtype cannot hold the value
+ */
+Tensor* tensor_scalar_int(int64_t value, DType dtype);
 
 /**
  * Copy t's borrowed or strided data into a private contiguous buffer it owns; 0 on success.

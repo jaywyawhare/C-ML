@@ -1475,6 +1475,8 @@ void cml_ir_free(CMLGraph_t ir) {
     ir->tensor_count = 0;
 
     cml_ir_grad_log_free(ir);
+    for (int i = 0; i < CML_IR_SCALAR_SLOTS; i++)
+        tensor_release(ir->scalars[i]);
 
     if (ir->execution_results) {
         cml_free(ir->execution_results);
@@ -1538,7 +1540,9 @@ int cml_ir_add_uop(CMLGraph_t ir, UOpType type, Tensor** inputs, int num_inputs,
     uint64_t hash =
         cml_intern_hash_node((int)type, dtype, input_nodes, inputs, key_count, pkey, plen);
 
-    bool keyed           = ir->intern_table && num_inputs > 0 && (!params || plen > 0);
+    bool keyed = ir->intern_table && num_inputs > 0 && (!params || plen > 0);
+    for (int i = 0; i < key_count; i++)
+        keyed = keyed && !(inputs[i] && inputs[i]->shared_scalar);
     struct IRNode* stale = NULL;
     if (keyed) {
         struct IRNode* existing = cml_intern_lookup(ir->intern_table, hash, (int)type, dtype,

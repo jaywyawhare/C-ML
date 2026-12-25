@@ -110,6 +110,38 @@ Tensor* cml_div_(Tensor* a, Tensor* b);
 Tensor* cml_sub(Tensor* a, Tensor* b);
 Tensor* cml_mul(Tensor* a, Tensor* b);
 Tensor* cml_div(Tensor* a, Tensor* b);
+
+typedef enum { CML_ARITH_ADD, CML_ARITH_SUB, CML_ARITH_MUL, CML_ARITH_DIV } CMLArithOp;
+
+/**
+ * Pinned a <op> b for operands that already share a dtype.
+ * @param op (CMLArithOp)
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @return (Tensor*) - NULL when the dtypes differ or are complex, or the op fails
+ */
+Tensor* cml_arith(CMLArithOp op, Tensor* a, Tensor* b);
+
+/**
+ * Pinned a <op> value, or value <op> a; a tensor of a non-float32/64 dtype is cast to float32.
+ * @param op (CMLArithOp)
+ * @param a (Tensor*)
+ * @param value (double)
+ * @param reflected (bool) - the scalar is the left operand
+ * @return (Tensor*) - NULL when a is NULL or complex, value overflows or the op fails
+ */
+Tensor* cml_arith_float(CMLArithOp op, Tensor* a, double value, bool reflected);
+
+/**
+ * cml_arith_float for an integer value, which takes the dtype of a.
+ * @param op (CMLArithOp)
+ * @param a (Tensor*)
+ * @param value (int64_t)
+ * @param reflected (bool)
+ * @return (Tensor*) - NULL when a is NULL, its dtype cannot hold value or the op fails
+ */
+Tensor* cml_arith_int(CMLArithOp op, Tensor* a, int64_t value, bool reflected);
+
 Tensor* cml_exp(Tensor* a);
 Tensor* cml_log(Tensor* a);
 Tensor* cml_sqrt(Tensor* a);

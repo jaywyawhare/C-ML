@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "alloc/cml_allocator.h"
 #include "cml.h"
 #include "ops/ir/internal.h"
 #include "ops/ir/intern.h"
@@ -338,6 +339,76 @@ static int test_executed_duplicates_share_one_entry(void) {
     return ok;
 }
 
+/**
+ * A long chain of scalar ops shares its constants, so it runs as one fused node.
+ */
+static int test_scalar_chain_fuses(void) {
+    cml_ir_reset_global_context();
+    float data[4] = {1.0f, 2.0f, -3.0f, 0.5f};
+    Tensor* x     = f32_vec(data, 4);
+    Tensor* y     = x;
+    for (int i = 0; i < 100; i++) {
+        Tensor* next =
+            cml_arith_float(i & 1 ? CML_ARITH_ADD : CML_ARITH_MUL, y, i & 1 ? 0.1 : 1.01, false);
+        if (y != x)
+            tensor_release(y);
+        y = next;
+    }
+    int ok = y && tensor_ensure_executed(y) == 0 && y->ir_node &&
+             y->ir_node->type == UOP_FUSED_ELEMENTWISE && y->ir_node->num_inputs == 3;
+    for (int k = 0; ok && k < 4; k++) {
+        float v = data[k];
+        for (int i = 0; i < 50; i++) {
+            v *= 1.01f;
+            v += 0.1f;
+        }
+        ok = tensor_get_float(y, (size_t)k) == v;
+    }
+    tensor_release(y);
+    tensor_free(x);
+    return ok;
+}
+
+/**
+ * Shared constants outlive their cache slot while a graph reads them, and never merge results.
+ */
+static int test_shared_scalars(void) {
+    cml_ir_reset_global_context();
+    Tensor* x = f32_vec((float[]){1.0f}, 1);
+    Tensor* out[400];
+    int ok = tensor_scalar(2.0, DTYPE_FLOAT32) == tensor_scalar(2.0, DTYPE_FLOAT32) &&
+             tensor_scalar(1e300, DTYPE_FLOAT32) == NULL &&
+             tensor_scalar_int(128, DTYPE_INT8) == NULL &&
+             tensor_scalar_int(-1, DTYPE_UINT64) == NULL;
+    for (int i = 0; i < 400; i++)
+        out[i] = cml_arith_int(CML_ARITH_ADD, x, i / 2, false);
+    for (int i = 0; i < 400; i++) {
+        ok = ok && tensor_get_float(out[i], 0) == 1.0f + (float)(i / 2);
+        ok = ok && (i == 0 || out[i] != out[i - 1]);
+    }
+    for (int i = 0; i < 400; i++)
+        tensor_release(out[i]);
+    tensor_free(x);
+    return ok;
+}
+
+/**
+ * Allocation counters are exact on the calling thread, including the peak.
+ */
+static int test_allocator_counters(void) {
+    size_t live0, peak0, count0, live1, peak1, count1;
+    cml_allocator_get_stats(&live0, &peak0, &count0);
+    void* p = cml_malloc(100);
+    void* q = cml_malloc(1 << 20);
+    cml_free(q);
+    cml_allocator_get_stats(&live1, &peak1, &count1);
+    int ok = live1 >= live0 + 100 && live1 < live0 + (1 << 20) && count1 == count0 + 2 &&
+             peak1 >= live0 + (1 << 20) + 100;
+    cml_free(p);
+    cml_allocator_get_stats(&live1, NULL, NULL);
+    return ok && live1 == live0;
+}
+
 int main(void) {
     printf("test_intern\n\n");
 
@@ -360,6 +431,9 @@ int main(void) {
     TEST(add_keeps_caller_order);
     TEST(dropped_grad_results_retire);
     TEST(executed_duplicates_share_one_entry);
+    TEST(scalar_chain_fuses);
+    TEST(shared_scalars);
+    TEST(allocator_counters);
 
     return TEST_SUMMARY();
 }

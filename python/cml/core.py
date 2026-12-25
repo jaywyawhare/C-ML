@@ -229,12 +229,11 @@ _CMP_UOPS = {
 
 def _cmp(self, other, op):
     """Lazy elementwise comparison as a float32 0/1 mask (the C op yields bool)."""
-    if isinstance(other, (int, float)):
-        other = Tensor(np.array([other], dtype=np.float32))
-    elif not isinstance(other, Tensor):
+    other = Tensor._as_operand(other, DTYPE_FLOAT32)
+    if other is None:
         return NotImplemented
-    mask = getattr(lib, _CMP_UOPS[op])(self._tensor, other._tensor)
-    return Tensor(mask).cast(DTYPE_FLOAT32)
+    mask = _wrap(getattr(lib, _CMP_UOPS[op])(self._tensor, other._tensor))
+    return _wrap(lib.cml_cast(mask._tensor, DTYPE_FLOAT32))
 
 
 def tensor(data, dtype=None, device=None, requires_grad=False) -> "Tensor":
@@ -312,6 +311,39 @@ def pad(x, pad_widths, mode: str = "constant", value: float = 0.0) -> "Tensor":
     return t.pad(pad_widths, mode=mode, value=value)
 
 
+_new = object.__new__
+_CData = ffi.CData
+_pin = lib.tensor_pin
+_arith = lib.cml_arith
+_arith_float = lib.cml_arith_float
+_arith_int = lib.cml_arith_int
+_ARITH_FNS = (lib.cml_add, lib.cml_sub, lib.cml_mul, lib.cml_div)
+
+
+def _wrap(c_tensor) -> "Tensor":
+    """Wrap a new reference to a C tensor returned by an op."""
+    out = _new(Tensor)
+    out._tensor = c_tensor
+    _pin(c_tensor)
+    return out
+
+
+_COPY_CONFIGS = {dt: ffi.new("TensorConfig*", {"dtype": dt, "has_dtype": True})
+                 for dt in DTYPE_TO_NUMPY}
+
+
+def _copy_array(arr, dtype=None):
+    """New C tensor holding a copy of a numpy array as ``dtype`` (default float32)."""
+    dtype = _validate_dtype(dtype)
+    arr = np.ascontiguousarray(arr, DTYPE_TO_NUMPY[dtype])
+    if arr.size == 0:
+        raise ValueError("from_numpy: array must contain at least one element")
+    c_tensor = lib.tensor_from_data(ffi.from_buffer(arr), arr.shape, arr.ndim, _COPY_CONFIGS[dtype])
+    if not c_tensor:
+        raise RuntimeError("Failed to create tensor from numpy array")
+    return c_tensor
+
+
 class Tensor:
     _tensor = None
     _shape_cache: Optional[Tuple[int, ...]] = None
@@ -322,21 +354,18 @@ class Tensor:
 
         An existing C tensor handle (a CFFI pointer) is wrapped as is.
         """
-        if isinstance(data, ffi.CData):
+        if isinstance(data, _CData):
             self._tensor = data
-            if data:
-                lib.tensor_pin(data)
+            _pin(data)
             return
         if data is None:
             self._tensor = ffi.NULL
             return
 
-        arr = data if isinstance(data, np.ndarray) else np.asarray(data)
-        if arr.ndim == 0:
-            arr = arr.reshape(1)
-        built = Tensor.from_numpy(arr, requires_grad=requires_grad, dtype=dtype)
-        self._tensor = built._tensor
-        built._tensor = ffi.NULL
+        self._tensor = _copy_array(data if isinstance(data, np.ndarray) else np.asarray(data), dtype)
+        _pin(self._tensor)
+        if requires_grad:
+            self.requires_grad = True
         if device is not None:
             moved = self.to(device=device)
             if moved is not self:
@@ -350,10 +379,11 @@ class Tensor:
         obj._tensor = c_tensor if c_tensor is not None else ffi.NULL
         return obj
 
-    def __del__(self):
+    def __del__(self, _release=lib.tensor_release):
         """Release this wrapper's external reference to the C tensor (unless borrowed)."""
-        if self._tensor and not self._borrowed:
-            lib.tensor_release(self._tensor)
+        c_tensor = self._tensor
+        if c_tensor is not None and not self._borrowed:
+            _release(c_tensor)
 
     @staticmethod
     def _as_operand(other, dtype=None):
@@ -369,6 +399,14 @@ class Tensor:
                 dtype = DTYPE_FLOAT32
             elif isinstance(other, float) and dtype not in (DTYPE_FLOAT32, DTYPE_FLOAT64):
                 dtype = DTYPE_FLOAT32
+            scalar = (lib.tensor_scalar if dtype in (DTYPE_FLOAT32, DTYPE_FLOAT64)
+                      else lib.tensor_scalar_int)
+            try:
+                shared = scalar(other, dtype)
+            except OverflowError:
+                shared = None
+            if shared:
+                return Tensor.borrow(shared)
             if dtype in DTYPE_TO_NUMPY:
                 return Tensor.from_numpy(
                     np.array([other], dtype=np.dtype(DTYPE_NAMES[dtype])),
@@ -397,59 +435,67 @@ class Tensor:
             return Tensor._as_operand(x, dt)
         return x if x.dtype == dt else x.cast(dt)
 
-    def _binary(self, other, lib_fn):
+    def _arith(self, op, other, reflected=False):
+        """``self <op> other``, or ``other <op> self``, in one C call when no promotion is needed."""
+        try:
+            if isinstance(other, Tensor):
+                c = _arith(op, self._tensor, other._tensor)
+            elif isinstance(other, float):
+                c = _arith_float(op, self._tensor, other, reflected)
+            elif isinstance(other, int):
+                c = _arith_int(op, self._tensor, other, reflected)
+            else:
+                return NotImplemented
+        except OverflowError:
+            c = None
+        if not c:
+            return self._binary(other, _ARITH_FNS[op], reflected)
+        out = _new(Tensor)
+        out._tensor = c
+        return out
+
+    def _binary(self, other, lib_fn, reflected=False):
         """``self <op> other`` with both operands promoted to one dtype."""
-        if isinstance(other, Tensor):
-            a, b = self._tensor, other._tensor
-            if a and b and a.dtype == b.dtype and a.dtype in _PROMOTE_RANK:
-                return Tensor(lib_fn(a, b))
         dt = self._promoted_dtype(other)
         if dt is None:
             return NotImplemented
         a = Tensor._cast_operand(self, dt)
         b = Tensor._cast_operand(other, dt)
+        if reflected:
+            a, b = b, a
         return Tensor(lib_fn(a._tensor, b._tensor))
 
     def __add__(self, other):
         """Elementwise add (torch.Tensor.add / ``+``)."""
-        return self._binary(other, lib.cml_add)
+        return self._arith(0, other)
 
     def __radd__(self, other):
-        """Reflected add; addition commutes, so defers to ``__add__``."""
-        return self.__add__(other)
+        """Reflected add; addition commutes, so equals ``__add__``."""
+        return self._arith(0, other)
 
     def __sub__(self, other):
         """Elementwise subtract (torch.Tensor.sub / ``-``)."""
-        return self._binary(other, lib.cml_sub)
+        return self._arith(1, other)
 
     def __rsub__(self, other):
         """Reflected subtract: ``other - self``."""
-        return self._rbin(other, lib.cml_sub)
+        return self._arith(1, other, True)
 
     def __mul__(self, other):
         """Elementwise multiply (torch.Tensor.mul / ``*``)."""
-        return self._binary(other, lib.cml_mul)
+        return self._arith(2, other)
 
     def __rmul__(self, other):
-        """Reflected multiply; multiplication commutes, so defers to ``__mul__``."""
-        return self.__mul__(other)
+        """Reflected multiply; multiplication commutes, so equals ``__mul__``."""
+        return self._arith(2, other)
 
     def __truediv__(self, other):
         """Elementwise true division (torch.Tensor.div / ``/``)."""
-        return self._binary(other, lib.cml_div)
+        return self._arith(3, other)
 
     def __rtruediv__(self, other):
         """Reflected division: ``other / self``."""
-        return self._rbin(other, lib.cml_div)
-
-    def _rbin(self, other, lib_fn):
-        """``other <op> self``, promoted like ``_binary``."""
-        dt = self._promoted_dtype(other)
-        if dt is None:
-            return NotImplemented
-        a = Tensor._cast_operand(other, dt)
-        b = Tensor._cast_operand(self, dt)
-        return Tensor(lib_fn(a._tensor, b._tensor))
+        return self._arith(3, other, True)
 
     def __matmul__(self, other):
         """Matrix product (torch.Tensor.matmul / ``@``)."""
@@ -1164,7 +1210,9 @@ class Tensor:
     def _cmp_mask(self, other, cfn) -> "Tensor":
         """Run a C comparison wrapper and promote its bool result to a float 0/1
         mask (staying lazy), matching the rest of the Python comparison API."""
-        o = other if isinstance(other, Tensor) else Tensor(np.array([other], dtype=np.float32))
+        o = Tensor._as_operand(other, DTYPE_FLOAT32)
+        if o is None:
+            o = Tensor(np.array([other], dtype=np.float32))
         return Tensor(cfn(self._tensor, o._tensor)).cast(DTYPE_FLOAT32)
 
     def lt(self, other) -> "Tensor":
@@ -1377,36 +1425,7 @@ class Tensor:
         new C tensor and casts to ``dtype`` (default float32)."""
         if not isinstance(arr, np.ndarray):
             raise TypeError(f"from_numpy expects numpy.ndarray, got {type(arr).__name__}")
-
-        target_dtype = _validate_dtype(dtype) if dtype is not None else DTYPE_FLOAT32
-        np_target = DTYPE_TO_NUMPY[target_dtype]
-
-        if arr.dtype != np_target:
-            arr = arr.astype(np_target)
-        if not arr.flags["C_CONTIGUOUS"]:
-            arr = np.ascontiguousarray(arr)
-
-        shape = _validate_shape(arr.shape if arr.shape else (1,))
-        if arr.size == 0:
-            raise ValueError("from_numpy: array must contain at least one element")
-
-        expected_numel = 1
-        for d in shape:
-            expected_numel *= d
-        if arr.size != expected_numel:
-            raise ValueError(
-                f"from_numpy: array size {arr.size} does not match shape {tuple(shape)} "
-                f"(expected {expected_numel} elements)"
-            )
-
-        shape_array = ffi.new("int[]", shape)
-        data_ptr = ffi.from_buffer(arr)
-        config = ffi.new("TensorConfig*", {"dtype": target_dtype, "has_dtype": True})
-        c_tensor = lib.tensor_from_data(data_ptr, shape_array, len(shape), config)
-        if c_tensor == ffi.NULL:
-            raise RuntimeError("Failed to create tensor from numpy array")
-
-        tensor = cls(c_tensor)
+        tensor = cls(_copy_array(arr, dtype))
         if requires_grad:
             tensor.requires_grad_(True)
         return tensor
@@ -1444,8 +1463,9 @@ class Tensor:
 
     def __neg__(self) -> "Tensor":
         """Elementwise negation (unary ``-``)."""
-        neg_one = Tensor.full(self.shape, -1.0)
-        return self * neg_one
+        if self.dtype in _PROMOTE_RANK:
+            return self * -1.0
+        return self * Tensor.full(self.shape, -1.0)
 
     def __pos__(self) -> "Tensor":
         """Unary ``+``; returns self unchanged."""

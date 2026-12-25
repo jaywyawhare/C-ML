@@ -1174,6 +1174,56 @@ void tensor_release(Tensor* t) {
 }
 
 /**
+ * Current graph's shared one-element tensor holding `value`, replacing its cache slot on a miss.
+ * @param value (const void*) - one element of `dtype`
+ * @param dtype (DType)
+ * @return (Tensor*)
+ */
+static Tensor* scalar_intern(const void* value, DType dtype) {
+    CMLGraph_t ir = cml_ir_get_or_create_context();
+    if (!ir)
+        return NULL;
+    size_t esz    = cml_dtype_size(dtype);
+    uint64_t h    = cml_fnv1a_bytes(CML_FNV_OFFSET_BASIS ^ (uint64_t)dtype, value, esz);
+    Tensor** slot = &ir->scalars[(h ^ (h >> 32)) % CML_IR_SCALAR_SLOTS];
+    Tensor* t     = *slot;
+    if (!t || t->dtype != dtype || memcmp(t->data, value, esz) != 0) {
+        t = tensor_create(dtype, DEVICE_CPU, 1, (int[]){1}, false);
+        if (!t)
+            return NULL;
+        memcpy(t->data, value, esz);
+        t->shared_scalar = true;
+        t->external_refs = 1;
+        t->lent_refs     = 0;
+        tensor_release(*slot);
+        *slot = t;
+    }
+    t->uid = g_tensor_uid_next++;
+    return t;
+}
+
+Tensor* tensor_scalar(double value, DType dtype) {
+    if (dtype == DTYPE_FLOAT64)
+        return scalar_intern(&value, dtype);
+    float f = (float)value;
+    if (dtype != DTYPE_FLOAT32 || (isinf(f) && !isinf(value)))
+        return NULL;
+    return scalar_intern(&f, dtype);
+}
+
+Tensor* tensor_scalar_int(int64_t value, DType dtype) {
+    if (!cml_dtype_is_int(dtype))
+        return NULL;
+    if (dtype == DTYPE_BOOL)
+        value = value != 0;
+    int64_t stored = 0;
+    cml_store_i64(&stored, 0, dtype, value);
+    if (cml_load_i64(&stored, 0, dtype) != value || (value < 0 && dtype == DTYPE_UINT64))
+        return NULL;
+    return scalar_intern(&stored, dtype);
+}
+
+/**
  * Give owner a refcounted block for its buffer; returns NULL if its buffer cannot be shared.
  * @param owner (Tensor*)
  * @return (CMLTensorStorage*)

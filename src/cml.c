@@ -15,6 +15,7 @@
 #include "nn/layers/instancenorm.h"
 #include "tensor/tensor.h"
 #include "tensor/tensor_manipulation.h"
+#include "tensor/dtype_access.h"
 #include "autograd/forward_ops.h"
 #include "optim.h"
 #include "autograd/autograd.h"
@@ -868,6 +869,54 @@ Tensor* cml_mul(Tensor* a, Tensor* b) { return tensor_mul(a, b); }
  * @return (Tensor*)
  */
 Tensor* cml_div(Tensor* a, Tensor* b) { return tensor_div(a, b); }
+
+/**
+ * Build a <op> b, or b <op> a when `reflected`, and pin the result.
+ * @param op (CMLArithOp)
+ * @param a (Tensor*)
+ * @param b (Tensor*)
+ * @param reflected (bool)
+ * @return (Tensor*)
+ */
+static Tensor* arith_pinned(CMLArithOp op, Tensor* a, Tensor* b, bool reflected) {
+    static Tensor* (*const build[])(Tensor*, Tensor*) = {
+        [CML_ARITH_ADD] = tensor_add,
+        [CML_ARITH_SUB] = tensor_sub,
+        [CML_ARITH_MUL] = tensor_mul,
+        [CML_ARITH_DIV] = tensor_div,
+    };
+    if (!a || !b || (unsigned)op > CML_ARITH_DIV)
+        return NULL;
+    Tensor* out = reflected ? build[op](b, a) : build[op](a, b);
+    tensor_pin(out);
+    return out;
+}
+
+Tensor* cml_arith(CMLArithOp op, Tensor* a, Tensor* b) {
+    return a && b && a->dtype == b->dtype && !cml_dtype_is_complex(a->dtype)
+               ? arith_pinned(op, a, b, false)
+               : NULL;
+}
+
+Tensor* cml_arith_float(CMLArithOp op, Tensor* a, double value, bool reflected) {
+    if (!a || cml_dtype_is_complex(a->dtype))
+        return NULL;
+    if (a->dtype == DTYPE_FLOAT32 || a->dtype == DTYPE_FLOAT64)
+        return arith_pinned(op, a, tensor_scalar(value, a->dtype), reflected);
+    Tensor* cast = tensor_cast(a, DTYPE_FLOAT32);
+    Tensor* out  = arith_pinned(op, cast, tensor_scalar(value, DTYPE_FLOAT32), reflected);
+    tensor_free(cast);
+    return out;
+}
+
+Tensor* cml_arith_int(CMLArithOp op, Tensor* a, int64_t value, bool reflected) {
+    if (!a)
+        return NULL;
+    if (a->dtype == DTYPE_FLOAT32 || a->dtype == DTYPE_FLOAT64)
+        return cml_arith_float(op, a, (double)value, reflected);
+    return arith_pinned(op, a, tensor_scalar_int(value, a->dtype), reflected);
+}
+
 /**
  * Public API: in-place elementwise add (-> tensor_add_).
  * @param a (Tensor*)

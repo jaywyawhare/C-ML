@@ -1024,7 +1024,12 @@ ffi.cdef(
     int tensor_lend_results(int count);
     void tensor_pin(Tensor* t);
     void tensor_release(Tensor* t);
+    Tensor* tensor_scalar(double value, DType dtype);
+    Tensor* tensor_scalar_int(int64_t value, DType dtype);
     Tensor* uop_abs(Tensor* a);
+    Tensor* cml_arith(int op, Tensor* a, Tensor* b);
+    Tensor* cml_arith_float(int op, Tensor* a, double value, bool reflected);
+    Tensor* cml_arith_int(int op, Tensor* a, int64_t value, bool reflected);
 
     // tensor/complex.h: complex64/complex128 dtypes
     Tensor* tensor_complex(Tensor* real, Tensor* imag);
@@ -1422,6 +1427,23 @@ ffi.cdef(
 if _DISTRIBUTED:
     ffi.cdef(_DISTRIBUTED_CDEF)
 
+_SHORT_CALLS = (
+    "tensor_pin", "tensor_release", "tensor_lend_results", "tensor_scalar", "tensor_scalar_int",
+    "cml_arith", "cml_arith_float", "cml_arith_int",
+    "cml_add", "cml_sub", "cml_mul", "cml_div", "cml_cast",
+    "cml_relu", "cml_sigmoid", "cml_tanh", "cml_exp", "cml_log", "cml_sqrt", "cml_sin", "cml_cos",
+    "uop_cmplt", "uop_cmpgt", "uop_cmple", "uop_cmpge", "uop_cmpne",
+)
+_KEEP_GIL = """
+#ifndef PYPY_VERSION
+#undef Py_BEGIN_ALLOW_THREADS
+#undef Py_END_ALLOW_THREADS
+#define Py_BEGIN_ALLOW_THREADS { \\
+    PyThreadState* _save = (%s) ? NULL : PyEval_SaveThread();
+#define Py_END_ALLOW_THREADS if (_save) PyEval_RestoreThread(_save); }
+#endif
+""" % " || ".join(f'!strcmp(__func__, "_cffi_f_{name}")' for name in _SHORT_CALLS)
+
 ffi.set_source(
     "cml._cml_lib",
     """
@@ -1440,6 +1462,7 @@ ffi.set_source(
     #include "torch/torch_c.h"
     #include "core/onnx.h"
     """
+    + _KEEP_GIL
     + (
         """
     #include "distributed/distributed.h"

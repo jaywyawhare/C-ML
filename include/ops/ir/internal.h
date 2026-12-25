@@ -131,6 +131,8 @@ void cml_ir_exec_enter(void);
  */
 void cml_ir_exec_leave(void);
 
+#define CML_IR_SCALAR_SLOTS 64
+
 struct CMLGraph {
     IRTarget target;
     struct IRNode* head;
@@ -173,6 +175,7 @@ struct CMLGraph {
     int detached_cap;
 
     CMLInternTable* intern_table;
+    Tensor* scalars[CML_IR_SCALAR_SLOTS];
     struct CMLCustomNode* custom_nodes;
 };
 
