@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <strings.h>
 
@@ -20,6 +21,7 @@ static FlagEntry g_flags[CML_FLAG_COUNT] = {
 };
 
 static pthread_once_t g_flags_once = PTHREAD_ONCE_INIT;
+static atomic_bool g_flags_ready   = false;
 
 /**
  * Integer value of a flag string: a number, else 0 for false/no/off and 1 for any other word.
@@ -46,13 +48,17 @@ static void flags_init_once(void) {
             g_flags[i].set   = true;
         }
     }
+    atomic_store_explicit(&g_flags_ready, true, memory_order_release);
 }
 
 /**
  * Lazily parse flag env vars exactly once, regardless of caller or thread.
  * @return (void)
  */
-void cml_flags_init(void) { pthread_once(&g_flags_once, flags_init_once); }
+void cml_flags_init(void) {
+    if (!atomic_load_explicit(&g_flags_ready, memory_order_acquire))
+        pthread_once(&g_flags_once, flags_init_once);
+}
 
 /**
  * Current integer value of a flag, or 0 if the id is out of range.

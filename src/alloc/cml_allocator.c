@@ -62,6 +62,7 @@ static inline int system_posix_memalign(void** memptr, size_t alignment, size_t 
 
 #define CML_SLAB_SIZE (256 * 1024)
 #define CML_MAX_LOCAL_CACHE 64
+#define CML_MAX_LOCAL_CACHE_SMALL 512
 #define CML_LARGE_THRESHOLD (128 * 1024)
 #define CML_MIN_ALIGN 16
 #define CML_HEADER_SIZE 16
@@ -102,14 +103,27 @@ static _Atomic size_t g_total_allocated_bytes = 0;
 static _Atomic size_t g_peak_allocated_bytes  = 0;
 static _Atomic size_t g_alloc_count           = 0;
 
+static _Atomic bool g_fault_tracking  = false;
 static _Atomic long g_fault_countdown = -1;
 static _Atomic long g_alloc_index     = 0;
+
+#if defined(CML_ALLOC_PASSTHROUGH) && CML_ALLOC_PASSTHROUGH
+#define STATS_FLUSH_BYTES ((int64_t)0)
+#else
+#define STATS_FLUSH_BYTES ((int64_t)64 * 1024)
+#endif
+
+static __thread struct {
+    int64_t live;
+    int64_t peak;
+    size_t allocs;
+} tl_stats;
 
 /**
  * Consume one fault-injection tick; true when this allocation must fail.
  * @return (bool)
  */
-static bool fault_hit(void) {
+static bool fault_tick(void) {
     long cd = atomic_load_explicit(&g_fault_countdown, memory_order_relaxed);
     if (cd >= 0) {
         long prev = atomic_fetch_sub_explicit(&g_fault_countdown, 1, memory_order_relaxed);
@@ -123,26 +137,56 @@ static bool fault_hit(void) {
 }
 
 /**
- * Account a new `size`-byte allocation in the best-effort stats, raising the peak.
- * @param size (size_t)
- * @return (void)
+ * Whether fault injection fails this allocation.
+ * @return (bool)
  */
-static void stats_on_alloc(size_t size) {
-    atomic_fetch_add_explicit(&g_total_allocated_bytes, size, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_alloc_count, 1, memory_order_relaxed);
-    size_t cur = atomic_load_explicit(&g_total_allocated_bytes, memory_order_relaxed);
-    size_t pk  = atomic_load_explicit(&g_peak_allocated_bytes, memory_order_relaxed);
-    if (cur > pk)
-        atomic_store_explicit(&g_peak_allocated_bytes, cur, memory_order_relaxed);
+static inline bool fault_hit(void) {
+    return __builtin_expect(atomic_load_explicit(&g_fault_tracking, memory_order_relaxed), 0) &&
+           fault_tick();
 }
 
 /**
- * Account `size` bytes leaving the live total.
+ * Add this thread's pending allocation counts to the global totals.
+ * @return (void)
+ */
+static void stats_flush(void) {
+    size_t before = atomic_fetch_add_explicit(&g_total_allocated_bytes, (size_t)tl_stats.live,
+                                              memory_order_relaxed);
+    size_t top    = before + (size_t)tl_stats.peak;
+    size_t peak   = atomic_load_explicit(&g_peak_allocated_bytes, memory_order_relaxed);
+    while ((int64_t)(top - peak) > 0 &&
+           !atomic_compare_exchange_weak_explicit(&g_peak_allocated_bytes, &peak, top,
+                                                  memory_order_relaxed, memory_order_relaxed))
+        ;
+    atomic_fetch_add_explicit(&g_alloc_count, tl_stats.allocs, memory_order_relaxed);
+    tl_stats.live   = 0;
+    tl_stats.peak   = 0;
+    tl_stats.allocs = 0;
+}
+
+/**
+ * Account a new `size`-byte allocation on this thread, raising the peak.
  * @param size (size_t)
  * @return (void)
  */
-static void stats_on_free(size_t size) {
-    atomic_fetch_sub_explicit(&g_total_allocated_bytes, size, memory_order_relaxed);
+static inline void stats_on_alloc(size_t size) {
+    tl_stats.allocs++;
+    tl_stats.live += (int64_t)size;
+    if (tl_stats.live > tl_stats.peak)
+        tl_stats.peak = tl_stats.live;
+    if (tl_stats.live >= STATS_FLUSH_BYTES)
+        stats_flush();
+}
+
+/**
+ * Account `size` bytes leaving this thread's live total.
+ * @param size (size_t)
+ * @return (void)
+ */
+static inline void stats_on_free(size_t size) {
+    tl_stats.live -= (int64_t)size;
+    if (tl_stats.live <= -STATS_FLUSH_BYTES)
+        stats_flush();
 }
 
 /**
@@ -261,6 +305,7 @@ static const size_t SIZE_CLASSES[] = {
     16384, 18432, 20480, 22528, 24576, 28672, 32768, 40960, 49152, 65536, 98304};
 #define NUM_SIZE_CLASSES (sizeof(SIZE_CLASSES) / sizeof(SIZE_CLASSES[0]))
 #define CML_FINE_CLASSES 16
+#define CML_SMALL_CLASSES 24
 
 /**
  * Return the index of the smallest size class that holds size bytes, or -1 if none is big enough.
@@ -333,6 +378,7 @@ static pthread_key_t g_tl_flush_key;
 static void tl_cache_thread_exit(void* unused) {
     (void)unused;
     cml_allocator_flush_thread_cache();
+    stats_flush();
 }
 
 /**
@@ -736,9 +782,9 @@ static void free_to_class(int cls, void* user_ptr, size_t user_size) {
 
     stats_on_free(user_size);
 
-    if (tl_cache.counts[cls] > CML_MAX_LOCAL_CACHE) {
-        flush_local_to_central(cls, CML_MAX_LOCAL_CACHE / 2);
-    }
+    int max = cls < CML_SMALL_CLASSES ? CML_MAX_LOCAL_CACHE_SMALL : CML_MAX_LOCAL_CACHE;
+    if (tl_cache.counts[cls] > max)
+        flush_local_to_central(cls, max / 2);
 }
 
 /**
@@ -876,6 +922,7 @@ void cml_allocator_flush_thread_cache(void) {
  * @return (void)
  */
 void cml_allocator_get_stats(size_t* bytes_allocated, size_t* peak_bytes, size_t* alloc_count) {
+    stats_flush();
     if (bytes_allocated)
         *bytes_allocated = atomic_load_explicit(&g_total_allocated_bytes, memory_order_relaxed);
     if (peak_bytes)
@@ -892,6 +939,7 @@ void cml_allocator_get_stats(size_t* bytes_allocated, size_t* peak_bytes, size_t
 void cml_malloc_fault_after(int n) {
     atomic_store_explicit(&g_fault_countdown, (long)n, memory_order_relaxed);
     atomic_store_explicit(&g_alloc_index, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_fault_tracking, true, memory_order_relaxed);
 }
 
 /**
@@ -900,10 +948,11 @@ void cml_malloc_fault_after(int n) {
  */
 void cml_malloc_fault_reset(void) {
     atomic_store_explicit(&g_fault_countdown, -1L, memory_order_relaxed);
+    atomic_store_explicit(&g_fault_tracking, true, memory_order_relaxed);
 }
 
 /**
- * Allocations observed since the last fault_after, for pinpointing a failing call site.
+ * Allocations counted since fault injection was last armed, or first reset.
  * @return (long)
  */
 long cml_malloc_alloc_index(void) {
